@@ -2770,6 +2770,15 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テストは `sql3968_txn_dm_cte_triggers.rs`（engine）。設計記録は `explicit-transaction.md` の「#3968 の実装記録」。
 - 対象外: 拡張クエリは #3969、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕の撤去は #3692、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
 
+## Issue #3972（DDL 済みの Tx の `MERGE` の部分クエリの元。SQL-79・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_statement` の `Merge` の腕を、元が部分クエリでも内側が `post_ddl_read_allowed` を通るときに受理する形へ広げた。束縛（`bind_merge_stmt_in_writer`）は同じ述語で多重防御し、合成スキーマを共有 write txn から導く（`merge_subquery_schema` が読み取り源を取る）。Describe・Execute は同じ入口を通る。
+- matview・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect`・ビューを読む内側は固定文言の `0A000` のまま。
+- テストは `sql3736_txn_merge.rs` を拡張。設計記録は `explicit-transaction.md` の「#3972 の実装記録」。PG17 実機の再照合は未実施。
+- 対象外: matview 等の内側・一時表・ビュー対象・ビュー元は #3691、ビューを読む内側は #3769、トリガは #3692、`EXPLAIN` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
 ## Issue #3939（matview の実体化待ちの印の永続形式と比較つきの部品、整合検査への追加。TABLE-42 のポインタ。親 #3632）
 
 依存・`unsafe`・`core_api.snapshot`・CI 構成の変更なし。公開 API は `FindingKind` に 3 種（`MaterializationMarkOrphan`・`MaterializationMarkUndecodable`・`MaterializationMarkAheadOfDefinition`）を足した（`#[non_exhaustive]`）。
@@ -2794,3 +2803,18 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - テスト: `materialized/migration/tests.rs`（v1・v2 の帰属・冪等・孤児・壊れた定義・commit 前後の故障注入。変更ログ有効のオラクル試験で記録不能にならないよう、素の書き込みの fixture は `note_ddl` を呼ぶ）、`core/matview_legacy_migration_tests.rs`（alice・bob・carol の移行前後の読み取りの一致・REFRESH・DROP・論理ダンプの `REFRESH`・変更ログ有効の DB を有効化せず開いた読み取りと LSN の不変）。旧形式の DB は `test_support::revert_to_legacy_layout` で作る。
 - 設計記録: `matview-materialization-boundary.md` の 5.2 に実装の記録を追記。
 - 対象外: 旧レイアウトと孤児の起動時の回収は #3950、版の更新は #3943、世代の更新は #3948。
+
+## Issue #3977（DDL 済みの Tx の `MERGE` の中断・束縛ロール・世代キャッシュの固定。SQL-79・SQL-80・TABLE-45 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし（テストと設計記録のみ。実装は変えていない）。
+
+- 新設テストは `sql_t40_up` 束ね先の `sql3977_cancel.rs`（確認点・poll・期限切れの全位置の掃引）・`sql3977_roles.rs`（束縛ロールの行列・同じ Tx の `REVOKE`）・`sql3977_cache_reuse.rs`（ROLLBACK・`ROLLBACK TO` の後の世代の再利用と KNN）・`sql3977_common.rs`。いずれも 3 テナントの越境を含む。設計記録は `explicit-transaction.md` の「#3977 の実装記録」。
+- 対象外: ビューの元・ビュー対象は #3973・#3976、トリガは #3692、`EXPLAIN` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## Issue #3979（DDL 済みの Tx の `UPDATE ... FROM` のトリガ発火の受理。SQL-53・SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_triggers`（`core/txn_ddl.rs`）の `UpdateFrom` の腕を削除し、発火を実行本体に任せた。許可リストは不変。
+- 新設テストは `sql_t40_up` 束ね先の `sql3979_update_from_triggers.rs`（発火の行列・比較対象と同じ拒否・巻き戻し・中断・3 テナント）。`sql3718`・`sql80`・`sql3772` の既存テストを受理側へ更新。設計記録は `explicit-transaction.md` の「#3979 の実装記録」。
+- 対象外: `DELETE ... USING` は #3980、`MERGE` は #3981、`check_post_ddl_triggers` の撤去は #3983、`EXPLAIN` は #3694。

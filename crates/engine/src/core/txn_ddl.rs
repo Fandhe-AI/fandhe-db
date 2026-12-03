@@ -632,8 +632,8 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3718: `UPDATE ... FROM` は、実表だけの形に限り簡易クエリで受理する。束縛（`execute_update_from_in_txn` が
         // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。ビュー source・
         // 一時表だけの形（非永続の振り分け）は Issue #3970 で受理する（一時コアが一時 DB の上で束縛・実行し、永続カタログの
-        // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は受理しておらず、書き込みの前に
-        // `check_post_ddl_triggers` が拒否する（受け皿は #3692）。拡張クエリも Issue #3827 で受理する（Describe は
+        // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は Issue #3979 で
+        // 受理し、実行本体に任せる。拡張クエリも Issue #3827 で受理する（Describe は
         // 重ね見で列を導く）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
         ParsedSql::UpdateFrom(v) => {
             !removed && !schema_changed && dml_sources_are_tables(&v.sources)
@@ -646,14 +646,22 @@ pub(super) fn check_post_ddl_statement(
         }
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
-        // `resolve_from`）が持つ多重防御。部分クエリの元・ビュー対象は固定文言の `0A000`（受け皿は #3691）。トリガは
+        // `resolve_from`）が持つ多重防御。ビュー対象と、内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガは
         // `check_post_ddl_triggers` が閉じる（受け皿は #3692）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(v) => {
             !removed
                 && !schema_changed
                 && !temp_routed
-                && matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
+                && match &v.source {
+                    crate::sql::allowlist::MergeSource::Table(_) => true,
+                    // Issue #3972: 部分クエリの元は、内側が最上位の読み取りと同じ判定（[`post_ddl_read_allowed`]）を通る
+                    // ときだけ受理する。matview・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect` は外す（受け皿は #3691）。
+                    // 束縛は `bind_merge_stmt_in_writer` が同じ述語で多重防御する。
+                    crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
+                        post_ddl_read_allowed(session, query)
+                    }
+                }
         }
         // Issue #3967（SQL-63・SQL-80 のポインタ）: データ変更 CTE は簡易クエリに限り受理する。事前 3 段（外側の事前計画・
         // `RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの読み取りとも共有 write txn を読む
@@ -772,7 +780,7 @@ pub(super) fn check_extended_copy_after_drop(
 /// 確定済みカタログや独自の read txn を読むため `false`（受け皿は #3533）。具体化 CTE・再帰 CTE は最上位だけが
 /// [`post_ddl_top_level_read_allowed`] で受理する（#3776）。`removed`・`schema_changed` の判定は
 /// 呼び出し元が行う。
-fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
+pub(super) fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     match stmt {
         Statement::Select(v) => v.using_plan().is_none(),
         Statement::Aggregate(_)
@@ -846,8 +854,9 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
     }
 }
 
-/// DDL 済みの Tx の `UPDATE ... FROM`（#3718）・`DELETE ... USING`（#3735）・`MERGE`（#3736。受け皿は #3692）が、
+/// DDL 済みの Tx の `DELETE ... USING`（#3735）・`MERGE`（#3736。受け皿は #3692）が、
 /// トリガを発火しうるなら `0A000` で拒否する（Issue #3546）。結合実行器・MERGE の発火は未検証のため残す（fail-open 回避）。
+/// `UPDATE ... FROM`（#3718）の事前拒否は Issue #3979 で外した（実行本体の発火に任せる）。
 /// `INSERT ... VALUES` 起点は Issue #3770、`INSERT ... SELECT` 起点は Issue #3771 で事前拒否を外した。
 /// データ変更 CTE の副文は Issue #3968 で外した（副文は単独の DML と同じフォーム関数を共有 write txn で通り、発火は実行本体に
 /// 任せて DDL なしの Tx と同じ結果になる）。
@@ -888,10 +897,8 @@ pub(super) fn check_post_ddl_triggers(
         // 発火に任せる。トリガの計画・本体の名前解決は write txn を読み（#3719）、確定させた世界と同じ結果になる。
         // Issue #3771: `dropped` の Tx の `INSERT ... SELECT`（`ON CONFLICT DO UPDATE`・`EXPLAIN ANALYZE` を含む）も
         // 事前拒否せず、実行本体の発火に任せる（`insert_select_exec` の書き込みは write txn を読む）。
-        // Issue #3718: `UPDATE ... FROM` は UPDATE のトリガの発火を受理していない（受け皿は #3692）ため、`dropped` に
-        // 依らず DDL 済みのすべての Tx で、対象表と外部キーの参照アクションで波及する子表に UPDATE のトリガがあれば
-        // 書き込みの前に拒否する。素の `UPDATE`（#3737）と違い、結合実行器の発火は本 Issue で検証していない。
-        ParsedSql::UpdateFrom(v) => (vec![v.target_table().to_string()], TriggerEvents::UPDATE),
+        // Issue #3979: `UPDATE ... FROM` は事前拒否せず、実行本体の発火に任せる（結合実行器も素の `UPDATE` と同じ
+        // `plan_update_triggers`・`update_rows_with_triggers` を共有 write txn で通り、確定させた世界と同じ結果になる）。
         // Issue #3735: `DELETE ... USING` も同様（受け皿は #3692）。DELETE のビットで、CASCADE の子の DELETE と
         // SET NULL／SET DEFAULT の子の UPDATE のトリガを子表の走査が数える。結合実行器での発火は検証していない。
         ParsedSql::DeleteUsing(v) => (vec![v.target_table().to_string()], TriggerEvents::DELETE),

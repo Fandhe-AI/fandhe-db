@@ -1271,8 +1271,8 @@ fn trigger_world_counts<'a>(
 
 /// DDL 済みの Tx の UPDATE・DELETE・TRUNCATE は、行・文トリガ（外部キーの波及先を含む）を発火させ、同じ DDL を自動コミットで
 /// 確定させた世界の Tx と同じ結果・同じ行数になる（Issue #3737・#3738 で事前拒否を外した。発火件数は絶対値も固定）。
-/// `INSERT` 起点は main と同じく通る。`UPDATE ... FROM`・`DELETE ... USING` の発火の拒否は別テスト
-/// `update_from_and_delete_using_with_triggers_after_ddl_stay_rejected` が固定する（Issue #3772 で受理側と拒否側を分けた）。
+/// `INSERT` 起点は main と同じく通る。`UPDATE ... FROM` の発火は Issue #3979 で受理側へ移した。`DELETE ... USING` の
+/// 発火の拒否は別テスト `delete_using_with_triggers_after_ddl_stays_rejected` が固定する（Issue #3772 で受理側と拒否側を分けた）。
 #[test]
 fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle() {
     let row = |ev: &str, tbl: &str| {
@@ -1292,6 +1292,12 @@ fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle()
             "before-row-update",
             row("BEFORE UPDATE", "tt"),
             "UPDATE s.tt SET n = 2 WHERE n = 1",
+            false,
+        ),
+        (
+            "update-from",
+            row("AFTER UPDATE", "tt"),
+            "UPDATE s.tt AS t SET n = 2 FROM s.par AS p WHERE t.n = p.id",
             false,
         ),
         (
@@ -1392,6 +1398,7 @@ fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle()
         match label {
             "after-row-update"
             | "before-row-update"
+            | "update-from"
             | "single-row-form"
             | "before-row-delete"
             | "after-row-delete"
@@ -1470,27 +1477,20 @@ fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle()
     }
 }
 
-/// DDL 済みの Tx の `UPDATE ... FROM`・`DELETE ... USING` は、該当イベントのトリガがあると書き込みの前に固定の `0A000` で
-/// 拒否される（0 件でも拒否。Issue #3718・#3735 の実表の形の受理はトリガの無い形だけ。結合実行器の発火の検証は親 #3692 の
-/// 受け皿）。拒否された Tx は `Failed` になり、監査表・対象表・親子表に部分適用を残さない（Issue #3772 で受理側から分離）。
+/// DDL 済みの Tx の `DELETE ... USING` は、該当イベントのトリガがあると書き込みの前に固定の `0A000` で
+/// 拒否される（0 件でも拒否。Issue #3735 の実表の形の受理はトリガの無い形だけ。結合実行器の発火の検証は親 #3692 の
+/// 受け皿。`UPDATE ... FROM` は Issue #3979 で発火を受理した）。拒否された Tx は `Failed` になり、監査表・対象表・親子表に部分適用を残さない（Issue #3772 で受理側から分離）。
 #[test]
 // tracked: #3692
-fn update_from_and_delete_using_with_triggers_after_ddl_stay_rejected() {
+fn delete_using_with_triggers_after_ddl_stays_rejected() {
     let row = |ev: &str, tbl: &str| {
         format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
     };
-    let cases = [
-        (
-            "update-from",
-            row("AFTER UPDATE", "tt"),
-            "UPDATE s.tt AS t SET n = 2 FROM s.par AS p WHERE t.n = p.id",
-        ),
-        (
-            "delete-using",
-            row("AFTER DELETE", "tt"),
-            "DELETE FROM s.tt AS t USING s.par AS p WHERE t.n = p.id",
-        ),
-    ];
+    let cases = [(
+        "delete-using",
+        row("AFTER DELETE", "tt"),
+        "DELETE FROM s.tt AS t USING s.par AS p WHERE t.n = p.id",
+    )];
     for (label, trigger, sql) in cases {
         let (core, _guard) = new_core(&format!("sql80-trg-fromusing-{label}"));
         trigger_world(&core, &[trigger.as_str()]);
