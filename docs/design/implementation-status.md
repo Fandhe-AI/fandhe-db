@@ -2614,6 +2614,14 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - テスト: `sql_t40_up/sql3861_txn_ctas_schema_target.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・`search_path`・別セッションの DROP・判定順・3 テナント・残す拒否）。
 - 対象外: #3700・#3713・#3697・#3863。
 
+### Issue #3729: 引用符つき予約語の SCHEMA 配下の表名の拒否を意図的な拒否として記録
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。設計記録は `explicit-transaction.md` の「決定（#3729。2026-12-03 オーナー）」（SQL-80 のポインタ）。
+
+- `QuotedNull` になる名前（`"null"`・`"current_date"` など）を SCHEMA 配下の表名にする `CREATE TABLE` の `0A000` を、実装せず意図的な拒否（fail-closed。PG17 は受理）として確定した。
+- `sql80_txn_table_ddl.rs` の `quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl` の注記を `tracked: #3729` から `intentional:` へ付け替えた（テスト本体は不変）。
+- 対象外: なし。
+
 ### Issue #3823: `ALTER COLUMN TYPE` で `$n` の推論型が変わる文を Parse 時の型で再解析して受理する
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。設計記録は `explicit-transaction.md` の「#3823 の実装記録」（SQL-80 のポインタ。親 #3697）。
