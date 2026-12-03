@@ -199,6 +199,7 @@ fn verbose_reads_the_write_txn_catalog() {
     assert!(!before.contains("extra") && added != before);
 }
 
+// tracked: #3693
 #[test]
 fn unwired_forms_stay_fixed_0a000_without_leaking() {
     let cases: [(&[&str], &str); 3] = [
