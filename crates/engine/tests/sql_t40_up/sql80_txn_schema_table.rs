@@ -372,7 +372,8 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
         "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT)",
     );
     auto_ok(&core, "INSERT INTO public.t (id, body) VALUES (100, 'pub')");
-    for sql in ["GRANT SELECT ON t TO PUBLIC"] {
+    {
+        let sql = "GRANT SELECT ON t TO PUBLIC";
         let mut txn2 = core.new_session_transaction();
         let mut session2 = ddl_session();
         begin(&core, &mut session2, &mut txn2);
