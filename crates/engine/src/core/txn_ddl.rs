@@ -646,14 +646,22 @@ pub(super) fn check_post_ddl_statement(
         }
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
-        // `resolve_from`）が持つ多重防御。部分クエリの元・ビュー対象は固定文言の `0A000`（受け皿は #3691）。トリガは
+        // `resolve_from`）が持つ多重防御。ビュー対象と、内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガは
         // `check_post_ddl_triggers` が閉じる（受け皿は #3692）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(v) => {
             !removed
                 && !schema_changed
                 && !temp_routed
-                && matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
+                && match &v.source {
+                    crate::sql::allowlist::MergeSource::Table(_) => true,
+                    // Issue #3972: 部分クエリの元は、内側が最上位の読み取りと同じ判定（[`post_ddl_read_allowed`]）を通る
+                    // ときだけ受理する。matview・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect` は外す（受け皿は #3691）。
+                    // 束縛は `bind_merge_stmt_in_writer` が同じ述語で多重防御する。
+                    crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
+                        post_ddl_read_allowed(session, query)
+                    }
+                }
         }
         // Issue #3967（SQL-63・SQL-80 のポインタ）: データ変更 CTE は簡易クエリに限り受理する。事前 3 段（外側の事前計画・
         // `RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの読み取りとも共有 write txn を読む
@@ -772,7 +780,7 @@ pub(super) fn check_extended_copy_after_drop(
 /// 確定済みカタログや独自の read txn を読むため `false`（受け皿は #3533）。具体化 CTE・再帰 CTE は最上位だけが
 /// [`post_ddl_top_level_read_allowed`] で受理する（#3776）。`removed`・`schema_changed` の判定は
 /// 呼び出し元が行う。
-fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
+pub(super) fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     match stmt {
         Statement::Select(v) => v.using_plan().is_none(),
         Statement::Aggregate(_)

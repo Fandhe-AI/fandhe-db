@@ -2757,6 +2757,15 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テストは `sql3968_txn_dm_cte_triggers.rs`（engine）。設計記録は `explicit-transaction.md` の「#3968 の実装記録」。
 - 対象外: 拡張クエリは #3969、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕の撤去は #3692、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
 
+## Issue #3972（DDL 済みの Tx の `MERGE` の部分クエリの元。SQL-79・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_statement` の `Merge` の腕を、元が部分クエリでも内側が `post_ddl_read_allowed` を通るときに受理する形へ広げた。束縛（`bind_merge_stmt_in_writer`）は同じ述語で多重防御し、合成スキーマを共有 write txn から導く（`merge_subquery_schema` が読み取り源を取る）。Describe・Execute は同じ入口を通る。
+- matview・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect`・ビューを読む内側は固定文言の `0A000` のまま。
+- テストは `sql3736_txn_merge.rs` を拡張。設計記録は `explicit-transaction.md` の「#3972 の実装記録」。PG17 実機の再照合は未実施。
+- 対象外: matview 等の内側・一時表・ビュー対象・ビュー元は #3691、ビューを読む内側は #3769、トリガは #3692、`EXPLAIN` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
 ## Issue #3939（matview の実体化待ちの印の永続形式と比較つきの部品、整合検査への追加。TABLE-42 のポインタ。親 #3632）
 
 依存・`unsafe`・`core_api.snapshot`・CI 構成の変更なし。公開 API は `FindingKind` に 3 種（`MaterializationMarkOrphan`・`MaterializationMarkUndecodable`・`MaterializationMarkAheadOfDefinition`）を足した（`#[non_exhaustive]`）。

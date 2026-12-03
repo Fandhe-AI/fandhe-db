@@ -7368,10 +7368,10 @@ impl EngineCore {
                 insert_select_writer,
                 Self::merge_writer_target(&reparsed.dummy_parsed),
             ) {
-                (Some(w), Some(stmt)) => Self::describe_merge_writer(
+                (Some(w), Some(stmt)) => self.describe_merge_writer(
+                    session,
                     w,
                     stmt,
-                    session.udfs(),
                     &reparsed.where_equality_dummy_flags,
                 ),
                 _ => self.describe_parsed_in_session_snap(
@@ -7559,6 +7559,7 @@ impl EngineCore {
     /// 固定文言の `0A000` にする（fail-closed）。`check_post_ddl_statement` が MERGE を受理する状態は、すべて
     /// [`Self::insert_select_writer`] が writer を返す状態（`has_ddl && !guarded && !removed && !schema_changed`）に含まれる。
     fn describe_merge_in_txn_writer(
+        &self,
         session: &crate::sql::mode::SessionState,
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
@@ -7571,9 +7572,7 @@ impl EngineCore {
             return None;
         }
         Some(match Self::insert_select_writer(txn) {
-            Some(write_txn) => {
-                Self::describe_merge_writer(write_txn, stmt, session.udfs(), dummy_flags)
-            }
+            Some(write_txn) => self.describe_merge_writer(session, write_txn, stmt, dummy_flags),
             None => Err(
                 crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
                     "this statement is not supported after DDL inside a transaction block yet",
@@ -13271,7 +13270,7 @@ impl EngineCore {
             );
         }
         // Issue #3829: DDL 済みの Tx の永続 `MERGE` も同じく、列を共有 write txn から導く（Execute と同じ束縛）。
-        if let Some(r) = Self::describe_merge_in_txn_writer(session, txn, parsed, &[]) {
+        if let Some(r) = self.describe_merge_in_txn_writer(session, txn, parsed, &[]) {
             return r;
         }
         self.describe_parsed_in_session_snap(
@@ -13467,7 +13466,7 @@ impl EngineCore {
                 );
             }
             // Issue #3829: DDL 済みの Tx の永続 `MERGE` は列を共有 write txn から導く（`$n` のダミーフラグを渡す）。
-            if let Some(r) = Self::describe_merge_in_txn_writer(
+            if let Some(r) = self.describe_merge_in_txn_writer(
                 session,
                 txn,
                 parsed,
@@ -14137,7 +14136,7 @@ impl EngineCore {
     /// 同じトランザクションを渡して列の導出を同じ時点にそろえる（Issue #3561）。
     ///
     /// `writer` は、DDL を積んだ Tx の `INSERT ... SELECT` の内側 SELECT を束縛するときだけ `Some`
-    /// （Issue #3548・SQL-80。呼び出し元は `bind_insert_select`）。`Some` のとき、表スキーマは `snap`・最新の
+    /// （Issue #3548・SQL-80。呼び出し元は `bind_insert_select` と、Issue #3972 の `MERGE` の部分クエリの元の束縛〔`merge_subquery_schema`〕）。`Some` のとき、表スキーマは `snap`・最新の
     /// 確定済みスナップショットではなく共有 write txn から引き、重ね見には頼らない。読み取り源を write txn に
     /// 結線していない文の形（読み取り文以外・`USING PLAN`・再帰 CTE・評価後射影形ビュー・集合返却関数・
     /// matview など。具体型のスナップショットを要する）は、確定済みカタログの古い内容で束縛しないよう
