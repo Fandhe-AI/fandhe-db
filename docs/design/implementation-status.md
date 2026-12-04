@@ -2933,6 +2933,15 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テスト: `sql_t40_up/sql4043_txn_explain_verbose_joined.rs`。`sql3775`・`sql3777`・`sql3778` と wire の `sql3777` の拒否固定を受理へ更新した。設計記録は `explicit-transaction.md` の「#4043 の実装記録」。
 - 対象外: CTE 経路の VERBOSE は #4044、`USING PLAN` の VERBOSE は #4045、拡張クエリ・wire の行列は #4049・#4051、中断は #4048。
 
+## #3949 掃除要求を起点に旧世代の実体と印を消す掃除ジョブ（親 #3632。TABLE-42）
+
+依存・`unsafe`・公開 API の破壊的変更・CI 構成の変更なし。
+
+- 掃除要求（#3946・#3947）を 1 件ずつ選び、1 つの write txn で世代つきのメタ・行表・印、要求の世代へ帰属した旧レイアウトを上限つきで消す。段階を要求の値の再開位置へ保存し、途中の失敗・クラッシュの後も続きから収束する。最終 txn で全範囲の空を点検査し直してから、帰属の記録と要求を同時に消す。
+- 常駐スレッド `matview-cleanup`（wire-server）が起動直後と 60 秒ごとに 1 巡を回す。読み取りレプリカでは起動しない。commit は表世代の bump も足跡も付けず、writer は譲る入口で取る。変更ログ有効時は削除の記録のため LSN（ストレージ世代）が進むが、その世代はキャッシュの有効性の世代（`Storage::cache_generation`）に数えず、無関係なテナントのキャッシュを失効させない。
+- 新設: `catalog/materialized/cleanup_job.rs`・`core/matview_cleanup.rs`・`wire-server/src/matview_cleanup.rs`。テスト: `cleanup_job/tests.rs`、`core/matview_cleanup_tests.rs`（3 テナント・再起動・故障注入・Busy・変更ログ有効）。設計記録は `matview-materialization-boundary.md` の 5.2「実装の記録（Issue #3949）」。
+- 対象外: 起動時の回収は #3950、`WITH NO DATA` の世代の更新・一意性の有効性の鍵への世代の組み込みは #3948、実行器の writer の譲りの入口は #3941。
+
 ## #4044 DDL 済みの Tx の具体化経路・再帰 CTE・CTE 入力 JOIN の `EXPLAIN (VERBOSE)`（親 #3694）
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。

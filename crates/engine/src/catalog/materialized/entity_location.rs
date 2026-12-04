@@ -499,6 +499,38 @@ where
     Ok(out)
 }
 
+/// [`collect_meta_keys`] の件数打ち切り版。掃除ジョブ（Issue #3949）が 1 txn の削除件数を `limit` で有界にするために
+/// 使う。`limit` 件で打ち切り、超過してもエラーにしない（残りは次の txn で消す）。接頭辞の扱いは
+/// [`collect_meta_keys`] と同じで、`generation` が `Some` ならその世代の接頭辞の外へ出ない。
+pub(super) fn collect_meta_keys_limited<T>(
+    table: &T,
+    name: &str,
+    generation: Option<u64>,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>>
+where
+    T: ReadableTable<(&'static str, &'static [u8]), &'static [u8]>,
+{
+    let prefix = generation.map(u64::to_be_bytes);
+    let lower: &[u8] = match &prefix {
+        Some(p) => p.as_slice(),
+        None => &[],
+    };
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for entry in table.range::<(&str, &[u8])>((name, lower)..)? {
+        if out.len() >= limit {
+            break;
+        }
+        let (key, _) = entry?;
+        let (n, ctx) = key.value();
+        if n != name || !ctx.starts_with(lower) {
+            break;
+        }
+        out.push(ctx.to_vec());
+    }
+    Ok(out)
+}
+
 /// 世代つきメタの 2 つ目の成分から文脈キーのバイト列を取り出す。
 pub(super) fn context_of_generation_key(raw: &[u8]) -> Option<&[u8]> {
     raw.get(GENERATION_PREFIX_LEN..)

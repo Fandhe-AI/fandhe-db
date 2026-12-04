@@ -51,6 +51,7 @@ use crate::row_codec::{self, Value};
 use crate::storage::read_source::ReadSource;
 use crate::storage::Visibility;
 
+pub(crate) mod cleanup_job;
 pub(crate) mod cleanup_requests;
 pub(crate) mod entity_location;
 pub(crate) mod lineage;

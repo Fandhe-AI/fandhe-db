@@ -293,6 +293,17 @@ pub(crate) fn commit_and_finish<T>(
     value: T,
     post_commit: impl FnOnce(&T) -> PostCommitResult,
 ) -> StorageResult<(T, PostCommitResult)> {
+    commit_and_finish_parts(write_txn.split_for_commit(), value, post_commit, |_| {})
+}
+
+/// [`commit_and_finish`] の本体。`split_for_commit` 済みの部品を受け取る（掃除ジョブの
+/// [`commit_cleanup`] が部品を見てから通常経路へ合流するため）。
+fn commit_and_finish_parts<T>(
+    parts: storage::CommitParts,
+    value: T,
+    post_commit: impl FnOnce(&T) -> PostCommitResult,
+    on_prepared_generation: impl FnOnce(u64),
+) -> StorageResult<(T, PostCommitResult)> {
     // 書き込みゲートの permit（`storage::GatedWriteTxn`）は commit 完了まで保持する
     // （SQL-31・TASK-221。`_` で受けると即座に解放されるため名前付き束縛にする）。
     let storage::CommitParts {
@@ -300,14 +311,18 @@ pub(crate) fn commit_and_finish<T>(
         permit: _permit,
         session,
         capture,
-    } = write_txn.split_for_commit();
+    } = parts;
     if session.is_none() && capture.is_none() {
         // commit 記録も変更ログも持たない write トランザクション（一時表用ストレージ・テスト fixture）。
         return commit_and_finish_with(
             write_txn,
             value,
             post_commit,
-            |wt| storage::prepare_generation_bump(wt).map(|_| ()),
+            |wt| {
+                let g_c = storage::prepare_generation_bump(wt)?;
+                on_prepared_generation(g_c);
+                Ok(())
+            },
             storage::commit_prepared_write_txn,
         );
     }
@@ -345,6 +360,8 @@ pub(crate) fn commit_and_finish<T>(
                 c.prepare(wt, g_c)?;
             }
             *prepared.borrow_mut() = Some((g_c, record));
+            // 以後の `Err` は無い（commit 前の拒否はここまで）。
+            on_prepared_generation(g_c);
             Ok(())
         },
         storage::commit_prepared_write_txn,
@@ -412,6 +429,45 @@ fn commit_and_finish_with<T>(
 /// `post_commit` は常に [`PostCommitResult::Ok`] を返す no-op とする。
 pub(crate) fn commit(write_txn: impl storage::CommitTxn) -> StorageResult<()> {
     commit_and_finish(write_txn, (), |()| PostCommitResult::Ok).map(|((), _)| ())
+}
+
+/// matview 掃除ジョブ専用の commit（Issue #3949）。変更ログの捕捉が無い（無効）か捕捉した変更が無いときは
+/// ストレージ世代を進めない保守 commit にする。変更ログが有効で削除が捕捉済みのときは、LSN（= 世代）を採番する
+/// 通常の commit に合流する（レプリカ・PITR が削除を取りこぼさないため）が、その世代は
+/// [`storage::Storage::note_cache_neutral_generation`] へ登録し、キャッシュの有効性を判断する世代
+/// （[`storage::Storage::cache_generation`]）を進めない。消すのは読み手が到達しない旧世代だけなので、無関係なテナントの
+/// prefilter 等のキャッシュを失効させない（非観測の契約）。
+pub(crate) fn commit_cleanup(
+    storage: &storage::Storage,
+    write_txn: impl storage::CommitTxn,
+) -> StorageResult<()> {
+    let parts = write_txn.split_for_commit();
+    if parts
+        .capture
+        .as_ref()
+        .is_some_and(|c| c.has_pending_changes())
+    {
+        return commit_and_finish_parts(
+            parts,
+            (),
+            |()| PostCommitResult::Ok,
+            |g_c| storage.note_cache_neutral_generation(g_c),
+        )
+        .map(|((), _)| ());
+    }
+    let storage::CommitParts {
+        txn: write_txn,
+        permit: _permit,
+        ..
+    } = parts;
+    commit_and_finish_with(
+        write_txn,
+        (),
+        |()| PostCommitResult::Ok,
+        |_| Ok(()),
+        storage::commit_prepared_write_txn,
+    )
+    .map(|((), _)| ())
 }
 
 /// 保守 commit の入口（変更ログの設計 D6。ポインタ: RECOVER-14）。世代を進めず、commit 記録・

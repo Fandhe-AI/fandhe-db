@@ -262,7 +262,7 @@ impl PrefilterSnapshot {
                 .begin_read()
                 .map_err(crate::storage::StorageError::from)?;
             reject_if_row_policies_apply_in(&read_txn, table, ctx)?;
-            crate::storage::current_generation_in_txn(&read_txn)?
+            storage.cache_generation_in_txn(&read_txn)?
         };
         // テーブル単位世代も同じ順序（アリーナ構築前）で読む。`search_with_hnsw` が
         // `search_or_fallback` へ渡す `read_txn` の世代と、この `arena` を束縛した
@@ -343,7 +343,7 @@ impl PrefilterSnapshot {
         // 事前の失効検出（上記ドキュメント参照）。世代の読み取り自体に失敗した場合も
         // 「現在の状態を確認できない」ため fail-closed に `IndexStale` とする。
         let pre_generation = storage
-            .current_generation()
+            .cache_generation()
             .map_err(|_| RlsError::IndexStale)?;
         if pre_generation != self.built_generation {
             return Err(RlsError::IndexStale);
@@ -372,7 +372,7 @@ impl PrefilterSnapshot {
         // 事後の失効再検証（上記ドキュメント参照）。事前確認〜ここまでの間に別の書き込みが
         // コミットされている可能性があるため、世代を読み直して不一致なら結果を破棄する。
         let post_generation = storage
-            .current_generation()
+            .cache_generation()
             .map_err(|_| RlsError::IndexStale)?;
         if post_generation != self.built_generation {
             return Err(RlsError::IndexStale);
@@ -423,7 +423,7 @@ impl PrefilterSnapshot {
 
         // 事前の失効検出（[`Self::search_with`] と同一契約）。
         let pre_generation = storage
-            .current_generation()
+            .cache_generation()
             .map_err(|_| RlsError::IndexStale)?;
         if pre_generation != self.built_generation {
             return Err(RlsError::IndexStale);
@@ -489,7 +489,7 @@ impl PrefilterSnapshot {
 
         // 事後の失効再検証（[`Self::search_with`] と同一契約）。
         let post_generation = storage
-            .current_generation()
+            .cache_generation()
             .map_err(|_| RlsError::IndexStale)?;
         if post_generation != self.built_generation {
             return Err(RlsError::IndexStale);
@@ -2812,7 +2812,7 @@ mod tests {
             &updated,
         );
 
-        let current_generation = storage.current_generation().expect("current generation");
+        let current_generation = storage.cache_generation().expect("current generation");
         let current_table_generation = {
             let read_txn = storage.db().begin_read().expect("begin read");
             crate::catalog::table_generation_in_txn(&read_txn, "docs").expect("table generation")

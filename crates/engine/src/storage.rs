@@ -824,6 +824,21 @@ impl From<WriteDurability> for redb::Durability {
     }
 }
 
+/// キャッシュ世代から数えない世代の履歴（Issue #3949）。メモリを抑えるため、保持数が
+/// [`CACHE_NEUTRAL_HISTORY_MAX`] を超えたら古い側を `offset`（累積数）へ畳む。
+#[derive(Default)]
+pub(crate) struct CacheNeutralGenerations {
+    /// 畳んでいない世代（昇順）。
+    generations: Vec<u64>,
+    /// 畳んだ世代の個数。
+    offset: u64,
+    /// 畳んだ世代の最大値。これより古いスナップショットは `cache_generation` が失効側へ倒す。
+    folded_upto: u64,
+}
+
+/// [`CacheNeutralGenerations`] が個別に保持する世代数の上限。
+const CACHE_NEUTRAL_HISTORY_MAX: usize = 4096;
+
 /// `redb::Database` を保持する永続化層のハンドル。
 ///
 /// wire-server の接続ハンドラや検索カーネルからは直接ではなく、このハンドルを介して
@@ -858,6 +873,11 @@ pub struct Storage {
     /// refresh が検知する材料になる。プロセス内だけの状態で永続化しない（redb は単一プロセスが占有し、
     /// 再起動後は全セッションが開始時にロードし直すため）。
     function_generations: std::sync::Mutex<std::collections::HashMap<Box<str>, u64>>,
+    /// キャッシュの有効性を判断する世代から「数えない」ストレージ世代（昇順。Issue #3949）。matview 掃除の
+    /// commit が変更ログの LSN 採番のために進めた世代を登録し、[`Storage::cache_generation`] が差し引く。
+    /// 消すのは読み手が到達しない旧世代だけなので、無関係なテナントのキャッシュを失効させない。
+    /// プロセス内だけの状態で永続化しない（キャッシュ自体がプロセス内で、再起動後は空から始まる）。
+    cache_neutral_generations: std::sync::Mutex<CacheNeutralGenerations>,
     /// 書き込みトランザクション取得（autocommit・明示トランザクション双方）が
     /// [`Self::writer_gate`] を待つ上限（既定 30 秒）。超過時は
     /// [`StorageError::WriteLockTimeout`]（`55P03`）を返す。
@@ -962,6 +982,7 @@ impl Storage {
             sequence_allocator: Default::default(),
             temp_scoped: false,
             function_generations: Default::default(),
+            cache_neutral_generations: Default::default(),
             write_lock_wait: DEFAULT_WRITE_LOCK_WAIT,
             commit_log: Some(std::sync::Arc::new(commit_log::CommitLog::new())),
             change_log: None,
@@ -1647,6 +1668,58 @@ impl Storage {
     pub(crate) fn current_generation(&self) -> Result<u64> {
         let read_txn = self.db.begin_read()?;
         current_generation_in_txn(&read_txn)
+    }
+
+    /// キャッシュ（prefilter 等）の有効性を判断する世代。[`Self::current_generation`] から、掃除の commit が
+    /// LSN 採番のためだけに進めた世代（[`Self::note_cache_neutral_generation`]）を差し引く。変更ログの LSN・
+    /// commit 記録の判定には使わず（それらは [`Self::current_generation`]）、キャッシュの構築時と照合時の双方で
+    /// 本メソッド（または [`Self::cache_generation_in_txn`]）を使う。
+    pub(crate) fn cache_generation(&self) -> Result<u64> {
+        let read_txn = self.db.begin_read()?;
+        self.cache_generation_in_txn(&read_txn)
+    }
+
+    /// [`Self::cache_generation`] の読み取りトランザクション指定版（スキーマ等と同一スナップショットで読む用）。
+    pub(crate) fn cache_generation_in_txn(&self, read_txn: &redb::ReadTransaction) -> Result<u64> {
+        let raw = current_generation_in_txn(read_txn)?;
+        // 登録は commit の可視化より前に済むため、読んだ世代以下の登録は必ず揃っている。
+        let neutral = self
+            .cache_neutral_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 圧縮済みの範囲より古いスナップショットは差し引き数を復元できない。一致しえない値を返し、
+        // キャッシュを必ず失効側（再構築）へ倒す（fail-closed）。
+        if raw < neutral.folded_upto {
+            return Ok(u64::MAX);
+        }
+        let skipped = neutral.offset + neutral.generations.partition_point(|g| *g <= raw) as u64;
+        Ok(raw.saturating_sub(skipped))
+    }
+
+    /// 世代 `generation` の commit が読み手に到達する内容を変えないことを登録する（掃除の commit 専用）。
+    /// commit の準備段の最後（以後 `Err` を返さない地点）で、commit が可視になる前に呼ぶ。commit されない世代を
+    /// 登録すると、次の通常 commit の世代と重なってキャッシュが失効しなくなる（fail-open）ため。
+    pub(crate) fn note_cache_neutral_generation(&self, generation: u64) {
+        let mut neutral = self
+            .cache_neutral_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if neutral
+            .generations
+            .last()
+            .is_none_or(|last| *last < generation)
+        {
+            neutral.generations.push(generation);
+            // 履歴を無期限に保持しない: 上限を超えた古い側を累積数へ畳む。
+            if neutral.generations.len() > CACHE_NEUTRAL_HISTORY_MAX {
+                let drop_n = neutral.generations.len() - CACHE_NEUTRAL_HISTORY_MAX / 2;
+                let folded: Vec<u64> = neutral.generations.drain(..drop_n).collect();
+                neutral.offset += folded.len() as u64;
+                if let Some(last) = folded.last() {
+                    neutral.folded_upto = *last;
+                }
+            }
+        }
     }
 
     /// テナント ID・行 ID を指定して 1 行取得する（スナップショット読み取り。対象
@@ -3916,6 +3989,7 @@ mod tests {
                 sequence_allocator: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
+                cache_neutral_generations: Default::default(),
                 write_lock_wait: DEFAULT_WRITE_LOCK_WAIT,
                 commit_log: None,
                 change_log: None,
@@ -3989,6 +4063,7 @@ mod tests {
                 sequence_allocator: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
+                cache_neutral_generations: Default::default(),
                 write_lock_wait: DEFAULT_WRITE_LOCK_WAIT,
                 commit_log: None,
                 change_log: None,
@@ -4058,6 +4133,7 @@ mod tests {
                 sequence_allocator: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
+                cache_neutral_generations: Default::default(),
                 write_lock_wait: DEFAULT_WRITE_LOCK_WAIT,
                 commit_log: None,
                 change_log: None,
@@ -4107,6 +4183,7 @@ mod tests {
                 sequence_allocator: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
+                cache_neutral_generations: Default::default(),
                 write_lock_wait: DEFAULT_WRITE_LOCK_WAIT,
                 commit_log: None,
                 change_log: None,
