@@ -2949,3 +2949,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 入口の拒否を外し、受理範囲を素の `EXPLAIN` と同じ述語（`post_ddl_explain_verbose_target_allowed`）へ揃えた。`output:` の列導出は writer の経路（#3776 で結線済み）から共有 write txn を読む。述語を満たさない形は `verbose_lines` の多重防御で固定文言の `0A000`。
 - 新設テスト: `sql_t40_up/sql4044_txn_explain_verbose_cte.rs`。`sql3776` と wire の `sql3776` の拒否固定を受理へ更新した。設計記録は `explicit-transaction.md` の「#4044 の実装記録」。
 - 対象外: `USING PLAN` の VERBOSE は #4045、拡張クエリ・wire の行列は #4049・#4051、中断は #4048、ビュー・matview は #3769。
+
+## #4045 DDL 済みの Tx の `USING PLAN` 検索の `EXPLAIN (VERBOSE)`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- autocommit が受理する形のため、入口の述語（`post_ddl_explain_verbose_target_allowed`）から `USING PLAN` の除外を外した。`output:` の列は Describe と共有の `describe_using_plan_columns` を、共有 write txn のスキーマで `verbose_lines` から呼んで導く。Describe の writer ゲートは広げず、他の writer 呼び出し元の `USING PLAN` は固定文言の `0A000` のまま。
+- 新設テスト: `sql_t40_up/sql4045_txn_explain_verbose_using_plan.rs`。設計記録は `explicit-transaction.md` の「#4045 の実装記録」。
+- 対象外: 中断・世代キャッシュの網羅は #4048、束縛ロールの行列は #4049、wire の網羅は #4051、ビュー・matview は #3769、`removed`・`schema_changed`・guarded は #3693・#3700・#3713。

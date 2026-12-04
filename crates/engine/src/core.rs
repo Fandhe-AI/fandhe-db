@@ -14358,6 +14358,29 @@ impl EngineCore {
         )
     }
 
+    /// `USING PLAN` の `SELECT` の結果列を、表スキーマだけから導く（LLM 展開・再埋め込みの I/O は起こさない純粋な束縛）。
+    /// Describe の `Statement::Select` 腕と、DDL 済み Tx の `EXPLAIN (VERBOSE)` の `output:`（`verbose_lines`。Issue #4045）
+    /// が共有する。スキーマの読み取り源は呼び出し側が決める（共有 write txn か確定済みカタログ）ため世代キャッシュを経由しない（V4）。
+    /// 検証は `sql::using_plan::pre_check_bindable` が I/O 前に行う `bind_projection` と同じ経路で、投影列は LLM 展開結果に依存しない。
+    pub(super) fn describe_using_plan_columns(
+        session: &crate::sql::mode::SessionState,
+        validated: &crate::sql::allowlist::ValidatedStatement,
+        schema: &crate::catalog::TableSchema,
+    ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
+        if let Some(literal) = validated.search_mode() {
+            crate::sql::mode::SearchMode::parse_literal(literal)?;
+        }
+        crate::sql::parser::vector_column(schema)?;
+        let mut node_budget = crate::sql::udf_call::MAX_EXPR_NODES;
+        let projection = crate::sql::parser::bind_projection(
+            validated.projection(),
+            schema,
+            session.udfs(),
+            &mut node_budget,
+        )?;
+        Ok(crate::sql::describe::projected_columns(&projection, schema))
+    }
+
     /// [`Self::describe_parsed_in_session_snap`] の本体。`latest_snap` は、`BEGIN` 時点ではなく最新のカタログで
     /// 列を導く文（`USING PLAN` の SELECT。実行が自前で確定スナップショットを開く）に使う、呼び出し側が開いた最新の
     /// 確定済みスナップショット（`None` なら各照会が開く）。Describe(S)（`describe_prepared_in_*`）が、権限判定と
@@ -14368,7 +14391,8 @@ impl EngineCore {
     /// 確定済みスナップショットではなく共有 write txn から引き、重ね見には頼らない。読み取り源を write txn に
     /// 結線していない文の形（読み取り文以外・`USING PLAN`・再帰 CTE・評価後射影形ビュー・集合返却関数・
     /// matview など。具体型のスナップショットを要する）は、確定済みカタログの古い内容で束縛しないよう
-    /// `0A000` で拒否する（fail-closed。受け皿は #3533）。
+    /// `0A000` で拒否する（fail-closed。受け皿は #3533）。`USING PLAN` もこのゲートでは拒否のままで、
+    /// DDL 済み Tx の `EXPLAIN (VERBOSE)` だけは `describe_using_plan_columns` を別経路で呼んで結線する（Issue #4045）。
     #[allow(clippy::too_many_arguments)]
     fn describe_parsed_in_session_src(
         &self,
@@ -15139,27 +15163,10 @@ impl EngineCore {
                     return Ok(Some(crate::sql::describe::scan_columns(&bound, &schema)?));
                 }
                 if validated.using_plan().is_some() {
-                    // `USING PLAN`: LLM 展開・再埋め込み（`plan_query`・
-                    // `Embedder::embed_batch`）は行わず、投影列の束縛のみを行う
-                    // （`sql::using_plan::pre_check_bindable` が I/O 前に行う
-                    // 検証の一部——`bind_projection` 呼び出し——と同じ経路。
-                    // 投影列自体は LLM 展開結果に依存しないため、この検証だけで
-                    // Describe の結果列を確定できる）。
-                    if let Some(literal) = validated.search_mode() {
-                        crate::sql::mode::SearchMode::parse_literal(literal)?;
-                    }
-                    crate::sql::parser::vector_column(&schema)?;
-                    let mut node_budget = crate::sql::udf_call::MAX_EXPR_NODES;
-                    let projection = crate::sql::parser::bind_projection(
-                        validated.projection(),
-                        &schema,
-                        session.udfs(),
-                        &mut node_budget,
-                    )?;
-                    Ok(Some(crate::sql::describe::projected_columns(
-                        &projection,
-                        &schema,
-                    )))
+                    // `USING PLAN` の列導出は helper へ（`EXPLAIN (VERBOSE)` の writer 経路と共有。Issue #4045）。
+                    Ok(Some(Self::describe_using_plan_columns(
+                        session, validated, &schema,
+                    )?))
                 } else {
                     // `USING MODE` の解決（クエリ句 > セッション変数）は結果列に
                     // 影響しないため Describe では不要——ただし `bind_in_session`
