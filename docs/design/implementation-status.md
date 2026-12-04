@@ -2751,6 +2751,15 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テストは `sql3967_txn_data_modifying_cte.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の簡易クエリの拒否固定を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3967 の実装記録」。
 - 対象外: 拡張クエリ・トリガの発火の検証は #3691、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
 
+## Issue #3969（DDL 済みの Tx のデータ変更 CTE の拡張クエリ。SQL-63・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- DDL 済みの Tx のデータ変更 CTE の拡張クエリ（Describe(S)・Describe(P)・Bind の再解決・Execute）を受理する。Describe の導出を共有 write txn にそろえ（`describe_dm_cte_in_txn_writer`。書き込み・台帳・世代キャッシュへの登録なし）、Parse の基準列も同じ導出で刻印する。writer を返さない Tx は固定文言の `0A000`（fail-closed）。
+- `simple_query_only_after_ddl_form` の対象を外した（ゲートの解除と writer 結線は同じコミット）。
+- 新設テストは `sql3969_txn_dm_cte_extended.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3969 の実装記録」。
+- 対象外: トリガの発火は #3968 で受理済み、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713、一時表の経路は #3691。PG17 実機照合は未実施。
+
 ## Issue #3866（test(engine): matview の一意索引の 3 テナントの越境を固定しセキュリティ監査を通す。親 #3730。TABLE-42・RLS-10 (b) のポインタ）
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。本番コードは変更しない（テストと設計記録のみ）。
