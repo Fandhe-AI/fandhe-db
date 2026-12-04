@@ -266,6 +266,9 @@ pub(crate) struct MaterializationExecutor {
     /// テスト専用: 残りの回数だけ、走査・失敗への移行を保存の失敗にする。
     #[cfg(test)]
     storage_faults: std::sync::atomic::AtomicU32,
+    /// テスト専用: 残りの回数だけ、失敗への移行の比較つき書き換え（txn を開いた後）を保存の失敗にする。
+    #[cfg(test)]
+    cas_faults: std::sync::atomic::AtomicU32,
 }
 
 /// テスト専用: 文脈キーごとの注入関数。
@@ -289,6 +292,8 @@ impl MaterializationExecutor {
             injection: Mutex::new(None),
             #[cfg(test)]
             storage_faults: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            cas_faults: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -433,8 +438,8 @@ impl EngineCore {
             .storage
             .db()
             .begin_read()
-            .map_err(|_| ())
-            .and_then(|rt| if injected { Err(()) } else { Ok(rt) })
+            .map_err(|_| true)
+            .and_then(|rt| if injected { Err(true) } else { Ok(rt) })
             .and_then(|rt| {
                 list_marks_page_in(
                     &rt,
@@ -443,13 +448,17 @@ impl EngineCore {
                     batch.cursor.as_ref(),
                     MAX_MARK_PAGE,
                 )
-                .map_err(|_| ())
+                // 一時的な失敗（真）だけを再試行する。入力の範囲外など永続的な失敗は保持しても直らない。
+                .map_err(|e| super::matview_job::read_failure(&e) == JobFailure::Storage)
             });
         let mut st = exec.lock();
         let page = match page {
             Ok(p) => p,
-            Err(()) => {
+            Err(retryable) => {
                 st.log(LOG_SCAN_FAILED);
+                if !retryable {
+                    return;
+                }
                 // 一時障害で印を取りこぼさないよう、成功するまでバックオフ（上限で固定）付きで保持する。
                 // 走査は評価ジョブの再試行上限の対象にしない（回復後に Pending の印を処理できるようにする）。
                 let attempts = batch.attempts.saturating_add(1);
@@ -615,7 +624,17 @@ impl EngineCore {
             }
             Err(_) => return Err(JobFailure::Storage),
         };
-        match mark_failed_if_matches_in_txn(&txn, &item.name, item.lineage, &item.context) {
+        #[cfg(test)]
+        let cas = if self.take_test_cas_fault() {
+            Err(crate::catalog::CatalogError::Backend(redb::Error::from(
+                redb::StorageError::Io(std::io::Error::other("injected")),
+            )))
+        } else {
+            mark_failed_if_matches_in_txn(&txn, &item.name, item.lineage, &item.context)
+        };
+        #[cfg(not(test))]
+        let cas = mark_failed_if_matches_in_txn(&txn, &item.name, item.lineage, &item.context);
+        match cas {
             Ok(MarkCas::Applied) => {
                 crate::recovery::commit_boundary::commit(txn).map_err(|_| JobFailure::Storage)
             }
@@ -623,7 +642,9 @@ impl EngineCore {
                 drop(txn);
                 Ok(())
             }
-            Err(_) => Err(JobFailure::Corrupt),
+            // 破損（decode 不能）だけを `Corrupt` にし、ストレージの失敗は `Storage` のまま返して
+            // `run_transition` の再試行（要求を保持してバックオフ）へ回す（捨てると印が待ちのまま残る）。
+            Err(e) => Err(super::matview_job::read_failure(&e)),
         }
     }
 
@@ -635,6 +656,24 @@ impl EngineCore {
             .storage_faults
             .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
             .is_ok()
+    }
+
+    /// テスト専用: 残りの注入回数があれば 1 つ消費して真（比較つき書き換えの保存の失敗）。
+    #[cfg(test)]
+    fn take_test_cas_fault(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.materialization_executor
+            .cas_faults
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    /// テスト専用: 次の `n` 回の失敗への移行の比較つき書き換えを保存の失敗にする。
+    #[cfg(test)]
+    pub(crate) fn inject_materialization_cas_faults_for_test(&self, n: u32) {
+        self.materialization_executor
+            .cas_faults
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// テスト専用: 次の `n` 回の走査・失敗への移行を保存の失敗にする。

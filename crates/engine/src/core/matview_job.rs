@@ -106,11 +106,16 @@ pub(crate) enum JobFailure {
     Storage,
 }
 
-/// 読み取り側の `CatalogError` を失敗の種類へ写す（文言は捨てる）。
-fn read_failure(e: &CatalogError) -> JobFailure {
+/// 読み取り側（・印の比較つき書き換え）の `CatalogError` を失敗の種類へ写す（文言は捨てる）。
+/// 再試行で直りうる一時的な失敗（backend・中断・writer 待ちの超過）だけを `Storage` にし、それ以外は
+/// 再試行しても変わらない永続的な失敗として `Corrupt` にする（実行器の失敗への移行が `Storage` を
+/// 成功まで保持するため、永続的な失敗を `Storage` にすると要求が枠を占有し続ける）。
+pub(super) fn read_failure(e: &CatalogError) -> JobFailure {
     match e {
-        CatalogError::CorruptSchema(_) => JobFailure::Corrupt,
-        _ => JobFailure::Storage,
+        CatalogError::Backend(_)
+        | CatalogError::Interrupted(_)
+        | CatalogError::WriteLockTimeout => JobFailure::Storage,
+        _ => JobFailure::Corrupt,
     }
 }
 

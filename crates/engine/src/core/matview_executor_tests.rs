@@ -606,3 +606,26 @@ fn transition_storage_error_is_retried() {
         .materialization_log_for_test()
         .contains(&LOG_FAIL_MARK_FAILED));
 }
+
+/// 比較つき書き換え（txn を開いた後）の保存の失敗は破損へ変えず、要求を保持して再試行し、印が「失敗」へ移る（Issue #3941）。
+#[test]
+fn transition_cas_storage_error_is_retried() {
+    let lim = MaterializationJobLimits::new(2, Duration::from_secs(60), 1, Duration::ZERO)
+        .expect("limits");
+    let (core, _g, lineage) = setup("exec-cas-retry", lim);
+    seed(&core.storage, "bob", 20, "b2");
+    seed(&core.storage, "bob", 21, "b3");
+    core.enqueue_materialization("mv", lineage);
+    while core.materialization_queue_lens_for_test().2 == 0 {
+        core.run_materialization_cycle(Duration::ZERO);
+    }
+    core.inject_materialization_cas_faults_for_test(2);
+    assert_eq!(drain(&core), MaterializationCycle::Idle);
+    assert_eq!(
+        mark_state(&core, lineage, "bob"),
+        Some((MarkState::Failed, lineage.version))
+    );
+    assert!(core
+        .materialization_log_for_test()
+        .contains(&LOG_FAIL_MARK_FAILED));
+}
