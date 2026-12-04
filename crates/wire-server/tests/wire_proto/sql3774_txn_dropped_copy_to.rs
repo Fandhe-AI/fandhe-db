@@ -1,7 +1,7 @@
 //! `dropped` の Tx（表・索引を DROP した明示 Tx）の簡易クエリ `COPY ... TO STDOUT`（SQL-80・WIRE-17・WIRE-20 の
 //! ポインタ、Issue #3774。設計記録: `docs/design/explicit-transaction.md`「#3774 の実装記録」）を、生バイトの
 //! wire クライアント越しに検証する結合テスト。psql 形（`CopyOutResponse`・`CopyData`・`CopyDone`・`CommandComplete`）、
-//! `WITH` オプションのバイト列、複数文メッセージの暗黙 Tx、拡張クエリの `COPY TO`（`dropped` では従来どおり `0A000`）を固定する。
+//! `WITH` オプションのバイト列、複数文メッセージの暗黙 Tx、拡張クエリの `COPY TO`（`dropped` でも Issue #4046 で受理）を固定する。
 //! `sql3773_txn_dropped_copy_from.rs` と同じ流儀。
 
 use crate::common;
@@ -211,15 +211,16 @@ fn implicit_tx_failed_copy_to_rolls_back_the_drop() {
     expect_tag(&mut stream, "DROP TABLE u;", "DROP TABLE", b'I');
 }
 
-/// 拡張クエリの `COPY TO`（`dropped`）は従来どおり `0A000`: `CopyOutResponse` を送らず、Tx は `E`。
-// tracked: #3694
+/// 拡張クエリの `COPY TO`（`dropped`）は Issue #4046 で受理: `CopyOutResponse`・`CopyData` のバイト列・`CopyDone`・タグが
+/// 簡易クエリと一致し、Tx は `T` のまま。
 #[test]
-fn extended_copy_to_after_drop_stays_rejected() {
+fn extended_copy_to_after_drop_matches_the_simple_query() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
     seed_rows(&mut stream);
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(&mut stream, "DROP INDEX t_body;", "DROP INDEX", b'T');
+    let simple = copy_out(&mut stream, "COPY t TO STDOUT;", b'T');
     send_length_prefixed_message(&mut stream, b'P', &parse_body("", "COPY t TO STDOUT", 0));
     send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
     send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
@@ -228,7 +229,10 @@ fn extended_copy_to_after_drop_stays_rejected() {
     assert_eq!(kind, b'1', "ParseComplete");
     let (kind, _) = read_message(&mut stream);
     assert_eq!(kind, b'2', "BindComplete");
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
-    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+    let extended = read_copy_out(&mut stream, "extended");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    assert_eq!(extended, simple);
+    assert_eq!(extended.2, b"1\ta\n2\tb\n");
+    assert_eq!(extended.3, "COPY 2");
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
 }

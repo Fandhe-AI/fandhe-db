@@ -1757,7 +1757,7 @@ impl EngineCore {
         // Issue #3723（SQL-80 のポインタ。簡易クエリは #3550）: DDL を積んだ Tx の拡張クエリの `COPY` は、portal の
         // Bind 時の版（`prepared`）を現在の Tx の版と照合し、通常の文と同じゲート（版の食い違い・束縛ロール・SCHEMA 配下の
         // 関係の作成）の後に、簡易クエリと同じ範囲（`check_post_ddl_copy`）だけ受理する。準備済み文を持たない portal は
-        // DDL 済みの Tx では拒否する（fail-closed）。呼び出し元（`extended_query::execute_portal`）は失敗を Tx の中断として扱う。
+        // DDL 済みの Tx では拒否する（fail-closed）。`dropped` の Tx も同じ範囲で受理する（Issue #4046）。呼び出し元（`extended_query::execute_portal`）は失敗を Tx の中断として扱う。
         let is_copy = matches!(parsed.peel_session_route(), ParsedSql::Copy(_));
         // 失敗した Tx の `COPY` は、版・宛先の照合・pin の設定を含めて判定を丸ごと省く（`execute_prepared_in_txn_unscrubbed`
         // と同じ順序）。`Failed` では `catalog_view()` が空・`has_ddl()` が偽になり、Bind 時の版や宛先が確定済みカタログとの
@@ -1770,8 +1770,8 @@ impl EngineCore {
         if is_copy {
             super::txn_ddl::check_prepared_portal_after_ddl(session, txn, prepared, parsed)?;
             super::txn_ddl::check_post_ddl_copy(txn)?;
-            // 拡張クエリは `dropped` で拒否のまま（簡易クエリは #3773・#3774 で受理。受け皿は親 #3694）。
-            super::txn_ddl::check_extended_copy_after_drop(txn)?;
+            // `dropped` は簡易クエリ（#3773・#3774）と同じ範囲で拡張クエリも受理する（Issue #4046）。宛先の再解決は
+            // 下の重ね見の区間で write txn を読み、確定済みカタログへ落とさない（消した関係は `42P01`）。
         }
         // 宛先の再計算は、Bind 時の記録と同じ読み取り源（DDL 済みの Tx では write txn 上の重ね見）で行う。重ね見の無い
         // 区間で引くと、同じ Tx で作った表が見えず Bind 時と食い違う（偽の `0A000`・`42P01`）。張れなければ拒否する。
