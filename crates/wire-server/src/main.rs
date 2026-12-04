@@ -218,6 +218,10 @@
 //! engine の `Storage::enable_change_log` で有効にする。一度有効にした DB をフラグなしで起動すると、LSN の欠落を
 //! 作らないよう固定文言で起動エラーにする（fail-closed。`change_log_opt`。`docs/design/change-log-pitr.md`）。
 //!
+//! matview の掃除ジョブ（TABLE-42・Issue #3949。フラグなし）: 常駐スレッド `matview-cleanup`（`matview_cleanup`）が、
+//! 起動直後と固定の周期（60 秒）で、DROP 系が書いた掃除要求を起点に旧世代の実体・印を分割 commit で消す。
+//! 読み取りレプリカでは起動しない。起動に成功しても stderr には何も出さない（`docs/design/matview-materialization-boundary.md`）。
+//!
 //! `--change-log-archive-dir <dir>`・`--change-log-retain-records <n>`・`--change-log-archive-interval-secs <n>`:
 //! 変更ログのアーカイブ先・保持件数・書き出し周期。`--change-log` が前提で、保持・周期はアーカイブ先が前提。保持の
 //! 既定は刈り込まない。常駐スレッドが周期的に書き出し（`change_log_archive`）、`change-log-verify` サブコマンドが
@@ -3540,6 +3544,14 @@ fn run_server(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         engine::log_stderr!("wire-server: read replica mode (writes are rejected)");
+    }
+
+    // Issue #3949: matview の掃除ジョブ（DROP 系が書いた掃除要求を起点に、旧世代の実体・印を分割 commit で消す）を
+    // 常駐させる。起動直後に 1 巡、以降は固定の周期で回す。読み取りレプリカでは起動しない。スレッドを作れなければ
+    // 起動を拒否する（fail-closed）。起動に成功したときは何も出さない（既存の起動ログをビット同一に保つ）。
+    if let Err(e) = wire_server::matview_cleanup::start_if_enabled(&core) {
+        engine::log_stderr!("wire-server: failed to start the matview cleanup thread: {e}");
+        return ExitCode::FAILURE;
     }
 
     // `guarded.bind()` は検証済みの数値アドレスへ直接 bind し、`bind_addr`

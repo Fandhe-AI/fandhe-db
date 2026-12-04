@@ -63,6 +63,9 @@ mod ctas_exec;
 mod matview_exec;
 // 1 文脈の実体化ジョブの本体（TABLE-42・Issue #3940。結線は #3941）。
 mod matview_job;
+// 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
+mod matview_cleanup;
+pub use matview_cleanup::MatviewCleanupCycle;
 // 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
 mod refresh_param_diag;
 mod row_lock_exec;
@@ -127,6 +130,9 @@ mod matview_unique_validity_tests;
 // DROP・連鎖削除が実体を消さず掃除要求を書くことを 3 テナントで検証する（TABLE-42・Issue #3947）。
 #[cfg(test)]
 mod matview_drop_cleanup_tests;
+// 掃除ジョブが旧世代の実体・印を分割 commit で消すことを 3 テナントで検証する（TABLE-42・Issue #3949）。
+#[cfg(test)]
+mod matview_cleanup_tests;
 // VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
 mod view_precheck_source_tests;
@@ -901,7 +907,7 @@ impl PrefilterCache {
         // 「不一致」と誤判定して破棄してしまう（fail-closed の意図に反する誤破棄）。
         // ロック保持中に読む値なら、この呼び出し内で以降エントリが変化しないことを
         // 保証できる。
-        let current_generation = storage.current_generation().ok()?;
+        let current_generation = storage.cache_generation().ok()?;
         let position = guard
             .entries
             .iter()
@@ -974,7 +980,7 @@ impl PrefilterCache {
         // stale になった挿入が、別スレッドが直前に挿入した現在世代の有効エントリを
         // 上書き・削除する経路を断つ（型ドキュメント参照）。ロック保持中に読むため、
         // 以降のこの関数内の判定と齟齬が生じない。
-        let Ok(current_generation) = storage.current_generation() else {
+        let Ok(current_generation) = storage.cache_generation() else {
             return None;
         };
         if snapshot.built_generation() != current_generation {
@@ -1169,7 +1175,7 @@ impl DictionaryCache {
         // 世代はロック取得後に読み直す（`PrefilterCache::lookup` と同じ理由。
         // ロック取得前に読むとロック待機中の他スレッドの挿入を誤って「不一致」と
         // 判定しうる）。
-        let current_generation = storage.current_generation().ok()?;
+        let current_generation = storage.cache_generation().ok()?;
         let position = guard
             .entries
             .iter()
@@ -1234,7 +1240,7 @@ impl DictionaryCache {
             return None;
         };
 
-        let Ok(current_generation) = storage.current_generation() else {
+        let Ok(current_generation) = storage.cache_generation() else {
             return None;
         };
         if built_generation != current_generation {
@@ -1759,6 +1765,9 @@ pub struct EngineCore {
     /// 差し替えは [`Self::with_materialization_contexts`] のみ（起動時 1 回）。クライアントの
     /// 申告値は使わず、認証構成から導出した文脈だけを注入する。
     materialization_contexts: Option<std::sync::Arc<Vec<PolicyContext>>>,
+    /// matview の掃除ジョブの状態（カーソル・ログの重複抑止・1 txn の削除件数の上限。TABLE-42・Issue #3949）。
+    /// 動かすのは wire-server の常駐スレッド（[`Self::run_matview_cleanup_cycle`]）だけ。
+    matview_cleanup: matview_cleanup::MatviewCleanupState,
     /// 述語形 UPDATE／DELETE の分割実行（Issue #1128・ADR `docs/design/partitioned-dml.md`
     /// §15.2）のチャンク幅・走査予算・writer 保持時間。差し替えは
     /// [`Self::with_partitioned_dml_limits`] のみ（起動時に 1 回）。
@@ -3874,6 +3883,7 @@ impl EngineCore {
             wasm_limits: crate::wasm_udf::SandboxLimits::default(),
             result_limits: crate::result_limits::ResultLimits::default(),
             materialization_contexts: None,
+            matview_cleanup: matview_cleanup::MatviewCleanupState::new(),
             partitioned_dml_limits: crate::sql::parser::PartitionedDmlLimits::default(),
             dictionary_cache: DictionaryCache::new(),
             dictionary_config: crate::dictionary::DictionaryConfig::default(),
@@ -5109,7 +5119,7 @@ impl EngineCore {
             // 常に `schema` を取得した時点の世代と一致することを保証する。
             let schema_read_txn = self.storage.db().begin_read().map_err(StorageError::from)?;
             let schema = crate::catalog::get_table_schema_in_txn(&schema_read_txn, table)?;
-            let built_generation = crate::storage::current_generation_in_txn(&schema_read_txn)?;
+            let built_generation = self.storage.cache_generation_in_txn(&schema_read_txn)?;
             // RLS-13（Issue #2276）: 拒否判定も同じスナップショットで行う。以後の ENABLE の commit は世代を
             // 進めるため、下の世代確認でこの回の辞書を破棄して再試行し、再試行で改めて拒否される。
             crate::sql::row_policy::reject_if_policies_apply(&schema_read_txn, ctx, table)
@@ -5169,7 +5179,7 @@ impl EngineCore {
             // うる。ここで不一致を検出したら、その回の `rows`/`schema` を丸ごと
             // 破棄し、最新スナップショットを取り直して再試行する（不完全な辞書を
             // 正規の結果として返さない）。
-            let observed_generation = self.storage.current_generation()?;
+            let observed_generation = self.storage.cache_generation()?;
             if observed_generation != built_generation {
                 continue;
             }
@@ -25903,7 +25913,7 @@ mod tests {
         let ctx_b = PolicyContext::new("tenant-b").expect("valid tenant");
 
         // 世代 G0 時点の辞書を構築しておく（まだキャッシュへは挿入しない）。
-        let stale_generation = core.storage.current_generation().expect("read generation");
+        let stale_generation = core.storage.cache_generation().expect("read generation");
         let stale_dictionary =
             crate::dictionary::DictionaryBuilder::new(core.dictionary_config.clone()).finish();
         let stale_bytes = stale_dictionary.approx_heap_bytes();

@@ -155,8 +155,7 @@ pub(crate) fn record_cleanup_request_in_txn(
 }
 
 /// 点読み: 鍵（名前・世代）の要求を `get` 1 回で読む。表が無い・要求が無ければ `None`（表を作らない）。
-/// decode できない値は `CorruptSchema`（固定文言）。結線先: #3949（掃除ジョブ）。
-#[cfg_attr(not(test), allow(dead_code))]
+/// decode できない値は `CorruptSchema`（固定文言）。結線先: #3949（掃除ジョブ。結線済み）。
 pub(crate) fn read_cleanup_request_in<S: ReadSource>(
     src: &S,
     name: &str,
@@ -171,6 +170,83 @@ pub(crate) fn read_cleanup_request_in<S: ReadSource>(
     let part = generation.to_be_bytes();
     let found = table.get((name, part.as_slice()))?;
     found.map(|g| decode_request(g.value())).transpose()
+}
+
+/// 掃除の段階の復号（再開位置の 1 バイト目）。空・0・壊れた再開位置は `None`（呼び出し側が段階 1 からやり直す）。
+/// 段階の意味は `cleanup_job` が決める。
+pub(crate) fn decode_stage(progress: &CleanupProgress) -> Option<u8> {
+    match progress.0.first() {
+        Some(&b) if b >= 1 => Some(b),
+        _ => None,
+    }
+}
+
+/// 段階を再開位置（1 バイト）へ符号化する。
+pub(crate) fn encode_stage(stage: u8) -> CleanupProgress {
+    CleanupProgress(vec![stage])
+}
+
+/// 既存の要求の再開位置だけを書き換える（掃除ジョブの進捗の保存。Issue #3949）。要求・表が無ければ何もしない
+/// （表を作らない）。鍵が範囲外は `Err`。書き込みは呼び出し元の write txn の中で `open_table_logged` により行う。
+pub(crate) fn update_cleanup_progress_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    generation: u64,
+    progress: &CleanupProgress,
+) -> Result<()> {
+    check_key(name, generation)?;
+    if progress.0.len() > MAX_PROGRESS_LEN {
+        return Err(invalid("matview cleanup progress out of range"));
+    }
+    let part = generation.to_be_bytes();
+    let present = match ReadSource::open_table(write_txn, CLEANUP_REQUESTS_TABLE) {
+        Ok(t) => t.get((name, part.as_slice()))?.is_some(),
+        Err(redb::TableError::TableDoesNotExist(_)) => false,
+        Err(e) => return Err(e.into()),
+    };
+    if !present {
+        return Ok(());
+    }
+    let mut table = write_txn.open_table_logged(CLEANUP_REQUESTS_TABLE)?;
+    let value = encode_request(progress);
+    table.insert((name, part.as_slice()), value.as_slice())?;
+    Ok(())
+}
+
+/// 要求を消す（掃除ジョブが、実体と印が無くなった txn で同時に消す。Issue #3949）。無ければ・表が無ければ何もしない
+/// （表を作らない）。
+pub(crate) fn remove_cleanup_request_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    generation: u64,
+) -> Result<()> {
+    check_key(name, generation)?;
+    let part = generation.to_be_bytes();
+    let present = match ReadSource::open_table(write_txn, CLEANUP_REQUESTS_TABLE) {
+        Ok(t) => t.get((name, part.as_slice()))?.is_some(),
+        Err(redb::TableError::TableDoesNotExist(_)) => false,
+        Err(e) => return Err(e.into()),
+    };
+    if present {
+        let mut table = write_txn.open_table_logged(CLEANUP_REQUESTS_TABLE)?;
+        table.remove((name, part.as_slice()))?;
+    }
+    Ok(())
+}
+
+/// 現行の世代を指す要求など、[`record_cleanup_request_in_txn`] が拒否する要求を生で書く（掃除ジョブの fail-closed の
+/// テスト専用。拒否を迂回する旨をテストが明記する）。
+#[cfg(test)]
+pub(crate) fn insert_raw_request_for_test(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    generation: u64,
+) -> Result<()> {
+    let part = generation.to_be_bytes();
+    let mut table = write_txn.open_table_logged(CLEANUP_REQUESTS_TABLE)?;
+    let value = encode_request(&CleanupProgress::default());
+    table.insert((name, part.as_slice()), value.as_slice())?;
+    Ok(())
 }
 
 /// 整合検査用: decode できる要求があるときだけ `true`。表・要求が無い、鍵が範囲外、値が decode できない場合は
@@ -195,8 +271,7 @@ pub(crate) fn cleanup_request_covers_in<S: ReadSource>(
 
 /// 列挙: 表全体を (名前・世代) 順に `after` の次から最大 `limit` 件（1〜[`MAX_REQUEST_PAGE`] に丸める。0 は `Err`）
 /// 返す。結果のメモリは `limit` に比例する。続きがあるときだけ `next` を返す。破損した項目は
-/// [`ListedRequest::Undecodable`] として返し、列挙を止めない。表が無ければ空（表を作らない）。結線先: #3949・#3950。
-#[cfg_attr(not(test), allow(dead_code))]
+/// [`ListedRequest::Undecodable`] として返し、列挙を止めない。表が無ければ空（表を作らない）。結線先: #3949（掃除ジョブ。結線済み）・#3950。
 pub(crate) fn list_cleanup_requests_page_in<S: ReadSource>(
     src: &S,
     after: Option<&RequestCursor>,
