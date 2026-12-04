@@ -3027,7 +3027,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
   - `refresh_prepared_src_view`（版が古い文の再 Parse の直後・列の導出の前。引数 `describe_gate`）: 4 形が束縛エラー（`42703` 等）や基準列の不一致に化けず、簡易クエリと同じ `0A000` になる。Tx 外の呼び出し元は `None` を渡す。
 - **各段の結果**（4 形・DDL 済みの Tx）: Parse は従来どおり成功（基準列は `.ok()` で保存。利用者からは観測できない）→ Describe(S)・Bind は `0A000`（wire では ErrorResponse の後 Sync で `ReadyForQuery` `E`）→ Execute を engine から直接呼んでも `0A000`。
 - **一時表の経路**: 包みは `peel_session_route` で外して判定する。拡張クエリの Execute は一時表の経路だと版の不一致の文言になる既存の差があるが、SQLSTATE の `0A000` は一致する。
-- **#3691 への申し送り**: 許可リストが 4 形を受理すると `check_post_ddl_describe` は `Ok` を返し、確定済みカタログからの導出へ戻る。#3691 はこのゲートを重ね見での導出（`insert_select_writer_target` と同じ型）へ置き換えること。`tracked: #3691` の固定テストが赤になって気づける。
+- **#3691 への申し送り（消化済み）**: 許可リストが 4 形を受理すると `check_post_ddl_describe` は `Ok` を返し、列の導出は呼び出し側に戻る。`UPDATE ... FROM`・`DELETE ... USING` は重ね見での導出（#3827・#3828）、`MERGE` は共有 write txn からの束縛（#3829）、データ変更 CTE は共有 write txn からの導出（#3969）へ置き換えた。
 - **テナント境界**: 返す文言は固定で、名前・存在・テナントを含まない。他テナントが作った表を対象にしても簡易クエリ・拡張クエリで同じ文言（`sql3717` のテスト）。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3717_txn_describe_rejected_forms.rs`（DDL 5 種 × 8 文の行列で簡易クエリの Execute と各入口を比較・DDL の前に Parse した文・`$n` つき・DDL なしの対照・同じ Tx で足した列や作った表を使う形 12 種・Parse が失敗する行の SQLSTATE と文言の一致・存在しない表・他テナントの行を入れたうえでのテナント）と `crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（実ソケット）。
 - **ゲート位置の確認**: 同じ Tx で足した列・作った表を参照する形でも、簡易クエリの Execute と拡張クエリの全入口は `(0A000, 固定文言)` で一致した。束縛の前へゲートを移す必要はなく、src は変えていない。
@@ -3996,7 +3996,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **許可リスト**: `check_post_ddl_statement` の `ParsedSql::DataModifyingCte` の腕。`!removed && !schema_changed && !temp_routed` に加え、`DmMain` を網羅的に `match` する（副文を読む形は受理、実表等を読む形は最上位の読み取りと同じ `post_ddl_read_allowed`）。新しい形は黙って受理しない。ビューを読む主クエリは解析の段の重ね見のゲートで `0A000`（受け皿 #3769）。`FROM` なしの定数 `SELECT` は構文の段で全世界 `42601` のため到達しない。
 - **同じコミットで閉じた 3 か所**:
   1. 許可リスト（上）。
-  2. `simple_query_only_after_ddl_form`: データ変更 CTE を簡易クエリ専用の形にし、Describe・Bind・Execute（portal）を固定文言の `0A000` にする。確定済みカタログから列を公告しない。
+  2. `simple_query_only_after_ddl_form`: データ変更 CTE を簡易クエリ専用の形にし、Describe・Bind・Execute（portal）を固定文言の `0A000` にする。確定済みカタログから列を公告しない（#3969 で解除し、Describe を共有 write txn からの導出へ置き換えた）。
   3. `check_post_ddl_triggers`: 副文の対象表（重複なし）と、参照アクションで波及する子表に、副文のイベント（INSERT・UPDATE・DELETE と `ON CONFLICT DO UPDATE` の UPDATE の和）のトリガがあれば、書き込みの前に固定文言の `0A000`（0 件でも拒否。他テナントの定義・行に依らない）。この事前拒否は #3968 で外した（下の「#3968 の実装記録」）。
 - **カタログの読み取り箇所**:
 
@@ -4005,13 +4005,28 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
   | 構文の段（名前解決） | 重ね見 |
   | 事前 3 段 | 共有 write txn（DDL 済みの Tx のみ。それ以外は確定済みカタログ） |
   | 副文・台帳・主クエリ | 共有 write txn |
-  | Describe | 確定済みカタログ（DDL 済みの Tx ではゲートが先に拒否するため到達しない） |
+  | Describe | 確定済みカタログ（DDL 済みの Tx ではゲートが先に拒否するため到達しない。#3969 で DDL 済みの Tx は共有 write txn に切り替えた） |
 
 - **残る拒否**（固定文言の `0A000`）: 拡張クエリ（#3691。トリガ付きの表は #3968 で受理）、ビューを読む主クエリ（#3769）、`removed`・`schema_changed`・`guarded`・一時表の経路（既存の受け皿 #3533・#3782・#3713）。副文が 2 つ以上で参照アクションの参照先を対象にする形は、DDL なしの世界と同じ #1877 の実行形のゲートの拒否（意図的。`data-modifying-cte.md`）。
 - **テナント**: 他テナントの行・同名の表・定義は結果・件数・エラーに現れず、存在しない表名は他テナントの有無に依らず同じ `42P01`（3 テナントの結合テストで固定）。未コミットの変更は他セッションから見えない。
 - テスト: `sql3967_txn_data_modifying_cte.rs`（DDL × 形の行列を基準の世界と一致で固定、絶対値、`USING OPERATION_ID` の再送・再利用、SAVEPOINT・ROLLBACK TO・COMMIT・ROLLBACK、トリガ、残る拒否、拡張クエリ、3 テナント、ROLLBACK 後の読み取り）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。簡易クエリを受理側へ。拡張クエリは拒否のまま）。
 - 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
 - **対象外**: データ変更 CTE の拡張クエリ・トリガの発火の検証（#3691）、ビューを読む主クエリ（#3769）、`removed`・`schema_changed`・`guarded`（#3533・#3782・#3713）。
+
+## #3969 の実装記録（DDL 済みの Tx のデータ変更 CTE の拡張クエリ。SQL-63・SQL-80 のポインタ。親 #3691）
+
+- **原則**: ゲートの解除と Describe の writer 結線を同じコミットで行う（片方だけだと確定済みカタログの列を公告する fail-open になる。P0）。許可リスト（`check_post_ddl_statement`）の判定は Describe・Bind・Execute のすべてに残す。
+- **読み取り元**: Describe の導出を、Execute の事前 3 段と同じ共有 write txn（`dm_cte_table_schema(Some(w))`。世代キャッシュを経由しない）にそろえた。`describe_data_modifying_cte` に `ddl_writer` を足し、副文を読む形は外側の事前計画と `RETURNING` の事前束縛、実表等を読む形は `describe_parsed_in_session_src` の writer 導出を通る。書き込み・台帳の照合と記録・`WHERE` サブクエリの事前解決・世代キャッシュへの登録は Describe では行わない（V4）。
+- **結線 4 か所**: Describe(P)（`describe_parsed_in_txn_unscrubbed`）・Describe(S)（`describe_prepared_in_txn_observed`）・Bind の再解決の公告列（`refresh_prepared_in_txn` の内側の `refresh_prepared_src_view`）・Parse の基準列の刻印（`parse_sql_prepared_with_declared_in_txn_unscrubbed`。MERGE と同じく writer 導出の結果で上書きする）。取り出しは `dm_cte_writer_target`（永続側の包みは外し、一時側は従来経路）と `describe_dm_cte_in_txn_writer`。導出は `describe_parsed_in_session_src` の `DataModifyingCte` の腕を通し、時計・jsonpath・正規表現・sparsevec・TZ のスコープの内側で束縛する。
+- **fail-closed**: writer を返さない Tx（`removed`・`schema_changed`・`guarded`）の永続データ変更 CTE は、確定済みカタログへ落とさず固定文言の `0A000`。`check_post_ddl_describe` が先に同じ状態を拒否するため多重防御になる。
+- **外したゲート**: `simple_query_only_after_ddl_form` は #3829 と同じく「現在この形は無い」として `false` を返す形で残した（将来、簡易クエリだけ受理する形を足すときの結線先）。`check_post_ddl_describe` は 4 形を Execute と同じ判定に通す役割（拒否側の Tx の判定）として残した。
+- **DDL の前に Parse した文**: 基準列を Parse の時点で導けなかった文（足す列を指す文など。PostgreSQL では Parse 自体が失敗する形）は、DDL の後の Bind で固定文言の「cached plan」の `0A000` になる（意図的に厳しい側の差。固定テストは 1 件）。それ以外は DDL の前後どちらに Parse しても同じオラクルと一致する。Bind 済み portal の版の食い違いは #3822 と同じ意図的な差。
+- **`$n`**: DDL なしの世界と同じ受理・拒否の結果で一致させる（受理の範囲は広げない。`data-modifying-cte.md`）。
+- **残る拒否**（固定文言の `0A000`）: 副文の対象表・波及先のトリガ（#3968 で簡易クエリと同じく実行本体の発火に任せて受理済み）、ビューを読む主クエリ（#3769）、`removed`・`schema_changed`・`guarded`・一時表の経路（#3533・#3782・#3713・#3691）。
+- **テナント**: 他テナントの行・同名の表・定義は Describe の列・Execute の件数・エラー文言に現れない（3 テナントの結合テストで固定）。
+- テスト: `sql3969_txn_dm_cte_extended.rs`（DDL × 形の行列を基準の世界と一致で固定、Describe と Execute の列の一致、`$n`、V4、COMMIT・ROLLBACK・SAVEPOINT、portal、残る拒否、トリガ、3 テナント）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。受理側へ更新）、`sql3967_txn_data_modifying_cte.rs`（拡張クエリの拒否固定を新ファイルへ移した）。
+- 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
+- **対象外**: トリガの発火は #3968 で受理済み。ビューを読む主クエリ（#3769）、`removed`・`schema_changed`・`guarded`（#3533・#3782・#3713）、一時表の経路（#3691）、PG17 実機照合（未実施）。
 
 ## #3968 の実装記録（DDL 済みの Tx のデータ変更 CTE の副文のトリガ発火。簡易クエリ。SQL-63・SQL-80・TABLE-45 のポインタ。親 #3691）
 

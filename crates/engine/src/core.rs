@@ -7457,6 +7457,19 @@ impl EngineCore {
                     stmt,
                     &reparsed.where_equality_dummy_flags,
                 ),
+                // Issue #3969: DDL 済みの Tx の永続データ変更 CTE も、公告列を共有 write txn から導く（Describe と同じ読み取り源）。
+                (Some(w), None) if Self::dm_cte_writer_target(&reparsed.dummy_parsed).is_some() => {
+                    self.describe_parsed_in_session_src(
+                        session,
+                        reparsed.dummy_parsed.peel_session_route(),
+                        &reparsed.literal_skip,
+                        &[],
+                        &self.result_limits,
+                        None,
+                        None,
+                        Some(w),
+                    )
+                }
                 _ => self.describe_parsed_in_session_snap(
                     session,
                     &reparsed.dummy_parsed,
@@ -7483,7 +7496,8 @@ impl EngineCore {
                     ParsedSql::InsertSelect(_)
                         | ParsedSql::UpdateFrom(_)
                         | ParsedSql::DeleteUsing(_)
-                ) || Self::merge_writer_target(&reparsed.dummy_parsed).is_some())
+                ) || Self::merge_writer_target(&reparsed.dummy_parsed).is_some()
+                    || Self::dm_cte_writer_target(&reparsed.dummy_parsed).is_some())
                 && (matches!(derived, Ok(None)) || (derived.is_err() && view_stale)) =>
             {
                 // 再検証エラー（`42704` 等）は基準の有無に依らず、下の `Err(e) if view_stale` で簡易クエリと同じ
@@ -7662,6 +7676,68 @@ impl EngineCore {
                 ),
             ),
         })
+    }
+
+    /// Issue #3969: Describe の 3 経路（Describe(P)・Describe(S)・Bind の再解決の公告列導出）と Parse の刻印が共有する、
+    /// 共有 write txn から束縛するデータ変更 CTE の取り出し。[`Self::merge_writer_target`] と同じ型で、永続側の文
+    /// （`SessionRouted` の永続側の包みは外す）がデータ変更 CTE のときだけ `Some(文)`。一時側へ振り分けた文は `None`
+    /// （一時表を永続カタログで束縛しない）。writer の有無は呼び出し側が [`Self::insert_select_writer`] で決める。
+    fn dm_cte_writer_target(
+        parsed: &ParsedSql,
+    ) -> Option<&crate::sql::allowlist::ValidatedDataModifyingCte> {
+        let persistent_inner = match parsed {
+            ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            ParsedSql::SessionRouted(_) => return None,
+            other => other,
+        };
+        match persistent_inner {
+            ParsedSql::DataModifyingCte(stmt) => Some(stmt),
+            _ => None,
+        }
+    }
+
+    /// Issue #3969（SQL-63・SQL-80 のポインタ）: DDL 済みの Tx の永続データ変更 CTE の Describe 用の解決。
+    /// `Some(結果)` なら writer 束縛の結果をそのまま返す。`None` はデータ変更 CTE でない（または DDL 済みでない・一時側）
+    /// ので従来経路へ進む。DDL 済みの Tx で writer が無い（`removed`・`schema_changed`・`guarded`）永続データ変更 CTE は、
+    /// 確定済みカタログへ落とさず固定文言の `0A000` にする（fail-closed）。`check_post_ddl_statement` が受理する状態は、
+    /// すべて [`Self::insert_select_writer`] が writer を返す状態に含まれる。導出は `describe_parsed_in_session_src` の
+    /// `DataModifyingCte` の腕を通し、時計・jsonpath・正規表現・sparsevec・TZ のスコープの内側で束縛する。
+    /// 書き込み・台帳・世代キャッシュへの登録は行わない（V4）。
+    fn describe_dm_cte_in_txn_writer(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+        skip: &crate::sql::parser::LiteralSkip,
+    ) -> Option<
+        Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>,
+    > {
+        Self::dm_cte_writer_target(parsed)?;
+        if !txn.has_ddl() {
+            return None;
+        }
+        let Some(write_txn) = Self::insert_select_writer(txn) else {
+            return Some(Err(
+                crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                    "this statement is not supported after DDL inside a transaction block yet",
+                ),
+            ));
+        };
+        if let ParsedSql::SessionRouted(routed) = parsed {
+            if let Err(e) = routed.require_current(session) {
+                return Some(Err(e));
+            }
+        }
+        Some(self.describe_parsed_in_session_src(
+            session,
+            parsed.peel_session_route(),
+            skip,
+            &[],
+            &self.result_limits,
+            None,
+            None,
+            Some(write_txn),
+        ))
     }
 
     /// Issue #3695: `INSERT ... SELECT` を共有 write txn から束縛し、`RETURNING` の列メタ（無ければ `None`）を返す。
@@ -13400,6 +13476,15 @@ impl EngineCore {
         if let Some(r) = self.describe_merge_in_txn_writer(session, txn, parsed, &[]) {
             return r;
         }
+        // Issue #3969: DDL 済みの Tx の永続データ変更 CTE も同じく、列を共有 write txn から導く。
+        if let Some(r) = self.describe_dm_cte_in_txn_writer(
+            session,
+            txn,
+            parsed,
+            &crate::sql::parser::LiteralSkip::NONE,
+        ) {
+            return r;
+        }
         self.describe_parsed_in_session_snap(
             session,
             parsed,
@@ -13599,6 +13684,12 @@ impl EngineCore {
                 parsed,
                 &prepared.where_equality_dummy_flags,
             ) {
+                return r;
+            }
+            // Issue #3969: DDL 済みの Tx の永続データ変更 CTE は列を共有 write txn から導く（`literal_skip` を渡す）。
+            if let Some(r) =
+                self.describe_dm_cte_in_txn_writer(session, txn, parsed, &prepared.literal_skip)
+            {
                 return r;
             }
             self.describe_parsed_in_session_src(
@@ -14311,6 +14402,8 @@ impl EngineCore {
                     )
                 ),
                 ParsedSql::Statement(Statement::RecursiveCte(_)) => true,
+                // Issue #3969: データ変更 CTE は表スキーマを write txn から引く（`Read` 主クエリの内側の判定は再帰側が行う）。
+                ParsedSql::DataModifyingCte(_) => true,
                 _ => false,
             };
             if !wired {
@@ -14398,8 +14491,16 @@ impl EngineCore {
             }
             // SQL-63・Issue #1876: 書き込みは行わず、参照される副文の `RETURNING` 列に主クエリの外側処理を
             // 適用した列メタを返す（Execute と同じ `plan_outer_parts` を通るため列名・型・束縛エラーが一致）。
+            // Issue #3969: DDL 済みの明示 Tx は上流（`describe_dm_cte_in_txn_writer`）が `writer` を渡し、共有 write txn から
+            // 導く（Execute の事前 3 段と同じ読み取り元）。`None` は DDL を積んでいない Tx・autocommit 専用。
             ParsedSql::DataModifyingCte(stmt) => self
-                .describe_data_modifying_cte(session, stmt, skip_vector_literal_validation, limits)
+                .describe_data_modifying_cte(
+                    session,
+                    stmt,
+                    skip_vector_literal_validation,
+                    limits,
+                    writer,
+                )
                 .map(Some),
             // SQL-51・Issue #1732: 束縛（列数・型）を通した上で、`RETURNING` の列メタだけを返す。
             ParsedSql::InsertSelect(stmt) => {

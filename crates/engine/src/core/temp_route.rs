@@ -1215,6 +1215,18 @@ impl EngineCore {
                     stamp.columns = r.ok();
                 }
             }
+            // Issue #3969: DDL 済みの Tx の永続データ変更 CTE の基準列も、writer 導出の結果で上書きする（MERGE と同じ理由。
+            // 上書きしないと、Parse の後に 2 つ目の DDL を挟んだ Bind が誤った「cached plan」の `0A000` になる）。
+            if let Some(r) = self.describe_dm_cte_in_txn_writer(
+                session,
+                txn,
+                &prepared.dummy_parsed,
+                &prepared.literal_skip,
+            ) {
+                if let Some(stamp) = prepared.path_stamp.as_mut() {
+                    stamp.columns = r.ok();
+                }
+            }
         }
         Ok(prepared)
     }
