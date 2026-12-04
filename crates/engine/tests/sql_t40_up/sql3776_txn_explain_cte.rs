@@ -276,22 +276,13 @@ fn dropped_table_read_by_a_cte_is_42p01() {
     assert_eq!(e.0, "42P01");
 }
 
-// tracked: #3694
+/// Issue #4044: `EXPLAIN (VERBOSE)` も素の `EXPLAIN` と同じ範囲を受理し、確定済みの世界と一致する。
 #[test]
-fn verbose_of_cte_routes_stays_fixed_0a000_without_leaking() {
+fn verbose_of_cte_routes_agrees_with_committed_world() {
     let add = ["ALTER TABLE t ADD COLUMN extra TEXT"];
     for shape in [SHAPES[0], SHAPES[1], SHAPES[2], SHAPES[4], SHAPES[5]] {
-        let e = in_tx_world(
-            "sql3776-verbose",
-            &add,
-            &format!("EXPLAIN (VERBOSE) {shape}"),
-        )
-        .expect_err(shape);
-        assert_eq!(e.0, "0A000", "{shape}");
-        assert_eq!(
-            e.1,
-            "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
-        );
+        let r = agree(&add, &format!("EXPLAIN (VERBOSE) {shape}")).expect(shape);
+        assert!(r.contains("output:"), "{shape}: {r}");
     }
 }
 
