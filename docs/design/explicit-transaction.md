@@ -3609,6 +3609,7 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - **テナント境界・権限**: guarded・SCHEMA の DDL の拒否は変えない。他テナントの SCHEMA を指す `COPY` の SQLSTATE・文言は、誰も持たない世界と一致する。未コミットの行・監査行は別テナントに見えない。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3773_txn_dropped_copy_from.rs`（3 種の DROP × トリガ 4 形 × `USING OPERATION_ID` の有無、既定値・CHECK・生成列、同 Tx の再送、消えた表・ビュー、`search_path`、失敗と `ROLLBACK TO` からの復帰、巻き戻しの各形、同 Tx で作った表へ書くトリガ本体、3 テナント、拒否の固定）と単体テスト `is_copy_from_stdin_form`、`crates/wire-server/tests/wire_proto/sql3773_txn_dropped_copy_from.rs`（psql 形の COMMIT・ROLLBACK、`CopyFail`、切断、暗黙 Tx の原子性、拡張クエリの拒否）。`sql3550_txn_explain_copy.rs` の拒否固定を `COPY TO`（#3774）と `COPY FROM`（受理）に仕分けた。`sql3737_common` に `COPY` を流す `copy_in` を足した。
 - **対象外**: 中断（`57014`）の確認点の掃引・世代キャッシュの ROLLBACK 後再利用・束縛ロールの行列・一時表の `COPY FROM` の専用テスト・拡張クエリの `dropped` の受理は本 PR では未実装（受け皿は親 #3694）。
+- （追記: #4047 で固定）中断（開始段・確定段の確認点・poll・期限切れと、取り込み中の実時間の期限切れ）・世代キャッシュの ROLLBACK 後再利用・束縛ロールの結果表・一時表の `COPY FROM`／`COPY TO` の専用テストは #4047 で固定した。拡張クエリの `dropped` の受理は #4046 で済み。
 
 ## #3771 の実装記録（`dropped` の Tx の `INSERT ... SELECT` のトリガ発火。SQL-80・TABLE-45 のポインタ。親 #3692）
 
@@ -3662,6 +3663,7 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - **テナント境界**: 走査は自テナントの行に絞る（読み取り源が write txn でも同じ）。他テナントの行・SCHEMA の有無で alice の応答は変わらず、未コミットの変更は別セッション・別テナントから見えない。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3774_txn_dropped_copy_to.rs`（形の表駆動、同 Tx の行、消えた表・ビュー、`search_path`、一時表、巻き戻し、可視性、3 テナント、V4、中断、残る拒否）と `crates/wire-server/tests/wire_proto/sql3774_txn_dropped_copy_to.rs`（psql 形、csv のバイト列、`42P01`、暗黙 Tx、拡張クエリの拒否）。`sql3550_txn_explain_copy.rs`・`sql3773_txn_dropped_copy_from.rs` の `tracked: #3774` を受理側へ更新した。`sql3737_common::copy_in` が `COPY TO` の結果を簡約表示する。
 - **対象外**: 拡張クエリの `COPY`（親 #3694）、`removed`（#3787）、SCHEMA・権限の DDL の後（#3700・#3713）。
+- （追記: #4047 で固定）簡易クエリの `COPY FROM` の中断・世代キャッシュ・束縛ロール・一時表の `COPY TO` は #4047 のテストで固定した。拡張クエリの `COPY` は #4046 で受理済み。
 
 ## #3779 の実装記録（`DROP SEQUENCE` と RESTART・RENAME の無い `ALTER SEQUENCE` の後の参照。SQL-80・SQL-31・TABLE-24・TABLE-27・TASK-349 のポインタ。親 #3533。#3693 の分割）
 
@@ -4342,3 +4344,15 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **新設テスト**: `sql_t40_up/sql4046_txn_dropped_extended_copy.rs`（3 種の DROP × 方向と形 × Parse の時点 × 終端の一致、`42P01`、`search_path`、トリガ、巻き戻し、失敗、残る拒否、3 テナント）、`wire_sql3723_txn_extended_copy.rs` 末尾（wire 越しの一致・`42P01`・`CopyFail`・3 テナント）。
 - **変えていないもの**: 依存・`unsafe`・公開 API・CI 構成。
 - **対象外**: `dropped` の COPY の中断（`57014`）・世代キャッシュ・束縛ロール・一時表の固定は #4047、EXPLAIN 系の残形は #4052・#4048〜#4051、`removed` は #3787・#3784、SCHEMA の DDL・権限の DDL は #3700・#3713。
+
+## #4047 の実装記録（`dropped` の Tx の簡易クエリ `COPY` の中断・世代キャッシュ・束縛ロール・一時表の固定。テストのみ。SQL-80 のポインタ。親 #3694）
+
+- **変えていないもの**: 実装（src）・依存・`unsafe`・公開 API・CI 構成。#3773・#3774 の受理を、残っていた 4 方向のテストで固定した。実測は基準の世界（同じ DDL を autocommit で先に確定させた世界）と一致し、食い違いは見つからなかった。
+- **中断**: 確認点の N 回目・`InterruptScope` の N 回目の poll・既に過ぎた期限のそれぞれで `COPY FROM` を中断し、`57014` で Tx が `Failed` になり、`ROLLBACK TO` で復帰し、行・主キー・二次索引・トリガの監査行・台帳に部分適用が無く、同じ `USING OPERATION_ID` の再送が通常どおり適用されることを固定した（`sql4047_cancel.rs`）。確認点の総数は、確定処理が入れ子の期限の区間を張って回数を巻き戻すため、位置ごとに発火させて通る最小の位置から求める（commit の内側の行ごとの確認点を含む）。較正の絶対値は、小データで DDL 済みの Tx が確認点 17・poll 1、基準の世界が確認点 15・poll 1（大データは 2,100 行を超える数の位置があり、DDL 済みの Tx が 2 点多い）。
+- **取り込み中の期限切れ**: 取り込みの `feed`・`push_record`・`finish` の確認点は、開始時に写し取った期限を実時間と比べるだけで、回数のプローブでは発火しない。実時間（sleep）に依存するため、束ねずに単独バイナリ `tests/sql4047_txn_dropped_copy_from_deadline.rs` に置いた。開始後・取り込みの途中・終了の前・確定の前の 4 段で期限を越えさせ、どの段で当たっても `57014`・`Failed`・部分適用なし・台帳の残骸なしだけを判定する（小データ・大データ 2,100 行、DDL 済みの Tx と基準の世界の一致）。
+- **世代キャッシュ**: ROLLBACK・`ROLLBACK TO`（DROP の前後の SAVEPOINT）の後に、別セッション・別テナントが取り込んだ行も消した表の不在もキャッシュ経由で読まないこと、未確定の取り込みが別セッションの検索・件数に現れないことを固定した（`sql4047_cache_reuse.rs`。KNN の順位を絶対値で固定）。
+- **束縛ロール**: 運用者・運用者権限つきの束縛ロール・初期ロールの全権限（DDL 権限なし・あり）の `COPY FROM`・`COPY TO` が、DROP を積んだ Tx・DROP を確定させた世界の Tx・同じ世界の autocommit で、結果・SQLSTATE・判定順（名前解決がデータの検査より先）まで一致する（`sql4047_roles.rs`）。ACL の個別付与の行列は対象外。
+- **一時表**: Tx の前に同じセッションで作った一時表への `COPY FROM`・`COPY TO`・集計形・csv を、3 種の DROP × COMMIT・ROLLBACK で基準の世界と一致させ、巻き戻し（`ROLLBACK TO`・失敗後の復帰・積み直し）も固定した（`sql4047_temp.rs`）。終端後の読みは同じセッションの autocommit で行う。
+- **テナント境界**: alice・bob・carol で、同名の SCHEMA・表・一時表と同じ主キーの行が、alice の結果・件数・エラーに現れず、他セッションの中身も変わらないことを固定した。別セッションから alice の一時表は見えない。
+- **新設テスト**: `sql_t40_up/sql4047_{common,cancel,cache_reuse,roles,temp}.rs`、単独バイナリ `sql4047_txn_dropped_copy_from_deadline.rs`。
+- **対象外**: ACL（個別 GRANT）の束縛ロールの行列、一時表への `USING OPERATION_ID`・一時表と永続の混在の拒否の固定、Tx の中で作った一時表への `COPY` は親 #3694。PostgreSQL 17 の実機照合は #3533。

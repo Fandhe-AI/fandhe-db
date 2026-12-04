@@ -2964,3 +2964,9 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 入口 `arm_copy_target` の `check_extended_copy_after_drop`（`dropped` の拒否）を撤去した。Bind の再解決と Execute の宛先の照合は既に重ね見を読むため、読み取り源の結線は不要で、消した関係は `42P01`、`search_path` は後順位の表へ解決する。`removed`・SCHEMA の DDL・guarded の Tx は固定文言の `0A000` のまま。
 - 新設テスト: `sql_t40_up/sql4046_txn_dropped_extended_copy.rs`、`wire_sql3723_txn_extended_copy.rs` 末尾。`tracked: #3694` の拒否固定を受理の固定へ付け替えた。
 - 対象外: 中断・世代キャッシュ・束縛ロール・一時表は #4047、EXPLAIN 系の残形は #4052・#4048〜#4051、`removed` は #3787・#3784、SCHEMA・権限の DDL は #3700・#3713。
+
+**Issue #4047（test(engine): DDL 済みの Tx の dropped の後の COPY の中断・世代キャッシュ・束縛ロール・一時表の固定を補う。親 #3694。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4047 の実装記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
+- 新設テスト: `sql_t40_up/sql4047_{common,cancel,cache_reuse,roles,temp}.rs`、単独バイナリ `tests/sql4047_txn_dropped_copy_from_deadline.rs`（取り込み中の期限切れは実時間に依存するため束ねない）。
+- 対象外: ACL の行列・一時表の `USING OPERATION_ID` と混在の拒否・Tx 内で作った一時表への `COPY` は親 #3694、PostgreSQL 17 の実機照合は #3533。
