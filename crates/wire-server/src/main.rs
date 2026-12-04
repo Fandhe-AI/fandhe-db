@@ -3554,6 +3554,12 @@ fn run_server(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Issue #3942: 起動時の実体化の再開を要求する（O(1) で、走査・無効な印の消去・ジョブは実行器のスレッドで進む。
+    // 起動処理は完了を待たない）。呼び出し位置は注入（`with_materialization_contexts`）の後・実行器スレッドの起動の前。
+    // 外れた文脈の実体の掃除（#3950）はこの呼び出しの前へ置く。順序が入れ替わっても、ジョブは書く txn の中の再確認で
+    // 外れた文脈へ書かない。注入集合が無い構成・読み取りレプリカでは何もしない。
+    core.request_materialization_resume();
+
     // Issue #3941: matview 実体化ジョブの実行器を常駐させる（注入集合が無い構成・読み取りレプリカでは起動せず、
     // 何も出さない）。スレッドを作れないときは、実体化が止まったまま配り続けないよう起動を拒否する（fail-closed）。
     if wire_server::matview_executor::start_if_enabled(&core).is_err() {

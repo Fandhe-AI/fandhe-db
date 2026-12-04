@@ -2979,3 +2979,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
 - 新設テスト: `sql_t40_up/sql4047_{common,cancel,cache_reuse,roles,temp}.rs`、単独バイナリ `tests/sql4047_txn_dropped_copy_from_deadline.rs`（取り込み中の期限切れは実時間に依存するため束ねない）。
 - 対象外: ACL の行列・一時表の `USING OPERATION_ID` と混在の拒否・Tx 内で作った一時表への `COPY` は親 #3694、PostgreSQL 17 の実機照合は #3533。
+
+## Issue #3942（起動時の実体化の再開と無効な印の消去。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・公開 API の仕様・CI 構成の変更なし。
+
+- 入口 `EngineCore::request_materialization_resume` を `main.rs` が注入の後・実行器スレッドの起動の前に 1 回呼ぶ。走査は実行器の作業項目（新設 `core/matview_resume.rs`）で、印の表全体をページ列挙（`list_all_marks_page_in`）し、無効な印を比較つき・ページ件数上限つきの分割 commit で消し、有効な「待ち」の印を未展開の項目へ積み直す。再確認 1〜3 はジョブと共通のヘルパへ切り出した。
+- 決定: 「失敗」の印は起動時に再試行しない（D1）。起動処理はジョブの完了を待たない（D2）。版が定義と違う印には触れない（D3）。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md) の 3.2・3.8 の「#3942 の記録」。
+- 新設テスト: `core/matview_resume_tests.rs`、`materialization_marks/tests.rs` の全表列挙。
+- 対象外: 外れた文脈の実体の起動時の回収と「掃除が先」の順序の結線は #3950、REFRESH の版の打ち直しは #3943、CREATE の結線は #3944・#3945、版が定義と違う印の起動時の消去は対応しない（理由は D3）。
