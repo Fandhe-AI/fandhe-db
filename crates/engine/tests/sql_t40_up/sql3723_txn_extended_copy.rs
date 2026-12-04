@@ -21,7 +21,7 @@ use engine::storage::{Storage, Visibility};
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
-type Portal = (Arc<PreparedSql>, ParsedSql);
+pub(crate) type Portal = (Arc<PreparedSql>, ParsedSql);
 
 fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
@@ -76,7 +76,7 @@ fn read_rows(core: &EngineCore, tenant: &str, sql: &str) -> Result<usize, &'stat
 }
 
 /// Parse → Bind（wire の Bind と同じ順）。portal に相当する `(準備済み文, 束縛済みの文)` を返す。
-fn bind_copy<'a>(
+pub(crate) fn bind_copy<'a>(
     core: &'a EngineCore,
     session: &SessionState,
     txn: &SessionTransaction<'a>,
@@ -88,7 +88,7 @@ fn bind_copy<'a>(
 }
 
 /// 準備済み文からの Bind（Parse 済みの文を別の時点で束縛し直す）。
-fn rebind<'a>(
+pub(crate) fn rebind<'a>(
     core: &'a EngineCore,
     session: &SessionState,
     txn: &SessionTransaction<'a>,
@@ -101,7 +101,7 @@ fn rebind<'a>(
 
 /// Execute の入口（wire-server の `COPY` 委譲経路と同じ順）で宛先を照合し、`COPY` 開始までを行う。
 /// 失敗は wire-server と同じく Tx を中断状態へ倒す。
-fn begin_extended<'a>(
+pub(crate) fn begin_extended<'a>(
     core: &'a EngineCore,
     tenant: &str,
     session: &mut SessionState,
@@ -122,7 +122,7 @@ fn begin_extended<'a>(
     core.begin_copy_in_txn_armed(&ctx(tenant), session, txn, sql)
 }
 
-fn finish_from<'a>(
+pub(crate) fn finish_from<'a>(
     core: &'a EngineCore,
     tenant: &str,
     session: &mut SessionState,
@@ -383,11 +383,12 @@ fn extended_copy_after_guarded_ddl_is_still_rejected() {
     assert_rejected("guarded", &[], &["CREATE ROLE rx"], COPY_T);
 }
 
-/// SCHEMA の DDL の後は拒否のまま。
+/// SCHEMA の削除・改名（`schema_reshaped`）の後は拒否のまま。空の SCHEMA を足しただけの Tx は Issue #3748 で受理に変わった
+/// （`sql3748_*` が固定する）。
 // tracked: #3700
 #[test]
 fn extended_copy_after_schema_ddl_is_still_rejected() {
-    assert_rejected("schema", &[], &["CREATE SCHEMA sx"], COPY_T);
+    assert_rejected("schema", &["CREATE SCHEMA sx"], &["DROP SCHEMA sx"], COPY_T);
 }
 
 /// SCHEMA 配下の関係を作った Tx は拒否のまま（簡易クエリの `COPY` の許可範囲より狭い。Bind が名前を再解決するため）。
@@ -402,22 +403,47 @@ fn extended_copy_after_creating_a_relation_in_a_schema_is_still_rejected() {
     );
 }
 
-/// 索引・表を DROP した Tx（`dropped`）は拒否のまま。
-// tracked: #3694
+/// 索引・表を DROP した Tx（`dropped`）の拡張クエリの `COPY FROM` は、Issue #4046 で簡易クエリと同じく受理に変わった
+/// （件数・Tx の状態・確定後の行数が一致する。詳細な行列は `sql4046_txn_dropped_extended_copy` が固定する）。
 #[test]
-fn extended_copy_after_drop_is_still_rejected() {
-    assert_rejected(
-        "dropped-index",
-        &["CREATE INDEX t_idx ON t (body)"],
-        &["DROP INDEX t_idx"],
-        COPY_T,
-    );
-    assert_rejected(
-        "dropped-table",
-        &["CREATE TABLE u (id BIGINT PRIMARY KEY)"],
-        &["DROP TABLE u"],
-        COPY_T,
-    );
+fn extended_copy_after_drop_matches_the_simple_query() {
+    for (label, setup, ddl) in [
+        (
+            "dropped-index",
+            "CREATE INDEX t_idx ON t (body)",
+            "DROP INDEX t_idx",
+        ),
+        (
+            "dropped-table",
+            "CREATE TABLE u (id BIGINT PRIMARY KEY)",
+            "DROP TABLE u",
+        ),
+    ] {
+        let mut seen = Vec::new();
+        for extended in [false, true] {
+            let (core, _guard) = new_core(&format!("sql3723-drop-{label}-{extended}"));
+            let mut session = session_for("alice");
+            auto(&core, "alice", &mut session, CREATE_T);
+            auto(&core, "alice", &mut session, setup);
+            let mut txn = core.new_session_transaction();
+            begin(&core, &mut session, &mut txn);
+            tx_ok(&core, &mut session, &mut txn, ddl);
+            let r = if extended {
+                ext_from(&core, &mut session, &mut txn, COPY_T, b"1\ta\n")
+            } else {
+                simple_from(&core, &mut session, &mut txn, COPY_T, b"1\ta\n")
+            };
+            assert_eq!(text(r), "ok:1", "{label} extended={extended}");
+            assert_eq!(txn.status(), TransactionStatus::InTransaction, "{label}");
+            tx_ok(&core, &mut session, &mut txn, "COMMIT");
+            seen.push(read_rows(&core, "alice", "SELECT id FROM t"));
+        }
+        assert_eq!(
+            seen,
+            vec![Ok(1), Ok(1)],
+            "{label}: simple and extended agree"
+        );
+    }
 }
 
 /// 運用者権限つきの束縛ロールは ACL を引かない所有者相当なので、拡張クエリの `COPY` を DDL 済みの Tx で受理する

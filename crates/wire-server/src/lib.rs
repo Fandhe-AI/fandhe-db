@@ -68,6 +68,7 @@ pub mod join_limits_opt;
 pub mod jsonpath_limits_opt;
 pub mod limits;
 pub(crate) mod liveness;
+pub mod matview_cleanup;
 pub mod matview_executor;
 pub mod nesting_limits_opt;
 pub mod plpgsql_limits_opt;

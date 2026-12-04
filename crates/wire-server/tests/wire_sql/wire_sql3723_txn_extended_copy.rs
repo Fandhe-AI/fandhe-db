@@ -249,23 +249,17 @@ fn extended_copy_fail_after_ddl_aborts_the_transaction() {
     ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-/// 従来どおり拒否する形（権限の DDL・SCHEMA の DDL・SCHEMA 配下の関係の作成・DROP）は `0A000`。`CopyInResponse` を
+/// 従来どおり拒否する形（権限の DDL・SCHEMA 配下の関係の作成。`dropped` は Issue #4046 で受理に変え、本ファイル末尾が固定する。`CREATE SCHEMA` だけの Tx は Issue #3748 で受理し、`sql3748_txn_schema_added.rs` が固定）は `0A000`。`CopyInResponse` を
 /// 送らず Tx は `E` になり、行は残らない。
-// tracked: #3700, #3713, #3694
+// tracked: #3700, #3713
 #[test]
 fn extended_copy_after_unwired_ddl_is_rejected_over_the_wire() {
-    let cases: [(&str, &[&str], &[&str]); 4] = [
+    let cases: [(&str, &[&str], &[&str]); 2] = [
         ("guarded", &[], &["CREATE ROLE rx;"]),
-        ("schema", &[], &["CREATE SCHEMA sx;"]),
         (
             "schema-relation",
             &["CREATE SCHEMA sx;"],
             &["CREATE TABLE sx.u (id BIGINT PRIMARY KEY);"],
-        ),
-        (
-            "dropped",
-            &["CREATE INDEX t_idx ON t (body);"],
-            &["DROP INDEX t_idx;"],
         ),
     ];
     for (name, setup, ddl) in cases {
@@ -658,4 +652,192 @@ fn extended_copy_portal_in_a_failed_tx_with_a_search_path_returns_25p02_over_the
     assert_eq!(r.status, b'E');
     ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
     assert_eq!(count_rows(&mut a, "public.t"), Err("42P01".to_string()));
+}
+
+// ---- Issue #4046: `dropped` の Tx の拡張クエリの `COPY` ----
+
+/// 表 `t`・`u`・`w`・索引 `t_body`・ビュー `v`（`w` の上）を autocommit で作る。
+fn seed_drop_world(a: &mut TcpStream) {
+    ok(a, CREATE_T, "CREATE TABLE", b'I');
+    ok(a, "CREATE TABLE u (k INTEGER);", "CREATE TABLE", b'I');
+    ok(a, "CREATE TABLE w (k INTEGER);", "CREATE TABLE", b'I');
+    ok(a, "CREATE INDEX t_body ON t (body);", "CREATE INDEX", b'I');
+    ok(a, "CREATE VIEW v AS SELECT k FROM w;", "CREATE VIEW", b'I');
+}
+
+/// 名前付き文で Parse だけ行う（DDL の前に Parse した形。Bind は DDL の後）。
+fn parse_named(s: &mut TcpStream, name: &str, sql: &str) {
+    send_length_prefixed_message(s, b'P', &parse_body(name, sql, 0));
+    send_length_prefixed_message(s, b'S', b"");
+    let r = read_resp(s, None, false);
+    assert_eq!(r.err, None, "{sql}");
+}
+
+/// 名前付き文を Bind・Execute・Sync する。
+fn exec_named(s: &mut TcpStream, name: &str, data: Option<&[u8]>) -> Resp {
+    send_length_prefixed_message(s, b'B', &bind_body("", name));
+    send_length_prefixed_message(s, b'E', &execute_body("", 0));
+    send_length_prefixed_message(s, b'S', b"");
+    read_resp(s, data, true)
+}
+
+/// 3 種の DROP（索引・表・ビュー）の後の拡張クエリの `COPY FROM`・`COPY TO` は、簡易クエリと応答の列が一致し
+/// （DDL の前に Parse した文も同じ）、COMMIT 後・ROLLBACK 後の行数も一致する。
+#[test]
+fn extended_copy_after_drop_matches_the_simple_query_over_the_wire() {
+    for (i, drop_sql) in ["DROP INDEX t_body;", "DROP TABLE u;", "DROP VIEW v;"]
+        .iter()
+        .enumerate()
+    {
+        for commit in [true, false] {
+            let mut results = Vec::new();
+            for mode in ["simple", "extended", "parse-first"] {
+                let (addr, _g) = serve(&format!("wire-sql4046-m-{i}-{commit}-{mode}"));
+                let mut a = connect(addr, "alice");
+                seed_drop_world(&mut a);
+                ok(&mut a, "BEGIN;", "BEGIN", b'T');
+                if mode == "parse-first" {
+                    parse_named(&mut a, "sf", COPY_FROM);
+                    parse_named(&mut a, "st", "COPY t TO STDOUT");
+                }
+                let r = simple(&mut a, drop_sql, None);
+                assert_eq!(r.err, None, "{drop_sql}");
+                let (from, to) = match mode {
+                    "simple" => (
+                        simple(&mut a, COPY_FROM, Some(DATA)),
+                        simple(&mut a, "COPY t TO STDOUT", None),
+                    ),
+                    "extended" => (
+                        extended(&mut a, COPY_FROM, Some(DATA)),
+                        extended(&mut a, "COPY t TO STDOUT", None),
+                    ),
+                    _ => (
+                        exec_named(&mut a, "sf", Some(DATA)),
+                        exec_named(&mut a, "st", None),
+                    ),
+                };
+                let end = simple(&mut a, if commit { "COMMIT;" } else { "ROLLBACK;" }, None);
+                results.push((from, to, end, count_rows(&mut a, "t")));
+            }
+            assert_eq!(
+                results[0], results[1],
+                "{drop_sql} commit={commit}: extended"
+            );
+            assert_eq!(
+                results[0], results[2],
+                "{drop_sql} commit={commit}: parse-first"
+            );
+            let (from, to, end, rows) = &results[1];
+            assert!(from.copy_in && from.err.is_none(), "{drop_sql}: {from:?}");
+            assert_eq!(from.tags, ["COPY 2"], "{drop_sql}");
+            assert_eq!(from.status, b'T', "{drop_sql}");
+            assert!(to.copy_out && to.err.is_none(), "{drop_sql}: {to:?}");
+            assert_eq!(to.tags, ["COPY 2"], "{drop_sql}");
+            assert_eq!(to.out_rows, ["1|a", "2|b"], "{drop_sql}");
+            assert_eq!(end.status, b'I', "{drop_sql}");
+            assert_eq!(
+                rows,
+                &Ok(if commit { 2 } else { 0 }),
+                "{drop_sql} commit={commit}"
+            );
+        }
+    }
+}
+
+/// 消えた表への拡張クエリの `COPY` は `42P01`: `CopyInResponse`・`CopyOutResponse` を送らず Tx は `E`、行は残らない。
+#[test]
+fn extended_copy_naming_the_dropped_table_is_42p01_over_the_wire() {
+    for sql in ["COPY u (k) FROM STDIN", "COPY u TO STDOUT"] {
+        let (addr, _g) = serve("wire-sql4046-gone");
+        let mut a = connect(addr, "alice");
+        seed_drop_world(&mut a);
+        ok(&mut a, "BEGIN;", "BEGIN", b'T');
+        ok(&mut a, "DROP TABLE u;", "DROP TABLE", b'T');
+        // `CopyInResponse` を受けると panic する（`data` が `None`）。
+        let r = extended(&mut a, sql, None);
+        assert_eq!(r.err.map(|e| e.0), Some("42P01".to_string()), "{sql}");
+        assert!(!r.copy_in && !r.copy_out, "{sql}");
+        assert_eq!(r.status, b'E', "{sql}");
+        ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
+        assert_eq!(count_rows(&mut a, "t"), Ok(0), "{sql}");
+    }
+}
+
+/// `CopyFail` は `22000`・`E`、続く `COMMIT` は `25P02` で、行は残らない（`dropped` の Tx）。
+#[test]
+fn extended_copy_fail_after_drop_aborts_the_transaction() {
+    let (addr, _g) = serve("wire-sql4046-copy-fail");
+    let mut a = connect(addr, "alice");
+    seed_drop_world(&mut a);
+    ok(&mut a, "BEGIN;", "BEGIN", b'T');
+    ok(&mut a, "DROP TABLE u;", "DROP TABLE", b'T');
+    send_length_prefixed_message(&mut a, b'P', &parse_body("", COPY_FROM, 0));
+    send_length_prefixed_message(&mut a, b'B', &bind_body("", ""));
+    send_length_prefixed_message(&mut a, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut a, b'H', b"");
+    loop {
+        let (kind, _) = read_message(&mut a);
+        if kind == b'G' {
+            break;
+        }
+    }
+    send_length_prefixed_message(&mut a, b'd', b"1\ta\n");
+    send_length_prefixed_message(&mut a, b'f', b"abort\0");
+    let (kind, body) = read_message(&mut a);
+    assert_eq!(kind, b'E');
+    assert_eq!(error_fields(&body).0, "22000");
+    send_length_prefixed_message(&mut a, b'S', b"");
+    assert_eq!(read_ready_for_query_status(&mut a), b'E');
+    let r = simple(&mut a, "COMMIT;", None);
+    assert_eq!(r.err.map(|e| e.0), Some("25P02".to_string()));
+    ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(count_rows(&mut a, "t"), Ok(0));
+}
+
+/// 3 テナント: alice の `dropped` の Tx の拡張クエリの `COPY` に、bob・carol の行（共有の表の別テナント分）は現れず、
+/// alice の未コミットの行は bob・carol に見えない。他テナントの SCHEMA 名は存在の有無で応答が変わらない（`3F000`）。
+#[test]
+fn extended_copy_after_drop_keeps_the_tenants_apart() {
+    let (addr, _g) = serve("wire-sql4046-tenants");
+    let mut a = connect(addr, "alice");
+    seed_drop_world(&mut a);
+    ok(&mut a, "CREATE SCHEMA hidden;", "CREATE SCHEMA", b'I');
+    let mut b = connect(addr, "bob");
+    let mut c = connect(addr, "carol");
+    ok(
+        &mut b,
+        "INSERT INTO t (id, body) VALUES (30, 'b') USING OPERATION_ID 'w4046-b';",
+        "INSERT 0 1",
+        b'I',
+    );
+    ok(
+        &mut c,
+        "INSERT INTO t (id, body) VALUES (40, 'c') USING OPERATION_ID 'w4046-c';",
+        "INSERT 0 1",
+        b'I',
+    );
+    ok(&mut a, "BEGIN;", "BEGIN", b'T');
+    ok(&mut a, "DROP TABLE u;", "DROP TABLE", b'T');
+    let from = extended(&mut a, COPY_FROM, Some(DATA));
+    assert_eq!(from.tags, ["COPY 2"]);
+    let to = extended(&mut a, "COPY t TO STDOUT", None);
+    assert_eq!(
+        to.out_rows,
+        ["1|a", "2|b"],
+        "other tenants' rows must not appear"
+    );
+    assert_eq!(count_rows(&mut b, "t"), Ok(1));
+    assert_eq!(count_rows(&mut c, "t"), Ok(1));
+    // bob だけが SCHEMA を持つ世界と持たない世界で、alice への応答は同じ（`hidden` は alice の SCHEMA なので別名で比べる）。
+    let miss = extended(&mut a, "COPY bobonly.t (id) FROM STDIN", None);
+    assert_eq!(miss.err.as_ref().map(|e| e.0.as_str()), Some("3F000"));
+    assert!(!miss.copy_in);
+    ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
+    ok(&mut b, "CREATE SCHEMA bobonly;", "CREATE SCHEMA", b'I');
+    ok(&mut a, "BEGIN;", "BEGIN", b'T');
+    ok(&mut a, "DROP TABLE u;", "DROP TABLE", b'T');
+    let miss2 = extended(&mut a, "COPY bobonly.t (id) FROM STDIN", None);
+    assert_eq!(miss, miss2, "response must not depend on bob");
+    ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(count_rows(&mut b, "t"), Ok(1));
 }

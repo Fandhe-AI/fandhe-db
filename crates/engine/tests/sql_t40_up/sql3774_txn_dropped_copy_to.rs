@@ -3,7 +3,7 @@
 //!
 //! 同じ DDL を autocommit で先に確定させた世界（DDL を積まない Tx）をオラクルとし、各文の結果・コマンドタグ・SQLSTATE・Tx の
 //! 状態・終端後の確定済みの状態の一致を確かめる（`sql3737_common::run_script_ddl` が `COPY` を流せる）。あわせて絶対値も固定する。
-//! 拡張クエリの `COPY`（親 #3694）・`removed`・SCHEMA の DDL・権限の DDL の後は拒否のままで、末尾で固定する。
+//! `removed`・SCHEMA の DDL・権限の DDL の後は拒否のままで（拡張クエリの `COPY` は Issue #4046 で受理）、末尾で固定する。
 //! 設計記録: `docs/design/explicit-transaction.md`「#3774 の実装記録」。
 
 use std::cell::Cell as StdCell;
@@ -602,7 +602,8 @@ fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
     let scenarios: [&[&str]; 3] = [
         &["ALTER TABLE sq RENAME TO sq2"],
         &["CREATE TABLE s.z (a INTEGER)", "DROP TABLE s.z"],
-        &["CREATE SCHEMA s2"],
+        // 要素つき作成は `schema_reshaped`（空の SCHEMA を足しただけの形は Issue #3748 で受理に変わった）。
+        &["CREATE SCHEMA s2 CREATE TABLE s2z (a INTEGER)"],
     ];
     for (i, ddls) in scenarios.iter().enumerate() {
         let shown: Vec<String> = ["COPY s.t TO STDOUT", "COPY nosuch.t TO STDOUT"]

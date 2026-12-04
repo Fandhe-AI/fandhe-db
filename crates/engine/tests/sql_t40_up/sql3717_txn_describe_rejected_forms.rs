@@ -4,7 +4,7 @@
 //! Describe・Execute）ごとに固定する結合テスト。簡易クエリの Execute をオラクルにする。
 //!
 //! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリを、Issue #3827 で拡張クエリの各入口も受理した。
-//! `MERGE`（実表のみ）も Issue #3829 で、`DELETE ... USING`（実表のみ）も Issue #3828 で拡張クエリの各入口を受理した（`MERGE` の Describe は共有 write txn から束縛する）。残る形の受理は #3691。
+//! `MERGE`（実表のみ）も Issue #3829 で、`DELETE ... USING`（実表のみ）も Issue #3828 で拡張クエリの各入口を受理した（`MERGE` の Describe は共有 write txn から束縛する）。データ変更 CTE も Issue #3969 で拡張クエリの各入口を受理した（Describe は共有 write txn から導く）。
 //! DDL を積んでいない Tx・autocommit の Describe は従来どおり列を公告する。
 
 use std::sync::Arc;
@@ -78,7 +78,7 @@ fn setup(core: &EngineCore, tenant: &str) {
     }
 }
 
-/// 4 形 × `RETURNING` あり・なし（データ変更 CTE は主クエリが結果列を決める。簡易クエリは受理し、拡張クエリは拒否）。
+/// 4 形 × `RETURNING` あり・なし（データ変更 CTE は主クエリが結果列を決める）。
 const FORMS: &[&str] = &[
     "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET body = u.body",
     "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET body = u.body RETURNING t.id, t.body",
@@ -120,7 +120,7 @@ fn is_update_from(sql: &str) -> bool {
         || sql.starts_with("MERGE INTO ")
 }
 
-/// データ変更 CTE（Issue #3967）。簡易クエリは受理し、拡張クエリは固定文言の `0A000`（受け皿は #3691）。
+/// データ変更 CTE（簡易クエリは Issue #3967、拡張クエリは Issue #3969 で受理）。
 fn is_data_modifying_cte(sql: &str) -> bool {
     sql.starts_with("WITH ")
 }
@@ -132,11 +132,10 @@ fn simple_accepts(ddl: &str, sql: &str) -> bool {
         && !(ddl.starts_with("CREATE SCHEMA") || ddl.starts_with("ALTER SEQUENCE"))
 }
 
-/// 拡張クエリも受理する形か（`UPDATE ... FROM` は Issue #3827、`DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829。形ごとに 1 行で足す）。
+/// 拡張クエリも受理する形か（`UPDATE ... FROM` は Issue #3827、`DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829、
+/// データ変更 CTE は Issue #3969。形ごとに 1 行で足す）。
 fn extended_accepts(sql: &str) -> bool {
-    (sql.starts_with("UPDATE ") && sql.contains(" FROM "))
-        || (sql.starts_with("DELETE FROM ") && sql.contains(" USING ") && !sql.starts_with("WITH"))
-        || sql.starts_with("MERGE INTO ")
+    is_update_from(sql) || is_data_modifying_cte(sql)
 }
 
 /// 簡易クエリの結果（オラクル）を検査し、拡張クエリの各入口が返すべき結果を返す。簡易クエリが受理される組
@@ -202,7 +201,7 @@ fn extended_results<'a>(
     out
 }
 
-// tracked: #3691, #3533, #3782
+// tracked: #3533, #3782
 #[test]
 fn describe_is_rejected_like_execute_after_every_ddl_kind() {
     for (ddl, message) in DDLS {
@@ -278,8 +277,8 @@ fn describe_of_param_forms_is_accepted_after_ddl() {
 }
 
 /// 同じ Tx で足した列・作った表を参照する形（確定済みカタログでは引けない名前を含む）。
-/// (DDL, 文)。`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` は拡張クエリの全入口も受理し、データ変更 CTE は簡易クエリだけ受理して
-/// 拡張クエリの全入口が `(0A000, GENERIC)` になる（Issue #3718・#3967。他の形は `(0A000, GENERIC)` で一致）。
+/// (DDL, 文)。`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE は拡張クエリの全入口も受理する
+/// （Issue #3718・#3967・#3969。Describe は共有 write txn から導く）。
 const TX_LOCAL_FORMS: &[(&str, &str)] = &[
     (
         "ALTER TABLE t ADD COLUMN extra TEXT",
@@ -331,9 +330,8 @@ const TX_LOCAL_FORMS: &[(&str, &str)] = &[
     ),
 ];
 
-// tracked: #3691
 #[test]
-fn describe_is_rejected_for_forms_using_tx_local_columns_and_tables() {
+fn describe_matches_execute_for_forms_using_tx_local_columns_and_tables() {
     for (ddl, sql) in TX_LOCAL_FORMS {
         let (core, _g) = new_core("sql3717-txlocal");
         setup(&core, "alice");
@@ -405,9 +403,8 @@ fn begin_ddl(core: &EngineCore) -> (SessionState, SessionTransaction<'_>) {
     (s, t)
 }
 
-// tracked: #3691
 #[test]
-fn describe_rejection_does_not_leak_other_tenants() {
+fn describe_does_not_leak_other_tenants() {
     let (core, _g) = new_core("sql3717-tenants");
     setup(&core, "alice");
     // bob・carol にだけある表（表名は DB 全体で一意）。
@@ -423,15 +420,53 @@ fn describe_rejection_does_not_leak_other_tenants() {
             simple_ok(&core, tenant, &mut s, &mut t, sql);
         }
     }
-    // 自分の表: 固定文言で、表名・テナント名を含まない。
-    let (c, m) = {
-        let (s, t) = begin_ddl(&core);
-        let prepared = parse(&core, &s, &t, FORMS[6]).expect("parse");
-        coded(core.describe_prepared_in_txn(&s, &t, &prepared)).unwrap_err()
-    };
-    assert_eq!((c, m.as_str()), ("0A000", GENERIC));
-    for needle in ["alice", "bob", "carol", "bob_only"] {
-        assert!(!m.contains(needle), "{m}");
+    // データ変更 CTE（Issue #3967・#3969）: 他テナントの表を指しても簡易クエリも拡張クエリも受理され、他テナントの行は
+    // 見えず 0 行・0 件で、Describe(S) は自テナントの列だけを返す。他テナントの行は変わらない。
+    {
+        let sql = "WITH d AS (DELETE FROM bob_only WHERE id >= 777 AND id <= 777 RETURNING id) SELECT id FROM d LIMIT 10";
+        let (mut s1, mut t1) = begin_ddl(&core);
+        let simple_out = simple(&core, "alice", &mut s1, &mut t1, sql).expect("simple accepts");
+        let simple_dump = format!("{simple_out:?}");
+        let _ = simple(&core, "alice", &mut s1, &mut t1, "ROLLBACK");
+        let (mut s2, mut t2) = begin_ddl(&core);
+        let prepared = parse(&core, &s2, &t2, sql).expect("parse");
+        assert_eq!(
+            coded(core.describe_prepared_in_txn(&s2, &t2, &prepared)),
+            Ok(()),
+            "{sql}"
+        );
+        let r = core
+            .refresh_prepared_in_txn(&s2, &t2, &prepared)
+            .expect("refresh");
+        let parsed = core.bind_refreshed_in_txn(&s2, &t2, &r, &[]).expect("bind");
+        let ext_out = core
+            .execute_prepared_in_txn(&ctx("alice"), &mut s2, &mut t2, &r, &parsed)
+            .expect("extended accepts");
+        assert_eq!(format!("{ext_out:?}"), simple_dump, "{sql}");
+        match ext_out {
+            SqlOutcome::Query(q) => assert!(q.rows.is_empty(), "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    // 存在しない表を指すデータ変更 CTE: 拡張クエリが簡易クエリと同じ SQLSTATE・文言で、他テナントの名前を含まない。
+    {
+        let sql = "WITH d AS (DELETE FROM no_such_tbl WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d LIMIT 10";
+        let a = {
+            let (mut s1, mut t1) = begin_ddl(&core);
+            coded(simple(&core, "alice", &mut s1, &mut t1, sql))
+        };
+        let b = {
+            let (s2, t2) = begin_ddl(&core);
+            match parse(&core, &s2, &t2, sql) {
+                Ok(prepared) => coded(core.describe_prepared_in_txn(&s2, &t2, &prepared)),
+                Err(e) => coded::<()>(Err(e)),
+            }
+        };
+        assert_eq!(a, b, "{sql}");
+        let (_, msg) = a.unwrap_err();
+        for needle in ["alice", "bob", "carol", "bob_only", "carol_only"] {
+            assert!(!msg.contains(needle), "{msg}");
+        }
     }
     // `DELETE ... USING`（Issue #3735・#3828）: `UPDATE ... FROM` と同じく簡易クエリも拡張クエリも受理され、他テナントの行は
     // 見えず 0 行・0 件で、他テナントの行は変わらない。Describe(S) は自テナントの列だけを返す。

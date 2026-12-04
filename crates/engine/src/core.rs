@@ -66,6 +66,9 @@ mod matview_executor;
 pub use matview_executor::{MaterializationCycle, MaterializationJobLimits};
 // 1 文脈の実体化ジョブの本体（TABLE-42・Issue #3940。呼び出し元は実行器）。
 mod matview_job;
+// 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
+mod matview_cleanup;
+pub use matview_cleanup::MatviewCleanupCycle;
 // 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
 mod refresh_param_diag;
 mod row_lock_exec;
@@ -130,6 +133,12 @@ mod matview_legacy_migration_tests;
 // matview の UNIQUE 索引の一意性の有効性の記録を SQL 経路で検証する（TABLE-42・Issue #3862）。
 #[cfg(test)]
 mod matview_unique_validity_tests;
+// DROP・連鎖削除が実体を消さず掃除要求を書くことを 3 テナントで検証する（TABLE-42・Issue #3947）。
+#[cfg(test)]
+mod matview_drop_cleanup_tests;
+// 掃除ジョブが旧世代の実体・印を分割 commit で消すことを 3 テナントで検証する（TABLE-42・Issue #3949）。
+#[cfg(test)]
+mod matview_cleanup_tests;
 // VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
 mod view_precheck_source_tests;
@@ -904,7 +913,7 @@ impl PrefilterCache {
         // 「不一致」と誤判定して破棄してしまう（fail-closed の意図に反する誤破棄）。
         // ロック保持中に読む値なら、この呼び出し内で以降エントリが変化しないことを
         // 保証できる。
-        let current_generation = storage.current_generation().ok()?;
+        let current_generation = storage.cache_generation().ok()?;
         let position = guard
             .entries
             .iter()
@@ -977,7 +986,7 @@ impl PrefilterCache {
         // stale になった挿入が、別スレッドが直前に挿入した現在世代の有効エントリを
         // 上書き・削除する経路を断つ（型ドキュメント参照）。ロック保持中に読むため、
         // 以降のこの関数内の判定と齟齬が生じない。
-        let Ok(current_generation) = storage.current_generation() else {
+        let Ok(current_generation) = storage.cache_generation() else {
             return None;
         };
         if snapshot.built_generation() != current_generation {
@@ -1172,7 +1181,7 @@ impl DictionaryCache {
         // 世代はロック取得後に読み直す（`PrefilterCache::lookup` と同じ理由。
         // ロック取得前に読むとロック待機中の他スレッドの挿入を誤って「不一致」と
         // 判定しうる）。
-        let current_generation = storage.current_generation().ok()?;
+        let current_generation = storage.cache_generation().ok()?;
         let position = guard
             .entries
             .iter()
@@ -1237,7 +1246,7 @@ impl DictionaryCache {
             return None;
         };
 
-        let Ok(current_generation) = storage.current_generation() else {
+        let Ok(current_generation) = storage.cache_generation() else {
             return None;
         };
         if built_generation != current_generation {
@@ -1767,6 +1776,9 @@ pub struct EngineCore {
     /// 実体化ジョブ独自の上限（行数・所要時間・再試行。Issue #3941）。差し替えは
     /// [`Self::with_materialization_job_limits`] のみ（起動時 1 回）。
     materialization_job_limits: MaterializationJobLimits,
+    /// matview の掃除ジョブの状態（カーソル・ログの重複抑止・1 txn の削除件数の上限。TABLE-42・Issue #3949）。
+    /// 動かすのは wire-server の常駐スレッド（[`Self::run_matview_cleanup_cycle`]）だけ。
+    matview_cleanup: matview_cleanup::MatviewCleanupState,
     /// 述語形 UPDATE／DELETE の分割実行（Issue #1128・ADR `docs/design/partitioned-dml.md`
     /// §15.2）のチャンク幅・走査予算・writer 保持時間。差し替えは
     /// [`Self::with_partitioned_dml_limits`] のみ（起動時に 1 回）。
@@ -3884,6 +3896,7 @@ impl EngineCore {
             materialization_contexts: None,
             materialization_executor: matview_executor::MaterializationExecutor::new(),
             materialization_job_limits: MaterializationJobLimits::default(),
+            matview_cleanup: matview_cleanup::MatviewCleanupState::new(),
             partitioned_dml_limits: crate::sql::parser::PartitionedDmlLimits::default(),
             dictionary_cache: DictionaryCache::new(),
             dictionary_config: crate::dictionary::DictionaryConfig::default(),
@@ -5119,7 +5132,7 @@ impl EngineCore {
             // 常に `schema` を取得した時点の世代と一致することを保証する。
             let schema_read_txn = self.storage.db().begin_read().map_err(StorageError::from)?;
             let schema = crate::catalog::get_table_schema_in_txn(&schema_read_txn, table)?;
-            let built_generation = crate::storage::current_generation_in_txn(&schema_read_txn)?;
+            let built_generation = self.storage.cache_generation_in_txn(&schema_read_txn)?;
             // RLS-13（Issue #2276）: 拒否判定も同じスナップショットで行う。以後の ENABLE の commit は世代を
             // 進めるため、下の世代確認でこの回の辞書を破棄して再試行し、再試行で改めて拒否される。
             crate::sql::row_policy::reject_if_policies_apply(&schema_read_txn, ctx, table)
@@ -5179,7 +5192,7 @@ impl EngineCore {
             // うる。ここで不一致を検出したら、その回の `rows`/`schema` を丸ごと
             // 破棄し、最新スナップショットを取り直して再試行する（不完全な辞書を
             // 正規の結果として返さない）。
-            let observed_generation = self.storage.current_generation()?;
+            let observed_generation = self.storage.cache_generation()?;
             if observed_generation != built_generation {
                 continue;
             }
@@ -6391,6 +6404,52 @@ impl EngineCore {
         }
     }
 
+    /// 空の SCHEMA を足しただけの明示 Tx（`schema_added` のみ）で、修飾名 `schema.name` の SCHEMA 解決に使う共有
+    /// write txn を返す（Issue #3748。SQL-80・TABLE-27 のポインタ）。確定済みカタログは同じ Tx で足した SCHEMA を
+    /// 知らず、修飾名が `3F000` になって autocommit で先に作った世界と食い違うため。それ以外の Tx は `None`
+    /// （従来どおり確定済みカタログ。削除・改名・要素つき作成の Tx は許可ゲートが先に閉じる）。
+    /// 未修飾名の `search_path` 解決の読み取り源は、`CREATE TABLE`・`CREATE TYPE` だけ [`Self::schema_added_creation_src`] で writer にする（Issue #3749）。
+    /// それ以外の文は確定済みカタログのままで、SCHEMA が空の間だけ結果が同じ（作成後の後続文は許可ゲートが閉じる）。
+    pub(crate) fn schema_added_writer<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
+        if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
+            || !txn.ddl_schema_added_only()
+        {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(w)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::schema_resolver_for`] の、`writer` があればその共有 write txn から SCHEMA の ID と USAGE を引く版
+    /// （Issue #3748。[`Self::schema_added_writer`] が返す値を渡す）。自テナントのキーだけを引くため、他テナントの
+    /// 同名 SCHEMA へは解決されず、不在と同じ `None` になる（存在のオラクルにならない）。
+    pub(crate) fn schema_resolver_for_src<'a>(
+        &'a self,
+        ctx: &'a PolicyContext,
+        session: &'a crate::sql::mode::SessionState,
+        writer: Option<&'a redb::WriteTransaction>,
+    ) -> impl Fn(&str) -> Result<Option<u64>, crate::sql::allowlist::SqlSurfaceError> + 'a {
+        move |schema: &str| {
+            let Some(w) = writer else {
+                return self.schema_resolver_for(ctx, session)(schema);
+            };
+            let tenant = ctx.tenant_id();
+            let id = crate::catalog::namespace::schema_id_in_txn(w, tenant, schema)
+                .map_err(crate::catalog::table_lookup_error)?;
+            if let Some(id) = id {
+                crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+                    crate::catalog::privilege::schema_privileges_in_txn(w, tenant, id, &[role])
+                        .map_err(crate::catalog::table_lookup_error)
+                })?;
+            }
+            Ok(id)
+        }
+    }
+
     /// 解決済みの SCHEMA `schema_id` への USAGE を検査する（解決器・Bind の再検査・`search_path` の probe が
     /// 共有する唯一の呼び出し点）。
     pub(crate) fn check_schema_usage_for(
@@ -6510,6 +6569,23 @@ impl EngineCore {
         explicit_public: bool,
         created_name: &str,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        self.require_creation_target_with(ctx, session, explicit_public, created_name, None)
+    }
+
+    /// [`Self::require_creation_target`] の、`writer` があれば裸の名前の分岐の SCHEMA の照会を共有 write txn から
+    /// 行う版（Issue #3749。[`Self::schema_added_writer`] が返す値を渡す。`None` は従来どおり確定済みカタログ）。
+    /// 同じ Tx で足した SCHEMA は確定済みカタログに無く、`search_path` の先頭にあっても飛ばされて `public` へ作られる
+    /// fail-open になるため、`schema_added` のみの Tx の作成腕（表・ENUM 型）はこちらで多重防御する（解析段の書き換えを
+    /// 通らず裸の名前で届いた場合は固定文言の `0A000`）。`#` キーの分岐は確定済みを読むが、`ServerDdl` ゲートを通る
+    /// 主体は所有者相当で ACL を引かず、観測されない（権威ある判定は writer 取得後の再判定）。
+    pub(crate) fn require_creation_target_with(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        explicit_public: bool,
+        created_name: &str,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         // `schema.name` で明示修飾された作成（解決済みの内部キー `#<id>.<name>`。キーを作れるのは
         // 名前解決器だけ）は作成先が文中で確定しているので、`search_path` による作成先判定を飛ばす。
         if created_name.starts_with('#') {
@@ -6536,7 +6612,10 @@ impl EngineCore {
         // ここへ裸の名前のまま届いて作成先が自テナントの SCHEMA になるのは、解析時の書き換えを通らない経路
         // （構文語と衝突する名前・解析と実行の間の SCHEMA 作成の
         // 競合）。`public` へ黙って作らないよう、固定文言の `0A000` にする（fail-closed）。
-        let probe = |schema: &str| self.schema_id_requiring_usage(ctx, session, schema);
+        let probe = |schema: &str| match writer {
+            None => self.schema_id_requiring_usage(ctx, session, schema),
+            Some(w) => self.schema_resolver_for_src(ctx, session, Some(w))(schema),
+        };
         match crate::sql::search_path::creation_target(session, &probe)? {
             crate::sql::search_path::CreateTarget::Public => Ok(()),
             crate::sql::search_path::CreateTarget::Schema(_) => Err(
@@ -7401,6 +7480,19 @@ impl EngineCore {
                     stmt,
                     &reparsed.where_equality_dummy_flags,
                 ),
+                // Issue #3969: DDL 済みの Tx の永続データ変更 CTE も、公告列を共有 write txn から導く（Describe と同じ読み取り源）。
+                (Some(w), None) if Self::dm_cte_writer_target(&reparsed.dummy_parsed).is_some() => {
+                    self.describe_parsed_in_session_src(
+                        session,
+                        reparsed.dummy_parsed.peel_session_route(),
+                        &reparsed.literal_skip,
+                        &[],
+                        &self.result_limits,
+                        None,
+                        None,
+                        Some(w),
+                    )
+                }
                 _ => self.describe_parsed_in_session_snap(
                     session,
                     &reparsed.dummy_parsed,
@@ -7427,7 +7519,8 @@ impl EngineCore {
                     ParsedSql::InsertSelect(_)
                         | ParsedSql::UpdateFrom(_)
                         | ParsedSql::DeleteUsing(_)
-                ) || Self::merge_writer_target(&reparsed.dummy_parsed).is_some())
+                ) || Self::merge_writer_target(&reparsed.dummy_parsed).is_some()
+                    || Self::dm_cte_writer_target(&reparsed.dummy_parsed).is_some())
                 && (matches!(derived, Ok(None)) || (derived.is_err() && view_stale)) =>
             {
                 // 再検証エラー（`42704` 等）は基準の有無に依らず、下の `Err(e) if view_stale` で簡易クエリと同じ
@@ -7532,7 +7625,7 @@ impl EngineCore {
         if txn.has_ddl()
             && !txn.has_guarded_ddl()
             && !txn.ddl_removed()
-            && !txn.ddl_schema_changed()
+            && !txn.ddl_schema_reshaped()
         {
             txn.write_txn()
         } else {
@@ -7608,6 +7701,68 @@ impl EngineCore {
         })
     }
 
+    /// Issue #3969: Describe の 3 経路（Describe(P)・Describe(S)・Bind の再解決の公告列導出）と Parse の刻印が共有する、
+    /// 共有 write txn から束縛するデータ変更 CTE の取り出し。[`Self::merge_writer_target`] と同じ型で、永続側の文
+    /// （`SessionRouted` の永続側の包みは外す）がデータ変更 CTE のときだけ `Some(文)`。一時側へ振り分けた文は `None`
+    /// （一時表を永続カタログで束縛しない）。writer の有無は呼び出し側が [`Self::insert_select_writer`] で決める。
+    fn dm_cte_writer_target(
+        parsed: &ParsedSql,
+    ) -> Option<&crate::sql::allowlist::ValidatedDataModifyingCte> {
+        let persistent_inner = match parsed {
+            ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            ParsedSql::SessionRouted(_) => return None,
+            other => other,
+        };
+        match persistent_inner {
+            ParsedSql::DataModifyingCte(stmt) => Some(stmt),
+            _ => None,
+        }
+    }
+
+    /// Issue #3969（SQL-63・SQL-80 のポインタ）: DDL 済みの Tx の永続データ変更 CTE の Describe 用の解決。
+    /// `Some(結果)` なら writer 束縛の結果をそのまま返す。`None` はデータ変更 CTE でない（または DDL 済みでない・一時側）
+    /// ので従来経路へ進む。DDL 済みの Tx で writer が無い（`removed`・`schema_changed`・`guarded`）永続データ変更 CTE は、
+    /// 確定済みカタログへ落とさず固定文言の `0A000` にする（fail-closed）。`check_post_ddl_statement` が受理する状態は、
+    /// すべて [`Self::insert_select_writer`] が writer を返す状態に含まれる。導出は `describe_parsed_in_session_src` の
+    /// `DataModifyingCte` の腕を通し、時計・jsonpath・正規表現・sparsevec・TZ のスコープの内側で束縛する。
+    /// 書き込み・台帳・世代キャッシュへの登録は行わない（V4）。
+    fn describe_dm_cte_in_txn_writer(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+        skip: &crate::sql::parser::LiteralSkip,
+    ) -> Option<
+        Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>,
+    > {
+        Self::dm_cte_writer_target(parsed)?;
+        if !txn.has_ddl() {
+            return None;
+        }
+        let Some(write_txn) = Self::insert_select_writer(txn) else {
+            return Some(Err(
+                crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                    "this statement is not supported after DDL inside a transaction block yet",
+                ),
+            ));
+        };
+        if let ParsedSql::SessionRouted(routed) = parsed {
+            if let Err(e) = routed.require_current(session) {
+                return Some(Err(e));
+            }
+        }
+        Some(self.describe_parsed_in_session_src(
+            session,
+            parsed.peel_session_route(),
+            skip,
+            &[],
+            &self.result_limits,
+            None,
+            None,
+            Some(write_txn),
+        ))
+    }
+
     /// Issue #3695: `INSERT ... SELECT` を共有 write txn から束縛し、`RETURNING` の列メタ（無ければ `None`）を返す。
     fn describe_insert_select_writer(
         &self,
@@ -7646,12 +7801,42 @@ impl EngineCore {
                 ))
     }
 
+    /// `schema_added` のみの Tx の `CREATE TABLE`（CTAS・一時表を除く）・`CREATE TYPE` か（Issue #3749。SQL-80・TABLE-27 の
+    /// ポインタ）。同じ Tx で足した SCHEMA は確定済みカタログに無く、`search_path` の先頭にあっても飛ばされて次の要素
+    /// （`public` や別の SCHEMA）へ作成先が書き換わる fail-open になる。これらの文だけ、未修飾名の作成先・型名・外部キーの
+    /// 解決を共有 write txn から引く（解析段 2 か所〔簡易クエリの inline と拡張クエリの [`Self::writer_path_src`]〕が共有）。
+    /// それ以外の文と、`schema_reshaped`・`guarded`・`removed` を伴う Tx は従来どおり確定済みカタログで解決する
+    /// （許可ゲートが先に閉じる文脈）。
+    fn schema_added_creation_src<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+        tokens: &[crate::sql::lexer::Token],
+    ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
+        let creating = (crate::sql::allowlist::is_create_table_statement(tokens)
+            && !crate::sql::allowlist::is_create_table_as_statement(tokens)
+            && !crate::sql::allowlist::is_create_temp_table_statement(tokens))
+            || crate::sql::allowlist::is_create_type_statement(tokens);
+        if !creating
+            || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
+            || !txn.ddl_schema_added_only()
+        {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(PathSnap::Writer(w))),
+            _ => Ok(None),
+        }
+    }
+
     /// 明示 Tx の共有 write txn が未修飾名の解決の読み取り源になるか（`CREATE TABLE` で、Tx が DDL・書き込みで
     /// writer の内容を確定済みカタログと食い違わせているときだけ `Writer`。Issue #3547）。
     fn writer_path_src<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         prepared: &PreparedSql,
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
+        // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は SCHEMA DDL 後でも writer で解決する。
+        if let Some(src) = Self::schema_added_creation_src(txn, &prepared.tokens)? {
+            return Ok(Some(src));
+        }
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
             || !Self::uses_writer_type_resolution(&prepared.tokens)
@@ -9580,7 +9765,16 @@ impl EngineCore {
         // parse が同じ（解決済みの）トークン列を見るよう、最初に行う。
         // 明示 Tx の再 Parse（`read_snap` あり）は、`BEGIN` 時点のスナップショットで SCHEMA を解決する
         // （live の最新カタログで引くと、BEGIN 後の RENAME・DROP SCHEMA と食い違う。Issue #3197）。
-        let probe_src = path.as_ref().and_then(|p| p.path_src);
+        // Issue #3748: 空の SCHEMA を足しただけの Tx は、修飾名の SCHEMA 解決を共有 write txn から行う
+        // （未修飾名の `search_path` の読み取り源 `path_src` は変えない）。
+        let qualified_writer = path
+            .as_ref()
+            .and_then(|p| p.overlay_probe)
+            .and_then(|o| o.qualified_schema_writer());
+        let probe_src = match qualified_writer {
+            Some(w) => Some(PathSnap::Writer(w)),
+            None => path.as_ref().and_then(|p| p.path_src),
+        };
         // 修飾名の SCHEMA 解決（`Writer`）と、続く `search_path` の解決で、SCHEMAS 等の内部表の存在確認を 1 回に
         // 共有するこの Parse ローカルのキャッシュ（Issue #3706）。Parse の間に write txn への書き込みは無い。
         let table_existence = crate::storage::read_source::TableExistenceCache::default();
@@ -11942,7 +12136,8 @@ impl EngineCore {
                     crate::sql::lock_table::validate_lock_structure_unresolved(&tokens)?;
                     return Err(crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction);
                 }
-                let resolver = self.schema_resolver_for(ctx, session);
+                let resolver =
+                    self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
                 // 明示トランザクションの writer 取得前は、読み取り文の検証・ビュー展開を
                 // `BEGIN` 時点のスナップショットのカタログで行う（Issue #2403）。
                 // 共有 write txn に未 commit の変更がある間（DDL 後など）は、未修飾名の型・SCHEMA の存在判定も
@@ -11954,6 +12149,12 @@ impl EngineCore {
                                 Some(PathSnap::Read(snap))
                             }
                             // 影響範囲を `CREATE TABLE` に絞る（GRANT・ポリシー等の名前解決は従来どおり確定済みカタログ）。
+                            // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は writer で解決する。
+                            crate::sql::transaction::TxnReadSource::Writer(w)
+                                if Self::schema_added_creation_src(txn, &tokens)?.is_some() =>
+                            {
+                                Some(PathSnap::Writer(w))
+                            }
                             crate::sql::transaction::TxnReadSource::Writer(w)
                                 if Self::uses_writer_type_resolution(&tokens)
                                     // `CREATE TABLE AS` の内側 SELECT は確定済みカタログで解決する（`writer_path_src` と同条件）。
@@ -13298,6 +13499,15 @@ impl EngineCore {
         if let Some(r) = self.describe_merge_in_txn_writer(session, txn, parsed, &[]) {
             return r;
         }
+        // Issue #3969: DDL 済みの Tx の永続データ変更 CTE も同じく、列を共有 write txn から導く。
+        if let Some(r) = self.describe_dm_cte_in_txn_writer(
+            session,
+            txn,
+            parsed,
+            &crate::sql::parser::LiteralSkip::NONE,
+        ) {
+            return r;
+        }
         self.describe_parsed_in_session_snap(
             session,
             parsed,
@@ -13497,6 +13707,12 @@ impl EngineCore {
                 parsed,
                 &prepared.where_equality_dummy_flags,
             ) {
+                return r;
+            }
+            // Issue #3969: DDL 済みの Tx の永続データ変更 CTE は列を共有 write txn から導く（`literal_skip` を渡す）。
+            if let Some(r) =
+                self.describe_dm_cte_in_txn_writer(session, txn, parsed, &prepared.literal_skip)
+            {
                 return r;
             }
             self.describe_parsed_in_session_src(
@@ -14155,6 +14371,29 @@ impl EngineCore {
         )
     }
 
+    /// `USING PLAN` の `SELECT` の結果列を、表スキーマだけから導く（LLM 展開・再埋め込みの I/O は起こさない純粋な束縛）。
+    /// Describe の `Statement::Select` 腕と、DDL 済み Tx の `EXPLAIN (VERBOSE)` の `output:`（`verbose_lines`。Issue #4045）
+    /// が共有する。スキーマの読み取り源は呼び出し側が決める（共有 write txn か確定済みカタログ）ため世代キャッシュを経由しない（V4）。
+    /// 検証は `sql::using_plan::pre_check_bindable` が I/O 前に行う `bind_projection` と同じ経路で、投影列は LLM 展開結果に依存しない。
+    pub(super) fn describe_using_plan_columns(
+        session: &crate::sql::mode::SessionState,
+        validated: &crate::sql::allowlist::ValidatedStatement,
+        schema: &crate::catalog::TableSchema,
+    ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
+        if let Some(literal) = validated.search_mode() {
+            crate::sql::mode::SearchMode::parse_literal(literal)?;
+        }
+        crate::sql::parser::vector_column(schema)?;
+        let mut node_budget = crate::sql::udf_call::MAX_EXPR_NODES;
+        let projection = crate::sql::parser::bind_projection(
+            validated.projection(),
+            schema,
+            session.udfs(),
+            &mut node_budget,
+        )?;
+        Ok(crate::sql::describe::projected_columns(&projection, schema))
+    }
+
     /// [`Self::describe_parsed_in_session_snap`] の本体。`latest_snap` は、`BEGIN` 時点ではなく最新のカタログで
     /// 列を導く文（`USING PLAN` の SELECT。実行が自前で確定スナップショットを開く）に使う、呼び出し側が開いた最新の
     /// 確定済みスナップショット（`None` なら各照会が開く）。Describe(S)（`describe_prepared_in_*`）が、権限判定と
@@ -14165,7 +14404,8 @@ impl EngineCore {
     /// 確定済みスナップショットではなく共有 write txn から引き、重ね見には頼らない。読み取り源を write txn に
     /// 結線していない文の形（読み取り文以外・`USING PLAN`・再帰 CTE・評価後射影形ビュー・集合返却関数・
     /// matview など。具体型のスナップショットを要する）は、確定済みカタログの古い内容で束縛しないよう
-    /// `0A000` で拒否する（fail-closed。受け皿は #3533）。
+    /// `0A000` で拒否する（fail-closed。受け皿は #3533）。`USING PLAN` もこのゲートでは拒否のままで、
+    /// DDL 済み Tx の `EXPLAIN (VERBOSE)` だけは `describe_using_plan_columns` を別経路で呼んで結線する（Issue #4045）。
     #[allow(clippy::too_many_arguments)]
     fn describe_parsed_in_session_src(
         &self,
@@ -14209,6 +14449,8 @@ impl EngineCore {
                     )
                 ),
                 ParsedSql::Statement(Statement::RecursiveCte(_)) => true,
+                // Issue #3969: データ変更 CTE は表スキーマを write txn から引く（`Read` 主クエリの内側の判定は再帰側が行う）。
+                ParsedSql::DataModifyingCte(_) => true,
                 _ => false,
             };
             if !wired {
@@ -14296,8 +14538,16 @@ impl EngineCore {
             }
             // SQL-63・Issue #1876: 書き込みは行わず、参照される副文の `RETURNING` 列に主クエリの外側処理を
             // 適用した列メタを返す（Execute と同じ `plan_outer_parts` を通るため列名・型・束縛エラーが一致）。
+            // Issue #3969: DDL 済みの明示 Tx は上流（`describe_dm_cte_in_txn_writer`）が `writer` を渡し、共有 write txn から
+            // 導く（Execute の事前 3 段と同じ読み取り元）。`None` は DDL を積んでいない Tx・autocommit 専用。
             ParsedSql::DataModifyingCte(stmt) => self
-                .describe_data_modifying_cte(session, stmt, skip_vector_literal_validation, limits)
+                .describe_data_modifying_cte(
+                    session,
+                    stmt,
+                    skip_vector_literal_validation,
+                    limits,
+                    writer,
+                )
                 .map(Some),
             // SQL-51・Issue #1732: 束縛（列数・型）を通した上で、`RETURNING` の列メタだけを返す。
             ParsedSql::InsertSelect(stmt) => {
@@ -14926,27 +15176,10 @@ impl EngineCore {
                     return Ok(Some(crate::sql::describe::scan_columns(&bound, &schema)?));
                 }
                 if validated.using_plan().is_some() {
-                    // `USING PLAN`: LLM 展開・再埋め込み（`plan_query`・
-                    // `Embedder::embed_batch`）は行わず、投影列の束縛のみを行う
-                    // （`sql::using_plan::pre_check_bindable` が I/O 前に行う
-                    // 検証の一部——`bind_projection` 呼び出し——と同じ経路。
-                    // 投影列自体は LLM 展開結果に依存しないため、この検証だけで
-                    // Describe の結果列を確定できる）。
-                    if let Some(literal) = validated.search_mode() {
-                        crate::sql::mode::SearchMode::parse_literal(literal)?;
-                    }
-                    crate::sql::parser::vector_column(&schema)?;
-                    let mut node_budget = crate::sql::udf_call::MAX_EXPR_NODES;
-                    let projection = crate::sql::parser::bind_projection(
-                        validated.projection(),
-                        &schema,
-                        session.udfs(),
-                        &mut node_budget,
-                    )?;
-                    Ok(Some(crate::sql::describe::projected_columns(
-                        &projection,
-                        &schema,
-                    )))
+                    // `USING PLAN` の列導出は helper へ（`EXPLAIN (VERBOSE)` の writer 経路と共有。Issue #4045）。
+                    Ok(Some(Self::describe_using_plan_columns(
+                        session, validated, &schema,
+                    )?))
                 } else {
                     // `USING MODE` の解決（クエリ句 > セッション変数）は結果列に
                     // 影響しないため Describe では不要——ただし `bind_in_session`
@@ -20320,7 +20553,7 @@ impl EngineCore {
                 // SCHEMA の DDL・`removed` の DROP（matview の道連れ等）の後は `0A000`（Tx は失敗状態。名前・存在を含めない）。
                 // `dropped` の DROP の後は Issue #3773（`COPY FROM`）・#3774（`COPY TO`）で受理する。
                 // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が版の照合を済ませてからここへ来る（Issue #3723）。
-                // 拡張クエリの `dropped` は入口の `arm_copy_target`（`check_extended_copy_after_drop`）が先に拒否する（arm から begin の間に DDL は入らない）。
+                // 拡張クエリの `dropped` も同じ範囲で受理する（Issue #4046。入口の `arm_copy_target` が重ね見で宛先を照合する。arm から begin の間に DDL は入らない）。
                 if let Err(e) = txn_ddl::check_post_ddl_copy(txn) {
                     txn.fail();
                     return Err(e);
@@ -20451,7 +20684,7 @@ impl EngineCore {
         if let Some(plan) = self.begin_copy_temp(ctx, session, Some(&mut *txn), sql)? {
             return Ok(plan);
         }
-        let resolver = self.schema_resolver_for(ctx, session);
+        let resolver = self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
         // 未修飾名の解決は修飾名の解決より前（明示修飾 `public.t` を再解決しない。Issue #3196）。
         let copy_tokens = {
             let snap = if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
@@ -20479,6 +20712,8 @@ impl EngineCore {
                 },
             )?
         };
+        // write txn を借りる解決器をここで手放す（以降の `txn` の可変借用と重ねない。Issue #3748）。
+        drop(resolver);
         // `COPY FROM`（書き込み）の検証・schema lookup は読み取りではないので読み取り集合へ記録しない
         // （記録すると write-only の COPY が先行 read 扱いになり、BEGIN 後の可視 commit で `40001` に
         // なる。#2405。`LOCK TABLE` の存在確認・INSERT の writer 先取りと同じ扱い）。関数末尾まで有効。
@@ -25691,7 +25926,7 @@ mod tests {
         let ctx_b = PolicyContext::new("tenant-b").expect("valid tenant");
 
         // 世代 G0 時点の辞書を構築しておく（まだキャッシュへは挿入しない）。
-        let stale_generation = core.storage.current_generation().expect("read generation");
+        let stale_generation = core.storage.cache_generation().expect("read generation");
         let stale_dictionary =
             crate::dictionary::DictionaryBuilder::new(core.dictionary_config.clone()).finish();
         let stale_bytes = stale_dictionary.approx_heap_bytes();

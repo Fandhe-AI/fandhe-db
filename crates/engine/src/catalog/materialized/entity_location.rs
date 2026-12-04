@@ -14,7 +14,8 @@
 //!   帰属の記録（[`LEGACY_ATTRIBUTION_TABLE`]。名前 → 世代）を 1 件書く。読み取り側は、世代つきのメタが無く、
 //!   かつ記録の世代が定義の現行の世代と一致するときだけ、旧レイアウトのメタ・行表を読む（[`read_meta_in`]・
 //!   [`meta_exists_in`]）。行・メタは書き直さない。書き込みは常に世代つきのレイアウトへ行う。記録は
-//!   旧レイアウトのメタを消す点（`delete_all_meta_with`）で一緒に消え、実体より長く残らない。
+//!   旧レイアウトのメタを消す点（`delete_all_meta_with`）で一緒に消える。DROP は旧レイアウトを消さず、記録を残し
+//!   （無ければ書き）その世代の掃除要求で覆う（Issue #3947）。記録は掃除ジョブ（#3949）が実体と一緒に消すまで残る。
 //!
 //! 型の組: メタ・行表とも既存の型の組（`(&str, &[u8]) -> &[u8]`・`(&[u8], u64) -> &[u8]`）なので、変更ログ・
 //! バックアップ・レプリケーション・整合検査の型の組の一覧（`storage/table_image.rs` の `SHAPES`）は変わらない。
@@ -170,8 +171,8 @@ pub(super) fn remove_legacy_attribution_in_txn(
     Ok(())
 }
 
-/// 旧レイアウトを世代 `generation` へ帰属させる記録を書く（#3938 の移行だけが、定義の v2 への書き換えと同じ
-/// write txn で呼ぶ）。
+/// 旧レイアウトを世代 `generation` へ帰属させる記録を書く（#3938 の移行が定義の v2 への書き換えと同じ write txn で、
+/// DROP 系（Issue #3947）が旧レイアウトを要求の世代へ結び付けるために同じ txn で呼ぶ）。
 pub(super) fn record_legacy_attribution_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -492,6 +493,38 @@ where
         }
         if out.len() >= MAX_MATVIEW_CONTEXTS {
             return Err(corrupt("too many materialized view entities"));
+        }
+        out.push(ctx.to_vec());
+    }
+    Ok(out)
+}
+
+/// [`collect_meta_keys`] の件数打ち切り版。掃除ジョブ（Issue #3949）が 1 txn の削除件数を `limit` で有界にするために
+/// 使う。`limit` 件で打ち切り、超過してもエラーにしない（残りは次の txn で消す）。接頭辞の扱いは
+/// [`collect_meta_keys`] と同じで、`generation` が `Some` ならその世代の接頭辞の外へ出ない。
+pub(super) fn collect_meta_keys_limited<T>(
+    table: &T,
+    name: &str,
+    generation: Option<u64>,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>>
+where
+    T: ReadableTable<(&'static str, &'static [u8]), &'static [u8]>,
+{
+    let prefix = generation.map(u64::to_be_bytes);
+    let lower: &[u8] = match &prefix {
+        Some(p) => p.as_slice(),
+        None => &[],
+    };
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for entry in table.range::<(&str, &[u8])>((name, lower)..)? {
+        if out.len() >= limit {
+            break;
+        }
+        let (key, _) = entry?;
+        let (n, ctx) = key.value();
+        if n != name || !ctx.starts_with(lower) {
+            break;
         }
         out.push(ctx.to_vec());
     }

@@ -283,6 +283,7 @@ const NOT_SCHEMA_TABLES: &[&str] = &[
     "matview_legacy_attributions",
     "matview_unique_validity",
     "matview_materialization_marks",
+    "matview_cleanup_requests",
     "key_index_registry",
     "op_ledger",
     "last_op",

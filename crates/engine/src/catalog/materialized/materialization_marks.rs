@@ -33,6 +33,7 @@ use std::ops::Bound;
 
 use redb::{ReadableTable, TableDefinition};
 
+use super::cleanup_requests::cleanup_request_covers_in;
 use super::lineage::{read_lineage_in, MatviewLineage};
 use super::{corrupt, ContextKey};
 use crate::catalog::{CatalogError, Result};
@@ -281,6 +282,50 @@ pub(crate) fn remove_mark_if_matches_in_txn(
     cas_in_txn(write_txn, name, lineage, key, |_| None, |_| false)
 }
 
+/// 世代 `generation` の印（全文脈ぶん）を、鍵の接頭辞（名前・世代）の一致だけで最大 `limit` 件消し、消した件数を返す
+/// （掃除ジョブ〔Issue #3949〕が使う。値は decode せず、壊れた値も消す。他の世代・他の名前の印には触れない）。
+/// 表が無ければ表を作らず 0。`generation` 0 は `Err`。
+pub(crate) fn remove_marks_of_generation_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    generation: u64,
+    limit: usize,
+) -> Result<usize> {
+    if generation == 0 {
+        return Err(invalid("materialization mark lineage out of range"));
+    }
+    let keys = {
+        let table = match ReadSource::open_table(write_txn, MATVIEW_MATERIALIZATION_MARKS_TABLE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        super::entity_location::collect_meta_keys_limited(&table, name, Some(generation), limit)?
+    };
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let mut table = write_txn.open_table_logged(MATVIEW_MATERIALIZATION_MARKS_TABLE)?;
+    for ctx in &keys {
+        table.remove((name, ctx.as_slice()))?;
+    }
+    Ok(keys.len())
+}
+
+/// 世代 `generation` の印が 1 件でもあるか（先頭 1 件の点検査。表が無ければ偽）。掃除ジョブの最終確認が使う。
+pub(crate) fn marks_of_generation_present_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    generation: u64,
+) -> Result<bool> {
+    super::entity_location::meta_present_in(
+        src,
+        MATVIEW_MATERIALIZATION_MARKS_TABLE,
+        name,
+        Some(generation),
+    )
+}
+
 /// 点読み: 鍵（名前・世代・文脈）の印を `get` 1 回で読む。表が無い・印が無ければ `None`（表を作らない）。
 /// decode できない値は `CorruptSchema`（固定文言。ジョブは書かずに失敗にする）。他文脈の鍵は読まない。
 /// 結線先: #3940（ジョブが評価の TimeZone と版の一致を、書く txn の中で印から読む）。
@@ -394,7 +439,7 @@ pub(crate) fn list_marks_page_in<R: ReadSource>(
 /// 整合検査の件数（種類ごと。キー・テナント・matview 名は含めない）。
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct MarkAudit {
-    /// 定義の無い印。
+    /// 定義が無く、掃除要求にも覆われない印。
     pub(crate) orphan: u64,
     /// 鍵の文脈・世代、または値を decode できない印。
     pub(crate) undecodable: u64,
@@ -422,6 +467,8 @@ pub(crate) fn audit_materialization_marks(read_txn: &redb::ReadTransaction) -> R
     };
     let mut audit = MarkAudit::default();
     let mut cached: Option<(String, DefinitionState)> = None;
+    // 直前の（名前・世代）の掃除要求の有無（`None` は読み取り失敗）。メモリは件数に依存しない。
+    let mut covered_cache: Option<(String, u64, Option<bool>)> = None;
     for item in table.iter()? {
         let (k, v) = item?;
         let (name, ctx) = k.value();
@@ -450,7 +497,24 @@ pub(crate) fn audit_materialization_marks(read_txn: &redb::ReadTransaction) -> R
             cached = Some((name.to_string(), state));
         }
         match cached.as_ref().map(|(_, s)| s) {
-            Some(DefinitionState::Missing) => audit.orphan = audit.orphan.saturating_add(1),
+            // 定義が無くても、同じ（名前・世代）に掃除要求があれば孤児にしない（Issue #3946）。読めなければ
+            // 覆われたとみなさず `unavailable` に数える（fail-closed）。
+            Some(DefinitionState::Missing) => {
+                let covered = match &covered_cache {
+                    Some((n, g, c)) if n == name && *g == generation => *c,
+                    _ => {
+                        let c = cleanup_request_covers_in(read_txn, name, generation).ok();
+                        if c.is_none() {
+                            audit.unavailable = audit.unavailable.saturating_add(1);
+                        }
+                        covered_cache = Some((name.to_string(), generation, c));
+                        c
+                    }
+                };
+                if covered == Some(false) {
+                    audit.orphan = audit.orphan.saturating_add(1);
+                }
+            }
             Some(DefinitionState::Known(l))
                 if generation > l.generation
                     || (generation == l.generation && mark.version > l.version) =>

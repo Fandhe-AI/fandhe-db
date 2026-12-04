@@ -1,7 +1,7 @@
 //! `EXPLAIN (VERBOSE)` の実行本体（Issue #2060・SQL-76 (4)(5) のポインタ）。
 //!
 //! 呼び出し元は `core.rs` の `ParsedSql::ExplainVerbose` の実行腕（autocommit・明示トランザクション）。
-//! 中身（SELECT 系の `EXPLAIN`／述語形 `UPDATE`・`DELETE` の `EXPLAIN`）を呼び出し元の読み取り源で
+//! 中身（SELECT 系の `EXPLAIN`／`UPDATE`・`DELETE`（結合形・`MERGE` を含む）の `EXPLAIN`）を呼び出し元の読み取り源で
 //! 通常どおり計画し、根の段へ `sql::explain_verbose` の追加行（`output:`・`distance_metric:`）を足す。
 //! 文は実行せず、行・台帳・採番・索引構築のいずれにも触れない。
 //!
@@ -50,6 +50,15 @@ impl EngineCore {
         let mut lines = Vec::new();
         match inner {
             ParsedSql::Statement(Statement::Explain(target)) => {
+                // Issue #4044・#4045: 入口（`txn_ddl::post_ddl_explain_verbose_target_allowed`）と同じ述語で受理しない形だけ
+                // 多重防御で固定文言の `0A000`（writer 経路で確定済みカタログの古い列を出さない fail-closed）。
+                if writer.is_some()
+                    && !super::txn_ddl::post_ddl_explain_verbose_target_allowed(target)
+                {
+                    return Err(SqlSurfaceError::transaction_feature_not_supported(
+                        "this statement form is not supported after DDL inside a transaction block yet",
+                    ));
+                }
                 let probe = ParsedSql::Statement(executable_statement(target));
                 // 未解決の部分クエリ（`IN (SELECT ...)`／`EXISTS`）を含む WHERE は Describe の束縛が受理しない
                 // （`42601`）。計画段は部分クエリを解決して作れているため、この場合だけ `output:` を省く
@@ -61,16 +70,31 @@ impl EngineCore {
                 // `EXPLAIN (VERBOSE)` が `0A000` になる。列の読み取り源は呼び出し元の計画と同じ。
                 // `writer` が `Some`（DDL 済みの明示 Tx）なら共有 write txn から導出し、`None` なら確定済み
                 // カタログを引く（Describe の writer ゲートが未結線の形を固定文言の `0A000` で拒否する）。
-                match self.describe_parsed_in_session_src(
-                    session,
-                    &probe,
-                    &crate::sql::parser::LiteralSkip::NONE,
-                    &[],
-                    &self.result_limits,
-                    None,
-                    None,
-                    writer,
-                ) {
+                //
+                // Issue #4045: `USING PLAN` 検索は Describe の writer ゲート（他の writer 呼び出し元の形は拒否のまま）を
+                // 通さず、共有 write txn のスキーマから `describe_using_plan_columns`（Describe と共有の純粋な束縛）で列を導く。
+                // 計画段（`run_explain_plan`）が表・VECTOR 列・質問などを同じ write txn 上で検証済みのため拒否の順序は
+                // 素の `EXPLAIN` と同じで、LLM・embedder の I/O は追加せず世代キャッシュも経由しない（V4）。
+                let described = match (writer, target) {
+                    (Some(w), ExplainTarget::Search(v)) if v.using_plan().is_some() => {
+                        super::table_schema_in(w, v.table_name())
+                            .and_then(|schema| {
+                                Self::describe_using_plan_columns(session, v, &schema)
+                            })
+                            .map(Some)
+                    }
+                    _ => self.describe_parsed_in_session_src(
+                        session,
+                        &probe,
+                        &crate::sql::parser::LiteralSkip::NONE,
+                        &[],
+                        &self.result_limits,
+                        None,
+                        None,
+                        writer,
+                    ),
+                };
+                match described {
                     Ok(Some(columns)) => {
                         let names: Vec<&str> = columns
                             .iter()
@@ -93,45 +117,61 @@ impl EngineCore {
                 }
             }
             ParsedSql::ExplainDml(explain) => {
-                // 結合形・MERGE の VERBOSE は列導出が write txn を読めない（#3694。素の EXPLAIN・ANALYZE は Issue #3777 で受理済み）。入口のゲートで到達しないが多重防御で拒否する。
-                if writer.is_some()
-                    && matches!(
-                        explain,
-                        ExplainDml::UpdateFrom(_)
-                            | ExplainDml::DeleteUsing(_)
-                            | ExplainDml::Merge(_)
-                    )
-                {
+                // Issue #4043: 結合形・`MERGE` の `output:` 列導出も、writer があれば共有 write txn から行う。
+                // 入口（`txn_ddl::post_ddl_explain_dml_allowed`）と同じ述語で受理しない形（部分クエリの元・ビュー。
+                // 受け皿は #3691・#3769）だけ多重防御で固定文言の `0A000`。`bind_merge_stmt_in_writer` は部分クエリの元を
+                // 受理するため、この防御は必須。writer 版の束縛は実行器と同じで世代キャッシュを経由しない（V4）。
+                if writer.is_some() && !super::txn_ddl::post_ddl_explain_dml_allowed(explain) {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(
                         "this statement form is not supported after DDL inside a transaction block yet",
                     ));
                 }
                 // 結合形（Issue #3293）の `output:` は Describe と同じ列（束縛済み RETURNING の列メタデータ）。
-                if let Some(joined_plan) = match explain {
+                let columns: Option<Vec<crate::sql::exec::ColumnMeta>> = match explain {
                     ExplainDml::UpdateFrom(v) => {
-                        Some(self.plan_update_from_stmt(v, session.udfs()))
+                        let plan = match writer {
+                            Some(w) => Self::plan_update_from_stmt_in_writer(w, v, session.udfs())?,
+                            None => self.plan_update_from_stmt(v, session.udfs())?,
+                        };
+                        Some(
+                            plan.returning
+                                .as_ref()
+                                .map(crate::sql::dml_from_returning::column_meta)
+                                .unwrap_or_default(),
+                        )
                     }
                     ExplainDml::DeleteUsing(v) => {
-                        Some(self.plan_delete_using_stmt(v, session.udfs()))
+                        let plan = match writer {
+                            Some(w) => {
+                                Self::plan_delete_using_stmt_in_writer(w, v, session.udfs())?
+                            }
+                            None => self.plan_delete_using_stmt(v, session.udfs())?,
+                        };
+                        Some(
+                            plan.returning
+                                .as_ref()
+                                .map(crate::sql::dml_from_returning::column_meta)
+                                .unwrap_or_default(),
+                        )
                     }
                     // `MERGE`（Issue #3357）の `output:` も Describe と同じ列（束縛済み `RETURNING`）。
-                    ExplainDml::Merge(v) => {
-                        let bound = self.bind_merge_stmt(session, v, session.udfs(), &[], None)?;
-                        if let Some(ret) = bound.returning() {
-                            let columns = crate::sql::dml_from_returning::column_meta(ret);
-                            let names: Vec<&str> = columns
-                                .iter()
-                                .map(crate::sql::view_buffered::column_name)
-                                .collect();
-                            lines.extend(output_line(names)?);
+                    ExplainDml::Merge(v) => Some(match writer {
+                        Some(w) => self
+                            .describe_merge_writer(session, w, v, &[])?
+                            .unwrap_or_default(),
+                        None => {
+                            let bound =
+                                self.bind_merge_stmt(session, v, session.udfs(), &[], None)?;
+                            bound
+                                .returning()
+                                .map(crate::sql::dml_from_returning::column_meta)
+                                .unwrap_or_default()
                         }
-                        return Ok(lines);
-                    }
+                    }),
                     _ => None,
-                } {
-                    let plan = joined_plan?;
-                    if let Some(bound) = &plan.returning {
-                        let columns = crate::sql::dml_from_returning::column_meta(bound);
+                };
+                if let Some(columns) = columns {
+                    if !columns.is_empty() {
                         let names: Vec<&str> = columns
                             .iter()
                             .map(crate::sql::view_buffered::column_name)

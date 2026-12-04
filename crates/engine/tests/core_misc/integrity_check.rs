@@ -1511,3 +1511,119 @@ fn materialization_marks_are_reported_by_kind_and_count_without_tenants() {
     assert!(!text.contains(secret));
     assert!(!text.contains("parent_codes") && !text.contains("no_such_view"));
 }
+
+/// 掃除要求の鍵の世代部（u64 BE）。
+fn request_part(generation: u64) -> Vec<u8> {
+    generation.to_be_bytes().to_vec()
+}
+
+/// 掃除要求の表を生で書く。
+fn put_requests(path: &Path, entries: &[(&str, Vec<u8>, Vec<u8>)]) {
+    corrupt(path, |w| {
+        let mut t = w
+            .open_table(TableDefinition::<(&str, &[u8]), &[u8]>::new(
+                "matview_cleanup_requests",
+            ))
+            .expect("requests table");
+        for (name, part, value) in entries {
+            t.insert((*name, part.as_slice()), value.as_slice())
+                .expect("insert request");
+        }
+    });
+}
+
+#[test]
+fn cleanup_requests_are_reported_by_kind_and_count_without_names_or_tenants() {
+    let (path, _g) = build_matview_db("integrity-matview-requests");
+    let secret = "mark-secret-tenant";
+    corrupt(&path, |w| {
+        let mut t = w
+            .open_table(TableDefinition::<(&str, &[u8]), &[u8]>::new(
+                "matview_materialization_marks",
+            ))
+            .expect("marks table");
+        t.insert(
+            ("no_such_view", mark_key(7, secret).as_slice()),
+            mark_value().as_slice(),
+        )
+        .expect("covered orphan mark");
+        t.insert(
+            ("other_view", mark_key(7, secret).as_slice()),
+            mark_value().as_slice(),
+        )
+        .expect("uncovered orphan mark");
+    });
+    // 現行の世代は行表名の末尾から読む。
+    let rows_name = matview_rows_name(&path, "parent_codes");
+    let current = rows_name
+        .rsplit('/')
+        .next()
+        .and_then(|g| g.parse::<u64>().ok())
+        .expect("generation");
+    // 正しい要求 2 件（うち 1 件は現行の世代を指す）・壊れた要求 3 件（値のゴミ・世代部 7 バイト・世代 0）。
+    put_requests(
+        &path,
+        &[
+            ("no_such_view", request_part(7), vec![1]),
+            ("broken_a", request_part(1), b"junk".to_vec()),
+            ("broken_b", vec![0; 7], vec![1]),
+            ("broken_c", request_part(0), vec![1]),
+            ("parent_codes", request_part(current), vec![1]),
+        ],
+    );
+    let report = verify(&path);
+    assert_eq!(
+        report.total(FindingKind::MatviewCleanupRequestUndecodable),
+        3
+    );
+    assert_eq!(
+        report.total(FindingKind::MatviewCleanupRequestTargetsCurrentGeneration),
+        1
+    );
+    assert_eq!(report.total(FindingKind::MatviewCleanupPending), 2);
+    // 要求のある印は孤児にならず、要求の無い印だけが孤児。
+    assert_eq!(report.total(FindingKind::MaterializationMarkOrphan), 1);
+    assert!(!report.is_consistent());
+    let text = format!("{:?}", report.findings);
+    for hidden in [
+        secret,
+        "parent_codes",
+        "no_such_view",
+        "broken_a",
+        "other_view",
+    ] {
+        assert!(!text.contains(hidden), "{hidden}");
+    }
+}
+
+#[test]
+fn valid_cleanup_request_is_a_warning_and_keeps_the_report_consistent() {
+    let (path, _g) = build_matview_db("integrity-matview-request-warning");
+    put_requests(&path, &[("gone_view", request_part(3), vec![1])]);
+    let report = verify(&path);
+    assert_eq!(report.total(FindingKind::MatviewCleanupPending), 1);
+    assert!(report.is_consistent());
+}
+
+#[test]
+fn legacy_layout_rows_are_covered_only_by_a_request_for_the_recorded_attribution() {
+    let (path, _g) = build_matview_db("integrity-matview-request-legacy");
+    corrupt(&path, |w| {
+        w.open_table(TableDefinition::<(&[u8], u64), &[u8]>::new(
+            "matview_rows/gone_legacy",
+        ))
+        .expect("legacy rows");
+    });
+    // 帰属の記録が無い旧レイアウトは、要求があっても孤児のまま（回収は別 Issue）。
+    put_requests(&path, &[("gone_legacy", request_part(5), vec![1])]);
+    assert_eq!(verify(&path).total(FindingKind::OrphanRowStore), 1);
+    corrupt(&path, |w| {
+        let mut t = w
+            .open_table(TableDefinition::<&str, u64>::new(
+                "matview_legacy_attributions",
+            ))
+            .expect("attribution table");
+        t.insert("gone_legacy", 5).expect("record");
+    });
+    assert_eq!(verify(&path).total(FindingKind::OrphanRowStore), 0);
+}

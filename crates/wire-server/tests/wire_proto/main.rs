@@ -19,6 +19,8 @@ mod sql3737_txn_update_delete_triggers;
 mod sql3738_txn_truncate_triggers;
 mod sql3740_txn_drop_constraint;
 mod sql3745_txn_param_type_change;
+mod sql3748_txn_schema_added;
+mod sql3749_txn_schema_create;
 mod sql3770_txn_dropped_insert_triggers;
 mod sql3773_txn_dropped_copy_from;
 mod sql3774_txn_dropped_copy_to;

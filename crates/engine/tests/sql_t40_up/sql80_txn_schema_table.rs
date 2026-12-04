@@ -716,23 +716,23 @@ fn committed_schema_table_survives_reopen() {
     assert_eq!(ids_of(&core, "s.t"), vec![1]);
 }
 
-/// 同じ Tx で `CREATE SCHEMA` した直後の SCHEMA 配下の表は作れない（名前解決が確定済みカタログで SCHEMA を引くため
-/// 未確定の SCHEMA は `3F000`。未確定の SCHEMA ID でキーを作る経路は無い。緩めるのは #3533）。
-// tracked: #3533
+/// 同じ Tx で `CREATE SCHEMA` した直後の SCHEMA 配下の表は作れる（Issue #3749 で受理に変えた。修飾名の SCHEMA 解決と
+/// 作成先の判定は write txn から引く。作成後の後続文は固定文言の `0A000` で閉じる。受け皿は #3700）。COMMIT の後に
+/// 表が現れ、行を読み書きできる。
 #[test]
-fn create_table_right_after_create_schema_in_the_same_tx_is_rejected() {
+fn create_table_right_after_create_schema_in_the_same_tx_is_accepted() {
     let (core, _g) = new_core("sql3607-new-schema");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "CREATE SCHEMA s2");
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "CREATE TABLE s2.t (id BIGINT PRIMARY KEY)"
-        ),
-        "3F000"
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE s2.t (id BIGINT PRIMARY KEY)",
     );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    auto_ok(&core, "INSERT INTO s2.t (id) VALUES (1)");
+    assert_eq!(ids_of(&core, "s2.t"), vec![1]);
 }

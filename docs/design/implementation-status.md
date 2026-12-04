@@ -2751,6 +2751,15 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テストは `sql3967_txn_data_modifying_cte.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の簡易クエリの拒否固定を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3967 の実装記録」。
 - 対象外: 拡張クエリ・トリガの発火の検証は #3691、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
 
+## Issue #3969（DDL 済みの Tx のデータ変更 CTE の拡張クエリ。SQL-63・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- DDL 済みの Tx のデータ変更 CTE の拡張クエリ（Describe(S)・Describe(P)・Bind の再解決・Execute）を受理する。Describe の導出を共有 write txn にそろえ（`describe_dm_cte_in_txn_writer`。書き込み・台帳・世代キャッシュへの登録なし）、Parse の基準列も同じ導出で刻印する。writer を返さない Tx は固定文言の `0A000`（fail-closed）。
+- `simple_query_only_after_ddl_form` の対象を外した（ゲートの解除と writer 結線は同じコミット）。
+- 新設テストは `sql3969_txn_dm_cte_extended.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3969 の実装記録」。
+- 対象外: トリガの発火は #3968 で受理済み、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713、一時表の経路は #3691。PG17 実機照合は未実施。
+
 ## Issue #3866（test(engine): matview の一意索引の 3 テナントの越境を固定しセキュリティ監査を通す。親 #3730。TABLE-42・RLS-10 (b) のポインタ）
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。本番コードは変更しない（テストと設計記録のみ）。
@@ -2886,3 +2895,81 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 許可リストで `EXPLAIN [ANALYZE] MERGE` を元が実表の形に限り受理し、`merge_explain_outcome` は共有 write txn から `bind_merge_stmt_in_writer` で束縛・計画する（木の組み立ては `ReadSource` 総称の共通関数）。VERBOSE・部分クエリの元・ビューは `0A000` のまま。
 - 新設テスト: `sql_t40_up/sql3778_txn_explain_merge.rs`。設計記録は `explicit-transaction.md` の「#3778 の実装記録」。
 - 対象外: 部分クエリの元・ビュー対象は #3691、VERBOSE は #3694、Describe は #3697、PG17 照合は #3698。キャンセル・世代キャッシュ・wire 層・トリガ発火の固定は未実施。
+
+## Issue #3946（matview の掃除要求の永続形式と、掃除待ちの世代を孤児として報告しない整合検査。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・`core_api.snapshot`・CI 構成の変更なし。公開 API は `FindingKind` に 3 種（`MatviewCleanupRequestUndecodable`・`MatviewCleanupRequestTargetsCurrentGeneration`・`MatviewCleanupPending`）を足した（`#[non_exhaustive]`）。
+
+- 別表 `matview_cleanup_requests`（`catalog/materialized/cleanup_requests.rs`）を `NOT_SCHEMA_TABLES` に登録した。鍵は（名前, `[世代 BE]`）、値は形式と不透明な再開位置。書く・点読み・上限つき列挙・整合検査用の走査を入れた（本番の結線は無い。#3947〜#3950）。
+- 整合検査は、要求のある世代の行表・印を孤児にしない。decode できない要求・現行以上の世代を指す要求は Error、掃除待ちの件数は Warning。旧レイアウトは帰属の記録の世代に要求があるときだけ覆う。
+- 滞留の可視化は整合検査の Warning（固定の表名と件数）とした。要求の件数に上限は置かない。設計記録 5.2 に決定と申し送り（#3947・#3948 の結線後は `findings.is_empty()` でなく `is_consistent()` で確かめる）を書いた。
+- 新設テストは `cleanup_requests/tests.rs`・`materialization_marks/tests.rs` への追加・`core_misc/integrity_check.rs`。
+- 対象外: DROP 系の結線と帰属の記録の扱いは #3947、`WITH NO DATA` は #3948、掃除ジョブは #3949、起動時の回収は #3950。
+
+## #3748 CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理（親 #3700）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `schema_added` のみの Tx（`schema_reshaped`・`guarded`・`removed` を伴わない）に、列挙した形（SELECT・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系・COPY）を受理する許可ゲート `schema_added_allows` を入れた。`current_schema()` 系は固定文言の `0A000`。
+- 修飾名の SCHEMA 解決を write txn から行う（簡易クエリ・COPY は `schema_resolver_for_src`、拡張 Parse は `NonTableProbe::qualified_schema_writer`）。`check_post_ddl_copy`・`insert_select_writer` は `schema_reshaped` だけを除外する。
+- 新設テスト: `sql_t40_up/sql3748_*.rs`、`wire_proto/sql3748_txn_schema_added.rs`。設計記録は `explicit-transaction.md` の「#3748 の実装記録」（カタログの読み取り箇所の表を含む）。
+- 対象外: 結合 DML・データ変更 CTE・CTAS・`current_schema()` の write txn 配線・エラー文言の表示用逆引き（`s.t` が `t` と出る差）は #3700、SCHEMA 以外の DDL は #3749、要素つき作成は #3701、権限系 DDL は #3713。
+
+## #3947 DROP・連鎖削除・DROP SCHEMA ... CASCADE の実体の削除を掃除要求の書き込みに置き換える（親 #3850。TABLE-42）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `drop_materialized_view_with` が全文脈の実体メタ・行表を消す代わりに、同じ txn で（名前・世代）の掃除要求を 1 件書く。DROP MATERIALIZED VIEW・連鎖削除（Tx 内の public を含む）・DROP SCHEMA ... CASCADE の 3 経路が通る。確認点 `matview_meta_scan`・`matview_meta_remove` は削除した。
+- 旧レイアウトは消さず、帰属の記録を残し（無ければ書き）要求で覆う。`insert_def_in_txn` は記録のある旧レイアウトを消さない。一意性の有効性は DROP の txn で消す。判断と残る観測経路は設計記録 `matview-materialization-boundary.md` の 4 節の表・5.2 の記録に書いた。
+- 掃除ジョブ（#3949）が入るまで物理的な実体は残る。読み取りには現れない。
+- 新設テスト: `core/matview_drop_cleanup_tests.rs`（3 テナント）、`catalog/materialized/tests.rs` への追加。物理的な不在を固定していた 4 テスト（`tests.rs` 2 本・`matview_generation_read_tests.rs`・`matview_legacy_migration_tests.rs`）は、要求・記録・読まれないことの観測へ言い直した。
+- 対象外: 掃除ジョブと要求の削除は #3949、`WITH NO DATA` は #3948、起動時の回収は #3950。
+
+## #3749 同じ Tx の CREATE SCHEMA 直後の CREATE TABLE・CREATE TYPE の受理（親 #3700）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE`（ENUM。CTAS・一時表を除く）を受理する。作成先の解決は、解析段（簡易クエリの inline と拡張クエリの `writer_path_src`。補助関数 `schema_added_creation_src`）と実行腕（`require_creation_target_with`）の両方で共有 write txn から行い、未修飾の作成が `public` や別の SCHEMA へ落ちないようにした（`search_path` の先頭の新しい SCHEMA へ作る）。
+- 作成後は SCHEMA が空でなくなるため、新しい印 `schema_added_then_populated`（単調・`ROLLBACK TO` で戻さない）を立て、SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` 以外（COPY を含む）を固定文言の `0A000` で閉じる。拡張クエリの Execute は #3607 の印のまま、最初の 1 文の作成だけ受理する。
+- 新設テスト: `sql_t40_up/sql3749_create.rs`・`sql3749_after.rs`、`wire_proto/sql3749_txn_schema_create.rs`、`transaction.rs` の単体テスト。既存 pin（`sql3726`・`sql3748_*`・`sql3861`・`sql80_txn_*`）を更新し、`tracked:` を #3699 または #3700 へ付け替えた。設計記録は `explicit-transaction.md` の「#3749 の実装記録」。
+- 対象外: 表・型以外の DDL は #3699、作成後の後続文の受理・CTAS・エラー文言の表示用逆引きは #3700、要素つき作成は #3701、権限系 DDL は #3713。束縛ロール 5 種の ACL の行列と、作成中の中断（新しい空の表の作成には確認点が無い）の掃引は未実施。
+
+## #4043 DDL 済みの Tx の結合形 DML・`MERGE` の `EXPLAIN (VERBOSE)`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 受理範囲を素の `EXPLAIN` と同じ述語（`post_ddl_explain_dml_allowed`）へ揃え、`output:` の列導出を writer があるときは共有 write txn から行う。受理しない形（部分クエリの元・ビュー）は多重防御で固定文言の `0A000`。
+- 新設テスト: `sql_t40_up/sql4043_txn_explain_verbose_joined.rs`。`sql3775`・`sql3777`・`sql3778` と wire の `sql3777` の拒否固定を受理へ更新した。設計記録は `explicit-transaction.md` の「#4043 の実装記録」。
+- 対象外: CTE 経路の VERBOSE は #4044、`USING PLAN` の VERBOSE は #4045、拡張クエリ・wire の行列は #4049・#4051、中断は #4048。
+
+## #3949 掃除要求を起点に旧世代の実体と印を消す掃除ジョブ（親 #3632。TABLE-42）
+
+依存・`unsafe`・公開 API の破壊的変更・CI 構成の変更なし。
+
+- 掃除要求（#3946・#3947）を 1 件ずつ選び、1 つの write txn で世代つきのメタ・行表・印、要求の世代へ帰属した旧レイアウトを上限つきで消す。段階を要求の値の再開位置へ保存し、途中の失敗・クラッシュの後も続きから収束する。最終 txn で全範囲の空を点検査し直してから、帰属の記録と要求を同時に消す。
+- 常駐スレッド `matview-cleanup`（wire-server）が起動直後と 60 秒ごとに 1 巡を回す。読み取りレプリカでは起動しない。commit は表世代の bump も足跡も付けず、writer は譲る入口で取る。変更ログ有効時は削除の記録のため LSN（ストレージ世代）が進むが、その世代はキャッシュの有効性の世代（`Storage::cache_generation`）に数えず、無関係なテナントのキャッシュを失効させない。
+- 新設: `catalog/materialized/cleanup_job.rs`・`core/matview_cleanup.rs`・`wire-server/src/matview_cleanup.rs`。テスト: `cleanup_job/tests.rs`、`core/matview_cleanup_tests.rs`（3 テナント・再起動・故障注入・Busy・変更ログ有効）。設計記録は `matview-materialization-boundary.md` の 5.2「実装の記録（Issue #3949）」。
+- 対象外: 起動時の回収は #3950、`WITH NO DATA` の世代の更新・一意性の有効性の鍵への世代の組み込みは #3948、実行器の writer の譲りの入口は #3941。
+
+## #4044 DDL 済みの Tx の具体化経路・再帰 CTE・CTE 入力 JOIN の `EXPLAIN (VERBOSE)`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 入口の拒否を外し、受理範囲を素の `EXPLAIN` と同じ述語（`post_ddl_explain_verbose_target_allowed`）へ揃えた。`output:` の列導出は writer の経路（#3776 で結線済み）から共有 write txn を読む。述語を満たさない形は `verbose_lines` の多重防御で固定文言の `0A000`。
+- 新設テスト: `sql_t40_up/sql4044_txn_explain_verbose_cte.rs`。`sql3776` と wire の `sql3776` の拒否固定を受理へ更新した。設計記録は `explicit-transaction.md` の「#4044 の実装記録」。
+- 対象外: `USING PLAN` の VERBOSE は #4045、拡張クエリ・wire の行列は #4049・#4051、中断は #4048、ビュー・matview は #3769。
+
+## #4045 DDL 済みの Tx の `USING PLAN` 検索の `EXPLAIN (VERBOSE)`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- autocommit が受理する形のため、入口の述語（`post_ddl_explain_verbose_target_allowed`）から `USING PLAN` の除外を外した。`output:` の列は Describe と共有の `describe_using_plan_columns` を、共有 write txn のスキーマで `verbose_lines` から呼んで導く。Describe の writer ゲートは広げず、他の writer 呼び出し元の `USING PLAN` は固定文言の `0A000` のまま。
+- 新設テスト: `sql_t40_up/sql4045_txn_explain_verbose_using_plan.rs`。設計記録は `explicit-transaction.md` の「#4045 の実装記録」。
+- 対象外: 中断・世代キャッシュの網羅は #4048、束縛ロールの行列は #4049、wire の網羅は #4051、ビュー・matview は #3769、`removed`・`schema_changed`・guarded は #3693・#3700・#3713。
+
+**Issue #4046（feat(engine): DDL 済みの Tx で dropped の後の拡張クエリの COPY を受理する。親 #3694。SQL-80・WIRE-17・WIRE-20・WIRE-21 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4046 の実装記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 入口 `arm_copy_target` の `check_extended_copy_after_drop`（`dropped` の拒否）を撤去した。Bind の再解決と Execute の宛先の照合は既に重ね見を読むため、読み取り源の結線は不要で、消した関係は `42P01`、`search_path` は後順位の表へ解決する。`removed`・SCHEMA の DDL・guarded の Tx は固定文言の `0A000` のまま。
+- 新設テスト: `sql_t40_up/sql4046_txn_dropped_extended_copy.rs`、`wire_sql3723_txn_extended_copy.rs` 末尾。`tracked: #3694` の拒否固定を受理の固定へ付け替えた。
+- 対象外: 中断・世代キャッシュ・束縛ロール・一時表は #4047、EXPLAIN 系の残形は #4052・#4048〜#4051、`removed` は #3787・#3784、SCHEMA・権限の DDL は #3700・#3713。
