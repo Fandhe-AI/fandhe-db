@@ -2994,3 +2994,9 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
 - 新設テスト: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。中断の全位置の掃引は回数で位置を決めるため束ねてよく、単独バイナリは置いていない。`EXPLAIN (VERBOSE)` の列導出は確認点を通らないことを固定した。
 - 対象外: 拡張クエリ・束縛ロールは #4049、トリガ発火・越境の全面行列は #4050、wire は #4051、残る拒否の記録は #4052、PostgreSQL 17 の実機照合は #3533。
+
+**Issue #4050（test(engine): DDL 済みの Tx の EXPLAIN ANALYZE のトリガ発火の一致と越境の全面行列・残る拒否の個別固定を補う。親 #3694。SQL-80・SQL-76・SQL-79 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4050 の実装記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
+- 新設テスト: `sql_t40_up/sql4050_{common,triggers,acceptance,tenants,rejections}.rs`。結合形 DML・`MERGE` の `EXPLAIN ANALYZE` が本体とトリガ発火で一致すること、autocommit と DDL 済みの Tx の `EXPLAIN` の受理範囲の表（docs と 1 対 1）、3 テナントの全面行列、ビュー・matview・guarded の拒否の個別固定。観測した差として、`EXPLAIN (FORMAT JSON)` の複数 `WHEN` 句の `MERGE` が `XX000` になる件を記録した（src は未修正）。
+- 対象外: 拡張クエリ・束縛ロールは #4049、wire は #4051、残る拒否の理由の記録は #4052、ビュー経由 `EXPLAIN` の受理は #3769、PostgreSQL 17 の実機照合は #3533・#3698。
