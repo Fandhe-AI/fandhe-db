@@ -2985,3 +2985,9 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
 - 新設テスト: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。中断の全位置の掃引は回数で位置を決めるため束ねてよく、単独バイナリは置いていない。`EXPLAIN (VERBOSE)` の列導出は確認点を通らないことを固定した。
 - 対象外: 拡張クエリ・束縛ロールは #4049、トリガ発火・越境の全面行列は #4050、wire は #4051、残る拒否の記録は #4052、PostgreSQL 17 の実機照合は #3533。
+
+**Issue #4049（test(engine): DDL 済みの Tx の EXPLAIN の結合形・MERGE の拡張クエリと束縛ロールの固定を補う。親 #3694。SQL-80・SQL-76 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4049 の実装記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
+- 新設テスト: `sql_t40_up/sql4049_{common,extended,roles,rewind,tenants}.rs`。拡張クエリの段（Parse・Describe(S)・refresh・Bind・Describe(P)・Execute）ごとの一致、Describe の読み取り元、残る拒否の段、束縛ロールの結果表、巻き戻し後の portal・準備済み文、3 テナントの境界を固定した。
+- 対象外: トリガ発火・越境の全面行列・残る拒否の個別固定は #4050、wire は #4051、残る拒否の記録は #4052、ACL の主体の拡張クエリの受理は #3713、PostgreSQL 17 の実機照合は #3533。
