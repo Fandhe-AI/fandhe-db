@@ -373,10 +373,22 @@ fn it_converges_on_a_database_with_the_change_log_enabled() {
     prepare(&storage, &TENANTS);
     let core = build(storage, Some(&TENANTS));
     let old = retire_old_generation(&core);
+    let lsn_before = core.storage.current_generation().expect("generation");
+    let cache_before = core.storage.cache_generation().expect("cache generation");
     core.set_matview_cleanup_limit_for_test(2);
     core.drain_matview_cleanup_for_test(100);
     assert_eq!(request_count(&core), 0);
     assert!(!marks_present(&core, old));
     assert_eq!(matview_findings(&core), (true, 0));
     assert_new_generation_readable(&core);
+    // 削除は変更ログの LSN（= ストレージ世代）を採番して記録されるが、キャッシュの有効性を判断する世代は
+    // 進めない（無関係なテナントの prefilter 等を失効させない非観測の契約）。
+    assert!(core.storage.current_generation().expect("generation") > lsn_before);
+    assert_eq!(
+        core.storage.cache_generation().expect("cache generation"),
+        cache_before
+    );
+    // 以後の通常の書き込みはキャッシュの世代を進める（掃除の世代と重なって失効が漏れない）。
+    run_ok(&core, "alice", "CREATE TABLE after_cleanup (id INT)");
+    assert!(core.storage.cache_generation().expect("cache generation") > cache_before);
 }

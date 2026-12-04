@@ -907,7 +907,7 @@ impl PrefilterCache {
         // 「不一致」と誤判定して破棄してしまう（fail-closed の意図に反する誤破棄）。
         // ロック保持中に読む値なら、この呼び出し内で以降エントリが変化しないことを
         // 保証できる。
-        let current_generation = storage.current_generation().ok()?;
+        let current_generation = storage.cache_generation().ok()?;
         let position = guard
             .entries
             .iter()
@@ -980,7 +980,7 @@ impl PrefilterCache {
         // stale になった挿入が、別スレッドが直前に挿入した現在世代の有効エントリを
         // 上書き・削除する経路を断つ（型ドキュメント参照）。ロック保持中に読むため、
         // 以降のこの関数内の判定と齟齬が生じない。
-        let Ok(current_generation) = storage.current_generation() else {
+        let Ok(current_generation) = storage.cache_generation() else {
             return None;
         };
         if snapshot.built_generation() != current_generation {
@@ -1175,7 +1175,7 @@ impl DictionaryCache {
         // 世代はロック取得後に読み直す（`PrefilterCache::lookup` と同じ理由。
         // ロック取得前に読むとロック待機中の他スレッドの挿入を誤って「不一致」と
         // 判定しうる）。
-        let current_generation = storage.current_generation().ok()?;
+        let current_generation = storage.cache_generation().ok()?;
         let position = guard
             .entries
             .iter()
@@ -1240,7 +1240,7 @@ impl DictionaryCache {
             return None;
         };
 
-        let Ok(current_generation) = storage.current_generation() else {
+        let Ok(current_generation) = storage.cache_generation() else {
             return None;
         };
         if built_generation != current_generation {
@@ -5119,7 +5119,7 @@ impl EngineCore {
             // 常に `schema` を取得した時点の世代と一致することを保証する。
             let schema_read_txn = self.storage.db().begin_read().map_err(StorageError::from)?;
             let schema = crate::catalog::get_table_schema_in_txn(&schema_read_txn, table)?;
-            let built_generation = crate::storage::current_generation_in_txn(&schema_read_txn)?;
+            let built_generation = self.storage.cache_generation_in_txn(&schema_read_txn)?;
             // RLS-13（Issue #2276）: 拒否判定も同じスナップショットで行う。以後の ENABLE の commit は世代を
             // 進めるため、下の世代確認でこの回の辞書を破棄して再試行し、再試行で改めて拒否される。
             crate::sql::row_policy::reject_if_policies_apply(&schema_read_txn, ctx, table)
@@ -5179,7 +5179,7 @@ impl EngineCore {
             // うる。ここで不一致を検出したら、その回の `rows`/`schema` を丸ごと
             // 破棄し、最新スナップショットを取り直して再試行する（不完全な辞書を
             // 正規の結果として返さない）。
-            let observed_generation = self.storage.current_generation()?;
+            let observed_generation = self.storage.cache_generation()?;
             if observed_generation != built_generation {
                 continue;
             }
@@ -25913,7 +25913,7 @@ mod tests {
         let ctx_b = PolicyContext::new("tenant-b").expect("valid tenant");
 
         // 世代 G0 時点の辞書を構築しておく（まだキャッシュへは挿入しない）。
-        let stale_generation = core.storage.current_generation().expect("read generation");
+        let stale_generation = core.storage.cache_generation().expect("read generation");
         let stale_dictionary =
             crate::dictionary::DictionaryBuilder::new(core.dictionary_config.clone()).finish();
         let stale_bytes = stale_dictionary.approx_heap_bytes();

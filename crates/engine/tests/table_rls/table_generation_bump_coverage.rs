@@ -41,16 +41,16 @@ const COMMIT_BOUNDARY_MODULE_FILE: &str = "recovery/commit_boundary.rs";
 const ALLOWLIST: &[(&str, u32)] = &[
     // `Storage::put`／`Storage::put_batch`（上の doc 参照）。別ファイルの redb `Database` へ書き出す
     // `export_snapshot` の commit は commit_boundary を通らず、本一覧の対象外。
-    ("storage.rs", 1605),
-    ("storage.rs", 1639),
+    ("storage.rs", 1611),
+    ("storage.rs", 1645),
     // Issue #3067: `Storage::enable_change_log` が DB 識別子の永続化に使う保守 commit
     // （`commit_boundary::commit_maintenance`）。書き込むのは `change_log_meta` 表だけで、`CATALOG_TABLE`・
     // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1275),
+    ("storage.rs", 1281),
     // Issue #3091: `Storage::apply_unarchived_limit` が未アーカイブ量の数え値の数え直しを書く保守 commit。
     // 書き込むのは変更ログのメタ表（数え値）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1320),
+    ("storage.rs", 1326),
     // Issue #3067: `storage/change_log.rs` のテスト内の commit 入口（`commit_result`・`commit_maint`）。
     // 変更ログの `change_log` 表・メタ表と任意の試験用 redb 表だけを書くテスト fixture で、
     // `user_rows/{table_name}` を経由しないため対象外。
@@ -130,15 +130,15 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("core/matview_job_tests.rs", 715),
     // Issue #3949: `core/matview_cleanup.rs` の掃除ジョブの commit（進捗の更新と最終 txn）。書き込むのは matview の旧世代の
     // 実体メタ・行表・印・掃除要求・帰属の記録だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。消すのは
-    // 読み手が到達しない旧世代だけで、表世代の bump も足跡も付けないのが契約（他テナントの `40001` の契機を作らない。
+    // 読み手が到達しない旧世代だけで、表世代の bump も足跡も付けず（変更ログ有効時の LSN 採番の世代もキャッシュ世代に数えない）（他テナントの `40001` の契機を作らない。
     // 前例は `core/matview_job.rs` の捨てる経路）ため対象外。
-    ("core/matview_cleanup.rs", 196),
+    ("core/matview_cleanup.rs", 197),
     // Issue #3949: `core/matview_cleanup_tests.rs` のテスト fixture の commit 入口（他テナントの印を立てる・要求を生で書く）。
     // 書き込むのは印・掃除要求の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。
     ("core/matview_cleanup_tests.rs", 148),
-    ("core/matview_cleanup_tests.rs", 262),
-    ("core/matview_cleanup_tests.rs", 347),
+    ("core/matview_cleanup_tests.rs", 268),
+    ("core/matview_cleanup_tests.rs", 353),
     // Issue #3949: `catalog/materialized/cleanup_job/tests.rs` のテスト fixture と掃除 1 txn の commit 入口。書き込むのは
     // 実体メタ・行表・印・掃除要求・帰属の記録の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。
