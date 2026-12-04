@@ -3554,6 +3554,13 @@ fn run_server(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Issue #3941: matview 実体化ジョブの実行器を常駐させる（注入集合が無い構成・読み取りレプリカでは起動せず、
+    // 何も出さない）。スレッドを作れないときは、実体化が止まったまま配り続けないよう起動を拒否する（fail-closed）。
+    if wire_server::matview_executor::start_if_enabled(&core).is_err() {
+        engine::log_stderr!("wire-server: failed to start the materialization executor thread");
+        return ExitCode::FAILURE;
+    }
+
     // `guarded.bind()` は検証済みの数値アドレスへ直接 bind し、`bind_addr`
     // （文字列）を別途 `TcpListener::bind` へ渡すことはしない（検証時と bind 時で
     // DNS 再解決が起きる TOCTOU を作らないため。TASK-67 review 指摘）。

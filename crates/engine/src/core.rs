@@ -61,7 +61,10 @@ pub use temp_route::{PreparedRelationIdentity, SessionRoutedSql};
 mod ctas_exec;
 // 要素つき `CREATE SCHEMA` の実行本体（TABLE-27・Issue #3286）。
 mod matview_exec;
-// 1 文脈の実体化ジョブの本体（TABLE-42・Issue #3940。結線は #3941）。
+// 実体化ジョブの実行器（キュー・上限・再試行・失敗への移行。TABLE-42・Issue #3941）。
+mod matview_executor;
+pub use matview_executor::{MaterializationCycle, MaterializationJobLimits};
+// 1 文脈の実体化ジョブの本体（TABLE-42・Issue #3940。呼び出し元は実行器）。
 mod matview_job;
 // 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
 mod matview_cleanup;
@@ -112,6 +115,9 @@ mod read_set_tests;
 // ダンプの matview 列構成検査がスナップショットを読むこと（Issue #3097）。
 #[cfg(test)]
 mod matview_dump_snapshot_tests;
+// 実体化ジョブの実行器を 3 テナントで検証する（TABLE-42・Issue #3941）。
+#[cfg(test)]
+mod matview_executor_tests;
 // 1 文脈の実体化ジョブを 3 テナントで検証する（TABLE-42・Issue #3940）。
 #[cfg(test)]
 mod matview_job_tests;
@@ -1765,6 +1771,11 @@ pub struct EngineCore {
     /// 差し替えは [`Self::with_materialization_contexts`] のみ（起動時 1 回）。クライアントの
     /// 申告値は使わず、認証構成から導出した文脈だけを注入する。
     materialization_contexts: Option<std::sync::Arc<Vec<PolicyContext>>>,
+    /// 実体化ジョブの実行器の状態（キュー・再試行・ログの重複抑止。Issue #3941）。回すのは wire-server の常駐スレッド。
+    materialization_executor: matview_executor::MaterializationExecutor,
+    /// 実体化ジョブ独自の上限（行数・所要時間・再試行。Issue #3941）。差し替えは
+    /// [`Self::with_materialization_job_limits`] のみ（起動時 1 回）。
+    materialization_job_limits: MaterializationJobLimits,
     /// matview の掃除ジョブの状態（カーソル・ログの重複抑止・1 txn の削除件数の上限。TABLE-42・Issue #3949）。
     /// 動かすのは wire-server の常駐スレッド（[`Self::run_matview_cleanup_cycle`]）だけ。
     matview_cleanup: matview_cleanup::MatviewCleanupState,
@@ -3883,6 +3894,8 @@ impl EngineCore {
             wasm_limits: crate::wasm_udf::SandboxLimits::default(),
             result_limits: crate::result_limits::ResultLimits::default(),
             materialization_contexts: None,
+            materialization_executor: matview_executor::MaterializationExecutor::new(),
+            materialization_job_limits: MaterializationJobLimits::default(),
             matview_cleanup: matview_cleanup::MatviewCleanupState::new(),
             partitioned_dml_limits: crate::sql::parser::PartitionedDmlLimits::default(),
             dictionary_cache: DictionaryCache::new(),

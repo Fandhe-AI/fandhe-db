@@ -41,8 +41,8 @@ const COMMIT_BOUNDARY_MODULE_FILE: &str = "recovery/commit_boundary.rs";
 const ALLOWLIST: &[(&str, u32)] = &[
     // `Storage::put`／`Storage::put_batch`（上の doc 参照）。別ファイルの redb `Database` へ書き出す
     // `export_snapshot` の commit は commit_boundary を通らず、本一覧の対象外。
-    ("storage.rs", 1626),
-    ("storage.rs", 1660),
+    ("storage.rs", 1642),
+    ("storage.rs", 1676),
     // Issue #3067: `Storage::enable_change_log` が DB 識別子の永続化に使う保守 commit
     // （`commit_boundary::commit_maintenance`）。書き込むのは `change_log_meta` 表だけで、`CATALOG_TABLE`・
     // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
@@ -121,13 +121,17 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3940: `core/matview_job.rs` の 1 文脈ジョブの「捨てる経路」の commit。書き込むのは matview の実体化待ちの
     // 印の永続状態表（比較つき削除）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（実体を書く成功の
     // commit は同じファイルの別の呼び出しで、直前に `bump_table_generation_in_txn` を呼ぶ）ため対象外。
-    ("core/matview_job.rs", 145),
+    ("core/matview_job.rs", 154),
+    // Issue #3941: `core/matview_executor.rs` の「失敗への移行」の commit。書き込むのは matview の実体化待ちの印の
+    // 永続状態表（状態を「失敗」へ書き換える比較つき更新）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
+    // 世代も進めない（捨てる経路の印の消し込みと同じ扱い。表世代の対象外）ため対象外。
+    ("core/matview_executor.rs", 639),
     // Issue #3940: `core/matview_job_tests.rs` のテスト fixture の commit 入口（印を立てる `stamp_at`・定義の世代と版を
     // 差し替える `set_lineage`・Public だけの文脈の印の準備）。書き込むのは印の永続状態表・matview 定義表だけで、
     // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("core/matview_job_tests.rs", 134),
     ("core/matview_job_tests.rs", 140),
-    ("core/matview_job_tests.rs", 715),
+    ("core/matview_job_tests.rs", 719),
     // Issue #3949: `core/matview_cleanup.rs` の掃除ジョブの commit（進捗の更新と最終 txn）。書き込むのは matview の旧世代の
     // 実体メタ・行表・印・掃除要求・帰属の記録だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。消すのは
     // 読み手が到達しない旧世代だけで、表世代の bump も足跡も付けず（変更ログ有効時の LSN 採番の世代もキャッシュ世代に数えない）（他テナントの `40001` の契機を作らない。
