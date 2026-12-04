@@ -5,8 +5,8 @@
 //! 鍵は (matview 名, `[世代 u64 BE][ContextKey のバイト列]`)、値は版・状態（待ち／失敗）・その版を評価する
 //! TimeZone。部品は (世代・版) の比較つきで動き、古い版のジョブが、打ち直された新しい版の印を消したり
 //! 失敗へ移したりしない（3.4）。本 Issue は部品と整合検査だけを入れ、誰も呼ばない。結線は
-//! #3940（1 文脈のジョブ。点読み・比較つき削除は結線済み）・#3941（実行器）・#3942（起動時の再開）・#3943（REFRESH の打ち直し）・
-//! #3944・#3945（CREATE）が行う。
+//! #3940（1 文脈のジョブ。点読み・比較つき削除は結線済み）・#3941（実行器）・#3942（起動時の再開。全表の列挙・
+//! 比較つき削除は結線済み）・#3943（REFRESH の打ち直し）・#3944・#3945（CREATE）が行う。
 //!
 //! 値 v1: `[形式=1][状態 u8: 1=待ち, 2=失敗][版 u64 LE][TimeZone の永続形]`。版 0・未知の形式・状態・
 //! 途中切れ・末尾の余り・TimeZone の復号失敗はすべて decode 失敗（`CorruptSchema`。固定の英語）。
@@ -109,6 +109,43 @@ pub(crate) enum MarkCas {
 /// 列挙の再開位置（直前に返した鍵の文脈部分を包む不透明な型）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MarkCursor(Vec<u8>);
+
+/// 全表列挙の再開位置（直前に返した鍵〔名前・文脈部〕を包む不透明な型。値は出さない）。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct MarkTableCursor(String, Vec<u8>);
+
+impl std::fmt::Debug for MarkTableCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MarkTableCursor(..)")
+    }
+}
+
+/// 全表列挙の 1 項目。破損した項目は中身を持たず、呼び出し側が触らずに飛ばせる。
+#[derive(Debug, Clone)]
+pub(crate) enum AllListedMark {
+    /// 鍵（名前・世代・文脈）・値とも decode できた項目。
+    Valid {
+        /// matview 名。
+        name: String,
+        /// 鍵の世代（0 は払い出されないので `Valid` にならない）。
+        generation: u64,
+        /// 文脈キー（`PolicyContext` へは変換しない）。
+        context: ContextKey,
+        /// 印の値。
+        mark: MaterializationMark,
+    },
+    /// 鍵の世代部・文脈部または値を decode できない項目。
+    Undecodable,
+}
+
+/// 全表列挙の 1 ページ。
+#[derive(Debug, Clone)]
+pub(crate) struct AllMarkPage {
+    /// 項目（最大 `limit` 件）。
+    pub(crate) entries: Vec<AllListedMark>,
+    /// 続きがあるときだけ `Some`。
+    pub(crate) next: Option<MarkTableCursor>,
+}
 
 /// 列挙の 1 項目。破損した項目は中身を持たず、呼び出し側が飛ばせる。
 #[derive(Debug, Clone)]
@@ -271,8 +308,7 @@ fn cas_in_txn(
 
 /// 比較つき削除: 印があり版が一致するときだけ消す。不一致は `VersionMismatch`、無しは `Absent`
 /// （どちらも書かない）。表が無ければ表を作らず `Absent`。値が decode できなければ書かずに `Err`。
-/// 結線先: #3940（ジョブの成功・捨てる経路。結線済み）・#3942（起動時の掃除）。
-#[cfg_attr(not(test), allow(dead_code))]
+/// 結線先: #3940（ジョブの成功・捨てる経路。結線済み）・#3942（起動時の無効な印の消去。結線済み）。
 pub(crate) fn remove_mark_if_matches_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -431,6 +467,66 @@ pub(crate) fn list_marks_page_in<R: ReadSource>(
         );
     }
     Ok(MarkPage {
+        entries,
+        next: None,
+    })
+}
+
+/// 全表列挙: 印の表全体を鍵順に、`after` の次から最大 `limit` 件（1〜[`MAX_MARK_PAGE`] に丸める。0 は `Err`）返す。
+/// 起動時の再開走査（Issue #3942）が使う。結果のメモリは `limit` に比例し、鍵の文脈キーから `PolicyContext` は作らない。
+/// 再開位置の鍵が消されていても次から読める（`Excluded` の下限）。破損した項目は [`AllListedMark::Undecodable`] として
+/// 返し、列挙を止めない。表が無ければ表を作らず空。
+pub(crate) fn list_all_marks_page_in<R: ReadSource>(
+    src: &R,
+    after: Option<&MarkTableCursor>,
+    limit: usize,
+) -> Result<AllMarkPage> {
+    if limit == 0 {
+        return Err(invalid("materialization mark page limit out of range"));
+    }
+    let limit = limit.min(MAX_MARK_PAGE);
+    let table = match src.open_table(MATVIEW_MATERIALIZATION_MARKS_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Ok(AllMarkPage {
+                entries: Vec::new(),
+                next: None,
+            })
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let lower: Bound<(&str, &[u8])> = match after {
+        Some(c) => Bound::Excluded((c.0.as_str(), c.1.as_slice())),
+        None => Bound::Unbounded,
+    };
+    let mut entries = Vec::new();
+    let mut last: Option<MarkTableCursor> = None;
+    for item in table.range::<(&str, &[u8])>((lower, Bound::Unbounded))? {
+        let (k, v) = item?;
+        let (name, ctx) = k.value();
+        if entries.len() == limit {
+            return Ok(AllMarkPage {
+                entries,
+                next: last,
+            });
+        }
+        last = Some(MarkTableCursor(name.to_string(), ctx.to_vec()));
+        let parsed = ctx.split_at_checked(GENERATION_LEN).and_then(|(g, rest)| {
+            let generation = u64::from_be_bytes(g.try_into().ok()?);
+            (generation != 0).then_some(())?;
+            Some((generation, ContextKey::from_stored_bytes(rest)?))
+        });
+        entries.push(match (parsed, decode_mark(v.value())) {
+            (Some((generation, context)), Ok(mark)) => AllListedMark::Valid {
+                name: name.to_string(),
+                generation,
+                context,
+                mark,
+            },
+            _ => AllListedMark::Undecodable,
+        });
+    }
+    Ok(AllMarkPage {
         entries,
         next: None,
     })

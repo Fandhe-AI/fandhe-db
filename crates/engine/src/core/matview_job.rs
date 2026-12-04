@@ -106,6 +106,18 @@ pub(crate) enum JobFailure {
     Storage,
 }
 
+/// 再確認 1〜3 の結果（[`EngineCore::recheck_definition_and_context`]）。
+pub(super) enum Recheck<'a> {
+    /// 有効。定義・現行の世代版・注入集合の中の対象文脈。
+    Valid {
+        def: crate::catalog::materialized::MaterializedViewDef,
+        current: MatviewLineage,
+        ctx: &'a crate::policy::PolicyContext,
+    },
+    /// 無効。捨てる理由（`DefinitionMissing`・`GenerationMismatch`・`NotPopulated`・`ContextNotInjected`）。
+    Invalid(JobDiscard),
+}
+
 /// 読み取り側（・印の比較つき書き換え）の `CatalogError` を失敗の種類へ写す（文言は捨てる）。
 /// 再試行で直りうる一時的な失敗（backend・中断・writer 待ちの超過）だけを `Storage` にし、それ以外は
 /// 再試行しても変わらない永続的な失敗として `Corrupt` にする（実行器の失敗への移行が `Storage` を
@@ -160,6 +172,62 @@ impl EngineCore {
         Ok(MaterializationJobOutcome::Discarded(reason))
     }
 
+    /// 再確認 1〜3（書く write txn の中で読み直す）: 定義があり世代が一致する・`populated` が真・対象文脈が注入集合に
+    /// 含まれる（完全一致で引く。SCHEMA 配下は所有テナントの生存も確かめる）。ジョブ本体と、起動時の再開走査
+    /// （`matview_resume`。Issue #3942）が同じ判定を共有する。無効なら捨てる理由を返す（印の扱いは呼び出し元）。
+    /// 注入集合が `None` のときは `ContextNotInjected`（再開走査は入口で注入なしを止めるので、全消去には使われない）。
+    pub(super) fn recheck_definition_and_context<'a>(
+        &'a self,
+        write_txn: &crate::storage::GatedWriteTxn,
+        name: &str,
+        generation: u64,
+        context: &ContextKey,
+    ) -> Result<Recheck<'a>, JobFailure> {
+        let invalid = |r| Ok(Recheck::Invalid(r));
+        // 再確認 1: 定義があり、世代が一致する。
+        let Some(def) = load_def_in_txn(write_txn, name).map_err(|e| read_failure(&e))? else {
+            return invalid(JobDiscard::DefinitionMissing);
+        };
+        let Some(current) = read_lineage_in(&**write_txn, name).map_err(|e| read_failure(&e))?
+        else {
+            return invalid(JobDiscard::DefinitionMissing);
+        };
+        if current.generation != generation {
+            return invalid(JobDiscard::GenerationMismatch);
+        }
+        // 再確認 2: `populated` が真。
+        if !def.populated {
+            return invalid(JobDiscard::NotPopulated);
+        }
+        // 再確認 3: 対象文脈が注入集合に含まれる。
+        let Some(list) = &self.materialization_contexts else {
+            return invalid(JobDiscard::ContextNotInjected);
+        };
+        if list.len() > MAX_MATVIEW_CONTEXTS {
+            return Err(JobFailure::ContextLimit);
+        }
+        let Some(ctx) = list
+            .iter()
+            .find(|c| ContextKey::from_context(c) == *context)
+        else {
+            return invalid(JobDiscard::ContextNotInjected);
+        };
+        if name.starts_with('#') {
+            match crate::catalog::namespace::ensure_tenant_key_schema_alive_in_txn(
+                &**write_txn,
+                ctx.tenant_id(),
+                name,
+            ) {
+                Ok(()) => {}
+                Err(CatalogError::TableNotFound(_)) => {
+                    return invalid(JobDiscard::ContextNotInjected);
+                }
+                Err(e) => return Err(read_failure(&e)),
+            }
+        }
+        Ok(Recheck::Valid { def, current, ctx })
+    }
+
     fn run_materialization_job_inner(
         &self,
         job: &MaterializationJob,
@@ -178,51 +246,18 @@ impl EngineCore {
         let over_budget =
             || crate::interrupt::clock_now().saturating_duration_since(started) > max_duration;
 
-        // 再確認 1: 定義があり、世代が一致する。
-        let Some(def) = load_def_in_txn(&write_txn, name).map_err(|e| read_failure(&e))? else {
-            return Self::discard_with_mark_removal(write_txn, job, JobDiscard::DefinitionMissing);
-        };
-        let Some(current) = read_lineage_in(&*write_txn, name).map_err(|e| read_failure(&e))?
-        else {
-            return Self::discard_with_mark_removal(write_txn, job, JobDiscard::DefinitionMissing);
-        };
-        if current.generation != job.lineage.generation {
-            return Self::discard_with_mark_removal(write_txn, job, JobDiscard::GenerationMismatch);
-        }
-        // 再確認 2: `populated` が真。
-        if !def.populated {
-            return Self::discard_with_mark_removal(write_txn, job, JobDiscard::NotPopulated);
-        }
-        // 再確認 3: 対象文脈が注入集合に含まれる（完全一致で引く。SCHEMA 配下は所有テナントの生存も確かめる）。
-        let Some(list) = &self.materialization_contexts else {
-            return Self::discard_with_mark_removal(write_txn, job, JobDiscard::ContextNotInjected);
-        };
-        if list.len() > MAX_MATVIEW_CONTEXTS {
-            return Err(JobFailure::ContextLimit);
-        }
-        let Some(ctx) = list
-            .iter()
-            .find(|c| ContextKey::from_context(c) == job.context)
-        else {
-            return Self::discard_with_mark_removal(write_txn, job, JobDiscard::ContextNotInjected);
-        };
-        if name.starts_with('#') {
-            match crate::catalog::namespace::ensure_tenant_key_schema_alive_in_txn(
-                &*write_txn,
-                ctx.tenant_id(),
-                name,
-            ) {
-                Ok(()) => {}
-                Err(CatalogError::TableNotFound(_)) => {
-                    return Self::discard_with_mark_removal(
-                        write_txn,
-                        job,
-                        JobDiscard::ContextNotInjected,
-                    );
-                }
-                Err(e) => return Err(read_failure(&e)),
+        // 再確認 1〜3: 定義・世代・`populated`・注入集合（起動時の再開走査と共通のヘルパ）。
+        let (def, current, ctx) = match self.recheck_definition_and_context(
+            &write_txn,
+            name,
+            job.lineage.generation,
+            &job.context,
+        )? {
+            Recheck::Valid { def, current, ctx } => (def, current, ctx),
+            Recheck::Invalid(reason) => {
+                return Self::discard_with_mark_removal(write_txn, job, reason);
             }
-        }
+        };
         // 再確認 4: 版が一致する（不一致は印に触らない。打ち直された新しい版の印を消さない）。
         if current.version != job.lineage.version {
             return Ok(MaterializationJobOutcome::Discarded(

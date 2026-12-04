@@ -66,6 +66,8 @@ mod matview_executor;
 pub use matview_executor::{MaterializationCycle, MaterializationJobLimits};
 // 1 文脈の実体化ジョブの本体（TABLE-42・Issue #3940。呼び出し元は実行器）。
 mod matview_job;
+// 起動時の実体化の再開走査 1 ページ（無効な印の比較つき消去と有効な印の積み直し。TABLE-42・Issue #3942）。
+mod matview_resume;
 // 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
 mod matview_cleanup;
 pub use matview_cleanup::MatviewCleanupCycle;
@@ -121,6 +123,9 @@ mod matview_executor_tests;
 // 1 文脈の実体化ジョブを 3 テナントで検証する（TABLE-42・Issue #3940）。
 #[cfg(test)]
 mod matview_job_tests;
+// 起動時の実体化の再開走査を 3 テナントで検証する（TABLE-42・Issue #3942）。
+#[cfg(test)]
+mod matview_resume_tests;
 // matview の世代・版が他テナントの CREATE で変わらず、利用者へ出ないこと（Issue #3936）。
 #[cfg(test)]
 mod matview_lineage_tests;

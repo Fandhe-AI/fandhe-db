@@ -721,3 +721,82 @@ fn orphan_mark_is_covered_only_by_a_decodable_request_for_the_same_generation() 
     w.commit().expect("commit");
     assert_eq!(audit(&s).orphan, 1, "a corrupt request does not cover");
 }
+
+/// 全表列挙（Issue #3942）: 複数の名前・世代・文脈を、ページをまたいで漏れ・重複なく鍵順に返す。
+/// 再開位置の鍵が消されても続きから読め、壊れた鍵・値は `Undecodable` で列挙を止めない。
+#[test]
+fn list_all_pages_across_names_and_survives_removed_cursor_and_corruption() {
+    let (_g, s) = open("marks-list-all");
+    let lin = lineage(&s);
+    for t in ["alice", "bob", "carol"] {
+        stamp(&s, lin, &key(t));
+    }
+    // 別の名前・壊れた鍵（世代部が短い・世代 0）・壊れた値。
+    put_raw(
+        &s,
+        "zz",
+        &mark_context_part(7, &key("alice")),
+        &encode_mark(MarkState::Failed, 3, &tokyo()),
+    );
+    put_raw(
+        &s,
+        "mv0",
+        &[1, 2, 3],
+        &encode_mark(MarkState::Pending, 1, &tokyo()),
+    );
+    put_raw(
+        &s,
+        "mv1",
+        &mark_context_part(0, &key("bob")),
+        &encode_mark(MarkState::Pending, 1, &tokyo()),
+    );
+    put_raw(&s, "mv2", &mark_context_part(1, &key("bob")), b"x");
+
+    let rt = s.db().begin_read().expect("read");
+    let mut all = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = list_all_marks_page_in(&rt, cursor.as_ref(), 2).expect("list");
+        assert!(page.entries.len() <= 2);
+        all.extend(page.entries);
+        pages += 1;
+        match page.next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    drop(rt);
+    assert_eq!(all.len(), 7);
+    assert_eq!(pages, 4);
+    let valid = all
+        .iter()
+        .filter(|e| matches!(e, AllListedMark::Valid { .. }))
+        .count();
+    assert_eq!(valid, 4);
+
+    // 再開位置の鍵を消しても、その次から読める。
+    let rt = s.db().begin_read().expect("read");
+    let first = list_all_marks_page_in(&rt, None, 1).expect("list");
+    drop(rt);
+    let cursor = first.next.expect("more");
+    txn_commit(&s, |t| {
+        remove_mark_if_matches_in_txn(t, "mv", lin, &key("alice")).expect("remove");
+    });
+    let rt = s.db().begin_read().expect("read");
+    let rest = list_all_marks_page_in(&rt, Some(&cursor), MAX_MARK_PAGE).expect("list");
+    assert_eq!(rest.entries.len(), 6);
+    assert!(rest.next.is_none());
+    assert_eq!(format!("{cursor:?}"), "MarkTableCursor(..)");
+}
+
+#[test]
+fn list_all_rejects_zero_limit_clamps_and_never_creates_the_table() {
+    let (_g, s) = open("marks-list-all-empty");
+    let rt = s.db().begin_read().expect("read");
+    assert!(list_all_marks_page_in(&rt, None, 0).is_err());
+    let page = list_all_marks_page_in(&rt, None, usize::MAX).expect("list");
+    assert!(page.entries.is_empty() && page.next.is_none());
+    drop(rt);
+    assert!(raw(&s).is_none());
+}
