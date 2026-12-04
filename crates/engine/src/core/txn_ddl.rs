@@ -255,7 +255,7 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
 /// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed`（2 つの印の和。#3726）を別に要求する。結線していない形は
 /// `false`（`0A000`。fail-closed）:
-/// - `MERGE` の元が部分クエリの形（#3691）・`EXPLAIN (VERBOSE)` の結合形と `MERGE`（#3694）。素の `EXPLAIN [ANALYZE]` の
+/// - `MERGE` の元が部分クエリの形（#3691）。`EXPLAIN (VERBOSE)` の結合形と `MERGE` は Issue #4043 で素の `EXPLAIN` と同じ範囲を受理する。素の `EXPLAIN [ANALYZE]` の
 ///   `UPDATE ... FROM`・`DELETE ... USING` は実表 source のみ Issue #3777 で、`MERGE` は元が実表の形のみ Issue #3778 で受理する
 /// - ビュー・matview を含む形（#3769）
 /// - 具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN の `EXPLAIN (VERBOSE)`（#3776 の対象外。受け皿は #3694）
@@ -318,30 +318,32 @@ fn explain_target_is_cte_route(t: &crate::sql::allowlist::ExplainTarget) -> bool
     }
 }
 
+/// DDL を積んだ Tx での `EXPLAIN` 対象の DML を受理してよい形か（Issue #3777・#3778・#4043。SQL-80・SQL-76 のポインタ）。
+/// 素の `EXPLAIN`・`EXPLAIN ANALYZE`・`EXPLAIN (VERBOSE)` と `verbose_lines` の多重防御が共有する唯一の述語で、
+/// 「`EXPLAIN X` は X が受理される場合に限る」を保つため別の判定を持たない。変種を網羅的に判定する（新変種を黙って受理しない）。
+pub(super) fn post_ddl_explain_dml_allowed(d: &crate::sql::explain_dml::ExplainDml) -> bool {
+    use crate::sql::explain_dml::ExplainDml;
+    match d {
+        ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
+        ExplainDml::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
+        ExplainDml::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
+        // `MERGE` は元が実表の形だけ受理する（部分クエリの元は #3691。ビュー対象・ビュー元は構文で区別できず
+        // `bind_merge_stmt_in_writer` が固定文言の `0A000` で拒否する）。
+        ExplainDml::Merge(v) => {
+            matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
+        }
+    }
+}
+
 fn explain_allowed_after_ddl_inner(
     session: &SessionState,
     parsed: &ParsedSql,
     analyze: bool,
 ) -> bool {
     use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
-    use crate::sql::explain_dml::ExplainDml;
     use crate::sql::insert_explain::ExplainInsertTarget;
     let target_ok = |t: &crate::sql::allowlist::ExplainTarget| explain_target_allowed(t, analyze);
-    // Issue #3777: 素の `EXPLAIN`・`EXPLAIN ANALYZE` は結合形（実表 source のみ）も受理する。`EXPLAIN (VERBOSE)` は
-    // `verbose_lines` が確定済みカタログを読むため述語形だけ（`dml_verbose_ok`。受け皿は #3694）。
-    let dml_ok = |d: &ExplainDml| match d {
-        ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
-        ExplainDml::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
-        ExplainDml::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
-        // Issue #3778: `EXPLAIN [ANALYZE] MERGE` は元が実表の形だけ受理する（共有 write txn から束縛・計画する）。
-        // 元が部分クエリの形は閉じたまま（受け皿は #3691。本体の腕より狭い）。ビュー対象・ビュー元は構文の段で区別できず、
-        // `bind_merge_stmt_in_writer` が固定文言の `0A000` で拒否する。
-        ExplainDml::Merge(v) => {
-            matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
-        }
-    };
-    let dml_verbose_ok =
-        |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
+    let dml_ok = post_ddl_explain_dml_allowed;
     // Issue #3722: `INSERT ... SELECT` は内側 SELECT が本体と同じ許可判定を通る形だけ受理する。
     let insert_ok = |t: &ExplainInsertTarget, analyze: bool| match t {
         ExplainInsertTarget::Values(_) => true,
@@ -361,7 +363,7 @@ fn explain_allowed_after_ddl_inner(
         ParsedSql::ExplainDml(d) => dml_ok(d),
         ParsedSql::ExplainJson(inner) => explain_allowed_after_ddl_inner(session, inner, analyze),
         // `EXPLAIN (VERBOSE)`: `output:` の列導出（`verbose_lines`）は共有 write txn を読む（#3775）。
-        // 受理は SELECT 系と述語形 UPDATE/DELETE のみ。`USING PLAN` 検索・結合系 DML は未結線のため
+        // 受理は SELECT 系と DML（素の `EXPLAIN` と同じ述語。#4043）のみ。`USING PLAN` 検索は未結線のため
         // 入口で固定文言の `0A000`（確定済みカタログの古い列を出さない fail-closed）。
         ParsedSql::ExplainVerbose(inner) => match &**inner {
             // CTE・派生表を入力にする JOIN と具体化経路・再帰 CTE の VERBOSE は未結線（#3776 の対象外。受け皿は #3694）。
@@ -370,7 +372,7 @@ fn explain_allowed_after_ddl_inner(
                     && !matches!(t, crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some())
                     && !explain_target_is_cte_route(t)
             }
-            ParsedSql::ExplainDml(d) => dml_verbose_ok(d),
+            ParsedSql::ExplainDml(d) => dml_ok(d),
             _ => false,
         },
         ParsedSql::ExplainAnalyze(ea) => explain_target_allowed(&ea.target, true),

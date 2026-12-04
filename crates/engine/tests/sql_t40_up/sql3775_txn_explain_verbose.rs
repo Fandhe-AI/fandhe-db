@@ -202,7 +202,7 @@ fn verbose_reads_the_write_txn_catalog() {
 // tracked: #3693
 #[test]
 fn unwired_forms_stay_fixed_0a000_without_leaking() {
-    let cases: [(&[&str], &str); 3] = [
+    let cases: [(&[&str], &str); 1] = [
         // removed（DROP 後の同名再作成）。tracked: #3693
         (
             &[
@@ -210,15 +210,6 @@ fn unwired_forms_stay_fixed_0a000_without_leaking() {
                 "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
             ],
             "EXPLAIN (VERBOSE) SELECT id FROM u",
-        ),
-        // 結合系 DML。tracked: #3694
-        (
-            &["ALTER TABLE t ADD COLUMN extra TEXT"],
-            "EXPLAIN (VERBOSE) UPDATE t SET n = 1 FROM u WHERE t.id = u.id",
-        ),
-        (
-            &["ALTER TABLE t ADD COLUMN extra TEXT"],
-            "EXPLAIN (VERBOSE) DELETE FROM t USING u WHERE t.id = u.id",
         ),
     ];
     for (ddls, sql) in cases {

@@ -4180,7 +4180,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 
 ## #3777 の実装記録（DDL 済みの Tx の `EXPLAIN [ANALYZE] UPDATE ... FROM`・`DELETE ... USING`。SQL-80・SQL-75・SQL-76・SQL-53 のポインタ。親 #3694）
 
-- **ゲート**: `core/txn_ddl.rs` の `explain_allowed_after_ddl_inner` を、素の `EXPLAIN`・`EXPLAIN ANALYZE` 用（`dml_ok`）と `EXPLAIN (VERBOSE)` 用（`dml_verbose_ok`）に分けた。前者は `ExplainDml` を網羅的に `match` し、結合形は本体と同じ条件（source がすべて実表。`removed`・`schema_changed`・guarded は手前の分岐で閉じたまま）で受理する。`Merge` は `false`（受け皿 #3778）。VERBOSE は `verbose_lines` が確定済みカタログを読むため述語形のみ（受け皿 #3694）。
+- **ゲート**: `core/txn_ddl.rs` の `explain_allowed_after_ddl_inner` を、素の `EXPLAIN`・`EXPLAIN ANALYZE` 用（`dml_ok`）と `EXPLAIN (VERBOSE)` 用（`dml_verbose_ok`）に分けた。前者は `ExplainDml` を網羅的に `match` し、結合形は本体と同じ条件（source がすべて実表。`removed`・`schema_changed`・guarded は手前の分岐で閉じたまま）で受理する。`Merge` は `false`（受け皿 #3778）。VERBOSE は `verbose_lines` が確定済みカタログを読むため述語形のみ（受け皿 #3694。#4043 で受理）。
 - **実行本体**: `run_explain_dml`（`core/explain_dml.rs`）の多重防御は `Merge` だけに狭めた。結合形は `schema_txn` が `Some` のとき `plan_update_from_stmt_in_writer`・`plan_delete_using_stmt_in_writer`（`pub(super)` に変更）で共有 write txn から計画し、`joined_explain_outcome` は `ReadSource` を受ける形へ一般化した。GIN 宣言も同じ write txn から読む。write txn は世代キャッシュに載らない（V4）。
 - **ANALYZE**: 配線の追加なし。計画段は上の経路、実行段は `execute_update_from_in_txn`・`execute_delete_using_in_txn` が `check_post_ddl_statement` を再適用し、トリガは本体が発火する。多表（fold）は autocommit と同じ `0A000`（#3534）。`actual_rows` は RETURNING の可視行数。
 - **拡張クエリ**: Describe は入力によらない `QUERY PLAN` の単一列で変更なし。Execute は DDL の後に Parse した portal が受理され、DDL の前に Parse した portal は既存の版ゲートの固定文言（#3822）のまま。
@@ -4191,7 +4191,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 
 ## #3778 の実装記録（DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`。SQL-80・SQL-79・SQL-75 のポインタ。親 #3694）
 
-- **ゲート**: `core/txn_ddl.rs` の `explain_allowed_after_ddl_inner` の `dml_ok` で、`ExplainDml::Merge` を元が `MergeSource::Table` の形に限り受理する。元が部分クエリの形は閉じたまま（#3691）。ビュー対象・ビュー元は構文の段で区別できないため、`bind_merge_stmt_in_writer` が固定文言の `0A000` で拒否する。`dml_verbose_ok` は変えず、`EXPLAIN (VERBOSE) MERGE` は拒否のまま（#3694）。`removed`・`schema_changed`・guarded は手前の分岐で閉じたまま。
+- **ゲート**: `core/txn_ddl.rs` の `explain_allowed_after_ddl_inner` の `dml_ok` で、`ExplainDml::Merge` を元が `MergeSource::Table` の形に限り受理する。元が部分クエリの形は閉じたまま（#3691）。ビュー対象・ビュー元は構文の段で区別できないため、`bind_merge_stmt_in_writer` が固定文言の `0A000` で拒否する。`dml_verbose_ok` は変えず、`EXPLAIN (VERBOSE) MERGE` は拒否のまま（#3694。#4043 で受理）。`removed`・`schema_changed`・guarded は手前の分岐で閉じたまま。
 - **実行本体**: `merge_explain_outcome`（`core/merge_exec.rs`）に `schema_txn` を渡す。`Some` のときは `execute_merge_in_txn` と同じ `bind_merge_stmt_in_writer` で共有 write txn から束縛し、木の組み立ては `ReadSource` 総称の `merge_explain_tree_from` を両分岐が共有する（第 2 の変換を持たない）。元が部分クエリの形は writer 経路で固定文言の拒否（多重防御）。write txn の `snapshot()` は `None` なので世代キャッシュに載らない。`run_explain_dml` の `Merge` の早期拒否は撤去した。
 - **ANALYZE**: 配線の追加なし。計画段は上の経路、実行段は `execute_merge_in_txn` が本体と同じトリガ発火・台帳・`mark_written` を通す。
 - **拡張クエリ**: Describe は `QUERY PLAN` の単一列で変更なし。Execute は許可リストに従って DDL の後の Parse・Bind が受理され、DDL の前に Bind した portal は既存の版ゲートの固定文言（#3822）のまま。
@@ -4294,3 +4294,15 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - 束縛ロール 5 種の ACL の行列（「CREATE だけ」「USAGE だけ」の付与は Tx 内の GRANT が `guarded` で閉じるため作れない。受け皿は #3713）。
 - 作成中の中断の掃引: 新しい空の表の作成には確認点が無く（総数 0）、期限切れの掃引は「`57014` か成功のどちらでも部分適用が残らない」ことの固定に留めた。
 - 表・型以外の DDL は #3699、作成後の後続文の受理・CTAS・文言の逆引きは #3700、要素つき作成は #3701、権限系 DDL は #3713。PG17 の実機照合は受け皿の #3698 が close 済みのため、要対応（#3533 を指すか対応しない旨の判断）。
+
+## #4043 の実装記録（DDL 済みの Tx の結合形 DML・`MERGE` の `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
+
+- **ゲート**: `core/txn_ddl.rs` の `dml_ok` を `post_ddl_explain_dml_allowed` として切り出し、素の `EXPLAIN`・`EXPLAIN ANALYZE`・`EXPLAIN (VERBOSE)` と `verbose_lines` の多重防御が共有する唯一の述語にした（変種を網羅的に `match`）。`dml_verbose_ok` は撤去した。
+- **列導出**: `core/explain_verbose_exec.rs` の `verbose_lines` は、writer があるとき結合形を `plan_update_from_stmt_in_writer`・`plan_delete_using_stmt_in_writer`、`MERGE` を `describe_merge_writer` から導く（実行器と同じ束縛）。writer が無い経路（autocommit・DDL を積んでいない Tx）は従来どおり確定済みカタログ。
+- **多重防御**: 入口と同じ述語で受理しない形（部分クエリの元の `MERGE`・ビュー）だけ固定文言の `0A000`。`bind_merge_stmt_in_writer` は部分クエリの元を受理するため必須。
+- **V4**: writer 版の束縛は世代キャッシュを経由しない。`ROLLBACK`・`ROLLBACK TO` の後に未コミットの列が観測されないことをテストで固定した。
+- **拡張クエリ**: Describe は不変。Execute は許可リストに従い、ゲートと同じ範囲で開く。
+- **付け替えた注記・テスト**: `sql3775`（結合形 2 行を拒否の表から除去）、`sql3777`・`sql3778`（`verbose` 行と `#3694` を除去）、`wire_proto/sql3777_txn_explain_joined_dml.rs`（VERBOSE を受理の固定へ）。
+- **新設テスト**: `sql_t40_up/sql4043_txn_explain_verbose_joined.rs`（基準の世界との一致・同じ Tx の列・計画が素の `EXPLAIN` と一致・DROP・V4・3 テナント・台帳・残る拒否）。
+- **未実施**: 拡張クエリと wire の行列（#4049・#4051）、中断・`57014`（#4048）、PG17 の実機照合。
+- **対象外**: 具体化経路・再帰 CTE・CTE 入力 JOIN の VERBOSE は #4044、`USING PLAN` 検索の VERBOSE は #4045、部分クエリの元の `MERGE` は #3691、ビュー・matview は #3769、`removed` は #3782、`schema_changed` は #3700、guarded は #3713。

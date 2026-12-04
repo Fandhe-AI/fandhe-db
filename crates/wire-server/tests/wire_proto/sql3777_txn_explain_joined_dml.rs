@@ -42,12 +42,6 @@ fn expect_tag(stream: &mut TcpStream, sql: &str, tag: &str, status: u8) {
     assert_eq!(read_ready_for_query_status(stream), status, "{sql}");
 }
 
-fn expect_error(stream: &mut TcpStream, sql: &str, sqlstate: &str, status: u8) {
-    send_simple_query(stream, sql);
-    expect_error_response_with_sqlstate(stream, sqlstate);
-    assert_eq!(read_ready_for_query_status(stream), status, "{sql}");
-}
-
 /// 1 文を流し、データ行（各行の最初の列）と完了タグを返す。
 fn query_lines(stream: &mut TcpStream, sql: &str) -> (Vec<String>, String) {
     send_simple_query(stream, sql);
@@ -113,7 +107,6 @@ fn setup_u(stream: &mut TcpStream) {
     );
 }
 
-// tracked: #3694
 #[test]
 fn psql_style_explain_joined_dml_after_alter_table() {
     let (core, _guard) = new_core();
@@ -135,12 +128,17 @@ fn psql_style_explain_joined_dml_after_alter_table() {
         &format!("EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) {DEL} RETURNING t.id;"),
     );
     assert!(plan.iter().any(|l| l == "actual_rows: 2"), "{plan:?}");
-    // VERBOSE の結合形は未結線で、固定文言の 0A000 のまま Tx を Failed にする。
-    expect_error(
+    // VERBOSE の結合形も受理する（Issue #4043）。`output:` に同じ Tx で足した列が出て、Tx は T のまま。
+    let (plan, tag) = query_lines(
         &mut stream,
-        &format!("EXPLAIN (VERBOSE) {DEL};"),
-        "0A000",
-        b'E',
+        &format!("EXPLAIN (VERBOSE) {DEL} RETURNING t.id, t.extra;"),
+    );
+    assert_eq!(tag, "EXPLAIN");
+    assert!(plan.iter().any(|l| l == "-> join"), "{plan:?}");
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("output:") && l.contains("extra")),
+        "{plan:?}"
     );
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     // ANALYZE の DELETE は ROLLBACK で巻き戻り、3 行とも残る。

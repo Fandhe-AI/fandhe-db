@@ -135,6 +135,7 @@ mod sql3982_cache_reuse;
 mod sql3982_cancel;
 mod sql3982_common;
 mod sql3982_roles;
+mod sql4043_txn_explain_verbose_joined;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;
