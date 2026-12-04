@@ -3008,4 +3008,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。`create_materialized_view_body` の autocommit の `WITH DATA` が、定義 → 実行者の文脈の評価・書き込み → 他文脈の印の書き込み（評価しない）→ commit → 成功後に `enqueue_materialization`、の順になった。本体は内部型 `CreateBody`（応答と起動する版）を返し、Tx 側は応答だけを使う（挙動は #3945 まで変えない）。`WITH NO DATA` は印もジョブも作らない。
 - 既存の固定テストの更新: 他テナントの実体を CREATE の直後に読む固定は、ジョブを流しきってから読む形へ更新した（アサーションは弱めていない）。確認点の差の固定は、autocommit の CREATE が他文脈ぶんを数えなくなったため 2200 から 1100 へ、`all_checks > own_checks` は `==` へ強めた（テスト名を `autocommit_create_does_not_evaluate_other_contexts_in_the_executors_statement` へ改名）。他文脈の失敗後の `55000` の固定には `intentional:` 注記を付けた。
 - 新設テスト: `core/matview_create_boundary_tests.rs`、`table42_create_materialized_view.rs` の 3 テナントの結合テスト 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
-- 対象外: Tx 内の CREATE の同じ境界と COMMIT 後のジョブの起動は #3945、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950、Tx 内の受理の拡張は #3703。
+- 対象外: Tx 内の CREATE の同じ境界と COMMIT 後のジョブの起動は #3945（結線済み）、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950、Tx 内の受理の拡張は #3703。
+
+**Issue #3945（feat(engine): 明示・暗黙 Tx の CREATE MATERIALIZED VIEW を同じ境界にし、commit の後にジョブを起こす。親 #3632。TABLE-42・SQL-80 のポインタ。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md) の 3.7 の「実装の記録（Issue #3945）」）**
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。Tx 内の `CREATE MATERIALIZED VIEW ... WITH DATA` が autocommit と同じ本体・同じ境界になった（実行者の文脈の評価・書き込み、他文脈の印だけを Tx の write txn に書く）。本体の `enqueue` は `SessionTransaction` が保留し（`PostCommitMaterialization`）、`commit_active` が永続 commit の成功の直後にだけ `enqueue_materialization` へ渡す。`ROLLBACK TO` は `WriteMarks.ddl_matview_enqueue_len` の水位で保留を切り詰める。
+- 既存の固定テストの更新: Tx の期限・切断の確認は実行者の文脈の評価だけに掛かる形へ（1 行あたりの確認数は 5 から 4。`CHECKS_PER_ROW`・`total > 4 * 1100`）。COMMIT 直後の Public のみの文脈は `55000`（`intentional:` 注記）、ジョブを流しきった後は従来の内容へ。`sql80_txn_matview_dml_midstate` の COMMIT のテストは、他文脈がジョブ時点（COMMIT 後）の基底表の内容を持つ期待値へ更新した（設計記録 3.2 の帰結。spec 側の実体化の時点の項の改訂の要否は設計記録 9 節の既存項目）。
+- 新設テスト: `core/txn_matview_create_boundary_tests.rs`、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナント・包含構成・確認点の比較の 3 件、wire-server `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx の 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
+- 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は #3632、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。

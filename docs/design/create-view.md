@@ -631,7 +631,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 
 - CREATE と REFRESH は、書き込みゲートを取った 1 つの write txn を読み取り源と書き込みに兼用する。
   autocommit の CREATE ... WITH DATA は、実行者の文脈の評価・書き込みと定義、他文脈の印だけを同じ txn で行い
-  （#3944。他文脈はジョブが評価する。Tx 内の CREATE は #3945 まで全文脈を同一スナップショットで評価・書き込みする）、commit は 1 回。
+  （#3944。他文脈はジョブが評価する。Tx 内の CREATE も #3945 から同じ境界で、他文脈の印は COMMIT の成功後にだけジョブへ積む）、commit は 1 回。
   REFRESH ... WITH DATA は実行者の文脈の評価と入れ替え、版の更新、他文脈の印の打ち直しだけを同じ txn で行う
   （#3943。設計記録 [matview-materialization-boundary.md](matview-materialization-boundary.md) の 3.5）。
 - 実行者自身の文脈の評価失敗は返して txn を破棄し、版・旧実体・印と定義を残す。

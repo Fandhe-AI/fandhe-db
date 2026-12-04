@@ -57,7 +57,7 @@
 
 #### 実装の記録（Issue #3944）
 
-- 範囲: autocommit の `CREATE MATERIALIZED VIEW ... WITH DATA`（`MatviewTargets::Autocommit`）だけ。Tx 内（`Authorized`）は #3945 まで全文脈を同期で評価する現状のまま残す（先に印だけ立てると、COMMIT の後に誰もジョブを積まない状態になるため）。本体 `create_materialized_view_body` は 1 つのまま、`WITH DATA` の分岐の中で autocommit と Tx のループを分けた。
+- 範囲: autocommit の `CREATE MATERIALIZED VIEW ... WITH DATA`（`MatviewTargets::Autocommit`）だけ。Tx 内（`Authorized`）は #3945 で同じ境界にした（3.7 の記録。#3944 の時点では、先に印だけ立てると COMMIT の後に誰もジョブを積まない状態になるため、全文脈を同期で評価する現状のまま残していた）。本体 `create_materialized_view_body` は 1 つのまま。
 - 手順（同じ write txn）: 定義を書く（`begin_streamed_create_in_txn`。世代と初期の版が払い出される）→ 文脈を導出する（`materialization_contexts_for`。`54000` と SCHEMA 配下の絞り込みは従来どおり）→ 定義から世代・版を読み戻す（`read_lineage_in`。無い・0 は固定文言の `XX000` で txn を破棄）→ 文脈ごとに、`ContextKey` が実行者と一致するものだけ従来どおり評価し `write_context_entity_in_txn` で書く（失敗は実行者へ返す）、それ以外は評価せず `stamp_pending_mark_in_txn` で（世代・版・セッションの TimeZone）の印だけを立てる（失敗は破損でしか起きず、固定文言の `XX000`）→ 終了処理（`note_ddl`・表世代の bump）→ commit → 成功後にだけ、印を 1 件以上立てたとき `enqueue_materialization`。`skipped`（`IF NOT EXISTS`）・エラー・commit 失敗では積まない。commit の成否が不明で印が残った場合は起動時の再開（#3942）が回収する。
 - 応答: 成功応答の行数は実行者の文脈ぶんだけ。実行者の文脈が注入集合に無い構成は全文脈が印になり、応答は従来どおり行数なし（`SELECT 0`）で成功する。
 - `WITH NO DATA`: 新しい世代・初期の版・`populated = false` の定義だけを書き、印もジョブも作らない（3.8）。
@@ -139,7 +139,7 @@
 - commit 記録（`40001` の判定）: 実体を書く commit は DDL（`note_ddl`）ではなく、文脈のテナントの専用の足跡（`note_context_entity`）として積む。`note_ddl` は全読み手に可視なので、あるテナントのジョブの commit の時期が、mv を読んだ他テナントの明示 Tx の `40001` に現れ、4 節の非観測の契約に反する。この足跡は同じテナントの読み手だけに効き、偽陽性はそのテナント内に閉じる（テストで、bob の Tx は alice のジョブの commit で `40001` にならず、alice の同じ形の Tx は `40001` になることを固定した）。表世代の bump は、足跡の無い表世代の変化を commit が拒否する既存の契約のため必須で、他テナントの DML が共有表の表世代を進めるのと同じ既存の性質である（キャッシュの再検証の契機になるだけで、内容・件数は出ない）。
 - Public だけを許す文脈の読み手: 実体の足跡は可視性の許可に依らず、文脈のテナントに一致する読み手にだけ可視な専用の足跡（`note_context_entity`。`TableFootprint::context_tenants`）として積む。Private を許さない文脈の読み手も、自分の実体を書き換えるジョブの commit で `40001` になる（偽陰性なし）。他テナントの読み手には不可視のまま（テストで固定。内容・件数は出ない）。
 - 入れ替えの `Err` では、旧実体の削除が txn に残りうる。呼び出し元は `Err` で必ず txn を破棄する（REFRESH の他文脈のように文脈ローカルの失敗を飛ばして commit に進まない）。
-- 未結線（実行器 #3941・起動時の再開 #3942・REFRESH の版の打ち直し #3943・autocommit の CREATE #3944 は結線済み）: Tx 内の CREATE の結線は #3945。
+- 結線状況: 実行器 #3941・起動時の再開 #3942・REFRESH の版の打ち直し #3943・autocommit の CREATE #3944・Tx 内の CREATE #3945 は結線済み。
 
 ### 3.5 REFRESH との整合
 
@@ -189,6 +189,17 @@
 
 - autocommit と Tx 内の両方に及ぶ。Tx 内は commit 後にジョブを起こし、ROLLBACK・`ROLLBACK TO` では印も定義と一緒に消える
 - 推奨は「両方に及ぶ」。autocommit だけ先に境界を入れる分割は 11 節で案にする
+
+#### 実装の記録（Issue #3945）
+
+- 範囲: Tx 内（明示・暗黙）の `CREATE MATERIALIZED VIEW ... WITH DATA`（`MatviewTargets::Authorized`）を autocommit と同じ境界にした。`create_materialized_view_body` の `WITH DATA` のループは 1 本で、文脈の出所（`Autocommit` は `materialization_contexts_for`、`Authorized` は認可済みの集合をそのまま）と、Tx のときだけ置く期限・切断の確認だけが違う。Tx の write txn に書くのは、定義・実行者の文脈の実体・他文脈の印の 3 つだけ。
+- COMMIT の後の起動: 本体の `CreateBody.enqueue` を Tx の入口（`core/txn_matview_ddl.rs`）が `SessionTransaction::defer_matview_enqueue` で保留する。保留は `ActiveTxn.matview_enqueues` に持ち、積み先は sql 層の crate 内 trait `PostCommitMaterialization`（`EngineCore` が `enqueue_materialization` へ委ねて実装）。`commit_active` が永続 commit の成功の直後（UDF 世代の bump・SEQUENCE の破棄と同じ位置。一時側の commit より前）に積む。`commit` と `commit_implicit` の両方が同じ関数を通るため、wire-server・PL/pgSQL・行ロック・サブクエリの各呼び出し元に依存しない。公開 API は変えない。
+- 積まれない経路: ROLLBACK・`fail`・期限切れ・drop・暗黙 Tx の abort は `ActiveTxn` を捨てるだけで積まない。遅延 FK 違反（`23503`）・commit 失敗・Tx の持続時間の超過（`54000`）も commit の前に返るため積まない。`ROLLBACK TO` は `WriteMarks.ddl_matview_enqueue_len` の水位まで保留を切り詰める（`evict_sequences` と同じ流儀）。取り消した CREATE の印は write txn の巻き戻しで消える。積み損ねても印は耐久的に残り、起動時の再開（#3942）が回収する。
+- 期限・切断: Tx 内の確認は実行者の文脈の評価だけに掛かる（文脈ごとの `interrupt::check`・変換ループの行ごとの確認・最後の `check_now`）。他文脈は評価しないため、その `QueryCanceled` が実行者へ伝わる経路は無い（他文脈の評価失敗を隠す腕と伝播する腕は削除した）。包含の認可（固定文言の `42501`。#3629）と Tx 内の受理範囲は変えていない。
+- 見え方の変化（3.2 の帰結。ID は TABLE-42・SQL-80 のポインタのみ）: 同じ Tx で CREATE の後に DML を行って COMMIT すると、実行者の文脈は CREATE 時点の内容を持ち、他文脈は COMMIT 後のジョブ時点の内容を持つ（autocommit の他文脈が他セッションの commit 後の内容を持つのと同じ性質）。spec 側の実体化の時点の項の改訂の要否は、9 節の既存の項目に含める。
+- 既存の固定テストの更新（アサーションは弱めていない）: COMMIT 直後の Public のみの文脈の読み取りは `55000`（`intentional:` 注記つき）、ジョブを流しきった後は従来の内容。`sql80_txn_matview_dml_midstate` の COMMIT のテストは、他文脈の期待値を「ジョブ時点の基底表の内容」へ更新した（改名）。Tx の確認点の数は、他文脈の走査の確認が無くなったため 1 行あたり 5 から 4 になり、`CHECKS_PER_ROW`・`total > 4 * 1100` へ更新した（変換区間の確認を外すと 3 になり、下限を下回る）。
+- 新設テスト: `core/txn_matview_create_boundary_tests.rs`（COMMIT 前後のキュー・ROLLBACK・`ROLLBACK TO` の水位・暗黙 Tx・commit 失敗・no-op）、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナントと包含構成と確認点の比較、wire-server の `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx。`table_generation_bump_coverage` の許可リストの行番号を追従した。
+- 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は #3632、Tx 内の REFRESH・DROP は #3703、`REFRESH ... WITH NO DATA` は #3948、外れた文脈の起動時の回収は #3950。
 
 ### 3.8 `WITH NO DATA` と待ちの失効
 

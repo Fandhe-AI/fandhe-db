@@ -209,7 +209,10 @@ fn t(values: &[&str]) -> Observed {
     Ok(v)
 }
 
+/// 実行者（alice_full）の実体は COMMIT の時点で確定し、他文脈（alice_public）の実体は COMMIT 後のジョブが書く
+/// （Issue #3945）。ジョブを流しきってから 4 読み手を照合する。
 fn expect(core: &EngineCore, sql: &str, alice_full: Observed, alice_public: Observed) {
+    drain_materialization_jobs(core);
     let got = observe(core, sql);
     let want = [alice_full, alice_public, Err("55000"), Err("55000")];
     assert_eq!(got, want, "{sql}");
@@ -521,6 +524,9 @@ fn insert_then_savepoint_create_rolled_back_to_then_committed() {
             "COMMIT",
         ],
     );
+    // 流す前: 実行者は読め、Public のみの文脈はジョブが書くまで未実体化（55000。設計記録 3.6 の表）。
+    let before_jobs = observe(&core, "SELECT body FROM mv");
+    assert_eq!(before_jobs[1], Err("55000"));
     expect(
         &core,
         "SELECT body FROM mv",

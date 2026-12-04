@@ -125,7 +125,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3941: `core/matview_executor.rs` の「失敗への移行」の commit。書き込むのは matview の実体化待ちの印の
     // 永続状態表（状態を「失敗」へ書き換える比較つき更新）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（捨てる経路の印の消し込みと同じ扱い。表世代の対象外）ため対象外。
-    ("core/matview_executor.rs", 818),
+    ("core/matview_executor.rs", 826),
     // Issue #3942: `core/matview_resume.rs` の起動時再開が無効な印をまとめて消す commit。書き込むのは matview の
     // 実体化待ちの印の永続状態表（比較つき削除）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （捨てる経路の印の消し込みと同じ扱い。実体を書く commit は別経路で bump を伴う）ため対象外。
@@ -184,7 +184,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 3023),
+    ("sql/transaction.rs", 3074),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
