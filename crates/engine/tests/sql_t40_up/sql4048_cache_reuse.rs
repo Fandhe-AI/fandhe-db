@@ -72,6 +72,24 @@ fn snap(w: &World, tenant: &str) -> Vec<String> {
     .collect()
 }
 
+/// 確定済みの `t` の全行（別セッションの autocommit。`extra` を除く列）と、`SELECT *` の全列の値。
+fn t_rows(w: &World, tenant: &str) -> Vec<String> {
+    [
+        "SELECT id, n, body FROM t ORDER BY id",
+        "SELECT * FROM t ORDER BY id",
+    ]
+    .iter()
+    .map(|q| {
+        let mut s = operator(tenant);
+        norm(shown(&w.core.execute_sql_in_session(
+            &ctx(tenant),
+            &mut s,
+            q,
+        )))
+    })
+    .collect()
+}
+
 fn all_snaps(w: &World, others: bool) -> Vec<Vec<String>> {
     let mut v = vec![snap(w, "alice")];
     if others {
@@ -211,6 +229,13 @@ fn case_b(ddl_before_savepoint: bool, others: bool) -> Vec<Vec<String>> {
     );
     ok(&w.core, "alice", &mut a, &mut t, "COMMIT");
     let committed = all_snaps(&w, others);
+    // 確定後の `t` の全行・全列の値は SAVEPOINT 時点と一致する（`UPDATE ... FROM`・`MERGE` の書き込みは残らない）。
+    let rows = t_rows(&w, "alice");
+    assert_eq!(rows[1], at_sp[0], "alice t rows after COMMIT");
+    assert_eq!(
+        rows[0], "SELECT 3 [1,10,a;2,20,b;3,30,c]",
+        "alice t rows (id,n,body) after COMMIT"
+    );
     assert_eq!(committed[0][0], warm[0][0], "knn after COMMIT");
     assert_eq!(committed[0][1], "SELECT 1 [3]", "count after COMMIT");
     if ddl_before_savepoint {
@@ -223,8 +248,32 @@ fn case_b(ddl_before_savepoint: bool, others: bool) -> Vec<Vec<String>> {
         // bob・carol の応答は自分の確定済みの値のまま（列・索引の定義は共有でも、他テナントの行・順位は変わらない）。
         assert_eq!(committed[1][0], warm[1][0]);
         assert_eq!(committed[2][0], warm[2][0]);
+        for tenant in ["bob", "carol"] {
+            assert_eq!(
+                t_rows(&w, tenant)[0],
+                format!("SELECT 2 [1,99,{tenant}-a;9,99,{tenant}-z]"),
+                "{tenant} t rows after COMMIT"
+            );
+        }
     }
+    // `t_body` の残存を直接確かめる: DDL の前の SAVEPOINT に戻した場合は索引が残り重複で拒否される。後の場合は無く作れる。
     let mut c = operator("alice");
+    let dup = shown(
+        &w.core
+            .execute_sql_in_session(&ctx("alice"), &mut c, ADD_INDEX),
+    );
+    if ddl_before_savepoint {
+        assert!(
+            !dup.starts_with("CreateIndex("),
+            "t_body must remain: {dup}"
+        );
+    } else {
+        assert!(
+            dup.starts_with("CreateIndex("),
+            "t_body must be gone: {dup}"
+        );
+        auto(&w, "alice", &mut c, "DROP INDEX t_body");
+    }
     auto(&w, "alice", &mut c, REUSE);
     let after = all_snaps(&w, others);
     assert_eq!(

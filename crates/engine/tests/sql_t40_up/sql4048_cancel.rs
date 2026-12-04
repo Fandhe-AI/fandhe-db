@@ -66,6 +66,8 @@ fn committed_reads(w: &World, tenant: &str) -> Vec<String> {
     let mut s = SessionState::default();
     [
         READ_T,
+        // `extra` は DDL を Tx に積む形では常に 42703 になるため、常に存在する列の行データを別に読む。
+        "SELECT id, n, body FROM t ORDER BY id",
         READ_U,
         "SELECT count(*) FROM t",
         "EXPLAIN (VERBOSE) SELECT * FROM t",
