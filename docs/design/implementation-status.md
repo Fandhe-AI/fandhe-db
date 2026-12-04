@@ -2906,3 +2906,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 掃除ジョブ（#3949）が入るまで物理的な実体は残る。読み取りには現れない。
 - 新設テスト: `core/matview_drop_cleanup_tests.rs`（3 テナント）、`catalog/materialized/tests.rs` への追加。物理的な不在を固定していた 4 テスト（`tests.rs` 2 本・`matview_generation_read_tests.rs`・`matview_legacy_migration_tests.rs`）は、要求・記録・読まれないことの観測へ言い直した。
 - 対象外: 掃除ジョブと要求の削除は #3949、`WITH NO DATA` は #3948、起動時の回収は #3950。
+
+## #3749 同じ Tx の CREATE SCHEMA 直後の CREATE TABLE・CREATE TYPE の受理（親 #3700）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE`（ENUM。CTAS・一時表を除く）を受理する。作成先の解決は、解析段（簡易クエリの inline と拡張クエリの `writer_path_src`。補助関数 `schema_added_creation_src`）と実行腕（`require_creation_target_with`）の両方で共有 write txn から行い、未修飾の作成が `public` や別の SCHEMA へ落ちないようにした（`search_path` の先頭の新しい SCHEMA へ作る）。
+- 作成後は SCHEMA が空でなくなるため、新しい印 `schema_added_then_populated`（単調・`ROLLBACK TO` で戻さない）を立て、SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` 以外（COPY を含む）を固定文言の `0A000` で閉じる。拡張クエリの Execute は #3607 の印のまま、最初の 1 文の作成だけ受理する。
+- 新設テスト: `sql_t40_up/sql3749_create.rs`・`sql3749_after.rs`、`wire_proto/sql3749_txn_schema_create.rs`、`transaction.rs` の単体テスト。既存 pin（`sql3726`・`sql3748_*`・`sql3861`・`sql80_txn_*`）を更新し、`tracked:` を #3699 または #3700 へ付け替えた。設計記録は `explicit-transaction.md` の「#3749 の実装記録」。
+- 対象外: 表・型以外の DDL は #3699、作成後の後続文の受理・CTAS・エラー文言の表示用逆引きは #3700、要素つき作成は #3701、権限系 DDL は #3713。束縛ロール 5 種の ACL の行列と、作成中の中断（新しい空の表の作成には確認点が無い）の掃引は未実施。

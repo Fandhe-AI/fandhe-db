@@ -4235,3 +4235,47 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - `sql_t40_up`: `sql3748_matrix.rs`（簡易・拡張 × path 3 形 × 文の形のオラクル一致と絶対値）・`sql3748_rejections.rs`（閉じたままの形・順序・組み合わせ・文言）・`sql3748_rewind.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・積み直し・失敗）・`sql3748_boundaries.rs`（3 テナント・可視性・世代キャッシュ・COPY 簡易／拡張・束縛ロール・版の食い違う portal）・`sql3748_common.rs`。
 - `wire_proto`: `sql3748_txn_schema_added.rs`（psql 形のタグと ReadyForQuery の状態・3 テナント）。
 - 既存 pin の更新: `sql3726`（印は閉じた DDL で観測）・`sql3550`・`sql3723`・`sql3737`・`sql3743`・`sql3774`（受理に変わった形を、要素つき作成または `DROP SCHEMA` の形へ移した）・`sql80_txn_schema_table`（`3F000` から `0A000` へ）。
+
+## #3749 の実装記録（同じ Tx の CREATE SCHEMA 直後の CREATE TABLE・CREATE TYPE の受理。SQL-80・TABLE-27 のポインタ。親 #3700）
+
+### 目的と決定
+
+- `schema_added` のみの Tx で、同じ Tx で足した SCHEMA の配下に `CREATE TABLE`・`CREATE TYPE`（ENUM）を作れるようにする。対象は修飾名・`search_path` 経由の未修飾名・FK・ENUM 列・既存 SCHEMA への `IF NOT EXISTS`。
+- **未修飾の作成先は「`s` に作る」**（PostgreSQL・オラクルと一致）。`0A000` にしても解析段の書き換えを write txn にそろえる必要があるため、どちらでも配線は要る。解析段は `schema_added_creation_src` が `CREATE TABLE`・`CREATE TYPE` の文だけ writer を読み取り源にする（簡易クエリ・拡張クエリの 2 か所が共有）。確定済みカタログのままだと、`s` を飛ばして `public` や `s（新）, s0（確定済み）` の `s0` へ作る fail-open になる。実行腕は `require_creation_target_with` が裸の名前の分岐を write txn で引く多重防御（`Schema` なら固定文言の `0A000`）。
+- **作成後の後続文は固定文言の `0A000`**。SCHEMA が空でなくなると #3748 の根拠（既存の名前解決が変わらない）が崩れ、確定済みカタログの `search_path` 点照会が `s` を飛ばして `public` の同名の表へ落ちる。新しい印 `schema_added_then_populated`（`schema_relations_created` とは別。CREATE SCHEMA より前に確定済み SCHEMA へ作った表を巻き込まない）を立て、SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` 以外（COPY を含む）を閉じる。`search_path` の値では分けず無条件に閉じる。受け皿は #3700。
+- 印は単調で `ROLLBACK TO` でも戻さない。許可は広がらず、拒否が増えるだけ。
+- 拡張クエリは #3607 の印（SCHEMA 配下の関係を作った Tx の Execute は閉じる）のまま。最初の 1 文の作成だけ受理し、2 つ目以降は `0A000`。
+
+### カタログの読み取り箇所（#3749 時点）
+
+| 関数 | 読み取り元 | 根拠 |
+| ---- | ---------- | ---- |
+| `check_post_ddl_statement`（`schema_added_allows` と新しい印の絞り込み） | Tx の印 | 作成後は後続文を閉じる |
+| `check_post_ddl_copy` | Tx の印 | 作成後は閉じる |
+| `check_extended_execute_after_ddl`・`check_prepared_portal_after_ddl_inner` | Tx の印（#3607 の印を含む） | 変更なし |
+| 修飾名の解決（`schema_resolver_for_src`・`qualified_schema_writer`） | write txn（自テナントのキーだけ） | #3748 のまま。他テナントの同名 SCHEMA は不在と同じ |
+| 解析段の作成先・型名・FK（`path_src`・`writer_path_src`。`CREATE TABLE`・`CREATE TYPE` に限る） | write txn | 同じ Tx の SCHEMA・型を知る必要がある |
+| `with_search_path_lookup_src`（それ以外の文） | 確定済み＋重ね見の点照会 | SCHEMA が空の間だけ正しい。作成後は閉じる |
+| `require_creation_target` の裸の名前の分岐（Tx の作成腕） | write txn | 多重防御。`Schema` なら `0A000` |
+| `require_creation_target` の `#` 分岐 | 確定済み | `ServerDdl` を通る主体は所有者相当で ACL を引かず観測されない。権威ある判定は writer 取得後の `recheck_schema_creation_in_write_txn` |
+| `schema_visible_for` | 確定済み | `current_schema` 系はゲートで閉じる（#3748 のまま） |
+| `scrub_error`（文言の逆引き） | 確定済み | 新 SCHEMA の名前は引けず `t` と出る（既知の差。内部キー `#<id>` は出さない） |
+
+### 既知の差
+
+- 新 SCHEMA 配下の `42P07` 等の文言は `relation already exists: t`（autocommit の世界は `s.t`）。SQLSTATE は一致し、名前は減る側の差。逆引きの配線は #3700。
+- 失敗した作成は Tx を `Failed` にし、COMMIT は `25P02`、`CREATE SCHEMA` ごと巻き戻る（オラクルの世界は `s` が確定済みで食い違うため、巻き戻りは絶対値で固定）。
+
+### 固定したテスト
+
+- `sql_t40_up/sql3749_create.rs`: 簡易・拡張 × 作成の形（修飾表・ENUM と列・FK・path 2 形・既定 path・`IF NOT EXISTS`）のオラクル一致と絶対値、失敗時の巻き戻り、拡張クエリの Execute が閉じたままであること。
+- `sql_t40_up/sql3749_after.rs`: 作成後の後続文の固定文言（表・型 × 簡易・拡張 × 12 形。内部キーを含まない）、閉じた後も `SET`/`SHOW`・追加の作成が通ること、ROLLBACK・`ROLLBACK TO`（作成の前後）、内部 ID の再利用、3 テナントの不変、未コミットの不可視、中断。
+- `wire_proto/sql3749_txn_schema_create.rs`: psql 形のタグと ReadyForQuery の状態、3 接続の不可視性、未修飾の作成。
+- `transaction.rs` の単体テスト（新しい印の単調性）。
+- 既存 pin の更新: `sql3726`・`sql3748_rejections`・`sql3748_rewind`（閉じた形を CREATE SEQUENCE・CREATE VIEW 等へ移し、`tracked:` を #3699 へ）、`sql3861`（`CREATE TABLE` 受理・CTAS は #3700）、`sql80_txn_schema_table`（受理へ）、`sql80_txn_object_ddl`。
+
+### 未実施・対象外
+
+- 束縛ロール 5 種の ACL の行列（「CREATE だけ」「USAGE だけ」の付与は Tx 内の GRANT が `guarded` で閉じるため作れない。受け皿は #3713）。
+- 作成中の中断の掃引: 新しい空の表の作成には確認点が無く（総数 0）、期限切れの掃引は「`57014` か成功のどちらでも部分適用が残らない」ことの固定に留めた。
+- 表・型以外の DDL は #3699、作成後の後続文の受理・CTAS・文言の逆引きは #3700、要素つき作成は #3701、権限系 DDL は #3713。PG17 の実機照合は受け皿の #3698 が close 済みのため、要対応（#3533 を指すか対応しない旨の判断）。
