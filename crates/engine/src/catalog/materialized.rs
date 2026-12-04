@@ -688,10 +688,26 @@ fn delete_all_meta_with(
             Some(generation),
         )?;
     }
+    // 別世代へ帰属済みの旧レイアウトは掃除要求の持ち物なので消さない（文脈数に比例する削除を CREATE・REFRESH へ
+    // 移さない。Issue #3947）。帰属の記録も要求の実体と同じ寿命で残す。
+    if legacy_owned_by_cleanup_request(write_txn, name, generation)? {
+        return Ok(());
+    }
     // 旧レイアウト（世代の導入前）も同じ txn で消す（同名で作り直したときの復活を防ぐ。Issue #3937）。
     remove_meta_entries(write_txn, LEGACY_ENTITY_META_TABLE, name, None)?;
     // 旧レイアウトの帰属の記録は、旧レイアウトのメタと同じ寿命（実体より長く残さない。Issue #3938）。
     entity_location::remove_legacy_attribution_in_txn(write_txn, name)
+}
+
+/// 旧レイアウトが現行の世代 `generation` とは別の世代へ帰属済み（= DROP 系が書いた掃除要求の持ち物）か。
+/// 帰属の記録の点検査だけで決める。
+fn legacy_owned_by_cleanup_request(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    generation: u64,
+) -> Result<bool> {
+    Ok(entity_location::recorded_attribution_in(write_txn, name)?
+        .is_some_and(|recorded| recorded != generation))
 }
 
 /// メタ表 `def` の (名前[, 世代]) の範囲のエントリを消す。表が無ければ何もしない（作らない）。
@@ -729,6 +745,10 @@ fn delete_rows_table_in_txn(
         let table_name = loc.rows_table_name();
         let def: MatviewRowsDef = TableDefinition::new(&table_name);
         write_txn.delete_table_logged(def)?;
+    }
+    // 掃除要求の持ち物の旧行表は消さない（Issue #3947）。
+    if legacy_owned_by_cleanup_request(write_txn, name, generation)? {
+        return Ok(());
     }
     let legacy_name = legacy_rows_table_name(name);
     let legacy: MatviewRowsDef = TableDefinition::new(&legacy_name);
@@ -1015,9 +1035,15 @@ fn executor_entity_violates_unique_in_txn(
     let schema = TableSchema::new(name.to_string(), columns.to_vec());
     // 現行の世代の行表と旧レイアウトの行表のそれぞれを走査する（旧レイアウトは帰属の後も読める実体になるため。
     // 値は外へ返さない）。文脈数・行数の上限は表ごとに数える。
-    if let Resolved::At(loc, _) = resolve_in(write_txn, name)? {
+    // 世代つきの定義では、旧レイアウトは現行の定義から読み取れるときだけ走査する（DROP 済みの世代の旧行表が、
+    // 同名で作り直した matview の検査に影響しない。Issue #3947）。世代 0（旧形式 v1）の定義は従来どおり走査する。
+    let resolved = resolve_in(write_txn, name)?;
+    if let Resolved::At(loc, _) = resolved {
         if rows_table_violates_unique(write_txn, &loc.rows_table_name(), &schema, set, key)? {
             return Ok(true);
+        }
+        if !entity_location::legacy_readable_in(write_txn, name, loc.generation())? {
+            return Ok(false);
         }
     }
     rows_table_violates_unique(write_txn, &legacy_rows_table_name(name), &schema, set, key)

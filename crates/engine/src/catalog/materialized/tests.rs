@@ -1362,6 +1362,41 @@ fn dropping_a_pre_generation_matview_removes_the_legacy_layout() {
     assert!(verify_consistent(&s));
 }
 
+/// DROP で掃除要求へ結び付けた旧レイアウトは、同名の再作成後の実体の書き込み（WITH DATA 相当）でも消えない。
+/// 旧世代の旧行表は、作り直した matview の UNIQUE 索引の検査にも影響しない（Issue #3947）。
+#[test]
+fn recreate_keeps_the_attributed_legacy_layout_and_unique_scan_ignores_it() {
+    let (_g, _p, s) = open("mv-recreate-keeps-legacy");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    let gen_rows = current_rows_table(&s, "mv");
+    revert_to_legacy_layout(&s, "mv", &[(&a, &[row("k", 1), row("k", 2)])]);
+    remove_generation_rows_table(&s, &gen_rows);
+    s.drop_materialized_view("mv").expect("drop");
+    s.create_materialized_view(&def("mv")).expect("recreate");
+    // 削除済み世代の旧行表の重複は、空の新しい matview の UNIQUE 索引の作成を拒否しない。
+    let key_a = ContextKey::from_context(&a);
+    s.create_index_bound(
+        &scalar_index("ux", "mv", &["label"]).with_unique(true),
+        &[],
+        None,
+        None,
+        Some(&key_a),
+    )
+    .expect("legacy rows of the dropped generation are not scanned");
+    // 実体の書き込み（置換）でも、帰属済みの旧レイアウトは掃除要求の持ち物として残る。
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("y", 1)])], 10)
+        .expect("replace after recreate");
+    assert!(table_names(&s).iter().any(|n| n == "matview_rows/mv"));
+    let rt = s.db().begin_read().expect("read");
+    assert!(meta_range_nonempty(&rt, LEGACY_ENTITY_META_TABLE, "mv", None).expect("meta"));
+    assert!(entity_location::recorded_attribution_in(&rt, "mv")
+        .expect("attribution")
+        .is_some());
+}
+
 #[test]
 fn dropping_a_pending_legacy_matview_records_the_attribution_and_covers_it() {
     let (_g, _p, s) = open("mv-v1-drop");
