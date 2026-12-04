@@ -152,6 +152,21 @@ fn case_a(others: bool) -> Vec<Vec<String>> {
     after
 }
 
+/// Tx の中の `extra` 全行の値と `t_body` 索引を使う計画の有無（`extra`・索引が無ければエラー応答がそのまま入る）。
+fn sp_state<'a>(
+    w: &'a World,
+    a: &mut engine::sql::mode::SessionState,
+    t: &mut engine::sql::transaction::SessionTransaction<'a>,
+) -> Vec<String> {
+    [
+        "SELECT * FROM t ORDER BY id",
+        "EXPLAIN SELECT id FROM t WHERE body = 'a'",
+    ]
+    .iter()
+    .map(|q| norm(shown(&run(&w.core, "alice", a, t, q))))
+    .collect()
+}
+
 /// ケース B: `ROLLBACK TO` の後に COMMIT。DDL の後の SAVEPOINT へ戻すと列・索引は COMMIT 後に確定し ANALYZE の行は消える。
 /// DDL の前の SAVEPOINT へ戻すと全部消える。
 fn case_b(ddl_before_savepoint: bool, others: bool) -> Vec<Vec<String>> {
@@ -163,12 +178,16 @@ fn case_b(ddl_before_savepoint: bool, others: bool) -> Vec<Vec<String>> {
     let mut a = owner("alice");
     let mut t = w.core.new_session_transaction();
     ok(&w.core, "alice", &mut a, &mut t, "BEGIN");
+    // SAVEPOINT 時点の全列の値・索引の有無（ROLLBACK TO の後に同じであるべき値）。
+    let at_sp;
     if ddl_before_savepoint {
         ok(&w.core, "alice", &mut a, &mut t, DDL);
         ok(&w.core, "alice", &mut a, &mut t, ADD_INDEX);
         ok(&w.core, "alice", &mut a, &mut t, "SAVEPOINT sp");
+        at_sp = sp_state(&w, &mut a, &mut t);
     } else {
         ok(&w.core, "alice", &mut a, &mut t, "SAVEPOINT sp");
+        at_sp = sp_state(&w, &mut a, &mut t);
         ok(&w.core, "alice", &mut a, &mut t, DDL);
         ok(&w.core, "alice", &mut a, &mut t, ADD_INDEX);
     }
@@ -183,6 +202,12 @@ fn case_b(ddl_before_savepoint: bool, others: bool) -> Vec<Vec<String>> {
         probe_in_tx(&w.core, &mut a, &mut t, KNN),
         ALICE_RANK,
         "after ROLLBACK TO"
+    );
+    // `UPDATE ... FROM` が書いた `extra` の値は全行で元に戻り、索引の有無も SAVEPOINT 時点のまま。
+    assert_eq!(
+        sp_state(&w, &mut a, &mut t),
+        at_sp,
+        "extra values and index after ROLLBACK TO"
     );
     ok(&w.core, "alice", &mut a, &mut t, "COMMIT");
     let committed = all_snaps(&w, others);

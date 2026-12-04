@@ -17,7 +17,7 @@ use engine::interrupt::{
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 
-use crate::sql3743_common::{ok, World};
+use crate::sql3743_common::{ctx, ok, shown, World};
 use crate::sql4048_common::*;
 
 /// 中断の掃引の観測。
@@ -61,10 +61,31 @@ fn recover<'a>(
     assert_eq!(probes(w, s, t), baseline, "{what}: after resend rollback");
 }
 
+/// 別セッション（autocommit）から見た確定済みの読み（行・統計・列の有無）。
+fn committed_reads(w: &World, tenant: &str) -> Vec<String> {
+    let mut s = SessionState::default();
+    [
+        READ_T,
+        READ_U,
+        "SELECT count(*) FROM t",
+        "EXPLAIN (VERBOSE) SELECT * FROM t",
+    ]
+    .iter()
+    .map(|q| {
+        norm(shown(&w.core.execute_sql_in_session(
+            &ctx(tenant),
+            &mut s,
+            q,
+        )))
+    })
+    .collect()
+}
+
 fn sweep(label: &str, sql: &str, ddl_in_tx: bool, others: bool) -> Sweep {
     let w = sweep_world(label);
     seed(&w, !ddl_in_tx, others);
     let mut s = owner_session();
+    let alice_before = committed_reads(&w, "alice");
     let mut t = begin_with_ddl(&w, &mut s, ddl_in_tx);
     ok(&w.core, "alice", &mut s, &mut t, "SAVEPOINT sp");
     let baseline = probes(&w, &mut s, &mut t);
@@ -153,9 +174,12 @@ fn sweep(label: &str, sql: &str, ddl_in_tx: bool, others: bool) -> Sweep {
     // 終端: 中断なしの再実行が通り、ROLLBACK で全体を巻き戻せる。
     assert_eq!(fire(&w, &mut s, &mut t, sql), applied);
     ok(&w.core, "alice", &mut s, &mut t, "ROLLBACK");
-    // ROLLBACK の後、alice の別セッションは確定済みの値、他テナントも自分の確定済みの値のまま。
-    let mut after_s = SessionState::default();
-    let _ = &mut after_s;
+    // ROLLBACK の後、alice の別セッションは確定済みの値（Tx 前と同じ）、他テナントも自分の確定済みの値のまま。
+    assert_eq!(
+        committed_reads(&w, "alice"),
+        alice_before,
+        "{label}: alice after ROLLBACK"
+    );
     if others {
         for tenant in ["bob", "carol"] {
             assert_eq!(
