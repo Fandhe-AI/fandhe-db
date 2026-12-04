@@ -50,7 +50,7 @@ impl EngineCore {
         let mut lines = Vec::new();
         match inner {
             ParsedSql::Statement(Statement::Explain(target)) => {
-                // Issue #4044: 入口（`txn_ddl::post_ddl_explain_verbose_target_allowed`）と同じ述語で受理しない形だけ
+                // Issue #4044・#4045: 入口（`txn_ddl::post_ddl_explain_verbose_target_allowed`）と同じ述語で受理しない形だけ
                 // 多重防御で固定文言の `0A000`（writer 経路で確定済みカタログの古い列を出さない fail-closed）。
                 if writer.is_some()
                     && !super::txn_ddl::post_ddl_explain_verbose_target_allowed(target)
@@ -70,16 +70,31 @@ impl EngineCore {
                 // `EXPLAIN (VERBOSE)` が `0A000` になる。列の読み取り源は呼び出し元の計画と同じ。
                 // `writer` が `Some`（DDL 済みの明示 Tx）なら共有 write txn から導出し、`None` なら確定済み
                 // カタログを引く（Describe の writer ゲートが未結線の形を固定文言の `0A000` で拒否する）。
-                match self.describe_parsed_in_session_src(
-                    session,
-                    &probe,
-                    &crate::sql::parser::LiteralSkip::NONE,
-                    &[],
-                    &self.result_limits,
-                    None,
-                    None,
-                    writer,
-                ) {
+                //
+                // Issue #4045: `USING PLAN` 検索は Describe の writer ゲート（他の writer 呼び出し元の形は拒否のまま）を
+                // 通さず、共有 write txn のスキーマから `describe_using_plan_columns`（Describe と共有の純粋な束縛）で列を導く。
+                // 計画段（`run_explain_plan`）が表・VECTOR 列・質問などを同じ write txn 上で検証済みのため拒否の順序は
+                // 素の `EXPLAIN` と同じで、LLM・embedder の I/O は追加せず世代キャッシュも経由しない（V4）。
+                let described = match (writer, target) {
+                    (Some(w), ExplainTarget::Search(v)) if v.using_plan().is_some() => {
+                        super::table_schema_in(w, v.table_name())
+                            .and_then(|schema| {
+                                Self::describe_using_plan_columns(session, v, &schema)
+                            })
+                            .map(Some)
+                    }
+                    _ => self.describe_parsed_in_session_src(
+                        session,
+                        &probe,
+                        &crate::sql::parser::LiteralSkip::NONE,
+                        &[],
+                        &self.result_limits,
+                        None,
+                        None,
+                        writer,
+                    ),
+                };
+                match described {
                     Ok(Some(columns)) => {
                         let names: Vec<&str> = columns
                             .iter()

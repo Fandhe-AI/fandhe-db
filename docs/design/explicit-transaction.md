@@ -3954,7 +3954,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **結線**: `core/explain_verbose_exec.rs` の `verbose_lines` が `writer`（DDL 済みの明示 Tx の共有 write txn）を受け取り、`output:` の列導出を write txn から読む。SELECT 系は Describe の writer 経路（`describe_parsed_in_session_src`）、述語形 `UPDATE`・`DELETE` の `RETURNING` は `dml_table_schema(InTxn)` と同じ写像。autocommit・DDL を積んでいない Tx は `writer` が `None` で従来どおり確定済みカタログを読む。
 - **入口のゲート**: `txn_ddl.rs` の VERBOSE の判定は、SELECT 系（`USING PLAN` の検索を除く）と述語形 `UPDATE`・`DELETE` だけを受理する。それ以外は固定文言の `0A000`（確定済みカタログの古い列を出さない fail-closed）。`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` は `verbose_lines` でも `0A000` で拒否する（多重防御）。
 - **V4（世代キャッシュ）**: `output:` の導出は Describe の writer ゲートを通り、write txn の内容を世代を鍵にするキャッシュへ載せない。
-- **残る拒否**: ビュー経由 #3769、具体化経路・再帰 CTE・CTE を入力にする JOIN は #4044 で受理、`removed`・`schema_changed`・guarded は #3693・#3700・#3713、結合形 DML は親 #3694 の残形、`USING PLAN` 検索の VERBOSE は受け皿が未起票（要対応事項）。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` は DDL の有無によらず構文の段で `0A000`。
+- **残る拒否**: ビュー経由 #3769、具体化経路・再帰 CTE・CTE を入力にする JOIN は #4044 で受理、`removed`・`schema_changed`・guarded は #3693・#3700・#3713、結合形 DML は親 #3694 の残形、`USING PLAN` 検索の VERBOSE は #4045 で受理（「#4045 の実装記録」）。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` は DDL の有無によらず構文の段で `0A000`。
 - **テスト**: `sql_t40_up/sql3775_txn_explain_verbose.rs`（DDL × 形の行列で基準の世界と一致、write txn 読み取り、固定文言の拒否、`ROLLBACK TO`、別セッション・他テナントへの不可視）。
 - **未検証**: 拡張クエリの Describe・wire の psql 形・中断（`57014`）の掃引・PG17 照合は本 PR では追加していない。
 
@@ -4316,3 +4316,15 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **新設テスト**: `sql_t40_up/sql4044_txn_explain_verbose_cte.rs`（基準の世界との一致・同じ Tx の列・計画が素の `EXPLAIN` と一致・DROP・V4・3 テナント・書き込みなし・残る拒否）。
 - **残る拒否**: ビュー・matview を含む形（#3769）、`removed`（#3693）、`schema_changed`（#3700）、guarded（#3713）は固定文言の `0A000`。`USING PLAN` 検索の VERBOSE は #4045。
 - **未実施・対象外**: 拡張クエリ・束縛ロールの行列は #4049、中断・世代キャッシュの網羅は #4048、wire の網羅は #4051、PG17 の実機照合は #3533。
+
+## #4045 の実装記録（DDL 済みの Tx の `USING PLAN` 検索の `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
+
+- **事前確認**: autocommit の `EXPLAIN (VERBOSE) ... USING PLAN` は受理される（`output:` と `distance_metric: cosine` を出す）。そのため DDL 済みの Tx でも同じ形を受理した。
+- **ゲート**: `post_ddl_explain_verbose_target_allowed` を `explain_target_allowed(t, false)` と同値にし、`USING PLAN` の除外を外した。受理範囲は素の `EXPLAIN` より広がらない。
+- **列導出**: Describe の `USING PLAN` 分岐を `describe_using_plan_columns`（スキーマだけから列を導く純粋な束縛。LLM・embedder の I/O なし）へ切り出し、`verbose_lines` が writer のあるときに共有 write txn のスキーマで呼ぶ。`describe_parsed_in_session_src` の writer ゲートは広げない。他の writer 呼び出し元（`INSERT ... SELECT` の内側・`MERGE` の部分クエリの元・データ変更 CTE・CTAS・BufferedView 本文）の `USING PLAN` は従来どおり固定文言の `0A000`。
+- **計画の段**: #3743 の `run_explain_plan`（write txn 上）のまま変更なし。拒否の順序と SQLSTATE は素の `EXPLAIN` と同じ。
+- **V4**: 列は共有 write txn から導き、世代キャッシュを経由しない。ROLLBACK・`ROLLBACK TO` の後に未確定の列は出ない。
+- **新設テスト**: `sql_t40_up/sql4045_txn_explain_verbose_using_plan.rs`（基準の世界との一致・同じ Tx の列・素の `EXPLAIN` との一致と I/O 不変・計画失敗・V4・3 テナント・書き込みなし・残る拒否・他の writer 呼び出し元の回帰固定）。
+- **残る拒否**: `removed`（#3693）・`schema_changed`（#3700）・guarded（#3713）は固定文言の `0A000`。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の `USING PLAN` は構文の段で `0A000`（意図的。`explain-search-engine-exposure.md`）。`INSERT ... SELECT` の内側の `USING PLAN` は意図的な拒否（#3695）。
+- **未実施・対象外**: 中断・世代キャッシュの網羅は #4048、束縛ロールの行列は #4049、wire の網羅は #4051、PG17 の実機照合は #3533、ビュー・matview は #3769。
+- **観測した差**: write txn 上の索引等値の選択（`scalar_plan: index_equality`）は基準の世界の計画と表示が異なりうるため、WHERE 付きの全行一致は固定していない（#3743 と同じ正規化の扱い）。
