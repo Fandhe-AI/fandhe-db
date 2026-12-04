@@ -239,6 +239,8 @@ fn materializes_only_the_target_context_and_leaves_other_tenants_byte_identical(
     // UNIQUE 索引を宣言して全文脈を再実体化し、3 文脈とも一意性の有効性の記録を持たせる。
     run_ok(&core, "alice", "CREATE UNIQUE INDEX mv_body ON mv (body)");
     run_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+    // REFRESH が積んだ他文脈のジョブ（#3943）を流しきり、3 文脈とも新しい版の実体・有効性にそろえる。
+    core.drain_materialization_jobs_for_test(10_000);
     seed(&core.storage, "alice", 10, "a2");
     let lineage = lineage_of(&core.storage, "mv");
     for t in TENANTS {

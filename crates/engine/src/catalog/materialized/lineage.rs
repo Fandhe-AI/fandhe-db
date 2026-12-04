@@ -5,8 +5,8 @@
 //! 閉じる。世代は実体の系列の識別子（専用の単調カウンタから払い出す）、版は世代の中の
 //! `REFRESH ... WITH DATA` の番号。#3936 は値を持たせて払い出すだけだった。実体のキーへの組み込みと読み取りの限定（#3937）は
 //! [`super::entity_location`] が [`read_lineage_in`] で世代・版を引いて結線した。
-//! 旧形式の移行（#3938）は [`attribute_v1_bytes`] で結線した。REFRESH での版の更新（#3943）・世代の更新（#3948）は
-//! 後続が [`store_lineage_in_txn`] 等で結線する。
+//! 旧形式の移行（#3938）は [`attribute_v1_bytes`] で結線した。REFRESH での版の更新（#3943）は [`bump_version_in_txn`] で結線した。
+//! 世代の更新（#3948）は後続が [`store_lineage_in_txn`] 等で結線する。
 //!
 //! 名前の注意: ここでいう世代は、表単位の `table_generation`（`bump_table_generation_in_txn`）や
 //! `relation_revision` の版とは別物（別のカウンタ・別の値）。区別のため型名は [`MatviewLineage`] とする。
@@ -137,7 +137,6 @@ pub(crate) fn read_lineage_in<R: ReadSource>(
 
 /// 格納済みの v2 定義の世代・版だけを固定位置で差し替える（再符号化しない）。v1・定義なし・範囲外の値は
 /// `Err`（v1 を黙って v2 へ上げない。移行は #3938）。
-#[cfg_attr(not(test), allow(dead_code))] // 結線は #3943・#3948 が行う
 pub(crate) fn store_lineage_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -161,6 +160,30 @@ pub(crate) fn store_lineage_in_txn(
     fields.copy_from_slice(new_fields);
     table.insert(name, bytes.as_slice())?;
     Ok(())
+}
+
+/// 定義の版を 1 進めて、新しい (世代・版) を返す（`REFRESH ... WITH DATA` の版の更新。#3943）。世代は変えない。
+/// 再符号化せず [`store_lineage_in_txn`] の固定位置の差し替えだけで進めるので、指紋・同一性は変わらない。
+/// 世代 0（未帰属の v1）・定義なし・版の溢れは、値を含まない固定文言のエラーで何も書かない（fail-closed）。
+pub(crate) fn bump_version_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<MatviewLineage> {
+    let current = read_lineage_in(write_txn, name)?
+        .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
+    if current.generation == 0 {
+        return Err(corrupt("materialized view entities are not attributed"));
+    }
+    let version = current
+        .version
+        .checked_add(1)
+        .ok_or_else(|| corrupt("materialized view lineage out of range"))?;
+    let next = MatviewLineage {
+        generation: current.generation,
+        version,
+    };
+    store_lineage_in_txn(write_txn, name, next)?;
+    Ok(next)
 }
 
 /// 旧形式（v1）の定義 blob を、世代 `generation`・初期の版の v2 へ上げた blob を返す（#3938 の移行用）。

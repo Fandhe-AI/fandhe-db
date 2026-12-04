@@ -386,7 +386,8 @@ fn lineage_changes_and_refresh_keep_fingerprint_identity_and_revision() {
     };
     let before = snap(&s);
     let lin = lineage_of(&s, "m");
-    // REFRESH（WITH DATA・WITH NO DATA）は、この時点では世代・版を進めない（#3943・#3948 が結線する）。
+    // 記憶層の全置換は世代・版を進めない（SQL の REFRESH WITH DATA の版の更新〔#3943〕は
+    // `core::matview_refresh_boundary_tests` が固定する。WITH NO DATA の世代の更新は #3948）。
     s.replace_materialized_view_entities("m", &[], 10)
         .expect("refresh");
     assert_eq!(lineage_of(&s, "m"), lin);

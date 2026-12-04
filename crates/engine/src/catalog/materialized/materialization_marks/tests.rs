@@ -800,3 +800,44 @@ fn list_all_rejects_zero_limit_clamps_and_never_creates_the_table() {
     drop(rt);
     assert!(raw(&s).is_none());
 }
+
+/// 実行者自身の古い印の消し込み（#3943）: 版が小さい印だけを消し、同じ版・新しい版・decode できない印・
+/// 無い印・表が無い場合は書かない（表も作らない）。他の文脈の印には触れない。
+#[test]
+fn removing_a_superseded_mark_only_removes_a_strictly_older_decodable_mark() {
+    let (_g, s) = open("marks-superseded");
+    let lin = lineage(&s);
+    let k = key("alice");
+    let other = key("bob");
+    txn_commit(&s, |t| {
+        assert!(!remove_superseded_mark_in_txn(t, "mv", lin, &k).expect("no table"));
+    });
+    assert!(raw(&s).is_none());
+    stamp(&s, lin, &k);
+    stamp(&s, lin, &other);
+    let newer = MatviewLineage {
+        version: lin.version + 1,
+        ..lin
+    };
+    // 同じ版の要求では消さない。
+    txn_commit(&s, |t| {
+        assert!(!remove_superseded_mark_in_txn(t, "mv", lin, &k).expect("same"));
+    });
+    // 新しい版の要求では、自分の古い印だけを消す。
+    txn_commit(&s, |t| {
+        assert!(remove_superseded_mark_in_txn(t, "mv", newer, &k).expect("older"));
+        assert!(!remove_superseded_mark_in_txn(t, "mv", newer, &k).expect("absent"));
+    });
+    assert_eq!(
+        decode_at(&s, lin, &other).expect("bob").version,
+        lin.version
+    );
+    // decode できない印は残す（Err にもしない）。
+    let part = mark_context_part(lin.generation, &other);
+    put_raw(&s, "mv", &part, b"garbage");
+    let garbage = raw(&s);
+    txn_commit(&s, |t| {
+        assert!(!remove_superseded_mark_in_txn(t, "mv", newer, &other).expect("garbage"));
+    });
+    assert_eq!(raw(&s), garbage);
+}

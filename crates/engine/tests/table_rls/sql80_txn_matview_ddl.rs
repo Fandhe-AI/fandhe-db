@@ -1269,6 +1269,8 @@ fn autocommit_check_count_per_row_is_unchanged_by_the_conversion_loop_check() {
 
 /// 変換区間を含めた Tx 内の CREATE の、1 行あたりの確認数の下限（変換区間の確認を足す前の実測は 4）。
 const CHECKS_PER_ROW: u32 = 5;
-/// autocommit の CREATE・REFRESH の、1100 行の差に対する確認回数の差（main の実測値。1 行あたり 2）。
+/// autocommit の CREATE の、1100 行の差に対する確認回数の差（main の実測値。2 文脈ぶんで 1 行あたり 2）。
 const AUTOCOMMIT_CREATE_DIFF: u32 = 2200;
-const AUTOCOMMIT_REFRESH_DIFF: u32 = 2200;
+/// autocommit の REFRESH ... WITH DATA の同様の差。実行者の文脈だけを同期で評価し、他文脈は commit 後のジョブが
+/// 評価する（TABLE-42・#3943）ので、1 行あたり 1（他文脈の評価が実行者の文に乗らない）。
+const AUTOCOMMIT_REFRESH_DIFF: u32 = 1100;

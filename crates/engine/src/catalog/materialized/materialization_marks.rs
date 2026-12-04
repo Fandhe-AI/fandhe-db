@@ -6,7 +6,7 @@
 //! TimeZone。部品は (世代・版) の比較つきで動き、古い版のジョブが、打ち直された新しい版の印を消したり
 //! 失敗へ移したりしない（3.4）。本 Issue は部品と整合検査だけを入れ、誰も呼ばない。結線は
 //! #3940（1 文脈のジョブ。点読み・比較つき削除は結線済み）・#3941（実行器）・#3942（起動時の再開。全表の列挙・
-//! 比較つき削除は結線済み）・#3943（REFRESH の打ち直し）・#3944・#3945（CREATE）が行う。
+//! 比較つき削除は結線済み）・#3943（REFRESH の打ち直しと実行者自身の古い印の消し込み。結線済み）・#3944・#3945（CREATE）が行う。
 //!
 //! 値 v1: `[形式=1][状態 u8: 1=待ち, 2=失敗][版 u64 LE][TimeZone の永続形]`。版 0・未知の形式・状態・
 //! 途中切れ・末尾の余り・TimeZone の復号失敗はすべて decode 失敗（`CorruptSchema`。固定の英語）。
@@ -236,8 +236,7 @@ fn table_exists<S: ReadSource>(src: &S) -> Result<bool> {
 /// 「待ち・版・TimeZone」を書く（打ち直しでは既存の値を待ち・失敗によらず上書きする）。
 /// 定義なし・不一致・世代版 0・既存の印より古い版は `Err` で何も書かない（孤児・先行世代の印を作らない）。
 /// 既存の値が decode できなければ新しい待ちで置き換える（ジョブの再確認が守る）。表を作るのはこの部品だけ。
-/// 結線先: #3943・#3944・#3945（#3940 のジョブは立てない）。
-#[cfg_attr(not(test), allow(dead_code))]
+/// 結線先: #3943（REFRESH の他文脈の打ち直し。結線済み）・#3944・#3945（#3940 のジョブは立てない）。
 pub(crate) fn stamp_pending_mark_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -316,6 +315,35 @@ pub(crate) fn remove_mark_if_matches_in_txn(
     key: &ContextKey,
 ) -> Result<MarkCas> {
     cas_in_txn(write_txn, name, lineage, key, |_| None, |_| false)
+}
+
+/// 実行者自身の古い印の消し込み（#3943）: 鍵（名前・世代・文脈）の印が decode でき、かつ版が `lineage.version`
+/// より小さいときだけ消す。実行者の文脈は REFRESH の同じ txn で実体を入れ替えるので、以前の REFRESH が残した古い版の
+/// 印は役目を終えている（3.4 の「実体の書き込みと印の消し込みは同じ txn」）。点 `get` 1 回と `remove` 1 回だけで、
+/// 表が無ければ作らない。decode できない印・版が同じか新しい印は書かずに残す（整合検査の報告に任せる。`Err` にしない）。
+/// 消したかを返す。
+pub(crate) fn remove_superseded_mark_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    lineage: MatviewLineage,
+    key: &ContextKey,
+) -> Result<bool> {
+    check_lineage(lineage)?;
+    if !table_exists(write_txn)? {
+        return Ok(false);
+    }
+    let ctx = mark_context_part(lineage.generation, key);
+    let mut table = write_txn.open_table_logged(MATVIEW_MATERIALIZATION_MARKS_TABLE)?;
+    let superseded = match table.get((name, ctx.as_slice()))? {
+        Some(g) => decode_mark(g.value())
+            .map(|m| m.version < lineage.version)
+            .unwrap_or(false),
+        None => false,
+    };
+    if superseded {
+        table.remove((name, ctx.as_slice()))?;
+    }
+    Ok(superseded)
 }
 
 /// 世代 `generation` の印（全文脈ぶん）を、鍵の接頭辞（名前・世代）の一致だけで最大 `limit` 件消し、消した件数を返す

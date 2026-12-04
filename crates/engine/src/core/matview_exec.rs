@@ -3,8 +3,11 @@
 //!
 //! 構文検証は `sql::allowlist`、カタログと文脈単位の実体ストアは `catalog::materialized`、列の確定とセル変換は
 //! `sql::matview` が担い、本モジュールは `execute_parsed_in_session_inner` の `CreateMaterializedView` 腕
-//! （DDL 権限ゲート通過後）から呼ばれ、それらを **1 つの write txn** に束ねる。REFRESH も同じ骨格で、
-//! 旧実体の消去・全文脈の再評価・書き込みを 1 つの write txn で行い、失敗時は txn 破棄により旧実体と定義が残る。
+//! （DDL 権限ゲート通過後）から呼ばれ、それらを **1 つの write txn** に束ねる。REFRESH ... WITH DATA は
+//! 同じ骨格のうち、版の更新・実行者の文脈の評価と入れ替え・他文脈の印の打ち直しだけを 1 つの write txn で行い
+//! （Issue #3943。設計記録 `docs/design/matview-materialization-boundary.md` の 3.5）、他文脈の評価と入れ替えは
+//! commit 後に実行器（`matview_executor`）へ積む。失敗時は txn 破棄により版・旧実体・印と定義が残る。
+//! `WITH NO DATA` は #3948 まで全文脈の旧実体を同じ txn で消す。
 //!
 //! 原子性: 書き込みゲート（単一ライタ）を取った write txn を読み取り源（`ReadSource`）としても使い、
 //! (1) 本文の出力列の確定、(2) 全文脈の本文評価、(3) 定義と全文脈の実体の書き込み、を同一スナップショット上で
@@ -17,10 +20,14 @@
 //! （`MAX_MATVIEW_CONTEXTS`）で有界にする。
 
 use super::EngineCore;
+use crate::catalog::materialized::materialization_marks::{
+    remove_superseded_mark_in_txn, stamp_pending_mark_in_txn,
+};
 use crate::catalog::materialized::{
     begin_streamed_create_in_txn, clear_entities_for_refresh_in_txn, finish_streamed_create_in_txn,
     finish_streamed_refresh_in_txn, is_context_local_failure, load_refresh_def_in_txn,
-    write_context_entity_in_txn, ContextKey, MaterializedViewDef, MAX_MATVIEW_CONTEXTS,
+    replace_context_entity_in_txn, write_context_entity_in_txn, ContextKey, MaterializedViewDef,
+    MAX_MATVIEW_CONTEXTS,
 };
 use crate::catalog::CatalogError;
 use crate::policy::PolicyContext;
@@ -69,6 +76,14 @@ impl MatviewTargets {
     /// 他文脈の期限切れを実行者へ返しても他テナントの負荷は見えない。autocommit は main のまま。
     fn is_in_txn(&self) -> bool {
         matches!(self, Self::Authorized(_))
+    }
+}
+
+/// REFRESH の版の更新・印の打ち直しが破損でだけ失敗したときの固定文言のエラー（`XX000`）。版・世代・テナント・
+/// 他文脈の印の状態を文言に含めない（fail-closed。実行者の結果が変わるのは破損時だけで、他テナントの本文・量に依存しない）。
+fn refresh_internal_error() -> SqlSurfaceError {
+    SqlSurfaceError::Internal {
+        detail: "REFRESH MATERIALIZED VIEW failed".to_string(),
     }
 }
 
@@ -420,8 +435,8 @@ impl EngineCore {
 
         // CONCURRENTLY の前提検査（TABLE-42 (4)・Issue #1666・#3864）。適格は「実行者の文脈で一意性が
         // 有効な UNIQUE 索引があること」で、読むのは実行者の文脈の状態だけ（他文脈は読まない）。無効・印なしは
-        // 55000 で、回復は plain の REFRESH を 1 回。旧実体の消去より前に判定する（消去が状態も消すため。
-        // 副次的に、拒否の経路が文脈数に比例する消去を通らない）。Err は txn ごと破棄され旧実体が残る。
+        // 55000 で、回復は plain の REFRESH を 1 回。版の更新・旧実体の入れ替えより前に判定する（入れ替えが
+        // 状態も消すため）。Err は txn ごと破棄され旧実体が残る。
         // 未実体化（0A000）を適格判定（55000）より先に判定する（PostgreSQL と同順）。
         let refresher_key = ContextKey::from_context(refresher);
         if stmt.concurrently() {
@@ -440,10 +455,11 @@ impl EngineCore {
                 return Err(SqlSurfaceError::MaterializedViewNotRefreshableConcurrently);
             }
         }
-        clear_entities_for_refresh_in_txn(&write_txn, &def.name)
-            .map_err(map_refresh_matview_error)?;
 
         if !stmt.with_data() {
+            // WITH NO DATA は #3948 が世代の更新と掃除要求へ置き換えるまで現状のまま（全文脈の旧実体を同じ txn で消す）。
+            clear_entities_for_refresh_in_txn(&write_txn, &def.name)
+                .map_err(map_refresh_matview_error)?;
             finish_streamed_refresh_in_txn(&write_txn, &def, false)
                 .map_err(map_refresh_matview_error)?;
             // 表単位の世代の bump は finish_streamed_refresh_in_txn が同じ txn 内で
@@ -468,12 +484,24 @@ impl EngineCore {
         self.check_matview_body_collations(&*write_txn, &plan.stmt)?;
 
         let contexts = self.materialization_contexts_for(refresher, &def.name)?;
-        let mut seen: Vec<ContextKey> = Vec::new();
-        for ctx in contexts {
-            let is_refresher = ContextKey::from_context(&ctx) == refresher_key;
-            let rows = match self.eval_matview_body_for(
+
+        // 版を 1 進める（TABLE-42・#3943。設計記録 3.5）。実体の書き込みと印は txn の定義から版を引くので先に行う。
+        // 世代 0・版の溢れ・破損は固定文言の内部エラーで txn を破棄する（旧実体・版・印が残る）。
+        let lineage =
+            crate::catalog::materialized::lineage::bump_version_in_txn(&write_txn, &def.name)
+                .map_err(|_| refresh_internal_error())?;
+
+        // 同期で入れ替えるのは実行者自身の文脈だけ。他文脈の評価・旧実体の削除はここでは行わない
+        // （他テナントの本文・量が実行者の所要時間・成否に乗らない）。
+        let mut refresher_in_set = false;
+        for ctx in &contexts {
+            if ContextKey::from_context(ctx) != refresher_key {
+                continue;
+            }
+            refresher_in_set = true;
+            let rows = self.eval_matview_body_for(
                 &*write_txn,
-                &ctx,
+                ctx,
                 session,
                 &plan,
                 &def.columns,
@@ -482,22 +510,32 @@ impl EngineCore {
                     cap,
                     interruptible: false,
                 },
-            ) {
-                Ok(rows) => rows,
-                Err(_) if !is_refresher => continue,
-                Err(e) => return Err(e),
-            };
-            // 他文脈の符号化・書き込み失敗も評価失敗と同様に実行者へ返さない（失敗時は行・メタを
-            // 残さず、その文脈は未実体化＝読み取りは 55000）。
-            // ストレージエラー等（部分書き込みが残りうる失敗）は隠さず txn ごと破棄して返す。
-            match write_context_entity_in_txn(&write_txn, &def, &ctx, &rows, &mut seen, cap, false)
-            {
-                Ok(()) => {}
-                Err(ref e) if !is_refresher && is_context_local_failure(e) => continue,
-                Err(e) => return Err(map_refresh_matview_error(e)),
-            }
+            )?;
+            // 失敗は実行者へそのまま返し txn を破棄する（版・旧実体・印が残る）。
+            replace_context_entity_in_txn(&write_txn, &def, ctx, &rows, cap)
+                .map_err(map_refresh_matview_error)?;
             drop(rows);
         }
+        if refresher_in_set {
+            // 実行者の文脈は同じ txn で実体を入れ替えたので、以前の REFRESH が残した古い版の印は役目を終えている。
+            remove_superseded_mark_in_txn(&write_txn, &def.name, lineage, &refresher_key)
+                .map_err(|_| refresh_internal_error())?;
+        }
+
+        // 他文脈は旧実体を残したまま、印を新しい版へ打ち直す（無条件。他文脈の実体・印の中身は読んで判断しない）。
+        // 件数は文脈数（上限 MAX_MATVIEW_CONTEXTS）に比例する点の書き込みだけ。失敗は版の更新の直後なので
+        // 破損でしか起きない。固定文言で txn を破棄し、文言から他文脈の印の状態を推せないようにする。
+        let mut stamped = false;
+        for ctx in &contexts {
+            let key = ContextKey::from_context(ctx);
+            if key == refresher_key {
+                continue;
+            }
+            stamp_pending_mark_in_txn(&write_txn, &def.name, lineage, &key, session.time_zone())
+                .map_err(|_| refresh_internal_error())?;
+            stamped = true;
+        }
+
         finish_streamed_refresh_in_txn(&write_txn, &def, true)
             .map_err(map_refresh_matview_error)?;
         // 表単位の世代の bump は finish_streamed_refresh_in_txn が同じ txn 内で
@@ -508,6 +546,11 @@ impl EngineCore {
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_refresh_matview_error)?;
+        // commit の成功後にだけ新しい版で積む（O(1)・失敗しない）。commit の成否が不明で印が残った場合は
+        // 起動時の再開（#3942）が回収する。
+        if stamped {
+            self.enqueue_materialization(&def.name, lineage);
+        }
         Ok(RefreshMaterializedViewOutcome { populated: true })
     }
 
