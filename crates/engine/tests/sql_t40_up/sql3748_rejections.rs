@@ -1,7 +1,7 @@
 //! 空の SCHEMA を足しただけの Tx で閉じたままの形（SQL-80・TABLE-27 のポインタ、Issue #3748。親 #3700）の結合テスト。
 //!
 //! 開く形は `sql3748_matrix.rs` が固定する。ここでは「立っている印がすべて結線済みの文だけ通す」範囲を超えて開いて
-//! いないことを、固定文言の `0A000`（名前・存在・件数を含まない）で確かめる。受け皿は、SCHEMA 以外の DDL が #3749、
+//! いないことを、固定文言の `0A000`（名前・存在・件数を含まない）で確かめる。受け皿は、表・型以外の DDL（#3749 で `CREATE TABLE`・`CREATE TYPE` は受理）が #3699、
 //! 結合 DML・データ変更 CTE・CTAS が #3700、権限系 DDL が #3713。
 
 use crate::sql3748_common::{base_world, session_for, tx_as, tx_ok, verdict, wire_ext};
@@ -34,11 +34,9 @@ fn closed(text: &str) -> String {
 #[test]
 fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
     for stmt in [
-        // SCHEMA 以外の DDL（受け皿は #3749・#3700）
-        "CREATE TABLE q (id BIGINT PRIMARY KEY)",
+        // 表・型以外の DDL（`CREATE TABLE`・`CREATE TYPE` は #3749 で受理。受け皿は #3699）
         "CREATE VIEW v AS SELECT id FROM t",
         "CREATE SEQUENCE sq",
-        "CREATE TYPE e AS ENUM ('x')",
         "CREATE INDEX ti ON t (body)",
         "ALTER TABLE t ADD COLUMN c INTEGER",
         "DROP TABLE t",
@@ -58,7 +56,7 @@ fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
 }
 
 /// 閉じた形の文言は、対象の表の有無・テナントによらず一致する（名前・存在・件数を含めない）。
-// tracked: #3749
+// tracked: #3699
 #[test]
 fn the_rejection_text_does_not_depend_on_the_target() {
     for tpl in [
@@ -106,7 +104,7 @@ fn closed_forms_stay_closed_for_the_extended_protocol() {
     for stmt in [
         "UPDATE t SET body = u2.body FROM s0.t u2 WHERE t.id = u2.id",
         "DELETE FROM t USING s0.t u2 WHERE t.id = u2.id",
-        "CREATE TABLE q (id BIGINT PRIMARY KEY)",
+        "CREATE VIEW v AS SELECT id FROM t",
         "CREATE ROLE rx",
     ] {
         let got = run("sql3748-rej-ext", &["CREATE SCHEMA s"], stmt, true);

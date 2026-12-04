@@ -6382,7 +6382,8 @@ impl EngineCore {
     /// write txn を返す（Issue #3748。SQL-80・TABLE-27 のポインタ）。確定済みカタログは同じ Tx で足した SCHEMA を
     /// 知らず、修飾名が `3F000` になって autocommit で先に作った世界と食い違うため。それ以外の Tx は `None`
     /// （従来どおり確定済みカタログ。削除・改名・要素つき作成の Tx は許可ゲートが先に閉じる）。
-    /// 未修飾名の `search_path` 解決の読み取り源は変えない（受け皿は #3749。新しい SCHEMA は空で単一 writer のため結果が同じ）。
+    /// 未修飾名の `search_path` 解決の読み取り源は、`CREATE TABLE`・`CREATE TYPE` だけ [`Self::schema_added_creation_src`] で writer にする（Issue #3749）。
+    /// それ以外の文は確定済みカタログのままで、SCHEMA が空の間だけ結果が同じ（作成後の後続文は許可ゲートが閉じる）。
     pub(crate) fn schema_added_writer<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
     ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
@@ -6542,6 +6543,23 @@ impl EngineCore {
         explicit_public: bool,
         created_name: &str,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        self.require_creation_target_with(ctx, session, explicit_public, created_name, None)
+    }
+
+    /// [`Self::require_creation_target`] の、`writer` があれば裸の名前の分岐の SCHEMA の照会を共有 write txn から
+    /// 行う版（Issue #3749。[`Self::schema_added_writer`] が返す値を渡す。`None` は従来どおり確定済みカタログ）。
+    /// 同じ Tx で足した SCHEMA は確定済みカタログに無く、`search_path` の先頭にあっても飛ばされて `public` へ作られる
+    /// fail-open になるため、`schema_added` のみの Tx の作成腕（表・ENUM 型）はこちらで多重防御する（解析段の書き換えを
+    /// 通らず裸の名前で届いた場合は固定文言の `0A000`）。`#` キーの分岐は確定済みを読むが、`ServerDdl` ゲートを通る
+    /// 主体は所有者相当で ACL を引かず、観測されない（権威ある判定は writer 取得後の再判定）。
+    pub(crate) fn require_creation_target_with(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        explicit_public: bool,
+        created_name: &str,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         // `schema.name` で明示修飾された作成（解決済みの内部キー `#<id>.<name>`。キーを作れるのは
         // 名前解決器だけ）は作成先が文中で確定しているので、`search_path` による作成先判定を飛ばす。
         if created_name.starts_with('#') {
@@ -6568,7 +6586,10 @@ impl EngineCore {
         // ここへ裸の名前のまま届いて作成先が自テナントの SCHEMA になるのは、解析時の書き換えを通らない経路
         // （構文語と衝突する名前・解析と実行の間の SCHEMA 作成の
         // 競合）。`public` へ黙って作らないよう、固定文言の `0A000` にする（fail-closed）。
-        let probe = |schema: &str| self.schema_id_requiring_usage(ctx, session, schema);
+        let probe = |schema: &str| match writer {
+            None => self.schema_id_requiring_usage(ctx, session, schema),
+            Some(w) => self.schema_resolver_for_src(ctx, session, Some(w))(schema),
+        };
         match crate::sql::search_path::creation_target(session, &probe)? {
             crate::sql::search_path::CreateTarget::Public => Ok(()),
             crate::sql::search_path::CreateTarget::Schema(_) => Err(
@@ -7678,12 +7699,42 @@ impl EngineCore {
                 ))
     }
 
+    /// `schema_added` のみの Tx の `CREATE TABLE`（CTAS・一時表を除く）・`CREATE TYPE` か（Issue #3749。SQL-80・TABLE-27 の
+    /// ポインタ）。同じ Tx で足した SCHEMA は確定済みカタログに無く、`search_path` の先頭にあっても飛ばされて次の要素
+    /// （`public` や別の SCHEMA）へ作成先が書き換わる fail-open になる。これらの文だけ、未修飾名の作成先・型名・外部キーの
+    /// 解決を共有 write txn から引く（解析段 2 か所〔簡易クエリの inline と拡張クエリの [`Self::writer_path_src`]〕が共有）。
+    /// それ以外の文と、`schema_reshaped`・`guarded`・`removed` を伴う Tx は従来どおり確定済みカタログで解決する
+    /// （許可ゲートが先に閉じる文脈）。
+    fn schema_added_creation_src<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+        tokens: &[crate::sql::lexer::Token],
+    ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
+        let creating = (crate::sql::allowlist::is_create_table_statement(tokens)
+            && !crate::sql::allowlist::is_create_table_as_statement(tokens)
+            && !crate::sql::allowlist::is_create_temp_table_statement(tokens))
+            || crate::sql::allowlist::is_create_type_statement(tokens);
+        if !creating
+            || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
+            || !txn.ddl_schema_added_only()
+        {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(PathSnap::Writer(w))),
+            _ => Ok(None),
+        }
+    }
+
     /// 明示 Tx の共有 write txn が未修飾名の解決の読み取り源になるか（`CREATE TABLE` で、Tx が DDL・書き込みで
     /// writer の内容を確定済みカタログと食い違わせているときだけ `Writer`。Issue #3547）。
     fn writer_path_src<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         prepared: &PreparedSql,
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
+        // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は SCHEMA DDL 後でも writer で解決する。
+        if let Some(src) = Self::schema_added_creation_src(txn, &prepared.tokens)? {
+            return Ok(Some(src));
+        }
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
             || !Self::uses_writer_type_resolution(&prepared.tokens)
@@ -11996,6 +12047,12 @@ impl EngineCore {
                                 Some(PathSnap::Read(snap))
                             }
                             // 影響範囲を `CREATE TABLE` に絞る（GRANT・ポリシー等の名前解決は従来どおり確定済みカタログ）。
+                            // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は writer で解決する。
+                            crate::sql::transaction::TxnReadSource::Writer(w)
+                                if Self::schema_added_creation_src(txn, &tokens)?.is_some() =>
+                            {
+                                Some(PathSnap::Writer(w))
+                            }
                             crate::sql::transaction::TxnReadSource::Writer(w)
                                 if Self::uses_writer_type_resolution(&tokens)
                                     // `CREATE TABLE AS` の内側 SELECT は確定済みカタログで解決する（`writer_path_src` と同条件）。
