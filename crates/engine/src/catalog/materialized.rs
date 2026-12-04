@@ -26,6 +26,9 @@
 //! 実体化待ちの印: 他文脈の実体化ジョブの起点になる耐久的な記録を、別表の永続状態として持つ
 //! （[`materialization_marks`]。Issue #3939）。読み取り（[`read_materialized_view_in`]）は印を参照しない。
 //!
+//! 掃除要求: DROP・`WITH NO DATA` が無効にした（名前・世代）を、実体を消さずに残す耐久的な記録を別表に持つ
+//! （[`cleanup_requests`]。Issue #3946）。整合検査は要求のある世代の実体・印を孤児として報告しない。
+//!
 //! テナント境界（P0）: 実体の読み取りは、渡された `&PolicyContext` から導いたキーに完全一致する実体だけを返す。
 //! 「全文脈を読む」API は作らない。キーには許可可視性の集合も含め、`Public` のみの文脈が `Private` 込みで評価された
 //! 実体を読む経路を塞ぐ。実体のない文脈は `Ok(None)` で、他テナントの有無・件数は観測できない。
@@ -48,6 +51,7 @@ use crate::row_codec::{self, Value};
 use crate::storage::read_source::ReadSource;
 use crate::storage::Visibility;
 
+pub(crate) mod cleanup_requests;
 pub(crate) mod entity_location;
 pub(crate) mod lineage;
 pub(crate) mod materialization_marks;
@@ -180,8 +184,11 @@ pub(crate) struct MatviewRowsAudit {
 /// 行表 `matview_rows/{table_suffix}` を読み取り専用で全件走査し、行の復号と文脈キーの
 /// テナント一致を検査する（整合検査 `storage::integrity`。RECOVER-13 のポインタ）。メモリは行数に非依存。
 /// `table_suffix` は `matview_rows/` の後ろ（旧レイアウトは `{名前}`、世代つきは `{名前}/{世代}`）。
-/// 孤児（`orphan`）は、定義が無い・世代が現行と違う・世代が 10 進の正規形でないもの（掃除待ちとの区別は
-/// 後続 Issue）。旧レイアウトは定義があれば監査する（帰属待ち。Issue #3937）。定義の復号失敗・読み取り失敗は `Err`。
+/// 孤児（`orphan`）は、定義が無い・世代が現行と違う・世代が 10 進の正規形でないもののうち、掃除要求
+/// （[`cleanup_requests`]。Issue #3946）に覆われないもの。定義の世代より古い（または定義の無い）世代は、decode できる
+/// 要求があれば孤児にせず行の監査もしない。定義の世代より新しい世代・正規形でない世代は要求で覆わない。
+/// 旧レイアウトは定義があれば監査する（帰属待ち。Issue #3937）。帰属の記録の世代に要求があるときだけ覆う。
+/// 定義の復号失敗・読み取り失敗は `Err`。
 pub(crate) fn audit_matview_rows(
     read_txn: &redb::ReadTransaction,
     table_suffix: &str,
@@ -200,8 +207,20 @@ pub(crate) fn audit_matview_rows(
         Err(redb::TableError::TableDoesNotExist(_)) => None,
         Err(e) => return Err(e.into()),
     };
+    let covered = |g: u64| cleanup_requests::cleanup_request_covers_in(read_txn, name, g);
+    // 旧レイアウトは、帰属の記録の世代に要求があるときだけ覆う。
+    let legacy_covered = || -> Result<bool> {
+        match entity_location::recorded_attribution_in(read_txn, name)? {
+            Some(g) => covered(g),
+            None => Ok(false),
+        }
+    };
     let Some((def, lineage)) = def else {
-        audit.orphan = true;
+        audit.orphan = match layout {
+            RowsTableLayout::Generation(g) => !covered(g)?,
+            RowsTableLayout::Legacy => !legacy_covered()?,
+            RowsTableLayout::InvalidGeneration => true,
+        };
         return Ok(audit);
     };
     match layout {
@@ -210,16 +229,17 @@ pub(crate) fn audit_matview_rows(
             return Ok(audit);
         }
         RowsTableLayout::Generation(g) if g != lineage.generation => {
-            audit.orphan = true;
+            audit.orphan = !(g < lineage.generation && covered(g)?);
             return Ok(audit);
         }
         // 旧レイアウトは、世代 0（帰属待ち）か、定義の世代へ帰属済み（#3938 の記録と一致）か、記録は無いが帰属待ちの
-        // 状態（変更ログ有効の DB を `enable_change_log` なしで開いた場合）のときだけ監査する。どれでもない（再作成・世代の更新の後に残った）旧レイアウトは孤児（回収は #3950）。
+        // 状態（変更ログ有効の DB を `enable_change_log` なしで開いた場合）のときだけ監査する。どれでもない（再作成・世代の更新の後に残った）旧レイアウトは、
+        // 帰属の記録の世代に掃除要求があれば覆い、無ければ孤児（回収は #3950）。
         RowsTableLayout::Legacy
             if lineage.generation != 0
                 && !entity_location::legacy_readable_in(read_txn, name, lineage.generation)? =>
         {
-            audit.orphan = true;
+            audit.orphan = !legacy_covered()?;
             return Ok(audit);
         }
         RowsTableLayout::Generation(_) | RowsTableLayout::Legacy => {}

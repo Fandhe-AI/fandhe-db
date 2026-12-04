@@ -109,6 +109,10 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 書き込むのは matview の実体化待ちの印の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("catalog/materialized/materialization_marks/tests.rs", 64),
+    // Issue #3946: `catalog/materialized/cleanup_requests/tests.rs` のテスト fixture の commit 入口（`txn_commit`）。
+    // 書き込むのは matview の掃除要求の永続状態表（と定義の生の削除による掃除待ちの再現）だけで、`CATALOG_TABLE`・
+    // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
+    ("catalog/materialized/cleanup_requests/tests.rs", 51),
     // Issue #3864: `core/matview_unique_validity_tests.rs` の状態操作ヘルパー（`drop_state`・`drop_all_state`）の
     // commit 入口。書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。

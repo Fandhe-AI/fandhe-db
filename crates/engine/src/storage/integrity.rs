@@ -11,8 +11,9 @@
 //! （式・部分を含む）の重複（行だけから判定）。(5) 永続一意索引・GIN 相当索引（`gin_index::audit_tenant_streaming`）
 //! と行の双方向の突き合わせ。(6) `FOREIGN KEY` の孤児行。(7) 採番方式の表の rowid 採番状態が既存の最大 rowid
 //! より進んでいること。(8) カタログを経ない行ストア（`rows` 表と `matview_rows/<名前>`）の行の復号・テナント一致・
-//! 定義の無い実体（孤児）。(9) 索引カタログのエントリ単位の復号。(10) matview の実体化待ちの印（Issue #3939）の、
-//! 定義の無い印・復号できない印・定義の現行より新しい世代（同じ世代の新しい版を含む）の印（現行より古い世代の印は報告しない）。
+//! 定義の無い実体（孤児。掃除要求のある世代は孤児にしない）。(9) 索引カタログのエントリ単位の復号。(10) matview の実体化待ちの印（Issue #3939）の、
+//! 定義の無い印（掃除要求のある世代は除く）・復号できない印・定義の現行より新しい世代（同じ世代の新しい版を含む）の印（現行より古い世代の印は報告しない）。
+//! (11) matview の掃除要求（Issue #3946）の、復号できない要求・現行以上の世代を指す要求・掃除待ちの件数（Warning）。
 //!
 //! 対象外: 行から導出できる不変条件が無いもの（シーケンスの現在値・値が行形式でない表・各種台帳とカウンタ）、
 //! マテリアライズドビューと導出元の照合（クエリの再実行が要る）、一時表（永続ファイルに無い）、設計上の遅延構築・
@@ -136,6 +137,12 @@ pub enum FindingKind {
     MaterializationMarkUndecodable,
     /// matview の実体化待ちの印が、定義の現行の世代・版より進んでいる。
     MaterializationMarkAheadOfDefinition,
+    /// matview の掃除要求（鍵または値）を復号できない。
+    MatviewCleanupRequestUndecodable,
+    /// matview の掃除要求が、定義の現行の世代以上（生きた実体）を指している。
+    MatviewCleanupRequestTargetsCurrentGeneration,
+    /// matview の掃除要求が掃除待ちとして残っている（遅延処理の待ち。件数だけを報告する）。
+    MatviewCleanupPending,
     /// 未対応の表（multimap、または型の組の一覧にない型）。
     UnsupportedTableType,
     /// 表の全エントリを読めなかった。
@@ -169,10 +176,13 @@ impl FindingKind {
             | RowIdAllocatorBehind
             | MaterializationMarkOrphan
             | MaterializationMarkUndecodable
-            | MaterializationMarkAheadOfDefinition => Severity::Error,
+            | MaterializationMarkAheadOfDefinition
+            | MatviewCleanupRequestUndecodable
+            | MatviewCleanupRequestTargetsCurrentGeneration => Severity::Error,
             UniqueIndexEntryDangling
             | GinIndexEntryDangling
             | IndexRebuildPending
+            | MatviewCleanupPending
             | RowStoreAbsentUnverified => Severity::Warning,
             UnsupportedTableType | TableUnreadable | CheckUnavailable | CheckUnevaluable
             | CheckBudgetExceeded => Severity::Incomplete,
@@ -204,6 +214,11 @@ impl FindingKind {
             MaterializationMarkOrphan => "materialization_mark_orphan",
             MaterializationMarkUndecodable => "materialization_mark_undecodable",
             MaterializationMarkAheadOfDefinition => "materialization_mark_ahead_of_definition",
+            MatviewCleanupRequestUndecodable => "matview_cleanup_request_undecodable",
+            MatviewCleanupRequestTargetsCurrentGeneration => {
+                "matview_cleanup_request_targets_current_generation"
+            }
+            MatviewCleanupPending => "matview_cleanup_pending",
             UnsupportedTableType => "unsupported_table_type",
             TableUnreadable => "table_unreadable",
             CheckUnavailable => "check_unavailable",
@@ -546,6 +561,34 @@ fn check_materialization_marks(read: &ReadTransaction, c: &mut Collector) {
     }
 }
 
+/// matview の掃除要求（`matview_cleanup_requests`）を検査する。報告は固定の表名・種類・件数だけで、
+/// matview 名・世代・テナントは含めない。掃除待ちの件数は Warning（整合の判定は覆さない）。表が無ければ何もしない。
+fn check_cleanup_requests(read: &ReadTransaction, c: &mut Collector) {
+    use catalog::materialized::cleanup_requests as req;
+    match req::audit_cleanup_requests(read) {
+        Ok(a) => {
+            let t = Some(req::CLEANUP_REQUESTS_TABLE_NAME);
+            c.add(
+                FindingKind::MatviewCleanupRequestUndecodable,
+                t,
+                a.undecodable,
+            );
+            c.add(
+                FindingKind::MatviewCleanupRequestTargetsCurrentGeneration,
+                t,
+                a.targets_current,
+            );
+            c.add(FindingKind::MatviewCleanupPending, t, a.pending);
+            c.add(FindingKind::CheckUnavailable, t, a.unavailable);
+        }
+        Err(_) => c.add(
+            FindingKind::TableUnreadable,
+            Some(req::CLEANUP_REQUESTS_TABLE_NAME),
+            1,
+        ),
+    }
+}
+
 /// カタログを経ない行ストアの 1 つ、マテリアライズドビューの実体（`matview_rows/<名前>[/<世代>]`）の行を検査する。
 /// `suffix` は `matview_rows/` の後ろ。報告の表名には名前部分だけを出し、世代の値は出さない（Issue #3937）。
 fn check_matview_rows(
@@ -635,6 +678,7 @@ fn check_catalog(
     }
     check_matview_definitions(read, c);
     check_materialization_marks(read, c);
+    check_cleanup_requests(read, c);
     let mut after: Option<String> = None;
     loop {
         let key = match catalog::next_catalog_key_after(read, after.as_deref()) {

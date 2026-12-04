@@ -33,6 +33,7 @@ use std::ops::Bound;
 
 use redb::{ReadableTable, TableDefinition};
 
+use super::cleanup_requests::cleanup_request_covers_in;
 use super::lineage::{read_lineage_in, MatviewLineage};
 use super::{corrupt, ContextKey};
 use crate::catalog::{CatalogError, Result};
@@ -394,7 +395,7 @@ pub(crate) fn list_marks_page_in<R: ReadSource>(
 /// 整合検査の件数（種類ごと。キー・テナント・matview 名は含めない）。
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct MarkAudit {
-    /// 定義の無い印。
+    /// 定義が無く、掃除要求にも覆われない印。
     pub(crate) orphan: u64,
     /// 鍵の文脈・世代、または値を decode できない印。
     pub(crate) undecodable: u64,
@@ -422,6 +423,8 @@ pub(crate) fn audit_materialization_marks(read_txn: &redb::ReadTransaction) -> R
     };
     let mut audit = MarkAudit::default();
     let mut cached: Option<(String, DefinitionState)> = None;
+    // 直前の（名前・世代）の掃除要求の有無（`None` は読み取り失敗）。メモリは件数に依存しない。
+    let mut covered_cache: Option<(String, u64, Option<bool>)> = None;
     for item in table.iter()? {
         let (k, v) = item?;
         let (name, ctx) = k.value();
@@ -450,7 +453,24 @@ pub(crate) fn audit_materialization_marks(read_txn: &redb::ReadTransaction) -> R
             cached = Some((name.to_string(), state));
         }
         match cached.as_ref().map(|(_, s)| s) {
-            Some(DefinitionState::Missing) => audit.orphan = audit.orphan.saturating_add(1),
+            // 定義が無くても、同じ（名前・世代）に掃除要求があれば孤児にしない（Issue #3946）。読めなければ
+            // 覆われたとみなさず `unavailable` に数える（fail-closed）。
+            Some(DefinitionState::Missing) => {
+                let covered = match &covered_cache {
+                    Some((n, g, c)) if n == name && *g == generation => *c,
+                    _ => {
+                        let c = cleanup_request_covers_in(read_txn, name, generation).ok();
+                        if c.is_none() {
+                            audit.unavailable = audit.unavailable.saturating_add(1);
+                        }
+                        covered_cache = Some((name.to_string(), generation, c));
+                        c
+                    }
+                };
+                if covered == Some(false) {
+                    audit.orphan = audit.orphan.saturating_add(1);
+                }
+            }
             Some(DefinitionState::Known(l))
                 if generation > l.generation
                     || (generation == l.generation && mark.version > l.version) =>
