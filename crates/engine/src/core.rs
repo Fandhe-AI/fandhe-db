@@ -63,6 +63,9 @@ mod ctas_exec;
 mod matview_exec;
 // 1 文脈の実体化ジョブの本体（TABLE-42・Issue #3940。結線は #3941）。
 mod matview_job;
+// 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
+mod matview_cleanup;
+pub use matview_cleanup::MatviewCleanupCycle;
 // 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
 mod refresh_param_diag;
 mod row_lock_exec;
@@ -127,6 +130,9 @@ mod matview_unique_validity_tests;
 // DROP・連鎖削除が実体を消さず掃除要求を書くことを 3 テナントで検証する（TABLE-42・Issue #3947）。
 #[cfg(test)]
 mod matview_drop_cleanup_tests;
+// 掃除ジョブが旧世代の実体・印を分割 commit で消すことを 3 テナントで検証する（TABLE-42・Issue #3949）。
+#[cfg(test)]
+mod matview_cleanup_tests;
 // VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
 mod view_precheck_source_tests;
@@ -1759,6 +1765,9 @@ pub struct EngineCore {
     /// 差し替えは [`Self::with_materialization_contexts`] のみ（起動時 1 回）。クライアントの
     /// 申告値は使わず、認証構成から導出した文脈だけを注入する。
     materialization_contexts: Option<std::sync::Arc<Vec<PolicyContext>>>,
+    /// matview の掃除ジョブの状態（カーソル・ログの重複抑止・1 txn の削除件数の上限。TABLE-42・Issue #3949）。
+    /// 動かすのは wire-server の常駐スレッド（[`Self::run_matview_cleanup_cycle`]）だけ。
+    matview_cleanup: matview_cleanup::MatviewCleanupState,
     /// 述語形 UPDATE／DELETE の分割実行（Issue #1128・ADR `docs/design/partitioned-dml.md`
     /// §15.2）のチャンク幅・走査予算・writer 保持時間。差し替えは
     /// [`Self::with_partitioned_dml_limits`] のみ（起動時に 1 回）。
@@ -3874,6 +3883,7 @@ impl EngineCore {
             wasm_limits: crate::wasm_udf::SandboxLimits::default(),
             result_limits: crate::result_limits::ResultLimits::default(),
             materialization_contexts: None,
+            matview_cleanup: matview_cleanup::MatviewCleanupState::new(),
             partitioned_dml_limits: crate::sql::parser::PartitionedDmlLimits::default(),
             dictionary_cache: DictionaryCache::new(),
             dictionary_config: crate::dictionary::DictionaryConfig::default(),

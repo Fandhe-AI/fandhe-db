@@ -128,6 +128,23 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("core/matview_job_tests.rs", 134),
     ("core/matview_job_tests.rs", 140),
     ("core/matview_job_tests.rs", 715),
+    // Issue #3949: `core/matview_cleanup.rs` の掃除ジョブの commit（進捗の更新と最終 txn）。書き込むのは matview の旧世代の
+    // 実体メタ・行表・印・掃除要求・帰属の記録だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。消すのは
+    // 読み手が到達しない旧世代だけで、表世代の bump も足跡も付けないのが契約（他テナントの `40001` の契機を作らない。
+    // 前例は `core/matview_job.rs` の捨てる経路）ため対象外。
+    ("core/matview_cleanup.rs", 196),
+    // Issue #3949: `core/matview_cleanup_tests.rs` のテスト fixture の commit 入口（他テナントの印を立てる・要求を生で書く）。
+    // 書き込むのは印・掃除要求の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
+    // （バンプ対象の表が構造的に存在しない）ため対象外。
+    ("core/matview_cleanup_tests.rs", 148),
+    ("core/matview_cleanup_tests.rs", 262),
+    ("core/matview_cleanup_tests.rs", 347),
+    // Issue #3949: `catalog/materialized/cleanup_job/tests.rs` のテスト fixture と掃除 1 txn の commit 入口。書き込むのは
+    // 実体メタ・行表・印・掃除要求・帰属の記録の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
+    // （バンプ対象の表が構造的に存在しない）ため対象外。
+    ("catalog/materialized/cleanup_job/tests.rs", 78),
+    ("catalog/materialized/cleanup_job/tests.rs", 86),
+    ("catalog/materialized/cleanup_job/tests.rs", 105),
     // `Storage::drop_tables`（本体は `drop_tables_in_txn`）: 世代 bump は同一 write txn で先に呼ばれる
     // `drop_tables_in_txn` 内（削除する各表と FK を外した参照元表）で行われ、本呼び出しはその結果
     // （`dropped > 0`）を単一 commit で確定させるだけ。`bump` が直前 60 行の外（別関数）へ移ったための許可。
