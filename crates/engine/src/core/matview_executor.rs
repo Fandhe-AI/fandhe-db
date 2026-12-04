@@ -12,9 +12,15 @@
 //! 項目があるときは新しい項目を積む。古い版のジョブは版の照合（ジョブ本体の `VersionMismatch`）で捨てられ、
 //! 結果の反映は同じ鍵の新しい版のジョブを消さない。
 //!
+//! 起動時の再開（Issue #3942）: [`EngineCore::request_materialization_resume`] が、印の表全体を上限つき・再開位置つきで
+//! 1 ページずつ走査する作業項目（再開走査）を積む。有効な「待ち」の印の (名前, 世代) は未展開の項目へ積み直し、
+//! 無効な印は `matview_resume` が比較つき・分割 commit で消す。入口は O(1) で、走査は実行器のスレッドで進む
+//! （起動処理はジョブの完了を待たない）。「失敗」の印は起動時に再試行しない。
+//!
 //! 上限: 未展開の項目・文脈ジョブの件数、文脈ごとの行数・1 試行の所要時間・再試行回数（[`MaterializationJobLimits`]）。
 //! `Busy`（writer の待機上限の超過）は失敗に数えない。上限を超えた失敗は、印を（世代・版）の比較つきで「失敗」へ移す。
-//! 溢れて落とした項目の印は耐久的に残り、起動時の再開（#3942）が回収する。再試行の状態はメモリだけに持つ。
+//! 溢れて落とした項目の印は耐久的に残り、起動時の再開（#3942）が回収する。再開走査の項目は溢れても捨てず、
+//! 容量に 1 ページぶんの余地ができるまで待つ。再試行の状態はメモリだけに持つ。
 //!
 //! 秘匿（P0）: 失敗は利用者へ返さない。ログは固定文言（`&'static str`）だけで、テナント名・件数・名前・世代・版・
 //! 文脈キーを出さず、直前と同じ文言は続けて出さない。panic はジョブ 1 件に閉じ、キューを壊さない（プロセスの fail-fast
@@ -25,7 +31,7 @@ use super::EngineCore;
 use crate::catalog::materialized::lineage::MatviewLineage;
 use crate::catalog::materialized::materialization_marks::{
     list_marks_page_in, mark_failed_if_matches_in_txn, ListedMark, MarkCas, MarkCursor, MarkState,
-    MAX_MARK_PAGE,
+    MarkTableCursor, MAX_MARK_PAGE,
 };
 use crate::catalog::materialized::ContextKey;
 use redb::ReadableDatabase as _;
@@ -51,6 +57,7 @@ pub(super) const LOG_CONTEXT_LIMIT: &str =
     "materialization contexts exceed the limit; jobs are skipped";
 pub(super) const LOG_SCAN_FAILED: &str =
     "materialization mark scan failed; pending marks will be resumed at startup";
+pub(super) const LOG_RESUME_FAILED: &str = "materialization resume scan failed; it will be retried";
 pub(super) const LOG_FAIL_MARK_FAILED: &str =
     "materialization failure transition failed; the mark stays pending";
 
@@ -177,9 +184,22 @@ struct TransitionItem {
     not_before: Instant,
 }
 
+/// 起動時の再開走査の項目（印の表全体の 1 ページぶんを進める。再開位置・失敗の回数はメモリだけ）。
+pub(super) struct ResumeScan {
+    pub(super) cursor: Option<MarkTableCursor>,
+    /// 保存の失敗の回数（バックオフ用。上限は設けず、成功するまで保持する）。
+    attempts: u32,
+    not_before: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct ExecutorState {
     batches: VecDeque<Batch>,
+    /// 再開走査（高々 1 つ）。
+    pub(super) resume: Option<ResumeScan>,
+    /// テスト専用: 再開走査のページ件数の差し替え。
+    #[cfg(test)]
+    pub(super) resume_page_limit: Option<usize>,
     jobs: VecDeque<JobItem>,
     transitions: VecDeque<TransitionItem>,
     last_log: Option<&'static str>,
@@ -206,7 +226,24 @@ impl ExecutorState {
     }
 
     fn is_empty(&self) -> bool {
-        self.batches.is_empty() && self.jobs.is_empty() && self.transitions.is_empty()
+        self.batches.is_empty()
+            && self.resume.is_none()
+            && self.jobs.is_empty()
+            && self.transitions.is_empty()
+    }
+
+    /// 再開走査の 1 ページの件数。
+    fn resume_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(n) = self.resume_page_limit {
+            return n;
+        }
+        MAX_MARK_PAGE
+    }
+
+    /// 再開走査が 1 ページぶんの候補を未展開の項目へ積める余地があるか（溢れても捨てないので、無ければ待つ）。
+    fn can_take_resume(&self) -> bool {
+        self.batches.len().saturating_add(self.resume_limit()) <= MAX_PENDING_BATCHES
     }
 
     /// 期限が来ていない項目のうち最も早い期限。
@@ -223,6 +260,12 @@ impl ExecutorState {
                     .map(|b| b.not_before),
             )
             .chain(self.transitions.iter().map(|t| t.not_before))
+            .chain(
+                self.resume
+                    .iter()
+                    .filter(|_| self.can_take_resume())
+                    .map(|r| r.not_before),
+            )
             .min()
     }
 
@@ -305,6 +348,7 @@ impl MaterializationExecutor {
 /// 取り出した作業。
 enum Work {
     Batch(Batch),
+    Resume(ResumeScan),
     Job(JobItem),
     Transition(TransitionItem),
 }
@@ -357,6 +401,103 @@ impl EngineCore {
         exec.wake.notify_one();
     }
 
+    /// 起動時の再開を要求する入口。印の表全体の走査を先頭から積んで通知するだけ（O(1)・失敗を返さない）。
+    /// 走査・無効な印の消去・ジョブは実行器のスレッドで進み、呼び出し元（wire-server の起動処理）は完了を待たない。
+    /// 注入集合が無い構成・読み取りレプリカでは何もしない（注入なしを空の集合として全部消さない）。
+    /// 呼び出し位置は注入（`with_materialization_contexts`）の後・実行器スレッドの起動の前。
+    pub fn request_materialization_resume(&self) {
+        if !self.materialization_executor_enabled() {
+            return;
+        }
+        let exec = &self.materialization_executor;
+        let mut st = exec.lock();
+        st.resume = Some(ResumeScan {
+            cursor: None,
+            attempts: 0,
+            not_before: Instant::now(),
+        });
+        drop(st);
+        exec.wake.notify_one();
+    }
+
+    /// 再開走査 1 ページ: 譲る入口で 1 ページを分類し（`matview_resume`）、有効な「待ち」の (名前, 世代) を未展開の項目へ
+    /// 積み直す。保存の失敗・panic は成功するまでバックオフ（上限 60 秒）で同じ位置から再試行する（評価ジョブの再試行上限の対象外）。
+    fn run_resume(&self, scan: ResumeScan) {
+        let limit = self.materialization_executor.lock().resume_limit();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if self.take_test_storage_fault() {
+                return Err(JobFailure::Storage);
+            }
+            self.resume_scan_page(scan.cursor.as_ref(), limit)
+        }));
+        let limits = self.materialization_job_limits;
+        let mut st = self.materialization_executor.lock();
+        let now = Instant::now();
+        let retry_at = |attempts: u32| due_after(now, limits.backoff_after(attempts));
+        let (attempts, retry_after) = match outcome {
+            Ok(Ok(page)) => {
+                let mut overflow = false;
+                for (name, generation) in page.candidates {
+                    let dup = st
+                        .batches
+                        .iter()
+                        .any(|b| b.name == name && b.generation == generation);
+                    if dup {
+                        continue;
+                    }
+                    if st.batches.len() >= MAX_PENDING_BATCHES {
+                        overflow = true;
+                        break;
+                    }
+                    st.batches.push_back(Batch {
+                        name,
+                        generation,
+                        cursor: None,
+                        attempts: 0,
+                        not_before: now,
+                    });
+                }
+                if overflow {
+                    // 並行する入口で余地が埋まった。落とさず、同じ位置から再試行する（積み済みは重複で飛ばす）。
+                    (0, Some(retry_at(1)))
+                } else {
+                    // 走査の進行中に新しい要求が来ていれば（`resume` が `Some`）、そちらが先頭から読むので続きは捨てる。
+                    if let (Some(next), None) = (page.next, &st.resume) {
+                        st.resume = Some(ResumeScan {
+                            cursor: Some(next),
+                            attempts: 0,
+                            not_before: now,
+                        });
+                    }
+                    return;
+                }
+            }
+            Ok(Err(JobFailure::Busy)) => (0, Some(retry_at(1))),
+            Ok(Err(JobFailure::ContextLimit)) => {
+                st.log(LOG_CONTEXT_LIMIT);
+                return;
+            }
+            Ok(Err(JobFailure::Storage)) | Err(_) => {
+                st.log(LOG_RESUME_FAILED);
+                let attempts = scan.attempts.saturating_add(1);
+                (attempts, Some(retry_at(attempts)))
+            }
+            Ok(Err(_)) => {
+                // 再試行しても変わらない失敗。走査を終える（印には触れていない）。
+                st.log(LOG_RESUME_FAILED);
+                return;
+            }
+        };
+        if st.resume.is_none() {
+            st.resume = Some(ResumeScan {
+                cursor: scan.cursor,
+                attempts,
+                not_before: retry_after.unwrap_or(now),
+            });
+        }
+    }
+
     /// 同期サイクル: 期限の来た作業を 1 件処理して返す。無ければ最大 `wait` だけ待つ（`wait` が 0 なら待たない）。
     /// 常駐スレッドが繰り返し呼ぶ入口で、テストは呼ばなければ止まったまま・`Idle`/`Deferred` まで回して流しきる。
     pub fn run_materialization_cycle(&self, wait: Duration) -> MaterializationCycle {
@@ -393,7 +534,7 @@ impl EngineCore {
         }
     }
 
-    /// 期限の来た作業を 1 件取り出す。展開 → 失敗への移行 → ジョブの順（新しい版のジョブを先に作る）。
+    /// 期限の来た作業を 1 件取り出す。展開 → 再開走査 → 失敗への移行 → ジョブの順（新しい版のジョブを先に作る）。
     fn take_due(st: &mut ExecutorState, now: Instant) -> Option<Work> {
         // ジョブの容量に 1 ページぶんの余地が無い間は展開を選ばない（選んでも読めず戻すだけで、
         // ジョブ・移行が取り出されず容量が空かないまま回り続けるため）。
@@ -401,6 +542,9 @@ impl EngineCore {
             if let Some(i) = st.batches.iter().position(|b| b.not_before <= now) {
                 return st.batches.remove(i).map(Work::Batch);
             }
+        }
+        if st.can_take_resume() && st.resume.as_ref().is_some_and(|r| r.not_before <= now) {
+            return st.resume.take().map(Work::Resume);
         }
         if let Some(i) = st.transitions.iter().position(|t| t.not_before <= now) {
             return st.transitions.remove(i).map(Work::Transition);
@@ -414,6 +558,7 @@ impl EngineCore {
     fn process_work(&self, work: Work) {
         match work {
             Work::Batch(b) => self.expand_batch(b),
+            Work::Resume(r) => self.run_resume(r),
             Work::Job(j) => self.run_queued_job(j),
             Work::Transition(t) => self.run_transition(t),
         }
@@ -674,6 +819,18 @@ impl EngineCore {
         self.materialization_executor
             .cas_faults
             .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// テスト専用: 再開走査のページ件数を差し替える。
+    #[cfg(test)]
+    pub(crate) fn set_resume_page_limit_for_test(&self, n: usize) {
+        self.materialization_executor.lock().resume_page_limit = Some(n);
+    }
+
+    /// テスト専用: 再開走査が残っているか。
+    #[cfg(test)]
+    pub(crate) fn materialization_resume_pending_for_test(&self) -> bool {
+        self.materialization_executor.lock().resume.is_some()
     }
 
     /// テスト専用: 次の `n` 回の走査・失敗への移行を保存の失敗にする。
