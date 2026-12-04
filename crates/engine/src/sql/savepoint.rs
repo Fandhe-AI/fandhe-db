@@ -49,6 +49,8 @@ pub(crate) struct WriteMarks {
     pub(crate) ddl_schema_relations_dropped: bool,
     /// commit 後に採番器から捨てる SEQUENCE の列の長さ（追記専用の列なので長さが水位になる）。
     pub(crate) ddl_evict_len: usize,
+    /// COMMIT 後に実体化ジョブへ積む matview の保留列の長さ（同上。Issue #3945）。
+    pub(crate) ddl_matview_enqueue_len: usize,
     /// `RESTART` した SEQUENCE の列の長さ（同上。Issue #3554）。
     pub(crate) ddl_restart_len: usize,
     /// 作成時点の変更ログの水位（表イベントの個数・書いたキーの通番・上限超過済みか。Issue #3624・#3709）。

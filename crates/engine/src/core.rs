@@ -123,6 +123,9 @@ mod matview_refresh_boundary_tests;
 // autocommit の CREATE ... WITH DATA の同期範囲と非同期範囲の分離を 3 テナントで検証する（TABLE-42・Issue #3944）。
 #[cfg(test)]
 mod matview_create_boundary_tests;
+// Tx 内の CREATE ... WITH DATA も autocommit と同じ境界で、ジョブは COMMIT の成功後に起きることを検証する（TABLE-42・Issue #3945）。
+#[cfg(test)]
+mod txn_matview_create_boundary_tests;
 // 実体化ジョブの実行器を 3 テナントで検証する（TABLE-42・Issue #3941）。
 #[cfg(test)]
 mod matview_executor_tests;

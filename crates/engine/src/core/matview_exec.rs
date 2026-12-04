@@ -8,11 +8,11 @@
 //! 他文脈の印だけを 1 つの write txn で行い（Issue #3943・#3944。設計記録
 //! `docs/design/matview-materialization-boundary.md` の 3.1・3.5）、他文脈の評価と書き込みは commit 後に
 //! 実行器（`matview_executor`）へ積む。失敗時は txn 破棄により定義・印・版・旧実体が commit 前の状態で残る。
-//! Tx 内の CREATE は #3945 まで全文脈を同じ txn で評価する。`REFRESH ... WITH NO DATA` は #3948 まで全文脈の旧実体を
+//! Tx 内の CREATE も同じ境界で（Issue #3945。3.7）、他文脈の印は Tx の COMMIT の成功後にだけ実行器へ積む。`REFRESH ... WITH NO DATA` は #3948 まで全文脈の旧実体を
 //! 同じ txn で消す。
 //!
 //! 原子性: 書き込みゲート（単一ライタ）を取った write txn を読み取り源（`ReadSource`）としても使い、
-//! (1) 本文の出力列の確定、(2) 実行者の文脈（Tx 内は全文脈）の本文評価、(3) 定義と実体・印の書き込み、を同一
+//! (1) 本文の出力列の確定、(2) 実行者の文脈の本文評価、(3) 定義と実体・印の書き込み、を同一
 //! スナップショット上で行う。評価で失敗（行数超過・変換失敗・文脈数超過）しても commit 前に txn を破棄するため、
 //! 定義も実体も印も残らない。
 //!
@@ -29,9 +29,8 @@ use crate::catalog::materialized::materialization_marks::{
 };
 use crate::catalog::materialized::{
     begin_streamed_create_in_txn, clear_entities_for_refresh_in_txn, finish_streamed_create_in_txn,
-    finish_streamed_refresh_in_txn, is_context_local_failure, load_refresh_def_in_txn,
-    replace_context_entity_in_txn, write_context_entity_in_txn, ContextKey, MaterializedViewDef,
-    MAX_MATVIEW_CONTEXTS,
+    finish_streamed_refresh_in_txn, load_refresh_def_in_txn, replace_context_entity_in_txn,
+    write_context_entity_in_txn, ContextKey, MaterializedViewDef, MAX_MATVIEW_CONTEXTS,
 };
 use crate::catalog::CatalogError;
 use crate::policy::PolicyContext;
@@ -76,9 +75,8 @@ impl MatviewTargets {
         Self::Autocommit(AutocommitToken(()))
     }
 
-    /// Tx 内（認可済み）か。Tx 内でだけ、文脈ごとの期限・切断の確認と、他文脈の期限切れ・切断の
-    /// 伝播と、最後のカタログ変更後の即時確認を行う。Tx 内は実行者が全文脈を包含している（認可済み）ため、
-    /// 他文脈の期限切れを実行者へ返しても他テナントの負荷は見えない。autocommit は main のまま。
+    /// Tx 内（認可済み）か。Tx 内でだけ、実行者の文脈の評価に掛かる期限・切断の確認と、最後のカタログ変更後の
+    /// 即時確認を行う（他文脈は評価しないため、その確認点は無い）。autocommit は main のまま。
     fn is_in_txn(&self) -> bool {
         matches!(self, Self::Authorized(_))
     }
@@ -99,8 +97,8 @@ fn create_internal_error() -> SqlSurfaceError {
     }
 }
 
-/// `create_materialized_view_body` の戻り値。`enqueue` は autocommit の包みが commit の成功後に実行器へ
-/// 積む版（他文脈へ印を立てたときだけ `Some`。Tx 側は #3945 まで常に `None`）。
+/// `create_materialized_view_body` の戻り値。`enqueue` は autocommit の包みが commit の成功後に（Tx は COMMIT の成功後に）実行器へ
+/// 積む版（他文脈へ印を立てたときだけ `Some`。Tx の入口は COMMIT の成功後にだけ積むよう保留する）。
 pub(super) struct CreateBody {
     pub(super) outcome: CreateMaterializedViewOutcome,
     pub(super) enqueue: Option<MatviewLineage>,
@@ -300,7 +298,7 @@ impl EngineCore {
     }
 
     /// `CREATE MATERIALIZED VIEW` の本体。渡された write txn（自動コミットでは専用、明示・暗黙 Tx では
-    /// Tx の共有 txn）へ列の確定・定義と、autocommit は実行者の文脈の実体と他文脈の印（Tx 内は #3945 まで全文脈の実体）を
+    /// Tx の共有 txn）へ列の確定・定義と、実行者の文脈の実体と他文脈の印（autocommit・Tx 共通）を
     /// 書く。戻り値の `enqueue` は、印を立てたときだけ `Some`（autocommit の包みが commit の成功後に実行器へ積む）。**commit はしない**（呼び出し元が 1 回だけ行う）。
     /// 失敗時は呼び出し元が txn を破棄する（自動コミット）か Tx を復帰不可にする（Tx）ため、部分書き込みが
     /// 確定する経路は無い。本文の束縛は確定済みカタログを引くため、呼び出し元は write txn の起点と確定済み
@@ -353,10 +351,16 @@ impl EngineCore {
             Err(CatalogError::TableAlreadyExists(_)) if stmt.if_not_exists() => return Ok(skipped),
             Err(e) => return Err(map_create_matview_error(e)),
         }
-        if stmt.with_data() && !in_txn {
-            // autocommit（Issue #3944。設計記録 3.1）: 同期で評価・書き込みするのは実行者の文脈だけ。他文脈は
-            // 評価せず「待ち」の印だけを同じ txn に書き、commit 後に実行器へ積む。
-            let contexts = self.materialization_contexts_for(creator, stmt.name())?;
+        if stmt.with_data() {
+            // autocommit・Tx 共通（Issue #3944・#3945。設計記録 3.1・3.7）: 同期で評価・書き込みするのは実行者の
+            // 文脈だけ。他文脈は評価せず「待ち」の印だけを同じ txn に書き、commit 後に実行器へ積む
+            // （積むのは呼び出し元。Tx は COMMIT の成功後にだけ積む）。
+            let contexts = match targets {
+                MatviewTargets::Autocommit(_) => {
+                    self.materialization_contexts_for(creator, stmt.name())?
+                }
+                MatviewTargets::Authorized(contexts) => contexts.0,
+            };
             let lineage =
                 crate::catalog::materialized::lineage::read_lineage_in(write_txn, &def.name)
                     .map_err(|_| create_internal_error())?
@@ -379,7 +383,12 @@ impl EngineCore {
                     stamped = true;
                     continue;
                 }
-                // 実行者の文脈の失敗はそのまま実行者へ返す（txn 破棄で定義も印も残らない）。
+                // Tx 内の期限・切断の確認点は実行者の文脈の評価だけに掛かる（他文脈の評価は無く、
+                // 他文脈の期限切れが実行者へ伝わる経路も無い）。
+                if in_txn {
+                    crate::interrupt::check()?;
+                }
+                // 実行者の文脈の失敗はそのまま実行者へ返す（txn 破棄・Tx 失敗で定義も印も残らない）。
                 let rows = self.eval_matview_body_for(
                     write_txn,
                     ctx,
@@ -388,70 +397,16 @@ impl EngineCore {
                     &columns,
                     EvalLimits {
                         cap,
-                        interruptible: false,
+                        interruptible: in_txn,
                     },
                 )?;
                 own_rows = Some(rows.len() as u64);
-                write_context_entity_in_txn(write_txn, &def, ctx, &rows, &mut seen, cap, false)
+                write_context_entity_in_txn(write_txn, &def, ctx, &rows, &mut seen, cap, in_txn)
                     .map_err(map_create_matview_error)?;
                 drop(rows);
             }
             if stamped {
                 enqueue = Some(lineage);
-            }
-        } else if stmt.with_data() {
-            let contexts = match targets {
-                MatviewTargets::Autocommit(_) => {
-                    self.materialization_contexts_for(creator, stmt.name())?
-                }
-                MatviewTargets::Authorized(contexts) => contexts.0,
-            };
-            let creator_key = ContextKey::from_context(creator);
-            let mut seen: Vec<ContextKey> = Vec::new();
-            for ctx in contexts {
-                // 期限・切断の確認点（文脈ごと。Tx では持続時間の期限もここで効く。autocommit は main のまま）。
-                if in_txn {
-                    crate::interrupt::check()?;
-                }
-                let is_creator = ContextKey::from_context(&ctx) == creator_key;
-                let rows = match self.eval_matview_body_for(
-                    write_txn,
-                    &ctx,
-                    session,
-                    &plan,
-                    &columns,
-                    EvalLimits {
-                        cap,
-                        interruptible: in_txn,
-                    },
-                ) {
-                    Ok(rows) => rows,
-                    // Tx 内は期限切れ・切断を文脈によらず伝播する（握りつぶすと期限超過後に成功を返しうる。
-                    // 実行者が全文脈を包含しているため、他文脈の期限切れを返しても他テナントの負荷は見えない）。
-                    // autocommit は main のまま、作成者以外の文脈の失敗として隠す。
-                    Err(e @ SqlSurfaceError::QueryCanceled { .. }) if in_txn => return Err(e),
-                    // 作成者以外の文脈の評価失敗（行数超過・実行時エラー等）は他テナントのデータに
-                    // 依存するため作成者へ返さない（成否の差で不可視な一致件数を探れてしまう。
-                    // テナント境界・fail-closed）。その文脈の実体メタは保存せず、読み取りは
-                    // 「未実体化」と同じ 55000 で拒否される（空の正常結果へは変換しない）。
-                    Err(_) if !is_creator => continue,
-                    Err(e) => return Err(e),
-                };
-                if is_creator {
-                    own_rows = Some(rows.len() as u64);
-                }
-                // 他文脈の符号化・書き込み失敗（テナント ID 長等で結果の有無により成否が分かれうる）も
-                // 評価失敗と同様に作成者へ返さない。write_context_entity_in_txn は失敗時に行・メタを
-                // 残さないため、その文脈は未実体化（読み取りは 55000）になる。
-                // ストレージエラー等（部分書き込みが残りうる失敗）は隠さず txn ごと破棄して返す。
-                match write_context_entity_in_txn(
-                    write_txn, &def, &ctx, &rows, &mut seen, cap, in_txn,
-                ) {
-                    Ok(()) => {}
-                    Err(ref e) if !is_creator && is_context_local_failure(e) => continue,
-                    Err(e) => return Err(map_create_matview_error(e)),
-                }
-                drop(rows);
             }
         }
         finish_streamed_create_in_txn(write_txn, &def.name).map_err(map_create_matview_error)?;

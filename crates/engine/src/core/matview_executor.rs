@@ -356,6 +356,14 @@ enum Work {
     Transition(TransitionItem),
 }
 
+/// Tx の COMMIT 成功後の積み先（Issue #3945）。sql 層の `SessionTransaction` が保留した matview を、
+/// [`EngineCore::enqueue_materialization`] へ委ねる。
+impl crate::sql::transaction::PostCommitMaterialization for EngineCore {
+    fn enqueue_after_commit(&self, name: &str, lineage: MatviewLineage) {
+        self.enqueue_materialization(name, lineage);
+    }
+}
+
 impl EngineCore {
     /// 実行器が動く構成か。注入集合があり、読み取りレプリカでないとき真（レプリカでは実体が変更ログで届き、
     /// 書き込みも拒否される）。wire-server はこれが偽ならスレッドを起動しない。
@@ -369,7 +377,7 @@ impl EngineCore {
         self
     }
 
-    /// commit 済みの (matview 名・世代) の実体化を積む入口。呼び出し元（#3943 の REFRESH・#3944 の autocommit の CREATE は結線済み。#3945 は未結線）は印を立てた commit の
+    /// commit 済みの (matview 名・世代) の実体化を積む入口。呼び出し元（#3943 の REFRESH・#3944 の autocommit の CREATE・#3945 の Tx 内の CREATE は結線済み）は印を立てた commit の
     /// 成功後にだけ呼ぶ。印の読み取りも展開もせず、積んで通知するだけ（O(1)・失敗を返さない）。
     /// 実行器が動かない構成では何もしない。
     pub(crate) fn enqueue_materialization(&self, name: &str, lineage: MatviewLineage) {

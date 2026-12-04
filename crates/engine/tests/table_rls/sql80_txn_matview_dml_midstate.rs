@@ -3,8 +3,8 @@
 //!
 //! 同じ種を置いた core を 2 つ作り、A は Tx の先頭で `CREATE MATERIALIZED VIEW` を積み、B は DDL を積まない。
 //! 同じ DML の列を流し、各段で基底表の読み取り（Tx 内の自分・別セッションの bob・carol・alice の Public のみ）を
-//! 突き合わせる。未確定の変更が別セッションに出ないこと、COMMIT 後は両者の基底表が一致し matview は CREATE 時点の
-//! 内容だけを持つこと、ROLLBACK 後は両者が種に戻り matview が残らないことを固定する。同じ Tx の matview の読み取りが
+//! 突き合わせる。未確定の変更が別セッションに出ないこと、COMMIT 後は両者の基底表が一致し、matview は実行者の文脈が
+//! CREATE 時点の内容を、他文脈が COMMIT 後のジョブ時点の内容を持つこと（Issue #3945）、ROLLBACK 後は両者が種に戻り matview が残らないことを固定する。同じ Tx の matview の読み取りが
 //! `42P01` になる差分は比較から外して別に固定する。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -19,6 +19,7 @@ use engine::sql::transaction::SessionTransaction;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::matview_jobs::drain_materialization_jobs;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -216,9 +217,11 @@ const READERS: fn() -> [PolicyContext; 4] = || {
     ]
 };
 
-/// COMMIT: 両 core の基底表が 4 読み手で一致し、A の matview は CREATE 時点の内容だけを持つ。
+/// COMMIT: 両 core の基底表が 4 読み手で一致し、A の matview は、実行者の文脈が CREATE 時点の内容を、他文脈
+/// （Public のみの alice）が COMMIT 後のジョブ時点の基底表の内容（最後の DML 後）を持つ（Issue #3945。設計記録 3.2・3.7）。
+// intentional: docs/design/matview-materialization-boundary.md
 #[test]
-fn commit_makes_both_base_tables_equal_and_the_matview_keeps_only_the_create_time_content() {
+fn commit_makes_both_base_tables_equal_and_the_executors_matview_keeps_the_create_time_content() {
     let (a, _ga, b, _gb) = run_pair("COMMIT");
     for ctx in READERS() {
         for sql in READS {
@@ -233,12 +236,17 @@ fn commit_makes_both_base_tables_equal_and_the_matview_keeps_only_the_create_tim
             "[Text(\"bp\")]".to_string(),
         ])
     );
+    // 他文脈は COMMIT 後のジョブが書くまで未実体化（固定文言の 55000）。
     assert_eq!(
         auto(&a, &public_only("alice"), "SELECT body FROM mv"),
-        Ok(vec![
-            "[Text(\"ap\")]".to_string(),
-            "[Text(\"bp\")]".to_string()
-        ])
+        Err("55000")
+    );
+    drain_materialization_jobs(&a);
+    // ジョブ時点の基底表（Tx の最後の DML を含む）を Public のみの文脈から評価した内容。
+    // 最後の DML は alice の `TRUNCATE docs`（実行者のテナントの行だけを消す）のため、ジョブ時点の内容は bob の public `bp` だけ（CREATE 時点の `ap`・`bp` ではない）。
+    assert_eq!(
+        auto(&a, &public_only("alice"), "SELECT body FROM mv"),
+        Ok(vec!["[Text(\"bp\")]".to_string()])
     );
     assert_eq!(auto(&a, &full("bob"), "SELECT body FROM mv"), Err("55000"));
     assert_eq!(

@@ -198,3 +198,112 @@ fn create_after_table_ddl_is_rejected_with_0a000() {
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     expect_error(&mut stream, "SELECT body FROM mv LIMIT 1;", "42P01", b'I');
 }
+/// 実体化対象を tenant-a の 2 文脈（Public+Private・Public のみ）にした core（実行者が他文脈を包含する構成。
+/// 単一テナントの導出だけでは他文脈が無く、他文脈の印が立たない。Issue #3945）。
+fn new_core_with_public_context() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
+    let path = temp_db::unique_db_path("sql80-txn-matview-wire-public");
+    let guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let full = engine::policy::PolicyContext::with_visibilities(
+        "tenant-a",
+        [
+            engine::storage::Visibility::Public,
+            engine::storage::Visibility::Private,
+        ],
+    )
+    .expect("valid tenant");
+    let public = engine::policy::PolicyContext::new("tenant-a").expect("valid tenant");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(vec![full, public]);
+    (Arc::new(core), guard)
+}
+
+/// Public のみの tenant-a の文脈から `mv` を読めるか（`Ok` なら読めた。`Err` は wire_code）。
+fn read_mv_as_public(core: &EngineCore) -> Result<(), &'static str> {
+    let public = engine::policy::PolicyContext::new("tenant-a").expect("valid tenant");
+    let mut session = engine::sql::mode::SessionState::default();
+    core.execute_sql_in_session(&public, &mut session, "SELECT body FROM mv")
+        .map(|_| ())
+        .map_err(|e| e.wire_code())
+}
+
+/// 積まれた実体化ジョブを `Idle` まで流しきる（常駐スレッドの無い構成のため、テストが同期サイクルを回す）。
+fn drain_jobs(core: &EngineCore) {
+    for _ in 0..10_000 {
+        match core.run_materialization_cycle(std::time::Duration::ZERO) {
+            engine::core::MaterializationCycle::Idle => return,
+            engine::core::MaterializationCycle::Worked => {}
+            engine::core::MaterializationCycle::Deferred => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+        }
+    }
+    panic!("materialization jobs did not drain");
+}
+
+/// 明示 Tx: COMMIT で確定し、他文脈の実体は COMMIT 後のジョブが書く（実行者の応答は `SELECT 1`）。ROLLBACK では
+/// 何も残らずジョブも起きない（Issue #3945）。
+#[test]
+fn explicit_transaction_wakes_the_job_only_after_commit() {
+    let (core, _guard) = new_core_with_public_context();
+    let mut stream = connect(Arc::clone(&core));
+    seed(&mut stream);
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE MATERIALIZED VIEW mv AS SELECT body FROM t;",
+        "SELECT 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    drain_jobs(&core);
+    expect_error(&mut stream, "SELECT body FROM mv LIMIT 1;", "42P01", b'I');
+    assert_eq!(read_mv_as_public(&core), Err("42P01"));
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE MATERIALIZED VIEW mv AS SELECT body FROM t;",
+        "SELECT 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "mv"), 1);
+    assert_eq!(read_mv_as_public(&core), Err("55000"));
+    drain_jobs(&core);
+    assert_eq!(read_mv_as_public(&core), Ok(()));
+}
+
+/// 暗黙 Tx: 成功したメッセージの COMMIT の後にだけ他文脈のジョブが起き、後続の文の失敗でメッセージ全体が
+/// ロールバックされたときは何も残らず、ジョブも起きない（Issue #3945）。
+#[test]
+fn implicit_transaction_wakes_the_job_only_after_commit() {
+    let (core, _guard) = new_core_with_public_context();
+    let mut stream = connect(Arc::clone(&core));
+    seed(&mut stream);
+    send_simple_query(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (3, 'c') USING OPERATION_ID 'mv-imp-job-1'; \
+         CREATE MATERIALIZED VIEW mv AS SELECT body FROM t; \
+         SELECT body FROM no_such_table LIMIT 1",
+    );
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 2");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    drain_jobs(&core);
+    expect_error(&mut stream, "SELECT body FROM mv LIMIT 1;", "42P01", b'I');
+    assert_eq!(read_mv_as_public(&core), Err("42P01"));
+
+    send_simple_query(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (4, 'd') USING OPERATION_ID 'mv-imp-job-2'; \
+         CREATE MATERIALIZED VIEW mv AS SELECT body FROM t",
+    );
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 2");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(read_mv_as_public(&core), Err("55000"));
+    drain_jobs(&core);
+    assert_eq!(read_mv_as_public(&core), Ok(()));
+}
