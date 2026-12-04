@@ -173,7 +173,14 @@ fn read_ids(stream: &mut std::net::TcpStream, sql: &str) -> (Vec<String>, String
 /// 接続でも自分の文脈の実体を読める（他テナントの行は混ざらない）。
 #[test]
 fn wire_with_data_tag_counts_only_the_creators_context_and_other_tenants_read_their_own() {
-    let (addr, _guard) = spawn("wire-mv-with-data");
+    let (addr, _guard, core) = spawn_with_core(
+        "wire-mv-with-data",
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-b", "battery-staple"),
+            ("carol", "tenant-c", "staple-battery"),
+        ],
+    );
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
     insert(&mut alice, 1, "ja");
@@ -193,7 +200,14 @@ fn wire_with_data_tag_counts_only_the_creators_context_and_other_tenants_read_th
         (alice_ids, tag.as_str()),
         (vec!["1".into(), "2".into()], "SELECT 2")
     );
-    // bob は作成していないが、認証構成から導出された文脈の実体を読める。
+    // bob は作成していないが、認証構成から導出された文脈の実体を、commit 後のジョブの完了後に読める
+    // （Issue #3944。autocommit の同期範囲は実行者の文脈だけ。流す前は初回待ちの固定文言の 55000）。
+    // intentional: docs/design/matview-materialization-boundary.md
+    // 3.6 の表（初回待ちは固定文言の 55000）
+    send_simple_query(&mut bob, "SELECT id FROM mv LIMIT 100");
+    expect_error_response_with_sqlstate(&mut bob, "55000");
+    read_ready_for_query(&mut bob);
+    drain_materialization_jobs(&core);
     let (bob_ids, tag) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
     assert_eq!((bob_ids, tag.as_str()), (vec!["3".into()], "SELECT 1"));
     // carol は行を持たないが実体化対象で、空の結果が読める（`55000` ではない）。
@@ -558,6 +572,8 @@ fn wire_refresh_tag_and_other_tenants_read_refreshed_rows() {
     );
     assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
+    // 他文脈の旧実体は commit 後のジョブが書く（Issue #3944）。流しきってから REFRESH の旧実体として読む。
+    drain_materialization_jobs(&core);
 
     insert(&mut bob, 4, "en");
     // REFRESH 前の bob は旧実体（1 行）。
@@ -648,6 +664,8 @@ fn wire_refresh_concurrently_prereqs_and_tag() {
     );
     let _ = read_command_complete(&mut alice);
     read_ready_for_query(&mut alice);
+    // 他文脈の旧実体は commit 後のジョブが書く（Issue #3944）。流しきってから REFRESH の旧実体として読む。
+    drain_materialization_jobs(&core);
     insert(&mut bob, 4, "en");
 
     send_simple_query(&mut alice, "REFRESH MATERIALIZED VIEW CONCURRENTLY mv");
@@ -675,7 +693,14 @@ fn wire_refresh_concurrently_prereqs_and_tag() {
 /// が確定オラクル。
 #[test]
 fn wire_index_and_drop_tags_permission_gate_and_other_tenants_see_the_drop() {
-    let (addr, _guard) = spawn("wire-mv-index-drop");
+    let (addr, _guard, core) = spawn_with_core(
+        "wire-mv-index-drop",
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-b", "battery-staple"),
+            ("carol", "tenant-c", "staple-battery"),
+        ],
+    );
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
     insert(&mut alice, 1, "ja");
@@ -687,6 +712,8 @@ fn wire_index_and_drop_tags_permission_gate_and_other_tenants_see_the_drop() {
     );
     assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
+    // 他文脈の実体は commit 後のジョブが書く（Issue #3944）。
+    drain_materialization_jobs(&core);
 
     // 索引の作成タグ。DDL 権限の無い bob は存在の有無によらず 42501。
     send_simple_query(&mut alice, "CREATE UNIQUE INDEX ux_id ON mv (id)");

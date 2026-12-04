@@ -139,6 +139,8 @@ fn matview_findings(core: &EngineCore) -> (bool, usize) {
 /// 戻り値は旧世代。
 fn retire_old_generation(core: &EngineCore) -> u64 {
     run_ok(core, "alice", MV);
+    // 他文脈の実体は commit 後のジョブが書く（Issue #3944）ので、流しきってから旧世代の印を立てる。
+    core.drain_materialization_jobs_for_test(10_000);
     let old = lineage_of(&core.storage, "mv");
     let tz = SessionTimeZone::parse_setting("Asia/Tokyo").expect("tz");
     for t in ["bob", "carol"] {
@@ -154,6 +156,7 @@ fn retire_old_generation(core: &EngineCore) -> u64 {
         "UPDATE docs SET body = 'alice-new' WHERE id = 1",
     );
     run_ok(core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
     assert_ne!(lineage_of(&core.storage, "mv").generation, old.generation);
     old.generation
 }

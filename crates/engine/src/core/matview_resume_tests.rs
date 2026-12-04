@@ -184,6 +184,8 @@ fn invalid_marks_are_removed_whether_pending_or_failed() {
                 &format!("CREATE MATERIALIZED VIEW {n} AS SELECT body FROM docs"),
             );
         }
+        // CREATE が積んだ他文脈のジョブと印は流しきって消す（Issue #3944）。以降の印は各テストが手で立てる。
+        core.drain_materialization_jobs_for_test(10_000);
         // 世代違い: 印を立ててから定義の世代を進める。
         let lg = lineage_of(&core.storage, "mvg");
         stamp(&core, "mvg", "bob");
@@ -477,6 +479,8 @@ fn version_mismatched_and_undecodable_marks_are_left_alone() {
                 &format!("CREATE MATERIALIZED VIEW {n} AS SELECT body FROM docs"),
             );
         }
+        // CREATE が積んだ他文脈のジョブと印は流しきって消す（Issue #3944）。以降の印は各テストが手で立てる。
+        core.drain_materialization_jobs_for_test(10_000);
         seed(&core.storage, "bob", 20, "b2");
         let bump = |n: &str, by: u64| {
             let l = lineage_of(&core.storage, n);

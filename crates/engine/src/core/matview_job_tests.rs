@@ -225,6 +225,8 @@ pub(super) fn select(core: &EngineCore, tenant: &str) -> String {
 pub(super) fn prepared(label: &str) -> (EngineCore, CleanupGuard, MatviewLineage) {
     let (core, g) = new_core(label);
     run_ok(&core, "alice", MV);
+    // bob・carol の実体は commit 後のジョブが書く（Issue #3944）。流しきって「実体化済み」にする。
+    core.drain_materialization_jobs_for_test(10_000);
     seed(&core.storage, "alice", 10, "a2");
     let lineage = lineage_of(&core.storage, "mv");
     (core, g, lineage)
@@ -713,6 +715,7 @@ fn public_only_reader_is_failed_by_its_own_context_job() {
     let core = EngineCore::from_storage(seeded_storage(&path), Box::new(CpuScalarProvider))
         .with_materialization_contexts(vec![ctx("alice"), public_only.clone()]);
     run_ok(&core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
     let lineage = lineage_of(&core.storage, "mv");
     let txn_key = ContextKey::from_context(&public_only);
     {

@@ -106,8 +106,10 @@ impl EngineCore {
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
-                let outcome =
-                    self.create_materialized_view_body(write_txn, ctx, session, stmt, targets)?;
+                // Tx 側は #3945 まで全文脈を同期で評価するため `enqueue` は常に `None`（commit 後の起動は #3945）。
+                let outcome = self
+                    .create_materialized_view_body(write_txn, ctx, session, stmt, targets)?
+                    .outcome;
                 txn.mark_ddl_done(false, Vec::new());
                 Ok(SqlOutcome::CreateMaterializedView(outcome))
             }

@@ -791,6 +791,8 @@ fn schema_matview_entities_are_written_only_for_the_creator_tenant() {
             &mut s,
             "CREATE MATERIALIZED VIEW pmv AS SELECT id FROM t",
         );
+        // public の matview の他文脈の実体は、commit 後のジョブが書く（Issue #3944）。流しきってから数える。
+        crate::matview_jobs::drain_materialization_jobs(&core);
         ok_as(&core, "alice", &mut s, "REFRESH MATERIALIZED VIEW s.mv");
     }
     let db = redb::Database::open(&path).expect("reopen");

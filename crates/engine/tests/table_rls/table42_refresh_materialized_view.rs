@@ -137,9 +137,13 @@ fn ddl(
     core.execute_sql_in_session(&ctx(tenant), session, sql)
 }
 
+/// CREATE を実行し、commit 後に積まれた他文脈の実体化ジョブを流しきってから返す（Issue #3944。autocommit の
+/// 同期範囲は実行者の文脈だけで、他文脈の実体は後続のジョブが書く）。このファイルは REFRESH の旧実体を前提にする。
 fn create_ok(core: &EngineCore, sql: &str) -> SqlOutcome {
     let mut session = allowed_session();
-    ddl(core, "alice", &mut session, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    let outcome = ddl(core, "alice", &mut session, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    drain_materialization_jobs(core);
+    outcome
 }
 
 fn query_with(

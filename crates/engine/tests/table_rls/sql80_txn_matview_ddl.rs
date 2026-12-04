@@ -27,6 +27,7 @@ use engine::sql::transaction::{SessionTransaction, TransactionStatus};
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::matview_jobs::drain_materialization_jobs;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -135,8 +136,14 @@ fn auto(core: &EngineCore, tenant: &str, sql: &str) -> Result<SqlOutcome, SqlSur
     core.execute_sql_in_session(&ctx(tenant), &mut session, sql)
 }
 
+/// 成功を要求して実行する。`CREATE MATERIALIZED VIEW` の後は、commit 後に積まれた他文脈の実体化ジョブを
+/// 流しきってから返す（Issue #3944。autocommit の同期範囲は実行者の文脈だけで、他文脈の実体は後続のジョブが書く。
+/// 比較対象の Tx 側は #3945 まで全文脈を同期で評価するため、比較は流しきった後の状態で行う）。
 fn auto_ok(core: &EngineCore, tenant: &str, sql: &str) {
     auto(core, tenant, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    if sql.starts_with("CREATE MATERIALIZED VIEW") {
+        drain_materialization_jobs(core);
+    }
 }
 
 fn auto_code(core: &EngineCore, tenant: &str, sql: &str) -> &'static str {
@@ -550,13 +557,13 @@ fn autocommit_with_probe(
     (result, engine::interrupt::checks_seen())
 }
 
-/// autocommit は、作成者以外の文脈の評価中に期限が切れても、main と同じくその文脈の失敗として隠し、
-/// 成功する（`origin/main` の `matview_exec.rs` は評価失敗を作成者以外なら握りつぶし、期限の確認を持たない）。
-/// 他テナントの負荷が autocommit の実行者の応答に表れないことの固定（#3632 まで main のまま）。
-/// 作成者（alice）だけの実行で確認回数 m を数え、別テナントを含む構成で m 回の後の確認（作成者の評価の
-/// 後、他文脈の評価中）で期限切れにする。期限切れの印は以後も残るため、他文脈はすべて評価に失敗する。
+/// autocommit の CREATE は、作成者以外の文脈の本文を実行者の文の中で評価しない（Issue #3944。設計記録 3.1）。
+/// 他テナントの負荷が実行者の応答・確認回数に表れないことの固定。作成者（alice）だけの実行の確認回数と、
+/// 別テナントを含む構成の確認回数は等しい（以前は他文脈の評価ぶんだけ多かった。主張を強めている）。
+/// 実行者の文の確認回数の途中で期限切れにしても、他文脈には評価が無いので発火せず成功し、他文脈はジョブの完了まで
+/// 初回待ちの `55000`、ジョブは `interrupt::suppressed` なので実行者のプローブの影響を受けず完了後は自分の行を読む。
 #[test]
-fn autocommit_create_hides_expiry_in_other_contexts_like_main() {
+fn autocommit_create_does_not_evaluate_other_contexts_in_the_executors_statement() {
     let (single, _g1) = new_core_with("s80-mv-auto-exp-single", vec![ctx("alice")]);
     let (result, own_checks) = autocommit_with_probe(&single, MV_BODY, u32::MAX);
     result.unwrap_or_else(|e| panic!("{e:?}"));
@@ -565,17 +572,23 @@ fn autocommit_create_hides_expiry_in_other_contexts_like_main() {
     let (cross, _g2) = new_cross_tenant_core("s80-mv-auto-exp-cal");
     let (result, all_checks) = autocommit_with_probe(&cross, MV_BODY, u32::MAX);
     result.unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        all_checks > own_checks,
-        "other contexts pass no check point"
+    assert_eq!(
+        all_checks, own_checks,
+        "other contexts pass check points in the executor's statement"
     );
 
     let (cross, _g3) = new_cross_tenant_core("s80-mv-auto-exp-cancel");
     let (result, _) = autocommit_with_probe(&cross, MV_BODY, own_checks);
-    result.unwrap_or_else(|e| panic!("expiry in another context must be hidden: {e:?}"));
+    result.unwrap_or_else(|e| panic!("no other context is evaluated in the statement: {e:?}"));
     assert_eq!(texts(&cross, "alice", READ_MV).len(), 1);
+    // intentional: docs/design/matview-materialization-boundary.md
+    // 3.6 の表（初回待ちは固定文言の 55000）
     for tenant in ["bob", "carol"] {
         assert_eq!(auto_code(&cross, tenant, READ_MV), "55000", "{tenant}");
+    }
+    drain_materialization_jobs(&cross);
+    for tenant in ["bob", "carol"] {
+        assert_eq!(texts(&cross, tenant, READ_MV).len(), 1, "{tenant}");
     }
 }
 
@@ -1270,7 +1283,7 @@ fn autocommit_check_count_per_row_is_unchanged_by_the_conversion_loop_check() {
 /// 変換区間を含めた Tx 内の CREATE の、1 行あたりの確認数の下限（変換区間の確認を足す前の実測は 4）。
 const CHECKS_PER_ROW: u32 = 5;
 /// autocommit の CREATE の、1100 行の差に対する確認回数の差（main の実測値。2 文脈ぶんで 1 行あたり 2）。
-const AUTOCOMMIT_CREATE_DIFF: u32 = 2200;
+const AUTOCOMMIT_CREATE_DIFF: u32 = 1100;
 /// autocommit の REFRESH ... WITH DATA の同様の差。実行者の文脈だけを同期で評価し、他文脈は commit 後のジョブが
 /// 評価する（TABLE-42・#3943）ので、1 行あたり 1（他文脈の評価が実行者の文に乗らない）。
 const AUTOCOMMIT_REFRESH_DIFF: u32 = 1100;

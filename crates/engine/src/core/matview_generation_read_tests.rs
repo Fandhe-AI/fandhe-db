@@ -103,6 +103,7 @@ fn rows_tables(core: &EngineCore) -> Vec<String> {
 fn each_tenant_reads_only_its_own_entity_of_the_current_generation() {
     let (core, _g) = new_core("gen-read-own");
     run_ok(&core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
     let [a, b, c] = read_all(&core);
     assert!(
         a.contains("a1") && !a.contains("b1") && !a.contains("c1"),
@@ -128,8 +129,10 @@ fn each_tenant_reads_only_its_own_entity_of_the_current_generation() {
 fn other_tenants_entities_do_not_change_what_alice_observes() {
     let (core_all, _ga) = new_core("gen-obs-all");
     run_ok(&core_all, "alice", MV);
+    core_all.drain_materialization_jobs_for_test(10_000);
     let (core_alone, _gb) = new_core("gen-obs-alone");
     run_ok(&core_alone, "alice", MV);
+    core_alone.drain_materialization_jobs_for_test(10_000);
     // bob の実体を消し、carol の基表の行を増やす（実体は古いまま）。alice の観測は変わらない。
     remove_context_meta_raw(&core_alone.storage, "mv", &ctx("bob"));
     seed(&core_alone.storage, "carol", 30, "c2");
@@ -148,6 +151,7 @@ fn other_tenants_entities_do_not_change_what_alice_observes() {
 fn a_leftover_entity_of_an_older_generation_is_not_read_by_any_tenant() {
     let (core, _g) = new_core("gen-leftover");
     run_ok(&core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
     let old_generation = lineage_of(&core.storage, "mv").generation;
     run_ok(&core, "alice", "DROP MATERIALIZED VIEW mv");
     run_ok(
@@ -202,6 +206,7 @@ fn a_leftover_entity_of_an_older_generation_is_not_read_by_any_tenant() {
 fn an_unpopulated_definition_hides_a_current_generation_entity_from_every_tenant() {
     let (core, _g) = new_core("gen-unpopulated");
     run_ok(&core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
     run_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv WITH NO DATA");
     let clean = read_all(&core);
     assert!(
@@ -230,6 +235,7 @@ fn a_pre_generation_database_is_read_only_readable_and_hides_other_tenants_holdi
     let observe = |label: &str, holders: &[&str]| -> [String; 3] {
         let (core, _g) = new_core(label);
         run_ok(&core, "alice", MV);
+        core.drain_materialization_jobs_for_test(10_000);
         let contexts: Vec<PolicyContext> = holders.iter().map(|t| ctx(t)).collect();
         let rows = [vec![Value::Text("legacy".to_string())]];
         let entries: Vec<(&PolicyContext, &[Vec<Value>])> =
@@ -250,6 +256,7 @@ fn a_pre_generation_database_is_read_only_readable_and_hides_other_tenants_holdi
 fn writing_entities_into_a_pre_generation_database_fails_closed_without_disclosure() {
     let (core, _g) = new_core("gen-legacy-write");
     run_ok(&core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
     let rows = [vec![Value::Text("legacy".to_string())]];
     revert_to_legacy_layout(&core.storage, "mv", &[(&ctx("alice"), &rows[..])]);
     for who in TENANTS {
