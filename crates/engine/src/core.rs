@@ -20530,7 +20530,7 @@ impl EngineCore {
                 // SCHEMA の DDL・`removed` の DROP（matview の道連れ等）の後は `0A000`（Tx は失敗状態。名前・存在を含めない）。
                 // `dropped` の DROP の後は Issue #3773（`COPY FROM`）・#3774（`COPY TO`）で受理する。
                 // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が版の照合を済ませてからここへ来る（Issue #3723）。
-                // 拡張クエリの `dropped` は入口の `arm_copy_target`（`check_extended_copy_after_drop`）が先に拒否する（arm から begin の間に DDL は入らない）。
+                // 拡張クエリの `dropped` も同じ範囲で受理する（Issue #4046。入口の `arm_copy_target` が重ね見で宛先を照合する。arm から begin の間に DDL は入らない）。
                 if let Err(e) = txn_ddl::check_post_ddl_copy(txn) {
                     txn.fail();
                     return Err(e);

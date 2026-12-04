@@ -3,7 +3,7 @@
 //!
 //! 同じ DDL を autocommit で先に確定させた世界（DDL を積まない Tx）をオラクルとし、各文の件数・SQLSTATE・Tx の状態・
 //! 終端後の確定済みの状態の一致を確かめる（`sql3737_common::run_script_ddl` が `COPY` を流せる）。あわせて絶対値も固定する。
-//! `COPY ... TO`（Issue #3774 で受理）・拡張クエリの `COPY`（親 #3694）・`removed`・SCHEMA の DDL の後は拒否のままで、本ファイルの
+//! `COPY ... TO`（Issue #3774 で受理）・拡張クエリの `COPY`（Issue #4046 で受理）・`removed`・SCHEMA の DDL の後は拒否のままで、本ファイルの
 //! 末尾で拒否を固定する。設計記録: `docs/design/explicit-transaction.md`「#3773 の実装記録」。
 
 use crate::sql3737_common::{copy_in, probe_auto, run_script_ddl, with_world, Ddl, Run, PROBE_SET};

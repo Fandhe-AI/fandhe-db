@@ -4328,3 +4328,17 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **残る拒否**: `removed`（#3693）・`schema_changed`（#3700）・guarded（#3713）は固定文言の `0A000`。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の `USING PLAN` は構文の段で `0A000`（意図的。`explain-search-engine-exposure.md`）。`INSERT ... SELECT` の内側の `USING PLAN` は意図的な拒否（#3695）。
 - **未実施・対象外**: 中断・世代キャッシュの網羅は #4048、束縛ロールの行列は #4049、wire の網羅は #4051、PG17 の実機照合は #3533、ビュー・matview は #3769。
 - **観測した差**: write txn 上の索引等値の選択（`scalar_plan: index_equality`）は基準の世界の計画と表示が異なりうるため、WHERE 付きの全行一致は固定していない（#3743 と同じ正規化の扱い）。
+
+## #4046 の実装記録（DDL 済みの Tx で `dropped` の後の拡張クエリの `COPY`。SQL-80・WIRE-17・WIRE-20・WIRE-21 のポインタ。親 #3694）
+
+- **変更の要点**: 入口 `EngineCore::arm_copy_target`（`core/temp_route.rs`）から `check_extended_copy_after_drop` の呼び出しを外し、関数（`core/txn_ddl.rs`）を削除した。`dropped`（表・索引・ビューの DROP）の Tx の拡張クエリの `COPY FROM`・`COPY TO` は、簡易クエリ（#3773・#3774）と同じ範囲で受理する。残る拒否の判定 `check_post_ddl_copy`（guarded・`schema_reshaped`・`removed`・`schema_relations_dropped`・`schema_added_then_populated`）は変えていない。
+- **読み取り源の結線は不要だった**: 先に実測で、ゲートを外した状態の拡張クエリの宛先がオラクル（同じ DDL を autocommit で先に確定させた世界）と一致することを確かめた。Bind は `refresh_prepared_in_txn`・`bind_prepared_in_txn_unscrubbed` が重ね見（`enter_for_prepared`）を張って再解決・再検証し、Execute は Bind 時の宛先の記録（pin）を捨てて重ね見の下で再解決する。`search_path = public, s` で `public.t` を DROP した後の `COPY t` は、DDL の前に Parse した文も後に Parse した文も `s.t` へ解決し、消えた `public.t` へは落ちない。
+- **消した表・ビュー**: 消した関係を名指しする `COPY` は、オラクルと同じ `42P01` で `CopyPlan` を返さず（`CopyInResponse` を送らない）、Tx は `Failed`、行・台帳は残らない。
+- **トリガ・巻き戻し**: トリガは commit 時の `enter_for_copy_commit` の下で簡易クエリと同じく発火する（BEFORE・AFTER × ROW・STATEMENT・NEW の書き換え）。COMMIT・ROLLBACK・SAVEPOINT（DDL の前後）への `ROLLBACK TO` の後の行と台帳（`USING OPERATION_ID` の再送）は簡易クエリと一致する。失敗した `COPY` の後に部分適用は残らない。
+- **残る拒否**: `removed`（#3787・#3784）・SCHEMA の DDL（#3700）・guarded（#3713）と重なった Tx は、拡張クエリの `COPY` も固定文言の `0A000` のまま。版の食い違う portal（Bind の後の DDL・`ROLLBACK TO`）は #3822 の意図的な差のまま。
+- **テナント境界**: alice・bob・carol の 3 テナントで、他テナントの行・同名の SCHEMA が結果・件数・エラー文言に現れないことを固定した。エラー文言は固定文言または既存の `42P01`・`3F000` で、他テナントの存在を示さない。
+- **前の記録への追記（#4046 で受理）**: 「#3723 の実装記録」の残る拒否の `dropped`、「#3773」「#3774」の拡張クエリの `COPY` の拒否・残した拒否・対象外の記述は、本 Issue で受理に変わった。既存の段落は書き換えず、本節を正とする。
+- **付け替えた注記・テスト**: `sql3723_txn_extended_copy.rs`（`extended_copy_after_drop_matches_the_simple_query`）、`wire_proto/sql3773_txn_dropped_copy_from.rs`・`sql3774_txn_dropped_copy_to.rs`（拡張クエリを受理の固定へ）、`wire_sql/wire_sql3723_txn_extended_copy.rs`（`dropped` の行を除き `tracked: #3700, #3713`）。`tracked: #3694` を外した。
+- **新設テスト**: `sql_t40_up/sql4046_txn_dropped_extended_copy.rs`（3 種の DROP × 方向と形 × Parse の時点 × 終端の一致、`42P01`、`search_path`、トリガ、巻き戻し、失敗、残る拒否、3 テナント）、`wire_sql3723_txn_extended_copy.rs` 末尾（wire 越しの一致・`42P01`・`CopyFail`・3 テナント）。
+- **変えていないもの**: 依存・`unsafe`・公開 API・CI 構成。
+- **対象外**: `dropped` の COPY の中断（`57014`）・世代キャッシュ・束縛ロール・一時表の固定は #4047、EXPLAIN 系の残形は #4052・#4048〜#4051、`removed` は #3787・#3784、SCHEMA の DDL・権限の DDL は #3700・#3713。

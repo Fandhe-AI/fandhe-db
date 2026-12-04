@@ -583,7 +583,7 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）。最上位の `USING PLAN` を伴う `SELECT` は Issue #3743 で受理する
 /// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
-/// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの両方向で受理。Issue #3773・#3774。拡張クエリは `check_extended_copy_after_drop` が拒否）。
+/// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの両方向で受理。Issue #3773・#3774。拡張クエリも Issue #4046 で受理）。
 /// 後続の参照を結線していない形の DDL（`removed`。`RENAME`〔SEQUENCE の `RENAME TO` は #3782〕、
 /// matview を道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、消した名前の再作成。受け皿は #3533）を積んだ後は、
 /// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
@@ -857,7 +857,7 @@ pub(super) fn check_post_ddl_statement(
 /// guarded の後に開けると fail-open になる（P0）。
 /// `dropped`（表・索引・ビューの DROP）は、簡易クエリでは `COPY FROM`（Issue #3773）・`COPY TO`（Issue #3774）の
 /// 両方向を受理する（`COPY TO` は write txn を読み取り源にする読み取りで、トリガ・外部キーの波及に関わらない）。
-/// 拡張クエリの `dropped` は入口の `arm_copy_target` が [`check_extended_copy_after_drop`] で別に拒否する（受け皿は親 #3694）。
+/// 拡張クエリの `dropped` も同じ範囲で受理する（Issue #4046。入口の `arm_copy_target` が重ね見の下で宛先を再解決する）。
 /// 拡張クエリの Execute 経由は、入口の `EngineCore::arm_copy_target` が [`check_prepared_portal_after_ddl`]
 /// （版の照合・SCHEMA 配下の関係の作成・束縛ロール）を通した portal だけがここへ来る（Issue #3723）。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
@@ -881,24 +881,9 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
     Ok(())
 }
 
-/// `COPY` の拒否の固定文言（名前・存在・件数を含めない）。[`check_post_ddl_copy`] と
-/// [`check_extended_copy_after_drop`] が共有する。
+/// `COPY` の拒否の固定文言（名前・存在・件数を含めない）。[`check_post_ddl_copy`] が使う。
 const POST_DDL_COPY_UNSUPPORTED: &str =
     "this statement is not supported after DDL inside a transaction block yet";
-
-/// 拡張クエリの Execute 入口（`EngineCore::arm_copy_target`）専用: `dropped` の Tx の `COPY` を拒否する
-/// （Issue #3774。受け皿は親 #3694）。簡易クエリは [`check_post_ddl_copy`] が `dropped` を受理するため、
-/// 拡張クエリの `dropped` だけをここで閉じる。[`check_post_ddl_copy`] の後に呼ぶこと（guarded の文言を優先する）。
-pub(super) fn check_extended_copy_after_drop(
-    txn: &SessionTransaction<'_>,
-) -> Result<(), SqlSurfaceError> {
-    if txn.has_ddl() && txn.ddl_dropped() {
-        return Err(SqlSurfaceError::transaction_feature_not_supported(
-            POST_DDL_COPY_UNSUPPORTED,
-        ));
-    }
-    Ok(())
-}
 
 /// DDL を積んだ Tx で、読み取り文 `stmt` を write txn 上で束縛・評価してよい形か（Issue #3548）。最上位の読み取りと、
 /// `INSERT ... SELECT` の内側 SELECT が同じ判定を共有する（判定を 2 か所に持たない）。許可するのは `USING PLAN`
