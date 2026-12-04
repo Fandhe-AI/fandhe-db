@@ -50,6 +50,15 @@ impl EngineCore {
         let mut lines = Vec::new();
         match inner {
             ParsedSql::Statement(Statement::Explain(target)) => {
+                // Issue #4044: 入口（`txn_ddl::post_ddl_explain_verbose_target_allowed`）と同じ述語で受理しない形だけ
+                // 多重防御で固定文言の `0A000`（writer 経路で確定済みカタログの古い列を出さない fail-closed）。
+                if writer.is_some()
+                    && !super::txn_ddl::post_ddl_explain_verbose_target_allowed(target)
+                {
+                    return Err(SqlSurfaceError::transaction_feature_not_supported(
+                        "this statement form is not supported after DDL inside a transaction block yet",
+                    ));
+                }
                 let probe = ParsedSql::Statement(executable_statement(target));
                 // 未解決の部分クエリ（`IN (SELECT ...)`／`EXISTS`）を含む WHERE は Describe の束縛が受理しない
                 // （`42601`）。計画段は部分クエリを解決して作れているため、この場合だけ `output:` を省く
