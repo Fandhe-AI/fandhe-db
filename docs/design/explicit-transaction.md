@@ -3958,7 +3958,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **V4（世代キャッシュ）**: `output:` の導出は Describe の writer ゲートを通り、write txn の内容を世代を鍵にするキャッシュへ載せない。
 - **残る拒否**: ビュー経由 #3769、具体化経路・再帰 CTE・CTE を入力にする JOIN は #4044 で受理、`removed`・`schema_changed`・guarded は #3693・#3700・#3713、結合形 DML は親 #3694 の残形、`USING PLAN` 検索の VERBOSE は #4045 で受理（「#4045 の実装記録」）。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` は DDL の有無によらず構文の段で `0A000`。
 - **テスト**: `sql_t40_up/sql3775_txn_explain_verbose.rs`（DDL × 形の行列で基準の世界と一致、write txn 読み取り、固定文言の拒否、`ROLLBACK TO`、別セッション・他テナントへの不可視）。
-- **未検証**: 拡張クエリの Describe・wire の psql 形・中断（`57014`）の掃引・PG17 照合は本 PR では追加していない。
+- **未検証**: 拡張クエリの Describe・wire の psql 形・中断（`57014`）の掃引（#4048 で固定。「#4048 の実装記録」）・PG17 照合は本 PR では追加していない。
 
 ## #3776 の実装記録（DDL 済みの Tx での具体化経路・再帰 CTE・CTE を入力にする JOIN の読み取りと `EXPLAIN [ANALYZE]`。SQL-80・SQL-75・SQL-76・SQL-62・SQL-35 のポインタ。親 #3694）
 
@@ -4199,7 +4199,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **拡張クエリ**: Describe は `QUERY PLAN` の単一列で変更なし。Execute は許可リストに従って DDL の後の Parse・Bind が受理され、DDL の前に Bind した portal は既存の版ゲートの固定文言（#3822）のまま。
 - **付け替えた注記・テスト**: `sql3736_txn_merge` の `explain`・`explain-analyze` の拒否行を新設ファイルの受理へ移し `tracked: #3694` の項を外した。`sql3777_txn_explain_joined_dml` の `merge` 行と `tracked: #3778` を外した。
 - **テスト**: `sql_t40_up/sql3778_txn_explain_merge.rs`（DDL 4 形 × MERGE 7 形 × 素・ANALYZE・JSON の両世界一致、木の行・`actual_rows` の絶対値、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態・COMMIT・ROLLBACK、SAVEPOINT への `ROLLBACK TO` と積み直し、残る拒否の固定文言、3 テナントの不変と未コミットの不可視）。
-- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）、世代キャッシュの再利用、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テスト、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。
+- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048 で固定（「#4048 の実装記録」）、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テスト、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。
 - **対象外**: 部分クエリの元・ビュー対象の MERGE は #3691、拡張クエリの Describe の読み取り元は #3697、PG17 照合は #3698、`EXPLAIN (VERBOSE) MERGE` は #3694、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
 
 ## #3748 の実装記録（CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理。SQL-80・TABLE-27 のポインタ。親 #3700）
@@ -4306,7 +4306,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **拡張クエリ**: Describe は不変。Execute は許可リストに従い、ゲートと同じ範囲で開く。
 - **付け替えた注記・テスト**: `sql3775`（結合形 2 行を拒否の表から除去）、`sql3777`・`sql3778`（`verbose` 行と `#3694` を除去）、`wire_proto/sql3777_txn_explain_joined_dml.rs`（VERBOSE を受理の固定へ）。
 - **新設テスト**: `sql_t40_up/sql4043_txn_explain_verbose_joined.rs`（基準の世界との一致・同じ Tx の列・計画が素の `EXPLAIN` と一致・DROP・V4・3 テナント・台帳・残る拒否）。
-- **未実施**: 拡張クエリと wire の行列（#4049・#4051）、中断・`57014`（#4048）、PG17 の実機照合。
+- **未実施**: 拡張クエリと wire の行列（#4049・#4051）、中断・`57014` は #4048 で固定済み、PG17 の実機照合。
 - **対象外**: 具体化経路・再帰 CTE・CTE 入力 JOIN の VERBOSE は #4044、`USING PLAN` 検索の VERBOSE は #4045、部分クエリの元の `MERGE` は #3691、ビュー・matview は #3769、`removed` は #3782、`schema_changed` は #3700、guarded は #3713。
 
 ## #4044 の実装記録（DDL 済みの Tx の具体化経路・再帰 CTE・CTE を入力にする JOIN の `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
@@ -4317,7 +4317,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **付け替えた固定**: `sql3776_txn_explain_cte.rs` の VERBOSE の拒否固定を基準の世界との一致へ、`wire_proto/sql3776_txn_explain_cte.rs` の VERBOSE を受理の固定へ変え、`tracked: #3694` を外した。
 - **新設テスト**: `sql_t40_up/sql4044_txn_explain_verbose_cte.rs`（基準の世界との一致・同じ Tx の列・計画が素の `EXPLAIN` と一致・DROP・V4・3 テナント・書き込みなし・残る拒否）。
 - **残る拒否**: ビュー・matview を含む形（#3769）、`removed`（#3693）、`schema_changed`（#3700）、guarded（#3713）は固定文言の `0A000`。`USING PLAN` 検索の VERBOSE は #4045。
-- **未実施・対象外**: 拡張クエリ・束縛ロールの行列は #4049、中断・世代キャッシュの網羅は #4048、wire の網羅は #4051、PG17 の実機照合は #3533。
+- **未実施・対象外**: 拡張クエリ・束縛ロールの行列は #4049、中断・世代キャッシュは #4048 で固定済み、wire の網羅は #4051、PG17 の実機照合は #3533。
 
 ## #4045 の実装記録（DDL 済みの Tx の `USING PLAN` 検索の `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
 
@@ -4328,7 +4328,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **V4**: 列は共有 write txn から導き、世代キャッシュを経由しない。ROLLBACK・`ROLLBACK TO` の後に未確定の列は出ない。
 - **新設テスト**: `sql_t40_up/sql4045_txn_explain_verbose_using_plan.rs`（基準の世界との一致・同じ Tx の列・素の `EXPLAIN` との一致と I/O 不変・計画失敗・V4・3 テナント・書き込みなし・残る拒否・他の writer 呼び出し元の回帰固定）。
 - **残る拒否**: `removed`（#3693）・`schema_changed`（#3700）・guarded（#3713）は固定文言の `0A000`。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の `USING PLAN` は構文の段で `0A000`（意図的。`explain-search-engine-exposure.md`）。`INSERT ... SELECT` の内側の `USING PLAN` は意図的な拒否（#3695）。
-- **未実施・対象外**: 中断・世代キャッシュの網羅は #4048、束縛ロールの行列は #4049、wire の網羅は #4051、PG17 の実機照合は #3533、ビュー・matview は #3769。
+- **未実施・対象外**: 中断・世代キャッシュは #4048 で固定済み、束縛ロールの行列は #4049、wire の網羅は #4051、PG17 の実機照合は #3533、ビュー・matview は #3769。
 - **観測した差**: write txn 上の索引等値の選択（`scalar_plan: index_equality`）は基準の世界の計画と表示が異なりうるため、WHERE 付きの全行一致は固定していない（#3743 と同じ正規化の扱い）。
 
 ## #4046 の実装記録（DDL 済みの Tx で `dropped` の後の拡張クエリの `COPY`。SQL-80・WIRE-17・WIRE-20・WIRE-21 のポインタ。親 #3694）
@@ -4356,3 +4356,18 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テナント境界**: alice・bob・carol で、同名の SCHEMA・表・一時表と同じ主キーの行が、alice の結果・件数・エラーに現れず、他セッションの中身も変わらないことを固定した。別セッションから alice の一時表は見えない。
 - **新設テスト**: `sql_t40_up/sql4047_{common,cancel,cache_reuse,roles,temp}.rs`、単独バイナリ `sql4047_txn_dropped_copy_from_deadline.rs`。
 - **対象外**: ACL（個別 GRANT）の束縛ロールの行列、一時表への `USING OPERATION_ID`・一時表と永続の混在の拒否の固定、Tx の中で作った一時表への `COPY` は親 #3694。PostgreSQL 17 の実機照合は #3533。
+
+## #4048 の実装記録（DDL 済みの Tx の `EXPLAIN` の残形の中断・世代キャッシュの固定。テストのみ。SQL-80・SQL-76 のポインタ。親 #3694）
+
+- **変えていないもの**: src・依存・`unsafe`・公開 API・CI 構成。既存の `sql3775`〜`sql3778` のテストも編集していない。
+- **対象の形**: #3775 の `EXPLAIN (VERBOSE)`（SELECT・UPDATE の列導出）、#3776 の具体化 CTE・再帰 CTE・CTE を入力にする JOIN、#3777 の `UPDATE ... FROM`・`DELETE ... USING`、#3778 の `MERGE`。ANALYZE の形は実際に行を書く。簡易クエリ（`execute_sql_in_txn`）だけを扱う。
+- **中断の掃引**（`sql4048_cancel.rs`）: 確認点の全位置・`InterruptScope` の全 poll・既に過ぎた期限で中断し、`57014`・Tx が `Failed`・probe（行・件数・列の有無）が部分適用なし・`ROLLBACK TO` の後の同じ文の再送が中断なしの結果と一致する・境界（総数ぶんで完了）を、DDL を積む世界と基準の世界、他テナントあり・なしの 4 通りで固定した。DDL を積む世界と基準の世界は較正・応答とも完全一致した（#4047 の COPY と異なり重ね見による確認点の差は無い）。
+  - 較正 `(確認点, poll)`（他テナントなし／あり。「あり」は bob・carol の行の走査ぶん増える）: 具体化 CTE (7, 1)／(11, 1)、再帰 CTE (23, 1)／(27, 1)、CTE 入力 JOIN (24, 1)／(32, 1)、`UPDATE ... FROM` (10, 1)／(14, 1)、`DELETE ... USING` (11, 1)／(15, 1)、`MERGE` (24, 1)／(28, 1)。応答は確認点・期限切れが `statement timeout`、poll が `user request`。
+  - **確認点を通らない形**: `EXPLAIN (VERBOSE)` の列導出（SELECT・UPDATE）は ANALYZE なしの plan の導出で、確認点も poll も 0 回（#3722 の素の `EXPLAIN` と同じ）。位置 0 の発火・既に過ぎた期限を張っても中断されず、書き込みも無いことを `verbose_passes_no_check_site_and_is_never_interrupted` で固定した。
+  - **台帳**: ANALYZE の形は `USING OPERATION_ID` を付けず、再送が中断なしの結果と一致し probe が baseline に戻ることで部分適用の無さを確かめた（台帳の消費は #3777 の `plain_explain_writes_nothing_and_leaves_the_ledger_unused` が固定済み）。
+  - **実時間に依存する確認点**: 全段が回数のプローブで発火し、境界も成り立つため、単独バイナリは置いていない。
+- **世代キャッシュ**（`sql4048_cache_reuse.rs`）: 列・索引を足し、ANALYZE（`vt` の `UPDATE ... FROM` を含む全形）で行を書いた Tx を ROLLBACK・`ROLLBACK TO`（DDL の前・後の SAVEPOINT）→ COMMIT した後、同じ世代を再利用する別の書き込みを COMMIT しても、alice の別セッション・bob・carol の KNN の順位・件数・`EXPLAIN` の `output:`・`extra` 列が確定済みの値のままで、取り消した列・索引名は確定済みの世界で作り直せることを固定した。順位は絶対値（alice 3;1;2、bob 3;2;1、carol 空、再利用後の alice 1;2;3）。スカラー索引の計画上の可視化と HNSW のキャッシュは opt-in の core が要るため対象外（#3977 と同じ判断）。
+  - **変異確認**（コミットしない）: `SqlArenaCache::lookup` の世代の一致判定を常に一致にすると、ケース A・B の 2 テストが落ちることを確かめた。確認後に src は原本へ戻した。
+- **テナント境界**: alice・bob・carol で、中断・巻き戻し・世代の再利用の後の応答・probe に他テナントの値が現れず、終端後の bob・carol の行・件数が確定済みの値のままであることを固定した。
+- **新設テスト**: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。
+- **対象外**: 拡張クエリ・束縛ロールは #4049、トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx は #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533・#3698。
