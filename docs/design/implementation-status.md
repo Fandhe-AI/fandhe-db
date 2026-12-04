@@ -2877,3 +2877,13 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 許可リストで `EXPLAIN [ANALYZE] MERGE` を元が実表の形に限り受理し、`merge_explain_outcome` は共有 write txn から `bind_merge_stmt_in_writer` で束縛・計画する（木の組み立ては `ReadSource` 総称の共通関数）。VERBOSE・部分クエリの元・ビューは `0A000` のまま。
 - 新設テスト: `sql_t40_up/sql3778_txn_explain_merge.rs`。設計記録は `explicit-transaction.md` の「#3778 の実装記録」。
 - 対象外: 部分クエリの元・ビュー対象は #3691、VERBOSE は #3694、Describe は #3697、PG17 照合は #3698。キャンセル・世代キャッシュ・wire 層・トリガ発火の固定は未実施。
+
+## Issue #3946（matview の掃除要求の永続形式と、掃除待ちの世代を孤児として報告しない整合検査。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・`core_api.snapshot`・CI 構成の変更なし。公開 API は `FindingKind` に 3 種（`MatviewCleanupRequestUndecodable`・`MatviewCleanupRequestTargetsCurrentGeneration`・`MatviewCleanupPending`）を足した（`#[non_exhaustive]`）。
+
+- 別表 `matview_cleanup_requests`（`catalog/materialized/cleanup_requests.rs`）を `NOT_SCHEMA_TABLES` に登録した。鍵は（名前, `[世代 BE]`）、値は形式と不透明な再開位置。書く・点読み・上限つき列挙・整合検査用の走査を入れた（本番の結線は無い。#3947〜#3950）。
+- 整合検査は、要求のある世代の行表・印を孤児にしない。decode できない要求・現行以上の世代を指す要求は Error、掃除待ちの件数は Warning。旧レイアウトは帰属の記録の世代に要求があるときだけ覆う。
+- 滞留の可視化は整合検査の Warning（固定の表名と件数）とした。要求の件数に上限は置かない。設計記録 5.2 に決定と申し送り（#3947・#3948 の結線後は `findings.is_empty()` でなく `is_consistent()` で確かめる）を書いた。
+- 新設テストは `cleanup_requests/tests.rs`・`materialization_marks/tests.rs` への追加・`core_misc/integrity_check.rs`。
+- 対象外: DROP 系の結線と帰属の記録の扱いは #3947、`WITH NO DATA` は #3948、掃除ジョブは #3949、起動時の回収は #3950。

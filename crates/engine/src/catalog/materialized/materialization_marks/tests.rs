@@ -9,7 +9,7 @@ use crate::catalog::{ColumnDef, ColumnType, Storage, TableSchema};
 use crate::policy::PolicyContext;
 use crate::storage::Visibility;
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
-use redb::{ReadableDatabase, TableHandle};
+use redb::{ReadableDatabase, TableDefinition, TableHandle};
 
 fn open(label: &str) -> (CleanupGuard, Storage) {
     let path = unique_db_path(label);
@@ -681,4 +681,43 @@ fn read_mark_in_reads_only_the_exact_key() {
     assert!(
         matches!(err, CatalogError::CorruptSchema(m) if m == "materialization mark is corrupt")
     );
+}
+
+/// Issue #3946: 定義の無い印は、同じ（名前・世代）に decode できる掃除要求があれば孤児にしない。
+/// 要求が壊れている・別の世代を指すときは孤児のまま。
+#[test]
+fn orphan_mark_is_covered_only_by_a_decodable_request_for_the_same_generation() {
+    use crate::catalog::materialized::cleanup_requests::{
+        record_cleanup_request_in_txn, CLEANUP_REQUESTS_TABLE_NAME,
+    };
+    let (_g, s) = open("marks-covered");
+    let lin = lineage(&s);
+    stamp(&s, lin, &key("alice"));
+    txn_commit(&s, |t| {
+        let mut table = t
+            .open_table_logged(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)
+            .expect("defs");
+        table.remove("mv").expect("remove");
+    });
+    assert_eq!(audit(&s).orphan, 1);
+    txn_commit(&s, |t| {
+        record_cleanup_request_in_txn(t, "mv", lin.generation + 1).expect("other generation");
+    });
+    assert_eq!(audit(&s).orphan, 1, "another generation does not cover");
+    txn_commit(&s, |t| {
+        record_cleanup_request_in_txn(t, "mv", lin.generation).expect("record");
+    });
+    assert_eq!(audit(&s).orphan, 0);
+    let def = TableDefinition::<(&str, &[u8]), &[u8]>::new(CLEANUP_REQUESTS_TABLE_NAME);
+    let w = s.db().begin_write().expect("write");
+    {
+        let mut t = w.open_table(def).expect("table");
+        t.insert(
+            ("mv", lin.generation.to_be_bytes().as_slice()),
+            [9u8].as_slice(),
+        )
+        .expect("corrupt");
+    }
+    w.commit().expect("commit");
+    assert_eq!(audit(&s).orphan, 1, "a corrupt request does not cover");
 }
