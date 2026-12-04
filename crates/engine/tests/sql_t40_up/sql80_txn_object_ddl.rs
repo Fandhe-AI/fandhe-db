@@ -470,7 +470,7 @@ fn schema_create_rename_drop_commit_and_rollback() {
     auto_ok(&core, "alice", "CREATE SCHEMA app2");
 }
 
-// tracked: #3533
+// tracked: #3699
 #[test]
 fn statements_after_a_schema_change_are_rejected_fail_closed() {
     let (core, _g) = new_core("sql3315-schema-gate");
@@ -478,14 +478,18 @@ fn statements_after_a_schema_change_are_rejected_fail_closed() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "CREATE SCHEMA app");
-    // 後続文の `search_path` の解決・作成先の選択は確定済みカタログを読むため、SCHEMA の DDL 以外は拒否する。
-    assert_eq!(tx_code(&core, &mut session, &mut txn, CREATE_T), "0A000");
+    // 後続文の `search_path` の解決・作成先の選択は確定済みカタログを読むため、SCHEMA の DDL 以外は拒否する
+    // （`CREATE TABLE`・`CREATE TYPE` は Issue #3749 で受理に変えた。それ以外の DDL は閉じたまま）。
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "CREATE SEQUENCE sq3315"),
+        "0A000"
+    );
     assert_eq!(txn.status(), TransactionStatus::Failed);
     rollback(&core, &mut session, &mut txn);
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
-// tracked: #3533
+// tracked: #3699
 #[test]
 fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {
     // 権限 DDL・ロール DDL・表 DDL が、SCHEMA の DDL を積んだ後（保護対象 DDL を挟んでも）拒否される。
@@ -495,6 +499,10 @@ fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {
             "CREATE ROLE r3315c",
             "GRANT SELECT ON t TO r3315b",
         ] {
+            // `CREATE TABLE` は保護対象 DDL を積んでいない Tx では Issue #3749 で受理に変えた。
+            if sql == CREATE_T && pre.is_none() {
+                continue;
+            }
             let (core, _g) = new_core("sql3315-schema-gate-sec");
             let mut session = ddl_session();
             let mut txn = core.new_session_transaction();

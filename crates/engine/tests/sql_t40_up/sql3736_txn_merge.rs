@@ -3,9 +3,11 @@
 //!
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
-//! 事後の状態が一致することを固定する。残る拒否（トリガ・ビュー・一時表・removed・SCHEMA・guarded・EXPLAIN）は
+//! 事後の状態が一致することを固定する。残る拒否（ビュー・一時表・removed・SCHEMA・guarded）は
 //! 固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。拡張クエリ（Parse・Describe(S)・Bind・
 //! Describe(P)・Execute）は Issue #3829 で受理し、同じオラクルと一致することを固定する（Describe は共有 write txn から束縛する）。
+//! 元が部分クエリの形は Issue #3972 で、内側が最上位の読み取りと同じ判定を通る形（実表・結合・集計・集合演算・定数式）に限り
+//! 受理する（ビュー・matview・ルーチン呼び出しを読む内側は固定文言の `0A000` のまま）。
 
 use std::sync::Arc;
 
@@ -26,8 +28,6 @@ const SCHEMA_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const GUARDED_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-const TRIGGER_MSG: &str =
-    "not supported inside an explicit transaction: this statement is not supported on a table with triggers after DDL inside a transaction block yet";
 
 fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
@@ -613,28 +613,55 @@ fn trigger_world(core: &EngineCore, action: &str, trigger_ddl: &str) {
     }
 }
 
-/// 文の結果の表示・`audit` の行数（発火の有無）・`s.p`／`s.tt` の行数を返す。
-fn trigger_run(i: usize, action: &str, trigger: &str, sql: &str) -> (String, usize, usize, usize) {
-    let (core, _g) = new_core(&format!("sql3736-trg-{i}"));
+/// 文の結果の表示・文の直後（Tx の中）の `audit` の行数（発火の有無）・`s.p`／`s.tt` の行数を返す。`ddl_in_tx` が偽なら
+/// DDL（`ADD_EXTRA`）を自動コミットで先に確定させた世界（比較対象）で流す。文が失敗した Tx は 0 を返し、`ROLLBACK` の後に
+/// 部分適用が無いこと（`audit` が 0 行・`s.p`／`s.tt` が初期の 1 行）を確かめる。
+fn trigger_run(
+    i: usize,
+    ddl_in_tx: bool,
+    action: &str,
+    trigger: &str,
+    sql: &str,
+) -> (String, usize, usize, usize) {
+    let (core, _g) = new_core(&format!("sql3736-trg-{i}-{ddl_in_tx}"));
     seed(&core);
     trigger_world(&core, action, trigger);
     let mut s = ddl_session();
+    if !ddl_in_tx {
+        auto_ok(&core, "alice", &mut s, ADD_EXTRA);
+    }
     let mut txn = core.new_session_transaction();
     run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    if ddl_in_tx {
+        run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    }
     let e = show(run(&core, "alice", &mut s, &mut txn, sql));
     let failed = txn.status() == TransactionStatus::Failed;
-    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-    let audit = count(&core, &mut s, "SELECT n FROM audit");
-    let parents = count(&core, &mut s, "SELECT id FROM s.p");
-    let tts = count(&core, &mut s, "SELECT id FROM s.tt");
     assert_eq!(failed, e.starts_with("ERR"), "{trigger} / {sql}");
-    (e, audit, parents, tts)
+    let counts = if failed {
+        (0, 0, 0)
+    } else {
+        (
+            count_in_tx(&core, &mut s, &mut txn, "SELECT n FROM audit"),
+            count_in_tx(&core, &mut s, &mut txn, "SELECT id FROM s.p"),
+            count_in_tx(&core, &mut s, &mut txn, "SELECT id FROM s.tt"),
+        )
+    };
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    // ROLLBACK の後は、発火の効果も文の効果も残らない。
+    assert_eq!(count(&core, &mut s, "SELECT n FROM audit"), 0, "{sql}");
+    assert_eq!(count(&core, &mut s, "SELECT id FROM s.p"), 1, "{sql}");
+    assert_eq!(count(&core, &mut s, "SELECT id FROM s.tt"), 1, "{sql}");
+    (e, counts.0, counts.1, counts.2)
 }
 
-// tracked: #3692
+/// 文の直後の (audit の行数, s.p の行数, s.tt の行数)。
+type Counts = (usize, usize, usize);
+
+/// WHEN 句に現れたイベントのトリガ（対象表と、外部キーの参照アクションで波及する子表）は、DDL を積んだ Tx でも発火し、
+/// 発火の件数・行数が DDL を自動コミットで先に確定させた世界と一致する（絶対値も固定する）。
 #[test]
-fn triggers_for_events_in_when_clauses_reject_before_any_write() {
+fn triggers_for_events_in_when_clauses_match_the_committed_ddl_oracle() {
     let cascade = "ON DELETE CASCADE";
     let setnull = "ON DELETE SET NULL";
     let noact = "";
@@ -646,92 +673,108 @@ fn triggers_for_events_in_when_clauses_reject_before_any_write() {
     let nothing_tt = "MERGE INTO s.tt AS x USING u ON x.id = u.id WHEN MATCHED THEN DO NOTHING";
     let del_p0 =
         "MERGE INTO s.p AS x USING u ON x.id = u.id AND u.id = 99 WHEN MATCHED THEN DELETE";
-    // UPDATE と DELETE が同居する WHEN 句（ビット和で DELETE の走査が落ちないことの固定。Issue #3832 の指摘）。
+    let del_p = "MERGE INTO s.p AS x USING u ON x.id = u.id WHEN MATCHED THEN DELETE";
+    // UPDATE と DELETE が同居する WHEN 句（DELETE 側の子表の発火が落ちないことの固定。Issue #3832 の指摘の形）。
     let upd_del_p0 = "MERGE INTO s.p AS x USING u ON x.id = u.id AND u.id = 99 WHEN MATCHED AND u.id > 1000 THEN UPDATE SET v = 'q' WHEN MATCHED THEN DELETE";
+    let upd_del_p = "MERGE INTO s.p AS x USING u ON x.id = u.id WHEN MATCHED AND u.id > 1000 THEN UPDATE SET v = 'q' WHEN MATCHED THEN DELETE";
     let ins_p = "MERGE INTO s.p AS x USING u ON x.id = u.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (u.id, u.body)";
-    // (ON DELETE, トリガ DDL, 文, 拒否されるか)
-    let cases: &[(&str, &str, &str, bool)] = &[
+    // (ON DELETE, トリガ DDL, 文, 文の直後の (audit の行数, s.p の行数, s.tt の行数))
+    let cases: &[(&str, &str, &str, Counts)] = &[
         (
             noact,
             "CREATE TRIGGER g AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             del_tt,
-            true,
+            (1, 1, 0),
         ),
         (
             noact,
             "CREATE TRIGGER g BEFORE UPDATE ON s.tt FOR EACH STATEMENT EXECUTE FUNCTION trg()",
             upd_tt0,
-            true,
+            (1, 1, 1),
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             ins_tt,
-            true,
+            (1, 1, 2),
         ),
         (
             cascade,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             del_p0,
-            true,
+            (0, 1, 1),
         ),
         (
             setnull,
             "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             del_p0,
-            true,
+            (0, 1, 1),
         ),
         (
             cascade,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             upd_del_p0,
-            true,
+            (0, 1, 1),
         ),
         (
             setnull,
             "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             upd_del_p0,
-            true,
+            (0, 1, 1),
         ),
-        // 文に現れないイベントのトリガ・DO NOTHING・波及しない形は拒否しない。
+        (
+            cascade,
+            "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            del_p,
+            (1, 0, 1),
+        ),
+        (
+            setnull,
+            "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            del_p,
+            (1, 0, 1),
+        ),
+        (
+            cascade,
+            "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            upd_del_p,
+            (1, 0, 1),
+        ),
         (
             noact,
             "CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             upd_tt,
-            false,
+            (0, 1, 1),
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             nothing_tt,
-            false,
+            (0, 1, 1),
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             del_p0,
-            false,
+            (0, 1, 1),
         ),
         (
             cascade,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             ins_p,
-            false,
+            (0, 2, 1),
         ),
     ];
-    for (i, (action, trigger, sql, rejected)) in cases.iter().enumerate() {
-        let (e, audit, parents, tts) = trigger_run(i, action, trigger, sql);
-        if *rejected {
-            assert_eq!(e, format!("ERR 0A000: {TRIGGER_MSG}"), "{trigger} / {sql}");
-        } else {
-            assert!(!e.starts_with("ERR"), "{trigger} / {sql}: {e}");
-        }
-        assert_eq!(audit, 0, "no trigger fired: {trigger} / {sql}");
-        assert_eq!((parents, tts), (1, 1), "rows untouched: {trigger} / {sql}");
+    for (i, (action, trigger, sql, want)) in cases.iter().enumerate() {
+        let got = trigger_run(i, true, action, trigger, sql);
+        let oracle = trigger_run(i, false, action, trigger, sql);
+        assert_eq!(got, oracle, "{trigger} / {sql}: DDL in Tx vs committed DDL");
+        assert!(!got.0.starts_with("ERR"), "{trigger} / {sql}: {}", got.0);
+        assert_eq!((got.1, got.2, got.3), *want, "{trigger} / {sql}");
     }
 }
 
-// tracked: #3691, #3694, #3533, #3713, #3782
+// tracked: #3691, #3533, #3713, #3769, #3782
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -760,10 +803,24 @@ fn forms_that_stay_rejected_after_ddl() {
             None,
         ),
         (
-            "subquery-source",
-            &[],
+            "subquery-reading-view",
+            &["CREATE VIEW v AS SELECT id, body FROM u"],
             ADD_EXTRA,
-            "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
+            "MERGE INTO t USING (SELECT id, body FROM v) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
+            None,
+        ),
+        (
+            "subquery-reading-matview",
+            &["CREATE MATERIALIZED VIEW mv AS SELECT id, body FROM u"],
+            ADD_EXTRA,
+            "MERGE INTO t USING (SELECT id, body FROM mv) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
+            None,
+        ),
+        (
+            "subquery-calling-routine",
+            &["CREATE FUNCTION f1() RETURNS BIGINT LANGUAGE sql AS 'SELECT 1'"],
+            ADD_EXTRA,
+            "MERGE INTO t USING (SELECT f1() AS id, 'z' AS body) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
             None,
         ),
         (
@@ -781,20 +838,6 @@ fn forms_that_stay_rejected_after_ddl() {
             Some(SCHEMA_MSG),
         ),
         ("guarded", &[], "CREATE ROLE rx", mg, Some(GUARDED_MSG)),
-        (
-            "explain",
-            &[],
-            ADD_EXTRA,
-            "EXPLAIN MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE",
-            None,
-        ),
-        (
-            "explain-analyze",
-            &[],
-            ADD_EXTRA,
-            "EXPLAIN ANALYZE MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE",
-            None,
-        ),
         (
             "plpgsql-block",
             &[],
@@ -1007,10 +1050,22 @@ fn extended_forms_that_stay_rejected_after_ddl() {
             "MERGE INTO t USING v ON t.id = v.id WHEN MATCHED THEN DELETE",
         ),
         (
-            "subquery-source",
-            &[],
+            "subquery-reading-view",
+            &["CREATE VIEW v AS SELECT id, body FROM u"],
             ADD_EXTRA,
-            "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
+            "MERGE INTO t USING (SELECT id, body FROM v) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
+        ),
+        (
+            "subquery-reading-matview",
+            &["CREATE MATERIALIZED VIEW mv AS SELECT id, body FROM u"],
+            ADD_EXTRA,
+            "MERGE INTO t USING (SELECT id, body FROM mv) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
+        ),
+        (
+            "subquery-calling-routine",
+            &["CREATE FUNCTION f1() RETURNS BIGINT LANGUAGE sql AS 'SELECT 1'"],
+            ADD_EXTRA,
+            "MERGE INTO t USING (SELECT f1() AS id, 'z' AS body) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
         ),
         (
             "removed",
@@ -1055,10 +1110,12 @@ fn extended_forms_that_stay_rejected_after_ddl() {
     }
 }
 
-// Issue #3829: トリガのある表は、Describe・Bind は列を返し、Execute だけが書き込みの前に拒否する（Tx は Failed）。
-// tracked: #3692
+// Issue #3829・#3981: `RETURNING` 付きでトリガのある表への `MERGE` は、DDL の有無によらず実行本体が拒否する
+// （`MERGE with RETURNING on a table with triggers is not supported`）。Describe・Bind は列を返し、Execute だけが書き込みの
+// 前に拒否する（Tx は Failed。部分適用なし）。
+// intentional: docs/design/sql-merge.md
 #[test]
-fn extended_merge_on_trigger_table_is_rejected_only_at_execute() {
+fn extended_merge_returning_on_trigger_table_is_rejected_only_at_execute() {
     let (core, _g) = new_core("sql3736-xtrg");
     seed(&core);
     trigger_world(
@@ -1090,7 +1147,7 @@ fn extended_merge_on_trigger_table_is_rejected_only_at_execute() {
         .expect_err("trigger rejected at execute");
     assert_eq!(
         format!("ERR {}: {e}", e.wire_code()),
-        format!("ERR 0A000: {TRIGGER_MSG}")
+        "ERR 0A000: feature not supported: MERGE with RETURNING on a table with triggers is not supported"
     );
     assert_eq!(txn.status(), TransactionStatus::Failed);
     run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
@@ -1305,4 +1362,452 @@ fn extended_merge_parsed_before_ddl_passes_in_session_with_temp_table() {
     run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
     let o = ext_exec(&core, &mut s, &mut txn, &prepared).expect("must not hit cached-plan 0A000");
     assert_eq!(affected(o), 2);
+}
+// ---- Issue #3972: 部分クエリの元（`USING (SELECT ...) AS q`）。内側は共有 write txn から束縛・実体化する ----
+
+const SUBQUERY_CASES: &[Case] = &[
+    Case {
+        label: "sq-added-column",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, body AS b FROM u) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = q.b"],
+        reads: &["SELECT id, body, extra FROM t ORDER BY id"],
+        expect: None,
+    },
+    Case {
+        label: "sq-new-table-insert",
+        ddl: NEW_N,
+        pre: &["INSERT INTO n (id, body) VALUES (10, 'n10')", "INSERT INTO n (id, body) VALUES (2, 'n2')"],
+        stmts: &["MERGE INTO t USING (SELECT id, body FROM n) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET body = q.body WHEN NOT MATCHED THEN INSERT (id, body) VALUES (q.id, q.body)"],
+        reads: &[READ_T],
+        expect: None,
+    },
+    Case {
+        label: "sq-matched-delete",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"],
+        reads: &[READ_T],
+        expect: None,
+    },
+    Case {
+        label: "sq-by-source",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = 'm' WHEN NOT MATCHED BY SOURCE THEN DELETE"],
+        reads: &["SELECT id, extra FROM t ORDER BY id"],
+        expect: None,
+    },
+    Case {
+        label: "sq-do-nothing",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DO NOTHING"],
+        reads: &[READ_T],
+        expect: None,
+    },
+    Case {
+        label: "sq-conditional-clauses",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED AND q.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET extra = q.body"],
+        reads: &["SELECT id, extra FROM t ORDER BY id"],
+        expect: None,
+    },
+    Case {
+        label: "sq-returning",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = q.body RETURNING merge_action(), t.id, t.extra, q.*"],
+        reads: &["SELECT id, extra FROM t ORDER BY id"],
+        expect: None,
+    },
+    Case {
+        label: "sq-aggregate",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, count(*) AS c FROM u GROUP BY id) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = 'agg'"],
+        reads: &["SELECT id, extra FROM t ORDER BY id"],
+        expect: None,
+    },
+    Case {
+        label: "sq-join",
+        ddl: NEW_N,
+        pre: &["INSERT INTO n (id, body) VALUES (1, 'n1')"],
+        stmts: &["MERGE INTO t USING (SELECT u.id AS id, n.body AS nb FROM u JOIN n ON u.id = n.id) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET body = q.nb"],
+        reads: &[READ_T],
+        expect: None,
+    },
+    Case {
+        label: "sq-union-all",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id FROM u UNION ALL SELECT id FROM x) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = 'un'"],
+        reads: &["SELECT id, extra FROM t ORDER BY id"],
+        expect: None,
+    },
+    Case {
+        label: "sq-const-select",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT 1 AS id, 'z' AS body) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = q.body"],
+        reads: &["SELECT id, extra FROM t ORDER BY id"],
+        expect: None,
+    },
+    Case {
+        label: "sq-column-aliases",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, body FROM u) AS q (k, v) ON t.id = q.k WHEN MATCHED THEN UPDATE SET extra = q.v"],
+        reads: &["SELECT id, extra FROM t ORDER BY id"],
+        expect: None,
+    },
+    Case {
+        label: "sq-operation-id",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = q.body USING OPERATION_ID 'sq-op1'"],
+        reads: &["SELECT id, extra FROM t ORDER BY id"],
+        expect: None,
+    },
+    Case {
+        label: "sq-dropped-table",
+        ddl: "DROP TABLE u",
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"],
+        reads: &[],
+        expect: Some("42P01"),
+    },
+    Case {
+        label: "sq-unrelated-drop",
+        ddl: "DROP TABLE x",
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET body = q.body"],
+        reads: &[READ_T],
+        expect: None,
+    },
+    Case {
+        label: "sq-missing-column",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, nope FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"],
+        reads: &[],
+        expect: Some("42703"),
+    },
+    Case {
+        label: "sq-duplicate-output-names",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id, id FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"],
+        reads: &[],
+        expect: Some("42701"),
+    },
+    Case {
+        label: "sq-ambiguous-match",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT 1 AS id FROM u) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = 'dup'"],
+        reads: &[],
+        expect: Some("21000"),
+    },
+    Case {
+        label: "sq-inner-param",
+        ddl: ADD_EXTRA,
+        pre: &[],
+        stmts: &["MERGE INTO t USING (SELECT id FROM u WHERE id = $1) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"],
+        reads: &[],
+        expect: Some("42601"),
+    },
+];
+
+// 簡易クエリ: オラクル（同じ DDL を先に確定させた世界）と結果・タグ・SQLSTATE・事後の状態が一致する。
+#[test]
+fn subquery_source_after_ddl_matches_the_committed_ddl_oracle() {
+    for case in SUBQUERY_CASES {
+        let oracle = observe(case, true);
+        let world = observe(case, false);
+        assert_eq!(world, oracle, "{}", case.label);
+        let first = &world[case.pre.len()];
+        match case.expect {
+            None => assert!(!first.starts_with("ERR"), "{}: {first}", case.label),
+            Some(code) => assert!(
+                first.starts_with(&format!("ERR {code}:")),
+                "{}: {first}",
+                case.label
+            ),
+        }
+    }
+}
+
+// 受理した部分クエリの MERGE の件数・行の絶対値。
+#[test]
+fn subquery_source_accepted_changes_the_expected_rows() {
+    let (core, _g) = new_core("sql3972-abs");
+    seed(&core);
+    let mut s = ddl_session();
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    let o = run_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "MERGE INTO t USING (SELECT id, body AS b FROM u) AS q ON t.id = q.id \
+         WHEN MATCHED THEN UPDATE SET extra = q.b WHEN NOT MATCHED BY SOURCE THEN DELETE",
+    );
+    assert_eq!(affected(o), 3);
+    assert_eq!(
+        count_in_tx(
+            &core,
+            &mut s,
+            &mut txn,
+            "SELECT id FROM t WHERE extra = 'ua'"
+        ),
+        1
+    );
+    run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+    assert_eq!(count(&core, &mut s, "SELECT id FROM t"), 2);
+    assert_eq!(
+        count(&core, &mut s, "SELECT id FROM t WHERE extra = 'ub'"),
+        1
+    );
+}
+
+// 拡張クエリ: DDL の前後どちらに Parse しても、差を許すのは「DDL の前に Parse した `RETURNING` つき」の固定文言だけ。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn extended_subquery_source_after_ddl_matches_the_committed_ddl_oracle() {
+    let mut cached_plan_rejections = 0;
+    for case in SUBQUERY_CASES {
+        // 内側の `$n` は簡易クエリ側で固定する。
+        if case.label == "sq-inner-param" {
+            continue;
+        }
+        let oracle = observe(case, true);
+        for parse_before_ddl in [false, true] {
+            let world = observe_ext(case, parse_before_ddl);
+            if world != oracle {
+                let first = &world[case.pre.len()];
+                assert!(
+                    parse_before_ddl
+                        && case.stmts[0].contains("RETURNING")
+                        && first.starts_with("ERR 0A000:")
+                        && first.contains(CACHED_PLAN_MSG),
+                    "{} (parse_before_ddl={parse_before_ddl}): {world:?} vs {oracle:?}",
+                    case.label
+                );
+                cached_plan_rejections += 1;
+            }
+        }
+    }
+    assert_eq!(
+        cached_plan_rejections, 1,
+        "intentional cached plan rejections"
+    );
+}
+
+// Describe(S)・Describe(P) の列が Execute の結果列と一致する（部分クエリの元。`RETURNING` つき）。
+#[test]
+fn extended_subquery_describe_columns_match_execute_columns() {
+    let sqls = [
+        "MERGE INTO t USING (SELECT id, body AS b FROM u) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = q.b RETURNING t.id, t.extra, q.b",
+        "MERGE INTO t USING (SELECT id, body FROM u) AS q (k, v) ON t.id = q.k WHEN MATCHED THEN UPDATE SET extra = 'x' RETURNING merge_action(), q.*",
+    ];
+    for sql in sqls {
+        let (core, _g) = new_core("sql3972-cols");
+        seed(&core);
+        let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, sql, false);
+        let ds = core
+            .describe_prepared_in_txn(&s, &txn, &prepared)
+            .expect("describe(S)")
+            .expect("columns");
+        let r = core
+            .refresh_prepared_in_txn(&s, &txn, &prepared)
+            .expect("refresh");
+        let parsed = core.bind_refreshed_in_txn(&s, &txn, &r, &[]).expect("bind");
+        let dp = core
+            .describe_parsed_in_txn(&s, &txn, &parsed)
+            .expect("describe(P)")
+            .expect("columns");
+        assert_eq!(ds, dp, "{sql}");
+        match core
+            .execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed)
+            .expect("execute")
+        {
+            SqlOutcome::Returning(q) => {
+                assert_eq!(q.result.columns, ds, "{sql}");
+                assert_eq!(q.rows_affected, 2, "{sql}");
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+        run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    }
+}
+
+// `$n` は外側（SET・OPERATION_ID）では使え、件数と値が一致する。
+#[test]
+fn extended_subquery_source_binds_outer_parameters() {
+    let (core, _g) = new_core("sql3972-params");
+    seed(&core);
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    let prepared = parse(
+        &core,
+        &s,
+        &txn,
+        "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id \
+         WHEN MATCHED THEN UPDATE SET extra = $1 USING OPERATION_ID $2",
+    )
+    .expect("parse");
+    let o = ext_exec_with(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        &prepared,
+        &[Some(b"v1".to_vec()), Some(b"sq-p1".to_vec())],
+    )
+    .expect("exec");
+    assert_eq!(affected(o), 2);
+    run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+    let dump = rows_dump(&core, "alice", &mut s, "SELECT extra FROM t ORDER BY id");
+    assert!(dump.contains("v1"), "{dump}");
+}
+
+// SAVEPOINT・ROLLBACK TO・ROLLBACK の前後で部分クエリの MERGE が比較対象と同じ規則になる。
+#[test]
+fn subquery_source_with_savepoints_and_transaction_end() {
+    let (core, _g) = new_core("sql3972-sp");
+    seed(&core);
+    let mut s = ddl_session();
+    let mut txn = core.new_session_transaction();
+    let m = "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET extra = q.body";
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    run_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT before_ddl");
+    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    run_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT after_ddl");
+    assert_eq!(affected(run_ok(&core, "alice", &mut s, &mut txn, m)), 2);
+    // DDL の後の SAVEPOINT へ戻すと MERGE だけ取り消され、列は残る。
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO after_ddl");
+    assert_eq!(
+        count_in_tx(
+            &core,
+            &mut s,
+            &mut txn,
+            "SELECT id FROM t WHERE extra IS NOT NULL"
+        ),
+        0
+    );
+    assert_eq!(affected(run_ok(&core, "alice", &mut s, &mut txn, m)), 2);
+    // 未コミットの変更は他セッションから見えない。
+    let mut other = ddl_session();
+    assert_eq!(count(&core, &mut other, "SELECT id FROM t"), 3);
+    // DDL の前の SAVEPOINT へ戻すと列が消え、足した列を読む MERGE は 42703 になる。
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO before_ddl");
+    let e = run(&core, "alice", &mut s, &mut txn, m).expect_err("column is gone");
+    assert_eq!(e.wire_code(), "42703");
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    assert_eq!(count(&core, &mut s, "SELECT id FROM t"), 3);
+    // 終端後の autocommit でも列は無い（42703）。
+    let r = auto(&core, "alice", &mut s, m);
+    assert!(r.starts_with("ERR 42703"), "{r}");
+}
+
+// 3 テナント: 部分クエリは他テナントの行・同名の表を読まず、応答は他テナントの有無で変わらない。簡易・拡張の両方。
+#[test]
+fn three_tenants_do_not_cross_through_merge_subquery_source() {
+    for extended in [false, true] {
+        let mut results = Vec::new();
+        for with_others in [false, true] {
+            let (core, _g) = new_core(&format!("sql3972-tenants-{extended}-{with_others}"));
+            seed(&core);
+            let mut b = ddl_session();
+            if with_others {
+                for tenant in ["bob", "carol"] {
+                    for sql in [
+                        "INSERT INTO t (id, body) VALUES (1, 'x') USING OPERATION_ID 'o-t1'",
+                        "INSERT INTO t (id, body) VALUES (9, 'y') USING OPERATION_ID 'o-t9'",
+                        "INSERT INTO u (id, body) VALUES (1, 'x') USING OPERATION_ID 'o-u1'",
+                        "INSERT INTO u (id, body) VALUES (9, 'x') USING OPERATION_ID 'o-u9'",
+                    ] {
+                        auto_ok(&core, tenant, &mut b, sql);
+                    }
+                }
+            }
+            let mut s = ddl_session();
+            assert!(s.bind_resolution_tenant("alice"));
+            let mut txn = core.new_session_transaction();
+            run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+            run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+            let sql = "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id \
+                       WHEN MATCHED THEN UPDATE SET body = 'A' \
+                       WHEN NOT MATCHED THEN INSERT (id, body) VALUES (q.id + 100, q.body) \
+                       RETURNING merge_action(), t.id";
+            let r = if extended {
+                show(
+                    parse(&core, &s, &txn, sql).and_then(|p| ext_exec(&core, &mut s, &mut txn, &p)),
+                )
+            } else {
+                show(run(&core, "alice", &mut s, &mut txn, sql))
+            };
+            assert!(!r.starts_with("ERR"), "{r}");
+            results.push(r);
+            run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+            results.push(rows_dump(
+                &core,
+                "alice",
+                &mut s,
+                "SELECT id, body FROM t ORDER BY id",
+            ));
+            if with_others {
+                for tenant in ["bob", "carol"] {
+                    let dump =
+                        rows_dump(&core, tenant, &mut b, "SELECT id, body FROM t ORDER BY id");
+                    assert!(
+                        dump.contains('x') && dump.contains('y') && !dump.contains('A'),
+                        "{tenant}: {dump}"
+                    );
+                }
+            }
+            // 存在しない表を読む部分クエリの応答は、他テナントの定義の有無に依らない。
+            let mut txn = core.new_session_transaction();
+            run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+            run_ok(
+                &core,
+                "alice",
+                &mut s,
+                &mut txn,
+                "ALTER TABLE t ADD COLUMN e2 TEXT",
+            );
+            let sql = "MERGE INTO t USING (SELECT id FROM nope) AS q ON t.id = q.id WHEN MATCHED THEN DELETE";
+            results.push(if extended {
+                show(
+                    parse(&core, &s, &txn, sql).and_then(|p| ext_exec(&core, &mut s, &mut txn, &p)),
+                )
+            } else {
+                show(run(&core, "alice", &mut s, &mut txn, sql))
+            });
+        }
+        assert_eq!(results[0], results[3], "extended={extended}");
+        assert_eq!(results[1], results[4], "extended={extended}");
+        assert_eq!(results[2], results[5], "extended={extended}");
+        assert!(results[2].starts_with("ERR 42P01"), "{}", results[2]);
+    }
+}
+
+// トリガ付きの対象表へ、元が部分クエリの MERGE を流すと、DDL を積んだ Tx でも発火し、比較対象の世界と一致する。
+#[test]
+fn subquery_source_on_trigger_table_matches_the_committed_ddl_oracle() {
+    let sql = "MERGE INTO s.tt AS x USING (SELECT id, body FROM u) AS q ON x.id = q.id \
+               WHEN MATCHED THEN UPDATE SET body = q.body";
+    let trigger = "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()";
+    let got = trigger_run(9001, true, "", trigger, sql);
+    assert_eq!(got, trigger_run(9001, false, "", trigger, sql));
+    assert_eq!(got.1, 1, "fired once for the matched row");
+    assert!(!got.0.starts_with("ERR"), "{}", got.0);
+    assert_eq!((got.2, got.3), (1, 1));
 }

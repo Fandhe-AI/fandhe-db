@@ -249,14 +249,13 @@ fn extended_copy_fail_after_ddl_aborts_the_transaction() {
     ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-/// 従来どおり拒否する形（権限の DDL・SCHEMA の DDL・SCHEMA 配下の関係の作成・DROP）は `0A000`。`CopyInResponse` を
+/// 従来どおり拒否する形（権限の DDL・SCHEMA 配下の関係の作成・DROP。`CREATE SCHEMA` だけの Tx は Issue #3748 で受理し、`sql3748_txn_schema_added.rs` が固定）は `0A000`。`CopyInResponse` を
 /// 送らず Tx は `E` になり、行は残らない。
 // tracked: #3700, #3713, #3694
 #[test]
 fn extended_copy_after_unwired_ddl_is_rejected_over_the_wire() {
-    let cases: [(&str, &[&str], &[&str]); 4] = [
+    let cases: [(&str, &[&str], &[&str]); 3] = [
         ("guarded", &[], &["CREATE ROLE rx;"]),
-        ("schema", &[], &["CREATE SCHEMA sx;"]),
         (
             "schema-relation",
             &["CREATE SCHEMA sx;"],

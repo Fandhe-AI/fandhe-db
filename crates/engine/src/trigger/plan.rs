@@ -444,7 +444,7 @@ fn walk_referential_children(
     let mut visited: Vec<(String, bool)> = vec![(table.to_string(), is_delete)];
     let mut stack: Vec<(String, bool)> = vec![(table.to_string(), is_delete)];
     while let Some((parent, delete)) = stack.pop() {
-        // 間引き付きの中断確認を入れる経路（DDL 済みの Tx のトリガ判定と、Issue #3737 で結線した実行本体の子表走査）。
+        // 間引き付きの中断確認を入れる経路（実行本体 `FireRow` の子表走査。Issue #3737 で結線）。
         // 走査は台帳・行の書き込みより前なので、中断（`57014`）でも部分適用は残らない。
         let children = if interruptible {
             crate::interrupt::check_reason_at("trigger_walk").map_err(|reason| {
@@ -523,28 +523,6 @@ pub(crate) fn reject_referential_child_triggers(
     guard_referential_children(write_txn, tenant, table, event == TriggerEvents::DELETE)
 }
 
-/// [`reject_referential_child_triggers`] の、走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。
-/// DDL 済みの Tx の最上位の `UPDATE`・`DELETE` が子表のトリガを発火しうるかの事前判定だけが使う。既存の経路は変えない）。
-pub(crate) fn reject_referential_child_triggers_interruptible(
-    write_txn: &redb::WriteTransaction,
-    tenant: &str,
-    table: &str,
-    event: u8,
-) -> Result<(), TenantWriteError> {
-    if !any_triggers_exist(write_txn)? {
-        return Ok(());
-    }
-    walk_referential_children(
-        write_txn,
-        tenant,
-        table,
-        event == TriggerEvents::DELETE,
-        ChildWalk::RejectAny,
-        true,
-    )
-    .map(|_| ())
-}
-
 /// 未結線の経路（`runtime` なし・[`guard_unwired_dml`]）向け。子表に該当イベントのトリガがあれば `0A000`
 /// （子表の行は参照アクション内で書き換わりトリガが発火しないため、黙って飛ばさない）。
 fn guard_referential_children(
@@ -581,3 +559,7 @@ fn inspect_referential_children(
         true,
     )
 }
+
+#[cfg(test)]
+#[path = "plan_walk_tests.rs"]
+mod walk_tests;

@@ -2,7 +2,7 @@
 //!
 //! 束縛: 構文検証済みの [`ValidatedMerge`] の対象・元のスキーマを**同一の読み取りスナップショット**から集めて
 //! `sql::merge_bind::bind_merge` へ渡す。行・台帳・writer・暗黙 Tx には触れず、束縛エラーは書き込みより前に返る
-//! （Execute・明示 Tx・Describe の各腕が同じ入口を通る）。対象外の形は `0A000`。元が部分クエリの形は内側の
+//! （Execute・明示 Tx・Describe の各腕が同じ入口を通る）。対象外の形は `0A000`。元が部分クエリの形（DDL 済みの Tx は Issue #3972 で共有 write txn から導く）は内側の
 //! `Statement` を Describe して列記述だけを取り（**実行しない**）合成スキーマへ写す。
 //!
 //! 実行: [`EngineCore::execute_merge_in_txn`] が 3 段で行う。第 1 段で全組の操作を決めて操作列を作り（行は書かない）、
@@ -35,6 +35,13 @@ use crate::sql::view::{resolve_from, Resolved};
 use crate::sql::SqlOutcome;
 use crate::tenant::{DmlCandidate, PredicateDmlError, PredicateDmlOutcome, WriteTarget};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// 部分クエリの元の列を導く読み取り源（Issue #3972）。`Snap` は autocommit・DDL なしの Tx の確定済みスナップショット、
+/// `Writer` は DDL を積んだ Tx の共有 write txn。2 経路で合成スキーマの規則を共有するための切り替え。
+enum MergeSubquerySrc<'a> {
+    Snap(&'a redb::ReadTransaction),
+    Writer(&'a redb::WriteTransaction),
+}
 
 /// 束縛に使った対象・元のスキーマ（実行が同じスナップショットの値で計画を組むために返す）。
 pub(super) struct MergeBindSchemas {
@@ -81,15 +88,6 @@ fn merge_trigger_events(stmt: &ValidatedMerge) -> Vec<u8> {
     events
 }
 
-/// `MERGE` の WHEN 句に現れた操作の種類のイベントビットの和（DO NOTHING は足さない。Issue #3736）。
-/// DDL 済みの Tx の事前拒否（`txn_ddl::check_post_ddl_triggers`）が、対象表と外部キーの参照アクションで波及する
-/// 子表のトリガを数えるときに使う。判定を [`merge_trigger_events`] と 2 か所に持たないための共有口。
-pub(super) fn merge_trigger_event_bits(stmt: &ValidatedMerge) -> u8 {
-    merge_trigger_events(stmt)
-        .iter()
-        .fold(0u8, |acc, b| acc | *b)
-}
-
 /// INSTEAD OF トリガを持つビューを対象にした `MERGE` を拒否する固定文言（対応しない。設計記録 D14・§11）。
 const INSTEAD_OF_TARGET_UNSUPPORTED: &str =
     "MERGE into a view with INSTEAD OF triggers is not supported";
@@ -119,26 +117,61 @@ fn merge_source_input(stmt: &ValidatedMerge, schemas: &MergeBindSchemas) -> Merg
 impl EngineCore {
     /// `EXPLAIN MERGE` の木を組む（Issue #3357・設計記録 D13）。実行時と同じ順序（束縛 → 計画変換 → 走査前の
     /// 形検証・キー型クラス → 元の走査の束縛）で検証するため、拒否の `wire_code` は実行と一致する。読むのは
-    /// 同一の読み取りスナップショットのスキーマと GIN 宣言だけで、行・台帳・writer・世代・トリガには触れない。
-    /// 元が部分クエリの形は実行せず、固定の分類行（`source_kind: subquery`）にする。
+    /// スキーマと GIN 宣言だけで、行・台帳・writer・世代・トリガには触れない。読み取り元は 2 系統で、
+    /// `schema_txn` が `None` なら確定済みカタログ、`Some` なら DDL を積んだ Tx の共有 write txn（Issue #3778。
+    /// SQL-80・SQL-79・SQL-75 のポインタ）。後者の束縛は `execute_merge_in_txn` と同じ [`Self::bind_merge_stmt_in_writer`]
+    /// なので、計画は実行器と一致する。write txn の `snapshot()` は `None` のため世代キャッシュには載らない（V4）。
+    /// 元が部分クエリの形は実行せず、固定の分類行（`source_kind: subquery`）にする（write txn 経路では拒否。受け皿は #3691）。
     pub(super) fn merge_explain_outcome(
         &self,
         session: &SessionState,
         stmt: &ValidatedMerge,
+        schema_txn: Option<&redb::WriteTransaction>,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        let read_txn = self.begin_read_txn()?;
+        match schema_txn {
+            None => {
+                let read_txn = self.begin_read_txn()?;
+                let (bound, schemas) = self.bind_merge_stmt_with_schemas(
+                    session,
+                    stmt,
+                    session.udfs(),
+                    &[],
+                    Some(&read_txn),
+                )?;
+                self.merge_explain_tree_from(&read_txn, session, stmt, &bound, &schemas)
+            }
+            Some(w) => {
+                // 多重防御: 入口の許可リストは部分クエリの元を閉じている。万一到達しても fail-closed。
+                if matches!(stmt.source, MergeSource::Subquery { .. }) {
+                    return Err(SqlSurfaceError::transaction_feature_not_supported(
+                        "this statement is not supported after DDL inside a transaction block yet",
+                    ));
+                }
+                let (bound, schemas) = self.bind_merge_stmt_in_writer(session, w, stmt, &[])?;
+                self.merge_explain_tree_from(w, session, stmt, &bound, &schemas)
+            }
+        }
+    }
+
+    /// 束縛済みの `MERGE` から `EXPLAIN` の木を組む共通部（両読み取り元が共有し、第 2 の変換を持たない）。
+    fn merge_explain_tree_from<R: crate::storage::read_source::ReadSource>(
+        &self,
+        read_src: &R,
+        session: &SessionState,
+        stmt: &ValidatedMerge,
+        bound: &BoundMerge,
+        schemas: &MergeBindSchemas,
+    ) -> Result<SqlOutcome, SqlSurfaceError> {
         let udfs = session.udfs();
-        let (bound, schemas) =
-            self.bind_merge_stmt_with_schemas(session, stmt, udfs, &[], Some(&read_txn))?;
         let target_table: &str = match &schemas.target_view {
             Some(v) => v.base_table.as_str(),
             None => stmt.target_table(),
         };
         let plan = plan_merge(
-            &bound,
+            bound,
             target_table,
             &schemas.target_schema,
-            merge_source_input(stmt, &schemas),
+            merge_source_input(stmt, schemas),
         )?;
         let limits = self.joined_dml_limits();
         plan.joined.validate(&limits)?;
@@ -146,7 +179,7 @@ impl EngineCore {
         let source_lines = match &stmt.source {
             MergeSource::Table(_) => {
                 let scan = crate::sql::join::dml::source_bound_scan(&plan.joined, udfs, &limits)?;
-                let gins = Self::gin_decls_for_explain(&read_txn, &scan)?;
+                let gins = Self::gin_decls_for_explain(read_src, &scan)?;
                 Self::scan_explain_lines(&plan.joined.source.schema, &scan, &gins)
             }
             MergeSource::Subquery { .. } => vec!["source_kind: subquery".to_string()],
@@ -276,7 +309,7 @@ impl EngineCore {
             } => (
                 self.merge_subquery_schema(
                     session,
-                    read_txn,
+                    MergeSubquerySrc::Snap(read_txn),
                     query,
                     alias,
                     column_aliases.as_deref(),
@@ -313,25 +346,37 @@ impl EngineCore {
     fn merge_subquery_schema(
         &self,
         session: &SessionState,
-        read_txn: &redb::ReadTransaction,
+        src: MergeSubquerySrc<'_>,
         query: &crate::sql::allowlist::Statement,
         alias: &str,
         column_aliases: Option<&[String]>,
     ) -> Result<TableSchema, SqlSurfaceError> {
-        let metas = self
-            .describe_parsed_in_session_snap(
+        let parsed = super::ParsedSql::Statement(query.clone());
+        let metas = match src {
+            MergeSubquerySrc::Snap(read_txn) => self.describe_parsed_in_session_snap(
                 session,
-                &super::ParsedSql::Statement(query.clone()),
+                &parsed,
                 &crate::sql::parser::LiteralSkip::NONE,
                 &[],
                 &crate::result_limits::ResultLimits::default(),
                 Some(read_txn),
-            )?
-            .ok_or_else(|| {
-                SqlSurfaceError::feature_not_supported(
-                    "MERGE source subquery has no output columns",
-                )
-            })?;
+            ),
+            // Issue #3972: DDL 済みの Tx は共有 write txn から導く（確定済みカタログを読まない。結線していない形は
+            // 導出側のゲートが `0A000`）。
+            MergeSubquerySrc::Writer(write_txn) => self.describe_parsed_in_session_src(
+                session,
+                &parsed,
+                &crate::sql::parser::LiteralSkip::NONE,
+                &[],
+                &crate::result_limits::ResultLimits::default(),
+                None,
+                None,
+                Some(write_txn),
+            ),
+        }?
+        .ok_or_else(|| {
+            SqlSurfaceError::feature_not_supported("MERGE source subquery has no output columns")
+        })?;
         let mut columns = crate::sql::ctas::output_columns_from_metas(metas);
         if let Some(aliases) = column_aliases {
             if aliases.len() > columns.len() {
@@ -360,13 +405,14 @@ impl EngineCore {
     /// [`Self::bind_merge_stmt_with_schemas`] の、共有 write txn からスキーマを読む版（Issue #3736。SQL-80 のポインタ）。
     /// DDL を積んだ明示 Tx 専用で、同じ Tx で作った表・足した列を束縛できる（実行器は write txn から再読込して
     /// 照合するため、確定済みスナップショットで束縛すると食い違う）。対象・元がどちらも実表の形だけを通し、
-    /// ビュー・部分クエリは固定文言の `0A000` で拒否する（INSTEAD OF の照会・ビューの指紋・部分クエリの Describe は
-    /// 確定済みカタログを読むため到達させない。fail-closed）。束縛規則は `bind_merge` を共有する。write txn の
+    /// ビューは固定文言の `0A000` で拒否する（INSTEAD OF の照会・ビューの指紋は確定済みカタログを読むため到達させない。
+    /// fail-closed）。部分クエリの元は Issue #3972 で、内側が許可リストと同じ述語を通る形だけ write txn から束縛する。束縛規則は `bind_merge` を共有する。write txn の
     /// `snapshot()` は `None` のため世代キーのキャッシュには載らない。
     pub(super) fn bind_merge_stmt_in_writer(
+        &self,
+        session: &SessionState,
         write_txn: &redb::WriteTransaction,
         stmt: &ValidatedMerge,
-        udfs: &UdfRegistry,
         dummy_flags: &[bool],
     ) -> Result<(BoundMerge, MergeBindSchemas), SqlSurfaceError> {
         let unsupported = || {
@@ -383,15 +429,35 @@ impl EngineCore {
         if !matches!(resolve_from(&snap, target_name)?, Resolved::Table) {
             return Err(unsupported());
         }
-        let source_name = match &stmt.source {
-            MergeSource::Table(rel) => rel.table(),
-            MergeSource::Subquery { .. } => return Err(unsupported()),
-        };
-        if !matches!(resolve_from(&snap, source_name)?, Resolved::Table) {
-            return Err(unsupported());
-        }
         let target_schema = schema_of(target_name)?;
-        let source_schema = schema_of(source_name)?;
+        let source_schema = match &stmt.source {
+            MergeSource::Table(rel) => {
+                let source_name = rel.table();
+                if !matches!(resolve_from(&snap, source_name)?, Resolved::Table) {
+                    return Err(unsupported());
+                }
+                schema_of(source_name)?
+            }
+            // Issue #3972: 内側が許可リストと同じ述語を通るときだけ、共有 write txn から合成スキーマを導く（多重防御）。
+            MergeSource::Subquery {
+                query,
+                alias,
+                column_aliases,
+                ..
+            } => {
+                if !super::txn_ddl::post_ddl_read_allowed(session, query) {
+                    return Err(unsupported());
+                }
+                self.merge_subquery_schema(
+                    session,
+                    MergeSubquerySrc::Writer(write_txn),
+                    query,
+                    alias,
+                    column_aliases.as_deref(),
+                )?
+            }
+        };
+        let udfs = session.udfs();
         let bound = bind_merge(
             stmt,
             &MergeBindInput {
@@ -419,12 +485,13 @@ impl EngineCore {
     /// ビューと部分クエリの拒否文言・読み取り元が Describe と Execute で一致する。`dummy_flags` は Describe の
     /// `$n` ダミー値フラグ。`RETURNING` なしは `None`。
     pub(super) fn describe_merge_writer(
+        &self,
+        session: &SessionState,
         write_txn: &redb::WriteTransaction,
         stmt: &ValidatedMerge,
-        udfs: &UdfRegistry,
         dummy_flags: &[bool],
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, SqlSurfaceError> {
-        let (bound, _) = Self::bind_merge_stmt_in_writer(write_txn, stmt, udfs, dummy_flags)?;
+        let (bound, _) = self.bind_merge_stmt_in_writer(session, write_txn, stmt, dummy_flags)?;
         Ok(bound
             .returning()
             .map(crate::sql::dml_from_returning::column_meta))
@@ -448,7 +515,7 @@ impl EngineCore {
             let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             })?;
-            Self::bind_merge_stmt_in_writer(write_txn, stmt, session.udfs(), &[])?
+            self.bind_merge_stmt_in_writer(session, write_txn, stmt, &[])?
         } else {
             let snap = Self::describe_snapshot(txn)?;
             self.bind_merge_stmt_with_schemas(session, stmt, session.udfs(), &[], snap)?

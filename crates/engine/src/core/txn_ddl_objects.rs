@@ -346,7 +346,14 @@ impl EngineCore {
             }
             ParsedSql::CreateType(stmt) => {
                 require_ddl(session, DdlStatementKind::CreateType)?;
-                self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
+                // Issue #3749: `schema_added` のみの Tx は、作成先の SCHEMA の照会を共有 write txn から行う（多重防御）。
+                self.require_creation_target_with(
+                    ctx,
+                    session,
+                    stmt.public_qualified,
+                    stmt.name(),
+                    Self::schema_added_writer(txn)?,
+                )?;
                 let in_schema = is_schema_key(stmt.name());
                 // 予約名・ラベル数の上限は writer 取得・印の前に検査する（失敗しても Tx を継続できる）。
                 crate::sql::ddl::precheck_create_type_in_txn(stmt, &self.schema_limits)?;
@@ -363,7 +370,14 @@ impl EngineCore {
                         stmt.name(),
                     )?;
                 } else {
-                    self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
+                    let writer = Self::schema_added_writer(txn)?;
+                    self.require_creation_target_with(
+                        ctx,
+                        session,
+                        stmt.public_qualified,
+                        stmt.name(),
+                        writer,
+                    )?;
                 }
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
@@ -376,6 +390,10 @@ impl EngineCore {
                     // 拡張クエリの Bind が `ALTER TABLE` の型名を確定済みカタログで引く経路を塞ぐ印
                     // （`TxnDdlState::schema_types_created`。受け皿は #3621・#3533）。
                     txn.mark_schema_type_created();
+                    // Issue #3749: 追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
+                    if txn.ddl_schema_added() && self.schema_key_added_in_txn(stmt.name())? {
+                        txn.mark_schema_added_then_populated();
+                    }
                 }
                 txn.mark_ddl_done(false, Vec::new());
                 Ok(SqlOutcome::CreateType(outcome))

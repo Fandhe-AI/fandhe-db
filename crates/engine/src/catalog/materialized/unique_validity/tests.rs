@@ -579,7 +579,8 @@ fn concurrent_eligibility_reads_only_the_refreshers_own_state() {
     });
     assert!(eligible(&s, "alice"));
     apply_txn(&s, |t| {
-        super::super::delete_all_meta_in_txn(t, "mv").expect("meta")
+        let generation = super::super::current_generation_in(t, "mv").expect("gen");
+        super::super::delete_all_meta_in_txn(t, "mv", generation).expect("meta")
     });
     // 実体メタが無ければ、状態が残っていても不適格（fail-closed）。
     assert!(!eligible(&s, "alice"));

@@ -131,6 +131,16 @@ const ORIGINS: &[(&str, &str, &str)] = &[
     ("update", "UPDATE", "UPDATE s.t SET v = 0 WHERE id = 1"),
     ("delete", "DELETE", "DELETE FROM s.t WHERE id = 1"),
     (
+        "update-from",
+        "UPDATE",
+        "UPDATE s.t AS x SET v = 0 FROM s.par AS p WHERE x.id = p.id",
+    ),
+    (
+        "delete-using",
+        "DELETE",
+        "DELETE FROM s.t AS x USING s.par AS p WHERE x.id = p.id",
+    ),
+    (
         "insert",
         "INSERT",
         "INSERT INTO s.t (id, v, w) VALUES (9, 9, 90) USING OPERATION_ID 'o9'",
@@ -139,6 +149,21 @@ const ORIGINS: &[(&str, &str, &str)] = &[
         "insert-select",
         "INSERT",
         "INSERT INTO s.t (id, v, w) SELECT id + 100, v, w FROM s.t WHERE id = 1 USING OPERATION_ID 'o10'",
+    ),
+    (
+        "merge-update",
+        "UPDATE",
+        "MERGE INTO s.t AS x USING s.par AS p ON x.id = p.id WHEN MATCHED THEN UPDATE SET v = 0",
+    ),
+    (
+        "merge-delete",
+        "DELETE",
+        "MERGE INTO s.t AS x USING s.par AS p ON x.id = p.id WHEN MATCHED THEN DELETE",
+    ),
+    (
+        "merge-insert",
+        "INSERT",
+        "MERGE INTO s.t AS x USING s.par AS p ON x.id = p.id AND x.v < 0 WHEN NOT MATCHED THEN INSERT (id, v, w) VALUES (p.id + 100, 9, 90)",
     ),
 ];
 
@@ -161,7 +186,7 @@ fn run(label: &str, body: &Body, event: &str, stmt: &str, with_dropped: bool) ->
 }
 
 /// 本体が読むカタログ（列・表・ビュー・SEQUENCE・ENUM 型・ルーチン）の読み取り元は、同じ Tx の DDL の後の定義に揃う。
-/// 起点 4 種 × 本体 9 形 × （DDL のみ・DROP TABLE の後の `dropped` を足した形）を、簡易・拡張クエリの両方でオラクルと比べ、
+/// 起点 9 種（Issue #3979 の `UPDATE ... FROM`・Issue #3980 の `DELETE ... USING`・Issue #3981 の `MERGE` の 3 形を含む） × 本体 9 形 × （DDL のみ・DROP TABLE の後の `dropped` を足した形）を、簡易・拡張クエリの両方でオラクルと比べ、
 /// 発火件数・SQLSTATE・Tx の状態・部分適用の無さを絶対値で固定する（Issue #3772。#3737・#3770・#3771 の起点を含む）。
 #[test]
 fn body_reads_match_the_committed_ddl_oracle() {

@@ -255,7 +255,8 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
 /// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed`（2 つの印の和。#3726）を別に要求する。結線していない形は
 /// `false`（`0A000`。fail-closed）:
-/// - `UPDATE ... FROM`・`DELETE ... USING`（受け皿は #3694）・`MERGE`（#3533。独自の read txn を開く）
+/// - `MERGE` の元が部分クエリの形（#3691）・`EXPLAIN (VERBOSE)` の結合形と `MERGE`（#3694）。素の `EXPLAIN [ANALYZE]` の
+///   `UPDATE ... FROM`・`DELETE ... USING` は実表 source のみ Issue #3777 で、`MERGE` は元が実表の形のみ Issue #3778 で受理する
 /// - ビュー・matview を含む形（#3769）
 /// - 具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN の `EXPLAIN (VERBOSE)`（#3776 の対象外。受け皿は #3694）
 ///
@@ -326,7 +327,21 @@ fn explain_allowed_after_ddl_inner(
     use crate::sql::explain_dml::ExplainDml;
     use crate::sql::insert_explain::ExplainInsertTarget;
     let target_ok = |t: &crate::sql::allowlist::ExplainTarget| explain_target_allowed(t, analyze);
-    let dml_ok = |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
+    // Issue #3777: 素の `EXPLAIN`・`EXPLAIN ANALYZE` は結合形（実表 source のみ）も受理する。`EXPLAIN (VERBOSE)` は
+    // `verbose_lines` が確定済みカタログを読むため述語形だけ（`dml_verbose_ok`。受け皿は #3694）。
+    let dml_ok = |d: &ExplainDml| match d {
+        ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
+        ExplainDml::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
+        ExplainDml::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
+        // Issue #3778: `EXPLAIN [ANALYZE] MERGE` は元が実表の形だけ受理する（共有 write txn から束縛・計画する）。
+        // 元が部分クエリの形は閉じたまま（受け皿は #3691。本体の腕より狭い）。ビュー対象・ビュー元は構文の段で区別できず、
+        // `bind_merge_stmt_in_writer` が固定文言の `0A000` で拒否する。
+        ExplainDml::Merge(v) => {
+            matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
+        }
+    };
+    let dml_verbose_ok =
+        |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
     // Issue #3722: `INSERT ... SELECT` は内側 SELECT が本体と同じ許可判定を通る形だけ受理する。
     let insert_ok = |t: &ExplainInsertTarget, analyze: bool| match t {
         ExplainInsertTarget::Values(_) => true,
@@ -355,12 +370,12 @@ fn explain_allowed_after_ddl_inner(
                     && !matches!(t, crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some())
                     && !explain_target_is_cte_route(t)
             }
-            ParsedSql::ExplainDml(d) => dml_ok(d),
+            ParsedSql::ExplainDml(d) => dml_verbose_ok(d),
             _ => false,
         },
         ParsedSql::ExplainAnalyze(ea) => explain_target_allowed(&ea.target, true),
-        // 実行時は `execute_in_active_txn_inner` が内側の DML へ `check_post_ddl_statement`・`check_post_ddl_triggers` を
-        // 再適用するため、トリガ付きの表は書き込みの前に `0A000` になる。
+        // 実行時は `execute_in_active_txn_inner` が内側の DML へ `check_post_ddl_statement` だけを再適用する。
+        // トリガは事前に判定せず実行本体が発火する（Issue #3737・#3979〜#3981。事前拒否の関数は #3983 で撤去）。
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
             ExplainAnalyzeDmlTarget::Dml(d) => dml_ok(d),
             ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t, true),
@@ -494,6 +509,76 @@ fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> b
         .all(|s| matches!(s, crate::sql::allowlist::DmlFromSource::Table))
 }
 
+/// 定数 SELECT で `current_schema()`・`current_schemas()` を使うか（Issue #3748。`INSERT ... SELECT` の内側の判定用）。
+fn stmt_uses_schema_fn(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::ConstSelect(v) if crate::sql::const_select::uses_schema_fn(v))
+}
+
+/// `EXPLAIN [ANALYZE] INSERT` の内側 SELECT が `current_schema()`・`current_schemas()` を含むか（Issue #3748）。
+fn explain_insert_uses_schema_fn(t: &crate::sql::insert_explain::ExplainInsertTarget) -> bool {
+    use crate::sql::insert_explain::ExplainInsertTarget;
+    match t {
+        ExplainInsertTarget::Values(_) => false,
+        ExplainInsertTarget::Select { insert, .. } => stmt_uses_schema_fn(&insert.query),
+    }
+}
+
+/// 空の SCHEMA を足しただけの Tx（`schema_added` のみ。削除・改名・要素つき作成・保護対象 DDL・名前を消す DDL を
+/// 伴わない）で受理する形の許可ゲート（Issue #3748。SQL-80・TABLE-27 のポインタ。親 #3700）。
+///
+/// 新しい SCHEMA は空で、この Tx が writer を持つ間は他セッションが commit できないため、既存の関係の名前解決は
+/// 確定済みカタログのままで変わらない。受理するのは SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・
+/// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
+/// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`）・データ変更 CTE・`setval`/`lastval`・CTAS・SCHEMA 以外の
+/// `CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま（受け皿は #3700・#3713・#3699。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
+/// FROM なし SELECT は、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
+/// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
+fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
+    use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
+    use crate::sql::explain_dml::ExplainDml;
+    let dml_simple = |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
+    match parsed {
+        ParsedSql::CreateSchema(_)
+        | ParsedSql::DropSchema(_)
+        | ParsedSql::AlterSchema(_)
+        | ParsedSql::Transaction(_)
+        | ParsedSql::SetTransaction(_)
+        | ParsedSql::Insert(_)
+        | ParsedSql::Update(_)
+        | ParsedSql::Delete(_)
+        | ParsedSql::Truncate(_)
+        // Issue #3749: 同じ Tx で足した SCHEMA の配下への `CREATE TABLE`・`CREATE TYPE`（ENUM）。作成先の解決は
+        // 解析段・実行腕とも共有 write txn から引く（`EngineCore::schema_added_creation_src`）。作成後は SCHEMA が
+        // 空でなくなるため、後続文は `schema_added_then_populated` の印で絞る（`check_post_ddl_statement`）。
+        | ParsedSql::CreateTable(_)
+        | ParsedSql::CreateType(_)
+        | ParsedSql::ExplainAnalyze(_)
+        | ParsedSql::Statement(Statement::Explain(_)) => true,
+        // 内側が `current_schema()`・`current_schemas()` を含む定数 SELECT の `INSERT ... SELECT`・`EXPLAIN INSERT`
+        // も、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
+        ParsedSql::InsertSelect(v) => !stmt_uses_schema_fn(&v.query),
+        ParsedSql::ExplainInsert(t) => !explain_insert_uses_schema_fn(t),
+        ParsedSql::ExplainDml(d) => dml_simple(d),
+        ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
+            ExplainAnalyzeDmlTarget::Dml(d) => dml_simple(d),
+            ExplainAnalyzeDmlTarget::Insert(t) => !explain_insert_uses_schema_fn(t),
+        },
+        ParsedSql::ExplainJson(inner) | ParsedSql::ExplainVerbose(inner) => {
+            schema_added_allows(session, inner)
+        }
+        ParsedSql::Statement(stmt) => {
+            if is_session_variable_statement(stmt) {
+                return true;
+            }
+            match stmt {
+                Statement::ConstSelect(v) => !crate::sql::const_select::uses_schema_fn(v),
+                read => post_ddl_top_level_read_allowed(session, read),
+            }
+        }
+        _ => false,
+    }
+}
+
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
 ///
 /// 許可するのは、本モジュールが受理する DDL・Tx 制御・セッション変数の `SET`/`SHOW`・結線を済ませた
@@ -508,6 +593,10 @@ fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> b
 /// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
 /// `DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。Issue #3549）と、`DROP VIEW`（matview を道連れに
 /// しない CASCADE を含む。Issue #3720）は閉じず、重ね見が消えた表・ビューを「無い」とする。
+/// 空の SCHEMA を足しただけの Tx（`schema_added` のみ）は、[`schema_added_allows`] が列挙した形だけを通して後続の判定へ進める
+/// （Issue #3748。SELECT・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系。`schema_reshaped` や `guarded`・
+/// `removed` との組み合わせは従来どおり SCHEMA の文言で閉じる）。後続の腕の `!schema_changed` は、開かない形（結合 DML・
+/// データ変更 CTE・CTAS・DDL）の多重防御として残す（ゲートが先に閉じるため、`schema_added` のみの Tx では到達しない）。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、対象の名前・存在を含めない。
 pub(super) fn check_post_ddl_statement(
     session: &SessionState,
@@ -521,6 +610,11 @@ pub(super) fn check_post_ddl_statement(
     // Issue #3315: SCHEMA の DDL を積んだ後は、後続文の `search_path` の解決が確定済みカタログを読むため、
     // SCHEMA の DDL・`SET`/`SHOW` 以外を拒否する（暫定。受け皿は #3311）。
     let schema_changed = txn.ddl_schema_changed();
+    // Issue #3748: 空の SCHEMA を足しただけの Tx（`schema_added` のみ。SQL-80・TABLE-27 のポインタ）は、列挙した形に限り
+    // 受理する。削除・改名・要素つき作成（`schema_reshaped`）と、保護対象 DDL（`guarded`）・名前を消す DDL（`removed`）との
+    // 組み合わせは従来どおり早期拒否（SCHEMA の文言）へ倒す。
+    let added_only =
+        txn.ddl_schema_added() && !txn.ddl_schema_reshaped() && !txn.has_guarded_ddl() && !removed;
     // 一時表の経路（非永続の振り分け）は、`MERGE`・CTAS では受理しない（`UPDATE ... FROM`・`DELETE ... USING` の
     // 一時表だけの形は Issue #3970 で受理）。包みを外す前に判別する（外した後は永続表の文と区別できない）。
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
@@ -533,22 +627,53 @@ pub(super) fn check_post_ddl_statement(
     // 確定済みカタログの旧スキーマを見るため、SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW` 以外を
     // 拒否する（fail-closed。保護対象 DDL の分岐より先に適用する）。
     if schema_changed {
-        let allowed = match parsed {
-            ParsedSql::CreateSchema(_)
-            | ParsedSql::DropSchema(_)
-            | ParsedSql::AlterSchema(_)
-            | ParsedSql::Transaction(_)
-            | ParsedSql::SetTransaction(_) => true,
-            ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
-            _ => false,
-        };
-        return if allowed {
-            Ok(())
+        let allowed = if added_only {
+            // Issue #3749: 一時表の `CREATE TABLE` は受理しない（非修飾名が write txn から解決され、確定済みカタログの
+            // 一時表の解決とずれるため。fail-closed）。
+            schema_added_allows(session, parsed)
+                && !(temp_routed && matches!(parsed, ParsedSql::CreateTable(_)))
         } else {
-            Err(SqlSurfaceError::transaction_feature_not_supported(
-                "this statement is not supported after SCHEMA DDL inside a transaction block yet",
-            ))
+            match parsed {
+                ParsedSql::CreateSchema(_)
+                | ParsedSql::DropSchema(_)
+                | ParsedSql::AlterSchema(_)
+                | ParsedSql::Transaction(_)
+                | ParsedSql::SetTransaction(_) => true,
+                ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+                _ => false,
+            }
         };
+        // 許可ゲートを通った `added_only` の文は、後続の判定（`dropped`・形ごとの判定）へ進む。
+        if !allowed {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported after SCHEMA DDL inside a transaction block yet",
+            ));
+        }
+        if !added_only {
+            return Ok(());
+        }
+        // Issue #3749: 追加した SCHEMA の配下へ表・型を作った後は、後続文の未修飾名の解決（確定済みカタログの点照会）が
+        // その SCHEMA を飛ばして `public` の同名の表へ落ちうる（#3748 の「SCHEMA は空」の根拠が崩れる）。SCHEMA の DDL・
+        // Tx 制御・セッション変数の `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` だけを残し、他は固定文言の `0A000`
+        // （受け皿は #3700）。`search_path` の値では分けず無条件に閉じる（fail-closed）。
+        if txn.ddl_schema_added_then_populated() {
+            let still_open = match parsed {
+                ParsedSql::CreateSchema(_)
+                | ParsedSql::DropSchema(_)
+                | ParsedSql::AlterSchema(_)
+                | ParsedSql::Transaction(_)
+                | ParsedSql::SetTransaction(_)
+                | ParsedSql::CreateType(_) => true,
+                ParsedSql::CreateTable(_) => !temp_routed,
+                ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+                _ => false,
+            };
+            if !still_open {
+                return Err(SqlSurfaceError::transaction_feature_not_supported(
+                    "this statement is not supported after SCHEMA DDL inside a transaction block yet",
+                ));
+            }
+        }
     }
     // Issue #3746: SCHEMA 配下の表を DROP した後は、未修飾名が `public` の同名の表へ解決されうるため全面的に閉じる。
     if txn.ddl_schema_relations_dropped() {
@@ -585,8 +710,9 @@ pub(super) fn check_post_ddl_statement(
         };
     }
     let allowed = match parsed {
-        ParsedSql::CreateTable(_)
-        | ParsedSql::DropTable(_)
+        // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は受理する（作成先は共有 write txn で解決する）。
+        ParsedSql::CreateTable(_) | ParsedSql::CreateType(_) => !schema_changed || added_only,
+        ParsedSql::DropTable(_)
         | ParsedSql::AlterTable(_)
         | ParsedSql::CreateIndex(_)
         | ParsedSql::DropIndex(_) => !schema_changed,
@@ -598,10 +724,9 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::CreateSequence(_)
         | ParsedSql::DropSequence(_)
         | ParsedSql::AlterSequence(_)
-        | ParsedSql::CreateType(_)
         | ParsedSql::DropType(_) => !schema_changed,
         other if is_security_ddl(other) => true,
-        ParsedSql::Insert(_) => !removed && !schema_changed,
+        ParsedSql::Insert(_) => !removed,
         // Issue #3702: `setval`・`lastval` の実行本体は定義・ACL・存在を共有 write txn から読む（`sql::sequence_fn`）。
         // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SEQUENCE の
         // `RENAME TO`〔受け皿は #3782〕・他の `RENAME`。受け皿は #3693）。`DROP SEQUENCE`・RESTART の無いオプション変更は
@@ -616,7 +741,7 @@ pub(super) fn check_post_ddl_statement(
         // 集合返却関数・`USING PLAN` は構文の段の拒否で DDL の有無に依らない。`removed` の Tx は #3533 まで `0A000`、
         // `dropped` の Tx（#3549）は受理し、トリガは実行本体の発火に任せる（Issue #3771 で事前拒否を外した）。
         ParsedSql::InsertSelect(v) => {
-            !removed && !schema_changed && post_ddl_insert_select_inner_allowed(session, &v.query)
+            !removed && post_ddl_insert_select_inner_allowed(session, &v.query)
         }
         // Issue #3860: `CREATE TABLE ... AS` は、出力列の導出・ENUM の解決・内側の評価・名前の確認とも共有 write txn を読む
         // （`core/txn_ctas.rs`）。内側の形は構文段の後でしか分からないため、形のゲート（`check_post_ddl_ctas_inner`）は
@@ -628,34 +753,40 @@ pub(super) fn check_post_ddl_statement(
         // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、
         // データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。受け皿は #3533）は下の
         // `_ => false` で拒否したまま（データ変更 CTE は Issue #3967 で下の腕が受理する）。
-        ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => {
-            !removed && !schema_changed
-        }
+        ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => !removed,
         // Issue #3718: `UPDATE ... FROM` は、実表だけの形に限り簡易クエリで受理する。束縛（`execute_update_from_in_txn` が
         // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。ビュー source・
         // 一時表だけの形（非永続の振り分け）は Issue #3970 で受理する（一時コアが一時 DB の上で束縛・実行し、永続カタログの
-        // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は受理しておらず、書き込みの前に
-        // `check_post_ddl_triggers` が拒否する（受け皿は #3692）。拡張クエリも Issue #3827 で受理する（Describe は
+        // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は Issue #3979 で
+        // 受理し、実行本体に任せる。拡張クエリも Issue #3827 で受理する（Describe は
         // 重ね見で列を導く）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
         ParsedSql::UpdateFrom(v) => {
             !removed && !schema_changed && dml_sources_are_tables(&v.sources)
         }
         // Issue #3735: `DELETE ... USING` も同じ条件（実表だけ）で受理する。拡張クエリも Issue #3828 で受理し、Describe は
-        // 重ね見で列を導く。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは `check_post_ddl_triggers` が
-        // 書き込みの前に拒否する（受け皿は #3692）。
+        // 重ね見で列を導く。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは事前に判定せず、
+        // 実行本体が発火する（Issue #3980。事前拒否の関数は #3983 で撤去）。
         ParsedSql::DeleteUsing(v) => {
             !removed && !schema_changed && dml_sources_are_tables(&v.sources)
         }
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
-        // `resolve_from`）が持つ多重防御。部分クエリの元・ビュー対象は固定文言の `0A000`（受け皿は #3691）。トリガは
-        // `check_post_ddl_triggers` が閉じる（受け皿は #3692）。拡張クエリは Issue #3829 で受理する（Describe は
+        // `resolve_from`）が持つ多重防御。ビュー対象と、内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
+        // Issue #3981 で実行本体に任せた（事前拒否しない）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(v) => {
             !removed
                 && !schema_changed
                 && !temp_routed
-                && matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
+                && match &v.source {
+                    crate::sql::allowlist::MergeSource::Table(_) => true,
+                    // Issue #3972: 部分クエリの元は、内側が最上位の読み取りと同じ判定（[`post_ddl_read_allowed`]）を通る
+                    // ときだけ受理する。matview・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect` は外す（受け皿は #3691）。
+                    // 束縛は `bind_merge_stmt_in_writer` が同じ述語で多重防御する。
+                    crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
+                        post_ddl_read_allowed(session, query)
+                    }
+                }
         }
         // Issue #3967（SQL-63・SQL-80 のポインタ）: データ変更 CTE を受理する（拡張クエリは Issue #3969）。事前 3 段（外側の事前計画・
         // `RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの読み取りとも共有 write txn を読む
@@ -688,7 +819,7 @@ pub(super) fn check_post_ddl_statement(
             // Issue #3721: 表・索引を DROP した Tx（`dropped`）も #3550 と同じ `Writer` 経路で受理する。消えた表・ビューは
             // 解析段の重ね見と write txn の読み取りで `42P01`／`42P10`／`42704` になる。`EXPLAIN ANALYZE` の内側の DML は
             // 実行経路で許可リスト・トリガ判定を再適用する。形の列挙は変えない（残る形の受け皿は #3694）。
-            !removed && !schema_changed && explain_allowed_after_ddl(session, parsed)
+            !removed && explain_allowed_after_ddl(session, parsed)
         }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
@@ -705,7 +836,7 @@ pub(super) fn check_post_ddl_statement(
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
             | Statement::ShowHnswScanSetting(_) => true,
-            read if post_ddl_top_level_read_allowed(session, read) => !removed && !schema_changed,
+            read if post_ddl_top_level_read_allowed(session, read) => !removed,
             _ => false,
         },
         _ => false,
@@ -740,7 +871,12 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
     if txn.has_guarded_ddl() {
         return Err(after_guarded_ddl_unsupported());
     }
-    if txn.ddl_schema_changed() || txn.ddl_removed() || txn.ddl_schema_relations_dropped() {
+    // Issue #3749: 追加した SCHEMA の配下へ表・型を作った後の `COPY` は、未修飾名の解決が確定済みカタログを引くため閉じる。
+    if txn.ddl_schema_reshaped()
+        || txn.ddl_removed()
+        || txn.ddl_schema_relations_dropped()
+        || txn.ddl_schema_added_then_populated()
+    {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             POST_DDL_COPY_UNSUPPORTED,
         ));
@@ -774,7 +910,7 @@ pub(super) fn check_extended_copy_after_drop(
 /// 確定済みカタログや独自の read txn を読むため `false`（受け皿は #3533）。具体化 CTE・再帰 CTE は最上位だけが
 /// [`post_ddl_top_level_read_allowed`] で受理する（#3776）。`removed`・`schema_changed` の判定は
 /// 呼び出し元が行う。
-fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
+pub(super) fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     match stmt {
         Statement::Select(v) => v.using_plan().is_none(),
         Statement::Aggregate(_)
@@ -846,117 +982,6 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
         Statement::BufferedView(v) => post_ddl_materialized_cte_allowed(v),
         other => post_ddl_read_allowed(session, other),
     }
-}
-
-/// DDL 済みの Tx の `UPDATE ... FROM`（#3718）・`DELETE ... USING`（#3735）・`MERGE`（#3736。受け皿は #3692）が、
-/// トリガを発火しうるなら `0A000` で拒否する（Issue #3546）。結合実行器・MERGE の発火は未検証のため残す（fail-open 回避）。
-/// `INSERT ... VALUES` 起点は Issue #3770、`INSERT ... SELECT` 起点は Issue #3771 で事前拒否を外した。
-/// データ変更 CTE の副文は Issue #3968 で外した（副文は単独の DML と同じフォーム関数を共有 write txn で通り、発火は実行本体に
-/// 任せて DDL なしの Tx と同じ結果になる）。
-/// `TRUNCATE` 起点は Issue #3738 で、`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した: `TRUNCATE` の対象閉包・
-/// トリガの分類（`plan_truncate`）・発火は実行本体 `tenant::truncate_tables_unchecked` が同じ Tx の write txn から読み、
-/// 閉包の走査の中断の確認点も実行本体が持つ。`UPDATE`・`DELETE` 起点では
-/// トリガの計画・参照アクションの子表走査・本体の束縛と実行は同じ Tx の write txn を読む（`trigger::plan`・
-/// `TriggerWriteHandle`）ため、実行本体の発火に任せて DDL なしの Tx と同じ結果になる。`INSERT ... VALUES` 起点の発火も
-/// 本体の型解決・衝突検査・名前解決を write txn から読む（Issue #3719・#3770）。呼び出し元は `execute_in_active_txn_inner`
-/// （簡易クエリ・拡張 Execute・`EXPLAIN ANALYZE <DML>` の内側が共有）。
-///
-/// 判定は書き込みの前に、共有 write txn 上のトリガ・外部キーのカタログだけで行う（対象表と、外部キーの参照アクションで
-/// 波及しうる子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）。行数・
-/// 行の内容・他テナントや不可視の行には依存しないため、データによる応答差が出ない（0 件でも拒否する）。
-/// 外部キーの参照アクションは、トリガの実行計画と同じ規則で辿る（CASCADE は同じイベント、SET NULL・SET DEFAULT は UPDATE、
-/// NO ACTION・RESTRICT は何も起きない）。`WHEN` 付き・`UPDATE OF` 付きのトリガは、該当イベントを持てば数える（保守的）。
-/// トリガは自テナントの定義だけを引く。文言は文の種類だけで、表名・トリガの有無の詳細を含まない。
-pub(super) fn check_post_ddl_triggers(
-    tenant: &str,
-    txn: &SessionTransaction<'_>,
-    parsed: &ParsedSql,
-) -> Result<(), SqlSurfaceError> {
-    use crate::catalog::trigger::{list_triggers_in_txn, TriggerEvents};
-    if !txn.has_ddl() {
-        return Ok(());
-    }
-    // セッションの一時表へ振り分けた文は一時コアで実行する。一時表にトリガ・永続表からの外部キーは付けられないため、
-    // 永続側のトリガ判定の対象外（同名の永続表のトリガで誤って拒否しない）。
-    if let ParsedSql::SessionRouted(routed) = parsed {
-        if !routed.is_persistent() {
-            return Ok(());
-        }
-    }
-    let parsed = parsed.peel_session_route();
-    // (起点の表, 起点のイベント)
-    let (targets, op_bits): (Vec<String>, u8) = match parsed {
-        // Issue #3770: `dropped` の Tx の `INSERT ... VALUES`（`ON CONFLICT DO UPDATE` を含む）は事前拒否せず、実行本体の
-        // 発火に任せる。トリガの計画・本体の名前解決は write txn を読み（#3719）、確定させた世界と同じ結果になる。
-        // Issue #3771: `dropped` の Tx の `INSERT ... SELECT`（`ON CONFLICT DO UPDATE`・`EXPLAIN ANALYZE` を含む）も
-        // 事前拒否せず、実行本体の発火に任せる（`insert_select_exec` の書き込みは write txn を読む）。
-        // Issue #3718: `UPDATE ... FROM` は UPDATE のトリガの発火を受理していない（受け皿は #3692）ため、`dropped` に
-        // 依らず DDL 済みのすべての Tx で、対象表と外部キーの参照アクションで波及する子表に UPDATE のトリガがあれば
-        // 書き込みの前に拒否する。素の `UPDATE`（#3737）と違い、結合実行器の発火は本 Issue で検証していない。
-        ParsedSql::UpdateFrom(v) => (vec![v.target_table().to_string()], TriggerEvents::UPDATE),
-        // Issue #3735: `DELETE ... USING` も同様（受け皿は #3692）。DELETE のビットで、CASCADE の子の DELETE と
-        // SET NULL／SET DEFAULT の子の UPDATE のトリガを子表の走査が数える。結合実行器での発火は検証していない。
-        ParsedSql::DeleteUsing(v) => (vec![v.target_table().to_string()], TriggerEvents::DELETE),
-        // Issue #3736: `MERGE` も同様（受け皿は #3692）。WHEN 句に現れたイベント（DO NOTHING は含まない）のトリガを
-        // 対象表と参照アクションの波及先で数える。この腕が無いと許可リストを開いた瞬間にトリガ付きの表が素通りする（P0）。
-        ParsedSql::Merge(v) => (
-            vec![v.target_table().to_string()],
-            super::merge_exec::merge_trigger_event_bits(v),
-        ),
-        _ => return Ok(()),
-    };
-    let write_txn = txn.write_txn().ok_or_else(internal)?;
-    let rejected = || {
-        SqlSurfaceError::transaction_feature_not_supported(
-            "this statement is not supported on a table with triggers after DDL inside a transaction block yet",
-        )
-    };
-    // 書き込み側の写像（`TriggerFailed(FeatureNotSupported)` だけを固定文言の拒否にし、中断の `57014` などは
-    // 既存の写像のまま返す）。
-    let from_write = |e: crate::tenant::TenantWriteError| match e {
-        crate::tenant::TenantWriteError::TriggerFailed(SqlSurfaceError::FeatureNotSupported {
-            ..
-        }) => rejected(),
-        // カタログ読み取りのエラー（上限超過など）は `22000` の行不正へ化けさせず、表の参照用の既存の写像で返す
-        // （中断の `57014` もここで保たれる）。
-        crate::tenant::TenantWriteError::Catalog(e) => crate::catalog::table_lookup_error(e),
-        other => crate::sql::exec::map_write_error(other, "update"),
-    };
-    // トリガがカタログに 1 つも無ければ、外部キーの走査を含め以降を行わない（性能のための早期終了。応答は変わらない）。
-    if !crate::trigger::plan::any_triggers_exist(write_txn).map_err(&from_write)? {
-        return Ok(());
-    }
-    let has_trigger = |table: &str| -> Result<bool, SqlSurfaceError> {
-        let defs = list_triggers_in_txn(write_txn, tenant, table)
-            .map_err(crate::catalog::table_lookup_error)?;
-        Ok(defs.iter().any(|d| d.events.bits() & op_bits != 0))
-    };
-    for table in &targets {
-        crate::interrupt::check()?;
-        if has_trigger(table)? {
-            return Err(rejected());
-        }
-        // 外部キーの参照アクション（CASCADE=DELETE、SET NULL／SET DEFAULT=UPDATE。NO ACTION は何も起きない）で波及する
-        // 子表は、トリガの実行計画と同じ走査（イベントごとに訪問済みを持ち、自己参照・循環で止まる）に任せる。
-        // `INSERT` 自体は子表へ波及しない（`ON CONFLICT DO UPDATE` の UPDATE 分だけが波及する）。
-        let cascade_bits = op_bits & !TriggerEvents::INSERT;
-        if cascade_bits == 0 {
-            continue;
-        }
-        // 走査関数は `event == DELETE` の一致だけで DELETE と UPDATE を分けるため、`MERGE` のように UPDATE と
-        // DELETE が同居するビット和をそのまま渡すと UPDATE 走査になり、ON DELETE CASCADE／SET NULL の子表の
-        // トリガが素通りする（fail-open）。成分ごとに別々に走査して拒否を合成する。
-        for event in [TriggerEvents::UPDATE, TriggerEvents::DELETE] {
-            if cascade_bits & event == 0 {
-                continue;
-            }
-            crate::trigger::plan::reject_referential_child_triggers_interruptible(
-                write_txn, tenant, table, event,
-            )
-            .map_err(&from_write)?;
-        }
-    }
-    Ok(())
 }
 
 /// DDL を積んだ Tx で、刻印（Tx の版）を持たない文・版が食い違う文を実行してよいか判定する安全弁
@@ -1278,6 +1303,22 @@ impl EngineCore {
         }
     }
 
+    /// 内部キー（`#<id>.<name>`）の SCHEMA が、この Tx で新しく足したものか（確定済みカタログに無いか。Issue #3749）。
+    /// SCHEMA ID は再利用されず、writer を持つ間は他セッションが commit できないため、確定済みカタログに ID が
+    /// 無ければこの Tx の追加と判定できる。読み取りの失敗は fail-closed（`internal`）で返す。
+    pub(super) fn schema_key_added_in_txn(&self, key: &str) -> Result<bool, SqlSurfaceError> {
+        if !is_schema_key(key) {
+            return Ok(false);
+        }
+        use redb::ReadableDatabase;
+        let read = self.storage.db().begin_read().map_err(|_| internal())?;
+        match crate::catalog::namespace::ensure_key_schema_alive_in_txn(&read, key) {
+            Ok(()) => Ok(false),
+            Err(crate::catalog::CatalogError::TableNotFound(_)) => Ok(true),
+            Err(_) => Err(internal()),
+        }
+    }
+
     /// SCHEMA 配下の関係の作成先を、Tx の共有 write txn 上で判定し直す（Issue #3607。`require_creation_target` は
     /// 確定済みカタログを読むため、同じ Tx の `GRANT`・`REVOKE` や別セッションの確定を見落とす）。
     /// [`Self::recheck_schema_target_in_write_txn`] に USAGE と CREATE を要求し、不在を作成系の写像にした薄い包み。
@@ -1491,11 +1532,14 @@ impl EngineCore {
         match parsed {
             ParsedSql::CreateTable(stmt) => {
                 require_ddl(session, DdlStatementKind::CreateTable)?;
-                self.require_creation_target(
+                // Issue #3749: `schema_added` のみの Tx は、作成先の SCHEMA の照会を共有 write txn から行う
+                // （同じ Tx で足した SCHEMA を飛ばして `public` へ作らない多重防御）。
+                self.require_creation_target_with(
                     ctx,
                     session,
                     stmt.public_qualified,
                     &stmt.table_name,
+                    Self::schema_added_writer(txn)?,
                 )?;
                 let in_schema = is_schema_key(&stmt.table_name);
                 txn.ensure_writer(ctx)?;
@@ -1564,6 +1608,11 @@ impl EngineCore {
                             && self.auto_names_reuse_dropped(txn, &stmt.table_name, None)?));
                 if in_schema && !existing_noop {
                     txn.mark_schema_relation_created();
+                    // Issue #3749: この Tx で追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
+                    // 既存（確定済み）の SCHEMA への作成では立てない。
+                    if txn.ddl_schema_added() && self.schema_key_added_in_txn(&stmt.table_name)? {
+                        txn.mark_schema_added_then_populated();
+                    }
                 }
                 txn.mark_ddl_done(reused, Vec::new());
                 Ok(SqlOutcome::CreateTable(outcome))

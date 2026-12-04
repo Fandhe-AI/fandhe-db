@@ -795,7 +795,8 @@ fn schema_matview_entities_are_written_only_for_the_creator_tenant() {
     }
     let db = redb::Database::open(&path).expect("reopen");
     let rt = db.begin_read().expect("read");
-    let meta: TableDefinition<(&str, &[u8]), &[u8]> = TableDefinition::new("matview_entities");
+    let meta: TableDefinition<(&str, &[u8]), &[u8]> =
+        TableDefinition::new("matview_generation_entities");
     let table = rt.open_table(meta).expect("meta table");
     let (mut schema_entities, mut public_entities) = (0usize, 0usize);
     for e in table.iter().expect("iter") {

@@ -61,6 +61,8 @@ pub use temp_route::{PreparedRelationIdentity, SessionRoutedSql};
 mod ctas_exec;
 // 要素つき `CREATE SCHEMA` の実行本体（TABLE-27・Issue #3286）。
 mod matview_exec;
+// 1 文脈の実体化ジョブの本体（TABLE-42・Issue #3940。結線は #3941）。
+mod matview_job;
 // 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
 mod refresh_param_diag;
 mod row_lock_exec;
@@ -107,9 +109,18 @@ mod read_set_tests;
 // ダンプの matview 列構成検査がスナップショットを読むこと（Issue #3097）。
 #[cfg(test)]
 mod matview_dump_snapshot_tests;
+// 1 文脈の実体化ジョブを 3 テナントで検証する（TABLE-42・Issue #3940）。
+#[cfg(test)]
+mod matview_job_tests;
 // matview の世代・版が他テナントの CREATE で変わらず、利用者へ出ないこと（Issue #3936）。
 #[cfg(test)]
 mod matview_lineage_tests;
+// matview の実体のキーへの世代の組み込みと、読み取りの世代限定を 3 テナントで検証する（TABLE-42・Issue #3937）。
+#[cfg(test)]
+mod matview_generation_read_tests;
+// 世代の導入前の DB を開いたときの matview の実体の帰属を 3 テナントで検証する（TABLE-42・Issue #3938）。
+#[cfg(test)]
+mod matview_legacy_migration_tests;
 // matview の UNIQUE 索引の一意性の有効性の記録を SQL 経路で検証する（TABLE-42・Issue #3862）。
 #[cfg(test)]
 mod matview_unique_validity_tests;
@@ -139,6 +150,9 @@ mod txn_enum_path_lookup_tests;
 // Tx 内の search_path の SCHEMA 解決（sid・usage）で内部表の存在確認を共有する（SQL-80・Issue #3673）。
 #[cfg(test)]
 mod txn_schema_path_lookup_tests;
+// DDL 済みの Tx の UPDATE・DELETE 起点の 6 形で、外部キーの子表走査が実行本体の 1 回だけであることの固定（SQL-80・Issue #3983）。
+#[cfg(test)]
+mod trigger_walk_overlap_tests;
 // Tx 内の名前解決の残る内部表の走査・存在確認（重ね見のキー走査・修飾名の SCHEMA・ENUM）の共有（SQL-80・Issue #3706）。
 #[cfg(test)]
 mod txn_name_resolution_share_tests;
@@ -6364,6 +6378,52 @@ impl EngineCore {
         }
     }
 
+    /// 空の SCHEMA を足しただけの明示 Tx（`schema_added` のみ）で、修飾名 `schema.name` の SCHEMA 解決に使う共有
+    /// write txn を返す（Issue #3748。SQL-80・TABLE-27 のポインタ）。確定済みカタログは同じ Tx で足した SCHEMA を
+    /// 知らず、修飾名が `3F000` になって autocommit で先に作った世界と食い違うため。それ以外の Tx は `None`
+    /// （従来どおり確定済みカタログ。削除・改名・要素つき作成の Tx は許可ゲートが先に閉じる）。
+    /// 未修飾名の `search_path` 解決の読み取り源は、`CREATE TABLE`・`CREATE TYPE` だけ [`Self::schema_added_creation_src`] で writer にする（Issue #3749）。
+    /// それ以外の文は確定済みカタログのままで、SCHEMA が空の間だけ結果が同じ（作成後の後続文は許可ゲートが閉じる）。
+    pub(crate) fn schema_added_writer<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
+        if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
+            || !txn.ddl_schema_added_only()
+        {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(w)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::schema_resolver_for`] の、`writer` があればその共有 write txn から SCHEMA の ID と USAGE を引く版
+    /// （Issue #3748。[`Self::schema_added_writer`] が返す値を渡す）。自テナントのキーだけを引くため、他テナントの
+    /// 同名 SCHEMA へは解決されず、不在と同じ `None` になる（存在のオラクルにならない）。
+    pub(crate) fn schema_resolver_for_src<'a>(
+        &'a self,
+        ctx: &'a PolicyContext,
+        session: &'a crate::sql::mode::SessionState,
+        writer: Option<&'a redb::WriteTransaction>,
+    ) -> impl Fn(&str) -> Result<Option<u64>, crate::sql::allowlist::SqlSurfaceError> + 'a {
+        move |schema: &str| {
+            let Some(w) = writer else {
+                return self.schema_resolver_for(ctx, session)(schema);
+            };
+            let tenant = ctx.tenant_id();
+            let id = crate::catalog::namespace::schema_id_in_txn(w, tenant, schema)
+                .map_err(crate::catalog::table_lookup_error)?;
+            if let Some(id) = id {
+                crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+                    crate::catalog::privilege::schema_privileges_in_txn(w, tenant, id, &[role])
+                        .map_err(crate::catalog::table_lookup_error)
+                })?;
+            }
+            Ok(id)
+        }
+    }
+
     /// 解決済みの SCHEMA `schema_id` への USAGE を検査する（解決器・Bind の再検査・`search_path` の probe が
     /// 共有する唯一の呼び出し点）。
     pub(crate) fn check_schema_usage_for(
@@ -6483,6 +6543,23 @@ impl EngineCore {
         explicit_public: bool,
         created_name: &str,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        self.require_creation_target_with(ctx, session, explicit_public, created_name, None)
+    }
+
+    /// [`Self::require_creation_target`] の、`writer` があれば裸の名前の分岐の SCHEMA の照会を共有 write txn から
+    /// 行う版（Issue #3749。[`Self::schema_added_writer`] が返す値を渡す。`None` は従来どおり確定済みカタログ）。
+    /// 同じ Tx で足した SCHEMA は確定済みカタログに無く、`search_path` の先頭にあっても飛ばされて `public` へ作られる
+    /// fail-open になるため、`schema_added` のみの Tx の作成腕（表・ENUM 型）はこちらで多重防御する（解析段の書き換えを
+    /// 通らず裸の名前で届いた場合は固定文言の `0A000`）。`#` キーの分岐は確定済みを読むが、`ServerDdl` ゲートを通る
+    /// 主体は所有者相当で ACL を引かず、観測されない（権威ある判定は writer 取得後の再判定）。
+    pub(crate) fn require_creation_target_with(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        explicit_public: bool,
+        created_name: &str,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         // `schema.name` で明示修飾された作成（解決済みの内部キー `#<id>.<name>`。キーを作れるのは
         // 名前解決器だけ）は作成先が文中で確定しているので、`search_path` による作成先判定を飛ばす。
         if created_name.starts_with('#') {
@@ -6509,7 +6586,10 @@ impl EngineCore {
         // ここへ裸の名前のまま届いて作成先が自テナントの SCHEMA になるのは、解析時の書き換えを通らない経路
         // （構文語と衝突する名前・解析と実行の間の SCHEMA 作成の
         // 競合）。`public` へ黙って作らないよう、固定文言の `0A000` にする（fail-closed）。
-        let probe = |schema: &str| self.schema_id_requiring_usage(ctx, session, schema);
+        let probe = |schema: &str| match writer {
+            None => self.schema_id_requiring_usage(ctx, session, schema),
+            Some(w) => self.schema_resolver_for_src(ctx, session, Some(w))(schema),
+        };
         match crate::sql::search_path::creation_target(session, &probe)? {
             crate::sql::search_path::CreateTarget::Public => Ok(()),
             crate::sql::search_path::CreateTarget::Schema(_) => Err(
@@ -7368,10 +7448,10 @@ impl EngineCore {
                 insert_select_writer,
                 Self::merge_writer_target(&reparsed.dummy_parsed),
             ) {
-                (Some(w), Some(stmt)) => Self::describe_merge_writer(
+                (Some(w), Some(stmt)) => self.describe_merge_writer(
+                    session,
                     w,
                     stmt,
-                    session.udfs(),
                     &reparsed.where_equality_dummy_flags,
                 ),
                 // Issue #3969: DDL 済みの Tx の永続データ変更 CTE も、公告列を共有 write txn から導く（Describe と同じ読み取り源）。
@@ -7519,7 +7599,7 @@ impl EngineCore {
         if txn.has_ddl()
             && !txn.has_guarded_ddl()
             && !txn.ddl_removed()
-            && !txn.ddl_schema_changed()
+            && !txn.ddl_schema_reshaped()
         {
             txn.write_txn()
         } else {
@@ -7573,6 +7653,7 @@ impl EngineCore {
     /// 固定文言の `0A000` にする（fail-closed）。`check_post_ddl_statement` が MERGE を受理する状態は、すべて
     /// [`Self::insert_select_writer`] が writer を返す状態（`has_ddl && !guarded && !removed && !schema_changed`）に含まれる。
     fn describe_merge_in_txn_writer(
+        &self,
         session: &crate::sql::mode::SessionState,
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
@@ -7585,9 +7666,7 @@ impl EngineCore {
             return None;
         }
         Some(match Self::insert_select_writer(txn) {
-            Some(write_txn) => {
-                Self::describe_merge_writer(write_txn, stmt, session.udfs(), dummy_flags)
-            }
+            Some(write_txn) => self.describe_merge_writer(session, write_txn, stmt, dummy_flags),
             None => Err(
                 crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
                     "this statement is not supported after DDL inside a transaction block yet",
@@ -7696,12 +7775,42 @@ impl EngineCore {
                 ))
     }
 
+    /// `schema_added` のみの Tx の `CREATE TABLE`（CTAS・一時表を除く）・`CREATE TYPE` か（Issue #3749。SQL-80・TABLE-27 の
+    /// ポインタ）。同じ Tx で足した SCHEMA は確定済みカタログに無く、`search_path` の先頭にあっても飛ばされて次の要素
+    /// （`public` や別の SCHEMA）へ作成先が書き換わる fail-open になる。これらの文だけ、未修飾名の作成先・型名・外部キーの
+    /// 解決を共有 write txn から引く（解析段 2 か所〔簡易クエリの inline と拡張クエリの [`Self::writer_path_src`]〕が共有）。
+    /// それ以外の文と、`schema_reshaped`・`guarded`・`removed` を伴う Tx は従来どおり確定済みカタログで解決する
+    /// （許可ゲートが先に閉じる文脈）。
+    fn schema_added_creation_src<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+        tokens: &[crate::sql::lexer::Token],
+    ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
+        let creating = (crate::sql::allowlist::is_create_table_statement(tokens)
+            && !crate::sql::allowlist::is_create_table_as_statement(tokens)
+            && !crate::sql::allowlist::is_create_temp_table_statement(tokens))
+            || crate::sql::allowlist::is_create_type_statement(tokens);
+        if !creating
+            || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
+            || !txn.ddl_schema_added_only()
+        {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(PathSnap::Writer(w))),
+            _ => Ok(None),
+        }
+    }
+
     /// 明示 Tx の共有 write txn が未修飾名の解決の読み取り源になるか（`CREATE TABLE` で、Tx が DDL・書き込みで
     /// writer の内容を確定済みカタログと食い違わせているときだけ `Writer`。Issue #3547）。
     fn writer_path_src<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         prepared: &PreparedSql,
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
+        // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は SCHEMA DDL 後でも writer で解決する。
+        if let Some(src) = Self::schema_added_creation_src(txn, &prepared.tokens)? {
+            return Ok(Some(src));
+        }
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
             || !Self::uses_writer_type_resolution(&prepared.tokens)
@@ -7993,7 +8102,7 @@ impl EngineCore {
     ///
     /// - `prepared` の版が現在の Tx の版と一致する: 簡易クエリと同じ受理範囲で実行する。DDL 済みの Tx の
     ///   重ね見（write txn 上の表スキーマ）を実行区間に張り、受理の判定は `execute_in_active_txn_inner` の
-    ///   `check_post_ddl_statement`・`check_post_ddl_triggers` が簡易クエリと同じ関数で行う。
+    ///   `check_post_ddl_statement` が簡易クエリと同じ関数で行う。
     /// - 版が食い違う（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）portal、または DDL 済みの Tx で ACL の照会が要る主体の
     ///   文（#3744。運用者権限つきの束縛ロールは対象外）: DDL・Tx 制御・`SET`/`SHOW` 以外は固定文言の `0A000` で Tx を失敗にする
     ///   （古いスキーマで束縛した文を黙って実行しない。fail-closed）。
@@ -9630,7 +9739,16 @@ impl EngineCore {
         // parse が同じ（解決済みの）トークン列を見るよう、最初に行う。
         // 明示 Tx の再 Parse（`read_snap` あり）は、`BEGIN` 時点のスナップショットで SCHEMA を解決する
         // （live の最新カタログで引くと、BEGIN 後の RENAME・DROP SCHEMA と食い違う。Issue #3197）。
-        let probe_src = path.as_ref().and_then(|p| p.path_src);
+        // Issue #3748: 空の SCHEMA を足しただけの Tx は、修飾名の SCHEMA 解決を共有 write txn から行う
+        // （未修飾名の `search_path` の読み取り源 `path_src` は変えない）。
+        let qualified_writer = path
+            .as_ref()
+            .and_then(|p| p.overlay_probe)
+            .and_then(|o| o.qualified_schema_writer());
+        let probe_src = match qualified_writer {
+            Some(w) => Some(PathSnap::Writer(w)),
+            None => path.as_ref().and_then(|p| p.path_src),
+        };
         // 修飾名の SCHEMA 解決（`Writer`）と、続く `search_path` の解決で、SCHEMAS 等の内部表の存在確認を 1 回に
         // 共有するこの Parse ローカルのキャッシュ（Issue #3706）。Parse の間に write txn への書き込みは無い。
         let table_existence = crate::storage::read_source::TableExistenceCache::default();
@@ -11992,7 +12110,8 @@ impl EngineCore {
                     crate::sql::lock_table::validate_lock_structure_unresolved(&tokens)?;
                     return Err(crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction);
                 }
-                let resolver = self.schema_resolver_for(ctx, session);
+                let resolver =
+                    self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
                 // 明示トランザクションの writer 取得前は、読み取り文の検証・ビュー展開を
                 // `BEGIN` 時点のスナップショットのカタログで行う（Issue #2403）。
                 // 共有 write txn に未 commit の変更がある間（DDL 後など）は、未修飾名の型・SCHEMA の存在判定も
@@ -12004,6 +12123,12 @@ impl EngineCore {
                                 Some(PathSnap::Read(snap))
                             }
                             // 影響範囲を `CREATE TABLE` に絞る（GRANT・ポリシー等の名前解決は従来どおり確定済みカタログ）。
+                            // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は writer で解決する。
+                            crate::sql::transaction::TxnReadSource::Writer(w)
+                                if Self::schema_added_creation_src(txn, &tokens)?.is_some() =>
+                            {
+                                Some(PathSnap::Writer(w))
+                            }
                             crate::sql::transaction::TxnReadSource::Writer(w)
                                 if Self::uses_writer_type_resolution(&tokens)
                                     // `CREATE TABLE AS` の内側 SELECT は確定済みカタログで解決する（`writer_path_src` と同条件）。
@@ -12250,9 +12375,7 @@ impl EngineCore {
         // SQL-80・Issue #3313: 表・索引の DDL を積んだ Tx は、結線を済ませた種類の文だけを実行する
         // （暫定の許可リスト。受け皿は #3311）。writer・台帳・採番・カタログへ触れる前に拒否する。
         txn_ddl::check_post_ddl_statement(session, txn, parsed)?;
-        // Issue #3546: DDL 済みの Tx のうち、発火を検証していない形（UPDATE ... FROM・
-        // DELETE ... USING・MERGE）のトリガ発火は、書き込みの前に拒否する。
-        txn_ddl::check_post_ddl_triggers(ctx.tenant_id(), txn, parsed)?;
+        // トリガは事前に判定せず実行本体が発火する（Issue #3546 の事前拒否は #3737〜#3981 で外し、#3983 で撤去した）。
 
         // SQL-37（Issue #1586）: 読み取り文は文の開始時刻とトランザクション開始時刻を確定する
         // （`Active` なのに開始時刻が無い場合は fail-closed の `Internal`）。
@@ -13347,7 +13470,7 @@ impl EngineCore {
             );
         }
         // Issue #3829: DDL 済みの Tx の永続 `MERGE` も同じく、列を共有 write txn から導く（Execute と同じ束縛）。
-        if let Some(r) = Self::describe_merge_in_txn_writer(session, txn, parsed, &[]) {
+        if let Some(r) = self.describe_merge_in_txn_writer(session, txn, parsed, &[]) {
             return r;
         }
         // Issue #3969: DDL 済みの Tx の永続データ変更 CTE も同じく、列を共有 write txn から導く。
@@ -13552,7 +13675,7 @@ impl EngineCore {
                 );
             }
             // Issue #3829: DDL 済みの Tx の永続 `MERGE` は列を共有 write txn から導く（`$n` のダミーフラグを渡す）。
-            if let Some(r) = Self::describe_merge_in_txn_writer(
+            if let Some(r) = self.describe_merge_in_txn_writer(
                 session,
                 txn,
                 parsed,
@@ -14228,7 +14351,7 @@ impl EngineCore {
     /// 同じトランザクションを渡して列の導出を同じ時点にそろえる（Issue #3561）。
     ///
     /// `writer` は、DDL を積んだ Tx の `INSERT ... SELECT` の内側 SELECT を束縛するときだけ `Some`
-    /// （Issue #3548・SQL-80。呼び出し元は `bind_insert_select`）。`Some` のとき、表スキーマは `snap`・最新の
+    /// （Issue #3548・SQL-80。呼び出し元は `bind_insert_select` と、Issue #3972 の `MERGE` の部分クエリの元の束縛〔`merge_subquery_schema`〕）。`Some` のとき、表スキーマは `snap`・最新の
     /// 確定済みスナップショットではなく共有 write txn から引き、重ね見には頼らない。読み取り源を write txn に
     /// 結線していない文の形（読み取り文以外・`USING PLAN`・再帰 CTE・評価後射影形ビュー・集合返却関数・
     /// matview など。具体型のスナップショットを要する）は、確定済みカタログの古い内容で束縛しないよう
@@ -20528,7 +20651,7 @@ impl EngineCore {
         if let Some(plan) = self.begin_copy_temp(ctx, session, Some(&mut *txn), sql)? {
             return Ok(plan);
         }
-        let resolver = self.schema_resolver_for(ctx, session);
+        let resolver = self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
         // 未修飾名の解決は修飾名の解決より前（明示修飾 `public.t` を再解決しない。Issue #3196）。
         let copy_tokens = {
             let snap = if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
@@ -20556,6 +20679,8 @@ impl EngineCore {
                 },
             )?
         };
+        // write txn を借りる解決器をここで手放す（以降の `txn` の可変借用と重ねない。Issue #3748）。
+        drop(resolver);
         // `COPY FROM`（書き込み）の検証・schema lookup は読み取りではないので読み取り集合へ記録しない
         // （記録すると write-only の COPY が先行 read 扱いになり、BEGIN 後の可視 commit で `40001` に
         // なる。#2405。`LOCK TABLE` の存在確認・INSERT の writer 先取りと同じ扱い）。関数末尾まで有効。

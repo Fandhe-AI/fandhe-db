@@ -921,6 +921,9 @@ impl Storage {
         // ため、ここでは移行せず、`enable_change_log` が有効化の直後（記録される状態）で移行する。
         if !on_disk {
             crate::catalog::legacy_id_migration::migrate_legacy_ids(&storage)?;
+            // 世代の導入前の matview の実体を現行定義の世代へ帰属させる（TABLE-42・Issue #3938）。同じ理由で
+            // 変更ログ有効の DB では `enable_change_log` が有効化の直後に行う。
+            crate::catalog::materialized::migration::migrate_matview_generations(&storage)?;
         }
         // 移行の commit は記録対象外（open 前にセッションは存在しない）。ここから記録を始める。
         if let Some(log) = storage.commit_log.as_ref() {
@@ -1283,7 +1286,11 @@ impl Storage {
                 // 移行の commit が記録されるには変更ログが有効でなければならないため、有効化の後に行う。
                 // 失敗したら有効化を取り消す（`Err` を返した `Storage` は有効扱いにしない。識別子は
                 // 永続化済みなので、書き込みは「有効にしていない起動」として拒否されたままになる）。
-                if let Err(e) = crate::catalog::legacy_id_migration::migrate_legacy_ids(self) {
+                if let Err(e) = crate::catalog::legacy_id_migration::migrate_legacy_ids(self)
+                    .and_then(|_| {
+                        crate::catalog::materialized::migration::migrate_matview_generations(self)
+                    })
+                {
                     self.change_log = None;
                     return Err(e);
                 }

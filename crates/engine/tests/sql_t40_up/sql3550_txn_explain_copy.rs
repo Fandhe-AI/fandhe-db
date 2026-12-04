@@ -552,7 +552,8 @@ fn unwired_forms_after_ddl_are_rejected_with_0a000() {
         .expect("create");
     // (ラベル, 積む DDL)。
     let setups: [(&str, &[&str]); 2] = [
-        ("schema", &["CREATE SCHEMA sx"]),
+        // 要素つき作成は `schema_reshaped`（空の SCHEMA を足しただけの形は Issue #3748 で受理に変わった）。
+        ("schema", &["CREATE SCHEMA sx CREATE TABLE sxt (k INTEGER)"]),
         ("guarded", &["CREATE ROLE rx"]),
     ];
     core.execute_sql_in_session(
@@ -804,10 +805,9 @@ fn explain_insert_select_after_ddl_is_accepted() {
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
-/// 結合形 `UPDATE ... FROM` の `EXPLAIN` は DDL 済みの Tx で `0A000`（独自の read txn を開く形）。
-// tracked: #3533
+/// 結合形 `UPDATE ... FROM` の `EXPLAIN` は DDL 済みの Tx で受理する（Issue #3777。write txn から計画する）。
 #[test]
-fn explain_update_from_after_ddl_is_rejected_with_0a000() {
+fn explain_update_from_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql3550-explain-update-from");
     let mut session = ddl_session();
     let mut txn = ddl_tx(&core, &mut session);
@@ -817,16 +817,13 @@ fn explain_update_from_after_ddl_is_rejected_with_0a000() {
         &mut txn,
         "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
     );
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "EXPLAIN UPDATE t SET body = u.body FROM u WHERE t.id = u.id"
-        ),
-        "0A000"
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "EXPLAIN UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
     );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    assert_ne!(txn.status(), TransactionStatus::Failed);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 

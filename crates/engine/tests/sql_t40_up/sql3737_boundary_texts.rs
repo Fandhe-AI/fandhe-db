@@ -364,7 +364,13 @@ fn statements_after_trigger_privilege_role_and_schema_ddl_stay_closed() {
     let security_text = "0A000|not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
     let _ = (schema_text, security_text);
     for (label, ddl, who_bound, want) in [
-        ("create-schema", "CREATE SCHEMA s2", false, schema_text),
+        // 要素つき作成は `schema_reshaped`（空の SCHEMA を足しただけの形は Issue #3748 で受理に変わった）。
+        (
+            "create-schema",
+            "CREATE SCHEMA s2 CREATE TABLE zt (k INTEGER)",
+            false,
+            schema_text,
+        ),
         ("grant", "GRANT SELECT ON s.t TO ra", true, security_text),
         ("create-role", "CREATE ROLE rz", true, security_text),
         (

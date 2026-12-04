@@ -2721,6 +2721,19 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テストは `sql3776_txn_explain_cte.rs`（engine）・`sql3776_txn_explain_cte.rs`（wire-server）。設計記録は `explicit-transaction.md` の「#3776 の実装記録」。
 - 対象外: VERBOSE と PG17 照合は #3694、ビュー・matview は #3769、`removed`・`schema_changed`・guarded は #3693・#3700・#3713。
 
+## Issue #3937（matview の実体のメタと行表のキーへ世代を組み込み、読み取りを現行の世代に限る。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。利用者から見える挙動は、世代の導入前の DB を開き直すまでの間を除いて変えない（開き直すと #3938 の移行が帰属させる）。
+
+- 追加: `catalog/materialized/entity_location.rs`。実体の置き場所を (名前, 世代, 文脈キー) で決める唯一のモジュール。メタは新しい表 `matview_generation_entities`（キーは (名前, `[世代 u64 BE][文脈キー]`)、値は v2 の `[2][版][件数]`）、行表は `matview_rows/{名前}/{世代}`。型の組は既存のままなので変更ログ・バックアップ・PITR・レプリケーションの一覧は変わらない。旧レイアウト（`matview_entities`・`matview_rows/{名前}`）は読まず・書かず、消す経路・整合検査・一意性の走査だけが触れる
+- 読み取り（#3937 単体の段階。世代 0 と旧レイアウトの最終の挙動は下の #3938 の節）: 現行の世代のキーだけを読む。`populated` が偽なら実体を見る前に全文脈で `55000`。世代が違う実体・世代 0 は物理的に残っていても読まない。メタ v2 の範囲外（長さ・形式・版・件数）は行を返さず `CorruptSchema`
+- 書き込み・削除: 実体を書く 2 経路が現行の世代・版のキーへ書く。世代 0 への書き込みは固定文言の `CorruptSchema`（`XX000`）。消す経路（`WITH NO DATA`・DROP・連鎖削除・`DROP SCHEMA ... CASCADE`）は現行の世代と旧レイアウトを同じ txn で消す
+- 周辺: 一意性の有効性の関門を現行の世代のメタにした。整合検査は世代の違う行表・非正規の世代を孤児として名前だけで報告する。論理ダンプの分類に新しいメタ表を加えた
+- テスト: `materialized/entity_location/tests.rs`・`materialized/tests.rs`・`core/matview_generation_read_tests.rs`（alice・bob・carol）・`core_misc/integrity_check.rs`。`55000` の固定テストに `intentional:` の注記を付けた
+- 設計記録: `matview-materialization-boundary.md` の 5.1 に実装の記録（キーの形の選択理由と #3938 への受け渡し）を追記
+- 注意: #3937 単体では世代の導入前の DB が読めない（`55000`・`REFRESH ... WITH DATA` は `XX000`）段階だった。#3938 と同じ PR で入れ、最終の挙動は読み取りが移行前でも旧レイアウトを読み取り専用で読める（書き込みは移行まで拒否）。下の #3938 の節を参照
+- 対象外: 旧レイアウトの実体の帰属（移行）は #3938、版の更新は #3943、世代の更新と一意性の有効性の状態表のキーの扱いは #3948、実体の削除の掃除要求への置き換えは #3947、掃除待ちの世代の孤児報告の扱いは #3946、定義・要求に属さない世代と旧レイアウトの起動時の回収は #3950、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限る件は #3865。
+
 ## Issue #3970（DDL 済みの Tx での一時表だけの `UPDATE ... FROM`・`DELETE ... USING`。SQL-53・SQL-80 のポインタ。親 #3691）
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。
@@ -2747,6 +2760,16 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テストは `sql3969_txn_dm_cte_extended.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3969 の実装記録」。
 - 対象外: トリガの発火は #3968 で受理済み、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713、一時表の経路は #3691。PG17 実機照合は未実施。
 
+## Issue #3866（test(engine): matview の一意索引の 3 テナントの越境を固定しセキュリティ監査を通す。親 #3730。TABLE-42・RLS-10 (b) のポインタ）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。本番コードは変更しない（テストと設計記録のみ）。
+
+- 固定した内容: alice・bob・carol の 3 テナントで、(a) bob の文脈の重複・量によらず alice の `CREATE UNIQUE INDEX` の観測値（成否・SQLSTATE・文言・応答・確認点の数）が bob の実体が無い世界と一致（autocommit・明示 Tx）、(b) alice の文脈の重複は固定文言の `23505`、(c) carol・bob の `CONCURRENTLY` は各自の文脈の有効性だけで決まり無効は `55000`・plain REFRESH の後に通る、(d) 認証構成から外した文脈の旧実体が実行者に現れない、(e) 一意でない実体は適格にならず `ON CONFLICT` は 3 テナントとも `42809`、期限・切断の全位置の掃引、他文脈の行数の上限・文脈数の上限が実行者へ現れない。所要時間は確認点の数で比べ、壁時計は使わない。
+- テスト: `table_rls/table42_matview_unique_cross_tenant.rs`（既存の `table42_matview_index_drop.rs`・`core/matview_unique_validity_tests.rs` の固定は重複させない）。
+- 設計記録: `create-view.md`（索引・REFRESH CONCURRENTLY の方式・テスト）・`explicit-transaction.md`（VIEW の行）・`matview-materialization-boundary.md` の「#3866 の整合の確認結果」。#3850 の実行境界との整合を同節に記録した。
+- セキュリティ監査: テナント境界・漏えい・fail-closed・DoS・spec の転記の観点の確認結果は PR 本文に記録する。
+- 対象外: REFRESH 本体の全文脈の評価・旧実体の消去による所要時間と `57014` の出方（`refresh_body_still_evaluates_other_contexts_in_the_executors_statement` が現状を固定。`tracked: #3632`）、世代導入時の状態の世代化は #3632。
+
 ## Issue #3968（DDL 済みの Tx のデータ変更 CTE の副文のトリガ発火。簡易クエリ。SQL-63・SQL-80・TABLE-45 のポインタ。親 #3691）
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。
@@ -2755,3 +2778,139 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 許可リスト・`simple_query_only_after_ddl_form` は変えていない（`removed`・`schema_changed`・guarded・一時表は固定文言の `0A000` のまま）。
 - 新設テストは `sql3968_txn_dm_cte_triggers.rs`（engine）。設計記録は `explicit-transaction.md` の「#3968 の実装記録」。
 - 対象外: 拡張クエリは #3969、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕の撤去は #3692、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## Issue #3972（DDL 済みの Tx の `MERGE` の部分クエリの元。SQL-79・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_statement` の `Merge` の腕を、元が部分クエリでも内側が `post_ddl_read_allowed` を通るときに受理する形へ広げた。束縛（`bind_merge_stmt_in_writer`）は同じ述語で多重防御し、合成スキーマを共有 write txn から導く（`merge_subquery_schema` が読み取り源を取る）。Describe・Execute は同じ入口を通る。
+- matview・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect`・ビューを読む内側は固定文言の `0A000` のまま。
+- テストは `sql3736_txn_merge.rs` を拡張。設計記録は `explicit-transaction.md` の「#3972 の実装記録」。PG17 実機の再照合は未実施。
+- 対象外: matview 等の内側・一時表・ビュー対象・ビュー元は #3691、ビューを読む内側は #3769、トリガは #3692、`EXPLAIN` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## Issue #3939（matview の実体化待ちの印の永続形式と比較つきの部品、整合検査への追加。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・`core_api.snapshot`・CI 構成の変更なし。公開 API は `FindingKind` に 3 種（`MaterializationMarkOrphan`・`MaterializationMarkUndecodable`・`MaterializationMarkAheadOfDefinition`）を足した（`#[non_exhaustive]`）。
+
+- 別表 `matview_materialization_marks`（`catalog/materialized/materialization_marks.rs`）を `NOT_SCHEMA_TABLES` に登録した。鍵は（名前, `[世代 BE][文脈キー]`）、値は版・状態・TimeZone。立てる・比較つき削除・失敗への移行・上限つき列挙の 4 部品を、呼び出し元の write txn の中で動く形で入れた（誰も呼ばない。結線は #3940〜#3945）。
+- 決定（設計記録 `matview-materialization-boundary.md` 3.4 の実装の記録）: 再試行回数は実行器のメモリ、TimeZone は印の値（`datetime.rs` に永続形を追加）、`populated` は印より先に判定する定義の共有の門。
+- 整合検査は孤児・decode 不能・先行世代の印を種類と件数だけで報告する。
+- 新設テストは `materialization_marks/tests.rs`（単体）と `core_misc/integrity_check.rs` の結合テスト。
+- 対象外: 全表を横断する列挙・起動時の再開は #3942、掃除待ちの世代の印を孤児として報告しない扱いは #3946、DROP の掃除要求は #3947、`WITH NO DATA` の世代の更新は #3948。
+
+## Issue #3938（世代の導入前の matview の実体を現行定義の世代へ帰属させる open 時の移行。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。#3937 と同じ PR で入れる（#3937 だけでは既存 DB が読めなくなるため）。
+
+- 追加: `catalog/materialized/migration.rs`。`Storage::open_with_durability`（`legacy_id_migration` の直後。変更ログ有効の DB は `enable_change_log` の有効化の直後）が呼ぶ。v1 の定義ごとに 1 つの write txn で、先頭で v1 のままかを読み直し、新しい世代を払い出して v2 へ上げ、帰属の記録を 1 件書き、`note_ddl` と表単位の世代の bump を同じ txn で行って commit する。対象が無ければ write txn を開かない。
+- 対象の判定: v1 は常に対象。v2 の定義は、記録が無く・旧レイアウトのメタがあり・現行の世代の世代つきのメタが無いときだけ対象（世代の導入後・世代つきの実体の導入前の版が作った DB。世代は払い出し直さず今の世代へ帰属させ、定義は書き換えない）。
+- 書けない open: 変更ログ有効の DB は `open` で移行を書かない（LSN の欠落を作らない）。読み取り側は、記録が無くても帰属待ちの状態（旧レイアウトのメタあり・現行の世代の世代つきのメタなし）の旧レイアウトを読む（`legacy_readable_in`。書き込みを伴わない）。併存・孤児は読まない。世代 0（v1）の定義も旧レイアウトを読み取り専用で読める（書き込みは移行後に限り fail-closed のまま）。孤児の復活は、定義の挿入（`insert_def_in_txn`）が同名の旧レイアウトと記録を同じ txn で消して塞いだ（設計記録 5.2）。
+- 帰属の記録: 別表 `matview_legacy_attributions`（名前 → 世代。型は既存の `TableDefinition<&str, u64>`。`NOT_SCHEMA_TABLES` に登録）。読み取り（`read_materialized_view_in`・`tenant_has_entity_in`・一意性の有効性の関門）は、世代つきのメタが無く記録の世代が定義の世代と一致するときだけ、旧レイアウトのメタ・行表を読む。書き込みは常に世代つきのレイアウト。記録は旧レイアウトのメタを消す点（`delete_all_meta_with`）で一緒に消える。
+- 作業量は定義の件数に比例し、行・メタ・行表は書き直さない。定義の本体 bytes と `relation_revision` は変えず、指紋・portal の同一性も変わらない。
+- 失敗の扱い: decode できない定義は移行せず残す（`CorruptSchema`）。redb の I/O・txn のエラーは open を失敗させる。文言は固定で名前・テナント・値を含めない。定義の無い名前の旧レイアウト（孤児）は帰属させず、読み取りに現れない（回収は #3950）。
+- 整合検査: 世代 0 の定義の旧レイアウトは従来どおり帰属待ちで監査し、世代 1 以上の定義で記録と一致しない旧レイアウトの行表は孤児として名前だけで報告する。
+- テスト: `materialized/migration/tests.rs`（v1・v2 の帰属・冪等・孤児・壊れた定義・commit 前後の故障注入。変更ログ有効のオラクル試験で記録不能にならないよう、素の書き込みの fixture は `note_ddl` を呼ぶ）、`core/matview_legacy_migration_tests.rs`（alice・bob・carol の移行前後の読み取りの一致・REFRESH・DROP・論理ダンプの `REFRESH`・変更ログ有効の DB を有効化せず開いた読み取りと LSN の不変）。旧形式の DB は `test_support::revert_to_legacy_layout` で作る。
+- 設計記録: `matview-materialization-boundary.md` の 5.2 に実装の記録を追記。
+- 対象外: 旧レイアウトと孤児の起動時の回収は #3950、版の更新は #3943、世代の更新は #3948。
+
+## Issue #3977（DDL 済みの Tx の `MERGE` の中断・束縛ロール・世代キャッシュの固定。SQL-79・SQL-80・TABLE-45 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし（テストと設計記録のみ。実装は変えていない）。
+
+- 新設テストは `sql_t40_up` 束ね先の `sql3977_cancel.rs`（確認点・poll・期限切れの全位置の掃引）・`sql3977_roles.rs`（束縛ロールの行列・同じ Tx の `REVOKE`）・`sql3977_cache_reuse.rs`（ROLLBACK・`ROLLBACK TO` の後の世代の再利用と KNN）・`sql3977_common.rs`。いずれも 3 テナントの越境を含む。設計記録は `explicit-transaction.md` の「#3977 の実装記録」。
+- 対象外: ビューの元・ビュー対象は #3973・#3976、トリガは #3692、`EXPLAIN` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## Issue #3979（DDL 済みの Tx の `UPDATE ... FROM` のトリガ発火の受理。SQL-53・SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_triggers`（`core/txn_ddl.rs`）の `UpdateFrom` の腕を削除し、発火を実行本体に任せた。許可リストは不変。
+- 新設テストは `sql_t40_up` 束ね先の `sql3979_update_from_triggers.rs`（発火の行列・比較対象と同じ拒否・巻き戻し・中断・3 テナント）。`sql3718`・`sql80`・`sql3772` の既存テストを受理側へ更新。設計記録は `explicit-transaction.md` の「#3979 の実装記録」。
+- 対象外: `DELETE ... USING` は #3980、`MERGE` は #3981、`check_post_ddl_triggers` の撤去は #3983、`EXPLAIN` は #3694。
+
+## Issue #3980（DDL 済みの Tx の `DELETE ... USING` のトリガ発火の受理。SQL-53・SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_triggers`（`core/txn_ddl.rs`）の `DeleteUsing` の腕を削除し、発火を実行本体に任せた。許可リストは不変。
+- 新設テストは `sql_t40_up` 束ね先の `sql3980_delete_using_triggers.rs`（発火の行列・子表・比較対象と同じ拒否・拡張クエリの Parse 前後・巻き戻し・中断・3 テナント）。`sql3735`・`sql80`・`sql3772` の既存テストを受理側へ更新。設計記録は `explicit-transaction.md` の「#3980 の実装記録」。
+- 対象外: `MERGE` は #3981、`check_post_ddl_triggers` の撤去は #3983、`EXPLAIN` は #3694。
+
+## Issue #3981（DDL 済みの Tx の `MERGE` のトリガ発火の受理。SQL-79・SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_triggers`（`core/txn_ddl.rs`）の `Merge` の腕を削除し、発火を実行本体に任せた。腕が無くなった関数は no-op へ縮め、`merge_trigger_event_bits` を削除し、`reject_referential_child_triggers_interruptible` を `#[cfg(test)]` にした。許可リストは不変。
+- 新設テストは `sql_t40_up` 束ね先の `sql3981_merge_triggers.rs`（発火の行列・文トリガの順序・子表・比較対象と同じ拒否・拡張クエリの Parse 前後・巻き戻し・中断・再送・3 テナント）。`sql3736`・`sql3772` の既存テストを受理側へ更新。設計記録は `explicit-transaction.md` の「#3981 の実装記録」。
+- 対象外: `check_post_ddl_triggers` 等の撤去は #3983、`EXPLAIN ANALYZE MERGE` は #3694、ビュー・列挙外の部分クエリの元は #3691。
+
+## Issue #3940（1 文脈の実体化ジョブの本体。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `core/matview_job.rs` を新設し、1 文脈の実体化ジョブ（書く txn の中の再確認と、印の比較つきの消し込み）を入れた。`catalog/materialized.rs` に 1 文脈の入れ替え（`replace_context_entity_in_txn`）、`materialization_marks.rs` に印の点読み（`read_mark_in`）、`entity_location.rs` に世代つきメタの版の読み取りを足した。列の再検証は `matview_columns_still_match` へ切り出して REFRESH と共有した（挙動は不変）。
+- 本番からの呼び出しは無い（実行器は #3941）。設計記録は `matview-materialization-boundary.md` の 3.4・3.8 の「実装の記録（Issue #3940）」。
+- 新設テストは `core/matview_job_tests.rs`（3 テナント・再確認 4 条件・版の比較・縮小・列の不一致・行数上限・中断の抑止・SCHEMA 配下・commit 記録の `40001`）と、`catalog/materialized` 配下の入れ替え・点読みの単体テスト。
+- 対象外: 実行器は #3941、起動時の再開は #3942、REFRESH の版の打ち直しは #3943、CREATE の結線は #3944・#3945、掃除は #3946〜#3950。
+
+## Issue #3982（`dropped` の Tx の `INSERT`・`INSERT ... SELECT` のトリガ発火の中断・世代キャッシュ・束縛ロール・wire の固定。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし（テストと設計記録のみ。実装は変えていない）。
+
+- 新設テストは `sql_t40_up` 束ね先の `sql3982_cancel.rs`（文 5 形 × 簡易・拡張の確認点・poll・期限切れの全位置の掃引と基準の世界との一致）・`sql3982_roles.rs`（束縛ロールの行列・RLS・同じ Tx の `REVOKE`）・`sql3982_cache_reuse.rs`（ROLLBACK・`ROLLBACK TO` の後の世代の再利用と KNN）・`sql3982_common.rs`、`wire_proto` 束ね先の `sql3982_txn_dropped_insert_select_triggers.rs`（`INSERT ... SELECT`・拡張クエリ・3 テナント）。設計記録は `explicit-transaction.md` の「#3982 の実装記録」。
+- 対象外: `check_post_ddl_triggers` の撤去は #3983、`EXPLAIN ANALYZE INSERT` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## Issue #3983（DDL 済みの Tx のトリガの事前拒否 `check_post_ddl_triggers` の撤去と外部キー走査の重なりの固定。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 腕の無い no-op だった `check_post_ddl_triggers`（`core/txn_ddl.rs`）と呼び出し、テスト専用だった `reject_referential_child_triggers_interruptible` を撤去した。`reject_referential_child_triggers`（分割実行 DML）は残した。
+- `dependency.rs` の中断テストを `trigger/plan_walk_tests.rs` へ移した（本番の `FireRow` の走査の中断と、分割実行専用の拒否の固定）。
+- 新設テスト `core/trigger_walk_overlap_tests.rs`: UPDATE・DELETE 起点の 6 形で、DDL 済みの Tx の子表走査の確認点の回数が DDL なしの Tx と一致し、実行本体の 1 回分であることを固定した。実測値と変異確認は `explicit-transaction.md` の「#3983 の実装記録」。
+- 古くなったコメントと結合テストの `//!` を現状へ直した。過去の設計記録には解消した旨を追記した。
+- 親 #3692 の突合（`scripts/check_issue_closeout.sh 3692`）の結果: 終了コード 1（検出あり）。UNTRACKED 28 件・CLOSED-ONLY 37 件・CYCLE 3 件（#3737 と #3738、#3770 と #3771、#3979 と #3980）、`note: issue #3983 is still open`（本 Issue のマージ前のため想定どおり）。検出は close 済みの子 Issue の PR 本文の対象外節にあり、本 Issue では書き換えない。UNTRACKED・CLOSED-ONLY は人が判断し、親 #3692 を close する前に確認する（親へのコメントはユーザー承認が要るため未投稿）。
+- 対象外: `EXPLAIN ANALYZE` の中断は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## #3777 DDL 済みの Tx の `EXPLAIN [ANALYZE] UPDATE ... FROM`・`DELETE ... USING`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 許可リストを素の EXPLAIN・ANALYZE 用と VERBOSE 用に分け、結合形（実表 source のみ）を前者で受理した。`run_explain_dml` は結合形を共有 write txn から計画・束縛する（`Merge` の多重防御は残す）。
+- 新設テスト: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`、`wire_proto/sql3777_txn_explain_joined_dml.rs`。設計記録は `explicit-transaction.md` の「#3777 の実装記録」。
+- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE は #3694、多表は #3534。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
+
+## #3778 DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 許可リストで `EXPLAIN [ANALYZE] MERGE` を元が実表の形に限り受理し、`merge_explain_outcome` は共有 write txn から `bind_merge_stmt_in_writer` で束縛・計画する（木の組み立ては `ReadSource` 総称の共通関数）。VERBOSE・部分クエリの元・ビューは `0A000` のまま。
+- 新設テスト: `sql_t40_up/sql3778_txn_explain_merge.rs`。設計記録は `explicit-transaction.md` の「#3778 の実装記録」。
+- 対象外: 部分クエリの元・ビュー対象は #3691、VERBOSE は #3694、Describe は #3697、PG17 照合は #3698。キャンセル・世代キャッシュ・wire 層・トリガ発火の固定は未実施。
+
+## Issue #3946（matview の掃除要求の永続形式と、掃除待ちの世代を孤児として報告しない整合検査。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・`core_api.snapshot`・CI 構成の変更なし。公開 API は `FindingKind` に 3 種（`MatviewCleanupRequestUndecodable`・`MatviewCleanupRequestTargetsCurrentGeneration`・`MatviewCleanupPending`）を足した（`#[non_exhaustive]`）。
+
+- 別表 `matview_cleanup_requests`（`catalog/materialized/cleanup_requests.rs`）を `NOT_SCHEMA_TABLES` に登録した。鍵は（名前, `[世代 BE]`）、値は形式と不透明な再開位置。書く・点読み・上限つき列挙・整合検査用の走査を入れた（本番の結線は無い。#3947〜#3950）。
+- 整合検査は、要求のある世代の行表・印を孤児にしない。decode できない要求・現行以上の世代を指す要求は Error、掃除待ちの件数は Warning。旧レイアウトは帰属の記録の世代に要求があるときだけ覆う。
+- 滞留の可視化は整合検査の Warning（固定の表名と件数）とした。要求の件数に上限は置かない。設計記録 5.2 に決定と申し送り（#3947・#3948 の結線後は `findings.is_empty()` でなく `is_consistent()` で確かめる）を書いた。
+- 新設テストは `cleanup_requests/tests.rs`・`materialization_marks/tests.rs` への追加・`core_misc/integrity_check.rs`。
+- 対象外: DROP 系の結線と帰属の記録の扱いは #3947、`WITH NO DATA` は #3948、掃除ジョブは #3949、起動時の回収は #3950。
+
+## #3748 CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理（親 #3700）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `schema_added` のみの Tx（`schema_reshaped`・`guarded`・`removed` を伴わない）に、列挙した形（SELECT・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系・COPY）を受理する許可ゲート `schema_added_allows` を入れた。`current_schema()` 系は固定文言の `0A000`。
+- 修飾名の SCHEMA 解決を write txn から行う（簡易クエリ・COPY は `schema_resolver_for_src`、拡張 Parse は `NonTableProbe::qualified_schema_writer`）。`check_post_ddl_copy`・`insert_select_writer` は `schema_reshaped` だけを除外する。
+- 新設テスト: `sql_t40_up/sql3748_*.rs`、`wire_proto/sql3748_txn_schema_added.rs`。設計記録は `explicit-transaction.md` の「#3748 の実装記録」（カタログの読み取り箇所の表を含む）。
+- 対象外: 結合 DML・データ変更 CTE・CTAS・`current_schema()` の write txn 配線・エラー文言の表示用逆引き（`s.t` が `t` と出る差）は #3700、SCHEMA 以外の DDL は #3749、要素つき作成は #3701、権限系 DDL は #3713。
+
+## #3749 同じ Tx の CREATE SCHEMA 直後の CREATE TABLE・CREATE TYPE の受理（親 #3700）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE`（ENUM。CTAS・一時表を除く）を受理する。作成先の解決は、解析段（簡易クエリの inline と拡張クエリの `writer_path_src`。補助関数 `schema_added_creation_src`）と実行腕（`require_creation_target_with`）の両方で共有 write txn から行い、未修飾の作成が `public` や別の SCHEMA へ落ちないようにした（`search_path` の先頭の新しい SCHEMA へ作る）。
+- 作成後は SCHEMA が空でなくなるため、新しい印 `schema_added_then_populated`（単調・`ROLLBACK TO` で戻さない）を立て、SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` 以外（COPY を含む）を固定文言の `0A000` で閉じる。拡張クエリの Execute は #3607 の印のまま、最初の 1 文の作成だけ受理する。
+- 新設テスト: `sql_t40_up/sql3749_create.rs`・`sql3749_after.rs`、`wire_proto/sql3749_txn_schema_create.rs`、`transaction.rs` の単体テスト。既存 pin（`sql3726`・`sql3748_*`・`sql3861`・`sql80_txn_*`）を更新し、`tracked:` を #3699 または #3700 へ付け替えた。設計記録は `explicit-transaction.md` の「#3749 の実装記録」。
+- 対象外: 表・型以外の DDL は #3699、作成後の後続文の受理・CTAS・エラー文言の表示用逆引きは #3700、要素つき作成は #3701、権限系 DDL は #3713。束縛ロール 5 種の ACL の行列と、作成中の中断（新しい空の表の作成には確認点が無い）の掃引は未実施。

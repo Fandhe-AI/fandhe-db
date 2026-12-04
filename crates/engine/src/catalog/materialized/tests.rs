@@ -1,6 +1,10 @@
 //! TABLE-42 (2)(5)(6) のポインタ。matview の定義 codec・文脈単位の実体ストア・名前空間・
 //! 依存ガード・索引宣言・DROP を Storage 水準で検証する（SQL 表層の配線は `sql::ddl`・`core.rs`、
 //! Issue #1664〜#1667）。
+use super::test_support::{
+    current_rows_table, lineage_of, put_entity_raw, revert_to_legacy_layout,
+    revert_to_pre_keyed_layout,
+};
 use super::*;
 use crate::catalog::{ArrayType, CascadedObject, DropBehavior, EnumTypeDef, IndexDef, IndexKind};
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
@@ -273,10 +277,11 @@ fn drop_removes_everything_and_recreate_starts_empty() {
     let a = ctx("a");
     s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
         .expect("replace");
-    assert!(table_names(&s).iter().any(|n| n == "matview_rows/mv"));
+    let rows_table = current_rows_table(&s, "mv");
+    assert!(table_names(&s).contains(&rows_table));
     s.drop_materialized_view("mv").expect("drop");
     assert!(s.materialized_view_definition("mv").expect("d").is_none());
-    assert!(!table_names(&s).iter().any(|n| n == "matview_rows/mv"));
+    assert!(!table_names(&s).contains(&rows_table));
     s.create_materialized_view(&def("mv")).expect("recreate");
     assert_eq!(s.read_materialized_view("mv", &a).expect("r"), None);
     assert!(matches!(
@@ -293,12 +298,18 @@ fn corrupted_entities_fail_closed() {
     s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
         .expect("replace");
     let key = ContextKey::from_context(&a);
+    let loc =
+        entity_location::EntityLocation::at("mv", lineage_of(&s, "mv").generation).expect("loc");
+    let meta_key = loc.meta_key(&key);
     // メタの row_count を実際の行数と食い違わせる。
     let txn = s.begin_write_txn().expect("w");
     {
-        let mut meta = txn.open_table(MATVIEW_ENTITY_META_TABLE).expect("meta");
-        meta.insert(("mv", key.as_bytes()), encode_meta(5).as_slice())
-            .expect("ins");
+        let mut meta = txn.open_table(GENERATION_ENTITY_META_TABLE).expect("meta");
+        meta.insert(
+            ("mv", meta_key.as_slice()),
+            entity_location::encode_meta_v2(1, 5).as_slice(),
+        )
+        .expect("ins");
     }
     crate::storage::commit_log::note_ddl(&txn, "mv");
     bump_table_generation_in_txn(&txn, "mv").expect("bump");
@@ -313,10 +324,13 @@ fn corrupted_entities_fail_closed() {
         row_codec::encode_row(&schema, "b", Visibility::Private, &row("x", 1)).expect("enc");
     let txn = s.begin_write_txn().expect("w");
     {
-        let mut meta = txn.open_table(MATVIEW_ENTITY_META_TABLE).expect("meta");
-        meta.insert(("mv", key.as_bytes()), encode_meta(1).as_slice())
-            .expect("ins");
-        let name = matview_rows_table_name("mv");
+        let mut meta = txn.open_table(GENERATION_ENTITY_META_TABLE).expect("meta");
+        meta.insert(
+            ("mv", meta_key.as_slice()),
+            entity_location::encode_meta_v2(1, 1).as_slice(),
+        )
+        .expect("ins");
+        let name = loc.rows_table_name();
         let rows_def: MatviewRowsDef = TableDefinition::new(&name);
         let mut rows = txn.open_table(rows_def).expect("rows");
         rows.insert((key.as_bytes(), 0u64), foreign.as_slice())
@@ -972,7 +986,10 @@ fn unique_index_scan_ignores_other_contexts_corruption_and_count() {
     let other = ContextKey::from_context(&ctx("z"));
     let txn = s.begin_write_txn().expect("txn");
     {
-        let rows_table_name = matview_rows_table_name("mv");
+        let rows_table_name = match entity_location::resolve_in(&*txn, "mv").expect("resolve") {
+            entity_location::Resolved::At(loc, _) => loc.rows_table_name(),
+            _ => panic!("current generation expected"),
+        };
         let rows_def: MatviewRowsDef = TableDefinition::new(&rows_table_name);
         let mut t = txn.open_table(rows_def).expect("rows");
         t.insert((other.as_bytes(), 0u64), &[0xffu8, 0xff][..])
@@ -1132,4 +1149,419 @@ fn populated_rewrite_keeps_the_shape_validation_of_the_stored_definition() {
             .rows,
         vec![row("x", 1)]
     );
+}
+// --- 世代つきの実体（TABLE-42。Issue #3937。設計記録 `docs/design/matview-materialization-boundary.md` 3.6・5.1） ---
+
+fn raw_meta_value(s: &Storage, name: &str, context: &PolicyContext, value: &[u8]) {
+    let key = ContextKey::from_context(context);
+    let loc = entity_location::EntityLocation::at(name, lineage_of(s, name).generation)
+        .expect("location");
+    let txn = s.begin_write_txn().expect("w");
+    {
+        let mut meta = txn.open_table(GENERATION_ENTITY_META_TABLE).expect("meta");
+        meta.insert((name, loc.meta_key(&key).as_slice()), value)
+            .expect("ins");
+    }
+    crate::storage::commit_log::note_ddl(&txn, name);
+    bump_table_generation_in_txn(&txn, name).expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+#[test]
+fn entities_are_stored_under_the_current_generation_only() {
+    let (_g, _p, s) = open("mv-generation-keys");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    let lineage = lineage_of(&s, "mv");
+    assert_eq!(
+        current_rows_table(&s, "mv"),
+        format!("matview_rows/mv/{}", lineage.generation)
+    );
+    let tables = table_names(&s);
+    assert!(tables.contains(&current_rows_table(&s, "mv")));
+    // 旧レイアウトの名前は作らない。
+    assert!(!tables.iter().any(|n| n == "matview_rows/mv"));
+    assert!(!tables.iter().any(|n| n == "matview_entities"));
+    assert_eq!(
+        s.read_materialized_view("mv", &a)
+            .expect("read")
+            .map(|e| e.rows),
+        Some(vec![row("x", 1)])
+    );
+}
+
+// intentional: docs/design/matview-materialization-boundary.md
+// 3.6 の表（未実体化・世代不一致・populated 偽は固定文言の 55000）
+#[test]
+fn an_entity_left_by_an_older_generation_is_never_read() {
+    let (_g, _p, s) = open("mv-stale-generation");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let (a, b) = (ctx("a"), ctx("b"));
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("old", 1)])], 10)
+        .expect("replace");
+    let old_generation = lineage_of(&s, "mv").generation;
+    s.drop_materialized_view("mv").expect("drop");
+    s.create_materialized_view(&def("mv")).expect("recreate");
+    let new_generation = lineage_of(&s, "mv").generation;
+    assert_ne!(old_generation, new_generation);
+    s.replace_materialized_view_entities("mv", &[(b.clone(), vec![row("new", 2)])], 10)
+        .expect("replace");
+    // 掃除の済んでいない旧世代の実体（メタ・行）が物理的に残っても、現行の世代の読み取りは届かない。
+    put_entity_raw(&s, "mv", old_generation, 1, &a, &[row("old", 1)]);
+    assert_eq!(s.read_materialized_view("mv", &a).expect("read a"), None);
+    assert_eq!(
+        s.read_materialized_view("mv", &b)
+            .expect("read b")
+            .map(|e| e.rows),
+        Some(vec![row("new", 2)])
+    );
+}
+
+// intentional: docs/design/matview-materialization-boundary.md
+// 3.6 の表（未実体化・世代不一致・populated 偽は固定文言の 55000）
+#[test]
+fn an_unpopulated_definition_hides_every_context_even_with_a_current_entity() {
+    let (_g, _p, s) = open("mv-unpopulated-hides");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    s.clear_materialized_view_entities("mv").expect("clear");
+    // WITH NO DATA の後に、現行の世代へ実体が残っていても（部品で再現）読まない。
+    put_entity_raw(
+        &s,
+        "mv",
+        lineage_of(&s, "mv").generation,
+        1,
+        &a,
+        &[row("x", 1)],
+    );
+    assert_eq!(s.read_materialized_view("mv", &a).expect("read"), None);
+    assert_eq!(
+        s.read_materialized_view("mv", &ctx("b")).expect("read"),
+        None
+    );
+}
+
+#[test]
+fn entity_metadata_out_of_range_fails_closed_without_returning_rows() {
+    let (_g, _p, s) = open("mv-meta-range");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    let over_cap = MAX_RESULT_ROWS_HARD_CAP as u64 + 1;
+    let mut short = entity_location::encode_meta_v2(1, 1);
+    short.pop();
+    let cases: Vec<Vec<u8>> = vec![
+        // 版が 0・定義の版（1）より大きい。
+        entity_location::encode_meta_v2(0, 1),
+        entity_location::encode_meta_v2(2, 1),
+        // 件数が上限を超える。
+        entity_location::encode_meta_v2(1, over_cap),
+        // 旧形式（v1）の値・長さ不足。
+        entity_location::encode_legacy_meta(1),
+        short,
+        Vec::new(),
+    ];
+    for bad in cases {
+        raw_meta_value(&s, "mv", &a, &bad);
+        assert!(
+            matches!(
+                s.read_materialized_view("mv", &a),
+                Err(CatalogError::CorruptSchema(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    // 他の文脈は影響を受けず、実体が無いまま（`None`）。
+    assert_eq!(
+        s.read_materialized_view("mv", &ctx("b")).expect("read"),
+        None
+    );
+}
+
+#[test]
+fn a_pre_generation_definition_is_read_only_readable_unwritable_and_clearable() {
+    let (_g, _p, s) = open("mv-pre-generation");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    revert_to_legacy_layout(&s, "mv", &[(&a, &[row("x", 1)])]);
+    assert!(table_names(&s).iter().any(|n| n == "matview_rows/mv"));
+    // 読み取りは旧レイアウトを読み取り専用で読む（Issue #3938）。論理ダンプの判定も実体あり。実体の無い文脈は `None`。
+    let got = s
+        .read_materialized_view("mv", &a)
+        .expect("read")
+        .expect("entity");
+    assert_eq!(got.rows, vec![row("x", 1)]);
+    assert_eq!(
+        s.read_materialized_view("mv", &ctx("b")).expect("read"),
+        None
+    );
+    let rt = s.db().begin_read().expect("read");
+    assert!(tenant_has_entity_in(&rt, "mv", "a").expect("has"));
+    assert!(!tenant_has_entity_in(&rt, "mv", "b").expect("has"));
+    drop(rt);
+    // 実体を書く経路は固定文言の `CorruptSchema` で拒否する（部分書き込みを残さない）。
+    let err = s
+        .replace_materialized_view_entities("mv", &[(a.clone(), vec![row("y", 2)])], 10)
+        .expect_err("unattributed write");
+    assert!(matches!(&err, CatalogError::CorruptSchema(m)
+        if m == "materialized view entities are not attributed to a generation"));
+    assert!(!is_context_local_failure(&err));
+    let txn = s.begin_write_txn().expect("w");
+    let d = s
+        .materialized_view_definition("mv")
+        .expect("d")
+        .expect("def");
+    let res = write_context_entity_in_txn(&txn, &d, &a, &[row("y", 2)], &mut Vec::new(), 10, false);
+    assert!(matches!(res, Err(CatalogError::CorruptSchema(_))));
+    drop(txn);
+    // WITH NO DATA 相当は通り、旧レイアウトを消す。
+    s.clear_materialized_view_entities("mv").expect("clear");
+    assert!(!table_names(&s).iter().any(|n| n == "matview_rows/mv"));
+    let rt = s.db().begin_read().expect("read");
+    assert!(!meta_range_nonempty(&rt, LEGACY_ENTITY_META_TABLE, "mv", None).expect("meta"));
+}
+
+#[test]
+fn dropping_a_pre_generation_matview_removes_the_legacy_layout() {
+    let (_g, _p, s) = open("mv-pre-generation-drop");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    revert_to_legacy_layout(&s, "mv", &[(&a, &[row("x", 1)])]);
+    s.drop_materialized_view("mv").expect("drop");
+    assert!(!table_names(&s).iter().any(|n| n == "matview_rows/mv"));
+    let rt = s.db().begin_read().expect("read");
+    assert!(!meta_range_nonempty(&rt, LEGACY_ENTITY_META_TABLE, "mv", None).expect("meta"));
+    drop(rt);
+    // 同名で作り直しても旧実体は復活しない。
+    s.create_materialized_view(&def("mv")).expect("recreate");
+    assert_eq!(s.read_materialized_view("mv", &a).expect("read"), None);
+}
+
+#[test]
+fn unique_index_creation_scans_the_legacy_layout_of_a_pre_generation_matview() {
+    let (_g, _p, s) = open("mv-pre-generation-unique");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("k", 1)])], 10)
+        .expect("replace");
+    revert_to_legacy_layout(&s, "mv", &[(&a, &[row("k", 1), row("k", 2)])]);
+    let key_a = ContextKey::from_context(&a);
+    let err = s
+        .create_index_bound(
+            &scalar_index("ux", "mv", &["label"]).with_unique(true),
+            &[],
+            None,
+            None,
+            Some(&key_a),
+        )
+        .expect_err("duplicate in the legacy layout");
+    assert!(matches!(
+        err,
+        crate::catalog::CreateIndexError::Catalog(CatalogError::UniqueConstraintViolation)
+    ));
+    assert!(s.list_indexes().expect("list").is_empty());
+}
+
+#[test]
+fn unique_validity_requires_the_current_generation_meta() {
+    use unique_validity::{read_unique_validity, UniqueValidity};
+    let (_g, _p, s) = open("mv-validity-generation");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let (a, b) = (ctx("a"), ctx("b"));
+    s.create_index(&scalar_index("ux", "mv", &["label"]).with_unique(true))
+        .expect("index");
+    s.replace_materialized_view_entities(
+        "mv",
+        &[
+            (a.clone(), vec![row("x", 1)]),
+            (b.clone(), vec![row("y", 1)]),
+        ],
+        10,
+    )
+    .expect("replace");
+    let declared = s
+        .list_indexes()
+        .expect("list")
+        .into_iter()
+        .find(|d| d.name == "ux")
+        .expect("ux");
+    let rt = s.db().begin_read().expect("read");
+    let valid = |context: &PolicyContext| {
+        read_unique_validity(&rt, &declared, &ContextKey::from_context(context)).expect("validity")
+    };
+    assert_eq!(valid(&a), UniqueValidity::Valid);
+    assert_eq!(valid(&b), UniqueValidity::Valid);
+    assert_eq!(valid(&ctx("carol")), UniqueValidity::Invalid);
+    drop(rt);
+    // 世代が進んだ後（#3948 の更新を部品で再現）は、状態が残っていても、新しい世代のメタが無い文脈は Invalid。
+    let txn = s.begin_write_txn().expect("w");
+    let next = MatviewLineage {
+        generation: lineage_of(&s, "mv").generation + 1,
+        version: 1,
+    };
+    lineage::store_lineage_in_txn(&txn, "mv", next).expect("advance");
+    crate::storage::commit_log::note_ddl(&txn, "mv");
+    bump_table_generation_in_txn(&txn, "mv").expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    let rt = s.db().begin_read().expect("read");
+    for context in [&a, &b] {
+        assert_eq!(
+            read_unique_validity(&rt, &declared, &ContextKey::from_context(context))
+                .expect("validity"),
+            UniqueValidity::Invalid
+        );
+    }
+}
+#[test]
+fn clearing_the_current_generation_leaves_other_generations_untouched() {
+    let (_g, _p, s) = open("mv-clear-scope");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    let current = lineage_of(&s, "mv").generation;
+    // 現行より大きい別世代（`u64::MAX` を含む。小さい世代はカウンタ上ここでは作れない）の実体を残置する。
+    let others = [current + 1, current + 2, u64::MAX];
+    for generation in others {
+        put_entity_raw(&s, "mv", generation, 1, &a, &[row("other", 9)]);
+    }
+    s.clear_materialized_view_entities("mv").expect("clear");
+    let rt = s.db().begin_read().expect("read");
+    for generation in others {
+        assert!(
+            meta_range_nonempty(&rt, GENERATION_ENTITY_META_TABLE, "mv", Some(generation))
+                .expect("meta"),
+            "generation {generation} meta must remain"
+        );
+    }
+    assert!(
+        !meta_range_nonempty(&rt, GENERATION_ENTITY_META_TABLE, "mv", Some(current)).expect("meta")
+    );
+}
+
+#[test]
+fn create_unique_index_marks_validity_only_for_contexts_with_current_generation_meta() {
+    use unique_validity::{read_unique_validity, UniqueValidity};
+    let (_g, _p, s) = open("mv-mark-current");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let (a, b) = (ctx("a"), ctx("b"));
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    // b は別世代の実体だけを持つ（現行の世代のメタが無い）。
+    put_entity_raw(
+        &s,
+        "mv",
+        lineage_of(&s, "mv").generation + 1,
+        1,
+        &b,
+        &[row("y", 2)],
+    );
+    // 実行者の文脈ごとに作成を試す（現行の世代のメタを持たない b では有効にならない）。
+    let ux = scalar_index("ux", "mv", &["label"]).with_unique(true);
+    let key_b = ContextKey::from_context(&b);
+    s.create_index_bound(&ux, &[], None, None, Some(&key_b))
+        .map_err(|_| ())
+        .expect("index as b");
+    s.drop_index("ux").expect("drop");
+    let key_a = ContextKey::from_context(&a);
+    s.create_index_bound(&ux, &[], None, None, Some(&key_a))
+        .map_err(|_| ())
+        .expect("index as a");
+    let declared = s
+        .list_indexes()
+        .expect("list")
+        .into_iter()
+        .find(|d| d.name == "ux")
+        .expect("ux");
+    let rt = s.db().begin_read().expect("read");
+    let validity = |context: &PolicyContext| {
+        read_unique_validity(&rt, &declared, &ContextKey::from_context(context)).expect("validity")
+    };
+    assert_eq!(validity(&a), UniqueValidity::Valid);
+    assert_eq!(validity(&b), UniqueValidity::Invalid);
+}
+
+/// Issue #3940: 1 文脈の入れ替えは、その文脈の旧実体（縮小しても旧行を残さない）だけを置き換え、
+/// 他文脈のメタ・行・版には触れない。
+#[test]
+fn replace_context_entity_swaps_one_context_and_leaves_others_untouched() {
+    let (_g, _p, s) = open("mv-replace-one");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let (a, b, c) = (ctx("alice"), ctx("bob"), ctx("carol"));
+    let three = vec![row("x", 1), row("y", 2), row("z", 3)];
+    s.replace_materialized_view_entities(
+        "mv",
+        &[
+            (a.clone(), three.clone()),
+            (b.clone(), three.clone()),
+            (c.clone(), three.clone()),
+        ],
+        10,
+    )
+    .expect("populate");
+    let d = s
+        .materialized_view_definition("mv")
+        .expect("d")
+        .expect("def");
+    let txn = s.begin_write_txn().expect("txn");
+    replace_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], 10).expect("replace");
+    assert_eq!(
+        context_entity_version_in(&*txn, "mv", &ContextKey::from_context(&a)).expect("version"),
+        Some(lineage_of(&s, "mv").version)
+    );
+    // 1 文脈のジョブと同じく、実体を書く commit の前に足跡を積み、表世代を進める。
+    crate::storage::commit_log::note_row(&txn, "mv", "alice", Visibility::Private);
+    bump_table_generation_in_txn(&txn, "mv").expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    let ea = s
+        .read_materialized_view("mv", &a)
+        .expect("read")
+        .expect("a");
+    assert_eq!(ea.rows, vec![row("new", 9)]);
+    for other in [&b, &c] {
+        let e = s
+            .read_materialized_view("mv", other)
+            .expect("read")
+            .expect("entity");
+        assert_eq!(e.rows, three);
+    }
+}
+
+/// Issue #3940: 旧レイアウトが帰属待ちの状態では、書かずに固定文言の `CorruptSchema` で拒否する
+/// （1 文脈だけ世代つきのメタを書いて他の全文脈の旧実体を読めなくしない）。
+#[test]
+fn replace_context_entity_refuses_while_legacy_layout_is_pending() {
+    let (_g, _p, s) = open("mv-replace-pending");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let (a, b) = (ctx("alice"), ctx("bob"));
+    s.replace_materialized_view_entities(
+        "mv",
+        &[
+            (a.clone(), vec![row("x", 1)]),
+            (b.clone(), vec![row("y", 2)]),
+        ],
+        10,
+    )
+    .expect("populate");
+    revert_to_pre_keyed_layout(&s, "mv", &[(&a, &[row("x", 1)]), (&b, &[row("y", 2)])]);
+    let d = s
+        .materialized_view_definition("mv")
+        .expect("d")
+        .expect("def");
+    let txn = s.begin_write_txn().expect("txn");
+    let generation = lineage_of(&s, "mv").generation;
+    assert!(legacy_layout_pending_in(&*txn, "mv", generation).expect("pending"));
+    let res = replace_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], 10);
+    assert!(matches!(&res, Err(CatalogError::CorruptSchema(m))
+        if m == "materialized view entities are pending legacy attribution"));
+    drop(txn);
 }

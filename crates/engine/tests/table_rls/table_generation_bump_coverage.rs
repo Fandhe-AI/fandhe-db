@@ -41,16 +41,16 @@ const COMMIT_BOUNDARY_MODULE_FILE: &str = "recovery/commit_boundary.rs";
 const ALLOWLIST: &[(&str, u32)] = &[
     // `Storage::put`／`Storage::put_batch`（上の doc 参照）。別ファイルの redb `Database` へ書き出す
     // `export_snapshot` の commit は commit_boundary を通らず、本一覧の対象外。
-    ("storage.rs", 1598),
-    ("storage.rs", 1632),
+    ("storage.rs", 1605),
+    ("storage.rs", 1639),
     // Issue #3067: `Storage::enable_change_log` が DB 識別子の永続化に使う保守 commit
     // （`commit_boundary::commit_maintenance`）。書き込むのは `change_log_meta` 表だけで、`CATALOG_TABLE`・
     // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1272),
+    ("storage.rs", 1275),
     // Issue #3091: `Storage::apply_unarchived_limit` が未アーカイブ量の数え値の数え直しを書く保守 commit。
     // 書き込むのは変更ログのメタ表（数え値）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1313),
+    ("storage.rs", 1320),
     // Issue #3067: `storage/change_log.rs` のテスト内の commit 入口（`commit_result`・`commit_maint`）。
     // 変更ログの `change_log` 表・メタ表と任意の試験用 redb 表だけを書くテスト fixture で、
     // `user_rows/{table_name}` を経由しないため対象外。
@@ -105,11 +105,29 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("catalog/materialized/unique_validity/tests.rs", 125),
     ("catalog/materialized/unique_validity/tests.rs", 321),
+    // Issue #3939: `catalog/materialized/materialization_marks/tests.rs` のテスト fixture の commit 入口（`txn_commit`）。
+    // 書き込むのは matview の実体化待ちの印の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
+    // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
+    ("catalog/materialized/materialization_marks/tests.rs", 64),
+    // Issue #3946: `catalog/materialized/cleanup_requests/tests.rs` のテスト fixture の commit 入口（`txn_commit`）。
+    // 書き込むのは matview の掃除要求の永続状態表（と定義の生の削除による掃除待ちの再現）だけで、`CATALOG_TABLE`・
+    // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
+    ("catalog/materialized/cleanup_requests/tests.rs", 51),
     // Issue #3864: `core/matview_unique_validity_tests.rs` の状態操作ヘルパー（`drop_state`・`drop_all_state`）の
     // commit 入口。書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("core/matview_unique_validity_tests.rs", 333),
     ("core/matview_unique_validity_tests.rs", 343),
+    // Issue #3940: `core/matview_job.rs` の 1 文脈ジョブの「捨てる経路」の commit。書き込むのは matview の実体化待ちの
+    // 印の永続状態表（比較つき削除）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（実体を書く成功の
+    // commit は同じファイルの別の呼び出しで、直前に `bump_table_generation_in_txn` を呼ぶ）ため対象外。
+    ("core/matview_job.rs", 145),
+    // Issue #3940: `core/matview_job_tests.rs` のテスト fixture の commit 入口（印を立てる `stamp_at`・定義の世代と版を
+    // 差し替える `set_lineage`・Public だけの文脈の印の準備）。書き込むのは印の永続状態表・matview 定義表だけで、
+    // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
+    ("core/matview_job_tests.rs", 134),
+    ("core/matview_job_tests.rs", 140),
+    ("core/matview_job_tests.rs", 715),
     // `Storage::drop_tables`（本体は `drop_tables_in_txn`）: 世代 bump は同一 write txn で先に呼ばれる
     // `drop_tables_in_txn` 内（削除する各表と FK を外した参照元表）で行われ、本呼び出しはその結果
     // （`dropped > 0`）を単一 commit で確定させるだけ。`bump` が直前 60 行の外（別関数）へ移ったための許可。
@@ -138,7 +156,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 2991),
+    ("sql/transaction.rs", 3023),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が

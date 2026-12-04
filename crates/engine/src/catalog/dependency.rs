@@ -1371,7 +1371,7 @@ mod tests {
         storage.drop_table("p").expect("drop parent");
     }
 
-    // ---- DDL 済みの Tx のトリガ判定が使う走査の中断確認（Issue #3546）----
+    // ---- 走査の中断確認（Issue #3546。子表のトリガ走査の分は Issue #3983 で `trigger/plan_walk_tests.rs` へ移した）----
 
     /// `n` 回目の `poll` で中断を確定するスコープ（間引きのため、先頭の確認点で 1 回、
     /// 以降は即時評価の確認点だけが `poll` を呼ぶ）。
@@ -1565,89 +1565,6 @@ mod tests {
         let err = crate::catalog::non_table_relation_presence_in(&txn, "v").expect_err("cancel");
         assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
         assert_eq!(fired_sites().first().copied(), Some("overlay_probe"));
-    }
-
-    /// 子表のトリガ判定の走査: 新しい版だけが間引き付きの確認で `QueryCanceled`（`57014`）になり、従来の版は
-    /// 同じスコープでも確認せず、子表のトリガ（`SET NULL` → UPDATE）を従来どおり固定の `0A000` で拒否する。
-    #[test]
-    // tracked: #3533
-    fn referential_trigger_walk_is_interruptible_only_in_the_new_variant() {
-        use crate::catalog::trigger::{TriggerDef, TriggerEvents, TriggerLevel, TriggerTiming};
-        use crate::sql::allowlist::SqlSurfaceError;
-        use crate::tenant::TenantWriteError;
-        let (storage, _g) = open("dep-trigger-walk-interrupt");
-        storage.create_table(&parent_table("a")).expect("a");
-        let child = TableSchema::new("b", cols()).with_foreign_keys(vec![ForeignKeyDef::new(
-            vec!["b".to_string()],
-            "a".to_string(),
-            vec!["a".to_string()],
-            ReferentialAction::SetNull,
-            ReferentialAction::NoAction,
-        )]);
-        storage.create_table(&child).expect("b");
-        let def = TriggerDef {
-            id: 0,
-            name: "g".to_string(),
-            timing: TriggerTiming::After,
-            events: TriggerEvents::from_bits(TriggerEvents::UPDATE).expect("events"),
-            level: TriggerLevel::Row,
-            update_of: Vec::new(),
-            function_key: "f".to_string(),
-            tg_args: Vec::new(),
-            when_sql: None,
-        };
-        let func = crate::catalog::function::FunctionDef {
-            id: 1,
-            function_key: "f".to_string(),
-            params: Vec::new(),
-            return_type: Some(
-                crate::catalog::function::FunctionType::from_column_type(&ColumnType::Integer)
-                    .expect("type"),
-            ),
-            return_shape: crate::catalog::function::ReturnShape::Scalar,
-            language: crate::catalog::function::FunctionLanguage::Sql,
-            body_source: "SELECT 1".to_string(),
-            attrs: crate::catalog::function::FunctionAttributes::default(),
-            standard_body: false,
-        };
-        storage.create_function("tenant", &func).expect("function");
-        storage
-            .create_trigger_for_test("tenant", "b", &def)
-            .expect("trigger");
-        let txn = storage.begin_write_txn().expect("begin write");
-        let _scope = cancel_on_nth_poll(1);
-        let plain = crate::trigger::plan::reject_referential_child_triggers(
-            &txn,
-            "tenant",
-            "a",
-            TriggerEvents::DELETE,
-        );
-        assert!(
-            matches!(
-                plain,
-                Err(TenantWriteError::TriggerFailed(
-                    SqlSurfaceError::FeatureNotSupported { .. }
-                ))
-            ),
-            "{plain:?}"
-        );
-        let _ = crate::interrupt::take_site_log();
-        let new = crate::trigger::plan::reject_referential_child_triggers_interruptible(
-            &txn,
-            "tenant",
-            "a",
-            TriggerEvents::DELETE,
-        );
-        assert!(
-            matches!(
-                new,
-                Err(TenantWriteError::TriggerFailed(
-                    SqlSurfaceError::QueryCanceled { .. }
-                ))
-            ),
-            "{new:?}"
-        );
-        assert_eq!(fired_sites().first().copied(), Some("trigger_walk"));
     }
 
     /// `TRUNCATE` の対象集合: 閉包の走査は確認点（`truncate_closure`）で中断する。`RESTRICT` で参照元が見つかる
