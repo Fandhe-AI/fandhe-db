@@ -391,7 +391,7 @@ impl EngineCore {
                     // （`TxnDdlState::schema_types_created`。受け皿は #3621・#3533）。
                     txn.mark_schema_type_created();
                     // Issue #3749: 追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
-                    if txn.ddl_schema_added() {
+                    if txn.ddl_schema_added() && self.schema_key_added_in_txn(stmt.name())? {
                         txn.mark_schema_added_then_populated();
                     }
                 }

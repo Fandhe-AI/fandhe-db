@@ -7710,7 +7710,8 @@ impl EngineCore {
         tokens: &[crate::sql::lexer::Token],
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
         let creating = (crate::sql::allowlist::is_create_table_statement(tokens)
-            && !crate::sql::allowlist::is_create_table_as_statement(tokens))
+            && !crate::sql::allowlist::is_create_table_as_statement(tokens)
+            && !crate::sql::allowlist::is_create_temp_table_statement(tokens))
             || crate::sql::allowlist::is_create_type_statement(tokens);
         if !creating
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction

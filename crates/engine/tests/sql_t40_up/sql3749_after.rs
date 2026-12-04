@@ -409,3 +409,40 @@ fn cancellation_during_creation_leaves_no_partial_effect() {
     assert_eq!(read(&core, "alice", "SELECT id, body FROM s.t"), "rows []");
     println!("polls={total}");
 }
+
+/// 既存（確定済み）の SCHEMA への作成では印を立てない: 追加した空の SCHEMA は空のままなので、後続の読み取りは受理される。
+#[test]
+fn creating_in_an_existing_schema_does_not_close_the_added_empty_schema() {
+    let (core, _g) = base_world("sql3749-existing", true);
+    let mut s = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "CREATE SCHEMA s");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE TABLE s0.fresh (id BIGINT PRIMARY KEY)",
+    );
+    let v = verdict(&tx_as(&core, "alice", &mut s, &mut txn, "SELECT id FROM t"));
+    assert!(!v.starts_with(FIXED), "{v}");
+}
+
+/// 追加した SCHEMA がある Tx で一時表の `CREATE` は拒否される（fail-closed）。
+#[test]
+fn temporary_create_table_is_rejected_after_schema_added() {
+    for entry in [Entry::Simple, Entry::Extended] {
+        let (core, _g) = base_world("sql3749-temp", true);
+        let mut s = session_for("alice");
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut txn, "BEGIN");
+        tx_ok(&core, &mut s, &mut txn, "CREATE SCHEMA s");
+        let stmt = "CREATE TEMP TABLE tt (id BIGINT)";
+        let r = match entry {
+            Entry::Simple => tx_as(&core, "alice", &mut s, &mut txn, stmt),
+            Entry::Extended => wire_ext(&core, "alice", &mut s, &mut txn, stmt),
+        };
+        let v = verdict(&r);
+        assert!(v.starts_with(FIXED), "{entry:?}: {v}");
+    }
+}

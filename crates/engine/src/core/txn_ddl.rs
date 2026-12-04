@@ -626,7 +626,10 @@ pub(super) fn check_post_ddl_statement(
     // 拒否する（fail-closed。保護対象 DDL の分岐より先に適用する）。
     if schema_changed {
         let allowed = if added_only {
+            // Issue #3749: 一時表の `CREATE TABLE` は受理しない（非修飾名が write txn から解決され、確定済みカタログの
+            // 一時表の解決とずれるため。fail-closed）。
             schema_added_allows(session, parsed)
+                && !(temp_routed && matches!(parsed, ParsedSql::CreateTable(_)))
         } else {
             match parsed {
                 ParsedSql::CreateSchema(_)
@@ -1298,6 +1301,22 @@ impl EngineCore {
         }
     }
 
+    /// 内部キー（`#<id>.<name>`）の SCHEMA が、この Tx で新しく足したものか（確定済みカタログに無いか。Issue #3749）。
+    /// SCHEMA ID は再利用されず、writer を持つ間は他セッションが commit できないため、確定済みカタログに ID が
+    /// 無ければこの Tx の追加と判定できる。読み取りの失敗は fail-closed（`internal`）で返す。
+    pub(super) fn schema_key_added_in_txn(&self, key: &str) -> Result<bool, SqlSurfaceError> {
+        if !is_schema_key(key) {
+            return Ok(false);
+        }
+        use redb::ReadableDatabase;
+        let read = self.storage.db().begin_read().map_err(|_| internal())?;
+        match crate::catalog::namespace::ensure_key_schema_alive_in_txn(&read, key) {
+            Ok(()) => Ok(false),
+            Err(crate::catalog::CatalogError::TableNotFound(_)) => Ok(true),
+            Err(_) => Err(internal()),
+        }
+    }
+
     /// SCHEMA 配下の関係の作成先を、Tx の共有 write txn 上で判定し直す（Issue #3607。`require_creation_target` は
     /// 確定済みカタログを読むため、同じ Tx の `GRANT`・`REVOKE` や別セッションの確定を見落とす）。
     /// [`Self::recheck_schema_target_in_write_txn`] に USAGE と CREATE を要求し、不在を作成系の写像にした薄い包み。
@@ -1587,8 +1606,9 @@ impl EngineCore {
                             && self.auto_names_reuse_dropped(txn, &stmt.table_name, None)?));
                 if in_schema && !existing_noop {
                     txn.mark_schema_relation_created();
-                    // Issue #3749: 追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
-                    if txn.ddl_schema_added() {
+                    // Issue #3749: この Tx で追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
+                    // 既存（確定済み）の SCHEMA への作成では立てない。
+                    if txn.ddl_schema_added() && self.schema_key_added_in_txn(&stmt.table_name)? {
                         txn.mark_schema_added_then_populated();
                     }
                 }
