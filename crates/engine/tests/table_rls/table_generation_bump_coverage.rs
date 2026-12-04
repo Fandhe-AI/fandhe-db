@@ -152,7 +152,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 3002),
+    ("sql/transaction.rs", 3023),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が

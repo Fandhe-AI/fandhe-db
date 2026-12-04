@@ -115,6 +115,8 @@ mod sql3748_common;
 mod sql3748_matrix;
 mod sql3748_rejections;
 mod sql3748_rewind;
+mod sql3749_after;
+mod sql3749_create;
 mod sql3823_param_type_replan;
 mod sql3824_vanished_column;
 mod sql3860_txn_ctas_after_ddl;

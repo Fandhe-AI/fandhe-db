@@ -526,9 +526,9 @@ fn explain_insert_uses_schema_fn(t: &crate::sql::insert_explain::ExplainInsertTa
 ///
 /// 新しい SCHEMA は空で、この Tx が writer を持つ間は他セッションが commit できないため、既存の関係の名前解決は
 /// 確定済みカタログのままで変わらない。受理するのは SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・
-/// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）に限る。
+/// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`）・データ変更 CTE・`setval`/`lastval`・CTAS・SCHEMA 以外の
-/// すべての DDL は閉じたまま（受け皿は #3700・#3713・#3749）。`current_schema()`/`current_schemas()` を含む
+/// `CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま（受け皿は #3700・#3713・#3699。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// FROM なし SELECT は、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
 fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
@@ -545,6 +545,11 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         | ParsedSql::Update(_)
         | ParsedSql::Delete(_)
         | ParsedSql::Truncate(_)
+        // Issue #3749: 同じ Tx で足した SCHEMA の配下への `CREATE TABLE`・`CREATE TYPE`（ENUM）。作成先の解決は
+        // 解析段・実行腕とも共有 write txn から引く（`EngineCore::schema_added_creation_src`）。作成後は SCHEMA が
+        // 空でなくなるため、後続文は `schema_added_then_populated` の印で絞る（`check_post_ddl_statement`）。
+        | ParsedSql::CreateTable(_)
+        | ParsedSql::CreateType(_)
         | ParsedSql::ExplainAnalyze(_)
         | ParsedSql::Statement(Statement::Explain(_)) => true,
         // 内側が `current_schema()`・`current_schemas()` を含む定数 SELECT の `INSERT ... SELECT`・`EXPLAIN INSERT`
@@ -642,6 +647,28 @@ pub(super) fn check_post_ddl_statement(
         if !added_only {
             return Ok(());
         }
+        // Issue #3749: 追加した SCHEMA の配下へ表・型を作った後は、後続文の未修飾名の解決（確定済みカタログの点照会）が
+        // その SCHEMA を飛ばして `public` の同名の表へ落ちうる（#3748 の「SCHEMA は空」の根拠が崩れる）。SCHEMA の DDL・
+        // Tx 制御・セッション変数の `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` だけを残し、他は固定文言の `0A000`
+        // （受け皿は #3700）。`search_path` の値では分けず無条件に閉じる（fail-closed）。
+        if txn.ddl_schema_added_then_populated() {
+            let still_open = match parsed {
+                ParsedSql::CreateSchema(_)
+                | ParsedSql::DropSchema(_)
+                | ParsedSql::AlterSchema(_)
+                | ParsedSql::Transaction(_)
+                | ParsedSql::SetTransaction(_)
+                | ParsedSql::CreateType(_) => true,
+                ParsedSql::CreateTable(_) => !temp_routed,
+                ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+                _ => false,
+            };
+            if !still_open {
+                return Err(SqlSurfaceError::transaction_feature_not_supported(
+                    "this statement is not supported after SCHEMA DDL inside a transaction block yet",
+                ));
+            }
+        }
     }
     // Issue #3746: SCHEMA 配下の表を DROP した後は、未修飾名が `public` の同名の表へ解決されうるため全面的に閉じる。
     if txn.ddl_schema_relations_dropped() {
@@ -678,8 +705,9 @@ pub(super) fn check_post_ddl_statement(
         };
     }
     let allowed = match parsed {
-        ParsedSql::CreateTable(_)
-        | ParsedSql::DropTable(_)
+        // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は受理する（作成先は共有 write txn で解決する）。
+        ParsedSql::CreateTable(_) | ParsedSql::CreateType(_) => !schema_changed || added_only,
+        ParsedSql::DropTable(_)
         | ParsedSql::AlterTable(_)
         | ParsedSql::CreateIndex(_)
         | ParsedSql::DropIndex(_) => !schema_changed,
@@ -691,7 +719,6 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::CreateSequence(_)
         | ParsedSql::DropSequence(_)
         | ParsedSql::AlterSequence(_)
-        | ParsedSql::CreateType(_)
         | ParsedSql::DropType(_) => !schema_changed,
         other if is_security_ddl(other) => true,
         ParsedSql::Insert(_) => !removed,
@@ -839,7 +866,12 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
     if txn.has_guarded_ddl() {
         return Err(after_guarded_ddl_unsupported());
     }
-    if txn.ddl_schema_reshaped() || txn.ddl_removed() || txn.ddl_schema_relations_dropped() {
+    // Issue #3749: 追加した SCHEMA の配下へ表・型を作った後の `COPY` は、未修飾名の解決が確定済みカタログを引くため閉じる。
+    if txn.ddl_schema_reshaped()
+        || txn.ddl_removed()
+        || txn.ddl_schema_relations_dropped()
+        || txn.ddl_schema_added_then_populated()
+    {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             POST_DDL_COPY_UNSUPPORTED,
         ));
@@ -1479,11 +1511,14 @@ impl EngineCore {
         match parsed {
             ParsedSql::CreateTable(stmt) => {
                 require_ddl(session, DdlStatementKind::CreateTable)?;
-                self.require_creation_target(
+                // Issue #3749: `schema_added` のみの Tx は、作成先の SCHEMA の照会を共有 write txn から行う
+                // （同じ Tx で足した SCHEMA を飛ばして `public` へ作らない多重防御）。
+                self.require_creation_target_with(
                     ctx,
                     session,
                     stmt.public_qualified,
                     &stmt.table_name,
+                    Self::schema_added_writer(txn)?,
                 )?;
                 let in_schema = is_schema_key(&stmt.table_name);
                 txn.ensure_writer(ctx)?;
@@ -1552,6 +1587,10 @@ impl EngineCore {
                             && self.auto_names_reuse_dropped(txn, &stmt.table_name, None)?));
                 if in_schema && !existing_noop {
                     txn.mark_schema_relation_created();
+                    // Issue #3749: 追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
+                    if txn.ddl_schema_added() {
+                        txn.mark_schema_added_then_populated();
+                    }
                 }
                 txn.mark_ddl_done(reused, Vec::new());
                 Ok(SqlOutcome::CreateTable(outcome))

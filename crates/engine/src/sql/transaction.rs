@@ -596,6 +596,7 @@ struct TxnDdlState {
     /// 後続で緩める対象はこちらだけ。Issue #3748 で、この印だけの Tx は列挙した形（SELECT・DML・EXPLAIN・COPY）を受理する
     /// （`core/txn_ddl.rs` の `schema_added_allows`。読み手の一覧は `docs/design/explicit-transaction.md` の「#3748 の実装記録」）。`ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけで
     /// 部分的な DDL を通す経路は作らない。`WriteMarks`・`DdlMarkSnapshot` にも入れない）。
+    /// Issue #3749 で、この印だけの Tx は `CREATE TABLE`・`CREATE TYPE` も受理する（作成後は `schema_added_then_populated` で閉じる）。
     schema_added: bool,
     /// SCHEMA を削除・改名したか、または要素つきの `CREATE SCHEMA` を積んだか（Issue #3726）。名前が消える・変わる、
     /// または SCHEMA 配下に関係・ビュー・SEQUENCE が作られるため、後続文の名前解決が食い違いうる。要素つき作成は
@@ -626,6 +627,14 @@ struct TxnDdlState {
     /// 固定文言の `0A000` にする。`schema_relations_created` と違い `ROLLBACK TO` で戻す
     /// （write txn の内容も同じ時点へ戻るため、戻しても解決は食い違わない。`WriteMarks` に入れる）。
     schema_relations_dropped: bool,
+    /// `schema_added` の後に、この Tx で作った SCHEMA の配下（内部キー `#<id>.<name>`）へ表・ENUM 型を作ったか
+    /// （Issue #3749。SQL-80・TABLE-27 のポインタ。受け皿は #3700）。SCHEMA が空でなくなると、後続文の未修飾名の
+    /// 解決（確定済みカタログの `search_path` 点照会）がその SCHEMA を飛ばして `public` の同名の表へ落ちうる
+    /// （#3748 が受理の根拠にした「SCHEMA は空」が崩れる）ため、立てた後は SCHEMA の DDL・Tx 制御・セッション変数の
+    /// `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` 以外を固定文言の `0A000` にする。`schema_relations_created` とは別に
+    /// 持つ（CREATE SCHEMA より前に確定済み SCHEMA へ作った表で立つ印を巻き込まない）。単調に立ち、`ROLLBACK TO` でも
+    /// 戻さない（安全側。`WriteMarks`・`DdlMarkSnapshot` にも入れない）。
+    schema_added_then_populated: bool,
 }
 
 /// Tx の表・索引の見え方の版（Issue #3551）。DDL を積んだ Tx（write txn 上のカタログが確定済みカタログと
@@ -2247,6 +2256,18 @@ impl<'e> SessionTransaction<'e> {
     /// 現状はすべて和を見る。
     pub(crate) fn ddl_schema_changed(&self) -> bool {
         self.ddl_schema_added() || self.ddl_schema_reshaped()
+    }
+
+    /// 追加した SCHEMA の配下へ作成した印を立てる（[`TxnDdlState::schema_added_then_populated`]。Issue #3749）。
+    pub(crate) fn mark_schema_added_then_populated(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.schema_added_then_populated = true;
+        }
+    }
+
+    /// 追加した SCHEMA の配下へ作成したか（[`TxnDdlState::schema_added_then_populated`]）。`Active` 以外では `false`。
+    pub(crate) fn ddl_schema_added_then_populated(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_added_then_populated)
     }
 
     /// SCHEMA 配下の関係を作った印を立てる（[`TxnDdlState::schema_relations_created`]。Issue #3607）。
@@ -4374,6 +4395,23 @@ mod tests {
         assert!(txn.ddl_schema_added());
         assert!(txn.ddl_schema_reshaped());
         assert!(txn.ddl_schema_changed());
+    }
+
+    /// Issue #3749: 「追加した SCHEMA の配下へ作成した」印は単調で、`ROLLBACK TO` でも no-op の巻き戻しでも戻らず、
+    /// 他の SCHEMA の印を立てない。
+    #[test]
+    fn schema_added_then_populated_mark_is_monotonic() {
+        let (storage, _guard) = open_test_storage("schema-populated-mark");
+        let (mut txn, _s) = explicit_txn(&storage);
+        let mut ss = SessionState::default();
+        assert!(!txn.ddl_schema_added_then_populated());
+        txn.savepoint("a", &ss).unwrap();
+        txn.mark_schema_added_then_populated();
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        let snap = txn.mark_ddl_started();
+        txn.restore_ddl_started(snap);
+        assert!(txn.ddl_schema_added_then_populated());
+        assert!(!txn.ddl_schema_changed());
     }
 
     /// 印は `ActiveTxn` と寿命を共にし、COMMIT・ROLLBACK の後の次の Tx には持ち越されない。
