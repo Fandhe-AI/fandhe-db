@@ -592,8 +592,9 @@ struct TxnDdlState {
     /// 要素なしの `CREATE SCHEMA` で空の SCHEMA を新しく足したか（Issue #3726。#3315 の `schema_changed` の片割れ）。
     /// 後続文の `search_path` の解決と作成先の選択は確定済みカタログを読むため、立てた後は 2 つの印の和
     /// （[`SessionTransaction::ddl_schema_changed`]）で SCHEMA の DDL・セッション変数の `SET`/`SHOW` 以外を
-    /// `0A000` にする（暫定。受け皿は #3311・#3748）。空の SCHEMA の追加は既存の関係の解決を変えないため、
-    /// 後続で緩める対象はこちらだけ。`ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけで
+    /// `0A000` にする（暫定。受け皿は #3311）。空の SCHEMA の追加は既存の関係の解決を変えないため、
+    /// 後続で緩める対象はこちらだけ。Issue #3748 で、この印だけの Tx は列挙した形（SELECT・DML・EXPLAIN・COPY）を受理する
+    /// （`core/txn_ddl.rs` の `schema_added_allows`。読み手の一覧は `docs/design/explicit-transaction.md` の「#3748 の実装記録」）。`ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけで
     /// 部分的な DDL を通す経路は作らない。`WriteMarks`・`DdlMarkSnapshot` にも入れない）。
     schema_added: bool,
     /// SCHEMA を削除・改名したか、または要素つきの `CREATE SCHEMA` を積んだか（Issue #3726）。名前が消える・変わる、
@@ -2224,6 +2225,16 @@ impl<'e> SessionTransaction<'e> {
     /// 空の SCHEMA を足したか（[`TxnDdlState::schema_added`]）。`Active` 以外では `false`。
     pub(crate) fn ddl_schema_added(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_added)
+    }
+
+    /// 空の SCHEMA の追加だけを積んだ Tx か（`schema_added` のみ。`schema_reshaped`・`guarded`・`removed` を伴わない。Issue #3748）。
+    /// 共有 write txn を修飾名の解決へ公開してよいのはこの形だけ（それ以外は許可ゲートが固定の `0A000` で閉じる文脈のため、
+    /// 解決で別の SQLSTATE を返さない）。
+    pub(crate) fn ddl_schema_added_only(&self) -> bool {
+        self.ddl_schema_added()
+            && !self.ddl_schema_reshaped()
+            && !self.has_guarded_ddl()
+            && !self.ddl_removed()
     }
 
     /// SCHEMA を削除・改名したか、要素つきで作ったか（[`TxnDdlState::schema_reshaped`]）。`Active` 以外では `false`。

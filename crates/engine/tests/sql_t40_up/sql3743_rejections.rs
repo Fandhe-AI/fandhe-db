@@ -38,8 +38,9 @@ fn base_world(label: &str) -> World {
     w
 }
 
+// 要素つき作成は `schema_reshaped`（空の SCHEMA を足しただけの形は Issue #3748 で受理に変わった）。
 const SCHEMA_CLOSED: (&str, &str) = (
-    "CREATE SCHEMA ss",
+    "CREATE SCHEMA ss CREATE TABLE sst (k INTEGER)",
     "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [Failed]",
 );
 const REMOVED_CLOSED: (&str, &str) = (

@@ -2887,3 +2887,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 滞留の可視化は整合検査の Warning（固定の表名と件数）とした。要求の件数に上限は置かない。設計記録 5.2 に決定と申し送り（#3947・#3948 の結線後は `findings.is_empty()` でなく `is_consistent()` で確かめる）を書いた。
 - 新設テストは `cleanup_requests/tests.rs`・`materialization_marks/tests.rs` への追加・`core_misc/integrity_check.rs`。
 - 対象外: DROP 系の結線と帰属の記録の扱いは #3947、`WITH NO DATA` は #3948、掃除ジョブは #3949、起動時の回収は #3950。
+
+## #3748 CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理（親 #3700）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `schema_added` のみの Tx（`schema_reshaped`・`guarded`・`removed` を伴わない）に、列挙した形（SELECT・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系・COPY）を受理する許可ゲート `schema_added_allows` を入れた。`current_schema()` 系は固定文言の `0A000`。
+- 修飾名の SCHEMA 解決を write txn から行う（簡易クエリ・COPY は `schema_resolver_for_src`、拡張 Parse は `NonTableProbe::qualified_schema_writer`）。`check_post_ddl_copy`・`insert_select_writer` は `schema_reshaped` だけを除外する。
+- 新設テスト: `sql_t40_up/sql3748_*.rs`、`wire_proto/sql3748_txn_schema_added.rs`。設計記録は `explicit-transaction.md` の「#3748 の実装記録」（カタログの読み取り箇所の表を含む）。
+- 対象外: 結合 DML・データ変更 CTE・CTAS・`current_schema()` の write txn 配線・エラー文言の表示用逆引き（`s.t` が `t` と出る差）は #3700、SCHEMA 以外の DDL は #3749、要素つき作成は #3701、権限系 DDL は #3713。

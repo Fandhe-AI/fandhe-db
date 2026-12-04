@@ -65,6 +65,49 @@ pub(crate) trait NonTableProbe {
     /// `key` が write txn の索引カタログに在るかの点照会（Issue #3721 のエラー経路の種別判定と、Issue #3725 の
     /// 未修飾の索引名の解決〔[`overlay_index`]〕が使う。呼ぶのは解決器が渡した 1 キーだけで、全走査しない）。
     fn index_presence(&self, key: &str) -> crate::catalog::Result<bool>;
+
+    /// 空の SCHEMA を足しただけの Tx（`schema_added` のみ）が、修飾名 `schema.name` の SCHEMA 解決の読み取り源として
+    /// 渡す共有 write txn（Issue #3748。SQL-80・TABLE-27 のポインタ）。拡張クエリの Parse・再 Parse が、同じ Tx で足した
+    /// SCHEMA を確定済みカタログの `3F000` にしないために使う。既定は `None`（確定済みカタログで解決する。
+    /// 他の Tx・トリガ本体の窓口は変えない）。未修飾名の `search_path` の読み取り源には影響しない。
+    fn qualified_schema_writer(&self) -> Option<&redb::WriteTransaction> {
+        None
+    }
+}
+
+impl NonTableProbe for SessionTransaction<'_> {
+    fn index_presence(&self, key: &str) -> crate::catalog::Result<bool> {
+        match self.write_txn() {
+            Some(w) => w.index_presence(key),
+            None => Err(crate::catalog::CatalogError::CorruptSchema(String::new())),
+        }
+    }
+
+    fn internal_tables(&self) -> crate::catalog::Result<crate::catalog::InternalTables> {
+        match self.write_txn() {
+            Some(w) => w.internal_tables(),
+            None => Err(crate::catalog::CatalogError::CorruptSchema(String::new())),
+        }
+    }
+
+    fn non_table_presence_with(
+        &self,
+        tables: crate::catalog::InternalTables,
+        key: &str,
+    ) -> crate::catalog::Result<crate::catalog::NonTablePresence> {
+        match self.write_txn() {
+            Some(w) => w.non_table_presence_with(tables, key),
+            None => Err(crate::catalog::CatalogError::CorruptSchema(String::new())),
+        }
+    }
+
+    fn qualified_schema_writer(&self) -> Option<&redb::WriteTransaction> {
+        if self.ddl_schema_added_only() {
+            self.write_txn()
+        } else {
+            None
+        }
+    }
 }
 
 impl NonTableProbe for redb::WriteTransaction {
@@ -124,6 +167,10 @@ impl NonTableProbe for CachedProbe<'_> {
     fn index_presence(&self, key: &str) -> crate::catalog::Result<bool> {
         self.inner.index_presence(key)
     }
+
+    fn qualified_schema_writer(&self) -> Option<&redb::WriteTransaction> {
+        self.inner.qualified_schema_writer()
+    }
 }
 
 /// `txn` が DDL を積んでいれば、その共有 write txn を [`NonTableProbe`] として返す（重ね見が張られる区間と同じ条件。
@@ -132,7 +179,8 @@ pub(crate) fn probe_of<'t>(txn: &'t SessionTransaction<'_>) -> Option<&'t dyn No
     if !txn.has_ddl() {
         return None;
     }
-    txn.write_txn().map(|w| w as &dyn NonTableProbe)
+    // 共有 write txn が無い Tx は `None`（`SessionTransaction` の窓口は write txn へ委譲するため）。
+    txn.write_txn().map(|_| txn as &dyn NonTableProbe)
 }
 
 /// [`overlay_relation`] の判定結果。
