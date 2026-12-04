@@ -119,8 +119,17 @@ fn uncommitted_writes_are_invisible_to_other_sessions_and_tenants() {
     // COMMIT の後も bob・carol の行・件数は確定値のまま（`extra` 列は公開表の定義として共有されるが値は持たない）。
     for (tenant, b) in [("bob", &before[0]), ("carol", &before[1])] {
         let now = other_tenant_reads(&w, tenant);
+        assert_eq!(now[0], b[0], "{tenant}: t rows");
         assert_eq!(now[1], b[1], "{tenant}: u rows");
         assert_eq!(now[2], b[2], "{tenant}: count");
+        // 他テナントの `extra` は NULL のまま（alice の UPDATE が値を書き込まない）。
+        let mut bs = operator(tenant);
+        let nn = shown(&w.core.execute_sql_in_session(
+            &ctx(tenant),
+            &mut bs,
+            "SELECT count(*) FROM t WHERE extra IS NOT NULL",
+        ));
+        assert_eq!(nn, "SELECT 1 [0]", "{tenant}: extra must stay NULL");
         assert!(leaks(&shown(&w.core.execute_sql_in_session(
             &ctx("alice"),
             &mut other,
