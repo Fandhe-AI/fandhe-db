@@ -259,5 +259,9 @@ fn writing_entities_into_a_pre_generation_database_fails_closed_without_disclosu
     assert!(!rows_tables(&core).contains(&"matview_rows/mv".to_string()));
     revert_to_legacy_layout(&core.storage, "mv", &[(&ctx("alice"), &rows[..])]);
     run_ok(&core, "alice", "DROP MATERIALIZED VIEW mv");
-    assert!(!rows_tables(&core).contains(&"matview_rows/mv".to_string()));
+    // 旧レイアウトは DROP の txn で消さず、掃除要求が覆う（掃除ジョブ #3949 まで物理的に残る。Issue #3947）。
+    assert!(rows_tables(&core).contains(&"matview_rows/mv".to_string()));
+    for who in TENANTS {
+        assert!(run(&core, who, "SELECT * FROM mv").starts_with("err 42P01"));
+    }
 }

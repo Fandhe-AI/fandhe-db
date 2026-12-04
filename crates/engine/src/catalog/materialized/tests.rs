@@ -279,11 +279,16 @@ fn drop_removes_everything_and_recreate_starts_empty() {
         .expect("replace");
     let rows_table = current_rows_table(&s, "mv");
     assert!(table_names(&s).contains(&rows_table));
+    let old_generation = lineage_of(&s, "mv").generation;
     s.drop_materialized_view("mv").expect("drop");
     assert!(s.materialized_view_definition("mv").expect("d").is_none());
-    assert!(!table_names(&s).contains(&rows_table));
+    // 実体は DROP の txn で消さず、（名前・世代）の掃除要求が覆う（掃除ジョブ #3949 まで物理的に残る。Issue #3947）。
+    assert!(table_names(&s).contains(&rows_table));
+    assert!(cleanup_request_of(&s, "mv", old_generation));
     s.create_materialized_view(&def("mv")).expect("recreate");
+    assert!(lineage_of(&s, "mv").generation > old_generation);
     assert_eq!(s.read_materialized_view("mv", &a).expect("r"), None);
+    assert_ne!(current_rows_table(&s, "mv"), rows_table);
     assert!(matches!(
         s.drop_materialized_view("none"),
         Err(CatalogError::ViewNotFound(_))
@@ -1056,7 +1061,8 @@ fn drop_materialized_views_resolution_atomicity_and_cleanup() {
     assert_eq!(report.skipped, vec!["ghost".to_string()]);
     assert!(s.list_indexes().expect("list").is_empty());
     assert!(s.materialized_view_definition("mv1").unwrap().is_none());
-    assert!(!table_names(&s)
+    // 実体は掃除要求が覆い、物理的には残る（掃除ジョブ #3949 まで。Issue #3947）。
+    assert!(table_names(&s)
         .iter()
         .any(|t| t.contains("matview_rows/mv1")));
     // 同名で作り直すと実体も索引宣言も引き継がない。
@@ -1335,15 +1341,161 @@ fn dropping_a_pre_generation_matview_removes_the_legacy_layout() {
     let a = ctx("a");
     s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
         .expect("replace");
+    let gen_rows = current_rows_table(&s, "mv");
     revert_to_legacy_layout(&s, "mv", &[(&a, &[row("x", 1)])]);
+    remove_generation_rows_table(&s, &gen_rows);
     s.drop_materialized_view("mv").expect("drop");
-    assert!(!table_names(&s).iter().any(|n| n == "matview_rows/mv"));
+    // 旧レイアウトは DROP の txn で消さず、帰属の記録と要求の世代へ結び付けて覆う（Issue #3947）。
+    assert!(table_names(&s).iter().any(|n| n == "matview_rows/mv"));
     let rt = s.db().begin_read().expect("read");
-    assert!(!meta_range_nonempty(&rt, LEGACY_ENTITY_META_TABLE, "mv", None).expect("meta"));
+    assert!(meta_range_nonempty(&rt, LEGACY_ENTITY_META_TABLE, "mv", None).expect("meta"));
+    let recorded = entity_location::recorded_attribution_in(&rt, "mv")
+        .expect("attribution")
+        .expect("recorded");
     drop(rt);
-    // 同名で作り直しても旧実体は復活しない。
+    assert!(cleanup_request_of(&s, "mv", recorded));
+    assert!(verify_consistent(&s));
+    // 同名で作り直しても旧実体は復活せず、作り直しは旧レイアウトを消さない。
     s.create_materialized_view(&def("mv")).expect("recreate");
     assert_eq!(s.read_materialized_view("mv", &a).expect("read"), None);
+    assert!(table_names(&s).iter().any(|n| n == "matview_rows/mv"));
+    assert!(verify_consistent(&s));
+}
+
+#[test]
+fn dropping_a_pending_legacy_matview_records_the_attribution_and_covers_it() {
+    let (_g, _p, s) = open("mv-v1-drop");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    let gen_rows = current_rows_table(&s, "mv");
+    revert_to_legacy_layout(&s, "mv", &[(&a, &[row("x", 1)])]);
+    remove_generation_rows_table(&s, &gen_rows);
+    // 記録を外し、帰属待ちの状態（記録なし・世代つきメタなし）にする。
+    {
+        let txn = s.begin_write_txn().expect("w");
+        entity_location::remove_legacy_attribution_in_txn(&txn, "mv").expect("rm");
+        crate::storage::commit_log::note_ddl(&txn, "mv");
+        bump_table_generation_in_txn(&txn, "mv").expect("bump");
+        crate::recovery::commit_boundary::commit(txn).expect("commit");
+    }
+    s.drop_materialized_view("mv").expect("drop");
+    let rt = s.db().begin_read().expect("read");
+    let recorded = entity_location::recorded_attribution_in(&rt, "mv")
+        .expect("attribution")
+        .expect("recorded");
+    drop(rt);
+    assert!(cleanup_request_of(&s, "mv", recorded));
+    s.create_materialized_view(&def("mv")).expect("recreate");
+    assert!(lineage_of(&s, "mv").generation > recorded);
+    assert_eq!(s.read_materialized_view("mv", &a).expect("read"), None);
+    assert!(verify_consistent(&s));
+}
+
+#[test]
+fn drop_writes_one_cleanup_request_regardless_of_context_count_and_rolls_back_with_the_txn() {
+    for contexts in [1usize, 3] {
+        let (_g, _p, s) = open("mv-drop-request");
+        s.create_materialized_view(&def("mv")).expect("create");
+        let entries: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .take(contexts)
+            .map(|t| (ctx(t), vec![row("x", 1)]))
+            .collect();
+        s.replace_materialized_view_entities("mv", &entries, 10)
+            .expect("replace");
+        let generation = lineage_of(&s, "mv").generation;
+        let rows_table = current_rows_table(&s, "mv");
+        // commit しない DROP は定義も要求も残さない。
+        {
+            let txn = s.begin_write_txn().expect("w");
+            drop_materialized_view_in_txn(&txn, "mv").expect("drop");
+            drop(txn);
+        }
+        assert!(s.materialized_view_definition("mv").expect("d").is_some());
+        assert!(!cleanup_request_of(&s, "mv", generation));
+        s.drop_materialized_view("mv").expect("drop");
+        assert!(cleanup_request_of(&s, "mv", generation));
+        assert!(table_names(&s).contains(&rows_table));
+        let rt = s.db().begin_read().expect("read");
+        let listed = cleanup_requests::list_cleanup_requests_page_in(&rt, None, 10).expect("list");
+        assert_eq!(listed.entries.len(), 1);
+        drop(rt);
+        let report = s
+            .verify_integrity(&crate::storage::IntegrityOptions::default())
+            .expect("verify");
+        assert!(report.is_consistent());
+        assert_eq!(report.total(crate::storage::FindingKind::OrphanRowStore), 0);
+        assert_eq!(
+            report.total(crate::storage::FindingKind::MatviewCleanupPending),
+            1
+        );
+    }
+}
+
+#[test]
+fn drop_removes_unique_validity_so_a_recreated_matview_does_not_inherit_it() {
+    let (_g, _p, s) = open("mv-drop-validity");
+    s.create_materialized_view(&def("mv")).expect("create");
+    s.create_index(&scalar_index("ux", "mv", &["label"]).with_unique(true))
+        .expect("index");
+    let entries: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|t| (ctx(t), vec![row("x", 1)]))
+        .collect();
+    s.replace_materialized_view_entities("mv", &entries, 10)
+        .expect("replace");
+    let validity = |s: &Storage, t: &str| {
+        let rt = s.db().begin_read().expect("read");
+        let decl = scalar_index("ux", "mv", &["label"]).with_unique(true);
+        unique_validity::read_unique_validity(&rt, &decl, &ContextKey::from_context(&ctx(t)))
+            .expect("validity")
+    };
+    assert_eq!(validity(&s, "a"), unique_validity::UniqueValidity::Valid);
+    s.drop_materialized_view("mv").expect("drop");
+    s.create_materialized_view(&def("mv")).expect("recreate");
+    s.create_index(&scalar_index("ux", "mv", &["label"]).with_unique(true))
+        .expect("index");
+    for t in ["a", "b", "c"] {
+        assert_eq!(
+            validity(&s, t),
+            unique_validity::UniqueValidity::Invalid,
+            "{t}"
+        );
+    }
+    s.replace_materialized_view_entities("mv", &[(ctx("a"), vec![row("y", 1)])], 10)
+        .expect("replace a");
+    assert_eq!(validity(&s, "a"), unique_validity::UniqueValidity::Valid);
+    assert_eq!(validity(&s, "b"), unique_validity::UniqueValidity::Invalid);
+    assert_eq!(validity(&s, "c"), unique_validity::UniqueValidity::Invalid);
+}
+
+/// 世代の導入前の DB を作る試験の後始末: `revert_to_legacy_layout` が物理的に残した現行の世代の行表を消す
+/// （本物の導入前の DB には存在しない。残すと、世代を引けない DROP の後に要求で覆えず孤児になる）。
+fn remove_generation_rows_table(s: &Storage, rows_table: &str) {
+    let txn = s.begin_write_txn().expect("w");
+    let def: MatviewRowsDef = TableDefinition::new(rows_table);
+    txn.delete_table_logged(def).expect("delete");
+    crate::storage::commit_log::note_ddl(&txn, "mv");
+    bump_table_generation_in_txn(&txn, "mv").expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+fn cleanup_request_of(s: &Storage, name: &str, generation: u64) -> bool {
+    let rt = s.db().begin_read().expect("read");
+    cleanup_requests::read_cleanup_request_in(&rt, name, generation)
+        .expect("read")
+        .is_some()
+}
+
+fn verify_consistent(s: &Storage) -> bool {
+    let report = s
+        .verify_integrity(&crate::storage::IntegrityOptions::default())
+        .expect("verify");
+    report.is_consistent()
+        && report.total(crate::storage::FindingKind::OrphanRowStore) == 0
+        && report.total(crate::storage::FindingKind::MaterializationMarkOrphan) == 0
 }
 
 #[test]
@@ -1520,6 +1672,7 @@ fn replace_context_entity_swaps_one_context_and_leaves_others_untouched() {
     );
     // 1 文脈のジョブと同じく、実体を書く commit の前に足跡を積み、表世代を進める。
     crate::storage::commit_log::note_row(&txn, "mv", "alice", Visibility::Private);
+    crate::storage::commit_log::note_ddl(&txn, "mv");
     bump_table_generation_in_txn(&txn, "mv").expect("bump");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
     let ea = s

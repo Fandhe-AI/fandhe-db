@@ -214,19 +214,38 @@ fn refresh_after_migration_moves_to_the_generation_layout_and_drops_the_legacy_o
 }
 
 #[test]
-fn drop_after_migration_removes_the_legacy_layout_and_the_attribution() {
+fn drop_after_migration_keeps_the_attribution_covered_by_a_cleanup_request() {
     let (path, _g, _) = legacy_database("mig-drop", Base::Api);
     let core = core_over(Storage::open(&path).expect("reopen"));
     assert!(tables(&core).contains(&"matview_rows/mv".to_string()));
     run_ok(&core, "alice", "DROP MATERIALIZED VIEW mv");
-    assert!(!tables(&core).contains(&"matview_rows/mv".to_string()));
+    // 旧レイアウトと帰属の記録は DROP の txn で消さず、記録の世代の掃除要求が覆う（Issue #3947）。
+    assert!(tables(&core).contains(&"matview_rows/mv".to_string()));
+    let recorded = {
+        let rt = core.storage.db().begin_read().expect("read");
+        let table = rt
+            .open_table(redb::TableDefinition::<&str, u64>::new(
+                "matview_legacy_attributions",
+            ))
+            .expect("attribution table");
+        let recorded = table.get("mv").expect("get").expect("recorded").value();
+        recorded
+    };
     let rt = core.storage.db().begin_read().expect("read");
-    let table = rt
-        .open_table(redb::TableDefinition::<&str, u64>::new(
-            "matview_legacy_attributions",
-        ))
-        .expect("attribution table");
-    assert!(table.get("mv").expect("get").is_none());
+    assert!(
+        crate::catalog::materialized::cleanup_requests::cleanup_request_covers_in(
+            &rt, "mv", recorded
+        )
+        .expect("covers")
+    );
+    drop(rt);
+    // 作り直した定義（新しい世代）は、残った旧レイアウトを読まない。
+    run_ok(
+        &core,
+        "alice",
+        "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs WITH NO DATA",
+    );
+    assert!(read_all(&core).iter().all(|o| o.starts_with("err 55000")));
 }
 
 #[test]

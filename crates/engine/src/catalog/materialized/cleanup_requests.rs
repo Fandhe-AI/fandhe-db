@@ -4,8 +4,8 @@
 //! 役割: DROP や `REFRESH ... WITH NO DATA` が無効にした実体の（名前, 世代）を、実体を同じ txn で消さずに
 //! 「掃除要求」として別表 [`CLEANUP_REQUESTS_TABLE_NAME`] へ残すための部品を持つ。整合検査
 //! （`storage::integrity`。[`super::audit_matview_rows`]・[`super::materialization_marks::audit_materialization_marks`]）は
-//! 要求のある世代の実体・印を孤児として報告しない。本 Issue は部品と整合検査だけを入れ、本番の書き込みは結線しない。
-//! 結線は #3947（DROP 系 3 経路）・#3948（`WITH NO DATA`）・#3949（要求を起点にした掃除ジョブ）・#3950（起動時の回収）が行う。
+//! 要求のある世代の実体・印を孤児として報告しない。本番の書き込みは、DROP 系 3 経路（DROP MATERIALIZED VIEW・連鎖削除・DROP SCHEMA CASCADE。
+//! `drop_materialized_view_with`）へ #3947 で結線済み。残る結線は #3948（`WITH NO DATA`）・#3949（要求を起点にした掃除ジョブ）・#3950（起動時の回収）が行う。
 //!
 //! 鍵は (matview 名, `[世代 u64 BE]` のちょうど 8 バイト)。世代 0 は払い出されない予約値で鍵にしない。
 //! 文脈キー・テナントは持たない（1 つの世代に何文脈の実体があっても要求は 1 件）。
@@ -129,8 +129,7 @@ fn decode_key(name: &str, generation_part: &[u8]) -> Option<u64> {
 /// 呼び出し順は「定義を消した後、または世代を進めた後に、同じ txn で呼ぶ」。定義の現行または未来の世代・世代 0・
 /// 不正な名前は `Err` で何も書かない（生きた実体を掃除させない）。既に要求があれば再開位置を保ってそのままにする
 /// （冪等）。既存の値が decode できなければ未着手で置き換える（掃除をやり直すだけで安全）。表を作るのはこの部品だけ。
-/// 結線先: #3947（DROP 系 3 経路）・#3948（`WITH NO DATA`）。
-#[cfg_attr(not(test), allow(dead_code))]
+/// 結線先: DROP 系 3 経路（#3947 で結線済み）・#3948（`WITH NO DATA`）。
 pub(crate) fn record_cleanup_request_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,

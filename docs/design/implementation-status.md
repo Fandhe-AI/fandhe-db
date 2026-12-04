@@ -2896,3 +2896,13 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 修飾名の SCHEMA 解決を write txn から行う（簡易クエリ・COPY は `schema_resolver_for_src`、拡張 Parse は `NonTableProbe::qualified_schema_writer`）。`check_post_ddl_copy`・`insert_select_writer` は `schema_reshaped` だけを除外する。
 - 新設テスト: `sql_t40_up/sql3748_*.rs`、`wire_proto/sql3748_txn_schema_added.rs`。設計記録は `explicit-transaction.md` の「#3748 の実装記録」（カタログの読み取り箇所の表を含む）。
 - 対象外: 結合 DML・データ変更 CTE・CTAS・`current_schema()` の write txn 配線・エラー文言の表示用逆引き（`s.t` が `t` と出る差）は #3700、SCHEMA 以外の DDL は #3749、要素つき作成は #3701、権限系 DDL は #3713。
+
+## #3947 DROP・連鎖削除・DROP SCHEMA ... CASCADE の実体の削除を掃除要求の書き込みに置き換える（親 #3850。TABLE-42）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `drop_materialized_view_with` が全文脈の実体メタ・行表を消す代わりに、同じ txn で（名前・世代）の掃除要求を 1 件書く。DROP MATERIALIZED VIEW・連鎖削除（Tx 内の public を含む）・DROP SCHEMA ... CASCADE の 3 経路が通る。確認点 `matview_meta_scan`・`matview_meta_remove` は削除した。
+- 旧レイアウトは消さず、帰属の記録を残し（無ければ書き）要求で覆う。`insert_def_in_txn` は記録のある旧レイアウトを消さない。一意性の有効性は DROP の txn で消す。判断と残る観測経路は設計記録 `matview-materialization-boundary.md` の 4 節の表・5.2 の記録に書いた。
+- 掃除ジョブ（#3949）が入るまで物理的な実体は残る。読み取りには現れない。
+- 新設テスト: `core/matview_drop_cleanup_tests.rs`（3 テナント）、`catalog/materialized/tests.rs` への追加。物理的な不在を固定していた 4 テスト（`tests.rs` 2 本・`matview_generation_read_tests.rs`・`matview_legacy_migration_tests.rs`）は、要求・記録・読まれないことの観測へ言い直した。
+- 対象外: 掃除ジョブと要求の削除は #3949、`WITH NO DATA` は #3948、起動時の回収は #3950。

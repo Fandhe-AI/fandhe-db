@@ -667,38 +667,29 @@ fn delete_all_meta_in_txn(
     name: &str,
     generation: u64,
 ) -> Result<()> {
-    delete_all_meta_with(write_txn, name, generation, false)
+    delete_all_meta_with(write_txn, name, generation)
 }
 
-/// [`delete_all_meta_in_txn`] の本体。`interruptible` が真なら収集・削除の各ループで間引き付きの確認点
-/// （`matview_meta_scan`・`matview_meta_remove`）が文の期限・切断検出を確認する（Issue #3707。
-/// 全テナント分の文脈数に比例するため。共有 write txn の連鎖削除が使う）。
+/// [`delete_all_meta_in_txn`] の本体。DROP 系は全文脈の実体メタを走査せず掃除要求を書くので
+/// （[`drop_materialized_view_with`]。Issue #3947）、ここを通るのは REFRESH・clear・CREATE の非中断の経路だけ。
 fn delete_all_meta_with(
     write_txn: &redb::WriteTransaction,
     name: &str,
     generation: u64,
-    interruptible: bool,
 ) -> Result<()> {
     // 文脈ごとの一意性の有効性は実体メタと同じ寿命（Issue #3858）。メタを消すこの 1 点で一括して消す
     // （CREATE〔populated〕・REFRESH・WITH NO DATA・全置換・DROP・連鎖削除・DROP SCHEMA CASCADE が通る）。
-    unique_validity::remove_all_unique_validity_with(write_txn, name, interruptible)?;
+    unique_validity::remove_all_unique_validity_with(write_txn, name, false)?;
     if generation != 0 {
         remove_meta_entries(
             write_txn,
             GENERATION_ENTITY_META_TABLE,
             name,
             Some(generation),
-            interruptible,
         )?;
     }
     // 旧レイアウト（世代の導入前）も同じ txn で消す（同名で作り直したときの復活を防ぐ。Issue #3937）。
-    remove_meta_entries(
-        write_txn,
-        LEGACY_ENTITY_META_TABLE,
-        name,
-        None,
-        interruptible,
-    )?;
+    remove_meta_entries(write_txn, LEGACY_ENTITY_META_TABLE, name, None)?;
     // 旧レイアウトの帰属の記録は、旧レイアウトのメタと同じ寿命（実体より長く残さない。Issue #3938）。
     entity_location::remove_legacy_attribution_in_txn(write_txn, name)
 }
@@ -709,7 +700,6 @@ fn remove_meta_entries(
     def: TableDefinition<(&str, &[u8]), &[u8]>,
     name: &str,
     generation: Option<u64>,
-    interruptible: bool,
 ) -> Result<()> {
     let keys = {
         let table = match ReadSource::open_table(write_txn, def) {
@@ -717,23 +707,13 @@ fn remove_meta_entries(
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        entity_location::collect_meta_keys(&table, name, generation, || {
-            if interruptible {
-                crate::interrupt::check_reason_at("matview_meta_scan")
-                    .map_err(CatalogError::Interrupted)?;
-            }
-            Ok(())
-        })?
+        entity_location::collect_meta_keys(&table, name, generation, || Ok(()))?
     };
     if keys.is_empty() {
         return Ok(());
     }
     let mut table = write_txn.open_table_logged(def)?;
     for ctx in &keys {
-        if interruptible {
-            crate::interrupt::check_reason_at("matview_meta_remove")
-                .map_err(CatalogError::Interrupted)?;
-        }
         table.remove((name, ctx.as_slice()))?;
     }
     Ok(())
@@ -820,6 +800,16 @@ pub(crate) fn load_materialized_view_bases_in_txn(
     Ok(out)
 }
 
+/// 旧レイアウトの実体（メタ・行表のどちらか）が物理的にあるか。メタは先頭 1 件の点検査で、文脈数に依存しない。
+fn legacy_layout_present_in(write_txn: &redb::WriteTransaction, name: &str) -> Result<bool> {
+    if entity_location::meta_present_in(write_txn, LEGACY_ENTITY_META_TABLE, name, None)? {
+        return Ok(true);
+    }
+    let legacy_rows = legacy_rows_table_name(name);
+    let legacy_rows_def: MatviewRowsDef = TableDefinition::new(&legacy_rows);
+    rows_table_exists_in(write_txn, legacy_rows_def)
+}
+
 /// 行表 `def` が存在するか（表を作らない。型が合わない表は存在するとみなして消せるようにする）。
 fn rows_table_exists_in(write_txn: &redb::WriteTransaction, def: MatviewRowsDef) -> Result<bool> {
     match ReadSource::open_table(write_txn, def) {
@@ -867,12 +857,18 @@ fn insert_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewD
     // 新しい定義は旧レイアウトを持たない。同名の旧レイアウト（定義の無いまま残った孤児）を同じ txn で消し、
     // 読み取りのフォールバックが孤児を新しい定義の実体として読まないようにする（Issue #3938。正常な経路では
     // DROP が同じ txn で消すので、あるのは破損時だけ。量は孤児の文脈数に比例し、走査は上限つき）。
-    delete_all_meta_with(write_txn, &def.name, 0, false)?;
-    let legacy_rows = legacy_rows_table_name(&def.name);
-    let legacy_rows_def: MatviewRowsDef = TableDefinition::new(&legacy_rows);
-    // 無いのが通常なので、存在を確かめてから消す（CREATE のたびに変更ログへ削除を積まない）。
-    if rows_table_exists_in(write_txn, legacy_rows_def)? {
-        write_txn.delete_table_logged(legacy_rows_def)?;
+    // DROP は旧レイアウトを消さず、帰属の記録と掃除要求で覆う（Issue #3947）。記録があるときは、その旧レイアウトは
+    // 記録の世代の要求が持ち主で新しい世代と一致せず読まれないので、ここで消さない（他の実行者の DROP が
+    // 残した文脈数に比例する削除を CREATE へ移さない）。記録が無い孤児だけを従来どおり消す。
+    unique_validity::remove_all_unique_validity_with(write_txn, &def.name, false)?;
+    if entity_location::recorded_attribution_in(write_txn, &def.name)?.is_none() {
+        remove_meta_entries(write_txn, LEGACY_ENTITY_META_TABLE, &def.name, None)?;
+        let legacy_rows = legacy_rows_table_name(&def.name);
+        let legacy_rows_def: MatviewRowsDef = TableDefinition::new(&legacy_rows);
+        // 無いのが通常なので、存在を確かめてから消す（CREATE のたびに変更ログへ削除を積まない）。
+        if rows_table_exists_in(write_txn, legacy_rows_def)? {
+            write_txn.delete_table_logged(legacy_rows_def)?;
+        }
     }
     // 定義の版（Issue #3581）。REFRESH は `store_populated_in_txn` で `populated` のバイトだけを変えるため進めない。
     super::relation_revision::stamp_relation_revision_in_txn(write_txn, def.name.as_str())?;
@@ -1976,13 +1972,16 @@ pub(crate) fn drop_materialized_view_with(
 ) -> Result<()> {
     // 標準形の関数本体が参照する matview は削除できない（`2BP01`。Issue #2219）。
     super::reject_relation_with_function_dependents_in_txn(write_txn, name)?;
-    // 定義を消す前に現行の世代を引く（実体の置き場所は世代で決まる。Issue #3937）。定義が壊れて世代を
-    // 読めなくても DROP はできるようにする（世代つきの実体が残っても読まれず、整合検査が孤児として報告する）。
+    // 定義を消す前に現行の世代を引く（要求の世代に使う。Issue #3937）。定義が壊れて世代を読めなくても DROP は
+    // できるようにする（世代つきの実体が残っても読まれず、整合検査が孤児として報告する）。
     let generation = match current_generation_in(write_txn, name) {
         Ok(g) => g,
         Err(CatalogError::CorruptSchema(_)) => 0,
         Err(e) => return Err(e),
     };
+    // 旧レイアウトの帰属は点検査だけで決める（先頭 1 件の確認。文脈数に依存しない）。
+    let recorded = entity_location::recorded_attribution_in(write_txn, name)?;
+    let legacy_present = recorded.is_none() && legacy_layout_present_in(write_txn, name)?;
     {
         let mut table = write_txn.open_table_logged(MATERIALIZED_VIEWS_TABLE)?;
         if table.remove(name)?.is_none() {
@@ -1990,8 +1989,31 @@ pub(crate) fn drop_materialized_view_with(
         }
     }
     super::relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
-    delete_all_meta_with(write_txn, name, generation, interruptible)?;
-    delete_rows_table_in_txn(write_txn, name, generation)?;
+    // 一意性の有効性は鍵に世代を持たないので、掃除要求に任せず同じ txn で消す（作り直しが古い「有効」を
+    // 引き継がない。Issue #3858・#3947）。件数は UNIQUE 索引を持つ文脈数で、実体の行数には依存しない。
+    unique_validity::remove_all_unique_validity_with(write_txn, name, interruptible)?;
+    // 実体（世代つきのメタ・行表・印）は消さず、（名前・世代）の掃除要求を書く（TABLE-42。Issue #3947）。
+    // 要求を起点にした削除は掃除ジョブ（#3949）が行う。読み取りは定義が無いので `42P01`、作り直しは新しい世代。
+    // 旧レイアウトは帰属の記録を残して（無ければ書いて）要求の世代へ結び付け、作り直した定義から読まれない。
+    let legacy_generation = match recorded {
+        Some(g) => Some(g),
+        None if legacy_present => {
+            let g = if generation != 0 {
+                generation
+            } else {
+                lineage::stamp_matview_generation_in_txn(write_txn)?
+            };
+            entity_location::record_legacy_attribution_in_txn(write_txn, name, g)?;
+            Some(g)
+        }
+        None => None,
+    };
+    if generation != 0 {
+        cleanup_requests::record_cleanup_request_in_txn(write_txn, name, generation)?;
+    }
+    if let Some(g) = legacy_generation.filter(|g| *g != generation) {
+        cleanup_requests::record_cleanup_request_in_txn(write_txn, name, g)?;
+    }
     super::retain_index_defs_with(
         write_txn,
         |def| def.table != name,
