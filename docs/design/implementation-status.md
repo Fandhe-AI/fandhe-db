@@ -2932,3 +2932,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 受理範囲を素の `EXPLAIN` と同じ述語（`post_ddl_explain_dml_allowed`）へ揃え、`output:` の列導出を writer があるときは共有 write txn から行う。受理しない形（部分クエリの元・ビュー）は多重防御で固定文言の `0A000`。
 - 新設テスト: `sql_t40_up/sql4043_txn_explain_verbose_joined.rs`。`sql3775`・`sql3777`・`sql3778` と wire の `sql3777` の拒否固定を受理へ更新した。設計記録は `explicit-transaction.md` の「#4043 の実装記録」。
 - 対象外: CTE 経路の VERBOSE は #4044、`USING PLAN` の VERBOSE は #4045、拡張クエリ・wire の行列は #4049・#4051、中断は #4048。
+
+## #4044 DDL 済みの Tx の具体化経路・再帰 CTE・CTE 入力 JOIN の `EXPLAIN (VERBOSE)`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 入口の拒否を外し、受理範囲を素の `EXPLAIN` と同じ述語（`post_ddl_explain_verbose_target_allowed`）へ揃えた。`output:` の列導出は writer の経路（#3776 で結線済み）から共有 write txn を読む。述語を満たさない形は `verbose_lines` の多重防御で固定文言の `0A000`。
+- 新設テスト: `sql_t40_up/sql4044_txn_explain_verbose_cte.rs`。`sql3776` と wire の `sql3776` の拒否固定を受理へ更新した。設計記録は `explicit-transaction.md` の「#4044 の実装記録」。
+- 対象外: `USING PLAN` の VERBOSE は #4045、拡張クエリ・wire の行列は #4049・#4051、中断は #4048、ビュー・matview は #3769。

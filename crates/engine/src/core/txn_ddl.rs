@@ -258,7 +258,6 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
 /// - `MERGE` の元が部分クエリの形（#3691）。`EXPLAIN (VERBOSE)` の結合形と `MERGE` は Issue #4043 で素の `EXPLAIN` と同じ範囲を受理する。素の `EXPLAIN [ANALYZE]` の
 ///   `UPDATE ... FROM`・`DELETE ... USING` は実表 source のみ Issue #3777 で、`MERGE` は元が実表の形のみ Issue #3778 で受理する
 /// - ビュー・matview を含む形（#3769）
-/// - 具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN の `EXPLAIN (VERBOSE)`（#3776 の対象外。受け皿は #3694）
 ///
 /// 具体化経路・再帰 CTE（本文が `Scan`・`Aggregate`・`RecursiveCte` の具体化 CTE）と、CTE・派生表を入力にする JOIN は
 /// Issue #3776 で受理する（[`post_ddl_materialized_cte_allowed`]。素の `SELECT` と判定を共有する）。結果列の導出・走査分類は
@@ -298,7 +297,7 @@ fn explain_target_allowed(t: &crate::sql::allowlist::ExplainTarget, analyze: boo
 /// （[`post_ddl_top_level_read_allowed`]）と `EXPLAIN [ANALYZE]`（[`explain_target_allowed`]）が共有する唯一の述語で、
 /// 「`EXPLAIN X` は X が受理される場合に限る」を保つため 2 か所に別の判定を持たない。本文が `Scan`・`Aggregate`・
 /// `RecursiveCte` の具体化 CTE だけを `true` にし、ビュー・matview・集計窓関数・集合返却関数の `BufferedView` は
-/// `false`（受け皿は #3769 ほか。fail-closed）。
+/// `false`（受け皿は #3769 ほか。fail-closed）。`EXPLAIN (VERBOSE)` も [`post_ddl_explain_verbose_target_allowed`] 経由で共有する（#4044）。
 fn post_ddl_materialized_cte_allowed(view: &crate::sql::allowlist::ValidatedBufferedView) -> bool {
     matches!(view.origin, BufferedOrigin::MaterializedCte)
         && matches!(
@@ -307,15 +306,15 @@ fn post_ddl_materialized_cte_allowed(view: &crate::sql::allowlist::ValidatedBuff
         )
 }
 
-/// CTE・派生表を入力にする JOIN、または具体化経路・再帰 CTE の `EXPLAIN` 対象か（Issue #3776）。
-/// `EXPLAIN (VERBOSE)` の `output:` 導出が未結線の形を、入口で固定文言の `0A000` に倒すために使う。
-fn explain_target_is_cte_route(t: &crate::sql::allowlist::ExplainTarget) -> bool {
-    use crate::sql::allowlist::{CteExplainMain, ExplainTarget};
-    match t {
-        ExplainTarget::Join(v) => v.cte_inputs.is_some(),
-        ExplainTarget::Cte(v) => matches!(v.main, CteExplainMain::Buffered(_)),
-        _ => false,
-    }
+/// DDL を積んだ Tx での `EXPLAIN (VERBOSE)` の SELECT 系対象を受理してよい形か（Issue #4044。SQL-80・SQL-76 のポインタ）。
+/// 入口（[`explain_allowed_after_ddl_inner`]）と `verbose_lines` の多重防御が共有する唯一の述語。素の `EXPLAIN` と同じ判定
+/// （[`explain_target_allowed`]。具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN を含む）に絞り、`USING PLAN` 検索だけ
+/// 未結線（受け皿は #4045）のため `false`（確定済みカタログの古い列を出さない fail-closed）。
+pub(super) fn post_ddl_explain_verbose_target_allowed(
+    t: &crate::sql::allowlist::ExplainTarget,
+) -> bool {
+    explain_target_allowed(t, false)
+        && !matches!(t, crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some())
 }
 
 /// DDL を積んだ Tx での `EXPLAIN` 対象の DML を受理してよい形か（Issue #3777・#3778・#4043。SQL-80・SQL-76 のポインタ）。
@@ -363,14 +362,12 @@ fn explain_allowed_after_ddl_inner(
         ParsedSql::ExplainDml(d) => dml_ok(d),
         ParsedSql::ExplainJson(inner) => explain_allowed_after_ddl_inner(session, inner, analyze),
         // `EXPLAIN (VERBOSE)`: `output:` の列導出（`verbose_lines`）は共有 write txn を読む（#3775）。
-        // 受理は SELECT 系と DML（素の `EXPLAIN` と同じ述語。#4043）のみ。`USING PLAN` 検索は未結線のため
+        // 受理は SELECT 系と DML（素の `EXPLAIN` と同じ述語。#4043）のみ。`USING PLAN` 検索は未結線（#4045）のため
         // 入口で固定文言の `0A000`（確定済みカタログの古い列を出さない fail-closed）。
         ParsedSql::ExplainVerbose(inner) => match &**inner {
-            // CTE・派生表を入力にする JOIN と具体化経路・再帰 CTE の VERBOSE は未結線（#3776 の対象外。受け皿は #3694）。
+            // 具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN も受理する（Issue #4044。素の `EXPLAIN` と同じ述語）。
             ParsedSql::Statement(Statement::Explain(t)) => {
-                target_ok(t)
-                    && !matches!(t, crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some())
-                    && !explain_target_is_cte_route(t)
+                post_ddl_explain_verbose_target_allowed(t)
             }
             ParsedSql::ExplainDml(d) => dml_ok(d),
             _ => false,

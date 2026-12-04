@@ -101,7 +101,6 @@ const MATERIALIZED: &str =
     "WITH c AS (SELECT id, extra FROM t ORDER BY id LIMIT 2) SELECT id, extra FROM c";
 const JOINED: &str = "WITH c AS (SELECT id, extra FROM t) SELECT c.id FROM c JOIN t ON c.id = t.id";
 
-// tracked: #3694
 #[test]
 fn psql_style_cte_reads_and_explain_after_alter_table() {
     let (core, _guard) = new_core();
@@ -129,12 +128,13 @@ fn psql_style_cte_reads_and_explain_after_alter_table() {
         &format!("EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) {MATERIALIZED};"),
     );
     assert!(plan.iter().any(|l| l == "actual_rows: 2"), "{plan:?}");
-    // VERBOSE は未結線で、固定文言の 0A000 のまま Tx を Failed にする。
-    expect_error(
-        &mut stream,
-        &format!("EXPLAIN (VERBOSE) {MATERIALIZED};"),
-        "0A000",
-        b'E',
+    // Issue #4044: VERBOSE も受理し、同じ Tx で足した列を `output:` に出す。Tx は失敗しない。
+    let (plan, tag) = query_lines(&mut stream, &format!("EXPLAIN (VERBOSE) {MATERIALIZED};"));
+    assert_eq!(tag, "EXPLAIN");
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("output:") && l.contains("extra")),
+        "{plan:?}"
     );
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     // ROLLBACK の後は列が無い。
