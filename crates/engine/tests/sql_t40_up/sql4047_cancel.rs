@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use engine::interrupt::{
-    checks_seen, install_fire_after_checks_counting_immediate, DeadlineScope, InterruptReason,
-    InterruptScope, StatementDeadline,
+    install_fire_after_checks_counting_immediate, DeadlineScope, InterruptReason, InterruptScope,
+    StatementDeadline,
 };
 use engine::sql::transaction::TransactionStatus;
 
@@ -69,12 +69,42 @@ fn sweep(label: &str, ddl_in_tx: bool, others: bool, copy: &str, sample: bool) -
     tx_ok(&core, "alice", &mut s, &mut t, "SAVEPOINT sp");
     let baseline = probes_in_tx(&core, &mut s, &mut t);
 
-    // 較正。中断なしで流し、確認点と poll の数を数える。
+    // 較正。確認点の総数は、中断なしの通過後の `checks_seen()` からは取れない（確定処理が入れ子の `DeadlineScope` を張り、
+    // drop で回数を巻き戻すため。行ストライドの確認点は入れ子の内側にある）。そこで位置ごとに発火させ、COPY が
+    // 中断されずに通る最小の位置を総数とする（発火位置は入れ子の内外で同じ通し番号になる）。
+    // 通るか否かは位置について単調（総数以上なら通る）なので、倍々で上限を見つけ二分探索する（Tx の文数の上限を避ける）。
     let checks = {
-        let _g = install_fire_after_checks_counting_immediate(u32::MAX);
-        let r = copy_in(&core, "alice", &mut s, &mut t, copy);
-        assert!(r.starts_with("COPY "), "{r}");
-        checks_seen()
+        let mut try_at = |n: u32| -> bool {
+            let r = {
+                let _g = install_fire_after_checks_counting_immediate(n);
+                copy_in(&core, "alice", &mut s, &mut t, copy)
+            };
+            tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK TO sp");
+            if r.starts_with("COPY ") {
+                return true;
+            }
+            assert!(r.starts_with("57014"), "{label}: calibration {n}: {r}");
+            false
+        };
+        let mut hi = 1u32;
+        while !try_at(hi) {
+            hi *= 2;
+            assert!(hi < 1 << 20, "{label}: calibration did not converge");
+        }
+        let mut lo = 0u32;
+        // 不変条件: lo 未満は中断される側、hi は通る側（hi == 1 のときは 0 も調べる）。
+        if try_at(0) {
+            hi = 0;
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if try_at(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        hi
     };
     tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK TO sp");
     let polls = Rc::new(StdCell::new(0u32));
@@ -172,10 +202,10 @@ fn copy_from_cancel_sweep_matches_oracle_small() {
     let set = |v: &[String]| -> std::collections::BTreeSet<String> { v.iter().cloned().collect() };
     assert_eq!(set(&a.outcomes), set(&b.outcomes));
     assert_eq!(a.after, b.after);
-    // 較正の絶対値: DDL 済みの Tx は確定段に確認点が 1 つ（重ね見の張り直し）、基準の世界は 0。poll はどちらも 1。
+    // 較正の絶対値: 確認点は commit の内側（入れ子の期限の区間）の総数で、DDL 済みの Tx は重ね見の 2 点が加わる。poll はどちらも 1。
     // 取り込み中（feed・finish）の確認点は期限の写しを読むだけで、回数のプローブでは数えられない（単独バイナリが担う）。
-    assert_eq!(a.calibration, (1, 1));
-    assert_eq!(b.calibration, (0, 1));
+    assert_eq!(a.calibration, (17, 1));
+    assert_eq!(b.calibration, (15, 1));
     assert!(
         a.outcomes.iter().all(|o| o.starts_with("57014")),
         "{:?}",
@@ -212,7 +242,10 @@ fn copy_from_cancel_sweep_large_sampled() {
     assert_eq!(a.applied, b.applied);
     assert_eq!(a.after, b.after);
     assert_eq!(a.calibration.1, b.calibration.1);
-    assert!(a.calibration.0 >= 1, "{:?}", a.calibration);
+    // 確認点は取り込んだ行ごとの書き込みループの内側（commit の途中）にも並ぶ。行数（2,100）を超える数の位置があるので、
+    // 間引いた位置（先頭・中央・末尾）は commit が行を一部書いた後にも着地する。DDL 済みの Tx の重ね見は 2 点だけ多い。
+    assert!(a.calibration.0 > 2100, "{:?}", a.calibration);
+    assert_eq!(a.calibration.0, b.calibration.0 + 2);
 }
 
 /// 中断から復帰した後、終端の形（COMMIT・ROLLBACK・DDL の前と後の SAVEPOINT への `ROLLBACK TO`）ごとに、終端後の

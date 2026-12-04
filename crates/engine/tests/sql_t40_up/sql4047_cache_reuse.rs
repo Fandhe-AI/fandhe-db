@@ -206,6 +206,21 @@ fn rollback_to_does_not_leak_copied_rows() {
         assert_eq!(base[0], ALICE_RANK, "{drop_before}");
         assert_eq!(base[2], REUSED_RANK, "{drop_before}");
         let with_others = case_b(drop_before, true);
+        // DROP の後の SAVEPOINT へ戻すと表は消えたまま（42P01）、DROP の前へ戻すと表は残る（順位「2;1」）。COMMIT の後も、
+        // 世代を再利用する書き込みの後も同じ。
+        let dvt = [
+            (&base, 1, "after COMMIT"),
+            (&base, 3, "after reused generation"),
+            (&with_others, 1, "after COMMIT (others)"),
+            (&with_others, 5, "after reused generation (others)"),
+        ];
+        for (obs, i, what) in dvt {
+            if drop_before {
+                assert!(obs[i].contains("42P01"), "{what}: {obs:?}");
+            } else {
+                assert_eq!(obs[i], "2;1", "{what}: {obs:?}");
+            }
+        }
         assert_eq!(with_others[0], base[0]);
         assert_eq!(with_others[1], base[1]);
         assert_eq!(with_others[2], BOB_RANK);
