@@ -366,10 +366,9 @@ impl EngineCore {
         self
     }
 
-    /// commit 済みの (matview 名・世代) の実体化を積む入口。呼び出し元（#3943・#3944・#3945）は印を立てた commit の
+    /// commit 済みの (matview 名・世代) の実体化を積む入口。呼び出し元（#3943 の REFRESH は結線済み。#3944・#3945 は未結線）は印を立てた commit の
     /// 成功後にだけ呼ぶ。印の読み取りも展開もせず、積んで通知するだけ（O(1)・失敗を返さない）。
     /// 実行器が動かない構成では何もしない。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn enqueue_materialization(&self, name: &str, lineage: MatviewLineage) {
         if !self.materialization_executor_enabled() {
             return;

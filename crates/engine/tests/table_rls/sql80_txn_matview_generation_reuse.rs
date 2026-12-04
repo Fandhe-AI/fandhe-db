@@ -26,6 +26,7 @@ use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::matview_jobs::drain_materialization_jobs;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -329,6 +330,14 @@ fn with_no_data_and_with_data_recreated_under_the_reused_generation() {
     assert!(got.iter().all(|o| *o == Err("55000")), "{got:?}");
     auto_ok(&core, &insert_sql(10, "a2"));
     auto_ok(&core, "REFRESH MATERIALIZED VIEW mv");
+    // alice の Public のみの文脈は実行者とは別の文脈で、実体は commit 後のジョブが書く（#3943）。
+    // 流しきるまでは、現行の世代に旧実体が無い（WITH NO DATA の後）ので固定の 55000。
+    assert_eq!(
+        observe(&core, "SELECT body FROM mv")[1],
+        Err("55000"),
+        "the pending context has no old entity yet"
+    );
+    drain_materialization_jobs(&core);
     expect(
         &core,
         "SELECT body FROM mv",

@@ -12,6 +12,7 @@
 //! `REFRESH ... CONCURRENTLY` の適格判定（#3864）は実行者の文脈の有効性だけを読む。末尾のテストが、
 //! 無効・印なしでの `55000` と plain REFRESH による回復、他文脈の状態に応答が依存しないことを固定する。
 
+use super::matview_executor::{MaterializationCycle, MaterializationJobLimits};
 use super::EngineCore;
 use crate::catalog::materialized::unique_validity::{read_unique_validity, UniqueValidity};
 use crate::catalog::materialized::ContextKey;
@@ -80,8 +81,26 @@ fn new_core(label: &str, contexts: Vec<PolicyContext>) -> (EngineCore, CleanupGu
     seed(&storage, "carol", 3, "c1");
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
         .with_result_limits(ResultLimits::new(ROW_LIMIT))
-        .with_materialization_contexts(contexts);
+        .with_materialization_contexts(contexts)
+        // 失敗の再試行を待たずに流しきれるよう、再試行 0 回・待ち 0 にする。
+        .with_materialization_job_limits(
+            MaterializationJobLimits::new(
+                usize::MAX,
+                std::time::Duration::from_secs(60),
+                0,
+                std::time::Duration::ZERO,
+            )
+            .expect("limits"),
+        );
     (core, CleanupGuard(path))
+}
+
+/// REFRESH が積んだ他文脈の実体化ジョブ（#3943）を流しきる（実行器のスレッドは engine 単体では動かない）。
+fn drain(core: &EngineCore) {
+    assert_eq!(
+        core.drain_materialization_jobs_for_test(10_000),
+        MaterializationCycle::Idle
+    );
 }
 
 fn exec(core: &EngineCore, tenant: &str, sql: &str) -> Result<SqlOutcome, SqlSurfaceError> {
@@ -129,6 +148,9 @@ fn created(label: &str) -> (EngineCore, CleanupGuard) {
 fn prepared(label: &str) -> (EngineCore, CleanupGuard) {
     let (core, g) = created(label);
     exec_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+    // 他文脈の実体化は commit 後のジョブが行う。流しきるまで bob・carol は無効のまま。
+    assert_eq!(validities(&core), [Valid, Invalid, Invalid]);
+    drain(&core);
     assert_eq!(validities(&core), [Valid, Valid, Valid]);
     (core, g)
 }
@@ -145,10 +167,18 @@ fn refresh_three_contexts(label: &str, refresh: &str) {
         SqlOutcome::RefreshMaterializedView(o) => assert!(o.populated()),
         other => panic!("unexpected {other:?}"),
     }
-    assert_eq!(validities(&core), [Valid, Invalid, Invalid]);
+    // 他文脈の評価はジョブが行うので、実行者の文の直後は bob・carol の旧実体と旧状態が残る。
+    assert_eq!(validities(&core), [Valid, Valid, Valid]);
+    drain(&core);
+    // bob（重複）・carol（行数超過）のジョブは失敗し、旧実体と旧状態のまま（旧実体を返し続ける。3.6）。
+    assert_eq!(validities(&core), [Valid, Valid, Valid]);
     let read = "SELECT body FROM mv LIMIT 3";
-    assert_eq!(code(&core, "bob", read), "55000");
-    assert_eq!(code(&core, "carol", read), "55000");
+    for t in ["bob", "carol"] {
+        match exec_ok(&core, t, read) {
+            SqlOutcome::Query(r) => assert_eq!(r.rows.len(), 1, "{t}: 旧実体が読める"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -191,6 +221,8 @@ fn with_no_data_invalidates_all_and_with_data_revalidates_unique_contexts() {
     assert_eq!(validities(&core), [Invalid, Invalid, Invalid]);
     seed(&core.storage, "bob", 11, "b1");
     exec_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv WITH DATA");
+    assert_eq!(validities(&core), [Valid, Invalid, Invalid]);
+    drain(&core);
     assert_eq!(validities(&core), [Valid, Invalid, Valid]);
 }
 

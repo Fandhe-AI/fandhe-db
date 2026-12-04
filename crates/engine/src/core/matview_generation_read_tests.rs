@@ -183,6 +183,13 @@ fn a_leftover_entity_of_an_older_generation_is_not_read_by_any_tenant() {
     assert_eq!(read_all(&core), clean);
     // 現行の世代を実体化すれば、現行の世代の実体だけが読める（旧世代の実体は混ざらない）。
     run_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+    // 他文脈の実体は commit 後のジョブが書く（#3943）。流しきるまで bob・carol は未実体化の 55000。
+    let [_, b0, c0] = read_all(&core);
+    assert!(
+        b0.starts_with("err 55000") && c0.starts_with("err 55000"),
+        "{b0} {c0}"
+    );
+    core.drain_materialization_jobs_for_test(10_000);
     let [a, b, c] = read_all(&core);
     assert!(a.contains("a1") && !a.contains("old"), "{a}");
     assert!(b.contains("b1") && !b.contains("old"), "{b}");

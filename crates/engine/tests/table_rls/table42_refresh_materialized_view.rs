@@ -5,16 +5,17 @@
 //! `EngineCore::execute_sql_in_session` を production 経路として使う）。
 //!
 //! 検証する契約:
-//! 1. REFRESH は全文脈の実体を同じスナップショットから作り直し、他テナントの行・件数を混ぜない
+//! 1. REFRESH は実行者の文脈の実体だけを同期で入れ替え、他文脈は旧実体を残したまま commit 後のジョブが新しい実体へ
+//!    作り直す（Issue #3943。テストは `drain_materialization_jobs` で流しきる）。他テナントの行・件数を混ぜない
 //! 2. 失敗（実行者の文脈の行数超過・書き込みロック待ち超過・列形状のずれ）では旧実体が残る
-//! 3. 他の文脈の失敗は実行者へ返さず、その文脈は `55000`（fail-closed）になる
+//! 3. 他の文脈の失敗は実行者へ返さず、その文脈は旧実体を返し続ける（旧実体が無い文脈の初回は `55000`。fail-closed）
 //! 4. `WITH NO DATA` は未実体化（`55000`）にし、以後の REFRESH で再実体化できる
 //! 5. 権限ゲートが先（`42501`）、明示トランザクション内は `0A000`、種別違いは `42809`
 //! 6. `CONCURRENTLY` は TABLE-42 (4) の前提検査（未実体化 `0A000`／実行者の文脈で一意性が有効な UNIQUE 索引なし `55000`。Issue #3864）を
 //!    通れば非 CONCURRENTLY と同結果（Issue #1666）、構文違反は `42601`、再オープン後も新実体
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
-use engine::core::EngineCore;
+use engine::core::{EngineCore, MaterializationJobLimits};
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::recovery::required_op_id::OperationId;
@@ -26,6 +27,7 @@ use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::matview_jobs::drain_materialization_jobs;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -103,11 +105,26 @@ fn all_contexts() -> Vec<PolicyContext> {
     vec![ctx("alice"), ctx("bob"), ctx("carol")]
 }
 
+/// 他文脈の実体化ジョブの失敗を待たずに流しきれるよう、再試行 0 回・待ち 0 にする（Issue #3943）。
+fn no_retry(core: EngineCore) -> EngineCore {
+    core.with_materialization_job_limits(
+        MaterializationJobLimits::new(
+            usize::MAX,
+            std::time::Duration::from_secs(60),
+            0,
+            std::time::Duration::ZERO,
+        )
+        .expect("limits"),
+    )
+}
+
 /// 実体化対象を alice・bob・carol に注入した core。
 fn open_core(label: &str) -> (EngineCore, CleanupGuard) {
     let (storage, _path, guard) = open_storage(label);
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .with_materialization_contexts(all_contexts());
+    let core = no_retry(
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(all_contexts()),
+    );
     (core, guard)
 }
 
@@ -241,8 +258,13 @@ fn refresh_reflects_base_changes_for_every_tenant() {
     // REFRESH 前は旧実体。
     assert!(!has(&core, "alice", q, "a-new"));
     assert!(refresh_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv"));
-    assert_matches_direct(&core, q, "SELECT body FROM docs LIMIT 100");
     assert!(has(&core, "alice", q, "a-new"));
+    // 更新待ちの間、bob は自分の旧実体を返す（新しい行も他テナントの行も含まない）。
+    assert!(!has(&core, "bob", q, "b-new"));
+    assert!(!has(&core, "bob", q, "a-new"));
+    assert!(has(&core, "bob", q, "b1"));
+    drain_materialization_jobs(&core);
+    assert_matches_direct(&core, q, "SELECT body FROM docs LIMIT 100");
     // bob の新しい行は bob にだけ見える（alice の REFRESH でも文脈は混ざらない）。
     assert!(has(&core, "bob", q, "b-new"));
     assert!(!has(&core, "alice", q, "b-new"));
@@ -284,35 +306,42 @@ fn refresher_row_limit_overflow_is_54000_and_keeps_old_entities() {
     assert_eq!(bodies(&core, "carol", q), before_carol);
 }
 
-/// 他の文脈の失敗は実行者へ返さず、その文脈の読み取りは 55000（fail-closed）になる。
+/// 他の文脈の失敗は実行者へ返さず、その文脈は旧実体を返し続ける（Issue #3943。設計記録 3.6）。
+/// ジョブが失敗しても旧実体は消えず、bob 自身の REFRESH の失敗でも状態は変わらない。
 #[test]
-fn other_context_failure_is_hidden_and_that_context_becomes_unpopulated() {
+fn other_context_failure_is_hidden_and_that_context_keeps_its_old_entity() {
     let (storage, _p, _g) = open_storage("t42r-limit-other");
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .with_result_limits(ResultLimits::new(6))
-        .with_materialization_contexts(all_contexts());
+    let core = no_retry(
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_result_limits(ResultLimits::new(6))
+            .with_materialization_contexts(all_contexts()),
+    );
     create_ok(
         &core,
         "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
     );
     let q = "SELECT body FROM mv LIMIT 6";
-    assert_eq!(bodies(&core, "bob", q).len(), 6);
+    let bob_old = bodies(&core, "bob", q);
+    assert_eq!(bob_old.len(), 6);
     // bob の可視行を 6 -> 7（上限 6 を超過）、alice は 5 -> 6（上限ちょうど）。
     exec_ok(&core, "bob", &insert_sql("bob", 100, "b-new"));
     exec_ok(&core, "alice", &insert_sql("alice", 101, "a-new"));
     assert!(refresh_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv"));
     assert!(has(&core, "alice", q, "a-new"));
-    assert_eq!(err_code(&core, "bob", q), "55000");
+    assert_eq!(bodies(&core, "bob", q), bob_old);
+    // bob のジョブは行数上限で失敗するが、旧実体は完全に同じまま。
+    drain_materialization_jobs(&core);
+    assert_eq!(bodies(&core, "bob", q), bob_old);
     // bob 自身の REFRESH は 54000 で、bob の状態は変わらない。
     assert_eq!(
         refresh_code(&core, "bob", "REFRESH MATERIALIZED VIEW mv"),
         "54000"
     );
-    assert_eq!(err_code(&core, "bob", q), "55000");
+    assert_eq!(bodies(&core, "bob", q), bob_old);
 }
 
 /// 他文脈の行符号化失敗（256 バイトのテナント ID は row_codec の長さ上限を超える）も実行者へ返さない。
-/// 長い ID の文脈の結果が空でも非空でも、実行者の REFRESH は同一（成功）で、その文脈は未実体化（55000）。
+/// 長い ID の文脈の結果が空でも非空でも、実行者の REFRESH は同一（成功）で、その文脈は旧実体が無いまま（55000）。
 #[test]
 fn other_context_encode_failure_is_hidden_regardless_of_emptiness() {
     let long_tenant = "t".repeat(256);
@@ -330,8 +359,10 @@ fn other_context_encode_failure_is_hidden_regardless_of_emptiness() {
         }
         let mut contexts = all_contexts();
         contexts.push(ctx(&long_tenant));
-        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-            .with_materialization_contexts(contexts);
+        let core = no_retry(
+            EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+                .with_materialization_contexts(contexts),
+        );
         create_ok(
             &core,
             "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs WITH NO DATA",
@@ -339,6 +370,14 @@ fn other_context_encode_failure_is_hidden_regardless_of_emptiness() {
         assert!(refresh_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv"));
         assert!(has(&core, "alice", "SELECT body FROM mv LIMIT 6", "a1"));
         assert!(!has(&core, "alice", "SELECT body FROM mv LIMIT 6", "long1"));
+        // 旧実体が無い文脈の初回は、更新待ちでもジョブの失敗の後でも固定の 55000（3.6 の表）。
+        // intentional: docs/design/matview-materialization-boundary.md
+        assert_eq!(
+            err_code(&core, &long_tenant, "SELECT body FROM mv LIMIT 6"),
+            "55000"
+        );
+        drain_materialization_jobs(&core);
+        // intentional: docs/design/matview-materialization-boundary.md
         assert_eq!(
             err_code(&core, &long_tenant, "SELECT body FROM mv LIMIT 6"),
             "55000"
@@ -364,6 +403,12 @@ fn with_no_data_makes_reads_55000_and_refresh_repopulates() {
         assert_eq!(err_code(&core, t, "SELECT body FROM mv LIMIT 5"), "55000");
     }
     assert!(refresh_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv"));
+    // WITH NO DATA は全文脈の旧実体を消すので、他文脈は更新待ちの間 55000（旧実体として復活しない）。
+    // intentional: docs/design/matview-materialization-boundary.md
+    for t in ["bob", "carol"] {
+        assert_eq!(err_code(&core, t, "SELECT body FROM mv LIMIT 5"), "55000");
+    }
+    drain_materialization_jobs(&core);
     assert_matches_direct(
         &core,
         "SELECT body FROM mv LIMIT 100",
@@ -378,6 +423,7 @@ fn with_no_data_makes_reads_55000_and_refresh_repopulates() {
         "55000"
     );
     assert!(refresh_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv2"));
+    drain_materialization_jobs(&core);
     assert_matches_direct(
         &core,
         "SELECT body FROM mv2 LIMIT 100",
@@ -493,6 +539,7 @@ fn concurrently_with_unique_index_refreshes_like_plain() {
         "alice",
         "REFRESH MATERIALIZED VIEW CONCURRENTLY mv"
     ));
+    drain_materialization_jobs(&core);
     assert_matches_direct(&core, q, "SELECT body FROM docs LIMIT 100");
     assert!(has(&core, "alice", q, "a-new"));
     assert!(has(&core, "bob", q, "b-new"));
@@ -524,7 +571,7 @@ fn concurrently_duplicate_in_refresher_context_is_23505_and_keeps_old_entity() {
     );
 }
 
-/// 他文脈だけの重複は実行者へ返さず、その文脈は未実体化（55000）になる。
+/// 他文脈だけの重複は実行者へ返さず、その文脈は旧実体を返し続ける（Issue #3943）。
 #[test]
 fn concurrently_duplicate_only_in_other_context_is_hidden() {
     let (core, _g) = open_core("t42r-conc-dup-other");
@@ -535,12 +582,16 @@ fn concurrently_duplicate_only_in_other_context_is_hidden() {
     exec_ok(&core, "alice", "CREATE UNIQUE INDEX mv_body ON mv (body)");
     exec_ok(&core, "carol", &insert_sql("carol", 100, "c1"));
     let q = "SELECT body FROM mv LIMIT 100";
+    let carol_old = bodies(&core, "carol", q);
     assert!(refresh_ok(
         &core,
         "alice",
         "REFRESH MATERIALIZED VIEW CONCURRENTLY mv"
     ));
-    assert_eq!(err_code(&core, "carol", q), "55000");
+    assert_eq!(bodies(&core, "carol", q), carol_old);
+    // carol のジョブは重複（UNIQUE 違反）で失敗するが、旧実体は残る。
+    drain_materialization_jobs(&core);
+    assert_eq!(bodies(&core, "carol", q), carol_old);
     assert_eq!(bodies(&core, "alice", q).len(), 5);
 }
 
@@ -639,14 +690,18 @@ fn nested_matview_refresh_reads_inner_current_entity_without_cascade() {
 fn refresh_survives_reopen() {
     let (storage, path, _g) = open_storage("t42r-reopen");
     {
-        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-            .with_materialization_contexts(all_contexts());
+        let core = no_retry(
+            EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+                .with_materialization_contexts(all_contexts()),
+        );
         create_ok(
             &core,
             "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
         );
         exec_ok(&core, "bob", &insert_sql("bob", 100, "b-new"));
         refresh_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+        // 他文脈の実体は commit 後のジョブが書くので、閉じる前に流しきる。
+        drain_materialization_jobs(&core);
     }
     let reopened = Storage::open(&path).expect("reopen");
     let core = EngineCore::from_storage(reopened, Box::new(CpuScalarProvider));

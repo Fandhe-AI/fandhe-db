@@ -2994,3 +2994,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
 - 新設テスト: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。中断の全位置の掃引は回数で位置を決めるため束ねてよく、単独バイナリは置いていない。`EXPLAIN (VERBOSE)` の列導出は確認点を通らないことを固定した。
 - 対象外: 拡張クエリ・束縛ロールは #4049、トリガ発火・越境の全面行列は #4050、wire は #4051、残る拒否の記録は #4052、PostgreSQL 17 の実機照合は #3533。
+
+**Issue #3943（feat(engine): REFRESH ... WITH DATA の同期と非同期を分け、他文脈は旧実体を残したまま印を新しい版へ打ち直す。親 #3632。TABLE-42 のポインタ。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md) の 3.5 の「#3943 の記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。`execute_refresh_materialized_view` の `WITH DATA` が、版を 1 進める → 実行者の文脈だけを `replace_context_entity_in_txn` で入れ替える → 実行者自身の古い印を消す → 他文脈へ新しい版の印を打ち直す → commit → 成功後に `enqueue_materialization`、の順になった。`WITH NO DATA` は #3948 まで現状のまま。
+- 部品: `lineage::bump_version_in_txn`、`materialization_marks::remove_superseded_mark_in_txn`、`delete_context_entity_in_txn` の最後の旧メタを消した時点での旧行表・帰属の記録の後始末。`store_lineage_in_txn`・`stamp_pending_mark_in_txn`・`enqueue_materialization` の `dead_code` の許可を外した。
+- 既存の固定テストの更新: 他文脈の評価失敗の固定を「旧実体を返し続ける」へ、確認点の差の固定を実行者 1 文脈ぶんへ、残る観測経路の固定を「他文脈の評価が実行者の文に乗らない」へ更新した（理由は設計記録 3.5）。結合テストの共有ヘルパー `test_util/matview_jobs.rs` を足した。
+- 新設テスト: `core/matview_refresh_boundary_tests.rs`、`materialization_marks/tests.rs` の古い印の消し込み。
+- 対象外: `WITH NO DATA` の世代の更新と掃除要求は #3948、認証構成から外した文脈の旧実体の起動時の回収は #3950、CREATE の同期範囲の限定・Tx 内の CREATE のジョブの起動は #3944・#3945、Tx 内の REFRESH の受理は #3703。

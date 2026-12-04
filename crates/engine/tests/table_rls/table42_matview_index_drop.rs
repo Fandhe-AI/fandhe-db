@@ -330,6 +330,8 @@ fn recreated_unique_index_does_not_inherit_other_contexts_validity() {
     ok(&core, "CREATE UNIQUE INDEX ux_b ON mv_b (body)");
     // plain REFRESH で全文脈（注入集合）が有効になる。
     ok(&core, "REFRESH MATERIALIZED VIEW mv_b");
+    // 他文脈の実体化・有効性の記録は commit 後のジョブが行う（#3943）。
+    crate::matview_jobs::drain_materialization_jobs(&core);
     let concurrently_as = |t: &str| {
         let mut session = allowed_session();
         core.execute_sql_in_session(
