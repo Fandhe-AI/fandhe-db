@@ -1,10 +1,10 @@
-//! 1 文脈の matview 実体化ジョブの本体（TABLE-42 のポインタ。Issue #3940。親 #3632。設計記録:
+//! 1 文脈の matview 実体化ジョブの本体（TABLE-42 のポインタ。Issue #3940・#3941。親 #3632。設計記録:
 //! `docs/design/matview-materialization-boundary.md` の 3.2〜3.5・3.8 節）。
 //!
 //! 役割: commit の後に文脈ごとの独立した write txn で行う他文脈の実体化のうち、「1 文脈ぶんの本文を評価し、
 //! 1 つの write txn で再確認・実体の入れ替え・印の消し込みを行う」部分だけを持つ。入力は matview 名・世代・版・
-//! [`ContextKey`]。呼び出し元（起動・再試行・失敗への移行・writer の譲り）は後続の実行器（#3941）・起動時の再開
-//! （#3942）が担い、本 Issue の時点では本番コードからは呼ばれない（テストだけが呼ぶ）。
+//! [`ContextKey`]。呼び出し元（起動・再試行・上限・失敗への移行）は実行器（`matview_executor`。#3941）が担い、
+//! writer は譲る入口（`Storage::begin_background_job_txn`）で取る。起動時の再開は #3942 が担う。
 //!
 //! 再確認（書く write txn の中で読み直す。読んだ時点の値を持ち越さない）: 定義があり世代が一致する・
 //! `populated` が真・対象文脈が注入集合に含まれる・版が一致する。さらに、印があり版が一致すること、実体のメタの版が
@@ -13,8 +13,10 @@
 //!
 //! 評価の読み取り源: 書く write txn の中で評価する（CREATE・REFRESH と同じ）。評価と再確認と書き込みが writer 保持中の
 //! 1 つのスナップショットにそろうため、txn の外で評価した場合に要る「基表の DDL の有無の再確認」が自明に満たされる。
-//! 代償は 1 文脈の評価の間 writer を保持することで、文脈ごとの行数上限（`matview_eval_plan` の `cap`）で有界にし、
-//! writer の譲りは #3941 が担う。実行者のセッションの期限・取り消しは掛けない（[`crate::interrupt::suppressed`]）。
+//! 代償は 1 文脈の評価の間 writer を保持することで、文脈ごとの行数上限（`matview_eval_plan` の `cap` と
+//! [`super::matview_executor::MaterializationJobLimits`] の小さい方）で有界にし、所要時間の上限は評価中の確認点（ジョブ専用の期限。
+//! 実行者の取り消しとは独立）と評価の直後・commit の直前に注入時計で評価する。writer の譲りは txn を文脈ごとに 1 つにすることと、
+//! 通常の書き込みの待機中に取得を見送る入口で実現する。実行者のセッションの期限・取り消しは掛けない（[`crate::interrupt::suppressed`]）。
 //!
 //! テナント境界（P0）: 対象文脈の `PolicyContext` は注入集合から [`ContextKey`] の完全一致でだけ引く（鍵の文脈キーから
 //! `PolicyContext` を作らない）。SCHEMA 配下の名前は、文脈のテナントがその SCHEMA の所有者として生存していることを書く
@@ -28,7 +30,7 @@
 //!
 //! fail-closed（P0）: 判断できないとき（印・メタの decode 不能・帰属待ちの旧レイアウト・比較つき削除が適用されない）は
 //! 書かずに txn を破棄し、旧実体と印を残して失敗にする。エラー値は固定のバリアントだけで、テナント名・件数・世代・版・
-//! 文脈キーを持たない。ログは出さない（出力は #3941 が固定の種類だけで行う）。
+//! 文脈キーを持たない。ログは出さない（出力は実行器が固定の文言だけで行う）。
 
 use super::matview_exec::EvalLimits;
 use super::EngineCore;
@@ -86,12 +88,14 @@ pub(crate) enum JobDiscard {
 /// 失敗の種類（固定のバリアントだけ。内部の文言・テナント・件数は捨てる）。失敗では txn を破棄し、旧実体と印が残る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JobFailure {
-    /// writer を取れなかった。
+    /// writer を取れなかった（待機上限の超過・同じスレッドの保持）。失敗に数えない。
     Busy,
     /// 本文の出力列が定義と合わない（基表の列追加等）。
     ColumnsChanged,
     /// 本文の評価・符号化・一意性の検査に失敗した（行数上限の超過を含む）。
     EvaluationFailed,
+    /// 1 試行の所要時間が上限を超えた（書かずに破棄した）。
+    DurationExceeded,
     /// 注入集合が文脈数の上限を超えている（構成の問題。印に触らない）。
     ContextLimit,
     /// 旧レイアウトが帰属待ちの状態。書かず、移行（#3938）の後の再試行に任せる。
@@ -102,11 +106,16 @@ pub(crate) enum JobFailure {
     Storage,
 }
 
-/// 読み取り側の `CatalogError` を失敗の種類へ写す（文言は捨てる）。
-fn read_failure(e: &CatalogError) -> JobFailure {
+/// 読み取り側（・印の比較つき書き換え）の `CatalogError` を失敗の種類へ写す（文言は捨てる）。
+/// 再試行で直りうる一時的な失敗（backend・中断・writer 待ちの超過）だけを `Storage` にし、それ以外は
+/// 再試行しても変わらない永続的な失敗として `Corrupt` にする（実行器の失敗への移行が `Storage` を
+/// 成功まで保持するため、永続的な失敗を `Storage` にすると要求が枠を占有し続ける）。
+pub(super) fn read_failure(e: &CatalogError) -> JobFailure {
     match e {
-        CatalogError::CorruptSchema(_) => JobFailure::Corrupt,
-        _ => JobFailure::Storage,
+        CatalogError::Backend(_)
+        | CatalogError::Interrupted(_)
+        | CatalogError::WriteLockTimeout => JobFailure::Storage,
+        _ => JobFailure::Corrupt,
     }
 }
 
@@ -124,7 +133,7 @@ fn write_failure(e: &CatalogError) -> JobFailure {
 impl EngineCore {
     /// 1 文脈の実体化ジョブを実行する。本体の全体を [`crate::interrupt::suppressed`] で包み、後続の実行器（#3941）が
     /// 実行者のスレッドから呼んでも、そのセッションの期限・取り消しがこのジョブへ効かないようにする。
-    /// 結線は #3941（実行器）・#3942（起動時の再開）。
+    /// 呼び出し元は実行器（#3941）と起動時の再開（#3942）。上限は [`EngineCore`] の設定を使う。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn run_materialization_job(
         &self,
@@ -156,10 +165,18 @@ impl EngineCore {
         job: &MaterializationJob,
     ) -> Result<MaterializationJobOutcome, JobFailure> {
         let name = job.name.as_str();
-        let write_txn = self.storage.begin_write_txn().map_err(|e| match e {
-            StorageError::WriteLockTimeout => JobFailure::Busy,
-            _ => JobFailure::Storage,
-        })?;
+        // 譲る入口で取る（通常の書き込みの待機中は見送る）。待機上限の超過も同じスレッドの保持も失敗に数えない。
+        let write_txn = match self.storage.begin_background_job_txn() {
+            Ok(Some(t)) => t,
+            Ok(None) | Err(StorageError::WriteTxnHeldByCurrentSession) => {
+                return Err(JobFailure::Busy)
+            }
+            Err(_) => return Err(JobFailure::Storage),
+        };
+        let started = crate::interrupt::clock_now();
+        let max_duration = self.materialization_job_limits.max_job_duration();
+        let over_budget =
+            || crate::interrupt::clock_now().saturating_duration_since(started) > max_duration;
 
         // 再確認 1: 定義があり、世代が一致する。
         let Some(def) = load_def_in_txn(&write_txn, name).map_err(|e| read_failure(&e))? else {
@@ -252,11 +269,15 @@ impl EngineCore {
         let plan = self
             .matview_eval_plan(&def.body_sql)
             .map_err(|_| JobFailure::EvaluationFailed)?;
-        let cap = plan.cap;
+        let cap = plan
+            .cap
+            .min(self.materialization_job_limits.max_rows_per_context());
         self.check_matview_body_collations(&*write_txn, &plan.stmt)
             .map_err(|_| JobFailure::EvaluationFailed)?;
-        let rows = self
-            .eval_matview_body_for(
+        // 評価中も 1 試行の期限を効かせる（実行者の取り消しは抑止したまま、ジョブ専用の期限だけが確認点で効く）。
+        // 期限は checked_add で作る（Duration::MAX 等で Instant が溢れても panic せず、期限なし扱いで評価する）。
+        let run_eval = || {
+            self.eval_matview_body_for(
                 &*write_txn,
                 ctx,
                 &session,
@@ -267,7 +288,19 @@ impl EngineCore {
                     interruptible: false,
                 },
             )
-            .map_err(|_| JobFailure::EvaluationFailed)?;
+        };
+        let eval = match started.checked_add(max_duration) {
+            Some(deadline) => crate::interrupt::with_job_deadline(deadline, run_eval),
+            None => run_eval(),
+        };
+        let rows = match eval {
+            Ok(rows) => rows,
+            Err(_) if over_budget() => return Err(JobFailure::DurationExceeded),
+            Err(_) => return Err(JobFailure::EvaluationFailed),
+        };
+        if over_budget() {
+            return Err(JobFailure::DurationExceeded);
+        }
 
         // 入れ替え・印の消し込み・commit 記録・表世代の bump を、同じ write txn で行う。
         replace_context_entity_in_txn(&write_txn, &def, ctx, &rows, cap)
@@ -280,6 +313,9 @@ impl EngineCore {
         }
         crate::storage::commit_log::note_context_entity(&write_txn, name, ctx.tenant_id());
         bump_table_generation_in_txn(&write_txn, name).map_err(|_| JobFailure::Storage)?;
+        if over_budget() {
+            return Err(JobFailure::DurationExceeded);
+        }
         crate::recovery::commit_boundary::commit(write_txn).map_err(|_| JobFailure::Storage)?;
         Ok(MaterializationJobOutcome::Materialized)
     }
