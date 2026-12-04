@@ -45,6 +45,10 @@ const CLEANUP_REQUESTS_TABLE: TableDefinition<(&str, &[u8]), &[u8]> =
 const REQUEST_FORMAT_VERSION: u8 = 1;
 /// 再開位置の長さの上限（段階 1 バイト＋世代 8 バイト＋文脈キーの最大長の目安）。
 pub(crate) const MAX_PROGRESS_LEN: usize = 2 + 8 + crate::storage::MAX_TENANT_ID_LEN as usize;
+/// 鍵の名前部の長さの上限。schema 修飾の matview は関係キー `#<schema_id>.<name>`（`schema_id` は u64 で最大 20 桁）で
+/// 保存されるため、素の識別子の上限ではなく `'#'` ＋ 20 桁 ＋ `'.'` ＋ [`MAX_IDENTIFIER_LEN`] を上限にする。
+/// 書く側（`check_key`）と読む側（`decode_key`）で同じ値を使う。
+pub(crate) const MAX_KEY_NAME_LEN: usize = 1 + 20 + 1 + MAX_IDENTIFIER_LEN;
 /// 列挙 1 ページの件数の上限（結果のメモリを `limit` に比例させる）。
 pub(crate) const MAX_REQUEST_PAGE: usize = 256;
 
@@ -89,7 +93,7 @@ fn invalid(msg: &str) -> CatalogError {
 }
 
 fn check_key(name: &str, generation: u64) -> Result<()> {
-    if generation == 0 || name.is_empty() || name.len() > MAX_IDENTIFIER_LEN {
+    if generation == 0 || name.is_empty() || name.len() > MAX_KEY_NAME_LEN {
         return Err(invalid("matview cleanup request key out of range"));
     }
     Ok(())
@@ -114,7 +118,7 @@ fn decode_request(bytes: &[u8]) -> Result<CleanupProgress> {
 
 /// 鍵（名前・世代部）を decode する。世代 0・8 バイトでない世代部・上限を超える名前は `None`。
 fn decode_key(name: &str, generation_part: &[u8]) -> Option<u64> {
-    if name.is_empty() || name.len() > MAX_IDENTIFIER_LEN {
+    if name.is_empty() || name.len() > MAX_KEY_NAME_LEN {
         return None;
     }
     let generation = u64::from_be_bytes(generation_part.try_into().ok()?);

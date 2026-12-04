@@ -157,7 +157,7 @@ fn record_writes_one_request_after_definition_removal_and_rejects_live_generatio
     assert!(raw(&s).is_none());
     let txn = s.begin_write_txn().expect("txn");
     assert!(record_cleanup_request_in_txn(&txn, "", g).is_err());
-    assert!(record_cleanup_request_in_txn(&txn, &"x".repeat(64), g).is_err());
+    assert!(record_cleanup_request_in_txn(&txn, &"x".repeat(MAX_KEY_NAME_LEN + 1), g).is_err());
     drop(txn);
     assert!(raw(&s).is_none());
     txn_commit(&s, |t| {
@@ -205,6 +205,26 @@ fn record_is_idempotent_keeps_progress_and_replaces_corrupt_value() {
             .expect("some"),
         CleanupProgress::default()
     );
+}
+
+#[test]
+fn long_schema_qualified_keys_are_recorded_covered_and_listed() {
+    let (_g, s) = open("cleanup-long-key");
+    let name = format!("#{}.{}", u64::MAX, "y".repeat(MAX_IDENTIFIER_LEN));
+    assert!(name.len() > MAX_IDENTIFIER_LEN && name.len() <= MAX_KEY_NAME_LEN);
+    txn_commit(&s, |t| {
+        record_cleanup_request_in_txn(t, &name, 3).expect("record");
+    });
+    let rt = s.db().begin_read().expect("read");
+    assert!(cleanup_request_covers_in(&rt, &name, 3).expect("covers"));
+    assert!(read_cleanup_request_in(&rt, &name, 3)
+        .expect("read")
+        .is_some());
+    drop(rt);
+    let listed = list_all(&s, 10);
+    assert!(listed
+        .iter()
+        .any(|e| matches!(e, ListedRequest::Valid { name: n, generation: 3, .. } if *n == name)));
 }
 
 #[test]
