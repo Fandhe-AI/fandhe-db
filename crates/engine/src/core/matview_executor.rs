@@ -52,7 +52,7 @@ pub(super) const LOG_RETRIES_EXHAUSTED: &str =
     "materialization job retries exhausted; waiting for the next trigger";
 pub(super) const LOG_PANICKED: &str = "materialization job panicked; it will be retried";
 pub(super) const LOG_QUEUE_FULL: &str =
-    "materialization queue is full; pending marks will be resumed at startup";
+    "materialization queue is full; pending marks will be rescanned when capacity frees";
 pub(super) const LOG_CONTEXT_LIMIT: &str =
     "materialization contexts exceed the limit; jobs are skipped";
 pub(super) const LOG_SCAN_FAILED: &str =
@@ -386,6 +386,17 @@ impl EngineCore {
             existing.not_before = Instant::now();
         } else if st.batches.len() >= MAX_PENDING_BATCHES {
             st.log(LOG_QUEUE_FULL);
+            // 落とした要求は永続化済みの印に残っている。容量が空いた後に拾い直せるよう、
+            // 再開走査の要求を残す（走査側が満杯なら自身でバックオフ再試行する）。走査の進行中は先頭から読み直させない。
+            if st.resume.is_none() {
+                st.resume = Some(ResumeScan {
+                    cursor: None,
+                    attempts: 0,
+                    not_before: Instant::now(),
+                });
+            }
+            drop(st);
+            exec.wake.notify_one();
             return;
         } else {
             st.batches.push_back(Batch {

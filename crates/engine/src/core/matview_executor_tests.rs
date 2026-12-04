@@ -375,8 +375,9 @@ fn coalescing_and_queue_bound() {
     assert!(core
         .materialization_log_for_test()
         .contains(&LOG_QUEUE_FULL));
-    // 溢れても印は耐久的に残る（落とした項目の回収は起動時の再開）。
+    // 溢れても印は耐久的に残り、落とした項目の回収のため再開走査の要求が残る（容量回復後に実行中も拾い直す）。
     assert!(mark_exists(&core, "mv", lineage.generation, "alice"));
+    assert!(core.materialization_resume_pending_for_test());
 }
 
 /// ジョブが容量の上限付近のとき、未展開の項目は読まれず後ろへ回り、ジョブが先に流れて容量が空き、その後に展開される。
