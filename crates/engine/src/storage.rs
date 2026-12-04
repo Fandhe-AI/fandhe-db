@@ -824,6 +824,21 @@ impl From<WriteDurability> for redb::Durability {
     }
 }
 
+/// キャッシュ世代から数えない世代の履歴（Issue #3949）。メモリを抑えるため、保持数が
+/// [`CACHE_NEUTRAL_HISTORY_MAX`] を超えたら古い側を `offset`（累積数）へ畳む。
+#[derive(Default)]
+pub(crate) struct CacheNeutralGenerations {
+    /// 畳んでいない世代（昇順）。
+    generations: Vec<u64>,
+    /// 畳んだ世代の個数。
+    offset: u64,
+    /// 畳んだ世代の最大値。これより古いスナップショットは `cache_generation` が失効側へ倒す。
+    folded_upto: u64,
+}
+
+/// [`CacheNeutralGenerations`] が個別に保持する世代数の上限。
+const CACHE_NEUTRAL_HISTORY_MAX: usize = 4096;
+
 /// `redb::Database` を保持する永続化層のハンドル。
 ///
 /// wire-server の接続ハンドラや検索カーネルからは直接ではなく、このハンドルを介して
@@ -862,7 +877,7 @@ pub struct Storage {
     /// commit が変更ログの LSN 採番のために進めた世代を登録し、[`Storage::cache_generation`] が差し引く。
     /// 消すのは読み手が到達しない旧世代だけなので、無関係なテナントのキャッシュを失効させない。
     /// プロセス内だけの状態で永続化しない（キャッシュ自体がプロセス内で、再起動後は空から始まる）。
-    cache_neutral_generations: std::sync::Mutex<Vec<u64>>,
+    cache_neutral_generations: std::sync::Mutex<CacheNeutralGenerations>,
     /// 書き込みトランザクション取得（autocommit・明示トランザクション双方）が
     /// [`Self::writer_gate`] を待つ上限（既定 30 秒）。超過時は
     /// [`StorageError::WriteLockTimeout`]（`55P03`）を返す。
@@ -1672,8 +1687,13 @@ impl Storage {
             .cache_neutral_generations
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let skipped = neutral.partition_point(|g| *g <= raw);
-        Ok(raw.saturating_sub(skipped as u64))
+        // 圧縮済みの範囲より古いスナップショットは差し引き数を復元できない。一致しえない値を返し、
+        // キャッシュを必ず失効側（再構築）へ倒す（fail-closed）。
+        if raw < neutral.folded_upto {
+            return Ok(u64::MAX);
+        }
+        let skipped = neutral.offset + neutral.generations.partition_point(|g| *g <= raw) as u64;
+        Ok(raw.saturating_sub(skipped))
     }
 
     /// 世代 `generation` の commit が読み手に到達する内容を変えないことを登録する（掃除の commit 専用）。
@@ -1684,8 +1704,21 @@ impl Storage {
             .cache_neutral_generations
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if neutral.last().is_none_or(|last| *last < generation) {
-            neutral.push(generation);
+        if neutral
+            .generations
+            .last()
+            .is_none_or(|last| *last < generation)
+        {
+            neutral.generations.push(generation);
+            // 履歴を無期限に保持しない: 上限を超えた古い側を累積数へ畳む。
+            if neutral.generations.len() > CACHE_NEUTRAL_HISTORY_MAX {
+                let drop_n = neutral.generations.len() - CACHE_NEUTRAL_HISTORY_MAX / 2;
+                let folded: Vec<u64> = neutral.generations.drain(..drop_n).collect();
+                neutral.offset += folded.len() as u64;
+                if let Some(last) = folded.last() {
+                    neutral.folded_upto = *last;
+                }
+            }
         }
     }
 
