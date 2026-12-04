@@ -2,7 +2,7 @@
 //! 設計記録: `docs/design/explicit-transaction.md`「#3778 の実装記録」）の結合テスト。
 //!
 //! 基準（オラクル）は「同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx」。両世界の一致に加え、
-//! 木の行・件数・事後の行・SQLSTATE を絶対値でも固定する。残る拒否（ビュー・部分クエリの元・VERBOSE・removed・
+//! 木の行・件数・事後の行・SQLSTATE を絶対値でも固定する。残る拒否（ビュー・部分クエリの元・removed・
 //! SCHEMA・guarded）は固定文言の `0A000` のままで、各行に受け皿を `tracked:` で付ける。
 
 use engine::core::EngineCore;
@@ -330,7 +330,7 @@ fn savepoint_rollback_and_restack() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3694, #3782, #3700, #3713
+// tracked: #3691, #3782, #3700, #3713
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
@@ -368,8 +368,6 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
         ("schema-changed", &[], "CREATE SCHEMA s1", format!("EXPLAIN {M_DEL}")),
         // tracked: #3713
         ("guarded", &[], "CREATE ROLE rx", format!("EXPLAIN {M_DEL}")),
-        // tracked: #3694
-        ("verbose", &[], ADD_EXTRA, format!("EXPLAIN (VERBOSE) {M_DEL}")),
     ];
     for (label, setup, ddl, sql) in cases {
         let run = |seed_rows: bool| {

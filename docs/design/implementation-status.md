@@ -2924,3 +2924,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 作成後は SCHEMA が空でなくなるため、新しい印 `schema_added_then_populated`（単調・`ROLLBACK TO` で戻さない）を立て、SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` 以外（COPY を含む）を固定文言の `0A000` で閉じる。拡張クエリの Execute は #3607 の印のまま、最初の 1 文の作成だけ受理する。
 - 新設テスト: `sql_t40_up/sql3749_create.rs`・`sql3749_after.rs`、`wire_proto/sql3749_txn_schema_create.rs`、`transaction.rs` の単体テスト。既存 pin（`sql3726`・`sql3748_*`・`sql3861`・`sql80_txn_*`）を更新し、`tracked:` を #3699 または #3700 へ付け替えた。設計記録は `explicit-transaction.md` の「#3749 の実装記録」。
 - 対象外: 表・型以外の DDL は #3699、作成後の後続文の受理・CTAS・エラー文言の表示用逆引きは #3700、要素つき作成は #3701、権限系 DDL は #3713。束縛ロール 5 種の ACL の行列と、作成中の中断（新しい空の表の作成には確認点が無い）の掃引は未実施。
+
+## #4043 DDL 済みの Tx の結合形 DML・`MERGE` の `EXPLAIN (VERBOSE)`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 受理範囲を素の `EXPLAIN` と同じ述語（`post_ddl_explain_dml_allowed`）へ揃え、`output:` の列導出を writer があるときは共有 write txn から行う。受理しない形（部分クエリの元・ビュー）は多重防御で固定文言の `0A000`。
+- 新設テスト: `sql_t40_up/sql4043_txn_explain_verbose_joined.rs`。`sql3775`・`sql3777`・`sql3778` と wire の `sql3777` の拒否固定を受理へ更新した。設計記録は `explicit-transaction.md` の「#4043 の実装記録」。
+- 対象外: CTE 経路の VERBOSE は #4044、`USING PLAN` の VERBOSE は #4045、拡張クエリ・wire の行列は #4049・#4051、中断は #4048。
