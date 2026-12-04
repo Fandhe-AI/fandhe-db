@@ -1,7 +1,7 @@
 //! `dropped` の Tx（表・索引を DROP した明示 Tx）の簡易クエリ `COPY ... FROM STDIN`（SQL-80・WIRE-17・WIRE-20 の
 //! ポインタ、Issue #3773。設計記録: `docs/design/explicit-transaction.md`「#3773 の実装記録」）を、生バイトの
 //! wire クライアント越しに検証する結合テスト。psql 形（`CopyInResponse`・`CopyData`・`CopyDone`・`CopyFail`）、
-//! 複数文メッセージの暗黙 Tx、拡張クエリの `COPY FROM`（`dropped` では従来どおり `0A000`）を固定する。
+//! 複数文メッセージの暗黙 Tx、拡張クエリの `COPY FROM`（`dropped` でも Issue #4046 で受理）を固定する。
 //! `sql3770_txn_dropped_insert_triggers.rs` と同じ流儀。
 
 use crate::common;
@@ -213,10 +213,10 @@ fn implicit_tx_failed_copy_rolls_back_the_drop() {
     expect_tag(&mut stream, "DROP TABLE u;", "DROP TABLE", b'I');
 }
 
-/// 拡張クエリの `COPY FROM`（`dropped`）は従来どおり `0A000`: `CopyInResponse` を送らず、Tx は `E`。
-// tracked: #3694
+/// 拡張クエリの `COPY FROM`（`dropped`）は Issue #4046 で受理: `CopyInResponse` → `CopyDone` → `CommandComplete` を返し、
+/// Tx は `T` のまま、COMMIT の後に行が確定する。
 #[test]
-fn extended_copy_from_after_drop_stays_rejected() {
+fn extended_copy_from_after_drop_is_accepted() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
     seed(&mut stream);
@@ -229,13 +229,19 @@ fn extended_copy_from_after_drop_stays_rejected() {
     );
     send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
     send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
-    send_length_prefixed_message(&mut stream, b'S', b"");
+    send_length_prefixed_message(&mut stream, b'H', b"");
     let (kind, _) = read_message(&mut stream);
     assert_eq!(kind, b'1', "ParseComplete");
     let (kind, _) = read_message(&mut stream);
     assert_eq!(kind, b'2', "BindComplete");
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
-    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
-    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
-    assert_eq!(count_rows(&mut stream, "t"), 0);
+    let (kind, body) = read_message(&mut stream);
+    assert_eq!(kind, b'G', "CopyInResponse");
+    assert_eq!(&body[1..3], 2i16.to_be_bytes());
+    send_length_prefixed_message(&mut stream, b'd', b"1\ta\n2\tb\n");
+    send_length_prefixed_message(&mut stream, b'c', b"");
+    assert_eq!(read_command_complete(&mut stream), "COPY 2");
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "t"), 2);
 }

@@ -2957,3 +2957,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - autocommit が受理する形のため、入口の述語（`post_ddl_explain_verbose_target_allowed`）から `USING PLAN` の除外を外した。`output:` の列は Describe と共有の `describe_using_plan_columns` を、共有 write txn のスキーマで `verbose_lines` から呼んで導く。Describe の writer ゲートは広げず、他の writer 呼び出し元の `USING PLAN` は固定文言の `0A000` のまま。
 - 新設テスト: `sql_t40_up/sql4045_txn_explain_verbose_using_plan.rs`。設計記録は `explicit-transaction.md` の「#4045 の実装記録」。
 - 対象外: 中断・世代キャッシュの網羅は #4048、束縛ロールの行列は #4049、wire の網羅は #4051、ビュー・matview は #3769、`removed`・`schema_changed`・guarded は #3693・#3700・#3713。
+
+**Issue #4046（feat(engine): DDL 済みの Tx で dropped の後の拡張クエリの COPY を受理する。親 #3694。SQL-80・WIRE-17・WIRE-20・WIRE-21 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4046 の実装記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 入口 `arm_copy_target` の `check_extended_copy_after_drop`（`dropped` の拒否）を撤去した。Bind の再解決と Execute の宛先の照合は既に重ね見を読むため、読み取り源の結線は不要で、消した関係は `42P01`、`search_path` は後順位の表へ解決する。`removed`・SCHEMA の DDL・guarded の Tx は固定文言の `0A000` のまま。
+- 新設テスト: `sql_t40_up/sql4046_txn_dropped_extended_copy.rs`、`wire_sql3723_txn_extended_copy.rs` 末尾。`tracked: #3694` の拒否固定を受理の固定へ付け替えた。
+- 対象外: 中断・世代キャッシュ・束縛ロール・一時表は #4047、EXPLAIN 系の残形は #4052・#4048〜#4051、`removed` は #3787・#3784、SCHEMA・権限の DDL は #3700・#3713。
