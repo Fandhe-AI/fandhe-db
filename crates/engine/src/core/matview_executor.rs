@@ -197,6 +197,9 @@ pub(super) struct ExecutorState {
     batches: VecDeque<Batch>,
     /// 再開走査（高々 1 つ）。
     pub(super) resume: Option<ResumeScan>,
+    /// 前方の再開位置つきの走査の進行中に満杯で落とした要求があるとき立てる。走査が終わった後に先頭から再走査する
+    /// （通り過ぎた位置の印は進行中の走査では読み直されないため）。
+    rescan_after_resume: bool,
     /// テスト専用: 再開走査のページ件数の差し替え。
     #[cfg(test)]
     pub(super) resume_page_limit: Option<usize>,
@@ -388,12 +391,18 @@ impl EngineCore {
             st.log(LOG_QUEUE_FULL);
             // 落とした要求は永続化済みの印に残っている。容量が空いた後に拾い直せるよう、
             // 再開走査の要求を残す（走査側が満杯なら自身でバックオフ再試行する）。走査の進行中は先頭から読み直させない。
-            if st.resume.is_none() {
-                st.resume = Some(ResumeScan {
-                    cursor: None,
-                    attempts: 0,
-                    not_before: Instant::now(),
-                });
+            match &st.resume {
+                None => {
+                    st.resume = Some(ResumeScan {
+                        cursor: None,
+                        attempts: 0,
+                        not_before: Instant::now(),
+                    });
+                }
+                // 先頭からの走査が待っているなら、それが落とした印も読む。
+                Some(r) if r.cursor.is_none() => {}
+                // 前方の位置から進む走査は通り過ぎた印を読み直さない。終わった後の再走査を予約する。
+                Some(_) => st.rescan_after_resume = true,
             }
             drop(st);
             exec.wake.notify_one();
@@ -421,6 +430,7 @@ impl EngineCore {
         }
         let exec = &self.materialization_executor;
         let mut st = exec.lock();
+        st.rescan_after_resume = false;
         st.resume = Some(ResumeScan {
             cursor: None,
             attempts: 0,
@@ -473,12 +483,26 @@ impl EngineCore {
                     (0, Some(retry_at(1)))
                 } else {
                     // 走査の進行中に新しい要求が来ていれば（`resume` が `Some`）、そちらが先頭から読むので続きは捨てる。
-                    if let (Some(next), None) = (page.next, &st.resume) {
-                        st.resume = Some(ResumeScan {
-                            cursor: Some(next),
-                            attempts: 0,
-                            not_before: now,
-                        });
+                    match (page.next, &st.resume) {
+                        (Some(next), None) => {
+                            st.resume = Some(ResumeScan {
+                                cursor: Some(next),
+                                attempts: 0,
+                                not_before: now,
+                            });
+                        }
+                        // 走査の終端: 進行中に落とした要求があれば先頭から再走査する。
+                        (None, None) if st.rescan_after_resume => {
+                            st.rescan_after_resume = false;
+                            st.resume = Some(ResumeScan {
+                                cursor: None,
+                                attempts: 0,
+                                not_before: now,
+                            });
+                        }
+                        // 先頭からの新しい走査が待っているなら、予約はそちらが満たす。
+                        (_, Some(r)) if r.cursor.is_none() => st.rescan_after_resume = false,
+                        _ => {}
                     }
                     return;
                 }
@@ -835,6 +859,12 @@ impl EngineCore {
     #[cfg(test)]
     pub(crate) fn set_resume_page_limit_for_test(&self, n: usize) {
         self.materialization_executor.lock().resume_page_limit = Some(n);
+    }
+
+    /// テスト専用: 再開走査が残っているか。
+    #[cfg(test)]
+    pub(crate) fn materialization_rescan_after_resume_for_test(&self) -> bool {
+        self.materialization_executor.lock().rescan_after_resume
     }
 
     /// テスト専用: 再開走査が残っているか。

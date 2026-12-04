@@ -125,7 +125,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3941: `core/matview_executor.rs` の「失敗への移行」の commit。書き込むのは matview の実体化待ちの印の
     // 永続状態表（状態を「失敗」へ書き換える比較つき更新）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（捨てる経路の印の消し込みと同じ扱い。表世代の対象外）ため対象外。
-    ("core/matview_executor.rs", 783),
+    ("core/matview_executor.rs", 818),
     // Issue #3942: `core/matview_resume.rs` の起動時再開が無効な印をまとめて消す commit。書き込むのは matview の
     // 実体化待ちの印の永続状態表（比較つき削除）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （捨てる経路の印の消し込みと同じ扱い。実体を書く commit は別経路で bump を伴う）ため対象外。
