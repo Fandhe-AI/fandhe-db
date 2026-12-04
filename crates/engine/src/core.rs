@@ -120,6 +120,9 @@ mod matview_dump_snapshot_tests;
 // REFRESH ... WITH DATA の同期範囲と非同期範囲の分離を 3 テナントで検証する（TABLE-42・Issue #3943）。
 #[cfg(test)]
 mod matview_refresh_boundary_tests;
+// autocommit の CREATE ... WITH DATA の同期範囲と非同期範囲の分離を 3 テナントで検証する（TABLE-42・Issue #3944）。
+#[cfg(test)]
+mod matview_create_boundary_tests;
 // 実体化ジョブの実行器を 3 テナントで検証する（TABLE-42・Issue #3941）。
 #[cfg(test)]
 mod matview_executor_tests;

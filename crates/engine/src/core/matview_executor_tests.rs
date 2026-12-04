@@ -45,6 +45,8 @@ fn setup(
 ) -> (EngineCore, CleanupGuard, MatviewLineage) {
     let (core, g) = new_core(label);
     run_ok(&core, "alice", MV);
+    // CREATE が commit 後に積んだ bob・carol のジョブを流しきり、以降は手で積むジョブだけにする（Issue #3944）。
+    core.drain_materialization_jobs_for_test(10_000);
     seed(&core.storage, "alice", 10, "a2");
     let lineage = lineage_of(&core.storage, "mv");
     for t in TENANTS {

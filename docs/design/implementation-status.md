@@ -3002,3 +3002,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 既存の固定テストの更新: 他文脈の評価失敗の固定を「旧実体を返し続ける」へ、確認点の差の固定を実行者 1 文脈ぶんへ、残る観測経路の固定を「他文脈の評価が実行者の文に乗らない」へ更新した（理由は設計記録 3.5）。結合テストの共有ヘルパー `test_util/matview_jobs.rs` を足した。
 - 新設テスト: `core/matview_refresh_boundary_tests.rs`、`materialization_marks/tests.rs` の古い印の消し込み。
 - 対象外: `WITH NO DATA` の世代の更新と掃除要求は #3948、認証構成から外した文脈の旧実体の起動時の回収は #3950、CREATE の同期範囲の限定・Tx 内の CREATE のジョブの起動は #3944・#3945、Tx 内の REFRESH の受理は #3703。
+
+**Issue #3944（feat(engine): autocommit の CREATE MATERIALIZED VIEW の同期範囲を実行者の文脈に限り、他文脈は印を立ててジョブへ回す。親 #3632。TABLE-42 のポインタ。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md) の 3.1 の「実装の記録（Issue #3944）」）**
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。`create_materialized_view_body` の autocommit の `WITH DATA` が、定義 → 実行者の文脈の評価・書き込み → 他文脈の印の書き込み（評価しない）→ commit → 成功後に `enqueue_materialization`、の順になった。本体は内部型 `CreateBody`（応答と起動する版）を返し、Tx 側は応答だけを使う（挙動は #3945 まで変えない）。`WITH NO DATA` は印もジョブも作らない。
+- 既存の固定テストの更新: 他テナントの実体を CREATE の直後に読む固定は、ジョブを流しきってから読む形へ更新した（アサーションは弱めていない）。確認点の差の固定は、autocommit の CREATE が他文脈ぶんを数えなくなったため 2200 から 1100 へ、`all_checks > own_checks` は `==` へ強めた（テスト名を `autocommit_create_does_not_evaluate_other_contexts_in_the_executors_statement` へ改名）。他文脈の失敗後の `55000` の固定には `intentional:` 注記を付けた。
+- 新設テスト: `core/matview_create_boundary_tests.rs`、`table42_create_materialized_view.rs` の 3 テナントの結合テスト 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
+- 対象外: Tx 内の CREATE の同じ境界と COMMIT 後のジョブの起動は #3945、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950、Tx 内の受理の拡張は #3703。

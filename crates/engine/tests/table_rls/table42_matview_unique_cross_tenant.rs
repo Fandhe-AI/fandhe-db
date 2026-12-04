@@ -233,10 +233,15 @@ fn auto(core: &EngineCore, tenant: &str, sql: &str) -> Observed {
     })
 }
 
+/// 成功を要求して実行する。`CREATE MATERIALIZED VIEW` の後は、commit 後に積まれた他文脈の実体化ジョブを
+/// 流しきってから返す（Issue #3944。autocommit の同期範囲は実行者の文脈だけで、他文脈の実体は後続のジョブが書く）。
 fn auto_ok(core: &EngineCore, tenant: &str, sql: &str) {
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx(tenant), &mut session, sql)
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    if sql.starts_with("CREATE MATERIALIZED VIEW") {
+        drain_materialization_jobs(core);
+    }
 }
 
 fn tx<'a>(

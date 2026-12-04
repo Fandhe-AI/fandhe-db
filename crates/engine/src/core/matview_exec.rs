@@ -3,15 +3,18 @@
 //!
 //! 構文検証は `sql::allowlist`、カタログと文脈単位の実体ストアは `catalog::materialized`、列の確定とセル変換は
 //! `sql::matview` が担い、本モジュールは `execute_parsed_in_session_inner` の `CreateMaterializedView` 腕
-//! （DDL 権限ゲート通過後）から呼ばれ、それらを **1 つの write txn** に束ねる。REFRESH ... WITH DATA は
-//! 同じ骨格のうち、版の更新・実行者の文脈の評価と入れ替え・他文脈の印の打ち直しだけを 1 つの write txn で行い
-//! （Issue #3943。設計記録 `docs/design/matview-materialization-boundary.md` の 3.5）、他文脈の評価と入れ替えは
-//! commit 後に実行器（`matview_executor`）へ積む。失敗時は txn 破棄により版・旧実体・印と定義が残る。
-//! `WITH NO DATA` は #3948 まで全文脈の旧実体を同じ txn で消す。
+//! （DDL 権限ゲート通過後）から呼ばれ、それらを **1 つの write txn** に束ねる。autocommit の
+//! CREATE ... WITH DATA と REFRESH ... WITH DATA は同じ境界で、定義（または版の更新）・実行者の文脈の評価と書き込み・
+//! 他文脈の印だけを 1 つの write txn で行い（Issue #3943・#3944。設計記録
+//! `docs/design/matview-materialization-boundary.md` の 3.1・3.5）、他文脈の評価と書き込みは commit 後に
+//! 実行器（`matview_executor`）へ積む。失敗時は txn 破棄により定義・印・版・旧実体が commit 前の状態で残る。
+//! Tx 内の CREATE は #3945 まで全文脈を同じ txn で評価する。`REFRESH ... WITH NO DATA` は #3948 まで全文脈の旧実体を
+//! 同じ txn で消す。
 //!
 //! 原子性: 書き込みゲート（単一ライタ）を取った write txn を読み取り源（`ReadSource`）としても使い、
-//! (1) 本文の出力列の確定、(2) 全文脈の本文評価、(3) 定義と全文脈の実体の書き込み、を同一スナップショット上で
-//! 行う。評価で失敗（行数超過・変換失敗・文脈数超過）しても commit 前に txn を破棄するため、定義も実体も残らない。
+//! (1) 本文の出力列の確定、(2) 実行者の文脈（Tx 内は全文脈）の本文評価、(3) 定義と実体・印の書き込み、を同一
+//! スナップショット上で行う。評価で失敗（行数超過・変換失敗・文脈数超過）しても commit 前に txn を破棄するため、
+//! 定義も実体も印も残らない。
 //!
 //! テナント境界（P0）: 各文脈の実体は、その文脈の `PolicyContext` で既存の実行経路（RLS の暗黙適用）を通して
 //! 評価する。実体化対象の文脈は認証構成から導出した集合（未設定なら作成セッションの文脈のみ）で、クライアントの
@@ -20,6 +23,7 @@
 //! （`MAX_MATVIEW_CONTEXTS`）で有界にする。
 
 use super::EngineCore;
+use crate::catalog::materialized::lineage::MatviewLineage;
 use crate::catalog::materialized::materialization_marks::{
     remove_superseded_mark_in_txn, stamp_pending_mark_in_txn,
 };
@@ -48,8 +52,9 @@ use crate::sql::mode::SessionState;
 /// 文脈の出所。autocommit と Tx で第 2 の実装を作らずに、Tx だけ認可済みの文脈を要求するための型。
 pub(super) enum MatviewTargets {
     /// autocommit の包み（`execute_*_materialized_view`）が渡す。本体が `materialization_contexts_for` で
-    /// 従来どおり解決し、評価の順・結果も main と同一にする（包含の検査も、期限・切断の追加の確認も、他文脈の
-    /// 期限切れ・切断の伝播も行わない。他文脈の評価失敗は隠す。autocommit の扱いは #3632 で決める）。
+    /// 従来どおり解決する（包含の検査も、期限・切断の追加の確認も行わない）。CREATE は #3944 から、実行者の文脈だけを
+    /// 評価・書き込みし、他文脈は評価せず印を立てて commit 後のジョブへ回す（他文脈の評価失敗・期限切れは実行者の文に
+    /// 現れない）。
     /// 不変条件: [`AutocommitToken`] の中身はこのモジュールの外から作れないため、Tx の入口はこの variant を
     /// 構築できない（Tx で検査を飛ばせない）。
     Autocommit(AutocommitToken),
@@ -85,6 +90,20 @@ fn refresh_internal_error() -> SqlSurfaceError {
     SqlSurfaceError::Internal {
         detail: "REFRESH MATERIALIZED VIEW failed".to_string(),
     }
+}
+
+/// `CREATE MATERIALIZED VIEW` の固定文言の内部エラー（`XX000`）。世代・版・テナント・印の状態を含めない。
+fn create_internal_error() -> SqlSurfaceError {
+    SqlSurfaceError::Internal {
+        detail: "CREATE MATERIALIZED VIEW failed".to_string(),
+    }
+}
+
+/// `create_materialized_view_body` の戻り値。`enqueue` は autocommit の包みが commit の成功後に実行器へ
+/// 積む版（他文脈へ印を立てたときだけ `Some`。Tx 側は #3945 まで常に `None`）。
+pub(super) struct CreateBody {
+    pub(super) outcome: CreateMaterializedViewOutcome,
+    pub(super) enqueue: Option<MatviewLineage>,
 }
 
 /// 実行可能な本文 1 件と、その評価に渡す結果行数上限。
@@ -256,7 +275,7 @@ impl EngineCore {
             .begin_write_txn()
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_create_matview_error)?;
-        let outcome = self.create_materialized_view_body(
+        let CreateBody { outcome, enqueue } = self.create_materialized_view_body(
             &write_txn,
             creator,
             session,
@@ -272,11 +291,17 @@ impl EngineCore {
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_create_matview_error)?;
+        // commit の成功後にだけ積む（O(1)・失敗しない。Issue #3944）。commit 前の失敗・クラッシュでは定義も印も
+        // 残らない。commit の成否が不明で印が残った場合は起動時の再開（#3942）が回収する。
+        if let Some(lineage) = enqueue {
+            self.enqueue_materialization(stmt.name(), lineage);
+        }
         Ok(outcome)
     }
 
     /// `CREATE MATERIALIZED VIEW` の本体。渡された write txn（自動コミットでは専用、明示・暗黙 Tx では
-    /// Tx の共有 txn）へ列の確定・定義・全文脈の実体を書く。**commit はしない**（呼び出し元が 1 回だけ行う）。
+    /// Tx の共有 txn）へ列の確定・定義と、autocommit は実行者の文脈の実体と他文脈の印（Tx 内は #3945 まで全文脈の実体）を
+    /// 書く。戻り値の `enqueue` は、印を立てたときだけ `Some`（autocommit の包みが commit の成功後に実行器へ積む）。**commit はしない**（呼び出し元が 1 回だけ行う）。
     /// 失敗時は呼び出し元が txn を破棄する（自動コミット）か Tx を復帰不可にする（Tx）ため、部分書き込みが
     /// 確定する経路は無い。本文の束縛は確定済みカタログを引くため、呼び出し元は write txn の起点と確定済み
     /// カタログが一致する状態（writer 保持中・同じ Tx で関係の DDL を積む前）でだけ呼ぶこと（SQL-80）。
@@ -287,12 +312,15 @@ impl EngineCore {
         session: &SessionState,
         stmt: &ValidatedCreateMaterializedView,
         targets: MatviewTargets,
-    ) -> Result<CreateMaterializedViewOutcome, SqlSurfaceError> {
+    ) -> Result<CreateBody, SqlSurfaceError> {
         let in_txn = targets.is_in_txn();
-        let skipped = CreateMaterializedViewOutcome {
-            skipped: true,
-            populated: false,
-            own_rows: None,
+        let skipped = CreateBody {
+            outcome: CreateMaterializedViewOutcome {
+                skipped: true,
+                populated: false,
+                own_rows: None,
+            },
+            enqueue: None,
         };
         let columns = {
             let view_columns =
@@ -319,12 +347,59 @@ impl EngineCore {
         // （全文脈の行をメモリへ蓄積するとピークが文脈数に比例するため）。途中失敗は呼び出し元が
         // txn を破棄して原子性を保つ。
         let mut own_rows: Option<u64> = None;
+        let mut enqueue: Option<MatviewLineage> = None;
         match begin_streamed_create_in_txn(write_txn, &def) {
             Ok(()) => {}
             Err(CatalogError::TableAlreadyExists(_)) if stmt.if_not_exists() => return Ok(skipped),
             Err(e) => return Err(map_create_matview_error(e)),
         }
-        if stmt.with_data() {
+        if stmt.with_data() && !in_txn {
+            // autocommit（Issue #3944。設計記録 3.1）: 同期で評価・書き込みするのは実行者の文脈だけ。他文脈は
+            // 評価せず「待ち」の印だけを同じ txn に書き、commit 後に実行器へ積む。
+            let contexts = self.materialization_contexts_for(creator, stmt.name())?;
+            let lineage =
+                crate::catalog::materialized::lineage::read_lineage_in(write_txn, &def.name)
+                    .map_err(|_| create_internal_error())?
+                    .filter(|l| l.generation != 0 && l.version != 0)
+                    .ok_or_else(create_internal_error)?;
+            let creator_key = ContextKey::from_context(creator);
+            let mut seen: Vec<ContextKey> = Vec::new();
+            let mut stamped = false;
+            for ctx in &contexts {
+                let key = ContextKey::from_context(ctx);
+                if key != creator_key {
+                    stamp_pending_mark_in_txn(
+                        write_txn,
+                        &def.name,
+                        lineage,
+                        &key,
+                        session.time_zone(),
+                    )
+                    .map_err(|_| create_internal_error())?;
+                    stamped = true;
+                    continue;
+                }
+                // 実行者の文脈の失敗はそのまま実行者へ返す（txn 破棄で定義も印も残らない）。
+                let rows = self.eval_matview_body_for(
+                    write_txn,
+                    ctx,
+                    session,
+                    &plan,
+                    &columns,
+                    EvalLimits {
+                        cap,
+                        interruptible: false,
+                    },
+                )?;
+                own_rows = Some(rows.len() as u64);
+                write_context_entity_in_txn(write_txn, &def, ctx, &rows, &mut seen, cap, false)
+                    .map_err(map_create_matview_error)?;
+                drop(rows);
+            }
+            if stamped {
+                enqueue = Some(lineage);
+            }
+        } else if stmt.with_data() {
             let contexts = match targets {
                 MatviewTargets::Autocommit(_) => {
                     self.materialization_contexts_for(creator, stmt.name())?
@@ -385,10 +460,13 @@ impl EngineCore {
         if in_txn {
             crate::interrupt::check_now()?;
         }
-        Ok(CreateMaterializedViewOutcome {
-            skipped: false,
-            populated: stmt.with_data(),
-            own_rows,
+        Ok(CreateBody {
+            outcome: CreateMaterializedViewOutcome {
+                skipped: false,
+                populated: stmt.with_data(),
+                own_rows,
+            },
+            enqueue,
         })
     }
 

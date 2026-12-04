@@ -37,7 +37,7 @@
 
 | 経路 | 他文脈の評価に対する扱い |
 | ---- | ------------------------ |
-| autocommit | 他文脈の評価失敗（期限切れ・切断を含む）は隠す。評価に掛かる時間は実行者の文の所要時間に乗る（`autocommit_create_hides_expiry_in_other_contexts_like_main`） |
+| autocommit | CREATE ... WITH DATA は #3944 で、他文脈を実行者の文の中で評価しない（確認点の数も実行者の文脈だけ。`autocommit_create_does_not_evaluate_other_contexts_in_the_executors_statement`）。他文脈はジョブが評価する。2.1 の記述は #3944 以前の現状 |
 | Tx 内（`Authorized`） | 文脈ごとの `interrupt::check`、変換ループの行ごとの確認、最後の `check_now` がある。他文脈の `QueryCanceled` も実行者へ伝わる |
 | 上限 | 文脈ごとの行数上限（`54000`）と、文脈数の上限（`MAX_MATVIEW_CONTEXTS`）の 2 種類 |
 
@@ -54,6 +54,16 @@
 3. 他文脈の「実体化待ち」の印
 
 成功応答の行数は、従来どおり実行者自身の文脈だけにする。
+
+#### 実装の記録（Issue #3944）
+
+- 範囲: autocommit の `CREATE MATERIALIZED VIEW ... WITH DATA`（`MatviewTargets::Autocommit`）だけ。Tx 内（`Authorized`）は #3945 まで全文脈を同期で評価する現状のまま残す（先に印だけ立てると、COMMIT の後に誰もジョブを積まない状態になるため）。本体 `create_materialized_view_body` は 1 つのまま、`WITH DATA` の分岐の中で autocommit と Tx のループを分けた。
+- 手順（同じ write txn）: 定義を書く（`begin_streamed_create_in_txn`。世代と初期の版が払い出される）→ 文脈を導出する（`materialization_contexts_for`。`54000` と SCHEMA 配下の絞り込みは従来どおり）→ 定義から世代・版を読み戻す（`read_lineage_in`。無い・0 は固定文言の `XX000` で txn を破棄）→ 文脈ごとに、`ContextKey` が実行者と一致するものだけ従来どおり評価し `write_context_entity_in_txn` で書く（失敗は実行者へ返す）、それ以外は評価せず `stamp_pending_mark_in_txn` で（世代・版・セッションの TimeZone）の印だけを立てる（失敗は破損でしか起きず、固定文言の `XX000`）→ 終了処理（`note_ddl`・表世代の bump）→ commit → 成功後にだけ、印を 1 件以上立てたとき `enqueue_materialization`。`skipped`（`IF NOT EXISTS`）・エラー・commit 失敗では積まない。commit の成否が不明で印が残った場合は起動時の再開（#3942）が回収する。
+- 応答: 成功応答の行数は実行者の文脈ぶんだけ。実行者の文脈が注入集合に無い構成は全文脈が印になり、応答は従来どおり行数なし（`SELECT 0`）で成功する。
+- `WITH NO DATA`: 新しい世代・初期の版・`populated = false` の定義だけを書き、印もジョブも作らない（3.8）。
+- 見え方（3.6）: 他文脈はジョブの完了まで、完了前も失敗後も固定文言の `55000`（`WITH NO DATA` の未実体化と同じ文言）。完了後は従来の同期の実体化と同じ行を返す。古い版のジョブは、後の `REFRESH ... WITH DATA`（版を進める）の結果を上書きしない（版の不一致で捨てる。順序を入れ替えても実体は新しいまま）。
+- 残る観測経路（他テナントの本文・実体量には依存しない）: 単一ライタの共有、文脈数の上限 `54000`、`note_ddl` による他テナントの Tx の `40001`、印の件数が文脈数（上限 `MAX_MATVIEW_CONTEXTS`）に比例すること。
+- 既存の固定テストの更新（アサーションは弱めていない）: 他テナントの実体を CREATE の直後に読んでいたテストは、ジョブを流しきってから読む形へ更新した（クレート内は `drain_materialization_jobs_for_test`、結合テストは `test_util/matview_jobs.rs`、wire-server は `drain_materialization_jobs`）。他文脈の評価失敗で `55000` を固定していたテストは、ジョブの失敗後の `55000` に更新し `intentional:` 注記を付けた。確認点の差の固定は、他文脈の評価が実行者の文から外れたぶん（autocommit の CREATE の 1100 行あたり 2200 から 1100。`autocommit_create_does_not_evaluate_other_contexts_in_the_executors_statement` は `all_checks > own_checks` から `==` へ強めた）。固定テストは `core/matview_create_boundary_tests.rs`。
 
 ### 3.2 別の境界で実体化する範囲
 
@@ -129,7 +139,7 @@
 - commit 記録（`40001` の判定）: 実体を書く commit は DDL（`note_ddl`）ではなく、文脈のテナントの専用の足跡（`note_context_entity`）として積む。`note_ddl` は全読み手に可視なので、あるテナントのジョブの commit の時期が、mv を読んだ他テナントの明示 Tx の `40001` に現れ、4 節の非観測の契約に反する。この足跡は同じテナントの読み手だけに効き、偽陽性はそのテナント内に閉じる（テストで、bob の Tx は alice のジョブの commit で `40001` にならず、alice の同じ形の Tx は `40001` になることを固定した）。表世代の bump は、足跡の無い表世代の変化を commit が拒否する既存の契約のため必須で、他テナントの DML が共有表の表世代を進めるのと同じ既存の性質である（キャッシュの再検証の契機になるだけで、内容・件数は出ない）。
 - Public だけを許す文脈の読み手: 実体の足跡は可視性の許可に依らず、文脈のテナントに一致する読み手にだけ可視な専用の足跡（`note_context_entity`。`TableFootprint::context_tenants`）として積む。Private を許さない文脈の読み手も、自分の実体を書き換えるジョブの commit で `40001` になる（偽陰性なし）。他テナントの読み手には不可視のまま（テストで固定。内容・件数は出ない）。
 - 入れ替えの `Err` では、旧実体の削除が txn に残りうる。呼び出し元は `Err` で必ず txn を破棄する（REFRESH の他文脈のように文脈ローカルの失敗を飛ばして commit に進まない）。
-- 未結線（実行器 #3941・起動時の再開 #3942・REFRESH の版の打ち直し #3943 は結線済み）: CREATE の結線は #3944・#3945。
+- 未結線（実行器 #3941・起動時の再開 #3942・REFRESH の版の打ち直し #3943・autocommit の CREATE #3944 は結線済み）: Tx 内の CREATE の結線は #3945。
 
 ### 3.5 REFRESH との整合
 

@@ -140,6 +140,8 @@ fn legacy_database_in(
         }
     }
     run_ok(&core, "alice", MV);
+    // 他文脈の実体は commit 後のジョブが書く（Issue #3944）。流しきってから旧レイアウトへ戻す。
+    core.drain_materialization_jobs_for_test(10_000);
     let before = read_all(&core);
     let rows: Vec<(PolicyContext, [Vec<Value>; 1])> =
         [("alice", "a1"), ("bob", "b1"), ("carol", "c1")]

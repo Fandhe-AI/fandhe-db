@@ -117,8 +117,14 @@ fn run(core: &EngineCore, sql: &str) -> Result<SqlOutcome, SqlSurfaceError> {
     core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
 }
 
+/// 文を実行して成功を要求する。`CREATE MATERIALIZED VIEW` の後は、commit 後に積まれた他文脈の実体化ジョブを
+/// 流しきってから返す（Issue #3944。autocommit の同期範囲は実行者の文脈だけで、他文脈の実体は後続のジョブが書く）。
 fn ok(core: &EngineCore, sql: &str) -> SqlOutcome {
-    run(core, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    let outcome = run(core, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    if sql.starts_with("CREATE MATERIALIZED VIEW") {
+        crate::matview_jobs::drain_materialization_jobs(core);
+    }
+    outcome
 }
 
 fn code(core: &EngineCore, sql: &str) -> String {

@@ -138,7 +138,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("core/matview_job_tests.rs", 134),
     ("core/matview_job_tests.rs", 140),
-    ("core/matview_job_tests.rs", 721),
+    ("core/matview_job_tests.rs", 724),
     // Issue #3949: `core/matview_cleanup.rs` の掃除ジョブの commit（進捗の更新と最終 txn）。書き込むのは matview の旧世代の
     // 実体メタ・行表・印・掃除要求・帰属の記録だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。消すのは
     // 読み手が到達しない旧世代だけで、表世代の bump も足跡も付けず（変更ログ有効時の LSN 採番の世代もキャッシュ世代に数えない）（他テナントの `40001` の契機を作らない。
@@ -147,9 +147,9 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3949: `core/matview_cleanup_tests.rs` のテスト fixture の commit 入口（他テナントの印を立てる・要求を生で書く）。
     // 書き込むのは印・掃除要求の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。
-    ("core/matview_cleanup_tests.rs", 148),
-    ("core/matview_cleanup_tests.rs", 268),
-    ("core/matview_cleanup_tests.rs", 353),
+    ("core/matview_cleanup_tests.rs", 150),
+    ("core/matview_cleanup_tests.rs", 271),
+    ("core/matview_cleanup_tests.rs", 356),
     // Issue #3949: `catalog/materialized/cleanup_job/tests.rs` のテスト fixture と掃除 1 txn の commit 入口。書き込むのは
     // 実体メタ・行表・印・掃除要求・帰属の記録の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。

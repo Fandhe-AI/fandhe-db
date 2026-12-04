@@ -118,6 +118,8 @@ fn reads_during_refresh(refresh_sql: &str, label: &str) {
         "alice",
         "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
     );
+    // 他文脈（bob）の旧実体は commit 後のジョブが書く（Issue #3944）。流しきってから REFRESH の旧実体として読む。
+    matview_jobs::drain_materialization_jobs(&core);
     sql(&core, "alice", "CREATE UNIQUE INDEX mv_body ON mv (body)");
     let before_alice = bodies(&core, "alice");
     let before_bob = bodies(&core, "bob");
