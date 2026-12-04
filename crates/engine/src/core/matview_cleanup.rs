@@ -11,7 +11,7 @@
 //! 待っている間は取得しない。txn の合間に必ず手放すので、実行者の文を優先する。待機上限の超過は `Busy`（失敗に数えず、
 //! 次の周期へ回す）。
 //!
-//! 非観測（P0）: commit は表世代の bump も足跡（`note_ddl`・`note_context_entity`）も付けない。消すのは読み手が到達しない
+//! 非観測（P0）: commit は表世代の bump も足跡（`note_ddl`・`note_context_entity`）も付けず、変更ログ無効時はストレージ世代も進めない（キャッシュを無効化しない）。消すのは読み手が到達しない
 //! 旧世代だけ（読み取りは世代の照合で到達しない）なので、他テナントの `40001` やキャッシュの再検証の契機を作らない。
 //! 実行者の文の所要時間・成否に削除量を乗せない。ログは固定の英語だけで、テナント・名前・世代・件数を含めず、同じ文言を
 //! 続けて出さない。読み取りレプリカでは動かさない。
@@ -192,8 +192,9 @@ impl EngineCore {
                 return skip(state, page.next);
             }
         }
-        // 表世代の bump も足跡も付けない（非観測の契約。前例は `matview_job.rs` の捨てる経路の commit）。
-        match crate::recovery::commit_boundary::commit(write_txn) {
+        // 表世代の bump も足跡も付けず、変更ログ無効時はストレージ世代も進めずに確定する（非観測の契約。
+        // 通常の commit は全テナントの prefilter 等のキャッシュを無効化する）。変更ログ有効時だけ LSN 採番のため世代が進む。
+        match crate::recovery::commit_boundary::commit_cleanup(write_txn) {
             Ok(_) => MatviewCleanupCycle::Worked,
             Err(_) => {
                 state.log("matview cleanup step failed; it will be retried");

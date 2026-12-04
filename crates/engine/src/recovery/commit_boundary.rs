@@ -293,6 +293,16 @@ pub(crate) fn commit_and_finish<T>(
     value: T,
     post_commit: impl FnOnce(&T) -> PostCommitResult,
 ) -> StorageResult<(T, PostCommitResult)> {
+    commit_and_finish_parts(write_txn.split_for_commit(), value, post_commit)
+}
+
+/// [`commit_and_finish`] の本体。`split_for_commit` 済みの部品を受け取る（掃除ジョブの
+/// [`commit_cleanup`] が部品を見てから通常経路へ合流するため）。
+fn commit_and_finish_parts<T>(
+    parts: storage::CommitParts,
+    value: T,
+    post_commit: impl FnOnce(&T) -> PostCommitResult,
+) -> StorageResult<(T, PostCommitResult)> {
     // 書き込みゲートの permit（`storage::GatedWriteTxn`）は commit 完了まで保持する
     // （SQL-31・TASK-221。`_` で受けると即座に解放されるため名前付き束縛にする）。
     let storage::CommitParts {
@@ -300,7 +310,7 @@ pub(crate) fn commit_and_finish<T>(
         permit: _permit,
         session,
         capture,
-    } = write_txn.split_for_commit();
+    } = parts;
     if session.is_none() && capture.is_none() {
         // commit 記録も変更ログも持たない write トランザクション（一時表用ストレージ・テスト fixture）。
         return commit_and_finish_with(
@@ -412,6 +422,34 @@ fn commit_and_finish_with<T>(
 /// `post_commit` は常に [`PostCommitResult::Ok`] を返す no-op とする。
 pub(crate) fn commit(write_txn: impl storage::CommitTxn) -> StorageResult<()> {
     commit_and_finish(write_txn, (), |()| PostCommitResult::Ok).map(|((), _)| ())
+}
+
+/// matview 掃除ジョブ専用の commit（Issue #3949）。変更ログの捕捉が無い（無効）か捕捉した変更が無いときは
+/// ストレージ世代を進めない保守 commit にし、全テナントの prefilter 等のキャッシュ（世代の一致で有効性を判定する）
+/// を無効化しない。変更ログが有効で削除が捕捉済みのときは、LSN（= 世代）を採番する通常の commit に合流する
+/// （レプリカ・PITR が削除を取りこぼさないため。この場合はキャッシュの再構築を受け入れる）。
+pub(crate) fn commit_cleanup(write_txn: impl storage::CommitTxn) -> StorageResult<()> {
+    let parts = write_txn.split_for_commit();
+    if parts
+        .capture
+        .as_ref()
+        .is_some_and(|c| c.has_pending_changes())
+    {
+        return commit_and_finish_parts(parts, (), |()| PostCommitResult::Ok).map(|((), _)| ());
+    }
+    let storage::CommitParts {
+        txn: write_txn,
+        permit: _permit,
+        ..
+    } = parts;
+    commit_and_finish_with(
+        write_txn,
+        (),
+        |()| PostCommitResult::Ok,
+        |_| Ok(()),
+        storage::commit_prepared_write_txn,
+    )
+    .map(|((), _)| ())
 }
 
 /// 保守 commit の入口（変更ログの設計 D6。ポインタ: RECOVER-14）。世代を進めず、commit 記録・

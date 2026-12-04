@@ -185,7 +185,13 @@ fn old_generation_entities_and_marks_of_all_three_tenants_are_reclaimed() {
     let old = retire_old_generation(&core);
     let before = read_all(&core);
     assert!(matview_findings(&core).0);
+    let storage_gen_before = core.storage.current_generation().expect("generation");
     core.drain_matview_cleanup_for_test(100);
+    // 掃除の commit はストレージ世代を進めない（全テナントのキャッシュを無効化しない非観測の契約）。
+    assert_eq!(
+        core.storage.current_generation().expect("generation"),
+        storage_gen_before
+    );
     assert_eq!(request_count(&core), 0);
     assert!(!marks_present(&core, old));
     let new_gen = lineage_of(&core.storage, "mv").generation;
