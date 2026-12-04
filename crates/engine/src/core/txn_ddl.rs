@@ -308,13 +308,12 @@ fn post_ddl_materialized_cte_allowed(view: &crate::sql::allowlist::ValidatedBuff
 
 /// DDL を積んだ Tx での `EXPLAIN (VERBOSE)` の SELECT 系対象を受理してよい形か（Issue #4044。SQL-80・SQL-76 のポインタ）。
 /// 入口（[`explain_allowed_after_ddl_inner`]）と `verbose_lines` の多重防御が共有する唯一の述語。素の `EXPLAIN` と同じ判定
-/// （[`explain_target_allowed`]。具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN を含む）に絞り、`USING PLAN` 検索だけ
-/// 未結線（受け皿は #4045）のため `false`（確定済みカタログの古い列を出さない fail-closed）。
+/// （[`explain_target_allowed`]。具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN・`USING PLAN` 検索を含む）と同値。
+/// `USING PLAN` 検索の `output:` は `verbose_lines` が共有 write txn のスキーマから導く（Issue #4045）。
 pub(super) fn post_ddl_explain_verbose_target_allowed(
     t: &crate::sql::allowlist::ExplainTarget,
 ) -> bool {
     explain_target_allowed(t, false)
-        && !matches!(t, crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some())
 }
 
 /// DDL を積んだ Tx での `EXPLAIN` 対象の DML を受理してよい形か（Issue #3777・#3778・#4043。SQL-80・SQL-76 のポインタ）。
@@ -362,8 +361,7 @@ fn explain_allowed_after_ddl_inner(
         ParsedSql::ExplainDml(d) => dml_ok(d),
         ParsedSql::ExplainJson(inner) => explain_allowed_after_ddl_inner(session, inner, analyze),
         // `EXPLAIN (VERBOSE)`: `output:` の列導出（`verbose_lines`）は共有 write txn を読む（#3775）。
-        // 受理は SELECT 系と DML（素の `EXPLAIN` と同じ述語。#4043）のみ。`USING PLAN` 検索は未結線（#4045）のため
-        // 入口で固定文言の `0A000`（確定済みカタログの古い列を出さない fail-closed）。
+        // 受理は SELECT 系（`USING PLAN` 検索を含む。#4045）と DML（素の `EXPLAIN` と同じ述語。#4043）のみ。
         ParsedSql::ExplainVerbose(inner) => match &**inner {
             // 具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN も受理する（Issue #4044。素の `EXPLAIN` と同じ述語）。
             ParsedSql::Statement(Statement::Explain(t)) => {
