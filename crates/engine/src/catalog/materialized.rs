@@ -706,8 +706,14 @@ fn legacy_owned_by_cleanup_request(
     name: &str,
     generation: u64,
 ) -> Result<bool> {
-    Ok(entity_location::recorded_attribution_in(write_txn, name)?
-        .is_some_and(|recorded| recorded != generation))
+    // 帰属の記録だけでは持ち主を決めない。その世代の有効な掃除要求が実在するときだけ要求の持ち物とする
+    // （要求の無い世代不一致は誰も回収しない残骸なので、従来どおり消す）。
+    match entity_location::recorded_attribution_in(write_txn, name)? {
+        Some(recorded) if recorded != generation => {
+            cleanup_requests::cleanup_request_covers_in(write_txn, name, recorded)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// メタ表 `def` の (名前[, 世代]) の範囲のエントリを消す。表が無ければ何もしない（作らない）。
@@ -881,8 +887,9 @@ fn insert_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewD
     // 記録の世代の要求が持ち主で新しい世代と一致せず読まれないので、ここで消さない（他の実行者の DROP が
     // 残した文脈数に比例する削除を CREATE へ移さない）。記録が無い孤児だけを従来どおり消す。
     unique_validity::remove_all_unique_validity_with(write_txn, &def.name, false)?;
-    if entity_location::recorded_attribution_in(write_txn, &def.name)?.is_none() {
+    if !legacy_owned_by_cleanup_request(write_txn, &def.name, lineage.generation)? {
         remove_meta_entries(write_txn, LEGACY_ENTITY_META_TABLE, &def.name, None)?;
+        entity_location::remove_legacy_attribution_in_txn(write_txn, &def.name)?;
         let legacy_rows = legacy_rows_table_name(&def.name);
         let legacy_rows_def: MatviewRowsDef = TableDefinition::new(&legacy_rows);
         // 無いのが通常なので、存在を確かめてから消す（CREATE のたびに変更ログへ削除を積まない）。

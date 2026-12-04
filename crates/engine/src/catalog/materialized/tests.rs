@@ -1397,6 +1397,35 @@ fn recreate_keeps_the_attributed_legacy_layout_and_unique_scan_ignores_it() {
         .is_some());
 }
 
+/// 帰属の記録が現行の世代と違っても、その世代の掃除要求が無ければ旧レイアウトは誰も回収しない残骸なので、
+/// REFRESH 相当の clear が従来どおり消す（Issue #3947）。
+#[test]
+fn clear_removes_the_legacy_layout_attributed_to_a_generation_without_cleanup_request() {
+    let (_g, _p, s) = open("mv-stale-attribution-clear");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    let gen_rows = current_rows_table(&s, "mv");
+    revert_to_legacy_layout(&s, "mv", &[(&a, &[row("x", 1)])]);
+    remove_generation_rows_table(&s, &gen_rows);
+    {
+        let txn = s.begin_write_txn().expect("w");
+        entity_location::record_legacy_attribution_in_txn(&txn, "mv", 987_654).expect("rec");
+        crate::storage::commit_log::note_ddl(&txn, "mv");
+        bump_table_generation_in_txn(&txn, "mv").expect("bump");
+        crate::recovery::commit_boundary::commit(txn).expect("commit");
+    }
+    assert!(!cleanup_request_of(&s, "mv", 987_654));
+    s.clear_materialized_view_entities("mv").expect("clear");
+    assert!(!table_names(&s).iter().any(|n| n == "matview_rows/mv"));
+    let rt = s.db().begin_read().expect("read");
+    assert!(!meta_range_nonempty(&rt, LEGACY_ENTITY_META_TABLE, "mv", None).expect("meta"));
+    assert!(entity_location::recorded_attribution_in(&rt, "mv")
+        .expect("attribution")
+        .is_none());
+}
+
 #[test]
 fn dropping_a_pending_legacy_matview_records_the_attribution_and_covers_it() {
     let (_g, _p, s) = open("mv-v1-drop");
