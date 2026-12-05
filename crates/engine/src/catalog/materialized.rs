@@ -1363,8 +1363,9 @@ pub(crate) fn load_refresh_def_in_txn(
     load_def_in_txn(write_txn, name)?.ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))
 }
 
-/// REFRESH の第 1 段の後半。全文脈の旧実体（メタ・一意性の有効性・行表）を消去する。続けて文脈ごとに
-/// [`write_context_entity_in_txn`] を呼び、最後に [`finish_streamed_refresh_in_txn`] を呼ぶ。
+/// `REFRESH ... WITH NO DATA` 専用（#3948 が世代の更新と掃除要求へ置き換えるまで）。全文脈の旧実体（メタ・
+/// 一意性の有効性・行表）を消去する。`WITH DATA` は全文脈を消さず、実行者の文脈を
+/// [`replace_context_entity_in_txn`] で入れ替え、他文脈は旧実体を残す（#3943）。
 /// 同じ txn 内の変更なので、commit 前に失敗して txn を破棄すれば旧実体はそのまま残る。
 pub(crate) fn clear_entities_for_refresh_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -1607,14 +1608,22 @@ fn delete_context_entity_in_txn(
             meta.remove((name, key.as_bytes()))?;
         }
         remove_context_rows_in_txn(write_txn, &legacy_rows_table_name(name), key)?;
+        // 最後の文脈の旧メタを消した txn が、旧行表と帰属の記録を後始末する（REFRESH は他文脈の旧実体を残すので、
+        // 全文脈を消す経路が無くなった。#3943）。範囲の先頭 1 件の点検と空に近い表の削除だけで、件数に依存しない。
+        if !entity_location::meta_present_in(write_txn, LEGACY_ENTITY_META_TABLE, name, None)? {
+            let legacy_name = legacy_rows_table_name(name);
+            let legacy: MatviewRowsDef = TableDefinition::new(&legacy_name);
+            write_txn.delete_table_logged(legacy)?;
+            entity_location::remove_legacy_attribution_in_txn(write_txn, name)?;
+        }
     }
     Ok(())
 }
 
 /// 1 文脈の実体を入れ替える（TABLE-42 のポインタ。#3940）。この文脈の現行の世代の旧実体だけを消してから、
 /// 既存の [`write_context_entity_in_txn`] で新しい実体を書く（第 2 の書き込み経路を作らない。一意性の検査と
-/// 有効性の記録も同じ txn で掛かる）。他文脈のメタ・行・有効性・印には触れない。呼び出し元（1 文脈のジョブ）は、
-/// 評価・再確認と同じ write txn で呼び、commit・破棄は呼び出し元が担う。
+/// 有効性の記録も同じ txn で掛かる）。他文脈のメタ・行・有効性・印には触れない。呼び出し元（1 文脈のジョブと、
+/// REFRESH ... WITH DATA の実行者の文脈。#3943）は、評価・再確認と同じ write txn で呼び、commit・破棄は呼び出し元が担う。
 /// 旧レイアウトが「帰属待ちの状態」のとき（[`legacy_layout_pending_in`]）は、書かずに固定文言の `CorruptSchema`
 /// （他の全文脈の旧実体を読めなくしない）。世代 0・定義なしも `CorruptSchema`（書く前に判定する）。
 ///

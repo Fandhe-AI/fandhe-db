@@ -7,6 +7,9 @@
 #[path = "../../src/test_util/legacy_table.rs"]
 mod legacy_table;
 
+#[path = "../../src/test_util/matview_jobs.rs"]
+mod matview_jobs;
+
 #[path = "../../src/test_util/seed_rows.rs"]
 mod seed_rows;
 

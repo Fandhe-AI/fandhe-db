@@ -27,6 +27,7 @@ use engine::sql::transaction::{SessionTransaction, TransactionStatus};
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::matview_jobs::drain_materialization_jobs;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -135,8 +136,14 @@ fn auto(core: &EngineCore, tenant: &str, sql: &str) -> Result<SqlOutcome, SqlSur
     core.execute_sql_in_session(&ctx(tenant), &mut session, sql)
 }
 
+/// 成功を要求して実行する。`CREATE MATERIALIZED VIEW` の後は、commit 後に積まれた他文脈の実体化ジョブを
+/// 流しきってから返す（Issue #3944。autocommit の同期範囲は実行者の文脈だけで、他文脈の実体は後続のジョブが書く。
+/// Tx 側も #3945 から同じ境界で、比較は流しきった後の状態で行う）。
 fn auto_ok(core: &EngineCore, tenant: &str, sql: &str) {
     auto(core, tenant, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    if sql.starts_with("CREATE MATERIALIZED VIEW") {
+        drain_materialization_jobs(core);
+    }
 }
 
 fn auto_code(core: &EngineCore, tenant: &str, sql: &str) -> &'static str {
@@ -168,6 +175,14 @@ fn texts_with(core: &EngineCore, context: &PolicyContext, sql: &str) -> Vec<Stri
     }
 }
 
+/// 文脈 `context` から `sql` を読んだときのエラーの wire_code（読めたら panic）。
+fn read_code_with(core: &EngineCore, context: &PolicyContext, sql: &str) -> &'static str {
+    let mut session = SessionState::default();
+    core.execute_sql_in_session(context, &mut session, sql)
+        .expect_err(sql)
+        .wire_code()
+}
+
 fn insert_sql(id: u64, body: &str) -> String {
     format!(
         "INSERT INTO docs (id, embedding, lang, body) VALUES ({id}, '[1.0, 0.0]', 'ja', '{body}') \
@@ -178,7 +193,8 @@ fn insert_sql(id: u64, body: &str) -> String {
 const MV_BODY: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
 const READ_MV: &str = "SELECT body FROM mv";
 
-/// 受理: 作成して COMMIT すると対象の全文脈で実体化され、各文脈は自分が見える行だけを読む。
+/// 受理: 作成して COMMIT すると、実行者の文脈は COMMIT の時点で実体化され、他文脈（Public のみの alice）は
+/// COMMIT 後のジョブで実体化される（Issue #3945）。各文脈は自分が見える行だけを読む。
 /// 対象外の他テナントは行も件数も得られず、固定の `55000` になる。
 #[test]
 fn create_commits_and_each_context_reads_only_its_own_rows() {
@@ -199,8 +215,16 @@ fn create_commits_and_each_context_reads_only_its_own_rows() {
         SqlOutcome::Commit
     );
     assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
-    // Public のみの文脈には alice の private 行が出ない（行は 1 件の private のみ）。
+    // intentional: docs/design/matview-materialization-boundary.md
+    // 3.6 の表（他文脈の初回待ちは固定文言の 55000。実体はジョブが書くまで無い）
     let public = PolicyContext::new("alice").expect("valid tenant");
+    assert_eq!(
+        read_code_with(&core, &public, READ_MV),
+        "55000",
+        "the other context is not evaluated in the transaction"
+    );
+    drain_materialization_jobs(&core);
+    // Public のみの文脈には alice の private 行が出ない（行は 1 件の private のみ）。
     assert!(texts_with(&core, &public, READ_MV).is_empty());
     for tenant in ["bob", "carol"] {
         assert_eq!(auto_code(&core, tenant, READ_MV), "55000", "{tenant}");
@@ -550,13 +574,13 @@ fn autocommit_with_probe(
     (result, engine::interrupt::checks_seen())
 }
 
-/// autocommit は、作成者以外の文脈の評価中に期限が切れても、main と同じくその文脈の失敗として隠し、
-/// 成功する（`origin/main` の `matview_exec.rs` は評価失敗を作成者以外なら握りつぶし、期限の確認を持たない）。
-/// 他テナントの負荷が autocommit の実行者の応答に表れないことの固定（#3632 まで main のまま）。
-/// 作成者（alice）だけの実行で確認回数 m を数え、別テナントを含む構成で m 回の後の確認（作成者の評価の
-/// 後、他文脈の評価中）で期限切れにする。期限切れの印は以後も残るため、他文脈はすべて評価に失敗する。
+/// autocommit の CREATE は、作成者以外の文脈の本文を実行者の文の中で評価しない（Issue #3944。設計記録 3.1）。
+/// 他テナントの負荷が実行者の応答・確認回数に表れないことの固定。作成者（alice）だけの実行の確認回数と、
+/// 別テナントを含む構成の確認回数は等しい（以前は他文脈の評価ぶんだけ多かった。主張を強めている）。
+/// 実行者の文の確認回数の途中で期限切れにしても、他文脈には評価が無いので発火せず成功し、他文脈はジョブの完了まで
+/// 初回待ちの `55000`、ジョブは `interrupt::suppressed` なので実行者のプローブの影響を受けず完了後は自分の行を読む。
 #[test]
-fn autocommit_create_hides_expiry_in_other_contexts_like_main() {
+fn autocommit_create_does_not_evaluate_other_contexts_in_the_executors_statement() {
     let (single, _g1) = new_core_with("s80-mv-auto-exp-single", vec![ctx("alice")]);
     let (result, own_checks) = autocommit_with_probe(&single, MV_BODY, u32::MAX);
     result.unwrap_or_else(|e| panic!("{e:?}"));
@@ -565,17 +589,23 @@ fn autocommit_create_hides_expiry_in_other_contexts_like_main() {
     let (cross, _g2) = new_cross_tenant_core("s80-mv-auto-exp-cal");
     let (result, all_checks) = autocommit_with_probe(&cross, MV_BODY, u32::MAX);
     result.unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(
-        all_checks > own_checks,
-        "other contexts pass no check point"
+    assert_eq!(
+        all_checks, own_checks,
+        "other contexts pass check points in the executor's statement"
     );
 
     let (cross, _g3) = new_cross_tenant_core("s80-mv-auto-exp-cancel");
     let (result, _) = autocommit_with_probe(&cross, MV_BODY, own_checks);
-    result.unwrap_or_else(|e| panic!("expiry in another context must be hidden: {e:?}"));
+    result.unwrap_or_else(|e| panic!("no other context is evaluated in the statement: {e:?}"));
     assert_eq!(texts(&cross, "alice", READ_MV).len(), 1);
+    // intentional: docs/design/matview-materialization-boundary.md
+    // 3.6 の表（初回待ちは固定文言の 55000）
     for tenant in ["bob", "carol"] {
         assert_eq!(auto_code(&cross, tenant, READ_MV), "55000", "{tenant}");
+    }
+    drain_materialization_jobs(&cross);
+    for tenant in ["bob", "carol"] {
+        assert_eq!(texts(&cross, tenant, READ_MV).len(), 1, "{tenant}");
     }
 }
 
@@ -668,7 +698,7 @@ fn executor_narrower_than_a_target_context_is_rejected_inside_a_transaction() {
 
 /// 期限切れを確認点ごとに順に起こす（`fire_after` を 0 から増やし、全確認点を回す）。どの確認点でも `57014` で
 /// 失敗し、定義も実体も確定しない（呼び出し側の `settled` が痕跡の無さを確かめる）。最初に成功する回数（= その文が
-/// 通る確認点の数）を返す。作成者以外の文脈の評価中と、最後のカタログ変更後の最終確認点も、ここで回る。
+/// 通る確認点の数）を返す。実行者の文脈の評価中と、最後のカタログ変更後の最終確認点も、ここで回る（他文脈は評価しない）。
 fn expire_at_every_check_point(core: &EngineCore, sql: &str, settled: impl Fn()) -> u32 {
     for fire_after in 0..200 {
         let code = tx_expiring_after(core, sql, fire_after);
@@ -803,7 +833,7 @@ fn total_check_points(core: &EngineCore, sql: &str) -> u32 {
 
 /// 行数が間引き間隔（`CHECK_STRIDE` = 1024）を超えても、Tx 内の CREATE の符号化・一意性検査・挿入の各行ループで
 /// 期限切れが検出される（確認が行数に比例して増え、どの確認点で切れても `57014` で定義・実体が確定しない）。
-/// 検出した中断は文脈によらず伝播する（作成者以外の文脈でも握りつぶされない）。
+/// 確認は実行者の文脈の評価だけに掛かる（他文脈は同期で評価せず、その期限切れが実行者へ伝わる経路は無い。Issue #3945）。
 #[test]
 fn expiry_inside_the_row_loops_of_a_create_is_detected_and_propagated() {
     let (core, _g) = new_core("s80-mv-expiry-rows");
@@ -821,8 +851,9 @@ fn expiry_inside_the_row_loops_of_a_create_is_detected_and_propagated() {
     );
     let sql = "CREATE MATERIALIZED VIEW mv_rows AS SELECT body FROM docs";
     let total = total_check_points(&core, sql);
-    // 行ごとの確認（変換・符号化・一意性検査・挿入）が足されているため、確認数は 1 行あたり 5 を超える。
-    assert!(total > 5 * 1100, "total check points: {total}");
+    // 行ごとの確認（走査・変換・符号化・一意性検査・挿入）が足されているため、確認数は 1 行あたり 4 を超える
+    // （Issue #3945 で他文脈の走査の確認が無くなり、旧実測の 5 から 4 になった）。
+    assert!(total > 4 * 1100, "total check points: {total}");
     let absent = || {
         assert_eq!(
             auto_code(&core, "alice", "SELECT body FROM mv_rows"),
@@ -849,9 +880,9 @@ fn expiry_inside_the_row_loops_of_a_create_is_detected_and_propagated() {
     assert_eq!(tx_expiring_after(&core, sql, total), "ok");
 }
 
-/// 作成者以外の文脈の評価中・最後のカタログ変更後の最終確認点を含む全確認点で、Tx 内の CREATE は期限切れで
-/// 失敗し（`57014`）、定義と実体が確定しない。`WITH DATA` は作成者の文脈に加えて Public のみの文脈を評価するため、
-/// 通る確認点の数が `WITH NO DATA` より多い。
+/// 実行者の文脈の評価中・最後のカタログ変更後の最終確認点を含む全確認点で、Tx 内の CREATE は期限切れで
+/// 失敗し（`57014`）、定義と実体が確定しない。`WITH DATA` は実行者の文脈の本文を評価するため、
+/// 通る確認点の数が `WITH NO DATA` より多い（他文脈は評価しない。Issue #3945）。
 #[test]
 fn expiry_at_every_check_point_of_a_create_leaves_no_definition_or_entity() {
     let (core, _g) = new_core("s80-mv-expiry-all");
@@ -1267,8 +1298,105 @@ fn autocommit_check_count_per_row_is_unchanged_by_the_conversion_loop_check() {
     assert_eq!(refresh_large - refresh_small, AUTOCOMMIT_REFRESH_DIFF);
 }
 
-/// 変換区間を含めた Tx 内の CREATE の、1 行あたりの確認数の下限（変換区間の確認を足す前の実測は 4）。
-const CHECKS_PER_ROW: u32 = 5;
-/// autocommit の CREATE・REFRESH の、1100 行の差に対する確認回数の差（main の実測値。1 行あたり 2）。
-const AUTOCOMMIT_CREATE_DIFF: u32 = 2200;
-const AUTOCOMMIT_REFRESH_DIFF: u32 = 2200;
+/// 変換区間を含めた Tx 内の CREATE の、1 行あたりの確認数の下限。実行者の文脈だけを評価する境界（Issue #3945）での
+/// 実測は 4（他文脈の走査の確認が無くなる前は 5。変換区間の確認を外すと 3 になり、下限を下回る）。
+const CHECKS_PER_ROW: u32 = 4;
+/// autocommit の CREATE の、1100 行の差に対する確認回数の差（main の実測値。2 文脈ぶんで 1 行あたり 2）。
+const AUTOCOMMIT_CREATE_DIFF: u32 = 1100;
+/// autocommit の REFRESH ... WITH DATA の同様の差。実行者の文脈だけを同期で評価し、他文脈は commit 後のジョブが
+/// 評価する（TABLE-42・#3943）ので、1 行あたり 1（他文脈の評価が実行者の文に乗らない）。
+const AUTOCOMMIT_REFRESH_DIFF: u32 = 1100;
+/// 3 テナント（alice・bob・carol）の注入構成: Tx 内の CREATE は固定の `42501` で、定義も印もジョブも残らない
+/// （Issue #3945。境界を autocommit と揃えても、包含の認可は変わらない）。どのテナントからも `42P01`、実行器は
+/// 何も積まれていない `Idle`。
+#[test]
+fn cross_tenant_create_leaves_no_definition_mark_or_job_after_rollback() {
+    let (core, _g) = new_cross_tenant_core("s80-mv-3t-nojob");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    assert_eq!(tx_code(&core, &mut session, &mut txn, MV_BODY), "42501");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(auto_code(&core, tenant, READ_MV), "42P01", "{tenant}");
+    }
+    assert_eq!(
+        core.run_materialization_cycle(std::time::Duration::ZERO),
+        engine::core::MaterializationCycle::Idle
+    );
+}
+
+/// 同一テナントで包含する構成: COMMIT の時点で実体になるのは実行者の文脈だけで、Public のみの文脈は COMMIT 後の
+/// ジョブで実体になる（Issue #3945）。ROLLBACK では何も残らない。bob・carol は注入外なので常に固定文言の `55000`。
+// intentional: docs/design/matview-materialization-boundary.md
+#[test]
+fn inclusive_create_materializes_other_contexts_only_after_commit_and_rollback_leaves_nothing() {
+    let public = PolicyContext::new("alice").expect("valid tenant");
+    let (core, _g) = new_core("s80-mv-incl-job");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, MV_BODY);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(auto_code(&core, "alice", READ_MV), "42P01");
+    assert_eq!(
+        core.run_materialization_cycle(std::time::Duration::ZERO),
+        engine::core::MaterializationCycle::Idle
+    );
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, MV_BODY);
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(texts(&core, "alice", READ_MV), ["Some(Text(\"a1\"))"]);
+    assert_eq!(read_code_with(&core, &public, READ_MV), "55000");
+    drain_materialization_jobs(&core);
+    assert!(texts_with(&core, &public, READ_MV).is_empty());
+    for tenant in ["bob", "carol"] {
+        assert_eq!(auto_code(&core, tenant, READ_MV), "55000", "{tenant}");
+    }
+}
+
+/// Tx 内の CREATE の確認点の数は、実行者の文脈だけで決まる。Public 行を多数置いた 2 文脈の構成でも、実行者だけの
+/// 構成と等しい（他文脈の評価の確認が実行者の文に乗らない。Issue #3945。autocommit 版の対）。
+#[test]
+fn tx_create_check_points_do_not_depend_on_other_contexts() {
+    let build = |label: &str, contexts: Vec<PolicyContext>| {
+        let path = unique_db_path(label);
+        let storage = Storage::open(&path).expect("open storage");
+        storage.create_table(&schema()).expect("create table");
+        seed_row(&storage, "alice", 1, "a1");
+        for id in 10..1210u64 {
+            engine::tenant::insert_typed_row(
+                &storage,
+                "docs",
+                &ctx("alice"),
+                id,
+                Visibility::Public,
+                &[
+                    Value::Vector(vec![id as f32, 0.0]),
+                    Value::Text("ja".to_string()),
+                    Value::Text(format!("p{id}")),
+                ],
+                &OperationId::parse(&format!("seed-pub-{id}")).expect("valid operation id"),
+            )
+            .expect("seed public row");
+        }
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(contexts);
+        (core, CleanupGuard(path))
+    };
+    let (own_only, _g1) = build("s80-mv-chk-own", vec![ctx("alice")]);
+    let (with_public, _g2) = build(
+        "s80-mv-chk-pub",
+        vec![
+            ctx("alice"),
+            PolicyContext::new("alice").expect("valid tenant"),
+        ],
+    );
+    assert_eq!(
+        total_check_points(&own_only, MV_BODY),
+        total_check_points(&with_public, MV_BODY),
+        "other contexts must not pass check points in the executor's statement"
+    );
+}

@@ -106,6 +106,7 @@ fn rows_tables(core: &EngineCore) -> Vec<String> {
 fn drop_is_invisible_to_every_tenant_and_a_recreated_matview_never_returns_old_entities() {
     let (core, _g) = new_core("drop-cleanup-sql", &TENANTS);
     run_ok(&core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
     assert!(read_all(&core).iter().all(|o| o.starts_with("ok")));
     let before = rows_tables(&core);
     run_ok(&core, "alice", "DROP MATERIALIZED VIEW mv");
@@ -122,6 +123,7 @@ fn drop_is_invisible_to_every_tenant_and_a_recreated_matview_never_returns_old_e
         "UPDATE docs SET body = 'alice-new' WHERE id = 1",
     );
     run_ok(&core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
     let [a, b, c] = read_all(&core);
     assert!(a.contains("alice-new") && !a.contains("alice-old"), "{a}");
     assert!(b.contains("bob-old") && !b.contains("alice"), "{b}");
@@ -147,6 +149,7 @@ fn cascade_in_a_transaction_writes_the_request_only_on_commit() {
     for (end, expected) in [("COMMIT", 1usize), ("ROLLBACK", 0usize)] {
         let (core, _g) = new_core("drop-cleanup-cascade", &TENANTS);
         run_ok(&core, "alice", MV);
+        core.drain_materialization_jobs_for_test(10_000);
         let before = rows_tables(&core);
         let mut session = SessionState::default();
         session.allow_ddl();
@@ -179,6 +182,7 @@ fn cascade_work_does_not_depend_on_the_number_of_contexts_holding_entities() {
     let sites = |holders: &[&str]| {
         let (core, _g) = new_core("drop-cleanup-work", holders);
         run_ok(&core, holders[0], MV);
+        core.drain_materialization_jobs_for_test(10_000);
         let mut session = SessionState::default();
         session.allow_ddl();
         let mut txn = core.new_session_transaction();

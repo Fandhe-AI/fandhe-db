@@ -65,6 +65,28 @@ fn spawn_with(
     label: &str,
     users: &[(&str, &str, &str)],
 ) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
+    let (addr, guard, _core) = spawn_with_core(label, users);
+    (addr, guard)
+}
+
+/// REFRESH が積んだ他文脈の実体化ジョブ（Issue #3943）を、テストのスレッドで `Idle` まで流しきる。
+/// 常駐スレッド（`matview_executor::start_if_enabled`）は `main` だけが起動するので、サーバーを同じ構成で
+/// 起こすこのテストは、流さなければ更新待ちの間の見え方（他文脈は旧実体を返す）を固定できる。
+fn drain_materialization_jobs(core: &EngineCore) {
+    for _ in 0..10_000 {
+        if core.run_materialization_cycle(Duration::ZERO)
+            == engine::core::MaterializationCycle::Idle
+        {
+            return;
+        }
+    }
+    panic!("materialization jobs did not drain");
+}
+
+fn spawn_with_core(
+    label: &str,
+    users: &[(&str, &str, &str)],
+) -> (std::net::SocketAddr, temp_db::CleanupGuard, Arc<EngineCore>) {
     let path = temp_db::unique_db_path(label);
     let guard = temp_db::CleanupGuard(path.clone());
     // writer 競合の待機を短くする（競合の有無だけを固定し、時間は計測しない）。
@@ -88,16 +110,17 @@ fn spawn_with(
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     let limiter = ConnectionLimiter::new(16);
+    let served = Arc::clone(&core);
     std::thread::spawn(move || {
         wire_server::server::accept_loop_with_engine(
             listener,
             store,
-            core,
+            served,
             limiter,
             Duration::from_secs(5),
         );
     });
-    (addr, guard)
+    (addr, guard, core)
 }
 
 fn insert(stream: &mut std::net::TcpStream, id: u64, lang: &str) {
@@ -150,7 +173,14 @@ fn read_ids(stream: &mut std::net::TcpStream, sql: &str) -> (Vec<String>, String
 /// 接続でも自分の文脈の実体を読める（他テナントの行は混ざらない）。
 #[test]
 fn wire_with_data_tag_counts_only_the_creators_context_and_other_tenants_read_their_own() {
-    let (addr, _guard) = spawn("wire-mv-with-data");
+    let (addr, _guard, core) = spawn_with_core(
+        "wire-mv-with-data",
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-b", "battery-staple"),
+            ("carol", "tenant-c", "staple-battery"),
+        ],
+    );
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
     insert(&mut alice, 1, "ja");
@@ -170,7 +200,14 @@ fn wire_with_data_tag_counts_only_the_creators_context_and_other_tenants_read_th
         (alice_ids, tag.as_str()),
         (vec!["1".into(), "2".into()], "SELECT 2")
     );
-    // bob は作成していないが、認証構成から導出された文脈の実体を読める。
+    // bob は作成していないが、認証構成から導出された文脈の実体を、commit 後のジョブの完了後に読める
+    // （Issue #3944。autocommit の同期範囲は実行者の文脈だけ。流す前は初回待ちの固定文言の 55000）。
+    // intentional: docs/design/matview-materialization-boundary.md
+    // 3.6 の表（初回待ちは固定文言の 55000）
+    send_simple_query(&mut bob, "SELECT id FROM mv LIMIT 100");
+    expect_error_response_with_sqlstate(&mut bob, "55000");
+    read_ready_for_query(&mut bob);
+    drain_materialization_jobs(&core);
     let (bob_ids, tag) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
     assert_eq!((bob_ids, tag.as_str()), (vec!["3".into()], "SELECT 1"));
     // carol は行を持たないが実体化対象で、空の結果が読める（`55000` ではない）。
@@ -514,10 +551,17 @@ fn wire_extended_query_reads_a_materialized_view() {
 }
 
 /// REFRESH（Issue #1665）: タグは件数を持たない固定の `REFRESH MATERIALIZED VIEW`。REFRESH 後は
-/// 作成者でない別テナントの接続でも、更新後の自分の文脈の実体を読める。
+/// 作成者でない別テナントの接続は、ジョブの完了まで旧実体を読み、完了後は更新後の自分の文脈の実体を読める（Issue #3943）。
 #[test]
 fn wire_refresh_tag_and_other_tenants_read_refreshed_rows() {
-    let (addr, _guard) = spawn("wire-mv-refresh");
+    let (addr, _guard, core) = spawn_with_core(
+        "wire-mv-refresh",
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-b", "battery-staple"),
+            ("carol", "tenant-c", "staple-battery"),
+        ],
+    );
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
     insert(&mut alice, 1, "ja");
@@ -528,6 +572,8 @@ fn wire_refresh_tag_and_other_tenants_read_refreshed_rows() {
     );
     assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
+    // 他文脈の旧実体は commit 後のジョブが書く（Issue #3944）。流しきってから REFRESH の旧実体として読む。
+    drain_materialization_jobs(&core);
 
     insert(&mut bob, 4, "en");
     // REFRESH 前の bob は旧実体（1 行）。
@@ -546,6 +592,10 @@ fn wire_refresh_tag_and_other_tenants_read_refreshed_rows() {
     );
     read_ready_for_query(&mut alice);
 
+    // 更新待ちの間、bob は自分の旧実体を返す。commit 後のジョブが流れると更新後の実体になる。
+    let (bob_ids, _) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
+    assert_eq!(bob_ids, vec!["3".to_string()]);
+    drain_materialization_jobs(&core);
     let (bob_ids, _) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
     assert_eq!(bob_ids, vec!["3".to_string(), "4".to_string()]);
 }
@@ -553,7 +603,14 @@ fn wire_refresh_tag_and_other_tenants_read_refreshed_rows() {
 /// `WITH NO DATA` の REFRESH 後は全テナントの読み取りが `55000`、続く REFRESH で再び読める。
 #[test]
 fn wire_refresh_with_no_data_then_read_is_55000() {
-    let (addr, _guard) = spawn("wire-mv-refresh-nodata");
+    let (addr, _guard, core) = spawn_with_core(
+        "wire-mv-refresh-nodata",
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-b", "battery-staple"),
+            ("carol", "tenant-c", "staple-battery"),
+        ],
+    );
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
     insert(&mut bob, 3, "ja");
@@ -577,6 +634,11 @@ fn wire_refresh_with_no_data_then_read_is_55000() {
     send_simple_query(&mut alice, "REFRESH MATERIALIZED VIEW mv");
     let _ = read_command_complete(&mut alice);
     read_ready_for_query(&mut alice);
+    // 旧実体の無い bob は、ジョブが流れるまで固定の 55000（Issue #3943。設計記録 3.6）。
+    send_simple_query(&mut bob, "SELECT id FROM mv LIMIT 10");
+    expect_error_response_with_sqlstate(&mut bob, "55000");
+    read_ready_for_query(&mut bob);
+    drain_materialization_jobs(&core);
     let (bob_ids, _) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 10");
     assert_eq!(bob_ids, vec!["3".to_string()]);
 }
@@ -585,7 +647,14 @@ fn wire_refresh_with_no_data_then_read_is_55000() {
 /// 作成後は固定タグ `REFRESH MATERIALIZED VIEW` で成功し、他テナントは更新後の実体を読める。
 #[test]
 fn wire_refresh_concurrently_prereqs_and_tag() {
-    let (addr, _guard) = spawn("wire-mv-refresh-conc");
+    let (addr, _guard, core) = spawn_with_core(
+        "wire-mv-refresh-conc",
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-b", "battery-staple"),
+            ("carol", "tenant-c", "staple-battery"),
+        ],
+    );
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
     insert(&mut bob, 3, "ja");
@@ -595,6 +664,8 @@ fn wire_refresh_concurrently_prereqs_and_tag() {
     );
     let _ = read_command_complete(&mut alice);
     read_ready_for_query(&mut alice);
+    // 他文脈の旧実体は commit 後のジョブが書く（Issue #3944）。流しきってから REFRESH の旧実体として読む。
+    drain_materialization_jobs(&core);
     insert(&mut bob, 4, "en");
 
     send_simple_query(&mut alice, "REFRESH MATERIALIZED VIEW CONCURRENTLY mv");
@@ -611,6 +682,9 @@ fn wire_refresh_concurrently_prereqs_and_tag() {
     );
     read_ready_for_query(&mut alice);
     let (bob_ids, _) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
+    assert_eq!(bob_ids, vec!["3".to_string()], "pending: old entity");
+    drain_materialization_jobs(&core);
+    let (bob_ids, _) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
     assert_eq!(bob_ids, vec!["3".to_string(), "4".to_string()]);
 }
 
@@ -619,7 +693,14 @@ fn wire_refresh_concurrently_prereqs_and_tag() {
 /// が確定オラクル。
 #[test]
 fn wire_index_and_drop_tags_permission_gate_and_other_tenants_see_the_drop() {
-    let (addr, _guard) = spawn("wire-mv-index-drop");
+    let (addr, _guard, core) = spawn_with_core(
+        "wire-mv-index-drop",
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-b", "battery-staple"),
+            ("carol", "tenant-c", "staple-battery"),
+        ],
+    );
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
     insert(&mut alice, 1, "ja");
@@ -631,6 +712,8 @@ fn wire_index_and_drop_tags_permission_gate_and_other_tenants_see_the_drop() {
     );
     assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
+    // 他文脈の実体は commit 後のジョブが書く（Issue #3944）。
+    drain_materialization_jobs(&core);
 
     // 索引の作成タグ。DDL 権限の無い bob は存在の有無によらず 42501。
     send_simple_query(&mut alice, "CREATE UNIQUE INDEX ux_id ON mv (id)");

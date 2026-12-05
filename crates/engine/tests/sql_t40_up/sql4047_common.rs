@@ -7,7 +7,11 @@
 
 use engine::core::EngineCore;
 use engine::sql::mode::SessionState;
-use engine::sql::transaction::SessionTransaction;
+use std::time::Duration;
+
+use engine::sql::transaction::{
+    SessionTransaction, TransactionLimits, MAX_TRANSACTION_DURATION_MS,
+};
 
 use crate::sql3737_common::{probe_auto, probe_in_tx};
 use crate::sql3737_txn_update_delete_triggers::{
@@ -37,6 +41,12 @@ pub(crate) fn world(
     others: bool,
 ) -> (EngineCore, CleanupGuard, SessionState) {
     let (core, g) = new_core(label);
+    // 掃引は 1 本の Tx の中で COPY を数十回流すため、既定の持続時間上限（20 秒）は負荷の高い CI で実時間により
+    // 超えうる（`PayloadTooLarge`）。位置は回数で決める試験なので、持続時間はハード上限まで広げて時間依存を外す。
+    let core = core.with_transaction_limits(TransactionLimits {
+        max_duration: Duration::from_millis(MAX_TRANSACTION_DURATION_MS),
+        ..TransactionLimits::default()
+    });
     let mut s = ddl_session();
     for q in SETUP.iter().copied().chain(DROP_PREP).chain([
         RECINS,

@@ -117,8 +117,14 @@ fn run(core: &EngineCore, sql: &str) -> Result<SqlOutcome, SqlSurfaceError> {
     core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
 }
 
+/// 文を実行して成功を要求する。`CREATE MATERIALIZED VIEW` の後は、commit 後に積まれた他文脈の実体化ジョブを
+/// 流しきってから返す（Issue #3944。autocommit の同期範囲は実行者の文脈だけで、他文脈の実体は後続のジョブが書く）。
 fn ok(core: &EngineCore, sql: &str) -> SqlOutcome {
-    run(core, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    let outcome = run(core, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    if sql.starts_with("CREATE MATERIALIZED VIEW") {
+        crate::matview_jobs::drain_materialization_jobs(core);
+    }
+    outcome
 }
 
 fn code(core: &EngineCore, sql: &str) -> String {
@@ -330,6 +336,8 @@ fn recreated_unique_index_does_not_inherit_other_contexts_validity() {
     ok(&core, "CREATE UNIQUE INDEX ux_b ON mv_b (body)");
     // plain REFRESH で全文脈（注入集合）が有効になる。
     ok(&core, "REFRESH MATERIALIZED VIEW mv_b");
+    // 他文脈の実体化・有効性の記録は commit 後のジョブが行う（#3943）。
+    crate::matview_jobs::drain_materialization_jobs(&core);
     let concurrently_as = |t: &str| {
         let mut session = allowed_session();
         core.execute_sql_in_session(

@@ -22,6 +22,8 @@ use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 use engine::test_sync::SyncPoint;
 
+#[path = "../src/test_util/matview_jobs.rs"]
+mod matview_jobs;
 #[path = "../src/test_util/temp_db.rs"]
 mod temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
@@ -116,6 +118,8 @@ fn reads_during_refresh(refresh_sql: &str, label: &str) {
         "alice",
         "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
     );
+    // 他文脈（bob）の旧実体は commit 後のジョブが書く（Issue #3944）。流しきってから REFRESH の旧実体として読む。
+    matview_jobs::drain_materialization_jobs(&core);
     sql(&core, "alice", "CREATE UNIQUE INDEX mv_body ON mv (body)");
     let before_alice = bodies(&core, "alice");
     let before_bob = bodies(&core, "bob");
@@ -128,6 +132,13 @@ fn reads_during_refresh(refresh_sql: &str, label: &str) {
          USING OPERATION_ID 'op-new-100'",
     );
     assert_eq!(bodies(&core, "alice"), before_alice);
+    // bob の基表の変更。alice の REFRESH は bob の実体を同期で入れ替えず、commit 後のジョブが反映する（Issue #3943）。
+    sql(
+        &core,
+        "bob",
+        "INSERT INTO docs (id, embedding, body) VALUES (101, '[1.0, 0.0]', 'b-new') \
+         USING OPERATION_ID 'op-new-101'",
+    );
 
     let worker = {
         let core = Arc::clone(&core);
@@ -150,7 +161,12 @@ fn reads_during_refresh(refresh_sql: &str, label: &str) {
     resume_tx.send(()).expect("resume");
     worker.join().expect("join").expect("refresh ok");
     assert!(bodies(&core, "alice").contains(&"a-new".to_string()));
+    // commit の後も、ジョブが流れるまで bob は旧実体（他テナントの新しい行も含まない）を返す。
     assert_eq!(bodies(&core, "bob"), before_bob);
+    matview_jobs::drain_materialization_jobs(&core);
+    let after_bob = bodies(&core, "bob");
+    assert!(after_bob.contains(&"b-new".to_string()), "{after_bob:?}");
+    assert!(!after_bob.contains(&"a-new".to_string()), "{after_bob:?}");
 }
 
 #[test]
