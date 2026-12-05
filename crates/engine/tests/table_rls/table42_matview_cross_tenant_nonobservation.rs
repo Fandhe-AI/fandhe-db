@@ -349,14 +349,24 @@ fn reader_response_depends_only_on_its_own_context_state() {
         "refresh-pending",
         "refresh-failed",
     ] {
-        let bob_rows = if reader.ends_with("failed") { HEAVY } else { 1 };
+        // refresh-failed は旧実体を作るため、最初の実体化は上限なしで通し、更新の直前に上限を掛ける。
+        let bob_rows = if reader == "first-failed" || reader == "refresh-failed" {
+            HEAVY
+        } else {
+            1
+        };
+        let build_limit = if reader == "refresh-failed" {
+            usize::MAX
+        } else {
+            FAIL_LIMIT
+        };
         let mut outs = Vec::new();
         for carol in carol_rows {
-            let (core, _g) = build(
+            let (mut core, _g) = build(
                 &format!("t42n-read-{reader}-{carol}"),
                 bob_rows,
                 carol,
-                FAIL_LIMIT,
+                build_limit,
             );
             match reader {
                 "unmaterialized" => run_ok(&core, "alice", MV_NO_DATA),
@@ -370,6 +380,16 @@ fn reader_response_depends_only_on_its_own_context_state() {
                     // 旧実体を作ってから更新する。
                     run_ok(&core, "alice", MV);
                     drain_materialization_jobs(&core);
+                    if reader == "refresh-failed" {
+                        let limits = MaterializationJobLimits::new(
+                            FAIL_LIMIT,
+                            Duration::from_secs(60),
+                            0,
+                            Duration::ZERO,
+                        )
+                        .expect("limits");
+                        core = core.with_materialization_job_limits(limits);
+                    }
                     run_ok(&core, "alice", REFRESH);
                     if reader == "refresh-failed" {
                         drain_materialization_jobs(&core);
@@ -400,10 +420,9 @@ fn reader_response_depends_only_on_its_own_context_state() {
     assert!(refused.starts_with("err 55000"), "{refused}");
     assert_eq!(get("first-failed"), refused);
     assert_eq!(get("unmaterialized"), refused);
-    // 更新の待ちは、bob 自身の旧実体だけを返す。
-    let pending = get("refresh-pending");
-    assert!(
-        pending.starts_with("ok") && pending.contains("bob-100"),
-        "{pending}"
-    );
+    // 更新の待ち・失敗は、bob 自身の旧実体だけを返す。
+    for name in ["refresh-pending", "refresh-failed"] {
+        let out = get(name);
+        assert!(out.starts_with("ok") && out.contains("bob-100"), "{out}");
+    }
 }
