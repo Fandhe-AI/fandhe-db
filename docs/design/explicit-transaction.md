@@ -4375,7 +4375,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 ## #4024 の実装記録（SCHEMA 配下の表の `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
 - **受理した形**: SCHEMA 配下の表への単独の `RENAME COLUMN` と、非 ENUM の `ALTER COLUMN TYPE`。`schema_alter_shape_allowed` に 2 腕を足しただけで、実行本体・SCHEMA の再判定（#3747）・印の判定は public の Tx 内と共通。複数アクションの中へは広げない。ENUM 型（配列を含む）への変更は固定文言の `0A000`（#3714）。
-- **所有者ゲート**: autocommit の `AlterTable` の腕と同じく持たない（DDL 権限だけ）。SCHEMA の生存・USAGE は write txn 上で判定し直し、同じ Tx の `REVOKE` の後の `42501` は `schema_recheck_tests.rs` が固定する。
+- **所有者ゲート**: autocommit の `AlterTable` の腕と同じく持たない（DDL 権限だけ）。SCHEMA の生存・USAGE は write txn 上で判定し直す（共通関数の `REVOKE` 後 `42501` は #3725 の `schema_recheck_tests.rs` が固定。2 形専用のテストは無い）。
 - **印と後続文**:
 
 | 操作 | 印 | 後続文 |
@@ -4385,7 +4385,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 
 - **トリガのガード**: `UPDATE OF` や `WHEN` の `NEW`／`OLD` が列を参照するトリガがあれば autocommit と同じ `0A000`。走査（`triggers_referencing_column_in_txn`）は全テナントの行を読むが、比べるのは表のキーが一致する行だけで、他テナントの定義は判定にも文言にも現れない。
 - **確認点**: 2 形は `trigger_sweep_5` を通る。`catalog/rename_interrupt_tests.rs` が SQL 層（Tx 内の `ALTER`）から固定する。中断は `57014` で、列定義・トリガの部分適用は残らない。
-- **テスト**: `tests/sql_t40_up/sql4024_schema_column_alter.rs`、`sql3747_matrix.rs`（受理へ移した 2 形）、`catalog/rename_interrupt_tests.rs`、`core/txn_ddl/schema_recheck_tests.rs`。
+- **テスト**: `tests/sql_t40_up/sql4024_schema_column_alter.rs`、`sql3747_matrix.rs`（受理へ移した 2 形）、`catalog/rename_interrupt_tests.rs`。
 - **対象外**: `RENAME TO`・`DROP CONSTRAINT` は #4025、`SET SCHEMA` は #4026、SERIAL/IDENTITY 列の追加は #4027、ENUM 型の列は #3714、改名後の参照は #3783。
 
 ## #4022 の実装記録（SCHEMA 配下の `ALTER SEQUENCE`。SQL-80・TABLE-27 のポインタ。親 #3699）

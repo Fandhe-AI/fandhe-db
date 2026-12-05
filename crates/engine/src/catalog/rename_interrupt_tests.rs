@@ -1576,12 +1576,10 @@ mod orphan_sites {
         assert!(orphan_acl > 0, "the planted orphan ACL rows must survive");
     }
 
-    /// SCHEMA 配下の表（キー `#<id>.tt`）にトリガがあると、列改名・型変更のガード（`triggers_referencing_column_in_txn`
-    /// を `interruptible=true` で呼ぶ）は `trigger_sweep_5` を通る。SQL の `CREATE TRIGGER` は共有 public 表を拒否し、
-    /// 表とトリガは autocommit のストレージ層で作り、`ALTER` 本体もストレージ層から合流点を通して呼ぶ
-    /// （Tx 内の SQL の `ALTER` からの固定は `sql_layer_schema_column_alter_fires_trigger_scan_site`）。トリガが `UPDATE OF`・`WHEN` を持たないので
-    /// ガードは拒否せず、中断だけが起きる（毎回、列定義は元のまま）。対照: トリガの無い表では通らない（走査は `table_key` 以上のキーを読み進めて確認するため、対照の表は
-    /// トリガのある表より辞書順で後ろに置き、読み進める行が無いようにする）。
+    /// SCHEMA 配下の表（キー `#<id>.tt`）のトリガがあると、列改名・型変更のガードは `trigger_sweep_5` を通る。
+    /// - 構成: 表とトリガは autocommit のストレージ層で作り、`ALTER` 本体もストレージ層から合流点を通して呼ぶ。
+    /// - 結果: トリガが `UPDATE OF`・`WHEN` を持たないのでガードは拒否せず、中断だけが起きる（列定義は元のまま）。
+    /// - 対照: トリガの無い表は通らない。走査は `table_key` 以上を読み進めるため、対照の表は辞書順で後ろに置く。
     #[test]
     fn column_guards_fire_trigger_scan_site_for_schema_table() {
         use crate::interrupt::take_site_log;
