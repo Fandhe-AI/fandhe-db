@@ -3000,6 +3000,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
 - 新設テスト: `sql_t40_up/sql4050_{common,triggers,acceptance,tenants,rejections}.rs`。結合形 DML・`MERGE` の `EXPLAIN ANALYZE` が本体とトリガ発火で一致すること、autocommit と DDL 済みの Tx の `EXPLAIN` の受理範囲の表（docs と 1 対 1）、3 テナントの全面行列、ビュー・matview・guarded の拒否の個別固定。観測した差として、`EXPLAIN (FORMAT JSON)` の複数 `WHEN` 句の `MERGE` が `XX000` になる件を記録した（src は未修正）。
 - 対象外: 拡張クエリ・束縛ロールは #4049、wire は #4051、残る拒否の理由の記録は #4052、ビュー経由 `EXPLAIN` の受理は #3769、PostgreSQL 17 の実機照合は #3533・#3698。
+**Issue #4049（test(engine): DDL 済みの Tx の EXPLAIN の結合形・MERGE の拡張クエリと束縛ロールの固定を補う。親 #3694。SQL-80・SQL-76 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4049 の実装記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
+- 新設テスト: `sql_t40_up/sql4049_{common,extended,roles,rewind,tenants}.rs`。拡張クエリの段（Parse・Describe(S)・refresh・Bind・Describe(P)・Execute）ごとの一致、Describe の読み取り元、残る拒否の段、束縛ロールの結果表、巻き戻し後の portal・準備済み文、3 テナントの境界を固定した。
+- 対象外: トリガ発火・越境の全面行列・残る拒否の個別固定は #4050、wire は #4051、残る拒否の記録は #4052、ACL の主体の拡張クエリの受理は #3713、PostgreSQL 17 の実機照合は #3533。
 
 **Issue #3943（feat(engine): REFRESH ... WITH DATA の同期と非同期を分け、他文脈は旧実体を残したまま印を新しい版へ打ち直す。親 #3632。TABLE-42 のポインタ。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md) の 3.5 の「#3943 の記録」）**
 
@@ -3022,3 +3027,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 既存の固定テストの更新: Tx の期限・切断の確認は実行者の文脈の評価だけに掛かる形へ（1 行あたりの確認数は 5 から 4。`CHECKS_PER_ROW`・`total > 4 * 1100`）。COMMIT 直後の Public のみの文脈は `55000`（`intentional:` 注記）、ジョブを流しきった後は従来の内容へ。`sql80_txn_matview_dml_midstate` の COMMIT のテストは、他文脈がジョブ時点（COMMIT 後）の基底表の内容を持つ期待値へ更新した（設計記録 3.2 の帰結。spec 側の実体化の時点の項の改訂の要否は設計記録 9 節の既存項目）。
 - 新設テスト: `core/txn_matview_create_boundary_tests.rs`、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナント・包含構成・確認点の比較の 3 件、wire-server `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx の 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
 - 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は #3632、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。
+
+## Issue #3948: `REFRESH ... WITH NO DATA` を世代の更新と掃除要求の書き込みに置き換える
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。`WITH NO DATA` の txn が書く物を、新しい世代・初期の版・`populated = false` の定義と、旧世代の掃除要求 1 件に限った（`retire_generation_for_no_data_in_txn`・`lineage::advance_generation_in_txn`）。全文脈の旧実体・印・一意性の状態は同期で消さず、実体量・文脈数が実行者の所要時間に乗らない。commit の後は全文脈が固定文言の `55000`、旧世代は掃除ジョブ（#3949）が消す。
+- 帰属待ちの旧レイアウトは世代を進める前に旧世代へ結び付ける（後の `WITH DATA` での復活を防ぐ）。世代 0（移行前）だけ従来の同期削除。一意性の有効性は鍵に世代を組み込まず、現行の世代のメタを関門にする方式を採った。`clear_materialized_view_entities` は同じ方式にしてテスト専用にした。決定の詳細は設計記録 3.8 の実装の記録（Issue #3948）。
+- 新設テスト: `core/matview_refresh_no_data_tests.rs`（3 テナント）。既存の固定テストは、旧実体の物理的な残存・関門による無効へ更新した（強さは保つ）。`table_generation_bump_coverage` の許可リストの行番号を追従した。
+- 対象外: 起動時の回収は #3950、Tx 内の REFRESH の受理は #3703・#3632。
