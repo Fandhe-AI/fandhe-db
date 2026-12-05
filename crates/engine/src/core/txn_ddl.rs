@@ -268,13 +268,27 @@ fn map_alter_table_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlS
     }
 }
 
+/// `SET SCHEMA` の移動先 SCHEMA の生存確認の失敗を SQLSTATE へ写す（Issue #4026）。不在は `3F000`
+/// （名前は呼び出し元が利用者の書いた移動先名へ差し替える）、中断は `57014`、それ以外は fail-closed。
+fn map_set_schema_target_missing(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::InvalidSchemaName {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_drop_alter_column_error(other),
+    }
+}
+
 /// SCHEMA 配下の表への `ALTER TABLE` のうち Tx 内で受理する形か（Issue #3747。SQL-80・TABLE-27 のポインタ）。
 ///
 /// 正の許可リストで、列単位のアクション（ENUM 型の列の追加を除く。SERIAL・IDENTITY は Issue #4027）・単独の制約の追加・
 /// 単独の `RENAME COLUMN`・非 ENUM の `ALTER COLUMN TYPE`（Issue #4024）・単独の `RENAME TO`・
-/// `DROP CONSTRAINT`（Issue #4025）だけを受理する。
-/// `SET SCHEMA`・`DROP EXPRESSION`・ENUM 型への変更は偽（固定文言の `0A000`。
-/// 受け皿は SET SCHEMA が #4026、ENUM 型の列は #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
+/// `DROP CONSTRAINT`（Issue #4025）だけを受理する。`SET SCHEMA` は専用の入口が先に受理する（Issue #4026）ため
+/// ここでは到達しない。`DROP EXPRESSION`・ENUM 型への変更は偽（固定文言の `0A000`。
+/// 受け皿は ENUM 型の列が #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
 fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;
     fn column_action(a: &A) -> bool {
@@ -291,7 +305,7 @@ fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable)
     match stmt {
         A::Multiple(m) => m.actions.iter().all(column_action),
         A::AddUnique(_) | A::AddPrimaryKey(_) | A::AddCheck(_) | A::AddForeignKey(_) => true,
-        A::RenameColumn(_) | A::RenameTable(_) | A::DropConstraint(_) => true,
+        A::RenameColumn(_) | A::RenameTable(_) | A::DropConstraint(_) | A::SetSchema(_) => true,
         A::AlterColumnType(c) => !sql_type_may_name_enum(&c.column_type),
         other => column_action(other),
     }
@@ -1436,6 +1450,30 @@ impl EngineCore {
         Ok(())
     }
 
+    /// `ALTER TABLE ... SET SCHEMA` の移動先の再判定。生存と CREATE だけを見る（USAGE は要求しない。autocommit の
+    /// `check_create` と同じ契約）。不在は権限判定より先に写像する（権限の有無が存在オラクルにならない）。
+    pub(super) fn recheck_set_schema_target_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        relation_key: &str,
+        schema_id: u64,
+    ) -> Result<(), SqlSurfaceError> {
+        crate::catalog::namespace::ensure_key_schema_alive_in_txn(write_txn, relation_key)
+            .map_err(map_set_schema_target_missing)?;
+        let lookup = |role: u64| {
+            crate::catalog::privilege::schema_privileges_in_txn(
+                write_txn,
+                ctx.tenant_id(),
+                schema_id,
+                &[role],
+            )
+            .map_err(crate::catalog::table_lookup_error)
+        };
+        crate::sql::schema_privilege::check_schema_create(session, &lookup)
+    }
+
     /// Tx 内の SCHEMA 配下を含む `DROP TABLE` の事前判定（Issue #3746。`execute_table_ddl_in_txn_inner` の
     /// `DropTable` の腕から、writer 取得後・DDL の印を立てる前に呼ばれる）。何も書かないため、失敗しても
     /// `ROLLBACK TO` で戻れる。順序は autocommit の解決器と同じく、SCHEMA ごとの生存・USAGE の再判定（
@@ -1808,6 +1846,69 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Tx 内の `ALTER TABLE ... SET SCHEMA`（SQL-80・TABLE-27 のポインタ、Issue #4026。`AlterTable` の腕から、
+    /// DDL 権限ゲートの後に呼ばれる）。判定順と本体は自動コミットと共有する
+    /// （[`crate::sql::ddl::execute_alter_table_set_schema_in`]）。writer 取得後に、移動元の生存・USAGE と、
+    /// 移動先の生存・CREATE（USAGE は要求しない。autocommit と同じ契約）を write txn 上で判定し直す。移したときは旧キーが消えるため、DROP と同じ
+    /// 厳格側の印で後続の非 DDL 文を閉じる。移さない成功（no-op）は印を巻き戻す。
+    fn execute_set_schema_in_txn<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        txn: &mut SessionTransaction<'e>,
+        stmt: &crate::sql::allowlist::ValidatedAlterTable,
+        ss: &crate::sql::allowlist::ValidatedAlterTableSetSchema,
+    ) -> Result<SqlOutcome, SqlSurfaceError> {
+        use crate::catalog::namespace::RelationKey;
+        txn.ensure_writer(ctx)?;
+        if is_schema_key(&ss.table_name) {
+            let w = txn.write_txn().ok_or_else(internal)?;
+            self.recheck_alter_table_schemas_in_write_txn(ctx, session, w, &ss.table_name, stmt)?;
+        }
+        let snap = txn.mark_ddl_started();
+        let write_txn = txn.write_txn().ok_or_else(internal)?;
+        let check_create = |to_id: u64| {
+            let RelationKey::InSchema { name, .. } =
+                RelationKey::parse(&ss.table_name).map_err(crate::catalog::table_lookup_error)?
+            else {
+                return Err(internal());
+            };
+            let key = RelationKey::InSchema {
+                schema_id: to_id,
+                name,
+            }
+            .encode();
+            self.recheck_set_schema_target_in_write_txn(ctx, session, write_txn, &key, to_id)
+                .map_err(|e| match e {
+                    SqlSurfaceError::InvalidSchemaName { .. } => {
+                        SqlSurfaceError::InvalidSchemaName {
+                            name: ss.schema_name.clone(),
+                        }
+                    }
+                    other => other,
+                })
+        };
+        let (outcome, moved_to) = crate::sql::ddl::execute_alter_table_set_schema_in(
+            &self.storage,
+            Some(write_txn),
+            ctx.tenant_id(),
+            ss,
+            &check_create,
+        )?;
+        match moved_to {
+            None => txn.restore_ddl_started(snap),
+            Some(new_key) => {
+                txn.mark_ddl_done(true, Vec::new());
+                txn.mark_schema_relation_dropped();
+                txn.mark_schema_relation_created();
+                if txn.ddl_schema_added() && self.schema_key_added_in_txn(&new_key)? {
+                    txn.mark_schema_added_then_populated();
+                }
+            }
+        }
+        Ok(SqlOutcome::AlterTable(outcome))
+    }
+
     /// `CREATE TABLE` の ENUM 列の型が属する SCHEMA の USAGE を、Tx の共有 write txn 上で判定し直す
     /// （Issue #3609）。修飾名の解決（`schema_resolver_for`）は確定済みカタログの ACL を読むため、同じ Tx の
     /// `REVOKE USAGE` を見落とす。autocommit と同じ `42501` に揃える。ACL は自テナントの行だけを引く。
@@ -1994,6 +2095,9 @@ impl EngineCore {
                         ));
                     }
                     return self.execute_row_security_in_txn(ctx, txn, rs);
+                }
+                if let crate::sql::allowlist::ValidatedAlterTable::SetSchema(ss) = stmt {
+                    return self.execute_set_schema_in_txn(ctx, session, txn, stmt, ss);
                 }
                 let Some(table_name) = crate::sql::ddl::alter_table_in_txn_target(stmt) else {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(

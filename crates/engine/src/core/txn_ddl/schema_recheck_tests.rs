@@ -374,3 +374,27 @@ fn drop_type_recheck_error_mapping() {
         SqlSurfaceError::UndefinedObject { .. }
     ));
 }
+
+/// SET SCHEMA の移動先は CREATE だけで通り（USAGE 不要）、CREATE が無ければ `42501`（autocommit と同じ契約）。
+#[test]
+fn set_schema_target_requires_create_but_not_usage() {
+    let (core, _g, mut o, a, id) = fixture("recheck-set-schema");
+    let key = format!("#{id}.t");
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    let check = |txn: &crate::sql::transaction::SessionTransaction<'_>| {
+        let w = txn.write_txn().expect("writer");
+        core.recheck_set_schema_target_in_write_txn(&ctx(), &a, w, &key, id)
+            .map_err(|e| e.wire_code())
+    };
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    assert_eq!(check(&txn), Err("42501"));
+    exec(
+        &core,
+        &mut o,
+        &mut txn,
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+    );
+    exec(&core, &mut o, &mut txn, "GRANT CREATE ON SCHEMA s TO alice");
+    assert_eq!(check(&txn), Ok(()));
+}
