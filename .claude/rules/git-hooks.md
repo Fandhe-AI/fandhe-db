@@ -69,24 +69,15 @@ paths:
     （fail-closed の例外。誤った拒否を避け、CI の commitlint が最終的な検査として残る）
   - メッセージファイルを読めない・`git stripspace` が失敗したといった異常は拒否する（fail-closed）。
     Git は必ずメッセージファイルを渡すため、読めないのは異常である
-  - Git が保存する本文に合わせて数える。自動実装のエージェントは `-m`・`-F` で書くため、
-    編集しないときの Git の既定の cleanup（`whitespace`）を基準にする
-    - コメント行・scissors 行は Git のコメント文字（`core.commentChar` / `core.commentString`。
-      未設定は `#`、複数文字も可）で判定する。`auto` は手元で文字を決められないため判定せずに通す
-    - 末尾の空白・CR は Git が保存前に除くため、`git stripspace`（`-s` なし）に通してから数える。
-      git 本体の呼び出しで、外部ツールの取得ではない。呼び出しは設定の読み出しと合わせて 2 回で、行数に比例しない。
-      `commit.cleanup=verbatim` は末尾の空白も残すため stripspace に通さない
-    - コメント文字で始まる行は、`commit.cleanup=strip` と明示されているときだけ数えない（未設定でも数える）
-    - scissors 行で打ち切るのは、`commit.cleanup` が未設定・`default`・`strip`・`scissors` のときと、
-      `whitespace`・`verbatim` で scissors 行より後に `diff --git` で始まる行がある（`-v` の差分が付いた）とき。
-      Git は `-v` なら cleanup によらず差分を除くため、後者を打ち切らないと差分の長い行で誤って拒否する
-  - 判定のずれ（CI の commitlint が最終的な検査として残る）
-    - 通す側: 未設定などで `-m`・`-F` の本文に scissors と同じ行を書いた場合、Git は残すが本検査は打ち切る
-    - 拒否する側（副作用）: エディタで書くと Git はテンプレートのコメント行を消すが、本検査は数える。
-      変更ファイルの一覧の行（`#<TAB>modified:   <パス>`）は、パスが 86 文字を超えると 100 文字を超える。
-      本リポでは 654 件（大半は `docs/design/bench-data`。直近 30 日の変更は 12 件。2026-12-05 計測）が該当する。
-      止まった場合は `-m`・`-F` で書くか、`commit.cleanup=strip` を設定する
-    - 拒否する側: `commit.cleanup` の設定をコマンドラインの `--cleanup`（`strip` 等）で上書きした場合
+  - Git が消す可能性のある行は、書き方（エディタ・`-m`・`-F`）や `commit.cleanup` によらず常に数えない
+    （2026-12-05 オーナー決定「迷う行は数えない」）。フックの中では Git が消すかを確実に知れず、
+    本検査は早期警告にすぎない（正は必須チェックの CI の commitlint）。誤って拒否することを無くし、
+    見逃し（`-m` で書いたコメント文字始まりの長い行など）は CI の commitlint に任せる
+    - コメント文字で始まる行と、scissors 行（`git commit -v`）以降は常に数えない。コメント文字は
+      `core.commentChar` / `core.commentString`（未設定は `#`、複数文字も可）から読む。
+      `auto` は手元で文字を決められないため判定せずに通す
+    - 末尾の空白・CR は `git stripspace`（`-s` なし）に通してから数える。git 本体の呼び出しで、
+      外部ツールの取得ではない。呼び出しは設定の読み出しと合わせて 2 回で、行数に比例しない
   - lefthook（2.3.1 で確認）は `{1}` を引用せずに埋め込み、`{1}` を囲む引用符も取り除く。
     `"{1}"` では空白を含むパスが分割されるため、区切りを引用した here-document の中に `{1}` を置いて
     `read -r` で読む（conventional-commits も同じ）

@@ -97,32 +97,19 @@ commit-msg:
     # コミット本文の行長の検査（CI の commitlint の local/body-max-line-length-with-exemptions と
     # 同じ基準: 1 行 100 文字以内・URL を含む行は免除）。CI と重複する例外の理由と計測値は
     # .claude/rules/git-hooks.md「明示的な例外」。commitlint 側の digest による免除（過去の 2 件）は
-    # 手元では再現しない。対象は件名（空行を除いた最初の行）より後の行で、URL を含む行・scissors 行
-    # 以降（下記の条件のとき）は除く。Merge / Revert / fixup / squash は conventional-commits と同じく対象外。
+    # 手元では再現しない。対象は件名（空行・コメント行を除いた最初の行）より後の行で、URL を含む行は除く。
+    # Merge / Revert / fixup / squash は conventional-commits と同じく対象外。
     # メッセージファイルのパスの受け取り方と、読めない場合に拒否する理由は conventional-commits と同じ。
     #
-    # Git が保存する本文に合わせて数える。自動実装のエージェントは -m・-F で書くため、
-    # 編集しないときの Git の既定の cleanup（whitespace）を基準にする。
-    # - コメント文字は Git の設定（core.commentChar / core.commentString。後に書いた方が有効・
-    #   未設定は #・複数文字も可）から読み、コメント行と scissors 行（`git commit -v`）もその文字で判定する。
-    #   auto（大文字小文字は問わない）は Git がメッセージを見て文字を選ぶため手元で再現できず、判定せずに通す
-    # - 末尾の空白・CR は Git の cleanup が保存前に除くため、`git stripspace`（-s なし。Git 本体の整形）
-    #   に通してから数える。stripspace は空行も詰めるため、NG の表示は行番号でなく行の先頭で示す。
-    #   commit.cleanup=verbatim は末尾の空白も残すため stripspace に通さない
-    # - コメント文字で始まる行は、commit.cleanup=strip と明示されているときだけ数えない。
-    #   未設定（default）では、-m・-F の既定の cleanup（whitespace）が # 行を本文に残すため数える。
-    #   副作用: エディタで書くと Git はテンプレートのコメント行を消すが、本検査はそれも数える。
-    #   変更ファイルの一覧の行（「#<TAB>modified:   <パス>」）は、パスが 86 文字を超えると 100 文字を超え、
-    #   本リポでは 654 件（大半は docs/design/bench-data。直近 30 日の変更は 12 件。2026-12-05 計測）が該当する。
-    #   エディタでこれらをコミットして止まった場合は -m・-F で書くか、commit.cleanup=strip を設定する
-    # - scissors 行で打ち切るのは、Git がそこから下を除きうるときに限る。commit.cleanup が未設定・default・
-    #   strip・scissors のときは常に打ち切る（Git が除くのは -v かエディタで書いたときだけで、-m・-F で
-    #   本文に同じ行を書いた場合は Git は残すが、本検査は打ち切る。通す側のずれとして許容する）。
-    #   whitespace・verbatim のときは、Git が -v の差分を付けたとき（scissors 行より後に「diff --git 」で
-    #   始まる行がある）だけ打ち切る。Git は -v なら cleanup によらず差分を除くため、打ち切らないと差分の
-    #   長い行で誤って拒否する
-    # - 判定のずれは基本的に通す側に出て、CI の commitlint が最終的な検査として残る。拒否する側に
-    #   ずれるのは、上のテンプレートの行と、コマンドラインの --cleanup（strip 等）で設定を上書きした場合
+    # Git が消す可能性のある行は、書き方（エディタ・-m・-F）や commit.cleanup によらず常に数えない。
+    # フックの中では Git が消すかを確実に知れず、本検査は早期警告にすぎないため（正は必須チェックの CI commitlint）。
+    # - コメント文字で始まる行と、scissors 行（`git commit -v` の「<コメント文字> --- >8 ---」）以降。
+    #   コメント文字は Git の設定（core.commentChar / core.commentString。後に書いた方が有効・未設定は #・
+    #   複数文字も可）から読む。auto（大文字小文字は問わない）は Git がメッセージを見て文字を選ぶため
+    #   手元で再現できず、判定せずに通す
+    # - 行末の空白・CR。`git stripspace`（-s なし。Git 本体の整形）に通してから数える。
+    #   stripspace は空行も詰めるため、NG の表示は行番号でなく行の先頭で示す
+    # 見逃し（-m で書いたコメント文字始まりの長い行など）は CI の commitlint が拾う。
     #
     # 文字数（Unicode のコードポイント数。commitlint の `[...line].length` と同じ）で数える。
     # 本文の大半は日本語のため、バイト数で数える mawk・ロケール次第で変わる gawk / wc -m は使わず、
@@ -158,12 +145,11 @@ commit-msg:
             echo "skip: UTF-8 ロケールが無く文字数を数えられないため、コミット本文の行長を検査しません" >&2
             exit 0
           fi
-          cc="#"; cleanup=
-          conf=$(git config --get-regexp "^(core[.]comment(char|string)|commit[.]cleanup)$" 2>/dev/null)
+          cc="#"
+          conf=$(git config --get-regexp "^core[.]comment(char|string)$" 2>/dev/null)
           while IFS= read -r kv; do
             case $kv in
               "core.commentchar "*|"core.commentstring "*) cc=${kv#* } ;;
-              "commit.cleanup "*) cleanup=${kv#* } ;;
             esac
           done <<< "$conf"
           [ -n "$cc" ] || cc="#"
@@ -172,33 +158,17 @@ commit-msg:
               echo "skip: core.commentChar=auto ではコメント文字を決められないため、コミット本文の行長を検査しません" >&2
               exit 0 ;;
           esac
-          if [ "$cleanup" = verbatim ]; then
-            if ! msg=$(< "$1"); then
-              echo "NG: コミットメッセージのファイルを読めません: $1" >&2
-              exit 1
-            fi
-          elif ! msg=$(git stripspace < "$1"); then
+          if ! msg=$(git stripspace < "$1"); then
             echo "NG: git stripspace が失敗したため、コミット本文の行長を判定できません" >&2
             exit 1
           fi
           scissors="$cc ------------------------ >8 ------------------------"
-          nl=$(printf "\nx"); nl=${nl%x}
-          case $cleanup in
-            whitespace|verbatim)
-              cut=
-              case $nl$msg in
-                *"$nl$scissors$nl"*"${nl}diff --git "*) cut=1 ;;
-              esac ;;
-            *) cut=1 ;;
-          esac
           subject=; bad=0
           while IFS= read -r line || [ -n "$line" ]; do
-            if [ -n "$cut" ] && [ "$line" = "$scissors" ]; then break; fi
-            if [ "$cleanup" = strip ]; then
-              case $line in
-                "$cc"*) continue ;;
-              esac
-            fi
+            if [ "$line" = "$scissors" ]; then break; fi
+            case $line in
+              "$cc"*) continue ;;
+            esac
             if [ -z "$subject" ]; then
               [ -z "$line" ] && continue
               subject=$line
@@ -217,7 +187,6 @@ commit-msg:
           done <<< "$msg"
           if [ "$bad" -ne 0 ]; then
             echo "本文の各行を ${limit} 文字以内に折り返してください（URL を含む行は対象外。CI の commitlint と同じ基準）" >&2
-            echo "エディタのテンプレートの行で止まった場合は -m・-F で書くか、commit.cleanup=strip を設定してください" >&2
             exit 1
           fi
         ' body-max-line-length "$msg_file"
