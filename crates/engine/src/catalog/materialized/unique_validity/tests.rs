@@ -403,7 +403,9 @@ fn rewriting_the_entities_judges_again_and_never_inherits() {
     all_valid(&s, &["alice"]);
     // WITH NO DATA。
     s.clear_materialized_view_entities("mv").expect("clear");
-    assert!(raw(&s).is_empty(), "WITH NO DATA");
+    // 旧世代の状態は物理的に残るが、現行の世代のメタが無いので全文脈・全索引が無効（関門。Issue #3948）。
+    assert_eq!(raw(&s).len(), 1, "WITH NO DATA は状態表を消さない");
+    all_valid(&s, &[]);
     fill(&s);
     // REFRESH の流れ（旧実体の消去 → 文脈ごとの書き込み）。alice だけを書く。
     let txn = s.begin_write_txn().expect("txn");

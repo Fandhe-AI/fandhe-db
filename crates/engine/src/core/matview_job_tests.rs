@@ -366,7 +366,12 @@ fn not_populated_discards_and_removes_matching_mark() {
         gen_before
     );
     assert!(!mark_exists(&core, "mv", lineage.generation, "alice"));
-    assert!(dump_pairs(&core, "matview_generation_entities", "alice").is_empty());
+    // 新しい世代には実体を書かない（旧世代の実体は掃除ジョブまで物理的に残る。Issue #3948）。
+    let mut new_prefix = b"mv".to_vec();
+    new_prefix.extend_from_slice(&lineage.generation.to_be_bytes());
+    assert!(!dump_pairs(&core, "matview_generation_entities", "alice")
+        .iter()
+        .any(|(k, _)| k.starts_with(&new_prefix)));
 }
 
 /// 再確認(3): 注入集合の外（および注入なし）。印は消え、対象の実体に触れない。
