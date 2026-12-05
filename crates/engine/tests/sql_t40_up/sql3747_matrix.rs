@@ -229,10 +229,10 @@ fn failed_constraint_leaves_nothing_after_rollback_to() {
 }
 
 /// 対象外の形は固定文言の `0A000`。対象の有無で文言が変わらず、内部キー（`#`）を含まない。
-// tracked: #4025, #4026
+// tracked: #3715
 #[test]
 fn unsupported_shapes_are_a_fixed_0a000() {
-    let shapes = ["ALTER TABLE s.t SET SCHEMA public"];
+    let shapes = ["ALTER TABLE s.t ALTER COLUMN body DROP EXPRESSION"];
     for sql in shapes {
         let (core, _g) = new_core("sql3747-unsupported");
         world(&core);

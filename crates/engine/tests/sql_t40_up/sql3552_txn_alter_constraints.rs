@@ -851,8 +851,8 @@ fn multi_action_with_drop_expression_differs_between_shared_txn_and_autocommit()
     auto(&core, "alice", sql);
 }
 
-/// 共有 write txn（明示・暗黙 Tx）で今も拒否する `ALTER TABLE` の単独形（`SET SCHEMA`・`ALTER COLUMN ... DROP
-/// EXPRESSION`）と、`SET SCHEMA`・行セキュリティの切替を含む複数アクションの SQLSTATE を固定する（設計記録の
+/// 共有 write txn（明示・暗黙 Tx）で今も拒否する `ALTER TABLE` の単独形（`ALTER COLUMN ... DROP
+/// EXPRESSION`。`SET SCHEMA` は #4026 で受理）と、`SET SCHEMA`・行セキュリティの切替を含む複数アクションの SQLSTATE を固定する（設計記録の
 /// 拒否一覧の根拠。行セキュリティの切替の単独形は #3316 で受理しており、ここには含めない）。
 // intentional: docs/design/explicit-transaction.md
 #[test]
@@ -864,7 +864,6 @@ fn single_forms_still_rejected_in_a_transaction_and_their_mixes() {
         "CREATE TABLE gt (id BIGINT PRIMARY KEY, g BIGINT GENERATED ALWAYS AS (id + 1) STORED)",
     );
     for (sql, code) in [
-        ("ALTER TABLE gt SET SCHEMA s", "0A000"),
         ("ALTER TABLE gt ALTER COLUMN g DROP EXPRESSION", "0A000"),
         ("ALTER TABLE gt ADD COLUMN x TEXT, SET SCHEMA s", "42601"),
         (

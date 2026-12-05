@@ -15503,7 +15503,7 @@ impl Storage {
     }
 
     /// 表をテナントの SCHEMA 間で移す（`ALTER TABLE <s1.t> SET SCHEMA <s2>`。TABLE-27 (7) のポインタ、
-    /// Issue #3198）。`sql::ddl::execute_alter_table_set_schema` が唯一の呼び出し元で、`public` との
+    /// Issue #3198）。`sql::ddl::execute_alter_table_set_schema_in` が Tx 版と共有する呼び出し元で、`public` との
     /// 間の移動・同一 SCHEMA への移動・移動先の解決・CREATE 権限の検査は呼び出し元が済ませている前提。
     ///
     /// 単一の write txn・1 回の commit で、表（[`rename_table_key_in_txn`] が行ストア・制約・FK・ビュー本文・

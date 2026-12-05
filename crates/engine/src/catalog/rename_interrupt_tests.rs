@@ -1721,6 +1721,26 @@ mod orphan_sites {
         run("ALTER TABLE s.tt RENAME TO uu");
     }
 
+    /// SQL 層の Tx 内 `SET SCHEMA` から本体の確認点に到達し、中断の後に元の SCHEMA のまま残る（Issue #4026）。
+    #[test]
+    fn sql_layer_schema_set_schema_fires_sites() {
+        let (core, _g) = setup("orphan-set-schema-sql");
+        let run = |sql: &str| {
+            core.execute_sql_in_session(&ctx(), &mut operator(), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        };
+        run("CREATE SCHEMA s1");
+        run("CREATE SCHEMA s2");
+        run("CREATE TABLE s1.tt (id BIGINT PRIMARY KEY, n INTEGER, k SERIAL)");
+        run("CREATE INDEX tt_n ON s1.tt (n)");
+        let fired = first_fired_sites(&core, "ALTER TABLE s1.tt SET SCHEMA s2");
+        for site in ["schema_alive_scan_1", "set_schema_scan_1", "ddl_final"] {
+            assert!(fired.contains(site), "{site}: {fired:?}");
+        }
+        // 中断の後も元の SCHEMA に残り、移せる（毎回 ROLLBACK 済み）。
+        run("ALTER TABLE s1.tt SET SCHEMA s2");
+    }
+
     /// 親が疑似列 `id` を持つ従来方式（`Storage::create_table` の既定）の表で、子の FK が `id` を参照し、
     /// 子に非 NULL 行があると、`ADD FOREIGN KEY` の全行検証は `RequiredParentKeys::Ids` の腕（`constraint_scan_2`）を
     /// 通る。対照: 列参照の FK（`stride_sites_each_fire_for_rename_and_type_change` の `REFERENCES t (body)`）の

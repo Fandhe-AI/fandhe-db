@@ -1622,10 +1622,10 @@ fn run_alter_actions_in_txn(
 /// 共有 write txn で適用できる `ALTER TABLE` の形なら対象の表名を返す（`ADD COLUMN`・`DROP COLUMN`・
 /// `ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT` と、それらだけの複数アクション。および単独の
 /// `ADD [CONSTRAINT] UNIQUE／PRIMARY KEY／CHECK／FOREIGN KEY`・`DROP CONSTRAINT`・`RENAME TO`・
-/// `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・Issue #3313・#3552）。それ以外（`SET SCHEMA`・`DROP EXPRESSION`、
+/// `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・Issue #3313・#3552）。それ以外（`DROP EXPRESSION`、
 /// およびそれらや制約・改名・型変更を含む複数アクション）は `None`（呼び出し元が writer を取る前に `0A000` で
 /// 拒否する。fail-closed）。行セキュリティの切替の単独形は、呼び出し元（`core/txn_ddl.rs`）が本関数より前に
-/// 権限・ポリシーの DDL と同じ入口へ回して受理する（Issue #3316）ため、ここでは `None` のままでよい。
+/// 権限・ポリシーの DDL と同じ入口へ、`SET SCHEMA` の単独形も専用の入口（Issue #4026）へ回して受理するため、ここでは `None` のままでよい。
 pub(crate) fn alter_table_in_txn_target(validated: &ValidatedAlterTable) -> Option<&str> {
     match validated {
         // 複数アクションの各アクションにも形式フィルタを適用する（DROP EXPRESSION や制約・改名・型変更を
@@ -1676,8 +1676,8 @@ fn multi_action_child_in_txn(action: &ValidatedAlterTable) -> bool {
 /// `ADD COLUMN`・`DROP COLUMN`・`ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT` と、それらだけの
 /// 複数アクション、および単独の制約の追加・削除・改名・型変更（[`execute_constraint_alter_in_txn`]）。
 /// 適用の本体は自動コミット側と同じ catalog の `*_in_txn` 本体で、スキーマは常に write txn 内のもの
-/// （同じ Tx で作った表・前の文の変更を含む）を読む。それ以外の形（`SET SCHEMA`・`DROP EXPRESSION`・制約や
-/// 改名や型変更を含む複数アクション）は `0A000`（何も適用しない。行セキュリティの切替は呼び出し元が先に受理する）。
+/// （同じ Tx で作った表・前の文の変更を含む）を読む。それ以外の形（`DROP EXPRESSION`・制約や
+/// 改名や型変更を含む複数アクション）は `0A000`（何も適用しない。行セキュリティの切替・`SET SCHEMA` は呼び出し元が先に受理する）。
 /// 戻り値の第 2 要素は DROP COLUMN が道連れに削除した所有 SEQUENCE の内部 ID（commit 成功後に採番器から捨てる）、
 /// 第 3 要素は全アクションのうちカタログを変えたものがあったか（`false` は全て冪等な no-op。呼び出し元が
 /// DDL を積んだ印を巻き戻すのに使う）、第 4 要素は暗黙 SEQUENCE（SERIAL・IDENTITY）を実際に作ったか
@@ -2661,23 +2661,46 @@ pub(crate) fn execute_alter_table_set_schema(
     stmt: &ValidatedAlterTableSetSchema,
     check_create: &dyn Fn(u64) -> Result<(), SqlSurfaceError>,
 ) -> Result<AlterTableOutcome, SqlSurfaceError> {
-    ensure_table_exists(storage, &stmt.table_name)?;
-    let target = stmt.schema_name.as_str();
-    let target_id: Option<u64> = if target.eq_ignore_ascii_case("public") {
+    execute_alter_table_set_schema_in(storage, None, tenant_id, stmt, check_create)
+        .map(|(outcome, _)| outcome)
+}
+
+/// [`execute_alter_table_set_schema`] の書き込み先を選べる版（判定順は 1 つ）。`target` が `Some` のときは
+/// 存在確認・移動先の解決・本体をすべてその共有 write txn から行う（明示・暗黙 Tx。SQL-80・Issue #4026）。
+/// 第 2 要素は移動先のキー（実際に移したときだけ `Some`。no-op は `None`。呼び出し元は DDL の印を巻き戻す）。
+pub(crate) fn execute_alter_table_set_schema_in(
+    storage: &Storage,
+    target: Option<&redb::WriteTransaction>,
+    tenant_id: &str,
+    stmt: &ValidatedAlterTableSetSchema,
+    check_create: &dyn Fn(u64) -> Result<(), SqlSurfaceError>,
+) -> Result<(AlterTableOutcome, Option<String>), SqlSurfaceError> {
+    match target {
+        Some(w) => {
+            schema_in_txn(w, &stmt.table_name, map_drop_alter_column_error)?;
+        }
+        None => ensure_table_exists(storage, &stmt.table_name)?,
+    }
+    let target_name = stmt.schema_name.as_str();
+    let target_id: Option<u64> = if target_name.eq_ignore_ascii_case("public") {
         None
-    } else if target.eq_ignore_ascii_case("pg_temp")
-        || target.eq_ignore_ascii_case("pg_catalog")
-        || target.eq_ignore_ascii_case("information_schema")
+    } else if target_name.eq_ignore_ascii_case("pg_temp")
+        || target_name.eq_ignore_ascii_case("pg_catalog")
+        || target_name.eq_ignore_ascii_case("information_schema")
     {
         return Err(SqlSurfaceError::feature_not_supported(
             "ALTER TABLE SET SCHEMA to a system schema is not supported",
         ));
     } else {
-        match storage.schema_id(tenant_id, target) {
+        let found = match target {
+            Some(w) => crate::catalog::namespace::schema_id_in_txn(w, tenant_id, target_name),
+            None => storage.schema_id(tenant_id, target_name),
+        };
+        match found {
             Ok(Some(id)) => Some(id),
             Ok(None) => {
                 return Err(SqlSurfaceError::InvalidSchemaName {
-                    name: target.to_string(),
+                    name: target_name.to_string(),
                 })
             }
             Err(e) => return Err(map_schema_error(e, "ALTER TABLE SET SCHEMA failed")),
@@ -2693,7 +2716,7 @@ pub(crate) fn execute_alter_table_set_schema(
     };
     match (source, target_id) {
         // `public` から `public`: 何も書かない成功（PostgreSQL と同じ）。
-        (crate::catalog::namespace::RelationKey::Public(_), None) => Ok(outcome()),
+        (crate::catalog::namespace::RelationKey::Public(_), None) => Ok((outcome(), None)),
         // 意図的な拒否: 共有の `public` の表（全テナントの行を持つ）をテナントの SCHEMA へ移すと他テナントの
         // 行の所有が移りうる。逆向き（SCHEMA 配下の表を共有の `public` へ戻す）も同じ境界の越境になるため、
         // 両方向とも拒否する（設計記録 D7・TABLE-27 (7) のポインタ。fail-closed）。
@@ -2710,7 +2733,7 @@ pub(crate) fn execute_alter_table_set_schema(
         ) => {
             // 同じ SCHEMA への移動は何も書かない成功（権限・衝突も判定しない。PostgreSQL と同じ）。
             if from_id == to_id {
-                return Ok(outcome());
+                return Ok((outcome(), None));
             }
             check_create(to_id)?;
             let new_key = crate::catalog::namespace::RelationKey::InSchema {
@@ -2718,27 +2741,32 @@ pub(crate) fn execute_alter_table_set_schema(
                 name,
             }
             .encode();
-            storage
-                .alter_table_set_schema(tenant_id, &stmt.table_name, &new_key)
-                .map_err(|e| match e {
-                    AlterCheckError::Catalog(CatalogError::TableNotFound(_)) => {
-                        undefined_table_or_view(storage, &stmt.table_name)
-                    }
-                    AlterCheckError::Catalog(CatalogError::TableAlreadyExists(name)) => {
-                        SqlSurfaceError::duplicate_table(
-                            crate::catalog::namespace::relation_name_part(&name).to_string(),
-                        )
-                    }
-                    AlterCheckError::Catalog(
-                        CatalogError::DependentObjectsStillExist(name)
-                        | CatalogError::DependentViewsExist(name),
-                    ) => SqlSurfaceError::DependentObjectsStillExist {
-                        name: crate::catalog::namespace::relation_name_part(&name).to_string(),
-                    },
-                    AlterCheckError::Catalog(other) => map_drop_alter_column_error(other),
-                    AlterCheckError::Sql(sql_err) => sql_err,
-                })?;
-            Ok(outcome())
+            let moved = match target {
+                Some(w) => {
+                    Storage::alter_table_set_schema_in_txn(w, tenant_id, &stmt.table_name, &new_key)
+                }
+                None => storage.alter_table_set_schema(tenant_id, &stmt.table_name, &new_key),
+            };
+            moved.map_err(|e| match e {
+                AlterCheckError::Catalog(CatalogError::TableNotFound(_)) => match target {
+                    Some(w) => undefined_table_or_view_in_txn(w, &stmt.table_name),
+                    None => undefined_table_or_view(storage, &stmt.table_name),
+                },
+                AlterCheckError::Catalog(CatalogError::TableAlreadyExists(name)) => {
+                    SqlSurfaceError::duplicate_table(
+                        crate::catalog::namespace::relation_name_part(&name).to_string(),
+                    )
+                }
+                AlterCheckError::Catalog(
+                    CatalogError::DependentObjectsStillExist(name)
+                    | CatalogError::DependentViewsExist(name),
+                ) => SqlSurfaceError::DependentObjectsStillExist {
+                    name: crate::catalog::namespace::relation_name_part(&name).to_string(),
+                },
+                AlterCheckError::Catalog(other) => map_drop_alter_column_error(other),
+                AlterCheckError::Sql(sql_err) => sql_err,
+            })?;
+            Ok((outcome(), Some(new_key)))
         }
     }
 }
