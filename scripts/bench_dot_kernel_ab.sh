@@ -26,7 +26,8 @@
 #   PAIRS: 交互実行するペア数（既定 5・正整数のみ）。
 #   CAND_BINS: 追加候補バイナリ（例: 閾値候補ビルド）。各要素は
 #     "label=path" 形式。label は英数字・アンダースコアのみ。輪番順序は
-#     policy.md §3 のとおり before → after → before → cand1 → before → cand2 … 。
+#     docs/design/benchmark-judgement-policy.md §3 のとおり
+#     before → after → before → cand1 → before → cand2 … 。
 #   OUT_DIR: 出力先（既定 _/bench/dot-kernel-ab/<UTC timestamp>）。
 #
 # 出力: <OUT_DIR>/<pair>-<side>.log に事前環境スナップショット・stdout 全文、
