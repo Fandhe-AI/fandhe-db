@@ -313,3 +313,22 @@ fn sequence_recheck_error_mapping() {
     );
     assert_eq!(create(timeout()).wire_code(), "57014");
 }
+
+/// `DROP TYPE`（SCHEMA 配下）の写像は不在だけを番兵にし、中断は `57014` にする。
+// intentional: docs/design/rejection-pin-annotation.md
+#[test]
+fn drop_type_recheck_error_mapping() {
+    use crate::catalog::CatalogError;
+    use crate::sql::allowlist::SqlSurfaceError;
+    let map = super::map_drop_type_schema_recheck_error;
+    assert!(matches!(
+        map(CatalogError::TableNotFound("#1.m".to_string())),
+        SqlSurfaceError::UndefinedObject { .. }
+    ));
+    let timeout = CatalogError::Interrupted(crate::interrupt::InterruptReason::StatementTimeout);
+    assert_eq!(map(timeout).wire_code(), "57014");
+    assert!(!matches!(
+        map(CatalogError::WriteLockTimeout),
+        SqlSurfaceError::UndefinedObject { .. }
+    ));
+}
