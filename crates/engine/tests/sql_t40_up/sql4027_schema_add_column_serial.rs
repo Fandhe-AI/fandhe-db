@@ -415,6 +415,7 @@ fn skipped_serial_with_sibling_change_keeps_extended_execute_open() {
 
 /// 実際に採番列を足した文は、兄弟のアクションが並んでも印が立ち、後続の拡張 Execute は `0A000`。
 #[test]
+// tracked: #3700
 fn created_serial_with_sibling_closes_extended_execute() {
     let (core, _g) = new_core("sql4027-x3");
     world(&core, "alice");
