@@ -4224,7 +4224,7 @@ pub(crate) fn map_drop_matview_error(e: CatalogError) -> SqlSurfaceError {
 /// （ERR-6 の管轄表: 名前衝突 `42P07`、参照先不存在 `42P01`、ネスト深さ・
 /// 登録件数上限超過 `54000`）。エラー文言にテナント・行内容・redb 内部詳細は
 /// 含めない（security.md P0）。
-fn map_create_view_error(e: CatalogError) -> SqlSurfaceError {
+pub(crate) fn map_create_view_error(e: CatalogError) -> SqlSurfaceError {
     match e {
         CatalogError::TableAlreadyExists(name) => SqlSurfaceError::DuplicateTable { name },
         CatalogError::TableNotFound(name) => SqlSurfaceError::UndefinedTable { name },
@@ -4326,7 +4326,7 @@ pub(crate) fn map_replace_view_error(e: CatalogError) -> SqlSurfaceError {
 /// `Storage::drop_view` の [`CatalogError`] を SQL 表層の契約へ写像する
 /// （ERR-6 の管轄表: 対象不存在 `42P01`、テーブル名を指定 `42809`、依存する
 /// ビューが残存 `2BP01`）。
-fn map_drop_view_error(e: CatalogError) -> SqlSurfaceError {
+pub(crate) fn map_drop_view_error(e: CatalogError) -> SqlSurfaceError {
     match e {
         CatalogError::ViewNotFound(name) => SqlSurfaceError::UndefinedTable { name },
         CatalogError::WrongObjectKind(name) => SqlSurfaceError::WrongObjectType { name },

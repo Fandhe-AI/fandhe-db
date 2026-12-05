@@ -226,6 +226,35 @@ fn drop_table_recheck_maps_only_missing_schema_to_undefined_object() {
     ));
 }
 
+/// `CREATE VIEW`・`DROP VIEW`（SCHEMA 配下）の SCHEMA 生存確認の写像は、不在だけを番兵（`UndefinedObject`）にし、
+/// 中断は `57014`、それ以外は不在扱いにしない（Issue #4020）。
+// intentional: docs/design/rejection-pin-annotation.md
+#[test]
+fn view_recheck_maps_only_missing_schema_to_undefined_object() {
+    use crate::catalog::CatalogError;
+    use crate::sql::allowlist::SqlSurfaceError;
+    let maps: [fn(CatalogError) -> SqlSurfaceError; 2] = [
+        super::map_drop_view_schema_recheck_error,
+        super::map_view_body_schema_recheck_error,
+    ];
+    for map in maps {
+        assert!(matches!(
+            map(CatalogError::TableNotFound("#1.v".to_string())),
+            SqlSurfaceError::UndefinedObject { .. }
+        ));
+        assert!(matches!(
+            map(CatalogError::Interrupted(
+                crate::interrupt::InterruptReason::StatementTimeout
+            )),
+            SqlSurfaceError::QueryCanceled { .. }
+        ));
+        assert!(matches!(
+            map(CatalogError::WriteLockTimeout),
+            e if !matches!(e, SqlSurfaceError::UndefinedObject { .. })
+        ));
+    }
+}
+
 /// `DROP TABLE` の対象から SCHEMA 配下のキーだけを、異なる `schema_id` ごとに記述順で 1 つ取り出す（public・重複を除く。
 /// Issue #3746）。
 #[test]

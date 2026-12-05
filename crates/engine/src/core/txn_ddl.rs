@@ -155,6 +155,37 @@ fn map_drop_table_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSu
     }
 }
 
+/// txn の `DROP VIEW`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #4020）。
+///
+/// SCHEMA の不在（`TableNotFound`）だけを `UndefinedObject` の番兵にし、呼び出し元が USAGE を判定せずに本体へ渡す
+/// （本体の解決が autocommit と同じ `42P01`／`IF EXISTS` の skip を返す）。中断は `57014`、それ以外は
+/// [`crate::sql::ddl::map_drop_view_error`] の契約のまま伝播する（fail-closed）。
+fn map_drop_view_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_drop_view_error(other),
+    }
+}
+
+/// txn の `CREATE VIEW` の本文が読む別 SCHEMA の生存確認の失敗を SQLSTATE へ写す（Issue #4020）。
+/// 不在は番兵（本体の参照先検証が `42P01` を返す）、中断は `57014`、他は [`crate::sql::ddl::map_create_view_error`]。
+fn map_view_body_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_create_view_error(other),
+    }
+}
+
 /// `DROP TABLE` の対象のうち SCHEMA 配下のキーの、異なる `schema_id` と代表キー（記述順。Issue #3746）。
 fn drop_target_schema_keys(table_names: &[String]) -> Vec<(u64, &str)> {
     use crate::catalog::namespace::RelationKey;
@@ -1422,6 +1453,135 @@ impl EngineCore {
         {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "DROP TABLE ... CASCADE that drops a materialized view is not supported for tables inside a schema in a transaction block yet",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Tx 内の SCHEMA 配下の `CREATE VIEW` の事前判定（Issue #4020。SQL-80・TABLE-27 のポインタ。`CreateView` の腕から、
+    /// writer 取得後・DDL の印を立てる前に呼ばれる）。作成先は生存・USAGE・CREATE を、本文が読む別の SCHEMA は
+    /// 生存・USAGE を、[`Self::recheck_schema_target_in_write_txn`] で write txn 上で判定し直す（所有者ゲートは持たない）。
+    /// 本文の SCHEMA の不在は USAGE を判定せず本体の参照先検証へ渡し、不在の SCHEMA の関係が write txn に残っていれば
+    /// 内部エラーにする。本文を解析できないときは拒否側に倒す。何も書かないため `ROLLBACK TO` で戻れる。
+    pub(super) fn recheck_create_view_schemas_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        stmt: &crate::sql::allowlist::ValidatedCreateView,
+    ) -> Result<(), SqlSurfaceError> {
+        use crate::catalog::namespace::RelationKey;
+        let target = stmt.name();
+        let target_id = match RelationKey::parse(target) {
+            Ok(RelationKey::InSchema { schema_id, .. }) => Some(schema_id),
+            _ => None,
+        };
+        if is_schema_key(target) {
+            self.recheck_schema_target_in_write_txn(
+                ctx,
+                session,
+                write_txn,
+                target,
+                SchemaTargetRecheck {
+                    require_create: true,
+                    missing: crate::sql::ddl::map_create_view_error,
+                },
+            )?;
+        }
+        let mut relations = crate::catalog::view_body_relations(stmt.body_sql()).map_err(|_| {
+            SqlSurfaceError::Internal {
+                detail: "invalid view definition".to_string(),
+            }
+        })?;
+        relations.push(stmt.base_relation().to_string());
+        let owned: Vec<String> = relations.into_iter().filter(|n| is_schema_key(n)).collect();
+        if owned
+            .iter()
+            .any(|n| !matches!(RelationKey::parse(n), Ok(RelationKey::InSchema { .. })))
+        {
+            return Err(internal());
+        }
+        for (schema_id, key) in drop_target_schema_keys(&owned) {
+            if Some(schema_id) == target_id {
+                continue;
+            }
+            match self.recheck_schema_target_in_write_txn(
+                ctx,
+                session,
+                write_txn,
+                key,
+                SchemaTargetRecheck {
+                    require_create: false,
+                    missing: map_view_body_schema_recheck_error,
+                },
+            ) {
+                Ok(()) => {}
+                Err(SqlSurfaceError::UndefinedObject { .. }) => {
+                    for n in &owned {
+                        let same = matches!(
+                            RelationKey::parse(n),
+                            Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
+                        );
+                        if same
+                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                                .map_err(|_| internal())?
+                        {
+                            return Err(internal());
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Tx 内の SCHEMA 配下の `DROP VIEW` の事前判定（Issue #4020。`DropView` の腕から、writer 取得後・DDL の印を
+    /// 立てる前に呼ばれる）。SCHEMA の生存・USAGE を [`Self::recheck_schema_target_in_write_txn`] で判定し直し
+    /// （所有者ゲートは持たない）、`CASCADE` が matview を道連れにする形は固定文言の `0A000`（受け皿 #3703）にする。
+    /// SCHEMA の不在は USAGE を判定せず本体へ渡し（`42P01`／`IF EXISTS` の skip）、ビューが write txn に残っていれば
+    /// 内部エラーにする。何も書かないため `ROLLBACK TO` で戻れる。
+    pub(super) fn recheck_drop_view_schema_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        stmt: &crate::sql::allowlist::ValidatedDropView,
+    ) -> Result<(), SqlSurfaceError> {
+        use crate::catalog::namespace::RelationKey;
+        let key = stmt.name();
+        if !matches!(RelationKey::parse(key), Ok(RelationKey::InSchema { .. })) {
+            return Err(internal());
+        }
+        match self.recheck_schema_target_in_write_txn(
+            ctx,
+            session,
+            write_txn,
+            key,
+            SchemaTargetRecheck {
+                require_create: false,
+                missing: map_drop_view_schema_recheck_error,
+            },
+        ) {
+            Ok(()) => {}
+            Err(SqlSurfaceError::UndefinedObject { .. }) => {
+                if crate::catalog::relation_name_exists_in_txn(write_txn, key)
+                    .map_err(|_| internal())?
+                {
+                    return Err(internal());
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+        if stmt.behavior() == crate::catalog::DropBehavior::Cascade
+            && self
+                .storage
+                .drop_view_cascade_reaches_matview_in_txn(write_txn, key, stmt.if_exists())
+                .map_err(crate::sql::ddl::map_drop_view_error)?
+        {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "DROP VIEW ... CASCADE that drops a materialized view is not supported for views inside a schema in a transaction block yet",
             ));
         }
         Ok(())

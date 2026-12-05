@@ -19658,6 +19658,48 @@ impl Storage {
             .iter()
             .any(|o| matches!(o, dependency::DependentObject::MaterializedView { .. })))
     }
+
+    /// `DROP VIEW ... CASCADE` の依存の閉包に matview が入るかを共有 write txn 上で読み取る（Issue #4020）。
+    /// Tx 内の SCHEMA 配下の `DROP VIEW` が、matview を道連れにする形を何も書く前に拒否するための読み取り専用の窓口
+    /// （`txn_ddl.rs` の `recheck_drop_view_schema_in_write_txn` が呼ぶ。matview の道連れは #3703 が未決のため先取りしない）。
+    /// 対象の解決は本体（`drop_view_with_behavior_in_txn`）と同じ順序・同じ誤りで行い、種別違いは `WrongObjectKind`
+    /// （`42809`）、`IF EXISTS` なしの不在は `ViewNotFound`（`42P01`）、標準形の関数の依存は `2BP01` を先に返す
+    /// （事前拒否の `0A000` が autocommit と同じ SQLSTATE を隠さないため）。`IF EXISTS` の不在は偽。依存を正確に検証
+    /// できない（`conservative`）ときは本体が `2BP01` にするため偽を返す。何も書かない。
+    pub(crate) fn drop_view_cascade_reaches_matview_in_txn(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<bool> {
+        validate_relation_key(name)?;
+        if table_exists_in_txn(write_txn, name)?
+            || index_name_exists_in_txn(write_txn, name)?
+            || materialized_view_exists_in_txn(write_txn, name)?
+            || sequence::sequence_exists_in_txn(write_txn, name)?
+        {
+            return Err(CatalogError::WrongObjectKind(name.to_string()));
+        }
+        if !view_exists_in_txn(write_txn, name)? {
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(CatalogError::ViewNotFound(name.to_string()));
+        }
+        reject_relation_with_function_dependents_in_txn(write_txn, name)?;
+        let closure = dependency::enumerate_drop_dependents_with(
+            write_txn,
+            &[dependency::DropTarget::View(name.to_string())],
+            true,
+        )?;
+        if closure.conservative {
+            return Ok(false);
+        }
+        Ok(closure
+            .objects
+            .iter()
+            .any(|o| matches!(o, dependency::DependentObject::MaterializedView { .. })))
+    }
 }
 
 /// 読み取り源にあるビュー・matview・SEQUENCE のキー（裸の名前または内部キー `#<schema_id>.<name>`）を

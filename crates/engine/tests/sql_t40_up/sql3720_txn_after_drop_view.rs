@@ -829,60 +829,81 @@ fn bound_role_extended_queries_never_return_rows_of_a_dropped_view() {
     assert_eq!(seen[0], seen[2]);
 }
 
-/// 権限・行ポリシー・INSTEAD OF トリガを持てるのは SCHEMA 配下のビューだけで、その `DROP VIEW` は Tx 内では
-/// 固定文言の `0A000`（確定済みの ACL・ポリシー・トリガは触らない）。ROLLBACK 後は元のビュー・権限・トリガのまま。
+/// 権限・行ポリシー・INSTEAD OF トリガを持てるのは SCHEMA 配下のビューだけで、その `DROP VIEW` は Tx 内でも受理する
+/// （Issue #4020）。SCHEMA 配下の DROP は厳格側の印（`schema_relations_dropped`）を立てるため、後続の `SELECT` は
+/// 固定文言の `0A000` で閉じる（受け皿は #3693）。ROLLBACK 後は元のビュー・権限・トリガのまま、COMMIT 後は
+/// 自動コミットで DROP した世界と一致する（ロール別の応答）。
 #[test]
-// tracked: #3533
-fn schema_scoped_views_with_acl_policy_or_trigger_cannot_be_dropped_in_a_transaction() {
+// tracked: #3693
+fn schema_scoped_views_with_acl_policy_or_trigger_can_be_dropped_in_a_transaction() {
     for variant in ["granted", "rls", "trigger"] {
-        let (core, _g) = new_core(&format!("sql3720-schema-{variant}"));
-        for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
-            auto_as(&core, OPERATOR, sql);
+        let mut worlds = Vec::new();
+        for kind in ["base", "rollback", "commit"] {
+            let (core, g) = new_core(&format!("sql3720-schema-{variant}-{kind}"));
+            for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
+                auto_as(&core, OPERATOR, sql);
+            }
+            let mut setup_sql = vec![
+                "CREATE SCHEMA s",
+                "GRANT USAGE ON SCHEMA s TO r",
+                "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO s.t (id, body) VALUES (10, 'x') USING OPERATION_ID 'op-st-10'",
+                "INSERT INTO s.t (id, body) VALUES (11, 'x') USING OPERATION_ID 'op-st-11'",
+                "CREATE VIEW s.v AS SELECT id, body FROM s.t",
+                "GRANT SELECT ON s.v TO r",
+            ];
+            match variant {
+                "rls" => setup_sql.extend([
+                    "ALTER TABLE s.t ENABLE ROW LEVEL SECURITY",
+                    "CREATE POLICY t_sel ON s.t FOR SELECT USING (id > 10)",
+                ]),
+                "trigger" => setup_sql.extend([
+                    "CREATE FUNCTION f_io() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+                    "CREATE TRIGGER g_i INSTEAD OF INSERT ON s.v FOR EACH ROW EXECUTE FUNCTION f_io()",
+                ]),
+                _ => {}
+            }
+            for sql in setup_sql {
+                auto_as(&core, OWN, sql);
+            }
+            let before = auto_resp(&core, RR, "SELECT id FROM s.v");
+            assert!(matches!(before, Resp::Rows(_)), "{variant}: {before:?}");
+            match kind {
+                "base" => {
+                    auto_as(&core, OWN, "DROP VIEW s.v");
+                }
+                "rollback" => {
+                    let r = txn_script(
+                        &core,
+                        OWN,
+                        &["BEGIN", "DROP VIEW s.v", "SELECT id FROM s.v", "ROLLBACK"],
+                    );
+                    assert!(matches!(r[1], Resp::Done(_)), "{variant}: {:?}", r[1]);
+                    assert!(
+                        matches!(r[2], Resp::Err("0A000", _)),
+                        "{variant}: {:?}",
+                        r[2]
+                    );
+                    assert_eq!(
+                        auto_resp(&core, RR, "SELECT id FROM s.v"),
+                        before,
+                        "{variant}"
+                    );
+                }
+                _ => {
+                    let r = txn_script(&core, OWN, &["BEGIN", "DROP VIEW s.v", "COMMIT"]);
+                    assert_eq!(r[2], Resp::Done("Commit".into()), "{variant}");
+                }
+            }
+            let after = (
+                auto_resp(&core, RR, "SELECT id FROM s.v"),
+                auto_resp(&core, OWN, "SELECT id FROM s.v"),
+            );
+            worlds.push((kind, after));
+            drop(g);
         }
-        let mut setup_sql = vec![
-            "CREATE SCHEMA s",
-            "GRANT USAGE ON SCHEMA s TO r",
-            "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
-            "INSERT INTO s.t (id, body) VALUES (10, 'x') USING OPERATION_ID 'op-st-10'",
-            "INSERT INTO s.t (id, body) VALUES (11, 'x') USING OPERATION_ID 'op-st-11'",
-            "CREATE VIEW s.v AS SELECT id, body FROM s.t",
-            "GRANT SELECT ON s.v TO r",
-        ];
-        match variant {
-            "rls" => setup_sql.extend([
-                "ALTER TABLE s.t ENABLE ROW LEVEL SECURITY",
-                "CREATE POLICY t_sel ON s.t FOR SELECT USING (id > 10)",
-            ]),
-            "trigger" => setup_sql.extend([
-                "CREATE FUNCTION f_io() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
-                "CREATE TRIGGER g_i INSTEAD OF INSERT ON s.v FOR EACH ROW EXECUTE FUNCTION f_io()",
-            ]),
-            _ => {}
-        }
-        for sql in setup_sql {
-            auto_as(&core, OWN, sql);
-        }
-        let before = auto_resp(&core, RR, "SELECT id FROM s.v");
-        assert!(matches!(before, Resp::Rows(_)), "{variant}: {before:?}");
-        let r = txn_script(
-            &core,
-            OWN,
-            &["BEGIN", "DROP VIEW s.v", "SELECT id FROM s.v"],
-        );
-        assert_eq!(
-            r[1],
-            Resp::Err(
-                "0A000",
-                "not supported inside an explicit transaction: DDL on relations inside a schema is not supported inside a transaction block yet".into()
-            ),
-            "{variant}"
-        );
-        assert!(matches!(r[2], Resp::Err("25P02", _)), "{variant}");
-        assert_eq!(
-            auto_resp(&core, RR, "SELECT id FROM s.v"),
-            before,
-            "{variant}"
-        );
+        assert_eq!(worlds[0].1, worlds[2].1, "{variant}: commit == autocommit");
+        assert!(matches!(worlds[0].1 .0, Resp::Err("42P01", _)), "{variant}");
     }
 }
 
