@@ -3072,3 +3072,8 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
   - 掃除は bob・carol の古い実体と印を回収し、途中で止めて開き直しても収束する。作り直した alice の応答は滞留の量に依存しない
   - `DROP TABLE ... CASCADE`・`DROP SCHEMA ... CASCADE`（autocommit）でも同じ
 - 対象外: `WITH NO DATA` の固定は #3953、印の比較つき削除と注入集合の再確認の網羅は #3954、越境と非観測の監査は #3955。
+
+**Issue #4052（DDL 済みの Tx の `EXPLAIN`・`COPY` の残る拒否の記録と `tracked: #3694` の解消）**
+
+- 注記・コメントのみの変更。依存・`unsafe`・公開 API・CI 構成・src の挙動の変更なし。`sql3718`・`sql3735` から `#3694` を除き、`sql4050_acceptance.rs` の `#4052` を `intentional:` へ付け替えた。DDL によらない 3 形の拒否は `explicit-transaction.md`「#4052 の実装記録」に記録。
+- 対象外: 3 テナントの追加行列（`dropped` の素の `EXPLAIN`・簡易 `COPY`・`EXPLAIN INSERT ... SELECT`）、突合の UNTRACKED・CLOSED-ONLY の起票（承認待ち）、3 形の autocommit 込みの受理判断。
