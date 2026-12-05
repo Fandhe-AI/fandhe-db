@@ -531,6 +531,49 @@ where
     Ok(out)
 }
 
+/// 起動時の文脈の掃除（Issue #3950）用: [`collect_meta_keys_limited`] の「期待する文脈を飛ばす」版。鍵の 2 つ目の成分の
+/// 文脈部（`generation` が `Some` なら先頭 8 バイトの世代を除いた残り）が `expected`（認証構成に残る文脈キーのバイト列）に
+/// 無く、かつ文脈キーとして decode できるものだけを最大 `limit` 件集める（`limit` 件目で打ち切る）。decode できない鍵は
+/// 返さない（触らない。fail-closed）。範囲の外へは出ない（`generation` が `Some` ならその世代の接頭辞に閉じる）。
+pub(super) fn collect_stale_keys_limited<T>(
+    table: &T,
+    name: &str,
+    generation: Option<u64>,
+    expected: &std::collections::HashSet<Vec<u8>>,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>>
+where
+    T: ReadableTable<(&'static str, &'static [u8]), &'static [u8]>,
+{
+    let prefix = generation.map(u64::to_be_bytes);
+    let lower: &[u8] = match &prefix {
+        Some(p) => p.as_slice(),
+        None => &[],
+    };
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if limit == 0 {
+        return Ok(out);
+    }
+    for entry in table.range::<(&str, &[u8])>((name, lower)..)? {
+        let (key, _) = entry?;
+        let (n, raw) = key.value();
+        if n != name || !raw.starts_with(lower) {
+            break;
+        }
+        let Some(ctx) = raw.get(lower.len()..) else {
+            continue;
+        };
+        if expected.contains(ctx) || ContextKey::from_stored_bytes(ctx).is_none() {
+            continue;
+        }
+        out.push(raw.to_vec());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// 世代つきメタの 2 つ目の成分から文脈キーのバイト列を取り出す。
 pub(super) fn context_of_generation_key(raw: &[u8]) -> Option<&[u8]> {
     raw.get(GENERATION_PREFIX_LEN..)
