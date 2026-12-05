@@ -143,10 +143,10 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 削除と、孤児の世代の掃除要求の登録の両方が通る）。書き込むのは matview の実体・印・一意性の有効性・掃除要求の表だけで、
     // `CATALOG_TABLE`・`user_rows` には触れず、表世代も進めない（外れた文脈には到達する読み手がいない）。掃除ジョブと同じ
     // `commit_cleanup` で、キャッシュの世代（`cache_generation`）も進めないため対象外。
-    ("core/matview_startup_sweep.rs", 194),
+    ("core/matview_startup_sweep.rs", 197),
     // Issue #3950: `core/matview_startup_sweep_tests.rs` のテスト fixture（`remove_def_raw`）の commit 入口。定義表だけを
     // 直接書き換える（要求を残さない旧い削除の再現）ため、バンプ対象の表が構造的に存在しない。
-    ("core/matview_startup_sweep_tests.rs", 441),
+    ("core/matview_startup_sweep_tests.rs", 445),
     // Issue #3949: `core/matview_cleanup.rs` の掃除ジョブの commit（進捗の更新と最終 txn）。書き込むのは matview の旧世代の
     // 実体メタ・行表・印・掃除要求・帰属の記録だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。消すのは
     // 読み手が到達しない旧世代だけで、表世代の bump も足跡も付けず（変更ログ有効時の LSN 採番の世代もキャッシュ世代に数えない）（他テナントの `40001` の契機を作らない。

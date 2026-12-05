@@ -9,7 +9,8 @@
 //! - 再開走査より先に動く（順序を入れ替えても外れた文脈へは書かない）。注入なし・空の注入・読み取りレプリカでは動かない
 //! - 定義にも要求にも属さない世代（定義なし・古い世代・定義なしの旧レイアウト）は掃除要求として登録され、掃除ジョブが消す
 //! - 他テナントの明示 Tx を `40001` にせず、キャッシュの世代（`cache_generation`）も進めず、ログは固定文言だけ
-//! - 孤児の登録は read txn で候補を選び、writer を握る間の物理表の一覧の走査回数が計画の件数に比例する範囲に収まる
+//! - 孤児の登録は read txn で候補を選び、writer を握る間の物理表の一覧の走査回数が計画の件数に比例する範囲に収まり、
+//!   行表の一覧は 1 回の実行で 1 度だけ引く（上限超過時はページごとの引き直しへ退避して同じ候補を拾う）
 
 use super::matview_executor::{
     MaterializationCycle, MaterializationJobLimits, LOG_SWEEP_FAILED, LOG_SWEEP_GAVE_UP,
@@ -22,6 +23,9 @@ use super::matview_startup_sweep::SweepPhase;
 use super::matview_startup_sweep::SweepStep;
 use super::EngineCore;
 use crate::catalog::materialized::cleanup_requests::list_cleanup_requests_page_in;
+use crate::catalog::materialized::orphan_generations::{
+    plan_orphan_page, rows_listings_for_test, OrphanCursor,
+};
 use crate::catalog::materialized::test_support::{
     lineage_of, put_entity_raw, revert_to_pre_keyed_layout,
 };
@@ -607,7 +611,32 @@ fn orphan_pages_progress_and_writer_listing_work_is_bounded_by_the_page() {
         }
         (request_count(core), steps)
     };
+    // 行表の数が上限（snapshot_cap）を超えると、ページごとの引き直しへ退避しても同じ候補を拾う（メモリの上限を守る側）。
+    let rows_candidates = |cap: usize| -> (usize, usize) {
+        let read = core.storage.db().begin_read().expect("read");
+        let listings_before = rows_listings_for_test();
+        let mut cursor = OrphanCursor::default();
+        let mut total = 0;
+        loop {
+            let plan = plan_orphan_page(&read, &cursor, PAGE, cap).expect("plan");
+            total += plan.len();
+            match plan.next {
+                Some(next @ OrphanCursor::RowsTables(_)) => cursor = next,
+                _ => break,
+            }
+        }
+        (total, rows_listings_for_test() - listings_before)
+    };
+    let (paged_total, paged_listings) = rows_candidates(10);
+    let (snap_total, snap_listings) = rows_candidates(usize::MAX);
+    assert_eq!(paged_total as u64, 2 * N);
+    assert_eq!(snap_total, paged_total);
+    assert_eq!(snap_listings, 1);
+    assert!(paged_listings > 1, "{paged_listings}");
+    let listings_before = rows_listings_for_test();
     let (enrolled, steps) = run_pass(&core);
+    // 1 回の実行（全ページ）で、行表の一覧を引くのは 1 度だけ（総列挙量は O(N)）。
+    assert_eq!(rows_listings_for_test() - listings_before, 1);
     // 名前ごとに 2 件（CREATE が作った世代の実体と、書き足した世代の実体）。
     assert_eq!(enrolled as u64, 2 * N);
     // 1 件あたりの write txn の物理表の一覧は定数回（4 回以下）で、ページの全件走査は足されない。1 ページの上限は PAGE 件。

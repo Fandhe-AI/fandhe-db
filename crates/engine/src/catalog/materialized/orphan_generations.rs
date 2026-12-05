@@ -35,17 +35,64 @@ use crate::storage::read_source::ReadSource;
 /// 走査の再開位置（メモリだけに持つ。名前を含むのでログへ出さない）。
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum OrphanCursor {
-    /// 世代つき行表・旧行表の表名（直前に調べた表名より後ろから読む）。
-    RowsTables(Option<String>),
+    /// 世代つき行表・旧行表の走査。
+    RowsTables(RowsScan),
     /// 世代つきメタ表の次に読む位置（この鍵以上）。
     GenMeta(Option<(String, Vec<u8>)>),
     /// 旧メタ表の次に読む名前（この名前以上）。
     LegacyMeta(Option<String>),
 }
 
+/// 行表名の走査の持ち方。1 回の掃除の実行で物理表の一覧を 1 度だけ引き、ページ間で使い回す（総列挙量を O(N) にする）。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum RowsScan {
+    /// まだ一覧を引いていない（最初のページが引く）。
+    Unloaded,
+    /// 一覧を引いた時点の行表名（昇順。名前だけで、メモリは `snapshot_cap` 件が上限）。`pos` は次に調べる位置。
+    /// 引いた後に作られた表は、この実行では調べない（起動後に生じる孤児は、その契機が要求を書く）。
+    Snapshot {
+        names: std::sync::Arc<Vec<String>>,
+        pos: usize,
+    },
+    /// 行表の数が `snapshot_cap` を超えたときの退避。メモリを `limit` に比例させるため、ページごとに一覧を引き直し、
+    /// 直前に調べた表名より後ろの先頭 `limit + 1` 件だけを持つ（総列挙量は O(N²/limit) に戻るが、上限を超える規模の
+    /// ときだけ。メモリの上限を守ることを優先する）。
+    Paged(Option<String>),
+}
+
+// 行表の一覧を引いた回数（`#[cfg(test)]` 限定。総列挙量が O(N) に収まることを回数で固定するための計数器）。
+#[cfg(test)]
+thread_local! {
+    static ROWS_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 行表の一覧を引いた回数（テスト専用）。
+#[cfg(test)]
+pub(crate) fn rows_listings_for_test() -> usize {
+    ROWS_LISTINGS.with(|c| c.get())
+}
+
+/// read txn で物理表の一覧を引いて、行表名の昇順の一覧（上限 `cap` 件）を作る。超えたら `None`。
+fn load_rows_snapshot(read: &redb::ReadTransaction, cap: usize) -> Result<Option<Vec<String>>> {
+    #[cfg(test)]
+    ROWS_LISTINGS.with(|c| c.set(c.get() + 1));
+    let mut names: Vec<String> = Vec::new();
+    for handle in read.list_tables()? {
+        let table_name = handle.name();
+        if table_name.starts_with(ROWS_TABLE_PREFIX) {
+            if names.len() >= cap {
+                return Ok(None);
+            }
+            names.push(table_name.to_string());
+        }
+    }
+    names.sort_unstable();
+    Ok(Some(names))
+}
+
 impl Default for OrphanCursor {
     fn default() -> Self {
-        Self::RowsTables(None)
+        Self::RowsTables(RowsScan::Unloaded)
     }
 }
 
@@ -161,37 +208,73 @@ impl OrphanPlan {
     pub(crate) fn is_empty(&self) -> bool {
         self.candidates.is_empty()
     }
+
+    /// 計画の件数（テスト専用）。
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.candidates.len()
+    }
 }
 
 /// 1 ページぶんの候補を **read txn だけで** 選ぶ（最大 `limit` 件の候補を調べ、登録を要するものだけを計画へ入れる）。
 /// 物理表の一覧・メタの走査・定義と要求の読み取りは全部ここで済ませ、writer を握る側
 /// （[`apply_orphan_plan_in_txn`]）の作業量を計画の件数（`limit` 以下）に比例させる。`cursor` の位置から読む。
+/// 行表の一覧は 1 回の掃除の実行で 1 度だけ引き、`snapshot_cap` 件までは名前だけをカーソルに持ってページ間で使い回す
+/// （[`RowsScan`]。超える規模ではページごとの引き直しへ退避する）。
 pub(crate) fn plan_orphan_page(
     read: &redb::ReadTransaction,
     cursor: &OrphanCursor,
     limit: usize,
+    snapshot_cap: usize,
 ) -> Result<OrphanPlan> {
     let limit = limit.max(1);
     let mut candidates: Vec<Candidate> = Vec::new();
     match cursor {
-        OrphanCursor::RowsTables(after) => {
-            // 行表名の昇順の先頭 `limit + 1` 件（`list_tables` の順序には依存しない）。メモリは `limit` に比例する。
-            let mut names: BTreeSet<String> = BTreeSet::new();
-            for handle in read.list_tables()? {
-                let table_name = handle.name();
-                if !table_name.starts_with(ROWS_TABLE_PREFIX)
-                    || after.as_deref().is_some_and(|a| table_name <= a)
-                {
-                    continue;
+        OrphanCursor::RowsTables(scan) => {
+            let scan = match scan {
+                RowsScan::Unloaded => match load_rows_snapshot(read, snapshot_cap)? {
+                    Some(names) => RowsScan::Snapshot {
+                        names: std::sync::Arc::new(names),
+                        pos: 0,
+                    },
+                    None => RowsScan::Paged(None),
+                },
+                other => other.clone(),
+            };
+            // このページの行表名と、続きの走査（`None` なら行表は終わり）。
+            let (page_names, next_scan): (Vec<String>, Option<RowsScan>) = match scan {
+                RowsScan::Snapshot { names, pos } => {
+                    let end = pos.saturating_add(limit).min(names.len());
+                    let page = names.get(pos..end).unwrap_or_default().to_vec();
+                    let next =
+                        (end < names.len()).then_some(RowsScan::Snapshot { names, pos: end });
+                    (page, next)
                 }
-                names.insert(table_name.to_string());
-                if names.len() > limit.saturating_add(1) {
-                    names.pop_last();
+                RowsScan::Paged(after) => {
+                    #[cfg(test)]
+                    ROWS_LISTINGS.with(|c| c.set(c.get() + 1));
+                    // 行表名の昇順の先頭 `limit + 1` 件（`list_tables` の順序には依存しない）。メモリは `limit` に比例する。
+                    let mut names: BTreeSet<String> = BTreeSet::new();
+                    for handle in read.list_tables()? {
+                        let table_name = handle.name();
+                        if !table_name.starts_with(ROWS_TABLE_PREFIX)
+                            || after.as_deref().is_some_and(|a| table_name <= a)
+                        {
+                            continue;
+                        }
+                        names.insert(table_name.to_string());
+                        if names.len() > limit.saturating_add(1) {
+                            names.pop_last();
+                        }
+                    }
+                    let more = names.len() > limit;
+                    let page: Vec<String> = names.into_iter().take(limit).collect();
+                    let next = more.then(|| RowsScan::Paged(page.last().cloned()));
+                    (page, next)
                 }
-            }
-            let more = names.len() > limit;
-            let mut last: Option<String> = None;
-            for table_name in names.into_iter().take(limit) {
+                RowsScan::Unloaded => (Vec::new(), None),
+            };
+            for table_name in page_names {
                 if let Some(suffix) = table_name.strip_prefix(ROWS_TABLE_PREFIX) {
                     let (name, layout) = split_rows_table_suffix(suffix);
                     let target = match layout {
@@ -211,12 +294,10 @@ pub(crate) fn plan_orphan_page(
                         candidates.push(Candidate { target });
                     }
                 }
-                last = Some(table_name);
             }
-            let next = if more {
-                OrphanCursor::RowsTables(last)
-            } else {
-                OrphanCursor::GenMeta(None)
+            let next = match next_scan {
+                Some(scan) => OrphanCursor::RowsTables(scan),
+                None => OrphanCursor::GenMeta(None),
             };
             Ok(OrphanPlan {
                 candidates,
