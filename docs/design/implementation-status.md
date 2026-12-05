@@ -3087,3 +3087,15 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 注記・コメントのみの変更。依存・`unsafe`・公開 API・CI 構成・src の挙動の変更なし。`sql3718`・`sql3735` から `#3694` を除き、`sql4050_acceptance.rs` の `#4052` を `intentional:` へ付け替えた。DDL によらない 3 形の拒否は `explicit-transaction.md`「#4052 の実装記録」に記録。
 - 対象外: 3 テナントの追加行列（`dropped` の素の `EXPLAIN`・簡易 `COPY`・`EXPLAIN INSERT ... SELECT`）、突合の UNTRACKED・CLOSED-ONLY の起票（承認待ち）、3 形の autocommit 込みの受理判断。
+
+## Issue #3953: `WITH NO DATA` の後の待ちの失効と旧実体の非復活を固定する（TABLE-42。親 #3632）
+
+- 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。設計記録 `matview-materialization-boundary.md` の 3.8 の性質を通しのテストで固定した。
+- 新設テスト（2 ファイル）。クレート内の `core/matview_no_data_expiry_tests.rs` は、再試行待ちのジョブ・世代違いのジョブの単独実行・掃除の 1 件ずつの段階実行・読み取りスナップショットの直接読みが `#[cfg(test)]` の入口に限られるため。結合テストの `tests/table_rls/table42_matview_no_data_expiry.rs` は公開 API だけで作れる行列。停止は「サイクルを呼ばないこと」で表し、時計に依存しない。
+- 固定した性質:
+  - `CREATE`・`REFRESH` の `WITH NO DATA` はジョブも印も積まない。commit の前のスナップショットでは全文脈が旧実体を読め、後では全文脈が同一文言の `55000`（実体・印・行表は文の前後でバイト一致）
+  - `WITH NO DATA` が先なら再試行待ち・起動済みのジョブは書かずに捨てられ、ジョブが先なら旧世代へ書かれた実体は読まれず後続の `WITH DATA` でも復活しない。同じ版番号でも世代違いのジョブは新しい世代へ書かない
+  - 掃除が未完了でも各段階でも完了後でも読み取りは同じ。実行者の文は他文脈の実体・印・行表に触れず、応答と確認点の数は他テナントの状態に依存しない
+  - `CONCURRENTLY` と `WITH NO DATA` の併用は構文段の `42601` のまま。`WITH NO DATA` の後の `CONCURRENTLY` は全テナントで同じ `0A000`
+- 既存の `core/matview_refresh_no_data_tests.rs` と重なる部分はアサーションを変えず、本 Issue は再試行待ち・ジョブ先行・同版番号・掃除の段階実行を足した。
+- 対象外: 印の比較つき削除と注入集合の再確認の網羅は #3954、越境と非観測の監査は #3955。
