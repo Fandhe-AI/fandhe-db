@@ -68,10 +68,23 @@ commit-msg:
     # Conventional Commits 形式の検証（.claude/rules/conventional-commits.md）。
     # オフラインで完結する軽量な正規表現検査とし、正式な commitlint（config-conventional +
     # commitlint.config.mjs）は CI（lint-docs の commitlint ジョブ）・make lint-commits が担う。
-    # Merge / Revert / fixup コミットは対象外とする
+    # Merge / Revert / fixup コミットは対象外とする。
+    #
+    # メッセージファイルのパス（Git が渡す第 1 引数）は lefthook の {1} で受け取る。lefthook（2.3.1 で確認）は
+    # {1} を引用せずにそのまま埋め込み、{1} を囲む引用符も取り除くため、"{1}" と書いても空白を含むパスは
+    # 分割される。そこで、区切りを引用した here-document の中に {1} を置き、read -r で 1 行として読む
+    # （シェルの展開を受けず、空白・引用符・$ を含むパスもそのまま読める。改行を含むパスだけは読めない）。
+    # Git は必ずメッセージファイルを渡すため、読めないのは異常であり、fail-closed として拒否する
     - name: conventional-commits
       run: |
-        msg="$(head -n1 {1})"
+        IFS= read -r msg_file <<'LEFTHOOK_COMMIT_MSG_FILE'
+        {1}
+        LEFTHOOK_COMMIT_MSG_FILE
+        if [ ! -f "$msg_file" ] || [ ! -r "$msg_file" ]; then
+          echo "NG: コミットメッセージのファイルを読めません: $msg_file" >&2
+          exit 1
+        fi
+        msg="$(head -n1 "$msg_file")"
         case "$msg" in
           Merge*|Revert*|fixup!*|squash!*) exit 0 ;;
         esac
@@ -85,32 +98,50 @@ commit-msg:
     # 同じ基準: 1 行 100 文字以内・URL を含む行は免除）。CI と重複する例外の理由と計測値は
     # .claude/rules/git-hooks.md「明示的な例外」。commitlint 側の digest による免除（過去の 2 件）は
     # 手元では再現しない。対象は件名（空行を除いた最初の行）より後の行で、URL を含む行・scissors 行
-    # 以降は除く。Merge / Revert / fixup / squash は conventional-commits と同じく対象外。
+    # 以降（下記の条件のとき）は除く。Merge / Revert / fixup / squash は conventional-commits と同じく対象外。
+    # メッセージファイルのパスの受け取り方と、読めない場合に拒否する理由は conventional-commits と同じ。
     #
-    # Git が保存する本文に近づけて数える。
+    # Git が保存する本文に合わせて数える。自動実装のエージェントは -m・-F で書くため、
+    # 編集しないときの Git の既定の cleanup（whitespace）を基準にする。
     # - コメント文字は Git の設定（core.commentChar / core.commentString。後に書いた方が有効・
-    #   未設定は #）から読み、コメント行と scissors 行（`git commit -v`）もその文字で判定する。
+    #   未設定は #・複数文字も可）から読み、コメント行と scissors 行（`git commit -v`）もその文字で判定する。
     #   auto（大文字小文字は問わない）は Git がメッセージを見て文字を選ぶため手元で再現できず、判定せずに通す
     # - 末尾の空白・CR は Git の cleanup が保存前に除くため、`git stripspace`（-s なし。Git 本体の整形）
-    #   に通してから数える。stripspace は空行も詰めるため、NG の表示は行番号でなく行の先頭で示す
-    # - commit.cleanup が verbatim・whitespace・scissors の場合は Git がコメント行を残すため、
-    #   コメント行も数える。verbatim は末尾の空白も残すため stripspace に通さない
-    # - それ以外（未設定・default・strip）はコメント文字で始まる行を数えない。`git commit -m` の既定の
-    #   cleanup（whitespace）ではその行も本文に残るが、フックからはコマンドラインの --cleanup と
-    #   メッセージを編集したかを知れないため、数えない側（通す側）に倒す。判定のずれは通す側だけに出て、
-    #   CI の commitlint が最終的な検査として残る。唯一の例外は、上の 3 値を設定したうえで
-    #   コマンドラインの --cleanup（strip 等）で上書きした場合で、Git が除く行を数えて拒否しうる
+    #   に通してから数える。stripspace は空行も詰めるため、NG の表示は行番号でなく行の先頭で示す。
+    #   commit.cleanup=verbatim は末尾の空白も残すため stripspace に通さない
+    # - コメント文字で始まる行は、commit.cleanup=strip と明示されているときだけ数えない。
+    #   未設定（default）では、-m・-F の既定の cleanup（whitespace）が # 行を本文に残すため数える。
+    #   副作用: エディタで書くと Git はテンプレートのコメント行を消すが、本検査はそれも数える。
+    #   変更ファイルの一覧の行（「#<TAB>modified:   <パス>」）は、パスが 86 文字を超えると 100 文字を超え、
+    #   本リポでは 654 件（大半は docs/design/bench-data。直近 30 日の変更は 12 件。2026-12-05 計測）が該当する。
+    #   エディタでこれらをコミットして止まった場合は -m・-F で書くか、commit.cleanup=strip を設定する
+    # - scissors 行で打ち切るのは、Git がそこから下を除きうるときに限る。commit.cleanup が未設定・default・
+    #   strip・scissors のときは常に打ち切る（Git が除くのは -v かエディタで書いたときだけで、-m・-F で
+    #   本文に同じ行を書いた場合は Git は残すが、本検査は打ち切る。通す側のずれとして許容する）。
+    #   whitespace・verbatim のときは、Git が -v の差分を付けたとき（scissors 行より後に「diff --git 」で
+    #   始まる行がある）だけ打ち切る。Git は -v なら cleanup によらず差分を除くため、打ち切らないと差分の
+    #   長い行で誤って拒否する
+    # - 判定のずれは基本的に通す側に出て、CI の commitlint が最終的な検査として残る。拒否する側に
+    #   ずれるのは、上のテンプレートの行と、コマンドラインの --cleanup（strip 等）で設定を上書きした場合
     #
     # 文字数（Unicode のコードポイント数。commitlint の `[...line].length` と同じ）で数える。
     # 本文の大半は日本語のため、バイト数で数える mawk・ロケール次第で変わる gawk / wc -m は使わず、
     # bash の ${#var} を UTF-8 ロケールで使う。ロケールは候補を順に設定し、3 バイトの「あ」が
     # 1 文字と数えられることを確かめてから採用する（macOS には C.UTF-8 が無く、bash 3.2 でも動く）。
-    # 文字数を確実に数えられない環境（bash・UTF-8 ロケールが無い）や stripspace が失敗した場合は、
-    # 誤って拒否しないよう判定せずに通す。CI の commitlint が最終的な検査として残るため安全側である。
+    # 文字数を確実に数えられない環境（bash・UTF-8 ロケールが無い）では、誤って拒否しないよう判定せずに通す。
+    # CI の commitlint が最終的な検査として残るため安全側である。一方、メッセージファイルを読めない・
+    # stripspace が失敗したといった異常は拒否する（fail-closed）。
     # git の呼び出しは設定の読み出しと stripspace の 2 回に限る（メッセージの行数に比例させない）。
     # lefthook の run は sh で動くため、bash を明示的に呼ぶ（スクリプト内では単引用符を使わない）
     - name: body-max-line-length
       run: |
+        IFS= read -r msg_file <<'LEFTHOOK_COMMIT_MSG_FILE'
+        {1}
+        LEFTHOOK_COMMIT_MSG_FILE
+        if [ ! -f "$msg_file" ] || [ ! -r "$msg_file" ]; then
+          echo "NG: コミットメッセージのファイルを読めません: $msg_file" >&2
+          exit 1
+        fi
         if ! command -v bash >/dev/null 2>&1; then
           echo "skip: bash が無いためコミット本文の行長を検査しません" >&2
           exit 0
@@ -141,22 +172,29 @@ commit-msg:
               echo "skip: core.commentChar=auto ではコメント文字を決められないため、コミット本文の行長を検査しません" >&2
               exit 0 ;;
           esac
-          keep_comments=
-          case $cleanup in
-            verbatim) keep_comments=1; msg=$(< "$1") ;;
-            whitespace|scissors) keep_comments=1 ;;
-          esac
-          if [ "$cleanup" != verbatim ]; then
-            if ! msg=$(git stripspace < "$1"); then
-              echo "skip: git stripspace が失敗したため、コミット本文の行長を検査しません" >&2
-              exit 0
+          if [ "$cleanup" = verbatim ]; then
+            if ! msg=$(< "$1"); then
+              echo "NG: コミットメッセージのファイルを読めません: $1" >&2
+              exit 1
             fi
+          elif ! msg=$(git stripspace < "$1"); then
+            echo "NG: git stripspace が失敗したため、コミット本文の行長を判定できません" >&2
+            exit 1
           fi
           scissors="$cc ------------------------ >8 ------------------------"
+          nl=$(printf "\nx"); nl=${nl%x}
+          case $cleanup in
+            whitespace|verbatim)
+              cut=
+              case $nl$msg in
+                *"$nl$scissors$nl"*"${nl}diff --git "*) cut=1 ;;
+              esac ;;
+            *) cut=1 ;;
+          esac
           subject=; bad=0
           while IFS= read -r line || [ -n "$line" ]; do
-            [ "$line" = "$scissors" ] && break
-            if [ -z "$keep_comments" ]; then
+            if [ -n "$cut" ] && [ "$line" = "$scissors" ]; then break; fi
+            if [ "$cleanup" = strip ]; then
               case $line in
                 "$cc"*) continue ;;
               esac
@@ -179,6 +217,7 @@ commit-msg:
           done <<< "$msg"
           if [ "$bad" -ne 0 ]; then
             echo "本文の各行を ${limit} 文字以内に折り返してください（URL を含む行は対象外。CI の commitlint と同じ基準）" >&2
+            echo "エディタのテンプレートの行で止まった場合は -m・-F で書くか、commit.cleanup=strip を設定してください" >&2
             exit 1
           fi
-        ' body-max-line-length {1}
+        ' body-max-line-length "$msg_file"

@@ -67,20 +67,31 @@ paths:
   - 文字数は bash の `${#var}` を UTF-8 ロケールで数える（mawk はバイト数、gawk・`wc -m` はロケール次第のため）。
     UTF-8 ロケールで正しく数えられることを確かめられない環境では判定せずに通す
     （fail-closed の例外。誤った拒否を避け、CI の commitlint が最終的な検査として残る）
-  - Git が保存する本文に合わせて数える
+  - メッセージファイルを読めない・`git stripspace` が失敗したといった異常は拒否する（fail-closed）。
+    Git は必ずメッセージファイルを渡すため、読めないのは異常である
+  - Git が保存する本文に合わせて数える。自動実装のエージェントは `-m`・`-F` で書くため、
+    編集しないときの Git の既定の cleanup（`whitespace`）を基準にする
     - コメント行・scissors 行は Git のコメント文字（`core.commentChar` / `core.commentString`。
       未設定は `#`、複数文字も可）で判定する。`auto` は手元で文字を決められないため判定せずに通す
     - 末尾の空白・CR は Git が保存前に除くため、`git stripspace`（`-s` なし）に通してから数える。
-      git 本体の呼び出しで、外部ツールの取得ではない。呼び出しは設定の読み出しと合わせて 2 回で、行数に比例しない
-    - `commit.cleanup` が `verbatim`・`whitespace`・`scissors` のときは Git がコメント行を残すため数える
-      （`verbatim` は末尾の空白も残すため stripspace に通さない）
-  - それ以外の設定ではコメント文字で始まる行を数えない。`git commit -m` の既定の cleanup（`whitespace`）では
-    その行も本文に残るが、フックからはコマンドラインの `--cleanup` とメッセージを編集したかを知れないため、
-    数えない側（通す側）に倒す。判定のずれは通す側にだけ出て、CI の commitlint が最終的な検査として残る
-    - 例外: 上の 3 値を設定したうえでコマンドラインの `--cleanup`（`strip` 等）で上書きした場合は、
-      Git が除く行を数えて拒否しうる
+      git 本体の呼び出しで、外部ツールの取得ではない。呼び出しは設定の読み出しと合わせて 2 回で、行数に比例しない。
+      `commit.cleanup=verbatim` は末尾の空白も残すため stripspace に通さない
+    - コメント文字で始まる行は、`commit.cleanup=strip` と明示されているときだけ数えない（未設定でも数える）
+    - scissors 行で打ち切るのは、`commit.cleanup` が未設定・`default`・`strip`・`scissors` のときと、
+      `whitespace`・`verbatim` で scissors 行より後に `diff --git` で始まる行がある（`-v` の差分が付いた）とき。
+      Git は `-v` なら cleanup によらず差分を除くため、後者を打ち切らないと差分の長い行で誤って拒否する
+  - 判定のずれ（CI の commitlint が最終的な検査として残る）
+    - 通す側: 未設定などで `-m`・`-F` の本文に scissors と同じ行を書いた場合、Git は残すが本検査は打ち切る
+    - 拒否する側（副作用）: エディタで書くと Git はテンプレートのコメント行を消すが、本検査は数える。
+      変更ファイルの一覧の行（`#<TAB>modified:   <パス>`）は、パスが 86 文字を超えると 100 文字を超える。
+      本リポでは 654 件（大半は `docs/design/bench-data`。直近 30 日の変更は 12 件。2026-12-05 計測）が該当する。
+      止まった場合は `-m`・`-F` で書くか、`commit.cleanup=strip` を設定する
+    - 拒否する側: `commit.cleanup` の設定をコマンドラインの `--cleanup`（`strip` 等）で上書きした場合
+  - lefthook（2.3.1 で確認）は `{1}` を引用せずに埋め込み、`{1}` を囲む引用符も取り除く。
+    `"{1}"` では空白を含むパスが分割されるため、区切りを引用した here-document の中に `{1}` を置いて
+    `read -r` で読む（conventional-commits も同じ）
   - commitlint 側の digest による免除（過去の 2 件）は再現しない
-  - 計測値（2026-12-05 再計測）: `lefthook run commit-msg` でジョブ単体 4 ms（commit-msg 全体 7 ms）。
+  - 計測値（2026-12-05 再計測）: `lefthook run commit-msg` でジョブ単体 4 ms（commit-msg 全体 8 ms）。
     日本語 90 字 × 1 万行の本文で約 0.33 秒（git の呼び出しを足す前の版は同じ入力で約 0.22 秒）
 
 ## 書き方の規約
