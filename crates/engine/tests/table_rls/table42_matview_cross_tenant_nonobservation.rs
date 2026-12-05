@@ -295,7 +295,7 @@ fn drop_schema_cascade_does_not_observe_other_tenants_state() {
     let mut base: Option<(String, u32)> = None;
     for other in ALL {
         let (core, _g) = new_core(&format!("t42n-dropschema-{other:?}"), other);
-        prepare(&core, other, None);
+        // 停止の世界の mv0 を流してしまわないよう、schema 配下の実体化を先に流しきってから他テナントの状態を作る。
         run_ok(&core, "alice", "CREATE SCHEMA sc");
         run_ok(
             &core,
@@ -308,6 +308,12 @@ fn drop_schema_cascade_does_not_observe_other_tenants_state() {
             "CREATE MATERIALIZED VIEW sc.kmv AS SELECT z FROM sc.k",
         );
         drain_materialization_jobs(&core);
+        prepare(&core, other, None);
+        if other == Other::JobStalled {
+            // 観測の直前にも、停止中の mv0 は未実体化のまま（停止の状態が解消されていない）。
+            let bob = run(&core, "bob", "SELECT body FROM mv0");
+            assert!(bob.starts_with("err 55000"), "{other:?}: {bob}");
+        }
         let seen = observe(&core, "alice", "DROP SCHEMA sc CASCADE");
         assert!(seen.0.starts_with("ok"), "{other:?}: {seen:?}");
         for t in ["bob", "carol"] {
@@ -421,6 +427,13 @@ fn reader_response_depends_only_on_its_own_context_state() {
                         .expect("limits");
                         core = core.with_materialization_job_limits(limits);
                     }
+                    // 基表を変え、更新が成功して再構築されたなら読み取りに現れる行を作る。
+                    run_ok(
+                        &core,
+                        "bob",
+                        "INSERT INTO docs (id, embedding, body) VALUES (7777, '[1.0,0.0]', 'bob-new') \
+                         USING OPERATION_ID 't42n-refresh-new'",
+                    );
                     run_ok(&core, "alice", REFRESH);
                     if reader == "refresh-failed" {
                         drain_materialization_jobs(&core);
@@ -428,6 +441,26 @@ fn reader_response_depends_only_on_its_own_context_state() {
                 }
             }
             let out = run(&core, "bob", "SELECT body FROM mv");
+            if reader.starts_with("refresh-") {
+                // 更新は反映されていない（成功して再構築されたなら bob-new が見える）。旧実体を保持している。
+                assert!(
+                    out.starts_with("ok") && out.contains("bob-100") && !out.contains("bob-new"),
+                    "{reader}/{carol}: {out}"
+                );
+                // ジョブの状態: 待ちは積まれたまま、失敗は捨てられて空。
+                let cycle = core.run_materialization_cycle(Duration::ZERO);
+                if reader == "refresh-pending" {
+                    assert!(
+                        !matches!(cycle, engine::core::MaterializationCycle::Idle),
+                        "{reader}/{carol}: no queued job"
+                    );
+                } else {
+                    assert!(
+                        matches!(cycle, engine::core::MaterializationCycle::Idle),
+                        "{reader}/{carol}: job still queued: {cycle:?}"
+                    );
+                }
+            }
             if reader == "first-failed" {
                 // 失敗が起きていること: 上限なしの同じ世界では bob の実体が読める（上限が 55000 の原因）。
                 let (ctl, _cg) = build(
