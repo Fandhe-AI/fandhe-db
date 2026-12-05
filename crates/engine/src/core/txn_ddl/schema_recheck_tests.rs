@@ -313,3 +313,45 @@ fn sequence_recheck_error_mapping() {
     );
     assert_eq!(create(timeout()).wire_code(), "57014");
 }
+
+/// 採番列（SERIAL・IDENTITY）を足す `ALTER TABLE` だけが、暗黙 SEQUENCE の作成先として CREATE を要求する（Issue #4027）。
+/// 同じ Tx の REVOKE・GRANT は write txn 上で反映される。
+#[test]
+fn alter_table_requires_create_only_when_adding_sequence_columns() {
+    let (core, _g, mut o, a, id) = fixture("recheck-alter-create");
+    let key = format!("#{id}.t");
+    let parse = |sql: &str| {
+        let tokens = crate::sql::lexer::tokenize(sql).expect("tokenize");
+        crate::sql::allowlist::validate_alter_table_tokens(&tokens).expect("validate")
+    };
+    let run = |txn: &crate::sql::transaction::SessionTransaction<'_>, sql: &str| {
+        let w = txn.write_txn().expect("writer");
+        core.recheck_alter_table_schemas_in_write_txn(&ctx(), &a, w, &key, &parse(sql))
+            .map_err(|e| e.wire_code())
+    };
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    let plain = "ALTER TABLE t ADD COLUMN c TEXT";
+    let serial = [
+        "ALTER TABLE t ADD COLUMN n SERIAL",
+        "ALTER TABLE t ADD COLUMN n INTEGER GENERATED ALWAYS AS IDENTITY",
+        "ALTER TABLE t ADD COLUMN k INTEGER, ADD COLUMN n BIGSERIAL",
+    ];
+    assert_eq!(run(&txn, plain), Ok(()));
+    for sql in serial {
+        assert_eq!(run(&txn, sql), Err("42501"), "{sql}");
+    }
+    exec(&core, &mut o, &mut txn, "GRANT CREATE ON SCHEMA s TO alice");
+    for sql in serial {
+        assert_eq!(run(&txn, sql), Ok(()), "{sql}");
+    }
+    exec(
+        &core,
+        &mut o,
+        &mut txn,
+        "REVOKE CREATE ON SCHEMA s FROM alice",
+    );
+    assert_eq!(run(&txn, serial[0]), Err("42501"));
+    assert_eq!(run(&txn, plain), Ok(()));
+}

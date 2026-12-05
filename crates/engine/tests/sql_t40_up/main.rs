@@ -114,6 +114,7 @@ mod sql4020_schema_view;
 mod sql4021_schema_sequence;
 mod sql4022_schema_alter_sequence;
 mod sql4024_schema_column_alter;
+mod sql4027_schema_add_column_serial;
 
 mod sql3748_boundaries;
 mod sql3748_common;

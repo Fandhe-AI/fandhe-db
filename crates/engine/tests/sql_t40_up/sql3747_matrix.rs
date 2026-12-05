@@ -71,6 +71,10 @@ fn accepted_shapes_match_autocommit() {
         "ALTER TABLE s.t RENAME COLUMN nosuch TO b2",
         "ALTER TABLE s.t ALTER COLUMN body TYPE VARCHAR(10)",
         "ALTER TABLE s.t ALTER COLUMN id TYPE TEXT",
+        "ALTER TABLE s.t ADD COLUMN k SERIAL",
+        "ALTER TABLE s.t ADD COLUMN k BIGSERIAL",
+        "ALTER TABLE s.t ADD COLUMN k INTEGER GENERATED ALWAYS AS IDENTITY",
+        "ALTER TABLE s.t ADD COLUMN m5 INTEGER, ADD COLUMN m6 SERIAL",
     ];
     for sql in shapes {
         let (base, _g1) = new_core("sql3747-base");
@@ -225,16 +229,13 @@ fn failed_constraint_leaves_nothing_after_rollback_to() {
 }
 
 /// 対象外の形は固定文言の `0A000`。対象の有無で文言が変わらず、内部キー（`#`）を含まない。
-// tracked: #3699
+// tracked: #4025, #4026
 #[test]
 fn unsupported_shapes_are_a_fixed_0a000() {
     let shapes = [
         "ALTER TABLE s.t RENAME TO u",
         "ALTER TABLE s.t DROP CONSTRAINT nosuch",
         "ALTER TABLE s.t SET SCHEMA public",
-        "ALTER TABLE s.t ADD COLUMN k SERIAL",
-        "ALTER TABLE s.t ADD COLUMN k BIGSERIAL",
-        "ALTER TABLE s.t ADD COLUMN k INTEGER GENERATED ALWAYS AS IDENTITY",
     ];
     for sql in shapes {
         let (core, _g) = new_core("sql3747-unsupported");

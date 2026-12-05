@@ -256,19 +256,15 @@ fn map_alter_table_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlS
 
 /// SCHEMA 配下の表への `ALTER TABLE` のうち Tx 内で受理する形か（Issue #3747。SQL-80・TABLE-27 のポインタ）。
 ///
-/// 正の許可リストで、列単位のアクション（SERIAL・IDENTITY・ENUM 型の列の追加を除く）・単独の制約の追加・
-/// 単独の `RENAME COLUMN`・非 ENUM の `ALTER COLUMN TYPE`（Issue #4024）だけを受理する。
+/// 正の許可リストで、列単位のアクション（ENUM 型の列の追加を除く。SERIAL・IDENTITY は Issue #4027）・
+/// 単独の制約の追加・単独の `RENAME COLUMN`・非 ENUM の `ALTER COLUMN TYPE`（Issue #4024）だけを受理する。
 /// `RENAME TO`・`DROP CONSTRAINT`・`SET SCHEMA`・`DROP EXPRESSION`・ENUM 型への変更は偽（固定文言の `0A000`。
 /// 受け皿は #3699、ENUM 型の列は #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
 fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;
     fn column_action(a: &A) -> bool {
         match a {
-            A::AddColumn(c) => {
-                c.serial.is_none()
-                    && c.identity.is_none()
-                    && !sql_type_may_name_enum(&c.column_type)
-            }
+            A::AddColumn(c) => !sql_type_may_name_enum(&c.column_type),
             A::DropColumn(_)
             | A::AlterColumnSetNotNull(_)
             | A::AlterColumnDropNotNull(_)
@@ -1717,6 +1713,7 @@ impl EngineCore {
     /// 立てる前に呼ばれる）。対象表と、外部キーの参照先・`nextval` の SEQUENCE の SCHEMA について、
     /// [`Self::recheck_schema_target_in_write_txn`] で生存と USAGE を判定し直す（所有者ゲートは持たない）。
     /// SCHEMA の不在は USAGE を判定せず本体へ渡し、不在の SCHEMA の関係が write txn に残っていれば内部エラーにする。
+    /// 採番列（SERIAL・IDENTITY）を足す文は、暗黙 SEQUENCE の作成先として対象表の SCHEMA の CREATE も要求する（Issue #4027）。
     fn recheck_alter_table_schemas_in_write_txn(
         &self,
         ctx: &PolicyContext,
@@ -1727,6 +1724,7 @@ impl EngineCore {
     ) -> Result<(), SqlSurfaceError> {
         use crate::catalog::namespace::RelationKey;
         let deps = alter_dependency_schema_keys(stmt);
+        let adds_sequence = !added_sequence_columns(stmt).is_empty();
         let mut keys: Vec<&str> = vec![table_key];
         keys.extend(deps.iter().map(String::as_str));
         for key in keys.iter().copied() {
@@ -1739,7 +1737,7 @@ impl EngineCore {
                 write_txn,
                 key,
                 SchemaTargetRecheck {
-                    require_create: false,
+                    require_create: adds_sequence && key == table_key,
                     missing: map_alter_table_schema_recheck_error,
                 },
             ) {
@@ -2015,6 +2013,14 @@ impl EngineCore {
                 } else {
                     false
                 };
+                // Issue #4027: SCHEMA 配下で暗黙 SEQUENCE を作ったら、拡張 Bind が未修飾の `nextval` を確定済みカタログで
+                // `public` の同名へ解決して採番（非トランザクション）を進める穴を塞ぐ印を立てる（#4021 と同じ）。
+                if in_schema && changed && !added_sequence_columns(stmt).is_empty() {
+                    txn.mark_schema_relation_created();
+                    if txn.ddl_schema_added() && self.schema_key_added_in_txn(table_name)? {
+                        txn.mark_schema_added_then_populated();
+                    }
+                }
                 txn.mark_ddl_done(removes_name || auto_reused, evict);
                 Ok(SqlOutcome::AlterTable(outcome))
             }
