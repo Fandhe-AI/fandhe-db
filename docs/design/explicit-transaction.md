@@ -4406,6 +4406,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **観測した差（不具合の疑い。src は修正しない）**: `EXPLAIN (FORMAT JSON)` を付けた複数の `WHEN` 句を持つ `MERGE` は `XX000: internal error: EXPLAIN plan has a conflicting attribute key` になる（autocommit・DDL 済みの Tx のどちらでも。`WHEN` 句が 1 つの形は成功する）。DDL 済みの Tx 固有ではなく、他テナントの情報も含まない。誤りを正しいとして固定せず、越境行列の `MERGE` は `WHEN` 句 1 つの形にした。受け皿の起票は承認が要るため、PR 本文の対象外に記す。
 - **新設テスト**: `sql_t40_up/sql4050_{common,triggers,acceptance,tenants,rejections}.rs`。
 - **対象外**: 拡張クエリ・束縛ロールは #4049、wire の psql 形・暗黙 Tx は #4051、残る拒否の理由の記録と `tracked: #3694` の解消は #4052、ビュー経由 `EXPLAIN` の受理は #3769、部分クエリの `MERGE` の元は #3691、guarded の受理は #3713、PG17 の実機照合は #3533・#3698。
+
 ## #4049 の実装記録（DDL 済みの Tx の `EXPLAIN` の残形の拡張クエリ・束縛ロール・巻き戻し・テナント境界の固定。テストのみ。SQL-80・SQL-76 のポインタ。親 #3694）
 
 - **変えていないもの**: src・依存・`unsafe`・公開 API・CI 構成・wire-server。既存の `sql3775`〜`sql3778`・`sql4043`〜`sql4048` のテストも編集していない。
