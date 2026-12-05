@@ -3028,6 +3028,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テスト: `core/txn_matview_create_boundary_tests.rs`、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナント・包含構成・確認点の比較の 3 件、wire-server `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx の 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
 - 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は #3632、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。
 
+**Issue #4021（feat(engine): Tx 内の SCHEMA 配下の CREATE SEQUENCE・DROP SEQUENCE を受理する。親 #3699。SQL-80・TABLE-27 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4021 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`CreateSequence`・`DropSequence` の腕が、SCHEMA の生存・USAGE（作成は CREATE も）を write txn 上で判定し直して（#3725 の共通関数）受理する。`CREATE` は `schema_relations_created`、`DROP` は `removed` と `schema_relations_dropped` の印を立て、`DROP` は COMMIT 後の採番器の `evict` を保つ。`IF [NOT] EXISTS`・`CASCADE` は autocommit と同じ `0A000` のまま。
+
+- **新設テスト**: `sql_t40_up/sql4021_schema_sequence.rs`、`wire_proto/sql4021_txn_schema_sequence.rs`、`schema_recheck_tests.rs` の写像テスト。
+- **対象外**: SCHEMA 配下の `ALTER SEQUENCE`・SERIAL／IDENTITY 列は #3699 の別の子、既定 ACL の暗黙 SEQUENCE への効きは #3711、DROP 後の参照の受理は #3693、作成後の拡張 Execute は #3700。
+
 **Issue #4020（feat(engine): Tx 内の SCHEMA 配下の CREATE VIEW・DROP VIEW を受理する。親 #3699。SQL-80・TABLE-27 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4020 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`CreateView`・`DropView` の腕が、SCHEMA の生存・USAGE（作成は CREATE も）を write txn 上で判定し直して（#3725 の共通関数）受理する。`CREATE VIEW` は `schema_relations_created`、`DROP VIEW` は `removed` と `schema_relations_dropped` の印を立てる。`CREATE OR REPLACE VIEW`・matview を道連れにする `CASCADE` は固定文言の `0A000` のまま。
 
 - **新設テスト**: `sql_t40_up/sql4020_schema_view.rs`、`wire_proto/sql4020_txn_schema_view.rs`、`schema_recheck_tests.rs` の写像テスト。`sql3720` の固定を受理の挙動へ更新し、`tracked: #3533` を外した。

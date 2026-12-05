@@ -285,3 +285,31 @@ fn alter_table_recheck_error_mapping() {
         SqlSurfaceError::UndefinedObject { .. }
     ));
 }
+
+/// `DROP SEQUENCE`（SCHEMA 配下）の写像は不在だけを番兵にし、`CREATE SEQUENCE` の写像は本体と同じ `42P01` にする。
+// intentional: docs/design/rejection-pin-annotation.md
+#[test]
+fn sequence_recheck_error_mapping() {
+    use crate::catalog::CatalogError;
+    use crate::sql::allowlist::SqlSurfaceError;
+    let timeout = || CatalogError::Interrupted(crate::interrupt::InterruptReason::StatementTimeout);
+    let drop = super::map_drop_sequence_schema_recheck_error;
+    assert!(matches!(
+        drop(CatalogError::TableNotFound("#1.q".to_string())),
+        SqlSurfaceError::UndefinedObject { .. }
+    ));
+    assert!(matches!(
+        drop(timeout()),
+        SqlSurfaceError::QueryCanceled { .. }
+    ));
+    assert!(!matches!(
+        drop(CatalogError::WriteLockTimeout),
+        SqlSurfaceError::UndefinedObject { .. }
+    ));
+    let create = super::map_create_sequence_schema_recheck_error;
+    assert_eq!(
+        create(CatalogError::TableNotFound("#1.q".to_string())).wire_code(),
+        "42P01"
+    );
+    assert_eq!(create(timeout()).wire_code(), "57014");
+}

@@ -10,9 +10,9 @@
 //! （`0A000`。writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→ 作成先の再判定 → DDL 本体。
 //! 本体が失敗した Tx は `Failed` になる。
 //!
-//! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の SEQUENCE の作成・削除・改名、
+//! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の SEQUENCE の改名、
 //! SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3701・#3819）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（#3703）。
-//! SCHEMA 配下の `CREATE VIEW`・`DROP VIEW` は Issue #4020 で受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
+//! SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`（#4020）、`CREATE SEQUENCE`・`DROP SEQUENCE`（#4021）は受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
 //! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`、
 //! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（確定済みカタログと
 //! write txn の内容が食い違いうる形）。マテリアライズドビューは `core.rs` の入口が `0A000` で拒否する。
@@ -217,11 +217,20 @@ impl EngineCore {
             ParsedSql::CreateSequence(stmt) => {
                 require_ddl(session, DdlStatementKind::CreateSequence)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
-                if is_schema_key(stmt.name()) {
-                    return Err(schema_scoped_unsupported());
-                }
+                // Issue #4021: SCHEMA 配下は writer 取得後に write txn 上で SCHEMA を判定し直す。
+                let in_schema = is_schema_key(stmt.name());
                 txn.ensure_writer(ctx)?;
-                self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
+                if in_schema {
+                    let write_txn = txn.write_txn().ok_or_else(internal)?;
+                    self.recheck_create_sequence_schema_in_write_txn(
+                        ctx,
+                        session,
+                        write_txn,
+                        stmt.name(),
+                    )?;
+                } else {
+                    self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
+                }
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 // 作成者の `SEQUENCES` の既定権限を同じ write txn の初期 ACL へ適用するため、作成の直前に
@@ -234,23 +243,45 @@ impl EngineCore {
                 )?;
                 // Issue #3549: 同じ Tx で消した名前の再作成は厳格側へ倒す（`reuses_dropped_name`）。
                 let reused = self.reuses_dropped_name(txn, stmt.name())?;
+                if in_schema {
+                    // 拡張クエリの Bind が未修飾名を確定済みカタログで再解決する穴を塞ぐ印（#3607 と同じ）。
+                    // 採番は非トランザクションのため、`public` の同名への取り違えは ROLLBACK で戻らない。
+                    txn.mark_schema_relation_created();
+                    if txn.ddl_schema_added() && self.schema_key_added_in_txn(stmt.name())? {
+                        txn.mark_schema_added_then_populated();
+                    }
+                }
                 txn.mark_ddl_done(reused, Vec::new());
                 Ok(SqlOutcome::CreateSequence(outcome))
             }
             ParsedSql::DropSequence(stmt) => {
                 require_ddl(session, DdlStatementKind::DropSequence)?;
-                if is_schema_key(stmt.name()) {
-                    return Err(schema_scoped_unsupported());
-                }
+                let in_schema = is_schema_key(stmt.name());
                 txn.ensure_writer(ctx)?;
+                if in_schema {
+                    let write_txn = txn.write_txn().ok_or_else(internal)?;
+                    self.recheck_drop_sequence_schema_in_write_txn(
+                        ctx,
+                        session,
+                        write_txn,
+                        stmt.name(),
+                    )?;
+                }
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, id) = crate::sql::ddl::execute_drop_sequence_in_txn(write_txn, stmt)?;
-                // 採番器の現在値は commit 成功後にだけ捨てる。DROP の後の `nextval`・`setval`・`lastval` は
-                // write txn を読む（Issue #3779）ため `removed` にはしない。ただし同名の再作成・自動名の取り直しは
-                // `reuses_dropped_name` が `dropped` を見て厳格側（`0A000`。受け皿 #3784）へ倒すため、`dropped` を立てる。
-                txn.mark_ddl_done(false, vec![id]);
-                txn.mark_ddl_dropped();
+                // 採番器の現在値は commit 成功後にだけ捨てる（`vec![id]`）。
+                if in_schema {
+                    // SCHEMA 配下の DROP は厳格側（`removed`）に倒し、未修飾名が `public` の同名へ解決されうる
+                    // 後続も閉じる（#3746・#4020 と同じ。受け皿 #3693）。
+                    txn.mark_ddl_done(true, vec![id]);
+                    txn.mark_schema_relation_dropped();
+                } else {
+                    // DROP の後の `nextval`・`setval`・`lastval` は write txn を読む（Issue #3779）ため `removed` にしない。
+                    // 同名の再作成は `reuses_dropped_name` が `dropped` を見て厳格側（受け皿 #3784）へ倒す。
+                    txn.mark_ddl_done(false, vec![id]);
+                    txn.mark_ddl_dropped();
+                }
                 Ok(SqlOutcome::DropSequence(outcome))
             }
             ParsedSql::AlterSequence(stmt) => {
