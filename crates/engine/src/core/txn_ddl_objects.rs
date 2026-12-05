@@ -12,7 +12,7 @@
 //!
 //! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の
 //! `CREATE OR REPLACE VIEW`（#3701・#3819）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（#3703）。
-//! SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`（#4020）、`CREATE SEQUENCE`・`DROP SEQUENCE`（#4021）、`ALTER SEQUENCE`（#4022）は受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
+//! SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`（#4020）、`CREATE SEQUENCE`・`DROP SEQUENCE`（#4021）、`ALTER SEQUENCE`（#4022）・SCHEMA 配下の `DROP TYPE`（#4023）は受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
 //! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`、
 //! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（確定済みカタログと
 //! write txn の内容が食い違いうる形）。マテリアライズドビューは `core.rs` の入口が `0A000` で拒否する。
@@ -477,10 +477,17 @@ impl EngineCore {
             }
             ParsedSql::DropType(stmt) => {
                 require_ddl(session, DdlStatementKind::DropType)?;
-                if is_schema_key(stmt.name()) {
-                    return Err(schema_scoped_unsupported());
-                }
+                let in_schema = is_schema_key(stmt.name());
                 txn.ensure_writer(ctx)?;
+                if in_schema {
+                    let write_txn = txn.write_txn().ok_or_else(internal)?;
+                    self.recheck_drop_type_schema_in_write_txn(
+                        ctx,
+                        session,
+                        write_txn,
+                        stmt.name(),
+                    )?;
+                }
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::ddl::execute_drop_type_in_txn(write_txn, stmt)?;

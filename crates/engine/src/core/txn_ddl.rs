@@ -186,6 +186,20 @@ fn map_drop_sequence_schema_recheck_error(e: crate::catalog::CatalogError) -> Sq
     }
 }
 
+/// txn の `DROP TYPE`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #4023）。
+/// 不在は番兵（本体が `42704`・`IF EXISTS` なら skip）、中断は `57014`、他は [`crate::sql::ddl::map_drop_type_error`]。
+fn map_drop_type_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_drop_type_error(other),
+    }
+}
+
 /// txn の `ALTER SEQUENCE`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #4022）。
 /// 不在は番兵（本体が `42P01`）、中断は `57014`、他は [`crate::sql::ddl::map_sequence_error`]（fail-closed）。
 fn map_alter_sequence_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
@@ -1658,6 +1672,37 @@ impl EngineCore {
             key,
             map_drop_sequence_schema_recheck_error,
         )
+    }
+
+    /// Tx 内の SCHEMA 配下の `DROP TYPE` の事前判定（Issue #4023。writer 取得後・DDL の印を立てる前に呼ばれる）。
+    /// SCHEMA の生存・USAGE を write txn 上で判定し直す（所有者ゲートは autocommit にも無いため持たない）。
+    /// SCHEMA が不在なのに型が write txn に残る不変条件の違反は内部エラー、不在なら本体へ渡す。何も書かない。
+    pub(super) fn recheck_drop_type_schema_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        key: &str,
+    ) -> Result<(), SqlSurfaceError> {
+        match self.recheck_schema_target_in_write_txn(
+            ctx,
+            session,
+            write_txn,
+            key,
+            SchemaTargetRecheck {
+                require_create: false,
+                missing: map_drop_type_schema_recheck_error,
+            },
+        ) {
+            Ok(()) => Ok(()),
+            Err(SqlSurfaceError::UndefinedObject { .. }) => {
+                if crate::catalog::enum_type_exists_in(write_txn, key).map_err(|_| internal())? {
+                    return Err(internal());
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Tx 内の SCHEMA 配下の `ALTER SEQUENCE` の事前判定（Issue #4022。writer 取得後・DDL の印を立てる前に呼ばれる）。
