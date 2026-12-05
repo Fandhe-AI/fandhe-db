@@ -4342,6 +4342,8 @@ pub(crate) fn map_drop_view_error(e: CatalogError) -> SqlSurfaceError {
         // ゲートの待機上限を超えた。他の書き込み入口（`CREATE TABLE`／
         // `DROP TABLE`）と同じく `55P03` を返す（`XX000` へ丸めない）。
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
+        // CASCADE の依存走査は cancel 有効で走るため、timeout・cancel は `57014` にする（Tx の期限昇格と整合）。
+        CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),
         },
@@ -5767,6 +5769,15 @@ mod tests {
     fn drop_view_write_lock_timeout_maps_to_lock_not_available() {
         let err = map_drop_view_error(CatalogError::WriteLockTimeout);
         assert_eq!(err.wire_code(), "55P03");
+    }
+
+    /// CASCADE の依存走査で中断（timeout・cancel）が起きたら `57014` にする（`XX000` へ丸めない）。
+    #[test]
+    fn drop_view_interrupted_maps_to_query_canceled() {
+        let err = map_drop_view_error(CatalogError::Interrupted(
+            crate::interrupt::InterruptReason::StatementTimeout,
+        ));
+        assert_eq!(err.wire_code(), "57014");
     }
 
     /// `CREATE INDEX`／`DROP INDEX`（TASK-206・INDEX-7、Issue #908）の
