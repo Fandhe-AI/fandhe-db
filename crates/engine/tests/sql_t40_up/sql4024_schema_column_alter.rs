@@ -105,6 +105,7 @@ fn enum_target_type_is_a_fixed_0a000() {
 }
 
 /// 改名の後は非 DDL が閉じ、`ROLLBACK TO` で戻る。COMMIT・ROLLBACK の後の状態も確かめる。
+/// intentional: docs/design/alter-table-rename-column.md
 #[test]
 fn rename_column_state_and_savepoints() {
     let (core, _g) = new_core("sql4024-rename");
@@ -211,6 +212,7 @@ fn trigger_guard_matches_autocommit() {
 }
 
 /// 他テナントの同名の表・トリガの有無が、alice の判定にも文言にも現れない。
+/// intentional: docs/design/alter-table-rename-column.md
 #[test]
 fn other_tenants_triggers_do_not_leak() {
     let sql = "ALTER TABLE s.t ALTER COLUMN n TYPE BIGINT";
