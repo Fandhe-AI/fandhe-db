@@ -186,6 +186,20 @@ fn map_drop_sequence_schema_recheck_error(e: crate::catalog::CatalogError) -> Sq
     }
 }
 
+/// txn の `ALTER SEQUENCE`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #4022）。
+/// 不在は番兵（本体が `42P01`）、中断は `57014`、他は [`crate::sql::ddl::map_sequence_error`]（fail-closed）。
+fn map_alter_sequence_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_sequence_error(other, "ALTER SEQUENCE failed"),
+    }
+}
+
 /// txn の `CREATE SEQUENCE`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #4021）。
 /// 本体と同じ契約（不在は `42P01`・中断は `57014`）。
 fn map_create_sequence_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
@@ -1637,6 +1651,42 @@ impl EngineCore {
         write_txn: &redb::WriteTransaction,
         key: &str,
     ) -> Result<(), SqlSurfaceError> {
+        self.recheck_existing_sequence_schema_in_write_txn(
+            ctx,
+            session,
+            write_txn,
+            key,
+            map_drop_sequence_schema_recheck_error,
+        )
+    }
+
+    /// Tx 内の SCHEMA 配下の `ALTER SEQUENCE` の事前判定（Issue #4022。writer 取得後・DDL の印を立てる前に呼ばれる）。
+    /// 判定は `DROP SEQUENCE` と同じ（所有者ゲートは autocommit にも無いため持たない）。何も書かない。
+    pub(super) fn recheck_alter_sequence_schema_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        key: &str,
+    ) -> Result<(), SqlSurfaceError> {
+        self.recheck_existing_sequence_schema_in_write_txn(
+            ctx,
+            session,
+            write_txn,
+            key,
+            map_alter_sequence_schema_recheck_error,
+        )
+    }
+
+    /// 既存 SEQUENCE を対象にする文（DROP・ALTER）の SCHEMA 再判定の共通部。不在は本体へ渡す（`42P01`）。
+    fn recheck_existing_sequence_schema_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        key: &str,
+        missing: fn(crate::catalog::CatalogError) -> SqlSurfaceError,
+    ) -> Result<(), SqlSurfaceError> {
         match self.recheck_schema_target_in_write_txn(
             ctx,
             session,
@@ -1644,7 +1694,7 @@ impl EngineCore {
             key,
             SchemaTargetRecheck {
                 require_create: false,
-                missing: map_drop_sequence_schema_recheck_error,
+                missing,
             },
         ) {
             Ok(()) => Ok(()),

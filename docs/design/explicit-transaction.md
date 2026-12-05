@@ -876,7 +876,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   未修飾名の読み取り源は `CREATE TABLE` と同じ。`ALTER COLUMN TYPE` は確定済みカタログのまま）
 - 権限の再判定（V2）: 作成先の権限（`require_creation_target`）は writer 取得の前後で判定し、SCHEMA の所有者ゲートは本体の
   中で write txn 上に判定する。ACL・ロールの Tx 内 DDL（#3316）が入るときは、確定済み側ではなく write txn 側で判定し直す
-- 未対応として `0A000` を維持（受け皿は #3533。#3311 の残り）: SCHEMA 配下の型と SEQUENCE の改名（SCHEMA 配下の `CREATE VIEW`・`DROP VIEW` は Issue #4020、`CREATE SEQUENCE`・`DROP SEQUENCE` は Issue #4021 で受理。`CREATE MATERIALIZED VIEW` は Issue #3555 で受理。マテビューへの索引は受理で、`REFRESH`・`DROP` は受け皿 #3555）
+- 未対応として `0A000` を維持（受け皿は #3533。#3311 の残り）: SCHEMA 配下の型の改名（SCHEMA 配下の `ALTER SEQUENCE` は Issue #4022、`CREATE VIEW`・`DROP VIEW` は Issue #4020、`CREATE SEQUENCE`・`DROP SEQUENCE` は Issue #4021 で受理。`CREATE MATERIALIZED VIEW` は Issue #3555 で受理。マテビューへの索引は受理で、`REFRESH`・`DROP` は受け皿 #3555）
   （内部キー `#<id>.…`）、`ALTER TABLE ... SET SCHEMA`（要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`・`CREATE OR REPLACE VIEW`・
   `ALTER SEQUENCE ... RESTART` は #3554 で受理した。「#3554 の実装記録」）。PL/pgSQL・`DO` の中の DDL は設計 D6 のとおり
   対応しない
@@ -4372,6 +4372,23 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **新設テスト**: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。
 - **対象外**: 拡張クエリ・束縛ロールは #4049、トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx は #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533・#3698。
 
+## #4022 の実装記録（SCHEMA 配下の `ALTER SEQUENCE`。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- **受理した形**: SCHEMA 配下（修飾名、または `search_path` で解決された未修飾名）の `RESTART [WITH n]`・`INCREMENT`・`MINVALUE`・`MAXVALUE`・`CYCLE`・`START`・`RENAME TO`（同じ SCHEMA 内）。範囲は public の Tx 内と同じ。`SET SCHEMA`・`IF EXISTS`・`OWNED BY`・`OWNER TO`・`CACHE`・修飾された改名先は構文の段で autocommit も `0A000`（`sequence-namespace-and-ledger.md` D8）で、広げない。
+- **読み取り元**: SCHEMA の生存・USAGE を writer 取得後に write txn 上で `recheck_schema_target_in_write_txn`（#3725）で判定し直す。不在は番兵で本体へ渡し（`42P01`）、SEQUENCE が write txn に残っていれば内部エラー。所有者ゲートと CREATE 要件は autocommit にも無いため足さない。
+- **印と拒否の対応**:
+
+| 操作 | 印 | 後続文 |
+| ---- | -- | ------ |
+| SCHEMA 配下の `ALTER SEQUENCE`（`RENAME TO` 以外） | なし | 開いたまま（採番・`setval` は定義を write txn から読む） |
+| SCHEMA 配下の `ALTER SEQUENCE ... RENAME TO` | `removed` と `schema_relations_dropped`（`ROLLBACK TO` で戻す） | Tx 制御と `SET`/`SHOW` 以外は全入口で `0A000`（受け皿 #3782・#3693） |
+
+- **取り違えの防止**: 改名の後に未修飾名が確定済みカタログで `public` の同名へ解決されると、非トランザクションの採番が ROLLBACK で戻らず進む。厳格側に倒して全入口を閉じる。
+- **採番状態**: RESTART は Tx カーソル（#3702）で採番し、COMMIT でだけ書き戻す。ROLLBACK・`ROLLBACK TO`・失敗・中断では定義と採番位置が元のまま。
+- **中断**: 失敗は DDL の印より前か本体の中で返り、`ROLLBACK TO` で部分適用が残らない。確認点を持たない形は期限切れでも通り、ROLLBACK で何も残らない。
+- **テスト**: `tests/sql_t40_up/sql4022_schema_alter_sequence.rs`、wire-server `wire_proto/sql4022_txn_schema_alter_sequence.rs`。
+- **対象外**: 改名後の参照の受理は #3782（全体は #3693）、SCHEMA DDL の後の `ALTER SEQUENCE` は #3700、`SET SCHEMA` は autocommit も `0A000` のため対応しない。
+
 ## #4021 の実装記録（SCHEMA 配下の `CREATE SEQUENCE`・`DROP SEQUENCE`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
 - **受理した形**: SCHEMA 配下（修飾名、または `search_path` で解決された未修飾名）の `CREATE SEQUENCE`（オプション付き）と `DROP SEQUENCE [RESTRICT]`。所有列を持つ SEQUENCE の DROP は autocommit と同じ `2BP01`。
@@ -4388,7 +4405,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **採番状態の巻き戻し**: 内部 ID の再利用対策（採番器の `evict`）は既存の仕組みを流用する。DROP は COMMIT 後に `evict` され、同名の再作成は START から始まる。
 - **中断**: `CREATE SEQUENCE` の本体と、依存・状態行の走査が空の `DROP SEQUENCE` は確認点を通らない。失敗は DDL の印より前か本体の中で返り、`ROLLBACK TO` で部分適用が残らない。
 - **テスト**: `tests/sql_t40_up/sql4021_schema_sequence.rs`、`core/txn_ddl/schema_recheck_tests.rs`（写像）、wire-server `wire_proto/sql4021_txn_schema_sequence.rs`。
-- **対象外**: SCHEMA 配下の `ALTER SEQUENCE`・SERIAL／IDENTITY 列の追加は #3699 の別の子、既定 ACL の暗黙 SEQUENCE への効きは #3711。
+- **対象外**: SCHEMA 配下の `ALTER SEQUENCE` は #4022 で受理。SERIAL／IDENTITY 列の追加は #3699 の別の子、既定 ACL の暗黙 SEQUENCE への効きは #3711。
 
 ## #4020 の実装記録（SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
