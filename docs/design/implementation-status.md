@@ -2995,6 +2995,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テスト: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。中断の全位置の掃引は回数で位置を決めるため束ねてよく、単独バイナリは置いていない。`EXPLAIN (VERBOSE)` の列導出は確認点を通らないことを固定した。
 - 対象外: 拡張クエリ・束縛ロールは #4049、トリガ発火・越境の全面行列は #4050、wire は #4051、残る拒否の記録は #4052、PostgreSQL 17 の実機照合は #3533。
 
+**Issue #4050（test(engine): DDL 済みの Tx の EXPLAIN ANALYZE のトリガ発火の一致と越境の全面行列・残る拒否の個別固定を補う。親 #3694。SQL-80・SQL-76・SQL-79 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4050 の実装記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
+- 新設テスト: `sql_t40_up/sql4050_{common,triggers,acceptance,tenants,rejections}.rs`。結合形 DML・`MERGE` の `EXPLAIN ANALYZE` が本体とトリガ発火で一致すること、autocommit と DDL 済みの Tx の `EXPLAIN` の受理範囲の表（docs と 1 対 1）、3 テナントの全面行列、ビュー・matview・guarded の拒否の個別固定。観測した差として、`EXPLAIN (FORMAT JSON)` の複数 `WHEN` 句の `MERGE` が `XX000` になる件を記録した（src は未修正）。
+- 対象外: 拡張クエリ・束縛ロールは #4049、wire は #4051、残る拒否の理由の記録は #4052、ビュー経由 `EXPLAIN` の受理は #3769、PostgreSQL 17 の実機照合は #3533・#3698。
 **Issue #4049（test(engine): DDL 済みの Tx の EXPLAIN の結合形・MERGE の拡張クエリと束縛ロールの固定を補う。親 #3694。SQL-80・SQL-76 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4049 の実装記録」）**
 
 - 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
@@ -3028,6 +3033,13 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。`defer_not_null_scope_for_update` が読み取り元を引数で受け、明示 Tx（`InTxn`）は write txn、autocommit は確定済み、トリガ本体は窓口経由の外側の write txn を読む。読み取り失敗は延期しない側（確定済みへ落とさない）。autocommit と DDL なしの Tx の結果・SQLSTATE は不変。
 - 新設テスト: `core/not_null_deferral_source_tests.rs`、`sql_t40_up/sql4019_txn_not_null_deferral_source.rs`（オラクル一致・絶対値・3 テナント）。
 - 対象外: Tx 内のトリガ DDL の後の UPDATE の受理は #3713、SCHEMA 配下の改名・`SET SCHEMA` の受理は #3699 の別の子。
+
+**Issue #4051（test(wire): DDL 済みの Tx の EXPLAIN (VERBOSE) と EXPLAIN [ANALYZE] MERGE の psql 形・暗黙 Tx・拡張クエリの wire テストを足す。親 #3694。SQL-80・SQL-76・SQL-79 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4051 の実装記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成・src の変更なし（テストと設計記録のみ）。
+- 要点: 簡易クエリの psql 形・複数文メッセージの暗黙 Tx・拡張クエリ（Describe・Bind・Execute）・ROLLBACK 後の状態・3 テナントの境界を、生バイトの wire クライアントで固定した。残る拒否（`removed`・部分クエリを元にする `MERGE`・SEQUENCE の RENAME の後の `MERGE`）は `0A000` の後に Tx が `E` になり、拡張クエリでは Execute の段で拒否される。
+- 新設テスト: `wire_proto/sql3775_txn_explain_verbose.rs`・`sql3778_txn_explain_merge.rs`・補助 `explain_ddl_wire.rs`。
+- 対象外: PostgreSQL 17 の実機照合は #3533、`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の構文の段の拒否の wire 固定は行わない（engine のテストが固定）。
 
 **Issue #3950（feat(engine): 起動時に認証構成から外れた文脈と、定義・要求に属さない世代の実体を回収し、ジョブの再開より先に行う。親 #3632。TABLE-42 のポインタ。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md) の 5.2 の「実装の記録（Issue #3950）」）**
 

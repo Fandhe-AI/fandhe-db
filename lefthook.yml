@@ -9,10 +9,10 @@
 #   重いチェック（clippy・test）はフックで実行しない（pre-push は置かない）。push 前に
 #   手元で確かめたい場合は `make ci`（CI と同等のチェック）を任意で実行する
 # - GitHub Actions（ci.yml の rust-ci・lint-docs 等）で実行する検査はフックで重複実行しない
-#   （例外は rustfmt-check のみ。理由と計測値は .claude/rules/git-hooks.md）
+#   （例外は rustfmt-check・body-max-line-length のみ。理由と計測値は .claude/rules/git-hooks.md）
 # - フックに残すのは 1 秒未満で終わり、手元で止める意味があるものに限る:
 #   secrets-guard（資格情報をリモートへ送る前に止める。CI では手遅れ）・rustfmt-check・
-#   conventional-commits（中間コミットは PR refs に残るため、作成時点で形式を揃える）
+#   conventional-commits・body-max-line-length（中間コミットは PR refs に残るため、作成時点で揃える）
 
 pre-commit:
   parallel: true
@@ -68,10 +68,23 @@ commit-msg:
     # Conventional Commits 形式の検証（.claude/rules/conventional-commits.md）。
     # オフラインで完結する軽量な正規表現検査とし、正式な commitlint（config-conventional +
     # commitlint.config.mjs）は CI（lint-docs の commitlint ジョブ）・make lint-commits が担う。
-    # Merge / Revert / fixup コミットは対象外とする
+    # Merge / Revert / fixup コミットは対象外とする。
+    #
+    # メッセージファイルのパス（Git が渡す第 1 引数）は lefthook の {1} で受け取る。lefthook（2.3.1 で確認）は
+    # {1} を引用せずにそのまま埋め込み、{1} を囲む引用符も取り除くため、"{1}" と書いても空白を含むパスは
+    # 分割される。そこで、区切りを引用した here-document の中に {1} を置き、read -r で 1 行として読む
+    # （シェルの展開を受けず、空白・引用符・$ を含むパスもそのまま読める。改行を含むパスだけは読めない）。
+    # Git は必ずメッセージファイルを渡すため、読めないのは異常であり、fail-closed として拒否する
     - name: conventional-commits
       run: |
-        msg="$(head -n1 {1})"
+        IFS= read -r msg_file <<'LEFTHOOK_COMMIT_MSG_FILE'
+        {1}
+        LEFTHOOK_COMMIT_MSG_FILE
+        if [ ! -f "$msg_file" ] || [ ! -r "$msg_file" ]; then
+          echo "NG: コミットメッセージのファイルを読めません: $msg_file" >&2
+          exit 1
+        fi
+        msg="$(head -n1 "$msg_file")"
         case "$msg" in
           Merge*|Revert*|fixup!*|squash!*) exit 0 ;;
         esac
@@ -80,3 +93,100 @@ commit-msg:
           echo "形式: <type>(<scope>): <説明>  （type: feat|fix|perf|refactor|test|docs|build|ci|chore）" >&2
           exit 1
         fi
+
+    # コミット本文の行長の検査（CI の commitlint の local/body-max-line-length-with-exemptions と
+    # 同じ基準: 1 行 100 文字以内・URL を含む行は免除）。CI と重複する例外の理由と計測値は
+    # .claude/rules/git-hooks.md「明示的な例外」。commitlint 側の digest による免除（過去の 2 件）は
+    # 手元では再現しない。対象は件名（空行・コメント行を除いた最初の行）より後の行で、URL を含む行は除く。
+    # Merge / Revert / fixup / squash は conventional-commits と同じく対象外。
+    # メッセージファイルのパスの受け取り方と、読めない場合に拒否する理由は conventional-commits と同じ。
+    #
+    # Git が消す可能性のある行は、書き方（エディタ・-m・-F）や commit.cleanup によらず常に数えない。
+    # フックの中では Git が消すかを確実に知れず、本検査は早期警告にすぎないため（正は必須チェックの CI commitlint）。
+    # - コメント文字で始まる行と、scissors 行（`git commit -v` の「<コメント文字> --- >8 ---」）以降。
+    #   コメント文字は Git の設定（core.commentChar / core.commentString。後に書いた方が有効・未設定は #・
+    #   複数文字も可）から読む。auto（大文字小文字は問わない）は Git がメッセージを見て文字を選ぶため
+    #   手元で再現できず、判定せずに通す
+    # - 行末の空白・CR。`git stripspace`（-s なし。Git 本体の整形）に通してから数える。
+    #   stripspace は空行も詰めるため、NG の表示は行番号でなく行の先頭で示す
+    # 見逃し（-m で書いたコメント文字始まりの長い行など）は CI の commitlint が拾う。
+    #
+    # 文字数（Unicode のコードポイント数。commitlint の `[...line].length` と同じ）で数える。
+    # 本文の大半は日本語のため、バイト数で数える mawk・ロケール次第で変わる gawk / wc -m は使わず、
+    # bash の ${#var} を UTF-8 ロケールで使う。ロケールは候補を順に設定し、3 バイトの「あ」が
+    # 1 文字と数えられることを確かめてから採用する（macOS には C.UTF-8 が無く、bash 3.2 でも動く）。
+    # 文字数を確実に数えられない環境（bash・UTF-8 ロケールが無い）では、誤って拒否しないよう判定せずに通す。
+    # CI の commitlint が最終的な検査として残るため安全側である。一方、メッセージファイルを読めない・
+    # stripspace が失敗したといった異常は拒否する（fail-closed）。
+    # git の呼び出しは設定の読み出しと stripspace の 2 回に限る（メッセージの行数に比例させない）。
+    # lefthook の run は sh で動くため、bash を明示的に呼ぶ（スクリプト内では単引用符を使わない）
+    - name: body-max-line-length
+      run: |
+        IFS= read -r msg_file <<'LEFTHOOK_COMMIT_MSG_FILE'
+        {1}
+        LEFTHOOK_COMMIT_MSG_FILE
+        if [ ! -f "$msg_file" ] || [ ! -r "$msg_file" ]; then
+          echo "NG: コミットメッセージのファイルを読めません: $msg_file" >&2
+          exit 1
+        fi
+        if ! command -v bash >/dev/null 2>&1; then
+          echo "skip: bash が無いためコミット本文の行長を検査しません" >&2
+          exit 0
+        fi
+        bash -c '
+          limit=100
+          probe=$(printf "\343\201\202")
+          ok=
+          for loc in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8 UTF-8; do
+            { LC_ALL=$loc; } 2>/dev/null
+            if [ "${#probe}" -eq 1 ]; then ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "skip: UTF-8 ロケールが無く文字数を数えられないため、コミット本文の行長を検査しません" >&2
+            exit 0
+          fi
+          cc="#"
+          conf=$(git config --get-regexp "^core[.]comment(char|string)$" 2>/dev/null)
+          while IFS= read -r kv; do
+            case $kv in
+              "core.commentchar "*|"core.commentstring "*) cc=${kv#* } ;;
+            esac
+          done <<< "$conf"
+          [ -n "$cc" ] || cc="#"
+          case $cc in
+            [Aa][Uu][Tt][Oo])
+              echo "skip: core.commentChar=auto ではコメント文字を決められないため、コミット本文の行長を検査しません" >&2
+              exit 0 ;;
+          esac
+          if ! msg=$(git stripspace < "$1"); then
+            echo "NG: git stripspace が失敗したため、コミット本文の行長を判定できません" >&2
+            exit 1
+          fi
+          scissors="$cc ------------------------ >8 ------------------------"
+          subject=; bad=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            if [ "$line" = "$scissors" ]; then break; fi
+            case $line in
+              "$cc"*) continue ;;
+            esac
+            if [ -z "$subject" ]; then
+              [ -z "$line" ] && continue
+              subject=$line
+              case $subject in
+                Merge*|Revert*|fixup!*|squash!*) exit 0 ;;
+              esac
+              continue
+            fi
+            case $line in
+              *http://*|*https://*) continue ;;
+            esac
+            if [ "${#line}" -gt "$limit" ]; then
+              echo "NG: コミット本文に ${#line} 文字の行があります（上限 ${limit} 文字）: ${line:0:30}…" >&2
+              bad=1
+            fi
+          done <<< "$msg"
+          if [ "$bad" -ne 0 ]; then
+            echo "本文の各行を ${limit} 文字以内に折り返してください（URL を含む行は対象外。CI の commitlint と同じ基準）" >&2
+            exit 1
+          fi
+        ' body-max-line-length "$msg_file"
