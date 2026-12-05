@@ -140,6 +140,8 @@ fn legacy_database_in(
         }
     }
     run_ok(&core, "alice", MV);
+    // 他文脈の実体は commit 後のジョブが書く（Issue #3944）。流しきってから旧レイアウトへ戻す。
+    core.drain_materialization_jobs_for_test(10_000);
     let before = read_all(&core);
     let rows: Vec<(PolicyContext, [Vec<Value>; 1])> =
         [("alice", "a1"), ("bob", "b1"), ("carol", "c1")]
@@ -198,10 +200,31 @@ fn refresh_after_migration_moves_to_the_generation_layout_and_drops_the_legacy_o
         names.contains(&format!("matview_rows/mv/{generation}")),
         "{names:?}"
     );
-    assert!(!names.contains(&"matview_rows/mv".to_string()), "{names:?}");
+    // 他文脈は旧実体（旧レイアウト）を残したまま印を打ち直され、実行者の文の中では消されない（#3943）。
+    assert!(names.contains(&"matview_rows/mv".to_string()), "{names:?}");
     let [a, b, c] = read_all(&core);
     assert!(a.contains("a1") && !a.contains("b1"), "{a}");
-    // REFRESH は全文脈の旧実体を消す既存の契約（実体化は注入集合の全文脈）。各自の行が戻る。
+    assert!(b.contains("b1") && c.contains("c1"), "{b} {c}");
+    // 他文脈の実体化ジョブを流しきると、最後の旧メタを消した txn が旧行表と帰属の記録を後始末する。
+    core.drain_materialization_jobs_for_test(10_000);
+    let names = tables(&core);
+    assert!(!names.contains(&"matview_rows/mv".to_string()), "{names:?}");
+    // 旧行表と帰属の記録の後始末の後に、旧レイアウト・帰属の記録に関する報告が残らない。報告されうるのは、
+    // 旧形式へ戻す前の世代の行表（fixture が残す別世代の行表）の孤児だけ。
+    let report = core
+        .storage
+        .verify_integrity(&crate::storage::integrity::IntegrityOptions::default())
+        .expect("verify");
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind.code() == "orphan_row_store"),
+        "{:?}",
+        report.findings
+    );
+    let [a, b, c] = read_all(&core);
+    assert!(a.contains("a1") && !a.contains("b1"), "{a}");
     assert!(b.contains("b1") && c.contains("c1"), "{b} {c}");
     // DROP 後の同名の再作成（WITH NO DATA）は、どのテナントにも実体を見せない。
     run_ok(&core, "alice", "DROP MATERIALIZED VIEW mv");
@@ -295,6 +318,10 @@ fn reopening_a_database_with_versioned_definitions_and_legacy_entities_keeps_rea
     let core = core_over(Storage::open(&path).expect("reopen again"));
     assert_eq!(read_all(&core), before);
     run_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+    // 他文脈の旧実体は残る間も読める。ジョブを流しきると旧行表が消える（#3943）。
+    assert!(tables(&core).contains(&"matview_rows/mv".to_string()));
+    assert_eq!(read_all(&core), before);
+    core.drain_materialization_jobs_for_test(10_000);
     assert!(!tables(&core).contains(&"matview_rows/mv".to_string()));
     assert_eq!(read_all(&core), before);
 }

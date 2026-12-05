@@ -16,15 +16,16 @@
 //! 他テナントの実体と共存できる Tx 内の形は「確定済み matview への `CREATE UNIQUE INDEX`」だけで、
 //! 「同じ Tx で作った matview」は実行者が全文脈を包含する構成に限られ、他テナントの実体と共存しない。
 //!
-//! 残る観測経路（#3632 の実行境界の範囲）: REFRESH 本体は実行者の文の中で全注入文脈を評価し、旧実体の消去は外した
-//! 文脈を含む全文脈に及ぶ。成功経路の所要時間は他文脈の量に依存しうる。本ファイルは索引作成と適格判定の経路だけを
-//! 比べ、残る経路の現状は末尾のテストが固定する。
+//! REFRESH ... WITH DATA（#3943）は実行者の文脈だけを同期で入れ替え、他文脈は旧実体を残したまま印を打ち直して
+//! commit 後のジョブへ委ねる。他文脈の一意性の有効性は、そのジョブの完了で新しい実体とともに記録される（テストは
+//! `drain_materialization_jobs` で流しきる）。認証構成から外した文脈の旧実体は REFRESH で消えず、起動時の回収（#3950）を
+//! 待つ。本ファイルは索引作成と適格判定の経路だけを比べ、残る経路の現状は末尾のテストが固定する。
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
-use engine::core::EngineCore;
+use engine::core::{EngineCore, MaterializationJobLimits};
 use engine::interrupt::{
     checks_seen, install_fire_after_checks_counting_immediate, probe_fired_site, InterruptReason,
     InterruptScope,
@@ -40,6 +41,7 @@ use engine::sql::transaction::{SessionTransaction, TransactionStatus};
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::matview_jobs::drain_materialization_jobs;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -166,6 +168,16 @@ fn core_over(storage: Storage, spec: &Spec) -> EngineCore {
         core = core.with_result_limits(ResultLimits::new(n));
     }
     core.with_materialization_contexts(spec.injected.iter().map(|t| ctx(t)).collect::<Vec<_>>())
+        // 他文脈の実体化ジョブの失敗を待たずに流しきれるよう、再試行 0 回・待ち 0 にする（#3943）。
+        .with_materialization_job_limits(
+            MaterializationJobLimits::new(
+                usize::MAX,
+                std::time::Duration::from_secs(60),
+                0,
+                std::time::Duration::ZERO,
+            )
+            .expect("limits"),
+        )
 }
 
 /// 先頭が `CleanupGuard`: 呼び出し側は `let (_g, core) = world(..)` と束縛し、ローカルの逆順 drop で
@@ -221,10 +233,15 @@ fn auto(core: &EngineCore, tenant: &str, sql: &str) -> Observed {
     })
 }
 
+/// 成功を要求して実行する。`CREATE MATERIALIZED VIEW` の後は、commit 後に積まれた他文脈の実体化ジョブを
+/// 流しきってから返す（Issue #3944。autocommit の同期範囲は実行者の文脈だけで、他文脈の実体は後続のジョブが書く）。
 fn auto_ok(core: &EngineCore, tenant: &str, sql: &str) {
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx(tenant), &mut session, sql)
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    if sql.starts_with("CREATE MATERIALIZED VIEW") {
+        drain_materialization_jobs(core);
+    }
 }
 
 fn tx<'a>(
@@ -381,6 +398,8 @@ fn bob_and_carol_concurrently_depend_only_on_their_own_validity() {
             Some(b) => assert_eq!(&seen, b, "{name}"),
         }
         auto_ok(&core, "carol", PLAIN);
+        // bob の文脈の実体化と有効性の記録は commit 後のジョブが行う（#3943）。
+        drain_materialization_jobs(&core);
         let ok = auto(&core, "carol", CONCURRENTLY);
         assert!(ok.result.is_ok(), "{name}: {ok:?}");
         match &base_ok {
@@ -413,15 +432,22 @@ fn non_unique_entity_is_never_read_as_unique() {
         );
         assert_eq!(
             read(&core, "bob"),
-            Ok(bob_rows),
+            Ok(bob_rows.clone()),
             "{name}: old entity must stay"
         );
         // 他者（carol）の plain REFRESH。bob の文脈の失敗は carol へ現れない。
         auto_ok(&core, "carol", PLAIN);
+        // 更新待ちの間も、ジョブが失敗（重複）した後も、bob は自分の旧実体を返し続ける（3.6）。
         assert_eq!(
             read(&core, "bob"),
-            Err("55000"),
-            "{name}: bob must be unpopulated"
+            Ok(bob_rows.clone()),
+            "{name}: old entity must stay while pending"
+        );
+        drain_materialization_jobs(&core);
+        assert_eq!(
+            read(&core, "bob"),
+            Ok(bob_rows),
+            "{name}: old entity must stay after the failed job"
         );
         // intentional: docs/design/create-view.md
         assert_eq!(
@@ -482,8 +508,9 @@ fn on_conflict_into_a_matview_is_wrong_object_type_for_every_tenant() {
 // --- AC1 (d): 認証構成から外した文脈の旧実体 -----------------------------------------------------
 
 /// bob を認証構成から外して開き直し、bob の旧実体（重複・多数行）が残っていても、実行者（alice・carol）の成否・応答・
-/// 文言・確認点の数は、bob の実体が無い世界と一致する。外した文脈の旧実体を消す段（`clear_entities_for_refresh_in_txn`）は
-/// 確認点を持たないため、確認点の数は一致しても壁時計の時間は量に比例しうる。これは #3632 の実行境界の範囲。
+/// 文言・確認点の数は、bob の実体が無い世界と一致する。REFRESH は実行者の文脈だけを入れ替え、外した文脈の旧実体を
+/// 消さない（#3943）ので、消す量が実行者の文に乗らない。外した文脈の旧実体は bob 自身の旧行のまま残り、回収は
+/// 起動時の掃除（#3950）が担う。
 #[test]
 fn removed_context_old_entity_is_invisible_to_executors() {
     // 基準: bob の実体が無い世界。
@@ -514,10 +541,12 @@ fn removed_context_old_entity_is_invisible_to_executors() {
     assert!(old.iter().all(|r| r.contains("dup")), "{old:?}");
     auto_ok(&core, "carol", PLAIN);
     assert_eq!(auto(&core, "carol", CONCURRENTLY).result, base_conc_ok);
-    // 外した文脈は、重複・多数行の旧実体があっても適格にならず、読み取りも読めない。
+    // 外した文脈は、重複・多数行の旧実体があっても適格にならない。REFRESH は他文脈の旧実体を消さないので、
+    // 旧実体は bob 自身の旧行のまま残る（起動時の回収は #3950。他テナントの行を含まない）。
     // intentional: docs/design/create-view.md
     assert_eq!(auto(&core, "bob", CONCURRENTLY).code(), Some("55000"));
-    assert_eq!(read(&core, "bob"), Err("55000"));
+    drain_materialization_jobs(&core);
+    assert_eq!(read(&core, "bob"), Ok(old));
 }
 
 // --- AC2: 中断と上限 ----------------------------------------------------------------------------
@@ -735,19 +764,20 @@ fn context_count_limit_is_config_only() {
     }
 }
 
-/// 残る観測経路の現状の固定。REFRESH 本体は実行者の文の中で全注入文脈を評価するため、他文脈（bob）の量が実行者の
-/// REFRESH の確認点の通過回数に現れる（注入順 `[bob, alice, carol]`）。索引作成・適格判定の経路（上のテスト）は
-/// 他文脈の量に依存しない。この経路は実行境界の実装で解消する（#3632）。解消したら、この等しくないことの固定を
-/// 等しいことの固定へ置き換える。
-// tracked: #3632
-// 実行境界の実装で解消する残る観測経路。
+/// REFRESH ... WITH DATA は実行者の文脈だけを同期で評価し、他文脈の評価は commit 後のジョブへ移った（#3943）。
+/// 同じ基表のデータで、bob を注入した世界と注入しない世界の、実行者（alice）の REFRESH の確認点の通過回数は一致する
+/// （以前は注入された他文脈の評価ぶんだけ増えた）。基表の走査が他テナントの行を読み飛ばす分は、注入の有無によらず
+/// 同じで、通常の SELECT と同じ既存の性質である。
 #[test]
-fn refresh_body_still_evaluates_other_contexts_in_the_executors_statement() {
+fn refresh_body_does_not_evaluate_other_contexts_in_the_executors_statement() {
     let mut checks = Vec::new();
-    for (name, bob_rows) in [("small", 1usize), ("large", 40)] {
+    for (name, injected) in [
+        ("alice-carol", vec!["alice", "carol"]),
+        ("bob-alice-carol", vec!["bob", "alice", "carol"]),
+    ] {
         let spec = Spec {
-            injected: vec!["bob", "alice", "carol"],
-            bob: (0..bob_rows).map(|i| format!("b{i}")).collect(),
+            injected,
+            bob: (0..40).map(|i| format!("b{i}")).collect(),
             ..Spec::w0()
         };
         let (_g, core) = world(&format!("t42x-residual-{name}"), &spec);
@@ -756,5 +786,5 @@ fn refresh_body_still_evaluates_other_contexts_in_the_executors_statement() {
         assert!(refresh.result.is_ok(), "{name}: {refresh:?}");
         checks.push(refresh.checks);
     }
-    assert_ne!(checks[0], checks[1], "{checks:?}");
+    assert_eq!(checks[0], checks[1], "{checks:?}");
 }

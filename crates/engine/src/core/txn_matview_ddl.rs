@@ -3,6 +3,7 @@
 //!
 //! `core/txn_ddl.rs` の `execute_table_ddl_in_txn_inner` が委ねる。本体は autocommit と同じ `matview_exec.rs` の
 //! `create_materialized_view_body` で、共有 write txn を受け取り commit しない（commit は Tx の COMMIT が 1 回だけ行う）。
+//! 同期で評価するのは実行者の文脈だけで、他文脈は印を立てて COMMIT の成功後にジョブを起こす（Issue #3945）。
 //! `REFRESH`・`DROP MATERIALIZED VIEW` は Tx 内では受理せず、`core.rs` の入口が既定の腕（`0A000`）で拒否する。
 //!
 //! 判定順（権限の無い主体へ対象の有無を返さない）: READ ONLY（`25006`）→ DDL 権限（`42501`）→ 作成先の検査 →
@@ -106,10 +107,17 @@ impl EngineCore {
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
-                let outcome =
+                // 本体は autocommit と同じ境界（Issue #3945。設計記録 3.7）: 共有 write txn へ書くのは定義・実行者の
+                // 文脈の実体・他文脈の印だけ。印を立てたときの `enqueue` は、Tx の COMMIT が成功した後にだけ
+                // ジョブへ積むよう保留する（ROLLBACK・`ROLLBACK TO`・commit 失敗では積まれない）。本体が失敗したときは
+                // 保留せず、残った印は Tx の復帰不可・巻き戻しで定義と一緒に消える。
+                let body =
                     self.create_materialized_view_body(write_txn, ctx, session, stmt, targets)?;
+                if let Some(lineage) = body.enqueue {
+                    txn.defer_matview_enqueue(self, stmt.name(), lineage);
+                }
                 txn.mark_ddl_done(false, Vec::new());
-                Ok(SqlOutcome::CreateMaterializedView(outcome))
+                Ok(SqlOutcome::CreateMaterializedView(body.outcome))
             }
             // 呼び出し元の腕が上の種類だけを渡す。到達したら fail-closed。
             _ => Err(internal()),

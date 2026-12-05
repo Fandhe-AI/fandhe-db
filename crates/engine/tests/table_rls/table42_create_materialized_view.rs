@@ -16,7 +16,7 @@
 //! 7. 再オープン後も実体が残る、matview の上の matview、列 DDL の暫定ガード
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
-use engine::core::EngineCore;
+use engine::core::{EngineCore, MaterializationJobLimits};
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::recovery::required_op_id::OperationId;
@@ -28,6 +28,7 @@ use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::matview_jobs::drain_materialization_jobs;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -126,9 +127,32 @@ fn ddl(
     core.execute_sql_in_session(&ctx(tenant), session, sql)
 }
 
+/// CREATE を実行し、commit 後に積まれた他文脈の実体化ジョブを流しきってから返す（Issue #3944。autocommit の
+/// 同期範囲は実行者の文脈だけで、他文脈の実体は後続のジョブが書く。更新理由は設計記録 3.1 の実装の記録）。
+/// 応答（`SqlOutcome`）は流す前のものをそのまま返す。流す前の見え方を固定するテストは `create_ok_undrained` を使う。
 fn create_ok(core: &EngineCore, sql: &str) -> SqlOutcome {
+    let outcome = create_ok_undrained(core, sql);
+    drain_materialization_jobs(core);
+    outcome
+}
+
+/// 他文脈のジョブを流さずに返す（流す前の初回待ちの `55000` を固定するテスト用）。
+fn create_ok_undrained(core: &EngineCore, sql: &str) -> SqlOutcome {
     let mut session = allowed_session();
     ddl(core, "alice", &mut session, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+}
+
+/// 他文脈のジョブの失敗を待たずに流しきれるよう、再試行 0 回・待ち 0 にする。
+fn no_retry(core: EngineCore) -> EngineCore {
+    core.with_materialization_job_limits(
+        MaterializationJobLimits::new(
+            usize::MAX,
+            std::time::Duration::from_secs(60),
+            0,
+            std::time::Duration::ZERO,
+        )
+        .expect("limits"),
+    )
 }
 
 fn create_err(core: &EngineCore, sql: &str) -> String {
@@ -412,16 +436,21 @@ fn if_not_exists_is_a_noop_for_any_relation_kind() {
 fn row_limit_is_per_context_and_other_context_failure_is_hidden() {
     let (storage, _p, _g) = open_storage("t42-limit");
     // alice の可視行は 5 行、bob は 6 行、carol は 5 行。上限 5 なら bob だけが超過する。
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .with_result_limits(ResultLimits::new(5))
-        .with_materialization_contexts(all_contexts());
+    let core = no_retry(
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_result_limits(ResultLimits::new(5))
+            .with_materialization_contexts(all_contexts()),
+    );
     // 作成者以外の文脈の超過は作成者へ報告されない（成否の差による一致件数の探りを防ぐ）。
+    // ジョブの完了後（失敗後）も、超過した文脈（bob）の読み取りは初回待ちと同じ固定文言の 55000 になる。
     let outcome = create_ok(
         &core,
         "CREATE MATERIALIZED VIEW mv_l AS SELECT body FROM docs",
     );
     assert_eq!(tag_rows(&outcome), (false, true, Some(5)));
     // 超過した文脈（bob）は実体を持たず、空の正常結果ではなく 55000 で拒否される。
+    // intentional: docs/design/matview-materialization-boundary.md
+    // 3.6 の表（初回失敗は初回待ちと同じ固定文言の 55000）
     assert_eq!(
         err_code(&core, "bob", "SELECT body FROM mv_l LIMIT 5"),
         "55000"
@@ -663,6 +692,71 @@ fn definitions_and_entities_survive_reopen() {
         err_code(&core, "dave", "SELECT lang FROM mv_r LIMIT 1"),
         "55000"
     );
+}
+
+// intentional: docs/design/matview-materialization-boundary.md
+// 3.6 の表（初回待ちは固定文言の 55000。完了後は従来の同期の実体化と同じ行）
+/// autocommit の CREATE は実行者の文脈だけを同期で実体化し、他テナントは流すまで 55000、流した後は自分の行だけ
+/// を読む。bob の本文の失敗（行数上限の超過）は、alice の応答にも carol の実体にも影響しない（Issue #3944）。
+#[test]
+fn other_contexts_wait_for_the_job_and_one_tenants_failure_does_not_affect_the_others() {
+    let (storage, _p, _g) = open_storage("t42-async");
+    // alice 5 行・bob 6 行・carol 5 行。上限 5 なら bob のジョブだけが超過する。
+    let core = no_retry(
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_result_limits(ResultLimits::new(5))
+            .with_materialization_contexts(all_contexts()),
+    );
+    let outcome = create_ok_undrained(
+        &core,
+        "CREATE MATERIALIZED VIEW mv_a AS SELECT body FROM docs",
+    );
+    assert_eq!(tag_rows(&outcome), (false, true, Some(5)));
+    let alice_before = query(&core, "alice", "SELECT body FROM mv_a LIMIT 5").unwrap();
+    for tenant in ["bob", "carol"] {
+        assert_eq!(
+            err_code(&core, tenant, "SELECT body FROM mv_a LIMIT 5"),
+            "55000",
+            "{tenant}"
+        );
+    }
+    drain_materialization_jobs(&core);
+    let carol = query(&core, "carol", "SELECT body FROM mv_a LIMIT 5").unwrap();
+    let direct = query(&core, "carol", "SELECT body FROM docs LIMIT 5").unwrap();
+    assert_eq!(cells(&carol), cells(&direct));
+    assert_eq!(
+        err_code(&core, "bob", "SELECT body FROM mv_a LIMIT 5"),
+        "55000"
+    );
+    let alice_after = query(&core, "alice", "SELECT body FROM mv_a LIMIT 5").unwrap();
+    assert_eq!(cells(&alice_before), cells(&alice_after));
+}
+
+/// 流す前に再オープンしても、起動時の再開の要求（#3942）で他文脈が実体化される。
+#[test]
+fn reopening_before_the_jobs_run_resumes_the_pending_contexts() {
+    let (storage, path, _g) = open_storage("t42-reopen-undrained");
+    {
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(all_contexts());
+        create_ok_undrained(
+            &core,
+            "CREATE MATERIALIZED VIEW mv_r AS SELECT lang, body FROM docs",
+        );
+    }
+    let reopened = Storage::open(&path).expect("reopen");
+    let core = no_retry(
+        EngineCore::from_storage(reopened, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(all_contexts()),
+    );
+    assert_eq!(
+        err_code(&core, "bob", "SELECT lang, body FROM mv_r LIMIT 100"),
+        "55000"
+    );
+    core.request_materialization_resume();
+    drain_materialization_jobs(&core);
+    let after = query(&core, "bob", "SELECT lang, body FROM mv_r LIMIT 100").unwrap();
+    assert_eq!(after.rows.len(), 6);
 }
 
 #[test]

@@ -26,6 +26,7 @@ use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::matview_jobs::drain_materialization_jobs;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -100,8 +101,13 @@ fn auto_as(
     core.execute_sql_in_session(ctx, &mut session, sql)
 }
 
+/// 成功を要求して実行する。`CREATE MATERIALIZED VIEW` の後は、commit 後に積まれた他文脈の実体化ジョブを
+/// 流しきってから返す（Issue #3944。autocommit の同期範囲は実行者の文脈だけで、他文脈の実体は後続のジョブが書く）。
 fn auto_ok(core: &EngineCore, sql: &str) {
     auto_as(core, &full("alice"), sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    if sql.starts_with("CREATE MATERIALIZED VIEW") {
+        drain_materialization_jobs(core);
+    }
 }
 
 fn auto_code(core: &EngineCore, sql: &str) -> &'static str {
@@ -203,7 +209,10 @@ fn t(values: &[&str]) -> Observed {
     Ok(v)
 }
 
+/// 実行者（alice_full）の実体は COMMIT の時点で確定し、他文脈（alice_public）の実体は COMMIT 後のジョブが書く
+/// （Issue #3945）。ジョブを流しきってから 4 読み手を照合する。
 fn expect(core: &EngineCore, sql: &str, alice_full: Observed, alice_public: Observed) {
+    drain_materialization_jobs(core);
     let got = observe(core, sql);
     let want = [alice_full, alice_public, Err("55000"), Err("55000")];
     assert_eq!(got, want, "{sql}");
@@ -329,6 +338,14 @@ fn with_no_data_and_with_data_recreated_under_the_reused_generation() {
     assert!(got.iter().all(|o| *o == Err("55000")), "{got:?}");
     auto_ok(&core, &insert_sql(10, "a2"));
     auto_ok(&core, "REFRESH MATERIALIZED VIEW mv");
+    // alice の Public のみの文脈は実行者とは別の文脈で、実体は commit 後のジョブが書く（#3943）。
+    // 流しきるまでは、現行の世代に旧実体が無い（WITH NO DATA の後）ので固定の 55000。
+    assert_eq!(
+        observe(&core, "SELECT body FROM mv")[1],
+        Err("55000"),
+        "the pending context has no old entity yet"
+    );
+    drain_materialization_jobs(&core);
     expect(
         &core,
         "SELECT body FROM mv",
@@ -507,6 +524,9 @@ fn insert_then_savepoint_create_rolled_back_to_then_committed() {
             "COMMIT",
         ],
     );
+    // 流す前: 実行者は読め、Public のみの文脈はジョブが書くまで未実体化（55000。設計記録 3.6 の表）。
+    let before_jobs = observe(&core, "SELECT body FROM mv");
+    assert_eq!(before_jobs[1], Err("55000"));
     expect(
         &core,
         "SELECT body FROM mv",

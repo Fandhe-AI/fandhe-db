@@ -650,6 +650,26 @@ pub(crate) struct TxnCatalogView {
     epoch: u64,
 }
 
+/// Tx の COMMIT が成功した後にだけ、実体化待ちの印を持つ matview をジョブへ積む先（Issue #3945。設計記録
+/// `docs/design/matview-materialization-boundary.md` の 3.7）。`core::EngineCore` が実装し、sql 層は core を
+/// 直接参照しない。呼び出しは O(1)・失敗しない契約（`enqueue_materialization` と同じ）。
+pub(crate) trait PostCommitMaterialization: Sync {
+    /// commit 成功後に呼ばれ、`name` の `lineage` の待ち印を実体化ジョブへ積む。
+    fn enqueue_after_commit(
+        &self,
+        name: &str,
+        lineage: crate::catalog::materialized::lineage::MatviewLineage,
+    );
+}
+
+/// COMMIT の成功後に積む matview の保留 1 件（[`ActiveTxn::matview_enqueues`]）。ROLLBACK・`fail`・期限切れ・drop・
+/// commit 失敗では `ActiveTxn` と一緒に捨てるだけで積まれない（印は write txn と一緒に消える）。
+struct PendingMatviewEnqueue<'e> {
+    sink: &'e dyn PostCommitMaterialization,
+    name: String,
+    lineage: crate::catalog::materialized::lineage::MatviewLineage,
+}
+
 /// トランザクション中の状態。`BEGIN` 時点の読み取りスナップショット（`read_snapshot`）と、
 /// 取得済み／未取得を表せる共有書き込みトランザクション（`writer`）、およびその付随状態を持つ
 /// （SQL-31・PERSIST-4・TASK-333、Issue #2399。設計記録は `docs/design/explicit-transaction.md`）。
@@ -684,6 +704,9 @@ struct ActiveTxn<'e> {
     /// 暗黙の abort／`SessionTransaction` の drop）で自動的に abort する。commit は
     /// [`commit_active`] が永続側の commit 成功後にだけ行う。
     temp: Option<TempTxn>,
+    /// COMMIT の成功後にだけ実体化ジョブへ積む matview（Issue #3945）。`ROLLBACK TO` が savepoint の水位
+    /// （[`crate::sql::savepoint::WriteMarks::ddl_matview_enqueue_len`]）まで切り詰める。件数は Tx の文数で有界。
+    matview_enqueues: Vec<PendingMatviewEnqueue<'e>>,
     started_at: Instant,
     /// トランザクション開始時刻（UTC マイクロ秒の壁時計。SQL-37・Issue #1586）。`now()` 系の
     /// 値で、トランザクション内の全文で固定する（`started_at` は壁時計でないため別に持つ）。
@@ -1106,6 +1129,7 @@ impl<'e> SessionTransaction<'e> {
                 let ActiveTxn {
                     writer,
                     temp,
+                    matview_enqueues,
                     started_at,
                     has_writes,
                     function_scopes,
@@ -1125,6 +1149,7 @@ impl<'e> SessionTransaction<'e> {
                     storage,
                     writer,
                     temp,
+                    matview_enqueues,
                     has_writes,
                     &written_by_tenant,
                     &written_tables,
@@ -1268,6 +1293,7 @@ impl<'e> SessionTransaction<'e> {
                     snapshot_generation,
                     read_set: crate::sql::read_set::ReadSet::default(),
                     temp: None,
+                    matview_enqueues: Vec::new(),
                     started_at: Instant::now(),
                     txn_start_micros,
                     statements: 0,
@@ -1327,6 +1353,7 @@ impl<'e> SessionTransaction<'e> {
                 let ActiveTxn {
                     writer,
                     temp,
+                    matview_enqueues,
                     started_at,
                     has_writes,
                     function_scopes,
@@ -1355,6 +1382,7 @@ impl<'e> SessionTransaction<'e> {
                     storage,
                     writer,
                     temp,
+                    matview_enqueues,
                     has_writes,
                     &written_by_tenant,
                     &written_tables,
@@ -1493,6 +1521,7 @@ impl<'e> SessionTransaction<'e> {
             ddl_relations: active.ddl.relations_changed,
             ddl_schema_relations_dropped: active.ddl.schema_relations_dropped,
             ddl_evict_len: active.ddl.evict_sequences.len(),
+            ddl_matview_enqueue_len: active.matview_enqueues.len(),
             // RESTART した SEQUENCE の Tx カーソルは write txn の frame が持つ（Issue #3702）。writer が無ければ
             // RESTART も無い（水位 0）。
             ddl_restart_len: active
@@ -1834,6 +1863,10 @@ impl<'e> SessionTransaction<'e> {
         // 版は戻さず進める（取り消した DDL の後に Parse した準備済み文を現在の版と一致させない。Issue #3551）。
         active.ddl.view_epoch = active.ddl.view_epoch.saturating_add(1);
         active.ddl.evict_sequences.truncate(marks.ddl_evict_len);
+        // 取り消した CREATE MATERIALIZED VIEW のジョブも残さない（Issue #3945）。
+        active
+            .matview_enqueues
+            .truncate(marks.ddl_matview_enqueue_len);
         // 変更ログ（表イベント・キー・上限超過）と commit 記録の足跡（要素・DDL 印・上限超過）も savepoint 時点へ
         // 戻す（Issue #3622・#3709）。基底への復元と差分の再適用の後に、成功した場合だけ 1 回行う。
         // 前提: この復元の中（`table_image::apply`）は捕捉つきの書き込み（キーを積む書き込み）をせず、
@@ -2182,6 +2215,23 @@ impl<'e> SessionTransaction<'e> {
         if let TxnState::Active(active) = &mut self.state {
             active.ddl.removed |= removed;
             active.ddl.evict_sequences.extend(evict_sequences);
+        }
+    }
+
+    /// COMMIT の成功後にだけ `name` の実体化ジョブを積むよう保留する（Issue #3945）。`Active` 以外では何もしない。
+    /// `core/txn_matview_ddl.rs` の CREATE MATERIALIZED VIEW の入口が、他文脈へ印を立てたときだけ呼ぶ。
+    pub(crate) fn defer_matview_enqueue(
+        &mut self,
+        sink: &'e dyn PostCommitMaterialization,
+        name: &str,
+        lineage: crate::catalog::materialized::lineage::MatviewLineage,
+    ) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.matview_enqueues.push(PendingMatviewEnqueue {
+                sink,
+                name: name.to_string(),
+                lineage,
+            });
         }
     }
 
@@ -2940,6 +2990,7 @@ fn commit_active(
     storage: &crate::storage::Storage,
     writer: Option<crate::storage::GatedWriteTxn>,
     temp: Option<TempTxn>,
+    matview_enqueues: Vec<PendingMatviewEnqueue<'_>>,
     has_writes: bool,
     written_by_tenant: &std::collections::BTreeSet<(String, String)>,
     written_tables: &HashSet<String>,
@@ -3056,6 +3107,14 @@ fn commit_active(
     // permit の解放後に捨てても同じ ID の別の SEQUENCE の状態を壊さない）。
     for id in &ddl.evict_sequences {
         storage.sequence_allocator().evict_dropped(*id);
+    }
+    // 永続側の commit 成功後にだけ、他文脈の実体化待ちの印を持つ matview をジョブへ積む（Issue #3945。設計記録 3.7）。
+    // 一時側の commit が後で失敗しても永続側の印は確定済みのため、`temp.commit()` より前に積む。commit 前の失敗・
+    // ROLLBACK では呼ばない（印は定義と一緒に消える）。積み損ねても印は耐久的に残り、起動時の再開が回収する。
+    for pending in matview_enqueues {
+        pending
+            .sink
+            .enqueue_after_commit(&pending.name, pending.lineage);
     }
     // COMMIT 成功: `SET LOCAL hnsw.*` を LOCAL 直前の値へ戻す。
     session.leave_txn_block_on_commit();

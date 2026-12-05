@@ -116,8 +116,8 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3864: `core/matview_unique_validity_tests.rs` の状態操作ヘルパー（`drop_state`・`drop_all_state`）の
     // commit 入口。書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
-    ("core/matview_unique_validity_tests.rs", 333),
-    ("core/matview_unique_validity_tests.rs", 343),
+    ("core/matview_unique_validity_tests.rs", 365),
+    ("core/matview_unique_validity_tests.rs", 375),
     // Issue #3940: `core/matview_job.rs` の 1 文脈ジョブの「捨てる経路」の commit。書き込むのは matview の実体化待ちの
     // 印の永続状態表（比較つき削除）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（実体を書く成功の
     // commit は同じファイルの別の呼び出しで、直前に `bump_table_generation_in_txn` を呼ぶ）ため対象外。
@@ -125,7 +125,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3941: `core/matview_executor.rs` の「失敗への移行」の commit。書き込むのは matview の実体化待ちの印の
     // 永続状態表（状態を「失敗」へ書き換える比較つき更新）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（捨てる経路の印の消し込みと同じ扱い。表世代の対象外）ため対象外。
-    ("core/matview_executor.rs", 784),
+    ("core/matview_executor.rs", 826),
     // Issue #3942: `core/matview_resume.rs` の起動時再開が無効な印をまとめて消す commit。書き込むのは matview の
     // 実体化待ちの印の永続状態表（比較つき削除）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （捨てる経路の印の消し込みと同じ扱い。実体を書く commit は別経路で bump を伴う）ため対象外。
@@ -138,7 +138,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("core/matview_job_tests.rs", 134),
     ("core/matview_job_tests.rs", 140),
-    ("core/matview_job_tests.rs", 719),
+    ("core/matview_job_tests.rs", 724),
     // Issue #3949: `core/matview_cleanup.rs` の掃除ジョブの commit（進捗の更新と最終 txn）。書き込むのは matview の旧世代の
     // 実体メタ・行表・印・掃除要求・帰属の記録だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。消すのは
     // 読み手が到達しない旧世代だけで、表世代の bump も足跡も付けず（変更ログ有効時の LSN 採番の世代もキャッシュ世代に数えない）（他テナントの `40001` の契機を作らない。
@@ -147,9 +147,9 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3949: `core/matview_cleanup_tests.rs` のテスト fixture の commit 入口（他テナントの印を立てる・要求を生で書く）。
     // 書き込むのは印・掃除要求の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。
-    ("core/matview_cleanup_tests.rs", 148),
-    ("core/matview_cleanup_tests.rs", 268),
-    ("core/matview_cleanup_tests.rs", 353),
+    ("core/matview_cleanup_tests.rs", 150),
+    ("core/matview_cleanup_tests.rs", 271),
+    ("core/matview_cleanup_tests.rs", 356),
     // Issue #3949: `catalog/materialized/cleanup_job/tests.rs` のテスト fixture と掃除 1 txn の commit 入口。書き込むのは
     // 実体メタ・行表・印・掃除要求・帰属の記録の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。
@@ -184,7 +184,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 3023),
+    ("sql/transaction.rs", 3074),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が

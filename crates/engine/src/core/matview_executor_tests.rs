@@ -1,5 +1,5 @@
 //! 実体化ジョブの実行器（TABLE-42 のポインタ。Issue #3941）を、alice・bob・carol の 3 テナントで検証するクレート内テスト。
-//! 本番の呼び出し元（#3943〜#3945）は未結線なので、印を直接立ててから入口 `enqueue_materialization` を呼び、同期サイクル
+//! 本番の呼び出し元（#3943〜#3945）は結線済みだが、ここでは印を直接立ててから入口 `enqueue_materialization` を呼び、同期サイクル
 //! （`run_materialization_cycle`）を回して流しきる。サイクルを呼ばなければジョブは走らない（止めておける）。
 //!
 //! 固定すること:
@@ -45,6 +45,8 @@ fn setup(
 ) -> (EngineCore, CleanupGuard, MatviewLineage) {
     let (core, g) = new_core(label);
     run_ok(&core, "alice", MV);
+    // CREATE が commit 後に積んだ bob・carol のジョブを流しきり、以降は手で積むジョブだけにする（Issue #3944）。
+    core.drain_materialization_jobs_for_test(10_000);
     seed(&core.storage, "alice", 10, "a2");
     let lineage = lineage_of(&core.storage, "mv");
     for t in TENANTS {
@@ -375,8 +377,9 @@ fn coalescing_and_queue_bound() {
     assert!(core
         .materialization_log_for_test()
         .contains(&LOG_QUEUE_FULL));
-    // 溢れても印は耐久的に残る（落とした項目の回収は起動時の再開）。
+    // 溢れても印は耐久的に残り、落とした項目の回収のため再開走査の要求が残る（容量回復後に実行中も拾い直す）。
     assert!(mark_exists(&core, "mv", lineage.generation, "alice"));
+    assert!(core.materialization_resume_pending_for_test());
 }
 
 /// ジョブが容量の上限付近のとき、未展開の項目は読まれず後ろへ回り、ジョブが先に流れて容量が空き、その後に展開される。

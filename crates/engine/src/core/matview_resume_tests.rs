@@ -184,6 +184,8 @@ fn invalid_marks_are_removed_whether_pending_or_failed() {
                 &format!("CREATE MATERIALIZED VIEW {n} AS SELECT body FROM docs"),
             );
         }
+        // CREATE が積んだ他文脈のジョブと印は流しきって消す（Issue #3944）。以降の印は各テストが手で立てる。
+        core.drain_materialization_jobs_for_test(10_000);
         // 世代違い: 印を立ててから定義の世代を進める。
         let lg = lineage_of(&core.storage, "mvg");
         stamp(&core, "mvg", "bob");
@@ -376,6 +378,40 @@ fn deletion_is_bounded_per_txn_and_retries_without_losing_marks() {
         .all(|m| !m.contains("alice") && !m.contains("bob")));
 }
 
+/// 前方の再開位置つきの走査の進行中にキューが満杯で要求を落としたら、走査の終端で先頭から再走査する予約を残す
+/// （通り過ぎた位置の印を取りこぼさない）。予約は再走査の積み直しで消える。
+#[test]
+fn full_queue_during_forward_scan_reserves_rescan_from_start() {
+    use super::matview_executor::MAX_PENDING_BATCHES;
+    let path = unique_db_path("resume-rescan");
+    let _g = CleanupGuard(path.clone());
+    {
+        let core = first_boot(&path, &TENANTS);
+        run_ok(
+            &core,
+            "alice",
+            "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
+        );
+        for t in TENANTS {
+            stamp(&core, "mv", t);
+        }
+    }
+    let core = reopen(&path, &TENANTS);
+    core.set_resume_page_limit_for_test(1);
+    core.request_materialization_resume();
+    core.run_materialization_cycle(Duration::ZERO);
+    // 前方の位置つきの走査が残っている。
+    assert!(core.materialization_resume_pending_for_test());
+    let lineage = lineage_of(&core.storage, "mv");
+    for i in 0..(MAX_PENDING_BATCHES + 5) {
+        core.enqueue_materialization(&format!("n{i}"), lineage);
+    }
+    assert!(core.materialization_rescan_after_resume_for_test());
+    assert_eq!(drain(&core), MaterializationCycle::Idle);
+    assert!(!core.materialization_rescan_after_resume_for_test());
+    assert!(!core.materialization_resume_pending_for_test());
+}
+
 /// 注入なし・読み取りレプリカでは要求しても走査が作られず、印は消えず、ジョブも走らない。
 #[test]
 fn noop_without_injection_and_on_read_replica() {
@@ -443,6 +479,8 @@ fn version_mismatched_and_undecodable_marks_are_left_alone() {
                 &format!("CREATE MATERIALIZED VIEW {n} AS SELECT body FROM docs"),
             );
         }
+        // CREATE が積んだ他文脈のジョブと印は流しきって消す（Issue #3944）。以降の印は各テストが手で立てる。
+        core.drain_materialization_jobs_for_test(10_000);
         seed(&core.storage, "bob", 20, "b2");
         let bump = |n: &str, by: u64| {
             let l = lineage_of(&core.storage, n);
