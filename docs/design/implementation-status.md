@@ -3113,3 +3113,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
   - 1 文脈への印の操作（比較つき削除を伴う実体化・版の不一致での破棄・打ち直し）は他の 2 文脈の実体・印・有効性・読み取りに触れない
 - 既存の固定テスト（`matview_refresh_boundary_tests`・`matview_job_tests`・`matview_executor_tests`・`matview_resume_tests`・`matview_startup_sweep_tests`）はアサーションを変えていない。外した文脈の旧実体が実行者へ現れないことは #3866 で固定済みのため再掲しない。
 - 対象外: 3 テナントの越境・非観測の監査は #3955。
+
+## Issue #3955: matview の実体化の境界の 3 テナントの越境・非観測を固定する（TABLE-42。親 #3632）
+
+- 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。結合テスト `tests/table_rls/table42_matview_cross_tenant_nonobservation.rs` を追加した（束ね先 `table_rls` に 1 行）。
+- 固定した性質: 他テナントの状態（実体量・ジョブの失敗・停止・掃除の滞留）を変えても、alice の CREATE・REFRESH・DROP・連鎖削除・`DROP SCHEMA ... CASCADE` の応答と確認点の数が一致する。Tx 内の CREATE は全世界で同じ `42501`。読み手の応答は自分の文脈の状態だけで決まり、初回の待ち・失敗・未実体化の `55000` は同一文言。
+- 発見: 基表の走査の確認点は他テナントの行数に比例する（`SELECT` でも同じ）。matview 固有ではないため、設計記録 4 節の残る観測経路へ記録した。
+- 対象外: security-auditor の監査の実施と結果の記録は PR 側で扱う（#3955）。基表の走査の行数依存の解消は #3632 で判断する。
