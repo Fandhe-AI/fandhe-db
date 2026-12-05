@@ -295,8 +295,12 @@ impl EngineCore {
                 let bound = {
                     let set_columns: Vec<&str> =
                         stmt.assignments.iter().map(|(n, _)| n.as_str()).collect();
-                    let _defer =
-                        self.defer_not_null_scope_for_update(ctx, &schema.name, &set_columns);
+                    let _defer = self.defer_not_null_scope_for_update(
+                        ctx,
+                        super::not_null_deferral::DeferTriggerSource::TriggerHandle(handle),
+                        &schema.name,
+                        &set_columns,
+                    );
                     crate::sql::parser::bind_update_form(form, &schema, session.udfs())?
                 };
                 let crate::sql::parser::BoundUpdateForm::Single(bound) = bound else {
@@ -323,8 +327,12 @@ impl EngineCore {
                         .iter()
                         .map(|(n, _)| n.as_str())
                         .collect();
-                    let _defer =
-                        self.defer_not_null_scope_for_update(ctx, &schema.name, &set_columns);
+                    let _defer = self.defer_not_null_scope_for_update(
+                        ctx,
+                        super::not_null_deferral::DeferTriggerSource::TriggerHandle(handle),
+                        &schema.name,
+                        &set_columns,
+                    );
                     Self::prepare_predicate_update(validated, validated, &schema, session.udfs())?
                 };
                 handle.run_write(table, |target| {

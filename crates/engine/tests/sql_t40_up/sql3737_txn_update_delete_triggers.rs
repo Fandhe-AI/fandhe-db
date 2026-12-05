@@ -593,8 +593,8 @@ fn body_reading_a_dropped_table_matches_the_committed_drop() {
     assert!(got[0].starts_with("42P01"), "{}", got[0]);
 }
 
-/// NOT NULL 列への `SET c = NULL` を BEFORE ROW トリガが補正する形（NOT NULL 検査の延期。確定済みのトリガ定義を読む
-/// `defer_not_null_scope_for_update`）は、DDL を同じ Tx に積んでも確定させた世界と同じ結果になる。補正するトリガが
+/// NOT NULL 列への `SET c = NULL` を BEFORE ROW トリガが補正する形（NOT NULL 検査の延期。束縛と同じ読み取り元〔write txn〕を読む
+/// `defer_not_null_scope_for_update`。Issue #4019）は、DDL を同じ Tx に積んでも確定させた世界と同じ結果になる。補正するトリガが
 /// 無い・補正しない列では `23502` のまま。
 // 0A000 は「拒否が消えたこと」の否定検査にだけ現れる（拒否の固定ではない）。
 // intentional: docs/design/rejection-pin-annotation.md

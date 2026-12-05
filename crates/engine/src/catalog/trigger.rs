@@ -477,7 +477,8 @@ pub(crate) fn list_triggers_in_txn(
 }
 
 /// 読み取り元（確定済みスナップショットなど）から `scope` の表 `table_key` のトリガを名前の昇順で引く
-/// （論理ダンプの書き出し専用。RECOVER-16。他テナントの定義は構造上引けない）。
+/// （論理ダンプの書き出し RECOVER-16 と、トリガ本体の UPDATE の NOT NULL 延期判定 Issue #4019 が使う。
+/// 他テナントの定義は構造上引けない）。
 pub(crate) fn list_triggers_in_source<R: ReadSource>(
     src: &R,
     scope: &str,
