@@ -3067,6 +3067,17 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テスト: `core/matview_refresh_no_data_tests.rs`（3 テナント）。既存の固定テストは、旧実体の物理的な残存・関門による無効へ更新した（強さは保つ）。`table_generation_bump_coverage` の許可リストの行番号を追従した。
 - 対象外: 起動時の回収は #3950、Tx 内の REFRESH の受理は #3703・#3632。
 
+## Issue #3952: 同名の再作成と掃除の未完了の間に、古い世代を読まず削除済みの世代へ書かないことを固定する（TABLE-42。親 #3632）
+
+- 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。設計記録 `matview-materialization-boundary.md` の 3.4・5.1・5.2 の性質を通しのテストで固定した。
+- 新設テスト（2 ファイル）。クレート内の `core/matview_recreate_cleanup_tests.rs` は、再試行待ちのジョブ・古い世代のジョブだけの単独実行・掃除の途中停止が `#[cfg(test)]` の入口に限られるため。結合テストの `tests/table_rls/table42_matview_recreate_pending_cleanup.rs` は公開 API だけで作れる行列（作り直し・滞留・流しきり・開き直し）。停止は「サイクルを呼ばないこと」で表し、時計に依存しない。
+- 固定した性質:
+  - DROP と作り直しの間に全テナントの基表の行を変えても、掃除を止めたまま古い世代の行は読めない（他文脈はジョブの完了まで固定文言の `55000`）
+  - 起動済み・再試行待ち・掃除の前後の古いジョブは書かずに捨てられ、新しい世代の実体・メタ・行表がバイト一致のまま残る
+  - 掃除は bob・carol の古い実体と印を回収し、途中で止めて開き直しても収束する。作り直した alice の応答は滞留の量に依存しない
+  - `DROP TABLE ... CASCADE`・`DROP SCHEMA ... CASCADE`（autocommit）でも同じ
+- 対象外: `WITH NO DATA` の固定は #3953、印の比較つき削除と注入集合の再確認の網羅は #3954、越境と非観測の監査は #3955。
+
 **Issue #4052（DDL 済みの Tx の `EXPLAIN`・`COPY` の残る拒否の記録と `tracked: #3694` の解消）**
 
 - 注記・コメントのみの変更。依存・`unsafe`・公開 API・CI 構成・src の挙動の変更なし。`sql3718`・`sql3735` から `#3694` を除き、`sql4050_acceptance.rs` の `#4052` を `intentional:` へ付け替えた。DDL によらない 3 形の拒否は `explicit-transaction.md`「#4052 の実装記録」に記録。
