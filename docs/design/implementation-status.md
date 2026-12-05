@@ -3029,3 +3029,9 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 要点: 簡易クエリの psql 形・複数文メッセージの暗黙 Tx・拡張クエリ（Describe・Bind・Execute）・ROLLBACK 後の状態・3 テナントの境界を、生バイトの wire クライアントで固定した。残る拒否（`removed`・部分クエリを元にする `MERGE`・SEQUENCE の RENAME の後の `MERGE`）は `0A000` の後に Tx が `E` になり、拡張クエリでは Execute の段で拒否される。
 - 新設テスト: `wire_proto/sql3775_txn_explain_verbose.rs`・`sql3778_txn_explain_merge.rs`・補助 `explain_ddl_wire.rs`。
 - 対象外: PostgreSQL 17 の実機照合は #3533、`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の構文の段の拒否の wire 固定は行わない（engine のテストが固定）。
+## Issue #3948: `REFRESH ... WITH NO DATA` を世代の更新と掃除要求の書き込みに置き換える
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。`WITH NO DATA` の txn が書く物を、新しい世代・初期の版・`populated = false` の定義と、旧世代の掃除要求 1 件に限った（`retire_generation_for_no_data_in_txn`・`lineage::advance_generation_in_txn`）。全文脈の旧実体・印・一意性の状態は同期で消さず、実体量・文脈数が実行者の所要時間に乗らない。commit の後は全文脈が固定文言の `55000`、旧世代は掃除ジョブ（#3949）が消す。
+- 帰属待ちの旧レイアウトは世代を進める前に旧世代へ結び付ける（後の `WITH DATA` での復活を防ぐ）。世代 0（移行前）だけ従来の同期削除。一意性の有効性は鍵に世代を組み込まず、現行の世代のメタを関門にする方式を採った。`clear_materialized_view_entities` は同じ方式にしてテスト専用にした。決定の詳細は設計記録 3.8 の実装の記録（Issue #3948）。
+- 新設テスト: `core/matview_refresh_no_data_tests.rs`（3 テナント）。既存の固定テストは、旧実体の物理的な残存・関門による無効へ更新した（強さは保つ）。`table_generation_bump_coverage` の許可リストの行番号を追従した。
+- 対象外: 起動時の回収は #3950、Tx 内の REFRESH の受理は #3703・#3632。

@@ -153,9 +153,9 @@ fn a_context_without_an_old_entity_reads_55000_until_its_first_job_completes() {
 }
 
 // intentional: docs/design/matview-materialization-boundary.md
-// 3.6 の表と 10 節の決定（WITH NO DATA は #3948 まで全文脈の旧実体を消す。更新待ちとして復活させない）
+// 3.6 の表と 10 節の決定（WITH NO DATA の後は全文脈が 55000。旧実体は更新待ちとして復活させない。物理削除は掃除ジョブ）
 #[test]
-fn with_no_data_still_clears_every_context_and_old_entities_do_not_come_back() {
+fn with_no_data_hides_every_context_and_old_entities_do_not_come_back() {
     let (core, _g) = core_with("rb-nodata", usize::MAX);
     run_ok(&core, "alice", MV);
     drain(&core);
