@@ -2202,7 +2202,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `42702` 検査（`CorePlHost::check_conflicts`）・`%TYPE`・`%ROWTYPE`（`typed_relation_schema`） | 確定済みカタログ | 変更。共通の読み口 `CorePlHost::relation_schema` を新設し、トリガ発火文脈（`HostTxn::Trigger`）は `TriggerWriteHandle::relation_schema`（外側の write txn。読み取り専用）、`DO`・ルーチン（`HostTxn::Session`）は従来どおり確定済みを読む |
 | 本体の SQL の解析（`parse_tokens_gated` の表の解決） | 重ね見があれば write txn 相当、無ければ確定済み | 簡易クエリ・拡張 Execute は区間全体に張り済み。`COPY FROM` の確定（`commit_copy_in_txn_unscrubbed`）は張っていなかったため、`TxnCatalogOverlayScope::enter_for_copy_commit` で書き込み区間に張る（本体が同じ Tx の表へ書く COPY が `42P01` になる再現あり） |
 | `table_schema`・`function_def`・`with_read_source`・`run_write`・`run_delete` | write txn | 変更なし |
-| 定義時の `WHEN`・`defer_not_null_scope_for_update`・USAGE・権限ゲート・ACL | 確定済み | 変更なし。定義・ACL の変更後は guarded（#3713）、SCHEMA の DDL 後は #3700 が閉じている |
+| 定義時の `WHEN`・USAGE・権限ゲート・ACL | 確定済み | 変更なし。定義・ACL の変更後は guarded（#3713）、SCHEMA の DDL 後は #3700 が閉じている |
 | `invoke_trigger_function_in_txn`（Session 版。本番未使用） | 確定済み | 変更なし |
 
 ### 方式と不変条件
@@ -2333,7 +2333,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | 対象表のスキーマ（`dml_table_schema`・`TriggerWriteHandle::table_schema`・`relation_schema`・`function_def`） | write txn | 変更なし |
 | 参照アクション（`constraint/referential_triggers.rs`） | write txn | 変更なし |
 | トリガ本体の型解決・`42702`・本体 SQL の解析 | write txn（#3719） | 変更なし。UPDATE・DELETE 起点でも同じ読み口 |
-| `defer_not_null_scope_for_update`（NOT NULL 検査の延期） | 確定済みのトリガ定義 | 変更なし。同じ Tx で DDL を積んだ後も、トリガ定義の変更は guarded（#3713）・SCHEMA 配下の表の変更は Tx 内 `0A000` で閉じており、確定済みと食い違う状態に到達しない。`sql3737` の `not_null_deferral_follows_before_row_triggers_after_ddl` が両世界の一致で固定する |
+| `defer_not_null_scope_for_update`（NOT NULL 検査の延期） | 書き込み先に合わせる（`InTxn` は write txn、autocommit は確定済み。トリガ本体は外側の write txn を窓口経由） | 呼び出し元が束縛と同じ読み取り元を引数で渡す（#4019）。write txn の読み取りに失敗したら延期しない（確定済みへ落とさない）。世代キャッシュは経ない（V4）。単体は `core/not_null_deferral_source_tests.rs`、SQL 入口は `sql4019` の両世界の一致で固定する |
 | `dropped` の Tx（表・索引・ビューを DROP 済み）の UPDATE・DELETE | write txn | 本体が消えた表を読む形は、DROP を確定させた世界と同じ `42P01`（古い定義で通さない）。`sql3720`・`sql3737` が固定する |
 | オブジェクト権限（ACL）の判定（`parse_tokens_gated` → `privilege_gate::write::require_write_privileges`。拡張クエリは `require_write_privileges_resolved`） | 確定済み（`BEGIN` 時点のスナップショット。`acl_snapshot_for`） | 変更なし。判定は構文解析の直後・書き込みの前で、`Principal::needs_acl_lookup`（束縛済みかつ所有者相当でない主体）のときだけ ACL を引く。未束縛・運用者権限・初期ロールの全権限（所有者相当）は引かない。ACL の対象は、運用者権限を要る種別の DDL の段で `42501` となり DDL 済みの Tx に到達しない（所有者なら通る種別・束縛ロールで通る権限の変更は到達する。その後の拡張クエリは意図的な拒否。「#3818 の実装記録」）ため、DDL 後の Tx の ACL 判定は DDL なしの Tx と同じ入口・同じ読み取り元を通る（確認: 下の実測表）。権限の変更（GRANT・REVOKE）の後は guarded（#3713）で閉じている |
 | トリガ本体の SQL の権限判定（`plpgsql_trigger_host` の本体解析 → `parse_tokens_gated`） | 確定済み（`BEGIN` 時点のスナップショットを持たないため最新の確定済みの ACL。名前解決だけ write txn の重ね見） | 変更なし。主体は発火元セッションの写し（`trigger::subject::current`）から作る派生セッションで、束縛ロールなら本体の INSERT などにも権限が要る（`42501`）。所有者相当は引かない。権限の変更は guarded で閉じているので、同じ Tx の中で確定済みと食い違う ACL を読む形に到達しない。`sql3737_sessions_and_roles.rs` の `trigger_body_privilege_check_matches_a_tx_without_ddl` が、DDL を積んだ Tx と DDL を確定させた世界の Tx の一致、付与・取り消しで結果が変わることを固定する |
@@ -4199,7 +4199,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **拡張クエリ**: Describe は `QUERY PLAN` の単一列で変更なし。Execute は許可リストに従って DDL の後の Parse・Bind が受理され、DDL の前に Bind した portal は既存の版ゲートの固定文言（#3822）のまま。
 - **付け替えた注記・テスト**: `sql3736_txn_merge` の `explain`・`explain-analyze` の拒否行を新設ファイルの受理へ移し `tracked: #3694` の項を外した。`sql3777_txn_explain_joined_dml` の `merge` 行と `tracked: #3778` を外した。
 - **テスト**: `sql_t40_up/sql3778_txn_explain_merge.rs`（DDL 4 形 × MERGE 7 形 × 素・ANALYZE・JSON の両世界一致、木の行・`actual_rows` の絶対値、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態・COMMIT・ROLLBACK、SAVEPOINT への `ROLLBACK TO` と積み直し、残る拒否の固定文言、3 テナントの不変と未コミットの不可視）。
-- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048 で固定（「#4048 の実装記録」）、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テスト、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。 → トリガ発火の一致・autocommit の受理範囲の表は #4050 で固定（「#4050 の実装記録」）。
+- **未実施**: PG17 実機照合（#3698）。文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テストは #4051、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定・autocommit の受理範囲の表は #4050 で固定済み（各「実装記録」）。
 - **対象外**: 部分クエリの元・ビュー対象の MERGE は #3691、拡張クエリの Describe の読み取り元は #3697、PG17 照合は #3698、`EXPLAIN (VERBOSE) MERGE` は #3694、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
 
 ## #3748 の実装記録（CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理。SQL-80・TABLE-27 のポインタ。親 #3700）
@@ -4389,6 +4389,30 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **残した拒否**: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3701・#3819）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（印の前に固定文言の `0A000`。受け皿 #3703）、同じ Tx の `CREATE SCHEMA` 直後の `CREATE VIEW`（#3700）、DDL 後の列別名・CHECK OPTION の既存の拒否。いずれも writer を取る前か印の前に返り、`ROLLBACK TO` で戻せる。
 - **テスト**: `tests/sql_t40_up/sql4020_schema_view.rs`（autocommit との一致・COMMIT／ROLLBACK／SAVEPOINT・`public` への取り違え・別セッションの `DROP SCHEMA`・3 テナント）、`core/txn_ddl/schema_recheck_tests.rs`（写像）、wire-server `wire_proto/sql4020_txn_schema_view.rs`（明示・暗黙 Tx）。`sql3720` の SCHEMA 配下の `DROP VIEW` の固定を受理の挙動へ更新した。
 - **対象外**: SCHEMA 配下の `CREATE MATERIALIZED VIEW` と matview を道連れにする `DROP VIEW ... CASCADE` は #3703、`CREATE OR REPLACE VIEW` は #3701・#3819、ビュー経由の読み取りは #3769。
+
+## #4019 の実装記録（UPDATE の NOT NULL 検査の延期判定の読み取り元。SQL-80 のポインタ。親 #3699・関連 #3713）
+
+- **方式**: `defer_not_null_scope_for_update` を `core/not_null_deferral.rs` へ移し、トリガ定義の読み取り元を引数（`DeferTriggerSource`: 確定済み・共有 write txn・トリガ本体の窓口）で受ける。判定は純関数 `update_triggers_defer_not_null` に分け、規則は変えない。
+- **呼び出し元**: NoSQL 表層の単一行・述語形の UPDATE（束縛が確定済みを読む）と分割実行は確定済み。SQL 表層の 3 形（単一行・述語形・分割前の束縛）は `WriteTarget` から導く（`InTxn` は write txn、autocommit は確定済み）。`EXPLAIN UPDATE` は `schema_txn` に合わせる。トリガ本体の UPDATE は窓口経由で外側の write txn を読む。
+- **対象外の形**: `UPDATE ... FROM`・`ON CONFLICT DO UPDATE`・`MERGE` は本関数を呼ばない。延期は実行時に write txn から引く発火計画に従っており、確定済みを読む第 2 の判定は無い。
+- **不変の根拠**: autocommit と DDL を積んでいない Tx では single-writer の write txn のトリガ集合が確定済みと等しい。トリガ本体は外側の文が writer を保持しており、同じ文がトリガ DDL を含まないので変わらない。
+- **fail-closed と V4**: 読み取りの失敗は延期しない側。別の読み取り元へのフォールバックは無い。どの読み口も世代キャッシュを経ない。
+- **テスト**: `core/not_null_deferral_source_tests.rs`（追加・削除・キーの付け替え・他テナント・読み取り失敗・窓口・中断後）、`sql_t40_up/sql4019_txn_not_null_deferral_source.rs`（SCHEMA 配下の表への Tx 内 DDL の後の UPDATE を確定済みの世界と比較。トリガ 6 形 × 文 8 形 × 簡易・拡張、3 テナント）。
+- **対象外**: Tx 内のトリガ DDL の後の UPDATE の受理は #3713、SCHEMA 配下の改名・`SET SCHEMA` の Tx 内の受理は #3699 の別の子。
+
+## #4051 の実装記録（DDL 済みの Tx の `EXPLAIN (VERBOSE)`・`EXPLAIN [ANALYZE] MERGE` の wire 層の固定。テストのみ。SQL-80・SQL-76・SQL-79 のポインタ。親 #3694）
+
+- **変えていないもの**: src・依存・`unsafe`・公開 API・CI 構成。生バイトの wire クライアントで固定するだけで、#3775・#3778 の engine 側のテストも編集していない。
+- **対象の形**: `EXPLAIN (VERBOSE)`（SELECT・集計・前置形・述語形の UPDATE／DELETE の RETURNING・結合形 `UPDATE ... FROM`・同じ Tx で作った表）、素の `EXPLAIN MERGE`・`EXPLAIN (VERBOSE) MERGE`・`EXPLAIN (FORMAT JSON) MERGE`・`EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) MERGE`。
+- **psql 形**: 簡易クエリで `BEGIN` → `ALTER TABLE ... ADD COLUMN` の後、QUERY PLAN の単一列・完了タグ `EXPLAIN`・ReadyForQuery `T`。`output:` に同じ Tx で足した列が出る。素の EXPLAIN と VERBOSE は書き込まず、ANALYZE の書き込み（`actual_rows: 2`）は同じ Tx で読め、ROLLBACK で残らず、COMMIT で確定する。
+- **暗黙 Tx**: DDL と EXPLAIN を 1 メッセージにした形は `C`（ALTER TABLE）→ `T` → `D`* → `C`（EXPLAIN）→ `Z`（`I`）で、終了後に COMMIT 済み。拒否される形は `C`（ALTER TABLE）→ `E`（`0A000`）→ `Z`（`I`）で、終了後に足した列が無い（暗黙 Tx 全体が巻き戻る）。
+- **拡張クエリ**: Parse（無名の文）→ Describe(S) → Bind → Describe(P) → Execute → Sync の応答（RowDescription の列・行・タグ・状態）が簡易クエリと一致する。書き込む ANALYZE の形は SAVEPOINT と `ROLLBACK TO` で開始状態を揃えて比べた。Parse は DDL の後に行う（DDL の前に Bind した portal は #3822 の版ゲート）。
+- **残る拒否と段**: いずれも固定文言の `0A000` で、Tx は `E`（続く文は `25P02`）、ROLLBACK で `I` に戻り表は変わらない。拡張クエリでは `ParseComplete`・ParameterDescription・RowDescription・BindComplete・RowDescription までは通り、Execute の段で拒否される。他テナントの行の有無で文言・段は変わらない。受け皿: `removed`（DROP の後の同名再作成の VERBOSE）は #3693、部分クエリを元にする `MERGE` は #3691、SEQUENCE の RENAME の後の `MERGE` は #3782。
+- **テナント境界**: alice・bob・carol の 3 接続で、他テナントの同じ主キーの行・secret が QUERY PLAN・`actual_rows`・エラー文言に現れず、他テナントの行が無い世界の出力と完全に一致する。alice の未確定の列は bob・carol から見えず（`42703`）、alice の ROLLBACK・COMMIT の後も bob・carol の行数は変わらない。
+- **観測した差**: 想定どおりで差は無かった。
+- **Issue 本文との差**: #4043・#4044 で `EXPLAIN (VERBOSE)` の結合形・MERGE・CTE が受理済みのため、受理として固定した（拒否の固定は上の残る形だけ）。
+- **新設テスト**: `crates/wire-server/tests/wire_proto/sql3775_txn_explain_verbose.rs`・`sql3778_txn_explain_merge.rs`、共有の補助 `explain_ddl_wire.rs`。
+- **対象外**: PG17 の実機照合は #3533。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` は DDL の有無によらない構文の段の `0A000` で、wire では固定していない（engine の `sql76_explain_verbose.rs` が固定）。
 
 ## #4050 の実装記録（DDL 済みの Tx の `EXPLAIN ANALYZE` のトリガ発火の一致・受理範囲の表・越境の全面行列・残る拒否の個別固定。テストのみ。SQL-80・SQL-76・SQL-79 のポインタ。親 #3694）
 
