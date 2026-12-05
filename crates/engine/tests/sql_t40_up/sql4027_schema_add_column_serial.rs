@@ -438,3 +438,30 @@ fn created_serial_with_sibling_closes_extended_execute() {
     );
     assert_eq!(r.as_ref().err().map(|e| e.wire_code()), Some("0A000"));
 }
+
+/// 同名の列を `ADD COLUMN k INTEGER, ADD COLUMN IF NOT EXISTS k SERIAL` と並べ、後者が skip された場合は
+/// 暗黙 SEQUENCE が作られず印も立たない（列名ではなくアクションごとの結果で判定する）。
+#[test]
+fn skipped_serial_with_same_name_sibling_keeps_extended_execute_open() {
+    let (core, _g) = new_core("sql4027-x4");
+    world(&core, "alice");
+    auto_ok(
+        &core,
+        "CREATE TABLE public.d (id BIGINT PRIMARY KEY, n BIGINT)",
+    );
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN k INTEGER, ADD COLUMN IF NOT EXISTS k SERIAL",
+    );
+    let r = ext(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "INSERT INTO public.d (id, n) VALUES (1, 1) USING OPERATION_ID 'x4'",
+    );
+    assert!(r.is_ok(), "{}", brief(&r));
+}

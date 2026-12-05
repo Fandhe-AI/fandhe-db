@@ -1514,7 +1514,8 @@ pub(crate) fn execute_alter_table_multiple(
         .alter_table_in_single_txn(&stmt.table_name, |txn| {
             run_alter_actions_in_txn(storage, txn, &stmt.table_name, &actions, limits, false)
         })
-        .map_err(|e| map_alter_check_error(storage, &stmt.table_name, e))?;
+        .map_err(|e| map_alter_check_error(storage, &stmt.table_name, e))?
+        .0;
     Ok(AlterTableOutcome {
         table_name: stmt.table_name.clone(),
         action: AlterTableAction::Multiple {
@@ -1542,7 +1543,9 @@ fn map_alter_check_error(
 
 /// [`run_alter_actions_in_txn`] の結果（記述順の各アクションの結果・いずれかがカタログを変えたか・
 /// 道連れに削除した所有 SEQUENCE の内部 ID）。
-type AlterActionsApplied = (Vec<Option<AlterTableAction>>, bool, Vec<u64>);
+///
+/// 第 1 要素は（記述順の各アクションの結果・暗黙 SEQUENCE を実際に作ったか）の組。
+type AlterActionsApplied = ((Vec<Option<AlterTableAction>>, bool), bool, Vec<u64>);
 
 /// 複数アクション（単一アクションを含む）を write txn 内で pass 順に適用する共通本体
 /// （[`execute_alter_table_multiple`] の autocommit と、共有 write txn 版
@@ -1608,7 +1611,12 @@ fn run_alter_actions_in_txn(
         &created_sequence_ids,
     )
     .map_err(|e| alter_in_txn_error(e, map_drop_alter_column_error))?;
-    Ok((results, changed, dropped_sequence_ids))
+    // 暗黙 SEQUENCE（SERIAL・IDENTITY）を実際に作ったか（`IF NOT EXISTS` で skip した採番列は積まれない）。
+    Ok((
+        (results, !created_sequence_ids.is_empty()),
+        changed,
+        dropped_sequence_ids,
+    ))
 }
 
 /// 共有 write txn で適用できる `ALTER TABLE` の形なら対象の表名を返す（`ADD COLUMN`・`DROP COLUMN`・
@@ -1672,13 +1680,14 @@ fn multi_action_child_in_txn(action: &ValidatedAlterTable) -> bool {
 /// 改名や型変更を含む複数アクション）は `0A000`（何も適用しない。行セキュリティの切替は呼び出し元が先に受理する）。
 /// 戻り値の第 2 要素は DROP COLUMN が道連れに削除した所有 SEQUENCE の内部 ID（commit 成功後に採番器から捨てる）、
 /// 第 3 要素は全アクションのうちカタログを変えたものがあったか（`false` は全て冪等な no-op。呼び出し元が
-/// DDL を積んだ印を巻き戻すのに使う）。
+/// DDL を積んだ印を巻き戻すのに使う）、第 4 要素は暗黙 SEQUENCE（SERIAL・IDENTITY）を実際に作ったか
+/// （`IF NOT EXISTS` で skip した採番列は含めない。Issue #4027）。
 pub(crate) fn execute_alter_table_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedAlterTable,
     limits: &SchemaLimits,
-) -> Result<(AlterTableOutcome, Vec<u64>, bool), SqlSurfaceError> {
+) -> Result<(AlterTableOutcome, Vec<u64>, bool, bool), SqlSurfaceError> {
     let Some(table_name) = alter_table_in_txn_target(validated) else {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             "this ALTER TABLE action is not supported inside a transaction block",
@@ -1687,7 +1696,8 @@ pub(crate) fn execute_alter_table_in_txn(
     if !matches!(validated, ValidatedAlterTable::Multiple(_))
         && !multi_action_child_in_txn(validated)
     {
-        return execute_constraint_alter_in_txn(storage, write_txn, validated, limits);
+        return execute_constraint_alter_in_txn(storage, write_txn, validated, limits)
+            .map(|(o, d, c)| (o, d, c, false));
     }
     let actions: Vec<&ValidatedAlterTable> = match validated {
         ValidatedAlterTable::Multiple(stmt) => stmt.actions.iter().collect(),
@@ -1702,7 +1712,7 @@ pub(crate) fn execute_alter_table_in_txn(
         Err(other) => return Err(map_drop_alter_column_error(other)),
     }
     let changed = std::cell::Cell::new(false);
-    let (results, dropped_sequence_ids) =
+    let ((results, created_sequence), dropped_sequence_ids) =
         Storage::alter_table_in_shared_txn(write_txn, table_name, |txn| {
             let applied =
                 run_alter_actions_in_txn(storage, txn, table_name, &actions, limits, true)?;
@@ -1732,6 +1742,7 @@ pub(crate) fn execute_alter_table_in_txn(
         },
         dropped_sequence_ids,
         changed.get(),
+        created_sequence,
     ))
 }
 

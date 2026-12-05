@@ -1254,21 +1254,6 @@ fn added_sequence_columns(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> 
     }
 }
 
-/// 応答の中に、採番列（SERIAL・IDENTITY）を実際に追加した（= 暗黙 SEQUENCE を作った）アクションがあるか。
-/// `IF NOT EXISTS` で skip した採番列と兄弟アクションの変更を取り違えない（`changed` は文全体の変更有無）。
-fn created_sequence_column(
-    stmt: &crate::sql::allowlist::ValidatedAlterTable,
-    action: &crate::sql::ddl::AlterTableAction,
-) -> bool {
-    use crate::sql::ddl::AlterTableAction as R;
-    let names = added_sequence_columns(stmt);
-    match action {
-        R::AddColumn { column_name } => names.contains(&column_name.as_str()),
-        R::Multiple { actions } => actions.iter().any(|a| created_sequence_column(stmt, a)),
-        _ => false,
-    }
-}
-
 impl EngineCore {
     /// 関係の作成が、同じ Tx で `DROP` した名前の再利用か（Issue #3549）。`dropped` の Tx に限り、作った関係のキーが
     /// 確定済みカタログに在るか（= 確定済みの関係を消して作り直した）を点引きで判定する。判定はカタログだけで行い、
@@ -1996,12 +1981,13 @@ impl EngineCore {
                 }
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
-                let (outcome, evict, changed) = crate::sql::ddl::execute_alter_table_in_txn(
-                    &self.storage,
-                    write_txn,
-                    stmt,
-                    &self.schema_limits,
-                )?;
+                let (outcome, evict, changed, created_sequence) =
+                    crate::sql::ddl::execute_alter_table_in_txn(
+                        &self.storage,
+                        write_txn,
+                        stmt,
+                        &self.schema_limits,
+                    )?;
                 if !changed {
                     // 全アクションが冪等な no-op（`ADD COLUMN IF NOT EXISTS` の既存列等）は印を巻き戻す。
                     txn.restore_ddl_started(snap);
@@ -2031,7 +2017,7 @@ impl EngineCore {
                 };
                 // Issue #4027: SCHEMA 配下で暗黙 SEQUENCE を作ったら、拡張 Bind が未修飾の `nextval` を確定済みカタログで
                 // `public` の同名へ解決して採番（非トランザクション）を進める穴を塞ぐ印を立てる（#4021 と同じ）。
-                if in_schema && created_sequence_column(stmt, &outcome.action) {
+                if in_schema && created_sequence {
                     txn.mark_schema_relation_created();
                     if txn.ddl_schema_added() && self.schema_key_added_in_txn(table_name)? {
                         txn.mark_schema_added_then_populated();
