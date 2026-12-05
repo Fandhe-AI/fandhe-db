@@ -112,6 +112,7 @@ mod sql3970_txn_temp_joined_dml;
 mod sql4019_txn_not_null_deferral_source;
 mod sql4020_schema_view;
 mod sql4021_schema_sequence;
+mod sql4022_schema_alter_sequence;
 
 mod sql3748_boundaries;
 mod sql3748_common;
