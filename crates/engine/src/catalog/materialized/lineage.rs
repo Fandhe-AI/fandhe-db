@@ -6,7 +6,7 @@
 //! `REFRESH ... WITH DATA` の番号。#3936 は値を持たせて払い出すだけだった。実体のキーへの組み込みと読み取りの限定（#3937）は
 //! [`super::entity_location`] が [`read_lineage_in`] で世代・版を引いて結線した。
 //! 旧形式の移行（#3938）は [`attribute_v1_bytes`] で結線した。REFRESH での版の更新（#3943）は [`bump_version_in_txn`] で結線した。
-//! 世代の更新（#3948）は後続が [`store_lineage_in_txn`] 等で結線する。
+//! 世代の更新（#3948。`REFRESH ... WITH NO DATA`）は [`advance_generation_in_txn`] で結線した。
 //!
 //! 名前の注意: ここでいう世代は、表単位の `table_generation`（`bump_table_generation_in_txn`）や
 //! `relation_revision` の版とは別物（別のカウンタ・別の値）。区別のため型名は [`MatviewLineage`] とする。
@@ -184,6 +184,28 @@ pub(crate) fn bump_version_in_txn(
     };
     store_lineage_in_txn(write_txn, name, next)?;
     Ok(next)
+}
+
+/// 定義の世代を新しい世代へ進め、（旧 (世代・版), 新 (世代・版)）を返す（`REFRESH ... WITH NO DATA`。#3948）。
+/// 新しい世代は CREATE と同じ専用カウンタから払い出し、版は初期値へ戻す。再符号化せず [`store_lineage_in_txn`] の
+/// 固定位置の差し替えだけで進めるので、`populated` のバイト・指紋・同一性・`relation_revision` は変わらない。
+/// 世代 0（未帰属の v1）・定義なし・カウンタの溢れは、値を含まない固定文言のエラーで何も書かない（fail-closed）。
+/// 旧世代の掃除要求は呼び出し元が世代を進めた後に同じ txn で書く（要求は現行以上の世代を拒否するため）。
+pub(crate) fn advance_generation_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<(MatviewLineage, MatviewLineage)> {
+    let retired = read_lineage_in(write_txn, name)?
+        .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
+    if retired.generation == 0 {
+        return Err(corrupt("materialized view entities are not attributed"));
+    }
+    let next = MatviewLineage {
+        generation: stamp_matview_generation_in_txn(write_txn)?,
+        version: INITIAL_VERSION,
+    };
+    store_lineage_in_txn(write_txn, name, next)?;
+    Ok((retired, next))
 }
 
 /// 旧形式（v1）の定義 blob を、世代 `generation`・初期の版の v2 へ上げた blob を返す（#3938 の移行用）。
