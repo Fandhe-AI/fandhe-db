@@ -19,11 +19,25 @@ const KINDS: [&str; 2] = [
 /// 形の掃引。4 変種（先行 DDL の有無 × 他テナントの有無）で、較正 `(確認点, poll)` を絶対値で固定し、応答の種類が上の 2 つだけ
 /// （確認点の総数 0 の形は中断されない）であること、poll の総数が他テナントの有無で変わらないことを確かめる。
 fn check_form(name: &str, expected: [(u32, u32); 4]) {
+    check_form_with(name, expected, false);
+}
+
+/// `check_form` の変種。`log_sensitive` が真で変更ログの強制有効時は、確認点の総数を下限（通常ビルドの値以上）として扱う
+/// （変更ログの記録ぶん確認点が増える。poll の総数は絶対値のまま固定する）。
+fn check_form_with(name: &str, expected: [(u32, u32); 4], log_sensitive: bool) {
     let sql = form(name);
     let mut polls = Vec::new();
     for (i, (first, others)) in VARIANTS.into_iter().enumerate() {
         let sw = sweep(&format!("sql4030-{name}-{i}"), sql, first, others);
-        assert_eq!(sw.calibration, expected[i], "{name}: variant {i}");
+        if log_sensitive && change_log_forced() {
+            assert!(
+                sw.calibration.0 >= expected[i].0 && sw.calibration.1 == expected[i].1,
+                "{name}: variant {i}: {:?}",
+                sw.calibration
+            );
+        } else {
+            assert_eq!(sw.calibration, expected[i], "{name}: variant {i}");
+        }
         let want: std::collections::BTreeSet<String> = if sw.calibration == (0, 0) {
             // 位置 0 の確認点・過ぎた期限でも中断されない（通らないことの固定）。
             [format!("deadline: {}", sw.applied)]
@@ -79,24 +93,33 @@ fn drop_index_if_exists_cancellation_leaves_no_partial_effect() {
 
 #[test]
 fn drop_table_cancellation_leaves_no_partial_effect() {
-    check_form("drop_table", [(96, 2), (98, 2), (128, 2), (130, 2)]);
+    check_form_with("drop_table", [(96, 2), (98, 2), (128, 2), (130, 2)], true);
 }
 
 #[test]
 fn drop_table_mixed_cancellation_leaves_no_partial_effect() {
-    check_form("drop_table_mixed", [(164, 2), (166, 2), (212, 2), (214, 2)]);
+    check_form_with(
+        "drop_table_mixed",
+        [(164, 2), (166, 2), (212, 2), (214, 2)],
+        true,
+    );
 }
 
 #[test]
 fn drop_table_cascade_cancellation_leaves_no_partial_effect() {
-    check_form("drop_table_cascade", [(89, 2), (89, 2), (107, 2), (107, 2)]);
+    check_form_with(
+        "drop_table_cascade",
+        [(89, 2), (89, 2), (107, 2), (107, 2)],
+        true,
+    );
 }
 
 #[test]
 fn drop_table_restrict_cancellation_leaves_no_partial_effect() {
-    check_form(
+    check_form_with(
         "drop_table_restrict",
         [(95, 2), (97, 2), (127, 2), (129, 2)],
+        true,
     );
 }
 

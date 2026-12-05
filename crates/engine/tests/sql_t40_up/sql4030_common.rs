@@ -15,8 +15,8 @@ use engine::interrupt::{
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::{SessionTransaction, TransactionLimits};
 
-use crate::sql3746_common::tx_as;
-use crate::sql4029_common::{auto_as, auto_ok_as, session_for, shown_tx, state};
+use crate::sql3746_common::{shown, tx_as};
+use crate::sql4029_common::{auto_as, auto_ok_as, ids_of, session_for, shown_tx, state};
 use crate::temp_db::CleanupGuard;
 
 /// 検査対象の形。`name` は識別子、`sql` は alice が流す DDL。
@@ -84,6 +84,11 @@ pub(crate) fn form(name: &str) -> &'static str {
         .find(|(n, _)| *n == name)
         .map(|(_, q)| *q)
         .expect("form")
+}
+
+/// 変更ログの強制有効時（`FANDHE_CHANGE_LOG_ORACLE` 設定時）は、`DROP TABLE` の確認点の総数が増えて絶対値が通常ビルドと一致しない。
+pub(crate) fn change_log_forced() -> bool {
+    std::env::var_os("FANDHE_CHANGE_LOG_ORACLE").is_some()
 }
 
 /// 世界。alice は `s.t`（id 1..4・索引 `i`）・`s.p`・`s.c`（子）・`public.t2`・`public.t`。`others` なら bob・carol も同名の表を別の行で持つ。
@@ -206,12 +211,36 @@ fn recover<'a>(
     );
 }
 
+/// `state` が見ない対象の断面（`s.p`・`s.c`・`public.t2` の存在と行、外部キー・CHECK・既定値の効き）。世界を変えるため `state` の後に呼ぶ。
+fn extra_state(core: &EngineCore, tenant: &str) -> String {
+    let mut out = format!(
+        "s.p={:?} s.c={:?} public.t2={:?}",
+        ids_of(core, tenant, "s.p"),
+        ids_of(core, tenant, "s.c"),
+        ids_of(core, tenant, "public.t2")
+    );
+    for probe in [
+        "INSERT INTO s.c (id, pid) VALUES (9, 999)",
+        "INSERT INTO s.t (id, body) VALUES (200, 'x')",
+        "INSERT INTO s.t (id) VALUES (9001)",
+        "SELECT body FROM s.t WHERE id = 9001",
+    ] {
+        out.push_str(&format!(" | {}", shown(&auto_as(core, tenant, probe))));
+    }
+    out
+}
+
 /// 確定後の断面（応答の SQLSTATE、alice と他テナントの状態）。
 fn committed(core: &EngineCore, others: bool, code: String) -> Vec<String> {
-    let mut v = vec![code, state(core, "alice")];
-    if others {
-        v.push(state(core, "bob"));
-        v.push(state(core, "carol"));
+    let mut v = vec![code];
+    let tenants: &[&str] = if others {
+        &["alice", "bob", "carol"]
+    } else {
+        &["alice"]
+    };
+    for t in tenants {
+        v.push(state(core, t));
+        v.push(extra_state(core, t));
     }
     v
 }
