@@ -53,10 +53,12 @@ use crate::storage::Visibility;
 
 pub(crate) mod cleanup_job;
 pub(crate) mod cleanup_requests;
+pub(crate) mod context_sweep;
 pub(crate) mod entity_location;
 pub(crate) mod lineage;
 pub(crate) mod materialization_marks;
 pub(crate) mod migration;
+pub(crate) mod orphan_generations;
 pub(crate) mod unique_validity;
 
 #[cfg(test)]
@@ -235,7 +237,7 @@ pub(crate) fn audit_matview_rows(
         }
         // 旧レイアウトは、世代 0（帰属待ち）か、定義の世代へ帰属済み（#3938 の記録と一致）か、記録は無いが帰属待ちの
         // 状態（変更ログ有効の DB を `enable_change_log` なしで開いた場合）のときだけ監査する。どれでもない（再作成・世代の更新の後に残った）旧レイアウトは、
-        // 帰属の記録の世代に掃除要求があれば覆い、無ければ孤児（回収は #3950）。
+        // 帰属の記録の世代に掃除要求があれば覆い、無ければ孤児（起動時の掃除〔Issue #3950。`orphan_generations`〕が要求を書いて回収する）。
         RowsTableLayout::Legacy
             if lineage.generation != 0
                 && !entity_location::legacy_readable_in(read_txn, name, lineage.generation)? =>
@@ -280,7 +282,15 @@ pub(crate) fn next_matview_name_after(
     read_txn: &redb::ReadTransaction,
     after: Option<&str>,
 ) -> Result<Option<String>> {
-    let table = match read_txn.open_table(MATERIALIZED_VIEWS_TABLE) {
+    next_matview_name_after_in(read_txn, after)
+}
+
+/// [`next_matview_name_after`] の読み取り元を問わない版（起動時の掃除〔Issue #3950〕が write txn の中で定義を順に辿る）。
+pub(crate) fn next_matview_name_after_in<S: ReadSource>(
+    src: &S,
+    after: Option<&str>,
+) -> Result<Option<String>> {
+    let table = match src.open_table(MATERIALIZED_VIEWS_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -290,10 +300,12 @@ pub(crate) fn next_matview_name_after(
         None => std::ops::Bound::Unbounded,
     };
     let mut iter = table.range::<&str>((lower, std::ops::Bound::Unbounded))?;
-    match iter.next() {
-        Some(entry) => Ok(Some(entry?.0.value().to_string())),
-        None => Ok(None),
-    }
+    let found = match iter.next() {
+        Some(entry) => Some(entry?.0.value().to_string()),
+        None => None,
+    };
+    drop(iter);
+    Ok(found)
 }
 
 /// matview `name` の実体の行表が消えているか（整合検査。RECOVER-13 のポインタ）。実体を書く経路は

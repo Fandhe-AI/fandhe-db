@@ -221,6 +221,9 @@
 //! matview の掃除ジョブ（TABLE-42・Issue #3949。フラグなし）: 常駐スレッド `matview-cleanup`（`matview_cleanup`）が、
 //! 起動直後と固定の周期（60 秒）で、DROP 系が書いた掃除要求を起点に旧世代の実体・印を分割 commit で消す。
 //! 読み取りレプリカでは起動しない。起動に成功しても stderr には何も出さない（`docs/design/matview-materialization-boundary.md`）。
+//! 起動時の掃除（Issue #3950）: 注入（`with_materialization_contexts`）の後・実体化の再開の要求の前に
+//! `request_matview_startup_sweep` を呼ぶ。認証構成から外れた文脈の実体・印と、定義・要求に属さない世代を実行器の
+//! スレッドが回収する（注入なし・空の注入・読み取りレプリカでは何もしない。成功時は何も出さない）。
 //!
 //! `--change-log-archive-dir <dir>`・`--change-log-retain-records <n>`・`--change-log-archive-interval-secs <n>`:
 //! 変更ログのアーカイブ先・保持件数・書き出し周期。`--change-log` が前提で、保持・周期はアーカイブ先が前提。保持の
@@ -3554,10 +3557,15 @@ fn run_server(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Issue #3950: 起動時の掃除を要求する（認証構成から外れた文脈の実体・印と、定義・要求に属さない世代の回収。O(1) で、
+    // 走査・削除は実行器のスレッドで進む。起動処理は完了を待たない）。注入集合が無い・空の構成・読み取りレプリカでは何もしない。
+    // 呼び出し位置は注入（`with_materialization_contexts`）の後・再開の要求の前（実行器は掃除が残る間は再開走査を取らない）。
+    core.request_matview_startup_sweep();
+
     // Issue #3942: 起動時の実体化の再開を要求する（O(1) で、走査・無効な印の消去・ジョブは実行器のスレッドで進む。
     // 起動処理は完了を待たない）。呼び出し位置は注入（`with_materialization_contexts`）の後・実行器スレッドの起動の前。
-    // 外れた文脈の実体の掃除（#3950）はこの呼び出しの前へ置く。順序が入れ替わっても、ジョブは書く txn の中の再確認で
-    // 外れた文脈へ書かない。注入集合が無い構成・読み取りレプリカでは何もしない。
+    // 外れた文脈の実体の掃除（#3950）は上の要求で結線済みで、この呼び出しより前に置く。順序が入れ替わっても、ジョブは
+    // 書く txn の中の再確認で外れた文脈へ書かない。注入集合が無い構成・読み取りレプリカでは何もしない。
     core.request_materialization_resume();
 
     // Issue #3941: matview 実体化ジョブの実行器を常駐させる（注入集合が無い構成・読み取りレプリカでは起動せず、

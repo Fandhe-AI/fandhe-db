@@ -17,6 +17,11 @@
 //! 無効な印は `matview_resume` が比較つき・分割 commit で消す。入口は O(1) で、走査は実行器のスレッドで進む
 //! （起動処理はジョブの完了を待たない）。「失敗」の印は起動時に再試行しない。
 //!
+//! 起動時の掃除（Issue #3950）: [`EngineCore::request_matview_startup_sweep`] が、認証構成から外れた文脈の実体と、定義・要求に
+//! 属さない世代を回収する作業項目（起動時の掃除）を積む。再開走査より先に取り出し、掃除が残る間は再開走査を取らない
+//! （外れた文脈へ書かないことは各ジョブの再確認が守るので、順序は安全性ではなく無駄なジョブを減らすためのもの）。
+//! 保存の失敗が上限（再試行回数）を超えたら今回の起動の掃除は諦め、再開走査を塞がない。
+//!
 //! 上限: 未展開の項目・文脈ジョブの件数、文脈ごとの行数・1 試行の所要時間・再試行回数（[`MaterializationJobLimits`]）。
 //! `Busy`（writer の待機上限の超過）は失敗に数えない。上限を超えた失敗は、印を（世代・版）の比較つきで「失敗」へ移す。
 //! 溢れて落とした項目の印は耐久的に残り、起動時の再開（#3942）が回収する。再開走査の項目は溢れても捨てず、
@@ -27,6 +32,7 @@
 //! フック〔RECOVER-8〕が入った構成ではフックが先にプロセスを終える。それを弱めない）。
 
 use super::matview_job::{JobFailure, MaterializationJob, MaterializationJobOutcome};
+use super::matview_startup_sweep::{SweepPhase, SweepStep};
 use super::EngineCore;
 use crate::catalog::materialized::lineage::MatviewLineage;
 use crate::catalog::materialized::materialization_marks::{
@@ -58,6 +64,10 @@ pub(super) const LOG_CONTEXT_LIMIT: &str =
 pub(super) const LOG_SCAN_FAILED: &str =
     "materialization mark scan failed; pending marks will be resumed at startup";
 pub(super) const LOG_RESUME_FAILED: &str = "materialization resume scan failed; it will be retried";
+pub(super) const LOG_SWEEP_FAILED: &str =
+    "materialization startup sweep failed; it will be retried";
+pub(super) const LOG_SWEEP_GAVE_UP: &str =
+    "materialization startup sweep gave up; it will be retried at the next startup";
 pub(super) const LOG_FAIL_MARK_FAILED: &str =
     "materialization failure transition failed; the mark stays pending";
 
@@ -192,8 +202,21 @@ pub(super) struct ResumeScan {
     not_before: Instant,
 }
 
+/// 起動時の掃除の項目（段階と再開位置・失敗の回数はメモリだけ）。
+pub(super) struct StartupSweep {
+    pub(super) phase: SweepPhase,
+    /// 保存の失敗の回数（諦める上限の判定用）。
+    attempts: u32,
+    not_before: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct ExecutorState {
+    /// 起動時の掃除（高々 1 つ）。
+    pub(super) sweep: Option<StartupSweep>,
+    /// テスト専用: 掃除の 1 txn の削除件数の差し替え。
+    #[cfg(test)]
+    pub(super) sweep_budget: Option<usize>,
     batches: VecDeque<Batch>,
     /// 再開走査（高々 1 つ）。
     pub(super) resume: Option<ResumeScan>,
@@ -231,6 +254,7 @@ impl ExecutorState {
     fn is_empty(&self) -> bool {
         self.batches.is_empty()
             && self.resume.is_none()
+            && self.sweep.is_none()
             && self.jobs.is_empty()
             && self.transitions.is_empty()
     }
@@ -266,9 +290,11 @@ impl ExecutorState {
             .chain(
                 self.resume
                     .iter()
-                    .filter(|_| self.can_take_resume())
+                    // 掃除が残る間は再開走査を取らないので、その期限は数えない（数えると待機が 0 になり空回りする）。
+                    .filter(|_| self.can_take_resume() && self.sweep.is_none())
                     .map(|r| r.not_before),
             )
+            .chain(self.sweep.iter().map(|w| w.not_before))
             .min()
     }
 
@@ -351,6 +377,7 @@ impl MaterializationExecutor {
 /// 取り出した作業。
 enum Work {
     Batch(Batch),
+    Sweep(StartupSweep),
     Resume(ResumeScan),
     Job(JobItem),
     Transition(TransitionItem),
@@ -446,6 +473,101 @@ impl EngineCore {
         });
         drop(st);
         exec.wake.notify_one();
+    }
+
+    /// 起動時の掃除を要求する入口（Issue #3950）。認証構成から外れた文脈の実体と、定義・要求に属さない世代の回収を先頭から
+    /// 積んで通知するだけ（O(1)・失敗を返さない）。実体の走査・削除は実行器のスレッドで進み、呼び出し元（wire-server の
+    /// 起動処理）は完了を待たない。注入集合が無い・空の構成・読み取りレプリカでは何もしない（空の集合を「全部外れた」と
+    /// 読んで全消去しない）。呼び出し位置は注入（`with_materialization_contexts`）の後・[`Self::request_materialization_resume`]
+    /// の前（再開走査は掃除が残る間は取り出されない）。
+    pub fn request_matview_startup_sweep(&self) {
+        if !self.materialization_executor_enabled()
+            || self
+                .materialization_contexts
+                .as_ref()
+                .is_none_or(|l| l.is_empty())
+        {
+            return;
+        }
+        let exec = &self.materialization_executor;
+        let mut st = exec.lock();
+        st.sweep = Some(StartupSweep {
+            phase: SweepPhase::first(),
+            attempts: 0,
+            not_before: Instant::now(),
+        });
+        drop(st);
+        exec.wake.notify_one();
+    }
+
+    /// 起動時の掃除 1 ステップ。`Busy` は数えずに少し置いて同じ位置から再試行する。保存の失敗・panic は同じ位置から
+    /// バックオフで再試行し、連続の失敗が再試行回数の上限を超えたら今回の起動の掃除を諦める（再開走査を塞がない）。
+    fn run_sweep(&self, sweep: StartupSweep) {
+        #[cfg(test)]
+        let budget = self
+            .materialization_executor
+            .lock()
+            .sweep_budget
+            .unwrap_or(super::matview_startup_sweep::DEFAULT_SWEEP_BUDGET);
+        #[cfg(not(test))]
+        let budget = super::matview_startup_sweep::DEFAULT_SWEEP_BUDGET;
+        let page = super::matview_startup_sweep::DEFAULT_ORPHAN_PAGE;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if self.take_test_storage_fault() {
+                return Err(JobFailure::Storage);
+            }
+            self.startup_sweep_step(&sweep.phase, budget, page)
+        }));
+        let limits = self.materialization_job_limits;
+        let mut st = self.materialization_executor.lock();
+        let now = Instant::now();
+        let next = match outcome {
+            Ok(Ok(SweepStep::Next(phase))) => StartupSweep {
+                phase,
+                attempts: 0,
+                not_before: now,
+            },
+            Ok(Ok(SweepStep::Done)) => return,
+            Ok(Err(JobFailure::Busy)) => StartupSweep {
+                not_before: due_after(now, limits.backoff_after(1)),
+                ..sweep
+            },
+            Ok(Err(JobFailure::ContextLimit)) => {
+                st.log(LOG_CONTEXT_LIMIT);
+                // 何も書かずに文脈の掃除を終え、孤児の登録へ進む。
+                match sweep.phase {
+                    SweepPhase::Contexts { .. } => StartupSweep {
+                        phase: SweepPhase::Orphans(Default::default()),
+                        attempts: 0,
+                        not_before: now,
+                    },
+                    SweepPhase::Orphans(_) => return,
+                }
+            }
+            Ok(Err(JobFailure::Storage)) | Err(_) => {
+                let attempts = sweep.attempts.saturating_add(1);
+                if attempts > limits.max_retries {
+                    st.log(LOG_SWEEP_GAVE_UP);
+                    return;
+                }
+                st.log(LOG_SWEEP_FAILED);
+                StartupSweep {
+                    attempts,
+                    not_before: due_after(now, limits.backoff_after(attempts)),
+                    ..sweep
+                }
+            }
+            Ok(Err(_)) => {
+                // 再試行しても変わらない失敗。今回の起動の掃除を諦める（何も確定させていない）。
+                st.log(LOG_SWEEP_GAVE_UP);
+                return;
+            }
+        };
+        // 進行中に新しい要求が来ていれば（`sweep` が `Some`）、そちらが先頭から読むので続きは捨てる。
+        if st.sweep.is_none() {
+            st.sweep = Some(next);
+        }
     }
 
     /// 再開走査 1 ページ: 譲る入口で 1 ページを分類し（`matview_resume`）、有効な「待ち」の (名前, 世代) を未展開の項目へ
@@ -585,7 +707,12 @@ impl EngineCore {
                 return st.batches.remove(i).map(Work::Batch);
             }
         }
-        if st.can_take_resume() && st.resume.as_ref().is_some_and(|r| r.not_before <= now) {
+        // 起動時の掃除は再開走査より先に取り出し、残る間（バックオフの待ちを含む）は再開走査を取らない。
+        if st.sweep.is_some() {
+            if st.sweep.as_ref().is_some_and(|w| w.not_before <= now) {
+                return st.sweep.take().map(Work::Sweep);
+            }
+        } else if st.can_take_resume() && st.resume.as_ref().is_some_and(|r| r.not_before <= now) {
             return st.resume.take().map(Work::Resume);
         }
         if let Some(i) = st.transitions.iter().position(|t| t.not_before <= now) {
@@ -600,6 +727,7 @@ impl EngineCore {
     fn process_work(&self, work: Work) {
         match work {
             Work::Batch(b) => self.expand_batch(b),
+            Work::Sweep(w) => self.run_sweep(w),
             Work::Resume(r) => self.run_resume(r),
             Work::Job(j) => self.run_queued_job(j),
             Work::Transition(t) => self.run_transition(t),
@@ -867,6 +995,18 @@ impl EngineCore {
     #[cfg(test)]
     pub(crate) fn set_resume_page_limit_for_test(&self, n: usize) {
         self.materialization_executor.lock().resume_page_limit = Some(n);
+    }
+
+    /// テスト専用: 起動時の掃除の 1 txn の削除件数を差し替える（実効値は下限 4 に丸められる）。
+    #[cfg(test)]
+    pub(crate) fn set_matview_sweep_budget_for_test(&self, n: usize) {
+        self.materialization_executor.lock().sweep_budget = Some(n);
+    }
+
+    /// テスト専用: 起動時の掃除が残っているか。
+    #[cfg(test)]
+    pub(crate) fn matview_startup_sweep_pending_for_test(&self) -> bool {
+        self.materialization_executor.lock().sweep.is_some()
     }
 
     /// テスト専用: 再開走査が残っているか。

@@ -68,6 +68,7 @@ pub use matview_executor::{MaterializationCycle, MaterializationJobLimits};
 mod matview_job;
 // 起動時の実体化の再開走査 1 ページ（無効な印の比較つき消去と有効な印の積み直し。TABLE-42・Issue #3942）。
 mod matview_resume;
+mod matview_startup_sweep;
 // 掃除要求を起点に旧世代の実体・印を消す掃除ジョブの 1 サイクル（TABLE-42・Issue #3949）。
 mod matview_cleanup;
 pub use matview_cleanup::MatviewCleanupCycle;
@@ -142,6 +143,8 @@ mod matview_job_tests;
 // 起動時の実体化の再開走査を 3 テナントで検証する（TABLE-42・Issue #3942）。
 #[cfg(test)]
 mod matview_resume_tests;
+#[cfg(test)]
+mod matview_startup_sweep_tests;
 // matview の世代・版が他テナントの CREATE で変わらず、利用者へ出ないこと（Issue #3936）。
 #[cfg(test)]
 mod matview_lineage_tests;
