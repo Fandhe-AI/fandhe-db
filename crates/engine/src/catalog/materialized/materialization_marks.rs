@@ -376,6 +376,45 @@ pub(crate) fn remove_marks_of_generation_in_txn(
     Ok(keys.len())
 }
 
+/// 起動時の文脈の掃除（Issue #3950）用: 世代 `generation` の印のうち、文脈が `expected`（認証構成に残る文脈キーの
+/// バイト列）に無いものを、（世代・版）によらず無条件に最大 `limit` 件消し、消した件数を返す。比較つきの削除
+/// （[`remove_mark_if_matches_in_txn`]）は版を要するが、外れた文脈の印はどの版でも役目が無い（ジョブは注入集合の
+/// 再確認で捨てる）ため版を見ない。他の世代・他の名前・期待する文脈の印には触れず、decode できない鍵は消さない。
+/// 表が無ければ表を作らず 0。`generation` 0 は `Err`。
+pub(crate) fn remove_stale_marks_of_generation_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    generation: u64,
+    expected: &std::collections::HashSet<Vec<u8>>,
+    limit: usize,
+) -> Result<usize> {
+    if generation == 0 {
+        return Err(invalid("materialization mark lineage out of range"));
+    }
+    let keys = {
+        let table = match ReadSource::open_table(write_txn, MATVIEW_MATERIALIZATION_MARKS_TABLE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        super::entity_location::collect_stale_keys_limited(
+            &table,
+            name,
+            Some(generation),
+            expected,
+            limit,
+        )?
+    };
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let mut table = write_txn.open_table_logged(MATVIEW_MATERIALIZATION_MARKS_TABLE)?;
+    for ctx in &keys {
+        table.remove((name, ctx.as_slice()))?;
+    }
+    Ok(keys.len())
+}
+
 /// 世代 `generation` の印が 1 件でもあるか（先頭 1 件の点検査。表が無ければ偽）。掃除ジョブの最終確認が使う。
 pub(crate) fn marks_of_generation_present_in<S: ReadSource>(
     src: &S,

@@ -18,8 +18,8 @@
 //!
 //! REFRESH ... WITH DATA（#3943）は実行者の文脈だけを同期で入れ替え、他文脈は旧実体を残したまま印を打ち直して
 //! commit 後のジョブへ委ねる。他文脈の一意性の有効性は、そのジョブの完了で新しい実体とともに記録される（テストは
-//! `drain_materialization_jobs` で流しきる）。認証構成から外した文脈の旧実体は REFRESH で消えず、起動時の回収（#3950）を
-//! 待つ。本ファイルは索引作成と適格判定の経路だけを比べ、残る経路の現状は末尾のテストが固定する。
+//! `drain_materialization_jobs` で流しきる）。認証構成から外した文脈の旧実体は REFRESH で消えず、起動時の掃除（#3950。
+//! `request_matview_startup_sweep` を要求した起動）が回収する（本ファイルは要求しない構成なので残る）。本ファイルは索引作成と適格判定の経路だけを比べ、残る経路の現状は末尾のテストが固定する。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -542,7 +542,7 @@ fn removed_context_old_entity_is_invisible_to_executors() {
     auto_ok(&core, "carol", PLAIN);
     assert_eq!(auto(&core, "carol", CONCURRENTLY).result, base_conc_ok);
     // 外した文脈は、重複・多数行の旧実体があっても適格にならない。REFRESH は他文脈の旧実体を消さないので、
-    // 旧実体は bob 自身の旧行のまま残る（起動時の回収は #3950。他テナントの行を含まない）。
+    // 旧実体は bob 自身の旧行のまま残る（起動時の掃除を要求しない構成。回収は #3950 で結線済み。他テナントの行を含まない）。
     // intentional: docs/design/create-view.md
     assert_eq!(auto(&core, "bob", CONCURRENTLY).code(), Some("55000"));
     drain_materialization_jobs(&core);

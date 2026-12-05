@@ -5,7 +5,7 @@
 //! 「掃除要求」として別表 [`CLEANUP_REQUESTS_TABLE_NAME`] へ残すための部品を持つ。整合検査
 //! （`storage::integrity`。[`super::audit_matview_rows`]・[`super::materialization_marks::audit_materialization_marks`]）は
 //! 要求のある世代の実体・印を孤児として報告しない。本番の書き込みは、DROP 系 3 経路（DROP MATERIALIZED VIEW・連鎖削除・DROP SCHEMA CASCADE。
-//! `drop_materialized_view_with`）へ #3947 で結線済み。残る結線は #3948（`WITH NO DATA`）・#3949（要求を起点にした掃除ジョブ）・#3950（起動時の回収）が行う。
+//! `drop_materialized_view_with`）へ #3947 で結線済み。#3949（要求を起点にした掃除ジョブ）・#3950（起動時の孤児の世代の登録。`orphan_generations`）も結線済み。残る結線は #3948（`WITH NO DATA`）が行う。
 //!
 //! 鍵は (matview 名, `[世代 u64 BE]` のちょうど 8 バイト)。世代 0 は払い出されない予約値で鍵にしない。
 //! 文脈キー・テナントは持たない（1 つの世代に何文脈の実体があっても要求は 1 件）。
@@ -271,7 +271,7 @@ pub(crate) fn cleanup_request_covers_in<S: ReadSource>(
 
 /// 列挙: 表全体を (名前・世代) 順に `after` の次から最大 `limit` 件（1〜[`MAX_REQUEST_PAGE`] に丸める。0 は `Err`）
 /// 返す。結果のメモリは `limit` に比例する。続きがあるときだけ `next` を返す。破損した項目は
-/// [`ListedRequest::Undecodable`] として返し、列挙を止めない。表が無ければ空（表を作らない）。結線先: #3949（掃除ジョブ。結線済み）・#3950。
+/// [`ListedRequest::Undecodable`] として返し、列挙を止めない。表が無ければ空（表を作らない）。結線先: #3949（掃除ジョブ。結線済み）。
 pub(crate) fn list_cleanup_requests_page_in<S: ReadSource>(
     src: &S,
     after: Option<&RequestCursor>,

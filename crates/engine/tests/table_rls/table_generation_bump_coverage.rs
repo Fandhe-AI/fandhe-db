@@ -125,7 +125,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3941: `core/matview_executor.rs` の「失敗への移行」の commit。書き込むのは matview の実体化待ちの印の
     // 永続状態表（状態を「失敗」へ書き換える比較つき更新）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（捨てる経路の印の消し込みと同じ扱い。表世代の対象外）ため対象外。
-    ("core/matview_executor.rs", 826),
+    ("core/matview_executor.rs", 954),
     // Issue #3942: `core/matview_resume.rs` の起動時再開が無効な印をまとめて消す commit。書き込むのは matview の
     // 実体化待ちの印の永続状態表（比較つき削除）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （捨てる経路の印の消し込みと同じ扱い。実体を書く commit は別経路で bump を伴う）ため対象外。
@@ -139,6 +139,15 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("core/matview_job_tests.rs", 134),
     ("core/matview_job_tests.rs", 140),
     ("core/matview_job_tests.rs", 724),
+    // Issue #3950: `core/matview_startup_sweep.rs` の起動時の掃除の 2 つの commit（外れた文脈の実体・印・有効性の削除、
+    // 孤児の世代の掃除要求の登録）。書き込むのは matview の実体・印・一意性の有効性・掃除要求の表だけで、
+    // `CATALOG_TABLE`・`user_rows` には触れず、表世代も進めない（外れた文脈には到達する読み手がいない。再開走査の
+    // 印の削除の commit と同じ扱い）ため対象外。
+    ("core/matview_startup_sweep.rs", 147),
+    ("core/matview_startup_sweep.rs", 165),
+    // Issue #3950: `core/matview_startup_sweep_tests.rs` のテスト fixture（`remove_def_raw`）の commit 入口。定義表だけを
+    // 直接書き換える（要求を残さない旧い削除の再現）ため、バンプ対象の表が構造的に存在しない。
+    ("core/matview_startup_sweep_tests.rs", 438),
     // Issue #3949: `core/matview_cleanup.rs` の掃除ジョブの commit（進捗の更新と最終 txn）。書き込むのは matview の旧世代の
     // 実体メタ・行表・印・掃除要求・帰属の記録だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。消すのは
     // 読み手が到達しない旧世代だけで、表世代の bump も足跡も付けず（変更ログ有効時の LSN 採番の世代もキャッシュ世代に数えない）（他テナントの `40001` の契機を作らない。
@@ -327,12 +336,12 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `drop_schema_cascade_gated_in_txn`（`DROP SCHEMA ... CASCADE` の write txn 内本体。Issue #3554）: 先頭の
     // 1 件は autocommit の CASCADE の commit。表・matview の世代 bump は本体（`drop_tables_collecting_sequences`・
     // matview の掃除。同じ txn 内）が済ませており、この関数には bump の呼び出しが無い。
-    ("catalog/namespace.rs", 887),
-    ("catalog/namespace.rs", 790),
-    ("catalog/namespace.rs", 825),
-    ("catalog/namespace.rs", 1122),
-    ("catalog/namespace.rs", 1426),
-    ("catalog/namespace.rs", 1542),
+    ("catalog/namespace.rs", 914),
+    ("catalog/namespace.rs", 817),
+    ("catalog/namespace.rs", 852),
+    ("catalog/namespace.rs", 1149),
+    ("catalog/namespace.rs", 1453),
+    ("catalog/namespace.rs", 1569),
     ("catalog/sequence.rs", 2237),
     ("catalog/sequence.rs", 2255),
     ("catalog/sequence.rs", 2301),
