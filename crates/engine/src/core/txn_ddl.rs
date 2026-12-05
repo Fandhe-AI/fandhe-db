@@ -172,6 +172,26 @@ fn map_drop_view_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSur
     }
 }
 
+/// txn の `DROP SEQUENCE`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #4021）。
+/// 不在は番兵（本体が `42P01`）、中断は `57014`、他は [`crate::sql::ddl::map_sequence_error`]（fail-closed）。
+fn map_drop_sequence_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_sequence_error(other, "DROP SEQUENCE failed"),
+    }
+}
+
+/// txn の `CREATE SEQUENCE`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #4021）。
+/// 本体と同じ契約（不在は `42P01`・中断は `57014`）。
+fn map_create_sequence_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    crate::sql::ddl::map_sequence_error(e, "CREATE SEQUENCE failed")
+}
+
 /// txn の `CREATE VIEW` の本文が読む別 SCHEMA の生存確認の失敗を SQLSTATE へ写す（Issue #4020）。
 /// 不在は番兵（本体の参照先検証が `42P01` を返す）、中断は `57014`、他は [`crate::sql::ddl::map_create_view_error`]。
 fn map_view_body_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
@@ -1584,6 +1604,60 @@ impl EngineCore {
             ));
         }
         Ok(())
+    }
+
+    /// Tx 内の SCHEMA 配下の `CREATE SEQUENCE` の事前判定（Issue #4021。writer 取得後・DDL の印を立てる前に呼ばれる）。
+    /// SCHEMA の生存・USAGE・CREATE を write txn 上で判定し直す（所有者ゲートは持たない）。何も書かない。
+    pub(super) fn recheck_create_sequence_schema_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        key: &str,
+    ) -> Result<(), SqlSurfaceError> {
+        self.recheck_schema_target_in_write_txn(
+            ctx,
+            session,
+            write_txn,
+            key,
+            SchemaTargetRecheck {
+                require_create: true,
+                missing: map_create_sequence_schema_recheck_error,
+            },
+        )
+    }
+
+    /// Tx 内の SCHEMA 配下の `DROP SEQUENCE` の事前判定（Issue #4021。writer 取得後・DDL の印を立てる前に呼ばれる）。
+    /// SCHEMA の生存・USAGE を write txn 上で判定し直す（所有者ゲートは持たない）。SCHEMA が不在なのに SEQUENCE が
+    /// write txn に残る不変条件の違反は内部エラー、不在なら本体へ渡す（`42P01`）。何も書かない。
+    pub(super) fn recheck_drop_sequence_schema_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        key: &str,
+    ) -> Result<(), SqlSurfaceError> {
+        match self.recheck_schema_target_in_write_txn(
+            ctx,
+            session,
+            write_txn,
+            key,
+            SchemaTargetRecheck {
+                require_create: false,
+                missing: map_drop_sequence_schema_recheck_error,
+            },
+        ) {
+            Ok(()) => Ok(()),
+            Err(SqlSurfaceError::UndefinedObject { .. }) => {
+                if crate::catalog::sequence::sequence_exists_in_txn(write_txn, key)
+                    .map_err(|_| internal())?
+                {
+                    return Err(internal());
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Tx 内の SCHEMA 配下の `ALTER TABLE` の事前判定（Issue #3747。`AlterTable` の腕から、writer 取得後・DDL の印を
