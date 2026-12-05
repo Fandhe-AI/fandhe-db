@@ -121,9 +121,10 @@ pub fn min_of_samples(samples: &[Duration]) -> Result<Duration, DotBlockError> {
         .ok_or(DotBlockError::EmptySamples)
 }
 
-/// 相対ノイズ帯 `(max - min) / min`（`policy.md` §4「変更を含まない参照区間の
-/// run-to-run 差分」の算出式）。`samples` は同一プロセス内の複数反復値、または
-/// run 間（プロセス起動ごと）の代表値列のどちらにも使える純関数。
+/// 相対ノイズ帯 `(max - min) / min`（`benchmark-judgement-policy.md` §4
+/// 「変更を含まない参照区間の run-to-run 差分」の算出式）。`samples` は同一
+/// プロセス内の複数反復値、または run 間（プロセス起動ごと）の代表値列の
+/// どちらにも使える純関数。
 ///
 /// 空・非有限値混入・`min <= 0.0`（`Duration` は非負のため理論上は
 /// `min == 0.0` のみだが、将来の呼び出し元がスケール後の値を渡す可能性に
@@ -168,8 +169,8 @@ pub fn render_block_ab_line(
 
 /// 参照区間（1 行版 `dot` の既存 `label=current` 計測。変更を含まない区間）の
 /// 1 プロセス起動ぶんの代表値（`ref_median_ms`）と、同一プロセス内の反復間
-/// 相対ノイズ帯（`band`。情報提供の参考値。`policy.md` §4 が要求する
-/// run-to-run〔プロセス起動間〕幅とは別の量——後者は `ref_median_ms` を
+/// 相対ノイズ帯（`band`。情報提供の参考値。`benchmark-judgement-policy.md`
+/// §4 が要求する run-to-run〔プロセス起動間〕幅とは別の量——後者は `ref_median_ms` を
 /// N ≥ 5 プロセス起動ぶん集めて [`relative_band`] へ渡すことで doc 側が算出
 /// する）を整形する。
 pub fn render_block_ab_reference_line(
