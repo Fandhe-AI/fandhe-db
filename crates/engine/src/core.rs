@@ -169,6 +169,9 @@ mod matview_recreate_cleanup_tests;
 // `WITH NO DATA` の後の待ちの失効と旧実体の非復活の固定（TABLE-42・Issue #3953）。
 #[cfg(test)]
 mod matview_no_data_expiry_tests;
+// 印の比較つき削除と注入集合の再確認の固定（TABLE-42・Issue #3954）。
+#[cfg(test)]
+mod matview_mark_cas_recheck_tests;
 // VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
 mod view_precheck_source_tests;

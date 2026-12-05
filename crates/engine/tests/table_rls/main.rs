@@ -133,6 +133,7 @@ mod table41_view_column_aliases;
 mod table41_view_or_replace;
 mod table42_create_materialized_view;
 mod table42_matview_index_drop;
+mod table42_matview_mark_cas_recheck;
 mod table42_matview_no_data_expiry;
 mod table42_matview_recreate_pending_cleanup;
 mod table42_matview_unique_cross_tenant;
