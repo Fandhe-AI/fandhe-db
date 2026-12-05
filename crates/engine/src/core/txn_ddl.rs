@@ -835,8 +835,7 @@ pub(super) fn check_post_ddl_statement(
                 }
         }
         // Issue #3550: `EXPLAIN` 系は、write txn を読み取り源に結線済みの形だけ受理する（`explain_allowed_after_ddl`）。
-        // `USING PLAN` を伴う `EXPLAIN` は行を返さず計画と世代照合だけで完結するため受理に含める（`USING PLAN` を伴う
-        // `SELECT` 本体は下で拒否のまま。受け皿は #3533）。
+        // `USING PLAN` を伴う `EXPLAIN` は行を返さず計画と世代照合だけで完結するため受理に含める。
         ParsedSql::Statement(Statement::Explain(_))
         | ParsedSql::ExplainInsert(_)
         | ParsedSql::ExplainDml(_)
@@ -846,7 +845,7 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::ExplainAnalyzeDml(_) => {
             // Issue #3721: 表・索引を DROP した Tx（`dropped`）も #3550 と同じ `Writer` 経路で受理する。消えた表・ビューは
             // 解析段の重ね見と write txn の読み取りで `42P01`／`42P10`／`42704` になる。`EXPLAIN ANALYZE` の内側の DML は
-            // 実行経路で許可リスト・トリガ判定を再適用する。形の列挙は変えない（残る形の受け皿は #3694）。
+            // 実行経路で許可リスト・トリガ判定を再適用する。残る拒否は `removed`・`schema_changed`・guarded・ビュー・DDL によらない拒否で、記録は設計記録の「#4052 の実装記録」。
             !removed && explain_allowed_after_ddl(session, parsed)
         }
         ParsedSql::Statement(stmt) => match stmt {

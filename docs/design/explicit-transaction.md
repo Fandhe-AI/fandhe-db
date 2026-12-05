@@ -4469,3 +4469,21 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テナント境界**（`sql4049_tenants.rs`）: alice・bob・carol で、他テナントの行・同名の SCHEMA・表が alice の全段の観測に現れず、未コミットの書き込み・足した列が別セッション・他テナントから見えない。COMMIT の後も bob・carol の行・件数は確定値のまま。
 - **新設テスト**: `sql_t40_up/sql4049_{common,extended,roles,rewind,tenants}.rs`。
 - **未実施・対象外**: トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx・wire の拡張クエリは #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533。ACL の主体の拡張クエリの受理は #3713。
+
+## #4052 の実装記録（DDL 済みの Tx の `EXPLAIN`・`COPY` の残る拒否の記録と `tracked: #3694` の解消。SQL-80・SQL-76 のポインタ。親 #3694）
+
+- **変えたもの**: 注記とコメントだけ。src の挙動・依存・`unsafe`・公開 API・CI 構成・wire-server は変えていない。拒否固定テストの本体・期待値は変えていない。前の記録（#4050 の表の「#4052」のセル等）は書き換えず、残る拒否の記録は本節を正とする（#4046 の記録と同じ作法）。
+- **DDL によらない拒否（意図的）**: 次の 3 形は autocommit でも DDL 済みの Tx でも同じ `0A000` で、DDL 済みの Tx 固有ではない。黙って VERBOSE なしへ縮退しない fail-closed を保つ。DDL 済みの Tx は、DDL を確定させた世界の Tx・autocommit と同じ SQLSTATE・文言になる（`sql4050_acceptance.rs` が固定）。
+
+  | 形 | 入口 | SQLSTATE | 固定文言 |
+  | -- | ---- | -------- | -------- |
+  | `EXPLAIN (ANALYZE, VERBOSE)`・`EXPLAIN ANALYZE VERBOSE` | `sql::explain_options` | `0A000` | `EXPLAIN ANALYZE with VERBOSE is not implemented yet` |
+  | `EXPLAIN (VERBOSE, FORMAT JSON)` | `core.rs` の FORMAT JSON の振り分け | `0A000` | `EXPLAIN FORMAT JSON is not supported with ANALYZE or VERBOSE` |
+  | `EXPLAIN (VERBOSE) INSERT ... SELECT` | `core.rs` の VERBOSE の振り分け | `0A000` | `EXPLAIN VERBOSE is not supported for this statement yet` |
+
+  autocommit を含めてこれらを受理するかは別の設計判断で、本 Issue の範囲外（根拠は `explain-search-engine-exposure.md` の #2060 追記。前例は「#3695 の実装記録」の「DDL に依らない拒否」）。
+- **付け替えた注記**: `sql3718`・`sql3735` は `#3694` を除去（表に該当の行は無かった）。`sql4050_acceptance.rs` は `#4052` を `intentional:` へ。`git grep -E 'tracked:.*#3694\b' -- crates` は 0 件。表の他の行は子 #4043・#4044・#4046 が外し済み。
+- **コメント**: `core/txn_ddl.rs` の `EXPLAIN` 分岐のコメントを現状（#3743 で `USING PLAN` の `SELECT` 本体は結線済み）へ更新、`sql3773` のモジュールコメントの列挙を明確化。`explain_verbose_exec.rs`・`temp_route.rs`・wire 側のモジュールコメントは確認し変更不要。
+- **`tracked: #3533` の確認**: 該当なし。`sql3717` に `EXPLAIN`・`COPY` の行は無く、他の `#3533` 注記はビュー（#3769）・同名再作成（#3784）・他テナントの SCHEMA 名指しで、付け替え対象ではない。
+- **越境の対応**: 結合形 DML・`MERGE`・CTE は `sql4050_tenants.rs`、拡張クエリの `COPY`・`USING PLAN` の VERBOSE は `sql4045`・`sql4046`・`sql4049_tenants.rs` が担う。`dropped` の素の `EXPLAIN`・簡易 `COPY` と `EXPLAIN INSERT ... SELECT` の 3 テナント行列の新設は本 PR では行っていない（対象外）。
+- **親 close 前の突合**: `scripts/check_issue_closeout.sh 3694` は `untracked=42 closed-only=68 cycles=4 ok=46`（終了コード 1）。CYCLE は #3548↔#3550・#3695↔#3743・#3773↔#3774・#4043↔#4048。#4047 が親 #3694 に委ねた項目と #4050 の観測差（受け皿なし）は、起票・追記にユーザー承認が要るため未実施。親 close 前に人が判断する。
