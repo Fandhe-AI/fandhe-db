@@ -163,6 +163,9 @@ mod matview_drop_cleanup_tests;
 // 掃除ジョブが旧世代の実体・印を分割 commit で消すことを 3 テナントで検証する（TABLE-42・Issue #3949）。
 #[cfg(test)]
 mod matview_cleanup_tests;
+// 同名の再作成と掃除の未完了の間に、古い世代を読まず削除済みの世代へ書かないことの固定（TABLE-42・Issue #3952）。
+#[cfg(test)]
+mod matview_recreate_cleanup_tests;
 // VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
 mod view_precheck_source_tests;
