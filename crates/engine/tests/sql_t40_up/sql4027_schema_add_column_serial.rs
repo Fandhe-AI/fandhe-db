@@ -53,14 +53,30 @@ fn column_of(core: &EngineCore, tenant: &str, col: &str) -> Result<Vec<Option<i6
     }
 }
 
-/// 暗黙 SEQUENCE `name` の有無を autocommit の `DROP SEQUENCE` の SQLSTATE で見る（在れば `2BP01`、無ければ `42P01`）。
-fn seq_present(core: &EngineCore, name: &str) -> bool {
+/// 暗黙 SEQUENCE の所有状態。
+#[derive(Debug, PartialEq, Eq)]
+enum SeqState {
+    /// 列に所有されている（`DROP SEQUENCE` が `2BP01`）。
+    Owned,
+    /// 在るが所有されていない（`DROP SEQUENCE` が成功する。観測で実際に削除される）。
+    Unowned,
+    /// 無い（`42P01`）。
+    Absent,
+}
+
+/// `name` の所有状態を autocommit の `DROP SEQUENCE` の結果で見る。
+fn seq_state(core: &EngineCore, name: &str) -> SeqState {
     match auto_as(core, "alice", &format!("DROP SEQUENCE {name}")) {
-        Ok(_) => true,
-        Err(e) if e.wire_code() == "2BP01" => true,
-        Err(e) if e.wire_code() == "42P01" => false,
+        Ok(_) => SeqState::Unowned,
+        Err(e) if e.wire_code() == "2BP01" => SeqState::Owned,
+        Err(e) if e.wire_code() == "42P01" => SeqState::Absent,
         other => panic!("{name}: unexpected {other:?}"),
     }
+}
+
+/// `name` が在るか（所有の有無は問わない）。
+fn seq_present(core: &EngineCore, name: &str) -> bool {
+    seq_state(core, name) != SeqState::Absent
 }
 
 fn insert_row(core: &EngineCore, id: i64) {
@@ -104,7 +120,7 @@ fn shapes_match_autocommit() {
             );
         }
         for seq in ["s.t_n_seq", "s.t_body_seq", "public.t_n_seq"] {
-            assert_eq!(seq_present(&core, seq), seq_present(&base, seq), "{sql}");
+            assert_eq!(seq_state(&core, seq), seq_state(&base, seq), "{sql}");
         }
         assert!(!got.contains('#'), "{sql}: {got}");
     }
@@ -297,7 +313,7 @@ fn name_collision_picks_the_same_alias_as_autocommit() {
     );
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
     for seq in ["s.t_n_seq", "s.t_n_seq1", "s.t_n_seq2"] {
-        assert_eq!(seq_present(&core, seq), seq_present(&base, seq), "{seq}");
+        assert_eq!(seq_state(&core, seq), seq_state(&base, seq), "{seq}");
     }
     assert_eq!(
         column_of(&core, "alice", "n"),
@@ -465,4 +481,19 @@ fn skipped_serial_with_same_name_sibling_keeps_extended_execute_open() {
         "INSERT INTO public.d (id, n) VALUES (1, 1) USING OPERATION_ID 'x4'",
     );
     assert!(r.is_ok(), "{}", brief(&r));
+}
+
+/// 所有されていない sequence は所有済みと区別される（所有関係の欠落を比較が見逃さない）。
+#[test]
+fn unowned_sequence_differs_from_owned() {
+    let (owned, _g1) = new_core("sql4027-owned");
+    world(&owned, "alice");
+    auto_ok(&owned, "ALTER TABLE s.t ADD COLUMN n SERIAL");
+    let (unowned, _g2) = new_core("sql4027-unowned");
+    world(&unowned, "alice");
+    auto_ok(&unowned, "CREATE SEQUENCE s.t_n_seq");
+    assert_ne!(
+        seq_state(&owned, "s.t_n_seq"),
+        seq_state(&unowned, "s.t_n_seq")
+    );
 }
