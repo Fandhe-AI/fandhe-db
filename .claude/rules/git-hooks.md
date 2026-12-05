@@ -49,6 +49,7 @@ paths:
   - secrets-guard: 資格情報ファイルはリモートへ送る前に止める必要がある（CI に同等の検査は無い）
   - conventional-commits（commit-msg）: CI の commitlint（`lint-docs`）は `pull_request` でのみ実行され、
     push 済みの中間コミットは PR refs に残るため、作成時点で形式を揃える
+  - body-max-line-length（commit-msg）: 同じ理由で本文の行長を作成時点で揃える（下記「明示的な例外」）
 
 ### 明示的な例外
 
@@ -58,6 +59,17 @@ paths:
     rustfmt は `mod` 宣言を辿るため crate ルートを含むと伸び、`crates/engine/src/lib.rs` 単体で約 1.2 秒
   - `--all-files`（`.rs` 約 700 件）では約 7.3 秒かかるが、全ファイルを staged にするコミットは想定しない
   - Claude の編集は PostToolUse フック（`.claude/settings.json`）で整形済みのため、本ジョブは主に手編集の検知用
+- commit-msg の body-max-line-length は CI の commitlint（`lint-docs`）の
+  `local/body-max-line-length-with-exemptions`（本文 1 行 100 文字・URL を含む行は免除）と重複するが、
+  次の理由で維持する（2026-12-05 計測・決定）
+  - 自動実装のエージェントが CI で落ちてから直す空回りが多い（修正 23 件）。コミットの時点で止める
+  - CI は `pull_request` でのみ実行され、push 済みの中間コミットは PR refs に残る（conventional-commits と同じ理由）
+  - 文字数は bash の `${#var}` を UTF-8 ロケールで数える（mawk はバイト数、gawk・`wc -m` はロケール次第のため）。
+    UTF-8 ロケールで正しく数えられることを確かめられない環境では判定せずに通す
+    （fail-closed の例外。誤った拒否を避け、CI の commitlint が最終的な検査として残る）
+  - commitlint 側の digest による免除（過去の 2 件）は再現しない
+  - 計測値: `lefthook run commit-msg` でジョブ単体 2 ms（commit-msg 全体 7 ms）。
+    本文 1 万行のメッセージでも約 0.11 秒
 
 ## 書き方の規約
 

@@ -9,10 +9,10 @@
 #   重いチェック（clippy・test）はフックで実行しない（pre-push は置かない）。push 前に
 #   手元で確かめたい場合は `make ci`（CI と同等のチェック）を任意で実行する
 # - GitHub Actions（ci.yml の rust-ci・lint-docs 等）で実行する検査はフックで重複実行しない
-#   （例外は rustfmt-check のみ。理由と計測値は .claude/rules/git-hooks.md）
+#   （例外は rustfmt-check・body-max-line-length のみ。理由と計測値は .claude/rules/git-hooks.md）
 # - フックに残すのは 1 秒未満で終わり、手元で止める意味があるものに限る:
 #   secrets-guard（資格情報をリモートへ送る前に止める。CI では手遅れ）・rustfmt-check・
-#   conventional-commits（中間コミットは PR refs に残るため、作成時点で形式を揃える）
+#   conventional-commits・body-max-line-length（中間コミットは PR refs に残るため、作成時点で揃える）
 
 pre-commit:
   parallel: true
@@ -80,3 +80,64 @@ commit-msg:
           echo "形式: <type>(<scope>): <説明>  （type: feat|fix|perf|refactor|test|docs|build|ci|chore）" >&2
           exit 1
         fi
+
+    # コミット本文の行長の検査（CI の commitlint の local/body-max-line-length-with-exemptions と
+    # 同じ基準: 1 行 100 文字以内・URL を含む行は免除）。CI と重複する例外の理由と計測値は
+    # .claude/rules/git-hooks.md「明示的な例外」。commitlint 側の digest による免除（過去の 2 件）は
+    # 手元では再現しない。対象は件名（コメント・空行を除いた最初の行）より後の行で、`#` で始まる
+    # コメント行・scissors 行（`git commit -v`）以降・URL を含む行は除く。Merge / Revert / fixup /
+    # squash は conventional-commits と同じく対象外。
+    #
+    # 文字数（Unicode のコードポイント数。commitlint の `[...line].length` と同じ）で数える。
+    # 本文の大半は日本語のため、バイト数で数える mawk・ロケール次第で変わる gawk / wc -m は使わず、
+    # bash の ${#var} を UTF-8 ロケールで使う。ロケールは候補を順に設定し、3 バイトの「あ」が
+    # 1 文字と数えられることを確かめてから採用する（macOS には C.UTF-8 が無く、bash 3.2 でも動く）。
+    # 文字数を確実に数えられない環境（bash・UTF-8 ロケールが無い）では、誤って拒否しないよう
+    # 判定せずに通す。CI の commitlint が最終的な検査として残るため安全側である。
+    # lefthook の run は sh で動くため、bash を明示的に呼ぶ（スクリプト内では単引用符を使わない）
+    - name: body-max-line-length
+      run: |
+        if ! command -v bash >/dev/null 2>&1; then
+          echo "skip: bash が無いためコミット本文の行長を検査しません" >&2
+          exit 0
+        fi
+        bash -c '
+          limit=100
+          probe=$(printf "\343\201\202")
+          ok=
+          for loc in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8 UTF-8; do
+            { LC_ALL=$loc; } 2>/dev/null
+            if [ "${#probe}" -eq 1 ]; then ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "skip: UTF-8 ロケールが無く文字数を数えられないため、コミット本文の行長を検査しません" >&2
+            exit 0
+          fi
+          n=0; subject=; bad=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
+            case $line in
+              "# ------------------------ >8 ------------------------"*) break ;;
+              "#"*) continue ;;
+            esac
+            if [ -z "$subject" ]; then
+              [ -z "$line" ] && continue
+              subject=$line
+              case $subject in
+                Merge*|Revert*|fixup!*|squash!*) exit 0 ;;
+              esac
+              continue
+            fi
+            case $line in
+              *http://*|*https://*) continue ;;
+            esac
+            if [ "${#line}" -gt "$limit" ]; then
+              echo "NG: コミット本文の ${n} 行目が ${#line} 文字です（上限 ${limit} 文字）" >&2
+              bad=1
+            fi
+          done < "$1"
+          if [ "$bad" -ne 0 ]; then
+            echo "本文の各行を ${limit} 文字以内に折り返してください（URL を含む行は対象外。CI の commitlint と同じ基準）" >&2
+            exit 1
+          fi
+        ' body-max-line-length {1}
