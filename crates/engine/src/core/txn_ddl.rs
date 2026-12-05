@@ -256,8 +256,9 @@ fn map_alter_table_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlS
 
 /// SCHEMA 配下の表への `ALTER TABLE` のうち Tx 内で受理する形か（Issue #3747。SQL-80・TABLE-27 のポインタ）。
 ///
-/// 正の許可リストで、列単位のアクション（SERIAL・IDENTITY・ENUM 型の列の追加を除く）と単独の制約の追加だけを
-/// 受理する。改名・型変更・`DROP CONSTRAINT`・`SET SCHEMA`・`DROP EXPRESSION` は偽（固定文言の `0A000`。
+/// 正の許可リストで、列単位のアクション（SERIAL・IDENTITY・ENUM 型の列の追加を除く）・単独の制約の追加・
+/// 単独の `RENAME COLUMN`・非 ENUM の `ALTER COLUMN TYPE`（Issue #4024）だけを受理する。
+/// `RENAME TO`・`DROP CONSTRAINT`・`SET SCHEMA`・`DROP EXPRESSION`・ENUM 型への変更は偽（固定文言の `0A000`。
 /// 受け皿は #3699、ENUM 型の列は #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
 fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;
@@ -279,6 +280,8 @@ fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable)
     match stmt {
         A::Multiple(m) => m.actions.iter().all(column_action),
         A::AddUnique(_) | A::AddPrimaryKey(_) | A::AddCheck(_) | A::AddForeignKey(_) => true,
+        A::RenameColumn(_) => true,
+        A::AlterColumnType(c) => !sql_type_may_name_enum(&c.column_type),
         other => column_action(other),
     }
 }
