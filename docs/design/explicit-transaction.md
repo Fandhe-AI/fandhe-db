@@ -4372,6 +4372,23 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **新設テスト**: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。
 - **対象外**: 拡張クエリ・束縛ロールは #4049、トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx は #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533・#3698。
 
+## #4025 の実装記録（SCHEMA 配下の表の `RENAME TO`・`DROP CONSTRAINT`。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- **受理した形**: SCHEMA 配下の表への単独の `RENAME TO`（同じ SCHEMA の中）と `DROP CONSTRAINT`。`schema_alter_shape_allowed` に 2 腕を足しただけで、実行本体・SCHEMA の再判定（#3747）は public と共通。複数アクションの中へは広げない。
+- **所有者ゲート**: autocommit と同じく持たない。USAGE は write txn 上で判定し直し、CREATE は要求しない。
+- **印と後続文**:
+
+| 操作 | 印 | 後続文 |
+| ---- | -- | ------ |
+| `RENAME TO` | `removed` と `schema_relations_dropped`（`ROLLBACK TO` で戻る） | Tx 制御と `SET`/`SHOW`・DDL 以外は `0A000`（受け皿 #3782・#3693） |
+| `DROP CONSTRAINT` | なし | 開いたまま。後続文は新しいスキーマを見る（#3740 と同じ） |
+
+- **厳格側に倒す理由**: 旧名が消えた後の未修飾名が `search_path` 上の `public` の同名へ取り違えられるのを防ぐ（#3746・#4022 と同じ）。閉じる文言は DROP 後と共通（文言のみの既知の差）。
+- **`IF EXISTS`・`CASCADE`・`RESTRICT`**: autocommit も構文の段で `42601` のため広げない。
+- **確認点**: `trigger_sweep_4`・`ddl_final` を `catalog/rename_interrupt_tests.rs` が SQL 層から固定する。
+- **テスト**: `tests/sql_t40_up/sql4025_schema_rename_drop_constraint.rs`、`sql3747_matrix.rs`（拒否リストから外した 2 形）、`catalog/rename_interrupt_tests.rs`。
+- **対象外**: `SET SCHEMA` は #4026、SERIAL/IDENTITY 列の追加は #4027、ENUM 型の列は #3714、改名後の参照は #3782・#3693。wire の結合テストと許可リスト真偽表の単体テストは未追加。
+
 ## #4024 の実装記録（SCHEMA 配下の表の `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
 - **受理した形**: SCHEMA 配下の表への単独の `RENAME COLUMN` と、非 ENUM の `ALTER COLUMN TYPE`。`schema_alter_shape_allowed` に 2 腕を足しただけで、実行本体・SCHEMA の再判定（#3747）・印の判定は public の Tx 内と共通。複数アクションの中へは広げない。ENUM 型（配列を含む）への変更は固定文言の `0A000`（#3714）。
