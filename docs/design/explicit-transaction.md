@@ -4306,7 +4306,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **拡張クエリ**: Describe は不変。Execute は許可リストに従い、ゲートと同じ範囲で開く。
 - **付け替えた注記・テスト**: `sql3775`（結合形 2 行を拒否の表から除去）、`sql3777`・`sql3778`（`verbose` 行と `#3694` を除去）、`wire_proto/sql3777_txn_explain_joined_dml.rs`（VERBOSE を受理の固定へ）。
 - **新設テスト**: `sql_t40_up/sql4043_txn_explain_verbose_joined.rs`（基準の世界との一致・同じ Tx の列・計画が素の `EXPLAIN` と一致・DROP・V4・3 テナント・台帳・残る拒否）。
-- **未実施**: 拡張クエリと wire の行列（#4049・#4051）、中断・`57014` は #4048 で固定済み、PG17 の実機照合。
+- **未実施**: wire の行列（#4051）、PG17 の実機照合。拡張クエリは #4049 で固定（『#4049 の実装記録』）、中断・`57014` は #4048 で固定済み。
 - **対象外**: 具体化経路・再帰 CTE・CTE 入力 JOIN の VERBOSE は #4044、`USING PLAN` 検索の VERBOSE は #4045、部分クエリの元の `MERGE` は #3691、ビュー・matview は #3769、`removed` は #3782、`schema_changed` は #3700、guarded は #3713。
 
 ## #4044 の実装記録（DDL 済みの Tx の具体化経路・再帰 CTE・CTE を入力にする JOIN の `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
@@ -4317,7 +4317,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **付け替えた固定**: `sql3776_txn_explain_cte.rs` の VERBOSE の拒否固定を基準の世界との一致へ、`wire_proto/sql3776_txn_explain_cte.rs` の VERBOSE を受理の固定へ変え、`tracked: #3694` を外した。
 - **新設テスト**: `sql_t40_up/sql4044_txn_explain_verbose_cte.rs`（基準の世界との一致・同じ Tx の列・計画が素の `EXPLAIN` と一致・DROP・V4・3 テナント・書き込みなし・残る拒否）。
 - **残る拒否**: ビュー・matview を含む形（#3769）、`removed`（#3693）、`schema_changed`（#3700）、guarded（#3713）は固定文言の `0A000`。`USING PLAN` 検索の VERBOSE は #4045。
-- **未実施・対象外**: 拡張クエリ・束縛ロールの行列は #4049、中断・世代キャッシュは #4048 で固定済み、wire の網羅は #4051、PG17 の実機照合は #3533。
+- **未実施・対象外**: wire の網羅は #4051、PG17 の実機照合は #3533。拡張クエリ・束縛ロールの行列は #4049 で固定（『#4049 の実装記録』）、中断・世代キャッシュは #4048 で固定済み。
 
 ## #4045 の実装記録（DDL 済みの Tx の `USING PLAN` 検索の `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
 
@@ -4328,7 +4328,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **V4**: 列は共有 write txn から導き、世代キャッシュを経由しない。ROLLBACK・`ROLLBACK TO` の後に未確定の列は出ない。
 - **新設テスト**: `sql_t40_up/sql4045_txn_explain_verbose_using_plan.rs`（基準の世界との一致・同じ Tx の列・素の `EXPLAIN` との一致と I/O 不変・計画失敗・V4・3 テナント・書き込みなし・残る拒否・他の writer 呼び出し元の回帰固定）。
 - **残る拒否**: `removed`（#3693）・`schema_changed`（#3700）・guarded（#3713）は固定文言の `0A000`。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の `USING PLAN` は構文の段で `0A000`（意図的。`explain-search-engine-exposure.md`）。`INSERT ... SELECT` の内側の `USING PLAN` は意図的な拒否（#3695）。
-- **未実施・対象外**: 中断・世代キャッシュは #4048 で固定済み、束縛ロールの行列は #4049、wire の網羅は #4051、PG17 の実機照合は #3533、ビュー・matview は #3769。
+- **未実施・対象外**: wire の網羅は #4051、PG17 の実機照合は #3533、ビュー・matview は #3769。束縛ロールの行列は #4049 で固定（『#4049 の実装記録』）、中断・世代キャッシュは #4048 で固定済み。
 - **観測した差**: write txn 上の索引等値の選択（`scalar_plan: index_equality`）は基準の世界の計画と表示が異なりうるため、WHERE 付きの全行一致は固定していない（#3743 と同じ正規化の扱い）。
 
 ## #4046 の実装記録（DDL 済みの Tx で `dropped` の後の拡張クエリの `COPY`。SQL-80・WIRE-17・WIRE-20・WIRE-21 のポインタ。親 #3694）
@@ -4389,3 +4389,24 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **残した拒否**: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3701・#3819）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（印の前に固定文言の `0A000`。受け皿 #3703）、同じ Tx の `CREATE SCHEMA` 直後の `CREATE VIEW`（#3700）、DDL 後の列別名・CHECK OPTION の既存の拒否。いずれも writer を取る前か印の前に返り、`ROLLBACK TO` で戻せる。
 - **テスト**: `tests/sql_t40_up/sql4020_schema_view.rs`（autocommit との一致・COMMIT／ROLLBACK／SAVEPOINT・`public` への取り違え・別セッションの `DROP SCHEMA`・3 テナント）、`core/txn_ddl/schema_recheck_tests.rs`（写像）、wire-server `wire_proto/sql4020_txn_schema_view.rs`（明示・暗黙 Tx）。`sql3720` の SCHEMA 配下の `DROP VIEW` の固定を受理の挙動へ更新した。
 - **対象外**: SCHEMA 配下の `CREATE MATERIALIZED VIEW` と matview を道連れにする `DROP VIEW ... CASCADE` は #3703、`CREATE OR REPLACE VIEW` は #3701・#3819、ビュー経由の読み取りは #3769。
+
+## #4049 の実装記録（DDL 済みの Tx の `EXPLAIN` の残形の拡張クエリ・束縛ロール・巻き戻し・テナント境界の固定。テストのみ。SQL-80・SQL-76 のポインタ。親 #3694）
+
+- **変えていないもの**: src・依存・`unsafe`・公開 API・CI 構成・wire-server。既存の `sql3775`〜`sql3778`・`sql4043`〜`sql4048` のテストも編集していない。
+- **対象の形**: #3775 の VERBOSE、#3776 の具体化 CTE・再帰 CTE・CTE を入力にする JOIN、#3777 の `UPDATE ... FROM`・`DELETE ... USING`、#3778 の `MERGE`、素の `EXPLAIN`・`EXPLAIN ANALYZE`・`EXPLAIN (FORMAT JSON)`。`$n` を含む形（Describe(S) の `Parameterized` 経路）と含まない形（`Parsed` 経路）の両方。
+- **段の観測**（`sql4049_common.rs` の `stages`）: wire-server の拡張クエリ経路が呼ぶ engine の API を同じ順で呼び、Parse・Describe(S)・refresh・Bind・Describe(P)・Execute の各段の結果（公告列・SQLSTATE・文言・Tx の状態）を個別に記録する。前段が失敗した後段は未到達。Parse の時点は DDL の前・後の 2 通り。
+- **拡張クエリの一致**（`sql4049_extended.rs`）: DDL の後に Parse した文は、簡易クエリ・基準（DDL を確定させた世界の Tx）と、Execute の結果・Tx の状態・公告列まで一致する。EXPLAIN 系の公告は `QUERY PLAN` の 1 列（`FORMAT JSON` は型 `json`）。DDL の前に Parse した文は、新しい列を Parse で名指しする形だけ Parse が `42703`、他は後 Parse と同じ。
+- **Describe の読み取り元**: 同じ Tx で作った表を名指しする文は Describe で受理され（確定済みカタログなら `42P01`）、同じ Tx で DROP した表を名指しする文は Parse の前後どちらでも `42P01`（確定済みカタログなら通る）。VERBOSE の `output:` に同じ Tx の列が出る。
+- **観測した差（受理側。いずれも DDL の有無によらない既存の挙動）**:
+  - `EXPLAIN (FORMAT JSON) UPDATE ... RETURNING <新しい列>` の Describe は、RETURNING の列を検証せず `json` の 1 列を返す。列が無ければ失敗するのは Execute の段（`42703`）。
+  - `$n` を伴うオプションつき `EXPLAIN` と、`MERGE` の SET 句の `$n` は Parse で `42601`。DDL の有無によらず同じ。
+  - CTE の本体の WHERE（`id = 1` 形）と、結合形 DML の USING 句の SCHEMA 修飾の表は、簡易クエリでも構文の段で `42601`（SCHEMA 修飾の存在検査は `SELECT` の形で行った）。
+- **版ゲート**: Bind の後に DDL・`ROLLBACK TO` が入った portal の Execute は固定文言の `0A000` で `Failed`（意図的。『#3822 の実装記録』）。DDL の前の SAVEPOINT へ戻せば古い portal も再び通る。Bind し直せば通る。`ROLLBACK TO` は DDL の後の SAVEPOINT でも版を進めるため、その前に Bind した portal は拒否される。
+- **残る拒否と段**: `removed`・`schema_changed`・guarded・部分クエリの元の `MERGE` は Execute の段で固定文言の `0A000`（Describe・refresh・Bind は通る）。ビューを含む形は、DDL の後に Parse すれば Parse、前に Parse すれば Describe(S)・refresh で固定文言の `0A000`。どの段でも他テナントの行の有無で文言は変わらず、名前・値を含まない。書き込みも台帳（`USING OPERATION_ID`）も残らず、ROLLBACK の後に同じ ID の再送が適用される。
+- **束縛ロール**（`sql4049_roles.rs`）: 運用者・運用者権限つきの束縛ロール・初期ロールの全権限（＋運用者権限）は、簡易・拡張とも 3 世界（DDL を積んだ Tx・確定世界の Tx・確定世界の autocommit）で結果まで一致する。ACL の主体（SELECT のみ・書き込み権限つき）は、簡易クエリが 3 世界で一致し、拡張クエリは DDL 済みの Tx で Parse の段の固定文言の `0A000`（#3744 の安全弁。受け皿 #3713）。権限の拒否になる形は基準と同じ `42501`。付与なし・REVOKE 済みの主体は、どの形・世界・入口でも同じ `42501`（存在しない列を含む文も権限が先）。
+  - **観測した差（安全側）**: 付与なしの主体が、同じ Tx で所有者が作った表を名指しすると `42P01`（基準では `42501`）。存在を見せない側の差で、他テナントの情報は出ない（受け皿 #3713）。基準は存在する表に `42501`・存在しない表に `42P01` を返す（PG と同じ）。
+  - 他テナントだけが持つ SCHEMA 修飾の表は、誰も持たない SCHEMA と同じ文言（`3F000`。SCHEMA 名を除く）。
+- **巻き戻し**（`sql4049_rewind.rs`）: COMMIT の後に Bind し直した準備済み文は基準と一致する。ROLLBACK・DDL の前の SAVEPOINT への `ROLLBACK TO` の後は、巻き戻した列が見えない（`42703`。名指ししない形は影響なし）。DDL の積み直しで基準と一致する。DDL の後の SAVEPOINT への `ROLLBACK TO` は DDL を残し、SAVEPOINT の後の ANALYZE の書き込みだけを取り消す。Execute の失敗で `Failed` になった Tx は `ROLLBACK TO` で復帰し、同じ文の再送が基準と一致する。
+- **テナント境界**（`sql4049_tenants.rs`）: alice・bob・carol で、他テナントの行・同名の SCHEMA・表が alice の全段の観測に現れず、未コミットの書き込み・足した列が別セッション・他テナントから見えない。COMMIT の後も bob・carol の行・件数は確定値のまま。
+- **新設テスト**: `sql_t40_up/sql4049_{common,extended,roles,rewind,tenants}.rs`。
+- **未実施・対象外**: トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx・wire の拡張クエリは #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533。ACL の主体の拡張クエリの受理は #3713。
