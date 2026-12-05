@@ -4199,7 +4199,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **拡張クエリ**: Describe は `QUERY PLAN` の単一列で変更なし。Execute は許可リストに従って DDL の後の Parse・Bind が受理され、DDL の前に Bind した portal は既存の版ゲートの固定文言（#3822）のまま。
 - **付け替えた注記・テスト**: `sql3736_txn_merge` の `explain`・`explain-analyze` の拒否行を新設ファイルの受理へ移し `tracked: #3694` の項を外した。`sql3777_txn_explain_joined_dml` の `merge` 行と `tracked: #3778` を外した。
 - **テスト**: `sql_t40_up/sql3778_txn_explain_merge.rs`（DDL 4 形 × MERGE 7 形 × 素・ANALYZE・JSON の両世界一致、木の行・`actual_rows` の絶対値、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態・COMMIT・ROLLBACK、SAVEPOINT への `ROLLBACK TO` と積み直し、残る拒否の固定文言、3 テナントの不変と未コミットの不可視）。
-- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048 で固定（「#4048 の実装記録」）、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テスト、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。
+- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048 で固定（「#4048 の実装記録」）、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テストは #4051 で固定（「#4051 の実装記録」）、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。
 - **対象外**: 部分クエリの元・ビュー対象の MERGE は #3691、拡張クエリの Describe の読み取り元は #3697、PG17 照合は #3698、`EXPLAIN (VERBOSE) MERGE` は #3694、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
 
 ## #3748 の実装記録（CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理。SQL-80・TABLE-27 のポインタ。親 #3700）
@@ -4371,3 +4371,17 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テナント境界**: alice・bob・carol で、中断・巻き戻し・世代の再利用の後の応答・probe に他テナントの値が現れず、終端後の bob・carol の行・件数が確定済みの値のままであることを固定した。
 - **新設テスト**: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。
 - **対象外**: 拡張クエリ・束縛ロールは #4049、トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx は #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533・#3698。
+
+## #4051 の実装記録（DDL 済みの Tx の `EXPLAIN (VERBOSE)`・`EXPLAIN [ANALYZE] MERGE` の wire 層の固定。テストのみ。SQL-80・SQL-76・SQL-79 のポインタ。親 #3694）
+
+- **変えていないもの**: src・依存・`unsafe`・公開 API・CI 構成。生バイトの wire クライアントで固定するだけで、#3775・#3778 の engine 側のテストも編集していない。
+- **対象の形**: `EXPLAIN (VERBOSE)`（SELECT・集計・前置形・述語形の UPDATE／DELETE の RETURNING・結合形 `UPDATE ... FROM`・同じ Tx で作った表）、素の `EXPLAIN MERGE`・`EXPLAIN (VERBOSE) MERGE`・`EXPLAIN (FORMAT JSON) MERGE`・`EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) MERGE`。
+- **psql 形**: 簡易クエリで `BEGIN` → `ALTER TABLE ... ADD COLUMN` の後、QUERY PLAN の単一列・完了タグ `EXPLAIN`・ReadyForQuery `T`。`output:` に同じ Tx で足した列が出る。素の EXPLAIN と VERBOSE は書き込まず、ANALYZE の書き込み（`actual_rows: 2`）は同じ Tx で読め、ROLLBACK で残らず、COMMIT で確定する。
+- **暗黙 Tx**: DDL と EXPLAIN を 1 メッセージにした形は `C`（ALTER TABLE）→ `T` → `D`* → `C`（EXPLAIN）→ `Z`（`I`）で、終了後に COMMIT 済み。拒否される形は `C`（ALTER TABLE）→ `E`（`0A000`）→ `Z`（`I`）で、終了後に足した列が無い（暗黙 Tx 全体が巻き戻る）。
+- **拡張クエリ**: Parse（無名の文）→ Describe(S) → Bind → Describe(P) → Execute → Sync の応答（RowDescription の列・行・タグ・状態）が簡易クエリと一致する。書き込む ANALYZE の形は SAVEPOINT と `ROLLBACK TO` で開始状態を揃えて比べた。Parse は DDL の後に行う（DDL の前に Bind した portal は #3822 の版ゲート）。
+- **残る拒否と段**: いずれも固定文言の `0A000` で、Tx は `E`（続く文は `25P02`）、ROLLBACK で `I` に戻り表は変わらない。拡張クエリでは `ParseComplete`・ParameterDescription・RowDescription・BindComplete・RowDescription までは通り、Execute の段で拒否される。他テナントの行の有無で文言・段は変わらない。受け皿: `removed`（DROP の後の同名再作成の VERBOSE）は #3693、部分クエリを元にする `MERGE` は #3691、SEQUENCE の RENAME の後の `MERGE` は #3782。
+- **テナント境界**: alice・bob・carol の 3 接続で、他テナントの同じ主キーの行・secret が QUERY PLAN・`actual_rows`・エラー文言に現れず、他テナントの行が無い世界の出力と完全に一致する。alice の未確定の列は bob・carol から見えず（`42703`）、alice の ROLLBACK・COMMIT の後も bob・carol の行数は変わらない。
+- **観測した差**: 想定どおりで差は無かった。
+- **Issue 本文との差**: #4043・#4044 で `EXPLAIN (VERBOSE)` の結合形・MERGE・CTE が受理済みのため、受理として固定した（拒否の固定は上の残る形だけ）。
+- **新設テスト**: `crates/wire-server/tests/wire_proto/sql3775_txn_explain_verbose.rs`・`sql3778_txn_explain_merge.rs`、共有の補助 `explain_ddl_wire.rs`。
+- **対象外**: PG17 の実機照合は #3533。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` は DDL の有無によらない構文の段の `0A000` で、wire では固定していない（engine の `sql76_explain_verbose.rs` が固定）。
