@@ -18,7 +18,6 @@
 //! テナント境界（P0）: 候補はテナントを持たない鍵（名前・世代）だけで決め、文脈キーを読まない。要求は表を 1 件書くだけで、
 //! 他テナントの実体・印には触れない。エラー文言・戻り値は名前・世代・件数を含まない。
 
-use std::collections::BTreeSet;
 use std::ops::Bound;
 
 use redb::TableHandle as _;
@@ -44,20 +43,22 @@ pub(crate) enum OrphanCursor {
 }
 
 /// 行表名の走査の持ち方。1 回の掃除の実行で物理表の一覧を 1 度だけ引き、ページ間で使い回す（総列挙量を O(N) にする）。
+///
+/// 一覧を流し読み（ストリーミング）にしない理由: redb 4.2.0 の `ReadTransaction::list_tables` は、呼び出しの中で全表名の
+/// `Vec` を作ってからそのイテレータを返す（反復は遅延せず、1 回の呼び出しが全件の読み取りと O(全表数) のメモリを要する）。
+/// よって (1) 反復を前へ進めるだけでは読み取りの量は減らず、(2) 範囲つき・カーソル再開の列挙 API も無い。一方、ここで
+/// 保持するのは行表名だけで、redb が 1 回の呼び出しで作る `Vec` の部分集合なので、保持量に別の上限を設けても
+/// 実効のメモリ上限にならない。ページごとの引き直しへの退避は、総列挙量を O(N²/ページ) に戻すだけなので置かない。
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum RowsScan {
     /// まだ一覧を引いていない（最初のページが引く）。
     Unloaded,
-    /// 一覧を引いた時点の行表名（昇順。名前だけで、メモリは `snapshot_cap` 件が上限）。`pos` は次に調べる位置。
+    /// 一覧を引いた時点の行表名（昇順。名前だけ）。`pos` は次に調べる位置。
     /// 引いた後に作られた表は、この実行では調べない（起動後に生じる孤児は、その契機が要求を書く）。
     Snapshot {
         names: std::sync::Arc<Vec<String>>,
         pos: usize,
     },
-    /// 行表の数が `snapshot_cap` を超えたときの退避。メモリを `limit` に比例させるため、ページごとに一覧を引き直し、
-    /// 直前に調べた表名より後ろの先頭 `limit + 1` 件だけを持つ（総列挙量は O(N²/limit) に戻るが、上限を超える規模の
-    /// ときだけ。メモリの上限を守ることを優先する）。
-    Paged(Option<String>),
 }
 
 // 行表の一覧を引いた回数（`#[cfg(test)]` 限定。総列挙量が O(N) に収まることを回数で固定するための計数器）。
@@ -72,22 +73,17 @@ pub(crate) fn rows_listings_for_test() -> usize {
     ROWS_LISTINGS.with(|c| c.get())
 }
 
-/// read txn で物理表の一覧を引いて、行表名の昇順の一覧（上限 `cap` 件）を作る。超えたら `None`。
-fn load_rows_snapshot(read: &redb::ReadTransaction, cap: usize) -> Result<Option<Vec<String>>> {
+/// read txn で物理表の一覧を 1 度引いて、行表名の昇順の一覧を作る。
+fn load_rows_snapshot(read: &redb::ReadTransaction) -> Result<Vec<String>> {
     #[cfg(test)]
     ROWS_LISTINGS.with(|c| c.set(c.get() + 1));
-    let mut names: Vec<String> = Vec::new();
-    for handle in read.list_tables()? {
-        let table_name = handle.name();
-        if table_name.starts_with(ROWS_TABLE_PREFIX) {
-            if names.len() >= cap {
-                return Ok(None);
-            }
-            names.push(table_name.to_string());
-        }
-    }
+    let mut names: Vec<String> = read
+        .list_tables()?
+        .map(|h| h.name().to_string())
+        .filter(|n| n.starts_with(ROWS_TABLE_PREFIX))
+        .collect();
     names.sort_unstable();
-    Ok(Some(names))
+    Ok(names)
 }
 
 impl Default for OrphanCursor {
@@ -219,27 +215,22 @@ impl OrphanPlan {
 /// 1 ページぶんの候補を **read txn だけで** 選ぶ（最大 `limit` 件の候補を調べ、登録を要するものだけを計画へ入れる）。
 /// 物理表の一覧・メタの走査・定義と要求の読み取りは全部ここで済ませ、writer を握る側
 /// （[`apply_orphan_plan_in_txn`]）の作業量を計画の件数（`limit` 以下）に比例させる。`cursor` の位置から読む。
-/// 行表の一覧は 1 回の掃除の実行で 1 度だけ引き、`snapshot_cap` 件までは名前だけをカーソルに持ってページ間で使い回す
-/// （[`RowsScan`]。超える規模ではページごとの引き直しへ退避する）。
+/// 行表の一覧は 1 回の掃除の実行で 1 度だけ引き、名前だけをカーソルに持ってページ間で使い回す（[`RowsScan`]）。
 pub(crate) fn plan_orphan_page(
     read: &redb::ReadTransaction,
     cursor: &OrphanCursor,
     limit: usize,
-    snapshot_cap: usize,
 ) -> Result<OrphanPlan> {
     let limit = limit.max(1);
     let mut candidates: Vec<Candidate> = Vec::new();
     match cursor {
         OrphanCursor::RowsTables(scan) => {
             let scan = match scan {
-                RowsScan::Unloaded => match load_rows_snapshot(read, snapshot_cap)? {
-                    Some(names) => RowsScan::Snapshot {
-                        names: std::sync::Arc::new(names),
-                        pos: 0,
-                    },
-                    None => RowsScan::Paged(None),
+                RowsScan::Unloaded => RowsScan::Snapshot {
+                    names: std::sync::Arc::new(load_rows_snapshot(read)?),
+                    pos: 0,
                 },
-                other => other.clone(),
+                other @ RowsScan::Snapshot { .. } => other.clone(),
             };
             // このページの行表名と、続きの走査（`None` なら行表は終わり）。
             let (page_names, next_scan): (Vec<String>, Option<RowsScan>) = match scan {
@@ -248,28 +239,6 @@ pub(crate) fn plan_orphan_page(
                     let page = names.get(pos..end).unwrap_or_default().to_vec();
                     let next =
                         (end < names.len()).then_some(RowsScan::Snapshot { names, pos: end });
-                    (page, next)
-                }
-                RowsScan::Paged(after) => {
-                    #[cfg(test)]
-                    ROWS_LISTINGS.with(|c| c.set(c.get() + 1));
-                    // 行表名の昇順の先頭 `limit + 1` 件（`list_tables` の順序には依存しない）。メモリは `limit` に比例する。
-                    let mut names: BTreeSet<String> = BTreeSet::new();
-                    for handle in read.list_tables()? {
-                        let table_name = handle.name();
-                        if !table_name.starts_with(ROWS_TABLE_PREFIX)
-                            || after.as_deref().is_some_and(|a| table_name <= a)
-                        {
-                            continue;
-                        }
-                        names.insert(table_name.to_string());
-                        if names.len() > limit.saturating_add(1) {
-                            names.pop_last();
-                        }
-                    }
-                    let more = names.len() > limit;
-                    let page: Vec<String> = names.into_iter().take(limit).collect();
-                    let next = more.then(|| RowsScan::Paged(page.last().cloned()));
                     (page, next)
                 }
                 RowsScan::Unloaded => (Vec::new(), None),

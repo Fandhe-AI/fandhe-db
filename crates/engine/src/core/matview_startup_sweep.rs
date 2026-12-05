@@ -32,8 +32,6 @@ use redb::ReadableDatabase as _;
 pub(super) const DEFAULT_SWEEP_BUDGET: usize = 1024;
 /// 孤児の登録で 1 ページに調べる候補の件数。
 pub(super) const DEFAULT_ORPHAN_PAGE: usize = 256;
-/// 孤児の登録で、1 回の実行が行表の名前をメモリに持つ件数の上限（名前だけ。超える規模はページごとの引き直しへ退避）。
-pub(super) const MAX_ROWS_SNAPSHOT: usize = 65_536;
 /// 1 文脈ぶんの鍵の削除（一意性の有効性・メタ・印・旧メタ）が予算をまたがないための下限。
 const MIN_SWEEP_BUDGET: usize = 4;
 
@@ -169,8 +167,7 @@ impl EngineCore {
                         .db()
                         .begin_read()
                         .map_err(|_| JobFailure::Storage)?;
-                    plan_orphan_page(&read, cursor, page, MAX_ROWS_SNAPSHOT)
-                        .map_err(|e| read_failure(&e))?
+                    plan_orphan_page(&read, cursor, page).map_err(|e| read_failure(&e))?
                 };
                 if !plan.is_empty() {
                     let write_txn = begin_writer()?;
