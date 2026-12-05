@@ -876,7 +876,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   未修飾名の読み取り源は `CREATE TABLE` と同じ。`ALTER COLUMN TYPE` は確定済みカタログのまま）
 - 権限の再判定（V2）: 作成先の権限（`require_creation_target`）は writer 取得の前後で判定し、SCHEMA の所有者ゲートは本体の
   中で write txn 上に判定する。ACL・ロールの Tx 内 DDL（#3316）が入るときは、確定済み側ではなく write txn 側で判定し直す
-- 未対応として `0A000` を維持（受け皿は #3533。#3311 の残り）: SCHEMA 配下の VIEW・SEQUENCE・型（`CREATE MATERIALIZED VIEW` は Issue #3555 で受理。マテビューへの索引は受理で、`REFRESH`・`DROP` は受け皿 #3555）
+- 未対応として `0A000` を維持（受け皿は #3533。#3311 の残り）: SCHEMA 配下の SEQUENCE・型（SCHEMA 配下の `CREATE VIEW`・`DROP VIEW` は Issue #4020 で受理。`CREATE MATERIALIZED VIEW` は Issue #3555 で受理。マテビューへの索引は受理で、`REFRESH`・`DROP` は受け皿 #3555）
   （内部キー `#<id>.…`）、`ALTER TABLE ... SET SCHEMA`（要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`・`CREATE OR REPLACE VIEW`・
   `ALTER SEQUENCE ... RESTART` は #3554 で受理した。「#3554 の実装記録」）。PL/pgSQL・`DO` の中の DDL は設計 D6 のとおり
   対応しない
@@ -4371,6 +4371,24 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テナント境界**: alice・bob・carol で、中断・巻き戻し・世代の再利用の後の応答・probe に他テナントの値が現れず、終端後の bob・carol の行・件数が確定済みの値のままであることを固定した。
 - **新設テスト**: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。
 - **対象外**: 拡張クエリ・束縛ロールは #4049、トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx は #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533・#3698。
+
+## #4020 の実装記録（SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- **受理した形**: SCHEMA 配下（修飾名、または `search_path` で解決された未修飾名）の `CREATE VIEW`（列別名・`WITH [LOCAL|CASCADED] CHECK OPTION` を含む。範囲は public の Tx 内と同じ）と `DROP VIEW [IF EXISTS]`（`RESTRICT`・`CASCADE`）。これまで `CreateView`・`DropView` の腕が writer を取る前に固定文言の `0A000` を返していた。
+- **読み取り元**: SCHEMA の生存・USAGE（作成は加えて CREATE）を、writer を取った後に write txn 上で `recheck_schema_target_in_write_txn`（#3725 の共通関数。第 2 の判定器は作らない）で判定し直す。作成は作成先と、本文が読む別の SCHEMA（生存・USAGE のみ）、DROP は対象の SCHEMA。不在の SCHEMA は番兵で本体へ渡し、本体の解決が autocommit と同じ `42P01`／`IF EXISTS` の skip を返す。不在の SCHEMA の関係が write txn に残っていれば内部エラー。所有者は autocommit と同じく DDL 権限（`42501`）と USAGE・CREATE の再判定で満たし、所有者ゲートを足さない。
+- **印と拒否の対応**:
+
+| 操作 | 印 | 後続文 |
+| ---- | -- | ------ |
+| SCHEMA 配下の `CREATE VIEW` | `schema_relations_created`（`ROLLBACK TO` でも戻さない） | 簡易クエリは public の同じ DDL と同じ可否。拡張 Execute は `0A000`（受け皿 #3533） |
+| SCHEMA 配下の `DROP VIEW`（skip 以外） | `removed` と `schema_relations_dropped`（`ROLLBACK TO` で戻す） | Tx 制御と `SET`/`SHOW` 以外は全入口で `0A000`（受け皿 #3693） |
+| `IF EXISTS` の skip | 立てない | 変わらない |
+
+- **DROP を厳格側に倒す理由**: SCHEMA 配下のビューだけが ACL・所有者・INSTEAD OF トリガ・行ポリシー対象の基表を持ち、本体が同じ write txn でそれらを消す。確定済みカタログを読む後続を残さない。また `search_path = s, public` で `s.v` を消した後、未修飾の `v` が `public.v` へ解決されうるため閉じる（#3746 の `DROP TABLE` と同じ）。
+- **既知の差（文言のみ）**: `schema_relations_dropped` の閉じ文言は `DROP TABLE` と共通のため、`DROP VIEW` の後でも "table" と表示する。
+- **残した拒否**: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3701・#3819）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（印の前に固定文言の `0A000`。受け皿 #3703）、同じ Tx の `CREATE SCHEMA` 直後の `CREATE VIEW`（#3700）、DDL 後の列別名・CHECK OPTION の既存の拒否。いずれも writer を取る前か印の前に返り、`ROLLBACK TO` で戻せる。
+- **テスト**: `tests/sql_t40_up/sql4020_schema_view.rs`（autocommit との一致・COMMIT／ROLLBACK／SAVEPOINT・`public` への取り違え・別セッションの `DROP SCHEMA`・3 テナント）、`core/txn_ddl/schema_recheck_tests.rs`（写像）、wire-server `wire_proto/sql4020_txn_schema_view.rs`（明示・暗黙 Tx）。`sql3720` の SCHEMA 配下の `DROP VIEW` の固定を受理の挙動へ更新した。
+- **対象外**: SCHEMA 配下の `CREATE MATERIALIZED VIEW` と matview を道連れにする `DROP VIEW ... CASCADE` は #3703、`CREATE OR REPLACE VIEW` は #3701・#3819、ビュー経由の読み取りは #3769。
 
 ## #4019 の実装記録（UPDATE の NOT NULL 検査の延期判定の読み取り元。SQL-80 のポインタ。親 #3699・関連 #3713）
 
