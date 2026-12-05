@@ -90,7 +90,9 @@ pub(crate) const BODIES: &[Row] = &[
 ("select", "SELECT id, n FROM t ORDER BY id", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
 ];
 
-// tracked: #3691, #3769, #4052
+// tracked: #3691, #3769
+// intentional: docs/design/explicit-transaction.md, docs/design/explain-search-engine-exposure.md
+// `(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の列と `INSERT ... SELECT` の VERBOSE は DDL の有無によらない拒否（#4052 の実装記録）。
 #[test]
 fn explain_acceptance_table_autocommit_vs_ddl_tx() {
     for (name, sql, want_auto, want_ddl) in BODIES {

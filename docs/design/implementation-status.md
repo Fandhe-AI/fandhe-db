@@ -3061,3 +3061,8 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 帰属待ちの旧レイアウトは世代を進める前に旧世代へ結び付ける（後の `WITH DATA` での復活を防ぐ）。世代 0（移行前）だけ従来の同期削除。一意性の有効性は鍵に世代を組み込まず、現行の世代のメタを関門にする方式を採った。`clear_materialized_view_entities` は同じ方式にしてテスト専用にした。決定の詳細は設計記録 3.8 の実装の記録（Issue #3948）。
 - 新設テスト: `core/matview_refresh_no_data_tests.rs`（3 テナント）。既存の固定テストは、旧実体の物理的な残存・関門による無効へ更新した（強さは保つ）。`table_generation_bump_coverage` の許可リストの行番号を追従した。
 - 対象外: 起動時の回収は #3950、Tx 内の REFRESH の受理は #3703・#3632。
+
+**Issue #4052（DDL 済みの Tx の `EXPLAIN`・`COPY` の残る拒否の記録と `tracked: #3694` の解消）**
+
+- 注記・コメントのみの変更。依存・`unsafe`・公開 API・CI 構成・src の挙動の変更なし。`sql3718`・`sql3735` から `#3694` を除き、`sql4050_acceptance.rs` の `#4052` を `intentional:` へ付け替えた。DDL によらない 3 形の拒否は `explicit-transaction.md`「#4052 の実装記録」に記録。
+- 対象外: 3 テナントの追加行列（`dropped` の素の `EXPLAIN`・簡易 `COPY`・`EXPLAIN INSERT ... SELECT`）、突合の UNTRACKED・CLOSED-ONLY の起票（承認待ち）、3 形の autocommit 込みの受理判断。
