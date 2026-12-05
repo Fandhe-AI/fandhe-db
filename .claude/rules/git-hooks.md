@@ -49,6 +49,7 @@ paths:
   - secrets-guard: 資格情報ファイルはリモートへ送る前に止める必要がある（CI に同等の検査は無い）
   - conventional-commits（commit-msg）: CI の commitlint（`lint-docs`）は `pull_request` でのみ実行され、
     push 済みの中間コミットは PR refs に残るため、作成時点で形式を揃える
+  - body-max-line-length（commit-msg）: 同じ理由で本文の行長を作成時点で揃える（下記「明示的な例外」）
 
 ### 明示的な例外
 
@@ -58,6 +59,31 @@ paths:
     rustfmt は `mod` 宣言を辿るため crate ルートを含むと伸び、`crates/engine/src/lib.rs` 単体で約 1.2 秒
   - `--all-files`（`.rs` 約 700 件）では約 7.3 秒かかるが、全ファイルを staged にするコミットは想定しない
   - Claude の編集は PostToolUse フック（`.claude/settings.json`）で整形済みのため、本ジョブは主に手編集の検知用
+- commit-msg の body-max-line-length は CI の commitlint（`lint-docs`）の
+  `local/body-max-line-length-with-exemptions`（本文 1 行 100 文字・URL を含む行は免除）と重複するが、
+  次の理由で維持する（2026-12-05 計測・決定）
+  - 自動実装のエージェントが CI で落ちてから直す空回りが多い（修正 23 件）。コミットの時点で止める
+  - CI は `pull_request` でのみ実行され、push 済みの中間コミットは PR refs に残る（conventional-commits と同じ理由）
+  - 文字数は bash の `${#var}` を UTF-8 ロケールで数える（mawk はバイト数、gawk・`wc -m` はロケール次第のため）。
+    UTF-8 ロケールで正しく数えられることを確かめられない環境では判定せずに通す
+    （fail-closed の例外。誤った拒否を避け、CI の commitlint が最終的な検査として残る）
+  - メッセージファイルを読めない・`git stripspace` が失敗したといった異常は拒否する（fail-closed）。
+    Git は必ずメッセージファイルを渡すため、読めないのは異常である
+  - Git が消す可能性のある行は、書き方（エディタ・`-m`・`-F`）や `commit.cleanup` によらず常に数えない
+    （2026-12-05 オーナー決定「迷う行は数えない」）。フックの中では Git が消すかを確実に知れず、
+    本検査は早期警告にすぎない（正は必須チェックの CI の commitlint）。誤って拒否することを無くし、
+    見逃し（`-m` で書いたコメント文字始まりの長い行など）は CI の commitlint に任せる
+    - コメント文字で始まる行と、scissors 行（`git commit -v`）以降は常に数えない。コメント文字は
+      `core.commentChar` / `core.commentString`（未設定は `#`、複数文字も可）から読む。
+      `auto` は手元で文字を決められないため判定せずに通す
+    - 末尾の空白・CR は `git stripspace`（`-s` なし）に通してから数える。git 本体の呼び出しで、
+      外部ツールの取得ではない。呼び出しは設定の読み出しと合わせて 2 回で、行数に比例しない
+  - lefthook（2.3.1 で確認）は `{1}` を引用せずに埋め込み、`{1}` を囲む引用符も取り除く。
+    `"{1}"` では空白を含むパスが分割されるため、区切りを引用した here-document の中に `{1}` を置いて
+    `read -r` で読む（conventional-commits も同じ）
+  - commitlint 側の digest による免除（過去の 2 件）は再現しない
+  - 計測値（2026-12-05 再計測）: `lefthook run commit-msg` でジョブ単体 4 ms（commit-msg 全体 8 ms）。
+    日本語 90 字 × 1 万行の本文で約 0.33 秒（git の呼び出しを足す前の版は同じ入力で約 0.22 秒）
 
 ## 書き方の規約
 
