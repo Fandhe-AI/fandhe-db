@@ -5023,7 +5023,7 @@ fn map_create_type_error(e: CatalogError) -> SqlSurfaceError {
 /// `Storage::drop_enum_type` の [`CatalogError`] を SQL 表層の契約へ写像する
 /// （型不在 `42704`、依存列が残っている場合 `2BP01`）。文言に含めるのは削除対象の
 /// 型名のみで、依存テーブル名は含めない。
-fn map_drop_type_error(e: CatalogError) -> SqlSurfaceError {
+pub(crate) fn map_drop_type_error(e: CatalogError) -> SqlSurfaceError {
     match e {
         CatalogError::TypeNotFound(name) => SqlSurfaceError::UndefinedObject { name },
         CatalogError::DependentObjectsStillExist(name) => {

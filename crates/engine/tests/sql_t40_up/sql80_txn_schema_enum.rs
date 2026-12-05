@@ -538,20 +538,18 @@ fn drop_schema_after_creating_a_type_in_it() {
     auto_ok(&core, TYPE_S);
 }
 
-/// 残す拒否: Tx 内の SCHEMA 配下の `DROP TYPE` は `0A000`。
-// tracked: #3533
+/// Tx 内の SCHEMA 配下の `DROP TYPE` は受理する（Issue #4023）。COMMIT の後は型が消え、同名で再作成できる。
 #[test]
-fn drop_type_in_a_schema_stays_rejected_in_a_txn() {
+fn drop_type_in_a_schema_is_accepted_in_a_txn() {
     let (core, _g) = new_core("sql3609-drop-type");
     auto_ok(&core, "CREATE SCHEMA s");
     auto_ok(&core, TYPE_S);
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "DROP TYPE s.mood"),
-        "0A000"
-    );
+    tx_ok(&core, &mut session, &mut txn, "DROP TYPE s.mood");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    auto_ok(&core, TYPE_S);
 }
 
 /// テナント境界: 他テナントだけにある SCHEMA と存在しない SCHEMA で、`CREATE TYPE` の SQLSTATE・文言・Tx の遷移が

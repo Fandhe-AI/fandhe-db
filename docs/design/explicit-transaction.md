@@ -1777,6 +1777,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP SEQUENCE`（#3779） | `dropped`（`ddl_evict` を積む。同名の再作成は厳格側） |
 | `ALTER SEQUENCE` の RESTART・オプション変更（#3779） | 印なし |
 | `DROP TYPE`（`public` の ENUM。#3781） | 印なし（`CREATE TYPE` と同じ。型は関係と名前空間が別） |
+| `DROP TYPE`（SCHEMA 配下の ENUM。#4023） | 印なし（public と同じ。`IF EXISTS` の skip は印を戻す） |
 | `DROP VIEW`（CASCADE で matview が消える）・`ALTER SEQUENCE ... RENAME TO`（#3782）・`RENAME TO`・`RENAME COLUMN` | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る名前の再作成 | `removed`（受け皿 #3533） |
 
@@ -1981,7 +1982,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   固定文言の `0A000` にする。緩めるのは #3621（`ADD COLUMN` の結線）・#3533。
 - **拡張クエリ**: 型だけを作った Tx は `schema_relations_created` を立てない（Bind が型名を引く `CREATE TABLE`・`DROP TYPE` は共有 write txn を見る）。
 - **変えないもの**: autocommit の腕・`require_creation_target` 本体・catalog 層・`sql::ddl` の `*_in_txn` 本体・D7（public の表 ⇄ SCHEMA 配下の型の `42501`）・
-  Tx 内の SCHEMA 配下の `DROP TYPE`（`0A000`。受け皿 #3533）。
+  Tx 内の SCHEMA 配下の `DROP TYPE`（当時は `0A000`。#4023 で受理）。
 - **テスト**: `sql80_txn_schema_enum.rs`（savepoint の位置 × COMMIT・ROLLBACK の matrix、列の形、`search_path` の autocommit との差分検査、
   D7 の比較、`ALTER TABLE` のゲート、`DROP SCHEMA`、テナント境界、再オープン）。wire は `sql80_txn_table_ddl.rs` に psql 形と暗黙 Tx の追記。
   既知の穴: 同じ Tx の `REVOKE USAGE` を write txn 上の再判定が反映する越境側は、`REVOKE` が SCHEMA の所有者にしか打てず所有者が暗黙の権限を
@@ -3734,7 +3735,7 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 | `EnumTypeSource::Committed`（CTAS・要素つき `CREATE SCHEMA`） | 確定済み | DDL 済みの Tx では到達しない（CTAS は `check_post_ddl_statement` の `_ => false`、要素つき `CREATE SCHEMA` は DDL を積む前に限る） |
 
 - **テナント**: `public` の型の名前空間はテナント間で共有される（他テナントが同名を作ると `42710`）。越境の軸は、bob・carol の行と、各テナントの SCHEMA 配下の同名の型。alice の応答は両者の有無で変わらない。
-- **残す拒否**（固定文言の `0A000`）: SCHEMA 配下の `DROP TYPE`（#3699）、`RENAME TO`（#3782）、matview の CASCADE（#3786）、DDL の前に Parse・Bind した portal（#3697）。文言は対象の名前・存在を含まず、対象の有無で一致する。
+- **残す拒否**（固定文言の `0A000`）: `RENAME TO`（#3782）。SCHEMA 配下の `DROP TYPE` は #4023 で受理、matview の CASCADE（#3786）、DDL の前に Parse・Bind した portal（#3697）。文言は対象の名前・存在を含まず、対象の有無で一致する。
 - **中断の確認点**: 型名の解決は `get_enum_type_in_shared_txn` の確認点 `table_listing_enum` を通る。各確認点で `57014` を起こしても `ROLLBACK TO` で復帰して積み直せる。`search_path` の存在確認には確認点を増やしていない。
 - **V4**: 世代を鍵にするキャッシュへ write txn の内容を載せる経路は足していない。ROLLBACK を繰り返しても別セッションに write txn の内容が漏れないことをテストで固定した。
 - **変異確認**: `DropType` の腕を `mark_ddl_done(!outcome.skipped(), ..)` に戻すと、engine の一致テスト 5 件と wire のテスト 6 件が落ちる。
@@ -4371,6 +4372,16 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テナント境界**: alice・bob・carol で、中断・巻き戻し・世代の再利用の後の応答・probe に他テナントの値が現れず、終端後の bob・carol の行・件数が確定済みの値のままであることを固定した。
 - **新設テスト**: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。
 - **対象外**: 拡張クエリ・束縛ロールは #4049、トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx は #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533・#3698。
+
+## #4023 の実装記録（SCHEMA 配下の `DROP TYPE`（ENUM）。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- **受理した形**: SCHEMA 配下（修飾名、または `search_path` で内部キーへ解決された未修飾名）の `DROP TYPE [IF EXISTS]`。確定済みの型も同じ Tx で作った型も対象。依存列は autocommit と同じ `2BP01`。`CASCADE` は構文の段で autocommit も拒否するため対応しない。
+- **読み取り元**: SCHEMA の生存・USAGE を writer 取得後に write txn 上で `recheck_schema_target_in_write_txn`（#3725）で判定し直す。不在は番兵で本体へ渡し（`42704`・`IF EXISTS` は skip）、型が write txn に残っていれば内部エラー。所有者ゲートは autocommit の `DROP TYPE` にも無い（`DdlStatementKind::DropType` と USAGE のみ）ため足さない。再判定は何も書かず、失敗は印より前に返るので `ROLLBACK TO` で戻せる。
+- **印**: public と同じく印なし。ENUM 型は関係と名前空間が別で、後続の型名の解決は write txn を読む。`IF EXISTS` の skip は `restore_ddl_started` で印を戻す。
+- **取り違えの実測**: `s.mood` と `public.mood` が両方ある世界で `s.mood` を Tx 内で削除した後、`CREATE TABLE`・未修飾 `DROP TYPE`・`'a'::mood`・`CAST` を `search_path = s, public` と `public, s` の両方で流し、すべて比較対象の世界と一致した（`public.mood` へ落ちる形も autocommit と同じ。確定済みカタログの古い定義で受理する形は無い）。そのため新しい印は足さない。
+- **残した拒否**: 同じ Tx の `CREATE SCHEMA` の後は #3700、SCHEMA 配下の `DROP TABLE` の後は #3693（いずれも固定文言の `0A000`）。ENUM 型を `ALTER COLUMN TYPE` に使う形は #3714。
+- **古い権限**: write txn 上の REVOKE・GRANT の反映は `schema_recheck_tests.rs` の共通関数の単体テストが担う。別セッションが確定した `DROP SCHEMA` の後の応答は autocommit と一致する。
+- **テスト**: `sql4023_schema_drop_type.rs`（engine）、`sql4023_txn_schema_drop_type.rs`（wire-server）、`schema_recheck_tests.rs` の `drop_type_recheck_error_mapping`。
 
 ## #4025 の実装記録（SCHEMA 配下の表の `RENAME TO`・`DROP CONSTRAINT`。SQL-80・TABLE-27 のポインタ。親 #3699）
 

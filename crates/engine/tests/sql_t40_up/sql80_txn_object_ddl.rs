@@ -1438,7 +1438,7 @@ fn describe_prepared_in_txn_accepts_the_original_prepared_statement_after_same_t
 
 /// 同じ未修飾の型名は `CREATE TABLE` の列型と `DROP TYPE` で同じ型に解決される。
 /// 確定済みの `s.mood` と `search_path = public, s` があり、同じ Tx で作った `public.mood` を列型に使った後の
-/// `DROP TYPE mood` は、`s.mood`（SCHEMA 配下の型 DDL の `0A000`）ではなく `public.mood` に解決され、
+/// `DROP TYPE mood` は、`s.mood` ではなく `public.mood` に解決され、
 /// 依存列があるため `2BP01` になる。
 #[test]
 fn drop_type_resolves_the_same_type_as_create_table_in_the_same_txn() {
