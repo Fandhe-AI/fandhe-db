@@ -3978,7 +3978,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **V4**: write txn の読み取り源は `snapshot()` が `None` で、世代キャッシュの経路は構造的に使われない。ROLLBACK の後に同じ世代が再利用されても別セッションに漏れないことをテストで固定した。
 - **拒否の注記**: 受理に変えた形を拒否として固定していた既存テストは origin/main には無く、付け替えは不要だった（該当なし）。残る拒否の固定は新テストに `tracked: #3694`（VERBOSE）・`#3769`（ビュー）・`#3693`（`removed`）を付けた。
 - **テスト**: `sql_t40_up/sql3776_txn_explain_cte.rs`（DDL × 形 × 文の行列で基準の世界と一致、行・件数の絶対値、`42P01`、拡張クエリの Describe・Execute、`ROLLBACK TO` と積み直し、別セッション・他テナント・SCHEMA の同名、世代の再利用、期限切れ `57014`）、`wire_proto/sql3776_txn_explain_cte.rs`（簡易クエリの psql 形・暗黙 Tx）。
-- **未検証・対象外**: 他テナントとの全面的な越境行列（alice・bob・carol の public 同キー含む）は代表形のみ、PG17 実機照合は #3694、`guarded`・`schema_changed` の Tx は既存のゲートに任せ追加テストなし。ビュー・matview を含む形は #3769、`removed` は #3693、`schema_changed` は #3700、guarded は #3713。
+- **未検証・対象外**: 他テナントとの全面的な越境行列（alice・bob・carol の public 同キー含む）は代表形のみ、PG17 実機照合は #3694、`guarded`・`schema_changed` の Tx は既存のゲートに任せ追加テストなし。ビュー・matview を含む形は #3769、`removed` は #3693、`schema_changed` は #3700、guarded は #3713。 → `EXPLAIN` の各形の 3 テナント全面行列は #4050 で固定（「#4050 の実装記録」）。
 
 ## #3970 の実装記録（DDL 済みの Tx の一時表だけの `UPDATE ... FROM`・`DELETE ... USING`。SQL-53・SQL-80 のポインタ。親 #3691）
 
@@ -4188,7 +4188,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **拡張クエリ**: Describe は入力によらない `QUERY PLAN` の単一列で変更なし。Execute は DDL の後に Parse した portal が受理され、DDL の前に Parse した portal は既存の版ゲートの固定文言（#3822）のまま。
 - **付け替えた注記・テスト**: `sql3550_txn_explain_copy`（受理の確認へ）、`sql3718`・`sql3735`（`explain`・`explain-analyze` の拒否行を新設ファイルへ移した）、`sql3775`（結合形 VERBOSE に `tracked: #3694`）。
 - **テスト**: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`（DDL 4 形 × UPDATE FROM・DELETE USING × 素・ANALYZE・JSON・RETURNING の両世界一致、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態と ROLLBACK、残る拒否の固定文言と他テナント行の有無での不変、未コミットの不可視、世代の再利用、SAVEPOINT 巻き戻しと積み直し、期限切れ `57014`）と `wire_proto/sql3777_txn_explain_joined_dml.rs`（psql 形・暗黙 Tx）。
-- **未実施**: 拡張クエリ（Describe・Bind・Execute）の専用テスト、文の途中のキャンセル、トリガ発火の EXPLAIN 側の固定、PG17 実機照合ハーネスへの行の追加。これらは本記録の時点で未検証。
+- **未実施**: 拡張クエリ（Describe・Bind・Execute）の専用テスト、文の途中のキャンセル、トリガ発火の EXPLAIN 側の固定、PG17 実機照合ハーネスへの行の追加。これらは本記録の時点で未検証。 → トリガ発火の EXPLAIN ANALYZE 側の固定は #4050 で実施（「#4050 の実装記録」）。
 - **対象外**: `EXPLAIN MERGE` は #3778（受理済み。下の「#3778 の実装記録」）、結合形の VERBOSE は #3694、2 表以上・`ON` つきは #3534、ビュー・matview は #3769、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
 
 ## #3778 の実装記録（DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`。SQL-80・SQL-79・SQL-75 のポインタ。親 #3694）
@@ -4199,7 +4199,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **拡張クエリ**: Describe は `QUERY PLAN` の単一列で変更なし。Execute は許可リストに従って DDL の後の Parse・Bind が受理され、DDL の前に Bind した portal は既存の版ゲートの固定文言（#3822）のまま。
 - **付け替えた注記・テスト**: `sql3736_txn_merge` の `explain`・`explain-analyze` の拒否行を新設ファイルの受理へ移し `tracked: #3694` の項を外した。`sql3777_txn_explain_joined_dml` の `merge` 行と `tracked: #3778` を外した。
 - **テスト**: `sql_t40_up/sql3778_txn_explain_merge.rs`（DDL 4 形 × MERGE 7 形 × 素・ANALYZE・JSON の両世界一致、木の行・`actual_rows` の絶対値、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態・COMMIT・ROLLBACK、SAVEPOINT への `ROLLBACK TO` と積み直し、残る拒否の固定文言、3 テナントの不変と未コミットの不可視）。
-- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048 で固定（「#4048 の実装記録」）、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テスト、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。
+- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048 で固定（「#4048 の実装記録」）、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テスト、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。 → トリガ発火の一致・autocommit の受理範囲の表は #4050 で固定（「#4050 の実装記録」）。
 - **対象外**: 部分クエリの元・ビュー対象の MERGE は #3691、拡張クエリの Describe の読み取り元は #3697、PG17 照合は #3698、`EXPLAIN (VERBOSE) MERGE` は #3694、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
 
 ## #3748 の実装記録（CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理。SQL-80・TABLE-27 のポインタ。親 #3700）
@@ -4389,6 +4389,41 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **残した拒否**: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3701・#3819）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（印の前に固定文言の `0A000`。受け皿 #3703）、同じ Tx の `CREATE SCHEMA` 直後の `CREATE VIEW`（#3700）、DDL 後の列別名・CHECK OPTION の既存の拒否。いずれも writer を取る前か印の前に返り、`ROLLBACK TO` で戻せる。
 - **テスト**: `tests/sql_t40_up/sql4020_schema_view.rs`（autocommit との一致・COMMIT／ROLLBACK／SAVEPOINT・`public` への取り違え・別セッションの `DROP SCHEMA`・3 テナント）、`core/txn_ddl/schema_recheck_tests.rs`（写像）、wire-server `wire_proto/sql4020_txn_schema_view.rs`（明示・暗黙 Tx）。`sql3720` の SCHEMA 配下の `DROP VIEW` の固定を受理の挙動へ更新した。
 - **対象外**: SCHEMA 配下の `CREATE MATERIALIZED VIEW` と matview を道連れにする `DROP VIEW ... CASCADE` は #3703、`CREATE OR REPLACE VIEW` は #3701・#3819、ビュー経由の読み取りは #3769。
+
+## #4050 の実装記録（DDL 済みの Tx の `EXPLAIN ANALYZE` のトリガ発火の一致・受理範囲の表・越境の全面行列・残る拒否の個別固定。テストのみ。SQL-80・SQL-76・SQL-79 のポインタ。親 #3694）
+
+- **変えていないもの**: src・依存・`unsafe`・公開 API・CI 構成。既存のテストも編集していない。簡易クエリ（`execute_sql_in_txn`）だけを扱う。
+- **トリガ発火の一致**（`sql4050_triggers.rs`）: `EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF)` を付けた `UPDATE ... FROM`・`DELETE ... USING`・`MERGE` は、本体と同じ書き込み経路で実行するため、行トリガ・文トリガ（本体が受理する形）の発火と効果（監査表・対象表・参照アクションの子表）が、同じ文を `EXPLAIN` なしで流したときと一致する。各ケースで次を固定した。
+  - DDL を積んだ Tx の中の効果が、本体と一致し、絶対値とも一致する（BEFORE・AFTER、`WHEN`、`UPDATE OF`、NEW の書き換え、`RETURN NULL`、0 行、多重一致、子の連鎖、DO NOTHING、複数 WHEN 句、BEFORE は INSERT→UPDATE→DELETE・AFTER は逆の文トリガの順序）。
+  - DDL を先に確定させた世界の ANALYZE と、計画・`actual_rows`・Tx 内の観測・終端後の観測の全部が一致する。`RETURNING` が無い形の `actual_rows` は 0（トリガの発火は件数に出ない）。
+  - `ROLLBACK` の後は何も残らず、`COMMIT` の後は本体の `COMMIT` と同じ状態が確定する。静的な `EXPLAIN`（ANALYZE なし）は発火せず何も書かない。
+  - 本体でも拒否される形（`UPDATE ... FROM` の文トリガ・各 `RETURNING` 付き・子表の文トリガ）は、ANALYZE でも同じ SQLSTATE・文言で拒否され、Tx は `Failed`、部分適用は残らない。
+  - `RETURNING` を持つ形（トリガなし）の ANALYZE の `actual_rows` は、本体が返す行数と一致する。
+- **世界の制約（観測した差）**: (1) トリガは public の共有表に作れない（`triggers on shared public tables are not supported`）ため、トリガの対象は SCHEMA `s` の表にした。(2) `EXPLAIN` は `DELETE ... USING`・`MERGE` の `USING` 句の SCHEMA 修飾を、DDL の有無によらず構文の段で `42601` にする（本体の `DELETE ... USING s.x` は受理する）。このため `USING` の元は public の表にした。
+- **受理範囲の表**（`sql4050_acceptance.rs` と 1 対 1。各セルを独立の世界で実測。DDL 済みの Tx は `ALTER TABLE t ADD COLUMN extra TEXT` を積んだ Tx。受理のセルは DDL を確定させた世界の Tx とも一致）。列は `EXPLAIN`・`(ANALYZE, TIMING OFF, SUMMARY OFF)`・`(FORMAT JSON)`・`(VERBOSE)`・`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の順。
+
+  | 形（テストの名前） | autocommit | DDL 済みの Tx | 受け皿 |
+  | ------------------ | ---------- | ------------- | ------ |
+  | `UPDATE ... FROM`（update-from）・同 `RETURNING`（update-from-returning） | 前 4 列 OK・後 2 列 `0A000` | 同じ | 後 2 列は #4052 |
+  | `DELETE ... USING`（delete-using）・同 `RETURNING`（delete-using-returning） | 前 4 列 OK・後 2 列 `0A000` | 同じ | 後 2 列は #4052 |
+  | `MERGE`・元が実表（merge-table-source） | 前 4 列 OK・後 2 列 `0A000` | 同じ | 後 2 列は #4052 |
+  | `MERGE`・元が部分クエリ（merge-subquery-source） | 前 4 列 OK・後 2 列 `0A000` | 全列 `0A000` | #3691 |
+  | `MERGE`・対象がビュー（merge-view-target）・元がビュー（merge-view-source） | 前 4 列 OK・後 2 列 `0A000` | 全列 `0A000` | #3691・#3769 |
+  | 具体化 CTE（cte-materialized）・再帰 CTE（cte-recursive）・CTE 入力 JOIN（cte-join） | 前 4 列 OK・後 2 列 `0A000` | 同じ | 後 2 列は #4052 |
+  | ビュー入力の SELECT（view-select） | 前 4 列 OK・後 2 列 `0A000` | 全列 `0A000` | #3769 |
+  | matview 入力の SELECT（matview-select） | 全列 `42601` | 全列 `42601` | autocommit でも同じ拒否（DDL 済みの Tx 固有ではない）。#3769 |
+  | 述語形 `UPDATE`・`DELETE`（predicate-update・predicate-delete） | 前 4 列 OK・後 2 列 `0A000` | 同じ | 後 2 列は #4052 |
+  | `INSERT ... SELECT`（insert-select） | 前 3 列 OK・後 3 列 `0A000`（VERBOSE を含む列） | 同じ | #4052 |
+  | 素の SELECT（select） | 前 4 列 OK・後 2 列 `0A000` | 同じ | 後 2 列は #4052 |
+
+  拒否の理由の節立ては #4052 に任せる。guarded・`removed`・`schema_changed` の Tx は表の列に入れず、既存のテストと `sql4050_rejections.rs` が担う。
+- **越境の全面行列**（`sql4050_tenants.rs`）: alice・bob・carol が public の表 `t`・`u` に同じ主キーの行を持ち（値にテナント名の印）、各自の SCHEMA `s` に同名の表を持つ（bob の `s.t` だけ `bob_secret` 列）。bob だけが SCHEMA `sb` を持つ。操作するテナント 3 者 × 形（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・具体化 CTE・再帰 CTE・CTE 入力 JOIN × `EXPLAIN`・ANALYZE・`FORMAT JSON`・VERBOSE、SCHEMA 修飾・誤り系 6 形）で、応答（計画・`actual_rows`・JSON・`output:`・エラー）が他テナントのデータの有無で完全に一致し、他テナントの印を含まず、ANALYZE の書き込みが ROLLBACK の後に他テナントの行へ残らないことを固定した。他テナントだけが持つ SCHEMA の名指しは誰も持たない世界と同じ応答になる。未確定の DDL・書き込みは他テナント・他セッションから見えない（`42P01`）。Tx 内の DDL は、公開表の定義が共有のためテナントごとに別名の `CREATE TABLE side_<tenant>` にした。
+- **残る拒否の個別固定**（`sql4050_rejections.rs`。文言は絶対値）:
+  - ビューを入力にする形（具体化 CTE・再帰 CTE・CTE 入力 JOIN・素の SELECT・`UPDATE ... FROM`・`DELETE ... USING`、受け皿 #3769）と `MERGE` のビュー・部分クエリ（#3691・#3769）は、形ごとに固定文言の `0A000` で、名前を含まず、alice の基底表の行・bob・carol の行の有無で文言が一致し、ANALYZE の形でも書き込みが残らない。matview の `EXPLAIN` は `42601`（autocommit と同じ）、matview を元にする `UPDATE ... FROM`・`MERGE` は固定文言の `0A000`。
+  - guarded の Tx（`CREATE ROLE`・`GRANT`・`CREATE POLICY`・`CREATE TRIGGER` のあと。`CREATE FUNCTION` は guarded にならない。受け皿 #3713）は、受理側の全形を 1 つの固定文言の `0A000` で拒否する。存在しない表は名前解決の段で `42P01`（他テナントの有無で一致）、他テナントだけが持つ SCHEMA の名指しは誰も持たない世界と同じ応答。
+- **観測した差（不具合の疑い。src は修正しない）**: `EXPLAIN (FORMAT JSON)` を付けた複数の `WHEN` 句を持つ `MERGE` は `XX000: internal error: EXPLAIN plan has a conflicting attribute key` になる（autocommit・DDL 済みの Tx のどちらでも。`WHEN` 句が 1 つの形は成功する）。DDL 済みの Tx 固有ではなく、他テナントの情報も含まない。誤りを正しいとして固定せず、越境行列の `MERGE` は `WHEN` 句 1 つの形にした。受け皿の起票は承認が要るため、PR 本文の対象外に記す。
+- **新設テスト**: `sql_t40_up/sql4050_{common,triggers,acceptance,tenants,rejections}.rs`。
+- **対象外**: 拡張クエリ・束縛ロールは #4049、wire の psql 形・暗黙 Tx は #4051、残る拒否の理由の記録と `tracked: #3694` の解消は #4052、ビュー経由 `EXPLAIN` の受理は #3769、部分クエリの `MERGE` の元は #3691、guarded の受理は #3713、PG17 の実機照合は #3533・#3698。
 
 ## #4049 の実装記録（DDL 済みの Tx の `EXPLAIN` の残形の拡張クエリ・束縛ロール・巻き戻し・テナント境界の固定。テストのみ。SQL-80・SQL-76 のポインタ。親 #3694）
 
