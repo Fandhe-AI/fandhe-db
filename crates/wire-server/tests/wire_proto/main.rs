@@ -10,6 +10,7 @@ use http_common::temp_db;
 #[path = "../../../engine/src/test_util/legacy_table.rs"]
 mod legacy_table;
 
+mod explain_ddl_wire;
 mod rls11_read_your_writes;
 mod sql31_trailing_semicolon;
 mod sql3550_txn_explain_copy;
@@ -24,8 +25,10 @@ mod sql3749_txn_schema_create;
 mod sql3770_txn_dropped_insert_triggers;
 mod sql3773_txn_dropped_copy_from;
 mod sql3774_txn_dropped_copy_to;
+mod sql3775_txn_explain_verbose;
 mod sql3776_txn_explain_cte;
 mod sql3777_txn_explain_joined_dml;
+mod sql3778_txn_explain_merge;
 mod sql3780_txn_drop_owned_sequence;
 mod sql3781_txn_drop_type;
 mod sql38_set_transaction;
