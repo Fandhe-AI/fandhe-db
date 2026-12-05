@@ -276,6 +276,33 @@ pub(crate) fn ensure_tenant_key_schema_alive_in_txn<R: ReadSource>(
     ensure_tenant_key_schema_alive_with(src, tenant_id, key, false)
 }
 
+/// relation キー `key` が SCHEMA 配下形（`#<id>.<name>`）のとき、その SCHEMA を所有する生存中のテナントの集合を
+/// 1 回の走査で返す（`public` の裸の名前は `Ok(None)`。「所有者で絞らない」の意味）。実体化の実行器の起動時の掃除
+/// （Issue #3950）と実体化ジョブの再確認が、文脈の絞り込み（`materialization_contexts_for` と同じ「SCHEMA の所有者と
+/// 同じテナントの文脈だけ」）を名前ごとに 1 回の走査で行うための読み取り専用の入口。復号できない行は
+/// [`ensure_tenant_key_schema_alive_with`] と同じく読み飛ばす。SCHEMA 表が無ければ空集合（所有者なし）。
+pub(crate) fn schema_owner_tenants_in<R: ReadSource>(
+    src: &R,
+    key: &str,
+) -> Result<Option<Vec<String>>> {
+    let RelationKey::InSchema { schema_id, .. } = RelationKey::parse(key)? else {
+        return Ok(None);
+    };
+    let table = match src.open_table(SCHEMAS_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Some(Vec::new())),
+        Err(e) => return Err(e.into()),
+    };
+    let mut owners = Vec::new();
+    for entry in table.iter()? {
+        let (k, v) = entry?;
+        if decode_schema_def(v.value()).is_ok_and(|id| id == schema_id) {
+            owners.push(k.value().0.to_string());
+        }
+    }
+    Ok(Some(owners))
+}
+
 /// [`ensure_tenant_key_schema_alive_in_txn`] の本体。`interruptible` が真なら全テナントの SCHEMA 定義の走査中に
 /// 間引き付きで文の期限・切断検出を確認する（Issue #3552。SET SCHEMA 用。他の呼び出し元は偽）。
 pub(crate) fn ensure_tenant_key_schema_alive_with<R: ReadSource>(

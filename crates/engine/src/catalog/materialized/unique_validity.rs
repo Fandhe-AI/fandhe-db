@@ -319,6 +319,33 @@ pub(crate) fn remove_context_unique_validity_in_txn(
     Ok(())
 }
 
+/// 起動時の文脈の掃除（Issue #3950）用: `name` の一意性の有効性の状態のうち、文脈が `expected`（認証構成に残る文脈キーの
+/// バイト列）に無いものを最大 `limit` 件消し、消した件数を返す。鍵は（名前・文脈）で世代を持たないので、期待する文脈の
+/// 状態には触れない（同名で作り直した現行の状態を消さない）。decode できない鍵は消さない。表が無ければ表を作らず 0。
+pub(crate) fn remove_stale_unique_validity_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    expected: &std::collections::HashSet<Vec<u8>>,
+    limit: usize,
+) -> Result<usize> {
+    let keys = {
+        let table = match ReadSource::open_table(write_txn, MATVIEW_UNIQUE_VALIDITY_TABLE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        super::entity_location::collect_stale_keys_limited(&table, name, None, expected, limit)?
+    };
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let mut table = write_txn.open_table_logged(MATVIEW_UNIQUE_VALIDITY_TABLE)?;
+    for ctx in &keys {
+        table.remove((name, ctx.as_slice()))?;
+    }
+    Ok(keys.len())
+}
+
 /// `name` の状態を全文脈ぶん集める（上限付き。超過は `CorruptSchema`）。値は呼び出し側が使うので複製する。
 fn collect_name_entries(
     write_txn: &redb::WriteTransaction,

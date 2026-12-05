@@ -172,6 +172,36 @@ impl EngineCore {
         Ok(MaterializationJobOutcome::Discarded(reason))
     }
 
+    /// 名前 `name` の matview が実体化の対象にする注入済みの文脈（認証構成のテナントごとのセッション文脈）を返す。
+    /// 注入集合が無ければ `None`（空の集合とは区別する）。件数が [`MAX_MATVIEW_CONTEXTS`] を超えれば
+    /// `ContextLimit`。SCHEMA 配下（`#<id>.<name>`）は、`materialization_contexts_for` と同じく SCHEMA の所有テナントと
+    /// 同じテナントの文脈だけに絞る（所有者は 1 回の走査で求める）。読めなければ `read_failure` の写像で失敗にする。
+    /// ジョブの再確認 3・起動時の再開走査（#3942）・起動時の文脈の掃除（#3950）が同じ判定を共有する
+    /// （どれか 1 者だけが緩むことを防ぐ唯一の述語）。
+    pub(super) fn injected_contexts_for<S: crate::storage::read_source::ReadSource>(
+        &self,
+        src: &S,
+        name: &str,
+    ) -> Result<Option<Vec<&crate::policy::PolicyContext>>, JobFailure> {
+        let Some(list) = &self.materialization_contexts else {
+            return Ok(None);
+        };
+        if list.len() > MAX_MATVIEW_CONTEXTS {
+            return Err(JobFailure::ContextLimit);
+        }
+        if !name.starts_with('#') {
+            return Ok(Some(list.iter().collect()));
+        }
+        let owners = crate::catalog::namespace::schema_owner_tenants_in(src, name)
+            .map_err(|e| read_failure(&e))?
+            .unwrap_or_default();
+        Ok(Some(
+            list.iter()
+                .filter(|c| owners.iter().any(|o| o == c.tenant_id()))
+                .collect(),
+        ))
+    }
+
     /// 再確認 1〜3（書く write txn の中で読み直す）: 定義があり世代が一致する・`populated` が真・対象文脈が注入集合に
     /// 含まれる（完全一致で引く。SCHEMA 配下は所有テナントの生存も確かめる）。ジョブ本体と、起動時の再開走査
     /// （`matview_resume`。Issue #3942）が同じ判定を共有する。無効なら捨てる理由を返す（印の扱いは呼び出し元）。
@@ -199,32 +229,16 @@ impl EngineCore {
         if !def.populated {
             return invalid(JobDiscard::NotPopulated);
         }
-        // 再確認 3: 対象文脈が注入集合に含まれる。
-        let Some(list) = &self.materialization_contexts else {
+        // 再確認 3: 対象文脈が注入集合に含まれる（SCHEMA 配下は所有テナントの文脈だけ。共通のヘルパ）。
+        let Some(list) = self.injected_contexts_for(&**write_txn, name)? else {
             return invalid(JobDiscard::ContextNotInjected);
         };
-        if list.len() > MAX_MATVIEW_CONTEXTS {
-            return Err(JobFailure::ContextLimit);
-        }
         let Some(ctx) = list
-            .iter()
+            .into_iter()
             .find(|c| ContextKey::from_context(c) == *context)
         else {
             return invalid(JobDiscard::ContextNotInjected);
         };
-        if name.starts_with('#') {
-            match crate::catalog::namespace::ensure_tenant_key_schema_alive_in_txn(
-                &**write_txn,
-                ctx.tenant_id(),
-                name,
-            ) {
-                Ok(()) => {}
-                Err(CatalogError::TableNotFound(_)) => {
-                    return invalid(JobDiscard::ContextNotInjected);
-                }
-                Err(e) => return Err(read_failure(&e)),
-            }
-        }
         Ok(Recheck::Valid { def, current, ctx })
     }
 
