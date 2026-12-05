@@ -256,10 +256,11 @@ fn map_alter_table_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlS
 
 /// SCHEMA 配下の表への `ALTER TABLE` のうち Tx 内で受理する形か（Issue #3747。SQL-80・TABLE-27 のポインタ）。
 ///
-/// 正の許可リストで、列単位のアクション（ENUM 型の列の追加を除く。SERIAL・IDENTITY は Issue #4027）・
-/// 単独の制約の追加・単独の `RENAME COLUMN`・非 ENUM の `ALTER COLUMN TYPE`（Issue #4024）だけを受理する。
-/// `RENAME TO`・`DROP CONSTRAINT`・`SET SCHEMA`・`DROP EXPRESSION`・ENUM 型への変更は偽（固定文言の `0A000`。
-/// 受け皿は #3699、ENUM 型の列は #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
+/// 正の許可リストで、列単位のアクション（ENUM 型の列の追加を除く。SERIAL・IDENTITY は Issue #4027）・単独の制約の追加・
+/// 単独の `RENAME COLUMN`・非 ENUM の `ALTER COLUMN TYPE`（Issue #4024）・単独の `RENAME TO`・
+/// `DROP CONSTRAINT`（Issue #4025）だけを受理する。
+/// `SET SCHEMA`・`DROP EXPRESSION`・ENUM 型への変更は偽（固定文言の `0A000`。
+/// 受け皿は SET SCHEMA が #4026、ENUM 型の列は #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
 fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;
     fn column_action(a: &A) -> bool {
@@ -276,7 +277,7 @@ fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable)
     match stmt {
         A::Multiple(m) => m.actions.iter().all(column_action),
         A::AddUnique(_) | A::AddPrimaryKey(_) | A::AddCheck(_) | A::AddForeignKey(_) => true,
-        A::RenameColumn(_) => true,
+        A::RenameColumn(_) | A::RenameTable(_) | A::DropConstraint(_) => true,
         A::AlterColumnType(c) => !sql_type_may_name_enum(&c.column_type),
         other => column_action(other),
     }
@@ -1253,6 +1254,21 @@ fn added_sequence_columns(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> 
     }
 }
 
+/// 応答の中に、採番列（SERIAL・IDENTITY）を実際に追加した（= 暗黙 SEQUENCE を作った）アクションがあるか。
+/// `IF NOT EXISTS` で skip した採番列と兄弟アクションの変更を取り違えない（`changed` は文全体の変更有無）。
+fn created_sequence_column(
+    stmt: &crate::sql::allowlist::ValidatedAlterTable,
+    action: &crate::sql::ddl::AlterTableAction,
+) -> bool {
+    use crate::sql::ddl::AlterTableAction as R;
+    let names = added_sequence_columns(stmt);
+    match action {
+        R::AddColumn { column_name } => names.contains(&column_name.as_str()),
+        R::Multiple { actions } => actions.iter().any(|a| created_sequence_column(stmt, a)),
+        _ => false,
+    }
+}
+
 impl EngineCore {
     /// 関係の作成が、同じ Tx で `DROP` した名前の再利用か（Issue #3549）。`dropped` の Tx に限り、作った関係のキーが
     /// 確定済みカタログに在るか（= 確定済みの関係を消して作り直した）を点引きで判定する。判定はカタログだけで行い、
@@ -2015,13 +2031,24 @@ impl EngineCore {
                 };
                 // Issue #4027: SCHEMA 配下で暗黙 SEQUENCE を作ったら、拡張 Bind が未修飾の `nextval` を確定済みカタログで
                 // `public` の同名へ解決して採番（非トランザクション）を進める穴を塞ぐ印を立てる（#4021 と同じ）。
-                if in_schema && changed && !added_sequence_columns(stmt).is_empty() {
+                if in_schema && created_sequence_column(stmt, &outcome.action) {
                     txn.mark_schema_relation_created();
                     if txn.ddl_schema_added() && self.schema_key_added_in_txn(table_name)? {
                         txn.mark_schema_added_then_populated();
                     }
                 }
                 txn.mark_ddl_done(removes_name || auto_reused, evict);
+                // Issue #4025: SCHEMA 配下の `RENAME TO` は旧名が消えるため、未修飾名が `search_path` 上の
+                // `public` の同名へ取り違えられないよう DROP と同じ厳格側の印も立てる（受け皿は #3782・#3693）。
+                if in_schema
+                    && changed
+                    && matches!(
+                        stmt,
+                        crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
+                    )
+                {
+                    txn.mark_schema_relation_dropped();
+                }
                 Ok(SqlOutcome::AlterTable(outcome))
             }
             ParsedSql::CreateIndex(stmt) => {

@@ -3028,6 +3028,8 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テスト: `core/txn_matview_create_boundary_tests.rs`、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナント・包含構成・確認点の比較の 3 件、wire-server `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx の 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
 - 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は #3632、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。
 
+**Issue #4025（feat(engine): Tx 内の SCHEMA 配下の表の RENAME TO・DROP CONSTRAINT を受理する。親 #3699。SQL-80・TABLE-27 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4025 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`schema_alter_shape_allowed` に 2 形を足し、`RENAME TO` は `removed` と `schema_relations_dropped`、`DROP CONSTRAINT` は印なし。新設テストは `sql_t40_up/sql4025_schema_rename_drop_constraint.rs` と `rename_interrupt_tests.rs` の 1 件。
+
 **Issue #4027（feat(engine): Tx 内の SCHEMA 配下の表への ADD COLUMN の SERIAL・IDENTITY を受理する。親 #3699。SQL-80・TABLE-27 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4027 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`schema_alter_shape_allowed` の除外を外し、採番列を足す文は表の SCHEMA の CREATE を write txn 上で再判定、作成後は `schema_relations_created` を立てる。新設テスト `sql4027_schema_add_column_serial.rs`。対象外: #3711・#3800・#3712・#3785・#3700。
 
 **Issue #4024（feat(engine): Tx 内の SCHEMA 配下の表の RENAME COLUMN・ALTER COLUMN TYPE を受理する。親 #3699。SQL-80・TABLE-27 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4024 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`schema_alter_shape_allowed` に 2 形を足し、`RENAME COLUMN` は `removed`、型変更は印なし（public と同じ）。`trigger_sweep_5` を SQL 層から固定した。

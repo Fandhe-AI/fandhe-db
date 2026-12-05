@@ -386,3 +386,55 @@ fn extended_execute_after_the_add_is_closed() {
     );
     assert_eq!(r.as_ref().err().map(|e| e.wire_code()), Some("0A000"));
 }
+
+/// 既存列への `IF NOT EXISTS` の SERIAL が skip され兄弟だけが変更を起こした場合は、暗黙 SEQUENCE が無く印が立たない。
+#[test]
+fn skipped_serial_with_sibling_change_keeps_extended_execute_open() {
+    let (core, _g) = new_core("sql4027-x2");
+    world(&core, "alice");
+    auto_ok(
+        &core,
+        "CREATE TABLE public.d (id BIGINT PRIMARY KEY, n BIGINT)",
+    );
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS body SERIAL, ADD COLUMN k INTEGER",
+    );
+    let r = ext(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "INSERT INTO public.d (id, n) VALUES (1, 1) USING OPERATION_ID 'x2'",
+    );
+    assert!(r.is_ok(), "{}", brief(&r));
+}
+
+/// 実際に採番列を足した文は、兄弟のアクションが並んでも印が立ち、後続の拡張 Execute は `0A000`。
+#[test]
+fn created_serial_with_sibling_closes_extended_execute() {
+    let (core, _g) = new_core("sql4027-x3");
+    world(&core, "alice");
+    auto_ok(
+        &core,
+        "CREATE TABLE public.d (id BIGINT PRIMARY KEY, n BIGINT)",
+    );
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS body SERIAL, ADD COLUMN n SERIAL",
+    );
+    let r = ext(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "INSERT INTO public.d (id, n) VALUES (1, 1) USING OPERATION_ID 'x3'",
+    );
+    assert_eq!(r.as_ref().err().map(|e| e.wire_code()), Some("0A000"));
+}

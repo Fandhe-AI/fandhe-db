@@ -1696,6 +1696,31 @@ mod orphan_sites {
         run("ALTER TABLE s.tt RENAME COLUMN m TO m2");
     }
 
+    /// Tx 内の SQL の `RENAME TO`・`DROP CONSTRAINT`（SCHEMA 配下の表。Issue #4025）も確認点を通り、
+    /// 各位置の中断（`57014`）の後に表の名前・制約が元のまま残る。
+    #[test]
+    fn sql_layer_schema_rename_and_drop_constraint_fire_sites() {
+        let (core, _g) = setup("orphan-rename-sql");
+        let run = |sql: &str| {
+            core.execute_sql_in_session(&ctx(), &mut operator(), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        };
+        run("CREATE SCHEMA s");
+        run("CREATE TABLE s.tt (n INTEGER, CONSTRAINT tt_n CHECK (n < 100))");
+        run(
+            "CREATE FUNCTION s.f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+        );
+        run("CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION s.f()");
+        let fired = first_fired_sites(&core, "ALTER TABLE s.tt RENAME TO uu");
+        assert!(fired.contains("trigger_sweep_4"), "rename: {fired:?}");
+        assert!(fired.contains("ddl_final"), "rename: {fired:?}");
+        let fired = first_fired_sites(&core, "ALTER TABLE s.tt DROP CONSTRAINT tt_n");
+        assert!(fired.contains("ddl_final"), "drop constraint: {fired:?}");
+        // 中断の後も元の名前・制約が残る（毎回 ROLLBACK 済み）。
+        run("ALTER TABLE s.tt DROP CONSTRAINT tt_n");
+        run("ALTER TABLE s.tt RENAME TO uu");
+    }
+
     /// 親が疑似列 `id` を持つ従来方式（`Storage::create_table` の既定）の表で、子の FK が `id` を参照し、
     /// 子に非 NULL 行があると、`ADD FOREIGN KEY` の全行検証は `RequiredParentKeys::Ids` の腕（`constraint_scan_2`）を
     /// 通る。対照: 列参照の FK（`stride_sites_each_fire_for_rename_and_type_change` の `REFERENCES t (body)`）の
