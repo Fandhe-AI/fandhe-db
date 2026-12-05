@@ -3018,6 +3018,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 - REVOKE の結合テストの限界: DDL 権限のあるセッションは所有者相当で SCHEMA の ACL を引かないため、同じ Tx の REVOKE の後に索引 DDL が `42501` になることは SQL 経由で観測できない（#3609 と同じ既知の穴）。束縛ロールを持つ非所有者のセッションと、REVOKE・GRANT を積んだ write txn を共通関数へ直接渡す単体テストで固定した（`core/txn_ddl/schema_recheck_tests.rs`）。
 - テスト: `crates/engine/tests/sql_t40_up/sql3725_txn_schema_index.rs`（matrix・名前解決の両方向・一意索引・`IF [NOT] EXISTS`・印・SCHEMA の消失・再オープン・3 テナントの有る世界と無い世界の差分・他テナントの SCHEMA 参照が不在と同一）、`core/txn_ddl/schema_recheck_tests.rs`、`crates/wire-server/tests/wire_proto/sql80_txn_table_ddl.rs`（psql 形）。`sql80_txn_schema_table.rs` の拒否の固定から `CREATE INDEX` を外し、受理の検査へ移した。変異確認として、索引名の存在判定を確定済みカタログへ戻すと名前解決の 2 テストが失敗することを確かめた。
 - 残る拒否と受け皿: SCHEMA 配下のほかの DDL は #3699 の後続の子。後続文の受理の拡大は #3693・#3700。
+- 入口別・主体別・同じ Tx の `REVOKE` の後の観測の固定は「#4029 の実装記録」。
 
 ## #3717 の実装記録（DDL 済みの Tx の 4 形の Describe の拒否。SQL-80 のポインタ。親 #3697）
 
@@ -3378,6 +3379,7 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 - **既知の限界（受け皿）**: 同じ Tx の `GRANT USAGE` の後に `s.t` を指す形は、解析時の解決器が確定済みカタログの ACL を読むため `42501` のままで比較世界と食い違う（#3700）。後続文の受理は #3693、matview の道連れは #3632・#3703、ほかの種別の DDL（ALTER TABLE を含む）は #3699。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3746_matrix.rs`（形・依存・matview・解決・全入口・Parse 済み文・巻き戻し・所有 SEQUENCE）・`sql3746_boundaries.rs`（3 テナント・他テナントの同名・束縛ロール・文言の一致・並行する `DROP SCHEMA`）・`sql3746_common.rs`、`core/txn_ddl/schema_recheck_tests.rs`（写像・キー抽出の単体）、`crates/wire-server/tests/wire_proto/sql80_txn_table_ddl.rs`（簡易クエリ・暗黙 Tx・拡張クエリの `ReadyForQuery` の状態バイト）。更新した固定: `sql80_txn_schema_table.rs`（`DROP TABLE t` を受理へ。残る ALTER・GRANT の注記を `tracked: #3699` に付け替え）、`table_generation_bump_coverage.rs`（行番号の許可リスト）。変異確認: 印を立てる呼び出しを外すと `later_statements_are_closed_and_never_touch_the_public_table` が落ちる。
 - **対象外**: DROP の後の参照の受理（#3693）、matview を道連れにする DROP（#3632・#3703）、ほかの種別の SCHEMA 配下の DDL（#3699）、`GRANT USAGE` の直後の解決（#3700）。中断（`57014`）は #3810 の `DropTable` の確認点をそのまま通る（新しい確認点は足していない）。
+- 入口別・主体別・同じ Tx の `REVOKE` の後の観測の固定は「#4029 の実装記録」。
 
 ## #3736 の実装記録（DDL 済みの Tx の `MERGE`。対象・元とも実表、簡易クエリのみ。SQL-80 のポインタ。親 #3691）
 
@@ -3915,6 +3917,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **残る拒否と受け皿**: `RENAME TO`・`DROP CONSTRAINT`・`SET SCHEMA`・`DROP EXPRESSION`・SERIAL/IDENTITY 列の追加は固定文言の `0A000`（#3699）。ENUM 型の列の追加は #3714。ALTER の直後の `CREATE TRIGGER` 等は従来の `0A000`（#3699）。改名後の参照は #3693、GRANT 直後の解決は #3700。
 - **テスト**: `sql_t40_up/sql3747_matrix.rs`（基準の autocommit との一致、巻き戻し、別セッションの `DROP SCHEMA`、3 テナント、`search_path`、残る拒否）。既存の固定は `sql80_txn_schema_table.rs`・`sql3737_fk_ddl_misc.rs`・`sql80_txn_add_column_serial.rs`・`sql80_txn_schema_enum.rs` を更新した。
 - **変異確認**: 再判定の呼び出しを外すと別セッションの `DROP SCHEMA` の試験が、許可リストを緩めると残る拒否の試験が落ちる設計（本実装では未実施）。
+- 入口別・主体別・同じ Tx の `REVOKE` の後の観測の固定は「#4029 の実装記録」。
 
 ## #3823 の実装記録（`ALTER COLUMN TYPE` で `$n` の推論型が変わる文を Parse 時の型で再解析して受理する。SQL-80 のポインタ。親 #3697）
 
@@ -4594,3 +4597,54 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **`tracked: #3533` の確認**: 該当なし。`sql3717` に `EXPLAIN`・`COPY` の行は無く、他の `#3533` 注記はビュー（#3769）・同名再作成（#3784）・他テナントの SCHEMA 名指しで、付け替え対象ではない。
 - **越境の対応**: 結合形 DML・`MERGE`・CTE は `sql4050_tenants.rs`、拡張クエリの `COPY`・`USING PLAN` の VERBOSE は `sql4045`・`sql4046`・`sql4049_tenants.rs` が担う。`dropped` の素の `EXPLAIN`・簡易 `COPY` と `EXPLAIN INSERT ... SELECT` の 3 テナント行列の新設は本 PR では行っていない（対象外）。
 - **親 close 前の突合**: `scripts/check_issue_closeout.sh 3694` は `untracked=42 closed-only=68 cycles=4 ok=46`（終了コード 1）。CYCLE は #3548↔#3550・#3695↔#3743・#3773↔#3774・#4043↔#4048。#4047 が親 #3694 に委ねた項目と #4050 の観測差（受け皿なし）は、起票・追記にユーザー承認が要るため未実施。親 close 前に人が判断する。
+
+## #4029 の実装記録（Tx 内の SCHEMA 配下の索引・`DROP TABLE`・`ALTER TABLE` の入口別・主体別・`REVOKE` 後の観測の固定。テストのみ。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- 本番コードの変更なし。結合テスト `sql4029_entries`・`sql4029_roles`・`sql4029_tenants`（束ね先 `sql_t40_up`）、wire の `sql4029_txn_schema_ddl_entries`（束ね先 `wire_proto`）、単体テスト（`schema_recheck_tests`）を足した。
+- **比較の基準**: 同じ DDL を autocommit で確定させた世界（DDL を積まない Tx と autocommit）。結果の文言・タグ・Tx の状態・確定後の状態（行・列・索引名の有無）で比べる。
+
+### 入口別の結果（実測）
+
+DDL は `CREATE INDEX`・`CREATE UNIQUE INDEX`・`DROP INDEX`・`DROP TABLE`・`ALTER TABLE`（`ADD COLUMN`・`DROP COLUMN`・`SET NOT NULL`・`ADD CONSTRAINT UNIQUE`）。後続文は `SELECT`・`INSERT`・`UPDATE`・`DELETE`。
+
+| 入口 | 結果 |
+| ---- | ---- |
+| DDL 自体（簡易・拡張・暗黙 Tx） | autocommit と一致（タグ・確定後の状態） |
+| 後続文（簡易） | `DROP INDEX` の後だけ固定文言の `0A000`（`removed`）。他は一致 |
+| 後続文（DDL の後に Parse・DDL の前に Parse の拡張） | 索引の作成の後は固定文言の `0A000`（`schema_relations_created`。受け皿 #3700）。`DROP INDEX` の後も `0A000`。`DROP TABLE` の後は `42P01`（oracle と一致）。`ALTER TABLE` の後は一致 |
+| 暗黙 Tx（`DDL; 後続文`・`後続文; DDL`） | 受理される組は一体で確定。拒否される組はメッセージ全体が戻る |
+| `COPY FROM`・`COPY TO` の DDL の後 | `DROP INDEX`・`DROP TABLE` の後は固定文言の `0A000`（後者の受け皿 #3693）。他は一致 |
+
+- 「COPY の後」は、同じ Tx で `COPY s.t FROM STDIN` を流した直後に DDL を流す形（字義どおり）で固定した。比較対象は COPY を確定させてから DDL を autocommit で流した世界。重複本文を COPY した後の `CREATE UNIQUE INDEX`・`ADD CONSTRAINT UNIQUE` は両方で `23505` で、Tx では COPY ごと戻る。補助として DDL の後の COPY も上表のとおり固定した。
+- 失敗した Tx の `COMMIT` は `25P02` を返して全体を戻す（autocommit の世界と状態を比べるのは成功した組だけ）。
+
+### 束縛ロールの主体別
+
+| 主体 | 構成 |
+| ---- | ---- |
+| 運用者権限つき（RoleDdl） | ロール ID 1・`allow_ddl` |
+| 初期ロールの全権限（Bootstrap） | ロール ID 1・`grant_bootstrap_all_privileges`（DDL 権限なし） |
+| DDL 権限のみ（DdlOnly） | ロール ID 2・`allow_ddl`・ACL の付与なし |
+| 権限なし（NoPriv）・USAGE のみ（NoDdlWithUsage） | ロール ID 2 |
+
+- 5 主体 × 各形（対象の有無・SCHEMA の有無・`IF EXISTS`）× {簡易・拡張} の応答は autocommit と一致する。
+- DDL 権限の無い主体は、SCHEMA が有る形のすべて（対象の表・索引の有無によらず）で同じ `42501`。権限の検査は未対応形（`DROP EXPRESSION`）の拒否より先に効く。
+- SCHEMA 自体が無い形は、権限の無い主体にも名前解決の応答（`3F000`）で、autocommit も同じ。自テナントの SCHEMA 名の有無の差であり、他テナントの情報ではない。扱いの判断は報告事項に残した。
+- DDL 権限のある主体の `DROP EXPRESSION` は Tx だけが固定文言の `0A000`（受け皿 #3715）。
+
+### 同じ Tx の `REVOKE` の後の `42501`（実測）
+
+SQL 経由では観測できない。構成と結果は次のとおり。
+
+- 所有者が同じ `SessionTransaction` に `REVOKE USAGE ON SCHEMA s FROM rb` を積み、DDL 権限のみの `rb` が 3 種の DDL を流す: すべて通る（DDL 権限は所有者相当で ACL を引かない）。比較対象の autocommit と一致。
+- 初期ロールの全権限の主体・非 DDL ロール（SCHEMA・表の所有者にして USAGE・CREATE を付与しても）: DDL の入口で `42501`（Tx も autocommit も）。
+- `SET ROLE rb`: 運用者権限つきの束縛ロールにも通らない（`42501`）。
+- 代替: `schema_recheck_tests` に `DROP TABLE` の包みと `ALTER TABLE` の包み（素の列追加）の `REVOKE`・`GRANT` の単体テストを足し、再判定の `42501` を固定した。索引形・採番列の `ALTER TABLE` は既存の単体テストが固定済み。外部キーの参照先の SCHEMA の形は、内部キーを字句層が受けず構築できないため対象外。
+
+### 3 テナント
+
+alice の各入口（簡易・拡張・暗黙 Tx・COPY の後・autocommit）の応答の列は、bob・carol が同名の SCHEMA・表・索引を持つかどうかで変わらない。bob だけの SCHEMA を alice が指した応答も、無い世界と一致し、文言に他テナントの名前を含まない。COMMIT の後も bob・carol の行・列・索引・`public.t` は変わらない。
+
+### 未実施
+
+変異確認（mutation）は本 Issue では行っていない。
