@@ -28,9 +28,9 @@ use crate::catalog::materialized::materialization_marks::{
     remove_superseded_mark_in_txn, stamp_pending_mark_in_txn,
 };
 use crate::catalog::materialized::{
-    begin_streamed_create_in_txn, clear_entities_for_refresh_in_txn, finish_streamed_create_in_txn,
-    finish_streamed_refresh_in_txn, load_refresh_def_in_txn, replace_context_entity_in_txn,
-    write_context_entity_in_txn, ContextKey, MaterializedViewDef, MAX_MATVIEW_CONTEXTS,
+    begin_streamed_create_in_txn, finish_streamed_create_in_txn, finish_streamed_refresh_in_txn,
+    load_refresh_def_in_txn, replace_context_entity_in_txn, write_context_entity_in_txn,
+    ContextKey, MaterializedViewDef, MAX_MATVIEW_CONTEXTS,
 };
 use crate::catalog::CatalogError;
 use crate::policy::PolicyContext;
@@ -490,9 +490,14 @@ impl EngineCore {
         }
 
         if !stmt.with_data() {
-            // WITH NO DATA は #3948 が世代の更新と掃除要求へ置き換えるまで現状のまま（全文脈の旧実体を同じ txn で消す）。
-            clear_entities_for_refresh_in_txn(&write_txn, &def.name)
-                .map_err(map_refresh_matview_error)?;
+            // WITH NO DATA（TABLE-42。設計記録 3.8・Issue #3948）: 新しい世代へ進めて旧世代の掃除要求を 1 件書くだけ。
+            // 評価・実体の削除・印の書き込み・ジョブの起動はしない（他テナントの実体量・文脈数が実行者の所要時間に
+            // 乗らない）。commit の後は全文脈が固定文言の 55000 で、既存の印・起動済みのジョブは世代の不一致で捨てられる。
+            // 世代・要求の失敗は値を含まない固定文言の内部エラーで txn を破棄する（旧状態が残る）。
+            crate::catalog::materialized::retire_generation_for_no_data_in_txn(
+                &write_txn, &def.name,
+            )
+            .map_err(|_| refresh_internal_error())?;
             finish_streamed_refresh_in_txn(&write_txn, &def, false)
                 .map_err(map_refresh_matview_error)?;
             // 表単位の世代の bump は finish_streamed_refresh_in_txn が同じ txn 内で

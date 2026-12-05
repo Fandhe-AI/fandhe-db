@@ -1363,17 +1363,49 @@ pub(crate) fn load_refresh_def_in_txn(
     load_def_in_txn(write_txn, name)?.ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))
 }
 
-/// `REFRESH ... WITH NO DATA` 専用（#3948 が世代の更新と掃除要求へ置き換えるまで）。全文脈の旧実体（メタ・
-/// 一意性の有効性・行表）を消去する。`WITH DATA` は全文脈を消さず、実行者の文脈を
-/// [`replace_context_entity_in_txn`] で入れ替え、他文脈は旧実体を残す（#3943）。
+/// 世代 0（移行前の v1 定義）専用の同期削除。全文脈の旧実体（メタ・行表）を消す。世代 0 は世代を進められず
+/// 掃除要求の鍵にもできない（0 は予約値）ため、`REFRESH ... WITH NO DATA` はこの経路に限り従来どおり同じ txn で
+/// 消す（Issue #3948。v1 は open 時の移行〔#3938〕より前にしか存在しない過渡状態）。`WITH DATA` は全文脈を消さず、
+/// 実行者の文脈を [`replace_context_entity_in_txn`] で入れ替え、他文脈は旧実体を残す（#3943）。
 /// 同じ txn 内の変更なので、commit 前に失敗して txn を破棄すれば旧実体はそのまま残る。
-pub(crate) fn clear_entities_for_refresh_in_txn(
-    write_txn: &redb::WriteTransaction,
-    name: &str,
-) -> Result<()> {
+fn clear_entities_for_refresh_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<()> {
     let generation = current_generation_in(write_txn, name)?;
     delete_all_meta_in_txn(write_txn, name, generation)?;
     delete_rows_table_in_txn(write_txn, name, generation)?;
+    Ok(())
+}
+
+/// `REFRESH ... WITH NO DATA` の無効化（TABLE-42。Issue #3948。設計記録 `docs/design/matview-materialization-boundary.md`
+/// の 3.8）。実行者の txn が書く物を「新しい世代・初期の版への定義の更新」と「旧世代の掃除要求 1 件」に限る
+/// （帰属待ちの旧レイアウトがあれば、その帰属の記録 1 件を加える）。実体メタ・行表・印・一意性の有効性には触れないので、
+/// 書き込み量は他テナントの実体量・文脈数に依存しない。旧世代の物理削除は掃除ジョブ（#3949）が行う。
+/// `populated` と表単位の世代の bump は呼び出し元の [`finish_streamed_refresh_in_txn`] が担う。
+///
+/// 旧レイアウトは世代を進める前に旧世代へ結び付ける（`drop_materialized_view_with` と同じ点検査）。怠ると、
+/// 新しい世代にメタが無いため「帰属待ち」と判定され、後の `WITH DATA` で旧データが他文脈へ復活する。
+/// 世代 0 は世代を持てないため [`clear_entities_for_refresh_in_txn`] の同期削除にする。
+/// 失敗（溢れ・破損・要求の拒否）は `Err` で、呼び出し元が txn を破棄する（旧状態が残る。fail-closed）。
+pub(crate) fn retire_generation_for_no_data_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<()> {
+    let current = lineage::read_lineage_in(write_txn, name)?
+        .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
+    if current.generation == 0 {
+        return clear_entities_for_refresh_in_txn(write_txn, name);
+    }
+    let recorded = entity_location::recorded_attribution_in(write_txn, name)?;
+    let legacy_present = recorded.is_none() && legacy_layout_present_in(write_txn, name)?;
+    if legacy_present {
+        entity_location::record_legacy_attribution_in_txn(write_txn, name, current.generation)?;
+    }
+    let (retired, next) = lineage::advance_generation_in_txn(write_txn, name)?;
+    cleanup_requests::record_cleanup_request_in_txn(write_txn, name, retired.generation)?;
+    // 別の世代 r への帰属記録は、r の要求が通常は既にある。無ければ DROP と同じく書くが、現行以上の世代
+    // （破損）の要求は作らない（生きた世代を掃除させない。整合検査の報告に任せる）。
+    if let Some(r) = recorded.filter(|r| *r != retired.generation && *r < next.generation) {
+        cleanup_requests::record_cleanup_request_in_txn(write_txn, name, r)?;
+    }
     Ok(())
 }
 
@@ -1842,7 +1874,11 @@ impl Storage {
         crate::recovery::commit_boundary::commit(write_txn).map_err(super::convert_storage_error)
     }
 
-    /// 全文脈の実体を破棄して `populated = false` に戻す（`WITH NO DATA` 用）。
+    /// `WITH NO DATA` の記憶層の入口（テスト専用。本番の `REFRESH ... WITH NO DATA` は `core/matview_exec.rs` が
+    /// 同じ [`retire_generation_for_no_data_in_txn`] ＋ [`finish_streamed_refresh_in_txn`] を 1 txn で呼ぶ）。
+    /// 世代を進めて旧世代の掃除要求を書き、`populated = false` に戻す。旧実体の物理削除は掃除ジョブの仕事で、
+    /// ここでは消さない（Issue #3948）。
+    #[cfg(test)]
     pub(crate) fn clear_materialized_view_entities(&self, name: &str) -> Result<()> {
         validate_relation_key(name)?;
         let write_txn = self
@@ -1851,9 +1887,7 @@ impl Storage {
         if load_def_in_txn(&write_txn, name)?.is_none() {
             return Err(CatalogError::ViewNotFound(name.to_string()));
         }
-        let generation = current_generation_in(&*write_txn, name)?;
-        delete_all_meta_in_txn(&write_txn, name, generation)?;
-        delete_rows_table_in_txn(&write_txn, name, generation)?;
+        retire_generation_for_no_data_in_txn(&write_txn, name)?;
         store_populated_in_txn(&write_txn, name, false)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, name);
