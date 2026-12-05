@@ -8,7 +8,8 @@
 //! - 分割 commit の途中・保存の失敗・再起動をまたいでも収束し、途中でも外れた文脈は `55000`
 //! - 再開走査より先に動く（順序を入れ替えても外れた文脈へは書かない）。注入なし・空の注入・読み取りレプリカでは動かない
 //! - 定義にも要求にも属さない世代（定義なし・古い世代・定義なしの旧レイアウト）は掃除要求として登録され、掃除ジョブが消す
-//! - 他テナントの明示 Tx を `40001` にせず、ログは固定文言だけ
+//! - 他テナントの明示 Tx を `40001` にせず、キャッシュの世代（`cache_generation`）も進めず、ログは固定文言だけ
+//! - 孤児の登録は read txn で候補を選び、writer を握る間の物理表の一覧の走査回数が計画の件数に比例する範囲に収まる
 
 use super::matview_executor::{
     MaterializationCycle, MaterializationJobLimits, LOG_SWEEP_FAILED, LOG_SWEEP_GAVE_UP,
@@ -17,6 +18,8 @@ use super::matview_job_tests::{
     ctx, job, key, mark_exists, new_core_with, raw_state, run, run_ok, seed, seeded_storage,
     select, stamp, MV, TENANTS,
 };
+use super::matview_startup_sweep::SweepPhase;
+use super::matview_startup_sweep::SweepStep;
 use super::EngineCore;
 use crate::catalog::materialized::cleanup_requests::list_cleanup_requests_page_in;
 use crate::catalog::materialized::test_support::{
@@ -527,4 +530,95 @@ fn definitionless_legacy_layout_is_attributed_enrolled_and_reclaimed() {
     assert_eq!(findings(&core), (true, 0));
     let _ = key("bob");
     let _ = run;
+}
+
+/// 掃除の commit（外れた文脈の削除・孤児の要求の登録の両方）は、キャッシュの世代を進めない。進めると、無関係なテナントの
+/// prefilter 等のキャッシュまで無効になる（非観測の契約）。
+#[test]
+fn sweep_commits_do_not_advance_the_cache_generation() {
+    let path = unique_db_path("sweep-cache-gen");
+    let _g = CleanupGuard(path.clone());
+    let core = first_boot(&path, &TENANTS);
+    run_ok(
+        &core,
+        "alice",
+        "CREATE MATERIALIZED VIEW mv2 AS SELECT body FROM docs",
+    );
+    run_ok(&core, "alice", MV);
+    drain(&core);
+    let g2 = lineage_of(&core.storage, "mv2").generation;
+    // 外れる文脈（carol）の実体は mv に在る。古い世代の孤児は登録の対象。
+    put_entity_raw(&core.storage, "mv", g2, 1, &ctx("bob"), &[]);
+    drop(core);
+    let core = reopen(&path, &["alice", "bob"]);
+    let before = core.storage.cache_generation().expect("cache generation");
+    let storage_before = core.storage.current_generation().expect("generation");
+    let c = counts(&core, "carol");
+    assert!(c.0 > 0 && c.1 > 0, "{c:?}");
+    settle(&core);
+    assert_eq!(counts(&core, "carol"), (0, 0, 0, 0));
+    assert_eq!(request_count(&core), 1, "the orphan is enrolled");
+    assert_eq!(
+        core.storage.cache_generation().expect("cache generation"),
+        before
+    );
+    // 変更ログが無効ならストレージ世代も進めない（有効なら LSN 採番で進むが、キャッシュの世代には数えない）。
+    assert_eq!(
+        core.storage.current_generation().expect("generation"),
+        storage_before
+    );
+}
+
+/// 孤児の登録は 1 ページずつ進み、多数の行表があっても全部を 1 度ずつ登録する。writer を握る間の物理表の一覧の走査は
+/// 登録する件数に比例する範囲（1 件あたり定数回）で、登録が不要なページ（2 周目）では 0 回（writer すら取らない）。
+#[test]
+fn orphan_pages_progress_and_writer_listing_work_is_bounded_by_the_page() {
+    const N: u64 = 40;
+    const PAGE: usize = 7;
+    let path = unique_db_path("sweep-orphan-pages");
+    let _g = CleanupGuard(path.clone());
+    let core = first_boot(&path, &TENANTS);
+    run_ok(&core, "alice", MV);
+    drain(&core);
+    // 定義の無い名前の実体を N 件（名前ごとに 1 件の世代つき行表）。定義を作って実体を書いてから定義だけ消す。
+    for i in 0..N {
+        let name = format!("orph{i:03}");
+        run_ok(
+            &core,
+            "alice",
+            &format!("CREATE MATERIALIZED VIEW {name} AS SELECT body FROM docs"),
+        );
+        put_entity_raw(&core.storage, &name, 1000 + i, 1, &ctx("bob"), &[]);
+        remove_def_raw(&core, &name);
+    }
+    let run_pass = |core: &EngineCore| -> (usize, Vec<usize>) {
+        let mut phase = SweepPhase::Orphans(Default::default());
+        let mut steps = Vec::new();
+        loop {
+            let before = crate::storage::table_listing::write_txn_list_tables_count();
+            let step = core
+                .startup_sweep_step(&phase, 1024, PAGE)
+                .unwrap_or_else(|_| panic!("step failed"));
+            steps.push(crate::storage::table_listing::write_txn_list_tables_count() - before);
+            match step {
+                SweepStep::Next(next) => phase = next,
+                SweepStep::Done => break,
+            }
+        }
+        (request_count(core), steps)
+    };
+    let (enrolled, steps) = run_pass(&core);
+    // 名前ごとに 2 件（CREATE が作った世代の実体と、書き足した世代の実体）。
+    assert_eq!(enrolled as u64, 2 * N);
+    // 1 件あたりの write txn の物理表の一覧は定数回（4 回以下）で、ページの全件走査は足されない。1 ページの上限は PAGE 件。
+    assert!(steps.iter().all(|&n| n <= 4 * PAGE), "{steps:?}");
+    assert!(steps.len() as u64 >= 2 * N / PAGE as u64, "{steps:?}");
+    // 2 周目は登録するものが無く、writer を取らない（write txn の物理表の一覧は 0 回）。
+    let (again, steps) = run_pass(&core);
+    assert_eq!(again as u64, 2 * N, "idempotent");
+    assert!(steps.iter().all(|&n| n == 0), "{steps:?}");
+    // 現行の定義の実体は残り、孤児は掃除ジョブが全部消す。
+    cleanup_all(&core);
+    assert_eq!(request_count(&core), 0);
+    assert!(select(&core, "alice").contains("a1"));
 }

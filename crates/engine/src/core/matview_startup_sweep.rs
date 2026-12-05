@@ -12,7 +12,8 @@
 //! 呼び出し元は実行器だけ（失敗の扱い・バックオフ・上限・ログは実行器が担う）。書いたときだけ commit し、書かなければ破棄する。
 //! writer は譲る入口で取り、取れなければ `Busy`（失敗に数えない）。実行者のセッションの期限・取り消しは掛けない。
 //!
-//! 非観測（P0）: commit は表世代の bump も足跡も付けない。消す実体に到達できるのは注入集合に無い文脈だけで、その文脈の
+//! 非観測（P0）: commit は `commit_cleanup`（表世代の bump も足跡も付けず、キャッシュの世代も進めない）で行う。
+//! 消す実体に到達できるのは注入集合に無い文脈だけで、その文脈の
 //! セッションは張れない（注入集合は認証構成と一致する）ので、他テナントの `40001`・応答・所要時間に現れない。
 //! fail-closed: 注入集合が無い・空の構成では動かさない（空の集合を「全部外れた」と読んで全消去しない）。注入集合の件数が
 //! 上限を超える・SCHEMA の所有者を確定できない名前は消さない。ログは出さない（実行器が固定の文言で出す）。
@@ -21,10 +22,11 @@ use super::matview_job::{read_failure, JobFailure};
 use super::EngineCore;
 use crate::catalog::materialized::context_sweep::sweep_removed_contexts_in_txn;
 use crate::catalog::materialized::orphan_generations::{
-    enroll_orphan_generations_page_in_txn, OrphanCursor,
+    apply_orphan_plan_in_txn, plan_orphan_page, OrphanCursor,
 };
 use crate::catalog::materialized::{next_matview_name_after_in, ContextKey};
 use crate::storage::StorageError;
+use redb::ReadableDatabase as _;
 
 /// 1 txn の削除件数の既定の上限（掃除ジョブ #3949 と同じ）。
 pub(super) const DEFAULT_SWEEP_BUDGET: usize = 1024;
@@ -87,15 +89,14 @@ impl EngineCore {
         {
             return Ok(SweepStep::Done);
         }
-        let write_txn = match self.storage.begin_background_job_txn() {
-            Ok(Some(t)) => t,
-            Ok(None) | Err(StorageError::WriteTxnHeldByCurrentSession) => {
-                return Err(JobFailure::Busy)
-            }
-            Err(_) => return Err(JobFailure::Storage),
+        let begin_writer = || match self.storage.begin_background_job_txn() {
+            Ok(Some(t)) => Ok(t),
+            Ok(None) | Err(StorageError::WriteTxnHeldByCurrentSession) => Err(JobFailure::Busy),
+            Err(_) => Err(JobFailure::Storage),
         };
         match phase {
             SweepPhase::Contexts { done, current } => {
+                let write_txn = begin_writer()?;
                 let name = match current {
                     Some(n) => n.clone(),
                     None => match next_matview_name_after_in(&*write_txn, done.as_deref())
@@ -144,8 +145,7 @@ impl EngineCore {
                         skip(name)
                     }
                     Ok(_) => {
-                        crate::recovery::commit_boundary::commit(write_txn)
-                            .map_err(|_| JobFailure::Storage)?;
+                        self.commit_sweep(write_txn)?;
                         Ok(SweepStep::Next(SweepPhase::Contexts {
                             done: done.clone(),
                             current: Some(name),
@@ -159,19 +159,39 @@ impl EngineCore {
                 }
             }
             SweepPhase::Orphans(cursor) => {
-                let result = enroll_orphan_generations_page_in_txn(&write_txn, cursor, page)
-                    .map_err(|e| read_failure(&e))?;
-                if result.written > 0 {
-                    crate::recovery::commit_boundary::commit(write_txn)
+                // 候補の選別（物理表の一覧・メタの走査・定義と要求の読み取り）は read txn で済ませ、writer は登録が要る
+                // ときだけ、計画の件数ぶんの作業のために取る（writer を握る間に全件走査をしない）。
+                let plan = {
+                    let read = self
+                        .storage
+                        .db()
+                        .begin_read()
                         .map_err(|_| JobFailure::Storage)?;
-                } else {
-                    drop(write_txn);
+                    plan_orphan_page(&read, cursor, page).map_err(|e| read_failure(&e))?
+                };
+                if !plan.is_empty() {
+                    let write_txn = begin_writer()?;
+                    let written = apply_orphan_plan_in_txn(&write_txn, &plan)
+                        .map_err(|e| read_failure(&e))?;
+                    if written > 0 {
+                        self.commit_sweep(write_txn)?;
+                    } else {
+                        drop(write_txn);
+                    }
                 }
-                Ok(match result.next {
+                Ok(match plan.next {
                     Some(next) => SweepStep::Next(SweepPhase::Orphans(next)),
                     None => SweepStep::Done,
                 })
             }
         }
+    }
+
+    /// 掃除の commit。表世代の bump も足跡も付けず、変更ログ無効時はストレージ世代も進めない。変更ログ有効時は LSN 採番で
+    /// 世代が進むが、キャッシュの世代（`cache_generation`）には数えない（掃除ジョブ #3949 と同じ
+    /// `commit_cleanup`。通常の commit は全テナントの prefilter 等のキャッシュを無効にしてしまう）。
+    fn commit_sweep(&self, write_txn: impl crate::storage::CommitTxn) -> Result<(), JobFailure> {
+        crate::recovery::commit_boundary::commit_cleanup(&self.storage, write_txn)
+            .map_err(|_| JobFailure::Storage)
     }
 }
