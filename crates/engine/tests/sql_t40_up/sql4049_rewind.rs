@@ -119,12 +119,14 @@ fn rolled_back_ddl_is_not_resurrected_by_prepared_statements_or_portals() {
         let st = stages(&w, "alice", &mut s, &mut t2, &p, &[]);
         assert!(hides_extra(name, &st), "{name}: {st:?}");
         let _ = run(&w.core, "alice", &mut s, &mut t2, "ROLLBACK");
-        // 古い portal: 行は変わらず、`extra` の列は無い。
+        // 古い portal: 版ゲートの固定文言で拒否され（全形で同じ。delete-using も例外にしない）、実行されない。
+        // 無関係なエラーや成功を許容しない。
         let mut t3 = begin_with_ddl(&w, &mut s, false);
         let out = exec_portal(&w, &mut s, &mut t3, &portal);
-        assert!(
-            !out.starts_with("EXPLAIN") || !out.contains("extra"),
-            "{name}: stale portal must not see the rolled-back column: {out}"
+        assert_eq!(
+            out,
+            format!("{FIXED_PORTAL} [Failed]"),
+            "{name}: stale portal must be refused by the version gate"
         );
         let _ = run(&w.core, "alice", &mut s, &mut t3, "ROLLBACK");
         let mut other = operator("alice");
