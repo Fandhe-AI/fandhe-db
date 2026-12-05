@@ -116,6 +116,7 @@ mod sql4022_schema_alter_sequence;
 mod sql4023_schema_drop_type;
 mod sql4024_schema_column_alter;
 mod sql4025_schema_rename_drop_constraint;
+mod sql4027_schema_add_column_serial;
 
 mod sql3748_boundaries;
 mod sql3748_common;

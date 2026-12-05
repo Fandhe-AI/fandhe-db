@@ -2039,7 +2039,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **既知の差・対象外**: 表の所有者の既定 ACL（`ALTER DEFAULT PRIVILEGES`）は暗黙 SEQUENCE へ適用しない（暗黙の採番は表の INSERT 権限だけで通り、
   ACL が効くのは明示の `nextval('<名前>')` だけ。付けない側は fail-closed）。上限到達の `2200H` の成否は他テナントの行数に依存する
   （利用者が `MAXVALUE`・SMALLSERIAL を選んだ場合に限り、DDL 権限を持つ運用者にだけ観測できる。生成列の評価エラーと同じ、共有資源の DDL の既知の性質）。
-  SCHEMA 配下の表の Tx 内 `ALTER` は従来どおり `0A000`（受け皿 #3606）。一時表の SERIAL・IDENTITY は #3604。
+  SCHEMA 配下の表の Tx 内 `ALTER` の SERIAL・IDENTITY は #4027 で受理。一時表の SERIAL・IDENTITY は #3604。
 - **テスト**: `sql80_txn_add_column_serial.rs`（列の種類、テナントごとの埋め戻しと続きの採番、同じ Tx での INSERT、ROLLBACK・
   `ROLLBACK TO`〔ADD の前後〕、`IF NOT EXISTS`、複数アクション、3 テナント、再オープン、autocommit、SCHEMA 配下の表の autocommit、
   従来方式の表の拒否、失敗の種類 × savepoint の位置 × 終わり方の matrix）と wire（`sql3610_txn_serial_identity.rs`）。
@@ -4400,6 +4400,16 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テスト**: `tests/sql_t40_up/sql4025_schema_rename_drop_constraint.rs`、`sql3747_matrix.rs`（拒否リストから外した 2 形）、`catalog/rename_interrupt_tests.rs`。
 - **対象外**: `SET SCHEMA` は #4026、SERIAL/IDENTITY 列の追加は #4027、ENUM 型の列は #3714、改名後の参照は #3782・#3693。wire の結合テストと許可リスト真偽表の単体テストは未追加。
 
+## #4027 の実装記録（SCHEMA 配下の表への `ADD COLUMN` の SERIAL・IDENTITY。SQL-80・TABLE-27・TABLE-24 のポインタ。親 #3699）
+
+- **受理した形**: `schema_alter_shape_allowed` から SERIAL・IDENTITY の除外を外し、範囲を public の Tx 内（#3605）と同じにした（単独・複数アクション。ENUM 型の列は #3714 のまま `0A000`）。実行本体（`add_implicit_sequence_column_in_txn`）は autocommit と共有し、第 2 の実行器は作らない。暗黙 SEQUENCE は表と同じ SCHEMA に作られる。
+- **読み取り元**: 表の SCHEMA の生存・USAGE・CREATE を writer 取得後に write txn 上で判定し直す（`recheck_alter_table_schemas_in_write_txn`。採番列を足す文だけ表自身の SCHEMA に CREATE を要求し、依存先は USAGE のみ）。不在は権限判定より前に写し、autocommit と同じ SQLSTATE を本体が返す。`IF NOT EXISTS` で skip する形も CREATE を要求する（fail-closed）。
+- **既知の差**: CREATE の要求は Tx 側だけ（autocommit の `AlterTable` は `SET SCHEMA` 以外で要求しない）。DDL 権限の主体は所有者相当で ACL を引かないため観測差は無い。単体の固定は `schema_recheck_tests.rs`。
+- **印と後続文**: 暗黙 SEQUENCE を実際に作ったとき（skip は除く）`schema_relations_created` を立てる。作成後の拡張 Execute は `0A000`（未修飾 `nextval` が確定済みカタログで `public` の同名へ解決され、非トランザクションの採番を進めるのを防ぐ。受け皿 #3700）。この Tx で作った SCHEMA の表の場合は `schema_added_then_populated` も立てる。自動名の取り直しは `auto_names_reuse_dropped` が厳格側へ倒す（受け皿 #3785）。
+- **採番状態・中断**: 巻き戻し・確認点は #3605 の仕組みを流用する。ROLLBACK・`ROLLBACK TO`・中断（`57014`）の後に列・SEQUENCE・採番状態は残らない。
+- **テスト**: `tests/sql_t40_up/sql4027_schema_add_column_serial.rs`、`sql3747_matrix.rs`・`sql80_txn_add_column_serial.rs`（拒否から受理へ更新）、`core/txn_ddl/schema_recheck_tests.rs`。
+- **対象外**: 既定 ACL の暗黙 SEQUENCE への効きは #3711、既存行のある表への SERIAL 追加の差は #3800、既存列の IDENTITY 変更と採番方式以外の表への追加は #3712（`0A000` を維持）、自動名を取り直した後の参照は #3785、作成後の拡張 Execute は #3700。
+
 ## #4024 の実装記録（SCHEMA 配下の表の `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
 - **受理した形**: SCHEMA 配下の表への単独の `RENAME COLUMN` と、非 ENUM の `ALTER COLUMN TYPE`。`schema_alter_shape_allowed` に 2 腕を足しただけで、実行本体・SCHEMA の再判定（#3747）・印の判定は public の Tx 内と共通。複数アクションの中へは広げない。ENUM 型（配列を含む）への変更は固定文言の `0A000`（#3714）。
@@ -4414,7 +4424,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **トリガのガード**: `UPDATE OF` や `WHEN` の `NEW`／`OLD` が列を参照するトリガがあれば autocommit と同じ `0A000`。走査（`triggers_referencing_column_in_txn`）は全テナントの行を読むが、比べるのは表のキーが一致する行だけで、他テナントの定義は判定にも文言にも現れない。
 - **確認点**: 2 形は `trigger_sweep_5` を通る。`catalog/rename_interrupt_tests.rs` が SQL 層（Tx 内の `ALTER`）から固定する。中断は `57014` で、列定義・トリガの部分適用は残らない。
 - **テスト**: `tests/sql_t40_up/sql4024_schema_column_alter.rs`、`sql3747_matrix.rs`（受理へ移した 2 形）、`catalog/rename_interrupt_tests.rs`。
-- **対象外**: `RENAME TO`・`DROP CONSTRAINT` は #4025、`SET SCHEMA` は #4026、SERIAL/IDENTITY 列の追加は #4027、ENUM 型の列は #3714、改名後の参照は #3783。
+- **対象外**: `RENAME TO`・`DROP CONSTRAINT` は #4025、`SET SCHEMA` は #4026、SERIAL/IDENTITY 列の追加は #4027 で受理、ENUM 型の列は #3714、改名後の参照は #3783。
 
 ## #4022 の実装記録（SCHEMA 配下の `ALTER SEQUENCE`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
