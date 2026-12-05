@@ -123,7 +123,12 @@ impl EngineCore {
                 let set_columns: Vec<&str> =
                     stmt.assignments().iter().map(|(n, _)| n.as_str()).collect();
                 let _sparsevec_limits_scope = self.sparsevec_limits_scope();
-                let _defer = self.defer_not_null_scope_for_update(ctx, &schema.name, &set_columns);
+                let _defer = self.defer_not_null_scope_for_update(
+                    ctx,
+                    super::not_null_deferral::DeferTriggerSource::from_schema_txn(schema_txn),
+                    &schema.name,
+                    &set_columns,
+                );
                 let (bound, _hash, _legacy) =
                     Self::prepare_predicate_update(stmt, stmt, &schema, udfs)?;
                 ExplainDmlShape {

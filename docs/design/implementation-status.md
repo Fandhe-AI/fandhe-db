@@ -3016,3 +3016,9 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 既存の固定テストの更新: Tx の期限・切断の確認は実行者の文脈の評価だけに掛かる形へ（1 行あたりの確認数は 5 から 4。`CHECKS_PER_ROW`・`total > 4 * 1100`）。COMMIT 直後の Public のみの文脈は `55000`（`intentional:` 注記）、ジョブを流しきった後は従来の内容へ。`sql80_txn_matview_dml_midstate` の COMMIT のテストは、他文脈がジョブ時点（COMMIT 後）の基底表の内容を持つ期待値へ更新した（設計記録 3.2 の帰結。spec 側の実体化の時点の項の改訂の要否は設計記録 9 節の既存項目）。
 - 新設テスト: `core/txn_matview_create_boundary_tests.rs`、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナント・包含構成・確認点の比較の 3 件、wire-server `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx の 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
 - 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は #3632、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。
+
+**Issue #4019（refactor(engine): UPDATE の NOT NULL 検査の延期判定の読み取り元を書き込み先にそろえる。親 #3699。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4019 の実装記録」）**
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。`defer_not_null_scope_for_update` が読み取り元を引数で受け、明示 Tx（`InTxn`）は write txn、autocommit は確定済み、トリガ本体は窓口経由の外側の write txn を読む。読み取り失敗は延期しない側（確定済みへ落とさない）。autocommit と DDL なしの Tx の結果・SQLSTATE は不変。
+- 新設テスト: `core/not_null_deferral_source_tests.rs`、`sql_t40_up/sql4019_txn_not_null_deferral_source.rs`（オラクル一致・絶対値・3 テナント）。
+- 対象外: Tx 内のトリガ DDL の後の UPDATE の受理は #3713、SCHEMA 配下の改名・`SET SCHEMA` の受理は #3699 の別の子。

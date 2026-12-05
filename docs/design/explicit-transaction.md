@@ -2202,7 +2202,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `42702` 検査（`CorePlHost::check_conflicts`）・`%TYPE`・`%ROWTYPE`（`typed_relation_schema`） | 確定済みカタログ | 変更。共通の読み口 `CorePlHost::relation_schema` を新設し、トリガ発火文脈（`HostTxn::Trigger`）は `TriggerWriteHandle::relation_schema`（外側の write txn。読み取り専用）、`DO`・ルーチン（`HostTxn::Session`）は従来どおり確定済みを読む |
 | 本体の SQL の解析（`parse_tokens_gated` の表の解決） | 重ね見があれば write txn 相当、無ければ確定済み | 簡易クエリ・拡張 Execute は区間全体に張り済み。`COPY FROM` の確定（`commit_copy_in_txn_unscrubbed`）は張っていなかったため、`TxnCatalogOverlayScope::enter_for_copy_commit` で書き込み区間に張る（本体が同じ Tx の表へ書く COPY が `42P01` になる再現あり） |
 | `table_schema`・`function_def`・`with_read_source`・`run_write`・`run_delete` | write txn | 変更なし |
-| 定義時の `WHEN`・`defer_not_null_scope_for_update`・USAGE・権限ゲート・ACL | 確定済み | 変更なし。定義・ACL の変更後は guarded（#3713）、SCHEMA の DDL 後は #3700 が閉じている |
+| 定義時の `WHEN`・USAGE・権限ゲート・ACL | 確定済み | 変更なし。定義・ACL の変更後は guarded（#3713）、SCHEMA の DDL 後は #3700 が閉じている |
 | `invoke_trigger_function_in_txn`（Session 版。本番未使用） | 確定済み | 変更なし |
 
 ### 方式と不変条件
@@ -2333,7 +2333,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | 対象表のスキーマ（`dml_table_schema`・`TriggerWriteHandle::table_schema`・`relation_schema`・`function_def`） | write txn | 変更なし |
 | 参照アクション（`constraint/referential_triggers.rs`） | write txn | 変更なし |
 | トリガ本体の型解決・`42702`・本体 SQL の解析 | write txn（#3719） | 変更なし。UPDATE・DELETE 起点でも同じ読み口 |
-| `defer_not_null_scope_for_update`（NOT NULL 検査の延期） | 確定済みのトリガ定義 | 変更なし。同じ Tx で DDL を積んだ後も、トリガ定義の変更は guarded（#3713）・SCHEMA 配下の表の変更は Tx 内 `0A000` で閉じており、確定済みと食い違う状態に到達しない。`sql3737` の `not_null_deferral_follows_before_row_triggers_after_ddl` が両世界の一致で固定する |
+| `defer_not_null_scope_for_update`（NOT NULL 検査の延期） | 書き込み先に合わせる（`InTxn` は write txn、autocommit は確定済み。トリガ本体は外側の write txn を窓口経由） | 呼び出し元が束縛と同じ読み取り元を引数で渡す（#4019）。write txn の読み取りに失敗したら延期しない（確定済みへ落とさない）。世代キャッシュは経ない（V4）。単体は `core/not_null_deferral_source_tests.rs`、SQL 入口は `sql4019` の両世界の一致で固定する |
 | `dropped` の Tx（表・索引・ビューを DROP 済み）の UPDATE・DELETE | write txn | 本体が消えた表を読む形は、DROP を確定させた世界と同じ `42P01`（古い定義で通さない）。`sql3720`・`sql3737` が固定する |
 | オブジェクト権限（ACL）の判定（`parse_tokens_gated` → `privilege_gate::write::require_write_privileges`。拡張クエリは `require_write_privileges_resolved`） | 確定済み（`BEGIN` 時点のスナップショット。`acl_snapshot_for`） | 変更なし。判定は構文解析の直後・書き込みの前で、`Principal::needs_acl_lookup`（束縛済みかつ所有者相当でない主体）のときだけ ACL を引く。未束縛・運用者権限・初期ロールの全権限（所有者相当）は引かない。ACL の対象は、運用者権限を要る種別の DDL の段で `42501` となり DDL 済みの Tx に到達しない（所有者なら通る種別・束縛ロールで通る権限の変更は到達する。その後の拡張クエリは意図的な拒否。「#3818 の実装記録」）ため、DDL 後の Tx の ACL 判定は DDL なしの Tx と同じ入口・同じ読み取り元を通る（確認: 下の実測表）。権限の変更（GRANT・REVOKE）の後は guarded（#3713）で閉じている |
 | トリガ本体の SQL の権限判定（`plpgsql_trigger_host` の本体解析 → `parse_tokens_gated`） | 確定済み（`BEGIN` 時点のスナップショットを持たないため最新の確定済みの ACL。名前解決だけ write txn の重ね見） | 変更なし。主体は発火元セッションの写し（`trigger::subject::current`）から作る派生セッションで、束縛ロールなら本体の INSERT などにも権限が要る（`42501`）。所有者相当は引かない。権限の変更は guarded で閉じているので、同じ Tx の中で確定済みと食い違う ACL を読む形に到達しない。`sql3737_sessions_and_roles.rs` の `trigger_body_privilege_check_matches_a_tx_without_ddl` が、DDL を積んだ Tx と DDL を確定させた世界の Tx の一致、付与・取り消しで結果が変わることを固定する |
@@ -4371,3 +4371,13 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テナント境界**: alice・bob・carol で、中断・巻き戻し・世代の再利用の後の応答・probe に他テナントの値が現れず、終端後の bob・carol の行・件数が確定済みの値のままであることを固定した。
 - **新設テスト**: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。
 - **対象外**: 拡張クエリ・束縛ロールは #4049、トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx は #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533・#3698。
+
+## #4019 の実装記録（UPDATE の NOT NULL 検査の延期判定の読み取り元。SQL-80 のポインタ。親 #3699・関連 #3713）
+
+- **方式**: `defer_not_null_scope_for_update` を `core/not_null_deferral.rs` へ移し、トリガ定義の読み取り元を引数（`DeferTriggerSource`: 確定済み・共有 write txn・トリガ本体の窓口）で受ける。判定は純関数 `update_triggers_defer_not_null` に分け、規則は変えない。
+- **呼び出し元**: NoSQL 表層の単一行・述語形の UPDATE（束縛が確定済みを読む）と分割実行は確定済み。SQL 表層の 3 形（単一行・述語形・分割前の束縛）は `WriteTarget` から導く（`InTxn` は write txn、autocommit は確定済み）。`EXPLAIN UPDATE` は `schema_txn` に合わせる。トリガ本体の UPDATE は窓口経由で外側の write txn を読む。
+- **対象外の形**: `UPDATE ... FROM`・`ON CONFLICT DO UPDATE`・`MERGE` は本関数を呼ばない。延期は実行時に write txn から引く発火計画に従っており、確定済みを読む第 2 の判定は無い。
+- **不変の根拠**: autocommit と DDL を積んでいない Tx では single-writer の write txn のトリガ集合が確定済みと等しい。トリガ本体は外側の文が writer を保持しており、同じ文がトリガ DDL を含まないので変わらない。
+- **fail-closed と V4**: 読み取りの失敗は延期しない側。別の読み取り元へのフォールバックは無い。どの読み口も世代キャッシュを経ない。
+- **テスト**: `core/not_null_deferral_source_tests.rs`（追加・削除・キーの付け替え・他テナント・読み取り失敗・窓口・中断後）、`sql_t40_up/sql4019_txn_not_null_deferral_source.rs`（SCHEMA 配下の表への Tx 内 DDL の後の UPDATE を確定済みの世界と比較。トリガ 6 形 × 文 8 形 × 簡易・拡張、3 テナント）。
+- **対象外**: Tx 内のトリガ DDL の後の UPDATE の受理は #3713、SCHEMA 配下の改名・`SET SCHEMA` の Tx 内の受理は #3699 の別の子。

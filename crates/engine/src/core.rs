@@ -100,6 +100,10 @@ mod merge_exec;
 
 // 述語形 UPDATE／DELETE の WHERE 内サブクエリの実行（SQL-53・Issue #1751）。
 mod dml_subquery_exec;
+// UPDATE の NOT NULL 検査の延期判定（Issue #4019・SQL-80）。
+mod not_null_deferral;
+#[cfg(test)]
+mod not_null_deferral_source_tests;
 // 述語形 UPDATE／DELETE の EXPLAIN（Issue #2050・SQL-75）。
 mod explain_dml;
 // SELECT の EXPLAIN ANALYZE の実行（Issue #2054・SQL-76 (2)(3)）。
@@ -21164,7 +21168,12 @@ impl EngineCore {
         let bound = {
             // BEFORE UPDATE 行トリガのある表だけ、束縛時の NOT NULL 検査を最終 NEW まで後回しにする
             // （SQL 表層の単一行 UPDATE と同じ。トリガ無し・AFTER のみは従来どおり束縛時に `23502`）。
-            let _defer = self.defer_not_null_scope_for_update(ctx, &schema.name, set_columns);
+            let _defer = self.defer_not_null_scope_for_update(
+                ctx,
+                not_null_deferral::DeferTriggerSource::Committed,
+                &schema.name,
+                set_columns,
+            );
             bind(&schema)?
         };
         if bound.table != table || bound.operation_id.as_ref() != operation_id {
@@ -23630,7 +23639,12 @@ impl EngineCore {
                 // 発火後へ延期する（束縛時の 23502 を先に返さない。Issue #3283）。
                 let set_columns: Vec<&str> =
                     stmt.assignments().iter().map(|(n, _)| n.as_str()).collect();
-                let _defer = self.defer_not_null_scope_for_update(ctx, &schema.name, &set_columns);
+                let _defer = self.defer_not_null_scope_for_update(
+                    ctx,
+                    not_null_deferral::DeferTriggerSource::Committed,
+                    &schema.name,
+                    &set_columns,
+                );
                 crate::sql::parser::bind_predicate_update(stmt, schema, udfs)
             },
             || {
@@ -23867,39 +23881,6 @@ impl EngineCore {
         Ok((bound, content_hash_value))
     }
 
-    /// UPDATE の束縛区間（`bind_*` 呼び出しの範囲だけ）で NOT NULL 検査を後回しにするガードを返す。
-    /// 対象表に BEFORE の UPDATE 行トリガ（NEW を書き換え得る）があるときだけで、AFTER のみ・文のみのトリガ・
-    /// トリガ無しは従来どおり束縛時に `23502` を返す（`23502` と `UPDATE 0` の差で行の存在・可視性を
-    /// 漏らさない。Issue #1725）。`table` は束縛に渡すスキーマの表名（表ごとに限定するため）。
-    /// `UPDATE OF` 付きトリガは SET 列（`DEFAULT` 指定列を含む）と交差するときだけ「発火する」と数える
-    /// （発火しない文で延期すると、行の有無で `UPDATE 0` と `23502` が分かれる。`trigger::plan` の
-    /// `filter_update_of` と同じ規則）。
-    fn defer_not_null_scope_for_update(
-        &self,
-        ctx: &PolicyContext,
-        table: &str,
-        set_columns: &[&str],
-    ) -> Option<crate::sql::set_expr::DeferNotNullBindScope> {
-        // 読み取りの失敗・トリガ無しは従来どおり束縛時に検査する（fail-closed。トリガ有無の誤判定でも
-        // 最終検査が `validate_set_assignments` に残る）。
-        let triggers = self.storage.list_triggers(ctx.tenant_id(), table).ok()?;
-        triggers
-            .iter()
-            .any(|t| {
-                t.timing == crate::catalog::trigger::TriggerTiming::Before
-                    // 文トリガは NEW を書き換えられないので延期しない（延期すると `23502` と `UPDATE 0` の
-                    // 差で行の存在を漏らす。Issue #1726）。
-                    && t.level == crate::catalog::trigger::TriggerLevel::Row
-                    && t.events
-                        .contains(crate::catalog::trigger::TriggerEvents::UPDATE)
-                    && (t.update_of.is_empty()
-                        || t.update_of
-                            .iter()
-                            .any(|c| set_columns.contains(&c.as_str())))
-            })
-            .then(|| crate::sql::set_expr::DeferNotNullBindScope::enter(table))
-    }
-
     /// DML の実行本体が表スキーマを読む入口（Issue #3546・SQL-80）。書き込み先に合わせて読み取り源を選ぶ:
     /// `InTxn` は共有 write txn（同じ Tx の `CREATE TABLE`・`ALTER TABLE`・`CREATE INDEX` の結果を含む）、
     /// `Autocommit` は従来どおり確定済みカタログ。確定済みを読むと tenant 層の `expected_schema` 照合が
@@ -24131,7 +24112,12 @@ impl EngineCore {
         let bound = {
             let set_columns: Vec<&str> = stmt.assignments.iter().map(|(n, _)| n.as_str()).collect();
             let _sparsevec_limits_scope = self.sparsevec_limits_scope();
-            let _defer = self.defer_not_null_scope_for_update(ctx, &schema.name, &set_columns);
+            let _defer = self.defer_not_null_scope_for_update(
+                ctx,
+                not_null_deferral::DeferTriggerSource::from_target(&target),
+                &schema.name,
+                &set_columns,
+            );
             crate::sql::parser::bind_update(stmt, &schema)?
         };
         crate::sql::exec::execute_update_with_schema_in(
@@ -24203,7 +24189,12 @@ impl EngineCore {
                     }
                 };
                 let _sparsevec_limits_scope = self.sparsevec_limits_scope();
-                let _defer = self.defer_not_null_scope_for_update(ctx, &schema.name, &set_columns);
+                let _defer = self.defer_not_null_scope_for_update(
+                    ctx,
+                    not_null_deferral::DeferTriggerSource::from_target(&target),
+                    &schema.name,
+                    &set_columns,
+                );
                 crate::sql::parser::bind_update_form(stmt, &schema, session.udfs())?
             };
             let crate::sql::parser::BoundUpdateForm::Single(bound) = bound else {
@@ -24495,7 +24486,12 @@ impl EngineCore {
                 .collect();
             let _sparsevec_limits_scope = self.sparsevec_limits_scope();
             let _defer = triggers.and_then(|_| {
-                self.defer_not_null_scope_for_update(ctx, &schema.name, &set_columns)
+                self.defer_not_null_scope_for_update(
+                    ctx,
+                    not_null_deferral::DeferTriggerSource::from_target(&target),
+                    &schema.name,
+                    &set_columns,
+                )
             });
             Self::prepare_predicate_update(bind_stmt, hash_stmt, schema, udfs)?
         };
