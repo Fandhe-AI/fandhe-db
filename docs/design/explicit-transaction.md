@@ -3909,9 +3909,9 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **判定順**: `require_ddl` → `check_alter_table`（同じ所属の検査）→ 行セキュリティの分岐 → 許可リスト（writer 取得前。固定文言の `0A000`。対象の有無で応答を変えない）→ `ensure_writer` → 対象表と依存先（外部キーの参照先・`nextval` の SEQUENCE）の SCHEMA の生存・USAGE の再判定（`recheck_schema_target_in_write_txn`。write txn 上）→ `mark_ddl_started` → 本体 → 印。
 - **所有者ゲート**: autocommit の `AlterTable` の腕と同じく持たない（DDL 権限だけを要求）。同じ Tx の `REVOKE` の後の `42501` は `schema_recheck_tests.rs` の単体テストが固定する。
 - **SCHEMA の不在**: 番兵 `UndefinedObject` を本体へ渡し、本体の `42P01` 等に任せる。不在の SCHEMA に属する関係が write txn に残っていれば内部エラー（fail-closed）。
-- **印**: 新しい印は無い。`schema_relations_created`（#3607）・`schema_relations_dropped`（#3746）は立てない。`IF [NOT] EXISTS` の no-op は印を戻す。許可リストが改名と採番列を除くため、`removes_name`・`auto_reused` は偽になる。
+- **印**: 新しい印は無い。`schema_relations_created`（#3607）・`schema_relations_dropped`（#3746）は立てない。`IF [NOT] EXISTS` の no-op は印を戻す。`RENAME COLUMN` は `removes_name`（`removed`）を立てる（#4024）。
 - **カタログの読み取り箇所**: 対象表のスキーマは `get_table_schema_in_txn_impl`（write txn）、SCHEMA の生存は `ensure_key_schema_alive_in_txn`、USAGE は `schema_privileges_in_txn`（自テナントの行のみ）、本体は `Storage::alter_table_in_shared_txn` と各 `*_in_txn`、関係名の存在は `relation_name_exists_in_txn`。
-- **残る拒否と受け皿**: 改名・型変更・`DROP CONSTRAINT`・`SET SCHEMA`・`DROP EXPRESSION`・SERIAL/IDENTITY 列の追加は固定文言の `0A000`（#3699）。ENUM 型の列の追加は #3714。ALTER の直後の `CREATE TRIGGER` 等は従来の `0A000`（#3699）。改名後の参照は #3693、GRANT 直後の解決は #3700。
+- **残る拒否と受け皿**: `RENAME TO`・`DROP CONSTRAINT`・`SET SCHEMA`・`DROP EXPRESSION`・SERIAL/IDENTITY 列の追加は固定文言の `0A000`（#3699）。ENUM 型の列の追加は #3714。ALTER の直後の `CREATE TRIGGER` 等は従来の `0A000`（#3699）。改名後の参照は #3693、GRANT 直後の解決は #3700。
 - **テスト**: `sql_t40_up/sql3747_matrix.rs`（基準の autocommit との一致、巻き戻し、別セッションの `DROP SCHEMA`、3 テナント、`search_path`、残る拒否）。既存の固定は `sql80_txn_schema_table.rs`・`sql3737_fk_ddl_misc.rs`・`sql80_txn_add_column_serial.rs`・`sql80_txn_schema_enum.rs` を更新した。
 - **変異確認**: 再判定の呼び出しを外すと別セッションの `DROP SCHEMA` の試験が、許可リストを緩めると残る拒否の試験が落ちる設計（本実装では未実施）。
 
@@ -4371,6 +4371,22 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テナント境界**: alice・bob・carol で、中断・巻き戻し・世代の再利用の後の応答・probe に他テナントの値が現れず、終端後の bob・carol の行・件数が確定済みの値のままであることを固定した。
 - **新設テスト**: `sql_t40_up/sql4048_{common,cancel,cache_reuse}.rs`。
 - **対象外**: 拡張クエリ・束縛ロールは #4049、トリガ発火の一致・越境の全面行列・残る拒否の個別固定は #4050、wire の psql 形・暗黙 Tx は #4051、残る拒否の記録は #4052、PG17 の実機照合は #3533・#3698。
+
+## #4024 の実装記録（SCHEMA 配下の表の `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- **受理した形**: SCHEMA 配下の表への単独の `RENAME COLUMN` と、非 ENUM の `ALTER COLUMN TYPE`。`schema_alter_shape_allowed` に 2 腕を足しただけで、実行本体・SCHEMA の再判定（#3747）・印の判定は public の Tx 内と共通。複数アクションの中へは広げない。ENUM 型（配列を含む）への変更は固定文言の `0A000`（#3714）。
+- **所有者ゲート**: autocommit の `AlterTable` の腕と同じく持たない（DDL 権限だけ）。SCHEMA の生存・USAGE は write txn 上で判定し直す（共通関数の `REVOKE` 後 `42501` は #3725 の `schema_recheck_tests.rs` が固定。2 形専用のテストは無い）。
+- **印と後続文**:
+
+| 操作 | 印 | 後続文 |
+| ---- | -- | ------ |
+| `RENAME COLUMN` | `removed`（`schema_relations_dropped` は立てない。表の名前は消えない） | Tx 制御と `SET`/`SHOW`・DDL 以外は `0A000`（`ROLLBACK TO` で戻る。受け皿 #3783） |
+| `ALTER COLUMN TYPE` | なし | 開いたまま。後続文は新しい型を見る（#3740 と同じ） |
+
+- **トリガのガード**: `UPDATE OF` や `WHEN` の `NEW`／`OLD` が列を参照するトリガがあれば autocommit と同じ `0A000`。走査（`triggers_referencing_column_in_txn`）は全テナントの行を読むが、比べるのは表のキーが一致する行だけで、他テナントの定義は判定にも文言にも現れない。
+- **確認点**: 2 形は `trigger_sweep_5` を通る。`catalog/rename_interrupt_tests.rs` が SQL 層（Tx 内の `ALTER`）から固定する。中断は `57014` で、列定義・トリガの部分適用は残らない。
+- **テスト**: `tests/sql_t40_up/sql4024_schema_column_alter.rs`、`sql3747_matrix.rs`（受理へ移した 2 形）、`catalog/rename_interrupt_tests.rs`。
+- **対象外**: `RENAME TO`・`DROP CONSTRAINT` は #4025、`SET SCHEMA` は #4026、SERIAL/IDENTITY 列の追加は #4027、ENUM 型の列は #3714、改名後の参照は #3783。
 
 ## #4022 の実装記録（SCHEMA 配下の `ALTER SEQUENCE`。SQL-80・TABLE-27 のポインタ。親 #3699）
 

@@ -1576,12 +1576,10 @@ mod orphan_sites {
         assert!(orphan_acl > 0, "the planted orphan ACL rows must survive");
     }
 
-    /// SCHEMA 配下の表（キー `#<id>.tt`）にトリガがあると、列改名・型変更のガード（`triggers_referencing_column_in_txn`
-    /// を `interruptible=true` で呼ぶ）は `trigger_sweep_5` を通る。SQL の `CREATE TRIGGER` は共有 public 表を拒否し、
-    /// Tx 内の SCHEMA 配下の表の `ALTER` は未対応（Issue #3533）なので、表とトリガは autocommit のストレージ層で
-    /// 作り、`ALTER` 本体もストレージ層から合流点を通して呼ぶ。トリガが `UPDATE OF`・`WHEN` を持たないので
-    /// ガードは拒否せず、中断だけが起きる（毎回、列定義は元のまま）。対照: トリガの無い表では通らない（走査は `table_key` 以上のキーを読み進めて確認するため、対照の表は
-    /// トリガのある表より辞書順で後ろに置き、読み進める行が無いようにする）。
+    /// SCHEMA 配下の表（キー `#<id>.tt`）のトリガがあると、列改名・型変更のガードは `trigger_sweep_5` を通る。
+    /// - 構成: 表とトリガは autocommit のストレージ層で作り、`ALTER` 本体もストレージ層から合流点を通して呼ぶ。
+    /// - 結果: トリガが `UPDATE OF`・`WHEN` を持たないのでガードは拒否せず、中断だけが起きる（列定義は元のまま）。
+    /// - 対照: トリガの無い表は通らない。走査は `table_key` 以上を読み進めるため、対照の表は辞書順で後ろに置く。
     #[test]
     fn column_guards_fire_trigger_scan_site_for_schema_table() {
         use crate::interrupt::take_site_log;
@@ -1659,6 +1657,43 @@ mod orphan_sites {
             let without = fired(&key_without, run);
             assert!(!without.contains("trigger_sweep_5"), "{label}: {without:?}");
         }
+    }
+
+    /// Tx 内の SQL の `ALTER`（SCHEMA 配下の表への `RENAME COLUMN`・`ALTER COLUMN TYPE`。Issue #4024）も
+    /// `trigger_sweep_5` を通る。対照のトリガの無い表（辞書順で最後）では通らない。
+    #[test]
+    fn sql_layer_schema_column_alter_fires_trigger_scan_site() {
+        let (core, _g) = setup("orphan-trigger-scan-sql");
+        let run = |sql: &str| {
+            core.execute_sql_in_session(&ctx(), &mut operator(), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        };
+        run("CREATE SCHEMA s");
+        run("CREATE TABLE s.tt (n INTEGER, m INTEGER)");
+        run("CREATE TABLE s.zz (n INTEGER, m INTEGER)");
+        run(
+            "CREATE FUNCTION s.f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+        );
+        run("CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION s.f()");
+        for (label, with, without) in [
+            (
+                "rename column",
+                "ALTER TABLE s.tt RENAME COLUMN m TO m2",
+                "ALTER TABLE s.zz RENAME COLUMN m TO m2",
+            ),
+            (
+                "alter type",
+                "ALTER TABLE s.tt ALTER COLUMN m TYPE BIGINT",
+                "ALTER TABLE s.zz ALTER COLUMN m TYPE BIGINT",
+            ),
+        ] {
+            let fired = first_fired_sites(&core, with);
+            assert!(fired.contains("trigger_sweep_5"), "{label}: {fired:?}");
+            let fired = first_fired_sites(&core, without);
+            assert!(!fired.contains("trigger_sweep_5"), "{label}: {fired:?}");
+        }
+        // 中断の後も列定義とトリガは残る（毎回 ROLLBACK 済み）。
+        run("ALTER TABLE s.tt RENAME COLUMN m TO m2");
     }
 
     /// 親が疑似列 `id` を持つ従来方式（`Storage::create_table` の既定）の表で、子の FK が `id` を参照し、
