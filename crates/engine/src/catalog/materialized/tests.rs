@@ -1638,7 +1638,7 @@ fn unique_validity_requires_the_current_generation_meta() {
     }
 }
 #[test]
-fn clearing_the_current_generation_leaves_other_generations_untouched() {
+fn clearing_retires_the_current_generation_and_leaves_other_generations_untouched() {
     let (_g, _p, s) = open("mv-clear-scope");
     s.create_materialized_view(&def("mv")).expect("create");
     let a = ctx("a");
@@ -1659,9 +1659,16 @@ fn clearing_the_current_generation_leaves_other_generations_untouched() {
             "generation {generation} meta must remain"
         );
     }
+    // 旧世代の実体は物理的に残り、旧世代の掃除要求が 1 件書かれる（削除は掃除ジョブの仕事。Issue #3948）。
     assert!(
-        !meta_range_nonempty(&rt, GENERATION_ENTITY_META_TABLE, "mv", Some(current)).expect("meta")
+        meta_range_nonempty(&rt, GENERATION_ENTITY_META_TABLE, "mv", Some(current)).expect("meta")
     );
+    assert!(
+        cleanup_requests::read_cleanup_request_in(&rt, "mv", current)
+            .expect("request")
+            .is_some()
+    );
+    assert_ne!(lineage_of(&s, "mv").generation, current);
 }
 
 #[test]
