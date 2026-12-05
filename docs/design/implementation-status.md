@@ -3128,3 +3128,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 固定した性質: 他テナントの状態（実体量・ジョブの失敗・停止・掃除の滞留）を変えても、alice の CREATE・REFRESH・DROP・連鎖削除・`DROP SCHEMA ... CASCADE` の応答と確認点の数が一致する。Tx 内の CREATE は全世界で同じ `42501`。読み手の応答は自分の文脈の状態だけで決まり、初回の待ち・失敗・未実体化の `55000` は同一文言。
 - 発見: 基表の走査の確認点は他テナントの行数に比例する（`SELECT` でも同じ）。matview 固有ではないため、設計記録 4 節の残る観測経路へ記録した。
 - 対象外: security-auditor の監査の実施と結果の記録は PR 側で扱う（#3955）。基表の走査の行数依存の解消は #3632 で判断する。
+
+## Issue #4029: Tx 内の SCHEMA 配下の索引・DROP TABLE・ALTER TABLE の入口別と束縛ロールの主体別を固定する（SQL-80・TABLE-27。親 #3699）
+
+- 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。テストと設計記録のみ。
+- 追加したテスト: engine の結合テスト `sql4029_entries`（入口別）・`sql4029_roles`（主体別と `REVOKE` 後の到達性の実測）・`sql4029_tenants`（3 テナント）、wire の `sql4029_txn_schema_ddl_entries`（psql 形・拡張・暗黙 Tx・COPY・3 接続）、単体テスト（`schema_recheck_tests` に `DROP TABLE`・`ALTER TABLE` の包みの `REVOKE`・`GRANT`）。
+- 結果と構成は `docs/design/explicit-transaction.md`「#4029 の実装記録」。拒否の固定には `tracked: #3700`・`tracked: #3693`・`tracked: #3715`・`intentional:` を付けた。
+- 対象外: 中断と世代キャッシュは #4030、残る拒否の注記の整理は #4031、変異確認、新しい形の受理は #3699 の他の子。

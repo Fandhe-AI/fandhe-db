@@ -398,3 +398,60 @@ fn set_schema_target_requires_create_but_not_usage() {
     exec(&core, &mut o, &mut txn, "GRANT CREATE ON SCHEMA s TO alice");
     assert_eq!(check(&txn), Ok(()));
 }
+
+/// `DROP TABLE`（SCHEMA 配下）の包みは USAGE のみを要求し、同じ Tx の REVOKE の後は古い権限で通らない（`42501`）。
+/// GRANT の後は通る（Issue #4029。SQL 経由では観測できない主体の構成をここで固定する）。
+#[test]
+fn drop_table_wrapper_honors_revoke_and_grant_in_the_same_transaction() {
+    let (core, _g, mut o, a, id) = fixture("recheck-drop-table");
+    let stmt = crate::sql::allowlist::ValidatedDropTable {
+        table_names: vec![format!("#{id}.t")],
+        if_exists: false,
+        behavior: crate::catalog::DropBehavior::Restrict,
+        public_qualified: Vec::new(),
+    };
+    let run = |txn: &crate::sql::transaction::SessionTransaction<'_>| {
+        let w = txn.write_txn().expect("writer");
+        core.recheck_drop_table_schemas_in_write_txn(&ctx(), &a, w, &stmt)
+            .map_err(|e| e.wire_code())
+    };
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    assert_eq!(run(&txn), Ok(()));
+    exec(
+        &core,
+        &mut o,
+        &mut txn,
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+    );
+    assert_eq!(run(&txn), Err("42501"));
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    assert_eq!(run(&txn), Ok(()));
+}
+
+/// `ALTER TABLE`（SCHEMA 配下）の包みは、採番列を足さない形（素の列追加）でも USAGE を要求し、同じ Tx の REVOKE の後は
+/// 古い権限で通らない（`42501`）。CREATE は要求しない（Issue #4029）。
+#[test]
+fn alter_table_wrapper_honors_revoke_of_usage_for_plain_forms() {
+    let (core, _g, mut o, a, id) = fixture("recheck-alter-usage");
+    let key = format!("#{id}.t");
+    let tokens = crate::sql::lexer::tokenize("ALTER TABLE t ADD COLUMN c TEXT").expect("tokenize");
+    let stmt = crate::sql::allowlist::validate_alter_table_tokens(&tokens).expect("validate");
+    let run = |txn: &crate::sql::transaction::SessionTransaction<'_>| {
+        let w = txn.write_txn().expect("writer");
+        core.recheck_alter_table_schemas_in_write_txn(&ctx(), &a, w, &key, &stmt)
+            .map_err(|e| e.wire_code())
+    };
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    assert_eq!(run(&txn), Ok(()));
+    exec(
+        &core,
+        &mut o,
+        &mut txn,
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+    );
+    assert_eq!(run(&txn), Err("42501"));
+}
