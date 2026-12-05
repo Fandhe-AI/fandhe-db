@@ -66,6 +66,11 @@ fn accepted_shapes_match_autocommit() {
         "ALTER TABLE s.t ADD COLUMN m1 INTEGER, ADD COLUMN m2 TEXT DEFAULT 'q'",
         "ALTER TABLE s.t ADD COLUMN m3 INTEGER, DROP COLUMN body",
         "ALTER TABLE s.t ADD COLUMN m4 INTEGER, ADD COLUMN m4 INTEGER",
+        "ALTER TABLE s.t RENAME COLUMN body TO b2",
+        "ALTER TABLE s.t RENAME COLUMN body TO id",
+        "ALTER TABLE s.t RENAME COLUMN nosuch TO b2",
+        "ALTER TABLE s.t ALTER COLUMN body TYPE VARCHAR(10)",
+        "ALTER TABLE s.t ALTER COLUMN id TYPE TEXT",
     ];
     for sql in shapes {
         let (base, _g1) = new_core("sql3747-base");
@@ -224,10 +229,6 @@ fn failed_constraint_leaves_nothing_after_rollback_to() {
 #[test]
 fn unsupported_shapes_are_a_fixed_0a000() {
     let shapes = [
-        "ALTER TABLE s.t RENAME TO u",
-        "ALTER TABLE s.t RENAME COLUMN body TO b2",
-        "ALTER TABLE s.t ALTER COLUMN body TYPE VARCHAR(10)",
-        "ALTER TABLE s.t DROP CONSTRAINT nosuch",
         "ALTER TABLE s.t SET SCHEMA public",
         "ALTER TABLE s.t ADD COLUMN k SERIAL",
         "ALTER TABLE s.t ADD COLUMN k BIGSERIAL",
