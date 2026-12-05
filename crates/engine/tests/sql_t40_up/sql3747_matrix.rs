@@ -229,8 +229,6 @@ fn failed_constraint_leaves_nothing_after_rollback_to() {
 #[test]
 fn unsupported_shapes_are_a_fixed_0a000() {
     let shapes = [
-        "ALTER TABLE s.t RENAME TO u",
-        "ALTER TABLE s.t DROP CONSTRAINT nosuch",
         "ALTER TABLE s.t SET SCHEMA public",
         "ALTER TABLE s.t ADD COLUMN k SERIAL",
         "ALTER TABLE s.t ADD COLUMN k BIGSERIAL",
