@@ -132,6 +132,7 @@ mod table36_create_if_not_exists;
 mod table41_view_column_aliases;
 mod table41_view_or_replace;
 mod table42_create_materialized_view;
+mod table42_matview_cross_tenant_nonobservation;
 mod table42_matview_index_drop;
 mod table42_matview_mark_cas_recheck;
 mod table42_matview_no_data_expiry;
