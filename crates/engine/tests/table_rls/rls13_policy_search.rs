@@ -340,6 +340,14 @@ fn hnsw_core_with_canaries(
     hide_upto: u64,
     bob_canaries: bool,
 ) -> (EngineCore, CleanupGuard) {
+    // 並列化の閾値未満の行数なら HNSW の構築は逐次でグラフ形状が決定的。並列構築だと run ごとに形状が
+    // 変わり、可視マスクの孤立ノードで `mask_splits_graph` へ縮退して ANN 経路を通らない run が出る。
+    // `+ 5` は bob のカナリア行。
+    assert_eq!(
+        engine::parallel_search::expected_thread_count(rows_n as usize + 5),
+        1,
+        "HNSW 構築が並列になる行数: グラフ形状が run ごとに変わり ANN 経路の到達が不安定になる"
+    );
     let path = unique_db_path(label);
     let guard = CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -424,8 +432,8 @@ fn explain_never_reports_full_visible_for_policy_tables() {
 /// ANN 経路（`subset_searches`）を実際に通ることも確かめる。
 #[test]
 fn hnsw_returns_k_policy_passing_rows_through_the_ann_path() {
-    const N: u64 = 2_400;
-    const HIDE: u64 = 1_800;
+    const N: u64 = 2_000;
+    const HIDE: u64 = 1_500;
     const K: usize = 10;
     let (core, _g) = hnsw_core("rls13-search-hnsw", N, HIDE);
     enable_keep_policy(&core, "docs");
@@ -457,8 +465,8 @@ fn hnsw_returns_k_policy_passing_rows_through_the_ann_path() {
 /// 隠れた行は出ない。
 #[test]
 fn hnsw_hybrid_refetch_loop_fills_limit_with_policy_passing_rows() {
-    const N: u64 = 2_400;
-    const HIDE: u64 = 1_800;
+    const N: u64 = 2_000;
+    const HIDE: u64 = 1_500;
     const K: usize = 10;
     let (core, _g) = hnsw_core("rls13-search-hnsw-hybrid", N, HIDE);
     enable_keep_policy(&core, "docs");
@@ -520,8 +528,8 @@ fn explain_ip_ops_policy_table_is_not_full_visible() {
 /// 隠れた行（内積が最大の側）と他テナント（bob）のカナリア行は結果に出ない。ANN 経路を実際に通る。
 #[test]
 fn hnsw_ip_ops_returns_k_policy_passing_rows_through_the_ann_path() {
-    const N: u64 = 2_400;
-    const HIDE: u64 = 1_800;
+    const N: u64 = 2_000;
+    const HIDE: u64 = 1_500;
     const K: usize = 10;
     let (core, _g) = hnsw_core_with_canaries("rls13-search-hnsw-ip", N, HIDE, true);
     ok_as(
