@@ -181,6 +181,37 @@ fn prepare(core: &EngineCore, other: Other, target: Option<&str>) {
         drain_materialization_jobs(core);
         run_ok(core, "alice", "DROP MATERIALIZED VIEW mv2");
     }
+    assert_world_reached(core, other, name);
+}
+
+/// 状態が実際に作られたことを確かめる（作れていないと、世界の間の一致が何も検証しない）。
+/// 掃除の滞留は消費せずには見えないので、別のテストが受け持つ。
+fn assert_world_reached(core: &EngineCore, other: Other, name: &str) {
+    let read = |t: &str| run(core, t, &format!("SELECT body FROM {name}"));
+    let alice = read("alice");
+    assert!(
+        alice.starts_with("ok") || other == Other::JobStalled,
+        "{other:?}: {alice}"
+    );
+    let bob = read("bob");
+    match other {
+        Other::Light | Other::CleanupBacklog => {
+            assert!(
+                bob.starts_with("ok") && bob.contains("bob-100"),
+                "{other:?}: {bob}"
+            );
+        }
+        Other::Heavy => {
+            assert!(
+                bob.starts_with("ok") && bob.contains("bob-129"),
+                "{other:?}: {bob}"
+            );
+        }
+        // 行数上限の超過で bob・carol のジョブが捨てられ、実体は作られない。
+        Other::JobFailed => assert!(bob.starts_with("err 55000"), "{other:?}: {bob}"),
+        // サイクルを回していないので、alice の分も含めて実体は無い。
+        Other::JobStalled => assert!(bob.starts_with("err 55000"), "{other:?}: {bob}"),
+    }
 }
 
 /// どの時点でも、各テナントの `mv` の読み取りは自分の行だけを返すか、固定文言のエラーで、
@@ -397,6 +428,19 @@ fn reader_response_depends_only_on_its_own_context_state() {
                 }
             }
             let out = run(&core, "bob", "SELECT body FROM mv");
+            if reader == "first-failed" {
+                // 失敗が起きていること: 上限なしの同じ世界では bob の実体が読める（上限が 55000 の原因）。
+                let (ctl, _cg) = build(
+                    &format!("t42n-read-ctl-{carol}"),
+                    bob_rows,
+                    carol,
+                    usize::MAX,
+                );
+                run_ok(&ctl, "alice", MV);
+                drain_materialization_jobs(&ctl);
+                let ok = run(&ctl, "bob", "SELECT body FROM mv");
+                assert!(ok.starts_with("ok") && ok.contains("bob-100"), "{ok}");
+            }
             for name in ["alice", "carol"] {
                 assert!(!out.contains(name), "{reader}/{carol}: {out}");
             }
@@ -425,4 +469,25 @@ fn reader_response_depends_only_on_its_own_context_state() {
         let out = get(name);
         assert!(out.starts_with("ok") && out.contains("bob-100"), "{out}");
     }
+}
+
+/// 掃除の滞留の世界が実際に要求を積んでいること（最初の 1 サイクルが何かを処理し、流しきると空になる）。
+/// 他の世界の一致の比較が、滞留の無い世界どうしの比較にならないための前提。
+#[test]
+fn cleanup_backlog_world_actually_has_pending_requests() {
+    let (core, _g) = new_core("t42n-backlog-pre", Other::CleanupBacklog);
+    prepare(&core, Other::CleanupBacklog, None);
+    let first = core.run_matview_cleanup_cycle();
+    assert!(
+        matches!(
+            first,
+            MatviewCleanupCycle::Worked | MatviewCleanupCycle::Skipped
+        ),
+        "no pending cleanup request: {first:?}"
+    );
+    drain_cleanup(&core);
+    assert!(matches!(
+        core.run_matview_cleanup_cycle(),
+        MatviewCleanupCycle::Idle
+    ));
 }

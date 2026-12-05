@@ -559,4 +559,4 @@ Issue #3703 の手順へ次の順で接続する。
 
 - テスト: `crates/engine/tests/table_rls/table42_matview_cross_tenant_nonobservation.rs`。他テナントの状態（実体量・ジョブの失敗・停止・掃除の滞留）を変えた世界で、alice の autocommit の CREATE・REFRESH・DROP・`DROP TABLE ... CASCADE`・`DROP SCHEMA ... CASCADE` の応答と確認点の数が一致すること、Tx 内の CREATE が全世界で同じ `42501` になること、読み手 bob の応答が carol の状態によらず同じで初回の `55000` が同一文言であることを固定した
 - 4 節の表に、基表の走査の確認点と印の打ち直しの 2 経路を追記した
-- 本番コードの変更なし。security-auditor の監査は、この環境では subagent を起動できず未実施（PR 作成側で実施する）
+- 本番コードの変更なし。security-auditor の監査は PR 側で実施・記録する（#3955）
