@@ -4403,7 +4403,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 ## #4026 の実装記録（Tx 内の `ALTER TABLE ... SET SCHEMA`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
 - **受理した形**: 単独の `SET SCHEMA`（修飾名、または `search_path` で解決された未修飾名）。判定順は autocommit と同じ共有関数 `execute_alter_table_set_schema_in`（表の存在 → 移動先の解決 → `public` との境界 `42501` → 同一 SCHEMA の no-op → 移動先の CREATE → 本体）で、読み取りはすべて write txn から行う。本体は `alter_table_set_schema_in_txn` を共有する。`public` ↔ SCHEMA の `42501` は autocommit の意図的な拒否のまま。
-- **入口**: `core/txn_ddl.rs` の `AlterTable` の腕が `execute_set_schema_in_txn` へ回す（`alter_table_in_txn_target` は `None` のまま）。writer 取得後に、移動元の生存・USAGE（`recheck_alter_table_schemas_in_write_txn`）と、移動先の生存・USAGE・CREATE（`recheck_schema_target_in_write_txn`）を write txn 上で判定し直す。移動先の不在は `3F000`、中断は `57014`。
+- **入口**: `core/txn_ddl.rs` の `AlterTable` の腕が `execute_set_schema_in_txn` へ回す（`alter_table_in_txn_target` は `None` のまま）。writer 取得後に、移動元の生存・USAGE（`recheck_alter_table_schemas_in_write_txn`）と、移動先の生存と CREATE のみ（`recheck_set_schema_target_in_write_txn`。USAGE は要求しない。autocommit の `check_create` と同じ契約）を write txn 上で判定し直す。移動先の不在は `3F000`、中断は `57014`。
 - **印と後続文**:
 
 | 結果 | 印 | 後続文 |
