@@ -4199,9 +4199,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **拡張クエリ**: Describe は `QUERY PLAN` の単一列で変更なし。Execute は許可リストに従って DDL の後の Parse・Bind が受理され、DDL の前に Bind した portal は既存の版ゲートの固定文言（#3822）のまま。
 - **付け替えた注記・テスト**: `sql3736_txn_merge` の `explain`・`explain-analyze` の拒否行を新設ファイルの受理へ移し `tracked: #3694` の項を外した。`sql3777_txn_explain_joined_dml` の `merge` 行と `tracked: #3778` を外した。
 - **テスト**: `sql_t40_up/sql3778_txn_explain_merge.rs`（DDL 4 形 × MERGE 7 形 × 素・ANALYZE・JSON の両世界一致、木の行・`actual_rows` の絶対値、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態・COMMIT・ROLLBACK、SAVEPOINT への `ROLLBACK TO` と積み直し、残る拒否の固定文言、3 テナントの不変と未コミットの不可視）。
-- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048 で固定（「#4048 の実装記録」）、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テストは #4051 で固定（「#4051 の実装記録」）、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。
-
-- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048 で固定（「#4048 の実装記録」）、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テスト、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。 → トリガ発火の一致・autocommit の受理範囲の表は #4050 で固定（「#4050 の実装記録」）。
+- **未実施**: PG17 実機照合（#3698）。文の途中のキャンセル・期限切れ（`57014`）と世代キャッシュの再利用は #4048、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テストは #4051、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定・autocommit の受理範囲の表は #4050 で固定済み（各「実装記録」）。
 - **対象外**: 部分クエリの元・ビュー対象の MERGE は #3691、拡張クエリの Describe の読み取り元は #3697、PG17 照合は #3698、`EXPLAIN (VERBOSE) MERGE` は #3694、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
 
 ## #3748 の実装記録（CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理。SQL-80・TABLE-27 のポインタ。親 #3700）
