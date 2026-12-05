@@ -4648,3 +4648,53 @@ alice の各入口（簡易・拡張・暗黙 Tx・COPY の後・autocommit）�
 ### 未実施
 
 変異確認（mutation）は本 Issue では行っていない。
+
+## #4030 の実装記録（Tx 内の SCHEMA 配下の索引・`DROP TABLE`・`ALTER TABLE` の中断と世代キャッシュの固定。テストのみ。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+「#3725」「#3746」「#3747」で受け付けた形について、中断（`57014`）と世代キャッシュ（V4）の固定を補う。本番コード・依存・`unsafe`・公開 API・CI 構成は変えていない（`crates/*/src` の差分なし）。
+
+### 中断の掃引（`sql4030_cancel`）
+
+- 方式: 確認点の発火位置 n・`InterruptScope` の n 回目の poll・既に過ぎた期限で DDL 自身を中断する。較正は `checks_seen()` に頼らず（入れ子の期限が回数を戻す）、n を 0 から上げて中断以外の応答が初めて返る n を確認点の総数とする（上限 5000）。
+- どの位置でも次を固定: `57014`・Tx は `Failed`・`ROLLBACK TO` で `InTransaction` に復帰・復帰後の probe（行・件数・UNIQUE/NOT NULL/CHECK/外部キーの効き・operation id の再送）が baseline と一致・同じ DDL の再送が中断なしの応答と一致。終端は COMMIT して、同じ DDL を autocommit で流したオラクルの世界（alice・bob・carol の確定後の状態）と一致。
+- 変種: 先行 DDL の有無 × 他テナントの有無の 4 通り。応答の種類は `statement timeout`（確認点・期限切れ）と `user request`（poll）の 2 つだけ。
+- 較正 `(確認点, poll)` の絶対値（変種 順に 先行 DDL なし/あり × 他テナントなし → あり。先行 DDL ありは `s.t9` を先に作る変種）:
+
+| 形 | 値 |
+| -- | -- |
+| `CREATE INDEX`・`CREATE INDEX IF NOT EXISTS`・`DROP INDEX`・`DROP INDEX IF EXISTS`・`ADD COLUMN IF NOT EXISTS` | 全変種 (0, 0) |
+| `CREATE UNIQUE INDEX`（id・body） | 全変種 (4, 1) |
+| `DROP TABLE s.t` | (96, 2)・(98, 2)・(128, 2)・(130, 2) |
+| `DROP TABLE s.t, public.t2` | (164, 2)・(166, 2)・(212, 2)・(214, 2) |
+| `DROP TABLE s.p CASCADE` | (89, 2)・(89, 2)・(107, 2)・(107, 2) |
+| `DROP TABLE s.p RESTRICT` | (95, 2)・(97, 2)・(127, 2)・(129, 2) |
+| `DROP TABLE IF EXISTS`（対象なし） | 全変種 (1, 1) |
+| `ADD COLUMN`（既定値あり・NOT NULL 既定値あり）・`SET DEFAULT`・複数アクション | 全変種 (1, 1) |
+| `DROP COLUMN` | (3, 2)・(3, 2)・(5, 2)・(5, 2) |
+| `SET NOT NULL` | 全変種 (5, 2) |
+| `ADD CONSTRAINT UNIQUE` | (6, 2)・(6, 2)・(8, 2)・(8, 2) |
+| `ADD CONSTRAINT CHECK` | 全変種 (5, 2) |
+| `ADD CONSTRAINT FOREIGN KEY` | (28, 13)・(32, 15)・(58, 27)・(62, 29) |
+
+- 他テナントの行の走査の分だけ確認点の総数が増える（`DROP TABLE`・`DROP COLUMN`・`ADD CONSTRAINT UNIQUE`・外部キー）。応答の種類は変わらない。
+- 確認点を通らない形（A2）: 上表の全変種 (0, 0) の形は、位置 0 の発火・既に過ぎた期限でも中断されず、中断なしと同じ応答になり、何も書かない。SQL 層に再判定（SCHEMA の生存・USAGE）の確認点は見つからず、再判定の段は確認点を通らない側。なお `CREATE INDEX`・`DROP INDEX` は Tx の中で確認点を 1 つも持たない。
+- 拡張クエリ: 代表 3 形（`CREATE UNIQUE INDEX`・`DROP TABLE s.t`・`ADD COLUMN`）を Parse・Bind・Execute の全体で掃引。どの位置でも `57014`・`Failed`・部分適用なし・`ROLLBACK TO` で復帰し、完了した応答は簡易クエリと同じ。確認点の総数は簡易クエリ以上。
+- `DROP TABLE` の後は、同じ Tx の中で SCHEMA 配下の表への後続の読みが受け付けられない（既存の拒否）。このため観測は DROP の前に取る。
+- 実時間に依存する確認点は見つからなかった（すべて回数で発火できる）。単独バイナリは作っていない。
+
+### 世代キャッシュ（`sql4030_cache_reuse`）
+
+alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` を持つ。確定済みの KNN の順位（alice `3;1;2`・bob `3;2;1`・carol 空）で各セッションのキャッシュを温めてから、Tx に `ADD COLUMN extra`・`CREATE INDEX vt_tag`・行の書き込み・`DROP TABLE s.vt2` を積む。
+
+- A（ROLLBACK）・B（`ROLLBACK TO` → COMMIT）・D（DDL を中断 → `ROLLBACK TO` → ROLLBACK）: Tx の間も後も、別セッションと他テナントの順位・件数・`extra` 列の不在・`vt2` の存在・索引の不在は確定済みのまま。世代を再利用する別の書き込みを COMMIT した後の順位は `1;2;3`。
+- C（COMMIT）: COMMIT の後にだけ、列・索引・書いた順位（`3;2;1`）・`vt2` の不在が見え、他テナントは変わらない。
+- E: 取り消した列と同名の列を別の型で足しても、取り消した値は出ない。他テナントの印は応答に現れない。
+- 対象外: HNSW・スカラー索引のキャッシュ（opt-in の core が要る。#3977・#4048 と同じ判断）。wire 層の中断（時間依存になるため対応しない。#3739 と同じ判断）。
+
+### 確認した変異
+
+`SqlArenaCache::lookup` の世代の一致判定を常に真にすると、`sql4030_cache_reuse` の A・B・C・D が落ちる（確認後に元へ戻し、`crates/*/src` の差分なし）。確認点を外す変異は取っていない。
+
+### 対象外
+
+#4024〜#4027 で受け付けた形の中断・キャッシュと新しい形の受理は #3699、残る拒否の注記の整理は #4031、PostgreSQL 17 の実機との照合は #3533。
