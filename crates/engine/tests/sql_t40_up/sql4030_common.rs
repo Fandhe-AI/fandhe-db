@@ -225,10 +225,10 @@ fn extra_state(core: &EngineCore, tenant: &str) -> String {
         "INSERT INTO s.c (id, pid) VALUES (9, 999)",
         "INSERT INTO s.t (id, body) VALUES (200, 'x')",
         "INSERT INTO s.t (id) VALUES (9001)",
-        "SELECT body FROM s.t WHERE id = 9001",
+        "SELECT * FROM s.t ORDER BY id",
     ] {
         let r = auto_as(core, tenant, probe);
-        // SELECT は値を落とさず返す（既定値の有無を観測値の差にするため）。
+        // SELECT は全列の値を落とさず返す（追加列・既定値の既存行と省略挿入行への適用を観測値の差にするため）。
         let text = match &r {
             Ok(SqlOutcome::Query(q)) => format!("rows[{}]", rows_text(q)),
             other => shown(other),
