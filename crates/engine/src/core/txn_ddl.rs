@@ -1450,6 +1450,30 @@ impl EngineCore {
         Ok(())
     }
 
+    /// `ALTER TABLE ... SET SCHEMA` の移動先の再判定。生存と CREATE だけを見る（USAGE は要求しない。autocommit の
+    /// `check_create` と同じ契約）。不在は権限判定より先に写像する（権限の有無が存在オラクルにならない）。
+    pub(super) fn recheck_set_schema_target_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        relation_key: &str,
+        schema_id: u64,
+    ) -> Result<(), SqlSurfaceError> {
+        crate::catalog::namespace::ensure_key_schema_alive_in_txn(write_txn, relation_key)
+            .map_err(map_set_schema_target_missing)?;
+        let lookup = |role: u64| {
+            crate::catalog::privilege::schema_privileges_in_txn(
+                write_txn,
+                ctx.tenant_id(),
+                schema_id,
+                &[role],
+            )
+            .map_err(crate::catalog::table_lookup_error)
+        };
+        crate::sql::schema_privilege::check_schema_create(session, &lookup)
+    }
+
     /// Tx 内の SCHEMA 配下を含む `DROP TABLE` の事前判定（Issue #3746。`execute_table_ddl_in_txn_inner` の
     /// `DropTable` の腕から、writer 取得後・DDL の印を立てる前に呼ばれる）。何も書かないため、失敗しても
     /// `ROLLBACK TO` で戻れる。順序は autocommit の解決器と同じく、SCHEMA ごとの生存・USAGE の再判定（
@@ -1825,7 +1849,7 @@ impl EngineCore {
     /// Tx 内の `ALTER TABLE ... SET SCHEMA`（SQL-80・TABLE-27 のポインタ、Issue #4026。`AlterTable` の腕から、
     /// DDL 権限ゲートの後に呼ばれる）。判定順と本体は自動コミットと共有する
     /// （[`crate::sql::ddl::execute_alter_table_set_schema_in`]）。writer 取得後に、移動元の生存・USAGE と、
-    /// 移動先の生存・USAGE・CREATE を write txn 上で判定し直す。移したときは旧キーが消えるため、DROP と同じ
+    /// 移動先の生存・CREATE（USAGE は要求しない。autocommit と同じ契約）を write txn 上で判定し直す。移したときは旧キーが消えるため、DROP と同じ
     /// 厳格側の印で後続の非 DDL 文を閉じる。移さない成功（no-op）は印を巻き戻す。
     fn execute_set_schema_in_txn<'e>(
         &'e self,
@@ -1854,22 +1878,15 @@ impl EngineCore {
                 name,
             }
             .encode();
-            self.recheck_schema_target_in_write_txn(
-                ctx,
-                session,
-                write_txn,
-                &key,
-                SchemaTargetRecheck {
-                    require_create: true,
-                    missing: map_set_schema_target_missing,
-                },
-            )
-            .map_err(|e| match e {
-                SqlSurfaceError::InvalidSchemaName { .. } => SqlSurfaceError::InvalidSchemaName {
-                    name: ss.schema_name.clone(),
-                },
-                other => other,
-            })
+            self.recheck_set_schema_target_in_write_txn(ctx, session, write_txn, &key, to_id)
+                .map_err(|e| match e {
+                    SqlSurfaceError::InvalidSchemaName { .. } => {
+                        SqlSurfaceError::InvalidSchemaName {
+                            name: ss.schema_name.clone(),
+                        }
+                    }
+                    other => other,
+                })
         };
         let (outcome, moved_to) = crate::sql::ddl::execute_alter_table_set_schema_in(
             &self.storage,
