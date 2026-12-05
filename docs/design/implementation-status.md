@@ -3094,3 +3094,15 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
   - `CONCURRENTLY` と `WITH NO DATA` の併用は構文段の `42601` のまま。`WITH NO DATA` の後の `CONCURRENTLY` は全テナントで同じ `0A000`
 - 既存の `core/matview_refresh_no_data_tests.rs` と重なる部分はアサーションを変えず、本 Issue は再試行待ち・ジョブ先行・同版番号・掃除の段階実行を足した。
 - 対象外: 印の比較つき削除と注入集合の再確認の網羅は #3954、越境と非観測の監査は #3955。
+
+## Issue #3954: 印の比較つき削除と注入集合の再確認を固定する（TABLE-42。親 #3632）
+
+- 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。設計記録 `matview-materialization-boundary.md` の 3.2・3.4・3.8・5 節の性質を、alice・bob・carol の通しのテストで固定した。
+- 新設テスト（2 ファイル）。クレート内の `core/matview_mark_cas_recheck_tests.rs` は、古い版の単独ジョブ・失敗の注入・キュー件数の観測・再開の段階実行が `#[cfg(test)]` の入口に限られるため。結合テストの `tests/table_rls/table42_matview_mark_cas_recheck.rs` は公開 API だけで作れる行列。停止は「サイクルを呼ばないこと」で表し、待ちは 0 にして時計に依存しない。
+- 固定した性質:
+  - `REFRESH ... WITH DATA` を 2 回続けても、古い版のジョブ（展開済み・再試行待ち・単独・失敗への移行）は新しい版の印を消さず「失敗」にもしない。2 回目の実行者が alice でも bob でも同じ
+  - 新しい版のジョブは、実行器（commit の直後）と開き直し（印からの再開。古い版が「失敗」だった場合を含む）のどちらでも起動され、全文脈が自分の本文だけを読む
+  - 認証構成から外した文脈（carol）の実体と印は、版の古い印が残っていても、掃除の後にジョブ・続く REFRESH で書き直されない。再開と掃除の順序（3 通り）によらず生の状態・読み取りがバイト一致
+  - 1 文脈への印の操作（比較つき削除を伴う実体化・版の不一致での破棄・打ち直し）は他の 2 文脈の実体・印・有効性・読み取りに触れない
+- 既存の固定テスト（`matview_refresh_boundary_tests`・`matview_job_tests`・`matview_executor_tests`・`matview_resume_tests`・`matview_startup_sweep_tests`）はアサーションを変えていない。外した文脈の旧実体が実行者へ現れないことは #3866 で固定済みのため再掲しない。
+- 対象外: 3 テナントの越境・非観測の監査は #3955。
