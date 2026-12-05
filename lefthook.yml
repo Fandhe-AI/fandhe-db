@@ -84,16 +84,30 @@ commit-msg:
     # コミット本文の行長の検査（CI の commitlint の local/body-max-line-length-with-exemptions と
     # 同じ基準: 1 行 100 文字以内・URL を含む行は免除）。CI と重複する例外の理由と計測値は
     # .claude/rules/git-hooks.md「明示的な例外」。commitlint 側の digest による免除（過去の 2 件）は
-    # 手元では再現しない。対象は件名（コメント・空行を除いた最初の行）より後の行で、`#` で始まる
-    # コメント行・scissors 行（`git commit -v`）以降・URL を含む行は除く。Merge / Revert / fixup /
-    # squash は conventional-commits と同じく対象外。
+    # 手元では再現しない。対象は件名（空行を除いた最初の行）より後の行で、URL を含む行・scissors 行
+    # 以降は除く。Merge / Revert / fixup / squash は conventional-commits と同じく対象外。
+    #
+    # Git が保存する本文に近づけて数える。
+    # - コメント文字は Git の設定（core.commentChar / core.commentString。後に書いた方が有効・
+    #   未設定は #）から読み、コメント行と scissors 行（`git commit -v`）もその文字で判定する。
+    #   auto（大文字小文字は問わない）は Git がメッセージを見て文字を選ぶため手元で再現できず、判定せずに通す
+    # - 末尾の空白・CR は Git の cleanup が保存前に除くため、`git stripspace`（-s なし。Git 本体の整形）
+    #   に通してから数える。stripspace は空行も詰めるため、NG の表示は行番号でなく行の先頭で示す
+    # - commit.cleanup が verbatim・whitespace・scissors の場合は Git がコメント行を残すため、
+    #   コメント行も数える。verbatim は末尾の空白も残すため stripspace に通さない
+    # - それ以外（未設定・default・strip）はコメント文字で始まる行を数えない。`git commit -m` の既定の
+    #   cleanup（whitespace）ではその行も本文に残るが、フックからはコマンドラインの --cleanup と
+    #   メッセージを編集したかを知れないため、数えない側（通す側）に倒す。判定のずれは通す側だけに出て、
+    #   CI の commitlint が最終的な検査として残る。唯一の例外は、上の 3 値を設定したうえで
+    #   コマンドラインの --cleanup（strip 等）で上書きした場合で、Git が除く行を数えて拒否しうる
     #
     # 文字数（Unicode のコードポイント数。commitlint の `[...line].length` と同じ）で数える。
     # 本文の大半は日本語のため、バイト数で数える mawk・ロケール次第で変わる gawk / wc -m は使わず、
     # bash の ${#var} を UTF-8 ロケールで使う。ロケールは候補を順に設定し、3 バイトの「あ」が
     # 1 文字と数えられることを確かめてから採用する（macOS には C.UTF-8 が無く、bash 3.2 でも動く）。
-    # 文字数を確実に数えられない環境（bash・UTF-8 ロケールが無い）では、誤って拒否しないよう
-    # 判定せずに通す。CI の commitlint が最終的な検査として残るため安全側である。
+    # 文字数を確実に数えられない環境（bash・UTF-8 ロケールが無い）や stripspace が失敗した場合は、
+    # 誤って拒否しないよう判定せずに通す。CI の commitlint が最終的な検査として残るため安全側である。
+    # git の呼び出しは設定の読み出しと stripspace の 2 回に限る（メッセージの行数に比例させない）。
     # lefthook の run は sh で動くため、bash を明示的に呼ぶ（スクリプト内では単引用符を使わない）
     - name: body-max-line-length
       run: |
@@ -113,13 +127,40 @@ commit-msg:
             echo "skip: UTF-8 ロケールが無く文字数を数えられないため、コミット本文の行長を検査しません" >&2
             exit 0
           fi
-          n=0; subject=; bad=0
-          while IFS= read -r line || [ -n "$line" ]; do
-            n=$((n + 1))
-            case $line in
-              "# ------------------------ >8 ------------------------"*) break ;;
-              "#"*) continue ;;
+          cc="#"; cleanup=
+          conf=$(git config --get-regexp "^(core[.]comment(char|string)|commit[.]cleanup)$" 2>/dev/null)
+          while IFS= read -r kv; do
+            case $kv in
+              "core.commentchar "*|"core.commentstring "*) cc=${kv#* } ;;
+              "commit.cleanup "*) cleanup=${kv#* } ;;
             esac
+          done <<< "$conf"
+          [ -n "$cc" ] || cc="#"
+          case $cc in
+            [Aa][Uu][Tt][Oo])
+              echo "skip: core.commentChar=auto ではコメント文字を決められないため、コミット本文の行長を検査しません" >&2
+              exit 0 ;;
+          esac
+          keep_comments=
+          case $cleanup in
+            verbatim) keep_comments=1; msg=$(< "$1") ;;
+            whitespace|scissors) keep_comments=1 ;;
+          esac
+          if [ "$cleanup" != verbatim ]; then
+            if ! msg=$(git stripspace < "$1"); then
+              echo "skip: git stripspace が失敗したため、コミット本文の行長を検査しません" >&2
+              exit 0
+            fi
+          fi
+          scissors="$cc ------------------------ >8 ------------------------"
+          subject=; bad=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ "$line" = "$scissors" ] && break
+            if [ -z "$keep_comments" ]; then
+              case $line in
+                "$cc"*) continue ;;
+              esac
+            fi
             if [ -z "$subject" ]; then
               [ -z "$line" ] && continue
               subject=$line
@@ -132,10 +173,10 @@ commit-msg:
               *http://*|*https://*) continue ;;
             esac
             if [ "${#line}" -gt "$limit" ]; then
-              echo "NG: コミット本文の ${n} 行目が ${#line} 文字です（上限 ${limit} 文字）" >&2
+              echo "NG: コミット本文に ${#line} 文字の行があります（上限 ${limit} 文字）: ${line:0:30}…" >&2
               bad=1
             fi
-          done < "$1"
+          done <<< "$msg"
           if [ "$bad" -ne 0 ]; then
             echo "本文の各行を ${limit} 文字以内に折り返してください（URL を含む行は対象外。CI の commitlint と同じ基準）" >&2
             exit 1

@@ -67,9 +67,21 @@ paths:
   - 文字数は bash の `${#var}` を UTF-8 ロケールで数える（mawk はバイト数、gawk・`wc -m` はロケール次第のため）。
     UTF-8 ロケールで正しく数えられることを確かめられない環境では判定せずに通す
     （fail-closed の例外。誤った拒否を避け、CI の commitlint が最終的な検査として残る）
+  - Git が保存する本文に合わせて数える
+    - コメント行・scissors 行は Git のコメント文字（`core.commentChar` / `core.commentString`。
+      未設定は `#`、複数文字も可）で判定する。`auto` は手元で文字を決められないため判定せずに通す
+    - 末尾の空白・CR は Git が保存前に除くため、`git stripspace`（`-s` なし）に通してから数える。
+      git 本体の呼び出しで、外部ツールの取得ではない。呼び出しは設定の読み出しと合わせて 2 回で、行数に比例しない
+    - `commit.cleanup` が `verbatim`・`whitespace`・`scissors` のときは Git がコメント行を残すため数える
+      （`verbatim` は末尾の空白も残すため stripspace に通さない）
+  - それ以外の設定ではコメント文字で始まる行を数えない。`git commit -m` の既定の cleanup（`whitespace`）では
+    その行も本文に残るが、フックからはコマンドラインの `--cleanup` とメッセージを編集したかを知れないため、
+    数えない側（通す側）に倒す。判定のずれは通す側にだけ出て、CI の commitlint が最終的な検査として残る
+    - 例外: 上の 3 値を設定したうえでコマンドラインの `--cleanup`（`strip` 等）で上書きした場合は、
+      Git が除く行を数えて拒否しうる
   - commitlint 側の digest による免除（過去の 2 件）は再現しない
-  - 計測値: `lefthook run commit-msg` でジョブ単体 2 ms（commit-msg 全体 7 ms）。
-    本文 1 万行のメッセージでも約 0.11 秒
+  - 計測値（2026-12-05 再計測）: `lefthook run commit-msg` でジョブ単体 4 ms（commit-msg 全体 7 ms）。
+    日本語 90 字 × 1 万行の本文で約 0.33 秒（git の呼び出しを足す前の版は同じ入力で約 0.22 秒）
 
 ## 書き方の規約
 
