@@ -14,7 +14,9 @@ use engine::interrupt::{
 };
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::{SessionTransaction, TransactionLimits};
+use engine::sql::SqlOutcome;
 
+use crate::sql3737_common::rows_text;
 use crate::sql3746_common::{shown, tx_as};
 use crate::sql4029_common::{auto_as, auto_ok_as, ids_of, session_for, shown_tx, state};
 use crate::temp_db::CleanupGuard;
@@ -225,7 +227,13 @@ fn extra_state(core: &EngineCore, tenant: &str) -> String {
         "INSERT INTO s.t (id) VALUES (9001)",
         "SELECT body FROM s.t WHERE id = 9001",
     ] {
-        out.push_str(&format!(" | {}", shown(&auto_as(core, tenant, probe))));
+        let r = auto_as(core, tenant, probe);
+        // SELECT は値を落とさず返す（既定値の有無を観測値の差にするため）。
+        let text = match &r {
+            Ok(SqlOutcome::Query(q)) => format!("rows[{}]", rows_text(q)),
+            other => shown(other),
+        };
+        out.push_str(&format!(" | {text}"));
     }
     out
 }
