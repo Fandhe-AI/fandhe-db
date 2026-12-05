@@ -136,7 +136,7 @@ pub(crate) fn world(label: &str, others: bool) -> (EngineCore, CleanupGuard) {
     (core, g)
 }
 
-/// テナントの確定済みの状態の断面。`s.t` の行・列・`public.t` の行と、索引名・制約名（`i`・`i2`・`u`・`ub`・`u1`）の有無（同名の作成の応答）を返す。
+/// テナントの確定済みの状態の断面。`s.t` の行・列・`public.t` の行と、索引名・制約名（`i`・`i2`・`u`・`ub`・`u1`）の有無（同名の作成の応答）・`body` の NOT NULL 属性（NULL 挿入の応答）を返す。
 /// 索引の探りは世界を変えるため、末尾でだけ呼ぶ。
 pub(crate) fn state(core: &EngineCore, tenant: &str) -> String {
     let cols = match auto_as(core, tenant, "SELECT * FROM s.t LIMIT 1") {
@@ -155,6 +155,8 @@ pub(crate) fn state(core: &EngineCore, tenant: &str) -> String {
         "CREATE INDEX u ON s.t (id)",
         "CREATE UNIQUE INDEX ub ON s.t (body)",
         "ALTER TABLE s.t ADD CONSTRAINT u1 UNIQUE (body)",
+        // NOT NULL 属性の有無（`SET NOT NULL` の確定・巻き戻しの差）。行を足すため最後に置く。
+        "INSERT INTO s.t (id, body) VALUES (9999, NULL)",
     ] {
         let r = shown(&auto_as(core, tenant, probe));
         out.push_str(&format!(" | {}", r.split(':').next().unwrap_or("")));
