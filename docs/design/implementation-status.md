@@ -3028,6 +3028,15 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テスト: `core/txn_matview_create_boundary_tests.rs`、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナント・包含構成・確認点の比較の 3 件、wire-server `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx の 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
 - 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は #3632、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。
 
+**Issue #3950（feat(engine): 起動時に認証構成から外れた文脈と、定義・要求に属さない世代の実体を回収し、ジョブの再開より先に行う。親 #3632。TABLE-42 のポインタ。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md) の 5.2 の「実装の記録（Issue #3950）」）**
+
+- 依存・`unsafe`・公開の CLI フラグ・CI 構成の変更なし。公開 API は `EngineCore::request_matview_startup_sweep` の追加だけ。`main.rs` が注入の後・`request_materialization_resume` の前に呼ぶ。実行器に作業項目 `StartupSweep`（展開 > 起動時の掃除 > 再開走査 > 失敗への移行 > ジョブ）を足した。
+- 外れた文脈の現行の世代の実体・印・一意性の有効性を、1 txn あたり最大 1024 件（下限 4）の分割 commit で消す（`catalog/materialized/context_sweep.rs`。メタを先に、行表を後に）。期待する文脈の判定は、ジョブの再確認・再開走査と共通の `injected_contexts_for`（SCHEMA 配下は所有テナントの文脈だけ。`catalog/namespace.rs` の `schema_owner_tenants_in`）。定義・要求に属さない世代（旧レイアウトを含む）は `orphan_generations.rs` が（名前, 世代）の掃除要求へ登録し、削除は掃除ジョブ（#3949）が行う。
+- 動かさない構成は、注入集合なし・読み取りレプリカ・空の注入集合（全消去を避ける fail-closed）。commit は表世代の bump も足跡も付けず、他テナントの明示 Tx を `40001` にしない。保存の失敗が上限を超えたら固定文言を 1 回出して今回の起動の掃除を諦め、再開走査を塞がない。
+- 新しく加わった文脈の最初の印は次の `REFRESH ... WITH DATA` が立てる（それまでは初回の `55000`）。
+- 新設テスト: `core/matview_startup_sweep_tests.rs`（3 テナントの回収と不変・戻した文脈の `55000`・分割 commit・途中停止の収束・失敗と諦め・順序・優先順・明示 Tx の `40001`・SCHEMA 配下・孤児の世代と定義なしの旧レイアウト）。既存の固定テスト（`removed_context_old_entity_is_invisible_to_executors`・再開走査のテスト）はアサーションを変えず、コメントだけ結線済みの記述に更新した。
+- 対象外: 一意性の有効性の鍵への世代の組み込みは対応しない（#3948 の決定に従う）、定期の文脈の掃除・掃除の再開位置の永続化は対応しない（理由は設計記録の 5.2）。
+
 ## Issue #3948: `REFRESH ... WITH NO DATA` を世代の更新と掃除要求の書き込みに置き換える
 
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。`WITH NO DATA` の txn が書く物を、新しい世代・初期の版・`populated = false` の定義と、旧世代の掃除要求 1 件に限った（`retire_generation_for_no_data_in_txn`・`lineage::advance_generation_in_txn`）。全文脈の旧実体・印・一意性の状態は同期で消さず、実体量・文脈数が実行者の所要時間に乗らない。commit の後は全文脈が固定文言の `55000`、旧世代は掃除ジョブ（#3949）が消す。
