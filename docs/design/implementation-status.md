@@ -3184,4 +3184,12 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テストと照合シナリオのみ。production コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 追加: engine の結合テスト `sql40_default_privileges_txn_sequence`、PG17 照合シナリオ `default_acl_implicit_sequence.scn`。`ADD COLUMN` の不適用の固定に `intentional` の注記。
 - 結論: `CREATE TABLE` の形は PG17 と一致、`ADD COLUMN` は既定 ACL を適用しない意図的な差（fail-closed）。
-- 対象外: `ADD COLUMN` へ既定 ACL を適用して PG17 へ揃える実装は対応しない（別 Issue の候補・未起票）。既存行の差は #3800、IDENTITY の変更は #3712。
+- 対象外: `ADD COLUMN` へ既定 ACL を適用して PG17 へ揃える実装は対応しない（別 Issue の候補・未起票）。既存行の差は #3800、IDENTITY の変更は意図的な拒否（「#3712 の決定記録」）。
+
+**Issue #3712（docs(design): Tx 内の既存列の IDENTITY 変更と NoSQL 表の ADD COLUMN SERIAL・IDENTITY の扱いを決める。親 #3533。SQL-80・TABLE-24 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3712 の決定記録」）**: 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。
+
+- オーナー決定（Issue #3712 に記録）の反映: (a) 既存列の IDENTITY 変更は意図的な拒否（需要が出たら再起票）、(b) 採番方式以外の表への `ADD COLUMN SERIAL|IDENTITY` は `0A000` を維持（受理は NoSQL 挿入採番の確認後に別 Issue。未起票）。
+- 注記: 拒否固定テスト 2 件の `intentional:` に `docs/design/explicit-transaction.md` を加えた。`tracked: #3712` の注記はリポ内に無く、付け替えは無い。
+- 追加: Tx 内の (a) の拒否固定テスト 3 件（`sql80_txn_add_column_serial.rs`）。`is_alter_column_identity_action` を常に偽にすると 3 件とも失敗することを確かめた（変更は戻した）。
+- 照合表の埋め戻しの行: PG17 は流さず、受け皿を #3533 へ付け替えた。
+- 対象外: (b) の受理は対応しない（意図的な拒否として維持）。(a) も対応しない。
