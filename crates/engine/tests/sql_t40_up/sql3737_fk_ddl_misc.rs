@@ -244,11 +244,10 @@ fn trigger_body_follows_dropped_retyped_and_created_tables() {
     }
 }
 
-/// B2: `UPDATE OF` に同じ Tx で追加した列を指す形は到達できない。SCHEMA 配下の表の `ADD COLUMN` は Issue #3747 で Tx 内でも
-/// 受理され、その後の `CREATE TRIGGER` は固定文言の `0A000`。追加前の列を指す `CREATE TRIGGER ... UPDATE OF q` は `42703`（autocommit でも同じ）。
-// tracked: #3699
+/// B2: `UPDATE OF` に同じ Tx で追加した列を指す形は、`ADD COLUMN` の後の `CREATE TRIGGER` が受理される（Issue #4028）。
+/// 追加前の列を指す `CREATE TRIGGER ... UPDATE OF q` は `42703`（autocommit でも同じ）。
 #[test]
-fn update_of_a_column_added_in_the_same_tx_is_unreachable() {
+fn update_of_a_column_added_in_the_same_tx_is_accepted() {
     let alter = "ALTER TABLE s.t ADD COLUMN q INTEGER";
     let trg = "CREATE TRIGGER a_of AFTER UPDATE OF q ON s.t FOR EACH ROW EXECUTE FUNCTION rec()";
     let in_tx = with_world("updof", Ddl::Never, &[], |core, s, txn| {
@@ -261,11 +260,9 @@ fn update_of_a_column_added_in_the_same_tx_is_unreachable() {
         let t = tx(core, "alice", s, &mut txn2, trg);
         (brief(&a), st, brief(&t), brief(&a_trg))
     });
-    // Issue #3747: SCHEMA 配下の表の `ADD COLUMN` は Tx 内で受理され、その直後の SCHEMA 配下の表への
-    // `CREATE TRIGGER` は固定文言の `0A000`（Tx は `Failed`）。
     assert!(in_tx.0.starts_with("AlterTable("), "{}", in_tx.0);
-    assert!(in_tx.3.starts_with("0A000:"), "{}", in_tx.3);
-    assert_eq!(in_tx.1, TransactionStatus::Failed);
+    assert!(in_tx.3.starts_with("CreateTrigger("), "{}", in_tx.3);
+    assert_eq!(in_tx.1, TransactionStatus::InTransaction);
     assert!(in_tx.2.starts_with("42703:"), "{}", in_tx.2);
     // autocommit でも、列が無いうちは同じ 42703。
     let (core, _g) = crate::sql3737_txn_update_delete_triggers::new_core("sql3737-updof-auto");

@@ -155,6 +155,22 @@ fn map_drop_table_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSu
     }
 }
 
+/// 権限・ポリシー・トリガ・行セキュリティの DDL（SCHEMA 配下）の SCHEMA 生存確認の失敗を写す（Issue #4028）。
+///
+/// SCHEMA の不在（`TableNotFound`）だけを `UndefinedObject` の番兵にし、呼び出し元が USAGE を判定せずに本体へ渡す。
+/// 中断は `57014`、それ以外は内部エラー（fail-closed）。
+fn map_security_ddl_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        _ => internal(),
+    }
+}
+
 /// txn の `DROP VIEW`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #4020）。
 ///
 /// SCHEMA の不在（`TableNotFound`）だけを `UndefinedObject` の番兵にし、呼び出し元が USAGE を判定せずに本体へ渡す
@@ -1266,6 +1282,16 @@ fn check_prepared_portal_after_ddl_inner(
         }
         None => txn.has_ddl(),
     };
+    // Bind が DDL より前の portal は `#` キーが DDL 前の解決のままのため、権限系 DDL を拒否する（P0）。
+    if stale
+        && txn.has_relation_ddl()
+        && !super::txn_security_ddl::security_ddl_relation_keys(parsed.peel_session_route())
+            .is_empty()
+    {
+        return Err(SqlSurfaceError::transaction_feature_not_supported(
+            "the portal was bound before DDL in this transaction; bind it again",
+        ));
+    }
     let enforced = check_extended_enforced_after_ddl(session, txn, parsed);
     if !(stale
         || enforced.is_err()
@@ -1585,6 +1611,60 @@ impl EngineCore {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "DROP TABLE ... CASCADE that drops a materialized view is not supported for tables inside a schema in a transaction block yet",
             ));
+        }
+        Ok(())
+    }
+
+    /// Tx 内の権限・ポリシー・トリガ・行セキュリティの DDL の対象 SCHEMA を write txn 上で判定し直す（Issue #4028。
+    /// SQL-80 のポインタ。`txn_security_ddl.rs` の各腕から、writer 取得後・DDL の印を立てる前に呼ばれる）。
+    /// `keys` のうち SCHEMA 配下（`#`）の関係について、SCHEMA ごとに生存と USAGE を
+    /// [`Self::recheck_schema_target_in_write_txn`] で判定する（所有者ゲートは持たない）。
+    /// 不在の SCHEMA は USAGE を判定せず本体へ渡し、その SCHEMA の関係が write txn に残っていれば内部エラーにする。
+    pub(super) fn recheck_security_target_schemas_in_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        txn: &SessionTransaction<'_>,
+        keys: &[&str],
+    ) -> Result<(), SqlSurfaceError> {
+        use crate::catalog::namespace::RelationKey;
+        let owned: Vec<String> = keys
+            .iter()
+            .filter(|k| is_schema_key(k))
+            .map(|k| (*k).to_string())
+            .collect();
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let write_txn = txn.write_txn().ok_or_else(internal)?;
+        for (schema_id, key) in drop_target_schema_keys(&owned) {
+            match self.recheck_schema_target_in_write_txn(
+                ctx,
+                session,
+                write_txn,
+                key,
+                SchemaTargetRecheck {
+                    require_create: false,
+                    missing: map_security_ddl_schema_recheck_error,
+                },
+            ) {
+                Ok(()) => {}
+                Err(SqlSurfaceError::UndefinedObject { .. }) => {
+                    for n in &owned {
+                        let same = matches!(
+                            RelationKey::parse(n),
+                            Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
+                        );
+                        if same
+                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                                .map_err(|_| internal())?
+                        {
+                            return Err(internal());
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -2140,7 +2220,7 @@ impl EngineCore {
                             "ROW LEVEL SECURITY is not supported for temporary tables",
                         ));
                     }
-                    return self.execute_row_security_in_txn(ctx, txn, rs);
+                    return self.execute_row_security_in_txn(ctx, session, txn, rs);
                 }
                 if let crate::sql::allowlist::ValidatedAlterTable::SetSchema(ss) = stmt {
                     return self.execute_set_schema_in_txn(ctx, session, txn, stmt, ss);

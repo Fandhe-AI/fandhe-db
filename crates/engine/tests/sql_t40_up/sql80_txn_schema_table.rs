@@ -359,10 +359,9 @@ fn foreign_key_to_a_public_table_is_the_same_denial_as_autocommit() {
 }
 
 /// P0: `search_path = s, public` で `public.t` が確定済みのとき、同じ Tx で `s.t` を作った後の未修飾名は
-/// `s.t` へ解決され、`public.t` は変わらない。`GRANT` は `0A000`（`42501` の形もある。受け皿 #3699）。
+/// `s.t` へ解決され、`public.t` は変わらない。`GRANT` の解決は `sql4028_security_ddl` が固定する。
 /// `ALTER TABLE t ADD COLUMN` は Issue #3747 で受理し `s.t` だけに当たる。`DROP TABLE t` は Issue #3746 で受理し、
 /// `s.t` だけが消えて `public.t` は残る（後続文は閉じる。`sql3746_*` が固定する）。
-// tracked: #3699
 #[test]
 fn later_statements_never_touch_the_public_table_of_the_same_name() {
     let (core, _g) = new_core("sql3607-resolve");
@@ -372,23 +371,6 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
         "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT)",
     );
     auto_ok(&core, "INSERT INTO public.t (id, body) VALUES (100, 'pub')");
-    {
-        let sql = "GRANT SELECT ON t TO PUBLIC";
-        let mut txn2 = core.new_session_transaction();
-        let mut session2 = ddl_session();
-        begin(&core, &mut session2, &mut txn2);
-        tx_ok(
-            &core,
-            &mut session2,
-            &mut txn2,
-            "SET search_path TO s, public",
-        );
-        tx_ok(&core, &mut session2, &mut txn2, CREATE_ST);
-        // `GRANT` は対象の解決後の権限判定で `42501` になる形もある（どちらも拒否で、`public.t` へは当たらない）。
-        let code = tx_code(&core, &mut session2, &mut txn2, sql);
-        assert!(["0A000", "42501"].contains(&code), "{sql}: {code}");
-        tx_ok(&core, &mut session2, &mut txn2, "ROLLBACK");
-    }
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
