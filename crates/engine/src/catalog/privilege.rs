@@ -39,8 +39,8 @@ pub(crate) use apply::{
 pub(crate) use default_acl::{put_default_acl_init_in_txn, put_default_acl_row_in_txn};
 #[allow(unused_imports)] // 判定側（`sql::object_privilege`・テスト）が使う。
 pub(crate) use function::{
-    function_privileges_in_txn, list_acl_initialized_functions_in_txn, mark_acl_initialized_in_txn,
-    remove_function_acl_in_txn,
+    denied_function_keys_in_txn, function_privileges_in_txn, list_acl_initialized_functions_in_txn,
+    mark_acl_initialized_in_txn, remove_function_acl_in_txn,
 };
 pub(crate) use owner::list_owners_for_tenant_in_txn;
 pub(crate) use schema::{remove_schema_acl_in_txn, schema_privileges_in_txn};

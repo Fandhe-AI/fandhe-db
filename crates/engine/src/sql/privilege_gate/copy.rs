@@ -11,7 +11,7 @@
 //! - `TO` 形はトークン走査の参照先に `inner.table_name()` を加える（テーブル形は `FROM` を持たないため）。
 //! - 現在ロール未束縛・運用者権限のセッションは何もしない（従来と同一）。`Some(0)` は拒否する。
 //! - 一時表（セッションの所有物）は呼び出し元が本ゲートの手前で分岐するので対象外。
-//! - ACL は明示 Tx では `BEGIN` 時のスナップショットで照会し（`read_snap`）、検証済みの対象表が照会で
+//! - ACL は明示 Tx では `BEGIN` 時のスナップショットで照会し（`acl_src`）、検証済みの対象表が照会で
 //!   見つからなければ `42P01` で拒否する（`read.rs` の `require_relations_bits` の規則をそのまま使う）。
 //! - 列単位の付与（Issue #2083。`columns.rs`）: `FROM` は列リストの列への INSERT、`TO` のテーブル形は列リスト
 //!   （省略時は全列）への SELECT、問い合わせ形は単一 relation なら名指しした列への SELECT（それ以外は全列）。
@@ -56,7 +56,7 @@ pub(crate) fn require_copy_privileges(
     session: &SessionState,
     stmt: &CopyStatement,
     resolved_tokens: &[Token],
-    read_snap: Option<&redb::ReadTransaction>,
+    acl_src: super::read::AclSource<'_>,
 ) -> Result<(), SqlSurfaceError> {
     let required_bits = copy_required_bits(stmt);
     let principal = Principal::from_session(session);
@@ -120,7 +120,7 @@ pub(crate) fn require_copy_privileges(
         &principal,
         &wants,
         resolved_tokens,
-        read_snap,
+        acl_src,
         &verified,
     )
 }
