@@ -14,8 +14,8 @@
 //! `CREATE OR REPLACE VIEW`（#3701）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（#3703）。
 //! SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`（#4020）、`CREATE SEQUENCE`・`DROP SEQUENCE`（#4021）、`ALTER SEQUENCE`（#4022）・SCHEMA 配下の `DROP TYPE`（#4023）は受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
 //! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`、
-//! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（確定済みカタログと
-//! write txn の内容が食い違いうる形）。マテリアライズドビューは `core.rs` の入口が `0A000` で拒否する。
+//! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`
+//! （関数・guarded・削除・SCHEMA の DDL の後。`view_precheck_blocked`）。マテリアライズドビューは `core.rs` の入口が `0A000` で拒否する。
 //!
 //! SEQUENCE の採番状態は非トランザクション性を保つ（ROLLBACK しても採番済みの値は戻らない）。`RESTART` の後の
 //! 同じ Tx の採番は共有メモリでなく Tx カーソル（`storage::txn_sequence`）で行い、COMMIT でだけ状態行へ書き戻す。
@@ -78,8 +78,8 @@ fn relations_read_a_view_in_txn(
 }
 
 /// write txn の Describe から見えない・名前の結線が未対応の状態を積んだ Tx か。
-/// 真なら、DDL 後の事前検査は writer を取る前に固定文言の `0A000` で拒否する。
-fn view_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
+/// 真なら、DDL 後の事前検査（VIEW・要素つき `CREATE SCHEMA`）は writer を取る前に固定文言の `0A000` で拒否する。
+pub(super) fn view_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
     txn.has_function_ddl() || txn.has_guarded_ddl() || txn.ddl_removed() || txn.ddl_schema_changed()
 }
 
@@ -337,8 +337,8 @@ impl EngineCore {
             ParsedSql::CreateSchema(stmt) => {
                 require_ddl(session, DdlStatementKind::CreateSchema)?;
                 if !stmt.elements.is_empty() {
-                    // 要素つき作成は SCHEMA と配下の関係を 1 文の中で作る。要素の名前解決（他の SCHEMA・
-                    // `search_path`）は確定済みカタログを読むため、DDL を積む前に限って受理する（Issue #3554）。
+                    // 要素つき作成は SCHEMA と配下の関係を 1 文の中で作る。DDL 後は write txn を読んで解決し、
+                    // `view_precheck_blocked` の形だけ `0A000` で拒否する。
                     let outcome =
                         self.execute_create_schema_with_elements_in_txn(ctx, session, txn, stmt)?;
                     return Ok(SqlOutcome::CreateSchema(outcome));

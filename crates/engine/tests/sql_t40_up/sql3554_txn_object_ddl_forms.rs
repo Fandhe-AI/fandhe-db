@@ -4,8 +4,8 @@
 //!
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、4 つの形が共有 write txn 上で autocommit と同じ
 //! 本体（`*_in_txn`）を通り、COMMIT で確定・ROLLBACK・`ROLLBACK TO` で痕跡なし（SEQUENCE は採番状態が非
-//! transactional）になることを固定する。DDL を積んだ後の `CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`、
-//! matview を含む SCHEMA の `CASCADE`、RESTART の後の採番は `0A000` の fail-closed のまま残す（受け皿は
+//! transactional）になることを固定する。SCHEMA・関数・guarded・removed の DDL の後の要素つき `CREATE SCHEMA`
+//! （受理は `sql3825_*`）、DDL を積んだ後の `CREATE OR REPLACE VIEW` の一部、matview を含む SCHEMA の `CASCADE`、RESTART の後の採番は `0A000` の fail-closed のまま残す（受け皿は
 //! #3533・#3555）。3 テナント（alice・bob・carol）で、他テナントのビュー・SEQUENCE・SCHEMA・行に影響せず、
 //! エラーにも現れないことも固定する。
 
@@ -548,7 +548,7 @@ fn schema_elements_with_another_owner_are_rejected_even_for_a_role_created_in_th
     rollback(&core, &mut session, &mut txn);
 }
 
-// tracked: #3533
+// tracked: #3700
 #[test]
 fn schema_elements_after_ddl_are_rejected_fail_closed() {
     let (core, _g) = new_core("sql3554-schema-elements-after-ddl");
@@ -885,7 +885,7 @@ fn set_default_nextval_after_restart_draws_from_the_restarted_position() {
     assert_eq!(column_n(&core), vec![1, 2, 1]);
 }
 
-// tracked: #3533
+// tracked: #3713
 #[test]
 fn view_replace_and_schema_with_elements_are_rejected_after_create_function_in_the_txn() {
     let (core, _g) = new_core("sql3554-after-function");
