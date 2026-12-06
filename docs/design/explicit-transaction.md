@@ -4958,3 +4958,32 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - 比較の基準: 同じ表の DDL を autocommit で先に確定させた世界。`search_path = s, public`／`public, s` の両方で、COMMIT 後の権限・ポリシー・トリガの有無が一致する。共有 public 表へのトリガは autocommit でも `0A000`（両者一致を確認）。
 - テスト: `sql_t40_up/sql4028_security_ddl.rs`（オラクル一致・`UPDATE OF`・後続文・SAVEPOINT・USAGE の取り消し・Bind 済み portal の拒否）。既存の固定 3 件（`sql3737_fk_ddl_misc`・`sql3982_roles`・`sql80_txn_schema_table`）を受理の挙動へ更新し、`tracked: #3699` を外した。
 - 対象外: `OWNER TO` と関数のキー（#3699）、後続文の受理（#3713）、同じ Tx の `GRANT USAGE` 直後の修飾名の解決（#3700）。
+
+## #4031 の整理記録（Tx 内の SCHEMA 配下の DDL の残る拒否と tracked 注記の解消。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+### 付け替え表
+
+| テスト | 旧注記 | 新注記 | 理由 |
+| ------ | ------ | ------ | ---- |
+| `sql3726` `added_only_mark_survives_rollback_to` | `#3699` | `#3700` | `CREATE SCHEMA` 直後の許可リスト外の DDL |
+| `sql3748_rejections`（3 件） | `#3699, ...` | `#3700, ...` | 同上（`#3713`・`#4036` は維持） |
+| `sql3748_rewind` `rollback_to_does_not_widen_what_is_accepted` | `#3699` | `#3700` | 同上 |
+| `sql80_txn_object_ddl`（2 件） | `#3699` | `#3700`（guarded を含む方は `#3713` も） | 同上 |
+| `sql80_txn_schema_enum`（2 件） | `#3714, #3533` | `#3714` | ENUM 型の列は #3714 の受入基準が担う |
+| `sql3739_txn_insert_trigger_entries`・`wire_sql3739` | `#3533` | なし | 陽性対照の `ALTER TABLE` は受理済み（#3747）。残る `3F000` はテナント境界の意図的な挙動 |
+
+過去の記録（本文中の `#3699` の言及）は書き換えない。本節の時点で `tracked: #3699` の注記行は 0 件。
+
+### 結線しない形
+
+- 拒否する形: 表・索引・関数の DDL を積んだ Tx での、SCHEMA 配下の関数（`DROP FUNCTION`・関数への `GRANT`・トリガ関数）と `OWNER TO` の対象。
+- 入口・SQLSTATE: 簡易・拡張とも `0A000`。簡易は固定文言（`DDL on relations inside a schema is not supported after table or function DDL inside a transaction block yet`）、拡張は Parse 側の許可ゲートの文言。名前・存在を含まない。
+- 理由: 関数の未修飾名の解決は write txn の重ね見に結線されておらず、確定済みカタログが別の SCHEMA の同名の関数へ誤解決しうる。fail-open を避ける安全弁として意図的に拒否する。
+- 比較対象との差: autocommit と DDL を積まない Tx は受理する。PostgreSQL 17 も受理する（既知の差）。
+- 固定: `sql_t40_up/sql4031_rejections.rs`。関連する既存の `intentional:` は `sql3725`・`sql4024`・`sql4028` の各テストに残る。
+
+### 3 テナント・突合・対象外
+
+- 3 テナントの越境の表駆動テストは本 Issue では未実装（対象外に記載）。
+- `check_issue_closeout.sh 3699` は自動運転ではネットワーク・承認の都合で未実行（未検証）。親 #3699 の close 前に人が実行する。
+- 対象外: `CREATE SCHEMA` 直後の後続文は #3700（#4042 が最終仕分け）、ENUM 型は #3714、`DROP EXPRESSION` は #3715、後続文の受理は #3713・#4036、SCHEMA 配下のマテビューは #3533。

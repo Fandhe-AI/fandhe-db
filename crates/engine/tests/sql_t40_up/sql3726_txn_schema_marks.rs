@@ -86,7 +86,7 @@ fn assert_schema_gate<'a>(
 }
 
 /// 空の SCHEMA を足しただけの Tx は Issue #3748 で INSERT・SELECT を受理する。印が残ることは、まだ閉じている
-/// 形（SCHEMA 以外の DDL。受け皿は #3699）の拒否で観測する。
+/// 形（SCHEMA 以外の DDL。受け皿は #3700）の拒否で観測する。
 const STILL_CLOSED_DDL: &str = "CREATE SEQUENCE q3726";
 
 /// 印を観測する。`added` の形は受理側（`accepted`）を確かめた後、閉じたままの DDL を拒否する。削除・改名側の形は
@@ -155,7 +155,7 @@ fn pattern_c(schema_ddl: &str) {
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
-// tracked: #3699
+// tracked: #3700
 #[test]
 fn added_only_mark_survives_rollback_to() {
     for sql in ADDED_FORMS {

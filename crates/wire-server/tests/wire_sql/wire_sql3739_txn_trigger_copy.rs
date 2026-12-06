@@ -989,8 +989,7 @@ fn foreign_transcript(kind: &str, stmt: &str, is_copy: bool, explicit: bool) -> 
 
 /// 他テナントの SCHEMA を指す INSERT・COPY・ALTER TABLE は、DDL 済みの明示 Tx でも複数文メッセージでも、誰も持たない
 /// 世界と応答（SQLSTATE・文言・`ReadyForQuery` の状態・`CopyInResponse` の有無）が一致する（`3F000`）。alice 自身が
-/// 持つ世界（陽性対照）では INSERT・COPY は通り、ALTER は Tx 内の SCHEMA 配下の DDL として既知の拒否になる。
-// tracked: #3533
+/// 持つ世界（陽性対照）では INSERT・COPY は通り、ALTER も受理される（#3747）。
 #[test]
 fn statements_naming_a_foreign_schema_look_missing_over_the_wire() {
     for (name, stmt) in FOREIGN_STMTS {

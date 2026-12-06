@@ -1,7 +1,7 @@
 //! 空の SCHEMA を足しただけの Tx で閉じたままの形（SQL-80・TABLE-27 のポインタ、Issue #3748。親 #3700）の結合テスト。
 //!
 //! 開く形は `sql3748_matrix.rs` が固定する。ここでは「立っている印がすべて結線済みの文だけ通す」範囲を超えて開いて
-//! いないことを、固定文言の `0A000`（名前・存在・件数を含まない）で確かめる。受け皿は、表・型以外の DDL（#3749 で `CREATE TABLE`・`CREATE TYPE` は受理）が #3699、
+//! いないことを、固定文言の `0A000`（名前・存在・件数を含まない）で確かめる。受け皿は、表・型以外の DDL（#3749 で `CREATE TABLE`・`CREATE TYPE` は受理）が #3700、
 //! データ変更 CTE・CTAS が #4036、権限系 DDL が #3713。結合 DML は #4035 で受理した（閉じたままの形は `sql4035_rejections.rs`）。
 
 use crate::sql3748_common::{base_world, session_for, tx_as, tx_ok, verdict, wire_ext};
@@ -30,11 +30,11 @@ fn closed(text: &str) -> String {
 }
 
 /// `CREATE SCHEMA s` の後に閉じたままの形（SCHEMA 以外の DDL・権限系 DDL・データ変更 CTE・CTAS）。
-// tracked: #3699, #3713, #4036
+// tracked: #3700, #3713, #4036
 #[test]
 fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
     for stmt in [
-        // 表・型以外の DDL（`CREATE TABLE`・`CREATE TYPE` は #3749 で受理。受け皿は #3699）
+        // 表・型以外の DDL（`CREATE TABLE`・`CREATE TYPE` は #3749 で受理。受け皿は #3700）
         "CREATE VIEW v AS SELECT id FROM t",
         "CREATE SEQUENCE sq",
         "CREATE INDEX ti ON t (body)",
@@ -52,7 +52,7 @@ fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
 }
 
 /// 閉じた形の文言は、対象の表の有無・テナントによらず一致する（名前・存在・件数を含めない）。
-// tracked: #3699
+// tracked: #3700
 #[test]
 fn the_rejection_text_does_not_depend_on_the_target() {
     for tpl in [
@@ -94,7 +94,7 @@ fn the_rejection_text_does_not_depend_on_the_target() {
 }
 
 /// 閉じた形は拡張クエリでも同じ。Parse の段で拒否される形は Parse の失敗、通る形は Execute で固定文言になる。
-// tracked: #3699, #3713
+// tracked: #3700, #3713
 #[test]
 fn closed_forms_stay_closed_for_the_extended_protocol() {
     for stmt in ["CREATE VIEW v AS SELECT id FROM t", "CREATE ROLE rx"] {

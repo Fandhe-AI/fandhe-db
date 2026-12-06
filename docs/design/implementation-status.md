@@ -3207,3 +3207,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql4028_security_ddl.rs`（オラクル一致）と既存の固定 3 件の更新。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4028 の実装記録」。
 - 対象外: `OWNER TO`・関数のキーは #3699、後続文の受理は #3713、同じ Tx の `GRANT USAGE` 直後の修飾名は #3700。
+
+### #4031 Tx 内の SCHEMA 配下の DDL の残る拒否を記録し tracked 注記を解消する（SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- 変更: `tracked: #3699` の注記 7 件を #3700（`CREATE SCHEMA` 直後の後続文）へ付け替え、`tracked: #3533` のうち受理済みの 2 件（`sql3739`・`wire_sql3739`）の注記を外し、ENUM 型の 2 件を `tracked: #3714` に絞った。`git grep` の D2 の注記行は 0 件。拒否固定のアサーションは不変。
+- 新設: `sql_t40_up/sql4031_rejections.rs`（SCHEMA 配下の関数キー・`OWNER TO` の意図的な拒否の固定。`intentional:` 付き）。
+- 記録: `docs/design/explicit-transaction.md`「#4031 の整理記録」。
+- 対象外: 3 テナントの越境の表駆動テスト（#3699 の受理の各形）は未実装。`CREATE SCHEMA` 直後の後続文は #3700（最終仕分けは #4042）、ENUM 型は #3714、`DROP EXPRESSION` は #3715。
