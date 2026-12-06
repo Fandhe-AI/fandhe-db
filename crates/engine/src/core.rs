@@ -27478,10 +27478,14 @@ fn copy_sql_calls_schema_fn(sql: &str) -> bool {
     match tokens.get(1) {
         // `COPY (query) ...`: 問い合わせ部（と後続のオプション）を調べる。
         Some(Token::Punct('(')) => (2..tokens.len()).any(|i| match tokens.get(i) {
-            Some(Token::Ident(name)) if is_schema_name(name) => !matches!(
-                i.checked_sub(1).and_then(|j| tokens.get(j)),
-                Some(Token::Ident(prev)) if prev.eq_ignore_ascii_case("AS")
-            ),
+            // 関数形（直後が `(`）は `AS` の後でも常に拒否する。
+            Some(Token::Ident(name)) if is_schema_name(name) => {
+                matches!(tokens.get(i + 1), Some(Token::Punct('(')))
+                    || !matches!(
+                        i.checked_sub(1).and_then(|j| tokens.get(j)),
+                        Some(Token::Ident(prev)) if prev.eq_ignore_ascii_case("AS")
+                    )
+            }
             Some(Token::QualifiedIdent { name, .. }) if is_schema_name(name) => {
                 matches!(tokens.get(i + 1), Some(Token::Punct('(')))
             }

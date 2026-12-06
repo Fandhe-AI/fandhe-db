@@ -265,6 +265,8 @@ fn extended_copy_stays_closed() {
 fn copy_with_schema_fn_lookalike_is_accepted() {
     for sql in [
         "COPY (SELECT id AS current_schema_log FROM t) TO STDOUT",
+        "COPY (SELECT id AS current_schema FROM t) TO STDOUT",
+        "COPY (SELECT id AS current_schemas FROM t) TO STDOUT",
         "COPY (SELECT id FROM t /* current_schema() */) TO STDOUT",
         "COPY (SELECT id FROM t) TO STDOUT -- current_schemas()",
     ] {
