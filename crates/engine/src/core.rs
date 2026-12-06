@@ -20646,19 +20646,6 @@ impl EngineCore {
                         return Err(e);
                     }
                 };
-                // Issue #4032: SCHEMA 配下へ表・型を作った Tx の `COPY (SELECT ...)` は、`current_schema()`・
-                // `current_schemas()`・裸の `current_schema` が確定済みカタログの古い答えを返しうるため、問い合わせ部にその識別子を含む文を拒否する（fail-closed。
-                // 他の入口の `schema_added_allows` と同じ範囲。識別子・コメント・文字列リテラルの一部には一致させない）。
-                if txn.has_ddl()
-                    && txn.ddl_schema_added_then_populated()
-                    && copy_sql_calls_schema_fn(sql)
-                {
-                    let e = crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
-                        "this statement is not supported after DDL inside a transaction block yet",
-                    );
-                    txn.fail();
-                    return Err(e);
-                }
                 let pin = if txn.has_ddl() { None } else { pin };
                 let result = self.begin_copy_active(ctx, session, txn, sql, pin);
                 if let Err(e) = &result {
@@ -20803,6 +20790,28 @@ impl EngineCore {
         };
         // write txn を借りる解決器をここで手放す（以降の `txn` の可変借用と重ねない。Issue #3748）。
         drop(resolver);
+        // Issue #4032: SCHEMA 配下へ表・型を作った Tx の `COPY (SELECT ...)` は、`current_schema()`・`current_schemas()`・
+        // 関数として評価される裸の `current_schema` が確定済みカタログの古い答えを返しうるため拒否する（fail-closed。
+        // 他の入口の `schema_added_allows` と同じ範囲）。名前解決済みのトークン列で判定し、参照表に同名の列があれば列参照として受理する。
+        if txn.has_ddl()
+            && txn.ddl_schema_added_then_populated()
+            && copy_tokens_call_schema_fn(&copy_tokens, |name| {
+                crate::sql::txn_overlay::table_schema_overlaid(&self.storage, name)
+                    .map(|schema| {
+                        schema
+                            .columns
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case("current_schema"))
+                    })
+                    .unwrap_or(false)
+            })
+        {
+            return Err(
+                crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                    "this statement is not supported after DDL inside a transaction block yet",
+                ),
+            );
+        }
         // `COPY FROM`（書き込み）の検証・schema lookup は読み取りではないので読み取り集合へ記録しない
         // （記録すると write-only の COPY が先行 read 扱いになり、BEGIN 後の可視 commit で `40001` に
         // なる。#2405。`LOCK TABLE` の存在確認・INSERT の writer 先取りと同じ扱い）。関数末尾まで有効。
@@ -27457,42 +27466,47 @@ pub(super) struct ReplaceViewPlan {
     pub(super) appends_columns: bool,
 }
 
-/// `COPY (query) ...` の問い合わせ部が `current_schema`・`current_schemas` の識別子トークンを含むか
-/// （Issue #4032）。関数形（`current_schema()`）に加え、binder が関数として評価する裸の `current_schema`
-/// （`(current_schema)` を含む）も拾う。`AS` 直後の別名・`.` 直後の修飾列・`FROM` 直後の表参照は除外し、それ以外の裸の識別子は
-/// 列参照との区別が付かないので拒否側に倒す（fail-closed）。
-/// 表形式の `COPY <表> [(列, ...)] ...` は式を持たないので、対象表名・列リストが同名でも一致させない。
-/// コメント・文字列リテラル・長い識別子の一部には一致しない。字句解析に失敗した文は「含む」とみなす。
-fn copy_sql_calls_schema_fn(sql: &str) -> bool {
+/// 名前解決済みの `COPY (query) ...` の字句列の問い合わせ部が、`current_schema`・`current_schemas` を関数として
+/// 評価しうるか（Issue #4032）。関数形（`current_schema()`・`pg_catalog.current_schema()`）は常に真。
+/// 裸の `current_schema`（`(current_schema)` を含む）は binder が関数として評価するので、`AS` 直後の別名・`.` 直後の
+/// 修飾列・`FROM` 直後の表参照、および参照表（`table_has_col` が真を返す表）に同名の列がある場合の列参照を除いて真
+/// （列参照との区別が付かないものは拒否側に倒す。fail-closed）。
+/// 表形式の `COPY <表> [(列, ...)] ...` は式を持たないので偽。コメント・文字列リテラル・長い識別子の一部には一致しない。
+fn copy_tokens_call_schema_fn(
+    tokens: &[crate::sql::lexer::Token],
+    table_has_col: impl Fn(&str) -> bool,
+) -> bool {
     use crate::sql::lexer::Token;
-    let Ok(tokens) = crate::sql::lexer::tokenize(sql) else {
-        return true;
-    };
-    match tokens.get(1) {
-        // `COPY (query) ...`: 問い合わせ部（と後続のオプション）の識別子を調べる。
-        Some(Token::Punct('(')) => {
-            let is_target = |t: &Token| {
-                matches!(t, Token::Ident(n)
-                    if n.eq_ignore_ascii_case("current_schema")
-                        || n.eq_ignore_ascii_case("current_schemas"))
-            };
-            (2..tokens.len()).any(|i| {
-                if !tokens.get(i).is_some_and(is_target) {
-                    return false;
-                }
-                // 関数形（直後が `(`）は常に関数呼び出し。
-                if matches!(tokens.get(i + 1), Some(Token::Punct('('))) {
-                    return true;
-                }
-                // 裸の識別子は、`AS` 直後の別名・`.` 直後の修飾列・`FROM` 直後の表参照だけを除外する。
-                let prev = i.checked_sub(1).and_then(|j| tokens.get(j));
-                !matches!(prev, Some(Token::Punct('.')))
-                    && !matches!(prev, Some(Token::Keyword(crate::sql::lexer::Keyword::From)))
-                    && !matches!(prev, Some(Token::Ident(a)) if a.eq_ignore_ascii_case("as"))
-            })
-        }
-        // 表形式（式なし）。
-        Some(_) => false,
-        None => true,
+    if !matches!(tokens.get(1), Some(Token::Punct('('))) {
+        return false;
     }
+    let is_target = |n: &str| {
+        n.eq_ignore_ascii_case("current_schema") || n.eq_ignore_ascii_case("current_schemas")
+    };
+    let next_is_paren = |i: usize| matches!(tokens.get(i + 1), Some(Token::Punct('(')));
+    let mut col_known: Option<bool> = None;
+    (2..tokens.len()).any(|i| match tokens.get(i) {
+        // `pg_catalog.current_schema()` 等の修飾付き関数呼び出し。`t.current_schema`（`(` が続かない）は修飾列。
+        Some(Token::QualifiedIdent { name, .. }) => is_target(name) && next_is_paren(i),
+        Some(Token::Ident(n)) if is_target(n) => {
+            if next_is_paren(i) {
+                return true;
+            }
+            let prev = i.checked_sub(1).and_then(|j| tokens.get(j));
+            if matches!(prev, Some(Token::Punct('.')))
+                || matches!(prev, Some(Token::Keyword(crate::sql::lexer::Keyword::From)))
+                || matches!(prev, Some(Token::Ident(a)) if a.eq_ignore_ascii_case("as"))
+            {
+                return false;
+            }
+            // 参照表に同名の列があれば列参照（binder は列を優先する）。
+            let is_col = *col_known.get_or_insert_with(|| {
+                crate::sql::search_path::resolved_relation_names(tokens)
+                    .iter()
+                    .any(|t| table_has_col(t))
+            });
+            !is_col
+        }
+        _ => false,
+    })
 }
