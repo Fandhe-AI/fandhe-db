@@ -3213,4 +3213,4 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 変更: `tracked: #3699` の注記 7 件を #3700（`CREATE SCHEMA` 直後の後続文）へ付け替え、`tracked: #3533` のうち受理済みの 2 件（`sql3739`・`wire_sql3739`）の注記を外し、ENUM 型の 2 件を `tracked: #3714` に絞った。`git grep` の D2 の注記行は 0 件。拒否固定のアサーションは不変。
 - 新設: `sql_t40_up/sql4031_rejections.rs`（SCHEMA 配下の関数キー・`OWNER TO` の意図的な拒否の固定。`intentional:` 付き）。
 - 記録: `docs/design/explicit-transaction.md`「#4031 の整理記録」。
-- 対象外: 3 テナントの越境の表駆動テスト（#3699 の受理の各形）は未実装。`CREATE SCHEMA` 直後の後続文は #3700（最終仕分けは #4042）、ENUM 型は #3714、`DROP EXPRESSION` は #3715。
+- 対象外: 3 テナントの越境の表駆動テスト（#3699 の受理の各形）は本 Issue では対応しない（本 Issue は拒否の記録と注記の整理に限るため。受け皿の Issue は未起票で、起票はユーザー承認制のため親 #3699 の close 前に人が判断する）。`CREATE SCHEMA` 直後の後続文は #3700（最終仕分けは #4042）、ENUM 型は #3714、`DROP EXPRESSION` は #3715。
