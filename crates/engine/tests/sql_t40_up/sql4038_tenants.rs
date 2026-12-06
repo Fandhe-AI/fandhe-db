@@ -2,7 +2,7 @@
 //! 他テナントの行・SCHEMA を動かさないことの固定（SQL-80・TABLE-27 のポインタ、Issue #4038）。
 
 use crate::sql3748_common::{base_world, read, session_for, tx_as, tx_ok};
-use crate::sql4038_reshaped::{observe, Entry, COPY_TEXT, ENTRIES, SCHEMA_TEXT};
+use crate::sql4038_reshaped::{observe, COPY_TEXT, ENTRIES, SCHEMA_TEXT};
 
 const REPR: &[&str] = &[
     "SELECT id FROM t",
@@ -51,7 +51,6 @@ fn empty_drop_rejection_text_does_not_depend_on_other_tenants() {
             assert!(with.ends_with("[Failed]"), "{stmt}: {e:?}: {with}");
         }
     }
-    let _ = Entry::Simple;
 }
 
 /// alice の未コミットの DROP・RENAME は他テナントから見えず、ROLLBACK 後は alice の行・SCHEMA も不変。
