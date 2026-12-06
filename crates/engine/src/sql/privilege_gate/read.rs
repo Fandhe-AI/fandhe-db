@@ -226,7 +226,7 @@ pub(crate) fn require_read_privileges(
         &principal,
         &read_wants(requirement, &names),
         &resolved,
-        snapshot.read_snap,
+        snapshot.acl_src,
         snapshot.parsed_relations,
     )
 }
@@ -262,7 +262,7 @@ pub(crate) fn require_read_privileges_resolved(
         &principal,
         &read_wants(requirement, &names),
         resolved_tokens,
-        scope.read_snap,
+        scope.acl_src,
         scope.parsed_relations,
     )
 }
@@ -492,11 +492,42 @@ fn read_wants(requirement: ReadRequirement, names: &[String]) -> Vec<Want> {
     out
 }
 
+/// ACL ゲートの読み取り元。どの腕も同じ判定（[`evaluate_in_txn`]）へ渡す。
+/// - `Writer` は照会の失敗・不在で `Latest` へ落ちない（同じ Tx の REVOKE・DROP を古い ACL で通さない）。
+/// - `Writer` で判定する呼び出し元は、SCHEMA の解決器も同じ write txn を読むものにそろえる。
+/// - 本番の呼び出し元は `Writer` を渡さない（ゲートが後続文の `0A000` 拒否より前に走るため）。
+#[derive(Clone, Copy)]
+pub(crate) enum AclSource<'a> {
+    /// 最新の確定済みカタログ（照会の時点で read txn を 1 つ開く）。
+    Latest,
+    /// 確定済みスナップショット（明示 Tx の `BEGIN` 時点）。
+    Snapshot(&'a redb::ReadTransaction),
+    /// 共有 write txn（同じ Tx の未 commit の GRANT・REVOKE・作成を含む）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    Writer(&'a redb::WriteTransaction),
+}
+
+impl std::fmt::Debug for AclSource<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Latest => "Latest",
+            Self::Snapshot(_) => "Snapshot",
+            Self::Writer(_) => "Writer",
+        })
+    }
+}
+
+impl<'a> From<Option<&'a redb::ReadTransaction>> for AclSource<'a> {
+    fn from(v: Option<&'a redb::ReadTransaction>) -> Self {
+        v.map_or(Self::Latest, Self::Snapshot)
+    }
+}
+
 /// 通常 SQL の構文解析の結果として権限ゲートへ渡す、参照先の確認の文脈。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ParsedScope<'a> {
-    /// 明示 Tx の読み取り源（`BEGIN` 時点のスナップショット）。無ければ最新の確定カタログ。
-    pub(crate) read_snap: Option<&'a redb::ReadTransaction>,
+    /// ACL と relation の存在確認の読み取り元。
+    pub(crate) acl_src: AclSource<'a>,
     /// 構文解析がカタログで実在を確認した relation 名（ビュー展開前のビュー自身を含む）。
     pub(crate) parsed_relations: &'a [String],
 }
@@ -527,7 +558,7 @@ pub(super) fn require_relations(
     principal: &Principal,
     required_bits: u16,
     candidates: &[String],
-    read_snap: Option<&redb::ReadTransaction>,
+    acl_src: AclSource<'_>,
     parsed_relations: &[String],
 ) -> Result<(), SqlSurfaceError> {
     let wants: Vec<Want> = candidates
@@ -540,7 +571,7 @@ pub(super) fn require_relations(
         principal,
         &wants,
         &[],
-        read_snap,
+        acl_src,
         parsed_relations,
     )
 }
@@ -554,7 +585,7 @@ pub(super) fn require_relations_bits(
     principal: &Principal,
     wants: &[Want],
     tokens: &[Token],
-    read_snap: Option<&redb::ReadTransaction>,
+    acl_src: AclSource<'_>,
     parsed_relations: &[String],
 ) -> Result<(), SqlSurfaceError> {
     let mut names: Vec<String> = Vec::new();
@@ -573,10 +604,9 @@ pub(super) fn require_relations_bits(
     }
     columns::check_explicit_count(wants)?;
     // 明示 Tx（BEGIN 時のスナップショットで解析・実行する経路）では、ACL と relation の存在確認も同じ
-    // スナップショットで引く。最新カタログで引くと、BEGIN 後に別セッションが DROP した表が `None`
-    // （存在しない扱い）になり、旧スナップショットで読めてしまう認可バイパスになる。
-    match read_snap {
-        Some(snap) => evaluate_in_txn(
+    // スナップショットで引く（BEGIN 後に別セッションが DROP した表を旧スナップショットで読ませない）。
+    match acl_src {
+        AclSource::Snapshot(snap) => evaluate_in_txn(
             principal,
             snap,
             tenant,
@@ -585,7 +615,17 @@ pub(super) fn require_relations_bits(
             tokens,
             parsed_relations,
         ),
-        None => {
+        // 失敗・不在でも `Latest` へ落とさない（fail-closed）。
+        AclSource::Writer(w) => evaluate_in_txn(
+            principal,
+            w,
+            tenant,
+            &names,
+            wants,
+            tokens,
+            parsed_relations,
+        ),
+        AclSource::Latest => {
             use redb::ReadableDatabase;
             let rt = storage
                 .db()
@@ -750,7 +790,7 @@ pub(crate) fn require_table_select(
         &principal,
         PRIV_SELECT,
         &[table.to_string()],
-        None,
+        AclSource::Latest,
         &[],
     )
 }

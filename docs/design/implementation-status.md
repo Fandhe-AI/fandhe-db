@@ -3215,3 +3215,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 記録: `docs/design/explicit-transaction.md`「#4031 の整理記録」。
 - 新設: `sql_t40_up/sql4031_tenants.rs`（#3699 の受理の形のうち、役割・関数の前提が要るトリガ・GRANT（`sql4028_*`）を除く 3 テナント越境を 1 つの表駆動テストで固定。bob・carol の断面は不変、alice の応答は他テナントの有無で不変）。
 - 対象外: `CREATE SCHEMA` 直後の後続文は #3700（最終仕分けは #4042）、ENUM 型は #3714、`DROP EXPRESSION` は #3715。
+
+### #3752 SELECT の ACL ゲートを write txn の読み取り元で判定できるようにする（SQL-80・SQL-40 のポインタ。親 #3713）
+
+- 変更: ACL ゲートの読み取り元を `AclSource`（`Latest`／`Snapshot`／`Writer`）にし、判定は既存の `evaluate_in_txn` に一本化。関数 EXECUTE の拒否集合を `denied_function_keys_in_txn` に切り出した。本番の呼び出し元は確定済みの読み取り元のままで、挙動は不変。
+- テスト: `core::acl_write_txn_tests`・`core::acl_write_txn_rewind_tests`（単体）、`sql_t40_up/sql3752_acl_ddl_entry.rs`（結合）。既存テストの期待値は変更なし。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3752 の実装記録」。
+- 対象外: 書き込み系の ACL・後続文の受理・所有者とロールの変更の後は #3713。
