@@ -116,7 +116,7 @@ fn extended_parsed_before_ddl_matches_parsed_after() {
     }
 }
 
-fn implicit_state(case: &Case, target: bool, label: &str) -> (Result<(), String>, String) {
+fn implicit_state(case: &Case, target: bool, label: &str) -> (Result<(), String>, String, String) {
     let (_name, setups, stmt, _) = case;
     let (core, _g) = world(label, false);
     let r = if target {
@@ -129,7 +129,7 @@ fn implicit_state(case: &Case, target: bool, label: &str) -> (Result<(), String>
         }
         implicit(&core, &[stmt], None)
     };
-    (r, state(&core, "alice"))
+    (r, state(&core, "alice"), residue(&core, "alice"))
 }
 
 /// `BEGIN` を含まない複数文メッセージ（暗黙 Tx）。受理はメッセージ一体で確定し、拒否はメッセージ全体が戻る
@@ -137,13 +137,14 @@ fn implicit_state(case: &Case, target: bool, label: &str) -> (Result<(), String>
 #[test]
 fn implicit_transaction_messages_match_oracle() {
     for case in CASES {
-        let (tr, ts) = implicit_state(case, true, "sql3821-i-t");
-        let (or, os) = implicit_state(case, false, "sql3821-i-o");
+        let (tr, ts, tres) = implicit_state(case, true, "sql3821-i-t");
+        let (or, os, ores) = implicit_state(case, false, "sql3821-i-o");
         match case.3 {
             None => {
                 assert_eq!(tr, Ok(()), "{}", case.0);
                 assert_eq!(or, Ok(()), "{}", case.0);
                 assert_eq!(ts, os, "{}", case.0);
+                assert_eq!(tres, ores, "{}", case.0);
             }
             Some(code) => {
                 let e = tr.expect_err(case.0);
@@ -153,6 +154,7 @@ fn implicit_transaction_messages_match_oracle() {
                 let (base, _g) = world("sql3821-i-base", false);
                 assert_eq!(ts, state(&base, "alice"), "{}", case.0);
                 assert!(ts.contains("v=42P01"), "{}: {ts}", case.0);
+                assert_eq!(tres, residue(&base, "alice"), "{}", case.0);
             }
         }
     }
