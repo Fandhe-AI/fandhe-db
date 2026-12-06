@@ -365,7 +365,7 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             format!("EXPLAIN {M_DEL}"),
         ),
         // tracked: #3700
-        ("schema-changed", &[], "CREATE SCHEMA s1", format!("EXPLAIN {M_DEL}")),
+        ("schema-changed", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("EXPLAIN {M_DEL}")),
         // tracked: #3713
         ("guarded", &[], "CREATE ROLE rx", format!("EXPLAIN {M_DEL}")),
     ];

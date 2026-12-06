@@ -4218,7 +4218,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 
 - `schema_added` のみで `guarded`・`removed` を伴わない Tx に限り、`check_post_ddl_statement` の早期拒否を、列挙した形だけを通すゲートに替えた。通した文は後続の判定（`schema_relations_dropped`・`dropped`・形ごとの判定）へ進む。
 - 開いた形: SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・`INSERT`・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`TRUNCATE`・最上位の読み取り・EXPLAIN 系（対象が `UPDATE`/`DELETE`/INSERT・読み取りのとき。`EXPLAIN (VERBOSE)`・`EXPLAIN (FORMAT JSON)` は中身へ再帰）。
-- 開けなかった形（従来どおり固定文言の `0A000`。受け皿は #3700）: `UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE・`setval`/`lastval`・CTAS と、それらの EXPLAIN。SCHEMA 以外のすべての DDL は #3749、権限系 DDL は #3713。
+- 開けなかった形（従来どおり固定文言の `0A000`。受け皿は #3700）: `UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE・`setval`/`lastval`・CTAS と、それらの EXPLAIN。結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`）とその EXPLAIN は #4035 で受理した（「#4035 の実装記録」）。SCHEMA 以外のすべての DDL は #3749、権限系 DDL は #3713。
 - `schema_reshaped`、または `schema_added` と `guarded`／`removed` が両方立つ Tx は、従来の早期拒否（SCHEMA の文言）のまま。文言の固定テスト（`sql3737`・`sql3743` ほか）は変わらない。
 - `current_schema()`・`current_schemas()` を含む FROM なし SELECT は、ゲートで固定文言の `0A000` にする（確定済みの古い答えを返さない。write txn から値を返す配線は #3700）。
 
@@ -4754,3 +4754,15 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 ### 対象外
 
 受理の実装（受理候補のオーナー確認後。起票はユーザー承認。それまで #3700）、matview を含む `DROP SCHEMA CASCADE` は #3703、要素つき `CREATE SCHEMA` は #3701・#3825、SCHEMA 配下の表の `DROP TABLE` の後は #3693、`current_schema()` と `42P01` の表示名は #4037、リポ全体の `tracked: #3700` の解消は #4042。
+
+## #4035 の実装記録（CREATE SCHEMA だけを積んだ Tx の結合 DML とその EXPLAIN の受理。SQL-80・TABLE-27 のポインタ。親 #3700）
+
+- 目的と根拠: `schema_added` のみの Tx は既存の関係の名前解決が確定済みカタログと変わらない（#3748 の根拠）。このため DDL 済みの Tx（#3718・#3735・#3736・#3777・#3778・#4043）と同じ実行本体・同じ形の述語で結合 DML を開く。
+- 変更は `core/txn_ddl.rs` の 2 層:
+  - 許可ゲート `schema_added_allows`: 結合 DML 3 形と、EXPLAIN 系の DML 判定を DDL 済みの Tx と同じ唯一の述語 `post_ddl_explain_dml_allowed` に替えた。`EXPLAIN (VERBOSE)`・`EXPLAIN (FORMAT JSON)` はゲートが中身へ再帰するため、結合形も開く（#4043 と揃う）。
+  - 本体の腕: `UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の `!schema_changed` を `(!schema_changed || added_only)` に替えた。形の判定は `joined_dml_shape_allowed` に寄せ、ゲートと腕で共有する（ゲートが腕より広がらない）。
+- 一時表: 一時表だけの `UPDATE ... FROM`・`DELETE ... USING` は DDL 済みの Tx と同じく開く。一時表へ振り分けた `MERGE` は腕の `!temp_routed` で閉じたまま。
+- populated（追加した SCHEMA の配下へ表・型を作った後）では、結合 DML とその EXPLAIN を `is_joined_dml_or_explain` で明示的に閉じる。未修飾名の点照会が確定済みカタログで `public` の同名の表へ落ちうるため（fail-open の防止）。受け皿は #3700。
+- 残る拒否と受け皿: データ変更 CTE・`setval`/`lastval`・CTAS は #4036、ビュー元・ビュー対象は #3691 系、権限系は #3713、`removed` は #3782、`schema_reshaped`・populated は #3700。
+- 固定したテスト: engine の `sql4035_joined`（オラクル一致・簡易/拡張・`search_path` 3 形・EXPLAIN 各種・新 SCHEMA 配下の `42P01`・閉じたままの形・巻き戻し・3 テナント）、wire の `sql4035_txn_schema_added_joined`。
+- 更新した既存の拒否固定: `sql3718`・`sql3735`・`sql3736`・`sql3777`・`sql3778`・`sql3970`・`sql4043`・`sql4049`・`sql3748_rejections`・`sql3717` の `CREATE SCHEMA s1` 行を、拒否が残る `schema_reshaped` の形（要素つき作成）へ移した。受理側は `sql4035_joined` が固定する。

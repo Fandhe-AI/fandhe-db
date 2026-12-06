@@ -3149,3 +3149,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 追加したテスト: engine の結合テスト `sql4038_reshaped`（形 × 文 × 入口の実測の固定）・`sql4038_tenants`（3 テナント）。`CASCADE`・`RENAME` の拒否の注記を `intentional:` に付け替えた。
 - 結果と判断は `docs/design/explicit-transaction.md`「#4038 の実装記録」。空の `DROP SCHEMA` の後は受理候補でオーナー確認待ち（`tracked: #3700`）。PostgreSQL 17 との照合は未実施。
 - 対象外: 受理の実装は #3700、matview を含む CASCADE は #3703、要素つき作成は #3701・#3825、`DROP TABLE` の後は #3693、`current_schema` 系は #4037、注記の全体解消は #4042。
+
+## Issue #4035: CREATE SCHEMA だけを積んだ Tx で UPDATE ... FROM・DELETE ... USING・MERGE とその EXPLAIN を受理する（SQL-80。親 #3700）
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。`core/txn_ddl.rs` の許可ゲートと本体の腕を、DDL 済みの Tx と同じ形の述語で開いた。
+- 追加したテスト: engine の結合テスト `sql4035_joined`、wire の `sql4035_txn_schema_added_joined`。反転した既存の拒否固定（`sql3718`・`sql3735`・`sql3736`・`sql3777`・`sql3778`・`sql3970`・`sql4043`・`sql4049`・`sql3748_rejections`・`sql3717`）は `schema_reshaped` の形へ移した。
+- 結果と構成は `docs/design/explicit-transaction.md`「#4035 の実装記録」。
+- 対象外: データ変更 CTE・`setval`/`lastval`・CTAS は #4036、ビュー元・ビュー対象は #3691 系、populated の結合 DML は #3700。

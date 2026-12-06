@@ -107,6 +107,7 @@ const DDLS: &[(&str, &str)] = &[
     ("CREATE TABLE n (id BIGINT PRIMARY KEY)", GENERIC),
     ("DROP TABLE x", GENERIC),
     ("CREATE SCHEMA s1", SCHEMA_MSG),
+    ("CREATE SCHEMA s2 CREATE TABLE s2t (k INTEGER)", SCHEMA_MSG),
     ("ALTER SEQUENCE q RENAME TO q2", GENERIC),
 ];
 
@@ -128,6 +129,10 @@ fn is_data_modifying_cte(sql: &str) -> bool {
 /// 簡易クエリの Execute が受理される組か（Issue #3718・#3967）。`UPDATE ... FROM` とデータ変更 CTE は、SCHEMA の DDL
 /// （`SCHEMA_MSG`）と名前が変わる DDL（`ALTER SEQUENCE ... RENAME TO`。`removed`）を除き受理する。
 fn simple_accepts(ddl: &str, sql: &str) -> bool {
+    if ddl == "CREATE SCHEMA s1" {
+        // Issue #4035: 空の SCHEMA だけを足した Tx は結合 DML を受理する（データ変更 CTE は閉じたまま）。
+        return is_update_from(sql);
+    }
     (is_update_from(sql) || is_data_modifying_cte(sql))
         && !(ddl.starts_with("CREATE SCHEMA") || ddl.starts_with("ALTER SEQUENCE"))
 }
