@@ -4699,3 +4699,58 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 ### 対象外
 
 本節の対象外: #4024〜#4027 で受け付けた形の中断・キャッシュと新しい形の受理は #3699、残る拒否の注記の整理は #4031、PostgreSQL 17 の実機との照合は #3533。
+
+## #4038 の実装記録（Tx 内の `DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO` の後の SELECT・DML・EXPLAIN・COPY の扱い。SQL-80・TABLE-27 のポインタ。親 #3700）
+
+本節は挙動を変えない。同じ Tx で SCHEMA を削除・改名すると `schema_reshaped` の印が立ち、後続の文は `0A000` の固定文言で閉じる。形ごとに「意図的な拒否」か「受理候補」かを仕分け、拒否を固定するテストの注記を付け替えた。要素つき `CREATE SCHEMA` の後は本節の対象外（#3701・#3825。注記の整理は #4042）。
+
+### 実測（本実装。`sql4038_reshaped`）
+
+文: SELECT・`SELECT 1`・`current_schema()`・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・`EXPLAIN`・`EXPLAIN ANALYZE`・`EXPLAIN INSERT`・`COPY FROM`・`COPY TO`。入口は簡易クエリ・拡張クエリ（DDL の後に Parse）・拡張クエリ（DDL の前に Parse）。
+
+| 形 | 文 | SQLSTATE | 固定文言 | Tx の状態 |
+| -- | -- | -------- | -------- | --------- |
+| `DROP SCHEMA`（空）・`DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` | 公開の無関係な表を指す SELECT・DML・EXPLAIN | `0A000` | `not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet` | 全入口で `Failed` |
+| 同上 | `COPY FROM`・`COPY TO` | `0A000` | `not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet`（SCHEMA の語を含まない） | 全入口で `Failed` |
+| `RENAME` | 旧名の修飾名 `s0.t` | `0A000` | SCHEMA の文言 | 全入口で `Failed` |
+| `RENAME` | 新名の修飾名 `s9.t` | `3F000` | `schema does not exist: s9` | 簡易 `Failed`・拡張 `InTransaction`（Parse 前は Parse の失敗） |
+| `CASCADE` | 消えた SCHEMA の表 `s0.t` | `42P01` | `undefined table: s0.t` | 簡易 `Failed`・拡張 `InTransaction` |
+
+- 文言は名前・存在・件数を含まない。他テナント（bob・carol）の同名 SCHEMA の有無・対象の有無で変わらない（`sql4038_tenants`）。alice の未コミットの DROP・RENAME は他テナントから見えず、ROLLBACK で行・SCHEMA は元に戻る。
+- 受理するには、名前解決の読み取り元を確定済みカタログから write txn へ替える結線が要る: `with_search_path_lookup_src`・`writer_path_src`（未修飾名）、`schema_resolver_for_src`・`qualified_schema_writer`（修飾名）、`insert_select_writer`、`arm_copy_target`・`validate_copy_tokens`（COPY）、Bind の再解決、`schema_visible_for`・`scrub_error_for_tenant`（`current_schema` 系と表示名。#4037）、CASCADE ではビュー展開・FK・DEFAULT `nextval` の依存。
+
+### 判断（本 Issue）
+
+| 形 | 判断 | 注記 | 理由 |
+| -- | ---- | ---- | ---- |
+| `DROP SCHEMA ... CASCADE`（配下に表等がある） | 意図的な拒否 | `intentional:` | 確定済みカタログには消えた関係がまだ見え、修飾名・`search_path`・ビュー展開・FK・DEFAULT `nextval` が消えた関係へ解決する fail-open になりうる |
+| `ALTER SCHEMA ... RENAME TO` | 意図的な拒否 | `intentional:` | 確定済みカタログは旧名で解決し新名を知らない。旧名で Tx から見えない関係を読み書きでき、`search_path` の解決順も変わる |
+| `DROP SCHEMA`（空・RESTRICT） | 受理候補。オーナー確認待ち | `tracked: #3700` | #3748（空の SCHEMA の作成）と対称で、消えても既存の関係の `search_path` 解決は変わらない。受理には上の結線が要り、`current_schema` 系（#4037）と版の食い違う portal は閉じたままにする。受け皿の起票はユーザー承認を経る |
+| Bind の後に DDL が入った portal の Execute | 既存の記録（#3822）に従う | 重ねて決めない | |
+
+拒否は過剰拒否側で誤った結果を返さず、テナント境界・権限は緩めていない。PostgreSQL 17 は受理するため既知の差である。見直す場合は別 Issue（起票はユーザー承認）。
+
+### `ROLLBACK TO`・3 テナント
+
+`sql3726`（`reshaped_mark_survives_rollback_to`）が、印は `ROLLBACK TO` で戻らず受理が広がらないことを固定している（残存を確認）。3 テナントは `sql4038_tenants`。
+
+### PostgreSQL 17 との照合
+
+本節では `scripts/pg17_compare.sh` を流していない（未照合）。`CASCADE` で消えた表の `42P01` が PostgreSQL 17 と同じ SQLSTATE であることは #3698 の実測に拠る。`COPY` と 3 テナントは同スクリプトの照合範囲外（サブプロトコル非対応・単一テナント）。
+
+### 付け替え表
+
+| テスト | 注記 | 理由 |
+| ------ | ---- | ---- |
+| `sql3554_txn_extended_after_object_ddl` の `DROP SCHEMA ... CASCADE` の 3 件 | `tracked: #3533` → `intentional:` | CASCADE の拒否。アサーションは不変（古いコメントのみ修正） |
+| `sql3748_rejections::reshaped_in_either_order_stays_closed`・`sql3726_txn_schema_marks::reshaped_mark_survives_rollback_to` | `tracked: #3700` に `intentional:` を追加 | 空の DROP（受理候補）と RENAME（意図的）が同居 |
+| `sql3723::extended_copy_after_schema_ddl_is_still_rejected`・`sql4044`・`sql4046` の該当テスト | 変えない（`tracked: #3700`） | 空の DROP のため受理候補 |
+| `sql3743_rejections`・`sql3550_txn_explain_copy` | 変えない | 要素つき作成の形で、DROP・RENAME を含まない（#3701・#3825・#4042） |
+
+### 未固定
+
+`SELECT ... USING PLAN` と `EXPLAIN ... USING PLAN` は、ベクトル表が要るため本節の行列に含めていない（#3743 の固定が要素つき作成の形で担う）。DROP・RENAME の後の同形は未固定で、受け皿は #3700。
+
+### 対象外
+
+受理の実装（受理候補のオーナー確認後。起票はユーザー承認。それまで #3700）、matview を含む `DROP SCHEMA CASCADE` は #3703、要素つき `CREATE SCHEMA` は #3701・#3825、SCHEMA 配下の表の `DROP TABLE` の後は #3693、`current_schema()` と `42P01` の表示名は #4037、リポ全体の `tracked: #3700` の解消は #4042。

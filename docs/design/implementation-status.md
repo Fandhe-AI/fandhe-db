@@ -3142,3 +3142,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 追加したテスト: engine の結合テスト `sql4030_cancel`（確認点・poll・期限切れの掃引と拡張クエリの代表形）・`sql4030_cache_reuse`（世代キャッシュと 3 テナント）。共通部品は `sql4030_common`。
 - 結果と較正の絶対値は `docs/design/explicit-transaction.md`「#4030 の実装記録」。
 - 対象外: #4024〜#4027 の形の中断・キャッシュと新しい形の受理は #3699、残る拒否の注記の整理は #4031、PostgreSQL 17 実機との照合は #3533。
+
+## Issue #4038: Tx 内の DROP SCHEMA・ALTER SCHEMA の後の SELECT・DML・EXPLAIN・COPY の扱いを決めて記録する（SQL-80・TABLE-27。親 #3700）
+
+- 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。テストと設計記録のみ。
+- 追加したテスト: engine の結合テスト `sql4038_reshaped`（形 × 文 × 入口の実測の固定）・`sql4038_tenants`（3 テナント）。`CASCADE`・`RENAME` の拒否の注記を `intentional:` に付け替えた。
+- 結果と判断は `docs/design/explicit-transaction.md`「#4038 の実装記録」。空の `DROP SCHEMA` の後は受理候補でオーナー確認待ち（`tracked: #3700`）。PostgreSQL 17 との照合は未実施。
+- 対象外: 受理の実装は #3700、matview を含む CASCADE は #3703、要素つき作成は #3701・#3825、`DROP TABLE` の後は #3693、`current_schema` 系は #4037、注記の全体解消は #4042。
