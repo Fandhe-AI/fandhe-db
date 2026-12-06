@@ -2,10 +2,9 @@
 //! 確定済みカタログのほかに共有 write txn も読み取り元にできること（Issue #3728・SQL-80 のポインタ。設計記録:
 //! `docs/design/explicit-transaction.md`「#3728 の実装記録」）の単体テスト。
 //!
-//! 本番の呼び出し元（自動コミットの腕・Tx の `CreateView` の腕・`execute_create_or_replace_view_in_txn`）は
-//! すべて `None`（確定済みカタログ）を渡す。write txn の経路は、DDL を積んだ後の受理を結線する後続 Issue
-//! （#3750・#3701 の子）が使う土台で、ここでは `txn.write_txn()` を直接渡して固定する。DDL の後の拒否
-//! （`0A000`）が従来どおり残ることもあわせて固定する。検査はカタログ（表・ビューの定義）だけを読み、行は
+//! 自動コミットの腕と DDL を積む前の Tx は `None`（確定済みカタログ）を渡し、DDL を積んだ後の Tx の腕
+//! （#3750・#3819）は `txn.write_txn()` を渡す。ここでは `txn.write_txn()` を直接渡して固定する。
+//! DDL の後の拒否（`0A000`）が残る形もあわせて固定する。検査はカタログ（表・ビューの定義）だけを読み、行は
 //! 読まない。
 
 use super::{EngineCore, ParsedSql};
@@ -184,7 +183,7 @@ fn column_aliases_describe_a_statement_body_over_the_write_txn() {
 
 /// CHECK OPTION の宣言: 述語は write txn の基表スキーマで束縛され、基底が Tx で作った更新できない形なら
 /// 拒否する（確定済みでは基底が無く、作成段に任せて通る）。
-// tracked: #3701
+// tracked: #3826
 #[test]
 fn check_option_declaration_reads_the_write_txn() {
     let (core, _g) = new_core("view-src-check-option");
@@ -368,10 +367,10 @@ fn both_sources_agree_when_no_ddl_was_stacked() {
     }
 }
 
-/// DDL の後の列別名つき・CHECK OPTION つき `CREATE VIEW` は、`CREATE SEQUENCE` の後なら共有 write txn の上の
-/// 事前検査で受理する（Issue #3750）。`CREATE FUNCTION`（`has_function_ddl`）の後・`CREATE OR REPLACE VIEW` の後は
-/// 従来どおり固定文言の `0A000`（名前を含まない）。拒否した Tx は ROLLBACK で痕跡を残さない。
-// tracked: #3713, #3701
+/// DDL の後の列別名つき・CHECK OPTION つき `CREATE VIEW` と `CREATE OR REPLACE VIEW` は、`CREATE SEQUENCE` の後なら
+/// 共有 write txn の上の事前検査で受理する（Issue #3750・#3819）。`CREATE FUNCTION`（`has_function_ddl`）の後は
+/// 固定文言の `0A000`（名前を含まない）。拒否した Tx は ROLLBACK で痕跡を残さない。
+// tracked: #3713
 #[test]
 fn forms_after_ddl_are_accepted_or_rejected_with_a_fixed_message() {
     let (core, _g) = new_core("view-src-rejection-pin");
@@ -380,6 +379,7 @@ fn forms_after_ddl_are_accepted_or_rejected_with_a_fixed_message() {
     let accepted = [
         "CREATE VIEW v2 (a, b) AS SELECT id, n FROM t",
         "CREATE VIEW v2 AS SELECT id, n FROM t WHERE n > 0 WITH CHECK OPTION",
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
     ];
     for form in accepted {
         let mut s = ddl_session();
@@ -397,10 +397,6 @@ fn forms_after_ddl_are_accepted_or_rejected_with_a_fixed_message() {
         (
             "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
             "CREATE VIEW v2 AS SELECT id, n FROM t WHERE n > 0 WITH CHECK OPTION",
-        ),
-        (
-            "CREATE SEQUENCE zz",
-            "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
         ),
         (
             "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",

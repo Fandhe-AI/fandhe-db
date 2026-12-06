@@ -277,9 +277,9 @@ fn replace_view_without_an_old_definition_creates_it() {
     auto_ok(&core, "alice", "SELECT id FROM w");
 }
 
-// tracked: #3533
+// DDL を積んだ後の OR REPLACE は write txn 上の事前検査で受理する（Issue #3819）。
 #[test]
-fn replace_view_after_ddl_is_rejected_fail_closed() {
+fn replace_view_after_ddl_is_accepted() {
     let (core, _g) = new_core("sql3554-view-after-ddl");
     let mut session = ddl_session();
     auto_ok(&core, "alice", CREATE_T);
@@ -287,18 +287,27 @@ fn replace_view_after_ddl_is_rejected_fail_closed() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t"
-        ),
-        "0A000"
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
     );
     rollback(&core, &mut session, &mut txn);
     assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE zz"), "42P01");
     assert!(auto(&core, "alice", "SELECT n FROM v").is_err());
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(&core, "alice", "SELECT n FROM v");
 }
 
 #[test]
