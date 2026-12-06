@@ -20647,7 +20647,7 @@ impl EngineCore {
                     }
                 };
                 // Issue #4032: SCHEMA 配下へ表・型を作った Tx の `COPY (SELECT ...)` は、`current_schema()`・
-                // `current_schemas()` が確定済みカタログの古い答えを返しうるため、関数呼び出しの字句を含む文を拒否する（fail-closed。
+                // `current_schemas()`・裸の `current_schema` が確定済みカタログの古い答えを返しうるため、問い合わせ部にその識別子を含む文を拒否する（fail-closed。
                 // 他の入口の `schema_added_allows` と同じ範囲。識別子・コメント・文字列リテラルの一部には一致させない）。
                 if txn.has_ddl()
                     && txn.ddl_schema_added_then_populated()
@@ -27457,19 +27457,27 @@ pub(super) struct ReplaceViewPlan {
     pub(super) appends_columns: bool,
 }
 
-/// `COPY` の SQL が `current_schema(`・`current_schemas(` の呼び出し形（識別子トークン＋直後の `(`）を含むか
-/// （Issue #4032）。コメント・文字列リテラル・長い識別子の一部には一致しない。字句解析に失敗した文は
-/// fail-closed で「含む」とみなす。
+/// `COPY (query) ...` の問い合わせ部が `current_schema`・`current_schemas` の識別子トークンを含むか
+/// （Issue #4032）。関数形（`current_schema()`）に加え、binder が関数として評価する裸の `current_schema`
+/// （`(current_schema)` を含む）も拾う。列名との衝突は区別せず拒否側に倒す（fail-closed）。
+/// 表形式の `COPY <表> [(列, ...)] ...` は式を持たないので、対象表名・列リストが同名でも一致させない。
+/// コメント・文字列リテラル・長い識別子の一部には一致しない。字句解析に失敗した文は「含む」とみなす。
 fn copy_sql_calls_schema_fn(sql: &str) -> bool {
     use crate::sql::lexer::Token;
     let Ok(tokens) = crate::sql::lexer::tokenize(sql) else {
         return true;
     };
-    tokens.windows(2).any(|w| match w {
-        [Token::Ident(name), Token::Punct('(')] => {
-            name.eq_ignore_ascii_case("current_schema")
-                || name.eq_ignore_ascii_case("current_schemas")
-        }
-        _ => false,
-    })
+    match tokens.get(1) {
+        // `COPY (query) ...`: 問い合わせ部（と後続のオプション）の識別子を調べる。
+        Some(Token::Punct('(')) => tokens.iter().skip(2).any(|t| match t {
+            Token::Ident(name) => {
+                name.eq_ignore_ascii_case("current_schema")
+                    || name.eq_ignore_ascii_case("current_schemas")
+            }
+            _ => false,
+        }),
+        // 表形式（式なし）。
+        Some(_) => false,
+        None => true,
+    }
 }

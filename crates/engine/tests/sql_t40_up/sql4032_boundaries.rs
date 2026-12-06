@@ -281,8 +281,33 @@ fn copy_select_with_schema_fn_is_rejected() {
         "COPY (SELECT current_schema()) TO STDOUT",
         "COPY (SELECT CURRENT_SCHEMAS(true)) TO STDOUT",
         "COPY (SELECT current_schema ( ) FROM t) TO STDOUT",
+        "COPY (SELECT current_schema) TO STDOUT",
+        "COPY (SELECT (current_schema)) TO STDOUT",
     ] {
         let t = copy_in_world(World::Target, false, PATH_FIRST, sql, b"");
         assert!(t.starts_with("0A000|"), "{sql}: {t}");
+    }
+}
+
+/// `COPY` の対象表名・列リストが `current_schema` 系と同名でも関数呼び出しではないので受理する。
+#[test]
+fn copy_target_and_column_list_named_like_schema_fn_are_accepted() {
+    let (core, _g) = base_world("sql4032-copy-name", true);
+    let mut s = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "CREATE SCHEMA s");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE TABLE s.current_schema (id BIGINT PRIMARY KEY)",
+    );
+    for sql in [
+        "COPY s.current_schema (id) TO STDOUT",
+        "COPY s.current_schema TO STDOUT",
+    ] {
+        let t = copy_tag(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
+        assert!(t.starts_with("TO "), "{sql}: {t}");
     }
 }
