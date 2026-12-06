@@ -80,9 +80,9 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   ただし `release.yml` が呼ぶ `Fandhe-AI/actions` の `crates-release.yml` は 40 桁 SHA で固定する
   （Fandhe-AI/actions の `docs/crates-release.md` §7.2。crates.io の Trusted Publishing は呼ばれる側の
   ワークフローを区別しないため、可変参照だと呼ばれる側の変更が本リポジトリの公開権限のまま動く）。
-  SHA の更新は `release.yml` の PR で行う。同じ理由で、`release.yml` の呼び出しジョブの
+  SHA の更新は `release.yml` の PR で行う。また、`release.yml` の呼び出しジョブの
   `permissions` は `contents: read`・`id-token: write` とする（呼ばれる側の publish ジョブが
-  `id-token: write` を宣言し、呼び出し側に無いと run が起動しないため。認証は `auth: token`）。
+  `id-token: write` を静的に宣言しており、`auth: token` でも呼び出し側に無いと run が起動しないため）。
   public リポジトリのため runner は GitHub ホステッドを既定とし、self-hosted の使用は
   ai-review の codex / review ジョブ（組織承認済み例外）に限る。
   **束ね先の結合テストを rust-ci の `cargo test` から外して別ジョブで流す変更は、弱体化に当たらない**（オーナー判断
