@@ -27,7 +27,7 @@ CI は PR ごとに走るため、遅いジョブはそのまま開発速度の�
 - 例外: `release.yml` が呼ぶ `Fandhe-AI/actions` の `crates-release.yml` は 40 桁 SHA で固定し、更新は `release.yml` の PR で行う
   （Fandhe-AI/actions の `docs/crates-release.md` §7.2）。この reusable workflow は `runner-label` 等の入力を持たない
   （package・verify・publish は `ubuntu-latest` 固定、build は `build-runners` の既定 `["ubuntu-latest"]`）。
-  呼び出しジョブの `permissions` は `contents: read`・`id-token: write`（呼ばれる側の publish ジョブが宣言するため。AGENTS.md の同項）
+  呼び出しジョブの `permissions` はそのまま呼ばれる側の publish ジョブの権限になるため、`auth: token` の間は `contents: read` だけにする
 
 ## 必須チェックと集約ジョブ
 
