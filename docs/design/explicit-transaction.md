@@ -4766,3 +4766,35 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 - 残る拒否と受け皿: データ変更 CTE・`setval`/`lastval`・CTAS は #4036、ビュー元・ビュー対象は #3691 系、権限系は #3713、`removed` は #3782、`schema_reshaped`・populated は #3700。
 - 固定したテスト: engine の `sql4035_joined`（オラクル一致・簡易/拡張・`search_path` 3 形・EXPLAIN 各種・新 SCHEMA 配下の `42P01`・閉じたままの形・巻き戻し・3 テナント）、wire の `sql4035_txn_schema_added_joined`。
 - 更新した既存の拒否固定: `sql3718`・`sql3735`・`sql3736`・`sql3777`・`sql3778`・`sql3970`・`sql4043`・`sql4049`・`sql3748_rejections`・`sql3717` の `CREATE SCHEMA s1` 行を、拒否が残る `schema_reshaped` の形（要素つき作成）へ移した。受理側は `sql4035_joined` が固定する。
+
+## #3820 の実装記録（要素つき CREATE SCHEMA の名前解決の準備を write txn の読み取り元でも行えるようにする。SQL-80 のポインタ。親 #3701）
+
+挙動を変えない土台の追加。DDL 済みの Tx で要素つき `CREATE SCHEMA` を受理する後続（#3701 の子）が `Some(w)` を渡して使う。
+
+### 読み取り元の渡し方
+
+- 準備の入口に `writer: Option<&redb::WriteTransaction>` を足した（#3728 と同じ規約。`None` は確定済みカタログ、`Some(w)` は共有 write txn）。
+- 統合入口 `prepare_create_schema_elements_src` が、権限ゲート、所有者の解決（`owner_ddl::resolve_schema_owner_src`）、`require_owner_is_current_role`、要素の名前解決（`prepare_schema_elements_src`）をこの順で行う。要素の名前解決の読み取り元は SCHEMA の解決器（`schema_resolver_for_src`）と `search_path` の照会（`with_search_path_lookup_src`）。`Some(w)` のとき、重ね見が張られた区間でも fail-closed にならないよう、`w` 自身を点照会の窓口にも渡す。
+- 既存の入口 `prepare_schema_elements`・`resolve_schema_owner`・`resolve_schema_owner_in_txn` は挙動を変えずに残した。
+
+### 本番の呼び出し元
+
+- autocommit の実行本体は統合入口に `None` を渡す。判定順・SQLSTATE・文言は従来どおり。
+- DDL 前の Tx の腕は構造を変えない。所有者は従来どおり write txn で解決し（同じ Tx の `CREATE ROLE` を反映）、要素の名前解決は `None`。統合入口に `None` を渡すと所有者が確定済みの読みへ変わり回帰するため使わない。`has_ddl() || has_function_ddl()` の門と固定文言も不変。
+
+### 申し送り（write txn の経路が見ないもの）
+
+- 同じ Tx で作った関数（`has_function_ddl`）は write txn にも確定済みカタログにも無い（セッションのレジストリ）。要素の `DEFAULT f()` やビュー本文の関数が対象。
+- 同じ Tx で作った表の見え方は読み取り元ではなく文の区間の重ね見が決める。重ね見の外では `Some(w)` でも `None` と同じ結果になる（単体テストで固定）。
+- 作成本体の `create_table_element_in_txn` は ENUM 型を確定済みカタログから引く。準備を `Some(w)` にしても、同じ Tx で作った型は作成時に見落とす。
+- 準備は既存表の列定義を読まない。足した列は結果を変えない（固定済み）。
+- 重ね見が張られた文の区間から `Some(w)` で呼ぶ経路は、単体テストが重ね見を明示的に張る 1 件だけ。結合テストで確かめる必要がある。
+- 受け皿はいずれも #3701（DDL 済みの Tx の要素つき `CREATE SCHEMA` を受理する子）。`tracked:` 注記の付け替えは無い。
+
+### 固定したテスト
+
+`core/schema_elements/source_tests.rs`: 同じ Tx の SCHEMA（`3F000` と解決の差）、重ね見の内外での表、ロール（`42704` と所有者不一致の `0A000`）、足した列の同値、DDL 無しの Tx での両読み取り元の同値（成功・不在 SCHEMA・`public` を隠した path・一時表・構文語衝突を含む複数の形）、3 テナント（他テナントの SCHEMA・表・ロールの有無で結果・文言が変わらない）、DDL 後の固定文言の拒否。
+
+### 対象外
+
+DDL 済みの Tx での受理と、上の申し送りの修正は #3701 の子。

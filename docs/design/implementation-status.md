@@ -3156,3 +3156,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 追加したテスト: engine の結合テスト `sql4035_joined`、wire の `sql4035_txn_schema_added_joined`。反転した既存の拒否固定（`sql3718`・`sql3735`・`sql3736`・`sql3777`・`sql3778`・`sql3970`・`sql4043`・`sql4049`・`sql3748_rejections`・`sql3717`）は `schema_reshaped` の形へ移した。
 - 結果と構成は `docs/design/explicit-transaction.md`「#4035 の実装記録」。
 - 対象外: データ変更 CTE・`setval`/`lastval`・CTAS は #4036、ビュー元・ビュー対象は #3691 系、populated の結合 DML は #3700。
+
+## Issue #3820: 要素つき CREATE SCHEMA の名前解決の準備を write txn の読み取り元でも行えるようにする（SQL-80。親 #3701）
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。本番の挙動は不変（autocommit は `None`、Tx の腕は従来どおり）。準備の入口に `Option<&redb::WriteTransaction>` を足した土台のみ。
+- 追加したテスト: engine の単体テスト `core/schema_elements/source_tests.rs`。
+- 結果と申し送りは `docs/design/explicit-transaction.md`「#3820 の実装記録」。
+- 対象外: DDL 済みの Tx での受理と、関数・ENUM の作成本体の読みの修正は #3701 の子。

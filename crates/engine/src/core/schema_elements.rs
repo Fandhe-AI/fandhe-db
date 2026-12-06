@@ -31,6 +31,7 @@ use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::DdlStatementKind;
 
 /// 名前解決を済ませた要素 1 件（write txn を開く前の準備結果）。
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct PreparedElement {
     kind: SchemaElementKind,
     /// 作成する名前（修飾を除いた名前部。以降の要素の未修飾の参照を新しい SCHEMA へ解決するために使う）。
@@ -84,19 +85,9 @@ impl EngineCore {
         session: &SessionState,
         stmt: &ValidatedCreateSchema,
     ) -> Result<CreateSchemaOutcome, SqlSurfaceError> {
-        let elements = Self::gate_schema_elements(session, stmt)?;
-
-        // 所有者（`AUTHORIZATION` の指定、省略時は作成者＝束縛中の現在ロール）。
-        let owner = crate::sql::owner_ddl::resolve_schema_owner(
-            &self.storage,
-            ctx.tenant_id(),
-            session,
-            stmt.authorization.as_ref(),
-        )?;
-        Self::require_owner_is_current_role(session, owner)?;
-
-        // 要素の名前解決（write txn を開く前。確定済みカタログだけを読む）。
-        let prepared = self.prepare_schema_elements(ctx, session, stmt, &elements)?;
+        // 権限・所有者・要素の名前解決（write txn を開く前。確定済みカタログだけを読む）。
+        let (owner, prepared) =
+            self.prepare_create_schema_elements_src(ctx, session, stmt, None)?;
 
         let map_catalog = |e| crate::sql::ddl::map_schema_error(e, "CREATE SCHEMA failed");
         let write_txn = self
@@ -145,7 +136,8 @@ impl EngineCore {
             )?
         };
         Self::require_owner_is_current_role(session, owner)?;
-        // DDL を積む前なので、確定済みカタログは write txn の起点と一致する（writer は単一）。
+        // DDL を積む前なので、確定済みカタログは write txn の起点と一致する（writer は単一）。所有者だけが
+        // write txn を読むため、統合入口（所有者も同じ読み取り元）ではなくここで個別に呼ぶ。
         let prepared = self.prepare_schema_elements(ctx, session, stmt, &elements)?;
         txn.mark_ddl_started();
         let write_txn = txn.write_txn().ok_or_else(internal)?;
@@ -160,6 +152,30 @@ impl EngineCore {
         txn.mark_schema_reshaped();
         txn.mark_ddl_done(false, Vec::new());
         Ok(CreateSchemaOutcome {})
+    }
+
+    /// 権限ゲート・所有者の解決・要素の名前解決をまとめた準備（判定順は autocommit の実行本体と同じ）。
+    /// `writer` が `None` なら確定済みカタログ、`Some` なら共有 write txn を読む（Issue #3820）。
+    /// 本番の呼び出しは autocommit の `None` だけで、write txn 側は DDL 済みの Tx の受理を結線する後続が使う。
+    fn prepare_create_schema_elements_src(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        stmt: &ValidatedCreateSchema,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<(Option<u64>, Vec<PreparedElement>), SqlSurfaceError> {
+        let elements = Self::gate_schema_elements(session, stmt)?;
+        // 所有者（`AUTHORIZATION` の指定、省略時は作成者＝束縛中の現在ロール）。
+        let owner = crate::sql::owner_ddl::resolve_schema_owner_src(
+            &self.storage,
+            writer,
+            ctx.tenant_id(),
+            session,
+            stmt.authorization.as_ref(),
+        )?;
+        Self::require_owner_is_current_role(session, owner)?;
+        let prepared = self.prepare_schema_elements_src(ctx, session, stmt, &elements, writer)?;
+        Ok((owner, prepared))
     }
 
     /// 要素ごとの DDL 権限ゲートを課し、実行順（種別順・同種は記述順。安定ソート）の要素を返す。単独の
@@ -211,10 +227,22 @@ impl EngineCore {
         stmt: &ValidatedCreateSchema,
         elements: &[&SchemaElement],
     ) -> Result<Vec<PreparedElement>, SqlSurfaceError> {
+        self.prepare_schema_elements_src(ctx, session, stmt, elements, None)
+    }
+
+    /// [`Self::prepare_schema_elements`] の読み取り元つき版（`None` は確定済み、`Some` は共有 write txn）。
+    fn prepare_schema_elements_src(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        stmt: &ValidatedCreateSchema,
+        elements: &[&SchemaElement],
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<Vec<PreparedElement>, SqlSurfaceError> {
         let mut prepared: Vec<PreparedElement> = Vec::with_capacity(elements.len());
         let mut known: Vec<String> = Vec::new();
         for e in elements {
-            let p = self.prepare_schema_element(ctx, session, &stmt.name, e, &known)?;
+            let p = self.prepare_schema_element_src(ctx, session, &stmt.name, e, &known, writer)?;
             if let Some(n) = &p.create_name {
                 known.push(n.clone());
             }
@@ -272,13 +300,14 @@ impl EngineCore {
     /// 要素 1 件の名前解決（write txn の外）。新しい SCHEMA を指す位置を集めて裸の名前にし、残りを既存の
     /// 解決器で解く。`known` は実行順で先に作られる要素の名前（未修飾の参照は新しい SCHEMA を path の先頭に
     /// 置いた扱いで、まずここへ解決する。PostgreSQL 17 と同じ。設計記録 D3 (d)）。
-    fn prepare_schema_element(
+    fn prepare_schema_element_src(
         &self,
         ctx: &PolicyContext,
         session: &SessionState,
         schema_name: &str,
         element: &SchemaElement,
         known: &[String],
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<PreparedElement, SqlSurfaceError> {
         let mut tokens = element.tokens.clone();
         let mut new_positions: Vec<(usize, String)> = Vec::new();
@@ -354,18 +383,21 @@ impl EngineCore {
         }
 
         // (5) 他の SCHEMA・`public` の修飾を既存の解決器で解く（USAGE の検査つき。不在・他テナントは `3F000`）。
-        let resolver = self.schema_resolver_for(ctx, session);
+        let resolver = self.schema_resolver_for_src(ctx, session, writer);
         let info =
             crate::sql::relation_name::rewrite_relation_names_full(&mut tokens, Some(&resolver))?;
 
         // (6) 残りの未修飾名を `search_path`（自テナントの SCHEMA・`public`）で解く。解決済みの位置は除く。
         let mut skip: Vec<usize> = new_positions.iter().map(|(i, _)| *i).collect();
         skip.extend(info.positions.iter().copied());
-        let resolution =
-            // DDL を積んだ Tx は上流で拒否済み（重ね見が張られない）ため、点照会の窓口は要らない。
-            self.with_search_path_lookup(ctx.tenant_id(), session, None, None, |lookup| {
-                crate::sql::search_path::resolve_path_refs(session, &tokens, &skip, lookup)
-            })?;
+        // `Some` のときは重ね見が張られた区間でも fail-closed にならないよう、write txn 自身を点照会の窓口にする。
+        let resolution = self.with_search_path_lookup_src(
+            ctx.tenant_id(),
+            session,
+            writer.map(super::PathSnap::Writer),
+            writer.map(|w| w as &dyn crate::sql::txn_overlay::NonTableProbe),
+            |lookup| crate::sql::search_path::resolve_path_refs(session, &tokens, &skip, lookup),
+        )?;
         if let Some(e) = resolution.deferred_error {
             return Err(e);
         }
@@ -436,3 +468,6 @@ impl EngineCore {
         }
     }
 }
+
+#[cfg(test)]
+mod source_tests;
