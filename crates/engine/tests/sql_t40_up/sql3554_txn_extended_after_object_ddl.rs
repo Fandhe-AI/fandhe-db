@@ -149,7 +149,7 @@ fn statement_parsed_before_alter_sequence_restart_numbers_from_the_restarted_pos
     assert!(cells[0].contains("100"), "{cells:?}");
 }
 
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn statement_parsed_before_drop_schema_cascade_is_rejected() {
     let (core, _g) = new_core("sql3554-ext-drop-schema");
@@ -162,14 +162,14 @@ fn statement_parsed_before_drop_schema_cascade_is_rejected() {
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     let prepared = parse(&core, &s, &txn, "SELECT id FROM app.t1");
     tx_ok(&core, &mut s, &mut txn, "DROP SCHEMA app CASCADE");
-    // 再 Parse が消えた `app.t1` を解決できず `42P01`（PG の `3F000` とは異なる。受け皿は #3533）。
+    // 再 Parse が消えた `app.t1` を解決できず `42P01`（PG17 も同じ SQLSTATE）。
     assert_eq!(
         bind_execute(&core, &mut s, &mut txn, &prepared).expect_err("must be rejected"),
         "42P01"
     );
 }
 
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn statement_on_a_surviving_table_after_drop_schema_cascade_is_rejected() {
     let (core, _g) = new_core("sql3554-ext-drop-schema-other");
@@ -183,14 +183,14 @@ fn statement_on_a_surviving_table_after_drop_schema_cascade_is_rejected() {
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     let before = parse(&core, &s, &txn, "SELECT id FROM keep");
     tx_ok(&core, &mut s, &mut txn, "DROP SCHEMA app CASCADE");
-    // `schema_changed` の門が、無関係な表を読む文も拒否する（`search_path` の解決が確定済みカタログを読むため）。
+    // `schema_changed` の門が、無関係な表を読む文も拒否する（`search_path` の解決が確定済みカタログを読むため。意図的な拒否）。
     assert_eq!(
         bind_execute(&core, &mut s, &mut txn, &before).expect_err("must be rejected"),
         "0A000"
     );
 }
 
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn statement_parsed_after_drop_schema_cascade_is_rejected() {
     let (core, _g) = new_core("sql3554-ext-drop-schema-after");
