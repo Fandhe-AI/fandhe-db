@@ -13,7 +13,8 @@
 //! - 本 DB が PG と意図的に異なる行は [`intended_difference`] が列挙する
 //!   （`docs/design/regex-matcher.md` の「jsonpath `like_regex` への配線」）。
 //! - (AC2) エラーコード（`x` は `0A000`、構文誤りは `2201B`、上限超過は `54000`）と固定文言。
-//! - (AC3) 病的パターンが上限内で終わること、件数・長さの境界。
+//! - (AC3) 病的パターン: 安価なものは計時ガード、重いものは状態数・入力長の上限境界で固定。
+//!   件数・長さの境界。
 
 use engine::error_format::ClassifiedError;
 use engine::json::jsonpath::{
@@ -21,7 +22,7 @@ use engine::json::jsonpath::{
     JsonPathEvalOptions, JsonPathParseError, MAX_JSONPATH_LIKE_REGEX,
 };
 use engine::json::JsonValue;
-use engine::regex_limits::RegexLimits;
+use engine::regex_limits::{RegexLimits, MAX_REGEX_INPUT_LEN, MAX_REGEX_PATTERN_LEN};
 
 const PG17_TABLE: &str = include_str!("data/jsonpath_like_regex_pg17.tsv");
 
@@ -280,28 +281,62 @@ fn top_level_predicate_is_evaluated() {
 
 // --- (AC3) 病的パターン ---
 
+/// 4 MiB − 1 の `a` の列（入力長上限の直下）。
+fn long_a() -> JsonValue {
+    JsonValue::String("a".repeat(MAX_REGEX_INPUT_LEN - 1))
+}
+
+/// 安価なパターンの 1 件あたりの上限。実測は数 ms で、指数時間への退行だけを捉える。
+const CHEAP_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 前走査で終わるパターンと、末尾を `!` にして全体を走査させるアンカー付きパターンが、
+/// 線形時間で `false` になる。
 #[test]
-fn pathological_patterns_finish_within_limits() {
-    let input = "a".repeat(4 * 1024 * 1024 - 1);
-    let start = std::time::Instant::now();
-    for pat in ["(a*)*b", "(a|a)*c", "(a{255}){255}"] {
-        let text = format!(r#"$ ? (@ like_regex {})"#, lit(pat));
-        let Ok(p) = parse_jsonpath(&text) else {
-            continue;
-        };
-        let v = JsonValue::String(input.clone());
-        let r = jsonpath_exists(&p, &v, JsonPathEvalOptions::new());
-        // `(a*)*b` と `(a|a)*c` は一致せず、`(a{255}){255}` は a の連続が長いので一致する。
-        // いずれも線形時間で終わることが目的で、結果の種別は固定しない。
-        let expect_match = pat == "(a{255}){255}";
-        assert!(
-            matches!(&r, Ok(Some(b)) if *b == expect_match) || r.is_err(),
-            "{pat}: {r:?}"
-        );
+fn cheap_pathological_patterns_finish_quickly() {
+    let plain = long_a();
+    let mut tail = "a".repeat(MAX_REGEX_INPUT_LEN - 2);
+    tail.push('!');
+    let tail = JsonValue::String(tail);
+    let cases: [(&str, &JsonValue); 5] = [
+        ("(a*)*b", &plain),
+        ("(a|a)*c", &plain),
+        ("^(a|a)*$", &tail),
+        ("^(a*)*$", &tail),
+        ("^(a+)+$", &tail),
+    ];
+    for (pat, v) in cases {
+        let p = parse_jsonpath(&format!(r#"$ ? (@ like_regex {})"#, lit(pat)))
+            .unwrap_or_else(|e| panic!("{pat}: {e:?}"));
+        let start = std::time::Instant::now();
+        let r = jsonpath_exists(&p, v, JsonPathEvalOptions::new());
+        let took = start.elapsed();
+        assert_eq!(r, Ok(Some(false)), "{pat}");
+        assert!(took < CHEAP_LIMIT, "{pat}: took {took:?}");
     }
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(60),
-        "took {:?}",
-        start.elapsed()
+}
+
+/// `(a{255}){255}` の費用は「NFA 状態数 × 最初の一致位置」で決まり、ハードウェアの影響を
+/// 受けやすい。壁時計では判定せず、結果と、状態数・入力長の両上限の境界で固定する。
+#[test]
+fn heavy_pattern_is_bounded_by_compiled_size_and_input_len() {
+    let text = format!(r#"$ ? (@ like_regex {})"#, lit("(a{255}){255}"));
+    let p = parse_jsonpath(&text).expect("default limits accept");
+    assert_eq!(
+        jsonpath_exists(&p, &long_a(), JsonPathEvalOptions::new()),
+        Ok(Some(true))
+    );
+    // コンパイル後サイズの上限（1 MiB）では拒否される。
+    let small = RegexLimits::new(MAX_REGEX_PATTERN_LEN, MAX_REGEX_INPUT_LEN, 1024 * 1024);
+    assert_eq!(
+        parse_jsonpath_with_regex_limits(&text, small)
+            .unwrap_err()
+            .wire_code(),
+        "54000"
+    );
+    // 入力長の上限超過は走査の前に拒否される。
+    let over = JsonValue::String("a".repeat(MAX_REGEX_INPUT_LEN + 1));
+    assert_eq!(
+        jsonpath_exists(&p, &over, JsonPathEvalOptions::new()),
+        Err(JsonPathEvalError::RegexInputTooLong)
     );
 }
