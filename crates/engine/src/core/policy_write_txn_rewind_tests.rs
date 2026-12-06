@@ -248,16 +248,26 @@ fn other_tenants_do_not_influence_or_observe_the_txn() {
             }
             t2_before = norm(core.execute_sql_in_session(&ctx_for("t2"), &mut operator(), SCAN));
         }
-        let mut txn = core.new_session_transaction();
         let mut out = Vec::new();
+        // 他テナントの SCHEMA を指す DDL は t1 では失敗する。失敗は文ごとの Tx に分け、後続を 25P02 にしない。
+        for d in &sqls_ddl[..2] {
+            let mut txn = core.new_session_transaction();
+            core.execute_sql_in_txn(&t1, &mut a, &mut txn, "BEGIN")
+                .expect("begin");
+            out.push(norm(core.execute_sql_in_txn(&t1, &mut a, &mut txn, d)));
+            let _ = core.execute_sql_in_txn(&t1, &mut a, &mut txn, "ROLLBACK");
+        }
+        // 成功する Tx では定義を積んだ後の読みを必ず比べる。
+        let mut txn = core.new_session_transaction();
         core.execute_sql_in_txn(&t1, &mut a, &mut txn, "BEGIN")
             .expect("begin");
-        for d in sqls_ddl {
-            out.push(norm(core.execute_sql_in_txn(&t1, &mut a, &mut txn, d)));
-        }
-        if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction {
-            out.push(bypass(&core, &mut operator(), &mut txn, SCAN));
-        }
+        out.push(norm(core.execute_sql_in_txn(&t1, &mut a, &mut txn, B)));
+        assert_eq!(
+            txn.status(),
+            crate::sql::transaction::TransactionStatus::InTransaction,
+            "B must succeed in t1"
+        );
+        out.push(bypass(&core, &mut operator(), &mut txn, SCAN));
         let _ = core.execute_sql_in_txn(&t1, &mut a, &mut txn, "ROLLBACK");
         for d in sqls_ddl {
             out.push(norm(core.execute_sql_in_session(&t1, &mut a, d)));
