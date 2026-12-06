@@ -4664,18 +4664,19 @@ alice の各入口（簡易・拡張・暗黙 Tx・COPY の後・autocommit）�
 | -- | -- |
 | `CREATE INDEX`・`CREATE INDEX IF NOT EXISTS`・`DROP INDEX`・`DROP INDEX IF EXISTS`・`ADD COLUMN IF NOT EXISTS` | 全変種 (0, 0) |
 | `CREATE UNIQUE INDEX`（id・body） | 全変種 (4, 1) |
-| `DROP TABLE s.t` | (96, 2)・(98, 2)・(128, 2)・(130, 2) |
-| `DROP TABLE s.t, public.t2` | (164, 2)・(166, 2)・(212, 2)・(214, 2) |
-| `DROP TABLE s.p CASCADE` | (89, 2)・(89, 2)・(107, 2)・(107, 2) |
-| `DROP TABLE s.p RESTRICT` | (95, 2)・(97, 2)・(127, 2)・(129, 2) |
+| `DROP TABLE s.t` | (120, 2)・(122, 2)・(152, 2)・(154, 2) |
+| `DROP TABLE s.t, public.t2` | (206, 2)・(208, 2)・(254, 2)・(256, 2) |
+| `DROP TABLE s.q CASCADE`（子 `s.k` が外部キーで参照） | (114, 2)・(114, 2)・(132, 2)・(132, 2) |
+| `DROP TABLE s.q RESTRICT`（依存先ありで `2BP01` の拒否） | (15, 1)・(17, 1)・(29, 1)・(31, 1) |
 | `DROP TABLE IF EXISTS`（対象なし） | 全変種 (1, 1) |
 | `ADD COLUMN`（既定値あり・NOT NULL 既定値あり）・`SET DEFAULT`・複数アクション | 全変種 (1, 1) |
 | `DROP COLUMN` | (3, 2)・(3, 2)・(5, 2)・(5, 2) |
 | `SET NOT NULL` | 全変種 (5, 2) |
 | `ADD CONSTRAINT UNIQUE` | (6, 2)・(6, 2)・(8, 2)・(8, 2) |
 | `ADD CONSTRAINT CHECK` | 全変種 (5, 2) |
-| `ADD CONSTRAINT FOREIGN KEY` | (28, 13)・(32, 15)・(58, 27)・(62, 29) |
+| `ADD CONSTRAINT FOREIGN KEY` | (38, 17)・(42, 19)・(68, 31)・(72, 33) |
 
+- CASCADE・RESTRICT の形は、外部キー付きの親子 `s.q`・`s.k` を対象にする。観測は `s.k` への不整合挿入（外部キーの効き）・`s.q` の行削除・両表の行で、巻き戻し後と確定後（RESTRICT は拒否のため ROLLBACK で閉じ、オラクルと一致）に比較する。
 - 他テナントの行の走査の分だけ確認点の総数が増える（`DROP TABLE`・`DROP COLUMN`・`ADD CONSTRAINT UNIQUE`・外部キー）。応答の種類は変わらない。
 - 確認点を通らない形（A2）: 上表の全変種 (0, 0) の形は、位置 0 の発火・既に過ぎた期限でも中断されず、中断なしと同じ応答になり、何も書かない。SQL 層に再判定（SCHEMA の生存・USAGE）の確認点は見つからず、再判定の段は確認点を通らない側。なお `CREATE INDEX`・`DROP INDEX` は Tx の中で確認点を 1 つも持たない。
 - 拡張クエリ: 代表 3 形（`CREATE UNIQUE INDEX`・`DROP TABLE s.t`・`ADD COLUMN`）を Parse・Bind・Execute の全体で掃引。どの位置でも `57014`・`Failed`・部分適用なし・`ROLLBACK TO` で復帰し、完了した応答は簡易クエリと同じ。確認点の総数は簡易クエリ以上。

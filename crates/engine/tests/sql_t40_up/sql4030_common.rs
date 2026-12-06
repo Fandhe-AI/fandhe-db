@@ -37,8 +37,8 @@ pub(crate) const FORMS: &[(&str, &str)] = &[
     ("drop_index_if_exists", "DROP INDEX IF EXISTS s.nosuch"),
     ("drop_table", "DROP TABLE s.t"),
     ("drop_table_mixed", "DROP TABLE s.t, public.t2"),
-    ("drop_table_cascade", "DROP TABLE s.p CASCADE"),
-    ("drop_table_restrict", "DROP TABLE s.p RESTRICT"),
+    ("drop_table_cascade", "DROP TABLE s.q CASCADE"),
+    ("drop_table_restrict", "DROP TABLE s.q RESTRICT"),
     ("drop_table_if_exists", "DROP TABLE IF EXISTS s.nosuch"),
     (
         "alter_add_column",
@@ -109,6 +109,11 @@ pub(crate) fn world(label: &str, others: bool) -> (EngineCore, CleanupGuard) {
         "INSERT INTO s.c (id, pid) VALUES (1, 1) USING OPERATION_ID 'c1'",
         "INSERT INTO s.t (id, body) VALUES (4, 'b4') USING OPERATION_ID 'w1'",
         "CREATE TABLE public.t2 (id BIGINT PRIMARY KEY)",
+        // CASCADE・RESTRICT の形の対象。子 `s.k` が親 `s.q` を外部キーで参照する（依存制約の削除・依存先ありの拒否の観測用）。
+        "CREATE TABLE s.q (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE s.k (id BIGINT PRIMARY KEY, qid BIGINT REFERENCES s.q (id))",
+        "INSERT INTO s.q (id) VALUES (1) USING OPERATION_ID 'q1'",
+        "INSERT INTO s.k (id, qid) VALUES (1, 1) USING OPERATION_ID 'k1'",
     ] {
         auto_ok_as(&core, "alice", q);
     }
@@ -138,6 +143,8 @@ pub(crate) fn probes<'a>(
         "SELECT count(*) FROM s.t",
         "SELECT * FROM s.p ORDER BY id",
         "SELECT * FROM s.c ORDER BY id",
+        "SELECT * FROM s.q ORDER BY id",
+        "SELECT * FROM s.k ORDER BY id",
         "SELECT id FROM s.t WHERE body = 'b1'",
     ] {
         out.push(fire(core, s, t, q));
@@ -148,6 +155,8 @@ pub(crate) fn probes<'a>(
         "INSERT INTO s.t (id, body) VALUES (51, NULL)",
         "INSERT INTO s.t (id, body) VALUES (200, 'x')",
         "INSERT INTO s.c (id, pid) VALUES (9, 999)",
+        "INSERT INTO s.k (id, qid) VALUES (9, 999)",
+        "DELETE FROM s.q WHERE id = 1",
         "INSERT INTO s.t (id, body) VALUES (4, 'b4') USING OPERATION_ID 'w1'",
     ] {
         out.push(fire(core, s, t, q));
@@ -216,13 +225,17 @@ fn recover<'a>(
 /// `state` が見ない対象の断面（`s.p`・`s.c`・`public.t2` の存在と行、外部キー・CHECK・既定値の効き）。世界を変えるため `state` の後に呼ぶ。
 fn extra_state(core: &EngineCore, tenant: &str) -> String {
     let mut out = format!(
-        "s.p={:?} s.c={:?} public.t2={:?}",
+        "s.p={:?} s.c={:?} s.q={:?} s.k={:?} public.t2={:?}",
         ids_of(core, tenant, "s.p"),
         ids_of(core, tenant, "s.c"),
+        ids_of(core, tenant, "s.q"),
+        ids_of(core, tenant, "s.k"),
         ids_of(core, tenant, "public.t2")
     );
     for probe in [
         "INSERT INTO s.c (id, pid) VALUES (9, 999)",
+        "INSERT INTO s.k (id, qid) VALUES (9, 999)",
+        "DELETE FROM s.q WHERE id = 1",
         "INSERT INTO s.t (id, body) VALUES (200, 'x')",
         "INSERT INTO s.t (id) VALUES (9001)",
         "SELECT * FROM s.t ORDER BY id",
@@ -388,11 +401,13 @@ pub(crate) fn sweep(label: &str, sql: &str, ddl_first: bool, others: bool) -> Sw
     }
     // 終端: 中断なしで流して COMMIT し、確定後の世界が autocommit のオラクルと一致する。
     assert_eq!(fire(&core, &mut s, &mut t, sql), applied);
-    let _ = tx_as(&core, "alice", &mut s, &mut t, "COMMIT");
     let code = match applied.split(':').next() {
         Some(c) if c.len() == 5 && c.chars().all(|ch| ch.is_ascii_alphanumeric()) => c.to_string(),
         _ => "ok".to_string(),
     };
+    // 拒否された形（RESTRICT の依存先あり等）は Tx が Failed なので、COMMIT ではなく ROLLBACK で閉じて writer を手放す。
+    let end = if code == "ok" { "COMMIT" } else { "ROLLBACK" };
+    let _ = tx_as(&core, "alice", &mut s, &mut t, end);
     assert_eq!(
         committed(&core, others, code),
         oracle(&format!("{label}-o"), sql, others),

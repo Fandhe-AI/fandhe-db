@@ -93,14 +93,14 @@ fn drop_index_if_exists_cancellation_leaves_no_partial_effect() {
 
 #[test]
 fn drop_table_cancellation_leaves_no_partial_effect() {
-    check_form_with("drop_table", [(96, 2), (98, 2), (128, 2), (130, 2)], true);
+    check_form_with("drop_table", [(120, 2), (122, 2), (152, 2), (154, 2)], true);
 }
 
 #[test]
 fn drop_table_mixed_cancellation_leaves_no_partial_effect() {
     check_form_with(
         "drop_table_mixed",
-        [(164, 2), (166, 2), (212, 2), (214, 2)],
+        [(206, 2), (208, 2), (254, 2), (256, 2)],
         true,
     );
 }
@@ -109,7 +109,7 @@ fn drop_table_mixed_cancellation_leaves_no_partial_effect() {
 fn drop_table_cascade_cancellation_leaves_no_partial_effect() {
     check_form_with(
         "drop_table_cascade",
-        [(89, 2), (89, 2), (107, 2), (107, 2)],
+        [(114, 2), (114, 2), (132, 2), (132, 2)],
         true,
     );
 }
@@ -118,7 +118,7 @@ fn drop_table_cascade_cancellation_leaves_no_partial_effect() {
 fn drop_table_restrict_cancellation_leaves_no_partial_effect() {
     check_form_with(
         "drop_table_restrict",
-        [(95, 2), (97, 2), (127, 2), (129, 2)],
+        [(15, 1), (17, 1), (29, 1), (31, 1)],
         true,
     );
 }
@@ -168,7 +168,7 @@ fn alter_add_check_cancellation_leaves_no_partial_effect() {
 
 #[test]
 fn alter_add_fk_cancellation_leaves_no_partial_effect() {
-    check_form("alter_add_fk", [(28, 13), (32, 15), (58, 27), (62, 29)]);
+    check_form("alter_add_fk", [(38, 17), (42, 19), (68, 31), (72, 33)]);
 }
 
 #[test]
