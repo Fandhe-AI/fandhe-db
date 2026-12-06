@@ -4773,10 +4773,9 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 - 門（writer を取る前）: 関数の DDL・`guarded`・`removed`・SCHEMA の DDL の後は固定文言の `0A000`。述語は `view_precheck_blocked` に寄せ、`CreateView` の腕と共有する。
 - DDL を積んでいない Tx は従来どおり確定済みカタログで検査する（#3728 の D2）。
 - 積んだ後の判定順（すべて `mark_ddl_started` の前。`replace_view_after_ddl`）:
-  - writer 取得 → 作成先の再判定 → 旧定義と循環（`42P17`）→ 本文（新旧）がビュー・matview を指すかの拒否 → 列別名 → 宣言検査 → 計画（`plan_replace_view_src(Some(w))`。`42P16`）。
+  - writer 取得 → 作成先の再判定 → 列別名 → 旧定義と循環（`42P17`）→ 本文（新旧）がビューを指すかの拒否 → 宣言検査 → 計画（`plan_replace_view_src(Some(w))`。`42P16`）。
   - 計画と置換が同じ write txn を読むため、CAS・指紋の食い違いは起きない。起きたら `XX000`。
 - 本文（新旧）がビューを指す形は固定文言の `0A000`（対象名を含まない）。旧定義の Describe のビュー展開が write txn で結線されていないため。受け皿は #3826。
 - 印: 置換、または同じ Tx で消した名前の再作成は `removed` に倒す（`reuses_dropped_name`）。後続の読み取りの受理は #3693。
-- 既知の差: 列別名が不正かつ循環する形のみ、DDL なしの Tx は別名の SQLSTATE、本経路は `42P17` を返しうる（どちらもエラー）。
 - 残す拒否: 関数の DDL の後（#3713）、`removed` の後（#3693）、本文がビューを指す形（#3826）、SCHEMA 配下の名前（#3701）。
 - テスト: `sql_t40_up/sql3819_txn_replace_view_after_ddl.rs`（オラクル比較の表駆動・COMMIT 後・ROLLBACK・`ROLLBACK TO`・DROP 後の再作成・残る拒否・3 テナント）。`sql3554_txn_object_ddl_forms`・`sql80_txn_object_ddl`・`view_precheck_source_tests` の拒否固定を受理へ更新した。
