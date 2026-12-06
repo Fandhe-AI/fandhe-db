@@ -273,6 +273,29 @@ fn copy_with_schema_fn_lookalike_is_accepted() {
     }
 }
 
+/// 別名（`AS current_schema`）と修飾された列参照（`t.current_schema`）は関数の参照ではないので受理する。
+#[test]
+fn copy_with_alias_and_qualified_column_named_like_schema_fn_is_accepted() {
+    let (core, _g) = base_world("sql4032-copy-alias", true);
+    let mut s = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "CREATE SCHEMA s");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE TABLE s.u (id BIGINT PRIMARY KEY, current_schema TEXT)",
+    );
+    for sql in [
+        "COPY (SELECT id AS current_schema FROM s.u) TO STDOUT",
+        "COPY (SELECT u.current_schema FROM s.u u) TO STDOUT",
+    ] {
+        let t = copy_tag(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
+        assert!(t.starts_with("TO "), "{sql}: {t}");
+    }
+}
+
 /// 表を作った後の `COPY (SELECT current_schema()) TO STDOUT` は、確定済みカタログの古い答えを返さないよう拒否する。
 // tracked: #3700
 #[test]
@@ -283,6 +306,7 @@ fn copy_select_with_schema_fn_is_rejected() {
         "COPY (SELECT current_schema ( ) FROM t) TO STDOUT",
         "COPY (SELECT current_schema) TO STDOUT",
         "COPY (SELECT (current_schema)) TO STDOUT",
+        "COPY (SELECT pg_catalog.current_schema()) TO STDOUT",
     ] {
         let t = copy_in_world(World::Target, false, PATH_FIRST, sql, b"");
         assert!(t.starts_with("0A000|"), "{sql}: {t}");

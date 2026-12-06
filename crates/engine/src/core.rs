@@ -27457,9 +27457,14 @@ pub(super) struct ReplaceViewPlan {
     pub(super) appends_columns: bool,
 }
 
-/// `COPY (query) ...` の問い合わせ部が `current_schema`・`current_schemas` の識別子トークンを含むか
-/// （Issue #4032）。関数形（`current_schema()`）に加え、binder が関数として評価する裸の `current_schema`
-/// （`(current_schema)` を含む）も拾う。列名との衝突は区別せず拒否側に倒す（fail-closed）。
+/// `COPY (query) ...` の問い合わせ部が `current_schema`・`current_schemas` の関数・値関数の参照を含むか
+/// （Issue #4032）。関数形（`current_schema()`、`pg_catalog.current_schema()` を含む）に加え、binder が
+/// 関数として評価する裸の `current_schema`（`(current_schema)` を含む）も拾う。
+/// 字句上で関数の参照ではないと確実に言える位置は除く: `AS` の直後（列・表の別名）と、
+/// 修飾された列参照（`t.current_schema`。後続が `(` でないもの）。
+/// 修飾も `AS` も無い裸の識別子は、binder が列を優先するか関数として評価するかを字句だけでは区別できない
+/// ため、同名の列を裸で参照する問い合わせも拒否側に倒す（fail-closed）。`FROM t current_schema` のような
+/// `AS` 省略の別名も同じ理由で拒否のまま。
 /// 表形式の `COPY <表> [(列, ...)] ...` は式を持たないので、対象表名・列リストが同名でも一致させない。
 /// コメント・文字列リテラル・長い識別子の一部には一致しない。字句解析に失敗した文は「含む」とみなす。
 fn copy_sql_calls_schema_fn(sql: &str) -> bool {
@@ -27467,12 +27472,18 @@ fn copy_sql_calls_schema_fn(sql: &str) -> bool {
     let Ok(tokens) = crate::sql::lexer::tokenize(sql) else {
         return true;
     };
+    let is_schema_name = |name: &str| {
+        name.eq_ignore_ascii_case("current_schema") || name.eq_ignore_ascii_case("current_schemas")
+    };
     match tokens.get(1) {
-        // `COPY (query) ...`: 問い合わせ部（と後続のオプション）の識別子を調べる。
-        Some(Token::Punct('(')) => tokens.iter().skip(2).any(|t| match t {
-            Token::Ident(name) => {
-                name.eq_ignore_ascii_case("current_schema")
-                    || name.eq_ignore_ascii_case("current_schemas")
+        // `COPY (query) ...`: 問い合わせ部（と後続のオプション）を調べる。
+        Some(Token::Punct('(')) => (2..tokens.len()).any(|i| match tokens.get(i) {
+            Some(Token::Ident(name)) if is_schema_name(name) => !matches!(
+                i.checked_sub(1).and_then(|j| tokens.get(j)),
+                Some(Token::Ident(prev)) if prev.eq_ignore_ascii_case("AS")
+            ),
+            Some(Token::QualifiedIdent { name, .. }) if is_schema_name(name) => {
+                matches!(tokens.get(i + 1), Some(Token::Punct('(')))
             }
             _ => false,
         }),
