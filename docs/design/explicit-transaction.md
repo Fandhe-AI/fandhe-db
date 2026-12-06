@@ -949,7 +949,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   カタログを読まないので再判定の意味が無い（V2）。no-op（`IF EXISTS` の skip・所有者が変わらない・状態が変わらない行セキュリティ）は
   印を巻き戻す。
 - **後続文の制限（P0。暫定。受け皿は #3533。#3311 の残り）**: ポリシー・行セキュリティ・GRANT/REVOKE・既定権限・所有者・ロール・トリガ・
-  `DROP FUNCTION` を積んだ Tx は `TxnDdlState::guarded` を立て（`started` も立つ）、`check_post_ddl_statement` が DDL・Tx 制御・
+  `DROP FUNCTION` を積んだ Tx は `TxnDdlState::guarded`（種別の集合。「#3727 の実装記録」）に種別を足し（`started` も立つ）、`check_post_ddl_statement` が DDL・Tx 制御・
   セッション変数の `SET`/`SHOW` 以外を固定文言の `0A000` にする。権限判定・ポリシー適用・トリガの発火・関数の解決は確定済みの
   カタログを読むため、同じ Tx で変えた内容を見ずに通す fail-open を作らない（SELECT・INSERT・`SET ROLE`・ルーチン呼び出し・
   カーソル・`EXPLAIN`・`COPY` などは `0A000`）。文言は文の種類だけで名前・存在を含まない。`CREATE [OR REPLACE] FUNCTION` は従来
@@ -971,7 +971,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   対応表（`roles` と同じ write txn）・キャッシュ（世代を鍵にするものは write txn の内容を載せない）は対象外または変更なし。
   `function_scopes` は `ROLLBACK TO` で戻さない（取り消した関数 DDL の scope を COMMIT 後に余分に bump するだけで、他セッションの
   refresh が再読込するだけ。偽陰性を生まない）。
-- **`ROLLBACK TO`**: `WriteMarks` に `ddl_guarded` の水位を足し、`restore_at` の成功後にだけ戻す。権限・ポリシー・トリガ・
+- **`ROLLBACK TO`**: `WriteMarks` に `ddl_guarded`（種別の集合）の水位を足し、`restore_at` の成功後にだけ戻す。権限・ポリシー・トリガ・
   ACL・所有者・ロール・メンバーシップ・ログイン名・関数の各カタログ表の型は `table_image::SHAPES` に含まれるため差分方式で戻る。
 - **変更ログ・PITR**: 1 commit = 1 レコード（既存）。表の足跡を持たないロール DDL だけの Tx も COMMIT できる。
 - **受理しない形（`0A000`）**: PL/pgSQL 本体・`DO`・動的 `EXECUTE` の中の本種別の DDL（D6。`plpgsql_host::classify` が DML と SELECT 系
@@ -4905,3 +4905,24 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 ### 未実施
 
 変異確認（mutation）は行っていない。`CREATE OR REPLACE VIEW` は #3701・#3819。
+
+### #3727 の実装記録（Tx の guarded の印を DDL の種別ごとに分ける。SQL-80 のポインタ。親 #3713）
+
+- **目的**: 後続の子が種別ごとに後続文を受理できるよう、印を種別に分ける。受理・拒否の範囲は変えない（どの種別でも従来と同じ文が同じ文言で拒否される）。
+- **表現**: bool を並べず、種別の列挙 `GuardedKind` と集合型 `GuardedMarks`（ビット集合）にした。`TxnDdlState`・`DdlMarkSnapshot`・`WriteMarks` は集合ごと写すため、種別を足しても写し漏れで印が消える fail-open が構造的に起きない。
+  `mark_ddl_guarded` は種別を必須の引数にする。
+- **分類**:
+
+  | 種別 | 印を立てる文 | 理由 |
+  | ---- | ------------ | ---- |
+  | Privilege | `GRANT`/`REVOKE`（対象オブジェクト）・`ALTER DEFAULT PRIVILEGES` | ACL を変える。既定権限は後から作るオブジェクトの ACL を決める |
+  | Role | `CREATE`/`ALTER`/`DROP ROLE`・ロールのメンバーシップの `GRANT`/`REVOKE` | `SET ROLE`・権限の継承に効く |
+  | Owner | `ALTER ... OWNER TO` | ACL と行セキュリティの両方に効く |
+  | Policy | `CREATE`/`ALTER`/`DROP POLICY`・`ALTER TABLE ... ROW LEVEL SECURITY` | どちらも行の可視性の判定が読むカタログ |
+  | Trigger | `CREATE`/`DROP TRIGGER` | 発火の判定が読むカタログ |
+  | Function | `DROP FUNCTION` | 関数の解決が読むカタログ（`CREATE [OR REPLACE] FUNCTION` は従来どおり印を立てない） |
+
+- **読み手**: すべて和（`has_guarded_ddl`。集合が空でない）のまま。`added_only`・`check_post_ddl_statement`・`check_post_ddl_copy`・`insert_select_writer`・CTAS の腕・`view_precheck_blocked`・`ddl_schema_added_only`。
+- **巻き戻し**: `ROLLBACK TO` と no-op の巻き戻し（`restore_ddl_started`）は集合ごと戻す（schema の印と違い単調ではない）。実際の `CREATE POLICY` の後の no-op の `GRANT role` は、policy を残し role を立てない。
+- **後続の子**: 「立っている印の集合が結線済みの種別の部分集合」のときだけ開く形にする。本 Issue では判定関数を足さない。
+- **固定したテスト**: `sql::transaction::tests`（種別・`ROLLBACK TO`・no-op・寿命）、`core::txn_security_ddl_tests`（実 SQL の分類。メンバーシップは Role）、`sql_t40_up/sql3727_txn_guarded_kinds.rs`（種別ごとの後続文の固定文言・`ROLLBACK TO`・版一致の拡張クエリの Execute）。`COPY` の入口は `sql3551` 系・`check_post_ddl_copy` 側の既存の固定による。

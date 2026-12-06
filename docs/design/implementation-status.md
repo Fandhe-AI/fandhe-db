@@ -3185,3 +3185,11 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 追加: engine の結合テスト `sql40_default_privileges_txn_sequence`、PG17 照合シナリオ `default_acl_implicit_sequence.scn`。`ADD COLUMN` の不適用の固定に `intentional` の注記。
 - 結論: `CREATE TABLE` の形は PG17 と一致、`ADD COLUMN` は既定 ACL を適用しない意図的な差（fail-closed）。
 - 対象外: `ADD COLUMN` へ既定 ACL を適用して PG17 へ揃える実装は対応しない（別 Issue の候補・未起票）。既存行の差は #3800、IDENTITY の変更は #3712。
+
+### #3727 Tx の guarded の印を DDL の種別ごとに分ける（SQL-80 のポインタ。親 #3713）
+
+- `TxnDdlState::guarded`・`DdlMarkSnapshot`・`WriteMarks::ddl_guarded` を種別の集合（`GuardedMarks`）にした。受理・拒否の範囲は不変（読み手はすべて和）。
+- テスト: `sql::transaction::tests`・`core::txn_security_ddl_tests`・`sql_t40_up` の `sql3727_txn_guarded_kinds`。既存の拒否固定テストは無変更で通る。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3727 の実装記録」。
+- 対象外: 後続文の受理は #3713 の後続の子、拡張クエリの受理は #3696。
+
