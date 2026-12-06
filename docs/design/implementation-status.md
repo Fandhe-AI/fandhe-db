@@ -3171,3 +3171,10 @@ SQL-80・TABLE-41 のポインタ。`core/txn_ddl_objects.rs` の `CreateView` �
 ## Issue #3825 DDL を積んだ Tx の要素つき CREATE SCHEMA
 
 SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が、DDL を積んだ Tx（関数・権限等・`removed`・SCHEMA の DDL を除く）で write txn を読む準備（#3820 の統合入口）と ENUM の解決元の切り替えを行って受理する。設計記録は `explicit-transaction.md`「#3825 の実装記録」。テスト: `sql_t40_up/sql3825_txn_schema_elements_after_ddl.rs`、既存の拒否固定の注記の付け替え。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 関数・guarded の後は #3713、`removed` の後は #3693、SCHEMA の DDL の後・作成後の文は #3700。
+
+## Issue #3821: DDL 済みの Tx の列別名つき・CHECK OPTION つき CREATE VIEW の入口別・主体別・SAVEPOINT・3 テナントの固定（SQL-80。親 #3701）
+
+- テストのみ。production コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 追加したテスト: engine の結合テスト `sql3821_{common,entries,rewind,roles,tenants}`、wire の `sql3750_txn_create_view_precheck`。拒否固定の注記: `tracked: #3713, #3693`（入口別の残る拒否）・`tracked: #3713, #3700` と `intentional`（ACL の対象の到達性）。
+- 結果と構成は `docs/design/explicit-transaction.md`「#3821 の実装記録」。
+- 対象外: `CREATE OR REPLACE VIEW` は #3701、関数・guarded・`removed`・SCHEMA の DDL の後の受理は #3713・#3693・#3700、本文がビューを指す形は #3693。
