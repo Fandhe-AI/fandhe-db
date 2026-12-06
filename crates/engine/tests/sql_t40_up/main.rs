@@ -153,6 +153,7 @@ mod sql3982_cache_reuse;
 mod sql3982_cancel;
 mod sql3982_common;
 mod sql3982_roles;
+mod sql4028_security_ddl;
 mod sql4029_common;
 mod sql4029_entries;
 mod sql4029_roles;

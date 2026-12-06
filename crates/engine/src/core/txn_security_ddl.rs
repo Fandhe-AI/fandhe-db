@@ -6,9 +6,9 @@
 //! `core.rs` の `execute_in_active_txn_inner` が [`EngineCore::execute_security_ddl_in_txn`] を呼ぶ。本体は
 //! autocommit と同じ `sql/*_ddl.rs` の `execute_*_in`（共有 write txn を渡す）で、第 2 の実行器は作らない。
 //! commit は Tx の COMMIT が 1 回だけ行う。判定順（権限の無い主体へ対象の有無を返さない）: 権限ゲート（`42501`）→
-//! 未対応の形の拒否（`0A000`）→ writer の取得（`55P03`・`40001`）→ DDL を積んだ印 → 本体。前二者は writer を取る前・
-//! カタログを読む前。本体が失敗した Tx は `Failed` になり COMMIT できない。付与者の権限・所有者・依存の判定は
-//! 本体が write txn の上で行うため、writer 取得後の再判定は構造的に満たされる。
+//! 未対応の形の拒否（`0A000`）→ writer の取得（`55P03`・`40001`）→ SCHEMA 配下の対象の生存・USAGE の write txn 上での
+//! 再判定 → DDL を積んだ印 → 本体。本体が失敗した Tx は `Failed` になり COMMIT できない。付与者の権限・所有者・
+//! 依存の判定は本体が write txn の上で行う。
 //!
 //! 後続文の扱い（P0）: 権限・ポリシー・ロール・トリガ・関数削除の DDL を積んだ Tx は `SessionTransaction::mark_ddl_guarded`
 //! の種別つきの印（`GuardedKind`。権限・ロール・所有者・ポリシー・トリガ・関数削除。ロールのメンバーシップはロール）を持ち、`core/txn_ddl.rs::check_post_ddl_statement` が DDL・Tx 制御・セッション変数以外の文を `0A000` にする。
@@ -16,8 +16,9 @@
 //! 通す fail-open を作らない。`CREATE [OR REPLACE] FUNCTION` だけは印を立てず、レジストリ経由で後続の呼び出しが新定義を見る。
 //!
 //! 受理しない形（`0A000`）: PL/pgSQL 本体・`DO`・動的 `EXECUTE` の中の本種別、共有 public 表への `CREATE TRIGGER`、
-//! 一時表への `OWNER TO`。SCHEMA 配下の関係（内部キー `#<id>.<name>`）が対象の文は、表・索引・関数の DDL を積んだ後は、
-//! 確定済みカタログの名前解決が別の関係へ誤解決しうる（fail-open）ため [`reject_schema_keys_after_shape_change`] が拒否する。
+//! 一時表への `OWNER TO`。SCHEMA 配下の関数（`DROP FUNCTION`・関数への `GRANT`・トリガ関数）と `OWNER TO` の対象は、
+//! 表・索引・関数の DDL を積んだ後は [`reject_schema_keys_after_shape_change`] が拒否する（#3699）。
+//! 関係を対象にする文は、名前解決が write txn と重ね見に結線済みのため受理する。
 
 use super::{EngineCore, ParsedSql};
 use crate::policy::PolicyContext;
@@ -33,15 +34,12 @@ fn internal() -> SqlSurfaceError {
     }
 }
 
-/// 表・索引・関数の DDL を積んだ Tx で、SCHEMA 配下の内部キー（`#<id>.<name>`）に解決された対象を拒否する
-/// （`0A000`。P0・fail-closed。受け皿は #3315）。
+/// 表・索引・関数の DDL を積んだ Tx で、SCHEMA 配下の内部キー（`#<id>.<name>`）に解決された関数・`OWNER TO` の対象を
+/// 拒否する（`0A000`。P0・fail-closed。受け皿は #3699）。
 ///
-/// 名前解決は文ごとに確定済みのカタログで行われる。同じ Tx で作った public の表・関数は確定済みカタログには
-/// まだ無いため、`search_path` で見える SCHEMA 配下の同名の関係へ解決されてしまい、本種別の DDL が別の表・関数へ
-/// 当たって権限・ポリシー・トリガを変える。Tx の積んだ内容と食い違いうる状況（関係・関数の集合が変わった）では、
-/// 内部キーに解決された対象を受け付けない。何も積んでいなければ解決は確定済みの状態と一致するため受理する。
-/// 文言は固定で、名前・存在を含まない。`shape_changed` は対象の種類に対応する集合が変わったか（関係なら
-/// `has_relation_ddl`、関数なら `has_function_ddl`。種類を混ぜない。トリガ関数を同じ Tx で作ってトリガを張る形を通すため）。
+/// 関数の未修飾名の解決は重ね見に結線されておらず、確定済みカタログが別の SCHEMA の同名の関数へ誤解決しうる。
+/// 何も積んでいなければ解決は確定済みの状態と一致するため受理する。文言は固定で、名前・存在を含まない。
+/// `shape_changed` は対象の種類に対応する集合が変わったか（関係なら `has_relation_ddl`、関数なら `has_function_ddl`）。
 fn reject_schema_keys_after_shape_change<'a>(
     shape_changed: bool,
     keys: impl IntoIterator<Item = &'a str>,
@@ -55,6 +53,33 @@ fn reject_schema_keys_after_shape_change<'a>(
         ));
     }
     Ok(())
+}
+
+/// 権限・ポリシー・トリガ・行セキュリティの DDL が対象にする SCHEMA 配下の関係の内部キー（`#<id>.<name>`）。
+/// 対象が無い文・関数キーは含めない（関数は [`reject_schema_keys_after_shape_change`] が扱う）。
+pub(super) fn security_ddl_relation_keys(parsed: &ParsedSql) -> Vec<&str> {
+    use crate::sql::allowlist::ValidatedAlterTable;
+    let keys: Vec<&str> = match parsed {
+        ParsedSql::CreatePolicy(s) => vec![s.table.as_str()],
+        ParsedSql::AlterPolicy(s) => vec![s.table.as_str()],
+        ParsedSql::DropPolicy(s) => vec![s.table.as_str()],
+        ParsedSql::CreateTrigger(s) => vec![s.table.as_str()],
+        ParsedSql::DropTrigger(s) => vec![s.table.as_str()],
+        ParsedSql::AlterTable(ValidatedAlterTable::RowSecurity(rs)) => {
+            vec![rs.table_name.as_str()]
+        }
+        ParsedSql::GrantRevoke(s) => match &s.target {
+            GrantTarget::Objects(o) => o
+                .tables
+                .iter()
+                .map(String::as_str)
+                .chain(o.sequences.iter().map(String::as_str))
+                .collect(),
+            GrantTarget::Roles(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    keys.into_iter().filter(|k| k.starts_with('#')).collect()
 }
 
 impl EngineCore {
@@ -140,11 +165,13 @@ impl EngineCore {
             }
             ParsedSql::CreatePolicy(stmt) => {
                 require_ddl(session, DdlStatementKind::CreatePolicy)?;
-                reject_schema_keys_after_shape_change(
-                    txn.has_relation_ddl(),
-                    [stmt.table.as_str()],
-                )?;
                 txn.ensure_writer(ctx)?;
+                self.recheck_security_target_schemas_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    &[stmt.table.as_str()],
+                )?;
                 txn.mark_ddl_guarded(GuardedKind::Policy);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::policy_ddl::execute_create_policy_in(
@@ -157,11 +184,13 @@ impl EngineCore {
             }
             ParsedSql::AlterPolicy(stmt) => {
                 require_ddl(session, DdlStatementKind::AlterPolicy)?;
-                reject_schema_keys_after_shape_change(
-                    txn.has_relation_ddl(),
-                    [stmt.table.as_str()],
-                )?;
                 txn.ensure_writer(ctx)?;
+                self.recheck_security_target_schemas_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    &[stmt.table.as_str()],
+                )?;
                 txn.mark_ddl_guarded(GuardedKind::Policy);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::policy_ddl::execute_alter_policy_in(
@@ -174,11 +203,13 @@ impl EngineCore {
             }
             ParsedSql::DropPolicy(stmt) => {
                 require_ddl(session, DdlStatementKind::DropPolicy)?;
-                reject_schema_keys_after_shape_change(
-                    txn.has_relation_ddl(),
-                    [stmt.table.as_str()],
-                )?;
                 txn.ensure_writer(ctx)?;
+                self.recheck_security_target_schemas_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    &[stmt.table.as_str()],
+                )?;
                 let snap = txn.mark_ddl_guarded(GuardedKind::Policy);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::policy_ddl::execute_drop_policy_in(
@@ -197,18 +228,17 @@ impl EngineCore {
                 crate::sql::grant_ddl::require_grant_principal(session)?;
                 if let crate::sql::allowlist::GrantTarget::Objects(o) = &stmt.target {
                     reject_schema_keys_after_shape_change(
-                        txn.has_relation_ddl(),
-                        o.tables
-                            .iter()
-                            .map(String::as_str)
-                            .chain(o.sequences.iter().map(String::as_str)),
-                    )?;
-                    reject_schema_keys_after_shape_change(
                         txn.has_function_ddl(),
                         o.functions.iter().map(|f| f.name.as_str()),
                     )?;
                 }
                 txn.ensure_writer(ctx)?;
+                self.recheck_security_target_schemas_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    &security_ddl_relation_keys(parsed),
+                )?;
                 let snap = txn.mark_ddl_guarded(match &stmt.target {
                     GrantTarget::Objects(_) => GuardedKind::Privilege,
                     GrantTarget::Roles(_) => GuardedKind::Role,
@@ -330,14 +360,16 @@ impl EngineCore {
                 // WHEN 条件の定義時の意味検査（Issue #3190。D7）。権限ゲートの後・カタログ書き込みの前。
                 self.validate_trigger_when(stmt)?;
                 reject_schema_keys_after_shape_change(
-                    txn.has_relation_ddl(),
-                    [stmt.table.as_str()],
-                )?;
-                reject_schema_keys_after_shape_change(
                     txn.has_function_ddl(),
                     [stmt.function.as_str()],
                 )?;
                 txn.ensure_writer(ctx)?;
+                self.recheck_security_target_schemas_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    &[stmt.table.as_str()],
+                )?;
                 txn.mark_ddl_guarded(GuardedKind::Trigger);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::trigger_ddl::execute_create_trigger_in(
@@ -350,11 +382,13 @@ impl EngineCore {
             }
             ParsedSql::DropTrigger(stmt) => {
                 require_ddl(session, DdlStatementKind::DropTrigger)?;
-                reject_schema_keys_after_shape_change(
-                    txn.has_relation_ddl(),
-                    [stmt.table.as_str()],
-                )?;
                 txn.ensure_writer(ctx)?;
+                self.recheck_security_target_schemas_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    &[stmt.table.as_str()],
+                )?;
                 let snap = txn.mark_ddl_guarded(GuardedKind::Trigger);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::trigger_ddl::execute_drop_trigger_in(
@@ -379,11 +413,17 @@ impl EngineCore {
     pub(super) fn execute_row_security_in_txn<'e>(
         &'e self,
         ctx: &PolicyContext,
+        session: &SessionState,
         txn: &mut SessionTransaction<'e>,
         stmt: &crate::sql::allowlist::ValidatedAlterTableRowSecurity,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        reject_schema_keys_after_shape_change(txn.has_relation_ddl(), [stmt.table_name.as_str()])?;
         txn.ensure_writer(ctx)?;
+        self.recheck_security_target_schemas_in_txn(
+            ctx,
+            session,
+            txn,
+            &[stmt.table_name.as_str()],
+        )?;
         let snap = txn.mark_ddl_guarded(GuardedKind::Policy);
         let write_txn = txn.write_txn().ok_or_else(internal)?;
         let (outcome, changed) = crate::sql::ddl::execute_alter_table_row_security_in(
