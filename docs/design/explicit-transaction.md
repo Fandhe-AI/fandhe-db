@@ -2037,7 +2037,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   巻き込まれないよう、同じ文で作った SEQUENCE の内部 ID を一括削除の対象から除く。既知の差: 旧 SEQUENCE が文の途中まで残るため、
   新しい SEQUENCE の名前は `t_m_seq1` になる（PostgreSQL は `t_m_seq`）。
 - **既知の差・対象外**: 表の所有者の既定 ACL（`ALTER DEFAULT PRIVILEGES`）は暗黙 SEQUENCE へ適用しない（暗黙の採番は表の INSERT 権限だけで通り、
-  ACL が効くのは明示の `nextval('<名前>')` だけ。付けない側は fail-closed）。上限到達の `2200H` の成否は他テナントの行数に依存する
+  ACL が効くのは明示の `nextval('<名前>')` だけ。付けない側は fail-closed）。PG17 との差と扱いは「PG17 との差」節の「後続の記録（#3711）」。上限到達の `2200H` の成否は他テナントの行数に依存する
   （利用者が `MAXVALUE`・SMALLSERIAL を選んだ場合に限り、DDL 権限を持つ運用者にだけ観測できる。生成列の評価エラーと同じ、共有資源の DDL の既知の性質）。
   SCHEMA 配下の表の Tx 内 `ALTER` の SERIAL・IDENTITY は #4027 で受理。一時表の SERIAL・IDENTITY は #3604。
 - **テスト**: `sql80_txn_add_column_serial.rs`（列の種類、テナントごとの埋め戻しと続きの採番、同じ Tx での INSERT、ROLLBACK・
@@ -2713,6 +2713,7 @@ Tx 内 DDL の実装（#3546〜#3554 ほか）が「未検証」のまま残し�
 | 隔離 | 件（シナリオ 1 ファイル）ごとに PG は `CREATE DATABASE ... TEMPLATE template0`、本実装は新しい `--db` で起動し直す。コンテナは loopback の一時ポートだけに公開する使い捨て。パスワードは実行ごとの乱数で、ファイル・出力に残さない |
 | 決定性 | 全シナリオを 2 回流し、両側の記録が完全に一致することを確かめた |
 | #3815 の実測 | 同じ `postgres:17.11`（同じイメージ ID）と、main の `a1c5f71b` の wire-server（release）。新しい 7 ファイル（`param_type_change`・`result_column_type`・`vanished_column`・`rewind_positions`・`autocommit_after_commit`・`update_from`・`bound_portal`）だけを流し、PG17 と本実装の記録（`PG17_KEEP_OUT`）を 2 回流して完全に一致することを確かめた。既存シナリオは流し直していない |
+| #3711 の実測 | 同じ `postgres:17.11`（同じイメージ ID）、docker 29.10.0。新しい 1 ファイル（`default_acl_implicit_sequence`）だけを流し、PG 側の記録を 2 回流して一致することを確かめた。終了コードは 1（本実装側が `has_sequence_privilege` 未対応のため。実行失敗ではない） |
 | #3855 の実測 | 同じ `postgres:17.11`（同じイメージ ID `sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f`）、docker 29.10.0、main の `65209d1d` の wire-server（release）。新しい 9 ファイル（`quoted_reserved_` の `true`・`false`・`null`・`user`・`current_user`・`session_user`・`current_date`・`current_timestamp`・`control`）だけを流し、PG17 と本実装の記録（`PG17_KEEP_OUT`）を 2 回流して完全に一致することを確かめた。既存シナリオは流し直していない。終了コードは両回とも 1（差あり）で、実行失敗ではない |
 
 ### 手順
@@ -2797,7 +2798,7 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | Tx 内 `CREATE TABLE` の SERIAL・IDENTITY の採番、`ROLLBACK` の後の参照（`42P01`）、作り直した後の採番 | 一致 | 同 | 一致 |
 | IDENTITY ALWAYS への明示値（`428C9`）・BY DEFAULT への明示値と採番 | 一致 | 同 | 一致 |
 | 表を作った後の `SAVEPOINT` へ戻る `ROLLBACK TO` の後の採番・`IF NOT EXISTS`・不正なオプション | 一致 | 同 | 一致 |
-| `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3711・#3712） |
+| `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3712・#3800） |
 | 既存行のある表への `ADD COLUMN ... serial` | 成功 | `42601` | (c) #3800（既存行のある表への `ADD COLUMN serial`） |
 | Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | `0A000` | (c) #3798（Tx 内および自動コミットの `SELECT nextval(...)` の形） |
 | `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `0A000`（`SELECT nextval(...)` の形が通らないため観測できない） | 上の行に同じ |
@@ -2990,6 +2991,24 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800
 
 （2〜4 は、照合に使った形が本実装で未対応なだけの可能性があり、各 Issue の着手前に最小の再現を確かめる。）
+
+### 後続の記録（#3711）: 既定 ACL の暗黙 SEQUENCE への効き
+
+`ALTER DEFAULT PRIVILEGES`（全体と `IN SCHEMA`）を autocommit で設定した後に、SERIAL・IDENTITY の暗黙 SEQUENCE を autocommit と Tx で作り、COMMIT 後の観測で比べた（SQL-80・SQL-40・TABLE-24 のポインタ）。PG17 は `has_sequence_privilege(bob・cindy, seq, 'USAGE')`、本実装は bob・cindy の明示 `nextval` の結果（`ok` か SQLSTATE）。全体の既定は bob、`IN SCHEMA s` の既定は cindy へ付ける。
+
+| 形 | PG17 (bob, cindy) | 本実装の autocommit | 本実装の Tx | 扱い |
+| -- | ----------------- | ------------------- | ----------- | ---- |
+| public の `CREATE TABLE` の SERIAL・IDENTITY | (t, f) | (ok, 42501) | 同 | 一致 |
+| SCHEMA 配下の `CREATE TABLE` の SERIAL・IDENTITY | (t, t) | (ok, ok) | 同 | 一致 |
+| public の空の表への `ADD COLUMN` の SERIAL・IDENTITY | (t, f) | (42501, 42501) | 同 | (b) 意図的な差 |
+| SCHEMA 配下の空の表への `ADD COLUMN` の SERIAL・IDENTITY | (t, t) | (42501, 42501) | 同 | (b) 意図的な差 |
+| Tx を `ROLLBACK` した `CREATE TABLE` の SEQUENCE | `42P01` | 同 | 同 | 一致 |
+
+- **結論**: `CREATE TABLE` の形は PG17 と一致し、autocommit と Tx の結果も一致する。`ADD COLUMN` の暗黙 SEQUENCE は既定 ACL を受けない。PG17 は受けるため差だが、権限を広げない側（fail-closed）へ倒す意図的な差として残す（オーナー判断。Issue #3711）。暗黙の採番は表の INSERT 権限だけで通るので、利用者が困るのは明示の `nextval`・`currval`・`setval` に限り、回避は `GRANT ... ON SEQUENCE` の明示付与。
+- **揃える実装**: 別 Issue の候補だが未起票（起票は承認が要る）。
+- **固定したテスト**: `crates/engine/tests/table_rls/sql40_default_privileges_txn_sequence.rs`（autocommit と Tx の一致・`ADD COLUMN` の不適用・既定なしの全拒否・明示 GRANT の陽性対照・3 テナントの越境・ROLLBACK と内部 ID の再利用）。`ADD COLUMN` の不適用の固定には `intentional` の注記を付けた。
+- **照合環境**: 照合シナリオ `scripts/pg17_compare/txn_ddl/default_acl_implicit_sequence.scn`。`postgres:17.11`（イメージ ID `sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f`）、docker 29.10.0。PG 側の記録を 2 回流して完全に一致した。本実装側はハーネスのユーザーがカタログのロールに束縛されず、`has_sequence_privilege` も未対応（`42883`）のため観測できない。本実装の列は engine の結合テストを正とする。
+- **系統 5 の埋め戻し**: 既存行のある表への `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` は、今回も照合していない（受け皿は #3712・#3800）。
 
 ## #3723 の実装記録（DDL 済みの Tx の拡張クエリの `COPY`。SQL-80 のポインタ。WIRE-17・WIRE-20・WIRE-21 は関連。親 #3696）
 
@@ -4429,7 +4448,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **印と後続文**: 暗黙 SEQUENCE を実際に作ったとき（skip は除く）`schema_relations_created` を立てる。作成後の拡張 Execute は `0A000`（未修飾 `nextval` が確定済みカタログで `public` の同名へ解決され、非トランザクションの採番を進めるのを防ぐ。受け皿 #3700）。この Tx で作った SCHEMA の表の場合は `schema_added_then_populated` も立てる。自動名の取り直しは `auto_names_reuse_dropped` が厳格側へ倒す（受け皿 #3785）。
 - **採番状態・中断**: 巻き戻し・確認点は #3605 の仕組みを流用する。ROLLBACK・`ROLLBACK TO`・中断（`57014`）の後に列・SEQUENCE・採番状態は残らない。
 - **テスト**: `tests/sql_t40_up/sql4027_schema_add_column_serial.rs`、`sql3747_matrix.rs`・`sql80_txn_add_column_serial.rs`（拒否から受理へ更新）、`core/txn_ddl/schema_recheck_tests.rs`。
-- **対象外**: 既定 ACL の暗黙 SEQUENCE への効きは #3711、既存行のある表への SERIAL 追加の差は #3800、既存列の IDENTITY 変更と採番方式以外の表への追加は #3712（`0A000` を維持）、自動名を取り直した後の参照は #3785、作成後の拡張 Execute は #3700。
+- **対象外**: 既定 ACL の暗黙 SEQUENCE への効きは #3711 で確認（「後続の記録（#3711）」）、既存行のある表への SERIAL 追加の差は #3800、既存列の IDENTITY 変更と採番方式以外の表への追加は #3712（`0A000` を維持）、自動名を取り直した後の参照は #3785、作成後の拡張 Execute は #3700。
 
 ## #4024 の実装記録（SCHEMA 配下の表の `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
@@ -4480,7 +4499,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **採番状態の巻き戻し**: 内部 ID の再利用対策（採番器の `evict`）は既存の仕組みを流用する。DROP は COMMIT 後に `evict` され、同名の再作成は START から始まる。
 - **中断**: `CREATE SEQUENCE` の本体と、依存・状態行の走査が空の `DROP SEQUENCE` は確認点を通らない。失敗は DDL の印より前か本体の中で返り、`ROLLBACK TO` で部分適用が残らない。
 - **テスト**: `tests/sql_t40_up/sql4021_schema_sequence.rs`、`core/txn_ddl/schema_recheck_tests.rs`（写像）、wire-server `wire_proto/sql4021_txn_schema_sequence.rs`。
-- **対象外**: SCHEMA 配下の `ALTER SEQUENCE` は #4022 で受理。SERIAL／IDENTITY 列の追加は #3699 の別の子、既定 ACL の暗黙 SEQUENCE への効きは #3711。
+- **対象外**: SCHEMA 配下の `ALTER SEQUENCE` は #4022 で受理。SERIAL／IDENTITY 列の追加は #3699 の別の子、既定 ACL の暗黙 SEQUENCE への効きは #3711 で確認（「PG17 との差」節の「後続の記録（#3711）」）。
 
 ## #4020 の実装記録（SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
