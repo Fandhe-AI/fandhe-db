@@ -4958,3 +4958,46 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - 比較の基準: 同じ表の DDL を autocommit で先に確定させた世界。`search_path = s, public`／`public, s` の両方で、COMMIT 後の権限・ポリシー・トリガの有無が一致する。共有 public 表へのトリガは autocommit でも `0A000`（両者一致を確認）。
 - テスト: `sql_t40_up/sql4028_security_ddl.rs`（オラクル一致・`UPDATE OF`・後続文・SAVEPOINT・USAGE の取り消し・Bind 済み portal の拒否）。既存の固定 3 件（`sql3737_fk_ddl_misc`・`sql3982_roles`・`sql80_txn_schema_table`）を受理の挙動へ更新し、`tracked: #3699` を外した。
 - 対象外: `OWNER TO` と関数のキー（#3699）、後続文の受理（#3713）、同じ Tx の `GRANT USAGE` 直後の修飾名の解決（#3700）。
+
+## #3752 の実装記録（SELECT の ACL ゲートの読み取り元を write txn にできる形にする）
+
+- ポインタ: SQL-80・SQL-40。親は #3713（#3727 の後続）。本番の挙動（受理範囲・SQLSTATE・文言・判定順）は変えない refactor。
+- 方式
+  - 読み取り元の型 `AclSource`（`sql/privilege_gate/read.rs`）は `Latest`（最新の確定済み）・`Snapshot`（`BEGIN` 時点）・`Writer`（共有 write txn）の 3 状態。`ParsedScope`・`require_relations_bits`・COPY のゲートはこの型を受ける。
+  - 判定の実装は 1 つ（`evaluate_in_txn`）で、3 腕とも同じ関数へ渡す。`Writer` の腕は照会の失敗・不在で `Latest` へ落ちない（同じ Tx の REVOKE・DROP を古い ACL で通さない）。
+  - `Writer` で判定する呼び出し元は、SCHEMA の解決器も同じ write txn を読むもの（`schema_resolver_for_src(Some(w))`）にそろえる。順序は「SCHEMA の解決 → `USAGE` → 権限」のまま。
+  - 静的な EXPLAIN・`USING PLAN` は `Snapshot` を `Latest` へ落とし、`Writer` は保つ（`acl_source_for`）。writer は最新の確定済み状態に自分の変更を足したもので、`Latest` へ落とすと自分の変更を無視して読み取り元が混ざる。
+  - 関数 EXECUTE の拒否集合は `denied_function_keys_in_txn<R: ReadSource>` に切り出し、`function_acl_scope_src` が `AclSource` で選ぶ。`check_schema_usage_for_in_txn` は `ReadSource` 汎用にした。
+- 本番の呼び出し元は確定済みの読み取り元のまま（`Writer` を渡すのは単体テストだけ）。理由: 簡易クエリの Tx 経路では ACL ゲート（`parse_tokens_gated`）が `check_post_ddl_statement` の固定文言の `0A000` より前に走るため、write txn を渡すと同じ Tx の REVOKE の後の文が `0A000` ではなく `42501` に変わりうる。配線は #3713 で、後続文の受理と同時に行う。
+- 表 A: 読み取り系の判定の入口ごとの今の読み取り元（本 Issue では配線を変えず、分類だけ記録する）
+
+| 入口 | 今の読み取り元 | write txn への差し替え |
+| ---- | -------------- | ---------------------- |
+| 簡易クエリ（`parse_tokens_gated`） | `Snapshot`（`BEGIN` 時点）。writer 経路・autocommit は `Latest` | 可（`AclSource::Writer`）。ただし後続文の `0A000` との順序を #3713 で決める |
+| 拡張クエリの Parse・Bind・Describe | 同上（`acl_snap`） | 可。同上 |
+| 一時表の振り分け（`temp_route`） | `Latest`（Parse は `acl_snap`） | 可。同上 |
+| COPY（`begin_copy*`） | 非 Tx は `Latest`、Tx は `acl_snap` | 可。同上 |
+| HTTP の bound 読み取り（`require_table_select`） | `Latest` | Tx を持たないので差し替え不要 |
+| PL/pgSQL 本体・トリガ本体・INSTEAD OF | 呼び出し元の経路の読み取り元 | 未配線（#3713） |
+| 持ち越したカーソルの再検査 | 呼び出し側の `src`（`ReadSource` 汎用） | 既に汎用 |
+| Bind の SCHEMA の再検査・`search_path` の probe | `Latest` または `Snapshot`（`check_schema_usage_for*`） | `check_schema_usage_for_in_txn` が汎用なので可 |
+| 関数 EXECUTE（`function_acl_scope`） | `Latest`（本番の 8 か所） | `function_acl_scope_src` で可 |
+| SEQUENCE（`setval`・`lastval`・nextval／currval） | Tx 内は既に write txn、autocommit は確定済み | コードの変更なし |
+
+- 表 B: このリファクタが通るカタログの読み取り箇所（security-auditor の監査用）
+
+| 関数 | 読み取り元 | 根拠 |
+| ---- | ---------- | ---- |
+| `require_relations_bits` → `evaluate_in_txn` | `AclSource` の 3 腕 | 1 つの判定実装。`Writer` は落ちない |
+| `relation_grants_in_txn`・`relation_shape_in_txn` | `evaluate_in_txn` の `src` | 判定と同じ読み取り元 |
+| `schema_resolver_for_src` | `Some(w)` なら write txn | `Writer` 判定では必ずそろえる契約 |
+| `check_schema_usage_for_in_txn` | 呼び出し側の `src` | `schema_privileges_in_txn` は自テナントのキーだけを引く |
+| `denied_function_keys_in_txn` | 呼び出し側の `src` | `function_ids_in_txn`・`function_privileges_in_txn` は自テナントの範囲だけ |
+| `sequence_privileges_in_txn` | 呼び出し側の `src` | 既存。Tx 内は write txn |
+
+- 固定したテスト
+  - 単体（許可リストを通さずゲートを直接呼ぶ）: `core/acl_write_txn_tests.rs`（表・列・SCHEMA の `USAGE`・SEQUENCE・関数・PUBLIC・ロール経由の GRANT／REVOKE、同じ Tx の DROP・作成、静的 EXPLAIN）と `core/acl_write_txn_rewind_tests.rs`（巻き戻し・失敗した文・他テナント・別セッション）。
+  - SQL の入口: `sql_t40_up/sql3752_acl_ddl_entry.rs`（権限の DDL の後の SELECT・DML・EXPLAIN・COPY が簡易クエリ・拡張クエリ・COPY のすべてで固定文言の `0A000`、巻き戻し、他テナントの有無で応答が一致）。
+  - 変異確認: `Writer` の腕を `Latest` にすると単体テスト 9 件が失敗する（変更は戻した）。
+- 申し送り（#3713）: `Writer` を渡すときは解決器と ACL の読み取り元をそろえる。静的な EXPLAIN は `Writer` を保つ。ゲートと `check_post_ddl_statement` の順序を保ったまま配線する。
+- 対象外: 書き込み系の ACL の読み取り元の差し替え・後続文の受理・所有者とロールの変更の後は #3713。表 A の未配線の入口の配線も #3713。

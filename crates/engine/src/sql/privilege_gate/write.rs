@@ -544,7 +544,7 @@ fn require_with_scope(
         principal,
         &wants,
         resolved_tokens,
-        scope.read_snap,
+        scope.acl_src,
         &parsed_relations,
     )
 }
@@ -605,7 +605,7 @@ pub(crate) fn require_table_write(
         &principal,
         &Want::all(table, required_bits),
         &[],
-        None,
+        super::read::AclSource::Latest,
         &[table.to_string()],
     )
 }

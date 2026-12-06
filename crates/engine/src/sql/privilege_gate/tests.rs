@@ -253,7 +253,7 @@ fn relation_missing_at_acl_lookup_is_rejected_when_parser_confirmed_it() {
             &principal,
             PRIV_SELECT,
             &names,
-            None,
+            read::AclSource::Latest,
             parsed,
         )
     };

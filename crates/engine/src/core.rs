@@ -306,6 +306,11 @@ mod trigger_copy_tests;
 // 明示 Tx の guarded の印の種別の分類の単体テスト（SQL-80・Issue #3727）。
 #[cfg(test)]
 mod txn_security_ddl_tests;
+// ACL ゲートの読み取り元（write txn）の単体テスト（SQL-80・SQL-40・Issue #3752）。
+#[cfg(test)]
+mod acl_write_txn_rewind_tests;
+#[cfg(test)]
+mod acl_write_txn_tests;
 
 /// 検索 `k` の上限（直接 Rust API 用）。明示 `LIMIT` の既定値と同値だが、SQL／NoSQL の
 /// `LIMIT` 範囲は起動時設定（`result_limits::ResultLimits`。Issue #1555）が決め、本定数は
@@ -6503,9 +6508,9 @@ impl EngineCore {
 
     /// [`Self::check_schema_usage_for`] の、呼び出し側が持つ読み取りスナップショットで判定する版
     /// （`recheck_prepared_schema_usage` が生存確認と同一スナップショットで USAGE を見るために使う）。
-    pub(crate) fn check_schema_usage_for_in_txn(
+    pub(crate) fn check_schema_usage_for_in_txn<R: crate::storage::read_source::ReadSource>(
         &self,
-        txn: &redb::ReadTransaction,
+        txn: &R,
         tenant_id: &str,
         session: &crate::sql::mode::SessionState,
         schema_id: u64,
@@ -6883,7 +6888,7 @@ impl EngineCore {
                 resolver,
                 crate::sql::privilege_gate::read::classify(&parsed),
                 crate::sql::privilege_gate::read::ParsedScope {
-                    read_snap: Self::acl_snapshot_for(&parsed, read_snap),
+                    acl_src: Self::acl_snapshot_for(&parsed, read_snap).into(),
                     parsed_relations: &hits.recorded_names(),
                 },
             )?;
@@ -6896,7 +6901,7 @@ impl EngineCore {
                 resolver,
                 &parsed,
                 crate::sql::privilege_gate::read::ParsedScope {
-                    read_snap: Self::acl_snapshot_for(&parsed, read_snap),
+                    acl_src: Self::acl_snapshot_for(&parsed, read_snap).into(),
                     parsed_relations: &hits.recorded_names(),
                 },
             )?;
@@ -9393,6 +9398,21 @@ impl EngineCore {
         match peeled {
             ParsedSql::Statement(Statement::Select(s)) if s.using_plan().is_some() => None,
             _ => read_snap,
+        }
+    }
+
+    /// [`Self::acl_snapshot_for`] の 3 状態版。静的な EXPLAIN・`USING PLAN` では `Snapshot` を `Latest` へ、
+    /// `Writer` は `Writer` のまま返す（writer は最新の確定済み状態に自分の変更を足したもので、`Latest` へ
+    /// 落とすと同じ Tx の変更を無視して読み取り元が混ざる）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn acl_source_for<'a>(
+        parsed: &ParsedSql,
+        src: crate::sql::privilege_gate::read::AclSource<'a>,
+    ) -> crate::sql::privilege_gate::read::AclSource<'a> {
+        use crate::sql::privilege_gate::read::AclSource;
+        match src {
+            AclSource::Snapshot(s) => Self::acl_snapshot_for(parsed, Some(s)).into(),
+            other => other,
         }
     }
 
@@ -12083,6 +12103,25 @@ impl EngineCore {
         Option<crate::sql::object_privilege::FunctionAclScope>,
         crate::sql::allowlist::SqlSurfaceError,
     > {
+        self.function_acl_scope_src(
+            ctx,
+            session,
+            crate::sql::privilege_gate::read::AclSource::Latest,
+        )
+    }
+
+    /// [`Self::function_acl_scope`] の、拒否集合を引く読み取り元を選べる版。`Writer` は同じ Tx の未 commit の
+    /// GRANT・REVOKE を含み、失敗しても `Latest` へ落ちない。本番の入口は `Latest` だけを渡す。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn function_acl_scope_src(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        src: crate::sql::privilege_gate::read::AclSource<'_>,
+    ) -> Result<
+        Option<crate::sql::object_privilege::FunctionAclScope>,
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
         use crate::sql::object_privilege::FunctionAclScope;
         if FunctionAclScope::is_active() || session.udfs().catalog_entry_count() == 0 {
             return Ok(None);
@@ -12090,12 +12129,16 @@ impl EngineCore {
         let Some(role) = crate::sql::schema_privilege::acl_checked_principal(session) else {
             return Ok(None);
         };
-        let denied = self
-            .storage
-            .denied_function_keys(ctx.tenant_id(), role)
-            .map_err(|_| crate::sql::allowlist::SqlSurfaceError::Internal {
-                detail: "could not evaluate function privileges".to_string(),
-            })?;
+        use crate::catalog::privilege::denied_function_keys_in_txn as denied_in;
+        use crate::sql::privilege_gate::read::AclSource;
+        let denied = match src {
+            AclSource::Latest => self.storage.denied_function_keys(ctx.tenant_id(), role),
+            AclSource::Snapshot(s) => denied_in(s, ctx.tenant_id(), role),
+            AclSource::Writer(w) => denied_in(w, ctx.tenant_id(), role),
+        }
+        .map_err(|_| crate::sql::allowlist::SqlSurfaceError::Internal {
+            detail: "could not evaluate function privileges".to_string(),
+        })?;
         Ok(Some(FunctionAclScope::enter(denied)))
     }
 
@@ -20379,7 +20422,7 @@ impl EngineCore {
             session,
             &stmt,
             &copy_tokens,
-            None,
+            crate::sql::privilege_gate::read::AclSource::Latest,
         )?;
         self.begin_copy_validated(ctx, session, stmt, None, None, None)
     }
@@ -20845,7 +20888,7 @@ impl EngineCore {
             session,
             &stmt,
             &copy_tokens,
-            acl_snap,
+            acl_snap.into(),
         )?;
         // Issue #1934・SQL-38 (3): 読み取り専用 Tx の `COPY FROM` は CopyInResponse の前に拒否する
         // （クライアントからデータを受け取らない。呼び出し元が `Failed` へ遷移させる）。

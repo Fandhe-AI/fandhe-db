@@ -93,6 +93,7 @@ mod sql3746_common;
 mod sql3746_matrix;
 mod sql3747_matrix;
 mod sql3750_txn_create_view_precheck;
+mod sql3752_acl_ddl_entry;
 mod sql3770_txn_dropped_insert_triggers;
 mod sql3771_txn_dropped_insert_select_triggers;
 mod sql3772_body_catalog_reads;
