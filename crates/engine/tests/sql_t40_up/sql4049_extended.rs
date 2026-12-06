@@ -336,7 +336,7 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
         (
             "schema-changed",
             vec![],
-            "CREATE SCHEMA s1",
+            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) DELETE FROM t USING u WHERE t.id = u.id USING OPERATION_ID 'x2'",
             A_SCHEMA,
             "exec",

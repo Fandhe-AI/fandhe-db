@@ -388,9 +388,9 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             format!("{V}{M_DEL}"),
         ),
         // tracked: #3700
-        ("schema-join", &[], "CREATE SCHEMA s1", format!("{V}{jd}")),
+        ("schema-join", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("{V}{jd}")),
         // tracked: #3700
-        ("schema-merge", &[], "CREATE SCHEMA s1", format!("{V}{M_DEL}")),
+        ("schema-merge", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("{V}{M_DEL}")),
         // tracked: #3713
         ("guarded-join", &[], "CREATE ROLE rx", format!("{V}{jd}")),
         // tracked: #3713

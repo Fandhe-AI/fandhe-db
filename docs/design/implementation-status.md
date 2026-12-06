@@ -3142,3 +3142,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 追加したテスト: engine の結合テスト `sql4030_cancel`（確認点・poll・期限切れの掃引と拡張クエリの代表形）・`sql4030_cache_reuse`（世代キャッシュと 3 テナント）。共通部品は `sql4030_common`。
 - 結果と較正の絶対値は `docs/design/explicit-transaction.md`「#4030 の実装記録」。
 - 対象外: #4024〜#4027 の形の中断・キャッシュと新しい形の受理は #3699、残る拒否の注記の整理は #4031、PostgreSQL 17 実機との照合は #3533。
+
+## Issue #4035: CREATE SCHEMA だけを積んだ Tx で UPDATE ... FROM・DELETE ... USING・MERGE とその EXPLAIN を受理する（SQL-80。親 #3700）
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。`core/txn_ddl.rs` の許可ゲートと本体の腕を、DDL 済みの Tx と同じ形の述語で開いた。
+- 追加したテスト: engine の結合テスト `sql4035_joined`、wire の `sql4035_txn_schema_added_joined`。反転した既存の拒否固定（`sql3718`・`sql3735`・`sql3736`・`sql3777`・`sql3778`・`sql3970`・`sql4043`・`sql4049`・`sql3748_rejections`・`sql3717`）は `schema_reshaped` の形へ移した。
+- 結果と構成は `docs/design/explicit-transaction.md`「#4035 の実装記録」。
+- 対象外: データ変更 CTE・`setval`/`lastval`・CTAS は #4036、ビュー元・ビュー対象は #3691 系、populated の結合 DML は #3700。

@@ -346,7 +346,7 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
 ///
 /// 「`EXPLAIN X` は X 自体が DDL 後に受理される場合に限って受理する」を原則に、実行本体が write txn を読み取り源に
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
-/// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed`（2 つの印の和。#3726）を別に要求する。結線していない形は
+/// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed` を別に要求し、SCHEMA の DDL を積んだ Tx は `schema_added` のみの形だけを許可ゲート（Issue #4035）が通す。結線していない形は
 /// `false`（`0A000`。fail-closed）:
 /// - `MERGE` の元が部分クエリの形（#3691）。`EXPLAIN (VERBOSE)` の結合形と `MERGE` は Issue #4043 で素の `EXPLAIN` と同じ範囲を受理する。素の `EXPLAIN [ANALYZE]` の
 ///   `UPDATE ... FROM`・`DELETE ... USING` は実表 source のみ Issue #3777 で、`MERGE` は元が実表の形のみ Issue #3778 で受理する
@@ -599,6 +599,41 @@ fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> b
         .all(|s| matches!(s, crate::sql::allowlist::DmlFromSource::Table))
 }
 
+/// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`）の形を、DDL 済みの Tx で受理してよいか（Issue #3718・#3735・#3736・#4035）。
+/// 許可ゲート（[`schema_added_allows`]）と本体の腕が共有する唯一の述語で、ゲートが本体より広がらないようにする。
+/// 結合 DML 以外は `false`。`removed`・`temp_routed` の判定は呼び出し元が行う。
+fn joined_dml_shape_allowed(session: &SessionState, parsed: &ParsedSql) -> bool {
+    match parsed {
+        ParsedSql::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
+        ParsedSql::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
+        ParsedSql::Merge(v) => match &v.source {
+            crate::sql::allowlist::MergeSource::Table(_) => true,
+            crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
+                post_ddl_read_allowed(session, query)
+            }
+        },
+        _ => false,
+    }
+}
+
+/// 結合 DML、またはその `EXPLAIN [ANALYZE]`（`VERBOSE`・`JSON` の包みを含む）か（Issue #4035）。
+fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
+    use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
+    use crate::sql::explain_dml::ExplainDml;
+    let joined = |d: &ExplainDml| !matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
+    match parsed {
+        ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_) => true,
+        ParsedSql::ExplainDml(d) => joined(d),
+        ParsedSql::ExplainAnalyzeDml(ea) => {
+            matches!(&ea.target, ExplainAnalyzeDmlTarget::Dml(d) if joined(d))
+        }
+        ParsedSql::ExplainJson(inner) | ParsedSql::ExplainVerbose(inner) => {
+            is_joined_dml_or_explain(inner)
+        }
+        _ => false,
+    }
+}
+
 /// 定数 SELECT で `current_schema()`・`current_schemas()` を使うか（Issue #3748。`INSERT ... SELECT` の内側の判定用）。
 fn stmt_uses_schema_fn(stmt: &Statement) -> bool {
     matches!(stmt, Statement::ConstSelect(v) if crate::sql::const_select::uses_schema_fn(v))
@@ -619,14 +654,13 @@ fn explain_insert_uses_schema_fn(t: &crate::sql::insert_explain::ExplainInsertTa
 /// 新しい SCHEMA は空で、この Tx が writer を持つ間は他セッションが commit できないため、既存の関係の名前解決は
 /// 確定済みカタログのままで変わらない。受理するのは SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
-/// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`）・データ変更 CTE・`setval`/`lastval`・CTAS・SCHEMA 以外の
-/// `CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま（受け皿は #3700・#3713・#3699。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
+/// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
+/// データ変更 CTE・`setval`/`lastval`・CTAS・SCHEMA 以外の `CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
+/// （受け皿は #4036・#3713・#3699。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// FROM なし SELECT は、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
 fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
     use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
-    use crate::sql::explain_dml::ExplainDml;
-    let dml_simple = |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
     match parsed {
         ParsedSql::CreateSchema(_)
         | ParsedSql::DropSchema(_)
@@ -648,9 +682,13 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         // も、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
         ParsedSql::InsertSelect(v) => !stmt_uses_schema_fn(&v.query),
         ParsedSql::ExplainInsert(t) => !explain_insert_uses_schema_fn(t),
-        ParsedSql::ExplainDml(d) => dml_simple(d),
+        // Issue #4035: 結合 DML とその EXPLAIN は、DDL 済みの Tx と同じ述語（形が実表・許可された元）を共有する。
+        ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_) => {
+            joined_dml_shape_allowed(session, parsed)
+        }
+        ParsedSql::ExplainDml(d) => post_ddl_explain_dml_allowed(d),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
-            ExplainAnalyzeDmlTarget::Dml(d) => dml_simple(d),
+            ExplainAnalyzeDmlTarget::Dml(d) => post_ddl_explain_dml_allowed(d),
             ExplainAnalyzeDmlTarget::Insert(t) => !explain_insert_uses_schema_fn(t),
         },
         ParsedSql::ExplainJson(inner) | ParsedSql::ExplainVerbose(inner) => {
@@ -685,8 +723,8 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// しない CASCADE を含む。Issue #3720）は閉じず、重ね見が消えた表・ビューを「無い」とする。
 /// 空の SCHEMA を足しただけの Tx（`schema_added` のみ）は、[`schema_added_allows`] が列挙した形だけを通して後続の判定へ進める
 /// （Issue #3748。SELECT・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系。`schema_reshaped` や `guarded`・
-/// `removed` との組み合わせは従来どおり SCHEMA の文言で閉じる）。後続の腕の `!schema_changed` は、開かない形（結合 DML・
-/// データ変更 CTE・CTAS・DDL）の多重防御として残す（ゲートが先に閉じるため、`schema_added` のみの Tx では到達しない）。
+/// `removed` との組み合わせは従来どおり SCHEMA の文言で閉じる）。結合 DML は Issue #4035 で開いた（populated の後は閉じたまま）。
+/// 後続の腕の `!schema_changed` は、開かない形（データ変更 CTE・CTAS・DDL）の多重防御として残す。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、対象の名前・存在を含めない。
 pub(super) fn check_post_ddl_statement(
     session: &SessionState,
@@ -746,6 +784,12 @@ pub(super) fn check_post_ddl_statement(
         // その SCHEMA を飛ばして `public` の同名の表へ落ちうる（#3748 の「SCHEMA は空」の根拠が崩れる）。SCHEMA の DDL・
         // Tx 制御・セッション変数の `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` だけを残し、他は固定文言の `0A000`
         // （受け皿は #3700）。`search_path` の値では分けず無条件に閉じる（fail-closed）。
+        // Issue #4035: 結合 DML とその EXPLAIN は、populated の後は無条件に閉じる（受け皿は #3700）。
+        if txn.ddl_schema_added_then_populated() && is_joined_dml_or_explain(parsed) {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported after SCHEMA DDL inside a transaction block yet",
+            ));
+        }
         if txn.ddl_schema_added_then_populated() {
             let still_open = match parsed {
                 ParsedSql::CreateSchema(_)
@@ -850,33 +894,25 @@ pub(super) fn check_post_ddl_statement(
         // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は Issue #3979 で
         // 受理し、実行本体に任せる。拡張クエリも Issue #3827 で受理する（Describe は
         // 重ね見で列を導く）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
-        ParsedSql::UpdateFrom(v) => {
-            !removed && !schema_changed && dml_sources_are_tables(&v.sources)
+        ParsedSql::UpdateFrom(_) => {
+            !removed && (!schema_changed || added_only) && joined_dml_shape_allowed(session, parsed)
         }
         // Issue #3735: `DELETE ... USING` も同じ条件（実表だけ）で受理する。拡張クエリも Issue #3828 で受理し、Describe は
         // 重ね見で列を導く。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは事前に判定せず、
         // 実行本体が発火する（Issue #3980。事前拒否の関数は #3983 で撤去）。
-        ParsedSql::DeleteUsing(v) => {
-            !removed && !schema_changed && dml_sources_are_tables(&v.sources)
+        ParsedSql::DeleteUsing(_) => {
+            !removed && (!schema_changed || added_only) && joined_dml_shape_allowed(session, parsed)
         }
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
         // `resolve_from`）が持つ多重防御。ビュー対象と、内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
         // Issue #3981 で実行本体に任せた（事前拒否しない）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
-        ParsedSql::Merge(v) => {
+        ParsedSql::Merge(_) => {
             !removed
-                && !schema_changed
+                && (!schema_changed || added_only)
                 && !temp_routed
-                && match &v.source {
-                    crate::sql::allowlist::MergeSource::Table(_) => true,
-                    // Issue #3972: 部分クエリの元は、内側が最上位の読み取りと同じ判定（[`post_ddl_read_allowed`]）を通る
-                    // ときだけ受理する。matview・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect` は外す（受け皿は #3691）。
-                    // 束縛は `bind_merge_stmt_in_writer` が同じ述語で多重防御する。
-                    crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
-                        post_ddl_read_allowed(session, query)
-                    }
-                }
+                && joined_dml_shape_allowed(session, parsed)
         }
         // Issue #3967（SQL-63・SQL-80 のポインタ）: データ変更 CTE を受理する（拡張クエリは Issue #3969）。事前 3 段（外側の事前計画・
         // `RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの読み取りとも共有 write txn を読む
