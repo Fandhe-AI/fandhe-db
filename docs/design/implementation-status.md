@@ -3178,3 +3178,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 追加したテスト: engine の結合テスト `sql3821_{common,entries,rewind,roles,tenants}`、wire の `sql3750_txn_create_view_precheck`。拒否固定の注記: `tracked: #3713, #3693`（入口別の残る拒否）・`tracked: #3713, #3700` と `intentional`（ACL の対象の到達性）。
 - 結果と構成は `docs/design/explicit-transaction.md`「#3821 の実装記録」。
 - 対象外: `CREATE OR REPLACE VIEW` は #3701、関数・guarded・`removed`・SCHEMA の DDL の後の受理は #3713・#3693・#3700、本文がビューを指す形は #3693。
+
+**Issue #3711（test(engine): 既定 ACL の暗黙 SEQUENCE への効きを autocommit と Tx で比較して固定する。SQL-80・SQL-40・TABLE-24 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「後続の記録（#3711）」）**:
+
+- テストと照合シナリオのみ。production コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 追加: engine の結合テスト `sql40_default_privileges_txn_sequence`、PG17 照合シナリオ `default_acl_implicit_sequence.scn`。`ADD COLUMN` の不適用の固定に `intentional` の注記。
+- 結論: `CREATE TABLE` の形は PG17 と一致、`ADD COLUMN` は既定 ACL を適用しない意図的な差（fail-closed）。
+- 対象外: `ADD COLUMN` へ既定 ACL を適用して PG17 へ揃える実装は対応しない（別 Issue の候補・未起票）。既存行の差は #3800、IDENTITY の変更は #3712。

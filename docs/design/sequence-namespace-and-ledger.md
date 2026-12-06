@@ -503,7 +503,7 @@ Tx 内の設計と判定順は [explicit-transaction.md](explicit-transaction.md
 | 項目 | 決定 |
 | ---- | ---- |
 | 埋め戻しの採番 | 既存行はテナントごとに START から、行キー `(tenant, rowid)` の順に振る（PostgreSQL の物理順に相当する決定的な順）。状態行はテナントの区間ごとに 1 回書く。メモリ上のカーソルは作らない（後続の `nextval` は状態行から続く）。`CYCLE` 付きの IDENTITY は折り返す |
-| 暗黙 SEQUENCE の定義 | SERIAL は INCREMENT 1・MINVALUE 1・START 1・NO CYCLE・MAXVALUE は列型の上限（`CREATE TABLE` と同じ値を共有）。IDENTITY は列型の境界つきの意味検証（`22023`）。所有者は（表, 列）で、既定 ACL は適用しない |
+| 暗黙 SEQUENCE の定義 | SERIAL は INCREMENT 1・MINVALUE 1・START 1・NO CYCLE・MAXVALUE は列型の上限（`CREATE TABLE` と同じ値を共有）。IDENTITY は列型の境界つきの意味検証（`22023`）。所有者は（表, 列）で、既定 ACL は適用しない（`ADD COLUMN` の暗黙 SEQUENCE の意図的な差。記録は `explicit-transaction.md` の「後続の記録（#3711）」） |
 | 失敗 | 上限到達は `2200H`、行サイズ超過は `54000`、列名の重複は `42701`。いずれも commit せず txn を破棄する（列・SEQUENCE・状態行・世代のいずれも残らない） |
 
 ### 拒否を残す形（fail-closed。`intentional:` 注記の根拠）
