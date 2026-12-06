@@ -27459,7 +27459,8 @@ pub(super) struct ReplaceViewPlan {
 
 /// `COPY (query) ...` の問い合わせ部が `current_schema`・`current_schemas` の識別子トークンを含むか
 /// （Issue #4032）。関数形（`current_schema()`）に加え、binder が関数として評価する裸の `current_schema`
-/// （`(current_schema)` を含む）も拾う。列名との衝突は区別せず拒否側に倒す（fail-closed）。
+/// （`(current_schema)` を含む）も拾う。`AS` 直後の別名と `.` 直後の修飾列は除外し、それ以外の裸の識別子は
+/// 列参照との区別が付かないので拒否側に倒す（fail-closed）。
 /// 表形式の `COPY <表> [(列, ...)] ...` は式を持たないので、対象表名・列リストが同名でも一致させない。
 /// コメント・文字列リテラル・長い識別子の一部には一致しない。字句解析に失敗した文は「含む」とみなす。
 fn copy_sql_calls_schema_fn(sql: &str) -> bool {
@@ -27469,13 +27470,26 @@ fn copy_sql_calls_schema_fn(sql: &str) -> bool {
     };
     match tokens.get(1) {
         // `COPY (query) ...`: 問い合わせ部（と後続のオプション）の識別子を調べる。
-        Some(Token::Punct('(')) => tokens.iter().skip(2).any(|t| match t {
-            Token::Ident(name) => {
-                name.eq_ignore_ascii_case("current_schema")
-                    || name.eq_ignore_ascii_case("current_schemas")
-            }
-            _ => false,
-        }),
+        Some(Token::Punct('(')) => {
+            let is_target = |t: &Token| {
+                matches!(t, Token::Ident(n)
+                    if n.eq_ignore_ascii_case("current_schema")
+                        || n.eq_ignore_ascii_case("current_schemas"))
+            };
+            (2..tokens.len()).any(|i| {
+                if !tokens.get(i).is_some_and(is_target) {
+                    return false;
+                }
+                // 関数形（直後が `(`）は常に関数呼び出し。
+                if matches!(tokens.get(i + 1), Some(Token::Punct('('))) {
+                    return true;
+                }
+                // 裸の識別子は、`AS` 直後の別名と `.` 直後の修飾列だけを除外する。
+                let prev = i.checked_sub(1).and_then(|j| tokens.get(j));
+                !matches!(prev, Some(Token::Punct('.')))
+                    && !matches!(prev, Some(Token::Ident(a)) if a.eq_ignore_ascii_case("as"))
+            })
+        }
         // 表形式（式なし）。
         Some(_) => false,
         None => true,
