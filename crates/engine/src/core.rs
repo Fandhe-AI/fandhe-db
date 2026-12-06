@@ -20646,6 +20646,19 @@ impl EngineCore {
                         return Err(e);
                     }
                 };
+                // Issue #4032: SCHEMA 配下へ表・型を作った Tx の `COPY (SELECT ...)` は、`current_schema()`・
+                // `current_schemas()` が確定済みカタログの古い答えを返しうるため、字句に現れる文を拒否する（fail-closed。
+                // 他の入口の `schema_added_allows` と同じ範囲。大文字小文字は区別しない）。
+                if txn.has_ddl()
+                    && txn.ddl_schema_added_then_populated()
+                    && sql.to_ascii_lowercase().contains("current_schema")
+                {
+                    let e = crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                        "this statement is not supported after DDL inside a transaction block yet",
+                    );
+                    txn.fail();
+                    return Err(e);
+                }
                 let pin = if txn.has_ddl() { None } else { pin };
                 let result = self.begin_copy_active(ctx, session, txn, sql, pin);
                 if let Err(e) = &result {

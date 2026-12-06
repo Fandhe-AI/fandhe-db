@@ -259,3 +259,15 @@ fn extended_copy_stays_closed() {
         assert!(t.starts_with("0A000|"), "{sql}: {t}");
     }
 }
+
+/// 表を作った後の `COPY (SELECT current_schema()) TO STDOUT` は、確定済みカタログの古い答えを返さないよう拒否する。
+#[test]
+fn copy_select_with_schema_fn_is_rejected() {
+    for sql in [
+        "COPY (SELECT current_schema()) TO STDOUT",
+        "COPY (SELECT CURRENT_SCHEMAS(true)) TO STDOUT",
+    ] {
+        let t = copy_in_world(World::Target, false, PATH_FIRST, sql, b"");
+        assert!(t.starts_with("0A000|"), "{sql}: {t}");
+    }
+}
