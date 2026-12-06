@@ -674,17 +674,17 @@ fn replace_inside_explicit_transaction_commits_or_rolls_back() {
     run(&mut s, &mut txn, "COMMIT").expect("commit");
     query(&core, "alice", "SELECT body FROM v LIMIT 1").expect("new definition");
 
-    // DDL を積んだ後の置換は拒否する。
+    // DDL を積んだ後の置換は write txn 上の事前検査で受理する。
     let mut txn = core.new_session_transaction();
     run(&mut s, &mut txn, "BEGIN").expect("begin");
     run(&mut s, &mut txn, "CREATE SEQUENCE t41r_seq").expect("ddl");
-    let err = run(
+    run(
         &mut s,
         &mut txn,
         "CREATE OR REPLACE VIEW v AS SELECT lang, body FROM docs",
     )
-    .expect_err("replace after ddl");
-    assert_eq!(err.wire_code(), "0A000");
+    .expect("replace after ddl");
+    run(&mut s, &mut txn, "ROLLBACK").expect("rollback");
 }
 
 // --- 6. RLS・永続化 ---------------------------------------------------------------

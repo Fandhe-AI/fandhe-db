@@ -4496,9 +4496,9 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 
 - **DROP を厳格側に倒す理由**: SCHEMA 配下のビューだけが ACL・所有者・INSTEAD OF トリガ・行ポリシー対象の基表を持ち、本体が同じ write txn でそれらを消す。確定済みカタログを読む後続を残さない。また `search_path = s, public` で `s.v` を消した後、未修飾の `v` が `public.v` へ解決されうるため閉じる（#3746 の `DROP TABLE` と同じ）。
 - **既知の差（文言のみ）**: `schema_relations_dropped` の閉じ文言は `DROP TABLE` と共通のため、`DROP VIEW` の後でも "table" と表示する。
-- **残した拒否**: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3701・#3819）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（印の前に固定文言の `0A000`。受け皿 #3703）、同じ Tx の `CREATE SCHEMA` 直後の `CREATE VIEW`（#3700）、DDL 後の列別名・CHECK OPTION の既存の拒否。いずれも writer を取る前か印の前に返り、`ROLLBACK TO` で戻せる。
+- **残した拒否**: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3701）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（印の前に固定文言の `0A000`。受け皿 #3703）、同じ Tx の `CREATE SCHEMA` 直後の `CREATE VIEW`（#3700）、DDL 後の列別名・CHECK OPTION の既存の拒否。いずれも writer を取る前か印の前に返り、`ROLLBACK TO` で戻せる。
 - **テスト**: `tests/sql_t40_up/sql4020_schema_view.rs`（autocommit との一致・COMMIT／ROLLBACK／SAVEPOINT・`public` への取り違え・別セッションの `DROP SCHEMA`・3 テナント）、`core/txn_ddl/schema_recheck_tests.rs`（写像）、wire-server `wire_proto/sql4020_txn_schema_view.rs`（明示・暗黙 Tx）。`sql3720` の SCHEMA 配下の `DROP VIEW` の固定を受理の挙動へ更新した。
-- **対象外**: SCHEMA 配下の `CREATE MATERIALIZED VIEW` と matview を道連れにする `DROP VIEW ... CASCADE` は #3703、`CREATE OR REPLACE VIEW` は #3701・#3819、ビュー経由の読み取りは #3769。
+- **対象外**: SCHEMA 配下の `CREATE MATERIALIZED VIEW` と matview を道連れにする `DROP VIEW ... CASCADE` は #3703、`CREATE OR REPLACE VIEW` は #3701、ビュー経由の読み取りは #3769。
 
 ## #4019 の実装記録（UPDATE の NOT NULL 検査の延期判定の読み取り元。SQL-80 のポインタ。親 #3699・関連 #3713）
 
@@ -4798,3 +4798,16 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 ### 対象外
 
 DDL 済みの Tx での受理と、上の申し送りの修正は #3701 の子。
+
+## #3819 の実装記録（DDL を積んだ Tx の `CREATE OR REPLACE VIEW`。SQL-80・TABLE-41 のポインタ。親 #3701）
+
+- 目的: #3750 と同じ門で、DDL を積んだ Tx の `CREATE OR REPLACE VIEW` を write txn 上の事前検査で受理する。判定の結果と SQLSTATE は DDL を積んでいない Tx と一致させる（`42P16`・`42P17` を含む）。
+- 門（writer を取る前）: 関数の DDL・`guarded`・`removed`・SCHEMA の DDL の後は固定文言の `0A000`。述語は `view_precheck_blocked` に寄せ、`CreateView` の腕と共有する。
+- DDL を積んでいない Tx は従来どおり確定済みカタログで検査する（#3728 の D2）。
+- 積んだ後の判定順（すべて `mark_ddl_started` の前。`replace_view_after_ddl`）:
+  - writer 取得 → 作成先の再判定 → 列別名 → 旧定義と循環（`42P17`）→ 本文（新旧）がビューを指すかの拒否 → 宣言検査 → 計画（`plan_replace_view_src(Some(w))`。`42P16`）。
+  - 計画と置換が同じ write txn を読むため、CAS・指紋の食い違いは起きない。起きたら `XX000`。
+- 本文（新旧）がビューを指す形は固定文言の `0A000`（対象名を含まない）。旧定義の Describe のビュー展開が write txn で結線されていないため。受け皿は #3826。
+- 印: 置換、または同じ Tx で消した名前の再作成は `removed` に倒す（`reuses_dropped_name`）。後続の読み取りの受理は #3693。
+- 残す拒否: 関数の DDL の後（#3713）、`removed` の後（#3693）、本文がビューを指す形（#3826）、SCHEMA 配下の名前（#3701）。
+- テスト: `sql_t40_up/sql3819_txn_replace_view_after_ddl.rs`（オラクル比較の表駆動・COMMIT 後・ROLLBACK・`ROLLBACK TO`・DROP 後の再作成・残る拒否・3 テナント）。`sql3554_txn_object_ddl_forms`・`sql80_txn_object_ddl`・`view_precheck_source_tests` の拒否固定を受理へ更新した。

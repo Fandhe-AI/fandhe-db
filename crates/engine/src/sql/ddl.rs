@@ -5120,7 +5120,7 @@ pub(crate) fn execute_create_view_in_txn(
 /// 呼び出し側が `EngineCore::plan_replace_view` で済ませ、その結果を compare-and-swap の材料として渡す。
 /// 置換本体は autocommit と同じ `Storage::create_or_replace_view_in_txn`（旧定義の CAS・指紋・新本文の検証・
 /// 依存ビューの再検証）を通し、エラーの写像も [`map_replace_view_error`] を共有する。Tx 内で CAS が食い違う
-/// ことは writer の保持と「DDL を積む前」の条件で起こらないため、起きたら再試行せず `XX000`（fail-closed）。
+/// ことは、計画と置換が同じ write txn を読むため起こらない。起きたら再試行せず `XX000`（fail-closed）。
 /// 戻り値の真偽は「既存の定義を置換した」（偽は新規作成。所有者は同じ txn で予約済みの作成者になる）。
 pub(crate) fn execute_create_or_replace_view_in_txn(
     write_txn: &redb::WriteTransaction,

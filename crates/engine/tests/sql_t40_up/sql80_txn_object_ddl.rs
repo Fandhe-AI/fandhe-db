@@ -662,11 +662,10 @@ fn view_over_a_table_created_in_the_same_txn_commits_atomically() {
     assert_eq!(auto_code(&core, "alice", "SELECT id FROM u"), "42P01");
 }
 
-// CREATE OR REPLACE VIEW は DDL を積む前なら受理する（Issue #3554）。DDL 後の OR REPLACE は拒否のまま。
-// tracked: #3701
+// CREATE OR REPLACE VIEW は DDL を積む前（Issue #3554）も積んだ後（Issue #3819）も受理する。
 #[test]
-fn view_forms_after_ddl_are_rejected_fail_closed() {
-    let (core, _g) = new_core("sql3315-view-unsupported");
+fn view_forms_after_ddl_are_accepted() {
+    let (core, _g) = new_core("sql3315-view-replace-after-ddl");
     let mut session = ddl_session();
     auto_ok(&core, "alice", CREATE_T);
     auto_ok(&core, "alice", "CREATE VIEW v AS SELECT id, n FROM t");
@@ -684,11 +683,7 @@ fn view_forms_after_ddl_are_rejected_fail_closed() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, sql),
-        "0A000",
-        "{sql}"
-    );
+    tx_ok(&core, &mut session, &mut txn, sql);
     rollback(&core, &mut session, &mut txn);
     assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE zz"), "42P01");
 }
