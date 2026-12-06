@@ -58,8 +58,7 @@ fn row_security_policies_follow_the_rename() {
         .collect();
     let w = Worlds::new("sql3782-rls", &setup, &[RENAME]);
     let got = same_in_both(&w, &[RENAME], "SELECT id FROM u ORDER BY id");
-    println!("RLS u => {got}");
-    assert!(got.starts_with("ok SELECT"), "{got}");
+    assert_eq!(got, "ok SELECT 1 [2]");
     let old = same_in_both(&w, &[RENAME], "SELECT id FROM t");
     assert!(old.starts_with("42P01"), "{old}");
 }

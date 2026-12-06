@@ -148,19 +148,20 @@ fn portal_bound_before_the_rename_is_rejected() {
         core.parse_sql_prepared_with_declared_in_txn(&who, &t, "SELECT id FROM t", &[])
             .expect("parse"),
     );
+    // 改名の前に refresh と Bind を済ませ、改名の後にその結果を直接 Execute する。
+    let refreshed = core
+        .refresh_prepared_in_txn(&who, &t, &prepared)
+        .expect("refresh before rename");
+    let bound = core
+        .bind_refreshed_in_txn(&who, &t, &refreshed, &[])
+        .expect("bind before rename");
     step_ok(core, &mut who, &mut t, RENAME);
-    let refreshed = core.refresh_prepared_in_txn(&who, &t, &prepared);
-    if let Ok(refreshed) = refreshed {
-        let bound = core.bind_refreshed_in_txn(&who, &t, &refreshed, &[]);
-        let ran = bound.and_then(|p| {
-            core.execute_prepared_in_txn(&ctx("alice"), &mut who, &mut t, &refreshed, &p)
-        });
-        assert!(
-            !tag(&ran).starts_with("ok"),
-            "a portal bound before the rename must not run: {}",
-            tag(&ran)
-        );
-    }
+    let ran = core.execute_prepared_in_txn(&ctx("alice"), &mut who, &mut t, &refreshed, &bound);
+    let got = tag(&ran);
+    assert!(
+        !got.starts_with("ok"),
+        "a portal bound before the rename must not run: {got}"
+    );
 }
 
 /// 簡易クエリの `COPY FROM`・`COPY TO` は、新名で受理され、旧名は拒否される。
@@ -271,4 +272,25 @@ fn forms_that_stay_closed_after_rename() {
         }
         let _ = tx(core, "alice", &mut who, &mut t, "ROLLBACK");
     }
+}
+
+/// `CREATE SCHEMA` の後の `RENAME TO` は SCHEMA の文言で固定して拒否し、Tx の後続の未修飾名の文は
+/// `public` の relation へ束縛されない。
+#[test]
+fn rename_after_schema_add_is_rejected() {
+    let w = Worlds::new("sql3782-schema-rename", SETUP, &[]);
+    let core = &w.stacked;
+    let mut who = {
+        let mut s = SessionState::default();
+        s.allow_ddl();
+        assert!(s.bind_resolution_tenant("alice"));
+        s
+    };
+    let mut t = core.new_session_transaction();
+    for q in ["BEGIN", "CREATE SCHEMA sx"] {
+        step_ok(core, &mut who, &mut t, q);
+    }
+    let r = tag(&tx(core, "alice", &mut who, &mut t, RENAME));
+    assert!(r.starts_with("0A000") && r.contains("SCHEMA DDL"), "{r}");
+    let _ = tx(core, "alice", &mut who, &mut t, "ROLLBACK");
 }

@@ -789,8 +789,8 @@ pub(super) fn check_post_ddl_statement(
     // Issue #3748: 空の SCHEMA を足しただけの Tx（`schema_added` のみ。SQL-80・TABLE-27 のポインタ）は、列挙した形に限り
     // 受理する。削除・改名・要素つき作成（`schema_reshaped`）と、保護対象 DDL（`guarded`）・名前を消す DDL（`removed`）との
     // 組み合わせは従来どおり早期拒否（SCHEMA の文言）へ倒す。
-    let added_only =
-        txn.ddl_schema_added() && !txn.ddl_schema_reshaped() && !txn.has_guarded_ddl() && !removed;
+    // 名前解決側（`schema_added_path_src`・`renamed_acl_writer`）と同じ判定にそろえる（`RENAME TO` も除く）。
+    let added_only = txn.ddl_schema_added_only();
     // 一時表の経路（非永続の振り分け）は、`MERGE`・CTAS では受理しない（`UPDATE ... FROM`・`DELETE ... USING` の
     // 一時表だけの形は Issue #3970 で受理）。包みを外す前に判別する（外した後は永続表の文と区別できない）。
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
