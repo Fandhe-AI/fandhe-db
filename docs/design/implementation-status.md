@@ -3143,6 +3143,13 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 結果と較正の絶対値は `docs/design/explicit-transaction.md`「#4030 の実装記録」。
 - 対象外: #4024〜#4027 の形の中断・キャッシュと新しい形の受理は #3699、残る拒否の注記の整理は #4031、PostgreSQL 17 実機との照合は #3533。
 
+## Issue #4032: 同じ Tx で作った SCHEMA の配下に表・型を作った後の簡易クエリを受理する（SQL-80・TABLE-27。親 #3700）
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。本番コードは `core.rs`（解決の読み取り源と COPY の解決）・`core/txn_ddl.rs`（許可ゲートと拡張の閉鎖）。
+- 追加したテスト: engine の `sql4032_matrix`・`sql4032_rewind`・`sql4032_boundaries`、wire の `sql4032_txn_schema_populated`。`sql3749_*` の pin は受理へ更新。
+- 結果と決定は `docs/design/explicit-transaction.md`「#4032 の実装記録」。
+- 対象外: 拡張クエリの Execute・Describe は #4033、拡張 COPY は #4034、表・型を作った後の結合 DML は閉じたまま（#3700。空の SCHEMA だけの Tx の結合 DML は #4035 で受理済み）、データ変更 CTE・CTAS は #4036、`current_schema()` と表示名は #4037。
+
 ## Issue #4038: Tx 内の DROP SCHEMA・ALTER SCHEMA の後の SELECT・DML・EXPLAIN・COPY の扱いを決めて記録する（SQL-80・TABLE-27。親 #3700）
 
 - 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。テストと設計記録のみ。
@@ -3200,6 +3207,12 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql::transaction::tests`・`core::txn_security_ddl_tests`・`sql_t40_up` の `sql3727_txn_guarded_kinds`。既存の拒否固定テストは無変更で通る。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3727 の実装記録」。
 - 対象外: 後続文の受理は #3713 の後続の子、拡張クエリの受理は #3696。
+
+### #3751 ポリシー・行セキュリティの適用点の読み取り元の棚卸し（SQL-80・RLS-13 のポインタ）
+
+- 本番コードの変更なし。適用点が write txn を読むことを単体テスト（`core::policy_write_txn_tests`・`core::policy_write_txn_rewind_tests`）で固定し、入口の拒否が広がっていないことを `sql_t40_up` の `sql3751_policy_ddl_entry` で固定した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3751 の実装記録」。
+- 対象外: 後続文の受理は #3713、拡張クエリは #3696。
 
 ### #4028 SCHEMA 配下の関係を対象にするトリガ・権限・ポリシーの DDL を write txn で解決する（SQL-80・SQL-40 のポインタ。親 #3699）
 

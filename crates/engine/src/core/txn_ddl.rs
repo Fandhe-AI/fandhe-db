@@ -571,6 +571,27 @@ pub(super) fn check_post_ddl_describe(
     if txn.has_ddl() && txn.ddl_schema_relations_dropped() {
         check_post_ddl_statement(session, txn, parsed)?;
     }
+    // Issue #4032: SCHEMA 配下へ表・型を作った Tx の Describe は確定済みカタログの列を公告しうるため、DDL・Tx 制御・
+    // `SET`/`SHOW` 以外を拒否する（簡易クエリは writer で解決するが、拡張クエリは閉じたまま。fail-closed）。
+    if txn.has_ddl() && txn.ddl_schema_added_then_populated() {
+        let inner = parsed.peel_session_route();
+        let allowed = match inner {
+            ParsedSql::CreateSchema(_)
+            | ParsedSql::DropSchema(_)
+            | ParsedSql::AlterSchema(_)
+            | ParsedSql::CreateTable(_)
+            | ParsedSql::CreateType(_)
+            | ParsedSql::Transaction(_)
+            | ParsedSql::SetTransaction(_) => true,
+            ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+            _ => false,
+        };
+        if !allowed {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported after SCHEMA DDL inside a transaction block yet",
+            ));
+        }
+    }
     if !txn.has_ddl() || !describe_rejected_after_ddl_form(parsed) {
         return Ok(());
     }
@@ -674,6 +695,7 @@ fn explain_insert_uses_schema_fn(t: &crate::sql::insert_explain::ExplainInsertTa
 /// データ変更 CTE・`setval`/`lastval`・CTAS・SCHEMA 以外の `CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
 /// （受け皿は #4036・#3713・#3699。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// FROM なし SELECT は、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
+/// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリは [`check_prepared_portal_after_ddl`] が閉じる。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
 fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
     use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
@@ -806,33 +828,12 @@ pub(super) fn check_post_ddl_statement(
         if !added_only {
             return Ok(());
         }
-        // Issue #3749: 追加した SCHEMA の配下へ表・型を作った後は、後続文の未修飾名の解決（確定済みカタログの点照会）が
-        // その SCHEMA を飛ばして `public` の同名の表へ落ちうる（#3748 の「SCHEMA は空」の根拠が崩れる）。SCHEMA の DDL・
-        // Tx 制御・セッション変数の `SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` だけを残し、他は固定文言の `0A000`
-        // （受け皿は #3700）。`search_path` の値では分けず無条件に閉じる（fail-closed）。
-        // Issue #4035: 結合 DML とその EXPLAIN は、populated の後は無条件に閉じる（受け皿は #3700）。
+        // Issue #4035: 結合 DML とその EXPLAIN は、表・型を作った後（populated）は無条件に閉じる（受け皿は #3700）。
+        // 解決が writer へ移った他の形（Issue #4032）と違い、結合 DML の後置解決は未検証のため fail-closed に残す。
         if txn.ddl_schema_added_then_populated() && is_joined_dml_or_explain(parsed) {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "this statement is not supported after SCHEMA DDL inside a transaction block yet",
             ));
-        }
-        if txn.ddl_schema_added_then_populated() {
-            let still_open = match parsed {
-                ParsedSql::CreateSchema(_)
-                | ParsedSql::DropSchema(_)
-                | ParsedSql::AlterSchema(_)
-                | ParsedSql::Transaction(_)
-                | ParsedSql::SetTransaction(_)
-                | ParsedSql::CreateType(_) => true,
-                ParsedSql::CreateTable(_) => !temp_routed,
-                ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
-                _ => false,
-            };
-            if !still_open {
-                return Err(SqlSurfaceError::transaction_feature_not_supported(
-                    "this statement is not supported after SCHEMA DDL inside a transaction block yet",
-                ));
-            }
         }
     }
     // Issue #3746: SCHEMA 配下の表を DROP した後は、未修飾名が `public` の同名の表へ解決されうるため全面的に閉じる。
@@ -1024,12 +1025,7 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
     if txn.has_guarded_ddl() {
         return Err(after_guarded_ddl_unsupported());
     }
-    // Issue #3749: 追加した SCHEMA の配下へ表・型を作った後の `COPY` は、未修飾名の解決が確定済みカタログを引くため閉じる。
-    if txn.ddl_schema_reshaped()
-        || txn.ddl_removed()
-        || txn.ddl_schema_relations_dropped()
-        || txn.ddl_schema_added_then_populated()
-    {
+    if txn.ddl_schema_reshaped() || txn.ddl_removed() || txn.ddl_schema_relations_dropped() {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             POST_DDL_COPY_UNSUPPORTED,
         ));
@@ -1319,7 +1315,9 @@ fn check_prepared_portal_after_ddl_inner(
     if !(stale
         || enforced.is_err()
         || txn.ddl_schema_relations_created()
-        || txn.ddl_schema_relations_dropped())
+        || txn.ddl_schema_relations_dropped()
+        // Issue #4032: 簡易クエリは writer で解決するが、拡張の Bind・Describe は確定済みカタログで解決するため閉じる。
+        || txn.ddl_schema_added_then_populated())
     {
         return Ok(());
     }

@@ -249,7 +249,7 @@ fn a_failed_creation_fails_the_tx_and_leaves_nothing() {
 }
 
 /// 拡張クエリは、SCHEMA 配下の関係を 1 つ作った後の Execute を固定文言の `0A000` で閉じたままにする（#3607 の印）。
-// tracked: #3700
+// tracked: #4033
 #[test]
 fn extended_execute_stays_closed_after_the_first_creation() {
     let o = run_world(
@@ -264,8 +264,10 @@ fn extended_execute_stays_closed_after_the_first_creation() {
         &[],
     );
     assert!(o[0].starts_with("CreateTable"), "{o:?}");
+    // Describe の段で閉じるため Tx は `Failed` にならない（Parse の失敗と同じ）。
+    assert!(o[1].starts_with("0A000|"), "{o:?}");
     assert!(
-        o[1].starts_with("0A000|") && o[1].ends_with("[Failed]"),
+        o[2].starts_with("0A000|") && o[2].ends_with("[Failed]"),
         "{o:?}"
     );
 }
