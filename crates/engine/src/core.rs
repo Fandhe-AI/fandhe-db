@@ -6441,7 +6441,7 @@ impl EngineCore {
     /// write txn を返す（Issue #3748。SQL-80・TABLE-27 のポインタ）。確定済みカタログは同じ Tx で足した SCHEMA を
     /// 知らず、修飾名が `3F000` になって autocommit で先に作った世界と食い違うため。それ以外の Tx は `None`
     /// （従来どおり確定済みカタログ。削除・改名・要素つき作成の Tx は許可ゲートが先に閉じる）。
-    /// 未修飾名の `search_path` 解決の読み取り源は、`CREATE TABLE`・`CREATE TYPE` だけ [`Self::schema_added_creation_src`] で writer にする（Issue #3749）。
+    /// 未修飾名の `search_path` 解決の読み取り源は、`schema_added` のみの Tx の簡易クエリなら [`Self::schema_added_path_src`] で writer にする（Issue #4032）。拡張の Parse は作成文だけ [`Self::schema_added_creation_src`]。
     /// それ以外の文は確定済みカタログのままで、SCHEMA が空の間だけ結果が同じ（作成後の後続文は許可ゲートが閉じる）。
     pub(crate) fn schema_added_writer<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
@@ -7849,6 +7849,27 @@ impl EngineCore {
             && !crate::sql::allowlist::is_create_temp_table_statement(tokens))
             || crate::sql::allowlist::is_create_type_statement(tokens);
         if !creating
+            || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
+            || !txn.ddl_schema_added_only()
+        {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(PathSnap::Writer(w))),
+            _ => Ok(None),
+        }
+    }
+
+    /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。作成文
+    /// （[`Self::schema_added_creation_src`] の対象）に加え、CTAS・一時表の作成を除く全文を共有 write txn から引く。
+    /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
+    /// 鍵は印ではなく `schema_added_only` にし、作成の経路が印を立て忘れても fail-open にならない。
+    fn schema_added_path_src<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+        tokens: &[crate::sql::lexer::Token],
+    ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
+        if crate::sql::allowlist::is_create_table_as_statement(tokens)
+            || crate::sql::allowlist::is_create_temp_table_statement(tokens)
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             || !txn.ddl_schema_added_only()
         {
@@ -12182,9 +12203,9 @@ impl EngineCore {
                                 Some(PathSnap::Read(snap))
                             }
                             // 影響範囲を `CREATE TABLE` に絞る（GRANT・ポリシー等の名前解決は従来どおり確定済みカタログ）。
-                            // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は writer で解決する。
+                            // Issue #3749・#4032: `schema_added` のみの Tx は writer で解決する。
                             crate::sql::transaction::TxnReadSource::Writer(w)
-                                if Self::schema_added_creation_src(txn, &tokens)?.is_some() =>
+                                if Self::schema_added_path_src(txn, &tokens)?.is_some() =>
                             {
                                 Some(PathSnap::Writer(w))
                             }
@@ -20379,7 +20400,7 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &crate::sql::mode::SessionState,
         sql: &str,
-        read_snap: Option<&redb::ReadTransaction>,
+        read_snap: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
@@ -20412,7 +20433,7 @@ impl EngineCore {
         tenant: &str,
         session: &crate::sql::mode::SessionState,
         tokens: &mut [crate::sql::lexer::Token],
-        read_snap: Option<&redb::ReadTransaction>,
+        read_snap: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
@@ -20425,7 +20446,7 @@ impl EngineCore {
         if !(session.search_path_may_hold_tenant_schema() || session.search_path_hides_public()) {
             return Ok(());
         }
-        let rewrites = self.copy_path_rewrites(tenant, session, tokens, read_snap, probe)?;
+        let rewrites = self.copy_path_rewrites_src(tenant, session, tokens, read_snap, probe)?;
         crate::sql::search_path::apply_rewrites(tokens, rewrites);
         Ok(())
     }
@@ -20442,11 +20463,30 @@ impl EngineCore {
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
     ) -> Result<Vec<(usize, crate::sql::lexer::Token)>, crate::sql::allowlist::SqlSurfaceError>
     {
+        self.copy_path_rewrites_src(
+            tenant,
+            session,
+            tokens,
+            read_snap.map(PathSnap::Read),
+            probe,
+        )
+    }
+
+    /// [`Self::copy_path_rewrites`] の読み取り源指定版（Issue #4032）。`Writer` なら SCHEMA・表・型を共有 write txn から引く。
+    fn copy_path_rewrites_src(
+        &self,
+        tenant: &str,
+        session: &crate::sql::mode::SessionState,
+        tokens: &[crate::sql::lexer::Token],
+        src: Option<PathSnap<'_>>,
+        probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+    ) -> Result<Vec<(usize, crate::sql::lexer::Token)>, crate::sql::allowlist::SqlSurfaceError>
+    {
         if !(session.search_path_may_hold_tenant_schema() || session.search_path_hides_public()) {
             return Ok(Vec::new());
         }
         let resolution =
-            self.with_search_path_lookup(tenant, session, read_snap, probe, |lookup| {
+            self.with_search_path_lookup_src(tenant, session, src, probe, |lookup| {
                 crate::sql::search_path::resolve_path_refs(session, tokens, &[], lookup)
             })?;
         if let Some(e) = resolution.deferred_error {
@@ -20684,6 +20724,25 @@ impl EngineCore {
         result
     }
 
+    /// 明示 Tx の `COPY` の未修飾名の解決の読み取り源。writer 取得前は `BEGIN` 時点のスナップショット、`schema_added` のみの
+    /// Tx は共有 write txn（Issue #4032。同じ Tx で作った SCHEMA を飛ばして `public` へ落とさない）、それ以外は `None`。
+    fn copy_path_src<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
+        if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction {
+            return Ok(None);
+        }
+        Ok(match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
+                Some(PathSnap::Read(snap))
+            }
+            crate::sql::transaction::TxnReadSource::Writer(w) if txn.ddl_schema_added_only() => {
+                Some(PathSnap::Writer(w))
+            }
+            _ => None,
+        })
+    }
+
     /// [`Self::begin_copy_active`] の本体（読み取り集合の区間の内側で実行される）。
     fn begin_copy_active_inner<'e>(
         &'e self,
@@ -20696,15 +20755,7 @@ impl EngineCore {
         // 明示 Tx の途中（writer 取得前）は `COPY TO` の検証・実行と同じ `BEGIN` 時点のスナップショットで
         // 安全弁を判定する（最新カタログだと BEGIN 後の DROP・RENAME で SCHEMA を飛ばし public 側へ向く）。
         {
-            let snap = if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
-            {
-                match txn.read_source()? {
-                    crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Some(snap),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let snap = Self::copy_path_src(txn)?;
             self.check_copy_search_path(
                 ctx,
                 session,
@@ -20720,15 +20771,7 @@ impl EngineCore {
         let resolver = self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
         // 未修飾名の解決は修飾名の解決より前（明示修飾 `public.t` を再解決しない。Issue #3196）。
         let copy_tokens = {
-            let snap = if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
-            {
-                match txn.read_source()? {
-                    crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Some(snap),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let snap = Self::copy_path_src(txn)?;
             crate::sql::relation_name::tokenize_resolved_with_pre(
                 sql,
                 false,

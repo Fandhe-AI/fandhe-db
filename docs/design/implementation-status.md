@@ -3142,3 +3142,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 追加したテスト: engine の結合テスト `sql4030_cancel`（確認点・poll・期限切れの掃引と拡張クエリの代表形）・`sql4030_cache_reuse`（世代キャッシュと 3 テナント）。共通部品は `sql4030_common`。
 - 結果と較正の絶対値は `docs/design/explicit-transaction.md`「#4030 の実装記録」。
 - 対象外: #4024〜#4027 の形の中断・キャッシュと新しい形の受理は #3699、残る拒否の注記の整理は #4031、PostgreSQL 17 実機との照合は #3533。
+
+## Issue #4032: 同じ Tx で作った SCHEMA の配下に表・型を作った後の簡易クエリを受理する（SQL-80・TABLE-27。親 #3700）
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。本番コードは `core.rs`（解決の読み取り源と COPY の解決）・`core/txn_ddl.rs`（許可ゲートと拡張の閉鎖）。
+- 追加したテスト: engine の `sql4032_matrix`・`sql4032_rewind`・`sql4032_boundaries`、wire の `sql4032_txn_schema_populated`。`sql3749_*` の pin は受理へ更新。
+- 結果と決定は `docs/design/explicit-transaction.md`「#4032 の実装記録」。
+- 対象外: 拡張クエリの Execute・Describe は #4033、拡張 COPY は #4034、結合 DML は #4035、データ変更 CTE・CTAS は #4036、`current_schema()` と表示名は #4037。
