@@ -20646,19 +20646,6 @@ impl EngineCore {
                         return Err(e);
                     }
                 };
-                // Issue #4032: SCHEMA 配下へ表・型を作った Tx の `COPY (SELECT ...)` は、`current_schema()`・
-                // `current_schemas()`・裸の `current_schema` が確定済みカタログの古い答えを返しうるため、問い合わせ部にその識別子を含む文を拒否する（fail-closed。
-                // 他の入口の `schema_added_allows` と同じ範囲。識別子・コメント・文字列リテラルの一部には一致させない）。
-                if txn.has_ddl()
-                    && txn.ddl_schema_added_then_populated()
-                    && copy_sql_calls_schema_fn(sql)
-                {
-                    let e = crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
-                        "this statement is not supported after DDL inside a transaction block yet",
-                    );
-                    txn.fail();
-                    return Err(e);
-                }
                 let pin = if txn.has_ddl() { None } else { pin };
                 let result = self.begin_copy_active(ctx, session, txn, sql, pin);
                 if let Err(e) = &result {
@@ -27455,44 +27442,4 @@ pub(super) struct ReplaceViewPlan {
     pub(super) old: Option<crate::catalog::ViewDef>,
     pub(super) fingerprint: Option<Vec<u8>>,
     pub(super) appends_columns: bool,
-}
-
-/// `COPY (query) ...` の問い合わせ部が `current_schema`・`current_schemas` の関数・値関数の参照を含むか
-/// （Issue #4032）。関数形（`current_schema()`、`pg_catalog.current_schema()` を含む）に加え、binder が
-/// 関数として評価する裸の `current_schema`（`(current_schema)` を含む）も拾う。
-/// 字句上で関数の参照ではないと確実に言える位置は除く: `AS` の直後（列・表の別名）と、
-/// 修飾された列参照（`t.current_schema`。後続が `(` でないもの）。
-/// 修飾も `AS` も無い裸の識別子は、binder が列を優先するか関数として評価するかを字句だけでは区別できない
-/// ため、同名の列を裸で参照する問い合わせも拒否側に倒す（fail-closed）。`FROM t current_schema` のような
-/// `AS` 省略の別名も同じ理由で拒否のまま。
-/// 表形式の `COPY <表> [(列, ...)] ...` は式を持たないので、対象表名・列リストが同名でも一致させない。
-/// コメント・文字列リテラル・長い識別子の一部には一致しない。字句解析に失敗した文は「含む」とみなす。
-fn copy_sql_calls_schema_fn(sql: &str) -> bool {
-    use crate::sql::lexer::Token;
-    let Ok(tokens) = crate::sql::lexer::tokenize(sql) else {
-        return true;
-    };
-    let is_schema_name = |name: &str| {
-        name.eq_ignore_ascii_case("current_schema") || name.eq_ignore_ascii_case("current_schemas")
-    };
-    match tokens.get(1) {
-        // `COPY (query) ...`: 問い合わせ部（と後続のオプション）を調べる。
-        Some(Token::Punct('(')) => (2..tokens.len()).any(|i| match tokens.get(i) {
-            // 関数形（直後が `(`）は `AS` の後でも常に拒否する。
-            Some(Token::Ident(name)) if is_schema_name(name) => {
-                matches!(tokens.get(i + 1), Some(Token::Punct('(')))
-                    || !matches!(
-                        i.checked_sub(1).and_then(|j| tokens.get(j)),
-                        Some(Token::Ident(prev)) if prev.eq_ignore_ascii_case("AS")
-                    )
-            }
-            Some(Token::QualifiedIdent { name, .. }) if is_schema_name(name) => {
-                matches!(tokens.get(i + 1), Some(Token::Punct('(')))
-            }
-            _ => false,
-        }),
-        // 表形式（式なし）。
-        Some(_) => false,
-        None => true,
-    }
 }

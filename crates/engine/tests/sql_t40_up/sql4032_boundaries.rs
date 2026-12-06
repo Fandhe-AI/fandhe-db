@@ -309,10 +309,55 @@ fn copy_select_with_schema_fn_is_rejected() {
         "COPY (SELECT current_schema) TO STDOUT",
         "COPY (SELECT (current_schema)) TO STDOUT",
         "COPY (SELECT pg_catalog.current_schema()) TO STDOUT",
+        "COPY (SELECT pg_catalog.current_schemas(true)) TO STDOUT",
     ] {
         let t = copy_in_world(World::Target, false, PATH_FIRST, sql, b"");
-        assert!(t.starts_with("0A000|"), "{sql}: {t}");
+        // binder が関数として解決する形は、COPY の問い合わせでは常に拒否される（自動コミットと同じ答え）。
+        let o = copy_in_world(World::Oracle, false, PATH_FIRST, sql, b"");
+        assert_eq!(o.split(" / ").next(), t.split(" / ").next(), "{sql}");
+        assert!(
+            t.starts_with("0A000|") || t.starts_with("42601|"),
+            "{sql}: {t}"
+        );
     }
+}
+
+/// 参照表に `current_schema` 列があっても、列のスコープ外の裸の `current_schema`（FROM の無い副問い合わせ）は
+/// 関数として扱われ、COPY では拒否される。`current_schemas` の列参照は受理する。
+// tracked: #3700
+#[test]
+fn copy_column_named_like_schema_fn_does_not_hide_a_function_call() {
+    let (core, _g) = base_world("sql4032-copy-scope", true);
+    let mut s = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "CREATE SCHEMA s");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, current_schema TEXT, current_schemas TEXT)",
+    );
+    for sql in [
+        "COPY (SELECT id FROM s.t WHERE current_schema = (SELECT current_schema)) TO STDOUT",
+        "COPY (SELECT (SELECT current_schema) FROM s.t) TO STDOUT",
+        "COPY (SELECT id FROM s.t WHERE current_schema = (SELECT current_schema())) TO STDOUT",
+    ] {
+        let t = copy_tag(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
+        assert!(!t.starts_with("TO "), "{sql}: {t}");
+    }
+    let mut txn2 = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn2, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn2, "CREATE SCHEMA s2");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn2,
+        "CREATE TABLE s2.t (id BIGINT PRIMARY KEY, current_schemas TEXT)",
+    );
+    let sql = "COPY (SELECT current_schemas FROM s2.t) TO STDOUT";
+    let t = copy_tag(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn2, sql));
+    assert!(t.starts_with("TO "), "{sql}: {t}");
 }
 
 /// `COPY` の対象表名・列リストが `current_schema` 系と同名でも関数呼び出しではないので受理する。
@@ -332,6 +377,55 @@ fn copy_target_and_column_list_named_like_schema_fn_are_accepted() {
     for sql in [
         "COPY s.current_schema (id) TO STDOUT",
         "COPY s.current_schema TO STDOUT",
+        "COPY (SELECT id FROM s.current_schema) TO STDOUT",
+    ] {
+        let t = copy_tag(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
+        assert!(t.starts_with("TO "), "{sql}: {t}");
+    }
+}
+
+/// 検索パスに入れた SCHEMA 配下の同名表を `FROM` の直後で参照する `COPY (SELECT ...)` は関数呼び出しではないので受理する。
+#[test]
+fn copy_query_table_ref_named_like_schema_fn_is_accepted() {
+    let (core, _g) = base_world("sql4032-copy-tref", true);
+    let mut s = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "CREATE SCHEMA s");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE TABLE s.current_schema (id BIGINT PRIMARY KEY)",
+    );
+    tx_ok(&core, &mut s, &mut txn, "SET search_path TO s, public");
+    for sql in [
+        "COPY (SELECT id FROM current_schema) TO STDOUT",
+        "COPY (SELECT id FROM s.current_schema) TO STDOUT",
+    ] {
+        let t = copy_tag(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
+        assert!(t.starts_with("TO "), "{sql}: {t}");
+    }
+}
+
+/// 参照表に `current_schema` 列があれば、裸の `current_schema` も修飾列 `t.current_schema` も列参照なので受理する。
+#[test]
+fn copy_query_column_named_like_schema_fn_is_accepted() {
+    let (core, _g) = base_world("sql4032-copy-col", true);
+    let mut s = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "CREATE SCHEMA s");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, current_schema TEXT)",
+    );
+    for sql in [
+        "COPY (SELECT current_schema FROM s.t) TO STDOUT",
+        "COPY (SELECT x.current_schema FROM s.t x) TO STDOUT",
+        "COPY (SELECT id FROM s.t WHERE current_schema IS NULL) TO STDOUT",
     ] {
         let t = copy_tag(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
         assert!(t.starts_with("TO "), "{sql}: {t}");
