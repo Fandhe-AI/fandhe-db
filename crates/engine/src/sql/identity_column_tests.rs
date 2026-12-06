@@ -462,8 +462,8 @@ fn identity_column_rejects_set_default_referential_action() {
 
 /// ALTER TABLE: 既存列の IDENTITY の追加・変更・削除は `0A000`、列の DEFAULT／NOT NULL／型は変えられない。
 /// （`ADD COLUMN ... IDENTITY` は Issue #3605 で受理する。）
-// intentional: docs/design/sequence-namespace-and-ledger.md
-// 既存列の IDENTITY 化・属性変更は設計上の対象外（受け皿の Issue は無い。同書の IDENTITY の未対応形の節）。
+// intentional: docs/design/sequence-namespace-and-ledger.md, docs/design/explicit-transaction.md
+// 意図的な拒否（オーナー決定。根拠は explicit-transaction.md の「#3712 の決定記録」）。
 #[test]
 fn alter_table_identity_forms_are_rejected() {
     let (_p, _g, core) = fixture("identity-alter");

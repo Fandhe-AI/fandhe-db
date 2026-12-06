@@ -2798,7 +2798,7 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | Tx 内 `CREATE TABLE` の SERIAL・IDENTITY の採番、`ROLLBACK` の後の参照（`42P01`）、作り直した後の採番 | 一致 | 同 | 一致 |
 | IDENTITY ALWAYS への明示値（`428C9`）・BY DEFAULT への明示値と採番 | 一致 | 同 | 一致 |
 | 表を作った後の `SAVEPOINT` へ戻る `ROLLBACK TO` の後の採番・`IF NOT EXISTS`・不正なオプション | 一致 | 同 | 一致 |
-| `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3712・#3800） |
+| `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3533。engine 側の埋め戻し規則は `sql80_txn_add_column_serial.rs` が固定） |
 | 既存行のある表への `ADD COLUMN ... serial` | 成功 | `42601` | (c) #3800（既存行のある表への `ADD COLUMN serial`） |
 | Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | `0A000` | (c) #3798（Tx 内および自動コミットの `SELECT nextval(...)` の形） |
 | `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `0A000`（`SELECT nextval(...)` の形が通らないため観測できない） | 上の行に同じ |
@@ -3008,7 +3008,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 - **揃える実装**: 別 Issue の候補だが未起票（起票は承認が要る）。
 - **固定したテスト**: `crates/engine/tests/table_rls/sql40_default_privileges_txn_sequence.rs`（autocommit と Tx の一致・`ADD COLUMN` の不適用・既定なしの全拒否・明示 GRANT の陽性対照・3 テナントの越境・ROLLBACK と内部 ID の再利用）。`ADD COLUMN` の不適用の固定には `intentional` の注記を付けた。
 - **照合環境**: 照合シナリオ `scripts/pg17_compare/txn_ddl/default_acl_implicit_sequence.scn`。`postgres:17.11`（イメージ ID `sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f`）、docker 29.10.0。PG 側の記録を 2 回流して完全に一致した。本実装側はハーネスのユーザーがカタログのロールに束縛されず、`has_sequence_privilege` も未対応（`42883`）のため観測できない。本実装の列は engine の結合テストを正とする。
-- **系統 5 の埋め戻し**: 既存行のある表への `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` は、今回も照合していない（受け皿は #3712・#3800）。
+- **系統 5 の埋め戻し**: 既存行のある表への `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` は、今回も照合していない（PG17 実機照合の受け皿は #3533）。
 
 ## #3723 の実装記録（DDL 済みの Tx の拡張クエリの `COPY`。SQL-80 のポインタ。WIRE-17・WIRE-20・WIRE-21 は関連。親 #3696）
 
@@ -4448,7 +4448,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **印と後続文**: 暗黙 SEQUENCE を実際に作ったとき（skip は除く）`schema_relations_created` を立てる。作成後の拡張 Execute は `0A000`（未修飾 `nextval` が確定済みカタログで `public` の同名へ解決され、非トランザクションの採番を進めるのを防ぐ。受け皿 #3700）。この Tx で作った SCHEMA の表の場合は `schema_added_then_populated` も立てる。自動名の取り直しは `auto_names_reuse_dropped` が厳格側へ倒す（受け皿 #3785）。
 - **採番状態・中断**: 巻き戻し・確認点は #3605 の仕組みを流用する。ROLLBACK・`ROLLBACK TO`・中断（`57014`）の後に列・SEQUENCE・採番状態は残らない。
 - **テスト**: `tests/sql_t40_up/sql4027_schema_add_column_serial.rs`、`sql3747_matrix.rs`・`sql80_txn_add_column_serial.rs`（拒否から受理へ更新）、`core/txn_ddl/schema_recheck_tests.rs`。
-- **対象外**: 既定 ACL の暗黙 SEQUENCE への効きは #3711 で確認（「後続の記録（#3711）」）、既存行のある表への SERIAL 追加の差は #3800、既存列の IDENTITY 変更と採番方式以外の表への追加は #3712（`0A000` を維持）、自動名を取り直した後の参照は #3785、作成後の拡張 Execute は #3700。
+- **対象外**: 既定 ACL の暗黙 SEQUENCE への効きは #3711 で確認（「後続の記録（#3711）」）、既存行のある表への SERIAL 追加の差は #3800、既存列の IDENTITY 変更と採番方式以外の表への追加は意図的な拒否（「#3712 の決定記録」）、自動名を取り直した後の参照は #3785、作成後の拡張 Execute は #3700。
 
 ## #4024 の実装記録（SCHEMA 配下の表の `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
@@ -4926,3 +4926,20 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - **巻き戻し**: `ROLLBACK TO` と no-op の巻き戻し（`restore_ddl_started`）は集合ごと戻す（schema の印と違い単調ではない）。実際の `CREATE POLICY` の後の no-op の `GRANT role` は、policy を残し role を立てない。
 - **後続の子**: 「立っている印の集合が結線済みの種別の部分集合」のときだけ開く形にする。本 Issue では判定関数を足さない。
 - **固定したテスト**: `sql::transaction::tests`（種別・`ROLLBACK TO`・no-op・寿命）、`core::txn_security_ddl_tests`（実 SQL の分類。メンバーシップは Role）、`sql_t40_up/sql3727_txn_guarded_kinds.rs`（種別ごとの後続文の固定文言・`ROLLBACK TO`・版一致の拡張クエリの Execute）。`COPY` の入口は `sql3551` 系・`check_post_ddl_copy` 側の既存の固定による。
+
+## #3712 の決定記録（既存列の IDENTITY 変更・採番方式以外の表への ADD COLUMN SERIAL・IDENTITY）
+
+- ポインタ: SQL-80・TABLE-24・TASK-349。親は #3533。#3605 が `0A000` のまま残した 2 つの形について、オーナー決定（2026-12-02。Issue #3712 に記録）を設計記録とテスト注記へ反映する。実装は変えない。
+- 実装 Issue に分けた項目は無いので、`tracked:` 注記を新しい Issue へ付け替える作業も無い。
+
+| 項目 | 拒否する形 | SQLSTATE・範囲 | 意図的である理由 | 受け皿 |
+| ---- | ---------- | -------------- | ---------------- | ------ |
+| (a) 既存列の IDENTITY 変更 | `ALTER COLUMN ... ADD GENERATED {ALWAYS｜BY DEFAULT} AS IDENTITY`・`SET GENERATED`・`DROP IDENTITY`・`RESTART [[WITH] n]`・`SET <SEQUENCE オプション>`・IDENTITY 列の `ALTER COLUMN TYPE` | 構文段の形（`ADD GENERATED`・`SET GENERATED`・`DROP IDENTITY`・`RESTART`・`SET <SEQUENCE オプション>`）は固定文言の `0A000`。Tx 内・autocommit・SCHEMA 配下の表とも。ただし SCHEMA の解決は構文段より先に走るため、不在の SCHEMA（他テナントだけが持つ SCHEMA を含む）を修飾した表は `3F000`。IDENTITY 列の `ALTER COLUMN TYPE` は構文段では拒否せず、列定義を引いて IDENTITY 列と分かった時点で `0A000`（表・列の有無の応答は IDENTITY 以外の `ALTER COLUMN TYPE` と同じ契約） | オーナー決定による意図的な拒否で、需要が出たら再起票する。構文段の形はカタログを見ずに拒否するので、他テナントの表の有無が応答に出ず、writer も取らない。SCHEMA の有無は `3F000` の一種類で、他テナントの SCHEMA と誰も持たない SCHEMA を区別できない | 置かない |
+| (b) 採番方式以外の行識別方式の表への追加 | `ADD COLUMN ... {SMALLSERIAL｜SERIAL｜BIGSERIAL}`・`GENERATED ... AS IDENTITY`（NoSQL 表層が作る従来方式の表） | 固定文言の `0A000`。Tx 内・autocommit・複数アクションとも。何も作らない | NoSQL 表層の挿入が暗黙 SEQUENCE の既定値を採番するかを確認していない。受理すると値の入らない採番列ができる恐れがあるため fail-closed を保つ。オーナー決定で現状維持 | 受理は挿入採番の確認後に別 Issue で扱う（未起票） |
+
+- 固定しているテスト
+  - (a) autocommit: `crates/engine/src/sql/identity_column_tests.rs` の `alter_table_identity_forms_are_rejected`
+  - (a) Tx 内: `crates/engine/tests/sql_t40_up/sql80_txn_add_column_serial.rs` の `existing_column_identity_changes_are_rejected_in_tx_with_nothing_changed`（拒否後は `25P02`・`ROLLBACK` の後に列・暗黙 SEQUENCE・採番が変わらない）・`..._for_a_table_in_a_schema`・`identity_change_rejection_does_not_reveal_whether_a_table_exists`
+  - (b): 同ファイルの `legacy_id_table_rejects_serial_column_with_nothing_left`
+- いずれも `intentional: docs/design/sequence-namespace-and-ledger.md, docs/design/explicit-transaction.md` の注記を付けた。採番の規則と拒否の一覧は `sequence-namespace-and-ledger.md` の「拒否を残す形」節に置く。
+- 照合表の「`ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し」は、今回も実機照合していない（この環境では PG17 を流していない）。受け皿は PG17 実機照合の #3533 に付け替えた。
