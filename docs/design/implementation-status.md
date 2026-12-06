@@ -3201,6 +3201,12 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3727 の実装記録」。
 - 対象外: 後続文の受理は #3713 の後続の子、拡張クエリの受理は #3696。
 
+### #3751 ポリシー・行セキュリティの適用点の読み取り元の棚卸し（SQL-80・RLS-13 のポインタ）
+
+- 本番コードの変更なし。適用点が write txn を読むことを単体テスト（`core::policy_write_txn_tests`・`core::policy_write_txn_rewind_tests`）で固定し、入口の拒否が広がっていないことを `sql_t40_up` の `sql3751_policy_ddl_entry` で固定した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3751 の実装記録」。
+- 対象外: 後続文の受理は #3713、拡張クエリは #3696。
+
 ### #4028 SCHEMA 配下の関係を対象にするトリガ・権限・ポリシーの DDL を write txn で解決する（SQL-80・SQL-40 のポインタ。親 #3699）
 
 - 変更: 表・関数の DDL を積んだ Tx で、トリガ・`GRANT`／`REVOKE`・ポリシー・行セキュリティの DDL の対象（SCHEMA 配下の関係）を write txn で解決して受理する。SCHEMA の生存・USAGE は write txn 上で判定し直す。Bind が DDL より前の portal は固定文言の `0A000` を維持。`OWNER TO` と関数のキーは拒否のまま。

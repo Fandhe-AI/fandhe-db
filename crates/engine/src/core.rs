@@ -312,6 +312,12 @@ mod acl_write_txn_rewind_tests;
 #[cfg(test)]
 mod acl_write_txn_tests;
 
+// ポリシー・行セキュリティの適用点が write txn の定義に従うことの単体テスト（SQL-80・RLS-13・Issue #3751）。
+#[cfg(test)]
+mod policy_write_txn_rewind_tests;
+#[cfg(test)]
+mod policy_write_txn_tests;
+
 /// 検索 `k` の上限（直接 Rust API 用）。明示 `LIMIT` の既定値と同値だが、SQL／NoSQL の
 /// `LIMIT` 範囲は起動時設定（`result_limits::ResultLimits`。Issue #1555）が決め、本定数は
 /// `OFFSET`・集合演算の枝行数・サブクエリ内側行数など他の内部上限として固定のまま残す。

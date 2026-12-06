@@ -4945,6 +4945,50 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - いずれも `intentional: docs/design/sequence-namespace-and-ledger.md, docs/design/explicit-transaction.md` の注記を付けた。採番の規則と拒否の一覧は `sequence-namespace-and-ledger.md` の「拒否を残す形」節に置く。
 - 照合表の「`ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し」は、今回も実機照合していない（この環境では PG17 を流していない）。受け皿は PG17 実機照合の #3533 に付け替えた。
 
+## #3751 の実装記録（ポリシー・行セキュリティの適用点の読み取り元の棚卸し。テストのみ。SQL-80・RLS-13 のポインタ。親 #3713）
+
+- 本番コードの変更なし。後続文の受理は広げない（`check_post_ddl_statement` の固定文言の `0A000` は不変）。
+- 読み取り元の決まり方: DDL を積んだ Tx は `read_source` が常に `Writer` になり、ポリシー DDL は `ensure_writer` と `mark_ddl_guarded(Policy)` を通る。`ReadSource::snapshot()` は writer で `None` のため、世代キーのキャッシュ（arena・hnsw・sparse・visible・scalar_index・relation_snapshot）は構造上使われない。
+
+### 適用点の棚卸し（DDL 済みの Tx で渡る読み取り元）
+
+| 適用点（関数） | 読み取り元 |
+| -------------- | ---------- |
+| `row_policy::resolve_row_policy`（`sql/scan`・`aggregate`・`group_by`・`window`・`relation_snapshot`・`exec` の検索の行フック） | `read_only_in_active_txn` の `Writer(w)` |
+| 検索の EXPLAIN の形状補正（`policies_apply`） | `execute_explain_in_writer` の `Writer` |
+| `reject_skip_locked_row_security_off` | `Writer(w)` の腕 |
+| `tenant::resolve_dml_row_policy`・`policy_eval::compile_in_txn`・`reject_row_security_off_in_txn` | `WriteTarget::InTxn` の共有 write txn |
+| `USING PLAN` の辞書（`dictionary_from_write_txn` の `reject_if_policies_apply`） | `execute_validated_with_dict_catalog(.., Some(w), true)` |
+| `cursor_recheck::visibility_in_txn` | 宣言時の `src` |
+
+### 確定済みを読む残り（DDL 済みの Tx から到達しない根拠）
+
+| 関数 | 呼び出し元 | 根拠 |
+| ---- | ---------- | ---- |
+| `reject_if_row_policies_apply`（`core`） | Rust API の `search`・`dictionary_snapshot_with_index` | Rust API のみ。`expand_query` の `dict_txn` は DDL 済みの Tx で常に `Some(w)` |
+| `reject_policies_for_enumeration`（`tenant`） | `visible_rows_impl`（辞書構築と公開 Rust API） | 同上 |
+| `PrefilterSnapshot::build`（`rls`） | Rust API の `search` | SQL 入口から呼ばれない |
+| `get_row` | Rust API | 同上 |
+
+### 見立てとの食い違い
+
+- 所有者: 判定点はすべて所有者を常に非所有者として扱う（fail-closed）。所有者を読むのは `cursor_recheck` の指紋だけで、判定には使わない。
+- `FORCE`: 所有者が常に非所有者のため、行の結果を変えない。
+- `TO role`: `PolicyRole` は `Public` だけで、名前付きロールは DDL の段で拒否する。BYPASSRLS は常に false。`row_security` はセッション値でカタログを読まない。
+- `TRUNCATE` はポリシー・`row_security` の検査を通らない。
+
+### 固定したテスト
+
+- `core/policy_write_txn_tests.rs`: ゲートの内側の実行入口を直接呼び、同じ DDL を autocommit で確定した別 DB の結果（オラクル）と、読み 7 形・書き 7 形・3 主体・`row_security = off` が一致することを固定する。定義が変わる場合は確定済みの結果と別物になることも確かめる。
+- `core/policy_write_txn_rewind_tests.rs`: COMMIT・ROLLBACK・`ROLLBACK TO`（DDL の前後）・積み直し、失敗後の部分適用なし、未コミットの不可視、ROLLBACK 後の世代再利用でキャッシュへ漏れないこと、3 テナントの不干渉。
+- `tests/sql_t40_up/sql3751_policy_ddl_entry.rs`: 6 種の DDL × 3 主体 × 後続文 13 形が固定文言の `0A000` のまま。
+- 変異確認: `read_only_in_active_txn` の `Writer` の腕を確定済みの読みへ一時的に変えると読みのテストが赤くなることを確かめ、元に戻した。
+
+### 対象外
+
+- 後続文の受理・ACL の読み取り元・所有者・ロール変更の後は #3713、拡張クエリは #3696。
+- トリガ本体・`INSERT ... SELECT` 等が autocommit 入口の `execute_validated_in_session` を呼ぶ経路は、ポリシー DDL の後は許可リストが先に閉じるため到達しない。受理を開く際は #3713 で読み取り元を確かめる。
+
 ## #4028 の実装記録（SCHEMA 配下の関係を対象にするトリガ・権限・ポリシーの DDL）
 
 - ポインタ: SQL-80・SQL-40。親は #3699。#3727（guarded の種別分割）の後続。
