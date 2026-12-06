@@ -151,6 +151,7 @@ mod sql4029_tenants;
 mod sql4030_cache_reuse;
 mod sql4030_cancel;
 mod sql4030_common;
+mod sql4035_joined;
 mod sql4043_txn_explain_verbose_joined;
 mod sql4044_txn_explain_verbose_cte;
 mod sql4045_txn_explain_verbose_using_plan;

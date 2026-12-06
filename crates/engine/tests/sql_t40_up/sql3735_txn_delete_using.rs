@@ -592,7 +592,7 @@ fn delete_triggers_fire_like_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3691, #3533, #3782
+// tracked: #3691, #3533, #3700, #3782
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -623,7 +623,7 @@ fn forms_that_stay_rejected_after_ddl() {
         (
             "schema-changed",
             &[],
-            "CREATE SCHEMA s1",
+            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             del,
             Some(SCHEMA_MSG),
         ),

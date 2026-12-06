@@ -712,7 +712,7 @@ fn triggers_for_other_events_do_not_block_update_from() {
     }
 }
 
-// tracked: #3691, #3533, #3782
+// tracked: #3691, #3533, #3700, #3782
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -742,7 +742,7 @@ fn forms_that_stay_rejected_after_ddl() {
         (
             "schema-changed",
             &[],
-            "CREATE SCHEMA s1",
+            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             "UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
             Some(SCHEMA_MSG),
         ),
