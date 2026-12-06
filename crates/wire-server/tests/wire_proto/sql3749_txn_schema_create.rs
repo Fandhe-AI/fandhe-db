@@ -1,8 +1,7 @@
 //! 同じ明示 Tx の `CREATE SCHEMA s` 直後の `CREATE TABLE`・`CREATE TYPE` が wire 越しに受理されること
 //! （SQL-80・TABLE-27 のポインタ、Issue #3749。親 #3700。設計記録: `docs/design/explicit-transaction.md` の
 //! 「#3749 の実装記録」）を、生バイトの wire クライアントで検証する結合テスト。`sql3748_*` と同じ 3 接続の流儀
-//! （alice・bob・carol）。psql 形（文末 `;`）の簡易クエリのコマンドタグと ReadyForQuery の状態、作成後の後続文の
-//! 固定文言の `0A000`（Tx は `E`）、未コミットの SCHEMA・表が他テナントから見えないこと、ROLLBACK で残らないことを固定する。
+//! （alice・bob・carol）。psql 形（文末 `;`）の簡易クエリのコマンドタグと ReadyForQuery の状態、作成後の後続文の受理（Issue #4032）、未コミットの SCHEMA・表が他テナントから見えないこと、ROLLBACK で残らないことを固定する。
 
 use crate::common;
 use crate::temp_db;
@@ -101,8 +100,7 @@ fn seed(alice: &mut TcpStream, bob: &mut TcpStream) {
 
 /// psql 形の Tx: `CREATE SCHEMA` の後の `CREATE TABLE`・`CREATE TYPE`・その型を使う表が受理され、未コミットの間は
 /// 他テナントからも自分の別セッションからも見えず（bob の `s.t` は bob の行のまま）、COMMIT の後に alice にだけ確定する。
-/// 作成の後の SELECT は固定文言の `0A000` で Tx は `E`。
-// tracked: #3700
+/// 作成の後の SELECT は受理され Tx は `T` のまま。
 #[test]
 fn create_table_and_type_after_create_schema_over_the_wire() {
     let (core, _g) = new_core();
@@ -132,8 +130,8 @@ fn create_table_and_type_after_create_schema_over_the_wire() {
     // 未コミットの SCHEMA・表は別テナントから見えず、bob の `s.t` は bob の行のまま。
     assert_eq!(count_rows(&mut bob, "SELECT id FROM s.t LIMIT 100;"), 1);
     expect_error(&mut carol, "SELECT id FROM s.t;", "3F000", b'I');
-    // 作成の後の読み取りは固定文言の `0A000`（`public` の同名の表へ落とさない）。
-    expect_error(&mut alice, "SELECT id FROM t;", "0A000", b'E');
+    // 作成の後の読み取りは受理される（既定の `search_path` の `t` は `public.t`。Issue #4032）。
+    assert_eq!(count_rows(&mut alice, "SELECT id FROM t LIMIT 100;"), 2);
     expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');
 
     // ROLLBACK で SCHEMA も配下も残らない。

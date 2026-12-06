@@ -4720,6 +4720,48 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 
 本節の対象外: #4024〜#4027 で受け付けた形の中断・キャッシュと新しい形の受理は #3699、残る拒否の注記の整理は #4031、PostgreSQL 17 の実機との照合は #3533。
 
+## #4032 の実装記録（同じ Tx で作った SCHEMA の配下に表・型を作った後の簡易クエリの受理。SQL-80・TABLE-27 のポインタ。親 #3700）
+
+### 目的と決定
+
+- 目的: #3749 が固定文言の `0A000` で閉じていた「SCHEMA を足した Tx で配下へ表・型を作った後」の SELECT・DML・EXPLAIN・COPY を簡易クエリで受理する。拡張クエリは閉じたまま。
+- 閉じていた理由: 未修飾名の解決が確定済みカタログを読み、同じ Tx の SCHEMA を飛ばして `public` の同名の表・型へ落ちる。
+- D1: `schema_added` のみの Tx（`ddl_schema_added_only`）の簡易クエリは、CTAS・一時表の作成を除く全文で `search_path` の解決の読み取り源を共有 write txn にする（`schema_added_path_src`）。鍵は印（`schema_added_then_populated`）ではなく `ddl_schema_added_only` にし、印の立て忘れが fail-open にならない。空の SCHEMA の間の結果は #3748 と変わらない。
+- D2: 簡易 `COPY` の未修飾名の解決も同じ読み取り源にする（`copy_path_src`、`copy_path_rewrites_src`）。
+- D3: 許可ゲートの populated の絞り込み（`check_post_ddl_statement`）と `check_post_ddl_copy` の populated の項を撤去した。受理の範囲は `schema_added_allows` と同じ。
+- D4: 拡張クエリは同じ変更で閉じたままにする。`check_prepared_portal_after_ddl_inner` の閉鎖条件へ populated を足し（Execute・拡張 COPY が共有）、Describe（`check_post_ddl_describe`）は DDL・Tx 制御・`SET`/`SHOW`・`CREATE TABLE`・`CREATE TYPE` 以外を閉じる。拡張の Parse は確定済みカタログで解決するため、Describe を閉じないと `public.t` の列を公告しうる。副作用として、拡張の `SELECT` の拒否は Describe の段になり Tx は `Failed` にならない。
+- D5: 印は単調のまま（`WriteMarks` に入れない）。解決の正しさは印に依らず writer の内容に追随するので、`ROLLBACK TO` の後の簡易クエリはオラクルと一致する。印が残す効果は拡張の閉鎖だけ（受理は広がらない）。
+
+### 入口別
+
+| 入口 | populated の Tx |
+| ---- | ---- |
+| 簡易クエリ（SELECT・DML・EXPLAIN） | writer で解決して受理 |
+| 簡易 COPY（FROM STDIN・TO STDOUT） | writer で解決して受理 |
+| 拡張の Parse・Describe | Describe で閉じる（`0A000`）。#4033 |
+| 拡張の Execute | 閉じる（`0A000`）。#4033 |
+| 拡張 COPY（`arm_copy_target`） | 閉じる（`0A000`）。#4034 |
+| 列挙外の形（結合 DML・MERGE（表・型を作った後。#4035 は空の SCHEMA だけの Tx を受理済み）・データ変更 CTE・CTAS・`current_schema()`・SCHEMA 以外の DDL） | 閉じる（`0A000`）。#3700・#4036・#4037・#3699 |
+
+### 読み取り箇所の再監査
+
+- 検証・ビュー展開・ACL の読み取り源は従来どおり確定済みカタログに重ね見を重ねたもので、変えない（`parse_tokens_gated` は `as_read()`）。
+- `search_path_may_hold_tenant_schema()` は構文だけで判定する。
+- 束縛ロールの権限ゲートは確定済みカタログを読むため、緩めていない。
+
+### 既知の差
+
+- 新 SCHEMA 配下の名前のエラー表示（`42P01`・`42P07`）は `s.t` が `t` と出る。SQLSTATE は一致。#4037。
+
+### 固定したテスト
+
+- engine: `sql4032_matrix`（オラクルとの一致と絶対値。path 3 形・作成の形 5 種）・`sql4032_rewind`（COMMIT・ROLLBACK・`ROLLBACK TO` 3 位置）・`sql4032_boundaries`（3 テナント・不可視性・世代キャッシュ・拡張の閉鎖・COPY）。`sql3749_after`・`sql3749_create` の pin は受理へ更新した。
+- wire: `sql4032_txn_schema_populated`（psql 形のタグと ReadyForQuery・拡張 Execute の `0A000`）。
+
+### 未実施・対象外
+
+- 束縛ロール（ACL の照会が要る主体）の行列の個別の固定は未実施。拡張クエリ #4033・#4034、表・型を作った後の結合 DML #3700、データ変更 CTE・CTAS #4036、`current_schema()` と表示名 #4037。
+
 ## #4038 の実装記録（Tx 内の `DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO` の後の SELECT・DML・EXPLAIN・COPY の扱い。SQL-80・TABLE-27 のポインタ。親 #3700）
 
 本節は挙動を変えない。同じ Tx で SCHEMA を削除・改名すると `schema_reshaped` の印が立ち、後続の文は `0A000` の固定文言で閉じる。形ごとに「意図的な拒否」か「受理候補」かを仕分け、拒否を固定するテストの注記を付け替えた。要素つき `CREATE SCHEMA` の後は本節の対象外（#3701・#3825。注記の整理は #4042）。
