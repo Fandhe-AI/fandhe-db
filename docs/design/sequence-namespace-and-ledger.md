@@ -509,10 +509,12 @@ Tx 内の設計と判定順は [explicit-transaction.md](explicit-transaction.md
 ### 拒否を残す形（fail-closed。`intentional:` 注記の根拠）
 
 - **採番方式以外の行識別方式の表**（NoSQL 表層が作る従来方式・移行済みの従来方式）への `ADD COLUMN ... SERIAL|IDENTITY` は、固定文言の `0A000`。
-  NoSQL 表層の挿入が暗黙 SEQUENCE の既定値を採番するかを確認できていないため、安全側に倒す。確認できた時点で受理に変えてよい。
+  NoSQL 表層の挿入が暗黙 SEQUENCE の既定値を採番するかを確認できていないため、安全側に倒す。オーナー決定（Issue #3712）で現状維持とし、
+  受理は挿入採番の確認後に別 Issue で扱う（未起票）。記録は `explicit-transaction.md` の「#3712 の決定記録」。
 - **`SERIAL[]`**（`ADD COLUMN` を含む）は `0A000`。PostgreSQL にも配列の SERIAL 型は無い。
 - **既存列の IDENTITY の追加・変更・削除**（`ALTER COLUMN ... ADD／SET GENERATED`・`DROP IDENTITY`・`RESTART`・`SET <SEQUENCE オプション>`・
-  型変更）は `0A000`。設計上の対象外とし、受け皿の Issue は置かない（要否はオーナー判断）。`ADD COLUMN ... IDENTITY` は #3605 で受理した。
+  型変更）は `0A000`。オーナー決定（Issue #3712）による意図的な拒否で、需要が出たら再起票する。受け皿の Issue は置かない
+  （Tx 内の記録は `explicit-transaction.md` の「#3712 の決定記録」）。`ADD COLUMN ... IDENTITY` は #3605 で受理した。
 - **既知の差**: `DROP COLUMN m, ADD COLUMN m SERIAL` の新しい暗黙 SEQUENCE の名前は `t_m_seq1`（PostgreSQL は `t_m_seq`）。
 
 ## Issue #3647 実装記録（DROP SEQUENCE の中断確認）
