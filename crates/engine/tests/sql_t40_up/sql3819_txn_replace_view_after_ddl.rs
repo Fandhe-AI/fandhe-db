@@ -156,6 +156,12 @@ type Case = (
 
 const CASES: &[Case] = &[
     (
+        "alias count mismatch wins over cycle",
+        &["CREATE SEQUENCE zz"],
+        "CREATE OR REPLACE VIEW v (a, b, c) AS SELECT id, n FROM v",
+        Some("42601"),
+    ),
+    (
         "same columns after sequence",
         &["CREATE SEQUENCE zz"],
         "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",

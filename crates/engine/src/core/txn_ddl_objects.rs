@@ -581,7 +581,7 @@ impl EngineCore {
     }
 
     /// DDL を積んだ Tx の `CREATE OR REPLACE VIEW`。検査は共有 write txn 上で行い、失敗は印の前に返す。
-    /// 判定の順序と SQLSTATE は、DDL を積んでいない Tx の腕と同じ（循環 → 宣言 → 計画）。
+    /// 判定の順序と SQLSTATE は、DDL を積んでいない Tx の腕と同じ（列別名 → 循環 → 宣言 → 計画）。
     fn replace_view_after_ddl<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -594,6 +594,7 @@ impl EngineCore {
         // 借用はこのブロックで閉じる。計画は所有値として外へ出す。
         let plan = {
             let w = txn.write_txn().ok_or_else(internal)?;
+            self.check_create_view_column_aliases_src(session, stmt, Some(w))?;
             let old = crate::catalog::view_definition_in(w, stmt.name())
                 .map_err(crate::sql::ddl::map_replace_view_error)?;
             if old.is_some()
@@ -616,7 +617,6 @@ impl EngineCore {
                     "CREATE OR REPLACE VIEW over a view is not supported after DDL inside a transaction block yet",
                 ));
             }
-            self.check_create_view_column_aliases_src(session, stmt, Some(w))?;
             crate::sql::view_check::check_declaration_src(
                 &self.storage,
                 Some(w),
