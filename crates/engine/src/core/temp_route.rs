@@ -408,7 +408,7 @@ impl EngineCore {
                     resolver,
                     crate::sql::privilege_gate::read::classify(&classified),
                     crate::sql::privilege_gate::read::ParsedScope {
-                        read_snap: None,
+                        acl_src: crate::sql::privilege_gate::read::AclSource::Latest,
                         parsed_relations: &hits.recorded_names(),
                     },
                 )?;
@@ -785,7 +785,7 @@ impl EngineCore {
             .resolution_tenant()
             .ok_or(SqlSurfaceError::InsufficientPrivilege)?;
         let scope = crate::sql::privilege_gate::read::ParsedScope {
-            read_snap: acl_snap,
+            acl_src: acl_snap.into(),
             parsed_relations: &prepared.parsed_relations,
         };
         crate::sql::privilege_gate::read::require_read_privileges_resolved(
@@ -805,7 +805,7 @@ impl EngineCore {
                 session,
                 vc.statement(),
                 &prepared.tokens,
-                scope.read_snap,
+                scope.acl_src,
             );
         }
         // SQL-40・Issue #1968: 書き込み系の文（INSERT／UPDATE／DELETE／TRUNCATE 等）も同じ入口で判定する。

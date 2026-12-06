@@ -2443,7 +2443,7 @@ fn relation_name_limit_is_the_same_at_declaration_and_recheck() {
         let sql = format!("SELECT * FROM {}, x0", names.join(", "));
         let tokens = crate::sql::lexer::tokenize(&sql).expect("tokenize");
         let scope = ParsedScope {
-            read_snap: None,
+            acl_src: crate::sql::privilege_gate::read::AclSource::Latest,
             parsed_relations: &[],
         };
         let existing = require_read_privileges_resolved(

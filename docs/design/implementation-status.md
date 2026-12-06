@@ -3207,3 +3207,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql4028_security_ddl.rs`（オラクル一致）と既存の固定 3 件の更新。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4028 の実装記録」。
 - 対象外: `OWNER TO`・関数のキーは #3699、後続文の受理は #3713、同じ Tx の `GRANT USAGE` 直後の修飾名は #3700。
+
+### #3752 SELECT の ACL ゲートを write txn の読み取り元で判定できるようにする（SQL-80・SQL-40 のポインタ。親 #3713）
+
+- 変更: ACL ゲートの読み取り元を `AclSource`（`Latest`／`Snapshot`／`Writer`）にし、判定は既存の `evaluate_in_txn` に一本化。関数 EXECUTE の拒否集合を `denied_function_keys_in_txn` に切り出した。本番の呼び出し元は確定済みの読み取り元のままで、挙動は不変。
+- テスト: `core::acl_write_txn_tests`・`core::acl_write_txn_rewind_tests`（単体）、`sql_t40_up/sql3752_acl_ddl_entry.rs`（結合）。既存テストの期待値は変更なし。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3752 の実装記録」。
+- 対象外: 書き込み系の ACL・後続文の受理・所有者とロールの変更の後は #3713。

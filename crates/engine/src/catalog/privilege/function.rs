@@ -188,6 +188,22 @@ pub(crate) fn remove_function_acl_in_txn(
     Ok(())
 }
 
+/// [`Storage::denied_function_keys`] の、呼び出し側の読み取り元 `src` で引く版（共有 write txn なら同じ Tx の
+/// 未 commit の GRANT・REVOKE・作成を含む）。読み取りの失敗・破損は `Err`（fail-closed）。
+pub(crate) fn denied_function_keys_in_txn<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    role_id: u64,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut denied = std::collections::BTreeSet::new();
+    for (key, id) in super::super::function::function_ids_in_txn(src, tenant)? {
+        if function_privileges_in_txn(src, tenant, id, &[role_id])? & PRIV_EXECUTE == 0 {
+            denied.insert(key.to_ascii_lowercase());
+        }
+    }
+    Ok(denied)
+}
+
 impl Storage {
     /// `role_id` が EXECUTE を持たない `tenant` のカタログ由来の関数キー（小文字）の集合を、1 回の読み取り
     /// txn で返す（`core.rs` が文の実行区間の頭で `sql::object_privilege::FunctionAclScope` へ渡す。S7）。
@@ -200,13 +216,7 @@ impl Storage {
     ) -> Result<std::collections::BTreeSet<String>> {
         use redb::ReadableDatabase;
         let rt = self.db().begin_read()?;
-        let mut denied = std::collections::BTreeSet::new();
-        for (key, id) in super::super::function::function_ids_in_txn(&rt, tenant)? {
-            if function_privileges_in_txn(&rt, tenant, id, &[role_id])? & PRIV_EXECUTE == 0 {
-                denied.insert(key.to_ascii_lowercase());
-            }
-        }
-        Ok(denied)
+        denied_function_keys_in_txn(&rt, tenant, role_id)
     }
 
     /// 読み取り専用スナップショットで [`function_privileges_in_txn`] を引く。
