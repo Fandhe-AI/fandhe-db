@@ -13821,7 +13821,7 @@ impl EngineCore {
     /// （`42P17`）→ 参照スキーマの指紋 → 旧・新の出力列の互換性（`42P16`）の順で、置換の compare-and-swap に
     /// 渡す材料（[`ReplaceViewPlan`]）を返す。autocommit の再試行ループ（[`Self::create_or_replace_view_in_session`]）
     /// と明示・暗黙 Tx の腕（`txn_ddl_objects.rs`。Issue #3554）が共有し、検査の第 2 実装を作らない。
-    /// Tx の腕は writer 取得後・DDL を積む前にだけ呼ぶ（確定済みカタログが write txn の起点と一致する）。
+    /// Tx の腕は writer 取得後に呼ぶ。DDL を積んだ後は `plan_replace_view_src` へ write txn を渡す。
     pub(super) fn plan_replace_view(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -13831,9 +13831,8 @@ impl EngineCore {
     }
 
     /// [`Self::plan_replace_view`] の読み取り元を選べる本体（Issue #3728・SQL-80）。`writer` が `None` なら
-    /// 確定済みカタログ（本番の呼び出し元はすべてこちら。#3750 後も `None` のみ）、`Some(w)` なら旧定義・循環・指紋・出力列の
-    /// 導出を共有 write txn から行う。Tx 内の受理（`CREATE OR REPLACE VIEW` を DDL の後に通す）は #3701 の
-    /// 子が `Some` を渡して行う。
+    /// 確定済みカタログ（autocommit と DDL を積む前の Tx）、`Some(w)` なら旧定義・循環・指紋・出力列の
+    /// 導出を共有 write txn から行う（DDL を積んだ後の Tx の `CREATE OR REPLACE VIEW`）。
     pub(super) fn plan_replace_view_src(
         &self,
         session: &crate::sql::mode::SessionState,
