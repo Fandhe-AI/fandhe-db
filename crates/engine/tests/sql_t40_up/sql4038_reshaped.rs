@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use engine::sql::allowlist::SqlSurfaceError;
 
-use crate::sql3723_txn_extended_copy::{begin_extended, bind_copy};
-use crate::sql3748_common::{base_world, ctx, session_for, tx_as, tx_ok, verdict, wire_ext};
+use crate::sql3723_txn_extended_copy::{begin_extended, bind_copy, rebind};
+use crate::sql3748_common::{auto, base_world, ctx, session_for, tx_as, tx_ok, verdict, wire_ext};
 
 pub(crate) const SCHEMA_TEXT: &str = "0A000|not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 pub(crate) const COPY_TEXT: &str = "0A000|not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
@@ -38,11 +38,25 @@ pub(crate) fn observe(
     entry: Entry,
 ) -> String {
     let (core, _g) = base_world(label, with_others);
+    if with_others {
+        // 対象と同名の SCHEMA（改名先 s9 を含む）を bob・carol にも用意し、存在の有無が応答へ漏れないことを比べる。
+        for who in ["bob", "carol"] {
+            for q in [
+                "CREATE SCHEMA s0",
+                "CREATE SCHEMA se",
+                "CREATE SCHEMA s9",
+                "CREATE TABLE s0.t (id BIGINT PRIMARY KEY, body TEXT)",
+                "CREATE TABLE s9.t (id BIGINT PRIMARY KEY, body TEXT)",
+            ] {
+                auto(&core, who, q);
+            }
+        }
+    }
     let mut s = session_for("alice");
     let mut t = core.new_session_transaction();
     tx_ok(&core, &mut s, &mut t, "BEGIN");
     let is_copy = stmt.starts_with("COPY");
-    let pre = if entry == Entry::ExtBefore && !is_copy {
+    let pre = if entry == Entry::ExtBefore {
         match core.parse_sql_prepared_with_declared_in_txn(&s, &t, stmt, &[]) {
             Ok(p) => Some(Arc::new(p)),
             Err(e) => return format!("parse {}|{e}", e.wire_code()),
@@ -55,7 +69,11 @@ pub(crate) fn observe(
         if entry == Entry::Simple {
             copy_verdict(core.begin_copy_in_txn(&ctx("alice"), &s, &mut t, stmt))
         } else {
-            match bind_copy(&core, &s, &t, stmt) {
+            let bound = match &pre {
+                Some(p) => rebind(&core, &s, &t, p),
+                None => bind_copy(&core, &s, &t, stmt),
+            };
+            match bound {
                 Err(e) => format!("{}|{e}", e.wire_code()),
                 Ok(p) => copy_verdict(begin_extended(
                     &core,
