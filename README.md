@@ -1650,17 +1650,34 @@ SEARCH-10 の評価指標を、決定的合成コーパス（正解不在クエ�
 `-p`/`--package` に渡す名前だけが公開名になる（例: `cargo test -p fandhe-db-engine`）。
 
 公開は `release` workflow の `workflow_dispatch` からのみ行う（タグ push 起点は不採用）。
+処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（40 桁 SHA で固定。
+設計は同リポジトリの `docs/crates-release.md`、使い方は `crates-release/README.md`）で、
+`release.yml` は入力・権限・直列化・リポジトリ固有の値だけを持つ。
 
 | 入力 | 値 |
 | ---- | -- |
-| `crate` | `fandhe-db-engine` / `fandhe-db-wire-server` / `all`（`--workspace` で engine → wire-server の依存順に一括公開。初回公開はこれを使う） |
-| `version` | 公開するバージョン。対象クレートの `Cargo.toml` と完全一致が必須 |
-| `mode` | `dry-run-only`（既定。ガード群 + `cargo publish --dry-run` のみ） / `publish`（実公開） |
+| `crate` | `fandhe-db-engine` / `fandhe-db-wire-server` / `all`（workspace の公開可能なメンバー全部を engine → wire-server の依存順に 1 件ずつ公開。初回公開はこれを使う） |
+| `version` | 公開するバージョン。対象クレートの `Cargo.toml` と完全一致が必須（1 行の semver） |
+| `mode` | `dry-run-only`（既定。検査・検証ビルド・`cargo publish --dry-run` のみ） / `publish`（実公開） |
+| `expected_sha` | 承認したコミットの 40 桁 SHA（小文字）。`publish` では必須で、実行コミットと一致しなければ止まる。`dry-run-only` でも指定すれば照合する |
 
-`publish` ジョブは GitHub Environment `crates-io-release` の承認ゲートを通り、secret
-`CARGO_REGISTRY_TOKEN` を publish ステップにのみ注入する。Environment の required reviewers と
-secret の設定はオーナー作業（初回 run で Environment が自動作成された場合は保護ルールが空の
-ため必ず手動で追加する）。`wire-server` 単体の dry-run は engine の公開版が crates.io に
+手順:
+
+1. `main` の最新のコミットの SHA を確かめる: `gh api repos/Fandhe-AI/fandhe-db/commits/main --jq .sha`
+2. `mode: dry-run-only` で実行し、成功を確かめる:
+   `gh workflow run release.yml -R Fandhe-AI/fandhe-db --ref main -f crate=<crate> -f version=<version> -f mode=dry-run-only -f expected_sha=<SHA>`
+3. 同じ SHA を `expected_sha` に入れ、`--ref main` のまま `-f mode=publish` で実行する。publish ジョブは
+   GitHub Environment `crates-io-release` の承認を待ってから公開する
+4. 失敗したら Actions の「Re-run failed jobs」で再開する（公開済みで内容が一致するクレートは飛ばされる）
+
+既に公開済みの版を指定すると、verify ジョブが `all targets are already published at this version` で止まる。
+`all` で一部だけ公開済みのときは、残りだけを検査・公開し、公開済みのものは index の `cksum` がこの実行の
+パッケージと一致する場合に限り飛ばす（一致しなければ公開せずに止まる）。
+
+publish ジョブは Environment `crates-io-release` の承認ゲートを通る。トークンは secret
+`CARGO_REGISTRY_TOKEN` を `release.yml` が `secrets:` で名指しして渡し、呼ばれる側は公開ステップにだけ
+注入する（現状は Organization secret。同名の environment secret を置けば publish ジョブではそちらが優先される）。
+Environment の required reviewers と secret の設定はオーナー作業。`wire-server` 単体の公開・dry-run は engine の同じ版が crates.io に
 無い間は依存解決で失敗するため、初回は `all` を使う。
 
 ### issue 本文のビヘイビア ID 節の同期（`.github/workflows/sync-issue-behavior-ids.yml`）
