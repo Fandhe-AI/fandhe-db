@@ -214,9 +214,7 @@ fn accepted_and_rejected_forms_match_the_oracle() {
         let (_c1, _g1, got) = target(&format!("sql3825-t{i}"), pre, stmt);
         let (_c2, _g2, want) = oracle(&format!("sql3825-o{i}"), pre, stmt);
         assert_eq!(got, want, "{name}");
-        if code(&got) != *expected {
-            eprintln!("MISMATCH {name}: {got:?}");
-        }
+        assert_eq!(code(&got), *expected, "{name}: {got:?}");
     }
 }
 
