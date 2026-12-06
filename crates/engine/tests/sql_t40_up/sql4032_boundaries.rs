@@ -308,6 +308,31 @@ fn copy_target_and_column_list_named_like_schema_fn_are_accepted() {
     for sql in [
         "COPY s.current_schema (id) TO STDOUT",
         "COPY s.current_schema TO STDOUT",
+        "COPY (SELECT id FROM s.current_schema) TO STDOUT",
+    ] {
+        let t = copy_tag(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
+        assert!(t.starts_with("TO "), "{sql}: {t}");
+    }
+}
+
+/// 検索パスに入れた SCHEMA 配下の同名表を `FROM` の直後で参照する `COPY (SELECT ...)` は関数呼び出しではないので受理する。
+#[test]
+fn copy_query_table_ref_named_like_schema_fn_is_accepted() {
+    let (core, _g) = base_world("sql4032-copy-tref", true);
+    let mut s = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "CREATE SCHEMA s");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE TABLE s.current_schema (id BIGINT PRIMARY KEY)",
+    );
+    tx_ok(&core, &mut s, &mut txn, "SET search_path TO s, public");
+    for sql in [
+        "COPY (SELECT id FROM current_schema) TO STDOUT",
+        "COPY (SELECT id FROM s.current_schema) TO STDOUT",
     ] {
         let t = copy_tag(core.begin_copy_in_txn(&ctx("alice"), &s, &mut txn, sql));
         assert!(t.starts_with("TO "), "{sql}: {t}");

@@ -27459,7 +27459,7 @@ pub(super) struct ReplaceViewPlan {
 
 /// `COPY (query) ...` の問い合わせ部が `current_schema`・`current_schemas` の識別子トークンを含むか
 /// （Issue #4032）。関数形（`current_schema()`）に加え、binder が関数として評価する裸の `current_schema`
-/// （`(current_schema)` を含む）も拾う。`AS` 直後の別名と `.` 直後の修飾列は除外し、それ以外の裸の識別子は
+/// （`(current_schema)` を含む）も拾う。`AS` 直後の別名・`.` 直後の修飾列・`FROM` 直後の表参照は除外し、それ以外の裸の識別子は
 /// 列参照との区別が付かないので拒否側に倒す（fail-closed）。
 /// 表形式の `COPY <表> [(列, ...)] ...` は式を持たないので、対象表名・列リストが同名でも一致させない。
 /// コメント・文字列リテラル・長い識別子の一部には一致しない。字句解析に失敗した文は「含む」とみなす。
@@ -27484,9 +27484,10 @@ fn copy_sql_calls_schema_fn(sql: &str) -> bool {
                 if matches!(tokens.get(i + 1), Some(Token::Punct('('))) {
                     return true;
                 }
-                // 裸の識別子は、`AS` 直後の別名と `.` 直後の修飾列だけを除外する。
+                // 裸の識別子は、`AS` 直後の別名・`.` 直後の修飾列・`FROM` 直後の表参照だけを除外する。
                 let prev = i.checked_sub(1).and_then(|j| tokens.get(j));
                 !matches!(prev, Some(Token::Punct('.')))
+                    && !matches!(prev, Some(Token::Keyword(crate::sql::lexer::Keyword::From)))
                     && !matches!(prev, Some(Token::Ident(a)) if a.eq_ignore_ascii_case("as"))
             })
         }
