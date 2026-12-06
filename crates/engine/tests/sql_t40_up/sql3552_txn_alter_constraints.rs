@@ -421,36 +421,41 @@ fn rename_table_commit_and_rollback() {
     violation(&core, "ALTER TABLE u RENAME TO t2", "42P07");
 }
 
-/// tracked: #3693
+/// `RENAME COLUMN` の後の非 DDL 文は `0A000`（tracked: #3783）。表の `RENAME TO` は Issue #3782 で受理し、新名は読めて旧名は
+/// `42P01`。ROLLBACK で痕跡は残らない。
+// tracked: #3783
 #[test]
 fn statements_after_rename_are_rejected_fail_closed() {
-    // 古い ACL・カタログで読まないための暫定拒否（受け皿 #3693）。ROLLBACK で痕跡は残らない。
     let (core, _g) = setup("sql3552-after-rename");
     auto(
         &core,
         "alice",
         "ALTER TABLE t ADD CONSTRAINT k CHECK (id > 0)",
     );
-    for (ddl, table) in [
-        ("ALTER TABLE t RENAME TO t2", "t2"),
-        ("ALTER TABLE t RENAME COLUMN body TO note", "t"),
-    ] {
-        let mut session = ddl_session();
-        let mut txn = core.new_session_transaction();
-        tx_ok(&core, &mut session, &mut txn, "BEGIN");
-        tx_ok(&core, &mut session, &mut txn, ddl);
-        assert_eq!(
-            tx_code(
-                &core,
-                &mut session,
-                &mut txn,
-                &format!("SELECT id FROM {table}")
-            ),
-            "0A000",
-            "{ddl}"
-        );
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    }
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(&core, &mut session, &mut txn, "ALTER TABLE t RENAME TO t2");
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM t2");
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        "42P01"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t RENAME COLUMN body TO note",
+    );
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        "0A000"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(rows(&core, "alice", "SELECT id, body FROM t"), Ok(2));
 }
 
@@ -625,15 +630,12 @@ fn rename_undone_by_rollback_to_commits_with_the_original_table_intact() {
     assert_eq!(rows(&core, "alice", "SELECT id FROM t2"), Err("42P01"));
 }
 
-/// 同じ Tx の UPDATE・DELETE・TRUNCATE（Issue #3546）は、改名の後は `0A000`（古い権限・スキーマで
-/// 実行しない契約。受け皿 #3693）。制約削除の後は受理する（Issue #3740。別テスト）。
-// tracked: #3693
+/// 同じ Tx の UPDATE・DELETE・TRUNCATE（Issue #3546）は、列の改名の後は `0A000`（古い権限・スキーマで
+/// 実行しない契約）。制約削除の後は受理する（Issue #3740）。表の改名の後は受理する（Issue #3782）。
+// tracked: #3783
 #[test]
 fn update_delete_truncate_after_rename_are_rejected_with_0a000() {
-    for ddl in [
-        "ALTER TABLE t RENAME TO t2",
-        "ALTER TABLE t RENAME COLUMN body TO body2",
-    ] {
+    for ddl in ["ALTER TABLE t RENAME COLUMN body TO body2"] {
         let (core, _g) = setup("sql3552-dml-after-rename");
         auto(
             &core,

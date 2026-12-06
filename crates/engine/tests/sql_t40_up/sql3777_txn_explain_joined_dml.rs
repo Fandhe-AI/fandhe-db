@@ -301,15 +301,15 @@ fn analyze_effects_match_the_plain_statement_and_roll_back() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3782, #3700, #3713
+// tracked: #3783, #3700, #3713
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
     let cases: [(&str, &[&str], &str, &str); 3] = [
-        // tracked: #3782
+        // tracked: #3783
         (
             "removed",
             &["CREATE SEQUENCE q"],
-            "ALTER SEQUENCE q RENAME TO q2",
+            "ALTER TABLE t RENAME COLUMN n TO n2",
             "EXPLAIN UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
         ),
         // tracked: #3700

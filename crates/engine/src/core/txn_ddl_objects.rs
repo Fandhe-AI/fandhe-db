@@ -80,7 +80,11 @@ fn relations_read_a_view_in_txn(
 /// write txn の Describe から見えない・名前の結線が未対応の状態を積んだ Tx か。
 /// 真なら、DDL 後の事前検査（VIEW・要素つき `CREATE SCHEMA`）は writer を取る前に固定文言の `0A000` で拒否する。
 pub(super) fn view_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
-    txn.has_function_ddl() || txn.has_guarded_ddl() || txn.ddl_removed() || txn.ddl_schema_changed()
+    txn.has_function_ddl()
+        || txn.has_guarded_ddl()
+        || txn.ddl_removed()
+        || txn.ddl_renamed()
+        || txn.ddl_schema_changed()
 }
 
 /// 内部キー（`#<id>.<name>`）で表す SCHEMA 配下の関係か（`txn_ddl.rs` の同名の判定と同じ規則）。
@@ -321,15 +325,29 @@ impl EngineCore {
                 // RESTART を含む `ALTER SEQUENCE` は後続の `nextval`・`setval` を閉じない（同じ文のオプションは
                 // write txn の定義へ反映済みで、採番・`setval` の実行本体は定義を write txn から読む）。RESTART の無い
                 // オプション変更も同じ（共有メモリのカーソルを write txn の新しい定義で進める。Issue #3779）。
-                // `RENAME TO` だけは確定済みカタログの古い名前を後続文が引かないよう閉じる（`removed`。受け皿は #3782）。
+                // `RENAME TO` は、public の SEQUENCE で改名先が確定済みカタログに無い形だけ `renamed`＋`dropped` にとどめる
+                // （Issue #3782。旧名は重ね見が「無い」とし、新名は write txn を正として解決する）。それ以外は閉じる（`removed`）。
                 let renames = matches!(
                     stmt.action,
                     crate::sql::allowlist::AlterSequenceAction::Rename { .. }
                 );
-                txn.mark_ddl_done(renames, Vec::new());
+                let wired = match &stmt.action {
+                    crate::sql::allowlist::AlterSequenceAction::Rename { new_name }
+                        if !in_schema =>
+                    {
+                        let key = crate::catalog::namespace::sibling_key(stmt.name(), new_name)
+                            .map_err(|_| internal())?;
+                        self.target_key_is_fresh(&key)?
+                    }
+                    _ => false,
+                };
+                txn.mark_ddl_done(renames && !wired, Vec::new());
+                if wired {
+                    txn.mark_ddl_renamed();
+                }
                 if renames && in_schema {
                     // 未修飾名が確定済みカタログで `public` の同名へ解決されうる後続を全入口で閉じる
-                    // （採番は非トランザクションのため取り違えは ROLLBACK で戻らない。受け皿 #3782・#3693）。
+                    // （採番は非トランザクションのため取り違えは ROLLBACK で戻らない。受け皿 #3699・#3693）。
                     txn.mark_schema_relation_dropped();
                 }
                 Ok(SqlOutcome::AlterSequence(outcome))

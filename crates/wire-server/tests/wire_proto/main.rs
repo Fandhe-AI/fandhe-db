@@ -32,6 +32,7 @@ mod sql3777_txn_explain_joined_dml;
 mod sql3778_txn_explain_merge;
 mod sql3780_txn_drop_owned_sequence;
 mod sql3781_txn_drop_type;
+mod sql3782_txn_after_rename;
 mod sql38_set_transaction;
 mod sql3982_txn_dropped_insert_select_triggers;
 mod sql4020_txn_schema_view;

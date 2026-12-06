@@ -712,7 +712,7 @@ fn triggers_for_other_events_do_not_block_update_from() {
     }
 }
 
-// tracked: #3691, #3533, #3700, #3782
+// tracked: #3691, #3533, #3700, #3783
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -735,7 +735,7 @@ fn forms_that_stay_rejected_after_ddl() {
         (
             "removed",
             &[],
-            "ALTER SEQUENCE q RENAME TO q2",
+            "ALTER TABLE t RENAME COLUMN body TO body2",
             "UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
             Some(GENERIC),
         ),

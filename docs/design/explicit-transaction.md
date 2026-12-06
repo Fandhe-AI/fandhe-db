@@ -1779,7 +1779,8 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `ALTER SEQUENCE` の RESTART・オプション変更（#3779） | 印なし |
 | `DROP TYPE`（`public` の ENUM。#3781） | 印なし（`CREATE TYPE` と同じ。型は関係と名前空間が別） |
 | `DROP TYPE`（SCHEMA 配下の ENUM。#4023） | 印なし（public と同じ。`IF EXISTS` の skip は印を戻す） |
-| `DROP VIEW`（CASCADE で matview が消える）・`ALTER SEQUENCE ... RENAME TO`（#3782）・`RENAME TO`・`RENAME COLUMN` | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
+| `RENAME TO`（public の表・SEQUENCE の単独形で、改名先が確定済みカタログに無い。#3782） | `renamed`＋`dropped`（下の「#3782 の実装記録」） |
+| `DROP VIEW`（CASCADE で matview が消える）・SCHEMA 配下や改名先が確定済みの `RENAME TO`・`RENAME COLUMN` | `removed`（従来どおり。受け皿 #3693・#3783・#3784。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る名前の再作成 | `removed`（受け皿 #3533） |
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
@@ -5001,3 +5002,39 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
   - 変異確認: `Writer` の腕を `Latest` にすると単体テスト 9 件が失敗する（変更は戻した）。
 - 申し送り（#3713）: `Writer` を渡すときは解決器と ACL の読み取り元をそろえる。静的な EXPLAIN は `Writer` を保つ。ゲートと `check_post_ddl_statement` の順序を保ったまま配線する。
 - 対象外: 書き込み系の ACL の読み取り元の差し替え・後続文の受理・所有者とロールの変更の後は #3713。表 A の未配線の入口の配線も #3713。
+
+## #3782 の実装記録（DDL 済みの Tx の `RENAME TO`〔表・SEQUENCE〕の後の参照。SQL-80 のポインタ。親 #3693）
+
+- **印**: 新しい印 `renamed` を `dropped` と同時に立てる（`mark_ddl_renamed`）。`dropped` を併記するのは、旧名の再作成・自動名の取り直しの検出（`reuses_dropped_name`・`auto_names_reuse_dropped`・`CREATE INDEX` の `reused_view_name`）と重ね見の走査（`may_lose_views`）が `dropped` を前提にするため。`WriteMarks::ddl_renamed` で `ROLLBACK TO` の保存・復元を行う。
+- **`removed` に残す形**: 次は従来どおり固定文言の `0A000`。いずれも不変条件「受理した改名の後、write txn のどの名前も確定済みカタログの同じ名前と別のオブジェクトを指さない」を守るため。
+  - 改名先が確定済みカタログの関係・SEQUENCE に在る形（入れ替え・元の名前への戻し・消した名前への改名。受け皿 #3784）
+  - SCHEMA 配下の `RENAME TO`・`SET SCHEMA`（#3699）、`RENAME COLUMN`（#3783）
+  - 判定は `rename_target_is_fresh`（関係・SEQUENCE の点照会 2 回。カタログだけで行い、失敗は `XX000`）
+- **`ddl_removed()` の読み手**
+
+| 読み手 | `renamed` の Tx での扱い |
+| ------ | ------------------------ |
+| `check_post_ddl_statement`（SELECT・DML・結合 DML・MERGE・データ変更 CTE・EXPLAIN・SEQUENCE 関数） | 開く（`dropped` と同じ集合） |
+| 同 `CreateTableAs` の腕・`txn_ctas` の多重防御 | `ddl_renamed()` で閉じたまま（受け皿 #3693） |
+| `check_post_ddl_copy` | 開く（ACL は write txn） |
+| `view_precheck_blocked` | 閉じたまま（ビュー系。#3769） |
+| `ddl_schema_added_only` | `!renamed` を足し、修飾名の解決へ writer を公開する条件を広げない |
+| `insert_select_writer` | 開く |
+| `may_lose_views` | `dropped` で有効 |
+
+- **ACL の読み取り元（P0）**: ACL は名前がキーで、確定済みカタログを引くと新名の ACL が無い。`renamed_acl_writer` が、`renamed` かつ `removed`・guarded・関数 DDL・SCHEMA の DDL を伴わない Tx の共有 write txn を返し、簡易クエリ（`parse_tokens_gated` の `acl_writer`）と `COPY` が `AclSource::Writer` で判定する（SCHEMA の解決器も同じ write txn）。#3752 の `allow(dead_code)` を外した。guarded と同居する Tx は Latest のまま（ゲートが `0A000` より前に走るため、REVOKE の後は `42P01` で閉じる。成功しない）。
+- **監査表（このゲート経路が通る読み取り箇所）**
+
+| 関数 | 読み取り元 | 根拠 |
+| ---- | ---------- | ---- |
+| `parse_tokens_gated` → `require_read_privileges`・`require_write_privileges` | `renamed_acl_writer` の write txn | 改名が ACL・所有者を同じ write txn で付け替える |
+| `begin_copy_in_txn` の `require_copy_privileges`（読み書き） | 同上 | 同上 |
+| commit 時の `check_in_txn` | write txn | 既存 |
+| PL/pgSQL 本体・トリガ本体の `parse_tokens_gated` | Latest（`None`） | 新名は Latest に無く拒否側。旧名は重ね見が `42P01`（#3713） |
+| 一時表の振り分け・拡張クエリの ACL 主体 | Latest | 拡張クエリの ACL 主体は `0A000`（#3818 の意図的な拒否） |
+| RLS ポリシー・トリガ・制約・FK・台帳 | write txn（`rename_table_key_in_txn` が付け替え） | autocommit と本体を共有 |
+
+- **テスト**: `sql_t40_up/sql3782_matrix.rs`（表・SEQUENCE・連鎖・COMMIT・入れ替え等の閉じた形）、`sql3782_acl.rs`（束縛ロールの付与・列単位・入れ替え・REVOKE との同居）、`sql3782_dependents.rs`（索引・制約・FK・RLS・`search_path`）、`sql3782_rewind.rs`（ROLLBACK・SAVEPOINT・失敗・拡張クエリ・COPY・3 テナント・閉じる形）、`wire_proto/sql3782_txn_after_rename.rs`（psql 形）。各行は基準の世界（改名を先に確定）との一致と絶対値を持つ。
+- **変異確認**: `renamed_acl_writer` を常に `None` にすると ACL の行列が失敗（新名が `42P01`）。`rename_target_is_fresh` を常に真にすると入れ替え・消した名前への改名の固定が失敗。いずれも戻した。
+- **付け替え**: 表・SEQUENCE の `RENAME TO` を「`removed` の Tx を作る手段」にしていた既存テストは `RENAME COLUMN`（`tracked: #3783`）へ、SCHEMA 配下は `tracked: #3699` へ、`RENAME TO` の後の挙動を固定していたテスト（sql3552・sql3702・sql3740・sql3779・sql3772）は受理へ更新した。`sql3741` の `constraint × rename` は改名先が関係ではないため非厳格になった。
+- **既知の差・未検証**: DDL の前に Parse・Bind した portal は拒否のまま（#3822 の意図的な差）。中断（`57014`）の確認点の掃引・世代キャッシュの再利用の固定・PG17 実機照合（#3698）は本 PR で追加していない。

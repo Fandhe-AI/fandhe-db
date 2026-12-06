@@ -3214,3 +3214,11 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `core::acl_write_txn_tests`・`core::acl_write_txn_rewind_tests`（単体）、`sql_t40_up/sql3752_acl_ddl_entry.rs`（結合）。既存テストの期待値は変更なし。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3752 の実装記録」。
 - 対象外: 書き込み系の ACL・後続文の受理・所有者とロールの変更の後は #3713。
+
+### #3782 DDL 済みの Tx で `RENAME TO`（表・SEQUENCE）の後の参照を受理する（SQL-80 のポインタ。親 #3693）
+
+- 変更: 結線済みの `RENAME TO`（public の単独形で改名先が確定済みカタログに無い）を `renamed`＋`dropped` にし、後続の読み書き・TRUNCATE・EXPLAIN・COPY を受理する。権限の判定は write txn（`AclSource::Writer`）で行い、入れ替え等は `removed` のまま閉じる。
+- テスト: `sql3782_*`（engine）、`wire_proto/sql3782_txn_after_rename.rs`。既存の拒否固定は仕分け済み（`tracked: #3783`・`#3699`）。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3782 の実装記録」。
+- 親 #3693 の受入基準との対応は親 close 時に突合する。
+- 対象外: `RENAME COLUMN` は #3783、旧名の取り直しは #3784、SCHEMA 配下は #3699、ビュー経由は #3769、CTAS は #3693、PL/pgSQL・トリガ本体の ACL は #3713、PG17 照合は #3698。中断・世代キャッシュの固定は未実施。

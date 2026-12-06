@@ -1080,13 +1080,13 @@ fn dm_cte_triggers_do_not_cross_tenants() {
 
 // 許可リストが先に作用する形（removed・SCHEMA の変更・guarded）は、トリガ付きの表でもトリガの文言ではなく従来の固定文言
 // の `0A000` のまま。書き込みも監査行も残らない。
-// tracked: #3533, #3713, #3782
+// tracked: #3533, #3713, #3783
 #[test]
 fn forms_that_stay_rejected_after_ddl_on_a_table_with_triggers() {
     let del_trg = trg("g", "AFTER", "DELETE", "s.tt", "ROW", "rec");
     let dm = "WITH d AS (DELETE FROM s.tt WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d LIMIT 10";
     let cases: [(&str, &[&str], &str, &str); 3] = [
-        ("removed", &["CREATE SEQUENCE q"], "ALTER SEQUENCE q RENAME TO q2", "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"),
+        ("removed", &["CREATE SEQUENCE q"], "ALTER TABLE t RENAME COLUMN body TO body2", "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"),
         ("schema-changed", &[], "CREATE SCHEMA s1", "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet"),
         ("guarded", &[], "CREATE ROLE rx", "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet"),
     ];

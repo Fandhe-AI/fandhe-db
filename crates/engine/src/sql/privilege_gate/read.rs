@@ -495,7 +495,8 @@ fn read_wants(requirement: ReadRequirement, names: &[String]) -> Vec<Want> {
 /// ACL ゲートの読み取り元。どの腕も同じ判定（[`evaluate_in_txn`]）へ渡す。
 /// - `Writer` は照会の失敗・不在で `Latest` へ落ちない（同じ Tx の REVOKE・DROP を古い ACL で通さない）。
 /// - `Writer` で判定する呼び出し元は、SCHEMA の解決器も同じ write txn を読むものにそろえる。
-/// - 本番の呼び出し元は `Writer` を渡さない（ゲートが後続文の `0A000` 拒否より前に走るため）。
+/// - 本番で `Writer` を渡すのは、結線済みの `RENAME TO` を積んだ Tx だけ（`core::txn_ddl::renamed_acl_writer`。Issue #3782）。
+///   他の DDL 済みの Tx は、ゲートが後続文の `0A000` 拒否より前に走るため渡さない。
 #[derive(Clone, Copy)]
 pub(crate) enum AclSource<'a> {
     /// 最新の確定済みカタログ（照会の時点で read txn を 1 つ開く）。
@@ -503,7 +504,6 @@ pub(crate) enum AclSource<'a> {
     /// 確定済みスナップショット（明示 Tx の `BEGIN` 時点）。
     Snapshot(&'a redb::ReadTransaction),
     /// 共有 write txn（同じ Tx の未 commit の GRANT・REVOKE・作成を含む）。
-    #[cfg_attr(not(test), allow(dead_code))]
     Writer(&'a redb::WriteTransaction),
 }
 

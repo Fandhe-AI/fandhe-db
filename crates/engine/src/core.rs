@@ -6849,6 +6849,7 @@ impl EngineCore {
     /// 読み取り系の文の参照先へ SELECT 権限検査（[`crate::sql::privilege_gate::read`]）を行う。判定順は
     /// 構文 `42601` → 名前解決 `42P01`／`3F000` → 権限 `42501`。`tenant` は呼び出し元の ctx のテナント。
     /// 未束縛のセッションはトークンの複製も走査もしない（従来と同一）。
+    #[allow(clippy::too_many_arguments)]
     fn parse_tokens_gated(
         &self,
         tokens: Vec<crate::sql::lexer::Token>,
@@ -6857,6 +6858,7 @@ impl EngineCore {
         resolver: Option<crate::sql::relation_name::SchemaResolver<'_>>,
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        acl_writer: Option<&redb::WriteTransaction>,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         // 以降の検証・ビュー展開は確定済み側の読み取り源だけを使い、共有 write txn は未修飾名の解決（型・SCHEMA の
         // 存在判定）にだけ使う（Issue #3547）。
@@ -6888,7 +6890,7 @@ impl EngineCore {
                 resolver,
                 crate::sql::privilege_gate::read::classify(&parsed),
                 crate::sql::privilege_gate::read::ParsedScope {
-                    acl_src: Self::acl_snapshot_for(&parsed, read_snap).into(),
+                    acl_src: Self::gate_acl_source(&parsed, read_snap, acl_writer),
                     parsed_relations: &hits.recorded_names(),
                 },
             )?;
@@ -6901,12 +6903,29 @@ impl EngineCore {
                 resolver,
                 &parsed,
                 crate::sql::privilege_gate::read::ParsedScope {
-                    acl_src: Self::acl_snapshot_for(&parsed, read_snap).into(),
+                    acl_src: Self::gate_acl_source(&parsed, read_snap, acl_writer),
                     parsed_relations: &hits.recorded_names(),
                 },
             )?;
         }
         Ok(parsed)
+    }
+
+    /// 権限ゲートの ACL の読み取り元。`acl_writer`（結線済みの `RENAME TO` を積んだ Tx の共有 write txn。
+    /// `txn_ddl::renamed_acl_writer`。Issue #3782）があればそれを正とし、`Latest` へ落とさない。無ければ従来どおり
+    /// [`Self::acl_snapshot_for`]。
+    fn gate_acl_source<'a>(
+        parsed: &ParsedSql,
+        read_snap: Option<&'a redb::ReadTransaction>,
+        acl_writer: Option<&'a redb::WriteTransaction>,
+    ) -> crate::sql::privilege_gate::read::AclSource<'a> {
+        match acl_writer {
+            Some(w) => Self::acl_source_for(
+                parsed,
+                crate::sql::privilege_gate::read::AclSource::Writer(w),
+            ),
+            None => Self::acl_snapshot_for(parsed, read_snap).into(),
+        }
     }
 
     /// 解析結果の `WrongObjectType`（`42809`）に [`Self::reclassify_dropped_index_name`] を適用する共通の 1 か所
@@ -9404,7 +9423,6 @@ impl EngineCore {
     /// [`Self::acl_snapshot_for`] の 3 状態版。静的な EXPLAIN・`USING PLAN` では `Snapshot` を `Latest` へ、
     /// `Writer` は `Writer` のまま返す（writer は最新の確定済み状態に自分の変更を足したもので、`Latest` へ
     /// 落とすと同じ Tx の変更を無視して読み取り元が混ざる）。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn acl_source_for<'a>(
         parsed: &ParsedSql,
         src: crate::sql::privilege_gate::read::AclSource<'a>,
@@ -12062,6 +12080,7 @@ impl EngineCore {
                 Some(&resolver),
                 None,
                 None,
+                None,
             )?
         };
         // 一時カタログに対する細かいゲートは上の parse で通過済みのため、粗いゲートを持たない
@@ -12229,8 +12248,15 @@ impl EngineCore {
                     crate::sql::lock_table::validate_lock_structure_unresolved(&tokens)?;
                     return Err(crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction);
                 }
-                let resolver =
-                    self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
+                // 結線済みの `RENAME TO` を積んだ Tx は、権限ゲートの SCHEMA の解決も ACL と同じ write txn を読む（Issue #3782）。
+                let resolver = self.schema_resolver_for_src(
+                    ctx,
+                    session,
+                    match Self::schema_added_writer(txn)? {
+                        Some(w) => Some(w),
+                        None => txn_ddl::renamed_acl_writer(txn),
+                    },
+                );
                 // 明示トランザクションの writer 取得前は、読み取り文の検証・ビュー展開を
                 // `BEGIN` 時点のスナップショットのカタログで行う（Issue #2403）。
                 // 共有 write txn に未 commit の変更がある間（DDL 後など）は、未修飾名の型・SCHEMA の存在判定も
@@ -12270,6 +12296,7 @@ impl EngineCore {
                     Some(&resolver),
                     path_src,
                     crate::sql::txn_overlay::probe_of(txn),
+                    txn_ddl::renamed_acl_writer(txn),
                 )
             })();
             match parsed {
@@ -20888,7 +20915,11 @@ impl EngineCore {
             session,
             &stmt,
             &copy_tokens,
-            acl_snap.into(),
+            // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
+            match txn_ddl::renamed_acl_writer(txn) {
+                Some(w) => crate::sql::privilege_gate::read::AclSource::Writer(w),
+                None => acl_snap.into(),
+            },
         )?;
         // Issue #1934・SQL-38 (3): 読み取り専用 Tx の `COPY FROM` は CopyInResponse の前に拒否する
         // （クライアントからデータを受け取らない。呼び出し元が `Failed` へ遷移させる）。

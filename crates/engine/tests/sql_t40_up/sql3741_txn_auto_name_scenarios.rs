@@ -780,7 +780,7 @@ fn drop_side_by_retake_side_table() {
         "SSSSSASAAS",
         "SSSSSASSAS",
         "SSSSSASSAS",
-        "AAAAAAAAAS",
+        "AAAAAAAAAA",
     ];
     for (vi, (vn, vpre, vdrop)) in VICTIMS.iter().enumerate() {
         for (ti, (tn, tpre, tddl)) in TAKERS.iter().enumerate() {
