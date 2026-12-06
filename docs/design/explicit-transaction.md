@@ -966,6 +966,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   `search_path` で解決せず public の表として扱うため、この食い違いは起きない。SCHEMA 配下の表の `CREATE TABLE` 以外の DDL は Tx 内で受理しない（受け皿は #3533）。
   SCHEMA の作成・削除・改名は #3315 で受理する。SCHEMA 配下の表の `CREATE TABLE` は #3607 で受理するが、作った後は表の DDL（`relations_changed`）として数えるため、
   この拒否が同じ Tx で作った関係にも掛かり、前提は変わらない。
+  （#4028 で、関係を対象にするトリガ・権限・ポリシー・行セキュリティの DDL は受理に変えた。拒否は関数のキーと `OWNER TO` に残る。「#4028 の実装記録」参照。）
 - **commit 後の副作用の監査（S8）**: 共有 txn の本体は redb の外の状態を変えない。関数の世代は `function_scopes`（COMMIT 成功後
   にだけ bump）、セッションの UDF レジストリは ROLLBACK／`ROLLBACK TO` が `SessionState` の複製で戻す。採番器・ログイン名の
   対応表（`roles` と同じ write txn）・キャッシュ（世代を鍵にするものは write txn の内容を載せない）は対象外または変更なし。
@@ -1952,7 +1953,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   文言は文の種類だけで、名前・存在を含まない。同じ Tx で `CREATE SCHEMA` した直後の `CREATE TABLE`（未確定の SCHEMA は解決器が
   見えず `3F000`。`schema_changed` の印も緩めない。受け皿 #3533）。
 - **後続の文の名前解決（P0）**: 簡易クエリは重ね見（`sql::txn_overlay`）で未修飾名が同じ Tx の `s.t` へ解決される（`search_path = s, public` でも、
-  確定済みの `public.t` を変えない。DML・SELECT はテストで固定）。DDL・`GRANT` は既存の `reject_schema_keys_after_shape_change` などで拒否のまま
+  確定済みの `public.t` を変えない。DML・SELECT はテストで固定）。DDL・`GRANT` のうち関数のキー・`OWNER TO` は `reject_schema_keys_after_shape_change` で拒否のまま（関係を対象にするトリガ・権限・ポリシーは #4028 で受理）
   （`0A000`、または解決後の権限判定の `42501`）。拡張クエリの Bind は同じ Tx の重ね見を見ずに再解決するため、未修飾名が `public` の同名の表へ
   解決されて別の表を変えうる。そこで `TxnDdlState::schema_relations_created` の印を新設し、立った後の拡張 Execute は Tx 制御・
   `SET`/`SHOW` 以外を固定文言の `0A000` にする（`check_extended_execute_after_ddl`。`25001` の順序の後。`ROLLBACK TO` では戻さない安全側の印。受け皿 #3533・#3551）。
@@ -4943,3 +4944,17 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
   - (b): 同ファイルの `legacy_id_table_rejects_serial_column_with_nothing_left`
 - いずれも `intentional: docs/design/sequence-namespace-and-ledger.md, docs/design/explicit-transaction.md` の注記を付けた。採番の規則と拒否の一覧は `sequence-namespace-and-ledger.md` の「拒否を残す形」節に置く。
 - 照合表の「`ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し」は、今回も実機照合していない（この環境では PG17 を流していない）。受け皿は PG17 実機照合の #3533 に付け替えた。
+
+## #4028 の実装記録（SCHEMA 配下の関係を対象にするトリガ・権限・ポリシーの DDL）
+
+- ポインタ: SQL-80・SQL-40。親は #3699。#3727（guarded の種別分割）の後続。
+- 方式
+  - 読み取り源（D-A）: `GRANT`・`REVOKE`・`CREATE`／`ALTER`／`DROP POLICY`・`CREATE`／`DROP TRIGGER` の未修飾名の SCHEMA ID・USAGE を、共有 write txn から引く（`uses_writer_security_resolution`。簡易クエリと `writer_path_src`）。`ALTER TABLE` は従来から write txn。関係の存在判定は重ね見のまま。
+  - 再判定（D-B）: writer 取得後・印の前に、対象の SCHEMA の生存と USAGE を write txn 上で判定し直す（`recheck_security_target_schemas_in_txn`）。不在の SCHEMA は本体へ渡し、autocommit と同じ `42P01`／`IF EXISTS` の skip にする。所有者・付与者の判定は本体が write txn 上で行い、トリガ・ポリシー・行セキュリティは autocommit と同じく DDL 権限だけを要求する。
+  - 外す拒否と残す拒否（D-C）: 関係のキー（トリガ・`GRANT`／`REVOKE` の表と SEQUENCE・ポリシー・行セキュリティ）は受理に変えた。関数のキー（`DROP FUNCTION`・関数への `GRANT`・トリガ関数）と `OWNER TO` は拒否のまま（#3699）。関数の未修飾名の解決が重ね見に結線されていないため。
+  - Bind が DDL より前の portal（D-D）: 版が食い違い、かつ関係を持つ Tx で `#` キーの権限系 DDL なら、固定文言の `0A000`（再 Bind を促す）で拒否する。DDL 前の解決結果の `#` キーのまま別の表へ当たるのを防ぐ。DDL の後に Parse した文は重ね見と D-A で解決し直すため受理する。
+  - 拡張クエリ（D-F）: Bind が最新で SCHEMA の DDL・関係の DROP を伴わない Tx なら、SCHEMA 配下の関係を作った後に Parse した portal の同種の DDL も簡易クエリと同じく受理する（実行ゲートの一律拒否から外す。ACL の照会が要る主体は従来どおり拒否）。
+  - 後続の非 DDL 文（D-E）は従来どおり guarded の固定文言の `0A000`。
+- 比較の基準: 同じ表の DDL を autocommit で先に確定させた世界。`search_path = s, public`／`public, s` の両方で、COMMIT 後の権限・ポリシー・トリガの有無が一致する。共有 public 表へのトリガは autocommit でも `0A000`（両者一致を確認）。
+- テスト: `sql_t40_up/sql4028_security_ddl.rs`（オラクル一致・`UPDATE OF`・後続文・SAVEPOINT・USAGE の取り消し・Bind 済み portal の拒否）。既存の固定 3 件（`sql3737_fk_ddl_misc`・`sql3982_roles`・`sql80_txn_schema_table`）を受理の挙動へ更新し、`tracked: #3699` を外した。
+- 対象外: `OWNER TO` と関数のキー（#3699）、後続文の受理（#3713）、同じ Tx の `GRANT USAGE` 直後の修飾名の解決（#3700）。
