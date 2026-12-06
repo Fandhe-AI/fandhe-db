@@ -17,7 +17,7 @@
 //!
 //! 受理しない形（`0A000`）: PL/pgSQL 本体・`DO`・動的 `EXECUTE` の中の本種別、共有 public 表への `CREATE TRIGGER`、
 //! 一時表への `OWNER TO`。SCHEMA 配下の関数（`DROP FUNCTION`・関数への `GRANT`・トリガ関数）と `OWNER TO` の対象は、
-//! 表・索引・関数の DDL を積んだ後は [`reject_schema_keys_after_shape_change`] が拒否する（#3699）。
+//! 表・索引・関数の DDL を積んだ後は [`reject_schema_keys_after_shape_change`] が拒否する（意図的な拒否。根拠は設計記録の #4031 の整理記録）。
 //! 関係を対象にする文は、名前解決が write txn と重ね見に結線済みのため受理する。
 
 use super::{EngineCore, ParsedSql};
@@ -35,7 +35,7 @@ fn internal() -> SqlSurfaceError {
 }
 
 /// 表・索引・関数の DDL を積んだ Tx で、SCHEMA 配下の内部キー（`#<id>.<name>`）に解決された関数・`OWNER TO` の対象を
-/// 拒否する（`0A000`。P0・fail-closed。受け皿は #3699）。
+/// 拒否する（`0A000`。P0・fail-closed。意図的な拒否。根拠は設計記録の #4031 の整理記録）。
 ///
 /// 関数の未修飾名の解決は重ね見に結線されておらず、確定済みカタログが別の SCHEMA の同名の関数へ誤解決しうる。
 /// 何も積んでいなければ解決は確定済みの状態と一致するため受理する。文言は固定で、名前・存在を含まない。

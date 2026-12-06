@@ -693,7 +693,7 @@ fn explain_insert_uses_schema_fn(t: &crate::sql::insert_explain::ExplainInsertTa
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS・SCHEMA 以外の `CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
-/// （受け皿は #4036・#3713・#3699。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
+/// （受け皿は #4036・#3713・#3700。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// FROM なし SELECT は、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
 /// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリは [`check_prepared_portal_after_ddl`] が閉じる。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
@@ -2254,7 +2254,7 @@ impl EngineCore {
                     ));
                 };
                 // Issue #3747: SCHEMA 配下の表は正の許可リストの形だけ受理する（writer を取る前に固定文言の `0A000`。
-                // 対象の有無で応答を変えない。受け皿は #3699・ENUM 型の列は #3714）。
+                // 対象の有無で応答を変えない。受け皿は ENUM 型の列が #3714・DROP EXPRESSION が #3715・列アクション以外の複数アクションが #3533）。
                 let in_schema = is_schema_key(table_name);
                 if in_schema && !schema_alter_shape_allowed(stmt) {
                     return Err(schema_scoped_ddl_unsupported());

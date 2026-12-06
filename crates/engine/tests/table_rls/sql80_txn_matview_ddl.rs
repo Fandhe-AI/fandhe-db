@@ -460,7 +460,7 @@ fn unsupported_shapes_are_rejected_without_a_trace() {
     );
 
     // SCHEMA 配下のマテビュー。
-    // tracked: #3533
+    // SCHEMA 配下のマテビューは #3699 の対象外（受け皿は #3533 の F5）。
     core.execute_sql_in_session(&ctx("alice"), &mut session, "CREATE SCHEMA app")
         .expect("create schema");
     core.execute_sql_in_session(

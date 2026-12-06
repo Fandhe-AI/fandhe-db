@@ -470,7 +470,7 @@ fn schema_create_rename_drop_commit_and_rollback() {
     auto_ok(&core, "alice", "CREATE SCHEMA app2");
 }
 
-// tracked: #3699
+// tracked: #3700
 #[test]
 fn statements_after_a_schema_change_are_rejected_fail_closed() {
     let (core, _g) = new_core("sql3315-schema-gate");
@@ -489,7 +489,7 @@ fn statements_after_a_schema_change_are_rejected_fail_closed() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
-// tracked: #3699
+// tracked: #3700, #3713
 #[test]
 fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {
     // 権限 DDL・ロール DDL・表 DDL が、SCHEMA の DDL を積んだ後（保護対象 DDL を挟んでも）拒否される。

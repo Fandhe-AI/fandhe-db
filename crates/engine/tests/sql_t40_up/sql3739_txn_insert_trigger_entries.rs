@@ -1695,8 +1695,7 @@ fn foreign_schema_tables_look_missing_at_interrupt_implicit_and_copy() {
 
 /// 他テナントの SCHEMA を指す文（INSERT・COPY・ALTER TABLE）は、DDL 済みの明示 Tx・暗黙 Tx のどちらでも、誰も持たない
 /// 世界と SQLSTATE・文言・Tx の状態が一致し（`3F000 schema does not exist`）、bob の行・定義は変わらず、alice の
-/// DDL も残らない。alice 自身が持つ世界（陽性対照）では INSERT・COPY は通り、ALTER は既知の拒否（Tx 内の SCHEMA 配下の DDL）。
-// tracked: #3533
+/// DDL も残らない。alice 自身が持つ世界（陽性対照）では INSERT・COPY は通り、ALTER も受理される（#3747）。
 #[test]
 fn statements_naming_a_foreign_schema_look_missing_in_every_entry() {
     const BOB_ROWS: &str = "[SignedInteger(7), SignedInteger(1)]";
