@@ -172,6 +172,7 @@ fn unqualified_table_created_in_the_txn_is_seen_through_the_overlay_only() {
     }
 }
 
+// tracked: #3825
 /// 同じ Tx で作ったロールを `AUTHORIZATION` に指定できるのは write txn 側だけ。
 #[test]
 fn authorization_role_created_in_the_txn_is_seen_only_by_the_writer() {
@@ -323,6 +324,7 @@ fn schema_created_in_the_txn_is_invisible_to_other_tenants() {
     );
 }
 
+// tracked: #3825
 /// 本番の門は変わらない: DDL を積んだ Tx の要素つき `CREATE SCHEMA` は従来どおり固定文言の `0A000`。
 #[test]
 fn txn_after_ddl_still_rejects_schema_elements() {
