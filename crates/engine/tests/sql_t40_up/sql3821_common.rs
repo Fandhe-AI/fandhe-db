@@ -147,3 +147,14 @@ pub(crate) fn state(core: &EngineCore, tenant: &str) -> String {
         ids_of(core, tenant, "t")
     )
 }
+
+/// 先行 DDL の残存の探り: `t` の列・表 `w` の有無・SEQUENCE `zz` の有無（世界を変えるため `state` の後に呼ぶ）。
+pub(crate) fn residue(core: &EngineCore, tenant: &str) -> String {
+    let t = match auto_as(core, tenant, "SELECT * FROM t") {
+        Ok(SqlOutcome::Query(q)) => format!("{:?}", q.columns),
+        other => shown(&other),
+    };
+    let w = shown(&auto_as(core, tenant, "SELECT * FROM w"));
+    let zz = shown(&auto_as(core, tenant, "CREATE SEQUENCE zz"));
+    format!("t={t} w={w} zz={zz}")
+}

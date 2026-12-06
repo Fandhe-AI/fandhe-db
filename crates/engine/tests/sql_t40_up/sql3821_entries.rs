@@ -15,9 +15,21 @@ fn observe(case: &Case, entry: Entry, target: bool, label: &str) -> Vec<String> 
         }
     }
     let (mut session, mut txn) = begin_alice(&core);
-    let pre = (entry == Entry::ExtBefore)
-        .then(|| ext_parse(&core, &mut session, &mut txn, stmt))
-        .and_then(Result::ok);
+    let mut pre = None;
+    if entry == Entry::ExtBefore {
+        match ext_parse(&core, &mut session, &mut txn, stmt) {
+            Ok(p) => pre = Some(p),
+            Err(e) => {
+                // Parse 段の拒否は DDL を流す前に閉じる。Tx を戻し、DDL の残存がないことを観測の列に含める。
+                let mut out = vec![format!("{}: {e}", e.wire_code())];
+                let rb = tx_as(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+                out.push(shown(&rb));
+                out.push(state(&core, "alice"));
+                out.push(residue(&core, "alice"));
+                return out;
+            }
+        }
+    }
     if target {
         for d in *setups {
             tx_ok(&core, &mut session, &mut txn, d);
@@ -95,6 +107,9 @@ fn extended_parsed_before_ddl_matches_parsed_after() {
                 // Parse 段で閉じるため、確定後の状態は基準のまま。
                 assert!(before[0].starts_with(&format!("{code}: ")), "{}", case.0);
                 assert!(before[2].contains("v=42P01"), "{}", case.0);
+                // 先行 DDL（表・列・SEQUENCE）が確定していない。
+                let (base, _g) = world("sql3821-b-base", false);
+                assert_eq!(before[3], residue(&base, "alice"), "{}", case.0);
             }
             _ => assert_eq!(before, after, "{}", case.0),
         }
