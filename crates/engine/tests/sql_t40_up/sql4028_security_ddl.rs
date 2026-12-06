@@ -221,6 +221,7 @@ fn update_of_a_column_added_in_the_same_tx_is_accepted() {
 }
 
 /// 後続の非 DDL 文は従来どおり固定文言の `0A000`。
+// tracked: #3713
 #[test]
 fn later_statements_stay_guarded() {
     let (core, _g) = world("sql4028-guarded");
@@ -319,6 +320,8 @@ fn usage_revoked_in_the_same_tx_matches_the_committed_oracle() {
 }
 
 /// DDL より前に Bind した portal は、表の DDL の後に権限系 DDL を実行すると固定文言の `0A000`。
+// intentional: docs/design/explicit-transaction.md
+// 根拠は同書の「#4028 の実装記録」の D-D。
 #[test]
 fn portal_bound_before_table_ddl_is_rejected() {
     let (core, _g) = world("sql4028-extbefore");
@@ -349,4 +352,34 @@ fn portal_bound_before_table_ddl_is_rejected() {
     tx_ok(&core, &mut o, &mut t, "ROLLBACK");
     let mut rb = subject();
     assert!(auto(&core, &mut rb, "SELECT id FROM s.t").starts_with("42501"));
+}
+
+/// 同じ Tx で SCHEMA 配下の関係を作った後に Parse した portal でも、権限・トリガ・ポリシー・行セキュリティの DDL を
+/// 簡易クエリと同じく受理し、COMMIT 後に効く。
+#[test]
+fn extended_security_ddl_after_schema_relation_create_is_accepted() {
+    let (core, _g) = world("sql4028-extafter");
+    let mut o = owner();
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut o, &mut t, "BEGIN");
+    tx_ok(
+        &core,
+        &mut o,
+        &mut t,
+        "CREATE TABLE s.t2 (id BIGINT PRIMARY KEY)",
+    );
+    for q in [
+        "GRANT SELECT ON s.t TO rb",
+        "CREATE TRIGGER g AFTER INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION rec()",
+        "ALTER TABLE s.t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON s.t FOR SELECT USING (true)",
+    ] {
+        let r = shown(&ext(&core, "alice", &mut o, &mut t, q));
+        assert!(r.starts_with("ok"), "{q}: {r}");
+        assert_eq!(t.status(), TransactionStatus::InTransaction, "{q}");
+    }
+    tx_ok(&core, &mut o, &mut t, "COMMIT");
+    let mut o2 = owner();
+    assert_eq!(auto(&core, &mut o2, "DROP TRIGGER g ON s.t"), "ok");
+    assert_eq!(auto(&core, &mut o2, "DROP POLICY p ON s.t"), "ok");
 }

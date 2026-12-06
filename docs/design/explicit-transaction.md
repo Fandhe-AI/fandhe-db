@@ -4953,6 +4953,7 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
   - 再判定（D-B）: writer 取得後・印の前に、対象の SCHEMA の生存と USAGE を write txn 上で判定し直す（`recheck_security_target_schemas_in_txn`）。不在の SCHEMA は本体へ渡し、autocommit と同じ `42P01`／`IF EXISTS` の skip にする。所有者・付与者の判定は本体が write txn 上で行い、トリガ・ポリシー・行セキュリティは autocommit と同じく DDL 権限だけを要求する。
   - 外す拒否と残す拒否（D-C）: 関係のキー（トリガ・`GRANT`／`REVOKE` の表と SEQUENCE・ポリシー・行セキュリティ）は受理に変えた。関数のキー（`DROP FUNCTION`・関数への `GRANT`・トリガ関数）と `OWNER TO` は拒否のまま（#3699）。関数の未修飾名の解決が重ね見に結線されていないため。
   - Bind が DDL より前の portal（D-D）: 版が食い違い、かつ関係を持つ Tx で `#` キーの権限系 DDL なら、固定文言の `0A000`（再 Bind を促す）で拒否する。DDL 前の解決結果の `#` キーのまま別の表へ当たるのを防ぐ。DDL の後に Parse した文は重ね見と D-A で解決し直すため受理する。
+  - 拡張クエリ（D-F）: Bind が最新で SCHEMA の DDL・関係の DROP を伴わない Tx なら、SCHEMA 配下の関係を作った後に Parse した portal の同種の DDL も簡易クエリと同じく受理する（実行ゲートの一律拒否から外す。ACL の照会が要る主体は従来どおり拒否）。
   - 後続の非 DDL 文（D-E）は従来どおり guarded の固定文言の `0A000`。
 - 比較の基準: 同じ表の DDL を autocommit で先に確定させた世界。`search_path = s, public`／`public, s` の両方で、COMMIT 後の権限・ポリシー・トリガの有無が一致する。共有 public 表へのトリガは autocommit でも `0A000`（両者一致を確認）。
 - テスト: `sql_t40_up/sql4028_security_ddl.rs`（オラクル一致・`UPDATE OF`・後続文・SAVEPOINT・USAGE の取り消し・Bind 済み portal の拒否）。既存の固定 3 件（`sql3737_fk_ddl_misc`・`sql3982_roles`・`sql80_txn_schema_table`）を受理の挙動へ更新し、`tracked: #3699` を外した。

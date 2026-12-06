@@ -1300,6 +1300,17 @@ fn check_prepared_portal_after_ddl_inner(
     {
         return Ok(());
     }
+    // Issue #4028: Bind が最新で SCHEMA の DDL・関係の DROP を伴わない Tx が SCHEMA 配下の関係を作っただけなら、
+    // 関係を対象にするトリガ・権限・ポリシー・行セキュリティの DDL は Parse が write txn で名前を解決済みで、
+    // 実行も write txn の上で判定し直す。簡易クエリと受理をそろえる（ACL の照会が要る主体は上の判定で拒否済み）。
+    if !stale
+        && enforced.is_ok()
+        && !txn.ddl_schema_changed()
+        && !txn.ddl_schema_relations_dropped()
+        && is_writer_resolved_security_ddl(parsed.peel_session_route())
+    {
+        return Ok(());
+    }
     match check_extended_execute_after_ddl(txn, parsed, true) {
         Ok(()) => Ok(()),
         Err(e) => Err(
@@ -1322,6 +1333,20 @@ fn check_prepared_portal_after_ddl_inner(
             },
         ),
     }
+}
+
+/// Parse が共有 write txn で対象の名前を解決する権限・ポリシー・トリガ・行セキュリティの DDL か（Issue #4028）。
+fn is_writer_resolved_security_ddl(parsed: &ParsedSql) -> bool {
+    matches!(
+        parsed,
+        ParsedSql::GrantRevoke(_)
+            | ParsedSql::CreatePolicy(_)
+            | ParsedSql::AlterPolicy(_)
+            | ParsedSql::DropPolicy(_)
+            | ParsedSql::CreateTrigger(_)
+            | ParsedSql::DropTrigger(_)
+            | ParsedSql::AlterTable(crate::sql::allowlist::ValidatedAlterTable::RowSecurity(_))
+    )
 }
 
 /// 非永続の振り分けで包まれた `UPDATE ... FROM`・`DELETE ... USING` か（Issue #3970。版ゲートの除外対象）。
