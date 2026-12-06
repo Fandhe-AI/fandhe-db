@@ -128,7 +128,7 @@ fn rolled_back_schema_is_gone_inside_the_tx_and_can_be_stacked_again() {
 }
 
 /// 印は戻さない: `ROLLBACK TO` の後も、閉じた形（表・型以外の DDL）は閉じたまま（許可が広がらない）。
-// tracked: #3699
+// tracked: #3700
 #[test]
 fn rollback_to_does_not_widen_what_is_accepted() {
     let (steps, _, _) = script(

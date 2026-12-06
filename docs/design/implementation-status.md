@@ -3221,6 +3221,14 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4028 の実装記録」。
 - 対象外: `OWNER TO`・関数のキーは #3699、後続文の受理は #3713、同じ Tx の `GRANT USAGE` 直後の修飾名は #3700。
 
+### #4031 Tx 内の SCHEMA 配下の DDL の残る拒否を記録し tracked 注記を解消する（SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- 変更: `tracked: #3699` の注記 7 件を #3700（`CREATE SCHEMA` 直後の後続文）へ付け替え、`tracked: #3533` のうち受理済みの 2 件（`sql3739`・`wire_sql3739`）の注記を外し、ENUM 型の 2 件を `tracked: #3714` に絞った。`git grep` の D2 の注記行は 0 件。拒否固定のアサーションは不変。
+- 新設: `sql_t40_up/sql4031_rejections.rs`（SCHEMA 配下の関数キー・`OWNER TO` の意図的な拒否の固定。`intentional:` 付き）。
+- 記録: `docs/design/explicit-transaction.md`「#4031 の整理記録」。
+- 新設: `sql_t40_up/sql4031_tenants.rs`（#3699 の受理の形のうち、役割・関数の前提が要るトリガ・GRANT（`sql4028_*`）を除く 3 テナント越境を 1 つの表駆動テストで固定。bob・carol の断面は不変、alice の応答は他テナントの有無で不変）。
+- 対象外: `CREATE SCHEMA` 直後の後続文は #3700（最終仕分けは #4042）、ENUM 型は #3714、`DROP EXPRESSION` は #3715。
+
 ### #3752 SELECT の ACL ゲートを write txn の読み取り元で判定できるようにする（SQL-80・SQL-40 のポインタ。親 #3713）
 
 - 変更: ACL ゲートの読み取り元を `AclSource`（`Latest`／`Snapshot`／`Writer`）にし、判定は既存の `evaluate_in_txn` に一本化。関数 EXECUTE の拒否集合を `denied_function_keys_in_txn` に切り出した。本番の呼び出し元は確定済みの読み取り元のままで、挙動は不変。

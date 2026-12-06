@@ -167,6 +167,8 @@ mod sql4029_tenants;
 mod sql4030_cache_reuse;
 mod sql4030_cancel;
 mod sql4030_common;
+mod sql4031_rejections;
+mod sql4031_tenants;
 mod sql4032_boundaries;
 mod sql4032_common;
 mod sql4032_matrix;
