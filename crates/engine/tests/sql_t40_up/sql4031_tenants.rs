@@ -39,10 +39,16 @@ const CASES: &[Case] = &[
         want_ext: r##"CreateIndex(CreateIndexOutcome) [InTransaction] | COMMIT => Commit [Idle]"##,
     },
     Case {
-        name: "create_unique_index",
+        name: "create_unique_index_name_collision",
         stmts: &["CREATE UNIQUE INDEX u ON s.t (id)"],
         want_commit: r##"42P07: relation already exists: s.u [Failed] | COMMIT => 25P02: current transaction is aborted, commands ignored until end of transaction block [Failed]"##,
         want_ext: r##"42P07: relation already exists: s.u [Failed] | COMMIT => 25P02: current transaction is aborted, commands ignored until end of transaction block [Failed]"##,
+    },
+    Case {
+        name: "create_unique_index",
+        stmts: &["CREATE UNIQUE INDEX ux_t_id ON s.t (id)"],
+        want_commit: r##"CreateIndex(CreateIndexOutcome) [InTransaction] | COMMIT => Commit [Idle]"##,
+        want_ext: r##"CreateIndex(CreateIndexOutcome) [InTransaction] | COMMIT => Commit [Idle]"##,
     },
     Case {
         name: "drop_index",
