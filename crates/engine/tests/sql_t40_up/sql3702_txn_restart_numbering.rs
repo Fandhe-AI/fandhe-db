@@ -499,10 +499,10 @@ fn failed_statement_then_rollback_to_keeps_numbering_consistent() {
 // 残す拒否
 // ---------------------------------------------------------------------------
 
-/// RESTART の後に `RENAME TO` を積んだ Tx の採番は `0A000` のまま（確定済みカタログの古い名前を引かないための `removed`）。
-// tracked: #3782
+/// RESTART の後に `RENAME TO` を積んだ Tx の採番は、新名で受理され（Tx カーソルが ID に付く。Issue #3782）、旧名は `42P01`。
+/// 値は RESTART だけの Tx と同じ。
 #[test]
-fn numbering_after_rename_stays_rejected() {
+fn numbering_after_restart_then_rename_is_accepted() {
     let (core, _g) = seq_core("sql3702-gate");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
@@ -514,9 +514,10 @@ fn numbering_after_rename_stays_rejected() {
         &mut txn,
         "ALTER SEQUENCE s RENAME TO s2",
     );
+    tx_ok(&core, &mut session, &mut txn, &probe_insert("p", "s2"));
     assert_eq!(
-        tx_code(&core, &mut session, &mut txn, &probe_insert("p", "s2")),
-        "0A000"
+        tx_code(&core, &mut session, &mut txn, &probe_insert("p", "s")),
+        "42P01"
     );
 }
 

@@ -257,8 +257,8 @@ fn dml_on_dropped_index_name_matches_committed_drop() {
 #[test]
 fn removed_tx_still_rejects_explain() {
     for sql in [
-        "EXPLAIN SELECT id FROM t2",
-        "EXPLAIN ANALYZE SELECT id FROM t2",
+        "EXPLAIN SELECT id FROM t",
+        "EXPLAIN ANALYZE SELECT id FROM t",
     ] {
         let (core, _g) = seeded("sql3721-removed");
         let mut s = ddl_session();
@@ -270,7 +270,7 @@ fn removed_tx_still_rejects_explain() {
             "alice",
             &mut s,
             &mut txn,
-            "ALTER TABLE t RENAME TO t2",
+            "ALTER TABLE t RENAME COLUMN body TO body2",
         );
         assert_eq!(
             run(&core, "alice", &mut s, &mut txn, sql),

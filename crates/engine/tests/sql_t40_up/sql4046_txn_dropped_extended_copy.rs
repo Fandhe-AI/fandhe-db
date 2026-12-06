@@ -417,7 +417,7 @@ fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
     let cases: [(&str, &[&str]); 4] = [
         (
             "removed",
-            &["DROP TABLE dx", "ALTER TABLE sq RENAME TO sq2"],
+            &["DROP TABLE dx", "ALTER TABLE sq RENAME COLUMN w TO w2"],
         ),
         (
             "schema",
@@ -436,7 +436,7 @@ fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
     for (label, ddls) in cases {
         for stmt in [FROM_SQL, "COPY s.t TO STDOUT"] {
             for mode in [Mode::Ext, Mode::ExtParseFirst] {
-                let extra = ["CREATE TABLE sq (id SERIAL PRIMARY KEY)"];
+                let extra = ["CREATE TABLE sq (id SERIAL PRIMARY KEY, w INTEGER)"];
                 let got = observe(label, mode, Ddl::InTx, &extra, ddls, &[stmt], "ROLLBACK");
                 assert!(
                     got[0].starts_with("0A000") && got[0].contains(REJECT_TAIL),

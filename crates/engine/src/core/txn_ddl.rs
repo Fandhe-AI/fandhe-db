@@ -763,7 +763,7 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの両方向で受理。Issue #3773・#3774。拡張クエリも Issue #4046 で受理）。
-/// 後続の参照を結線していない形の DDL（`removed`。`RENAME`〔SEQUENCE の `RENAME TO` は #3782〕、
+/// 後続の参照を結線していない形の DDL（`removed`。`RENAME COLUMN`・SCHEMA 配下や改名先が確定済みの `RENAME TO`、
 /// matview を道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、消した名前の再作成。受け皿は #3533）を積んだ後は、
 /// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
 /// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
@@ -789,8 +789,8 @@ pub(super) fn check_post_ddl_statement(
     // Issue #3748: 空の SCHEMA を足しただけの Tx（`schema_added` のみ。SQL-80・TABLE-27 のポインタ）は、列挙した形に限り
     // 受理する。削除・改名・要素つき作成（`schema_reshaped`）と、保護対象 DDL（`guarded`）・名前を消す DDL（`removed`）との
     // 組み合わせは従来どおり早期拒否（SCHEMA の文言）へ倒す。
-    let added_only =
-        txn.ddl_schema_added() && !txn.ddl_schema_reshaped() && !txn.has_guarded_ddl() && !removed;
+    // 名前解決側（`schema_added_path_src`・`renamed_acl_writer`）と同じ判定にそろえる（`RENAME TO` も除く）。
+    let added_only = txn.ddl_schema_added_only();
     // 一時表の経路（非永続の振り分け）は、`MERGE`・CTAS では受理しない（`UPDATE ... FROM`・`DELETE ... USING` の
     // 一時表だけの形は Issue #3970 で受理）。包みを外す前に判別する（外した後は永続表の文と区別できない）。
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
@@ -889,8 +889,8 @@ pub(super) fn check_post_ddl_statement(
         other if is_security_ddl(other) => true,
         ParsedSql::Insert(_) => !removed,
         // Issue #3702: `setval`・`lastval` の実行本体は定義・ACL・存在を共有 write txn から読む（`sql::sequence_fn`）。
-        // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SEQUENCE の
-        // `RENAME TO`〔受け皿は #3782〕・他の `RENAME`。受け皿は #3693）。`DROP SEQUENCE`・RESTART の無いオプション変更は
+        // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SCHEMA 配下や改名先が
+        // 確定済みの `RENAME TO`・他の `RENAME`。受け皿は #3693）だけ拒否する。`DROP SEQUENCE`・RESTART の無いオプション変更は
         // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（#3700）の間だけ拒否する。
         // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。受け皿は #3713）。
         ParsedSql::SequenceFunction(_) => !removed && !schema_changed,
@@ -908,7 +908,9 @@ pub(super) fn check_post_ddl_statement(
         // （`core/txn_ctas.rs`）。内側の形は構文段の後でしか分からないため、形のゲート（`check_post_ddl_ctas_inner`）は
         // 入口が重ね見の区間で検証した後に掛ける。`removed` と `schema_changed` は閉じたまま（`guarded` は上の分岐）。
         // 一時表の CTAS は構文段で拒否済みだが、振り分けの包みが付いた形も多重防御として閉じる。
-        ParsedSql::CreateTableAs(_) => !removed && !schema_changed && !temp_routed,
+        ParsedSql::CreateTableAs(_) => {
+            !removed && !txn.ddl_renamed() && !schema_changed && !temp_routed
+        }
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
         // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、
@@ -1029,6 +1031,27 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
         ));
     }
     Ok(())
+}
+
+/// 結線済みの `RENAME TO` を積んだ Tx で、権限ゲートの ACL の読み取り元にする共有 write txn（Issue #3782）。
+/// ACL は名前がキーで、改名は write txn 上で ACL・所有者を新名へ付け替える。確定済みカタログを引くと新名の ACL が無く、
+/// 古い名前の ACL が別の表へ残るため、判定は write txn で行う。権限・ポリシー・関数の DDL（`guarded`・関数 DDL）、
+/// SCHEMA の DDL、`removed` と同居する Tx には渡さない（それらは後続文を固定文言の `0A000` で閉じる）。
+pub(super) fn renamed_acl_writer<'t>(
+    txn: &'t SessionTransaction<'_>,
+) -> Option<&'t redb::WriteTransaction> {
+    let wired = txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
+        && txn.ddl_renamed()
+        && !txn.ddl_removed()
+        && !txn.has_guarded_ddl()
+        && !txn.has_function_ddl()
+        && !txn.ddl_schema_changed()
+        && !txn.ddl_schema_relations_dropped();
+    if wired {
+        txn.write_txn()
+    } else {
+        None
+    }
 }
 
 /// `COPY` の拒否の固定文言（名前・存在・件数を含めない）。[`check_post_ddl_copy`] が使う。
@@ -1378,6 +1401,35 @@ fn added_sequence_columns(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> 
 }
 
 impl EngineCore {
+    /// `stmt` が単独の `RENAME TO` で、改名先のキーが確定済みカタログの関係にも SEQUENCE にも無いか（Issue #3782）。
+    /// 偽（`RENAME TO` 以外・改名先が確定済みカタログに在る入れ替え・元の名前への戻し・消した名前への改名）は
+    /// 厳格側（`removed`）に倒す。判定はカタログだけで行い、行・テナントのデータに依存しない。失敗は固定文言の内部エラー。
+    fn rename_target_is_fresh(
+        &self,
+        stmt: &crate::sql::allowlist::ValidatedAlterTable,
+        table_key: &str,
+    ) -> Result<bool, SqlSurfaceError> {
+        let crate::sql::allowlist::ValidatedAlterTable::RenameTable(r) = stmt else {
+            return Ok(false);
+        };
+        let key = crate::catalog::namespace::sibling_key(table_key, &r.new_table_name)
+            .map_err(|_| internal())?;
+        self.target_key_is_fresh(&key)
+    }
+
+    /// `key` が確定済みカタログの関係にも SEQUENCE にも無いか（[`Self::rename_target_is_fresh`] と SEQUENCE の改名が共有）。
+    pub(super) fn target_key_is_fresh(&self, key: &str) -> Result<bool, SqlSurfaceError> {
+        let relation = self
+            .storage
+            .relation_name_exists(key)
+            .map_err(|_| internal())?;
+        let sequence = self
+            .storage
+            .sequence_name_exists(key)
+            .map_err(|_| internal())?;
+        Ok(!relation && !sequence)
+    }
+
     /// 関係の作成が、同じ Tx で `DROP` した名前の再利用か（Issue #3549）。`dropped` の Tx に限り、作った関係のキーが
     /// 確定済みカタログに在るか（= 確定済みの関係を消して作り直した）を点引きで判定する。判定はカタログだけで行い、
     /// 行・テナントのデータに依存しない。読み取りの失敗は固定文言の内部エラー（fail-closed）。
@@ -2290,17 +2342,23 @@ impl EngineCore {
                     // 全アクションが冪等な no-op（`ADD COLUMN IF NOT EXISTS` の既存列等）は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                // 名前が消える・入れ替わりうる形（`RENAME TO`・`RENAME COLUMN`）は、DROP の後と
-                // 同じく後続の非 DDL 文を拒否する。権限ゲート（表・列の ACL）・ビュー展開・`search_path` は確定済み
-                // カタログを名前で読むため、名前の入れ替えで古い ACL のまま別の表・列の行を読む fail-open を
-                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3693）。`ADD CONSTRAINT`・`DROP CONSTRAINT`・
-                // `ALTER COLUMN TYPE` は表・列・ビューの名前も ACL・ポリシー・トリガの対応先も変えないため、`ADD COLUMN`
-                // 等と同じく実行・解析とも write txn／重ね見（`sql::txn_overlay`）で新しいスキーマを見る（Issue #3740）。
-                let removes_name = matches!(
-                    stmt,
-                    crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
-                        | crate::sql::allowlist::ValidatedAlterTable::RenameColumn(_)
-                );
+                // `RENAME COLUMN` と、結線していない形の `RENAME TO` は、DROP の後と同じく後続の非 DDL 文を拒否する。権限ゲート
+                // （表・列の ACL）・ビュー展開・`search_path` は確定済みカタログを名前で読むため、名前の入れ替えで古い ACL のまま
+                // 別の表・列の行を読む fail-open を作らない（SQL-80・Issue #3552。受け皿は #3693）。結線した形（public の表の
+                // 単独 `RENAME TO` で、改名先が確定済みカタログに無い）は `renamed`＋`dropped` にとどめる（Issue #3782）。
+                // `ADD CONSTRAINT`・`DROP CONSTRAINT`・`ALTER COLUMN TYPE` は表・列・ビューの名前も ACL・ポリシー・トリガの
+                // 対応先も変えないため、`ADD COLUMN` 等と同じく実行・解析とも write txn／重ね見で新しいスキーマを見る（Issue #3740）。
+                let wired_rename = if changed && !in_schema {
+                    self.rename_target_is_fresh(stmt, table_name)?
+                } else {
+                    false
+                };
+                let removes_name = !wired_rename
+                    && matches!(
+                        stmt,
+                        crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
+                            | crate::sql::allowlist::ValidatedAlterTable::RenameColumn(_)
+                    );
                 // Issue #3741: `ADD COLUMN` の SERIAL・IDENTITY が自動命名した SEQUENCE が消した名前を取り直す形も
                 // 同じく厳格側に倒す。追加した採番列だけを読む（他のアクションでは読み取りを増やさない）。
                 let auto_reused = if changed {
@@ -2322,6 +2380,9 @@ impl EngineCore {
                     }
                 }
                 txn.mark_ddl_done(removes_name || auto_reused, evict);
+                if wired_rename {
+                    txn.mark_ddl_renamed();
+                }
                 // Issue #4025: SCHEMA 配下の `RENAME TO` は旧名が消えるため、未修飾名が `search_path` 上の
                 // `public` の同名へ取り違えられないよう DROP と同じ厳格側の印も立てる（受け皿は #3782・#3693）。
                 if in_schema

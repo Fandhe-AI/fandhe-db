@@ -566,7 +566,7 @@ struct TxnDdlState {
     /// （差分は redb の実内容から取るので部分的な書き込みも時点へ戻る。印も `WriteMarks` の水位で戻る。
     /// Issue #3317）。
     started: bool,
-    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（`ALTER SEQUENCE ... RENAME TO`・
+    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（SCHEMA 配下や改名先が確定済みの
     /// `RENAME TO`・`RENAME COLUMN`、matview を
     /// 道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、同じ Tx で消した名前の再作成）を積んだか。確定済みカタログで行う後続文の
     /// 解析・ビュー展開・`nextval` が古い名前・定義を見るため、この間は DDL 以外の文を `0A000` にする
@@ -576,6 +576,10 @@ struct TxnDdlState {
     /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。同名の再作成・INSERT トリガは
     /// 本印の間だけ厳格側（`removed`・`0A000`）へ倒す。
     dropped: bool,
+    /// 結線済みの形（public の表・SEQUENCE の単独 `RENAME TO`。改名先が確定済みカタログに無い）で改名したか（Issue #3782）。
+    /// 常に `dropped` と同時に立てる（旧名の再作成の検出を `dropped` に任せるため）。立っている間は ACL の判定を write txn で行い、
+    /// CTAS・ビュー系の DDL は閉じたままにする。
+    renamed: bool,
     /// 権限・ポリシー・行セキュリティ・ロール・トリガ・関数の削除の DDL を積んだか（SQL-80・Issue #3316）。
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
     /// この間の後続の読み書き・`SET ROLE`・ルーチン呼び出しは古い判定で通さず `0A000` にする（fail-closed。
@@ -1559,6 +1563,7 @@ impl<'e> SessionTransaction<'e> {
             ddl_started: active.ddl.started,
             ddl_removed: active.ddl.removed,
             ddl_dropped: active.ddl.dropped,
+            ddl_renamed: active.ddl.renamed,
             ddl_guarded: active.ddl.guarded,
             ddl_relations: active.ddl.relations_changed,
             ddl_schema_relations_dropped: active.ddl.schema_relations_dropped,
@@ -1899,6 +1904,7 @@ impl<'e> SessionTransaction<'e> {
         active.ddl.started = marks.ddl_started;
         active.ddl.removed = marks.ddl_removed;
         active.ddl.dropped = marks.ddl_dropped;
+        active.ddl.renamed = marks.ddl_renamed;
         active.ddl.guarded = marks.ddl_guarded;
         active.ddl.relations_changed = marks.ddl_relations;
         active.ddl.schema_relations_dropped = marks.ddl_schema_relations_dropped;
@@ -2297,6 +2303,19 @@ impl<'e> SessionTransaction<'e> {
         matches!(&self.state, TxnState::Active(a) if a.ddl.dropped)
     }
 
+    /// 結線済みの `RENAME TO` を記録する（[`TxnDdlState::renamed`]。`dropped` も同時に立てる。Issue #3782）。
+    pub(crate) fn mark_ddl_renamed(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.renamed = true;
+            active.ddl.dropped = true;
+        }
+    }
+
+    /// この Tx が結線済みの `RENAME TO` を積んだか（[`TxnDdlState::renamed`]）。`Active` 以外では `false`。
+    pub(crate) fn ddl_renamed(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.renamed)
+    }
+
     /// この Tx が表・索引の DDL を積み始めているか（SQL-80・Issue #3313）。`core.rs` の DDL 後の許可リストの
     /// ゲートと INSERT のスキーマの読み取り源の切り替えが使う。`Active` 以外では `false`。
     pub(crate) fn has_ddl(&self) -> bool {
@@ -2344,6 +2363,7 @@ impl<'e> SessionTransaction<'e> {
             && !self.ddl_schema_reshaped()
             && !self.has_guarded_ddl()
             && !self.ddl_removed()
+            && !self.ddl_renamed()
     }
 
     /// SCHEMA を削除・改名したか、要素つきで作ったか（[`TxnDdlState::schema_reshaped`]）。`Active` 以外では `false`。

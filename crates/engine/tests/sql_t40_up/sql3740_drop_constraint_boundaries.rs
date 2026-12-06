@@ -543,7 +543,7 @@ fn remaining_rejections_do_not_depend_on_the_target() {
             "removed by rename",
             &[
                 "ALTER TABLE t DROP CONSTRAINT t_code",
-                "ALTER TABLE par RENAME TO par_x",
+                "ALTER TABLE par RENAME COLUMN k TO k_x",
             ],
         ),
     ];
@@ -585,7 +585,7 @@ fn remaining_rejections_do_not_depend_on_the_target() {
     // （書いた名前の反映を除いて同一）。他テナントの行・SCHEMA の有無で応答は変わらない。
     let removed: &[&str] = &[
         "ALTER TABLE t DROP CONSTRAINT t_code",
-        "ALTER TABLE par RENAME TO par_x",
+        "ALTER TABLE par RENAME COLUMN k TO k_x",
     ];
     let own = ["t", "s.t"];
     let foreign = ["hidden.t", "vault.t", "nosuch.t", "other.zz"];

@@ -41,6 +41,8 @@ pub(crate) struct WriteMarks {
     pub(crate) ddl_removed: bool,
     /// [`TxnDdlState::dropped`] の保存値（Issue #3549。`removed` と同じく `ROLLBACK TO` で戻す）。
     pub(crate) ddl_dropped: bool,
+    /// [`TxnDdlState::renamed`] の保存値（Issue #3782。`ROLLBACK TO` で戻す）。
+    pub(crate) ddl_renamed: bool,
     /// 権限・ポリシー等の DDL を積んだ印（Issue #3316）。
     pub(crate) ddl_guarded: crate::sql::transaction::GuardedMarks,
     /// 表・索引の DDL を積んだ印（Issue #3316）。

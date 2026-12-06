@@ -458,11 +458,11 @@ fn copy_to_after_drop_is_accepted() {
 }
 
 /// `removed`（`ALTER TABLE ... RENAME TO`）・SCHEMA 配下の DROP の後の `COPY FROM` は従来どおり拒否のまま。
-// tracked: #3782, #3700
+// tracked: #3693, #3700
 #[test]
 fn removed_and_schema_drop_stay_rejected() {
     for (i, ddls) in [
-        &["ALTER TABLE sq RENAME TO sq2"][..],
+        &["ALTER TABLE sq RENAME COLUMN w TO w2"][..],
         &["CREATE TABLE s.z (a INTEGER)", "DROP TABLE s.z"][..],
     ]
     .iter()
@@ -477,7 +477,7 @@ fn removed_and_schema_drop_stay_rejected() {
             &core,
             "alice",
             &mut s,
-            "CREATE TABLE sq (id SERIAL PRIMARY KEY)",
+            "CREATE TABLE sq (id SERIAL PRIMARY KEY, w INTEGER)",
         );
         let mut txn = core.new_session_transaction();
         tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");

@@ -459,6 +459,9 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 Some(&resolver),
                 read_snap.map(crate::core::PathSnap::Read),
                 crate::sql::txn_overlay::probe_of(txn),
+                // 本体の文の ACL は確定済みカタログを読む（Issue #3713 の受け皿。結線済みの `RENAME TO` の後は
+                // 新名が確定済みカタログに無く拒否側に倒れる）。
+                None,
             )?
         };
         let writes = self.gate_parsed(&parsed)?;
