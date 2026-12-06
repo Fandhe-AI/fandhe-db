@@ -3135,3 +3135,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 追加したテスト: engine の結合テスト `sql4029_entries`（入口別）・`sql4029_roles`（主体別と `REVOKE` 後の到達性の実測）・`sql4029_tenants`（3 テナント）、wire の `sql4029_txn_schema_ddl_entries`（psql 形・拡張・暗黙 Tx・COPY・3 接続）、単体テスト（`schema_recheck_tests` に `DROP TABLE`・`ALTER TABLE` の包みの `REVOKE`・`GRANT`）。
 - 結果と構成は `docs/design/explicit-transaction.md`「#4029 の実装記録」。拒否の固定には `tracked: #3700`・`tracked: #3693`・`tracked: #3715`・`intentional:` を付けた。
 - 対象外: 中断と世代キャッシュは #4030、残る拒否の注記の整理は #4031、変異確認、新しい形の受理は #3699 の他の子。
+
+## Issue #4030: Tx 内の SCHEMA 配下の索引・DROP TABLE・ALTER TABLE の中断と世代キャッシュを固定する（SQL-80・TABLE-27。親 #3699）
+
+- 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。テストと設計記録のみ。
+- 追加したテスト: engine の結合テスト `sql4030_cancel`（確認点・poll・期限切れの掃引と拡張クエリの代表形）・`sql4030_cache_reuse`（世代キャッシュと 3 テナント）。共通部品は `sql4030_common`。
+- 結果と較正の絶対値は `docs/design/explicit-transaction.md`「#4030 の実装記録」。
+- 対象外: #4024〜#4027 の形の中断・キャッシュと新しい形の受理は #3699、残る拒否の注記の整理は #4031、PostgreSQL 17 実機との照合は #3533。
