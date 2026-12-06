@@ -276,6 +276,7 @@ fn forms_that_stay_closed_after_rename() {
 
 /// `CREATE SCHEMA` の後の `RENAME TO` は SCHEMA の文言で固定して拒否し、Tx の後続の未修飾名の文は
 /// `public` の relation へ束縛されない。
+/// intentional: docs/design/explicit-transaction.md
 #[test]
 fn rename_after_schema_add_is_rejected() {
     let w = Worlds::new("sql3782-schema-rename", SETUP, &[]);
