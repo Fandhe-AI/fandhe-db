@@ -3157,6 +3157,13 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 結果と構成は `docs/design/explicit-transaction.md`「#4035 の実装記録」。
 - 対象外: データ変更 CTE・`setval`/`lastval`・CTAS は #4036、ビュー元・ビュー対象は #3691 系、populated の結合 DML は #3700。
 
+## Issue #3820: 要素つき CREATE SCHEMA の名前解決の準備を write txn の読み取り元でも行えるようにする（SQL-80。親 #3701）
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。本番の挙動は不変（autocommit は `None`、Tx の腕は従来どおり）。準備の入口に `Option<&redb::WriteTransaction>` を足した土台のみ。
+- 追加したテスト: engine の単体テスト `core/schema_elements/source_tests.rs`。
+- 結果と申し送りは `docs/design/explicit-transaction.md`「#3820 の実装記録」。
+- 対象外: DDL 済みの Tx での受理と、関数・ENUM の作成本体の読みの修正は #3701 の子。
+
 ## Issue #3819 DDL を積んだ Tx の CREATE OR REPLACE VIEW
 
 SQL-80・TABLE-41 のポインタ。`core/txn_ddl_objects.rs` の `CreateView` の OR REPLACE の腕が、DDL を積んだ Tx（関数・権限等・`removed`・SCHEMA の DDL を除く）で write txn の上の事前検査・計画を行って受理する。本文（新旧）がビューを指す形は固定文言の `0A000`（#3826）。設計記録は `explicit-transaction.md`「#3819 の実装記録」。テスト: `sql_t40_up/sql3819_txn_replace_view_after_ddl.rs`、既存の拒否固定の更新。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 関数の DDL の後は #3713、`removed` の後は #3693、SCHEMA 配下の OR REPLACE は #3701。

@@ -98,6 +98,21 @@ pub(crate) fn resolve_schema_owner_in_txn(
     })
 }
 
+/// 読み取り元つきの入口（Issue #3820）。`writer` が `None` なら確定済みカタログ、`Some` なら共有 write txn
+/// でロールを引く。
+pub(crate) fn resolve_schema_owner_src(
+    storage: &Storage,
+    writer: Option<&redb::WriteTransaction>,
+    tenant_id: &str,
+    session: &SessionState,
+    authorization: Option<&RoleSpec>,
+) -> Result<Option<u64>, SqlSurfaceError> {
+    match writer {
+        None => resolve_schema_owner(storage, tenant_id, session, authorization),
+        Some(w) => resolve_schema_owner_in_txn(w, tenant_id, session, authorization),
+    }
+}
+
 /// 所有者解決の本体。名前付きロールの引き方（確定済み・Tx 内）だけを `lookup` で差し替える。
 fn resolve_schema_owner_with<E>(
     session: &SessionState,
