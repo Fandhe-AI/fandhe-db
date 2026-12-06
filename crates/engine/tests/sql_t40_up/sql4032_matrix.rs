@@ -291,9 +291,7 @@ fn unqualified_names_follow_the_search_path_and_never_touch_the_other_table() {
 }
 
 /// 残す拒否: 列挙外の形は固定文言の `0A000`（結合 DML・データ変更 CTE・CTAS・SCHEMA 以外の DDL・`current_schema()`）。
-// tracked: #4035
-// tracked: #4036
-// tracked: #4037
+// tracked: #4035, #4036, #4037
 #[test]
 fn shapes_outside_the_accepted_list_stay_closed() {
     for stmt in [
