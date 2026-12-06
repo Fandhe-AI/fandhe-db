@@ -4913,7 +4913,7 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 
 | 項目 | 拒否する形 | SQLSTATE・範囲 | 意図的である理由 | 受け皿 |
 | ---- | ---------- | -------------- | ---------------- | ------ |
-| (a) 既存列の IDENTITY 変更 | `ALTER COLUMN ... ADD GENERATED {ALWAYS｜BY DEFAULT} AS IDENTITY`・`SET GENERATED`・`DROP IDENTITY`・`RESTART [[WITH] n]`・`SET <SEQUENCE オプション>`・IDENTITY 列の `ALTER COLUMN TYPE` | 固定文言の `0A000`。Tx 内・autocommit とも。SCHEMA 配下の表も同じ | オーナー決定による意図的な拒否で、需要が出たら再起票する。構文段でカタログを見ずに拒否するので、他テナントの表・SCHEMA の有無が応答に出ず、writer も取らない | 置かない |
+| (a) 既存列の IDENTITY 変更 | `ALTER COLUMN ... ADD GENERATED {ALWAYS｜BY DEFAULT} AS IDENTITY`・`SET GENERATED`・`DROP IDENTITY`・`RESTART [[WITH] n]`・`SET <SEQUENCE オプション>`・IDENTITY 列の `ALTER COLUMN TYPE` | 構文段の形（`ADD GENERATED`・`SET GENERATED`・`DROP IDENTITY`・`RESTART`・`SET <SEQUENCE オプション>`）は固定文言の `0A000`。Tx 内・autocommit・SCHEMA 配下の表とも。ただし SCHEMA の解決は構文段より先に走るため、不在の SCHEMA（他テナントだけが持つ SCHEMA を含む）を修飾した表は `3F000`。IDENTITY 列の `ALTER COLUMN TYPE` は構文段では拒否せず、列定義を引いて IDENTITY 列と分かった時点で `0A000`（表・列の有無の応答は IDENTITY 以外の `ALTER COLUMN TYPE` と同じ契約） | オーナー決定による意図的な拒否で、需要が出たら再起票する。構文段の形はカタログを見ずに拒否するので、他テナントの表の有無が応答に出ず、writer も取らない。SCHEMA の有無は `3F000` の一種類で、他テナントの SCHEMA と誰も持たない SCHEMA を区別できない | 置かない |
 | (b) 採番方式以外の行識別方式の表への追加 | `ADD COLUMN ... {SMALLSERIAL｜SERIAL｜BIGSERIAL}`・`GENERATED ... AS IDENTITY`（NoSQL 表層が作る従来方式の表） | 固定文言の `0A000`。Tx 内・autocommit・複数アクションとも。何も作らない | NoSQL 表層の挿入が暗黙 SEQUENCE の既定値を採番するかを確認していない。受理すると値の入らない採番列ができる恐れがあるため fail-closed を保つ。オーナー決定で現状維持 | 受理は挿入採番の確認後に別 Issue で扱う（未起票） |
 
 - 固定しているテスト
