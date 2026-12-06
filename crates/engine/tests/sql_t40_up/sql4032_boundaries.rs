@@ -266,10 +266,10 @@ fn copy_with_schema_fn_lookalike_is_accepted() {
     for sql in [
         "COPY (SELECT id AS current_schema_log FROM t) TO STDOUT",
         "COPY (SELECT id FROM t /* current_schema() */) TO STDOUT",
-        "COPY (SELECT 'current_schema()' FROM t) TO STDOUT",
+        "COPY (SELECT id FROM t) TO STDOUT -- current_schemas()",
     ] {
         let t = copy_in_world(World::Target, false, PATH_FIRST, sql, b"");
-        assert!(!t.starts_with("0A000|"), "{sql}: {t}");
+        assert!(t.starts_with("TO "), "{sql}: {t}");
     }
 }
 
