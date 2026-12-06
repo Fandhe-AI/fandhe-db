@@ -3734,7 +3734,7 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 | `ADD COLUMN`・`ALTER COLUMN TYPE` の目標型 | write txn | #3552・#3621（受理範囲は #3714） |
 | `search_path` の型名（`uses_writer_type_resolution` が真の文） | write txn | `CREATE TABLE`・`DROP TYPE`・`ADD COLUMN` |
 | 同（それ以外の文の型名の位置） | 確定済み | キャスト等は `42704` で比較対象の世界と一致。`search_path` の後順位の SCHEMA に同名の型がある形を含めてテストで固定 |
-| `EnumTypeSource::Committed`（CTAS・要素つき `CREATE SCHEMA`） | 確定済み | DDL 済みの Tx では到達しない（CTAS は `check_post_ddl_statement` の `_ => false`、要素つき `CREATE SCHEMA` は DDL を積む前に限る） |
+| `EnumTypeSource::Committed`（CTAS・DDL 前の Tx の要素つき `CREATE SCHEMA`） | 確定済み | DDL 済みの Tx では到達しない（CTAS は `check_post_ddl_statement` の `_ => false`。要素つき `CREATE SCHEMA` は DDL 後に `WriteTxn` を使う。#3825） |
 
 - **テナント**: `public` の型の名前空間はテナント間で共有される（他テナントが同名を作ると `42710`）。越境の軸は、bob・carol の行と、各テナントの SCHEMA 配下の同名の型。alice の応答は両者の有無で変わらない。
 - **残す拒否**（固定文言の `0A000`）: `RENAME TO`（#3782）。SCHEMA 配下の `DROP TYPE` は #4023 で受理、matview の CASCADE（#3786）、DDL の前に Parse・Bind した portal（#3697）。文言は対象の名前・存在を含まず、対象の有無で一致する。
@@ -4811,6 +4811,23 @@ DDL 済みの Tx での受理と、上の申し送りの修正は #3701 の子�
 - 印: 置換、または同じ Tx で消した名前の再作成は `removed` に倒す（`reuses_dropped_name`）。後続の読み取りの受理は #3693。
 - 残す拒否: 関数の DDL の後（#3713）、`removed` の後（#3693）、本文がビューを指す形（#3826）、SCHEMA 配下の名前（#3701）。
 - テスト: `sql_t40_up/sql3819_txn_replace_view_after_ddl.rs`（オラクル比較の表駆動・COMMIT 後・ROLLBACK・`ROLLBACK TO`・DROP 後の再作成・残る拒否・3 テナント）。`sql3554_txn_object_ddl_forms`・`sql80_txn_object_ddl`・`view_precheck_source_tests` の拒否固定を受理へ更新した。
+
+## #3825 の実装記録（DDL を積んだ Tx の要素つき CREATE SCHEMA。SQL-80・TABLE-27 のポインタ。親 #3701）
+
+- 目的: #3820 の統合入口（`prepare_create_schema_elements_src`）に `Some(w)` を渡し、DDL を積んだ Tx の要素つき `CREATE SCHEMA` を受理する。結果と SQLSTATE は DDL を積んでいない Tx と一致させる。
+- 門（writer を取る前）: `view_precheck_blocked` を共有する。関数の DDL・`guarded`・`removed`・SCHEMA の DDL の後は固定文言の `0A000`。受け皿は #3713（関数・guarded）、#3693（removed）、#3700（SCHEMA の DDL）。
+- 判定順: `42501` → 作成先の事前検査 → 門 → writer → `prepare_create_schema_elements_src(Some(w))`（権限ゲート・所有者・名前解決）→ `mark_ddl_started` → 作成。事前検査の失敗は印の前に返り、`ROLLBACK TO` で戻せる。
+- 作成本体の ENUM の解決元: DDL 後は `WriteTxn`（同じ Tx で作った・消した型を反映）。autocommit と DDL 前の Tx は `Committed` のまま。呼び出しごとに `TableExistenceCache` を新設し、要素間で共有しない。
+- 印: 従来どおり `schema_reshaped`。作成後の文は閉じたまま（受け皿 #3700。注記の整理は #4042）。
+- 既知の差:
+  - 同じ Tx の `CREATE ROLE` は `guarded` を立てるため、`AUTHORIZATION` に同じ Tx のロールを使う形は門で `0A000`（受け皿 #3713）。所有者解決が write txn を読むことは単体テストで固定済み。
+  - 拡張 Execute は `schema_relations_created` の後は既存の門で閉じる。
+  - 要素の列型は修飾名を受け付けないため、ENUM は `search_path` で解決する形で固定した。
+- 名前の再利用が起きない理由: 要素名は新しい SCHEMA の内部キー `#<新 id>.<名前>` になる。同じ Tx の SCHEMA の削除・作成は `schema_changed`、配下の DROP は `removed` で門が閉じるため、削除済み名の再利用の衝突は起きない。
+- #3820 の申し送りの消化: 関数は #3713、ENUM は本 Issue で修正、重ね見の経路は結合テストで固定。
+- テスト: `sql_t40_up/sql3825_txn_schema_elements_after_ddl.rs`（オラクル比較の表駆動・ENUM・`search_path` の fail-open 検出・COMMIT/ROLLBACK・`ROLLBACK TO`・作成後の閉鎖・残す拒否の固定文言・権限・3 テナント）。単体 `source_tests.rs` の拒否固定を受理へ更新した。
+- 注記の付け替え: `sql3554_txn_object_ddl_forms`・`sql80_txn_object_ddl` の SCHEMA の DDL の後の拒否は #3700、関数の DDL の後は #3713。
+- 対象外: 関数・guarded の後は #3713、removed の後は #3693、SCHEMA の DDL の後・作成後の文・拡張 Execute の門は #3700。
 
 ## #3821 の実装記録（DDL 済みの Tx の列別名つき・CHECK OPTION つき `CREATE VIEW` の入口別・主体別・SAVEPOINT・3 テナントの固定。テストのみ。SQL-80 のポインタ。親 #3701）
 

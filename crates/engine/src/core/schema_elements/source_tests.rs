@@ -172,7 +172,7 @@ fn unqualified_table_created_in_the_txn_is_seen_through_the_overlay_only() {
     }
 }
 
-// tracked: #3825
+// intentional: docs/design/schema-tenant-namespace.md
 /// 同じ Tx で作ったロールを `AUTHORIZATION` に指定できるのは write txn 側だけ。
 #[test]
 fn authorization_role_created_in_the_txn_is_seen_only_by_the_writer() {
@@ -324,10 +324,9 @@ fn schema_created_in_the_txn_is_invisible_to_other_tenants() {
     );
 }
 
-// tracked: #3825
-/// 本番の門は変わらない: DDL を積んだ Tx の要素つき `CREATE SCHEMA` は従来どおり固定文言の `0A000`。
+/// DDL を積んだ Tx（表の作成のみ）の要素つき `CREATE SCHEMA` は受理される。
 #[test]
-fn txn_after_ddl_still_rejects_schema_elements() {
+fn txn_after_ddl_accepts_schema_elements() {
     let (core, _g) = new_core("se-src-gate");
     let mut s = ddl_session();
     let mut txn = core.new_session_transaction();
@@ -339,16 +338,11 @@ fn txn_after_ddl_still_rejects_schema_elements() {
         &mut txn,
         "CREATE TABLE t (id BIGINT PRIMARY KEY)",
     );
-    let err = core
-        .execute_sql_in_txn(
-            &ctx("alice"),
-            &mut s,
-            &mut txn,
-            "CREATE SCHEMA x CREATE VIEW v AS SELECT * FROM t",
-        )
-        .expect_err("rejected");
-    assert_eq!(err.wire_code(), "0A000");
-    assert!(err
-        .to_string()
-        .contains("after DDL inside a transaction block"));
+    tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "CREATE SCHEMA x CREATE TABLE a (id BIGINT PRIMARY KEY)",
+    );
 }
