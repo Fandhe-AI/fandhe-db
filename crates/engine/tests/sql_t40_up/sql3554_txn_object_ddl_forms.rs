@@ -4,8 +4,8 @@
 //!
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、4 つの形が共有 write txn 上で autocommit と同じ
 //! 本体（`*_in_txn`）を通り、COMMIT で確定・ROLLBACK・`ROLLBACK TO` で痕跡なし（SEQUENCE は採番状態が非
-//! transactional）になることを固定する。DDL を積んだ後の `CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`、
-//! matview を含む SCHEMA の `CASCADE`、RESTART の後の採番は `0A000` の fail-closed のまま残す（受け皿は
+//! transactional）になることを固定する。SCHEMA・関数・guarded・removed の DDL の後の要素つき `CREATE SCHEMA`
+//! （受理は `sql3825_*`）、DDL を積んだ後の `CREATE OR REPLACE VIEW` の一部、matview を含む SCHEMA の `CASCADE`、RESTART の後の採番は `0A000` の fail-closed のまま残す（受け皿は
 //! #3533・#3555）。3 テナント（alice・bob・carol）で、他テナントのビュー・SEQUENCE・SCHEMA・行に影響せず、
 //! エラーにも現れないことも固定する。
 
@@ -277,9 +277,9 @@ fn replace_view_without_an_old_definition_creates_it() {
     auto_ok(&core, "alice", "SELECT id FROM w");
 }
 
-// tracked: #3533
+// DDL を積んだ後の OR REPLACE は write txn 上の事前検査で受理する（Issue #3819）。
 #[test]
-fn replace_view_after_ddl_is_rejected_fail_closed() {
+fn replace_view_after_ddl_is_accepted() {
     let (core, _g) = new_core("sql3554-view-after-ddl");
     let mut session = ddl_session();
     auto_ok(&core, "alice", CREATE_T);
@@ -287,18 +287,27 @@ fn replace_view_after_ddl_is_rejected_fail_closed() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t"
-        ),
-        "0A000"
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
     );
     rollback(&core, &mut session, &mut txn);
     assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE zz"), "42P01");
     assert!(auto(&core, "alice", "SELECT n FROM v").is_err());
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(&core, "alice", "SELECT n FROM v");
 }
 
 #[test]
@@ -539,7 +548,7 @@ fn schema_elements_with_another_owner_are_rejected_even_for_a_role_created_in_th
     rollback(&core, &mut session, &mut txn);
 }
 
-// tracked: #3533
+// tracked: #3700
 #[test]
 fn schema_elements_after_ddl_are_rejected_fail_closed() {
     let (core, _g) = new_core("sql3554-schema-elements-after-ddl");
@@ -876,7 +885,7 @@ fn set_default_nextval_after_restart_draws_from_the_restarted_position() {
     assert_eq!(column_n(&core), vec![1, 2, 1]);
 }
 
-// tracked: #3533
+// tracked: #3713
 #[test]
 fn view_replace_and_schema_with_elements_are_rejected_after_create_function_in_the_txn() {
     let (core, _g) = new_core("sql3554-after-function");

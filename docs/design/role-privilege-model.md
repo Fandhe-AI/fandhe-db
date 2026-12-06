@@ -848,7 +848,7 @@ SQL-40・RLS-12 ポインタ（SQL-40 (6)(a)）。`ALTER DEFAULT PRIVILEGES [FOR
 | P5 | `TYPES`・`LARGE OBJECTS`・`GRANTED BY` は `0A000`。`IN SCHEMA` と `ON SCHEMAS` の併用、対象の種別に許されない権限、PUBLIC への GRANT OPTION は `0LP01`。列リストは `42601` | 範囲外・状態に依存しない拒否 |
 | P6 | 初期 ACL ＝（全体エントリがあればそれ、無ければ組み込みの既定）∪（作成先 SCHEMA のスキーマ別エントリ）。合成結果が組み込みの既定と等しければ何も書かない | PostgreSQL の `get_user_default_acl` と同じ。スキーマ別のエントリは空から始める |
 | P7 | 対象ロールは作成時に記録される所有者（§14 の予約の `role`）。作成時の適用は所有者の予約と同じ write txn に相乗りし、予約の無い（未束縛の）作成には適用しない | 作成後の別 txn だと DROP・同名再作成と競合する（O6 と同じ）。改訂前オブジェクトの所有は #2238 |
-| P8 | 適用点: CREATE TABLE・CTAS・CREATE VIEW・CREATE MATERIALIZED VIEW（TABLES。PostgreSQL と同じくビューも含む）、CREATE FUNCTION（FUNCTIONS）、CREATE SCHEMA（SCHEMAS。全体エントリだけ。`AUTHORIZATION r` では r が対象）、SERIAL／IDENTITY の暗黙 SEQUENCE と CREATE SEQUENCE（SEQUENCES）。`OR REPLACE` の置換には適用しない（新規に作ったときだけ） | 受入基準「既存には影響しない」 |
+| P8 | 適用点: CREATE TABLE・CTAS・CREATE VIEW・CREATE MATERIALIZED VIEW（TABLES。PostgreSQL と同じくビューも含む）、CREATE FUNCTION（FUNCTIONS）、CREATE SCHEMA（SCHEMAS。全体エントリだけ。`AUTHORIZATION r` では r が対象）、SERIAL／IDENTITY の暗黙 SEQUENCE（`CREATE TABLE` の列だけ。`ADD COLUMN` は含めない意図的な差で、記録は `explicit-transaction.md` の「後続の記録（#3711）」）と CREATE SEQUENCE（SEQUENCES）。`OR REPLACE` の置換には適用しない（新規に作ったときだけ） | 受入基準「既存には影響しない」 |
 | P9 | 関数は合成結果が組み込みの既定と異なるとき、行と `acl_init` の印を同じ txn で書く | 印の無い関数に行だけを書くと `function_privileges_in_txn` が `CorruptSchema` になる（§16 S5） |
 | P10 | SEQUENCE は所有者の機構が無いため所有者行は書かず、付与者は作成ロールにする | `grantor_id` 0 は破損。運用者権限の無い作成ロールはこの行を REVOKE できない（既知の制約。#2236 の申し送り） |
 | P11 | 所有者自身（対象ロール）を付与先とする行は保存しない | 所有者は暗黙に全権限を持つ。所有者への GRANT は no-op、REVOKE は効かない（PostgreSQL との既知の差） |

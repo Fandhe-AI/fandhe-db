@@ -303,6 +303,9 @@ mod trigger_ledger_tests;
 // COPY FROM STDIN の確定処理でのトリガ発火の結合テスト（TABLE-45・Issue #3281）。
 #[cfg(test)]
 mod trigger_copy_tests;
+// 明示 Tx の guarded の印の種別の分類の単体テスト（SQL-80・Issue #3727）。
+#[cfg(test)]
+mod txn_security_ddl_tests;
 
 /// 検索 `k` の上限（直接 Rust API 用）。明示 `LIMIT` の既定値と同値だが、SQL／NoSQL の
 /// `LIMIT` 範囲は起動時設定（`result_limits::ResultLimits`。Issue #1555）が決め、本定数は
@@ -7834,6 +7837,19 @@ impl EngineCore {
                 ))
     }
 
+    /// 共有 write txn を未修飾名の SCHEMA 解決・USAGE の読み取り元にする権限・ポリシー・トリガの DDL か（Issue #4028。
+    /// `ALTER TABLE`〔行セキュリティを含む〕は [`Self::uses_writer_type_resolution`] が担う）。
+    fn uses_writer_security_resolution(tokens: &[crate::sql::lexer::Token]) -> bool {
+        use crate::sql::allowlist as a;
+        a::is_grant_statement(tokens)
+            || a::is_revoke_statement(tokens)
+            || a::is_create_policy_statement(tokens)
+            || a::is_alter_policy_statement(tokens)
+            || a::is_drop_policy_statement(tokens)
+            || a::is_create_trigger_statement(tokens)
+            || a::is_drop_trigger_statement(tokens)
+    }
+
     /// `schema_added` のみの Tx の `CREATE TABLE`（CTAS・一時表を除く）・`CREATE TYPE` か（Issue #3749。SQL-80・TABLE-27 の
     /// ポインタ）。同じ Tx で足した SCHEMA は確定済みカタログに無く、`search_path` の先頭にあっても飛ばされて次の要素
     /// （`public` や別の SCHEMA）へ作成先が書き換わる fail-open になる。これらの文だけ、未修飾名の作成先・型名・外部キーの
@@ -7893,7 +7909,8 @@ impl EngineCore {
         }
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
-            || !Self::uses_writer_type_resolution(&prepared.tokens)
+            || !(Self::uses_writer_type_resolution(&prepared.tokens)
+                || Self::uses_writer_security_resolution(&prepared.tokens))
             // SCHEMA DDL 後は確定済みカタログで解決し、既存の実行ゲート（`0A000`）に到達させる（Issue #3547）。
             || txn.ddl_schema_changed()
         {
@@ -12202,7 +12219,7 @@ impl EngineCore {
                             crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
                                 Some(PathSnap::Read(snap))
                             }
-                            // 影響範囲を `CREATE TABLE` に絞る（GRANT・ポリシー等の名前解決は従来どおり確定済みカタログ）。
+                            // 影響範囲を `CREATE TABLE` 等と権限・ポリシー・トリガの DDL に絞る（Issue #4028）。
                             // Issue #3749・#4032: `schema_added` のみの Tx は writer で解決する。
                             crate::sql::transaction::TxnReadSource::Writer(w)
                                 if Self::schema_added_path_src(txn, &tokens)?.is_some() =>
@@ -12210,7 +12227,8 @@ impl EngineCore {
                                 Some(PathSnap::Writer(w))
                             }
                             crate::sql::transaction::TxnReadSource::Writer(w)
-                                if Self::uses_writer_type_resolution(&tokens)
+                                if (Self::uses_writer_type_resolution(&tokens)
+                                    || Self::uses_writer_security_resolution(&tokens))
                                     // `CREATE TABLE AS` の内側 SELECT は確定済みカタログで解決する（`writer_path_src` と同条件）。
                                     // SCHEMA DDL 後は共有 write txn に旧名が無く解決が回帰するため、確定済みカタログで解決して
                                     // 既存の実行ゲート（`0A000`）に到達させる（`writer_path_src` と同条件）。
@@ -13842,7 +13860,7 @@ impl EngineCore {
     /// （`42P17`）→ 参照スキーマの指紋 → 旧・新の出力列の互換性（`42P16`）の順で、置換の compare-and-swap に
     /// 渡す材料（[`ReplaceViewPlan`]）を返す。autocommit の再試行ループ（[`Self::create_or_replace_view_in_session`]）
     /// と明示・暗黙 Tx の腕（`txn_ddl_objects.rs`。Issue #3554）が共有し、検査の第 2 実装を作らない。
-    /// Tx の腕は writer 取得後・DDL を積む前にだけ呼ぶ（確定済みカタログが write txn の起点と一致する）。
+    /// Tx の腕は writer 取得後に呼ぶ。DDL を積んだ後は `plan_replace_view_src` へ write txn を渡す。
     pub(super) fn plan_replace_view(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -13852,9 +13870,8 @@ impl EngineCore {
     }
 
     /// [`Self::plan_replace_view`] の読み取り元を選べる本体（Issue #3728・SQL-80）。`writer` が `None` なら
-    /// 確定済みカタログ（本番の呼び出し元はすべてこちら。#3750 後も `None` のみ）、`Some(w)` なら旧定義・循環・指紋・出力列の
-    /// 導出を共有 write txn から行う。Tx 内の受理（`CREATE OR REPLACE VIEW` を DDL の後に通す）は #3701 の
-    /// 子が `Some` を渡して行う。
+    /// 確定済みカタログ（autocommit と DDL を積む前の Tx）、`Some(w)` なら旧定義・循環・指紋・出力列の
+    /// 導出を共有 write txn から行う（DDL を積んだ後の Tx の `CREATE OR REPLACE VIEW`）。
     pub(super) fn plan_replace_view_src(
         &self,
         session: &crate::sql::mode::SessionState,

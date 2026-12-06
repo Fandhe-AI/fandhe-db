@@ -109,8 +109,8 @@ pub(crate) fn build_table_schema(
     build_table_schema_with(storage.map(EnumTypeSource::Committed), validated, limits)
 }
 
-/// ENUM 型の解決元（Issue #3547・SQL-80）。autocommit・CTAS・要素つき `CREATE SCHEMA` は
-/// 確定済みカタログ（`Committed`）、共有 write txn（明示・暗黙 Tx）の `CREATE TABLE` は同じ Tx で
+/// ENUM 型の解決元（Issue #3547・SQL-80）。autocommit・CTAS・DDL 前の Tx の要素つき `CREATE SCHEMA` は
+/// 確定済みカタログ（`Committed`）、共有 write txn（明示・暗黙 Tx）の `CREATE TABLE`・DDL 後の要素つき作成は同じ Tx で
 /// 作った型・`DROP` した型を見誤らないよう write txn（`WriteTxn`）から引く。
 #[derive(Clone, Copy)]
 pub(crate) enum EnumTypeSource<'a> {
@@ -4726,14 +4726,23 @@ pub(crate) fn execute_create_sequence(
 /// [`execute_create_table`] と同じ検査（SCHEMA 越境依存の拒否・定義の意味検証・暗黙 SEQUENCE の作成）と
 /// 同じ txn 内本体を通し、第 2 の作成経路を作らない。要素側の `IF NOT EXISTS` は構文段が拒否済みのため扱わない。
 /// `Err` の場合は呼び出し側が txn を破棄する（SCHEMA・作成済みの要素を含めて何も残らない）。
+/// `enum_from_writer` が真なら ENUM 型を write txn から引く（DDL 後の Tx。同じ Tx の型の作成・削除を反映）。
 pub(crate) fn create_table_element_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateTable,
     limits: &SchemaLimits,
+    enum_from_writer: bool,
 ) -> Result<(), SqlSurfaceError> {
     crate::sql::schema_dependency::check_create_table(validated)?;
-    let schema = build_table_schema(Some(storage), validated, limits)?;
+    // 要素の作成が write txn へ書くため、キャッシュは呼び出しごとの局所にする。
+    let enum_exists_cache = crate::storage::read_source::TableExistenceCache::default();
+    let enum_source = if enum_from_writer {
+        EnumTypeSource::WriteTxn(write_txn, &enum_exists_cache)
+    } else {
+        EnumTypeSource::Committed(storage)
+    };
+    let schema = build_table_schema_with(Some(enum_source), validated, limits)?;
     let serials = implicit_sequences_in_column_order(&schema, validated)?;
     let created = if serials.is_empty() {
         Storage::create_table_in_write_txn(write_txn, &schema)
@@ -5120,7 +5129,7 @@ pub(crate) fn execute_create_view_in_txn(
 /// 呼び出し側が `EngineCore::plan_replace_view` で済ませ、その結果を compare-and-swap の材料として渡す。
 /// 置換本体は autocommit と同じ `Storage::create_or_replace_view_in_txn`（旧定義の CAS・指紋・新本文の検証・
 /// 依存ビューの再検証）を通し、エラーの写像も [`map_replace_view_error`] を共有する。Tx 内で CAS が食い違う
-/// ことは writer の保持と「DDL を積む前」の条件で起こらないため、起きたら再試行せず `XX000`（fail-closed）。
+/// ことは、計画と置換が同じ write txn を読むため起こらない。起きたら再試行せず `XX000`（fail-closed）。
 /// 戻り値の真偽は「既存の定義を置換した」（偽は新規作成。所有者は同じ txn で予約済みの作成者になる）。
 pub(crate) fn execute_create_or_replace_view_in_txn(
     write_txn: &redb::WriteTransaction,

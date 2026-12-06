@@ -316,7 +316,7 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
         (
             "schema-changed",
             &[],
-            "CREATE SCHEMA s1",
+            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             "EXPLAIN DELETE FROM t USING u WHERE t.id = u.id",
         ),
         // tracked: #3713

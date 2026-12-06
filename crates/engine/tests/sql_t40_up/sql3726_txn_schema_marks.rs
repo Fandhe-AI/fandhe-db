@@ -166,6 +166,8 @@ fn added_only_mark_survives_rollback_to() {
 }
 
 // tracked: #3700
+// intentional: docs/design/explicit-transaction.md
+// 空の DROP が tracked、RENAME が intentional。
 #[test]
 fn reshaped_mark_survives_rollback_to() {
     for sql in RESHAPED_FORMS {

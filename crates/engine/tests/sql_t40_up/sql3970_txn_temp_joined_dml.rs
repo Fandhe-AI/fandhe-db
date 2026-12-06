@@ -362,7 +362,11 @@ fn mixed_and_operation_id_forms_stay_rejected_like_autocommit() {
 fn closed_transactions_keep_rejecting_temp_only_forms() {
     for (label, ddl, msg) in [
         ("removed", "ALTER SEQUENCE q RENAME TO q9", GENERIC),
-        ("schema", "CREATE SCHEMA s1", SCHEMA_MSG),
+        (
+            "schema",
+            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
+            SCHEMA_MSG,
+        ),
         ("guarded", "CREATE ROLE rx", GUARDED_MSG),
     ] {
         for stmt in [UPD, DEL] {
@@ -581,7 +585,13 @@ fn three_tenants_do_not_cross_through_temp_joined_dml() {
     // 閉じる Tx のエラー文言に他テナントの名前が出ない（拡張クエリも）。
     let mut txn = core.new_session_transaction();
     run_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
-    run_ok(&core, "alice", &mut a, &mut txn, "CREATE SCHEMA s1");
+    run_ok(
+        &core,
+        "alice",
+        &mut a,
+        &mut txn,
+        "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
+    );
     let e = run(&core, "alice", &mut a, &mut txn, UPD).expect_err("closed");
     for needle in ["bob", "carol"] {
         assert!(!e.to_string().contains(needle), "{e}");

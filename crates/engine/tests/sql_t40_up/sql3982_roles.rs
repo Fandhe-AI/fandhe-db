@@ -361,7 +361,7 @@ fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
                 );
                 let _ = run(&w.core, "alice", &mut owner, &mut t, "ROLLBACK");
 
-                // `s` の中の表への `REVOKE` は DDL の段で拒否され、Tx は `Failed` になる（主体の文へは届かない）。
+                // `s` の中の表への `REVOKE` は write txn の上で解決され、受理される（Issue #4028）。
                 let w = world_for("sql3982ro-rv-s", form, Who::Acl(Grant::Full), false, others);
                 let mut owner = principal(Who::RoleDdl);
                 let mut t = begin_with_drop(&w, &mut owner, true);
@@ -372,13 +372,8 @@ fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
                     &mut t,
                     "REVOKE INSERT ON s.t FROM rb",
                 );
-                assert_eq!(code(&r), "0A000", "{}", shown(&r));
-                assert!(
-                    shown(&r).contains("after table or function DDL inside a transaction block"),
-                    "{}",
-                    shown(&r)
-                );
-                assert_eq!(t.status(), TransactionStatus::Failed);
+                assert_eq!(code(&r), "OK", "{}", shown(&r));
+                assert_eq!(t.status(), TransactionStatus::InTransaction);
                 let _ = run(&w.core, "alice", &mut owner, &mut t, "ROLLBACK");
             }
         }

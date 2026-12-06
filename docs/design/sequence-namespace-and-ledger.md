@@ -503,16 +503,18 @@ Tx 内の設計と判定順は [explicit-transaction.md](explicit-transaction.md
 | 項目 | 決定 |
 | ---- | ---- |
 | 埋め戻しの採番 | 既存行はテナントごとに START から、行キー `(tenant, rowid)` の順に振る（PostgreSQL の物理順に相当する決定的な順）。状態行はテナントの区間ごとに 1 回書く。メモリ上のカーソルは作らない（後続の `nextval` は状態行から続く）。`CYCLE` 付きの IDENTITY は折り返す |
-| 暗黙 SEQUENCE の定義 | SERIAL は INCREMENT 1・MINVALUE 1・START 1・NO CYCLE・MAXVALUE は列型の上限（`CREATE TABLE` と同じ値を共有）。IDENTITY は列型の境界つきの意味検証（`22023`）。所有者は（表, 列）で、既定 ACL は適用しない |
+| 暗黙 SEQUENCE の定義 | SERIAL は INCREMENT 1・MINVALUE 1・START 1・NO CYCLE・MAXVALUE は列型の上限（`CREATE TABLE` と同じ値を共有）。IDENTITY は列型の境界つきの意味検証（`22023`）。所有者は（表, 列）で、既定 ACL は適用しない（`ADD COLUMN` の暗黙 SEQUENCE の意図的な差。記録は `explicit-transaction.md` の「後続の記録（#3711）」） |
 | 失敗 | 上限到達は `2200H`、行サイズ超過は `54000`、列名の重複は `42701`。いずれも commit せず txn を破棄する（列・SEQUENCE・状態行・世代のいずれも残らない） |
 
 ### 拒否を残す形（fail-closed。`intentional:` 注記の根拠）
 
 - **採番方式以外の行識別方式の表**（NoSQL 表層が作る従来方式・移行済みの従来方式）への `ADD COLUMN ... SERIAL|IDENTITY` は、固定文言の `0A000`。
-  NoSQL 表層の挿入が暗黙 SEQUENCE の既定値を採番するかを確認できていないため、安全側に倒す。確認できた時点で受理に変えてよい。
+  NoSQL 表層の挿入が暗黙 SEQUENCE の既定値を採番するかを確認できていないため、安全側に倒す。オーナー決定（Issue #3712）で現状維持とし、
+  受理は挿入採番の確認後に別 Issue で扱う（未起票）。記録は `explicit-transaction.md` の「#3712 の決定記録」。
 - **`SERIAL[]`**（`ADD COLUMN` を含む）は `0A000`。PostgreSQL にも配列の SERIAL 型は無い。
 - **既存列の IDENTITY の追加・変更・削除**（`ALTER COLUMN ... ADD／SET GENERATED`・`DROP IDENTITY`・`RESTART`・`SET <SEQUENCE オプション>`・
-  型変更）は `0A000`。設計上の対象外とし、受け皿の Issue は置かない（要否はオーナー判断）。`ADD COLUMN ... IDENTITY` は #3605 で受理した。
+  型変更）は `0A000`。オーナー決定（Issue #3712）による意図的な拒否で、需要が出たら再起票する。受け皿の Issue は置かない
+  （Tx 内の記録は `explicit-transaction.md` の「#3712 の決定記録」）。`ADD COLUMN ... IDENTITY` は #3605 で受理した。
 - **既知の差**: `DROP COLUMN m, ADD COLUMN m SERIAL` の新しい暗黙 SEQUENCE の名前は `t_m_seq1`（PostgreSQL は `t_m_seq`）。
 
 ## Issue #3647 実装記録（DROP SEQUENCE の中断確認）

@@ -538,8 +538,8 @@ fn schema_authorization_sees_a_role_created_in_the_same_txn() {
 }
 
 // 要素つき CREATE SCHEMA・DROP SCHEMA ... CASCADE の Tx 内対応（Issue #3554。詳細は sql3554_txn_object_ddl_forms.rs）。
-// DDL を積んだ後の要素つき作成は確定済みカタログの名前解決が食い違いうるため拒否する。
-// tracked: #3533
+// SCHEMA の DDL の後の要素つき作成は拒否する（受け皿 #3700）。表の DDL の後は受理する（`sql3825_*` も参照）。
+// tracked: #3700
 #[test]
 fn schema_with_elements_and_cascade_commit_and_roll_back() {
     let (core, _g) = new_core("sql3315-schema-forms");
@@ -570,6 +570,25 @@ fn schema_with_elements_and_cascade_commit_and_roll_back() {
         "0A000"
     );
     rollback(&core, &mut session, &mut txn);
+
+    // 表の DDL の後は受理され、COMMIT で SCHEMA と配下の表が見える。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE pre (id BIGINT PRIMARY KEY)",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE SCHEMA s7 CREATE TABLE t (id BIGINT PRIMARY KEY)",
+    );
+    commit(&core, &mut session, &mut txn);
+    assert_eq!(auto_code(&core, "alice", "CREATE SCHEMA s7"), "42P06");
+    auto_ok(&core, "alice", "SELECT id FROM s7.t");
 
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
@@ -662,11 +681,10 @@ fn view_over_a_table_created_in_the_same_txn_commits_atomically() {
     assert_eq!(auto_code(&core, "alice", "SELECT id FROM u"), "42P01");
 }
 
-// CREATE OR REPLACE VIEW は DDL を積む前なら受理する（Issue #3554）。DDL 後の OR REPLACE は拒否のまま。
-// tracked: #3701
+// CREATE OR REPLACE VIEW は DDL を積む前（Issue #3554）も積んだ後（Issue #3819）も受理する。
 #[test]
-fn view_forms_after_ddl_are_rejected_fail_closed() {
-    let (core, _g) = new_core("sql3315-view-unsupported");
+fn view_forms_after_ddl_are_accepted() {
+    let (core, _g) = new_core("sql3315-view-replace-after-ddl");
     let mut session = ddl_session();
     auto_ok(&core, "alice", CREATE_T);
     auto_ok(&core, "alice", "CREATE VIEW v AS SELECT id, n FROM t");
@@ -684,11 +702,7 @@ fn view_forms_after_ddl_are_rejected_fail_closed() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, sql),
-        "0A000",
-        "{sql}"
-    );
+    tx_ok(&core, &mut session, &mut txn, sql);
     rollback(&core, &mut session, &mut txn);
     assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE zz"), "42P01");
 }

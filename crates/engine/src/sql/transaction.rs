@@ -580,7 +580,8 @@ struct TxnDdlState {
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
     /// この間の後続の読み書き・`SET ROLE`・ルーチン呼び出しは古い判定で通さず `0A000` にする（fail-closed。
     /// 結線までの暫定の規則。受け皿は #3311）。`started` も同時に立てる。
-    guarded: bool,
+    /// 種別ごとの集合で持つ（[`GuardedMarks`]）。読み手は和（[`SessionTransaction::has_guarded_ddl`]）を見る。
+    guarded: GuardedMarks,
     /// 表・索引の DDL を積んだか（SQL-80・Issue #3316）。同じ Tx で作った public 表が、確定済みカタログで
     /// `search_path` により SCHEMA 配下の同名の表へ解決された名前を隠す。そのため、この間は SCHEMA 配下の内部キーへ
     /// 解決された対象を持つ本種別の DDL を `0A000` にする（別の表の権限・ポリシーを変える fail-open を防ぐ。受け皿は #3315）。
@@ -779,12 +780,55 @@ impl TempTxn {
     }
 }
 
+/// guarded な DDL の種別（どの判定のカタログを書き換えたか）。後続文を種別ごとに受理するための区分で、
+/// 受理・拒否は現状すべて和で決まる（SQL-80）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardedKind {
+    /// オブジェクトの権限（`GRANT`／`REVOKE` の対象オブジェクト、`ALTER DEFAULT PRIVILEGES`）。
+    Privilege,
+    /// ロール（作成・変更・削除、ロールのメンバーシップの `GRANT`／`REVOKE`）。
+    Role,
+    /// 所有者の変更（`ALTER ... OWNER TO`）。
+    Owner,
+    /// ポリシーと行セキュリティの設定。
+    Policy,
+    /// トリガの作成・削除。
+    Trigger,
+    /// 関数の削除。
+    Function,
+}
+
+impl GuardedKind {
+    const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+/// [`GuardedKind`] の集合。巻き戻しは集合ごと写すので、種別を足しても写し漏れで印が消えない。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GuardedMarks(u8);
+
+impl GuardedMarks {
+    pub(crate) fn insert(&mut self, kind: GuardedKind) {
+        self.0 |= kind.bit();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(self, kind: GuardedKind) -> bool {
+        self.0 & kind.bit() != 0
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// [`SessionTransaction::mark_ddl_started`] 直前の状態（no-op の DDL で巻き戻す用）。
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DdlMarkSnapshot {
     has_writes: bool,
     started: bool,
-    guarded: bool,
+    guarded: GuardedMarks,
     relations_changed: bool,
 }
 
@@ -2191,19 +2235,27 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// 権限・ポリシー・ロール・トリガ等の DDL を積み始めることを記録する（SQL-80・Issue #3316）。
-    /// `started` に加えて `guarded` を立てる（`relations_changed` は立てない）。戻り値の扱いは
+    /// `started` に加えて `kind` の `guarded` を立てる（`relations_changed` は立てない）。戻り値の扱いは
     /// `mark_ddl_started` と同じ（no-op の成功は [`Self::restore_ddl_started`] で `guarded` ごと巻き戻る）。
-    pub(crate) fn mark_ddl_guarded(&mut self) -> DdlMarkSnapshot {
+    pub(crate) fn mark_ddl_guarded(&mut self, kind: GuardedKind) -> DdlMarkSnapshot {
         let snap = self.mark_ddl_started_inner(false);
         if let TxnState::Active(active) = &mut self.state {
-            active.ddl.guarded = true;
+            active.ddl.guarded.insert(kind);
         }
         snap
     }
 
-    /// この Tx が権限・ポリシー等の DDL を積み済みか（[`TxnDdlState::guarded`]）。`Active` 以外では `false`。
+    /// 立っている guarded の印の集合（[`TxnDdlState::guarded`]）。`Active` 以外では空。
+    pub(crate) fn guarded_marks(&self) -> GuardedMarks {
+        match &self.state {
+            TxnState::Active(a) => a.ddl.guarded,
+            _ => GuardedMarks::default(),
+        }
+    }
+
+    /// この Tx が権限・ポリシー等の DDL を積み済みか（印が 1 種別でも立っているか）。`Active` 以外では `false`。
     pub(crate) fn has_guarded_ddl(&self) -> bool {
-        matches!(&self.state, TxnState::Active(a) if a.ddl.guarded)
+        !self.guarded_marks().is_empty()
     }
 
     /// DDL 本体の成功を記録する（[`Self::mark_ddl_started`] の後に呼ぶ）。`removed` は表・索引を DROP した
@@ -4487,5 +4539,83 @@ mod tests {
             txn.commit(&mut session).unwrap();
             assert!(!txn.ddl_schema_changed(), "{name} after commit");
         }
+    }
+
+    const ALL_KINDS: [GuardedKind; 6] = [
+        GuardedKind::Privilege,
+        GuardedKind::Role,
+        GuardedKind::Owner,
+        GuardedKind::Policy,
+        GuardedKind::Trigger,
+        GuardedKind::Function,
+    ];
+
+    fn marks_of(txn: &SessionTransaction<'_>) -> Vec<GuardedKind> {
+        let marks = txn.guarded_marks();
+        ALL_KINDS
+            .into_iter()
+            .filter(|k| marks.contains(*k))
+            .collect()
+    }
+
+    /// 種別ごとに、その種別だけが立ち、和（`has_guarded_ddl`）が真になる。
+    #[test]
+    fn guarded_kinds_are_marked_independently() {
+        for kind in ALL_KINDS {
+            let (storage, _guard) = open_test_storage("guarded-kind-single");
+            let (mut txn, _s) = explicit_txn(&storage);
+            assert!(!txn.has_guarded_ddl());
+            txn.mark_ddl_guarded(kind);
+            assert_eq!(marks_of(&txn), vec![kind]);
+            assert!(txn.has_guarded_ddl());
+        }
+    }
+
+    /// `ROLLBACK TO` は savepoint の時点の集合へ戻す（前に立てた種別は残り、後に立てた種別は消える）。
+    #[test]
+    fn guarded_marks_return_to_the_savepoint_set() {
+        let cases: [(&[GuardedKind], &[GuardedKind]); 3] = [
+            (&[GuardedKind::Role], &[]),
+            (&[], &[GuardedKind::Role]),
+            (&[GuardedKind::Role], &[GuardedKind::Policy]),
+        ];
+        for (before, after) in cases {
+            let (storage, _guard) = open_test_storage("guarded-rollback-to");
+            let (mut txn, _s) = explicit_txn(&storage);
+            let mut ss = SessionState::default();
+            for k in before {
+                txn.mark_ddl_guarded(*k);
+            }
+            txn.savepoint("a", &ss).unwrap();
+            for k in after {
+                txn.mark_ddl_guarded(*k);
+            }
+            txn.rollback_to_savepoint("a", &mut ss).unwrap();
+            assert_eq!(marks_of(&txn), before.to_vec(), "{before:?} {after:?}");
+        }
+    }
+
+    /// no-op の巻き戻しは集合ごと戻る（先に立てた種別は消えず、no-op の種別は残らない）。
+    #[test]
+    fn guarded_noop_restore_returns_the_whole_set() {
+        let (storage, _guard) = open_test_storage("guarded-noop-restore");
+        let (mut txn, _s) = explicit_txn(&storage);
+        txn.mark_ddl_guarded(GuardedKind::Policy);
+        let snap = txn.mark_ddl_guarded(GuardedKind::Role);
+        assert_eq!(marks_of(&txn).len(), 2);
+        txn.restore_ddl_started(snap);
+        assert_eq!(marks_of(&txn), vec![GuardedKind::Policy]);
+    }
+
+    /// 印は `ActiveTxn` と寿命を共にし、ROLLBACK の後の次の Tx には持ち越されない（COMMIT は writer が要るため結合側）。
+    #[test]
+    fn guarded_marks_clear_with_the_transaction() {
+        let (storage, _guard) = open_test_storage("guarded-lifetime");
+        let (mut txn, mut session) = explicit_txn(&storage);
+        txn.mark_ddl_guarded(GuardedKind::Trigger);
+        txn.rollback(&mut session).unwrap();
+        assert!(!txn.has_guarded_ddl());
+        txn.begin(&storage, &session).unwrap();
+        assert!(!txn.has_guarded_ddl());
     }
 }

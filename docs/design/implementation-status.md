@@ -3148,4 +3148,69 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。本番コードは `core.rs`（解決の読み取り源と COPY の解決）・`core/txn_ddl.rs`（許可ゲートと拡張の閉鎖）。
 - 追加したテスト: engine の `sql4032_matrix`・`sql4032_rewind`・`sql4032_boundaries`、wire の `sql4032_txn_schema_populated`。`sql3749_*` の pin は受理へ更新。
 - 結果と決定は `docs/design/explicit-transaction.md`「#4032 の実装記録」。
-- 対象外: 拡張クエリの Execute・Describe は #4033、拡張 COPY は #4034、結合 DML は #4035、データ変更 CTE・CTAS は #4036、`current_schema()` と表示名は #4037。
+- 対象外: 拡張クエリの Execute・Describe は #4033、拡張 COPY は #4034、表・型を作った後の結合 DML は閉じたまま（#3700。空の SCHEMA だけの Tx の結合 DML は #4035 で受理済み）、データ変更 CTE・CTAS は #4036、`current_schema()` と表示名は #4037。
+
+## Issue #4038: Tx 内の DROP SCHEMA・ALTER SCHEMA の後の SELECT・DML・EXPLAIN・COPY の扱いを決めて記録する（SQL-80・TABLE-27。親 #3700）
+
+- 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。テストと設計記録のみ。
+- 追加したテスト: engine の結合テスト `sql4038_reshaped`（形 × 文 × 入口の実測の固定）・`sql4038_tenants`（3 テナント）。`CASCADE`・`RENAME` の拒否の注記を `intentional:` に付け替えた。
+- 結果と判断は `docs/design/explicit-transaction.md`「#4038 の実装記録」。空の `DROP SCHEMA` の後は受理候補でオーナー確認待ち（`tracked: #3700`）。PostgreSQL 17 との照合は未実施。
+- 対象外: 受理の実装は #3700、matview を含む CASCADE は #3703、要素つき作成は #3701・#3825、`DROP TABLE` の後は #3693、`current_schema` 系は #4037、注記の全体解消は #4042。
+
+## Issue #4035: CREATE SCHEMA だけを積んだ Tx で UPDATE ... FROM・DELETE ... USING・MERGE とその EXPLAIN を受理する（SQL-80。親 #3700）
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。`core/txn_ddl.rs` の許可ゲートと本体の腕を、DDL 済みの Tx と同じ形の述語で開いた。
+- 追加したテスト: engine の結合テスト `sql4035_joined`、wire の `sql4035_txn_schema_added_joined`。反転した既存の拒否固定（`sql3718`・`sql3735`・`sql3736`・`sql3777`・`sql3778`・`sql3970`・`sql4043`・`sql4049`・`sql3748_rejections`・`sql3717`）は `schema_reshaped` の形へ移した。
+- 結果と構成は `docs/design/explicit-transaction.md`「#4035 の実装記録」。
+- 対象外: データ変更 CTE・`setval`/`lastval`・CTAS は #4036、ビュー元・ビュー対象は #3691 系、populated の結合 DML は #3700。
+
+## Issue #3820: 要素つき CREATE SCHEMA の名前解決の準備を write txn の読み取り元でも行えるようにする（SQL-80。親 #3701）
+
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。本番の挙動は不変（autocommit は `None`、Tx の腕は従来どおり）。準備の入口に `Option<&redb::WriteTransaction>` を足した土台のみ。
+- 追加したテスト: engine の単体テスト `core/schema_elements/source_tests.rs`。
+- 結果と申し送りは `docs/design/explicit-transaction.md`「#3820 の実装記録」。
+- 対象外: DDL 済みの Tx での受理と、関数・ENUM の作成本体の読みの修正は #3701 の子。
+
+## Issue #3819 DDL を積んだ Tx の CREATE OR REPLACE VIEW
+
+SQL-80・TABLE-41 のポインタ。`core/txn_ddl_objects.rs` の `CreateView` の OR REPLACE の腕が、DDL を積んだ Tx（関数・権限等・`removed`・SCHEMA の DDL を除く）で write txn の上の事前検査・計画を行って受理する。本文（新旧）がビューを指す形は固定文言の `0A000`（#3826）。設計記録は `explicit-transaction.md`「#3819 の実装記録」。テスト: `sql_t40_up/sql3819_txn_replace_view_after_ddl.rs`、既存の拒否固定の更新。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 関数の DDL の後は #3713、`removed` の後は #3693、SCHEMA 配下の OR REPLACE は #3701。
+
+## Issue #3825 DDL を積んだ Tx の要素つき CREATE SCHEMA
+
+SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が、DDL を積んだ Tx（関数・権限等・`removed`・SCHEMA の DDL を除く）で write txn を読む準備（#3820 の統合入口）と ENUM の解決元の切り替えを行って受理する。設計記録は `explicit-transaction.md`「#3825 の実装記録」。テスト: `sql_t40_up/sql3825_txn_schema_elements_after_ddl.rs`、既存の拒否固定の注記の付け替え。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 関数・guarded の後は #3713、`removed` の後は #3693、SCHEMA の DDL の後・作成後の文は #3700。
+
+## Issue #3821: DDL 済みの Tx の列別名つき・CHECK OPTION つき CREATE VIEW の入口別・主体別・SAVEPOINT・3 テナントの固定（SQL-80。親 #3701）
+
+- テストのみ。production コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 追加したテスト: engine の結合テスト `sql3821_{common,entries,rewind,roles,tenants}`、wire の `sql3750_txn_create_view_precheck`。拒否固定の注記: `tracked: #3713, #3693`（入口別の残る拒否）・`tracked: #3713, #3700` と `intentional`（ACL の対象の到達性）。
+- 結果と構成は `docs/design/explicit-transaction.md`「#3821 の実装記録」。
+- 対象外: `CREATE OR REPLACE VIEW` は #3701、関数・guarded・`removed`・SCHEMA の DDL の後の受理は #3713・#3693・#3700、本文がビューを指す形は #3693。
+
+**Issue #3711（test(engine): 既定 ACL の暗黙 SEQUENCE への効きを autocommit と Tx で比較して固定する。SQL-80・SQL-40・TABLE-24 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「後続の記録（#3711）」）**:
+
+- テストと照合シナリオのみ。production コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 追加: engine の結合テスト `sql40_default_privileges_txn_sequence`、PG17 照合シナリオ `default_acl_implicit_sequence.scn`。`ADD COLUMN` の不適用の固定に `intentional` の注記。
+- 結論: `CREATE TABLE` の形は PG17 と一致、`ADD COLUMN` は既定 ACL を適用しない意図的な差（fail-closed）。
+- 対象外: `ADD COLUMN` へ既定 ACL を適用して PG17 へ揃える実装は対応しない（別 Issue の候補・未起票）。既存行の差は #3800、IDENTITY の変更は意図的な拒否（「#3712 の決定記録」）。
+
+**Issue #3712（docs(design): Tx 内の既存列の IDENTITY 変更と NoSQL 表の ADD COLUMN SERIAL・IDENTITY の扱いを決める。親 #3533。SQL-80・TABLE-24 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3712 の決定記録」）**: 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。
+
+- オーナー決定（Issue #3712 に記録）の反映: (a) 既存列の IDENTITY 変更は意図的な拒否（需要が出たら再起票）、(b) 採番方式以外の表への `ADD COLUMN SERIAL|IDENTITY` は `0A000` を維持（受理は NoSQL 挿入採番の確認後に別 Issue。未起票）。
+- 注記: 拒否固定テスト 2 件の `intentional:` に `docs/design/explicit-transaction.md` を加えた。`tracked: #3712` の注記はリポ内に無く、付け替えは無い。
+- 追加: Tx 内の (a) の拒否固定テスト 3 件（`sql80_txn_add_column_serial.rs`）。`is_alter_column_identity_action` を常に偽にすると 3 件とも失敗することを確かめた（変更は戻した）。
+- 照合表の埋め戻しの行: PG17 は流さず、受け皿を #3533 へ付け替えた。
+- 対象外: (b) の受理は対応しない（意図的な拒否として維持）。(a) も対応しない。
+
+### #3727 Tx の guarded の印を DDL の種別ごとに分ける（SQL-80 のポインタ。親 #3713）
+
+- `TxnDdlState::guarded`・`DdlMarkSnapshot`・`WriteMarks::ddl_guarded` を種別の集合（`GuardedMarks`）にした。受理・拒否の範囲は不変（読み手はすべて和）。
+- テスト: `sql::transaction::tests`・`core::txn_security_ddl_tests`・`sql_t40_up` の `sql3727_txn_guarded_kinds`。既存の拒否固定テストは無変更で通る。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3727 の実装記録」。
+- 対象外: 後続文の受理は #3713 の後続の子、拡張クエリの受理は #3696。
+
+### #4028 SCHEMA 配下の関係を対象にするトリガ・権限・ポリシーの DDL を write txn で解決する（SQL-80・SQL-40 のポインタ。親 #3699）
+
+- 変更: 表・関数の DDL を積んだ Tx で、トリガ・`GRANT`／`REVOKE`・ポリシー・行セキュリティの DDL の対象（SCHEMA 配下の関係）を write txn で解決して受理する。SCHEMA の生存・USAGE は write txn 上で判定し直す。Bind が DDL より前の portal は固定文言の `0A000` を維持。`OWNER TO` と関数のキーは拒否のまま。
+- テスト: `sql_t40_up/sql4028_security_ddl.rs`（オラクル一致）と既存の固定 3 件の更新。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4028 の実装記録」。
+- 対象外: `OWNER TO`・関数のキーは #3699、後続文の受理は #3713、同じ Tx の `GRANT USAGE` 直後の修飾名は #3700。
