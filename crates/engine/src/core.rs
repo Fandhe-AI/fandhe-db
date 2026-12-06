@@ -20647,11 +20647,11 @@ impl EngineCore {
                     }
                 };
                 // Issue #4032: SCHEMA 配下へ表・型を作った Tx の `COPY (SELECT ...)` は、`current_schema()`・
-                // `current_schemas()` が確定済みカタログの古い答えを返しうるため、字句に現れる文を拒否する（fail-closed。
-                // 他の入口の `schema_added_allows` と同じ範囲。大文字小文字は区別しない）。
+                // `current_schemas()` が確定済みカタログの古い答えを返しうるため、関数呼び出しの字句を含む文を拒否する（fail-closed。
+                // 他の入口の `schema_added_allows` と同じ範囲。識別子・コメント・文字列リテラルの一部には一致させない）。
                 if txn.has_ddl()
                     && txn.ddl_schema_added_then_populated()
-                    && sql.to_ascii_lowercase().contains("current_schema")
+                    && copy_sql_calls_schema_fn(sql)
                 {
                     let e = crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
                         "this statement is not supported after DDL inside a transaction block yet",
@@ -27455,4 +27455,21 @@ pub(super) struct ReplaceViewPlan {
     pub(super) old: Option<crate::catalog::ViewDef>,
     pub(super) fingerprint: Option<Vec<u8>>,
     pub(super) appends_columns: bool,
+}
+
+/// `COPY` の SQL が `current_schema(`・`current_schemas(` の呼び出し形（識別子トークン＋直後の `(`）を含むか
+/// （Issue #4032）。コメント・文字列リテラル・長い識別子の一部には一致しない。字句解析に失敗した文は
+/// fail-closed で「含む」とみなす。
+fn copy_sql_calls_schema_fn(sql: &str) -> bool {
+    use crate::sql::lexer::Token;
+    let Ok(tokens) = crate::sql::lexer::tokenize(sql) else {
+        return true;
+    };
+    tokens.windows(2).any(|w| match w {
+        [Token::Ident(name), Token::Punct('(')] => {
+            name.eq_ignore_ascii_case("current_schema")
+                || name.eq_ignore_ascii_case("current_schemas")
+        }
+        _ => false,
+    })
 }

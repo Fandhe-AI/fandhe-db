@@ -260,12 +260,27 @@ fn extended_copy_stays_closed() {
     }
 }
 
+/// 識別子・コメントに `current_schema` を含むだけの `COPY` は関数呼び出しではないので受理する。
+#[test]
+fn copy_with_schema_fn_lookalike_is_accepted() {
+    for sql in [
+        "COPY (SELECT id AS current_schema_log FROM t) TO STDOUT",
+        "COPY (SELECT id FROM t /* current_schema() */) TO STDOUT",
+        "COPY (SELECT 'current_schema()' FROM t) TO STDOUT",
+    ] {
+        let t = copy_in_world(World::Target, false, PATH_FIRST, sql, b"");
+        assert!(!t.starts_with("0A000|"), "{sql}: {t}");
+    }
+}
+
 /// 表を作った後の `COPY (SELECT current_schema()) TO STDOUT` は、確定済みカタログの古い答えを返さないよう拒否する。
+// tracked: #3700
 #[test]
 fn copy_select_with_schema_fn_is_rejected() {
     for sql in [
         "COPY (SELECT current_schema()) TO STDOUT",
         "COPY (SELECT CURRENT_SCHEMAS(true)) TO STDOUT",
+        "COPY (SELECT current_schema ( ) FROM t) TO STDOUT",
     ] {
         let t = copy_in_world(World::Target, false, PATH_FIRST, sql, b"");
         assert!(t.starts_with("0A000|"), "{sql}: {t}");
