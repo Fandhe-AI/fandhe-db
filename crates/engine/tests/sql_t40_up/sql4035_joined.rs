@@ -349,6 +349,23 @@ fn populated_stays_closed_for_joined_dml() {
     }
 }
 
+/// `MERGE` の部分クエリの元が `current_schema()`・`current_schemas()` を含むときは、確定済みカタログの古い答えを
+/// 返さないよう固定文言の `0A000` で拒否する（簡易・拡張とも）。
+// tracked: #3700
+#[test]
+fn schema_functions_inside_merge_source_are_closed() {
+    for extended in [false, true] {
+        for stmt in [
+            "MERGE INTO t USING (SELECT 1 AS id, current_schema() AS body) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET body = x.body",
+            "MERGE INTO t USING (SELECT 1 AS id, current_schemas(false)::text AS body) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET body = x.body",
+        ] {
+            let got = run_closed("sql4035-mergefn", &["CREATE SCHEMA s"], stmt, extended);
+            assert!(got.starts_with("0A000|"), "{extended} {stmt}: {got}");
+            assert!(!got.contains("alice") && !got.contains("bob"), "{got}");
+        }
+    }
+}
+
 /// データ変更 CTE は閉じたまま（受け皿は #4036）。
 // tracked: #4036
 #[test]

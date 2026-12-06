@@ -683,6 +683,16 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         ParsedSql::InsertSelect(v) => !stmt_uses_schema_fn(&v.query),
         ParsedSql::ExplainInsert(t) => !explain_insert_uses_schema_fn(t),
         // Issue #4035: 結合 DML とその EXPLAIN は、DDL 済みの Tx と同じ述語（形が実表・許可された元）を共有する。
+        // `MERGE` の部分クエリの元が `current_schema()`・`current_schemas()` を含む定数 SELECT のときは、
+        // 確定済みカタログの古い答えを返さないよう拒否する（fail-closed。`INSERT ... SELECT` と同じ扱い）。
+        ParsedSql::Merge(v)
+            if matches!(
+                &v.source,
+                crate::sql::allowlist::MergeSource::Subquery { query, .. } if stmt_uses_schema_fn(query)
+            ) =>
+        {
+            false
+        }
         ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_) => {
             joined_dml_shape_allowed(session, parsed)
         }
