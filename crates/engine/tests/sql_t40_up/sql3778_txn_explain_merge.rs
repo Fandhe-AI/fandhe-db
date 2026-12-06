@@ -330,7 +330,7 @@ fn savepoint_rollback_and_restack() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3782, #3700, #3713
+// tracked: #3691, #3783, #3700, #3713
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
@@ -357,11 +357,11 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             "EXPLAIN MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"
                 .to_string(),
         ),
-        // tracked: #3782
+        // tracked: #3783
         (
             "removed",
             &["CREATE SEQUENCE q"],
-            "ALTER SEQUENCE q RENAME TO q2",
+            "ALTER TABLE t RENAME COLUMN n TO n2",
             format!("EXPLAIN {M_DEL}"),
         ),
         // tracked: #3700

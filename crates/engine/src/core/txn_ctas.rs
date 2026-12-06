@@ -77,6 +77,7 @@ impl EngineCore {
         if after_ddl
             && (txn.has_guarded_ddl()
                 || txn.ddl_removed()
+                || txn.ddl_renamed()
                 || txn.ddl_schema_changed()
                 || txn.ddl_schema_relations_dropped()
                 // V2: DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。引く主体がここへ届いたら閉じる。

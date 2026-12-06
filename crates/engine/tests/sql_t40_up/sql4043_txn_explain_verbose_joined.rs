@@ -346,7 +346,7 @@ fn verbose_writes_nothing_and_leaves_the_ledger_unused() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3769, #3782, #3700, #3713
+// tracked: #3691, #3769, #3783, #3700, #3713
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
@@ -373,18 +373,18 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             ADD_EXTRA,
             format!("{V}UPDATE t SET body = vw.body FROM vw WHERE t.id = vw.id"),
         ),
-        // tracked: #3782
+        // tracked: #3783
         (
             "removed-join",
             &["CREATE SEQUENCE q"],
-            "ALTER SEQUENCE q RENAME TO q2",
+            "ALTER TABLE t RENAME COLUMN n TO n2",
             format!("{V}{jd}"),
         ),
-        // tracked: #3782
+        // tracked: #3783
         (
             "removed-merge",
             &["CREATE SEQUENCE q"],
-            "ALTER SEQUENCE q RENAME TO q2",
+            "ALTER TABLE t RENAME COLUMN n TO n2",
             format!("{V}{M_DEL}"),
         ),
         // tracked: #3700

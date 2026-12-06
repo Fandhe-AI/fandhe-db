@@ -644,7 +644,7 @@ fn portal_direct_execute_after_ddl() {
 }
 
 // 拡張クエリでも残る拒否の形は固定文言の `0A000` で、列を公告せず、書き込みも起きない（Parse が先に拒否してもよい）。
-// tracked: #3533, #3713, #3769, #3782
+// tracked: #3533, #3713, #3769, #3783
 #[test]
 fn extended_forms_that_stay_rejected_after_ddl() {
     let dm = "WITH d AS (DELETE FROM t WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d LIMIT 10";
@@ -660,7 +660,7 @@ fn extended_forms_that_stay_rejected_after_ddl() {
         (
             "removed",
             &["CREATE SEQUENCE q"],
-            "ALTER SEQUENCE q RENAME TO q2",
+            "ALTER TABLE t RENAME COLUMN body TO body2",
             dm,
             Some(GENERIC),
         ),

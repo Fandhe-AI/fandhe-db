@@ -774,7 +774,7 @@ fn triggers_for_events_in_when_clauses_match_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3691, #3533, #3700, #3713, #3769, #3782
+// tracked: #3691, #3533, #3700, #3713, #3769, #3783
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -826,7 +826,7 @@ fn forms_that_stay_rejected_after_ddl() {
         (
             "removed",
             &["CREATE SEQUENCE q"],
-            "ALTER SEQUENCE q RENAME TO q2",
+            "ALTER TABLE t RENAME COLUMN body TO body2",
             mg,
             Some(GENERIC),
         ),
@@ -1031,7 +1031,7 @@ fn extended_merge_binds_parameters_for_added_columns() {
 }
 
 // Issue #3829: 拡張クエリでも残る拒否の形は固定文言の `0A000` で、書き込みは起きない（Parse が先に拒否してもよい）。
-// tracked: #3691, #3533, #3700, #3713, #3782
+// tracked: #3691, #3533, #3700, #3713, #3783
 #[test]
 fn extended_forms_that_stay_rejected_after_ddl() {
     let mg = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE";
@@ -1070,7 +1070,7 @@ fn extended_forms_that_stay_rejected_after_ddl() {
         (
             "removed",
             &["CREATE SEQUENCE q"],
-            "ALTER SEQUENCE q RENAME TO q2",
+            "ALTER TABLE t RENAME COLUMN body TO body2",
             mg,
         ),
         ("schema-changed", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", mg),

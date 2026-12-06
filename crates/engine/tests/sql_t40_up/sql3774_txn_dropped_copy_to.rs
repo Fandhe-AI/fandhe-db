@@ -596,11 +596,11 @@ const REJECT: &str =
 
 /// `removed`（`ALTER TABLE ... RENAME TO`）・SCHEMA 配下の DROP・SCHEMA の DDL の後の `COPY TO` は固定文言の `0A000` で
 /// `Failed`。文言は対象の表が有る場合と無い場合で一致する（名前・存在を含めない）。
-// tracked: #3782, #3700
+// tracked: #3693, #3700
 #[test]
 fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
     let scenarios: [&[&str]; 3] = [
-        &["ALTER TABLE sq RENAME TO sq2"],
+        &["ALTER TABLE sq RENAME COLUMN w TO w2"],
         &["CREATE TABLE s.z (a INTEGER)", "DROP TABLE s.z"],
         // 要素つき作成は `schema_reshaped`（空の SCHEMA を足しただけの形は Issue #3748 で受理に変わった）。
         &["CREATE SCHEMA s2 CREATE TABLE s2z (a INTEGER)"],
@@ -618,7 +618,7 @@ fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
                     &core,
                     "alice",
                     &mut s,
-                    "CREATE TABLE sq (id SERIAL PRIMARY KEY)",
+                    "CREATE TABLE sq (id SERIAL PRIMARY KEY, w INTEGER)",
                 );
                 let mut txn = core.new_session_transaction();
                 tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");

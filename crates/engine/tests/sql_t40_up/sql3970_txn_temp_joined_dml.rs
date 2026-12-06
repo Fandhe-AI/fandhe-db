@@ -357,11 +357,15 @@ fn mixed_and_operation_id_forms_stay_rejected_like_autocommit() {
 }
 
 // 閉じたままの Tx: removed・schema_changed・guarded の後は、一時表だけの形も固定文言の `0A000`。
-// tracked: #3782, #3700, #3713
+// tracked: #3783, #3700, #3713
 #[test]
 fn closed_transactions_keep_rejecting_temp_only_forms() {
     for (label, ddl, msg) in [
-        ("removed", "ALTER SEQUENCE q RENAME TO q9", GENERIC),
+        (
+            "removed",
+            "ALTER TABLE t RENAME COLUMN body TO body2",
+            GENERIC,
+        ),
         (
             "schema",
             "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",

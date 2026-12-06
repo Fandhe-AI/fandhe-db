@@ -4,7 +4,7 @@
 //!
 //! 比較対象の世界は、同じ DDL を autocommit で先に確定させ、DDL を積まない Tx で同じ文を流す世界。
 //! Tx 内の世界は、結果・タグ・SQLSTATE・文言が比較対象の世界と一致し、巻き戻しと COMMIT の後の状態も揃う。
-//! 残す拒否（同名の再作成〔#3784〕・`RENAME TO`〔#3782〕）は固定文言の `0A000` である。
+//! 残す拒否（同名の再作成〔#3784〕）は固定文言の `0A000` である。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -269,7 +269,7 @@ fn lastval_history_survives_a_rolled_back_drop() {
 }
 
 /// 同名の再作成・`RENAME TO` は固定文言の `0A000`（Tx は `Failed` または後続文が閉じる）のまま。
-// tracked: #3784, #3782
+// tracked: #3784
 #[test]
 fn name_reuse_and_rename_stay_rejected() {
     for follow in [
@@ -297,7 +297,19 @@ fn name_reuse_and_rename_stay_rejected() {
     let mut txn = core.new_session_transaction();
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     tx_ok(&core, &mut s, &mut txn, "ALTER SEQUENCE s RENAME TO s2");
-    assert_eq!(tx_code(&core, &mut s, &mut txn, &probe(1, "s2")), "0A000");
+    // Issue #3782: 結線済みの改名は受理し、旧名は無く、新名は採番できる。
+    assert_eq!(tx_code(&core, &mut s, &mut txn, &probe(1, "s")), "42P01");
+}
+
+/// 結線済みの `RENAME TO` の後は、新名の採番が通る。
+#[test]
+fn rename_is_accepted_for_the_new_name() {
+    let (core, _g) = world("sql3779-rename-ok");
+    let mut s = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "ALTER SEQUENCE s RENAME TO s2");
+    assert!(tx(&core, &mut s, &mut txn, &probe(1, "s2")).is_ok());
 }
 
 /// 3 テナント: alice の Tx 内の DROP は bob・carol と別セッションの応答を変えない（未コミットは見えない）。

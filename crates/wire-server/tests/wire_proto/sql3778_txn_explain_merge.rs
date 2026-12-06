@@ -228,7 +228,7 @@ fn three_tenants_do_not_leak_into_explain_merge() {
 const SUBQUERY_SOURCE: &str =
     "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE";
 
-// tracked: #3691, #3782
+// tracked: #3691, #3783
 #[test]
 fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
     for form in ["subquery-source", "removed"] {
@@ -246,8 +246,10 @@ fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
                 );
             }
             let (ddl, sql) = if form == "removed" {
-                expect_tag(&mut alice, "CREATE SEQUENCE q;", "CREATE SEQUENCE", b'I');
-                ("ALTER SEQUENCE q RENAME TO q2;", format!("EXPLAIN {M_DEL}"))
+                (
+                    "ALTER TABLE t RENAME COLUMN n TO n2;",
+                    format!("EXPLAIN {M_DEL}"),
+                )
             } else {
                 (ADD_EXTRA, format!("EXPLAIN {SUBQUERY_SOURCE}"))
             };
@@ -255,12 +257,7 @@ fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
             let mut seen = Vec::new();
             for extended_form in [false, true] {
                 expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
-                let ddl_tag = if form == "removed" {
-                    "ALTER SEQUENCE"
-                } else {
-                    "ALTER TABLE"
-                };
-                expect_tag(&mut alice, ddl, ddl_tag, b'T');
+                expect_tag(&mut alice, ddl, "ALTER TABLE", b'T');
                 if extended_form {
                     let (stage, code, msg, status) = extended_error(&mut alice, &sql);
                     assert_eq!((code.as_str(), status), ("0A000", b'E'), "{form}: {msg}");

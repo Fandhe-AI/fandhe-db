@@ -456,30 +456,19 @@ fn missing_constraint_failure_leaves_no_ddl_mark_after_rollback_to() {
     tx_ok(&core, &mut s, &mut t, "ROLLBACK");
 }
 
-/// DROP CONSTRAINT 単独は Tx を閉じず（後続の文を受理する）、RENAME は閉じる（`0A000`）。併用した Tx の拒否文言は
-/// RENAME 単独と同じで、DROP の寄与はない。RENAME だけを `ROLLBACK TO` で戻せば、残る DROP は閉じない。
-// tracked: #3693
+/// DROP CONSTRAINT 単独も `RENAME TO`（Issue #3782 で受理）も Tx を閉じない。併用した Tx は新名の表を読め、
+/// 旧名は `42P01`。`RENAME TO` の後の受理は `tests/sql_t40_up/sql3782_*.rs` が固定する。
 #[test]
-fn drop_constraint_combined_with_rename_stays_rejected() {
+fn drop_constraint_combined_with_rename_is_accepted() {
     let (core, _g) = setup("sql3740-rename");
-    // 基準: RENAME 単独の拒否文言。
     let (mut s, mut t) = begin(&core);
     tx_ok(&core, &mut s, &mut t, "ALTER TABLE t RENAME TO t2");
-    let alone_err = tx(&core, &mut s, &mut t, "SELECT id FROM t2").expect_err("rename alone");
-    assert_eq!(alone_err.wire_code(), "0A000");
-    let alone = alone_err.to_string();
     assert_eq!(
-        alone,
-        "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
-    );
-    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
-    // 基準: DROP CONSTRAINT 単独は閉じない。
-    let (mut s, mut t) = begin(&core);
-    tx_ok(&core, &mut s, &mut t, "ALTER TABLE t DROP CONSTRAINT t_ck");
-    assert_eq!(
-        query_len(tx_ok(&core, &mut s, &mut t, "SELECT id FROM t")),
+        query_len(tx_ok(&core, &mut s, &mut t, "SELECT id FROM t2")),
         2
     );
+    let old = tx(&core, &mut s, &mut t, "SELECT id FROM t").expect_err("old name");
+    assert_eq!(old.wire_code(), "42P01");
     tx_ok(&core, &mut s, &mut t, "ROLLBACK");
     for ddls in [
         [
@@ -495,12 +484,10 @@ fn drop_constraint_combined_with_rename_stays_rejected() {
         for d in ddls {
             tx_ok(&core, &mut s, &mut t, d);
         }
-        let err = tx(&core, &mut s, &mut t, "SELECT id FROM t2").expect_err("combined");
-        assert_eq!(err.wire_code(), "0A000", "{ddls:?}");
         assert_eq!(
-            err.to_string(),
-            alone,
-            "{ddls:?}: the wording is the RENAME's alone"
+            query_len(tx_ok(&core, &mut s, &mut t, "SELECT id FROM t2")),
+            2,
+            "{ddls:?}"
         );
         tx_ok(&core, &mut s, &mut t, "ROLLBACK");
     }

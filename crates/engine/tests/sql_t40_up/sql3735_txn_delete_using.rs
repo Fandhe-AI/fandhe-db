@@ -592,7 +592,7 @@ fn delete_triggers_fire_like_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3691, #3533, #3700, #3782
+// tracked: #3691, #3533, #3700, #3783
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -616,7 +616,7 @@ fn forms_that_stay_rejected_after_ddl() {
         (
             "removed",
             &["CREATE SEQUENCE q"],
-            "ALTER SEQUENCE q RENAME TO q2",
+            "ALTER TABLE t RENAME COLUMN body TO body2",
             del,
             Some(GENERIC),
         ),

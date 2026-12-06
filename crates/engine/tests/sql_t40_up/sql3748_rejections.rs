@@ -149,8 +149,8 @@ fn guarded_and_removed_combinations_stay_closed() {
         (
             "removed-before",
             &[
-                "CREATE TABLE u (id BIGINT PRIMARY KEY)",
-                "ALTER TABLE u RENAME TO u2",
+                "CREATE TABLE u (id BIGINT PRIMARY KEY, w INTEGER)",
+                "ALTER TABLE u RENAME COLUMN w TO w2",
                 "CREATE SCHEMA s",
             ],
         ),
@@ -195,8 +195,8 @@ fn guarded_and_removed_do_not_expose_the_writer_to_qualified_names() {
         (
             "removed",
             &[
-                "CREATE TABLE u (id BIGINT PRIMARY KEY)",
-                "ALTER TABLE u RENAME TO u2",
+                "CREATE TABLE u (id BIGINT PRIMARY KEY, w INTEGER)",
+                "ALTER TABLE u RENAME COLUMN w TO w2",
                 "CREATE SCHEMA s",
             ],
         ),
