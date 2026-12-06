@@ -303,6 +303,9 @@ mod trigger_ledger_tests;
 // COPY FROM STDIN の確定処理でのトリガ発火の結合テスト（TABLE-45・Issue #3281）。
 #[cfg(test)]
 mod trigger_copy_tests;
+// 明示 Tx の guarded の印の種別の分類の単体テスト（SQL-80・Issue #3727）。
+#[cfg(test)]
+mod txn_security_ddl_tests;
 
 /// 検索 `k` の上限（直接 Rust API 用）。明示 `LIMIT` の既定値と同値だが、SQL／NoSQL の
 /// `LIMIT` 範囲は起動時設定（`result_limits::ResultLimits`。Issue #1555）が決め、本定数は

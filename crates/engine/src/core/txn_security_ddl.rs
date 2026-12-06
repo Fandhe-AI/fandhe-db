@@ -11,7 +11,7 @@
 //! 本体が write txn の上で行うため、writer 取得後の再判定は構造的に満たされる。
 //!
 //! 後続文の扱い（P0）: 権限・ポリシー・ロール・トリガ・関数削除の DDL を積んだ Tx は `SessionTransaction::mark_ddl_guarded`
-//! の印を持ち、`core/txn_ddl.rs::check_post_ddl_statement` が DDL・Tx 制御・セッション変数以外の文を `0A000` にする。
+//! の種別つきの印（`GuardedKind`。権限・ロール・所有者・ポリシー・トリガ・関数削除。ロールのメンバーシップはロール）を持ち、`core/txn_ddl.rs::check_post_ddl_statement` が DDL・Tx 制御・セッション変数以外の文を `0A000` にする。
 //! 権限判定・ポリシー適用・トリガの発火・関数の解決は確定済みのカタログを読むため、同じ Tx の変更を見ずに古い判定で
 //! 通す fail-open を作らない。`CREATE [OR REPLACE] FUNCTION` だけは印を立てず、レジストリ経由で後続の呼び出しが新定義を見る。
 //!
@@ -21,10 +21,10 @@
 
 use super::{EngineCore, ParsedSql};
 use crate::policy::PolicyContext;
-use crate::sql::allowlist::{SqlSurfaceError, Statement};
+use crate::sql::allowlist::{GrantTarget, SqlSurfaceError, Statement};
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::{require_ddl, DdlStatementKind};
-use crate::sql::transaction::SessionTransaction;
+use crate::sql::transaction::{GuardedKind, SessionTransaction};
 use crate::sql::SqlOutcome;
 
 fn internal() -> SqlSurfaceError {
@@ -122,7 +122,7 @@ impl EngineCore {
                     [stmt.name.as_str()],
                 )?;
                 txn.ensure_writer(ctx)?;
-                let snap = txn.mark_ddl_guarded();
+                let snap = txn.mark_ddl_guarded(GuardedKind::Function);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::udf_ddl::execute_drop_function_in(
                     &self.storage,
@@ -145,7 +145,7 @@ impl EngineCore {
                     [stmt.table.as_str()],
                 )?;
                 txn.ensure_writer(ctx)?;
-                txn.mark_ddl_guarded();
+                txn.mark_ddl_guarded(GuardedKind::Policy);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::policy_ddl::execute_create_policy_in(
                     &self.storage,
@@ -162,7 +162,7 @@ impl EngineCore {
                     [stmt.table.as_str()],
                 )?;
                 txn.ensure_writer(ctx)?;
-                txn.mark_ddl_guarded();
+                txn.mark_ddl_guarded(GuardedKind::Policy);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::policy_ddl::execute_alter_policy_in(
                     &self.storage,
@@ -179,7 +179,7 @@ impl EngineCore {
                     [stmt.table.as_str()],
                 )?;
                 txn.ensure_writer(ctx)?;
-                let snap = txn.mark_ddl_guarded();
+                let snap = txn.mark_ddl_guarded(GuardedKind::Policy);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::policy_ddl::execute_drop_policy_in(
                     &self.storage,
@@ -209,7 +209,10 @@ impl EngineCore {
                     )?;
                 }
                 txn.ensure_writer(ctx)?;
-                let snap = txn.mark_ddl_guarded();
+                let snap = txn.mark_ddl_guarded(match &stmt.target {
+                    GrantTarget::Objects(_) => GuardedKind::Privilege,
+                    GrantTarget::Roles(_) => GuardedKind::Role,
+                });
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, changed) = crate::sql::grant_ddl::execute_grant_revoke_in(
                     &self.storage,
@@ -227,7 +230,7 @@ impl EngineCore {
             ParsedSql::AlterDefaultPrivileges(stmt) => {
                 crate::sql::grant_ddl::require_grant_principal(session)?;
                 txn.ensure_writer(ctx)?;
-                let snap = txn.mark_ddl_guarded();
+                let snap = txn.mark_ddl_guarded(GuardedKind::Privilege);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, changed) =
                     crate::sql::default_privileges_ddl::execute_alter_default_privileges_in(
@@ -259,7 +262,7 @@ impl EngineCore {
                     stmt.relation_name(),
                 )?;
                 txn.ensure_writer(ctx)?;
-                let snap = txn.mark_ddl_guarded();
+                let snap = txn.mark_ddl_guarded(GuardedKind::Owner);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, changed) = crate::sql::owner_ddl::execute_alter_owner_in(
                     &self.storage,
@@ -276,7 +279,7 @@ impl EngineCore {
             ParsedSql::CreateRole(stmt) => {
                 require_ddl(session, DdlStatementKind::CreateRole)?;
                 txn.ensure_writer(ctx)?;
-                txn.mark_ddl_guarded();
+                txn.mark_ddl_guarded(GuardedKind::Role);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::role_ddl::execute_create_role_in(
                     &self.storage,
@@ -290,7 +293,7 @@ impl EngineCore {
             ParsedSql::DropRole(stmt) => {
                 require_ddl(session, DdlStatementKind::DropRole)?;
                 txn.ensure_writer(ctx)?;
-                let snap = txn.mark_ddl_guarded();
+                let snap = txn.mark_ddl_guarded(GuardedKind::Role);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, removed) = crate::sql::role_ddl::execute_drop_role_in(
                     &self.storage,
@@ -307,7 +310,7 @@ impl EngineCore {
             ParsedSql::AlterRole(stmt) => {
                 crate::sql::ddl::require_ddl_permission(session)?;
                 txn.ensure_writer(ctx)?;
-                let snap = txn.mark_ddl_guarded();
+                let snap = txn.mark_ddl_guarded(GuardedKind::Role);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, wrote) = crate::sql::role_ddl::execute_alter_role_in(
                     &self.storage,
@@ -335,7 +338,7 @@ impl EngineCore {
                     [stmt.function.as_str()],
                 )?;
                 txn.ensure_writer(ctx)?;
-                txn.mark_ddl_guarded();
+                txn.mark_ddl_guarded(GuardedKind::Trigger);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::trigger_ddl::execute_create_trigger_in(
                     &self.storage,
@@ -352,7 +355,7 @@ impl EngineCore {
                     [stmt.table.as_str()],
                 )?;
                 txn.ensure_writer(ctx)?;
-                let snap = txn.mark_ddl_guarded();
+                let snap = txn.mark_ddl_guarded(GuardedKind::Trigger);
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::trigger_ddl::execute_drop_trigger_in(
                     &self.storage,
@@ -381,7 +384,7 @@ impl EngineCore {
     ) -> Result<SqlOutcome, SqlSurfaceError> {
         reject_schema_keys_after_shape_change(txn.has_relation_ddl(), [stmt.table_name.as_str()])?;
         txn.ensure_writer(ctx)?;
-        let snap = txn.mark_ddl_guarded();
+        let snap = txn.mark_ddl_guarded(GuardedKind::Policy);
         let write_txn = txn.write_txn().ok_or_else(internal)?;
         let (outcome, changed) = crate::sql::ddl::execute_alter_table_row_security_in(
             &self.storage,
