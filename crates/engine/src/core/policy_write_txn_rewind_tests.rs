@@ -177,13 +177,21 @@ fn rolled_back_definition_never_reaches_generation_caches() {
         let _ = bypass(&core, &mut operator(), &mut txn, q);
     }
     tx_ok(&core, &mut a, &mut txn, "ROLLBACK");
+    // ROLLBACK 直後（世代が進む前）の同一世代キャッシュにも、積んだ定義が混ざらない。
+    let (oracle_core, _og) = fixture(true);
+    for (shape, q) in READS {
+        assert_eq!(
+            auto(&core, &mut operator(), q),
+            auto(&oracle_core, &mut operator(), q),
+            "{shape} right after ROLLBACK"
+        );
+    }
     exec_ok(
         &core,
         &mut a,
         "INSERT INTO docs (id, lang, embedding) VALUES (5, 'en', '[0.8,0.2]')",
     );
 
-    let (oracle_core, _og) = fixture(true);
     let mut oa = alice();
     exec_ok(
         &oracle_core,
@@ -238,7 +246,6 @@ fn other_tenants_do_not_influence_or_observe_the_txn() {
                 let mut o = operator();
                 for sql in [
                     "CREATE SCHEMA zz",
-                    "CREATE TABLE zz.docs (id BIGINT PRIMARY KEY, lang TEXT, embedding VECTOR(2) NOT NULL)",
                     "INSERT INTO docs (id, lang, embedding) VALUES (1, 'ja', '[1,0]'), (2, 'ja', '[0,1]'), (9, 'en', '[1,1]')",
                     "CREATE POLICY pa ON docs FOR ALL USING (lang = 'ja')",
                     "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
