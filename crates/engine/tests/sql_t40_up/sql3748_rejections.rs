@@ -2,7 +2,7 @@
 //!
 //! 開く形は `sql3748_matrix.rs` が固定する。ここでは「立っている印がすべて結線済みの文だけ通す」範囲を超えて開いて
 //! いないことを、固定文言の `0A000`（名前・存在・件数を含まない）で確かめる。受け皿は、表・型以外の DDL（#3749 で `CREATE TABLE`・`CREATE TYPE` は受理）が #3700、
-//! データ変更 CTE・CTAS が #4036、権限系 DDL が #3713。結合 DML は #4035 で受理した（閉じたままの形は `sql4035_rejections.rs`）。
+//! 権限系 DDL が #3713。データ変更 CTE・CTAS は #4036 で受理した（`sql4036_*.rs`）。結合 DML は #4035 で受理した（閉じたままの形は `sql4035_rejections.rs`）。
 
 use crate::sql3748_common::{base_world, session_for, tx_as, tx_ok, verdict, wire_ext};
 
@@ -29,8 +29,8 @@ fn closed(text: &str) -> String {
     format!("{text} [Failed]")
 }
 
-/// `CREATE SCHEMA s` の後に閉じたままの形（SCHEMA 以外の DDL・権限系 DDL・データ変更 CTE・CTAS）。
-// tracked: #3700, #3713, #4036
+/// `CREATE SCHEMA s` の後に閉じたままの形（SCHEMA 以外の DDL・権限系 DDL）。
+// tracked: #3700, #3713
 #[test]
 fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
     for stmt in [
@@ -42,9 +42,6 @@ fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
         "DROP TABLE t",
         // 権限系 DDL（受け皿は #3713）
         "CREATE ROLE rx",
-        // データ変更 CTE・CTAS（受け皿は #4036）
-        "CREATE TABLE q2 AS SELECT id FROM t",
-        "WITH x AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT id FROM x",
     ] {
         let got = run("sql3748-rej", &["CREATE SCHEMA s"], stmt, false);
         assert_eq!(got, closed(SCHEMA_TEXT), "{stmt}");

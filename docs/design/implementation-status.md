@@ -3148,7 +3148,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。本番コードは `core.rs`（解決の読み取り源と COPY の解決）・`core/txn_ddl.rs`（許可ゲートと拡張の閉鎖）。
 - 追加したテスト: engine の `sql4032_matrix`・`sql4032_rewind`・`sql4032_boundaries`、wire の `sql4032_txn_schema_populated`。`sql3749_*` の pin は受理へ更新。
 - 結果と決定は `docs/design/explicit-transaction.md`「#4032 の実装記録」。
-- 対象外: 拡張クエリの Execute・Describe は #4033、拡張 COPY は #4034、表・型を作った後の結合 DML は閉じたまま（#3700。空の SCHEMA だけの Tx の結合 DML は #4035 で受理済み）、データ変更 CTE・CTAS は #4036、`current_schema()` と表示名は #4037。
+- 対象外: 拡張クエリの Execute・Describe は #4033、拡張 COPY は #4034、表・型を作った後の結合 DML は閉じたまま（#3700。空の SCHEMA だけの Tx の結合 DML は #4035 で受理済み）、`current_schema()` と表示名は #4037（データ変更 CTE・CTAS は #4036 で受理済み）。
 
 ## Issue #4038: Tx 内の DROP SCHEMA・ALTER SCHEMA の後の SELECT・DML・EXPLAIN・COPY の扱いを決めて記録する（SQL-80・TABLE-27。親 #3700）
 
@@ -3162,7 +3162,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。`core/txn_ddl.rs` の許可ゲートと本体の腕を、DDL 済みの Tx と同じ形の述語で開いた。
 - 追加したテスト: engine の結合テスト `sql4035_joined`、wire の `sql4035_txn_schema_added_joined`。反転した既存の拒否固定（`sql3718`・`sql3735`・`sql3736`・`sql3777`・`sql3778`・`sql3970`・`sql4043`・`sql4049`・`sql3748_rejections`・`sql3717`）は `schema_reshaped` の形へ移した。
 - 結果と構成は `docs/design/explicit-transaction.md`「#4035 の実装記録」。
-- 対象外: データ変更 CTE・`setval`/`lastval`・CTAS は #4036、ビュー元・ビュー対象は #3691 系、populated の結合 DML は #3700。
+- 対象外: ビュー元・ビュー対象は #3691 系、populated の結合 DML は #3700。
 
 ## Issue #3820: 要素つき CREATE SCHEMA の名前解決の準備を write txn の読み取り元でも行えるようにする（SQL-80。親 #3701）
 
@@ -3319,3 +3319,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 追加テスト: engine の `sql4033_matrix`・`sql4033_confirmed`・`sql4033_rewind`。wire の `sql4032_txn_schema_populated` を受理へ更新。
 - 記録: `docs/design/explicit-transaction.md`「#4033 の実装記録」。
 - 対象外: 拡張 `COPY` は #4034、CTAS・データ変更 CTE は #4036、`current_schema()`・表示名は #4037、SEQUENCE の関数の解決は #3700。
+
+## Issue #4036（空の SCHEMA だけを積んだ Tx のデータ変更 CTE・`setval`/`lastval`・CTAS の受理。SQL-63・SQL-52・SQL-80・TABLE-27 のポインタ）
+
+- 変更: `core/txn_ddl.rs`（共有述語 `schema_added_write_form_allowed`・CTAS の内側の `current_schema()` 系の拒否）・`core/txn_ctas.rs`（writer での作成先判定・populated の印）・`core.rs`（`schema_added_path_src` が CTAS も writer で解決）。
+- テスト: `sql_t40_up/sql4036_*.rs`。受理へ変えた既存の固定（`sql3748_rejections`・`sql3860`・`sql3861`・`sql4032_matrix`・`sql4035_joined`）を更新し、`tracked: #3700`・`#4036` を外した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4036 の実装記録」。
+- 対象外: 結合 DML は #4035、CTAS の拡張クエリ・ACL 主体の行列は #3934、`current_schema()` と表示名は #4037、表・型を作った後の拡張クエリは #4033。

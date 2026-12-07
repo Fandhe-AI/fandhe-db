@@ -463,11 +463,9 @@ fn extended_execute_after_creating_in_a_schema_is_rejected() {
     );
 }
 
-/// 同じ Tx の `CREATE SCHEMA` の直後は、`CREATE TABLE` は受理し（Issue #3749）、CTAS は固定文言の `0A000` で拒否する
-/// （受け皿は #3700）。
+/// 同じ Tx の `CREATE SCHEMA` の直後は、`CREATE TABLE`（Issue #3749）も CTAS（Issue #4036）も受理する。
 #[test]
-// tracked: #3700
-fn right_after_create_schema_ctas_is_rejected_and_create_table_is_accepted() {
+fn right_after_create_schema_ctas_and_create_table_are_accepted() {
     let (core, _g) = world("sql3861-after-schema", None);
     let mut out = Vec::new();
     for sql in [
@@ -483,9 +481,5 @@ fn right_after_create_schema_ctas_is_rejected_and_create_table_is_accepted() {
         let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
     }
     assert_eq!(out[0], (None, TransactionStatus::InTransaction), "{out:?}");
-    assert_eq!(
-        out[1],
-        (Some("0A000"), TransactionStatus::Failed),
-        "{out:?}"
-    );
+    assert_eq!(out[1], (None, TransactionStatus::InTransaction), "{out:?}");
 }

@@ -298,15 +298,29 @@ fn ctas_after_removed_ddl_is_rejected_with_the_fixed_message() {
     assert_eq!(count(&core, "alice", "dst"), Err("42P01".to_string()));
 }
 
-/// SCHEMA の DDL の後は従来どおり固定文言の `0A000`。
+/// 空の SCHEMA を足しただけの Tx（`schema_added` のみ）の CTAS は受理し、SCHEMA を改名した後は固定文言の `0A000`（受け皿は #3700）。
 #[test]
 // tracked: #3700
-fn ctas_after_schema_ddl_is_rejected_with_the_fixed_message() {
+fn ctas_after_create_schema_is_accepted_and_after_rename_is_rejected() {
     let (core, _g) = world("sql3860-schema");
     let mut s = ddl_session();
     let mut t = core.new_session_transaction();
     tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
     tx_ok(&core, "alice", &mut s, &mut t, "CREATE SCHEMA s");
+    tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "CREATE TABLE dst0 AS SELECT id FROM src",
+    );
+    tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "ALTER SCHEMA s RENAME TO s2",
+    );
     let err = tx(
         &core,
         "alice",

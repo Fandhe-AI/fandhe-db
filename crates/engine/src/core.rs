@@ -8028,14 +8028,9 @@ impl EngineCore {
             || a::is_drop_trigger_statement(tokens)
     }
 
-    /// `CREATE TABLE AS`・一時表の作成か（共有 write txn で未修飾名を解決しない文）。
-    pub(crate) fn is_ctas_or_temp_create(tokens: &[crate::sql::lexer::Token]) -> bool {
-        crate::sql::allowlist::is_create_table_as_statement(tokens)
-            || crate::sql::allowlist::is_create_temp_table_statement(tokens)
-    }
-
     /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。
-    /// 作成文を含め、CTAS・一時表の作成を除く全文を共有 write txn から引く（簡易クエリ・拡張クエリの Parse・Bind・Describe が共有）。
+    /// 作成文を含め、一時表の作成を除く全文を共有 write txn から引く（簡易クエリ・拡張クエリの Parse・Bind・Describe が共有）。
+    /// CTAS は `schema_added` のみの Tx に限って引く。
     /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
     /// 鍵は印ではなく `schema_added_only` にし、作成の経路が印を立て忘れても fail-open にならない。
     /// SCHEMA の USAGE の DDL だけの Tx（`ddl_schema_usage_only`。Issue #4039）も同じ writer で引く。
@@ -8043,7 +8038,11 @@ impl EngineCore {
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         tokens: &[crate::sql::lexer::Token],
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
-        if Self::is_ctas_or_temp_create(tokens)
+        // 一時表の作成は常に除く。CTAS は `schema_added` のみの Tx では writer で解く（Issue #4036）が、USAGE の DDL
+        // だけの Tx では内側の SELECT の解決を確定済みカタログに保つため除く（Issue #4146）。
+        if crate::sql::allowlist::is_create_temp_table_statement(tokens)
+            || (crate::sql::allowlist::is_create_table_as_statement(tokens)
+                && !txn.ddl_schema_added_only())
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             || !(txn.ddl_schema_added_only() || txn.ddl_schema_usage_only())
         {

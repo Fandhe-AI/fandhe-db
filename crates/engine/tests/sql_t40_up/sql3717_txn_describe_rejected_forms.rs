@@ -142,8 +142,8 @@ fn is_data_modifying_cte(sql: &str) -> bool {
 /// （`SCHEMA_MSG`）と名前が戻る DDL（`RENAME TO` の往復。`removed`）を除き受理する。
 fn simple_accepts(ddl: &str, sql: &str) -> bool {
     if ddl == "CREATE SCHEMA s1" {
-        // Issue #4035: 空の SCHEMA だけを足した Tx は結合 DML を受理する（データ変更 CTE は閉じたまま）。
-        return is_update_from(sql);
+        // Issue #4035・#4036: 空の SCHEMA だけを足した Tx は結合 DML とデータ変更 CTE を受理する。
+        return is_update_from(sql) || is_data_modifying_cte(sql);
     }
     (is_update_from(sql) || is_data_modifying_cte(sql))
         && !(ddl.starts_with("CREATE SCHEMA") || ddl.contains("RENAME TO"))

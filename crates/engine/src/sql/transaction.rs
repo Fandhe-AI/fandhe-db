@@ -604,7 +604,7 @@ struct TxnDdlState {
     /// 後続で緩める対象はこちらだけ。Issue #3748 で、この印だけの Tx は列挙した形（SELECT・DML・EXPLAIN・COPY）を受理する
     /// （`core/txn_ddl.rs` の `schema_added_allows`。読み手の一覧は `docs/design/explicit-transaction.md` の「#3748 の実装記録」）。`ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけで
     /// 部分的な DDL を通す経路は作らない。`WriteMarks`・`DdlMarkSnapshot` にも入れない）。
-    /// Issue #3749 で、この印だけの Tx は `CREATE TABLE`・`CREATE TYPE` も受理する（作成後の拡張クエリの受理は #4033）。
+    /// Issue #3749・#4036 で、この印だけの Tx は `CREATE TABLE`・`CREATE TYPE`・データ変更 CTE・`setval`・CTAS も受理する（作成後の拡張クエリの受理は #4033）。
     schema_added: bool,
     /// SCHEMA を削除・改名したか、または要素つきの `CREATE SCHEMA` を積んだか（Issue #3726）。名前が消える・変わる、
     /// または SCHEMA 配下に関係・ビュー・SEQUENCE が作られるため、後続文の名前解決が食い違いうる。要素つき作成は
