@@ -3256,4 +3256,5 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql4119_schema_rename_drop_constraint_cancel.rs`（テストのみの追加。production コードの変更なし）。
 - 要点: 4 つの文の全確認点・全 poll・既に過ぎた期限で `57014`・部分適用なし・再送一致・基準の世界との一致・3 テナントを固定。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4119 の実装記録」。
-- 対象外: 中断の仕組みの変更。#3782 の分（public の表の改名後の参照の中断掃引・世代キャッシュ再利用）と lib 単体テストのカタログ直接比較は未実施。
+- #3782 の分の一部: `sql4119_public_rename_cancel.rs` で public の表・SEQUENCE の `RENAME TO` の中断掃引を固定。
+- 対象外: 中断の仕組みの変更。世代キャッシュ再利用・改名後の参照文の中断・lib 単体テストのカタログ直接比較は未実施（受け皿の Issue は未起票）。

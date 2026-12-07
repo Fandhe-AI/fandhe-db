@@ -200,6 +200,7 @@ mod sql4050_common;
 mod sql4050_rejections;
 mod sql4050_tenants;
 mod sql4050_triggers;
+mod sql4119_public_rename_cancel;
 mod sql4119_schema_rename_drop_constraint_cancel;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;

@@ -145,15 +145,15 @@ fn probes_auto(core: &EngineCore) -> Vec<String> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Fire {
+pub(crate) enum Fire {
     Check(u32),
     Poll(u32),
     Past,
 }
 
-type Fired = (Result<SqlOutcome, SqlSurfaceError>, Option<&'static str>);
+pub(crate) type Fired = (Result<SqlOutcome, SqlSurfaceError>, Option<&'static str>);
 
-fn run_fired<'a>(
+pub(crate) fn run_fired<'a>(
     core: &'a EngineCore,
     s: &mut SessionState,
     t: &mut SessionTransaction<'a>,
