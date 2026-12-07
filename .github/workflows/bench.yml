@@ -8,8 +8,8 @@ name: Bench
 #
 # schedule トリガ（毎週月曜 03:00 UTC。CI 混雑を避けるため PR/push トリガーとは
 # 独立した時間帯にする）は #168 で再追加済み。BENCH_MAX_P95_MS・BENCH_MIN_RECALL・
-# BENCH_BATCH_MAX_DEGRADATION_PCT・BENCH_MAX_CONTRAST_RATIO の repo secrets 未設定の
-# まま schedule 実行された場合は `simd_bench.rs` / `batch_bench.rs` /
+# BENCH_BATCH_MAX_DEGRADATION_PCT・BENCH_MAX_CONTRAST_RATIO の Environment `bench-gate`
+# variables 未設定のまま schedule 実行された場合は `simd_bench.rs` / `batch_bench.rs` /
 # `contrast_bench.rs` 側の fail-closed により run が red になる（「一度も評価していない
 # run」が green として埋もれることはない）。CORE-5（対照エンジン接続。判定基準は
 # docs/spec/04-behavior/core-engine.md CORE-5 が SSOT）は usearch を対照エンジンとして
@@ -27,36 +27,30 @@ name: Bench
 # 前提の基準に対して恒常的に red になりかねない（`sql_c1_bench.rs` 冒頭コメント参照。
 # `BENCH_DEDICATED_ENV` は GitHub ホステッド runner が専有環境でないため注入しない）。
 #
-# 閾値（spec 由来の非公開数値）は Actions secrets（`secrets.*`）から注入する
-# （Issue #286）。以前は repo variables（`vars.*`）を使っていたが、`run` ステップに
-# 渡す `env:` ブロックは Actions のログへ値付きでそのまま出力されるため、閾値の
-# 数値が public な Actions ログへ印字されてしまっていた（spec-confidentiality の
-# P0 違反。詳細は `docs/design/ci-gate-variables.md` 参照）。secrets は Actions が
-# ログ中の一致文字列を自動的に `***` へマスクするため同じ経路では漏えいしない。
-# opt-in フラグである `BENCH_CORE6`・`BENCH_CORE16`・`BENCH_DEDICATED_ENV` は
-# 非機密（有効/無効の 0/1・専有環境フラグ）のため repo variables のまま維持する。
+# 閾値は Environment `bench-gate` の variables（`vars.*`）から注入する。Issue #286 で
+# 一度 secrets へ移したのは、`env:` ブロックが値付きで Actions ログへ出るためだった。
+# 数値基準は公開可（オーナー判断 2026-08-29、`.claude/rules/spec-confidentiality.md`）
+# のため、2026-12-08 のオーナー判断で variables へ戻した（`docs/design/ci-gate-variables.md`
+# 参照）。閾値は `env:` ブロックとしてログに出るが、ベンチ本体の標準出力は従来どおり
+# pass/fail のみ。opt-in フラグである `BENCH_CORE6`・`BENCH_CORE16`・`BENCH_DEDICATED_ENV`
+# は repo variables のまま維持する。
 #
-# bench-rls-timing（Issue #2080）は secrets を使わず environment も付けない参考実測ジョブで、
+# bench-rls-timing（Issue #2080）は閾値の variables を使わず environment も付けない参考実測ジョブで、
 # schedule / workflow_dispatch の両方で実行する。判定結果は既定ゲートに含めない
 # （ジョブ前のコメント参照）。
 #
-# bench-aggregate-loop（Issue #1490）も同様に secrets・environment を使わない参考実測ジョブで、
+# bench-aggregate-loop（Issue #1490）も同様に閾値の variables・environment を使わない参考実測ジョブで、
 # schedule / workflow_dispatch の両方で実行する（性能は終了コードに反映しない）。
 #
-# secrets を repo レベルに置くだけでは不十分（codex-review P0 指摘）: `workflow_dispatch`
-# は任意の ref を選んで起動でき、選択した ref の workflow YAML・`run` ステップが
-# そのまま実行される。そのため write 権限者が別ブランチで `run` ステップを書き換えて
-# `workflow_dispatch` すれば、repo レベルの secrets を任意の処理（外部送信を含む）へ
-# 渡せてしまう——ログのマスクは Actions のログ出力にのみ効くもので、run ステップが
-# secrets を別経路（外部 HTTP リクエスト等）へ渡すこと自体は防がない。そのため
-# 閾値 secrets は repo レベルではなく Environment `bench-gate`（deployment branch
-# policy で `main` のみに制限。リポジトリ管理者が事前に作成）に置き、閾値 secrets を
-# 使う全 job（bench-simd・bench-contrast・bench-batch・bench-c1）に
-# `environment: bench-gate` を指定する（recall.yml が `recall-gate` で採用している
-# 実行境界と同一方針。各 job の `if: github.ref == 'refs/heads/main'`・
-# `checkout ref: main` は defense-in-depth として維持する）。main 以外の ref から
-# `workflow_dispatch` した run は environment `bench-gate` にアクセスできないため、
-# 閾値 secrets を取得できず、上記の書き換え経路は成立しない。
+# 閾値の variables は repo レベルではなく Environment `bench-gate`（deployment branch
+# policy で `main` のみに制限。リポジトリ管理者が事前に作成）に置き、閾値を使う全 job
+# （bench-simd・bench-contrast・bench-batch・bench-c1）に `environment: bench-gate` を
+# 指定する（recall.yml の `recall-gate` と同一方針。各 job の
+# `if: github.ref == 'refs/heads/main'`・`checkout ref: main` は defense-in-depth として
+# 維持する）。main 以外の ref から `workflow_dispatch` した run は environment
+# `bench-gate` にアクセスできず、閾値が空に解決されて fail-closed で red になる。
+# この構成は閾値を secrets として秘匿していた時期（Issue #286・PR #299 codex-review P0
+# 指摘）に入れたもので、2026-12-08 以降は秘匿の理由は当たらないが、構成は据え置く。
 on:
   workflow_dispatch: {}
   schedule:
@@ -82,18 +76,16 @@ jobs:
   # の改変（P1）」。`@latest` が許されるのは Fandhe-AI/actions のみ）。
   bench-simd:
     # `workflow_dispatch` で main 以外の ref が選ばれた場合は job ごとスキップする
-    # （冒頭コメント参照。閾値 secrets を任意 ref の書き換えコードへ渡さないための
+    # （冒頭コメント参照。閾値を任意 ref の書き換えコードへ渡さないための
     # fail-closed な制約。recall.yml の recall-regression job と同一方針）。
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # environment 保護（deployment branch policy で main のみに制限。
-    # リポジトリ管理者が事前に作成済み）が実際の実行境界。`secrets.BENCH_MAX_P95_MS`
-    # 等はこの environment の secrets として設定し、repo レベルには置かない
-    # （codex-review P0 指摘対応。write 権限者が別ブランチで run ステップを書き換えて
-    # `workflow_dispatch` しても、main 以外の ref からは environment `bench-gate`
-    # にアクセスできず secrets を取得できない。ログのマスクだけでは外部送信を
-    # 防げないため、実行境界そのものを main 限定にする）。
+    # リポジトリ管理者が事前に作成済み）が実際の実行境界。`vars.BENCH_MAX_P95_MS`
+    # 等はこの environment の variables として設定し、repo レベルには置かない
+    # （冒頭コメント参照。main 以外の ref からは environment `bench-gate` に
+    # アクセスできず閾値を取得できない）。
     environment: bench-gate
     permissions:
       contents: read
@@ -110,10 +102,9 @@ jobs:
         run: rustup show
       - name: Run bench-simd
         # 数値基準（p95 上限・Recall 下限）は spec（TASK-127）が SSOT のため本ワークフロー
-        # にはハードコードしない。リポジトリの Actions secrets（`secrets.*`。Issue
-        # #286）から注入する（`env:` ブロックがログへ値付きで印字される variables
-        # では閾値そのものが public ログへ漏えいするため secrets 化した。冒頭コメント
-        # 参照）。実測ログに閾値・実測値の数値そのものは載せない——`crates/engine/benches/simd_bench.rs` が
+        # にはハードコードしない。Environment `bench-gate` の variables（`vars.*`）から
+        # 注入する（冒頭コメント参照。閾値は `env:` ブロックとしてログに出る）。
+        # ベンチの標準出力には閾値・実測値の数値そのものは載せない——`crates/engine/benches/simd_bench.rs` が
         # 標準出力へ pass/fail のみを書き出す設計になっている。実測値は `--verbose`
         # opt-in 限定で、GitHub Actions 下では fail-closed で拒否される。Issue #277。
         # `contrast_bench.rs`〔CORE-5・Issue #224〕と同方針）。`--verbose` は付けない。
@@ -122,8 +113,8 @@ jobs:
         # `contrast_bench.rs`（下記 bench-contrast ジョブ）が独立バイナリとして
         # 判定する（Issue #176）。
         env:
-          BENCH_MAX_P95_MS: ${{ secrets.BENCH_MAX_P95_MS }}
-          BENCH_MIN_RECALL: ${{ secrets.BENCH_MIN_RECALL }}
+          BENCH_MAX_P95_MS: ${{ vars.BENCH_MAX_P95_MS }}
+          BENCH_MIN_RECALL: ${{ vars.BENCH_MIN_RECALL }}
         run: make bench-simd
 
   # --------------------------------------------------
@@ -140,8 +131,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # environment `bench-gate`（main 限定 deployment branch policy）が実際の
-    # 実行境界。`secrets.BENCH_MAX_CONTRAST_RATIO` はこの environment の
-    # secrets として設定する（bench-simd と同一方針）。
+    # 実行境界。`vars.BENCH_MAX_CONTRAST_RATIO` はこの environment の
+    # variables として設定する（bench-simd と同一方針）。
     environment: bench-gate
     permissions:
       contents: read
@@ -160,7 +151,7 @@ jobs:
         # `contrast_bench.rs` 側が fail-closed で非ゼロ終了する（variable 未設定のまま
         # schedule run が実行された場合も red になり、false green にはならない）。
         env:
-          BENCH_MAX_CONTRAST_RATIO: ${{ secrets.BENCH_MAX_CONTRAST_RATIO }}
+          BENCH_MAX_CONTRAST_RATIO: ${{ vars.BENCH_MAX_CONTRAST_RATIO }}
         run: make bench-contrast
 
   # --------------------------------------------------
@@ -177,9 +168,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # environment `bench-gate`（main 限定 deployment branch policy）が実際の
-    # 実行境界。`secrets.BENCH_BATCH_MAX_DEGRADATION_PCT`・
-    # `secrets.BENCH_CORE6_MIN_IMPROVEMENT_PCT`・
-    # `secrets.BENCH_CORE16_MIN_IMPROVEMENT_PCT` はこの environment の secrets
+    # 実行境界。`vars.BENCH_BATCH_MAX_DEGRADATION_PCT`・
+    # `vars.BENCH_CORE6_MIN_IMPROVEMENT_PCT`・
+    # `vars.BENCH_CORE16_MIN_IMPROVEMENT_PCT` はこの environment の variables
     # として設定する（bench-simd と同一方針）。opt-in フラグ `BENCH_CORE6`/
     # `BENCH_CORE16` は非機密のため repo variables のまま（`vars.*`）。
     environment: bench-gate
@@ -196,7 +187,7 @@ jobs:
         run: rustup show
       - name: Run bench-batch
         # 数値基準（劣化率上限）は spec（TASK-130）が SSOT のため本ワークフローには
-        # ハードコードしない。リポジトリの Actions secrets（`secrets.*`。Issue #286）
+        # ハードコードしない。Environment `bench-gate` の variables（`vars.*`）
         # から注入する。BENCH_BATCH_MAX_DEGRADATION_PCT が未設定の場合は `batch_bench.rs` 側が
         # fail-closed で非ゼロ終了する。BENCH_CORE6/BENCH_CORE16 は repo variable が
         # 未設定（既定）なら対象外として扱う opt-in フラグで、リポジトリ管理者が
@@ -217,14 +208,14 @@ jobs:
         # `BENCH_VERBOSE=1 make bench-batch` を直接実行する）。
         # Issue #2005: `BENCH_BATCH_METRIC`（非機密の 3 択 inner_product/l2/cosine。
         # 未設定・空は内積）で CORE-6/CORE-16 の構築 metric を切り替える。allowlist 外は
-        # `batch_bench.rs` が fail-closed で拒否する。閾値は metric によらず既存の secrets。
+        # `batch_bench.rs` が fail-closed で拒否する。閾値は metric によらず既存の閾値 variables。
         env:
-          BENCH_BATCH_MAX_DEGRADATION_PCT: ${{ secrets.BENCH_BATCH_MAX_DEGRADATION_PCT }}
+          BENCH_BATCH_MAX_DEGRADATION_PCT: ${{ vars.BENCH_BATCH_MAX_DEGRADATION_PCT }}
           BENCH_BATCH_METRIC: ${{ vars.BENCH_BATCH_METRIC }}
           BENCH_CORE6: ${{ vars.BENCH_CORE6 }}
           BENCH_CORE16: ${{ vars.BENCH_CORE16 }}
-          BENCH_CORE6_MIN_IMPROVEMENT_PCT: ${{ secrets.BENCH_CORE6_MIN_IMPROVEMENT_PCT }}
-          BENCH_CORE16_MIN_IMPROVEMENT_PCT: ${{ secrets.BENCH_CORE16_MIN_IMPROVEMENT_PCT }}
+          BENCH_CORE6_MIN_IMPROVEMENT_PCT: ${{ vars.BENCH_CORE6_MIN_IMPROVEMENT_PCT }}
+          BENCH_CORE16_MIN_IMPROVEMENT_PCT: ${{ vars.BENCH_CORE16_MIN_IMPROVEMENT_PCT }}
         run: make bench-batch
 
   # --------------------------------------------------
@@ -243,8 +234,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # environment `bench-gate`（main 限定 deployment branch policy）が実際の
-    # 実行境界。`secrets.BENCH_SQL_C1_MAX_P95_MS`・`secrets.BENCH_SQL_C1_MIN_RECALL`
-    # はこの environment の secrets として設定する（bench-simd と同一方針）。
+    # 実行境界。`vars.BENCH_SQL_C1_MAX_P95_MS`・`vars.BENCH_SQL_C1_MIN_RECALL`
+    # はこの environment の variables として設定する（bench-simd と同一方針）。
     environment: bench-gate
     permissions:
       contents: read
@@ -262,14 +253,14 @@ jobs:
         # 本ワークフローにはハードコードしない。bench-simd の
         # BENCH_MAX_P95_MS・BENCH_MIN_RECALL は provider 単体（CORE-3・SEARCH-4・
         # CORE-4）の基準であり SQL-1 とは出所が異なるため流用せず、SQL-1 専用の
-        # repo secrets を使う（Issue #286）。未設定の場合は `sql_c1_bench.rs` 側が fail-closed で
+        # variables を使う。未設定の場合は `sql_c1_bench.rs` 側が fail-closed で
         # 非ゼロ終了する。`sql_c1_bench.rs` は既定で pass/fail・非数値状態のみを
         # 出力し実測値を public ログへ出さない（Issue #278・AGENTS.md P0）。
         # `BENCH_SQL_C1_VERBOSE` は本ワークフローから注入しない（注入しても
         # `GITHUB_ACTIONS` 検出で fail-closed に非ゼロ終了する）。
         env:
-          BENCH_SQL_C1_MAX_P95_MS: ${{ secrets.BENCH_SQL_C1_MAX_P95_MS }}
-          BENCH_SQL_C1_MIN_RECALL: ${{ secrets.BENCH_SQL_C1_MIN_RECALL }}
+          BENCH_SQL_C1_MAX_P95_MS: ${{ vars.BENCH_SQL_C1_MAX_P95_MS }}
+          BENCH_SQL_C1_MIN_RECALL: ${{ vars.BENCH_SQL_C1_MIN_RECALL }}
         run: make bench-c1
 
   # --------------------------------------------------
@@ -285,7 +276,7 @@ jobs:
   # 応答面の違反）・計測中の期待外応答はベンチが非 0 終了するため、ジョブは red になる。
   # 正しさの検出まで隠さないよう `continue-on-error` は使わない。
   #
-  # secrets を使わない（判定基準は本リポで決めた公開値で、spec 由来の閾値ではない）ため
+  # 閾値の variables を使わない（判定基準は本リポで決めた公開値で、spec 由来の閾値ではない）ため
   # `environment: bench-gate` は付けない。実測値を Actions ログへ出すことは
   # spec-confidentiality の公開可の範囲（数値基準・実測値）に当たる。他ジョブが値を抑止して
   # いるのは spec 由来の閾値を扱うためで、本ジョブには当たらない。`if` と `ref: main` は他ジョブ
@@ -323,7 +314,7 @@ jobs:
   # 一方、事前検査の失敗（越境・結果不一致・経路不一致）は非 0 終了でジョブが red になる。
   # 正しさの検出を隠さないよう `continue-on-error` は使わない。
   #
-  # spec 由来の閾値を持たないため secrets も `environment: bench-gate` も付けない。実測値の
+  # spec 由来の閾値を持たないため閾値の variables も `environment: bench-gate` も付けない。実測値の
   # ログ出力は spec-confidentiality の公開可の範囲（数値基準・実測値）に当たる。`if` と `ref: main`
   # は他ジョブとの一貫性と defense-in-depth のために維持する。
   bench-aggregate-loop:

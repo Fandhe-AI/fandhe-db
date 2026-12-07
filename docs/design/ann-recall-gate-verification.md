@@ -692,6 +692,6 @@ L2・L1 の F16・I8 は `effective_precision` で F32 へ縮退するため表�
   `RecallEngine` へ metric 軸を足す。
 - `.github/workflows/recall.yml` の matrix には metric 軸を足していない。HYBRID に metric を選ぶ
   手段が無く、HNSW の密側は内積のままで vacuous になるため。また strict モードでは新しい
-  `*_MIN_*` を足すと environment `recall-gate` の secrets 未登録で fail-closed に赤くなる。
+  `*_MIN_*` を足すと environment `recall-gate` の variables 未登録で fail-closed に赤くなる。
 - 層 B の `recall.yml` を `workflow_dispatch` で通す確認は main マージ後に行う
   （main 限定・environment 保護のため PR 時点では未検証）。

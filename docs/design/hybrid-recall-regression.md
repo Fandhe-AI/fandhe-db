@@ -8,8 +8,8 @@
   いずれもマージ済み（PR #138・#142・#144）
 - 関連: TASK-106（`docs/design/cjk-tokenizer-impact-ja-corpus.md`。決定的合成コーパス
   生成・固定値回帰トラッキング方式の先行実装）・TASK-127（`crates/engine/benches/
-  simd_bench.rs`。spec 閾値の Actions secrets 注入パターンの先行実装。
-  当初は variables を使っていたが Issue #286 で secrets へ移行）・TASK-110〜113
+  simd_bench.rs`。spec 閾値の Actions 注入パターンの先行実装。
+  Issue #286 で variables から secrets へ移し、2026-12-08 に Environment variables へ戻した）・TASK-110〜113
   （`docs/design/query-planning-recall-regression.md`。クエリ展開クライアント・
   決定的スタブ `LlmClient`・展開あり Recall 回帰の先行実装）・Issue #306
   （大規模段層 B へのクエリ展開結線）
@@ -36,8 +36,8 @@
 - **層 B**（`#[ignore]`。`make recall-regression` 経由）: spec 由来の Recall 下限
   （`HYBRID_RECALL_MIN_R20_SMALL`・`HYBRID_RECALL_MIN_R20_LARGE`・
   `HYBRID_RECALL_MIN_R100_LARGE`。`.github/workflows/recall.yml` が environment
-  `recall-gate` の Actions secrets から注入。Issue #286・`env:` ブロックの
-  ログ印字による漏えいを防ぐため variables ではなく secrets を使う）と実測値を
+  `recall-gate` の variables から注入。Issue #286 で secrets へ移したが、2026-12-08 の
+  オーナー判断で variables へ戻した。`docs/design/ci-gate-variables.md` 参照）と実測値を
   比較する閾値ゲート。
   ローカルの `make recall-regression`（`HYBRID_RECALL_REQUIRE_THRESHOLDS` を
   注入しない）では未設定（GitHub Actions では空文字列に解決される variable も
@@ -46,7 +46,7 @@
   opt-in パターン）、設定済みで非数値・範囲外は fail-closed でテスト失敗とする。
   `recall.yml` からの実行は strict モード（下記「strict モードによる誤 green
   防止」参照）が既定で有効なため、未設定も fail-closed になる。ログには対象名と
-  pass/fail のみを出力する（README「Recall 回帰ハーネスの repo secrets」参照。
+  pass/fail のみを出力する（README「Recall 回帰ハーネスの Environment `recall-gate` variables」参照。
   出力方針の詳細は下記「出力方針（実測値の既定非出力・Issue #303）」参照）。
 
   `.github/workflows/recall.yml` は `pull_request` トリガを**意図的に持たない**
@@ -74,18 +74,18 @@
   workflow_dispatch は選択した ref の YAML 定義をそのまま実行するため、write
   権限者が別ブランチでこのガードを外した `recall.yml` を push して
   `workflow_dispatch` すれば実行境界として機能しない。加えて repo レベルの
-  Actions secrets はどのブランチのどの workflow からも読めるため、YAML 内の
+  secrets・variables はどのブランチのどの workflow からも読めるため、YAML 内の
   if 条件だけでは `HYBRID_RECALL_MIN_*` の参照自体を防げない
   （レビューの High 指摘）。
 
   そのため実際の実行境界は YAML の条件式ではなく GitHub Environments の
   ブランチ保護で作る: `recall-regression` job に `environment: recall-gate`
   を指定し、`HYBRID_RECALL_MIN_*` は repo レベルではなく environment
-  `recall-gate` の secrets として設定する（参照記法は repo レベル secrets と
-  同じ `secrets.*` だが、job の `environment:` 指定により解決スコープが
+  `recall-gate` の variables として設定する（参照記法は repo レベル variables と
+  同じ `vars.*` だが、job の `environment:` 指定により解決スコープが
   environment レベルへ切り替わる）。environment `recall-gate` は deployment
   branch policy で `main` のみに制限して作成する（リポジトリ管理者作業。
-  README「Recall 回帰ハーネスの repo secrets」参照）。main 以外の ref から
+  README「Recall 回帰ハーネスの Environment `recall-gate` variables」参照）。main 以外の ref から
   起動した run は environment `recall-gate` にアクセスできないため、別ブランチの
   改変 YAML から `if`／`checkout ref` を外して `workflow_dispatch` したとしても
   environment 自体にアクセスできず閾値を取得できない。`if:
@@ -96,8 +96,8 @@
 
 層 B の opt-in 方式（未設定＝「対象外」として成功終了）は PR 実行を想定した
 設計だったが、`recall.yml` からの実行（現状 `workflow_dispatch` のみ）では
-別の問題を生む: environment `recall-gate` の作成漏れ・secret 名の打ち間違い・
-secret の誤削除で `HYBRID_RECALL_MIN_*` が読めなくなった場合、opt-in 方式では
+別の問題を生む: environment `recall-gate` の作成漏れ・variable 名の打ち間違い・
+variable の誤削除で `HYBRID_RECALL_MIN_*` が読めなくなった場合、opt-in 方式では
 「一度も評価していない run」が「基準を満たした run」と同じ green になり、閾値
 ゲートが実質的に機能を失っていても気付けない（codex-review P1 継続指摘）。
 
@@ -113,10 +113,10 @@ secret の誤削除で `HYBRID_RECALL_MIN_*` が読めなくなった場合、op
 接続確認後に `schedule` を再度追加する）と同型の判断として、`recall.yml` も
 一旦 `schedule` トリガを外し `workflow_dispatch` のみとしていた。Issue #168 の
 オーナー判断により `schedule`（週次・月曜 04:00 UTC）を再度追加済みだが、
-environment `recall-gate` の secrets 設定・strict モードでの手動実行による
+environment `recall-gate` の variables 設定・strict モードでの手動実行による
 疎通確認はリポジトリ管理者作業として別途必要（未実施のまま週次 run が走った
 場合は fail-closed で red になる。false green にはならない。README「Recall
-回帰ハーネスの repo secrets」参照）。
+回帰ハーネスの Environment `recall-gate` variables」参照）。
 
 ### 出力方針（実測値の既定非出力・Issue #303）
 
@@ -429,7 +429,7 @@ PR #320）。2026-08-29 のオーナー判断（数値基準・実測値の publ
 候補のみ保持）。この契約での実測値が上表（大規模段 `hits20=385`／`hits100=648`）であり、`ceil20`／`ceil100`／
 `total_correct` はいずれも不変のため測定前提自体は崩れていない。数値そのものの
 固定値ゲートに加え、spec 由来の絶対閾値に対する pass/fail 判定は既存どおり
-層 B（`environment: recall-gate` の secrets 経由）側で扱う。
+層 B（`environment: recall-gate` の variables 経由）側で扱う。
 
 疎・密チャネルの lossy view（ドロップアウト・デコイ）により、いずれの段も
 Recall@k が 1.0 未満の現実的な値になっている。QA 件数はいずれも重複除外前の
@@ -484,7 +484,7 @@ SEARCH-2 が前提とする「クエリ展開あり」の測定条件に層 B �
 これにより、(1) の同義語写像と (2) の `plan_query`/`with_query_planner`/辞書
 スナップショット結線のいずれが壊れても Recall 崩壊・ゲート失敗する二重の非恒等
 ゲートになった。正解集合（`correct`）は変更しないため、既存の
-`HYBRID_RECALL_MIN_R20_LARGE`/`HYBRID_RECALL_MIN_R100_LARGE`（Actions secrets 由来）
+`HYBRID_RECALL_MIN_R20_LARGE`/`HYBRID_RECALL_MIN_R100_LARGE`（Environment variables 由来）
 の較正・意味は変わらない（結線が壊れていなければ実測値は従来の `direct` 経路と
 一致する）。再埋め込み（`plan_and_embed_query`）・`USING PLAN` SQL 表層は対象外の
 まま（密チャネルの再構成は既存の `one_hot_sum` 契約を維持）。層 A
@@ -525,11 +525,12 @@ SEARCH-2 が前提とする「クエリ展開あり」の測定条件に層 B �
   fixture は `direct` カテゴリ由来のままで、TASK-113（PLAN-3）が定義する `intent`
   カテゴリ（言い換え語彙の QA セット）自体での大規模測定は本ハーネスのスコープ外の
   まま（フォローアップ候補。Issue 起票はユーザー判断待ち）
-- Actions secrets（`HYBRID_RECALL_MIN_*`）の実値設定はマージ後のリポジトリ管理者
-  作業（README「Recall 回帰ハーネスの repo secrets」参照。secret ↔ spec
+- Environment variables（`HYBRID_RECALL_MIN_*`）の実値設定はリポジトリ管理者
+  作業（README「Recall 回帰ハーネスの Environment `recall-gate` variables」参照。secret ↔ spec
   ポインタの対応表・設定手順は `docs/design/ci-gate-variables.md` に集約した。
   当初は Actions variables を使っていたが、`env:` ブロックのログ印字による
-  漏えいを防ぐため secrets へ移行した（Issue #286）
+  漏えいを防ぐため secrets へ移行した（Issue #286）。2026-12-08 のオーナー判断で
+  Environment variables へ戻した
 - PR #320 が追加した境界同点グループ再取得ループ（本 ADR「Issue #310: engine
   側改善」節）の単発クエリレイテンシへの寄与計測は `docs/design/
   hybrid-refetch-latency.md`（Issue #324）を参照

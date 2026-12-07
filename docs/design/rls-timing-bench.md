@@ -118,7 +118,7 @@ docs の数値は、この再判定の出力から転記する。入力は信頼
   あり、`BENCH_DEDICATED_ENV` は注入しない。値は Actions ログに判定行として残る
 - **正しさの失敗は red**: 事前検査の失敗・2 arm の応答不一致（RLS-10 の応答面の違反）・計測中の期待外応答は
   非 0 終了でジョブが落ちる。これを隠さないため `continue-on-error` は使わない
-- **secrets を使わない**ため `environment: bench-gate` は付けない。判定基準は本リポで決めた公開値で、
+- **閾値の variables を使わない**ため `environment: bench-gate` は付けない。判定基準は本リポで決めた公開値で、
   実測値の公開は `spec-confidentiality` の公開可の範囲にあたる。`main` 限定の `if` と `ref: main` は維持する
 - 実所要時間は main へのマージ後に `workflow_dispatch` で測る（`if` が `main` 限定のため PR 上では動かない）
 

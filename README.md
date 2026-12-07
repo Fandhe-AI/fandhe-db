@@ -1015,32 +1015,28 @@ Ed25519 のみです）。受理される構成で `enable` を選んだ場合�
 運用上の注意を 1 行追加で出します。実測結果・判断根拠の詳細は
 `docs/design/tls-channel-binding.md`（ADR）を参照してください。
 
-### 回帰ベンチの Environment `bench-gate` secrets（TASK-127）
+### 回帰ベンチの Environment `bench-gate` variables（TASK-127）
 
-secret ↔ spec ポインタの対応表・設定手順は `docs/design/ci-gate-variables.md`
-に集約しています（Issue #286。値の実設定は引き続きマージ後の管理者作業。
-`PRECISION_EVAL_*`〔TASK-163〕は目標値未確定のため未設定のままです）。
+variable ↔ spec ポインタの対応表・設定手順は `docs/design/ci-gate-variables.md`
+に集約しています（`PRECISION_EVAL_*`〔TASK-163〕は目標値未確定のため未設定のままです）。
 
-閾値は repo variables ではなく Environment **`bench-gate`** の **secrets**
-（`secrets.*`）から注入します。`run` ステップに渡す `env:` ブロックは GitHub
-Actions のログへ値付きでそのまま出力されるため、以前使っていた variables では
-閾値の数値が public な Actions ログへ印字されてしまっていました
-（`docs/design/ci-gate-variables.md` 参照）。secrets は Actions が一致文字列を
-自動的に `***` へマスクするため、同じ経路では漏えいしません。
+閾値は Environment **`bench-gate`** の **variables**（`vars.*`）から注入します。
+Issue #286 で一度 secrets へ移しましたが（`env:` ブロックが値付きでログへ出るため）、
+数値基準は公開可とするオーナー判断（2026-08-29、`.claude/rules/spec-confidentiality.md`）
+を受けて、2026-12-08 のオーナー判断で variables へ戻しました。閾値は `env:` ブロック
+として Actions ログに表示されます（`docs/design/ci-gate-variables.md` 参照）。
 
-**repo レベルの secrets ではなく main 限定 Environment に置く理由**:
+**repo レベルではなく main 限定 Environment に置く理由**:
 `workflow_dispatch` は任意の ref を選んで起動でき、選択した ref の workflow
-YAML・`run` ステップがそのまま実行されます。write 権限者が別ブランチで `run`
-ステップを書き換えて `workflow_dispatch` すれば、repo レベルの secrets を任意の
-処理（外部送信を含む）へ渡せてしまいます——ログのマスクは Actions のログ出力
-にのみ効くもので、書き換えられた `run` ステップが secrets を別経路へ渡すこと
-自体は防ぎません（PR #299 codex-review P0 指摘）。そのため閾値 secrets は
-Environment `bench-gate`（deployment branch policy で `main` のみに制限）に
-置き、`.github/workflows/bench.yml` の閾値 secrets を使う全 job
+YAML・`run` ステップがそのまま実行されます。閾値を secrets で秘匿していた時期に、
+別ブランチで書き換えた `run` ステップへ閾値を渡さないため（PR #299 codex-review
+P0 指摘）、閾値は Environment `bench-gate`（deployment branch policy で `main`
+のみに制限）に置き、`.github/workflows/bench.yml` の閾値を使う全 job
 （`bench-simd`・`bench-contrast`・`bench-batch`・`bench-c1`）に
-`environment: bench-gate` を指定します。main 以外の ref から
-`workflow_dispatch` した run は Environment `bench-gate` にアクセスできない
-ため、閾値 secrets を取得できません（`.github/workflows/recall.yml` が
+`environment: bench-gate` を指定しました。main 以外の ref から
+`workflow_dispatch` した run は Environment `bench-gate` にアクセスできず、
+閾値が空になって fail-closed で red になります。2026-12-08 以降は秘匿の理由は
+当たりませんが、この構成は据え置いています（`.github/workflows/recall.yml` が
 `recall-gate` で採用済みの実行境界と同一方針。各 job の `if:
 github.ref == 'refs/heads/main'`・`checkout ref: main` は defense-in-depth
 として維持しています）。opt-in フラグ（`BENCH_CORE6`・`BENCH_CORE16`・
@@ -1048,28 +1044,28 @@ github.ref == 'refs/heads/main'`・`checkout ref: main` は defense-in-depth
 variables のままです。
 
 `bench-rls-timing`（Issue #2080。RLS-9・RLS-10 のレイテンシ非観測性の参考実測。判定基準と実測は
-`docs/design/rls-timing-bench.md`）は例外で、判定基準が本リポで決めた公開値のため secrets を
+`docs/design/rls-timing-bench.md`）は例外で、判定基準が本リポで決めた公開値のため閾値の variables を
 使わず、Environment `bench-gate` も付けません（`if: github.ref == 'refs/heads/main'`・
 `checkout ref: main` は維持）。判定結果は終了コードに反映せず既定ゲートに含めません
 （事前検査の失敗・2 arm の応答不一致・計測中の期待外応答だけがジョブを red にします）。
 `bench-aggregate-loop`（Issue #1490。集計の行ループ計測。`docs/design/aggregate-loop-bench.md`）も
-同様に secrets・Environment を使わない非ゲートの参考実測ジョブです。
+同様に閾値の variables・Environment を使わない非ゲートの参考実測ジョブです。
 
 > [!WARNING]
 > **workflow を一度でも実行する前に、必ず deployment branch policy（`main` のみ）付きで Environment `bench-gate` を作成してください。** 未作成のまま `environment: bench-gate` を指定した job が走ると、GitHub は branch policy なしの environment を自動作成してしまい、`main` 以外の ref からもアクセスできる状態になります（`recall-gate` と同じ注意点）。**本リポジトリでは Environment `bench-gate` は作成済みです**（branch policy `main` 付き）。
 
-`.github/workflows/bench.yml`（`workflow_dispatch` + 週次 `schedule`。毎週月曜 03:00 UTC）は `BENCH_MAX_P95_MS`（p95 レイテンシ上限・ミリ秒）・`BENCH_MIN_RECALL`（Recall@k 下限）・`BENCH_BATCH_MAX_DEGRADATION_PCT`（バッチ経路の劣化率上限・TASK-130）・`BENCH_MAX_CONTRAST_RATIO`（対照エンジンに対する p95 レイテンシ比率〔被検/対照〕の上限・TASK-127 CORE-5）を Environment `bench-gate` の Actions secrets（`secrets.*`）から注入します。値そのもの（spec 由来の数値基準）は本リポジトリには記載しません。マージ後、リポジトリ管理者が以下を実行して設定してください。
+`.github/workflows/bench.yml`（`workflow_dispatch` + 週次 `schedule`。毎週月曜 03:00 UTC）は `BENCH_MAX_P95_MS`（p95 レイテンシ上限・ミリ秒）・`BENCH_MIN_RECALL`（Recall@k 下限）・`BENCH_BATCH_MAX_DEGRADATION_PCT`（バッチ経路の劣化率上限・TASK-130）・`BENCH_MAX_CONTRAST_RATIO`（対照エンジンに対する p95 レイテンシ比率〔被検/対照〕の上限・TASK-127 CORE-5）を Environment `bench-gate` の variables（`vars.*`）から注入します。値の正は Environment の variables で、本リポジトリには重複記載しません（`gh variable list --env bench-gate` で確認できます）。設定・変更はリポジトリ管理者が以下で行います。
 
 ```bash
-gh secret set BENCH_MAX_P95_MS --env bench-gate
-gh secret set BENCH_MIN_RECALL --env bench-gate
-gh secret set BENCH_BATCH_MAX_DEGRADATION_PCT --env bench-gate
-gh secret set BENCH_MAX_CONTRAST_RATIO --env bench-gate
+gh variable set BENCH_MAX_P95_MS --env bench-gate --body "<値>"
+gh variable set BENCH_MIN_RECALL --env bench-gate --body "<値>"
+gh variable set BENCH_BATCH_MAX_DEGRADATION_PCT --env bench-gate --body "<値>"
+gh variable set BENCH_MAX_CONTRAST_RATIO --env bench-gate --body "<値>"
 ```
 
-形式は以下のとおりです（値は上記のとおり本リポジトリには記載しません）。
+形式は以下のとおりです。
 
-| secret | 形式 |
+| variable | 形式 |
 | -------- | ---- |
 | `BENCH_MAX_P95_MS` | 正の整数（単位: ms） |
 | `BENCH_MIN_RECALL` | `(0.0, 1.0]` の浮動小数点 |
@@ -1080,11 +1076,11 @@ gh secret set BENCH_MAX_CONTRAST_RATIO --env bench-gate
 
 `simd_bench.rs` の標準出力は各判定（p95_latency・topk_consistency・diagnostic_ab）の pass/fail と非数値の状態のみで、median・p95・recall_min・診断 A/B の a_median/b_median/median_ratio 等の実測値は出力しません（AGENTS.md P0。`contrast_bench.rs`〔CORE-5〕と同方針。Issue #277）。実測値がローカルで必要な場合は `cargo bench --bench simd_bench -p fandhe-db-engine -- --verbose` で出力できますが、`GITHUB_ACTIONS` が設定された環境（CI）では `--verbose` は fail-closed で拒否されます（public ログへの実測値混入防止）。実測値は非公開の記録先へ保存し、public 資産（コード・PR・Issue 等）へ転記しないでください。
 
-CORE-5（対照エンジンとの p95 レイテンシ比較。ポインタ: `docs/spec/04-behavior/core-engine.md` CORE-5）は usearch の総当たり `exact_search`（`contrast-bench` feature 限定の optional 依存。`crates/engine/Cargo.toml`）を対照エンジンとして接続済みです（TASK-127・Issue #176。クレート採用と公開境界はオーナー承認済み〔2026-08-26〕）。`contrast_bench.rs` が被検（`ParallelSearchProvider`）と対照エンジンを同一データ・同一クエリで interleaved A/B 実行し、両者の p95 レイテンシ比率（被検/対照）が `BENCH_MAX_CONTRAST_RATIO` 以下であることを判定します。CORE-3/CORE-4（`simd_bench.rs`）とは独立した bench-contrast ジョブとして既定ゲート実行され、`BENCH_MAX_CONTRAST_RATIO` 未設定・不正値は fail-closed で非ゼロ終了します（旧 `BENCH_CORE5` repo variable による opt-in 方式は撤去済み）。閾値の具体値は spec が SSOT のため本リポジトリには記載せず、bench の標準出力にも出しません。`contrast-bench` feature は `make lint`／`make test`・CI が `--all-features` で実行するため、`make bench-contrast` に限らずこれらのローカル実行・CI でも usearch の C++ ビルドが走ります。C++17 コンパイラが必要です（GitHub ホステッド `ubuntu-latest` には同梱済み。ローカルに C++17 コンパイラがない環境では `make lint`／`make test`／`make ci` が失敗します）。
+CORE-5（対照エンジンとの p95 レイテンシ比較。ポインタ: `docs/spec/04-behavior/core-engine.md` CORE-5）は usearch の総当たり `exact_search`（`contrast-bench` feature 限定の optional 依存。`crates/engine/Cargo.toml`）を対照エンジンとして接続済みです（TASK-127・Issue #176。クレート採用と公開境界はオーナー承認済み〔2026-08-26〕）。`contrast_bench.rs` が被検（`ParallelSearchProvider`）と対照エンジンを同一データ・同一クエリで interleaved A/B 実行し、両者の p95 レイテンシ比率（被検/対照）が `BENCH_MAX_CONTRAST_RATIO` 以下であることを判定します。CORE-3/CORE-4（`simd_bench.rs`）とは独立した bench-contrast ジョブとして既定ゲート実行され、`BENCH_MAX_CONTRAST_RATIO` 未設定・不正値は fail-closed で非ゼロ終了します（旧 `BENCH_CORE5` repo variable による opt-in 方式は撤去済み）。閾値の具体値は spec が SSOT のため本リポジトリには記載せず（正は Environment `bench-gate` の variables）、bench の標準出力にも出しません。`contrast-bench` feature は `make lint`／`make test`・CI が `--all-features` で実行するため、`make bench-contrast` に限らずこれらのローカル実行・CI でも usearch の C++ ビルドが走ります。C++17 コンパイラが必要です（GitHub ホステッド `ubuntu-latest` には同梱済み。ローカルに C++17 コンパイラがない環境では `make lint`／`make test`／`make ci` が失敗します）。
 
 CORE-7（動的窓集約を経由する単発クエリ経路の p95 劣化上限）は Issue #302 で測定方式を再整合しました。`batch_bench.rs::run_core7_gate` が CORE-6/CORE-16 と同じ合成データセットを使い、対照・被検とも同一カーネル（`BatchEngine::batch_search`）を経由させたうえで、複数試行の劣化率（%）の中央値を `BENCH_BATCH_MAX_DEGRADATION_PCT` と比較します（設計判断の詳細・原因調査は `docs/design/core7-dynamic-window-gate.md` 参照。数値は書きません）。旧来の「集約器の push/drain 単体を比較するだけ」の測定は、合否に数えない診断（`diagnostic_dynamic_window_push_drain`）として引き続き標準出力に残ります。
 
-同様に CORE-6（GPU vs CPU-SIMD）・CORE-16（f16 常駐 vs f32 常駐）は実 GPU バックエンド（`gpu_batch.rs`）へ接続済みです（Issue #178・#234）。`benches/batch_bench.rs` の A/B 実測ゲートへどちらも配線済みで、CORE-6 は GPU 経路 vs CPU-SIMD 経路、CORE-16 は GPU 側の f16 パック常駐 vs f32 常駐対照経路（`GpuF32ContrastBackend`）を比較します。GitHub ホステッド runner に GPU が無いこと・閾値が spec SSOT であることから `BENCH_CORE6`/`BENCH_CORE16` repo variable による opt-in 方式を維持します（未設定＝既定で対象外。opt-in 時は短縮率下限の Environment `bench-gate` secrets `BENCH_CORE6_MIN_IMPROVEMENT_PCT`/`BENCH_CORE16_MIN_IMPROVEMENT_PCT` も必要で、未設定なら fail-closed）。GPU が初期化できない環境で opt-in された場合はそれぞれ理由とともに `pass=false` を報告します。`schedule` トリガ（週次）は #168 で再追加済みです。secrets 未設定のまま週次 run が実行された場合は fail-closed で red になります（false green にはなりません）。GitHub ホステッド runner には GPU が無いため、CORE-6/16 の実測には GPU 搭載ホストでの手動実行が必要です。
+同様に CORE-6（GPU vs CPU-SIMD）・CORE-16（f16 常駐 vs f32 常駐）は実 GPU バックエンド（`gpu_batch.rs`）へ接続済みです（Issue #178・#234）。`benches/batch_bench.rs` の A/B 実測ゲートへどちらも配線済みで、CORE-6 は GPU 経路 vs CPU-SIMD 経路、CORE-16 は GPU 側の f16 パック常駐 vs f32 常駐対照経路（`GpuF32ContrastBackend`）を比較します。GitHub ホステッド runner に GPU が無いこと・閾値が spec SSOT であることから `BENCH_CORE6`/`BENCH_CORE16` repo variable による opt-in 方式を維持します（未設定＝既定で対象外。opt-in 時は短縮率下限の Environment `bench-gate` variables `BENCH_CORE6_MIN_IMPROVEMENT_PCT`/`BENCH_CORE16_MIN_IMPROVEMENT_PCT` も必要で、未設定なら fail-closed）。GPU が初期化できない環境で opt-in された場合はそれぞれ理由とともに `pass=false` を報告します。`schedule` トリガ（週次）は #168 で再追加済みです。閾値の variables 未設定のまま週次 run が実行された場合は fail-closed で red になります（false green にはなりません）。GitHub ホステッド runner には GPU が無いため、CORE-6/16 の実測には GPU 搭載ホストでの手動実行が必要です。
 
 `batch_bench.rs` の標準出力は既定で pass/fail と非数値状態のみを書き、実測値・注入した閾値のどちらも出しません（`contrast_bench.rs` の CORE-5 で採用済みの方針を横展開したもの。Issue #279）。実測値（p95・median）が必要な場合は、ローカルまたは承認済み計測環境で `BENCH_VERBOSE=1 make bench-batch` を実行してください。`BENCH_VERBOSE` は `.github/workflows/bench.yml` の `bench-batch` ジョブへは注入しておらず、`GITHUB_ACTIONS` が設定された実行環境では opt-in 自体を bench 側が fail-closed で拒否します（public な Actions ログへ実測値が漏れないための二重化）。
 
@@ -1092,11 +1088,11 @@ Apple GPU（Metal）環境での CORE-16 fail 報告（Issue #313）を切り分
 
 ### C1 p95 専有環境再測定（TASK-83）
 
-`make bench-c1`（`crates/engine/benches/sql_c1_bench.rs`）は SQL 表層（`EngineCore::execute_sql`）経由の C1（純粋 Top-k）p95 を測定します。閾値は SQL-1 専用の `BENCH_SQL_C1_MAX_P95_MS`（正の整数・ms）・`BENCH_SQL_C1_MIN_RECALL`（`(0.0, 1.0]` の浮動小数点）を Environment `bench-gate` の secrets から注入します。上記 TASK-127 の `BENCH_MAX_P95_MS`／`BENCH_MIN_RECALL` は `SearchProvider` 単体（CORE-3・SEARCH-4・CORE-4）の基準であり SQL-1 とは spec 上の出所が異なるため、流用せず別 secret として分離しています（流用すると緩い側で false green・厳しい側で false red になります）。値そのものは本リポジトリには記載しません。
+`make bench-c1`（`crates/engine/benches/sql_c1_bench.rs`）は SQL 表層（`EngineCore::execute_sql`）経由の C1（純粋 Top-k）p95 を測定します。閾値は SQL-1 専用の `BENCH_SQL_C1_MAX_P95_MS`（正の整数・ms）・`BENCH_SQL_C1_MIN_RECALL`（`(0.0, 1.0]` の浮動小数点）を Environment `bench-gate` の variables から注入します。上記 TASK-127 の `BENCH_MAX_P95_MS`／`BENCH_MIN_RECALL` は `SearchProvider` 単体（CORE-3・SEARCH-4・CORE-4）の基準であり SQL-1 とは spec 上の出所が異なるため、流用せず別 variable として分離しています（流用すると緩い側で false green・厳しい側で false red になります）。値の正は Environment の variables です。
 
 ```bash
-gh secret set BENCH_SQL_C1_MAX_P95_MS --env bench-gate
-gh secret set BENCH_SQL_C1_MIN_RECALL --env bench-gate
+gh variable set BENCH_SQL_C1_MAX_P95_MS --env bench-gate --body "<値>"
+gh variable set BENCH_SQL_C1_MIN_RECALL --env bench-gate --body "<値>"
 ```
 
 未設定のまま実行すると `sql_c1_bench.rs` が fail-closed で判定不能として非ゼロ終了します（デフォルト値は持ちません）。`.github/workflows/bench.yml` の `bench-c1` ジョブは `workflow_dispatch` 限定で、`bench-simd`／`bench-batch` と異なり週次 `schedule` には含めません（GitHub ホステッド runner が専有環境ではないため。詳細は `docs/design/c1-p95-dedicated-env-reverification.md` 参照）。
@@ -1449,16 +1445,16 @@ metric 別の計測（Issue #2005）: `BENCH_GPU_SCALING_METRIC`（`inner_produc
 
 Phase 5（#532・#536・#539・#542）の通し前後比較・FAISS GPU 対照・Qdrant GPU 構築対照の更新・Apple UMA ゼロコピー静的確認は `docs/design/gpu-batch-phase5-before-after.md`（Issue #544）を参照してください。
 
-### Recall 回帰ハーネスの repo secrets（TASK-104）
+### Recall 回帰ハーネスの Environment `recall-gate` variables（TASK-104）
 
-secret ↔ spec ポインタの対応表・設定手順は `docs/design/ci-gate-variables.md`
-に集約しています（Issue #286。値の実設定は引き続きマージ後の管理者作業）。
+variable ↔ spec ポインタの対応表・設定手順は `docs/design/ci-gate-variables.md`
+に集約しています。
 
 `hybrid_recall.rs` の大規模段層 B（`HYBRID_RECALL_MIN_R20_LARGE`/
 `HYBRID_RECALL_MIN_R100_LARGE`）は、TASK-110〜113 の決定的スタブ `LlmClient` に
 よるクエリ展開ありの経路で測定します（Issue #306。SEARCH-2 の測定前提に整合。
 詳細は `docs/design/hybrid-recall-regression.md`「クエリ展開の結線
-（Issue #306）」参照）。secrets 名・注入手順・9 変数の説明は変わりません。
+（Issue #306）」参照）。variable 名・注入手順の説明は変わりません。
 
 `hybrid_recall.rs`・`rerank_recall.rs`・`query_planning_recall.rs`・
 `precision_eval.rs` の層 B 閾値ゲートは既定で対象名と pass/fail のみを標準出力へ
@@ -1470,62 +1466,59 @@ secret ↔ spec ポインタの対応表・設定手順は `docs/design/ci-gate-
 拒否します（public な Actions ログへ実測値が漏れないための二重化）。取得した
 実測値は Issue・PR・docs 等の public 資産へ転記しないでください。
 
-閾値は Environment `recall-gate` の variables ではなく **secrets**（`secrets.*`）
-から注入します。`run` ステップに渡す `env:` ブロックは GitHub Actions のログへ
-値付きでそのまま出力されるため、以前使っていた variables では閾値の数値が
-public な Actions ログへ印字されてしまっていました（`docs/design/ci-gate-variables.md`
-参照）。secrets は Actions が一致文字列を自動的に `***` へマスクするため、
-同じ経路では漏えいしません。
+閾値は Environment `recall-gate` の **variables**（`vars.*`）から注入します
+（2026-12-08 に secrets から戻した経緯は上記「回帰ベンチの Environment `bench-gate`
+variables」と同じ。`docs/design/ci-gate-variables.md` 参照）。閾値は `env:` ブロック
+として Actions ログに表示されます。
 
-`.github/workflows/recall.yml`（`workflow_dispatch` + 週次 `schedule`。毎週月曜 04:00 UTC。`pull_request` トリガは意図的に持たせていません）は `crates/engine/tests/hybrid_recall.rs` の層 B（`#[ignore]` 付き閾値ゲート）を `make recall-regression` 経由で実行し、`HYBRID_RECALL_MIN_R20_SMALL`（小規模段 Recall@20 下限）・`HYBRID_RECALL_MIN_R20_LARGE`（大規模段 Recall@20 下限）・`HYBRID_RECALL_MIN_R100_LARGE`（大規模段 Recall@100 下限）を GitHub Environment `recall-gate` の Actions secrets（`secrets.*`）から注入します。値そのもの（spec 由来の数値基準）は本リポジトリには記載しません。各下限値は `hits@k / Σmin(k,正解集合サイズ)`（正解集合が k 件を超えるクエリがあっても頭打ちにならない、達成可能な理論上限に対する到達率）というスケールで設定してください。マージ後、リポジトリ管理者が以下を実行して設定してください（`gh api` または Settings > Environments）。`recall-regression` job 内の 3 つの gate step（hybrid・rerank・query-planning）は互いに独立に実行され、job の合否は末尾の `Evaluate recall gates` step による 3 step の AND 判定で決まります（Issue #311・`docs/design/recall-gate-independent-evaluation.md`）。
+`.github/workflows/recall.yml`（`workflow_dispatch` + 週次 `schedule`。毎週月曜 04:00 UTC。`pull_request` トリガは意図的に持たせていません）は `crates/engine/tests/hybrid_recall.rs` の層 B（`#[ignore]` 付き閾値ゲート）を `make recall-regression` 経由で実行し、`HYBRID_RECALL_MIN_R20_SMALL`（小規模段 Recall@20 下限）・`HYBRID_RECALL_MIN_R20_LARGE`（大規模段 Recall@20 下限）・`HYBRID_RECALL_MIN_R100_LARGE`（大規模段 Recall@100 下限）を GitHub Environment `recall-gate` の variables（`vars.*`）から注入します。値の正は Environment の variables で、本リポジトリには重複記載しません。各下限値は `hits@k / Σmin(k,正解集合サイズ)`（正解集合が k 件を超えるクエリがあっても頭打ちにならない、達成可能な理論上限に対する到達率）というスケールで設定してください。マージ後、リポジトリ管理者が以下を実行して設定してください（`gh api` または Settings > Environments）。`recall-regression` job 内の 3 つの gate step（hybrid・rerank・query-planning）は互いに独立に実行され、job の合否は末尾の `Evaluate recall gates` step による 3 step の AND 判定で決まります（Issue #311・`docs/design/recall-gate-independent-evaluation.md`）。
 
 > [!WARNING]
-> **workflow を一度でも実行する前に、必ず deployment branch policy（`main` のみ）付きで Environment `recall-gate` を作成してください。** 未作成のまま `recall-regression` job（`environment: recall-gate` を指定）が走ると、GitHub は branch policy なしの environment を自動作成してしまい、`main` 以外の ref からもアクセスできる状態になります。これは本 workflow が `environment` 指定でブランチ保護（実行境界）を作っている前提を崩し、`HYBRID_RECALL_MIN_*`（spec 由来の非公開閾値）が任意 ref から漏えいしうる状態に戻ってしまいます。**本リポジトリでは Environment `recall-gate` は作成済みです**（下記手順どおり branch policy `main` 付き）。
+> **workflow を一度でも実行する前に、必ず deployment branch policy（`main` のみ）付きで Environment `recall-gate` を作成してください。** 未作成のまま `recall-regression` job（`environment: recall-gate` を指定）が走ると、GitHub は branch policy なしの environment を自動作成してしまい、`main` 以外の ref からもアクセスできる状態になります。これは本 workflow が `environment` 指定でブランチ保護（実行境界）を作っている前提を崩します。**本リポジトリでは Environment `recall-gate` は作成済みです**（下記手順どおり branch policy `main` 付き）。
 
 1. Environment `recall-gate` を作成し、deployment branch policy で `main` のみに制限する（上記警告参照。**workflow の初回実行より前に行うこと**）
-2. その environment に閾値 secrets を設定する:
+2. その environment に閾値 variables を設定する:
 
    ```bash
-   gh secret set HYBRID_RECALL_MIN_R20_SMALL --env recall-gate
-   gh secret set HYBRID_RECALL_MIN_R20_LARGE --env recall-gate
-   gh secret set HYBRID_RECALL_MIN_R100_LARGE --env recall-gate
+   gh variable set HYBRID_RECALL_MIN_R20_SMALL --env recall-gate --body "<値>"
+   gh variable set HYBRID_RECALL_MIN_R20_LARGE --env recall-gate --body "<値>"
+   gh variable set HYBRID_RECALL_MIN_R100_LARGE --env recall-gate --body "<値>"
    ```
 
-3. `RERANK_RECALL_MIN_R20_LARGE`／`RERANK_RECALL_MIN_R20_IMPROVEMENT`（下記 TASK-108 参照）・`QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT`／`QUERY_PLANNING_RECALL_MIN_R20_DIRECT`／`QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED`／`QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE`（下記 TASK-112 参照）も同じ Environment `recall-gate` に設定する（strict モードは 9 変数すべてを必須とするため）
-4. `gh workflow run recall.yml --ref main` で **main を ref に指定して** 本 workflow を手動実行し、`gh run watch` で `recall-regression` job が **skip ではなく実際に実行され**、strict モード（下記）のもとで 9 変数すべてが正しく評価されて green になることを確認する（main 以外の ref を指定すると job が skip されて green に見えるため注意）。ログ中の secrets の値は Actions により自動的に `***` へマスクされる
+3. `RERANK_RECALL_MIN_R20_LARGE`（下記 TASK-108 参照）・`QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT`／`QUERY_PLANNING_RECALL_MIN_R20_DIRECT`／`QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED`／`QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE`（下記 TASK-112 参照）も同じ Environment `recall-gate` に設定する（strict モードは 8 変数すべてを必須とするため）
+4. `gh workflow run recall.yml --ref main` で **main を ref に指定して** 本 workflow を手動実行し、`gh run watch` で `recall-regression` job が **skip ではなく実際に実行され**、strict モード（下記）のもとで 8 変数すべてが正しく評価されて green になることを確認する（main 以外の ref を指定すると job が skip されて green に見えるため注意）。閾値は `env:` ブロックとしてログに表示される
 5. 疎通確認が済めば、`schedule` トリガ（週次・#168 で再追加済み）により以降は自動実行されます
 
-**secrets を設定するとゲートが有効化されます。** ローカルの `make recall-regression`（`HYBRID_RECALL_REQUIRE_THRESHOLDS` を注入しない）で未設定（GitHub Actions では空文字列に解決される repo secret も含む）のまま実行すると、`crates/engine/tests/hybrid_recall.rs` は「ゲート未設定＝明示的に対象外」を出力して成功終了します（fail-closed で塞ぐのは、設定済みの値が非数値・範囲外だった場合のみ）。
+**variables を設定するとゲートが有効化されます。** ローカルの `make recall-regression`（`HYBRID_RECALL_REQUIRE_THRESHOLDS` を注入しない）で未設定（GitHub Actions では空文字列に解決される未設定の variable も含む）のまま実行すると、`crates/engine/tests/hybrid_recall.rs` は「ゲート未設定＝明示的に対象外」を出力して成功終了します（fail-closed で塞ぐのは、設定済みの値が非数値・範囲外だった場合のみ）。
 
-**`recall.yml` は strict モードで実行されます**: `recall.yml` は Run step で `HYBRID_RECALL_REQUIRE_THRESHOLDS=1` を常に注入します。この strict モードでは `HYBRID_RECALL_MIN_*` の未設定（environment 作成漏れ・secret 名の誤り・secret の誤削除を含む）も非数値・範囲外と同様に fail-closed でテスト失敗とします。strict モードなしだと「一度も評価していない run」が「基準を満たした run」と同じ green になってしまうため（`crates/engine/tests/hybrid_recall.rs::resolve_gate_threshold` 参照。PR #147 codex-review P1 継続指摘対応）。**`schedule`（週次・#168 で再追加済み）が無人実行で正しく評価されるよう、マージ後は必ず `workflow_dispatch` で strict モードのもとで疎通確認してください**（手順 4 参照）。
+**`recall.yml` は strict モードで実行されます**: `recall.yml` は Run step で `HYBRID_RECALL_REQUIRE_THRESHOLDS=1` を常に注入します。この strict モードでは `HYBRID_RECALL_MIN_*` の未設定（environment 作成漏れ・variable 名の誤り・variable の誤削除を含む）も非数値・範囲外と同様に fail-closed でテスト失敗とします。strict モードなしだと「一度も評価していない run」が「基準を満たした run」と同じ green になってしまうため（`crates/engine/tests/hybrid_recall.rs::resolve_gate_threshold` 参照。PR #147 codex-review P1 継続指摘対応）。**`schedule`（週次・#168 で再追加済み）が無人実行で正しく評価されるよう、マージ後は必ず `workflow_dispatch` で strict モードのもとで疎通確認してください**（手順 4 参照）。
 
-**`pull_request` トリガを持たせない理由（spec 機密保持が優先）**: `pull_request` で起動する job は PR 側の untrusted なコード（Makefile・テストコード含む）を checkout して実行するため、もし層 B を PR トリガにすると、PR がコードを書き換えて `HYBRID_RECALL_MIN_*`（spec 由来の非公開閾値）を標準出力へ書き出すだけで public な Actions ログから spec の数値基準を取得できてしまいます（`.claude/rules/spec-confidentiality.md` の P0 違反）。そのため層 B は既定ブランチの trusted なコードのみが走る `workflow_dispatch`・`schedule`（週次。#168 で再追加済み）に限定し、**PR のマージ判定は層 A（spec 数値を含まない public な固定値回帰。`.github/workflows/ci.yml` の `cargo test` で PR ごとに常時実行）が担う**、という役割分担にしています（`docs/design/hybrid-recall-regression.md` 参照）。決定的コーパスでの回帰トラッキング自体（層 A・固定値アサーション）は `make ci`（`cargo test`）に含まれており、こちらは repo secrets 不要です。
+**`pull_request` トリガを持たせない理由（spec 機密保持が優先）**: `pull_request` で起動する job は PR 側の untrusted なコード（Makefile・テストコード含む）を checkout して実行するため、もし層 B を PR トリガにすると、PR がコードを書き換えて `HYBRID_RECALL_MIN_*`（spec 由来の非公開閾値）を標準出力へ書き出すだけで public な Actions ログから spec の数値基準を取得できてしまいます（`.claude/rules/spec-confidentiality.md` の P0 違反。閾値を secrets で秘匿していた時期の理由で、2026-12-08 以降は当たりませんが、トリガ構成は据え置いています）。そのため層 B は既定ブランチの trusted なコードのみが走る `workflow_dispatch`・`schedule`（週次。#168 で再追加済み）に限定し、**PR のマージ判定は層 A（spec 数値を含まない public な固定値回帰。`.github/workflows/ci.yml` の `cargo test` で PR ごとに常時実行）が担う**、という役割分担にしています（`docs/design/hybrid-recall-regression.md` 参照）。決定的コーパスでの回帰トラッキング自体（層 A・固定値アサーション）は `make ci`（`cargo test`）に含まれており、こちらは閾値の variables 不要です。
 
-**閾値 secrets は repo レベルではなく Environment `recall-gate` に置きます**: `workflow_dispatch` は本来任意の ref を選んで起動でき、選択した ref の workflow YAML がそのまま実行されます。そのため `if: github.ref == 'refs/heads/main'`・`checkout ref: main` のような YAML 内の条件だけでは実行境界になりません——write 権限者が別ブランチでこのガードを外した `recall.yml` を push して `workflow_dispatch` すれば、そのブランチの YAML が実行されてしまうためです。加えて repo レベルの Actions secrets はどのブランチのどの workflow からも参照できるため、YAML 内の条件式では閾値の参照そのものを防げません。そこで閾値は repo レベルではなく Environment `recall-gate`（deployment branch policy で `main` のみに制限）の secrets として設定し、`recall-regression` job に `environment: recall-gate` を指定します。main 以外の ref から起動した run は environment `recall-gate` にアクセスできないため、別ブランチの改変 YAML から `if`／`checkout ref` を外して `workflow_dispatch` したとしても閾値を取得できません。`if: github.ref == 'refs/heads/main'`・`checkout ref: main` は environment 保護に対する defense-in-depth として維持しています。
+**閾値は repo レベルではなく Environment `recall-gate` に置きます**: `workflow_dispatch` は本来任意の ref を選んで起動でき、選択した ref の workflow YAML がそのまま実行されます。そのため `if: github.ref == 'refs/heads/main'`・`checkout ref: main` のような YAML 内の条件だけでは実行境界になりません——write 権限者が別ブランチでこのガードを外した `recall.yml` を push して `workflow_dispatch` すれば、そのブランチの YAML が実行されてしまうためです。加えて repo レベルの secrets・variables はどのブランチのどの workflow からも参照できるため、YAML 内の条件式では閾値の参照そのものを防げません。そこで閾値は repo レベルではなく Environment `recall-gate`（deployment branch policy で `main` のみに制限）の variables として設定し、`recall-regression` job に `environment: recall-gate` を指定します。main 以外の ref から起動した run は environment `recall-gate` にアクセスできないため、別ブランチの改変 YAML から `if`／`checkout ref` を外して `workflow_dispatch` したとしても閾値を取得できません。`if: github.ref == 'refs/heads/main'`・`checkout ref: main` は environment 保護に対する defense-in-depth として維持しています。
 
-### リランキング効果測定 Recall 閾値ゲートの repo secrets（TASK-108）
+### リランキング効果測定 Recall 閾値ゲートの Environment `recall-gate` variables（TASK-108）
 
-`.github/workflows/recall.yml` の同一 `recall-regression` job は、上記に続けて `crates/engine/tests/rerank_recall.rs` の層 B（`#[ignore]` 付き閾値ゲート）も `make rerank-regression` 経由で実行します。この rerank step は hybrid step とは独立に評価され（Issue #311）、hybrid が fail していても実行されます。`RERANK_RECALL_MIN_R20_LARGE`（リランキング後の最終 Recall@20 の絶対下限）・`RERANK_RECALL_MIN_R20_IMPROVEMENT`（baseline＝リランキングなしからの改善幅の下限）を同じ Environment `recall-gate` の Actions secrets（`secrets.*`）から注入します。値そのもの（spec 由来の数値基準）は本リポジトリには記載しません。設計・実測経緯は `docs/design/rerank-recall-regression.md` を参照してください。Environment `recall-gate` は上記手順ですでに作成済みのため、追加で行うのは secrets の設定のみです。`recall.yml` は `workflow_dispatch` / `schedule` の両方で strict モード（`RERANK_RECALL_REQUIRE_THRESHOLDS=1`）で実行されるため、上記 9 変数がすべて揃っていない場合は fail-closed でテスト失敗になります。
-
-```bash
-gh secret set RERANK_RECALL_MIN_R20_LARGE --env recall-gate
-gh secret set RERANK_RECALL_MIN_R20_IMPROVEMENT --env recall-gate
-```
-
-挙動（opt-in・strict モード・`pull_request` 非対応の理由）は上記「Recall 回帰ハーネスの repo secrets」と同一です。ローカルの `make rerank-regression`（`RERANK_RECALL_REQUIRE_THRESHOLDS` を注入しない）で未設定のまま実行すると「ゲート未設定＝明示的に対象外」を出力して成功終了し、`recall.yml` からの実行（`RERANK_RECALL_REQUIRE_THRESHOLDS=1` を常時注入）では未設定も fail-closed でテスト失敗とします。出力は対象名と pass/fail のみで、実測値は上記と同じ `RECALL_VERBOSE=1` opt-in でのみ確認できます。
-
-### クエリ展開の受け入れ基準 Recall 閾値ゲートの repo secrets（TASK-112）
-
-`.github/workflows/recall.yml` の同一 `recall-regression` job は、上記に続けて `crates/engine/tests/query_planning_recall.rs` の層 B（`#[ignore]` 付き閾値ゲート）も `make query-planning-regression` 経由で実行します。この query-planning step も hybrid・rerank の各 step とは独立に評価され（Issue #311）、上流の step が fail していても実行されます。`QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT`（`intent` カテゴリ＝コーパス語彙と重ならない言い換えクエリの、展開なしからの Recall@20 改善幅の下限）・`QUERY_PLANNING_RECALL_MIN_R20_DIRECT`（`direct` カテゴリ＝コーパス語彙と一致するクエリの、展開ありの Recall@20 絶対下限）・`QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED`（`NoisyLlmClient`〔非 oracle・劣化展開品質〕による `intent` カテゴリの Recall@20 改善幅下限。既存 2 変数を非 oracle スタブへ流用すると誤検知することが実測で確認されたため独立に追加した変数。`docs/design/query-planning-recall-regression.md` 参照）・`QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE`（TASK-113・PLAN-3。数万チャンク規模の大規模段における `direct` カテゴリの Recall@20 絶対下限。小規模段の `QUERY_PLANNING_RECALL_MIN_R20_DIRECT` とは別コーパス規模・別変数として独立に評価する）を同じ Environment `recall-gate` の Actions secrets（`secrets.*`）から注入します。値そのもの（spec 由来の数値基準）は本リポジトリには記載しません。設計・実測経緯は `docs/design/query-planning-recall-regression.md` を参照してください。Environment `recall-gate` は上記手順ですでに作成済みのため、追加で行うのは secrets の設定のみです。`recall.yml` は `workflow_dispatch` / `schedule` の両方で strict モード（`QUERY_PLANNING_RECALL_REQUIRE_THRESHOLDS=1`）で実行されるため、上記 9 変数がすべて揃っていない場合は fail-closed でテスト失敗になります。
+`.github/workflows/recall.yml` の同一 `recall-regression` job は、上記に続けて `crates/engine/tests/rerank_recall.rs` の層 B（`#[ignore]` 付き閾値ゲート）も `make rerank-regression` 経由で実行します。この rerank step は hybrid step とは独立に評価され（Issue #311）、hybrid が fail していても実行されます。`RERANK_RECALL_MIN_R20_LARGE`（リランキング後の最終 Recall@20 の絶対下限）を同じ Environment `recall-gate` の variables（`vars.*`）から注入します。baseline＝リランキングなしからの改善幅（旧 `RERANK_RECALL_MIN_R20_IMPROVEMENT`）は SEARCH-7 改訂（2026-08-31）で informational へ降格しており、ゲートとしては注入しません（廃止）。設計・実測経緯は `docs/design/rerank-recall-regression.md` を参照してください。Environment `recall-gate` は上記手順ですでに作成済みのため、追加で行うのは variables の設定のみです。`recall.yml` は `workflow_dispatch` / `schedule` の両方で strict モード（`RERANK_RECALL_REQUIRE_THRESHOLDS=1`）で実行されるため、上記 8 変数がすべて揃っていない場合は fail-closed でテスト失敗になります。
 
 ```bash
-gh secret set QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT --env recall-gate
-gh secret set QUERY_PLANNING_RECALL_MIN_R20_DIRECT --env recall-gate
-gh secret set QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED --env recall-gate
-gh secret set QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE --env recall-gate
+gh variable set RERANK_RECALL_MIN_R20_LARGE --env recall-gate --body "<値>"
 ```
 
-挙動（opt-in・strict モード・`pull_request` 非対応の理由）は上記「Recall 回帰ハーネスの repo secrets」と同一です。ローカルの `make query-planning-regression`（`QUERY_PLANNING_RECALL_REQUIRE_THRESHOLDS` を注入しない）で未設定のまま実行すると「ゲート未設定＝明示的に対象外」を出力して成功終了し、`recall.yml` からの実行（`QUERY_PLANNING_RECALL_REQUIRE_THRESHOLDS=1` を常時注入）では未設定も fail-closed でテスト失敗とします。出力は対象名と pass/fail のみで、実測値は上記と同じ `RECALL_VERBOSE=1` opt-in でのみ確認できます。
+挙動（opt-in・strict モード・`pull_request` 非対応の理由）は上記「Recall 回帰ハーネスの Environment `recall-gate` variables」と同一です。ローカルの `make rerank-regression`（`RERANK_RECALL_REQUIRE_THRESHOLDS` を注入しない）で未設定のまま実行すると「ゲート未設定＝明示的に対象外」を出力して成功終了し、`recall.yml` からの実行（`RERANK_RECALL_REQUIRE_THRESHOLDS=1` を常時注入）では未設定も fail-closed でテスト失敗とします。出力は対象名と pass/fail のみで、実測値は上記と同じ `RECALL_VERBOSE=1` opt-in でのみ確認できます。
+
+### クエリ展開の受け入れ基準 Recall 閾値ゲートの Environment `recall-gate` variables（TASK-112）
+
+`.github/workflows/recall.yml` の同一 `recall-regression` job は、上記に続けて `crates/engine/tests/query_planning_recall.rs` の層 B（`#[ignore]` 付き閾値ゲート）も `make query-planning-regression` 経由で実行します。この query-planning step も hybrid・rerank の各 step とは独立に評価され（Issue #311）、上流の step が fail していても実行されます。`QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT`（`intent` カテゴリ＝コーパス語彙と重ならない言い換えクエリの、展開なしからの Recall@20 改善幅の下限）・`QUERY_PLANNING_RECALL_MIN_R20_DIRECT`（`direct` カテゴリ＝コーパス語彙と一致するクエリの、展開ありの Recall@20 絶対下限）・`QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED`（`NoisyLlmClient`〔非 oracle・劣化展開品質〕による `intent` カテゴリの Recall@20 改善幅下限。既存 2 変数を非 oracle スタブへ流用すると誤検知することが実測で確認されたため独立に追加した変数。`docs/design/query-planning-recall-regression.md` 参照）・`QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE`（TASK-113・PLAN-3。数万チャンク規模の大規模段における `direct` カテゴリの Recall@20 絶対下限。小規模段の `QUERY_PLANNING_RECALL_MIN_R20_DIRECT` とは別コーパス規模・別変数として独立に評価する）を同じ Environment `recall-gate` の variables（`vars.*`）から注入します。値の正は Environment の variables です。設計・実測経緯は `docs/design/query-planning-recall-regression.md` を参照してください。Environment `recall-gate` は上記手順ですでに作成済みのため、追加で行うのは variables の設定のみです。`recall.yml` は `workflow_dispatch` / `schedule` の両方で strict モード（`QUERY_PLANNING_RECALL_REQUIRE_THRESHOLDS=1`）で実行されるため、上記 8 変数がすべて揃っていない場合は fail-closed でテスト失敗になります。
+
+```bash
+gh variable set QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT --env recall-gate --body "<値>"
+gh variable set QUERY_PLANNING_RECALL_MIN_R20_DIRECT --env recall-gate --body "<値>"
+gh variable set QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED --env recall-gate --body "<値>"
+gh variable set QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE --env recall-gate --body "<値>"
+```
+
+挙動（opt-in・strict モード・`pull_request` 非対応の理由）は上記「Recall 回帰ハーネスの Environment `recall-gate` variables」と同一です。ローカルの `make query-planning-regression`（`QUERY_PLANNING_RECALL_REQUIRE_THRESHOLDS` を注入しない）で未設定のまま実行すると「ゲート未設定＝明示的に対象外」を出力して成功終了し、`recall.yml` からの実行（`QUERY_PLANNING_RECALL_REQUIRE_THRESHOLDS=1` を常時注入）では未設定も fail-closed でテスト失敗とします。出力は対象名と pass/fail のみで、実測値は上記と同じ `RECALL_VERBOSE=1` opt-in でのみ確認できます。
 
 ### ANN opt-in 時の Recall ゲート実測（Issue #412）
 
