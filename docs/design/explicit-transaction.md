@@ -5180,3 +5180,11 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - 既存の拒否固定のうち `RENAME COLUMN` を `removed` の作成手段にしていたものは、`RENAME TO` の往復（改名先が確定済みで `removed`）へ付け替え（`tracked: #3784`）。`sql3552` の 2 テストは受理の挙動へ更新した。
 - 変異確認: `renamed_acl_writer` から `column_renamed` を外すと `sql3783_acl` の 2 テストが失敗する。
 - 既知の差・未検証: 依存オブジェクト（CHECK・生成列・索引・外部キー・ポリシー・トリガ）の網羅表、3 テナントの越境、可視性、中断・世代キャッシュ、拡張クエリ・wire の固定、PG17 実機照合は本記録の範囲では未固定（後続で追加）。
+
+## #4119 の実装記録（Tx 内の SCHEMA 配下の `RENAME TO`・`DROP CONSTRAINT` の中断の固定。SQL-80・TABLE-27 のポインタ）
+
+- テスト: `crates/engine/tests/sql_t40_up/sql4119_schema_rename_drop_constraint_cancel.rs`。`RENAME TO`・CHECK・UNIQUE・FK の `DROP CONSTRAINT` を、確認点の N 回目（statement timeout 相当）・poll の N 回目（user request）・既に過ぎた期限で中断する。
+- 各位置で固定すること: `57014`、Tx が `Failed`、`ROLLBACK TO` で復帰、旧名・制約・二次索引・FK の観測が中断前と一致（部分適用なし）、同じ Tx での再送が中断なしの結果と一致、次の Tx での再実行の確定後が autocommit の基準の世界と一致、2 系統の文言が潰れない、エラー文言にテナント ID が現れない。
+- 実測（alice・bob・carol の 3 テナントがある世界）: 確認点・poll の総数は `RENAME TO` が (283, 20)、CHECK が (21, 10)、UNIQUE が (38, 18)、FK が (39, 18)。到達する確認点の集合は同ファイルの `pin` で固定。総数は他テナントの行の走査で増えるため、他テナントの有無の比較は到達する確認点の集合・文言・確定後で行う。
+- 束ねる理由: 位置は回数で決まり、時間・sleep に依存しない（前例: `sql4047_cancel.rs` ほか）。実時間が要る単独バイナリは置かない。
+- 対象外: 中断の仕組みの変更。public の表・SEQUENCE の `RENAME TO` の後の参照の中断掃引・世代キャッシュ再利用（#3782 の分）は未実施。
