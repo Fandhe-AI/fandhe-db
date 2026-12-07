@@ -571,26 +571,9 @@ pub(super) fn check_post_ddl_describe(
     if txn.has_ddl() && txn.ddl_schema_relations_dropped() {
         check_post_ddl_statement(session, txn, parsed)?;
     }
-    // Issue #4032: SCHEMA 配下へ表・型を作った Tx の Describe は確定済みカタログの列を公告しうるため、DDL・Tx 制御・
-    // `SET`/`SHOW` 以外を拒否する（簡易クエリは writer で解決するが、拡張クエリは閉じたまま。fail-closed）。
+    // Issue #4033: SCHEMA 配下へ表・型を作った Tx の Describe も Execute と同じ判定を通す（Execute が拒否する形の列を公告しない）。
     if txn.has_ddl() && txn.ddl_schema_added_then_populated() {
-        let inner = parsed.peel_session_route();
-        let allowed = match inner {
-            ParsedSql::CreateSchema(_)
-            | ParsedSql::DropSchema(_)
-            | ParsedSql::AlterSchema(_)
-            | ParsedSql::CreateTable(_)
-            | ParsedSql::CreateType(_)
-            | ParsedSql::Transaction(_)
-            | ParsedSql::SetTransaction(_) => true,
-            ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
-            _ => false,
-        };
-        if !allowed {
-            return Err(SqlSurfaceError::transaction_feature_not_supported(
-                "this statement is not supported after SCHEMA DDL inside a transaction block yet",
-            ));
-        }
+        check_post_ddl_statement(session, txn, parsed)?;
     }
     if !txn.has_ddl() || !describe_rejected_after_ddl_form(parsed) {
         return Ok(());
@@ -725,7 +708,7 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         | ParsedSql::Delete(_)
         | ParsedSql::Truncate(_)
         // Issue #3749: 同じ Tx で足した SCHEMA の配下への `CREATE TABLE`・`CREATE TYPE`（ENUM）。作成先の解決は
-        // 解析段・実行腕とも共有 write txn から引く（`EngineCore::schema_added_creation_src`）。作成後は SCHEMA が
+        // 解析段・実行腕とも共有 write txn から引く（`EngineCore::schema_added_path_src`）。作成後は SCHEMA が
         // 空でなくなるため、後続文は `schema_added_then_populated` の印で絞る（`check_post_ddl_statement`）。
         | ParsedSql::CreateTable(_)
         | ParsedSql::CreateType(_)
@@ -1353,7 +1336,8 @@ fn usage_only_extended_allows(
 /// - 版の食い違い: Bind 時の Tx の版が現在と違う（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）。準備済み文を
 ///   持たない portal（`prepared` が `None`）は、DDL 済みの Tx では食い違いとみなす（fail-closed）。
 /// - ACL の照会が要る主体の文（[`check_extended_enforced_after_ddl`]。運用者権限つきの主体は対象外。Issue #3744）。
-/// - SCHEMA 配下の関係を作った Tx（Issue #3607。Bind が確定済みカタログで名前を再解決するため）。
+/// - 版が一致する portal は、SCHEMA 配下の関係を作った Tx でも閉じない（Issue #4033。Parse・Bind・Describe が write txn と
+///   重ね見で解決するため。受理の範囲は [`check_post_ddl_statement`]）。
 ///
 /// 拒否の文言は、一時表の経路の文の版の食い違い・Bind し直しを促す版の食い違い・元の判定の 3 種。
 ///
@@ -1367,6 +1351,29 @@ pub(super) fn check_prepared_portal_after_ddl(
 ) -> Result<(), SqlSurfaceError> {
     check_prepared_portal_after_ddl_inner(session, txn, prepared, parsed)?;
     check_simple_query_only_after_ddl(session, txn, parsed)
+}
+
+/// トークン列が SEQUENCE の関数（`nextval`・`currval`・`setval`・`lastval`）を呼ぶか。
+fn uses_sequence_function(tokens: &[crate::sql::lexer::Token]) -> bool {
+    use crate::sql::lexer::Token;
+    tokens.windows(2).any(|w| {
+        matches!(w, [Token::Ident(name), Token::Punct('(')]
+            if ["nextval", "currval", "setval", "lastval"]
+                .iter()
+                .any(|k| name.eq_ignore_ascii_case(k)))
+    })
+}
+
+/// 拡張クエリの `COPY` を、SCHEMA 配下の関係を作った Tx（`schema_relations_created`・`schema_added_then_populated`）で
+/// 閉じる（Issue #4033。受け皿は #4034）。拡張 `COPY` の宛先の再解決は確定済みカタログを引くため、固定文言の `0A000`。
+pub(super) fn check_extended_copy_after_schema_creation(
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+) -> Result<(), SqlSurfaceError> {
+    if txn.ddl_schema_relations_created() || txn.ddl_schema_added_then_populated() {
+        return check_extended_execute_after_ddl(txn, parsed, true);
+    }
+    Ok(())
 }
 
 /// [`check_prepared_portal_after_ddl`] の版・ACL・SCHEMA 配下の関係の判定本体。
@@ -1397,23 +1404,17 @@ fn check_prepared_portal_after_ddl_inner(
         ));
     }
     let enforced = check_extended_enforced_after_ddl(session, txn, parsed);
+    // 版が一致する portal は、Parse・Bind・Describe が簡易クエリと同じ読み取り源（write txn と重ね見）で解決済みのため、
+    // SCHEMA 配下の関係の作成だけでは閉じない（受理の範囲は `check_post_ddl_statement` が簡易クエリと共有する。Issue #4033）。
+    // 未修飾の SEQUENCE 名（`nextval('q')` 等）の実行時の解決は write txn を読まないため、SCHEMA 配下の関係を作った Tx では
+    // 閉じたままにする（`public` の同名の SEQUENCE を進める fail-open を防ぐ。受け皿は #3700）。
+    let sequence_call_after_creation = (txn.ddl_schema_relations_created()
+        || txn.ddl_schema_added_then_populated())
+        && prepared.is_some_and(|p| uses_sequence_function(&p.tokens));
     if !(stale
         || enforced.is_err()
-        || txn.ddl_schema_relations_created()
         || txn.ddl_schema_relations_dropped()
-        // Issue #4032: 簡易クエリは writer で解決するが、拡張の Bind・Describe は確定済みカタログで解決するため閉じる。
-        || txn.ddl_schema_added_then_populated())
-    {
-        return Ok(());
-    }
-    // Issue #4028: Bind が最新で SCHEMA の DDL・関係の DROP を伴わない Tx が SCHEMA 配下の関係を作っただけなら、
-    // 関係を対象にするトリガ・権限・ポリシー・行セキュリティの DDL は Parse が write txn で名前を解決済みで、
-    // 実行も write txn の上で判定し直す。簡易クエリと受理をそろえる（ACL の照会が要る主体は上の判定で拒否済み）。
-    if !stale
-        && enforced.is_ok()
-        && !txn.ddl_schema_changed()
-        && !txn.ddl_schema_relations_dropped()
-        && is_writer_resolved_security_ddl(parsed.peel_session_route())
+        || sequence_call_after_creation)
     {
         return Ok(());
     }
@@ -1439,20 +1440,6 @@ fn check_prepared_portal_after_ddl_inner(
             },
         ),
     }
-}
-
-/// Parse が共有 write txn で対象の名前を解決する権限・ポリシー・トリガ・行セキュリティの DDL か（Issue #4028）。
-fn is_writer_resolved_security_ddl(parsed: &ParsedSql) -> bool {
-    matches!(
-        parsed,
-        ParsedSql::GrantRevoke(_)
-            | ParsedSql::CreatePolicy(_)
-            | ParsedSql::AlterPolicy(_)
-            | ParsedSql::DropPolicy(_)
-            | ParsedSql::CreateTrigger(_)
-            | ParsedSql::DropTrigger(_)
-            | ParsedSql::AlterTable(crate::sql::allowlist::ValidatedAlterTable::RowSecurity(_))
-    )
 }
 
 /// 非永続の振り分けで包まれた `UPDATE ... FROM`・`DELETE ... USING` か（Issue #3970。版ゲートの除外対象）。

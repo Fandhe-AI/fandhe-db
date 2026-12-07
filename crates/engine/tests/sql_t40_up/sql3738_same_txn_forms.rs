@@ -212,26 +212,11 @@ fn truncate_sees_a_schema_child_created_in_the_same_txn() {
     assert_eq!(o.simple.0.stmts, want);
     assert_eq!(o.simple.0.probes, ["", "", ""]);
     assert_eq!(o.simple.0.after, ["", "", ""]);
-    // 拡張クエリ: 固定文言（名前・存在を含まない）で拒否し、COMMIT の後に TRUNCATE の痕跡が無い（`s.pq` は 1 行のまま）。
-    let fixed = "0A000: not supported inside an explicit transaction: this statement is not supported after creating a relation inside a schema in a transaction block yet [Failed]";
-    assert_eq!(
-        o.ext.0.stmts,
-        [
-            "Savepoint [InTransaction]",
-            fixed,
-            "Rollback [InTransaction]",
-            fixed
-        ]
-    );
-    assert_eq!(
-        o.ext.0.after,
-        ["", "probe failed: 42P01: undefined table: s.kid", "1"]
-    );
+    // 拡張クエリも簡易クエリと同じ結果で、COMMIT の後の痕跡も同じ（Issue #4033）。
+    assert_eq!(o.ext.0, o.simple.0);
 }
 
-/// 同じ Tx で作った SCHEMA 配下の表自身が対象の `TRUNCATE s.n, s.t`（`s.t` の文トリガが発火）。簡易クエリは基準と一致。拡張クエリは
-/// 前項と同じ固定文言の `0A000`。
-// tracked: #3700
+/// 同じ Tx で作った SCHEMA 配下の表自身が対象の `TRUNCATE s.n, s.t`（`s.t` の文トリガが発火）。簡易クエリも拡張クエリも基準と一致する（Issue #4033）。
 #[test]
 fn truncate_of_a_schema_table_created_in_the_same_txn() {
     let o = run(
@@ -242,12 +227,7 @@ fn truncate_of_a_schema_table_created_in_the_same_txn() {
         &[ATTR, "SELECT id FROM s.n", "SELECT id FROM s.t"],
     );
     assert_eq!(o.simple.0, o.simple.1);
-    assert_eq!(o.ext.0.stmts.len(), 1);
-    assert!(
-        o.ext.0.stmts[0].starts_with("0A000: not supported inside an explicit transaction: this statement is not supported after creating a relation inside a schema"),
-        "{:?}",
-        o.ext.0.stmts
-    );
+    assert_eq!(o.ext.0, o.simple.0);
     assert_eq!(o.ext.1, o.simple.1);
     let got = &o.simple.0;
     assert!(got.stmts[0].starts_with("Truncate("), "{:?}", got.stmts);

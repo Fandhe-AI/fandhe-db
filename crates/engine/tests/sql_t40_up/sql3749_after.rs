@@ -1,5 +1,5 @@
 //! 同じ Tx で `CREATE SCHEMA s` の配下へ表・型を作った後の境界（SQL-80・TABLE-27 のポインタ、Issue #3749。親 #3700）の結合テスト。
-//! 作成後の簡易クエリは受理し（Issue #4032）、拡張クエリ・列挙外の DDL は固定文言の `0A000` で閉じること、
+//! 作成後の簡易クエリ（Issue #4032）・拡張クエリ（Issue #4033）は受理し、列挙外の DDL は固定文言の `0A000` で閉じること、
 //! 巻き戻し（ROLLBACK・`ROLLBACK TO`・内部 ID の再利用）、越境（alice・bob・carol）と未コミットの不可視性を固定する。
 
 use crate::sql3748_common::{
@@ -9,31 +9,12 @@ use crate::sql3748_common::{
 const T_DEF: &str = "(id BIGINT PRIMARY KEY, body TEXT)";
 const FIXED: &str = "0A000|not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 
-/// 作成後も簡易クエリで閉じる DDL。存在しない名前を含め、文言が対象の有無で変わらないことも見る。
+/// 作成後も簡易クエリ・拡張クエリで閉じる DDL。存在しない名前を含め、文言が対象の有無で変わらないことも見る。
 const SIMPLE_CLOSED: &[&str] = &[
     "DROP TABLE t",
     "DROP TABLE nosuch_x",
     "ALTER TABLE t ADD COLUMN c INT",
     "ALTER TABLE nosuch_x ADD COLUMN c INT",
-    "CREATE INDEX ix_x ON t (body)",
-    "CREATE VIEW vv AS SELECT id FROM t",
-];
-
-/// 作成後に拡張クエリで閉じる後続文。修飾・未修飾・`public`・存在しない名前を並べる。
-const CLOSED: &[&str] = &[
-    "SELECT id, body FROM t ORDER BY id",
-    "SELECT id, body FROM s.t",
-    "DROP TABLE t",
-    "DROP TABLE nosuch_x",
-    "ALTER TABLE t ADD COLUMN c INT",
-    "ALTER TABLE nosuch_x ADD COLUMN c INT",
-    "INSERT INTO t (id, body) VALUES (50, 'x')",
-    "INSERT INTO s.t (id, body) VALUES (50, 'x')",
-    "UPDATE t SET body = 'x'",
-    "DELETE FROM t WHERE id = 1",
-    "TRUNCATE t",
-    "EXPLAIN SELECT id FROM t",
-    "INSERT INTO t (id, body) SELECT id, body FROM s0.t",
     "CREATE INDEX ix_x ON t (body)",
     "CREATE VIEW vv AS SELECT id FROM t",
 ];
@@ -50,8 +31,7 @@ macro_rules! populated_tx {
     };
 }
 
-/// 表・型を作った後の拡張クエリ（と簡易クエリの DDL）は固定文言の `0A000`。文言は対象の有無に依らず同一で、内部キー `#<id>` を含まない。
-// tracked: #4033
+/// 表・型を作った後の列挙外の DDL は、簡易クエリも拡張クエリも固定文言の `0A000`。文言は対象の有無に依らず同一で、内部キー `#<id>` を含まない。
 #[test]
 fn statements_after_populating_the_new_schema_are_closed_with_a_fixed_message() {
     for ddl in [
@@ -59,16 +39,7 @@ fn statements_after_populating_the_new_schema_are_closed_with_a_fixed_message() 
         "CREATE TYPE s.e AS ENUM ('a')".to_string(),
     ] {
         for entry in [Entry::Simple, Entry::Extended] {
-            let list: &[&str] = if entry == Entry::Simple {
-                SIMPLE_CLOSED
-            } else {
-                CLOSED
-            };
-            for stmt in list {
-                // 型だけを作った Tx には `s.t` が無い（存在しない対象の名前解決の失敗は閉じる判定より先に返る）。
-                if ddl.contains("TYPE") && stmt.contains("s.t") {
-                    continue;
-                }
+            for stmt in SIMPLE_CLOSED {
                 populated_tx!(core, s, txn, "sql3749-closed", &ddl);
                 let r = match entry {
                     Entry::Simple => tx_as(&core, "alice", &mut s, &mut txn, stmt),
@@ -82,8 +53,7 @@ fn statements_after_populating_the_new_schema_are_closed_with_a_fixed_message() 
     }
 }
 
-/// 作成の前後とも簡易クエリは受理し、作成の後は `search_path` の先頭の `s` へ解決される。拡張クエリは作成の後だけ閉じる。
-// tracked: #4033
+/// 作成の前後とも簡易クエリ・拡張クエリは受理し、作成の後は `search_path` の先頭の `s` へ解決される。
 #[test]
 fn the_gate_closes_only_after_the_first_creation() {
     let (core, _g) = base_world("sql3749-gate", true);
@@ -110,10 +80,10 @@ fn the_gate_closes_only_after_the_first_creation() {
         &mut txn,
         "SELECT id FROM t",
     ));
-    assert!(v.starts_with(FIXED), "{v}");
+    assert_eq!(v, "rows []");
 }
 
-/// 作成の後の簡易クエリの DML は `s` へ向かい、`public`・既存 SCHEMA の行は変わらず、`SET`・`SHOW`・SCHEMA の DDL・追加の作成は通る。
+/// 作成の後の DML は簡易クエリも拡張クエリも `s` へ向かい、`public`・既存 SCHEMA の行は変わらず、`SET`・`SHOW`・SCHEMA の DDL・追加の作成は通る。
 #[test]
 fn the_closed_gate_leaves_other_rows_untouched_and_keeps_creations_open() {
     let (core, _g) = base_world("sql3749-untouched", true);
@@ -135,8 +105,10 @@ fn the_closed_gate_leaves_other_rows_untouched_and_keeps_creations_open() {
         "UPDATE t SET body = 'q'",
     ] {
         tx_ok(&core, &mut s, &mut txn, "SAVEPOINT b");
-        let v = verdict(&wire_ext(&core, "alice", &mut s, &mut txn, stmt));
-        assert!(v.starts_with(FIXED), "{stmt}: {v}");
+        let ext = verdict(&wire_ext(&core, "alice", &mut s, &mut txn, stmt));
+        tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO b");
+        let simple = verdict(&tx_as(&core, "alice", &mut s, &mut txn, stmt));
+        assert_eq!(ext, simple, "{stmt}");
         tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO b");
     }
     let v = verdict(&tx_as(
@@ -253,7 +225,7 @@ fn rollback_to_before_create_schema_removes_everything_and_the_mark_stays() {
     ));
     assert!(v.starts_with("3F000|"), "{v}");
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO a");
-    // 作り直す。印は戻らないため、作成の後の拡張クエリは閉じたまま（簡易クエリは `public.t` を読む）。
+    // 作り直す。印は戻らないが、作成の後の拡張クエリは簡易クエリと同じく受理する。
     tx_ok(&core, &mut s, &mut txn, "CREATE SCHEMA s");
     tx_ok(
         &core,
@@ -271,13 +243,13 @@ fn rollback_to_before_create_schema_removes_everything_and_the_mark_stays() {
         &mut txn,
         "SELECT id FROM t",
     ));
-    assert!(v.starts_with(FIXED), "{v}");
+    assert_eq!(v, "rows [[SignedInteger(1)], [SignedInteger(2)]]");
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO b");
     tx_ok(&core, &mut s, &mut txn, "COMMIT");
     assert!(read(&core, "alice", "SELECT id FROM s.t").starts_with("rows"));
 }
 
-/// 作成の後の savepoint への `ROLLBACK TO` は作成だけを取り消す（SCHEMA は残る）。印は戻らず拡張クエリは閉じたまま。
+/// 作成の後の savepoint への `ROLLBACK TO` は作成だけを取り消す（SCHEMA は残る）。印は戻らないが拡張クエリは簡易クエリと同じく受理する。
 #[test]
 fn rollback_to_after_create_schema_removes_only_the_creation() {
     let (core, _g) = base_world("sql3749-rbto2", true);
@@ -310,7 +282,7 @@ fn rollback_to_after_create_schema_removes_only_the_creation() {
         &mut txn,
         "SELECT id FROM t",
     ));
-    assert!(v.starts_with(FIXED), "{v}");
+    assert_eq!(v, "rows [[SignedInteger(1)], [SignedInteger(2)]]");
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO b");
     tx_ok(&core, &mut s, &mut txn, "COMMIT");
     assert!(read(&core, "alice", "SELECT id FROM s.t").starts_with("rows"));

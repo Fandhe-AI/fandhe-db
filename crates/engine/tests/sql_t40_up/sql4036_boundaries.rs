@@ -18,21 +18,23 @@ fn extended_data_modifying_cte_and_setval_match_the_oracle() {
     }
 }
 
-/// 拡張クエリの CTAS は、作成先が同じ Tx の SCHEMA になる `search_path` では `public` へ黙って作らず、固定の `0A000` で閉じる。
-// tracked: #3934
+/// 拡張クエリの CTAS は、作成先が同じ Tx の SCHEMA になる `search_path` で `public` へ黙って作らない。#4033 で拡張クエリの
+/// 解析も共有 write txn から名前を引くため、同じ DDL を autocommit で先に確定した世界（オラクル）と同じく新 SCHEMA の配下へ作る。
 #[test]
 fn extended_ctas_never_lands_in_public_when_the_path_points_at_the_new_schema() {
-    let o = run(
+    let o = same_as_oracle(
         "sql4036-ext-ctas",
-        World::Target,
         Entry::Extended,
         &[],
         &[PATH_FIRST, CTAS],
-        &["SELECT id FROM public.dst"],
+        &[
+            "SELECT id FROM s.dst ORDER BY id",
+            "SELECT id FROM public.dst",
+        ],
     );
-    assert!(o[1].starts_with("0A000|"), "{o:?}");
-    assert!(o[1].ends_with("[Failed]"), "{o:?}");
-    assert!(o[3].starts_with("42P01"), "{o:?}");
+    assert!(o[1].starts_with("CreateTableAs("), "{o:?}");
+    assert!(o[3].contains("SignedInteger"), "{o:?}");
+    assert!(o[4].starts_with("42P01"), "{o:?}");
     assert!(!o[1].contains('#'), "{o:?}");
 }
 

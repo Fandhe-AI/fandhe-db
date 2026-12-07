@@ -604,7 +604,7 @@ struct TxnDdlState {
     /// 後続で緩める対象はこちらだけ。Issue #3748 で、この印だけの Tx は列挙した形（SELECT・DML・EXPLAIN・COPY）を受理する
     /// （`core/txn_ddl.rs` の `schema_added_allows`。読み手の一覧は `docs/design/explicit-transaction.md` の「#3748 の実装記録」）。`ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけで
     /// 部分的な DDL を通す経路は作らない。`WriteMarks`・`DdlMarkSnapshot` にも入れない）。
-    /// Issue #3749・#4036 で、この印だけの Tx は `CREATE TABLE`・`CREATE TYPE`・データ変更 CTE・`setval`・CTAS も受理する（作成後の拡張クエリは `schema_added_then_populated` で閉じる）。
+    /// Issue #3749・#4036 で、この印だけの Tx は `CREATE TABLE`・`CREATE TYPE`・データ変更 CTE・`setval`・CTAS も受理する（作成後の拡張クエリの受理は #4033）。
     schema_added: bool,
     /// SCHEMA を削除・改名したか、または要素つきの `CREATE SCHEMA` を積んだか（Issue #3726）。名前が消える・変わる、
     /// または SCHEMA 配下に関係・ビュー・SEQUENCE が作られるため、後続文の名前解決が食い違いうる。要素つき作成は
@@ -617,9 +617,9 @@ struct TxnDdlState {
     /// DDL の後に Parse した準備済み文が「現在の版」と一致してしまう）。進める回数は Tx の文数の上限で抑えられ
     /// `u64` を使い切れないが、念のため飽和で止める（飽和しても版を戻す経路は無い）。
     view_epoch: u64,
-    /// この Tx で SCHEMA 配下の関係（内部キー `#<id>.<name>`）を作ったか（Issue #3607）。拡張クエリの Bind での
-    /// 名前の再解決は同じ Tx の重ね見を見ないため、未修飾名が `public` の同名の表へ解決されうる。立てた後の
-    /// 拡張 Execute は Tx 制御・セッション変数の `SET`/`SHOW` 以外を `0A000` にする（fail-closed。受け皿は #3533）。
+    /// この Tx で SCHEMA 配下の関係（内部キー `#<id>.<name>`）を作ったか（Issue #3607）。立てた後の閉鎖は、拡張 `COPY`・
+    /// SEQUENCE の関数を呼ぶ拡張 Execute・照合の根拠が無い経路（stale の portal・生の `ParsedSql`）に限る（Issue #4033。
+    /// 受け皿は #4034・#3700）。それ以外の拡張クエリは簡易クエリと同じ範囲で受理する。
     /// `schema_added`・`schema_reshaped` と同じく `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
     schema_relations_created: bool,
     /// この Tx で SCHEMA 配下の ENUM 型（内部キー `#<id>.<name>`）を作ったか（Issue #3609）。`CREATE TABLE` と
@@ -637,8 +637,8 @@ struct TxnDdlState {
     schema_relations_dropped: bool,
     /// `schema_added` の後に、この Tx で作った SCHEMA の配下（内部キー `#<id>.<name>`）へ表・ENUM 型を作ったか
     /// （Issue #3749・#4032。SQL-80・TABLE-27 のポインタ）。簡易クエリの解決は `schema_added` のみの Tx なら共有
-    /// write txn から引くため、この印には依らない。印が閉じるのは拡張クエリ（Bind・Describe・Execute）だけで、
-    /// 確定済みカタログの再解決が `public` の同名の表へ落ちるのを防ぐ（受け皿は #4033・#4034）。単調に立ち、`ROLLBACK TO`
+    /// write txn から引くため、この印には依らない。拡張クエリの Parse・Bind・Describe も同じ読み取り源（Issue #4033）。
+    /// 印が閉じるのは拡張 `COPY` と、SEQUENCE の関数を呼ぶ拡張 Execute（受け皿は #4034・#3700）。単調に立ち、`ROLLBACK TO`
     /// でも戻さない（安全側。閉じる範囲が増えるだけ。`WriteMarks`・`DdlMarkSnapshot` にも入れない）。
     schema_added_then_populated: bool,
 }
