@@ -40,10 +40,6 @@ fn statements_after_populating_the_new_schema_are_closed_with_a_fixed_message() 
     ] {
         for entry in [Entry::Simple, Entry::Extended] {
             for stmt in SIMPLE_CLOSED {
-                // 型だけを作った Tx には `s.t` が無い（存在しない対象の名前解決の失敗は閉じる判定より先に返る）。
-                if ddl.contains("TYPE") && stmt.contains("s.t") {
-                    continue;
-                }
                 populated_tx!(core, s, txn, "sql3749-closed", &ddl);
                 let r = match entry {
                     Entry::Simple => tx_as(&core, "alice", &mut s, &mut txn, stmt),
