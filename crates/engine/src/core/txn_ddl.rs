@@ -604,19 +604,9 @@ pub(super) fn check_post_ddl_describe(
 /// データ変更 CTE は Issue #3969 で拡張クエリも受理した）。将来、簡易クエリだけ受理する形を足すときの結線先として
 /// 関数と呼び出し（[`check_post_ddl_describe`]・[`check_prepared_portal_after_ddl`]）を残す。
 ///
-/// SCHEMA の USAGE の DDL だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039）では、簡易クエリが受理する形
-/// （[`schema_usage_only_allows`]）と `COPY` が該当する。拡張の Bind は確定済みの USAGE で解決するため、
-/// 簡易クエリの受理と同じコミットで拡張の Execute・`COPY` の portal を閉じる（P0。受け皿は #4040）。
-fn simple_query_only_after_ddl_form(
-    session: &SessionState,
-    txn: &SessionTransaction<'_>,
-    parsed: &ParsedSql,
-) -> bool {
-    if !txn.ddl_schema_usage_only() {
-        return false;
-    }
-    let inner = parsed.peel_session_route();
-    matches!(inner, ParsedSql::Copy(_)) || schema_usage_only_allows(session, inner, false)
+fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
+    let _ = parsed;
+    false
 }
 
 /// 簡易クエリ専用の形（[`simple_query_only_after_ddl_form`]）を拡張クエリの入口で拒否する（Issue #3718）。
@@ -630,13 +620,10 @@ fn check_simple_query_only_after_ddl(
     txn: &SessionTransaction<'_>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
-    if !txn.has_ddl() || !simple_query_only_after_ddl_form(session, txn, parsed) {
+    if !txn.has_ddl() || !simple_query_only_after_ddl_form(parsed) {
         return Ok(());
     }
     check_post_ddl_statement(session, txn, parsed)?;
-    if txn.ddl_schema_usage_only() {
-        return Err(after_guarded_ddl_unsupported());
-    }
     Err(SqlSurfaceError::transaction_feature_not_supported(
         "this statement is not supported after DDL inside a transaction block yet",
     ))
@@ -744,7 +731,7 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
 /// 受理する形の許可リスト。解決器・`search_path`・ACL は write txn から引く（`EngineCore::schema_usage_writer`）。
 /// 列挙外（結合 DML・データ変更 CTE・CTAS・`setval`・一時表の経路・ルーチン呼び出し・カーソル等）は既定で `false`
-/// （従来の guarded の許可リストで判定される。受け皿は #3713）。拡張クエリは [`check_simple_query_only_after_ddl`] が閉じる。
+/// （従来の guarded の許可リストで判定される。受け皿は #3713）。拡張クエリも [`usage_only_extended_allows`] で同じ形だけ受理する（Issue #4040）。
 fn schema_usage_only_allows(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
     if temp_routed {
         return false;
@@ -1297,7 +1284,29 @@ pub(super) fn check_extended_enforced_after_ddl(
     if !txn.has_ddl() || !extended_after_ddl_needs_acl(session) {
         return Ok(());
     }
+    if usage_only_extended_allows(session, txn, parsed) {
+        return Ok(());
+    }
     check_extended_execute_after_ddl(txn, parsed, false)
+}
+
+/// SCHEMA の USAGE の DDL だけの Tx（`ddl_schema_usage_only`）で、拡張クエリが受理する形か（Issue #4040）。
+/// 簡易クエリの許可リスト（[`schema_usage_only_allows`]）と `COPY` の 1 つの述語を共有し、ゲートが本体より広がらないようにする。
+/// 一時表の経路の文は包みを外す前に判別して除く（fail-closed）。
+fn usage_only_extended_allows(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+) -> bool {
+    if !txn.ddl_schema_usage_only() {
+        return false;
+    }
+    let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
+    if temp_routed {
+        return false;
+    }
+    let inner = parsed.peel_session_route();
+    matches!(inner, ParsedSql::Copy(_)) || schema_usage_only_allows(session, inner, false)
 }
 
 /// 拡張クエリの Execute の入口が、Bind 時に解決した準備済み文を持つ portal を DDL 済みの Tx で実行してよいか

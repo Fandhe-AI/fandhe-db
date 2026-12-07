@@ -5284,15 +5284,54 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 ### 許可リストと拡張クエリ
 
 - `schema_usage_only_allows`: `INSERT`・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（結合 DML を除く）。`COPY` は `check_post_ddl_copy` が受理する。列挙外は従来の guarded の許可リストで判定する（`tracked: #3713`）。
-- 拡張クエリの Bind は確定済みの USAGE で解決するため、許可リストを開くのと同じコミットで Execute と `COPY` の portal を閉じた（`simple_query_only_after_ddl_form`・`check_simple_query_only_after_ddl`。固定文言は従来の guarded の文言）。受け皿は #4040。
+- 拡張クエリは #4039 では閉じ、#4040 で受理した（「#4040 の実装記録」）。
 
 ### 残す拒否
 
 - 他の guarded の種別・表の DDL・SCHEMA の DDL との混在、`CREATE`／`ALL ON SCHEMA`、`WITH GRANT OPTION`、`CASCADE`、`SET ROLE`、結合 DML・データ変更 CTE・CTAS・`setval`・一時表の経路: 固定文言（`tracked: #3713`。SCHEMA の DDL との混在は #3700）。
-- 拡張クエリ: #4040。所有者以外が REVOKE できる構成の越境: #4041。
+- 所有者以外が REVOKE できる構成の越境: #4041。
 - 主体の切り替えに `SET ROLE` を使わず、同じ Tx へ別の `SessionState` を流す方式でテストする（`SET ROLE` は DDL 後の許可リストの外）。
 
 ### テスト・確認
 
 - `sql_t40_up/sql4039_*`: オラクル比較（直接・PUBLIC・ロール経由・積み重ね）、COMMIT・ROLLBACK・SAVEPOINT、3 テナント・別セッションの不可視、閉じたままの形。単体テストは `transaction.rs`（述語）・`txn_security_ddl_tests.rs`（分類）。
 - 変異確認: 解決の write txn を返さないと、受理と REVOKE の拒否のテストが落ちることを確認した。ACL の読み取り元だけを戻してもテストは落ちない（USAGE は解決器が引き、表の ACL は USAGE の DDL で変わらないため）。
+
+## #4040 の実装記録（同じ Tx の SCHEMA の USAGE の `GRANT`／`REVOKE` の後の拡張クエリ。SQL-80・SQL-40 のポインタ。親 #3700・関連 #3713）
+
+### 方針
+
+- `EngineCore::schema_usage_writer(txn)`（USAGE の DDL だけの Tx で writer 取得済みのとき `Some`）を、拡張クエリの USAGE・表の ACL の唯一の選択点にした。`Some` の入口は共有 write txn の判定だけで通し、確定済みスナップショットとの AND にしない（GRANT の後に偽の `42501` になるため）。
+- 解決器・`search_path`・USAGE・表の ACL・COPY の宛先の記録を同じ write txn にそろえた。一部だけ切り替えると、REVOKE の後に古い ACL で通す fail-open や、Bind と Describe(S) の食い違いになる。
+
+### 入口ごとの読み取り元
+
+| 入口 | 未修飾名の解決（path_src） | USAGE・生存 | 表の ACL |
+| --- | --- | --- | --- |
+| Parse（`parse_sql_prepared_with_declared_in_txn`） | writer（CTAS・一時表の作成を除く） | Parse は見ない | writer |
+| refresh（Bind・Describe(S) の再解決） | `writer_path_src` が writer | - | - |
+| Describe(S) | 同上 | `recheck_prepared_schema_usage_writer` | writer |
+| Bind | refresh が解決済み | 同上 | writer |
+| Execute 前の再検査（`recheck_prepared_read_privileges_in_txn`） | - | 同上 | writer |
+| 非 refresh 分岐の USAGE 再検査（`recheck_prepared_schema_usage_in_txn`） | - | 同上 | - |
+| `COPY` の宛先の記録（Bind）・照合（`require_copy_target_current`） | writer | - | - |
+
+- Describe(P) は wire-server が Bind 時に保持した列を返し、engine を呼ばない。Bind が REVOKE の後の列を公告しないため、公告の漏れは起きない。Bind より前の portal は Execute の版の照合で閉じる。
+
+### ゲート
+
+- `check_extended_enforced_after_ddl` は、USAGE の DDL だけの Tx で `usage_only_extended_allows`（簡易クエリの許可リスト `schema_usage_only_allows` と `COPY`。一時表の経路は包みを外す前に除く）を満たす文を `Ok` にする。許可リストの述語は簡易クエリと共有し、ゲートが本体より広がらない。
+- `simple_query_only_after_ddl_form` は #4039 の USAGE 用の分岐を外し、常に偽に戻した。
+- 列挙外の形（結合 DML・データ変更 CTE・CTAS・カーソル・ルーチン・一時表の経路）は閉じたまま（`tracked: #3713`）。ACL で判定される主体は `check_extended_execute_after_ddl` の文言、所有者相当の主体は実行本体の guarded の文言になる。
+- Bind が DDL より前の portal は、従来の「bind it again」の `0A000`。DDL より前に Parse した文は、Bind・Describe(S) の版の食い違いで再 Parse され、受理される。
+
+### 残す拒否・既存の差
+
+- 他の guarded の種別・SCHEMA の DDL との混在: 固定文言（`tracked: #3713`・#3700）。所有者以外が REVOKE できる構成の越境: #4041。
+- 存在しない関係（`s.nosuch`）の拡張クエリは、USAGE の無い主体にも Parse が `42P01` を返し、簡易クエリの `42501` と順が違う。確定済みの世界でも同じ既存の差で、本 Issue では直さない。
+
+### テスト・確認
+
+- `sql_t40_up/sql4040_*`: オラクル比較（Parse の時点が DDL の前後・各ケース）、簡易クエリとの一致、GRANT・REVOKE の絶対値、COMMIT・ROLLBACK・`ROLLBACK TO`、Bind 前の portal、3 テナント、閉じた形。段は wire-server と同じ順（Describe(S)・refresh・同一性・Bind・Describe(P)・再検査・Execute／`COPY`）。
+- wire-server: `wire_proto/sql4040_txn_schema_usage_extended`（運用者権限の接続の受理と閉じた形）。
+- 変異確認: Bind（公開入口・wire の入口）・Parse・Execute 前の権限の再検査・USAGE の再検査・COPY の宛先の writer を、それぞれ確定済みへ戻すと `sql4040_*` のいずれかが落ちることを確認した。Describe(S) の読み取り元と `writer_path_src` の分岐は単独の変異確認をしていない（オラクル比較の公告列・未修飾名の解決が間接的に担保）。
