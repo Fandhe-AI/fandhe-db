@@ -496,6 +496,7 @@ fn owner_equivalent_update_not_covering_existing_options_is_refused() {
 /// 1 行 = 1 つの付与根拠（既存行の更新）の回帰。root 行へ非 root の根拠でオプションを足す更新・別の付与者による
 /// 更新は `0A000` で拒否され状態は変わらない。言い直しは状態を変えない。所有者相当の言い直しは、変更がなくても
 /// 行を root へ付け替える（旧付与者の CASCADE で消えない）。
+// intentional: docs/design/role-privilege-model.md
 #[test]
 fn existing_row_updates_keep_one_grant_basis() {
     // Codex: root 行へ、DDL 許可のない同じ付与者が ADMIN で追加しようとする。

@@ -34345,6 +34345,7 @@ mod tests {
 
     /// 式索引の列リスト要素の構文と SQLSTATE の分類（INDEX-10、Issue #1647）。決定的な式も最終
     /// ゲートで `0A000` になる（カタログ非参照）。`((col))` は通常の列要素へ正規化する。
+    // intentional: docs/design/expression-index.md, docs/design/sql24-in-between-null-not.md
     #[test]
     fn create_index_expression_elements_classify_without_catalog() {
         use super::*;
