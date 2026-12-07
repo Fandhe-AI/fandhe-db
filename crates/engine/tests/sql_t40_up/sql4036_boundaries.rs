@@ -137,4 +137,45 @@ fn forms_that_stay_closed_are_rejected_with_the_fixed_message() {
     }
 }
 
+/// データ変更 CTE の主クエリが `current_schema()`・`current_schemas()` を含む形の拒否の固定（簡易・拡張クエリ）。
+/// FROM ありは固定の `0A000`（`current_schema()` は FROM なしの SELECT だけ）、FROM なしは構文の `42601` で拒否する。
+/// いずれも #4036 の許可ゲート（`schema_added_write_form_allowed` の `stmt_uses_schema_fn`）より手前の層の拒否で、
+/// ゲートの分岐は現状では到達しない多重防御。簡易クエリは Tx が `Failed`、拡張クエリは `InTransaction` のまま。
+/// ROLLBACK の後に INSERT の行は残らない。
+// tracked: #3700
+#[test]
+fn data_modifying_cte_with_schema_fn_main_is_rejected_without_side_effects() {
+    const FROM_MSG: &str =
+        "0A000|feature not supported: current_schema() is only supported in a SELECT without FROM";
+    const NO_FROM_MSG: &str = "42601|unsupported SQL syntax: expected keyword From, got None";
+    let cte = "WITH x AS (INSERT INTO t (id, body) VALUES (10, 'n') RETURNING id) ";
+    for (entry, state) in [
+        (Entry::Simple, "Failed"),
+        (Entry::Extended, "InTransaction"),
+    ] {
+        for (main, msg) in [
+            ("SELECT current_schema() FROM t LIMIT 1", FROM_MSG),
+            (
+                "SELECT current_schemas(true)::text FROM t LIMIT 1",
+                FROM_MSG,
+            ),
+            ("SELECT current_schema()", NO_FROM_MSG),
+        ] {
+            let stmt = format!("{cte}{main}");
+            let o = run(
+                "sql4036-cte-schema-fn",
+                World::Target,
+                entry,
+                &[],
+                &[stmt.as_str(), "ROLLBACK"],
+                &["SELECT id FROM t WHERE id = 10"],
+            );
+            let ctx = format!("{entry:?} {main}: {o:?}");
+            assert_eq!(o[0], format!("{msg} [{state}]"), "{ctx}");
+            assert_eq!(o[1], "Rollback [Idle]", "{ctx}");
+            assert_eq!(o[3], "rows []", "{ctx}");
+        }
+    }
+}
+
 const FIXED_TEXT: &str = "0A000|not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
