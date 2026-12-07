@@ -3,7 +3,7 @@
 ## 文書の位置づけ
 
 本リポジトリで作業するすべての AI エージェント・人間レビュアーが共通で用いるレビュー観点集。
-ai-review（provider: codex）による PR 自動レビュー（`.github/workflows/ai-review.yml`。
+ai-review（codex・antigravity ほか）による PR 自動レビュー（`.github/workflows/ai-review.yml`。
 Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）は、**PR の base
 コミットの本ファイル**をレビュー基準として読む（本書の変更はマージ後の次の PR から実効）。
 
@@ -82,7 +82,8 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   ワークフローを区別しないため、可変参照だと呼ばれる側の変更が本リポジトリの公開権限のまま動く）。
   SHA の更新は `release.yml` の PR で行う（`@latest` への統一を求めない）。
   public リポジトリのため runner は GitHub ホステッドを既定とし、self-hosted の使用は
-  ai-review の codex / review ジョブ（組織承認済み例外）に限る。
+  ai-review の reusable workflow の review ジョブ（provider: codex・antigravity と、gate の外の local LLM。
+  組織承認済み例外。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）に限る。
   **束ね先の結合テストを rust-ci の `cargo test` から外して別ジョブで流す変更は、弱体化に当たらない**（オーナー判断
   2026-12-01。PR の待ち時間の短縮のため）。ただし `.claude/rules/github-actions.md`「rust-ci の cargo test から外す
   結合テスト（束ね先）」の条件（外し方は `[[test]]` の `test = false` だけ・`--workspace --all-features` のまま名指しで流す・
