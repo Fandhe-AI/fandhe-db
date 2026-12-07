@@ -455,6 +455,7 @@ fn alter_table_wrapper_honors_revoke_of_usage_for_plain_forms() {
     );
     assert_eq!(run(&txn), Err("42501"));
 }
+
 fn parse_alter(sql: &str) -> crate::sql::allowlist::ValidatedAlterTable {
     let tokens = crate::sql::lexer::tokenize(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     crate::sql::allowlist::validate_alter_table_tokens(&tokens)
