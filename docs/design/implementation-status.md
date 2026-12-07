@@ -3263,6 +3263,14 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 依存・`unsafe`・公開 API・CI 構成・production コードの変更なし。
 - 対象外: 許可リストの中身の変更は対象外（ENUM 型の列は #3714、DROP EXPRESSION は #3715、複数アクションの残りは #3533）。
 
+### #4119 Tx 内の SCHEMA 配下の `RENAME TO`・`DROP CONSTRAINT` の全確認点の中断と期限切れの固定（SQL-80・TABLE-27 のポインタ）
+
+- テスト: `sql_t40_up/sql4119_schema_rename_drop_constraint_cancel.rs`（テストのみの追加。production コードの変更なし）。
+- 要点: 4 つの文の全確認点・全 poll・既に過ぎた期限で `57014`・部分適用なし・再送一致・基準の世界との一致・3 テナントを固定。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4119 の実装記録」。
+- #3782 の分の一部: `sql4119_public_rename_cancel.rs` で public の表・SEQUENCE の `RENAME TO` の中断掃引を固定。
+- 対象外: 中断の仕組みの変更。世代キャッシュ再利用・改名後の参照文の中断・lib 単体テストのカタログ直接比較は未実施（受け皿の Issue は未起票）。
+
 ## Issue #4117（Tx 内の SCHEMA 配下の表の `RENAME TO`・`DROP CONSTRAINT` の wire 結合テスト。SQL-80・TABLE-27 のポインタ）
 
 - 追加: `crates/wire-server/tests/wire_proto/sql4025_txn_schema_rename_drop_constraint.rs`。簡易クエリ・複数文メッセージ・拡張クエリでタグ・`ReadyForQuery` の状態・COMMIT と ROLLBACK の後の参照を固定し、`DROP CONSTRAINT` の `IF EXISTS`・`CASCADE`・`RESTRICT` の拒否が engine（autocommit）と SQLSTATE・文言で一致することを固定した。

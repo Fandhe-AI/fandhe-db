@@ -452,9 +452,24 @@ fn socket_rejects_malformed_requests_and_server_survives() {
         let mut c = UnixStream::connect(&sock).expect("connect");
         c.set_read_timeout(Some(Duration::from_secs(10)))
             .expect("timeout");
-        let _ = c.write_all(payload);
+        // サーバーは長すぎる行で未読を残して閉じるため、書き込みの EPIPE・読み取りの
+        // ECONNRESET は正常系で起きうる（応答は先に届く）。それ以外の失敗は握りつぶさない。
+        if let Err(e) = c.write_all(payload) {
+            assert!(
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "write failed: {e}"
+            );
+        }
         let mut resp = String::new();
-        let _ = c.read_to_string(&mut resp);
+        if let Err(e) = c.read_to_string(&mut resp) {
+            assert!(
+                e.kind() == std::io::ErrorKind::ConnectionReset,
+                "read failed: {e}"
+            );
+        }
         resp
     };
     let long = vec![b'a'; 100_000];
