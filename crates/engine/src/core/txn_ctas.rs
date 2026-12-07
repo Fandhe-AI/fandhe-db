@@ -21,7 +21,7 @@
 //! だけ通し、成功応答の行数は実行者自身の文脈の行数だけ。台帳の鍵はテナント単位で、他テナントの `operation_id`・
 //! 台帳の有無は結果に影響しない。write txn の内容を世代を鍵にするキャッシュへ載せない（本体の読み取りは `snapshot()` が無い）。
 //!
-//! 未対応の形（fail-closed の `0A000`）: DDL 済みの Tx の権限・SCHEMA・名前が消える DDL の後と、
+//! 未対応の形（fail-closed の `0A000`）: DDL 済みの Tx の権限・名前が消える DDL・SCHEMA の削除や改名の後と、
 //! 結線していない内側の形。一時表の CTAS は構文段で、PL/pgSQL・`DO` の中は `plpgsql_host` で、それぞれ拒否済み。
 
 use super::ctas_exec::CtasTxnEffect;
@@ -69,7 +69,13 @@ impl EngineCore {
             return Err(internal());
         };
         require_ddl(session, DdlStatementKind::CreateTableAs)?;
-        self.require_creation_target(ctx, session, stmt.public_qualified, stmt.table_name())?;
+        self.require_creation_target_with(
+            ctx,
+            session,
+            stmt.public_qualified,
+            stmt.table_name(),
+            Self::schema_added_writer(txn)?,
+        )?;
         let in_schema = is_schema_key(stmt.table_name());
         // DDL を積んだ Tx。許可リスト（`check_post_ddl_statement`）が先に閉じる形（権限・SCHEMA・名前が消える DDL）を、
         // ここでも再確認する（多重防御。この入口へ別経路から届いても確定済みカタログで読まない）。
@@ -79,7 +85,7 @@ impl EngineCore {
                 || txn.ddl_removed()
                 || txn.ddl_renamed()
                 || txn.ddl_column_renamed()
-                || txn.ddl_schema_changed()
+                || (txn.ddl_schema_changed() && !txn.ddl_schema_added_only())
                 || txn.ddl_schema_relations_dropped()
                 // V2: DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。引く主体がここへ届いたら閉じる。
                 || super::txn_ddl::extended_after_ddl_needs_acl(session))
@@ -131,7 +137,11 @@ impl EngineCore {
         // `42P01`・`42703` をオラクルと同じく先に返すため、形のゲートは検証の後。DDL の印の前なので
         // `ROLLBACK TO` で戻せる状態のまま拒否できる。
         if after_ddl {
-            super::txn_ddl::check_post_ddl_ctas_inner(session, &query)?;
+            super::txn_ddl::check_post_ddl_ctas_inner(
+                session,
+                &query,
+                txn.ddl_schema_added_only(),
+            )?;
         }
         // 内側の `now()` を同じ Tx の他の文と揃える（CTAS は入口の時刻の束縛対象外のため、ここで Tx 開始時刻を張る）。
         let _clock_scope = if crate::sql::time_fn::current_clock().is_none() {
@@ -158,6 +168,10 @@ impl EngineCore {
                 // 同名の表へ向く fail-open を防ぐ。`Created` のときだけ立てる）。
                 if in_schema {
                     txn.mark_schema_relation_created();
+                    // 同じ Tx で足した SCHEMA の配下なら、空でなくなった印を立てる（`CREATE TABLE` と同じ）。
+                    if txn.ddl_schema_added() && self.schema_key_added_in_txn(stmt.table_name())? {
+                        txn.mark_schema_added_then_populated();
+                    }
                 }
                 txn.mark_ddl_done(reused, Vec::new());
                 // 行を書いた表として記録する（COMMIT 時の検査範囲の導出元。省くと fail-open）。

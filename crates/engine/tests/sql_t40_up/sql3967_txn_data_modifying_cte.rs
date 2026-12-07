@@ -719,7 +719,7 @@ fn forms_that_stay_rejected_after_ddl() {
         (
             "schema-changed",
             &[],
-            "CREATE SCHEMA s1",
+            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             dm,
             Some(SCHEMA_MSG),
         ),

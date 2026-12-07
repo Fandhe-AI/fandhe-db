@@ -7907,15 +7907,14 @@ impl EngineCore {
     }
 
     /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。作成文
-    /// （[`Self::schema_added_creation_src`] の対象）に加え、CTAS・一時表の作成を除く全文を共有 write txn から引く。
+    /// （[`Self::schema_added_creation_src`] の対象）に加え、一時表の作成を除く全文（CTAS を含む）を共有 write txn から引く。
     /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
     /// 鍵は印ではなく `schema_added_only` にし、作成の経路が印を立て忘れても fail-open にならない。
     fn schema_added_path_src<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         tokens: &[crate::sql::lexer::Token],
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
-        if crate::sql::allowlist::is_create_table_as_statement(tokens)
-            || crate::sql::allowlist::is_create_temp_table_statement(tokens)
+        if crate::sql::allowlist::is_create_temp_table_statement(tokens)
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             || !txn.ddl_schema_added_only()
         {

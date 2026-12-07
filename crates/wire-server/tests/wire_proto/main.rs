@@ -43,6 +43,7 @@ mod sql4025_txn_schema_rename_drop_constraint;
 mod sql4029_txn_schema_ddl_entries;
 mod sql4032_txn_schema_populated;
 mod sql4035_txn_schema_added_joined;
+mod sql4036_txn_schema_added_writes;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;
 mod sql70_raise_notice;

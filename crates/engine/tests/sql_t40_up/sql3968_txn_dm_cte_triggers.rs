@@ -1096,7 +1096,7 @@ fn forms_that_stay_rejected_after_ddl_on_a_table_with_triggers() {
     let dm = "WITH d AS (DELETE FROM s.tt WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d LIMIT 10";
     let cases: [(&str, &[&str], &str, &str); 3] = [
         ("removed", &["CREATE SEQUENCE q"], "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t", "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"),
-        ("schema-changed", &[], "CREATE SCHEMA s1", "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet"),
+        ("schema-changed", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet"),
         ("guarded", &[], "CREATE ROLE rx", "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet"),
     ];
     for (label, setup, ddl, message) in cases {

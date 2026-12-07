@@ -3,7 +3,7 @@
 //!
 //! 受理する形は、`CREATE SCHEMA s` を autocommit で先に確定させた世界（オラクル）と同じ Tx に積んだ世界で、各文の結果・
 //! コマンドタグ・SQLSTATE・Tx の状態・COMMIT 後の表の中身が一致することを、絶対値つきで確かめる。閉じたままの形
-//! （`schema_reshaped`・populated・データ変更 CTE）は固定文言の `0A000`。
+//! （`schema_reshaped`・populated）は固定文言の `0A000`。
 
 use engine::core::EngineCore;
 
@@ -364,19 +364,6 @@ fn schema_functions_inside_merge_source_are_closed() {
             assert!(!got.contains("alice") && !got.contains("bob"), "{got}");
         }
     }
-}
-
-/// データ変更 CTE は閉じたまま（受け皿は #4036）。
-// tracked: #4036
-#[test]
-fn data_modifying_cte_stays_closed() {
-    let got = run_closed(
-        "sql4035-cte",
-        &["CREATE SCHEMA s"],
-        "WITH x AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT id FROM x",
-        false,
-    );
-    assert_eq!(got, closed(SCHEMA_TEXT));
 }
 
 /// 巻き戻し: COMMIT・ROLLBACK・DDL の前後の SAVEPOINT への `ROLLBACK TO`。

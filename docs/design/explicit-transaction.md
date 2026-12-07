@@ -4742,7 +4742,7 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 | 拡張の Parse・Describe | Describe で閉じる（`0A000`）。#4033 |
 | 拡張の Execute | 閉じる（`0A000`）。#4033 |
 | 拡張 COPY（`arm_copy_target`） | 閉じる（`0A000`）。#4034 |
-| 列挙外の形（結合 DML・MERGE（表・型を作った後。#4035 は空の SCHEMA だけの Tx を受理済み）・データ変更 CTE・CTAS・`current_schema()`・SCHEMA 以外の DDL） | 閉じる（`0A000`）。#3700・#4036・#4037・#3699 |
+| 列挙外の形（結合 DML・MERGE（表・型を作った後。#4035 は空の SCHEMA だけの Tx を受理済み）・`current_schema()`・SCHEMA 以外の DDL。データ変更 CTE・CTAS は #4036 で受理済み） | 閉じる（`0A000`）。#3700・#4037・#3699 |
 
 ### 読み取り箇所の再監査
 
@@ -4761,7 +4761,7 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 
 ### 未実施・対象外
 
-- 束縛ロール（ACL の照会が要る主体）の行列の個別の固定は未実施。拡張クエリ #4033・#4034、表・型を作った後の結合 DML #3700、データ変更 CTE・CTAS #4036、`current_schema()` と表示名 #4037。
+- 束縛ロール（ACL の照会が要る主体）の行列の個別の固定は未実施。拡張クエリ #4033・#4034、表・型を作った後の結合 DML #3700、`current_schema()` と表示名 #4037（データ変更 CTE・CTAS は #4036 で受理済み）。
 
 ## #4038 の実装記録（Tx 内の `DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO` の後の SELECT・DML・EXPLAIN・COPY の扱い。SQL-80・TABLE-27 のポインタ。親 #3700）
 
@@ -4826,7 +4826,7 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
   - 本体の腕: `UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の `!schema_changed` を `(!schema_changed || added_only)` に替えた。形の判定は `joined_dml_shape_allowed` に寄せ、ゲートと腕で共有する（ゲートが腕より広がらない）。
 - 一時表: 一時表だけの `UPDATE ... FROM`・`DELETE ... USING` は DDL 済みの Tx と同じく開く。一時表へ振り分けた `MERGE` は腕の `!temp_routed` で閉じたまま。
 - populated（追加した SCHEMA の配下へ表・型を作った後）では、結合 DML とその EXPLAIN を `is_joined_dml_or_explain` で明示的に閉じる。未修飾名の点照会が確定済みカタログで `public` の同名の表へ落ちうるため（fail-open の防止）。受け皿は #3700。
-- 残る拒否と受け皿: データ変更 CTE・`setval`/`lastval`・CTAS は #4036、ビュー元・ビュー対象は #3691 系、権限系は #3713、`removed` は #3782、`schema_reshaped`・populated は #3700。
+- 残る拒否と受け皿: ビュー元・ビュー対象は #3691 系、権限系は #3713、`removed` は #3782、`schema_reshaped`・populated は #3700。
 - 固定したテスト: engine の `sql4035_joined`（オラクル一致・簡易/拡張・`search_path` 3 形・EXPLAIN 各種・新 SCHEMA 配下の `42P01`・閉じたままの形・巻き戻し・3 テナント）、wire の `sql4035_txn_schema_added_joined`。
 - 更新した既存の拒否固定: `sql3718`・`sql3735`・`sql3736`・`sql3777`・`sql3778`・`sql3970`・`sql4043`・`sql4049`・`sql3748_rejections`・`sql3717` の `CREATE SCHEMA s1` 行を、拒否が残る `schema_reshaped` の形（要素つき作成）へ移した。受理側は `sql4035_joined` が固定する。
 
@@ -5053,7 +5053,7 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 | テスト | 旧注記 | 新注記 | 理由 |
 | ------ | ------ | ------ | ---- |
 | `sql3726` `added_only_mark_survives_rollback_to` | `#3699` | `#3700` | `CREATE SCHEMA` 直後の許可リスト外の DDL |
-| `sql3748_rejections`（3 件） | `#3699, ...` | `#3700, ...` | 同上（`#3713`・`#4036` は維持） |
+| `sql3748_rejections`（3 件） | `#3699, ...` | `#3700, ...` | 同上（`#3713` は維持。`#4036` の分は受理へ変えた） |
 | `sql3748_rewind` `rollback_to_does_not_widen_what_is_accepted` | `#3699` | `#3700` | 同上 |
 | `sql80_txn_object_ddl`（2 件） | `#3699` | `#3700`（guarded を含む方は `#3713` も） | 同上 |
 | `sql80_txn_schema_enum`（2 件） | `#3714, #3533` | `#3714` | ENUM 型の列は #3714 の受入基準が担う |
@@ -5073,7 +5073,7 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 
 - 3 テナントの越境の表駆動テスト: `sql_t40_up/sql4031_tenants.rs`。alice・bob・carol が同名の SCHEMA（`s`・`s2`）・表・索引・ビュー・SEQUENCE・ENUM 型を持つ世界で、#3699 で受理した形（索引の作成・削除、`DROP TABLE`、`ALTER TABLE` の `ADD`・`DROP COLUMN`・`RENAME COLUMN`・`ALTER COLUMN TYPE`・`SET NOT NULL`・`ADD CONSTRAINT UNIQUE`・`DROP CONSTRAINT`・`RENAME TO`・`SET SCHEMA`・SERIAL・IDENTITY の `ADD COLUMN`、`CREATE VIEW`・`DROP VIEW`、SEQUENCE の作成・削除・`ALTER SEQUENCE`、`DROP TYPE`、表 DDL の後の行セキュリティ・`CREATE POLICY`・`DROP POLICY`）と、他テナントだけが持つ名前を指す形を alice の明示 Tx（簡易・拡張、COMMIT・ROLLBACK）で流す。bob・carol の定義・行・採番値・索引名の占有がリテラルの断面と一致すること、alice の応答（タグ・文言・SQLSTATE・Tx の状態）が入口ごとの絶対値であり alice だけの世界と一致すること、alice の確定後の断面が alice だけの世界と一致することを固定する。表の DDL の後の関数・トリガ・`GRANT` の形（`sql4028_*` の受理）は役割・関数の前提が要るため本テストの表に含めず、3 テナントの越境は未固定（受け皿の Issue は未起票。#4120 で固定。「#4120 の記録」参照）。SCHEMA 配下の `CREATE OR REPLACE VIEW` は #3701 の拒否のため対象外。
 - `check_issue_closeout.sh 3699` は自動運転ではネットワーク・承認の都合で未実行（未検証）。親 #3699 の close 前に人が実行する。
-- 対象外: `CREATE SCHEMA` 直後の後続文は #3700（#4042 が最終仕分け）、ENUM 型は #3714、`DROP EXPRESSION` は #3715、後続文の受理は #3713・#4036、SCHEMA 配下のマテビューは #3533。
+- 対象外: `CREATE SCHEMA` 直後の後続文は #3700（#4042 が最終仕分け）、ENUM 型は #3714、`DROP EXPRESSION` は #3715、後続文の受理は #3713、SCHEMA 配下のマテビューは #3533。
 
 ## #3752 の実装記録（SELECT の ACL ゲートの読み取り元を write txn にできる形にする）
 
@@ -5202,3 +5202,12 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - 固定する性質: bob・carol の断面（`rb` の読み取り・採番の権限・トリガの発火と印・DROP の成否）が alice が何もしない世界のリテラルと一致する。alice の応答が入口ごとの絶対値で、alice だけの世界と一致する。alice の確定後の断面が alice だけの世界と一致する。応答が入力の反響以外で他テナントの名前を含まない。
 - 越境は検出されなかった。期待値は実行して得た値で固定し、アサーションは弱めていない。
 - 対象外: 新しい形の受理、wire 経由（`wire_proto`）の同等の固定、中断・世代キャッシュの固定。いずれも本 Issue の受入基準外のため対応しない。
+
+## #4036 の実装記録（空の SCHEMA だけを積んだ Tx のデータ変更 CTE・`setval`/`lastval`・CTAS。SQL-63・SQL-52・SQL-80・TABLE-27 のポインタ。親 #3700）
+
+- 受理: 空の SCHEMA を足しただけの Tx（`schema_added` のみ。表・型を作った後を含む）で、データ変更 CTE・`setval`/`lastval`・CTAS を、DDL 済みの Tx と同じ範囲で受理する。許可ゲート（`schema_added_allows`）と本体の腕が述語 `schema_added_write_form_allowed` を共有する。
+- 解決源: 簡易クエリの解析は `schema_added_path_src` で CTAS も共有 write txn から解決する（作成先・内側の未修飾名とも）。入口（`txn_ctas.rs`）は `require_creation_target_with` に writer を渡し、裸の名前で届いた作成先が新 SCHEMA になる形は固定文言の `0A000`（`public` へ黙って作らない）。作成先の生存・USAGE・CREATE は write txn 上で判定し直す。CTAS が同じ Tx の SCHEMA の配下に作ったら `schema_added_then_populated` を立てる。
+- 残す拒否: `current_schema()`・`current_schemas()` を使う定数 SELECT を主クエリ・内側に持つ形（#4037）、一時表の CTAS・データ変更 CTE、`schema_reshaped`・`guarded`・`removed` との組み合わせ（#3700・#3713・#3782）。
+- 拡張クエリ: 空の SCHEMA の間のデータ変更 CTE・`setval` は簡易クエリと同じ結果。CTAS は `search_path` の先頭が新 SCHEMA のとき固定の `0A000`、そうでなければ結果が一致する。表・型を作った後の拡張クエリは従来どおり #4033 の範囲。
+- テスト: `sql_t40_up/sql4036_{matrix,rewind,boundaries}.rs`（共通部品 `sql4036_common.rs`）。比較対象の世界（同じ DDL を autocommit で先に確定）との一致を、`search_path` の両順・3 種の作成の前後で固定し、COMMIT・ROLLBACK・`ROLLBACK TO` の後の状態と 3 テナントの越境なしを確かめる。
+- 対象外: 結合 DML は #4035、CTAS の拡張クエリ・ACL 主体の行列は #3934、`current_schema()` と表示名は #4037、表・型を作った後の拡張クエリは #4033。
