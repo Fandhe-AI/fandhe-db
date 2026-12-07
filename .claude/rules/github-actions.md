@@ -63,7 +63,8 @@ branch protection（classic）は未設定。主なジョブ名:
   autoMerge の G0 は PR HEAD の全 check-run が必須であることを要求し、本リポは shard のジョブ名まで必須に入れてそれを満たしているが（下のチェックリスト 4）、例外はこの provider 別だけで、
   implement-issue-tree の args `coveredChecks` で「gate が代表するチェック」として宣言し G0 の判定から外す（Fandhe-AI/agent-cli-skills#1126）。
   それ以外のジョブを `coveredChecks` で外さない
-  - autoMerge で実行するときの宣言（外部チェックは無い）: `"externalChecks": []` と `"coveredChecks": [{"gate": {"app": "github-actions", "context": "ai-review / ai-review-gate"}, "covers": ["ai-review / codex / *", "ai-review / antigravity / *", "ai-review / local-llm / *"]}]`
+  - autoMerge で実行するときの宣言（外部チェックは無い）: `"externalChecks": []` と `"coveredChecks": [{"gate": {"app": "github-actions", "context": "ai-review / ai-review-gate"}, "covers": ["ai-review / codex / *", "ai-review / antigravity / *", "ai-review / local-llm / *", "ai-review / local-llm"]}]`
+    （local LLM のジョブが走らず `skipped` になると、内部ジョブ名の無い `ai-review / local-llm` だけが出るため、完全一致でも宣言する。`/ *` は後ろに ` / ` が続く名前にしか当たらない）
   - 除外が効く条件: gate が必須に App ID 束縛で載り、HEAD で success し、PR が `.github` を変えていないとき。どれかを満たさなければ従来どおり辞退する（fail-closed）。
     `coveredChecks` を持たない版の implement-issue-tree でも止まる（スキルは `update-external.yml` の「エージェントスキルを最新に更新」PR で入る）
   - 除外の根拠は人の判断: gate が `needs` で代表するのは codex・antigravity で、local LLM は gate の外の参考レビューのため結果をマージ条件にしない。
