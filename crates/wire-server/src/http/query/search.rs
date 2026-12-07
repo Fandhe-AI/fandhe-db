@@ -540,7 +540,7 @@ fn bind_search_inner(
     let filters = bind_filter(filter_items, schema, udfs)?;
 
     // `mode` は `table`／`columns` と同じ識別子形状検査（`ident::
-    // check_identifier`）を先に通す（cursor[bot] 指摘・PR #820。`"recall"`／
+    // check_identifier`）を先に通す（レビュー指摘・PR #820。`"recall"`／
     // `"precision"` はいずれもこの形状に収まるため受理側の挙動は不変。
     // `SearchMode::parse_literal` のエラーメッセージは不一致値をそのまま
     // 埋め込むため、事前に長さ上限（`MAX_IDENTIFIER_LEN`）・NUL／制御文字・
@@ -849,7 +849,7 @@ pub fn execute(
     }
 
     // `explain: true` の拒否は `vector`／`plan` のどちらか一方だけが指定
-    // された「（排他契約上）有効な形の要求」に限って行う（cursor[bot]
+    // された「（排他契約上）有効な形の要求」に限って行う（レビュー
     // 指摘・PR #827）。両方指定は上の排他判定で既に確定済みのためここへは
     // 到達しない。両方欠落のときにここで `explain` 専用の分類（`plan`
     // 指定時 `0A000`・`vector` 指定時 `42601`）へ先回りして拒否すると、
@@ -1243,7 +1243,7 @@ mod tests {
     /// `mode` に巨大な値を与えても `table`／`columns` と同じ識別子形状検査
     /// （`ident::check_identifier`）で長さ上限超過として拒否され、
     /// `SearchMode::parse_literal` のエラーメッセージ（不一致値をそのまま
-    /// 埋め込む）へは到達しないことを固定する（cursor[bot] 指摘・PR #820）。
+    /// 埋め込む）へは到達しないことを固定する（レビュー指摘・PR #820）。
     #[test]
     fn mode_oversized_literal_is_rejected_before_parse_literal() {
         let oversized = "a".repeat(10_000);

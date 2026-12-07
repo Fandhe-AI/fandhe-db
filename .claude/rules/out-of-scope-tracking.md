@@ -75,7 +75,7 @@ scripts/check_issue_closeout.sh "${PARENT_ISSUE}" --check-closed
   - 「対応しない」旨の項目も UNTRACKED になる
   - 見出しに「対象外」も "out of scope" も含まない節は拾わない
   - 除外するのは、既定の 1 行に完全一致する Claude Code の生成表示行だけ。形の違う行は項目として数える
-  - Cursor の自動要約は除外しない（生成元を fail-closed に確認できないため。UNTRACKED は close 時に人が判断する）
+  - 他の App の自動要約は除外しない（生成元を fail-closed に確認できないため。UNTRACKED は close 時に人が判断する）
 
 ## 本リポ固有の注意
 

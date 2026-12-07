@@ -432,7 +432,7 @@ fn undefined_table_rejects_with_42p01() {
     assert_eq!(http_common::wire_code_of(&resp), "42P01");
 }
 
-// --- (12b) `table`／`columns` の識別子形状検査（cursor[bot] 指摘） ----------
+// --- (12b) `table`／`columns` の識別子形状検査（レビュー指摘） --------------
 
 /// `table` が SQL レキサーの識別子形状（先頭 ASCII 英字／`_`、以降 ASCII
 /// 英数字／`_`、63 文字以下）を満たさない場合、engine のスキーマ解決
@@ -468,7 +468,7 @@ fn table_over_length_limit_rejects_with_42601() {
 
 /// `columns` の要素が識別子形状を満たさない場合も `42601` で拒否される
 /// （空文字列・制御文字のみを弾いていた既存判定〔Issue #766〕を、`search`／
-/// `aggregate` op と同じ字句解析相当の検査へ揃える。cursor[bot] 指摘）。
+/// `aggregate` op と同じ字句解析相当の検査へ揃える。レビュー指摘）。
 #[test]
 fn columns_with_invalid_shape_rejects_with_42601() {
     let (core, _guard) = new_core_scan_docs();

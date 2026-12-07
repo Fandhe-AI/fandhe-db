@@ -15503,7 +15503,7 @@ mod tests {
     }
 
     #[test]
-    // codex/review P1・Cursor Medium 指摘（PR #1008・Issue #881）: `bind_file_insert`
+    // codex/review P1・レビュー Medium 指摘（PR #1008・Issue #881）: `bind_file_insert`
     // が INTEGER／BIGINT だけを typed INSERT 向け `bind_integer_literal` で受理し、
     // REAL・DOUBLE・BOOLEAN 等の他の非 TEXT スカラー型と異なる緩い扱いになっていた。
     // 他の非 TEXT 型と同じ `not supported for file-form INSERT`（`22000`）へ是正した

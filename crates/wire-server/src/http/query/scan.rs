@@ -61,7 +61,7 @@ pub enum ScanError {
     InvalidOffset,
     /// `table`／`columns` の要素が識別子形状検査（[`super::ident::
     /// check_identifier`]）を満たさない。`search`／`aggregate` の
-    /// `InvalidIdentifier` と同じ判断（cursor[bot] 指摘。SQL レキサーが
+    /// `InvalidIdentifier` と同じ判断（レビュー指摘。SQL レキサーが
     /// 拒否する形状の文字列を engine のスキーマ解決より前に `42601` へ
     /// 落とし、63 文字を超える長大文字列を schema 突き合わせより前に
     /// 打ち切る）。
@@ -212,7 +212,7 @@ fn build_projection(validated: &Validated<'_>) -> Result<Projection, ScanError> 
             return Err(ScanError::InvalidColumns);
         };
         // `search`／`aggregate` と同じ識別子形状検査（SQL レキサーが `Ident`
-        // として読む文字集合・63 文字上限）を先に通す（cursor[bot] 指摘）。
+        // として読む文字集合・63 文字上限）を先に通す（レビュー指摘）。
         ident::check_identifier(s)?;
         names.push(s.clone());
     }
@@ -311,7 +311,7 @@ impl<'a> PreparedScan<'a> {
     ) -> Result<Self, ScanError> {
         let table = validated.required_str("table")?;
         // `search`／`aggregate` と同じ識別子形状検査を engine のスキーマ
-        // 解決（`resolve_scan_input`）より前に適用する（cursor[bot] 指摘。
+        // 解決（`resolve_scan_input`）より前に適用する（レビュー指摘。
         // SQL レキサーが拒否する形状の `table` を `42P01`／`22000` ではなく
         // `42601` へ揃え、63 文字を超える長大文字列を schema 走査より前に
         // 打ち切る）。
