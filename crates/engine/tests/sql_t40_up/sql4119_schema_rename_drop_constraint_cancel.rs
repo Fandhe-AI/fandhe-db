@@ -23,6 +23,10 @@ use engine::sql::transaction::{SessionTransaction, TransactionStatus};
 use engine::sql::SqlOutcome;
 
 use crate::sql3746_common::*;
+use crate::sql4030_common::change_log_forced;
+
+/// `probes_auto` が 1 テナントあたり返す観測の数（5 つの表の観測と `s.c` への FK 制約確認 `INSERT` の結果）。
+const PROBES_PER_TENANT: usize = 6;
 
 const TENANTS: [&str; 3] = ["alice", "bob", "carol"];
 
@@ -332,21 +336,30 @@ fn check(name: &str, sql: &str) -> Sweep {
     assert_eq!(set(&a.sites), set(&b.sites), "{sql}");
     let msgs = |v: &[String]| v.iter().cloned().collect::<BTreeSet<_>>();
     assert_eq!(msgs(&a.messages), msgs(&b.messages), "{sql}");
-    assert_eq!(a.after[..5], b.after[..5], "{sql}");
+    assert_eq!(
+        a.after[..PROBES_PER_TENANT],
+        b.after[..PROBES_PER_TENANT],
+        "{sql}"
+    );
     a
 }
 
 /// 較正（確認点・poll の総数）と、到達する名前付き確認点の集合（辞書順）を絶対値で固定する。
 fn pin(a: &Sweep, calibration: (u32, u32), sites: &[&str]) {
-    assert_eq!(a.calibration, calibration);
-    let got: Vec<&str> = a
-        .sites
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    assert_eq!(got, sites);
+    let got: BTreeSet<&str> = a.sites.iter().copied().collect();
+    if change_log_forced() {
+        // 変更ログの強制有効時は記録ぶん確認点が増える。総数は下限・poll は絶対値・名前付き確認点は包含で固定する。
+        assert!(
+            a.calibration.0 >= calibration.0 && a.calibration.1 == calibration.1,
+            "{:?}",
+            a.calibration
+        );
+        let want: BTreeSet<&str> = sites.iter().copied().collect();
+        assert!(want.is_subset(&got), "missing: {:?}", want.difference(&got));
+    } else {
+        assert_eq!(a.calibration, calibration);
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), sites);
+    }
 }
 
 #[test]
