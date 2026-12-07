@@ -119,14 +119,15 @@ fn grant_accepts_and_revoke_rejects_without_advertising_columns() {
 
 /// 未修飾名の `search_path` 解決と `COPY` の宛先は、確定済みの USAGE ではなく write txn の USAGE で決まる
 /// （`public.t` を読めない主体でも、GRANT の後は先行 path の `s.t` へ解決されて受理される）。
+/// DDL の後に Parse する場合だけを対象にする（DDL 前の Parse は確定時点の USAGE で解決されるため別の挙動）。
 #[test]
-fn unqualified_names_resolve_by_the_txn_usage_in_every_parse_time() {
+fn unqualified_names_resolve_by_the_txn_usage_when_parsed_after_ddl() {
     let scenarios: &[&[&str]] = &[
         &["SET search_path TO s, public", "SELECT a FROM t ORDER BY a"],
         &["SET search_path TO s, public", "COPY t TO STDOUT"],
     ];
+    let parse_at = ParseAt::AfterDdl;
     {
-        let parse_at = ParseAt::AfterDdl;
         let r = run_world_ext(
             "u4040",
             World::Target,
