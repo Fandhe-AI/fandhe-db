@@ -5,7 +5,8 @@
 //! C1 p95 は本ベンチが計測する（毎クエリ候補行を redb から再デコードするのが支配項）。
 //!
 //! - 診断 A/B: SQL 表層 vs `EngineCore::search` の interleaved A/B（[`harness::ab::run_ab`]）。
-//!   合否に含めない。後者は `PrefilterCache` がウォームなので `median_ratio` は参考値。
+//!   合否に含めない。後者は `PrefilterCache` がウォームで、距離も内積（前者の `<=>` は
+//!   コサイン距離）なので `median_ratio` は参考値。
 //! - 専有環境: 自動判定できないため `BENCH_DEDICATED_ENV=1` の run でのみ宣言を記録する
 //!   （[`dedicated_env_attested_from_env`]）。未設定の run は条件7 の判定対象から明示的に
 //!   除外する（silent skip にしない）。

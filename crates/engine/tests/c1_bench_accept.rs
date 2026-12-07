@@ -173,7 +173,7 @@ fn c1_where_statement_rejects_invalid_table_and_column_identifiers() {
 }
 
 // --- SQL-1 end-to-end: c1_statement の出力が EngineCore::execute_sql に受理され、
-//     結果 id 列が CpuScalarProvider の Top-k と一致すること -----------------------
+//     結果 id 列がコサイン距離の参照 Top-k（距離昇順・同距離 id 昇順）と一致すること ---
 
 #[path = "../src/test_util/temp_db.rs"]
 mod temp_db;
