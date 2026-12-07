@@ -61,7 +61,16 @@ fn run<'a>(
     txn: &mut SessionTransaction<'a>,
     sql: &str,
 ) -> Result<SqlOutcome, SqlSurfaceError> {
-    core.execute_sql_in_txn(&ctx(tenant), session, txn, sql)
+    let mut last = None;
+    for part in sql.split(" ;; ") {
+        let r = core.execute_sql_in_txn(&ctx(tenant), session, txn, part);
+        let failed = r.is_err();
+        last = Some(r);
+        if failed {
+            break;
+        }
+    }
+    last.expect("non-empty sql")
 }
 
 fn run_ok<'a>(
@@ -687,7 +696,7 @@ fn rolled_back_data_modifying_cte_leaves_no_trace_in_later_reads() {
 }
 
 // 残る拒否（removed・SCHEMA・guarded・ビューを読む主クエリ）は固定文言の `0A000`。
-// tracked: #3533, #3713, #3769, #3783
+// tracked: #3533, #3713, #3769, #3784
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
     // (ラベル, 自動コミットで先に作るもの, Tx 内の DDL, 文, 期待する文言。None は SQLSTATE `0A000` のみ確認)
@@ -703,7 +712,7 @@ fn forms_that_stay_rejected_after_ddl() {
         (
             "removed",
             &["CREATE SEQUENCE q"],
-            "ALTER TABLE t RENAME COLUMN body TO body2",
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             dm,
             Some(GENERIC),
         ),

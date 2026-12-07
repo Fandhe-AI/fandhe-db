@@ -331,7 +331,7 @@ fn remaining_rejections_stay_fixed_and_do_not_leak() {
     auto(&w, "alice", &mut op, "CREATE TABLE other (k INTEGER)");
     let mut s = owner("alice");
     for ddl in [
-        "ALTER TABLE other RENAME COLUMN k TO k2",
+        "ALTER TABLE other RENAME TO other_rn ;; ALTER TABLE other_rn RENAME TO other",
         "CREATE SCHEMA ss CREATE TABLE sst (k INTEGER)",
         "GRANT SELECT ON other TO rr",
     ] {

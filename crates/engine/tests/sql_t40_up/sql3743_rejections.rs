@@ -44,7 +44,7 @@ const SCHEMA_CLOSED: (&str, &str) = (
     "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [Failed]",
 );
 const REMOVED_CLOSED: (&str, &str) = (
-    "ALTER TABLE other RENAME COLUMN k TO k2",
+    "ALTER TABLE other RENAME TO other_rn ;; ALTER TABLE other_rn RENAME TO other",
     "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed]",
 );
 const GUARDED_CLOSED: (&str, &str) = (

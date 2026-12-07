@@ -84,6 +84,7 @@ pub(super) fn view_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
         || txn.has_guarded_ddl()
         || txn.ddl_removed()
         || txn.ddl_renamed()
+        || txn.ddl_column_renamed()
         || txn.ddl_schema_changed()
 }
 

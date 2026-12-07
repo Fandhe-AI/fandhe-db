@@ -417,7 +417,10 @@ fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
     let cases: [(&str, &[&str]); 4] = [
         (
             "removed",
-            &["DROP TABLE dx", "ALTER TABLE sq RENAME COLUMN w TO w2"],
+            &[
+                "DROP TABLE dx",
+                "ALTER TABLE sq RENAME TO sq_rn ;; ALTER TABLE sq_rn RENAME TO sq",
+            ],
         ),
         (
             "schema",

@@ -4,7 +4,7 @@
 //!
 //! 比較対象の世界は、同じ DDL を autocommit で先に確定させ、DDL を積まない Tx で同じ文を流す世界。
 //! Tx 内の世界は、結果・タグ・SQLSTATE・文言が比較対象の世界と一致し、巻き戻しと COMMIT の後の状態も揃う。
-//! 残す拒否（`RENAME COLUMN`〔#3783〕）は固定文言の `0A000` である。
+//! 残す拒否（`RENAME TO` の往復〔#3784〕）は固定文言の `0A000` である。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -576,14 +576,17 @@ fn no_stale_catalog_path() {
 }
 
 /// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。文言は対象の有無で変わらず、名前を含まない。
-// tracked: #3783
+// tracked: #3784
 #[test]
 fn only_this_form_changes_the_mark() {
     let (core, _g) = world("sql3781-keep");
     auto_ok(&core, "alice", "CREATE SCHEMA s");
     auto_ok(&core, "alice", "CREATE TYPE s.sm AS ENUM ('q')");
     let mut shown = Vec::new();
-    for ddls in [vec!["ALTER TABLE plain RENAME COLUMN w TO w2"]] {
+    for ddls in [vec![
+        "ALTER TABLE plain RENAME TO plain_rn",
+        "ALTER TABLE plain_rn RENAME TO plain",
+    ]] {
         let mut s = ddl_session();
         let mut txn = core.new_session_transaction();
         tx_ok(&core, &mut s, &mut txn, "BEGIN");

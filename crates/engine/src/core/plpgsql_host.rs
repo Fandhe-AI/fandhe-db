@@ -459,9 +459,9 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 Some(&resolver),
                 read_snap.map(crate::core::PathSnap::Read),
                 crate::sql::txn_overlay::probe_of(txn),
-                // 本体の文の ACL は確定済みカタログを読む（Issue #3713 の受け皿。結線済みの `RENAME TO` の後は
-                // 新名が確定済みカタログに無く拒否側に倒れる）。
-                None,
+                // 結線済みの改名を積んだ Tx は ACL を write txn で読む（確定済みカタログの旧列・旧名の ACL を使わない）。
+                // それ以外は従来どおり確定済みカタログ（受け皿は #3713）。
+                super::txn_ddl::renamed_acl_writer(txn),
             )?
         };
         let writes = self.gate_parsed(&parsed)?;

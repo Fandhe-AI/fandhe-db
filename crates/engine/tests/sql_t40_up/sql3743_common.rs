@@ -147,7 +147,16 @@ pub(crate) fn run<'a>(
     t: &mut SessionTransaction<'a>,
     sql: &str,
 ) -> Result<SqlOutcome, SqlSurfaceError> {
-    core.execute_sql_in_txn(&ctx(tenant), s, t, sql)
+    let mut last = None;
+    for part in sql.split(" ;; ") {
+        let r = core.execute_sql_in_txn(&ctx(tenant), s, t, part);
+        let failed = r.is_err();
+        last = Some(r);
+        if failed {
+            break;
+        }
+    }
+    last.expect("non-empty sql")
 }
 
 pub(crate) fn ok<'a>(

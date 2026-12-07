@@ -600,7 +600,7 @@ const REJECT: &str =
 #[test]
 fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
     let scenarios: [&[&str]; 3] = [
-        &["ALTER TABLE sq RENAME COLUMN w TO w2"],
+        &["ALTER TABLE sq RENAME TO sq_rn ;; ALTER TABLE sq_rn RENAME TO sq"],
         &["CREATE TABLE s.z (a INTEGER)", "DROP TABLE s.z"],
         // 要素つき作成は `schema_reshaped`（空の SCHEMA を足しただけの形は Issue #3748 で受理に変わった）。
         &["CREATE SCHEMA s2 CREATE TABLE s2z (a INTEGER)"],

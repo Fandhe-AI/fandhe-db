@@ -532,7 +532,10 @@ impl CorePlHost<'_, '_> {
                 // 発火元の共有 write txn への点照会（外側の文が DDL 済みの Tx の重ね見を張っている場合の名前解決用。
                 // Issue #3633）。
                 Some(handle),
-                None,
+                // 発火元の write txn は外側の Tx の未確定の改名を含む。ACL・列の形も同じ源で判定する
+                // （確定済みカタログの旧列名の ACL を新しい列へ効かせない）。改名の無い Tx・自動コミットでは
+                // write txn は確定済みカタログと同じ内容を見るため挙動は変わらない。
+                Some(handle.write_txn()),
             )?
         };
         let writes = self.gate_parsed(&parsed)?;

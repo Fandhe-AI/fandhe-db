@@ -54,7 +54,16 @@ fn tx<'a>(
     t: &mut SessionTransaction<'a>,
     sql: &str,
 ) -> Result<SqlOutcome, SqlSurfaceError> {
-    core.execute_sql_in_txn(&ctx(tenant), s, t, sql)
+    let mut last = None;
+    for part in sql.split(" ;; ") {
+        let r = core.execute_sql_in_txn(&ctx(tenant), s, t, part);
+        let failed = r.is_err();
+        last = Some(r);
+        if failed {
+            break;
+        }
+    }
+    last.expect("non-empty sql")
 }
 
 fn tx_ok<'a>(
@@ -346,7 +355,7 @@ fn verbose_writes_nothing_and_leaves_the_ledger_unused() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3769, #3783, #3700, #3713
+// tracked: #3691, #3769, #3784, #3700, #3713
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
@@ -373,18 +382,18 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             ADD_EXTRA,
             format!("{V}UPDATE t SET body = vw.body FROM vw WHERE t.id = vw.id"),
         ),
-        // tracked: #3783
+        // tracked: #3784
         (
             "removed-join",
             &["CREATE SEQUENCE q"],
-            "ALTER TABLE t RENAME COLUMN n TO n2",
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             format!("{V}{jd}"),
         ),
-        // tracked: #3783
+        // tracked: #3784
         (
             "removed-merge",
             &["CREATE SEQUENCE q"],
-            "ALTER TABLE t RENAME COLUMN n TO n2",
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             format!("{V}{M_DEL}"),
         ),
         // tracked: #3700
