@@ -375,7 +375,7 @@ sparse_refetch_summary queries=5 calls_max=7 calls_total=33 reached_cap_count=3 
   `RefetchTrackingProvider` 実測突き合わせでのみ引き続き使用）。この変更に伴い、
   間接検証だった `verify_sparse_schedule_terminal_is_stable`（終端 1 段先の
   プレフィックス固定点チェック）は不要になったため削除した（実観測に対する
-  終端安定性の間接検証という位置づけ自体が意味を失うため。加えて cursor[bot]
+  終端安定性の間接検証という位置づけ自体が意味を失うため。加えて
   レビュー〔PR #416〕は同チェックが `k >= pool_depth` の場合に境界同点グループ
   が成長中でもプレフィックスが不変になり早期停止を検出できない構造的な穴を
   指摘していた）

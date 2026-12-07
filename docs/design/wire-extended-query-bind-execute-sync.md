@@ -190,7 +190,7 @@ Sync バッチ内で後続のメッセージが失敗しても、先に commit �
 簡易クエリと同じ「commit から応答送出完了までの区間をメッセージ内に閉じる」
 位置関係で適用する（`ResponseBoundaryGuard` は `handle_execute` が Execute
 （'E'）メッセージ 1 通の処理全体を覆う形で保持する。PR #1013 レビュー
-指摘・cursor High: 当初の実装ではこのガードが欠落しており、commit 成功後に
+指摘（High）: 当初の実装ではこのガードが欠落しており、commit 成功後に
 panic すると緊急応答〔TASK-97・RECOVER-6〕が発火しない fail-open な穴が
 あった）。Sync までまとめて応答をバッファリングする最適化は、この境界を
 曖昧にしうるため見送り、将来 Issue の候補として記録するに留める。
