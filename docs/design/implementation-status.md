@@ -3250,3 +3250,9 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql3783_matrix.rs`・`sql3783_acl.rs`。既存の拒否固定は `RENAME TO` の往復（`tracked: #3784`）へ付け替え、`sql3552` は受理へ更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3783 の実装記録」。
 - 対象外: SCHEMA 配下は #3699、ビュー経由は #3769、CTAS は #3693、本体の ACL の完全な結線は #3713。依存オブジェクト・3 テナント・中断・世代キャッシュ・wire の固定は未実施。
+
+### #4120 Tx 内の関数・トリガ・GRANT の DDL の 3 テナント越境を固定する（SQL-80・SQL-40 のポインタ。参考: 親 #3699）
+
+- 変更: テストのみ。`sql_t40_up/sql4120_tenants.rs` を新設し、#4028 で受理した形と関数の作成・削除を alice の明示 Tx（簡易・拡張 × COMMIT・ROLLBACK）で流しても、bob・carol の権限・トリガの発火・ポリシー・関数が変わらず、alice の応答が他テナントの有無に依らないことを固定した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4120 の記録」。
+- 対象外: wire 経由の同等の固定と、中断・世代キャッシュの固定は本 Issue の受入基準外のため対応しない。

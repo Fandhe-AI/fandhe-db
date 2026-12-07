@@ -5071,7 +5071,7 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 
 ### 3 テナント・突合・対象外
 
-- 3 テナントの越境の表駆動テスト: `sql_t40_up/sql4031_tenants.rs`。alice・bob・carol が同名の SCHEMA（`s`・`s2`）・表・索引・ビュー・SEQUENCE・ENUM 型を持つ世界で、#3699 で受理した形（索引の作成・削除、`DROP TABLE`、`ALTER TABLE` の `ADD`・`DROP COLUMN`・`RENAME COLUMN`・`ALTER COLUMN TYPE`・`SET NOT NULL`・`ADD CONSTRAINT UNIQUE`・`DROP CONSTRAINT`・`RENAME TO`・`SET SCHEMA`・SERIAL・IDENTITY の `ADD COLUMN`、`CREATE VIEW`・`DROP VIEW`、SEQUENCE の作成・削除・`ALTER SEQUENCE`、`DROP TYPE`、表 DDL の後の行セキュリティ・`CREATE POLICY`・`DROP POLICY`）と、他テナントだけが持つ名前を指す形を alice の明示 Tx（簡易・拡張、COMMIT・ROLLBACK）で流す。bob・carol の定義・行・採番値・索引名の占有がリテラルの断面と一致すること、alice の応答（タグ・文言・SQLSTATE・Tx の状態）が入口ごとの絶対値であり alice だけの世界と一致すること、alice の確定後の断面が alice だけの世界と一致することを固定する。表の DDL の後の関数・トリガ・`GRANT` の形（`sql4028_*` の受理）は役割・関数の前提が要るため本テストの表に含めず、3 テナントの越境は未固定（受け皿の Issue は未起票）。SCHEMA 配下の `CREATE OR REPLACE VIEW` は #3701 の拒否のため対象外。
+- 3 テナントの越境の表駆動テスト: `sql_t40_up/sql4031_tenants.rs`。alice・bob・carol が同名の SCHEMA（`s`・`s2`）・表・索引・ビュー・SEQUENCE・ENUM 型を持つ世界で、#3699 で受理した形（索引の作成・削除、`DROP TABLE`、`ALTER TABLE` の `ADD`・`DROP COLUMN`・`RENAME COLUMN`・`ALTER COLUMN TYPE`・`SET NOT NULL`・`ADD CONSTRAINT UNIQUE`・`DROP CONSTRAINT`・`RENAME TO`・`SET SCHEMA`・SERIAL・IDENTITY の `ADD COLUMN`、`CREATE VIEW`・`DROP VIEW`、SEQUENCE の作成・削除・`ALTER SEQUENCE`、`DROP TYPE`、表 DDL の後の行セキュリティ・`CREATE POLICY`・`DROP POLICY`）と、他テナントだけが持つ名前を指す形を alice の明示 Tx（簡易・拡張、COMMIT・ROLLBACK）で流す。bob・carol の定義・行・採番値・索引名の占有がリテラルの断面と一致すること、alice の応答（タグ・文言・SQLSTATE・Tx の状態）が入口ごとの絶対値であり alice だけの世界と一致すること、alice の確定後の断面が alice だけの世界と一致することを固定する。表の DDL の後の関数・トリガ・`GRANT` の形（`sql4028_*` の受理）は役割・関数の前提が要るため本テストの表に含めず、3 テナントの越境は未固定（受け皿の Issue は未起票。#4120 で固定。「#4120 の記録」参照）。SCHEMA 配下の `CREATE OR REPLACE VIEW` は #3701 の拒否のため対象外。
 - `check_issue_closeout.sh 3699` は自動運転ではネットワーク・承認の都合で未実行（未検証）。親 #3699 の close 前に人が実行する。
 - 対象外: `CREATE SCHEMA` 直後の後続文は #3700（#4042 が最終仕分け）、ENUM 型は #3714、`DROP EXPRESSION` は #3715、後続文の受理は #3713・#4036、SCHEMA 配下のマテビューは #3533。
 
@@ -5180,3 +5180,16 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - 既存の拒否固定のうち `RENAME COLUMN` を `removed` の作成手段にしていたものは、`RENAME TO` の往復（改名先が確定済みで `removed`）へ付け替え（`tracked: #3784`）。`sql3552` の 2 テストは受理の挙動へ更新した。
 - 変異確認: `renamed_acl_writer` から `column_renamed` を外すと `sql3783_acl` の 2 テストが失敗する。
 - 既知の差・未検証: 依存オブジェクト（CHECK・生成列・索引・外部キー・ポリシー・トリガ）の網羅表、3 テナントの越境、可視性、中断・世代キャッシュ、拡張クエリ・wire の固定、PG17 実機照合は本記録の範囲では未固定（後続で追加）。
+
+## #4120 の記録（Tx 内の関数・トリガ・GRANT・ポリシーの DDL の 3 テナント越境。SQL-80・SQL-40 のポインタ。参考: 親 #3699）
+
+本番コードは変えない。#4028 で受理した形と、同じ Tx に積んだ関数の作成・削除を、alice の明示 Tx で流しても他テナントに越境しないことを固定した。
+
+- テスト: `sql_t40_up/sql4120_tenants.rs`（表駆動 20 ケース × 簡易・拡張 × COMMIT・ROLLBACK）。
+- 世界: alice・bob・carol が同名の SCHEMA `s`・表・関数・トリガ・ポリシー・ロール `ra`（所有者）・`rb`（ACL の対象）を持つ。bob だけが同名のトリガ `g`・ポリシー `p`・`rb` への `s.t` の SELECT を、carol だけが同名の関数 `s.fnew` を持つ。bob・carol は専用の SCHEMA・関数も持ち、bob は専用ロールも持つ。
+- 主体: ロール ID の採番カウンタは全テナントで共有されるため、`resolve_users_file_role` で名前から引いて束縛する（所有者は DDL 権限つき）。
+- 監査表: トリガ関数の本体は SCHEMA 修飾名の表を書けないため、公開の監査表（行はテナントごとに分かれる）に、関数ごとのテナント印を書く。発火時の関数が自テナントのものであることを断面で見る。
+- ケースの分類: 受理の形（`GRANT`・`REVOKE`・SEQUENCE の権限・トリガの作成と削除・ポリシーの作成から削除まで・未修飾名の 2 つの `search_path`）、関数の作成・削除（受理される形と、積んだ DDL の後で `0A000` のまま閉じる形）、他テナント専用の名前を指す形。
+- 固定する性質: bob・carol の断面（`rb` の読み取り・採番の権限・トリガの発火と印・DROP の成否）が alice が何もしない世界のリテラルと一致する。alice の応答が入口ごとの絶対値で、alice だけの世界と一致する。alice の確定後の断面が alice だけの世界と一致する。応答が入力の反響以外で他テナントの名前を含まない。
+- 越境は検出されなかった。期待値は実行して得た値で固定し、アサーションは弱めていない。
+- 対象外: 新しい形の受理、wire 経由（`wire_proto`）の同等の固定、中断・世代キャッシュの固定。いずれも本 Issue の受入基準外のため対応しない。
