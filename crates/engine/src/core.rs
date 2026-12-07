@@ -8034,7 +8034,7 @@ impl EngineCore {
             || crate::sql::allowlist::is_create_temp_table_statement(tokens)
     }
 
-    /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。作成文
+    /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。
     /// 作成文を含め、CTAS・一時表の作成を除く全文を共有 write txn から引く（簡易クエリ・拡張クエリの Parse・Bind・Describe が共有）。
     /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
     /// 鍵は印ではなく `schema_added_only` にし、作成の経路が印を立て忘れても fail-open にならない。
