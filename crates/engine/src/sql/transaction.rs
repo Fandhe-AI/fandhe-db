@@ -803,6 +803,8 @@ pub(crate) enum GuardedKind {
     Trigger,
     /// 関数の削除。
     Function,
+    /// SCHEMA の USAGE だけの `GRANT`／`REVOKE`（`Privilege` へ含めない。Issue #4039）。
+    SchemaUsage,
 }
 
 impl GuardedKind {
@@ -827,6 +829,11 @@ impl GuardedMarks {
 
     pub(crate) fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// 集合がちょうど `{kind}` か。
+    pub(crate) fn only(self, kind: GuardedKind) -> bool {
+        self.0 == kind.bit()
     }
 }
 
@@ -2267,6 +2274,25 @@ impl<'e> SessionTransaction<'e> {
     /// この Tx が権限・ポリシー等の DDL を積み済みか（印が 1 種別でも立っているか）。`Active` 以外では `false`。
     pub(crate) fn has_guarded_ddl(&self) -> bool {
         !self.guarded_marks().is_empty()
+    }
+
+    /// 積んだ DDL が SCHEMA の USAGE の `GRANT`／`REVOKE` だけの Tx か（Issue #4039）。
+    /// 後続文の USAGE・ACL・SCHEMA 解決を write txn 上で判定してよいのはこの形だけ。
+    /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
+    pub(crate) fn ddl_schema_usage_only(&self) -> bool {
+        matches!(&self.state, TxnState::Active(_))
+            && self.guarded_marks().only(GuardedKind::SchemaUsage)
+            && !self.has_relation_ddl()
+            && !self.ddl_schema_changed()
+            && !self.ddl_removed()
+            && !self.ddl_dropped()
+            && !self.ddl_renamed()
+            && !self.ddl_column_renamed()
+            && !self.ddl_schema_relations_created()
+            && !self.ddl_schema_relations_dropped()
+            && !self.ddl_schema_types_created()
+            && !self.ddl_schema_added_then_populated()
+            && !self.has_function_ddl()
     }
 
     /// DDL 本体の成功を記録する（[`Self::mark_ddl_started`] の後に呼ぶ）。`removed` は表・索引を DROP した
@@ -4579,7 +4605,8 @@ mod tests {
         }
     }
 
-    const ALL_KINDS: [GuardedKind; 6] = [
+    const ALL_KINDS: [GuardedKind; 7] = [
+        GuardedKind::SchemaUsage,
         GuardedKind::Privilege,
         GuardedKind::Role,
         GuardedKind::Owner,
@@ -4643,6 +4670,30 @@ mod tests {
         assert_eq!(marks_of(&txn).len(), 2);
         txn.restore_ddl_started(snap);
         assert_eq!(marks_of(&txn), vec![GuardedKind::Policy]);
+    }
+
+    /// `ddl_schema_usage_only` は `{SchemaUsage}` だけのときに真で、他の印・DDL が 1 つでも混ざると偽。
+    #[test]
+    fn schema_usage_only_requires_exactly_that_mark() {
+        let (storage, _guard) = open_test_storage("usage-only");
+        let (mut txn, mut ss) = explicit_txn(&storage);
+        assert!(!txn.ddl_schema_usage_only());
+        txn.savepoint("a", &ss).unwrap();
+        txn.mark_ddl_guarded(GuardedKind::SchemaUsage);
+        assert!(txn.ddl_schema_usage_only());
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        assert!(!txn.ddl_schema_usage_only());
+        for other in ALL_KINDS.iter().filter(|k| **k != GuardedKind::SchemaUsage) {
+            txn.mark_ddl_guarded(GuardedKind::SchemaUsage);
+            txn.mark_ddl_guarded(*other);
+            assert!(!txn.ddl_schema_usage_only(), "{other:?}");
+            txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        }
+        txn.mark_ddl_guarded(GuardedKind::SchemaUsage);
+        txn.mark_ddl_started();
+        assert!(!txn.ddl_schema_usage_only());
+        txn.mark_schema_added();
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
     }
 
     /// 印は `ActiveTxn` と寿命を共にし、ROLLBACK の後の次の Tx には持ち越されない（COMMIT は writer が要るため結合側）。

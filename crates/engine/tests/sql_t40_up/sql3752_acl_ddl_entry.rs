@@ -141,7 +141,8 @@ fn assert_fixed(r: Result<(), engine::sql::allowlist::SqlSurfaceError>, what: &s
 #[test]
 fn followers_after_privilege_ddl_stay_fixed_for_simple_query_and_copy() {
     let (core, _g) = fixture("sql3752_followers", false);
-    for ddl in DDLS {
+    // SCHEMA の USAGE だけの DDL は簡易クエリ・COPY を受理する（`sql4039_oracle`）。
+    for ddl in DDLS.iter().filter(|d| !d.contains("ON SCHEMA")) {
         for f in FOLLOWERS {
             let mut s = alice();
             let mut txn = core.new_session_transaction();
@@ -156,8 +157,8 @@ fn followers_after_privilege_ddl_stay_fixed_for_simple_query_and_copy() {
     }
 }
 
-/// 拡張クエリの Execute も固定文言の `0A000`。
-// tracked: #3713
+/// 拡張クエリの Execute も固定文言の `0A000`（SCHEMA の USAGE の DDL の後は受け皿が #4040）。
+// tracked: #3713, #4040
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3752 の実装記録」
 #[test]
