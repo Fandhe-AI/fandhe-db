@@ -86,6 +86,8 @@ fn rollback_to_savepoint_rewinds_the_usage_decision() {
 }
 
 /// Bind が DDL より前の portal は、REVOKE の後も GRANT の後も「bind it again」の `0A000` で閉じたままにする。
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#3822 の実装記録」
 #[test]
 fn portal_bound_before_ddl_stays_closed_with_bind_again() {
     for ddl in [REVOKE, GRANT] {
