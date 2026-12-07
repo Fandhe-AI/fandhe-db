@@ -74,18 +74,7 @@ fn values_match_in_the_extended_protocol() {
     for pre in PATHS {
         for stmt in &STMTS[..3] {
             let stmts: Vec<&str> = pre.iter().copied().chain([*stmt]).collect();
-            let o = run_with(
-                "s4037x",
-                true,
-                World::Oracle,
-                Entry::Simple,
-                &[],
-                &[],
-                &stmts,
-                &[],
-            );
             let ext = |w| run_with("s4037x", true, w, Entry::Extended, &[], &[], &stmts, &[]);
-            let _ = o;
             assert_eq!(ext(World::Oracle), ext(World::Target), "{pre:?} {stmt}");
         }
     }
