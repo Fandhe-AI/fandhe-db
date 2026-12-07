@@ -225,7 +225,7 @@ const CASES: &[Case] = &[
 
 /// 世界を組む。alice は SCHEMA `s`（表 `t`・`u`・`audit`・SEQUENCE `q`・関数 `rec`・`fx`・`f`・トリガ `ga`・ポリシー `pa`）と
 /// ロール `ra`（所有者）・`rb`（ACL の対象）を持つ。`others` が真なら bob・carol も同名のオブジェクトを持ち、
-/// bob だけが同名のトリガ `g`・ポリシー `p`・`rb` への `s.t` の SELECT を、carol だけが同名の関数 `s.fnew` を持つ。
+/// bob だけが同名のトリガ `g`・ポリシー `p`・`rb` への `s.t` の SELECT と `s.q` の USAGE を、carol だけが同名の関数 `s.fnew` を持つ。
 /// bob・carol はさらに専用の SCHEMA・関数（`<名>only`・`<名>fn`）を持ち、bob は専用ロール `bobrole` も持つ。
 fn world(label: &str, others: bool) -> (EngineCore, CleanupGuard) {
     let (core, g) = new_core(label);
@@ -277,6 +277,7 @@ fn world(label: &str, others: bool) -> (EngineCore, CleanupGuard) {
                 format!("CREATE TRIGGER g AFTER INSERT ON s.t {TRG}"),
                 "CREATE POLICY p ON s.t FOR SELECT USING (true)".to_string(),
                 "GRANT SELECT ON s.t TO rb".to_string(),
+                "GRANT USAGE ON SEQUENCE s.q TO rb".to_string(),
             ]),
             "carol" => stmts.push(format!("CREATE FUNCTION s.fnew() {noop}")),
             _ => {}
@@ -407,10 +408,10 @@ fn run_case(core: &EngineCore, entry: Entry, stmts: &[&str], commit: bool) -> Ve
 const WANT_BOB: &str = r##"rb: SELECT id FROM s.t ORDER BY id => [Scalar { name: "id", ty: BigInt }] 1
 rb: SELECT id FROM s.u ORDER BY id => [Scalar { name: "id", ty: BigInt }] 7
 rb: SELECT id FROM s.t2 ORDER BY id => 42P01: undefined table: s.t2
-rb: INSERT INTO s.u (id) VALUES (nextval('s.q')) USING OPERATION_ID 'snap-seq' => 42501: permission denied
+rb: INSERT INTO s.u (id) VALUES (nextval('s.q')) USING OPERATION_ID 'snap-seq' => Insert(InsertOutcome { rows_affected: 1, incremental: None })
 owner: INSERT INTO s.t (id, body) VALUES (900, 'snap') USING OPERATION_ID 'snap-ins' => Insert(InsertOutcome { rows_affected: 1, incremental: None })
 owner: SELECT tg, ow FROM audit ORDER BY tg => [Scalar { name: "tg", ty: Text }, Scalar { name: "ow", ty: BigInt }] g,2;ga,2
-owner: SELECT id FROM s.u ORDER BY id => [Scalar { name: "id", ty: BigInt }] 7
+owner: SELECT id FROM s.u ORDER BY id => [Scalar { name: "id", ty: BigInt }] 1;7
 owner: DROP TRIGGER g ON s.t => DropTrigger(DropTriggerOutcome { skipped: false })
 owner: DROP TRIGGER ga ON s.t => DropTrigger(DropTriggerOutcome { skipped: false })
 owner: DROP TRIGGER g2 ON s.t => 42704: index does not exist: g2
