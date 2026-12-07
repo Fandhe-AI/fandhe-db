@@ -5254,3 +5254,45 @@ Issue・親に定義が無いため、#4032 が受理した populated の Tx（�
 ### 対象外
 
 システムカタログの Tx 内の見え方は #3562。
+
+## #4039 の実装記録（同じ Tx の SCHEMA の USAGE の `GRANT`／`REVOKE` の後の後続文。SQL-80・SQL-40 のポインタ。親 #3700・関連 #3713）
+
+### 目的
+
+SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡易クエリ・`COPY`）を、USAGE・表の権限・名前の解決とも write txn 上で判定して受理する。結果は、同じ DDL を autocommit で先に確定させた世界（オラクル）と一致させる。判定は既存の `check_schema_usage`・`evaluate_in_txn` を使い、読み取り元だけを差し替える。
+
+### 印と唯一の述語
+
+- `GuardedKind::SchemaUsage` を足した（「#3727 の実装記録」の種別表の 7 行目）。`GRANT`／`REVOKE` が `SchemaUsage` になるのは次をすべて満たすときだけで、それ以外の権限形は `Privilege` のまま（`grant_guarded_kind`）。
+  - `ON SCHEMA`、権限は USAGE のみ、列指定なし、`GRANT OPTION` なし、`CASCADE` なし
+- `SessionTransaction::ddl_schema_usage_only()` が唯一の述語。印が `{SchemaUsage}` だけで、表・SCHEMA・関数・改名・削除・型の DDL の印が 1 つも無いときだけ真。新しい DDL の印を足すときはここへ否定を足す（既定は偽側）。
+
+### 読み取り元の選択
+
+解決器・`path_src`・ACL を同じ write txn にそろえる（一部だけだと GRANT の後に偽の `42501`、REVOKE の後に古い状態で通る）。
+
+| 入口 | 解決器 | `path_src` | ACL |
+| ---- | ------ | ---------- | --- |
+| 簡易クエリ（`execute_sql_in_txn_unscrubbed`） | `schema_resolve_writer` | `schema_added_path_src`（usage-only も writer） | `acl_writer_for` |
+| 定数 SELECT（`current_schema` 系） | `schema_resolve_writer` | - | - |
+| `COPY`（`begin_copy_in_txn`） | `schema_resolve_writer` | `copy_path_src` | `acl_writer_for` |
+| トリガ本体（`run_tokens_trigger`） | 発火元の write txn | `PathSnap::Writer` | 発火元の write txn（従来どおり） |
+
+- トリガ本体は、解決器と `search_path` を ACL と同じ発火元の write txn から引くよう揃えた。自動コミットでは write txn は確定済みと同じ内容を読む。関数本体では修飾名を書けないため、結合テストはオラクル比較にせず、読み取り元の一致は上の表で担保する。
+- 到達しない読み取り（カーソル・ルーチン呼び出し・`DO`・一時表の経路）は許可リストで閉じている。関数の EXECUTE の拒否集合は USAGE の DDL で変わらない。
+
+### 許可リストと拡張クエリ
+
+- `schema_usage_only_allows`: `INSERT`・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（結合 DML を除く）。`COPY` は `check_post_ddl_copy` が受理する。列挙外は従来の guarded の許可リストで判定する（`tracked: #3713`）。
+- 拡張クエリの Bind は確定済みの USAGE で解決するため、許可リストを開くのと同じコミットで Execute と `COPY` の portal を閉じた（`simple_query_only_after_ddl_form`・`check_simple_query_only_after_ddl`。固定文言は従来の guarded の文言）。受け皿は #4040。
+
+### 残す拒否
+
+- 他の guarded の種別・表の DDL・SCHEMA の DDL との混在、`CREATE`／`ALL ON SCHEMA`、`WITH GRANT OPTION`、`CASCADE`、`SET ROLE`、結合 DML・データ変更 CTE・CTAS・`setval`・一時表の経路: 固定文言（`tracked: #3713`。SCHEMA の DDL との混在は #3700）。
+- 拡張クエリ: #4040。所有者以外が REVOKE できる構成の越境: #4041。
+- 主体の切り替えに `SET ROLE` を使わず、同じ Tx へ別の `SessionState` を流す方式でテストする（`SET ROLE` は DDL 後の許可リストの外）。
+
+### テスト・確認
+
+- `sql_t40_up/sql4039_*`: オラクル比較（直接・PUBLIC・ロール経由・積み重ね）、COMMIT・ROLLBACK・SAVEPOINT、3 テナント・別セッションの不可視、閉じたままの形。単体テストは `transaction.rs`（述語）・`txn_security_ddl_tests.rs`（分類）。
+- 変異確認: 解決の write txn を返さないと、受理と REVOKE の拒否のテストが落ちることを確認した。ACL の読み取り元だけを戻してもテストは落ちない（USAGE は解決器が引き、表の ACL は USAGE の DDL で変わらないため）。

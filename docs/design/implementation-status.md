@@ -3284,3 +3284,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql4037_*`（値・表示名・3 テナント・巻き戻し）と wire の `sql4037_txn_schema_fn.rs`。#3748・#4032・#4035 の拒否固定は受理へ更新し、表示名の補正を撤去した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4037 の実装記録」。
 - 対象外: システムカタログの Tx 内の見え方は #3562、表・型を作った後の拡張クエリは #4033、データ変更 CTE・CTAS は #4036、`DROP SCHEMA`・`RENAME` の後は #3700。
+
+## Issue #4039: 同じ Tx の SCHEMA の USAGE の `GRANT`／`REVOKE` の後の後続文を write txn 上の再判定で受理する（SQL-80・SQL-40 のポインタ。親 #3700）
+
+- 本番コード: `GuardedKind::SchemaUsage` と `ddl_schema_usage_only()`（`sql/transaction.rs`）、分類 `grant_guarded_kind`（`core/txn_security_ddl.rs`）、許可リスト `schema_usage_only_allows`・`acl_writer_for`（`core/txn_ddl.rs`）、読み取り元の切り替え `schema_usage_writer`・`schema_resolve_writer`（`core.rs`。簡易クエリ・定数 SELECT・`COPY`）、トリガ本体の解決器と `search_path` を発火元の write txn へ（`core/plpgsql_trigger_host.rs`）。拡張クエリは Execute・`COPY` の portal を閉じたまま。
+- テスト: `sql_t40_up/sql4039_*`（オラクル比較・巻き戻し・3 テナント・閉じた形）と lib の単体テスト。`sql3752` の拒否固定のうち SCHEMA の USAGE の簡易クエリ・`COPY` は受理へ更新し、拡張クエリの固定に `tracked: #4040` を付けた。`table_generation_bump_coverage` の許可リストの行番号を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4039 の実装記録」。
+- 対象外: 拡張クエリは #4040、所有者以外が REVOKE できる構成の越境は #4041、表・列・SEQUENCE・関数の権限・`CREATE`／`GRANT OPTION`・他の guarded との混在・`SET ROLE` は #3713、SCHEMA の DDL との混在は #3700。

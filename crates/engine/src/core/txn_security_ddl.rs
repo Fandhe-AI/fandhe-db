@@ -34,6 +34,34 @@ fn internal() -> SqlSurfaceError {
     }
 }
 
+/// `GRANT`／`REVOKE` が立てる guarded の種別（Issue #4039）。
+///
+/// `SchemaUsage` は「`ON SCHEMA` の USAGE だけ・列なし・GRANT OPTION なし・CASCADE なし」の形に限る
+/// （許可方式。それ以外の権限形は `Privilege` へ倒す）。
+pub(super) fn grant_guarded_kind(
+    stmt: &crate::sql::allowlist::ValidatedGrantRevoke,
+) -> GuardedKind {
+    use crate::catalog::privilege::PRIV_USAGE;
+    use crate::sql::allowlist::GrantScope;
+    match &stmt.target {
+        GrantTarget::Roles(_) => GuardedKind::Role,
+        GrantTarget::Objects(o) => {
+            let usage_only = o.scope == GrantScope::Schemas
+                && !o.items.is_empty()
+                && o.items
+                    .iter()
+                    .all(|i| i.bits == PRIV_USAGE && i.columns.is_empty())
+                && !o.grant_option
+                && !o.cascade;
+            if usage_only {
+                GuardedKind::SchemaUsage
+            } else {
+                GuardedKind::Privilege
+            }
+        }
+    }
+}
+
 /// 表・索引・関数の DDL を積んだ Tx で、SCHEMA 配下の内部キー（`#<id>.<name>`）に解決された関数・`OWNER TO` の対象を
 /// 拒否する（`0A000`。P0・fail-closed。意図的な拒否。根拠は設計記録の #4031 の整理記録）。
 ///
@@ -239,10 +267,7 @@ impl EngineCore {
                     txn,
                     &security_ddl_relation_keys(parsed),
                 )?;
-                let snap = txn.mark_ddl_guarded(match &stmt.target {
-                    GrantTarget::Objects(_) => GuardedKind::Privilege,
-                    GrantTarget::Roles(_) => GuardedKind::Role,
-                });
+                let snap = txn.mark_ddl_guarded(grant_guarded_kind(stmt));
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, changed) = crate::sql::grant_ddl::execute_grant_revoke_in(
                     &self.storage,

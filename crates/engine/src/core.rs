@@ -6538,6 +6538,35 @@ impl EngineCore {
         }
     }
 
+    /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ明示 Tx（`ddl_schema_usage_only`）の共有 write txn（Issue #4039）。
+    /// 修飾名の解決・`search_path`・ACL の読み取り元を、この 1 つの write txn にそろえて切り替える契約
+    /// （解決器・`path_src`・ACL の一部だけ切り替えると、GRANT の後に偽の `42501`、REVOKE の後に古い ACL で通す fail-open になる）。
+    /// それ以外の Tx は `None`。
+    pub(crate) fn schema_usage_writer<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
+        if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
+            || !txn.ddl_schema_usage_only()
+        {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(w)),
+            _ => Ok(None),
+        }
+    }
+
+    /// 修飾名の SCHEMA 解決に使う共有 write txn（[`Self::schema_added_writer`] か [`Self::schema_usage_writer`]。どちらも
+    /// 偽なら `None`）。
+    pub(crate) fn schema_resolve_writer<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
+        match Self::schema_added_writer(txn)? {
+            Some(w) => Ok(Some(w)),
+            None => Self::schema_usage_writer(txn),
+        }
+    }
+
     /// [`Self::schema_resolver_for`] の、`writer` があればその共有 write txn から SCHEMA の ID と USAGE を引く版
     /// （Issue #3748。[`Self::schema_added_writer`] が返す値を渡す）。自テナントのキーだけを引くため、他テナントの
     /// 同名 SCHEMA へは解決されず、不在と同じ `None` になる（存在のオラクルにならない）。
@@ -8029,6 +8058,7 @@ impl EngineCore {
     /// （[`Self::schema_added_creation_src`] の対象）に加え、CTAS・一時表の作成を除く全文を共有 write txn から引く。
     /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
     /// 鍵は印ではなく `schema_added_only` にし、作成の経路が印を立て忘れても fail-open にならない。
+    /// SCHEMA の USAGE の DDL だけの Tx（`ddl_schema_usage_only`。Issue #4039）も同じ writer で引く。
     fn schema_added_path_src<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         tokens: &[crate::sql::lexer::Token],
@@ -8036,7 +8066,7 @@ impl EngineCore {
         if crate::sql::allowlist::is_create_table_as_statement(tokens)
             || crate::sql::allowlist::is_create_temp_table_statement(tokens)
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !txn.ddl_schema_added_only()
+            || !(txn.ddl_schema_added_only() || txn.ddl_schema_usage_only())
         {
             return Ok(None);
         }
@@ -12407,7 +12437,7 @@ impl EngineCore {
                 let resolver = self.schema_resolver_for_src(
                     ctx,
                     session,
-                    match Self::schema_added_writer(txn)? {
+                    match Self::schema_resolve_writer(txn)? {
                         Some(w) => Some(w),
                         None => txn_ddl::renamed_acl_writer(txn),
                     },
@@ -12451,7 +12481,7 @@ impl EngineCore {
                     Some(&resolver),
                     path_src,
                     crate::sql::txn_overlay::probe_of(txn),
-                    txn_ddl::renamed_acl_writer(txn),
+                    txn_ddl::acl_writer_for(txn),
                 )
             })();
             match parsed {
@@ -13567,7 +13597,7 @@ impl EngineCore {
         // SQL-43（Issue #1531）: 定数式 SELECT はテーブルを読まないため、dirty
         // テーブルの有無に関わらず autocommit と同じ実行本体へ直接委譲する。
         if let Statement::ConstSelect(validated) = &stmt {
-            let writer = Self::schema_added_writer(txn)?;
+            let writer = Self::schema_resolve_writer(txn)?;
             return self.execute_const_select_src(ctx, session, validated, writer);
         }
         let write_txn = match txn.read_source()? {
@@ -20940,7 +20970,9 @@ impl EngineCore {
             crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
                 Some(PathSnap::Read(snap))
             }
-            crate::sql::transaction::TxnReadSource::Writer(w) if txn.ddl_schema_added_only() => {
+            crate::sql::transaction::TxnReadSource::Writer(w)
+                if txn.ddl_schema_added_only() || txn.ddl_schema_usage_only() =>
+            {
                 Some(PathSnap::Writer(w))
             }
             _ => None,
@@ -20972,7 +21004,8 @@ impl EngineCore {
         if let Some(plan) = self.begin_copy_temp(ctx, session, Some(&mut *txn), sql)? {
             return Ok(plan);
         }
-        let resolver = self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
+        let resolver =
+            self.schema_resolver_for_src(ctx, session, Self::schema_resolve_writer(txn)?);
         // 未修飾名の解決は修飾名の解決より前（明示修飾 `public.t` を再解決しない。Issue #3196）。
         let copy_tokens = {
             let snap = Self::copy_path_src(txn)?;
@@ -21076,7 +21109,7 @@ impl EngineCore {
             &stmt,
             &copy_tokens,
             // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
-            match txn_ddl::renamed_acl_writer(txn) {
+            match txn_ddl::acl_writer_for(txn) {
                 Some(w) => crate::sql::privilege_gate::read::AclSource::Writer(w),
                 None => acl_snap.into(),
             },
