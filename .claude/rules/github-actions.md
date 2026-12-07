@@ -49,7 +49,6 @@ branch protection（classic）は未設定。主なジョブ名:
 | `ci.yml` の reusable（rust-ci） | `rust-ci / cargo fmt --check`・`rust-ci / cargo clippy`・`rust-ci / cargo test`・`rust-ci / cargo deny check`・`rust-ci / rust-base-ci-complete`（集約） |
 | `ai-review.yml` | `skip-guard`・`ai-review / ai-review-gate`（集約。ruleset では App ID 15368 に束縛） |
 | `detect-features.yml` | `detect-changes`・`detect-apple` |
-| 外部 | `Cursor Bugbot` |
 
 - **ジョブ名（reusable は `<呼び出しジョブ ID> / <内部ジョブ名>`）を変えると必須チェックが pending のままマージ不能になる**。
   改名・削除・追加は ruleset 側の更新が必要なため、PR 本文に「ユーザー判断事項」として明記する（ruleset は Claude が変更しない。
@@ -64,7 +63,7 @@ branch protection（classic）は未設定。主なジョブ名:
   autoMerge の G0 は PR HEAD の全 check-run が必須であることを要求し、本リポは shard のジョブ名まで必須に入れてそれを満たしているが（下のチェックリスト 4）、例外はこの provider 別だけで、
   implement-issue-tree の args `coveredChecks` で「gate が代表するチェック」として宣言し G0 の判定から外す（Fandhe-AI/agent-cli-skills#1126）。
   それ以外のジョブを `coveredChecks` で外さない
-  - autoMerge で実行するときの宣言: `"externalChecks": [{"app": "cursor", "context": "Cursor Bugbot"}]` と `"coveredChecks": [{"gate": {"app": "github-actions", "context": "ai-review / ai-review-gate"}, "covers": ["ai-review / codex / *", "ai-review / antigravity / *", "ai-review / local-llm / *"]}]`
+  - autoMerge で実行するときの宣言（Cursor Bugbot は 2026-12-07 に契約終了のため必須から外した。外部チェックは無い）: `"externalChecks": []` と `"coveredChecks": [{"gate": {"app": "github-actions", "context": "ai-review / ai-review-gate"}, "covers": ["ai-review / codex / *", "ai-review / antigravity / *", "ai-review / local-llm / *"]}]`
   - 除外が効く条件: gate が必須に App ID 束縛で載り、HEAD で success し、PR が `.github` を変えていないとき。どれかを満たさなければ従来どおり辞退する（fail-closed）。
     `coveredChecks` を持たない版の implement-issue-tree でも止まる（スキルは `update-external.yml` の「エージェントスキルを最新に更新」PR で入る）
   - 除外の根拠は人の判断: gate が `needs` で代表するのは codex・antigravity で、local LLM は gate の外の参考レビューのため結果をマージ条件にしない。
