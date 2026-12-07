@@ -153,9 +153,7 @@ pub(crate) fn run_world_ext(
                 continue;
             }
             let shown = match entry {
-                Entry::Simple => {
-                    format!("{}", step(&core, "alice", &mut m, &mut txn, sql))
-                }
+                Entry::Simple => step(&core, "alice", &mut m, &mut txn, sql).to_string(),
                 Entry::Extended => {
                     let prepared = match (parse_at, kind) {
                         (ParseAt::AfterDdl, _) => core

@@ -103,7 +103,7 @@ fn portal_bound_before_ddl_stays_closed_with_bind_again() {
         let mut m = member_alice();
         let mut txn = core.new_session_transaction();
         step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
-        let prepared = parse(&core, &m, &txn).map(|p| p);
+        let prepared = parse(&core, &m, &txn);
         let prepared = prepared.expect("parse");
         let refreshed = core.refresh_prepared_in_txn(&m, &txn, &prepared);
         let parsed = refreshed

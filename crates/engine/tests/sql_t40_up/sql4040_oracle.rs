@@ -125,7 +125,8 @@ fn unqualified_names_resolve_by_the_txn_usage_in_every_parse_time() {
         &["SET search_path TO s, public", "SELECT a FROM t ORDER BY a"],
         &["SET search_path TO s, public", "COPY t TO STDOUT"],
     ];
-    for parse_at in [ParseAt::AfterDdl] {
+    {
+        let parse_at = ParseAt::AfterDdl;
         let r = run_world_ext(
             "u4040",
             World::Target,
