@@ -3250,4 +3250,3 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql3783_matrix.rs`・`sql3783_acl.rs`。既存の拒否固定は `RENAME TO` の往復（`tracked: #3784`）へ付け替え、`sql3552` は受理へ更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3783 の実装記録」。
 - 対象外: SCHEMA 配下は #3699、ビュー経由は #3769、CTAS は #3693、本体の ACL の完全な結線は #3713。依存オブジェクト・3 テナント・中断・世代キャッシュ・wire の固定は未実施。
-
