@@ -4421,8 +4421,8 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **厳格側に倒す理由**: 旧名が消えた後の未修飾名が `search_path` 上の `public` の同名へ取り違えられるのを防ぐ（#3746・#4022 と同じ）。閉じる文言は DROP 後と共通（文言のみの既知の差）。
 - **`IF EXISTS`・`CASCADE`・`RESTRICT`**: autocommit も構文の段で `42601` のため広げない。
 - **確認点**: `trigger_sweep_4`・`ddl_final` を `catalog/rename_interrupt_tests.rs` が SQL 層から固定する。
-- **テスト**: `tests/sql_t40_up/sql4025_schema_rename_drop_constraint.rs`、`sql3747_matrix.rs`（拒否リストから外した 2 形）、`catalog/rename_interrupt_tests.rs`。
-- **対象外**: `SET SCHEMA` は #4026、SERIAL/IDENTITY 列の追加は #4027、ENUM 型の列は #3714、改名後の参照は #3782・#3693。wire の結合テストと許可リスト真偽表の単体テストは未追加。
+- **テスト**: `tests/sql_t40_up/sql4025_schema_rename_drop_constraint.rs`、`sql3747_matrix.rs`（拒否リストから外した 2 形）、`catalog/rename_interrupt_tests.rs`。wire-server は `wire_proto/sql4025_txn_schema_rename_drop_constraint.rs`（#4117）。
+- **対象外**: `SET SCHEMA` は #4026、SERIAL/IDENTITY 列の追加は #4027、ENUM 型の列は #3714、改名後の参照は #3782・#3693。許可リスト真偽表の単体テストは未追加。
 
 ## #4026 の実装記録（Tx 内の `ALTER TABLE ... SET SCHEMA`。SQL-80・TABLE-27 のポインタ。親 #3699）
 
