@@ -581,7 +581,7 @@ struct TxnDdlState {
     /// CTAS・ビュー系の DDL は閉じたままにする。
     renamed: bool,
     /// 結線済みの `RENAME COLUMN`（public の表）を積んだか（Issue #3783）。`dropped` は立てない。立っている間は
-    /// ACL・列の形の判定を write txn で行い、CTAS・ビュー系の DDL・本体（関数・トリガ）の権限判定は閉じたままにする。
+    /// ACL・列の形の判定を write txn で行う（本体〔関数・トリガ〕の解析ゲートも write txn を読む）。CTAS・ビュー系の DDL は閉じたままにする。
     column_renamed: bool,
     /// 権限・ポリシー・行セキュリティ・ロール・トリガ・関数の削除の DDL を積んだか（SQL-80・Issue #3316）。
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
