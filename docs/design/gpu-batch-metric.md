@@ -104,7 +104,7 @@ GPU 実機で性能と Recall を再計測した。生データは
 - i8 のコサインは最終スコアが `-(1 - cos)` で CPU 基準と 1.0 ずれるため、不一致件数の算出時だけ +1.0 して
   尺度を揃える（参考値）。主指標は Recall@k
 - `bench.yml` の `bench-batch` へ repo variable `BENCH_BATCH_METRIC` を注入する（未設定は内積）。
-  閾値は metric によらず既存の `bench-gate` secrets
+  閾値は metric によらず既存の `bench-gate` variables
 
 ### 環境と条件
 

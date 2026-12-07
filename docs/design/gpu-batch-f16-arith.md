@@ -308,8 +308,8 @@ verbose(core16_diag): scale_index=0 rows=64 dim=256 f16_arith_available=true \
 影響がないとは断定しない。ゲート・診断そのものの改修は
 §8.4 参照）。ゲート本体の p95（f32 常駐 vs f16 パック常駐。参考値）:
 `f32_resident_p95=1.157675ms f16_resident_p95=848.251µs`
-（`BENCH_CORE16_MIN_IMPROVEMENT_PCT=0.001` で `pass=true`。閾値そのものは
-Environment `bench-gate` secrets 管理のため本 doc には記載しない）。
+（`BENCH_CORE16_MIN_IMPROVEMENT_PCT=0.001` で `pass=true`。閾値そのものの正は
+Environment `bench-gate` variables のため本 doc には記載しない）。
 
 ### 8.3 レイテンシ比較
 

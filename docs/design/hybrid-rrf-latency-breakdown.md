@@ -811,7 +811,7 @@ Issue は `score_by_postings` のみを変更対象とし build 側の文書長�
    Top-k・同点グループは導入前と一致することを機械検証した（不一致は
    検出されなかった）
 2. Recall 層 A は green のまま不変（スコアのビット一致契約により構造的に
-   不変）。層 B（`recall.yml`。environment `recall-gate` の secrets 閾値）は
+   不変）。層 B（`recall.yml`。environment `recall-gate` の閾値）は
    ローカルで実行できないため、マージ後の `workflow_dispatch` 実測は
    引き続き管理者作業として申し送る
 3. §「受け入れ条件 3（前後比較）の実測」参照
@@ -966,7 +966,7 @@ spec 側が SSOT。本節も spec 由来の pass/fail 閾値を持たない情�
    （§「実測」参照。改善方向のシグナルは `bench-hybrid-profile`〔25,000 件
    規模〕側でより明確に確認できた）
 3. Recall 層 A は green のまま不変（等価性契約により構造的に不変）。層 B
-   （`recall.yml`。environment `recall-gate` の secrets 閾値）はローカルで
+   （`recall.yml`。environment `recall-gate` の閾値）はローカルで
    実行できないため、マージ後の `workflow_dispatch` 実測は引き続き管理者
    作業として申し送る
 

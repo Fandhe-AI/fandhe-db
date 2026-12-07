@@ -31,19 +31,20 @@ name: Recall
 # `RERANK_RECALL_MIN_*`（下記 strict モード参照）が environment `recall-gate` に
 # 未設定のまま schedule 実行された場合は fail-closed で run が red になり、
 # 「一度も評価していない run」が green として埋もれることはない
-# （README「Recall 回帰ハーネスの repo secrets」参照）。
+# （README「Recall 回帰ハーネスの Environment `recall-gate` variables」参照）。
 #
 # `pull_request` トリガは意図的に設定しない（PR #147 codex-review P0 指摘で追加後に
 # 巻き戻した。`pull_request` で起動する job は PR 側の untrusted なコード
 # （Makefile・テストコード含む）を checkout して実行するため、PR がコードを書き換えて
 # `HYBRID_RECALL_MIN_*`（spec 由来の非公開閾値）を標準出力へ書き出すだけで public
 # Actions ログから spec の数値基準を取得できてしまう
-# ——`.claude/rules/spec-confidentiality.md` の P0 違反。層 B（spec 閾値ゲート）は
+# ——`.claude/rules/spec-confidentiality.md` の P0 違反。閾値を secrets で秘匿していた時期の
+# 理由で、2026-12-08 以降は当たらないが、トリガ構成は据え置く。層 B（spec 閾値ゲート）は
 # 既定ブランチの trusted なコードのみが走る `workflow_dispatch`（手動）・`schedule`
 # （週次自動。#168 で再追加済み）に限定する。PR のマージ判定は層 A（`crates/engine/tests/
 # hybrid_recall.rs` の `#[test]`。spec 数値を含まない public な固定値回帰）が担い、
 # `.github/workflows/ci.yml` の `cargo test` で PR ごとに常時実行される——という
-# 役割分担にする（README「Recall 回帰ハーネスの repo secrets」・
+# 役割分担にする（README「Recall 回帰ハーネスの Environment `recall-gate` variables」・
 # `docs/design/hybrid-recall-regression.md` 参照）。
 #
 # `workflow_dispatch` は任意の ref を選択して起動できるため、トリガを絞るだけでは
@@ -59,33 +60,31 @@ name: Recall
 # write 権限者が別ブランチでこのガードを外した recall.yml を push して
 # `workflow_dispatch` すれば、選択した ref の YAML がそのまま実行される
 # （workflow_dispatch は選択 ref の workflow 定義を使う）。加えて repo レベルの
-# Actions secrets（`secrets.*`）はどのブランチのどの workflow からも読めるため、
+# secrets・variables はどのブランチのどの workflow からも読めるため、
 # YAML 内の if 条件だけでは `HYBRID_RECALL_MIN_*` の参照を防げない
-# （レビューの High 指摘。当初の指摘は repo variables に対するものだったが、
-# repo レベルの secrets も同じくどのブランチからも読める点は変わらないため、
-# secrets 化後も environment によるスコープ限定が引き続き必要）。
+# （レビューの High 指摘）。
 #
 # そのため実行境界は YAML の条件式ではなく GitHub Environments のブランチ保護で作る:
 # `recall-regression` job に `environment: recall-gate` を指定し、
 # `HYBRID_RECALL_MIN_*` は repo レベルではなく environment `recall-gate` の
-# secrets として設定する（参照記法 `secrets.*` は repo レベルと同じだが、
+# variables として設定する（参照記法 `vars.*` は repo レベルと同じだが、
 # environment 指定により解決スコープが repo レベルから environment レベルへ
 # 切り替わる）。environment `recall-gate` は deployment branch policy で
 # `main` のみに制限して作成する（リポジトリ管理者作業。
 # `docs/design/ci-gate-variables.md` 参照）。
 # これにより main 以外の ref から起動した run は environment `recall-gate` に
-# アクセスできず、その run 内の secrets 参照はすべて未設定（空文字列）に解決される
+# アクセスできず、その run 内の閾値参照はすべて未設定（空文字列）に解決される
 # ——別ブランチの改変 YAML から `if`／`checkout ref` を外して workflow_dispatch した
 # としても、`recall-gate` environment 自体にアクセスできないため閾値を取得できない。
 # 既存の `if: github.ref == 'refs/heads/main'`・`checkout ref: main` は
 # defense-in-depth として維持する（environment 保護がバイパスされた場合の
 # 追加防御。単独では実行境界として不十分な点は上記のとおり）。
 #
-# なお `HYBRID_RECALL_MIN_*` 等の閾値注入を variables から environment `recall-gate`
-# の secrets へ切り替えた経緯（Issue #286。`env:` ブロックがログへ値付きで印字される
-# ことによる漏えい）は `docs/design/ci-gate-variables.md` 参照。secrets は Actions が
-# 一致文字列を自動的に `***` へマスクするため同じ経路では漏えいしない。上記の
-# environment によるブランチ保護は secrets 化後も引き続き実行境界として維持する。
+# なお `HYBRID_RECALL_MIN_*` 等の閾値は Issue #286 で environment `recall-gate` の secrets
+# へ移したが（`env:` ブロックが値付きでログへ出るため）、数値基準は公開可（オーナー判断
+# 2026-08-29、`.claude/rules/spec-confidentiality.md`）のため、2026-12-08 のオーナー判断で
+# variables へ戻した（`docs/design/ci-gate-variables.md` 参照）。閾値は `env:` ブロック
+# としてログに出る。上記の environment によるブランチ保護は据え置く。
 #
 # `HYBRID_RECALL_REQUIRE_THRESHOLDS=1`（下の Run step 参照）は strict モードを
 # 有効化するフラグで、`HYBRID_RECALL_MIN_*` が未設定の場合を「一度も評価していない
@@ -168,9 +167,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # environment 保護（deployment branch policy で main のみに制限。
-    # リポジトリ管理者が事前に作成する）が実際の実行境界。`secrets.HYBRID_RECALL_MIN_*`
-    # はこの environment の secrets として設定し、repo レベルには置かない
-    # （冒頭コメント参照。レビューの High 指摘対応＋Issue #286 の secrets 化）。
+    # リポジトリ管理者が事前に作成する）が実際の実行境界。`vars.HYBRID_RECALL_MIN_*`
+    # はこの environment の variables として設定し、repo レベルには置かない
+    # （冒頭コメント参照。レビューの High 指摘対応）。
     environment: recall-gate
     permissions:
       contents: read
@@ -197,8 +196,8 @@ jobs:
         # 数値基準（Recall 下限）は spec（TASK-104・SEARCH-1, SEARCH-2）が SSOT のため
         # 本ワークフローにはハードコードしない。environment `recall-gate`（上の
         # `environment:` 参照。main のみに制限した deployment branch policy 付き）の
-        # Actions secrets（`secrets.*`。Issue #286）から注入する。参照記法は repo
-        # レベル secrets と同じ `secrets.*` だが、job に `environment:` を指定して
+        # variables（`vars.*`）から注入する。参照記法は repo
+        # レベル variables と同じ `vars.*` だが、job に `environment:` を指定して
         # いるため解決スコープが environment レベルに切り替わる。
         #
         # `HYBRID_RECALL_REQUIRE_THRESHOLDS=1`（strict モード。冒頭コメント参照）を
@@ -211,7 +210,8 @@ jobs:
         # resolve_gate_threshold` 参照）。設定済みで非数値・範囲外の場合は
         # strict モードの有無によらず常に fail-closed で非ゼロ終了する。ログには
         # 対象名と pass/fail のみが出力され、注入された閾値・実測値のいずれの
-        # 数値も出力しない（Issue #303）。`RECALL_VERBOSE` は実測値を public な
+        # 数値もテスト側からは出力しない（Issue #303。閾値自体は `env:` ブロックとして
+        # ログに出る）。`RECALL_VERBOSE` は実測値を public な
         # Actions ログへ出す opt-in のため本 workflow の env へは意図的に追加
         # しない（テスト側も `GITHUB_ACTIONS` 下では拒否する二重化。実測値が
         # 必要な場合は `RECALL_VERBOSE=1 make recall-regression` をローカルで
@@ -221,9 +221,9 @@ jobs:
         # `docs/design/hybrid-recall-regression.md` 参照）。
         env:
           HYBRID_RECALL_REQUIRE_THRESHOLDS: "1"
-          HYBRID_RECALL_MIN_R20_SMALL: ${{ secrets.HYBRID_RECALL_MIN_R20_SMALL }}
-          HYBRID_RECALL_MIN_R20_LARGE: ${{ secrets.HYBRID_RECALL_MIN_R20_LARGE }}
-          HYBRID_RECALL_MIN_R100_LARGE: ${{ secrets.HYBRID_RECALL_MIN_R100_LARGE }}
+          HYBRID_RECALL_MIN_R20_SMALL: ${{ vars.HYBRID_RECALL_MIN_R20_SMALL }}
+          HYBRID_RECALL_MIN_R20_LARGE: ${{ vars.HYBRID_RECALL_MIN_R20_LARGE }}
+          HYBRID_RECALL_MIN_R100_LARGE: ${{ vars.HYBRID_RECALL_MIN_R100_LARGE }}
           # 非機密 opt-in（冒頭コメント参照）。`matrix.recall_engine` を `run:` へ
           # 直接展開せず `env:` 経由で渡す（式インジェクション回避の定石。末尾の
           # `Evaluate recall gates` step と同方針）。
@@ -240,11 +240,11 @@ jobs:
         # `after_hits20 >= baseline_hits20` とあわせてブロッキング条件）は spec が
         # SSOT のため本 workflow にはハードコードしない。上の
         # `Run recall-regression` step と同じ environment `recall-gate`
-        # （job の `environment:` 参照）の Actions secrets から注入する（Issue #286）。
+        # （job の `environment:` 参照）の variables から注入する。
         # baseline からの改善幅（`RERANK_RECALL_MIN_R20_IMPROVEMENT`）は SEARCH-7
         # 改訂（2026-08-31・fandhe-db-spec#8）により実コーパス評価まで
         # informational（非ブロッキング）へ降格したため、本 workflow からは注入
-        # しない（`crates/engine/tests/rerank_recall.rs` が実測値のログ出力のみ
+        # しない（変数としても廃止。`crates/engine/tests/rerank_recall.rs` が実測値のログ出力のみ
         # 行う。理由・実測総括は `docs/design/rerank-recall-regression.md`
         # 「SEARCH-7 改訂（2026-08-31）」節参照）。
         #
@@ -255,8 +255,8 @@ jobs:
         # このフラグを注入しないため、そちらは未設定を「対象外」として成功終了する
         # opt-in 挙動を維持する（`crates/engine/tests/rerank_recall.rs::
         # resolve_gate_threshold` 参照）。設定済みで非数値・範囲外の場合は
-        # strict モードの有無によらず常に fail-closed で非ゼロ終了する。ログ出力の
-        # 契約（PR #340 で改訂）: 注入された閾値（`RERANK_RECALL_MIN_*`）の値と
+        # strict モードの有無によらず常に fail-closed で非ゼロ終了する。テストの標準出力の
+        # 契約（PR #340 で改訂。閾値自体は `env:` ブロックとしてログに出る）: 注入された閾値（`RERANK_RECALL_MIN_*`）の値と
         # 閾値近傍の `after_recall@20` 実測値は出力しない（後者は `RECALL_VERBOSE`
         # opt-in 時のみ。Issue #303）。一方、informational へ降格した
         # `improvement_ratio@20` とその導出入力（baseline/after/pool_ceiling の
@@ -266,7 +266,7 @@ jobs:
         # 意図的に追加しない（`Run recall-regression` step と同方針）。
         env:
           RERANK_RECALL_REQUIRE_THRESHOLDS: "1"
-          RERANK_RECALL_MIN_R20_LARGE: ${{ secrets.RERANK_RECALL_MIN_R20_LARGE }}
+          RERANK_RECALL_MIN_R20_LARGE: ${{ vars.RERANK_RECALL_MIN_R20_LARGE }}
           # 非機密 opt-in（冒頭コメント参照）。
           RECALL_ENGINE: ${{ matrix.recall_engine }}
         run: make rerank-regression
@@ -281,7 +281,7 @@ jobs:
         # 絶対下限・NoisyLlmClient〔非 oracle・劣化展開品質〕による intent 改善幅
         # 下限）は spec が SSOT のため本 workflow にはハードコードしない。上の
         # step と同じ environment `recall-gate`（job の `environment:` 参照）の
-        # Actions secrets から注入する（Issue #286）。
+        # variables から注入する。
         #
         # `QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED` は、既存 2 変数
         # （`MockLlmClient` の完全 oracle 写像専用に較正）を `NoisyLlmClient` の
@@ -307,16 +307,17 @@ jobs:
         # resolve_gate_threshold_with` 参照）。設定済みで非数値・範囲外の場合は
         # strict モードの有無によらず常に fail-closed で非ゼロ終了する。ログ
         # には対象名と pass/fail のみが出力され、注入された閾値・実測値のいずれの
-        # 数値も出力しない（Issue #303）。`RECALL_VERBOSE` は本 workflow の env へ
+        # 数値もテスト側からは出力しない（Issue #303。閾値自体は `env:` ブロックとして
+        # ログに出る）。`RECALL_VERBOSE` は本 workflow の env へ
         # 意図的に追加しない（`Run recall-regression` step と同方針）。
         env:
           QUERY_PLANNING_RECALL_REQUIRE_THRESHOLDS: "1"
-          QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT: ${{ secrets.QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT }}
-          QUERY_PLANNING_RECALL_MIN_R20_DIRECT: ${{ secrets.QUERY_PLANNING_RECALL_MIN_R20_DIRECT }}
+          QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT: ${{ vars.QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT }}
+          QUERY_PLANNING_RECALL_MIN_R20_DIRECT: ${{ vars.QUERY_PLANNING_RECALL_MIN_R20_DIRECT }}
           QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED: ${{
-            secrets.QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED }}
+            vars.QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED }}
           QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE: ${{
-            secrets.QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE }}
+            vars.QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE }}
           # 非機密 opt-in（冒頭コメント参照）。
           RECALL_ENGINE: ${{ matrix.recall_engine }}
         run: make query-planning-regression

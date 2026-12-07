@@ -177,9 +177,9 @@ CPU 経路（`batch_search.rs::run_batch_search` の「選出後の独立再検�
   どちらかの GPU 初期化が失敗した環境では「測定不能（`pass=false`）」とし、
   CPU 経路同士の比較値を GPU 実測の代替として計上しない（CORE-6 と同方針）
 - CORE-6/CORE-16 の短縮率下限はそれぞれ `BENCH_CORE6_MIN_IMPROVEMENT_PCT` /
-  `BENCH_CORE16_MIN_IMPROVEMENT_PCT`（Environment `bench-gate` secrets。
+  `BENCH_CORE16_MIN_IMPROVEMENT_PCT`（Environment `bench-gate` variables。
   Issue #286 で variables から repo secrets へ、その後 codex-review P0 指摘
-  〔PR #299〕で Environment `bench-gate` へ移行）から注入し、未設定・非正値は
+  〔PR #299〕で Environment `bench-gate` へ移行し、2026-12-08 に variables へ戻した）から注入し、未設定・非正値は
   fail-closed（値は spec が SSOT のため本リポにデフォルトを持たない）
 - Apple GPU（Metal）環境での CORE-16 fail 報告（Issue #313）の切り分け・
   規模スイープ診断（`BENCH_CORE16_DIAG`）は
