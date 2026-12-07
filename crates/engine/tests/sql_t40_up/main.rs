@@ -177,6 +177,7 @@ mod sql4032_matrix;
 mod sql4032_rewind;
 mod sql4033_confirmed;
 mod sql4033_matrix;
+mod sql4033_parse_scrub;
 mod sql4033_rewind;
 mod sql4035_joined;
 mod sql4037_common;

@@ -1175,12 +1175,13 @@ impl EngineCore {
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
-        let result =
-            self.parse_sql_prepared_with_declared_in_txn_unscrubbed(session, txn, sql, declared);
-        self.scrub_for_session(session, result)
+        // 同じ Tx で作った未確定の SCHEMA の配下を Parse の段で解決しうるため、エラー文言の内部キーは確定済みカタログに
+        // 加えて Tx の write txn の SCHEMA 名でも表示名へ戻す（Bind の出口と同じ `scrub_error_in_txn`）。
+        self.parse_sql_prepared_with_declared_in_txn_unscrubbed(session, txn, sql, declared)
+            .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
-    /// [`Self::parse_sql_prepared_with_declared_in_txn`] の本体（scrub は公開入口が行う）。
+    /// [`Self::parse_sql_prepared_with_declared_in_txn`] の本体（scrub は公開入口が Tx 対応で行う）。
     fn parse_sql_prepared_with_declared_in_txn_unscrubbed(
         &self,
         session: &SessionState,
