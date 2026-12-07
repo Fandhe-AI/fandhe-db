@@ -3277,3 +3277,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 注記: 改名後の拒否に `tracked: #3699, #3693`、構文の段の拒否に `intentional:` を付けた。
 - 依存・CI・production コードの変更なし。記録: `docs/design/explicit-transaction.md`「#4025 の実装記録」。
 - 対象外: 許可リスト真偽表の単体テスト、3 テナント・COPY の wire 固定は未実施。
+
+## Issue #4037: DDL 済みの Tx の `current_schema()`・`current_schemas()` と `42P01` の表示名を write txn から引く（SQL-80・TABLE-27 のポインタ。親 #3700）
+
+- 本番コード: `schema_visible_for_src`・`execute_const_select_src`・`enter_schema_fn_scope`（`core.rs`）で `search_path` の probe を共有 write txn から引けるようにし、Tx の読み取り・`INSERT ... SELECT`・`MERGE` の部分クエリ・トリガ本体へ結線した。`schema_added_allows`（`core/txn_ddl.rs`）の `current_schema` 系の拒否を外した。エラー文言の逆引きは `txn_display_names`・`scrub_error_with_names`・`scrub_error_in_txn` で、文の実行前（実行入口）またはエラー時（Parse・Bind・Describe・refresh）に write txn の名前表を使う。
+- テスト: `sql_t40_up/sql4037_*`（値・表示名・3 テナント・巻き戻し）と wire の `sql4037_txn_schema_fn.rs`。#3748・#4032・#4035 の拒否固定は受理へ更新し、表示名の補正を撤去した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4037 の実装記録」。
+- 対象外: システムカタログの Tx 内の見え方は #3562、表・型を作った後の拡張クエリは #4033、データ変更 CTE・CTAS は #4036、`DROP SCHEMA`・`RENAME` の後は #3700。

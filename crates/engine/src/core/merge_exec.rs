@@ -1290,7 +1290,12 @@ impl EngineCore {
         let cap = self.write_input_cap()?;
         let outcome = if matches!(query, Statement::ConstSelect(_)) {
             // `FROM` なしの定数式はテーブルを読まないため、読み取り経路ではなく定数式の実行本体へ渡す。
-            self.execute_validated_in_session(ctx, session, query.clone())?
+            let Statement::ConstSelect(validated) = query else {
+                return Err(SqlSurfaceError::Internal {
+                    detail: "internal error".to_string(),
+                });
+            };
+            self.execute_const_select_src(ctx, session, validated, Some(write_txn))?
         } else {
             self.execute_read_statement_with_limits(
                 ctx,

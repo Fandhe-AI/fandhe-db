@@ -549,10 +549,12 @@ impl CorePlHost<'_, '_> {
                 if crate::sql::const_select::calls_routine(&validated, self.session.udfs()) {
                     return Err(unsupported(BODY_UNSUPPORTED));
                 }
-                self.core.execute_validated_in_session(
+                // `current_schema` 系の SCHEMA 実在は発火元の共有 write txn から引く（Issue #4037）。
+                self.core.execute_const_select_src(
                     self.ctx,
                     self.session,
-                    Statement::ConstSelect(validated),
+                    &validated,
+                    Some(handle.write_txn()),
                 )
             }
             ParsedSql::Insert(stmt) if writes => {

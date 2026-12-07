@@ -671,20 +671,6 @@ fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
     }
 }
 
-/// 定数 SELECT で `current_schema()`・`current_schemas()` を使うか（Issue #3748。`INSERT ... SELECT` の内側の判定用）。
-fn stmt_uses_schema_fn(stmt: &Statement) -> bool {
-    matches!(stmt, Statement::ConstSelect(v) if crate::sql::const_select::uses_schema_fn(v))
-}
-
-/// `EXPLAIN [ANALYZE] INSERT` の内側 SELECT が `current_schema()`・`current_schemas()` を含むか（Issue #3748）。
-fn explain_insert_uses_schema_fn(t: &crate::sql::insert_explain::ExplainInsertTarget) -> bool {
-    use crate::sql::insert_explain::ExplainInsertTarget;
-    match t {
-        ExplainInsertTarget::Values(_) => false,
-        ExplainInsertTarget::Select { insert, .. } => stmt_uses_schema_fn(&insert.query),
-    }
-}
-
 /// 空の SCHEMA を足しただけの Tx（`schema_added` のみ。削除・改名・要素つき作成・保護対象 DDL・名前を消す DDL を
 /// 伴わない）で受理する形の許可ゲート（Issue #3748。SQL-80・TABLE-27 のポインタ。親 #3700）。
 ///
@@ -694,7 +680,7 @@ fn explain_insert_uses_schema_fn(t: &crate::sql::insert_explain::ExplainInsertTa
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS・SCHEMA 以外の `CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
 /// （受け皿は #4036・#3713・#3700。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
-/// FROM なし SELECT は、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
+/// 定数 SELECT は、共有 write txn から SCHEMA の実在を引いて受理する（Issue #4037）。
 /// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリは [`check_prepared_portal_after_ddl`] が閉じる。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
 fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
@@ -716,28 +702,17 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         | ParsedSql::CreateType(_)
         | ParsedSql::ExplainAnalyze(_)
         | ParsedSql::Statement(Statement::Explain(_)) => true,
-        // 内側が `current_schema()`・`current_schemas()` を含む定数 SELECT の `INSERT ... SELECT`・`EXPLAIN INSERT`
-        // も、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
-        ParsedSql::InsertSelect(v) => !stmt_uses_schema_fn(&v.query),
-        ParsedSql::ExplainInsert(t) => !explain_insert_uses_schema_fn(t),
+        // `current_schema()`・`current_schemas()` を含む定数 SELECT も受理する（Issue #4037。SCHEMA の実在は
+        // 共有 write txn から引く）。
+        ParsedSql::InsertSelect(_) | ParsedSql::ExplainInsert(_) => true,
         // Issue #4035: 結合 DML とその EXPLAIN は、DDL 済みの Tx と同じ述語（形が実表・許可された元）を共有する。
-        // `MERGE` の部分クエリの元が `current_schema()`・`current_schemas()` を含む定数 SELECT のときは、
-        // 確定済みカタログの古い答えを返さないよう拒否する（fail-closed。`INSERT ... SELECT` と同じ扱い）。
-        ParsedSql::Merge(v)
-            if matches!(
-                &v.source,
-                crate::sql::allowlist::MergeSource::Subquery { query, .. } if stmt_uses_schema_fn(query)
-            ) =>
-        {
-            false
-        }
         ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_) => {
             joined_dml_shape_allowed(session, parsed)
         }
         ParsedSql::ExplainDml(d) => post_ddl_explain_dml_allowed(d),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
             ExplainAnalyzeDmlTarget::Dml(d) => post_ddl_explain_dml_allowed(d),
-            ExplainAnalyzeDmlTarget::Insert(t) => !explain_insert_uses_schema_fn(t),
+            ExplainAnalyzeDmlTarget::Insert(_) => true,
         },
         ParsedSql::ExplainJson(inner) | ParsedSql::ExplainVerbose(inner) => {
             schema_added_allows(session, inner)
@@ -746,10 +721,7 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
             if is_session_variable_statement(stmt) {
                 return true;
             }
-            match stmt {
-                Statement::ConstSelect(v) => !crate::sql::const_select::uses_schema_fn(v),
-                read => post_ddl_top_level_read_allowed(session, read),
-            }
+            post_ddl_top_level_read_allowed(session, stmt)
         }
         _ => false,
     }

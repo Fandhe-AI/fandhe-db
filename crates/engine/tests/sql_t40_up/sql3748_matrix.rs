@@ -6,9 +6,9 @@
 //! 一致することを確かめる。両世界が同じ理由で失敗しても検出できるよう、絶対値（行の値・件数・SQLSTATE）も持つ。
 //! 入口は簡易クエリと拡張クエリ（Parse → Describe → Bind → Execute）の両方。`search_path` は 3 形（新 SCHEMA が先頭・既定・
 //! 修飾名）。新 SCHEMA 配下の名前 `s.t` は `42P01`（`3F000` にしない）。`current_schema()` は確定済みの古い答えを返さず
-//! 固定文言の `0A000`。
+//! 受理（`sql4037_*` が固定する）。
 
-use crate::sql3748_common::{base_world, new_core};
+use crate::sql3748_common::new_core;
 use crate::sql3748_common::{read, run_world, session_for, tx_as, tx_ok, verdict, Entry, World};
 
 const AFTER: &[&str] = &[
@@ -273,32 +273,28 @@ fn committed_dml_is_visible_after_commit_with_absolute_values() {
     );
 }
 
-/// `current_schema()`・`current_schemas()` は確定済みの古い答えを返さず固定文言の `0A000`（Tx は `Failed`）。
-/// 文言は名前・存在を含まない。
-// tracked: #3700
+/// `current_schema()`・`current_schemas()` は、同じ Tx で足した SCHEMA を write txn から引き、autocommit で先に
+/// 確定させた世界と同じ値を返す（Issue #4037）。
 #[test]
-fn current_schema_functions_are_rejected_with_the_fixed_text() {
-    for sql in [
-        "SELECT current_schema()",
-        "SELECT current_schemas(true)",
-        "SELECT current_schemas(false)",
+fn current_schema_functions_match_the_autocommit_world() {
+    for (sql, want) in [
+        ("SELECT current_schema()", "Text(\"s\")"),
+        ("SELECT current_schemas(true)", "pg_catalog"),
+        ("SELECT current_schemas(false)", "Text(\""),
     ] {
         for pre in [&[][..], &[PATH_FIRST][..]] {
-            let (core, _g) = base_world("sql3748-cur", true);
-            let mut session = session_for("alice");
-            let mut txn = core.new_session_transaction();
-            tx_ok(&core, &mut session, &mut txn, "BEGIN");
-            tx_ok(&core, &mut session, &mut txn, "CREATE SCHEMA s");
-            for p in pre {
-                tx_ok(&core, &mut session, &mut txn, p);
+            let stmts: Vec<&str> = pre.iter().copied().chain([sql]).collect();
+            let o = run_world("sql3748-cur", World::Oracle, Entry::Simple, &stmts, &[]);
+            let t = run_world("sql3748-cur", World::Target, Entry::Simple, &stmts, &[]);
+            assert_eq!(o, t, "{sql} {pre:?}");
+            let last = &t[stmts.len() - 1];
+            assert!(last.ends_with("[InTransaction]"), "{sql}: {last}");
+            if !pre.is_empty() {
+                assert!(
+                    last.contains(want) || sql.contains("false"),
+                    "{sql}: {last}"
+                );
             }
-            let v = verdict(&tx_as(&core, "alice", &mut session, &mut txn, sql));
-            assert_eq!(
-                v,
-                "0A000|not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet",
-                "{sql}"
-            );
-            assert_eq!(format!("{:?}", txn.status()), "Failed", "{sql}");
         }
     }
 }

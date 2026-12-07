@@ -317,8 +317,8 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #1733（INSERT ... SELECT）: `core/insert_select_exec.rs` の 2 件は `#[cfg(test)]` 内の
     // 明示トランザクション検証で共有 write txn を commit するだけの呼び出し。行の書き込みと世代 bump は
     // 既存の `sql::exec::execute_insert_*_in` 経路が同じ txn 内で済ませており、ここで追加の bump は不要。
-    ("core/insert_select_exec.rs", 1041),
-    ("core/insert_select_exec.rs", 1173),
+    ("core/insert_select_exec.rs", 1051),
+    ("core/insert_select_exec.rs", 1183),
     // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 1 件目は `finish_ctas_txn` の commit。
     // 表を作る経路の世代 bump は実行本体（`create_table_as_body`）が同じ write txn 内で commit の前に済ませている。
     // `Nothing`（`IF NOT EXISTS` の no-op）は commit せず破棄する。`operation_id` の台帳だけを記録する commit は
