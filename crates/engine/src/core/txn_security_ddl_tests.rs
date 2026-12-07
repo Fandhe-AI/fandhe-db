@@ -11,7 +11,7 @@ use crate::sql::transaction::{GuardedKind, GuardedMarks};
 use crate::storage::{Storage, Visibility};
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
 
-use GuardedKind::{Function, Owner, Policy, Privilege, Role, Trigger};
+use GuardedKind::{Function, Owner, Policy, Privilege, Role, SchemaUsage, Trigger};
 
 const TENANT: &str = "t1";
 
@@ -86,6 +86,19 @@ fn statements_set_the_expected_guarded_kinds() {
         ("REVOKE SELECT ON docs FROM bob", marks(&[Privilege])),
         (
             "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO bob",
+            marks(&[Privilege]),
+        ),
+        // SCHEMA の USAGE だけの形は `SchemaUsage`。それ以外の権限形は `Privilege`（Issue #4039）。
+        ("GRANT USAGE ON SCHEMA sa TO carol", marks(&[SchemaUsage])),
+        ("GRANT USAGE ON SCHEMA sa TO PUBLIC", marks(&[SchemaUsage])),
+        (
+            "GRANT USAGE ON SCHEMA sa TO carol WITH GRANT OPTION",
+            marks(&[Privilege]),
+        ),
+        ("GRANT CREATE ON SCHEMA sa TO carol", marks(&[Privilege])),
+        ("GRANT ALL ON SCHEMA sa TO carol", marks(&[Privilege])),
+        (
+            "GRANT SELECT ON ALL TABLES IN SCHEMA sa TO carol",
             marks(&[Privilege]),
         ),
         ("GRANT bob TO carol", marks(&[Role])),

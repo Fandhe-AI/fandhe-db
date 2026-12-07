@@ -751,31 +751,26 @@ impl EngineCore {
     /// Describe が、`parsed`（Parse の `dummy_parsed` か Bind が返した文）の文種に応じて、`PreparedSql` が
     /// 保持する名前解決済みのトークン列の参照先を共通ゲートで判定する。現在ロール未束縛のセッションと
     /// 一時表の経路は何もしない。束縛済みなのにテナントが分からないセッションは拒否する（fail-closed）。
-    pub(super) fn require_prepared_read_privileges(
-        &self,
-        session: &SessionState,
-        prepared: &super::PreparedSql,
-        parsed: &ParsedSql,
-        read_snap: Option<&redb::ReadTransaction>,
-    ) -> Result<(), SqlSurfaceError> {
-        self.require_prepared_read_privileges_acl(
-            session,
-            prepared,
-            parsed,
-            Self::acl_snapshot_for(parsed, read_snap),
-        )
-    }
-
-    /// [`Self::require_prepared_read_privileges`] の、ACL を引く読み取り元を呼び出し側が選び済みの版（Issue #3561）。
-    /// `acl_snap` は [`Self::acl_snapshot_for`] で選んだ後の値で、`None` は各ゲートが最新の確定済みスナップショットを
-    /// 開く。Bind・Describe(S) は、SCHEMA の生存確認・USAGE（`recheck_prepared_schema_usage_snap`）と同じ
-    /// トランザクションをここへ渡し、両方の判定を同じ時点にそろえる。
+    ///
+    /// 本入口は ACL の読み取り元を呼び出し側が選び済みの版（Issue #3561）。`acl_snap` は [`Self::acl_snapshot_for`] で
+    /// 選んだ後の値で、`None` は最新の確定済みスナップショット。Bind・Describe(S) は USAGE の再検査と同じ時点にそろえて渡す。
     pub(super) fn require_prepared_read_privileges_acl(
         &self,
         session: &SessionState,
         prepared: &super::PreparedSql,
         parsed: &ParsedSql,
         acl_snap: Option<&redb::ReadTransaction>,
+    ) -> Result<(), SqlSurfaceError> {
+        self.require_prepared_read_privileges_src(session, prepared, parsed, acl_snap.into())
+    }
+
+    /// 3 状態版。`Writer` は共有 write txn の ACL だけで判定する（確定済みとの AND にしない。Issue #4040）。
+    pub(super) fn require_prepared_read_privileges_src(
+        &self,
+        session: &SessionState,
+        prepared: &super::PreparedSql,
+        parsed: &ParsedSql,
+        acl_src: crate::sql::privilege_gate::read::AclSource<'_>,
     ) -> Result<(), SqlSurfaceError> {
         if !session.object_privileges_enforced() || matches!(prepared.route, PreparedRoute::Temp(_))
         {
@@ -785,7 +780,7 @@ impl EngineCore {
             .resolution_tenant()
             .ok_or(SqlSurfaceError::InsufficientPrivilege)?;
         let scope = crate::sql::privilege_gate::read::ParsedScope {
-            acl_src: acl_snap.into(),
+            acl_src,
             parsed_relations: &prepared.parsed_relations,
         };
         crate::sql::privilege_gate::read::require_read_privileges_resolved(
@@ -830,8 +825,9 @@ impl EngineCore {
         declared: &[Option<crate::sql::params::DeclaredParamType>],
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         // Tx 外の Parse（重ね見なし）なので点照会の窓口は要らない。
-        let result = self
-            .parse_sql_prepared_with_declared_in_session_unscrubbed(session, sql, declared, None);
+        let result = self.parse_sql_prepared_with_declared_in_session_unscrubbed(
+            session, sql, declared, None, None,
+        );
         self.scrub_for_session(session, result)
     }
 
@@ -843,13 +839,27 @@ impl EngineCore {
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
         overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        usage_writer: Option<&redb::WriteTransaction>,
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let gate_reached = std::cell::Cell::new(false);
+        // SCHEMA の USAGE の DDL だけの Tx は、未修飾名の解決と表の権限を共有 write txn で判定する
+        // （CTAS・一時表の作成は除く。簡易クエリの `schema_added_path_src` と同条件）。
+        let path_src = match usage_writer {
+            Some(w) => match crate::sql::lexer::tokenize_with_params(sql) {
+                Ok(t) if !Self::is_ctas_or_temp_create(&t) => Some(super::PathSnap::Writer(w)),
+                _ => None,
+            },
+            None => None,
+        };
+        let acl_src = match usage_writer {
+            Some(w) => crate::sql::privilege_gate::read::AclSource::Writer(w),
+            None => crate::sql::privilege_gate::read::AclSource::Latest,
+        };
         let result = self.parse_sql_prepared_in_session_inner(
             session,
             sql,
             declared,
-            None,
+            path_src,
             overlay_probe,
             &gate_reached,
         );
@@ -871,7 +881,12 @@ impl EngineCore {
         // Describe 前の Parse の時点でも拒否する（権限の無い主体に列の型情報を返さない。PostgreSQL は
         // Parse では検査しない意図的な差で、Bind で再検査する）。
         if let Ok(prepared) = &result {
-            self.require_prepared_read_privileges(session, prepared, &prepared.dummy_parsed, None)?;
+            self.require_prepared_read_privileges_src(
+                session,
+                prepared,
+                &prepared.dummy_parsed,
+                acl_src,
+            )?;
         }
         result
     }
@@ -1012,8 +1027,14 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        let result =
-            self.bind_prepared_in_session_snap(session, prepared, values, None, (None, None), true);
+        let result = self.bind_prepared_in_session_snap(
+            session,
+            prepared,
+            values,
+            None,
+            (None, None, None),
+            true,
+        );
         self.scrub_for_session(session, result)
     }
 
@@ -1068,8 +1089,8 @@ impl EngineCore {
         values: &[Option<Vec<u8>>],
         refresh: bool,
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        let result = self.bind_prepared_in_txn_unscrubbed(session, txn, prepared, values, refresh);
-        self.scrub_for_session(session, result)
+        self.bind_prepared_in_txn_unscrubbed(session, txn, prepared, values, refresh)
+            .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
     /// [`Self::bind_prepared_in_txn_impl`] の本体（scrub は呼び出し元が行う）。
@@ -1101,7 +1122,11 @@ impl EngineCore {
                 prepared,
                 values,
                 read_snap,
-                (None, crate::sql::txn_overlay::probe_of(txn)),
+                (
+                    None,
+                    crate::sql::txn_overlay::probe_of(txn),
+                    Self::schema_usage_writer(txn)?,
+                ),
                 false,
             );
         }
@@ -1118,7 +1143,11 @@ impl EngineCore {
             prepared,
             values,
             read_snap,
-            (writer_src, crate::sql::txn_overlay::probe_of(txn)),
+            (
+                writer_src,
+                crate::sql::txn_overlay::probe_of(txn),
+                Self::schema_usage_writer(txn)?,
+            ),
             refresh,
         )
     }
@@ -1175,6 +1204,7 @@ impl EngineCore {
             sql,
             declared,
             crate::sql::txn_overlay::probe_of(txn),
+            Self::schema_usage_writer(txn)?,
         )?;
         // ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の ACL 判定は確定済みカタログを引く
         // （Issue #3551・D7・#3744。受け皿は #3713）。
@@ -1245,8 +1275,18 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<(), SqlSurfaceError> {
         let result = (|| {
-            let read_snap = Self::describe_snapshot(txn)?;
             let parsed = parsed.peel_session_route();
+            // SCHEMA の USAGE の DDL だけの Tx は、共有 write txn の判定だけで通す（確定済みとの AND にしない。Issue #4040）。
+            if let Some(w) = Self::schema_usage_writer(txn)? {
+                self.recheck_prepared_schema_usage_writer(session, prepared, w)?;
+                return self.require_prepared_read_privileges_src(
+                    session,
+                    prepared,
+                    parsed,
+                    crate::sql::privilege_gate::read::AclSource::Writer(w),
+                );
+            }
+            let read_snap = Self::describe_snapshot(txn)?;
             // Issue #3561: Bind と同じ規則で、SCHEMA の生存・USAGE と表の権限を判定し直す（Bind 後の
             // `REVOKE USAGE` も反映する）。writer 取得前の明示 Tx は `BEGIN` 時点と最新の確定済み状態の両方で、
             // それ以外は 1 回だけ開く最新の確定済みスナップショットで判定する。
@@ -1401,6 +1441,9 @@ impl EngineCore {
         prepared: &super::PreparedSql,
     ) -> Result<(), SqlSurfaceError> {
         let result = (|| {
+            if let Some(w) = Self::schema_usage_writer(txn)? {
+                return self.recheck_prepared_schema_usage_writer(session, prepared, w);
+            }
             let snap =
                 Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
             // `acl_snapshot_for` が `Some` を返すのは `BEGIN` 時点のスナップショットを読むときだけ。そのときは
@@ -1441,26 +1484,7 @@ impl EngineCore {
         let Some(tenant) = session.resolution_tenant() else {
             return Ok(());
         };
-        // トークン順・重複なしで参照先 SCHEMA を集める（重複判定は集合、関係名はエラー文言用に初出を保つ）。
-        let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-        let mut refs: Vec<(u64, String)> = Vec::new();
-        for t in &prepared.tokens {
-            let crate::sql::lexer::Token::Ident(name) = t else {
-                continue;
-            };
-            if !name.starts_with('#') {
-                continue;
-            }
-            if let Ok(crate::catalog::namespace::RelationKey::InSchema {
-                schema_id,
-                name: rel,
-            }) = crate::catalog::namespace::RelationKey::parse(name)
-            {
-                if seen.insert(schema_id) {
-                    refs.push((schema_id, rel));
-                }
-            }
-        }
+        let refs = Self::prepared_schema_refs(prepared);
         if refs.is_empty() {
             return Ok(());
         }
@@ -1480,12 +1504,58 @@ impl EngineCore {
         Ok(())
     }
 
+    /// 準備済み文が参照する SCHEMA（内部 ID と初出の関係名）をトークン順・重複なしで集める。
+    fn prepared_schema_refs(prepared: &super::PreparedSql) -> Vec<(u64, String)> {
+        let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut refs: Vec<(u64, String)> = Vec::new();
+        for t in &prepared.tokens {
+            let crate::sql::lexer::Token::Ident(name) = t else {
+                continue;
+            };
+            if !name.starts_with('#') {
+                continue;
+            }
+            if let Ok(crate::catalog::namespace::RelationKey::InSchema {
+                schema_id,
+                name: rel,
+            }) = crate::catalog::namespace::RelationKey::parse(name)
+            {
+                if seen.insert(schema_id) {
+                    refs.push((schema_id, rel));
+                }
+            }
+        }
+        refs
+    }
+
+    /// [`Self::recheck_prepared_schema_usage_snap`] の共有 write txn 版。確定済みとは突き合わせず、writer だけで
+    /// 生存 → USAGE を判定する（SCHEMA の USAGE の DDL だけの Tx。Issue #4040）。
+    pub(crate) fn recheck_prepared_schema_usage_writer(
+        &self,
+        session: &SessionState,
+        prepared: &super::PreparedSql,
+        writer: &redb::WriteTransaction,
+    ) -> Result<(), SqlSurfaceError> {
+        if crate::sql::schema_privilege::acl_checked_principal(session).is_none() {
+            return Ok(());
+        }
+        let Some(tenant) = session.resolution_tenant() else {
+            return Ok(());
+        };
+        let refs = Self::prepared_schema_refs(prepared);
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<u64> = refs.iter().map(|(id, _)| *id).collect();
+        self.check_schema_refs_in_txn(writer, tenant, session, &refs, &ids)
+    }
+
     /// `refs` の SCHEMA の生存と USAGE を 1 つのスナップショット `snap` で判定する（`recheck_prepared_schema_usage_snap`
     /// の 1 時点分）。Parse 後に DROP SCHEMA された場合は ACL 行も消えるため、USAGE 検査より先に生存を見て、
     /// 解決器経路と同じ undefined table（42P01）にする（42501 に化けさせない）。
-    fn check_schema_refs_in_txn(
+    fn check_schema_refs_in_txn<R: crate::storage::read_source::ReadSource>(
         &self,
-        snap: &redb::ReadTransaction,
+        snap: &R,
         tenant: &str,
         session: &SessionState,
         refs: &[(u64, String)],
@@ -1508,11 +1578,12 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
         read_snap: Option<&redb::ReadTransaction>,
-        // 名前解決の入力（共有 write txn を読み取り源にするときの `writer_src` と、DDL 済みの Tx の重ね見の
-        // 点照会の窓口。Issue #3633）。
-        (writer_src, overlay_probe): (
+        // 名前解決の入力（共有 write txn を読み取り源にするときの `writer_src`・DDL 済みの Tx の重ね見の点照会の窓口
+        // （Issue #3633）・SCHEMA の USAGE の DDL だけの Tx の `acl_writer`。あれば USAGE・表の権限をこれだけで判定する。Issue #4040）。
+        (writer_src, overlay_probe, acl_writer): (
             Option<super::PathSnap<'_>>,
             Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+            Option<&redb::WriteTransaction>,
         ),
         refresh: bool,
     ) -> Result<ParsedSql, SqlSurfaceError> {
@@ -1591,50 +1662,63 @@ impl EngineCore {
                 // 表の権限）で判定し、両方の時点で満たすときだけ通す（`BEGIN` 後の取り消し・削除も拒否する）。
                 // それ以外（自動コミット・writer 取得後）と最新のカタログで判定する文（静的な `EXPLAIN`・
                 // `USING PLAN`）は、その最新のスナップショットだけで判定する。
-                let usage_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap);
-                let latest_own;
-                let latest = if session.object_privileges_enforced()
-                    && (usage_snap.is_none() || reads_begin)
-                {
-                    latest_own = self.begin_read_txn()?;
-                    Some(&latest_own)
+                let parsed = if let Some(w) = acl_writer {
+                    self.recheck_prepared_schema_usage_writer(session, prepared, w)?;
+                    let parsed = self.bind_prepared_snap(prepared, values, read_snap)?;
+                    self.require_prepared_read_privileges_src(
+                        session,
+                        prepared,
+                        &parsed,
+                        crate::sql::privilege_gate::read::AclSource::Writer(w),
+                    )?;
+                    parsed
                 } else {
-                    None
-                };
-                // `BEGIN` 時点で判定するときだけ、最新の状態での判定を追加の拒否条件として重ねる。
-                let extra = |chosen: Option<&redb::ReadTransaction>| {
-                    if reads_begin && chosen.is_some() {
-                        latest
+                    let usage_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap);
+                    let latest_own;
+                    let latest = if session.object_privileges_enforced()
+                        && (usage_snap.is_none() || reads_begin)
+                    {
+                        latest_own = self.begin_read_txn()?;
+                        Some(&latest_own)
                     } else {
                         None
-                    }
-                };
-                // SCHEMA 修飾の USAGE を Bind 時点の ACL で再検査する（Parse は主体を持たない入口で
-                // 解決するため、Parse 後の `REVOKE` を Execute へ反映する。Issue #2234、設計記録 K12）。
-                self.recheck_prepared_schema_usage_snap(
-                    session,
-                    prepared,
-                    usage_snap.or(latest),
-                    extra(usage_snap),
-                )?;
-                let parsed = self.bind_prepared_snap(prepared, values, read_snap)?;
-                // SQL-40・Issue #1967: Parse と Execute の間の `REVOKE` を反映するため、束縛済みの
-                // セッションでは Bind のたびに権限を再検査する（副作用の前）。読み取り元は USAGE と同じ。
-                let select_snap = Self::acl_snapshot_for(&parsed, read_snap);
-                self.require_prepared_read_privileges_acl(
-                    session,
-                    prepared,
-                    &parsed,
-                    select_snap.or(latest),
-                )?;
-                if let Some(latest) = extra(select_snap) {
+                    };
+                    // `BEGIN` 時点で判定するときだけ、最新の状態での判定を追加の拒否条件として重ねる。
+                    let extra = |chosen: Option<&redb::ReadTransaction>| {
+                        if reads_begin && chosen.is_some() {
+                            latest
+                        } else {
+                            None
+                        }
+                    };
+                    // SCHEMA 修飾の USAGE を Bind 時点の ACL で再検査する（Parse は主体を持たない入口で
+                    // 解決するため、Parse 後の `REVOKE` を Execute へ反映する。Issue #2234、設計記録 K12）。
+                    self.recheck_prepared_schema_usage_snap(
+                        session,
+                        prepared,
+                        usage_snap.or(latest),
+                        extra(usage_snap),
+                    )?;
+                    let parsed = self.bind_prepared_snap(prepared, values, read_snap)?;
+                    // SQL-40・Issue #1967: Parse と Execute の間の `REVOKE` を反映するため、束縛済みの
+                    // セッションでは Bind のたびに権限を再検査する（副作用の前）。読み取り元は USAGE と同じ。
+                    let select_snap = Self::acl_snapshot_for(&parsed, read_snap);
                     self.require_prepared_read_privileges_acl(
                         session,
                         prepared,
                         &parsed,
-                        Some(latest),
+                        select_snap.or(latest),
                     )?;
-                }
+                    if let Some(latest) = extra(select_snap) {
+                        self.require_prepared_read_privileges_acl(
+                            session,
+                            prepared,
+                            &parsed,
+                            Some(latest),
+                        )?;
+                    }
+                    parsed
+                };
                 // `COPY`（Issue #1760）は Execute で元 SQL を現在のカタログへ再解決する
                 // （`begin_copy_temp`）ため、Bind 後に一時表が作成・削除されると宛先が永続表から
                 // 一時表（または逆）へ化ける。一時カタログの世代つきで包み、Execute 前の
@@ -1650,7 +1734,11 @@ impl EngineCore {
                     let ParsedSql::Copy(vc) = &parsed else {
                         return Err(internal());
                     };
-                    let pin = self.copy_pin_for_sql(session, vc.sql(), read_snap, overlay_probe)?;
+                    let pin_src = match acl_writer {
+                        Some(w) => Some(super::PathSnap::Writer(w)),
+                        None => read_snap.map(super::PathSnap::Read),
+                    };
+                    let pin = self.copy_pin_for_sql(session, vc.sql(), pin_src, overlay_probe)?;
                     return Ok(ParsedSql::SessionRouted(Box::new(
                         SessionRoutedSql::persistent_guarded(parsed, temp)
                             .stamped_with_path_for_copy(session)
@@ -1703,7 +1791,7 @@ impl EngineCore {
         &self,
         session: &SessionState,
         sql: &str,
-        read_snap: Option<&redb::ReadTransaction>,
+        read_snap: Option<super::PathSnap<'_>>,
         overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
     ) -> Result<Vec<(usize, crate::sql::lexer::Token)>, SqlSurfaceError> {
         if !(session.search_path_may_hold_tenant_schema() || session.search_path_hides_public()) {
@@ -1711,7 +1799,7 @@ impl EngineCore {
         }
         let tenant = session.resolution_tenant().ok_or_else(search_path_stale)?;
         let tokens = crate::sql::lexer::tokenize_marked(sql).map_err(|_| search_path_stale())?;
-        self.copy_path_rewrites(tenant, session, &tokens, read_snap, overlay_probe)
+        self.copy_path_rewrites_src(tenant, session, &tokens, read_snap, overlay_probe)
     }
 
     /// Execute 直前に、`COPY` の宛先が Bind 時と同じ関係へ解決されることを確かめる（Issue #3197）。
@@ -1729,7 +1817,10 @@ impl EngineCore {
         let (Some(pin), ParsedSql::Copy(vc)) = (routed.copy_pin.as_ref(), routed.inner()) else {
             return Ok(());
         };
-        let snap = Self::describe_snapshot(txn)?;
+        let snap = match Self::schema_usage_writer(txn)? {
+            Some(w) => Some(super::PathSnap::Writer(w)),
+            None => Self::describe_snapshot(txn)?.map(super::PathSnap::Read),
+        };
         if self.copy_pin_for_sql(
             session,
             vc.sql(),

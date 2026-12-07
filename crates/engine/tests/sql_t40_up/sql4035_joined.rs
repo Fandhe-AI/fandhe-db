@@ -349,19 +349,22 @@ fn populated_stays_closed_for_joined_dml() {
     }
 }
 
-/// `MERGE` の部分クエリの元が `current_schema()`・`current_schemas()` を含むときは、確定済みカタログの古い答えを
-/// 返さないよう固定文言の `0A000` で拒否する（簡易・拡張とも）。
-// tracked: #3700
+/// `MERGE` の部分クエリの元が `current_schema()`・`current_schemas()` を含むときも、autocommit で先に SCHEMA を
+/// 確定させた世界と同じ結果で受理する（Issue #4037。簡易・拡張とも）。
 #[test]
-fn schema_functions_inside_merge_source_are_closed() {
-    for extended in [false, true] {
+fn schema_functions_inside_merge_source_match_the_autocommit_world() {
+    use crate::sql3748_common::{run_world, Entry, World};
+    for entry in [Entry::Simple, Entry::Extended] {
         for stmt in [
             "MERGE INTO t USING (SELECT 1 AS id, current_schema() AS body) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET body = x.body",
             "MERGE INTO t USING (SELECT 1 AS id, current_schemas(false)::text AS body) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET body = x.body",
         ] {
-            let got = run_closed("sql4035-mergefn", &["CREATE SCHEMA s"], stmt, extended);
-            assert!(got.starts_with("0A000|"), "{extended} {stmt}: {got}");
-            assert!(!got.contains("alice") && !got.contains("bob"), "{got}");
+            let stmts = ["SET search_path = s, public", stmt];
+            let after = ["SELECT id, body FROM t ORDER BY id"];
+            let o = run_world("sql4035-mergefn", World::Oracle, entry, &stmts, &after);
+            let t = run_world("sql4035-mergefn", World::Target, entry, &stmts, &after);
+            assert_eq!(o, t, "{entry:?} {stmt}");
+            assert!(t[1].ends_with("[InTransaction]"), "{entry:?} {stmt}: {t:?}");
         }
     }
 }

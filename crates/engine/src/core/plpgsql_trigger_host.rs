@@ -520,7 +520,11 @@ impl CorePlHost<'_, '_> {
             // parse 中の定数式畳み込みがセッション TimeZone を読む。
             let _scopes = session_time_zone_scope(self.session);
             let _body_parse = BodyParseScope::enter();
-            let resolver = self.core.schema_resolver_for(self.ctx, self.session);
+            // SCHEMA の解決・USAGE・`search_path` は ACL と同じ発火元の write txn から引く（Issue #4039。外側の Tx が積んだ
+            // `GRANT`／`REVOKE USAGE` を、確定済みの USAGE で上書きしない。自動コミットでは確定済みと同じ内容）。
+            let resolver =
+                self.core
+                    .schema_resolver_for_src(self.ctx, self.session, Some(handle.write_txn()));
             // 発火文脈には `BEGIN` 時点のスナップショットが無い。解析中の表の解決は、外側の文が張った重ね見（同じ Tx の
             // DDL 済みの形。Issue #3719）があればそれを、無ければ確定済みのカタログを読む。
             self.core.parse_tokens_gated(
@@ -528,7 +532,7 @@ impl CorePlHost<'_, '_> {
                 self.session,
                 self.ctx.tenant_id(),
                 Some(&resolver),
-                None,
+                Some(crate::core::PathSnap::Writer(handle.write_txn())),
                 // 発火元の共有 write txn への点照会（外側の文が DDL 済みの Tx の重ね見を張っている場合の名前解決用。
                 // Issue #3633）。
                 Some(handle),
@@ -549,10 +553,12 @@ impl CorePlHost<'_, '_> {
                 if crate::sql::const_select::calls_routine(&validated, self.session.udfs()) {
                     return Err(unsupported(BODY_UNSUPPORTED));
                 }
-                self.core.execute_validated_in_session(
+                // `current_schema` 系の SCHEMA 実在は発火元の共有 write txn から引く（Issue #4037）。
+                self.core.execute_const_select_src(
                     self.ctx,
                     self.session,
-                    Statement::ConstSelect(validated),
+                    &validated,
+                    Some(handle.write_txn()),
                 )
             }
             ParsedSql::Insert(stmt) if writes => {

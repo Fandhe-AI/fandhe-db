@@ -290,14 +290,13 @@ fn unqualified_names_follow_the_search_path_and_never_touch_the_other_table() {
     assert!(o[n - 1].contains("z0"), "{o:?}");
 }
 
-/// 残す拒否: 列挙外の形は固定文言の `0A000`（populated の後の結合 DML・SCHEMA 以外の DDL・`current_schema()`）。
-// tracked: #3700, #4037
+/// 残す拒否: 列挙外の形は固定文言の `0A000`（populated の後の結合 DML・SCHEMA 以外の DDL）。
+// tracked: #3700
 #[test]
 fn shapes_outside_the_accepted_list_stay_closed() {
     for stmt in [
         "UPDATE t SET body = u.body FROM s0.t u WHERE t.id = u.id",
         "DELETE FROM t USING s0.t u WHERE t.id = u.id",
-        "SELECT current_schema()",
         "CREATE INDEX ix_t ON t (body)",
         "DROP TABLE t",
     ] {

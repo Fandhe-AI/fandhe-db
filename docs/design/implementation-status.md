@@ -3278,6 +3278,27 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 依存・CI・production コードの変更なし。記録: `docs/design/explicit-transaction.md`「#4025 の実装記録」。
 - 対象外: 許可リスト真偽表の単体テスト、3 テナント・COPY の wire 固定は未実施。
 
+## Issue #4037: DDL 済みの Tx の `current_schema()`・`current_schemas()` と `42P01` の表示名を write txn から引く（SQL-80・TABLE-27 のポインタ。親 #3700）
+
+- 本番コード: `schema_visible_for_src`・`execute_const_select_src`・`enter_schema_fn_scope`（`core.rs`）で `search_path` の probe を共有 write txn から引けるようにし、Tx の読み取り・`INSERT ... SELECT`・`MERGE` の部分クエリ・トリガ本体へ結線した。`schema_added_allows`（`core/txn_ddl.rs`）の `current_schema` 系の拒否を外した。エラー文言の逆引きは `txn_display_names`・`scrub_error_with_names`・`scrub_error_in_txn` で、文の実行前（実行入口）またはエラー時（Parse・Bind・Describe・refresh）に write txn の名前表を使う。
+- テスト: `sql_t40_up/sql4037_*`（値・表示名・3 テナント・巻き戻し）と wire の `sql4037_txn_schema_fn.rs`。#3748・#4032・#4035 の拒否固定は受理へ更新し、表示名の補正を撤去した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4037 の実装記録」。
+- 対象外: システムカタログの Tx 内の見え方は #3562、表・型を作った後の拡張クエリは #4033、データ変更 CTE・CTAS は #4036、`DROP SCHEMA`・`RENAME` の後は #3700。
+
+## Issue #4039: 同じ Tx の SCHEMA の USAGE の `GRANT`／`REVOKE` の後の後続文を write txn 上の再判定で受理する（SQL-80・SQL-40 のポインタ。親 #3700）
+
+- 本番コード: `GuardedKind::SchemaUsage` と `ddl_schema_usage_only()`（`sql/transaction.rs`）、分類 `grant_guarded_kind`（`core/txn_security_ddl.rs`）、許可リスト `schema_usage_only_allows`・`acl_writer_for`（`core/txn_ddl.rs`）、読み取り元の切り替え `schema_usage_writer`・`schema_resolve_writer`（`core.rs`。簡易クエリ・定数 SELECT・`COPY`）、トリガ本体の解決器と `search_path` を発火元の write txn へ（`core/plpgsql_trigger_host.rs`）。拡張クエリは Execute・`COPY` の portal を閉じたまま。
+- テスト: `sql_t40_up/sql4039_*`（オラクル比較・巻き戻し・3 テナント・閉じた形）と lib の単体テスト。`sql3752` の拒否固定のうち SCHEMA の USAGE の簡易クエリ・`COPY` は受理へ更新し、拡張クエリの固定に `tracked: #4040` を付けた。`table_generation_bump_coverage` の許可リストの行番号を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4039 の実装記録」。
+- 対象外: 拡張クエリは #4040、所有者以外が REVOKE できる構成の越境は #4041、表・列・SEQUENCE・関数の権限・`CREATE`／`GRANT OPTION`・他の guarded との混在・`SET ROLE` は #3713、SCHEMA の DDL との混在は #3700。
+
+## Issue #4040: 同じ Tx の SCHEMA の USAGE の `GRANT`／`REVOKE` の後の拡張クエリを write txn 上の再判定で受理する（SQL-80・SQL-40 のポインタ。親 #3700）
+
+- 本番コード: 拡張クエリの Parse・Describe(S)・Bind・Execute 前の再検査・`COPY` の宛先を `schema_usage_writer` の write txn 判定へ切り替えた（`core/temp_route.rs`・`core.rs`。`recheck_prepared_schema_usage_writer`・`require_prepared_read_privileges_src`）。ゲートは `usage_only_extended_allows` で簡易クエリの許可リストと共有し、#4039 の閉じる分岐を外した（`core/txn_ddl.rs`）。
+- テスト: `sql_t40_up/sql4040_*`（オラクル比較・巻き戻し・3 テナント・閉じた形）、wire-server の `wire_proto/sql4040_txn_schema_usage_extended`。`sql3752`・`sql4039_closed` の拡張クエリの拒否固定は受理の固定へ更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4040 の実装記録」。
+- 対象外: 所有者以外が REVOKE できる構成の越境は #4041、表・列・SEQUENCE・関数の権限・他の guarded との混在・結合 DML・データ変更 CTE・CTAS・一時表の経路・`SET ROLE` は #3713、SCHEMA の DDL との混在は #3700。
+
 ## Issue #4036（空の SCHEMA だけを積んだ Tx のデータ変更 CTE・`setval`/`lastval`・CTAS の受理。SQL-63・SQL-52・SQL-80・TABLE-27 のポインタ）
 
 - 変更: `core/txn_ddl.rs`（共有述語 `schema_added_write_form_allowed`・CTAS の内側の `current_schema()` 系の拒否）・`core/txn_ctas.rs`（writer での作成先判定・populated の印）・`core.rs`（`schema_added_path_src` が CTAS も writer で解決）。

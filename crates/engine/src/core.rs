@@ -6346,6 +6346,17 @@ impl EngineCore {
         tenant_id: &str,
         e: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
+        self.scrub_error_with_names(tenant_id, None, e)
+    }
+
+    /// 内部キーの逆引きの本体。`pre` は文の実行前に共有 write txn から取った名前表
+    /// （[`Self::txn_display_names`]）で、あれば確定済みカタログより優先する。
+    fn scrub_error_with_names(
+        &self,
+        tenant_id: &str,
+        pre: Option<&std::collections::BTreeMap<u64, String>>,
+        e: crate::sql::allowlist::SqlSurfaceError,
+    ) -> crate::sql::allowlist::SqlSurfaceError {
         let found = std::cell::Cell::new(false);
         let _ = e.clone().map_text(&|t| {
             if t.contains('#') {
@@ -6356,17 +6367,66 @@ impl EngineCore {
         if !found.get() {
             return e;
         }
-        let names = self
-            .storage
-            .schema_names_for_tenant(tenant_id)
-            .unwrap_or_default();
-        e.map_text(&|t| crate::sql::relation_name::display_relation_keys(t, &names))
+        let committed;
+        let names = match pre {
+            Some(n) => n,
+            None => {
+                committed = self
+                    .storage
+                    .schema_names_for_tenant(tenant_id)
+                    .unwrap_or_default();
+                &committed
+            }
+        };
+        e.map_text(&|t| crate::sql::relation_name::display_relation_keys(t, names))
+    }
+
+    /// `schema_added` のみの Tx の、文の実行前の SCHEMA `内部 ID → 名前`（自テナントの範囲だけ）。
+    /// 失敗した文が Tx を `Failed` にして writer を手放す前に取る。それ以外の Tx は `None`（確定済みカタログ）。
+    /// 文ごとに取って捨てる（世代キャッシュへ載せない）。取得失敗は空の表（`#<id>.` を落とす）。
+    fn txn_display_names(
+        &self,
+        tenant_id: &str,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Option<std::collections::BTreeMap<u64, String>> {
+        let writer = Self::schema_added_writer(txn).ok().flatten()?;
+        Some(
+            crate::catalog::namespace::schema_names_for_tenant_in_txn(writer, tenant_id)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Tx を持つ拡張クエリの入口（Bind・Describe・refresh）の出口で、エラー文言の内部キーを表示名へ戻す。
+    /// `schema_added` のみの Tx は共有 write txn の SCHEMA 名で引く（これらの入口は Tx を `Failed` にしない）。
+    pub(crate) fn scrub_error_in_txn(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        e: crate::sql::allowlist::SqlSurfaceError,
+    ) -> crate::sql::allowlist::SqlSurfaceError {
+        match session.resolution_tenant() {
+            Some(t) => {
+                let names = self.txn_display_names(t, txn);
+                self.scrub_error_with_names(t, names.as_ref(), e)
+            }
+            None => e,
+        }
     }
 
     /// 成功応答のうち、利用者向けの文字列（EXPLAIN の計画テキスト）に内部キーが現れうるものを表示用へ戻す。
     fn scrub_outcome(
         &self,
         ctx: &PolicyContext,
+        outcome: crate::sql::SqlOutcome,
+    ) -> crate::sql::SqlOutcome {
+        self.scrub_outcome_with_names(ctx, None, outcome)
+    }
+
+    /// [`Self::scrub_outcome`] の、事前に取った名前表を使える版。
+    fn scrub_outcome_with_names(
+        &self,
+        ctx: &PolicyContext,
+        pre: Option<&std::collections::BTreeMap<u64, String>>,
         outcome: crate::sql::SqlOutcome,
     ) -> crate::sql::SqlOutcome {
         use crate::sql::exec::Cell;
@@ -6379,11 +6439,18 @@ impl EngineCore {
                 .any(|c| matches!(c, Cell::Text(t) if t.contains('#')))
         });
         if has_key {
-            let names = self.schema_display_names(ctx);
+            let committed;
+            let names = match pre {
+                Some(n) => n,
+                None => {
+                    committed = self.schema_display_names(ctx);
+                    &committed
+                }
+            };
             for row in &mut result.rows {
                 for cell in &mut row.cells {
                     if let Cell::Text(t) = cell {
-                        *t = crate::sql::relation_name::display_relation_keys(t, &names);
+                        *t = crate::sql::relation_name::display_relation_keys(t, names);
                     }
                 }
             }
@@ -6471,6 +6538,35 @@ impl EngineCore {
         }
     }
 
+    /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ明示 Tx（`ddl_schema_usage_only`）の共有 write txn（Issue #4039）。
+    /// 修飾名の解決・`search_path`・ACL の読み取り元を、この 1 つの write txn にそろえて切り替える契約
+    /// （解決器・`path_src`・ACL の一部だけ切り替えると、GRANT の後に偽の `42501`、REVOKE の後に古い ACL で通す fail-open になる）。
+    /// それ以外の Tx は `None`。
+    pub(crate) fn schema_usage_writer<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
+        if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
+            || !txn.ddl_schema_usage_only()
+        {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(w)),
+            _ => Ok(None),
+        }
+    }
+
+    /// 修飾名の SCHEMA 解決に使う共有 write txn（[`Self::schema_added_writer`] か [`Self::schema_usage_writer`]。どちらも
+    /// 偽なら `None`）。
+    pub(crate) fn schema_resolve_writer<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
+        match Self::schema_added_writer(txn)? {
+            Some(w) => Ok(Some(w)),
+            None => Self::schema_usage_writer(txn),
+        }
+    }
+
     /// [`Self::schema_resolver_for`] の、`writer` があればその共有 write txn から SCHEMA の ID と USAGE を引く版
     /// （Issue #3748。[`Self::schema_added_writer`] が返す値を渡す）。自テナントのキーだけを引くため、他テナントの
     /// 同名 SCHEMA へは解決されず、不在と同じ `None` になる（存在のオラクルにならない）。
@@ -6530,24 +6626,79 @@ impl EngineCore {
     /// `search_path` の要素の可視性 probe（`current_schema()`・`current_schemas()`）。自テナントに在り、かつ
     /// USAGE を持つ SCHEMA だけが「在る」。USAGE の無い SCHEMA は値の列挙では黙って飛ばす（設計記録 K4）。
     /// 作成先の判定（`creation_target`）は飛ばさず `42501` にする。他テナントの SCHEMA は不在と同じ。
-    pub(crate) fn schema_visible_for(
+    /// `writer` があればその共有 write txn から SCHEMA と USAGE を引く（Issue #4037。[`Self::schema_added_writer`]
+    /// の値を渡す）。自テナントのキーだけを引くため、他テナントの同名 SCHEMA は不在と同じ `false` になる。
+    pub(crate) fn schema_visible_for_src(
         &self,
         ctx: &PolicyContext,
         session: &crate::sql::mode::SessionState,
         schema: &str,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<bool, crate::sql::allowlist::SqlSurfaceError> {
-        let Some(id) = self
-            .storage
-            .schema_id(ctx.tenant_id(), schema)
-            .map_err(crate::catalog::table_lookup_error)?
-        else {
-            return Ok(false);
+        let tenant = ctx.tenant_id();
+        let usage = match writer {
+            None => {
+                let Some(id) = self
+                    .storage
+                    .schema_id(tenant, schema)
+                    .map_err(crate::catalog::table_lookup_error)?
+                else {
+                    return Ok(false);
+                };
+                self.check_schema_usage_for(tenant, session, id)
+            }
+            Some(w) => {
+                let Some(id) = crate::catalog::namespace::schema_id_in_txn(w, tenant, schema)
+                    .map_err(crate::catalog::table_lookup_error)?
+                else {
+                    return Ok(false);
+                };
+                crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+                    crate::catalog::privilege::schema_privileges_in_txn(w, tenant, id, &[role])
+                        .map_err(crate::catalog::table_lookup_error)
+                })
+            }
         };
-        match self.check_schema_usage_for(ctx.tenant_id(), session, id) {
+        match usage {
             Ok(()) => Ok(true),
             Err(crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// `current_schema` 系を含む文だけ、`search_path` の SCHEMA 実在を probe してスコープを張る（TABLE-27。
+    /// 含まない文は照会しない）。`writer` があればその共有 write txn から引く（Issue #4037）。
+    pub(crate) fn enter_schema_fn_scope(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        validated: &crate::sql::allowlist::ValidatedConstSelect,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<
+        Option<crate::sql::search_path::SchemaFnScope>,
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        if !crate::sql::const_select::uses_schema_fn(validated) {
+            return Ok(None);
+        }
+        let probe = |schema: &str| self.schema_visible_for_src(ctx, session, schema, writer);
+        let values = crate::sql::search_path::resolve_schema_functions(session, &probe)?;
+        Ok(Some(crate::sql::search_path::SchemaFnScope::enter(
+            crate::sql::search_path::SchemaFnMode::Values(values),
+        )))
+    }
+
+    /// `FROM` なし定数式 SELECT の実行本体（SQL-43）。`writer` は [`Self::enter_schema_fn_scope`] に渡す。
+    pub(crate) fn execute_const_select_src(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        validated: &crate::sql::allowlist::ValidatedConstSelect,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        let _schema_fn = self.enter_schema_fn_scope(ctx, session, validated, writer)?;
+        let result = crate::sql::const_select::run(validated, session.udfs())?;
+        Ok(crate::sql::SqlOutcome::Query(result))
     }
 
     /// `creation_target` 用の probe。自テナントに在る SCHEMA に USAGE が無ければ `42501`（飛ばさない。
@@ -7645,10 +7796,7 @@ impl EngineCore {
         match result {
             Ok(Some(fresh)) => Ok(std::sync::Arc::new(fresh)),
             Ok(None) => Ok(std::sync::Arc::clone(prepared)),
-            Err(e) => Err(match session.resolution_tenant() {
-                Some(t) => self.scrub_error_for_tenant(t, e),
-                None => e,
-            }),
+            Err(e) => Err(self.scrub_error_in_txn(session, txn, e)),
         }
     }
 
@@ -7906,17 +8054,29 @@ impl EngineCore {
         }
     }
 
+    /// `CREATE TABLE AS`・一時表の作成か（共有 write txn で未修飾名を解決しない文）。
+    pub(crate) fn is_ctas_or_temp_create(tokens: &[crate::sql::lexer::Token]) -> bool {
+        crate::sql::allowlist::is_create_table_as_statement(tokens)
+            || crate::sql::allowlist::is_create_temp_table_statement(tokens)
+    }
+
     /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。作成文
-    /// （[`Self::schema_added_creation_src`] の対象）に加え、一時表の作成を除く全文（CTAS を含む）を共有 write txn から引く。
+    /// （[`Self::schema_added_creation_src`] の対象）に加え、一時表の作成を除く全文（CTAS は `schema_added` のみの Tx に限る）を
+    /// 共有 write txn から引く。
     /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
     /// 鍵は印ではなく `schema_added_only` にし、作成の経路が印を立て忘れても fail-open にならない。
+    /// SCHEMA の USAGE の DDL だけの Tx（`ddl_schema_usage_only`。Issue #4039）も同じ writer で引く。
     fn schema_added_path_src<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         tokens: &[crate::sql::lexer::Token],
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
+        // 一時表の作成は常に除く。CTAS は `schema_added` のみの Tx では writer で解く（Issue #4036）が、USAGE の DDL
+        // だけの Tx では内側の SELECT の解決を確定済みカタログに保つため除く（Issue #4146）。
         if crate::sql::allowlist::is_create_temp_table_statement(tokens)
+            || (crate::sql::allowlist::is_create_table_as_statement(tokens)
+                && !txn.ddl_schema_added_only())
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !txn.ddl_schema_added_only()
+            || !(txn.ddl_schema_added_only() || txn.ddl_schema_usage_only())
         {
             return Ok(None);
         }
@@ -7935,6 +8095,12 @@ impl EngineCore {
         // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は SCHEMA DDL 後でも writer で解決する。
         if let Some(src) = Self::schema_added_creation_src(txn, &prepared.tokens)? {
             return Ok(Some(src));
+        }
+        // SCHEMA の USAGE の DDL だけの Tx は、未修飾名の解決を共有 write txn で行う（Issue #4040）。
+        if txn.ddl_schema_usage_only() {
+            if let Some(src) = Self::schema_added_path_src(txn, &prepared.tokens)? {
+                return Ok(Some(src));
+            }
         }
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
@@ -8284,9 +8450,10 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
+        let names = self.txn_display_names(ctx.tenant_id(), txn);
         self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
-            .map_err(|e| self.scrub_error(ctx, e))
-            .map(|o| self.scrub_outcome(ctx, o))
+            .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
+            .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
 
     /// `execute_parsed_in_txn_unscrubbed` の公開入口。判定順序・エラー契約・実行結果は同関数と同一で、
@@ -8300,9 +8467,10 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
+        let names = self.txn_display_names(ctx.tenant_id(), txn);
         self.execute_parsed_in_txn_unscrubbed(ctx, session, txn, parsed)
-            .map_err(|e| self.scrub_error(ctx, e))
-            .map(|o| self.scrub_outcome(ctx, o))
+            .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
+            .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
 
     /// [`Self::parse_sql`] の字句解析済みトークン列版（Issue #935・WIRE-12。
@@ -9839,6 +10007,7 @@ impl EngineCore {
         gate_reached: &std::cell::Cell<bool>,
     ) -> Result<PreparedSql, crate::sql::allowlist::SqlSurfaceError> {
         let tenant = session.resolution_tenant();
+        let overlay_writer = overlay_probe.and_then(|o| o.qualified_schema_writer());
         let mut gate = PathGate::default();
         let result = self.parse_sql_prepared_for_tenant_impl(
             sql,
@@ -9858,7 +10027,13 @@ impl EngineCore {
                 prepared
             })
             .map_err(|e| match tenant {
-                Some(t) => self.scrub_error_for_tenant(t, e),
+                Some(t) => {
+                    let names = overlay_writer.map(|w| {
+                        crate::catalog::namespace::schema_names_for_tenant_in_txn(w, t)
+                            .unwrap_or_default()
+                    });
+                    self.scrub_error_with_names(t, names.as_ref(), e)
+                }
                 None => e,
             })
     }
@@ -12278,7 +12453,7 @@ impl EngineCore {
                 let resolver = self.schema_resolver_for_src(
                     ctx,
                     session,
-                    match Self::schema_added_writer(txn)? {
+                    match Self::schema_resolve_writer(txn)? {
                         Some(w) => Some(w),
                         None => txn_ddl::renamed_acl_writer(txn),
                     },
@@ -12322,7 +12497,7 @@ impl EngineCore {
                     Some(&resolver),
                     path_src,
                     crate::sql::txn_overlay::probe_of(txn),
-                    txn_ddl::renamed_acl_writer(txn),
+                    txn_ddl::acl_writer_for(txn),
                 )
             })();
             match parsed {
@@ -12348,9 +12523,10 @@ impl EngineCore {
         sql: &str,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         Self::check_resolution_tenant(session, ctx)?;
+        let names = self.txn_display_names(ctx.tenant_id(), txn);
         self.execute_sql_in_txn_unscrubbed(ctx, session, txn, sql)
-            .map_err(|e| self.scrub_error(ctx, e))
-            .map(|o| self.scrub_outcome(ctx, o))
+            .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
+            .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
 
     /// [`Self::execute_parsed_in_session`] のトランザクション対応版（SQL-31・
@@ -13436,8 +13612,9 @@ impl EngineCore {
 
         // SQL-43（Issue #1531）: 定数式 SELECT はテーブルを読まないため、dirty
         // テーブルの有無に関わらず autocommit と同じ実行本体へ直接委譲する。
-        if matches!(stmt, Statement::ConstSelect(_)) {
-            return self.execute_validated_in_session(ctx, session, stmt);
+        if let Statement::ConstSelect(validated) = &stmt {
+            let writer = Self::schema_resolve_writer(txn)?;
+            return self.execute_const_select_src(ctx, session, validated, writer);
         }
         let write_txn = match txn.read_source()? {
             // writer 取得前は `BEGIN` 時点のスナップショットで読む（SQL-19・SQL-31・Issue #2403）。
@@ -13804,21 +13981,32 @@ impl EngineCore {
                 None
             };
             // Issue #3532: Bind と同じ USAGE の再検査（`describe_prepared_in_session` と同じ理由）。
-            self.recheck_prepared_schema_usage_snap(session, prepared, src, extra)?;
             // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
-            self.require_prepared_read_privileges_acl(
-                session,
-                prepared,
-                &prepared.dummy_parsed,
-                src,
-            )?;
-            if let Some(latest) = extra {
+            if let Some(w) = Self::schema_usage_writer(txn)? {
+                // SCHEMA の USAGE の DDL だけの Tx は、共有 write txn の判定だけで通す（Issue #4040）。
+                self.recheck_prepared_schema_usage_writer(session, prepared, w)?;
+                self.require_prepared_read_privileges_src(
+                    session,
+                    prepared,
+                    &prepared.dummy_parsed,
+                    crate::sql::privilege_gate::read::AclSource::Writer(w),
+                )?;
+            } else {
+                self.recheck_prepared_schema_usage_snap(session, prepared, src, extra)?;
                 self.require_prepared_read_privileges_acl(
                     session,
                     prepared,
                     &prepared.dummy_parsed,
-                    Some(latest),
+                    src,
                 )?;
+                if let Some(latest) = extra {
+                    self.require_prepared_read_privileges_acl(
+                        session,
+                        prepared,
+                        &prepared.dummy_parsed,
+                        Some(latest),
+                    )?;
+                }
             }
             // カーソル文は txn の開いているカーソルから列を引く（従来の経路）。
             if matches!(prepared.dummy_parsed, ParsedSql::Cursor(_)) {
@@ -13874,10 +14062,7 @@ impl EngineCore {
                 None,
             )
         })();
-        result.map_err(|e| match session.resolution_tenant() {
-            Some(t) => self.scrub_error_for_tenant(t, e),
-            None => e,
-        })
+        result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
     /// `describe_parsed_in_txn_unscrubbed` の公開入口。判定順序・エラー契約・結果は同関数と同一で、出口でだけ
@@ -13891,10 +14076,7 @@ impl EngineCore {
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
         self.describe_parsed_in_txn_unscrubbed(session, txn, parsed)
-            .map_err(|e| match session.resolution_tenant() {
-                Some(t) => self.scrub_error_for_tenant(t, e),
-                None => e,
-            })
+            .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
     /// `CREATE OR REPLACE VIEW`（TABLE-41 (2)・Issue #1660）の実行本体。`execute_sql_in_session` の
@@ -16117,21 +16299,7 @@ impl EngineCore {
             // ショットに触れず、`PolicyContext` を要する本入口からのみ到達する。
             // `execute_read_statement` には渡さない（読み取り源を持たない）。
             crate::sql::allowlist::Statement::ConstSelect(validated) => {
-                // `current_schema` 系を含む文だけ、呼び出し元テナントの SCHEMA 実在を path の要素数
-                // 以下の get で確かめてからスコープを張る（含まない文は照会コストゼロ。
-                // 他テナントの SCHEMA は不在と同じ扱い。TABLE-27 (7)・Issue #1718）。
-                let _schema_fn = if crate::sql::const_select::uses_schema_fn(&validated) {
-                    let probe = |schema: &str| self.schema_visible_for(ctx, session, schema);
-                    let values =
-                        crate::sql::search_path::resolve_schema_functions(session, &probe)?;
-                    Some(crate::sql::search_path::SchemaFnScope::enter(
-                        crate::sql::search_path::SchemaFnMode::Values(values),
-                    ))
-                } else {
-                    None
-                };
-                let result = crate::sql::const_select::run(&validated, session.udfs())?;
-                Ok(crate::sql::SqlOutcome::Query(result))
+                self.execute_const_select_src(ctx, session, &validated, None)
             }
             // TABLE-42・Issue #1664: matview の葉は `BufferedView` の本文としてのみ現れ、単独の
             // 文としては生成されない（防御的に fail-closed）。
@@ -20544,28 +20712,9 @@ impl EngineCore {
     }
 
     /// `COPY` の字句列に対する `search_path` の書き換え（位置と置換後トークン）を求める。
-    /// [`Self::resolve_copy_tokens_path`] の解決部で、Bind 時の宛先の同一性の記録・Execute での照合
-    /// （Issue #3197）にも共有する。path 解決が無効なセッションは空。
-    pub(crate) fn copy_path_rewrites(
-        &self,
-        tenant: &str,
-        session: &crate::sql::mode::SessionState,
-        tokens: &[crate::sql::lexer::Token],
-        read_snap: Option<&redb::ReadTransaction>,
-        probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
-    ) -> Result<Vec<(usize, crate::sql::lexer::Token)>, crate::sql::allowlist::SqlSurfaceError>
-    {
-        self.copy_path_rewrites_src(
-            tenant,
-            session,
-            tokens,
-            read_snap.map(PathSnap::Read),
-            probe,
-        )
-    }
-
-    /// [`Self::copy_path_rewrites`] の読み取り源指定版（Issue #4032）。`Writer` なら SCHEMA・表・型を共有 write txn から引く。
-    fn copy_path_rewrites_src(
+    /// [`Self::resolve_copy_tokens_path`] の解決部で、Bind 時の宛先の記録・Execute での照合（Issue #3197）にも共有する。
+    /// `Writer` なら SCHEMA・表・型を共有 write txn から引く。path 解決が無効なセッションは空。
+    pub(crate) fn copy_path_rewrites_src(
         &self,
         tenant: &str,
         session: &crate::sql::mode::SessionState,
@@ -20794,8 +20943,9 @@ impl EngineCore {
         // （[`Self::begin_copy`] と同じ理由）。
         let _row_security_scope =
             crate::sql::policy_applicability::RowSecurityScope::enter(session.row_security());
+        let names = self.txn_display_names(ctx.tenant_id(), txn);
         self.begin_copy_in_txn_unscrubbed(ctx, session, txn, sql, pin)
-            .map_err(|e| self.scrub_error(ctx, e))
+            .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
     }
 
     fn begin_copy_active<'e>(
@@ -20828,7 +20978,9 @@ impl EngineCore {
             crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
                 Some(PathSnap::Read(snap))
             }
-            crate::sql::transaction::TxnReadSource::Writer(w) if txn.ddl_schema_added_only() => {
+            crate::sql::transaction::TxnReadSource::Writer(w)
+                if txn.ddl_schema_added_only() || txn.ddl_schema_usage_only() =>
+            {
                 Some(PathSnap::Writer(w))
             }
             _ => None,
@@ -20860,7 +21012,8 @@ impl EngineCore {
         if let Some(plan) = self.begin_copy_temp(ctx, session, Some(&mut *txn), sql)? {
             return Ok(plan);
         }
-        let resolver = self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
+        let resolver =
+            self.schema_resolver_for_src(ctx, session, Self::schema_resolve_writer(txn)?);
         // 未修飾名の解決は修飾名の解決より前（明示修飾 `public.t` を再解決しない。Issue #3196）。
         let copy_tokens = {
             let snap = Self::copy_path_src(txn)?;
@@ -20964,7 +21117,7 @@ impl EngineCore {
             &stmt,
             &copy_tokens,
             // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
-            match txn_ddl::renamed_acl_writer(txn) {
+            match txn_ddl::acl_writer_for(txn) {
                 Some(w) => crate::sql::privilege_gate::read::AclSource::Writer(w),
                 None => acl_snap.into(),
             },
@@ -21123,8 +21276,9 @@ impl EngineCore {
         batch: crate::sql::copy::CopyInBatch,
         triggers: Option<&crate::trigger::TriggerRuntime<'_>>,
     ) -> Result<crate::sql::exec::InsertOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        let names = self.txn_display_names(ctx.tenant_id(), txn);
         self.commit_copy_in_txn_unscrubbed(ctx, txn, batch, triggers)
-            .map_err(|e| self.scrub_error(ctx, e))
+            .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
     }
 
     /// [`Self::commit_copy_in_txn`] の本体。出口の内部キー表示変換（`scrub_error`）だけが公開入口と異なる。

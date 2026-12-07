@@ -204,7 +204,17 @@ impl EngineCore {
         // 内側 SELECT を書き込むセッションの文脈で評価する（RLS 暗黙適用）。
         let outcome = if matches!(req.select, Statement::ConstSelect(_)) {
             // `FROM` なしの定数式はテーブルを読まないため、読み取り経路ではなく定数式の実行本体へ渡す。
-            self.execute_validated_in_session(ctx, session, req.select)?
+            // `current_schema` 系の SCHEMA 実在は、Tx なら共有 write txn から引く（Issue #4037）。
+            let Statement::ConstSelect(validated) = &req.select else {
+                return Err(SqlSurfaceError::Internal {
+                    detail: "internal error".to_string(),
+                });
+            };
+            let writer = match &mode {
+                InsertSelectTxn::InTxn(write_txn) => Some(*write_txn),
+                InsertSelectTxn::Autocommit => None,
+            };
+            self.execute_const_select_src(ctx, session, validated, writer)?
         } else {
             match &mode {
                 InsertSelectTxn::Autocommit => {
