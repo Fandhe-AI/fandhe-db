@@ -18,11 +18,16 @@ CI は PR ごとに走るため、遅いジョブはそのまま開発速度の�
 
 - 本リポは **public**。runner は GitHub ホステッド（`ubuntu-latest`）を既定とする
 - 例外 1: `detect-features.yml` の `detect-apple` は `macos-latest`（Apple Silicon 実機での feature 検出が目的の OS 要件）
-- 例外 2（組織承認済み）: `ai-review.yml` の `codex / review` は self-hosted の codex 専用 runner（reusable workflow 既定のラベル `codex`）。
-  fork PR では reusable workflow 側が fail-closed で実行を拒否する。これ以外のジョブで `self-hosted` を使わない
+- 例外 2（組織承認済み。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）: `ai-review.yml` が呼ぶ reusable workflow
+  （`ai-review-multi.yml`）の review ジョブ（provider: codex・antigravity と、gate の外の local LLM）は、provider ごとの self-hosted の専用 runner
+  （非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）。
+  fork PR では reusable workflow 側が fail-closed で実行を拒否する。適用条件・例外が及ばない範囲は
+  Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。
+  例外は review ジョブに閉じる（`preflight`・`post_feedback`・集約の `ai-review-gate` は wrapper の `post-feedback-runner: ubuntu-latest`）。
+  これ以外のジョブで `self-hosted` を使わない
   （public リポで self-hosted を使うと、fork PR 経由で任意コードが self-hosted runner 上で実行されるリスクがある。
   `bench.yml` の self-hosted 経路は過去の指摘で撤去済み）
-- reusable workflow（`Fandhe-AI/actions`）には `runner-label: ubuntu-latest` / `runner-json: '"ubuntu-latest"'` / `post-feedback-runner: ubuntu-latest` を明示する
+- reusable workflow（`Fandhe-AI/actions`）には `runner-label: ubuntu-latest` / `runner-json: '"ubuntu-latest"'` / `post-feedback-runner: ubuntu-latest` を、その workflow が持つ入力に応じて明示する（`ai-review.yml` は `post-feedback-runner` だけ。review ジョブの runner は呼び出し先が provider ごとに持つ）
 - 第三者 action は SHA 固定（`# vX.Y.Z` コメント付き）。`@latest` を許すのは `Fandhe-AI/actions` のみ（AGENTS.md「CI・ワークフローの改変」）
 - 例外: `release.yml` が呼ぶ `Fandhe-AI/actions` の `crates-release.yml` は 40 桁 SHA で固定し、更新は `release.yml` の PR で行う
   （Fandhe-AI/actions の `docs/crates-release.md` §7.2）。この reusable workflow は `runner-label` 等の入力を持たない
@@ -39,7 +44,7 @@ branch protection（classic）は未設定。主なジョブ名:
 | `ci.yml` の独立ジョブ | `test-default-build`・`crash-test`（Issue #2157 のバックアップ復元の段は前提ターゲットとして同ジョブで実行。新規ジョブなし）・`crash-test-interrupt`・`crash-test-cross-table`・`crash-test-unique-index`・`crash-test-partitioned-dml`・`crash-test-temp-table`・`crash-test-view-write`・`crash-test-sequence`・`crash-test-gin-index`・`change-log-oracle`（2 つの shard ジョブ `change-log-oracle (shard 1)`・`(shard 2)` の集約。shard のジョブ名も必須。autoMerge の G0 が client-only チェックの不在を求めるため、2026-12-01 にオーナー承認で追加）・`test-bundles`（下の「rust-ci の cargo test から外す結合テスト」。3 つの shard ジョブ `test-bundles (engine)`・`(wire-server)`・`(clippy)` の集約。shard のジョブ名も必須。同じ理由で 2026-12-01 にオーナー承認で追加）・`tmp-leak-check`・`core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`・`simd-codegen-check`・`cross-check` |
 | `ci.yml` の reusable（lint-docs） | `lint-docs / markdownlint`・`lint-docs / yamllint`・`lint-docs / editorconfig-checker`・`lint-docs / commitlint`・`lint-docs / lint-docs-complete`（集約） |
 | `ci.yml` の reusable（rust-ci） | `rust-ci / cargo fmt --check`・`rust-ci / cargo clippy`・`rust-ci / cargo test`・`rust-ci / cargo deny check`・`rust-ci / rust-base-ci-complete`（集約） |
-| `ai-review.yml` | `skip-guard`・`ai-review / ai-review-gate`・`ai-review / codex / preflight`・`ai-review / codex / review`・`ai-review / codex / post_feedback`・`ai-review / antigravity / preflight`・`ai-review / antigravity / review`・`ai-review / antigravity / post_feedback`（provider ごとの 6 件は autoMerge の G0 が client-only チェックの不在を求めるため、2026-12-06 にオーナー承認で追加。経緯は #4112。`ai-review / local-llm / *` は gate の外の観察用のため必須にしない（Fandhe-AI/actions#464）） |
+| `ai-review.yml` | `skip-guard`・`ai-review / ai-review-gate`（集約。ruleset では App ID 15368 に束縛） |
 | `detect-features.yml` | `detect-changes`・`detect-apple` |
 | 外部 | `Cursor Bugbot` |
 
@@ -50,6 +55,17 @@ branch protection（classic）は未設定。主なジョブ名:
   それ以外（`enforcement`・`conditions`・ほかの rules・ほかの必須チェック）が変わらないことを確かめて PUT → GET し直して同じ差分であること・
   `strict` が false のまま・bypass が 0 件のままを確かめる。削除・改名は Claude が行わない）
 - 集約ジョブ（`lint-docs-complete`・`rust-base-ci-complete`）は reusable 側にある。新しい reusable を呼ぶ場合は集約ジョブを必須に加える
+- **ai-review の必須は集約ジョブ `ai-review / ai-review-gate`（integration_id 15368）1 本だけ**（オーナー決定 2026-12-06・12-07）。
+  provider ごとの `ai-review / codex / *`・`ai-review / antigravity / *` と gate の外の `ai-review / local-llm / *` は必須に入れない
+  （provider の追加・削除は `Fandhe-AI/actions` 側の変更だけで起き、列挙すると追随のたびに ruleset の PUT が要るため。gate は全 provider が通ったときだけ成功する）。
+  autoMerge の G0 は PR HEAD の全 check-run が必須であることを要求し、本リポは shard のジョブ名まで必須に入れてそれを満たしているが（下のチェックリスト 4）、例外はこの provider 別だけで、
+  implement-issue-tree の args `coveredChecks` で「gate が代表するチェック」として宣言し G0 の判定から外す（Fandhe-AI/agent-cli-skills#1126）。
+  それ以外のジョブを `coveredChecks` で外さない
+  - autoMerge で実行するときの宣言: `"externalChecks": [{"app": "cursor", "context": "Cursor Bugbot"}]` と `"coveredChecks": [{"gate": {"app": "github-actions", "context": "ai-review / ai-review-gate"}, "covers": ["ai-review / codex / *", "ai-review / antigravity / *", "ai-review / local-llm / *"]}]`
+  - 除外が効く条件: gate が必須に App ID 束縛で載り、HEAD で success し、PR が `.github` を変えていないとき。どれかを満たさなければ従来どおり辞退する（fail-closed）。
+    `coveredChecks` を持たない版の implement-issue-tree でも止まる（スキルは `update-external.yml` の「エージェントスキルを最新に更新」PR で入る）
+  - 除外の根拠は人の判断: gate が `needs` で代表するのは codex・antigravity で、local LLM は gate の外の参考レビューのため結果をマージ条件にしない。
+    gate の `needs` の中身は呼び出し先（`ai-review-multi.yml@latest`）の版で変わり G0 は検出できない。その変更は Fandhe-AI/actions 側のレビューと `multi-gate.test.mjs` で扱う
 - 条件付きジョブが `skipped` になる場合、GitHub は必須チェックを満たしたものとして扱う。逆に **reusable workflow を呼ぶジョブ自体を `if:` で skipped にすると、内部ジョブの必須チェック名が報告されず pending になる**ため、`rust-ci`・`lint-docs` の呼び出しには `if:` を付けない
 
 ### rust-ci の cargo test から外す結合テスト（束ね先）
