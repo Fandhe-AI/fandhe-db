@@ -67,17 +67,7 @@ pub(crate) fn run_pop(
     out
 }
 
-/// エラーは SQLSTATE と Tx の状態だけ、成功は表示そのままにそろえる（新 SCHEMA 配下の名前の表示は #4037 の既知の差）。
+/// 比較用の正規化。表示名の逆引きは Tx 内でもオラクルと同じ文言になるため、表示をそのまま返す（Issue #4037）。
 pub(crate) fn normalize(v: &str) -> String {
-    let code = v.split_once('|').map(|(c, _)| c).unwrap_or("");
-    if code.len() == 5
-        && code
-            .chars()
-            .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
-    {
-        let tail = v.rsplit_once(" [").map(|(_, t)| t).unwrap_or("");
-        format!("{code} [{tail}")
-    } else {
-        v.to_string()
-    }
+    v.to_string()
 }

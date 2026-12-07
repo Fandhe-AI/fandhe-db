@@ -1068,8 +1068,8 @@ impl EngineCore {
         values: &[Option<Vec<u8>>],
         refresh: bool,
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        let result = self.bind_prepared_in_txn_unscrubbed(session, txn, prepared, values, refresh);
-        self.scrub_for_session(session, result)
+        self.bind_prepared_in_txn_unscrubbed(session, txn, prepared, values, refresh)
+            .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
     /// [`Self::bind_prepared_in_txn_impl`] の本体（scrub は呼び出し元が行う）。

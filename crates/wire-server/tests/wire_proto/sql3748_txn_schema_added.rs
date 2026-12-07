@@ -2,7 +2,7 @@
 //! （SQL-80・TABLE-27 のポインタ、Issue #3748。親 #3700。設計記録: `docs/design/explicit-transaction.md` の
 //! 「#3748 の実装記録」）を、生バイトの wire クライアントで検証する結合テスト。`sql3982_*` と同じ 3 接続の流儀
 //! （alice・bob・carol）。psql 形（文末 `;`）の簡易クエリのコマンドタグと ReadyForQuery の状態、新 SCHEMA 配下の名前の
-//! `42P01`、`current_schema()` の固定文言の `0A000`、別テナントから未コミットの変更が見えないことを固定する。
+//! `42P01`、別テナントから未コミットの変更が見えないことを固定する。
 
 use crate::common;
 use crate::temp_db;
@@ -143,9 +143,7 @@ fn schema_added_tx_accepts_select_and_dml_over_the_wire() {
     assert_eq!(count_rows(&mut carol, "SELECT id FROM t LIMIT 100;"), 1);
 }
 
-/// `ROLLBACK` で行も SCHEMA も残らない。新 SCHEMA 配下の名前は `42P01` で Tx は `E`。`current_schema()` は固定文言の
-/// `0A000`（確定済みの古い答えを返さない）。
-// tracked: #3700
+/// `ROLLBACK` で行も SCHEMA も残らない。新 SCHEMA 配下の名前は `42P01` で Tx は `E`。
 #[test]
 fn schema_added_tx_rolls_back_and_rejects_unwired_reads() {
     let (core, _g) = new_core();
@@ -168,7 +166,7 @@ fn schema_added_tx_rolls_back_and_rejects_unwired_reads() {
 
     expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
     expect_tag(&mut alice, "CREATE SCHEMA s;", "CREATE SCHEMA", b'T');
-    expect_error(&mut alice, "SELECT current_schema();", "0A000", b'E');
+    assert_eq!(count_rows(&mut alice, "SELECT current_schema();"), 1);
     expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');
     assert_eq!(count_rows(&mut bob, "SELECT id FROM s.t LIMIT 100;"), 0);
     assert_eq!(count_rows(&mut carol, "SELECT id FROM t LIMIT 100;"), 1);

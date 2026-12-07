@@ -4752,7 +4752,7 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 
 ### 既知の差
 
-- 新 SCHEMA 配下の名前のエラー表示（`42P01`・`42P07`）は `s.t` が `t` と出る。SQLSTATE は一致。#4037。
+- 新 SCHEMA 配下の名前のエラー表示（`42P01`・`42P07`）は `s.t` が `t` と出る。SQLSTATE は一致。#4037 で解消。
 
 ### 固定したテスト
 
@@ -5202,3 +5202,55 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - 固定する性質: bob・carol の断面（`rb` の読み取り・採番の権限・トリガの発火と印・DROP の成否）が alice が何もしない世界のリテラルと一致する。alice の応答が入口ごとの絶対値で、alice だけの世界と一致する。alice の確定後の断面が alice だけの世界と一致する。応答が入力の反響以外で他テナントの名前を含まない。
 - 越境は検出されなかった。期待値は実行して得た値で固定し、アサーションは弱めていない。
 - 対象外: 新しい形の受理、wire 経由（`wire_proto`）の同等の固定、中断・世代キャッシュの固定。いずれも本 Issue の受入基準外のため対応しない。
+
+## #4037 の実装記録（DDL 済みの Tx の `current_schema()`・`current_schemas()` と表示名の逆引き。SQL-80・TABLE-27 のポインタ。親 #3700）
+
+### 目的
+
+`schema_added` のみの Tx（空の SCHEMA を足しただけ。表・型を作った後を含む）で、`current_schema()`・`current_schemas()` を含む文の拒否（#3748 の固定文言の `0A000`）を外し、同じ DDL を autocommit で先に確定させた世界（オラクル）と同じ値・文言にする。
+
+### 決定
+
+| ID | 決定 |
+| -- | ---- |
+| D1 | 可視性 probe を `schema_visible_for_src(ctx, session, schema, writer)` に一本化する（`writer` があれば共有 write txn から SCHEMA と USAGE を引く。USAGE の無い SCHEMA は値で飛ばす規則は共通）。ConstSelect の実行本体は `execute_const_select_src` に切り出し、スコープを張る処理は `enter_schema_fn_scope` に共有する |
+| D2 | `schema_added_allows` から `current_schema` 系の拒否を外す（FROM なし SELECT・`INSERT ... SELECT`・`EXPLAIN [ANALYZE] INSERT`・`MERGE` の部分クエリの元）。ゲートの解除と結線は同じ変更に入れる |
+| D3 | エラー文言の内部キー `#<id>.<name>` の逆引きは、Tx が `Active` の間に共有 write txn から取った名前表で行う（`txn_display_names`）。取得は `schema_added` のみの Tx に限り、文ごとに取って捨てる。取得失敗は従来どおり `#<id>.` を落とす |
+| D4 | 読む SCHEMA・ACL・名前表は自テナントのキー範囲だけ。世代キャッシュ（辞書・relation スナップショット等）へ write txn の内容を載せない（V4） |
+
+### ConstSelect の呼び出し元
+
+| 呼び出し元 | 扱い |
+| ---------- | ---- |
+| Tx の読み取り（`read_only_in_active_txn`） | `schema_added_writer(txn)` を渡す |
+| ルーチン呼び出し（`execute_const_select_routines`） | 同上（本体の段が先に `0A000` で閉じるため到達時の整合のみ） |
+| `INSERT ... SELECT`・`EXPLAIN ANALYZE INSERT`（`insert_select_exec`） | Tx の共有 write txn（autocommit は確定済みカタログ） |
+| `MERGE` の部分クエリ（`merge_exec`） | 書き込み txn（DDL の無い Tx・autocommit では確定済みカタログと同じ内容） |
+| トリガ本体（`plpgsql_trigger_host`） | 発火元の write txn |
+| CTAS（`ctas_exec`） | 変更しない（Tx 内の CTAS は閉じたまま。#4036） |
+
+### 名前表を取る入口
+
+| 入口 | 時点 |
+| ---- | ---- |
+| `execute_sql_in_txn`・`execute_parsed_in_txn`・`execute_prepared_in_txn`・COPY の開始と確定 | 文の実行前（失敗した文が Tx を `Failed` にして writer を手放す前） |
+| 拡張の Parse | エラー時に `qualified_schema_writer` から |
+| Bind・Describe・refresh | エラー時に `scrub_error_in_txn`（これらは Tx を `Failed` にしない） |
+
+### 残す拒否
+
+- `DROP SCHEMA`・`RENAME`・要素つき作成の後（`schema_reshaped`）の `current_schema()` は閉じたまま（#3700）。
+- 表・型を作った後の拡張クエリは #4033、データ変更 CTE・CTAS は #4036。
+- ルーチン本体（DDL 済みの Tx）は #3713。
+
+### 「W1 で受理した後続文」の解釈
+
+Issue・親に定義が無いため、#4032 が受理した populated の Tx（表・型を作った後）の簡易クエリと読んだ。ゲートは populated の Tx と共有されるため、同時に開く。
+
+### テスト
+
+`sql_t40_up/sql4037_{common,schema_fn,display,tenants}.rs`、wire の `sql4037_txn_schema_fn.rs`。期待値はオラクルとの一致と絶対値の両方で持つ。#3748・#4032・#4035 の拒否固定は受理（オラクル一致）へ更新し、表示名の既知の差の補正（`s.t` を `t` とみなす置換）を撤去した。
+
+### 対象外
+
+システムカタログの Tx 内の見え方は #3562。
