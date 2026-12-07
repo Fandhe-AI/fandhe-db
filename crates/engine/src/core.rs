@@ -8054,6 +8054,12 @@ impl EngineCore {
         }
     }
 
+    /// `CREATE TABLE AS`・一時表の作成か（共有 write txn で未修飾名を解決しない文）。
+    pub(crate) fn is_ctas_or_temp_create(tokens: &[crate::sql::lexer::Token]) -> bool {
+        crate::sql::allowlist::is_create_table_as_statement(tokens)
+            || crate::sql::allowlist::is_create_temp_table_statement(tokens)
+    }
+
     /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。作成文
     /// （[`Self::schema_added_creation_src`] の対象）に加え、CTAS・一時表の作成を除く全文を共有 write txn から引く。
     /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
@@ -8063,8 +8069,7 @@ impl EngineCore {
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         tokens: &[crate::sql::lexer::Token],
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
-        if crate::sql::allowlist::is_create_table_as_statement(tokens)
-            || crate::sql::allowlist::is_create_temp_table_statement(tokens)
+        if Self::is_ctas_or_temp_create(tokens)
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             || !(txn.ddl_schema_added_only() || txn.ddl_schema_usage_only())
         {
@@ -8085,6 +8090,12 @@ impl EngineCore {
         // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は SCHEMA DDL 後でも writer で解決する。
         if let Some(src) = Self::schema_added_creation_src(txn, &prepared.tokens)? {
             return Ok(Some(src));
+        }
+        // SCHEMA の USAGE の DDL だけの Tx は、未修飾名の解決を共有 write txn で行う（Issue #4040）。
+        if txn.ddl_schema_usage_only() {
+            if let Some(src) = Self::schema_added_path_src(txn, &prepared.tokens)? {
+                return Ok(Some(src));
+            }
         }
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
@@ -13965,21 +13976,32 @@ impl EngineCore {
                 None
             };
             // Issue #3532: Bind と同じ USAGE の再検査（`describe_prepared_in_session` と同じ理由）。
-            self.recheck_prepared_schema_usage_snap(session, prepared, src, extra)?;
             // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
-            self.require_prepared_read_privileges_acl(
-                session,
-                prepared,
-                &prepared.dummy_parsed,
-                src,
-            )?;
-            if let Some(latest) = extra {
+            if let Some(w) = Self::schema_usage_writer(txn)? {
+                // SCHEMA の USAGE の DDL だけの Tx は、共有 write txn の判定だけで通す（Issue #4040）。
+                self.recheck_prepared_schema_usage_writer(session, prepared, w)?;
+                self.require_prepared_read_privileges_src(
+                    session,
+                    prepared,
+                    &prepared.dummy_parsed,
+                    crate::sql::privilege_gate::read::AclSource::Writer(w),
+                )?;
+            } else {
+                self.recheck_prepared_schema_usage_snap(session, prepared, src, extra)?;
                 self.require_prepared_read_privileges_acl(
                     session,
                     prepared,
                     &prepared.dummy_parsed,
-                    Some(latest),
+                    src,
                 )?;
+                if let Some(latest) = extra {
+                    self.require_prepared_read_privileges_acl(
+                        session,
+                        prepared,
+                        &prepared.dummy_parsed,
+                        Some(latest),
+                    )?;
+                }
             }
             // カーソル文は txn の開いているカーソルから列を引く（従来の経路）。
             if matches!(prepared.dummy_parsed, ParsedSql::Cursor(_)) {
@@ -20685,28 +20707,9 @@ impl EngineCore {
     }
 
     /// `COPY` の字句列に対する `search_path` の書き換え（位置と置換後トークン）を求める。
-    /// [`Self::resolve_copy_tokens_path`] の解決部で、Bind 時の宛先の同一性の記録・Execute での照合
-    /// （Issue #3197）にも共有する。path 解決が無効なセッションは空。
-    pub(crate) fn copy_path_rewrites(
-        &self,
-        tenant: &str,
-        session: &crate::sql::mode::SessionState,
-        tokens: &[crate::sql::lexer::Token],
-        read_snap: Option<&redb::ReadTransaction>,
-        probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
-    ) -> Result<Vec<(usize, crate::sql::lexer::Token)>, crate::sql::allowlist::SqlSurfaceError>
-    {
-        self.copy_path_rewrites_src(
-            tenant,
-            session,
-            tokens,
-            read_snap.map(PathSnap::Read),
-            probe,
-        )
-    }
-
-    /// [`Self::copy_path_rewrites`] の読み取り源指定版（Issue #4032）。`Writer` なら SCHEMA・表・型を共有 write txn から引く。
-    fn copy_path_rewrites_src(
+    /// [`Self::resolve_copy_tokens_path`] の解決部で、Bind 時の宛先の記録・Execute での照合（Issue #3197）にも共有する。
+    /// `Writer` なら SCHEMA・表・型を共有 write txn から引く。path 解決が無効なセッションは空。
+    pub(crate) fn copy_path_rewrites_src(
         &self,
         tenant: &str,
         session: &crate::sql::mode::SessionState,

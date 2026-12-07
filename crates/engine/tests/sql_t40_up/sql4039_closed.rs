@@ -1,35 +1,12 @@
-//! USAGE の DDL だけの Tx でも閉じたままの形（拡張クエリ・他の DDL との混在・未対応の形）の固定
+//! USAGE の DDL だけの Tx でも閉じたままの形（他の DDL との混在・未対応の形）の固定
 //! （Issue #4039。SQL-80・SQL-40 のポインタ）。
 
 use engine::sql::transaction::TransactionStatus;
 
-use crate::sql3748_common::wire_ext;
-use crate::sql4039_common::{ctx, member, owner, step, step_ok, world};
+use crate::sql4039_common::{member, owner, step, step_ok, world};
 
 const FIXED: &str = "this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
 const USAGE: &str = "GRANT USAGE ON SCHEMA s TO rb";
-
-/// 拡張クエリは USAGE の DDL の後も受理しない（Execute まで通らない）。
-// tracked: #4040
-#[test]
-fn extended_query_stays_closed_after_usage_ddl() {
-    for sql in [
-        "SELECT a FROM s.t",
-        "INSERT INTO s.t (a) VALUES ('x')",
-        "EXPLAIN SELECT a FROM s.t",
-    ] {
-        let (core, _g) = world("sql4039-ext", false);
-        let mut a = owner(0);
-        let mut m = member(0);
-        assert!(m.bind_resolution_tenant("alice"));
-        let mut txn = core.new_session_transaction();
-        step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
-        step_ok(&core, "alice", &mut a, &mut txn, USAGE);
-        let r = wire_ext(&core, "alice", &mut m, &mut txn, sql);
-        assert!(r.is_err(), "{sql}: extended query must not be accepted");
-        let _ = core.execute_sql_in_txn(&ctx("alice"), &mut a, &mut txn, "ROLLBACK");
-    }
-}
 
 /// 他の DDL・他種別の権限 DDL と混ざった Tx は従来どおり固定文言で閉じる。
 // tracked: #3713

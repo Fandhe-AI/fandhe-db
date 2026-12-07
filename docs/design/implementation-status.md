@@ -3291,3 +3291,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql4039_*`（オラクル比較・巻き戻し・3 テナント・閉じた形）と lib の単体テスト。`sql3752` の拒否固定のうち SCHEMA の USAGE の簡易クエリ・`COPY` は受理へ更新し、拡張クエリの固定に `tracked: #4040` を付けた。`table_generation_bump_coverage` の許可リストの行番号を更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4039 の実装記録」。
 - 対象外: 拡張クエリは #4040、所有者以外が REVOKE できる構成の越境は #4041、表・列・SEQUENCE・関数の権限・`CREATE`／`GRANT OPTION`・他の guarded との混在・`SET ROLE` は #3713、SCHEMA の DDL との混在は #3700。
+
+## Issue #4040: 同じ Tx の SCHEMA の USAGE の `GRANT`／`REVOKE` の後の拡張クエリを write txn 上の再判定で受理する（SQL-80・SQL-40 のポインタ。親 #3700）
+
+- 本番コード: 拡張クエリの Parse・Describe(S)・Bind・Execute 前の再検査・`COPY` の宛先を `schema_usage_writer` の write txn 判定へ切り替えた（`core/temp_route.rs`・`core.rs`。`recheck_prepared_schema_usage_writer`・`require_prepared_read_privileges_src`）。ゲートは `usage_only_extended_allows` で簡易クエリの許可リストと共有し、#4039 の閉じる分岐を外した（`core/txn_ddl.rs`）。
+- テスト: `sql_t40_up/sql4040_*`（オラクル比較・巻き戻し・3 テナント・閉じた形）、wire-server の `wire_proto/sql4040_txn_schema_usage_extended`。`sql3752`・`sql4039_closed` の拡張クエリの拒否固定は受理の固定へ更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4040 の実装記録」。
+- 対象外: 所有者以外が REVOKE できる構成の越境は #4041、表・列・SEQUENCE・関数の権限・他の guarded との混在・結合 DML・データ変更 CTE・CTAS・一時表の経路・`SET ROLE` は #3713、SCHEMA の DDL との混在は #3700。

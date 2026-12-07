@@ -157,14 +157,14 @@ fn followers_after_privilege_ddl_stay_fixed_for_simple_query_and_copy() {
     }
 }
 
-/// 拡張クエリの Execute も固定文言の `0A000`（SCHEMA の USAGE の DDL の後は受け皿が #4040）。
-// tracked: #3713, #4040
+/// 拡張クエリの Execute も固定文言の `0A000`（SCHEMA の USAGE の DDL の後は受理する。`sql4040_oracle`）。
+// tracked: #3713
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3752 の実装記録」
 #[test]
 fn extended_execute_after_privilege_ddl_stays_fixed() {
     let (core, _g) = fixture("sql3752_extended", false);
-    for ddl in DDLS {
+    for ddl in DDLS.iter().filter(|d| !d.contains("ON SCHEMA")) {
         for sql in [
             "SELECT a FROM docs",
             "INSERT INTO docs (a) VALUES ('x')",

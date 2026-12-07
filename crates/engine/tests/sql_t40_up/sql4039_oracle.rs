@@ -3,7 +3,7 @@
 
 use crate::sql4039_common::{run_world, World};
 
-const SCENARIOS: &[&[&str]] = &[
+pub(crate) const SCENARIOS: &[&[&str]] = &[
     &["SELECT a FROM s.t ORDER BY a"],
     &[
         "INSERT INTO s.t (a) VALUES ('n')",
@@ -30,13 +30,13 @@ const SCENARIOS: &[&[&str]] = &[
     &["SELECT a FROM public.t ORDER BY a"],
 ];
 
-struct Case {
-    name: &'static str,
-    pre: &'static [&'static str],
-    ddls: &'static [&'static str],
+pub(crate) struct Case {
+    pub(crate) name: &'static str,
+    pub(crate) pre: &'static [&'static str],
+    pub(crate) ddls: &'static [&'static str],
 }
 
-const CASES: &[Case] = &[
+pub(crate) const CASES: &[Case] = &[
     Case {
         name: "grant",
         pre: &[],
