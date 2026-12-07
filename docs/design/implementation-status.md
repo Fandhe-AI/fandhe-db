@@ -3298,3 +3298,9 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql4040_*`（オラクル比較・巻き戻し・3 テナント・閉じた形）、wire-server の `wire_proto/sql4040_txn_schema_usage_extended`。`sql3752`・`sql4039_closed` の拡張クエリの拒否固定は受理の固定へ更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4040 の実装記録」。
 - 対象外: 所有者以外が REVOKE できる構成の越境は #4041、表・列・SEQUENCE・関数の権限・他の guarded との混在・結合 DML・データ変更 CTE・CTAS・一時表の経路・`SET ROLE` は #3713、SCHEMA の DDL との混在は #3700。
+
+## Issue #4041: 所有者以外が SCHEMA の USAGE を REVOKE する構成で同じ Tx の剥奪後の拒否と越境を固定する（SQL-80・SQL-40 のポインタ。親 #3700）
+
+- テスト: `sql_t40_up/sql4041_*`（オラクル比較・剥奪前後の絶対値・巻き戻し・3 テナントと存在情報）。非所有者 `rc` が積む REVOKE の 8 経路（直接・グループ経由・所有者のメンバー・PUBLIC・複数付与者・no-op など）を固定した。
+- 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4041 の実装記録」。
+- 対象外: 表・列の権限の REVOKE の後の後続文は #3713、DDL の後の `SET ROLE` は #3533。
