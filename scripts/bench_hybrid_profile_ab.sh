@@ -119,7 +119,7 @@ validate_positive_int "$AB_ROUNDS" "AB_ROUNDS"
 [ "$AB_PAIRS" -ge 5 ] || fail "AB_PAIRS must be >= 5 per docs/design/benchmark-judgement-policy.md §3 (got $AB_PAIRS)"
 # hybrid_profile_bench 自身（harness::scan_stage_profile::parse_rounds）が
 # BENCH_HYBRID_PROFILE_ROUNDS を 5..=50 でしか受理しないため、範囲外の値を
-# ここで早期に拒否する（Bugbot 指摘。従来は正整数チェックのみで 1〜4 でも
+# ここで早期に拒否する（レビュー指摘。従来は正整数チェックのみで 1〜4 でも
 # スクリプトは起動してしまい、実行時に各 run が個別に fail-closed していた）。
 if [ "$AB_ROUNDS" -lt 5 ] || [ "$AB_ROUNDS" -gt 50 ]; then
     fail "AB_ROUNDS must be in 5..=50 (hybrid_profile_bench's own BENCH_HYBRID_PROFILE_ROUNDS bound; got $AB_ROUNDS)"

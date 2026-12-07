@@ -85,7 +85,7 @@ extract_item_block() {
   # し、ファイル全体の走査を継続する。これにより、同一パターン（例:
   # `impl PolicyContext`）が複数ブロックに分割されて出現する場合も、最初の
   # 1 ブロックで打ち切らず全ブロックを抽出対象に含める（PR #139 レビュー対応:
-  # Cursor Bugbot 指摘）。
+  # レビュー指摘）。
   local block
   block="$(awk -v item="${item_pattern}" '
     function bracket_delta(s,    n, i, c, d) {
@@ -182,7 +182,7 @@ extract_reachability() {
 }
 
 # extract_item_block・extract_reachability の回帰テスト（PR #139 レビュー対応:
-# codex-review P1「複数行の外側属性が欠落する」・Cursor Bugbot「同一パターンの複数
+# codex-review P1「複数行の外側属性が欠落する」・レビュー指摘「同一パターンの複数
 # impl ブロックのうち最初の 1 件で走査を打ち切る」・codex-review P1「lib.rs の
 # module/re-export 到達性変更を検知できない」の 3 点を fixture で固定する）。
 # `crates/engine/src` の実ソースは現時点で複数行属性・複数 inherent impl ブロックを
@@ -194,7 +194,7 @@ extract_reachability() {
 # `rm -rf` で行う。bash の `RETURN` トラップはトラップコマンド自体の終了ステータスで
 # 関数の戻り値を上書きしうるため（bash のバージョン・実装依存の曖昧さがある）、
 # self-test の FAIL が trap 経由で exit 0 に握り潰される懸念を排除する（PR #139
-# レビュー対応: Cursor Bugbot 指摘）。判定結果は `failed` 変数へ確定させた上で、
+# レビュー対応: レビュー指摘）。判定結果は `failed` 変数へ確定させた上で、
 # cleanup を実行してから `return "${failed}"` する。
 self_test() {
   local tmp

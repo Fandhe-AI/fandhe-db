@@ -222,7 +222,7 @@ def main() -> int:
         docs_dim_full, docs_dim_err = _scan_docs_dim_streaming(dim_source_docs) if os.path.exists(
             dim_source_docs
         ) else (None, None)
-        # docs_dim_err を docs_dim_full is None より先に判定する（Cursor Bugbot 指摘・
+        # docs_dim_err を docs_dim_full is None より先に判定する（レビュー指摘・
         # PR #557 スレッド PRRT_kwDOUAKASM6fqypA）。先頭レコードの embedding が
         # 欠落している場合、`_scan_docs_dim_streaming` は dim を 1 件も確定できない
         # まま行番号付きの理由を docs_dim_err で返す（dim=None・err=行番号付き理由）。
@@ -250,7 +250,7 @@ def main() -> int:
         # 埋め込み長を fail-closed に検証する」契約に合わせ、queries 側の次元が
         # 取得できない場合も adapter 呼び出し前に非 0 終了で拒否する。
         query_dim_full, query_dim_err = _scan_queries_dim(queries)
-        # docs 側と同型の理由で query_dim_err を先に判定する（Cursor Bugbot 指摘・
+        # docs 側と同型の理由で query_dim_err を先に判定する（レビュー指摘・
         # PR #557 スレッド PRRT_kwDOUAKASM6fqypA）。
         if query_dim_err is not None:
             print(f"error: --expect-dim {args.expect_dim} rejected ({query_dim_err})", file=sys.stderr)

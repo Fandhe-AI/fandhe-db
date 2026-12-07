@@ -167,8 +167,8 @@ foreign key constraint` 相当）でテナント・値・行・表名を含ま�
 required_names)` を新設した。`table` の登録簿にある索引のうち
 `required_names` に含まれないものを、fwd／rev の実テーブルごと・全テナント分
 削除する。「本当に必要な索引名」は `catalog::required_key_index_names_in_txn`
-が、`table` の登録簿が持ちうる 2 種類の索引を合わせて求める（Cursor Bugbot
-Medium・codex P2 指摘・PR #1156 スレッド `PRRT_kwDOUAKASM6muWhg`・
+が、`table` の登録簿が持ちうる 2 種類の索引を合わせて求める（レビューの
+Medium 指摘・codex P2 指摘・PR #1156 スレッド `PRRT_kwDOUAKASM6muWhg`・
 `PRRT_kwDOUAKASM6mu1xV`・`PRRT_kwDOUAKASM6mu2fh`）:
 
 - **親側索引**（`id` 参照は除外）: `referencing_foreign_keys_in_txn(write_txn,

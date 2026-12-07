@@ -879,7 +879,7 @@ fn describe_prepared_enum_where_equality_with_dollar_param_succeeds_before_bind(
         .describe_prepared_in_session(&session, &prepared)
         .expect(
             "describe_prepared_in_session must not reject a dummy-substituted ENUM \
-             equality value before Bind (PR #1012 Cursor Bugbot regression)",
+             equality value before Bind (PR #1012 review regression)",
         );
 
     // 通常の Describe（実リテラル。語彙に含まれる値）と同一の結果列になることを

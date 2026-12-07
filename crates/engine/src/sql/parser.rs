@@ -16168,7 +16168,7 @@ mod tests {
         assert_eq!(err.wire_code(), "22000");
     }
 
-    // 対象指摘: Cursor Bugbot Medium（PR #1011）。`bind_upsert_form` の NULL 判定が
+    // 対象指摘: レビューの Medium 指摘（PR #1011）。`bind_upsert_form` の NULL 判定が
     // `Value::Vector`／`Value::Text` 以外をすべて NULL 扱いしていたため、
     // `Value::Array`（Issue #888）を持つ NOT NULL 配列列に対する
     // `ON CONFLICT (id) DO UPDATE SET tags = EXCLUDED.tags` が、実際には

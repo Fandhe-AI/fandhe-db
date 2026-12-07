@@ -266,7 +266,7 @@ def gpu_log_signal(container_name: str) -> dict[str, Any]:
     lines = [ln.lower() for ln in logs.splitlines()]
     found_gpu = any("found gpu device" in ln for ln in lines)
     # 'Failed to create GPU device' も同じ語を含むため、行単位で失敗行を除外して
-    # 初期化成功行だけを証拠にする（Bugbot 指摘）。
+    # 初期化成功行だけを証拠にする（レビュー指摘）。
     create_failed = any("failed" in ln and "create gpu device" in ln for ln in lines)
     create_gpu = any("create gpu device" in ln and "failed" not in ln for ln in lines)
     # 'Found GPU device' はフィルタ適用前の列挙ログで CPU エミュレータも含む。

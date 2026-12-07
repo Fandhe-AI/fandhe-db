@@ -1300,7 +1300,7 @@ fn bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn() {
     );
 }
 
-/// Issue #3547（Bugbot・codex P2）: `CREATE TABLE AS` の Bind は共有 write txn を名前解決に使わず、確定済み
+/// Issue #3547（codex P2）: `CREATE TABLE AS` の Bind は共有 write txn を名前解決に使わず、確定済み
 /// カタログで解決する。確定済みの `s.src` と `search_path = s` があり、Tx 内で `s` を改名した後でも、
 /// Parse・Bind ともに成功し、実行は SCHEMA DDL 後の実行ゲート（`0A000`）に到達する（共有 write txn で
 /// 解決すると path 上の `s` が見つからず `42P01` になる）。

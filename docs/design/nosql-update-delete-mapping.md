@@ -111,7 +111,7 @@ PR #1038〔Issue #896 レビュー指摘〕以降の実装に合わせた記述�
   3. `bind(&schema)` で `BoundUpdate` を得る（`read_txn` が開いている間に
      呼ぶ）。戻り値の `table`／`operation_id` が引数と一致することを検証
      （不一致は `22000`。早期ガードと実書き込みが異なる `operation_id` を
-     使う経路を閉じる。PR #823 Bugbot 指摘と同種の多層防御）
+     使う経路を閉じる。PR #823 のレビュー指摘と同種の多層防御）
   4. `read_txn` を drop してから `sql::exec::execute_update_with_schema`
      （束縛時点のスキーマ `Some(&schema)` を渡す）を呼ぶ
 - `execute_bound_delete_in_session(ctx, bound: &BoundDelete)`:
