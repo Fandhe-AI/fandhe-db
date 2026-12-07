@@ -39,6 +39,7 @@ mod sql4020_txn_schema_view;
 mod sql4021_txn_schema_sequence;
 mod sql4022_txn_schema_alter_sequence;
 mod sql4023_txn_schema_drop_type;
+mod sql4025_txn_schema_rename_drop_constraint;
 mod sql4029_txn_schema_ddl_entries;
 mod sql4032_txn_schema_populated;
 mod sql4035_txn_schema_added_joined;

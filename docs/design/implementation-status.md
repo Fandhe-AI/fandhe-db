@@ -3250,3 +3250,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql3783_matrix.rs`・`sql3783_acl.rs`。既存の拒否固定は `RENAME TO` の往復（`tracked: #3784`）へ付け替え、`sql3552` は受理へ更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#3783 の実装記録」。
 - 対象外: SCHEMA 配下は #3699、ビュー経由は #3769、CTAS は #3693、本体の ACL の完全な結線は #3713。依存オブジェクト・3 テナント・中断・世代キャッシュ・wire の固定は未実施。
+
+## Issue #4117（Tx 内の SCHEMA 配下の表の `RENAME TO`・`DROP CONSTRAINT` の wire 結合テスト。SQL-80・TABLE-27 のポインタ）
+
+- 追加: `crates/wire-server/tests/wire_proto/sql4025_txn_schema_rename_drop_constraint.rs`。簡易クエリ・複数文メッセージ・拡張クエリでタグ・`ReadyForQuery` の状態・COMMIT と ROLLBACK の後の参照を固定し、`DROP CONSTRAINT` の `IF EXISTS`・`CASCADE`・`RESTRICT` の拒否が engine（autocommit）と SQLSTATE・文言で一致することを固定した。
+- 注記: 改名後の拒否に `tracked: #3699, #3693`、構文の段の拒否に `intentional:` を付けた。
+- 依存・CI・production コードの変更なし。記録: `docs/design/explicit-transaction.md`「#4025 の実装記録」。
+- 対象外: 許可リスト真偽表の単体テスト、3 テナント・COPY の wire 固定は未実施。
