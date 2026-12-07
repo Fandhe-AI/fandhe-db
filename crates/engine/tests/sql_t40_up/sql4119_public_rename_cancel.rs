@@ -108,19 +108,29 @@ fn probes_in_tx<'a>(
         .collect()
 }
 
-/// 確定後の観測（別セッション）。3 テナントの表の中身と、alice の観測 SQL の結果。
+/// 確定後の観測（別セッション）。各テナントの表の中身と、alice の観測 SQL の結果。
+/// - 各行の先頭は主体（テナント名）。alice の行だけを他テナント有無の比較に使う。
+/// - 他テナントの表は `world` が作る `o_{tenant}`。
 fn probes_auto(core: &EngineCore, case: &Case) -> Vec<String> {
     let mut v = Vec::new();
     for tenant in TENANTS {
-        for table in ["t", "u", "o", "p"] {
+        let tables: Vec<String> = if tenant == "alice" {
+            ["t", "u", "p"].map(String::from).to_vec()
+        } else {
+            vec![format!("o_{tenant}")]
+        };
+        for table in tables {
             v.push(format!(
                 "{tenant} {table}: {:?}",
-                ids_of(core, tenant, table)
+                ids_of(core, tenant, &table)
             ));
         }
     }
     for sql in case.probes {
-        v.push(tag(&auto_as(core, "alice", sql)));
+        v.push(format!(
+            "alice probe: {}",
+            tag(&auto_as(core, "alice", sql))
+        ));
     }
     v
 }
