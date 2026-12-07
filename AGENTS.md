@@ -81,6 +81,14 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   （Fandhe-AI/actions の `docs/crates-release.md` §7.2。crates.io の Trusted Publishing は呼ばれる側の
   ワークフローを区別しないため、可変参照だと呼ばれる側の変更が本リポジトリの公開権限のまま動く）。
   SHA の更新は `release.yml` の PR で行う（`@latest` への統一を求めない）。
+  **`release.yml` の `crates-release.yml` を呼ぶジョブ（`release`）への `id-token: write` も例外**とする
+  （Fandhe-AI/actions#421。crates.io の Trusted Publishing〔OIDC〕で公開するため。共通ワークフローの publish
+  ジョブは権限を宣言せず、このジョブの権限をそのまま使う。Fandhe-AI/actions の `docs/crates-release.md` §7.5 と
+  `crates-release/README.md`「publish ジョブの権限の受容済み残留リスク」〔2026-12-06 オーナー判断〕）。
+  条件は、workflow 全体を `permissions: {}` にすること・このジョブの権限を `contents: read` と
+  `id-token: write` の 2 つだけにすること・`with` の `auth` を `oidc`、`environment` を `crates-io-release` にすること・
+  `secrets:`（`inherit` を含む）を渡さないこと。`auth: token` で呼ぶ間は `contents: read` だけにする。この条件を外れる権限（`contents: write` 等）、
+  このジョブ以外のジョブ・workflow への `id-token: write` の付与は従来どおり指摘する。
   public リポジトリのため runner は GitHub ホステッドを既定とし、self-hosted の使用は
   ai-review の reusable workflow の review ジョブ（provider: codex・antigravity と、gate の外の local LLM。
   組織承認済み例外。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）に限る。
