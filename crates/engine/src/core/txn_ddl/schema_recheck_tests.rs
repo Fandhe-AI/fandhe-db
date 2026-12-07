@@ -455,3 +455,185 @@ fn alter_table_wrapper_honors_revoke_of_usage_for_plain_forms() {
     );
     assert_eq!(run(&txn), Err("42501"));
 }
+fn parse_alter(sql: &str) -> crate::sql::allowlist::ValidatedAlterTable {
+    let tokens = crate::sql::lexer::tokenize(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    crate::sql::allowlist::validate_alter_table_tokens(&tokens)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+}
+
+/// `ValidatedAlterTable` の variant 名。ワイルドカードを置かず、variant の増減でコンパイルを止める。
+fn variant_label(a: &crate::sql::allowlist::ValidatedAlterTable) -> &'static str {
+    use crate::sql::allowlist::ValidatedAlterTable as A;
+    match a {
+        A::Multiple(_) => "Multiple",
+        A::AddColumn(_) => "AddColumn",
+        A::AddUnique(_) => "AddUnique",
+        A::AddCheck(_) => "AddCheck",
+        A::DropConstraint(_) => "DropConstraint",
+        A::AddForeignKey(_) => "AddForeignKey",
+        A::DropColumn(_) => "DropColumn",
+        A::AlterColumnType(_) => "AlterColumnType",
+        A::AddPrimaryKey(_) => "AddPrimaryKey",
+        A::AlterColumnSetNotNull(_) => "AlterColumnSetNotNull",
+        A::AlterColumnSetDefault(_) => "AlterColumnSetDefault",
+        A::AlterColumnDropDefault(_) => "AlterColumnDropDefault",
+        A::AlterColumnDropNotNull(_) => "AlterColumnDropNotNull",
+        A::AlterColumnDropExpression(_) => "AlterColumnDropExpression",
+        A::RenameColumn(_) => "RenameColumn",
+        A::RenameTable(_) => "RenameTable",
+        A::SetSchema(_) => "SetSchema",
+        A::RowSecurity(_) => "RowSecurity",
+    }
+}
+
+/// `schema_alter_shape_allowed` の真偽表（SQL-80・TABLE-27 のポインタ）。全 variant と、列型の種類ごとの値を固定する。
+/// `SetSchema`（真）・`RowSecurity`（偽）は呼び出し元で先に分岐し到達しないが、現状の値を固定する。
+// tracked: #3714, #3715, #3533
+#[test]
+fn schema_alter_shape_allowed_truth_table() {
+    use std::collections::BTreeSet;
+    let rows: &[(&str, bool)] = &[
+        ("ALTER TABLE t ADD COLUMN c TEXT", true),
+        ("ALTER TABLE t ADD COLUMN c INT4", true),
+        ("ALTER TABLE t ADD COLUMN c INTEGER[]", true),
+        ("ALTER TABLE t ADD COLUMN n SERIAL", true),
+        ("ALTER TABLE t ADD COLUMN n BIGSERIAL", true),
+        (
+            "ALTER TABLE t ADD COLUMN n INTEGER GENERATED ALWAYS AS IDENTITY",
+            true,
+        ),
+        ("ALTER TABLE t DROP COLUMN c", true),
+        ("ALTER TABLE t ALTER COLUMN c SET NOT NULL", true),
+        ("ALTER TABLE t ALTER COLUMN c DROP NOT NULL", true),
+        ("ALTER TABLE t ALTER COLUMN c SET DEFAULT 'z'", true),
+        ("ALTER TABLE t ALTER COLUMN c DROP DEFAULT", true),
+        ("ALTER TABLE t ADD CONSTRAINT u UNIQUE (c)", true),
+        ("ALTER TABLE t ADD PRIMARY KEY (c)", true),
+        ("ALTER TABLE t ADD CONSTRAINT k CHECK (id < 10)", true),
+        (
+            "ALTER TABLE t ADD FOREIGN KEY (p) REFERENCES par (id)",
+            true,
+        ),
+        ("ALTER TABLE t RENAME COLUMN c TO d", true),
+        ("ALTER TABLE t RENAME TO t2", true),
+        ("ALTER TABLE t DROP CONSTRAINT u", true),
+        ("ALTER TABLE t SET SCHEMA s2", true),
+        ("ALTER TABLE t ALTER COLUMN c TYPE VARCHAR(10)", true),
+        ("ALTER TABLE t ALTER COLUMN c TYPE TEXT", true),
+        ("ALTER TABLE t ADD COLUMN a INTEGER, DROP COLUMN b", true),
+        (
+            "ALTER TABLE t ADD COLUMN a INTEGER, ADD COLUMN n SERIAL",
+            true,
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN a SET NOT NULL, ALTER COLUMN b DROP DEFAULT",
+            true,
+        ),
+        ("ALTER TABLE t ADD COLUMN m mood", false),
+        ("ALTER TABLE t ADD COLUMN m mood[]", false),
+        ("ALTER TABLE t ALTER COLUMN c TYPE mood", false),
+        ("ALTER TABLE t ALTER COLUMN c TYPE mood[]", false),
+        ("ALTER TABLE t ALTER COLUMN c DROP EXPRESSION", false),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", false),
+        (
+            "ALTER TABLE t ADD COLUMN a INTEGER, ADD COLUMN m mood",
+            false,
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN a INTEGER, ALTER COLUMN b DROP EXPRESSION",
+            false,
+        ),
+    ];
+    let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+    for (sql, expected) in rows {
+        let stmt = parse_alter(sql);
+        seen.insert(variant_label(&stmt));
+        assert_eq!(super::schema_alter_shape_allowed(&stmt), *expected, "{sql}");
+    }
+    // 構文段では作れない `Multiple`（列単位でないアクションを含む形）は手で組み、すべて偽であることを固定する。
+    for non_column in [
+        "ALTER TABLE t ADD CONSTRAINT u UNIQUE (c)",
+        "ALTER TABLE t RENAME TO t2",
+        "ALTER TABLE t ALTER COLUMN c TYPE TEXT",
+        "ALTER TABLE t DROP CONSTRAINT u",
+        "ALTER TABLE t RENAME COLUMN c TO d",
+    ] {
+        let stmt = crate::sql::allowlist::ValidatedAlterTable::Multiple(
+            crate::sql::allowlist::ValidatedAlterTableMultiple {
+                table_name: "t".to_string(),
+                actions: vec![
+                    parse_alter("ALTER TABLE t DROP COLUMN c"),
+                    parse_alter(non_column),
+                ],
+            },
+        );
+        seen.insert(variant_label(&stmt));
+        assert!(!super::schema_alter_shape_allowed(&stmt), "{non_column}");
+    }
+    let all: BTreeSet<&'static str> = [
+        "Multiple",
+        "AddColumn",
+        "AddUnique",
+        "AddCheck",
+        "DropConstraint",
+        "AddForeignKey",
+        "DropColumn",
+        "AlterColumnType",
+        "AddPrimaryKey",
+        "AlterColumnSetNotNull",
+        "AlterColumnSetDefault",
+        "AlterColumnDropDefault",
+        "AlterColumnDropNotNull",
+        "AlterColumnDropExpression",
+        "RenameColumn",
+        "RenameTable",
+        "SetSchema",
+        "RowSecurity",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(seen, all);
+}
+
+/// `RENAME TO`・`DROP CONSTRAINT` を含む許可された形は、同じ Tx の REVOKE USAGE の後に `42501` で閉じる（Issue #4118）。
+/// CREATE は USAGE の代わりにならず、再度 GRANT USAGE すれば通る。
+#[test]
+fn alter_table_recheck_honors_revoke_usage_in_the_same_transaction() {
+    let (core, _g, mut o, a, id) = fixture("recheck-alter-revoke");
+    let key = format!("#{id}.t");
+    let forms = [
+        "ALTER TABLE t RENAME TO t2",
+        "ALTER TABLE t DROP CONSTRAINT u",
+        "ALTER TABLE t ADD COLUMN c TEXT",
+        "ALTER TABLE t RENAME COLUMN c TO d",
+        "ALTER TABLE t ALTER COLUMN c TYPE TEXT",
+    ];
+    let run = |txn: &crate::sql::transaction::SessionTransaction<'_>, sql: &str| {
+        let w = txn.write_txn().expect("writer");
+        core.recheck_alter_table_schemas_in_write_txn(&ctx(), &a, w, &key, &parse_alter(sql))
+            .map_err(|e| e.wire_code())
+    };
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    for sql in forms {
+        assert_eq!(run(&txn, sql), Ok(()), "{sql}");
+    }
+    exec(
+        &core,
+        &mut o,
+        &mut txn,
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+    );
+    for sql in forms {
+        assert_eq!(run(&txn, sql), Err("42501"), "{sql}");
+    }
+    exec(&core, &mut o, &mut txn, "GRANT CREATE ON SCHEMA s TO alice");
+    for sql in forms {
+        assert_eq!(run(&txn, sql), Err("42501"), "{sql}");
+    }
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    for sql in forms {
+        assert_eq!(run(&txn, sql), Ok(()), "{sql}");
+    }
+}
