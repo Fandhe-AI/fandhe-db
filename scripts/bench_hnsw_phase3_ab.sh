@@ -62,7 +62,7 @@ die() {
 # 解決してしまい、実際の成果物出力先（`<dir>/<dir>/target-phase3-ab`）と
 # 本スクリプトが後段で探索する `${dir}/target-phase3-ab` が一致せず、
 # 全 MODE でバイナリ発見に失敗する。ここで絶対パス化しておけば `cd` の
-# 影響を受けない（Cursor Bugbot Low 指摘）。
+# 影響を受けない（レビューの Low 指摘）。
 BEFORE_DIR="$(cd "${BEFORE_DIR}" && pwd)"
 AFTER_DIR="$(cd "${AFTER_DIR}" && pwd)"
 
@@ -147,7 +147,7 @@ case "${MODE}" in
     ENGINES="${PHASE3_KNN_PROFILE_ENGINES:-hnsw brute_force}"
     # side を engine の内側にネストすると before-hnsw → before-brute_force →
     # after-hnsw の順になり、各エンジンの before/after が隣接しない
-    # （Cursor Bugbot Medium 指摘。§9 が主張する before→after の対比・
+    # （レビューの Medium 指摘。§9 が主張する before→after の対比・
     # コミット済みセッション順と不一致）。engine を外側にして
     # 「エンジンごとに before→after を隣接させる」順へ変更する。
     for pair in $(seq 1 "${PAIRS}"); do
@@ -168,7 +168,7 @@ case "${MODE}" in
     [[ -x "${BEFORE_BIN}" ]] || die "could not locate before feature_bench binary under ${BEFORE_TARGET}"
     [[ -x "${AFTER_BIN}" ]] || die "could not locate after feature_bench binary under ${AFTER_TARGET}"
     ENGINES="${PHASE3_FEATURE_BENCH_ENGINES:-hnsw}"
-    # knn-profile と同じ理由（Cursor Bugbot Medium 指摘）で engine を外側にする。
+    # knn-profile と同じ理由（レビューの Medium 指摘）で engine を外側にする。
     for pair in $(seq 1 "${PAIRS}"); do
       for engine in ${ENGINES}; do
         for side in before after; do

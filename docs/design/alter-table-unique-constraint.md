@@ -58,7 +58,7 @@ write トランザクション内で、`encode_schema` の内部（＝ `validate
 
 ### D3. カタログ v10／v11（名前付き UNIQUE の永続化）
 
-**互換性契約（Issue #1147・codex-review／Cursor Bugbot 指摘で判明）**: `v9` は
+**互換性契約（Issue #1147・codex-review 指摘で判明）**: `v9` は
 既に Issue #1077（`FOREIGN KEY` の `MATCH`／遅延属性オプション）でリリース済み
 のフォーマットであり、main 上に既に `v9` バイト列を持つカタログが存在しうる。
 UNIQUE 制約名の永続化は `v9` の意味を再定義せず、未使用の `v10`／`v11` を新設

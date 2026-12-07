@@ -112,7 +112,7 @@
   fail-closed に拒否する。除去も保持もしない——「LF の無い CR は行終端の
   一部と確定できない」ため、無条件の除去は入力の無言改変になる
   （codex-review 指摘 PRRT_kwDOUAKASM6l0EjU。除去する旧実装は
-  Cursor Bugbot PRRT_kwDOUAKASM6lzwN7 が指摘した `value\r\n` と `value\r`
+  レビュー指摘 PRRT_kwDOUAKASM6lzwN7 が示した `value\r\n` と `value\r`
   の格納値不一致の原因でもあった）。引用符外の生 `\r\n`／`\n` は通常の
   行終端としてそのまま受理する。引用符付きフィールド内の生改行は区切り
   ではなくデータとして 1 レコードへ含める（この経路は変更していない）。

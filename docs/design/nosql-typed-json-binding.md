@@ -116,7 +116,7 @@ Issue #896 導入前は `update` op の JSON/UUID 列 `null` 分岐を wire 層�
 `engine::sql::parser::parse_vector_literal`）が SQL 表層のテキストリテラル長上限
 （64 KiB。`MAX_VECTOR_LITERAL_BYTES`）を経由してしまい、宣言次元が大きく JSON 配列
 としては妥当でもテキスト表現が 64 KiB を超えるベクトルを `54000` で誤って拒否する
-退行があった（cursor Bugbot 指摘）。`typed_json::vector_literal_values` が JSON 配列
+退行があった（レビュー指摘）。`typed_json::vector_literal_values` が JSON 配列
 から `f32` 列を直接構築し、新設した `engine::sql::allowlist::InsertLiteral::Vector`
 （NoSQL 表層専用 variant。SQL テキスト・COPY・ファイル形 `INSERT` からは構築されない）
 としてテキストリテラルを経由せず束縛するよう変更した。次元一致・各要素の有限性は

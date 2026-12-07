@@ -203,7 +203,7 @@ scan_stage_profile.rs`）は +169 行増量しており、`W1`／`W2` は A 系�
 
 計測環境: 共有 QEMU 環境（`docs/design/benchmark-judgement-policy.md` §5 の区分に従い**参考値**。専有環境での再実測は運用者作業）。`lscpu` Model name: `QEMU Virtual CPU version 2.5+`・`nproc`=12・`isa=Avx2Fma`・計測時 `loadavg` ≈ 2.0〜4.1（scale=1・scale=4 とも 1 プロセス = 1 規模点で逐次実行）・`BENCH_DEDICATED_ENV` 未設定。ラウンド数: 既定 5。実測日: 2026-09-08（Issue #635 基線）・2026-09-09（W 系列を Issue #682 の抽出後バイナリで再取得）。
 
-**再測定の経緯**: 本節の実測値は 3 段階の再測定を経ている。(1) 初回実測は codex-review／Cursor Bugbot 指摘（PR #555・P1）により、`A4`／`A5` が `A3` と同じキー/ヘッダ tenant 整合検査（`verify_row_key_tenant_reimpl`）を省いており累積段契約（A3 ⊆ A4 ⊆ A5）が成立していなかったことが判明したため、`A4`／`A5` へ同検査を追加したうえで再測定した。(2) その後 PR #586 適用後は A1 が上記「#586 後の A 系列バイナリ配置アーティファクト」節のとおりバイナリ配置アーティファクトの影響を受けていたため、`#[inline(never)]` 分離（Issue #635）を適用したうえで再測定した。(3) Issue #682 で `W1`／`W2` を同じく `#[inline(never)]` 抽出したため、W 系列列（および同一ラウンドで輪番実行される A 系列列）を再取得した（A 系列の計測対象コード自体は Issue #682 で無変更・値の変化は run-to-run 差の範囲内）。下記は Issue #682 適用後の実測値（A0a／A0b の e2e 値は #478 `VisibleBitmapCache` 実装後の高速経路値へも同時に置き換わっている）。
+**再測定の経緯**: 本節の実測値は 3 段階の再測定を経ている。(1) 初回実測は codex-review 指摘（PR #555・P1）により、`A4`／`A5` が `A3` と同じキー/ヘッダ tenant 整合検査（`verify_row_key_tenant_reimpl`）を省いており累積段契約（A3 ⊆ A4 ⊆ A5）が成立していなかったことが判明したため、`A4`／`A5` へ同検査を追加したうえで再測定した。(2) その後 PR #586 適用後は A1 が上記「#586 後の A 系列バイナリ配置アーティファクト」節のとおりバイナリ配置アーティファクトの影響を受けていたため、`#[inline(never)]` 分離（Issue #635）を適用したうえで再測定した。(3) Issue #682 で `W1`／`W2` を同じく `#[inline(never)]` 抽出したため、W 系列列（および同一ラウンドで輪番実行される A 系列列）を再取得した（A 系列の計測対象コード自体は Issue #682 で無変更・値の変化は run-to-run 差の範囲内）。下記は Issue #682 適用後の実測値（A0a／A0b の e2e 値は #478 `VisibleBitmapCache` 実装後の高速経路値へも同時に置き換わっている）。
 
 ### 25,000 行（`BENCH_SCAN_PROFILE_SCALE=1`。tenant-a 23,000・tenant-b 2,000）
 

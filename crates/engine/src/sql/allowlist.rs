@@ -34394,7 +34394,7 @@ mod tests {
             ("CREATE INDEX i ON t ((now()))", "42P17"),
             ("CREATE INDEX i ON t ((CURRENT_TIMESTAMP))", "42P17"),
             ("CREATE INDEX i ON t (clock_timestamp())", "42P17"),
-            // 括弧なし／空括弧の SQL 値関数はカタログ非依存で 42P17（Bugbot 指摘の回帰）。
+            // 括弧なし／空括弧の SQL 値関数はカタログ非依存で 42P17（レビュー指摘の回帰）。
             ("CREATE INDEX i ON t (CURRENT_TIMESTAMP)", "42P17"),
             ("CREATE INDEX i ON t (current_date)", "42P17"),
             ("CREATE INDEX i ON t (LOCALTIME, b)", "42P17"),
@@ -44844,7 +44844,7 @@ mod tests {
         }
     }
 
-    /// 回帰（PR #1055 Bugbot 指摘）: 表制約だけで列定義を持たない列リストは
+    /// 回帰（PR #1055 のレビュー指摘）: 表制約だけで列定義を持たない列リストは
     /// 構文段で `42601` として拒否する。
     #[test]
     fn create_table_rejects_column_less_list_with_only_table_constraints() {

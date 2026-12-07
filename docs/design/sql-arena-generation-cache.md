@@ -1,6 +1,6 @@
 # SQL 表層 VectorArena のテーブル世代整合キャッシュ化
 
-- ステータス: Accepted（PR #379 の初期実装後、codex-review P1・Cursor Bugbot
+- ステータス: Accepted（PR #379 の初期実装後、codex-review P1
   指摘対応を経て確定）
 - 対応: Issue #363（`perf(engine): VectorArena のテーブル世代整合キャッシュ化（SQL 表層への拡張）`）
 - 前提: TASK-169（`crates/engine/src/core.rs::PrefilterCache`。Rust API 直呼び経路
@@ -12,7 +12,7 @@
   同じ「テーブル世代整合・fail-closed」契約を先行して確立したキャッシュで、
   レビュー指摘対応後の設計を本キャッシュがそのまま踏襲する）
 
-## レビュー指摘対応（codex-review P1・Cursor Bugbot）
+## レビュー指摘対応（codex-review P1）
 
 初期実装（`core.rs` に直置き）に対し、PR #379 で 2 件の指摘を受けた。いずれも
 `sql/sparse_cache.rs::SparseIndexCache`（Issue #357）が同種の指摘を先に受けて
@@ -25,7 +25,7 @@
   世代カウンタが独立している以上、比較は挿入対象テーブルに限定する必要がある
   （`retain(|e| e.table != table || e.snapshot.built_table_generation() ==
   current_generation)` へ修正）。
-- **Bugbot（`lookup` の新しい有効エントリの誤破棄）**: `SqlArenaCache::lookup` は
+- **別のレビュー指摘（`lookup` の新しい有効エントリの誤破棄）**: `SqlArenaCache::lookup` は
   呼び出し元の `read_txn`（古い可能性があるスナップショット）から読んだ世代と
   一致しないだけでエントリを削除していたため、より新しいスナップショットに
   とって依然有効なエントリを、古い `read_txn` からの参照だけで消してしまい

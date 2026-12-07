@@ -1172,7 +1172,7 @@ fn inner_subquery_without_limit_is_accepted() {
     assert_eq!(ids, vec![1, 3]);
 }
 
-// Cursor Bugbot 指摘の回帰テスト: ウィンドウ関数（SQL-30・TASK-214、
+// レビュー指摘の回帰テスト: ウィンドウ関数（SQL-30・TASK-214、
 // Issue #930）を含む内側は `IN`／`EXISTS` いずれも一律拒否する。
 // `EXISTS` の `InnerScanIntent::ExistenceOnly` は投影・`LIMIT` だけを
 // 差し替える設計であり、ウィンドウ項目を差し替えずに残すと

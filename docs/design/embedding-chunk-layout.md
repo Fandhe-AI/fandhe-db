@@ -162,7 +162,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
       Issue #137 と同種のエラーオラクルを避ける設計であり、row-store
       （`arena.rs::build_filtered_with_rows_and_limits_in_txn`）が header
       デコード成功後に不可視行を検証なしでスキップする挙動と同一の契約。
-      Bugbot High 指摘への対応）。RLS 可視と判定された候補についてのみ続けて
+      レビューの High 指摘への対応）。RLS 可視と判定された候補についてのみ続けて
       残りの複製値検査（3 点）を行い、不一致も同様に `Err` にはせず**当該
       tenant**のフォールバックを発動させる（検出手段を問わず一律に tenant
       単位で発動する契約に統一している。世界単位フィルタは、同一 world 内で
@@ -192,7 +192,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
     行復元に全件走査が必要になり、本 ADR が狙う per-entry コスト削減が
     成立しない。codex-review 指摘）。
     **権威検証を行うタイミング（確定方針。以下がこのトピックの唯一の定義であり、
-    他の節はこの記述のみを参照する。Bugbot Medium 指摘〔locator 不一致を
+    他の節はこの記述のみを参照する。レビューの Medium 指摘〔locator 不一致を
     `is_visible` より前に検査しないとドリフト時に可視行が黙って脱落する〕と
     codex-review P0 指摘〔統一順序が `is_visible` より前に全 live スロットの
     locator を検査し他テナント行起因でも `Err` にするため、呼び出し元に不可視な
@@ -224,7 +224,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
       tenant／visibility）が RLS predicate 判定そのものを構成する」**（chunked
       経路には、ポイントルックアップに先立って行える権威な RLS predicate 判定は
       存在しない）
-    - **フォールバック契約（採用する再設計。本節の中核。Bugbot Medium 指摘への
+    - **フォールバック契約（採用する再設計。本節の中核。レビューの Medium 指摘への
       対応で検出手段別の使い分けを撤回し tenant 単位へ統一）**: フォール
       バックの発動契機は複数ある（ステップ 0/1: `world_completeness` の
       3 値照合の不一致・マーカーエントリ欠落・チャンク header 自体のデコード
@@ -269,7 +269,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
         world 単位（`chunk_no` フィルタ付き）とし、1 チャンクの局所的な破損が
         無関係な他 world の chunked 高速経路まで一律に破棄しないよう影響
         範囲を最小化する狙いだった。**この使い分けは、同一 world 内で複数
-        クラスの破損が併発した場合に取りこぼしを生む（Bugbot Medium 指摘）**:
+        クラスの破損が併発した場合に取りこぼしを生む（レビューの Medium 指摘）**:
         ステップ 0/1 の world 単位フォールバックは、フォールバック先の
         `user_rows` 範囲走査を「各行が保持する `locator.chunk_no` フィールド
         が当該 world の `chunk_no` と一致するか」で絞り込む方式であり、
@@ -333,7 +333,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
       効果:
       1. **フォールバックが発動した tenant（当該 tenant の全 world）に
          ついては、結果集合が row-store 経路と同一になる**ため、可視行の
-         誤除外・短い結果集合の返却が構造的に起きない（Bugbot Medium 指摘・
+         誤除外・短い結果集合の返却が構造的に起きない（レビューの Medium 指摘・
          codex-review P1 指摘への対応。ドリフトで live スロットが無関係な
          不可視行を指す場合も、当該 tenant 全体を権威 range 走査へ切り替える
          ため、正しい占有者が検証されずスキップされる余地がない）。**この
@@ -364,7 +364,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
          の帯域外検証で扱う〔下記「コストへの帰結」節〕）
       統一順序（両経路の相対位置が完全一致することを保つ。段階〔候補時点／
       返却時点〕による例外を設けない）:
-      0. **（新設。P1-2 是正・Bugbot Medium 指摘への対応で実行順序を是正）**
+      0. **（新設。P1-2 是正・レビューの Medium 指摘への対応で実行順序を是正）**
          当該 world のチャンク走査を開始する前に、まずチャンク header
          （`version`／**`generation`**／`dim`／`slot_count`／`live_count`／
          `public_live`／`private_live`。`slot_bits`／`row_ids`／embedding 本体
@@ -499,7 +499,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
         ポイントルックアップコストを抑えられる可能性の有無にかかわらず
         **採用しない**（Rejected。codex-review P0 指摘への対応）
       - **locator 不一致・複製値検査不一致を即 `Err` にする案（旧設計。不採用）**:
-        統一順序を `is_visible` より前に置くことで Bugbot Medium 指摘
+        統一順序を `is_visible` より前に置くことで レビューの Medium 指摘
         （可視行の黙殺脱落）は解消できるが、`Err` の発生条件が「他テナント側の
         locator 状態・複製ドリフトの有無」に依存するため、呼び出し元は
         自テナントには一切不可視な他テナント行の保存状態の変化によってクエリの
@@ -508,14 +508,14 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
         依存する事実は変わらず、Issue #137 と同種のエラーオラクルになる
         （codex-review P0 指摘）。世界単位／tenant 単位フォールバック（上記
         採用案）は `Err` を発生させず結果集合を row-store 経路と同一化する
-        ことで、Bugbot Medium・codex-review P0 双方の要求を同時に満たすため、
+        ことで、レビューの Medium 指摘・codex-review P0 双方の要求を同時に満たすため、
         この案は**不採用**とする（Rejected）
-    - **不変条件（T3a・T5 の検証対象に追加。Bugbot Medium 指摘・codex-review P0
+    - **不変条件（T3a・T5 の検証対象に追加。レビューの Medium 指摘・codex-review P0
       指摘への対応）**:
       1. **短い結果集合を返さない**: 可視行が k 件以上存在するにもかかわらず、
          不可視行の混入・除外に起因して k 未満の結果が返ることはない
          （フォールバックにより結果集合が常に row-store 経路と同一になるため
-         構造的に満たす。Bugbot Medium 指摘への対応）
+         構造的に満たす。レビューの Medium 指摘への対応）
       2. **不可視行が順位・件数に影響しない（存在情報漏えいなし）**: 他テナントの
          private 行を含む不可視行の embedding・存在が、返却される可視行の順位・
          件数・有無を左右しない（上記統一順序はランキング候補に不可視行を
@@ -553,7 +553,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
       前提〔占有者の識別〕を守るための検査であり、性質が異なる）。T3b 有効化
       前後で変わるのはステップ 1 で列挙される候補の母数（＝ステップ 2 の
       ポイントルックアップ数）のみである
-    - **locator／逆参照の同一性検査（ステップ 2。フォールバック契約。Bugbot
+    - **locator／逆参照の同一性検査（ステップ 2。フォールバック契約。レビューの
       Medium 指摘・codex-review P0 指摘への対応）**: `user_rows` へのポイント
       ルックアップで取得した行の header に含まれる `locator(chunk_no, slot)`
       （行フォーマット v3）が、走査元の `(chunk_no, slot)` と一致することを
@@ -569,7 +569,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
       スロットに対して発生する（`O(候補 live スロット数)`。ステップ 2 の header
       デコードと同じ母数・同じデータから追加のポイントルックアップなしに行える）
     - **残りの複製値検査の内容（3 点。フォールバック判定。codex-review P0 指摘・
-      Bugbot Medium 指摘への対応）**: この経路（チャンク走査から `row_ids[slot]`
+      レビューの Medium 指摘への対応）**: この経路（チャンク走査から `row_ids[slot]`
       を経由した点検索）は `layout: chunked`（v3）のテーブルに限って発生する
       （`layout: row` のテーブルは `user_vecs` を持たず本節の対象外。上記
       「物理設計案」節参照）ため、次の 3 点は常にすべて揃って検証できる
@@ -602,7 +602,7 @@ SQL 表層合成コスト（≈225ns/行）より 1 桁小さい。下記「コ�
         tenant／visibility に基づく `is_visible` 判定で不可視と確定し、検証前に
         黙ってスキップされた候補）。他テナントの不可視行の複製ドリフト
         （`slot_bits`・可視性集計）をフォールバックの発動有無として観測可能に
-        しない（エラーオラクル防止・観測可能性の最小化。Bugbot High 指摘への
+        しない（エラーオラクル防止・観測可能性の最小化。レビューの High 指摘への
         対応）ための意図的な除外であり、admission に関わる安全性上の要請による
       - **候補に到達する前**の `slot_bits`／header 集計値によるスキップ段階
         （T3b。ステップ 1 で候補を減らす方向にのみ作用する）で除外された候補。
@@ -836,7 +836,7 @@ live スロット集合と乖離し、可視であるべき行が誤ってスキ
     2 は admission 判定を権威値のみで行い、不可視候補を検証せずスキップする
     row-store（`arena.rs`）と同一の契約であり、他テナントの不可視行の複製
     ドリフトをフォールバックの発動有無としても観測させない（Issue #137 と同種の
-    エラーオラクルを避ける。Bugbot High 指摘への対応）ための意図的な設計である。
+    エラーオラクルを避ける。レビューの High 指摘への対応）ための意図的な設計である。
     1 の「候補を減らす最適化」とは動機が異なる（1 はコスト最適化、2 は
     エラーオラクル防止という安全性上の要請）。デコードは正常に成功したまま
     複製値が誤っている（bit-rot 等のコミット後破損）ケースで、**可視行**が
@@ -962,7 +962,7 @@ live スロット集合と乖離し、可視であるべき行が誤ってスキ
   `Err` にすると、要求元テナントから不可視な他テナントの world の保存状態
   （マーカーが壊れているか・書き込まれているか）によってクエリの成否が
   変わるエラーオラクルになる。上記「権威検証を行うタイミング」節「フォール
-  バック契約」・Bugbot Medium 指摘・codex-review P0 指摘と同じ理由での
+  バック契約」・レビューの Medium 指摘・codex-review P0 指摘と同じ理由での
   fail-closed 判断であり、`user_rows` 側 header デコード失敗〔row-store 経路
   でも `Err` になる破損クラス〕とは異なるクラスとして扱う）。この場合の
   「照合に用いる権威値そのものが読めない」という状態は、フォールバック先の
@@ -1013,7 +1013,7 @@ live スロット集合と乖離し、可視であるべき行が誤ってスキ
 | ------ | ---- | ---------- |
 | `scripts/crash_test.sh` | `Storage::put` 経路を検証 | チャンク経路用の `crash_tool` サブコマンド追加 |
 | `scripts/crash_test_cross_table.sh` | `BatchWriteTxn::log_batch` を検証 | 3 テーブル（行・チャンク・台帳）横断整合検証への拡張 |
-| `crates/engine/tests/power_loss.rs` | `StorageBackend` 差し替え電源断モデル | 部分書き戻し像でのチャンク値と locator の不整合を検出し、フォールバックすること（`Err` にはならず、結果が row-store 経路と一致すること）の確認。`row_ids[slot]` ⇔ `user_rows` 側 `locator` の相互不整合（再パック中の電源断を含む。ステップ 2 の検出）・`slot_bits` visibility ⇔ `user_rows` 側 tenant／visibility の不整合（権威検証。上記「権威検証を行うタイミング」節参照。ステップ 4 の検出）のいずれも**検出手段を問わず tenant 単位**フォールバックが発動し結果が row-store 経路と一致することを確認する（上記「フォールバック契約」節参照）。加えて、**同一 world 内でこの 2 種類の不整合が併発する場合**（例: あるチャンクの `slot_bits` visibility ドリフトと、同じ world をホームとする別行の `locator` bit-rot が同時に生じる）でも tenant 単位フォールバックにより両方の不整合が取りこぼしなく回収され結果が row-store 経路と一致することを確認する（Bugbot Medium 指摘への対応。旧設計〔検出手段別に世界単位／テナント単位を使い分ける契約〕ではこのケースで取りこぼしが生じていた）。`user_rows` 側 header デコード失敗（row-store 経路でも `Err` になる破損）のみ引き続き fail-closed で `Err` とする |
+| `crates/engine/tests/power_loss.rs` | `StorageBackend` 差し替え電源断モデル | 部分書き戻し像でのチャンク値と locator の不整合を検出し、フォールバックすること（`Err` にはならず、結果が row-store 経路と一致すること）の確認。`row_ids[slot]` ⇔ `user_rows` 側 `locator` の相互不整合（再パック中の電源断を含む。ステップ 2 の検出）・`slot_bits` visibility ⇔ `user_rows` 側 tenant／visibility の不整合（権威検証。上記「権威検証を行うタイミング」節参照。ステップ 4 の検出）のいずれも**検出手段を問わず tenant 単位**フォールバックが発動し結果が row-store 経路と一致することを確認する（上記「フォールバック契約」節参照）。加えて、**同一 world 内でこの 2 種類の不整合が併発する場合**（例: あるチャンクの `slot_bits` visibility ドリフトと、同じ world をホームとする別行の `locator` bit-rot が同時に生じる）でも tenant 単位フォールバックにより両方の不整合が取りこぼしなく回収され結果が row-store 経路と一致することを確認する（レビューの Medium 指摘への対応。旧設計〔検出手段別に世界単位／テナント単位を使い分ける契約〕ではこのケースで取りこぼしが生じていた）。`user_rows` 側 header デコード失敗（row-store 経路でも `Err` になる破損）のみ引き続き fail-closed で `Err` とする |
 | `crates/engine/tests/index_failure_injection.rs`（RECOVER-9） | 再構築処理の途中失敗注入 | チャンク再パック処理の途中失敗で commit 済み行が無傷であることの確認。途中失敗後も `row_ids` と `locator` が旧配置のまま一貫していること（半端な書き換えが残らないこと）、および `slot_bits` visibility と行側 tenant／visibility の一致が崩れていないことを含める。`row_ids`／行側 `locator` の一致が崩れた状態を注入した場合、`slot_bits` visibility と行側 tenant／visibility の一致が崩れた状態を注入した場合のいずれも**検出手段を問わず tenant 単位**フォールバックが発動し、結果が row-store 経路と一致すること（`Err` にならないこと）を検証対象に加える。加えて、同一 world 内で両不整合を同時注入した場合も tenant 単位フォールバックにより取りこぼしなく回収され結果が row-store 経路と一致することを検証対象に含める |
 
 `recovery/commit_boundary.rs` の choke point 経由は維持する。
@@ -1021,7 +1021,7 @@ live スロット集合と乖離し、可視であるべき行が誤ってスキ
 ## コスト見積り
 
 - **読み取り（フィルタなし経路。`WHERE`・宣言的フィルタ API を伴わない KNN・
-  `SearchTimeFilter`・`batch_search`）（Bugbot High 指摘・codex-review P1 指摘
+  `SearchTimeFilter`・`batch_search`）（レビューの High 指摘・codex-review P1 指摘
   への対応で見積りを改訂。上記「権威検証を行うタイミング」節参照）**: 本経路の
   コストは性質の異なる 2 種類のアクセスの和であり、**両者を一括りに `1/N` 償却
   として扱わない**（codex-review P2 指摘への対応。以前の記述は「走査＋
@@ -1217,10 +1217,10 @@ Issue #363 が SQL 表層に世代整合 arena キャッシュを導入すると
 | - | ------ | ---- | -------- |
 | T1 | チャンクテーブル定義・コーデック（header 検証〔新設 `generation` フィールドを含む固定長部分のデコードを含む〕・上限定数・`unsafe` なし）＋ `world_completeness` カタログテーブル定義（`(table_name, tenant_id, chunk_no)` → `(generation, live_count)`。上記「5. チャンク単位可視性ビットマップ」節「孤立行のオンライン検出（world 完全性マーカー）」参照） | — | `storage/chunk.rs`（新規）・`catalog.rs`（`user_vecs`・`world_completeness` 命名・`drop_table`） |
 | T2 | 書き込み経路の結線（挿入・削除・更新・TASK-120 置換・tombstone・同一 txn）。**チャンク側 `live_count` 更新と同一 write txn 内で `world_completeness` の当該 world エントリ（`generation`・`live_count`）と、チャンク header 自身が複製として保持する `generation`・`live_count` フィールドの双方を更新する**（上記「孤立行のオンライン検出」節「書き込み経路の同一 txn 不変条件」参照。呼び忘れは T8 の帯域外検証まで検出されない孤立行の再発に直結するため、対象の書き込み経路すべてに結線すること） | T1 | `tenant.rs`・`recovery/ledger.rs` 連携・`table_generation_bump_coverage.rs` |
-| T3a | 読み取り経路の結線（`VectorArena`・`SearchTimeFilter`・`batch_search` のチャンク走査＋権威検証〔「権威検証を行うタイミング」節の統一順序（**ステップ 0・`world_completeness` 突合**→header デコード→locator／逆参照の同一性検査（不一致・miss は同一 tenant の全 world の既収集候補を破棄し `user_rows` の当該 `tenant_id` 範囲走査〔`chunk_no` フィルタなし〕へ**tenant 単位**フォールバック。`Err` にはしない）→ `is_visible` 判定→不可視行は検証せず黙ってスキップ→可視行のみ残りの複製値検査（3 点。`slot_bits` の `popcount` と `world_completeness`／チャンク header `live_count` の 3 値照合を含む。不一致は検出手段を問わず同一 tenant の全 world の既収集候補を破棄し**tenant 単位**フォールバック）→ metadata／SCALAR）。フィルタなし経路も同節の統一順序で実装する〕。集計は下記「T3a の対象範囲・集計の読み取り元」のとおりチャンク走査へ移さない。チャンク header／`slot_bits` によるスキップ最適化はコード上実装するが**既定無効**（フィーチャーフラグ／設定で off）とし、T3b（T8 完了後）まで有効化しない。検証には実際に書き込まれたチャンク〔T2〕と `layout: chunked` 選択・v2/v3 分岐〔T4〕の両方が必要なため依存に含める。**検証対象に「権威検証を行うタイミング」節の不変条件（短い結果集合を返さない・不可視行が順位/件数に影響しない・複製ドリフトが `Err` として観測されない・`Err` は row-store 経路でも `Err` になる破損に限られる）を追加**〔Bugbot Medium 指摘・codex-review P0 指摘への対応。他テナントの不可視行・private 行を混在させたコーパスで、可視行が k 件以上あるとき返却が k 未満へ縮まらないこと、不可視行の有無で可視行の順位・件数が変化しないこと、他テナントの複製ドリフト（locator 不一致・3 点検査不一致・チャンク header 破損）が `Err` として観測されないこと、`row_ids[slot]` がドリフトして無関係な不可視行を指す場合にスロットが黙って落ちず**当該 tenant が tenant 単位フォールバックし結果が row-store 経路と一致すること**（フォールバック発動テスト。locator／逆参照の同一性検査の直接回帰）、**チャンク側（`slot_bits`・`live_count`・`world_completeness`）を無傷のまま生存行 1 件の `user_rows` 側 `locator.chunk_no` のみを A→B へ破損させ（3 値照合はいずれも通過する条件を保ったまま）、home world A のチャンク走査がこの行に到達した際に tenant 単位フォールバックが発動し結果集合が row-store 経路と一致すること（P1 是正の直接回帰。3 値照合が通過する条件下での検証であることを明記し、マーカー検出との重複による vacuous pass を避ける）**、および**同一 world 内でチャンク側破損（`world_completeness` の 3 値照合不一致）と行側 `locator.chunk_no` の bit-rot（別の生存行）を併発させ、ステップ 0/1 が検出した時点で発動する tenant 単位フォールバックが後者の行も取りこぼさず結果集合が row-store 経路と一致すること**（Bugbot Medium 指摘への直接回帰。旧設計〔検出手段別に世界単位／テナント単位を使い分ける契約〕ではこの複合破損ケースで取りこぼしが生じていた）を回帰テスト化する〕） | T1・T2・T4 | `arena.rs`・`rls.rs`・`batch_search.rs`・`sql/aggregate.rs`・`sql/group_by.rs` |
+| T3a | 読み取り経路の結線（`VectorArena`・`SearchTimeFilter`・`batch_search` のチャンク走査＋権威検証〔「権威検証を行うタイミング」節の統一順序（**ステップ 0・`world_completeness` 突合**→header デコード→locator／逆参照の同一性検査（不一致・miss は同一 tenant の全 world の既収集候補を破棄し `user_rows` の当該 `tenant_id` 範囲走査〔`chunk_no` フィルタなし〕へ**tenant 単位**フォールバック。`Err` にはしない）→ `is_visible` 判定→不可視行は検証せず黙ってスキップ→可視行のみ残りの複製値検査（3 点。`slot_bits` の `popcount` と `world_completeness`／チャンク header `live_count` の 3 値照合を含む。不一致は検出手段を問わず同一 tenant の全 world の既収集候補を破棄し**tenant 単位**フォールバック）→ metadata／SCALAR）。フィルタなし経路も同節の統一順序で実装する〕。集計は下記「T3a の対象範囲・集計の読み取り元」のとおりチャンク走査へ移さない。チャンク header／`slot_bits` によるスキップ最適化はコード上実装するが**既定無効**（フィーチャーフラグ／設定で off）とし、T3b（T8 完了後）まで有効化しない。検証には実際に書き込まれたチャンク〔T2〕と `layout: chunked` 選択・v2/v3 分岐〔T4〕の両方が必要なため依存に含める。**検証対象に「権威検証を行うタイミング」節の不変条件（短い結果集合を返さない・不可視行が順位/件数に影響しない・複製ドリフトが `Err` として観測されない・`Err` は row-store 経路でも `Err` になる破損に限られる）を追加**〔レビューの Medium 指摘・codex-review P0 指摘への対応。他テナントの不可視行・private 行を混在させたコーパスで、可視行が k 件以上あるとき返却が k 未満へ縮まらないこと、不可視行の有無で可視行の順位・件数が変化しないこと、他テナントの複製ドリフト（locator 不一致・3 点検査不一致・チャンク header 破損）が `Err` として観測されないこと、`row_ids[slot]` がドリフトして無関係な不可視行を指す場合にスロットが黙って落ちず**当該 tenant が tenant 単位フォールバックし結果が row-store 経路と一致すること**（フォールバック発動テスト。locator／逆参照の同一性検査の直接回帰）、**チャンク側（`slot_bits`・`live_count`・`world_completeness`）を無傷のまま生存行 1 件の `user_rows` 側 `locator.chunk_no` のみを A→B へ破損させ（3 値照合はいずれも通過する条件を保ったまま）、home world A のチャンク走査がこの行に到達した際に tenant 単位フォールバックが発動し結果集合が row-store 経路と一致すること（P1 是正の直接回帰。3 値照合が通過する条件下での検証であることを明記し、マーカー検出との重複による vacuous pass を避ける）**、および**同一 world 内でチャンク側破損（`world_completeness` の 3 値照合不一致）と行側 `locator.chunk_no` の bit-rot（別の生存行）を併発させ、ステップ 0/1 が検出した時点で発動する tenant 単位フォールバックが後者の行も取りこぼさず結果集合が row-store 経路と一致すること**（レビューの Medium 指摘への直接回帰。旧設計〔検出手段別に世界単位／テナント単位を使い分ける契約〕ではこの複合破損ケースで取りこぼしが生じていた）を回帰テスト化する〕） | T1・T2・T4 | `arena.rs`・`rls.rs`・`batch_search.rs`・`sql/aggregate.rs`・`sql/group_by.rs` |
 | T3b | T3a で実装したチャンク header／`slot_bits` によるスキップ最適化の有効化（既定 off → on への切り替え）。T8（帯域外整合性検証ツール）の完了を前提条件とする（下記「除外判定自体の整合性検証」節参照。**T8 未完了のまま有効化しない**） | T3a・T8 | `arena.rs`・`rls.rs`・`batch_search.rs`（フラグ切り替えのみ） |
 | T4 | カタログのレイアウト属性と opt-in・オフライン再構築ツール。`drop_table` の同一 txn 削除対象へ `user_vecs/{table}` と併せて `world_completeness` の当該テーブル分エントリを追加する | T1 | `catalog.rs`・`examples/` |
-| T5 | 回復検証の拡張（crash_tool サブコマンド・cross-table 3 テーブル・power_loss・RECOVER-9 注入。「2. 削除（tombstone）」節「集計値の原子更新不変条件」の途中失敗検証を含む。**T3a と同じ「短い結果集合を返さない」「不可視行が順位/件数に影響しない」「複製ドリフトが `Err` として観測されない・`Err` は row-store 経路でも `Err` になる破損に限られる」不変条件を、途中失敗・再構築後の状態でも保つことを RECOVER-9 注入の検証対象へ追加。チャンク側破損由来のドリフト注入・行側 `locator.chunk_no`／`slot` のみの破損注入（チャンク側・`world_completeness` は 3 値照合が通過する条件のまま）のいずれも**検出手段を問わず tenant 単位**フォールバックが発動し、結果が row-store 経路と一致すること（`Err` が出ないこと）を含める。加えて、同一 world 内で両者を併発させる注入でも tenant 単位フォールバックにより取りこぼしなく回収され結果が row-store 経路と一致することを含める。加えて、`world_completeness` エントリの更新のみが途中失敗した状態（チャンク側 `live_count` は更新済み・`world_completeness` は旧値のまま、またはその逆）を再現できないこと（同一 txn 内不変条件により commit 単位で両者は必ず揃うこと）を検証対象に追加する**〔Bugbot Medium 指摘・codex-review P0 指摘・P1-2 指摘への対応〕） | T2 | `scripts/`・`examples/crash_tool*.rs`・`tests/` |
+| T5 | 回復検証の拡張（crash_tool サブコマンド・cross-table 3 テーブル・power_loss・RECOVER-9 注入。「2. 削除（tombstone）」節「集計値の原子更新不変条件」の途中失敗検証を含む。**T3a と同じ「短い結果集合を返さない」「不可視行が順位/件数に影響しない」「複製ドリフトが `Err` として観測されない・`Err` は row-store 経路でも `Err` になる破損に限られる」不変条件を、途中失敗・再構築後の状態でも保つことを RECOVER-9 注入の検証対象へ追加。チャンク側破損由来のドリフト注入・行側 `locator.chunk_no`／`slot` のみの破損注入（チャンク側・`world_completeness` は 3 値照合が通過する条件のまま）のいずれも**検出手段を問わず tenant 単位**フォールバックが発動し、結果が row-store 経路と一致すること（`Err` が出ないこと）を含める。加えて、同一 world 内で両者を併発させる注入でも tenant 単位フォールバックにより取りこぼしなく回収され結果が row-store 経路と一致することを含める。加えて、`world_completeness` エントリの更新のみが途中失敗した状態（チャンク側 `live_count` は更新済み・`world_completeness` は旧値のまま、またはその逆）を再現できないこと（同一 txn 内不変条件により commit 単位で両者は必ず揃うこと）を検証対象に追加する**〔レビューの Medium 指摘・codex-review P0 指摘・P1-2 指摘への対応〕） | T2 | `scripts/`・`examples/crash_tool*.rs`・`tests/` |
 | T6 | 再パック（コンパクション）と閾値。再パックで `row_ids`／`user_rows` locator が更新される場合も `live_count`（したがって `world_completeness`）自体は不変（生存スロット数は変わらない）ことを維持する | T2 | `storage/chunk.rs`・`tenant.rs` |
 | T7 | 効果実測（`feature_bench` 前後比較・`sql_c1_bench`・#362 内訳との突合）と README「実装方針（要点）」反映。**`world_completeness` 突合（ステップ 0）・複製値検査の 3 値照合（ステップ 1）の追加コストを含めて計測する**（上記「コスト見積り」節参照） | T3b・T4 | `examples/feature_bench.rs`・`docs/` |
 | T8 | 世界単位（`(tenant_id, chunk_no)` 単位）整合性検証ツール（`live_count`／`public_live`／`private_live`／`slot_bits` と対応する `user_rows` 全件走査結果の突合。運用者専用・クエリ応答経路には結線しない。「5. チャンク単位可視性ビットマップ」節「除外判定自体の整合性検証」参照。「2. 削除（tombstone）」節「集計値の原子更新不変条件」の恒久的な帯域外担保を兼ねる）。**孤立行のうちチャンク側破損由来のクラスはステップ 0（`world_completeness` 突合）によりオンラインで担保され、行側 `locator` 破損由来のクラスはステップ 2（locator／逆参照の同一性検査・tenant 単位フォールバック）によりオンラインで担保されるため（P1-2 是正。上記「孤立行のオンライン検出（world 完全性マーカー）」節参照）、T8 の役割は「オンライン検出そのものが正しく機能しているか」の帯域外バックストップ（`world_completeness` エントリ自体の破損・欠落・`generation`／`live_count` の実測値からのドリフトの検出）と、オンライン検出の保証範囲外である per-slot visibility ドリフト（`public_live`／`private_live`／`slot_bits` visibility ビット）の網羅性検証に位置づけを改める。**T8 の突合は `row_ids[slot]`（チャンク→行）と行側 `locator`（行→チャンク）の**双方向**で行い、片方向のみの突合では検出できない行側 `locator` 単独破損（`row_ids[slot]` は正しいが行側 `locator` が別のチャンクを指す）も帯域外でバックストップする** | T2 | `examples/crash_tool*.rs` 系（新規サブコマンド）・`storage/chunk.rs` |
@@ -1274,7 +1274,7 @@ metadata 参照が必須のため、上記「権威検証を行うタイミン�
 | ---- | ---------------------------- | ------------------------ |
 | private spec 漏えい（P0） | spec 本文・非公開設計議論を転記していない。参照は TASK-nn／ビヘイビア ID／パスのみ。数値は public Issue #344／#361 由来の実測値と本リポ定数に限定 | — |
 | 秘密情報混入（P0） | 実トークン・資格情報は記載していない | — |
-| テナント境界（P0） | — | 可視性判定は `PolicyContext::is_visible` の単一照合パスのみを用いる。チャンクスキップは同 predicate の結果から導出し、独自テナント比較を新設しない。チャンクはテナント単位キー。エラーに他テナントの存在情報を含めない。**チャンク側 `slot_bits`／header 集計値・`world_completeness` エントリはいずれも `user_rows` 側行ヘッダの tenant／visibility から派生した複製であり単一権威ではない**（`user_rows` 側行ヘッダが権威。`embedding` 本体も P1-1 是正により `user_rows` 側が権威コピーで `user_vecs` チャンク側は走査高速化用の派生複製である）。単一権威原則は方向で保証範囲が異なる: **admission 方向は無条件**——チャンク走査を開始する前に、まずチャンク header をデコードし（デコード失敗なら以降を行わずフォールバック）、`world_completeness`（権威 `(generation, live_count)`）と今読んだチャンク header 自身の `(generation, live_count)` を突合し（ステップ 0）、ステップ 0 を通過した world についてのみチャンク走査を行い `slot_bits` から求めた `popcount` とステップ 0 で読み取り済みのチャンク header `live_count` を再突合する（ステップ 1。ステップ 0・1 を合わせて `world_completeness.live_count` ↔ チャンク header `live_count` ↔ `popcount(slot_bits)` の 3 値照合が完結する）。いずれか 2 値でも不一致・マーカーエントリ欠落・チャンク header デコード失敗なら `Err` にはせず**当該 tenant を丸ごと**（`chunk_no` フィルタなし。検出手段を問わず一律に tenant 単位で回収する契約〔下記〕に統一しているため）row-store 範囲走査へフォールバックする——これにより「孤立行（生存行が到達不能になり黙って結果集合から欠落する事象）」のうちチャンク側破損由来のクラスはクエリ時にオンラインで検出される（P1-2 是正。詳細は「5. チャンク単位可視性ビットマップ」節「孤立行のオンライン検出（world 完全性マーカー）」参照）。この点検を通過した world についてのみ、チャンク走査で候補になりうる全 live スロットについて、まず `user_rows` へポイントルックアップし header デコードのみで権威 tenant／visibility を取得する。取得直後、テナントデータに一切依存しない構造的整合性検査として、取得した行の header が走査元の `(chunk_no, slot)` を指し戻すこと（locator／逆参照の同一性検査）を確認し、不一致・ポイントルックアップ自体の miss は、いずれも**`Err` にはせず**、そのチャンク（world = `(tenant_id, chunk_no)`）の chunked 高速経路を放棄し、**同一 tenant の全 world について既収集候補を破棄したうえで `user_rows` の当該 `tenant_id` 範囲走査（`chunk_no` フィルタなし。embedding は `user_rows` 側の権威コピーから取得）へ tenant 単位フォールバックする**（`chunk_no` フィルタ付きの世界単位フォールバックでは、絞り込み条件自体（行側 `locator.chunk_no`）が破損しうる同じフィールドに依存するため、同一 world 内でチャンク側破損（ステップ 0/1）と行側 `locator` 破損（本ステップ）が併発した場合に取りこぼしを生む（Bugbot Medium 指摘）。この漏れを構造的に塞ぐため、検出手段を問わずすべてのフォールバック発動契機で `chunk_no` フィルタを行わず、常に tenant 単位で回収する契約へ統一する（上記「権威検証を行うタイミング」節「フォールバック契約」「却下した代替案」参照）。**RLS の `predicate`／`PolicyContext::is_visible` 判定自体はこの範囲拡張の影響を受けず、フォールバック先の権威経路〔`user_rows` 側ヘッダ〕でそのまま適用される**——`chunk_no` フィルタを外すのは locator ベースの world 分割のみであり、fail-closed 性は変わらない。詳細・却下案は上記「権威検証を行うタイミング」節「フォールバック契約」参照。他 tenant の候補は影響を受けない。codex-review P0 指摘・P1 指摘への対応——`Err` にすると他テナント側の locator 状態でクエリの成否が変わるエラーオラクルになるため）。フォールバック先の row-store 走査自体が `Err` を返す場合（`user_rows` 側 header デコード失敗等、row-store 経路でも `Err` になる破損）は、その `Err` をそのまま伝播する。この検査を通過した候補についてのみ `PolicyContext::is_visible` による RLS 判定を行う。**RLS 不可視と判定された候補はここで残りの複製値検査（3 点）を行わずフォールバックも発動させず、黙ってスキップする**（他テナントの不可視行の `slot_bits`・可視性集計のドリフトを観測させないため。Issue #137 と同種のエラーオラクルを避ける設計であり、row-store〔`arena.rs::build_filtered_with_rows_and_limits_in_txn`〕が header デコード成功後に不可視行を検証なしでスキップする挙動と同一の契約。Bugbot High 指摘への対応）。**RLS 可視と判定された候補についてのみ**、`WHERE` 経路・フィルタなし経路のいずれも距離計算・ランキングより前（`WHERE` 系はさらに metadata デコードより前）に残りの複製値検査（`row_ids[slot]`・tenant・`slot_bits` visibility の 3 点突合。locator の同一性は上記のとおり `is_visible` 判定より前で全候補に対し検査済みのため、ここでは扱わない。`layout: chunked` に限って発生するため常に 3 点とも検証する）を行い、不一致も同様に `Err` にせず・黙って除外もせず、**当該 tenant を丸ごと**（検出手段を問わず tenant 単位で回収する契約に統一しているため `chunk_no` フィルタは用いない）row-store 範囲走査へフォールバックする（誤った行を返さない fail-closed 性は、フォールバック先が権威経路であることで担保される。詳細な順序は「権威検証を行うタイミング」節参照）。**除外方向（`slot_bits`／header 集計値によるチャンク・スロットスキップ）は保証が限定的**——ポイントルックアップに到達する前の除外はこの複製値検査の対象外であり、コミット後の複製値のみの破損による誤除外はチャンク走査だけでは検出できない残存リスクとして明示する（ポイントルックアップに到達した候補はフォールバックで回復するため、残存リスクは「候補にすら到達しない」除外方向の最適化に限定される）。**`world_completeness` マーカーが構造的に保証するのはチャンク側破損由来の孤立行が無いこと（生存行数の一致）のみであり、行側 `locator` のみの破損由来の孤立行の網羅性（ステップ 2・tenant 単位フォールバックが担う）や `public_live`／`private_live`／`slot_bits` visibility ビットの個別の正しさまでは保証しない**（上記「孤立行のオンライン検出」節「保証範囲の限定（スコープ）」参照）ため、visibility ビットの残存リスクは世界単位の帯域外整合性検証ツール（T8。`row_ids` ⇔ 行側 `locator` の双方向突合を含む）を前提として運用時に担保し、**T8 実装まで除外方向の最適化を有効化しない**（「権威検証を行うタイミング」節・「5. チャンク単位可視性ビットマップ」節参照）。**フィルタなし経路（`WHERE`・宣言的フィルタ API を伴わない KNN・`SearchTimeFilter`・`batch_search`）も、上記の統一順序（header デコード→locator／逆参照の同一性検査→ `is_visible` 判定→不可視行は検証せず黙ってスキップ→可視行のみ残りの複製値検査）でランキング前の候補段階に権威検証を行う（ランキング後に不足分を再取得する案は、非権威な複製値でランキングしてから検証する構造ゆえ存在情報漏えいの残存差分があり Rejected として却下済み。locator 不一致・複製値検査不一致を即 `Err` にする旧案も、他テナント側の保存状態でクエリの成否が変わるエラーオラクルになるため Rejected として却下済み）ことで「短い結果集合を返さない」「不可視行が順位・件数に影響しない」「複製ドリフトが `Err` として観測されない」「`Err` は row-store 経路でも `Err` になる破損に限られる」の 4 不変条件を満たすことを実装タスク（T3a・T5）の検証対象とする（フォールバックの有無・回数は結果集合・エラー応答には現れず〔呼び出し元の wire 可視契約には影響しない〕、レイテンシ差のみが残存としてプロセス内メトリクス／T8 の帯域外検証の対象となる——フォールバックは検出手段を問わず一律に tenant 単位（blast radius は常に当該 tenant の全 world）で発動し、この点も wire 可視契約には現れない。Bugbot Medium 指摘・codex-review P0 指摘への対応。「権威検証を行うタイミング」節参照） |
+| テナント境界（P0） | — | 可視性判定は `PolicyContext::is_visible` の単一照合パスのみを用いる。チャンクスキップは同 predicate の結果から導出し、独自テナント比較を新設しない。チャンクはテナント単位キー。エラーに他テナントの存在情報を含めない。**チャンク側 `slot_bits`／header 集計値・`world_completeness` エントリはいずれも `user_rows` 側行ヘッダの tenant／visibility から派生した複製であり単一権威ではない**（`user_rows` 側行ヘッダが権威。`embedding` 本体も P1-1 是正により `user_rows` 側が権威コピーで `user_vecs` チャンク側は走査高速化用の派生複製である）。単一権威原則は方向で保証範囲が異なる: **admission 方向は無条件**——チャンク走査を開始する前に、まずチャンク header をデコードし（デコード失敗なら以降を行わずフォールバック）、`world_completeness`（権威 `(generation, live_count)`）と今読んだチャンク header 自身の `(generation, live_count)` を突合し（ステップ 0）、ステップ 0 を通過した world についてのみチャンク走査を行い `slot_bits` から求めた `popcount` とステップ 0 で読み取り済みのチャンク header `live_count` を再突合する（ステップ 1。ステップ 0・1 を合わせて `world_completeness.live_count` ↔ チャンク header `live_count` ↔ `popcount(slot_bits)` の 3 値照合が完結する）。いずれか 2 値でも不一致・マーカーエントリ欠落・チャンク header デコード失敗なら `Err` にはせず**当該 tenant を丸ごと**（`chunk_no` フィルタなし。検出手段を問わず一律に tenant 単位で回収する契約〔下記〕に統一しているため）row-store 範囲走査へフォールバックする——これにより「孤立行（生存行が到達不能になり黙って結果集合から欠落する事象）」のうちチャンク側破損由来のクラスはクエリ時にオンラインで検出される（P1-2 是正。詳細は「5. チャンク単位可視性ビットマップ」節「孤立行のオンライン検出（world 完全性マーカー）」参照）。この点検を通過した world についてのみ、チャンク走査で候補になりうる全 live スロットについて、まず `user_rows` へポイントルックアップし header デコードのみで権威 tenant／visibility を取得する。取得直後、テナントデータに一切依存しない構造的整合性検査として、取得した行の header が走査元の `(chunk_no, slot)` を指し戻すこと（locator／逆参照の同一性検査）を確認し、不一致・ポイントルックアップ自体の miss は、いずれも**`Err` にはせず**、そのチャンク（world = `(tenant_id, chunk_no)`）の chunked 高速経路を放棄し、**同一 tenant の全 world について既収集候補を破棄したうえで `user_rows` の当該 `tenant_id` 範囲走査（`chunk_no` フィルタなし。embedding は `user_rows` 側の権威コピーから取得）へ tenant 単位フォールバックする**（`chunk_no` フィルタ付きの世界単位フォールバックでは、絞り込み条件自体（行側 `locator.chunk_no`）が破損しうる同じフィールドに依存するため、同一 world 内でチャンク側破損（ステップ 0/1）と行側 `locator` 破損（本ステップ）が併発した場合に取りこぼしを生む（レビューの Medium 指摘）。この漏れを構造的に塞ぐため、検出手段を問わずすべてのフォールバック発動契機で `chunk_no` フィルタを行わず、常に tenant 単位で回収する契約へ統一する（上記「権威検証を行うタイミング」節「フォールバック契約」「却下した代替案」参照）。**RLS の `predicate`／`PolicyContext::is_visible` 判定自体はこの範囲拡張の影響を受けず、フォールバック先の権威経路〔`user_rows` 側ヘッダ〕でそのまま適用される**——`chunk_no` フィルタを外すのは locator ベースの world 分割のみであり、fail-closed 性は変わらない。詳細・却下案は上記「権威検証を行うタイミング」節「フォールバック契約」参照。他 tenant の候補は影響を受けない。codex-review P0 指摘・P1 指摘への対応——`Err` にすると他テナント側の locator 状態でクエリの成否が変わるエラーオラクルになるため）。フォールバック先の row-store 走査自体が `Err` を返す場合（`user_rows` 側 header デコード失敗等、row-store 経路でも `Err` になる破損）は、その `Err` をそのまま伝播する。この検査を通過した候補についてのみ `PolicyContext::is_visible` による RLS 判定を行う。**RLS 不可視と判定された候補はここで残りの複製値検査（3 点）を行わずフォールバックも発動させず、黙ってスキップする**（他テナントの不可視行の `slot_bits`・可視性集計のドリフトを観測させないため。Issue #137 と同種のエラーオラクルを避ける設計であり、row-store〔`arena.rs::build_filtered_with_rows_and_limits_in_txn`〕が header デコード成功後に不可視行を検証なしでスキップする挙動と同一の契約。レビューの High 指摘への対応）。**RLS 可視と判定された候補についてのみ**、`WHERE` 経路・フィルタなし経路のいずれも距離計算・ランキングより前（`WHERE` 系はさらに metadata デコードより前）に残りの複製値検査（`row_ids[slot]`・tenant・`slot_bits` visibility の 3 点突合。locator の同一性は上記のとおり `is_visible` 判定より前で全候補に対し検査済みのため、ここでは扱わない。`layout: chunked` に限って発生するため常に 3 点とも検証する）を行い、不一致も同様に `Err` にせず・黙って除外もせず、**当該 tenant を丸ごと**（検出手段を問わず tenant 単位で回収する契約に統一しているため `chunk_no` フィルタは用いない）row-store 範囲走査へフォールバックする（誤った行を返さない fail-closed 性は、フォールバック先が権威経路であることで担保される。詳細な順序は「権威検証を行うタイミング」節参照）。**除外方向（`slot_bits`／header 集計値によるチャンク・スロットスキップ）は保証が限定的**——ポイントルックアップに到達する前の除外はこの複製値検査の対象外であり、コミット後の複製値のみの破損による誤除外はチャンク走査だけでは検出できない残存リスクとして明示する（ポイントルックアップに到達した候補はフォールバックで回復するため、残存リスクは「候補にすら到達しない」除外方向の最適化に限定される）。**`world_completeness` マーカーが構造的に保証するのはチャンク側破損由来の孤立行が無いこと（生存行数の一致）のみであり、行側 `locator` のみの破損由来の孤立行の網羅性（ステップ 2・tenant 単位フォールバックが担う）や `public_live`／`private_live`／`slot_bits` visibility ビットの個別の正しさまでは保証しない**（上記「孤立行のオンライン検出」節「保証範囲の限定（スコープ）」参照）ため、visibility ビットの残存リスクは世界単位の帯域外整合性検証ツール（T8。`row_ids` ⇔ 行側 `locator` の双方向突合を含む）を前提として運用時に担保し、**T8 実装まで除外方向の最適化を有効化しない**（「権威検証を行うタイミング」節・「5. チャンク単位可視性ビットマップ」節参照）。**フィルタなし経路（`WHERE`・宣言的フィルタ API を伴わない KNN・`SearchTimeFilter`・`batch_search`）も、上記の統一順序（header デコード→locator／逆参照の同一性検査→ `is_visible` 判定→不可視行は検証せず黙ってスキップ→可視行のみ残りの複製値検査）でランキング前の候補段階に権威検証を行う（ランキング後に不足分を再取得する案は、非権威な複製値でランキングしてから検証する構造ゆえ存在情報漏えいの残存差分があり Rejected として却下済み。locator 不一致・複製値検査不一致を即 `Err` にする旧案も、他テナント側の保存状態でクエリの成否が変わるエラーオラクルになるため Rejected として却下済み）ことで「短い結果集合を返さない」「不可視行が順位・件数に影響しない」「複製ドリフトが `Err` として観測されない」「`Err` は row-store 経路でも `Err` になる破損に限られる」の 4 不変条件を満たすことを実装タスク（T3a・T5）の検証対象とする（フォールバックの有無・回数は結果集合・エラー応答には現れず〔呼び出し元の wire 可視契約には影響しない〕、レイテンシ差のみが残存としてプロセス内メトリクス／T8 の帯域外検証の対象となる——フォールバックは検出手段を問わず一律に tenant 単位（blast radius は常に当該 tenant の全 world）で発動し、この点も wire 可視契約には現れない。レビューの Medium 指摘・codex-review P0 指摘への対応。「権威検証を行うタイミング」節参照） |
 | インジェクション | — | テーブル名は `validate_identifier` 通過後のみ `user_vecs/{table}` へ用いる（`user_rows` と同じ扱い） |
 | 不安全な設計／DoS | — | チャンク header の `slot_count`・`dim`・値長は確保前に上限検証（`MAX_EMBEDDING_DIM`・新設 `MAX_CHUNK_BYTES`）。`checked_*` 演算を用いる。走査総量は `MAX_ARENA_ROWS`／`MAX_ARENA_TOTAL_BYTES` と整合させる |
 | `unsafe`（P1） | — | 導入しない（`isa.rs` 限定テストにより構造的に禁止）。zero-copy 再解釈は採らない |

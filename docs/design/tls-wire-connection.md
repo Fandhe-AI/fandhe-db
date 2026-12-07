@@ -316,7 +316,7 @@ TLS opt-in（`--tls-cert`／`--tls-key`／`--tls-mode`）を接続した
   `#[ignore]` の手動 gate。CI 常時実行化は対象外）
 - TLS 接続での緊急応答（RECOVER-6）対応（engine 側 API の変更が必要）
 
-追記（codex-review・Cursor Bugbot 指摘の是正。H4 更新）: `conn::
+追記（codex-review 指摘の是正。H4 更新）: `conn::
 reject_too_many_connections` は `write_all` 直後の `shutdown(Both)` から、
 `respond_and_close` と同じ「書き込み → 有界 lingering close
 （`drain_and_close`） → drop」の形へ変更した。呼び出し元（`tls_transport::

@@ -83,7 +83,7 @@ Rust API（`VectorCore::search`）は本キャッシュを経由しない（`sql
 ## 探索フロー（`search_or_fallback`）
 
 1. `n = arena.len()`。`MIN_INDEXED_ROWS` 未満なら該当 `(table, ctx)` エントリを
-   `evict_entry` し、全件 brute-force（PR #434 Cursor Bugbot 指摘対応: 同一
+   `evict_entry` し、全件 brute-force（PR #434 のレビュー指摘対応: 同一
    テーブルの他 `ctx`〔他テナント〕のエントリは巻き添え破棄しない）
 2. `lookup` → `Ready(base, overlay)` / `NeedOverlay(base)` /
    `BuildFailedThisGeneration` / `Miss`

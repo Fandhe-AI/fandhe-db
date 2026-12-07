@@ -518,7 +518,7 @@ fn existing_row_updates_keep_one_grant_basis() {
     run(&f, &owner, "REVOKE ADMIN OPTION FOR r FROM x CASCADE").expect("cascade");
     assert!(!mem(&f, m, r).expect("m").admin);
 
-    // Bugbot: 所有者相当の言い直しは変更がなくても root へ付け替える。別の付与者 g2 の追加は拒否。
+    // レビュー指摘: 所有者相当の言い直しは変更がなくても root へ付け替える。別の付与者 g2 の追加は拒否。
     let f = fx("rm_basis_restate");
     let me = role(&f, "me");
     let r = role(&f, "r");

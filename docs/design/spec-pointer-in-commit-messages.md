@@ -16,7 +16,7 @@ Issue #284 として申し送りされていた。本 ADR は調査結果と「r
 
 | # | 事実 |
 | - | ---- |
-| 1 | main 上の squash コミット `aa6cb93`（`chore: TASK-139 基盤・工程管理 (#263)`）の本文は PR 本文（Summary・対象外・Cursor Bugbot 要約）由来で、TABLE-12 への言及は含まれない |
+| 1 | main 上の squash コミット `aa6cb93`（`chore: TASK-139 基盤・工程管理 (#263)`）の本文は PR 本文（Summary・対象外・Cursor の自動要約）由来で、TABLE-12 への言及は含まれない |
 | 2 | 問題の表現は PR #263 のブランチ中間コミット `57381fe`・`28e85c0` に存在する。squash merge のため main 履歴には含まれないが、GitHub の `refs/pull/263/head`（`4e3717e`）から到達可能で、PR の Commits タブ・commit URL から今も参照できる |
 | 3 | ブランチ元リモート（`chore/79-task-139-plan-rls-verification`）は削除済み |
 | 4 | 当該表現は「spec にビヘイビア定義（TABLE-12）が存在し、その具体説明を削除した」というメタ記述に留まり、規則の中身自体は書かれていない。また main 履歴には既に `(tenant_id, id)` キー整合（TABLE-12）を件名に持つマージ済みコミットが複数あり、README「実装方針（要点）」にも `(tenant_id, id)` キー順の記述がオーナー公開済みである |

@@ -142,12 +142,12 @@ class ParseTests(unittest.TestCase):
 
 
 FOOTER = "\U0001F916 Generated with [Claude Code](https://claude.com/claude-code)"
-# 実 PR の Cursor Bugbot 要約と同じ形の区間（本文は合成）。除外せず通常の本文として検査されることの固定用
+# 実 PR の Cursor の自動要約と同じ形の区間（本文は合成）。除外せず通常の本文として検査されることの固定用
 CURSOR_BLOCK = (
     "<!-- CURSOR_SUMMARY -->\n---\n\n> [!NOTE]\n> **Low Risk**\n> synthetic text\n> \n"
-    "> <sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit "
-    "0123456789abcdef0123456789abcdef01234567. Bugbot is set up for automated code reviews on this repo. "
-    "Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n"
+    "> <sup>Reviewed by [Cursor](https://cursor.com) for commit "
+    "0123456789abcdef0123456789abcdef01234567. Automated code reviews are set up on this repo. "
+    "Configure [here](https://www.cursor.com/dashboard).</sup>\n"
     "<!-- /CURSOR_SUMMARY -->"
 )
 BASE = "## 対象外\n\n- a #1\n- b #2\n"
@@ -210,7 +210,7 @@ class AutoSummaryTests(unittest.TestCase):
         self.assertEqual(secs[0].excluded, {})
 
     def test_cursor_summary_not_excluded(self):
-        # Cursor Bugbot の要約区間は既定の形でも除外せず、区間内の行を通常どおり項目として数える
+        # Cursor の自動要約の区間は既定の形でも除外せず、区間内の行を通常どおり項目として数える
         # （生成元を fail-closed に確認できないため。UNTRACKED は close 時に人が判断する）
         blk = CURSOR_BLOCK.replace("synthetic text", "remaining work #9")
         secs = cic.extract_out_of_scope_sections(BASE + "\n" + FOOTER + "\n\n" + blk + "\n")
@@ -308,7 +308,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn("EXCLUDED", pquiet)
 
     def test_cursor_summary_counted_as_untracked(self):
-        # PR 本文末尾の Cursor Bugbot 要約は除外せず、受け皿の無い行は UNTRACKED として報告する
+        # PR 本文末尾の Cursor の自動要約は除外せず、受け皿の無い行は UNTRACKED として報告する
         g = FakeGh(bodies={101: (901, "## 対象外\n\n- see #600\n\n" + FOOTER + "\n\n" + CURSOR_BLOCK + "\n")},
                    tree={100: [101], 101: []})
         code, out, _ = run_cli(g, ["100", "--verbose"])

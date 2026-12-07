@@ -512,7 +512,7 @@ Issue #465）」節のとおり、既定エンジン `hybrid_rrf` の `dense(B0)
   同一であり、下記「実装方針」節の「ラウンド 1 の bit 同一性」契約は
   保たれる。相違が生じるのは関数終了後の `candidates` ヒープの残存状態
   のみであり、これは再開型のみが参照する。**peek で停止し `candidates`
-  に残ったノードの自己昇格経路**（Cursor Bugbot 指摘・PR #589）: この
+  に残ったノードの自己昇格経路**（レビュー指摘・PR #589）: この
   ノードは「上記『再開手順』の訂正——`discarded` からの除去は自己昇格
   成功時のみ」により、`candidates`（展開キューの在庫）に残ることと
   `discarded`（自己昇格の再評価対象）に残ることが独立に両立する。
@@ -840,7 +840,7 @@ pgvector（PostgreSQL License）の `hnsw.iterative_scan` は上流 README で
 
   ### 原因の訂正（fix 923efcf）
 
-  上記の実測後、codex-review・Cursor Bugbot が独立にこの箇所（自己昇格
+  上記の実測後、codex-review と別のレビューが独立にこの箇所（自己昇格
   ノードのビーム展開漏れ）を指摘し、`hnsw.rs::search_masked_resume` の
   候補復帰ループを `discarded` 限定から `merged`（`results ∪ discarded`
   を全順序で再ソートした対象全体）へ拡張する形で修正した（コミット
