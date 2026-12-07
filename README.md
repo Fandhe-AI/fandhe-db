@@ -1701,17 +1701,15 @@ Trusted Publishing は crates.io に既にあるクレートにしか登録で�
 1. クレートを足す PR で `release.yml` の `crate` の choice に足し、main にマージする
 2. `main` から、`expected_sha` に main の SHA を入れて `mode: dry-run-only` で実行し、成功を確かめる
    （dry-run-only は OIDC を使わないので、未公開のクレートでも通る）
-3. 所有者が、手順 2 の run の SHA を新しい作業ツリー（`git worktree add --detach <dir> <SHA>`。既存の作業ツリーは使わない）
-   に checkout し、`cargo publish -p <crate> --locked --no-verify --registry crates-io` で公開する。検証ビルドは
-   手順 2 の CI が同じ SHA で済ませているので省く（依存の `build.rs`・proc-macro にトークンを読ませないため）
-   - トークンは所有者本人のもので、スコープは `publish-new`（crate scope を使えるならそのクレート名だけ）、有効期限は
-     選べる最短にし、公開の直後に crates.io の API Tokens 画面で revoke する
-   - トークンはコマンドラインに書かず（シェル履歴・`ps` に残るため）、`--token` も使わない。`export` せずにその 1 回の
-     `cargo publish` にだけ渡す（例: `IFS= read -rs T; CARGO_REGISTRY_TOKEN="$T" cargo publish …; unset T`）
-   - 公開の前に、手元の `.crate`（`cargo package -p <crate> --locked --no-verify`）の sha256 が手順 2 の package ジョブの
-     ログの `crates-release-sha256` の値と一致すること、作業ツリーの親や `~/.cargo` の Cargo 設定・`CARGO_*` /
-     `RUSTC_WRAPPER` 等の環境変数が公開に作用しないことを確かめる（確認項目は Fandhe-AI/fandhe-frontend の
-     `docs/ci/version-bump-publish-order-gap.md` §11 C に倣う）
+3. 所有者が、手順 2 の run の SHA を新しい作業ツリー（`git worktree add --detach <dir> <SHA>`。既存の作業ツリーは
+   使わない）に checkout し、所有者本人の API トークンで手元から公開する。具体的な手順と確認項目は
+   Fandhe-AI/fandhe-frontend の `docs/ci/version-bump-publish-order-gap.md` §11 C に倣う
+   - トークンはスコープ `publish-new`（crate scope を使えるならそのクレート名だけ）・有効期限は選べる最短にし、
+     公開の直後に crates.io の API Tokens 画面で revoke する
+   - トークンはコマンドラインに書かず（シェル履歴・`ps` に残るため）、`export` せずに公開の 1 回のコマンドにだけ渡す
+   - 公開の前に、手元で作った `.crate` の sha256 が手順 2 の package ジョブのログの `crates-release-sha256` の値と
+     一致すること、作業ツリーの親や `~/.cargo` の Cargo 設定・`CARGO_*` / `RUSTC_WRAPPER` 等の環境変数が公開に
+     作用しないことを確かめる
    - 公開の後に、sparse index（`https://index.crates.io/<2 文字>/<2 文字>/<crate>`）の当該版の `cksum` が
      同じ sha256 と一致することを確かめる。一致しなければ取り消せないので、yank するかを所有者が判断する
 4. crates.io のそのクレートの Settings → Trusted Publishing に、Repository owner `Fandhe-AI`・Repository name
