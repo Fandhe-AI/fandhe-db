@@ -6,7 +6,7 @@
   親: #300（閾値ゲート初回 strict 評価の後続対応）
 - 前提: TASK-130（`docs/spec/05-tasks.md`・対象ビヘイビア CORE-7。
   `docs/spec/04-behavior/core-engine.md` ポインタ参照）、
-  `docs/design/ci-gate-variables.md`（`BENCH_BATCH_MAX_DEGRADATION_PCT` の secrets 注入）
+  `docs/design/ci-gate-variables.md`（`BENCH_BATCH_MAX_DEGRADATION_PCT` の Environment variables 注入）
 
 ## 背景
 

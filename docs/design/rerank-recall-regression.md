@@ -199,7 +199,7 @@ overlap が同点の候補グループ内でも、ソートの安定性により
 ### 重要な制約: 到達上限は字句信号の構造的上限
 
 389（改善幅 +0.0049）は本フィクスチャにおける字句一致信号の構造的上限であり、
-`recall.yml` の閾値（spec 由来・非公開）がこれを上回る場合、`LexicalOverlapReranker`
+`recall.yml` の閾値（spec 由来。当時は非公開、2026-12-08 から公開の Environment variables）がこれを上回る場合、`LexicalOverlapReranker`
 単独では改善幅ゲートに到達できない。その場合はプール外 14 hit・overlap=0/1 の
 7 hit をカバーするための候補生成段（`hybrid.rs`・`sparse.rs`）の改善、フィクスチャ
 自体の見直し、リランカー方式（クロスエンコーダ等）の確定のいずれかが必要であり、
@@ -559,11 +559,12 @@ IMPROVEMENT` secret の注入を外した（`docs/design/ci-gate-variables.md` �
 - spec の基準充足判定（Recall@20 絶対下限・改善幅の下限）は environment
   `recall-gate` の閾値ゲート（層 B）で行う。値そのもの（spec 由来の数値基準）は
   本レポートには記載しない
-- Actions secrets（`RERANK_RECALL_MIN_*`）の実値設定はマージ後のリポジトリ管理者
-  作業（README「Recall 回帰ハーネスの repo secrets」参照。secret ↔ spec
+- Environment variables（`RERANK_RECALL_MIN_R20_LARGE`）の実値設定はリポジトリ管理者
+  作業（README「Recall 回帰ハーネスの Environment `recall-gate` variables」参照。variable ↔ spec
   ポインタの対応表・設定手順は `docs/design/ci-gate-variables.md` に集約した。
   当初は Actions variables を使っていたが、`env:` ブロックのログ印字による
-  漏えいを防ぐため secrets へ移行した（Issue #286）
+  漏えいを防ぐため secrets へ移行した（Issue #286）。2026-12-08 のオーナー判断で
+  Environment variables へ戻した
 
 [`SparseIndex::build`]: ../../crates/engine/src/sparse.rs
 [`ParallelSearchProvider`]: ../../crates/engine/src/parallel_search.rs
