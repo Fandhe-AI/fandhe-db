@@ -1656,7 +1656,7 @@ SEARCH-10 の評価指標を、決定的合成コーパス（正解不在クエ�
 
 | 入力 | 値 |
 | ---- | -- |
-| `crate` | `fandhe-db-engine` / `fandhe-db-wire-server` / `all`（workspace の公開可能なメンバー全部を engine → wire-server の依存順に 1 件ずつ公開。初回公開はこれを使う） |
+| `crate` | `fandhe-db-engine` / `fandhe-db-wire-server` / `all`（workspace の公開可能なメンバー全部を engine → wire-server の依存順に 1 件ずつ公開。新しい版の公開はこれを使う） |
 | `version` | 公開するバージョン。対象クレートの `Cargo.toml` と完全一致が必須（1 行の semver） |
 | `mode` | `dry-run-only`（既定。検査・検証ビルド・`cargo publish --dry-run` のみ） / `publish`（実公開） |
 | `expected_sha` | 承認したコミットの 40 桁 SHA（小文字）。`publish` では必須で、実行コミットと一致しなければ止まる。`dry-run-only` でも指定すれば照合する |
@@ -1674,11 +1674,48 @@ SEARCH-10 の評価指標を、決定的合成コーパス（正解不在クエ�
 `all` で一部だけ公開済みのときは、残りだけを検査・公開し、公開済みのものは index の `cksum` がこの実行の
 パッケージと一致する場合に限り飛ばす（一致しなければ公開せずに止まる）。
 
-publish ジョブは Environment `crates-io-release` の承認ゲートを通る。トークンは secret
-`CARGO_REGISTRY_TOKEN` を `release.yml` が `secrets:` で名指しして渡し、呼ばれる側は公開ステップにだけ
-注入する（現状は Organization secret。同名の environment secret を置けば publish ジョブではそちらが優先される）。
-Environment の required reviewers と secret の設定はオーナー作業。`wire-server` 単体の公開・dry-run は engine の同じ版が crates.io に
-無い間は依存解決で失敗するため、初回は `all` を使う。
+publish ジョブは Environment `crates-io-release` の承認ゲート（required reviewers と、`main` だけを許す
+deployment branch policy）を通る。認証は crates.io の Trusted Publishing（`auth: oidc`）で、publish ジョブが
+GitHub の OIDC トークンを crates.io の短期トークンに交換して公開する。長期の API トークン
+（`CARGO_REGISTRY_TOKEN`）は使わず、`release.yml` は `secrets:` を渡さない。crates.io 側には 2 クレートとも
+Repository `Fandhe-AI/fandhe-db`・Workflow `release.yml`・Environment `crates-io-release` で登録してあり
+（Fandhe-AI/actions#420）、ファイル名か environment 名を変えると照合に失敗する。Environment の保護ルールと
+crates.io の登録はオーナー作業。`wire-server` 単体の公開・dry-run は engine の同じ版が crates.io に
+無い間は依存解決で失敗するため、新しい版の公開は `all` を使う。
+
+切り替えの後に残る長期トークンの経路はオーナー作業で閉じる（どちらも本リポジトリの変更では閉じられない）。
+
+- Organization secret の `CARGO_REGISTRY_TOKEN` は、`release.yml` が使わなくなった後も本リポジトリの workflow から
+  読める。environment の保護を通らない公開の経路になるため、他のリポジトリの移行と合わせて secret の削除と
+  トークンの失効を行う（Fandhe-AI/actions#422）
+- 最初の OIDC での公開が通ったら、2 クレートとも crates.io の Settings で「Require trusted publishing for all new
+  versions」を有効にし、API トークンでの公開を拒否させる（新しいクレートの初回公開には影響しない）
+
+#### 新しいクレートの初回公開
+
+Trusted Publishing は crates.io に既にあるクレートにしか登録できない。workspace に公開対象のクレートを
+足したときは、その最初の版だけを所有者が手元から API トークンで公開し、その後に登録する。`release.yml` には
+トークンの経路を残さない（未登録のクレートは `mode: publish` の公開が拒否される。`all` では依存順で先の
+クレートだけが公開された状態で止まりうるので、登録が済むまで `mode: publish` を使わない）。
+
+1. クレートを足す PR で `release.yml` の `crate` の choice に足し、main にマージする
+2. `main` から、`expected_sha` に main の SHA を入れて `mode: dry-run-only` で実行し、成功を確かめる
+   （dry-run-only は OIDC を使わないので、未公開のクレートでも通る）
+3. 所有者が、手順 2 の run の SHA を新しい作業ツリー（`git worktree add --detach <dir> <SHA>`。既存の作業ツリーは
+   使わない）に checkout し、所有者本人の API トークンで手元から公開する。具体的な手順と確認項目は
+   Fandhe-AI/fandhe-frontend の `docs/ci/version-bump-publish-order-gap.md` §11 C に倣う
+   - トークンはスコープ `publish-new`（crate scope を使えるならそのクレート名だけ）・有効期限は選べる最短にし、
+     公開の直後に crates.io の API Tokens 画面で revoke する
+   - トークンはコマンドラインに書かず（シェル履歴・`ps` に残るため）、`export` せずに公開の 1 回のコマンドにだけ渡す
+   - 公開の前に、手元で作った `.crate` の sha256 が手順 2 の package ジョブのログの `crates-release-sha256` の値と
+     一致すること、作業ツリーの親や `~/.cargo` の Cargo 設定・`CARGO_*` / `RUSTC_WRAPPER` 等の環境変数が公開に
+     作用しないことを確かめる
+   - 公開の後に、sparse index（`https://index.crates.io/<2 文字>/<2 文字>/<crate>`）の当該版の `cksum` が
+     同じ sha256 と一致することを確かめる。一致しなければ取り消せないので、yank するかを所有者が判断する
+4. crates.io のそのクレートの Settings → Trusted Publishing に、Repository owner `Fandhe-AI`・Repository name
+   `fandhe-db`・Workflow filename `release.yml`・Environment name `crates-io-release` を登録する（手順と確かめ方は
+   Fandhe-AI/actions の `docs/crates-release.md` §12.3・§12.4）
+5. 2 回目以降の版は `release.yml` で公開する
 
 ### issue 本文のビヘイビア ID 節の同期（`.github/workflows/sync-issue-behavior-ids.yml`）
 
