@@ -8061,15 +8061,10 @@ impl EngineCore {
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         prepared: &PreparedSql,
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
-        // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は SCHEMA DDL 後でも writer で解決する。
+        // `schema_added` のみの Tx（Issue #3749・#4033）と SCHEMA の USAGE の DDL だけの Tx（Issue #4040）は、
+        // SCHEMA DDL 後でも未修飾名を共有 write txn で解決する（CTAS・一時表の作成は除く）。
         if let Some(src) = Self::schema_added_path_src(txn, &prepared.tokens)? {
             return Ok(Some(src));
-        }
-        // SCHEMA の USAGE の DDL だけの Tx は、未修飾名の解決を共有 write txn で行う（Issue #4040）。
-        if txn.ddl_schema_usage_only() {
-            if let Some(src) = Self::schema_added_path_src(txn, &prepared.tokens)? {
-                return Ok(Some(src));
-            }
         }
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
