@@ -1,5 +1,6 @@
 //! `benches/harness/sql_c1.rs`（TASK-83 の SQL 文字列組み立て）と
-//! `benches/harness/env_report.rs`（実行環境記録）の回帰テスト。
+//! `benches/harness/env_report.rs`（実行環境記録）の回帰テスト。e2e は `sql_c1_bench.rs` と
+//! 同じ参照オラクル（`harness::scalar_reference::top_k_ids_cosine_scalar`）で照合する。
 //!
 //! 対象ビヘイビア: なし（基盤タスク。`sql_c1_bench.rs` は時間依存のためこのテストからは
 //! 実行しない。`tests/bench_accept.rs`・`tests/batch_accept.rs` と同様、実測タイマーに
@@ -15,6 +16,7 @@
 mod harness;
 
 use harness::env_report::EnvReport;
+use harness::scalar_reference::{top_k_ids_cosine_scalar, top_k_ids_scalar};
 use harness::sql_c1::{
     c1_statement, c1_where_statement, render_ab_line, render_p95_line, render_recall_line,
     resolve_verbose, vector_literal, SqlC1Error, MAX_VECTOR_LITERAL_BYTES,
@@ -181,7 +183,7 @@ mod e2e {
     use super::*;
     use engine::catalog::{ColumnDef, ColumnType, TableSchema};
     use engine::core::EngineCore;
-    use engine::kernel::{cosine_top_k, CosineSearchInput, CpuScalarProvider};
+    use engine::kernel::CpuScalarProvider;
     use engine::policy::PolicyContext;
     use engine::row_codec::Value;
     use engine::storage::{Storage, Visibility};
@@ -205,6 +207,9 @@ mod e2e {
             (4, [0.0, 0.0, 1.0]),
             (5, [0.5, 0.5, 0.0]),
             (6, [-1.0, 0.0, 0.0]),
+            // ノルムが大きく向きのずれた行。内積では首位、コサイン距離では上位 3 件の外になる
+            // （オラクルの距離の取り違えを検出する）。
+            (7, [10.0, 12.0, 0.0]),
         ];
         let ctx = PolicyContext::new("tenant-a").expect("valid tenant");
         for (id, emb) in &corpus {
@@ -239,20 +244,17 @@ mod e2e {
 
         let ids: Vec<u64> = corpus.iter().map(|(id, _)| *id).collect();
         let flat: Vec<f32> = corpus.iter().flat_map(|(_, e)| e.iter().copied()).collect();
-        // 参照オラクルは `<=>` のコサイン距離（SQL-33・Issue #1991）と同じ規約の
-        // `kernel::cosine_top_k`（距離昇順・同点 id 昇順）を直接呼ぶ。
-        let expected: Vec<u64> = cosine_top_k(CosineSearchInput {
-            ids: &ids,
-            vectors: &flat,
-            row_norms_sq: None,
-            dim: 3,
-            query: &query,
-            k: 3,
-        })
-        .expect("reference search succeeds")
-        .into_iter()
-        .map(|hit| hit.id)
-        .collect();
+        // 参照オラクルは `sql_c1_bench.rs` と同じ `top_k_ids_cosine_scalar`（`<=>` のコサイン
+        // 距離の昇順・同点 id 昇順。SQL-1・SQL-33）を使い、ベンチとテストの基準をずらさない。
+        let expected =
+            top_k_ids_cosine_scalar(&ids, &flat, 3, &query, 3).expect("reference search succeeds");
+        assert_eq!(expected, vec![1, 2, 5]);
+        let inner_product =
+            top_k_ids_scalar(&ids, &flat, 3, &query, 3).expect("reference search succeeds");
+        assert_ne!(
+            inner_product, expected,
+            "corpus must separate the inner-product order from the cosine-distance order"
+        );
 
         // 集合ではなく順序込みで比較する。C1 テンプレートは `ORDER BY <=> ... LIMIT k` の
         // 距離昇順を契約しており、集合比較では順序の退行を検知できないため。上記 corpus は

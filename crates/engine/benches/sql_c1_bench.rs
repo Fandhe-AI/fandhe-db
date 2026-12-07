@@ -9,6 +9,8 @@
 //! - 専有環境: 自動判定できないため `BENCH_DEDICATED_ENV=1` の run でのみ宣言を記録する
 //!   （[`dedicated_env_attested_from_env`]）。未設定の run は条件7 の判定対象から明示的に
 //!   除外する（silent skip にしない）。
+//! - Recall@20: SQL 表層の結果を、`<=>` と同じコサイン距離のスカラー総当たり
+//!   （[`harness::scalar_reference::top_k_ids_cosine_scalar`]。SQL-1・SQL-33）の Top-20 と比べる。
 //! - 基準: `BENCH_SQL_C1_MAX_P95_MS`・`BENCH_SQL_C1_MIN_RECALL` から注入する。出所が
 //!   異なるため `simd_bench.rs` の基準は流用せず、ハードコードもしない
 //!   （`.claude/rules/spec-confidentiality.md`）。
@@ -32,6 +34,7 @@ use harness::accept::{
 use harness::env_report::EnvReport;
 use harness::protocol::{run, MeasurementConfig};
 use harness::rng::DeterministicRng;
+use harness::scalar_reference::top_k_ids_cosine_scalar;
 use harness::sql_c1::{
     c1_statement, render_ab_line, render_p95_line, render_recall_line, resolve_verbose,
     vector_literal,
@@ -39,7 +42,6 @@ use harness::sql_c1::{
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::{EngineCore, VectorCore};
-use engine::kernel::{CpuScalarProvider, SearchInput, SearchProvider};
 use engine::policy::PolicyContext;
 use engine::search_engine;
 use engine::storage::{RowInput, Storage, Visibility};
@@ -161,7 +163,7 @@ fn main() {
 
     let ctx = PolicyContext::new(TENANT_ID).expect("valid tenant id");
     let mut rng = DeterministicRng::new(1);
-    // 参照実装（`CpuScalarProvider`）比較用に、投入した id・平坦化済みベクトルを
+    // 参照実装（`top_k_ids_cosine_scalar`）比較用に、投入した id・平坦化済みベクトルを
     // 手元にも保持する（`EngineCore` は `Storage` を外へ出さない一方向設計のため。
     // `tests/sql_surface.rs` と同じ流儀）。
     let mut ids: Vec<u64> = Vec::with_capacity(ROW_COUNT);
@@ -243,8 +245,7 @@ fn main() {
         )
     );
 
-    // --- Recall@20: SQL 表層 C1 vs CpuScalarProvider 参照実装 ---
-    let reference = CpuScalarProvider;
+    // --- Recall@20: SQL 表層 C1 vs コサイン距離のスカラー総当たり参照 ---
     let mut recalls = Vec::with_capacity(RECALL_QUERY_COUNT);
     for _ in 0..RECALL_QUERY_COUNT {
         let query = rng.next_vector(DIM);
@@ -252,18 +253,8 @@ fn main() {
         let sql = c1_statement(TABLE, COLUMN, &literal, TOP_K)
             .expect("well-formed C1 statement from validated identifiers");
 
-        let expected: Vec<u64> = reference
-            .search(SearchInput {
-                ids: &ids,
-                vectors: &flat_vectors,
-                dim: DIM as u32,
-                query: &query,
-                k: TOP_K,
-            })
-            .expect("reference search must succeed for well-formed synthetic input")
-            .into_iter()
-            .map(|hit| hit.id)
-            .collect();
+        let expected: Vec<u64> = top_k_ids_cosine_scalar(&ids, &flat_vectors, DIM, &query, TOP_K)
+            .expect("reference search must succeed for well-formed synthetic input");
         let actual: Vec<u64> = core
             .execute_sql(&ctx, &sql)
             .expect("execute_sql must succeed for well-formed synthetic C1 query")

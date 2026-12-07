@@ -1,5 +1,5 @@
 //! `benches/harness/scalar_reference.rs`（真のスカラー逐次和による Top-k 総当たり
-//! 参照。Issue #177）の回帰テスト。
+//! 参照。内積版は Issue #177、コサイン距離版は SQL-1・SQL-33）の回帰テスト。
 //!
 //! `simd_bench.rs` 自体は時間依存のためこのテストからは実行しない
 //! （`tests/bench_accept.rs` と同様、実測タイマーに依存しない判定ロジックのみを
@@ -14,10 +14,12 @@
 mod harness;
 
 use harness::rng::DeterministicRng;
-use harness::scalar_reference::top_k_ids_scalar;
+use harness::scalar_reference::{top_k_ids_cosine_scalar, top_k_ids_scalar};
 use harness::stats::BenchError;
 
-use engine::kernel::{CpuScalarProvider, SearchInput, SearchProvider};
+use engine::kernel::{
+    cosine_top_k, CosineSearchInput, CpuScalarProvider, SearchInput, SearchProvider,
+};
 
 const DIM: usize = 4;
 
@@ -137,5 +139,106 @@ fn rejects_vectors_length_mismatch() {
     let query: Vec<f32> = vec![1.0, 0.0];
 
     let err = top_k_ids_scalar(&ids, &vectors, 2, &query, 1).unwrap_err();
+    assert!(matches!(err, BenchError::ProtocolViolation(_)));
+}
+
+// --- top_k_ids_cosine_scalar（SQL-1・SQL-33 の `<=>` 参照） ---
+
+#[test]
+fn cosine_matches_kernel_cosine_top_k_on_deterministic_random_input() {
+    let mut rng = DeterministicRng::new(11);
+    let ids: Vec<u64> = (0..64).collect();
+    let mut vectors = Vec::with_capacity(64 * DIM);
+    for _ in 0..64 {
+        vectors.extend(rng.next_vector(DIM));
+    }
+    let query = rng.next_vector(DIM);
+
+    let expected: Vec<u64> = cosine_top_k(CosineSearchInput {
+        ids: &ids,
+        vectors: &vectors,
+        row_norms_sq: None,
+        dim: DIM as u32,
+        query: &query,
+        k: 5,
+    })
+    .expect("cosine search must succeed for well-formed input")
+    .into_iter()
+    .map(|hit| hit.id)
+    .collect();
+
+    let actual =
+        top_k_ids_cosine_scalar(&ids, &vectors, DIM, &query, 5).expect("well-formed input");
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn cosine_ranks_by_direction_not_by_inner_product() {
+    // id=3 はノルムが大きく内積では首位だが、向きのずれでコサイン距離は最も遠い。
+    let ids: Vec<u64> = vec![1, 2, 3];
+    let vectors: Vec<f32> = vec![1.0, 0.0, 0.9, 0.1, 10.0, 12.0];
+    let query: Vec<f32> = vec![1.0, 0.0];
+
+    let cosine = top_k_ids_cosine_scalar(&ids, &vectors, 2, &query, 3).expect("well-formed input");
+    assert_eq!(cosine, vec![1, 2, 3]);
+    let inner_product = top_k_ids_scalar(&ids, &vectors, 2, &query, 3).expect("well-formed input");
+    assert_eq!(inner_product, vec![3, 1, 2]);
+}
+
+#[test]
+fn cosine_ties_break_by_ascending_id_and_ignore_norm() {
+    // 同じ向きはノルムによらず同距離で、id 昇順に並ぶ。
+    let ids: Vec<u64> = vec![30, 10, 20];
+    let vectors: Vec<f32> = vec![2.0, 0.0, 1.0, 0.0, 4.0, 0.0];
+    let query: Vec<f32> = vec![1.0, 0.0];
+
+    let actual = top_k_ids_cosine_scalar(&ids, &vectors, 2, &query, 3).expect("well-formed input");
+    assert_eq!(actual, vec![10, 20, 30]);
+}
+
+#[test]
+fn cosine_places_zero_norm_rows_last_and_counts_them_toward_k() {
+    // ゼロノルム行の距離は NaN で、全数値より後ろ・NaN 同士は id 昇順（`cosine_top_k` と同じ）。
+    let ids: Vec<u64> = vec![5, 1, 2, 3];
+    let vectors: Vec<f32> = vec![0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let query: Vec<f32> = vec![1.0, 0.0];
+
+    let actual = top_k_ids_cosine_scalar(&ids, &vectors, 2, &query, 4).expect("well-formed input");
+    assert_eq!(actual, vec![3, 1, 2, 5]);
+    let kernel: Vec<u64> = cosine_top_k(CosineSearchInput {
+        ids: &ids,
+        vectors: &vectors,
+        row_norms_sq: None,
+        dim: 2,
+        query: &query,
+        k: 4,
+    })
+    .expect("cosine search must succeed for well-formed input")
+    .into_iter()
+    .map(|hit| hit.id)
+    .collect();
+    assert_eq!(kernel, actual);
+    let truncated =
+        top_k_ids_cosine_scalar(&ids, &vectors, 2, &query, 3).expect("well-formed input");
+    assert_eq!(truncated, vec![3, 1, 2]);
+}
+
+#[test]
+fn cosine_boundary_and_length_validation() {
+    let ids: Vec<u64> = vec![1, 2];
+    let vectors: Vec<f32> = vec![1.0, 0.0, 0.0, 1.0];
+    let query: Vec<f32> = vec![1.0, 0.0];
+
+    assert!(top_k_ids_cosine_scalar(&ids, &vectors, 2, &query, 0)
+        .expect("well-formed input")
+        .is_empty());
+    assert_eq!(
+        top_k_ids_cosine_scalar(&ids, &vectors, 2, &query, 10).expect("well-formed input"),
+        vec![1, 2]
+    );
+
+    let err = top_k_ids_cosine_scalar(&ids, &vectors, 2, &[1.0, 0.0, 0.0], 1).unwrap_err();
+    assert!(matches!(err, BenchError::ProtocolViolation(_)));
+    let err = top_k_ids_cosine_scalar(&ids, &vectors[..2], 2, &query, 1).unwrap_err();
     assert!(matches!(err, BenchError::ProtocolViolation(_)));
 }
