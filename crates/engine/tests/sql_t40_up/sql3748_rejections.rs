@@ -169,19 +169,23 @@ fn guarded_and_removed_combinations_stay_closed() {
     assert_eq!(got, closed(SCHEMA_TEXT));
 }
 
-/// `current_schema()`・`current_schemas()` を内側に持つ `INSERT ... SELECT`・`EXPLAIN [ANALYZE] INSERT ... SELECT` も、
-/// 確定済みカタログの古い答えを返さないよう固定文言の `0A000` で拒否する。
-// tracked: #3700
+/// `current_schema()`・`current_schemas()` を内側に持つ `INSERT ... SELECT`・`EXPLAIN [ANALYZE] INSERT ... SELECT` は、
+/// autocommit で先に SCHEMA を確定させた世界と同じ結果で受理する（Issue #4037）。
 #[test]
-fn schema_functions_inside_insert_select_are_closed() {
+fn schema_functions_inside_insert_select_match_the_autocommit_world() {
+    use crate::sql3748_common::{run_world, Entry, World};
     for stmt in [
         "INSERT INTO t (id, body) SELECT 9, current_schema()",
         "INSERT INTO t (id, body) SELECT 9, current_schemas(false)::text",
         "EXPLAIN INSERT INTO t (id, body) SELECT 9, current_schema()",
         "EXPLAIN ANALYZE INSERT INTO t (id, body) SELECT 9, current_schema()",
     ] {
-        let got = run("sql3748-fn", &["CREATE SCHEMA s"], stmt, false);
-        assert_eq!(got, closed(SCHEMA_TEXT), "{stmt}");
+        let stmts = ["SET search_path = s, public", stmt];
+        let after = ["SELECT id, body FROM t WHERE id = 9"];
+        let o = run_world("sql3748-fn", World::Oracle, Entry::Simple, &stmts, &after);
+        let t = run_world("sql3748-fn", World::Target, Entry::Simple, &stmts, &after);
+        assert_eq!(o, t, "{stmt}");
+        assert!(t[1].ends_with("[InTransaction]"), "{stmt}: {t:?}");
     }
 }
 

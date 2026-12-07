@@ -386,11 +386,7 @@ fn a_bound_role_without_usage_matches_the_autocommit_world() {
         }
         out
     };
-    // 文言の `s.t` が `t` と出る差は表示用の逆引きの差（`sql3748_matrix.rs` のコメント）。SQLSTATE と Tx の状態は一致させる。
-    let oracle: Vec<String> = run(World::Oracle)
-        .iter()
-        .map(|l| l.replace("undefined table: s.t", "undefined table: t"))
-        .collect();
+    let oracle = run(World::Oracle);
     let target = run(World::Target);
     // Target の先頭は `CREATE SCHEMA` の応答。以降を比べる。
     assert_eq!(

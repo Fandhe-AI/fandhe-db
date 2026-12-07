@@ -172,16 +172,8 @@ impl EngineCore {
         // 本体の実行がセッションを可変借用するため、束縛・畳み込みにはレジストリの複製を使う
         // （本体は DDL を実行できず、実行中にレジストリは変わらない）。
         let udfs = session.udfs().clone();
-        // `current_schema` 系を含む文だけ SCHEMA の実在を照会する（`execute_validated_in_session` と同じ）。
-        let _schema_fn = if crate::sql::const_select::uses_schema_fn(validated) {
-            let probe = |schema: &str| self.schema_visible_for(ctx, session, schema);
-            let values = crate::sql::search_path::resolve_schema_functions(session, &probe)?;
-            Some(crate::sql::search_path::SchemaFnScope::enter(
-                crate::sql::search_path::SchemaFnMode::Values(values),
-            ))
-        } else {
-            None
-        };
+        let writer = EngineCore::schema_added_writer(txn)?;
+        let _schema_fn = self.enter_schema_fn_scope(ctx, session, validated, writer)?;
         let mut host = RoutineCallHost {
             core: self,
             ctx,
