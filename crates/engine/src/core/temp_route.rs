@@ -843,19 +843,9 @@ impl EngineCore {
         usage_writer: Option<&redb::WriteTransaction>,
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let gate_reached = std::cell::Cell::new(false);
-        // SCHEMA の USAGE の DDL だけの Tx は、未修飾名の解決と表の権限を共有 write txn で判定する
-        // （CTAS・一時表の作成は除く。簡易クエリの `schema_added_path_src` と同条件）。呼び出し側が渡した
-        // `path_src`（`schema_added` のみの Tx の writer）があればそれを優先する。
-        let path_src = match path_src {
-            Some(src) => Some(src),
-            None => match usage_writer {
-                Some(w) => match crate::sql::lexer::tokenize_with_params(sql) {
-                    Ok(t) if !Self::is_ctas_or_temp_create(&t) => Some(super::PathSnap::Writer(w)),
-                    _ => None,
-                },
-                None => None,
-            },
-        };
+        // 未修飾名の解決の読み取り源は呼び出し側が決める（`schema_added` のみの Tx と SCHEMA の USAGE の DDL だけの Tx は
+        // `schema_added_path_src` が共有 write txn を渡す。CTAS・一時表の作成は除く）。表の権限は USAGE の DDL だけの Tx
+        // なら共有 write txn で判定する。
         let acl_src = match usage_writer {
             Some(w) => crate::sql::privilege_gate::read::AclSource::Writer(w),
             None => crate::sql::privilege_gate::read::AclSource::Latest,
