@@ -161,8 +161,11 @@ pub fn spawn_server(listener: UnixListener, core: Arc<EngineCore>) -> std::io::R
                 let spawned = std::thread::Builder::new()
                     .name("backup-socket-conn".into())
                     .spawn(move || {
-                        let _slot = slot;
-                        handle(conn, &core);
+                        handle(&conn, &core);
+                        // 枠を先に戻してから close する。クライアントは close（EOF）を見て次の接続へ進むため、
+                        // 逆順だと枠が未解放のまま次の接続が上限超過として応答なしで捨てられうる。
+                        drop(slot);
+                        drop(conn);
                     });
                 // スレッドを作れなかった場合、クロージャごと slot が落ちて数が戻る。
                 let _ = spawned;
@@ -172,18 +175,18 @@ pub fn spawn_server(listener: UnixListener, core: Arc<EngineCore>) -> std::io::R
 }
 
 /// 1 接続を処理する。要求を読み、検証し、書き出し、応答 1 行を返す。
-fn handle(conn: UnixStream, core: &EngineCore) {
+fn handle(conn: &UnixStream, core: &EngineCore) {
     if conn.set_write_timeout(Some(RESPONSE_TIMEOUT)).is_err() {
         return;
     }
-    let (code, msg) = match read_request(&conn) {
+    let (code, msg) = match read_request(conn) {
         Ok(Request::Snapshot(out)) => backup_opt::classify(&core.export_snapshot(&out)),
         Ok(Request::Incremental { base, out }) => {
             incremental_opt::classify(&core.export_incremental(&base, &out))
         }
         Err(m) => (EXIT_USAGE, m.to_string()),
     };
-    let mut w = &conn;
+    let mut w = conn;
     let _ = w.write_all(format!("{code} {msg}\n").as_bytes());
 }
 
