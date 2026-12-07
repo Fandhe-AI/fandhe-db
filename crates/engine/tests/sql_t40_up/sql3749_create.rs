@@ -206,8 +206,7 @@ fn creations_have_the_expected_absolute_results() {
 }
 
 /// 失敗した文は Tx を `Failed` にし、COMMIT は `25P02` で、`CREATE SCHEMA` ごと巻き戻る（部分適用が残らない）。
-/// オラクルの世界は `s` が確定済みで食い違うため、SQLSTATE と巻き戻りの絶対値で固定する。
-// tracked: #3700
+/// オラクルの世界は `s` が確定済みで食い違うため、SQLSTATE と巻き戻りの絶対値で固定する（拡張クエリも簡易クエリと同じ `42P07`）。
 #[test]
 fn a_failed_creation_fails_the_tx_and_leaves_nothing() {
     let ct = format!("CREATE TABLE s.t {T_DEF}");
@@ -220,13 +219,8 @@ fn a_failed_creation_fails_the_tx_and_leaves_nothing() {
             &[&ct, &ct],
             &["SELECT id FROM s.t"],
         );
-        let code = if entry == Entry::Simple {
-            "42P07|"
-        } else {
-            "0A000|"
-        };
         assert!(
-            o[1].starts_with(code) && o[1].ends_with("[Failed]"),
+            o[1].starts_with("42P07|") && o[1].ends_with("[Failed]"),
             "{o:?}"
         );
         assert!(o[2].starts_with("COMMIT 25P02|"), "{o:?}");
@@ -248,12 +242,11 @@ fn a_failed_creation_fails_the_tx_and_leaves_nothing() {
     }
 }
 
-/// 拡張クエリは、SCHEMA 配下の関係を 1 つ作った後の Execute を固定文言の `0A000` で閉じたままにする（#3607 の印）。
-// tracked: #4033
+/// 拡張クエリは、SCHEMA 配下の関係を 1 つ作った後の Execute も簡易クエリと同じく受理する（#3607 の印。Issue #4033）。
 #[test]
-fn extended_execute_stays_closed_after_the_first_creation() {
+fn extended_execute_stays_open_after_the_first_creation() {
     let o = run_world(
-        "sql3749-ext-closed",
+        "sql3749-ext-open",
         World::Target,
         Entry::Extended,
         &[
@@ -264,10 +257,6 @@ fn extended_execute_stays_closed_after_the_first_creation() {
         &[],
     );
     assert!(o[0].starts_with("CreateTable"), "{o:?}");
-    // Describe の段で閉じるため Tx は `Failed` にならない（Parse の失敗と同じ）。
-    assert!(o[1].starts_with("0A000|"), "{o:?}");
-    assert!(
-        o[2].starts_with("0A000|") && o[2].ends_with("[Failed]"),
-        "{o:?}"
-    );
+    assert_eq!(o[1], "rows [] [InTransaction]", "{o:?}");
+    assert!(o[2].starts_with("CreateTable"), "{o:?}");
 }

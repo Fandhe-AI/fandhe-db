@@ -103,10 +103,6 @@ fn assert_state(t_state: &str, o_state: &str, failed: bool, base: &str, tag: &st
     }
 }
 
-fn is_create(d: &Ddl) -> bool {
-    d.name.starts_with("create_")
-}
-
 fn base_state() -> String {
     state(&world("sql4029-base", false).0, "alice")
 }
@@ -118,9 +114,6 @@ fn follow_statements_match_oracle() {
     for d in DDLS.iter().filter(|d| d.name != "drop_index") {
         for follow in FOLLOWS {
             for entry in [Entry::Simple, Entry::Ext, Entry::ExtBefore] {
-                if is_create(d) && entry != Entry::Simple {
-                    continue;
-                }
                 let t = follow_run(d, follow, entry, true);
                 let o = follow_run(d, follow, entry, false);
                 let tag = format!("{} | {follow} | {entry:?}", d.name);
@@ -133,28 +126,7 @@ fn follow_statements_match_oracle() {
     }
 }
 
-const CLOSED_CREATED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after creating a relation inside a schema in a transaction block yet [Failed]";
 const CLOSED_DDL: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed]";
-
-/// 索引の作成の後の拡張クエリは固定文言で閉じる（簡易クエリは受理。上のテストが固定する）。
-// tracked: #3700
-#[test]
-fn extended_follow_after_create_index_is_closed() {
-    let base = base_state();
-    for d in DDLS.iter().filter(|d| is_create(d)) {
-        for follow in FOLLOWS {
-            for entry in [Entry::Ext, Entry::ExtBefore] {
-                let t = follow_run(d, follow, entry, true);
-                let o = follow_run(d, follow, entry, false);
-                let tag = format!("{} | {follow} | {entry:?}", d.name);
-                assert_eq!(t[1], CLOSED_CREATED, "{tag}");
-                assert!(t[2].starts_with("25P02"), "{tag}: {}", t[2]);
-                assert_eq!(t[3], base, "{tag}: nothing committed");
-                assert!(!o[0].starts_with("0A000"), "{tag}: oracle accepts");
-            }
-        }
-    }
-}
 
 /// `DROP INDEX` の後の非 DDL 文は、どの入口でも固定文言で閉じる。名前・存在・件数を含まない。
 // intentional: docs/design/explicit-transaction.md

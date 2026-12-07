@@ -277,22 +277,17 @@ fn follow_statements_per_entry_match_the_documented_matrix() {
     }
 }
 
-/// 索引の作成の後の拡張クエリは固定文言で閉じる（簡易クエリは受理）。
-// tracked: #3700
+/// 索引の作成の後の拡張クエリも、簡易クエリと同じく受理する（Issue #4033）。
 #[test]
-fn extended_follow_after_create_index_is_closed() {
+fn extended_follow_after_create_index_is_accepted() {
     for ddl in [
         "CREATE INDEX i2 ON s.t (body);",
         "CREATE UNIQUE INDEX u ON s.t (id);",
     ] {
         let [s, e, b] = follow_traces(ddl);
         assert_eq!(s, "SELECT 2|T", "{ddl}");
-        for t in [&e, &b] {
-            assert!(
-                t.starts_with("ERR 0A000") && t.ends_with("|E"),
-                "{ddl}: {t}"
-            );
-        }
+        assert_eq!(e, s, "{ddl}");
+        assert_eq!(b, s, "{ddl}");
     }
 }
 

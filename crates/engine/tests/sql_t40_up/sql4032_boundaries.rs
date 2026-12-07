@@ -110,10 +110,9 @@ fn uncommitted_writes_are_invisible_and_never_reach_the_generation_cache() {
     );
 }
 
-/// 拡張クエリの Parse・Describe・Bind・Execute は、表・型のどちらを作った Tx でも固定文言の `0A000`。
-// tracked: #4033
+/// 拡張クエリの Parse・Describe・Bind・Execute は、表・型のどちらを作った Tx でも簡易クエリと同じく受理する（Issue #4033）。
 #[test]
-fn extended_queries_stay_closed_for_table_and_type_creations() {
+fn extended_queries_are_accepted_for_table_and_type_creations() {
     for ddls in [DDL_TABLE, DDL_TYPE_ONLY] {
         for stmt in [
             "SELECT id, body FROM t",
@@ -129,7 +128,16 @@ fn extended_queries_stay_closed_for_table_and_type_creations() {
                 &[PATH_FIRST, stmt],
                 &[],
             );
-            assert!(o[1].starts_with(FIXED), "{ddls:?} {stmt}: {o:?}");
+            let simple = run_pop(
+                "sql4033-ext-simple",
+                World::Target,
+                Entry::Simple,
+                ddls,
+                &[PATH_FIRST, stmt],
+                &[],
+            );
+            assert_eq!(o, simple, "{ddls:?} {stmt}");
+            assert!(!o[1].contains("[Failed]"), "{ddls:?} {stmt}: {o:?}");
             assert!(!o[1].contains('#'), "{o:?}");
         }
     }

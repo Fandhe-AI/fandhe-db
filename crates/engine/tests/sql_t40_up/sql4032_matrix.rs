@@ -7,7 +7,7 @@
 use crate::sql4032_common::*;
 
 /// (名前, 作成, 先に流す `SET`, 検査する文, 最後の文の表示に含まれる絶対値)
-type Case = (
+pub(crate) type Case = (
     &'static str,
     &'static [&'static str],
     &'static str,
@@ -15,12 +15,12 @@ type Case = (
     &'static str,
 );
 
-const AFTER: &[&str] = &[
+pub(crate) const AFTER: &[&str] = &[
     "SELECT id, body FROM t ORDER BY id",
     "SELECT id, body FROM s0.t ORDER BY id",
 ];
 
-const CASES: &[Case] = &[
+pub(crate) const CASES: &[Case] = &[
     (
         "select-first",
         DDL_TABLE,

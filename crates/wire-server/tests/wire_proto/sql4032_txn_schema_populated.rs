@@ -147,10 +147,9 @@ fn populated_tx_accepts_select_dml_and_explain_over_the_wire() {
     assert_eq!(count_rows(&mut bob, "SELECT id FROM s.t LIMIT 100;"), 1);
 }
 
-/// 拡張クエリの Execute は固定文言の `0A000`（エラーの SQLSTATE を固定する）。
-// tracked: #4033
+/// 拡張クエリの Execute は簡易クエリと同じく受理し、`search_path` の先頭の `s.t` の行だけを返す（Issue #4033）。
 #[test]
-fn populated_tx_extended_execute_stays_closed_over_the_wire() {
+fn populated_tx_extended_execute_is_accepted_over_the_wire() {
     let (core, _g) = new_core();
     let (mut alice, mut bob, _carol) = connect_three(core);
     seed(&mut alice, &mut bob);
@@ -162,23 +161,26 @@ fn populated_tx_extended_execute_stays_closed_over_the_wire() {
         "CREATE TABLE",
         b'T',
     );
+    expect_tag(&mut alice, "SET search_path = s, public;", "SET", b'T');
+    expect_tag(
+        &mut alice,
+        "INSERT INTO s.t (id, body) VALUES (42, 'x');",
+        "INSERT 0 1",
+        b'T',
+    );
     send_length_prefixed_message(&mut alice, b'P', &parse_body("q1", "SELECT id FROM t", 0));
     send_length_prefixed_message(&mut alice, b'B', &bind_body("p1", "q1"));
     send_length_prefixed_message(&mut alice, b'E', &execute_body("p1", 0));
     send_length_prefixed_message(&mut alice, b'S', b"");
-    let mut closed = false;
+    let mut rows = 0;
     loop {
         let (kind, body) = read_message(&mut alice);
         match kind {
-            b'E' => {
-                let text = String::from_utf8_lossy(&body).to_string();
-                assert!(text.contains("0A000"), "{text}");
-                assert!(!text.contains('#'), "{text}");
-                closed = true;
-            }
+            b'E' => panic!("{}", String::from_utf8_lossy(&body)),
+            b'D' => rows += 1,
             b'Z' => break,
             _ => {}
         }
     }
-    assert!(closed);
+    assert_eq!(rows, 1);
 }

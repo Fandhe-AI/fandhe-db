@@ -150,7 +150,7 @@ const CASES: &[Case] = &[
             "CREATE TRIGGER g3 AFTER INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION rec2()",
         ],
         want_commit: r##"CreateTable(CreateTableOutcome) [InTransaction] | 0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed] | 25P02: current transaction is aborted, commands ignored until end of transaction block [Failed] | COMMIT => 25P02: current transaction is aborted, commands ignored until end of transaction block [Failed]"##,
-        want_ext: r##"CreateTable(CreateTableOutcome) [InTransaction] | 0A000: not supported inside an explicit transaction: this statement is not supported after creating a relation inside a schema in a transaction block yet [Failed] | 25P02: current transaction is aborted, commands ignored until end of transaction block [Failed] | COMMIT => 25P02: current transaction is aborted, commands ignored until end of transaction block [Failed]"##,
+        want_ext: r##"CreateTable(CreateTableOutcome) [InTransaction] | 0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed] | 25P02: current transaction is aborted, commands ignored until end of transaction block [Failed] | COMMIT => 25P02: current transaction is aborted, commands ignored until end of transaction block [Failed]"##,
     },
     Case {
         name: "create_function_same_name_as_carol",
@@ -172,7 +172,7 @@ const CASES: &[Case] = &[
             "DROP FUNCTION s.f()",
         ],
         want_commit: r##"CreateTable(CreateTableOutcome) [InTransaction] | GrantRevoke(GrantRevokeOutcome { is_revoke: false, is_role: false, warning: None }) [InTransaction] | DropFunction(DropFunctionOutcome { skipped: false }) [InTransaction] | COMMIT => Commit [Idle]"##,
-        want_ext: r##"CreateTable(CreateTableOutcome) [InTransaction] | GrantRevoke(GrantRevokeOutcome { is_revoke: false, is_role: false, warning: None }) [InTransaction] | 0A000: not supported inside an explicit transaction: this statement is not supported after creating a relation inside a schema in a transaction block yet [Failed] | COMMIT => 25P02: current transaction is aborted, commands ignored until end of transaction block [Failed]"##,
+        want_ext: r##"CreateTable(CreateTableOutcome) [InTransaction] | GrantRevoke(GrantRevokeOutcome { is_revoke: false, is_role: false, warning: None }) [InTransaction] | DropFunction(DropFunctionOutcome { skipped: false }) [InTransaction] | COMMIT => Commit [Idle]"##,
     },
     Case {
         name: "foreign_grant_revoke_targets",

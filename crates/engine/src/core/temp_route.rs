@@ -830,8 +830,9 @@ impl EngineCore {
         declared: &[Option<crate::sql::params::DeclaredParamType>],
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         // Tx 外の Parse（重ね見なし）なので点照会の窓口は要らない。
-        let result = self
-            .parse_sql_prepared_with_declared_in_session_unscrubbed(session, sql, declared, None);
+        let result = self.parse_sql_prepared_with_declared_in_session_unscrubbed(
+            session, sql, declared, None, None,
+        );
         self.scrub_for_session(session, result)
     }
 
@@ -843,13 +844,14 @@ impl EngineCore {
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
         overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        path_src: Option<super::PathSnap<'_>>,
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let gate_reached = std::cell::Cell::new(false);
         let result = self.parse_sql_prepared_in_session_inner(
             session,
             sql,
             declared,
-            None,
+            path_src,
             overlay_probe,
             &gate_reached,
         );
@@ -1170,11 +1172,18 @@ impl EngineCore {
             session,
             sql,
         )?;
+        // 同じ Tx で足した SCHEMA は確定済みカタログに無いため、未修飾名の解決を共有 write txn から引く
+        // （簡易クエリと同じ読み取り源。引けない文は従来どおり確定済みカタログ）。
+        let path_src = match crate::sql::lexer::tokenize_with_params(sql) {
+            Ok(tokens) => Self::schema_added_path_src(txn, &tokens)?,
+            Err(_) => None,
+        };
         let mut prepared = self.parse_sql_prepared_with_declared_in_session_unscrubbed(
             session,
             sql,
             declared,
             crate::sql::txn_overlay::probe_of(txn),
+            path_src,
         )?;
         // ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の ACL 判定は確定済みカタログを引く
         // （Issue #3551・D7・#3744。受け皿は #3713）。
@@ -1769,6 +1778,7 @@ impl EngineCore {
         }
         if is_copy {
             super::txn_ddl::check_prepared_portal_after_ddl(session, txn, prepared, parsed)?;
+            super::txn_ddl::check_extended_copy_after_schema_creation(txn, parsed)?;
             super::txn_ddl::check_post_ddl_copy(txn)?;
             // `dropped` は簡易クエリ（#3773・#3774）と同じ範囲で拡張クエリも受理する（Issue #4046）。宛先の再解決は
             // 下の重ね見の区間で write txn を読み、確定済みカタログへ落とさない（消した関係は `42P01`）。

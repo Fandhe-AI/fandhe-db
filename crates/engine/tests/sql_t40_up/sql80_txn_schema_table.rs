@@ -536,10 +536,9 @@ fn extended_execute_after_creating_a_schema_table_is_rejected() {
 }
 
 /// 配線の経路（`execute_prepared_in_txn`）: SCHEMA 配下の表を作った後に Parse・Bind した版一致の portal は、
-/// ACL 非検査のセッションでも DML を `0A000` にする。Tx 制御・`SET`/`SHOW` は通る。
-// tracked: #3533
+/// 修飾した `public.t` の DML を受理する（簡易クエリと同じ範囲。Issue #4033）。ROLLBACK で何も残らない。
 #[test]
-fn version_matched_portal_after_creating_a_schema_table_is_rejected() {
+fn version_matched_portal_after_creating_a_schema_table_is_accepted() {
     let (core, _g) = new_core("sql3607-portal");
     auto_ok(&core, "CREATE SCHEMA s");
     auto_ok(
@@ -564,11 +563,9 @@ fn version_matched_portal_after_creating_a_schema_table_is_rejected() {
         let parsed = core
             .bind_refreshed_in_txn(&session, &txn, &refreshed, &[])
             .expect("bind");
-        let err = core
-            .execute_prepared_in_txn(&ctx("alice"), &mut session, &mut txn, &refreshed, &parsed)
-            .expect_err("rejected on a version-matched portal");
-        assert_eq!(err.wire_code(), "0A000", "{sql}");
-        assert_eq!(txn.status(), TransactionStatus::Failed);
+        core.execute_prepared_in_txn(&ctx("alice"), &mut session, &mut txn, &refreshed, &parsed)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
         begin(&core, &mut session, &mut txn);
         tx_ok(&core, &mut session, &mut txn, CREATE_ST);

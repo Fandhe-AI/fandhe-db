@@ -3277,3 +3277,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 注記: 改名後の拒否に `tracked: #3699, #3693`、構文の段の拒否に `intentional:` を付けた。
 - 依存・CI・production コードの変更なし。記録: `docs/design/explicit-transaction.md`「#4025 の実装記録」。
 - 対象外: 許可リスト真偽表の単体テスト、3 テナント・COPY の wire 固定は未実施。
+
+## Issue #4033: SCHEMA 配下の表を作った Tx の拡張クエリを受理する（SQL-80・TABLE-27。親 #3700）
+
+- 変更: 拡張の Parse・Bind・Describe の解決源を簡易クエリと同じ write txn にそろえ、版が一致する portal の一律の閉鎖を外した。拡張 `COPY`・SEQUENCE の関数を呼ぶ文は閉じたまま。
+- 追加テスト: engine の `sql4033_matrix`・`sql4033_confirmed`・`sql4033_rewind`。wire の `sql4032_txn_schema_populated` を受理へ更新。
+- 記録: `docs/design/explicit-transaction.md`「#4033 の実装記録」。
+- 対象外: 拡張 `COPY` は #4034、CTAS・データ変更 CTE は #4036、`current_schema()`・表示名は #4037、SEQUENCE の関数の解決は #3700。
