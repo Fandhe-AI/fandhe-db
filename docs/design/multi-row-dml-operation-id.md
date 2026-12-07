@@ -335,7 +335,7 @@ u32 長を超えるフィールドを拒否する。本 ADR は新たな上限�
    してしまうと、その本体が呼ぶ WASM UDF のバックエンドが差し替わっても
    ハッシュが変化せず、4.4.1 節冒頭で閉じたはずの穴（同一
    `operation_id` で異なる操作を `23505` として通してしまう）が
-   参照 UDF の本体経由で再び開く（PR #987 Bugbot 指摘）。`Some(def)`
+   参照 UDF の本体経由で再び開く（PR #987 のレビュー指摘）。`Some(def)`
    （宣言的 UDF）なら参照 UDF 集合へ追加する。`UdfRegistry` は追記専用で
    UDF は**自身より前に登録済みの UDF のみ**を呼べる（`define_function`
    の検証時点で `registry` に無い名前への `Call` は拒否される）ため、
@@ -372,7 +372,7 @@ u32 長を超えるフィールドを拒否する。本 ADR は新たな上限�
    `CREATE FUNCTION f(X) AS X*2` は意味的に同一の UDF だが、4.4 節の既定
    規則で `body` の `Ident` を原綴りのままハッシュすると異なるバイト列に
    なり、再接続・再送信で同一 `operation_id` に対し誤って `22023`
-   （内容不一致）を返しうる（PR #987 Bugbot 指摘）。閉じた本体
+   （内容不一致）を返しうる（PR #987 のレビュー指摘）。閉じた本体
    （`validate_closed_expr` が列参照を拒否する）ではパラメータ以外の
    自由変数は存在しないため、`Ident` の正規化対象はパラメータ参照に限定
    でき、`WHERE` 直下（列参照は大文字小文字を区別する。4.4 節の既定規則の
@@ -422,8 +422,8 @@ Issue #871 が実装する `bind_update_form`／`bind_predicate_delete` の
 `validate_closed_expr` が WASM UDF 呼び出しを許可するため、`WHERE` 自体は
 宣言的 UDF だけを直接呼んでいても、その本体が WASM UDF を呼ぶ経路が
 残っていると、4.4.1 節冒頭で閉じたはずの「同一 `operation_id` で異なる
-操作が `23505` として通る」穴が参照 UDF 経由で再び開く（PR #987 Bugbot
-指摘。2〜4 節の記述を参照）。理由: `WasmUdfBackend` trait
+操作が `23505` として通る」穴が参照 UDF 経由で再び開く（PR #987 の
+   レビュー指摘。2〜4 節の記述を参照）。理由: `WasmUdfBackend` trait
 （`crates/engine/src/wasm_udf.rs`）
 は `call_vector_scalar` のみを公開し、登録済みモジュールの内容・バージョン
 を指し示す安定な識別子（ハッシュ・ダイジェスト等）を一切保持しない

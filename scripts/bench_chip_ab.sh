@@ -87,7 +87,7 @@ mkdir -p "${OUT_DIR}"
 # `run_one` は `cd "${state_dir}"` してから `BENCH_CHIP_OUT_DIR` を使うため、
 # 相対パスのままだと解決基準が state_dir 側にずれ summary.json が
 # before/after ディレクトリ配下へ分散して `--summarize` から見えなくなる
-# （codex-review P2・Cursor Bugbot 指摘・Issue #530）。呼び出し元 cwd 基準の
+# （codex-review P2 指摘・Issue #530）。呼び出し元 cwd 基準の
 # 絶対パスへここで正規化する。
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
@@ -113,7 +113,7 @@ run_one() {
     # シェル環境が CARGO_TARGET_DIR を（共有ビルドキャッシュ等の目的で）
     # 設定していた場合、before/after 2 状態が同一 target ディレクトリへ
     # ビルド成果物を書き込み合い、before 実行時に after 側の（あるいはその
-    # 逆の）バイナリを誤って再利用しうる（Cursor Bugbot 指摘・Issue #530）。
+    # 逆の）バイナリを誤って再利用しうる（レビュー指摘・Issue #530）。
     CARGO_TARGET_DIR="${state_dir}/target" \
     BENCH_CHIP_ROUNDS=1 \
     BENCH_CHIP_OUT_DIR="${run_out}" \

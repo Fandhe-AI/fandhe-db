@@ -194,7 +194,7 @@ TABLE-16 と同じ単一検査点に置く（表層ごとに検査を持たな�
   それぞれの列 `DEFAULT`、無ければ `NULL` に）。孫段への連鎖対象特定に使う
   pre-image は必ず Pass 1 の時点のスナップショット（`snapshot_child_rows_
   before_pass2`）から作り、Pass 2 で正準順が先の別 FK が既に書き換えた中間状態は
-  使わない（Cursor Bugbot 指摘・PR #1138: 同じ子行を複数の FK が対象にし
+  使わない（レビュー指摘・PR #1138: 同じ子行を複数の FK が対象にし
   `SET NULL`／`SET DEFAULT` が `CASCADE` より先に適用される場合、中間状態を
   pre-image にすると孫段が本来の旧キーを見失い `23503` になる）。書き込み自体
   （read-merge-write のマージ元）は引き続き「現在の行」を使い、他 FK が既に
@@ -251,7 +251,7 @@ TABLE-16 と同じ単一検査点に置く（表層ごとに検査を持たな�
 - 同一 write_txn 内で「このテーブルの既存行を削除してから新規行を挿入する」
   呼び出し元（`tenant::replace_typed_rows_by_text_key` のファイル形置換等）は、
   この削除より前に `constraint::prepare_referenced_key_indexes_in_txn` で
-  参照先列の索引を backfill しておく契約（cursor bugbot 指摘: 自己参照 FK で
+  参照先列の索引を backfill しておく契約（レビュー指摘: 自己参照 FK で
   この事前 backfill を省くと、索引の初回構築が削除後の状態から行われ、
   削除された旧行の旧キーが逆引き索引の pre-image に一度も現れず、参照先側
   検査の `lost` 差分に載らないまま検査をすり抜ける。同関数ドキュメント参照）。

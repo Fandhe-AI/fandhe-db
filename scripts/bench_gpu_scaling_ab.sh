@@ -52,8 +52,8 @@
 # reason="..."` から抽出。無ければ `unknown`）で、A/B/C（`line` 列）が
 # `measured` でも i8 だけが失敗した run を「未対応」と区別する。分類は
 # `I8_OVERSAMPLE` の設定有無ではなく、ログの実出力（`gpu_scaling_i8:` 行の
-# 有無）とプロセスの終了コードのみを根拠にする（codex-review P2・Cursor
-# Bugbot 重複指摘・PR #605）。
+# 有無）とプロセスの終了コードのみを根拠にする（codex-review P2 指摘・
+# PR #605）。
 #
 # f16 算術版 S0 シェーダの前後比較（Issue #540。親 #402・#539）:
 # `QUERY_F16_EXACT=1` を設定すると両バイナリへ `BENCH_GPU_SCALING_QUERY_F16_EXACT`
@@ -125,7 +125,7 @@ fi
 
 SUMMARY="${OUT_DIR}/summary.tsv"
 if [ ! -f "${SUMMARY}" ]; then
-  # i8_status/i8_reason（codex-review P2・Cursor Bugbot 重複指摘・PR #605）:
+  # i8_status/i8_reason（codex-review P2 指摘・PR #605）:
   # 既存 `line` 列（A/B/C 経路が測定できたかの status）だけでは、A/B/C が
   # 測定できて `line=measured` になった run で i8 経路だけが失敗した場合と、
   # そもそも `I8_OVERSAMPLE` 未指定で i8 を計測対象外とした場合（典型的には
@@ -243,7 +243,7 @@ run_one() {
     # （`I8_OVERSAMPLE=4` 指定）だと i8 未対応の旧 before バイナリの
     # 全行が `failed` 誤判定になり、逆に環境変数を未設定にすると新
     # after バイナリの実際の `not measurable` 出力が `unsupported`
-    # 誤判定になっていた（codex-review P2・Cursor Bugbot 重複指摘・
+    # 誤判定になっていた（codex-review P2 指摘・
     # PR #605）。ログの実出力のみを根拠に判定する:
     #   1. `harness/gpu_scaling.rs::format_i8_unavailable_line` の
     #      `gpu_scaling_i8: not measurable ... reason="..."` 行が

@@ -949,8 +949,9 @@ fn array_results_reject_positional_order_by_and_stay_correct_elsewhere() {
     assert!(e.rows.is_empty());
 }
 
-/// Bugbot 指摘: 引数が uuid の式（裸の列でない）でも、`DISTINCT` と引数一致の内側 `ORDER BY` が
+/// レビュー指摘: 引数が uuid の式（裸の列でない）でも、`DISTINCT` と引数一致の内側 `ORDER BY` が
 /// 素の列と同じく動く。numeric・bytea の式要素は列と同じく `0A000`（fail-closed）。
+// intentional: docs/design/array-agg.md
 #[test]
 fn distinct_and_order_by_accept_uuid_expressions_like_columns() {
     let (core, path) = build_core("sql57-arr-expr-keys");

@@ -5044,7 +5044,7 @@ mod tests {
         assert_eq!(err.wire_code(), "42601");
     }
 
-    // PR #1012 Cursor Bugbot 指摘の回帰: `BY` は字句解析で `Keyword::By` になる
+    // PR #1012 のレビュー指摘の回帰: `BY` は字句解析で `Keyword::By` になる
     // ため、`GROUP` の直後を `Ident("BY")` で照合していた旧実装では本物の
     // `GROUP BY` が句境界と認識されず、`WHERE` 領域が `GROUP BY` 以降まで延びて
     // `GROUP BY <col> = $n` の `$n` をパターン 4（WHERE 等価）として誤受理して

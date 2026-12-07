@@ -75,7 +75,7 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
   呼び出し成功後の後処理（結果列整合検査・行エンコード・中断バイト上限
   判定・応答フレーム送出）が失敗する経路のいずれも、以降の再 Execute で
   実行を再試行して副作用を重複させることを防ぐ（PR #1013 レビュー指摘・
-  Cursor Bugbot Medium「Failed Execute leaves portal runnable」。以前は
+  Medium「Failed Execute leaves portal runnable」。以前は
   実行呼び出し成功後にのみ `Failed` へ倒していたため、呼び出し自体が
   失敗した場合は portal が `Ready` のまま残っていた）。`Failed` への
   再 Execute は `08P01`（`ProtocolViolation`）で拒否し、実行し直すには

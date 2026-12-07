@@ -2866,7 +2866,7 @@ mod tests {
         );
     }
 
-    /// codex-review PR #1096 追加是正の回帰（Cursor Bugbot 指摘）: 複製前に
+    /// codex-review PR #1096 追加是正の回帰（レビュー指摘）: 複製前に
     /// 借用長だけで見積もる [`predicted_heap_entry_bytes`] が、実際に複製した
     /// 後の [`heap_entry_bytes`] と一致することを固定する（TEXT キー複数本を
     /// 含む場合の合計長のずれ・計算式の drift を検知する回帰。過去に
@@ -2993,7 +2993,7 @@ mod tests {
         assert_eq!(ids, vec![2, 3]);
     }
 
-    /// PR #1096 レビュー指摘 P1（codex-review・cursor Bugbot 双方が独立検出）の
+    /// PR #1096 レビュー指摘 P1（codex-review と別のレビューの双方が独立検出）の
     /// 回帰: `OFFSET` で読み飛ばす行は投影・`byte_budget` 加算のいずれも行わない
     /// （既存の「スキップ行は投影・予算計上しない」契約）。修正前は
     /// `build_visible_row` が可視性・`WHERE` 判定後に投影・予算計上を終えてから
@@ -3428,7 +3428,7 @@ mod tests {
     }
 
     /// `vec_norm(embedding)` を投影する `Computed` 列を持つ `BoundScan` を組み立てる
-    /// （Cursor Bugbot 指摘の回帰テスト用ヘルパー）。
+    /// （レビュー指摘の回帰テスト用ヘルパー）。
     fn bound_scan_with_vec_norm_projection(limit: usize) -> BoundScan {
         BoundScan {
             result_cap: None,
@@ -3462,7 +3462,7 @@ mod tests {
 
     #[test]
     fn computed_projection_is_null_for_unset_nullable_vector_column() {
-        // Cursor Bugbot 指摘の回帰テスト: `dim == 0`（NULL vector）の行で
+        // レビュー指摘の回帰テスト: `dim == 0`（NULL vector）の行で
         // embedding を参照する `Computed` 式を評価すると、空スライスを実データと
         // 区別できず `vec_norm` が `0.0` を返してしまっていた。正しくは
         // `ProjectedColumn::Column` の直接投影と同じく `Cell::Null` を返す。
@@ -3493,7 +3493,7 @@ mod tests {
 
     #[test]
     fn where_expr_referencing_embedding_excludes_null_vector_rows() {
-        // Cursor Bugbot 指摘の回帰テスト: `WHERE vec_norm(embedding) = 0` は
+        // レビュー指摘の回帰テスト: `WHERE vec_norm(embedding) = 0` は
         // NULL vector 行（dim == 0）を「たまたま値が一致した」行として誤って
         // マッチさせてはならない（SQL の NULL 比較は unknown → WHERE では偽）。
         let path = unique_db_path("scan-where-null-vector");
