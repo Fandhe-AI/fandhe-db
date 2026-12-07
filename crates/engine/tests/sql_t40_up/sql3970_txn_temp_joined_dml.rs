@@ -73,7 +73,16 @@ fn run<'a>(
     txn: &mut SessionTransaction<'a>,
     sql: &str,
 ) -> Result<SqlOutcome, SqlSurfaceError> {
-    core.execute_sql_in_txn(&ctx(tenant), s, txn, sql)
+    let mut last = None;
+    for part in sql.split(" ;; ") {
+        let r = core.execute_sql_in_txn(&ctx(tenant), s, txn, part);
+        let failed = r.is_err();
+        last = Some(r);
+        if failed {
+            break;
+        }
+    }
+    last.expect("non-empty sql")
 }
 
 fn run_ok<'a>(
@@ -357,13 +366,13 @@ fn mixed_and_operation_id_forms_stay_rejected_like_autocommit() {
 }
 
 // 閉じたままの Tx: removed・schema_changed・guarded の後は、一時表だけの形も固定文言の `0A000`。
-// tracked: #3783, #3700, #3713
+// tracked: #3784, #3700, #3713
 #[test]
 fn closed_transactions_keep_rejecting_temp_only_forms() {
     for (label, ddl, msg) in [
         (
             "removed",
-            "ALTER TABLE t RENAME COLUMN body TO body2",
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             GENERIC,
         ),
         (

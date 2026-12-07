@@ -54,7 +54,16 @@ fn tx_as<'a>(
     txn: &mut SessionTransaction<'a>,
     sql: &str,
 ) -> Result<SqlOutcome, SqlSurfaceError> {
-    core.execute_sql_in_txn(&ctx(tenant), session, txn, sql)
+    let mut last = None;
+    for part in sql.split(" ;; ") {
+        let r = core.execute_sql_in_txn(&ctx(tenant), session, txn, part);
+        let failed = r.is_err();
+        last = Some(r);
+        if failed {
+            break;
+        }
+    }
+    last.expect("non-empty sql")
 }
 
 fn tx_ok<'a>(
@@ -270,7 +279,7 @@ fn removed_tx_still_rejects_explain() {
             "alice",
             &mut s,
             &mut txn,
-            "ALTER TABLE t RENAME COLUMN body TO body2",
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
         );
         assert_eq!(
             run(&core, "alice", &mut s, &mut txn, sql),

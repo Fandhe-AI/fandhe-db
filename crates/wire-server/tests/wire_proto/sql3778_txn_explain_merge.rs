@@ -228,7 +228,7 @@ fn three_tenants_do_not_leak_into_explain_merge() {
 const SUBQUERY_SOURCE: &str =
     "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE";
 
-// tracked: #3691, #3783
+// tracked: #3691, #3784
 #[test]
 fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
     for form in ["subquery-source", "removed"] {
@@ -247,7 +247,7 @@ fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
             }
             let (ddl, sql) = if form == "removed" {
                 (
-                    "ALTER TABLE t RENAME COLUMN n TO n2;",
+                    "ALTER TABLE t RENAME TO t_rn;ALTER TABLE t_rn RENAME TO t;",
                     format!("EXPLAIN {M_DEL}"),
                 )
             } else {
@@ -257,7 +257,9 @@ fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
             let mut seen = Vec::new();
             for extended_form in [false, true] {
                 expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
-                expect_tag(&mut alice, ddl, "ALTER TABLE", b'T');
+                for d in ddl.split_inclusive(';') {
+                    expect_tag(&mut alice, d, "ALTER TABLE", b'T');
+                }
                 if extended_form {
                     let (stage, code, msg, status) = extended_error(&mut alice, &sql);
                     assert_eq!((code.as_str(), status), ("0A000", b'E'), "{form}: {msg}");

@@ -580,6 +580,9 @@ struct TxnDdlState {
     /// 常に `dropped` と同時に立てる（旧名の再作成の検出を `dropped` に任せるため）。立っている間は ACL の判定を write txn で行い、
     /// CTAS・ビュー系の DDL は閉じたままにする。
     renamed: bool,
+    /// 結線済みの `RENAME COLUMN`（public の表）を積んだか（Issue #3783）。`dropped` は立てない。立っている間は
+    /// ACL・列の形の判定を write txn で行い、CTAS・ビュー系の DDL・本体（関数・トリガ）の権限判定は閉じたままにする。
+    column_renamed: bool,
     /// 権限・ポリシー・行セキュリティ・ロール・トリガ・関数の削除の DDL を積んだか（SQL-80・Issue #3316）。
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
     /// この間の後続の読み書き・`SET ROLE`・ルーチン呼び出しは古い判定で通さず `0A000` にする（fail-closed。
@@ -1564,6 +1567,7 @@ impl<'e> SessionTransaction<'e> {
             ddl_removed: active.ddl.removed,
             ddl_dropped: active.ddl.dropped,
             ddl_renamed: active.ddl.renamed,
+            ddl_column_renamed: active.ddl.column_renamed,
             ddl_guarded: active.ddl.guarded,
             ddl_relations: active.ddl.relations_changed,
             ddl_schema_relations_dropped: active.ddl.schema_relations_dropped,
@@ -1905,6 +1909,7 @@ impl<'e> SessionTransaction<'e> {
         active.ddl.removed = marks.ddl_removed;
         active.ddl.dropped = marks.ddl_dropped;
         active.ddl.renamed = marks.ddl_renamed;
+        active.ddl.column_renamed = marks.ddl_column_renamed;
         active.ddl.guarded = marks.ddl_guarded;
         active.ddl.relations_changed = marks.ddl_relations;
         active.ddl.schema_relations_dropped = marks.ddl_schema_relations_dropped;
@@ -2316,6 +2321,18 @@ impl<'e> SessionTransaction<'e> {
         matches!(&self.state, TxnState::Active(a) if a.ddl.renamed)
     }
 
+    /// 結線済みの `RENAME COLUMN` を記録する（[`TxnDdlState::column_renamed`]。Issue #3783）。
+    pub(crate) fn mark_ddl_column_renamed(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.column_renamed = true;
+        }
+    }
+
+    /// この Tx が結線済みの `RENAME COLUMN` を積んだか。`Active` 以外では `false`。
+    pub(crate) fn ddl_column_renamed(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.column_renamed)
+    }
+
     /// この Tx が表・索引の DDL を積み始めているか（SQL-80・Issue #3313）。`core.rs` の DDL 後の許可リストの
     /// ゲートと INSERT のスキーマの読み取り源の切り替えが使う。`Active` 以外では `false`。
     pub(crate) fn has_ddl(&self) -> bool {
@@ -2364,6 +2381,7 @@ impl<'e> SessionTransaction<'e> {
             && !self.has_guarded_ddl()
             && !self.ddl_removed()
             && !self.ddl_renamed()
+            && !self.ddl_column_renamed()
     }
 
     /// SCHEMA を削除・改名したか、要素つきで作ったか（[`TxnDdlState::schema_reshaped`]）。`Active` 以外では `false`。

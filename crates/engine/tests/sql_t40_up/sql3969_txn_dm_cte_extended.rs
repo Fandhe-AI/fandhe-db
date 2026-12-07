@@ -69,7 +69,16 @@ fn run<'a>(
     txn: &mut SessionTransaction<'a>,
     sql: &str,
 ) -> Result<SqlOutcome, SqlSurfaceError> {
-    core.execute_sql_in_txn(&ctx(tenant), session, txn, sql)
+    let mut last = None;
+    for part in sql.split(" ;; ") {
+        let r = core.execute_sql_in_txn(&ctx(tenant), session, txn, part);
+        let failed = r.is_err();
+        last = Some(r);
+        if failed {
+            break;
+        }
+    }
+    last.expect("non-empty sql")
 }
 
 fn run_ok<'a>(
@@ -644,7 +653,7 @@ fn portal_direct_execute_after_ddl() {
 }
 
 // 拡張クエリでも残る拒否の形は固定文言の `0A000` で、列を公告せず、書き込みも起きない（Parse が先に拒否してもよい）。
-// tracked: #3533, #3713, #3769, #3783
+// tracked: #3533, #3713, #3769, #3784
 #[test]
 fn extended_forms_that_stay_rejected_after_ddl() {
     let dm = "WITH d AS (DELETE FROM t WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d LIMIT 10";
@@ -660,7 +669,7 @@ fn extended_forms_that_stay_rejected_after_ddl() {
         (
             "removed",
             &["CREATE SEQUENCE q"],
-            "ALTER TABLE t RENAME COLUMN body TO body2",
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             dm,
             Some(GENERIC),
         ),

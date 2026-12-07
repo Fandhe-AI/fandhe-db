@@ -55,7 +55,16 @@ fn tx<'a>(
     t: &mut SessionTransaction<'a>,
     sql: &str,
 ) -> Result<SqlOutcome, SqlSurfaceError> {
-    core.execute_sql_in_txn(&ctx(tenant), s, t, sql)
+    let mut last = None;
+    for part in sql.split(" ;; ") {
+        let r = core.execute_sql_in_txn(&ctx(tenant), s, t, part);
+        let failed = r.is_err();
+        last = Some(r);
+        if failed {
+            break;
+        }
+    }
+    last.expect("non-empty sql")
 }
 
 fn tx_ok<'a>(
@@ -330,7 +339,7 @@ fn savepoint_rollback_and_restack() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3783, #3700, #3713
+// tracked: #3691, #3784, #3700, #3713
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
@@ -357,11 +366,11 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             "EXPLAIN MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"
                 .to_string(),
         ),
-        // tracked: #3783
+        // tracked: #3784
         (
             "removed",
             &["CREATE SEQUENCE q"],
-            "ALTER TABLE t RENAME COLUMN n TO n2",
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             format!("EXPLAIN {M_DEL}"),
         ),
         // tracked: #3700

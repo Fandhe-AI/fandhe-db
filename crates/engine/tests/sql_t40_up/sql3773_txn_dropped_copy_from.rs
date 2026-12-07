@@ -462,7 +462,7 @@ fn copy_to_after_drop_is_accepted() {
 #[test]
 fn removed_and_schema_drop_stay_rejected() {
     for (i, ddls) in [
-        &["ALTER TABLE sq RENAME COLUMN w TO w2"][..],
+        &["ALTER TABLE sq RENAME TO sq_rn ;; ALTER TABLE sq_rn RENAME TO sq"][..],
         &["CREATE TABLE s.z (a INTEGER)", "DROP TABLE s.z"][..],
     ]
     .iter()

@@ -76,6 +76,11 @@ impl<'a> TriggerWriteHandle<'a> {
         }
     }
 
+    /// 外側の文の write txn（権限ゲートの ACL の読み取り元にだけ使う。書き込みには使わない）。
+    pub(crate) fn write_txn(&self) -> &'a redb::WriteTransaction {
+        self.write_txn
+    }
+
     /// 表 `table`（裸の識別子）へ 1 行（`values` は `schema.columns` と同じ幅・順）を、呼び出し
     /// テナントの行として書く。`id` は従来方式の表の利用者指定 id（採番方式・移行済みの表では
     /// `None` で払い出す）。制約検査・索引同期・世代の更新は SQL `INSERT` と同じ経路で行う。

@@ -243,15 +243,14 @@ fn uncommitted_rename_is_invisible_to_other_tenants_and_sessions() {
     assert!(bob.contains("100"), "{bob}");
 }
 
-/// 結線していない形は固定文言の `0A000` のまま: CTAS・ビュー系・`RENAME COLUMN` を `RENAME TO` の後に積む。
-/// tracked: #3693, #3769, #3783
+/// 結線していない形は固定文言の `0A000` のまま: CTAS・ビュー系を `RENAME TO` の後に積む。
+/// tracked: #3693, #3769
 #[test]
 fn forms_that_stay_closed_after_rename() {
     let w = Worlds::new("sql3782-closed", SETUP, &[]);
     for q in [
         "CREATE TABLE c AS SELECT id FROM u",
         "CREATE VIEW vw AS SELECT id FROM u",
-        "ALTER TABLE u RENAME COLUMN v TO v2",
     ] {
         let core = &w.stacked;
         let mut who = owner_session();

@@ -62,7 +62,16 @@ fn run<'a>(
     txn: &mut SessionTransaction<'a>,
     sql: &str,
 ) -> Result<SqlOutcome, SqlSurfaceError> {
-    core.execute_sql_in_txn(&ctx(tenant), session, txn, sql)
+    let mut last = None;
+    for part in sql.split(" ;; ") {
+        let r = core.execute_sql_in_txn(&ctx(tenant), session, txn, part);
+        let failed = r.is_err();
+        last = Some(r);
+        if failed {
+            break;
+        }
+    }
+    last.expect("non-empty sql")
 }
 
 fn run_ok<'a>(
@@ -712,7 +721,7 @@ fn triggers_for_other_events_do_not_block_update_from() {
     }
 }
 
-// tracked: #3691, #3533, #3700, #3783
+// tracked: #3691, #3533, #3700, #3784
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -735,7 +744,7 @@ fn forms_that_stay_rejected_after_ddl() {
         (
             "removed",
             &[],
-            "ALTER TABLE t RENAME COLUMN body TO body2",
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             "UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
             Some(GENERIC),
         ),

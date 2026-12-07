@@ -909,7 +909,11 @@ pub(super) fn check_post_ddl_statement(
         // 入口が重ね見の区間で検証した後に掛ける。`removed` と `schema_changed` は閉じたまま（`guarded` は上の分岐）。
         // 一時表の CTAS は構文段で拒否済みだが、振り分けの包みが付いた形も多重防御として閉じる。
         ParsedSql::CreateTableAs(_) => {
-            !removed && !txn.ddl_renamed() && !schema_changed && !temp_routed
+            !removed
+                && !txn.ddl_renamed()
+                && !txn.ddl_column_renamed()
+                && !schema_changed
+                && !temp_routed
         }
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
@@ -1041,7 +1045,7 @@ pub(super) fn renamed_acl_writer<'t>(
     txn: &'t SessionTransaction<'_>,
 ) -> Option<&'t redb::WriteTransaction> {
     let wired = txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
-        && txn.ddl_renamed()
+        && (txn.ddl_renamed() || txn.ddl_column_renamed())
         && !txn.ddl_removed()
         && !txn.has_guarded_ddl()
         && !txn.has_function_ddl()
@@ -2353,7 +2357,15 @@ impl EngineCore {
                 } else {
                     false
                 };
+                // Issue #3783: public の表の `RENAME COLUMN` は `column_renamed` にとどめる（SCHEMA 配下は閉じたまま）。
+                let wired_column = changed
+                    && !in_schema
+                    && matches!(
+                        stmt,
+                        crate::sql::allowlist::ValidatedAlterTable::RenameColumn(_)
+                    );
                 let removes_name = !wired_rename
+                    && !wired_column
                     && matches!(
                         stmt,
                         crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
@@ -2382,6 +2394,9 @@ impl EngineCore {
                 txn.mark_ddl_done(removes_name || auto_reused, evict);
                 if wired_rename {
                     txn.mark_ddl_renamed();
+                }
+                if wired_column {
+                    txn.mark_ddl_column_renamed();
                 }
                 // Issue #4025: SCHEMA 配下の `RENAME TO` は旧名が消えるため、未修飾名が `search_path` 上の
                 // `public` の同名へ取り違えられないよう DROP と同じ厳格側の印も立てる（受け皿は #3782・#3693）。

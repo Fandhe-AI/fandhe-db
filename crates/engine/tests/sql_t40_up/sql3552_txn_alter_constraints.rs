@@ -421,11 +421,10 @@ fn rename_table_commit_and_rollback() {
     violation(&core, "ALTER TABLE u RENAME TO t2", "42P07");
 }
 
-/// `RENAME COLUMN` の後の非 DDL 文は `0A000`（tracked: #3783）。表の `RENAME TO` は Issue #3782 で受理し、新名は読めて旧名は
-/// `42P01`。ROLLBACK で痕跡は残らない。
-// tracked: #3783
+/// 表の `RENAME TO`（Issue #3782）・`RENAME COLUMN`（Issue #3783）の後の非 DDL 文は新しい名前を読め、旧名は
+/// `42P01`・`42703`。ROLLBACK で痕跡は残らない。
 #[test]
-fn statements_after_rename_are_rejected_fail_closed() {
+fn statements_after_rename_are_accepted() {
     let (core, _g) = setup("sql3552-after-rename");
     auto(
         &core,
@@ -451,10 +450,12 @@ fn statements_after_rename_are_rejected_fail_closed() {
         &mut txn,
         "ALTER TABLE t RENAME COLUMN body TO note",
     );
+    tx_ok(&core, &mut session, &mut txn, "SELECT id, note FROM t");
     assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
-        "0A000"
+        tx_code(&core, &mut session, &mut txn, "SELECT body FROM t"),
+        "42703"
     );
+    // 失敗した文で Tx は `Failed` になる。
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(rows(&core, "alice", "SELECT id, body FROM t"), Ok(2));
 }
@@ -630,11 +631,10 @@ fn rename_undone_by_rollback_to_commits_with_the_original_table_intact() {
     assert_eq!(rows(&core, "alice", "SELECT id FROM t2"), Err("42P01"));
 }
 
-/// 同じ Tx の UPDATE・DELETE・TRUNCATE（Issue #3546）は、列の改名の後は `0A000`（古い権限・スキーマで
-/// 実行しない契約）。制約削除の後は受理する（Issue #3740）。表の改名の後は受理する（Issue #3782）。
-// tracked: #3783
+/// 同じ Tx の UPDATE・DELETE・TRUNCATE（Issue #3546）は、列の改名（Issue #3783）・制約削除（Issue #3740）・
+/// 表の改名（Issue #3782）の後も受理する。旧い列名は `42703`。
 #[test]
-fn update_delete_truncate_after_rename_are_rejected_with_0a000() {
+fn update_delete_truncate_after_rename_are_accepted() {
     for ddl in ["ALTER TABLE t RENAME COLUMN body TO body2"] {
         let (core, _g) = setup("sql3552-dml-after-rename");
         auto(
@@ -658,11 +658,7 @@ fn update_delete_truncate_after_rename_are_rejected_with_0a000() {
             // 失敗した Tx は復帰できないため、文ごとに新しい Tx で同じ DDL を積み直す。
             tx_ok(&core, &mut s2, &mut t2, "BEGIN");
             tx_ok(&core, &mut s2, &mut t2, ddl);
-            assert_eq!(
-                tx_code(&core, &mut s2, &mut t2, &sql),
-                "0A000",
-                "{ddl}: {sql}"
-            );
+            tx_ok(&core, &mut s2, &mut t2, &sql);
             tx_ok(&core, &mut s2, &mut t2, "ROLLBACK");
         }
     }
