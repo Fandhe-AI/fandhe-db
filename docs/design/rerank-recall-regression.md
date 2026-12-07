@@ -199,7 +199,7 @@ overlap が同点の候補グループ内でも、ソートの安定性により
 ### 重要な制約: 到達上限は字句信号の構造的上限
 
 389（改善幅 +0.0049）は本フィクスチャにおける字句一致信号の構造的上限であり、
-`recall.yml` の閾値（spec 由来・非公開）がこれを上回る場合、`LexicalOverlapReranker`
+`recall.yml` の閾値（spec 由来。当時は非公開、2026-12-08 から公開の Environment variables）がこれを上回る場合、`LexicalOverlapReranker`
 単独では改善幅ゲートに到達できない。その場合はプール外 14 hit・overlap=0/1 の
 7 hit をカバーするための候補生成段（`hybrid.rs`・`sparse.rs`）の改善、フィクスチャ
 自体の見直し、リランカー方式（クロスエンコーダ等）の確定のいずれかが必要であり、

@@ -48,7 +48,7 @@ name: Bench
 # 指定する（recall.yml の `recall-gate` と同一方針。各 job の
 # `if: github.ref == 'refs/heads/main'`・`checkout ref: main` は defense-in-depth として
 # 維持する）。main 以外の ref から `workflow_dispatch` した run は environment
-# `bench-gate` にアクセスできず、閾値が空に解決されて fail-closed で red になる。
+# `bench-gate` にアクセスできないため、閾値を取得できない。
 # この構成は閾値を secrets として秘匿していた時期（Issue #286・PR #299 codex-review P0
 # 指摘）に入れたもので、2026-12-08 以降は秘匿の理由は当たらないが、構成は据え置く。
 on:

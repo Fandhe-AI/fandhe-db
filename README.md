@@ -1034,8 +1034,8 @@ P0 指摘）、閾値は Environment `bench-gate`（deployment branch policy で
 のみに制限）に置き、`.github/workflows/bench.yml` の閾値を使う全 job
 （`bench-simd`・`bench-contrast`・`bench-batch`・`bench-c1`）に
 `environment: bench-gate` を指定しました。main 以外の ref から
-`workflow_dispatch` した run は Environment `bench-gate` にアクセスできず、
-閾値が空になって fail-closed で red になります。2026-12-08 以降は秘匿の理由は
+`workflow_dispatch` した run は Environment `bench-gate` にアクセスできない
+ため、閾値を取得できません。2026-12-08 以降は秘匿の理由は
 当たりませんが、この構成は据え置いています（`.github/workflows/recall.yml` が
 `recall-gate` で採用済みの実行境界と同一方針。各 job の `if:
 github.ref == 'refs/heads/main'`・`checkout ref: main` は defense-in-depth

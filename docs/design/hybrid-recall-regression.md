@@ -59,7 +59,8 @@
   P0 違反。PR #147 codex-review で一度 `pull_request` トリガを追加したが、この
   P0 指摘により巻き戻した）。この経緯から、層 B は「trusted なコードのみが走る
   非公開閾値ゲート」、層 A は「PR ごとに走る public な固定値ゲート」という役割分担を
-  設計判断として採用する
+  設計判断として採用する（閾値を秘匿していた時期の理由。2026-12-08 に閾値は公開の
+  Environment variables へ戻したが、トリガ構成と役割分担は据え置く）
 
   トリガを絞るだけでは不十分な点にも注意が必要である: `workflow_dispatch` は
   本来任意の ref を選んで手動起動できるため、Makefile・テストコードを書き換えた
@@ -127,7 +128,8 @@ environment `recall-gate` の variables 設定・strict モードでの手動実
 併記による非公開閾値の逆算を防ぐ defense-in-depth・方針統一として、以下を
 既定挙動とする（`crates/engine/benches/batch_bench.rs::
 verbose_requested_from_env`・Issue #277〜#279 で確立した「既定出力は真偽値
-のみ」方針の Recall テスト側への横展開）。
+のみ」方針の Recall テスト側への横展開）。閾値を秘匿していた時期に決めた方針で、
+2026-12-08 に閾値を公開の Environment variables へ戻した後も挙動は変えていない。
 
 - **既定出力**: 層 B ゲート（`hybrid_recall_small_scale_threshold_gate`・
   `hybrid_recall_large_scale_threshold_gate`）・層 A 回帰
@@ -526,7 +528,7 @@ SEARCH-2 が前提とする「クエリ展開あり」の測定条件に層 B �
   カテゴリ（言い換え語彙の QA セット）自体での大規模測定は本ハーネスのスコープ外の
   まま（フォローアップ候補。Issue 起票はユーザー判断待ち）
 - Environment variables（`HYBRID_RECALL_MIN_*`）の実値設定はリポジトリ管理者
-  作業（README「Recall 回帰ハーネスの Environment `recall-gate` variables」参照。secret ↔ spec
+  作業（README「Recall 回帰ハーネスの Environment `recall-gate` variables」参照。variable ↔ spec
   ポインタの対応表・設定手順は `docs/design/ci-gate-variables.md` に集約した。
   当初は Actions variables を使っていたが、`env:` ブロックのログ印字による
   漏えいを防ぐため secrets へ移行した（Issue #286）。2026-12-08 のオーナー判断で
