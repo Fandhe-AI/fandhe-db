@@ -6522,7 +6522,7 @@ impl EngineCore {
     /// write txn を返す（Issue #3748。SQL-80・TABLE-27 のポインタ）。確定済みカタログは同じ Tx で足した SCHEMA を
     /// 知らず、修飾名が `3F000` になって autocommit で先に作った世界と食い違うため。それ以外の Tx は `None`
     /// （従来どおり確定済みカタログ。削除・改名・要素つき作成の Tx は許可ゲートが先に閉じる）。
-    /// 未修飾名の `search_path` 解決の読み取り源は、`schema_added` のみの Tx の簡易クエリなら [`Self::schema_added_path_src`] で writer にする（Issue #4032）。拡張の Parse は作成文だけ [`Self::schema_added_creation_src`]。
+    /// 未修飾名の `search_path` 解決の読み取り源は、`schema_added` のみの Tx の簡易クエリなら [`Self::schema_added_path_src`] で writer にする（Issue #4032）。拡張の Parse・Bind・Describe も同じ読み取り源。
     /// それ以外の文は確定済みカタログのままで、SCHEMA が空の間だけ結果が同じ（作成後の後続文は許可ゲートが閉じる）。
     pub(crate) fn schema_added_writer<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
@@ -8028,40 +8028,14 @@ impl EngineCore {
             || a::is_drop_trigger_statement(tokens)
     }
 
-    /// `schema_added` のみの Tx の `CREATE TABLE`（CTAS・一時表を除く）・`CREATE TYPE` か（Issue #3749。SQL-80・TABLE-27 の
-    /// ポインタ）。同じ Tx で足した SCHEMA は確定済みカタログに無く、`search_path` の先頭にあっても飛ばされて次の要素
-    /// （`public` や別の SCHEMA）へ作成先が書き換わる fail-open になる。これらの文だけ、未修飾名の作成先・型名・外部キーの
-    /// 解決を共有 write txn から引く（解析段 2 か所〔簡易クエリの inline と拡張クエリの [`Self::writer_path_src`]〕が共有）。
-    /// それ以外の文と、`schema_reshaped`・`guarded`・`removed` を伴う Tx は従来どおり確定済みカタログで解決する
-    /// （許可ゲートが先に閉じる文脈）。
-    fn schema_added_creation_src<'t>(
-        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
-        tokens: &[crate::sql::lexer::Token],
-    ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
-        let creating = (crate::sql::allowlist::is_create_table_statement(tokens)
-            && !crate::sql::allowlist::is_create_table_as_statement(tokens)
-            && !crate::sql::allowlist::is_create_temp_table_statement(tokens))
-            || crate::sql::allowlist::is_create_type_statement(tokens);
-        if !creating
-            || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !txn.ddl_schema_added_only()
-        {
-            return Ok(None);
-        }
-        match txn.read_source()? {
-            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(PathSnap::Writer(w))),
-            _ => Ok(None),
-        }
-    }
-
     /// `CREATE TABLE AS`・一時表の作成か（共有 write txn で未修飾名を解決しない文）。
     pub(crate) fn is_ctas_or_temp_create(tokens: &[crate::sql::lexer::Token]) -> bool {
         crate::sql::allowlist::is_create_table_as_statement(tokens)
             || crate::sql::allowlist::is_create_temp_table_statement(tokens)
     }
 
-    /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。作成文
-    /// （[`Self::schema_added_creation_src`] の対象）に加え、CTAS・一時表の作成を除く全文を共有 write txn から引く。
+    /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。
+    /// 作成文を含め、CTAS・一時表の作成を除く全文を共有 write txn から引く（簡易クエリ・拡張クエリの Parse・Bind・Describe が共有）。
     /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
     /// 鍵は印ではなく `schema_added_only` にし、作成の経路が印を立て忘れても fail-open にならない。
     /// SCHEMA の USAGE の DDL だけの Tx（`ddl_schema_usage_only`。Issue #4039）も同じ writer で引く。
@@ -8087,15 +8061,10 @@ impl EngineCore {
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         prepared: &PreparedSql,
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
-        // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は SCHEMA DDL 後でも writer で解決する。
-        if let Some(src) = Self::schema_added_creation_src(txn, &prepared.tokens)? {
+        // `schema_added` のみの Tx（Issue #3749・#4033）と SCHEMA の USAGE の DDL だけの Tx（Issue #4040）は、
+        // SCHEMA DDL 後でも未修飾名を共有 write txn で解決する（CTAS・一時表の作成は除く）。
+        if let Some(src) = Self::schema_added_path_src(txn, &prepared.tokens)? {
             return Ok(Some(src));
-        }
-        // SCHEMA の USAGE の DDL だけの Tx は、未修飾名の解決を共有 write txn で行う（Issue #4040）。
-        if txn.ddl_schema_usage_only() {
-            if let Some(src) = Self::schema_added_path_src(txn, &prepared.tokens)? {
-                return Ok(Some(src));
-            }
         }
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。

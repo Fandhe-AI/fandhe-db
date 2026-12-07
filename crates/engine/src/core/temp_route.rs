@@ -826,7 +826,7 @@ impl EngineCore {
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         // Tx 外の Parse（重ね見なし）なので点照会の窓口は要らない。
         let result = self.parse_sql_prepared_with_declared_in_session_unscrubbed(
-            session, sql, declared, None, None,
+            session, sql, declared, None, None, None,
         );
         self.scrub_for_session(session, result)
     }
@@ -839,18 +839,13 @@ impl EngineCore {
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
         overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        path_src: Option<super::PathSnap<'_>>,
         usage_writer: Option<&redb::WriteTransaction>,
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let gate_reached = std::cell::Cell::new(false);
-        // SCHEMA の USAGE の DDL だけの Tx は、未修飾名の解決と表の権限を共有 write txn で判定する
-        // （CTAS・一時表の作成は除く。簡易クエリの `schema_added_path_src` と同条件）。
-        let path_src = match usage_writer {
-            Some(w) => match crate::sql::lexer::tokenize_with_params(sql) {
-                Ok(t) if !Self::is_ctas_or_temp_create(&t) => Some(super::PathSnap::Writer(w)),
-                _ => None,
-            },
-            None => None,
-        };
+        // 未修飾名の解決の読み取り源は呼び出し側が決める（`schema_added` のみの Tx と SCHEMA の USAGE の DDL だけの Tx は
+        // `schema_added_path_src` が共有 write txn を渡す。CTAS・一時表の作成は除く）。表の権限は USAGE の DDL だけの Tx
+        // なら共有 write txn で判定する。
         let acl_src = match usage_writer {
             Some(w) => crate::sql::privilege_gate::read::AclSource::Writer(w),
             None => crate::sql::privilege_gate::read::AclSource::Latest,
@@ -1180,12 +1175,13 @@ impl EngineCore {
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
-        let result =
-            self.parse_sql_prepared_with_declared_in_txn_unscrubbed(session, txn, sql, declared);
-        self.scrub_for_session(session, result)
+        // 同じ Tx で作った未確定の SCHEMA の配下を Parse の段で解決しうるため、エラー文言の内部キーは確定済みカタログに
+        // 加えて Tx の write txn の SCHEMA 名でも表示名へ戻す（Bind の出口と同じ `scrub_error_in_txn`）。
+        self.parse_sql_prepared_with_declared_in_txn_unscrubbed(session, txn, sql, declared)
+            .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
-    /// [`Self::parse_sql_prepared_with_declared_in_txn`] の本体（scrub は公開入口が行う）。
+    /// [`Self::parse_sql_prepared_with_declared_in_txn`] の本体（scrub は公開入口が Tx 対応で行う）。
     fn parse_sql_prepared_with_declared_in_txn_unscrubbed(
         &self,
         session: &SessionState,
@@ -1199,11 +1195,18 @@ impl EngineCore {
             session,
             sql,
         )?;
+        // 同じ Tx で足した SCHEMA は確定済みカタログに無いため、未修飾名の解決を共有 write txn から引く
+        // （簡易クエリと同じ読み取り源。引けない文は従来どおり確定済みカタログ）。
+        let path_src = match crate::sql::lexer::tokenize_with_params(sql) {
+            Ok(tokens) => Self::schema_added_path_src(txn, &tokens)?,
+            Err(_) => None,
+        };
         let mut prepared = self.parse_sql_prepared_with_declared_in_session_unscrubbed(
             session,
             sql,
             declared,
             crate::sql::txn_overlay::probe_of(txn),
+            path_src,
             Self::schema_usage_writer(txn)?,
         )?;
         // ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の ACL 判定は確定済みカタログを引く
@@ -1860,6 +1863,7 @@ impl EngineCore {
         }
         if is_copy {
             super::txn_ddl::check_prepared_portal_after_ddl(session, txn, prepared, parsed)?;
+            super::txn_ddl::check_extended_copy_after_schema_creation(txn, parsed)?;
             super::txn_ddl::check_post_ddl_copy(txn)?;
             // `dropped` は簡易クエリ（#3773・#3774）と同じ範囲で拡張クエリも受理する（Issue #4046）。宛先の再解決は
             // 下の重ね見の区間で write txn を読み、確定済みカタログへ落とさない（消した関係は `42P01`）。

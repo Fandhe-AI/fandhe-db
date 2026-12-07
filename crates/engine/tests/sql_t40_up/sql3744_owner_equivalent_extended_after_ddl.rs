@@ -755,10 +755,9 @@ fn commit_rollback_and_rollback_to_follow_the_oracle() {
     }
 }
 
-/// 拒否が残る形（SCHEMA 配下の関係を作った Tx）は、所有者相当の主体の拡張クエリでも固定文言の `0A000`。
-// tracked: #3700
+/// SCHEMA 配下の関係を作った Tx は、所有者相当の主体の拡張クエリも受理する（Issue #4033。簡易クエリと同じ範囲）。
 #[test]
-fn schema_relations_stay_rejected_for_extended_queries() {
+fn schema_relations_are_accepted_for_extended_queries() {
     for who in WHOS {
         let (core, _g) = world(&format!("sql3744-schema-{who:?}"));
         let mut maker = ddl_session();
@@ -774,9 +773,8 @@ fn schema_relations_stay_rejected_for_extended_queries() {
             "CREATE TABLE sc.x (n INTEGER)",
         )
         .expect("table");
-        let e = wire_ext(&core, "alice", &mut s, &mut t, "SELECT n FROM sc.x", 1)
-            .expect_err("schema relation after DDL");
-        assert_eq!(e.wire_code(), "0A000", "{who:?}");
+        wire_ext(&core, "alice", &mut s, &mut t, "SELECT n FROM sc.x", 1)
+            .unwrap_or_else(|e| panic!("{who:?}: {e:?}"));
         let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
     }
 }

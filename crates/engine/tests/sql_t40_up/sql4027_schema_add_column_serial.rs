@@ -375,7 +375,7 @@ fn three_tenants_do_not_leak() {
     assert_eq!(outputs[0], outputs[1]);
 }
 
-/// 作成後の拡張 Execute は固定文言の `0A000`（未修飾 `nextval` が `public` の同名へ取り違えられるのを防ぐ）。
+/// 作成後の SEQUENCE の関数を呼ぶ拡張 Execute は固定文言の `0A000`（未修飾 `nextval` が `public` の同名へ取り違えられるのを防ぐ）。
 #[test]
 // tracked: #3700
 fn extended_execute_after_the_add_is_closed() {
@@ -429,10 +429,9 @@ fn skipped_serial_with_sibling_change_keeps_extended_execute_open() {
     assert!(r.is_ok(), "{}", brief(&r));
 }
 
-/// 実際に採番列を足した文は、兄弟のアクションが並んでも印が立ち、後続の拡張 Execute は `0A000`。
+/// 実際に採番列を足した文は、兄弟のアクションが並んでも印が立つが、後続の拡張 Execute は受理する（Issue #4033）。
 #[test]
-// tracked: #3700
-fn created_serial_with_sibling_closes_extended_execute() {
+fn created_serial_with_sibling_keeps_extended_execute_open() {
     let (core, _g) = new_core("sql4027-x3");
     world(&core, "alice");
     auto_ok(
@@ -453,7 +452,7 @@ fn created_serial_with_sibling_closes_extended_execute() {
         &mut txn,
         "INSERT INTO public.d (id, n) VALUES (1, 1) USING OPERATION_ID 'x3'",
     );
-    assert_eq!(r.as_ref().err().map(|e| e.wire_code()), Some("0A000"));
+    assert!(r.is_ok(), "{}", brief(&r));
 }
 
 /// 同名の列を `ADD COLUMN k INTEGER, ADD COLUMN IF NOT EXISTS k SERIAL` と並べ、後者が skip された場合は

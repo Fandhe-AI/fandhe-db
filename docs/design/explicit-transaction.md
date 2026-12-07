@@ -4739,8 +4739,8 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 | ---- | ---- |
 | 簡易クエリ（SELECT・DML・EXPLAIN） | writer で解決して受理 |
 | 簡易 COPY（FROM STDIN・TO STDOUT） | writer で解決して受理 |
-| 拡張の Parse・Describe | Describe で閉じる（`0A000`）。#4033 |
-| 拡張の Execute | 閉じる（`0A000`）。#4033 |
+| 拡張の Parse・Describe | 受理（#4033） |
+| 拡張の Execute | 受理（#4033。SEQUENCE の関数を呼ぶ文は閉じたまま） |
 | 拡張 COPY（`arm_copy_target`） | 閉じる（`0A000`）。#4034 |
 | 列挙外の形（結合 DML・MERGE（表・型を作った後。#4035 は空の SCHEMA だけの Tx を受理済み）・データ変更 CTE・CTAS・`current_schema()`・SCHEMA 以外の DDL） | 閉じる（`0A000`）。#3700・#4036・#4037・#3699 |
 
@@ -5374,3 +5374,24 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 - `sql4041_rewind`: COMMIT・ROLLBACK・`ROLLBACK TO`・別セッションからの未コミット不可視・付与者自身の BEGIN・COMMIT。
 - `sql4041_tenants`: 3 テナントの相互不干渉（双方向）、剥奪された `rb` の応答と `rc` の REVOKE の応答が他テナントの定義の有無で一致、文言に他テナントの名前を含まない。
 - 対象外: 表・列の権限の REVOKE の後の後続文は #3713。REVOKE の後の DDL の `42501` は単体テスト（`schema_recheck_tests.rs`）が固定済みで、SQL 経由では観測できない。
+
+## #4033 の実装記録（SCHEMA 配下の表を作った Tx の拡張クエリの受理。SQL-80・TABLE-27 のポインタ。親 #3700）
+
+### 目的と決定
+
+- 目的: 拡張クエリ（Parse・Describe・Bind・Execute）の名前解決を簡易クエリと同じ読み取り源（共有 write txn と重ね見）にそろえ、印による一律の閉鎖を外す。
+- D1: `schema_added_path_src`（`schema_added` のみの Tx。CTAS・一時表の作成を除く全文）を、簡易クエリに加え拡張の Parse（`parse_sql_prepared_with_declared_in_txn_unscrubbed`）と Bind・Describe(S) の再解決（`writer_path_src`）の読み取り源にした。鍵は印ではなく `ddl_schema_added_only`。
+- D2: `check_prepared_portal_after_ddl_inner` の閉鎖条件から `schema_relations_created`・`schema_added_then_populated` を外し、受理の範囲は Execute 本体の `check_post_ddl_statement`（簡易クエリと共有）で判定する。
+- D3: 拡張 `COPY` は `check_extended_copy_after_schema_creation` で閉じたまま（受け皿は #4034）。
+- D4: populated の Tx の Describe は `check_post_ddl_statement` を通す（Execute と同じ判定）。
+- D5: 照合の根拠が無い経路（stale の portal・生の `ParsedSql`・ACL 主体）は従来どおり閉じる。
+- D6: 未修飾の SEQUENCE 名（`nextval`・`currval`・`setval`・`lastval`）の実行時の解決は write txn を読まない。実測で `public` の同名の SEQUENCE が進んだため、SCHEMA 配下の関係を作った Tx の拡張 Execute のうち、これらの関数を呼ぶ文は固定文言の `0A000` のまま（受け皿は #3700）。
+
+### 検証
+
+- 確定済みの SCHEMA の配下に作った Tx（`sql4033_confirmed`）と、同じ Tx で作った SCHEMA（`sql4033_matrix`・`sql4033_rewind`）の両方で、作成を先に確定させた世界との一致を固定した。DDL の前に Parse した文も含む。
+- wire: `sql4032_txn_schema_populated` で拡張 Execute の受理を固定した。
+
+### 未実施・対象外
+
+- 拡張 `COPY` は #4034、データ変更 CTE・CTAS は #4036、`current_schema()`・表示名は #4037。束縛ロール（ACL 主体）の行列と ENUM 列の Describe の型 OID の個別の固定は未実施。

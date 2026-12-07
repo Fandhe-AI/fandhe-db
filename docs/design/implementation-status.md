@@ -3312,3 +3312,10 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `tests/simd_bench_reference.rs` にコサイン版の単体テスト（`cosine_top_k` との一致・内積と順位が分かれる入力・同じ向きの同距離・ゼロノルムの NaN の末尾・境界と長さの検証）を足した。`tests/c1_bench_accept.rs` の e2e はベンチと同じ参照を使い、内積とコサイン距離で上位が分かれる行を corpus に足した。
 - 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 合否に含めない診断 A/B（`diagnostic_ab(sql_surface_vs_core_search)`）は、b 側の `VectorCore::search` が内積のままで a 側の `<=>` と計算が異なる。受け皿の Issue は未起票（起票はユーザー承認待ち）。
+
+## Issue #4033: SCHEMA 配下の表を作った Tx の拡張クエリを受理する（SQL-80・TABLE-27。親 #3700）
+
+- 変更: 拡張の Parse・Bind・Describe の解決源を簡易クエリと同じ write txn にそろえ、版が一致する portal の一律の閉鎖を外した。拡張 `COPY`・SEQUENCE の関数を呼ぶ文は閉じたまま。
+- 追加テスト: engine の `sql4033_matrix`・`sql4033_confirmed`・`sql4033_rewind`。wire の `sql4032_txn_schema_populated` を受理へ更新。
+- 記録: `docs/design/explicit-transaction.md`「#4033 の実装記録」。
+- 対象外: 拡張 `COPY` は #4034、CTAS・データ変更 CTE は #4036、`current_schema()`・表示名は #4037、SEQUENCE の関数の解決は #3700。
