@@ -142,13 +142,13 @@ class ParseTests(unittest.TestCase):
 
 
 FOOTER = "\U0001F916 Generated with [Claude Code](https://claude.com/claude-code)"
-# 実 PR の Cursor の自動要約と同じ形の区間（本文は合成）。除外せず通常の本文として検査されることの固定用
-CURSOR_BLOCK = (
-    "<!-- CURSOR_SUMMARY -->\n---\n\n> [!NOTE]\n> **Low Risk**\n> synthetic text\n> \n"
-    "> <sup>Reviewed by [Cursor](https://cursor.com) for commit "
+# 実 PR の他の App の自動要約と同じ形の区間（本文は合成）。除外せず通常の本文として検査されることの固定用
+OTHER_APP_BLOCK = (
+    "<!-- EXAMPLE_REVIEW_SUMMARY -->\n---\n\n> [!NOTE]\n> **Low Risk**\n> synthetic text\n> \n"
+    "> <sup>Reviewed by [Example Review](https://example.com) for commit "
     "0123456789abcdef0123456789abcdef01234567. Automated code reviews are set up on this repo. "
-    "Configure [here](https://www.cursor.com/dashboard).</sup>\n"
-    "<!-- /CURSOR_SUMMARY -->"
+    "Configure [here](https://example.com/dashboard).</sup>\n"
+    "<!-- /EXAMPLE_REVIEW_SUMMARY -->"
 )
 BASE = "## 対象外\n\n- a #1\n- b #2\n"
 
@@ -209,10 +209,10 @@ class AutoSummaryTests(unittest.TestCase):
         secs = cic.extract_out_of_scope_sections(BASE + "\n```\n" + FOOTER + "\n```\n")
         self.assertEqual(secs[0].excluded, {})
 
-    def test_cursor_summary_not_excluded(self):
-        # Cursor の自動要約の区間は既定の形でも除外せず、区間内の行を通常どおり項目として数える
+    def test_other_app_summary_not_excluded(self):
+        # 他の App の自動要約の区間は既定の形でも除外せず、区間内の行を通常どおり項目として数える
         # （生成元を fail-closed に確認できないため。UNTRACKED は close 時に人が判断する）
-        blk = CURSOR_BLOCK.replace("synthetic text", "remaining work #9")
+        blk = OTHER_APP_BLOCK.replace("synthetic text", "remaining work #9")
         secs = cic.extract_out_of_scope_sections(BASE + "\n" + FOOTER + "\n\n" + blk + "\n")
         self.assertEqual(secs[0].excluded, {"claude-code-footer": 1})
         self.assertGreater(len(secs[0].items), 2)
@@ -307,15 +307,15 @@ class IntegrationTests(unittest.TestCase):
         _, pquiet, _ = run_cli(plain, ["100"])
         self.assertNotIn("EXCLUDED", pquiet)
 
-    def test_cursor_summary_counted_as_untracked(self):
-        # PR 本文末尾の Cursor の自動要約は除外せず、受け皿の無い行は UNTRACKED として報告する
-        g = FakeGh(bodies={101: (901, "## 対象外\n\n- see #600\n\n" + FOOTER + "\n\n" + CURSOR_BLOCK + "\n")},
+    def test_other_app_summary_counted_as_untracked(self):
+        # PR 本文末尾の他の App の自動要約は除外せず、受け皿の無い行は UNTRACKED として報告する
+        g = FakeGh(bodies={101: (901, "## 対象外\n\n- see #600\n\n" + FOOTER + "\n\n" + OTHER_APP_BLOCK + "\n")},
                    tree={100: [101], 101: []})
         code, out, _ = run_cli(g, ["100", "--verbose"])
         self.assertEqual(code, 1, out)
         self.assertIn("UNTRACKED   issue #101 pr #901", out)
         self.assertIn("OK          issue #101 pr #901", out)
-        self.assertNotIn("cursor", out.lower())
+        self.assertNotIn("example", out.lower())
 
     def test_verbose_reports_both_same_heading_sections_outside_tree(self):
         # ツリー外 PR に同名見出しの対象外節が 2 つあり両方のフッターを除外したとき、2 つとも EXCLUDED に出る
