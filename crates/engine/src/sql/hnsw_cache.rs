@@ -4026,7 +4026,7 @@ mod tests {
 
     #[test]
     fn mark_uncacheable_in_guard_causes_lookup_to_report_build_failed_this_generation() {
-        // Cursor Bugbot 指摘対応（PR #434・"Uncacheable HNSW rebuilt every query"）:
+        // レビュー指摘対応（PR #434・"Uncacheable HNSW rebuilt every query"）:
         // `record_base` が単体で `MAX_HNSW_CACHE_TOTAL_BYTES` を超えるベースを
         // 拒否する経路（`mark_uncacheable_in_guard` 呼び出し）と、既存の
         // `record_build_failed`（構築失敗）は同じ負のキャッシュ機構を共有する

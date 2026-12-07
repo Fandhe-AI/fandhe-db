@@ -454,7 +454,7 @@ per-run 生値（`target=hnsw_search`・`reference=brute_force` それぞれの
 すべての可視率50%点で `masked_short_queries=0`（`k` 未満の返却は発生せず、
 非 vacuous な計測であることを確認。`hnsw_search_bench.rs` の
 `call_index` ガードにより warmup フェーズの検索は計測に含まれない
-——Bugbot 指摘・Issue #491）。
+——レビュー指摘・Issue #491）。
 
 ### `make hnsw-search-recall` 不変確認（Recall@10。ef=64／256）
 

@@ -154,7 +154,7 @@ detail 文言（`"{op} rejected: invalid row"`）に操作名を埋め込む。U
 
 ## 判断 D: SET 値の形状検証は対象行探索より前・列出力の累計サイズは確保前に検証する
 
-コードレビュー（codex-review P1・Cursor Bugbot Medium）で 2 件の指摘があり、
+コードレビュー（codex-review P1・別のレビューの Medium）で 2 件の指摘があり、
 いずれも本判断として対処した。
 
 1点目（無制限確保）: `row_codec::encode_scalar_columns`（`decode_scalar_columns`
@@ -178,7 +178,7 @@ detail 文言（`"{op} rejected: invalid row"`）に操作名を埋め込む。U
    変更し、対象の有無に関わらず常に同一の判定（拒否または合格）になる契約へ
    揃えた。
 
-追記（Cursor Bugbot Medium 指摘・PR #989 再指摘）: 上記 2 点目の対策後も、
+追記（レビューの Medium 指摘・PR #989 再指摘）: 上記 2 点目の対策後も、
 列ごとの `MAX_TEXT_FIELD_LEN` 検査単独では `encode_scalar_columns` の
 フレーミングオーバーヘッド（presence(1)＋長さ(4)）を考慮しないため、
 `MAX_TEXT_FIELD_LEN` ちょうどの SET 値が「対象行が存在する場合のみ」

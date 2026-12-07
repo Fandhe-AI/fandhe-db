@@ -156,7 +156,7 @@ class SelfServer:
         self.proc: subprocess.Popen | None = None
         # 子プロセスの stdout/stderr の書き出し先（ファイル）。パイプ（`subprocess.PIPE`）
         # を使うと、誰も読み取らない間に OS のパイプバッファが満杯になって
-        # wire-server の `eprintln` がブロックしデッドロックし得る（Bugbot 指摘）ため、
+        # wire-server の `eprintln` がブロックしデッドロックし得る（レビュー指摘）ため、
         # 必ずファイルへ落とし、起動失敗時の診断はファイルを読み戻す。
         self.log_path: str | None = None
         self._log_file = None

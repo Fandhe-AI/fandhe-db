@@ -61,7 +61,7 @@ name: Recall
 # （workflow_dispatch は選択 ref の workflow 定義を使う）。加えて repo レベルの
 # Actions secrets（`secrets.*`）はどのブランチのどの workflow からも読めるため、
 # YAML 内の if 条件だけでは `HYBRID_RECALL_MIN_*` の参照を防げない
-# （Cursor Bugbot High 指摘。当初の指摘は repo variables に対するものだったが、
+# （レビューの High 指摘。当初の指摘は repo variables に対するものだったが、
 # repo レベルの secrets も同じくどのブランチからも読める点は変わらないため、
 # secrets 化後も environment によるスコープ限定が引き続き必要）。
 #
@@ -170,7 +170,7 @@ jobs:
     # environment 保護（deployment branch policy で main のみに制限。
     # リポジトリ管理者が事前に作成する）が実際の実行境界。`secrets.HYBRID_RECALL_MIN_*`
     # はこの environment の secrets として設定し、repo レベルには置かない
-    # （冒頭コメント参照。Cursor Bugbot High 指摘対応＋Issue #286 の secrets 化）。
+    # （冒頭コメント参照。レビューの High 指摘対応＋Issue #286 の secrets 化）。
     environment: recall-gate
     permissions:
       contents: read

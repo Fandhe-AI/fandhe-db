@@ -76,7 +76,7 @@
   `workflow_dispatch` すれば実行境界として機能しない。加えて repo レベルの
   Actions secrets はどのブランチのどの workflow からも読めるため、YAML 内の
   if 条件だけでは `HYBRID_RECALL_MIN_*` の参照自体を防げない
-  （Cursor Bugbot High 指摘）。
+  （レビューの High 指摘）。
 
   そのため実際の実行境界は YAML の条件式ではなく GitHub Environments の
   ブランチ保護で作る: `recall-regression` job に `environment: recall-gate`

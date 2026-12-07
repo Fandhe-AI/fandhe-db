@@ -14361,7 +14361,7 @@ mod tests {
 
     #[test]
     fn trailing_dot_integer_beyond_f64_exact_range_is_rejected_not_silently_rounded() {
-        // Cursor Bugbot 指摘（PR #1020）: `sql::lexer::lex_number`（Issue #885・D5）
+        // レビュー指摘（PR #1020）: `sql::lexer::lex_number`（Issue #885・D5）
         // が生成する末尾ドット付き整数トークン（`1.` 形）は、桁だけを見る旧判定
         // （`bytes().all(is_ascii_digit)`）だと非整数扱いになり exactness ガードを
         // 素通りしていた。`9007199254740993.`（2^53 超）が `22003` で拒否される
@@ -15790,7 +15790,7 @@ mod tests {
 
     #[test]
     fn defining_a_function_named_case_is_rejected() {
-        // Bugbot 指摘の回帰テスト（Issue #921）: `CASE` は `parse_primary_expr`
+        // レビュー指摘の回帰テスト（Issue #921）: `CASE` は `parse_primary_expr`
         // が `'('` の有無を見ず常に文脈的キーワードとして消費するため、同名の
         // UDF を許すと `case(...)` という呼び出しが構文解析段で CASE 式に
         // 吸われ、定義した UDF を呼び出す手段が無くなってしまう。`COALESCE`／

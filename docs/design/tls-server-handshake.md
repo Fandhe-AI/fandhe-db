@@ -118,7 +118,7 @@ handshake_read_timeout_matches_wire_read_timeout` で固定した。このタイ
 
 ## PR #1046 レビュー指摘の是正
 
-Issue #965 の PR（#1046）に対する codex・Bugbot の指摘（いずれも
+Issue #965 の PR（#1046）に対する codex ほかのレビューの指摘（いずれも
 `crates/wire-server/src/tls/server_handshake.rs`）を是正した。
 
 1. **読み取りタイムアウトの絶対期限化**（codex P1）: `perform_server_
@@ -152,7 +152,7 @@ Issue #965 の PR（#1046）に対する codex・Bugbot の指摘（いずれも
    回帰テストを 3 本追加: `close_notify_poisons_the_session_against_
    further_data`・`receiving_close_notify_poisons_the_session_against_
    further_data`・`open_record_decrypt_failure_poisons_the_session`。
-3. **middlebox 互換ダミー CCS の受理上限撤廃**（Bugbot High）:
+3. **middlebox 互換ダミー CCS の受理上限撤廃**（別のレビューの High）:
    `MAX_DUMMY_CCS_RECORDS`（既定 1）は RFC 8446 §5 の「最初の
    ClientHello を送信／受信した後から相手の Finished を受信するまでの
    間に届いた値 `0x01` の平文 CCS は、件数の上限を設けず単純に読み
@@ -239,7 +239,7 @@ Issue #965 の PR（#1046）に対する codex・Bugbot の指摘（いずれも
    `user_canceled_after_handshake_ignores_data_until_close_notify`・
    `dummy_ccs_after_user_canceled_is_still_validated`・
    `dummy_ccs_after_user_canceled_outside_window_is_rejected` を追加した。
-8. **タイムアウト復元失敗時の shutdown**（Bugbot Low）: client Finished
+8. **タイムアウト復元失敗時の shutdown**（別のレビューの Low）: client Finished
    受理後の読み書きタイムアウトの通常値への復元（上記 5）に失敗した
    場合、`?` で `Err` を返すだけで確立済みの `TlsSession` を drop し、
    接続を shutdown していなかった。他の driver 失敗経路と同じく shutdown

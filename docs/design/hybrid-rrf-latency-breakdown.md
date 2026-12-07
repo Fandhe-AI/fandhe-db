@@ -524,7 +524,7 @@ implementation` 等の既存参照実装比較テストが green のまま）。
 | `vm_hwm_kb`（測定時点までのピーク RSS） | 43,928 kB |
 
 RSS 計測は、プロセス内でこの 1 回が最初かつ唯一の `SparseIndex::build`
-呼び出しになる位置へ置いている（codex-review 指摘・Cursor Bugbot 指摘・
+呼び出しになる位置へ置いている（codex-review 指摘・
 PR #424。当初は複製実装の構造的整合性チェック〔`build_actually_
 succeeds`〕を別途 `SparseIndex::build` して破棄する形で RSS 計測の直前に
 残しており、その確保・解放でアロケータ／ページがウォームになって、

@@ -294,7 +294,7 @@ Issue #510・#511（`SimdKernel::dot_block4`。`docs/design/dot-kernel-row-block
 > 再計算では復元できなかった（codex-review 指摘。旧版の値は誤りとして
 > 破棄する）。本節はベンチ側の参照区間計測を A/B 側と対称な `repeat` 回
 > 走査へ修正し（cache_resident でも `CACHE_RESIDENT_REPEAT`＝200 回反復を
-> 反映。Cursor Bugbot 指摘）、参照区間の 1 プロセスぶんの代表値
+> 反映。レビュー指摘）、参照区間の 1 プロセスぶんの代表値
 > （`ref_median_ms`）を出力するよう変更（`crates/engine/benches/dot_kernel_bench.rs`・
 > `benches/harness/dot_block.rs::render_block_ab_reference_line`）したうえで
 > 全数値を実機で再計測した。以下は再計測後の値である。

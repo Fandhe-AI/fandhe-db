@@ -78,7 +78,7 @@ ctx=tenant-b）は同一 `EngineCore` を使い回すため、2 回目以降は�
 `SqlArenaCache` の寄与を示す」という既存の解釈は W0-hot（同一 `EngineCore`
 を使い回す `execute_sql` のみの区間）との差分に DB 起動コストを混入させない
 ことに依存しており、`W0-cold` 側を `A0c` に合わせて変更すると崩れるため
-（PR #586 codex-review・Cursor Bugbot 指摘）。`make bench-scan-stage-profile`
+（PR #586 codex-review 指摘）。`make bench-scan-stage-profile`
 で `A0a`／`A0c-cold` を出力・整合性検証すること（COUNT 値が期待値と一致）を
 確認済み。
 
