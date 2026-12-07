@@ -3305,6 +3305,14 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4041 の実装記録」。
 - 対象外: 表・列の権限の REVOKE の後の後続文は #3713、DDL の後の `SET ROLE` は #3533。
 
+## Issue #4158: `bench-c1` の Recall@20 の参照オラクルを `<=>` と同じコサイン距離にする（SQL-1・SQL-33・TASK-83・TASK-237 のポインタ）
+
+- 原因: `sql_c1_bench.rs` の参照オラクルが内積の `CpuScalarProvider::search`（スコア降順）のままで、`<=>` がコサイン距離（距離昇順）へ変わった後の SQL 表層と距離の定義が食い違っていた。ローカル（macOS aarch64・Neon・論理 16 コア）の実測で 20 クエリ中 19 クエリに差があり `recall_min=0.85`。SQL 表層の結果は、コサイン距離の総当たり（製品カーネルと独立な f64 の計算の両方）と順序まで一致していた。同距離の入れ替わり・浮動小数点の逆転・取りこぼしは無かった。
+- ベンチ: 参照を `harness::scalar_reference::top_k_ids_cosine_scalar`（`dot_scalar` の逐次和で内積とノルム²を求め、`cosine_distance_from_parts` で距離へ換算。距離昇順・NaN は末尾・同距離は id 昇順）へ替えた。閾値（`BENCH_SQL_C1_MIN_RECALL=1.0`）は変えていない。修正後の同じ条件の実測は `recall_min=1.000000`・p95 は 100ms を大きく下回る。
+- テスト: `tests/simd_bench_reference.rs` にコサイン版の単体テスト（`cosine_top_k` との一致・内積と順位が分かれる入力・同じ向きの同距離・ゼロノルムの NaN の末尾・境界と長さの検証）を足した。`tests/c1_bench_accept.rs` の e2e はベンチと同じ参照を使い、内積とコサイン距離で上位が分かれる行を corpus に足した。
+- 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 合否に含めない診断 A/B（`diagnostic_ab(sql_surface_vs_core_search)`）は、b 側の `VectorCore::search` が内積のままで a 側の `<=>` と計算が異なる。受け皿の Issue は未起票（起票はユーザー承認待ち）。
+
 ## Issue #4033: SCHEMA 配下の表を作った Tx の拡張クエリを受理する（SQL-80・TABLE-27。親 #3700）
 
 - 変更: 拡張の Parse・Bind・Describe の解決源を簡易クエリと同じ write txn にそろえ、版が一致する portal の一律の閉鎖を外した。拡張 `COPY`・SEQUENCE の関数を呼ぶ文は閉じたまま。
