@@ -21,7 +21,10 @@ const SCENARIOS: &[&[&str]] = &[
         "SET search_path TO s, public",
         "INSERT INTO t (a) VALUES ('q')",
     ],
-    &["SELECT current_schemas(false)"],
+    &[
+        "SET search_path TO s, public",
+        "SELECT current_schemas(false)",
+    ],
     &["SELECT a FROM nosuch.t"],
     &["SELECT a FROM s.nosuch"],
     &["SELECT a FROM public.t ORDER BY a"],
