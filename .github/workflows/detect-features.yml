@@ -7,31 +7,18 @@ name: Detect features (Apple Silicon)
 # `is_aarch64_feature_detected!` マクロが Apple Silicon 上で実際にどう振る舞うかを
 # CI ログへ記録する。
 #
-# 情報提供専用（spec 由来の閾値を持たない）。両ジョブは自動マージ運用の都合で必須
-# チェックへ登録するが、対象外 PR では skipped で合格扱いになる。secrets は使用しない。private submodule（docs/spec）は取得しない。実測結果は
-# `docs/design/chip-kernel-guidelines.md` の該当節へ手動で転記する運用とする
+# 情報提供専用（spec 由来の閾値を持たない）。secrets は使用しない。private submodule（docs/spec）は取得しない。
+# 実測結果は `docs/design/chip-kernel-guidelines.md` の該当節へ手動で転記する運用とする
 # （README「実装方針（要点）」の #468 小節参照）。
 
-# トリガ設計: `pull_request` は paths フィルタを付けず全 PR で起動し、先頭の
-# `detect-changes` ジョブ（ubuntu・数秒）が PR の変更ファイル一覧から対象パス
-# （`isa.rs`・`detect_features.rs`・`tests/isa.rs`・本 workflow）の変更有無を判定する。
-# 実機検証本体の `detect-apple`（macos-latest）は対象パスが変更された PR と
-# main への push・`workflow_dispatch` で実行し、それ以外の PR では skipped の check-run を残す。
-# 対象パスには、本 workflow・ルートの `Cargo.lock`・`rust-toolchain.toml`・依存と feature を
-# 定める `Cargo.toml`（ルートと engine）も含める（組織の CI 方針 Fandhe-AI/actions#227 の
-# 「CI 定義・ロックファイル・ツールチェーンを変える PR では省かない」。AGENTS.md の該当節）。
-#
-# paths フィルタ方式（対象外 PR では check-run 自体が存在しない）を採らない理由:
-# 本リポの自動マージ運用（implement-issue-tree の G0 ゲート）は「PR HEAD 上の全
-# check-run が必須チェックに含まれる」かつ「全必須チェックの check-run が HEAD に
-# 存在する」ことを要求するため、両ジョブを必須チェックへ登録しつつ、対象外 PR でも
-# check-run（skipped）が常に存在する構成でなければ、`isa.rs` を触る PR か触らない PR の
-# どちらかで自動マージが止まる。skipped の check-run は GitHub の必須チェック判定で
-# 合格扱いになる。Apple Silicon 上の自動検証経路（AGENTS.md「CI・ワークフローの
-# 改変」の検証ジョブ非弱体化）は維持する。
+# トリガ設計: main への push と `workflow_dispatch` だけで起動し、`pull_request` では起動しない
+# （2026-12-08 の利用者の決定。PR の CI は ubuntu だけにし、macOS の枠待ちで PR を止めない。
+# Apple Silicon 実機の検証が PR で検査ゼロになるのは受容済み）。PR の HEAD に本 workflow の
+# check-run は出ないため、必須チェック（ruleset）には含めない。main への push の最新の run が
+# success 以外なら `main-red-notify.yml` の `notify-detect-features` が Issue で知らせる。
+# 2026-12-08 までは PR でも起動し、`detect-changes`（ubuntu）が対象パスの変更を判定して
+# `detect-apple` を省いていた（Fandhe-AI/actions#227）。PR で起動しなくなったため判定ジョブは消した。
 on:
-  pull_request:
-  # PR で省いた検証を main で必ず実行する（Fandhe-AI/actions#227。main への push は全体を実行する）
   push:
     branches: [main]
   workflow_dispatch:
@@ -40,84 +27,15 @@ permissions:
   contents: read
 
 concurrency:
-  # event を group に含め、main への push と workflow_dispatch が互いを cancel しないようにする。
-  # PR と main への push は新しい run で古い run を cancel する（Fandhe-AI/actions#227）。
-  # workflow_dispatch は cancel しない（.claude/rules/github-actions.md「発火条件の方針」）
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  # event を group に含め、main への push と workflow_dispatch が互いの待ちを置き換えないようにする。
+  # どちらも実行中の run を取り消さない（実行 1 本＋最新 1 本の待ち。待ちの run は、さらに新しい run に
+  # 置き換わる）。連続マージでも実行中の commit の結果を残すため（2026-12-08 の利用者の決定。
+  # .claude/rules/github-actions.md「発火条件の方針」）
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  # 対象パスの変更有無を PR の変更ファイル一覧（REST API）から判定する。
-  # git の履歴取得（fetch-depth: 0）を避けて数秒で終える。main への push・workflow_dispatch では
-  # 判定を省略し常に実行対象とする。API 取得に失敗した場合は fail-closed で
-  # 「変更あり」と扱い、実機検証を省略しない。
-  detect-changes:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      changed: ${{ steps.judge.outputs.changed }}
-    steps:
-      - name: Judge whether feature-detection paths changed
-        id: judge
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "${EVENT_NAME}: run detect-apple unconditionally"
-            exit 0
-          fi
-          # 変更ファイル一覧は 1 回だけ取得し、件数照合と対象パス照合の両方に使う。
-          # 改名（rename）は新パス `filename` に加えて旧パス `previous_filename` を持つため、
-          # 対象ファイルを移動する PR で検証が skipped にならないよう新旧両方を照合する。
-          # API 呼び出し（一覧・件数とも）の失敗は fail-closed で「変更あり」と扱う
-          if ! listing=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --slurp); then
-            echo "failed to list PR files; fail-closed to changed=true"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! expected=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.changed_files'); then
-            echo "failed to read changed_files; fail-closed to changed=true"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # List pull requests files はページングしても最大 3000 件までしか返さない。
-          # PR の changed_files（総数）と取得件数が一致しない不完全な一覧では対象パスが
-          # 取得範囲外にある可能性があるため、fail-closed で「変更あり」と扱う
-          fetched=$(jq 'map(length) | add // 0' <<< "$listing")
-          if [ "$fetched" -ne "$expected" ] || [ "$expected" -ge 3000 ]; then
-            echo "file list incomplete (fetched=$fetched, changed_files=$expected); fail-closed to changed=true"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          files=$(jq -r '.[][] | .filename, (.previous_filename // empty)' <<< "$listing")
-          changed=false
-          while IFS= read -r f; do
-            case "$f" in
-              crates/engine/examples/detect_features.rs|crates/engine/src/isa.rs|crates/engine/src/isa/x86_block4.rs|crates/engine/src/isa/neon_block4.rs|crates/engine/src/isa/neon_i8.rs|crates/engine/tests/isa.rs|.github/workflows/detect-features.yml)
-                changed=true ;;
-              # CI 定義以外で本ジョブの結果を変えうるもの: ロックファイル・ツールチェーン・依存と feature の定義
-              Cargo.lock|rust-toolchain.toml|Cargo.toml|crates/engine/Cargo.toml)
-                changed=true ;;
-            esac
-          done <<< "$files"
-          echo "changed=$changed" >> "$GITHUB_OUTPUT"
-          echo "feature-detection paths changed: $changed"
-
   detect-apple:
-    needs: detect-changes
-    # 'false' のときだけ省く（出力が空など判定できない値は実行に倒す fail-closed）。
-    # detect-changes 自体が失敗した場合は本ジョブは skipped になるが、必須チェックの
-    # detect-changes が失敗のままなのでマージできない
-    if: needs.detect-changes.outputs.changed != 'false'
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
