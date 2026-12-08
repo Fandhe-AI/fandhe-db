@@ -5684,7 +5684,6 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - 読み取り元の選択点は `ddl_acl_writer_wired`（= USAGE だけ または `ddl_acl_catalog_only`）の 1 か所のまま。`acl_writer_for`・`schema_usage_writer`・COPY の宛先・Bind 再検査が一斉に write txn へそろう。
 - 3 種別の混在は同じ write txn の ACL・ロールの閉包・所有者で判定されるため受理する。Policy・Trigger・Function・SchemaUsage・表や SCHEMA の DDL との混在は固定文言の `0A000`（受け皿は #4155）。
 - `Trigger` との混在: `acl_catalog_marks_allow_in` は `ddl_acl_catalog_only`、`trigger_marks_allow_in` は `ddl_trigger_only`（印がちょうど `{Trigger}`）を要する。`{Role, Trigger}` などは両方が偽で、DDL・Tx 制御・`SET`/`SHOW` 以外は固定文言の `0A000`。COPY の明示ゲートも両方が独立に効く（`sql3737_boundary_texts`・`sql4050_rejections` で固定）。
-- `Trigger` との混在: `acl_catalog_marks_allow_in` は `ddl_acl_catalog_only`、`trigger_marks_allow_in` は `ddl_trigger_only`（印がちょうど `{Trigger}`）を要する。`{Role, Trigger}` などは両方が偽で、DDL・Tx 制御・`SET`/`SHOW` 以外は固定文言の `0A000`。COPY の明示ゲートも両方が独立に効く。
 
 ### 読み手の棚卸し
 
