@@ -120,7 +120,7 @@ fn warm(core: &EngineCore) {
 
 fn no_foreign_marks(v: &[String]) {
     for o in &v[..2] {
-        assert!(!o.contains("bob-") && !o.contains("carol-"), "{o}");
+        assert!(!o.contains("bob") && !o.contains("carol"), "{o}");
     }
 }
 
@@ -280,7 +280,7 @@ fn prepared_statements_follow_the_catalog_version() {
     tx_ok(&core, &mut s, &mut t, RENAME);
     let stale = rows(ext_execute(&core, "alice", &mut s, &mut t, &old));
     assert!(!stale.starts_with("ok"), "{stale}");
-    assert!(!stale.contains("bob-"), "{stale}");
+    assert!(!stale.contains("bob"), "{stale}");
     tx_ok(&core, &mut s, &mut t, "ROLLBACK TO a");
     assert_eq!(
         t.status(),
