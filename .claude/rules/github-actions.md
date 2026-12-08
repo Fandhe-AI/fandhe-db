@@ -19,7 +19,7 @@ CI は PR ごとに走るため、遅いジョブはそのまま開発速度の�
 - 本リポは **public**。runner は GitHub ホステッド（`ubuntu-latest`）を既定とする
 - 例外 1: `detect-features.yml` の `detect-apple` は `macos-latest`（Apple Silicon 実機での feature 検出が目的の OS 要件）。PR では起動せず、main への push と `workflow_dispatch` だけで実行する（2026-12-08 の利用者の決定。PR の CI は ubuntu だけにする。PR で検査ゼロになるのは受容済み）
 - 例外 2（組織承認済み。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）: `ai-review.yml` が呼ぶ reusable workflow
-  （`ai-review-multi.yml`）の review ジョブ（provider: codex・antigravity と、gate の外の local LLM）は、provider ごとの self-hosted の専用 runner
+  （`ai-review-multi.yml`）の review ジョブ（provider: codex・antigravity・local LLM）は、provider ごとの self-hosted の専用 runner
   （非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）。
   fork PR では reusable workflow 側が fail-closed で実行を拒否する。適用条件・例外が及ばない範囲は
   Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。
@@ -58,8 +58,8 @@ branch protection（classic）は未設定。主なジョブ名:
   `strict` が false のまま・bypass が 0 件のままを確かめる。削除・改名は Claude が行わない）
 - 集約ジョブ（`lint-docs-complete`・`rust-base-ci-complete`）は reusable 側にある。新しい reusable を呼ぶ場合は集約ジョブを必須に加える
 - **ai-review の必須は集約ジョブ `ai-review / ai-review-gate`（integration_id 15368）1 本だけ**（オーナー決定 2026-12-06・12-07）。
-  provider ごとの `ai-review / codex / *`・`ai-review / antigravity / *` と gate の外の `ai-review / local-llm / *` は必須に入れない
-  （provider の追加・削除は `Fandhe-AI/actions` 側の変更だけで起き、列挙すると追随のたびに ruleset の PUT が要るため。gate は全 provider が通ったときだけ成功する）。
+  provider ごとの `ai-review / codex / *`・`ai-review / antigravity / *`・`ai-review / local-llm / *` は必須に入れない
+  （provider の追加・削除は `Fandhe-AI/actions` 側の変更だけで起き、列挙すると追随のたびに ruleset の PUT が要るため。gate は codex・antigravity が通ったうえで、local LLM が完走して P0/P1 を出していないときに成功する）。
   autoMerge の G0 は PR HEAD の全 check-run が必須であることを要求し、本リポは shard のジョブ名まで必須に入れてそれを満たしているが（下のチェックリスト 4）、例外はこの provider 別だけで、
   implement-issue-tree の args `coveredChecks` で「gate が代表するチェック」として宣言し G0 の判定から外す（Fandhe-AI/agent-cli-skills#1126）。
   それ以外のジョブを `coveredChecks` で外さない
@@ -67,7 +67,7 @@ branch protection（classic）は未設定。主なジョブ名:
     （local LLM のジョブが走らず `skipped` になると、内部ジョブ名の無い `ai-review / local-llm` だけが出るため、完全一致でも宣言する。`/ *` は後ろに ` / ` が続く名前にしか当たらない）
   - 除外が効く条件: gate が必須に App ID 束縛で載り、HEAD で success し、PR が `.github` を変えていないとき。どれかを満たさなければ従来どおり辞退する（fail-closed）。
     `coveredChecks` を持たない版の implement-issue-tree でも止まる（スキルは `update-external.yml` の「エージェントスキルを最新に更新」PR で入る）
-  - 除外の根拠は人の判断: gate が `needs` で代表するのは codex・antigravity で、local LLM は gate の外の参考レビューのため結果をマージ条件にしない。
+  - 除外の根拠は人の判断: gate は codex・antigravity を `needs` で集約し、local LLM は `needs` に入れず、gate のステップが同じ run の結果（総括レビュー末尾の隠しマーカー）を最大 30 分ポーリングで読む。local LLM が完走して P0/P1 を出したときだけ gate を落とし、時間切れ・接続不可・失敗・skipped・`local-llm: false`・結果が読めない・30 分以内に結果が出ない場合は未実施として gate を通す（Fandhe-AI/actions#512）。
     gate の `needs` の中身は呼び出し先（`ai-review-multi.yml@latest`）の版で変わり G0 は検出できない。その変更は Fandhe-AI/actions 側のレビューと `multi-gate.test.mjs` で扱う
 - 条件付きジョブが `skipped` になる場合、GitHub は必須チェックを満たしたものとして扱う。逆に **reusable workflow を呼ぶジョブ自体を `if:` で skipped にすると、内部ジョブの必須チェック名が報告されず pending になる**ため、`rust-ci`・`lint-docs` の呼び出しには `if:` を付けない
 
