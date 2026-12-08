@@ -3371,4 +3371,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: lib（集合・`FORCE` の直接観測）と `sql_t40_up` の `sql3751`・`sql4150_policy_followers`・`sql4150_policy_rejections`（オラクル一致・3 テナント）。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4150 の実装記録」。
 - 対象外: 権限・トリガ・関数・ロール・所有者の印は #4151〜#4154。
-
