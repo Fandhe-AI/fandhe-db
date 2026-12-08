@@ -210,26 +210,26 @@ fn rollback_to_returns_to_the_savepoint_set() {
 #[test]
 fn matching_extended_execute_is_rejected_with_the_fixed_message() {
     let (core, _g) = fixture("sql3727_extended");
-    for (kind, ddl) in [("function", "DROP FUNCTION trg2")] {
-        let mut s = operator();
-        let mut txn = core.new_session_transaction();
-        tx_ok(&core, &mut s, &mut txn, "BEGIN");
-        tx_ok(&core, &mut s, &mut txn, ddl);
-        let prepared = Arc::new(
-            core.parse_sql_prepared_with_declared_in_txn(&s, &txn, "SELECT a FROM docs", &[])
-                .unwrap_or_else(|e| panic!("{kind}: parse {e:?}")),
-        );
-        let refreshed = core
-            .refresh_prepared_in_txn(&s, &txn, &prepared)
-            .unwrap_or_else(|e| panic!("{kind}: refresh {e:?}"));
-        let parsed = core
-            .bind_refreshed_in_txn(&s, &txn, &refreshed, &[])
-            .unwrap_or_else(|e| panic!("{kind}: bind {e:?}"));
-        let e = core
-            .execute_prepared_in_txn(&ctx(), &mut s, &mut txn, &refreshed, &parsed)
-            .expect_err(&format!("{kind}: execute must be rejected"));
-        assert_eq!(e.wire_code(), "0A000", "{kind}");
-        assert!(e.to_string().contains(FIXED), "{kind}: {e}");
-        let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
-    }
+    // 未結線のまま閉じている代表の種別。
+    let (kind, ddl) = ("function", "DROP FUNCTION trg2");
+    let mut s = operator();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, ddl);
+    let prepared = Arc::new(
+        core.parse_sql_prepared_with_declared_in_txn(&s, &txn, "SELECT a FROM docs", &[])
+            .unwrap_or_else(|e| panic!("{kind}: parse {e:?}")),
+    );
+    let refreshed = core
+        .refresh_prepared_in_txn(&s, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("{kind}: refresh {e:?}"));
+    let parsed = core
+        .bind_refreshed_in_txn(&s, &txn, &refreshed, &[])
+        .unwrap_or_else(|e| panic!("{kind}: bind {e:?}"));
+    let e = core
+        .execute_prepared_in_txn(&ctx(), &mut s, &mut txn, &refreshed, &parsed)
+        .expect_err(&format!("{kind}: execute must be rejected"));
+    assert_eq!(e.wire_code(), "0A000", "{kind}");
+    assert!(e.to_string().contains(FIXED), "{kind}: {e}");
+    let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
 }
