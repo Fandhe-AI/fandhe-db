@@ -77,6 +77,27 @@ fn mixture_with_an_unwired_kind_stays_rejected() {
     }
 }
 
+/// `Policy` と空の `CREATE SCHEMA` が混ざった Tx は、SELECT と同じく COPY も SCHEMA の文言の `0A000` で閉じる。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn mixture_with_an_empty_schema_rejects_copy_like_select() {
+    let (core, _g) = world("sql4150_mix_schema", true);
+    for q in ["SELECT id FROM docs", "COPY docs TO STDOUT"] {
+        let mut s = alice();
+        let mut txn = begin(&core, &mut s, &[POLICY, "CREATE SCHEMA sx"]);
+        let e = if q.starts_with("COPY") {
+            core.begin_copy_in_txn(&ctx("t1"), &s, &mut txn, q)
+                .map(|_| ())
+                .expect_err(q)
+        } else {
+            core.execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, q)
+                .map(|_| ())
+                .expect_err(q)
+        };
+        assert_eq!(e.wire_code(), "0A000", "{q}");
+    }
+}
+
 /// `TO` に名前付きロールを書いた DDL は、autocommit と同じ拒否（後続文には届かない）。
 // tracked: #3713
 #[test]

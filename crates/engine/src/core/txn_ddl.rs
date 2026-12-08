@@ -1101,7 +1101,11 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
     if !guarded_marks_all_wired(txn) && !txn.ddl_schema_usage_only() {
         return Err(after_guarded_ddl_unsupported());
     }
-    if txn.ddl_schema_reshaped() || txn.ddl_removed() || txn.ddl_schema_relations_dropped() {
+    // 空の SCHEMA の追加だけの形以外（`check_post_ddl_statement` が早期拒否する形）は閉じる。
+    if (txn.ddl_schema_changed() && !txn.ddl_schema_added_only())
+        || txn.ddl_removed()
+        || txn.ddl_schema_relations_dropped()
+    {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             POST_DDL_COPY_UNSUPPORTED,
         ));

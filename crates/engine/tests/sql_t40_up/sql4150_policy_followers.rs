@@ -239,7 +239,15 @@ fn visibility_follows_the_txn_policy_for_a_granted_subject() {
         q,
         Mode::Simple,
     );
-    let dropped = run(&core, &["DROP POLICY pa ON docs"], bob, q, Mode::Ext);
+    let dropped = run(&core, &["DROP POLICY pa ON docs"], bob, q, Mode::Simple);
+    for (name, r) in [
+        ("confirmed", &confirmed),
+        ("altered", &altered),
+        ("dropped", &dropped),
+    ] {
+        assert!(r.starts_with("Ok("), "{name}: {r}");
+        assert!(!r.contains("not supported"), "{name}: {r}");
+    }
     assert_ne!(confirmed, altered);
     assert_ne!(confirmed, dropped);
     assert_ne!(altered, dropped);
