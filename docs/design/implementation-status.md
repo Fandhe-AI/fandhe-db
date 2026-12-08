@@ -3356,3 +3356,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 仕分けの結果と結線しない形の一覧は `docs/design/explicit-transaction.md`「#4042 の整理記録」。受理済み 1 件（拡張 `TRUNCATE`）・#3693／#3713 への付け替え・残りは意図的な拒否。
 - 変更はコメント・設計記録・新しい結合テスト `sql4042_tenants`（3 テナントの横断）に限り、本番ロジックとアサーションは変えていない。
 - 要確認: 空の `DROP SCHEMA` の後の後続文は意図的な拒否として記録した（オーナー未確認）。親 #3700 への closeout 結果のコメントは未投稿。
+
+### #4149 Tx の guarded の後続文の許可を結線済みの種別の部分集合で判定する（SQL-80・SQL-40 のポインタ。親 #3713）
+
+- `check_post_ddl_statement`・`check_post_ddl_copy` の `has_guarded_ddl()` を、`guarded_marks_all_wired`（印の集合 ⊆ `WIRED_GUARDED_KINDS`）へ替えた。結線済みの集合は空で、挙動は不変。
+- テスト: lib（部分集合・全 128 集合の同値）と `sql_t40_up` の `sql4149_guarded_wired_predicate`（評価順・ROLLBACK TO・3 テナント）。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4149 の実装記録」。
+- 対象外: 個々の種別の受理は #3713 の後続の子。

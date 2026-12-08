@@ -587,7 +587,8 @@ struct TxnDdlState {
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
     /// この間の後続の読み書き・`SET ROLE`・ルーチン呼び出しは古い判定で通さず `0A000` にする（fail-closed。
     /// 結線までの暫定の規則。受け皿は #3311）。`started` も同時に立てる。
-    /// 種別ごとの集合で持つ（[`GuardedMarks`]）。読み手は和（[`SessionTransaction::has_guarded_ddl`]）を見る。
+    /// 種別ごとの集合で持つ（[`GuardedMarks`]）。後続文ゲートは結線済みの種別の部分集合かで判定し（`txn_ddl.rs` の `WIRED_GUARDED_KINDS`）、
+    /// ほかの読み手は和（[`SessionTransaction::has_guarded_ddl`]）を見る。
     guarded: GuardedMarks,
     /// 表・索引の DDL を積んだか（SQL-80・Issue #3316）。同じ Tx で作った public 表が、確定済みカタログで
     /// `search_path` により SCHEMA 配下の同名の表へ解決された名前を隠す。そのため、この間は SCHEMA 配下の内部キーへ
@@ -817,6 +818,9 @@ impl GuardedKind {
 pub(crate) struct GuardedMarks(u8);
 
 impl GuardedMarks {
+    /// 空集合（`Default` と同値。const の文脈で使う）。
+    pub(crate) const EMPTY: GuardedMarks = GuardedMarks(0);
+
     pub(crate) fn insert(&mut self, kind: GuardedKind) {
         self.0 |= kind.bit();
     }
@@ -828,6 +832,11 @@ impl GuardedMarks {
 
     pub(crate) fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// `self` の種別がすべて `other` に含まれるか（空集合はどの集合の部分集合でもある）。
+    pub(crate) const fn is_subset_of(self, other: GuardedMarks) -> bool {
+        self.0 & !other.0 == 0
     }
 
     /// 集合がちょうど `{kind}` か。
@@ -4620,6 +4629,30 @@ mod tests {
             .into_iter()
             .filter(|k| marks.contains(*k))
             .collect()
+    }
+
+    /// `is_subset_of` が、全 128 集合の組で素朴な定義（各種別の包含）と一致する。
+    #[test]
+    fn guarded_marks_subset_matches_naive_definition() {
+        let set = |bits: u8| {
+            let mut m = GuardedMarks::EMPTY;
+            for (i, k) in ALL_KINDS.into_iter().enumerate() {
+                if bits >> i & 1 == 1 {
+                    m.insert(k);
+                }
+            }
+            m
+        };
+        for a in 0u8..128 {
+            assert!(GuardedMarks::EMPTY.is_subset_of(set(a)));
+            for b in 0u8..128 {
+                let naive = ALL_KINDS
+                    .into_iter()
+                    .all(|k| !set(a).contains(k) || set(b).contains(k));
+                assert_eq!(set(a).is_subset_of(set(b)), naive, "{a:#b} {b:#b}");
+            }
+        }
+        assert_eq!(GuardedMarks::EMPTY, GuardedMarks::default());
     }
 
     /// 種別ごとに、その種別だけが立ち、和（`has_guarded_ddl`）が真になる。

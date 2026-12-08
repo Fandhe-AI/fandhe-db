@@ -134,6 +134,7 @@ mod sql4024_schema_column_alter;
 mod sql4025_schema_rename_drop_constraint;
 mod sql4026_schema_set_schema;
 mod sql4027_schema_add_column_serial;
+mod sql4149_guarded_wired_predicate;
 
 mod sql3748_boundaries;
 mod sql3748_common;

@@ -24,7 +24,7 @@ use crate::policy::PolicyContext;
 use crate::sql::allowlist::{BufferedOrigin, SqlSurfaceError, Statement};
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::{require_ddl, DdlStatementKind, Principal};
-use crate::sql::transaction::SessionTransaction;
+use crate::sql::transaction::{GuardedMarks, SessionTransaction};
 use crate::sql::SqlOutcome;
 
 fn internal() -> SqlSurfaceError {
@@ -748,6 +748,16 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
     }
 }
 
+/// 後続文を種別ごとに受理する guarded の種別の集合（空 = 全種別が未結線で、従来どおり拒否）。
+/// 種別を足す PR は、和を見る読み手の監査表（`docs/design/explicit-transaction.md`）を同じ PR で見直す。
+/// `SchemaUsage` は入れない（受理は `ddl_schema_usage_only` と列挙した形だけが決める）。
+const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::EMPTY;
+
+/// 立っている guarded の印がすべて結線済みの種別か。印が無い Tx は真。
+fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
+    txn.guarded_marks().is_subset_of(WIRED_GUARDED_KINDS)
+}
+
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
 /// 受理する形の許可リスト。解決器・`search_path`・ACL は write txn から引く（`EngineCore::schema_usage_writer`）。
 /// 列挙外（結合 DML・データ変更 CTE・CTAS・`setval`・一時表の経路・ルーチン呼び出し・カーソル等）は既定で `false`
@@ -863,7 +873,7 @@ pub(super) fn check_post_ddl_statement(
     if txn.ddl_schema_relations_dropped() {
         return check_after_schema_relation_dropped(parsed);
     }
-    if txn.has_guarded_ddl() {
+    if !guarded_marks_all_wired(txn) {
         // Issue #4039: SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx は、列挙した形を受理する（下の汎用の腕へ落とさない）。
         if txn.ddl_schema_usage_only() && schema_usage_only_allows(session, parsed, temp_routed) {
             return Ok(());
@@ -1053,7 +1063,7 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
     if !txn.has_ddl() {
         return Ok(());
     }
-    if txn.has_guarded_ddl() && !txn.ddl_schema_usage_only() {
+    if !guarded_marks_all_wired(txn) && !txn.ddl_schema_usage_only() {
         return Err(after_guarded_ddl_unsupported());
     }
     if txn.ddl_schema_reshaped() || txn.ddl_removed() || txn.ddl_schema_relations_dropped() {
@@ -2680,5 +2690,56 @@ mod needs_acl_tests {
         assert!(extended_after_ddl_needs_acl(&bound(false, true, 8, 7)));
         // Some(0)（PUBLIC の予約値）は拒否側に倒れる。
         assert!(extended_after_ddl_needs_acl(&bound(false, false, 0, 0)));
+    }
+}
+
+/// guarded の後続文ゲートの述語（Issue #4149。SQL-80・SQL-40 のポインタ）の単体テスト。
+#[cfg(test)]
+mod wired_predicate_tests {
+    use super::{guarded_marks_all_wired, WIRED_GUARDED_KINDS};
+    use crate::sql::mode::SessionState;
+    use crate::sql::transaction::{
+        GuardedKind, GuardedMarks, SessionTransaction, TransactionLimits,
+    };
+    use crate::storage::Storage;
+    use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
+
+    const ALL_KINDS: [GuardedKind; 7] = [
+        GuardedKind::SchemaUsage,
+        GuardedKind::Privilege,
+        GuardedKind::Role,
+        GuardedKind::Owner,
+        GuardedKind::Policy,
+        GuardedKind::Trigger,
+        GuardedKind::Function,
+    ];
+
+    /// 結線済みの集合は空。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
+    #[test]
+    fn wired_set_is_empty() {
+        assert_eq!(WIRED_GUARDED_KINDS, GuardedMarks::EMPTY);
+    }
+
+    /// 結線済みが空の間は、全 128 集合で述語の否定が従来の `has_guarded_ddl` と一致する。
+    #[test]
+    fn predicate_negation_equals_has_guarded_ddl_for_every_set() {
+        let path = unique_db_path("wired-predicate");
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path).expect("open storage");
+        for bits in 0u8..128 {
+            let mut txn = SessionTransaction::new(TransactionLimits::default());
+            txn.begin(&storage, &SessionState::default()).unwrap();
+            for (i, kind) in ALL_KINDS.into_iter().enumerate() {
+                if bits >> i & 1 == 1 {
+                    txn.mark_ddl_guarded(kind);
+                }
+            }
+            assert_eq!(
+                !guarded_marks_all_wired(&txn),
+                txn.has_guarded_ddl(),
+                "{bits:#b}"
+            );
+            assert_eq!(guarded_marks_all_wired(&txn), bits == 0, "{bits:#b}");
+        }
     }
 }
