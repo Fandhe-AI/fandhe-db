@@ -109,6 +109,7 @@ fn oracle_run(core: &EngineCore, subject: fn() -> SessionState, follower: &str) 
 
 /// 6 種の DDL のどれを積んでも、どの主体の後続文もオラクル（DDL を確定済みにした別 DB の結果）と一致し、
 /// `ROLLBACK` の後は確定済みの定義が元のまま。結果が旧定義と変わる組み合わせが存在する（古いポリシーで通らない）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn followers_follow_the_txn_policy_ddl_for_every_subject() {
     let mut differs_from_confirmed = 0;

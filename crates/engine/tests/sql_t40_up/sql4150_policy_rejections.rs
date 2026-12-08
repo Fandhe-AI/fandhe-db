@@ -127,6 +127,7 @@ fn statement_parsed_before_the_policy_ddl_follows_the_new_policy() {
 
 /// 3 テナントが同名の SCHEMA・表・ポリシーを持つとき、alice の Tx の DDL と後続文は他テナントの有無に影響されず、
 /// 他テナントの断面は DDL の前後・COMMIT・ROLLBACK で変わらない。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn tenants_stay_isolated() {
     let (core, _g) = new_core("sql4150_tenants");
