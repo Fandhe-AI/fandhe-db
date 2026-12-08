@@ -1,5 +1,5 @@
 //! 同じ Tx で作った SCHEMA の配下へ表・型を作った後の境界（SQL-80・TABLE-27 のポインタ、Issue #4032。親 #3700）の結合テスト。
-//! 3 テナントの越境、未コミットの不可視性、世代キャッシュ（V4）、`COPY`（簡易は受理・拡張は固定文言の `0A000`）を固定する。
+//! 3 テナントの越境、未コミットの不可視性、世代キャッシュ（V4）、`COPY`（簡易・拡張とも受理）を固定する。
 
 use std::sync::Arc;
 
@@ -258,13 +258,17 @@ fn simple_copy_matches_the_autocommit_world() {
     );
 }
 
-/// 拡張 `COPY` は固定文言の `0A000`。
-// tracked: #4034
+/// 拡張 `COPY` は簡易クエリ・オラクルと同じ結果・確定後の中身になる（`s.t` へ入り `public.t` は変わらない）。
 #[test]
-fn extended_copy_stays_closed() {
+fn extended_copy_matches_the_simple_query_and_the_oracle() {
     for sql in ["COPY t TO STDOUT", "COPY t (id, body) FROM STDIN"] {
-        let t = copy_in_world(World::Target, true, PATH_FIRST, sql, b"");
-        assert!(t.starts_with("0A000|"), "{sql}: {t}");
+        for path in [PATH_FIRST, PATH_LAST] {
+            let ext = copy_in_world(World::Target, true, path, sql, b"3\tc\n");
+            let sim = copy_in_world(World::Target, false, path, sql, b"3\tc\n");
+            let ora = copy_in_world(World::Oracle, false, path, sql, b"3\tc\n");
+            assert_eq!(ext, sim, "{sql} {path}");
+            assert_eq!(ext, ora, "{sql} {path}");
+        }
     }
 }
 

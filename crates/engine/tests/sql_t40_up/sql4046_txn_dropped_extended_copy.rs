@@ -410,11 +410,11 @@ fn failed_extended_copy_leaves_nothing_and_recovers() {
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
 }
 
-/// `dropped` と重なっても、`removed`・SCHEMA の DDL・guarded の DDL の Tx の拡張クエリの `COPY` は固定文言の `0A000` のまま。
+/// `dropped` と重なっても、`removed`・SCHEMA の削除の DDL・guarded の DDL の Tx の拡張クエリの `COPY` は固定文言の `0A000` のまま。
 // tracked: #3787, #3700, #3713
 #[test]
 fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
-    let cases: [(&str, &[&str]); 4] = [
+    let cases: [(&str, &[&str]); 3] = [
         (
             "removed",
             &[
@@ -425,14 +425,6 @@ fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
         (
             "schema",
             &["DROP TABLE dx", "CREATE SCHEMA sx", "DROP SCHEMA sx"],
-        ),
-        (
-            "schema-rel",
-            &[
-                "DROP TABLE dx",
-                "CREATE SCHEMA sx",
-                "CREATE TABLE sx.u (id BIGINT PRIMARY KEY)",
-            ],
         ),
         ("guarded", &["DROP TABLE dx", "CREATE ROLE rx"]),
     ];

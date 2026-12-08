@@ -3148,7 +3148,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。本番コードは `core.rs`（解決の読み取り源と COPY の解決）・`core/txn_ddl.rs`（許可ゲートと拡張の閉鎖）。
 - 追加したテスト: engine の `sql4032_matrix`・`sql4032_rewind`・`sql4032_boundaries`、wire の `sql4032_txn_schema_populated`。`sql3749_*` の pin は受理へ更新。
 - 結果と決定は `docs/design/explicit-transaction.md`「#4032 の実装記録」。
-- 対象外: 拡張クエリの Execute・Describe は #4033、拡張 COPY は #4034、表・型を作った後の結合 DML は閉じたまま（#3700。空の SCHEMA だけの Tx の結合 DML は #4035 で受理済み）、`current_schema()` と表示名は #4037（データ変更 CTE・CTAS は #4036 で受理済み）。
+- 対象外: 拡張クエリの Execute・Describe は #4033（拡張 COPY は #4034 で受理済み）、表・型を作った後の結合 DML は閉じたまま（#3700。空の SCHEMA だけの Tx の結合 DML は #4035 で受理済み）、`current_schema()` と表示名は #4037（データ変更 CTE・CTAS は #4036 で受理済み）。
 
 ## Issue #4038: Tx 内の DROP SCHEMA・ALTER SCHEMA の後の SELECT・DML・EXPLAIN・COPY の扱いを決めて記録する（SQL-80・TABLE-27。親 #3700）
 
@@ -3324,7 +3324,7 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 変更: 拡張の Parse・Bind・Describe の解決源を簡易クエリと同じ write txn にそろえ、版が一致する portal の一律の閉鎖を外した。拡張 `COPY`・SEQUENCE の関数を呼ぶ文は閉じたまま。
 - 追加テスト: engine の `sql4033_matrix`・`sql4033_confirmed`・`sql4033_rewind`。wire の `sql4032_txn_schema_populated` を受理へ更新。
 - 記録: `docs/design/explicit-transaction.md`「#4033 の実装記録」。
-- 対象外: 拡張 `COPY` は #4034、CTAS・データ変更 CTE は #4036、`current_schema()`・表示名は #4037、SEQUENCE の関数の解決は #3700。
+- 対象外: 拡張 `COPY` は #4034（受理済み）、CTAS・データ変更 CTE は #4036、`current_schema()`・表示名は #4037、SEQUENCE の関数の解決は #3700。
 
 ## Issue #4036（空の SCHEMA だけを積んだ Tx のデータ変更 CTE・`setval`/`lastval`・CTAS の受理。SQL-63・SQL-52・SQL-80・TABLE-27 のポインタ）
 
@@ -3341,3 +3341,11 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 対照として、比較対象の実在と、完走時にカタログが変わることを確かめる。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 中断の仕組みの変更。public の改名の世代キャッシュは #4139 で固定済み。
+
+## Issue #4034
+
+SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリの `COPY FROM STDIN`・`COPY TO STDOUT` を、簡易クエリと同じ範囲で受理（SQL-80・TABLE-27 のポインタ。親 #3700）。
+
+- 変更: `arm_copy_target` の COPY 専用の閉鎖を削除。`check_post_ddl_describe` の populated・dropped の分岐は `COPY` を `check_post_ddl_copy` へ回す。
+- テスト: engine `sql4034_matrix`・`sql4034_rewind`、wire `wire_sql4034_txn_schema_extended_copy`。拒否固定（`sql3723`・`sql4032_boundaries`・`wire_sql3723`・`sql4046`）を受理へ更新。
+- 対象外: SEQUENCE の関数を含む拡張 `COPY`・SCHEMA の削除・改名の後は #3700、権限系 DDL の後は #3713、束縛ロールの個別の行列は #3700。

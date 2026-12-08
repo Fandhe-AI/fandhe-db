@@ -4741,7 +4741,7 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 | 簡易 COPY（FROM STDIN・TO STDOUT） | writer で解決して受理 |
 | 拡張の Parse・Describe | 受理（#4033） |
 | 拡張の Execute | 受理（#4033。SEQUENCE の関数を呼ぶ文は閉じたまま） |
-| 拡張 COPY（`arm_copy_target`） | 閉じる（`0A000`）。#4034 |
+| 拡張 COPY（`arm_copy_target`） | #4034 で受理（簡易クエリと同じ範囲） |
 | 列挙外の形（結合 DML・MERGE（表・型を作った後。#4035 は空の SCHEMA だけの Tx を受理済み）・`current_schema()`・SCHEMA 以外の DDL。データ変更 CTE・CTAS は #4036 で受理済み） | 閉じる（`0A000`）。#3700・#4037・#3699 |
 
 ### 読み取り箇所の再監査
@@ -4761,7 +4761,7 @@ alice・bob・carol が SCHEMA `s` の `s.vt`（ベクトル表）と `s.vt2` �
 
 ### 未実施・対象外
 
-- 束縛ロール（ACL の照会が要る主体）の行列の個別の固定は未実施。拡張クエリ #4033・#4034、表・型を作った後の結合 DML #3700、`current_schema()` と表示名 #4037（データ変更 CTE・CTAS は #4036 で受理済み）。
+- 束縛ロール（ACL の照会が要る主体）の行列の個別の固定は未実施。拡張クエリ #4033（拡張 COPY は #4034 で受理済み）、表・型を作った後の結合 DML #3700、`current_schema()` と表示名 #4037（データ変更 CTE・CTAS は #4036 で受理済み）。
 
 ## #4038 の実装記録（Tx 内の `DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO` の後の SELECT・DML・EXPLAIN・COPY の扱い。SQL-80・TABLE-27 のポインタ。親 #3700）
 
@@ -5394,7 +5394,7 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 - 目的: 拡張クエリ（Parse・Describe・Bind・Execute）の名前解決を簡易クエリと同じ読み取り源（共有 write txn と重ね見）にそろえ、印による一律の閉鎖を外す。
 - D1: `schema_added_path_src`（`schema_added` のみの Tx。CTAS・一時表の作成を除く全文）を、簡易クエリに加え拡張の Parse（`parse_sql_prepared_with_declared_in_txn_unscrubbed`）と Bind・Describe(S) の再解決（`writer_path_src`）の読み取り源にした。鍵は印ではなく `ddl_schema_added_only`。
 - D2: `check_prepared_portal_after_ddl_inner` の閉鎖条件から `schema_relations_created`・`schema_added_then_populated` を外し、受理の範囲は Execute 本体の `check_post_ddl_statement`（簡易クエリと共有）で判定する。
-- D3: 拡張 `COPY` は `check_extended_copy_after_schema_creation` で閉じたまま（受け皿は #4034）。
+- D3: 拡張 `COPY` は当時閉じたまま（#4034 で受理）。
 - D4: populated の Tx の Describe は `check_post_ddl_statement` を通す（Execute と同じ判定）。
 - D5: 照合の根拠が無い経路（stale の portal・生の `ParsedSql`・ACL 主体）は従来どおり閉じる。
 - D6: 未修飾の SEQUENCE 名（`nextval`・`currval`・`setval`・`lastval`）の実行時の解決は write txn を読まない。実測で `public` の同名の SEQUENCE が進んだため、SCHEMA 配下の関係を作った Tx の拡張 Execute のうち、これらの関数を呼ぶ文は固定文言の `0A000` のまま（受け皿は #3700）。
@@ -5406,7 +5406,7 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 
 ### 未実施・対象外
 
-- 拡張 `COPY` は #4034、データ変更 CTE・CTAS は #4036、`current_schema()`・表示名は #4037。束縛ロール（ACL 主体）の行列と ENUM 列の Describe の型 OID の個別の固定は未実施。
+- 拡張 `COPY` は #4034（受理済み）、データ変更 CTE・CTAS は #4036、`current_schema()`・表示名は #4037。束縛ロール（ACL 主体）の行列と ENUM 列の Describe の型 OID の個別の固定は未実施。
 
 ## #4036 の実装記録（空の SCHEMA だけを積んだ Tx のデータ変更 CTE・`setval`/`lastval`・CTAS。SQL-63・SQL-52・SQL-80・TABLE-27 のポインタ。親 #3700）
 
@@ -5416,3 +5416,21 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 - 拡張クエリ: 空の SCHEMA の間のデータ変更 CTE・`setval`・CTAS は簡易クエリと同じ結果（CTAS は #4033 で拡張クエリの解析も共有 write txn から名前を引くため、`search_path` の先頭が新 SCHEMA でも `public` へ作らず新 SCHEMA の配下へ作る。オラクルと一致を固定）。表・型を作った後の拡張クエリは #4033 の範囲。
 - テスト: `sql_t40_up/sql4036_{matrix,rewind,boundaries}.rs`（共通部品 `sql4036_common.rs`）。比較対象の世界（同じ DDL を autocommit で先に確定）との一致を、`search_path` の両順・3 種の作成の前後で固定し、COMMIT・ROLLBACK・`ROLLBACK TO` の後の状態と 3 テナントの越境なしを確かめる。
 - 対象外: 結合 DML は #4035、CTAS の拡張クエリ・ACL 主体の行列は #3934、`current_schema()` と表示名は #4037、表・型を作った後の拡張クエリは #4033。
+
+## #4034 の実装記録（SCHEMA 配下の表を作った Tx の拡張クエリの `COPY` の受理。SQL-80・TABLE-27 のポインタ。親 #3700）
+
+目的: #3607 の印（確定済み SCHEMA の配下へ作成）・#3749 の印（同じ Tx で作った SCHEMA の配下へ作成）の Tx で、拡張クエリの
+`COPY FROM STDIN`・`COPY TO STDOUT` を簡易クエリと同じ範囲で受理する。
+
+| 決定 | 内容 |
+| ---- | ---- |
+| D1 | 閉鎖していた `check_extended_copy_after_schema_creation` を削除。受理の範囲は簡易クエリと共有の `check_post_ddl_copy` が決める |
+| D2 | 宛先の解決は `begin_copy_in_txn_armed` が write txn の重ね見で再解決する（DDL 済みの Tx は Bind の記録を捨てる）。Bind の記録と Execute 前の照合は同じ源どうしで一致し、確定済みカタログへ落ちない。`search_path = s, public` の未修飾 `t` は `s.t` に当たり `public.t` は不変 |
+| D3 | `check_post_ddl_describe` の `schema_added_then_populated`・`schema_relations_dropped` の分岐は、`COPY` だけを許可リストでなく `check_post_ddl_copy` へ回す（DDL の前に Parse した文の Bind の再解決が `0A000` になるため） |
+| D4 | 版の食い違い・ACL の照会が要る主体・SEQUENCE の関数を呼ぶ portal の閉鎖は `check_prepared_portal_after_ddl` に残す |
+
+検証: engine の `sql4034_matrix`（世界 2 × `search_path` 2 × 文 5 × 入口 3 を作成確定済みのオラクルと比較）・`sql4034_rewind`
+（`ROLLBACK TO`・stale の portal・失敗・SEQUENCE の関数）、wire の `wire_sql4034_txn_schema_extended_copy`（P0・失敗時の応答と台帳・3 テナント）。
+
+残す拒否: SEQUENCE の関数を含む拡張 `COPY`・SCHEMA の削除・改名の後・`dropped` と重なる SCHEMA 削除（#3700）、権限系 DDL の後（#3713）。
+未実施: 束縛ロール（ACL 主体）の拡張 `COPY` の個別の行列（既存の固定を保つ。#3700）。
