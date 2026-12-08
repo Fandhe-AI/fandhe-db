@@ -575,7 +575,7 @@ pub(super) fn check_post_ddl_describe(
         && (txn.ddl_schema_relations_dropped() || txn.ddl_schema_added_then_populated())
     {
         if is_copy {
-            check_post_ddl_copy(txn, copy_is_to(parsed))?;
+            check_post_ddl_copy(txn, copy_is_persistent(parsed))?;
         } else {
             check_post_ddl_statement(session, txn, parsed)?;
         }
@@ -795,10 +795,11 @@ fn ddl_control_or_session_allowed(parsed: &ParsedSql) -> bool {
     }
 }
 
-/// `Privilege` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4151。SQL-80・SQL-40 のポインタ）。
-/// 読み取り（最上位の SELECT・`USING PLAN`・SELECT 系の `EXPLAIN`）は、`ddl_privilege_only`（印がちょうど
-/// `{Privilege}`）のときだけ受理する。解決器・USAGE・表の ACL・関数 EXECUTE・COPY の宛先は同じ write txn を読む
-/// （`ddl_acl_writer_wired`）。書き込み系（受け皿は #4152）・列挙外の形と混在（受け皿は #4155）は固定文言の `0A000`。
+/// `Privilege` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4151・#4152。SQL-80・SQL-40 のポインタ）。
+/// `ddl_privilege_only`（印がちょうど `{Privilege}`）のときだけ、[`schema_usage_only_allows`] が列挙する形
+/// （読み取り・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系）を受理する。解決器・USAGE・表の ACL・
+/// 関数 EXECUTE・COPY の宛先は同じ write txn を読む（`ddl_acl_writer_wired`）。ビュー経由の書き込み・DO・列挙外の形と
+/// 混在（受け皿は #4155）は固定文言の `0A000`。
 fn privilege_marks_allow_in(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -806,27 +807,7 @@ fn privilege_marks_allow_in(
     temp_routed: bool,
 ) -> bool {
     ddl_control_or_session_allowed(parsed)
-        || (txn.ddl_privilege_only() && privilege_read_allows(session, parsed, temp_routed))
-}
-
-fn privilege_read_allows(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
-    if temp_routed {
-        return false;
-    }
-    match parsed {
-        ParsedSql::Statement(Statement::Explain(_)) | ParsedSql::ExplainAnalyze(_) => {
-            explain_allowed_after_ddl(session, parsed)
-        }
-        ParsedSql::ExplainJson(inner) => privilege_read_allows(session, inner, false),
-        ParsedSql::ExplainVerbose(inner) => {
-            matches!(&**inner, ParsedSql::Statement(Statement::Explain(_)))
-                && explain_allowed_after_ddl(session, parsed)
-        }
-        ParsedSql::Statement(stmt) => {
-            !is_session_variable_statement(stmt) && post_ddl_top_level_read_allowed(session, stmt)
-        }
-        _ => false,
-    }
+        || (txn.ddl_privilege_only() && schema_usage_only_allows(session, parsed, temp_routed))
 }
 
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
@@ -1142,7 +1123,7 @@ pub(super) fn check_post_ddl_statement(
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
 pub(super) fn check_post_ddl_copy(
     txn: &SessionTransaction<'_>,
-    is_copy_to: bool,
+    is_persistent: bool,
 ) -> Result<(), SqlSurfaceError> {
     if !txn.has_ddl() {
         return Ok(());
@@ -1150,9 +1131,9 @@ pub(super) fn check_post_ddl_copy(
     if !guarded_marks_all_wired(txn) && !txn.ddl_schema_usage_only() {
         return Err(after_guarded_ddl_unsupported());
     }
-    // `Privilege` は `COPY TO`（読み取り）だけ受理する（`COPY FROM` の受け皿は #4152。混在は #4155）。
+    // `Privilege` は印が `{Privilege}` だけで、一時表を参照しない永続の `COPY`（両方向）だけ受理する（混在は #4155）。
     if txn.guarded_marks().contains(GuardedKind::Privilege)
-        && !(txn.ddl_privilege_only() && is_copy_to)
+        && !(txn.ddl_privilege_only() && is_persistent)
     {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -1168,45 +1149,10 @@ pub(super) fn check_post_ddl_copy(
     Ok(())
 }
 
-/// 未解決の字句列が `COPY ... TO`（読み取り）の形か（カタログを読む前の判定）。修飾名（`s.t`）も 1 つの関係名として読む。
-/// 読めない形は偽（fail-closed）。
-pub(super) fn copy_tokens_are_to(tokens: &[crate::sql::lexer::Token]) -> bool {
-    use crate::sql::lexer::Token;
-    let Some((_, rest)) = tokens.split_first() else {
-        return false;
-    };
-    if matches!(rest.first(), Some(Token::Punct('('))) {
-        return true;
-    }
-    let after_name = match rest.split_first() {
-        Some((
-            Token::Ident(_)
-            | Token::QualifiedIdent { .. }
-            | Token::QuotedNull(_)
-            | Token::QuotedBoolWord(_),
-            tail,
-        )) => tail,
-        _ => return false,
-    };
-    let after_cols = if matches!(after_name.first(), Some(Token::Punct('('))) {
-        match crate::sql::allowlist::split_parenthesized(after_name) {
-            Ok((_, after)) => after,
-            Err(_) => return false,
-        }
-    } else {
-        after_name
-    };
-    matches!(after_cols.first(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("TO"))
-}
-
-/// `parsed` が永続表への `COPY ... TO`（読み取り）か。`COPY` 以外と一時表の経路の包みは偽。
-pub(super) fn copy_is_to(parsed: &ParsedSql) -> bool {
+/// `parsed` が一時表の経路でない `COPY`（方向は問わない）か。`COPY` 以外と一時表の経路の包みは偽。
+pub(super) fn copy_is_persistent(parsed: &ParsedSql) -> bool {
     !matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent())
-        && matches!(
-            parsed.peel_session_route(),
-            ParsedSql::Copy(c)
-                if matches!(c.statement(), crate::sql::allowlist::CopyStatement::To(_))
-        )
+        && matches!(parsed.peel_session_route(), ParsedSql::Copy(_))
 }
 
 /// 結線済みの `RENAME TO` を積んだ Tx で、権限ゲートの ACL の読み取り元にする共有 write txn（Issue #3782）。
@@ -1459,8 +1405,8 @@ pub(super) fn check_extended_enforced_after_ddl(
 }
 
 /// USAGE の DDL だけの Tx（`ddl_schema_usage_only`。Issue #4040）か権限の DDL だけの Tx（`ddl_privilege_only`。Issue #4151）で、
-/// 拡張クエリが受理する形か。簡易クエリの許可リスト（[`schema_usage_only_allows`]・[`privilege_read_allows`]）と `COPY` の
-/// 方向の述語を共有し、ゲートが本体より広がらないようにする。権限の DDL だけの Tx の `COPY` は `COPY TO` だけ。
+/// 拡張クエリが受理する形か。簡易クエリの許可リスト（[`schema_usage_only_allows`]）と `COPY` の述語を共有し、
+/// ゲートが本体より広がらないようにする。
 /// 一時表の経路の文は包みを外す前に判別して除く（fail-closed）。
 fn usage_only_extended_allows(
     session: &SessionState,
@@ -1472,10 +1418,8 @@ fn usage_only_extended_allows(
         return false;
     }
     let inner = parsed.peel_session_route();
-    if txn.ddl_schema_usage_only() {
+    if txn.ddl_schema_usage_only() || txn.ddl_privilege_only() {
         matches!(inner, ParsedSql::Copy(_)) || schema_usage_only_allows(session, inner, false)
-    } else if txn.ddl_privilege_only() {
-        copy_is_to(inner) || privilege_read_allows(session, inner, false)
     } else {
         false
     }

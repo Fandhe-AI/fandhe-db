@@ -5568,7 +5568,7 @@ Tx は失敗状態になり、部分適用しない。
 
 - `WIRED_GUARDED_KINDS` を `{Policy, Privilege}` にした。`privilege_marks_allow_in` は DDL・Tx 制御・`SET`／`SHOW` に加え、`ddl_privilege_only`（印がちょうど `{Privilege}`）のときだけ最上位の読み取り（`USING PLAN` を含む）と SELECT 系の `EXPLAIN`（`ANALYZE`・`VERBOSE`・`FORMAT JSON` を含む）を受理する。
 - COPY は `COPY TO` だけ受理する。方向は `check_post_ddl_copy(txn, is_copy_to)` が判定し、簡易は字句列（修飾名を 1 つの関係名として読む。カタログを読む前）、拡張は検証済みの文から取る。一時表を参照する形は偽に倒す。
-- 閉じたまま: 書き込み系（`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`INSERT ... SELECT`・`EXPLAIN` の DML・`COPY FROM`。受け皿 #4152）、列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路）と、他の印・表・SCHEMA・型の DDL・改名との混在（受け皿 #4155）。
+- 閉じたまま: 書き込み系は #4152 で受理した（「#4152 の実装記録」）。列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路）と、他の印・表・SCHEMA・型の DDL・改名との混在（受け皿 #4155）。
 - `ALTER DEFAULT PRIVILEGES` は既存の表の ACL を変えず、その効果は同じ Tx の中では観測できない（表の DDL と混ぜると閉じるため）。
 
 ### 読み取り元の選択点（P0）
@@ -5585,9 +5585,52 @@ Tx は失敗状態になり、部分適用しない。
 ### テスト
 
 - lib: `sql::transaction::tests::privilege_only_requires_exactly_that_mark`・`core::txn_ddl::wired_predicate_tests`（集合が `{Policy, Privilege}`・全 128 集合）。
-- 結合: `sql_t40_up` の `sql4151_privilege_readers`（17 ケース × 簡易・拡張・COPY のオラクル一致と絶対値）・`sql4151_privilege_rejections`（書き込み・列挙外・混在・巻き戻し・未コミットの不可視・他テナントの有無・関数 EXECUTE・一時表の COPY）。既存の固定は、権限だけの Tx の読み取りを受理へ、書き込みは `tracked: #4152` へ更新した。
+- 結合: `sql_t40_up` の `sql4151_privilege_readers`（17 ケース × 簡易・拡張・COPY のオラクル一致と絶対値）・`sql4151_privilege_rejections`（書き込み・列挙外・混在・巻き戻し・未コミットの不可視・他テナントの有無・関数 EXECUTE・一時表の COPY）。既存の固定は、権限だけの Tx の読み取りを受理へ更新した（書き込みは #4152 で受理）。
 - 変異確認（確認後に戻した）: `acl_writer_for` を USAGE だけに戻す、`schema_usage_writer` を USAGE だけに戻す、`privilege_marks_allow_in` を常に真にする、COPY の方向判定を外す、のいずれも `sql4151_*` が赤になる。拡張クエリの Bind 再検査の読み取り元を戻す変異と、関数 EXECUTE を `Latest` へ戻す変異は未実施。
 
 ### 対象外
 
-- 書き込み系の後続文: #4152。混在・列挙外の形の残る拒否: #4155。
+- 書き込み系の後続文: #4152（受理済み）。混在・列挙外の形の残る拒否: #4155。
+
+## #4152 の実装記録
+
+権限の DDL（`Privilege` の印）だけを積んだ Tx の書き込み系の後続文（`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`INSERT ... SELECT`・`EXPLAIN` の DML・`COPY FROM`）を、write txn の ACL で判定して受理する（SQL-80・SQL-40 のポインタ。親 #3713）。
+
+### 結線と許可リスト
+
+- `privilege_marks_allow_in` は、`ddl_privilege_only` のとき USAGE の DDL だけの Tx と同じ列挙（`schema_usage_only_allows`）を使う。`privilege_read_allows` は削除した。#4151 で受理した読み取りの結果は `sql4151_*` で変わらないことを確認した。
+- COPY: `check_post_ddl_copy` の第 2 引数を「一時表を参照しない永続の COPY か」（`is_persistent`）へ替え、`COPY FROM`・`COPY TO` の両方を通す。簡易は字句列（読めなければ偽）、拡張は `copy_is_persistent` で判定する。`usage_only_extended_allows` は USAGE の腕と権限の腕を 1 本にした。
+- 読み取り元は #4151 の `ddl_acl_writer_wired` のまま。新しく切り替える箇所は無い。
+
+### 読み取り元（書き込み）
+
+| 入口 | ACL の読み取り元 |
+| ---- | ---------------- |
+| 簡易クエリの書き込みゲート | `acl_writer_for(txn)`（write txn） |
+| 拡張クエリの Parse・Bind・Describe の再検査 | `schema_usage_writer`・`usage_writer`（write txn） |
+| COPY の開始・commit 時の再判定 | write txn |
+| TRUNCATE CASCADE の閉包 | write txn |
+| `INSERT ... SELECT` の束縛・DEFAULT の採番 | write txn |
+
+### 本体の入口の決定
+
+| 入口 | 決定 |
+| ---- | ---- |
+| トリガ本体 | 結線済み。解決器・`path_src`・ACL が発火元の write txn にそろう。テストはオラクル一致 |
+| ビュー経由の書き込み・INSTEAD OF | 意図的な拒否。独自の read txn を開くため、権限の Tx だけ開くと展開と ACL の読み取り元が混ざる。`0A000`・Tx は `Failed` |
+| PL/pgSQL 本体（DO・ルーチン） | 意図的な拒否。ACL を `renamed_acl_writer`・解決器を確定済みで読み、write txn にそろっていない。ACL だけ替えると解決器と ACL をそろえる契約を破る |
+
+- 一般の DDL 済みの Tx の受け皿は #3533。
+
+### 評価順の変化
+
+- REVOKE の後の書き込みは `0A000` から `42501` へ、GRANT の後は成功へ変わった。
+
+### テスト
+
+- 結合: `sql4152_privilege_writers`（21 ケース × 22 シナリオの簡易・拡張オラクル一致、絶対値、SCHEMA 権限）・`sql4152_privilege_bodies`（トリガ本体・ビュー・DO・混在・COPY FROM・TRUNCATE CASCADE・巻き戻し・3 テナント）。既存の固定（`sql3752_*`・`sql3727_*`・`sql3737_*`・`sql4151_privilege_rejections`・`sql80_txn_security_ddl`）は権限の Tx の書き込みを受理側へ移した。
+- 変異確認（確認後に戻した）: COPY の永続判定を外すと `temp_table_copy_stays_closed` が赤になる。ほかの変異（`acl_writer_for` を USAGE だけに戻す・Bind 再検査の読み取り元を戻す・commit 時の再判定を確定済みに替える）は未実施。
+
+### 対象外
+
+- 混在・列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路・UDF 呼び出し）の残る拒否: #4155。
