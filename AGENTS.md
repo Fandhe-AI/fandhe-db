@@ -90,7 +90,7 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   `secrets:`（`inherit` を含む）を渡さないこと。`auth: token` で呼ぶ間は `contents: read` だけにする。この条件を外れる権限（`contents: write` 等）、
   このジョブ以外のジョブ・workflow への `id-token: write` の付与は従来どおり指摘する。
   public リポジトリのため runner は GitHub ホステッドを既定とし、self-hosted の使用は
-  ai-review の reusable workflow の review ジョブ（provider: codex・antigravity と、gate の外の local LLM。
+  ai-review の reusable workflow の review ジョブ（provider: codex・antigravity・local LLM。
   組織承認済み例外。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）に限る。
   **束ね先の結合テストを rust-ci の `cargo test` から外して別ジョブで流す変更は、弱体化に当たらない**（オーナー判断
   2026-12-01。PR の待ち時間の短縮のため）。ただし `.claude/rules/github-actions.md`「rust-ci の cargo test から外す
