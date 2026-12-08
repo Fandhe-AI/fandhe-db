@@ -5518,6 +5518,7 @@ Tx は失敗状態になり、部分適用しない。
 
 - 子が集合へ種別を足しても、これらは確定済みの読み取り元か `0A000` のままで、受理は広がらない。
 - #4150 の決定: `renamed_acl_writer`・`insert_select_writer` は「印が結線済みの部分集合」の述語へ替えた（ポリシーの DDL は ACL・所有者・ロールのカタログを書かないため）。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま。
+- #4151 の決定: 権限の印も結線済みの部分集合に入るため `renamed_acl_writer`・`insert_select_writer` は権限の Tx でも write txn を返す。後続文は許可リストが閉じる（「#4151 の実装記録」）。
 
 ### ROLLBACK TO
 
@@ -5558,3 +5559,35 @@ Tx は失敗状態になり、部分適用しない。
 ### 対象外
 
 - 権限・トリガ・関数・ロール・所有者の印の受理: #4151〜#4154。残る拒否の掃除: #4155。
+
+## #4151 の実装記録
+
+権限の DDL（`Privilege` の印: 表・列・SEQUENCE・関数の `GRANT`／`REVOKE`、USAGE 以外の SCHEMA 権限、`ALTER DEFAULT PRIVILEGES`）だけを積んだ Tx の読み取り系の後続文を受理する（SQL-80・SQL-40 のポインタ。親 #3713）。
+
+### 結線と許可リスト
+
+- `WIRED_GUARDED_KINDS` を `{Policy, Privilege}` にした。`privilege_marks_allow_in` は DDL・Tx 制御・`SET`／`SHOW` に加え、`ddl_privilege_only`（印がちょうど `{Privilege}`）のときだけ最上位の読み取り（`USING PLAN` を含む）と SELECT 系の `EXPLAIN`（`ANALYZE`・`VERBOSE`・`FORMAT JSON` を含む）を受理する。
+- COPY は `COPY TO` だけ受理する。方向は `check_post_ddl_copy(txn, is_copy_to)` が判定し、簡易は字句列（修飾名を 1 つの関係名として読む。カタログを読む前）、拡張は検証済みの文から取る。一時表を参照する形は偽に倒す。
+- 閉じたまま: 書き込み系（`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`INSERT ... SELECT`・`EXPLAIN` の DML・`COPY FROM`。受け皿 #4152）、列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路）と、他の印・表・SCHEMA・型の DDL・改名との混在（受け皿 #4155）。
+- `ALTER DEFAULT PRIVILEGES` は既存の表の ACL を変えず、その効果は同じ Tx の中では観測できない（表の DDL と混ぜると閉じるため）。
+
+### 読み取り元の選択点（P0）
+
+- 解決器・`search_path`・USAGE・表の ACL・COPY の宛先・Parse／Bind／Describe(S) の再検査は、`ddl_acl_writer_wired`（USAGE の DDL だけ、または権限の DDL だけ）の 1 つの述語で同じ write txn へそろえる（`schema_usage_writer`・`schema_added_path_src`・`copy_path_src`・`acl_writer_for`）。`GRANT ALL ON SCHEMA` は `Privilege` だが USAGE を変えるため、一部だけ切り替えると REVOKE の後に古い USAGE で通る。
+- 関数 EXECUTE の拒否集合は、`acl_writer_for` が `Some` の Tx の入口で write txn から引く。UDF を呼ぶ読み取りは Tx の有無によらず「calling a LANGUAGE sql or plpgsql function is not supported in this context」の `0A000` のため、受理される形では観測できない。
+- 拡張クエリは `usage_only_extended_allows` を権限の DDL だけの Tx へ広げ、読み取りと `COPY TO` だけ通す。DDL の前に Parse した文は Parse の ACL が `BEGIN` 時点の判定のため、GRANT の後に偽の `42501` になりうる（閉じる側）。REVOKE の後に通ることはない。
+
+### 評価順の変化と監査表
+
+- `renamed_acl_writer`・`insert_select_writer` は部分集合の述語のまま。権限の Tx では write txn を返すが、後続文は許可リストが閉じる。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま。
+- 許可リスト外の書き込みの結果が評価順で変わる: REVOKE の後は `42501`、GRANT の後は `0A000`（どちらも閉じる側）。
+
+### テスト
+
+- lib: `sql::transaction::tests::privilege_only_requires_exactly_that_mark`・`core::txn_ddl::wired_predicate_tests`（集合が `{Policy, Privilege}`・全 128 集合）。
+- 結合: `sql_t40_up` の `sql4151_privilege_readers`（17 ケース × 簡易・拡張・COPY のオラクル一致と絶対値）・`sql4151_privilege_rejections`（書き込み・列挙外・混在・巻き戻し・未コミットの不可視・他テナントの有無・関数 EXECUTE・一時表の COPY）。既存の固定は、権限だけの Tx の読み取りを受理へ、書き込みは `tracked: #4152` へ更新した。
+- 変異確認（確認後に戻した）: `acl_writer_for` を USAGE だけに戻す、`schema_usage_writer` を USAGE だけに戻す、`privilege_marks_allow_in` を常に真にする、COPY の方向判定を外す、のいずれも `sql4151_*` が赤になる。拡張クエリの Bind 再検査の読み取り元を戻す変異と、関数 EXECUTE を `Latest` へ戻す変異は未実施。
+
+### 対象外
+
+- 書き込み系の後続文: #4152。混在・列挙外の形の残る拒否: #4155。

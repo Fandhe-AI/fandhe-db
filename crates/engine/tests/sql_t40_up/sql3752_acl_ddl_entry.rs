@@ -1,6 +1,7 @@
-//! 権限の DDL を積んだ明示 Tx の後続文が、ACL ゲートの読み取り元の整理（Issue #3752。SQL-80・SQL-40 のポインタ。
-//! 設計記録: `docs/design/explicit-transaction.md`「#3752 の実装記録」）の後も、従来どおり固定文言の `0A000` になる
-//! ことの結合テスト。簡易クエリ・拡張クエリの Execute・COPY の入口と、巻き戻し・他テナントの有無での一致を固定する。
+//! 権限の DDL を積んだ明示 Tx の後続文の結合テスト（Issue #3752・#4151。SQL-80・SQL-40 のポインタ。設計記録:
+//! `docs/design/explicit-transaction.md`「#3752 の実装記録」「#4151 の実装記録」）。読み取り系（SELECT・EXPLAIN・COPY TO）は
+//! 受理し、書き込み系（受け皿は #4152）は固定文言の `0A000` のまま。簡易クエリ・拡張クエリの Execute・COPY の入口と、
+//! 巻き戻し・他テナントの有無での一致を固定する。
 
 use std::sync::Arc;
 
@@ -99,13 +100,18 @@ const DDLS: &[&str] = &[
     "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO bob",
 ];
 
-const FOLLOWERS: &[&str] = &[
+/// 受理する読み取り系の後続文（Issue #4151）。
+const READS: &[&str] = &[
     "SELECT a FROM docs",
+    "EXPLAIN SELECT a FROM docs",
+    "COPY docs TO STDOUT",
+];
+
+/// 固定文言の `0A000` のままの書き込み系の後続文（受け皿は #4152）。
+const WRITES: &[&str] = &[
     "INSERT INTO docs (a) VALUES ('x')",
     "UPDATE docs SET a = 'y'",
     "DELETE FROM docs",
-    "EXPLAIN SELECT a FROM docs",
-    "COPY docs TO STDOUT",
     "COPY docs FROM STDIN",
 ];
 
@@ -134,16 +140,34 @@ fn assert_fixed(r: Result<(), engine::sql::allowlist::SqlSurfaceError>, what: &s
     msg
 }
 
-/// 権限の DDL の後の SELECT・DML・EXPLAIN・COPY（簡易クエリ・COPY の入口）は固定文言の `0A000`。
-// tracked: #3713
+/// 権限の DDL の後の SELECT・EXPLAIN・COPY TO（簡易クエリ・COPY の入口）は受理する（Issue #4151）。
+#[test]
+fn reads_after_privilege_ddl_are_accepted_for_simple_query_and_copy() {
+    let (core, _g) = fixture("sql3752_reads", false);
+    for ddl in DDLS {
+        for f in READS {
+            let mut s = alice();
+            let mut txn = core.new_session_transaction();
+            tx_ok(&core, &mut s, &mut txn, "BEGIN");
+            tx_ok(&core, &mut s, &mut txn, ddl);
+            if let Err(e) = follow(&core, &mut s, &mut txn, f) {
+                panic!("{ddl} / {f} must succeed: {} {e}", e.wire_code());
+            }
+            let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
+        }
+    }
+}
+
+/// 権限の DDL の後の DML・`COPY FROM`（簡易クエリ・COPY の入口）は固定文言の `0A000`。
+// tracked: #4152
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3752 の実装記録」
 #[test]
-fn followers_after_privilege_ddl_stay_fixed_for_simple_query_and_copy() {
+fn writes_after_privilege_ddl_stay_fixed_for_simple_query_and_copy() {
     let (core, _g) = fixture("sql3752_followers", false);
     // SCHEMA の USAGE だけの DDL は簡易クエリ・COPY を受理する（`sql4039_oracle`）。
     for ddl in DDLS.iter().filter(|d| !d.contains("ON SCHEMA")) {
-        for f in FOLLOWERS {
+        for f in WRITES {
             let mut s = alice();
             let mut txn = core.new_session_transaction();
             tx_ok(&core, &mut s, &mut txn, "BEGIN");
@@ -157,12 +181,13 @@ fn followers_after_privilege_ddl_stay_fixed_for_simple_query_and_copy() {
     }
 }
 
-/// 拡張クエリの Execute も固定文言の `0A000`（SCHEMA の USAGE の DDL の後は受理する。`sql4040_oracle`）。
-// tracked: #3713
+/// 拡張クエリの Execute は、読み取りを受理し書き込みは固定文言の `0A000`（受け皿は #4152。SCHEMA の USAGE の DDL の後は
+/// 書き込みも受理する。`sql4040_oracle`）。
+// tracked: #4152
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3752 の実装記録」
 #[test]
-fn extended_execute_after_privilege_ddl_stays_fixed() {
+fn extended_execute_after_privilege_ddl_accepts_reads_and_keeps_writes_fixed() {
     let (core, _g) = fixture("sql3752_extended", false);
     for ddl in DDLS.iter().filter(|d| !d.contains("ON SCHEMA")) {
         for sql in [
@@ -170,6 +195,7 @@ fn extended_execute_after_privilege_ddl_stays_fixed() {
             "INSERT INTO docs (a) VALUES ('x')",
             "EXPLAIN SELECT a FROM docs",
         ] {
+            let is_read = !sql.starts_with("INSERT");
             let mut s = alice();
             assert!(s.bind_resolution_tenant("t1"));
             let mut txn = core.new_session_transaction();
@@ -188,15 +214,21 @@ fn extended_execute_after_privilege_ddl_stays_fixed() {
             let r = core
                 .execute_prepared_in_txn(&ctx("t1"), &mut s, &mut txn, &refreshed, &parsed)
                 .map(|_| ());
-            assert_fixed(r, &format!("{ddl} / {sql}"));
+            if is_read {
+                if let Err(e) = r {
+                    panic!("{ddl} / {sql} must succeed: {} {e}", e.wire_code());
+                }
+            } else {
+                assert_fixed(r, &format!("{ddl} / {sql}"));
+            }
             let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
         }
     }
 }
 
 /// COMMIT・ROLLBACK・SAVEPOINT の前後の `ROLLBACK TO`・戻した後の積み直しの後の結果。
-/// Tx の中は印が残る間だけ `0A000`、Tx の後の autocommit は確定した内容で通る。
-// tracked: #3713
+/// Tx の中は印が残る間だけ書き込みが `0A000`（読み取りは受理）、Tx の後の autocommit は確定した内容で通る。
+// tracked: #4152
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3752 の実装記録」
 #[test]
@@ -204,6 +236,7 @@ fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
     let (core, _g) = fixture("sql3752_rewind", false);
     let grant = "GRANT SELECT ON docs TO bob";
     let select = "SELECT a FROM docs";
+    let write = "INSERT INTO docs (a) VALUES ('x')";
     let auto = |core: &EngineCore| {
         let mut bob = SessionState::default();
         bob.bind_role_ids(2, 2);
@@ -221,7 +254,8 @@ fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
     let mut txn = core.new_session_transaction();
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     tx_ok(&core, &mut s, &mut txn, grant);
-    assert_fixed(tx(&core, &mut s, &mut txn, select), "in-txn");
+    tx_ok(&core, &mut s, &mut txn, select);
+    assert_fixed(tx(&core, &mut s, &mut txn, write), "in-txn");
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
     assert_eq!(auto(&core), Err("42501"));
     // DDL の前の SAVEPOINT への ROLLBACK TO の後は通り、積み直すと再び拒否。COMMIT で確定。
@@ -232,7 +266,8 @@ fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO sp");
     tx_ok(&core, &mut s, &mut txn, select);
     tx_ok(&core, &mut s, &mut txn, grant);
-    assert_fixed(tx(&core, &mut s, &mut txn, select), "restacked");
+    tx_ok(&core, &mut s, &mut txn, select);
+    assert_fixed(tx(&core, &mut s, &mut txn, write), "restacked");
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
     assert_eq!(auto(&core), Err("42501"));
     // DDL の後の SAVEPOINT への ROLLBACK TO は前の DDL の印が残るので拒否のまま。COMMIT で前の DDL だけ確定。
@@ -242,7 +277,8 @@ fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
     tx_ok(&core, &mut s, &mut txn, "SAVEPOINT sp");
     tx_ok(&core, &mut s, &mut txn, "GRANT SELECT ON docs TO alice");
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO sp");
-    assert_fixed(tx(&core, &mut s, &mut txn, select), "after rollback to");
+    tx_ok(&core, &mut s, &mut txn, select);
+    assert_fixed(tx(&core, &mut s, &mut txn, write), "after rollback to");
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     tx_ok(&core, &mut s, &mut txn, grant);
@@ -253,21 +289,27 @@ fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
 }
 
 /// 他テナントの有無で、alice の後続文の応答（SQLSTATE・文言）が変わらない。
-// tracked: #3713
+// tracked: #4152
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3752 の実装記録」
 #[test]
 fn responses_do_not_depend_on_other_tenants() {
     let (solo, _g1) = fixture("sql3752_solo", false);
     let (multi, _g2) = fixture("sql3752_multi", true);
-    for f in FOLLOWERS {
+    for f in READS.iter().chain(WRITES) {
         let mut msgs = Vec::new();
         for core in [&solo, &multi] {
             let mut s = alice();
             let mut txn = core.new_session_transaction();
             tx_ok(core, &mut s, &mut txn, "BEGIN");
             tx_ok(core, &mut s, &mut txn, "GRANT SELECT ON docs TO bob");
-            msgs.push(assert_fixed(follow(core, &mut s, &mut txn, f), f));
+            let r = follow(core, &mut s, &mut txn, f);
+            msgs.push(if READS.contains(f) {
+                r.expect("read is accepted");
+                String::new()
+            } else {
+                assert_fixed(r, f)
+            });
             let _ = tx(core, &mut s, &mut txn, "ROLLBACK");
         }
         assert_eq!(msgs[0], msgs[1], "{f}");

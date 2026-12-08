@@ -5,7 +5,7 @@
 //! 世界: 運用者が `ra`（ID 1）・`rb`（ID 2）を作り、運用者権限つきの `ra` が表 `tc` と `rb` への `SELECT, INSERT, UPDATE`
 //! の付与、各 DDL の対象を確定させる。主体は `rb`（`allow_ddl` を呼ばない束縛ロール）。拡張クエリは wire-server と同じ順で流す。
 //! 到達の可否は、権限ゲートの種別（運用者権限・所有者可・束縛ロール）で決まる。到達する種別でも、拡張クエリは
-//! `guarded`（受け皿 #3713）・`schema_changed`（意図的な拒否）と ACL の門の固定文言で閉じ、所有者相当の対照（`ra`）も同じ文言になる。
+//! `schema_changed`（意図的な拒否）で閉じ、所有者相当の対照（`ra`）も同じ文言になる。権限の DDL の後の読み取りは Issue #4151 で受理する。
 use engine::core::EngineCore;
 use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::mode::SessionState;
@@ -446,22 +446,20 @@ fn acl_subject_failed_ddl_rolled_back_to_a_savepoint_keeps_extended_statements_a
     let _ = tx(&core, "alice", &mut rb, &mut t, "ROLLBACK");
 }
 
-const AFTER_DDL: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [InTransaction]";
 const AFTER_SCHEMA_DDL: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [InTransaction]";
 const AFTER_SCHEMA_DDL_SIMPLE: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [Failed]";
-const AFTER_PRIVILEGE_DDL_SIMPLE: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet [Failed]";
 
-/// 所有者なら通る種別（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME`）と、束縛ロールで通る権限の変更（所有する表への実際に変わる
-/// `GRANT`・`ALTER DEFAULT PRIVILEGES`）は、ACL の対象でも DDL 済みの Tx に到達する。到達した後の拡張クエリは固定文言の
-/// `0A000`（意図的な拒否。根拠は設計記録）。この Tx は `schema_changed`・`guarded` でも閉じており、所有者相当の対照も同じ文言で、
-/// 簡易クエリは別の固定文言で拒否される（Tx は `Failed`）。付与の無い世界でも後段の判定は基準と同じ（Parse の段の `42501`）。
-// tracked: #3713
+/// 所有者なら通る種別（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME`）は、ACL の対象でも DDL 済みの Tx に到達する。到達した後の
+/// 拡張クエリは固定文言の `0A000`（意図的な拒否。根拠は設計記録）。この Tx は `schema_changed` で閉じており、所有者相当の対照も
+/// 同じ文言になり、簡易クエリは別の固定文言で拒否される（Tx は `Failed`）。付与の無い世界でも後段の判定は基準と同じ
+/// （Parse の段の `42501`）。権限の変更（所有する表への `GRANT`・`ALTER DEFAULT PRIVILEGES`）は Issue #4151 で受理に変わった
+/// （下の `acl_subject_reaches_privilege_ddl_and_reads_are_accepted`）。
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3818 の実装記録」
 #[test]
-fn acl_subject_reaches_ddl_through_owner_and_grant_kinds_and_stays_rejected() {
+fn acl_subject_reaches_ddl_through_owner_kinds_and_stays_rejected() {
     // (行, 拡張クエリの固定文言, 簡易クエリの固定文言, 所有者相当の対照の固定文言（状態を除く。無ければ対照を取らない）)
-    let cases: [(&str, &str, &str, Option<&str>); 4] = [
+    let cases: [(&str, &str, &str, Option<&str>); 2] = [
         (
             "drop_schema_owned",
             AFTER_SCHEMA_DDL,
@@ -473,18 +471,6 @@ fn acl_subject_reaches_ddl_through_owner_and_grant_kinds_and_stays_rejected() {
             AFTER_SCHEMA_DDL,
             AFTER_SCHEMA_DDL_SIMPLE,
             Some(AFTER_SCHEMA_DDL_SIMPLE),
-        ),
-        (
-            "grant_owned",
-            AFTER_DDL,
-            AFTER_PRIVILEGE_DDL_SIMPLE,
-            Some(AFTER_PRIVILEGE_DDL_SIMPLE),
-        ),
-        (
-            "default_privileges_other",
-            AFTER_DDL,
-            AFTER_PRIVILEGE_DDL_SIMPLE,
-            None,
         ),
     ];
     for (name, want_ext, want_simple, want_ra) in cases {
@@ -533,4 +519,31 @@ fn acl_subject_reaches_ddl_through_owner_and_grant_kinds_and_stays_rejected() {
     let _ = tx(&core, "alice", &mut rb, &mut t, "BEGIN");
     let e = wire_ext(&core, "alice", &mut rb, &mut t, SELECT_TC, 1);
     assert_eq!(show(&e, &t), BASE_EXT);
+}
+
+/// 束縛ロールで通る権限の変更（所有する表への実際に変わる `GRANT`・`ALTER DEFAULT PRIVILEGES`）は DDL 済みの Tx に到達し、
+/// その後の読み取りは簡易クエリ・拡張クエリとも受理される（Issue #4151）。所有者相当の対照も同じ。付与の無い世界は
+/// Parse の段の `42501` で、DDL を積まない Tx と一致する。
+#[test]
+fn acl_subject_reaches_privilege_ddl_and_reads_are_accepted() {
+    for name in ["grant_owned", "default_privileges_other"] {
+        let (setup, ddl) = row(name);
+        let (got, after) = rb_after_ddl(&format!("sql3818-priv-{name}"), setup, ddl);
+        assert!(got.starts_with("ok "), "{name}: {got}");
+        assert!(got.ends_with("[InTransaction]"), "{name}: {got}");
+        let (ext, simple) = after.expect("ddl succeeded");
+        assert_eq!(ext, BASE_EXT, "{name}");
+        assert_eq!(simple, BASE_EXT, "{name}");
+        let ra = ra_ext_after_ddl(&format!("sql3818-priv-ra-{name}"), setup, ddl);
+        assert_eq!(ra, BASE_EXT, "{name}: owner-equivalent control");
+        let mut revoked: Vec<&str> = setup.to_vec();
+        revoked.push("REVOKE SELECT ON tc FROM rb");
+        let (_, after_revoked) =
+            rb_after_ddl(&format!("sql3818-priv-nogrant-{name}"), &revoked, ddl);
+        let (ext_revoked, _) = after_revoked.expect("ddl succeeded");
+        assert_eq!(
+            ext_revoked, "42501: permission denied for relation [InTransaction]",
+            "{name}"
+        );
+    }
 }

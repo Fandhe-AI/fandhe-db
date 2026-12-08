@@ -251,7 +251,7 @@ fn merge_with_view_target_or_source_stays_fixed_0a000() {
     );
 }
 
-/// guarded の Tx は、受理側の形（結合形・`MERGE`・CTE・素の SELECT・述語形）の全部を、DDL の種類によらず 1 つの固定文言の
+/// 未結線の guarded（権限は Issue #4151 で受理に変わった）の Tx は、受理側の形（結合形・`MERGE`・CTE・素の SELECT・述語形）の全部を、DDL の種類によらず 1 つの固定文言の
 /// `0A000` で拒否する。
 // tracked: #3713
 #[test]
@@ -281,7 +281,7 @@ fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
     // guarded にする DDL（Step の実測で、後続の `EXPLAIN` が固定文言になると確かめた種類）。
     for ddl in [
         "CREATE ROLE rx",
-        "GRANT SELECT ON t TO ra",
+        "ALTER TABLE t OWNER TO ra",
         "CREATE TRIGGER trg AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION fx()",
     ] {
         for (name, body) in forms {

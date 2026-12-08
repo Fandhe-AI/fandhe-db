@@ -108,7 +108,7 @@ const FOLLOWERS: &[&str] = &[
 ];
 
 /// どの種別の印でも、後続文は同じ固定文言の `0A000` になり（名前を含まない）、Tx は `Failed` になる。
-/// 対照として、DDL と `SET`/`SHOW` は通る。
+/// 対照として、DDL と `SET`/`SHOW` は通る（権限の印だけは読み取りも通る。書き込みの受け皿は #4152）。
 // tracked: #3713
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3727 の実装記録」
@@ -121,6 +121,14 @@ fn followers_are_rejected_with_a_fixed_message_for_every_kind() {
             let mut txn = core.new_session_transaction();
             tx_ok(&core, &mut s, &mut txn, "BEGIN");
             tx_ok(&core, &mut s, &mut txn, ddl);
+            // 権限だけの Tx の読み取りは受理する（Issue #4151）。
+            if *kind == "privilege"
+                && ["SELECT a FROM docs", "EXPLAIN SELECT a FROM docs"].contains(follower)
+            {
+                tx_ok(&core, &mut s, &mut txn, follower);
+                tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
+                continue;
+            }
             let e = tx(&core, &mut s, &mut txn, follower)
                 .expect_err(&format!("{kind}: {follower} must be rejected"));
             assert_eq!(e.wire_code(), "0A000", "{kind}: {follower}");

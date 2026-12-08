@@ -1,7 +1,7 @@
 //! guarded の後続文ゲートを「立っている印がすべて結線済み」の述語へ替えた後も、挙動が従来と同一であることの結合テスト
 //! （Issue #4149。SQL-80・SQL-40 のポインタ。設計記録: `docs/design/explicit-transaction.md`「#4149 の実装記録」）。
-//! 未結線の種別（結線済みの `Policy` を除く）・混在・各入口で従来の固定文言の `0A000` になる。評価順（`42501` と `0A000`）・
-//! `ROLLBACK TO`・他テナントの有無での一致も固定する。
+//! 未結線の種別（結線済みの `Policy`・`Privilege` を除く）・混在・各入口で従来の固定文言の `0A000` になる。評価順
+//! （`42501` と `0A000`）・`ROLLBACK TO`・他テナントの有無での一致も固定する。権限だけの Tx の読み取りは Issue #4151 で受理に変わった。
 
 use engine::core::EngineCore;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -12,7 +12,6 @@ use crate::sql3746_common::{ctx, ddl_session, ext, ext_parse, new_core};
 use crate::temp_db::CleanupGuard;
 
 const FIXED: &str = "this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-const AFTER_DDL: &str = "this statement is not supported after DDL inside a transaction block yet";
 
 fn bound(id: u64, ddl: bool) -> SessionState {
     bound_in("t1", id, ddl)
@@ -102,9 +101,8 @@ fn assert_fixed(r: Result<(), SqlSurfaceError>, what: &str) -> String {
     msg
 }
 
-/// 種別ごとの代表の DDL（SCHEMA の USAGE だけの形と、結線済みの `Policy` は受理側のため含めない）。
+/// 種別ごとの代表の DDL（SCHEMA の USAGE だけの形と、結線済みの `Policy`・`Privilege` は受理側のため含めない）。
 const KIND_DDLS: &[&str] = &[
-    "GRANT SELECT ON docs TO carol",
     "CREATE ROLE dave",
     "ALTER TABLE docs OWNER TO carol",
     "DROP TRIGGER g ON sa.t",
@@ -138,6 +136,16 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
         "GRANT SELECT ON docs TO carol",
     ]);
     sets.push(vec!["DROP FUNCTION trg2", "DROP TRIGGER g ON sa.t"]);
+    // 結線済みの 2 種別の混在・結線済みと未結線の混在は、権限を含んでも閉じる（Issue #4151）。
+    sets.push(vec![
+        "GRANT SELECT ON docs TO carol",
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+    ]);
+    sets.push(vec!["GRANT SELECT ON docs TO carol", "CREATE ROLE dave"]);
+    sets.push(vec![
+        "GRANT SELECT ON docs TO carol",
+        "ALTER TABLE docs OWNER TO carol",
+    ]);
     for ddls in &sets {
         for f in FOLLOWERS {
             let mut s = bound(1, true);
@@ -237,47 +245,35 @@ fn begin_grant(core: &EngineCore) -> (SessionState, SessionTransaction<'_>) {
     (s, t)
 }
 
-/// ACL ゲートと後続文ゲートの評価順（実測）。ACL の照会が要る主体 rb（表 `td` の所有者）が GRANT を積んだ後、
-/// 付与の無い表は `42501`、付与のある表は `0A000`。COPY の入口は後続文ゲートが先で、どちらも `0A000`。
-// tracked: #3713
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4149 の実装記録」
+/// 権限だけの Tx の読み取りの判定順（実測。Issue #4151）。ACL の照会が要る主体 rb（表 `td` の所有者）が GRANT を積んだ後、
+/// 付与のある表は受理、付与の無い表は `42501`。簡易クエリ・拡張クエリ・COPY とも同じ（ACL は同じ write txn を読む）。
 #[test]
-fn acl_gate_precedes_post_ddl_gate_except_copy() {
+fn acl_gate_decides_reads_after_privilege_ddl() {
     let (core, _g) = world("sql4149_order", false);
 
     // 簡易クエリ。
     let (mut s, mut t) = begin_grant(&core);
-    assert_fixed(
-        run(&core, &mut s, &mut t, "SELECT a FROM docs"),
-        "simple granted",
-    );
-    assert_eq!(t.status(), TransactionStatus::Failed);
-    let _ = run(&core, &mut s, &mut t, "ROLLBACK");
-    let (mut s, mut t) = begin_grant(&core);
+    ok(&core, &mut s, &mut t, "SELECT a FROM docs");
+    assert_eq!(t.status(), TransactionStatus::InTransaction);
     let e = run(&core, &mut s, &mut t, "SELECT a FROM tn").unwrap_err();
     assert_eq!(e.wire_code(), "42501");
     assert_eq!(t.status(), TransactionStatus::Failed);
-    // 拡張クエリ: Parse の段の ACL（`42501`）が先で Tx は `InTransaction` のまま。付与済みは Parse で `0A000`。
+    // 拡張クエリ: Parse の段の ACL（`42501`）で Tx は `InTransaction` のまま。付与済みは受理。
     let _ = run(&core, &mut s, &mut t, "ROLLBACK");
     let (mut s, mut t) = begin_grant(&core);
     let e = ext_parse(&core, &mut s, &mut t, "SELECT a FROM tn").unwrap_err();
     assert_eq!(e.wire_code(), "42501");
     assert_eq!(t.status(), TransactionStatus::InTransaction);
-    let e = ext(&core, "t1", &mut s, &mut t, "SELECT a FROM docs").unwrap_err();
-    assert_eq!(e.wire_code(), "0A000");
-    assert!(e.to_string().contains(AFTER_DDL), "{e}");
+    ext(&core, "t1", &mut s, &mut t, "SELECT a FROM docs").expect("granted read");
     assert_eq!(t.status(), TransactionStatus::InTransaction);
-    // COPY: 後続文ゲートが ACL より先。
+    // COPY TO も同じ。
     let _ = run(&core, &mut s, &mut t, "ROLLBACK");
-    for table in ["docs", "tn"] {
-        let (mut s2, mut t2) = begin_grant(&core);
-        assert_fixed(
-            run(&core, &mut s2, &mut t2, &format!("COPY {table} TO STDOUT")),
-            "copy",
-        );
-        let _ = run(&core, &mut s2, &mut t2, "ROLLBACK");
-    }
+    let (mut s2, mut t2) = begin_grant(&core);
+    ok(&core, &mut s2, &mut t2, "COPY docs TO STDOUT");
+    let _ = run(&core, &mut s2, &mut t2, "ROLLBACK");
+    let (mut s2, mut t2) = begin_grant(&core);
+    let e = run(&core, &mut s2, &mut t2, "COPY tn TO STDOUT").unwrap_err();
+    assert_eq!(e.wire_code(), "42501");
 }
 
 /// 他テナントに同名のロール・表・SCHEMA があっても、応答（SQLSTATE・全文・Tx の状態）は変わらない。
@@ -306,8 +302,11 @@ fn responses_do_not_depend_on_other_tenants() {
             let mut t = core.new_session_transaction();
             ok(core, &mut s, &mut t, "BEGIN");
             ok(core, &mut s, &mut t, "GRANT SELECT ON td TO ra");
-            let e = run(core, &mut s, &mut t, sel).unwrap_err();
-            out.push(format!("{}: {e} [{:?}]", e.wire_code(), t.status()));
+            let shown = match run(core, &mut s, &mut t, sel) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("{}: {e}", e.wire_code()),
+            };
+            out.push(format!("{shown} [{:?}]", t.status()));
         }
         out
     };
