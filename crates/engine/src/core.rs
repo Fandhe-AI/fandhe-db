@@ -7837,7 +7837,7 @@ impl EngineCore {
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
     ) -> Option<&'t redb::WriteTransaction> {
         if txn.has_ddl()
-            && !txn.has_guarded_ddl()
+            && txn_ddl::guarded_marks_all_wired(txn)
             && !txn.ddl_removed()
             && !txn.ddl_schema_reshaped()
         {

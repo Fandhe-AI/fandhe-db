@@ -86,17 +86,12 @@ fn tx_ok<'a>(
     }
 }
 
-/// 種別ごとの代表の DDL（束縛ロール alice で通る形）。
+/// 未結線の種別ごとの代表の DDL（束縛ロール alice で通る形。結線済みの `Policy` は含めない）。
 const KINDS: &[(&str, &str)] = &[
     ("privilege", "GRANT SELECT ON docs TO bob"),
     ("role-membership", "GRANT bob TO carol"),
     ("role", "CREATE ROLE dave"),
     ("owner", "ALTER TABLE docs OWNER TO bob"),
-    (
-        "policy",
-        "CREATE POLICY p ON docs FOR SELECT USING (a = 'x')",
-    ),
-    ("row-security", "ALTER TABLE docs ENABLE ROW LEVEL SECURITY"),
     ("trigger", "DROP TRIGGER g ON sa.t"),
     ("function", "DROP FUNCTION trg2"),
 ];
@@ -200,10 +195,6 @@ fn matching_extended_execute_is_rejected_with_the_fixed_message() {
     let (core, _g) = fixture("sql3727_extended");
     for (kind, ddl) in [
         ("role", "CREATE ROLE dave"),
-        (
-            "policy",
-            "CREATE POLICY p ON docs FOR SELECT USING (a = 'x')",
-        ),
         ("trigger", "DROP TRIGGER g ON sa.t"),
         ("function", "DROP FUNCTION trg2"),
     ] {

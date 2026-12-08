@@ -161,11 +161,9 @@ fn explicit_transaction_applies_row_security_only_at_commit() {
         core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql)
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
-    // 切り替えの後の後続の読み書きは固定の `0A000`（古い判定で通さない。fail-closed）。
-    let err = core
-        .execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "SELECT * FROM t")
-        .expect_err("read after RLS DDL must be rejected");
-    assert_eq!(err.wire_code(), "0A000");
+    // 切り替えの後の読み取りは受理される（ポリシーの判定は write txn の状態に従う。Issue #4150）。
+    core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "SELECT * FROM t")
+        .expect("read after RLS DDL is accepted");
     core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "ROLLBACK")
         .expect("rollback");
     drop(core);

@@ -1,6 +1,6 @@
 //! guarded の後続文ゲートを「立っている印がすべて結線済み」の述語へ替えた後も、挙動が従来と同一であることの結合テスト
 //! （Issue #4149。SQL-80・SQL-40 のポインタ。設計記録: `docs/design/explicit-transaction.md`「#4149 の実装記録」）。
-//! 結線済みの集合は空なので、全種別・混在・各入口で従来の固定文言の `0A000` になる。評価順（`42501` と `0A000`）・
+//! 未結線の種別（結線済みの `Policy` を除く）・混在・各入口で従来の固定文言の `0A000` になる。評価順（`42501` と `0A000`）・
 //! `ROLLBACK TO`・他テナントの有無での一致も固定する。
 
 use engine::core::EngineCore;
@@ -102,12 +102,11 @@ fn assert_fixed(r: Result<(), SqlSurfaceError>, what: &str) -> String {
     msg
 }
 
-/// 種別ごとの代表の DDL（SCHEMA の USAGE だけの形は受理側のため含めない）。
+/// 種別ごとの代表の DDL（SCHEMA の USAGE だけの形と、結線済みの `Policy` は受理側のため含めない）。
 const KIND_DDLS: &[&str] = &[
     "GRANT SELECT ON docs TO carol",
     "CREATE ROLE dave",
     "ALTER TABLE docs OWNER TO carol",
-    "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
     "DROP TRIGGER g ON sa.t",
     "DROP FUNCTION trg2",
 ];

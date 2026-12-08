@@ -282,7 +282,6 @@ fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
     for ddl in [
         "CREATE ROLE rx",
         "GRANT SELECT ON t TO ra",
-        "CREATE POLICY p ON t FOR SELECT USING (true)",
         "CREATE TRIGGER trg AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION fx()",
     ] {
         for (name, body) in forms {
