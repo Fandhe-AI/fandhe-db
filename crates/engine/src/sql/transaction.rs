@@ -841,6 +841,11 @@ impl GuardedMarks {
         GuardedMarks(self.0 | kind.bit())
     }
 
+    /// 2 つの集合の和（const の文脈で定義を 1 か所から導くために使う）。
+    pub(crate) const fn union(self, other: GuardedMarks) -> GuardedMarks {
+        GuardedMarks(self.0 | other.0)
+    }
+
     /// `self` と `other` に共通の種別があるか。
     pub(crate) const fn intersects(self, other: GuardedMarks) -> bool {
         self.0 & other.0 != 0

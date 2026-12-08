@@ -753,10 +753,10 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// `SchemaUsage` は入れない（受理は `ddl_schema_usage_only` と列挙した形だけが決める）。
 /// `Policy` は [`policy_marks_allow`]、`Privilege`・`Role`・`Owner` は [`acl_catalog_marks_allow_in`] が列挙した形だけを
 /// 受理する（Issue #4150・#4151・#4154。SQL-80・SQL-40・RLS-13 のポインタ）。
-const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::of(GuardedKind::Policy)
-    .with(GuardedKind::Privilege)
-    .with(GuardedKind::Role)
-    .with(GuardedKind::Owner);
+/// ACL 系の 3 種別は [`ACL_CATALOG_KINDS`]（読み取り元を write txn へそろえる述語と同じ集合）から導く。別に書くと、
+/// 片方だけへ種別を足したとき受理と読み取り元がずれるため。
+const WIRED_GUARDED_KINDS: GuardedMarks =
+    GuardedMarks::of(GuardedKind::Policy).union(ACL_CATALOG_KINDS);
 
 /// 立っている guarded の印がすべて結線済みの種別か。印が無い Tx は真。
 pub(super) fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
