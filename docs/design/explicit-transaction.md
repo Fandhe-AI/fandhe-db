@@ -5519,6 +5519,7 @@ Tx は失敗状態になり、部分適用しない。
 - 子が集合へ種別を足しても、これらは確定済みの読み取り元か `0A000` のままで、受理は広がらない。
 - #4150 の決定: `renamed_acl_writer`・`insert_select_writer` は「印が結線済みの部分集合」の述語へ替えた（ポリシーの DDL は ACL・所有者・ロールのカタログを書かないため）。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま。
 - #4151 の決定: 権限の印も結線済みの部分集合に入るため `renamed_acl_writer`・`insert_select_writer` は権限の Tx でも write txn を返す。後続文は許可リストが閉じる（「#4151 の実装記録」）。
+- #4153 の決定: トリガの印も結線済みの部分集合に入るため、`renamed_acl_writer`・`insert_select_writer` はトリガの Tx でも write txn を返す（トリガの DDL は ACL・所有者・ロールのカタログを書かない）。後続文は `trigger_marks_allow_in` の許可リストが閉じる（「#4153 の実装記録」）。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま。
 
 ### ROLLBACK TO
 
@@ -5651,6 +5652,10 @@ Tx は失敗状態になり、部分適用しない。
 - 発火計画（`plan_row_triggers`・`plan_truncate`・`any_triggers_exist`）は引数の write txn を読む。
 - NOT NULL の延期判定の Tx から到達する呼び出し元（`execute_update_form`・`execute_predicate_update_form_pre`・`run_predicate_update_resolved`・EXPLAIN の DML・トリガ本体）は `from_target`・write txn を渡す。
 - `Committed` を渡す `execute_bound_update_in_session`（NoSQL 表層の autocommit）と `run_partitioned_update`（Tx 内は `25001`）は明示 Tx から到達しない。
+
+### 和を見る読み手
+
+- 監査表（「和を見る読み手の監査表」）に #4153 の決定を追記した。`renamed_acl_writer`・`insert_select_writer` は結線済みの部分集合の述語のためトリガの印でも write txn を返し、`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま（`has_guarded_ddl` が真のため公開しない）。
 
 ### 本体の入口の決定
 
