@@ -4967,6 +4967,7 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
   | Function | `DROP FUNCTION` | 関数の解決が読むカタログ（`CREATE [OR REPLACE] FUNCTION` は従来どおり印を立てない） |
 
 - **読み手**: すべて和（`has_guarded_ddl`。集合が空でない）のまま。`added_only`・`check_post_ddl_statement`・`check_post_ddl_copy`・`insert_select_writer`・CTAS の腕・`view_precheck_blocked`・`ddl_schema_added_only`。
+  - Issue #4149: `check_post_ddl_statement`・`check_post_ddl_copy` は部分集合の述語へ移した（「#4149 の実装記録」）。
 - **巻き戻し**: `ROLLBACK TO` と no-op の巻き戻し（`restore_ddl_started`）は集合ごと戻す（schema の印と違い単調ではない）。実際の `CREATE POLICY` の後の no-op の `GRANT role` は、policy を残し role を立てない。
 - **後続の子**: 「立っている印の集合が結線済みの種別の部分集合」のときだけ開く形にする。本 Issue では判定関数を足さない。
 - **固定したテスト**: `sql::transaction::tests`（種別・`ROLLBACK TO`・no-op・寿命）、`core::txn_security_ddl_tests`（実 SQL の分類。メンバーシップは Role）、`sql_t40_up/sql3727_txn_guarded_kinds.rs`（種別ごとの後続文の固定文言・`ROLLBACK TO`・版一致の拡張クエリの Execute）。`COPY` の入口は `sql3551` 系・`check_post_ddl_copy` 側の既存の固定による。
@@ -5480,3 +5481,49 @@ Tx は失敗状態になり、部分適用しない。
 ### 対象外
 
 新しい形の受理（#3700 の他の子）、SCHEMA 配下のオブジェクトの DDL（#3699）。
+
+## #4149 の実装記録（Tx の guarded の後続文を結線済みの種別の部分集合で判定する。SQL-80・SQL-40 のポインタ。親 #3713）
+
+### 目的と述語
+
+- 後続文ゲートの判定を `has_guarded_ddl()`（集合が空でない）から、「立っている印の集合 ⊆ 結線済みの種別の集合」の述語 `guarded_marks_all_wired`（`core/txn_ddl.rs`）へ替えた。`check_post_ddl_statement`・`check_post_ddl_copy` が同じ述語を使う。
+- 結線済みの集合 `WIRED_GUARDED_KINDS` は空。空の間は述語の否定が `has_guarded_ddl()` と一致し、挙動は変わらない（全 128 集合の lib テストで固定）。
+- 新しい `GuardedKind` を足しても既定で未結線になり、拒否側に倒れる。子は種別を集合へ足すことで、その種別の受理を開ける。
+
+### SchemaUsage を集合へ入れない理由
+
+- 受理は `ddl_schema_usage_only()`（印が `{SchemaUsage}` だけで表・SCHEMA 等の印が無い）と、`schema_usage_only_allows` が列挙した形だけが決める。
+- 集合へ入れると、表の DDL が混ざった Tx や列挙外の形が汎用の許可リストへ落ち、受理が広がる（fail-open の方向）。特例は guarded の分岐の内側に残す。
+
+### 評価順（実測）
+
+| 入口 | 順序 |
+| ---- | ---- |
+| 簡易クエリ | 構文 → 名前解決 → ACL（`42501`）→ 読み取り専用（`25006`）→ 後続文ゲート（`0A000`） |
+| 拡張クエリ | Parse の段の ACL（`42501`。Tx は `InTransaction` のまま）→ Parse の段の `0A000`（「after DDL」の文言）／Execute の後続文ゲート |
+| COPY（簡易） | 後続文ゲートが ACL より先（付与の有無によらず固定文言の `0A000`） |
+
+- guarded の Tx の ACL は `BEGIN` 時点の確定済みスナップショットを読む。ACL の照会が要る主体（自分が所有する表へ `GRANT` した束縛ロール）で、付与の無い表は `42501`、付与のある表は `0A000` になる。
+- 差は自テナント内の自分の権限にだけ依り、他テナントの有無で変わらない（3 テナントのテストで固定）。
+
+### 和を見る読み手の監査表
+
+| 読み手 | 判定 | 子の義務 |
+| ------ | ---- | -------- |
+| `renamed_acl_writer` | 和 | 種別を結線済みへ足すとき、その種別の後に ACL の読み取り元を write txn にするかを決める（後続文の受理と同時に配線） |
+| `insert_select_writer` | 和 | 同上（束縛の読み取り元） |
+| `ddl_schema_added_only` | 和 | 同上（読み取り元の公開判定） |
+| CTAS の腕（`txn_ctas.rs`） | 和（多重防御の拒否） | 同上 |
+| `view_precheck_blocked` | 和（多重防御の拒否） | 同上 |
+
+- 子が集合へ種別を足しても、これらは確定済みの読み取り元か `0A000` のままで、受理は広がらない。
+
+### ROLLBACK TO
+
+- 印は集合ごと巻き戻る（#3727 から変更なし）。前の savepoint の印は残り、後の印だけが消える。
+
+### テスト
+
+- lib: `sql::transaction::tests`（部分集合の総当たり）・`core::txn_ddl::wired_predicate_tests`（空の固定・全 128 集合の同値）。
+- 結合: `sql_t40_up` の `sql4149_guarded_wired_predicate`（全種別・混在・SchemaUsage・評価順・ROLLBACK TO・3 テナント）。
+- 対象外: 個々の種別の受理と、和を見る読み手の write txn への配線は #3713 の後続の子。
