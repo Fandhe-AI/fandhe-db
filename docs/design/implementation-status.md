@@ -3381,3 +3381,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 権限の DDL だけの Tx の許可リストを USAGE の DDL だけの Tx と同じ列挙へ広げ、COPY の判定を方向から「永続の宛先か」へ替えた。ACL の読み取り元は #4151 の `ddl_acl_writer_wired` のまま全入口で write txn。ビュー経由の書き込み・DO は意図的な拒否。
 - 記録: `docs/design/explicit-transaction.md`「#4152 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### #4154 Tx 内のロール・所有者の DDL の後の後続文を write txn の ACL で受理する（SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713）
+
+- `WIRED_GUARDED_KINDS` を `{Policy, Privilege, Role, Owner}` にし、権限・ロール・所有者の DDL だけの Tx（`ddl_acl_catalog_only`）の読み取り・書き込み・COPY を受理する。ACL・ロールの閉包・所有者は `ddl_acl_writer_wired` の 1 つの述語で同じ write txn を読む。`SET ROLE`・ビュー経由の書き込み・DO は意図的な拒否。`DROP FUNCTION` は UDF レジストリの再ロードで関数が復活しうるため閉じたまま。
+- 記録: `docs/design/explicit-transaction.md`「#4154 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。

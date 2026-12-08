@@ -48,7 +48,7 @@ const REMOVED_CLOSED: (&str, &str) = (
     "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed]",
 );
 const GUARDED_CLOSED: (&str, &str) = (
-    "CREATE ROLE rx",
+    "CREATE ROLE rx ;; ALTER TABLE files ENABLE ROW LEVEL SECURITY",
     "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet [Failed]",
 );
 

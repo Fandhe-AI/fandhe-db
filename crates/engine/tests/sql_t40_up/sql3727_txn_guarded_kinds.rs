@@ -108,7 +108,7 @@ const FOLLOWERS: &[&str] = &[
 ];
 
 /// どの種別の印でも、後続文は同じ固定文言の `0A000` になり（名前を含まない）、Tx は `Failed` になる。
-/// 対照として、DDL と `SET`/`SHOW` は通る（権限の印だけは読み取り・書き込みも通る）。
+/// 対照として、DDL と `SET`/`SHOW` は通る（権限・ロール・所有者の印だけは読み取り・書き込みも通る）。
 // tracked: #3713
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3727 の実装記録」
@@ -121,8 +121,8 @@ fn followers_are_rejected_with_a_fixed_message_for_every_kind() {
             let mut txn = core.new_session_transaction();
             tx_ok(&core, &mut s, &mut txn, "BEGIN");
             tx_ok(&core, &mut s, &mut txn, ddl);
-            // 権限だけの Tx の読み取り・書き込みは受理する（Issue #4151・#4152）。
-            if *kind == "privilege"
+            // 権限・ロール・所有者だけの Tx の読み取り・書き込みは受理する（Issue #4151・#4152・#4154）。
+            if ["privilege", "role-membership", "role", "owner"].contains(kind)
                 && [
                     "SELECT a FROM docs",
                     "EXPLAIN SELECT a FROM docs",
@@ -171,11 +171,13 @@ fn rollback_to_returns_to_the_savepoint_set() {
     let (core, _g) = fixture("sql3727_rollback_to");
     let role = "CREATE ROLE dave";
     let policy = "CREATE POLICY p ON docs FOR SELECT USING (a = 'x')";
+    let trigger = "DROP TRIGGER g ON sa.t";
     // (savepoint より前の DDL, 後の DDL, 戻した後に SELECT が通るか)
-    let cases: [(&[&str], &[&str], bool); 3] = [
+    let cases: [(&[&str], &[&str], bool); 4] = [
         (&[], &[role], true),
-        (&[role], &[policy], false),
-        (&[role], &[], false),
+        (&[role], &[policy], true),
+        (&[role], &[], true),
+        (&[trigger], &[role], false),
     ];
     for (before, after, passes) in cases {
         let mut s = alice();
@@ -209,7 +211,6 @@ fn rollback_to_returns_to_the_savepoint_set() {
 fn matching_extended_execute_is_rejected_with_the_fixed_message() {
     let (core, _g) = fixture("sql3727_extended");
     for (kind, ddl) in [
-        ("role", "CREATE ROLE dave"),
         ("trigger", "DROP TRIGGER g ON sa.t"),
         ("function", "DROP FUNCTION trg2"),
     ] {

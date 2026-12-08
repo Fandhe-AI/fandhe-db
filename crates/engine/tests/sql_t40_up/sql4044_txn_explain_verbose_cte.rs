@@ -401,7 +401,7 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
         // intentional: docs/design/explicit-transaction.md
         ("schema", &[], &["CREATE SCHEMA s1", "DROP SCHEMA s1"], format!("{V}{}", SHAPES[0])),
         // tracked: #3713
-        ("guarded", &[], &["CREATE ROLE rx"], format!("{V}{}", SHAPES[4])),
+        ("guarded", &[], &["CREATE ROLE rx", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"], format!("{V}{}", SHAPES[4])),
     ];
     for (label, setup, ddl, sql) in cases {
         let run = |seed_rows: bool| {

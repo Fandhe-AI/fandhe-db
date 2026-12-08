@@ -372,7 +372,12 @@ fn statements_after_trigger_privilege_role_and_schema_ddl_stay_closed() {
             false,
             schema_text,
         ),
-        ("create-role", "CREATE ROLE rz", true, security_text),
+        (
+            "create-role-with-policy",
+            "CREATE ROLE rz ;; ALTER TABLE s.t ENABLE ROW LEVEL SECURITY",
+            true,
+            security_text,
+        ),
         (
             "create-trigger",
             "CREATE TRIGGER zz AFTER UPDATE ON s.t FOR EACH STATEMENT EXECUTE FUNCTION recs()",
