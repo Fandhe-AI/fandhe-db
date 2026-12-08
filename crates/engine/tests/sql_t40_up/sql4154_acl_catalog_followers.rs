@@ -52,6 +52,9 @@ fn extended_in_txn_matches_the_committed_oracle() {
             || v.contains("=> Truncate")
             || v.contains("=> copy-from ok")
     };
+    // 検査が実際に当たった回数。成功の出力の形が変わって `accepted` が常に偽になると、すり抜けの検査が
+    // 無言で空振りするため、最後に 1 回以上当たったことを固定する。
+    let mut checked = 0usize;
     for c in CASES {
         let run = |kind, parse_at| {
             run_world_ext(
@@ -70,10 +73,17 @@ fn extended_in_txn_matches_the_committed_oracle() {
         let before = run(World::Target, ParseAt::BeforeDdl);
         for (rb, ra) in before.iter().zip(&after) {
             for (b, a) in rb.iter().zip(ra) {
+                if accepted(b) {
+                    checked += 1;
+                }
                 assert!(!(accepted(b) && !accepted(a)), "{}: {b} / {a}", c.name);
             }
         }
     }
+    assert!(
+        checked > 0,
+        "no accepted output was observed; the output shape may have changed"
+    );
 }
 
 /// 絶対値。所有者を失う・メンバーシップを剥奪される・継承を切ると `42501`、得ると成功する。
