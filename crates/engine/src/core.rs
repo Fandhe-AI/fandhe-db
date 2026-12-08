@@ -20840,15 +20840,12 @@ impl EngineCore {
                 // `dropped` の DROP の後は Issue #3773（`COPY FROM`）・#3774（`COPY TO`）で受理する。
                 // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が版の照合を済ませてからここへ来る（Issue #3723）。
                 // 拡張クエリの `dropped` も同じ範囲で受理する（Issue #4046。入口の `arm_copy_target` が重ね見で宛先を照合する。arm から begin の間に DDL は入らない）。
-                // 方向は字句列だけで判定する（カタログを読む前。一時表を参照する形は永続の権限判定に乗らないため偽に倒す）。
-                let is_copy_to = crate::sql::lexer::tokenize_marked(sql).is_ok_and(|t| {
-                    txn_ddl::copy_tokens_are_to(&t)
-                        && !crate::sql::temp_catalog::tokens_reference_temp(
-                            &t,
-                            session.temp_tables(),
-                        )
+                // 永続の宛先かは字句列だけで判定する（カタログを読む前。一時表を参照する形・読めない字句列は
+                // 永続の権限判定に乗らないため偽に倒す）。
+                let is_persistent = crate::sql::lexer::tokenize_marked(sql).is_ok_and(|t| {
+                    !crate::sql::temp_catalog::tokens_reference_temp(&t, session.temp_tables())
                 });
-                if let Err(e) = txn_ddl::check_post_ddl_copy(txn, is_copy_to) {
+                if let Err(e) = txn_ddl::check_post_ddl_copy(txn, is_persistent) {
                     txn.fail();
                     return Err(e);
                 }

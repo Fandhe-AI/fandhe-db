@@ -14,10 +14,10 @@ fn assert_fixed(r: &str, what: &str) {
     assert!(!r.contains("s.t") && !r.contains("rb"), "{what}: {r}");
 }
 
-/// 書き込み系は固定文言の `0A000`（受け皿は #4152）。
-// tracked: #4152
+/// 書き込み系は受理する（Issue #4152）。所有者相当の主体で、許可リストだけを観測する。
+// tracked: #4155
 #[test]
-fn writes_stay_closed() {
+fn writes_are_accepted() {
     for sql in [
         "INSERT INTO s.t (a) VALUES ('n')",
         "UPDATE s.t SET a = 'u'",
@@ -34,8 +34,8 @@ fn writes_stay_closed() {
         let mut txn = core.new_session_transaction();
         step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
         step_ok(&core, "alice", &mut a, &mut txn, GRANT);
-        // 所有者相当の主体で、許可リストだけを観測する。
-        assert_fixed(&step(&core, "alice", &mut a, &mut txn, sql), sql);
+        let r = step(&core, "alice", &mut a, &mut txn, sql);
+        assert!(!r.starts_with("0A000"), "{sql}: {r}");
     }
 }
 

@@ -1,7 +1,7 @@
-//! 権限の DDL を積んだ明示 Tx の後続文の結合テスト（Issue #3752・#4151。SQL-80・SQL-40 のポインタ。設計記録:
-//! `docs/design/explicit-transaction.md`「#3752 の実装記録」「#4151 の実装記録」）。読み取り系（SELECT・EXPLAIN・COPY TO）は
-//! 受理し、書き込み系（受け皿は #4152）は固定文言の `0A000` のまま。簡易クエリ・拡張クエリの Execute・COPY の入口と、
-//! 巻き戻し・他テナントの有無での一致を固定する。
+//! 権限の DDL を積んだ明示 Tx の後続文の結合テスト（Issue #3752・#4151・#4152。SQL-80・SQL-40 のポインタ。設計記録:
+//! `docs/design/explicit-transaction.md`「#3752 の実装記録」「#4151 の実装記録」「#4152 の実装記録」）。読み取り系
+//! （SELECT・EXPLAIN・COPY TO）と書き込み系（INSERT・UPDATE・DELETE・COPY FROM）を受理する。簡易クエリ・拡張クエリの
+//! Execute・COPY の入口と、巻き戻し・他テナントの有無での一致を固定する。
 
 use std::sync::Arc;
 
@@ -9,13 +9,11 @@ use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::mode::SessionState;
-use engine::sql::transaction::{SessionTransaction, TransactionStatus};
+use engine::sql::transaction::SessionTransaction;
 use engine::storage::{Storage, Visibility};
 
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
-
-const FIXED: &str = "this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
 
 fn ctx(tenant: &str) -> PolicyContext {
     PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
@@ -107,7 +105,7 @@ const READS: &[&str] = &[
     "COPY docs TO STDOUT",
 ];
 
-/// 固定文言の `0A000` のままの書き込み系の後続文（受け皿は #4152）。
+/// 受理する書き込み系の後続文（Issue #4152）。
 const WRITES: &[&str] = &[
     "INSERT INTO docs (a) VALUES ('x')",
     "UPDATE docs SET a = 'y'",
@@ -128,18 +126,6 @@ fn follow<'a>(
     }
 }
 
-fn assert_fixed(r: Result<(), engine::sql::allowlist::SqlSurfaceError>, what: &str) -> String {
-    let e = r.expect_err(&format!("{what} must be rejected"));
-    assert_eq!(e.wire_code(), "0A000", "{what}");
-    let msg = e.to_string();
-    assert!(msg.contains(FIXED), "{what}: {msg}");
-    assert!(
-        !msg.contains("docs") && !msg.contains("bob"),
-        "{what}: {msg}"
-    );
-    msg
-}
-
 /// 権限の DDL の後の SELECT・EXPLAIN・COPY TO（簡易クエリ・COPY の入口）は受理する（Issue #4151）。
 #[test]
 fn reads_after_privilege_ddl_are_accepted_for_simple_query_and_copy() {
@@ -158,36 +144,27 @@ fn reads_after_privilege_ddl_are_accepted_for_simple_query_and_copy() {
     }
 }
 
-/// 権限の DDL の後の DML・`COPY FROM`（簡易クエリ・COPY の入口）は固定文言の `0A000`。
-// tracked: #4152
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3752 の実装記録」
+/// 権限の DDL の後の DML・`COPY FROM`（簡易クエリ・COPY の入口）は受理する（Issue #4152）。
 #[test]
-fn writes_after_privilege_ddl_stay_fixed_for_simple_query_and_copy() {
+fn writes_after_privilege_ddl_are_accepted_for_simple_query_and_copy() {
     let (core, _g) = fixture("sql3752_followers", false);
-    // SCHEMA の USAGE だけの DDL は簡易クエリ・COPY を受理する（`sql4039_oracle`）。
     for ddl in DDLS.iter().filter(|d| !d.contains("ON SCHEMA")) {
         for f in WRITES {
             let mut s = alice();
             let mut txn = core.new_session_transaction();
             tx_ok(&core, &mut s, &mut txn, "BEGIN");
             tx_ok(&core, &mut s, &mut txn, ddl);
-            assert_fixed(follow(&core, &mut s, &mut txn, f), &format!("{ddl} / {f}"));
-            if !f.starts_with("COPY") {
-                assert_eq!(txn.status(), TransactionStatus::Failed, "{ddl} / {f}");
+            if let Err(e) = follow(&core, &mut s, &mut txn, f) {
+                panic!("{ddl} / {f} must succeed: {} {e}", e.wire_code());
             }
             let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
         }
     }
 }
 
-/// 拡張クエリの Execute は、読み取りを受理し書き込みは固定文言の `0A000`（受け皿は #4152。SCHEMA の USAGE の DDL の後は
-/// 書き込みも受理する。`sql4040_oracle`）。
-// tracked: #4152
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3752 の実装記録」
+/// 拡張クエリの Execute は、読み取り・書き込みとも受理する（Issue #4152。`sql4040_oracle` と同じ形）。
 #[test]
-fn extended_execute_after_privilege_ddl_accepts_reads_and_keeps_writes_fixed() {
+fn extended_execute_after_privilege_ddl_accepts_reads_and_writes() {
     let (core, _g) = fixture("sql3752_extended", false);
     for ddl in DDLS.iter().filter(|d| !d.contains("ON SCHEMA")) {
         for sql in [
@@ -195,7 +172,6 @@ fn extended_execute_after_privilege_ddl_accepts_reads_and_keeps_writes_fixed() {
             "INSERT INTO docs (a) VALUES ('x')",
             "EXPLAIN SELECT a FROM docs",
         ] {
-            let is_read = !sql.starts_with("INSERT");
             let mut s = alice();
             assert!(s.bind_resolution_tenant("t1"));
             let mut txn = core.new_session_transaction();
@@ -214,12 +190,8 @@ fn extended_execute_after_privilege_ddl_accepts_reads_and_keeps_writes_fixed() {
             let r = core
                 .execute_prepared_in_txn(&ctx("t1"), &mut s, &mut txn, &refreshed, &parsed)
                 .map(|_| ());
-            if is_read {
-                if let Err(e) = r {
-                    panic!("{ddl} / {sql} must succeed: {} {e}", e.wire_code());
-                }
-            } else {
-                assert_fixed(r, &format!("{ddl} / {sql}"));
+            if let Err(e) = r {
+                panic!("{ddl} / {sql} must succeed: {} {e}", e.wire_code());
             }
             let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
         }
@@ -227,12 +199,9 @@ fn extended_execute_after_privilege_ddl_accepts_reads_and_keeps_writes_fixed() {
 }
 
 /// COMMIT・ROLLBACK・SAVEPOINT の前後の `ROLLBACK TO`・戻した後の積み直しの後の結果。
-/// Tx の中は印が残る間だけ書き込みが `0A000`（読み取りは受理）、Tx の後の autocommit は確定した内容で通る。
-// tracked: #4152
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3752 の実装記録」
+/// Tx の中は読み取り・書き込みとも受理し、Tx の後の autocommit は確定した内容で通る。
 #[test]
-fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
+fn rewinds_keep_the_commit_result_outside() {
     let (core, _g) = fixture("sql3752_rewind", false);
     let grant = "GRANT SELECT ON docs TO bob";
     let select = "SELECT a FROM docs";
@@ -255,10 +224,10 @@ fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     tx_ok(&core, &mut s, &mut txn, grant);
     tx_ok(&core, &mut s, &mut txn, select);
-    assert_fixed(tx(&core, &mut s, &mut txn, write), "in-txn");
+    tx_ok(&core, &mut s, &mut txn, write);
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
     assert_eq!(auto(&core), Err("42501"));
-    // DDL の前の SAVEPOINT への ROLLBACK TO の後は通り、積み直すと再び拒否。COMMIT で確定。
+    // DDL の前の SAVEPOINT への ROLLBACK TO の後も、積み直した後も通る。
     let mut txn = core.new_session_transaction();
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     tx_ok(&core, &mut s, &mut txn, "SAVEPOINT sp");
@@ -267,10 +236,10 @@ fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
     tx_ok(&core, &mut s, &mut txn, select);
     tx_ok(&core, &mut s, &mut txn, grant);
     tx_ok(&core, &mut s, &mut txn, select);
-    assert_fixed(tx(&core, &mut s, &mut txn, write), "restacked");
+    tx_ok(&core, &mut s, &mut txn, write);
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
     assert_eq!(auto(&core), Err("42501"));
-    // DDL の後の SAVEPOINT への ROLLBACK TO は前の DDL の印が残るので拒否のまま。COMMIT で前の DDL だけ確定。
+    // DDL の後の SAVEPOINT への ROLLBACK TO の後も通る。COMMIT で前の DDL だけ確定。
     let mut txn = core.new_session_transaction();
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     tx_ok(&core, &mut s, &mut txn, grant);
@@ -278,7 +247,7 @@ fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
     tx_ok(&core, &mut s, &mut txn, "GRANT SELECT ON docs TO alice");
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO sp");
     tx_ok(&core, &mut s, &mut txn, select);
-    assert_fixed(tx(&core, &mut s, &mut txn, write), "after rollback to");
+    tx_ok(&core, &mut s, &mut txn, write);
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     tx_ok(&core, &mut s, &mut txn, grant);
@@ -288,10 +257,7 @@ fn rewinds_keep_the_rejection_inside_and_the_commit_result_outside() {
     assert_eq!(auto(&core), Err("42501"));
 }
 
-/// 他テナントの有無で、alice の後続文の応答（SQLSTATE・文言）が変わらない。
-// tracked: #4152
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3752 の実装記録」
+/// 他テナントの有無で、alice の後続文の応答（成否）が変わらない。
 #[test]
 fn responses_do_not_depend_on_other_tenants() {
     let (solo, _g1) = fixture("sql3752_solo", false);
@@ -304,14 +270,10 @@ fn responses_do_not_depend_on_other_tenants() {
             tx_ok(core, &mut s, &mut txn, "BEGIN");
             tx_ok(core, &mut s, &mut txn, "GRANT SELECT ON docs TO bob");
             let r = follow(core, &mut s, &mut txn, f);
-            msgs.push(if READS.contains(f) {
-                r.expect("read is accepted");
-                String::new()
-            } else {
-                assert_fixed(r, f)
-            });
+            msgs.push(r.map_err(|e| format!("{}|{e}", e.wire_code())));
             let _ = tx(core, &mut s, &mut txn, "ROLLBACK");
         }
         assert_eq!(msgs[0], msgs[1], "{f}");
+        assert!(msgs[0].is_ok(), "{f}: {:?}", msgs[0]);
     }
 }

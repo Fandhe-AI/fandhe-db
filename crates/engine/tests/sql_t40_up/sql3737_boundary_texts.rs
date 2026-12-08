@@ -355,7 +355,7 @@ fn fixed_rejection_texts_do_not_vary_with_the_target() {
     assert_ne!(truncate_texts[0], child_texts[0]);
 }
 
-/// B6: トリガ・権限・ロールの定義の変更の後（#3713）と SCHEMA の DDL の後（#3700）は、UPDATE・DELETE が従来どおり
+/// B6: トリガ・ロールの定義の変更の後（#3713。権限の DDL だけの Tx は #4152 で受理に変わった）と SCHEMA の DDL の後（#3700）は、UPDATE・DELETE が従来どおり
 /// 固定文言の `0A000` で閉じたまま。拒否された Tx は `ROLLBACK` の後に何も残らない。
 // tracked: #3713
 // intentional: docs/design/explicit-transaction.md
@@ -372,7 +372,6 @@ fn statements_after_trigger_privilege_role_and_schema_ddl_stay_closed() {
             false,
             schema_text,
         ),
-        ("grant", "GRANT SELECT ON s.t TO ra", true, security_text),
         ("create-role", "CREATE ROLE rz", true, security_text),
         (
             "create-trigger",

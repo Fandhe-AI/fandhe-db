@@ -275,7 +275,7 @@ fn role_ddl_is_invisible_until_commit_and_commits_without_a_table_footprint() {
 
 /// 権限・ポリシー・ロール等を積んだ後の書き込み系の後続文は、古い判定で通さず固定文言の `0A000` にする（名前・存在を含めない）。
 /// `ROLLBACK TO` で制限が解ける。
-// tracked: #3533, #4152
+// tracked: #3533
 #[test]
 fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
     let f = fx("sql80_sec_guard");
@@ -283,19 +283,23 @@ fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
     f.ok("t1", &mut alice, "CREATE TABLE docs (a TEXT)");
     f.ok("t1", &mut alice, "GRANT SELECT ON docs TO bob");
     let mut messages = Vec::new();
-    // 権限だけの Tx の読み取りは受理する（Issue #4151）。書き込み・`SET ROLE` は固定文言のまま（書き込みの受け皿は #4152）。
-    for read in ["SELECT a FROM docs", "SELECT count(*) FROM docs"] {
+    // 権限だけの Tx の読み取りは受理する（Issue #4151）。書き込みも受理する（Issue #4152）。`SET ROLE` は固定文言のまま。
+    for read in [
+        "SELECT a FROM docs",
+        "SELECT count(*) FROM docs",
+        "INSERT INTO docs (a) VALUES ('x')",
+    ] {
         let mut txn = f.begin("t1", &mut alice);
         f.tx_ok("t1", &mut alice, &mut txn, "REVOKE SELECT ON docs FROM bob");
         f.tx_ok("t1", &mut alice, &mut txn, read);
         f.tx_ok("t1", &mut alice, &mut txn, "ROLLBACK");
     }
-    for follower in ["INSERT INTO docs (a) VALUES ('x')", "SET ROLE bob"] {
+    {
         let mut txn = f.begin("t1", &mut alice);
         f.tx_ok("t1", &mut alice, &mut txn, "SAVEPOINT s");
         f.tx_ok("t1", &mut alice, &mut txn, "REVOKE SELECT ON docs FROM bob");
-        let e = f.tx_code("t1", &mut alice, &mut txn, follower);
-        assert_eq!(e.wire_code(), "0A000", "{follower}");
+        let e = f.tx_code("t1", &mut alice, &mut txn, "SET ROLE bob");
+        assert_eq!(e.wire_code(), "0A000", "SET ROLE bob");
         messages.push(e.to_string());
         // `ROLLBACK TO` で GRANT/REVOKE の印と書き込みが戻り、後続文が通る。
         f.tx_ok("t1", &mut alice, &mut txn, "ROLLBACK TO s");
@@ -306,11 +310,11 @@ fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
         assert_eq!(
             f.rows("t1", &mut bob, "SELECT a FROM docs"),
             Ok(0),
-            "{follower}"
+            "SET ROLE bob"
         );
     }
     // 文言は文の種類だけで、対象の名前・存在を含まない（存在しない表でも同じ）。
-    assert_eq!(messages[0], messages[1]);
+    assert_eq!(messages.len(), 1);
     assert!(messages
         .iter()
         .all(|m| !m.contains("docs") && !m.contains("nosuch")));

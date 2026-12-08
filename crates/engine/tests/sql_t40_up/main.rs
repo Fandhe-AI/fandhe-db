@@ -140,6 +140,9 @@ mod sql4150_policy_rejections;
 mod sql4151_common;
 mod sql4151_privilege_readers;
 mod sql4151_privilege_rejections;
+mod sql4152_common;
+mod sql4152_privilege_bodies;
+mod sql4152_privilege_writers;
 
 mod sql3748_boundaries;
 mod sql3748_common;

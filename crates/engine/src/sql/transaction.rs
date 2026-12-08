@@ -2302,7 +2302,7 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// 積んだ DDL がオブジェクトの権限（`GRANT`／`REVOKE`・`ALTER DEFAULT PRIVILEGES`）だけの Tx か（Issue #4151）。
-    /// 後続文の読み取りを ACL ごと write txn 上で判定してよい形。
+    /// 後続文の読み取り・書き込みを ACL ごと write txn 上で判定してよい形（Issue #4152）。
     /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
     pub(crate) fn ddl_privilege_only(&self) -> bool {
         self.ddl_guarded_only(GuardedKind::Privilege)
