@@ -279,11 +279,7 @@ fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
         ("predicate-update", "UPDATE t SET n = 1 WHERE id = 1"),
     ];
     // guarded にする DDL（Step の実測で、後続の `EXPLAIN` が固定文言になると確かめた種類）。
-    for ddl in [
-        "CREATE ROLE rx",
-        "ALTER TABLE t OWNER TO ra",
-        "CREATE TRIGGER trg AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION fx()",
-    ] {
+    for ddl in ["CREATE ROLE rx", "ALTER TABLE t OWNER TO ra"] {
         for (name, body) in forms {
             for (alice_rows, others) in AXES {
                 let w = guarded_world(alice_rows, others);

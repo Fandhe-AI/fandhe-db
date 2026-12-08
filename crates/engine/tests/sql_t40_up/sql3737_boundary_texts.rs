@@ -355,12 +355,12 @@ fn fixed_rejection_texts_do_not_vary_with_the_target() {
     assert_ne!(truncate_texts[0], child_texts[0]);
 }
 
-/// B6: トリガ・ロールの定義の変更の後（#3713。権限の DDL だけの Tx は #4152 で受理に変わった）と SCHEMA の DDL の後（#3700）は、UPDATE・DELETE が従来どおり
+/// B6: ロールの定義の変更の後（#3713。権限の DDL だけの Tx は #4152、トリガの DDL だけの Tx は #4153 で受理に変わった）と SCHEMA の DDL の後（#3700）は、UPDATE・DELETE が従来どおり
 /// 固定文言の `0A000` で閉じたまま。拒否された Tx は `ROLLBACK` の後に何も残らない。
 // tracked: #3713
 // intentional: docs/design/explicit-transaction.md
 #[test]
-fn statements_after_trigger_privilege_role_and_schema_ddl_stay_closed() {
+fn statements_after_role_and_schema_ddl_stay_closed() {
     let schema_text = "0A000|not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
     let security_text = "0A000|not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
     let _ = (schema_text, security_text);
@@ -373,12 +373,6 @@ fn statements_after_trigger_privilege_role_and_schema_ddl_stay_closed() {
             schema_text,
         ),
         ("create-role", "CREATE ROLE rz", true, security_text),
-        (
-            "create-trigger",
-            "CREATE TRIGGER zz AFTER UPDATE ON s.t FOR EACH STATEMENT EXECUTE FUNCTION recs()",
-            false,
-            security_text,
-        ),
     ] {
         for stmt in [
             "UPDATE s.t SET v = 9 WHERE id = 1",

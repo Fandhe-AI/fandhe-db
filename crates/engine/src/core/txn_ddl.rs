@@ -752,9 +752,11 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// 種別を足す PR は、和を見る読み手の監査表（`docs/design/explicit-transaction.md`）を同じ PR で見直す。
 /// `SchemaUsage` は入れない（受理は `ddl_schema_usage_only` と列挙した形だけが決める）。
 /// `Policy` は [`policy_marks_allow`]、`Privilege` は [`privilege_marks_allow_in`] が列挙した形だけを受理する
-/// （Issue #4150・#4151。SQL-80・SQL-40・RLS-13 のポインタ）。
-const WIRED_GUARDED_KINDS: GuardedMarks =
-    GuardedMarks::of(GuardedKind::Policy).with(GuardedKind::Privilege);
+/// `Trigger` は [`trigger_marks_allow_in`] が同様に列挙した形だけを受理する
+/// （Issue #4150・#4151・#4153。SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ）。
+const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::of(GuardedKind::Policy)
+    .with(GuardedKind::Privilege)
+    .with(GuardedKind::Trigger);
 
 /// 立っている guarded の印がすべて結線済みの種別か。印が無い Tx は真。
 pub(super) fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
@@ -808,6 +810,20 @@ fn privilege_marks_allow_in(
 ) -> bool {
     ddl_control_or_session_allowed(parsed)
         || (txn.ddl_privilege_only() && schema_usage_only_allows(session, parsed, temp_routed))
+}
+
+/// `Trigger` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4153。SQL-80・TABLE-45 のポインタ）。
+/// `ddl_trigger_only`（印がちょうど `{Trigger}`）のときだけ、[`schema_usage_only_allows`] が列挙する形を受理する。
+/// 発火計画・NOT NULL の延期判定は write txn のトリガ定義を読む。ビュー経由の書き込み・DO・列挙外の形と
+/// 混在（受け皿は #4155）は固定文言の `0A000`。
+fn trigger_marks_allow_in(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+    temp_routed: bool,
+) -> bool {
+    ddl_control_or_session_allowed(parsed)
+        || (txn.ddl_trigger_only() && schema_usage_only_allows(session, parsed, temp_routed))
 }
 
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
@@ -966,6 +982,11 @@ pub(super) fn check_post_ddl_statement(
     }
     if txn.guarded_marks().contains(GuardedKind::Privilege)
         && !privilege_marks_allow_in(session, txn, parsed, temp_routed)
+    {
+        return Err(after_guarded_ddl_unsupported());
+    }
+    if txn.guarded_marks().contains(GuardedKind::Trigger)
+        && !trigger_marks_allow_in(session, txn, parsed, temp_routed)
     {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -1134,6 +1155,12 @@ pub(super) fn check_post_ddl_copy(
     // `Privilege` は印が `{Privilege}` だけで、一時表を参照しない永続の `COPY`（両方向）だけ受理する（混在は #4155）。
     if txn.guarded_marks().contains(GuardedKind::Privilege)
         && !(txn.ddl_privilege_only() && is_persistent)
+    {
+        return Err(after_guarded_ddl_unsupported());
+    }
+    // `Trigger` も同じ形（印が `{Trigger}` だけ・永続の `COPY` だけ）。
+    if txn.guarded_marks().contains(GuardedKind::Trigger)
+        && !(txn.ddl_trigger_only() && is_persistent)
     {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -2797,16 +2824,18 @@ mod wired_predicate_tests {
         GuardedKind::Function,
     ];
 
-    /// 結線済みの集合は `{Policy, Privilege}`。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
+    /// 結線済みの集合は `{Policy, Privilege, Trigger}`。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
     #[test]
-    fn wired_set_is_policy_and_privilege() {
+    fn wired_set_is_policy_privilege_and_trigger() {
         assert_eq!(
             WIRED_GUARDED_KINDS,
-            GuardedMarks::of(GuardedKind::Policy).with(GuardedKind::Privilege)
+            GuardedMarks::of(GuardedKind::Policy)
+                .with(GuardedKind::Privilege)
+                .with(GuardedKind::Trigger)
         );
     }
 
-    /// 全 128 集合で、述語は「印が `{Policy, Privilege}` の部分集合」と一致する。
+    /// 全 128 集合で、述語は「印が `{Policy, Privilege, Trigger}` の部分集合」と一致する。
     #[test]
     fn predicate_is_subset_of_wired_kinds_for_every_set() {
         let path = unique_db_path("wired-predicate");
@@ -2818,8 +2847,9 @@ mod wired_predicate_tests {
                 .position(|k| *k == kind)
                 .expect("known kind")
         };
-        let wired_bits =
-            (1u8 << bit_of(GuardedKind::Policy)) | (1u8 << bit_of(GuardedKind::Privilege));
+        let wired_bits = (1u8 << bit_of(GuardedKind::Policy))
+            | (1u8 << bit_of(GuardedKind::Privilege))
+            | (1u8 << bit_of(GuardedKind::Trigger));
         for bits in 0u8..128 {
             let mut txn = SessionTransaction::new(TransactionLimits::default());
             txn.begin(&storage, &SessionState::default()).unwrap();

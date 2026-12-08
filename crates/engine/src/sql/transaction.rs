@@ -2308,6 +2308,13 @@ impl<'e> SessionTransaction<'e> {
         self.ddl_guarded_only(GuardedKind::Privilege)
     }
 
+    /// 積んだ DDL がトリガ（`CREATE`／`DROP TRIGGER`）だけの Tx か（Issue #4153）。
+    /// 発火計画・NOT NULL の延期判定を write txn のトリガ定義で行ってよい形。
+    /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
+    pub(crate) fn ddl_trigger_only(&self) -> bool {
+        self.ddl_guarded_only(GuardedKind::Trigger)
+    }
+
     /// 解決器・`search_path`・ACL・COPY の宛先の読み取り元を共有 write txn へそろえてよい Tx か
     /// （USAGE の DDL だけ、または権限の DDL だけ）。読み取り元の選択点はすべてこの 1 つの述語を使う。
     pub(crate) fn ddl_acl_writer_wired(&self) -> bool {
@@ -4621,6 +4628,30 @@ mod tests {
         txn.restore_ddl_started(snap);
         assert!(txn.ddl_schema_added_then_populated());
         assert!(!txn.ddl_schema_changed());
+    }
+
+    /// `ddl_trigger_only` は `{Trigger}` だけのときに真で、他の印・DDL が混ざると偽。
+    #[test]
+    fn trigger_only_requires_exactly_that_mark() {
+        let (storage, _guard) = open_test_storage("trigger-only");
+        let (mut txn, mut ss) = explicit_txn(&storage);
+        assert!(!txn.ddl_trigger_only());
+        txn.savepoint("a", &ss).unwrap();
+        txn.mark_ddl_guarded(GuardedKind::Trigger);
+        assert!(txn.ddl_trigger_only());
+        assert!(!txn.ddl_acl_writer_wired());
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        assert!(!txn.ddl_trigger_only());
+        for other in ALL_KINDS.iter().filter(|k| **k != GuardedKind::Trigger) {
+            txn.mark_ddl_guarded(GuardedKind::Trigger);
+            txn.mark_ddl_guarded(*other);
+            assert!(!txn.ddl_trigger_only(), "{other:?}");
+            txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        }
+        txn.mark_ddl_guarded(GuardedKind::Trigger);
+        txn.mark_ddl_started();
+        assert!(!txn.ddl_trigger_only());
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
     }
 
     /// 印は `ActiveTxn` と寿命を共にし、COMMIT・ROLLBACK の後の次の Tx には持ち越されない。
