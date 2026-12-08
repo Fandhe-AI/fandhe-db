@@ -5519,6 +5519,7 @@ Tx は失敗状態になり、部分適用しない。
 - 子が集合へ種別を足しても、これらは確定済みの読み取り元か `0A000` のままで、受理は広がらない。
 - #4150 の決定: `renamed_acl_writer`・`insert_select_writer` は「印が結線済みの部分集合」の述語へ替えた（ポリシーの DDL は ACL・所有者・ロールのカタログを書かないため）。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま。
 - #4151 の決定: 権限の印も結線済みの部分集合に入るため `renamed_acl_writer`・`insert_select_writer` は権限の Tx でも write txn を返す。後続文は許可リストが閉じる（「#4151 の実装記録」）。
+- #4154 の決定: `Role`・`Owner` も結線済みの部分集合に入る。`renamed_acl_writer`・`insert_select_writer` は、印が `{Policy, Privilege, Role, Owner}` の部分集合なら write txn を返す。ロール・所有者の Tx に改名を積んだ形は write txn を返すが、後続文は許可リスト（`acl_catalog_marks_allow_in`・COPY の `ddl_acl_catalog_only`）で閉じる。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は `has_guarded_ddl`（和）のままで、`Role`・`Owner` の印でも確定済みの読み取り元か `0A000` のまま。
 
 ### ROLLBACK TO
 
@@ -5655,6 +5656,14 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 | ロールの閉包（INHERIT の辺） | `effective_roles_in_txn(src)` | write txn にそろう |
 | 行セキュリティ | 所有者・ロールを見ない（`PolicyActor` は常に非所有者・`BYPASSRLS` なし） | 所有者・ロールの変更で結果は変わらない |
 | ロールの属性（login・password 等） | 接続時の認証だけ | 後続文の判定に入らない |
+
+和を見る読み手（監査表）の判定は次のとおり（コードで確認した結果）。
+
+| 読み手 | `Role`・`Owner` を足した後 |
+| ------ | -------------------------- |
+| `renamed_acl_writer`・`insert_select_writer` | 結線済みの部分集合の述語（`guarded_marks_all_wired`）。write txn を返す。混在は許可リストで閉じる |
+| `ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` | `has_guarded_ddl`（和）のまま。受理は広がらない |
+| `WIRED_GUARDED_KINDS` の定義 | `Policy` と `ACL_CATALOG_KINDS` の和から導く（二重定義にしない） |
 
 ### 評価順の変化
 
