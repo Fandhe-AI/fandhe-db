@@ -86,13 +86,12 @@ fn tx_ok<'a>(
     }
 }
 
-/// 未結線の種別ごとの代表の DDL（束縛ロール alice で通る形。結線済みの `Policy` は含めない）。
+/// 未結線の種別ごとの代表の DDL（束縛ロール alice で通る形。結線済みの `Policy`・`Trigger` は含めない）。
 const KINDS: &[(&str, &str)] = &[
     ("privilege", "GRANT SELECT ON docs TO bob"),
     ("role-membership", "GRANT bob TO carol"),
     ("role", "CREATE ROLE dave"),
     ("owner", "ALTER TABLE docs OWNER TO bob"),
-    ("trigger", "DROP TRIGGER g ON sa.t"),
     ("function", "DROP FUNCTION trg2"),
 ];
 
@@ -171,13 +170,14 @@ fn rollback_to_returns_to_the_savepoint_set() {
     let (core, _g) = fixture("sql3727_rollback_to");
     let role = "CREATE ROLE dave";
     let policy = "CREATE POLICY p ON docs FOR SELECT USING (a = 'x')";
-    let trigger = "DROP TRIGGER g ON sa.t";
+    // 結線済みでない種別（#4153 でトリガ、#4154 でロールが受理に変わったため関数の DROP を使う）。
+    let function = "DROP FUNCTION trg2";
     // (savepoint より前の DDL, 後の DDL, 戻した後に SELECT が通るか)
     let cases: [(&[&str], &[&str], bool); 4] = [
         (&[], &[role], true),
         (&[role], &[policy], true),
         (&[role], &[], true),
-        (&[trigger], &[role], false),
+        (&[function], &[role], false),
     ];
     for (before, after, passes) in cases {
         let mut s = alice();
@@ -210,10 +210,7 @@ fn rollback_to_returns_to_the_savepoint_set() {
 #[test]
 fn matching_extended_execute_is_rejected_with_the_fixed_message() {
     let (core, _g) = fixture("sql3727_extended");
-    for (kind, ddl) in [
-        ("trigger", "DROP TRIGGER g ON sa.t"),
-        ("function", "DROP FUNCTION trg2"),
-    ] {
+    for (kind, ddl) in [("function", "DROP FUNCTION trg2")] {
         let mut s = operator();
         let mut txn = core.new_session_transaction();
         tx_ok(&core, &mut s, &mut txn, "BEGIN");

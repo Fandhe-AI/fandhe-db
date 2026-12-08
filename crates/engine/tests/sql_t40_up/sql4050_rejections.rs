@@ -282,7 +282,7 @@ fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
     for ddl in [
         "CREATE ROLE rx ;; ALTER TABLE t ENABLE ROW LEVEL SECURITY",
         "ALTER TABLE t OWNER TO ra ;; ALTER TABLE t ENABLE ROW LEVEL SECURITY",
-        "CREATE TRIGGER trg AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION fx()",
+        "CREATE ROLE rx ;; CREATE TRIGGER trg AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION fx()",
     ] {
         for (name, body) in forms {
             for (alice_rows, others) in AXES {

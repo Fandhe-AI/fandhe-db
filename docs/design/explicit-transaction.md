@@ -5519,7 +5519,8 @@ Tx は失敗状態になり、部分適用しない。
 - 子が集合へ種別を足しても、これらは確定済みの読み取り元か `0A000` のままで、受理は広がらない。
 - #4150 の決定: `renamed_acl_writer`・`insert_select_writer` は「印が結線済みの部分集合」の述語へ替えた（ポリシーの DDL は ACL・所有者・ロールのカタログを書かないため）。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま。
 - #4151 の決定: 権限の印も結線済みの部分集合に入るため `renamed_acl_writer`・`insert_select_writer` は権限の Tx でも write txn を返す。後続文は許可リストが閉じる（「#4151 の実装記録」）。
-- #4154 の決定: `Role`・`Owner` も結線済みの部分集合に入る。`renamed_acl_writer`・`insert_select_writer` は、印が `{Policy, Privilege, Role, Owner}` の部分集合なら write txn を返す。ロール・所有者の Tx に改名を積んだ形は write txn を返すが、後続文は許可リスト（`acl_catalog_marks_allow_in`・COPY の `ddl_acl_catalog_only`）で閉じる。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は `has_guarded_ddl`（和）のままで、`Role`・`Owner` の印でも確定済みの読み取り元か `0A000` のまま。
+- #4153 の決定: トリガの印も結線済みの部分集合に入るため、`renamed_acl_writer`・`insert_select_writer` はトリガの Tx でも write txn を返す（トリガの DDL は ACL・所有者・ロールのカタログを書かない）。後続文は `trigger_marks_allow_in` の許可リストが閉じる（「#4153 の実装記録」）。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま。
+- #4154 の決定: `Role`・`Owner` も結線済みの部分集合に入る。`renamed_acl_writer`・`insert_select_writer` は、印が `{Policy, Privilege, Role, Owner, Trigger}` の部分集合なら write txn を返す。ロール・所有者の Tx に改名を積んだ形は write txn を返すが、後続文は許可リスト（`acl_catalog_marks_allow_in`・COPY の `ddl_acl_catalog_only`）で閉じる。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は `has_guarded_ddl`（和）のままで、`Role`・`Owner` の印でも確定済みの読み取り元か `0A000` のまま。
 
 ### ROLLBACK TO
 
@@ -5636,16 +5637,54 @@ Tx は失敗状態になり、部分適用しない。
 
 - 混在・列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路・UDF 呼び出し）の残る拒否: #4155。
 
+## #4153 の実装記録
+
+親 #3713。SQL-80・TABLE-45 のポインタ。`Trigger` の印（`CREATE`／`DROP TRIGGER`・`CREATE OR REPLACE TRIGGER`）だけの Tx の後続文を受理する。
+
+### 結線と許可リスト
+
+- `WIRED_GUARDED_KINDS` を `{Policy, Privilege, Trigger}` にした。受理は `trigger_marks_allow_in`（`ddl_trigger_only` かつ `schema_usage_only_allows` の列挙）だけが決める。
+- `ddl_trigger_only` は印がちょうど `{Trigger}` で、関係・SCHEMA・型・関数・改名・DROP の DDL を積んでいない形。印の組み合わせ（`{Trigger}` と他の印・DDL）は固定文言の `0A000`（受け皿 #4155）。
+- COPY は `check_post_ddl_copy` に `Trigger` の明示ゲートを足した（`ddl_trigger_only` かつ永続の宛先だけ受理。足さないと結線済みの判定だけで黙って開く）。
+- 拡張クエリの `usage_only_extended_allows` には足さない（ACL の照会が要る主体の拡張クエリは #3818 の意図的な拒否のまま）。`acl_writer_for`・`ddl_acl_writer_wired` にも足さない（トリガの DDL は ACL・USAGE・解決器を変えない）。
+
+### 読み取り元
+
+- 発火計画（`plan_row_triggers`・`plan_truncate`・`any_triggers_exist`）は引数の write txn を読む。
+- NOT NULL の延期判定の Tx から到達する呼び出し元（`execute_update_form`・`execute_predicate_update_form_pre`・`run_predicate_update_resolved`・EXPLAIN の DML・トリガ本体）は `from_target`・write txn を渡す。
+- `Committed` を渡す `execute_bound_update_in_session`（NoSQL 表層の autocommit）と `run_partitioned_update`（Tx 内は `25001`）は明示 Tx から到達しない。
+
+### 和を見る読み手
+
+- 監査表（「和を見る読み手の監査表」）に #4153 の決定を追記した。`renamed_acl_writer`・`insert_select_writer` は結線済みの部分集合の述語のためトリガの印でも write txn を返し、`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま（`has_guarded_ddl` が真のため公開しない）。
+
+### 本体の入口の決定
+
+- ビュー経由の書き込み（INSTEAD OF）・DO は許可リストに無く、意図的な拒否のまま（#4152 と同じ理由）。
+- `ALTER TRIGGER` の構文は無い。変更は `CREATE OR REPLACE TRIGGER` と同じ Tx での DROP → CREATE で扱う。
+
+### テスト
+
+- 結合: `sql4153_trigger_followers`（9 DDL × 13 文の列 × 3 主体 × 簡易・拡張のオラクル一致・発火の追従・`ROLLBACK TO`）・`sql4153_trigger_deferral`（延期判定のオラクル一致と絶対値、他テナントの有無で alice の応答が変わらない）・`sql4153_trigger_rejections`（列挙外・混在）。既存の固定（`sql3727_*`・`sql3737_boundary_texts`・`sql3738_same_txn_forms`・`sql4050_rejections`・`sql4149_*`）はトリガだけの Tx を受理側へ移した。
+- 変異確認（確認後に戻した）: `ddl_trigger_only` を印の包含へ緩めると `mixture_with_another_kind_stays_rejected` が赤になる。延期判定の読み取り元を `Committed` へ替える変異は未実施。
+- 冪等な `GRANT`（付与済み）は印を立てないため、トリガの DDL との混在でも閉じない。
+
+### 対象外
+
+- 関数の DDL の印: #4154。混在・列挙外の形の残る拒否: #4155。最終監査: #4156。
+
 ## #4154 の実装記録
 
 SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所有者の DDL の後の後続文を受理し、関数（`DROP FUNCTION`）は閉じたまま理由を固定する。
 
 ### 結線
 
-- `WIRED_GUARDED_KINDS` を `{Policy, Privilege, Role, Owner}` にした。`Role`・`Owner` は `Privilege` と同じ許可リスト（`acl_catalog_marks_allow_in`）で受理する。
+- `WIRED_GUARDED_KINDS` を `{Policy, Privilege, Role, Owner, Trigger}`（`Trigger` は #4153）にした。`Policy` と `Trigger` に `ACL_CATALOG_KINDS` を和（`GuardedMarks::union`）で足す形で導く。`Role`・`Owner` は `Privilege` と同じ許可リスト（`acl_catalog_marks_allow_in`）で受理する。
 - 述語 `ddl_acl_catalog_only`: 印が `{Privilege, Role, Owner}` の非空の部分集合で、関係・SCHEMA・型・関数・改名・DROP の DDL を積んでいない。旧 `ddl_privilege_only` を置き換えた。
 - 読み取り元の選択点は `ddl_acl_writer_wired`（= USAGE だけ または `ddl_acl_catalog_only`）の 1 か所のまま。`acl_writer_for`・`schema_usage_writer`・COPY の宛先・Bind 再検査が一斉に write txn へそろう。
 - 3 種別の混在は同じ write txn の ACL・ロールの閉包・所有者で判定されるため受理する。Policy・Trigger・Function・SchemaUsage・表や SCHEMA の DDL との混在は固定文言の `0A000`（受け皿は #4155）。
+- `Trigger` との混在: `acl_catalog_marks_allow_in` は `ddl_acl_catalog_only`、`trigger_marks_allow_in` は `ddl_trigger_only`（印がちょうど `{Trigger}`）を要する。`{Role, Trigger}` などは両方が偽で、DDL・Tx 制御・`SET`/`SHOW` 以外は固定文言の `0A000`。COPY の明示ゲートも両方が独立に効く（`sql3737_boundary_texts`・`sql4050_rejections` で固定）。
+- `Trigger` との混在: `acl_catalog_marks_allow_in` は `ddl_acl_catalog_only`、`trigger_marks_allow_in` は `ddl_trigger_only`（印がちょうど `{Trigger}`）を要する。`{Role, Trigger}` などは両方が偽で、DDL・Tx 制御・`SET`/`SHOW` 以外は固定文言の `0A000`。COPY の明示ゲートも両方が独立に効く。
 
 ### 読み手の棚卸し
 
@@ -5663,7 +5702,8 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 | ------ | -------------------------- |
 | `renamed_acl_writer`・`insert_select_writer` | 結線済みの部分集合の述語（`guarded_marks_all_wired`）。write txn を返す。混在は許可リストで閉じる |
 | `ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` | `has_guarded_ddl`（和）のまま。受理は広がらない |
-| `WIRED_GUARDED_KINDS` の定義 | `Policy` と `ACL_CATALOG_KINDS` の和から導く（二重定義にしない） |
+| `WIRED_GUARDED_KINDS` の定義 | `Policy`・`Trigger` と `ACL_CATALOG_KINDS` の和から導く（二重定義にしない） |
+| `Trigger` と `Role`・`Owner` の混在 | 両方の許可リストが偽（`ddl_trigger_only`・`ddl_acl_catalog_only`）で、受理は広がらない |
 
 ### 評価順の変化
 

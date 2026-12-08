@@ -143,6 +143,9 @@ mod sql4151_privilege_rejections;
 mod sql4152_common;
 mod sql4152_privilege_bodies;
 mod sql4152_privilege_writers;
+mod sql4153_trigger_deferral;
+mod sql4153_trigger_followers;
+mod sql4153_trigger_rejections;
 mod sql4154_acl_catalog_followers;
 mod sql4154_common;
 

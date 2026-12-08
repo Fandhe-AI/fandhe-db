@@ -751,12 +751,14 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// 後続文を種別ごとに受理する guarded の種別の集合（空 = 全種別が未結線で、従来どおり拒否）。
 /// 種別を足す PR は、和を見る読み手の監査表（`docs/design/explicit-transaction.md`）を同じ PR で見直す。
 /// `SchemaUsage` は入れない（受理は `ddl_schema_usage_only` と列挙した形だけが決める）。
-/// `Policy` は [`policy_marks_allow`]、`Privilege`・`Role`・`Owner` は [`acl_catalog_marks_allow_in`] が列挙した形だけを
-/// 受理する（Issue #4150・#4151・#4154。SQL-80・SQL-40・RLS-13 のポインタ）。
+/// `Policy` は [`policy_marks_allow`]、`Privilege`・`Role`・`Owner` は [`acl_catalog_marks_allow_in`]、`Trigger` は
+/// [`trigger_marks_allow_in`] が列挙した形だけを受理する（Issue #4150・#4151・#4153・#4154。
+/// SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ）。
 /// ACL 系の 3 種別は [`ACL_CATALOG_KINDS`]（読み取り元を write txn へそろえる述語と同じ集合）から導く。別に書くと、
 /// 片方だけへ種別を足したとき受理と読み取り元がずれるため。
-const WIRED_GUARDED_KINDS: GuardedMarks =
-    GuardedMarks::of(GuardedKind::Policy).union(ACL_CATALOG_KINDS);
+const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::of(GuardedKind::Policy)
+    .with(GuardedKind::Trigger)
+    .union(ACL_CATALOG_KINDS);
 
 /// 立っている guarded の印がすべて結線済みの種別か。印が無い Tx は真。
 pub(super) fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
@@ -810,6 +812,20 @@ fn acl_catalog_marks_allow_in(
 ) -> bool {
     ddl_control_or_session_allowed(parsed)
         || (txn.ddl_acl_catalog_only() && schema_usage_only_allows(session, parsed, temp_routed))
+}
+
+/// `Trigger` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4153。SQL-80・TABLE-45 のポインタ）。
+/// `ddl_trigger_only`（印がちょうど `{Trigger}`）のときだけ、[`schema_usage_only_allows`] が列挙する形を受理する。
+/// 発火計画・NOT NULL の延期判定は write txn のトリガ定義を読む。ビュー経由の書き込み・DO・列挙外の形と
+/// 混在（受け皿は #4155）は固定文言の `0A000`。
+fn trigger_marks_allow_in(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+    temp_routed: bool,
+) -> bool {
+    ddl_control_or_session_allowed(parsed)
+        || (txn.ddl_trigger_only() && schema_usage_only_allows(session, parsed, temp_routed))
 }
 
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
@@ -968,6 +984,11 @@ pub(super) fn check_post_ddl_statement(
     }
     if txn.guarded_marks().intersects(ACL_CATALOG_KINDS)
         && !acl_catalog_marks_allow_in(session, txn, parsed, temp_routed)
+    {
+        return Err(after_guarded_ddl_unsupported());
+    }
+    if txn.guarded_marks().contains(GuardedKind::Trigger)
+        && !trigger_marks_allow_in(session, txn, parsed, temp_routed)
     {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -1136,6 +1157,12 @@ pub(super) fn check_post_ddl_copy(
     // 権限・ロール・所有者は、印がその 3 種別だけで、一時表を参照しない永続の `COPY`（両方向）だけ受理する（混在は #4155）。
     if txn.guarded_marks().intersects(ACL_CATALOG_KINDS)
         && !(txn.ddl_acl_catalog_only() && is_persistent)
+    {
+        return Err(after_guarded_ddl_unsupported());
+    }
+    // `Trigger` も同じ形（印が `{Trigger}` だけ・永続の `COPY` だけ）。
+    if txn.guarded_marks().contains(GuardedKind::Trigger)
+        && !(txn.ddl_trigger_only() && is_persistent)
     {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -2799,19 +2826,20 @@ mod wired_predicate_tests {
         GuardedKind::Function,
     ];
 
-    /// 結線済みの集合は `{Policy, Privilege, Role, Owner}`。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
+    /// 結線済みの集合は `{Policy, Privilege, Role, Owner, Trigger}`。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
     #[test]
-    fn wired_set_is_policy_privilege_role_and_owner() {
+    fn wired_set_is_policy_acl_catalog_and_trigger() {
         assert_eq!(
             WIRED_GUARDED_KINDS,
             GuardedMarks::of(GuardedKind::Policy)
                 .with(GuardedKind::Privilege)
                 .with(GuardedKind::Role)
                 .with(GuardedKind::Owner)
+                .with(GuardedKind::Trigger)
         );
     }
 
-    /// 全 128 集合で、述語は「印が結線済みの種別の部分集合」と一致する。
+    /// 全 128 集合で、述語は「印が `{Policy, Privilege, Role, Owner, Trigger}` の部分集合」と一致する。
     #[test]
     fn predicate_is_subset_of_wired_kinds_for_every_set() {
         let path = unique_db_path("wired-predicate");
@@ -2828,6 +2856,7 @@ mod wired_predicate_tests {
             GuardedKind::Privilege,
             GuardedKind::Role,
             GuardedKind::Owner,
+            GuardedKind::Trigger,
         ]
         .into_iter()
         .fold(0u8, |acc, k| acc | (1u8 << bit_of(k)));
