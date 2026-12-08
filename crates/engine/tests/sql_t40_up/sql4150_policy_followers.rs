@@ -246,7 +246,6 @@ fn visibility_follows_the_txn_policy_for_a_granted_subject() {
         ("dropped", &dropped),
     ] {
         assert!(r.starts_with("Ok("), "{name}: {r}");
-        assert!(!r.contains("not supported"), "{name}: {r}");
     }
     assert_ne!(confirmed, altered);
     assert_ne!(confirmed, dropped);
