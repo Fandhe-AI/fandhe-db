@@ -298,9 +298,9 @@ fn ctas_after_removed_ddl_is_rejected_with_the_fixed_message() {
     assert_eq!(count(&core, "alice", "dst"), Err("42P01".to_string()));
 }
 
-/// 空の SCHEMA を足しただけの Tx（`schema_added` のみ）の CTAS は受理し、SCHEMA を改名した後は固定文言の `0A000`（受け皿は #3700）。
+/// 空の SCHEMA を足しただけの Tx（`schema_added` のみ）の CTAS は受理し、SCHEMA を改名した後は固定文言の `0A000`（意図的な拒否）。
 #[test]
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 fn ctas_after_create_schema_is_accepted_and_after_rename_is_rejected() {
     let (core, _g) = world("sql3860-schema");
     let mut s = ddl_session();

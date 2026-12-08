@@ -220,7 +220,7 @@ fn three_tenants_do_not_cross() {
 }
 
 /// 残す拒否: 同じ Tx の `CREATE SCHEMA` の後は固定文言の `0A000`。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn drop_type_after_create_schema_in_the_txn_stays_rejected() {
     let (core, _g) = world("sql4023-keep-a");

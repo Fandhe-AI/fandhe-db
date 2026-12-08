@@ -3349,3 +3349,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `arm_copy_target` の COPY 専用の閉鎖を削除。`check_post_ddl_describe` の populated・dropped の分岐は `COPY` を `check_post_ddl_copy` へ回す。
 - テスト: engine `sql4034_matrix`・`sql4034_rewind`、wire `wire_sql4034_txn_schema_extended_copy`。拒否固定（`sql3723`・`sql4032_boundaries`・`wire_sql3723`・`sql4046`）を受理へ更新。
 - 対象外: SEQUENCE の関数を含む拡張 `COPY`・SCHEMA の削除・改名の後は #3700、権限系 DDL の後は #3713、束縛ロールの個別の行列は #3700。
+
+## Issue #4042: Tx 内の SCHEMA の DDL の後の残る拒否の記録と tracked 注記の解消（SQL-80・TABLE-27。親 #3700）
+
+- `tracked: #3700` の注記 63 行を仕分けた（関数本体の行コメント 6 行を含む）。本節の時点で `tracked: #3700` の注記行は 0 件。過去の節の記述は書き換えていない。
+- 仕分けの結果と結線しない形の一覧は `docs/design/explicit-transaction.md`「#4042 の整理記録」。受理済み 1 件（拡張 `TRUNCATE`）・#3693／#3713 への付け替え・残りは意図的な拒否。
+- 変更はコメント・設計記録・新しい結合テスト `sql4042_tenants`（3 テナントの横断）に限り、本番ロジックとアサーションは変えていない。
+- 要確認: 空の `DROP SCHEMA` の後の後続文は意図的な拒否として記録した（オーナー未確認）。親 #3700 への closeout 結果のコメントは未投稿。

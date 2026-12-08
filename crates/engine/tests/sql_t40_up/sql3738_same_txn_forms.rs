@@ -181,8 +181,8 @@ fn truncate_of_public_tables_created_in_the_same_txn() {
 }
 
 /// 同じ Tx で作った SCHEMA 配下の子表（`s.kid → s.pq`）が閉包に加わる。簡易クエリは基準と一致して `RESTRICT` で `0A000`・`CASCADE` で
-/// 空になる。拡張クエリは、SCHEMA 配下の関係を作った Tx の後続文が固定文言の `0A000` のまま（基準より広く通らず、部分適用なし）。
-// tracked: #3700
+/// 空になる。拡張クエリも簡易クエリと同じ結果で受理する（Issue #4033）。`RESTRICT` の `0A000` は PostgreSQL と同じ挙動。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn truncate_sees_a_schema_child_created_in_the_same_txn() {
     let extra = [

@@ -318,7 +318,8 @@ type RejCase<'a> = (&'a str, Vec<&'a str>, &'a str, &'a str, &'a str, &'a str);
 
 /// 残る拒否は、どの段で落ちても固定文言の `0A000` で、他テナントの行の有無・名前を含まず、書き込みも台帳の記録も残さない。
 /// 段はビュー（#3769・#3691。Parse の時点によって Parse または Describe(S)・refresh）・それ以外（Execute）。
-// tracked: #3784, #3700, #3713, #3691, #3769
+// tracked: #3784, #3713, #3691, #3769
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_at_every_stage() {
     // (名前, 事前の DDL, 同じ Tx に積む DDL, 文, 期待する固定文言, 段)。段は `exec` か `view`。
@@ -332,7 +333,7 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             A_DDL,
             "exec",
         ),
-        // tracked: #3700
+        // intentional: docs/design/explicit-transaction.md
         (
             "schema-changed",
             vec![],

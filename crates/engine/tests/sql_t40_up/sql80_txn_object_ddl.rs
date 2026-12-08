@@ -470,7 +470,7 @@ fn schema_create_rename_drop_commit_and_rollback() {
     auto_ok(&core, "alice", "CREATE SCHEMA app2");
 }
 
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn statements_after_a_schema_change_are_rejected_fail_closed() {
     let (core, _g) = new_core("sql3315-schema-gate");
@@ -489,7 +489,8 @@ fn statements_after_a_schema_change_are_rejected_fail_closed() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
-// tracked: #3700, #3713
+// tracked: #3713
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {
     // 権限 DDL・ロール DDL・表 DDL が、SCHEMA の DDL を積んだ後（保護対象 DDL を挟んでも）拒否される。
@@ -538,8 +539,8 @@ fn schema_authorization_sees_a_role_created_in_the_same_txn() {
 }
 
 // 要素つき CREATE SCHEMA・DROP SCHEMA ... CASCADE の Tx 内対応（Issue #3554。詳細は sql3554_txn_object_ddl_forms.rs）。
-// SCHEMA の DDL の後の要素つき作成は拒否する（受け皿 #3700）。表の DDL の後は受理する（`sql3825_*` も参照）。
-// tracked: #3700
+// SCHEMA の DDL の後の要素つき作成は拒否する（意図的な拒否）。表の DDL の後は受理する（`sql3825_*` も参照）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn schema_with_elements_and_cascade_commit_and_roll_back() {
     let (core, _g) = new_core("sql3315-schema-forms");

@@ -310,7 +310,8 @@ fn analyze_effects_match_the_plain_statement_and_roll_back() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3784, #3700, #3713
+// tracked: #3784, #3713
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
     let cases: [(&str, &[&str], &str, &str); 3] = [
@@ -321,7 +322,7 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             "EXPLAIN UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
         ),
-        // tracked: #3700
+        // intentional: docs/design/explicit-transaction.md
         (
             "schema-changed",
             &[],

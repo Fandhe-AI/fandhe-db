@@ -164,7 +164,7 @@ fn schema_added_tx_accepts_joined_dml_over_the_wire() {
 }
 
 /// SCHEMA 配下に表を作った後（populated）の結合 DML は固定文言の `0A000` で、Tx は `E` になる。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn populated_schema_tx_rejects_joined_dml_over_the_wire() {
     let (core, _g) = new_core();

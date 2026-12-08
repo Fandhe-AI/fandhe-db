@@ -101,11 +101,11 @@ fn other_tenants_never_show_up_and_are_never_touched() {
 }
 
 /// 残す拒否は固定文言の `0A000`（名前・存在・件数を含まない）。Tx は `Failed` になり、状態は残らない。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_closed_are_rejected_with_the_fixed_message() {
     for stmt in [
-        // `current_schema()` 系は確定済みカタログの古い答えを返さないよう拒否する（受け皿は #3700）。
+        // `current_schema()` 系は確定済みカタログの古い答えを返さないよう拒否する（意図的な拒否）。
         "CREATE TABLE dst AS SELECT current_schema() AS c",
         "CREATE TABLE dst AS SELECT current_schemas(false)::text AS c",
         // 一時表の CTAS。
@@ -142,7 +142,7 @@ fn forms_that_stay_closed_are_rejected_with_the_fixed_message() {
 /// いずれも #4036 の許可ゲート（`schema_added_write_form_allowed` の `stmt_uses_schema_fn`）より手前の層の拒否で、
 /// ゲートの分岐は現状では到達しない多重防御。簡易クエリは Tx が `Failed`、拡張クエリは `InTransaction` のまま。
 /// ROLLBACK の後に INSERT の行は残らない。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn data_modifying_cte_with_schema_fn_main_is_rejected_without_side_effects() {
     const FROM_MSG: &str =

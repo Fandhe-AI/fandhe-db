@@ -40,7 +40,7 @@ fn rejection_text_is_the_same_with_or_without_other_tenants_schemas() {
 }
 
 /// 空の SCHEMA の `DROP SCHEMA` も同じ（受理候補。現状の固定）。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn empty_drop_rejection_text_does_not_depend_on_other_tenants() {
     for stmt in REPR {

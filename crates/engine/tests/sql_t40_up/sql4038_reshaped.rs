@@ -152,7 +152,7 @@ fn cascade_and_rename_follow_ups_are_rejected_with_the_fixed_text() {
 }
 
 /// 空の SCHEMA の `DROP SCHEMA`（RESTRICT）の後も現状は閉じている。受理候補（オーナー確認待ち）。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn empty_drop_follow_ups_stay_rejected_pending_owner_review() {
     assert_matrix("DROP SCHEMA se");

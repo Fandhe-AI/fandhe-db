@@ -441,7 +441,7 @@ fn three_tenants_do_not_cross() {
 
 /// SCHEMA 配下に作った後の拡張 Execute は固定文言の `0A000`（public の同名の表へ再解決される fail-open を防ぐ印）。
 #[test]
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 fn extended_execute_after_creating_in_a_schema_is_rejected() {
     let (core, _g) = world("sql3861-ext", None);
     let mut session = bound_session();

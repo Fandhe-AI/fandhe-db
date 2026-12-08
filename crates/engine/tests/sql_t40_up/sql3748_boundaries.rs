@@ -292,7 +292,7 @@ fn copy_matches_the_autocommit_schema_world() {
 
 /// CREATE SCHEMA の前に Bind した portal を、CREATE SCHEMA の後に Execute すると、版の食い違いとして固定文言の `0A000`
 /// （Bind し直す）。受理するのは DDL の後に Parse・Bind した portal だけ。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn a_portal_bound_before_the_schema_ddl_is_rejected() {
     let (core, _g) = base_world("sql3748-portal", true);

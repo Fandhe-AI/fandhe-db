@@ -377,7 +377,7 @@ fn three_tenants_do_not_leak() {
 
 /// 作成後の SEQUENCE の関数を呼ぶ拡張 Execute は固定文言の `0A000`（未修飾 `nextval` が `public` の同名へ取り違えられるのを防ぐ）。
 #[test]
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 fn extended_execute_after_the_add_is_closed() {
     let (core, _g) = new_core("sql4027-ext");
     world(&core, "alice");

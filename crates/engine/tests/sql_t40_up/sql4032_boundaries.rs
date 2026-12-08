@@ -311,7 +311,7 @@ fn copy_with_alias_and_qualified_column_named_like_schema_fn_is_accepted() {
 }
 
 /// 表を作った後の `COPY (SELECT current_schema()) TO STDOUT` は、確定済みカタログの古い答えを返さないよう拒否する。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn copy_select_with_schema_fn_is_rejected() {
     for sql in [
@@ -336,7 +336,7 @@ fn copy_select_with_schema_fn_is_rejected() {
 
 /// 参照表に `current_schema` 列があっても、列のスコープ外の裸の `current_schema`（FROM の無い副問い合わせ）は
 /// 関数として扱われ、COPY では拒否される。`current_schemas` の列参照は受理する。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn copy_column_named_like_schema_fn_does_not_hide_a_function_call() {
     let (core, _g) = base_world("sql4032-copy-scope", true);

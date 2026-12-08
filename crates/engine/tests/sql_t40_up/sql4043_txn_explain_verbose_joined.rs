@@ -355,7 +355,8 @@ fn verbose_writes_nothing_and_leaves_the_ledger_unused() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3769, #3784, #3700, #3713
+// tracked: #3691, #3769, #3784, #3713
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
@@ -396,9 +397,9 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             format!("{V}{M_DEL}"),
         ),
-        // tracked: #3700
+        // intentional: docs/design/explicit-transaction.md
         ("schema-join", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("{V}{jd}")),
-        // tracked: #3700
+        // intentional: docs/design/explicit-transaction.md
         ("schema-merge", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("{V}{M_DEL}")),
         // tracked: #3713
         ("guarded-join", &[], "CREATE ROLE rx", format!("{V}{jd}")),

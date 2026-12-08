@@ -5434,3 +5434,49 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 
 残す拒否: SEQUENCE の関数を含む拡張 `COPY`・SCHEMA の削除・改名の後・`dropped` と重なる SCHEMA 削除（#3700）、権限系 DDL の後（#3713）。
 未実施: 束縛ロール（ACL 主体）の拡張 `COPY` の個別の行列（既存の固定を保つ。#3700）。
+
+## #4042 の整理記録（Tx 内の SCHEMA の DDL の後の残る拒否と tracked 注記の解消。SQL-80・TABLE-27 のポインタ。親 #3700）
+
+親 #3700 を指していた `tracked:` 注記（63 行）を 1 件ずつ仕分け、`tracked: #3700` を 0 件にした。
+
+| 仕分け | 内容 |
+| ------ | ---- |
+| 受理済み | #4033 で受理した拡張 `TRUNCATE`（`sql3738_same_txn_forms`）は `tracked:` を外した。残る `RESTRICT` の `0A000` は PostgreSQL 17 と同じ挙動 |
+| 別の受け皿 | `schema_relations_dropped`・`removed` の後は #3693、権限・ポリシー・ロール・トリガ・関数の DDL の後は #3713。混在行は #3700 だけを外した |
+| 意図的な拒否 | 下の形。注記は `intentional: docs/design/explicit-transaction.md` |
+
+`tracked: #3533` のうち SCHEMA の DDL の後の形（`sql3554_txn_object_ddl_forms`・`sql80_txn_schema_table`）は意図的な拒否へ付け替えた。
+非 SCHEMA の形の `#3533` は触らない。
+
+### 結線しない形（意図的な拒否）
+
+いずれも SQLSTATE は `0A000`。簡易クエリ・拡張クエリ（Parse／Bind／Execute）・`COPY` の入口で同じ固定文言を返し、名前・存在・件数を含まない。
+Tx は失敗状態になり、部分適用しない。
+例外: 修飾名は名前解決が先に失敗し、`0A000` にならない形がある（`qualified_names_after_cascade_and_rename_are_pinned` が固定）。`DROP SCHEMA s0 CASCADE` の後の `s0.t` は `42P01`、`ALTER SCHEMA s0 RENAME TO s9` の後の改名先 `s9.t` は `3F000`。改名前の名前 `s0.t` は `0A000` のまま。
+また、データ変更 CTE で `current_schema()` を FROM なしで使う形は構文解析が先に失敗し `42601` になる（`sql4036_boundaries` の `data_modifying_cte_with_schema_fn_main_is_rejected_without_side_effects` が固定）。
+また拡張クエリの Parse／Bind 段階では Tx は `InTransaction` のままで、失敗状態になるのは拒否が Execute に達した場合に限る。
+
+| 形 | 固定文言 | 理由 |
+| -- | -------- | ---- |
+| `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` の後の後続文 | `...after SCHEMA DDL inside a transaction block yet`（`COPY` は `...after DDL inside a transaction block yet`） | 旧名・新名の解決が確定済みカタログと食い違い、他の SCHEMA・`public` の同名へ落ちる fail-open を防ぐ |
+| 空の SCHEMA の `DROP SCHEMA`（RESTRICT）の後の後続文 | 同上 | 下の注意書き |
+| 要素つき `CREATE SCHEMA` の後の後続文、および SCHEMA の DDL の後の要素つき `CREATE SCHEMA` | `...after creating a relation inside a schema in a transaction block yet` ほか | 前提の照合（`view_precheck_blocked`）が結線されていない |
+| `CREATE SCHEMA` 直後の表・型以外の DDL（`CREATE VIEW`・`CREATE SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・索引・GRANT 等） | SCHEMA の DDL の文言 | 作成先・採番の解決が write txn を読まない |
+| SCHEMA 配下に表・型を作った後の結合 DML とその EXPLAIN | 同上 | 未修飾名の点照会が確定済みカタログで `public` の同名へ落ちる |
+| 同上の後の SEQUENCE の関数を呼ぶ拡張 Execute・拡張 `COPY`、`COPY (SELECT current_schema()) TO`、`current_schema()` を内側に持つ CTAS・データ変更 CTE | 同上 | 未修飾の SEQUENCE 名・現在の SCHEMA の実行時の解決が write txn を読まない |
+| SCHEMA 配下の関係を作った後の生の `ParsedSql`、DDL の前に Bind した portal | `the portal was bound before DDL in this transaction; bind it again` ほか | 照合の根拠が無い |
+| SCHEMA の USAGE の `GRANT`／`REVOKE` と SCHEMA の DDL の混在 | SCHEMA の DDL の文言 | 古い ACL を使う fail-open を防ぐ（権限側は #3713） |
+
+比較対象との差: autocommit と、DDL を積まない Tx は受理する。PostgreSQL 17 はこれらの形をすべて受理するので既知の差であり、過剰拒否側（fail-closed）に倒している。
+
+注意書き: 空の `DROP SCHEMA` の後の後続文は #4038 で受理候補（オーナー確認待ち）とした。#3700 の最終整理では結線せず意図的な拒否として記録した。
+オーナーの確認は得ていない。受理を望む場合は別 Issue（起票は承認制）にするか、#3533 の枠へ差し戻す。
+
+### 3 テナント
+
+`sql4042_tenants`: bob・carol が同名の SCHEMA・表・型と `bobonly` を持つ世界と alice だけの世界で、`CREATE SCHEMA`・配下への作成・削除・改名の後の後続文
+（`current_schemas()` を含む）の応答が 1 バイトも変わらないこと、他テナントの名前・行を含まないこと、bob・carol の断面が変わらないことを固定する。
+
+### 対象外
+
+新しい形の受理（#3700 の他の子）、SCHEMA 配下のオブジェクトの DDL（#3699）。

@@ -74,7 +74,7 @@ fn assert_fixed_rejection((ddl, want): (&str, &str)) {
 }
 
 /// `schema_changed`（SCHEMA の DDL）の Tx の `USING PLAN` は従来どおり固定文言の拒否。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn schema_changed_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
     assert_fixed_rejection(SCHEMA_CLOSED);

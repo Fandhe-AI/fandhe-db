@@ -492,7 +492,7 @@ fn drop_schema_after_creating_a_table_in_it_is_refused() {
 
 /// 拡張クエリ: SCHEMA 配下の表を作った後の Execute は、Tx 制御と `SET`/`SHOW` 以外を `0A000` にする
 /// （Bind の再解決が重ね見を見ず、未修飾名が `public` の表へ解決されて別の表を変えるのを防ぐ）。
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn extended_execute_after_creating_a_schema_table_is_rejected() {
     let (core, _g) = new_core("sql3607-extended");
@@ -696,7 +696,7 @@ fn committed_schema_table_survives_reopen() {
 }
 
 /// 同じ Tx で `CREATE SCHEMA` した直後の SCHEMA 配下の表は作れる（Issue #3749 で受理に変えた。修飾名の SCHEMA 解決と
-/// 作成先の判定は write txn から引く。作成後の後続文は固定文言の `0A000` で閉じる。受け皿は #3700）。COMMIT の後に
+/// 作成先の判定は write txn から引く。作成後の後続文は固定文言の `0A000` で閉じる。意図的な拒否）。COMMIT の後に
 /// 表が現れ、行を読み書きできる。
 #[test]
 fn create_table_right_after_create_schema_in_the_same_tx_is_accepted() {

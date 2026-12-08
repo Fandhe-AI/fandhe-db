@@ -32,7 +32,7 @@ fn values_match_the_autocommit_world() {
     for ddls in [&[][..], DDL_TABLE, DDL_TYPE] {
         for pre in PATHS {
             for stmt in STMTS {
-                // 表を作った後の結合 DML は閉じたまま（受け皿は #3700）。
+                // 表を作った後の結合 DML は閉じたまま（意図的な拒否）。
                 if !ddls.is_empty() && stmt.starts_with("MERGE") {
                     continue;
                 }

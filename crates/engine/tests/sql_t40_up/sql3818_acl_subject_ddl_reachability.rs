@@ -5,7 +5,7 @@
 //! 世界: 運用者が `ra`（ID 1）・`rb`（ID 2）を作り、運用者権限つきの `ra` が表 `tc` と `rb` への `SELECT, INSERT, UPDATE`
 //! の付与、各 DDL の対象を確定させる。主体は `rb`（`allow_ddl` を呼ばない束縛ロール）。拡張クエリは wire-server と同じ順で流す。
 //! 到達の可否は、権限ゲートの種別（運用者権限・所有者可・束縛ロール）で決まる。到達する種別でも、拡張クエリは
-//! `guarded`（受け皿 #3713）・`schema_changed`（受け皿 #3700）と ACL の門の固定文言で閉じ、所有者相当の対照（`ra`）も同じ文言になる。
+//! `guarded`（受け皿 #3713）・`schema_changed`（意図的な拒否）と ACL の門の固定文言で閉じ、所有者相当の対照（`ra`）も同じ文言になる。
 use engine::core::EngineCore;
 use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::mode::SessionState;
@@ -455,7 +455,7 @@ const AFTER_PRIVILEGE_DDL_SIMPLE: &str = "0A000: not supported inside an explici
 /// `GRANT`・`ALTER DEFAULT PRIVILEGES`）は、ACL の対象でも DDL 済みの Tx に到達する。到達した後の拡張クエリは固定文言の
 /// `0A000`（意図的な拒否。根拠は設計記録）。この Tx は `schema_changed`・`guarded` でも閉じており、所有者相当の対照も同じ文言で、
 /// 簡易クエリは別の固定文言で拒否される（Tx は `Failed`）。付与の無い世界でも後段の判定は基準と同じ（Parse の段の `42501`）。
-// tracked: #3713, #3700
+// tracked: #3713
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3818 の実装記録」
 #[test]
