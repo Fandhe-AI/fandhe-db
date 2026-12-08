@@ -86,6 +86,7 @@ fn rollback_to_before_creation_returns_extended_copy_to_public() {
 }
 
 /// DDL の後に Bind した portal が、後続の DDL で版が食い違えば、従来どおり `0A000`（Bind し直しを促す）。
+/// intentional: docs/design/explicit-transaction.md
 #[test]
 fn stale_portal_after_more_ddl_is_rejected() {
     let (core, _g) = base_world("sql4034-stale", true);
