@@ -59,7 +59,7 @@ branch protection（classic）は未設定。主なジョブ名:
 - 集約ジョブ（`lint-docs-complete`・`rust-base-ci-complete`）は reusable 側にある。新しい reusable を呼ぶ場合は集約ジョブを必須に加える
 - **ai-review の必須は集約ジョブ `ai-review / ai-review-gate`（integration_id 15368）1 本だけ**（オーナー決定 2026-12-06・12-07）。
   provider ごとの `ai-review / codex / *`・`ai-review / antigravity / *`・`ai-review / local-llm / *` は必須に入れない
-  （provider の追加・削除は `Fandhe-AI/actions` 側の変更だけで起き、列挙すると追随のたびに ruleset の PUT が要るため。gate は codex・antigravity が通ったうえで、local LLM が完走して P0/P1 を出していないときに成功する）。
+  （provider の追加・削除は `Fandhe-AI/actions` 側の変更だけで起き、列挙すると追随のたびに ruleset の PUT が要るため。gate は codex・antigravity の結果を `needs` で集約し、local LLM は完走して P0/P1 を出したときだけ落とす。それ以外は未実施として通す。詳細は下の「除外の根拠」）。
   autoMerge の G0 は PR HEAD の全 check-run が必須であることを要求し、本リポは shard のジョブ名まで必須に入れてそれを満たしているが（下のチェックリスト 4）、例外はこの provider 別だけで、
   implement-issue-tree の args `coveredChecks` で「gate が代表するチェック」として宣言し G0 の判定から外す（Fandhe-AI/agent-cli-skills#1126）。
   それ以外のジョブを `coveredChecks` で外さない
