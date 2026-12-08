@@ -60,6 +60,8 @@ const CASES: [(&str, bool, &[&str], bool); 6] = [
     ),
 ];
 
+/// NOT NULL の列へ `NULL` を代入する `UPDATE` は、延期されない限り行の走査より前に `23502` で拒否する。
+/// そのため該当行の無い `id = 99` も、補正されないケースでは `23502` になり、補正されるケースで初めて `UPDATE 0` になる。
 const STMTS: [&str; 3] = [
     "UPDATE s.nn SET x = NULL WHERE id = 1",
     "UPDATE s.nn SET x = NULL WHERE id = 99",
