@@ -18,14 +18,14 @@ pub(crate) fn alice() -> SessionState {
     s
 }
 
-fn bob() -> SessionState {
+pub(crate) fn bob() -> SessionState {
     let mut s = SessionState::default();
     assert!(s.bind_resolution_tenant("t1"));
     s.bind_role_ids(2, 2);
     s
 }
 
-fn operator() -> SessionState {
+pub(crate) fn operator() -> SessionState {
     ddl_session()
 }
 
@@ -107,12 +107,12 @@ const SEQS: [&[&str]; 14] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
+pub(crate) enum Mode {
     Simple,
     Ext,
 }
 
-fn stmt<'a>(
+pub(crate) fn stmt<'a>(
     core: &'a EngineCore,
     s: &mut SessionState,
     txn: &mut SessionTransaction<'a>,
@@ -151,7 +151,7 @@ fn stmt<'a>(
 }
 
 /// `ddls` を所有者が積んだ Tx で `seq` を `subject` として流した結果（`ROLLBACK` で閉じる）。
-fn run(
+pub(crate) fn run(
     core: &EngineCore,
     ddls: &[&str],
     subject: fn() -> SessionState,
@@ -178,9 +178,10 @@ fn run(
     out.join(" | ")
 }
 
-type Subject = fn() -> SessionState;
+pub(crate) type Subject = fn() -> SessionState;
 
-const SUBJECTS: [(&str, Subject); 3] = [("operator", operator), ("alice", alice), ("bob", bob)];
+pub(crate) const SUBJECTS: [(&str, Subject); 3] =
+    [("operator", operator), ("alice", alice), ("bob", bob)];
 
 // intentional: docs/design/explicit-transaction.md
 /// 全 DDL × 主体 × 文の列 × 入口で、オラクルと一致する（ACL の照会が要る主体の拡張クエリを除く）。結果が旧定義と変わる組み合わせがある。

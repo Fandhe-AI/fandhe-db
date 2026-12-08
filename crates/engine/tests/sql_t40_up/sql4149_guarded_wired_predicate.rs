@@ -1,6 +1,6 @@
 //! guarded の後続文ゲートを「立っている印がすべて結線済み」の述語へ替えた後も、挙動が従来と同一であることの結合テスト
 //! （Issue #4149。SQL-80・SQL-40 のポインタ。設計記録: `docs/design/explicit-transaction.md`「#4149 の実装記録」）。
-//! 未結線の種別（結線済みの `Policy`・`Privilege` を除く）・混在・各入口で従来の固定文言の `0A000` になる。評価順
+//! 未結線の種別（結線済みの `Policy`・`Privilege`・`Trigger` を除く）・混在・各入口で従来の固定文言の `0A000` になる。評価順
 //! （`42501` と `0A000`）・`ROLLBACK TO`・他テナントの有無での一致も固定する。権限だけの Tx の読み取りは Issue #4151 で受理に変わった。
 
 use engine::core::EngineCore;
@@ -101,11 +101,10 @@ fn assert_fixed(r: Result<(), SqlSurfaceError>, what: &str) -> String {
     msg
 }
 
-/// 種別ごとの代表の DDL（SCHEMA の USAGE だけの形と、結線済みの `Policy`・`Privilege` は受理側のため含めない）。
+/// 種別ごとの代表の DDL（SCHEMA の USAGE だけの形と、結線済みの `Policy`・`Privilege`・`Trigger` は受理側のため含めない）。
 const KIND_DDLS: &[&str] = &[
     "CREATE ROLE dave",
     "ALTER TABLE docs OWNER TO carol",
-    "DROP TRIGGER g ON sa.t",
     "DROP FUNCTION trg2",
 ];
 
@@ -136,6 +135,16 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
         "GRANT SELECT ON docs TO carol",
     ]);
     sets.push(vec!["DROP FUNCTION trg2", "DROP TRIGGER g ON sa.t"]);
+    // 結線済みの `Trigger` と他の種別の混在は閉じる（Issue #4153。受け皿は #4155）。
+    sets.push(vec![
+        "DROP TRIGGER g ON sa.t",
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+    ]);
+    sets.push(vec![
+        "DROP TRIGGER g ON sa.t",
+        "GRANT SELECT ON docs TO carol",
+    ]);
+    sets.push(vec!["DROP TRIGGER g ON sa.t", "CREATE ROLE dave"]);
     // 結線済みの 2 種別の混在・結線済みと未結線の混在は、権限を含んでも閉じる（Issue #4151）。
     sets.push(vec![
         "GRANT SELECT ON docs TO carol",

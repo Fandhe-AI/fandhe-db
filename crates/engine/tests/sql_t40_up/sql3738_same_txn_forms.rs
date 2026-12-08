@@ -235,10 +235,9 @@ fn truncate_of_a_schema_table_created_in_the_same_txn() {
     assert_eq!(got.after, ["g_t,TRUNCATE,NULL,NULL", "", ""]);
 }
 
-/// トリガの定義を同じ Tx で変えた後の `TRUNCATE` は固定文言の `0A000`（受け皿 #3713）。Tx は `Failed` で、`ROLLBACK` の後に何も残らない。
-// tracked: #3713
+/// トリガの定義を同じ Tx で足した後の `TRUNCATE` は受理され、足したトリガも発火する。簡易・拡張クエリとも基準（DDL を確定させた世界）と一致する（Issue #4153）。
 #[test]
-fn truncate_after_trigger_ddl_in_the_same_txn_stays_rejected() {
+fn truncate_after_trigger_ddl_in_the_same_txn_matches_the_oracle() {
     let ddl =
         "CREATE TRIGGER g_new AFTER TRUNCATE ON s.t FOR EACH STATEMENT EXECUTE FUNCTION recs()";
     let o = run(
@@ -248,11 +247,13 @@ fn truncate_after_trigger_ddl_in_the_same_txn_stays_rejected() {
         &["TRUNCATE s.t"],
         &[ATTR, "SELECT id FROM s.t"],
     );
-    let fixed = "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet [Failed]";
-    assert_eq!(o.simple.0.stmts, [fixed]);
-    assert_eq!(o.ext.0.stmts, [fixed]);
-    assert_eq!(o.simple.0.after, ["", "1;2;3"]);
-    assert_eq!(o.ext.0.after, ["", "1;2;3"]);
+    assert_eq!(o.simple.0, o.simple.1, "simple vs committed oracle");
+    assert_eq!(o.ext.0, o.simple.0, "extended vs simple");
+    assert_eq!(o.ext.1, o.simple.1, "committed oracle: simple vs extended");
+    let got = &o.simple.0;
+    assert!(got.stmts[0].starts_with("Truncate("), "{:?}", got.stmts);
+    assert!(got.after[0].contains("g_new"), "{:?}", got.after);
+    assert_eq!(got.after[1], "");
 }
 
 // ---- 巻き戻し ----
