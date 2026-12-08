@@ -1,5 +1,5 @@
 //! 権限の DDL だけを積んだ明示 Tx の書き込みの周辺の固定（Issue #4152。SQL-80・SQL-40 のポインタ）。
-//! トリガ本体の書き込み先の ACL、ビュー経由の書き込み・DO の意図的な拒否、COPY FROM の commit、巻き戻し、3 テナントの不可視。
+//! トリガ本体の書き込み先の ACL、ビュー経由の書き込み・DO の意図的な拒否、COPY FROM の開始、巻き戻し、3 テナントの不可視。
 
 use engine::sql::transaction::TransactionStatus;
 
@@ -87,6 +87,7 @@ fn view_writes_and_do_stay_closed() {
 }
 
 /// 混在と一時表の COPY は書き込みでも閉じたまま。
+// tracked: #3713
 #[test]
 fn mixtures_and_temp_copy_stay_closed() {
     let (core, _g) = world("sql4152-mix", false);
@@ -110,7 +111,7 @@ fn mixtures_and_temp_copy_stay_closed() {
     }
 }
 
-/// COPY FROM は同じ Tx の REVOKE の後に開始すると `42501`、GRANT の後は commit まで通って行が増える。
+/// COPY FROM は同じ Tx の REVOKE の後に開始すると `42501`、GRANT の後は開始まで通る（開始だけを観測し ROLLBACK する）。
 #[test]
 fn copy_from_follows_the_write_txn() {
     let (core, _g) = world("sql4152-copy", false);

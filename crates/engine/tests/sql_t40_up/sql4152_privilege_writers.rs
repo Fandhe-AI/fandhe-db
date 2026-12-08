@@ -115,6 +115,7 @@ fn revoke_rejects_with_42501_and_grant_accepts_in_every_entry() {
         assert!(granted[0][0].contains("=> Insert"), "{granted:?}");
         assert!(granted[1][0].contains("=> UPDATE"), "{granted:?}");
         assert!(granted[2][0].contains("=> DELETE"), "{granted:?}");
+        assert!(granted[3][0].contains("=> Truncate"), "{granted:?}");
         assert!(granted[4][0].contains("=> copy-from ok"), "{granted:?}");
     }
 }

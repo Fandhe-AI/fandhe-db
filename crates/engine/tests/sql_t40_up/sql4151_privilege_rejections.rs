@@ -15,6 +15,7 @@ fn assert_fixed(r: &str, what: &str) {
 }
 
 /// 書き込み系は受理する（Issue #4152）。所有者相当の主体で、許可リストだけを観測する。
+// tracked: #4155
 #[test]
 fn writes_are_accepted() {
     for sql in [

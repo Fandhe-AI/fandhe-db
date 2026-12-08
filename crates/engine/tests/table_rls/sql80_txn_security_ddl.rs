@@ -294,12 +294,12 @@ fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
         f.tx_ok("t1", &mut alice, &mut txn, read);
         f.tx_ok("t1", &mut alice, &mut txn, "ROLLBACK");
     }
-    for follower in ["SET ROLE bob"] {
+    {
         let mut txn = f.begin("t1", &mut alice);
         f.tx_ok("t1", &mut alice, &mut txn, "SAVEPOINT s");
         f.tx_ok("t1", &mut alice, &mut txn, "REVOKE SELECT ON docs FROM bob");
-        let e = f.tx_code("t1", &mut alice, &mut txn, follower);
-        assert_eq!(e.wire_code(), "0A000", "{follower}");
+        let e = f.tx_code("t1", &mut alice, &mut txn, "SET ROLE bob");
+        assert_eq!(e.wire_code(), "0A000", "SET ROLE bob");
         messages.push(e.to_string());
         // `ROLLBACK TO` で GRANT/REVOKE の印と書き込みが戻り、後続文が通る。
         f.tx_ok("t1", &mut alice, &mut txn, "ROLLBACK TO s");
@@ -310,7 +310,7 @@ fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
         assert_eq!(
             f.rows("t1", &mut bob, "SELECT a FROM docs"),
             Ok(0),
-            "{follower}"
+            "SET ROLE bob"
         );
     }
     // 文言は文の種類だけで、対象の名前・存在を含まない（存在しない表でも同じ）。
