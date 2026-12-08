@@ -567,13 +567,18 @@ pub(super) fn check_post_ddl_describe(
     txn: &SessionTransaction<'_>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
-    // Issue #3746: SCHEMA 配下の表を DROP した Tx は、形によらず Execute と同じ判定を通す（`public.t` の列を公告しない）。
-    if txn.has_ddl() && txn.ddl_schema_relations_dropped() {
-        check_post_ddl_statement(session, txn, parsed)?;
-    }
-    // Issue #4033: SCHEMA 配下へ表・型を作った Tx の Describe も Execute と同じ判定を通す（Execute が拒否する形の列を公告しない）。
-    if txn.has_ddl() && txn.ddl_schema_added_then_populated() {
-        check_post_ddl_statement(session, txn, parsed)?;
+    // `COPY` は簡易クエリと同じ判定（`check_post_ddl_copy`）で受理の範囲を決める。許可リストは通らない。
+    let is_copy = matches!(parsed.peel_session_route(), ParsedSql::Copy(_));
+    // SCHEMA 配下の表を DROP した Tx、または SCHEMA 配下へ表・型を作った Tx の Describe は、Execute と同じ判定を通す
+    // （拒否する形の列を公告しない）。
+    if txn.has_ddl()
+        && (txn.ddl_schema_relations_dropped() || txn.ddl_schema_added_then_populated())
+    {
+        if is_copy {
+            check_post_ddl_copy(txn)?;
+        } else {
+            check_post_ddl_statement(session, txn, parsed)?;
+        }
     }
     if !txn.has_ddl() || !describe_rejected_after_ddl_form(parsed) {
         return Ok(());
@@ -693,7 +698,7 @@ fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
 /// データ変更 CTE・`setval`/`lastval`・CTAS（Issue #4036）も受理する。`CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
 /// （受け皿は #3713・#3700。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// 定数 SELECT は、共有 write txn から SCHEMA の実在を引いて受理する（Issue #4037）。
-/// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリは [`check_prepared_portal_after_ddl`] が閉じる。
+/// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリの閉鎖は [`check_prepared_portal_after_ddl`] が担い、`COPY` は許可リストを通さず `check_post_ddl_copy` で判定する。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
 fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
     use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
@@ -1362,18 +1367,6 @@ fn uses_sequence_function(tokens: &[crate::sql::lexer::Token]) -> bool {
                 .iter()
                 .any(|k| name.eq_ignore_ascii_case(k)))
     })
-}
-
-/// 拡張クエリの `COPY` を、SCHEMA 配下の関係を作った Tx（`schema_relations_created`・`schema_added_then_populated`）で
-/// 閉じる（Issue #4033。受け皿は #4034）。拡張 `COPY` の宛先の再解決は確定済みカタログを引くため、固定文言の `0A000`。
-pub(super) fn check_extended_copy_after_schema_creation(
-    txn: &SessionTransaction<'_>,
-    parsed: &ParsedSql,
-) -> Result<(), SqlSurfaceError> {
-    if txn.ddl_schema_relations_created() || txn.ddl_schema_added_then_populated() {
-        return check_extended_execute_after_ddl(txn, parsed, true);
-    }
-    Ok(())
 }
 
 /// [`check_prepared_portal_after_ddl`] の版・ACL・SCHEMA 配下の関係の判定本体。

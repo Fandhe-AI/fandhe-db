@@ -20,7 +20,7 @@ use engine::storage::Storage;
 
 use common::*;
 
-fn serve(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
+pub(crate) fn serve(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path(label);
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -37,21 +37,21 @@ fn serve(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
     (addr, guard)
 }
 
-fn connect(addr: std::net::SocketAddr, user: &str) -> TcpStream {
+pub(crate) fn connect(addr: std::net::SocketAddr, user: &str) -> TcpStream {
     authenticate_to_ready_for_query(addr, user, &format!("pw-{user}"))
 }
 
 /// 1 回の問い合わせに対する応答の全体（`ReadyForQuery` まで）。
 #[derive(Debug, PartialEq, Clone, Default)]
-struct Resp {
-    tags: Vec<String>,
+pub(crate) struct Resp {
+    pub(crate) tags: Vec<String>,
     /// `COPY TO` のデータ行（`CopyData` の本文）。
-    out_rows: Vec<String>,
+    pub(crate) out_rows: Vec<String>,
     /// 最初の ErrorResponse の SQLSTATE とメッセージ。
-    err: Option<(String, String)>,
-    copy_in: bool,
-    copy_out: bool,
-    status: u8,
+    pub(crate) err: Option<(String, String)>,
+    pub(crate) copy_in: bool,
+    pub(crate) copy_out: bool,
+    pub(crate) status: u8,
 }
 
 fn error_fields(body: &[u8]) -> (String, String) {
@@ -89,6 +89,10 @@ fn read_resp(s: &mut TcpStream, data: Option<&[u8]>, resync: bool) -> Resp {
             }
             b'E' => {
                 r.err.get_or_insert_with(|| error_fields(&body));
+                // COPY の取り込み中に失敗した拡張クエリは、最初の Sync が無視されるためもう 1 つの Sync を待つ。
+                if r.copy_in && resync {
+                    send_length_prefixed_message(s, b'S', b"");
+                }
             }
             b'G' => {
                 r.copy_in = true;
@@ -110,13 +114,13 @@ fn read_resp(s: &mut TcpStream, data: Option<&[u8]>, resync: bool) -> Resp {
 }
 
 /// 簡易クエリ。
-fn simple(s: &mut TcpStream, sql: &str, data: Option<&[u8]>) -> Resp {
+pub(crate) fn simple(s: &mut TcpStream, sql: &str, data: Option<&[u8]>) -> Resp {
     send_simple_query(s, sql);
     read_resp(s, data, false)
 }
 
 /// 拡張クエリ（Parse・Bind・Execute・Sync）。
-fn extended(s: &mut TcpStream, sql: &str, data: Option<&[u8]>) -> Resp {
+pub(crate) fn extended(s: &mut TcpStream, sql: &str, data: Option<&[u8]>) -> Resp {
     send_length_prefixed_message(s, b'P', &parse_body("", sql, 0));
     send_length_prefixed_message(s, b'B', &bind_body("", ""));
     send_length_prefixed_message(s, b'E', &execute_body("", 0));
@@ -124,14 +128,14 @@ fn extended(s: &mut TcpStream, sql: &str, data: Option<&[u8]>) -> Resp {
     read_resp(s, data, true)
 }
 
-fn ok(s: &mut TcpStream, sql: &str, tag: &str, status: u8) {
+pub(crate) fn ok(s: &mut TcpStream, sql: &str, tag: &str, status: u8) {
     let r = simple(s, sql, None);
     assert_eq!(r.err, None, "{sql}");
     assert_eq!(r.tags, [tag], "{sql}");
     assert_eq!(r.status, status, "{sql}");
 }
 
-fn count_rows(s: &mut TcpStream, table: &str) -> Result<usize, String> {
+pub(crate) fn count_rows(s: &mut TcpStream, table: &str) -> Result<usize, String> {
     send_simple_query(s, &format!("SELECT id FROM {table}"));
     let mut n = 0;
     let mut err = None;
@@ -146,7 +150,7 @@ fn count_rows(s: &mut TcpStream, table: &str) -> Result<usize, String> {
     }
 }
 
-const CREATE_T: &str = "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);";
+pub(crate) const CREATE_T: &str = "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);";
 const COPY_FROM: &str = "COPY t (id, body) FROM STDIN USING OPERATION_ID 'w3723-1'";
 const DATA: &[u8] = b"1\ta\n2\tb\n";
 
@@ -249,19 +253,12 @@ fn extended_copy_fail_after_ddl_aborts_the_transaction() {
     ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-/// 従来どおり拒否する形（権限の DDL・SCHEMA 配下の関係の作成。`dropped` は Issue #4046 で受理に変え、本ファイル末尾が固定する。`CREATE SCHEMA` だけの Tx は Issue #3748 で受理し、`sql3748_txn_schema_added.rs` が固定）は `0A000`。`CopyInResponse` を
+/// 従来どおり拒否する形（権限の DDL。`dropped` は Issue #4046、SCHEMA 配下の表の作成は Issue #4034 で受理に変えた。`CREATE SCHEMA` だけの Tx は Issue #3748 で受理）は `0A000`。`CopyInResponse` を
 /// 送らず Tx は `E` になり、行は残らない。
-// tracked: #3700, #3713
+// tracked: #3713
 #[test]
 fn extended_copy_after_unwired_ddl_is_rejected_over_the_wire() {
-    let cases: [(&str, &[&str], &[&str]); 2] = [
-        ("guarded", &[], &["CREATE ROLE rx;"]),
-        (
-            "schema-relation",
-            &["CREATE SCHEMA sx;"],
-            &["CREATE TABLE sx.u (id BIGINT PRIMARY KEY);"],
-        ),
-    ];
+    let cases: [(&str, &[&str], &[&str]); 1] = [("guarded", &[], &["CREATE ROLE rx;"])];
     for (name, setup, ddl) in cases {
         let (addr, _g) = serve(&format!("wire-sql3723-rej-{name}"));
         let mut a = connect(addr, "alice");

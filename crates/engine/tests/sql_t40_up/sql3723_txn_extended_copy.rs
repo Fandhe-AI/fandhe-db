@@ -391,16 +391,36 @@ fn extended_copy_after_schema_ddl_is_still_rejected() {
     assert_rejected("schema", &["CREATE SCHEMA sx"], &["DROP SCHEMA sx"], COPY_T);
 }
 
-/// SCHEMA 配下の関係を作った Tx は拒否のまま（簡易クエリの `COPY` の許可範囲より狭い。Bind が名前を再解決するため）。
-// tracked: #3700
+/// SCHEMA 配下の関係を作った Tx の拡張 `COPY FROM` は、Issue #4034 で簡易クエリと同じく受理に変わった（件数・Tx の状態・
+/// 確定後の行数が一致する。詳細な行列は `sql4034_*` が固定する）。
 #[test]
-fn extended_copy_after_creating_a_relation_in_a_schema_is_still_rejected() {
-    assert_rejected(
-        "schema-relation",
-        &["CREATE SCHEMA sx"],
-        &["CREATE TABLE sx.u (id BIGINT PRIMARY KEY)"],
-        COPY_T,
-    );
+fn extended_copy_after_creating_a_relation_in_a_schema_matches_the_simple_query() {
+    let mut seen = Vec::new();
+    for extended in [false, true] {
+        let (core, _guard) = new_core(&format!("sql3723-schema-relation-{extended}"));
+        let mut session = session_for("alice");
+        auto(&core, "alice", &mut session, CREATE_T);
+        auto(&core, "alice", &mut session, "CREATE SCHEMA sx");
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE sx.u (id BIGINT PRIMARY KEY, body TEXT)",
+        );
+        let sql = "COPY sx.u (id, body) FROM STDIN USING OPERATION_ID 'c3723-sx'";
+        let r = if extended {
+            ext_from(&core, &mut session, &mut txn, sql, b"1\ta\n")
+        } else {
+            simple_from(&core, &mut session, &mut txn, sql, b"1\ta\n")
+        };
+        assert_eq!(text(r), "ok:1", "extended={extended}");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
+        tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        seen.push(read_rows(&core, "alice", "SELECT id FROM sx.u"));
+    }
+    assert_eq!(seen, [Ok(1), Ok(1)]);
 }
 
 /// 索引・表を DROP した Tx（`dropped`）の拡張クエリの `COPY FROM` は、Issue #4046 で簡易クエリと同じく受理に変わった
