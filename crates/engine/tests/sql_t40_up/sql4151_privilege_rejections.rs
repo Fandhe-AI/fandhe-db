@@ -174,6 +174,7 @@ fn responses_do_not_depend_on_other_tenants() {
 
 /// 関数 EXECUTE の拒否集合も同じ write txn から引く。同じ Tx の `GRANT`／`REVOKE EXECUTE` の後は、UDF を呼ぶ読み取りが
 /// オラクルと一致し、確定済みの ACL で決まらない。
+// tracked: #4155
 #[test]
 fn function_execute_follows_the_write_txn() {
     let revoke_public = "REVOKE EXECUTE ON FUNCTION f FROM PUBLIC";
@@ -217,7 +218,6 @@ fn function_execute_follows_the_write_txn() {
                 oracle == target || (target.starts_with("0A000") && target.contains(FIXED)),
                 "{sql} / {ddl}: {oracle} / {target}"
             );
-            eprintln!("{sql} / {ddl}: {target}");
         }
     }
 }
