@@ -95,7 +95,10 @@ fn mixtures_and_temp_copy_stay_closed() {
     run(&core, "alice", &mut a, "CREATE TEMP TABLE tmp (a TEXT)");
     for (ddls, sql) in [
         (
-            &["GRANT SELECT ON t TO rc", "CREATE ROLE rz"][..],
+            &[
+                "GRANT SELECT ON t TO rc",
+                "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            ][..],
             "INSERT INTO t (a) VALUES ('n')",
         ),
         (&["GRANT SELECT ON t TO rc"][..], "COPY tmp FROM STDIN"),

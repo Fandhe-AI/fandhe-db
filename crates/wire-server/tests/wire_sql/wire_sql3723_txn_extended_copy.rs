@@ -258,7 +258,14 @@ fn extended_copy_fail_after_ddl_aborts_the_transaction() {
 // tracked: #3713
 #[test]
 fn extended_copy_after_unwired_ddl_is_rejected_over_the_wire() {
-    let cases: [(&str, &[&str], &[&str]); 1] = [("guarded", &[], &["CREATE ROLE rx;"])];
+    let cases: [(&str, &[&str], &[&str]); 1] = [(
+        "guarded",
+        &[],
+        &[
+            "CREATE ROLE rx;",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY;",
+        ],
+    )];
     for (name, setup, ddl) in cases {
         let (addr, _g) = serve(&format!("wire-sql3723-rej-{name}"));
         let mut a = connect(addr, "alice");

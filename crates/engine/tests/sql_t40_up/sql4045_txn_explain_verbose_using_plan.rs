@@ -334,7 +334,7 @@ fn remaining_rejections_stay_fixed_and_do_not_leak() {
     for ddl in [
         "ALTER TABLE other RENAME TO other_rn ;; ALTER TABLE other_rn RENAME TO other",
         "CREATE SCHEMA ss CREATE TABLE sst (k INTEGER)",
-        "CREATE ROLE rx",
+        "CREATE ROLE rx ;; ALTER TABLE files ENABLE ROW LEVEL SECURITY",
     ] {
         let o = observe_one(&w, "alice", Entry::Simple, &mut s, &[ddl], &[], VERBOSE);
         assert!(o.starts_with("0A000"), "{ddl}: {o}");

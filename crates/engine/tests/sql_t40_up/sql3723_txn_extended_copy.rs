@@ -380,7 +380,12 @@ const COPY_T: &str = "COPY t (id, body) FROM STDIN USING OPERATION_ID 'c3723-rej
 // tracked: #3713
 #[test]
 fn extended_copy_after_guarded_ddl_is_still_rejected() {
-    assert_rejected("guarded", &[], &["CREATE ROLE rx"], COPY_T);
+    assert_rejected(
+        "guarded",
+        &[],
+        &["CREATE ROLE rx", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
+        COPY_T,
+    );
 }
 
 /// SCHEMA の削除・改名（`schema_reshaped`）の後は拒否のまま。空の SCHEMA を足しただけの Tx は Issue #3748 で受理に変わった

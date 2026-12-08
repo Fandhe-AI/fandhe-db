@@ -372,7 +372,19 @@ fn statements_after_role_and_schema_ddl_stay_closed() {
             false,
             schema_text,
         ),
-        ("create-role", "CREATE ROLE rz", true, security_text),
+        (
+            "create-role-with-policy",
+            "CREATE ROLE rz ;; ALTER TABLE s.t ENABLE ROW LEVEL SECURITY",
+            true,
+            security_text,
+        ),
+        // Issue #4153・#4154: トリガとロールの混在は、どちらの許可リストも受理しない形（`ddl_trigger_only`・`ddl_acl_catalog_only` が共に偽）。
+        (
+            "create-role-with-trigger",
+            "CREATE ROLE rz ;; CREATE TRIGGER zz AFTER UPDATE ON s.t FOR EACH STATEMENT EXECUTE FUNCTION recs()",
+            true,
+            security_text,
+        ),
     ] {
         for stmt in [
             "UPDATE s.t SET v = 9 WHERE id = 1",

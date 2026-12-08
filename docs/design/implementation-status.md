@@ -3386,3 +3386,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - `WIRED_GUARDED_KINDS` を `{Policy, Privilege, Trigger}` にし、トリガの DDL だけの Tx の読み取り・INSERT・UPDATE・DELETE・TRUNCATE・COPY を受理する。発火計画と NOT NULL の延期判定は write txn のトリガ定義を読む。混在・列挙外の形・ビュー経由の書き込み・DO は固定文言の `0A000` のまま（#4155）。
 - 記録: `docs/design/explicit-transaction.md`「#4153 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### #4154 Tx 内のロール・所有者の DDL の後の後続文を write txn の ACL で受理する（SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713）
+
+- `WIRED_GUARDED_KINDS` を `{Policy, Privilege, Role, Owner, Trigger}` にし、権限・ロール・所有者の DDL だけの Tx（`ddl_acl_catalog_only`）の読み取り・書き込み・COPY を受理する。ACL・ロールの閉包・所有者は `ddl_acl_writer_wired` の 1 つの述語で同じ write txn を読む。`SET ROLE`・ビュー経由の書き込み・DO は意図的な拒否。`DROP FUNCTION` は UDF レジストリの再ロードで関数が復活しうるため閉じたまま。
+- 記録: `docs/design/explicit-transaction.md`「#4154 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。

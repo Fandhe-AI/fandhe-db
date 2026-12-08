@@ -67,8 +67,11 @@ fn mixtures_stay_closed() {
     let mixes: &[&[&str]] = &[
         &["GRANT USAGE ON SCHEMA s TO rc", GRANT],
         &[GRANT, "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
-        &[GRANT, "CREATE ROLE rz"],
-        &[GRANT, "ALTER TABLE t OWNER TO rc"],
+        &[
+            GRANT,
+            "CREATE ROLE rz",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        ],
         &[GRANT, "CREATE TABLE late (a TEXT)"],
         &[GRANT, "ALTER TABLE t RENAME TO t2"],
         &[GRANT, "CREATE SCHEMA s2"],

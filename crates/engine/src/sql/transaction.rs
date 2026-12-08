@@ -813,6 +813,11 @@ impl GuardedKind {
     }
 }
 
+/// ACL・ロールの閉包・所有者を読む後続文を write txn で判定してよい種別（[`SessionTransaction::ddl_acl_catalog_only`]）。
+pub(crate) const ACL_CATALOG_KINDS: GuardedMarks = GuardedMarks::of(GuardedKind::Privilege)
+    .with(GuardedKind::Role)
+    .with(GuardedKind::Owner);
+
 /// [`GuardedKind`] の集合。巻き戻しは集合ごと写すので、種別を足しても写し漏れで印が消えない。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct GuardedMarks(u8);
@@ -834,6 +839,16 @@ impl GuardedMarks {
     /// `self` に `kind` を足した集合（const の文脈で使う）。
     pub(crate) const fn with(self, kind: GuardedKind) -> GuardedMarks {
         GuardedMarks(self.0 | kind.bit())
+    }
+
+    /// 2 つの集合の和（const の文脈で定義を 1 か所から導くために使う）。
+    pub(crate) const fn union(self, other: GuardedMarks) -> GuardedMarks {
+        GuardedMarks(self.0 | other.0)
+    }
+
+    /// `self` と `other` に共通の種別があるか。
+    pub(crate) const fn intersects(self, other: GuardedMarks) -> bool {
+        self.0 & other.0 != 0
     }
 
     pub(crate) fn contains(self, kind: GuardedKind) -> bool {
@@ -2301,11 +2316,13 @@ impl<'e> SessionTransaction<'e> {
         self.ddl_guarded_only(GuardedKind::SchemaUsage)
     }
 
-    /// 積んだ DDL がオブジェクトの権限（`GRANT`／`REVOKE`・`ALTER DEFAULT PRIVILEGES`）だけの Tx か（Issue #4151）。
+    /// 積んだ DDL が ACL・ロールの閉包・所有者を変える種別（権限・ロール・所有者。[`GuardedKind::Privilege`]・
+    /// [`GuardedKind::Role`]・[`GuardedKind::Owner`]）の 1 つ以上だけの Tx か（Issue #4151・#4154）。
     /// 後続文の読み取り・書き込みを ACL ごと write txn 上で判定してよい形（Issue #4152）。
     /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
-    pub(crate) fn ddl_privilege_only(&self) -> bool {
-        self.ddl_guarded_only(GuardedKind::Privilege)
+    pub(crate) fn ddl_acl_catalog_only(&self) -> bool {
+        let marks = self.guarded_marks();
+        !marks.is_empty() && marks.is_subset_of(ACL_CATALOG_KINDS) && self.ddl_guarded_clean()
     }
 
     /// 積んだ DDL がトリガ（`CREATE`／`DROP TRIGGER`）だけの Tx か（Issue #4153）。
@@ -2316,15 +2333,19 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// 解決器・`search_path`・ACL・COPY の宛先の読み取り元を共有 write txn へそろえてよい Tx か
-    /// （USAGE の DDL だけ、または権限の DDL だけ）。読み取り元の選択点はすべてこの 1 つの述語を使う。
+    /// （USAGE の DDL だけ、または権限・ロール・所有者の DDL だけ）。読み取り元の選択点はすべてこの 1 つの述語を使う。
     pub(crate) fn ddl_acl_writer_wired(&self) -> bool {
-        self.ddl_schema_usage_only() || self.ddl_privilege_only()
+        self.ddl_schema_usage_only() || self.ddl_acl_catalog_only()
     }
 
     /// 印がちょうど `{kind}` で、他の DDL（関係・SCHEMA・型・関数・改名・DROP）を積んでいない Tx か。
     fn ddl_guarded_only(&self, kind: GuardedKind) -> bool {
+        self.guarded_marks().only(kind) && self.ddl_guarded_clean()
+    }
+
+    /// `Active` で、印の種別以外の DDL（関係・SCHEMA・型・関数・改名・DROP）を積んでいない Tx か。
+    fn ddl_guarded_clean(&self) -> bool {
         matches!(&self.state, TxnState::Active(_))
-            && self.guarded_marks().only(kind)
             && !self.has_relation_ddl()
             && !self.ddl_schema_changed()
             && !self.ddl_removed()
@@ -4787,29 +4808,39 @@ mod tests {
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
     }
 
-    /// `ddl_privilege_only` は `{Privilege}` だけのときに真で、他の印・DDL が混ざると偽。`ddl_acl_writer_wired` は 2 形の和。
+    /// `ddl_acl_catalog_only` は `{Privilege, Role, Owner}` の非空の部分集合のときだけ真で、他の印・DDL が混ざると偽。
+    /// `ddl_acl_writer_wired` は USAGE だけの形との和。
     #[test]
-    fn privilege_only_requires_exactly_that_mark() {
-        let (storage, _guard) = open_test_storage("privilege-only");
+    fn acl_catalog_only_requires_subset_of_acl_kinds() {
+        let (storage, _guard) = open_test_storage("acl-catalog-only");
         let (mut txn, mut ss) = explicit_txn(&storage);
-        assert!(!txn.ddl_privilege_only());
+        assert!(!txn.ddl_acl_catalog_only());
         assert!(!txn.ddl_acl_writer_wired());
         txn.savepoint("a", &ss).unwrap();
-        txn.mark_ddl_guarded(GuardedKind::Privilege);
-        assert!(txn.ddl_privilege_only());
-        assert!(!txn.ddl_schema_usage_only());
-        assert!(txn.ddl_acl_writer_wired());
-        txn.rollback_to_savepoint("a", &mut ss).unwrap();
-        assert!(!txn.ddl_privilege_only());
-        for other in ALL_KINDS.iter().filter(|k| **k != GuardedKind::Privilege) {
-            txn.mark_ddl_guarded(GuardedKind::Privilege);
-            txn.mark_ddl_guarded(*other);
-            assert!(!txn.ddl_privilege_only(), "{other:?}");
+        for mask in 1u32..(1 << ALL_KINDS.len()) {
+            let kinds: Vec<GuardedKind> = ALL_KINDS
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, k)| *k)
+                .collect();
+            for k in &kinds {
+                txn.mark_ddl_guarded(*k);
+            }
+            let expected = kinds.iter().all(|k| {
+                matches!(
+                    k,
+                    GuardedKind::Privilege | GuardedKind::Role | GuardedKind::Owner
+                )
+            });
+            assert_eq!(txn.ddl_acl_catalog_only(), expected, "{kinds:?}");
             txn.rollback_to_savepoint("a", &mut ss).unwrap();
         }
         txn.mark_ddl_guarded(GuardedKind::Privilege);
+        txn.mark_ddl_guarded(GuardedKind::Role);
+        assert!(txn.ddl_acl_catalog_only());
         txn.mark_ddl_started();
-        assert!(!txn.ddl_privilege_only());
+        assert!(!txn.ddl_acl_catalog_only());
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
         txn.mark_ddl_guarded(GuardedKind::SchemaUsage);
         assert!(txn.ddl_acl_writer_wired());

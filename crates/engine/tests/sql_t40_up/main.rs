@@ -146,6 +146,8 @@ mod sql4152_privilege_writers;
 mod sql4153_trigger_deferral;
 mod sql4153_trigger_followers;
 mod sql4153_trigger_rejections;
+mod sql4154_acl_catalog_followers;
+mod sql4154_common;
 
 mod sql3748_boundaries;
 mod sql3748_common;

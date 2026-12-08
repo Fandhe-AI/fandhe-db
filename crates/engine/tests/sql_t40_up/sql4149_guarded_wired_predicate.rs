@@ -1,6 +1,6 @@
 //! guarded の後続文ゲートを「立っている印がすべて結線済み」の述語へ替えた後も、挙動が従来と同一であることの結合テスト
 //! （Issue #4149。SQL-80・SQL-40 のポインタ。設計記録: `docs/design/explicit-transaction.md`「#4149 の実装記録」）。
-//! 未結線の種別（結線済みの `Policy`・`Privilege`・`Trigger` を除く）・混在・各入口で従来の固定文言の `0A000` になる。評価順
+//! 未結線の種別（結線済みの `Policy`・`Privilege`・`Role`・`Owner`・`Trigger` を除く）・混在・各入口で従来の固定文言の `0A000` になる。評価順
 //! （`42501` と `0A000`）・`ROLLBACK TO`・他テナントの有無での一致も固定する。権限だけの Tx の読み取りは Issue #4151 で受理に変わった。
 
 use engine::core::EngineCore;
@@ -101,12 +101,8 @@ fn assert_fixed(r: Result<(), SqlSurfaceError>, what: &str) -> String {
     msg
 }
 
-/// 種別ごとの代表の DDL（SCHEMA の USAGE だけの形と、結線済みの `Policy`・`Privilege`・`Trigger` は受理側のため含めない）。
-const KIND_DDLS: &[&str] = &[
-    "CREATE ROLE dave",
-    "ALTER TABLE docs OWNER TO carol",
-    "DROP FUNCTION trg2",
-];
+/// 種別ごとの代表の DDL（SCHEMA の USAGE だけの形と、結線済みの `Policy`・`Privilege`・`Role`・`Owner`・`Trigger` は受理側のため含めない）。
+const KIND_DDLS: &[&str] = &["DROP FUNCTION trg2"];
 
 const FOLLOWERS: &[&str] = &[
     "SELECT a FROM docs",
@@ -130,6 +126,11 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
         "CREATE ROLE dave",
         "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
     ]);
+    sets.push(vec!["CREATE ROLE dave", "DROP TRIGGER g ON sa.t"]);
+    sets.push(vec![
+        "ALTER TABLE docs OWNER TO carol",
+        "DROP FUNCTION trg2",
+    ]);
     sets.push(vec![
         "GRANT USAGE ON SCHEMA sa TO carol",
         "GRANT SELECT ON docs TO carol",
@@ -150,10 +151,9 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
         "GRANT SELECT ON docs TO carol",
         "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
     ]);
-    sets.push(vec!["GRANT SELECT ON docs TO carol", "CREATE ROLE dave"]);
     sets.push(vec![
         "GRANT SELECT ON docs TO carol",
-        "ALTER TABLE docs OWNER TO carol",
+        "DROP TRIGGER g ON sa.t",
     ]);
     for ddls in &sets {
         for f in FOLLOWERS {
@@ -207,11 +207,11 @@ fn schema_usage_only_keeps_its_own_acceptance() {
 #[test]
 fn rollback_to_restores_the_set() {
     let (core, _g) = world("sql4149_rollback_to", false);
-    // (b) 前: Role、後: Policy → 戻しても Role が残り拒否のまま。
+    // (b) 前: Function（未結線）、後: Policy → 戻しても Function が残り拒否のまま。
     let mut s = bound(1, true);
     let mut t = core.new_session_transaction();
     ok(&core, &mut s, &mut t, "BEGIN");
-    ok(&core, &mut s, &mut t, "CREATE ROLE dave");
+    ok(&core, &mut s, &mut t, "DROP FUNCTION trg2");
     ok(&core, &mut s, &mut t, "SAVEPOINT sp");
     ok(
         &core,

@@ -194,14 +194,16 @@ fn explicit_transaction_applies_role_ddl_only_at_commit() {
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     assert_eq!(code(&core, "alice", &mut allowed, "DROP ROLE r"), "42704");
-    // 積んだ後の読み書きは `0A000`（古い判定で通さない）。
+    // 積んだ後の読み取りは write txn の ACL で受理し（Issue #4154）、`SET ROLE` は `0A000` のまま。
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&ctx("alice"), &mut allowed, &mut txn, "BEGIN")
         .expect("begin");
     core.execute_sql_in_txn(&ctx("alice"), &mut allowed, &mut txn, "CREATE ROLE r")
         .expect("create in tx");
+    core.execute_sql_in_txn(&ctx("alice"), &mut allowed, &mut txn, "SELECT 1")
+        .expect("follower accepted");
     let err = core
-        .execute_sql_in_txn(&ctx("alice"), &mut allowed, &mut txn, "SELECT 1")
+        .execute_sql_in_txn(&ctx("alice"), &mut allowed, &mut txn, "SET ROLE r")
         .expect_err("follower rejected");
     assert_eq!(err.wire_code(), "0A000");
     core.execute_sql_in_txn(&ctx("alice"), &mut allowed, &mut txn, "ROLLBACK")
