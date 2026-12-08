@@ -5188,7 +5188,19 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - 実測（alice・bob・carol の 3 テナントがある世界）: 確認点・poll の総数は `RENAME TO` が (283, 20)、CHECK が (21, 10)、UNIQUE が (38, 18)、FK が (39, 18)。到達する確認点の集合は同ファイルの `pin` で固定。総数は他テナントの行の走査で増えるため、他テナントの有無の比較は到達する確認点の集合・文言・確定後で行う。
 - 束ねる理由: 位置は回数で決まり、時間・sleep に依存しない（前例: `sql4047_cancel.rs` ほか）。実時間が要る単独バイナリは置かない。
 - public の表・SEQUENCE（#3782 の分）: `sql4119_public_rename_cancel.rs`。`ALTER TABLE t RENAME TO u`（較正 (160, 15)）・`ALTER SEQUENCE sq RENAME TO sq2`（較正 (8, 2)）を同じ 3 系統で中断し、復帰後の旧名・新名・制約・索引の観測が中断前と一致、同じ Tx の再送後の観測が中断なしの結果と一致、同じ Tx の COMMIT と次の Tx の再実行の確定後が基準の世界と一致することを固定する。public の表名はテナント間で共有されるため、他テナントは別名の表を持つ。`nextval` の値は中断しても巻き戻らないため、SEQUENCE の観測は行の有無だけで比べる。変更ログの強制有効時は総数を下限で比べる。
-- 対象外: 中断の仕組みの変更。世代キャッシュ再利用（#3782 の分）・改名後の参照文の中断・lib 単体テストのカタログ直接比較・SCHEMA 側 fixture のトリガ以外のカタログ（GRANT・RLS・SERIAL）の観測は未実施で、受け皿の Issue は未起票。
+- 対象外: 中断の仕組みの変更。世代キャッシュ再利用（#3782 の分）・改名後の参照文の中断は #4139 で固定した。lib 単体テストのカタログ直接比較・SCHEMA 側 fixture のトリガ以外のカタログ（GRANT・RLS・SERIAL）の観測は未実施で、受け皿の Issue は未起票。
+
+## #4139 の実装記録（Tx 内の public の表・SEQUENCE の `RENAME TO` の後の世代キャッシュ再利用と参照文の中断の固定。SQL-80 のポインタ）
+
+テストのみの追加。production コード・依存・CI 構成の変更なし。
+
+- 参照文の中断: `crates/engine/tests/sql_t40_up/sql4139_public_rename_ref_cancel.rs`。改名の後（改名は中断の外で通す）の SELECT・索引経由の SELECT・KNN・EXPLAIN・INSERT・INSERT ... SELECT・UPDATE・DELETE と、SEQUENCE 改名の後の `nextval` を使う INSERT を、確認点の N 回目・poll の N 回目・既に過ぎた期限で中断する。
+- 各位置で固定すること: `57014`、Tx が `Failed`、`ROLLBACK TO` で復帰、旧名・新名・索引・KNN・CHECK・UNIQUE の観測が文の前と一致（改名は残り部分適用なし）、他テナント（bob・carol は同じ共有表に自分の行を持つ）から未確定の改名が見えない、同じ文の再送が中断なしの結果と一致、繰り返した ROLLBACK の後が改名前の世界、同じ Tx の COMMIT と次の Tx の再実行の確定後が autocommit の基準の世界と一致、2 系統の文言が潰れない、エラー文言にテナント ID が現れない、他テナントの有無で alice の結果が変わらない。
+- 較正（確認点, poll）: SELECT (8, 1)・索引 SELECT (5, 1)・KNN (5, 1)・EXPLAIN (0, 0)・INSERT (2, 1)・INSERT ... SELECT (7, 1)・UPDATE (6, 1)・DELETE (7, 1)・SEQUENCE の INSERT (3, 1)。EXPLAIN は確認点も poll も持たず期限切れでも中断されないため、完走させて COMMIT する。変更ログの強制有効時は確認点を下限で比べる。
+- 世代キャッシュ・準備済み文: `sql4139_public_rename_cache_reuse.rs`（手本は `sql4030_cache_reuse.rs`）。KNN の順位を絶対値で固定し、ROLLBACK・COMMIT・`ROLLBACK TO`・参照文の中断の後の再利用で、旧名・取り消した世代の結果が出ないこと、Tx の中の読みがキャッシュのエントリ数を増やさないこと、COMMIT 後の 2 回目の読みが新しい世代でヒットすること、旧名を作り直しても新しい行だけが返ること、3 テナントの断面（bob の順位・carol は空）が動かないことを固定する。
+- 「計画のキャッシュ」: engine に計画のキャッシュは無く、対応するのは準備済み文（`PreparedSql`）の版と再解決（`refresh_prepared_in_txn`）。改名の前に Parse した文は改名の後の再照合で成功しない、`ROLLBACK TO` で旧名へ戻れば再び通る、改名の後に Parse した文は同じ `Arc` が再利用される、COMMIT・ROLLBACK を越えて持ち越しても旧名の結果を返さない。拡張クエリの再解決は解決テナントを束縛したセッションで行う（未束縛は固定文言の `0A000`。表の (3) 参照）。改名の前に Bind した portal の拒否は `sql3782_rewind.rs` が固定済み。
+- 変異確認: 中断の後の観測の比較を `r.base` から `r.after` へ替えると、更新・削除などの 5 テストが失敗する。
+- 対象外: 中断の仕組みの変更。SCHEMA 配下の改名の同等の固定は #3699。改名先が確定済みカタログに在る形は #3784。
 
 ## #4120 の記録（Tx 内の関数・トリガ・GRANT・ポリシーの DDL の 3 テナント越境。SQL-80・SQL-40 のポインタ。参考: 親 #3699）
 

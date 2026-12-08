@@ -229,6 +229,8 @@ mod sql4050_triggers;
 mod sql4119_public_rename_cancel;
 mod sql4119_schema_rename_drop_constraint_cancel;
 mod sql4120_tenants;
+mod sql4139_public_rename_cache_reuse;
+mod sql4139_public_rename_ref_cancel;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;
