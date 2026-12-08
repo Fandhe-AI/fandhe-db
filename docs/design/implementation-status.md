@@ -3363,3 +3363,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: lib（部分集合・全 128 集合の同値）と `sql_t40_up` の `sql4149_guarded_wired_predicate`（評価順・ROLLBACK TO・3 テナント）。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4149 の実装記録」。
 - 対象外: 個々の種別の受理は #3713 の後続の子。
+
+### #4150 Tx 内のポリシー・行セキュリティの DDL の後の後続文を受理する（SQL-80・RLS-13 のポインタ。親 #3713）
+
+- `WIRED_GUARDED_KINDS` を `{Policy}` にし、`policy_marks_allow`（既定は偽の許可リスト）が列挙した形だけを簡易・拡張・COPY の入口で受理する。結合 DML・CTAS・`MERGE`・データ変更 CTE などは固定文言の `0A000` のまま（受け皿 #4155）。
+- `renamed_acl_writer`・`insert_select_writer` は「印が結線済みの部分集合」の述語へ替えた。
+- テスト: lib（集合・`FORCE` の直接観測）と `sql_t40_up` の `sql3751`・`sql4150_policy_followers`・`sql4150_policy_rejections`（オラクル一致・3 テナント）。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4150 の実装記録」。
+- 対象外: 権限・トリガ・関数・ロール・所有者の印は #4151〜#4154。
+

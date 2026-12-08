@@ -1,19 +1,16 @@
-//! ポリシー・行セキュリティの DDL を積んだ Tx の後続文が、適用点の棚卸し後も受理されないことの結合テスト
-//! （Issue #3751。SQL-80・RLS-13 のポインタ。設計記録: `docs/design/explicit-transaction.md`「#3751 の実装記録」）。
+//! ポリシー・行セキュリティの DDL を積んだ Tx の後続文が、同じ DDL を確定済みにした別 DB の結果と一致することの
+//! 結合テスト（Issue #3751・#4150。SQL-80・RLS-13 のポインタ。設計記録: `docs/design/explicit-transaction.md`）。
 //!
-//! 適用点が write txn を読むことは `core/policy_write_txn_tests.rs` が固定する。ここは入口の受理を広げていないことだけを確かめる。
+//! 適用点が write txn を読むことは `core/policy_write_txn_tests.rs` が固定する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::mode::SessionState;
-use engine::sql::transaction::TransactionStatus;
 use engine::storage::{Storage, Visibility};
 
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
-
-const FIXED: &str = "this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
 
 fn ctx() -> PolicyContext {
     PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
@@ -95,20 +92,44 @@ const FOLLOWERS: [&str; 13] = [
     "EXPLAIN SELECT id FROM docs ORDER BY embedding <=> '[1,0]' LIMIT 5",
 ];
 
-/// 6 種の DDL のどれを積んでも、どの主体の後続文も固定文言の `0A000` になり、`ROLLBACK` の後は定義が元のまま。
-// tracked: #3713
+/// 同じ文を、DDL を確定済みにした別 DB（オラクル）の DDL の無い Tx で流した結果。
+fn oracle_run(core: &EngineCore, subject: fn() -> SessionState, follower: &str) -> String {
+    let mut a = alice();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx(), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    let mut s = subject();
+    let got = format!(
+        "{:?}",
+        core.execute_sql_in_txn(&ctx(), &mut s, &mut txn, follower)
+    );
+    let _ = core.execute_sql_in_txn(&ctx(), &mut a, &mut txn, "ROLLBACK");
+    got
+}
+
+/// 6 種の DDL のどれを積んでも、どの主体の後続文もオラクル（DDL を確定済みにした別 DB の結果）と一致し、
+/// `ROLLBACK` の後は確定済みの定義が元のまま。結果が旧定義と変わる組み合わせが存在する（古いポリシーで通らない）。
 #[test]
-fn followers_stay_rejected_after_every_policy_ddl_for_every_subject() {
+fn followers_follow_the_txn_policy_ddl_for_every_subject() {
+    let mut differs_from_confirmed = 0;
     for (ddl, enabled) in DDLS {
         let (core, _g) = fixture(enabled);
+        let (oracle, _og) = fixture(enabled);
+        let (old_core, _og2) = fixture(enabled);
+        let mut a = alice();
+        oracle
+            .execute_sql_in_session(&ctx(), &mut a, ddl)
+            .unwrap_or_else(|e| panic!("{ddl}: {e}"));
         let mut want_op = operator();
         let confirmed = format!(
             "{:?}",
             core.execute_sql_in_session(&ctx(), &mut want_op, "SELECT id, lang FROM docs")
                 .expect("confirmed read")
         );
-        for subject in [operator, alice, bob] {
+        for subject in [operator as fn() -> SessionState, alice, bob] {
             for follower in FOLLOWERS {
+                let want = oracle_run(&oracle, subject, follower);
+                let old = oracle_run(&old_core, subject, follower);
                 let mut a = alice();
                 let mut txn = core.new_session_transaction();
                 core.execute_sql_in_txn(&ctx(), &mut a, &mut txn, "BEGIN")
@@ -116,16 +137,16 @@ fn followers_stay_rejected_after_every_policy_ddl_for_every_subject() {
                 core.execute_sql_in_txn(&ctx(), &mut a, &mut txn, ddl)
                     .unwrap_or_else(|e| panic!("{ddl}: {e}"));
                 let mut s = subject();
-                let e = core
-                    .execute_sql_in_txn(&ctx(), &mut s, &mut txn, follower)
-                    .expect_err(&format!("{ddl}: {follower} must be rejected"));
-                assert_eq!(e.wire_code(), "0A000", "{ddl}: {follower}");
-                let msg = e.to_string();
-                assert!(msg.contains(FIXED), "{ddl}: {follower}: {msg}");
-                assert!(!msg.contains("docs"), "{ddl}: {follower}: {msg}");
-                assert_eq!(txn.status(), TransactionStatus::Failed);
-                core.execute_sql_in_txn(&ctx(), &mut a, &mut txn, "ROLLBACK")
-                    .expect("rollback");
+                let got = format!(
+                    "{:?}",
+                    core.execute_sql_in_txn(&ctx(), &mut s, &mut txn, follower)
+                );
+                assert_eq!(got, want, "{ddl}: {follower}");
+                if got != old {
+                    differs_from_confirmed += 1;
+                }
+                assert!(!got.contains("not supported after"), "{ddl}: {follower}");
+                let _ = core.execute_sql_in_txn(&ctx(), &mut a, &mut txn, "ROLLBACK");
             }
         }
         let mut op = operator();
@@ -136,6 +157,7 @@ fn followers_stay_rejected_after_every_policy_ddl_for_every_subject() {
         );
         assert_eq!(after, confirmed, "{ddl}");
     }
+    assert!(differs_from_confirmed > 0);
 }
 
 /// ポリシー DDL を積んでいない Tx は従来どおり受理され、autocommit と同じ結果になる。

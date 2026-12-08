@@ -5517,6 +5517,7 @@ Tx は失敗状態になり、部分適用しない。
 | `view_precheck_blocked` | 和（多重防御の拒否） | 同上 |
 
 - 子が集合へ種別を足しても、これらは確定済みの読み取り元か `0A000` のままで、受理は広がらない。
+- #4150 の決定: `renamed_acl_writer`・`insert_select_writer` は「印が結線済みの部分集合」の述語へ替えた（ポリシーの DDL は ACL・所有者・ロールのカタログを書かないため）。`ddl_schema_added_only`・CTAS の腕・`view_precheck_blocked` は和のまま。
 
 ### ROLLBACK TO
 
@@ -5527,3 +5528,33 @@ Tx は失敗状態になり、部分適用しない。
 - lib: `sql::transaction::tests`（部分集合の総当たり）・`core::txn_ddl::wired_predicate_tests`（空の固定・全 128 集合の同値）。
 - 結合: `sql_t40_up` の `sql4149_guarded_wired_predicate`（全種別・混在・SchemaUsage・評価順・ROLLBACK TO・3 テナント）。
 - 対象外: 個々の種別の受理と、和を見る読み手の write txn への配線は #3713 の後続の子。
+
+## #4150 の実装記録
+
+ポリシー・行セキュリティの DDL（`Policy` の印）を積んだ Tx の後続文を受理する（SQL-80・RLS-13・SQL-40 のポインタ。親 #3713）。
+
+### 結線と許可リスト
+
+- `WIRED_GUARDED_KINDS` を `{Policy}` にした。`check_post_ddl_statement` は、`Policy` の印がある Tx で `policy_marks_allow`（既定は偽の許可リスト）が偽なら、従来と同じ guarded の固定文言の `0A000` を返す。
+- 許可する形: DDL・Tx 制御・`SET`／`SHOW`・`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`INSERT ... SELECT`・EXPLAIN 系（結合 DML を除く）・最上位の読み取り（`USING PLAN` を含む）。
+- 閉じたままの形（受け皿 #4155）: CTAS・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE・カーソル・一時表の経路。`Policy` と他の未結線の印が混ざった Tx も従来の固定文言。
+- COPY は `check_post_ddl_copy` が結線済みの印だけなら受理する（COPY TO は write txn を読む走査、COPY FROM は共有 write txn への書き込み）。
+- ACL の読み取り元: `Policy` だけの Tx は `acl_writer_for` へ足さない。ポリシーの DDL は ACL を変えないため。`RENAME TO` との混在は `renamed_acl_writer` が write txn を返す。
+
+### 主体・入口の結果
+
+- 判定点は所有者を常に非所有者として扱い、`FORCE` は行の結果を変えず、`TO` は `PUBLIC` だけ。名前付きロールの `TO` は DDL の段で autocommit と同じ拒否（後続文には届かない）。
+- 簡易・拡張（Parse・Bind・Execute）・COPY（TO・FROM。簡易・拡張）の全入口で、運用者・所有者・付与のある非所有者の結果が、同じ DDL を確定済みにした別 DB の結果と一致する。結果が旧定義と変わる組み合わせがある（古いポリシーで通らない）。
+- ACL の照会が要る主体の拡張クエリは「after DDL」の `0A000` のまま（意図的。#3818）。
+- ポリシー DDL の前に Parse した文は、Execute の再照合・再 Bind で新しいポリシーに従う。
+- `USING PLAN`・トリガ本体（`BEGIN` 前に作った行トリガが RLS 対象の表を読む）・`INSERT ... SELECT`・`EXPLAIN INSERT ... SELECT`・`SET row_security = off` の後も、オラクルと一致する。
+
+### テスト
+
+- lib: `core::txn_ddl::wired_predicate_tests`（集合が `{Policy}`・全 128 集合）・`policy_write_txn_tests`（`FORCE` は write txn の中だけで立ち、確定済みは COMMIT まで立たない）。
+- 結合: `sql3751_policy_ddl_entry`（6 DDL × 3 主体 × 13 文のオラクル一致）・`sql4150_policy_followers`・`sql4150_policy_rejections`（閉じたままの形・混在・3 テナント）。
+- 変異確認: `policy_marks_allow` を常に真にすると `forms_outside_the_allowlist_stay_rejected` が赤になる。確認後に戻した。
+
+### 対象外
+
+- 権限・トリガ・関数・ロール・所有者の印の受理: #4151〜#4154。残る拒否の掃除: #4155。

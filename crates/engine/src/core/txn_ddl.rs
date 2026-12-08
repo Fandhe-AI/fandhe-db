@@ -24,7 +24,7 @@ use crate::policy::PolicyContext;
 use crate::sql::allowlist::{BufferedOrigin, SqlSurfaceError, Statement};
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::{require_ddl, DdlStatementKind, Principal};
-use crate::sql::transaction::{GuardedMarks, SessionTransaction};
+use crate::sql::transaction::{GuardedKind, GuardedMarks, SessionTransaction};
 use crate::sql::SqlOutcome;
 
 fn internal() -> SqlSurfaceError {
@@ -751,11 +751,41 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// 後続文を種別ごとに受理する guarded の種別の集合（空 = 全種別が未結線で、従来どおり拒否）。
 /// 種別を足す PR は、和を見る読み手の監査表（`docs/design/explicit-transaction.md`）を同じ PR で見直す。
 /// `SchemaUsage` は入れない（受理は `ddl_schema_usage_only` と列挙した形だけが決める）。
-const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::EMPTY;
+/// `Policy` は [`policy_marks_allow`] が列挙した形だけを受理する（Issue #4150。SQL-80・RLS-13 のポインタ）。
+const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::of(GuardedKind::Policy);
 
 /// 立っている guarded の印がすべて結線済みの種別か。印が無い Tx は真。
-fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
+pub(super) fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
     txn.guarded_marks().is_subset_of(WIRED_GUARDED_KINDS)
+}
+
+/// `Policy` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4150）。ポリシーの適用点は write txn を読む
+/// （`policy_write_txn_tests`）ため、読み取り・DML・EXPLAIN・COPY はそれで判定される。確定済みカタログや独自の
+/// read txn を読む形（CTAS・結合 DML・`MERGE`・データ変更 CTE・SEQUENCE 関数・一時表の経路等）は固定文言の `0A000`
+/// のまま（受け皿は #4155）。DDL・Tx 制御・`SET`/`SHOW` は従来どおり受理する。
+fn policy_marks_allow(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
+    match parsed {
+        ParsedSql::CreateTable(_)
+        | ParsedSql::CreateType(_)
+        | ParsedSql::DropTable(_)
+        | ParsedSql::AlterTable(_)
+        | ParsedSql::CreateIndex(_)
+        | ParsedSql::DropIndex(_)
+        | ParsedSql::CreateSchema(_)
+        | ParsedSql::DropSchema(_)
+        | ParsedSql::AlterSchema(_)
+        | ParsedSql::CreateView(_)
+        | ParsedSql::DropView(_)
+        | ParsedSql::CreateSequence(_)
+        | ParsedSql::DropSequence(_)
+        | ParsedSql::AlterSequence(_)
+        | ParsedSql::DropType(_)
+        | ParsedSql::Transaction(_)
+        | ParsedSql::SetTransaction(_) => true,
+        other if is_security_ddl(other) => true,
+        ParsedSql::Statement(stmt) if is_session_variable_statement(stmt) => true,
+        other => schema_usage_only_allows(session, other, temp_routed),
+    }
 }
 
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
@@ -906,6 +936,11 @@ pub(super) fn check_post_ddl_statement(
         } else {
             Err(after_guarded_ddl_unsupported())
         };
+    }
+    if txn.guarded_marks().contains(GuardedKind::Policy)
+        && !policy_marks_allow(session, parsed, temp_routed)
+    {
+        return Err(after_guarded_ddl_unsupported());
     }
     let allowed = match parsed {
         // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は受理する（作成先は共有 write txn で解決する）。
@@ -1084,7 +1119,7 @@ pub(super) fn renamed_acl_writer<'t>(
     let wired = txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
         && (txn.ddl_renamed() || txn.ddl_column_renamed())
         && !txn.ddl_removed()
-        && !txn.has_guarded_ddl()
+        && guarded_marks_all_wired(txn)
         && !txn.has_function_ddl()
         && !txn.ddl_schema_changed()
         && !txn.ddl_schema_relations_dropped();
@@ -2714,18 +2749,22 @@ mod wired_predicate_tests {
         GuardedKind::Function,
     ];
 
-    /// 結線済みの集合は空。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
+    /// 結線済みの集合は `{Policy}`。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
     #[test]
-    fn wired_set_is_empty() {
-        assert_eq!(WIRED_GUARDED_KINDS, GuardedMarks::EMPTY);
+    fn wired_set_is_policy_only() {
+        assert_eq!(WIRED_GUARDED_KINDS, GuardedMarks::of(GuardedKind::Policy));
     }
 
-    /// 結線済みが空の間は、全 128 集合で述語の否定が従来の `has_guarded_ddl` と一致する。
+    /// 全 128 集合で、述語は「印が `{Policy}` の部分集合」と一致する。
     #[test]
-    fn predicate_negation_equals_has_guarded_ddl_for_every_set() {
+    fn predicate_is_subset_of_policy_for_every_set() {
         let path = unique_db_path("wired-predicate");
         let _guard = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
+        let policy_bit = ALL_KINDS
+            .iter()
+            .position(|k| *k == GuardedKind::Policy)
+            .expect("policy kind");
         for bits in 0u8..128 {
             let mut txn = SessionTransaction::new(TransactionLimits::default());
             txn.begin(&storage, &SessionState::default()).unwrap();
@@ -2734,12 +2773,12 @@ mod wired_predicate_tests {
                     txn.mark_ddl_guarded(kind);
                 }
             }
+            let only_policy_or_none = bits & !(1 << policy_bit) == 0;
             assert_eq!(
-                !guarded_marks_all_wired(&txn),
-                txn.has_guarded_ddl(),
+                guarded_marks_all_wired(&txn),
+                only_policy_or_none,
                 "{bits:#b}"
             );
-            assert_eq!(guarded_marks_all_wired(&txn), bits == 0, "{bits:#b}");
         }
     }
 }

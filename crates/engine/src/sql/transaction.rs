@@ -819,13 +819,18 @@ pub(crate) struct GuardedMarks(u8);
 
 impl GuardedMarks {
     /// 空集合（`Default` と同値。const の文脈で使う）。
+    #[cfg(test)]
     pub(crate) const EMPTY: GuardedMarks = GuardedMarks(0);
 
     pub(crate) fn insert(&mut self, kind: GuardedKind) {
         self.0 |= kind.bit();
     }
 
-    #[cfg(test)]
+    /// ちょうど `{kind}` の集合（const の文脈で使う）。
+    pub(crate) const fn of(kind: GuardedKind) -> GuardedMarks {
+        GuardedMarks(kind.bit())
+    }
+
     pub(crate) fn contains(self, kind: GuardedKind) -> bool {
         self.0 & kind.bit() != 0
     }

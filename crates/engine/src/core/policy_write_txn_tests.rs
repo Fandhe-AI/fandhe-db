@@ -1,8 +1,8 @@
 //! ポリシー・行セキュリティの適用点が、同じ write txn に積んだ定義へ従うことの単体テスト（SQL-80・RLS-13・Issue #3751）。
 //!
-//! 積んだ後の後続文は `check_post_ddl_statement` が固定文言の `0A000` で閉じる（受理は広げない）ため、ここでは
 //! ゲートの内側の実行入口（`read_only_in_active_txn`・各書き込みのフォーム関数）を直接呼ぶ。期待値は「同じ DDL を
 //! autocommit で確定した別 DB の結果」（オラクル）と一致することで固定し、確定済みの定義（古い定義）の結果とは別物であることも確かめる。
+//! 入口での受理は `tests/sql_t40_up` の `sql3751`・`sql4150` が固定する。
 
 use super::{EngineCore, InsertSchemaLookup};
 use crate::kernel::CpuScalarProvider;
@@ -408,6 +408,34 @@ fn row_security_off_follows_stacked_enable_and_disable() {
             }
         }
     }
+}
+
+/// `FORCE` の印は write txn の中でだけ立ち、確定済みは COMMIT まで・ROLLBACK 後も立たない（Issue #4150）。
+#[test]
+fn force_is_visible_only_inside_the_write_txn() {
+    use crate::catalog::row_security::row_security_state_in_txn;
+    let (core, _g) = fixture(true);
+    let confirmed = || {
+        core.storage_for_test()
+            .table_row_security(TENANT, "docs")
+            .expect("confirmed state")
+    };
+    assert!(!confirmed().forced);
+    let mut a = alice();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut a, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut a,
+        &mut txn,
+        "ALTER TABLE docs FORCE ROW LEVEL SECURITY",
+    );
+    let w = txn.write_txn().expect("write txn");
+    let inside = row_security_state_in_txn(w, TENANT, "docs").expect("state in txn");
+    assert!(inside.enabled && inside.forced);
+    assert!(!confirmed().forced);
+    tx_ok(&core, &mut a, &mut txn, "ROLLBACK");
+    assert!(!confirmed().forced);
 }
 
 /// `TO` に名前付きロールを書く形は DDL の段で拒否される（autocommit・Tx 内とも同じ SQLSTATE）。
