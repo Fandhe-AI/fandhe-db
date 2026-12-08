@@ -5452,6 +5452,8 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 
 いずれも SQLSTATE は `0A000`。簡易クエリ・拡張クエリ（Parse／Bind／Execute）・`COPY` の入口で同じ固定文言を返し、名前・存在・件数を含まない。
 Tx は失敗状態になり、部分適用しない。
+例外: 消えた・改名された名前の修飾名（例: CASCADE 後の `SELECT id FROM s0.t`）は名前解決が先に失敗し、`42P01` になる（`qualified_names_after_cascade_and_rename_are_pinned` が固定）。
+また拡張クエリの Parse／Bind 段階では Tx は `InTransaction` のままで、失敗状態になるのは拒否が Execute に達した場合に限る。
 
 | 形 | 固定文言 | 理由 |
 | -- | -------- | ---- |

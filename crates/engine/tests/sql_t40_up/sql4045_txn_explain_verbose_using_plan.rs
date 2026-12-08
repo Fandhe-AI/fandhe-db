@@ -325,7 +325,7 @@ fn verbose_writes_nothing() {
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_stay_fixed_and_do_not_leak() {
-    // removed は #3693、schema_changed は #3700、guarded は #3713。
+    // removed は #3693、guarded は #3713。schema_changed は意図的な拒否。
     let w = base("sql4045-rej");
     let mut op = operator("alice");
     auto(&w, "alice", &mut op, "CREATE ROLE rr");

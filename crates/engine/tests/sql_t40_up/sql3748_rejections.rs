@@ -105,7 +105,6 @@ fn closed_forms_stay_closed_for_the_extended_protocol() {
 
 /// SCHEMA の削除・改名・要素つき作成（`schema_reshaped`）を、`CREATE SCHEMA s` の前後どちらの順で積んでも閉じたまま。
 // intentional: docs/design/explicit-transaction.md
-// 空の DROP と要素つき作成が tracked、RENAME が intentional。
 #[test]
 fn reshaped_in_either_order_stays_closed() {
     let cases: &[(&str, &[&str])] = &[

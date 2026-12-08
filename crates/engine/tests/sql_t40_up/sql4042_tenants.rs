@@ -1,7 +1,7 @@
 //! Tx 内の SCHEMA の DDL（作成・配下への作成・改名・削除）の後の後続文が、他テナント（bob・carol）の同名 SCHEMA・表・型の
 //! 有無で変わらないことと、他テナントの SCHEMA・行を解決・変更しないことの横断固定（SQL-80・TABLE-27 のポインタ、Issue #4042。親 #3700）。
 
-use crate::sql3748_common::{base_world, read, session_for, tx_as, tx_ok};
+use crate::sql3748_common::{auto, base_world, read, session_for, tx_as, tx_ok};
 use crate::sql4038_reshaped::{observe, COPY_TEXT, ENTRIES, SCHEMA_TEXT};
 
 const DDLS: &[&str] = &[
@@ -74,11 +74,34 @@ fn other_tenants_snapshots_are_untouched_by_alices_schema_ddl() {
         "SELECT id, body FROM t",
         "SELECT id, body FROM s.t",
         "SELECT id FROM bobonly.t",
+        "SELECT id, body FROM s0.t",
+        "SELECT id, body FROM s0.n",
+        "SELECT id FROM s9.t",
+        "SELECT 'a'::s0.mood",
+        "SELECT 'a'::s9.mood",
+        "SELECT 1 FROM se.t",
     ];
     for ddl in DDLS {
         let (core, _g) = base_world("sql4042-s", true);
+        // alice の DDL が触る名前（s0・s9・se・s0.n・s0.mood）を bob・carol にも同名で作る。
+        for who in ["bob", "carol"] {
+            for q in [
+                "CREATE SCHEMA s0",
+                "CREATE SCHEMA s9",
+                "CREATE SCHEMA se",
+                "CREATE TABLE s0.t (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO s0.t (id, body) VALUES (1, 'z-other')",
+                "CREATE TABLE s0.n (id BIGINT PRIMARY KEY, body TEXT)",
+                "CREATE TABLE s9.t (id BIGINT PRIMARY KEY, body TEXT)",
+                "CREATE TABLE se.t (id BIGINT PRIMARY KEY, body TEXT)",
+                "CREATE TYPE s0.mood AS ENUM ('a', 'b')",
+                "CREATE TYPE s9.mood AS ENUM ('a', 'b')",
+            ] {
+                auto(&core, who, q);
+            }
+        }
         let bob: Vec<String> = probes.iter().map(|q| read(&core, "bob", q)).collect();
-        let carol = read(&core, "carol", probes[0]);
+        let carol: Vec<String> = probes.iter().map(|q| read(&core, "carol", q)).collect();
         let alice: Vec<String> = ["SELECT id, body FROM t", "SELECT id, body FROM s0.t"]
             .iter()
             .map(|q| read(&core, "alice", q))
@@ -93,7 +116,9 @@ fn other_tenants_snapshots_are_untouched_by_alices_schema_ddl() {
         for (q, b) in probes.iter().zip(&bob) {
             assert_eq!(&read(&core, "bob", q), b, "{ddl}: {q}");
         }
-        assert_eq!(read(&core, "carol", probes[0]), carol, "{ddl}");
+        for (q, c) in probes.iter().zip(&carol) {
+            assert_eq!(&read(&core, "carol", q), c, "{ddl}: {q}");
+        }
         let _ = tx_as(&core, "alice", &mut s, &mut t, "ROLLBACK");
         let after: Vec<String> = ["SELECT id, body FROM t", "SELECT id, body FROM s0.t"]
             .iter()
@@ -102,6 +127,9 @@ fn other_tenants_snapshots_are_untouched_by_alices_schema_ddl() {
         assert_eq!(after, alice, "{ddl}");
         for (q, b) in probes.iter().zip(&bob) {
             assert_eq!(&read(&core, "bob", q), b, "{ddl}: {q}");
+        }
+        for (q, c) in probes.iter().zip(&carol) {
+            assert_eq!(&read(&core, "carol", q), c, "{ddl}: {q}");
         }
     }
 }

@@ -569,7 +569,7 @@ fn schema_elements_after_ddl_are_rejected_fail_closed() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA first"), "3F000");
 }
 
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn statements_after_schema_elements_other_than_schema_ddl_are_rejected() {
     let (core, _g) = new_core("sql3554-schema-elements-gate");

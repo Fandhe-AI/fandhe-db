@@ -492,7 +492,7 @@ fn drop_schema_after_creating_a_table_in_it_is_refused() {
 
 /// 拡張クエリ: SCHEMA 配下の表を作った後の Execute は、Tx 制御と `SET`/`SHOW` 以外を `0A000` にする
 /// （Bind の再解決が重ね見を見ず、未修飾名が `public` の表へ解決されて別の表を変えるのを防ぐ）。
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn extended_execute_after_creating_a_schema_table_is_rejected() {
     let (core, _g) = new_core("sql3607-extended");
