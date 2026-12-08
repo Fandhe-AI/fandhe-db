@@ -618,7 +618,7 @@ struct TxnDdlState {
     /// `u64` を使い切れないが、念のため飽和で止める（飽和しても版を戻す経路は無い）。
     view_epoch: u64,
     /// この Tx で SCHEMA 配下の関係（内部キー `#<id>.<name>`）を作ったか（Issue #3607）。立てた後の閉鎖は、
-    /// SEQUENCE の関数を呼ぶ拡張 Execute・照合の根拠が無い経路（stale の portal・生の `ParsedSql`）に限る（受け皿は #3700）。それ以外の拡張クエリは簡易クエリと同じ範囲で受理する。
+    /// SEQUENCE の関数を呼ぶ拡張 Execute・照合の根拠が無い経路（stale の portal・生の `ParsedSql`）に限る（意図的な拒否）。それ以外の拡張クエリは簡易クエリと同じ範囲で受理する。
     /// `schema_added`・`schema_reshaped` と同じく `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
     schema_relations_created: bool,
     /// この Tx で SCHEMA 配下の ENUM 型（内部キー `#<id>.<name>`）を作ったか（Issue #3609）。`CREATE TABLE` と
@@ -637,7 +637,7 @@ struct TxnDdlState {
     /// `schema_added` の後に、この Tx で作った SCHEMA の配下（内部キー `#<id>.<name>`）へ表・ENUM 型を作ったか
     /// （Issue #3749・#4032。SQL-80・TABLE-27 のポインタ）。簡易クエリの解決は `schema_added` のみの Tx なら共有
     /// write txn から引くため、この印には依らない。拡張クエリの Parse・Bind・Describe も同じ読み取り源（Issue #4033）。
-    /// 印が閉じるのは SEQUENCE の関数を呼ぶ拡張 Execute（受け皿は #3700）。単調に立ち、`ROLLBACK TO`
+    /// 印が閉じるのは SEQUENCE の関数を呼ぶ拡張 Execute（意図的な拒否）。単調に立ち、`ROLLBACK TO`
     /// でも戻さない（安全側。閉じる範囲が増えるだけ。`WriteMarks`・`DdlMarkSnapshot` にも入れない）。
     schema_added_then_populated: bool,
 }

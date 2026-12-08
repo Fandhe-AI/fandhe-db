@@ -696,7 +696,7 @@ fn committed_schema_table_survives_reopen() {
 }
 
 /// 同じ Tx で `CREATE SCHEMA` した直後の SCHEMA 配下の表は作れる（Issue #3749 で受理に変えた。修飾名の SCHEMA 解決と
-/// 作成先の判定は write txn から引く。作成後の後続文は固定文言の `0A000` で閉じる。受け皿は #3700）。COMMIT の後に
+/// 作成先の判定は write txn から引く。作成後の後続文は固定文言の `0A000` で閉じる。意図的な拒否）。COMMIT の後に
 /// 表が現れ、行を読み書きできる。
 #[test]
 fn create_table_right_after_create_schema_in_the_same_tx_is_accepted() {

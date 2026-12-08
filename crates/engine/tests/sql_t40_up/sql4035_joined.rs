@@ -314,7 +314,7 @@ const JOINED: &[&str] = &[
 ];
 
 /// SCHEMA の削除・改名・要素つき作成（`schema_reshaped`）を積んだ Tx は、前後どちらの順でも結合 DML を閉じたままにする。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn reshaped_stays_closed_for_joined_dml() {
     let preludes: &[&[&str]] = &[
@@ -332,7 +332,7 @@ fn reshaped_stays_closed_for_joined_dml() {
 }
 
 /// 追加した SCHEMA の配下へ表を作った後（populated）は、結合 DML とその EXPLAIN を簡易・拡張とも閉じたままにする。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn populated_stays_closed_for_joined_dml() {
     for extended in [false, true] {

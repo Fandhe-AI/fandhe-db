@@ -291,7 +291,7 @@ fn unqualified_names_follow_the_search_path_and_never_touch_the_other_table() {
 }
 
 /// 残す拒否: 列挙外の形は固定文言の `0A000`（populated の後の結合 DML・SCHEMA 以外の DDL）。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn shapes_outside_the_accepted_list_stay_closed() {
     for stmt in [

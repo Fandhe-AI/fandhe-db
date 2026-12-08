@@ -385,7 +385,7 @@ fn extended_copy_after_guarded_ddl_is_still_rejected() {
 
 /// SCHEMA の削除・改名（`schema_reshaped`）の後は拒否のまま。空の SCHEMA を足しただけの Tx は Issue #3748 で受理に変わった
 /// （`sql3748_*` が固定する）。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn extended_copy_after_schema_ddl_is_still_rejected() {
     assert_rejected("schema", &["CREATE SCHEMA sx"], &["DROP SCHEMA sx"], COPY_T);

@@ -521,7 +521,8 @@ fn generation_reuse_does_not_leak_after_rollback() {
 }
 
 /// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。
-// tracked: #3786, #3693, #3700, #3784, #3785
+// tracked: #3786, #3693, #3784, #3785
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn only_this_form_changes_the_mark() {
     let (core, _g) = world("sql3780-keep");

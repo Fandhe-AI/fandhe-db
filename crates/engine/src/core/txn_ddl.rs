@@ -696,7 +696,7 @@ fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS（Issue #4036）も受理する。`CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
-/// （受け皿は #3713・#3700。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
+/// （受け皿は #3713、残りは意図的な拒否。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// 定数 SELECT は、共有 write txn から SCHEMA の実在を引いて受理する（Issue #4037）。
 /// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリの閉鎖は [`check_prepared_portal_after_ddl`] が担い、`COPY` は許可リストを通さず `check_post_ddl_copy` で判定する。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
@@ -851,7 +851,7 @@ pub(super) fn check_post_ddl_statement(
         if !added_only {
             return Ok(());
         }
-        // Issue #4035: 結合 DML とその EXPLAIN は、表・型を作った後（populated）は無条件に閉じる（受け皿は #3700）。
+        // Issue #4035: 結合 DML とその EXPLAIN は、表・型を作った後（populated）は無条件に閉じる（意図的な拒否）。
         // 解決が writer へ移った他の形（Issue #4032）と違い、結合 DML の後置解決は未検証のため fail-closed に残す。
         if txn.ddl_schema_added_then_populated() && is_joined_dml_or_explain(parsed) {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
@@ -918,7 +918,7 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3702: `setval`・`lastval` の実行本体は定義・ACL・存在を共有 write txn から読む（`sql::sequence_fn`）。
         // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SCHEMA 配下や改名先が
         // 確定済みの `RENAME TO`・他の `RENAME`。受け皿は #3693）だけ拒否する。`DROP SEQUENCE`・RESTART の無いオプション変更は
-        // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（#3700）の間だけ拒否する。
+        // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（意図的な拒否）の間だけ拒否する。
         // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。受け皿は #3713）。
         ParsedSql::SequenceFunction(_) => {
             !removed
@@ -1400,7 +1400,7 @@ fn check_prepared_portal_after_ddl_inner(
     // 版が一致する portal は、Parse・Bind・Describe が簡易クエリと同じ読み取り源（write txn と重ね見）で解決済みのため、
     // SCHEMA 配下の関係の作成だけでは閉じない（受理の範囲は `check_post_ddl_statement` が簡易クエリと共有する。Issue #4033）。
     // 未修飾の SEQUENCE 名（`nextval('q')` 等）の実行時の解決は write txn を読まないため、SCHEMA 配下の関係を作った Tx では
-    // 閉じたままにする（`public` の同名の SEQUENCE を進める fail-open を防ぐ。受け皿は #3700）。
+    // 閉じたままにする（`public` の同名の SEQUENCE を進める fail-open を防ぐ。意図的な拒否）。
     let sequence_call_after_creation = (txn.ddl_schema_relations_created()
         || txn.ddl_schema_added_then_populated())
         && prepared.is_some_and(|p| uses_sequence_function(&p.tokens));
@@ -2594,7 +2594,7 @@ impl EngineCore {
                 }
                 // Issue #3549: 索引は ACL・ポリシー・トリガを持たず、実行の読み取り源は writer のため `dropped`
                 // （許可リストは閉じない）。
-                // Issue #3725: SCHEMA 配下の索引の DROP は後続文の受理の拡大（#3693・#3700）に踏み込まず、閉じる側
+                // Issue #3725: SCHEMA 配下の索引の DROP は後続文の受理の拡大（受け皿は #3693）に踏み込まず、閉じる側
                 // （`removed`）に倒す。
                 if in_schema && !outcome.skipped() {
                     txn.mark_ddl_done(true, Vec::new());

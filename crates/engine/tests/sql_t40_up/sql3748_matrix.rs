@@ -213,7 +213,7 @@ fn run_case(entry: Entry, (name, pre, stmt, want): &Case) {
     let oracle = run_world(&label, World::Oracle, entry, &stmts, AFTER);
     let target = run_world(&label, World::Target, entry, &stmts, AFTER);
     // 新 SCHEMA 配下の名前の `42P01` は SQLSTATE まで一致させる。文言は、エラー文言の表示用の逆引き（確定済みカタログの
-    // SCHEMA 名）が未コミットの SCHEMA を知らないため、`s.t` が `t` と出る差がある（名前を増やさず減らす側。受け皿は #3700）。
+    // SCHEMA 名）が未コミットの SCHEMA を知らないため、`s.t` が `t` と出る差がある（名前を増やさず減らす側。意図的な拒否）。
     let code_only = |v: &[String]| -> Vec<String> {
         v.iter()
             .map(|l| match l.split_once('|') {

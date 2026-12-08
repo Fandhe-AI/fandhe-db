@@ -368,7 +368,8 @@ fn verbose_writes_nothing() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3769, #3693, #3700, #3713
+// tracked: #3769, #3693, #3713
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a [&'a str], String);
@@ -397,7 +398,7 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             ],
             format!("{V}{}", SHAPES[0]),
         ),
-        // tracked: #3700
+        // intentional: docs/design/explicit-transaction.md
         ("schema", &[], &["CREATE SCHEMA s1", "DROP SCHEMA s1"], format!("{V}{}", SHAPES[0])),
         // tracked: #3713
         ("guarded", &[], &["CREATE ROLE rx"], format!("{V}{}", SHAPES[4])),

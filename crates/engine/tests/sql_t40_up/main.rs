@@ -207,6 +207,7 @@ mod sql4041_common;
 mod sql4041_oracle;
 mod sql4041_rewind;
 mod sql4041_tenants;
+mod sql4042_tenants;
 mod sql4043_txn_explain_verbose_joined;
 mod sql4044_txn_explain_verbose_cte;
 mod sql4045_txn_explain_verbose_using_plan;

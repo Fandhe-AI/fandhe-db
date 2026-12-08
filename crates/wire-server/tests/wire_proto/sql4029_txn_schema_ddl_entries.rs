@@ -233,7 +233,7 @@ fn psql_style_ddl_commits_and_rolls_back_for_every_form() {
 }
 
 /// 後続の `SELECT`（簡易・DDL の後に Parse した拡張・DDL の前に Parse した拡張）の応答。
-/// 閉じる印の無い DDL は受理（2 行）。索引の作成の後の拡張クエリは固定文言（受け皿 #3700）、`DROP INDEX` の後はどの入口も固定文言、
+/// 閉じる印の無い DDL は受理（2 行）。索引の作成の後の拡張クエリは固定文言（意図的な拒否）、`DROP INDEX` の後はどの入口も固定文言、
 /// `DROP TABLE` の後は表が無い（`42P01`）。
 fn follow_traces(ddl: &str) -> [String; 3] {
     let mut out = Vec::new();

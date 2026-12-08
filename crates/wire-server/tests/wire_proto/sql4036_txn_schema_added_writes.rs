@@ -139,8 +139,8 @@ fn schema_added_tx_accepts_cte_setval_and_ctas_over_the_wire() {
     assert_eq!(count_rows(&mut carol, "SELECT id FROM t LIMIT 100;"), 1);
 }
 
-/// `current_schema()` を内側に持つ CTAS は固定の `0A000`（受け皿は #3700）で、Tx は `E` になる。
-// tracked: #3700
+/// `current_schema()` を内側に持つ CTAS は固定の `0A000`（意図的な拒否）で、Tx は `E` になる。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn schema_function_inside_ctas_stays_closed_over_the_wire() {
     let (core, _g) = new_core();

@@ -234,7 +234,7 @@ fn statements_after_drop_are_closed_and_never_resolve_to_public() {
 /// 取り違え防止: `public.q` を進めた後、`search_path = s, public` の Tx で `s.q` を作り、未修飾 `nextval('q')` を流す。
 /// 簡易クエリは `s.q` に当たり、拡張クエリは閉じる。どちらでも `public.q` は進まない。
 #[test]
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 fn unqualified_nextval_never_advances_public_sequence() {
     for extended in [false, true] {
         for end in ["COMMIT", "ROLLBACK"] {
@@ -290,7 +290,7 @@ fn rollback_and_savepoint_restore_sequence_state() {
 
 /// 同じ Tx の `CREATE SCHEMA` 直後の `CREATE SEQUENCE` は受理を広げず `0A000`。
 #[test]
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 fn create_sequence_right_after_create_schema_stays_closed() {
     let (core, _g) = world("sql4021-after-create-schema");
     let (mut session, mut txn) = begin_session(&core, None);

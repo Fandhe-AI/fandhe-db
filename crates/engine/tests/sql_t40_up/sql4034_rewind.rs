@@ -157,7 +157,7 @@ fn extended_copy_failures_match_the_simple_query() {
 
 /// SEQUENCE の関数を含む `COPY` は、SCHEMA 配下の表を作った Tx の拡張クエリでは閉じたままにする（未修飾の SEQUENCE 名の
 /// 実行時の解決が write txn を読まないため）。
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn extended_copy_with_sequence_function_stays_closed() {
     let (core, _g) = base_world("sql4034-seq", true);

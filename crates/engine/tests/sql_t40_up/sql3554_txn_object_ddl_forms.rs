@@ -548,7 +548,7 @@ fn schema_elements_with_another_owner_are_rejected_even_for_a_role_created_in_th
     rollback(&core, &mut session, &mut txn);
 }
 
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn schema_elements_after_ddl_are_rejected_fail_closed() {
     let (core, _g) = new_core("sql3554-schema-elements-after-ddl");

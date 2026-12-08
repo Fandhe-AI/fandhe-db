@@ -105,7 +105,7 @@ fn creations_match_the_oracle_world() {
     for entry in [Entry::Simple, Entry::Extended] {
         for case in cases() {
             let mut stmts: Vec<&str> = case.stmts.iter().map(|s| s.as_str()).collect();
-            // 拡張クエリは SCHEMA 配下の関係を 1 つ作った後の Execute を閉じる（#3607 の印。受け皿 #3700）。
+            // 拡張クエリは SCHEMA 配下の関係を 1 つ作った後の Execute を閉じる（#3607 の印。意図的な拒否）。
             // 1 つ目の表・型の作成までを比べる（それ以降の拒否は `extended_execute_stays_closed_after_the_first_creation`）。
             if entry == Entry::Extended {
                 if let Some(i) = stmts

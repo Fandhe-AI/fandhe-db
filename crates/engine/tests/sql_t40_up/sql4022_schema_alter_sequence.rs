@@ -326,7 +326,7 @@ fn rollback_and_savepoint_restore_sequence_state() {
 
 /// SCHEMA DDL の後の `ALTER SEQUENCE` は既存の門のまま `0A000`。
 #[test]
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 fn alter_after_schema_ddl_stays_closed() {
     let (core, _g) = world("sql4022-after-schema-ddl");
     let (mut session, mut txn) = begin_session(&core, None);

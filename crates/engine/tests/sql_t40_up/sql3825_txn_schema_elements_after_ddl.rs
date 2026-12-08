@@ -348,7 +348,7 @@ fn rollback_to_savepoint_leaves_no_partial_schema() {
     auto_ok(&core, "alice", "SELECT id FROM w");
 }
 
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn statements_after_creation_stay_closed() {
     let (core, _g) = new_core("sql3825-after");
@@ -373,7 +373,8 @@ fn statements_after_creation_stay_closed() {
     let _ = tx_as(&core, "alice", &mut s, &mut txn, "ROLLBACK");
 }
 
-// tracked: #3693, #3700, #3713
+// tracked: #3693, #3713
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn blocked_prerequisites_keep_a_fixed_message() {
     const STMT: &str = "CREATE SCHEMA s CREATE TABLE c (id BIGINT PRIMARY KEY)";

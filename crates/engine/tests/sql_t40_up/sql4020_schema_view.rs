@@ -223,7 +223,7 @@ fn or_replace_in_schema_stays_closed() {
 
 /// 同じ Tx の `CREATE SCHEMA` 直後の `CREATE VIEW` は受理を広げず `0A000`（#3700）。
 #[test]
-// tracked: #3700
+// intentional: docs/design/explicit-transaction.md
 fn create_view_right_after_create_schema_stays_closed() {
     let (core, _g) = world("sql4020-after-create-schema");
     let (mut session, mut txn) = begin_session(&core, None);
