@@ -4631,7 +4631,7 @@ mod tests {
             .collect()
     }
 
-    /// 種別ごとに、その種別だけが立ち、和（`has_guarded_ddl`）が真になる。
+    /// `is_subset_of` が、全 128 集合の組で素朴な定義（各種別の包含）と一致する。
     #[test]
     fn guarded_marks_subset_matches_naive_definition() {
         let set = |bits: u8| {
@@ -4655,6 +4655,7 @@ mod tests {
         assert_eq!(GuardedMarks::EMPTY, GuardedMarks::default());
     }
 
+    /// 種別ごとに、その種別だけが立ち、和（`has_guarded_ddl`）が真になる。
     #[test]
     fn guarded_kinds_are_marked_independently() {
         for kind in ALL_KINDS {
