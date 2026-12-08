@@ -3269,7 +3269,7 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - 要点: 4 つの文の全確認点・全 poll・既に過ぎた期限で `57014`・部分適用なし・再送一致・基準の世界との一致・3 テナントを固定。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4119 の実装記録」。
 - #3782 の分の一部: `sql4119_public_rename_cancel.rs` で public の表・SEQUENCE の `RENAME TO` の中断掃引を固定。
-- 対象外: 中断の仕組みの変更。世代キャッシュ再利用・改名後の参照文の中断は #4139 で固定した。lib 単体テストのカタログ直接比較は未実施（受け皿の Issue は未起票）。
+- 対象外: 中断の仕組みの変更。世代キャッシュ再利用・改名後の参照文の中断は #4139 で固定した。lib 単体テストのカタログ直接比較は #4140 で固定した。
 
 ### #4139 Tx 内の public の表・SEQUENCE の `RENAME TO` の後の世代キャッシュ再利用と参照文の中断の固定（SQL-80 のポインタ）
 
@@ -3332,3 +3332,12 @@ SQL-80・TABLE-27 のポインタ。`core/schema_elements.rs` の Tx 入口が�
 - テスト: `sql_t40_up/sql4036_*.rs`。受理へ変えた既存の固定（`sql3748_rejections`・`sql3860`・`sql3861`・`sql4032_matrix`・`sql4035_joined`）を更新し、`tracked: #3700`・`#4036` を外した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4036 の実装記録」。
 - 対象外: 結合 DML は #4035、CTAS の拡張クエリ・ACL 主体の行列は #3934、`current_schema()` と表示名は #4037、表・型を作った後の拡張クエリは #4033。
+
+### #4140 SCHEMA 配下の改名・DROP CONSTRAINT の中断の lib テストの全集合一致とカタログ直接比較（SQL-80・TABLE-27 のポインタ）
+
+- テスト: `crates/engine/src/catalog/rename_interrupt_tests.rs` の `orphan_sites::sql_layer_schema_rename_and_drop_constraint_fire_sites`（テストのみの変更。production コードの変更なし）。
+- 確認点の検査を `contains` から全集合の一致（`assert_eq!`）へ変更。
+- 各中断位置で `ROLLBACK TO` した後の Tx 内と、ROLLBACK 後の確定状態のカタログ（表・制約・FK・二次索引・SCHEMA の所属・GRANT・RLS・POLICY・SEQUENCE・トリガ・キー索引の物理表名）が中断前と一致することを固定。世代・カウンタ表は比較から外す。
+- 対照として、比較対象の実在と、完走時にカタログが変わることを確かめる。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 中断の仕組みの変更。public の改名の世代キャッシュは #4139 で固定済み。

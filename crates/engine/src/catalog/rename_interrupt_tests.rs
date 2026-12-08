@@ -1396,7 +1396,10 @@ mod orphan_sites {
     use crate::catalog::trigger::{
         TriggerDef, TriggerEvents, TriggerLevel, TriggerTiming, TRIGGERS_TABLE,
     };
+    use crate::core::EngineCore;
     use crate::interrupt::install_fire_at_nth_check;
+    use crate::sql::transaction::{SessionTransaction, TransactionStatus};
+    use redb::TableHandle;
     use std::collections::BTreeSet;
 
     /// 旧キー `from` の実在する行を複製し、関係名だけを `to` へ書き換えて 5 つのカタログ表へ挿入する。
@@ -1696,8 +1699,170 @@ mod orphan_sites {
         run("ALTER TABLE s.tt RENAME COLUMN m TO m2");
     }
 
-    /// Tx 内の SQL の `RENAME TO`・`DROP CONSTRAINT`（SCHEMA 配下の表。Issue #4025）も確認点を通り、
-    /// 各位置の中断（`57014`）の後に表の名前・制約が元のまま残る。
+    type Snapshot = std::collections::BTreeMap<&'static str, Vec<String>>;
+
+    macro_rules! rows {
+        ($t:expr) => {{
+            let t = $t;
+            let mut v = Vec::new();
+            for e in t.iter().expect("iter") {
+                let (k, val) = e.expect("row");
+                v.push(format!("{:?} => {:?}", k.value(), val.value()));
+            }
+            v
+        }};
+    }
+
+    /// 比較対象のカタログ表を `$sec!(ラベル, 表定義)` の形で並べる。
+    /// 世代・リビジョン・ID のカウンタ表はキャッシュ無効化用の値でカタログの中身ではないので含めない。
+    macro_rules! catalog_sections {
+        ($sec:ident) => {
+            $sec!("catalog", super::super::CATALOG_TABLE);
+            $sec!("index_catalog", super::super::INDEX_CATALOG_TABLE);
+            $sec!("views", super::super::VIEWS_TABLE);
+            $sec!("schemas", crate::catalog::namespace::SCHEMAS_TABLE);
+            $sec!("acl", ACL_TABLE);
+            $sec!("owners", OWNERS_TABLE);
+            $sec!("policies", POLICIES_TABLE);
+            $sec!("row_security", ROW_SECURITY_TABLE);
+            $sec!("sequences", crate::catalog::sequence::SEQUENCES_TABLE);
+            $sec!(
+                "sequence_state",
+                crate::catalog::sequence::SEQUENCE_STATE_TABLE
+            );
+            $sec!("triggers", TRIGGERS_TABLE);
+        };
+    }
+
+    /// 確定状態のカタログ表の全行と redb の全表名（キー索引の物理表を含む）を集める。
+    fn snapshot_read(rt: &redb::ReadTransaction) -> Snapshot {
+        let mut m = Snapshot::new();
+        macro_rules! sec {
+            ($label:expr, $def:expr) => {
+                let rows = match rt.open_table($def) {
+                    Ok(t) => rows!(t),
+                    Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
+                    Err(e) => panic!("{}: {e:?}", $label),
+                };
+                m.insert($label, rows);
+            };
+        }
+        catalog_sections!(sec);
+        let names = rt
+            .list_tables()
+            .expect("list")
+            .map(|h| h.name().to_string())
+            .collect();
+        m.insert("redb_tables", names);
+        m
+    }
+
+    /// 書き込み中の Tx 内のカタログを `snapshot_read` と同じ形で集める（表が無ければ作らず空にする）。
+    fn snapshot_write(wt: &redb::WriteTransaction) -> Snapshot {
+        let mut m = Snapshot::new();
+        let names: Vec<String> = wt
+            .list_tables()
+            .expect("list")
+            .map(|h| h.name().to_string())
+            .collect();
+        macro_rules! sec {
+            ($label:expr, $def:expr) => {
+                let def = $def;
+                let rows = if names.iter().any(|n| n == def.name()) {
+                    rows!(wt.open_table(def).expect("open"))
+                } else {
+                    Vec::new()
+                };
+                m.insert($label, rows);
+            };
+        }
+        catalog_sections!(sec);
+        m.insert("redb_tables", names);
+        m
+    }
+
+    /// SQL 層のテナント（`ctx()`）の SCHEMA `s` 配下の表のカタログキー。
+    fn schema_key_of(core: &EngineCore, name: &str) -> String {
+        let id = core
+            .storage_for_test()
+            .schema_id("tenant-a", "s")
+            .expect("id")
+            .expect("exists");
+        crate::catalog::namespace::RelationKey::InSchema {
+            schema_id: id,
+            name: name.to_string(),
+        }
+        .encode()
+    }
+
+    fn snapshot_committed(core: &EngineCore) -> Snapshot {
+        snapshot_read(&core.storage_for_test().db().begin_read().expect("read"))
+    }
+
+    /// `first_fired_sites` の SAVEPOINT 版。各中断の後に `ROLLBACK TO` して、Tx 内（書き込み側）と
+    /// ROLLBACK 後（確定状態）のカタログが `before` と一致することも確かめる。
+    /// 戻り値は、発火した最初の確認点の集合と、文が完走したときの Tx 内のカタログ。
+    fn fired_sites_leaving_catalog(
+        core: &EngineCore,
+        sql: &str,
+        before: &Snapshot,
+    ) -> (BTreeSet<&'static str>, Snapshot) {
+        use crate::interrupt::take_site_log;
+        let mut session = operator();
+        let mut names = BTreeSet::new();
+        for n in 0..5000u32 {
+            let mut txn = core.new_session_transaction();
+            for q in ["BEGIN", "SAVEPOINT sp"] {
+                core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, q)
+                    .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+            }
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(n);
+            let r = core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, sql);
+            drop(g);
+            let log = take_site_log();
+            let in_txn = |txn: &SessionTransaction| match txn.write_txn() {
+                Some(w) => snapshot_write(w),
+                None => snapshot_committed(core),
+            };
+            match r {
+                Ok(_) => {
+                    let after = in_txn(&txn);
+                    core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK")
+                        .expect("rollback");
+                    return (names, after);
+                }
+                Err(SqlSurfaceError::QueryCanceled { .. }) => {
+                    assert_eq!(txn.status(), TransactionStatus::Failed, "{sql} n={n}");
+                    let fired = log.iter().find(|rec| rec.3).map(|rec| rec.0);
+                    names.extend(fired);
+                    core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK TO sp")
+                        .unwrap_or_else(|e| panic!("{sql} n={n}: ROLLBACK TO: {e:?}"));
+                    assert_eq!(txn.status(), TransactionStatus::InTransaction, "{n}");
+                    assert_eq!(
+                        &in_txn(&txn),
+                        before,
+                        "{sql} n={n} ({fired:?}): catalog changed in the txn"
+                    );
+                    core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK")
+                        .expect("rollback");
+                    assert_eq!(
+                        &snapshot_committed(core),
+                        before,
+                        "{sql} n={n} ({fired:?}): committed catalog changed"
+                    );
+                }
+                Err(e) => panic!("{sql}: probe n={n}: {e:?}"),
+            }
+        }
+        panic!("{sql}: the statement never completed within 5000 checks");
+    }
+
+    /// Tx 内の SQL の `RENAME TO`・`DROP CONSTRAINT`（SCHEMA 配下の表）の中断を固定する。
+    /// - 確認点: 到達する名前付き確認点の全集合と一致する（部分集合では見ない）。
+    /// - 中断後: 各位置で `ROLLBACK TO` した後の Tx 内と ROLLBACK 後の確定状態のカタログ（表・制約・FK・
+    ///   二次索引・SCHEMA の所属・GRANT・RLS・POLICY・SEQUENCE・トリガ・キー索引の物理表名）が中断前と一致する。
+    /// - 対照: 完走時のカタログは中断前と異なる。比較対象が空だと検査が空振りになるため、各表の実在も確かめる。
     #[test]
     fn sql_layer_schema_rename_and_drop_constraint_fire_sites() {
         let (core, _g) = setup("orphan-rename-sql");
@@ -1706,17 +1871,123 @@ mod orphan_sites {
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         };
         run("CREATE SCHEMA s");
-        run("CREATE TABLE s.tt (n INTEGER, CONSTRAINT tt_n CHECK (n < 100))");
+        run("CREATE TABLE s.tt (id BIGINT PRIMARY KEY, n INTEGER, k SERIAL, CONSTRAINT tt_n CHECK (n < 100))");
+        run("CREATE INDEX tt_n_idx ON s.tt (n)");
+        run("CREATE TABLE s.cc (id BIGINT PRIMARY KEY, p BIGINT, CONSTRAINT cc_fk FOREIGN KEY (p) REFERENCES s.tt (id))");
+        run("INSERT INTO s.tt (id, n) VALUES (1, 1) USING OPERATION_ID 'op-tt1'");
+        run("INSERT INTO s.cc (id, p) VALUES (1, 1) USING OPERATION_ID 'op-cc1'");
+        run("GRANT SELECT ON s.tt TO bob");
+        run("ALTER TABLE s.tt ENABLE ROW LEVEL SECURITY");
+        run("CREATE POLICY ps ON s.tt FOR SELECT USING (id > 0)");
         run(
             "CREATE FUNCTION s.f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
         );
         run("CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION s.f()");
-        let fired = first_fired_sites(&core, "ALTER TABLE s.tt RENAME TO uu");
-        assert!(fired.contains("trigger_sweep_4"), "rename: {fired:?}");
-        assert!(fired.contains("ddl_final"), "rename: {fired:?}");
-        let fired = first_fired_sites(&core, "ALTER TABLE s.tt DROP CONSTRAINT tt_n");
-        assert!(fired.contains("ddl_final"), "drop constraint: {fired:?}");
-        // 中断の後も元の名前・制約が残る（毎回 ROLLBACK 済み）。
+
+        let before = snapshot_committed(&core);
+        for section in [
+            "catalog",
+            "index_catalog",
+            "schemas",
+            "acl",
+            "policies",
+            "row_security",
+            "sequences",
+            "triggers",
+        ] {
+            assert!(!before[section].is_empty(), "{section} is empty");
+        }
+        let tt_key = schema_key_of(&core, "tt");
+        let key_index = format!("key_index/{tt_key}/");
+        assert!(
+            before["redb_tables"]
+                .iter()
+                .any(|n| n.starts_with(&key_index)),
+            "no key index table for {tt_key}: {:?}",
+            before["redb_tables"]
+        );
+
+        let (fired, after) =
+            fired_sites_leaving_catalog(&core, "ALTER TABLE s.tt RENAME TO uu", &before);
+        assert_eq!(
+            fired,
+            BTreeSet::from([
+                "acl_sweep_1",
+                "acl_sweep_3",
+                "catalog_scan_1",
+                "catalog_scan_18",
+                "catalog_scan_6",
+                "ddl_final",
+                "key_index_scan_1",
+                "key_index_scan_2",
+                "key_index_scan_5",
+                "ledger_scan_1",
+                "ledger_scan_2",
+                "ledger_scan_3",
+                "ledger_scan_4",
+                "ledger_write_3",
+                "ledger_write_4",
+                "owner_sweep_1",
+                "owner_sweep_3",
+                "owner_sweep_4",
+                "policy_sweep_1",
+                "policy_sweep_3",
+                "policy_sweep_4",
+                "referencing_fks_decode",
+                "referencing_fks_scan",
+                "rename_acl",
+                "rename_children",
+                "rename_index_defs",
+                "rename_key_indexes",
+                "rename_ledgers",
+                "rename_owners",
+                "rename_policies",
+                "rename_row_security",
+                "rename_sequences",
+                "rename_triggers",
+                "rename_views",
+                "row_security_sweep_1",
+                "row_security_sweep_3",
+                "row_security_sweep_4",
+                "rowid_scan_1",
+                "rowid_scan_3",
+                "rowid_scan_4",
+                "sequence_owner_scan_1",
+                "sequence_owner_scan_2",
+                "table_listing_job",
+                "table_listing_ledger",
+                "table_listing_revision",
+                "table_listing_rowid",
+                "trigger_sweep_1",
+                "trigger_sweep_3",
+                "trigger_sweep_4"
+            ]),
+            "rename"
+        );
+        let uu_key = schema_key_of(&core, "uu");
+        assert!(after["catalog"].iter().any(|r| r.contains(&uu_key)));
+        assert!(!after["catalog"]
+            .iter()
+            .any(|r| r.contains(&format!("\"{tt_key}\" =>"))));
+        assert_ne!(after["redb_tables"], before["redb_tables"]);
+
+        let (fired, after) =
+            fired_sites_leaving_catalog(&core, "ALTER TABLE s.tt DROP CONSTRAINT tt_n", &before);
+        assert_eq!(
+            fired,
+            BTreeSet::from([
+                "ddl_final",
+                "key_index_scan_10",
+                "key_index_scan_5",
+                "referencing_fks_decode",
+                "referencing_fks_scan",
+                "required_index_names_scan"
+            ]),
+            "drop constraint"
+        );
+        assert_ne!(after["catalog"], before["catalog"]);
+
+        // 中断の後も元の名前・制約が残り、同じ文が成功する。
         run("ALTER TABLE s.tt DROP CONSTRAINT tt_n");
         run("ALTER TABLE s.tt RENAME TO uu");
     }
