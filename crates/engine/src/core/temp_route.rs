@@ -1863,7 +1863,7 @@ impl EngineCore {
         }
         if is_copy {
             super::txn_ddl::check_prepared_portal_after_ddl(session, txn, prepared, parsed)?;
-            super::txn_ddl::check_post_ddl_copy(txn)?;
+            super::txn_ddl::check_post_ddl_copy(txn, super::txn_ddl::copy_is_to(parsed))?;
             // `dropped` は簡易クエリ（#3773・#3774）と同じ範囲で拡張クエリも受理する（Issue #4046）。宛先の再解決は
             // 下の重ね見の区間で write txn を読み、確定済みカタログへ落とさない（消した関係は `42P01`）。
         }

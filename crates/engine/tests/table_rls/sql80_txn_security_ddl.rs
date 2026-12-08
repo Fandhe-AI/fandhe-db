@@ -273,9 +273,9 @@ fn role_ddl_is_invisible_until_commit_and_commits_without_a_table_footprint() {
     assert_eq!(f.status("t2", &mut carol, "SET ROLE dave"), "42704");
 }
 
-/// 権限・ポリシー・ロール等を積んだ後の後続文は、古い判定で通さず固定文言の `0A000` にする（名前・存在を含めない）。
+/// 権限・ポリシー・ロール等を積んだ後の書き込み系の後続文は、古い判定で通さず固定文言の `0A000` にする（名前・存在を含めない）。
 /// `ROLLBACK TO` で制限が解ける。
-// tracked: #3533
+// tracked: #3533, #4152
 #[test]
 fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
     let f = fx("sql80_sec_guard");
@@ -283,12 +283,14 @@ fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
     f.ok("t1", &mut alice, "CREATE TABLE docs (a TEXT)");
     f.ok("t1", &mut alice, "GRANT SELECT ON docs TO bob");
     let mut messages = Vec::new();
-    for follower in [
-        "SELECT a FROM docs",
-        "SELECT count(*) FROM docs",
-        "INSERT INTO docs (a) VALUES ('x')",
-        "SET ROLE bob",
-    ] {
+    // 権限だけの Tx の読み取りは受理する（Issue #4151）。書き込み・`SET ROLE` は固定文言のまま（書き込みの受け皿は #4152）。
+    for read in ["SELECT a FROM docs", "SELECT count(*) FROM docs"] {
+        let mut txn = f.begin("t1", &mut alice);
+        f.tx_ok("t1", &mut alice, &mut txn, "REVOKE SELECT ON docs FROM bob");
+        f.tx_ok("t1", &mut alice, &mut txn, read);
+        f.tx_ok("t1", &mut alice, &mut txn, "ROLLBACK");
+    }
+    for follower in ["INSERT INTO docs (a) VALUES ('x')", "SET ROLE bob"] {
         let mut txn = f.begin("t1", &mut alice);
         f.tx_ok("t1", &mut alice, &mut txn, "SAVEPOINT s");
         f.tx_ok("t1", &mut alice, &mut txn, "REVOKE SELECT ON docs FROM bob");

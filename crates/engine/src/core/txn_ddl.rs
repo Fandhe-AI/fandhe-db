@@ -575,7 +575,7 @@ pub(super) fn check_post_ddl_describe(
         && (txn.ddl_schema_relations_dropped() || txn.ddl_schema_added_then_populated())
     {
         if is_copy {
-            check_post_ddl_copy(txn)?;
+            check_post_ddl_copy(txn, copy_is_to(parsed))?;
         } else {
             check_post_ddl_statement(session, txn, parsed)?;
         }
@@ -751,8 +751,10 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// 後続文を種別ごとに受理する guarded の種別の集合（空 = 全種別が未結線で、従来どおり拒否）。
 /// 種別を足す PR は、和を見る読み手の監査表（`docs/design/explicit-transaction.md`）を同じ PR で見直す。
 /// `SchemaUsage` は入れない（受理は `ddl_schema_usage_only` と列挙した形だけが決める）。
-/// `Policy` は [`policy_marks_allow`] が列挙した形だけを受理する（Issue #4150。SQL-80・RLS-13 のポインタ）。
-const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::of(GuardedKind::Policy);
+/// `Policy` は [`policy_marks_allow`]、`Privilege` は [`privilege_marks_allow_in`] が列挙した形だけを受理する
+/// （Issue #4150・#4151。SQL-80・SQL-40・RLS-13 のポインタ）。
+const WIRED_GUARDED_KINDS: GuardedMarks =
+    GuardedMarks::of(GuardedKind::Policy).with(GuardedKind::Privilege);
 
 /// 立っている guarded の印がすべて結線済みの種別か。印が無い Tx は真。
 pub(super) fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
@@ -764,6 +766,11 @@ pub(super) fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
 /// read txn を読む形（CTAS・結合 DML・`MERGE`・データ変更 CTE・SEQUENCE 関数・一時表の経路等）は固定文言の `0A000`
 /// のまま（受け皿は #4155）。DDL・Tx 制御・`SET`/`SHOW` は従来どおり受理する。
 fn policy_marks_allow(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
+    ddl_control_or_session_allowed(parsed) || schema_usage_only_allows(session, parsed, temp_routed)
+}
+
+/// DDL・Tx 制御・セキュリティ DDL・セッション変数の `SET`/`SHOW`（結線済みの guarded の許可リストが共通で受理する形）。
+fn ddl_control_or_session_allowed(parsed: &ParsedSql) -> bool {
     match parsed {
         ParsedSql::CreateTable(_)
         | ParsedSql::CreateType(_)
@@ -783,8 +790,42 @@ fn policy_marks_allow(session: &SessionState, parsed: &ParsedSql, temp_routed: b
         | ParsedSql::Transaction(_)
         | ParsedSql::SetTransaction(_) => true,
         other if is_security_ddl(other) => true,
-        ParsedSql::Statement(stmt) if is_session_variable_statement(stmt) => true,
-        other => schema_usage_only_allows(session, other, temp_routed),
+        ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+        _ => false,
+    }
+}
+
+/// `Privilege` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4151。SQL-80・SQL-40 のポインタ）。
+/// 読み取り（最上位の SELECT・`USING PLAN`・SELECT 系の `EXPLAIN`）は、`ddl_privilege_only`（印がちょうど
+/// `{Privilege}`）のときだけ受理する。解決器・USAGE・表の ACL・関数 EXECUTE・COPY の宛先は同じ write txn を読む
+/// （`ddl_acl_writer_wired`）。書き込み系（受け皿は #4152）・列挙外の形と混在（受け皿は #4155）は固定文言の `0A000`。
+fn privilege_marks_allow_in(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+    temp_routed: bool,
+) -> bool {
+    ddl_control_or_session_allowed(parsed)
+        || (txn.ddl_privilege_only() && privilege_read_allows(session, parsed, temp_routed))
+}
+
+fn privilege_read_allows(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
+    if temp_routed {
+        return false;
+    }
+    match parsed {
+        ParsedSql::Statement(Statement::Explain(_)) | ParsedSql::ExplainAnalyze(_) => {
+            explain_allowed_after_ddl(session, parsed)
+        }
+        ParsedSql::ExplainJson(inner) => privilege_read_allows(session, inner, false),
+        ParsedSql::ExplainVerbose(inner) => {
+            matches!(&**inner, ParsedSql::Statement(Statement::Explain(_)))
+                && explain_allowed_after_ddl(session, parsed)
+        }
+        ParsedSql::Statement(stmt) => {
+            !is_session_variable_statement(stmt) && post_ddl_top_level_read_allowed(session, stmt)
+        }
+        _ => false,
     }
 }
 
@@ -942,6 +983,11 @@ pub(super) fn check_post_ddl_statement(
     {
         return Err(after_guarded_ddl_unsupported());
     }
+    if txn.guarded_marks().contains(GuardedKind::Privilege)
+        && !privilege_marks_allow_in(session, txn, parsed, temp_routed)
+    {
+        return Err(after_guarded_ddl_unsupported());
+    }
     let allowed = match parsed {
         // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は受理する（作成先は共有 write txn で解決する）。
         ParsedSql::CreateTable(_) | ParsedSql::CreateType(_) => !schema_changed || added_only,
@@ -1094,11 +1140,20 @@ pub(super) fn check_post_ddl_statement(
 /// 拡張クエリの Execute 経由は、入口の `EngineCore::arm_copy_target` が [`check_prepared_portal_after_ddl`]
 /// （版の照合・SCHEMA 配下の関係の作成・束縛ロール）を通した portal だけがここへ来る（Issue #3723）。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
-pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), SqlSurfaceError> {
+pub(super) fn check_post_ddl_copy(
+    txn: &SessionTransaction<'_>,
+    is_copy_to: bool,
+) -> Result<(), SqlSurfaceError> {
     if !txn.has_ddl() {
         return Ok(());
     }
     if !guarded_marks_all_wired(txn) && !txn.ddl_schema_usage_only() {
+        return Err(after_guarded_ddl_unsupported());
+    }
+    // `Privilege` は `COPY TO`（読み取り）だけ受理する（`COPY FROM` の受け皿は #4152。混在は #4155）。
+    if txn.guarded_marks().contains(GuardedKind::Privilege)
+        && !(txn.ddl_privilege_only() && is_copy_to)
+    {
         return Err(after_guarded_ddl_unsupported());
     }
     // 空の SCHEMA の追加だけの形以外（`check_post_ddl_statement` が早期拒否する形）は閉じる。
@@ -1111,6 +1166,47 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
         ));
     }
     Ok(())
+}
+
+/// 未解決の字句列が `COPY ... TO`（読み取り）の形か（カタログを読む前の判定）。修飾名（`s.t`）も 1 つの関係名として読む。
+/// 読めない形は偽（fail-closed）。
+pub(super) fn copy_tokens_are_to(tokens: &[crate::sql::lexer::Token]) -> bool {
+    use crate::sql::lexer::Token;
+    let Some((_, rest)) = tokens.split_first() else {
+        return false;
+    };
+    if matches!(rest.first(), Some(Token::Punct('('))) {
+        return true;
+    }
+    let after_name = match rest.split_first() {
+        Some((
+            Token::Ident(_)
+            | Token::QualifiedIdent { .. }
+            | Token::QuotedNull(_)
+            | Token::QuotedBoolWord(_),
+            tail,
+        )) => tail,
+        _ => return false,
+    };
+    let after_cols = if matches!(after_name.first(), Some(Token::Punct('('))) {
+        match crate::sql::allowlist::split_parenthesized(after_name) {
+            Ok((_, after)) => after,
+            Err(_) => return false,
+        }
+    } else {
+        after_name
+    };
+    matches!(after_cols.first(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("TO"))
+}
+
+/// `parsed` が永続表への `COPY ... TO`（読み取り）か。`COPY` 以外と一時表の経路の包みは偽。
+pub(super) fn copy_is_to(parsed: &ParsedSql) -> bool {
+    !matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent())
+        && matches!(
+            parsed.peel_session_route(),
+            ParsedSql::Copy(c)
+                if matches!(c.statement(), crate::sql::allowlist::CopyStatement::To(_))
+        )
 }
 
 /// 結線済みの `RENAME TO` を積んだ Tx で、権限ゲートの ACL の読み取り元にする共有 write txn（Issue #3782）。
@@ -1135,7 +1231,7 @@ pub(super) fn renamed_acl_writer<'t>(
 }
 
 /// 権限ゲートの ACL の読み取り元にする共有 write txn の唯一の選択点（Issue #4039）。
-/// 改名済みの Tx（[`renamed_acl_writer`]）か、SCHEMA の USAGE の DDL だけの Tx（`ddl_schema_usage_only`）のとき `Some`。
+/// 改名済みの Tx（[`renamed_acl_writer`]）か、USAGE・権限の DDL だけの Tx（`ddl_acl_writer_wired`。Issue #4151）のとき `Some`。
 pub(super) fn acl_writer_for<'t>(
     txn: &'t SessionTransaction<'_>,
 ) -> Option<&'t redb::WriteTransaction> {
@@ -1143,7 +1239,7 @@ pub(super) fn acl_writer_for<'t>(
         return Some(w);
     }
     if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
-        && txn.ddl_schema_usage_only()
+        && txn.ddl_acl_writer_wired()
     {
         txn.write_txn()
     } else {
@@ -1362,23 +1458,27 @@ pub(super) fn check_extended_enforced_after_ddl(
     check_extended_execute_after_ddl(txn, parsed, false)
 }
 
-/// SCHEMA の USAGE の DDL だけの Tx（`ddl_schema_usage_only`）で、拡張クエリが受理する形か（Issue #4040）。
-/// 簡易クエリの許可リスト（[`schema_usage_only_allows`]）と `COPY` の 1 つの述語を共有し、ゲートが本体より広がらないようにする。
+/// USAGE の DDL だけの Tx（`ddl_schema_usage_only`。Issue #4040）か権限の DDL だけの Tx（`ddl_privilege_only`。Issue #4151）で、
+/// 拡張クエリが受理する形か。簡易クエリの許可リスト（[`schema_usage_only_allows`]・[`privilege_read_allows`]）と `COPY` の
+/// 方向の述語を共有し、ゲートが本体より広がらないようにする。権限の DDL だけの Tx の `COPY` は `COPY TO` だけ。
 /// 一時表の経路の文は包みを外す前に判別して除く（fail-closed）。
 fn usage_only_extended_allows(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
     parsed: &ParsedSql,
 ) -> bool {
-    if !txn.ddl_schema_usage_only() {
-        return false;
-    }
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
     if temp_routed {
         return false;
     }
     let inner = parsed.peel_session_route();
-    matches!(inner, ParsedSql::Copy(_)) || schema_usage_only_allows(session, inner, false)
+    if txn.ddl_schema_usage_only() {
+        matches!(inner, ParsedSql::Copy(_)) || schema_usage_only_allows(session, inner, false)
+    } else if txn.ddl_privilege_only() {
+        copy_is_to(inner) || privilege_read_allows(session, inner, false)
+    } else {
+        false
+    }
 }
 
 /// 拡張クエリの Execute の入口が、Bind 時に解決した準備済み文を持つ portal を DDL 済みの Tx で実行してよいか
@@ -2753,22 +2853,29 @@ mod wired_predicate_tests {
         GuardedKind::Function,
     ];
 
-    /// 結線済みの集合は `{Policy}`。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
+    /// 結線済みの集合は `{Policy, Privilege}`。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
     #[test]
-    fn wired_set_is_policy_only() {
-        assert_eq!(WIRED_GUARDED_KINDS, GuardedMarks::of(GuardedKind::Policy));
+    fn wired_set_is_policy_and_privilege() {
+        assert_eq!(
+            WIRED_GUARDED_KINDS,
+            GuardedMarks::of(GuardedKind::Policy).with(GuardedKind::Privilege)
+        );
     }
 
-    /// 全 128 集合で、述語は「印が `{Policy}` の部分集合」と一致する。
+    /// 全 128 集合で、述語は「印が `{Policy, Privilege}` の部分集合」と一致する。
     #[test]
-    fn predicate_is_subset_of_policy_for_every_set() {
+    fn predicate_is_subset_of_wired_kinds_for_every_set() {
         let path = unique_db_path("wired-predicate");
         let _guard = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
-        let policy_bit = ALL_KINDS
-            .iter()
-            .position(|k| *k == GuardedKind::Policy)
-            .expect("policy kind");
+        let bit_of = |kind: GuardedKind| {
+            ALL_KINDS
+                .iter()
+                .position(|k| *k == kind)
+                .expect("known kind")
+        };
+        let wired_bits =
+            (1u8 << bit_of(GuardedKind::Policy)) | (1u8 << bit_of(GuardedKind::Privilege));
         for bits in 0u8..128 {
             let mut txn = SessionTransaction::new(TransactionLimits::default());
             txn.begin(&storage, &SessionState::default()).unwrap();
@@ -2777,10 +2884,10 @@ mod wired_predicate_tests {
                     txn.mark_ddl_guarded(kind);
                 }
             }
-            let only_policy_or_none = bits & !(1 << policy_bit) == 0;
+            let only_wired_or_none = bits & !wired_bits == 0;
             assert_eq!(
                 guarded_marks_all_wired(&txn),
-                only_policy_or_none,
+                only_wired_or_none,
                 "{bits:#b}"
             );
         }

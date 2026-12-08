@@ -6538,7 +6538,8 @@ impl EngineCore {
         }
     }
 
-    /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ明示 Tx（`ddl_schema_usage_only`）の共有 write txn（Issue #4039）。
+    /// SCHEMA の USAGE または権限の `GRANT`／`REVOKE` だけを積んだ明示 Tx（`ddl_acl_writer_wired`）の共有 write txn
+    /// （Issue #4039・#4151）。
     /// 修飾名の解決・`search_path`・ACL の読み取り元を、この 1 つの write txn にそろえて切り替える契約
     /// （解決器・`path_src`・ACL の一部だけ切り替えると、GRANT の後に偽の `42501`、REVOKE の後に古い ACL で通す fail-open になる）。
     /// それ以外の Tx は `None`。
@@ -6546,7 +6547,7 @@ impl EngineCore {
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
     ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !txn.ddl_schema_usage_only()
+            || !txn.ddl_acl_writer_wired()
         {
             return Ok(None);
         }
@@ -8033,7 +8034,7 @@ impl EngineCore {
     /// CTAS は `schema_added` のみの Tx に限って引く。
     /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
     /// 鍵は印ではなく `schema_added_only` にし、作成の経路が印を立て忘れても fail-open にならない。
-    /// SCHEMA の USAGE の DDL だけの Tx（`ddl_schema_usage_only`。Issue #4039）も同じ writer で引く。
+    /// SCHEMA の USAGE・権限の DDL だけの Tx（`ddl_acl_writer_wired`。Issue #4039・#4151）も同じ writer で引く。
     fn schema_added_path_src<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
         tokens: &[crate::sql::lexer::Token],
@@ -8044,7 +8045,7 @@ impl EngineCore {
             || (crate::sql::allowlist::is_create_table_as_statement(tokens)
                 && !txn.ddl_schema_added_only())
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !(txn.ddl_schema_added_only() || txn.ddl_schema_usage_only())
+            || !(txn.ddl_schema_added_only() || txn.ddl_acl_writer_wired())
         {
             return Ok(None);
         }
@@ -12294,8 +12295,7 @@ impl EngineCore {
     }
 
     /// [`Self::function_acl_scope`] の、拒否集合を引く読み取り元を選べる版。`Writer` は同じ Tx の未 commit の
-    /// GRANT・REVOKE を含み、失敗しても `Latest` へ落ちない。本番の入口は `Latest` だけを渡す。
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// GRANT・REVOKE を含み、失敗しても `Latest` へ落ちない。明示 Tx の入口は `acl_writer_for` が `Some` のとき `Writer` を渡す。
     pub(crate) fn function_acl_scope_src(
         &self,
         ctx: &PolicyContext,
@@ -12517,7 +12517,16 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        let _function_acl_scope = self.function_acl_scope(ctx, session)?;
+        // 権限・USAGE の DDL だけの Tx（`txn_ddl::acl_writer_for`）は、関数 EXECUTE の拒否集合も同じ write txn から引く
+        // （同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
+        let _function_acl_scope = match txn_ddl::acl_writer_for(txn) {
+            Some(w) => self.function_acl_scope_src(
+                ctx,
+                session,
+                crate::sql::privilege_gate::read::AclSource::Writer(w),
+            )?,
+            None => self.function_acl_scope(ctx, session)?,
+        };
         use crate::sql::transaction::{TransactionStatus, TxnControl};
 
         // 永続側の文を包んだ形（世代の検査は公開入口の粗いゲートが済ませている）は中身を実行する。
@@ -20831,7 +20840,15 @@ impl EngineCore {
                 // `dropped` の DROP の後は Issue #3773（`COPY FROM`）・#3774（`COPY TO`）で受理する。
                 // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が版の照合を済ませてからここへ来る（Issue #3723）。
                 // 拡張クエリの `dropped` も同じ範囲で受理する（Issue #4046。入口の `arm_copy_target` が重ね見で宛先を照合する。arm から begin の間に DDL は入らない）。
-                if let Err(e) = txn_ddl::check_post_ddl_copy(txn) {
+                // 方向は字句列だけで判定する（カタログを読む前。一時表を参照する形は永続の権限判定に乗らないため偽に倒す）。
+                let is_copy_to = crate::sql::lexer::tokenize_marked(sql).is_ok_and(|t| {
+                    txn_ddl::copy_tokens_are_to(&t)
+                        && !crate::sql::temp_catalog::tokens_reference_temp(
+                            &t,
+                            session.temp_tables(),
+                        )
+                });
+                if let Err(e) = txn_ddl::check_post_ddl_copy(txn, is_copy_to) {
                     txn.fail();
                     return Err(e);
                 }
@@ -20942,7 +20959,7 @@ impl EngineCore {
                 Some(PathSnap::Read(snap))
             }
             crate::sql::transaction::TxnReadSource::Writer(w)
-                if txn.ddl_schema_added_only() || txn.ddl_schema_usage_only() =>
+                if txn.ddl_schema_added_only() || txn.ddl_acl_writer_wired() =>
             {
                 Some(PathSnap::Writer(w))
             }

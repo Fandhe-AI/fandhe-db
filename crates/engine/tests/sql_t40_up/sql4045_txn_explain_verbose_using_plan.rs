@@ -320,7 +320,7 @@ fn verbose_writes_nothing() {
     assert_eq!(autocommit(&w, q), before);
 }
 
-/// `removed`・`schema_changed`・guarded の Tx の VERBOSE は従来どおり固定文言の `0A000`（表名・列名を含まない）。
+/// `removed`・`schema_changed`・未結線の guarded（権限は Issue #4151 で受理に変わった）の Tx の VERBOSE は従来どおり固定文言の `0A000`（表名・列名を含まない）。
 // tracked: #3693, #3713
 // intentional: docs/design/explicit-transaction.md
 #[test]
@@ -334,7 +334,7 @@ fn remaining_rejections_stay_fixed_and_do_not_leak() {
     for ddl in [
         "ALTER TABLE other RENAME TO other_rn ;; ALTER TABLE other_rn RENAME TO other",
         "CREATE SCHEMA ss CREATE TABLE sst (k INTEGER)",
-        "GRANT SELECT ON other TO rr",
+        "CREATE ROLE rx",
     ] {
         let o = observe_one(&w, "alice", Entry::Simple, &mut s, &[ddl], &[], VERBOSE);
         assert!(o.starts_with("0A000"), "{ddl}: {o}");

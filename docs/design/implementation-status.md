@@ -3371,3 +3371,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: lib（集合・`FORCE` の直接観測）と `sql_t40_up` の `sql3751`・`sql4150_policy_followers`・`sql4150_policy_rejections`（オラクル一致・3 テナント）。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。記録: `docs/design/explicit-transaction.md`「#4150 の実装記録」。
 - 対象外: 権限・トリガ・関数・ロール・所有者の印は #4151〜#4154。
+
+### #4151 Tx 内の GRANT・REVOKE・ALTER DEFAULT PRIVILEGES の後の読み取り系の文を受理する（SQL-80・SQL-40 のポインタ。親 #3713）
+
+- `WIRED_GUARDED_KINDS` を `{Policy, Privilege}` にし、権限の DDL だけの Tx の読み取り（SELECT・SELECT 系 EXPLAIN・COPY TO）を簡易・拡張・COPY で受理する。解決器・USAGE・表の ACL・COPY の宛先は `ddl_acl_writer_wired` の 1 つの述語で同じ write txn を読み、REVOKE の後に古い ACL で通らない。書き込み系は #4152、混在・列挙外の形は #4155 で固定文言の `0A000` のまま。
+- 記録: `docs/design/explicit-transaction.md`「#4151 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。

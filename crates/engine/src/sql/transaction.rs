@@ -831,6 +831,11 @@ impl GuardedMarks {
         GuardedMarks(kind.bit())
     }
 
+    /// `self` に `kind` を足した集合（const の文脈で使う）。
+    pub(crate) const fn with(self, kind: GuardedKind) -> GuardedMarks {
+        GuardedMarks(self.0 | kind.bit())
+    }
+
     pub(crate) fn contains(self, kind: GuardedKind) -> bool {
         self.0 & kind.bit() != 0
     }
@@ -2293,8 +2298,26 @@ impl<'e> SessionTransaction<'e> {
     /// 後続文の USAGE・ACL・SCHEMA 解決を write txn 上で判定してよいのはこの形だけ。
     /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
     pub(crate) fn ddl_schema_usage_only(&self) -> bool {
+        self.ddl_guarded_only(GuardedKind::SchemaUsage)
+    }
+
+    /// 積んだ DDL がオブジェクトの権限（`GRANT`／`REVOKE`・`ALTER DEFAULT PRIVILEGES`）だけの Tx か（Issue #4151）。
+    /// 後続文の読み取りを ACL ごと write txn 上で判定してよい形。
+    /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
+    pub(crate) fn ddl_privilege_only(&self) -> bool {
+        self.ddl_guarded_only(GuardedKind::Privilege)
+    }
+
+    /// 解決器・`search_path`・ACL・COPY の宛先の読み取り元を共有 write txn へそろえてよい Tx か
+    /// （USAGE の DDL だけ、または権限の DDL だけ）。読み取り元の選択点はすべてこの 1 つの述語を使う。
+    pub(crate) fn ddl_acl_writer_wired(&self) -> bool {
+        self.ddl_schema_usage_only() || self.ddl_privilege_only()
+    }
+
+    /// 印がちょうど `{kind}` で、他の DDL（関係・SCHEMA・型・関数・改名・DROP）を積んでいない Tx か。
+    fn ddl_guarded_only(&self, kind: GuardedKind) -> bool {
         matches!(&self.state, TxnState::Active(_))
-            && self.guarded_marks().only(GuardedKind::SchemaUsage)
+            && self.guarded_marks().only(kind)
             && !self.has_relation_ddl()
             && !self.ddl_schema_changed()
             && !self.ddl_removed()
@@ -4731,6 +4754,34 @@ mod tests {
         assert!(!txn.ddl_schema_usage_only());
         txn.mark_schema_added();
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
+    }
+
+    /// `ddl_privilege_only` は `{Privilege}` だけのときに真で、他の印・DDL が混ざると偽。`ddl_acl_writer_wired` は 2 形の和。
+    #[test]
+    fn privilege_only_requires_exactly_that_mark() {
+        let (storage, _guard) = open_test_storage("privilege-only");
+        let (mut txn, mut ss) = explicit_txn(&storage);
+        assert!(!txn.ddl_privilege_only());
+        assert!(!txn.ddl_acl_writer_wired());
+        txn.savepoint("a", &ss).unwrap();
+        txn.mark_ddl_guarded(GuardedKind::Privilege);
+        assert!(txn.ddl_privilege_only());
+        assert!(!txn.ddl_schema_usage_only());
+        assert!(txn.ddl_acl_writer_wired());
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        assert!(!txn.ddl_privilege_only());
+        for other in ALL_KINDS.iter().filter(|k| **k != GuardedKind::Privilege) {
+            txn.mark_ddl_guarded(GuardedKind::Privilege);
+            txn.mark_ddl_guarded(*other);
+            assert!(!txn.ddl_privilege_only(), "{other:?}");
+            txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        }
+        txn.mark_ddl_guarded(GuardedKind::Privilege);
+        txn.mark_ddl_started();
+        assert!(!txn.ddl_privilege_only());
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        txn.mark_ddl_guarded(GuardedKind::SchemaUsage);
+        assert!(txn.ddl_acl_writer_wired());
     }
 
     /// 印は `ActiveTxn` と寿命を共にし、ROLLBACK の後の次の Tx には持ち越されない（COMMIT は writer が要るため結合側）。

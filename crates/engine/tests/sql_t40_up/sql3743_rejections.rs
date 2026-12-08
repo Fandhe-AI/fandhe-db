@@ -48,7 +48,7 @@ const REMOVED_CLOSED: (&str, &str) = (
     "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed]",
 );
 const GUARDED_CLOSED: (&str, &str) = (
-    "GRANT SELECT ON other TO rr",
+    "CREATE ROLE rx",
     "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet [Failed]",
 );
 
@@ -87,7 +87,7 @@ fn removed_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
     assert_fixed_rejection(REMOVED_CLOSED);
 }
 
-/// `guarded`（権限・ポリシー・ロール・トリガの DDL）の Tx の `USING PLAN` は従来どおり固定文言の拒否。
+/// 未結線の `guarded`（ロール・トリガ等の DDL。権限は Issue #4151 で受理に変わった）の Tx の `USING PLAN` は従来どおり固定文言の拒否。
 // tracked: #3713
 #[test]
 fn guarded_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
