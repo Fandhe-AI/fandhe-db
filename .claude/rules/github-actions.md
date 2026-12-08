@@ -17,7 +17,7 @@ CI は PR ごとに走るため、遅いジョブはそのまま開発速度の�
 ## runner 方針
 
 - 本リポは **public**。runner は GitHub ホステッド（`ubuntu-latest`）を既定とする
-- 例外 1: `detect-features.yml` の `detect-apple` は `macos-latest`（Apple Silicon 実機での feature 検出が目的の OS 要件）
+- 例外 1: `detect-features.yml` の `detect-apple` は `macos-latest`（Apple Silicon 実機での feature 検出が目的の OS 要件）。PR では起動せず、main への push と `workflow_dispatch` だけで実行する（2026-12-08 の利用者の決定。PR の CI は ubuntu だけにする。PR で検査ゼロになるのは受容済み）
 - 例外 2（組織承認済み。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）: `ai-review.yml` が呼ぶ reusable workflow
   （`ai-review-multi.yml`）の review ジョブ（provider: codex・antigravity と、gate の外の local LLM）は、provider ごとの self-hosted の専用 runner
   （非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）。
@@ -48,8 +48,8 @@ branch protection（classic）は未設定。主なジョブ名:
 | `ci.yml` の reusable（lint-docs） | `lint-docs / markdownlint`・`lint-docs / yamllint`・`lint-docs / editorconfig-checker`・`lint-docs / commitlint`・`lint-docs / lint-docs-complete`（集約） |
 | `ci.yml` の reusable（rust-ci） | `rust-ci / cargo fmt --check`・`rust-ci / cargo clippy`・`rust-ci / cargo test`・`rust-ci / cargo deny check`・`rust-ci / rust-base-ci-complete`（集約） |
 | `ai-review.yml` | `skip-guard`・`ai-review / ai-review-gate`（集約。ruleset では App ID 15368 に束縛） |
-| `detect-features.yml` | `detect-changes`・`detect-apple` |
 
+- `detect-features.yml` は PR で起動せず PR の HEAD に check-run が出ないため、必須チェックに入れない（2026-12-08 に利用者の承認で `detect-changes`・`detect-apple` を外した。入れると全 PR が pending のままマージ不能になる）
 - **ジョブ名（reusable は `<呼び出しジョブ ID> / <内部ジョブ名>`）を変えると必須チェックが pending のままマージ不能になる**。
   改名・削除・追加は ruleset 側の更新が必要なため、PR 本文に「ユーザー判断事項」として明記する（ruleset は Claude が変更しない。
   例外は、ユーザー（オーナー）がチェック名を明示して承認した必須チェック名の**追加**だけ。その名前の check が main の push の run で
@@ -106,9 +106,10 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
 - `concurrency`: group は `${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}`（PR 番号を含める。head_ref のみだと fork 間で同名ブランチの別 PR が cancel し合う）。
   `ci.yml` の `cancel-in-progress` は PR と main への push（`${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}`）。
   main は squash だけの一直線の履歴で最新の commit を必ず全体検査し、最新の run が赤なら `main-red-notify.yml` が Issue で知らせる（組織の CI 方針 Fandhe-AI/actions#227）。
-  release・schedule・`workflow_dispatch`・Issue を書き込む workflow（`release.yml`・`sync-issue-behavior-ids.yml`・`update-external.yml`）は cancel しない
+  release・schedule・`workflow_dispatch`・Issue を書き込む workflow（`release.yml`・`sync-issue-behavior-ids.yml`・`update-external.yml`）は cancel しない。
+  `detect-features.yml`（main への push と `workflow_dispatch` だけ）は `cancel-in-progress: false`（実行 1 本＋最新 1 本の待ち。連続マージでも実行中の commit の macOS の結果を残す。2026-12-08 の利用者の決定）
 - **必須チェックを含む workflow に workflow 単位の `paths` / `paths-ignore` を付けない**（対象外 PR で check が生成されず pending のままマージ不能になる）。
-  ジョブ内で変更検知する場合は `detect-features.yml` の `detect-changes` と同型にする（PR の変更ファイル一覧 API で判定し、失敗は fail-closed で「変更あり」）
+  ジョブ内で変更検知する場合は、PR の変更ファイル一覧 API で判定し、取得失敗・件数の不一致（3000 件以上を含む）は fail-closed で「変更あり」とし、rename は旧パスも照合する（2026-12-08 に消した `detect-features.yml` の旧 `detect-changes` と同型）
 - **検証ジョブの skip 化・弱体化は AGENTS.md「CI・ワークフローの改変」で P1 扱い**。docs のみの PR で `ci.yml` の独立ジョブを省略する案
   （`ci-changes` ジョブ + `if:`）は codex review が P1 として指摘したため採用していない。導入するには AGENTS.md の例外をオーナーが先に合意すること。
   同様に既存の workflow のジョブへの `permissions` の追加（`pull-requests: read` 等）も P1 のため、既存の `contents: read` の範囲で実現する

@@ -6,10 +6,10 @@ name: main-red-notify
 # workflow ごとに別のジョブ。判定は起動元の run ではなく、監視する workflow の main への push の最新の run で
 # 行う。新しい push に置き換えられた run の結果は通知しない）。
 # success 以外は failure・cancelled・timed_out・skipped なども起票する（入力で抑止できない）。
-# detect-features の push の run が全体で skipped にならない根拠: `detect-changes` には `if` が無く必ず動き、
-# push では `changed=true` を返すので `detect-apple` も動く。
+# detect-features の push の run が全体で skipped にならない根拠: `detect-apple` には `if` が無く、push では必ず動く。
 # 監視先は組織の CI 方針 Fandhe-AI/actions#227 の「main の全体検査と、失敗時の通知」の対象（PR で省くことが
-# ある検査を main で全体実行する workflow）。それ以外の workflow を足すときは AGENTS.md の例外を先に変える。
+# ある検査、または PR では起動しない検査〔detect-features。2026-12-08 から〕を main で全体実行する
+# workflow）。それ以外の workflow を足すときは AGENTS.md の例外を先に変える。
 #
 # ci.yml のジョブではなく workflow_run の別 workflow にしている理由: workflow_run は既定ブランチの
 # workflow 定義だけが起動し、check-run も既定ブランチの commit に付くため、PR の HEAD に required 外の
