@@ -101,11 +101,11 @@ fn other_tenants_never_show_up_and_are_never_touched() {
 }
 
 /// 残す拒否は固定文言の `0A000`（名前・存在・件数を含まない）。Tx は `Failed` になり、状態は残らない。
-// tracked: #4037, #3700
+// tracked: #3700
 #[test]
 fn forms_that_stay_closed_are_rejected_with_the_fixed_message() {
     for stmt in [
-        // `current_schema()` 系は確定済みカタログの古い答えを返さないよう拒否する（受け皿は #4037）。
+        // `current_schema()` 系は確定済みカタログの古い答えを返さないよう拒否する（受け皿は #3700）。
         "CREATE TABLE dst AS SELECT current_schema() AS c",
         "CREATE TABLE dst AS SELECT current_schemas(false)::text AS c",
         // 一時表の CTAS。

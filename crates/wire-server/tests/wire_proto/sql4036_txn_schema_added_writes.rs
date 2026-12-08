@@ -139,8 +139,8 @@ fn schema_added_tx_accepts_cte_setval_and_ctas_over_the_wire() {
     assert_eq!(count_rows(&mut carol, "SELECT id FROM t LIMIT 100;"), 1);
 }
 
-/// `current_schema()` を内側に持つ CTAS は固定の `0A000`（受け皿は #4037）で、Tx は `E` になる。
-// tracked: #4037
+/// `current_schema()` を内側に持つ CTAS は固定の `0A000`（受け皿は #3700）で、Tx は `E` になる。
+// tracked: #3700
 #[test]
 fn schema_function_inside_ctas_stays_closed_over_the_wire() {
     let (core, _g) = new_core();
