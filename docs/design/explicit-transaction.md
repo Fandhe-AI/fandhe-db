@@ -4868,7 +4868,7 @@ DDL 済みの Tx での受理と、上の申し送りの修正は #3701 の子�
 - 門（writer を取る前）: 関数の DDL・`guarded`・`removed`・SCHEMA の DDL の後は固定文言の `0A000`。述語は `view_precheck_blocked` に寄せ、`CreateView` の腕と共有する。
 - DDL を積んでいない Tx は従来どおり確定済みカタログで検査する（#3728 の D2）。
 - 積んだ後の判定順（すべて `mark_ddl_started` の前。`replace_view_after_ddl`）:
-  - writer 取得 → 作成先の再判定 → 列別名 → 旧定義と循環（`42P17`）→ 本文（新旧）が matview を指すかの拒否 → 宣言検査 → 計画（`plan_replace_view_src(Some(w))`。`42P16`）。
+  - writer 取得 → 作成先の再判定 → 旧定義の取得と本文（新旧）が matview を指すかの拒否 → 列別名 → 循環（`42P17`）→ 宣言検査 → 計画（`plan_replace_view_src(Some(w))`。`42P16`）。
   - 計画と置換が同じ write txn を読むため、CAS・指紋の食い違いは起きない。起きたら `XX000`。
 - 本文（新旧）がビューを指す形は #3826 で受理した。matview を指す形は固定文言の `0A000`（受け皿は #3533）。
 - 印: 置換、または同じ Tx で消した名前の再作成は `removed` に倒す（`reuses_dropped_name`）。後続の読み取りの受理は #3693。
