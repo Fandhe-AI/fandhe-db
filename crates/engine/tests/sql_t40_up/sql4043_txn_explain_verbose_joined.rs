@@ -355,7 +355,7 @@ fn verbose_writes_nothing_and_leaves_the_ledger_unused() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3533, #3784, #3713
+// tracked: #3691, #3533, #3693, #3713
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
@@ -383,14 +383,14 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             ADD_EXTRA,
             format!("{V}UPDATE t SET body = vw.body FROM vw WHERE t.id = vw.id"),
         ),
-        // tracked: #3784
+        // tracked: #3693
         (
             "removed-join",
             &["CREATE SEQUENCE q"],
             "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
             format!("{V}{jd}"),
         ),
-        // tracked: #3784
+        // tracked: #3693
         (
             "removed-merge",
             &["CREATE SEQUENCE q"],

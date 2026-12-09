@@ -924,7 +924,12 @@ fn retaking_a_dropped_view_name_is_strict_and_leaves_no_old_acl_after_commit() {
         let (core, _g2) = acl_world(&format!("sql3720-rt-txn-{label}"), "granted", false);
         let pre = ["DROP VIEW v", create];
         let (r, _) = run_obs(&core, &obs(OWN, &pre, "SELECT id FROM u"));
-        assert!(matches!(r, Resp::Err("0A000", _)), "{label}: {r:?}");
+        if matches!(label, "view" | "index") {
+            // 消したビューの名前のビュー・索引としての作り直しは Issue #3784 で受理した（`sql3784_acl.rs`）。
+            assert_eq!(r, id_rows(&[1]), "{label}");
+        } else {
+            assert!(matches!(r, Resp::Err("0A000", _)), "{label}: {r:?}");
+        }
         let script = txn_script(&core, OWN, &["BEGIN", "DROP VIEW v", create, "COMMIT"]);
         assert_eq!(script[3], Resp::Done("Commit".into()), "{label}");
         assert_eq!(dump_of(&core, "alice"), dump_of(&base, "alice"), "{label}");

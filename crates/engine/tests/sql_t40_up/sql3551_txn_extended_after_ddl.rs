@@ -1254,10 +1254,11 @@ fn parse_time_baseline_columns_do_not_outlive_a_rolled_back_definition() {
     }
 }
 
-/// DROP の後に同名の表を作り直した Tx（`removed`）の拡張クエリは、簡易クエリと同じく `0A000` で拒否する。
+/// DROP の後に同名の表を作り直した Tx（`recreated`。Issue #3784）の拡張クエリは、簡易クエリと同じく新しい表を読む。
+/// 種類の違う取り直し（表 → ビュー。`removed`）は両経路とも `0A000` で拒否する。
 #[test]
-// tracked: #3533
-fn extended_statement_after_drop_and_recreate_of_the_same_name_is_rejected() {
+// tracked: #3693
+fn extended_statement_after_drop_and_recreate_of_the_same_name_follows_simple_query() {
     let (core, _guard) = new_core("sql3551-recreate");
     let mut session = session_for("alice");
     let mut txn = core.new_session_transaction();
@@ -1274,12 +1275,38 @@ fn extended_statement_after_drop_and_recreate_of_the_same_name_is_rejected() {
         &mut txn,
         "SELECT id FROM t",
     ));
-    assert_eq!(simple_code, Err("0A000"));
+    assert_eq!(simple_code, Ok(()));
+    assert_eq!(
+        code(ext(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "SELECT id FROM t",
+            &[]
+        )),
+        Ok(())
+    );
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // 種類の違う取り直し（表 → ビュー）は閉じたまま。
     let mut txn2 = core.new_session_transaction();
     let mut session2 = session_for("alice");
     simple_ok(&core, "alice", &mut session2, &mut txn2, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session2,
+        &mut txn2,
+        "CREATE TABLE w (id BIGINT PRIMARY KEY)",
+    );
     simple_ok(&core, "alice", &mut session2, &mut txn2, "DROP TABLE t");
-    simple_ok(&core, "alice", &mut session2, &mut txn2, CREATE_T);
+    simple_ok(
+        &core,
+        "alice",
+        &mut session2,
+        &mut txn2,
+        "CREATE VIEW t AS SELECT id FROM w",
+    );
     assert_eq!(
         code(ext(
             &core,
@@ -1853,7 +1880,8 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
     let setups: [&[&str]; 3] = [
         &["ALTER TABLE t ADD COLUMN extra TEXT"],
         &["DROP TABLE u"],
-        &["DROP TABLE t", CREATE_T],
+        // 種類の違う取り直し（表 → ビュー）。同じ種類の作り直しは Issue #3784 で受理した（`sql3784_matrix.rs`）。
+        &["DROP TABLE t", "CREATE VIEW t AS SELECT id FROM u"],
     ];
     let statements = [
         "EXPLAIN SELECT id FROM t",
@@ -1887,9 +1915,10 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
                 (1, "EXPLAIN INSERT INTO t (id, body) SELECT id, body FROM u"),
                 Err("42P01"),
             ),
+            // 挿入先がビューの名前（表 → ビューの取り直し）のため、解析段が `0A000` の前に `42P01` を返す。
             (
                 (2, "EXPLAIN INSERT INTO t (id, body) SELECT id, body FROM u"),
-                Err("0A000"),
+                Err("42P01"),
             ),
             ((1, "EXPLAIN ANALYZE SELECT id FROM t"), Ok(())),
             ((1, "EXPLAIN (FORMAT JSON) SELECT id FROM t"), Ok(())),

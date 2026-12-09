@@ -3443,3 +3443,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - Describe の 3 経路と Parse の基準列を、INSTEAD OF トリガ・ビュー定義・基表スキーマとも共有 write txn から導く形にそろえ（`describe_view_write`）、`simple_query_only_after_ddl_form` を `false` に戻した。writer を返さない Tx・INSTEAD OF のビューは固定文言の `0A000` のまま。
 - テスト: engine・wire-server の `sql3975_txn_view_write_extended`、`sql3974_matrix`・`sql3769_matrix` の拡張クエリの入口。記録: `docs/design/explicit-transaction.md`「#3975 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: INSTEAD OF の発火・結合 DML のビュー対象は #3691。
+
+### #3784 DDL 済みの Tx で消した名前の同じ種類の作り直しの後の参照を受理する（SQL-80 のポインタ。親 #3693）
+
+- 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
+- テスト: engine の `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`。記録: `docs/design/explicit-transaction.md`「#3784 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う取り直し・改名絡みは #3693、自動名は #3785、matview は #3786。

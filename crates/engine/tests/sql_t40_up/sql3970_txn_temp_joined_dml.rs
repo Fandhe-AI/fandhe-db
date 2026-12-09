@@ -366,7 +366,7 @@ fn mixed_and_operation_id_forms_stay_rejected_like_autocommit() {
 }
 
 // 閉じたままの Tx: removed・schema_changed・guarded の後は、一時表だけの形も固定文言の `0A000`。
-// tracked: #3784, #3713
+// tracked: #3693, #3713
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_transactions_keep_rejecting_temp_only_forms() {

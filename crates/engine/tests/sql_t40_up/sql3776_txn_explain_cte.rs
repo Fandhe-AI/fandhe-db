@@ -289,10 +289,7 @@ fn verbose_of_cte_routes_agrees_with_committed_world() {
 // tracked: #3693
 #[test]
 fn removed_state_stays_fixed_0a000_regardless_of_existence() {
-    let removed = [
-        "DROP TABLE u",
-        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
-    ];
+    let removed = ["DROP TABLE u", "CREATE VIEW u AS SELECT id FROM t"];
     let mut messages = Vec::new();
     for sql in [
         // 対象が有る（t）場合と無い場合で文言が一致する。
