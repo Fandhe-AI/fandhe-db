@@ -143,12 +143,10 @@ impl EngineCore {
         Ok(hit)
     }
 
-    /// Describe（拡張クエリの Bind・Describe）用: セッション自身のテナントの scope に該当イベントの INSTEAD OF
-    /// トリガがあるビューなら、`RETURNING` なしの文として列メタ無しで受理してよい（`true`）。`RETURNING` 付きは
-    /// 未対応形として固定文言の `0A000`。トリガが無い、またはテナントが未束縛なら `false`（従来どおり自動書き換えの
-    /// 判定へ進み、自動更新不可は `55000`）。判定は呼び出しセッション自身の scope だけで行い、他テナントの定義に
-    /// 依存しない。`in_txn` が `Some`（DDL 済みの Tx）なら共有 write txn から読み、該当があれば Execute と同じ
-    /// 固定文言の `0A000` を `RETURNING` の有無を問わず返す。テナント未束縛は `0A000`（fail-closed）。
+    /// Describe 用: セッション自身のテナントの scope に該当イベントの INSTEAD OF トリガがあるビューか判定する。
+    /// - 戻り値: `true` は `RETURNING` なしの文として列メタ無しで受理。トリガ無し・テナント未束縛は `false`（自動書き換えの判定へ）
+    /// - エラー: `RETURNING` 付きは `0A000`。`in_txn` が `Some`（DDL 済みの Tx）は共有 write txn から読み、該当すれば有無を問わず `0A000`
+    /// - 他テナントの定義には依存しない
     pub(super) fn describe_view_instead_of(
         &self,
         session: &SessionState,

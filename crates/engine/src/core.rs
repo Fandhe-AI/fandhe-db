@@ -8031,12 +8031,10 @@ impl EngineCore {
         }
     }
 
-    /// Issue #3975（TABLE-43・SQL-80 のポインタ）: DDL 済みの Tx の永続ビュー書き込みの Describe 用の解決。
-    /// `Some(結果)` なら writer 束縛の結果をそのまま返す。`None` はビュー書き込みでない（または DDL 済みでない・一時側）ので
-    /// 従来経路へ進む。DDL 済みの Tx で writer が無い（`removed`・`schema_changed`・`guarded`）文は、確定済みカタログへ
-    /// 落とさず固定文言の `0A000` にする（fail-closed）。`check_post_ddl_statement` が受理する状態は、すべて
-    /// [`Self::insert_select_writer`] が writer を返す状態に含まれる。INSTEAD OF トリガ・ビュー定義・基表スキーマは
-    /// Execute と同じく共有 write txn から読む。書き込み・台帳・世代キャッシュへの登録は行わない（V4）。
+    /// Issue #3975（TABLE-43・SQL-80）: DDL 済みの Tx の永続ビュー書き込みの Describe 用の解決。
+    /// - 戻り値: `Some(結果)` は writer 束縛の結果。`None` は従来経路へ進む（ビュー書き込みでない・DDL 済みでない・一時側）
+    /// - エラー: writer が無い状態（`removed`・`schema_changed`・`guarded`）は確定済みカタログへ落とさず固定文言の `0A000`（fail-closed）
+    /// - 読み取り: INSTEAD OF トリガ・ビュー定義・基表スキーマは Execute と同じく共有 write txn から読み、書き込みは行わない
     fn describe_view_write_in_txn_writer(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -8060,10 +8058,9 @@ impl EngineCore {
         Some(self.describe_view_write(session, stmt, Some(write_txn)))
     }
 
-    /// ビュー書き込みの `RETURNING` 列メタ（無ければ `None`）。`writer` が `Some` なら INSTEAD OF トリガ・ビュー定義・
-    /// 基表スキーマを共有 write txn から、`None` なら確定済みカタログから読む（同じ導出を 1 か所に保つ）。
-    /// INSTEAD OF トリガを持つビューは、writer 側（DDL 済みの Tx）では `RETURNING` の有無を問わず固定文言の `0A000`
-    /// （Execute と同じ）、確定済み側では `RETURNING` なしだけ列メタ無しで受理する（[`Self::describe_view_instead_of`]）。
+    /// ビュー書き込みの `RETURNING` 列メタ（無ければ `None`）。
+    /// `writer` が `Some` なら INSTEAD OF トリガ・ビュー定義・基表スキーマを共有 write txn から、`None` なら確定済みカタログから読む。
+    /// INSTEAD OF トリガ付きビューの扱いは [`Self::describe_view_instead_of`]。
     fn describe_view_write(
         &self,
         session: &crate::sql::mode::SessionState,
