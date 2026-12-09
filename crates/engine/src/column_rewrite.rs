@@ -370,7 +370,8 @@ pub(crate) fn backfill_generated_column_in_txn(
 /// 全可視性の既存行へ採番を埋め戻す（`catalog::sequence::add_column_with_implicit_sequence_in_txn` が、列を
 /// カタログへ足した後に同一 write txn 内で呼ぶ）。TABLE-5 の O(1)（fast default）の例外で、行を書き直す。
 ///
-/// 値は行ストアのキー順 `(tenant, rowid)` に `numbering`（テナントごとに START から数える）が振る。
+/// 値は行ストアのキー順 `(tenant, rowid)` に `numbering`（採番源。暗黙 SEQUENCE はテナントごとに START から、
+/// 既存 SEQUENCE は各テナントの現在位置から）が振る。
 /// [`backfill_generated_column_in_txn`] と同じく共有資源への DDL のため `PolicyContext` で絞らず、エラーは
 /// 値・テナント・行 id を含まない固定文言にする。NO CYCLE の上限到達は `2200H`、行サイズ超過は `54000`
 /// （いずれも [`ConversionOutcome::Failed`]。呼び出し元は commit せず txn を破棄する）。変更ログに捕捉される
@@ -382,7 +383,7 @@ pub(crate) fn backfill_serial_column_in_txn(
     old_schema: &TableSchema,
     new_schema: &TableSchema,
     new_index: usize,
-    numbering: &mut crate::catalog::sequence::BackfillNumbering,
+    numbering: &mut dyn crate::catalog::sequence::BackfillNumberSource,
 ) -> Result<ConversionOutcome, CatalogError> {
     use crate::catalog::sequence::AllocError;
     let row_table_name = user_rows_table_name(table_name);
@@ -450,8 +451,17 @@ pub(crate) fn backfill_serial_column_in_txn(
                         SqlSurfaceError::SequenceGeneratorLimitExceeded { ascending },
                     ))
                 }
+                Err(AllocError::TooManyCursors) => {
+                    return Ok(ConversionOutcome::Failed(
+                        SqlSurfaceError::payload_too_large("too many sequences"),
+                    ))
+                }
+                Err(AllocError::Poisoned) => {
+                    return Ok(ConversionOutcome::Failed(SqlSurfaceError::Internal {
+                        detail: "sequence allocator unavailable".to_string(),
+                    }))
+                }
                 Err(AllocError::Catalog(e)) => return Err(e),
-                Err(_) => return Err(corrupt("failed to number existing rows")),
             };
             // 列型へ収める。暗黙 SEQUENCE の範囲は列型の範囲内なので通常は失敗しない（多層防御。固定文言）。
             let out_of_range = || {

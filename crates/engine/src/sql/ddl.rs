@@ -1013,6 +1013,27 @@ pub(crate) fn execute_alter_table_add_column(
             action,
         });
     }
+    // 既存 SEQUENCE の DEFAULT nextval（TABLE-24・SQL-80・Issue #3731）。列の追加と既存行への採番の埋め戻しを
+    // 1 つの write txn で行う。複数アクション・Tx と同じ helper を共有する。
+    if matches!(stmt.default, Some(InsertLiteral::SequenceCall { .. })) {
+        let action = storage
+            .alter_table_in_single_txn(&stmt.table_name, |txn| {
+                let (action, apply) = add_sequence_default_column_in_txn(
+                    storage,
+                    txn,
+                    &stmt.table_name,
+                    stmt,
+                    limits,
+                    false,
+                )?;
+                Ok((action, apply == AlterApply::Applied, Vec::new()))
+            })
+            .map_err(|e| map_alter_check_error_add_column(storage, &stmt.table_name, e))?;
+        return Ok(AlterTableOutcome {
+            table_name: stmt.table_name.clone(),
+            action,
+        });
+    }
     let column = build_add_column_def(storage, stmt, limits, None)?;
     match storage.alter_table_add_column_with_limit(
         &stmt.table_name,
@@ -1223,6 +1244,95 @@ fn add_implicit_sequence_column_in_txn(
             other => other,
         })?;
     created_sequence_ids.push(seq_id);
+    Ok((
+        AlterTableAction::AddColumn {
+            column_name: stmt.column_name.clone(),
+        },
+        AlterApply::Applied,
+    ))
+}
+
+/// 既存 SEQUENCE を既定値にする列（`ADD COLUMN <col> <整数型> DEFAULT nextval('<名前>')`）の ADD COLUMN を
+/// write txn 内で適用する共有 helper（TABLE-24・SQL-80・Issue #3731）。単一アクション経路・複数アクション・
+/// Tx 経路が共有する。呼び出し元は DDL 権限ゲートと表の存在確認を済ませている。
+///
+/// 判定順（書き込みの前に決まるものを先に判定）: txn 内のスキーマ取得 → `IF NOT EXISTS` の skip（SEQUENCE の
+/// 存在も確かめず採番もしない）→ 型解決・DEFAULT の型整合（整数 3 型以外は `42601`）→ 採番方式以外の行識別方式の
+/// 表は `0A000` → 列名の重複 → カタログ層の本体（SEQUENCE の存在確認は同じ txn。無ければ SEQUENCE 名で `42P01`）。
+/// 失敗は固定文言で返り、呼び出し元は commit せず txn を破棄する。
+fn add_sequence_default_column_in_txn(
+    storage: &Storage,
+    txn: &redb::WriteTransaction,
+    table_name: &str,
+    stmt: &ValidatedAlterTableAddColumn,
+    limits: &SchemaLimits,
+    enum_in_txn: bool,
+) -> Result<(AlterTableAction, AlterApply), AlterCheckError> {
+    let schema = crate::catalog::get_table_schema_in_txn_impl(txn, table_name, false)
+        .map_err(|e| alter_in_txn_error(e, map_add_column_error))?;
+    if stmt.if_not_exists && schema.columns.iter().any(|c| c.name == stmt.column_name) {
+        return Ok((
+            AlterTableAction::AddColumnSkipped {
+                column_name: stmt.column_name.clone(),
+            },
+            AlterApply::Unchanged,
+        ));
+    }
+    let Some(literal) = &stmt.default else {
+        return Err(AlterCheckError::Sql(SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        }));
+    };
+    let ty = resolve_column_type(
+        storage,
+        &stmt.column_type,
+        limits,
+        enum_in_txn.then_some(txn),
+    )
+    .map_err(AlterCheckError::Sql)?;
+    check_column_collation(&ty, stmt.collation).map_err(AlterCheckError::Sql)?;
+    // 型整合（整数 3 型以外・currval は拒否）。保存形の `Sequence` はカタログ層が付けるので捨てる。
+    let ColumnDefault::Sequence(seq_name) =
+        add_column_default(&stmt.column_name, &ty, literal).map_err(AlterCheckError::Sql)?
+    else {
+        return Err(AlterCheckError::Sql(SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        }));
+    };
+    // 採番方式以外の表（NoSQL 表層が作る従来方式・移行済みの従来方式）は、挿入が列の DEFAULT nextval を
+    // 採番するかを確認できていないため、安全側に倒して拒否する（fail-closed）。
+    // intentional: docs/design/sequence-namespace-and-ledger.md
+    if schema.row_identity() != crate::catalog::RowIdentity::Allocated {
+        return Err(AlterCheckError::Sql(
+            SqlSurfaceError::feature_not_supported(
+                "sequence DEFAULT columns cannot be added to this table surface",
+            ),
+        ));
+    }
+    if schema.columns.iter().any(|c| c.name == stmt.column_name) {
+        return Err(alter_in_txn_error(
+            CatalogError::ColumnAlreadyExists(stmt.column_name.clone()),
+            map_add_column_error,
+        ));
+    }
+    let mut column = ColumnDef::new(stmt.column_name.clone(), ty, !stmt.not_null);
+    column.collation = stmt.collation;
+    storage
+        .alter_table_add_sequence_default_column_in_txn(
+            txn,
+            table_name,
+            column,
+            &seq_name,
+            limits.max_table_columns(),
+        )
+        .map_err(|e| match e {
+            // 表は上で確認済みなので、不在は SEQUENCE（表名で読み替えない）。
+            AlterCheckError::Catalog(CatalogError::TableNotFound(name)) => {
+                AlterCheckError::Sql(SqlSurfaceError::UndefinedTable { name })
+            }
+            AlterCheckError::Catalog(c) => alter_in_txn_error(c, map_add_column_error),
+            other => other,
+        })?;
     Ok((
         AlterTableAction::AddColumn {
             column_name: stmt.column_name.clone(),
@@ -2171,6 +2281,17 @@ fn apply_alter_action_in_txn(
                     stmt,
                     limits,
                     created_sequence_ids,
+                );
+            }
+            // 既存 SEQUENCE の DEFAULT nextval は既存行への採番の埋め戻しを伴うため専用の helper で適用する（Issue #3731）。
+            if matches!(stmt.default, Some(InsertLiteral::SequenceCall { .. })) {
+                return add_sequence_default_column_in_txn(
+                    storage,
+                    txn,
+                    table_name,
+                    stmt,
+                    limits,
+                    enum_in_txn,
                 );
             }
             let column = build_add_column_def(storage, stmt, limits, enum_in_txn.then_some(txn))

@@ -2113,7 +2113,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   解決が残る経路も塞ぐ。表・ビュー・matview は SEQUENCE の存在とみなさない。probe が無いときの `0A000` は維持する。
 - **対象外・残す拒否**: RESTART なしの `ALTER SEQUENCE`・`RENAME TO`・`DROP SEQUENCE` の後の参照は #3693、SCHEMA 配下の SEQUENCE の Tx 内 DDL は #3699、
   セキュリティ系 DDL・SCHEMA の DDL の後の `setval` 等は #3713・#3700、PostgreSQL 17 実機との照合は「PG17 との差（Issue #3698）」節。`ALTER TABLE ... ADD COLUMN ... DEFAULT nextval`
-  の既存行の backfill は autocommit でも `0A000` で、Tx・RESTART によらない既存の拒否（暫定の受け皿は #3533）。
+  の既存行の backfill は #3731 で受理した（「#3731 の実装記録」）。
 - **テスト**: `sql3702_txn_restart_numbering.rs`（上表の全流れ・`DEFAULT nextval`・`currval` のみの書き込み・再オープン・DROP・失敗後の `ROLLBACK TO`・
   3 テナント・SCHEMA 配下の同名 SEQUENCE・残す拒否・未修飾名の解決）、`sql3554_txn_extended_after_object_ddl.rs`（DDL 前に Parse した文）、wire の
   `sql80_txn_object_ddl.rs`（psql 形の明示 Tx・暗黙 Tx）。拒否を受理へ変えた既存テスト（`sql3554_txn_object_ddl_forms.rs`・`sql80_txn_object_ddl.rs`）の注記も整理した。
@@ -5742,3 +5742,22 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - 後続文（INSERT・UPDATE・拡張クエリ・参照列の DROP/RENAME/TYPE）は autocommit のオラクルと一致することを実測した。
 - テスト: `sql3715_txn_drop_expression.rs`（3 テナント含む）。拒否固定は ENUM 型の列の追加（`tracked: #3714`）へ付け替えた。
 - 対象外: `DROP EXPRESSION` 以外の生成列の ALTER。
+
+## #3731 の実装記録（`ALTER TABLE ... ADD COLUMN ... DEFAULT nextval('<既存 SEQUENCE>')` の受理。SQL-80・TABLE-24 のポインタ。親 #3533）
+
+- **受理する形**: autocommit・複数アクション・明示 Tx。整数 3 型の列（nullable・`NOT NULL`）。SCHEMA 配下の表は同じ SCHEMA の SEQUENCE で受理し、public の SEQUENCE は `42501`。
+  構文段の拒否を外し、3 経路は `sql::ddl::add_sequence_default_column_in_txn` を共有する。
+- **採番源**: 埋め戻しは `catalog::sequence::BackfillNumberSource` を実装した採番源から行ごとに値を得る。既存 SEQUENCE は `ExistingSequenceNumbering` が行ごとに
+  `SequenceAllocator::next_value_in_txn` を呼ぶ（メモリ上の現在値・状態行・同じ Tx の RESTART 後のカーソルを `nextval` と同じ規則で読む）。暗黙 SEQUENCE（#3605）は従来の `BackfillNumbering`。
+  session の `currval`・`lastval` には記録しない（他テナントの採番位置を session に見せないため）。
+- **意味論**: 払い出しは非トランザクション。RESTART なしなら ROLLBACK・失敗・中断の後も値は消費済みで、後続の INSERT は続きから。同じ Tx で RESTART した SEQUENCE は ROLLBACK で RESTART 前の位置の続きに戻る。
+  列と行の書き換えは失敗・ROLLBACK・`ROLLBACK TO` で残らない。上限（`2200H`）・列型の範囲外（`22003`）・カーソル数超過（`54000`）は文全体の失敗。
+- **判定順**: スキーマ取得 → `IF NOT EXISTS` の skip（採番しない）→ 型整合（整数以外は `42601`・`currval` は `0A000`）→ 行識別方式（採番方式以外は `0A000`）→ 列名の重複（`42701`）→ catalog 本体
+  （SEQUENCE の存在は同じ write txn。無ければ SEQUENCE 名で `42P01`。表・ビューの名前も `42P01`）。確認点は `add_column_sequence`・`add_column_backfill`・`add_column_final`。
+- **権限**: DDL は運用者権限（`CREATE TABLE ... DEFAULT nextval` と同じ。SEQUENCE の ACL は DDL の時点では見ない）。PostgreSQL は実行者の USAGE・UPDATE を求める点が異なる意図的な差。
+  以後の INSERT の採番は従来どおり書き込みロールの ACL を検査する。上限到達の成否は他テナントの行数に依存し、観測できるのは DDL 権限を持つ運用者だけ（#3605 と同じ）。
+- **依存**: 列の `default_expr` が載るだけで `DROP SEQUENCE` は `2BP01`（追加の記録なし）。
+- **既知の差**: 1 文で同じ SEQUENCE を参照する ADD COLUMN を複数書くと、列ごとに全行を走査するので値は列 a の全行 → 列 b の全行の順（PostgreSQL は行ごとに a, b）。
+- **残す拒否**: 従来方式の表（`intentional:`。`sequence-namespace-and-ledger.md`）。一時表は既存の振り分けで `0A000`（#3604）。`currval` の DEFAULT・時刻関数の DEFAULT は `0A000`（#3533）。
+- **テスト**: `sql3731_add_column_nextval_default.rs`（3 テナント・型・複数アクション・ROLLBACK・`ROLLBACK TO`・上限・範囲外・中断・`IF NOT EXISTS`・依存・存在と種別・SCHEMA・従来方式・再オープン）、
+  `sql3554_txn_object_ddl_forms.rs`（RESTART の後）、`table24_sequence_nextval.rs`。

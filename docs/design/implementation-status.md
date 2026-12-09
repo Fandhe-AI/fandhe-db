@@ -3397,3 +3397,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 単独形・`IF EXISTS`・複数アクションの子・SCHEMA 配下の表を共有 write txn で受理する。適用の本体は autocommit と共有し、SQLSTATE と巻き戻し後の状態も一致する。
 - テスト: `sql3715_txn_drop_expression`。拒否固定は ENUM 型の形（`tracked: #3714`）へ付け替えた。
 - 記録: `docs/design/explicit-transaction.md`「#3715 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### #3731 ALTER TABLE ... ADD COLUMN ... DEFAULT nextval を既存行の埋め戻しつきで受理する（SQL-80・TABLE-24 のポインタ。親 #3533）
+
+- autocommit・複数アクション・明示 Tx で受理する。埋め戻しは採番源の trait（`BackfillNumberSource`）へ一般化し、既存 SEQUENCE は行ごとに `next_value_in_txn` で各テナントの現在位置から続ける。`currval`・`lastval` には記録しない。
+- 従来方式の表は `0A000`（`intentional:`）。テスト: `sql3731_add_column_nextval_default`。拒否固定（`sql3554_txn_object_ddl_forms`・`table24_sequence_nextval`・allowlist の単体）は更新した。
+- 記録: `docs/design/explicit-transaction.md`「#3731 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。

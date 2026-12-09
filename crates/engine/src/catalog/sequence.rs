@@ -1575,9 +1575,17 @@ impl BackfillNumbering {
         }
     }
 
-    /// `tenant` の次の行へ振る値を返す。区間が変わったら直前の区間の状態行を書いてから START へ戻す。
-    /// NO CYCLE の上限・下限への到達は [`AllocError::LimitReached`]（呼び出し元は commit せず txn を破棄する）。
-    pub(crate) fn next_for(
+    fn flush(&mut self, write_txn: &redb::WriteTransaction) -> Result<()> {
+        if let Some(tenant) = self.tenant.take() {
+            write_state_in_txn(write_txn, &tenant, self.sequence_id, &self.cursor)?;
+        }
+        Ok(())
+    }
+}
+
+impl BackfillNumberSource for BackfillNumbering {
+    /// 区間が変わったら直前の区間の状態行を書いてから START へ戻す。
+    fn next_for(
         &mut self,
         write_txn: &redb::WriteTransaction,
         tenant: &str,
@@ -1598,17 +1606,119 @@ impl BackfillNumbering {
         Ok(value)
     }
 
-    /// 最後の区間の状態行を書く（走査の完了後に 1 回呼ぶ）。
-    pub(crate) fn finish(&mut self, write_txn: &redb::WriteTransaction) -> Result<()> {
+    fn finish(&mut self, write_txn: &redb::WriteTransaction) -> Result<()> {
         self.flush(write_txn)
     }
+}
 
-    fn flush(&mut self, write_txn: &redb::WriteTransaction) -> Result<()> {
-        if let Some(tenant) = self.tenant.take() {
-            write_state_in_txn(write_txn, &tenant, self.sequence_id, &self.cursor)?;
+/// 埋め戻し（`column_rewrite::backfill_serial_column_in_txn`）が行ごとに値を得る採番源。
+/// 暗黙 SEQUENCE は [`BackfillNumbering`]、既存 SEQUENCE は [`ExistingSequenceNumbering`]。
+pub(crate) trait BackfillNumberSource {
+    /// `tenant` の次の行へ振る値を返す。NO CYCLE の上限・下限への到達は [`AllocError::LimitReached`]。
+    fn next_for(
+        &mut self,
+        write_txn: &redb::WriteTransaction,
+        tenant: &str,
+    ) -> std::result::Result<i64, AllocError>;
+
+    /// 走査の完了後に 1 回呼ぶ（保留中の状態行があれば書く）。
+    fn finish(&mut self, write_txn: &redb::WriteTransaction) -> Result<()>;
+}
+
+/// 既存 SEQUENCE への `ADD COLUMN ... DEFAULT nextval`（Issue #3731。TABLE-24・SQL-80）の採番源。
+/// 行ごとに [`SequenceAllocator::next_value_in_txn`] で払い出し、メモリ上の現在値・状態行・同じ Tx の
+/// RESTART 後のカーソルを `nextval` と同じ規則で扱う。払い出しは非トランザクション（失敗後も消費済み）。
+/// session の `currval`・`lastval` には記録しない（他テナントの採番位置を session に見せない）。
+pub(crate) struct ExistingSequenceNumbering<'a> {
+    allocator: &'a SequenceAllocator,
+    sequence_id: u64,
+    params: SequenceParams,
+    restart_value: i64,
+}
+
+impl<'a> ExistingSequenceNumbering<'a> {
+    pub(crate) fn new(allocator: &'a SequenceAllocator, def: &SequenceDef) -> Self {
+        Self {
+            allocator,
+            sequence_id: def.id,
+            params: def.params,
+            restart_value: def.restart_value,
         }
+    }
+}
+
+impl BackfillNumberSource for ExistingSequenceNumbering<'_> {
+    fn next_for(
+        &mut self,
+        write_txn: &redb::WriteTransaction,
+        tenant: &str,
+    ) -> std::result::Result<i64, AllocError> {
+        self.allocator.next_value_in_txn(
+            write_txn,
+            tenant,
+            self.sequence_id,
+            &self.params,
+            self.restart_value,
+        )
+    }
+
+    fn finish(&mut self, _write_txn: &redb::WriteTransaction) -> Result<()> {
         Ok(())
     }
+}
+
+/// `ALTER TABLE ... ADD COLUMN <col> <整数型> DEFAULT nextval('<既存 SEQUENCE>')` の write txn 内本体
+/// （Issue #3731。TABLE-24・SQL-80。begin・世代 bump・commit は呼び出し元）。
+/// 列をカタログへ足し、全テナント・全可視性の既存行へ各テナントの現在の採番位置から続けて埋め戻す。
+/// - 前提: 呼び出し元が型解決・列名重複・行識別方式を判定済み。`column` は `default_expr` 等を持たない
+/// - エラー: SEQUENCE が無ければ `TableNotFound(seq_name)`。失敗は commit せず txn を破棄する呼び出し元の責務
+/// - 確認点（間引きなし）: `add_column_sequence`（先頭）・`add_column_final`（末尾。この後に書き込みを足さない）
+pub(crate) fn add_column_with_sequence_default_in_txn(
+    allocator: &SequenceAllocator,
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    mut column: super::ColumnDef,
+    seq_name: &str,
+    max_columns: usize,
+) -> std::result::Result<(), super::AlterCheckError> {
+    use super::AlterCheckError;
+    validate_relation_key(table_name)?;
+    super::validate_column(&column)?;
+    if column.default_expr.is_some() || column.fill_value.is_some() || column.generated.is_some() {
+        return Err(CatalogError::Invalid(
+            "sequence-backed column definition is invalid".to_string(),
+        )
+        .into());
+    }
+    crate::interrupt::check_now_reason_at("add_column_sequence")
+        .map_err(CatalogError::Interrupted)?;
+    let Some((def, _owner)) = sequence_definition_with_owner_in_txn(write_txn, seq_name)? else {
+        return Err(CatalogError::TableNotFound(seq_name.to_string()).into());
+    };
+    // 既存行へは埋め戻しで値を入れるため補完値（fast default）は持たない。
+    column.default_expr = Some(ColumnDefault::Sequence(seq_name.to_string()));
+    let max_columns = max_columns.min(super::MAX_COLUMN_COUNT);
+    let (old_schema, new_schema) =
+        Storage::add_column_to_catalog_in_txn(write_txn, table_name, column, max_columns, true)?;
+    let new_index = new_schema
+        .columns
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| CatalogError::CorruptSchema("empty schema".to_string()))?;
+    let mut numbering = ExistingSequenceNumbering::new(allocator, &def);
+    match crate::column_rewrite::backfill_serial_column_in_txn(
+        write_txn,
+        table_name,
+        &old_schema,
+        &new_schema,
+        new_index,
+        &mut numbering,
+    )? {
+        crate::column_rewrite::ConversionOutcome::Done => {}
+        crate::column_rewrite::ConversionOutcome::Failed(e) => return Err(AlterCheckError::Sql(e)),
+    }
+    crate::interrupt::check_now_reason_at("add_column_final").map_err(CatalogError::Interrupted)?;
+    Ok(())
 }
 
 /// `ALTER TABLE ... ADD COLUMN <col> SERIAL|IDENTITY` の write txn 内本体（Issue #3605。TABLE-24・SQL-80。

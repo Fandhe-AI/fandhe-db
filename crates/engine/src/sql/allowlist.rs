@@ -16708,17 +16708,6 @@ impl<'a> Parser<'a> {
                             .to_string(),
                     });
                 }
-                // SEQUENCE の DEFAULT も既存行への評価（行ごとの採番）が要るため拒否する
-                // （fail-closed。TABLE-24・Issue #1690）。
-                if matches!(
-                    constraints.default,
-                    Some(InsertLiteral::SequenceCall { .. })
-                ) {
-                    return Err(SqlSurfaceError::FeatureNotSupported {
-                        detail: "sequence DEFAULT is not supported in ALTER TABLE ADD COLUMN"
-                            .to_string(),
-                    });
-                }
                 // `DEFAULT` を欠く `NOT NULL` は行の有無にかかわらず `42601` で拒否する
                 // （TABLE-16）。`NOT NULL DEFAULT NULL` は既定値なしに正規化されるため
                 // ここで同じく拒否される（Issue #1524・fail-closed）。カタログ・行を参照しない構造判定のため、存在オラクル・
@@ -37329,7 +37318,7 @@ mod tests {
     }
 
     #[test]
-    fn nextval_default_is_carried_as_a_literal_and_add_column_rejects_it() {
+    fn nextval_default_is_carried_as_a_literal_in_create_and_add_column() {
         let tokens = lexer::tokenize("CREATE TABLE t (n BIGINT DEFAULT nextval('s') NOT NULL)")
             .expect("lex");
         let v = validate_create_table_tokens(&tokens).expect("create table");
@@ -37337,9 +37326,15 @@ mod tests {
             v.columns[0].default_expr,
             Some(crate::catalog::ColumnDefault::Sequence("s".to_string()))
         );
-        let err = validate_alter_table("ALTER TABLE t ADD COLUMN m BIGINT DEFAULT nextval('s')")
-            .unwrap_err();
-        assert_eq!(err.wire_code(), "0A000");
+        match validate_alter_table("ALTER TABLE t ADD COLUMN m BIGINT DEFAULT nextval('s')")
+            .expect("add column")
+        {
+            ValidatedAlterTable::AddColumn(stmt) => assert!(matches!(
+                stmt.default,
+                Some(InsertLiteral::SequenceCall { .. })
+            )),
+            other => panic!("unexpected shape: {other:?}"),
+        }
     }
 
     // --- 単項マイナス（Issue #881・TABLE-13・TASK-196） ---
