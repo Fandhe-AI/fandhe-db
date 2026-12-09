@@ -560,6 +560,15 @@ pub(crate) fn table_schema_overlaid(
     }
 }
 
+/// この `Storage` の重ね見があり、ビュー読み取りの区間が開いているか（差分が不完全なら偽）。
+pub(crate) fn view_reads_open(storage: &Storage) -> bool {
+    OVERLAY.with(|cell| {
+        cell.borrow().as_ref().is_some_and(|o| {
+            o.storage_addr == addr_of(storage) && o.views_complete && o.view_reads_open
+        })
+    })
+}
+
 /// ビュー読み取りを開いた区間で `f`（文の解析）を実行し、区間でビュー・matview の定義を返したかを併せて返す。
 /// 重ね見が無い・差分が不完全な区間では開かない（`f` は従来どおり、ビュー展開が `0A000` になる）。
 /// 入れ子では内側の区間の印だけを返し、外側の印へも引き継ぐ。区間の外へ状態を残さない。

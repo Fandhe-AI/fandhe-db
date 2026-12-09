@@ -5780,7 +5780,7 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **既知の閉じたまま**: `CREATE OR REPLACE VIEW` の後の読み取りは `removed` 側（#3693）で閉じる。
 - **テスト**: `sql3769_matrix`（DDL 4 種 × 入口 3 種 × 15 形をオラクルと比較し絶対値を固定・閉じた形・束縛ロール）、`sql3769_same_tx_names`（作成・削除・ROLLBACK・
   `ROLLBACK TO`・積み直し・COMMIT・他テナント）、`sql3769_cancel`（確認点の掃引）。拒否固定は受理に更新し、残る拒否の注記を #3691・#3533 へ付け替えた。
-- **対象外**: ビュー経由の更新（#3691）、PG17 の実機照合（#3698。close 済みのため今回は未実施）。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- **対象外**: ビュー経由の更新（簡易クエリは #3974 で受理。残りは #3691）、PG17 の実機照合（#3698。close 済みのため今回は未実施）。依存・`unsafe`・公開 API・CI 構成の変更なし。
 
 ## #3971 の実装記録（DDL 済みの Tx の `UPDATE ... FROM`・`DELETE ... USING` のビュー元。SQL-53・SQL-80 のポインタ。親 #3691）
 
@@ -5789,3 +5789,24 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - 残る拒否（固定文言の `0A000`）: 評価後射影形・列別名つきビュー・matview、`EXPLAIN` 系のビュー元（#3691）、`removed`・`schema_changed`・guarded の Tx（#3533・#3784）。
 - トリガの扱いは変更なし（実行本体が発火する）。
 - テスト: `sql3971_txn_joined_dml_view_source`（オラクル・絶対値・ROLLBACK TO・拒否固定・3 テナント）。`sql3718`・`sql3735` の `view-source` の拒否行は受理側へ移した。
+
+## #3974 の実装記録（DDL 済みの Tx の単純形ビューへの `INSERT`・`UPDATE`・`DELETE`〔簡易クエリ〕。SQL-80・TABLE-43 のポインタ。親 #3691）
+
+- **読み取り源**: 解析の段は #3769 の区間（`with_view_reads`）で、ビューの分類と `check_view_*` を重ね見対応の `TableLookup for Storage` に通す（Tx が触ったキーは write txn、触っていないキーは writer 保持中の確定済み＝同一内容）。
+  検査を通した文には `post_ddl_checked` の印を付ける。実行の段（`run_view_write`）は共有 write txn を読み取り源にし、書き換え・基表スキーマ・指紋（`view_write_fingerprint_in_txn`）を同じ txn から取る。確定済みカタログを黙って読む経路は作らない。
+- **指紋の照合**: DDL 済みの Tx は 1 回だけ試行し、確定済みの指紋とは比べない（writer 保持中は並行 DDL が入らない）。照合の不一致は不変条件違反として固定文言の内部エラーで閉じ、`55P03` にしない。autocommit・DDL なしの Tx は従来の再試行（上限 8 回・`55P03`）のまま。
+- **許可リスト**: `check_post_ddl_statement` の 3 腕は `!removed && !schema_changed && !temp_routed && post_ddl_checked()`。印の無い文（PL/pgSQL 本体・区間外の解析）は固定文言の `0A000` のまま。`guarded` の Tx は先行の分岐で閉じる。`check_view_read_shape` も同じ印で判定する。
+- **V4**: write txn の定義・スキーマは世代キャッシュへ載せない（スナップショット構造体と重ね見だけを使う）。
+- **残した拒否**:
+
+  | 形 | 応答 | 理由・受け皿 |
+  | -- | ---- | ------------ |
+  | INSTEAD OF トリガを持つビュー | 固定文言の `0A000`（書き込み前。名前・トリガの有無を含めない） | トリガ発火の検証は #3691 |
+  | 拡張クエリ（Describe・Bind・Execute） | 固定文言の `0A000`（`simple_query_only_after_ddl_form`。Describe は列を公告しない） | #3691 |
+  | `removed`・`schema_changed`・guarded の Tx | 固定文言の `0A000` | #3693・#3713・#3691 |
+  | 自動更新不可のビュー（`55000`）・matview（`42809`）・`WHERE` 内サブクエリ・`id` 別名の写像 | autocommit と同じ拒否（DDL を先に確定させた世界と一致） | autocommit と同じ挙動のため意図的 |
+  | トリガ本体・ルーチンからのビュー書き込み | 固定文言の `0A000`（DDL の有無によらない） | #3691 |
+
+- **補足**: matview は Tx 内で作れないため、同じ Tx で作った matview への書き込みは対象外。同じ Tx で作った先順位のビューへの未修飾 `UPDATE`・`DELETE` は、そのビューの基表へ書く（後順位の表へ落ちない）。
+- **テスト**: `sql3974_matrix`（DDL 5 種 × 文 × 入口をオラクルと比較・既定値・`WITH CHECK OPTION`・同じ Tx のビュー・絶対値）、`sql3974_extended`（DDL の前後の Parse）、`sql3974_rejections`、`sql3974_rewind`（COMMIT・ROLLBACK・SAVEPOINT・再試行なし）、`sql3974_tenants`（3 テナント・束縛ロール）、`sql3974_triggers`（基表トリガ）。`sql3769_matrix`・`sql80_txn_table_ddl` の拒否固定は受理側へ更新した。
+- **対象外**: 拡張クエリの受理・INSTEAD OF の発火・結合 DML と `MERGE` のビュー対象（#3691）、PG17 の実機照合（未実施）。依存・`unsafe`・公開 API・CI 構成の変更なし。

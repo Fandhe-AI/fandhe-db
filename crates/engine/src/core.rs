@@ -3744,6 +3744,19 @@ impl EngineCore {
         }
     }
 
+    /// 書き込み先がビューか（`Some`）を返す。中身の真偽は、DDL 済みの Tx の重ね見の区間で解決し検査する（`true`）か
+    /// 従来どおり確定済みカタログで行うか（`false`）。区間では読めない形を `Err` で返す（fail-closed）。
+    fn view_write_target(
+        &self,
+        name: &str,
+    ) -> Result<Option<bool>, crate::sql::allowlist::SqlSurfaceError> {
+        if crate::sql::txn_overlay::view_reads_open(&self.storage) {
+            let def = crate::sql::allowlist::TableLookup::view_definition(&self.storage, name)?;
+            return Ok(def.map(|_| true));
+        }
+        Ok(matches!(self.view_definition_overlaid(name), Ok(Some(_))).then_some(false))
+    }
+
     fn view_definition_overlaid(
         &self,
         name: &str,
@@ -8930,20 +8943,23 @@ impl EngineCore {
             if crate::sql::allowlist::TableLookup::table_exists(&lookup, &stmt.table_name)? {
                 return Ok(ParsedSql::Insert(stmt));
             }
-            if matches!(self.view_definition_overlaid(&stmt.table_name), Ok(Some(_))) {
+            if let Some(post_ddl) = self.view_write_target(&stmt.table_name)? {
                 let view_stmt = crate::sql::allowlist::ValidatedViewInsert::new(stmt);
                 // 判定・解決の失敗はそのまま返す（fail-closed）。自動更新不可（`55000`）だけは、INSTEAD OF トリガ
                 // （Issue #3193）を持つビューなら書けるため、ここでは拒否せず実行段（`execute_view_insert`）へ
                 // 回す。トリガの有無は書き込みテナントの scope のカタログで決まり、テナントを持たない構文解析段では
                 // 引けない（引いて応答を変えると他テナントの定義の有無が観測できてしまう）。トリガが無ければ実行段が
                 // 同じ `55000` を返す。
-                match self
-                    .storage
-                    .with_view_write_snapshot(view_stmt.view_name(), |snap, _| {
-                        crate::sql::view_insert::check_view_insert(snap, &view_stmt)
-                    })
-                    .map_err(crate::catalog::table_lookup_error)?
-                {
+                let checked = if post_ddl {
+                    crate::sql::view_insert::check_view_insert(&self.storage, &view_stmt)
+                } else {
+                    self.storage
+                        .with_view_write_snapshot(view_stmt.view_name(), |snap, _| {
+                            crate::sql::view_insert::check_view_insert(snap, &view_stmt)
+                        })
+                        .map_err(crate::catalog::table_lookup_error)?
+                };
+                match checked {
                     Ok(())
                     | Err(crate::sql::allowlist::SqlSurfaceError::ViewNotAutoUpdatable {
                         ..
@@ -8956,6 +8972,11 @@ impl EngineCore {
                     Err(e) if crate::sql::view_insert::is_id_alias_rejection(&e) => {}
                     Err(e) => return Err(e),
                 }
+                let view_stmt = if post_ddl {
+                    view_stmt.with_post_ddl_checked()
+                } else {
+                    view_stmt
+                };
                 return Ok(ParsedSql::ViewInsert(view_stmt));
             }
             // 表でもビューでもない名前は従来どおり（索引・matview は `42809`、その他は `42P01`）。
@@ -9065,18 +9086,21 @@ impl EngineCore {
                 }
                 return Ok(ParsedSql::Delete(stmt));
             }
-            if matches!(self.view_definition_overlaid(&table_name), Ok(Some(_))) {
+            if let Some(post_ddl) = self.view_write_target(&table_name)? {
                 let view_stmt = crate::sql::allowlist::ValidatedViewDelete::new(stmt)
                     .with_where_tail(crate::sql::allowlist::where_tail_tokens(&tokens));
                 // 自動更新不可（`55000`）は INSTEAD OF トリガ（Issue #3193）の可能性があるため実行段へ回す
                 // （理由は INSERT の腕と同じ）。判定・解決の失敗はそのまま返す（fail-closed）。
-                match self
-                    .storage
-                    .with_view_write_snapshot(view_stmt.view_name(), |snap, _| {
-                        crate::sql::view_dml::check_view_delete(snap, &view_stmt)
-                    })
-                    .map_err(crate::catalog::table_lookup_error)?
-                {
+                let checked = if post_ddl {
+                    crate::sql::view_dml::check_view_delete(&self.storage, &view_stmt)
+                } else {
+                    self.storage
+                        .with_view_write_snapshot(view_stmt.view_name(), |snap, _| {
+                            crate::sql::view_dml::check_view_delete(snap, &view_stmt)
+                        })
+                        .map_err(crate::catalog::table_lookup_error)?
+                };
+                match checked {
                     Ok(())
                     | Err(crate::sql::allowlist::SqlSurfaceError::ViewNotAutoUpdatable {
                         ..
@@ -9090,6 +9114,11 @@ impl EngineCore {
                     Err(e) if crate::sql::view_insert::is_id_alias_rejection(&e) => {}
                     Err(e) => return Err(e),
                 }
+                let view_stmt = if post_ddl {
+                    view_stmt.with_post_ddl_checked()
+                } else {
+                    view_stmt
+                };
                 return Ok(ParsedSql::ViewDelete(view_stmt));
             }
             return Err(self.reclassify_write_to_view_error_for(
@@ -9145,17 +9174,20 @@ impl EngineCore {
                 }
                 return Ok(ParsedSql::Update(stmt));
             }
-            if matches!(self.view_definition_overlaid(&table_name), Ok(Some(_))) {
+            if let Some(post_ddl) = self.view_write_target(&table_name)? {
                 let view_stmt = crate::sql::allowlist::ValidatedViewUpdate::new(stmt)
                     .with_where_tail(crate::sql::allowlist::where_tail_tokens(&tokens));
                 // 自動更新不可（`55000`）は INSTEAD OF トリガ（Issue #3193）の可能性があるため実行段へ回す。
-                match self
-                    .storage
-                    .with_view_write_snapshot(view_stmt.view_name(), |snap, _| {
-                        crate::sql::view_dml::check_view_update(snap, &view_stmt)
-                    })
-                    .map_err(crate::catalog::table_lookup_error)?
-                {
+                let checked = if post_ddl {
+                    crate::sql::view_dml::check_view_update(&self.storage, &view_stmt)
+                } else {
+                    self.storage
+                        .with_view_write_snapshot(view_stmt.view_name(), |snap, _| {
+                            crate::sql::view_dml::check_view_update(snap, &view_stmt)
+                        })
+                        .map_err(crate::catalog::table_lookup_error)?
+                };
+                match checked {
                     Ok(())
                     | Err(crate::sql::allowlist::SqlSurfaceError::ViewNotAutoUpdatable {
                         ..
@@ -9169,6 +9201,11 @@ impl EngineCore {
                     Err(e) if crate::sql::view_insert::is_id_alias_rejection(&e) => {}
                     Err(e) => return Err(e),
                 }
+                let view_stmt = if post_ddl {
+                    view_stmt.with_post_ddl_checked()
+                } else {
+                    view_stmt
+                };
                 return Ok(ParsedSql::ViewUpdate(view_stmt));
             }
             return Err(self.reclassify_write_to_view_error_for(
@@ -11345,6 +11382,7 @@ impl EngineCore {
                         ctx.tenant_id(),
                         crate::catalog::trigger::TriggerEvents::INSERT,
                     )),
+                    None,
                 )
                 .map(|(outcome, _base_table)| outcome)
             }
@@ -11375,6 +11413,7 @@ impl EngineCore {
                         ctx.tenant_id(),
                         crate::catalog::trigger::TriggerEvents::DELETE,
                     )),
+                    None,
                 )
                 .map(|(outcome, _base_table)| outcome)
             }
@@ -11404,6 +11443,7 @@ impl EngineCore {
                         ctx.tenant_id(),
                         crate::catalog::trigger::TriggerEvents::UPDATE,
                     )),
+                    None,
                 )
                 .map(|(outcome, _base_table)| outcome)
             }
@@ -12814,6 +12854,9 @@ impl EngineCore {
                     crate::catalog::trigger::TriggerEvents::INSERT,
                     Some(write_txn),
                 )? {
+                    if txn.has_ddl() {
+                        return Err(Self::instead_of_after_ddl_rejection());
+                    }
                     // INSTEAD OF トリガ（Issue #3193）。トリガ本体が書いた表を COMMIT 時の遅延 FK 検査の対象にする
                     // （ビュー自体は行を持たないため `mark_written` はビュー名では行わない）。
                     let (outcome, tables) = self.execute_view_instead_of(
@@ -12833,6 +12876,7 @@ impl EngineCore {
                     session,
                     stmt,
                     None,
+                    txn.has_ddl().then_some(write_txn),
                 )?;
                 txn.mark_written(ctx.tenant_id(), &base_table);
                 Ok(outcome)
@@ -12851,6 +12895,9 @@ impl EngineCore {
                     crate::catalog::trigger::TriggerEvents::DELETE,
                     Some(write_txn),
                 )? {
+                    if txn.has_ddl() {
+                        return Err(Self::instead_of_after_ddl_rejection());
+                    }
                     let (outcome, tables) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
@@ -12868,6 +12915,7 @@ impl EngineCore {
                     session,
                     stmt,
                     None,
+                    txn.has_ddl().then_some(write_txn),
                 )?;
                 txn.mark_written(ctx.tenant_id(), &base_table);
                 Ok(outcome)
@@ -12884,6 +12932,9 @@ impl EngineCore {
                     crate::catalog::trigger::TriggerEvents::UPDATE,
                     Some(write_txn),
                 )? {
+                    if txn.has_ddl() {
+                        return Err(Self::instead_of_after_ddl_rejection());
+                    }
                     let (outcome, tables) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
@@ -12901,6 +12952,7 @@ impl EngineCore {
                     session,
                     stmt,
                     None,
+                    txn.has_ddl().then_some(write_txn),
                 )?;
                 txn.mark_written(ctx.tenant_id(), &base_table);
                 Ok(outcome)
@@ -23013,6 +23065,13 @@ impl EngineCore {
         )
     }
 
+    /// DDL 済みの Tx で INSTEAD OF トリガを持つビューへ書く形の拒否（固定文言。名前・トリガの有無を含めない）。
+    fn instead_of_after_ddl_rejection() -> crate::sql::allowlist::SqlSurfaceError {
+        crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+            "this statement is not supported after DDL inside a transaction block yet",
+        )
+    }
+
     /// ビューへの書き込み（`INSERT`／`UPDATE`／`DELETE`。TABLE-43・Issue #1671・#1672）が共有する
     /// 「スナップショット取得 → 書き換え → 指紋スコープ → 実行 → 再試行」の枠。autocommit 腕・
     /// 明示トランザクション腕の実行本体（[`Self::execute_view_insert`]・[`Self::execute_view_update`]・
@@ -23025,11 +23084,14 @@ impl EngineCore {
     /// txn の冒頭に照合して検出する（不一致は書き込み前に中断。`CREATE OR REPLACE VIEW` と同じ型の
     /// 上限つき再試行。上限到達は `55P03`）。明示トランザクションでも照合は書き込み前に失敗するため、
     /// 共有 write txn は汚れず再試行できる。戻り値の第 2 要素は書き換え後の基表名（`mark_written` 用）。
+    // 読み取り源（`writer`）を足した結果、引数が clippy の上限（7）を超える。
+    #[allow(clippy::too_many_arguments)]
     fn run_view_write<P>(
         &self,
         view_name: &str,
+        writer: Option<&redb::WriteTransaction>,
         prepare: impl Fn(
-            &crate::catalog::ViewWriteSnapshot<'_>,
+            &crate::sql::view_write_scope::ViewWriteSrc<'_>,
         ) -> Result<P, crate::sql::allowlist::SqlSurfaceError>,
         base_table_of: impl Fn(&P) -> String,
         checks_of: impl Fn(&P) -> Vec<Vec<crate::sql::allowlist::WherePredicate>>,
@@ -23042,19 +23104,34 @@ impl EngineCore {
         instead_of_guard: Option<crate::sql::view_write_scope::InsteadOfGuard>,
     ) -> Result<(crate::sql::SqlOutcome, String), crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
+        use crate::sql::view_write_scope::ViewWriteSrc;
         // 並行 DDL による再試行の上限（`CREATE OR REPLACE VIEW` の再試行と同じ小さな固定値の考え方）。
+        // 共有 write txn を読む場合は並行 DDL が入らないため 1 回だけ試す。
         const MAX_ATTEMPTS: usize = 8;
-        for _ in 0..MAX_ATTEMPTS {
-            // 指紋・ビュー解決・基表スキーマを同一 read スナップショットから取る（別々の読み取りだと、
-            // ビューが A→B→A と置換されたとき指紋は一致するのに別の表へ書く状態を作れる）。
-            let snapshot = self
-                .storage
-                .with_view_write_snapshot(view_name, |snap, fingerprint| {
-                    prepare(snap).map(|prepared| (fingerprint, prepared))
-                })
-                .map_err(crate::catalog::table_lookup_error)?;
-            // スナップショット内の解決エラーはその時点の状態に対する正当なエラー。
-            let (fingerprint, prepared) = snapshot?;
+        let attempts = if writer.is_some() { 1 } else { MAX_ATTEMPTS };
+        for _ in 0..attempts {
+            // 指紋・ビュー解決・基表スキーマを同一スナップショット（または共有 write txn）から取る（別々の
+            // 読み取りだと、ビューが A→B→A と置換されたとき指紋は一致するのに別の表へ書く状態を作れる）。
+            let (fingerprint, prepared) = match writer {
+                None => {
+                    let snapshot = self
+                        .storage
+                        .with_view_write_snapshot(view_name, |snap, fingerprint| {
+                            prepare(&ViewWriteSrc::Snapshot(snap))
+                                .map(|prepared| (fingerprint, prepared))
+                        })
+                        .map_err(crate::catalog::table_lookup_error)?;
+                    // スナップショット内の解決エラーはその時点の状態に対する正当なエラー。
+                    snapshot?
+                }
+                Some(w) => {
+                    let fingerprint = crate::catalog::view_write_fingerprint_in_txn(w, view_name)
+                        .map_err(crate::catalog::table_lookup_error)?;
+                    let snap = crate::catalog::ViewWriteSnapshot::over(w);
+                    let prepared = prepare(&ViewWriteSrc::Writer(&snap))?;
+                    (fingerprint, prepared)
+                }
+            };
             let base_table = base_table_of(&prepared);
             // `WITH CHECK OPTION`（TABLE-43 (2)・Issue #1673）の検査対象の述語は、INSERT・UPDATE の
             // 書き換え結果だけが持つ（DELETE は空）。検査点が書き込み txn 内で評価する。
@@ -23075,12 +23152,18 @@ impl EngineCore {
                 return Err(SqlSurfaceError::LockNotAvailable);
             }
             if scope.mismatched() {
+                if writer.is_some() {
+                    // writer 保持中は並行 DDL が入らない。不変条件違反として閉じる（確定済みへ戻らない）。
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    });
+                }
                 continue;
             }
             // 書き込み txn 前に失敗した場合（`verify_in_txn` に到達しなかった）でも、その間に
             // 並行 DDL が入っていたなら失敗はスナップショット由来の陳腐化なので再試行する。
             // 指紋の再取得に失敗したときは元のエラーを返す（fail-closed）。
-            if result.is_err() {
+            if writer.is_none() && result.is_err() {
                 if let Ok(current) = self.storage.view_write_fingerprint(view_name) {
                     if current != fingerprint {
                         continue;
@@ -23105,10 +23188,12 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         stmt: &crate::sql::allowlist::ValidatedViewInsert,
         instead_of_guard: Option<crate::sql::view_write_scope::InsteadOfGuard>,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<(crate::sql::SqlOutcome, String), crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
         self.run_view_write(
             stmt.view_name(),
+            writer,
             |snap| {
                 let rewritten = crate::sql::view_insert::rewrite_view_insert(snap, stmt)?;
                 let schema =
@@ -23177,10 +23262,12 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         stmt: &crate::sql::allowlist::ValidatedViewDelete,
         instead_of_guard: Option<crate::sql::view_write_scope::InsteadOfGuard>,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<(crate::sql::SqlOutcome, String), crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::DeleteStatement;
         self.run_view_write(
             stmt.view_name(),
+            writer,
             |snap| crate::sql::view_dml::rewrite_view_delete(snap, stmt),
             |rewritten| match &rewritten.delete {
                 DeleteStatement::SingleRow(v) => v.table_name.clone(),
@@ -23228,10 +23315,12 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         stmt: &crate::sql::allowlist::ValidatedViewUpdate,
         instead_of_guard: Option<crate::sql::view_write_scope::InsteadOfGuard>,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<(crate::sql::SqlOutcome, String), crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::ValidatedUpdateForm;
         self.run_view_write(
             stmt.view_name(),
+            writer,
             |snap| crate::sql::view_dml::rewrite_view_update(snap, stmt),
             |rewritten| match &rewritten.update {
                 ValidatedUpdateForm::Single(v) => v.table_name.clone(),

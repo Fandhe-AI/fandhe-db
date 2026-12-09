@@ -19,6 +19,8 @@
 //! スコープの外では何も変わらない（既存の基表書き込みと台帳ハッシュはビット同一）。
 
 use std::cell::{Cell, RefCell};
+
+use crate::sql::allowlist::{SqlSurfaceError, TableLookup};
 use std::rc::Rc;
 
 use crate::catalog::CatalogError;
@@ -191,6 +193,86 @@ pub(crate) fn verify_in_txn(write_txn: &redb::WriteTransaction) -> Result<(), Ca
         }
     }
     Ok(())
+}
+
+/// ビュー書き込みの読み取り源。確定済みの read スナップショットか、DDL 済みの Tx の共有 write txn。
+pub(crate) enum ViewWriteSrc<'a> {
+    Snapshot(&'a crate::catalog::ViewWriteSnapshot<'a, redb::ReadTransaction>),
+    Writer(&'a crate::catalog::ViewWriteSnapshot<'a, redb::WriteTransaction>),
+}
+
+impl ViewWriteSrc<'_> {
+    /// 読み取り源から表スキーマを読む（束縛用）。
+    pub(crate) fn table_schema(
+        &self,
+        name: &str,
+    ) -> crate::catalog::Result<crate::catalog::TableSchema> {
+        match self {
+            Self::Snapshot(s) => s.table_schema(name),
+            Self::Writer(s) => s.table_schema(name),
+        }
+    }
+}
+
+macro_rules! delegate_src {
+    ($self:ident, $m:ident($($a:expr),*)) => {
+        match $self {
+            ViewWriteSrc::Snapshot(s) => s.$m($($a),*),
+            ViewWriteSrc::Writer(s) => s.$m($($a),*),
+        }
+    };
+}
+
+impl TableLookup for ViewWriteSrc<'_> {
+    fn table_exists(&self, name: &str) -> std::result::Result<bool, SqlSurfaceError> {
+        delegate_src!(self, table_exists(name))
+    }
+
+    fn view_definition(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Option<crate::catalog::ViewDef>, SqlSurfaceError> {
+        delegate_src!(self, view_definition(name))
+    }
+
+    fn table_columns(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Option<Vec<String>>, SqlSurfaceError> {
+        delegate_src!(self, table_columns(name))
+    }
+
+    fn table_is_allocated(&self, name: &str) -> std::result::Result<bool, SqlSurfaceError> {
+        delegate_src!(self, table_is_allocated(name))
+    }
+
+    fn table_has_non_byte_collation(
+        &self,
+        name: &str,
+    ) -> std::result::Result<bool, SqlSurfaceError> {
+        delegate_src!(self, table_has_non_byte_collation(name))
+    }
+
+    fn table_materialization_hazards(
+        &self,
+        name: &str,
+    ) -> std::result::Result<crate::catalog::TableMaterializationHazards, SqlSurfaceError> {
+        delegate_src!(self, table_materialization_hazards(name))
+    }
+
+    fn table_star_columns(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Option<Vec<String>>, SqlSurfaceError> {
+        delegate_src!(self, table_star_columns(name))
+    }
+
+    fn materialized_view_columns(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Option<Vec<crate::catalog::ColumnDef>>, SqlSurfaceError> {
+        delegate_src!(self, materialized_view_columns(name))
+    }
 }
 
 #[cfg(test)]
