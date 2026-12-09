@@ -595,7 +595,8 @@ impl EngineCore {
     }
 
     /// DDL を積んだ Tx の `CREATE OR REPLACE VIEW`。検査は共有 write txn 上で行い、失敗は印の前に返す。
-    /// 判定の順序と SQLSTATE は、DDL を積んでいない Tx の腕と同じ（列別名 → 循環 → 宣言 → 計画）。
+    /// 判定の順序は `CreateView` 腕にそろえ、matview の拒否（`0A000`）を列別名の検査より先に行う。
+    /// 以降は列別名 → 循環 → 宣言 → 計画で、DDL を積んでいない Tx の腕と同じ。
     fn replace_view_after_ddl<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -608,17 +609,8 @@ impl EngineCore {
         // 借用はこのブロックで閉じる。計画は所有値として外へ出す。
         let plan = {
             let w = txn.write_txn().ok_or_else(internal)?;
-            self.check_create_view_column_aliases_src(session, stmt, Some(w))?;
             let old = crate::catalog::view_definition_in(w, stmt.name())
                 .map_err(crate::sql::ddl::map_replace_view_error)?;
-            if old.is_some()
-                && crate::catalog::view_body_reaches_self_in(w, stmt.name(), stmt.body_sql())
-                    .map_err(crate::sql::ddl::map_replace_view_error)?
-            {
-                return Err(crate::sql::ddl::map_replace_view_error(
-                    crate::catalog::CatalogError::ViewReferenceCycle(stmt.name().to_string()),
-                ));
-            }
             let reads_matview =
                 relations_read_a_matview_in_txn(w, stmt.body_sql(), stmt.base_relation())?
                     || match &old {
@@ -629,6 +621,15 @@ impl EngineCore {
                     };
             if reads_matview {
                 return Err(matview_body_unsupported("CREATE OR REPLACE VIEW"));
+            }
+            self.check_create_view_column_aliases_src(session, stmt, Some(w))?;
+            if old.is_some()
+                && crate::catalog::view_body_reaches_self_in(w, stmt.name(), stmt.body_sql())
+                    .map_err(crate::sql::ddl::map_replace_view_error)?
+            {
+                return Err(crate::sql::ddl::map_replace_view_error(
+                    crate::catalog::CatalogError::ViewReferenceCycle(stmt.name().to_string()),
+                ));
             }
             crate::sql::view_check::check_declaration_src(
                 &self.storage,

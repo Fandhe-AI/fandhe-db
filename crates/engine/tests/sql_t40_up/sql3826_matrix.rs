@@ -94,6 +94,12 @@ fn matview_body_is_rejected_with_fixed_message() {
         "CREATE VIEW x (a, b) AS SELECT id, n FROM secretmv",
         "CREATE VIEW x AS SELECT id, n FROM secretmv WHERE n > 0 WITH CHECK OPTION",
         "CREATE OR REPLACE VIEW fresh AS SELECT id, n FROM secretmv",
+        // 列別名の過多・重複より matview の拒否が先に効き、`CREATE VIEW` と同じ `0A000` になる。
+        // 過多・重複は列を明示した本文だと構文段で拒否されるため、カタログから列を導出する `*` で作る。
+        "CREATE OR REPLACE VIEW fresh (a, b, c) AS SELECT * FROM secretmv",
+        "CREATE OR REPLACE VIEW fresh (n) AS SELECT * FROM secretmv",
+        "CREATE VIEW x (a, b, c) AS SELECT * FROM secretmv",
+        "CREATE VIEW x (n) AS SELECT * FROM secretmv",
     ];
     for form in forms {
         for entry in [Entry::Simple, Entry::Ext] {
