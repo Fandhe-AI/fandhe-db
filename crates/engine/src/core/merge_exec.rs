@@ -148,6 +148,12 @@ impl EngineCore {
                     ));
                 }
                 let (bound, schemas) = self.bind_merge_stmt_in_writer(session, w, stmt, &[])?;
+                // 多重防御: EXPLAIN 系のビュー対象は入口で閉じている（受け皿は #3691）。到達しても fail-closed。
+                if schemas.target_view.is_some() {
+                    return Err(SqlSurfaceError::transaction_feature_not_supported(
+                        "this statement is not supported after DDL inside a transaction block yet",
+                    ));
+                }
                 self.merge_explain_tree_from(w, session, stmt, &bound, &schemas)
             }
         }
@@ -472,7 +478,8 @@ impl EngineCore {
                 column_aliases,
                 ..
             } => {
-                if !super::txn_ddl::post_ddl_read_allowed(session, query) {
+                // 多重防御: ビュー対象と部分クエリの元の組は入口で閉じている（受け皿は #3691）。
+                if target_view.is_some() || !super::txn_ddl::post_ddl_read_allowed(session, query) {
                     return Err(unsupported());
                 }
                 self.merge_subquery_schema(

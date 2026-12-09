@@ -268,6 +268,7 @@ fn view_target_merge_after_ddl_matches_the_committed_ddl_oracle() {
 }
 
 // 絶対値: 受理される形の結果・事後の状態と、拒否の SQLSTATE。
+// tracked: #3691
 #[test]
 fn view_target_merge_absolute_outcomes() {
     let dump = |l: &str| observe(by_label(l), false, Mode::Simple);
