@@ -31,6 +31,8 @@ const RS_OFF: &str = "SET row_security = off";
 const ORDERS: [[&str; 3]; 2] = [["alice", "bob", "carol"], ["carol", "bob", "alice"]];
 const NOMV: &str = "err 42P01 undefined table: mv";
 const UTC_ROWS: &str = "alice=ok [\"alice-1\"] | bob=ok [\"bob-1\"] | carol=ok [\"carol-1\"]";
+/// 基表へ 1 行（02:00Z）足した後に UTC で評価した実体。
+const UTC_ROWS_NEW: &str = "alice=ok [\"alice-1\", \"alice-2\"] | bob=ok [\"bob-1\", \"bob-2\"] | carol=ok [\"carol-1\", \"carol-2\"]";
 
 fn ctx(t: &str) -> PolicyContext {
     PolicyContext::with_visibilities(t, [Visibility::Public, Visibility::Private]).expect("tenant")
@@ -124,6 +126,25 @@ fn exec(core: &EngineCore, who: &str, sets: &[&str], sql: &str) -> String {
     exec_with(core, who, sets, sql, false)
 }
 
+/// 全員の基表へ 1 行ずつ足す（`ts` = 02:00Z。RLS 有りの bob は自分のポリシーを通る `bob-0` を足す）。
+/// REFRESH 後に他テナントの実体が新しい行へ切り替わったかで、ジョブの正常完走まで観測できる。
+fn add_rows(core: &EngineCore, bob_rls: bool) {
+    for (i, t) in ["alice", "bob", "carol"].iter().enumerate() {
+        let body = if bob_rls && *t == "bob" {
+            "bob-0".to_string()
+        } else {
+            format!("{t}-2")
+        };
+        let id = 900 + i;
+        let sql = format!(
+            "INSERT INTO docs (id, embedding, body, ts) VALUES ({id}, '[1,2]', '{body}', '2026-01-01 02:00:00+00') USING OPERATION_ID 'add-{id}'"
+        );
+        let mut s = SessionState::default();
+        let o = run_in(core, t, &mut s, &sql);
+        assert!(o.starts_with("ok"), "{sql}: {o}");
+    }
+}
+
 /// 読み手は毎回既定のセッションで読む。`body` の一覧か、エラーの要点を返す。
 fn bodies(core: &EngineCore, t: &str) -> String {
     let mut s = SessionState::default();
@@ -183,6 +204,7 @@ fn refresh_rs_obs(order: &[&str], who: &str, sets: &[&str]) -> String {
     assert!(exec(&core, "alice", &[], MV_ALL).starts_with("ok"));
     drain(&core, false);
     let before = reads(&core);
+    add_rows(&core, true);
     let r = exec(&core, who, sets, REFRESH);
     let pre = reads(&core);
     drain(&core, false);
@@ -200,6 +222,7 @@ fn refresh_tz_obs(
     let (core, _g) = world(order, false);
     assert!(exec(&core, "alice", &[], MV_TS).starts_with("ok"));
     drain(&core, false);
+    add_rows(&core, false);
     let r = exec_with(&core, who, sets, REFRESH, fired);
     let pre = reads(&core);
     drain(&core, drain_fired);
@@ -277,8 +300,19 @@ fn row_security_off_of_the_executor_in_refresh_keeps_other_tenants_entities() {
         let l: Vec<&str> = on.lines().collect();
         assert!(l[1].starts_with("ok RefreshMaterializedView"), "{on}");
         assert!(l[0].contains("bob=ok [\"bob-0\"] "), "{on}");
-        // 他テナントの実体は流す前後とも旧実体と同じ（自分のポリシーで絞られた行）。
-        assert!(l[3].contains("bob=ok [\"bob-0\"] "), "{on}");
+        // 流す前は旧実体のまま。流した後は、基表へ足した行を含む実体へ他テナントも切り替わる
+        // （ジョブが失敗して旧実体が残る場合を検出する。bob は自分のポリシーで絞られた行）。
+        // 実行者の実体だけは文の中で更新済み。他テナントの実体は旧実体のまま。
+        for x in ["alice", "bob", "carol"].iter().filter(|x| **x != who) {
+            let old = l[0].split(" | ").find(|p| p.starts_with(x)).unwrap_or("");
+            assert!(l[2].contains(old), "{x}: {on}");
+        }
+        assert!(
+            l[3].contains("alice=ok [\"alice-0\", \"alice-1\", \"alice-2\"]")
+                && l[3].contains("bob=ok [\"bob-0\", \"bob-0\"]")
+                && l[3].contains("carol=ok [\"carol-0\", \"carol-1\", \"carol-2\"]"),
+            "{on}"
+        );
         no_foreign_names(who, l[1]);
     }
     // 自分の RLS 表を off で更新する文は 42501 で、全員の実体は旧実体のまま。
@@ -323,22 +357,30 @@ fn time_zone_of_the_executor_reaches_only_its_own_context_in_create() {
 fn time_zone_of_the_executor_in_refresh_changes_only_its_own_entity() {
     for who in ["alice", "carol"] {
         let u = same_across_orders(|o| refresh_tz_obs(o, who, &[], false, false));
-        assert!(
-            u.contains(&format!("pre {UTC_ROWS}")) && u.ends_with(&format!("post {UTC_ROWS}")),
-            "{u}"
-        );
+        // 実行者の実体は文の中で更新済み（UTC）。他テナントは流した後に新しい行へ切り替わる。
+        let own_utc = format!("{who}=ok [\"{who}-1\", \"{who}-2\"]");
+        let ls: Vec<&str> = u.lines().collect();
+        assert!(ls[1].contains(&own_utc), "{u}");
+        assert!(u.ends_with(&format!("post {UTC_ROWS_NEW}")), "{u}");
         let t = same_across_orders(|o| refresh_tz_obs(o, who, &[TOKYO], false, false));
         assert!(t.starts_with("ok RefreshMaterializedView"), "{t}");
+        let own = format!("{who}=ok [\"{who}-0\", \"{who}-1\", \"{who}-2\"]");
         for x in ["alice", "bob", "carol"] {
-            let want = if x == who {
-                format!("{x}=ok [\"{x}-0\", \"{x}-1\"]")
+            // 流す前（旧実体）は他テナントとも UTC 由来の旧実体。流した後は UTC のジョブが
+            // 新しい行まで反映する。実行者の実体だけが Tokyo の評価で全行になる。
+            let pre = if x == who {
+                own.clone()
             } else {
                 format!("{x}=ok [\"{x}-1\"]")
             };
-            // 流す前（旧実体）も流した後（UTC のジョブ）も、他テナントは UTC 由来の実体。
-            for line in t.lines().skip(1) {
-                assert!(line.contains(&want), "{x}: {t}");
-            }
+            let post = if x == who {
+                own.clone()
+            } else {
+                format!("{x}=ok [\"{x}-1\", \"{x}-2\"]")
+            };
+            let ls: Vec<&str> = t.lines().collect();
+            assert!(ls[1].contains(&pre), "{x}: {t}");
+            assert!(ls[2].contains(&post), "{x}: {t}");
         }
     }
 }
@@ -378,5 +420,7 @@ fn statement_deadline_of_the_executor_cancels_only_its_own_statement() {
         let a = same_across_orders(|o| refresh_tz_obs(o, who, &[TOKYO], false, true));
         let b = same_across_orders(|o| refresh_tz_obs(o, who, &[TOKYO], false, false));
         assert_eq!(a, b, "{who}");
+        // 期限切れのスレッドで流しても、他テナントの実体は新しい行へ切り替わる。
+        assert!(a.contains("bob=ok [\"bob-1\", \"bob-2\"]"), "{a}");
     }
 }
