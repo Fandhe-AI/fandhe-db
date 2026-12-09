@@ -560,3 +560,18 @@ Issue #3703 の手順へ次の順で接続する。
 - テスト: `crates/engine/tests/table_rls/table42_matview_cross_tenant_nonobservation.rs`。他テナントの状態（実体量・ジョブの失敗・停止・掃除の滞留）を変えた世界で、alice の autocommit の CREATE・REFRESH・DROP・`DROP TABLE ... CASCADE`・`DROP SCHEMA ... CASCADE` の応答と確認点の数が一致すること、Tx 内の CREATE が全世界で同じ `42501` になること、読み手 bob の応答が carol の状態によらず同じで初回の `55000` が同一文言であることを固定した
 - 4 節の表に、基表の走査の確認点と印の打ち直しの 2 経路を追記した
 - 本番コードの変更なし。security-auditor の監査は PR 側で実施・記録する（#3955）
+
+## 実装の記録（Issue #3753: 実行者のセッション設定の及ぶ範囲）
+
+- テスト: `crates/engine/tests/table_rls/table42_matview_session_settings.rs`。autocommit の CREATE・REFRESH を、実行者（alice・bob・carol）と注入集合の並びを入れ替えて観測し、現状を固定した。本番コードの変更なし
+- 前提: 他文脈はジョブが評価する。実行者の設定が他文脈へ届く経路は、印の TimeZone と、ジョブを回すスレッドの thread-local の 2 つ
+- 他テナントの行・評価の成否は、どの世界でも実行者の応答に現れない（実行者の応答は他テナントの RLS の有無で変わらない）。行の余分な露出も無い
+
+| 設定 | 観測 | 固定したテスト | 修正の要否 |
+| ---- | ---- | -------------- | ---------- |
+| `row_security = off` | 実行者の文脈だけに効く。RLS 有効の表を自分で実体化する実行者は `42501` で、定義・印・他テナントの実体は残らない。他テナントの実体は off でも on でも同じで、各自のポリシーで絞られた行になる | `row_security_off_of_the_executor_*`・`other_tenants_rls_*` | 不要の見立て（オーナー判断: #3632） |
+| 文の期限 | 実行者の評価だけが `57014` で、定義・印は残らず、REFRESH は旧実体のまま。期限切れのスレッドでジョブを流しても他テナントの実体は期限なしと一致する | `statement_deadline_of_the_executor_*` | 不要の見立て（オーナー判断: #3632） |
+| `TimeZone`（TZ 無しの時刻リテラルの束縛） | 実行者の文脈だけが実行者の TimeZone で評価され、他文脈は UTC のまま評価される。同じ本文でも実行者と他テナントで束縛が食い違う（CREATE・REFRESH とも） | `time_zone_of_the_executor_*` | 要検討: 印の TimeZone での束縛（オーナー判断: #3632） |
+| 実行者の thread-local を持つスレッドでジョブが走る場合 | 公開 API から作れず未観測。本番は無スコープの専用スレッドで回す。コードの読み取りのみ | なし | 修正候補: ジョブ本体で `RowSecurityScope`・`SessionTimeZoneScope` を張る（#3632） |
+
+- 受け皿はすべて #3632。修正と実行境界の設計は本 Issue の対象外
