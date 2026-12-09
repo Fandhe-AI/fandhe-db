@@ -158,6 +158,7 @@ mod sql3748_rejections;
 mod sql3748_rewind;
 mod sql3749_after;
 mod sql3749_create;
+mod sql3755_plpgsql_search_path_conflict;
 mod sql3823_param_type_replan;
 mod sql3824_vanished_column;
 mod sql3825_txn_schema_elements_after_ddl;

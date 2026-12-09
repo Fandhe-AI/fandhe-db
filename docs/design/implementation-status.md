@@ -3409,3 +3409,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `table42_matview_session_settings`（`row_security`・文の期限・`TimeZone` を、実行者と注入集合の並びを入れ替えて固定）。
 - 観測: 他テナントの行・評価の成否は実行者の応答に現れない。`TimeZone` だけが実行者の文脈と他文脈で束縛が食い違う。
 - 記録: `docs/design/matview-materialization-boundary.md`「#3753」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 修正と実行境界の設計・他テナントの負荷は #3632。
+
+### #3755 PL/pgSQL 本体の FROM が search_path で SCHEMA の表へ解決されるときの 42702 を検出する（SQL-80 のポインタ。親 #3533）
+
+- `42702` 検査が、本体の文と同じ読み取り源・順序（`search_path` 解決 → 修飾名解決）で関係名を解いてから表の列を引く。トリガ本体・`DO`・ルーチンの全経路で、順位に従った表の列で判定する。
+- 一時表・`public` が隠れた path の裸の名前は public の列で判定しない。Session 経路の表の読み取り失敗は握りつぶさず伝播する。
+- テスト: `sql3755_plpgsql_search_path_conflict`（順位・3 テナントの越境・DDL 済みの Tx のトリガ）。`sql3719`・`sql3739` の陽性対照を更新した。
+- 記録: `docs/design/plpgsql-subset.md`「`42702` の検出方式」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 式の最上位 FROM は #3636、権限ゲートとの順序は #3637、DDL 済みの Tx の `DO`・ルーチンは #3729。
