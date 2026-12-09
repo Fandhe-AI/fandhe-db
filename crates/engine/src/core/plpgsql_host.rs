@@ -507,12 +507,22 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         tokens: &[Token],
         sites: &[VarSite],
     ) -> Result<(), SqlSurfaceError> {
-        if !self
-            .conflict_checked
-            .insert((key.0, key.1, self.session.search_path_epoch()))
-        {
+        let cache_key = (key.0, key.1, self.session.search_path_epoch());
+        if self.conflict_checked.contains(&cache_key) {
             return Ok(());
         }
+        // 検査済みの記録は検査が衝突なしで完了したときだけ残す（Err 後の再実行で素通りさせない。fail-closed）。
+        self.check_conflicts_uncached(tokens, sites)?;
+        self.conflict_checked.insert(cache_key);
+        Ok(())
+    }
+
+    /// [`Self::check_conflicts`] の本体（キャッシュを持たない）。
+    fn check_conflicts_uncached(
+        &mut self,
+        tokens: &[Token],
+        sites: &[VarSite],
+    ) -> Result<(), SqlSurfaceError> {
         let names: Vec<&str> = sites
             .iter()
             .filter(|s| is_column_capable(s.role))

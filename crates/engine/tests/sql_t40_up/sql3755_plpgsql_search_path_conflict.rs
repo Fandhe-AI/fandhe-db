@@ -327,3 +327,23 @@ fn trigger_body_reads_the_shape_changed_in_the_same_tx() {
         }
     }
 }
+
+/// 42702 を `EXCEPTION` で捕捉したあとの 2 周目も検査は素通りしない（検査済みの記録は衝突なしで完了した
+/// ときだけ残す。fail-closed）。2 周目も再び拒否される（巻き戻し不能の `0A000` 等）ため DO は失敗する。
+/// 素通りすると 2 周目の `PERFORM` が成功し、DO が成功してしまう。
+#[test]
+fn caught_conflict_is_detected_again_on_the_next_iteration() {
+    let (core, _g) = new_core("sql3755-loop");
+    setup(&core, "alice", "CREATE TABLE t (x INTEGER)");
+    let mut session = bound_session("alice");
+    let body = "DECLARE x INTEGER := 1; n INTEGER := 0; BEGIN \
+         FOR i IN 1..2 LOOP \
+           BEGIN PERFORM 1 FROM t WHERE x = 1; \
+           EXCEPTION WHEN OTHERS THEN n := n + 1; END; \
+         END LOOP; END";
+    let r = core.execute_sql_in_session(&ctx("alice"), &mut session, &format!("DO $${body}$$"));
+    assert!(
+        r.is_err(),
+        "second iteration skipped the 42702 check: {r:?}"
+    );
+}
