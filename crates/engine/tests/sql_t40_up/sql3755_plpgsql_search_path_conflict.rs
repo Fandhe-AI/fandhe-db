@@ -9,6 +9,7 @@
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
+use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
@@ -328,22 +329,66 @@ fn trigger_body_reads_the_shape_changed_in_the_same_tx() {
     }
 }
 
-/// 42702 を `EXCEPTION` で捕捉したあとの 2 周目も検査は素通りしない（検査済みの記録は衝突なしで完了した
-/// ときだけ残す。fail-closed）。2 周目も再び拒否される（巻き戻し不能の `0A000` 等）ため DO は失敗する。
-/// 素通りすると 2 周目の `PERFORM` が成功し、DO が成功してしまう。
+/// `public` が隠れた path でも、本体内の修飾名（`public.t`・`s1.t`）の `FROM` は構文で拒否され、検査から黙って外れない。
+/// 同じ path の未修飾名は文が `42P01` になる（`bare` は修飾名の表名を含まない）。
 #[test]
-fn caught_conflict_is_detected_again_on_the_next_iteration() {
-    let (core, _g) = new_core("sql3755-loop");
+fn qualified_names_are_rejected_not_skipped_when_public_is_hidden() {
+    let setup_sql = [
+        ("alice", "CREATE SCHEMA s1"),
+        ("alice", "CREATE SCHEMA s9"),
+        ("alice", "CREATE TABLE s1.t (x INTEGER)"),
+        ("alice", "CREATE TABLE t (x INTEGER)"),
+    ];
+    for (i, from) in ["s1.t", "public.t"].into_iter().enumerate() {
+        let got = run_world(
+            &format!("sql3755-qual-{i}"),
+            &setup_sql,
+            Some("s9"),
+            "x",
+            from,
+        );
+        // 本体内の修飾名の `FROM` は 42702 の検査の前に構文で拒否される（黙って通らない。fail-closed）。
+        expect_all(from, &got, Some("42601"));
+    }
+    let got = run_world("sql3755-qual-bare", &setup_sql, Some("s9"), "x", "t");
+    expect_all("bare", &got, Some("42P01"));
+}
+
+/// `EXCEPTION` で `42702` を捕捉するループ関数を `iters` 周で `SELECT f()` として呼ぶ。
+fn run_catch_loop(label: &str, iters: u32) -> Result<SqlOutcome, SqlSurfaceError> {
+    let (core, _g) = new_core(label);
     setup(&core, "alice", "CREATE TABLE t (x INTEGER)");
     let mut session = bound_session("alice");
-    let body = "DECLARE x INTEGER := 1; n INTEGER := 0; BEGIN \
-         FOR i IN 1..2 LOOP \
+    let c = ctx("alice");
+    let body = format!(
+        "DECLARE x INTEGER := 1; n INTEGER := 0; st TEXT := ''; BEGIN \
+         FOR i IN 1..{iters} LOOP \
            BEGIN PERFORM 1 FROM t WHERE x = 1; \
-           EXCEPTION WHEN OTHERS THEN n := n + 1; END; \
-         END LOOP; END";
-    let r = core.execute_sql_in_session(&ctx("alice"), &mut session, &format!("DO $${body}$$"));
-    assert!(
-        r.is_err(),
-        "second iteration skipped the 42702 check: {r:?}"
+           EXCEPTION WHEN OTHERS THEN n := n + 1; st := SQLSTATE; END; \
+         END LOOP; \
+         IF st = '42702' THEN RETURN n; END IF; RETURN -1; END"
     );
+    let create = format!("CREATE FUNCTION f() RETURNS integer LANGUAGE plpgsql AS $${body}$$");
+    core.execute_sql_in_session(&c, &mut session, &create)
+        .expect("create");
+    core.execute_sql_in_session(&c, &mut session, "SELECT f()")
+}
+
+/// 1 周目は `42702` を捕捉して `n = 1`（捕捉した SQLSTATE も `42702`）。2 周目も検査は素通りしない
+/// （検査済みの記録は衝突なしで完了したときだけ残す。fail-closed）。再検出は、書き込み後は捕捉できない
+/// 固定文言の `0A000` で観測する。素通りすると 2 周目の `PERFORM` が成功し、関数は成功してしまう。
+#[test]
+fn caught_conflict_is_detected_again_on_the_next_iteration() {
+    match run_catch_loop("sql3755-loop1", 1) {
+        Ok(SqlOutcome::Query(q)) => {
+            assert_eq!(q.rows.len(), 1);
+            let dbg = format!("{:?}", q.rows);
+            assert!(dbg.contains("SignedInteger(1)"), "{dbg}");
+        }
+        other => panic!("1 iteration: expected n = 1 with 42702: {other:?}"),
+    }
+    match run_catch_loop("sql3755-loop2", 2) {
+        Err(e) => assert_eq!(e.wire_code(), "0A000", "{e:?}"),
+        Ok(r) => panic!("second iteration skipped the 42702 check: {r:?}"),
+    }
 }

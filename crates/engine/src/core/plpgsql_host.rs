@@ -590,11 +590,17 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 crate::sql::search_path::apply_rewrites(&mut work, res.rewrites);
             }
         }
-        // 解決後も未修飾のままの名前の位置（`public.` 修飾・内部キーは含まない）。
+        // 解決後も未修飾のままの名前の位置（修飾名の表名・スキーマ修飾子・内部キー `#…` は含まない）。
+        let is_dot =
+            |i: Option<usize>| matches!(i.and_then(|i| work.get(i)), Some(Token::Punct('.')));
         let bare: HashSet<usize> = work
             .iter()
             .enumerate()
-            .filter(|(_, t)| matches!(t, Token::Ident(n) if !n.starts_with('#')))
+            .filter(|(i, t)| {
+                matches!(t, Token::Ident(n) if !n.starts_with('#'))
+                    && !is_dot(i.checked_sub(1))
+                    && !is_dot(Some(i + 1))
+            })
             .map(|(i, _)| i)
             .collect();
         // 関係名の解決に失敗する文は、後続の解析が同じ理由で拒否する（ここでは検査を省く）。
@@ -933,7 +939,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     /// 解決済みの関係キーのスキーマを引く（`42702` 検査・`%TYPE`・`%ROWTYPE` の共通の読み口。Issue #3719）。
     /// トリガ発火文脈は外側の write txn（同じ Tx の DDL 済みの形）から読み、それ以外（関数・`DO`）は従来どおり
     /// 確定済みカタログを読む（DDL 後の `DO`・ルーチンは別途拒否される。読み取り元は変えない）。
-    /// 不在と、確定済みカタログの読み取り失敗は区別のない `None`（従来挙動）。
+    /// 不在（`TableNotFound`・`Invalid`）は `None`。それ以外の読み取りの失敗は `Err` で伝播する。
     fn relation_schema(&self, key: &str) -> Result<Option<TableSchema>, SqlSurfaceError> {
         match &self.txn {
             HostTxn::Trigger(b) => b.handle.relation_schema(key),
