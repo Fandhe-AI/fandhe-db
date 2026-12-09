@@ -91,7 +91,13 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   このジョブ以外のジョブ・workflow への `id-token: write` の付与は従来どおり指摘する。
   public リポジトリのため runner は GitHub ホステッドを既定とし、self-hosted の使用は
   ai-review の reusable workflow の review ジョブ（provider: codex・antigravity・local LLM。
-  組織承認済み例外。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）に限る。
+  組織承認済み例外。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）と、
+  次の別枠の限定許可に限る。
+  **別枠: AI レビューの `preflight`・`post_feedback`・集約の `ai-review-gate` は軽量ランナーの public 用
+  （ラベル `gha-light-public`）で動かしてよい**（承認済み 2026-12-09。review ジョブの provider 専用 runner の例外とは別の許可）。
+  使う場所は `.github/workflows/ai-review.yml` の `post-feedback-runner`（preflight・post_feedback）と
+  `gate-runner`（gate）の 2 つの入力だけで、`runs-on`・`runner`・`runner-label` など他の runner 宣言は
+  従来どおり GitHub ホステッドだけ。条件・適用範囲は Fandhe-AI/actions の `docs/runner-policy.md` §3 に従い、ここへ書き写さない。
   **束ね先の結合テストを rust-ci の `cargo test` から外して別ジョブで流す変更は、弱体化に当たらない**（オーナー判断
   2026-12-01。PR の待ち時間の短縮のため）。ただし `.claude/rules/github-actions.md`「rust-ci の cargo test から外す
   結合テスト（束ね先）」の条件（外し方は `[[test]]` の `test = false` だけ・`--workspace --all-features` のまま名指しで流す・
