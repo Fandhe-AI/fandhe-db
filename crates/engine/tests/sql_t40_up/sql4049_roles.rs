@@ -237,7 +237,8 @@ fn owner_like_principals_match_committed_and_autocommit_worlds() {
 
 /// ACL の主体の簡易クエリは 3 世界で一致し、拡張クエリは DDL 済みの Tx で Parse の段の固定文言 `0A000`（基準より広く通らない。
 /// 権限の拒否になる形は基準と同じ `42501`）。存在しない列も、DDL 済みの Tx では権限の照会前に `0A000` で止まり列名を返さない。
-// tracked: #3713
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#3818 の実装記録」
 #[test]
 fn acl_principals_simple_matches_and_extended_stays_fail_closed() {
     for grant in [Grant::Read, Grant::Write] {
@@ -309,8 +310,9 @@ fn unprivileged_principals_get_the_same_denial_in_every_world() {
 /// 権限の無い主体への、表・SCHEMA の有無の見せ方。基準（autocommit・確定済みカタログの Tx）は、存在する表に `42501`、存在しない表に
 /// `42P01` を返す（PG と同じ）。DDL 済みの Tx は、存在する表・存在しない表・他テナントだけが持つ SCHEMA 修飾の表で基準と同じ結果を
 /// 返し、他テナントの名前・値が文言に入らない。同じ Tx で所有者が作った表だけは、基準（`42501`）と違い、存在しない表と同じ
-/// `42P01`（存在を見せない安全側の差。ACL の照会が要る形の受け皿 #3713）として固定する。
-// tracked: #3713
+/// `42P01`（存在を見せない安全側の差。ACL の照会が要る形の意図的な拒否）として固定する。
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn existence_is_not_disclosed_beyond_the_committed_baseline() {
     let extra = "CREATE TABLE v (id BIGINT PRIMARY KEY, body TEXT)";

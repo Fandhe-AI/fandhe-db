@@ -25,7 +25,8 @@ fn begin<'a>(core: &'a EngineCore, s: &mut SessionState, ddls: &[&str]) -> Sessi
 }
 
 /// 許可リストの外の形は、固定文言の `0A000`（名前を含まない）で Tx が `Failed` になる。
-// tracked: #4155
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn forms_outside_the_allowlist_stay_rejected() {
     let forms = [
@@ -99,7 +100,6 @@ fn mixture_with_an_empty_schema_rejects_copy_like_select() {
 }
 
 /// `TO` に名前付きロールを書いた DDL は、autocommit と同じ拒否（後続文には届かない）。
-// tracked: #3713
 #[test]
 fn named_role_target_is_rejected_like_autocommit() {
     let (core, _g) = world("sql4150_to", true);

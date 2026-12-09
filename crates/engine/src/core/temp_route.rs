@@ -1279,7 +1279,7 @@ impl EngineCore {
             Self::schema_usage_writer(txn)?,
         )?;
         // ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の ACL 判定は確定済みカタログを引く
-        // （Issue #3551・D7・#3744。受け皿は #3713）。
+        // （Issue #3551・D7・#3744。意図的な拒否）。
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         if matches!(prepared.route, PreparedRoute::Plain) {
             prepared.catalog_view = txn.catalog_view();

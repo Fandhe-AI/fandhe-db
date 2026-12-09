@@ -55,7 +55,9 @@ fn rejections_shared_with_autocommit_match_the_oracle() {
     }
 }
 
-// tracked: #3691, #3693, #3713
+// tracked: #3691, #3693
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn unwired_ddl_keeps_view_writes_closed() {
     for (label, ddls) in [

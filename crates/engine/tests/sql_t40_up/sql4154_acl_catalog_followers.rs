@@ -155,7 +155,8 @@ fn set_role_stays_closed_after_role_and_owner_ddl() {
 }
 
 /// 他の種別・DDL との混在と、結合 DML・データ変更 CTE・カーソルは固定文言の `0A000` で閉じたまま。
-// tracked: #4155
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn mixtures_and_unlisted_forms_stay_closed() {
     let mixes: &[&[&str]] = &[

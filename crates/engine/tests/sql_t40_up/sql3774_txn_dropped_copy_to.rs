@@ -637,7 +637,8 @@ fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
 }
 
 /// 権限の DDL（guarded）の後の `COPY TO` は拒否のまま。
-// tracked: #3713
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn guarded_ddl_keeps_copy_to_rejected() {
     let (core, _g) = new_core("sql3774-guarded");

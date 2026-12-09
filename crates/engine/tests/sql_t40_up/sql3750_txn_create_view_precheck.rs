@@ -385,11 +385,11 @@ fn failed_precheck_returns_before_the_ddl_mark_and_rolls_back_to_savepoint() {
 }
 
 /// 残る拒否は固定文言の `0A000` で、名前を含まない。
-// tracked: #3713, #3693
+// tracked: #3533, #3693
 #[test]
 fn remaining_rejections_are_fixed_messages() {
     let forms = [
-        // 関数の後（#3713）
+        // 関数の後（#3533）
         (
             "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
             "CREATE VIEW v (a, b) AS SELECT id, n FROM t",

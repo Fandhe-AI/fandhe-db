@@ -172,7 +172,8 @@ fn ddl_txn_holds_the_writer_so_acl_changes_wait_and_time_out() {
 
 /// writer を取る前（DDL の前）に別セッションの REVOKE が確定した場合: ACL の対象の古い準備済み文は DDL の後に通らず
 /// （固定文言の `0A000`）、所有者相当の古い準備済み文は ACL を引かないので簡易クエリと同じ結果。
-// tracked: #3713
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#3818 の実装記録」
 #[test]
 fn revoke_committed_before_ddl_does_not_let_stale_acl_subject_through() {
     let (core, _g) = world("sql3744-interrupt-revoke");

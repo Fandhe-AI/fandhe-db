@@ -321,11 +321,11 @@ fn verbose_writes_nothing() {
 }
 
 /// `removed`・`schema_changed`・未結線の guarded（権限は Issue #4151 で受理に変わった）の Tx の VERBOSE は従来どおり固定文言の `0A000`（表名・列名を含まない）。
-// tracked: #3693, #3713
+// tracked: #3693
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_stay_fixed_and_do_not_leak() {
-    // removed は #3693、guarded は #3713。schema_changed は意図的な拒否。
+    // removed は #3693、guarded・schema_changed は意図的な拒否。
     let w = base("sql4045-rej");
     let mut op = operator("alice");
     auto(&w, "alice", &mut op, "CREATE ROLE rr");

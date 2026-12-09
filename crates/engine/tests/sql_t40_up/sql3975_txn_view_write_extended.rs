@@ -570,7 +570,9 @@ fn instead_of_triggers_stay_rejected_in_every_extended_entry() {
     }
 }
 
-// tracked: #3691, #3693, #3713
+// tracked: #3691, #3693
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn unwired_ddl_keeps_extended_view_writes_closed() {
     for (label, ddls) in [

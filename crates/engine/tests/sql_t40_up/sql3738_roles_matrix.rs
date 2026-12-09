@@ -249,8 +249,9 @@ fn table() -> Vec<(Who, bool, &'static str, &'static str, &'static str)> {
 
 /// 主体ごとの `BEGIN` → DDL（所有者）→ `TRUNCATE`（主体）の結果表（簡易・拡張）。基準（同じ DDL を確定させた世界の Tx）と
 /// DDL を積んだ Tx の両方を絶対値で固定する。権限の再判定は `CASCADE` の閉包の全表に及び、確定済みの `REVOKE` の後に古い権限で
-/// 通らない。DDL 済みの Tx の方が基準より広く通る形は無い（ACL の対象の拡張クエリは固定文言の `0A000`。受け皿 #3713）。
-// tracked: #3713
+/// 通らない。DDL 済みの Tx の方が基準より広く通る形は無い（ACL の対象の拡張クエリは固定文言の `0A000`。意図的な拒否）。
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#3818 の実装記録」
 #[test]
 fn bound_role_matrix_for_truncate_after_ddl_is_pinned() {
     let mut bad = Vec::new();

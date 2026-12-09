@@ -377,7 +377,8 @@ fn assert_rejected(label: &str, setup: &[&str], ddl: &[&str], sql: &str) {
 const COPY_T: &str = "COPY t (id, body) FROM STDIN USING OPERATION_ID 'c3723-rej'";
 
 /// 権限・ポリシー等の DDL（`guarded`）の後は拒否のまま（確定済みカタログから権限を読むため）。
-// tracked: #3713
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn extended_copy_after_guarded_ddl_is_still_rejected() {
     assert_rejected(

@@ -255,7 +255,8 @@ fn extended_copy_fail_after_ddl_aborts_the_transaction() {
 
 /// 従来どおり拒否する形（権限の DDL。`dropped` は Issue #4046、SCHEMA 配下の表の作成は Issue #4034 で受理に変えた。`CREATE SCHEMA` だけの Tx は Issue #3748 で受理）は `0A000`。`CopyInResponse` を
 /// 送らず Tx は `E` になり、行は残らない。
-// tracked: #3713
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn extended_copy_after_unwired_ddl_is_rejected_over_the_wire() {
     let cases: [(&str, &[&str], &[&str]); 1] = [(

@@ -439,7 +439,6 @@ fn force_is_visible_only_inside_the_write_txn() {
 }
 
 /// `TO` に名前付きロールを書く形は DDL の段で拒否される（autocommit・Tx 内とも同じ SQLSTATE）。
-// tracked: #3713
 #[test]
 fn named_role_target_is_rejected_at_ddl_in_both_paths() {
     let (core, _g) = fixture(true);

@@ -5821,3 +5821,38 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **残した拒否**: INSTEAD OF のビュー（#3691）、`removed`・`schema_changed`・guarded（#3693・#3713・#3691）、autocommit と同じ拒否（意図的）は従来どおり。
 - **テスト**: engine の `sql3975_txn_view_write_extended`（DDL × 文 × 拡張クエリの入口をオラクルと比較・`$n`・DDL の前の Parse・Parse 後の 2 つ目の DDL・V4・V7・巻き戻し・3 テナント・残る拒否）、`sql3974_matrix`・`sql3769_matrix` の拡張クエリの入口、wire-server の `sql3975_txn_view_write_extended`。
 - **対象外**: INSTEAD OF の発火・結合 DML と `MERGE` のビュー対象・本体からの書き込み（#3691）、`removed` 後（#3693）、guarded 後（#3713）、副問い合わせ等の内側のビュー（#3533）、PG17 の実機照合（未実施）。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+## #4155 の整理記録（Tx 内のセキュリティ系 DDL の後の残る拒否と tracked 注記の解消。SQL-80・SQL-40 のポインタ。親 #3713）
+
+親 #3713 を指していた `tracked:` 注記（67 行）と、#4150〜#4154 が受け皿に置いた #4155 の注記（9 行）を 1 件ずつ仕分け、どちらも 0 件にした。
+新しい形は受理しない。挙動・アサーションは変えない（注記とコメントだけ）。
+
+| 仕分け | 内容 |
+| ------ | ---- |
+| 受理済み・拒否の固定なし | 注記だけが古い 11 行は外した（拒否を固定する語彙が本体に無い、または既に `intentional:` がある） |
+| 別の受け皿 | 関数の DDL（`DROP FUNCTION`・`CREATE FUNCTION`）の後は #3533 の F3 へ付け替えた。併記の #3691・#3693・#3784・#3787・#3826 は残し、#3713 だけを外した |
+| 意図的な拒否 | 下の形。注記は `intentional: docs/design/explicit-transaction.md` |
+
+併記の close 済み番号（#3696）は残した。
+
+### 結線しない形（意図的な拒否）
+
+いずれも SQLSTATE は `0A000`（C5 のみ `42P01`）。簡易クエリ・拡張クエリ（Parse／Bind／Execute）・`COPY` の入口で同じ固定文言を返し、名前・存在・件数を含まない。
+Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTransaction` のまま。
+
+| 形 | 理由 |
+| -- | ---- |
+| 結線済みの種別だけの Tx での列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路・UDF 呼び出し） | 読み取り元（解決器・ACL・ポリシー・トリガ定義）を write txn にそろえる結線が無い。確定済みカタログで判定する fail-open を避ける |
+| 種別の混在（ロール・ポリシー・権限・トリガの組）と、それらと表・SCHEMA・`dropped`・`removed`・改名の DDL の混在 | 許可リスト（`policy_marks_allow`・`acl_catalog_marks_allow_in`・`trigger_marks_allow_in`）と読み取り元の述語（`ddl_acl_writer_wired`・`ddl_trigger_only`・`ddl_acl_catalog_only`）が単一種別の前提で、和では成り立たない。古いカタログで通る fail-open を避ける |
+| `SET ROLE`・`RESET ROLE`、ビュー経由の書き込み・INSTEAD OF、DO・ルーチン本体 | 「#4152 の実装記録」「#4154 の実装記録」に理由を記録済み |
+| ACL の対象の主体の拡張クエリ | 「#3818 の実装記録」 |
+| ACL の対象から、同じ Tx で所有者が作った表が `42P01` になる形 | 存在を見せない安全側の差 |
+| `CREATE POLICY ... TO <名前付きロール>` | Tx に固有の制限ではなく autocommit 側の制限（`docs/design/row-security-policy-composition.md` の `TO` 句）。Tx は autocommit と一致させる |
+
+比較対象との差: PostgreSQL 17 はこれらの形をすべて受理するので既知の差であり、過剰拒否側（fail-closed）に倒している。
+
+### 関数の DDL の後
+
+`Function` の印（`DROP FUNCTION`）と `has_function_ddl`（`CREATE FUNCTION`）の後は受理しない。Tx 対応の UDF refresh が前提で、理由は「#4154 の実装記録」の Function を結線しない理由を参照する。受け皿は #3533 の F3。
+
+本節の対象外: 新しい形の受理（#3713 の他の子）、Function の受理に要る Tx 対応の UDF refresh の Issue（未起票。起票は承認制）、最終の監査と突合は #4156。
