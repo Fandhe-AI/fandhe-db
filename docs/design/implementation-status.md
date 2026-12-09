@@ -3397,4 +3397,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 単独形・`IF EXISTS`・複数アクションの子・SCHEMA 配下の表を共有 write txn で受理する。適用の本体は autocommit と共有し、SQLSTATE と巻き戻し後の状態も一致する。
 - テスト: `sql3715_txn_drop_expression`。拒否固定は ENUM 型の形（`tracked: #3714`）へ付け替えた。
 - 記録: `docs/design/explicit-transaction.md`「#3715 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
-
