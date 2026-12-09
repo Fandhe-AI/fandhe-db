@@ -619,7 +619,7 @@ fn check_simple_query_only_after_ddl(
 }
 
 /// `UPDATE ... FROM`・`DELETE ... USING` の source のうち、DDL 済みの Tx で受理する形（実表・単純形ビュー）か（Issue #3971）。
-/// ビュー source は 1 表だけの形に限る。解決は [`crate::sql::txn_overlay::with_view_reads`] の区間で共有 write txn の
+/// source の個数が 1 のときだけビュー source を受理する（ビューが単純形かどうかは束縛側が判定する）。解決は [`crate::sql::txn_overlay::with_view_reads`] の区間で共有 write txn の
 /// ビュー定義から行う。新しい変種は黙って受理しない（fail-closed）。
 fn dml_sources_wired(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
     use crate::sql::allowlist::DmlFromSource;

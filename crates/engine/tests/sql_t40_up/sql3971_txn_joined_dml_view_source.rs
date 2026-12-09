@@ -174,6 +174,21 @@ const CASES: &[Case] = &[
         stmt: UPD,
     },
     Case {
+        label: "view-as-update-target",
+        ddl: &[VIEW, NOISE],
+        stmt: "UPDATE v SET body = u.body FROM u WHERE v.id = u.id",
+    },
+    Case {
+        label: "view-as-delete-target",
+        ddl: &[VIEW, NOISE],
+        stmt: "DELETE FROM v USING u WHERE v.id = u.id",
+    },
+    Case {
+        label: "table-and-view-sources",
+        ddl: &[VIEW, NOISE],
+        stmt: "UPDATE t SET body = v.body FROM v, u WHERE t.id = v.id AND t.id = u.id",
+    },
+    Case {
         label: "dropped-view",
         ddl: &[VIEW, "DROP VIEW v"],
         stmt: UPD,
