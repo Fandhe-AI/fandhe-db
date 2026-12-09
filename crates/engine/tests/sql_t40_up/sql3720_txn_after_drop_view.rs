@@ -654,8 +654,7 @@ fn path_world(label: &str) -> (EngineCore, CleanupGuard) {
 
 /// `DROP VIEW v` の後、`search_path = public, s` の未修飾 `v` が後順位の `s.v` へ解決される。DDL を積まない
 /// （自動コミットで DROP 済みの）世界と応答が一致し、`s.v` への書き込みが `t`（ビューの基表）へ及ばない。
-/// 簡易クエリと、DROP の後に Parse した拡張クエリで固定する。DROP の前に Parse した拡張クエリは、`TRUNCATE` を
-/// 除いて同じ結果になる（`TRUNCATE` の差は設計記録の「残す差」）。
+/// 簡易クエリと、DROP の後に Parse した拡張クエリ・DROP の前に Parse した拡張クエリで固定する。
 #[test]
 fn unqualified_name_resolves_to_a_later_schema_after_drop_view() {
     let (base, _g1) = path_world("sql3720-path-base");
@@ -710,18 +709,16 @@ fn unqualified_name_resolves_to_a_later_schema_after_drop_view() {
                 "{sql} ext={ext:?}"
             );
         }
-        // DROP の前に Parse した拡張クエリ（`TRUNCATE` は設計記録の「残す差」のため除く）。
-        if !sql.starts_with("TRUNCATE") {
-            let pre_t = [sp, "DROP VIEW v"];
-            let mut o = obs(OPERATOR, &pre_t, sql);
-            o.follow = Some("SELECT id FROM s.v");
-            o.ext = Some(true);
-            assert_eq!(
-                run_obs(&core, &o),
-                (first, Some(after)),
-                "{sql} parse-before"
-            );
-        }
+        // DROP の前に Parse した拡張クエリ。
+        let pre_t = [sp, "DROP VIEW v"];
+        let mut o = obs(OPERATOR, &pre_t, sql);
+        o.follow = Some("SELECT id FROM s.v");
+        o.ext = Some(true);
+        assert_eq!(
+            run_obs(&core, &o),
+            (first, Some(after)),
+            "{sql} parse-before"
+        );
     }
 }
 
@@ -730,7 +727,7 @@ fn unqualified_name_resolves_to_a_later_schema_after_drop_view() {
 fn unqualified_name_is_undefined_when_no_later_schema_has_it() {
     let (core, _g) = path_world("sql3720-path-none");
     for sql in DML {
-        for ext in [None, Some(false)] {
+        for ext in [None, Some(false), Some(true)] {
             let pre = ["DROP VIEW v"];
             let mut o = obs(OPERATOR, &pre, sql);
             o.ext = ext;
@@ -743,6 +740,47 @@ fn unqualified_name_is_undefined_when_no_later_schema_has_it() {
         run_obs(&core, &obs(OPERATOR, &pre, "SELECT id FROM s.v")),
         (id_rows(&[7, 8, 9]), None)
     );
+}
+
+/// Issue #3754: DROP の前に Parse した `TRUNCATE <ビュー>` は、種別エラーを Parse で確定せず、Bind・Execute の時点の
+/// カタログで判定する。DROP の後は `42P01`（DDL なしの世界と一致）、DROP の巻き戻し後・DROP なしは `42809`
+/// （簡易クエリと同じ文言）で、どの場合も基表の行は残る。
+#[test]
+fn truncate_parsed_before_drop_view_is_decided_by_the_catalog_at_execute() {
+    let (core, _g) = path_world("sql3754-defer");
+    let rows_t = || auto_resp(&core, OPERATOR, "SELECT id FROM t");
+    let before = rows_t();
+    for sql in [
+        "TRUNCATE v",
+        "TRUNCATE public.v",
+        "TRUNCATE t, v",
+        "TRUNCATE v, t",
+    ] {
+        // DROP を確定させた世界（自動コミットで DROP 済み → DDL なしの Tx）。
+        let (base, _gb) = path_world("sql3754-defer-base");
+        setup(&base, "alice", "DROP VIEW public.v");
+        let dropped = run_obs(&base, &obs(OPERATOR, &[], sql));
+        assert_eq!(dropped.0, undefined_v(), "{sql}");
+        let pre = ["DROP VIEW v"];
+        let mut o = obs(OPERATOR, &pre, sql);
+        o.ext = Some(true);
+        assert_eq!(run_obs(&core, &o), dropped, "{sql} drop");
+        // ビューが残る世界（DROP なし・DROP を巻き戻した後）の拒否は簡易クエリと同じ。
+        let live = run_obs(&core, &obs(OPERATOR, &[], sql));
+        assert!(
+            matches!(&live.0, Resp::Err(c, _) if *c == "42809"),
+            "{sql}: {live:?}"
+        );
+        for pre in [
+            &[][..],
+            &["SAVEPOINT sp", "DROP VIEW v", "ROLLBACK TO sp"][..],
+        ] {
+            let mut o = obs(OPERATOR, pre, sql);
+            o.ext = Some(true);
+            assert_eq!(run_obs(&core, &o), live, "{sql} {pre:?}");
+        }
+        assert_eq!(rows_t(), before, "{sql}: base table must stay intact");
+    }
 }
 
 // ---------------------------------------------------------------------

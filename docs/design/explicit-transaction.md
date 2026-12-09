@@ -2191,7 +2191,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   - 権限・行ポリシー・INSTEAD OF トリガを持てるのは SCHEMA 配下のビューだけで、その `DROP VIEW` は Tx 内で固定文言の `0A000`（受け皿 #3533）のため、これらの確定済みの状態は本経路で消えない。
   - 他接続（alice・bob・carol）の読みは、保持中の `DROP VIEW` の間も待たず自テナントの行だけを返すこと。他テナントの SCHEMA の同名ビューの有無が応答に影響しないこと。
   - トリガ本体・関数・カーソル・CASCADE の連鎖（matview を連鎖に含む形は厳格側のまま）。FROM 付きの SELECT の選択リスト・WHERE の関数呼び出しは、自動コミットでも同じ `0A000` で一致する。`CascadedObject` のうち `DROP VIEW` が作るのはビューと matview だけ（外部キーは表の DROP だけ）。
-- **残す差（未起票）**: DROP の前に Parse した `TRUNCATE v` は、DROP の後の Execute で `42P01`（または後順位の同名の表への解決）ではなく `42809` を返す。古いビューの行には触れない過剰な拒否で、他の文（SELECT・INSERT・UPDATE・DELETE）は一致する。受け皿の Issue は起票の承認待ち。
+- **残す差**: DROP の前に Parse した `TRUNCATE v` の差は #3754 で解消した（下の「#3754 の実装記録」）。
 - **監査**: security-auditor が head 4af36f25 を読み取り専用で監査。P0 なし。P1 は search_path の後順位・ACL 等・他接続からの不可視のテスト不足で追加済み、P2（コメント・`sibling_key` の Err）は修正済み。
 
 ## #3719 の実装記録（DDL 済みの Tx でトリガ本体が参照する表スキーマを write txn から読む）
@@ -5761,3 +5761,14 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **残す拒否**: 従来方式の表（`intentional:`。`sequence-namespace-and-ledger.md`）。一時表は既存の振り分けで `0A000`（#3604）。`currval` の DEFAULT・時刻関数の DEFAULT は `0A000`（#3533）。
 - **テスト**: `sql3731_add_column_nextval_default.rs`（3 テナント・型・複数アクション・ROLLBACK・`ROLLBACK TO`・上限・範囲外・中断・`IF NOT EXISTS`・依存・存在と種別・SCHEMA・従来方式・再オープン）、
   `sql3554_txn_object_ddl_forms.rs`（RESTART の後）、`table24_sequence_nextval.rs`。
+
+## #3754 の実装記録（DROP VIEW の前に Parse した TRUNCATE の SQLSTATE）
+
+ポインタ: SQL-80。親 #3533。前段 #3720。
+
+- 原因: `TRUNCATE <ビュー>` の `42809` は Execute ではなく Parse で確定していたため、DROP の後の Bind・Execute に届く準備済み文が無かった。
+- 繰り延べ: 明示 Tx（`InTransaction`）の拡張クエリの Parse だけ、対象名が表または永続ビュー（重ね見で消えていない）なら Parse を成功させる（`ViewAsRelationLookup`）。索引・matview・不在名は従来どおり Parse で `42809`・`42P01`。
+- 再解決: DROP を挟むと Tx の版が変わり、Bind の再 Parse が `42P01`（または後順位の同名の表への解決）を返す。
+- 安全網: Execute の前（`reject_truncate_view_targets`）で全対象名を検査し、ビューが残っていれば書き込む前に `42809`。`ROLLBACK`・`ROLLBACK TO` で DROP が戻った場合もここで止まる。
+- 変えないもの: 自動コミット・`Failed` の Parse（従来どおり `42809`）。ビューの有無だけで判定し、行・ACL・他テナントの定義に依存しない。
+- テスト: `crates/engine/tests/sql_t40_up/sql3720_txn_after_drop_view.rs`。

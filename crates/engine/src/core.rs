@@ -3727,7 +3727,80 @@ fn scalar_index_names_with_expressions(
     names
 }
 
+thread_local! {
+    /// 明示 Tx の拡張クエリの Parse 中だけ立つ。`TRUNCATE <ビュー>` の種別エラー（`42809`）を Parse で確定せず、
+    /// Bind・Execute の時点のカタログで判定し直すための繰り延べ（Issue #3754）。
+    static TRUNCATE_VIEW_KIND_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn truncate_view_kind_deferred() -> bool {
+    TRUNCATE_VIEW_KIND_DEFERRED.with(std::cell::Cell::get)
+}
+
+/// [`truncate_view_kind_deferred`] を区間の間だけ立てる RAII（入れ子は元の値へ戻す）。
+pub(crate) struct TruncateViewKindDeferScope(bool);
+
+impl TruncateViewKindDeferScope {
+    pub(crate) fn enter() -> Self {
+        Self(TRUNCATE_VIEW_KIND_DEFERRED.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for TruncateViewKindDeferScope {
+    fn drop(&mut self) {
+        TRUNCATE_VIEW_KIND_DEFERRED.with(|c| c.set(self.0));
+    }
+}
+
+/// `TRUNCATE` の対象検証で、永続ビュー（重ね見で消えていないもの）も「在る」とみなす照会。
+/// 索引・matview・不在名は従来どおり在るとみなさない（Parse の `42809`・`42P01` が残る）。
+struct ViewAsRelationLookup<'a, L: crate::sql::allowlist::TableLookup> {
+    core: &'a EngineCore,
+    inner: &'a L,
+}
+
+impl<L: crate::sql::allowlist::TableLookup> crate::sql::allowlist::TableLookup
+    for ViewAsRelationLookup<'_, L>
+{
+    fn table_exists(&self, name: &str) -> Result<bool, crate::sql::allowlist::SqlSurfaceError> {
+        if self.inner.table_exists(name)? {
+            return Ok(true);
+        }
+        // 一時表が同名の永続ビューを隠す判定と読み取りの記録は inner 側が行う。
+        if self.inner.view_definition(name)?.is_none() {
+            return Ok(false);
+        }
+        Ok(self
+            .core
+            .view_definition_overlaid(name)
+            .map_err(crate::catalog::table_lookup_error)?
+            .is_some())
+    }
+}
+
 impl EngineCore {
+    /// `TRUNCATE` の対象にビューが残っていれば `42809`（Issue #3754）。Parse でビューの種別エラーを繰り延べた文が、
+    /// DROP を巻き戻した後（`ROLLBACK`・`ROLLBACK TO`）にそのまま実行されても行を空にしない fail-closed の安全網。
+    /// 全名を検査してから書き込むため、複数表の一部だけが空になることは無い。判定は write txn の重ね見を含む
+    /// カタログの有無だけで決まり、行・ACL・テナント別の定義に依存しない。
+    fn reject_truncate_view_targets(
+        &self,
+        stmt: &crate::sql::allowlist::ValidatedTruncate,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        for name in &stmt.table_names {
+            if self
+                .view_definition_overlaid(name)
+                .map_err(crate::catalog::table_lookup_error)?
+                .is_some()
+            {
+                return Err(crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
+                    name: name.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// 書き込み先がビューかの分類用に、ビュー定義を重ね見対応で引く（Issue #3720）。同じ Tx で `DROP VIEW`・
     /// `DROP TABLE ... CASCADE` した名前は `None`（= 無い。DDL なしの Tx と同じ `42P01` に揃える）。それ以外は確定済み
     /// カタログを従来どおり引く。判定は write txn のカタログの有無だけで決まり、行・ACL・トリガ・テナント別の定義に
@@ -8959,11 +9032,22 @@ impl EngineCore {
             Some(crate::sql::lexer::Token::Ident(name)) if name.eq_ignore_ascii_case("TRUNCATE")
         );
         if is_truncate_statement {
-            let stmt = crate::sql::allowlist::validate_truncate_tokens(
-                &tokens,
-                &storage_lookup,
-                ledger_mode,
-            )
+            let stmt = if truncate_view_kind_deferred() {
+                crate::sql::allowlist::validate_truncate_tokens(
+                    &tokens,
+                    &ViewAsRelationLookup {
+                        core: self,
+                        inner: &storage_lookup,
+                    },
+                    ledger_mode,
+                )
+            } else {
+                crate::sql::allowlist::validate_truncate_tokens(
+                    &tokens,
+                    &storage_lookup,
+                    ledger_mode,
+                )
+            }
             .map_err(|e| self.reclassify_write_to_view_error(e))?;
             return Ok(ParsedSql::Truncate(stmt));
         }
@@ -11396,6 +11480,7 @@ impl EngineCore {
                 .map(|(outcome, _base_table)| outcome)
             }
             ParsedSql::Truncate(stmt) => {
+                self.reject_truncate_view_targets(stmt)?;
                 let recheck =
                     crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
                         session,
@@ -12966,6 +13051,7 @@ impl EngineCore {
                 Ok(outcome)
             }
             ParsedSql::Truncate(stmt) => {
+                self.reject_truncate_view_targets(stmt)?;
                 // 最初の書き込み文で writer を取得する（Issue #2400。待機超過は `55P03`。呼び出し元が `Failed` へ遷移）。
                 txn.ensure_writer(ctx)?;
                 let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {

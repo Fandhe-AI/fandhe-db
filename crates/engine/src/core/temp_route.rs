@@ -1201,6 +1201,10 @@ impl EngineCore {
             Ok(tokens) => Self::schema_added_path_src(txn, &tokens)?,
             Err(_) => None,
         };
+        // 明示 Tx の Parse は `TRUNCATE <ビュー>` の種別エラーを確定させない（DROP の後の Bind・Execute が、その時点の
+        // カタログで `42P01`・後順位の表への解決・`42809` を決める。Issue #3754）。`Failed`・自動コミットは従来どおり。
+        let _defer = (txn.status() == crate::sql::transaction::TransactionStatus::InTransaction)
+            .then(super::TruncateViewKindDeferScope::enter);
         let mut prepared = self.parse_sql_prepared_with_declared_in_session_unscrubbed(
             session,
             sql,
@@ -1209,6 +1213,7 @@ impl EngineCore {
             path_src,
             Self::schema_usage_writer(txn)?,
         )?;
+        drop(_defer);
         // ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の ACL 判定は確定済みカタログを引く
         // （Issue #3551・D7・#3744。受け皿は #3713）。
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;

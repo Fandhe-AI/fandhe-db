@@ -3409,3 +3409,4 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `table42_matview_session_settings`（`row_security`・文の期限・`TimeZone` を、実行者と注入集合の並びを入れ替えて固定）。
 - 観測: 他テナントの行・評価の成否は実行者の応答に現れない。`TimeZone` だけが実行者の文脈と他文脈で束縛が食い違う。
 - 記録: `docs/design/matview-materialization-boundary.md`「#3753」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 修正と実行境界の設計・他テナントの負荷は #3632。
+- #3754（SQL-80）: 明示 Tx で DROP VIEW の前に Parse した `TRUNCATE <ビュー>` の種別判定を Bind・Execute へ繰り延べ、DROP 確定後の応答（`42P01`・後順位の表）と一致させた。詳細は `docs/design/explicit-transaction.md`。
