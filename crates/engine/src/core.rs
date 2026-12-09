@@ -7740,10 +7740,16 @@ impl EngineCore {
                 (Some(w), None)
                     if Self::view_write_writer_target(&reparsed.dummy_parsed).is_some() =>
                 {
-                    match Self::view_write_writer_target(&reparsed.dummy_parsed) {
-                        Some(v) => self.describe_view_write(session, v, Some(w)),
-                        None => Err(Self::refresh_incompatible()),
-                    }
+                    self.describe_parsed_in_session_src(
+                        session,
+                        reparsed.dummy_parsed.peel_session_route(),
+                        &reparsed.literal_skip,
+                        &[],
+                        &self.result_limits,
+                        None,
+                        None,
+                        Some(w),
+                    )
                 }
                 _ => self.describe_parsed_in_session_snap(
                     session,
@@ -8043,7 +8049,7 @@ impl EngineCore {
     ) -> Option<
         Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>,
     > {
-        let stmt = Self::view_write_writer_target(parsed)?;
+        Self::view_write_writer_target(parsed)?;
         if !txn.has_ddl() {
             return None;
         }
@@ -8055,7 +8061,16 @@ impl EngineCore {
                 return Some(Err(e));
             }
         }
-        Some(self.describe_view_write(session, stmt, Some(write_txn)))
+        Some(self.describe_parsed_in_session_src(
+            session,
+            parsed.peel_session_route(),
+            &crate::sql::parser::LiteralSkip::NONE,
+            &[],
+            &self.result_limits,
+            None,
+            None,
+            Some(write_txn),
+        ))
     }
 
     /// ビュー書き込みの `RETURNING` 列メタ（無ければ `None`）。
@@ -14995,6 +15010,11 @@ impl EngineCore {
                 ParsedSql::Statement(Statement::RecursiveCte(_)) => true,
                 // Issue #3969: データ変更 CTE は表スキーマを write txn から引く（`Read` 主クエリの内側の判定は再帰側が行う）。
                 ParsedSql::DataModifyingCte(_) => true,
+                // Issue #3975: ビュー書き込みは INSTEAD OF トリガ・ビュー定義・基表スキーマを write txn から導く
+                // （時計・jsonpath・正規表現・sparsevec・TZ のスコープは下の共通の張り方に乗る）。
+                ParsedSql::ViewInsert(_) | ParsedSql::ViewDelete(_) | ParsedSql::ViewUpdate(_) => {
+                    true
+                }
                 _ => false,
             };
             if !wired {
