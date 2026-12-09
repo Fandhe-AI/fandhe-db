@@ -377,6 +377,7 @@ fn run_catch_loop(label: &str, iters: u32) -> Result<SqlOutcome, SqlSurfaceError
 /// 1 周目は `42702` を捕捉して `n = 1`（捕捉した SQLSTATE も `42702`）。2 周目も検査は素通りしない
 /// （検査済みの記録は衝突なしで完了したときだけ残す。fail-closed）。再検出は、書き込み後は捕捉できない
 /// 固定文言の `0A000` で観測する。素通りすると 2 周目の `PERFORM` が成功し、関数は成功してしまう。
+/// intentional: docs/design/plpgsql-subset.md
 #[test]
 fn caught_conflict_is_detected_again_on_the_next_iteration() {
     match run_catch_loop("sql3755-loop1", 1) {
