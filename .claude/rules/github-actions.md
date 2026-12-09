@@ -23,11 +23,16 @@ CI は PR ごとに走るため、遅いジョブはそのまま開発速度の�
   （非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）。
   fork PR では reusable workflow 側が fail-closed で実行を拒否する。適用条件・例外が及ばない範囲は
   Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。
-  例外は review ジョブに閉じる（`preflight`・`post_feedback`・集約の `ai-review-gate` は wrapper の `post-feedback-runner: ubuntu-latest`）。
+  この例外（provider 専用 runner）は review ジョブに閉じる。
   これ以外のジョブで `self-hosted` を使わない
   （public リポで self-hosted を使うと、fork PR 経由で任意コードが self-hosted runner 上で実行されるリスクがある。
   `bench.yml` の self-hosted 経路は過去の指摘で撤去済み）
-- reusable workflow（`Fandhe-AI/actions`）には `runner-label: ubuntu-latest` / `runner-json: '"ubuntu-latest"'` / `post-feedback-runner: ubuntu-latest` を、その workflow が持つ入力に応じて明示する（`ai-review.yml` は `post-feedback-runner` だけ。review ジョブの runner は呼び出し先が provider ごとに持つ）
+- 例外 3（別枠。組織承認済み 2026-12-09。例外 2 の review ジョブの例外とは別の、限定的な許可）: AI レビューの `preflight`・`post_feedback`・
+  集約の `ai-review-gate` は、軽量ランナーの public 用（ラベル `gha-light-public`）で動かしてよい。`ai-review.yml`（wrapper）に書く値は
+  `post-feedback-runner: gha-light-public`（preflight・post_feedback）と `gate-runner: gha-light-public`（gate）だけ。
+  `runs-on`・`runner`・`runner-label`・`runner-json` など他の runner 宣言と他の workflow は、従来どおり GitHub ホステッドだけ。
+  条件・適用範囲は Fandhe-AI/actions の `docs/runner-policy.md` §3 に従い、ここへ書き写さない。
+- reusable workflow（`Fandhe-AI/actions`）には `runner-label: ubuntu-latest` / `runner-json: '"ubuntu-latest"'` / `post-feedback-runner: ubuntu-latest` を、その workflow が持つ入力に応じて明示する（`ai-review.yml` は `post-feedback-runner` と `gate-runner` だけで、両方とも例外 3 により `gha-light-public` にしてよい。review ジョブの runner は呼び出し先が provider ごとに持つ）
 - 第三者 action は SHA 固定（`# vX.Y.Z` コメント付き）。`@latest` を許すのは `Fandhe-AI/actions` のみ（AGENTS.md「CI・ワークフローの改変」）
 - 例外: `release.yml` が呼ぶ `Fandhe-AI/actions` の `crates-release.yml` は 40 桁 SHA で固定し、更新は `release.yml` の PR で行う
   （Fandhe-AI/actions の `docs/crates-release.md` §7.2）。この reusable workflow は `runner-label` 等の入力を持たない
