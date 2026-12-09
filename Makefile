@@ -192,6 +192,12 @@ test-bundles: ## 束ね先の結合テストの分割実行（SHARD=engine|wire-
 crash-test-gin-index: ## GIN 相当索引の crash 耐性回帰テスト
 	scripts/crash_test_gin_index.sh
 
+# crash-test 系の release バイナリ（crash_tool*・wire-server）をビルドして 1 つの tar にまとめる（scripts/crash_test_prebuild.sh を実行）。
+# CI の crash-test-gin-index ジョブが作り、他の crash-test 系ジョブが展開して FANDHE_DB_PREBUILT_BIN_DIR で使う。検査ではないので ci には含めない
+.PHONY: crash-test-prebuild
+crash-test-prebuild: ## crash-test 系の release バイナリを 1 つの tar にまとめる（CI の共有ビルド用）
+	scripts/crash_test_prebuild.sh target/crash-test-prebuilt.tar
+
 # テスト一時領域の残置検出ゲート（Issue #1303。scripts/check_tmp_leak.sh を実行。FULL=1 で workspace 全テスト）
 .PHONY: tmp-leak-check
 tmp-leak-check: ## テスト一時領域の残置検出ゲート
