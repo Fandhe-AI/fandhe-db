@@ -511,7 +511,8 @@ fn default_ddl_checks_existence_type_and_dependency() {
         "ALTER TABLE c ALTER COLUMN n DROP DEFAULT",
     );
     ok(&core, "sys", &mut s, "DROP SEQUENCE s");
-    // SET DEFAULT nextval は受理し、ADD COLUMN DEFAULT nextval は 0A000。
+    // SET DEFAULT nextval は受理する。従来方式の表への ADD COLUMN DEFAULT nextval は 0A000
+    // （採番方式の表への受理は `sql_t40_up/sql3731_add_column_nextval_default.rs`）。
     ok(&core, "sys", &mut s, "CREATE SEQUENCE s2");
     ok(
         &core,
@@ -519,6 +520,7 @@ fn default_ddl_checks_existence_type_and_dependency() {
         &mut s,
         "ALTER TABLE c ALTER COLUMN n SET DEFAULT nextval('s2')",
     );
+    // intentional: docs/design/sequence-namespace-and-ledger.md
     assert_eq!(
         code(
             &core,
@@ -528,6 +530,7 @@ fn default_ddl_checks_existence_type_and_dependency() {
         ),
         "0A000"
     );
+    assert_eq!(code(&core, "sys", &mut s, "DROP SEQUENCE s2"), "2BP01");
 }
 
 #[test]

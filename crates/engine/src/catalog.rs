@@ -14570,9 +14570,9 @@ impl Storage {
                 "generated column cannot be added without computing existing rows".to_string(),
             ));
         }
-        // SEQUENCE を既定値に持つ列（SERIAL・IDENTITY）は既存行への採番の埋め戻しを伴うため、カタログだけを
+        // SEQUENCE を既定値に持つ列（SERIAL・IDENTITY・既存 SEQUENCE の DEFAULT nextval）は既存行への採番の埋め戻しを伴うため、カタログだけを
         // 書くこの経路では作らせない（fail-closed。Issue #3605。追加は
-        // [`Self::alter_table_add_implicit_sequence_column_in_txn`] だけが行う）。
+        // [`Self::alter_table_add_implicit_sequence_column_in_txn`]・[`Self::alter_table_add_sequence_default_column_in_txn`] だけが行う）。
         if column
             .default_expr
             .as_ref()
@@ -14748,6 +14748,26 @@ impl Storage {
             column,
             params,
             identity,
+            max_columns,
+        )
+    }
+
+    /// `ALTER TABLE ... ADD COLUMN ... DEFAULT nextval('<既存 SEQUENCE>')` の write txn 内本体（Issue #3731）。
+    /// 本体は [`sequence::add_column_with_sequence_default_in_txn`]。失敗は呼び出し元が txn を破棄する。
+    pub(crate) fn alter_table_add_sequence_default_column_in_txn(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        column: ColumnDef,
+        seq_name: &str,
+        max_columns: usize,
+    ) -> std::result::Result<(), AlterCheckError> {
+        sequence::add_column_with_sequence_default_in_txn(
+            self.sequence_allocator(),
+            write_txn,
+            table_name,
+            column,
+            seq_name,
             max_columns,
         )
     }

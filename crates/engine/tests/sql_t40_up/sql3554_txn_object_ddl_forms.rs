@@ -5,7 +5,7 @@
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、4 つの形が共有 write txn 上で autocommit と同じ
 //! 本体（`*_in_txn`）を通り、COMMIT で確定・ROLLBACK・`ROLLBACK TO` で痕跡なし（SEQUENCE は採番状態が非
 //! transactional）になることを固定する。SCHEMA・関数・guarded・removed の DDL の後の要素つき `CREATE SCHEMA`
-//! （受理は `sql3825_*`）、DDL を積んだ後の `CREATE OR REPLACE VIEW` の一部、matview を含む SCHEMA の `CASCADE`、RESTART の後の採番は `0A000` の fail-closed のまま残す（受け皿は
+//! （受理は `sql3825_*`）、DDL を積んだ後の `CREATE OR REPLACE VIEW` の一部、matview を含む SCHEMA の `CASCADE`、を fail-closed のまま残す（受け皿は
 //! #3533・#3555）。3 テナント（alice・bob・carol）で、他テナントのビュー・SEQUENCE・SCHEMA・行に影響せず、
 //! エラーにも現れないことも固定する。
 
@@ -831,9 +831,10 @@ fn public_sequence_restart_in_a_txn_matches_autocommit_and_rollback_changes_no_t
     assert_eq!(column_n(&core), vec![1, 2, 3, 1]);
 }
 
-// tracked: #3533
+/// RESTART した SEQUENCE への ADD COLUMN DEFAULT nextval は Tx カーソルから既存行を埋める（Issue #3731）。
+/// COMMIT なら続きから、ROLLBACK なら RESTART 前の位置の続きに戻る。
 #[test]
-fn add_column_nextval_default_backfill_is_rejected_regardless_of_restart() {
+fn add_column_nextval_default_after_restart_backfills_from_the_tx_cursor() {
     let (core, _g) = new_core("sql3554-restart-add-column-default");
     auto_ok(&core, "alice", CREATE_T);
     auto_ok(&core, "alice", "CREATE SEQUENCE q");
@@ -843,17 +844,47 @@ fn add_column_nextval_default_backfill_is_rejected_regardless_of_restart() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE q RESTART");
-    // 既存行の backfill で `nextval` を評価する DDL は、RESTART の有無によらず `0A000`。
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c BIGINT DEFAULT nextval('q')",
+    );
+    commit(&core, &mut session, &mut txn);
     assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE t ADD COLUMN c BIGINT DEFAULT nextval('q')"
-        ),
-        "0A000"
+        ints(&core, "alice", "SELECT c FROM t LIMIT 100"),
+        vec![1, 2]
+    );
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t (id) VALUES (3) USING OPERATION_ID 'op-3-c'",
+    );
+    assert_eq!(
+        ints(&core, "alice", "SELECT c FROM t LIMIT 100"),
+        vec![1, 2, 3]
+    );
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE q RESTART");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN d BIGINT DEFAULT nextval('q')",
     );
     rollback(&core, &mut session, &mut txn);
+    assert_eq!(auto_code(&core, "alice", "SELECT d FROM t"), "42703");
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t (id) VALUES (4) USING OPERATION_ID 'op-4-c'",
+    );
+    assert_eq!(
+        ints(&core, "alice", "SELECT c FROM t LIMIT 100"),
+        vec![1, 2, 3, 4]
+    );
 }
 
 /// DEFAULT の宣言だけを積む DDL は評価しない。RESTART の後の INSERT は Tx カーソルの値で DEFAULT を評価する

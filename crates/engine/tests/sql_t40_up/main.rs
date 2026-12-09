@@ -51,6 +51,7 @@ mod sql3724_bound_role_same_txn_table;
 mod sql3725_txn_schema_index;
 mod sql3726_txn_schema_marks;
 mod sql3727_txn_guarded_kinds;
+mod sql3731_add_column_nextval_default;
 mod sql3735_txn_delete_using;
 mod sql3736_txn_merge;
 mod sql3737_arena_cache_reuse;

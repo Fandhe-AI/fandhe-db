@@ -257,7 +257,7 @@ CACHE は引き続き `0A000` で、内部の値は 1 固定のまま。永続�
 ### 8.5 DEFAULT
 
 - `ColumnDefault::Sequence(名前)`（カタログタグ `q`）。整数 3 型（SMALLINT・INTEGER・BIGINT）の列だけが受理する。範囲外は採番時に `22003`（値は消費済み）
-- CREATE TABLE と `ALTER COLUMN SET DEFAULT` は、永続化と同じ write txn で SEQUENCE の存在を確認する（無ければ `42P01`）。`ADD COLUMN`・FK の `SET DEFAULT`・COPY・ファイル形 INSERT・UPSERT は `0A000`
+- CREATE TABLE と `ALTER COLUMN SET DEFAULT` は、永続化と同じ write txn で SEQUENCE の存在を確認する（無ければ `42P01`）。`ADD COLUMN`（既存行を埋め戻す。Issue #3731）も同じ確認を通す。FK の `SET DEFAULT`・COPY・ファイル形 INSERT・UPSERT は `0A000`
 - 一時表（TABLE-44）はセッション専用の別 DB で永続 SEQUENCE を解決できないため、`CREATE TEMP TABLE ... DEFAULT nextval` と一時表への `INSERT ... nextval` は `0A000` で明示的に拒否する（`42P01` へ化けさせない）。一時コアの実行区間は外側の採番文脈を外す（`SequenceScope::suspend`）
 - `DROP SEQUENCE` の依存検査（`column_default_references_sequence`）は `DEFAULT nextval` を参照として数え、`2BP01` を返す（#1688 が先送りした正例）
 
@@ -511,6 +511,7 @@ Tx 内の設計と判定順は [explicit-transaction.md](explicit-transaction.md
 - **採番方式以外の行識別方式の表**（NoSQL 表層が作る従来方式・移行済みの従来方式）への `ADD COLUMN ... SERIAL|IDENTITY` は、固定文言の `0A000`。
   NoSQL 表層の挿入が暗黙 SEQUENCE の既定値を採番するかを確認できていないため、安全側に倒す。オーナー決定（Issue #3712）で現状維持とし、
   受理は挿入採番の確認後に別 Issue で扱う（未起票）。記録は `explicit-transaction.md` の「#3712 の決定記録」。
+- **従来方式の表への `ADD COLUMN ... DEFAULT nextval`**（Issue #3731）も同じ理由で固定文言の `0A000`。
 - **`SERIAL[]`**（`ADD COLUMN` を含む）は `0A000`。PostgreSQL にも配列の SERIAL 型は無い。
 - **既存列の IDENTITY の追加・変更・削除**（`ALTER COLUMN ... ADD／SET GENERATED`・`DROP IDENTITY`・`RESTART`・`SET <SEQUENCE オプション>`・
   型変更）は `0A000`。オーナー決定（Issue #3712）による意図的な拒否で、需要が出たら再起票する。受け皿の Issue は置かない
