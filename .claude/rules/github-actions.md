@@ -23,11 +23,16 @@ CI は PR ごとに走るため、遅いジョブはそのまま開発速度の�
   （非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider。ラベルは provider 名、local LLM は `llm`）。
   fork PR では reusable workflow 側が fail-closed で実行を拒否する。適用条件・例外が及ばない範囲は
   Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従い、ここへ書き写さない。
-  例外は review ジョブに閉じる（`preflight`・`post_feedback`・集約の `ai-review-gate` は wrapper の `post-feedback-runner: ubuntu-latest`）。
+  この例外（provider 専用 runner）は review ジョブに閉じる。
   これ以外のジョブで `self-hosted` を使わない
   （public リポで self-hosted を使うと、fork PR 経由で任意コードが self-hosted runner 上で実行されるリスクがある。
   `bench.yml` の self-hosted 経路は過去の指摘で撤去済み）
-- reusable workflow（`Fandhe-AI/actions`）には `runner-label: ubuntu-latest` / `runner-json: '"ubuntu-latest"'` / `post-feedback-runner: ubuntu-latest` を、その workflow が持つ入力に応じて明示する（`ai-review.yml` は `post-feedback-runner` だけ。review ジョブの runner は呼び出し先が provider ごとに持つ）
+- 例外 3（別枠。組織承認済み 2026-12-09。例外 2 の review ジョブの例外とは別の、限定的な許可）: AI レビューの `preflight`・`post_feedback`・
+  集約の `ai-review-gate` は、軽量ランナーの public 用（ラベル `gha-light-public`）で動かしてよい。`ai-review.yml`（wrapper）に書く値は
+  `post-feedback-runner: gha-light-public`（preflight・post_feedback）と `gate-runner: gha-light-public`（gate）だけ。
+  `runs-on`・`runner`・`runner-label`・`runner-json` など他の runner 宣言と他の workflow は、従来どおり GitHub ホステッドだけ。
+  条件・適用範囲は Fandhe-AI/actions の `docs/runner-policy.md` §3 に従い、ここへ書き写さない。
+- reusable workflow（`Fandhe-AI/actions`）には `runner-label: ubuntu-latest` / `runner-json: '"ubuntu-latest"'` / `post-feedback-runner: ubuntu-latest` を、その workflow が持つ入力に応じて明示する（`ai-review.yml` は `post-feedback-runner` と `gate-runner` だけで、両方とも例外 3 により `gha-light-public` にしてよい。review ジョブの runner は呼び出し先が provider ごとに持つ）
 - 第三者 action は SHA 固定（`# vX.Y.Z` コメント付き）。`@latest` を許すのは `Fandhe-AI/actions` のみ（AGENTS.md「CI・ワークフローの改変」）
 - 例外: `release.yml` が呼ぶ `Fandhe-AI/actions` の `crates-release.yml` は 40 桁 SHA で固定し、更新は `release.yml` の PR で行う
   （Fandhe-AI/actions の `docs/crates-release.md` §7.2）。この reusable workflow は `runner-label` 等の入力を持たない
@@ -115,7 +120,7 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
   同様に既存の workflow のジョブへの `permissions` の追加（`pull-requests: read` 等）も P1 のため、既存の `contents: read` の範囲で実現する
   （例外は下の `main-red-notify.yml`。PR のコードを動かさない別 workflow の notify ジョブだけに Issue の操作の権限を付ける）
 - draft PR は現状スキップしない（draft でも CI の早期フィードバックを得る運用）。スキップする場合は `ready_for_review` を `types` に含める
-- schedule: `bench.yml`（毎週月曜 03:00 UTC）・`recall.yml`（毎週月曜 04:00 UTC）・`toolchain-canary.yml`（毎週月曜 05:00 UTC）・`update-external.yml`（毎日 00:00 UTC）。頻度を上げない。`merge_group` は使っていない（merge queue 未使用）
+- schedule: `bench.yml`（毎週月曜 03:00 UTC）・`recall.yml`（毎週月曜 04:00 UTC）・`toolchain-canary.yml`（毎週月曜 05:00 UTC）・`update-external.yml`（毎日 00:07 UTC）。頻度を上げない。`merge_group` は使っていない（merge queue 未使用）
 - `workflow_run`: `main-red-notify.yml` は `ci.yml`（`CI`）と `detect-features.yml`（`Detect features (Apple Silicon)`）の main への
   push の run の完了で起動し、最新の run が success 以外なら Issue を起票し、success に戻ったら close する（Fandhe-AI/actions の
   `main-red-issue`。監視する workflow ごとに別のジョブ `notify`・`notify-detect-features`）。check-run は既定ブランチの commit に付き
@@ -135,6 +140,9 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
    既存の必須チェック名を持つ集約ジョブ（`needs` + `if: always()` で、`needs.<id>.result` が `success` のときだけ成功）を置いて
    ruleset を変えずに済ませる（例: `change-log-oracle-shard` と集約の `change-log-oracle`）。ただし shard（matrix）のジョブ名も autoMerge の G0 のため必須に入っているので、shard の増減・改名で matrix の値を変えると必須チェックが pending のままマージ不能になり、ruleset の更新が要る。shard の名前を必須に足すときは上の「必須チェックと集約ジョブ」の手順（main の push で成功してから 1 件ずつ追加）に従う。分割は target 単位にし、
    全 target がちょうど 1 つの shard に入ることを実行前に検査する（`scripts/change_log_oracle.sh`）。逆に、セットアップ（checkout・toolchain）が実行時間を支配する小さなジョブは統合を検討する
+   例外として crash-test 系は、必須チェックの `crash-test-gin-index` が release バイナリを 1 回だけビルドして artifact で渡し、他の 8 ジョブは
+   `needs` + `if: ${{ !cancelled() }}` で受け取る（`ci.yml` の「crash-test 系の共有ビルド」。取得に失敗したら失敗し、自分でビルドし直さない）。
+   crash-test 系のジョブを足すときは同じ消費側の形にし、使う example を `scripts/crash_test_prebuild.sh` の一覧に足す
 5. チェックの中身は `Makefile`/`scripts/` の共通コマンド（`make <target>`）を呼ぶ。CI 独自にロジックを書かない（[makefile](./makefile.md)）。`ci` ターゲットとの対応も保つ
 6. cargo ビルドを伴うジョブは `CARGO_INCREMENTAL=0`（`ci.yml` は workflow の `env:`）。reusable の rust-ci は `cache: true` で cargo キャッシュを使う。独立ジョブはキャッシュを持たない（例外は rust-ci の test・clippy のキャッシュを restore だけする `change-log-oracle-shard`・`test-bundles-shard`。下の「キャッシュ方針」）ため、重いビルドを足す前に reusable 側（Fandhe-AI/actions）への取り込みを検討する
 7. lefthook と同じ検査を CI にも置くのは可（CI が正）。逆にフックへ重い検査を足さない

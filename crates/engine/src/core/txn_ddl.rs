@@ -433,10 +433,11 @@ pub(super) fn post_ddl_explain_dml_allowed(d: &crate::sql::explain_dml::ExplainD
     use crate::sql::explain_dml::ExplainDml;
     match d {
         ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
-        ExplainDml::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
-        ExplainDml::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
-        // `MERGE` は元が表名の形だけ受理する（部分クエリの元は #3691）。ビュー元・ビュー対象は解析の段
-        // （`view_read_shape_allowed`）と束縛後の `source_view` 検査（多重防御）が固定文言の `0A000` で閉じる（受け皿は #3691）。
+        ExplainDml::UpdateFrom(v) => explain_dml_sources_are_tables(&v.sources),
+        ExplainDml::DeleteUsing(v) => explain_dml_sources_are_tables(&v.sources),
+        // `MERGE` は元が表名の形だけ受理する（部分クエリの元は #3691）。ビュー元・ビュー対象は構文で区別できないが、
+        // `check_view_read_shape` が EXPLAIN 系のビューを読む形を先に閉じ、束縛後の検査（多重防御）も固定文言の
+        // `0A000` で閉じる（受け皿は #3691）。
         ExplainDml::Merge(v) => {
             matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
         }
@@ -540,7 +541,8 @@ fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTabl
     ids
 }
 
-/// Describe が確定済みカタログから結果列を導いてしまう 4 形か（Issue #3717。SQL-80 のポインタ）。
+/// DDL 済みの Tx の Describe が、拒否側の Tx（`removed`・`schema_changed`・`guarded`・印なし）で Execute と同じ判定を通す形か
+/// （`MERGE`・結合 DML・データ変更 CTE・ビューへの書き込み）（Issue #3717。SQL-80 のポインタ）。
 /// 一時カタログ・`search_path` の振り分けの包みは中身で判定する。
 fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
     matches!(
@@ -549,6 +551,9 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
             | ParsedSql::UpdateFrom(_)
             | ParsedSql::DeleteUsing(_)
             | ParsedSql::DataModifyingCte(_)
+            | ParsedSql::ViewInsert(_)
+            | ParsedSql::ViewUpdate(_)
+            | ParsedSql::ViewDelete(_)
     )
 }
 
@@ -563,6 +568,7 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 /// `UPDATE ... FROM`（Issue #3827）・`DELETE ... USING`（Issue #3828）は Describe を重ね見での導出へ置き換え、拡張クエリも受理する。
 /// `MERGE`（Issue #3829）・データ変更 CTE（Issue #3969）は Describe を共有 write txn からの束縛
 /// （`describe_merge_writer`・`describe_dm_cte_in_txn_writer`）へ置き換え、拡張クエリも受理する。
+/// ビューへの `INSERT`・`UPDATE`・`DELETE`（Issue #3975）も同じく `describe_view_write_in_txn_writer` で導く。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -589,12 +595,10 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。現在はこの形が無い（`DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829、
-/// データ変更 CTE は Issue #3969 で拡張クエリも受理した）。将来、簡易クエリだけ受理する形を足すときの結線先として
-/// 関数と呼び出し（[`check_post_ddl_describe`]・[`check_prepared_portal_after_ddl`]）を残す。
-///
-fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
-    let _ = parsed;
+/// （Issue #3718。SQL-80 のポインタ）。現在この形は無い（ビュー経由の `INSERT`・`UPDATE`・`DELETE` は Issue #3975 で
+/// 拡張クエリも受理した）。簡易クエリだけを先に受理する形を足すときの結線先として残す
+/// （[`check_post_ddl_describe`]・[`check_prepared_portal_after_ddl`]）。
+fn simple_query_only_after_ddl_form(_parsed: &ParsedSql) -> bool {
     false
 }
 
@@ -618,9 +622,20 @@ fn check_simple_query_only_after_ddl(
     ))
 }
 
-/// `UPDATE ... FROM`・`DELETE ... USING` の source がすべて実表か（Issue #3718・#3735）。ビュー source は評価後の述語の畳み込みが確定済み
-/// カタログのビュー定義に依るため、DDL 済みの Tx では受理しない（構文の段の重ね見のゲートとの多重防御）。
-fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
+/// `UPDATE ... FROM`・`DELETE ... USING` の source のうち、DDL 済みの Tx で受理する形（実表・単純形ビュー）か（Issue #3971）。
+/// source の個数が 1 のときだけビュー source を受理する（ビューが単純形かどうかは束縛側が判定する）。解決は [`crate::sql::txn_overlay::with_view_reads`] の区間で共有 write txn の
+/// ビュー定義から行う。新しい変種は黙って受理しない（fail-closed）。
+fn dml_sources_wired(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
+    use crate::sql::allowlist::DmlFromSource;
+    let each = |s: &DmlFromSource| match s {
+        DmlFromSource::Table => true,
+        DmlFromSource::View(_) => sources.len() == 1,
+    };
+    sources.iter().all(each)
+}
+
+/// `EXPLAIN` の結合 DML の source が実表だけか。ビュー source は EXPLAIN 側が未結線のため閉じる（受け皿は #3691）。
+fn explain_dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
     sources
         .iter()
         .all(|s| matches!(s, crate::sql::allowlist::DmlFromSource::Table))
@@ -631,8 +646,8 @@ fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> b
 /// 結合 DML 以外は `false`。`removed`・`temp_routed` の判定は呼び出し元が行う。
 fn joined_dml_shape_allowed(session: &SessionState, parsed: &ParsedSql) -> bool {
     match parsed {
-        ParsedSql::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
-        ParsedSql::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
+        ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
+        ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
         ParsedSql::Merge(v) => match &v.source {
             crate::sql::allowlist::MergeSource::Table(_) => true,
             crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
@@ -1049,8 +1064,20 @@ pub(super) fn check_post_ddl_statement(
         // データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。受け皿は #3533）は下の
         // `_ => false` で拒否したまま（データ変更 CTE は Issue #3967 で下の腕が受理する）。
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => !removed,
+        // Issue #3974（SQL-80・TABLE-43 のポインタ）: ビューへの `INSERT`・`UPDATE`・`DELETE` は、解析を重ね見の区間で検査した
+        // 文（`post_ddl_checked`）だけ簡易クエリで受理する。実行は共有 write txn を読む。印の無い文（PL/pgSQL 本体・区間外の
+        // 解析）は閉じたまま。拡張クエリは [`simple_query_only_after_ddl_form`] が閉じる（受け皿は #3691）。
+        ParsedSql::ViewInsert(v) => {
+            !removed && !schema_changed && !temp_routed && v.post_ddl_checked()
+        }
+        ParsedSql::ViewUpdate(v) => {
+            !removed && !schema_changed && !temp_routed && v.post_ddl_checked()
+        }
+        ParsedSql::ViewDelete(v) => {
+            !removed && !schema_changed && !temp_routed && v.post_ddl_checked()
+        }
         // Issue #3718: `UPDATE ... FROM` は、実表だけの形に限り簡易クエリで受理する。束縛（`execute_update_from_in_txn` が
-        // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。ビュー source・
+        // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。
         // 一時表だけの形（非永続の振り分け）は Issue #3970 で受理する（一時コアが一時 DB の上で束縛・実行し、永続カタログの
         // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は Issue #3979 で
         // 受理し、実行本体に任せる。拡張クエリも Issue #3827 で受理する（Describe は
@@ -1064,9 +1091,10 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::DeleteUsing(_) => {
             !removed && (!schema_changed || added_only) && joined_dml_shape_allowed(session, parsed)
         }
-        // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。元の単純形ビューは Issue #3973 で受理し
-        // （解析の段の `view_read_shape_allowed` を通る形。束縛は `bind_merge_stmt_in_writer`）、ビュー対象と、内側が列挙外の
-        // 部分クエリの元は固定文言の `0A000`（受け皿は #3976・#3691）。トリガの発火は
+        // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
+        // （単純形ビューも `Table`）ため、種別の最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
+        // `resolve_from`）が持つ。元の単純形ビューは Issue #3973、ビュー対象は Issue #3976 で受理し、ビュー対象とビュー元の組・
+        // 内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
         // Issue #3981 で実行本体に任せた（事前拒否しない）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(_) => {
@@ -2954,13 +2982,20 @@ fn view_read_shape_allowed(
         ParsedSql::Statement(stmt) => read_ok(stmt, true),
         ParsedSql::InsertSelect(v) => !is_view(v.table_name()) && read_ok(&v.query, false),
         ParsedSql::ExplainInsert(t) => insert_ok(t, false),
+        ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
+        ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
+        // Issue #3973・#3976: `MERGE` は元が表名の形で、対象と元の両方がビューでない形だけ開く（`expanded` は文全体で
+        // 1 つの印のため、ビュー対象とビュー元の組・部分クエリの元は閉じたまま。ビューの形の最終判定は束縛が持つ）。
+        ParsedSql::Merge(v) => match &v.source {
+            crate::sql::allowlist::MergeSource::Table(rel) => {
+                !(is_view(v.target.table()) && is_view(rel.table()))
+            }
+            _ => false,
+        },
+        ParsedSql::ViewInsert(v) => v.post_ddl_checked(),
+        ParsedSql::ViewUpdate(v) => v.post_ddl_checked(),
+        ParsedSql::ViewDelete(v) => v.post_ddl_checked(),
         ParsedSql::ExplainJson(inner) => view_read_shape_allowed(session, inner, is_view),
-        // `MERGE` は対象が実表で元が表名の形だけ受理する（元のビューの種別は束縛が `resolve_from` で最終判定）。
-        // ビュー対象は #3976、ビューを読む部分クエリの元は #3691。
-        ParsedSql::Merge(v) => {
-            !is_view(v.target_table())
-                && matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
-        }
         ParsedSql::ExplainAnalyze(ea) => explain_ok(&ea.target, true),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
             ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t, true),

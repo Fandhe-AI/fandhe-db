@@ -34,6 +34,7 @@ mod sql3780_txn_drop_owned_sequence;
 mod sql3781_txn_drop_type;
 mod sql3782_txn_after_rename;
 mod sql38_set_transaction;
+mod sql3975_txn_view_write_extended;
 mod sql3982_txn_dropped_insert_select_triggers;
 mod sql4020_txn_schema_view;
 mod sql4021_txn_schema_sequence;
