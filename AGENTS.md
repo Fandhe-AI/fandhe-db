@@ -123,6 +123,14 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   作成主体が許可パス内を任意に変更した PR は skip される点を受容済み残留リスクとする
   （Fandhe-AI/actions の `ai-review/README.md` 参照）。条件の緩和（接頭辞・作成主体・
   許可パスの追加や判定の省略）は指摘する
+  **docs だけ・`.claude` だけの PR で `ci.yml` の重いジョブの step を省くことも例外**とする（オーナー判断 2026-12-09。
+  GitHub ホステッド runner の同時実行の枠を空けるため）。条件と対象は `.claude/rules/github-actions.md`「docs だけの PR の
+  step の省略」に従い、ここへ書き写さない。要点は、判定を Fandhe-AI/actions の `changed-paths`（rust-ci は reusable の
+  `skip-globs` 入力）でジョブの checkout の直後に行い、消費側は `!= 'false'` で判定してジョブ自体は起動して success で
+  終わること（ジョブ単位の `if:`・判定用のジョブと `needs`・workflow の `paths` は使わない）、main への push と main 以外を
+  向き先とする PR は常に全体を実行すること、skip 対象は検査が読まないことを `git grep` で確かめたパスに限ること。
+  対象外のジョブ（lint-docs・cargo deny・`test-bundles`・同節の「省かない」ジョブ・`ai-review.yml`）の省略、
+  検査が読むパスを skip 対象に入れる変更、判定できないときに省く変更は従来どおり指摘する
 - **PR で `detect-features.yml` を起動しないこと（現行の動作と安全条件の記録。2026-12-08・利用者の決定）**:
   `detect-features.yml` の `detect-apple`（`macos-latest` で Apple Silicon 実機の feature 検出を記録する。
   spec 由来の閾値を持たない情報提供用）は、main への push と `workflow_dispatch` だけで実行し、`pull_request` では
