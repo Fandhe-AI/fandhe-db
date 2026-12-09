@@ -664,6 +664,19 @@ pub(crate) fn mark_view_expanded(storage: &Storage) {
     });
 }
 
+/// 区間の開閉に依らず、Tx が作成・置き換え・削除したビューの有無を返す（`Some(true)` は在る、`Some(false)` は無い）。
+/// Tx が触っていない・差分が不完全なときは `None`（呼び出し元が確定済みカタログを引く）。解析の区間の外で行う
+/// 挿入先がビューかの判定（`check_view_read_shape` の `is_view`）が使う。
+pub(crate) fn overlay_view_exists(storage: &Storage, name: &str) -> Option<bool> {
+    OVERLAY.with(|cell| {
+        let guard = cell.borrow();
+        let o = guard
+            .as_ref()
+            .filter(|o| o.storage_addr == addr_of(storage) && o.views_complete)?;
+        o.views.get(name).map(Option::is_some)
+    })
+}
+
 /// 開いた区間での matview の列定義の重ね見（`Some(None)` は write txn に matview として無い）。
 /// 区間が開いていない・Tx が触っていないキーは `None`（確定済みカタログを読む）。
 pub(crate) fn overlay_matview_columns(

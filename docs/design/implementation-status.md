@@ -3428,4 +3428,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 版表の差分で Tx が作成・置き換えたビュー・matview の定義だけを write txn から重ね、解析・Describe の区間に限って読み取り源にする。定義を返した文は `check_view_read_shape` の許可形（最上位の単一の読み取り・`INSERT ... SELECT` の内側・`EXPLAIN [ANALYZE]`）だけ通し、他は従来の固定文言の `0A000`。
 - テスト: `sql3769_matrix`・`sql3769_same_tx_names`・`sql3769_cancel`。拒否固定の既存テストは受理に更新し、残る拒否の注記を #3691・#3533 へ付け替えた。
 - 記録: `docs/design/explicit-transaction.md`「#3769 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ビュー経由の更新は #3691、副問い合わせ・集合演算・VERBOSE・本体の読み取りは #3533。
-

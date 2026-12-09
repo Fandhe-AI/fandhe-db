@@ -928,8 +928,7 @@ impl EngineCore {
                 return Err(crate::catalog::view_read_after_ddl_unsupported());
             }
             super::txn_ddl::check_view_read_shape(session, &prepared.dummy_parsed, &|name| {
-                self.view_definition_overlaid(name)
-                    .map_or(true, |d| d.is_some())
+                self.is_view_overlaid(name)
             })?;
             return Ok(prepared);
         }
@@ -1159,8 +1158,7 @@ impl EngineCore {
         if expanded {
             let parsed = result?;
             super::txn_ddl::check_view_read_shape(session, &parsed, &|name| {
-                self.view_definition_overlaid(name)
-                    .map_or(true, |d| d.is_some())
+                self.is_view_overlaid(name)
             })?;
             return Ok(parsed);
         }

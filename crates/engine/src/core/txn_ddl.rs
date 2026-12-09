@@ -2960,6 +2960,11 @@ fn view_read_shape_allowed(
             ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t, true),
             _ => false,
         },
+        // 永続側の文を包んだ形（`public.` 修飾・search_path・一時表ありのセッション）は中身で判定する。
+        // 一時表側は閉じる（fail-closed）。
+        ParsedSql::SessionRouted(routed) if routed.is_persistent() => {
+            view_read_shape_allowed(session, routed.inner(), is_view)
+        }
         _ => false,
     }
 }

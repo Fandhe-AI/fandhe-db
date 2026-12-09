@@ -3732,6 +3732,18 @@ impl EngineCore {
     /// `DROP TABLE ... CASCADE` した名前は `None`（= 無い。DDL なしの Tx と同じ `42P01` に揃える）。それ以外は確定済み
     /// カタログを従来どおり引く。判定は write txn のカタログの有無だけで決まり、行・ACL・トリガ・テナント別の定義に
     /// 依存しない（受理と拒否の差が他テナントの手がかりにならない）。autocommit・DDL なしの Tx は重ね見が無く不変。
+    /// `check_view_read_shape` の挿入先判定用。解析の区間（`with_view_reads`）の外で呼ばれるため、区間の開閉に
+    /// 依らず重ね見のビューの有無を先に引く（同じ Tx で作ったビューを取りこぼさない）。引けないときは
+    /// [`Self::view_definition_overlaid`] と同じ（読み失敗は閉じる側の「ビュー」扱い）。
+    pub(super) fn is_view_overlaid(&self, name: &str) -> bool {
+        match crate::sql::txn_overlay::overlay_view_exists(&self.storage, name) {
+            Some(exists) => exists,
+            None => self
+                .view_definition_overlaid(name)
+                .map_or(true, |d| d.is_some()),
+        }
+    }
+
     fn view_definition_overlaid(
         &self,
         name: &str,
@@ -12470,8 +12482,7 @@ impl EngineCore {
                 if expanded {
                     let parsed = parsed?;
                     txn_ddl::check_view_read_shape(session, &parsed, &|name| {
-                        self.view_definition_overlaid(name)
-                            .map_or(true, |d| d.is_some())
+                        self.is_view_overlaid(name)
                     })?;
                     Ok(parsed)
                 } else {
@@ -14762,6 +14773,7 @@ impl EngineCore {
                             | Statement::Aggregate(_)
                             | Statement::Join(_)
                             | Statement::SetOperation(_)
+                            | Statement::ConstSelect(_)
                     ) | (
                         crate::sql::allowlist::BufferedOrigin::GroupedWindow,
                         Statement::Aggregate(_)

@@ -19468,6 +19468,25 @@ impl TableLookup for Storage {
             }
             return Ok(cols);
         }
+        // 開いた区間で Tx が触っていない確定済み matview は、`view_definition` と同じく削除済みか・読めるかを判定する。
+        if matches!(
+            crate::sql::txn_overlay::overlay_view_read(self, name),
+            crate::sql::txn_overlay::ViewRead::Confirmed
+        ) {
+            let def = match self.materialized_view_definition(name) {
+                Ok(def) => def,
+                Err(CatalogError::Invalid(_)) => return Ok(None),
+                Err(other) => return Err(table_lookup_error(other)),
+            };
+            if def.is_none() || crate::sql::txn_overlay::overlay_view_absent(self, name) {
+                return Ok(None);
+            }
+            if crate::sql::txn_overlay::confirmed_view_readable(self) {
+                crate::sql::txn_overlay::mark_view_expanded(self);
+                return Ok(def.map(|d| d.columns));
+            }
+            return Err(view_read_after_ddl_unsupported());
+        }
         match self.materialized_view_definition(name) {
             Ok(def) => Ok(def.map(|d| d.columns)),
             // 識別子として不正な名前は matview ではない（表の照会と同じく存在しない扱い）。
