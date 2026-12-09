@@ -13,6 +13,20 @@ env:
   # 生の steps を持つ独立ジョブ（reusable workflow の外）の cargo ビルドで増分コンパイル用の
   # 中間ファイルを作らない（CI は毎回クリーンビルドで再利用されないため時間・ディスクの無駄）
   CARGO_INCREMENTAL: "0"
+  # docs だけ・.claude だけの PR で重いジョブの step を省く判定の一覧（.claude/rules/github-actions.md
+  # 「docs だけの PR の step の省略」）。rust-ci の skip-globs・always-run-globs にも同じ一覧を書く。
+  # ビルド・テスト・検査が読むファイルを skip-globs に入れない（入れるなら always-run-globs で戻す）
+  CHANGED_PATHS_SKIP_GLOBS: |
+    .claude/**
+    CLAUDE.md
+    AGENTS.md
+    README.md
+    CHANGELOG.md
+    docs/design/**
+  CHANGED_PATHS_ALWAYS_RUN_GLOBS: |
+    .claude/hooks/**
+    .claude/settings*.json
+    docs/design/tls-scram-design.md
 
 concurrency:
   # PR ごとに一意な番号を group に含める（head_ref のみだと fork 間で同名ブランチの
@@ -86,6 +100,17 @@ jobs:
       # `refs/pull/<N>/merge` に重複保存され上限 10 GB を圧迫するのを防ぐ
       # （.claude/rules/github-actions.md「キャッシュ方針」）。本 workflow は push（main）でも走る
       cache-save: ${{ github.ref == 'refs/heads/main' }}
+      # docs だけ・.claude だけの PR で fmt / clippy / test の step を省く（deny は省かれない）。一覧は上の
+      # workflow の env の CHANGED_PATHS_SKIP_GLOBS・CHANGED_PATHS_ALWAYS_RUN_GLOBS と同じにする（with: では env を
+      # 参照できない）。向き先が main の PR のときだけ渡し、それ以外（push・main 以外への PR）は空で全体を実行する
+      skip-globs: >-
+        ${{ github.base_ref == 'main'
+        && fromJSON('".claude/**\nCLAUDE.md\nAGENTS.md\nREADME.md\nCHANGELOG.md\ndocs/design/**\n"')
+        || '' }}
+      always-run-globs: >-
+        ${{ github.base_ref == 'main'
+        && fromJSON('".claude/hooks/**\n.claude/settings*.json\ndocs/design/tls-scram-design.md\n"')
+        || '' }}
 
   # --------------------------------------------------
   # test-default-build（既定ビルド専用の回帰テスト。Issue #710・#715）
@@ -111,9 +136,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Install Rust toolchain (rust-toolchain.toml)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: rustup show
       - name: Run test-default-build
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make test-default-build
 
   # --------------------------------------------------
@@ -149,13 +186,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Download shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crash-test-bins
           path: ${{ runner.temp }}/crash-test-bins-artifact
       # 後続の step だけが FANDHE_DB_PREBUILT_BIN_DIR を見る（展開に成功したときだけ設定される）
       - name: Unpack shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/crash-test-bins"
@@ -170,6 +219,7 @@ jobs:
           echo "::error::shared crash-test binaries are unavailable (crash-test-gin-index: ${BUILDER_RESULT})." \
             "This job fails instead of building them itself."
       - name: Run crash-test
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test
 
   # --------------------------------------------------
@@ -187,9 +237,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Install Rust toolchain (rust-toolchain.toml)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: rustup show
       - name: Run tmp-leak-check
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make tmp-leak-check
 
   # --------------------------------------------------
@@ -215,13 +277,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Download shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crash-test-bins
           path: ${{ runner.temp }}/crash-test-bins-artifact
       # 後続の step だけが FANDHE_DB_PREBUILT_BIN_DIR を見る（展開に成功したときだけ設定される）
       - name: Unpack shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/crash-test-bins"
@@ -236,6 +310,7 @@ jobs:
           echo "::error::shared crash-test binaries are unavailable (crash-test-gin-index: ${BUILDER_RESULT})." \
             "This job fails instead of building them itself."
       - name: Run crash-test-interrupt
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-interrupt
 
   # --------------------------------------------------
@@ -262,13 +337,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Download shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crash-test-bins
           path: ${{ runner.temp }}/crash-test-bins-artifact
       # 後続の step だけが FANDHE_DB_PREBUILT_BIN_DIR を見る（展開に成功したときだけ設定される）
       - name: Unpack shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/crash-test-bins"
@@ -283,11 +370,14 @@ jobs:
           echo "::error::shared crash-test binaries are unavailable (crash-test-gin-index: ${BUILDER_RESULT})." \
             "This job fails instead of building them itself."
       - name: Run crash-test-cross-table
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-cross-table
       - name: Run crash-test-ddl
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-ddl
       # Issue #2416: 明示 Tx の kill 位置制御の段も同ジョブの step で実行（必須チェック名を増やさない）
       - name: Run crash-test-txn-kill-points
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-txn-kill-points
 
   # --------------------------------------------------
@@ -309,13 +399,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Download shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crash-test-bins
           path: ${{ runner.temp }}/crash-test-bins-artifact
       # 後続の step だけが FANDHE_DB_PREBUILT_BIN_DIR を見る（展開に成功したときだけ設定される）
       - name: Unpack shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/crash-test-bins"
@@ -330,6 +432,7 @@ jobs:
           echo "::error::shared crash-test binaries are unavailable (crash-test-gin-index: ${BUILDER_RESULT})." \
             "This job fails instead of building them itself."
       - name: Run crash-test-unique-index
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-unique-index
 
   # --------------------------------------------------
@@ -352,13 +455,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Download shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crash-test-bins
           path: ${{ runner.temp }}/crash-test-bins-artifact
       # 後続の step だけが FANDHE_DB_PREBUILT_BIN_DIR を見る（展開に成功したときだけ設定される）
       - name: Unpack shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/crash-test-bins"
@@ -373,6 +488,7 @@ jobs:
           echo "::error::shared crash-test binaries are unavailable (crash-test-gin-index: ${BUILDER_RESULT})." \
             "This job fails instead of building them itself."
       - name: Run crash-test-partitioned-dml
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-partitioned-dml
 
   # --------------------------------------------------
@@ -395,13 +511,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Download shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crash-test-bins
           path: ${{ runner.temp }}/crash-test-bins-artifact
       # 後続の step だけが FANDHE_DB_PREBUILT_BIN_DIR を見る（展開に成功したときだけ設定される）
       - name: Unpack shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/crash-test-bins"
@@ -416,6 +544,7 @@ jobs:
           echo "::error::shared crash-test binaries are unavailable (crash-test-gin-index: ${BUILDER_RESULT})." \
             "This job fails instead of building them itself."
       - name: Run crash-test-temp-table
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-temp-table
 
   # --------------------------------------------------
@@ -438,13 +567,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Download shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crash-test-bins
           path: ${{ runner.temp }}/crash-test-bins-artifact
       # 後続の step だけが FANDHE_DB_PREBUILT_BIN_DIR を見る（展開に成功したときだけ設定される）
       - name: Unpack shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/crash-test-bins"
@@ -459,6 +600,7 @@ jobs:
           echo "::error::shared crash-test binaries are unavailable (crash-test-gin-index: ${BUILDER_RESULT})." \
             "This job fails instead of building them itself."
       - name: Run crash-test-view-write
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-view-write
 
   # --------------------------------------------------
@@ -483,13 +625,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Download shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crash-test-bins
           path: ${{ runner.temp }}/crash-test-bins-artifact
       # 後続の step だけが FANDHE_DB_PREBUILT_BIN_DIR を見る（展開に成功したときだけ設定される）
       - name: Unpack shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/crash-test-bins"
@@ -504,6 +658,7 @@ jobs:
           echo "::error::shared crash-test binaries are unavailable (crash-test-gin-index: ${BUILDER_RESULT})." \
             "This job fails instead of building them itself."
       - name: Run crash-test-sequence
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-sequence
 
   # --------------------------------------------------
@@ -524,12 +679,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Install Rust toolchain (rust-toolchain.toml)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: rustup show
       # 共有ビルド（上の「crash-test 系の共有ビルド」）。他の crash-test 系ジョブはこの artifact だけを使う
       - name: Build shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-prebuild
       - name: Upload shared crash-test binaries
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crash-test-bins
@@ -540,6 +708,7 @@ jobs:
           overwrite: true
       # 自分の検査は従来どおりスクリプトが cargo build する（共有ビルドの後なので再コンパイルは無い）
       - name: Run crash-test-gin-index
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make crash-test-gin-index
 
   # --------------------------------------------------
@@ -579,10 +748,22 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Install Rust toolchain (rust-toolchain.toml)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: rustup show
       # 共有側の「rustc の版を取得（cache key 用）」と同じ規則で key 用の文字列を作る（例: 1.100.0-0ef1bc386059）
       - name: Get rustc version (cache key)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         id: rustc
         run: |
           set -euo pipefail
@@ -597,6 +778,7 @@ jobs:
           echo "hash=${hash}" >> "${GITHUB_OUTPUT}"
       # restore のみ（actions/cache/save は置かない）。prefix は ci.yml の rust-ci の cache-key-prefix と同じ値
       - name: Restore cargo cache (rust-ci test, restore only)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -610,13 +792,16 @@ jobs:
             fandhe-db-${{ runner.os }}-test-v5-${{ steps.rustc.outputs.hash }}-
       # miss は失敗にしない（cold ビルドになるだけ）。共有側のキー形式の変更に気づけるよう警告を出す
       - name: Report cargo cache miss
-        if: steps.cargo-cache.outputs.cache-matched-key == ''
+        if: >-
+          (github.base_ref != 'main' || steps.paths.outputs.run != 'false')
+          && steps.cargo-cache.outputs.cache-matched-key == ''
         env:
           KEY_PREFIX: fandhe-db-${{ runner.os }}-test-v5-${{ steps.rustc.outputs.hash }}-
         run: |
           echo "::warning::cargo cache miss (rust-ci test key ${KEY_PREFIX}*)." \
             "The key format of Fandhe-AI/actions rust-base-ci.yml may have changed; building from scratch."
       - name: Run change-log-oracle shard
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make change-log-oracle-shard SHARD=${{ matrix.shard }}
 
   # change-log-oracle（集約。必須チェック）: 2 つの shard がどちらも success のときだけ成功する。
@@ -677,11 +862,23 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Install Rust toolchain (rust-toolchain.toml)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: rustup show
       # 共有側の「rustc の版を取得（cache key 用）」と同じ規則で key 用の文字列を作り（例: 1.100.0-0ef1bc386059）、
       # 共有側の key の Cargo.lock のハッシュより前の部分（例: fandhe-db-Linux-test-v5-1.100.0-0ef1bc386059-）を出す
       - name: Get rustc version (cache key)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         id: rustc
         env:
           CACHE_KIND: ${{ matrix.cache-kind }}
@@ -698,6 +895,7 @@ jobs:
           echo "key-prefix=fandhe-db-${RUNNER_OS}-${CACHE_KIND}-v5-${hash}-" >> "${GITHUB_OUTPUT}"
       # restore のみ（actions/cache/save は置かない）。prefix は ci.yml の rust-ci の cache-key-prefix と同じ値
       - name: Restore cargo cache (rust-ci ${{ matrix.cache-kind }}, restore only)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -711,7 +909,9 @@ jobs:
             ${{ steps.rustc.outputs.key-prefix }}
       # miss は失敗にしない（cold ビルドになるだけ）。共有側のキー形式の変更に気づけるよう警告を出す
       - name: Report cargo cache miss
-        if: steps.cargo-cache.outputs.cache-matched-key == ''
+        if: >-
+          (github.base_ref != 'main' || steps.paths.outputs.run != 'false')
+          && steps.cargo-cache.outputs.cache-matched-key == ''
         env:
           KEY_PREFIX: ${{ steps.rustc.outputs.key-prefix }}
           CACHE_KIND: ${{ matrix.cache-kind }}
@@ -719,6 +919,7 @@ jobs:
           echo "::warning::cargo cache miss (rust-ci ${CACHE_KIND} key ${KEY_PREFIX}*)." \
             "The key format of Fandhe-AI/actions rust-base-ci.yml may have changed; building from scratch."
       - name: Run test-bundles shard
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         env:
           SHARD: ${{ matrix.shard }}
         run: make test-bundles SHARD="${SHARD}"
@@ -846,15 +1047,28 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Install Rust toolchain (rust-toolchain.toml)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: rustup show
       # Issue #1477・#1475: image 更新で rustc が切り替わった際の原因特定のため、
       # 後続の make が失敗しても必ず toolchain（release・LLVM version）をログへ残す。
       - name: Record Rust toolchain version
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           rustc -vV
           cargo -vV
       - name: Run simd-codegen-check
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make simd-codegen-check
 
   # --------------------------------------------------
@@ -881,17 +1095,32 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # changed-paths がテストマージの commit の 2 つの親を読む
+          fetch-depth: 2
+      # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
+      - name: Detect changed paths
+        id: paths
+        uses: Fandhe-AI/actions/changed-paths@latest
+        with:
+          skip-globs: ${{ env.CHANGED_PATHS_SKIP_GLOBS }}
+          always-run-globs: ${{ env.CHANGED_PATHS_ALWAYS_RUN_GLOBS }}
       - name: Install Rust toolchain (rust-toolchain.toml)
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: rustup show
       - name: Add aarch64-unknown-linux-gnu target
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: rustup target add aarch64-unknown-linux-gnu
       # Issue #1477・#1475: image 更新で rustc が切り替わった際の原因特定のため、
       # 後続の make が失敗しても必ず toolchain（release・LLVM version）をログへ残す。
       - name: Record Rust toolchain version
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: |
           rustc -vV
           cargo -vV
       - name: Run check-cross
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make check-cross
       - name: Run simd-codegen-check-cross
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make simd-codegen-check-cross
