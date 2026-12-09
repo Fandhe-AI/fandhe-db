@@ -450,6 +450,7 @@ fn commit_rollback_and_savepoints_match_the_oracle() {
 }
 
 // V7: Bind の後に同じ Tx で DDL・`ROLLBACK TO` を挟んだ portal は Execute で再 Bind を促される。書き込みは残らない。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn portal_bound_before_a_later_ddl_or_rewind_must_be_bound_again() {
     let w = built("p3975", &[]);
