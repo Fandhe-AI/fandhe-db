@@ -5,12 +5,15 @@
 //! `TransactionLimits::max_duration` を小さく取り、(1) 上限を過ぎた後の DDL が `54000` になること、
 //! (2) 既存行を走査する DDL が走査の途中で Tx の期限に当たって `54000`・復帰不可の `Failed` になり痕跡を
 //! 残さないこと、(3) 共有 writer の待機が Tx の残り時間で打ち切られることを固定する。時間計測に依存する
-//! ため、他のテストと束ねない単独のバイナリにしている（`.claude/rules/coding-rust.md`）。判定は SQLSTATE と
-//! 「何も残らない」ことだけにし、時間の揺らぎでは結果が変わらない形（どの段で期限に当たっても `54000`）にする。
+//! ため、他のテストと束ねない単独のバイナリにしている（`.claude/rules/coding-rust.md`）。(2) は確認点の回数で
+//! 位置を決めてそこで実時計を期限まで進め、(3) の保持側は別の上限にし、(1) は sleep の下限で決まる。
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use engine::core::EngineCore;
+use engine::interrupt::InterruptScope;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -84,29 +87,56 @@ fn ddl_after_the_duration_limit_is_54000_and_leaves_nothing() {
 
 #[test]
 fn scan_ddl_hits_the_transaction_deadline_mid_scan() {
-    // 走査 DDL（既存行への一意索引）の所要時間 T を計測し、上限を T/2 にした Tx で同じ DDL を流す。
-    // BEGIN の直後の DDL は文の開始時点の検査を通り、走査ループの確認点で期限に当たる。
-    // 開始時点の検査で終わったケースと区別するため、DDL 呼び出しが上限の半分以上かかった（走査へ到達した）
-    // ことも確認する。どちらの段でも `54000`・復帰不可の `Failed`・痕跡なしは変わらない。
+    // 位置は時間ではなく中断確認点（poll）の回数で決める。較正で走査 DDL の総 poll 回数 K を数え、
+    // 本番 run では K/2 回目の poll で Tx の期限が過ぎるまで待つ。次の確認点で期限切れが検出されるため、
+    // 1 回目と 2 回目の速度差に依らず走査の途中で打ち切られる。
+    // 前提: BEGIN から K/2 回目の poll までが `MAX_DURATION` に収まる（崩れたら「期限前に到達」の assert で落ちる）。
+    const ROWS_PER_CHUNK: u64 = 1000;
+    const CHUNKS: u64 = 32;
+    const MAX_DURATION: Duration = Duration::from_secs(2);
     let path = unique_db_path("sql80-deadline-scan");
     let _guard = CleanupGuard(path.clone());
-    let scan_time = {
+    let open_core = |max_duration: Duration| {
         let storage = Storage::open(&path).expect("open storage");
-        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-            .with_transaction_limits(TransactionLimits {
-                max_duration: Duration::from_secs(600),
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider)).with_transaction_limits(
+            TransactionLimits {
+                max_duration,
                 max_statements: 1000,
-            });
+            },
+        )
+    };
+    // 総 poll 回数を数えるだけの poll で DDL を流し、ROLLBACK して回数を返す。
+    let count_polls = |core: &EngineCore, session: &mut SessionState, sql: &str| -> u32 {
+        let mut txn = core.new_session_transaction();
+        tx(core, session, &mut txn, "BEGIN").expect("begin");
+        let polls = Rc::new(Cell::new(0u32));
+        let counter = Rc::clone(&polls);
+        let guard = InterruptScope::install(Box::new(move || {
+            counter.set(counter.get() + 1);
+            None
+        }));
+        tx(core, session, &mut txn, sql).expect("calibration ddl");
+        drop(guard);
+        tx(core, session, &mut txn, "ROLLBACK").expect("rollback");
+        polls.get()
+    };
+    let (total, empty_total) = {
+        let core = open_core(Duration::from_secs(600));
         let mut session = ddl_session();
         auto(
             &core,
             &mut session,
             "CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT)",
         );
-        for chunk in 0..200u64 {
-            let values: Vec<String> = (0..1000u64)
+        auto(
+            &core,
+            &mut session,
+            "CREATE TABLE e (id BIGINT PRIMARY KEY, k BIGINT)",
+        );
+        for chunk in 0..CHUNKS {
+            let values: Vec<String> = (0..ROWS_PER_CHUNK)
                 .map(|i| {
-                    let n = chunk * 1000 + i + 1;
+                    let n = chunk * ROWS_PER_CHUNK + i + 1;
                     format!("({n}, {n})")
                 })
                 .collect();
@@ -119,35 +149,38 @@ fn scan_ddl_hits_the_transaction_deadline_mid_scan() {
                 ),
             );
         }
-        let mut txn = core.new_session_transaction();
-        tx(&core, &mut session, &mut txn, "BEGIN").expect("begin");
-        let started = Instant::now();
-        tx(
-            &core,
-            &mut session,
-            &mut txn,
-            "CREATE UNIQUE INDEX t_k_u ON t (k)",
+        (
+            count_polls(&core, &mut session, "CREATE UNIQUE INDEX t_k_u ON t (k)"),
+            count_polls(&core, &mut session, "CREATE UNIQUE INDEX e_k_u ON e (k)"),
         )
-        .expect("calibration scan");
-        let elapsed = started.elapsed();
-        tx(&core, &mut session, &mut txn, "ROLLBACK").expect("rollback");
-        elapsed
     };
+    // poll の大半は行の走査由来で、中間の回数は走査の最中に当たる。
     assert!(
-        scan_time >= Duration::from_millis(20),
-        "calibration scan too short to hit mid-scan: {scan_time:?}"
+        total > 2 * empty_total + 2,
+        "scan did not dominate the poll count: {total} vs empty {empty_total}"
     );
-    let max_duration = scan_time / 2;
-    let storage = Storage::open(&path).expect("reopen storage");
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .with_transaction_limits(TransactionLimits {
-            max_duration,
-            max_statements: 1000,
-        });
+    let target = total / 2;
+    let core = open_core(MAX_DURATION);
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
+    let t0 = Instant::now();
     tx(&core, &mut session, &mut txn, "BEGIN").expect("begin");
-    let started = Instant::now();
+    let t1 = Instant::now();
+    let seen = Rc::new(Cell::new(0u32));
+    let reached_before_deadline = Rc::new(Cell::new(false));
+    let (seen_in, reached_in) = (Rc::clone(&seen), Rc::clone(&reached_before_deadline));
+    let guard = InterruptScope::install(Box::new(move || {
+        let n = seen_in.get() + 1;
+        seen_in.set(n);
+        if n == target {
+            reached_in.set(Instant::now() < t0 + MAX_DURATION);
+            // Tx の期限（`started_at` は t0..=t1）が確実に過ぎるまで待つ。
+            while Instant::now() < t1 + MAX_DURATION {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        None
+    }));
     let err = tx(
         &core,
         &mut session,
@@ -155,13 +188,19 @@ fn scan_ddl_hits_the_transaction_deadline_mid_scan() {
         "CREATE UNIQUE INDEX t_k_u ON t (k)",
     )
     .expect_err("deadline during the scan");
-    let call_elapsed = started.elapsed();
+    drop(guard);
     assert_eq!(err.wire_code(), "54000");
     assert_eq!(txn.status(), TransactionStatus::Failed);
-    // 走査へ到達してから打ち切られた（開始時点の検査なら即座に返る）。
+    // 走査の途中（確認点 target 回目）に到達してから、残りの確認点を通らずに打ち切られた。
+    assert!(seen.get() >= target, "did not reach poll {target}");
     assert!(
-        call_elapsed >= max_duration / 2,
-        "statement did not reach the scan loop: {call_elapsed:?} (limit {max_duration:?})"
+        reached_before_deadline.get(),
+        "deadline passed before the scan started"
+    );
+    assert!(
+        seen.get() < total,
+        "scan ran to the end: {} of {total} polls",
+        seen.get()
     );
     // 復帰不可の失敗状態は ROLLBACK で戻り、何も確定しない。
     tx(&core, &mut session, &mut txn, "ROLLBACK").expect("rollback");
@@ -176,9 +215,15 @@ fn scan_ddl_hits_the_transaction_deadline_mid_scan() {
 
 #[test]
 fn writer_wait_is_cut_by_the_transaction_remaining_time() {
+    const WRITE_LOCK_WAIT: Duration = Duration::from_secs(20);
     let (core, _g) = new_core("sql80-deadline-writer", Duration::from_millis(400));
+    let core = core.with_write_lock_wait(WRITE_LOCK_WAIT);
     let mut holder_session = ddl_session();
-    let mut holder = core.new_session_transaction();
+    // 保持側は長い上限にし、自分の DDL が上限に当たる揺れを避ける。
+    let mut holder = SessionTransaction::new(TransactionLimits {
+        max_duration: Duration::from_secs(600),
+        max_statements: 1000,
+    });
     tx(&core, &mut holder_session, &mut holder, "BEGIN").expect("begin");
     tx(
         &core,
@@ -211,8 +256,8 @@ fn writer_wait_is_cut_by_the_transaction_remaining_time() {
     assert_eq!(code, "54000");
     assert_eq!(status, TransactionStatus::Failed);
     assert!(
-        elapsed < Duration::from_secs(3),
-        "wait was bounded by the Tx limit: {elapsed:?}"
+        elapsed < WRITE_LOCK_WAIT / 2,
+        "wait was bounded by the Tx limit, not the writer wait: {elapsed:?}"
     );
     tx(&core, &mut holder_session, &mut holder, "ROLLBACK").expect("rollback holder");
 }
