@@ -2785,13 +2785,20 @@ fn unqualified_dml_after_view_or_sequence_never_falls_through_to_a_later_schema_
                 "CREATE TABLE base (id BIGINT PRIMARY KEY, body TEXT)",
             );
             tx_ok(&core, &mut session, &mut txn, shadow);
-            // 先順位の関係が名前を占めるため、DML はその関係へ解決されて拒否される（`s.t` へ落ちて成功しない）。
-            let rejected = tx(&core, &mut session, &mut txn, dml);
-            assert!(
-                rejected.is_err(),
-                "{shadow} / {dml}: resolved to a later-path table: {rejected:?}"
-            );
-            assert_eq!(txn.status(), TransactionStatus::Failed);
+            // 先順位の関係が名前を占めるため、DML はその関係へ解決される（`s.t` へ落ちない）。ビューへの `UPDATE`・`DELETE` は
+            // Issue #3974 で受理し、そのビューの基表（`base`）へ書く。それ以外は拒否される。
+            let via_view = shadow.starts_with("CREATE VIEW") && !dml.starts_with("TRUNCATE");
+            let result = tx(&core, &mut session, &mut txn, dml);
+            if via_view {
+                assert!(result.is_ok(), "{shadow} / {dml}: {result:?}");
+                assert_eq!(txn.status(), TransactionStatus::InTransaction);
+            } else {
+                assert!(
+                    result.is_err(),
+                    "{shadow} / {dml}: resolved to a later-path table: {result:?}"
+                );
+                assert_eq!(txn.status(), TransactionStatus::Failed);
+            }
             let _ = tx(&core, &mut session, &mut txn, "COMMIT");
             assert_eq!(
                 read_rows_in(&core, &session, "SELECT id FROM s.t WHERE body = 'keep'"),

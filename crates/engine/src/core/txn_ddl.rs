@@ -540,7 +540,7 @@ fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTabl
     ids
 }
 
-/// Describe が確定済みカタログから結果列を導いてしまう 4 形か（Issue #3717。SQL-80 のポインタ）。
+/// Describe が確定済みカタログから結果列を導いてしまう形か（`MERGE`・結合 DML・データ変更 CTE・ビューへの書き込み）（Issue #3717。SQL-80 のポインタ）。
 /// 一時カタログ・`search_path` の振り分けの包みは中身で判定する。
 fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
     matches!(
@@ -549,6 +549,9 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
             | ParsedSql::UpdateFrom(_)
             | ParsedSql::DeleteUsing(_)
             | ParsedSql::DataModifyingCte(_)
+            | ParsedSql::ViewInsert(_)
+            | ParsedSql::ViewUpdate(_)
+            | ParsedSql::ViewDelete(_)
     )
 }
 
@@ -589,13 +592,14 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。現在はこの形が無い（`DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829、
-/// データ変更 CTE は Issue #3969 で拡張クエリも受理した）。将来、簡易クエリだけ受理する形を足すときの結線先として
-/// 関数と呼び出し（[`check_post_ddl_describe`]・[`check_prepared_portal_after_ddl`]）を残す。
-///
+/// （Issue #3718。SQL-80 のポインタ）。ビュー経由の `INSERT`・`UPDATE`・`DELETE`（Issue #3974）だけが該当し、
+/// 拡張クエリの Describe・Bind・Execute は固定文言の `0A000` で閉じる（受け皿は #3691）。
+/// 結線先は [`check_post_ddl_describe`]・[`check_prepared_portal_after_ddl`]。
 fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
-    let _ = parsed;
-    false
+    matches!(
+        parsed.peel_session_route(),
+        ParsedSql::ViewInsert(_) | ParsedSql::ViewUpdate(_) | ParsedSql::ViewDelete(_)
+    )
 }
 
 /// 簡易クエリ専用の形（[`simple_query_only_after_ddl_form`]）を拡張クエリの入口で拒否する（Issue #3718）。
@@ -1060,6 +1064,18 @@ pub(super) fn check_post_ddl_statement(
         // データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。受け皿は #3533）は下の
         // `_ => false` で拒否したまま（データ変更 CTE は Issue #3967 で下の腕が受理する）。
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => !removed,
+        // Issue #3974（SQL-80・TABLE-43 のポインタ）: ビューへの `INSERT`・`UPDATE`・`DELETE` は、解析を重ね見の区間で検査した
+        // 文（`post_ddl_checked`）だけ簡易クエリで受理する。実行は共有 write txn を読む。印の無い文（PL/pgSQL 本体・区間外の
+        // 解析）は閉じたまま。拡張クエリは [`simple_query_only_after_ddl_form`] が閉じる（受け皿は #3691）。
+        ParsedSql::ViewInsert(v) => {
+            !removed && !schema_changed && !temp_routed && v.post_ddl_checked()
+        }
+        ParsedSql::ViewUpdate(v) => {
+            !removed && !schema_changed && !temp_routed && v.post_ddl_checked()
+        }
+        ParsedSql::ViewDelete(v) => {
+            !removed && !schema_changed && !temp_routed && v.post_ddl_checked()
+        }
         // Issue #3718: `UPDATE ... FROM` は、実表だけの形に限り簡易クエリで受理する。束縛（`execute_update_from_in_txn` が
         // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。
         // 一時表だけの形（非永続の振り分け）は Issue #3970 で受理する（一時コアが一時 DB の上で束縛・実行し、永続カタログの
@@ -2967,6 +2983,9 @@ fn view_read_shape_allowed(
         ParsedSql::ExplainInsert(t) => insert_ok(t, false),
         ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
         ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
+        ParsedSql::ViewInsert(v) => v.post_ddl_checked(),
+        ParsedSql::ViewUpdate(v) => v.post_ddl_checked(),
+        ParsedSql::ViewDelete(v) => v.post_ddl_checked(),
         ParsedSql::ExplainJson(inner) => view_read_shape_allowed(session, inner, is_view),
         ParsedSql::ExplainAnalyze(ea) => explain_ok(&ea.target, true),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {

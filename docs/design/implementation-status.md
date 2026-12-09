@@ -3433,3 +3433,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - `dml_sources_are_tables` を、実表・単純形ビューを列挙する `dml_sources_wired` へ置き換えた。ビュー定義は #3769 の区間で write txn から読み、確定済みカタログを黙って読む経路は作らない。EXPLAIN 系・評価後射影形・matview・`removed`・SCHEMA・guarded は固定文言の `0A000` のまま。
 - テスト: `sql3971_txn_joined_dml_view_source`。記録: `docs/design/explicit-transaction.md`「#3971 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### #3974 DDL 済みの Tx で単純形ビューへの `INSERT`・`UPDATE`・`DELETE` を簡易クエリで受理する（SQL-80・TABLE-43 のポインタ。親 #3691）
+
+- 解析の段は #3769 の区間、実行の段は共有 write txn を読み取り源にし、`post_ddl_checked` の印を持つ文だけ許可リストが通す。DDL 済みの Tx は指紋を 1 回だけ照合し、`55P03` の再試行を起こさない。INSTEAD OF トリガを持つビュー・拡張クエリ・`removed`・`schema_changed`・guarded・本体は固定文言の `0A000` のまま。
+- テスト: `sql3974_matrix`・`sql3974_extended`・`sql3974_rejections`・`sql3974_rewind`・`sql3974_tenants`・`sql3974_triggers`。記録: `docs/design/explicit-transaction.md`「#3974 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 拡張クエリ・INSTEAD OF の発火・結合 DML のビュー対象は #3691。

@@ -6003,11 +6003,27 @@ pub struct ValidatedInsert {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedViewInsert {
     pub(crate) shape: ValidatedInsert,
+    /// DDL 済みの Tx の読み取り源（重ね見）で検査した文か。偽の文は DDL 済みの Tx で受理しない。
+    pub(crate) post_ddl_checked: bool,
 }
 
 impl ValidatedViewInsert {
     pub(crate) fn new(shape: ValidatedInsert) -> Self {
-        ValidatedViewInsert { shape }
+        ValidatedViewInsert {
+            shape,
+            post_ddl_checked: false,
+        }
+    }
+
+    /// DDL 済みの Tx の読み取り源で検査した印を付ける。
+    pub(crate) fn with_post_ddl_checked(mut self) -> Self {
+        self.post_ddl_checked = true;
+        self
+    }
+
+    /// DDL 済みの Tx の読み取り源で検査した文か。
+    pub(crate) fn post_ddl_checked(&self) -> bool {
+        self.post_ddl_checked
     }
 
     /// INTO に指定されたビュー名。
@@ -6031,6 +6047,8 @@ pub struct ValidatedViewDelete {
     /// 文の `WHERE` 以降のトークン（`WHERE` を除く。`WHERE` なしは空）。INSTEAD OF トリガ経路（Issue #3193）が
     /// 削除対象の OLD 行を、ビューを読む `SELECT` の述語として再利用するための写しで、基表への書き換え経路は読まない。
     pub(crate) where_tail: Vec<Token>,
+    /// DDL 済みの Tx の読み取り源（重ね見）で検査した文か。偽の文は DDL 済みの Tx で受理しない。
+    pub(crate) post_ddl_checked: bool,
 }
 
 impl ValidatedViewDelete {
@@ -6038,7 +6056,19 @@ impl ValidatedViewDelete {
         ValidatedViewDelete {
             shape,
             where_tail: Vec::new(),
+            post_ddl_checked: false,
         }
+    }
+
+    /// DDL 済みの Tx の読み取り源で検査した印を付ける。
+    pub(crate) fn with_post_ddl_checked(mut self) -> Self {
+        self.post_ddl_checked = true;
+        self
+    }
+
+    /// DDL 済みの Tx の読み取り源で検査した文か。
+    pub(crate) fn post_ddl_checked(&self) -> bool {
+        self.post_ddl_checked
     }
 
     /// `WHERE` 以降のトークンの写しを載せる（INSTEAD OF トリガ経路用。Issue #3193）。
@@ -6072,6 +6102,8 @@ pub struct ValidatedViewUpdate {
     pub(crate) shape: ValidatedUpdateForm,
     /// 文の `WHERE` 以降のトークン（[`ValidatedViewDelete::where_tail`] と同じ。Issue #3193）。
     pub(crate) where_tail: Vec<Token>,
+    /// DDL 済みの Tx の読み取り源（重ね見）で検査した文か。偽の文は DDL 済みの Tx で受理しない。
+    pub(crate) post_ddl_checked: bool,
 }
 
 impl ValidatedViewUpdate {
@@ -6079,7 +6111,19 @@ impl ValidatedViewUpdate {
         ValidatedViewUpdate {
             shape,
             where_tail: Vec::new(),
+            post_ddl_checked: false,
         }
+    }
+
+    /// DDL 済みの Tx の読み取り源で検査した印を付ける。
+    pub(crate) fn with_post_ddl_checked(mut self) -> Self {
+        self.post_ddl_checked = true;
+        self
+    }
+
+    /// DDL 済みの Tx の読み取り源で検査した文か。
+    pub(crate) fn post_ddl_checked(&self) -> bool {
+        self.post_ddl_checked
     }
 
     /// `WHERE` 以降のトークンの写しを載せる（INSTEAD OF トリガ経路用。Issue #3193）。

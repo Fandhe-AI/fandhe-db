@@ -100,11 +100,21 @@ fn closed_view_forms_stay_fixed_in_every_entry() {
                     "{ddl} / {entry:?} / {sql}"
                 );
             }
-            assert_eq!(
-                without_state(&p.observe_a(entry, "UPDATE vw SET body = 'x' WHERE id = 1")),
-                CLOSED_UPDATE,
-                "{ddl} / {entry:?}"
-            );
+            // ビューへの `UPDATE` は、簡易クエリ・暗黙 Tx では Issue #3974 で受理（オラクルと一致）し、拡張クエリは閉じたまま。
+            let update = "UPDATE vw SET body = 'x' WHERE id = 1";
+            if entry == Entry::Ext {
+                assert_eq!(
+                    without_state(&p.observe_a(entry, update)),
+                    CLOSED_UPDATE,
+                    "{ddl} / {entry:?}"
+                );
+            } else {
+                assert_eq!(
+                    p.observe_a(entry, update),
+                    p.observe_b(entry, update),
+                    "{ddl} / {entry:?}"
+                );
+            }
         }
     }
 }
