@@ -143,7 +143,8 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
     `main-red-notify.yml` の `notify-detect-features` が Issue で知らせる。main の失敗は revert を含めて直ちに是正する
   - main への push の `concurrency` は `cancel-in-progress: false`（連続マージでも実行中の commit の結果を残す）
   - `ci.yml` のジョブ（aarch64 の型検査・codegen 検査の `cross-check` を含む）と `ai-review.yml`
-    （上の `skip-guard` の例外を除く）は PR でも省かない。チェックサム検証・署名・権限の判定、
+    （上の `skip-guard` の例外を除く）は PR でも省かない。ただし上の「docs だけ・`.claude` だけの PR」の例外に
+    当たる PR では、`ci.yml` のジョブはその条件のとおり起動したうえで step を省く（ジョブ自体は省かない）。チェックサム検証・署名・権限の判定、
     シンボル検査、SHA 固定検査、シークレット・fork 経路に関する検査は弱めない
 - **危険操作の混入（P1）**: `--no-verify`・force push・フック回避を促す/前提とする
   手順・スクリプトの追加
