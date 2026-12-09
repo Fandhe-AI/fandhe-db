@@ -167,4 +167,10 @@ jobs:
       # skip-guard が条件を満たした同期 PR の接頭辞だけを渡す（それ以外は空＝全 PR をレビュー）。
       # skip 時の review / post_feedback は skipped となり required check を満たす。
       skip-branch-prefixes: ${{ needs.skip-guard.outputs.skip-prefixes }}
-      post-feedback-runner: ubuntu-latest
+      # preflight・post_feedback（post-feedback-runner）と ai-review-gate（gate-runner）は org のセルフホストの軽量ランナー
+      # （public 用。ラベル gha-light-public）で動かす
+      # （GitHub ホステッドの同時実行の枠を空けるため。2026-12-09）。このランナーのグループは public repo 専用で、ワークフロー制限により
+      # actions の ai-review の固定のジョブ（PR のコードを checkout・実行しない）だけが載る。前提は、この repo の PR の作成が
+      # collaborators_only で、グループの許可 repo に入っていること。ホステッドへ戻すときはこの 2 行を消す（actions の既定は public では ubuntu-latest）
+      post-feedback-runner: gha-light-public
+      gate-runner: gha-light-public
