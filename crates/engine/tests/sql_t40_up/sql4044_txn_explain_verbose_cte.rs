@@ -368,25 +368,38 @@ fn verbose_writes_nothing() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3769, #3693, #3713
+/// ビューを JOIN の入力にする形は DDL 済みの Tx でも autocommit と同じ `42601`。
+#[test]
+fn verbose_view_join_matches_autocommit() {
+    let (core, _g) = new_core("sql4044-view-join");
+    for s in SETUP.iter().take(2) {
+        auto(&core, "alice", s);
+    }
+    auto(&core, "alice", "CREATE VIEW vw AS SELECT id, body FROM u");
+    let sql = format!(
+        "{V}WITH c AS (SELECT id FROM t) SELECT c.id, vw.body FROM c JOIN vw ON c.id = vw.id"
+    );
+    let mut s = ddl_session();
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut t, "BEGIN");
+    tx_ok(&core, &mut s, &mut t, ADD_EXTRA);
+    let e = tx(&core, "alice", &mut s, &mut t, &sql).expect_err("42601");
+    assert_eq!(e.wire_code(), "42601");
+    let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+}
+
+// tracked: #3533, #3693, #3713
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a [&'a str], String);
     let cases: Vec<Row> = vec![
-        // tracked: #3769
+        // tracked: #3533
         (
             "view-cte",
             &["CREATE VIEW vw AS SELECT id, body FROM u"],
             &[ADD_EXTRA],
             format!("{V}WITH c AS (SELECT id, body FROM vw ORDER BY id LIMIT 2) SELECT id FROM c"),
-        ),
-        // tracked: #3769
-        (
-            "view-join",
-            &["CREATE VIEW vw AS SELECT id, body FROM u"],
-            &[ADD_EXTRA],
-            format!("{V}WITH c AS (SELECT id FROM t) SELECT c.id, vw.body FROM c JOIN vw ON c.id = vw.id"),
         ),
         // tracked: #3693
         (
@@ -399,9 +412,19 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             format!("{V}{}", SHAPES[0]),
         ),
         // intentional: docs/design/explicit-transaction.md
-        ("schema", &[], &["CREATE SCHEMA s1", "DROP SCHEMA s1"], format!("{V}{}", SHAPES[0])),
+        (
+            "schema",
+            &[],
+            &["CREATE SCHEMA s1", "DROP SCHEMA s1"],
+            format!("{V}{}", SHAPES[0]),
+        ),
         // tracked: #3713
-        ("guarded", &[], &["CREATE ROLE rx", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"], format!("{V}{}", SHAPES[4])),
+        (
+            "guarded",
+            &[],
+            &["CREATE ROLE rx", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
+            format!("{V}{}", SHAPES[4]),
+        ),
     ];
     for (label, setup, ddl, sql) in cases {
         let run = |seed_rows: bool| {

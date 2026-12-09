@@ -1620,14 +1620,8 @@ fn drop_constraint_with_dependent_views_matches_autocommit() {
                         name != "view"
                     };
                     if exists {
-                        // 存在するビュー・matview の読み取り: DDL を積んだ Tx は固定文言の拒否（ビュー展開は DROP の後は未結線）。
-                        // DROP を先に確定させた世界は 2 行を返す。古い定義の行は返らない。
-                        let text = if is_view {
-                            "0A000: not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet"
-                        } else {
-                            "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
-                        };
-                        assert_eq!(got, Err(text.to_string()), "{name}: {drop}: {read}");
+                        // 存在するビュー・matview の読み取り: DDL を積んだ Tx も、DROP を先に確定させた世界と同じ 2 行を返す。
+                        assert_eq!(got, want, "{name}: {drop}: {read}");
                         assert_eq!(compact(&want), "[[1,1],[2,1]]", "{name}: {drop}: {read}");
                     } else {
                         assert_eq!(got, want, "{name}: {drop}: {read}");

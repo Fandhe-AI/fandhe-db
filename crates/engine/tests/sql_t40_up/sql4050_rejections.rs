@@ -156,9 +156,10 @@ fn owner_alice() -> SessionState {
     owner("alice")
 }
 
-/// ビューを入力にする形（具体化 CTE・再帰 CTE・CTE を入力にする JOIN・素の SELECT・`UPDATE ... FROM`・`DELETE ... USING`）は、
-/// 形ごとに固定文言の `0A000`。
-// tracked: #3769
+/// ビューを入力にする形（具体化 CTE・再帰 CTE・`UPDATE ... FROM`・`DELETE ... USING`）は、形ごとに固定文言の `0A000`
+/// （具体化 CTE・再帰 CTE は #3533、`UPDATE ... FROM`・`DELETE ... USING` は #3691）。CTE を入力にする JOIN の
+/// ビュー入力は autocommit と同じ `42601`。素の SELECT は受理する（受理表は `sql4050_acceptance`）。
+// tracked: #3533, #3691
 #[test]
 fn view_forms_stay_fixed_0a000_per_form() {
     let forms = [
@@ -168,22 +169,27 @@ fn view_forms_stay_fixed_0a000_per_form() {
             "WITH RECURSIVE r(x) AS (SELECT id FROM vt UNION ALL SELECT x + 10 FROM r WHERE x < 30) SELECT x FROM r",
         ),
         (
-            "cte-join",
-            "WITH c AS (SELECT id FROM t) SELECT c.id, vw.body FROM c JOIN vw ON c.id = vw.id",
-        ),
-        ("select", "SELECT id FROM vw ORDER BY id"),
-        (
             "update-from",
             "UPDATE t SET body = vw.body FROM vw WHERE t.id = vw.id",
         ),
         ("delete-using", "DELETE FROM t USING vw WHERE t.id = vw.id"),
     ];
     assert_fixed(&forms, DDL, operator_alice, "0A000", VIEW_MSG);
+    assert_fixed(
+        &[(
+            "cte-join",
+            "WITH c AS (SELECT id FROM t) SELECT c.id, vw.body FROM c JOIN vw ON c.id = vw.id",
+        )],
+        DDL,
+        operator_alice,
+        "42601",
+        "unsupported SQL syntax: JOIN does not support view references",
+    );
 }
 
 /// matview を入力にする形。`EXPLAIN` の matview の読みは autocommit でも `42601`（DDL を積んだ Tx に固有ではない）、
-/// `UPDATE ... FROM`・`MERGE` の元が matview の形は固定文言の `0A000`。
-// tracked: #3769
+/// `UPDATE ... FROM`・`MERGE` の元が matview の形は autocommit と同じ固定文言の `0A000`。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn matview_forms_stay_fixed_per_form() {
     assert_fixed(
@@ -215,8 +221,8 @@ fn matview_forms_stay_fixed_per_form() {
     );
 }
 
-/// `MERGE` の対象・元がビュー・部分クエリの形は、固定文言の `0A000`（部分クエリの元は #3691、ビューは #3769）。
-// tracked: #3691, #3769
+/// `MERGE` の対象・元がビュー・部分クエリの形は、固定文言の `0A000`（部分クエリの元・ビューとも #3691）。
+// tracked: #3691
 #[test]
 fn merge_with_view_target_or_source_stays_fixed_0a000() {
     assert_fixed(

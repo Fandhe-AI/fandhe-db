@@ -783,7 +783,7 @@ fn triggers_for_events_in_when_clauses_match_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3691, #3533, #3713, #3769, #3784
+// tracked: #3691, #3533, #3713, #3784
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {

@@ -864,12 +864,10 @@ fn copy_resolves_to_the_earlier_path_table_created_in_the_transaction() {
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM s.t"), Ok(0));
 }
 
-/// ビュー経由の `EXPLAIN` は、DDL 済みの Tx では `SELECT` と同じく `0A000`
-/// （確定済みカタログのビュー定義を、同じ Tx の変更と食い違ったまま展開しない。ビュー経由の `COPY (SELECT ...) TO` は
-/// DDL の有無にかかわらず構文段で `42601`）。
-// tracked: #3533
+/// 評価後射影形ビュー経由の `EXPLAIN` は、DDL 済みの Tx でも autocommit と同じ `42601`（ビュー経由の
+/// `COPY (SELECT ...) TO` も DDL の有無にかかわらず構文段で `42601`）。
 #[test]
-fn view_reads_via_explain_after_ddl_are_rejected_with_0a000() {
+fn view_reads_via_explain_after_ddl_match_autocommit() {
     let (core, _guard) = new_core("sql3550-view");
     let mut session = ddl_session();
     for sql in [CREATE_T, "CREATE VIEW v AS SELECT id, body FROM t LIMIT 10"] {
@@ -891,7 +889,7 @@ fn view_reads_via_explain_after_ddl_are_rejected_with_0a000() {
             &mut txn,
             "EXPLAIN SELECT id FROM v LIMIT 5"
         ),
-        "0A000"
+        "42601"
     );
     assert_eq!(txn.status(), TransactionStatus::Failed);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");

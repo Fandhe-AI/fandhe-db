@@ -1761,9 +1761,10 @@ fn drop_view_cascade_chain_and_matview_cascade() {
 }
 
 /// 生存ビュー（自動更新可・不可・INSTEAD OF トリガ付きの SCHEMA 配下のビュー）は、`DROP VIEW`・`DROP TABLE`・
-/// `DROP INDEX` の後、読み取り・書き込み（`EXPLAIN ANALYZE` を含む）とも実行前に閉じる。オラクルが受理する形は
-/// すべて `0A000` で、トリガ付きのビューへの INSERT・UPDATE・DELETE もトリガを素通りして実行されない。
-// tracked: #3533
+/// `DROP INDEX` の後、書き込み（`EXPLAIN ANALYZE` を含む）は実行前に閉じる。読み取りはオラクルと一致するときだけ受理し、
+/// オラクルが受理する形で受理しないものは `0A000` で、トリガ付きのビューへの INSERT・UPDATE・DELETE もトリガを素通りして
+/// 実行されない（書き込みの反映は最後の dump で検査する）。
+// tracked: #3691, #3533
 #[test]
 fn surviving_views_stay_closed_after_drop_and_never_bypass_triggers() {
     let mut stmts = Vec::new();
@@ -1789,10 +1790,11 @@ fn surviving_views_stay_closed_after_drop_and_never_bypass_triggers() {
             ],
         });
         for (i, st) in stmts.iter().enumerate() {
-            let g = got[i]
-                .as_ref()
-                .err()
-                .unwrap_or_else(|| panic!("{drop_sql}: {st}: executed: {:?}", got[i]));
+            // 受理した文はオラクルと同じ結果でなければならない（書き込みの反映は下の dump が検査する）。
+            let Err(g) = got[i].as_ref() else {
+                assert_eq!(got[i], want[i], "{drop_sql}: {st}");
+                continue;
+            };
             if got[i] != want[i] {
                 assert!(g.starts_with("0A000"), "{drop_sql}: {st}: {g}");
             }
@@ -1821,8 +1823,7 @@ fn surviving_views_stay_closed_after_drop_and_never_bypass_triggers() {
 
 /// `ROLLBACK`・DROP の前後の savepoint への `ROLLBACK TO`: DROP の後へ戻っても DROP は有効（`42P01` のまま・オラクルと一致）、
 /// DROP の前へ戻るとビューが戻る（DROP なしの世界と一致）。ROLLBACK した後の別 Tx も元のまま。
-/// DROP の前へ戻した Tx は DDL 済みの Tx に戻り、ビューの読み取りは #3550 から既存の `0A000`（ビュー展開は未対応）。
-// tracked: #3533
+/// DROP の前へ戻した Tx は DDL 済みの Tx に戻り、集計ビューの `EXPLAIN` は autocommit と同じ `42601`。
 #[test]
 fn rollback_and_rollback_to_around_drop_view_match_oracles() {
     let probes = strings(&[
@@ -1852,7 +1853,7 @@ fn rollback_and_rollback_to_around_drop_view_match_oracles() {
         out
     };
     let dropped = oracle("sql3721-rv-d", Some("DROP VIEW vn"));
-    // DROP の前へ戻した後は、DDL を積んだ（DROP なし）Tx。ビューの読み取りは #3550 から既存の `0A000`（基準はその Tx）。
+    // DROP の前へ戻した後は、DDL を積んだ（DROP なし）Tx。集計ビューの `EXPLAIN` は `42601`（基準はその Tx）。
     let intact = {
         let (core, _g) = seeded("sql3721-rv-i");
         let mut s = ddl_session();
@@ -1875,7 +1876,7 @@ fn rollback_and_rollback_to_around_drop_view_match_oracles() {
     };
     assert_ne!(dropped, intact);
     assert!(
-        intact[0].as_ref().is_err_and(|e| e.starts_with("0A000")),
+        intact[0].as_ref().is_err_and(|e| e.starts_with("42601")),
         "{:?}",
         intact[0]
     );
