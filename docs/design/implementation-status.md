@@ -3438,3 +3438,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 解析の段は #3769 の区間、実行の段は共有 write txn を読み取り源にし、`post_ddl_checked` の印を持つ文だけ許可リストが通す。DDL 済みの Tx は指紋を 1 回だけ照合し、`55P03` の再試行を起こさない。INSTEAD OF トリガを持つビュー・拡張クエリ・`removed`・`schema_changed`・guarded・本体は固定文言の `0A000` のまま。
 - テスト: `sql3974_matrix`・`sql3974_extended`・`sql3974_rejections`・`sql3974_rewind`・`sql3974_tenants`・`sql3974_triggers`。記録: `docs/design/explicit-transaction.md`「#3974 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 拡張クエリ・INSTEAD OF の発火・結合 DML のビュー対象は #3691。
+
+### #3976 DDL 済みの Tx でビューを対象にする `MERGE` を受理する（SQL-79・TABLE-43・SQL-80 のポインタ。親 #3691）
+
+- 解析のゲートは対象がビューかつ元が非ビューの実表の形だけ開く。束縛は autocommit と共有する `bind_merge_target_view` が、INSTEAD OF・自動更新可能性・指紋・基底表スキーマを共有 write txn から導く。基表トリガの扱いは変えない。ビュー元・部分クエリの元・EXPLAIN 系・DO ブロック・matview 対象は固定文言の `0A000` のまま。
+- テスト: `sql3976_txn_merge_view_target`。`sql3736_txn_merge` の拒否固定から `view-target` 行を外した。記録: `docs/design/explicit-transaction.md`「#3976 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ビュー元は #3973、残る拒否は #3691。

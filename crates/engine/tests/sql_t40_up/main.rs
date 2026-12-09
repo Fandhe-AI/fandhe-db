@@ -139,6 +139,7 @@ mod sql3974_rejections;
 mod sql3974_rewind;
 mod sql3974_tenants;
 mod sql3974_triggers;
+mod sql3976_txn_merge_view_target;
 mod sql4019_txn_not_null_deferral_source;
 mod sql4020_schema_view;
 mod sql4021_schema_sequence;

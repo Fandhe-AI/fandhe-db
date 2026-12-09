@@ -5810,3 +5810,13 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **補足**: matview は Tx 内で作れないため、同じ Tx で作った matview への書き込みは対象外。同じ Tx で作った先順位のビューへの未修飾 `UPDATE`・`DELETE` は、そのビューの基表へ書く（後順位の表へ落ちない）。
 - **テスト**: `sql3974_matrix`（DDL 5 種 × 文 × 入口をオラクルと比較・既定値・`WITH CHECK OPTION`・同じ Tx のビュー・絶対値）、`sql3974_extended`（DDL の前後の Parse）、`sql3974_rejections`、`sql3974_rewind`（COMMIT・ROLLBACK・SAVEPOINT・再試行なし）、`sql3974_tenants`（3 テナント・束縛ロール）、`sql3974_triggers`（基表トリガ）。`sql3769_matrix`・`sql80_txn_table_ddl` の拒否固定は受理側へ更新した。
 - **対象外**: 拡張クエリの受理・INSTEAD OF の発火・結合 DML と `MERGE` のビュー対象（#3691）、PG17 の実機照合（未実施）。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+## #3976 の実装記録（DDL 済みの Tx でビューを対象にする `MERGE`。SQL-79・TABLE-43・SQL-80 のポインタ。親 #3691）
+
+- **ゲート**: `view_read_shape_allowed` に `ParsedSql::Merge` の腕を足した。対象がビューで、元が非ビューの実表の形だけ開く（`expanded` は文全体で 1 つの印のため、どこがビューを読んだかを区別できない）。ビュー元（#3973）・ビューや matview を読む部分クエリの元・EXPLAIN 系・DO ブロック・matview 対象は従来の固定文言の `0A000` のまま。受け皿は #3691（ビュー元は #3973）。
+- **束縛の共有**: 対象ビューの束縛を `bind_merge_target_view` に切り出し、autocommit の `bind_merge_stmt_with_schemas` と `bind_merge_stmt_in_writer` が同じ順序で呼ぶ（INSTEAD OF の判定、自動更新可能性、指紋、基底表スキーマ）。writer 側は読み取り源・指紋・トリガのカタログとも共有 write txn で、確定済みカタログを読む経路は無い。`describe_merge_writer` も同じ入口を通る。
+- **文言**: INSTEAD OF トリガが該当するビューは autocommit と同じ固定文言（`INSTEAD_OF_TARGET_UNSUPPORTED`）の `0A000`。評価後射影形・自動更新不可は autocommit と同じ `55000`、`WITH CHECK OPTION` 違反は `44000`。
+- **実行段**: `execute_merge_in_txn` は変えない。指紋の照合・INSTEAD OF の再照合・`ViewWriteScope` は共有 write txn を読むため束縛と一致し、再試行は起きない。
+- **基表トリガ**: 扱いは変えない。事前拒否はせず実行本体が発火する（#3981）。`RETURNING` とトリガの組だけは従来の固定文言の `0A000`。
+- **テスト**: `sql3976_txn_merge_view_target`（オラクル比較の行列を簡易クエリ・拡張クエリ〔DDL の前後に Parse〕で、絶対値、COMMIT・ROLLBACK・SAVEPOINT の巻き戻し、未確定の不可視、3 テナント、残る拒否）。`sql3736_txn_merge` の拒否固定から `view-target` 行を外した。
+- **対象外**: ビュー元（#3973）、ビュー対象と部分クエリの元の組・EXPLAIN 系・PL/pgSQL 本体（#3691）。依存・`unsafe`・公開 API・CI 構成の変更なし。
