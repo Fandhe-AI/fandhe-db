@@ -56,15 +56,13 @@ const ACCEPTED: [(&str, &str); 15] = [
     ),
 ];
 
-/// 閉じたままの形（ビューを読む。オラクルは受理または別の拒否）。受け皿はビューを対象・元にする更新が #3691、
-/// 副問い合わせ・集合演算・行ロックの内側のビューが #3533。
+/// 閉じたままの形（ビューを読む。オラクルは受理または別の拒否）。受け皿は副問い合わせ・集合演算・行ロックの内側のビューが #3533。
 const VIEW_GATE: &str = "0A000: not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
 const CLOSED_VIEW_GATE: [&str; 3] = [
     "SELECT id FROM t WHERE id IN (SELECT id FROM vw)",
     "SELECT id FROM vw UNION SELECT id FROM t",
     "SELECT id FROM vw FOR UPDATE",
 ];
-const CLOSED_UPDATE: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
 #[test]
 fn accepted_view_reads_match_the_committed_ddl_oracle() {
@@ -83,7 +81,7 @@ fn accepted_view_reads_match_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3533, #3691
+// tracked: #3533
 #[test]
 fn closed_view_forms_stay_fixed_in_every_entry() {
     for (i, ddl) in DDLS.iter().enumerate() {
@@ -100,21 +98,13 @@ fn closed_view_forms_stay_fixed_in_every_entry() {
                     "{ddl} / {entry:?} / {sql}"
                 );
             }
-            // ビューへの `UPDATE` は、簡易クエリ・暗黙 Tx では Issue #3974 で受理（オラクルと一致）し、拡張クエリは閉じたまま。
+            // ビューへの `UPDATE` は、簡易クエリ・拡張クエリ・暗黙 Tx のいずれもオラクルと一致する（Issue #3974・#3975）。
             let update = "UPDATE vw SET body = 'x' WHERE id = 1";
-            if entry == Entry::Ext {
-                assert_eq!(
-                    without_state(&p.observe_a(entry, update)),
-                    CLOSED_UPDATE,
-                    "{ddl} / {entry:?}"
-                );
-            } else {
-                assert_eq!(
-                    p.observe_a(entry, update),
-                    p.observe_b(entry, update),
-                    "{ddl} / {entry:?}"
-                );
-            }
+            assert_eq!(
+                p.observe_a(entry, update),
+                p.observe_b(entry, update),
+                "{ddl} / {entry:?}"
+            );
         }
     }
 }

@@ -3437,4 +3437,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ### #3974 DDL 済みの Tx で単純形ビューへの `INSERT`・`UPDATE`・`DELETE` を簡易クエリで受理する（SQL-80・TABLE-43 のポインタ。親 #3691）
 
 - 解析の段は #3769 の区間、実行の段は共有 write txn を読み取り源にし、`post_ddl_checked` の印を持つ文だけ許可リストが通す。DDL 済みの Tx は指紋を 1 回だけ照合し、`55P03` の再試行を起こさない。INSTEAD OF トリガを持つビュー・拡張クエリ・`removed`・`schema_changed`・guarded・本体は固定文言の `0A000` のまま。
-- テスト: `sql3974_matrix`・`sql3974_extended`・`sql3974_rejections`・`sql3974_rewind`・`sql3974_tenants`・`sql3974_triggers`。記録: `docs/design/explicit-transaction.md`「#3974 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 拡張クエリ・INSTEAD OF の発火・結合 DML のビュー対象は #3691。
+- テスト: `sql3974_matrix`・`sql3974_rejections`・`sql3974_rewind`・`sql3974_tenants`・`sql3974_triggers`。記録: `docs/design/explicit-transaction.md`「#3974 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 拡張クエリ・INSTEAD OF の発火・結合 DML のビュー対象は #3691。
+
+### #3975 DDL 済みの Tx で単純形ビューへの `INSERT`・`UPDATE`・`DELETE` を拡張クエリで受理する（SQL-80・TABLE-43 のポインタ。親 #3691）
+
+- Describe の 3 経路と Parse の基準列を、INSTEAD OF トリガ・ビュー定義・基表スキーマとも共有 write txn から導く形にそろえ（`describe_view_write`）、`simple_query_only_after_ddl_form` を `false` に戻した。writer を返さない Tx・INSTEAD OF のビューは固定文言の `0A000` のまま。
+- テスト: engine・wire-server の `sql3975_txn_view_write_extended`、`sql3974_matrix`・`sql3769_matrix` の拡張クエリの入口。記録: `docs/design/explicit-transaction.md`「#3975 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: INSTEAD OF の発火・結合 DML のビュー対象は #3691。

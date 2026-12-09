@@ -1,4 +1,4 @@
-//! DDL を積んだ Tx の単純形ビューへの `INSERT`・`UPDATE`・`DELETE`（簡易クエリ・暗黙 Tx）の表駆動の結合テスト
+//! DDL を積んだ Tx の単純形ビューへの `INSERT`・`UPDATE`・`DELETE`（簡易クエリ・拡張クエリ・暗黙 Tx。拡張クエリは Issue #3975）の表駆動の結合テスト
 //! （SQL-80・TABLE-43 のポインタ、Issue #3974。設計記録: `docs/design/explicit-transaction.md` の「#3974 の実装記録」）。
 //!
 //! 各ケースは世界 B（同じ DDL を先に確定させた世界の Tx。オラクル）と世界 A（DDL を同じ Tx に積んだ世界）で同じ文を流し、
@@ -49,7 +49,7 @@ fn check(label: &str, ddls: &[&'static str], stmts: &[&str]) {
     }
     for stmt in stmts {
         let p = pair(&format!("{label}-e"), ddls);
-        for entry in [Entry::Simple, Entry::Implicit] {
+        for entry in [Entry::Simple, Entry::Ext, Entry::Implicit] {
             assert_eq!(
                 p.observe_a(entry, stmt),
                 p.observe_b(entry, stmt),

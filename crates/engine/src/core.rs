@@ -7736,6 +7736,21 @@ impl EngineCore {
                         Some(w),
                     )
                 }
+                // Issue #3975: DDL 済みの Tx の永続ビュー書き込みも、公告列を共有 write txn から導く（Describe と同じ読み取り源）。
+                (Some(w), None)
+                    if Self::view_write_writer_target(&reparsed.dummy_parsed).is_some() =>
+                {
+                    self.describe_parsed_in_session_src(
+                        session,
+                        reparsed.dummy_parsed.peel_session_route(),
+                        &reparsed.literal_skip,
+                        &[],
+                        &self.result_limits,
+                        None,
+                        None,
+                        Some(w),
+                    )
+                }
                 _ => self.describe_parsed_in_session_snap(
                     session,
                     &reparsed.dummy_parsed,
@@ -7763,7 +7778,8 @@ impl EngineCore {
                         | ParsedSql::UpdateFrom(_)
                         | ParsedSql::DeleteUsing(_)
                 ) || Self::merge_writer_target(&reparsed.dummy_parsed).is_some()
-                    || Self::dm_cte_writer_target(&reparsed.dummy_parsed).is_some())
+                    || Self::dm_cte_writer_target(&reparsed.dummy_parsed).is_some()
+                    || Self::view_write_writer_target(&reparsed.dummy_parsed).is_some())
                 && (matches!(derived, Ok(None)) || (derived.is_err() && view_stale)) =>
             {
                 // 再検証エラー（`42704` 等）は基準の有無に依らず、下の `Err(e) if view_stale` で簡易クエリと同じ
@@ -8001,6 +8017,155 @@ impl EngineCore {
             None,
             Some(write_txn),
         ))
+    }
+
+    /// Issue #3975: Describe の 3 経路と Parse の刻印が共有する、共有 write txn から導くビュー書き込み
+    /// （`INSERT`／`UPDATE`／`DELETE`）の取り出し。[`Self::merge_writer_target`] と同じ型で、永続側の文
+    /// （`SessionRouted` の永続側の包みは外す）がビュー書き込みのときだけ `Some`。一時側へ振り分けた文は `None`
+    /// （一時表を永続カタログで束縛しない）。writer の有無は呼び出し側が [`Self::insert_select_writer`] で決める。
+    fn view_write_writer_target(parsed: &ParsedSql) -> Option<view_instead_of::InsteadOfStmt<'_>> {
+        let persistent_inner = match parsed {
+            ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            ParsedSql::SessionRouted(_) => return None,
+            other => other,
+        };
+        match persistent_inner {
+            ParsedSql::ViewInsert(s) => Some(view_instead_of::InsteadOfStmt::Insert(s)),
+            ParsedSql::ViewUpdate(s) => Some(view_instead_of::InsteadOfStmt::Update(s)),
+            ParsedSql::ViewDelete(s) => Some(view_instead_of::InsteadOfStmt::Delete(s)),
+            _ => None,
+        }
+    }
+
+    /// Issue #3975（TABLE-43・SQL-80）: DDL 済みの Tx の永続ビュー書き込みの Describe 用の解決。
+    /// - 戻り値: `Some(結果)` は writer 束縛の結果。`None` は従来経路へ進む（ビュー書き込みでない・DDL 済みでない・一時側）
+    /// - エラー: writer が無い状態（`removed`・`schema_changed`・`guarded`）は確定済みカタログへ落とさず固定文言の `0A000`（fail-closed）
+    /// - 読み取り: INSTEAD OF トリガ・ビュー定義・基表スキーマは Execute と同じく共有 write txn から読み、書き込みは行わない
+    fn describe_view_write_in_txn_writer(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+    ) -> Option<
+        Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>,
+    > {
+        Self::view_write_writer_target(parsed)?;
+        if !txn.has_ddl() {
+            return None;
+        }
+        let Some(write_txn) = Self::insert_select_writer(txn) else {
+            return Some(Err(Self::instead_of_after_ddl_rejection()));
+        };
+        if let ParsedSql::SessionRouted(routed) = parsed {
+            if let Err(e) = routed.require_current(session) {
+                return Some(Err(e));
+            }
+        }
+        Some(self.describe_parsed_in_session_src(
+            session,
+            parsed.peel_session_route(),
+            &crate::sql::parser::LiteralSkip::NONE,
+            &[],
+            &self.result_limits,
+            None,
+            None,
+            Some(write_txn),
+        ))
+    }
+
+    /// ビュー書き込みの `RETURNING` 列メタ（無ければ `None`）。
+    /// `writer` が `Some` なら INSTEAD OF トリガ・ビュー定義・基表スキーマを共有 write txn から、`None` なら確定済みカタログから読む。
+    /// INSTEAD OF トリガ付きビューの扱いは [`Self::describe_view_instead_of`]。
+    fn describe_view_write(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        stmt: view_instead_of::InsteadOfStmt<'_>,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
+    {
+        use crate::sql::view_write_scope::ViewWriteSrc;
+        if self.describe_view_instead_of(session, &stmt, writer)? {
+            return Ok(None);
+        }
+        match writer {
+            Some(w) => {
+                let snap = crate::catalog::ViewWriteSnapshot::over(w);
+                Self::describe_view_write_columns(session, &ViewWriteSrc::Writer(&snap), &stmt)
+            }
+            None => self
+                .storage
+                .with_view_write_snapshot(stmt.view_name(), |snap, _| {
+                    Self::describe_view_write_columns(session, &ViewWriteSrc::Snapshot(snap), &stmt)
+                })
+                .map_err(crate::catalog::table_lookup_error)?,
+        }
+    }
+
+    /// [`Self::describe_view_write`] の書き換え・基表スキーマ・`RETURNING` 束縛・公開名の上書き。書き換えと基表スキーマは
+    /// 同一の読み取り源から取る（A→B→A の置換で別の表を引かないため）。
+    fn describe_view_write_columns(
+        session: &crate::sql::mode::SessionState,
+        src: &crate::sql::view_write_scope::ViewWriteSrc<'_>,
+        stmt: &view_instead_of::InsteadOfStmt<'_>,
+    ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
+    {
+        use crate::sql::allowlist::SqlSurfaceError;
+        let schema_of = |table: &str| {
+            src.table_schema(table).map_err(|e| match e {
+                CatalogError::TableNotFound(name) => SqlSurfaceError::UndefinedTable { name },
+                other => crate::catalog::table_lookup_error(other),
+            })
+        };
+        let finish = |returning: Option<&_>,
+                      schema: crate::catalog::TableSchema,
+                      public_names: Option<&[String]>| {
+            match crate::sql::parser::bind_returning_with_udfs(returning, &schema, session.udfs())?
+            {
+                Some(projection) => {
+                    let mut columns = crate::sql::returning::column_meta(&projection, &schema)?;
+                    crate::sql::view_insert::apply_public_names(&mut columns, public_names);
+                    Ok(Some(columns))
+                }
+                None => Ok(None),
+            }
+        };
+        match stmt {
+            view_instead_of::InsteadOfStmt::Insert(s) => {
+                let rewritten = crate::sql::view_insert::rewrite_view_insert(src, s)?;
+                let schema = schema_of(&rewritten.insert.table_name)?;
+                finish(
+                    rewritten.insert.returning.as_ref(),
+                    schema,
+                    rewritten.public_names.as_deref(),
+                )
+            }
+            view_instead_of::InsteadOfStmt::Delete(s) => {
+                let rewritten = crate::sql::view_dml::rewrite_view_delete(src, s)?;
+                let (table, returning) = match &rewritten.delete {
+                    crate::sql::allowlist::DeleteStatement::SingleRow(v) => {
+                        (v.table_name.as_str(), v.returning.as_ref())
+                    }
+                    crate::sql::allowlist::DeleteStatement::Predicate(v) => {
+                        (v.table_name(), v.returning())
+                    }
+                };
+                let schema = schema_of(table)?;
+                finish(returning, schema, rewritten.public_names.as_deref())
+            }
+            view_instead_of::InsteadOfStmt::Update(s) => {
+                let rewritten = crate::sql::view_dml::rewrite_view_update(src, s)?;
+                let (table, returning) = match &rewritten.update {
+                    crate::sql::allowlist::ValidatedUpdateForm::Single(v) => {
+                        (v.table_name.as_str(), v.returning.as_ref())
+                    }
+                    crate::sql::allowlist::ValidatedUpdateForm::Predicate(v) => {
+                        (v.table_name(), v.returning())
+                    }
+                };
+                let schema = schema_of(table)?;
+                finish(returning, schema, rewritten.public_names.as_deref())
+            }
+        }
     }
 
     /// Issue #3695: `INSERT ... SELECT` を共有 write txn から束縛し、`RETURNING` の列メタ（無ければ `None`）を返す。
@@ -13883,6 +14048,10 @@ impl EngineCore {
         ) {
             return r;
         }
+        // Issue #3975: DDL 済みの Tx の永続ビュー書き込みも同じく、列を共有 write txn から導く。
+        if let Some(r) = self.describe_view_write_in_txn_writer(session, txn, parsed) {
+            return r;
+        }
         self.describe_parsed_in_session_snap(
             session,
             parsed,
@@ -14100,6 +14269,10 @@ impl EngineCore {
             if let Some(r) =
                 self.describe_dm_cte_in_txn_writer(session, txn, parsed, &prepared.literal_skip)
             {
+                return r;
+            }
+            // Issue #3975: DDL 済みの Tx の永続ビュー書き込みは列を共有 write txn から導く。
+            if let Some(r) = self.describe_view_write_in_txn_writer(session, txn, parsed) {
                 return r;
             }
             self.describe_parsed_in_session_src(
@@ -14837,6 +15010,11 @@ impl EngineCore {
                 ParsedSql::Statement(Statement::RecursiveCte(_)) => true,
                 // Issue #3969: データ変更 CTE は表スキーマを write txn から引く（`Read` 主クエリの内側の判定は再帰側が行う）。
                 ParsedSql::DataModifyingCte(_) => true,
+                // Issue #3975: ビュー書き込みは INSTEAD OF トリガ・ビュー定義・基表スキーマを write txn から導く
+                // （時計・jsonpath・正規表現・sparsevec・TZ のスコープは下の共通の張り方に乗る）。
+                ParsedSql::ViewInsert(_) | ParsedSql::ViewDelete(_) | ParsedSql::ViewUpdate(_) => {
+                    true
+                }
                 _ => false,
             };
             if !wired {
@@ -14955,139 +15133,24 @@ impl EngineCore {
                     None => Ok(None),
                 }
             }
-            // ビューへの INSERT（TABLE-43・Issue #1671）: 現在のカタログで書き換え、`RETURNING` の
-            // 列メタは基表の型で導き、列名だけビューの公開名へ上書きする。
-            ParsedSql::ViewInsert(stmt) => {
-                // INSTEAD OF トリガ（Issue #3193）を持つビューは `RETURNING` なしだけ受理するため、列メタは無い。
-                if self.describe_view_instead_of(
-                    session,
-                    &view_instead_of::InsteadOfStmt::Insert(stmt),
-                )? {
-                    return Ok(None);
-                }
-                // 書き換えと基表スキーマは同一スナップショットから取る（A→B→A の置換で別の表を
-                // 引かないため）。
-                let (rewritten, schema) = self
-                    .storage
-                    .with_view_write_snapshot(stmt.view_name(), |snap, _| {
-                        let rewritten = crate::sql::view_insert::rewrite_view_insert(snap, stmt)?;
-                        let schema = snap.table_schema(&rewritten.insert.table_name).map_err(
-                            |e| match e {
-                                CatalogError::TableNotFound(name) => {
-                                    crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
-                                }
-                                other => crate::catalog::table_lookup_error(other),
-                            },
-                        )?;
-                        Ok::<_, crate::sql::allowlist::SqlSurfaceError>((rewritten, schema))
-                    })
-                    .map_err(crate::catalog::table_lookup_error)??;
-                match crate::sql::parser::bind_returning_with_udfs(
-                    rewritten.insert.returning.as_ref(),
-                    &schema,
-                    session.udfs(),
-                )? {
-                    Some(projection) => {
-                        let mut columns = crate::sql::returning::column_meta(&projection, &schema)?;
-                        crate::sql::view_insert::apply_public_names(
-                            &mut columns,
-                            rewritten.public_names.as_deref(),
-                        );
-                        Ok(Some(columns))
-                    }
-                    None => Ok(None),
-                }
-            }
-            // ビューへの DELETE／UPDATE（TABLE-43・Issue #1672）: 現在のカタログで書き換え、`RETURNING` の
-            // 列メタは基表の型で導き、列名だけビューの公開名へ上書きする（INSERT と同じ）。
-            ParsedSql::ViewDelete(stmt) => {
-                if self.describe_view_instead_of(
-                    session,
-                    &view_instead_of::InsteadOfStmt::Delete(stmt),
-                )? {
-                    return Ok(None);
-                }
-                let (rewritten, schema) = self
-                    .storage
-                    .with_view_write_snapshot(stmt.view_name(), |snap, _| {
-                        let rewritten = crate::sql::view_dml::rewrite_view_delete(snap, stmt)?;
-                        let table = match &rewritten.delete {
-                            DeleteStatement::SingleRow(v) => v.table_name.as_str(),
-                            DeleteStatement::Predicate(v) => v.table_name(),
-                        };
-                        let schema = snap.table_schema(table).map_err(|e| match e {
-                            CatalogError::TableNotFound(name) => {
-                                crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
-                            }
-                            other => crate::catalog::table_lookup_error(other),
-                        })?;
-                        Ok::<_, crate::sql::allowlist::SqlSurfaceError>((rewritten, schema))
-                    })
-                    .map_err(crate::catalog::table_lookup_error)??;
-                let returning = match &rewritten.delete {
-                    DeleteStatement::SingleRow(v) => v.returning.as_ref(),
-                    DeleteStatement::Predicate(v) => v.returning(),
-                };
-                match crate::sql::parser::bind_returning_with_udfs(
-                    returning,
-                    &schema,
-                    session.udfs(),
-                )? {
-                    Some(projection) => {
-                        let mut columns = crate::sql::returning::column_meta(&projection, &schema)?;
-                        crate::sql::view_insert::apply_public_names(
-                            &mut columns,
-                            rewritten.public_names.as_deref(),
-                        );
-                        Ok(Some(columns))
-                    }
-                    None => Ok(None),
-                }
-            }
-            ParsedSql::ViewUpdate(stmt) => {
-                if self.describe_view_instead_of(
-                    session,
-                    &view_instead_of::InsteadOfStmt::Update(stmt),
-                )? {
-                    return Ok(None);
-                }
-                let (rewritten, schema) = self
-                    .storage
-                    .with_view_write_snapshot(stmt.view_name(), |snap, _| {
-                        let rewritten = crate::sql::view_dml::rewrite_view_update(snap, stmt)?;
-                        let table = match &rewritten.update {
-                            ValidatedUpdateForm::Single(v) => v.table_name.as_str(),
-                            ValidatedUpdateForm::Predicate(v) => v.table_name(),
-                        };
-                        let schema = snap.table_schema(table).map_err(|e| match e {
-                            CatalogError::TableNotFound(name) => {
-                                crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
-                            }
-                            other => crate::catalog::table_lookup_error(other),
-                        })?;
-                        Ok::<_, crate::sql::allowlist::SqlSurfaceError>((rewritten, schema))
-                    })
-                    .map_err(crate::catalog::table_lookup_error)??;
-                let returning = match &rewritten.update {
-                    ValidatedUpdateForm::Single(v) => v.returning.as_ref(),
-                    ValidatedUpdateForm::Predicate(v) => v.returning(),
-                };
-                match crate::sql::parser::bind_returning_with_udfs(
-                    returning,
-                    &schema,
-                    session.udfs(),
-                )? {
-                    Some(projection) => {
-                        let mut columns = crate::sql::returning::column_meta(&projection, &schema)?;
-                        crate::sql::view_insert::apply_public_names(
-                            &mut columns,
-                            rewritten.public_names.as_deref(),
-                        );
-                        Ok(Some(columns))
-                    }
-                    None => Ok(None),
-                }
-            }
+            // ビューへの INSERT／DELETE／UPDATE（TABLE-43・Issue #1671・#1672）: 現在のカタログで書き換え、
+            // `RETURNING` の列メタは基表の型で導き、列名だけビューの公開名へ上書きする。
+            // DDL 済みの明示 Tx は上流（`describe_view_write_in_txn_writer`）が `writer` を渡し、共有 write txn から導く。
+            ParsedSql::ViewInsert(stmt) => self.describe_view_write(
+                session,
+                view_instead_of::InsteadOfStmt::Insert(stmt),
+                writer,
+            ),
+            ParsedSql::ViewDelete(stmt) => self.describe_view_write(
+                session,
+                view_instead_of::InsteadOfStmt::Delete(stmt),
+                writer,
+            ),
+            ParsedSql::ViewUpdate(stmt) => self.describe_view_write(
+                session,
+                view_instead_of::InsteadOfStmt::Update(stmt),
+                writer,
+            ),
             ParsedSql::Truncate(_) => Ok(None),
             // `DROP TABLE`（Issue #902）は `CommandComplete` のみを返す DDL の
             // ため、`Truncate` と同じく結果列を持たない。DDL 実行権限判定・
