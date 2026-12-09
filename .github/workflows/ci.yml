@@ -141,6 +141,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -191,6 +193,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -242,6 +246,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -282,6 +288,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -342,6 +350,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -404,6 +414,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -460,6 +472,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -516,6 +530,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -572,6 +588,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -630,6 +648,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -684,6 +704,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -753,6 +775,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -867,6 +891,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -1052,6 +1078,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
@@ -1100,6 +1128,8 @@ jobs:
           fetch-depth: 2
       # docs だけの PR の判定（上の「docs だけの PR の step の省略」）。checkout の直後、PR のコードを動かす前に置く
       - name: Detect changed paths
+        # 向き先が main の PR だけで判定する（push・main 以外向けの PR では動かさず、後続は常に実行）
+        if: github.base_ref == 'main'
         id: paths
         uses: Fandhe-AI/actions/changed-paths@latest
         with:
