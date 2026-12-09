@@ -385,7 +385,7 @@ fn failed_precheck_returns_before_the_ddl_mark_and_rolls_back_to_savepoint() {
 }
 
 /// 残る拒否は固定文言の `0A000` で、名前を含まない。
-// tracked: #3713, #3693
+// tracked: #3713
 #[test]
 fn remaining_rejections_are_fixed_messages() {
     let forms = [
@@ -393,11 +393,6 @@ fn remaining_rejections_are_fixed_messages() {
         (
             "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
             "CREATE VIEW v (a, b) AS SELECT id, n FROM t",
-        ),
-        // 本文がビューを指す（#3693。同じ Tx で作ったビューを含む）
-        (
-            "CREATE VIEW base1 AS SELECT id, n FROM t",
-            "CREATE VIEW v (a, b) AS SELECT id, n FROM base1",
         ),
     ];
     for (i, (setup, form)) in forms.iter().enumerate() {
@@ -407,9 +402,7 @@ fn remaining_rejections_are_fixed_messages() {
         };
         assert_eq!(code, "0A000", "{form}");
         assert!(msg.contains("not supported"), "{msg}");
-        for name in ["base1", "f1"] {
-            assert!(!msg.contains(name), "{msg}");
-        }
+        assert!(!msg.contains("f1"), "{msg}");
     }
 }
 
