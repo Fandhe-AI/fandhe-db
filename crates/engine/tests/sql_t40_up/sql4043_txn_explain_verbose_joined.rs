@@ -355,7 +355,7 @@ fn verbose_writes_nothing_and_leaves_the_ledger_unused() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3769, #3784, #3713
+// tracked: #3691, #3533, #3784, #3713
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
@@ -376,7 +376,7 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             ADD_EXTRA,
             format!("{V}MERGE INTO vw USING u ON vw.id = u.id WHEN MATCHED THEN DELETE"),
         ),
-        // tracked: #3769
+        // tracked: #3691
         (
             "view-source",
             &["CREATE VIEW vw AS SELECT id, body FROM u"],

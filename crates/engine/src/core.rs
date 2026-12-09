@@ -12453,15 +12453,30 @@ impl EngineCore {
                     } else {
                         None
                     };
-                self.parse_tokens_gated(
-                    tokens,
-                    session,
-                    ctx.tenant_id(),
-                    Some(&resolver),
-                    path_src,
-                    crate::sql::txn_overlay::probe_of(txn),
-                    txn_ddl::acl_writer_for(txn),
-                )
+                // Issue #3769: 解析の区間だけビュー・matview の定義を write txn から読む。定義を返した文は、
+                // write txn を読み取り源に結線済みの形だけ通し、それ以外は従来と同じ固定文言の `0A000` で閉じる。
+                let (parsed, expanded) =
+                    crate::sql::txn_overlay::with_view_reads(&self.storage, || {
+                        self.parse_tokens_gated(
+                            tokens,
+                            session,
+                            ctx.tenant_id(),
+                            Some(&resolver),
+                            path_src,
+                            crate::sql::txn_overlay::probe_of(txn),
+                            txn_ddl::acl_writer_for(txn),
+                        )
+                    });
+                if expanded {
+                    let parsed = parsed?;
+                    txn_ddl::check_view_read_shape(session, &parsed, &|name| {
+                        self.view_definition_overlaid(name)
+                            .map_or(true, |d| d.is_some())
+                    })?;
+                    Ok(parsed)
+                } else {
+                    parsed
+                }
             })();
             match parsed {
                 Ok(parsed) => parsed,
@@ -13774,6 +13789,7 @@ impl EngineCore {
             session,
             None,
         )?;
+        let _view_reads = crate::sql::txn_overlay::ViewReadsOpen::enter(&self.storage);
         Self::coarse_temp_gate(session, parsed)?;
         // Issue #3717（SQL-80 のポインタ）: DDL 済みの Tx の 4 形（MERGE・UPDATE ... FROM・DELETE ... USING・
         // データ変更 CTE）は、確定済みカタログから列を導かず Execute と同じ `0A000` にする（Bind・Describe(S) の使い回し）。
@@ -13906,6 +13922,7 @@ impl EngineCore {
                 session,
                 prepared.base_tokens(),
             )?;
+            let _view_reads = crate::sql::txn_overlay::ViewReadsOpen::enter(&self.storage);
             let overlaid = txn.has_ddl();
             // Issue #3561: 再解決・SCHEMA の生存確認・USAGE・表の権限・列の導出の読み取り元を 1 つにする。
             // writer 取得前は `BEGIN` 時点のスナップショット（Issue #2403。Bind・Execute と同じ）。それ以外
@@ -14740,6 +14757,11 @@ impl EngineCore {
                     (
                         crate::sql::allowlist::BufferedOrigin::View,
                         Statement::MaterializedView(_)
+                            | Statement::Select(_)
+                            | Statement::Scan(_)
+                            | Statement::Aggregate(_)
+                            | Statement::Join(_)
+                            | Statement::SetOperation(_)
                     ) | (
                         crate::sql::allowlist::BufferedOrigin::GroupedWindow,
                         Statement::Aggregate(_)
@@ -15381,6 +15403,12 @@ impl EngineCore {
                 let body_writer = match validated.origin {
                     crate::sql::allowlist::BufferedOrigin::GroupedWindow
                     | crate::sql::allowlist::BufferedOrigin::MaterializedCte => writer,
+                    // Issue #3769: 評価後射影形ビューの本文も共有 write txn で束縛する（matview の葉は導出しない）。
+                    crate::sql::allowlist::BufferedOrigin::View
+                        if !matches!(validated.body.as_ref(), Statement::MaterializedView(_)) =>
+                    {
+                        writer
+                    }
                     _ => None,
                 };
                 let body_columns = self.describe_parsed_in_session_src(

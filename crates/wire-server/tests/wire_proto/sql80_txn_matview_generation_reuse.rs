@@ -347,16 +347,16 @@ fn named_statement_parsed_inside_the_rolled_back_transaction_never_shows_the_rol
     prepare(&mut stream);
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(&mut stream, ROLLED_BACK_CREATE, "SELECT 2", b'T');
-    // 同じ Tx の matview は Parse の時点で `42P01`。Sync の後は `E` になり、ROLLBACK だけが通る。
+    // 同じ Tx の matview は write txn の定義から Parse できる（Tx は `T` のまま）。
     let inside = ext_parse_only(&mut stream, "named", "SELECT note FROM mv");
-    assert_eq!(inside, vec!["E:42P01".to_string(), "Z:E".to_string()]);
+    assert_eq!(inside, vec!["ParseComplete".to_string(), "Z:T".to_string()]);
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     insert(&mut stream, 3, "ja", "x3");
     expect_tag(&mut stream, RECREATE, "SELECT 2", b'I');
-    // Parse が通っていないため名前付き文は存在せず、巻き戻した列別名の RowDescription は返らない。
+    // 巻き戻した列別名の RowDescription は返らず、作り直した matview に無い列は `42703`。
     let after = ext_reuse(&mut stream, "named");
     assert_no_rolled_back_shape(&after);
-    assert_eq!(after, vec!["E:08P01".to_string(), "Z:I".to_string()]);
+    assert_eq!(after, vec!["E:42703".to_string(), "Z:I".to_string()]);
 }
 
 /// W5: 集計形の matview を Tx で作って ROLLBACK し、別の形で作り直した後の Describe と Execute。

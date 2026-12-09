@@ -162,5 +162,69 @@ pub(crate) fn relation_revisions_in_txn<R: ReadSource>(
         .collect()
 }
 
+/// 共有 write txn で版が確定済みスナップショットと異なる（作成・定義の置き換え）relation のキーを返す。
+/// 押印の無い削除（`DROP` は行を消すだけでカウンタを進めない）は含めない。件数が `limit` を超えるときは
+/// `Ok(None)`（呼び出し元は読み取りを開かない側へ倒す）。カウンタが両側で等しければ押印が無かったので走査しない。
+/// 読み取りは表を作らない。走査は relation 数に比例するだけで、中断確認点は置かない（既存の確認点の回数を変えない）。
+pub(crate) fn changed_relation_revisions_in_write_txn(
+    write_txn: &redb::WriteTransaction,
+    committed: &redb::ReadTransaction,
+    limit: usize,
+) -> Result<Option<Vec<String>>> {
+    let (has_table, has_counter) = {
+        let (mut t, mut c) = (false, false);
+        for handle in write_txn.list_tables()? {
+            let name = handle.name();
+            t |= name == RELATION_REVISION_TABLE.name();
+            c |= name == RELATION_REVISION_COUNTER_TABLE.name();
+        }
+        (t, c)
+    };
+    if !has_table {
+        return Ok(Some(Vec::new()));
+    }
+    if has_counter {
+        let write_counter = crate::storage::read_source::open_existing_table_read_only(
+            write_txn,
+            RELATION_REVISION_COUNTER_TABLE,
+        )?
+        .get(COUNTER_KEY)?
+        .map(|v| v.value());
+        let committed_counter = match committed.open_table(RELATION_REVISION_COUNTER_TABLE) {
+            Ok(t) => t.get(COUNTER_KEY)?.map(|v| v.value()),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        if write_counter == committed_counter {
+            return Ok(Some(Vec::new()));
+        }
+    }
+    let write_table = crate::storage::read_source::open_existing_table_read_only(
+        write_txn,
+        RELATION_REVISION_TABLE,
+    )?;
+    let committed_table = match committed.open_table(RELATION_REVISION_TABLE) {
+        Ok(t) => Some(t),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut changed = Vec::new();
+    for entry in write_table.iter()? {
+        let (key, revision) = entry?;
+        let key = key.value();
+        let base = match &committed_table {
+            Some(t) => t.get(key)?.map(|v| v.value()),
+            None => None,
+        };
+        if base != Some(revision.value()) {
+            if changed.len() >= limit {
+                return Ok(None);
+            }
+            changed.push(key.to_string());
+        }
+    }
+    Ok(Some(changed))
+}
+
 #[cfg(test)]
 mod tests;

@@ -4,7 +4,7 @@
 //! 各形（ルーチン呼び出し・matview・`USING PLAN`・集合返却関数・再帰 CTE）の本体・`EXPLAIN`・`EXPLAIN ANALYZE` が、
 //! 同じ DDL を autocommit で先に確定させた世界の Tx（オラクル）と同じ結果・SQLSTATE・文言になること、同じ Tx で
 //! 作った matview を読めること、他テナントの matview の実体が混ざらないこと、失敗した文が部分適用を残さないことを固定する。
-//! ビュー経由・同じ Tx で作った matview の名前解決は、解析の段の重ね見のゲートが閉じたまま（受け皿 #3769）であることを固定する。
+//! ビュー経由・同じ Tx で作った matview の名前解決は #3769 で受理した（オラクルと一致し、絶対値を固定する）。
 //! `USING PLAN`・集合返却関数・再帰 CTE は autocommit でも同じ拒否で、DDL 済みの Tx が比較対象の世界と一致することを固定する。
 //! PostgreSQL 17 との実機照合は docs/design/explicit-transaction.md の「PG17 との差（Issue #3698）」節に記録した。
 
@@ -112,7 +112,6 @@ const USING_PLAN: &str =
     "0A000: feature not supported: INSERT ... SELECT with USING PLAN is not supported";
 const SRF: &str = "42601: unsupported SQL syntax: unexpected trailing tokens after statement (multiple statements are not supported)";
 const RECURSIVE: &str = "0A000: feature not supported: WITH RECURSIVE is supported only in a top-level SELECT statement";
-const VIEW_GATE: &str = "0A000: not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
 const MV_EXPLAIN: &str =
     "42601: unsupported SQL syntax: EXPLAIN is not supported for a view with an aggregate/LIMIT body";
 const INSERTED_2: &str = "Insert(InsertOutcome { rows_affected: 2, incremental: None })";
@@ -207,11 +206,9 @@ fn inner_forms_after_ddl_match_the_committed_ddl_oracle() {
     }
 }
 
-/// 評価後射影形ビュー・単純形ビュー経由は、解析の段の重ね見のゲートが閉じたまま（固定文言。受け皿は #3769。
-/// オラクルは受理）。
-// tracked: #3769
+/// 評価後射影形ビュー・単純形ビュー経由は、DDL 済みの Tx でもオラクルと同じく受理する（2 行を挿入）。
 #[test]
-fn view_inner_forms_after_ddl_stay_rejected_while_the_oracle_accepts() {
+fn view_inner_forms_after_ddl_match_the_oracle() {
     let (core, _g, mut s) = world("sql3695-view", None);
     let (oracle, _og, mut os) = world(
         "sql3695-view-oracle",
@@ -228,8 +225,8 @@ fn view_inner_forms_after_ddl_stay_rejected_while_the_oracle_accepts() {
             &mut txn,
             "ALTER TABLE u ADD COLUMN extra TEXT",
         );
-        assert_eq!(verdict(&core, &mut s, &mut txn, &sql), VIEW_GATE, "{sql}");
-        assert_eq!(txn.status(), TransactionStatus::Failed);
+        assert_eq!(verdict(&core, &mut s, &mut txn, &sql), INSERTED_2, "{sql}");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
         tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
         let mut otxn = oracle.new_session_transaction();
         tx_ok(&oracle, "alice", &mut os, &mut otxn, "BEGIN");
@@ -243,11 +240,9 @@ fn view_inner_forms_after_ddl_stay_rejected_while_the_oracle_accepts() {
     assert_eq!(probe_auto(&core, "alice", "SELECT id FROM t"), "");
 }
 
-/// 同じ Tx で作った matview 名は、解析の段が確定済みカタログから引くため `42P01` のまま（オラクルは受理。受け皿 #3769）。
-/// 拒否された Tx は部分適用を残さず、`ROLLBACK TO` で復帰できる。
-// tracked: #3769
+/// 同じ Tx で作った matview 名は write txn の定義から解決でき、`ROLLBACK TO` で挿入ごと戻る。
 #[test]
-fn matview_created_in_the_same_transaction_is_not_resolved_yet() {
+fn matview_created_in_the_same_transaction_is_resolved() {
     let (core, _g, mut s) = world("sql3695-same-tx", None);
     let mut txn = core.new_session_transaction();
     tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
@@ -266,9 +261,9 @@ fn matview_created_in_the_same_transaction_is_not_resolved_yet() {
             &mut txn,
             "INSERT INTO t (id, body) SELECT id, body FROM mv2"
         ),
-        "42P01: undefined table: mv2"
+        INSERTED_2
     );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
     assert_eq!(probe_in_tx(&core, &mut s, &mut txn, "SELECT id FROM t"), "");
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
@@ -326,12 +321,10 @@ fn matview_inner_form_reads_only_the_readers_materialization() {
     );
 }
 
-/// DDL の前に張った SAVEPOINT へ `ROLLBACK TO` して DDL が巻き戻る（`has_ddl` が `false` に戻る）と、解析の段のゲートの
-/// 切り替えも戻る: DDL 済みの区間ではビュー経由の内側は固定文言で拒否され、巻き戻した後は DDL を積んでいない Tx と同じく
-/// 受理され、再び DDL を積むと再び拒否される（ゲートが前の区間の状態を引きずらない）。
-// tracked: #3769
+/// DDL の前に張った SAVEPOINT へ `ROLLBACK TO` して DDL が巻き戻っても、ビュー経由の内側は DDL 済みの区間・巻き戻した後・
+/// 再び DDL を積んだ後のいずれでも受理される（前の区間の状態を引きずらない）。
 #[test]
-fn rollback_to_a_savepoint_before_ddl_switches_the_view_gate_back_and_forth() {
+fn rollback_to_a_savepoint_before_ddl_keeps_view_reads_working() {
     let (core, _g, mut s) = world("sql3695-sp-gate", None);
     let sql = "INSERT INTO t (id, body) SELECT id, body FROM vw";
     let mut txn = core.new_session_transaction();
@@ -344,9 +337,9 @@ fn rollback_to_a_savepoint_before_ddl_switches_the_view_gate_back_and_forth() {
         &mut txn,
         "ALTER TABLE u ADD COLUMN extra TEXT",
     );
-    assert_eq!(verdict(&core, &mut s, &mut txn, sql), VIEW_GATE);
-    assert_eq!(txn.status(), TransactionStatus::Failed);
-    // DDL ごと巻き戻る: ゲートが開き、DDL を積んでいない Tx と同じ結果になる。
+    assert_eq!(verdict(&core, &mut s, &mut txn, sql), INSERTED_2);
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    // DDL ごと巻き戻る: DDL を積んでいない Tx と同じ結果になる。
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
     assert_eq!(txn.status(), TransactionStatus::InTransaction);
     assert_eq!(verdict(&core, &mut s, &mut txn, sql), INSERTED_2);
@@ -359,7 +352,7 @@ fn rollback_to_a_savepoint_before_ddl_switches_the_view_gate_back_and_forth() {
         ),
         "1,a;2,b"
     );
-    // 再び DDL を積むと、再びゲートが閉じる。
+    // 再び DDL を積んでも受理される。
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
     tx_ok(
         &core,
@@ -368,7 +361,7 @@ fn rollback_to_a_savepoint_before_ddl_switches_the_view_gate_back_and_forth() {
         &mut txn,
         "ALTER TABLE u ADD COLUMN extra2 TEXT",
     );
-    assert_eq!(verdict(&core, &mut s, &mut txn, sql), VIEW_GATE);
+    assert_eq!(verdict(&core, &mut s, &mut txn, sql), INSERTED_2);
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     assert_eq!(probe_auto(&core, "alice", "SELECT id FROM t"), "");
 }
@@ -411,12 +404,10 @@ fn explain_of_a_table_inner_after_ddl_has_the_expected_plan() {
     }
 }
 
-/// ビュー経由の内側の `EXPLAIN`・`EXPLAIN ANALYZE` も、DDL 済みの Tx では本体と同じ固定文言の拒否（解析の段の重ね見の
-/// ゲート。受け皿 #3769）。オラクルの結果は絶対値で対照する: 単純形ビューは計画を返し、`ORDER BY ... LIMIT` つきの
-/// ビューは `42601`。
-// tracked: #3769
+/// ビュー経由の内側の `EXPLAIN`・`EXPLAIN ANALYZE` も、DDL 済みの Tx でオラクルと一致する。絶対値で固定する:
+/// 単純形ビューは計画を返し、`ORDER BY ... LIMIT` つきのビューは `42601`（autocommit でも同じ）。
 #[test]
-fn view_inner_explain_forms_after_ddl_stay_rejected_while_the_oracle_follows_its_own_rule() {
+fn view_inner_explain_forms_after_ddl_match_the_oracle() {
     let ddl = "ALTER TABLE u ADD COLUMN extra TEXT";
     let (core, _g, mut s) = world("sql3695-vexp", None);
     let (oracle, _og, mut os) = world("sql3695-vexp-oracle", Some(ddl));
@@ -443,8 +434,7 @@ fn view_inner_explain_forms_after_ddl_stay_rejected_while_the_oracle_follows_its
         let mut txn = core.new_session_transaction();
         tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
         tx_ok(&core, "alice", &mut s, &mut txn, ddl);
-        assert_eq!(verdict(&core, &mut s, &mut txn, &sql), VIEW_GATE, "{sql}");
-        assert_eq!(txn.status(), TransactionStatus::Failed);
+        assert_eq!(verdict(&core, &mut s, &mut txn, &sql), want_oracle, "{sql}");
         tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
         let mut otxn = oracle.new_session_transaction();
         tx_ok(&oracle, "alice", &mut os, &mut otxn, "BEGIN");

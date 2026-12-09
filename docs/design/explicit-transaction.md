@@ -2641,7 +2641,7 @@ DDL（`ALTER TABLE audit ADD COLUMN z`・`CREATE TABLE pubx`）は所有者（�
   - 列挙した形だけを `true` にし、新しい variant は `false`（fail-closed）に倒す。
 - **Describe**: `describe_parsed_in_session_src` の writer ゲートに matview の葉と `GroupedWindow` を足し、`BufferedView` の腕は照合順序の検査と本文の列導出に writer を通す。`describe_parsed_in_txn_unscrubbed` は、DDL を積んだ Tx（`removed`・`schema_changed`・guarded でない）の `INSERT ... SELECT` を `bind_insert_select(writer = write txn)` で束縛する。これで `ON CONFLICT ON CONSTRAINT` の Describe が重ね見の区間でも通り、簡易クエリと同じ結果になる（主キー制約名は受理、一意索引名・存在しない名前は `42704`）。`reject_index_derived_conflict_constraint` の重ね見での `0A000` は防御の層として残す。
 - **DDL に依らない拒否**（形・SQLSTATE が DDL の有無で変わらず、DDL 済みの Tx は DDL なしの Tx と一致する。SQL-80 の結線の対象外）: 内側の `USING PLAN`（`0A000`。`insert-select.md` が設計として記録）、FROM の集合返却関数（`42601`）、再帰 CTE（`0A000`）。autocommit でも同じ拒否のため、DDL 済みの Tx は比較対象の世界（DDL を先に確定させた世界の Tx）と同じ拒否（SQLSTATE・文言）を `intentional:` で固定する（autocommit の挙動を変えるかどうかは別の設計判断で、本件では変えない）。
-- **結線しなかった形（受け皿 #3769。Issue #3695 の受入基準の改訂で切り出した）**:
+- **結線しなかった形（#3769 で受理に変えた。経緯は「#3769 の実装記録」）**:
   - 評価後射影形ビュー・単純形ビュー経由の内側: 解析の段の `Storage::view_definition` の重ね見のゲート（固定文言 `reading a view after DDL ...`）が全文種で共有されており、最上位の読み取り・DML・COPY・DECLARE が範囲外のまま開くため外していない。内側の解析だけを write txn に向ける案（`ViewWriteSnapshot` を `SessionRelationLookup` に渡す）は、解析の入口から検証・再 Parse の経路まで引数を通す変更で範囲が大きく、権限判定が確定済みの ACL を読む点の確認も要るため見送った。
   - 同じ Tx で作った matview・ビューの名前: 解析の段が確定済みカタログから引くため `42P01`（オラクルは受理）。
 - **テスト**: `tests/sql_t40_up/sql3695_txn_insert_select_inner_forms.rs`（形 × DDL の種類〔`ALTER TABLE ADD COLUMN`・`CREATE TABLE`・`DROP TABLE`〕× 本体・`EXPLAIN`・`EXPLAIN ANALYZE` を、オラクルとの一致と絶対値で固定。部分適用なし・別テナントの実体が混ざらないこと）と、`sql3551` の拡張クエリの固定。拒否の注記は、DDL に依らない拒否（`USING PLAN`・集合返却関数・再帰 CTE）を `intentional:`、結線しなかったビュー系を `tracked: #3769` にした。`sql3551` には、一時カタログを持つセッションの Describe(S)・Bind、`RETURNING` つき `ON CONFLICT ON CONSTRAINT`、`GroupedWindow` の Describe の固定も足した。Describe の 2 経路（Bind 側・Describe(S) 側）は `insert_select_writer_target` で永続側の取り出し（`SessionRouted` の永続側の包みを外し、一時側の文は従来経路へ）を共有する。一時表に触れる `INSERT ... SELECT` は Parse の入口が `0A000` で拒否するため、一時側の文がこの取り出しへ届くことは無く、`None` の腕は防御の層である。
@@ -2812,13 +2812,13 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | DDL 済みの Tx の `UPDATE`・`DELETE`・`INSERT ... SELECT` のタグ | 一致 | 同 | 一致 |
 | `ON CONFLICT ON CONSTRAINT`（主キー制約名・存在しない名前） | 一致 | 同 | 一致 |
 | `DROP TABLE`・`DROP INDEX` の後の参照・二重 `DROP` | `42P01`・`42704` | 同 | 一致 |
-| `CREATE VIEW` を同じ Tx で読む | 成功 | `42P01` | (a) #3769 |
+| `CREATE VIEW` を同じ Tx で読む | 成功 | 成功（#3769 で受理） | 一致 |
 | `CREATE OR REPLACE VIEW` の列の削除 | `42P16` | `0A000` | (a) #3701 |
 | `DROP` の後の `EXPLAIN`・`EXPLAIN INSERT ... SELECT`（受理か否かと SQLSTATE） | 一致 | 同 | 一致 |
 | `INSERT ... SELECT` の内側の集合返却関数（`generate_series`） | 成功 | `42601` | (c) #3799（内側の集合返却関数） |
 | `INSERT ... SELECT` の内側の再帰 CTE | 成功 | `0A000` | (a) #3533（内側の形の拡張。専用の Issue は無い） |
 | `INSERT ... SELECT` の内側の組み込み関数（`abs`）・ビュー経由 | 成功 | 組み込み関数は同。`CREATE VIEW ... AS SELECT id + 300 AS id` は `42601` | (c) #3799（式つき列のビュー定義） |
-| Tx 内の `CREATE MATERIALIZED VIEW` を同じ Tx で読む | 成功 | `42P01` | (a) #3769 |
+| Tx 内の `CREATE MATERIALIZED VIEW` を同じ Tx で読む | 成功 | 成功（#3769 で受理） | 一致 |
 
 #### 後続の記録（#3815）: 型変更・列削除・Bind 済み portal・`UPDATE ... FROM` の拡張クエリ
 
@@ -5761,3 +5761,23 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **残す拒否**: 従来方式の表（`intentional:`。`sequence-namespace-and-ledger.md`）。一時表は既存の振り分けで `0A000`（#3604）。`currval` の DEFAULT・時刻関数の DEFAULT は `0A000`（#3533）。
 - **テスト**: `sql3731_add_column_nextval_default.rs`（3 テナント・型・複数アクション・ROLLBACK・`ROLLBACK TO`・上限・範囲外・中断・`IF NOT EXISTS`・依存・存在と種別・SCHEMA・従来方式・再オープン）、
   `sql3554_txn_object_ddl_forms.rs`（RESTART の後）、`table24_sequence_nextval.rs`。
+
+## #3769 の実装記録（DDL 済みの Tx でのビュー経由の読み取りと、同じ Tx で作った matview・ビューの名前解決。SQL-80 のポインタ。親 #3533）
+
+- **方式**: 重ね見（`sql/txn_overlay.rs`）に「Tx が作成・置き換えたビュー・matview の定義」を載せる。キーは relation の版表
+  （`catalog/relation_revision.rs` の `changed_relation_revisions_in_write_txn`）の確定済みとの差分で、差分のキーだけを write txn から点引きする。
+  版カウンタが両側で等しければ走査しない。差分が `MAX_IDENTITY_RELATIONS` を超えるときは読み取りを開かない（fail-closed）。
+  定義はスレッドローカルの重ね見にだけ置き、世代キャッシュには載せない（V4）。
+- **開く範囲**: `TableLookup for Storage` の `view_definition`・`materialized_view_columns` は、`with_view_reads`（簡易クエリの解析・拡張クエリの
+  Parse／再 Parse／Bind）または `ViewReadsOpen`（Describe）の区間だけ重ね見を読む。開かない区間（実行・トリガ本体・ルーチン・COPY・CTAS 等）は従来どおり固定文言の `0A000`。
+  触っていないビューは確定済みの定義（write txn と同一内容）、消えたビューは既存の `overlay_view_absent`。ビューが消えうる Tx で消えたかを判定できない形は閉じる。
+- **形の判定**: 区間で定義を返した文だけ、解析の後に `txn_ddl::check_view_read_shape` が `ParsedSql` を網羅的に判定する（既定は閉じる）。
+  受理: 最上位の `SELECT`・集計・走査・評価後射影形ビュー・matview の葉・CTE（具体化経路を含まない `WITH`）、`INSERT ... SELECT` の内側（挿入先が実表）、
+  その `EXPLAIN [ANALYZE]`・`EXPLAIN (FORMAT JSON)`。閉じる: 副問い合わせ・集合演算・`FOR UPDATE` のビュー、ビューへの更新・結合 DML・データ変更 CTE（#3691）、
+  VERBOSE・トリガ本体・ルーチン・`COPY`・CTAS・`DECLARE`・ビュー上のビュー定義（#3533）。`EXPLAIN` の評価後射影形ビューは autocommit と同じ `42601`。
+- **Describe**: 評価後射影形ビューの本文の列導出と照合順序の検査は共有 write txn から行う。
+- **権限**: ACL の読み取り元は変えない。同じ Tx で作ったビューの権限は write txn にしか無いため、束縛ロールではオラクルより狭い拒否になりうる（fail-closed）。`bound_role_never_reads_more_than_the_oracle` で広がらないことを固定。
+- **既知の閉じたまま**: `CREATE OR REPLACE VIEW` の後の読み取りは `removed` 側（#3693）で閉じる。
+- **テスト**: `sql3769_matrix`（DDL 4 種 × 入口 3 種 × 15 形をオラクルと比較し絶対値を固定・閉じた形・束縛ロール）、`sql3769_same_tx_names`（作成・削除・ROLLBACK・
+  `ROLLBACK TO`・積み直し・COMMIT・他テナント）、`sql3769_cancel`（確認点の掃引）。拒否固定は受理に更新し、残る拒否の注記を #3691・#3533 へ付け替えた。
+- **対象外**: ビュー経由の更新（#3691）、PG17 の実機照合（#3698。close 済みのため今回は未実施）。依存・`unsafe`・公開 API・CI 構成の変更なし。

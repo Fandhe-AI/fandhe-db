@@ -909,11 +909,9 @@ fn insert_select_from_matview_after_ddl_is_accepted() {
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
 }
 
-/// 内側がビュー（単純形）の形は、解析の段の重ね見のゲートが閉じたまま `0A000`（Tx は Failed で何も書かれない。
-/// オラクルは受理。受け皿は #3769）。
-// tracked: #3769
+/// 内側がビュー（単純形）の形は、DDL 済みの Tx でもオラクルと同じく受理する（t の 2 行を挿入し、ROLLBACK で消える）。
 #[test]
-fn insert_select_from_view_after_ddl_is_rejected_with_0a000() {
+fn insert_select_from_view_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql80-ins-sel-view");
     let mut session = ddl_session();
     seed_source_t(&core, &mut session);
@@ -932,13 +930,17 @@ fn insert_select_from_view_after_ddl_is_rejected_with_0a000() {
         &mut txn,
         "ALTER TABLE t ADD COLUMN extra TEXT",
     );
-    let sql = "INSERT INTO u (id, body) SELECT id, body FROM vw";
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, sql),
-        "0A000",
-        "{sql}"
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO u (id, body) SELECT id, body FROM vw",
     );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM u"),
+        2
+    );
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
 }
@@ -3645,9 +3647,9 @@ fn scan_free_noops_on_a_non_empty_table_still_succeed() {
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
 }
 
-/// DDL 後にビュー経由の読みは `0A000`（古いビュー本体を Tx 内の表の形へ束縛しない）。
+/// DDL 後のビュー経由の読みは、write txn の表の形に束縛して受理する（`ADD COLUMN` の後も本体の列は変わらない）。
 #[test]
-fn view_read_after_ddl_is_rejected() {
+fn view_read_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql80-view-after-ddl");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
@@ -3667,10 +3669,12 @@ fn view_read_after_ddl_is_rejected() {
         "ALTER TABLE t ADD COLUMN extra TEXT",
     );
     assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM v"),
-        "0A000"
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM v"),
+        0
     );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
+
 /// 行を持つ実体化ビューへの一意索引は、実体の走査に確認点が結線された（Issue #3314）ため Tx 内で通る。
 #[test]
 fn unique_index_on_a_populated_matview_runs_inside_a_transaction() {

@@ -270,14 +270,21 @@ fn rollback_returns_both_to_the_seed_and_leaves_no_matview() {
     }
 }
 
-/// 比較から外す差分: 同じ Tx で作った matview の読み取りは `42P01`（Tx は Failed になり ROLLBACK だけが通る）。
+/// 比較から外す差分: 同じ Tx で作った matview の読み取りは作成時点の実体（INSERT の行を含まない）を返し、ROLLBACK で残らない。
 #[test]
-fn reading_the_matview_created_in_the_same_transaction_is_rejected_and_rolls_back_cleanly() {
+fn reading_the_matview_created_in_the_same_transaction_returns_its_materialization() {
     let (a, _ga) = new_core("s80-mv-mid-self");
     let mut ta = Tx::begin(&a);
     ta.exec(CREATE_MV).expect("create matview");
     ta.exec(INSERT).expect("insert");
-    assert_eq!(ta.read("SELECT body FROM mv"), Err("42P01"));
+    assert_eq!(
+        ta.read("SELECT body FROM mv"),
+        Ok(vec![
+            "[Text(\"a1\")]".to_string(),
+            "[Text(\"ap\")]".to_string(),
+            "[Text(\"bp\")]".to_string()
+        ])
+    );
     ta.exec("ROLLBACK").expect("rollback");
     for ctx in READERS() {
         assert_eq!(auto(&a, &ctx, "SELECT body FROM mv"), Err("42P01"));

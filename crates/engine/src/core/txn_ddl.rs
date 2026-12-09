@@ -367,7 +367,7 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
 /// `false`（`0A000`。fail-closed）:
 /// - `MERGE` の元が部分クエリの形（#3691）。`EXPLAIN (VERBOSE)` の結合形と `MERGE` は Issue #4043 で素の `EXPLAIN` と同じ範囲を受理する。素の `EXPLAIN [ANALYZE]` の
 ///   `UPDATE ... FROM`・`DELETE ... USING` は実表 source のみ Issue #3777 で、`MERGE` は元が実表の形のみ Issue #3778 で受理する
-/// - ビュー・matview を含む形（#3769）
+/// - JOIN・集合演算・CTE を入力にする形のビュー・VERBOSE（受け皿は #3533）
 ///
 /// 具体化経路・再帰 CTE（本文が `Scan`・`Aggregate`・`RecursiveCte` の具体化 CTE）と、CTE・派生表を入力にする JOIN は
 /// Issue #3776 で受理する（[`post_ddl_materialized_cte_allowed`]。素の `SELECT` と判定を共有する）。結果列の導出・走査分類は
@@ -407,7 +407,7 @@ fn explain_target_allowed(t: &crate::sql::allowlist::ExplainTarget, analyze: boo
 /// （[`post_ddl_top_level_read_allowed`]）と `EXPLAIN [ANALYZE]`（[`explain_target_allowed`]）が共有する唯一の述語で、
 /// 「`EXPLAIN X` は X が受理される場合に限る」を保つため 2 か所に別の判定を持たない。本文が `Scan`・`Aggregate`・
 /// `RecursiveCte` の具体化 CTE だけを `true` にし、ビュー・matview・集計窓関数・集合返却関数の `BufferedView` は
-/// `false`（受け皿は #3769 ほか。fail-closed）。`EXPLAIN (VERBOSE)` も [`post_ddl_explain_verbose_target_allowed`] 経由で共有する（#4044）。
+/// `false`（受け皿は #3533 ほか。fail-closed）。`EXPLAIN (VERBOSE)` も [`post_ddl_explain_verbose_target_allowed`] 経由で共有する（#4044）。
 fn post_ddl_materialized_cte_allowed(view: &crate::sql::allowlist::ValidatedBufferedView) -> bool {
     matches!(view.origin, BufferedOrigin::MaterializedCte)
         && matches!(
@@ -1025,7 +1025,7 @@ pub(super) fn check_post_ddl_statement(
         // CONSTRAINT` の索引名の判定）も実行（挿入先スキーマ・内側 SELECT の評価）も共有 write txn を読むため、
         // 同じ Tx で作った表・追加した列・索引を解決できる。内側の文は、write txn を読み取り源に結線した読み取りの
         // 形（下の `post_ddl_insert_select_inner_allowed`。Issue #3695 でルーチン呼び出し・matview・集計＋窓を足した）に限る。
-        // 評価後射影形ビュー・単純形ビューは解析の段の重ね見のゲートで `0A000` のまま（受け皿は #3769）。再帰 CTE・
+        // 評価後射影形ビュー・単純形ビューは Issue #3769 で受理した（形の判定は [`check_view_read_shape`]）。再帰 CTE・
         // 集合返却関数・`USING PLAN` は構文の段の拒否で DDL の有無に依らない。`removed` の Tx は #3533 まで `0A000`、
         // `dropped` の Tx（#3549）は受理し、トリガは実行本体の発火に任せる（Issue #3771 で事前拒否を外した）。
         ParsedSql::InsertSelect(v) => {
@@ -1078,7 +1078,7 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3967（SQL-63・SQL-80 のポインタ）: データ変更 CTE を受理する（拡張クエリは Issue #3969）。事前 3 段（外側の事前計画・
         // `RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの読み取りとも共有 write txn を読む
         // （`dm_cte_exec`。`ddl_writer`）。主クエリが実表等を読む形（`DmMain::Read`）は最上位の読み取りと同じ
-        // [`post_ddl_read_allowed`] に通す（ビューを読む形は解析の段の重ね見のゲートで `0A000`。受け皿は #3769）。
+        // [`post_ddl_read_allowed`] に通す（ビューを読む形は [`check_view_read_shape`] が閉じる。受け皿は #3691）。
         // `DmMain` は網羅的に match し、新しい形は黙って受理しない（fail-closed）。拡張クエリは Issue #3969 で受理する
         // （Describe は `describe_dm_cte_in_txn_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         // 副文の対象表・波及先のトリガは Issue #3968 で実行本体の発火に任せる。`guarded`・`schema_changed` は上の分岐で閉じたまま。
@@ -1262,12 +1262,19 @@ fn post_ddl_insert_select_inner_allowed(session: &SessionState, stmt: &Statement
         // （`GroupedWindow`。本文が許可する形のとき）。評価後射影形ビュー（本文が `Scan`・`Aggregate` 等）は、解析の段の
         // 重ね見のゲート（`Storage::view_definition`）が先に拒否するためここへ届かないが、届いても `false` に倒す。
         Statement::BufferedView(v) => match (v.origin, v.body.as_ref()) {
-            (BufferedOrigin::View, Statement::MaterializedView(_)) => true,
+            (BufferedOrigin::View, body) => post_ddl_view_body_allowed(session, body),
             (BufferedOrigin::GroupedWindow, body) => post_ddl_read_allowed(session, body),
             _ => false,
         },
         other => post_ddl_read_allowed(session, other),
     }
+}
+
+/// 評価後射影形ビュー（`BufferedView` の origin `View`）の本文を、DDL を積んだ Tx で write txn 上に評価してよい形か
+/// （Issue #3769）。matview の葉と、最上位の読み取りと同じ判定（[`post_ddl_read_allowed`]）を通る本文だけ受理する。
+/// ビューを重ねた本文（本文自体が `BufferedView`）は `false`（fail-closed）。
+fn post_ddl_view_body_allowed(session: &SessionState, body: &Statement) -> bool {
+    matches!(body, Statement::MaterializedView(_)) || post_ddl_read_allowed(session, body)
 }
 
 /// DDL を積んだ Tx の CTAS の内側の問い合わせが、本体の段へ進んでよい形か（Issue #3860）。`INSERT ... SELECT` の内側
@@ -1306,7 +1313,11 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
     match stmt {
         Statement::Select(v) if v.using_plan().is_some() => true,
         // Issue #3776: 具体化経路・再帰 CTE。`INSERT ... SELECT` の内側には開かない（本関数は最上位専用）。
-        Statement::BufferedView(v) => post_ddl_materialized_cte_allowed(v),
+        Statement::BufferedView(v) => {
+            post_ddl_materialized_cte_allowed(v)
+                || (matches!(v.origin, BufferedOrigin::View)
+                    && post_ddl_view_body_allowed(session, v.body.as_ref()))
+        }
         other => post_ddl_read_allowed(session, other),
     }
 }
@@ -2876,5 +2887,79 @@ mod wired_predicate_tests {
                 "{bits:#b}"
             );
         }
+    }
+}
+
+/// ビュー・matview の定義を読んだ文（[`crate::sql::txn_overlay::with_view_reads`] の区間で `expanded` が真）の形を、
+/// 解析の後で判定する（Issue #3769）。write txn を読み取り源に結線済みの形だけ通し、それ以外は従来と同じ固定文言の
+/// `0A000`（`reading a view after DDL ...`。名前・存在を含めない）で閉じる。`ParsedSql` の変種を網羅的に判定し、
+/// 新しい変種は閉じる側（fail-closed）に倒す。受理する形は「最上位の単一の読み取り（実表・単純形・評価後射影形ビュー・
+/// matview の葉）」「`INSERT ... SELECT` の内側」「その `EXPLAIN [ANALYZE]`」で、JOIN・集合演算・CTE がビューを読む形、
+/// ビューへの書き込み、`VERBOSE`、トリガ・カーソル・`COPY` 等は閉じる。`is_view` は `INSERT` の挿入先がビューかの判定
+/// （ビューを挿入先にする形は閉じる）。
+pub(super) fn check_view_read_shape(
+    session: &SessionState,
+    parsed: &ParsedSql,
+    is_view: &dyn Fn(&str) -> bool,
+) -> Result<(), SqlSurfaceError> {
+    if view_read_shape_allowed(session, parsed, is_view) {
+        Ok(())
+    } else {
+        Err(crate::catalog::view_read_after_ddl_unsupported())
+    }
+}
+
+fn view_read_shape_allowed(
+    session: &SessionState,
+    parsed: &ParsedSql,
+    is_view: &dyn Fn(&str) -> bool,
+) -> bool {
+    use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
+    use crate::sql::insert_explain::{ExplainInsertTarget, InsertSelectExplainInner};
+    let read_ok = |stmt: &Statement, top: bool| match stmt {
+        Statement::Select(_) | Statement::Scan(_) | Statement::Aggregate(_) => {
+            if top {
+                post_ddl_top_level_read_allowed(session, stmt)
+            } else {
+                post_ddl_read_allowed(session, stmt)
+            }
+        }
+        Statement::BufferedView(v) => {
+            matches!(v.origin, BufferedOrigin::View)
+                && post_ddl_view_body_allowed(session, v.body.as_ref())
+        }
+        Statement::MaterializedView(_) => true,
+        _ => false,
+    };
+    let explain_ok = |t: &crate::sql::allowlist::ExplainTarget, analyze: bool| {
+        use crate::sql::allowlist::ExplainTarget;
+        matches!(
+            t,
+            ExplainTarget::Search(_) | ExplainTarget::Aggregate(_) | ExplainTarget::Scan(_)
+        ) && explain_target_allowed(t, analyze)
+    };
+    let insert_ok = |t: &ExplainInsertTarget, analyze: bool| match t {
+        ExplainInsertTarget::Select { insert, inner } => {
+            !is_view(insert.table_name())
+                && read_ok(&insert.query, false)
+                && match inner {
+                    InsertSelectExplainInner::Constant => true,
+                    InsertSelectExplainInner::Target(t) => explain_ok(t, analyze),
+                }
+        }
+        _ => false,
+    };
+    match parsed {
+        ParsedSql::Statement(Statement::Explain(t)) => explain_ok(t, false),
+        ParsedSql::Statement(stmt) => read_ok(stmt, true),
+        ParsedSql::InsertSelect(v) => !is_view(v.table_name()) && read_ok(&v.query, false),
+        ParsedSql::ExplainInsert(t) => insert_ok(t, false),
+        ParsedSql::ExplainJson(inner) => view_read_shape_allowed(session, inner, is_view),
+        ParsedSql::ExplainAnalyze(ea) => explain_ok(&ea.target, true),
+        ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
+            ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t, true),
+            _ => false,
+        },
+        _ => false,
     }
 }

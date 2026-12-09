@@ -13,11 +13,14 @@
 //! `with_search_path_lookup_src`）が引いたキーだけを [`NonTableProbe`] で write txn へ点照会する（Issue #3633）。
 //! 窓口は文の経路が `probe_of`（または発火元のトリガ窓口）で渡し、渡されない経路は固定文言の `0A000`（fail-closed）。
 //! 走査が残るのは `view_definition` 用（writer を受け取れない）だけ。
+//! ビュー・matview の定義は、Tx が作成・置き換えたキー（版表の差分）だけを write txn から読んで重ね、
+//! 文の解析の区間を [`with_view_reads`] で開いたときに限り読み取り源にする（Issue #3769）。開かない区間は
+//! 従来どおりビューの展開を固定文言の `0A000` で拒否する。
 //! 安全性: 重ね見は張った `Storage`（永続側）にだけ効く（`Storage` の同一性をアドレスで照合する。
 //! 一時表用の別 `Storage` へは効かない）。autocommit・DDL を積んでいない Tx では張らないため従来どおり。
 //! 現スレッド専用で、RAII の drop で元へ戻す（大域状態ではない）。
 
-use crate::catalog::TableSchema;
+use crate::catalog::{ColumnDef, TableSchema, ViewDef};
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::mode::SessionState;
 use crate::sql::transaction::SessionTransaction;
@@ -36,6 +39,30 @@ struct Overlay {
     /// `search_path` の解決が走りうる Tx の、関係を参照しうる文だけで読む（Issue #3549。消えたビューの判定用）。
     /// 偽のとき `overlay_view_absent` は常に偽（従来どおり `0A000`。fail-closed）。
     non_table_scanned: bool,
+    /// Tx が作成・置き換えたビューの定義（`None` は write txn にビューとして無い）。確定済みと同じキーは載せない。
+    views: HashMap<String, Option<ViewDef>>,
+    /// Tx が作成・置き換えた matview の列定義（`None` は write txn に matview として無い）。
+    matviews: HashMap<String, Option<Vec<ColumnDef>>>,
+    /// `views`・`matviews` が完全か。差分が上限を超えたときは偽で、ビュー読み取りを開かない（fail-closed）。
+    views_complete: bool,
+    /// ビューが消えうる Tx（`dropped`、または `removed` かつ `search_path` 解決あり）か。
+    may_lose_views: bool,
+    /// [`with_view_reads`] の区間か。
+    view_reads_open: bool,
+    /// 開いた区間でビュー・matview の定義を実際に返したか（形の判定が使う）。
+    view_expanded: bool,
+}
+
+/// ビュー読み取りを開いた区間でのビュー定義の引き方。
+pub(crate) enum ViewRead {
+    /// 重ね見が無い・別の `Storage`: 確定済みカタログを従来どおり読む。
+    NotActive,
+    /// 重ね見はあるが区間が開いていない（または差分が不完全）: 展開を拒否する。
+    Closed,
+    /// Tx が作成・置き換え・削除したキー。
+    Overlay(Option<ViewDef>),
+    /// Tx が触っていないキー: 確定済みの内容が write txn と一致する。
+    Confirmed,
 }
 
 /// write txn 上の非表の関係（ビュー・matview・SEQUENCE）の有無を、キー 1 件ごとに点照会する窓口（Issue #3633）。
@@ -230,7 +257,7 @@ impl TxnCatalogOverlayScope {
         session: &SessionState,
         sql: &str,
     ) -> Result<Option<Self>, SqlSurfaceError> {
-        Self::enter_with(storage, txn, path_active_of(session), || {
+        Self::enter_with(storage, txn, path_active_of(session), true, || {
             statement_may_reference_relations(sql)
         })
     }
@@ -244,7 +271,7 @@ impl TxnCatalogOverlayScope {
         storage: &Storage,
         txn: &SessionTransaction<'_>,
     ) -> Result<Option<Self>, SqlSurfaceError> {
-        Self::enter_with(storage, txn, true, || true)
+        Self::enter_with(storage, txn, true, false, || true)
     }
 
     /// [`Self::enter`] の、SQL テキストを持たない入口用の版（拡張クエリの Bind・Describe・Execute。Issue #3551）。
@@ -260,6 +287,7 @@ impl TxnCatalogOverlayScope {
             storage,
             txn,
             path_active_of(session),
+            true,
             || match base_tokens {
                 Some(tokens) => crate::sql::search_path::may_reference_relations(tokens),
                 None => true,
@@ -273,6 +301,7 @@ impl TxnCatalogOverlayScope {
         storage: &Storage,
         txn: &SessionTransaction<'_>,
         path_active: bool,
+        with_views: bool,
         may_reference_relations: impl FnOnce() -> bool,
     ) -> Result<Option<Self>, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
@@ -296,7 +325,8 @@ impl TxnCatalogOverlayScope {
         // キーを読む。`view_definition` は writer を受け取れないため点照会にできず、キーの反復だけが残る
         // （受け皿は #3533）。内部表 3 つの存在確認は `list_tables` 1 回に共有する（Issue #3706）。名前解決の存在判定は走査せず、`exists` が [`NonTableProbe`] で点照会する（Issue #3633）。
         let may_lose_views = txn.ddl_dropped() || (txn.ddl_removed() && path_active);
-        let non_table_scanned = may_lose_views && may_reference_relations();
+        let refs = (may_lose_views || with_views) && may_reference_relations();
+        let non_table_scanned = may_lose_views && refs;
         let non_table_relations = if non_table_scanned {
             let (mut rels, seqs) = crate::catalog::non_table_relation_keys_split_in_txn(write_txn)
                 .map_err(crate::catalog::table_lookup_error)?;
@@ -305,16 +335,69 @@ impl TxnCatalogOverlayScope {
         } else {
             HashSet::new()
         };
+        let (views, matviews, views_complete) = if with_views && refs {
+            changed_view_definitions(storage, write_txn)?
+        } else {
+            (HashMap::new(), HashMap::new(), false)
+        };
         let prev = OVERLAY.with(|cell| {
             cell.borrow_mut().replace(Overlay {
                 storage_addr: addr_of(storage),
                 schemas,
                 non_table_relations,
                 non_table_scanned,
+                views,
+                matviews,
+                views_complete,
+                may_lose_views,
+                view_reads_open: false,
+                view_expanded: false,
             })
         });
         Ok(Some(Self { prev }))
     }
+}
+
+/// Tx が作成・置き換えたビュー・matview の定義を write txn から読む（版表の差分のキーだけを点引きする。
+/// 世代キャッシュには載せない）。差分が `MAX_IDENTITY_RELATIONS` を超えたときは `complete = false`
+/// （呼び出し元はビュー読み取りを開かない）。
+#[allow(clippy::type_complexity)]
+fn changed_view_definitions(
+    storage: &Storage,
+    write_txn: &redb::WriteTransaction,
+) -> Result<
+    (
+        HashMap<String, Option<ViewDef>>,
+        HashMap<String, Option<Vec<ColumnDef>>>,
+        bool,
+    ),
+    SqlSurfaceError,
+> {
+    use redb::ReadableDatabase;
+    let internal = || SqlSurfaceError::Internal {
+        detail: "internal error".to_string(),
+    };
+    let committed = storage.db().begin_read().map_err(|_| internal())?;
+    let keys = crate::catalog::changed_relation_revisions(
+        write_txn,
+        &committed,
+        crate::catalog::privilege::MAX_IDENTITY_RELATIONS,
+    )
+    .map_err(crate::catalog::table_lookup_error)?;
+    let Some(keys) = keys else {
+        return Ok((HashMap::new(), HashMap::new(), false));
+    };
+    let mut views = HashMap::new();
+    let mut matviews = HashMap::new();
+    for key in keys {
+        let view = crate::catalog::view_definition_in(write_txn, &key)
+            .map_err(crate::catalog::table_lookup_error)?;
+        let matview = Storage::materialized_view_definition_in(write_txn, &key)
+            .map_err(crate::catalog::table_lookup_error)?;
+        views.insert(key.clone(), view);
+        matviews.insert(key, matview.map(|d| d.columns));
+    }
+    Ok((views, matviews, true))
 }
 
 /// セッションの `search_path` が SCHEMA の解決を走らせうるか（非表の関係の走査の要否の判定材料）。
@@ -475,4 +558,123 @@ pub(crate) fn table_schema_overlaid(
         )),
         None => storage.get_table_schema(name),
     }
+}
+
+/// ビュー読み取りを開いた区間で `f`（文の解析）を実行し、区間でビュー・matview の定義を返したかを併せて返す。
+/// 重ね見が無い・差分が不完全な区間では開かない（`f` は従来どおり、ビュー展開が `0A000` になる）。
+/// 入れ子では内側の区間の印だけを返し、外側の印へも引き継ぐ。区間の外へ状態を残さない。
+pub(crate) fn with_view_reads<T>(storage: &Storage, f: impl FnOnce() -> T) -> (T, bool) {
+    let saved = OVERLAY.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        match guard.as_mut() {
+            Some(o) if o.storage_addr == addr_of(storage) && o.views_complete => {
+                let prev = (o.view_reads_open, std::mem::take(&mut o.view_expanded));
+                o.view_reads_open = true;
+                Some(prev)
+            }
+            _ => None,
+        }
+    });
+    let out = f();
+    let Some((was_open, outer_expanded)) = saved else {
+        return (out, false);
+    };
+    let expanded = OVERLAY.with(|cell| {
+        cell.borrow_mut().as_mut().is_some_and(|o| {
+            o.view_reads_open = was_open;
+            let inner = std::mem::replace(&mut o.view_expanded, outer_expanded);
+            o.view_expanded |= inner;
+            inner
+        })
+    });
+    (out, expanded)
+}
+
+/// 文の解析を伴わない列の導出（Describe）の区間だけビュー読み取りを開く RAII ガード。形の判定は解析の入口が済ませている。
+pub(crate) struct ViewReadsOpen {
+    opened: bool,
+}
+
+impl ViewReadsOpen {
+    pub(crate) fn enter(storage: &Storage) -> Self {
+        let opened = OVERLAY.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .filter(|o| o.storage_addr == addr_of(storage) && o.views_complete)
+                .is_some_and(|o| !std::mem::replace(&mut o.view_reads_open, true))
+        });
+        Self { opened }
+    }
+}
+
+impl Drop for ViewReadsOpen {
+    fn drop(&mut self) {
+        if self.opened {
+            OVERLAY.with(|cell| {
+                if let Some(o) = cell.borrow_mut().as_mut() {
+                    o.view_reads_open = false;
+                }
+            });
+        }
+    }
+}
+
+/// ビュー `name` の定義を、重ね見がどう見ているか（`TableLookup::view_definition` が使う）。
+pub(crate) fn overlay_view_read(storage: &Storage, name: &str) -> ViewRead {
+    OVERLAY.with(|cell| {
+        let guard = cell.borrow();
+        let Some(o) = guard
+            .as_ref()
+            .filter(|o| o.storage_addr == addr_of(storage))
+        else {
+            return ViewRead::NotActive;
+        };
+        if !o.view_reads_open {
+            return ViewRead::Closed;
+        }
+        match o.views.get(name) {
+            Some(v) => ViewRead::Overlay(v.clone()),
+            None => ViewRead::Confirmed,
+        }
+    })
+}
+
+/// 開いた区間で確定済みのビュー定義を返してよいか。ビューが消えうる Tx で、消えたかを判定できない
+/// （非表のキーを走査していない）形は偽（呼び出し元は従来どおり拒否する）。
+pub(crate) fn confirmed_view_readable(storage: &Storage) -> bool {
+    OVERLAY.with(|cell| {
+        let guard = cell.borrow();
+        guard
+            .as_ref()
+            .filter(|o| o.storage_addr == addr_of(storage))
+            .is_some_and(|o| !o.may_lose_views || o.non_table_scanned)
+    })
+}
+
+/// 開いた区間で定義を返した印を立てる。
+pub(crate) fn mark_view_expanded(storage: &Storage) {
+    OVERLAY.with(|cell| {
+        if let Some(o) = cell
+            .borrow_mut()
+            .as_mut()
+            .filter(|o| o.storage_addr == addr_of(storage))
+        {
+            o.view_expanded = true;
+        }
+    });
+}
+
+/// 開いた区間での matview の列定義の重ね見（`Some(None)` は write txn に matview として無い）。
+/// 区間が開いていない・Tx が触っていないキーは `None`（確定済みカタログを読む）。
+pub(crate) fn overlay_matview_columns(
+    storage: &Storage,
+    name: &str,
+) -> Option<Option<Vec<ColumnDef>>> {
+    OVERLAY.with(|cell| {
+        let guard = cell.borrow();
+        let o = guard
+            .as_ref()
+            .filter(|o| o.storage_addr == addr_of(storage) && o.view_reads_open)?;
+        o.matviews.get(name).cloned()
+    })
 }
