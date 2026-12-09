@@ -120,7 +120,7 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
   同様に既存の workflow のジョブへの `permissions` の追加（`pull-requests: read` 等）も P1 のため、既存の `contents: read` の範囲で実現する
   （例外は下の `main-red-notify.yml`。PR のコードを動かさない別 workflow の notify ジョブだけに Issue の操作の権限を付ける）
 - draft PR は現状スキップしない（draft でも CI の早期フィードバックを得る運用）。スキップする場合は `ready_for_review` を `types` に含める
-- schedule: `bench.yml`（毎週月曜 03:00 UTC）・`recall.yml`（毎週月曜 04:00 UTC）・`toolchain-canary.yml`（毎週月曜 05:00 UTC）・`update-external.yml`（毎日 00:00 UTC）。頻度を上げない。`merge_group` は使っていない（merge queue 未使用）
+- schedule: `bench.yml`（毎週月曜 03:00 UTC）・`recall.yml`（毎週月曜 04:00 UTC）・`toolchain-canary.yml`（毎週月曜 05:00 UTC）・`update-external.yml`（毎日 00:07 UTC）。頻度を上げない。`merge_group` は使っていない（merge queue 未使用）
 - `workflow_run`: `main-red-notify.yml` は `ci.yml`（`CI`）と `detect-features.yml`（`Detect features (Apple Silicon)`）の main への
   push の run の完了で起動し、最新の run が success 以外なら Issue を起票し、success に戻ったら close する（Fandhe-AI/actions の
   `main-red-issue`。監視する workflow ごとに別のジョブ `notify`・`notify-detect-features`）。check-run は既定ブランチの commit に付き
