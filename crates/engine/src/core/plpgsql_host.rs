@@ -232,7 +232,7 @@ pub(super) struct CorePlHost<'a, 'e> {
     pub(super) opts: PlCallOptions,
     /// `42702` の検査済みの文・式（種別（式 0・埋め込み SQL 1）とアドレスをキーにする。本体の AST は起動の間不変で、ループで検査を
     /// 繰り返さない）。値は読み出さないので、アドレスの再利用で誤って参照されることはない。
-    conflict_checked: HashSet<(u8, usize)>,
+    conflict_checked: HashSet<(u8, usize, u64)>,
     /// `DO` ブロックの実行か（`W` の呼び出し文脈を `inline_code_block` と表示する。Issue #2227）。
     inline_block: bool,
 }
@@ -498,15 +498,19 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
 
     /// `42702`（変数名と列名の衝突。D3）の検出。参照する表（`FROM` 等の関係位置）のスキーマを引き、
     /// 列としても読める位置の未修飾の変数名が、その表の列名（疑似列 `id` を含む）と一致したら拒否する。
-    /// 解析器は列の存在を束縛段まで確かめないため、解析の成否では判定できない。検査結果は文ごとに
-    /// キャッシュする。CTE・導出表・ビューの列は対象外（既知の差。設計書の追記参照）。
+    /// 関係名は本体の文と同じ読み取り源・同じ順序（`search_path` の解決 → 修飾名の解決）で解決してから引く。
+    /// 解析器は列の存在を束縛段まで確かめないため、解析の成否では判定できない。検査結果は文・`search_path` の
+    /// 世代ごとにキャッシュする。CTE・導出表・ビュー・一時表の列は対象外（既知の差。設計書の追記参照）。
     fn check_conflicts(
         &mut self,
         key: (u8, usize),
         tokens: &[Token],
         sites: &[VarSite],
     ) -> Result<(), SqlSurfaceError> {
-        if !self.conflict_checked.insert(key) {
+        if !self
+            .conflict_checked
+            .insert((key.0, key.1, self.session.search_path_epoch()))
+        {
             return Ok(());
         }
         let names: Vec<&str> = sites
@@ -521,16 +525,75 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             return Ok(());
         }
         let mut work: Vec<Token> = tokens.to_vec();
+        let site_positions: Vec<usize> = sites.iter().map(|s| s.pos).collect();
+        // 本体の文（`run_tokens`・`run_tokens_trigger`）と同じ読み取り源・重ね見で未修飾名を解決する。
+        // 読み取りの失敗・中断は握りつぶさず伝播する（fail-closed）。
+        let (trig_resolver, sess_resolver);
+        let resolver: crate::sql::relation_name::SchemaResolver<'_>;
         {
-            let resolver = self.core.schema_resolver_for(self.ctx, self.session);
-            // 関係名の解決に失敗する文は、後続の解析が同じ理由で拒否する（ここでは検査を省く）。
-            if crate::sql::relation_name::rewrite_relation_names_full(&mut work, Some(&resolver))
-                .is_err()
+            use crate::core::PathSnap;
+            let (src, probe): (
+                Option<PathSnap<'_>>,
+                Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+            ) = match &self.txn {
+                HostTxn::Trigger(b) => {
+                    trig_resolver = self.core.schema_resolver_for_src(
+                        self.ctx,
+                        self.session,
+                        Some(b.handle.write_txn()),
+                    );
+                    resolver = &trig_resolver;
+                    (Some(PathSnap::Writer(b.handle.write_txn())), Some(b.handle))
+                }
+                HostTxn::Session(txn) => {
+                    sess_resolver = self.core.schema_resolver_for(self.ctx, self.session);
+                    resolver = &sess_resolver;
+                    let snap = if txn.status() == TransactionStatus::InTransaction {
+                        match txn.read_source()? {
+                            TxnReadSource::BeginSnapshot(s) => Some(PathSnap::Read(s)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (snap, crate::sql::txn_overlay::probe_of(txn))
+                }
+            };
+            if self.session.search_path_may_hold_tenant_schema()
+                || self.session.search_path_hides_public()
             {
-                return Ok(());
+                let session: &SessionState = self.session;
+                let res = self.core.with_search_path_lookup_src(
+                    self.ctx.tenant_id(),
+                    session,
+                    src,
+                    probe,
+                    |l| {
+                        crate::sql::search_path::resolve_path_refs(
+                            session,
+                            &work,
+                            &site_positions,
+                            l,
+                        )
+                    },
+                )?;
+                crate::sql::search_path::apply_rewrites(&mut work, res.rewrites);
             }
         }
-        let site_positions: HashSet<usize> = sites.iter().map(|s| s.pos).collect();
+        // 解決後も未修飾のままの名前の位置（`public.` 修飾・内部キーは含まない）。
+        let bare: HashSet<usize> = work
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| matches!(t, Token::Ident(n) if !n.starts_with('#')))
+            .map(|(i, _)| i)
+            .collect();
+        // 関係名の解決に失敗する文は、後続の解析が同じ理由で拒否する（ここでは検査を省く）。
+        if crate::sql::relation_name::rewrite_relation_names_full(&mut work, Some(resolver))
+            .is_err()
+        {
+            return Ok(());
+        }
+        let hides_public = self.session.search_path_hides_public();
         let walk = crate::sql::relation_name::relation_positions(&work);
         for p in walk.positions {
             if site_positions.contains(&p.index) {
@@ -539,6 +602,13 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             let Some(Token::Ident(rel)) = work.get(p.index) else {
                 continue;
             };
+            if bare.contains(&p.index) {
+                // `public` が隠れた path の裸の名前は文が `42P01` で拒否する。一時表は暗黙の `pg_temp` が
+                // 最優先で、文が読むのは同名の public の表ではない。どちらも public の列では判定しない。
+                if hides_public || self.session.temp_tables().contains(rel) {
+                    continue;
+                }
+            }
             // トリガ本体は外側の write txn から読む（同じ Tx の DDL を取り込む。Issue #3719）。読み取りの
             // 失敗（中断・破損）は握りつぶさず伝播する。不在は従来どおり飛ばす。
             let Some(schema) = self.relation_schema(rel)? else {
@@ -857,7 +927,14 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     fn relation_schema(&self, key: &str) -> Result<Option<TableSchema>, SqlSurfaceError> {
         match &self.txn {
             HostTxn::Trigger(b) => b.handle.relation_schema(key),
-            HostTxn::Session(_) => Ok(self.core.storage.get_table_schema(key).ok()),
+            HostTxn::Session(_) => match self.core.storage.get_table_schema(key) {
+                Ok(s) => Ok(Some(s)),
+                Err(
+                    crate::catalog::CatalogError::TableNotFound(_)
+                    | crate::catalog::CatalogError::Invalid(_),
+                ) => Ok(None),
+                Err(e) => Err(crate::catalog::table_lookup_error(e)),
+            },
         }
     }
 }

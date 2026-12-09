@@ -958,12 +958,16 @@ fn other_tenants_tables_are_indistinguishable_from_missing_at_every_entry() {
         assert_eq!(*code, "42P01", "{name}: must look like a missing table");
     }
     // 陽性対照: alice 自身の同形の表なら `%TYPE`・`%ROWTYPE` は通る（常に拒否する実装を弾く）。
-    // 本体 SQL の FROM が SCHEMA 配下の表の列と変数の衝突（42702）を検出するかは、autocommit でも現状は検出しない
-    // 既存の挙動のため、ここでは固定しない（public の表の衝突は表駆動の `add_column_clashes_with_variable` が固定する）。
+    // 本体 SQL の FROM が `search_path` で自分の SCHEMA の表へ解決されるときは、その列との衝突（42702）を検出する
+    // （Issue #3755。詳細は `sql3755_plpgsql_search_path_conflict.rs`）。
     let own = foreign_world("sql3719-foreign-own", Others::OwnedByAlice);
     for (name, obs) in &own {
         if name.starts_with("type_bob") || name.starts_with("rowtype_bob") {
             assert_eq!(obs, &Ok(()), "{name}: own table must resolve");
+        }
+        if name.starts_with("from_bob") {
+            let (code, _) = obs.as_ref().expect_err(name);
+            assert_eq!(*code, "42702", "{name}: own schema table clashes");
         }
     }
 }
