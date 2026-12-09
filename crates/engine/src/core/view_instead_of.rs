@@ -48,7 +48,7 @@ pub(super) enum InsteadOfStmt<'a> {
 }
 
 impl InsteadOfStmt<'_> {
-    fn view_name(&self) -> &str {
+    pub(super) fn view_name(&self) -> &str {
         match self {
             Self::Insert(s) => s.view_name(),
             Self::Update(s) => s.view_name(),
@@ -143,29 +143,36 @@ impl EngineCore {
         Ok(hit)
     }
 
-    /// Describe（拡張クエリの Bind・Describe）用: セッション自身のテナントの scope に該当イベントの INSTEAD OF
-    /// トリガがあるビューなら、`RETURNING` なしの文として列メタ無しで受理してよい（`true`）。`RETURNING` 付きは
-    /// 未対応形として固定文言の `0A000`。トリガが無い、またはテナントが未束縛なら `false`（従来どおり自動書き換えの
-    /// 判定へ進み、自動更新不可は `55000`）。判定は呼び出しセッション自身の scope だけで行い、他テナントの定義に
-    /// 依存しない。
+    /// Describe 用: セッション自身のテナントの scope に該当イベントの INSTEAD OF トリガがあるビューか判定する。
+    /// - 戻り値: `true` は `RETURNING` なしの文として列メタ無しで受理。トリガ無し・テナント未束縛は `false`（自動書き換えの判定へ）
+    /// - エラー: `RETURNING` 付きは `0A000`。`in_txn` が `Some`（DDL 済みの Tx）は共有 write txn から読み、該当すれば有無を問わず `0A000`
+    /// - 他テナントの定義には依存しない
     pub(super) fn describe_view_instead_of(
         &self,
         session: &SessionState,
         stmt: &InsteadOfStmt<'_>,
+        in_txn: Option<&redb::WriteTransaction>,
     ) -> Result<bool, SqlSurfaceError> {
         let Some(tenant) = session.resolution_tenant() else {
+            if in_txn.is_some() {
+                return Err(Self::instead_of_after_ddl_rejection());
+            }
             return Ok(false);
         };
-        let defs = self
-            .storage
-            .list_triggers(tenant, stmt.view_name())
-            .map_err(|_| internal("trigger catalog operation failed"))?;
+        let defs = match in_txn {
+            Some(w) => list_triggers_in_txn(w, tenant, stmt.view_name()),
+            None => self.storage.list_triggers(tenant, stmt.view_name()),
+        }
+        .map_err(|_| internal("trigger catalog operation failed"))?;
         let hit = defs.iter().any(|t| {
             t.timing == TriggerTiming::InsteadOf
                 && t.level == TriggerLevel::Row
                 && t.events.contains(stmt.event())
         });
         if hit {
+            if in_txn.is_some() {
+                return Err(Self::instead_of_after_ddl_rejection());
+            }
             Self::reject_unsupported_instead_of_form(stmt)?;
         }
         Ok(hit)

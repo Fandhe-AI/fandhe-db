@@ -540,7 +540,8 @@ fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTabl
     ids
 }
 
-/// Describe が確定済みカタログから結果列を導いてしまう形か（`MERGE`・結合 DML・データ変更 CTE・ビューへの書き込み）（Issue #3717。SQL-80 のポインタ）。
+/// DDL 済みの Tx の Describe が、拒否側の Tx（`removed`・`schema_changed`・`guarded`・印なし）で Execute と同じ判定を通す形か
+/// （`MERGE`・結合 DML・データ変更 CTE・ビューへの書き込み）（Issue #3717。SQL-80 のポインタ）。
 /// 一時カタログ・`search_path` の振り分けの包みは中身で判定する。
 fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
     matches!(
@@ -566,6 +567,7 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 /// `UPDATE ... FROM`（Issue #3827）・`DELETE ... USING`（Issue #3828）は Describe を重ね見での導出へ置き換え、拡張クエリも受理する。
 /// `MERGE`（Issue #3829）・データ変更 CTE（Issue #3969）は Describe を共有 write txn からの束縛
 /// （`describe_merge_writer`・`describe_dm_cte_in_txn_writer`）へ置き換え、拡張クエリも受理する。
+/// ビューへの `INSERT`・`UPDATE`・`DELETE`（Issue #3975）も同じく `describe_view_write_in_txn_writer` で導く。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -592,14 +594,11 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。ビュー経由の `INSERT`・`UPDATE`・`DELETE`（Issue #3974）だけが該当し、
-/// 拡張クエリの Describe・Bind・Execute は固定文言の `0A000` で閉じる（受け皿は #3691）。
-/// 結線先は [`check_post_ddl_describe`]・[`check_prepared_portal_after_ddl`]。
-fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
-    matches!(
-        parsed.peel_session_route(),
-        ParsedSql::ViewInsert(_) | ParsedSql::ViewUpdate(_) | ParsedSql::ViewDelete(_)
-    )
+/// （Issue #3718。SQL-80 のポインタ）。現在この形は無い（ビュー経由の `INSERT`・`UPDATE`・`DELETE` は Issue #3975 で
+/// 拡張クエリも受理した）。簡易クエリだけを先に受理する形を足すときの結線先として残す
+/// （[`check_post_ddl_describe`]・[`check_prepared_portal_after_ddl`]）。
+fn simple_query_only_after_ddl_form(_parsed: &ParsedSql) -> bool {
+    false
 }
 
 /// 簡易クエリ専用の形（[`simple_query_only_after_ddl_form`]）を拡張クエリの入口で拒否する（Issue #3718）。
