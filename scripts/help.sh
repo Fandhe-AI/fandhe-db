@@ -116,6 +116,9 @@ cat <<'EOF'
   crash-test-gin-index
       GIN 相当索引の crash 耐性回帰テスト
       $ scripts/crash_test_gin_index.sh
+  crash-test-prebuild
+      crash-test 系の release バイナリを 1 つの tar にまとめる（CI の共有ビルド用）
+      $ scripts/crash_test_prebuild.sh target/crash-test-prebuilt.tar
   tmp-leak-check
       テスト一時領域の残置検出ゲート
       $ scripts/check_tmp_leak.sh

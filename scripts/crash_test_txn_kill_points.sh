@@ -43,12 +43,15 @@ if ! [[ "${ROUNDS}" =~ ^[0-9]+$ ]] || [ "${ROUNDS}" -lt 1 ]; then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${REPO_ROOT}/target/release/examples/crash_tool_cross_table"
-TXN_BIN="${REPO_ROOT}/target/release/examples/crash_tool_txn_ddl"
+# 検査対象のバイナリの用意（既定は cargo build。CI は FANDHE_DB_PREBUILT_BIN_DIR で共有ビルドを使う）
+# shellcheck source=crash_test_bin.sh
+source "${REPO_ROOT}/scripts/crash_test_bin.sh" || { echo "ERROR: cannot load crash_test_bin.sh" >&2; exit 1; }
+BIN="${CRASH_BIN_DIR}/examples/crash_tool_cross_table"
+TXN_BIN="${CRASH_BIN_DIR}/examples/crash_tool_txn_ddl"
 
 echo "building crash_tool_cross_table and crash_tool_txn_ddl (release)"
-if ! (cd "${REPO_ROOT}" && cargo build --release -p fandhe-db-engine \
-  --example crash_tool_cross_table --example crash_tool_txn_ddl); then
+if ! crash_bin_build --release -p fandhe-db-engine \
+  --example crash_tool_cross_table --example crash_tool_txn_ddl; then
   echo "ERROR: failed to build crash tools" >&2
   exit 1
 fi
