@@ -3403,4 +3403,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - autocommit・複数アクション・明示 Tx で受理する。埋め戻しは採番源の trait（`BackfillNumberSource`）へ一般化し、既存 SEQUENCE は行ごとに `next_value_in_txn` で各テナントの現在位置から続ける。`currval`・`lastval` には記録しない。
 - 従来方式の表は `0A000`（`intentional:`）。テスト: `sql3731_add_column_nextval_default`。拒否固定（`sql3554_txn_object_ddl_forms`・`table24_sequence_nextval`・allowlist の単体）は更新した。
 - 記録: `docs/design/explicit-transaction.md`「#3731 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
-

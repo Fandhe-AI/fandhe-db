@@ -468,6 +468,7 @@ fn resend_with_same_operation_id_does_not_consume_a_value() {
     assert_eq!(column_n(&core, "alice"), vec![1, 2]);
 }
 
+// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
 fn default_ddl_checks_existence_type_and_dependency() {
     let path = unique_db_path("seq-default-ddl");
@@ -520,7 +521,6 @@ fn default_ddl_checks_existence_type_and_dependency() {
         &mut s,
         "ALTER TABLE c ALTER COLUMN n SET DEFAULT nextval('s2')",
     );
-    // intentional: docs/design/sequence-namespace-and-ledger.md
     assert_eq!(
         code(
             &core,

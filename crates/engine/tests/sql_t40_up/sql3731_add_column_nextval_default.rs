@@ -352,6 +352,7 @@ fn dependency_blocks_drop_sequence() {
 }
 
 /// 存在しない SEQUENCE・表・ビューの名前は `42P01`。整数以外の列は `42601`。何も残らない。
+// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
 fn missing_or_wrong_kind_sequence_is_42p01() {
     let (core, _g) = new_core("sql3731-missing");
