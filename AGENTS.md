@@ -129,7 +129,7 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   `skip-globs` 入力）でジョブの checkout の直後に行い、消費側は `!= 'false'` で判定してジョブ自体は起動して success で
   終わること（ジョブ単位の `if:`・判定用のジョブと `needs`・workflow の `paths` は使わない）、main への push と main 以外を
   向き先とする PR は常に全体を実行すること、skip 対象は検査が読まないことを `git grep` で確かめたパスに限ること。
-  対象外のジョブ（lint-docs・cargo deny・`test-bundles`・同節の「省かない」ジョブ・`ai-review.yml`）の省略、
+  対象外のジョブ（lint-docs・cargo deny・同節の「省かない」ジョブ・`ai-review.yml`）の省略、
   検査が読むパスを skip 対象に入れる変更、判定できないときに省く変更は従来どおり指摘する
 - **PR で `detect-features.yml` を起動しないこと（現行の動作と安全条件の記録。2026-12-08・利用者の決定）**:
   `detect-features.yml` の `detect-apple`（`macos-latest` で Apple Silicon 実機の feature 検出を記録する。

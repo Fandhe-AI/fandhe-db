@@ -90,8 +90,9 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
   `--workspace --all-features` のまま `--test <名前>` で名指しして流す。`-p` で crate を選ばない（依存の feature の解決が変わり、
   rust-ci と別の構成を検査することになるため）
 - 集約ジョブは `needs` + `if: always()` で、shard のジョブの `needs.<id>.result` が `success` のときだけ成功する
-  （skipped・cancelled・failure は失敗。`change-log-oracle` と同じ形）。集約・shard のどちらにも `if:`・変更パスによる省略を付けない
-  （外した target はこのジョブだけが検査するため、どの PR でも必ず流す）
+  （skipped・cancelled・failure は失敗。`change-log-oracle` と同じ形）。集約・shard のどちらにもジョブ単位の `if:` を付けない
+  （外した target はこのジョブだけが検査するため、どの PR でも必ず起動する）。変更パスによる省略は、下の「docs だけの PR の step の省略」で
+  shard の step を省くことだけ（shard は起動して success で終わり、集約の判定は変えない。2026-12-10 ユーザー承認）
 - `test = false` の target は `cargo clippy --all-targets` の対象からも外れるため、同じ集約の clippy の shard で
   `cargo clippy --workspace --all-features --test <名前>… -- -D warnings` を流して補う
 - 振り分けは `scripts/` のスクリプト（`scripts/test_bundles.sh`。`make test-bundles SHARD=<shard>`）が `cargo metadata --no-deps` から毎回作り、手書きの一覧を持たない。
@@ -142,8 +143,9 @@ PR の変更がすべて下の skip 対象に一致したときだけ、重い�
   別のブランチ向けの結果で main の必須チェックを満たさないようにする）。rust-ci は reusable の `skip-globs`・`always-run-globs` 入力に、
   向き先が main の PR のときだけ同じ一覧を渡す。ジョブ単位の `if:`・判定用のジョブと `needs`・workflow の `paths` は使わない
 - 省く: rust-ci の fmt・clippy・test（reusable 側。cargo deny は reusable 側が省かない）、独立ジョブの `test-default-build`・
-  crash-test 系 9 本・`tmp-leak-check`・`change-log-oracle (shard N)`・`simd-codegen-check`・`cross-check`
-- 省かない: lint-docs（全ジョブ）、rust-ci の cargo deny、`test-bundles`（shard・集約。上の「束ね先」の条件）、集約の `change-log-oracle`、
+  crash-test 系 9 本・`tmp-leak-check`・`change-log-oracle (shard N)`・`test-bundles (engine|wire-server|clippy)`・`simd-codegen-check`・`cross-check`
+  （`test-bundles` の shard は 2026-12-10 ユーザー承認。集約の `test-bundles` は従来どおり shard の結果だけを見る）
+- 省かない: lint-docs（全ジョブ）、rust-ci の cargo deny、集約の `test-bundles`・`change-log-oracle`、
   `core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`（数十秒で済み、`rejection-pin-check`・`scripts-test` は
   `docs/design` や `scripts/` を読む）、`ai-review.yml`（`skip-guard` を含む）
 - skip 対象（`ci.yml` の `CHANGED_PATHS_SKIP_GLOBS` と rust-ci の `skip-globs` は同じ一覧）: `.claude/**`・`CLAUDE.md`・`AGENTS.md`・
