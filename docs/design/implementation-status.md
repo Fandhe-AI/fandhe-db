@@ -3448,4 +3448,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 解析のゲートは対象がビューかつ元が非ビューの実表の形だけ開く。束縛は autocommit と共有する `bind_merge_target_view` が、INSTEAD OF・自動更新可能性・指紋・基底表スキーマを共有 write txn から導く。基表トリガの扱いは変えない。ビュー元・部分クエリの元・EXPLAIN 系・DO ブロック・matview 対象は固定文言の `0A000` のまま。
 - テスト: `sql3976_txn_merge_view_target`。`sql3736_txn_merge` の拒否固定から `view-target` 行を外した。記録: `docs/design/explicit-transaction.md`「#3976 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ビュー元は #3973、残る拒否は #3691。
-- #3754（SQL-80）: 明示 Tx で DROP VIEW の前に Parse した `TRUNCATE <ビュー>` の種別判定を Bind・Execute へ繰り延べ、DROP 確定後の応答（`42P01`・後順位の表）と一致させた。詳細は `docs/design/explicit-transaction.md`。
+
+### #3754 DROP VIEW の前に Parse した TRUNCATE の SQLSTATE を DROP の確定後と揃える（SQL-80 のポインタ。親 #3533）
+
+- 明示 Tx で DROP VIEW の前に Parse した `TRUNCATE <ビュー>` の種別判定を Bind・Execute へ繰り延べ、DROP 確定後の応答（`42P01`・後順位の表）と一致させた。詳細は `docs/design/explicit-transaction.md`。
