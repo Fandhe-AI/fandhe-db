@@ -5781,3 +5781,11 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **テスト**: `sql3769_matrix`（DDL 4 種 × 入口 3 種 × 15 形をオラクルと比較し絶対値を固定・閉じた形・束縛ロール）、`sql3769_same_tx_names`（作成・削除・ROLLBACK・
   `ROLLBACK TO`・積み直し・COMMIT・他テナント）、`sql3769_cancel`（確認点の掃引）。拒否固定は受理に更新し、残る拒否の注記を #3691・#3533 へ付け替えた。
 - **対象外**: ビュー経由の更新（#3691）、PG17 の実機照合（#3698。close 済みのため今回は未実施）。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+## #3971 の実装記録（DDL 済みの Tx の `UPDATE ... FROM`・`DELETE ... USING` のビュー元。SQL-53・SQL-80 のポインタ。親 #3691）
+
+- 方式: 構文の段が #3769 の区間で共有 write txn のビュー定義・表スキーマから `DmlFromSource::View` を解決する。`check_view_read_shape` と `joined_dml_shape_allowed` が同じ `dml_sources_wired`（実表・1 表だけの単純形ビュー。`DmlFromSource` を網羅的に match）を共有し、ゲートが本体より広がらない。世代キャッシュには載せない（V4）。
+- 受理: 同じ Tx で作ったビュー・基表の列追加後のビュー・連鎖ビュー・WHERE つきビュー。DROP したビューは autocommit と同じ `42P01`。簡易クエリ・拡張クエリ（DDL の前後の Parse）とも、DDL を先に確定した世界と結果・件数・タグ・SQLSTATE が一致する。
+- 残る拒否（固定文言の `0A000`）: 評価後射影形・列別名つきビュー・matview、`EXPLAIN` 系のビュー元（#3691）、`removed`・`schema_changed`・guarded の Tx（#3533・#3784）。
+- トリガの扱いは変更なし（実行本体が発火する）。
+- テスト: `sql3971_txn_joined_dml_view_source`（オラクル・絶対値・ROLLBACK TO・拒否固定・3 テナント）。`sql3718`・`sql3735` の `view-source` の拒否行は受理側へ移した。

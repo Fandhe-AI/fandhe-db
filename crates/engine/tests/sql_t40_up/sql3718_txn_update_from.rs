@@ -3,7 +3,7 @@
 //!
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
-//! 事後の状態が一致することを固定する。拡張クエリ（Describe・Bind・Execute）も Issue #3827 で受理する。残る拒否（ビュー・removed・SCHEMA・
+//! 事後の状態が一致することを固定する。拡張クエリ（Describe・Bind・Execute）も Issue #3827 で受理する。残る拒否（removed・SCHEMA・
 //! guarded）は固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。
 
 use std::sync::Arc;
@@ -721,7 +721,7 @@ fn triggers_for_other_events_do_not_block_update_from() {
     }
 }
 
-// tracked: #3691, #3533, #3784
+// tracked: #3533, #3784
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -734,13 +734,6 @@ fn forms_that_stay_rejected_after_ddl() {
         Option<&'static str>,
     );
     let cases: &[Row] = &[
-        (
-            "view-source",
-            &["CREATE VIEW v AS SELECT id, body FROM u"],
-            "ALTER TABLE t ADD COLUMN extra TEXT",
-            "UPDATE t SET body = v.body FROM v WHERE t.id = v.id",
-            None,
-        ),
         (
             "removed",
             &[],

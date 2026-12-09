@@ -4,7 +4,7 @@
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
 //! 事後の状態が一致することを固定する。拡張クエリ（Describe・Bind・Execute）も Issue #3828 で受理する（Describe は
-//! 重ね見で列を導く）。トリガの発火は Issue #3980 で受理した（`sql3980_delete_using_triggers` と、本ファイルの比較）。残る拒否（ビュー・removed・
+//! 重ね見で列を導く）。トリガの発火は Issue #3980 で受理した（`sql3980_delete_using_triggers` と、本ファイルの比較）。残る拒否（removed・
 //! SCHEMA・guarded）は固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。
 
 use std::sync::Arc;
@@ -601,7 +601,7 @@ fn delete_triggers_fire_like_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3691, #3533, #3784
+// tracked: #3533, #3784
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -615,13 +615,6 @@ fn forms_that_stay_rejected_after_ddl() {
     );
     let del = "DELETE FROM t USING u WHERE t.id = u.id";
     let cases: &[Row] = &[
-        (
-            "view-source",
-            &["CREATE VIEW v AS SELECT id, body FROM u"],
-            ADD_EXTRA,
-            "DELETE FROM t USING v WHERE t.id = v.id",
-            None,
-        ),
         (
             "removed",
             &["CREATE SEQUENCE q"],

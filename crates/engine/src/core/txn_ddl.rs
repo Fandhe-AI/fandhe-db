@@ -433,8 +433,8 @@ pub(super) fn post_ddl_explain_dml_allowed(d: &crate::sql::explain_dml::ExplainD
     use crate::sql::explain_dml::ExplainDml;
     match d {
         ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
-        ExplainDml::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
-        ExplainDml::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
+        ExplainDml::UpdateFrom(v) => explain_dml_sources_are_tables(&v.sources),
+        ExplainDml::DeleteUsing(v) => explain_dml_sources_are_tables(&v.sources),
         // `MERGE` は元が実表の形だけ受理する（部分クエリの元は #3691。ビュー対象・ビュー元は構文で区別できず
         // `bind_merge_stmt_in_writer` が固定文言の `0A000` で拒否する）。
         ExplainDml::Merge(v) => {
@@ -618,9 +618,20 @@ fn check_simple_query_only_after_ddl(
     ))
 }
 
-/// `UPDATE ... FROM`・`DELETE ... USING` の source がすべて実表か（Issue #3718・#3735）。ビュー source は評価後の述語の畳み込みが確定済み
-/// カタログのビュー定義に依るため、DDL 済みの Tx では受理しない（構文の段の重ね見のゲートとの多重防御）。
-fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
+/// `UPDATE ... FROM`・`DELETE ... USING` の source のうち、DDL 済みの Tx で受理する形（実表・単純形ビュー）か（Issue #3971）。
+/// source の個数が 1 のときだけビュー source を受理する（ビューが単純形かどうかは束縛側が判定する）。解決は [`crate::sql::txn_overlay::with_view_reads`] の区間で共有 write txn の
+/// ビュー定義から行う。新しい変種は黙って受理しない（fail-closed）。
+fn dml_sources_wired(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
+    use crate::sql::allowlist::DmlFromSource;
+    let each = |s: &DmlFromSource| match s {
+        DmlFromSource::Table => true,
+        DmlFromSource::View(_) => sources.len() == 1,
+    };
+    sources.iter().all(each)
+}
+
+/// `EXPLAIN` の結合 DML の source が実表だけか。ビュー source は EXPLAIN 側が未結線のため閉じる（受け皿は #3691）。
+fn explain_dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
     sources
         .iter()
         .all(|s| matches!(s, crate::sql::allowlist::DmlFromSource::Table))
@@ -631,8 +642,8 @@ fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> b
 /// 結合 DML 以外は `false`。`removed`・`temp_routed` の判定は呼び出し元が行う。
 fn joined_dml_shape_allowed(session: &SessionState, parsed: &ParsedSql) -> bool {
     match parsed {
-        ParsedSql::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
-        ParsedSql::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
+        ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
+        ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
         ParsedSql::Merge(v) => match &v.source {
             crate::sql::allowlist::MergeSource::Table(_) => true,
             crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
@@ -1050,7 +1061,7 @@ pub(super) fn check_post_ddl_statement(
         // `_ => false` で拒否したまま（データ変更 CTE は Issue #3967 で下の腕が受理する）。
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => !removed,
         // Issue #3718: `UPDATE ... FROM` は、実表だけの形に限り簡易クエリで受理する。束縛（`execute_update_from_in_txn` が
-        // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。ビュー source・
+        // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。
         // 一時表だけの形（非永続の振り分け）は Issue #3970 で受理する（一時コアが一時 DB の上で束縛・実行し、永続カタログの
         // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は Issue #3979 で
         // 受理し、実行本体に任せる。拡張クエリも Issue #3827 で受理する（Describe は
@@ -2954,6 +2965,8 @@ fn view_read_shape_allowed(
         ParsedSql::Statement(stmt) => read_ok(stmt, true),
         ParsedSql::InsertSelect(v) => !is_view(v.table_name()) && read_ok(&v.query, false),
         ParsedSql::ExplainInsert(t) => insert_ok(t, false),
+        ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
+        ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
         ParsedSql::ExplainJson(inner) => view_read_shape_allowed(session, inner, is_view),
         ParsedSql::ExplainAnalyze(ea) => explain_ok(&ea.target, true),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
