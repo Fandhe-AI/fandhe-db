@@ -819,7 +819,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - **権限の再判定（V2）**: 表・索引の DDL の権限ゲート（`require_ddl`）はセッションの主体だけで決まりカタログを読まないため、
   write txn 上で再判定する意味がない。カタログに依存する `require_creation_target`（SCHEMA の権限）は、SCHEMA 配下の DDL を `0A000` のまま
   残すため結線していなかった。SCHEMA 配下の `CREATE TABLE` は #3607 で、writer を取った後に write txn 上で再判定する形で結線した（「#3607 の実装記録」）。束縛ロールの DDL 後の DML の権限は、DML を結線した時点で検証済み（#3724 の実装記録）。
-- 単独のテストバイナリ `tests/sql80_txn_ddl_deadline.rs`（時間依存のため束ねない）。時間の揺らぎでは結果が変わらない形にしてある。
+- 単独のテストバイナリ `tests/sql80_txn_ddl_deadline.rs`（時間依存のため束ねない）。走査 DDL は中断確認点（poll）の回数で位置を決め、その位置で Tx の期限が過ぎるまで待つ形で、1 回の実測時間に頼らない（#3756）。
 
 ### #3317 の実装記録（`ROLLBACK TO`・失敗からの復帰・接続断）
 

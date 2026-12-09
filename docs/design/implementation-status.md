@@ -3416,3 +3416,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 一時表・`public` が隠れた path の裸の名前は public の列で判定しない。Session 経路の表の読み取り失敗は握りつぶさず伝播する。
 - テスト: `sql3755_plpgsql_search_path_conflict`（順位・3 テナントの越境・DDL 済みの Tx のトリガ）。`sql3719`・`sql3739` の陽性対照を更新した。
 - 記録: `docs/design/plpgsql-subset.md`「`42702` の検出方式」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 式の最上位 FROM は #3636、権限ゲートとの順序は #3637、DDL 済みの Tx の `DO`・ルーチンは #3729。
+
+### #3756 走査 DDL の期限切れのテストを確認点の回数で決定的にする（SQL-80 のポインタ。親 #3533）
+
+- `scan_ddl_hits_the_transaction_deadline_mid_scan` は、較正で走査 DDL の総 poll 回数 K を数え（空表との比較で走査由来を確認）、本番 run では K/2 回目の poll で Tx の期限が過ぎるまで待つ。`54000`・復帰不可の `Failed`・走査途中での打ち切り・痕跡なしを、時間の較正なしで固定する。
+- `writer_wait_is_cut_by_the_transaction_remaining_time` は保持側の Tx に長い上限を与え、待機上限を明示して「writer 待機ではなく Tx の残り時間で切れた」ことに結び付けた（待ち時間の延長ではない）。`ddl_after_the_duration_limit_is_54000_and_leaves_nothing` は sleep の下限で決まるため変更なし。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 期限・中断の仕様変更（対応しない。テストだけの修正のため）。
