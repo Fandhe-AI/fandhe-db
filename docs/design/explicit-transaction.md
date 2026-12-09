@@ -769,9 +769,9 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   （`sql80_txn_table_ddl.rs`）で固定した
 - `ROLLBACK TO`: 本 Issue では暫定で `0A000`（名前付き・PL/pgSQL の内部 savepoint の両方）、DDL 後の `SAVEPOINT` は
   巻き戻し不能として登録していた。改訂 #3317: 下の「#3317 の実装記録」で巻き戻せるようにした
-- `ALTER TABLE` のうち Tx 内で今も拒否する形（何も適用しない。改訂 #3552: 制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE` の単独形は受理に変えた。行セキュリティの切替の単独形は #3316 で受理している。下記の #3552 の実装記録）。根拠は `alter_table_in_txn_target`（`sql/ddl.rs`）が `None` を返す形と、`into_validated_alter_table`（`sql/allowlist.rs`）の拒否で、`single_forms_still_rejected_in_a_transaction_and_their_mixes`・`multi_action_alter_with_unsupported_members_is_rejected_by_kind`・`multi_action_with_drop_expression_differs_between_shared_txn_and_autocommit` が固定する:
-  - 単独形（`0A000`）: `ALTER COLUMN ... DROP EXPRESSION`（`SET SCHEMA` は #4026 で受理）
-  - 複数アクション（`0A000`）: 制約の追加・削除・型変更・`DROP EXPRESSION`・行セキュリティの切替を含む形（自動コミットの複数アクションも、制約・型変更・行セキュリティの混在は `0A000`）
+- `ALTER TABLE` のうち Tx 内で今も拒否する形（何も適用しない。改訂 #3552: 制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE` の単独形は受理に変えた。行セキュリティの切替の単独形は #3316 で受理している。下記の #3552 の実装記録）。根拠は `alter_table_in_txn_target`（`sql/ddl.rs`）が `None` を返す形と、`into_validated_alter_table`（`sql/allowlist.rs`）の拒否で、`mixed_forms_still_rejected_in_a_transaction`・`multi_action_alter_with_unsupported_members_is_rejected_by_kind` が固定する:
+  - 単独形（`0A000`）: なし（`SET SCHEMA` は #4026、`ALTER COLUMN ... DROP EXPRESSION` は #3715 で受理）
+  - 複数アクション（`0A000`）: 制約の追加・削除・型変更・行セキュリティの切替を含む形（自動コミットの複数アクションも、制約・型変更・行セキュリティの混在は `0A000`）
   - 複数アクション（`42601`。構文検証が拒否。自動コミットと同じ）: `RENAME TO`・`RENAME COLUMN`・`SET SCHEMA` と他のアクションの混在（`SET SCHEMA` の単独形は受理）
   - `ALTER TABLE` 以外の形（`CREATE TABLE ... AS`・SCHEMA 配下の対象・一時表の DDL など）の受理状況は、「明示トランザクション内の DDL の方式」節の表を正とする（本節では重ねて列挙しない。既存行を処理する DDL の期限の検査点は #3314 で結線した）
 - 変更ログのオラクル試験: `FANDHE_CHANGE_LOG_ORACLE=1`（`--all-features`）で `sql_t40_up`・`sql_named`・`table_rls`・
@@ -4440,7 +4440,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **既知の差**: 同じ Tx で `CREATE SCHEMA`・`DROP SCHEMA` した後の SCHEMA 配下の DDL は既存のゲートで `0A000`（本 Issue では広げない。受け皿 #3533）。
 - **確認点**: `schema_alive_scan_1`・`set_schema_scan_1`・`ddl_final` などを `catalog/rename_interrupt_tests.rs` が SQL 層から固定する。
 - **テスト**: `tests/sql_t40_up/sql4026_schema_set_schema.rs`、`sql3747_matrix.rs`・`sql3552_txn_alter_constraints.rs`（拒否から受理へ更新）、`catalog/rename_interrupt_tests.rs`。
-- **対象外**: 移動後の参照の受理は #3782・#3693、matview・ビューが参照する表の移動は autocommit と同じ範囲、`DROP EXPRESSION` は #3715。wire の結合テストは未追加。
+- **対象外**: 移動後の参照の受理は #3782・#3693、matview・ビューが参照する表の移動は autocommit と同じ範囲、`DROP EXPRESSION` は #3715 で受理済み。wire の結合テストは未追加。
 
 ## #4027 の実装記録（SCHEMA 配下の表への `ADD COLUMN` の SERIAL・IDENTITY。SQL-80・TABLE-27・TABLE-24 のポインタ。親 #3699）
 
@@ -4649,9 +4649,9 @@ DDL は `CREATE INDEX`・`CREATE UNIQUE INDEX`・`DROP INDEX`・`DROP TABLE`・`
 | 権限なし（NoPriv）・USAGE のみ（NoDdlWithUsage） | ロール ID 2 |
 
 - 5 主体 × 各形（対象の有無・SCHEMA の有無・`IF EXISTS`）× {簡易・拡張} の応答は autocommit と一致する。
-- DDL 権限の無い主体は、SCHEMA が有る形のすべて（対象の表・索引の有無によらず）で同じ `42501`。権限の検査は未対応形（`DROP EXPRESSION`）の拒否より先に効く。
+- DDL 権限の無い主体は、SCHEMA が有る形のすべて（対象の表・索引の有無によらず）で同じ `42501`。権限の検査は未対応形の拒否より先に効く（#3715 以降の検査形は ENUM 型の列の追加）。
 - SCHEMA 自体が無い形は、権限の無い主体にも名前解決の応答（`3F000`）で、autocommit も同じ。自テナントの SCHEMA 名の有無の差であり、他テナントの情報ではない。扱いの判断は報告事項に残した。
-- DDL 権限のある主体の `DROP EXPRESSION` は Tx だけが固定文言の `0A000`（受け皿 #3715）。
+- DDL 権限のある主体の `DROP EXPRESSION` は #3715 で受理し、autocommit と同じ応答。
 
 ### 同じ Tx の `REVOKE` の後の `42501`（実測）
 
@@ -5733,3 +5733,12 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 
 - 混在・列挙外の形の残る拒否と `tracked: #3713` の全体の仕分け: #4155。最終の監査・突合: #4156。
 - Function（`DROP FUNCTION`）の受理: Tx 対応の UDF refresh の修正が前提。受け皿の Issue は未起票（要承認）。
+
+### #3715 の実装記録（Tx 内の ALTER COLUMN ... DROP EXPRESSION。SQL-80・TABLE-50 (3) のポインタ）
+
+- 受理範囲: 単独形・`IF EXISTS`・複数アクションの子・SCHEMA 配下の表。形式フィルタ（`alter_table_in_txn_target`・`multi_action_child_in_txn`）と SCHEMA の許可リスト（`schema_alter_shape_allowed`）へ足しただけで、適用の本体は autocommit と共有する（新しい catalog コードなし）。
+- 世代の bump と DDL 印は合流点が担い、冪等な no-op では立たない。SCHEMA 配下の USAGE・生存は既存の再判定が担う。
+- SQLSTATE は autocommit と一致する（`55000`・`42703`・`42P01`・`42809`）。ROLLBACK・`ROLLBACK TO`・失敗後の復帰で生成列に戻る。
+- 後続文（INSERT・UPDATE・拡張クエリ・参照列の DROP/RENAME/TYPE）は autocommit のオラクルと一致することを実測した。
+- テスト: `sql3715_txn_drop_expression.rs`（3 テナント含む）。拒否固定は ENUM 型の列の追加（`tracked: #3714`）へ付け替えた。
+- 対象外: `DROP EXPRESSION` 以外の生成列の ALTER。

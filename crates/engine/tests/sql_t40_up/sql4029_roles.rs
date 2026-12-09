@@ -165,27 +165,41 @@ fn ddl_principals_get_the_same_absence_codes() {
 
 /// 判定順: 権限の検査が未対応形の拒否より先。権限の無い主体には未対応形も `42501`（形の有無を返さない）。
 /// DDL 権限のある主体では Tx だけが固定文言で拒否し、autocommit は別の応答になる。
-// tracked: #3715
+// tracked: #3714
 #[test]
 fn permission_check_precedes_unsupported_alter_form() {
+    let sql = "ALTER TABLE s.t ADD COLUMN m s.mood";
+    for who in ALL {
+        for entry in [Entry::Simple, Entry::Ext] {
+            let got = in_tx(who, sql, entry);
+            if has_ddl(who) {
+                assert!(got.starts_with("0A000"), "{who:?} {entry:?}: {got}");
+                assert_ne!(autocommit(who, sql), got, "{who:?} {entry:?}");
+            } else {
+                assert_eq!(got, DENIED, "{who:?} {entry:?}");
+                assert_eq!(autocommit(who, sql), DENIED);
+            }
+        }
+    }
+}
+
+/// `DROP EXPRESSION`（Issue #3715）は Tx でも受理され、全主体・全入口で autocommit と同じ応答になる
+/// （権限の無い主体は `42501` が先）。
+#[test]
+fn drop_expression_matches_autocommit_for_every_principal() {
     let sql = "ALTER TABLE s.t ALTER COLUMN body DROP EXPRESSION";
     for who in ALL {
         for entry in [Entry::Simple, Entry::Ext] {
             let got = in_tx(who, sql, entry);
             if has_ddl(who) {
                 assert_eq!(
-                    got,
-                    "0A000: not supported inside an explicit transaction: this ALTER TABLE action is not supported inside a transaction block yet",
+                    got, "55000: column is not a stored generated column",
                     "{who:?} {entry:?}"
-                );
-                assert_eq!(
-                    autocommit(who, sql),
-                    "55000: column is not a stored generated column"
                 );
             } else {
                 assert_eq!(got, DENIED, "{who:?} {entry:?}");
-                assert_eq!(autocommit(who, sql), DENIED);
             }
+            assert_eq!(autocommit(who, sql), got, "{who:?} {entry:?}");
         }
     }
 }

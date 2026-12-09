@@ -300,10 +300,10 @@ fn map_set_schema_target_missing(e: crate::catalog::CatalogError) -> SqlSurfaceE
 
 /// SCHEMA 配下の表への `ALTER TABLE` のうち Tx 内で受理する形か（Issue #3747。SQL-80・TABLE-27 のポインタ）。
 ///
-/// 正の許可リストで、列単位のアクション（ENUM 型の列の追加を除く。SERIAL・IDENTITY は Issue #4027）・単独の制約の追加・
+/// 正の許可リストで、列単位のアクション（`DROP EXPRESSION` を含み、ENUM 型の列の追加を除く。SERIAL・IDENTITY は Issue #4027）・単独の制約の追加・
 /// 単独の `RENAME COLUMN`・非 ENUM の `ALTER COLUMN TYPE`（Issue #4024）・単独の `RENAME TO`・
 /// `DROP CONSTRAINT`（Issue #4025）だけを受理する。`SET SCHEMA` は専用の入口が先に受理する（Issue #4026）ため
-/// ここでは到達しない。`DROP EXPRESSION`・ENUM 型への変更は偽（固定文言の `0A000`。
+/// ここでは到達しない。ENUM 型への変更は偽（固定文言の `0A000`。
 /// 受け皿は ENUM 型の列が #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
 fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;
@@ -314,7 +314,8 @@ fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable)
             | A::AlterColumnSetNotNull(_)
             | A::AlterColumnDropNotNull(_)
             | A::AlterColumnSetDefault(_)
-            | A::AlterColumnDropDefault(_) => true,
+            | A::AlterColumnDropDefault(_)
+            | A::AlterColumnDropExpression(_) => true,
             _ => false,
         }
     }
@@ -2493,7 +2494,7 @@ impl EngineCore {
                     ));
                 };
                 // Issue #3747: SCHEMA 配下の表は正の許可リストの形だけ受理する（writer を取る前に固定文言の `0A000`。
-                // 対象の有無で応答を変えない。受け皿は ENUM 型の列が #3714・DROP EXPRESSION が #3715・列アクション以外の複数アクションが #3533）。
+                // 対象の有無で応答を変えない。受け皿は ENUM 型の列が #3714・列アクション以外の複数アクションが #3533）。
                 let in_schema = is_schema_key(table_name);
                 if in_schema && !schema_alter_shape_allowed(stmt) {
                     return Err(schema_scoped_ddl_unsupported());

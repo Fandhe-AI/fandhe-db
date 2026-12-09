@@ -829,32 +829,37 @@ fn multi_action_alter_with_unsupported_members_is_rejected_by_kind() {
     }
 }
 
-/// `DROP EXPRESSION` を含む複数アクションは、自動コミットでは受理され（構文検証が通し、本体が実装されている）、
-/// 共有 write txn の許可リスト（`multi_action_child_in_txn`）の外のため `0A000` で拒否される（何も適用しない）。
-// intentional: docs/design/explicit-transaction.md
+/// `DROP EXPRESSION` を含む複数アクションは、共有 write txn でも受理され、COMMIT 後の状態が自動コミットと一致する（Issue #3715）。
 #[test]
-fn multi_action_with_drop_expression_differs_between_shared_txn_and_autocommit() {
-    let (core, _g) = new_core("sql3552-multi-dropexpr");
-    auto(
-        &core,
-        "alice",
-        "CREATE TABLE gt (id BIGINT PRIMARY KEY, g BIGINT GENERATED ALWAYS AS (id + 1) STORED)",
-    );
+fn multi_action_with_drop_expression_matches_autocommit() {
     let sql = "ALTER TABLE gt ADD COLUMN x TEXT, ALTER COLUMN g DROP EXPRESSION";
+    let make = |label: &str| {
+        let (core, g) = new_core(label);
+        auto(
+            &core,
+            "alice",
+            "CREATE TABLE gt (id BIGINT PRIMARY KEY, g BIGINT GENERATED ALWAYS AS (id + 1) STORED)",
+        );
+        (core, g)
+    };
+    let (core, _g) = make("sql3552-multi-dropexpr");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     tx_ok(&core, &mut session, &mut txn, "BEGIN");
-    assert_eq!(tx_code(&core, &mut session, &mut txn, sql), "0A000");
-    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    auto(&core, "alice", sql);
+    tx_ok(&core, &mut session, &mut txn, sql);
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    let (oracle, _g2) = make("sql3552-multi-dropexpr-oracle");
+    auto(&oracle, "alice", sql);
+    for c in [&core, &oracle] {
+        auto(c, "alice", "INSERT INTO gt (id, g, x) VALUES (1, 77, 'a')");
+    }
 }
 
-/// 共有 write txn（明示・暗黙 Tx）で今も拒否する `ALTER TABLE` の単独形（`ALTER COLUMN ... DROP
-/// EXPRESSION`。`SET SCHEMA` は #4026 で受理）と、`SET SCHEMA`・行セキュリティの切替を含む複数アクションの SQLSTATE を固定する（設計記録の
+/// 共有 write txn（明示・暗黙 Tx）で今も拒否する `ALTER TABLE` の複数アクションのうち、`SET SCHEMA`・行セキュリティの切替を含む複数アクションの SQLSTATE を固定する（設計記録の
 /// 拒否一覧の根拠。行セキュリティの切替の単独形は #3316 で受理しており、ここには含めない）。
 // intentional: docs/design/explicit-transaction.md
 #[test]
-fn single_forms_still_rejected_in_a_transaction_and_their_mixes() {
+fn mixed_forms_still_rejected_in_a_transaction() {
     let (core, _g) = new_core("sql3552-single-rejected");
     auto(
         &core,
@@ -862,7 +867,6 @@ fn single_forms_still_rejected_in_a_transaction_and_their_mixes() {
         "CREATE TABLE gt (id BIGINT PRIMARY KEY, g BIGINT GENERATED ALWAYS AS (id + 1) STORED)",
     );
     for (sql, code) in [
-        ("ALTER TABLE gt ALTER COLUMN g DROP EXPRESSION", "0A000"),
         ("ALTER TABLE gt ADD COLUMN x TEXT, SET SCHEMA s", "42601"),
         (
             "ALTER TABLE gt ADD COLUMN x TEXT, ENABLE ROW LEVEL SECURITY",
