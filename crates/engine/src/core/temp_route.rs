@@ -899,6 +899,51 @@ impl EngineCore {
         overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
         gate_reached: &std::cell::Cell<bool>,
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
+        // Issue #3769: DDL 済みの Tx（点照会の窓口がある区間）は、解析の区間だけビュー・matview の定義を write txn から読み、
+        // 定義を返した文は write txn に結線済みの形だけ通す（簡易クエリと同じ判定。それ以外は従来の固定文言の `0A000`）。
+        if overlay_probe.is_none() {
+            return self.parse_sql_prepared_in_session_plain(
+                session,
+                sql,
+                declared,
+                read_snap,
+                overlay_probe,
+                gate_reached,
+            );
+        }
+        let (result, expanded) = crate::sql::txn_overlay::with_view_reads(&self.storage, || {
+            self.parse_sql_prepared_in_session_plain(
+                session,
+                sql,
+                declared,
+                read_snap,
+                overlay_probe,
+                gate_reached,
+            )
+        });
+        if expanded {
+            let prepared = result?;
+            let plain = matches!(prepared.route, PreparedRoute::Plain);
+            if !plain {
+                return Err(crate::catalog::view_read_after_ddl_unsupported());
+            }
+            super::txn_ddl::check_view_read_shape(session, &prepared.dummy_parsed, &|name| {
+                self.is_view_overlaid(name)
+            })?;
+            return Ok(prepared);
+        }
+        result
+    }
+
+    fn parse_sql_prepared_in_session_plain(
+        &self,
+        session: &SessionState,
+        sql: &str,
+        declared: &[Option<crate::sql::params::DeclaredParamType>],
+        read_snap: Option<super::PathSnap<'_>>,
+        overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        gate_reached: &std::cell::Cell<bool>,
+    ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let temp = session.temp_tables();
         if temp.is_empty() {
             return self.parse_sql_prepared_for_tenant_in_session(
@@ -1105,6 +1150,30 @@ impl EngineCore {
             session,
             prepared.base_tokens(),
         )?;
+        // Issue #3769: 束縛・再解決の区間だけビュー・matview の定義を write txn から読み、定義を返した文は
+        // 簡易クエリと同じ形の判定を通す（それ以外は従来の固定文言の `0A000`）。
+        let (result, expanded) = crate::sql::txn_overlay::with_view_reads(&self.storage, || {
+            self.bind_prepared_in_txn_body(session, txn, prepared, values, refresh)
+        });
+        if expanded {
+            let parsed = result?;
+            super::txn_ddl::check_view_read_shape(session, &parsed, &|name| {
+                self.is_view_overlaid(name)
+            })?;
+            return Ok(parsed);
+        }
+        result
+    }
+
+    /// [`Self::bind_prepared_in_txn_unscrubbed`] の本体（重ね見は呼び出し元が張る）。
+    fn bind_prepared_in_txn_body(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        values: &[Option<Vec<u8>>],
+        refresh: bool,
+    ) -> Result<ParsedSql, SqlSurfaceError> {
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         // Tx の版を持つ文・DDL 済みの Tx は、Tx の版の照合つきで解決し直してから束縛する
         // （版が食い違う文は再 Parse して公告済みの内容と照合する）。
@@ -1261,6 +1330,14 @@ impl EngineCore {
                 &prepared.dummy_parsed,
                 &prepared.literal_skip,
             ) {
+                if let Some(stamp) = prepared.path_stamp.as_mut() {
+                    stamp.columns = r.ok();
+                }
+            }
+            // Issue #3975: DDL 済みの Tx の永続ビュー書き込みの基準列も、writer 導出の結果で上書きする（同じ理由）。
+            if let Some(r) =
+                self.describe_view_write_in_txn_writer(session, txn, &prepared.dummy_parsed)
+            {
                 if let Some(stamp) = prepared.path_stamp.as_mut() {
                     stamp.columns = r.ok();
                 }

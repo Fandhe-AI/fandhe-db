@@ -653,9 +653,7 @@ fn expiry_inside_a_create_transaction_never_succeeds_and_leaves_no_trace() {
     assert_eq!(texts(&core, "alice", READ_MV), before);
 }
 
-/// DDL を積んだ後の matview の読み取りは `0A000` で拒否される（設計記録の記述を `check_post_ddl_statement` の
-/// 実装と照合する。受け皿は #3533）。
-// tracked: #3533
+/// DDL を積んだ後の確定済みの matview の読み取りは受理される（matview の葉は write txn 上の実体を読み手の文脈で読む。#3769）。
 #[test]
 fn matview_read_after_ddl_in_a_transaction_follows_the_post_ddl_rules() {
     let (core, _g) = new_core("s80-mv-read-after-ddl");
@@ -673,8 +671,8 @@ fn matview_read_after_ddl_in_a_transaction_follows_the_post_ddl_rules() {
         .map(|_| "ok")
         .unwrap_or_else(|e| e.wire_code());
     assert_eq!(
-        code, "0A000",
-        "a matview read after DDL in the same transaction is rejected (check_post_ddl_statement)"
+        code, "ok",
+        "a matview read after DDL in the same transaction is accepted (check_view_read_shape)"
     );
 }
 
@@ -1121,7 +1119,7 @@ fn ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table
         ),
         ("drop matview as table", &["DROP TABLE mv"], &["42809"]),
         ("drop matview as view", &["DROP VIEW mv"], &["42809"]),
-        ("read the matview", &["SELECT body FROM mv"], &["42P01"]),
+        ("read the matview", &["SELECT body FROM mv"], &["ok"]),
         (
             "write the matview",
             &["INSERT INTO mv (body) VALUES ('x') USING OPERATION_ID 'p-1'"],

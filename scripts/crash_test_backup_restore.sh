@@ -37,7 +37,10 @@ if ! [[ "${ITERATIONS}" =~ ^[0-9]+$ ]] || [ "${ITERATIONS}" -lt 1 ]; then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${REPO_ROOT}/target/release/wire-server"
+# 検査対象のバイナリの用意（既定は cargo build。CI は FANDHE_DB_PREBUILT_BIN_DIR で共有ビルドを使う）
+# shellcheck source=crash_test_bin.sh
+source "${REPO_ROOT}/scripts/crash_test_bin.sh" || { echo "ERROR: cannot load crash_test_bin.sh" >&2; exit 1; }
+BIN="${CRASH_BIN_DIR}/wire-server"
 CLIENT="${REPO_ROOT}/scripts/crash_test_backup_restore_client.py"
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -46,7 +49,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 echo "building wire-server (release)"
-if ! (cd "${REPO_ROOT}" && cargo build --release -p fandhe-db-wire-server --bin wire-server); then
+if ! crash_bin_build --release -p fandhe-db-wire-server --bin wire-server; then
   echo "ERROR: failed to build wire-server" >&2
   exit 1
 fi

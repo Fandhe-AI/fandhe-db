@@ -255,9 +255,9 @@ fn rollback_after_body_reads_leaves_the_committed_catalog_unchanged() {
 /// 生きているビューを本体が読む形（同じ Tx で無関係な DDL を積んだ後）と、同じ Tx で作ったビューを読む形は、DDL 済みの Tx では
 /// 受理しない（ビュー経由の読み取りの重ね見が無いため。比較対象の世界は受理する）。生きているビューは固定文言の `0A000`、
 /// 同じ Tx で作ったビューは確定済みカタログに無く `42P01`。いずれも Tx は `Failed` で部分適用を残さない。
-/// 受け皿は #3769（ビュー経由の読み取りと同じ Tx で作ったビューの名前解決の受理）。
+/// 受け皿は #3533（トリガ本体・ルーチン本体の解析でのビュー読み取りの受理）。
 #[test]
-// tracked: #3769
+// tracked: #3533
 fn live_view_read_in_body_after_ddl_stays_rejected() {
     let pre = [
         "CREATE TABLE vsrc (k INTEGER)",

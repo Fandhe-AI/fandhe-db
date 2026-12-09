@@ -291,7 +291,6 @@ fn three_tenants_never_see_each_others_rows_after_drop() {
 }
 
 #[test]
-// tracked: #3533
 fn references_to_dropped_objects_use_the_same_sqlstate_as_autocommit() {
     let (core, _guard) = new_core("sql3549-sqlstate");
     seed(&core);
@@ -307,7 +306,7 @@ fn references_to_dropped_objects_use_the_same_sqlstate_as_autocommit() {
         "2BP01"
     );
     tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
-    // CASCADE の後: 消えたビューは 42P01、消えていないビューは従来どおり 0A000。
+    // CASCADE の後: 消えたビューは 42P01、消えていないビューは読める（alice の 2 行）。
     begin(&core, "alice", &mut session, &mut txn);
     tx_ok(
         &core,
@@ -351,8 +350,8 @@ fn references_to_dropped_objects_use_the_same_sqlstate_as_autocommit() {
         "DROP TABLE t CASCADE",
     );
     assert_eq!(
-        tx_code(&core, "alice", &mut session, &mut txn, "SELECT id FROM vu"),
-        "0A000"
+        tx_rows(&core, "alice", &mut session, &mut txn, "SELECT id FROM vu"),
+        2
     );
     tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
     // 消した表への INSERT・SELECT は 42P01。

@@ -3409,4 +3409,43 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `table42_matview_session_settings`（`row_security`・文の期限・`TimeZone` を、実行者と注入集合の並びを入れ替えて固定）。
 - 観測: 他テナントの行・評価の成否は実行者の応答に現れない。`TimeZone` だけが実行者の文脈と他文脈で束縛が食い違う。
 - 記録: `docs/design/matview-materialization-boundary.md`「#3753」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 修正と実行境界の設計・他テナントの負荷は #3632。
+
+### #3755 PL/pgSQL 本体の FROM が search_path で SCHEMA の表へ解決されるときの 42702 を検出する（SQL-80 のポインタ。親 #3533）
+
+- `42702` 検査が、本体の文と同じ読み取り源・順序（`search_path` 解決 → 修飾名解決）で関係名を解いてから表の列を引く。トリガ本体・`DO`・ルーチンの全経路で、順位に従った表の列で判定する。
+- 一時表・`public` が隠れた path の裸の名前は public の列で判定しない。Session 経路の表の読み取り失敗は握りつぶさず伝播する。
+- テスト: `sql3755_plpgsql_search_path_conflict`（順位・3 テナントの越境・DDL 済みの Tx のトリガ）。`sql3719`・`sql3739` の陽性対照を更新した。
+- 記録: `docs/design/plpgsql-subset.md`「`42702` の検出方式」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 式の最上位 FROM は #3636、権限ゲートとの順序は #3637、DDL 済みの Tx の `DO`・ルーチンは #3729。
+
+### #3756 走査 DDL の期限切れのテストを確認点の回数で決定的にする（SQL-80 のポインタ。親 #3533）
+
+- `scan_ddl_hits_the_transaction_deadline_mid_scan` は、較正で走査 DDL の総 poll 回数 K を数え（空表との比較で走査由来を確認）、本番 run では K/2 回目の poll で Tx の期限が過ぎるまで待つ。`54000`・復帰不可の `Failed`・走査途中での打ち切り・痕跡なしを、時間の較正なしで固定する。
+- `writer_wait_is_cut_by_the_transaction_remaining_time` は保持側の Tx に長い上限を与え、待機上限を明示して「writer 待機ではなく Tx の残り時間で切れた」ことに結び付けた（待ち時間の延長ではない）。`ddl_after_the_duration_limit_is_54000_and_leaves_nothing` は sleep の下限で決まるため変更なし。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 期限・中断の仕様変更（対応しない。テストだけの修正のため）。
+
+### #3769 DDL 済みの Tx でビュー経由の読み取りと同じ Tx で作った matview・ビューの名前解決を受理する（SQL-80 のポインタ。親 #3533）
+
+- 版表の差分で Tx が作成・置き換えたビュー・matview の定義だけを write txn から重ね、解析・Describe の区間に限って読み取り源にする。定義を返した文は `check_view_read_shape` の許可形（最上位の単一の読み取り・`INSERT ... SELECT` の内側・`EXPLAIN [ANALYZE]`）だけ通し、他は従来の固定文言の `0A000`。
+- テスト: `sql3769_matrix`・`sql3769_same_tx_names`・`sql3769_cancel`。拒否固定の既存テストは受理に更新し、残る拒否の注記を #3691・#3533 へ付け替えた。
+- 記録: `docs/design/explicit-transaction.md`「#3769 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ビュー経由の更新は #3691、副問い合わせ・集合演算・VERBOSE・本体の読み取りは #3533。
+
+### #3971 DDL 済みの Tx で `UPDATE ... FROM`・`DELETE ... USING` のビュー元を受理する（SQL-53・SQL-80 のポインタ。親 #3691）
+
+- `dml_sources_are_tables` を、実表・単純形ビューを列挙する `dml_sources_wired` へ置き換えた。ビュー定義は #3769 の区間で write txn から読み、確定済みカタログを黙って読む経路は作らない。EXPLAIN 系・評価後射影形・matview・`removed`・SCHEMA・guarded は固定文言の `0A000` のまま。
+- テスト: `sql3971_txn_joined_dml_view_source`。記録: `docs/design/explicit-transaction.md`「#3971 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### #3974 DDL 済みの Tx で単純形ビューへの `INSERT`・`UPDATE`・`DELETE` を簡易クエリで受理する（SQL-80・TABLE-43 のポインタ。親 #3691）
+
+- 解析の段は #3769 の区間、実行の段は共有 write txn を読み取り源にし、`post_ddl_checked` の印を持つ文だけ許可リストが通す。DDL 済みの Tx は指紋を 1 回だけ照合し、`55P03` の再試行を起こさない。INSTEAD OF トリガを持つビュー・拡張クエリ・`removed`・`schema_changed`・guarded・本体は固定文言の `0A000` のまま。
+- テスト: `sql3974_matrix`・`sql3974_rejections`・`sql3974_rewind`・`sql3974_tenants`・`sql3974_triggers`。記録: `docs/design/explicit-transaction.md`「#3974 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 拡張クエリ・INSTEAD OF の発火・結合 DML のビュー対象は #3691。
+
+### #3975 DDL 済みの Tx で単純形ビューへの `INSERT`・`UPDATE`・`DELETE` を拡張クエリで受理する（SQL-80・TABLE-43 のポインタ。親 #3691）
+
+- Describe の 3 経路と Parse の基準列を、INSTEAD OF トリガ・ビュー定義・基表スキーマとも共有 write txn から導く形にそろえ（`describe_view_write`）、`simple_query_only_after_ddl_form` を `false` に戻した。writer を返さない Tx・INSTEAD OF のビューは固定文言の `0A000` のまま。
+- テスト: engine・wire-server の `sql3975_txn_view_write_extended`、`sql3974_matrix`・`sql3769_matrix` の拡張クエリの入口。記録: `docs/design/explicit-transaction.md`「#3975 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: INSTEAD OF の発火・結合 DML のビュー対象は #3691。
+
+### #3976 DDL 済みの Tx でビューを対象にする `MERGE` を受理する（SQL-79・TABLE-43・SQL-80 のポインタ。親 #3691）
+
+- 解析のゲートは対象がビューかつ元が非ビューの実表の形だけ開く。束縛は autocommit と共有する `bind_merge_target_view` が、INSTEAD OF・自動更新可能性・指紋・基底表スキーマを共有 write txn から導く。基表トリガの扱いは変えない。ビュー元・部分クエリの元・EXPLAIN 系・DO ブロック・matview 対象は固定文言の `0A000` のまま。
+- テスト: `sql3976_txn_merge_view_target`。`sql3736_txn_merge` の拒否固定から `view-target` 行を外した。記録: `docs/design/explicit-transaction.md`「#3976 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ビュー元は #3973、残る拒否は #3691。
 - #3754（SQL-80）: 明示 Tx で DROP VIEW の前に Parse した `TRUNCATE <ビュー>` の種別判定を Bind・Execute へ繰り延べ、DROP 確定後の応答（`42P01`・後順位の表）と一致させた。詳細は `docs/design/explicit-transaction.md`。

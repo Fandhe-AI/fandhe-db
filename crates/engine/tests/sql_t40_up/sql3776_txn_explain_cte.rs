@@ -316,20 +316,22 @@ fn removed_state_stays_fixed_0a000_regardless_of_existence() {
     assert_eq!(e.0, "42P01");
 }
 
-// tracked: #3769
+/// 評価後射影形ビューを入力にする読み取りは DDL 済みの Tx でも読め、`EXPLAIN` 系は autocommit と同じ `42601`。
 #[test]
-fn view_inputs_stay_fixed_0a000() {
+fn view_inputs_follow_autocommit_after_ddl() {
     let (core, _g) = seeded("sql3776-view");
     auto(
         &core,
         "alice",
         "CREATE VIEW v AS SELECT id, n FROM t ORDER BY n LIMIT 2",
     );
-    let mut seen = Vec::new();
-    for sql in [
-        "SELECT id FROM v ORDER BY id",
-        "EXPLAIN SELECT id FROM v ORDER BY id",
-        "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) SELECT id FROM v ORDER BY id",
+    for (sql, want) in [
+        ("SELECT id FROM v ORDER BY id", None),
+        ("EXPLAIN SELECT id FROM v ORDER BY id", Some("42601")),
+        (
+            "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) SELECT id FROM v ORDER BY id",
+            Some("42601"),
+        ),
     ] {
         let mut s2 = ddl_session();
         let mut t2 = core.new_session_transaction();
@@ -340,12 +342,13 @@ fn view_inputs_stay_fixed_0a000() {
             &mut t2,
             "ALTER TABLE t ADD COLUMN extra TEXT",
         );
-        let e = tx_obs(&core, &mut s2, &mut t2, sql).expect_err(sql);
-        assert_eq!(e.0, "0A000", "{sql}");
-        seen.push(e.1);
+        match (tx_obs(&core, &mut s2, &mut t2, sql), want) {
+            (Ok(_), None) => {}
+            (Err(e), Some(code)) => assert_eq!(e.0, code, "{sql}"),
+            (other, _) => panic!("{sql}: {other:?}"),
+        }
         let _ = tx(&core, "alice", &mut s2, &mut t2, "ROLLBACK");
     }
-    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
 }
 
 #[test]

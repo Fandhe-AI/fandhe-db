@@ -19351,18 +19351,42 @@ impl TableLookup for Storage {
     /// 委譲し、`CatalogError` は [`table_lookup_error`] で SQL 表層の契約へ
     /// 写像する（TABLE-18・SQL-23・TASK-205、Issue #909）。
     fn view_definition(&self, name: &str) -> std::result::Result<Option<ViewDef>, SqlSurfaceError> {
+        use crate::sql::txn_overlay::{overlay_view_read, ViewRead};
+        // Issue #3769: 開いた区間（`with_view_reads`）は、Tx が作成・置き換えたビューを write txn の定義から、
+        // 触っていないビューを確定済みの定義（write txn と同一）から返す。
+        match overlay_view_read(self, name) {
+            ViewRead::Overlay(def) => {
+                if def.is_some() {
+                    crate::sql::txn_overlay::mark_view_expanded(self);
+                }
+                return Ok(def);
+            }
+            ViewRead::Confirmed => {
+                let def = Storage::view_definition(self, name).map_err(table_lookup_error)?;
+                if def.is_none() {
+                    return Ok(None);
+                }
+                if crate::sql::txn_overlay::overlay_view_absent(self, name) {
+                    return Ok(None);
+                }
+                if crate::sql::txn_overlay::confirmed_view_readable(self) {
+                    crate::sql::txn_overlay::mark_view_expanded(self);
+                    return Ok(def);
+                }
+                return Err(view_read_after_ddl_unsupported());
+            }
+            ViewRead::NotActive | ViewRead::Closed => {}
+        }
         let def = Storage::view_definition(self, name).map_err(table_lookup_error)?;
         // SQL-80・Issue #3313: DDL を積んだ Tx の区間では、ビュー本体（確定済みカタログ）が Tx 内の表の形と
-        // 食い違いうるため、ビュー経由の読みは受け皿（#3311）まで `0A000`（fail-closed。文言に名前を含めない）。
+        // 食い違いうるため、ビュー経由の読みは `0A000`（fail-closed。文言に名前を含めない）。
         if def.is_some() && crate::sql::txn_overlay::overlay_active(self) {
             // Issue #3549: 同じ Tx で（`DROP TABLE ... CASCADE` 等により）削除済みのビューは、DDL を積んでいない Tx の
             // DROP 後と同じく「無い」として返す（呼び出し元が表として引き直し、`42P01`）。判定できない形は `0A000`。
             if crate::sql::txn_overlay::overlay_view_absent(self, name) {
                 return Ok(None);
             }
-            return Err(SqlSurfaceError::transaction_feature_not_supported(
-                "reading a view after DDL inside a transaction block is not supported yet",
-            ));
+            return Err(view_read_after_ddl_unsupported());
         }
         Ok(def)
     }
@@ -19437,13 +19461,59 @@ impl TableLookup for Storage {
         &self,
         name: &str,
     ) -> std::result::Result<Option<Vec<ColumnDef>>, SqlSurfaceError> {
-        match self.materialized_view_definition(name) {
-            Ok(def) => Ok(def.map(|d| d.columns)),
-            // 識別子として不正な名前は matview ではない（表の照会と同じく存在しない扱い）。
-            Err(CatalogError::Invalid(_)) => Ok(None),
-            Err(other) => Err(table_lookup_error(other)),
+        // Issue #3769: 開いた区間は、Tx が作成・置き換え・削除した matview を write txn の定義から返す。
+        if let Some(cols) = crate::sql::txn_overlay::overlay_matview_columns(self, name) {
+            if cols.is_some() {
+                crate::sql::txn_overlay::mark_view_expanded(self);
+            }
+            return Ok(cols);
         }
+        // 開いた区間で Tx が触っていない確定済み matview は、`view_definition` と同じく削除済みか・読めるかを判定する。
+        if matches!(
+            crate::sql::txn_overlay::overlay_view_read(self, name),
+            crate::sql::txn_overlay::ViewRead::Confirmed
+        ) {
+            let def = match self.materialized_view_definition(name) {
+                Ok(def) => def,
+                Err(CatalogError::Invalid(_)) => return Ok(None),
+                Err(other) => return Err(table_lookup_error(other)),
+            };
+            if def.is_none() || crate::sql::txn_overlay::overlay_view_absent(self, name) {
+                return Ok(None);
+            }
+            if crate::sql::txn_overlay::confirmed_view_readable(self) {
+                crate::sql::txn_overlay::mark_view_expanded(self);
+                return Ok(def.map(|d| d.columns));
+            }
+            return Err(view_read_after_ddl_unsupported());
+        }
+        let closed = matches!(
+            crate::sql::txn_overlay::overlay_view_read(self, name),
+            crate::sql::txn_overlay::ViewRead::Closed
+        );
+        let def = match self.materialized_view_definition(name) {
+            Ok(def) => def,
+            // 識別子として不正な名前は matview ではない（表の照会と同じく存在しない扱い）。
+            Err(CatalogError::Invalid(_)) => return Ok(None),
+            Err(other) => return Err(table_lookup_error(other)),
+        };
+        // 重ね見はあるが区間が開いていない（`Closed`）形は、`view_definition` と同じく fail-closed:
+        // 確定済みの列定義は Tx 内の表の形と食い違いうるため返さない（削除済みと判定できれば「無い」）。
+        if closed && def.is_some() {
+            if crate::sql::txn_overlay::overlay_view_absent(self, name) {
+                return Ok(None);
+            }
+            return Err(view_read_after_ddl_unsupported());
+        }
+        Ok(def.map(|d| d.columns))
     }
+}
+
+/// DDL を積んだ Tx で、ビュー読み取りを開いていない区間のビュー展開の固定文言の `0A000`（名前を含めない）。
+pub(crate) fn view_read_after_ddl_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::transaction_feature_not_supported(
+        "reading a view after DDL inside a transaction block is not supported yet",
+    )
 }
 
 /// 具体化 CTE の本文が読む表の、具体化結果では再現できない列の性質
@@ -21061,6 +21131,15 @@ pub(crate) fn required_key_index_names_with(
             .map(|fk| crate::key_index::index_name_for_columns(fk.columns())),
     );
     Ok(names)
+}
+
+/// [`relation_revision::changed_relation_revisions_in_write_txn`] の窓口（`sql::txn_overlay` 用）。
+pub(crate) fn changed_relation_revisions(
+    write_txn: &redb::WriteTransaction,
+    committed: &redb::ReadTransaction,
+    limit: usize,
+) -> Result<Option<Vec<String>>> {
+    relation_revision::changed_relation_revisions_in_write_txn(write_txn, committed, limit)
 }
 
 /// 書き込みトランザクション `write_txn` 内で世代が確定済みスナップショット

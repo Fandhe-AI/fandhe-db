@@ -1667,7 +1667,14 @@ fn foreign_schema_tables_look_missing_at_interrupt_implicit_and_copy() {
         assert_eq!(a.len(), 10, "{name}: every entry is observed");
         // 陽性対照: alice 自身の同形の表なら全入口で通る（`interrupt N` は本体の途中で中断しうるので `57014` も許す）。
         for (what, r) in observe(&own, search_path) {
-            if what.starts_with("interrupt") {
+            // `from_bob` の変数 `x` は alice 自身の `hidden.secret` の列と衝突する（Issue #3755）。
+            let clash = name.starts_with("from_");
+            if clash {
+                let ok = r
+                    .as_ref()
+                    .is_err_and(|(c, _)| *c == "42702" || *c == "57014");
+                assert!(ok, "{name}/{what} (own): {r:?} must clash (42702)");
+            } else if what.starts_with("interrupt") {
                 assert!(
                     r == Ok(()) || r == timeout,
                     "{name}/{what} (own): {r:?} must pass or time out"

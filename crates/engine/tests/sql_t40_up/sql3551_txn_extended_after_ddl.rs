@@ -1650,11 +1650,9 @@ fn extended_insert_select_inner_forms_after_ddl_follow_simple_query() {
     }
 }
 
-/// 評価後射影形でない単純形ビュー経由の内側は、DDL 済みの Tx の拡張クエリも簡易クエリも、解析の段の重ね見のゲートが
-/// 閉じたまま `0A000`（拒否だけを固定する。オラクルは受理。受け皿 #3769）。
-// tracked: #3769
+/// 評価後射影形でない単純形ビュー経由の内側は、DDL 済みの Tx の拡張クエリも簡易クエリも受理する（2 行を挿入）。
 #[test]
-fn extended_insert_select_view_inner_after_ddl_stays_rejected_like_simple_query() {
+fn extended_insert_select_view_inner_after_ddl_is_accepted_like_simple_query() {
     let (core, _guard) = new_core("sql3551-inner-view");
     let mut session = session_for("alice");
     for sql in [
@@ -1668,8 +1666,8 @@ fn extended_insert_select_view_inner_after_ddl_stays_rejected_like_simple_query(
     }
     let sql = "INSERT INTO t (id, body) SELECT id, body FROM vw";
     let got = inner_form_results(&core, &mut session, sql);
-    assert_eq!(got[0], Err("0A000"), "simple");
-    assert_eq!(got[1], Err("0A000"), "extended");
+    assert_eq!(got[0], Ok(2), "simple");
+    assert_eq!(got[1], Ok(2), "extended");
 }
 
 /// `ALTER TABLE u ADD COLUMN` を積んだ Tx で `sql` を簡易クエリ・拡張クエリの順に流した、挿入行数または `wire_code`。

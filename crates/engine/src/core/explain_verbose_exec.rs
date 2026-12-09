@@ -119,7 +119,7 @@ impl EngineCore {
             ParsedSql::ExplainDml(explain) => {
                 // Issue #4043: 結合形・`MERGE` の `output:` 列導出も、writer があれば共有 write txn から行う。
                 // 入口（`txn_ddl::post_ddl_explain_dml_allowed`）と同じ述語で受理しない形（部分クエリの元・ビュー。
-                // 受け皿は #3691・#3769）だけ多重防御で固定文言の `0A000`。`bind_merge_stmt_in_writer` は部分クエリの元を
+                // 受け皿は #3691）だけ多重防御で固定文言の `0A000`。`bind_merge_stmt_in_writer` は部分クエリの元を
                 // 受理するため、この防御は必須。writer 版の束縛は実行器と同じで世代キャッシュを経由しない（V4）。
                 if writer.is_some() && !super::txn_ddl::post_ddl_explain_dml_allowed(explain) {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(
