@@ -19487,12 +19487,25 @@ impl TableLookup for Storage {
             }
             return Err(view_read_after_ddl_unsupported());
         }
-        match self.materialized_view_definition(name) {
-            Ok(def) => Ok(def.map(|d| d.columns)),
+        let closed = matches!(
+            crate::sql::txn_overlay::overlay_view_read(self, name),
+            crate::sql::txn_overlay::ViewRead::Closed
+        );
+        let def = match self.materialized_view_definition(name) {
+            Ok(def) => def,
             // 識別子として不正な名前は matview ではない（表の照会と同じく存在しない扱い）。
-            Err(CatalogError::Invalid(_)) => Ok(None),
-            Err(other) => Err(table_lookup_error(other)),
+            Err(CatalogError::Invalid(_)) => return Ok(None),
+            Err(other) => return Err(table_lookup_error(other)),
+        };
+        // 重ね見はあるが区間が開いていない（`Closed`）形は、`view_definition` と同じく fail-closed:
+        // 確定済みの列定義は Tx 内の表の形と食い違いうるため返さない（削除済みと判定できれば「無い」）。
+        if closed && def.is_some() {
+            if crate::sql::txn_overlay::overlay_view_absent(self, name) {
+                return Ok(None);
+            }
+            return Err(view_read_after_ddl_unsupported());
         }
+        Ok(def.map(|d| d.columns))
     }
 }
 

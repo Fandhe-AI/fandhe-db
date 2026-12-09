@@ -140,3 +140,22 @@ fn bound_role_never_reads_more_than_the_oracle() {
         }
     }
 }
+
+/// 閉じた区間（`with_view_reads` の外）での matview 経由の読みは、ビューと同じく固定文言の `0A000` で拒否する。
+/// 確定済みの matview の列定義へ素通りさせない（fail-closed。Closed の扱いをビューと揃える）。
+#[test]
+fn closed_matview_read_is_rejected_like_a_view() {
+    let p = pair("cm3769", &[DDLS[0]]);
+    for entry in ENTRIES {
+        for sql in [
+            "CREATE TABLE cv AS SELECT id FROM vw",
+            "CREATE TABLE cm AS SELECT id FROM mv",
+        ] {
+            assert_eq!(
+                without_state(&p.observe_a(entry, sql)),
+                VIEW_GATE,
+                "{entry:?} / {sql}"
+            );
+        }
+    }
+}
