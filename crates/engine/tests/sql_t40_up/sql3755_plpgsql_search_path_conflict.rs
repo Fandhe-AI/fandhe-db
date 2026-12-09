@@ -163,6 +163,19 @@ fn schema_table_resolved_by_search_path_clash_is_detected() {
     assert_eq!(got[0], Ok(1));
 }
 
+/// `public` が隠れた path（`s1` のみ）でも、`s1.t` へ解決される裸の名前は `s1, public` と同じく `42702` になる。
+#[test]
+fn hidden_public_path_still_detects_clash_on_resolved_schema_table() {
+    let setup_sql = [
+        ("alice", "CREATE SCHEMA s1"),
+        ("alice", "CREATE TABLE s1.t (x INTEGER)"),
+    ];
+    let got = run_world("sql3755-hidden-res", &setup_sql, Some("s1"), "x", "t");
+    expect_all("hidden-resolved", &got, Some("42702"));
+    let got = run_world("sql3755-hidden-res-ok", &setup_sql, Some("s1"), "w", "t");
+    expect_all("hidden-resolved-ok", &got, None);
+}
+
 /// 順位: 先の SCHEMA の表だけを読む。後ろの SCHEMA・public の同名の表の列は判定に使わない。
 #[test]
 fn search_path_order_decides_which_table_is_read() {
