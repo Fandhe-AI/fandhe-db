@@ -447,8 +447,8 @@ pub(super) fn post_ddl_explain_dml_allowed(d: &crate::sql::explain_dml::ExplainD
         ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
         ExplainDml::UpdateFrom(v) => explain_dml_sources_are_tables(&v.sources),
         ExplainDml::DeleteUsing(v) => explain_dml_sources_are_tables(&v.sources),
-        // `MERGE` は元が実表の形だけ受理する（部分クエリの元は #3691。ビュー対象・ビュー元は構文で区別できず
-        // `bind_merge_stmt_in_writer` が固定文言の `0A000` で拒否する）。
+        // `MERGE` は元が実表の形だけ受理する（部分クエリの元は #3691）。ビュー対象・ビュー元は構文で区別できないが、
+        // `check_view_read_shape` が EXPLAIN 系のビューを読む形を先に閉じる（受け皿は #3691）。
         ExplainDml::Merge(v) => {
             matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
         }
@@ -1103,7 +1103,7 @@ pub(super) fn check_post_ddl_statement(
         }
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
-        // `resolve_from`）が持つ多重防御。ビュー対象と、内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
+        // `resolve_from`）が持つ多重防御。ビュー対象は Issue #3976 で束縛が受理する。内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
         // Issue #3981 で実行本体に任せた（事前拒否しない）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(_) => {
@@ -2995,6 +2995,12 @@ fn view_read_shape_allowed(
         ParsedSql::ExplainInsert(t) => insert_ok(t, false),
         ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
         ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
+        // Issue #3976: 対象がビューで元が非ビューの実表の `MERGE` だけ開く（`expanded` は文全体で 1 つの印のため、
+        // 元のビュー〔#3973〕・部分クエリの元は閉じたまま）。ビューの形の判定は束縛が持つ。
+        ParsedSql::Merge(v) => {
+            is_view(v.target.table())
+                && matches!(&v.source, crate::sql::allowlist::MergeSource::Table(rel) if !is_view(rel.table()))
+        }
         ParsedSql::ViewInsert(v) => v.post_ddl_checked(),
         ParsedSql::ViewUpdate(v) => v.post_ddl_checked(),
         ParsedSql::ViewDelete(v) => v.post_ddl_checked(),
