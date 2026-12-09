@@ -5781,3 +5781,14 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **テスト**: `sql3769_matrix`（DDL 4 種 × 入口 3 種 × 15 形をオラクルと比較し絶対値を固定・閉じた形・束縛ロール）、`sql3769_same_tx_names`（作成・削除・ROLLBACK・
   `ROLLBACK TO`・積み直し・COMMIT・他テナント）、`sql3769_cancel`（確認点の掃引）。拒否固定は受理に更新し、残る拒否の注記を #3691・#3533 へ付け替えた。
 - **対象外**: ビュー経由の更新（#3691）、PG17 の実機照合（#3698。close 済みのため今回は未実施）。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+## #3973 の実装記録（DDL 済みの Tx の `MERGE` のビューの元。SQL-79・SQL-80 のポインタ。親 #3691）
+
+- **原則**: 元が単純形ビュー（列別名なし）の `MERGE INTO <実表> USING <ビュー>` は、同じ DDL を先に確定させた世界の Tx と結果・件数・タグ・SQLSTATE が一致する。
+- **拒否点の移動**: #3769 の後は、最初の拒否が解析の段（`check_view_read_shape`）に移っていた。`view_read_shape_allowed` に `MERGE` の腕を足し、対象が実表かつ元が `MergeSource::Table` の形だけ通す。
+- **束縛**: `resolve_merge_table_source` を autocommit と writer 束縛（`bind_merge_stmt_in_writer`）が共有する。writer 側は `ViewWriteSnapshot::over(write_txn)` でビュー定義・基表スキーマを読むため、同じ Tx で作ったビュー・足した列が見える。列別名つき・評価後射影形・matview は固定文言の `0A000`（autocommit と同じ）。
+- **実行**: 変更なし。ビュー述語は基表走査の候補の絞り込みで、書き込むセッションの `PolicyContext`（RLS 暗黙適用）で評価する。トリガの扱いも変えない。
+- **EXPLAIN**: 閉じたまま。解析の段と、`merge_explain_outcome`・VERBOSE 経路の束縛後の `source_view` 検査の 2 段で固定文言の `0A000`（受け皿は #3691）。
+- **閉じたまま**: ビューを対象にする `MERGE`（#3976）、ビューを読む部分クエリの元（#3691）。
+- **テスト**: `sql3973_txn_merge_view_source`（DDL 3 種 × 入口 3 種 × 5 形のオラクル比較と絶対値、同じ Tx で作ったビュー 4 形、閉じた形、`SAVEPOINT`・COMMIT、3 テナントの越境）。`sql3736_txn_merge` の `view-source` の拒否固定は受理側へ移した。
+- **対象外**: `CREATE OR REPLACE VIEW`・`removed` 側は #3693、束縛ロールの ACL の狭い拒否は #3713。PG17 実機照合は未実施。依存・`unsafe`・公開 API・CI 構成の変更なし。

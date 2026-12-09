@@ -114,6 +114,44 @@ fn merge_source_input(stmt: &ValidatedMerge, schemas: &MergeBindSchemas) -> Merg
     }
 }
 
+/// 元が `MergeSource::Table` のときの解決（autocommit と DDL 済みの Tx が共有）。戻り値は
+/// （元スキーマ, 公開列, ビュー元なら（基表名, ビュー述語））。列別名つき・評価後射影形・matview は固定文言の `0A000`。
+#[allow(clippy::type_complexity)]
+fn resolve_merge_table_source<R: crate::storage::read_source::ReadSource>(
+    snap: &crate::catalog::ViewWriteSnapshot<'_, R>,
+    name: &str,
+) -> Result<
+    (
+        TableSchema,
+        Option<Vec<String>>,
+        Option<(String, Vec<crate::sql::allowlist::WherePredicate>)>,
+    ),
+    SqlSurfaceError,
+> {
+    let schema_of = |n: &str| -> Result<TableSchema, SqlSurfaceError> {
+        snap.table_schema(n)
+            .map_err(crate::catalog::table_lookup_error)
+    };
+    match resolve_from(snap, name)? {
+        Resolved::Table => Ok((schema_of(name)?, None, None)),
+        Resolved::View {
+            base_table,
+            view_columns,
+            view_predicates,
+            column_map: None,
+            ..
+        } => {
+            let schema = schema_of(&base_table)?;
+            Ok((schema, view_columns, Some((base_table, view_predicates))))
+        }
+        Resolved::View { .. } | Resolved::Buffered { .. } => {
+            Err(SqlSurfaceError::feature_not_supported(
+                "MERGE supports only simple views without column aliases as the USING source",
+            ))
+        }
+    }
+}
+
 impl EngineCore {
     /// `EXPLAIN MERGE` の木を組む（Issue #3357・設計記録 D13）。実行時と同じ順序（束縛 → 計画変換 → 走査前の
     /// 形検証・キー型クラス → 元の走査の束縛）で検証するため、拒否の `wire_code` は実行と一致する。読むのは
@@ -148,6 +186,10 @@ impl EngineCore {
                     ));
                 }
                 let (bound, schemas) = self.bind_merge_stmt_in_writer(session, w, stmt, &[])?;
+                // 多重防御: ビュー元の EXPLAIN は解析の段で閉じている。束縛後にも固定文言で閉じる（受け皿は #3691）。
+                if schemas.source_view.is_some() {
+                    return Err(crate::catalog::view_read_after_ddl_unsupported());
+                }
                 self.merge_explain_tree_from(w, session, stmt, &bound, &schemas)
             }
         }
@@ -282,25 +324,11 @@ impl EngineCore {
         // 元: 実表・単純形ビューは基底表のスキーマ（ビューは公開列だけを見せる）、部分クエリは Describe から合成。
         let mut source_view = None;
         let (source_schema, source_visible) = match &stmt.source {
-            MergeSource::Table(rel) => match resolve_from(&snap, rel.table())? {
-                Resolved::Table => (schema_of(rel.table())?, None),
-                Resolved::View {
-                    base_table,
-                    view_columns,
-                    view_predicates,
-                    column_map: None,
-                    ..
-                } => {
-                    let schema = schema_of(&base_table)?;
-                    source_view = Some((base_table, view_predicates));
-                    (schema, view_columns)
-                }
-                Resolved::View { .. } | Resolved::Buffered { .. } => {
-                    return Err(SqlSurfaceError::feature_not_supported(
-                        "MERGE supports only simple views without column aliases as the USING source",
-                    ));
-                }
-            },
+            MergeSource::Table(rel) => {
+                let (schema, visible, view) = resolve_merge_table_source(&snap, rel.table())?;
+                source_view = view;
+                (schema, visible)
+            }
             MergeSource::Subquery {
                 query,
                 alias,
@@ -430,13 +458,14 @@ impl EngineCore {
             return Err(unsupported());
         }
         let target_schema = schema_of(target_name)?;
+        let mut source_view = None;
+        let mut source_visible = None;
         let source_schema = match &stmt.source {
             MergeSource::Table(rel) => {
-                let source_name = rel.table();
-                if !matches!(resolve_from(&snap, source_name)?, Resolved::Table) {
-                    return Err(unsupported());
-                }
-                schema_of(source_name)?
+                let (schema, visible, view) = resolve_merge_table_source(&snap, rel.table())?;
+                source_visible = visible;
+                source_view = view;
+                schema
             }
             // Issue #3972: 内側が許可リストと同じ述語を通るときだけ、共有 write txn から合成スキーマを導く（多重防御）。
             MergeSource::Subquery {
@@ -464,7 +493,7 @@ impl EngineCore {
                 target_schema: &target_schema,
                 target_view: None,
                 source_schema: &source_schema,
-                source_visible: None,
+                source_visible,
                 dummy_flags,
             },
             udfs,
@@ -474,7 +503,7 @@ impl EngineCore {
             MergeBindSchemas {
                 target_schema,
                 source_schema,
-                source_view: None,
+                source_view,
                 target_view: None,
             },
         ))

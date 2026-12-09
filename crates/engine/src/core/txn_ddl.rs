@@ -435,8 +435,8 @@ pub(super) fn post_ddl_explain_dml_allowed(d: &crate::sql::explain_dml::ExplainD
         ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
         ExplainDml::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
         ExplainDml::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
-        // `MERGE` は元が実表の形だけ受理する（部分クエリの元は #3691。ビュー対象・ビュー元は構文で区別できず
-        // `bind_merge_stmt_in_writer` が固定文言の `0A000` で拒否する）。
+        // `MERGE` は元が表名の形だけ受理する（部分クエリの元は #3691）。ビュー元・ビュー対象は解析の段
+        // （`view_read_shape_allowed`）と束縛後の `source_view` 検査（多重防御）が固定文言の `0A000` で閉じる（受け皿は #3691）。
         ExplainDml::Merge(v) => {
             matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
         }
@@ -1064,9 +1064,9 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::DeleteUsing(_) => {
             !removed && (!schema_changed || added_only) && joined_dml_shape_allowed(session, parsed)
         }
-        // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
-        // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
-        // `resolve_from`）が持つ多重防御。ビュー対象と、内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
+        // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。元の単純形ビューは Issue #3973 で受理し
+        // （解析の段の `view_read_shape_allowed` を通る形。束縛は `bind_merge_stmt_in_writer`）、ビュー対象と、内側が列挙外の
+        // 部分クエリの元は固定文言の `0A000`（受け皿は #3976・#3691）。トリガの発火は
         // Issue #3981 で実行本体に任せた（事前拒否しない）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(_) => {
@@ -2955,6 +2955,12 @@ fn view_read_shape_allowed(
         ParsedSql::InsertSelect(v) => !is_view(v.table_name()) && read_ok(&v.query, false),
         ParsedSql::ExplainInsert(t) => insert_ok(t, false),
         ParsedSql::ExplainJson(inner) => view_read_shape_allowed(session, inner, is_view),
+        // `MERGE` は対象が実表で元が表名の形だけ受理する（元のビューの種別は束縛が `resolve_from` で最終判定）。
+        // ビュー対象は #3976、ビューを読む部分クエリの元は #3691。
+        ParsedSql::Merge(v) => {
+            !is_view(v.target_table())
+                && matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
+        }
         ParsedSql::ExplainAnalyze(ea) => explain_ok(&ea.target, true),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
             ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t, true),
