@@ -26,6 +26,11 @@ if [ "$#" -ne 1 ] || [ -z "$1" ]; then
     exit 2
 fi
 OUT="$1"
+# 呼び出し元のカレントディレクトリ基準で解釈する（下で ROOT_DIR へ cd するため絶対パスにしておく）
+case "${OUT}" in
+    /*) ;;
+    *) OUT="${PWD}/${OUT}" ;;
+esac
 
 EXAMPLES=(
     crash_tool
