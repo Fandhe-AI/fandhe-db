@@ -60,6 +60,10 @@ fn accepted_shapes_match_autocommit() {
         "ALTER TABLE s.t ALTER COLUMN body DROP NOT NULL",
         "ALTER TABLE s.t ALTER COLUMN body SET DEFAULT 'z'",
         "ALTER TABLE s.t ALTER COLUMN body DROP DEFAULT",
+        "ALTER TABLE s.t ALTER COLUMN body DROP EXPRESSION",
+        "ALTER TABLE s.t ALTER COLUMN body DROP EXPRESSION IF EXISTS",
+        "ALTER TABLE s.t ALTER COLUMN nosuch DROP EXPRESSION",
+        "ALTER TABLE s.t ADD COLUMN m7 INTEGER, ALTER COLUMN body DROP EXPRESSION IF EXISTS",
         "ALTER TABLE s.t ADD CONSTRAINT u1 UNIQUE (body)",
         "ALTER TABLE s.t ADD CONSTRAINT k1 CHECK (id < 100)",
         "ALTER TABLE s.t ADD CONSTRAINT k2 CHECK (id < 2)",
@@ -229,10 +233,10 @@ fn failed_constraint_leaves_nothing_after_rollback_to() {
 }
 
 /// 対象外の形は固定文言の `0A000`。対象の有無で文言が変わらず、内部キー（`#`）を含まない。
-// tracked: #3715
+// tracked: #3714
 #[test]
 fn unsupported_shapes_are_a_fixed_0a000() {
-    let shapes = ["ALTER TABLE s.t ALTER COLUMN body DROP EXPRESSION"];
+    let shapes = ["ALTER TABLE s.t ADD COLUMN m s.mood"];
     for sql in shapes {
         let (core, _g) = new_core("sql3747-unsupported");
         world(&core);

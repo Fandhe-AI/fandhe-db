@@ -489,7 +489,7 @@ fn variant_label(a: &crate::sql::allowlist::ValidatedAlterTable) -> &'static str
 
 /// `schema_alter_shape_allowed` の真偽表（SQL-80・TABLE-27 のポインタ）。全 variant と、列型の種類ごとの値を固定する。
 /// `SetSchema`（真）・`RowSecurity`（偽）は呼び出し元で先に分岐し到達しないが、現状の値を固定する。
-// tracked: #3714, #3715, #3533
+// tracked: #3714, #3533
 #[test]
 fn schema_alter_shape_allowed_truth_table() {
     use std::collections::BTreeSet;
@@ -534,7 +534,7 @@ fn schema_alter_shape_allowed_truth_table() {
         ("ALTER TABLE t ADD COLUMN m mood[]", false),
         ("ALTER TABLE t ALTER COLUMN c TYPE mood", false),
         ("ALTER TABLE t ALTER COLUMN c TYPE mood[]", false),
-        ("ALTER TABLE t ALTER COLUMN c DROP EXPRESSION", false),
+        ("ALTER TABLE t ALTER COLUMN c DROP EXPRESSION", true),
         ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", false),
         (
             "ALTER TABLE t ADD COLUMN a INTEGER, ADD COLUMN m mood",
@@ -542,7 +542,7 @@ fn schema_alter_shape_allowed_truth_table() {
         ),
         (
             "ALTER TABLE t ADD COLUMN a INTEGER, ALTER COLUMN b DROP EXPRESSION",
-            false,
+            true,
         ),
     ];
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();

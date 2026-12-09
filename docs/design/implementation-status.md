@@ -3391,3 +3391,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - `WIRED_GUARDED_KINDS` を `{Policy, Privilege, Role, Owner, Trigger}` にし、権限・ロール・所有者の DDL だけの Tx（`ddl_acl_catalog_only`）の読み取り・書き込み・COPY を受理する。ACL・ロールの閉包・所有者は `ddl_acl_writer_wired` の 1 つの述語で同じ write txn を読む。`SET ROLE`・ビュー経由の書き込み・DO は意図的な拒否。`DROP FUNCTION` は UDF レジストリの再ロードで関数が復活しうるため閉じたまま。
 - 記録: `docs/design/explicit-transaction.md`「#4154 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### #3715 Tx 内の ALTER COLUMN ... DROP EXPRESSION を受理する（SQL-80・TABLE-50 (3) のポインタ。親 #3533）
+
+- 単独形・`IF EXISTS`・複数アクションの子・SCHEMA 配下の表を共有 write txn で受理する。適用の本体は autocommit と共有し、SQLSTATE と巻き戻し後の状態も一致する。
+- テスト: `sql3715_txn_drop_expression`。拒否固定は ENUM 型の形（`tracked: #3714`）へ付け替えた。
+- 記録: `docs/design/explicit-transaction.md`「#3715 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
