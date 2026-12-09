@@ -3,11 +3,12 @@
 //!
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
-//! 事後の状態が一致することを固定する。残る拒否（ビュー・一時表・removed・SCHEMA・guarded）は
+//! 事後の状態が一致することを固定する。残る拒否（ビュー元・一時表・removed・SCHEMA・guarded）は
 //! 固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。拡張クエリ（Parse・Describe(S)・Bind・
 //! Describe(P)・Execute）は Issue #3829 で受理し、同じオラクルと一致することを固定する（Describe は共有 write txn から束縛する）。
 //! 元が部分クエリの形は Issue #3972 で、内側が最上位の読み取りと同じ判定を通る形（実表・結合・集計・集合演算・定数式）に限り
 //! 受理する（ビュー・matview・ルーチン呼び出しを読む内側は固定文言の `0A000` のまま）。
+//! 対象がビューの形は Issue #3976 で受理した（`sql3976_txn_merge_view_target.rs`）。
 
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ const SCHEMA_MSG: &str =
 const GUARDED_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
 
-fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+pub(crate) fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
     let storage = Storage::open(&path).expect("open storage");
     (
@@ -38,27 +39,27 @@ fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     )
 }
 
-fn ctx(tenant: &str) -> PolicyContext {
+pub(crate) fn ctx(tenant: &str) -> PolicyContext {
     PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
         .expect("valid tenant")
 }
 
 /// DDL 権限を持つ（運用者相当の）セッション。
-fn ddl_session() -> SessionState {
+pub(crate) fn ddl_session() -> SessionState {
     let mut session = SessionState::default();
     session.allow_ddl();
     session
 }
 
 /// 結果を「Ok なら Debug 表現、Err なら `ERR <wire_code>: <文言>`」の文字列にする（オラクルとの比較用）。
-fn show(r: Result<SqlOutcome, SqlSurfaceError>) -> String {
+pub(crate) fn show(r: Result<SqlOutcome, SqlSurfaceError>) -> String {
     match r {
         Ok(o) => format!("{o:?}"),
         Err(e) => format!("ERR {}: {e}", e.wire_code()),
     }
 }
 
-fn run<'a>(
+pub(crate) fn run<'a>(
     core: &'a EngineCore,
     tenant: &str,
     session: &mut SessionState,
@@ -77,7 +78,7 @@ fn run<'a>(
     last.expect("non-empty sql")
 }
 
-fn run_ok<'a>(
+pub(crate) fn run_ok<'a>(
     core: &'a EngineCore,
     tenant: &str,
     session: &mut SessionState,
@@ -87,11 +88,16 @@ fn run_ok<'a>(
     run(core, tenant, session, txn, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
 }
 
-fn auto(core: &EngineCore, tenant: &str, session: &mut SessionState, sql: &str) -> String {
+pub(crate) fn auto(
+    core: &EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    sql: &str,
+) -> String {
     show(core.execute_sql_in_session(&ctx(tenant), session, sql))
 }
 
-fn auto_ok(core: &EngineCore, tenant: &str, session: &mut SessionState, sql: &str) {
+pub(crate) fn auto_ok(core: &EngineCore, tenant: &str, session: &mut SessionState, sql: &str) {
     core.execute_sql_in_session(&ctx(tenant), session, sql)
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
 }
@@ -105,7 +111,7 @@ fn affected(o: SqlOutcome) -> u64 {
 }
 
 /// 表 `t`・`u`・`x` と行の下ごしらえ（alice。自動コミット）。
-fn seed(core: &EngineCore) {
+pub(crate) fn seed(core: &EngineCore) {
     let mut s = ddl_session();
     for sql in [
         "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
@@ -163,7 +169,7 @@ fn observe(case: &Case, committed_ddl: bool) -> Vec<String> {
 }
 
 /// 準備済み文の Parse（DDL 済みの Tx の入口。拡張クエリの Parse）。
-fn parse<'a>(
+pub(crate) fn parse<'a>(
     core: &'a EngineCore,
     session: &SessionState,
     txn: &SessionTransaction<'a>,
@@ -174,7 +180,7 @@ fn parse<'a>(
 }
 
 /// 拡張クエリの全入口（Describe(S) → 再解決 → Bind → Describe(P) → Execute）を通して実行する。
-fn ext_exec<'a>(
+pub(crate) fn ext_exec<'a>(
     core: &'a EngineCore,
     session: &mut SessionState,
     txn: &mut SessionTransaction<'a>,
@@ -183,7 +189,7 @@ fn ext_exec<'a>(
     ext_exec_with(core, "alice", session, txn, prepared, &[])
 }
 
-fn ext_exec_with<'a>(
+pub(crate) fn ext_exec_with<'a>(
     core: &'a EngineCore,
     tenant: &str,
     session: &mut SessionState,
@@ -245,7 +251,7 @@ fn observe_ext(case: &Case, parse_before_ddl: bool) -> Vec<String> {
     out
 }
 
-const CACHED_PLAN_MSG: &str =
+pub(crate) const CACHED_PLAN_MSG: &str =
     "cached plan must not change result type or parameter types; re-prepare the statement";
 
 const READ_T: &str = "SELECT id, body FROM t ORDER BY id";
@@ -483,7 +489,12 @@ fn count_in_tx<'a>(
     }
 }
 
-fn rows_dump(core: &EngineCore, tenant: &str, s: &mut SessionState, sql: &str) -> String {
+pub(crate) fn rows_dump(
+    core: &EngineCore,
+    tenant: &str,
+    s: &mut SessionState,
+    sql: &str,
+) -> String {
     match core
         .execute_sql_in_session(&ctx(tenant), s, sql)
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
@@ -798,13 +809,6 @@ fn forms_that_stay_rejected_after_ddl() {
     let mg = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE";
     let cases: &[Row] = &[
         (
-            "view-target",
-            &["CREATE VIEW v AS SELECT id, body FROM t"],
-            ADD_EXTRA,
-            "MERGE INTO v USING u ON v.id = u.id WHEN MATCHED THEN DELETE",
-            None,
-        ),
-        (
             "view-source",
             &["CREATE VIEW v AS SELECT id, body FROM u"],
             ADD_EXTRA,
@@ -1047,12 +1051,6 @@ fn extended_forms_that_stay_rejected_after_ddl() {
     let mg = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE";
     // (ラベル, 先に作るもの, Tx 内の DDL, 文)
     let cases: &[(&str, &[&str], &str, &str)] = &[
-        (
-            "view-target",
-            &["CREATE VIEW v AS SELECT id, body FROM t"],
-            ADD_EXTRA,
-            "MERGE INTO v USING u ON v.id = u.id WHEN MATCHED THEN DELETE",
-        ),
         (
             "view-source",
             &["CREATE VIEW v AS SELECT id, body FROM u"],
