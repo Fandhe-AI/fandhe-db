@@ -148,6 +148,12 @@ impl EngineCore {
                     ));
                 }
                 let (bound, schemas) = self.bind_merge_stmt_in_writer(session, w, stmt, &[])?;
+                // 多重防御: EXPLAIN 系のビュー対象は入口で閉じている（受け皿は #3691）。到達しても fail-closed。
+                if schemas.target_view.is_some() {
+                    return Err(SqlSurfaceError::transaction_feature_not_supported(
+                        "this statement is not supported after DDL inside a transaction block yet",
+                    ));
+                }
                 self.merge_explain_tree_from(w, session, stmt, &bound, &schemas)
             }
         }
@@ -240,41 +246,13 @@ impl EngineCore {
         let (target_schema, target_view, target_binding) = match resolve_from(&snap, target_name)? {
             Resolved::Table => (schema_of(target_name)?, None, None),
             Resolved::View { .. } | Resolved::Buffered { .. } => {
-                // INSTEAD OF トリガを持つビューは自動更新可能性（`55000`）の判定より前に固定文言で拒否する
-                // （対応しない。書き込む側の write txn でも同じ判定を再照合する）。テナントが未束縛なら判定できないので
-                // 実行段の再照合に任せる。
-                if let Some(tenant) = session.resolution_tenant() {
-                    let defs = crate::catalog::trigger::list_triggers_in_source(
-                        read_txn,
-                        tenant,
-                        target_name,
-                    )
-                    .map_err(|_| SqlSurfaceError::Internal {
-                        detail: "trigger catalog operation failed".to_string(),
-                    })?;
-                    let events = merge_trigger_events(stmt);
-                    if defs.iter().any(|t| {
-                        t.timing == crate::catalog::trigger::TriggerTiming::InsteadOf
-                            && t.level == crate::catalog::trigger::TriggerLevel::Row
-                            && events.iter().any(|e| t.events.contains(*e))
-                    }) {
-                        return Err(SqlSurfaceError::feature_not_supported(
-                            INSTEAD_OF_TARGET_UNSUPPORTED,
-                        ));
-                    }
-                }
-                let view = crate::sql::view_dml::resolve_merge_target(&snap, target_name)?;
-                let fingerprint =
-                    crate::catalog::view_write_fingerprint_in_read_txn(read_txn, target_name)
-                        .map_err(crate::catalog::table_lookup_error)?;
-                let schema = schema_of(&view.base_table)?;
-                let binding = MergeTargetViewBinding {
-                    name: target_name.to_string(),
-                    base_table: view.base_table.clone(),
-                    view_predicates: view.view_predicates.clone(),
-                    check_predicates: view.check_predicates.clone(),
-                    fingerprint,
-                };
+                let (schema, view, binding) = Self::bind_merge_target_view(
+                    session,
+                    stmt,
+                    &snap,
+                    read_txn,
+                    crate::catalog::view_write_fingerprint_in_read_txn,
+                )?;
                 (schema, Some(view), Some(binding))
             }
         };
@@ -338,6 +316,56 @@ impl EngineCore {
                 target_view: target_binding,
             },
         ))
+    }
+
+    /// 対象ビューの束縛（autocommit と DDL 済みの Tx が共有する規則）。読み取り源 `src` から次の順で導く。
+    /// - INSTEAD OF の判定（該当すれば固定文言の `0A000`。`55000` の判定より前。テナント未束縛なら実行段の再照合に任せる）
+    /// - 自動更新可能性（`resolve_merge_target`）・書き込み指紋・基底表スキーマ
+    fn bind_merge_target_view<R: crate::storage::read_source::ReadSource>(
+        session: &SessionState,
+        stmt: &ValidatedMerge,
+        snap: &crate::catalog::ViewWriteSnapshot<'_, R>,
+        src: &R,
+        fingerprint_of: impl FnOnce(&R, &str) -> crate::catalog::Result<Vec<u8>>,
+    ) -> Result<
+        (
+            TableSchema,
+            crate::sql::view_dml::MergeTargetView,
+            MergeTargetViewBinding,
+        ),
+        SqlSurfaceError,
+    > {
+        let target_name = stmt.target.table();
+        if let Some(tenant) = session.resolution_tenant() {
+            let defs = crate::catalog::trigger::list_triggers_in_source(src, tenant, target_name)
+                .map_err(|_| SqlSurfaceError::Internal {
+                detail: "trigger catalog operation failed".to_string(),
+            })?;
+            let events = merge_trigger_events(stmt);
+            if defs.iter().any(|t| {
+                t.timing == crate::catalog::trigger::TriggerTiming::InsteadOf
+                    && t.level == crate::catalog::trigger::TriggerLevel::Row
+                    && events.iter().any(|e| t.events.contains(*e))
+            }) {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    INSTEAD_OF_TARGET_UNSUPPORTED,
+                ));
+            }
+        }
+        let view = crate::sql::view_dml::resolve_merge_target(snap, target_name)?;
+        let fingerprint =
+            fingerprint_of(src, target_name).map_err(crate::catalog::table_lookup_error)?;
+        let schema = snap
+            .table_schema(&view.base_table)
+            .map_err(crate::catalog::table_lookup_error)?;
+        let binding = MergeTargetViewBinding {
+            name: target_name.to_string(),
+            base_table: view.base_table.clone(),
+            view_predicates: view.view_predicates.clone(),
+            check_predicates: view.check_predicates.clone(),
+            fingerprint,
+        };
+        Ok((schema, view, binding))
     }
 
     /// 部分クエリの元の合成スキーマ（疑似列 `id` なしの採番方式）。内側は Describe するだけで実行しない。
@@ -404,9 +432,8 @@ impl EngineCore {
 
     /// [`Self::bind_merge_stmt_with_schemas`] の、共有 write txn からスキーマを読む版（Issue #3736。SQL-80 のポインタ）。
     /// DDL を積んだ明示 Tx 専用で、同じ Tx で作った表・足した列を束縛できる（実行器は write txn から再読込して
-    /// 照合するため、確定済みスナップショットで束縛すると食い違う）。対象・元がどちらも実表の形だけを通し、
-    /// ビューは固定文言の `0A000` で拒否する（INSTEAD OF の照会・ビューの指紋は確定済みカタログを読むため到達させない。
-    /// fail-closed）。部分クエリの元は Issue #3972 で、内側が許可リストと同じ述語を通る形だけ write txn から束縛する。束縛規則は `bind_merge` を共有する。write txn の
+    /// 照合するため、確定済みスナップショットで束縛すると食い違う）。対象は実表または単純形ビュー
+    /// （INSTEAD OF・指紋・基底表スキーマとも write txn から導く。Issue #3976）、元は実表（ビューは固定文言の `0A000`）。部分クエリの元は Issue #3972 で、内側が許可リストと同じ述語を通る形だけ write txn から束縛する。束縛規則は `bind_merge` を共有する。write txn の
     /// `snapshot()` は `None` のため世代キーのキャッシュには載らない。
     pub(super) fn bind_merge_stmt_in_writer(
         &self,
@@ -426,10 +453,16 @@ impl EngineCore {
                 .map_err(crate::catalog::table_lookup_error)
         };
         let target_name = stmt.target.table();
-        if !matches!(resolve_from(&snap, target_name)?, Resolved::Table) {
-            return Err(unsupported());
-        }
-        let target_schema = schema_of(target_name)?;
+        let (target_schema, target_view, target_binding) = match resolve_from(&snap, target_name)? {
+            Resolved::Table => (schema_of(target_name)?, None, None),
+            Resolved::View { .. } | Resolved::Buffered { .. } => {
+                let (schema, view, binding) =
+                    Self::bind_merge_target_view(session, stmt, &snap, write_txn, |w, name| {
+                        crate::catalog::view_write_fingerprint_in_txn(w, name)
+                    })?;
+                (schema, Some(view), Some(binding))
+            }
+        };
         let source_schema = match &stmt.source {
             MergeSource::Table(rel) => {
                 let source_name = rel.table();
@@ -445,7 +478,8 @@ impl EngineCore {
                 column_aliases,
                 ..
             } => {
-                if !super::txn_ddl::post_ddl_read_allowed(session, query) {
+                // 多重防御: ビュー対象と部分クエリの元の組は入口で閉じている（受け皿は #3691）。
+                if target_view.is_some() || !super::txn_ddl::post_ddl_read_allowed(session, query) {
                     return Err(unsupported());
                 }
                 self.merge_subquery_schema(
@@ -462,7 +496,7 @@ impl EngineCore {
             stmt,
             &MergeBindInput {
                 target_schema: &target_schema,
-                target_view: None,
+                target_view: target_view.as_ref(),
                 source_schema: &source_schema,
                 source_visible: None,
                 dummy_flags,
@@ -475,7 +509,7 @@ impl EngineCore {
                 target_schema,
                 source_schema,
                 source_view: None,
-                target_view: None,
+                target_view: target_binding,
             },
         ))
     }
