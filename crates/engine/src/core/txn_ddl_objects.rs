@@ -493,8 +493,7 @@ impl EngineCore {
                     &self.schema_limits,
                 )?;
                 if in_schema {
-                    // 拡張クエリの Bind が `ALTER TABLE` の型名を確定済みカタログで引く経路を塞ぐ印
-                    // （`TxnDdlState::schema_types_created`。受け皿は #3621・#3533）。
+                    // 照合の根拠が無い経路の ENUM 型つき `ALTER TABLE` を閉じる印（`TxnDdlState::schema_types_created`）。
                     txn.mark_schema_type_created();
                     // Issue #3749: 追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
                     if txn.ddl_schema_added() && self.schema_key_added_in_txn(stmt.name())? {

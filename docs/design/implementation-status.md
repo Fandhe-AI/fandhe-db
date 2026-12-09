@@ -3443,3 +3443,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - Describe の 3 経路と Parse の基準列を、INSTEAD OF トリガ・ビュー定義・基表スキーマとも共有 write txn から導く形にそろえ（`describe_view_write`）、`simple_query_only_after_ddl_form` を `false` に戻した。writer を返さない Tx・INSTEAD OF のビューは固定文言の `0A000` のまま。
 - テスト: engine・wire-server の `sql3975_txn_view_write_extended`、`sql3974_matrix`・`sql3769_matrix` の拡張クエリの入口。記録: `docs/design/explicit-transaction.md`「#3975 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: INSTEAD OF の発火・結合 DML のビュー対象は #3691。
+
+### #3714 Tx 内の ENUM 型を `ALTER COLUMN TYPE` の型に使い、DML の値解決を write txn で固定する（SQL-80・TABLE-19・TABLE-27 のポインタ）
+
+- `uses_writer_type_resolution` を `ALTER TABLE` 全体で真にし、`ALTER COLUMN TYPE` の型名も共有 write txn の `search_path` で解決する。SCHEMA 配下の表の ENUM 型の列（追加・変更）を受理し、型の SCHEMA の生存・USAGE を write txn で判定し直す。ENUM を目標型にする変更は autocommit と同じ `42804`。
+- 照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）は、SCHEMA 配下の型を作った後の ENUM 型つき `ALTER TABLE` を固定文言の `0A000` のまま閉じる（意図的な安全弁）。
+- テスト: engine `sql3714_txn_enum_alter_type`・`schema_recheck_tests`、wire-server `sql80_txn_object_ddl`。受け皿が #3714 だった拒否固定は更新して注記を外した。記録: `docs/design/explicit-transaction.md`「#3714 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ENUM への変換そのもの（autocommit と同じ制約）、#3823 の ENUM スロットの再計画（#3533）。PG17 の実機照合は未実施。

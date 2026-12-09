@@ -873,7 +873,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - 型: 同じ Tx で作った ENUM 型を使う `CREATE TABLE` は Issue #3547 で受理する（列型の解決を共有 write txn から行う。
   同じ Tx で `DROP TYPE` した型は、利用可能な型が解決されなければ `42704`（`search_path` の後順位の SCHEMA に同名の型が残るときは、そちらへ解決され public 表からのスキーマ境界をまたぐ依存として `42501`）、依存列があれば `2BP01`）。同じ Tx の型を使う `ALTER TABLE ... ADD COLUMN` も
   Issue #3621 で受理する（型名の解決を共有 write txn から行い、同じ Tx で `DROP TYPE` した型は `42704`。
-  未修飾名の読み取り源は `CREATE TABLE` と同じ。`ALTER COLUMN TYPE` は確定済みカタログのまま）
+  未修飾名の読み取り源は `CREATE TABLE` と同じ。`ALTER COLUMN TYPE` の型名も Issue #3714 で write txn から解決する）
 - 権限の再判定（V2）: 作成先の権限（`require_creation_target`）は writer 取得の前後で判定し、SCHEMA の所有者ゲートは本体の
   中で write txn 上に判定する。ACL・ロールの Tx 内 DDL（#3316）が入るときは、確定済み側ではなく write txn 側で判定し直す
 - 未対応として `0A000` を維持（受け皿は #3533。#3311 の残り）: SCHEMA 配下の型の改名（SCHEMA 配下の `ALTER SEQUENCE` は Issue #4022、`CREATE VIEW`・`DROP VIEW` は Issue #4020、`CREATE SEQUENCE`・`DROP SEQUENCE` は Issue #4021 で受理。`CREATE MATERIALIZED VIEW` は Issue #3555 で受理。マテビューへの索引は受理で、`REFRESH`・`DROP` は受け皿 #3555）
@@ -1977,7 +1977,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **型の SCHEMA の USAGE（D3）**: 修飾名（`s2.mood`）の解決は確定済みカタログの ACL を読むため、列型の ENUM 型の SCHEMA の USAGE を、
   writer 取得後に write txn 上で判定し直す（`recheck_enum_type_schema_usage_in_write_txn`）。ACL は自テナントの行だけを引く。
   失敗は印の前に返る。逆向き（同じ Tx で `GRANT USAGE` した直後に修飾名で解決する形）は解析段で `42501` になる（拒否側。受け皿 #3533）。
-- **`ALTER TABLE` の fail-closed のゲート（D4）**: `CREATE TABLE` と `DROP TYPE` の未修飾の型名は共有 write txn の `search_path` で解決するが、
+- **`ALTER TABLE` の fail-closed のゲート（D4。当時の記録。現状は #3714 の実装記録）**: `CREATE TABLE` と `DROP TYPE` の未修飾の型名は共有 write txn の `search_path` で解決するが、
   `ALTER TABLE` の `ADD COLUMN`・`ALTER COLUMN TYPE` は確定済みカタログで解決する。同じ Tx で作った SCHEMA 配下の型を見落とし、
   `public` の同名の型へ黙って解決される形を、ゲート無しで再現できることをテストで確かめた。`TxnDdlState::schema_types_created` の印
   （`ROLLBACK TO` でも戻さない）が立った後は、ENUM 型の列型（別名・配列の要素・`Multiple` の子を含む）を持つ `ALTER TABLE` を、writer を取る前に
@@ -3752,8 +3752,8 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 | `insert_select_writer` | write txn | #3695 |
 | `CreateView` の事前検査 | write txn | #3750 |
 | `build_table_schema_with`（`EnumTypeSource::WriteTxn`） | write txn | #3547 |
-| `ADD COLUMN`・`ALTER COLUMN TYPE` の目標型 | write txn | #3552・#3621（受理範囲は #3714） |
-| `search_path` の型名（`uses_writer_type_resolution` が真の文） | write txn | `CREATE TABLE`・`DROP TYPE`・`ADD COLUMN` |
+| `ADD COLUMN`・`ALTER COLUMN TYPE` の目標型と型名 | write txn | #3552・#3621・#3714 |
+| `search_path` の型名（`uses_writer_type_resolution` が真の文） | write txn | `CREATE TABLE`・`DROP TYPE`・`ALTER TABLE`（`ADD COLUMN`・`ALTER COLUMN TYPE`） |
 | 同（それ以外の文の型名の位置） | 確定済み | キャスト等は `42704` で比較対象の世界と一致。`search_path` の後順位の SCHEMA に同名の型がある形を含めてテストで固定 |
 | `EnumTypeSource::Committed`（CTAS・DDL 前の Tx の要素つき `CREATE SCHEMA`） | 確定済み | DDL 済みの Tx では到達しない（CTAS は `check_post_ddl_statement` の `_ => false`。要素つき `CREATE SCHEMA` は DDL 後に `WriteTxn` を使う。#3825） |
 
@@ -3946,7 +3946,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 
 - **判定**（`core/refresh_param_diag.rs` の `resolve_param_type_change`。`view_stale` が偽の経路は従来どおり `0A000`）:
   1. 消えた列は #3824 の固定文言の `42703`
-  2. 型の変わったスロットにだけ、Parse 時の型を宣言として写す（`replan_declarations`）。変わっていないスロットは元の宣言のまま。全スロットを宣言にすると、型の変わらないスロットに Bind の値検証が新しく加わり、ベクトル・配列・ENUM のスロットが写せず無関係な文まで `0A000` になるため。写せない型（ENUM は #3714）は `0A000`
+  2. 型の変わったスロットにだけ、Parse 時の型を宣言として写す（`replan_declarations`）。変わっていないスロットは元の宣言のまま。全スロットを宣言にすると、型の変わらないスロットに Bind の値検証が新しく加わり、ベクトル・配列・ENUM のスロットが写せず無関係な文まで `0A000` になるため。写せない型（ENUM。受け皿は #3533）は `0A000`
   3. 自テナントの重ね見（元の再 Parse と同じ `path_src`・`probe`）で再解析する。新しいカタログ照会は足さない
   4. 再解析が `42804`・`42883` で失敗したらそのまま返す（#3824 のまま）。それ以外の失敗は `0A000`
   5. 成功しても、route が Plain・引数の件数が同じ・型の変わった各スロットが 1 つの列型へ再推論できている（`Column`）ときだけ受理する（`replan_guard_passes`）。`Text`・`VectorText`・`Declared` へ倒れた形（共有 `$n` の統合失敗など）は `0A000`。共有 `$1` が 2 列を指す形が別の型で通る経路を作らない fail-closed
@@ -5821,3 +5821,37 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **残した拒否**: INSTEAD OF のビュー（#3691）、`removed`・`schema_changed`・guarded（#3693・#3713・#3691）、autocommit と同じ拒否（意図的）は従来どおり。
 - **テスト**: engine の `sql3975_txn_view_write_extended`（DDL × 文 × 拡張クエリの入口をオラクルと比較・`$n`・DDL の前の Parse・Parse 後の 2 つ目の DDL・V4・V7・巻き戻し・3 テナント・残る拒否）、`sql3974_matrix`・`sql3769_matrix` の拡張クエリの入口、wire-server の `sql3975_txn_view_write_extended`。
 - **対象外**: INSTEAD OF の発火・結合 DML と `MERGE` のビュー対象・本体からの書き込み（#3691）、`removed` 後（#3693）、guarded 後（#3713）、副問い合わせ等の内側のビュー（#3533）、PG17 の実機照合（未実施）。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+## #3714 の実装記録（Tx 内の ENUM 型を `ALTER COLUMN TYPE` の型に使い、DML の値解決を write txn で固定する。SQL-80・TABLE-19・TABLE-27 のポインタ）
+
+### 型名の解決元
+
+- `uses_writer_type_resolution` を `ALTER TABLE` 全体で真にした（`ALTER COLUMN TYPE` の ENUM 型名の除外を撤去）。簡易クエリと刻印つきの準備済み文は、`ADD COLUMN`・`ALTER COLUMN TYPE` の型名を共有 write txn の `search_path` で解決する。
+- 判別できる組（`search_path` が `s, public` で確定済みの `public.mood` があり、Tx で `s.mood` を作る形、およびその逆順）で、Tx の型へ解決されることをテストで固定した。同じ Tx で `DROP TYPE` した型は `42704`、依存列があれば `2BP01`。
+- ENUM を目標型にする `ALTER COLUMN TYPE` は autocommit でも変換規則の外で `42804`（`USING` つきは `0A000`）。Tx 内の「受理」は、型名を autocommit と同じ型へ解決し、同じ SQLSTATE を返すことを指す。TEXT から ENUM への変換などは追加しない（Tx 固有ではない既存の制約）。
+
+### 残す拒否（意図的）
+
+- 簡易クエリ・刻印つきの準備済み文の型名は write txn で解決するが、照合の根拠が無い経路（公開入口の生の `ParsedSql`・版が食い違う portal）は、確定済みカタログで書き換えた型名を持ちうる。同じ Tx で SCHEMA 配下の ENUM 型を作った後のこの経路の ENUM 型つき `ALTER TABLE` は、`check_extended_execute_after_ddl` が固定文言の `0A000`（名前・存在を含めない）で閉じる。印は従来の `schema_types_created`。
+- #3609 の記録（D4）の「ENUM 型の列型を持つ `ALTER TABLE` を writer の取得前に `0A000`」は、実際には public 表への `ADD COLUMN` で D7（`check_alter_table`）が先に `42501` を返していた（#3621 以降）。現状は、public 表は D7 の `42501`、SCHEMA 配下の表は受理または autocommit と同じ SQLSTATE、`0A000` は上の経路に限る。
+
+### SCHEMA 配下の表
+
+- `schema_alter_shape_allowed` から ENUM の除外を外した（`ADD COLUMN`・`Multiple` の子・`ALTER COLUMN TYPE`。配列を含む）。
+- 型の SCHEMA の生存・USAGE は、`alter_dependency_schema_keys` が ENUM 型名（内部キー）も返すため、既存の `recheck_alter_table_schemas_in_write_txn` が write txn 上で判定し直す（第 2 の判定器は作らない）。型の SCHEMA が消えていれば本体の型解決が `42704`。
+- 単体テスト（`schema_recheck_tests`）は、束縛ロールの非所有者と同じ Tx の REVOKE・GRANT で型の SCHEMA の USAGE の `42501` を固定する。
+
+### DML の値解決
+
+- ENUM のラベル検査は列型に埋め込まれた定義で行い、DDL 済みの Tx の表スキーマは `dml_table_schema` が write txn から読む。実装の変更は不要で、テストで固定した（確定済みの型を Tx で作り直したとき、INSERT・UPDATE・`ON CONFLICT` の代入・配列・拡張クエリの `$1` が Tx の語彙で検査される）。
+
+### テスト
+
+- engine `sql3714_txn_enum_alter_type`（解決元・SCHEMA 配下の表・依存・DML・拡張クエリ・生の `ParsedSql` の安全弁・3 テナント）、wire-server `sql80_txn_object_ddl`。
+- 受け皿が #3714 だった拒否固定は、受理または autocommit と一致の固定へ更新し、注記を外した（`sql3747_matrix`・`sql4024_schema_column_alter`・`sql4029_roles`・`schema_recheck_tests`・`sql80_txn_schema_enum`）。生の `ParsedSql` の安全弁の固定は `intentional: docs/design/explicit-transaction.md`。
+
+### 対象外
+
+- ENUM への変換そのもの（TEXT から ENUM など）は autocommit と同じ制約で、Tx 固有ではないため対応しない。
+- 引数スロットが ENUM 型になる再計画（#3823 の `0A000`）は #3533。
+- PG17 の実機照合は未実施。

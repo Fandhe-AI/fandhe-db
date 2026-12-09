@@ -188,31 +188,10 @@ fn create_table_positions(tokens: &[Token], out: &mut Vec<TypePos>) {
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] <表> <アクション>[, ..]` の列の追加・型の変更。
 fn alter_table_positions(tokens: &[Token], out: &mut Vec<TypePos>) {
-    alter_table_scan(tokens, out, &mut Vec::new());
+    alter_table_scan(tokens, out);
 }
 
-/// `ALTER TABLE` 文が `ALTER [COLUMN] .. [SET DATA] TYPE <型>` の列型位置に、組み込み型名ではない名前
-/// （ENUM 型名の候補。修飾名を含む）を持つか（Issue #3621）。
-///
-/// 呼び出し元は `core` の `uses_writer_type_resolution`。`ALTER COLUMN TYPE` の ENUM 型名は確定済みカタログで
-/// 解決する範囲なので、その文だけ従来の読み取り源に保つ。`ALTER COLUMN id TYPE BIGINT` のような組み込み型名の
-/// 位置はカタログを引かないため、同じ文の `ADD COLUMN` の型名の解決源を変えない（位置ごとに解決源を選ぶ。
-/// 第 2 の走査器を作らず [`alter_table_scan`] を共有する）。
-pub(crate) fn alter_table_has_enum_alter_type_position(tokens: &[Token]) -> bool {
-    let mut idx = Vec::new();
-    alter_table_scan(tokens, &mut Vec::new(), &mut idx);
-    idx.into_iter().any(|i| {
-        match tokens
-            .get(i)
-            .and_then(crate::sql::relation_name::unqualified_ident_name)
-        {
-            Some(name) => !crate::sql::ddl_column_type::is_type_name_head(name),
-            None => true,
-        }
-    })
-}
-
-fn alter_table_scan(tokens: &[Token], out: &mut Vec<TypePos>, alter_type_indices: &mut Vec<usize>) {
+fn alter_table_scan(tokens: &[Token], out: &mut Vec<TypePos>) {
     if !(is_word(tokens.first(), "ALTER") && is_word(tokens.get(1), "TABLE")) {
         return;
     }
@@ -273,7 +252,6 @@ fn alter_table_scan(tokens: &[Token], out: &mut Vec<TypePos>, alter_type_indices
                 k += 2;
             }
             if is_word(tokens.get(k), "TYPE") && is_name(tokens.get(k + 1)) {
-                alter_type_indices.push(k + 1);
                 out.push(TypePos {
                     index: k + 1,
                     column_type: true,
@@ -306,28 +284,6 @@ mod tests {
 
     fn names(sql: &str) -> Vec<String> {
         positions(sql).into_iter().map(|(n, _)| n).collect()
-    }
-
-    #[test]
-    fn alter_type_position_is_distinguished_from_add_column() {
-        let has = |sql: &str| {
-            alter_table_has_enum_alter_type_position(
-                &crate::sql::lexer::tokenize(sql).expect("tokenize"),
-            )
-        };
-        assert!(!has("ALTER TABLE t ADD COLUMN m mood"));
-        assert!(!has("ALTER TABLE t ADD COLUMN a mood, ADD COLUMN b mood[]"));
-        assert!(has("ALTER TABLE t ALTER COLUMN m TYPE mood"));
-        assert!(has("ALTER TABLE t ALTER m SET DATA TYPE mood"));
-        assert!(has("ALTER TABLE t ALTER m TYPE s.mood"));
-        assert!(has(
-            "ALTER TABLE t ADD COLUMN a mood, ALTER COLUMN m TYPE mood"
-        ));
-        // 組み込み型名の ALTER COLUMN TYPE はカタログを引かないので ADD COLUMN の解決源を変えない。
-        assert!(!has(
-            "ALTER TABLE t ADD COLUMN a mood, ALTER COLUMN m TYPE BIGINT"
-        ));
-        assert!(!has("SELECT 1"));
     }
 
     #[test]

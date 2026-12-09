@@ -163,22 +163,18 @@ fn ddl_principals_get_the_same_absence_codes() {
     }
 }
 
-/// 判定順: 権限の検査が未対応形の拒否より先。権限の無い主体には未対応形も `42501`（形の有無を返さない）。
-/// DDL 権限のある主体では Tx だけが固定文言で拒否し、autocommit は別の応答になる。
-// tracked: #3714
+/// 判定順: 権限の検査が先。権限の無い主体には `42501`（形の有無を返さない）。DDL 権限のある主体では ENUM 型の列の追加も
+/// 全入口で autocommit と同じ応答になる（Issue #3714）。
 #[test]
-fn permission_check_precedes_unsupported_alter_form() {
+fn permission_check_precedes_enum_column_add() {
     let sql = "ALTER TABLE s.t ADD COLUMN m s.mood";
     for who in ALL {
         for entry in [Entry::Simple, Entry::Ext] {
             let got = in_tx(who, sql, entry);
-            if has_ddl(who) {
-                assert!(got.starts_with("0A000"), "{who:?} {entry:?}: {got}");
-                assert_ne!(autocommit(who, sql), got, "{who:?} {entry:?}");
-            } else {
+            if !has_ddl(who) {
                 assert_eq!(got, DENIED, "{who:?} {entry:?}");
-                assert_eq!(autocommit(who, sql), DENIED);
             }
+            assert_eq!(autocommit(who, sql), got, "{who:?} {entry:?}");
         }
     }
 }
