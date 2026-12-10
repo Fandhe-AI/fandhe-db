@@ -3836,6 +3836,7 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 
 - 簡易クエリの全形は PG17 と一致（`42P10`、対照形は受理）。
 - 拡張クエリ: PG17 は Bind の段で `42P10` を返し、本実装は Execute の段で返す（Bind が `BIND_OK` を返す）。DROP の前後・autocommit（DROP を確定させた後）のいずれでも同じ差で、DDL に依らない既存の段の差。最終の SQLSTATE は一致する。Describe は両者とも列なし（`NODATA`）で一致する。本 Issue では対応しない（DDL に依らず、索引推論の判断にも影響しないため）。
+- 後続: Issue #3933 で拡張クエリの段を Bind へそろえた（`ON CONFLICT (列)` の VALUES 形。判断・読み取り源・行列は `docs/design/sql-upsert.md`「Issue #3933 追記」）。
 
 ## #3852 の確認記録（DDL 済みの Tx の UPDATE・DELETE の WHERE のルーチン呼び出し。SQL-80 のポインタ。親 #3729）
 
