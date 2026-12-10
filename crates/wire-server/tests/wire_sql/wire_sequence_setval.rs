@@ -156,6 +156,7 @@ fn extended_protocol_setval_and_bind_parameters_are_rejected() {
 
 /// `SELECT nextval('<名>')`（Issue #3798）: 列名 `nextval`（別名があれば別名）・bigint の 1 行・`SELECT 1`。
 /// 拡張クエリでも同じ値とタグで、`$n` は Parse で `0A000`。
+/// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
 fn select_nextval_simple_and_extended() {
     let (core, _guard) = setup();

@@ -119,6 +119,7 @@ fn autocommit_sequence_of_values_and_alias() {
     assert_eq!(single(last, "lastval"), 501);
 }
 
+/// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
 fn autocommit_rejections_and_limit() {
     let (core, _g) = new_core("sql3798_rej");

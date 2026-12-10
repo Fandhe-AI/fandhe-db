@@ -48194,6 +48194,7 @@ mod sequence_function_tests {
         );
     }
 
+    /// intentional: docs/design/sequence-namespace-and-ledger.md
     #[test]
     fn nextval_rejections_map_to_the_setval_codes() {
         let code = |sql: &str| parse(sql).expect_err(sql).wire_code();
