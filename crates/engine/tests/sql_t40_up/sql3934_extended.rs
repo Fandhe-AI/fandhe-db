@@ -216,6 +216,8 @@ fn extended_describe_is_no_data_and_does_not_execute() {
 }
 
 /// `ROLLBACK TO` と `ROLLBACK` の後は、DDL・CTAS（拡張クエリ）のどちらの表も残らない。
+/// `ROLLBACK TO sp` は単体で検証する。同じ Tx の中で巻き戻された表が見えず（`42P01`。確認の失敗は別のセーブポイントで
+/// 回復する）、セーブポイントより前に作った表は残り、COMMIT の後も巻き戻された表は残らない。
 #[test]
 fn extended_ctas_after_ddl_rolls_back_cleanly() {
     for end in ["ROLLBACK TO sp", "ROLLBACK"] {
@@ -223,6 +225,13 @@ fn extended_ctas_after_ddl_rolls_back_cleanly() {
         let mut s = bound_session();
         let mut t = core.new_session_transaction();
         tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
+        tx_ok(
+            &core,
+            "alice",
+            &mut s,
+            &mut t,
+            "CREATE TABLE keep (n INTEGER)",
+        );
         tx_ok(&core, "alice", &mut s, &mut t, "SAVEPOINT sp");
         tx_ok(
             &core,
@@ -242,15 +251,31 @@ fn extended_ctas_after_ddl_rolls_back_cleanly() {
         .expect("extended ctas");
         assert_eq!(ctas_rows(&out), Some(2));
         tx_ok(&core, "alice", &mut s, &mut t, end);
-        if end != "ROLLBACK" {
-            tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
+        if end == "ROLLBACK" {
+            for table in ["dst", "early", "keep"] {
+                assert_eq!(count(&core, "alice", table), Err(MISSING.to_string()));
+            }
+            continue;
         }
+        // 同じ Tx の中: 巻き戻された表は見えず、セーブポイントより前の表は見える。
+        tx_ok(&core, "alice", &mut s, &mut t, "SELECT COUNT(*) FROM keep");
         for table in ["dst", "early"] {
-            assert_eq!(
-                count(&core, "alice", table),
-                Err(MISSING.to_string()),
-                "{end}"
-            );
+            tx_ok(&core, "alice", &mut s, &mut t, "SAVEPOINT probe");
+            let err = tx(
+                &core,
+                "alice",
+                &mut s,
+                &mut t,
+                &format!("SELECT COUNT(*) FROM {table}"),
+            )
+            .expect_err("rolled back table must be invisible");
+            assert_eq!(err.wire_code(), MISSING, "{table}");
+            tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK TO probe");
+        }
+        tx_ok(&core, "alice", &mut s, &mut t, "COMMIT");
+        assert_eq!(count(&core, "alice", "keep"), Ok(0));
+        for table in ["dst", "early"] {
+            assert_eq!(count(&core, "alice", table), Err(MISSING.to_string()));
         }
     }
 }
