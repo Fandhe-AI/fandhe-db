@@ -3769,7 +3769,7 @@ impl<L: crate::sql::allowlist::TableLookup> crate::sql::allowlist::TableLookup
         // 一時表が同名の永続ビューを隠す判定は上の `inner.table_exists` が済ませている（一時表が在れば真）。
         // `TableLookup::view_definition` は経由しない（DDL 済みの Tx の解析区間でビューの展開の印が立ち、
         // `check_view_read_shape` が `0A000` にするため。Parse 前の `42809` と同じ応答に保つ）。
-        Ok(self.core.is_view_overlaid(name))
+        self.core.try_is_view_overlaid(name)
     }
 }
 
@@ -3783,8 +3783,8 @@ impl EngineCore {
         stmt: &crate::sql::allowlist::ValidatedTruncate,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         for name in &stmt.table_names {
-            // 同じ Tx で作ったビューも拾う（`is_view_overlaid` と同じ判定。読めないときはビュー扱いで拒否側に倒す）。
-            if self.is_view_overlaid(name) {
+            // 同じ Tx で作ったビューも拾う。読み取りの失敗は伝播させて拒否する（fail-closed）。
+            if self.try_is_view_overlaid(name)? {
                 return Err(crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
                     name: name.clone(),
                 });
@@ -3801,12 +3801,23 @@ impl EngineCore {
     /// 依らず重ね見のビューの有無を先に引く（同じ Tx で作ったビューを取りこぼさない）。引けないときは
     /// [`Self::view_definition_overlaid`] と同じ（読み失敗は閉じる側の「ビュー」扱い）。
     pub(super) fn is_view_overlaid(&self, name: &str) -> bool {
-        match crate::sql::txn_overlay::overlay_view_exists(&self.storage, name) {
-            Some(exists) => exists,
-            None => self
-                .view_definition_overlaid(name)
-                .map_or(true, |d| d.is_some()),
+        self.try_is_view_overlaid(name).unwrap_or(true)
+    }
+
+    /// [`Self::is_view_overlaid`] の、読み取りの失敗を返す版。
+    /// - 用途: 「ビューなら検査を省く・存在とみなす」向きの呼び出し元は、失敗を `true` に丸めず伝播させる（fail-closed）。
+    /// - エラー: カタログの読み取り失敗（`table_lookup_error` で SQL 表層の契約へ写像）。
+    pub(super) fn try_is_view_overlaid(
+        &self,
+        name: &str,
+    ) -> Result<bool, crate::sql::allowlist::SqlSurfaceError> {
+        if let Some(exists) = crate::sql::txn_overlay::overlay_view_exists(&self.storage, name) {
+            return Ok(exists);
         }
+        Ok(self
+            .view_definition_overlaid(name)
+            .map_err(crate::catalog::table_lookup_error)?
+            .is_some())
     }
 
     /// 書き込み先がビューか（`Some`）を返す。中身の真偽は、DDL 済みの Tx の重ね見の区間で解決し検査する（`true`）か

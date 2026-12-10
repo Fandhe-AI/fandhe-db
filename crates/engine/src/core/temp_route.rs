@@ -807,8 +807,11 @@ impl EngineCore {
         // 止まり書き込みに届かない。ここで `PRIV_TRUNCATE` を課すと ACL の有無で `42501` と `42809` に分かれるため課さない。
         // 表へ解決された名前は、Bind の再 Parse の後にこの入口で `PRIV_TRUNCATE` が必ず課される（Issue #3754）。
         if let ParsedSql::Truncate(stmt) = parsed {
-            if stmt.table_names.iter().any(|n| self.is_view_overlaid(n)) {
-                return Ok(());
+            // 読み取りの失敗は `?` で伝播させ、検査を省かない（fail-closed）。
+            for name in &stmt.table_names {
+                if self.try_is_view_overlaid(name)? {
+                    return Ok(());
+                }
             }
         }
         // SQL-40・Issue #1968: 書き込み系の文（INSERT／UPDATE／DELETE／TRUNCATE 等）も同じ入口で判定する。
