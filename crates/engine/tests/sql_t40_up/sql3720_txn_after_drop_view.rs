@@ -781,6 +781,21 @@ fn truncate_parsed_before_drop_view_is_decided_by_the_catalog_at_execute() {
         }
         assert_eq!(rows_t(), before, "{sql}: base table must stay intact");
     }
+    // 3 テナント: bob・carol の応答（SQLSTATE・文言）は alice と同じで、他テナントの行・定義の有無で変わらない。
+    for tenant in ["bob", "carol"] {
+        let who = Who { tenant, role: None };
+        let pre = ["DROP VIEW v"];
+        let mut o = obs(who, &pre, "TRUNCATE v");
+        o.ext = Some(true);
+        let mut a = obs(OPERATOR, &pre, "TRUNCATE v");
+        a.ext = Some(true);
+        assert_eq!(run_obs(&core, &o), run_obs(&core, &a), "{tenant}");
+    }
+    assert_eq!(
+        rows_t(),
+        before,
+        "other tenants must not change the base table"
+    );
 }
 
 // ---------------------------------------------------------------------
