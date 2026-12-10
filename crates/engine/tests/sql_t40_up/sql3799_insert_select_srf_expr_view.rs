@@ -751,3 +751,46 @@ fn computed_column_view_over_legacy_pseudo_id_table() {
     let q = query(auto(&core, "bob", &mut sb, "SELECT id, n FROM lv"));
     assert!(rows(&q).is_empty());
 }
+
+/// 明示 `LIMIT` つきの式つき列ビューは `ORDER BY`（昇順・降順）・`OFFSET` つきでも受理し、
+/// 参照結果の行と順序が PostgreSQL 17 の意味（本文の `ORDER BY`・`OFFSET`・`LIMIT` を先に適用）と一致する。
+#[test]
+fn computed_column_view_with_explicit_limit_keeps_order_and_offset() {
+    let (core, _g, mut s) = setup("sql3799_view_limit");
+    auto(
+        &core,
+        "alice",
+        &mut s,
+        "CREATE TABLE t (n BIGINT PRIMARY KEY, v INT)",
+    );
+    auto(
+        &core,
+        "alice",
+        &mut s,
+        "INSERT INTO t (n, v) VALUES (5, 50), (1, 10), (4, 40), (2, 20), (3, 30), (6, 60)",
+    );
+    for sql in [
+        "CREATE VIEW va AS SELECT n + 1 AS x FROM t ORDER BY n LIMIT 3 OFFSET 1",
+        "CREATE VIEW vd AS SELECT n + 1 AS x FROM t ORDER BY n DESC LIMIT 3 OFFSET 1",
+        "CREATE VIEW vl AS SELECT n + 1 AS x FROM t ORDER BY n LIMIT 2",
+    ] {
+        let o = auto(&core, "alice", &mut s, sql);
+        assert!(matches!(o, SqlOutcome::CreateView(_)), "{sql}: {o:?}");
+    }
+    // 本文: n 昇順 1..6 のうち OFFSET 1・LIMIT 3 は n = 2,3,4 で x = 3,4,5。
+    let q = query(auto(&core, "alice", &mut s, "SELECT x FROM va"));
+    assert_eq!(rows(&q), ints(&[&[3], &[4], &[5]]));
+    // 本文: n 降順 6..1 のうち OFFSET 1・LIMIT 3 は n = 5,4,3 で x = 6,5,4。
+    let q = query(auto(&core, "alice", &mut s, "SELECT x FROM vd"));
+    assert_eq!(rows(&q), ints(&[&[6], &[5], &[4]]));
+    // 外側の ORDER BY・WHERE は本文の切り出しの後に掛かる。
+    let q = query(auto(
+        &core,
+        "alice",
+        &mut s,
+        "SELECT x FROM vd WHERE x > 4 ORDER BY x",
+    ));
+    assert_eq!(rows(&q), ints(&[&[5], &[6]]));
+    let q = query(auto(&core, "alice", &mut s, "SELECT x FROM vl"));
+    assert_eq!(rows(&q), ints(&[&[2], &[3]]));
+}

@@ -1063,6 +1063,6 @@ TABLE-18・TABLE-38・TABLE-41・TABLE-43・SQL-24・RLS-10 (b) のポインタ�
 ## Issue #3799 追記（式つき列のビュー）
 
 - `CREATE VIEW v AS SELECT id + 300 AS id, v FROM src` を評価後射影形として受理する。単純形（インライン展開）は式の列を外側のあらゆる位置へ置換する必要があり、CTE・派生表と共有するため広げない。
-- 本文の条件: 組み込み関数だけの式（UDF・サブクエリ・`COLLATE` は `42601`）、`ORDER BY`／`OFFSET`／ウィンドウなし、`SELECT *` との併用なし。`CREATE MATERIALIZED VIEW`・CTAS は従来どおり `42601`。
+- 本文の条件: 組み込み関数だけの式（UDF・サブクエリ・`COLLATE` は `42601`）、ウィンドウなし、`LIMIT` 省略時は `ORDER BY`／`OFFSET` なし（明示 `LIMIT` つきは `ORDER BY`・`OFFSET` を本文で適用して受理）、`SELECT *` との併用なし。`CREATE MATERIALIZED VIEW`・CTAS は従来どおり `42601`。
 - `LIMIT` のない本文は参照のたびに結果行数上限で評価し、超えたら `54000`（黙って切り詰めない）。表が上限より大きいと外側の WHERE・LIMIT によらず `54000`。
 - 対象外（`intentional:` 注記済み）: 式つき列のビュー経由の書き込み（`55000`）。ビュー経由の更新は #3691。
