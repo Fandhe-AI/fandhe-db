@@ -525,7 +525,7 @@ fn computed_column_view_survives_reopen() {
 }
 
 /// 式つき列のビューの対象外の形は固定の拒否のまま。
-// tracked: #3160, #3691
+// tracked: #3160
 #[test]
 fn computed_column_view_unsupported_forms_stay_rejected() {
     let (core, _g, mut s) = setup_src("sql3799_view_rejects");

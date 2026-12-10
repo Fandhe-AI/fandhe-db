@@ -542,7 +542,7 @@ fn other_tenants_neither_change_nor_leak_into_describe_or_execute() {
     assert_eq!(before, after);
 }
 
-// tracked: #3691
+// tracked: #3533
 #[test]
 fn instead_of_triggers_stay_rejected_in_every_extended_entry() {
     let extra = [
@@ -570,7 +570,7 @@ fn instead_of_triggers_stay_rejected_in_every_extended_entry() {
     }
 }
 
-// tracked: #3691, #3533
+// tracked: #3533
 #[test]
 fn unwired_ddl_keeps_extended_view_writes_closed() {
     for (label, ddls) in [

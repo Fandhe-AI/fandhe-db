@@ -20,7 +20,7 @@ const INSTEAD_OF: [&str; 8] = [
     "CREATE TRIGGER g_d INSTEAD OF DELETE ON s.v FOR EACH ROW EXECUTE FUNCTION f_io()",
 ];
 
-// tracked: #3691
+// tracked: #3533
 #[test]
 fn instead_of_triggers_are_rejected_without_side_effects() {
     let w = built("r3974-io", &INSTEAD_OF);
@@ -55,7 +55,7 @@ fn rejections_shared_with_autocommit_match_the_oracle() {
     }
 }
 
-// tracked: #3691, #3533
+// tracked: #3533
 #[test]
 fn unwired_ddl_keeps_view_writes_closed() {
     for (label, ddls) in [
@@ -90,7 +90,7 @@ fn unwired_ddl_keeps_view_writes_closed() {
     }
 }
 
-// tracked: #3691
+// tracked: #4228
 #[test]
 fn trigger_bodies_cannot_write_through_a_view_after_ddl() {
     let w = built(

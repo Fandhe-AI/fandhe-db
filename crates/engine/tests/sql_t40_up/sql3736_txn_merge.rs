@@ -794,7 +794,7 @@ fn triggers_for_events_in_when_clauses_match_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3691, #3533
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -1047,7 +1047,7 @@ fn extended_merge_binds_parameters_for_added_columns() {
 }
 
 // Issue #3829: 拡張クエリでも残る拒否の形は固定文言の `0A000` で、書き込みは起きない（Parse が先に拒否してもよい）。
-// tracked: #3691, #3533
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn extended_forms_that_stay_rejected_after_ddl() {
@@ -1349,7 +1349,6 @@ fn three_tenants_do_not_cross_through_extended_merge() {
 
 // Issue #3829: 一時表を持つセッションでも、永続 MERGE（`RETURNING` 無し）は DDL の前に Parse した文の再解決を
 // 基準なしで通す（`SessionRouted` の永続側の包みを外して MERGE と判定する）。
-// tracked: #3691
 #[test]
 fn extended_merge_parsed_before_ddl_passes_in_session_with_temp_table() {
     let (core, _g) = new_core("sql3829-temp-session");
@@ -1374,7 +1373,8 @@ fn extended_merge_parsed_before_ddl_passes_in_session_with_temp_table() {
     let mut txn = core.new_session_transaction();
     run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
     run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
-    let o = ext_exec(&core, &mut s, &mut txn, &prepared).expect("must not hit cached-plan 0A000");
+    let o = ext_exec(&core, &mut s, &mut txn, &prepared)
+        .expect("must not hit the cached-plan rejection");
     assert_eq!(affected(o), 2);
 }
 // ---- Issue #3972: 部分クエリの元（`USING (SELECT ...) AS q`）。内側は共有 write txn から束縛・実体化する ----

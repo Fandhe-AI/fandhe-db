@@ -268,7 +268,7 @@ fn view_target_merge_after_ddl_matches_the_committed_ddl_oracle() {
 }
 
 // 絶対値: 受理される形の結果・事後の状態と、拒否の SQLSTATE。
-// tracked: #3691
+// intentional: docs/design/sql-merge.md
 #[test]
 fn view_target_merge_absolute_outcomes() {
     let dump = |l: &str| observe(by_label(l), false, Mode::Simple);
@@ -433,7 +433,7 @@ fn view_target_merge_does_not_cross_tenants() {
 }
 
 // 残す拒否: ビュー元・ビューや matview を読む部分クエリの元・EXPLAIN・DO ブロックは固定文言の `0A000` で、Tx は Failed になる。
-// tracked: #3691
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_with_a_view_target() {

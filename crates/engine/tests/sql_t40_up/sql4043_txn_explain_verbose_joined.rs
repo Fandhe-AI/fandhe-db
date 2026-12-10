@@ -355,28 +355,28 @@ fn verbose_writes_nothing_and_leaves_the_ledger_unused() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3533
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
     let jd = "UPDATE t SET body = u.body FROM u WHERE t.id = u.id";
     let cases: Vec<Row> = vec![
-        // tracked: #3691
+        // tracked: #3533
         (
             "subquery-source",
             &[],
             ADD_EXTRA,
             format!("{V}MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"),
         ),
-        // tracked: #3691
+        // tracked: #3533
         (
             "view-target",
             &["CREATE VIEW vw AS SELECT id, body FROM t"],
             ADD_EXTRA,
             format!("{V}MERGE INTO vw USING u ON vw.id = u.id WHEN MATCHED THEN DELETE"),
         ),
-        // tracked: #3691
+        // tracked: #3533
         (
             "view-source",
             &["CREATE VIEW vw AS SELECT id, body FROM u"],

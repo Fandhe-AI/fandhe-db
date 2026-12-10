@@ -377,7 +377,7 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
 /// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed` を別に要求し、SCHEMA の DDL を積んだ Tx は `schema_added` のみの形だけを許可ゲート（Issue #4035）が通す。結線していない形は
 /// `false`（`0A000`。fail-closed）:
-/// - `MERGE` の元が部分クエリの形（#3691）。`EXPLAIN (VERBOSE)` の結合形と `MERGE` は Issue #4043 で素の `EXPLAIN` と同じ範囲を受理する。素の `EXPLAIN [ANALYZE]` の
+/// - `MERGE` の元が部分クエリの形（#3533）。`EXPLAIN (VERBOSE)` の結合形と `MERGE` は Issue #4043 で素の `EXPLAIN` と同じ範囲を受理する。素の `EXPLAIN [ANALYZE]` の
 ///   `UPDATE ... FROM`・`DELETE ... USING` は実表 source のみ Issue #3777 で、`MERGE` は元が実表の形のみ Issue #3778 で受理する
 /// - JOIN・集合演算・CTE を入力にする形のビュー・VERBOSE（受け皿は #3533）
 ///
@@ -447,9 +447,9 @@ pub(super) fn post_ddl_explain_dml_allowed(d: &crate::sql::explain_dml::ExplainD
         ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
         ExplainDml::UpdateFrom(v) => explain_dml_sources_are_tables(&v.sources),
         ExplainDml::DeleteUsing(v) => explain_dml_sources_are_tables(&v.sources),
-        // `MERGE` は元が表名の形だけ受理する（部分クエリの元は #3691）。ビュー元・ビュー対象は構文で区別できないが、
+        // `MERGE` は元が表名の形だけ受理する（部分クエリの元は #3533）。ビュー元・ビュー対象は構文で区別できないが、
         // `check_view_read_shape` が EXPLAIN 系のビューを読む形を先に閉じ、束縛後の検査（多重防御）も固定文言の
-        // `0A000` で閉じる（受け皿は #3691）。
+        // `0A000` で閉じる（受け皿は #3533）。
         ExplainDml::Merge(v) => {
             matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
         }
@@ -648,7 +648,7 @@ fn dml_sources_wired(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
     sources.iter().all(each)
 }
 
-/// `EXPLAIN` の結合 DML の source が実表だけか。ビュー source は EXPLAIN 側が未結線のため閉じる（受け皿は #3691）。
+/// `EXPLAIN` の結合 DML の source が実表だけか。ビュー source は EXPLAIN 側が未結線のため閉じる（受け皿は #3533）。
 fn explain_dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
     sources
         .iter()
@@ -1097,7 +1097,7 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => !removed,
         // Issue #3974（SQL-80・TABLE-43 のポインタ）: ビューへの `INSERT`・`UPDATE`・`DELETE` は、解析を重ね見の区間で検査した
         // 文（`post_ddl_checked`）だけ簡易クエリで受理する。実行は共有 write txn を読む。印の無い文（PL/pgSQL 本体・区間外の
-        // 解析）は閉じたまま。拡張クエリは [`simple_query_only_after_ddl_form`] が閉じる（受け皿は #3691）。
+        // 解析）は閉じたまま（受け皿は #3533）。INSTEAD OF つきビューへの書き込みは別経路で固定文言の `0A000` に閉じる（受け皿は #3533）。
         ParsedSql::ViewInsert(v) => {
             !removed && !schema_changed && !temp_routed && v.post_ddl_checked()
         }
@@ -1125,7 +1125,7 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、種別の最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
         // `resolve_from`）が持つ。元の単純形ビューは Issue #3973、ビュー対象は Issue #3976 で受理し、ビュー対象とビュー元の組・
-        // 内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
+        // 内側が列挙外の部分クエリの元は固定文言の `0A000`（設計記録を参照。受け皿は #3533）。トリガの発火は
         // Issue #3981 で実行本体に任せた（事前拒否しない）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(_) => {
@@ -1137,7 +1137,7 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3967（SQL-63・SQL-80 のポインタ）: データ変更 CTE を受理する（拡張クエリは Issue #3969）。事前 3 段（外側の事前計画・
         // `RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの読み取りとも共有 write txn を読む
         // （`dm_cte_exec`。`ddl_writer`）。主クエリが実表等を読む形（`DmMain::Read`）は最上位の読み取りと同じ
-        // [`post_ddl_read_allowed`] に通す（ビューを読む形は [`check_view_read_shape`] が閉じる。受け皿は #3691）。
+        // [`post_ddl_read_allowed`] に通す（ビューを読む形は [`check_view_read_shape`] が閉じる。受け皿は #3533）。
         // `DmMain` は網羅的に match し、新しい形は黙って受理しない（fail-closed）。拡張クエリは Issue #3969 で受理する
         // （Describe は `describe_dm_cte_in_txn_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         // 副文の対象表・波及先のトリガは Issue #3968 で実行本体の発火に任せる。`guarded`・`schema_changed` は上の分岐で閉じたまま。

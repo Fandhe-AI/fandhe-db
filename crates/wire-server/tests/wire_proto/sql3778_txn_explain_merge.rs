@@ -228,7 +228,7 @@ fn three_tenants_do_not_leak_into_explain_merge() {
 const SUBQUERY_SOURCE: &str =
     "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE";
 
-// tracked: #3691, #3533
+// tracked: #3533
 #[test]
 fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
     for form in ["subquery-source", "removed"] {
@@ -283,7 +283,7 @@ fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
     }
 }
 
-// tracked: #3691
+// tracked: #3533
 #[test]
 fn implicit_transaction_rejected_merge_rolls_back_the_ddl() {
     let (core, _guard) = new_core("sql3778-implicit-rej-wire");
