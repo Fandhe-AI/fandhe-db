@@ -306,8 +306,7 @@ fn wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transactio
 /// 保持している間は、包含しない構成の CREATE でも `55P03` が先に返る（対象が存在してもしなくても同じ応答。
 /// `55P03` は writer の使用状況だけに依存する）。保持者がいなければ、同じ文が（対象の有無によらず）固定の
 /// `42501` になる。明示 Tx と違い、認可より先に writer を取る。時間は計測しない。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3555 の実装記録」
+// tracked: #3632
 #[test]
 fn wire_implicit_transaction_takes_the_writer_before_the_inclusion_rejection() {
     let (addr, _guard) = spawn("wire-mv-implicit-writer");
