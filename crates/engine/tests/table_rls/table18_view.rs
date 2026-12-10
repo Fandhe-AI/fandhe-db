@@ -231,7 +231,7 @@ fn disallowed_view_body_forms_are_rejected_and_not_persisted() {
         "CREATE VIEW v AS SELECT * FROM docs USING PLAN('q') LIMIT 10",
         "CREATE VIEW v AS SELECT id FROM docs LIMIT 5 UNION SELECT id FROM docs LIMIT 5",
         "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (ORDER BY lang) FROM docs LIMIT 5",
-        "CREATE VIEW v AS SELECT lower(body) FROM docs LIMIT 5",
+        "CREATE VIEW v AS SELECT nosuchfn(body) FROM docs LIMIT 5",
         "CREATE VIEW v AS SELECT SUM(id + 1) FROM docs",
         "CREATE VIEW v AS EXPLAIN SELECT * FROM docs LIMIT 5",
         "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT * FROM docs",

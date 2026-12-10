@@ -32,8 +32,8 @@ use crate::catalog::{ColumnDef, ColumnType, TableSchema};
 use crate::row_codec::ScalarRef;
 
 use super::allowlist::{
-    BufferedOuter, BufferedRows, Projection, ScalarOrderKey, ScanOrderKey, SqlSurfaceError,
-    ValidatedAggregate, ValidatedBufferedView, ValidatedScan,
+    BufferedOuter, BufferedRows, Projection, ScalarOrderKey, ScanOrderKey, SelectItem,
+    SqlSurfaceError, ValidatedAggregate, ValidatedBufferedView, ValidatedScan,
 };
 use super::cell_sort::{reorder, sort_rows, OrderClass, OrderKeyPlan};
 use super::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
@@ -135,11 +135,20 @@ enum OutCol {
     Plain(usize),
     /// ウィンドウ項目（`ScanPlan::bound.windows()` の添字）。
     Window(usize),
+    /// 式項目（`RowsPlan::exprs` の添字）。
+    Expr(usize),
+}
+
+/// 行形の外側の式項目 1 つ（本文の結果列に束縛済み。評価は行ごと）。
+struct ExprOut {
+    program: super::expr_program::ExprProgram,
+    result_ty: Option<ColumnType>,
 }
 
 /// 行形の外側の計画。
 struct RowsPlan {
     out: Vec<OutCol>,
+    exprs: Vec<ExprOut>,
     scan: ScanPlan,
     order: RowOrder,
     limit: usize,
@@ -346,13 +355,135 @@ pub(crate) fn rename_body_columns(
     Ok(renamed)
 }
 
+/// 式項目つき射影の計画（[`plan_rows`] が使う）。
+struct ItemsPlan {
+    out: Vec<OutCol>,
+    columns: Vec<ColumnMeta>,
+    exprs: Vec<ExprOut>,
+    /// 項目が参照する本文の結果列名。
+    idents: HashSet<String>,
+}
+
+/// 本文の結果列の名前だけを `name` へ替えたメタデータ。
+fn meta_named(meta: &ColumnMeta, name: &str) -> ColumnMeta {
+    match meta {
+        ColumnMeta::Id | ColumnMeta::AliasedId { .. } => super::exec::aliased_id_column_meta(name),
+        ColumnMeta::Scalar { ty, .. } => ColumnMeta::Scalar {
+            name: name.to_string(),
+            ty: ty.clone(),
+        },
+        ColumnMeta::Computed { ty, .. } => ColumnMeta::Computed {
+            name: name.to_string(),
+            ty: ty.clone(),
+        },
+        ColumnMeta::Record { fields, array, .. } => ColumnMeta::Record {
+            name: name.to_string(),
+            fields: fields.clone(),
+            array: *array,
+        },
+    }
+}
+
+/// 外側の式項目を本文の結果列（合成スキーマ）へ束縛する。
+/// - 受理: 組み込み関数だけの式と列参照（`*` との併用は不可）
+/// - 拒否: 本文が公開しない列（疑似列 `id` を含む）は `22000`、UDF 呼び出しは `42601`
+fn plan_items(
+    body_columns: &[ColumnMeta],
+    view_name: &str,
+    items: &[SelectItem],
+    udfs: &UdfRegistry,
+) -> Result<ItemsPlan, SqlSurfaceError> {
+    let mut idents = HashSet::new();
+    for item in items {
+        match item {
+            SelectItem::Column(n) if n == "*" => {
+                return Err(SqlSurfaceError::unsupported(
+                    "expression projection items cannot be combined with * over this view",
+                ))
+            }
+            SelectItem::Column(n) => {
+                idents.insert(n.clone());
+            }
+            SelectItem::Expr { expr, .. } => {
+                if super::udf_call::first_non_builtin_call(expr).is_some() {
+                    return Err(SqlSurfaceError::unsupported(
+                        "only built-in functions are supported in expression projection items over this view",
+                    ));
+                }
+                super::parser::collect_expr_idents(expr, &mut idents);
+            }
+        }
+    }
+    let names = body_column_names(body_columns);
+    for ident in &idents {
+        if !names.iter().any(|n| n == ident) {
+            return Err(SqlSurfaceError::undefined_column(ident));
+        }
+    }
+    check_unambiguous(body_columns, &idents)?;
+    let (schema, _types) = synth_schema(view_name, body_columns);
+    let mut budget = super::udf_call::MAX_EXPR_NODES;
+    let bound = super::parser::bind_projection(
+        &Projection::Items(items.to_vec()),
+        &schema,
+        udfs,
+        &mut budget,
+    )?;
+    let mut out = Vec::with_capacity(bound.len());
+    let mut columns = Vec::with_capacity(bound.len());
+    let mut exprs = Vec::new();
+    for col in bound {
+        match col {
+            super::parser::ProjectedColumn::Column { index, name } => {
+                let meta = body_columns.get(index).ok_or_else(internal_error)?;
+                columns.push(meta_named(meta, &name));
+                out.push(OutCol::Plain(index));
+            }
+            super::parser::ProjectedColumn::Computed {
+                name,
+                expr,
+                result_ty,
+                ..
+            } => {
+                columns.push(super::exec::computed_column_meta(&name, &result_ty));
+                out.push(OutCol::Expr(exprs.len()));
+                exprs.push(ExprOut {
+                    program: super::expr_program::ExprProgram::compile(&expr),
+                    result_ty,
+                });
+            }
+            // 疑似列 `id`・ハイブリッド詳細は本文の結果列ではない（fail-closed）。
+            super::parser::ProjectedColumn::Id
+            | super::parser::ProjectedColumn::AliasedId { .. }
+            | super::parser::ProjectedColumn::HybridDetail { .. } => {
+                return Err(SqlSurfaceError::undefined_column("id"));
+            }
+        }
+    }
+    Ok(ItemsPlan {
+        out,
+        columns,
+        exprs,
+        idents,
+    })
+}
+
 fn plan_rows(
     body_columns: &[ColumnMeta],
     view_name: &str,
     rows: &BufferedRows,
     udfs: &UdfRegistry,
 ) -> Result<OuterPlan, SqlSurfaceError> {
-    let (indices, metas) = resolve_projection(body_columns, &rows.projection)?;
+    let items_plan = match &rows.projection {
+        Projection::Items(items) if rows.window_items.is_empty() => {
+            Some(plan_items(body_columns, view_name, items, udfs)?)
+        }
+        _ => None,
+    };
+    let (indices, metas) = match &items_plan {
+        Some(_) => (Vec::new(), Vec::new()),
+        None => resolve_projection(body_columns, &rows.projection)?,
+    };
     let names = body_column_names(body_columns);
     // `WHERE`・`ORDER BY` がウィンドウ別名を参照する形は、ストレージ走査経路と同じく束縛段が
     // `42601` で拒否する（`22000` の「未知列」にしない）。そのため公開範囲の検査には別名も加える。
@@ -375,6 +506,9 @@ fn plan_rows(
     super::view::check_order_exprs_within_view(Some(&names), &rows.order_keys)?;
     super::view::check_window_columns_within_view(Some(&names), &rows.window_items)?;
     let mut idents = HashSet::new();
+    if let Some(ip) = &items_plan {
+        idents.extend(ip.idents.iter().cloned());
+    }
     for item in &rows.window_items {
         item.collect_referenced_idents(&mut idents);
     }
@@ -401,7 +535,13 @@ fn plan_rows(
     }
     check_unambiguous(body_columns, &idents)?;
     let scan = bind_scan_plan(body_columns, view_name, rows, &idents, udfs)?;
-    let (out, columns) = assemble_output(&indices, metas, scan.bound.windows())?;
+    let (out, columns, exprs) = match items_plan {
+        Some(ip) => (ip.out, ip.columns, ip.exprs),
+        None => {
+            let (out, columns) = assemble_output(&indices, metas, scan.bound.windows())?;
+            (out, columns, Vec::new())
+        }
+    };
     let order = if !rows.order_keys.is_empty() {
         RowOrder::Keys
     } else if !rows.order_by.is_empty() {
@@ -413,6 +553,7 @@ fn plan_rows(
         columns,
         kind: OuterKind::Rows(Box::new(RowsPlan {
             out,
+            exprs,
             scan,
             order,
             limit: usize::try_from(rows.limit).map_err(|_| internal_error())?,
@@ -1043,14 +1184,35 @@ fn apply_rows(
         RowOrder::Keys => rows = sort_rows_by_keys(rows, &plan.scan)?,
     }
     let mut out_rows = Vec::new();
+    let mut expr_bytes = 0usize;
+    let mut expr_scratch: Vec<StackValue> = Vec::new();
     for row in rows.into_iter().skip(plan.offset).take(plan.limit) {
         // Issue #1952: 協調的中断の確認点（外側射影の行ごと）。
         crate::interrupt::check()?;
+        let mut expr_cells: Vec<Cell> = Vec::with_capacity(plan.exprs.len());
+        if !plan.exprs.is_empty() {
+            with_scanned(&plan.scan.types, &plan.scan.referenced, &row, |scanned| {
+                for e in &plan.exprs {
+                    let value = e.program.eval(0, &[], scanned, &mut expr_scratch)?;
+                    expr_cells.push(crate::sql::scan::computed_value_to_cell(
+                        value,
+                        e.result_ty.as_ref(),
+                        &mut expr_bytes,
+                        crate::arena::MAX_ARENA_TOTAL_BYTES,
+                    )?);
+                }
+                Ok(())
+            })?;
+        }
         let mut cells = Vec::with_capacity(plan.out.len());
         for col in &plan.out {
             let index = match col {
                 OutCol::Plain(i) => *i,
                 OutCol::Window(k) => body_len.checked_add(*k).ok_or_else(internal_error)?,
+                OutCol::Expr(k) => {
+                    cells.push(expr_cells.get(*k).cloned().ok_or_else(internal_error)?);
+                    continue;
+                }
             };
             cells.push(row.cells.get(index).cloned().ok_or_else(internal_error)?);
         }

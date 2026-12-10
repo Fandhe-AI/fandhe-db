@@ -19730,7 +19730,16 @@ pub(crate) fn classify_view_body_opts(
         None => validate_sql_tokens_with_subquery_ctx(body, lookup, 0)?,
     };
     let mut relations = Vec::new();
-    check_buffered_body_shape(&stmt, lookup, check, &mut relations)?;
+    // 式つき列の本文は、明示した照合（`COLLATE`）を結果列として外側へ運べない（外側の比較が黙ってバイト列順に
+    // 落ちる経路を作らない）。トークンに `COLLATE` があれば拒否する。
+    if matches!(&stmt, Statement::Scan(v) if has_computed_items(v))
+        && body
+            .iter()
+            .any(|t| matches!(t, Token::Ident(n) if n.eq_ignore_ascii_case("COLLATE")))
+    {
+        return Err(body_form_unsupported());
+    }
+    check_buffered_body_shape(&stmt, lookup, check, allow_lateral, &mut relations)?;
     if is_with {
         collect_cte_definition_relations(body, &mut relations)?;
     }
@@ -19902,6 +19911,7 @@ pub(crate) fn check_buffered_body_shape(
     stmt: &Statement,
     lookup: &impl TableLookup,
     check: ViewBodyCheck,
+    allow_computed: bool,
     out: &mut Vec<String>,
 ) -> Result<(), SqlSurfaceError> {
     // Issue #3238: トップレベルの `Scan`／`Aggregate` の組み込み関数だけの式述語は、
@@ -19910,7 +19920,7 @@ pub(crate) fn check_buffered_body_shape(
     let top_policy = match check {
         ViewBodyCheck::Structural | ViewBodyCheck::Resolved => BodyExprPolicy::BuiltinOnly,
     };
-    check_buffered_body_shape_with(stmt, lookup, top_policy, out)
+    check_buffered_body_shape_with(stmt, lookup, top_policy, allow_computed, out)
 }
 
 /// [`check_buffered_body_shape`] の本体。トップレベルの式述語の扱い `top_policy` を引数に取り、
@@ -19919,13 +19929,24 @@ fn check_buffered_body_shape_with(
     stmt: &Statement,
     lookup: &impl TableLookup,
     top_policy: BodyExprPolicy,
+    allow_computed: bool,
     out: &mut Vec<String>,
 ) -> Result<(), SqlSurfaceError> {
     match stmt {
-        // Issue #1796・SQL-34: 本文の `LIMIT` 省略・`LIMIT ALL` は従来どおり `42601`
-        // （ビュー・CTAS・matview の本文の暗黙上限は #1853／#2212 の範囲。受理範囲を広げない）。
-        Statement::Scan(v) if v.limit_implicit => Err(body_form_unsupported()),
-        Statement::Scan(v) => check_body_scan(v, lookup, top_policy, out),
+        // Issue #1796・SQL-34: 本文の `LIMIT` 省略・`LIMIT ALL` は `42601`（暗黙上限は #1853／#2212 の範囲）。
+        // 例外は `CREATE VIEW` の式つき列の本文（`ORDER BY`・`OFFSET` なし）。参照のたびに結果行数上限で評価し、
+        // 超えたら黙って切り詰めず `54000`。
+        Statement::Scan(v)
+            if v.limit_implicit
+                && !(allow_computed
+                    && has_computed_items(v)
+                    && v.order_by.is_empty()
+                    && v.order_keys.is_empty()
+                    && v.offset == 0) =>
+        {
+            Err(body_form_unsupported())
+        }
+        Statement::Scan(v) => check_body_scan(v, lookup, top_policy, allow_computed, out),
         Statement::Aggregate(v) => check_body_aggregate(v, lookup, top_policy, out),
         // Issue #3324（SQL-62 (7)）: 本文として受理するのは、全 CTE 入力が派生表（LATERAL を含む）の
         // 合成名で、JOIN の `LIMIT` を持つ形だけ（[`is_lateral_view_join`]）。利用者 CTE の入力を持つ JOIN は
@@ -20107,10 +20128,35 @@ fn body_form_unsupported() -> SqlSurfaceError {
     SqlSurfaceError::unsupported("view body form is not supported")
 }
 
+/// 本文の `Scan` の射影が、組み込み関数だけの計算式（別名付きの裸の列参照以外）を含むか。
+fn has_computed_items(v: &ValidatedScan) -> bool {
+    match &v.projection {
+        Projection::Items(items) => items.iter().any(|i| {
+            matches!(i, SelectItem::Expr { expr, alias }
+                if !(matches!(expr, Expr::Ident(_)) && alias.is_some()))
+        }),
+        _ => false,
+    }
+}
+
+/// 計算式の射影項目が、組み込み関数だけの式（UDF 呼び出しなし）か。`*` との併用は不可。
+fn computed_items_are_builtin_only(v: &ValidatedScan) -> bool {
+    match &v.projection {
+        Projection::Items(items) => items.iter().all(|i| match i {
+            SelectItem::Column(n) => n != "*",
+            SelectItem::Expr { expr, .. } => {
+                super::udf_call::first_non_builtin_call(expr).is_none()
+            }
+        }),
+        _ => true,
+    }
+}
+
 fn check_body_scan(
     v: &ValidatedScan,
     lookup: &impl TableLookup,
     policy: BodyExprPolicy,
+    allow_computed: bool,
     out: &mut Vec<String>,
 ) -> Result<(), SqlSurfaceError> {
     // Issue #1352: 投影位置のスカラーサブクエリは参照時の本文評価で解決されない
@@ -20130,7 +20176,7 @@ fn check_body_scan(
             )
         }),
         _ => false,
-    };
+    } && !(allow_computed && computed_items_are_builtin_only(v));
     if !v.window_items.is_empty() || v.has_value_subqueries() || computed_items {
         return Err(body_form_unsupported());
     }
@@ -20196,7 +20242,7 @@ fn check_body_set_tree(
 ) -> Result<(), SqlSurfaceError> {
     match tree {
         SetTree::Branch(scan) | SetTree::LimitedBranch(scan) => {
-            check_body_scan(scan, lookup, BodyExprPolicy::Reject, out)
+            check_body_scan(scan, lookup, BodyExprPolicy::Reject, false, out)
         }
         SetTree::AggregateBranch(agg) => {
             check_body_aggregate(&agg.0, lookup, BodyExprPolicy::Reject, out)
@@ -20289,7 +20335,7 @@ fn check_body_subquery(
     let inner = validate_sql_tokens_with_subquery_ctx(inner_tokens, lookup, depth)?;
     match (&inner, scalar) {
         (Statement::Scan(_), _) | (Statement::Aggregate(_), true) => {
-            check_buffered_body_shape_with(&inner, lookup, BodyExprPolicy::Reject, out)
+            check_buffered_body_shape_with(&inner, lookup, BodyExprPolicy::Reject, false, out)
         }
         _ => Err(body_form_unsupported()),
     }
@@ -28469,7 +28515,18 @@ fn buffered_scan_statement(
     body: Box<Statement>,
     shape: ParsedScanShape,
 ) -> Result<Statement, SqlSurfaceError> {
-    let outer = buffered_scan_outer(shape)?;
+    buffered_scan_statement_with(view_name, body, shape, false)
+}
+
+/// [`buffered_scan_statement`] の本体。`allow_items` が真のときだけ、組み込み関数だけの式項目を外側に許す
+/// （FROM の関数呼び出しの外側。ビュー・CTE の外側は偽のまま `42601`）。
+fn buffered_scan_statement_with(
+    view_name: String,
+    body: Box<Statement>,
+    shape: ParsedScanShape,
+    allow_items: bool,
+) -> Result<Statement, SqlSurfaceError> {
+    let outer = buffered_scan_outer_with(shape, allow_items)?;
     Ok(Statement::BufferedView(ValidatedBufferedView {
         view_name,
         body,
@@ -28482,14 +28539,36 @@ fn buffered_scan_statement(
 /// [`buffered_scan_statement`] の外側部分（行形）の組み立てと検証。データ変更 CTE の主クエリ
 /// （SQL-63・Issue #1876）も本文が `Statement` でない同じ外側を使うため、検証規則をここに共有する。
 fn buffered_scan_outer(shape: ParsedScanShape) -> Result<BufferedOuter, SqlSurfaceError> {
+    buffered_scan_outer_with(shape, false)
+}
+
+/// [`buffered_scan_outer`] の本体（`allow_items` は [`buffered_scan_statement_with`] を参照）。
+/// 式項目はウィンドウ項目・UDF 呼び出し・サブクエリと併用できない。
+fn buffered_scan_outer_with(
+    shape: ParsedScanShape,
+    allow_items: bool,
+) -> Result<BufferedOuter, SqlSurfaceError> {
     if shape.with_ties {
         return Err(SqlSurfaceError::feature_not_supported(
             "WITH TIES is not supported over a view with an aggregate/LIMIT body",
         ));
     }
+    let items_ok = |p: &Projection| match p {
+        Projection::Items(items) => {
+            allow_items
+                && shape.window_items.is_empty()
+                && items.iter().all(|i| match i {
+                    SelectItem::Column(n) => n != "*",
+                    SelectItem::Expr { expr, .. } => {
+                        super::udf_call::first_non_builtin_call(expr).is_none()
+                    }
+                })
+        }
+        _ => true,
+    };
     if !shape.scalar_subquery_items.is_empty()
         || !shape.embedded_scalar_subqueries.is_empty()
-        || matches!(shape.projection, Projection::Items(_))
+        || !items_ok(&shape.projection)
     {
         return Err(SqlSurfaceError::unsupported(
             "a view with an aggregate/LIMIT body supports only column projections, declarative WHERE, ORDER BY, window functions and aggregates",
@@ -30761,7 +30840,7 @@ fn function_scan_statement(
     }));
     let view_name = main_table_name;
     let stmt = match main {
-        MainShape::Scan(shape) => buffered_scan_statement(view_name, body, shape)?,
+        MainShape::Scan(shape) => buffered_scan_statement_with(view_name, body, shape, true)?,
         MainShape::Aggregate(shape) => aggregate_statement_from_resolved(
             shape.table_name,
             super::view::Resolved::Buffered { view_name, body },
@@ -30780,6 +30859,15 @@ fn function_scan_statement(
             detail: "function scan outer query was not a buffered view".to_string(),
         }),
     }
+}
+
+/// `INSERT ... SELECT` の内側に置く FROM の関数呼び出し（`sql::function_scan::extract` の結果）を検証する。
+/// 組み立ては最上位の `SELECT` と同じ [`function_scan_statement`]。
+pub(crate) fn validate_function_scan_query(
+    parts: super::function_scan::FunctionScanParts,
+    limits: crate::nesting_limits::NestingLimits,
+) -> Result<Statement, SqlSurfaceError> {
+    function_scan_statement(parts, limits)
 }
 
 /// [`validate_sql_tokens`]／[`validate_sql_tokens_with_subquery_ctx`] が共有する

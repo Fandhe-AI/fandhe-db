@@ -27901,7 +27901,7 @@ mod tests {
             .expect("create table docs");
 
         let err = storage
-            .create_view("v", "docs", "SELECT vec_norm(embedding) FROM docs")
+            .create_view("v", "docs", "SELECT nosuchfn(embedding) FROM docs")
             .expect_err("expression projection items are outside the allowed view body shape");
         assert!(matches!(err, CatalogError::Invalid(_)));
         assert!(
