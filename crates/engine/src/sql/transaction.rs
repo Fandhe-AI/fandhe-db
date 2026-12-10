@@ -583,6 +583,10 @@ struct TxnDdlState {
     /// 結線済みの `RENAME COLUMN`（public の表）を積んだか（Issue #3783）。`dropped` は立てない。立っている間は
     /// ACL・列の形の判定を write txn で行う（本体〔関数・トリガ〕の解析ゲートも write txn を読む）。CTAS・ビュー系の DDL は閉じたままにする。
     column_renamed: bool,
+    /// 結線済みの `DROP COLUMN`（public の表。複数アクションの子を含む）を積んだか（Issue #4208）。確定済みカタログには旧列の ACL が
+    /// 残る一方、write txn の ACL は DROP が消しているため、立っている間は ACL の判定を write txn で行う（同名の列を `ADD COLUMN` し直しても
+    /// 旧付与が効かない）。`column_renamed` と違い、列の名前は消えるだけで表・ビューの名前解決は変えないため、CTAS・ビュー系の DDL は閉じない。
+    column_dropped: bool,
     /// 権限・ポリシー・行セキュリティ・ロール・トリガ・関数の削除の DDL を積んだか（SQL-80・Issue #3316）。
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
     /// この間の後続の読み書き・`SET ROLE`・ルーチン呼び出しは古い判定で通さず `0A000` にする（fail-closed。
@@ -1606,6 +1610,7 @@ impl<'e> SessionTransaction<'e> {
             ddl_dropped: active.ddl.dropped,
             ddl_renamed: active.ddl.renamed,
             ddl_column_renamed: active.ddl.column_renamed,
+            ddl_column_dropped: active.ddl.column_dropped,
             ddl_guarded: active.ddl.guarded,
             ddl_relations: active.ddl.relations_changed,
             ddl_schema_relations_dropped: active.ddl.schema_relations_dropped,
@@ -1948,6 +1953,7 @@ impl<'e> SessionTransaction<'e> {
         active.ddl.dropped = marks.ddl_dropped;
         active.ddl.renamed = marks.ddl_renamed;
         active.ddl.column_renamed = marks.ddl_column_renamed;
+        active.ddl.column_dropped = marks.ddl_column_dropped;
         active.ddl.guarded = marks.ddl_guarded;
         active.ddl.relations_changed = marks.ddl_relations;
         active.ddl.schema_relations_dropped = marks.ddl_schema_relations_dropped;
@@ -2419,6 +2425,18 @@ impl<'e> SessionTransaction<'e> {
     /// この Tx が結線済みの `RENAME COLUMN` を積んだか。`Active` 以外では `false`。
     pub(crate) fn ddl_column_renamed(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.column_renamed)
+    }
+
+    /// 結線済みの `DROP COLUMN` を記録する（[`TxnDdlState::column_dropped`]。Issue #4208）。
+    pub(crate) fn mark_ddl_column_dropped(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.column_dropped = true;
+        }
+    }
+
+    /// この Tx が結線済みの `DROP COLUMN` を積んだか。`Active` 以外では `false`。
+    pub(crate) fn ddl_column_dropped(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.column_dropped)
     }
 
     /// この Tx が表・索引の DDL を積み始めているか（SQL-80・Issue #3313）。`core.rs` の DDL 後の許可リストの

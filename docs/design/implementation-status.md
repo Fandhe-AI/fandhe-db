@@ -3476,3 +3476,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - `uses_writer_type_resolution` を `ALTER TABLE` 全体で真にし、`ALTER COLUMN TYPE` の型名も共有 write txn の `search_path` で解決する。SCHEMA 配下の表の ENUM 型の列（追加・変更）を受理し、型の SCHEMA の生存・USAGE を write txn で判定し直す。ENUM を目標型にする変更は autocommit と同じ `42804`。
 - 照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）は、SCHEMA 配下の型を作った後の ENUM 型つき `ALTER TABLE` を固定文言の `0A000` のまま閉じる（意図的な安全弁）。
 - テスト: engine `sql3714_txn_enum_alter_type`・`schema_recheck_tests`、wire-server `sql80_txn_object_ddl`。受け皿が #3714 だった拒否固定は更新して注記を外した。記録: `docs/design/explicit-transaction.md`「#3714 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ENUM への変換そのもの（autocommit と同じ制約）、#3823 の ENUM スロットの再計画（#3533）。PG17 の実機照合は未実施。
+
+### #4208 明示 Tx で `DROP COLUMN` の後に同名の列を `ADD COLUMN` したときの旧列の列 ACL の fail-open を閉じる（SQL-80・SQL-40 のポインタ。親 #3533）
+
+- 再現: 簡易クエリ・`COPY`・複数アクションの `DROP COLUMN a, ADD COLUMN a`・SCHEMA 配下の表で、旧列 `a` の列 ACL が新しい列へ効いた（autocommit の基準は `42501`）。拡張クエリ・Describe は固定文言の `0A000` で閉じていた。
+- 修正: `DROP COLUMN`（複数アクションの子を含む）に専用の印 `column_dropped` を足し、ACL の読み取り元（`renamed_acl_writer`）を write txn へ切り替える（write txn の列 ACL は DROP が消す）。`column_renamed` は CTAS・ビュー系 DDL を閉じる読み手を伴うため流用しない。`ROLLBACK TO` で戻す。
+- テスト: engine の `sql4208_column_acl_after_drop`（全入口・列の改名との組み合わせ・`ROLLBACK TO`・3 テナント・SCHEMA 配下）。記録: `docs/design/explicit-transaction.md`「#4208 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 関数 DDL と同居した形（#3784 の PR #4203 のマージ後に印の式へ `column_dropped` を足す。受け皿 #3784）、拡張クエリ・Describe の ACL の対象の主体（#3533）。
