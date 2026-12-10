@@ -6251,6 +6251,54 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - 拡張クエリ・Describe の ACL の対象の主体の受理は #3533。
 - 関数 DDL と同居したとき、および空の SCHEMA と同居したときの拒否（固定文言の `0A000`）の受理は #3533。
 
+## #4197 の実装記録
+
+作り直し（同じ Tx で消した名前を同じ種類で作る形。#3784・#3785）の後の中断（`57014`）と、テーブル世代を鍵にするキャッシュの非漏えいの固定（SQL-80 のポインタ。親 #3693）。本番コードの変更なし（テストだけ）。
+
+### 対象と固定したこと
+
+- 形: 表・ビュー・SEQUENCE・消したビュー名での `CREATE INDEX`・SERIAL の自動名による消したビュー名の取り直し（#3785 の委譲分の 1 ケース）。
+- `sql4197_recreate_cancel`（DROP・CREATE 自体の掃引）と `sql4197_recreate_ref_cancel`（作り直しの後の参照文の掃引）。部品は `sql4197_common`。
+  - 確認点の N 回目・poll の N 回目・既に過ぎた期限で中断し、`57014`・`Failed`・`ROLLBACK TO` での復帰を確かめる。
+  - 部分適用なし（中断後の観測が文の前と一致）、他テナントの観測が変わらないこと。
+  - 再送と再送後の観測が中断なしの結果と一致。`ROLLBACK TO` で作り直し前へ戻ると旧定義が読めること。
+  - 同じ Tx の COMMIT と次の Tx のやり直しが、autocommit の基準の世界と一致すること。
+  - 文言は確認点・期限が `statement timeout`、poll が `user request`。テナント名を含まず、他テナントの有無で集合が変わらない。
+- 較正 `(確認点, poll)`。CREATE の表・ビュー・SEQUENCE・索引と、ビュー・索引の DROP、SERIAL の DROP は確認点も poll も無く、期限切れでも中断されないことを固定した。
+
+| 対象 | 較正 |
+| ---- | ---- |
+| DROP TABLE | (82, 2) |
+| DROP SEQUENCE | (4, 2) |
+| CREATE TABLE（SERIAL の取り直し） | (5, 1) |
+| 作り直しの後: SELECT / 索引 SELECT / KNN | (4, 1) / (2, 1) / (2, 1) |
+| EXPLAIN | (0, 0) |
+| INSERT / INSERT SELECT / UPDATE / DELETE / TRUNCATE | (2, 1) / (3, 1) / (6, 1) / (6, 1) / (8, 2) |
+| ビュー SELECT / SEQUENCE INSERT | (6, 1) / (3, 1) |
+| 索引に取られたビュー名の SELECT / INSERT | (4, 1) / (2, 1) |
+
+変更ログの強制有効時は確認点を下限で比べる。
+
+### 世代キャッシュ（`sql4197_recreate_cache_reuse`）
+
+- 世代番号の再利用は、Tx が進めた回数（DROP・CREATE・各 INSERT）より多い autocommit の UPDATE で作る（`bump_table_generation_in_txn` の契約）。比較対象は同じ書き込みを Tx 無しで流した世界。
+- ケース: A（ROLLBACK と再利用・同じ世代へ揃える変種）、B（COMMIT）、C（`ROLLBACK TO` の各点）、D（中断との組み合わせ）、E（ビュー）、F（SEQUENCE）、H（準備済み文の版）。
+- Tx の中の読みの前後でキャッシュの統計（件数・SQL 用の lookup 回数）が変わらないこと（V4）、別セッション・他テナントが旧定義・新定義を見ないことを固定した。
+- 除外: opt-in の core が要る HNSW のキャッシュ。消したビュー名の索引のカタログゲートは観測する統計がカウンタ中心で世代の鍵を持たないため、ビュー経由の読みの結果の一致で代えた。
+
+### 束ねた根拠
+
+中断の位置はスレッドローカルの回数で決め、期限は既に過ぎた時刻を置くだけで時計を読まない。束ね先 `sql_t40_up` に置く。
+
+### 変異確認
+
+`NEW_RANK` を旧定義の順位へ替えると 3 テスト（A・B・D）が失敗する。
+
+### 対象外
+
+- matview を道連れにする CASCADE の後の作り直し: #3786。
+- 種類の違う取り直し・SCHEMA 配下・`RENAME TO` 済みの Tx での取り直し・PG17 実機照合・HNSW のキャッシュ: #3533。
+
 ### #3786 の実装記録（matview を道連れにする DROP TABLE・DROP VIEW の CASCADE の後の参照。SQL-80）
 
 - **印**: public の `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE` が matview を道連れにする形も `dropped` にする（`removed` を外す）。消えた matview は版表の差分に載らず、重ね見の `overlay_view_absent` が「無い」（`42P01`）を返すため、`dropped` で足りる。
