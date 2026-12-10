@@ -19,6 +19,19 @@ fn check(label: &str, setup: &[&str], rows: &[(&str, &str)]) {
     }
 }
 
+/// 同じ Tx に `stmts` を順に流し、各段が両世界で一致することと、絶対値（段ごとの接頭辞）を確かめる。
+/// 書き込みの後に SELECT を置いて、`RETURNING` が捨てる行の値（生成列・DEFAULT）を観測する。
+fn check_seq(label: &str, setup: &[&str], steps: &[(&str, &str)]) {
+    let w = Worlds::new(&format!("sql4236-deps-seq-{label}"), setup, &[RENAME]);
+    let qs: Vec<&str> = steps.iter().map(|(q, _)| *q).collect();
+    let oracle = w.oracle_run(&mut owner_session(), &qs);
+    let stacked = w.stacked_run(&mut owner_session(), &[RENAME], &qs);
+    assert_eq!(oracle, stacked, "{label}");
+    for ((q, want), got) in steps.iter().zip(&stacked) {
+        assert!(got.starts_with(want), "{label}: {q}: {got}");
+    }
+}
+
 /// CHECK は新しい列名の違反を `23514` で拒否し、適合する値は通す。
 #[test]
 fn check_constraint_follows_the_new_name() {
@@ -55,6 +68,51 @@ fn generated_column_follows_the_new_name() {
             ("INSERT INTO t (id, b) VALUES (2, 4) RETURNING g", "ok"),
             ("INSERT INTO t (id, a) VALUES (2, 4)", "42703"),
             ("UPDATE t SET a = 7 WHERE id = 1", "42703"),
+        ],
+    );
+}
+
+/// 生成列の値は、改名後の UPDATE・INSERT の後に同じ Tx で SELECT して観測する。
+#[test]
+fn generated_column_values_are_observed_in_the_same_tx() {
+    check_seq(
+        "gen",
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, g INTEGER GENERATED ALWAYS AS (a * 2) STORED)",
+            "INSERT INTO t (id, a) VALUES (1, 5)",
+        ],
+        &[
+            ("UPDATE t SET b = 7 WHERE id = 1", "ok UPDATE 1"),
+            ("SELECT g FROM t WHERE id = 1", "ok SELECT 1 [14]"),
+            ("INSERT INTO t (id, b) VALUES (2, 4)", "ok INSERT 1"),
+            ("SELECT g FROM t WHERE id = 2", "ok SELECT 1 [8]"),
+        ],
+    );
+}
+
+/// DEFAULT（式・`nextval`）の値は、改名した列を省いた INSERT の後に同じ Tx で SELECT して観測する。
+#[test]
+fn default_values_are_observed_in_the_same_tx() {
+    check_seq(
+        "default",
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 42, k INTEGER)",
+            "INSERT INTO t (id, a) VALUES (1, 5)",
+        ],
+        &[
+            ("INSERT INTO t (id) VALUES (2)", "ok INSERT 1"),
+            ("SELECT b FROM t WHERE id = 2", "ok SELECT 1 [42]"),
+        ],
+    );
+    check_seq(
+        "default-seq",
+        &[
+            "CREATE SEQUENCE sq START 50",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a BIGINT DEFAULT nextval('sq'))",
+        ],
+        &[
+            ("INSERT INTO t (id) VALUES (1)", "ok INSERT 1"),
+            ("SELECT b FROM t WHERE id = 1", "ok SELECT 1 [50]"),
         ],
     );
 }

@@ -6409,6 +6409,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - `sql4236_owned_and_retake`: 道連れ DROP の後の `search_path` 解決（USAGE の無い主体を含む）。消した表のポリシー・RLS が取り直した表に効かない。
 - 既存テストで足りる軸: DROP SEQUENCE の中断は `drop_sequence_in_txn_checkpoints_each_fire_and_leave_nothing`、世代の再利用（道連れ DROP TABLE）は `generation_reuse_does_not_leak_after_rollback`、旧 GRANT は `sql3785_matrix`。
 - 対象外: 中断の掃引・世代キャッシュの再利用・入口（拡張クエリ・COPY）・wire-server の psql 形・変異確認・トリガ（SCHEMA 配下の形は #3533 のまま閉じている）は本 PR で固定していない。受け皿は #4236（open）。
+
 ## #4235 の実装記録
 
 matview を道連れにする `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE`（SQL-80 のポインタ。親 #3533。受理は #3786）の後の参照を、5 つの軸で固定した（テストのみ。本番コードの変更なし）。世界は `sql3786_matrix` と同形（`sql4235_common`）で、比較対象は同じ DDL を autocommit で確定させた世界。
