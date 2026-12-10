@@ -281,14 +281,13 @@ fn add_column_outcome(table: &str, col: &str) -> SqlOutcome {
 }
 
 /// 他テナントの行の有無で `ALTER` の応答（表名・確定した変更内容。件数は持たない）も採番値も変わらない。
+/// 表定義はテナント共通なので、各テナントの ALTER は別の DB で実行して応答を比べる。
 #[test]
 fn tenants_are_independent() {
     let (core, _g) = new_core("sql3800-tenants");
     ok(&core, "alice", "CREATE TABLE fill (k INTEGER)");
     fill(&core, "alice", "fill", 3);
     fill(&core, "carol", "fill", 5);
-    let carol = ok(&core, "carol", "ALTER TABLE fill ADD COLUMN id SERIAL");
-    assert_eq!(carol, add_column_outcome("fill", "id"));
     let alice = ok(&core, "alice", "ALTER TABLE fill ADD COLUMN id SERIAL");
     assert_eq!(alice, add_column_outcome("fill", "id"));
     for (t, n) in [("alice", 3), ("bob", 0), ("carol", 5)] {
@@ -299,13 +298,25 @@ fn tenants_are_independent() {
         );
     }
 
-    // 他テナントの行が無い別 DB の alice の応答と、中身まで等しい。
+    // 他テナントの行が無い別 DB の alice の応答・採番値と、中身まで等しい。
     let (solo, _g2) = new_core("sql3800-tenants-solo");
     ok(&solo, "alice", "CREATE TABLE fill (k INTEGER)");
     fill(&solo, "alice", "fill", 3);
-    let solo_out = ok(&solo, "alice", "ALTER TABLE fill ADD COLUMN id SERIAL");
-    assert_eq!(solo_out, alice);
+    assert_eq!(
+        ok(&solo, "alice", "ALTER TABLE fill ADD COLUMN id SERIAL"),
+        alice
+    );
     assert_eq!(ids(&solo, "alice", "fill"), ids(&core, "alice", "fill"));
+
+    // carol が ALTER する場合（alice の行が他テナントの行になる）も応答は同じ。
+    let (core_c, _g3) = new_core("sql3800-tenants-carol");
+    ok(&core_c, "carol", "CREATE TABLE fill (k INTEGER)");
+    fill(&core_c, "alice", "fill", 3);
+    fill(&core_c, "carol", "fill", 5);
+    let carol = ok(&core_c, "carol", "ALTER TABLE fill ADD COLUMN id SERIAL");
+    assert_eq!(carol, add_column_outcome("fill", "id"));
+    assert_eq!(ids(&core_c, "carol", "fill"), some(&[1, 2, 3, 4, 5]));
+    assert_eq!(ids(&core_c, "alice", "fill"), some(&[1, 2, 3]));
 }
 
 /// 足した列の型（engine の結果メタ。wire の型 OID の根拠）。SERIAL=int4(23)・BIGSERIAL=int8(20)・
