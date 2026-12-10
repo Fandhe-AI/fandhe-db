@@ -4,6 +4,7 @@
 //! 残る形ごとに、後続の `SELECT`・`EXPLAIN SELECT` が固定文言の `0A000`（Tx は `Failed`）で、対象の名前・存在・件数を含まず、
 //! bob・carol が同名のオブジェクトを持つ世界と持たない世界で alice の応答が一致することを固定する。
 
+use crate::sql3737_common::copy_in;
 use crate::sql3743_common::*;
 
 const SETUP: &[&str] = &[
@@ -113,4 +114,79 @@ fn committed_oracle_accepts_the_same_follow_up() {
     auto(&w, "alice", &mut s, "ALTER TABLE rjo_t RENAME TO rjo_t2");
     auto(&w, "alice", &mut s, "ALTER TABLE rjo_t2 RENAME TO rjo_t");
     auto(&w, "alice", &mut s, "SELECT k FROM rjo_u");
+}
+
+/// 形ごとの期待文言（`schema-` で始まる形は SCHEMA の門の文言）。
+fn want_for(name: &str) -> &'static str {
+    if name.starts_with("schema-") {
+        SCHEMA_DROPPED
+    } else {
+        FIXED
+    }
+}
+
+/// 拡張クエリ（Parse → Bind → Execute）・暗黙 Tx（複数文の簡易クエリ）の入口でも、簡易クエリと同じ固定文言で、
+/// bob・carol の同名オブジェクトの有無で応答が変わらない。
+// tracked: #3533
+#[test]
+fn extended_and_implicit_entries_reject_with_the_same_fixed_text_for_every_tenant_layout() {
+    for (name, ddl) in FORMS {
+        for entry in [Entry::Ext, Entry::Implicit] {
+            let sql = "SELECT k FROM rjo_u";
+            let observe = |others: bool, tag: &str| {
+                let w = world_with(&format!("sql3787-{tag}-{entry:?}-{name}"), others);
+                let mut s = owner("alice");
+                observe_one(&w, "alice", entry, &mut s, &[ddl], &[], sql)
+            };
+            let alone = observe(false, "a");
+            let shared = observe(true, "s");
+            assert_eq!(alone, shared, "{name} {entry:?}");
+            // 暗黙 Tx は失敗で中止され、観測時点の状態は `Idle`（明示 Tx は `Failed`）。
+            // SCHEMA の門は拡張クエリの Parse の段で拒否され、Tx は `InTransaction` のまま。
+            let want = if entry == Entry::Implicit {
+                want_for(name).replace("[Failed]", "[Idle]")
+            } else if entry == Entry::Ext && name.starts_with("schema-") {
+                want_for(name).replace("[Failed]", "[InTransaction]")
+            } else {
+                want_for(name).to_string()
+            };
+            assert_eq!(alone, want, "{name} {entry:?}");
+            for n in NAMES {
+                assert!(!alone.contains(n), "{name} {entry:?}: the text names {n}");
+            }
+        }
+    }
+}
+
+/// `COPY ... FROM STDIN`・`COPY ... TO STDOUT` の入口でも、同じ固定文言（Tx の状態の接尾辞を除く）で、テナントの構成に
+/// よらない。
+// tracked: #3533
+#[test]
+fn copy_entries_reject_with_the_same_fixed_text_for_every_tenant_layout() {
+    for (name, ddl) in FORMS {
+        for stmt in [
+            "COPY rjo_u (k) FROM STDIN\n5\n",
+            "COPY rjo_u (k) TO STDOUT\n",
+        ] {
+            let observe = |others: bool, tag: &str| {
+                let w = world_with(&format!("sql3787-c{tag}-{name}"), others);
+                let mut s = owner("alice");
+                let mut t = w.core.new_session_transaction();
+                ok(&w.core, "alice", &mut s, &mut t, "BEGIN");
+                ok(&w.core, "alice", &mut s, &mut t, ddl);
+                let out = copy_in(&w.core, "alice", &mut s, &mut t, stmt);
+                let out = format!("{out} [{:?}]", t.status());
+                let _ = run(&w.core, "alice", &mut s, &mut t, "ROLLBACK");
+                out
+            };
+            let alone = observe(false, "a");
+            let shared = observe(true, "s");
+            assert_eq!(alone, shared, "{name} {stmt}");
+            // `COPY` の入口の門は SCHEMA の形でも同じ固定文言（名前・存在・件数を含まない）。
+            assert_eq!(alone, FIXED, "{name} {stmt}");
+            for n in NAMES {
+                assert!(!alone.contains(n), "{name}: the text names {n}");
+            }
+        }
+    }
 }

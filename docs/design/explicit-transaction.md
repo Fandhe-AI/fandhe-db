@@ -6328,7 +6328,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 - **印を立てない形**: `CREATE MATERIALIZED VIEW`・要素つき `CREATE SCHEMA`（`schema_reshaped`）・SCHEMA/TYPE の DDL・public の各 `DROP`（`dropped`。matview と所有 SEQUENCE の道連れを含む）・結線済みの `RENAME`（`renamed`＋`dropped`）・public の `RENAME COLUMN`（`column_renamed`）・`DROP COLUMN`（`column_dropped`）・結線済みの作り直し（`recreated`）・`ALTER SEQUENCE` の RESTART・オプション変更。
 - **門と文言**: `schema_relations_dropped` を伴う形は SCHEMA の固定文言、その他の `removed` は「after DDL」の固定文言。いずれも対象の名前・存在・件数を含まない。
-- **注記の仕分け**: `crates/` の 78 行の `tracked: … #3693` から `#3693` と close 済みの番号（#3699・#3782）を外し、open の番号が残らない行は #3533 に付け替えた。`tracked:` の文字列を含む行内コメント 1 行は「受け皿 #3533」の表記へ直した。docs の過去の節の経緯記録（`tracked:` を含む 7 行）は注記ではないため書き換えない。
-- **新しいテスト**: `sql3787_removed_rejections`（残る形 × `SELECT`・`EXPLAIN SELECT` × bob・carol が同名オブジェクトを持つ世界と持たない世界で文言・Tx の状態が一致。確定済みの対照）。`SET SCHEMA` は権限の前提が別のため既存の `sql4026_schema_set_schema` が固定する。
+- **注記の仕分け**: close 済みの #3555・#3696・#3973・#3701 を指していた 9 行は #3703・#3533・#3632 へ付け替え（`--check-closed` は 0 件）。`crates/` の 78 行の `tracked: … #3693` から `#3693` と close 済みの番号（#3699・#3782）を外し、open の番号が残らない行は #3533 に付け替えた。`tracked:` の文字列を含む行内コメント 1 行は「受け皿 #3533」の表記へ直した。docs の過去の節の経緯記録（`tracked:` を含む 7 行）は注記ではないため書き換えない。
+- **新しいテスト**: `sql3787_removed_rejections`（残る形 × `SELECT`・`EXPLAIN SELECT` × bob・carol が同名オブジェクトを持つ世界と持たない世界で文言・Tx の状態が一致。確定済みの対照）。`SET SCHEMA` は権限の前提が別のため既存の `sql4026_schema_set_schema` が固定する。 拡張クエリ・暗黙 Tx・`COPY`（`FROM STDIN`・`TO STDOUT`）の入口も同じ世界の対で固定した（`extended_and_implicit_entries_…`・`copy_entries_…`）。入口ごとの差は、暗黙 Tx は中止後の状態が `Idle`、SCHEMA の門は拡張クエリの Parse の段で拒否されて Tx は `InTransaction` のまま、`COPY` の入口の門は SCHEMA の形でも「after DDL」の固定文言、の 3 点（いずれも名前・存在・件数を含まない）。
 - **確認のみ**: `core.rs` の SEQUENCE の存在判定のコメント（#3702。重ね見の区間では write txn を正とする）は実装と一致しており変更しない。`ROLLBACK TO` の水位の復元と `dropped` の挙動は本番コードを変えないため、既存の savepoint のテストで足りる。
 - **対象外**: 残る形の受理は #3533（SCHEMA 配下の CASCADE が matview に届く形は #3703）。PG17 の実機照合は未実施。

@@ -82,7 +82,7 @@ fn seed(stream: &mut std::net::TcpStream) {
 }
 
 /// psql 形（文末 `;`）の明示 Tx で、各文のコマンドタグが autocommit と同じで、COMMIT で確定する。
-// tracked: #3555
+// tracked: #3533, #3703
 #[test]
 fn psql_style_transaction_tags_and_commit() {
     let (core, _guard) = new_core();

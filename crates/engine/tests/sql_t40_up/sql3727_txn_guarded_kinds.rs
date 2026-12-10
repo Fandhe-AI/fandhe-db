@@ -204,7 +204,7 @@ fn rollback_to_returns_to_the_savepoint_set() {
 }
 
 /// 版が一致する拡張クエリ（Parse → Bind → Execute）の Execute も、印が立っている間は固定文言の `0A000`。
-// tracked: #3696, #3533
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3727 の実装記録」
 #[test]

@@ -292,8 +292,8 @@ fn create_with_no_data_and_if_not_exists() {
 
 /// Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は受理しない（`0A000` のまま。main と同じ判定位置・同じ応答）。
 /// 対象の有無・`IF EXISTS`・`CASCADE`・`CONCURRENTLY`・`WITH NO DATA`・同じ Tx で作った直後でも変わらず、包含する
-/// 構成でもしない構成でも同じで、何も変えない。受け皿は #3555（Tx 内の REFRESH・DROP）。
-// tracked: #3555
+/// 構成でもしない構成でも同じで、何も変えない。受け皿は #3703（Tx 内の REFRESH・DROP）。
+// tracked: #3703
 #[test]
 fn refresh_and_drop_are_not_accepted_inside_a_transaction() {
     let statements = [
@@ -1073,7 +1073,7 @@ fn index_on_a_matview_created_in_the_same_transaction_works() {
 
 /// CREATE MATERIALIZED VIEW の後に同じ Tx で許可リストを通る他の DDL の応答（設計記録の表と一致させる）。
 /// 食い違いを残さないため、各文の応答（と COMMIT の可否）を固定する。
-// tracked: #3533, #3555
+// tracked: #3533, #3703
 #[test]
 fn ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table() {
     // (名前, CREATE の後に続ける文, 期待する各応答, COMMIT 後も Tx が生きているか)

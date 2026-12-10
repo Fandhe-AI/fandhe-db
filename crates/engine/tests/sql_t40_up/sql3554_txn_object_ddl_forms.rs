@@ -668,7 +668,7 @@ fn create_then_drop_schema_cascade_in_one_txn_leaves_nothing() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
-// tracked: #3555
+// tracked: #3703
 #[test]
 fn drop_schema_cascade_with_a_materialized_view_is_rejected_and_drops_nothing() {
     let (core, _g) = new_core("sql3554-drop-cascade-matview");
