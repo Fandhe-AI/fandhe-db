@@ -6325,7 +6325,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | 名前が消える DDL・`CREATE OR REPLACE VIEW` の後 | #3691 を除去 | #3693・#3533 を保持 | 他番号は変えない |
 | 前記のうち根拠を書ける形 | #3691 | `intentional:`（下の表） | 下の表 |
 | `sql3976` の `forms_that_stay_rejected_with_a_view_target` | #3691, #3973 | #3533 | #3973 は close 済みのため同時に除く |
-| `sql3799` の `computed_column_view_unsupported_forms_stay_rejected` | #3160, #3691 | #3160 | 式つき列のビューへの書き込みの `55000` は autocommit と同じ。受け皿の扱いは要判断（本表では #3691 だけ外した） |
+| `sql3799` の `computed_column_view_unsupported_forms_stay_rejected` | #3160, #3691 | #3160 | 式つき列のビューへの書き込みの `55000` は autocommit と同じで、Tx 固有ではない。未対応の形として #3160 が担う |
 | `sql3736` の受理テスト `extended_merge_parsed_before_ddl_passes_in_session_with_temp_table` | #3691 | 注記なし | 受理テスト。`expect` 文言から拒否の語彙を除いた。アサーションは不変 |
 
 ### 結線しない形（意図的）
@@ -6335,8 +6335,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | 形 | 入口 | 固定文言 | 理由と比較対象との差 |
 | -- | ---- | -------- | -------------------- |
 | `MERGE` の対象と元がともにビュー | 簡易・拡張 | `not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet`（`sql3736` の `GENERIC`） | `expanded` は文全体で 1 つの印で、どちらがビューを読んだか区別できない。読み取り元を write txn にそろえられないため閉じる（fail-closed） |
-| matview を元にする結合 DML・`MERGE` | 簡易・拡張 | `... reading a view after DDL inside a transaction block is not supported yet`（`VIEW_GATE`）、`MERGE supports only simple views without column aliases as the USING source`（`SIMPLE_ONLY`） | autocommit も同じ `0A000`（`sql4050_rejections` の matview の固定と同じ根拠） |
-| トリガ本体からのビュー書き込み | 簡易・拡張 | autocommit と同じ固定文言 | DDL の有無によらない拒否。`sql3974` が DDL なしの結果との一致を固定する |
+| トリガ本体からのビュー書き込み | 簡易・拡張 | `feature not supported: this statement is not supported inside a trigger function body`（SQLSTATE `0A000`） | トリガ本体の埋め込み SQL はビューへの書き込みを実行しない（本体の文の許可リスト外）。DDL の有無・autocommit によらず同じ文言で閉じ、本体が確定済みのカタログと共有 write txn のどちらのビューを書くかを決められないため、閉じる側に倒す fail-closed の安全弁。PG17 は本体からのビュー書き込みを受理するため、差は意図的な未対応。`sql3974` が DDL ありと DDL なしの文言の一致を固定する |
 | INSTEAD OF つきビューを対象にする `MERGE`、`MERGE` と `RETURNING` のトリガ依存の拒否 | 簡易・拡張 | `MERGE into a view with INSTEAD OF triggers is not supported` | `docs/design/sql-merge.md` が「対応しない」と確定済み。autocommit も同じ |
 
 ### 未対応の形（受け皿 #3533）
@@ -6345,11 +6344,12 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - 部分クエリ元の内側がビュー・matview・ルーチンの形。
 - DROP の後のビュー書き込み、一時表の経路の版の食い違い（`SELECT`・素の `UPDATE`）。
 - INSTEAD OF つきビューへの DML、データ変更 CTE の主クエリがビューを読む形、列別名つきビューを元にする結合 DML（autocommit との一致は未確認）。
+- matview を元にする結合 DML・`MERGE`（`sql3971`・`sql3973`。autocommit も固定文言の `0A000`）。PG17 は受理するため意図的な拒否とは書かず #3533 が担う。
 - 独立 Issue にすべきかの判断は承認待ち（未起票）。
 
 ### 突合
 
-- `scripts/check_issue_closeout.sh 3691` は終了コード 1。untracked=43・closed-only=70・cycles=3・ok=18。過去 PR の対象外節の書式の検出で、#3691 を受け皿とする `tracked:` 注記とは別。親 #3691 の close は人が判断する。
+- `scripts/check_issue_closeout.sh 3691` は終了コード 1。untracked=43・closed-only=70・cycles=3・ok=18（記録時点）。過去 PR の対象外節の書式の検出で、#3691 を受け皿とする `tracked:` 注記とは別。親 #3691 の close は人が判断する。
 - PG17 の実機照合は未実施。
 
 ### 対象外

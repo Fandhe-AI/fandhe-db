@@ -1125,7 +1125,7 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、種別の最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
         // `resolve_from`）が持つ。元の単純形ビューは Issue #3973、ビュー対象は Issue #3976 で受理し、ビュー対象とビュー元の組・
-        // 内側が列挙外の部分クエリの元は固定文言の `0A000`（ビュー対象とビュー元の組は意図的。explicit-transaction.md の #3978 の整理記録。部分クエリの元の内側は受け皿 #3533）。トリガの発火は
+        // 内側が列挙外の部分クエリの元は固定文言の `0A000`（設計記録を参照。受け皿は #3533）。トリガの発火は
         // Issue #3981 で実行本体に任せた（事前拒否しない）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(_) => {

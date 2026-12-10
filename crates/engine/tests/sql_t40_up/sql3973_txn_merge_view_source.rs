@@ -102,7 +102,6 @@ const VIEW_GATE: &str = "0A000: not supported inside an explicit transaction: re
 const SIMPLE_ONLY: &str = "0A000: feature not supported: MERGE supports only simple views without column aliases as the USING source";
 
 // tracked: #3533
-// intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_stay_fixed_in_every_entry() {
     let cases: [(&str, &str); 5] = [
