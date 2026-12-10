@@ -6416,3 +6416,22 @@ matview を道連れにする `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE`
 - **束ねた根拠**: 位置は回数で決め時計を読まないため `sql_t40_up` に置く。
 - **除外**: 消えた matview の索引名への書き込みの SQLSTATE は #4237。HNSW のキャッシュは opt-in のため対象外。拡張クエリの `COPY` は既存の `sql4046` が固定する。`INSERT ... SELECT FROM <matview>` と `EXPLAIN` の matview は matview 自体の制約で拒否されるため、オラクルとの一致だけを見る。
 - **対象外**: 残る拒否の受理は #3533（SCHEMA 配下は #3703）。PG17 の実機照合は未実施。
+
+## #4237 の実装記録（CASCADE で消えた matview の索引名への書き込みの SQLSTATE。SQL-80 のポインタ。親 #3533）
+
+- 結論: 実測の結果、修正は不要だった。本番コードの変更なし。応答をテストで固定した（`sql4237_index_name_writes`・`sql4237_tenants`。部品は `sql4237_common`。束ね先 `sql_t40_up`）。
+- 世界: `sql4235` と同形に、matview へ UNIQUE 索引（`mv_uidx`）と通常索引（`mvv_idx`・`mvd_idx`・生存側の `mvu_idx`）を足した。比較対象は同じ DDL を autocommit で先に確定させた世界。
+- 実測（3 形 `DROP VIEW v CASCADE`・`DROP VIEW dep CASCADE`・`DROP TABLE t CASCADE` × `INSERT`・`UPDATE`・`DELETE`・`DELETE ... WHERE`・`COPY ... FROM STDIN`・`EXPLAIN` 付き DML。比較対象・明示 Tx・暗黙 Tx は全件一致）:
+
+| 対象 | DML・`EXPLAIN` DML | `COPY ... FROM` | 終端 |
+| ---- | ------------------ | --------------- | ---- |
+| 消えた matview の索引名 | `42P01`（`undefined table: <名>`） | `42P01` | `ABORT` |
+| 生きている matview の索引名（`mvu_idx`） | `42809` | `42P01` | `ABORT` |
+
+- 拡張クエリ（CASCADE の後の Parse または Bind）: 消えた索引名は `42P01`、`mvu_idx` は `42809`。
+- `ROLLBACK TO`: CASCADE より前の savepoint へ戻すと索引が復活し `42809` に戻る。CASCADE の後の savepoint へ戻しても `42P01` のまま。
+- テナント: 他テナントの行・SCHEMA の同名 matview・索引の有無で応答は変わらず、テナント名を含まない。未コミットの間は bob・carol・別セッションとも `42809`、COMMIT 後は 3 テナントとも比較対象と同じ `42P01`。
+- 変異確認: 簡易クエリ・拡張クエリの種別補正（`reclassify_dropped_index_name`）へ probe を渡さないようにすると、絶対値の 3 テストが落ちる。
+- PG17 との照合: 実機照合は未実施。PG の既知の挙動（存在しない関係への DML・COPY は `42P01`、生きている索引への DML は `42809`）と一致する見込みだが、一致を確認したとは書かない。
+- 既知の差（本 Issue の対象外）: 生きている索引名への `COPY ... FROM` は autocommit の時点でこちらが `42P01`、PG17 は `42809` の見込み。DDL 済みの Tx に固有ではない。受け皿は未起票（起票にはユーザー承認が要る）。
+- 測っていない形: 同じ Tx で作った matview に索引を張ってから CASCADE で消す形。
