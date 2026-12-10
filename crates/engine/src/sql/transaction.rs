@@ -626,12 +626,10 @@ struct TxnDdlState {
     /// SEQUENCE の関数を呼ぶ拡張 Execute・照合の根拠が無い経路（stale の portal・生の `ParsedSql`）に限る（意図的な拒否）。それ以外の拡張クエリは簡易クエリと同じ範囲で受理する。
     /// `schema_added`・`schema_reshaped` と同じく `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
     schema_relations_created: bool,
-    /// この Tx で SCHEMA 配下の ENUM 型（内部キー `#<id>.<name>`）を作ったか（Issue #3609）。`CREATE TABLE` と
-    /// `DROP TYPE` の未修飾の型名は共有 write txn で `search_path` を引くが、`ALTER TABLE` の `ADD COLUMN`・
-    /// `ALTER COLUMN TYPE` の型名は確定済みカタログで解決するため、同じ Tx で作った SCHEMA 配下の型を見落とし、
-    /// `public` の同名の型へ黙って解決されうる。立てた後は ENUM 型の列型を持つ `ALTER TABLE` を固定文言の
-    /// `0A000` にする（fail-closed。受け皿は #3621・#3533）。`schema_relations_created` と同じく
-    /// `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
+    /// この Tx で SCHEMA 配下の ENUM 型（内部キー `#<id>.<name>`）を作ったか（Issue #3609）。
+    /// 立てた後は、照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）の ENUM 型つき `ALTER TABLE` を
+    /// 固定文言の `0A000` で閉じる（確定済みカタログで書き換えた型名が同名の別の型を指しうるため。fail-closed）。
+    /// 簡易クエリと刻印つきの準備済み文は型名を共有 write txn で解決するため対象外。`ROLLBACK TO` でも戻さない。
     schema_types_created: bool,
     /// この Tx で SCHEMA 配下の表を `DROP TABLE` したか（Issue #3746。SQL-80・TABLE-27 のポインタ。受け皿は #3693）。
     /// `search_path = s, public` で `s.t` を消すと、後続文の未修飾の `t` は `public.t` へ解決されうる（別の表を読み書きする

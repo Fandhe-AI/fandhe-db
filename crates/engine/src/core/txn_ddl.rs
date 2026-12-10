@@ -300,35 +300,34 @@ fn map_set_schema_target_missing(e: crate::catalog::CatalogError) -> SqlSurfaceE
 
 /// SCHEMA 配下の表への `ALTER TABLE` のうち Tx 内で受理する形か（Issue #3747。SQL-80・TABLE-27 のポインタ）。
 ///
-/// 正の許可リストで、列単位のアクション（`DROP EXPRESSION` を含み、ENUM 型の列の追加を除く。SERIAL・IDENTITY は Issue #4027）・単独の制約の追加・
-/// 単独の `RENAME COLUMN`・非 ENUM の `ALTER COLUMN TYPE`（Issue #4024）・単独の `RENAME TO`・
-/// `DROP CONSTRAINT`（Issue #4025）だけを受理する。`SET SCHEMA` は専用の入口が先に受理する（Issue #4026）ため
-/// ここでは到達しない。ENUM 型への変更は偽（固定文言の `0A000`。
-/// 受け皿は ENUM 型の列が #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
+/// 正の許可リストで、列単位のアクション（`DROP EXPRESSION`・ENUM 型の列の追加を含む。SERIAL・IDENTITY は Issue #4027）・
+/// 単独の制約の追加・単独の `RENAME COLUMN`・`ALTER COLUMN TYPE`（ENUM 型名を含む）・単独の `RENAME TO`・
+/// `DROP CONSTRAINT` だけを受理する。`SET SCHEMA` は専用の入口が先に受理するためここでは到達しない。
+/// `alter_table_in_txn_target` の `Some` を流用しない。
 fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;
     fn column_action(a: &A) -> bool {
-        match a {
-            A::AddColumn(c) => !sql_type_may_name_enum(&c.column_type),
-            A::DropColumn(_)
-            | A::AlterColumnSetNotNull(_)
-            | A::AlterColumnDropNotNull(_)
-            | A::AlterColumnSetDefault(_)
-            | A::AlterColumnDropDefault(_)
-            | A::AlterColumnDropExpression(_) => true,
-            _ => false,
-        }
+        matches!(
+            a,
+            A::AddColumn(_)
+                | A::DropColumn(_)
+                | A::AlterColumnSetNotNull(_)
+                | A::AlterColumnDropNotNull(_)
+                | A::AlterColumnSetDefault(_)
+                | A::AlterColumnDropDefault(_)
+                | A::AlterColumnDropExpression(_)
+        )
     }
     match stmt {
         A::Multiple(m) => m.actions.iter().all(column_action),
         A::AddUnique(_) | A::AddPrimaryKey(_) | A::AddCheck(_) | A::AddForeignKey(_) => true,
         A::RenameColumn(_) | A::RenameTable(_) | A::DropConstraint(_) | A::SetSchema(_) => true,
-        A::AlterColumnType(c) => !sql_type_may_name_enum(&c.column_type),
+        A::AlterColumnType(_) => true,
         other => column_action(other),
     }
 }
 
-/// `ALTER TABLE` が参照する SCHEMA 配下の依存先（外部キーの参照先・`DEFAULT nextval` の SEQUENCE）のキーのうち、
+/// `ALTER TABLE` が参照する SCHEMA 配下の依存先（外部キーの参照先・`DEFAULT nextval` の SEQUENCE・ENUM 型）のキーのうち、
 /// 異なる `schema_id` ごとの代表キー（記述順。Issue #3747）。
 fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> Vec<String> {
     use crate::sql::allowlist::{InsertLiteral, ValidatedAlterTable as A};
@@ -338,9 +337,22 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
                 out.push(name.as_str());
             }
         };
+        // ENUM 型名（配列の要素を含む）。型の SCHEMA の生存・USAGE も write txn で判定し直す。
+        fn enum_name(ty: &crate::sql::ddl_column_type::SqlColumnTypeName) -> Option<&str> {
+            use crate::sql::ddl_column_type::SqlColumnTypeName as T;
+            match ty {
+                T::Enum(n) => Some(n.as_str()),
+                T::Array { elem, .. } => enum_name(elem),
+                _ => None,
+            }
+        }
         match a {
             A::Multiple(m) => m.actions.iter().for_each(|c| collect(c, out)),
-            A::AddColumn(c) => seq(&c.default, out),
+            A::AddColumn(c) => {
+                seq(&c.default, out);
+                out.extend(enum_name(&c.column_type));
+            }
+            A::AlterColumnType(c) => out.extend(enum_name(&c.column_type)),
             A::AlterColumnSetDefault(c) => seq(&c.default, out),
             A::AddForeignKey(c) => out.push(c.foreign_key.parent_table()),
             _ => {}
@@ -492,8 +504,7 @@ fn explain_allowed_after_ddl_inner(
     }
 }
 
-/// 列型の構文木が ENUM 型名（別名・配列の要素を含む）を指しうるか（Issue #3609）。型名の解決が確定済み
-/// カタログに残る `ALTER TABLE` を、同じ Tx で SCHEMA 配下の型を作った後に拒否するための判定。
+/// 列型の構文木が ENUM 型名（別名・配列の要素を含む）を指しうるか。
 fn sql_type_may_name_enum(ty: &crate::sql::ddl_column_type::SqlColumnTypeName) -> bool {
     use crate::sql::ddl_column_type::SqlColumnTypeName as T;
     match ty {
@@ -505,7 +516,7 @@ fn sql_type_may_name_enum(ty: &crate::sql::ddl_column_type::SqlColumnTypeName) -
     }
 }
 
-/// `ALTER TABLE` のアクションが ENUM 型の列型を持つか（`Multiple` の子を含む。Issue #3609）。
+/// `ALTER TABLE` のアクションが ENUM 型の列型を持つか（`Multiple` の子を含む）。照合の根拠が無い経路の安全弁が使う。
 fn alter_table_uses_enum_type(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;
     match stmt {
@@ -1459,6 +1470,17 @@ pub(super) fn check_extended_execute_after_ddl(
             ))
         };
     }
+    // 照合の根拠が無い文は、同じ Tx で SCHEMA 配下の ENUM 型を作った後の ENUM 型つき `ALTER TABLE` を閉じる
+    // （型名が確定済みカタログで書き換わっていて、同名の別の型を指しうる。固定文言。名前・存在を含めない）。
+    if txn.ddl_schema_types_created() {
+        if let ParsedSql::AlterTable(stmt) = inner {
+            if alter_table_uses_enum_type(stmt) {
+                return Err(SqlSurfaceError::transaction_feature_not_supported(
+                    "ALTER TABLE with an ENUM column type is not supported after creating a type inside a schema in a transaction block yet",
+                ));
+            }
+        }
+    }
     // Issue #3746: SCHEMA 配下の表を DROP した Tx も、未修飾名の再解決が `public` の同名の表へ向きうるため全面的に閉じる。
     if txn.ddl_schema_relations_dropped() {
         return check_after_schema_relation_dropped(inner);
@@ -1971,9 +1993,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -2039,9 +2064,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -2117,9 +2145,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -2342,9 +2373,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -2637,19 +2671,10 @@ impl EngineCore {
                     ));
                 };
                 // Issue #3747: SCHEMA 配下の表は正の許可リストの形だけ受理する（writer を取る前に固定文言の `0A000`。
-                // 対象の有無で応答を変えない。受け皿は ENUM 型の列が #3714・列アクション以外の複数アクションが #3533）。
+                // 対象の有無で応答を変えない。受け皿は列アクション以外の複数アクションが #3533）。
                 let in_schema = is_schema_key(table_name);
                 if in_schema && !schema_alter_shape_allowed(stmt) {
                     return Err(schema_scoped_ddl_unsupported());
-                }
-                // Issue #3609: この Tx で SCHEMA 配下の ENUM 型を作った後は、`ADD COLUMN`・`ALTER COLUMN TYPE` の
-                // 型名が確定済みカタログで解決され、同じ Tx の型を見落として別の型（`public` の同名）へ黙って
-                // 解決されうる。ENUM 型の列型を持つ形は writer を取る前に固定文言の `0A000` にする
-                // （fail-closed。名前・存在を含めない。受け皿は #3621・#3533）。
-                if txn.ddl_schema_types_created() && alter_table_uses_enum_type(stmt) {
-                    return Err(SqlSurfaceError::transaction_feature_not_supported(
-                        "ALTER TABLE with an ENUM column type is not supported after creating a type inside a schema in a transaction block yet",
-                    ));
                 }
                 txn.ensure_writer(ctx)?;
                 if in_schema {
