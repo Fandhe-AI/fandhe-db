@@ -131,7 +131,7 @@ fn world(label: &str) -> (EngineCore, CleanupGuard) {
     (core, g)
 }
 
-/// 採番の probe（`INSERT ... VALUES (nextval(..)) RETURNING`。`SELECT nextval` は未対応のため）。
+/// 採番の probe（`INSERT ... VALUES (nextval(..)) RETURNING`）。
 fn probe(id: i64, seq: &str) -> String {
     format!(
         "INSERT INTO p (id, n) VALUES ({id}, nextval('{seq}')) RETURNING n USING OPERATION_ID 'op-{id}'"

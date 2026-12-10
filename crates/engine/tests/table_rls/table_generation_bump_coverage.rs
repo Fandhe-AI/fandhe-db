@@ -224,7 +224,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `bump_table_generation_in_txn` を伴わない（`catalog/sequence.rs`・`catalog/namespace.rs` のエントリは
     // 末尾にまとめてある）。
     // - SEQUENCE（Issue #1688）: `create_sequence`／`drop_sequence`／`alter_sequence`／`rename_sequence`／
-    //   `set_sequence_value` は SEQUENCE の定義表・状態表・ID カウンタだけを書く。`SequenceAllocator` の採番も
+    //   `set_sequence_value`／`next_sequence_value` は SEQUENCE の定義表・状態表・ID カウンタだけを書く。`SequenceAllocator` の採番も
     //   状態表だけを書く（コミットは呼び出し側の INSERT の txn）。同ファイルの `#[cfg(test)]` 内の補助も同じ。
     // - SCHEMA（Issue #1713）: `create_schema`／`drop_schema`／`rename_schema` は `schemas`・`schema_id_counter`
     //   だけを書く。`drop_schema_cascade` の `commit_and_finish` は、表の削除を
@@ -341,20 +341,21 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog/namespace.rs", 1149),
     ("catalog/namespace.rs", 1453),
     ("catalog/namespace.rs", 1569),
-    ("catalog/sequence.rs", 2347),
-    ("catalog/sequence.rs", 2365),
-    ("catalog/sequence.rs", 2411),
-    ("catalog/sequence.rs", 2446),
-    ("catalog/sequence.rs", 2467),
-    ("catalog/sequence.rs", 2487),
-    ("catalog/sequence.rs", 2628),
-    ("catalog/sequence.rs", 3176),
-    ("catalog/sequence.rs", 3266),
-    ("catalog/sequence.rs", 3306),
-    ("catalog/sequence.rs", 3359),
-    ("catalog/sequence.rs", 3627),
-    ("catalog/sequence.rs", 3673),
-    ("catalog/sequence.rs", 3940),
+    ("catalog/sequence.rs", 2383),
+    ("catalog/sequence.rs", 2401),
+    ("catalog/sequence.rs", 2447),
+    ("catalog/sequence.rs", 2482),
+    ("catalog/sequence.rs", 2503),
+    ("catalog/sequence.rs", 2523),
+    ("catalog/sequence.rs", 2553),
+    ("catalog/sequence.rs", 2691),
+    ("catalog/sequence.rs", 3239),
+    ("catalog/sequence.rs", 3329),
+    ("catalog/sequence.rs", 3369),
+    ("catalog/sequence.rs", 3422),
+    ("catalog/sequence.rs", 3690),
+    ("catalog/sequence.rs", 3736),
+    ("catalog/sequence.rs", 4003),
 ];
 
 /// `recovery/commit_boundary.rs` の `pub(crate) fn`/`pub fn` シグネチャを
