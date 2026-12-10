@@ -589,8 +589,11 @@ pub(super) fn check_post_ddl_describe(
     let is_copy = matches!(parsed.peel_session_route(), ParsedSql::Copy(_));
     // SCHEMA 配下の表を DROP した Tx、または SCHEMA 配下へ表・型を作った Tx の Describe は、Execute と同じ判定を通す
     // （拒否する形の列を公告しない）。
+    // 関数 DDL と ACL の印（作り直し・改名）が同居する Tx は、Describe も旧 ACL で列を公告しないよう同じ判定で閉じる。
     if txn.has_ddl()
-        && (txn.ddl_schema_relations_dropped() || txn.ddl_schema_added_then_populated())
+        && (txn.ddl_schema_relations_dropped()
+            || txn.ddl_schema_added_then_populated()
+            || acl_writer_marks_with_function_ddl(txn))
     {
         if is_copy {
             check_post_ddl_copy(txn, copy_is_persistent(parsed))?;
@@ -926,6 +929,22 @@ pub(super) fn check_post_ddl_statement(
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
     // 一時カタログ・`search_path` の振り分けの包みは中身で判定する（包んだままだと許可対象の文も拒否される）。
     let parsed = parsed.peel_session_route();
+    // 関数の DDL と作り直しが同居する Tx は、後続文を固定文言の `0A000` で閉じる
+    // （`renamed_acl_writer` は関数 DDL と同居すると `None` を返し、確定済みカタログの旧 ACL・旧所有者が新しい
+    // オブジェクトへ効くため。P0・fail-closed）。Tx 制御とセッション変数の `SET`/`SHOW` だけ許す。
+    if acl_writer_marks_with_function_ddl(txn) {
+        let allowed = match parsed {
+            ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => true,
+            ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+            _ => false,
+        };
+        if !allowed {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                POST_DDL_COPY_UNSUPPORTED,
+            ));
+        }
+        return Ok(());
+    }
     // SQL-80・Issue #3316: 権限・ポリシー・ロール・トリガ・関数削除の DDL を積んだ Tx は、権限ゲート・ポリシー
     // 適用・トリガの発火・関数の解決が確定済みカタログを読むため、古い判定で後続文を通さない（fail-closed）。
     // DDL・Tx 制御・セッション変数の `SET`/`SHOW` だけを許す。文言は文の種類だけで、名前・存在を含めない。
@@ -1065,6 +1084,7 @@ pub(super) fn check_post_ddl_statement(
             !removed
                 && !txn.ddl_renamed()
                 && !txn.ddl_column_renamed()
+                && !txn.ddl_recreated()
                 && (!schema_changed || added_only)
                 && !temp_routed
                 && schema_added_write_form_allowed(session, parsed, added_only)
@@ -1191,6 +1211,11 @@ pub(super) fn check_post_ddl_copy(
     if !txn.has_ddl() {
         return Ok(());
     }
+    if acl_writer_marks_with_function_ddl(txn) {
+        return Err(SqlSurfaceError::transaction_feature_not_supported(
+            POST_DDL_COPY_UNSUPPORTED,
+        ));
+    }
     if !guarded_marks_all_wired(txn) && !txn.ddl_schema_usage_only() {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -1224,6 +1249,20 @@ pub(super) fn copy_is_persistent(parsed: &ParsedSql) -> bool {
         && matches!(parsed.peel_session_route(), ParsedSql::Copy(_))
 }
 
+/// ACL を write txn で引く結線済みの印（`RENAME TO`・`RENAME COLUMN`・作り直し）のどれかが立っているか。
+/// [`renamed_acl_writer`] の受理条件と [`acl_writer_marks_with_function_ddl`] の閉じる条件が同じ式を使う（1 か所）。
+fn acl_writer_marks(txn: &SessionTransaction<'_>) -> bool {
+    txn.ddl_renamed() || txn.ddl_column_renamed() || txn.ddl_recreated()
+}
+
+/// 関数の DDL と [`acl_writer_marks`] が同居する Tx か。`renamed_acl_writer` はこの組を `None`（確定済みカタログの
+/// ACL）にし、旧オブジェクト・旧列の ACL・所有者が同名の新オブジェクト・新列へ効くため、後続文・Describe はここで閉じる
+/// （[`check_post_ddl_statement`]・[`check_post_ddl_copy`]・[`check_post_ddl_describe`]）。`has_function_ddl` は
+/// `ROLLBACK TO` で戻らないため、取り消した関数 DDL の後も閉じたまま（安全側）。
+fn acl_writer_marks_with_function_ddl(txn: &SessionTransaction<'_>) -> bool {
+    txn.has_function_ddl() && acl_writer_marks(txn)
+}
+
 /// 結線済みの `RENAME TO` を積んだ Tx で、権限ゲートの ACL の読み取り元にする共有 write txn（Issue #3782）。
 /// ACL は名前がキーで、改名は write txn 上で ACL・所有者を新名へ付け替える。確定済みカタログを引くと新名の ACL が無く、
 /// 古い名前の ACL が別の表へ残るため、判定は write txn で行う。権限・ポリシー・関数の DDL（`guarded`・関数 DDL）、
@@ -1232,7 +1271,7 @@ pub(super) fn renamed_acl_writer<'t>(
     txn: &'t SessionTransaction<'_>,
 ) -> Option<&'t redb::WriteTransaction> {
     let wired = txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
-        && (txn.ddl_renamed() || txn.ddl_column_renamed())
+        && acl_writer_marks(txn)
         && !txn.ddl_removed()
         && guarded_marks_all_wired(txn)
         && !txn.has_function_ddl()
@@ -1243,6 +1282,14 @@ pub(super) fn renamed_acl_writer<'t>(
     } else {
         None
     }
+}
+
+/// 作り直しを受理する種類（[`EngineCore::recreate_is_wired`]。Issue #3784）。
+#[derive(Clone, Copy)]
+pub(super) enum RecreatedKind {
+    Table,
+    View,
+    Sequence,
 }
 
 /// 権限ゲートの ACL の読み取り元にする共有 write txn の唯一の選択点（Issue #4039）。
@@ -1702,6 +1749,41 @@ impl EngineCore {
         self.storage
             .sequence_name_exists(key)
             .map_err(|_| internal())
+    }
+
+    /// 同じ Tx で消した確定済みの名前の作り直しを、結線済みの形として受理してよいか（Issue #3784）。
+    /// 確定済みカタログに同じ種類のオブジェクトが在り（種類の違う取り直しは偽）、`dropped` の Tx で、SCHEMA 配下でも
+    /// 改名済みでもないときだけ真。判定はカタログの点照会だけで行い、読み取りの失敗は固定文言の内部エラー（fail-closed）。
+    pub(super) fn recreate_is_wired(
+        &self,
+        txn: &SessionTransaction<'_>,
+        key: &str,
+        kind: RecreatedKind,
+        in_schema: bool,
+    ) -> Result<bool, SqlSurfaceError> {
+        if in_schema || !txn.ddl_dropped() || txn.ddl_renamed() {
+            return Ok(false);
+        }
+        match kind {
+            RecreatedKind::Table => match self.storage.get_table_schema(key) {
+                Ok(_) => Ok(true),
+                // 種類の違う名前（ビュー等）は取り直しの対象外。`XX000` ではなく `removed` 側（`0A000`）へ倒す。
+                Err(
+                    crate::catalog::CatalogError::TableNotFound(_)
+                    | crate::catalog::CatalogError::WrongObjectKind(_),
+                ) => Ok(false),
+                Err(_) => Err(internal()),
+            },
+            RecreatedKind::View => Ok(self
+                .storage
+                .view_definition(key)
+                .map_err(|_| internal())?
+                .is_some()),
+            RecreatedKind::Sequence => self
+                .storage
+                .sequence_name_exists(key)
+                .map_err(|_| internal()),
+        }
     }
 
     /// `CREATE TABLE`・`ADD COLUMN` が自動命名した暗黙 SEQUENCE（SERIAL・IDENTITY）の名前が、同じ Tx で消した
@@ -2477,10 +2559,29 @@ impl EngineCore {
                 // （無関係な定義の破損・中断の影響を受ける）には入らない。
                 let has_sequence_columns =
                     !stmt.serial_columns.is_empty() || !stmt.identity_columns.is_empty();
-                let reused = !existing_noop
-                    && (self.reuses_dropped_name(txn, &stmt.table_name)?
-                        || (has_sequence_columns
-                            && self.auto_names_reuse_dropped(txn, &stmt.table_name, None)?));
+                // Issue #3784: 確定済みの表を消して同じ表名で作り直す形は、ACL・解決を write txn で行う結線済みの形
+                // （`recreated`）として受理する。採番列があるときは暗黙 SEQUENCE の自動名の取り直しを従来どおり評価する。
+                let mut reused = false;
+                let mut recreated = false;
+                if !existing_noop {
+                    if self.reuses_dropped_name(txn, &stmt.table_name)? {
+                        if self.recreate_is_wired(
+                            txn,
+                            &stmt.table_name,
+                            RecreatedKind::Table,
+                            in_schema,
+                        )? {
+                            recreated = true;
+                        } else {
+                            reused = true;
+                        }
+                    }
+                    if has_sequence_columns
+                        && self.auto_names_reuse_dropped(txn, &stmt.table_name, None)?
+                    {
+                        reused = true;
+                    }
+                }
                 if in_schema && !existing_noop {
                     txn.mark_schema_relation_created();
                     // Issue #3749: この Tx で追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
@@ -2490,6 +2591,9 @@ impl EngineCore {
                     }
                 }
                 txn.mark_ddl_done(reused, Vec::new());
+                if recreated && !reused {
+                    txn.mark_ddl_recreated();
+                }
                 Ok(SqlOutcome::CreateTable(outcome))
             }
             ParsedSql::DropTable(stmt) => {
@@ -2716,26 +2820,42 @@ impl EngineCore {
                 // Issue #3720: 同じ Tx で `DROP VIEW` した名前を索引名として取り直す形は、ビューの ACL・ポリシー等が
                 // 確定済みカタログに名前で残るため厳格側（`removed`）に倒す。`DROP INDEX i` → `CREATE INDEX i` のような
                 // 確定済みカタログにビューが無い名前は対象外（受理のまま）。
-                let reused_view_name = txn.ddl_dropped() && !name_taken && {
+                // Issue #3784: 消したビューの名前での作成は結線済みの形（`recreated`）として受理する。
+                // `DROP SEQUENCE` した名前の取り直し（Issue #3779）は厳格側に倒す。
+                let mut reused_view_name = false;
+                let mut recreated_index = false;
+                if txn.ddl_dropped() && !name_taken {
                     // 鍵の導出に失敗したら判定できないため fail-closed（内部エラー）にする。
                     let key = crate::catalog::namespace::sibling_key(stmt.table(), stmt.name())
                         .map_err(|_| internal())?;
-                    self.storage
+                    if self
+                        .storage
                         .view_definition(&key)
                         .map_err(|_| internal())?
                         .is_some()
-                        // Issue #3779: 同じ Tx で `DROP SEQUENCE` した名前の取り直しも厳格側に倒す（受け皿は #3784）。
-                        || self
-                            .storage
-                            .sequence_name_exists(&key)
-                            .map_err(|_| internal())?
-                };
+                    {
+                        if self.recreate_is_wired(txn, &key, RecreatedKind::View, in_schema)? {
+                            recreated_index = true;
+                        } else {
+                            reused_view_name = true;
+                        }
+                    } else if self
+                        .storage
+                        .sequence_name_exists(&key)
+                        .map_err(|_| internal())?
+                    {
+                        reused_view_name = true;
+                    }
+                }
                 // Issue #3725: SCHEMA 配下の関係名（`#<id>.<i>`）を作ったため、拡張クエリの Bind の再解決の穴を塞ぐ
                 // 印を立てる（`CREATE TABLE` と同じ。`IF NOT EXISTS` の no-op は対象外）。
                 if in_schema && !(name_taken && stmt.if_not_exists()) {
                     txn.mark_schema_relation_created();
                 }
                 txn.mark_ddl_done(reused_view_name, Vec::new());
+                if recreated_index && !reused_view_name {
+                    txn.mark_ddl_recreated();
+                }
                 Ok(SqlOutcome::CreateIndex(outcome))
             }
             ParsedSql::DropIndex(stmt) => {

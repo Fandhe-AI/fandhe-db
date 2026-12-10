@@ -4,7 +4,7 @@
 //!
 //! 比較対象の世界は、同じ DDL を autocommit で先に確定させ、DDL を積まない Tx で同じ文を流す世界。
 //! Tx 内の世界は、結果・タグ・SQLSTATE・文言が比較対象の世界と一致し、巻き戻しと COMMIT の後の状態も揃う。
-//! 残す拒否（matview の道連れ〔#3786〕・SCHEMA 配下〔#3693・#3700〕・同名の再作成〔#3784〕・
+//! 残す拒否（matview の道連れ〔#3786〕・SCHEMA 配下〔#3693・#3700〕・種類の違う取り直し・
 //! 自動名の取り直し〔#3785〕）は固定文言の `0A000` である。
 
 use engine::core::EngineCore;
@@ -521,7 +521,7 @@ fn generation_reuse_does_not_leak_after_rollback() {
 }
 
 /// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。
-// tracked: #3786, #3693, #3784, #3785
+// tracked: #3786, #3693, #3785
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn only_this_form_changes_the_mark() {
@@ -542,7 +542,8 @@ fn only_this_form_changes_the_mark() {
             "DROP TABLE bq",
             "CREATE TABLE bq (id BIGSERIAL PRIMARY KEY)",
         ],
-        vec!["DROP TABLE bq", "CREATE SEQUENCE bq_id_seq"],
+        // 所有 SEQUENCE の名前の同じ種類の作り直しは Issue #3784 で受理した。種類の違う取り直しは閉じたまま。
+        vec!["DROP TABLE bq", "CREATE VIEW bq_id_seq AS SELECT id FROM p"],
     ] {
         let mut s = ddl_session();
         let mut txn = core.new_session_transaction();

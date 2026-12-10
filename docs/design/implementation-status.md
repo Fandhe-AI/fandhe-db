@@ -3496,3 +3496,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql3933_bind_on_conflict_inference`（engine）、`sql3933_extended_on_conflict_bind_stage`（wire）。`sql3740_txn_drop_constraint` の 2 テストは Bind の段だけを許す形へ締めた。
 - 依存・`unsafe`・CI 構成の変更なし。PG17 実機での追加照合は未検証。
 - 対象外: 未知列の推論対象は `42P10` のまま（PG17 は `42703`。`sql-upsert.md` の Issue #1707 追記で記録済みの差）。
+
+### #3784 DDL 済みの Tx で消した名前の同じ種類の作り直しの後の参照を受理する（SQL-80 のポインタ。親 #3693）
+
+- 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
+- テスト: engine の `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`・`sql3784_inherit`。記録: `docs/design/explicit-transaction.md`「#3784 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う取り直し・改名絡みは #3693、自動名は #3785、matview は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。

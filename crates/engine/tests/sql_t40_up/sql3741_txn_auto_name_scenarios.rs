@@ -686,6 +686,7 @@ fn entries_are_strict_after_retake_and_accepted_in_the_autocommit_world() {
 /// ADD COLUMN、複数アクション、列名が重ならない形、明示名の表・索引・制約、RENAME）の表。各組で、DDL 各文の応答は自動コミットで
 /// 先に確定した世界と同じ、後続文は表の判定（`S` = 固定文言の `0A000`、`A` = 受理で行 10・11）、Tx を COMMIT した後の
 /// カタログ（論理ダンプ）は基準世界と一致し、厳格側で ROLLBACK した後は何も残らない。
+/// 同じ種類の作り直し（表 → 表・ビュー → 索引）は Issue #3784 で受理した（`A`）。
 /// 選ばなかった組: `RENAME` を消す側にする形（`removed` で、常に `S`。#3552 の既存テスト）。
 #[test]
 // tracked: #3693
@@ -775,11 +776,11 @@ fn drop_side_by_retake_side_table() {
     ];
     // 行 = 消す側、列 = 取り直す側（TAKERS の順）。
     const VERDICT: [&str; 6] = [
+        "SSSSSASAAS",
+        "SSSSSAAAAS",
+        "SSSSSASAAS",
         "SSSSSASSAS",
         "SSSSSASAAS",
-        "SSSSSASAAS",
-        "SSSSSASSAS",
-        "SSSSSASSAS",
         "AAAAAAAAAA",
     ];
     for (vi, (vn, vpre, vdrop)) in VICTIMS.iter().enumerate() {
