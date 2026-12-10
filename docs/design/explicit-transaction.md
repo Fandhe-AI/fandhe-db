@@ -3027,7 +3027,7 @@ PG17 実測（`scripts/pg17_compare.sh scripts/pg17_compare/txn_ddl/srf_expr_vie
 | 式つき列のビュー経由の書き込み | 計算列（式の列）への書き込みは `55000`。計算列を含まない列だけの書き込みは更新可（PG の自動更新ビューの規則。本作業では PG17 実測していない） | 計算列への書き込みは `55000`。ビューが自動更新の対象外のため、計算列を含まない列だけの書き込みも `55000` | 計算列への書き込みは一致。列の部分集合の書き込みは (a) 未対応（#3691） |
 | `EXPLAIN INSERT ... SELECT ... generate_series` | 成功 | 従来の拒否のまま | (a) 未対応（#3533） |
 
-テナント境界: 他テナントの同名ルーチン・行の有無で、件数・タグ・文言は変わらない（結合テスト `sql3799_insert_select_srf_expr_view`）。未検証: 旧方式（疑似列 `id`）の表を本文にした式つき列のビューでの `id` の解決・wire-server 側の RowDescription の個別テスト。
+テナント境界: 他テナントの同名ルーチン・行の有無で、件数・タグ・文言は変わらない（結合テスト `sql3799_insert_select_srf_expr_view`）。旧方式（疑似列 `id`）の表を本文にした式つき列のビューは、直接の `SELECT` と同じ結果になることを `computed_column_view_over_legacy_pseudo_id_table` で固定した（結果の型は本実装が `Double`、PostgreSQL 17 は `bigint` の既存の差。#3160）。wire-server 側の RowDescription の個別テストは置かない（`ColumnMeta` から組み立てる共通の経路を通るため）。
 
 ### 後続の記録（#3711）: 既定 ACL の暗黙 SEQUENCE への効き
 
