@@ -2805,10 +2805,6 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | 表を作った後の `SAVEPOINT` へ戻る `ROLLBACK TO` の後の採番・`IF NOT EXISTS`・不正なオプション | 一致 | 同 | 一致 |
 | `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3533。engine 側の埋め戻し規則は `sql80_txn_add_column_serial.rs` が固定） |
 | 既存行のある表への `ADD COLUMN ... serial` | 成功 | 成功（#3800） | engine 側の規則はテストで固定。PG17 の実機照合は #3533（原因は列名 `id` の構文段の予約。採番方式の表では受理） |
-| Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | `0A000` | (c) #3798（Tx 内および自動コミットの `SELECT nextval(...)` の形） |
-| `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `0A000`（`SELECT nextval(...)` の形が通らないため観測できない） | 上の行に同じ |
-
-| 既存行のある表への `ADD COLUMN ... serial` | 成功 | `42601` | (c) #3800（既存行のある表への `ADD COLUMN serial`） |
 | Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`501`） | 受理（#3798。engine・wire のテストが同じ絶対値を固定） | 解消（#3798。再照合で一致） |
 | `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `5`・`100`（#3798。engine のテストが固定） | 解消（#3798。再照合で一致） |
 
