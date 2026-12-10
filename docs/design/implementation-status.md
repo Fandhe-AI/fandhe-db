@@ -3477,6 +3477,18 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）は、SCHEMA 配下の型を作った後の ENUM 型つき `ALTER TABLE` を固定文言の `0A000` のまま閉じる（意図的な安全弁）。
 - テスト: engine `sql3714_txn_enum_alter_type`・`schema_recheck_tests`、wire-server `sql80_txn_object_ddl`。受け皿が #3714 だった拒否固定は更新して注記を外した。記録: `docs/design/explicit-transaction.md`「#3714 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ENUM への変換そのもの（autocommit と同じ制約）、#3823 の ENUM スロットの再計画（#3533）。PG17 の実機照合は未実施。
 
+### #3754 DROP VIEW の前に Parse した TRUNCATE の SQLSTATE を DROP の確定後と揃える（SQL-80 のポインタ。親 #3533）
+
+- 明示 Tx で DROP VIEW の前に Parse した `TRUNCATE <ビュー>` の種別判定を Bind・Execute へ繰り延べ、DROP 確定後の応答（`42P01`・後順位の表）と一致させた。詳細は `docs/design/explicit-transaction.md`。
+
+### #4156 #3713 の最終の監査・設計記録・突合（SQL-80・SQL-40 のポインタ。親 #3713）
+
+- 結線済みの 5 種別（Policy・Privilege・Role・Owner・Trigger）の後続文の受理を読み取りで監査した（head `ffdcc91e`）。P0・P1 は 0 件。P2 は #4151〜#4153 で未実施の変異確認 4 点（Bind 再検査・関数 EXECUTE の拒否集合・COPY の commit 時の再判定・NOT NULL の延期判定の読み取り元）で、受け皿は #3533。
+- 受理した形・結線しない形・判定順・受入基準との対応を `docs/design/explicit-transaction.md`「#3713 のまとめ」へ 1 つにまとめた。関数の DDL の後は #3533 の F3 へ移し、#3713 の子としては残らない。
+- 突合（`scripts/check_issue_closeout.sh 3713`）は終了コード 1（UNTRACKED 20・CLOSED-ONLY 29・CYCLE 1）。親 #3713 へのコメントの投稿と close の判断は承認待ち。
+- `make ci` のターゲット別: `lint-md`・`lint-yaml`・`lint-commits`・`fmt-check`・`rejection-pin-check`・`scripts-test`・`core-api-check`・`sort-determinism-check`・`deny` は pass。`lint-editorconfig` は実行環境で ec バイナリを取得できず未検証。`lint`・`test`・`test-default-build`・`crash-test*`・`change-log-oracle`・`tmp-leak-check`・`simd-codegen-check` は docs のみの変更で時間上限（600 秒）に収まらないため未検証（PR の CI で補う）。
+- コード・テスト・注記の変更なし。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
 ### #3784 DDL 済みの Tx で消した名前の同じ種類の作り直しの後の参照を受理する（SQL-80 のポインタ。親 #3693）
 
 - 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
