@@ -728,3 +728,93 @@ fn implicit_transaction_reference_after_drop_view_is_atomic() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     expect_error(&mut stream, "SELECT id FROM v;", "42P01", b'I');
 }
+
+/// Issue #3714: Tx で作った ENUM 型を `ALTER COLUMN TYPE` の型に使うと、確定済みの同名の型ではなく Tx の型へ解決される
+/// （`search_path` が `s, public` のとき `s.mood` へ解決して依存規則の `42501`）。ENUM への変更は `42804`。
+#[test]
+fn psql_style_alter_column_type_resolves_the_enum_type_of_the_txn() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    for (sql, tag) in [
+        ("CREATE SCHEMA s;", "CREATE SCHEMA"),
+        ("CREATE TYPE public.mood AS ENUM ('p');", "CREATE TYPE"),
+        (
+            "CREATE TABLE pt (id BIGINT PRIMARY KEY, c INT);",
+            "CREATE TABLE",
+        ),
+        ("SET search_path TO s, public;", "SET"),
+    ] {
+        expect_tag(&mut stream, sql, tag, b'I');
+    }
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TYPE s.mood AS ENUM ('s');",
+        "CREATE TYPE",
+        b'T',
+    );
+    expect_error(
+        &mut stream,
+        "ALTER TABLE pt ALTER COLUMN c TYPE mood;",
+        "42501",
+        b'E',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    // public の型だけを作った Tx では、その型へ解決され ENUM への変更は `42804`。
+    expect_tag(&mut stream, "SET search_path TO public;", "SET", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TYPE mood2 AS ENUM ('a');",
+        "CREATE TYPE",
+        b'T',
+    );
+    expect_error(
+        &mut stream,
+        "ALTER TABLE pt ALTER COLUMN c TYPE mood2;",
+        "42804",
+        b'E',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+}
+
+/// Issue #3714: SCHEMA 配下の表への ENUM 型の列の追加は Tx 内で受理され、値は Tx で作った型の語彙で検査される。
+#[test]
+fn psql_style_schema_table_enum_column_is_usable_in_the_same_txn() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "CREATE SCHEMA s;", "CREATE SCHEMA", b'I');
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TYPE s.mood AS ENUM ('a', 'b');",
+        "CREATE TYPE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE s.t ADD COLUMN m s.mood;",
+        "ALTER TABLE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO s.t (id, m) VALUES (1, 'a') USING OPERATION_ID 'w3714-1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_error(
+        &mut stream,
+        "INSERT INTO s.t (id, m) VALUES (2, 'zz') USING OPERATION_ID 'w3714-2';",
+        "22P02",
+        b'E',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_error(&mut stream, "SELECT m FROM s.t;", "42703", b'I');
+}

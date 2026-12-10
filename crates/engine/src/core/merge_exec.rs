@@ -114,6 +114,44 @@ fn merge_source_input(stmt: &ValidatedMerge, schemas: &MergeBindSchemas) -> Merg
     }
 }
 
+/// 元が `MergeSource::Table` のときの解決（autocommit と DDL 済みの Tx が共有）。戻り値は
+/// （元スキーマ, 公開列, ビュー元なら（基表名, ビュー述語））。列別名つき・評価後射影形・matview は固定文言の `0A000`。
+#[allow(clippy::type_complexity)]
+fn resolve_merge_table_source<R: crate::storage::read_source::ReadSource>(
+    snap: &crate::catalog::ViewWriteSnapshot<'_, R>,
+    name: &str,
+) -> Result<
+    (
+        TableSchema,
+        Option<Vec<String>>,
+        Option<(String, Vec<crate::sql::allowlist::WherePredicate>)>,
+    ),
+    SqlSurfaceError,
+> {
+    let schema_of = |n: &str| -> Result<TableSchema, SqlSurfaceError> {
+        snap.table_schema(n)
+            .map_err(crate::catalog::table_lookup_error)
+    };
+    match resolve_from(snap, name)? {
+        Resolved::Table => Ok((schema_of(name)?, None, None)),
+        Resolved::View {
+            base_table,
+            view_columns,
+            view_predicates,
+            column_map: None,
+            ..
+        } => {
+            let schema = schema_of(&base_table)?;
+            Ok((schema, view_columns, Some((base_table, view_predicates))))
+        }
+        Resolved::View { .. } | Resolved::Buffered { .. } => {
+            Err(SqlSurfaceError::feature_not_supported(
+                "MERGE supports only simple views without column aliases as the USING source",
+            ))
+        }
+    }
+}
+
 impl EngineCore {
     /// `EXPLAIN MERGE` の木を組む（Issue #3357・設計記録 D13）。実行時と同じ順序（束縛 → 計画変換 → 走査前の
     /// 形検証・キー型クラス → 元の走査の束縛）で検証するため、拒否の `wire_code` は実行と一致する。読むのは
@@ -148,7 +186,11 @@ impl EngineCore {
                     ));
                 }
                 let (bound, schemas) = self.bind_merge_stmt_in_writer(session, w, stmt, &[])?;
-                // 多重防御: EXPLAIN 系のビュー対象は入口で閉じている（受け皿は #3691）。到達しても fail-closed。
+                // 多重防御: EXPLAIN 系のビュー元・ビュー対象は入口（解析の段）で閉じている。束縛後にも固定文言で閉じる
+                // （受け皿は #3691）。
+                if schemas.source_view.is_some() {
+                    return Err(crate::catalog::view_read_after_ddl_unsupported());
+                }
                 if schemas.target_view.is_some() {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(
                         "this statement is not supported after DDL inside a transaction block yet",
@@ -260,25 +302,11 @@ impl EngineCore {
         // 元: 実表・単純形ビューは基底表のスキーマ（ビューは公開列だけを見せる）、部分クエリは Describe から合成。
         let mut source_view = None;
         let (source_schema, source_visible) = match &stmt.source {
-            MergeSource::Table(rel) => match resolve_from(&snap, rel.table())? {
-                Resolved::Table => (schema_of(rel.table())?, None),
-                Resolved::View {
-                    base_table,
-                    view_columns,
-                    view_predicates,
-                    column_map: None,
-                    ..
-                } => {
-                    let schema = schema_of(&base_table)?;
-                    source_view = Some((base_table, view_predicates));
-                    (schema, view_columns)
-                }
-                Resolved::View { .. } | Resolved::Buffered { .. } => {
-                    return Err(SqlSurfaceError::feature_not_supported(
-                        "MERGE supports only simple views without column aliases as the USING source",
-                    ));
-                }
-            },
+            MergeSource::Table(rel) => {
+                let (schema, visible, view) = resolve_merge_table_source(&snap, rel.table())?;
+                source_view = view;
+                (schema, visible)
+            }
             MergeSource::Subquery {
                 query,
                 alias,
@@ -431,10 +459,13 @@ impl EngineCore {
     }
 
     /// [`Self::bind_merge_stmt_with_schemas`] の、共有 write txn からスキーマを読む版（Issue #3736。SQL-80 のポインタ）。
-    /// DDL を積んだ明示 Tx 専用で、同じ Tx で作った表・足した列を束縛できる（実行器は write txn から再読込して
-    /// 照合するため、確定済みスナップショットで束縛すると食い違う）。対象は実表または単純形ビュー
-    /// （INSTEAD OF・指紋・基底表スキーマとも write txn から導く。Issue #3976）、元は実表（ビューは固定文言の `0A000`）。部分クエリの元は Issue #3972 で、内側が許可リストと同じ述語を通る形だけ write txn から束縛する。束縛規則は `bind_merge` を共有する。write txn の
-    /// `snapshot()` は `None` のため世代キーのキャッシュには載らない。
+    /// DDL を積んだ明示 Tx 専用で、同じ Tx で作った表・足した列・ビューを束縛できる（実行器は write txn から再読込して
+    /// 照合するため、確定済みスナップショットで束縛すると食い違う）。対象は実表または単純形ビュー（INSTEAD OF・指紋・
+    /// 基底表スキーマとも write txn から導く。Issue #3976）。元は実表または単純形ビュー（Issue #3973。`source_view`・
+    /// `source_visible` も write txn から導く）で、列別名つき・評価後射影形・matview は固定文言の `0A000`。
+    /// ビュー対象とビュー元の組は多重防御で閉じる。部分クエリの元は Issue #3972 で、内側が許可リストと同じ述語を通る形だけ
+    /// write txn から束縛する。束縛規則は `bind_merge` を共有する。write txn の `snapshot()` は `None` のため
+    /// 世代キーのキャッシュには載らない。
     pub(super) fn bind_merge_stmt_in_writer(
         &self,
         session: &SessionState,
@@ -463,13 +494,14 @@ impl EngineCore {
                 (schema, Some(view), Some(binding))
             }
         };
+        let mut source_view = None;
+        let mut source_visible = None;
         let source_schema = match &stmt.source {
             MergeSource::Table(rel) => {
-                let source_name = rel.table();
-                if !matches!(resolve_from(&snap, source_name)?, Resolved::Table) {
-                    return Err(unsupported());
-                }
-                schema_of(source_name)?
+                let (schema, visible, view) = resolve_merge_table_source(&snap, rel.table())?;
+                source_visible = visible;
+                source_view = view;
+                schema
             }
             // Issue #3972: 内側が許可リストと同じ述語を通るときだけ、共有 write txn から合成スキーマを導く（多重防御）。
             MergeSource::Subquery {
@@ -491,6 +523,10 @@ impl EngineCore {
                 )?
             }
         };
+        // 多重防御: ビュー対象とビュー元の組は閉じる（`expanded` は文全体で 1 つの印。受け皿は #3691）。
+        if target_view.is_some() && source_view.is_some() {
+            return Err(unsupported());
+        }
         let udfs = session.udfs();
         let bound = bind_merge(
             stmt,
@@ -498,7 +534,7 @@ impl EngineCore {
                 target_schema: &target_schema,
                 target_view: target_view.as_ref(),
                 source_schema: &source_schema,
-                source_visible: None,
+                source_visible,
                 dummy_flags,
             },
             udfs,
@@ -508,7 +544,7 @@ impl EngineCore {
             MergeBindSchemas {
                 target_schema,
                 source_schema,
-                source_view: None,
+                source_view,
                 target_view: target_binding,
             },
         ))
@@ -516,7 +552,7 @@ impl EngineCore {
 
     /// Issue #3829: DDL 済みの Tx の拡張クエリ（Describe(S)・Describe(P)・Bind の再解決）が、`MERGE` の結果列を
     /// 共有 write txn から導く。Execute の束縛（[`Self::bind_merge_stmt_in_writer`]）と同じ入口を通すので、束縛規則・
-    /// ビューと部分クエリの拒否文言・読み取り元が Describe と Execute で一致する。`dummy_flags` は Describe の
+    /// ビュー対象とビュー元の組・部分クエリの拒否文言・読み取り元が Describe と Execute で一致する。`dummy_flags` は Describe の
     /// `$n` ダミー値フラグ。`RETURNING` なしは `None`。
     pub(super) fn describe_merge_writer(
         &self,

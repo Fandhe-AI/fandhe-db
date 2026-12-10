@@ -355,9 +355,9 @@ fn fixed_rejection_texts_do_not_vary_with_the_target() {
     assert_ne!(truncate_texts[0], child_texts[0]);
 }
 
-/// B6: ロールの定義の変更の後（#3713。権限の DDL だけの Tx は #4152、トリガの DDL だけの Tx は #4153 で受理に変わった）と SCHEMA の DDL の後（#3700）は、UPDATE・DELETE が従来どおり
+/// B6: ロールの定義の変更の後（#3533 の残件。権限の DDL だけの Tx は #4152、トリガの DDL だけの Tx は #4153 で受理に変わった）と SCHEMA の DDL の後（#3700）は、UPDATE・DELETE が従来どおり
 /// 固定文言の `0A000` で閉じたまま。拒否された Tx は `ROLLBACK` の後に何も残らない。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn statements_after_role_and_schema_ddl_stay_closed() {

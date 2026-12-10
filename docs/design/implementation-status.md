@@ -3459,6 +3459,24 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 再現の結果、autocommit・Tx・拡張クエリのどれでも `25`・typlen -1 で、照合の形の未対応でも Tx 固有でもない。型固有の OID は #3562 の U7 の判断待ちのため据え置いた。
 - テスト: wire-server の `sql3797_enum_result_oid`。記録: `wire-type-oid-mapping.md`「Issue #3797 追記」・`explicit-transaction.md`「PG17 との差」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 型固有の OID の公告（#3562）。
 
+### #4155 Tx 内のセキュリティ系 DDL の後の残る拒否を記録し tracked 注記を解消する（SQL-80・SQL-40 のポインタ。親 #3713）
+
+- `tracked: #3713` の注記 67 行と `tracked: #4155` の注記 9 行を仕分けた。関数の DDL の後は #3533、併記の open 番号は残し、他の未対応の形（結合 DML・`MERGE`・CTE・CTAS・混在・`SET ROLE`・ACL の対象の拡張クエリなど）は `tracked: #3533` へ付け替えた。`intentional:` はビュー経由の書き込み・DO・ルーチン本体と同じ Tx の表の `42P01` だけ。本節の時点で両番号の注記行は 0 件。
+- 記録: `docs/design/explicit-transaction.md`「#4155 の整理記録」。テスト本体・アサーション・本番ロジックは変えていない。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 新しい形の受理、Function の受理に要る Tx 対応の UDF refresh（未起票）、最終の監査と突合は #4156。
+
+### #3973 DDL 済みの Tx で `MERGE` のビューの元を受理する（SQL-79・SQL-80 のポインタ。親 #3691）
+
+- 解析の段の形判定に `MERGE` を足し、元の解決を autocommit と writer 束縛で共有した（`resolve_merge_table_source`）。ビュー定義・基表スキーマは共有 write txn から読む。EXPLAIN は解析の段と束縛後の検査の 2 段で閉じたまま。
+- テスト: `sql3973_txn_merge_view_source`。`sql3736_txn_merge` の `view-source` の拒否固定は受理側へ移した。
+- 記録: `docs/design/explicit-transaction.md`「#3973 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ビューを読む部分クエリ・EXPLAIN は #3691、`CREATE OR REPLACE VIEW` は #3693、束縛ロールの ACL は #3533。
+
+### #3714 Tx 内の ENUM 型を `ALTER COLUMN TYPE` の型に使い、DML の値解決を write txn で固定する（SQL-80・TABLE-19・TABLE-27 のポインタ）
+
+- `uses_writer_type_resolution` を `ALTER TABLE` 全体で真にし、`ALTER COLUMN TYPE` の型名も共有 write txn の `search_path` で解決する。SCHEMA 配下の表の ENUM 型の列（追加・変更）を受理し、型の SCHEMA の生存・USAGE を write txn で判定し直す。ENUM を目標型にする変更は autocommit と同じ `42804`。
+- 照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）は、SCHEMA 配下の型を作った後の ENUM 型つき `ALTER TABLE` を固定文言の `0A000` のまま閉じる（意図的な安全弁）。
+- テスト: engine `sql3714_txn_enum_alter_type`・`schema_recheck_tests`、wire-server `sql80_txn_object_ddl`。受け皿が #3714 だった拒否固定は更新して注記を外した。記録: `docs/design/explicit-transaction.md`「#3714 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ENUM への変換そのもの（autocommit と同じ制約）、#3823 の ENUM スロットの再計画（#3533）。PG17 の実機照合は未実施。
+
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
 - 再現の結果、autocommit・Tx のどちらも式の束縛が `0A000` で拒否しており、Tx 固有ではなく単独形が未対応なだけだった。`setval`・`lastval` と同じ専用経路へ足し、値・件数・非トランザクション性を engine・wire のテストで固定した。

@@ -488,8 +488,7 @@ impl EngineCore {
                     &self.schema_limits,
                 )?;
                 if in_schema {
-                    // 拡張クエリの Bind が `ALTER TABLE` の型名を確定済みカタログで引く経路を塞ぐ印
-                    // （`TxnDdlState::schema_types_created`。受け皿は #3621・#3533）。
+                    // 照合の根拠が無い経路の ENUM 型つき `ALTER TABLE` を閉じる印（`TxnDdlState::schema_types_created`）。
                     txn.mark_schema_type_created();
                     // Issue #3749: 追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
                     if txn.ddl_schema_added() && self.schema_key_added_in_txn(stmt.name())? {
@@ -532,7 +531,7 @@ impl EngineCore {
     /// `CREATE OR REPLACE VIEW` を共有 write txn へ積む（`CreateView` の腕から呼ばれる。SQL-80）。
     /// - DDL を積んでいない Tx: 確定済みカタログで検査する（writer 保持中は write txn の起点と一致）。
     /// - DDL を積んだ Tx: writer 取得後に write txn 上で検査し、失敗は `mark_ddl_started` の前に返す。
-    /// - 関数・guarded・`removed`・SCHEMA の DDL の後は固定文言の `0A000`（受け皿は #3713・#3693）。
+    /// - 関数・guarded・`removed`・SCHEMA の DDL の後は固定文言の `0A000`（関数は #3533、removed は #3693、残りは #3533 の残件）。
     fn execute_create_or_replace_view_in_txn<'e>(
         &'e self,
         ctx: &PolicyContext,

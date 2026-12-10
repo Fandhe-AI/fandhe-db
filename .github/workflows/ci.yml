@@ -834,7 +834,8 @@ jobs:
   change-log-oracle:
     needs: change-log-oracle-shard
     if: always()
-    runs-on: ubuntu-latest
+    # 軽量の job（Fandhe-AI/actions の docs/runner-policy.md §3）。GitHub ホステッドの同時実行の枠を空けるため軽量ランナーの public 用で動かす
+    runs-on: gha-light-public
     timeout-minutes: 5
     permissions:
       contents: read
@@ -956,7 +957,8 @@ jobs:
   test-bundles:
     needs: test-bundles-shard
     if: always()
-    runs-on: ubuntu-latest
+    # 軽量の job（Fandhe-AI/actions の docs/runner-policy.md §3）。GitHub ホステッドの同時実行の枠を空けるため軽量ランナーの public 用で動かす
+    runs-on: gha-light-public
     timeout-minutes: 5
     permissions:
       contents: read
@@ -982,7 +984,8 @@ jobs:
   # のみ）。テキスト比較のみで Rust toolchain は不要なため checkout のみで完結する。
   # branch protection の必須チェックへ追加する運用は rust-ci と同様ユーザー作業（PR 本文参照）。
   core-api-check:
-    runs-on: ubuntu-latest
+    # 軽量の job（Fandhe-AI/actions の docs/runner-policy.md §3）。GitHub ホステッドの同時実行の枠を空けるため軽量ランナーの public 用で動かす
+    runs-on: gha-light-public
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1001,7 +1004,8 @@ jobs:
   # チェックする。core-api-check と同様の理由で独立ジョブとし、第三者 action は
   # 同一 SHA 固定を使う。判断の根拠は docs/design/rrf-tie-break-determinism.md 参照。
   sort-determinism-check:
-    runs-on: ubuntu-latest
+    # 軽量の job（Fandhe-AI/actions の docs/runner-policy.md §3）。GitHub ホステッドの同時実行の枠を空けるため軽量ランナーの public 用で動かす
+    runs-on: gha-light-public
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1021,7 +1025,8 @@ jobs:
   # push（main）では HEAD と origin/main が同一で差分が空になり自明に成功する。main 上の
   # 網羅検査ではなく、PR 側の検査が本体である。必須チェックへの追加はオーナー作業。
   rejection-pin-check:
-    runs-on: ubuntu-latest
+    # 軽量の job（Fandhe-AI/actions の docs/runner-policy.md §3）。GitHub ホステッドの同時実行の枠を空けるため軽量ランナーの public 用で動かす
+    runs-on: gha-light-public
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1043,7 +1048,8 @@ jobs:
   # core-api-check と同様の理由で独立ジョブとし、第三者 action は同一 SHA 固定を使う。
   # branch protection の必須チェックへ追加する運用は他ジョブと同様ユーザー作業（PR 本文参照）。
   scripts-test:
-    runs-on: ubuntu-latest
+    # 軽量の job（Fandhe-AI/actions の docs/runner-policy.md §3）。GitHub ホステッドの同時実行の枠を空けるため軽量ランナーの public 用で動かす
+    runs-on: gha-light-public
     timeout-minutes: 5
     permissions:
       contents: read

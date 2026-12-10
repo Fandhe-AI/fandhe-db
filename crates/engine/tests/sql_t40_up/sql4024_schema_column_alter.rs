@@ -80,27 +80,27 @@ fn accepted_shapes_match_autocommit() {
     }
 }
 
-/// ENUM 型への変更は固定文言の `0A000`。表の有無で文言が変わらず `#` を含まない。
-// tracked: #3714
+/// ENUM 型への変更は autocommit と同じ SQLSTATE で、`#` を含まない（Issue #3714）。
 #[test]
-fn enum_target_type_is_a_fixed_0a000() {
+fn enum_target_type_matches_autocommit() {
     for sql in [
         "ALTER TABLE s.t ALTER COLUMN body TYPE s.mood",
         "ALTER TABLE s.t ALTER COLUMN body TYPE s.mood[]",
     ] {
+        let (base, _g0) = new_core("sql4024-enum-base");
+        world(&base, "alice");
+        auto_ok(&base, "CREATE TYPE s.mood AS ENUM ('a', 'b')");
+        // 型名の SCHEMA 修飾の解決にはテナントを束縛したセッションが要る（Tx 側の `begin_session` と同じ）。
+        let mut bound = ddl_session();
+        assert!(bound.bind_resolution_tenant("alice"));
+        let want = brief(&base.execute_sql_in_session(&ctx("alice"), &mut bound, sql));
         let (core, _g) = new_core("sql4024-enum");
         world(&core, "alice");
         auto_ok(&core, "CREATE TYPE s.mood AS ENUM ('a', 'b')");
         let (mut session, mut txn) = begin_session(&core, None);
         let with_table = brief(&tx(&core, &mut session, &mut txn, sql));
-        assert!(with_table.starts_with("0A000"), "{sql}: {with_table}");
         assert!(!with_table.contains('#'), "{sql}: {with_table}");
-        let (empty, _g2) = new_core("sql4024-enum-empty");
-        auto_ok(&empty, "CREATE SCHEMA s");
-        auto_ok(&empty, "CREATE TYPE s.mood AS ENUM ('a', 'b')");
-        let (mut s2, mut t2) = begin_session(&empty, None);
-        let without = brief(&tx(&empty, &mut s2, &mut t2, sql));
-        assert_eq!(with_table, without, "{sql}");
+        assert_eq!(with_table, want, "{sql}");
     }
 }
 

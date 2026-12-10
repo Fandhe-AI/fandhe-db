@@ -370,7 +370,7 @@ fn both_sources_agree_when_no_ddl_was_stacked() {
 /// DDL の後の列別名つき・CHECK OPTION つき `CREATE VIEW` と `CREATE OR REPLACE VIEW` は、`CREATE SEQUENCE` の後なら
 /// 共有 write txn の上の事前検査で受理する（Issue #3750・#3819）。`CREATE FUNCTION`（`has_function_ddl`）の後は
 /// 固定文言の `0A000`（名前を含まない）。拒否した Tx は ROLLBACK で痕跡を残さない。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn forms_after_ddl_are_accepted_or_rejected_with_a_fixed_message() {
     let (core, _g) = new_core("view-src-rejection-pin");

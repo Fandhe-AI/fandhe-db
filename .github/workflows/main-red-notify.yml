@@ -46,8 +46,8 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    # public リポジトリのため GitHub ホステッド runner（ci.yml の push と同じ値）
-    runs-on: ubuntu-latest
+    # 軽量の job（Fandhe-AI/actions の docs/runner-policy.md §3）。GitHub ホステッドの同時実行の枠を空けるため軽量ランナーの public 用で動かす
+    runs-on: gha-light-public
     timeout-minutes: 5
     # Issue の起票・更新・close に必要な最小権限（actions: read は CI の run の読み取り、
     # contents: read は main の ref の読み取り、issues: write は Issue とラベルの作成・更新・close）。
@@ -72,7 +72,8 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ubuntu-latest
+    # 軽量の job（Fandhe-AI/actions の docs/runner-policy.md §3）。GitHub ホステッドの同時実行の枠を空けるため軽量ランナーの public 用で動かす
+    runs-on: gha-light-public
     timeout-minutes: 5
     # 権限は notify と同じ理由の最小のもの（checkout せず、secrets を参照しない）
     permissions:

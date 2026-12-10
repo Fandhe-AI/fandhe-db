@@ -464,7 +464,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 read_snap.map(crate::core::PathSnap::Read),
                 crate::sql::txn_overlay::probe_of(txn),
                 // 結線済みの改名を積んだ Tx は ACL を write txn で読む（確定済みカタログの旧列・旧名の ACL を使わない）。
-                // それ以外は従来どおり確定済みカタログ（受け皿は #3713）。
+                // それ以外は従来どおり確定済みカタログ（意図的な拒否）。
                 super::txn_ddl::renamed_acl_writer(txn),
             )?
         };
