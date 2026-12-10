@@ -3530,3 +3530,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4208_column_acl_after_drop`（全入口・列の改名との組み合わせ・`ROLLBACK TO`・3 テナント・SCHEMA 配下）。記録: `docs/design/explicit-transaction.md`「#4208 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 切り替えられない組（空の SCHEMA を足した Tx・関数 DDL と同居した Tx）は、`ddl_schema_added_only` から印を除き、#4203 の `acl_writer_marks` へ印を足し、`ddl_removed()` も同じ式（`ddl_acl_writer_marks`）と関数 DDL の同居で真にして固定文言の `0A000` で閉じる。`SET ROLE` した単一セッション（明示・拡張・暗黙 Tx。DDL を流せる主体は ACL を引かない前提の固定を含む）もテストで固定した。
 - 対象外: 拡張クエリ・Describe の ACL の対象の主体（#3533）。
+
+### Issue #3786: DDL 済みの Tx で matview を道連れにする DROP TABLE・DROP VIEW の CASCADE の後の参照（SQL-80）
+
+- 変更: matview を道連れにする public の CASCADE の印を `removed` から `dropped` へ。matview への書き込みの読み替え（`42809`）に重ね見ガードを追加し、消えた名前は `42P01`。
+- テスト: engine の `sql3786_matrix`。既存の拒否固定（sql3720・sql3721・sql3780）を受理側へ更新。記録: `docs/design/explicit-transaction.md`「#3786 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 中断の確認点（#3533）、SCHEMA 配下（#3703・#3693）。
