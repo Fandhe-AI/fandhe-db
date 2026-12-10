@@ -154,6 +154,7 @@ fn autocommit_qualified_name_resolution_errors() {
     let (core, _g) = new_core("sql3798_qres");
     let mut s = ddl_session();
     auto(&core, "alice", &mut s, "CREATE SCHEMA s").unwrap();
+    // `a` は未作成の SCHEMA。修飾の未実装ではなく未作成 SCHEMA の拒否（未実装の形は別テストで固定）。
     let missing_schema = auto(&core, "alice", &mut s, "SELECT nextval('a.b')");
     assert_eq!(code(missing_schema), "3F000");
     let missing_seq = auto(&core, "alice", &mut s, "SELECT nextval('s.nope')");

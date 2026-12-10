@@ -81,6 +81,10 @@ fn map_nextval_error(e: SetvalError, poisoned: bool) -> SqlSurfaceError {
         }
         SetvalError::Alloc(AllocError::Poisoned) => internal("sequence allocator unavailable"),
         SetvalError::OutOfRange => internal("sequence value unavailable"),
+        // カタログ系だけ文言を `nextval failed` にする（SQLSTATE の写像は `map_setval_error` と同じ）。
+        SetvalError::Alloc(AllocError::Catalog(c)) | SetvalError::Catalog(c) => {
+            crate::sql::ddl::map_sequence_error(c, "nextval failed")
+        }
         other => map_setval_error(other, poisoned),
     }
 }
