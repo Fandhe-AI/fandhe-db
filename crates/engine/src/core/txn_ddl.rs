@@ -2984,11 +2984,11 @@ fn view_read_shape_allowed(
         ParsedSql::ExplainInsert(t) => insert_ok(t, false),
         ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
         ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
-        // Issue #3973・#3976: `MERGE` は元が表名の形で、対象と元の両方がビューでない形だけ開く（`expanded` は文全体で
+        // Issue #3973・#3976: `MERGE` は元が表名の形で、対象と元のちょうど一方だけがビューの形を開く（`expanded` は文全体で
         // 1 つの印のため、ビュー対象とビュー元の組・部分クエリの元は閉じたまま。ビューの形の最終判定は束縛が持つ）。
         ParsedSql::Merge(v) => match &v.source {
             crate::sql::allowlist::MergeSource::Table(rel) => {
-                !(is_view(v.target.table()) && is_view(rel.table()))
+                is_view(v.target.table()) != is_view(rel.table())
             }
             _ => false,
         },
