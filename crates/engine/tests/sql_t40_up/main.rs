@@ -125,6 +125,7 @@ mod sql3783_matrix;
 mod sql3784_acl;
 mod sql3784_matrix;
 mod sql3784_rewind;
+mod sql3784_tenants;
 mod sql3818_acl_subject_ddl_reachability;
 mod sql3819_txn_replace_view_after_ddl;
 mod sql3821_common;

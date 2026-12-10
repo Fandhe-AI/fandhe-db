@@ -5840,5 +5840,14 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **閉じたままの箇所**: CTAS（`check_post_ddl_statement`・`txn_ctas.rs`）、ビュー系の DDL の事前検査（`view_precheck_blocked`）、`ddl_guarded_clean`・`ddl_schema_added_only` は `recreated` を否定に含める。
 - **残す拒否**（`removed`・固定文言の `0A000`）: 種類の違う取り直し、`RENAME TO` 済みの Tx での取り直し、SCHEMA 配下、`CREATE OR REPLACE VIEW`、SERIAL・IDENTITY の自動名の取り直し（#3785）。受け皿は #3693。
 - **読み取り箇所の監査**: ACL 系（簡易クエリ・COPY・関数 EXECUTE・PL/pgSQL 本体）は `renamed_acl_writer` 経由で write txn。表スキーマ・ビュー定義・SEQUENCE は既存の重ね見（`dropped` で受理済み）。世代キャッシュは Writer の `snapshot()` が `None` で使わない（V4）。
-- **テスト**: `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`。拒否固定の注記は `tracked: #3693` へ付け替え、同じ種類の取り直しで `removed` を作っていたテストは種類の違う取り直しへ差し替えた。
-- **既知の差・対象外**: 3 テナント・中断・世代キャッシュ・wire の psql 形・DDL の前に Bind した portal の網羅的な固定は未着手。PG17 の実機照合は未実施。
+- **テスト**: `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`。拒否固定の注記は `tracked: #3693` へ付け替え、同じ種類の取り直しで `removed` を作っていたテストは種類の違う取り直しへ差し替えた。
+- **既知の差・対象外**: 中断（`57014`）・世代キャッシュ・wire の psql 形・DDL の前に Bind した portal（#3697）・型の作り直し（`CreateType` は従来どおり `removed`）の網羅的な固定は未着手で、`removed` の固定文言の `0A000`（fail-closed）に倒している。PG17 の実機照合は未実施。
+
+- **カタログの読み取り箇所（`recreated` の Tx）**:
+
+| 関数・箇所 | 読み取り元 | そう読んでよい根拠 |
+| ---------- | ---------- | ------------------ |
+| `renamed_acl_writer`（core.rs の ACL の読み取り元の選択） | 共有 write txn | `recreated` を結線済みの印として追加。旧 ACL・所有者は write txn に無い新オブジェクトで判定される |
+| `plpgsql_host` の本体の解析ゲート | 同上 | 同じ選択点を共有する |
+| `recreate_is_wired` | 確定済みカタログの点照会（表スキーマ・ビュー定義・SEQUENCE 名） | 同じ種類かの判定だけに使い、結果を返さない。失敗は固定文言の内部エラー |
+| `check_post_ddl_statement`・`txn_ctas`・`view_precheck_blocked` | Tx の印 | `recreated` で閉じる（CTAS・ビュー系 DDL は従来どおり拒否） |
