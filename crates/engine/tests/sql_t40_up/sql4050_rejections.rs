@@ -157,9 +157,9 @@ fn owner_alice() -> SessionState {
 }
 
 /// ビューを入力にする形（具体化 CTE・再帰 CTE・`UPDATE ... FROM`・`DELETE ... USING`）は、形ごとに固定文言の `0A000`
-/// （具体化 CTE・再帰 CTE は #3533、`UPDATE ... FROM`・`DELETE ... USING` は #3691）。CTE を入力にする JOIN の
+/// （具体化 CTE・再帰 CTE は #3533、`UPDATE ... FROM`・`DELETE ... USING` も #3533）。CTE を入力にする JOIN の
 /// ビュー入力は autocommit と同じ `42601`。素の SELECT は受理する（受理表は `sql4050_acceptance`）。
-// tracked: #3533, #3691
+// tracked: #3533
 #[test]
 fn view_forms_stay_fixed_0a000_per_form() {
     let forms = [
@@ -221,8 +221,8 @@ fn matview_forms_stay_fixed_per_form() {
     );
 }
 
-/// `MERGE` の対象・元がビュー・部分クエリの形は、固定文言の `0A000`（部分クエリの元・ビューとも #3691）。
-// tracked: #3691
+/// `MERGE` の対象・元がビュー・部分クエリの形は、固定文言の `0A000`（部分クエリの元・ビューとも #3533）。
+// tracked: #3533
 #[test]
 fn merge_with_view_target_or_source_stays_fixed_0a000() {
     assert_fixed(

@@ -1756,7 +1756,7 @@ fn drop_view_cascade_chain_and_matview_cascade() {
 /// `DROP INDEX` の後、書き込み（`EXPLAIN ANALYZE` を含む）は実行前に閉じる。読み取りはオラクルと一致するときだけ受理し、
 /// オラクルが受理する形で受理しないものは `0A000` で、トリガ付きのビューへの INSERT・UPDATE・DELETE もトリガを素通りして
 /// 実行されない（書き込みの反映は最後の dump で検査する）。
-// tracked: #3691, #3533
+// tracked: #3533
 #[test]
 fn surviving_views_stay_closed_after_drop_and_never_bypass_triggers() {
     let mut stmts = Vec::new();

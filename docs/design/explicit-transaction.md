@@ -3089,6 +3089,7 @@ PG17 実測（`scripts/pg17_compare.sh scripts/pg17_compare/txn_ddl/srf_expr_vie
 - **各段の結果**（4 形・DDL 済みの Tx）: Parse は従来どおり成功（基準列は `.ok()` で保存。利用者からは観測できない）→ Describe(S)・Bind は `0A000`（wire では ErrorResponse の後 Sync で `ReadyForQuery` `E`）→ Execute を engine から直接呼んでも `0A000`。
 - **一時表の経路**: 包みは `peel_session_route` で外して判定する。拡張クエリの Execute は一時表の経路だと版の不一致の文言になる既存の差があるが、SQLSTATE の `0A000` は一致する。
 - **#3691 への申し送り（消化済み）**: 許可リストが 4 形を受理すると `check_post_ddl_describe` は `Ok` を返し、列の導出は呼び出し側に戻る。`UPDATE ... FROM`・`DELETE ... USING` は重ね見での導出（#3827・#3828）、`MERGE` は共有 write txn からの束縛（#3829）、データ変更 CTE は共有 write txn からの導出（#3969）へ置き換えた。
+- **#3978 で整理済み**: 本節の #3691 を受け皿とする記述（コード内の注記・コメントを含む）は #3978 で解消した。参照先は「#3978 の整理記録」。
 - **テナント境界**: 返す文言は固定で、名前・存在・テナントを含まない。他テナントが作った表を対象にしても簡易クエリ・拡張クエリで同じ文言（`sql3717` のテスト）。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3717_txn_describe_rejected_forms.rs`（DDL 5 種 × 8 文の行列で簡易クエリの Execute と各入口を比較・DDL の前に Parse した文・`$n` つき・DDL なしの対照・同じ Tx で足した列や作った表を使う形 12 種・Parse が失敗する行の SQLSTATE と文言の一致・存在しない表・他テナントの行を入れたうえでのテナント）と `crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（実ソケット）。
 - **ゲート位置の確認**: 同じ Tx で足した列・作った表を参照する形でも、簡易クエリの Execute と拡張クエリの全入口は `(0A000, 固定文言)` で一致した。束縛の前へゲートを移す必要はなく、src は変えていない。
@@ -6309,6 +6310,54 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **監査（確定済みカタログを読む箇所）**: 上記 2 関数は重ね見ガードを追加。`TableLookup::materialized_view_columns` は重ね見つきの実装を通る。matview の実体の読み取りは Tx では write txn が渡る。
 - **テスト**: engine の `sql3786_matrix`（オラクル一致と絶対値）。既存の拒否固定（sql3720・sql3721・sql3780）は受理側へ更新。
 - **対象外**: `DROP VIEW ... CASCADE` の連鎖への中断の確認点の追加は #3533。matview の実体化の認可は #3632。SCHEMA 配下は #3703・#3693。PG17 の実機照合は未実施。
+
+## #3978 の整理記録（DDL 済みの Tx の結合 DML・データ変更 CTE・ビュー経由の更新の残る拒否と tracked 注記の解消。SQL-80 のポインタ。親 #3691）
+
+- 変えたもの: テストの注記（`tracked:`・`intentional:`）・コメント・`sql3736_txn_merge` の受理テスト 1 件の `expect` 文言だけ。挙動・アサーション・依存・`unsafe`・公開 API・CI 構成は変えていない。拒否固定テストの本体は弱めていない。
+- 本文中の #3691 を受け皿とする言及（#3717・#3967・#3969・#3972〜#3976 の記録を含む）は本節で解消した。前の記録は書き換えず、本節を正とする。
+- `crates` 配下の `tracked:` 注記に #3691 は残っていない。
+
+### 注記の付け替え
+
+| 対象 | 旧 | 新 | 理由 |
+| ---- | -- | -- | ---- |
+| `EXPLAIN` 系（`MERGE`・VERBOSE・拡張クエリ・`UPDATE ... FROM`・`DELETE ... USING` のビュー元）の残る拒否 | #3691 | #3533 | 結線すれば受理に変わる未対応の形。#3533 の F1 の残件 |
+| DROP の後のビュー書き込み、一時表の経路の版の食い違い、部分クエリ元の内側（ビュー・matview・ルーチン）、データ変更 CTE の主クエリがビューを読む形 | #3691 | #3533 | 同上 |
+| INSTEAD OF つきビューへの `INSERT`・`UPDATE`・`DELETE`（DDL 済みの Tx） | #3691 | #3533 | autocommit・DDL なしの Tx は受理する。DDL 済みの Tx の過剰拒否（fail-closed）の既知の差 |
+| 名前が消える DDL・`CREATE OR REPLACE VIEW` の後 | #3691 を除去 | #3693・#3533 を保持 | 他番号は変えない |
+| 前記のうち根拠を書ける形 | #3691 | `intentional:`（下の表） | 下の表 |
+| `sql3976` の `forms_that_stay_rejected_with_a_view_target` | #3691, #3973 | #3533 | #3973 は close 済みのため同時に除く |
+| `sql3799` の `computed_column_view_unsupported_forms_stay_rejected` | #3160, #3691 | #3160 | 式つき列のビューへの書き込みの `55000` は autocommit と同じで、Tx 固有ではない。未対応の形として #3160 が担う |
+| `sql3736` の受理テスト `extended_merge_parsed_before_ddl_passes_in_session_with_temp_table` | #3691 | 注記なし | 受理テスト。`expect` 文言から拒否の語彙を除いた。アサーションは不変 |
+
+### 結線しない形（意図的）
+
+いずれも SQLSTATE `0A000`。文言は固定で、他テナントの名前・存在・件数を含まない。
+
+| 形 | 入口 | 固定文言 | 理由と比較対象との差 |
+| -- | ---- | -------- | -------------------- |
+| `MERGE` の対象と元がともにビュー | 簡易・拡張 | `not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet`（`sql3736` の `GENERIC`） | `expanded` は文全体で 1 つの印で、どちらがビューを読んだか区別できない。読み取り元を write txn にそろえられないため閉じる（fail-closed） |
+| INSTEAD OF つきビューを対象にする `MERGE`、`MERGE` と `RETURNING` のトリガ依存の拒否 | 簡易・拡張 | `MERGE into a view with INSTEAD OF triggers is not supported` | `docs/design/sql-merge.md` が「対応しない」と確定済み。autocommit も同じ |
+
+### 未対応の形（受け皿 #3533）
+
+- `EXPLAIN` 系で元・対象がビューまたは部分クエリの `UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。
+- 部分クエリ元の内側がビュー・matview・ルーチンの形。
+- DROP の後のビュー書き込み、一時表の経路の版の食い違い（`SELECT`・素の `UPDATE`）。
+- INSTEAD OF つきビューへの DML、データ変更 CTE の主クエリがビューを読む形、列別名つきビューを元にする結合 DML（autocommit との一致は未確認）。
+- matview を元にする結合 DML・`MERGE`（`sql3971`・`sql3973`。autocommit も固定文言の `0A000`）。PG17 は受理するため意図的な拒否とは書かず #3533 が担う。
+- トリガ関数の本体からのビュー書き込み（`sql3974`。autocommit も同じ文言 `feature not supported: this statement is not supported inside a trigger function body` の `0A000`）。本体の許可リストに無い未対応の形で、#4228 が担う。
+- 独立 Issue にすべきかの判断は承認待ち（未起票）。
+
+### 突合
+
+- `scripts/check_issue_closeout.sh 3691` は終了コード 1。untracked=43・closed-only=70・cycles=3・ok=18（記録時点）。過去 PR の対象外節の書式の検出で、#3691 を受け皿とする `tracked:` 注記とは別。親 #3691 の close は人が判断する。
+- PG17 の実機照合は未実施。
+
+### 対象外
+
+- 上の「未対応の形」の受理は #3533。
+- 親 #3691 の close と突合結果のコメントは人が実施する（承認制）。
 
 ## #3934 の実装記録（Tx 内 CTAS の積み残しの固定。SQL-52・SQL-80・WIRE-16 のポインタ。親 #3533）
 

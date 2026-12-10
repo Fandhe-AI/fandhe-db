@@ -3566,6 +3566,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テストのみの変更。本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: CI へ既定 feature の clippy を足すこと（別 Issue。起票はユーザー承認待ち）。GPU バッチ検索の挙動の変更は対応しない。
 
+### #3978 DDL 済みの Tx の結合 DML・データ変更 CTE・ビュー経由の更新の残る拒否を整理し `tracked: #3691` を解消する（SQL-80 のポインタ。親 #3691）
+
+- `crates` 配下の `tracked:` 注記から #3691 を除いた。未対応の形は #3533、他番号（#3693・#3160）は保持、根拠を書ける形は `intentional:` へ付け替えた。`sql3976` の close 済み #3973 も同時に除いた。
+- `sql3736_txn_merge` の受理テストは `expect` 文言から拒否の語彙を除いて注記を外した。挙動・アサーションは不変。src のコメントの受け皿も更新した。
+- 記録: `docs/design/explicit-transaction.md`「#3978 の整理記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 未対応の形の受理は #3533、親 #3691 の close は人が判断。PG17 の実機照合は未実施。
+
 ### #3934 Tx 内の CREATE TABLE ... AS の積み残し（拡張クエリ・ACL 主体の行列・暗黙 Tx と期限・no-op と GRANT 後）を固定する（SQL-52・SQL-80・WIRE-16 のポインタ。親 #3533）
 
 - テスト: engine の `sql3934_extended`・`sql3934_acl_matrix`・`sql3934_sweep`・`sql3934_schema_followups`（部品は `sql3934_common`。束ね先 `sql_t40_up`）と、実時間の `sql80_txn_ddl_deadline` への追記（束ねない）。記録: `docs/design/explicit-transaction.md`「#3934 の実装記録」。

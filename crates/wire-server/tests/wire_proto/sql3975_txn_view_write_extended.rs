@@ -185,7 +185,7 @@ fn extended_view_created_in_the_same_tx_is_accepted() {
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-// tracked: #3691
+// tracked: #3533
 #[test]
 fn extended_instead_of_view_stays_rejected_after_ddl() {
     let (mut stream, _guard) = connect();
