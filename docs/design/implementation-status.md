@@ -3501,3 +3501,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
 - テスト: engine の `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`・`sql3784_inherit`。記録: `docs/design/explicit-transaction.md`「#3784 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う取り直し・改名絡みは #3693、自動名は #3785、matview は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。
+
+### #3800 採番方式の表への `ADD COLUMN id ...`（SERIAL 系を含む）を受理する（SQL-80・TABLE-23・TABLE-24 のポインタ）
+
+- 構文段の `id` の予約を実行段へ移し、従来方式・移行済みの表だけ `42601`、採番方式の表は通常の列として受理する。カタログ層にも最下層ガード。判定は権限・存在確認の後（権限なしは `42501`）。
+- テスト: engine `sql3800_add_column_id_serial`。記録: `docs/design/explicit-transaction.md`「#3800 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: IDENTITY の埋め戻しの差は #3711・#3712。PG17 の実機照合は未実施。

@@ -930,6 +930,21 @@ pub enum AlterTableAction {
     },
 }
 
+/// 疑似列 `id` を持つ表（従来方式・移行済み）への `id` 列の追加を 42601 で拒否する。
+/// - 前提: DDL 権限ゲートと表の存在確認の後に呼ぶ（行識別方式は権限を持つ主体にだけ見える）
+/// - 文言: 固定（値・テナントを含めない）。`IF NOT EXISTS` の skip より前に判定する
+fn reject_pseudo_id_column(
+    schema: &crate::catalog::TableSchema,
+    column_name: &str,
+) -> Result<(), SqlSurfaceError> {
+    if schema.has_pseudo_id() && column_name.eq_ignore_ascii_case("id") {
+        return Err(SqlSurfaceError::unsupported(
+            "column name \"id\" is reserved",
+        ));
+    }
+    Ok(())
+}
+
 /// `ALTER TABLE <table> ADD COLUMN <column> <type>` の実行本体（Issue #900）。
 /// 呼び出し元（`core.rs`）は [`require_ddl_permission`] を必ず先に呼んでいる前提
 /// （存在確認・ENUM 型名解決はカタログ照会のため権限ゲートより後に置く）。
@@ -959,6 +974,7 @@ pub(crate) fn execute_alter_table_add_column(
         }
         Err(other) => return Err(map_add_column_error(other)),
     };
+    reject_pseudo_id_column(&schema, &stmt.column_name)?;
     // `IF NOT EXISTS`（TABLE-36、Issue #1633）: 同名の生存列があれば型解決・DEFAULT の束縛より
     // 前に成功扱いで返す（カタログ・世代は変えない。墓標は名前空間に入らない）。
     if stmt.if_not_exists && schema.columns.iter().any(|c| c.name == stmt.column_name) {
@@ -2251,6 +2267,7 @@ fn apply_alter_action_in_txn(
             // DROP COLUMN pass 直後は生存列 0 本の中間状態がありうる（全アクション適用後に検証する）。
             let schema = get_table_schema_in_txn_impl(txn, table_name, false)
                 .map_err(|e| alter_in_txn_error(e, map_add_column_error))?;
+            reject_pseudo_id_column(&schema, &stmt.column_name).map_err(AlterCheckError::Sql)?;
             if stmt.if_not_exists && schema.columns.iter().any(|c| c.name == stmt.column_name) {
                 return Ok((
                     AlterTableAction::AddColumnSkipped {
