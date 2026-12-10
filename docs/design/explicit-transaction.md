@@ -917,7 +917,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - **未対応として `0A000` を維持**: DDL を積んだ後の `CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（#3533）、SCHEMA 配下の関係の DDL（#3533）、
   matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）（RESTART の後の `nextval`・`setval` は #3702 で受理した）
 - **public SEQUENCE の RESTART は全テナントの状態行を消す**（autocommit の既存の決定。`sequence-namespace-and-ledger.md` §9.2。Tx 内でも同じ。ROLLBACK では全テナントが不変）。人の確認事項として残す
-- **PostgreSQL 17 との照合**: 実機で照合した形は `CREATE OR REPLACE VIEW` の列の削除（`42P16`）に限る。`ALTER SEQUENCE` の transactional と `nextval` の非 transactional、自己参照の `42P17` は未照合（`SELECT nextval(...)` の単独形は #3798 で受理済み。再照合は未実施）。結果は「PG17 との差（Issue #3698）」節。根拠は PostgreSQL 17 の既知の挙動（`ALTER SEQUENCE` は transactional で `nextval` は非 transactional、
+- **PostgreSQL 17 との照合**: 実機で照合した形は `CREATE OR REPLACE VIEW` の列の削除（`42P16`）に限る。`ALTER SEQUENCE` の transactional と `nextval` の非 transactional、自己参照の `42P17` は未照合（`SELECT nextval(...)` の単独形は #3798 で受理済み。`serial_identity.scn`・`isolated_forms.scn` の再照合で PG17 と一致）。結果は「PG17 との差（Issue #3698）」節。根拠は PostgreSQL 17 の既知の挙動（`ALTER SEQUENCE` は transactional で `nextval` は非 transactional、
   `CREATE OR REPLACE VIEW` の列の削除・型変更・改名は `42P16`、自己参照は `42P17`）。
 - **#3551 との統合（拡張クエリ）**: 4 つの形はいずれも `mark_ddl_started` を通り、`restore_ddl_started`（no-op の `DROP SCHEMA IF EXISTS` を含む）
   と `ROLLBACK TO` の復元でも `TxnCatalogView` の `view_epoch` は進むだけで戻らない。DDL の前に Parse した準備済み文は版の不一致で再 Parse され、
@@ -2084,7 +2084,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `scripts/pg17_compare/txn_ddl/serial_identity.scn`・`isolated_forms.scn` は RESTART の前後で `SELECT nextval(...)` を観測する
   シナリオだが、最初の `SELECT nextval(...)` が本実装で拒否されて後続が中断状態になるため比較にならない。
   RESTART の後に `INSERT` で採番する命令を持つシナリオは無く、RESTART と `SAVEPOINT` の組み合わせも照合していない。
-  `SELECT nextval(...)` の単独形は #3798 で受理した。再照合は未実施で、「#3798 の実装記録」を参照。「PG17 との差（Issue #3698）」節も参照）:
+  `SELECT nextval(...)` の単独形は #3798 で受理した。再照合は一致で、「#3798 の実装記録」を参照。「PG17 との差（Issue #3698）」節も参照）:
 
   | 流れ | 結果 |
   | ---- | ---- |
@@ -2802,8 +2802,8 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | 表を作った後の `SAVEPOINT` へ戻る `ROLLBACK TO` の後の採番・`IF NOT EXISTS`・不正なオプション | 一致 | 同 | 一致 |
 | `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3533。engine 側の埋め戻し規則は `sql80_txn_add_column_serial.rs` が固定） |
 | 既存行のある表への `ADD COLUMN ... serial` | 成功 | `42601` | (c) #3800（既存行のある表への `ADD COLUMN serial`） |
-| Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | 受理（#3798。engine・wire のテストが同じ絶対値を固定） | 解消（#3798。再照合は未実施） |
-| `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `5`・`100`（#3798。engine のテストが固定） | 解消（#3798。再照合は未実施） |
+| Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | 受理（#3798。engine・wire のテストが同じ絶対値を固定） | 解消（#3798。再照合で一致） |
+| `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `5`・`100`（#3798。engine のテストが固定） | 解消（#3798。再照合で一致） |
 
 #### 後続の記録（#3546・#3548・#3549・#3554・#3720・#3721・#3722・#3695）
 
@@ -5941,5 +5941,5 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **非トランザクション性**: ROLLBACK・`ROLLBACK TO` でメモリ上の現在値は戻らない（PostgreSQL と同じ）。書き込み文として扱うため READ ONLY の Tx は `25006`、wire の autocommit は commit 境界を通る。
 - **PL/pgSQL 本体**: 本体での `nextval` の受理は #3763 の範囲。本体の分類は従来と同じ固定文言の `0A000` を保つ。
 - **テナント境界**: 定義はカタログ共有で、現在値・`currval`・`lastval` はテナントごと。不在の応答は名前以外が一致する。
-- **PG17 の再照合**: 未実施（docker 環境が前提の手動ツール）。engine のテストは上の表の PG17 実測値（`5`・`100`・`500`）と同じ絶対値で固定した。
+- **PG17 の再照合**: `scripts/pg17_compare.sh` で `serial_identity.scn`・`isolated_forms.scn` を流し、`nextval` の値（`5`・`100`・`501`、`ROLLBACK` 後の `42P01`・`ALTER SEQUENCE RESTART` の取り消し）の記録が PG17 と一致した。両シナリオの他の差は別 Issue の既知の差（`ADD COLUMN serial` など）で本 Issue の範囲外。engine のテストは同じ絶対値で固定した。
 - テスト: engine の `sql3798_select_nextval`・allowlist の単体テスト、wire-server の `wire_sequence_setval::select_nextval_simple_and_extended`。
