@@ -70,3 +70,60 @@ fn recreate_responses_do_not_depend_on_other_tenants() {
     }
     assert_eq!(results[0], results[1]);
 }
+
+/// 他テナントの SCHEMA 配下の同名のオブジェクト（表）を指す文の SQLSTATE と文言が、誰も持たない世界と一致する。
+/// alice 自身の作り直した表への参照は、bob・carol の SCHEMA の同名の表へ解決も書き込みもされない。
+#[test]
+fn other_tenants_schema_objects_are_indistinguishable_from_absent_ones() {
+    let mut results: Vec<Vec<String>> = Vec::new();
+    for with_others in [false, true] {
+        let (core, _g) = new_core(&format!("sql3784-tenants-b-{with_others}"));
+        seed(&core);
+        let mut b = ddl_session();
+        if with_others {
+            for tenant in ["bob", "carol"] {
+                for q in [
+                    "CREATE SCHEMA bs",
+                    "CREATE TABLE bs.t (id BIGINT PRIMARY KEY, body TEXT)",
+                    "INSERT INTO bs.t (id, body) VALUES (1, 'x') USING OPERATION_ID 'o-bs'",
+                ] {
+                    auto_ok(&core, tenant, &mut b, q);
+                }
+            }
+        }
+        let mut a = ddl_session();
+        let mut seen = Vec::new();
+        for q in [
+            "SELECT id FROM bs.t",
+            "INSERT INTO bs.t (id) VALUES (2)",
+            "UPDATE bs.t SET body = 'y'",
+            "DELETE FROM bs.t",
+            "SELECT id FROM bs.nosuch",
+            "SELECT id FROM t",
+        ] {
+            let mut txn = core.new_session_transaction();
+            run_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
+            for d in RECREATE {
+                run_ok(&core, "alice", &mut a, &mut txn, d);
+            }
+            let r = show(run(&core, "alice", &mut a, &mut txn, q));
+            assert!(!r.contains("bob") && !r.contains("carol"), "{q}: {r}");
+            seen.push(r);
+            run_ok(&core, "alice", &mut a, &mut txn, "ROLLBACK");
+        }
+        // 他テナントの SCHEMA の表は、どちらの世界でも alice からは存在しないものとして拒否される。
+        assert!(seen[0].starts_with("ERR "), "{seen:?}");
+        // 他テナントの行は書き換わっていない。
+        if with_others {
+            for tenant in ["bob", "carol"] {
+                let dump = rows_dump(&core, tenant, &mut b, "SELECT id, body FROM bs.t");
+                assert!(
+                    dump.contains("\"x\"") && !dump.contains("\"y\""),
+                    "{tenant}: {dump}"
+                );
+            }
+        }
+        results.push(seen);
+    }
+    assert_eq!(results[0], results[1]);
+}

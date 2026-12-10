@@ -1780,7 +1780,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP TYPE`（`public` の ENUM。#3781） | 印なし（`CREATE TYPE` と同じ。型は関係と名前空間が別） |
 | `DROP TYPE`（SCHEMA 配下の ENUM。#4023） | 印なし（public と同じ。`IF EXISTS` の skip は印を戻す） |
 | `RENAME TO`（public の表・SEQUENCE の単独形で、改名先が確定済みカタログに無い。#3782） | `renamed`＋`dropped`（下の「#3782 の実装記録」） |
-| `DROP VIEW`（CASCADE で matview が消える）・SCHEMA 配下や改名先が確定済みの `RENAME TO`・SCHEMA 配下の `RENAME COLUMN`（public の `RENAME COLUMN` は #3783 で `column_renamed`） | `removed`（従来どおり。受け皿 #3693・#3699・#3784。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
+| `DROP VIEW`（CASCADE で matview が消える）・SCHEMA 配下や改名先が確定済みの `RENAME TO`・SCHEMA 配下の `RENAME COLUMN`（public の `RENAME COLUMN` は #3783 で `column_renamed`） | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る同じ種類の名前の作り直し | `recreated`（#3784。「#3784 の実装記録」） |
 | 同上で、種類の違う取り直し・改名済み・SCHEMA 配下・SERIAL の自動名の取り直し | `removed`（受け皿 #3693・#3785） |
 
@@ -5840,8 +5840,9 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - **閉じたままの箇所**: CTAS（`check_post_ddl_statement`・`txn_ctas.rs`）、ビュー系の DDL の事前検査（`view_precheck_blocked`）、`ddl_guarded_clean`・`ddl_schema_added_only` は `recreated` を否定に含める。
 - **残す拒否**（`removed`・固定文言の `0A000`）: 種類の違う取り直し、`RENAME TO` 済みの Tx での取り直し、SCHEMA 配下、`CREATE OR REPLACE VIEW`、SERIAL・IDENTITY の自動名の取り直し（#3785）。受け皿は #3693。
 - **読み取り箇所の監査**: ACL 系（簡易クエリ・COPY・関数 EXECUTE・PL/pgSQL 本体）は `renamed_acl_writer` 経由で write txn。表スキーマ・ビュー定義・SEQUENCE は既存の重ね見（`dropped` で受理済み）。世代キャッシュは Writer の `snapshot()` が `None` で使わない（V4）。
-- **テスト**: `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`。拒否固定の注記は `tracked: #3693` へ付け替え、同じ種類の取り直しで `removed` を作っていたテストは種類の違う取り直しへ差し替えた。
-- **既知の差・対象外**: 中断（`57014`）・世代キャッシュ・wire の psql 形・DDL の前に Bind した portal（#3697）・型の作り直し（`CreateType` は従来どおり `removed`）の網羅的な固定は未着手で、`removed` の固定文言の `0A000`（fail-closed）に倒している。PG17 の実機照合は未実施。
+- **テスト**: `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`・`sql3784_inherit`。拒否固定の注記は `tracked: #3693` へ付け替え、同じ種類の取り直しで `removed` を作っていたテストは種類の違う取り直しへ差し替えた。
+- **型**: `CREATE TYPE`・`DROP TYPE` は従来どおり `removed` を立てず（#3781 の経路で受理）、`recreated` も立てない。エンジンに型の ACL・所有者は無く（`GRANT ... ON TYPE` は `0A000`）、引き継ぐ旧 USAGE が存在しない。同じ Tx の `DROP TYPE` → `CREATE TYPE` の後は write txn の型定義だけが効く（`sql3784_inherit` で固定）。
+- **既知の差・対象外**: 暗黙 Tx・psql 形・COPY・EXPLAIN の入口の網羅と `search_path` の固定は #4196、中断（`57014`）と世代キャッシュは #4197、DDL の前に Bind した portal は #3697、残る拒否（種類の違う取り直し等）は #3693。PG17 の実機照合は未実施。
 
 - **カタログの読み取り箇所（`recreated` の Tx）**:
 
@@ -5850,4 +5851,6 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 | `renamed_acl_writer`（core.rs の ACL の読み取り元の選択） | 共有 write txn | `recreated` を結線済みの印として追加。旧 ACL・所有者は write txn に無い新オブジェクトで判定される |
 | `plpgsql_host` の本体の解析ゲート | 同上 | 同じ選択点を共有する |
 | `recreate_is_wired` | 確定済みカタログの点照会（表スキーマ・ビュー定義・SEQUENCE 名） | 同じ種類かの判定だけに使い、結果を返さない。失敗は固定文言の内部エラー |
+| ビューの読み取り（`view_definition`）・SEQUENCE（`sequence_name_exists`・Tx カーソル） | 共有 write txn の重ね見 | `dropped` で受理済みの経路。作り直した定義は write txn にあり、旧 ACL は `renamed_acl_writer` が write txn で引くため効かない |
+| 型の USAGE | なし | 型に ACL・所有者が無い（`GRANT ... ON TYPE` は `0A000`）。型名の解決は共有 write txn（#3781） |
 | `check_post_ddl_statement`・`txn_ctas`・`view_precheck_blocked` | Tx の印 | `recreated` で閉じる（CTAS・ビュー系 DDL は従来どおり拒否） |

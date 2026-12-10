@@ -123,6 +123,7 @@ mod sql3782_rewind;
 mod sql3783_acl;
 mod sql3783_matrix;
 mod sql3784_acl;
+mod sql3784_inherit;
 mod sql3784_matrix;
 mod sql3784_rewind;
 mod sql3784_tenants;

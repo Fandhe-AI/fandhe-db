@@ -1705,7 +1705,11 @@ impl EngineCore {
         match kind {
             RecreatedKind::Table => match self.storage.get_table_schema(key) {
                 Ok(_) => Ok(true),
-                Err(crate::catalog::CatalogError::TableNotFound(_)) => Ok(false),
+                // 種類の違う名前（ビュー等）は取り直しの対象外。`XX000` ではなく `removed` 側（`0A000`）へ倒す。
+                Err(
+                    crate::catalog::CatalogError::TableNotFound(_)
+                    | crate::catalog::CatalogError::WrongObjectKind(_),
+                ) => Ok(false),
                 Err(_) => Err(internal()),
             },
             RecreatedKind::View => Ok(self
