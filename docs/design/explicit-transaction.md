@@ -1785,8 +1785,8 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | SCHEMA 配下や改名先が確定済みの `RENAME TO`・SCHEMA 配下の `RENAME COLUMN`（public の `RENAME COLUMN` は #3783 で `column_renamed`） | `removed`（従来どおり。受け皿 #3533。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る同じ種類の名前の作り直し | `recreated`（#3784。「#3784 の実装記録」） |
 | 同上で、種類の違う取り直し・改名済み・SCHEMA 配下の取り直し、SCHEMA 配下・改名済み・matview 等の自動名の取り直し（結線済みの種類の自動名は `recreated`。#3785） | `removed`（受け皿 #3533） |
-| SCHEMA 配下の `DROP TABLE`・`DROP VIEW`・`DROP SEQUENCE`・`DROP INDEX`、`SET SCHEMA` | `removed`（SCHEMA 配下の DROP は `schema_relations_dropped` も立つ。受け皿 #3533） |
-| CTAS・`CREATE OR REPLACE VIEW`・消した SEQUENCE/ビューの名前での `CREATE INDEX` | `removed`（受け皿 #3533） |
+| SCHEMA 配下の `DROP TABLE`・`DROP VIEW`・`DROP SEQUENCE`・`DROP INDEX`、`SET SCHEMA` | `removed`（SCHEMA 配下の DROP（`DROP INDEX` を除く）と `SET SCHEMA` は `schema_relations_dropped` も立つ。受け皿 #3533） |
+| 同じ Tx で消した名前を再利用する CTAS、既存のビューを置換するか消した名前を再利用する `CREATE OR REPLACE VIEW`、消した SEQUENCE/ビューの名前での `CREATE INDEX` | `removed`（新しい名前への作成は `removed` を立てない。受け皿 #3533） |
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
 - **`search_path`**: 同じ Tx で DROP 済みの表（重ね見が `Some(None)`）は `OverlayRelation::DroppedInWriteTxn` とし、存在判定は偽にする。後順位の SCHEMA の同名の表へ解決する（PG と同じ）。
@@ -6390,7 +6390,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | `ALTER TABLE ... RENAME TO`・`RENAME COLUMN`・`ADD COLUMN` の自動名 | 改名先が確定済み・入れ替え・元の名前への戻し、SCHEMA 配下、自動名が厳格側 | SCHEMA 配下の `RENAME TO` は `schema_relations_dropped` も立つ | `sql3743_rejections`・`sql3721`・`sql3740`・`sql3787_removed_rejections` |
 | `ALTER SEQUENCE ... RENAME TO` | SCHEMA 配下、または改名先が確定済み | SCHEMA 配下は `schema_relations_dropped` も立つ | `sql4022`・`sql3787_removed_rejections` |
 | `CREATE INDEX` | 消したビュー・SEQUENCE の名前の取り直し | — | `sql3782_matrix` |
-| `CREATE OR REPLACE VIEW` | 既存のビューを置換 | — | `sql3819`・`sql3787_removed_rejections` |
+| `CREATE OR REPLACE VIEW` | 既存のビューを置換、または同じ Tx で消した名前の再作成 | — | `sql3819`・`sql3787_removed_rejections` |
 
 - **派生の印**: ACL を write txn で引く印（作り直し・`RENAME TO`・`RENAME COLUMN`）と関数 DDL の同居では、`ddl_removed()` が `acl_writer_marks_with_function_ddl` から派生して真になる（`mark_ddl_done` の生成箇所ではないため表に含めない。`sql4208_column_acl_after_drop` で固定）。
 - **印を立てない形**: `CREATE MATERIALIZED VIEW`・要素つき `CREATE SCHEMA`（`schema_reshaped`）・SCHEMA/TYPE の DDL・public の各 `DROP`（`dropped`。matview と所有 SEQUENCE の道連れを含む）・結線済みの `RENAME`（`renamed`＋`dropped`）・public の `RENAME COLUMN`（`column_renamed`）・`DROP COLUMN`（`column_dropped`）・結線済みの作り直し（`recreated`）・`ALTER SEQUENCE` の RESTART・オプション変更。
