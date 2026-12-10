@@ -43,6 +43,8 @@ const ROUTES: [Route; 5] = [
 const CLOSED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 /// 権限・ポリシー・ロール・トリガの DDL と同居した Tx の後続文が返す固定文言の `0A000`（Issue #3316 の閉じ方）。
 const CLOSED_GUARDED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
+/// SCHEMA の DDL と同居した Tx の後続文が返す固定文言の `0A000`（Issue #3315 の閉じ方）。
+const CLOSED_SCHEMA: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const DENIED: &str = "42501: permission denied for relation";
 
 const DROP: &str = "ALTER TABLE @T@ DROP COLUMN a";
@@ -71,6 +73,16 @@ const SCENARIOS: &[(&str, &[&str])] = &[
         ],
     ),
     ("drop_add_drop_add", &[DROP, ADD, DROP, ADD]),
+    // ACL の読み取り元を write txn へ切り替えられない DDL との同居（切り替えられない形は固定文言の `0A000` で閉じる）。
+    ("drop_add_empty_schema", &[DROP, ADD, "CREATE SCHEMA s2"]),
+    (
+        "function_ddl_drop_add",
+        &[
+            "CREATE FUNCTION one() RETURNS BIGINT LANGUAGE sql AS $$ SELECT 1 $$",
+            DROP,
+            ADD,
+        ],
+    ),
 ];
 
 /// テナントごとの `(ra, rb)` のロール ID（ロールは全テナントで通し番号。alice の後に bob・carol の順に作る）。
@@ -137,6 +149,21 @@ fn setup_tenant(core: &EngineCore, tenant: &str, row_a: i64) {
         &mut own,
         &format!("GRANT SELECT (a), UPDATE (a), INSERT (a) ON {table} TO rb"),
     );
+    if tenant != "alice" {
+        // 共有の表 `t` にも自分の行を持つ（alice の応答に現れない）。
+        let id = if tenant == "bob" { 2 } else { 3 };
+        auto(
+            core,
+            tenant,
+            &mut s,
+            &format!(
+                "INSERT INTO t (id, a, v) VALUES ({id}, {row_a}, {})",
+                row_a * 10
+            ),
+        );
+    }
+    // `SET ROLE rb` を許す（単一セッションの経路。`ra` が `rb` のメンバー）。
+    auto(core, tenant, &mut own, "GRANT rb TO ra");
 }
 
 /// 基準の世界（`ddl` を autocommit で確定済み）と、DDL を Tx に積む世界。`others` は bob・carol も同じ形の表を持つ。
@@ -298,7 +325,7 @@ fn ext_tag<'a>(
 /// どちらにも当たらず失敗する。
 fn assert_matches_or_closed(ctx: &str, oracle: &str, stacked: &str) {
     assert!(
-        stacked == oracle || stacked == CLOSED || stacked == CLOSED_GUARDED,
+        stacked == oracle || [CLOSED, CLOSED_GUARDED, CLOSED_SCHEMA].contains(&stacked),
         "{ctx}: oracle={oracle} stacked={stacked}"
     );
 }
@@ -563,6 +590,87 @@ fn schema_scoped_table_matches_the_committed_world_or_is_closed() {
                 let Some(o) = o else { continue };
                 let st = observe_on(&stacked, "alice", "s.t", route, ddl, *probe).expect("shape");
                 assert_matches_or_closed(&format!("schema {name} {route:?}"), &o, &st);
+            }
+        }
+    }
+}
+
+/// 単一セッションの経路。DDL を流せる主体が `SET ROLE rb`（`BEGIN` の前）の後に、同じ Tx で DDL と後続文を流す
+/// （明示 Tx・拡張クエリ・暗黙 Tx）。基準は、DDL を autocommit で確定させた世界の同じ主体の応答。この主体は ACL を引かない
+/// ため（基準が成功を返すことを固定する）、旧付与が効く形は作れず、積む世界との一致（または `0A000`）だけを見る。
+// tracked: #3533
+// 拡張クエリの ACL の対象の主体は DDL の後に一律 `0A000` で閉じている（受け皿は #3533）。
+#[test]
+fn single_session_after_set_role_matches_the_committed_world_or_is_closed() {
+    #[derive(Clone, Copy, Debug)]
+    enum Entry {
+        Simple,
+        Ext,
+        Implicit,
+    }
+    fn set_role_session(core: &EngineCore) -> SessionState {
+        let mut s = owner_for("alice");
+        core.execute_sql_in_session(&ctx("alice"), &mut s, "SET ROLE rb")
+            .unwrap_or_else(|e| panic!("SET ROLE: {e:?}"));
+        s
+    }
+    fn run(core: &EngineCore, entry: Entry, ddl: &[&str], sql: &str) -> String {
+        let mut s = set_role_session(core);
+        let mut t = core.new_session_transaction();
+        let mut all: Vec<String> = ddl.iter().map(|d| fill(d, "t")).collect();
+        all.push(sql.to_string());
+        let out = match entry {
+            Entry::Implicit => {
+                let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+                core.begin_implicit_transaction_for(&mut t, &s, &refs)
+                    .expect("begin implicit");
+                let mut last = String::new();
+                for q in &all {
+                    let r = tx(core, "alice", &mut s, &mut t, q);
+                    last = tag(&r);
+                    if r.is_err() {
+                        break;
+                    }
+                }
+                t.abort_implicit();
+                return last;
+            }
+            Entry::Simple | Entry::Ext => {
+                tx(core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
+                let (last, head) = all.split_last().expect("non-empty");
+                for q in head {
+                    if let Err(e) = tx(core, "alice", &mut s, &mut t, q) {
+                        let _ = tx(core, "alice", &mut s, &mut t, "ROLLBACK");
+                        return format!("ddl failed: {}: {e}", e.wire_code());
+                    }
+                }
+                match entry {
+                    Entry::Ext => ext_tag(core, "alice", &mut s, &mut t, None, last, false),
+                    _ => tag(&tx(core, "alice", &mut s, &mut t, last)),
+                }
+            }
+        };
+        let _ = tx(core, "alice", &mut s, &mut t, "ROLLBACK");
+        out
+    }
+    for (name, ddl) in SCENARIOS {
+        let w = World::new(&format!("setrole-{name}"), ddl, false);
+        for entry in [Entry::Simple, Entry::Ext, Entry::Implicit] {
+            for sql in [
+                "SELECT a FROM t",
+                "SELECT v FROM t",
+                "SELECT * FROM t",
+                "UPDATE t SET a = 1 WHERE id = 1",
+                "INSERT INTO t (id, a) VALUES (9, 3)",
+            ] {
+                let oracle = run(&w.oracle, entry, &[], sql);
+                if *name == "drop_add" && sql == "SELECT a FROM t" {
+                    // DDL を流せる主体は `SET ROLE` の後も ACL を引かない（所有者相当）。ACL を引く主体と DDL を積む主体は
+                    // 常に別セッションで、単一セッションの経路で旧付与が効く形は作れない。この前提が変わったら失敗する。
+                    assert_eq!(oracle, "ok SELECT 1 [7]", "{entry:?}");
+                }
+                let stacked = run(&w.stacked, entry, ddl, sql);
+                assert_matches_or_closed(&format!("{name} {entry:?} {sql}"), &oracle, &stacked);
             }
         }
     }
