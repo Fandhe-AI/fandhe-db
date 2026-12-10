@@ -3550,6 +3550,21 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql3786_matrix`。既存の拒否固定（sql3720・sql3721・sql3780）を受理側へ更新。記録: `docs/design/explicit-transaction.md`「#3786 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 中断の確認点（#3533）、SCHEMA 配下（#3703・#3693）。
 
+### #4003 matview の一意性の有効性の残るテスト（走査の上限超過・稼働中バックアップの複製・拡張クエリの越境）を固定する（TABLE-42 のポインタ。親 #3533・経緯 #3730）
+
+- 実装の欠落は無く、テストのみの追加。本番コード・依存・`unsafe`・公開 API・CI 構成の変更は無い。
+- 走査の上限超過: 上限は差し替えの仕組みが無いため `unique_validity/tests.rs` の単体で固定した。上限ちょうどは通り、1 行超過は固定文言の `CorruptSchema` で失敗し、他文脈の記録と宣言一覧が変わらない。
+- 稼働中バックアップの複製: 複製が元と同じ記録を読み、記録の無い文脈を無効として読み、export 後の書き込みが入らないことを同ファイルで固定した。
+- 拡張クエリの越境: `table42_matview_unique_cross_tenant` に Parse/Bind/Execute の入口の 2 本を追加し、他テナントの実体の有無・重複で観測値（成否・SQLSTATE・文言・確認点の数）が変わらないことを固定した。ロール束縛の入口は今回は選ばなかった。
+- 対象外: なし。
+
+### #4116 gpu_batch テストの clippy エラー 2 件を確かめて解消する（#3603 と同じ事象）
+
+- 再現条件: 既定 feature の `cargo clippy --workspace --all-targets -- -D warnings` のみ。`--all-features`（`make lint`）では出ない。`crates/engine/tests/gpu_batch.rs` の `Xorshift32::next_f32_f16_round_trippable` と `multi_query_fixture_f16_safe` が `dead_code`。使う側が `bench-internals` 限定の `f16_arith_dot_shader` モジュールだけのため。
+- 修正: 2 定義へ使う側と同じ `#[cfg(feature = "bench-internals")]` を付けた（警告の抑止はしていない）。
+- CI: rust-ci と test-bundles の clippy はどちらも `--all-features` で、既定 feature の clippy は CI に無い。
+- テストのみの変更。本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: CI へ既定 feature の clippy を足すこと（別 Issue。起票はユーザー承認待ち）。GPU バッチ検索の挙動の変更は対応しない。
 ### Issue #3787: DDL 済みの Tx の `removed` 印の残る形の棚卸しと注記の整理（SQL-80）
 
 - 変更: `removed` の doc・コメントを実装に揃え、`tracked: … #3693` の注記 78 行を open の受け皿（#3533）へ付け替えた。本番の判定は変更なし。

@@ -466,6 +466,7 @@ impl Xorshift32 {
     /// モジュールの成功経路テスト（既定選択で実際に `F16Arith` へ dispatch
     /// されることを要求する）はクエリ成分に丸めを含めてはならないため、
     /// [`multi_query_fixture`] の乱数クエリ生成をこちらへ差し替えて使う。
+    #[cfg(feature = "bench-internals")]
     fn next_f32_f16_round_trippable(&mut self) -> f32 {
         let v = self.next_f32();
         let (rounded, _) =
@@ -527,6 +528,7 @@ fn multi_query_fixture(
 /// てしまうため、成功経路にはこちらを使う。丸みを伴うクエリでガードが
 /// 実際に `Unpack` へ縮退することの確認は
 /// `f16_arith_precision_loss_guard_falls_back_to_unpack` に分離する。
+#[cfg(feature = "bench-internals")]
 fn multi_query_fixture_f16_safe(
     row_count: usize,
     dim: usize,
