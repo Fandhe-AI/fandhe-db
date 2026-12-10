@@ -71,7 +71,7 @@ variant 名・型名は既存 `Int4`/`Int8` に倣い PostgreSQL の `typname` �
 | 項目 | 判断 | 理由 |
 | ---- | ---- | ---- |
 | `id` 列 | `numeric`（OID 1700, typlen -1）のまま | engine の行 ID は `u64` 全域（`u64::MAX` を含む）を有効値とし、符号付き 64bit の `int8`（OID 20）ではこれを表現できない（PR #210 レビュー指摘）。受入基準 3（既存の `id` 公告不変）とも整合する |
-| `VECTOR(N)`／`ENUM` | `text`（OID 25, typlen -1）のまま（`ARRAY` は Issue #1606 で配列型 OID へ更新済み。下記「Issue #1606 追記」） | 専用 OID を持たない実装既定値。値そのものはテキスト表現（`[v1,v2,...]`・`{a,b}`・ラベル文字列）のまま変わらない |
+| `VECTOR(N)`／`ENUM` | `text`（OID 25, typlen -1）のまま（ENUM は Issue #3797 で再確認。受け皿 #3562 の U7）（`ARRAY` は Issue #1606 で配列型 OID へ更新済み。下記「Issue #1606 追記」） | 専用 OID を持たない実装既定値。値そのものはテキスト表現（`[v1,v2,...]`・`{a,b}`・ラベル文字列）のまま変わらない |
 | `ColumnMeta::Computed`（式・集計結果） | 本 Issue 時点では `text`（OID 25）のまま。**Issue #1173 で型付き OID へ更新済み**（下記「集計・式列の型」） | 静的な型情報を持たなかったため（当時） |
 | バイナリ形式（WIRE-14） | `INTEGER`／`BIGINT`／`REAL`／`DOUBLE PRECISION`／`BOOLEAN`／`BYTEA`／`UUID` は Issue #1172、`TIME` は Issue #1571（0 時起点マイクロ秒の 8 バイト BE）でバイナリ対応（`docs/design/wire-binary-format.md`「Issue #1172 追記」「Issue #1571 追記」参照）。`NUMERIC`／`id` は Issue #2442（結果）・#2443（パラメータ）でバイナリ対応（WIRE-26。実クライアントでの値一致は Issue #2445）。`DATE`／`TIMESTAMP`／`JSON`／`JSONB`／配列／`ENUM`／`VECTOR`／`Computed{ty: None}` は引き続き `supports_binary` / `column_binary_support` が `false`（fail-closed・`0A000`） | 対応拡大は WIRE-14・TASK-218・Issue #1172 で実施済み。float4 の縮小は無損失検査つき |
 | typmod | `VARCHAR(n)`／`CHAR(n)` は `n + 4`、他は `-1` | Issue #1565（TABLE-31）。`NUMERIC(p,s)` の typmod 符号化は未採用。長さの異なる TEXT 系を合成する集合演算は左の長さを外して `-1`（過小公告の防止）。`CHAR(n)` は bpchar（OID 1042）で、text／varchar スロットへの宣言 OID 1042 のバイナリ入力は末尾空白の意味差があるため `0A000` のまま |
@@ -160,3 +160,30 @@ NoSQL（HTTP）表層の `columns[].type` は NOSQL-11 の契約に従い `Compu
 - **バイナリ**: 配列は `supports_binary = false`（TABLE-35 (4)・WIRE-14）。結果形式 1 は `0A000` で接続は維持。
 - **制約**: `column_type_for_expr_type` が型を返さない配列式（CASE などで配列を返すもの）は
   `Computed{ty: None}` のままで text（25）にフォールバックする。`numeric(p,s)[]` の typmod も `-1`。
+
+## Issue #3797 追記（ENUM 列の型 OID を据え置く判断）
+
+親 #3533・SQL-80・WIRE-13 のポインタ。PG17 は ENUM 列に型固有の動的 OID を返し、本実装は `25`（text）・typlen -1 を返す。
+
+### 再現（結論: 照合の形の未対応でも Tx 固有でもない）
+
+| 形 | 文 | 行・タグ | 結果列の OID |
+| -- | -- | -------- | ------------ |
+| autocommit（`public` の ENUM・ENUM[]） | 受理 | PG17 と一致 | `25`・-1 |
+| Tx 内（DDL 済み・COMMIT 後・SAVEPOINT 経由） | 受理 | 同 | `25`・-1 |
+| 確定済み SCHEMA の型を Tx 内で作る（照合の出典の形） | 受理 | 同 | `25`・-1 |
+| 拡張クエリ（Describe S・Describe P） | 受理 | 同 | `25`・-1 |
+
+`column_wire_type` が ENUM を静的に text へ写すため、経路による差は無い。
+
+### 判断
+
+据え置く（受理しない）。ENUM・ENUM[] とも `25`、値のテキスト表現とバイナリ形式の `0A000` は不変。
+
+- 型固有の OID を公告するか否か（`system-catalog-tenant-boundary.md` §7 O2）は #3562 の U7 で決める。ここでは先取りしない
+- OID 台帳（同 ADR の I1、要件 R1〜R4）が未実装。`public` の ENUM は全テナント共有の定義で、場当たりの払い出しは他テナントの DDL 履歴を OID の欠番として漏らす
+- `pg_catalog` は未提供のため、組み込みでない OID を公告すると未知の OID を `pg_type` で引くクライアントが ENUM 列を読めなくなりうる
+
+PG17 との差は意図的ではなく判断待ち。受け皿は #3562。U7 で公告すると決まった後に、別 Issue で BREAKING（`feat(wire)!`）として変える。そのとき固定テストの `tracked: #3562` を外し新しい挙動へ更新する。
+
+固定テスト: `crates/wire-server/tests/wire_proto/sql3797_enum_result_oid.rs`。

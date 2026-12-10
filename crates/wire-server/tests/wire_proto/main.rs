@@ -33,6 +33,7 @@ mod sql3778_txn_explain_merge;
 mod sql3780_txn_drop_owned_sequence;
 mod sql3781_txn_drop_type;
 mod sql3782_txn_after_rename;
+mod sql3797_enum_result_oid;
 mod sql38_set_transaction;
 mod sql3975_txn_view_write_extended;
 mod sql3982_txn_dropped_insert_select_triggers;
