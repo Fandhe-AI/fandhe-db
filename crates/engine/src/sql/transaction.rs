@@ -2362,6 +2362,7 @@ impl<'e> SessionTransaction<'e> {
             && !self.ddl_dropped()
             && !self.ddl_renamed()
             && !self.ddl_column_renamed()
+            && !self.ddl_column_dropped()
             && !self.ddl_recreated()
             && !self.ddl_schema_relations_created()
             && !self.ddl_schema_relations_dropped()
