@@ -3589,3 +3589,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: テストのみ（本番コードの変更なし）。
 - テスト: engine の `sql4236_*`（`rename_column_deps`・`rename_column_tenants`・`sequence_followups`・`owned_and_retake`）。記録: `docs/design/explicit-transaction.md`「#4236 の記録」。
 - 対象外: 中断の掃引・キャッシュ再利用・入口・wire・変異確認は #4236 に残す。
+
+### Issue #4235: matview を道連れにする CASCADE の後の参照の固定（SQL-80）
+
+- 変更: テストのみ。本番コードの変更なし。
+- テスト: engine の `sql4235_rewind`・`sql4235_tenants`・`sql4235_entries`・`sql4235_cancel`・`sql4235_cache_reuse`、wire-server の `sql4235_txn_matview_cascade_entries`。記録: `docs/design/explicit-transaction.md`「#4235 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 消えた matview の索引名への書き込みは #4237、残る拒否の受理は #3533（#3703）。

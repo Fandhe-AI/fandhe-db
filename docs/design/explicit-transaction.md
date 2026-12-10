@@ -6409,3 +6409,19 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - `sql4236_owned_and_retake`: 道連れ DROP の後の `search_path` 解決（USAGE の無い主体を含む）。消した表のポリシー・RLS が取り直した表に効かない。
 - 既存テストで足りる軸: DROP SEQUENCE の中断は `drop_sequence_in_txn_checkpoints_each_fire_and_leave_nothing`、世代の再利用（道連れ DROP TABLE）は `generation_reuse_does_not_leak_after_rollback`、旧 GRANT は `sql3785_matrix`。
 - 対象外: 中断の掃引・世代キャッシュの再利用・入口（拡張クエリ・COPY）・wire-server の psql 形・変異確認・トリガ（SCHEMA 配下の形は #3533 のまま閉じている）は本 PR で固定していない。受け皿は #4236（open）。
+## #4235 の実装記録
+
+matview を道連れにする `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE`（SQL-80 のポインタ。親 #3533。受理は #3786）の後の参照を、5 つの軸で固定した（テストのみ。本番コードの変更なし）。世界は `sql3786_matrix` と同形（`sql4235_common`）で、比較対象は同じ DDL を autocommit で確定させた世界。
+
+| 軸 | テスト | 固定した内容 |
+| -- | ------ | ------------ |
+| 巻き戻し | `sql4235_rewind` | `ROLLBACK` で道連れの matview・ビュー・表が戻る。`ROLLBACK TO` の 3 点で消えた側・書き込みの有無が期待どおり。積み直し後の COMMIT がオラクルと一致 |
+| テナント | `sql4235_tenants` | 他テナントの行の有無で alice の応答が変わらない・名前を含まない。未確定の消去は 3 テナントから見えない。COMMIT 後は全テナント同じ扱い。他テナントの SCHEMA の同名オブジェクトは存在を漏らさない |
+| 入口 | `sql4235_entries`・wire の `sql4235_txn_matview_cascade_entries` | 簡易・暗黙 Tx・`COPY`・EXPLAIN・拡張クエリ・psql 形の受理と拒否。DDL の前に Bind した portal は固定文言の `0A000`（`intentional`）。SCHEMA 配下の CASCADE が matview に届く形は `0A000`（`tracked: #3703`） |
+| 中断 | `sql4235_cancel` | 確認点・poll・期限切れの掃引（`57014`・`Failed`・`ROLLBACK TO` で復帰・部分適用なし・再送一致・確定後がオラクルと一致） |
+| 世代キャッシュ | `sql4235_cache_reuse` | ROLLBACK・COMMIT・中断の後に世代番号が再利用されても、Tx 内の内容が別セッション・他テナントへ返らない |
+
+- **較正（確認点, poll）**: `DROP VIEW v CASCADE`・`DROP VIEW dep CASCADE` は (0, 0)（期限切れでも中断されない。確認点の追加は #3533 の受け皿）、`DROP TABLE t CASCADE` は (94, 2)。後続の生存側の参照は `SELECT ... FROM mvu` (4, 1)・`INSERT` (4, 1)・`UPDATE` (7, 1)・`DELETE` (8, 1)・`EXPLAIN` (2, 1)・`TRUNCATE` (10, 2)。変更ログ強制有効時は確認点を下限で比べる。
+- **束ねた根拠**: 位置は回数で決め時計を読まないため `sql_t40_up` に置く。
+- **除外**: 消えた matview の索引名への書き込みの SQLSTATE は #4237。HNSW のキャッシュは opt-in のため対象外。拡張クエリの `COPY` は既存の `sql4046` が固定する。`INSERT ... SELECT FROM <matview>` と `EXPLAIN` の matview は matview 自体の制約で拒否されるため、オラクルとの一致だけを見る。
+- **対象外**: 残る拒否の受理は #3533（SCHEMA 配下は #3703）。PG17 の実機照合は未実施。
