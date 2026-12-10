@@ -3489,6 +3489,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - `make ci` のターゲット別: `lint-md`・`lint-yaml`・`lint-commits`・`fmt-check`・`rejection-pin-check`・`scripts-test`・`core-api-check`・`sort-determinism-check`・`deny` は pass。`lint-editorconfig` は実行環境で ec バイナリを取得できず未検証。`lint`・`test`・`test-default-build`・`crash-test*`・`change-log-oracle`・`tmp-leak-check`・`simd-codegen-check` は docs のみの変更で時間上限（600 秒）に収まらないため未検証（PR の CI で補う）。
 - コード・テスト・注記の変更なし。依存・`unsafe`・公開 API・CI 構成の変更なし。
 
+### #3784 DDL 済みの Tx で消した名前の同じ種類の作り直しの後の参照を受理する（SQL-80 のポインタ。親 #3693）
+
+- 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
+- テスト: engine の `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`・`sql3784_inherit`。記録: `docs/design/explicit-transaction.md`「#3784 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う取り直し・改名絡みは #3693、自動名は #3785、matview は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。
+
 ### #3799 INSERT ... SELECT の内側の整数 `generate_series` と式つき列のビュー定義を受理する（SQL-80・SQL-67・TABLE-18 のポインタ。親 #3533）
 
 - 再現の結果、どちらも Tx 固有ではなく autocommit でも同じ未対応だった。FROM の関数の外側の式項目・整数 `generate_series`・式つき列の評価後射影形ビューを実装した。
