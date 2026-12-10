@@ -495,9 +495,9 @@ fn malformed_syntax_variants_are_rejected_with_42601() {
     }
 }
 
-/// 予約列名（`id`／`tenant_id`／`visibility`。大文字小文字を問わない）は
-/// `CREATE TABLE` と同じく構造検証段階で `42601` 拒否する（疑似列・RLS 内部列を
-/// 隠蔽する列を DDL で作らせない。fail-closed）。
+/// 予約列名（`tenant_id`／`visibility`／`check`／`constraint` は構文段、`id` は従来方式の表に対し実行段。
+/// 大文字小文字を問わない）は `42601` で拒否する（疑似列・RLS 内部列を隠す列を作らせない。fail-closed）。
+// intentional: docs/design/rowid-primary-key-separation.md
 #[test]
 fn reserved_column_names_are_rejected_with_42601() {
     let (core, path) = new_core_with_table();

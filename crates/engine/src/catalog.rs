@@ -14834,6 +14834,12 @@ impl Storage {
                 &mut resolve,
                 !allow_empty_before,
             )?;
+            // 疑似列 `id` を持つ表（従来方式・移行済み）へ `id` 列を足して隠さない（fail-closed の最下層）。
+            if schema.has_pseudo_id() && column.name.eq_ignore_ascii_case("id") {
+                return Err(CatalogError::Invalid(
+                    "column name \"id\" is reserved".to_string(),
+                ));
+            }
             if schema.columns.iter().any(|c| c.name == column.name) {
                 return Err(CatalogError::ColumnAlreadyExists(column.name.clone()));
             }
