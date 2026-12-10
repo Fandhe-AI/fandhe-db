@@ -3595,3 +3595,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: テストのみ。本番コードの変更なし。
 - テスト: engine の `sql4235_rewind`・`sql4235_tenants`・`sql4235_entries`・`sql4235_cancel`・`sql4235_cache_reuse`、wire-server の `sql4235_txn_matview_cascade_entries`。記録: `docs/design/explicit-transaction.md`「#4235 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 消えた matview の索引名への書き込みは #4237、残る拒否の受理は #3533（#3703）。
+
+### Issue #4237: CASCADE で消えた matview の索引名への書き込みの SQLSTATE の実測と固定（SQL-80）
+
+- 変更: テストのみ。実測で比較対象・明示 Tx・暗黙 Tx・拡張クエリとも `42P01` と一致したため、本番コードの変更なし。
+- テスト: engine の `sql4237_index_name_writes`・`sql4237_tenants`（部品 `sql4237_common`）。記録: `docs/design/explicit-transaction.md`「#4237 の実装記録」。PG17 の実機照合は未実施。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 生きている索引名への `COPY ... FROM` の PG17 との差（受け皿は未起票）。残る拒否の受理は #3533（#3703）。
