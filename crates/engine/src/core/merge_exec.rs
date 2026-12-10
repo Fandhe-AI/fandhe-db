@@ -159,7 +159,7 @@ impl EngineCore {
     /// `schema_txn` が `None` なら確定済みカタログ、`Some` なら DDL を積んだ Tx の共有 write txn（Issue #3778。
     /// SQL-80・SQL-79・SQL-75 のポインタ）。後者の束縛は `execute_merge_in_txn` と同じ [`Self::bind_merge_stmt_in_writer`]
     /// なので、計画は実行器と一致する。write txn の `snapshot()` は `None` のため世代キャッシュには載らない（V4）。
-    /// 元が部分クエリの形は実行せず、固定の分類行（`source_kind: subquery`）にする（write txn 経路では拒否。受け皿は #3691）。
+    /// 元が部分クエリの形は実行せず、固定の分類行（`source_kind: subquery`）にする（write txn 経路では拒否。受け皿は #3533）。
     pub(super) fn merge_explain_outcome(
         &self,
         session: &SessionState,
@@ -187,7 +187,7 @@ impl EngineCore {
                 }
                 let (bound, schemas) = self.bind_merge_stmt_in_writer(session, w, stmt, &[])?;
                 // 多重防御: EXPLAIN 系のビュー元・ビュー対象は入口（解析の段）で閉じている。束縛後にも固定文言で閉じる
-                // （受け皿は #3691）。
+                // （受け皿は #3533）。
                 if schemas.source_view.is_some() {
                     return Err(crate::catalog::view_read_after_ddl_unsupported());
                 }
@@ -510,7 +510,7 @@ impl EngineCore {
                 column_aliases,
                 ..
             } => {
-                // 多重防御: ビュー対象と部分クエリの元の組は入口で閉じている（受け皿は #3691）。
+                // 多重防御: ビュー対象と部分クエリの元の組は入口で閉じている（受け皿は #3533）。
                 if target_view.is_some() || !super::txn_ddl::post_ddl_read_allowed(session, query) {
                     return Err(unsupported());
                 }
@@ -523,7 +523,7 @@ impl EngineCore {
                 )?
             }
         };
-        // 多重防御: ビュー対象とビュー元の組は閉じる（`expanded` は文全体で 1 つの印。受け皿は #3691）。
+        // 多重防御: ビュー対象とビュー元の組は閉じる（`expanded` は文全体で 1 つの印で、どちらがビューを読んだか区別できない。意図的。explicit-transaction.md の #3978 の整理記録）。
         if target_view.is_some() && source_view.is_some() {
             return Err(unsupported());
         }

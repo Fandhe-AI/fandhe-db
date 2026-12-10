@@ -157,7 +157,7 @@ impl EngineCore {
                         Some(w) => {
                             let (bound, schemas) =
                                 self.bind_merge_stmt_in_writer(session, w, v, &[])?;
-                            // 多重防御: 束縛はビュー元・ビュー対象を通すため、解析の段とは独立に閉じる（受け皿は #3691）。
+                            // 多重防御: 束縛はビュー元・ビュー対象を通すため、解析の段とは独立に閉じる（受け皿は #3533）。
                             if schemas.source_view.is_some() || schemas.target_view.is_some() {
                                 return Err(crate::catalog::view_read_after_ddl_unsupported());
                             }
