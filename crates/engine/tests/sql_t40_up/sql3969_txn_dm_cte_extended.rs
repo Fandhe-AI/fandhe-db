@@ -653,7 +653,7 @@ fn portal_direct_execute_after_ddl() {
 }
 
 // 拡張クエリでも残る拒否の形は固定文言の `0A000` で、列を公告せず、書き込みも起きない（Parse が先に拒否してもよい）。
-// tracked: #3533, #3784
+// tracked: #3533, #3693
 #[test]
 fn extended_forms_that_stay_rejected_after_ddl() {
     let dm = "WITH d AS (DELETE FROM t WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d LIMIT 10";

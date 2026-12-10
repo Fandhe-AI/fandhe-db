@@ -583,6 +583,14 @@ struct TxnDdlState {
     /// 結線済みの `RENAME COLUMN`（public の表）を積んだか（Issue #3783）。`dropped` は立てない。立っている間は
     /// ACL・列の形の判定を write txn で行う（本体〔関数・トリガ〕の解析ゲートも write txn を読む）。CTAS・ビュー系の DDL は閉じたままにする。
     column_renamed: bool,
+    /// 結線済みの `DROP COLUMN`（SCHEMA 配下の表を含む。複数アクションの子を含む）を積んだか（Issue #4208）。確定済みカタログには旧列の ACL が
+    /// 残る一方、write txn の ACL は DROP が消しているため、立っている間は ACL の判定を write txn で行う（同名の列を `ADD COLUMN` し直しても
+    /// 旧付与が効かない）。`column_renamed` と違い、列の名前は消えるだけで表・ビューの名前解決は変えないため、CTAS・ビュー系の DDL は閉じない。
+    column_dropped: bool,
+    /// 確定済みカタログに在る名前の表・ビュー・SEQUENCE・消したビュー名の索引を同じ Tx で消して作り直したか（Issue #3784）。
+    /// `dropped` と同時に立つ。立っている間は ACL・所有者・解決の判定を write txn で行い（旧オブジェクトの ACL を引き継がない）、
+    /// CTAS・ビュー系の DDL は閉じたままにする。
+    recreated: bool,
     /// 権限・ポリシー・行セキュリティ・ロール・トリガ・関数の削除の DDL を積んだか（SQL-80・Issue #3316）。
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
     /// この間の後続の読み書き・`SET ROLE`・ルーチン呼び出しは古い判定で通さず `0A000` にする（fail-closed。
@@ -1606,6 +1614,8 @@ impl<'e> SessionTransaction<'e> {
             ddl_dropped: active.ddl.dropped,
             ddl_renamed: active.ddl.renamed,
             ddl_column_renamed: active.ddl.column_renamed,
+            ddl_column_dropped: active.ddl.column_dropped,
+            ddl_recreated: active.ddl.recreated,
             ddl_guarded: active.ddl.guarded,
             ddl_relations: active.ddl.relations_changed,
             ddl_schema_relations_dropped: active.ddl.schema_relations_dropped,
@@ -1948,6 +1958,8 @@ impl<'e> SessionTransaction<'e> {
         active.ddl.dropped = marks.ddl_dropped;
         active.ddl.renamed = marks.ddl_renamed;
         active.ddl.column_renamed = marks.ddl_column_renamed;
+        active.ddl.column_dropped = marks.ddl_column_dropped;
+        active.ddl.recreated = marks.ddl_recreated;
         active.ddl.guarded = marks.ddl_guarded;
         active.ddl.relations_changed = marks.ddl_relations;
         active.ddl.schema_relations_dropped = marks.ddl_schema_relations_dropped;
@@ -2350,6 +2362,8 @@ impl<'e> SessionTransaction<'e> {
             && !self.ddl_dropped()
             && !self.ddl_renamed()
             && !self.ddl_column_renamed()
+            && !self.ddl_column_dropped()
+            && !self.ddl_recreated()
             && !self.ddl_schema_relations_created()
             && !self.ddl_schema_relations_dropped()
             && !self.ddl_schema_types_created()
@@ -2421,6 +2435,30 @@ impl<'e> SessionTransaction<'e> {
         matches!(&self.state, TxnState::Active(a) if a.ddl.column_renamed)
     }
 
+    /// 結線済みの `DROP COLUMN` を記録する（[`TxnDdlState::column_dropped`]。Issue #4208）。
+    pub(crate) fn mark_ddl_column_dropped(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.column_dropped = true;
+        }
+    }
+
+    /// この Tx が結線済みの `DROP COLUMN` を積んだか。`Active` 以外では `false`。
+    pub(crate) fn ddl_column_dropped(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.column_dropped)
+    }
+
+    /// 結線済みの作り直しを記録する（[`TxnDdlState::recreated`]。Issue #3784）。
+    pub(crate) fn mark_ddl_recreated(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.recreated = true;
+        }
+    }
+
+    /// この Tx が結線済みの作り直しを積んだか。`Active` 以外では `false`。
+    pub(crate) fn ddl_recreated(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.recreated)
+    }
+
     /// この Tx が表・索引の DDL を積み始めているか（SQL-80・Issue #3313）。`core.rs` の DDL 後の許可リストの
     /// ゲートと INSERT のスキーマの読み取り源の切り替えが使う。`Active` 以外では `false`。
     pub(crate) fn has_ddl(&self) -> bool {
@@ -2470,6 +2508,8 @@ impl<'e> SessionTransaction<'e> {
             && !self.ddl_removed()
             && !self.ddl_renamed()
             && !self.ddl_column_renamed()
+            && !self.ddl_column_dropped()
+            && !self.ddl_recreated()
     }
 
     /// SCHEMA を削除・改名したか、要素つきで作ったか（[`TxnDdlState::schema_reshaped`]）。`Active` 以外では `false`。
@@ -2533,8 +2573,22 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// この Tx が後続の参照を結線していない形の DDL を積んだか（[`TxnDdlState::removed`]）。`Active` 以外では `false`。
+    /// ACL を write txn で引く結線済みの印（[`Self::ddl_acl_writer_marks`]）と関数 DDL が同居した Tx も真にする（Issue #4208）。
+    /// ACL の読み取り元の切り替え（`renamed_acl_writer`）は関数 DDL と同居すると `None`（確定済みカタログ）を返し、旧オブジェクト・
+    /// 旧列の ACL が新しいものへ効くため、この組は後続の非 DDL 文を固定文言の `0A000` で閉じる。関数 DDL は `ROLLBACK TO` で
+    /// 戻らず、印と関数 DDL のどちらが先でも真になる（安全側）。
     pub(crate) fn ddl_removed(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.removed)
+            || (self.has_function_ddl() && self.ddl_acl_writer_marks())
+    }
+
+    /// ACL を write txn で引く結線済みの印（`RENAME TO`・`RENAME COLUMN`・`DROP COLUMN`・作り直し）のどれかが立っているか。
+    /// `renamed_acl_writer` の受理条件・関数 DDL と同居したときに閉じる条件・[`Self::ddl_removed`] が同じ式を使う（1 か所）。
+    pub(crate) fn ddl_acl_writer_marks(&self) -> bool {
+        self.ddl_renamed()
+            || self.ddl_column_renamed()
+            || self.ddl_column_dropped()
+            || self.ddl_recreated()
     }
 
     /// 対象テーブルへの書き込みを記録する（読み取りの `written_tables` 判定用に

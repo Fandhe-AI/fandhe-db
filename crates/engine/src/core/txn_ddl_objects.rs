@@ -21,6 +21,7 @@
 //! 同じ Tx の採番は共有メモリでなく Tx カーソル（`storage::txn_sequence`）で行い、COMMIT でだけ状態行へ書き戻す。
 //! ROLLBACK・失敗・期限切れ・接続断では共有の現在値は変わらない。
 
+use super::txn_ddl::RecreatedKind;
 use super::{EngineCore, ParsedSql};
 use crate::catalog::ViewCheckOption;
 use crate::policy::PolicyContext;
@@ -69,6 +70,7 @@ pub(super) fn view_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
         || txn.ddl_removed()
         || txn.ddl_renamed()
         || txn.ddl_column_renamed()
+        || txn.ddl_recreated()
         || txn.ddl_schema_changed()
 }
 
@@ -175,7 +177,13 @@ impl EngineCore {
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
                 let outcome = crate::sql::ddl::execute_create_view_in_txn(write_txn, stmt)?;
                 // Issue #3549: 同じ Tx で消した名前の再作成は厳格側へ倒す（`reuses_dropped_name`）。
-                let reused = self.reuses_dropped_name(txn, stmt.name())?;
+                let mut reused = self.reuses_dropped_name(txn, stmt.name())?;
+                // Issue #3784: 確定済みのビューを消して作り直す形は結線済み（`recreated`）として受理する。
+                let recreated = reused
+                    && self.recreate_is_wired(txn, stmt.name(), RecreatedKind::View, in_schema)?;
+                if recreated {
+                    reused = false;
+                }
                 if in_schema {
                     // 拡張クエリの Bind が write txn を見ない穴を塞ぐ印（#3607・#3725 と同じ）。
                     txn.mark_schema_relation_created();
@@ -185,6 +193,9 @@ impl EngineCore {
                     }
                 }
                 txn.mark_ddl_done(reused, Vec::new());
+                if recreated {
+                    txn.mark_ddl_recreated();
+                }
                 Ok(SqlOutcome::CreateView(outcome))
             }
             ParsedSql::DropView(stmt) => {
@@ -203,13 +214,8 @@ impl EngineCore {
                     // `IF EXISTS` で対象が無い no-op は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                // Issue #3720: `DROP VIEW` は `DROP TABLE` と同じく、重ね見が消えた名前を「無い」とする `dropped` で
-                // 足りる。ただし CASCADE が matview を道連れにした場合は、`materialized_view_columns` が確定済みカタログ
-                // の古い定義を読むため厳格側（`removed`）に倒す（受け皿は #3693）。
-                let strict = outcome
-                    .cascaded
-                    .iter()
-                    .any(|o| matches!(o, crate::catalog::CascadedObject::MaterializedView { .. }));
+                // matview を道連れにした DROP も `dropped` で足りる。消えた matview は版表の差分に載らず、
+                // 重ね見の `overlay_view_absent` が「無い」を返す（Issue #3786）。
                 if in_schema && !outcome.skipped {
                     // Issue #4020: SCHEMA 配下の DROP は常に厳格側（`removed`）に倒す（#3746 の `DROP TABLE` と同じ）。
                     // ACL・所有者・INSTEAD OF トリガを同じ write txn で消すため、確定済みカタログを読む後続を閉じ、
@@ -217,8 +223,8 @@ impl EngineCore {
                     txn.mark_ddl_done(true, Vec::new());
                     txn.mark_schema_relation_dropped();
                 } else {
-                    txn.mark_ddl_done(!outcome.skipped && strict, Vec::new());
-                    if !outcome.skipped && !strict {
+                    txn.mark_ddl_done(false, Vec::new());
+                    if !outcome.skipped {
                         txn.mark_ddl_dropped();
                     }
                 }
@@ -252,7 +258,18 @@ impl EngineCore {
                     stmt,
                 )?;
                 // Issue #3549: 同じ Tx で消した名前の再作成は厳格側へ倒す（`reuses_dropped_name`）。
-                let reused = self.reuses_dropped_name(txn, stmt.name())?;
+                let mut reused = self.reuses_dropped_name(txn, stmt.name())?;
+                // Issue #3784: 確定済みの SEQUENCE を消して作り直す形は結線済み（`recreated`）として受理する。
+                let recreated = reused
+                    && self.recreate_is_wired(
+                        txn,
+                        stmt.name(),
+                        RecreatedKind::Sequence,
+                        in_schema,
+                    )?;
+                if recreated {
+                    reused = false;
+                }
                 if in_schema {
                     // 拡張クエリの Bind が未修飾名を確定済みカタログで再解決する穴を塞ぐ印（#3607 と同じ）。
                     // 採番は非トランザクションのため、`public` の同名への取り違えは ROLLBACK で戻らない。
@@ -262,6 +279,9 @@ impl EngineCore {
                     }
                 }
                 txn.mark_ddl_done(reused, Vec::new());
+                if recreated {
+                    txn.mark_ddl_recreated();
+                }
                 Ok(SqlOutcome::CreateSequence(outcome))
             }
             ParsedSql::DropSequence(stmt) => {
@@ -288,7 +308,7 @@ impl EngineCore {
                     txn.mark_schema_relation_dropped();
                 } else {
                     // DROP の後の `nextval`・`setval`・`lastval` は write txn を読む（Issue #3779）ため `removed` にしない。
-                    // 同名の再作成は `reuses_dropped_name` が `dropped` を見て厳格側（受け皿 #3784）へ倒す。
+                    // 同名の再作成は `recreate_is_wired` が種類を照合し、一致しない取り直しは厳格側（`removed`）へ倒す。
                     txn.mark_ddl_done(false, vec![id]);
                     txn.mark_ddl_dropped();
                 }

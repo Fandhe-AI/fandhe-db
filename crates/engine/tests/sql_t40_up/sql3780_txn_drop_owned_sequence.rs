@@ -4,7 +4,7 @@
 //!
 //! 比較対象の世界は、同じ DDL を autocommit で先に確定させ、DDL を積まない Tx で同じ文を流す世界。
 //! Tx 内の世界は、結果・タグ・SQLSTATE・文言が比較対象の世界と一致し、巻き戻しと COMMIT の後の状態も揃う。
-//! 残す拒否（matview の道連れ〔#3786〕・SCHEMA 配下〔#3693・#3700〕・同名の再作成〔#3784〕・
+//! 残す拒否（matview の道連れ〔#3786〕・SCHEMA 配下〔#3693・#3700〕・種類の違う取り直し・
 //! 自動名の取り直し〔#3785〕）は固定文言の `0A000` である。
 
 use engine::core::EngineCore;
@@ -131,7 +131,7 @@ fn world(label: &str) -> (EngineCore, CleanupGuard) {
     (core, g)
 }
 
-/// 採番の probe（`INSERT ... VALUES (nextval(..)) RETURNING`。`SELECT nextval` は未対応のため）。
+/// 採番の probe（`INSERT ... VALUES (nextval(..)) RETURNING`）。
 fn probe(id: i64, seq: &str) -> String {
     format!(
         "INSERT INTO p (id, n) VALUES ({id}, nextval('{seq}')) RETURNING n USING OPERATION_ID 'op-{id}'"
@@ -521,7 +521,7 @@ fn generation_reuse_does_not_leak_after_rollback() {
 }
 
 /// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。
-// tracked: #3786, #3693, #3784, #3785
+// tracked: #3693
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn only_this_form_changes_the_mark() {
@@ -535,14 +535,17 @@ fn only_this_form_changes_the_mark() {
     );
     let mut shown = Vec::new();
     for ddls in [
+        // matview を道連れにする CASCADE は受理する（Issue #3786）。
         vec!["DROP TABLE sq CASCADE"],
         vec!["DROP TABLE s.t, plain"],
         vec!["DROP TABLE s.t"],
+        // 暗黙 SEQUENCE の自動名が取り直す形は受理する（Issue #3785）。
         vec![
             "DROP TABLE bq",
             "CREATE TABLE bq (id BIGSERIAL PRIMARY KEY)",
         ],
-        vec!["DROP TABLE bq", "CREATE SEQUENCE bq_id_seq"],
+        // 所有 SEQUENCE の名前の同じ種類の作り直しは Issue #3784 で受理した。種類の違う取り直しは閉じたまま。
+        vec!["DROP TABLE bq", "CREATE VIEW bq_id_seq AS SELECT id FROM p"],
     ] {
         let mut s = ddl_session();
         let mut txn = core.new_session_transaction();
@@ -555,6 +558,11 @@ fn only_this_form_changes_the_mark() {
         let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
     }
     for (d, r) in &shown {
-        assert!(r.starts_with("0A000"), "{d}: {r}");
+        // 暗黙 SEQUENCE の自動名の取り直し（BIGSERIAL の作り直し）と、`DROP TABLE sq CASCADE`（matview を道連れにする形）が受理側。
+        if d.contains("BIGSERIAL") || d == "DROP TABLE sq CASCADE" {
+            assert!(!r.starts_with("0A000"), "{d}: {r}");
+        } else {
+            assert!(r.starts_with("0A000"), "{d}: {r}");
+        }
     }
 }

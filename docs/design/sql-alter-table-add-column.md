@@ -96,7 +96,9 @@ ALTER TABLE <table> ADD COLUMN <column> <type>
   未解決の場合があるため write txn 内の再検証と読み出し時の拒否で担保する）。`CREATE TABLE` の
   列 DEFAULT にも波及する。配列 DEFAULT を持つカタログは旧バイナリでは読み込めない。HTTP（NoSQL）の
   `alter_table.add_column` は配列型を受け付けないため対象外。
-- 予約列名（`id`・`tenant_id`・`visibility`。ASCII の大文字小文字を無視）は
+- `id` は #3800 以降、構文段では拒否せず実行段で判定する（権限・存在確認の後、`IF NOT EXISTS` の skip より前）。
+  従来方式・移行済みの表だけ `42601`、採番方式の表では通常の列として受理する（カタログ層にも同じ最下層ガード）。
+- 予約列名（`tenant_id`・`visibility`。ASCII の大文字小文字を無視）は
   `CREATE TABLE`（Issue #899）の列定義と同じく構造検証段階で `42601` 拒否する
   （`sql::parser` が疑似列・RLS 内部列として扱う名前を DDL で隠蔽させない）。
   カタログを参照しない判定のため、権限ゲートより前に置いても存在オラクルにならない。

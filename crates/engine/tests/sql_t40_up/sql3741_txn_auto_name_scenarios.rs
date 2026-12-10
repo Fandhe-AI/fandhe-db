@@ -308,11 +308,10 @@ const TENANT_PROBES: [&str; 10] = [
     "SELECT nextval('hidden.q')",
 ];
 
-/// 越境（Issue #3741）: alice の取り直しの形（`DROP VIEW` → SERIAL の表、`DROP COLUMN` → `ADD COLUMN` の SERIAL）の後の文は、
+/// 越境（Issue #3741・#3785）: alice の取り直しの形（`DROP VIEW` → SERIAL の表、`DROP COLUMN` → `ADD COLUMN` の SERIAL）の後の文は、
 /// bob・carol（同じキーの行・SCHEMA の同名表・public の同名ビュー）の有無で応答（件数・タグ・SQLSTATE・文言）が変わらず、
 /// 他テナントの SCHEMA を指す文は誰も持たない世界と同じ `3F000`（`to_string()` まで）になる。値は絶対値で固定する。
 #[test]
-// tracked: #3693
 fn retake_responses_do_not_depend_on_other_tenants() {
     let base_expect = [
         ids(&[10, 11]),
@@ -326,10 +325,8 @@ fn retake_responses_do_not_depend_on_other_tenants() {
         schema_missing("vault"),
         schema_missing("hidden"),
     ];
-    let mut strict_expect = vec![strict(); 5];
-    strict_expect.extend_from_slice(&base_expect[5..]);
     for (name, ddl, tx_expect) in [
-        ("view-then-serial", VIEW_THEN_SERIAL, &strict_expect),
+        ("view-then-serial", VIEW_THEN_SERIAL, &base_expect.to_vec()),
         ("dropcol-addcol", DROPCOL_ADDCOL, &base_expect.to_vec()),
     ] {
         let mut seen: Vec<(Vec<Resp>, Vec<Resp>)> = Vec::new();
@@ -392,7 +389,7 @@ fn retake_writes_and_visibility_stay_inside_the_tenant() {
         vec![undefined("x"); 3],
         "uncommitted table"
     );
-    assert_eq!(a.q("UPDATE u SET body = 'z'"), strict());
+    assert_eq!(a.q("UPDATE u SET body = 'z'"), Resp::Affected(2));
     assert_eq!(a.q("ROLLBACK"), Resp::Done("Rollback".into()));
     assert_eq!(
         observers(&core, "SELECT id FROM x_n_seq"),
@@ -473,10 +470,9 @@ fn retake_writes_and_visibility_stay_inside_the_tenant() {
     }
 }
 
-/// 巻き戻し（Issue #3741）: 取り直しの前の SAVEPOINT へ `ROLLBACK TO` すると旧い名前・SEQUENCE が戻る。Tx の中・COMMIT の後の
-/// autocommit のどちらでも、何もしなかった世界と同じ応答・同じ採番になり、戻した後に積み直すと再び固定文言の `0A000`。
+/// 巻き戻し（Issue #3741・#3785）: 取り直しの前の SAVEPOINT へ `ROLLBACK TO` すると旧い名前・SEQUENCE が戻る。Tx の中・COMMIT の後の
+/// autocommit のどちらでも、何もしなかった世界と同じ応答・同じ採番になり、戻した後に積み直しても後続文は受理される。
 #[test]
-// tracked: #3693
 fn rollback_to_before_retake_restores_names_and_sequences() {
     let probes = [
         "SELECT id FROM x_n_seq",
@@ -536,7 +532,7 @@ fn rollback_to_before_retake_restores_names_and_sequences() {
         assert_eq!(after, pristine, "{name}");
         assert_eq!(dump_of(&core, "alice"), dump_of(&core0, "alice"), "{name}");
     }
-    // 戻した後の積み直しは再び厳格側。
+    // 戻した後の積み直しでも受理される。
     let (core, _g) = fixture("t3741-RB2", false);
     let mut a = Sess::new(&core, "alice");
     a.q("BEGIN");
@@ -549,8 +545,7 @@ fn rollback_to_before_retake_restores_names_and_sequences() {
     for d in VIEW_THEN_SERIAL {
         assert!(matches!(a.q(d), Resp::Done(_)));
     }
-    assert_eq!(a.q("SELECT id FROM u"), strict());
-    // DDL の後の SAVEPOINT へ戻っても厳格側のまま（取り直しは巻き戻っていない）。
+    assert_eq!(a.q("SELECT id FROM u"), ids(&[10, 11]));
     assert_eq!(a.q("ROLLBACK TO s0"), Resp::Done("Rollback".into()));
     assert_eq!(a.q("SELECT id FROM u"), ids(&[10, 11]));
 }
@@ -612,12 +607,11 @@ fn rollback_leaves_no_stale_generation_for_other_connections() {
     }
 }
 
-/// 入口（Issue #3741）: 取り直しで厳格側（`removed`）になった Tx の拡張クエリ（Execute）・`COPY FROM STDIN`・`COPY TO STDOUT`・
-/// `EXPLAIN` は固定文言の `0A000`、Describe だけは受理（スキーマの記述だけで行を読まない）。同じ DDL を自動コミットで
-/// 確定した世界（DDL を積んでいない Tx）では、拡張クエリは行を返し、COPY・EXPLAIN は受理される。
+/// 入口（Issue #3741・#3785）: 取り直しの後の Tx の拡張クエリ（Execute）・Describe・`COPY FROM STDIN`・`COPY TO STDOUT`・
+/// `EXPLAIN` は、同じ DDL を自動コミットで確定した世界（DDL を積んでいない Tx）と同じ応答になる。暗黙 Tx（複数文メッセージ）は
+/// 取り直しの後の参照を含めて確定する。
 #[test]
-// tracked: #3693
-fn entries_are_strict_after_retake_and_accepted_in_the_autocommit_world() {
+fn entries_are_accepted_after_retake_and_match_the_autocommit_world() {
     let explain = Resp::Done(
         "Explain(QueryResult { columns: [Computed { name: \"QUERY PLAN\", ty: Some(Text) }], rows: [ResultRow { id: 0, score: 0.0, cells: [Text(\"scalar_plan: plain_scan\")] }, ResultRow { id: 0, score: 0.0, cells: [Text(\"access_path: full_scan\")] }] })"
             .into(),
@@ -633,34 +627,30 @@ fn entries_are_strict_after_retake_and_accepted_in_the_autocommit_world() {
             a.guarded(|s| s.q("EXPLAIN SELECT id FROM u")),
         ]
     };
+    let want = vec![
+        ids(&[10, 11]),
+        Resp::Done("Described".into()),
+        Resp::Affected(1),
+        Resp::Affected(2),
+        explain,
+    ];
     let (core, _g) = fixture("t3741-EN", false);
     let mut a = Sess::new(&core, "alice");
     a.q("BEGIN");
     for d in VIEW_THEN_SERIAL {
         assert!(matches!(a.q(d), Resp::Done(_)));
     }
-    let described = Resp::Done("Described".into());
-    assert_eq!(
-        observe(&mut a),
-        vec![strict(), described.clone(), strict(), strict(), strict()]
-    );
-    // 暗黙 Tx（複数文メッセージ）: 取り直しの後の参照で全体が巻き戻る。取り直しだけなら確定する。
+    assert_eq!(observe(&mut a), want);
+    // 暗黙 Tx（複数文メッセージ）: 取り直しの後の参照を含めて確定する。
     let (core, _g) = fixture("t3741-IM", false);
     let (rs, committed) = Sess::new(&core, "alice").implicit(&[
         VIEW_THEN_SERIAL[0],
         VIEW_THEN_SERIAL[1],
         "SELECT id FROM u",
     ]);
-    assert!(!committed);
-    assert_eq!(rs[2], strict());
+    assert!(committed);
+    assert_eq!(rs[2], ids(&[10, 11]));
     assert!(matches!(rs[0], Resp::Done(_)) && matches!(rs[1], Resp::Done(_)));
-    assert_eq!(
-        Sess::new(&core, "alice").auto("SELECT id FROM x_n_seq"),
-        ids(&[10, 11]),
-        "rolled back as a whole"
-    );
-    let (rs, committed) = Sess::new(&core, "alice").implicit(VIEW_THEN_SERIAL);
-    assert!(committed && rs.len() == 2);
     assert_eq!(
         Sess::new(&core, "alice").auto("SELECT id FROM x_n_seq"),
         Resp::Err("42P01", "undefined table: x_n_seq".into())
@@ -670,22 +660,15 @@ fn entries_are_strict_after_retake_and_accepted_in_the_autocommit_world() {
     setup_as(&core, "alice", VIEW_THEN_SERIAL);
     let mut a = Sess::new(&core, "alice");
     a.q("BEGIN");
-    assert_eq!(
-        observe(&mut a),
-        vec![
-            ids(&[10, 11]),
-            described,
-            Resp::Affected(1),
-            Resp::Affected(2),
-            explain
-        ]
-    );
+    assert_eq!(observe(&mut a), want);
 }
 
 /// 消す側（VIEW・TABLE・INDEX・SEQUENCE・CASCADE で消えたビュー・制約）× 取り直す側（CREATE TABLE の SERIAL・IDENTITY、
 /// ADD COLUMN、複数アクション、列名が重ならない形、明示名の表・索引・制約、RENAME）の表。各組で、DDL 各文の応答は自動コミットで
 /// 先に確定した世界と同じ、後続文は表の判定（`S` = 固定文言の `0A000`、`A` = 受理で行 10・11）、Tx を COMMIT した後の
 /// カタログ（論理ダンプ）は基準世界と一致し、厳格側で ROLLBACK した後は何も残らない。
+/// 同じ種類の作り直し（表 → 表・ビュー → 索引）は Issue #3784 で、自動名の取り直し（0〜4 列）は Issue #3785 で受理した（`A`）。
+/// 残る `S`（6・7・9 列）は種類の違う明示名の取り直し・`DROP SEQUENCE` の後の `CREATE INDEX`・`RENAME` で、受け皿は #3693。
 /// 選ばなかった組: `RENAME` を消す側にする形（`removed` で、常に `S`。#3552 の既存テスト）。
 #[test]
 // tracked: #3693
@@ -775,11 +758,11 @@ fn drop_side_by_retake_side_table() {
     ];
     // 行 = 消す側、列 = 取り直す側（TAKERS の順）。
     const VERDICT: [&str; 6] = [
-        "SSSSSASSAS",
-        "SSSSSASAAS",
-        "SSSSSASAAS",
-        "SSSSSASSAS",
-        "SSSSSASSAS",
+        "AAAAAASAAS",
+        "AAAAAAAAAS",
+        "AAAAAASAAS",
+        "AAAAAASSAS",
+        "AAAAAASAAS",
         "AAAAAAAAAA",
     ];
     for (vi, (vn, vpre, vdrop)) in VICTIMS.iter().enumerate() {
@@ -857,10 +840,9 @@ fn drop_side_by_retake_side_table() {
 
 /// 越境の行（Public・Private）: 従来方式の表 `lg` に alice・bob・carol の Public・Private の行が同じ id 空間に在るとき、
 /// 取り直しを積んだ alice の読み取りは自分の行と他テナントの Public 行（RLS-10 の読み取り規則）だけで、bob・carol の Private 行は
-/// 読めない。書き込みは自分の行だけに及び、他テナントの Public・Private の行は書き換わらず消えない（id の指定を含む）。厳格側（`DROP VIEW` → SERIAL）は固定文言の `0A000`、受理される形（`DROP COLUMN` → `ADD COLUMN`）は
-/// 基準世界と同じ。COMMIT した後も bob・carol の行は変わらない。
+/// 読めない。書き込みは自分の行だけに及び、他テナントの Public・Private の行は書き換わらず消えない（id の指定を含む）。
+/// `DROP VIEW` → SERIAL・`DROP COLUMN` → `ADD COLUMN` のどちらも基準世界と同じ（Issue #3785）。COMMIT した後も bob・carol の行は変わらない。
 #[test]
-// tracked: #3693
 fn retake_does_not_touch_other_tenants_public_and_private_rows() {
     let probes = [
         "SELECT id, v FROM lg ORDER BY id",
@@ -888,7 +870,7 @@ fn retake_does_not_touch_other_tenants_public_and_private_rows() {
         Resp::Affected(2),
     ];
     for (name, ddl, tx_expect) in [
-        ("view-then-serial", VIEW_THEN_SERIAL, vec![strict(); 6]),
+        ("view-then-serial", VIEW_THEN_SERIAL, base_expect.to_vec()),
         ("dropcol-addcol", DROPCOL_ADDCOL, base_expect.to_vec()),
     ] {
         let (core, _g) = fixture_with("t3741-LG0", true, true);
@@ -905,31 +887,19 @@ fn retake_does_not_touch_other_tenants_public_and_private_rows() {
             assert!(matches!(b.q(d), Resp::Done(_)), "{name}: {d}");
         }
         assert_eq!(b.each(&probes), tx_expect, "{name} tx");
-        // 書き込みを COMMIT しても bob・carol の行は変わらない（受理される形のみ書ける）。
-        if name == "dropcol-addcol" {
-            assert_eq!(b.q("UPDATE lg SET v = 99"), Resp::Affected(2));
-            assert_eq!(b.q("DELETE FROM lg WHERE id = 1"), Resp::Affected(1));
-            assert_eq!(b.q("COMMIT"), Resp::Done("Commit".into()));
-            assert_eq!(
-                b.auto("SELECT id, v FROM lg ORDER BY id"),
-                own(&[(2, 99), (4, 400), (6, 600)])
-            );
-        } else {
-            assert_eq!(b.q("ROLLBACK"), Resp::Done("Rollback".into()));
-        }
-        // bob・carol の自分の行は変わらず、alice の Private 行（id 2）は見えない。alice の Public 行（id 1）は、
-        // 受理される形で alice が消した後は見えず、そうでなければ他テナントの Public 行として見える。
-        let (bob, carol) = if name == "dropcol-addcol" {
-            (
-                own(&[(3, 300), (4, 400), (6, 600)]),
-                own(&[(4, 400), (5, 500), (6, 600)]),
-            )
-        } else {
-            (
-                own(&[(1, 10), (3, 300), (4, 400), (6, 600)]),
-                own(&[(1, 10), (4, 400), (5, 500), (6, 600)]),
-            )
-        };
+        // 書き込みを COMMIT しても bob・carol の行は変わらない。
+        assert_eq!(b.q("UPDATE lg SET v = 99"), Resp::Affected(2));
+        assert_eq!(b.q("DELETE FROM lg WHERE id = 1"), Resp::Affected(1));
+        assert_eq!(b.q("COMMIT"), Resp::Done("Commit".into()));
+        assert_eq!(
+            b.auto("SELECT id, v FROM lg ORDER BY id"),
+            own(&[(2, 99), (4, 400), (6, 600)])
+        );
+        // bob・carol の自分の行は変わらず、alice の Private 行（id 2）は見えず、alice が消した Public 行（id 1）も見えない。
+        let (bob, carol) = (
+            own(&[(3, 300), (4, 400), (6, 600)]),
+            own(&[(4, 400), (5, 500), (6, 600)]),
+        );
         assert_eq!(
             Sess::new(&core2, "bob").auto("SELECT id, v FROM lg ORDER BY id"),
             bob,

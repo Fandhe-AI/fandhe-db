@@ -1178,7 +1178,7 @@ fn held_cursor_closure_rejects_only_definitions_whose_dependencies_cannot_be_lis
             "view body outside the allowed shape",
             |s| {
                 mk_table(s, "t1");
-                put_view(s, "r", "t1", "SELECT a + 1 FROM t1");
+                put_view(s, "r", "t1", "SELECT nosuchfn(a) FROM t1");
             },
             "invalid stored view body",
         ),

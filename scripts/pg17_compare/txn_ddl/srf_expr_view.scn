@@ -1,0 +1,49 @@
+# INSERT ... SELECT の内側の generate_series と、FROM の関数の外側の式項目、式つき列のビュー（#3799）。
+Q CREATE TABLE src (id int PRIMARY KEY, v int)
+Q INSERT INTO src VALUES (1, 1), (2, 2)
+Q CREATE TABLE dst (a bigint, b int)
+Q SELECT * FROM generate_series(1, 3)
+Q SELECT 10 + g, g FROM generate_series(1, 2) AS g
+Q SELECT g FROM generate_series(1, 5, 2) AS g
+Q SELECT g FROM generate_series(3, 1, -1) AS g
+Q SELECT g FROM generate_series(1, 2::bigint) AS g
+Q SELECT * FROM generate_series(1, 5, 0)
+Q INSERT INTO dst SELECT 10 + g, g FROM generate_series(1, 2) AS g
+Q SELECT a, b FROM dst ORDER BY a
+Q CREATE VIEW sv AS SELECT id + 300 AS id, v FROM src
+Q SELECT id, v FROM sv ORDER BY id
+Q SELECT id FROM sv WHERE id > 301
+Q INSERT INTO dst SELECT id, v FROM sv
+Q SELECT a, b FROM dst ORDER BY a, b
+Q DROP VIEW sv
+Q TRUNCATE dst
+Q BEGIN
+Q CREATE TABLE dst2 (a bigint, b int)
+Q INSERT INTO dst2 SELECT 10 + g, g FROM generate_series(1, 2) AS g
+Q SELECT a, b FROM dst2 ORDER BY a
+Q COMMIT
+Q BEGIN
+Q CREATE TABLE dst3 (a bigint, b int)
+Q INSERT INTO dst3 SELECT 10 + g, g FROM generate_series(1, 2) AS g
+Q ROLLBACK
+Q SELECT a FROM dst3
+Q BEGIN
+Q CREATE TABLE dst4 (a bigint, b int)
+Q SAVEPOINT sp
+Q INSERT INTO dst4 SELECT 10 + g, g FROM generate_series(1, 2) AS g
+Q ROLLBACK TO sp
+Q SELECT a, b FROM dst4
+Q COMMIT
+Q BEGIN
+Q SAVEPOINT sp
+Q CREATE TABLE dst5 (a bigint, b int)
+Q INSERT INTO dst5 SELECT 10 + g, g FROM generate_series(1, 2) AS g
+Q ROLLBACK TO sp
+Q SELECT a, b FROM dst5
+Q ROLLBACK
+Q BEGIN
+Q CREATE VIEW sv2 AS SELECT id + 300 AS id, v FROM src
+Q SELECT id, v FROM sv2 ORDER BY id
+Q INSERT INTO dst SELECT id, v FROM sv2
+Q COMMIT
+Q SELECT id, v FROM sv2 ORDER BY id

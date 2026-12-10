@@ -1,11 +1,11 @@
-//! 同じ Tx で消した関係の名前を、SERIAL・IDENTITY の暗黙 SEQUENCE の自動命名が取り直す形の拒否
-//! （SQL-80・Issue #3741。設計記録: `docs/design/explicit-transaction.md` の「#3741 の実装記録」）の結合テスト。
+//! 同じ Tx で消した関係の名前を、SERIAL・IDENTITY の暗黙 SEQUENCE の自動命名が取り直す形
+//! （SQL-80・Issue #3741・#3785。設計記録: `docs/design/explicit-transaction.md` の「#3741 の実装記録」「#3785 の実装記録」）の
+//! 結合テスト。
 //!
 //! `DROP VIEW`・`DROP TABLE`・`DROP INDEX` を積んだ Tx（`dropped`）で、`CREATE TABLE` の SERIAL・IDENTITY と
-//! `ALTER TABLE ADD COLUMN` の SERIAL・IDENTITY が自動命名した SEQUENCE が消した名前と一致すると、後続の非 DDL 文は
-//! 固定文言の `0A000` になる（確定済みカタログに残る同名の定義・ACL が新しい SEQUENCE の参照に効く fail-open を
-//! 作らない）。名前が重ならない形・UNIQUE／PRIMARY KEY の自動名（関係の名前空間に載らない）は受理のまま固定する。
-//! 拒否の受け皿は #3693（再作成名の参照の受理）。
+//! `ALTER TABLE ADD COLUMN` の SERIAL・IDENTITY が自動命名した SEQUENCE が消した名前と一致しても、後続の非 DDL 文は
+//! `recreated` として write txn 側の ACL・解決で受理し、同じ DDL を確定させた世界（DDL を積まない Tx）と一致する。
+//! 名前が重ならない形・UNIQUE／PRIMARY KEY の自動名（関係の名前空間に載らない）も受理のまま固定する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -15,7 +15,6 @@ use engine::sql::transaction::SessionTransaction;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
-use super::sql3741_txn_auto_name_matrix::STRICT_MSG;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -166,11 +165,35 @@ fn after(
     (rs, f)
 }
 
+/// `after` と同じ fixture・DDL を autocommit で確定させた世界で、DDL を積まない Tx から `follow` を流した応答。
+fn world_after(
+    label: &str,
+    kind: &str,
+    name: &str,
+    precreate: &[&str],
+    create: &[&str],
+    follow: &str,
+) -> Resp {
+    let (core, _g) = new_core(&format!("sql3741-w-{label}"));
+    seed(&core);
+    for p in precreate {
+        setup(&core, "alice", p);
+    }
+    make_victim(&core, kind, name);
+    setup(&core, "alice", &drop_sql(kind, name));
+    for c in create {
+        setup(&core, "alice", c);
+    }
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    run(&core, &mut session, &mut txn, "BEGIN");
+    let f = run(&core, &mut session, &mut txn, follow);
+    run(&core, &mut session, &mut txn, "ROLLBACK");
+    f
+}
+
 #[test]
-// tracked: #3693
-fn create_table_serial_reusing_a_dropped_name_is_strict() {
-    let msg = STRICT_MSG.to_string();
-    assert!(!msg.contains("x_n_seq"), "{msg}");
+fn create_table_serial_reusing_a_dropped_name_matches_the_autocommit_world() {
     for kind in ["view", "table", "index"] {
         for (cname, create) in [
             ("serial", "CREATE TABLE x (n SERIAL PRIMARY KEY, body TEXT)"),
@@ -193,16 +216,23 @@ fn create_table_serial_reusing_a_dropped_name_is_strict() {
                     f,
                 );
                 assert!(rs.iter().all(is_ok), "{kind} {cname}: {rs:?}");
-                assert_eq!(got, Resp::Err(STRICT, msg.clone()), "{kind} {cname}: {f}");
+                let want = world_after(
+                    &format!("ct-{kind}-{cname}"),
+                    kind,
+                    "x_n_seq",
+                    &[],
+                    &[create],
+                    f,
+                );
+                assert!(!matches!(got, Resp::Err(STRICT, _)), "{kind} {cname}: {f}");
+                assert_eq!(got, want, "{kind} {cname}: {f}");
             }
         }
     }
 }
 
 #[test]
-// tracked: #3693
-fn add_column_serial_reusing_a_dropped_name_is_strict() {
-    let msg = STRICT_MSG.to_string();
+fn add_column_serial_reusing_a_dropped_name_matches_the_autocommit_world() {
     for kind in ["view", "table", "index"] {
         for add in [
             "ALTER TABLE x ADD COLUMN n SERIAL",
@@ -219,7 +249,16 @@ fn add_column_serial_reusing_a_dropped_name_is_strict() {
                 "SELECT id FROM u",
             );
             assert!(rs.iter().all(is_ok), "{kind} {add}: {rs:?}");
-            assert_eq!(got, Resp::Err(STRICT, msg.clone()), "{kind} {add}");
+            let want = world_after(
+                &format!("ac-{kind}"),
+                kind,
+                "x_n_seq",
+                &["CREATE TABLE x (id BIGINT PRIMARY KEY)"],
+                &[add],
+                "SELECT id FROM u",
+            );
+            assert_eq!(got, want, "{kind} {add}");
+            assert_eq!(got, Resp::Ok(2), "{kind} {add}");
         }
     }
 }
@@ -227,9 +266,7 @@ fn add_column_serial_reusing_a_dropped_name_is_strict() {
 /// 同じ `ALTER TABLE` で DEFAULT が消える・差し替わる複数アクション（`DROP DEFAULT`・`SET DEFAULT`）でも、
 /// 暗黙 SEQUENCE は残るため名前の取り直しを検出する（所有者で引く）。
 #[test]
-// tracked: #3693
-fn add_column_serial_with_default_changed_in_same_statement_is_strict() {
-    let msg = STRICT_MSG.to_string();
+fn add_column_serial_with_default_changed_in_same_statement_matches_the_autocommit_world() {
     for kind in ["view", "table", "index"] {
         for add in [
             "ALTER TABLE x ADD COLUMN n SERIAL, ALTER COLUMN n DROP DEFAULT",
@@ -244,7 +281,16 @@ fn add_column_serial_with_default_changed_in_same_statement_is_strict() {
                 "SELECT id FROM u",
             );
             assert!(rs.iter().all(is_ok), "{kind} {add}: {rs:?}");
-            assert_eq!(got, Resp::Err(STRICT, msg.clone()), "{kind} {add}");
+            let want = world_after(
+                &format!("acd-{kind}"),
+                kind,
+                "x_n_seq",
+                &["CREATE TABLE x (id BIGINT PRIMARY KEY)"],
+                &[add],
+                "SELECT id FROM u",
+            );
+            assert_eq!(got, want, "{kind} {add}");
+            assert_eq!(got, Resp::Ok(2), "{kind} {add}");
         }
     }
 }
@@ -401,10 +447,9 @@ fn create_only_transaction_is_accepted() {
     run(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
-/// ROLLBACK TO の巻き戻し: 取り直しの前の SAVEPOINT へ戻ると拒否が消え、後の SAVEPOINT では残る。
+/// ROLLBACK TO の巻き戻し: 取り直しの前後どちらの SAVEPOINT へ戻っても、後続文は受理される。前の SAVEPOINT へ戻すと取り直しが巻き戻る。
 #[test]
-// tracked: #3693
-fn savepoint_rollback_restores_or_keeps_the_strict_mark() {
+fn savepoint_rollback_restores_or_keeps_the_recreated_mark() {
     let (core, _g) = new_core("sql3741-savepoint");
     seed(&core);
     make_victim(&core, "view", "x_n_seq");
@@ -435,20 +480,20 @@ fn savepoint_rollback_restores_or_keeps_the_strict_mark() {
         &mut txn,
         "SAVEPOINT after"
     )));
-    assert!(matches!(
+    assert_eq!(
         run(&core, &mut session, &mut txn, "SELECT id FROM u"),
-        Resp::Err(STRICT, _)
-    ));
+        Resp::Ok(2)
+    );
     assert!(is_ok(&run(
         &core,
         &mut session,
         &mut txn,
         "ROLLBACK TO after"
     )));
-    assert!(matches!(
+    assert_eq!(
         run(&core, &mut session, &mut txn, "SELECT id FROM u"),
-        Resp::Err(STRICT, _)
-    ));
+        Resp::Ok(2)
+    );
     assert!(is_ok(&run(
         &core,
         &mut session,
@@ -461,17 +506,17 @@ fn savepoint_rollback_restores_or_keeps_the_strict_mark() {
         &mut txn,
         "SELECT id FROM u"
     )));
-    // 戻した後の積み直しで再び厳格側になる。
+    // 戻した後の積み直しでも受理される。
     assert!(is_ok(&run(
         &core,
         &mut session,
         &mut txn,
         "CREATE TABLE x (n SERIAL PRIMARY KEY)"
     )));
-    assert!(matches!(
+    assert_eq!(
         run(&core, &mut session, &mut txn, "SELECT id FROM u"),
-        Resp::Err(STRICT, _)
-    ));
+        Resp::Ok(2)
+    );
     run(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
@@ -553,9 +598,7 @@ fn rollback_keeps_old_view_and_commit_matches_autocommit_world() {
 
 /// 他テナントの SCHEMA に同名オブジェクトが在っても、alice の判定・応答は変わらない（越境しない）。
 #[test]
-// tracked: #3693
 fn other_tenant_objects_do_not_change_the_verdict() {
-    let msg = STRICT_MSG.to_string();
     for hidden in [false, true] {
         let (core, _g) = new_core(&format!("sql3741-tenant-{hidden}"));
         seed(&core);
@@ -577,7 +620,7 @@ fn other_tenant_objects_do_not_change_the_verdict() {
         }
         assert_eq!(
             run(&core, &mut session, &mut txn, "SELECT id FROM u"),
-            Resp::Err(STRICT, msg.clone()),
+            Resp::Ok(2),
             "hidden={hidden}"
         );
         run(&core, &mut session, &mut txn, "ROLLBACK");

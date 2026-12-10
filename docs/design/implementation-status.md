@@ -3477,6 +3477,95 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）は、SCHEMA 配下の型を作った後の ENUM 型つき `ALTER TABLE` を固定文言の `0A000` のまま閉じる（意図的な安全弁）。
 - テスト: engine `sql3714_txn_enum_alter_type`・`schema_recheck_tests`、wire-server `sql80_txn_object_ddl`。受け皿が #3714 だった拒否固定は更新して注記を外した。記録: `docs/design/explicit-transaction.md`「#3714 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ENUM への変換そのもの（autocommit と同じ制約）、#3823 の ENUM スロットの再計画（#3533）。PG17 の実機照合は未実施。
 
+### #3754 DROP VIEW の前に Parse した TRUNCATE の SQLSTATE を DROP の確定後と揃える（SQL-80 のポインタ。親 #3533）
+
+- 明示 Tx で DROP VIEW の前に Parse した `TRUNCATE <ビュー>` の種別判定を Bind・Execute へ繰り延べ、DROP 確定後の応答（`42P01`・後順位の表）と一致させた。詳細は `docs/design/explicit-transaction.md`。
+
+### #4156 #3713 の最終の監査・設計記録・突合（SQL-80・SQL-40 のポインタ。親 #3713）
+
+- 結線済みの 5 種別（Policy・Privilege・Role・Owner・Trigger）の後続文の受理を読み取りで監査した（head `ffdcc91e`）。P0・P1 は 0 件。P2 は #4151〜#4153 で未実施の変異確認 4 点（Bind 再検査・関数 EXECUTE の拒否集合・COPY の commit 時の再判定・NOT NULL の延期判定の読み取り元）で、受け皿は #3533。
+- 受理した形・結線しない形・判定順・受入基準との対応を `docs/design/explicit-transaction.md`「#3713 のまとめ」へ 1 つにまとめた。関数の DDL の後は #3533 の F3 へ移し、#3713 の子としては残らない。
+- 突合（`scripts/check_issue_closeout.sh 3713`）は終了コード 1（UNTRACKED 20・CLOSED-ONLY 29・CYCLE 1）。親 #3713 へのコメントの投稿と close の判断は承認待ち。
+- `make ci` のターゲット別: `lint-md`・`lint-yaml`・`lint-commits`・`fmt-check`・`rejection-pin-check`・`scripts-test`・`core-api-check`・`sort-determinism-check`・`deny` は pass。`lint-editorconfig` は実行環境で ec バイナリを取得できず未検証。`lint`・`test`・`test-default-build`・`crash-test*`・`change-log-oracle`・`tmp-leak-check`・`simd-codegen-check` は docs のみの変更で時間上限（600 秒）に収まらないため未検証（PR の CI で補う）。
+- コード・テスト・注記の変更なし。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### #3933 拡張クエリの `ON CONFLICT (列)` の索引推論を Bind の段で返す（SQL-49・SQL-80・WIRE-16 のポインタ。親 #3533）
+
+- 判断: PG17 と同じ Bind の段にそろえた。理由と読み取り源の規則・行列は `docs/design/sql-upsert.md`「Issue #3933 追記」、#3853 の記録への後続注記は `docs/design/explicit-transaction.md`。
+- 変更: `EngineCore::check_conflict_inference_at_bind`（inherent 関数の追加のみ。trait 不変）と wire の Bind の呼び出し。Execute の判定は残す。
+- テスト: `sql3933_bind_on_conflict_inference`（engine）、`sql3933_extended_on_conflict_bind_stage`（wire）。`sql3740_txn_drop_constraint` の 2 テストは Bind の段だけを許す形へ締めた。
+- 依存・`unsafe`・CI 構成の変更なし。PG17 実機での追加照合は未検証。
+- 対象外: 未知列の推論対象は `42P10` のまま（PG17 は `42703`。`sql-upsert.md` の Issue #1707 追記で記録済みの差）。
+
+### #3784 DDL 済みの Tx で消した名前の同じ種類の作り直しの後の参照を受理する（SQL-80 のポインタ。親 #3693）
+
+- 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
+- テスト: engine の `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`・`sql3784_inherit`。記録: `docs/design/explicit-transaction.md`「#3784 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う取り直し・改名絡みは #3693、自動名は #3785、matview は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。
+
+### #3785 DDL 済みの Tx で SERIAL・IDENTITY の暗黙 SEQUENCE の自動名が消した名前を取り直す形の後の参照を受理する（SQL-80 のポインタ。親 #3693）
+
+- 自動名の取り直しを `Wired`（`recreated`）と `Strict`（`removed`）に分類。SEQUENCE・表・ビュー・索引の取り直しを受理し、SCHEMA 配下・`renamed`・matview は `removed` のまま。重ね見の `non_table_relations` から SEQUENCE のキーを外し、旧ビューが読める不一致を直した。
+- テスト: engine の `sql3785_matrix` と `sql3741_*`・`sql3720_*`・`sql3780_*` の更新、wire の `sql80_txn_object_ddl`。記録: `docs/design/explicit-transaction.md`「#3785 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う明示名・`RENAME` は #3693、matview の CASCADE は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。PG17 の実機照合は未実施。
+
+### #3800 採番方式の表への `ADD COLUMN id ...`（SERIAL 系を含む）を受理する（SQL-80・TABLE-23・TABLE-24 のポインタ）
+
+- 構文段の `id` の予約を実行段へ移し、従来方式・移行済みの表だけ `42601`、採番方式の表は通常の列として受理する。カタログ層にも最下層ガード。判定は権限・存在確認の後（権限なしは `42501`）。
+- テスト: engine `sql3800_add_column_id_serial`。記録: `docs/design/explicit-transaction.md`「#3800 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: IDENTITY の埋め戻しの差は #3711・#3712。PG17 の実機照合は未実施。
+
+### #3799 INSERT ... SELECT の内側の整数 `generate_series` と式つき列のビュー定義を受理する（SQL-80・SQL-67・TABLE-18 のポインタ。親 #3533）
+
+- 再現の結果、どちらも Tx 固有ではなく autocommit でも同じ未対応だった。FROM の関数の外側の式項目・整数 `generate_series`・式つき列の評価後射影形ビューを実装した。
+- テスト: engine の `sql3799_insert_select_srf_expr_view`・`function_scan` の単体テスト。PG17 照合: `scripts/pg17_compare/txn_ddl/srf_expr_view.scn`。記録: `explicit-transaction.md`「後続の記録（#3799）」・`create-view.md`・`lateral-derived-table.md`。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: ビュー経由の更新（#3691）、`INSERT ... SELECT` の内側の再帰 CTE（#3533）。
+
+### #4196 作り直しの後の参照を暗黙 Tx・psql 形・COPY・EXPLAIN・search_path で固定する（SQL-80 のポインタ。親 #3693）
+
+- 各入口で、作り直した名前（表・ビュー・SEQUENCE・消したビュー名の索引）への参照が、DDL を先に確定させた比較対象の世界と一致することを固定した。fail-open は見つからず、src の変更なし。
+- テスト: engine の `sql4196_entries`・`sql4196_portal`・`sql4196_scope`、wire の `sql4196_txn_recreate_entries`。記録: `explicit-transaction.md`「#4196 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 中断（`57014`）と世代キャッシュは #4197。PG17 の実機照合は未実施。
+
+### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
+
+- 再現の結果、autocommit・Tx のどちらも式の束縛が `0A000` で拒否しており、Tx 固有ではなく単独形が未対応なだけだった。`setval`・`lastval` と同じ専用経路へ足し、値・件数・非トランザクション性を engine・wire のテストで固定した。
+- 記録: `explicit-transaction.md`「#3798 の実装記録」。`nextval` の記録は PG17 の再照合で一致。依存・`unsafe`・公開 API・CI 構成の変更なし。テナントの SCHEMA の修飾名（`'s.q'`）は解決器を通して受理済みで、値と越境（3 テナント）を固定した。対象外: `currval` の単独形・式位置・`$n`・`public.`・組み込み SCHEMA・`pg_temp` の修飾（#4211）、PL/pgSQL 本体での `nextval`（#3763）。
+
+### #4208 明示 Tx で `DROP COLUMN` の後に同名の列を `ADD COLUMN` したときの旧列の列 ACL の fail-open を閉じる（SQL-80・SQL-40 のポインタ。親 #3533）
+
+- 再現: 簡易クエリ・`COPY`・複数アクションの `DROP COLUMN a, ADD COLUMN a`・SCHEMA 配下の表で、旧列 `a` の列 ACL が新しい列へ効いた（autocommit の基準は `42501`）。拡張クエリ・Describe は固定文言の `0A000` で閉じていた。
+- 修正: `DROP COLUMN`（複数アクションの子を含む）に専用の印 `column_dropped` を足し、ACL の読み取り元（`renamed_acl_writer`）を write txn へ切り替える（write txn の列 ACL は DROP が消す）。`column_renamed` は CTAS・ビュー系 DDL を閉じる読み手を伴うため流用しない。`ROLLBACK TO` で戻す。
+- テスト: engine の `sql4208_column_acl_after_drop`（全入口・列の改名との組み合わせ・`ROLLBACK TO`・3 テナント・SCHEMA 配下）。記録: `docs/design/explicit-transaction.md`「#4208 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 切り替えられない組（空の SCHEMA を足した Tx・関数 DDL と同居した Tx）は、`ddl_schema_added_only` から印を除き、#4203 の `acl_writer_marks` へ印を足し、`ddl_removed()` も同じ式（`ddl_acl_writer_marks`）と関数 DDL の同居で真にして固定文言の `0A000` で閉じる。`SET ROLE` した単一セッション（明示・拡張・暗黙 Tx。DDL を流せる主体は ACL を引かない前提の固定を含む）もテストで固定した。
+- 対象外: 拡張クエリ・Describe の ACL の対象の主体（#3533）。
+
+### #4197 作り直しの後の中断（57014）と世代キャッシュの非漏えいを固定する（SQL-80 のポインタ。親 #3693）
+
+- テスト: engine の `sql4197_recreate_cancel`・`sql4197_recreate_ref_cancel`・`sql4197_recreate_cache_reuse`（部品は `sql4197_common`。束ね先 `sql_t40_up`）。記録: `docs/design/explicit-transaction.md`「#4197 の実装記録」。
+- 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 対象外: matview を道連れにする CASCADE の後の作り直しは #3786。HNSW のキャッシュ・種類の違う取り直しは #3533。
+
+### Issue #3786: DDL 済みの Tx で matview を道連れにする DROP TABLE・DROP VIEW の CASCADE の後の参照（SQL-80）
+
+- 変更: matview を道連れにする public の CASCADE の印を `removed` から `dropped` へ。matview への書き込みの読み替え（`42809`）に重ね見ガードを追加し、消えた名前は `42P01`。
+- テスト: engine の `sql3786_matrix`。既存の拒否固定（sql3720・sql3721・sql3780）を受理側へ更新。記録: `docs/design/explicit-transaction.md`「#3786 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 中断の確認点（#3533）、SCHEMA 配下（#3703・#3693）。
+
+### #4003 matview の一意性の有効性の残るテスト（走査の上限超過・稼働中バックアップの複製・拡張クエリの越境）を固定する（TABLE-42 のポインタ。親 #3533・経緯 #3730）
+
+- 実装の欠落は無く、テストのみの追加。本番コード・依存・`unsafe`・公開 API・CI 構成の変更は無い。
+- 走査の上限超過: 上限は差し替えの仕組みが無いため `unique_validity/tests.rs` の単体で固定した。上限ちょうどは通り、1 行超過は固定文言の `CorruptSchema` で失敗し、他文脈の記録と宣言一覧が変わらない。
+- 稼働中バックアップの複製: 複製が元と同じ記録を読み、記録の無い文脈を無効として読み、export 後の書き込みが入らないことを同ファイルで固定した。
+- 拡張クエリの越境: `table42_matview_unique_cross_tenant` に Parse/Bind/Execute の入口の 2 本を追加し、他テナントの実体の有無・重複で観測値（成否・SQLSTATE・文言・確認点の数）が変わらないことを固定した。ロール束縛の入口は今回は選ばなかった。
+- 対象外: なし。
+
+### #4116 gpu_batch テストの clippy エラー 2 件を確かめて解消する（#3603 と同じ事象）
+
+- 再現条件: 既定 feature の `cargo clippy --workspace --all-targets -- -D warnings` のみ。`--all-features`（`make lint`）では出ない。`crates/engine/tests/gpu_batch.rs` の `Xorshift32::next_f32_f16_round_trippable` と `multi_query_fixture_f16_safe` が `dead_code`。使う側が `bench-internals` 限定の `f16_arith_dot_shader` モジュールだけのため。
+- 修正: 2 定義へ使う側と同じ `#[cfg(feature = "bench-internals")]` を付けた（警告の抑止はしていない）。
+- CI: rust-ci と test-bundles の clippy はどちらも `--all-features` で、既定 feature の clippy は CI に無い。
+- テストのみの変更。本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: CI へ既定 feature の clippy を足すこと（別 Issue。起票はユーザー承認待ち）。GPU バッチ検索の挙動の変更は対応しない。
+
 ### #3978 DDL 済みの Tx の結合 DML・データ変更 CTE・ビュー経由の更新の残る拒否を整理し `tracked: #3691` を解消する（SQL-80 のポインタ。親 #3691）
 
 - `crates` 配下の `tracked:` 注記から #3691 を除いた。未対応の形は #3533、他番号（#3784・#3693）は保持、根拠を書ける形は `intentional:` へ付け替えた。`sql3976` の close 済み #3973 も同時に除いた。

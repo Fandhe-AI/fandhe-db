@@ -83,6 +83,9 @@ mod txn_ddl_objects;
 mod txn_matview_ddl;
 mod txn_security_ddl;
 
+// 拡張クエリの Bind の段の `ON CONFLICT (列)` 索引推論（SQL-49・WIRE-16）。
+mod conflict_bind_check;
+
 // INSERT ... SELECT の実行本体（SQL-51・Issue #1733）。
 mod insert_select_exec;
 
@@ -3727,7 +3730,72 @@ fn scalar_index_names_with_expressions(
     names
 }
 
+thread_local! {
+    /// 明示 Tx の拡張クエリの Parse 中だけ立つ。`TRUNCATE <ビュー>` の種別エラー（`42809`）を Parse で確定せず、
+    /// Bind・Execute の時点のカタログで判定し直すための繰り延べ（Issue #3754）。
+    static TRUNCATE_VIEW_KIND_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn truncate_view_kind_deferred() -> bool {
+    TRUNCATE_VIEW_KIND_DEFERRED.with(std::cell::Cell::get)
+}
+
+/// [`truncate_view_kind_deferred`] を区間の間だけ立てる RAII（入れ子は元の値へ戻す）。
+pub(crate) struct TruncateViewKindDeferScope(bool);
+
+impl TruncateViewKindDeferScope {
+    pub(crate) fn enter() -> Self {
+        Self(TRUNCATE_VIEW_KIND_DEFERRED.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for TruncateViewKindDeferScope {
+    fn drop(&mut self) {
+        TRUNCATE_VIEW_KIND_DEFERRED.with(|c| c.set(self.0));
+    }
+}
+
+/// `TRUNCATE` の対象検証で、永続ビュー（重ね見で消えていないもの）も「在る」とみなす照会。
+/// 索引・matview・不在名は従来どおり在るとみなさない（Parse の `42809`・`42P01` が残る）。
+struct ViewAsRelationLookup<'a, L: crate::sql::allowlist::TableLookup> {
+    core: &'a EngineCore,
+    inner: &'a L,
+}
+
+impl<L: crate::sql::allowlist::TableLookup> crate::sql::allowlist::TableLookup
+    for ViewAsRelationLookup<'_, L>
+{
+    fn table_exists(&self, name: &str) -> Result<bool, crate::sql::allowlist::SqlSurfaceError> {
+        if self.inner.table_exists(name)? {
+            return Ok(true);
+        }
+        // 一時表が同名の永続ビューを隠す判定は上の `inner.table_exists` が済ませている（一時表が在れば真）。
+        // `TableLookup::view_definition` は経由しない（DDL 済みの Tx の解析区間でビューの展開の印が立ち、
+        // `check_view_read_shape` が `0A000` にするため。Parse 前の `42809` と同じ応答に保つ）。
+        self.core.try_is_view_overlaid(name)
+    }
+}
+
 impl EngineCore {
+    /// `TRUNCATE` の対象にビューが残っていれば `42809`（Issue #3754）。Parse でビューの種別エラーを繰り延べた文が、
+    /// DROP を巻き戻した後（`ROLLBACK`・`ROLLBACK TO`）にそのまま実行されても行を空にしない fail-closed の安全網。
+    /// 全名を検査してから書き込むため、複数表の一部だけが空になることは無い。判定は write txn の重ね見を含む
+    /// カタログの有無だけで決まり、行・ACL・テナント別の定義に依存しない。
+    fn reject_truncate_view_targets(
+        &self,
+        stmt: &crate::sql::allowlist::ValidatedTruncate,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        for name in &stmt.table_names {
+            // 同じ Tx で作ったビューも拾う。読み取りの失敗は伝播させて拒否する（fail-closed）。
+            if self.try_is_view_overlaid(name)? {
+                return Err(crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
+                    name: name.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// 書き込み先がビューかの分類用に、ビュー定義を重ね見対応で引く（Issue #3720）。同じ Tx で `DROP VIEW`・
     /// `DROP TABLE ... CASCADE` した名前は `None`（= 無い。DDL なしの Tx と同じ `42P01` に揃える）。それ以外は確定済み
     /// カタログを従来どおり引く。判定は write txn のカタログの有無だけで決まり、行・ACL・トリガ・テナント別の定義に
@@ -3736,12 +3804,23 @@ impl EngineCore {
     /// 依らず重ね見のビューの有無を先に引く（同じ Tx で作ったビューを取りこぼさない）。引けないときは
     /// [`Self::view_definition_overlaid`] と同じ（読み失敗は閉じる側の「ビュー」扱い）。
     pub(super) fn is_view_overlaid(&self, name: &str) -> bool {
-        match crate::sql::txn_overlay::overlay_view_exists(&self.storage, name) {
-            Some(exists) => exists,
-            None => self
-                .view_definition_overlaid(name)
-                .map_or(true, |d| d.is_some()),
+        self.try_is_view_overlaid(name).unwrap_or(true)
+    }
+
+    /// [`Self::is_view_overlaid`] の、読み取りの失敗を返す版。
+    /// - 用途: 「ビューなら検査を省く・存在とみなす」向きの呼び出し元は、失敗を `true` に丸めず伝播させる（fail-closed）。
+    /// - エラー: カタログの読み取り失敗（`table_lookup_error` で SQL 表層の契約へ写像）。
+    pub(super) fn try_is_view_overlaid(
+        &self,
+        name: &str,
+    ) -> Result<bool, crate::sql::allowlist::SqlSurfaceError> {
+        if let Some(exists) = crate::sql::txn_overlay::overlay_view_exists(&self.storage, name) {
+            return Ok(exists);
         }
+        Ok(self
+            .view_definition_overlaid(name)
+            .map_err(crate::catalog::table_lookup_error)?
+            .is_some())
     }
 
     /// 書き込み先がビューか（`Some`）を返す。中身の真偽は、DDL 済みの Tx の重ね見の区間で解決し検査する（`true`）か
@@ -3765,6 +3844,20 @@ impl EngineCore {
             return Ok(None);
         }
         self.storage.view_definition(name)
+    }
+}
+
+impl EngineCore {
+    /// matview の定義を、同じ Tx で消えた名前は「無い」として引く（`view_definition_overlaid` の matview 版）。
+    /// 判定できない区間（非表のキーを未走査）は確定済みカタログのまま（fail-closed）。
+    fn matview_definition_overlaid(
+        &self,
+        name: &str,
+    ) -> crate::catalog::Result<Option<crate::catalog::materialized::MaterializedViewDef>> {
+        if crate::sql::txn_overlay::overlay_view_absent(&self.storage, name) {
+            return Ok(None);
+        }
+        self.storage.materialized_view_definition(name)
     }
 }
 
@@ -6890,7 +6983,8 @@ impl EngineCore {
                     // matview（TABLE-42・Issue #1664）も行を直接書けないオブジェクト。表・ビュー・
                     // 索引と名前空間を共有するため、書き込み対象にされたら `42809` へ揃える。
                     // 照会の失敗は「存在しない」と同一視せず、同じ写像で `XX000` にする。
-                    Ok(false) => match self.storage.materialized_view_definition(name) {
+                    // 重ね見が張られた区間で同じ Tx が消した matview は「無い」とする（`42P01` のまま）。
+                    Ok(false) => match self.matview_definition_overlaid(name) {
                         Ok(def) => def.is_some(),
                         Err(lookup_err) => return crate::catalog::table_lookup_error(lookup_err),
                     },
@@ -6916,7 +7010,7 @@ impl EngineCore {
         e: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
         if let crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name } = &e {
-            match self.storage.materialized_view_definition(name) {
+            match self.matview_definition_overlaid(name) {
                 Ok(Some(_)) => {
                     return crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
                         name: name.clone(),
@@ -9151,11 +9245,22 @@ impl EngineCore {
             Some(crate::sql::lexer::Token::Ident(name)) if name.eq_ignore_ascii_case("TRUNCATE")
         );
         if is_truncate_statement {
-            let stmt = crate::sql::allowlist::validate_truncate_tokens(
-                &tokens,
-                &storage_lookup,
-                ledger_mode,
-            )
+            let stmt = if truncate_view_kind_deferred() {
+                crate::sql::allowlist::validate_truncate_tokens(
+                    &tokens,
+                    &ViewAsRelationLookup {
+                        core: self,
+                        inner: &storage_lookup,
+                    },
+                    ledger_mode,
+                )
+            } else {
+                crate::sql::allowlist::validate_truncate_tokens(
+                    &tokens,
+                    &storage_lookup,
+                    ledger_mode,
+                )
+            }
             .map_err(|e| self.reclassify_write_to_view_error(e))?;
             return Ok(ParsedSql::Truncate(stmt));
         }
@@ -9872,6 +9977,18 @@ impl EngineCore {
             )
         };
         let mut implicit_limit: Option<u32> = None;
+        // 組み込みの `generate_series` を FROM に置く内側だけ、FROM の関数呼び出しの検証器へ回す
+        // （ルーチンの集合返却関数は従来どおり拒否。解決・実行段が同名ルーチンの有無を見る）。
+        let series_inner = match crate::sql::function_scan::extract(&inner_tokens)? {
+            Some(parts) if crate::sql::function_scan::is_series_name(&parts.name) => Some(
+                crate::sql::allowlist::validate_function_scan_query(parts, self.nesting_limits)?,
+            ),
+            _ => None,
+        };
+        let validate_inner = |tokens: &[crate::sql::lexer::Token]| match &series_inner {
+            Some(q) => Ok(q.clone()),
+            None => validate_inner(tokens),
+        };
         let query = match validate_inner(&inner_tokens) {
             Ok(q) => q,
             Err(first_err) => {
@@ -10356,7 +10473,7 @@ impl EngineCore {
         {
             return Err(
                 crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
-                    "bind parameters are not supported in setval / lastval",
+                    "bind parameters are not supported in setval / lastval / nextval",
                 ),
             );
         }
@@ -11607,6 +11724,7 @@ impl EngineCore {
                 .map(|(outcome, _base_table)| outcome)
             }
             ParsedSql::Truncate(stmt) => {
+                self.reject_truncate_view_targets(stmt)?;
                 let recheck =
                     crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
                         session,
@@ -13203,6 +13321,7 @@ impl EngineCore {
                 Ok(outcome)
             }
             ParsedSql::Truncate(stmt) => {
+                self.reject_truncate_view_targets(stmt)?;
                 // 最初の書き込み文で writer を取得する（Issue #2400。待機超過は `55P03`。呼び出し元が `Failed` へ遷移）。
                 txn.ensure_writer(ctx)?;
                 let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {
@@ -14982,25 +15101,36 @@ impl EngineCore {
                 // Issue #3695: matview の葉（本文を導出しない）と、集計 SELECT に窓関数をかける経路（本文は集計文）。
                 // 評価後射影形ビュー・具体化 CTE・関数呼び出し FROM・再帰 CTE は従来どおり拒否（fail-closed）。
                 // Issue #3776: 具体化 CTE（本文が `Scan`・`Aggregate`・`RecursiveCte`）も write txn から導出する。
-                ParsedSql::Statement(Statement::BufferedView(v)) => matches!(
-                    (v.origin, v.body.as_ref()),
-                    (
-                        crate::sql::allowlist::BufferedOrigin::View,
-                        Statement::MaterializedView(_)
-                            | Statement::Select(_)
-                            | Statement::Scan(_)
-                            | Statement::Aggregate(_)
-                            | Statement::Join(_)
-                            | Statement::SetOperation(_)
-                            | Statement::ConstSelect(_)
-                    ) | (
-                        crate::sql::allowlist::BufferedOrigin::GroupedWindow,
-                        Statement::Aggregate(_)
-                    ) | (
-                        crate::sql::allowlist::BufferedOrigin::MaterializedCte,
-                        Statement::Scan(_) | Statement::Aggregate(_) | Statement::RecursiveCte(_)
+                ParsedSql::Statement(Statement::BufferedView(v)) => {
+                    // 組み込みの `generate_series` は列を宣言型だけで導き、カタログに触れない。
+                    matches!(
+                        (v.origin, v.body.as_ref()),
+                        (
+                            crate::sql::allowlist::BufferedOrigin::FunctionScan,
+                            Statement::FunctionScan(s)
+                        ) if crate::sql::function_scan::is_series_name(&s.name)
+                    ) || matches!(
+                        (v.origin, v.body.as_ref()),
+                        (
+                            crate::sql::allowlist::BufferedOrigin::View,
+                            Statement::MaterializedView(_)
+                                | Statement::Select(_)
+                                | Statement::Scan(_)
+                                | Statement::Aggregate(_)
+                                | Statement::Join(_)
+                                | Statement::SetOperation(_)
+                                | Statement::ConstSelect(_)
+                        ) | (
+                            crate::sql::allowlist::BufferedOrigin::GroupedWindow,
+                            Statement::Aggregate(_)
+                        ) | (
+                            crate::sql::allowlist::BufferedOrigin::MaterializedCte,
+                            Statement::Scan(_)
+                                | Statement::Aggregate(_)
+                                | Statement::RecursiveCte(_)
+                        )
                     )
-                ),
+                }
                 ParsedSql::Statement(Statement::RecursiveCte(_)) => true,
                 // Issue #3969: データ変更 CTE は表スキーマを write txn から引く（`Read` 主クエリの内側の判定は再帰側が行う）。
                 ParsedSql::DataModifyingCte(_) => true,
@@ -16910,6 +17040,34 @@ impl EngineCore {
             crate::sql::allowlist::Statement::MaterializedView(validated) => {
                 let result = crate::sql::matview::execute_read(read_txn, ctx, &validated)?;
                 Ok(crate::sql::SqlOutcome::Query(result))
+            }
+            // ルーチンの本体は Tx とセッションを要するため、この読み取り専用の経路では実行しない
+            // （`execute_function_scan` が担う）。カタログに触れない組み込みの `generate_series` だけ、
+            // `INSERT ... SELECT` の内側として純粋に評価する。
+            crate::sql::allowlist::Statement::FunctionScan(scan) => {
+                let plan = crate::sql::function_scan::plan(session.udfs(), &scan)?;
+                match plan.source {
+                    crate::sql::function_scan::ScanSource::Series { wide } => {
+                        crate::sql::function_scan::column_metas(&plan)?;
+                        let rows = crate::sql::function_scan::series_cells(
+                            session.udfs(),
+                            &scan,
+                            wide,
+                            limits.max_result_rows(),
+                        )?;
+                        let result = crate::sql::function_scan::result_from_rows(
+                            &plan,
+                            scan.ordinality,
+                            rows,
+                        )?;
+                        Ok(crate::sql::SqlOutcome::Query(result))
+                    }
+                    crate::sql::function_scan::ScanSource::Routine(_) => Err(
+                        crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
+                            "a set-returning function is not supported in this context",
+                        ),
+                    ),
+                }
             }
             _ => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),

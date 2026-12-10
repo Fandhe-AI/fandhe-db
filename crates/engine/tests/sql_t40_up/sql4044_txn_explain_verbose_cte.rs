@@ -405,10 +405,7 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
         (
             "removed",
             &[],
-            &[
-                "DROP TABLE u",
-                "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
-            ],
+            &["DROP TABLE u", "CREATE VIEW u AS SELECT id FROM t"],
             format!("{V}{}", SHAPES[0]),
         ),
         // intentional: docs/design/explicit-transaction.md

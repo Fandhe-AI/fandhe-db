@@ -153,3 +153,72 @@ fn extended_protocol_setval_and_bind_parameters_are_rejected() {
     assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
     read_ready_for_query(&mut stream);
 }
+
+/// `SELECT nextval('<名>')`（Issue #3798）: 列名 `nextval`（別名があれば別名）・bigint の 1 行・`SELECT 1`。
+/// 拡張クエリでも同じ値とタグを返す。
+#[test]
+fn select_nextval_simple_and_extended() {
+    let (core, _guard) = setup();
+    let mut stream = connect(Arc::clone(&core));
+
+    send_simple_query(&mut stream, "SELECT nextval('s')");
+    assert_eq!(
+        read_row_description_with_oids(&mut stream),
+        vec![("nextval".to_string(), 20)]
+    );
+    assert_eq!(read_data_row(&mut stream), vec![Some("1".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    read_ready_for_query(&mut stream);
+
+    send_simple_query(&mut stream, "BEGIN");
+    assert_eq!(read_command_complete(&mut stream), "BEGIN");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "SELECT nextval('s') AS x");
+    assert_eq!(
+        read_row_description_with_oids(&mut stream),
+        vec![("x".to_string(), 20)]
+    );
+    assert_eq!(read_data_row(&mut stream), vec![Some("2".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "ROLLBACK");
+    assert_eq!(read_command_complete(&mut stream), "ROLLBACK");
+    read_ready_for_query(&mut stream);
+
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", "SELECT nextval('s')", 0));
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'1', "expected ParseComplete");
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'2', "expected BindComplete");
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    let (kind, row) = read_message(&mut stream);
+    assert_eq!(kind, b'D', "expected DataRow");
+    assert!(String::from_utf8_lossy(&row).ends_with('3'));
+    let (kind, tag) = read_message(&mut stream);
+    assert_eq!(kind, b'C');
+    assert_eq!(String::from_utf8_lossy(&tag[..tag.len() - 1]), "SELECT 1");
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'Z', "expected ReadyForQuery");
+}
+
+/// `SELECT nextval($1)` は Parse で `0A000`（未実装の形。受理は #4211 で結線する）。拒否は値を消費しない。
+// tracked: #4211
+#[test]
+fn select_nextval_bind_parameter_is_rejected_at_parse() {
+    let (core, _guard) = setup();
+    let mut stream = connect(Arc::clone(&core));
+
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", "SELECT nextval($1)", 0));
+    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'Z', "expected ReadyForQuery");
+
+    send_simple_query(&mut stream, "SELECT nextval('s')");
+    let _ = read_row_description_with_oids(&mut stream);
+    assert_eq!(read_data_row(&mut stream), vec![Some("1".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    read_ready_for_query(&mut stream);
+}

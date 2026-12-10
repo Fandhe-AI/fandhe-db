@@ -1740,7 +1740,7 @@ fn drop_view_cascade_chain_and_matview_cascade() {
     // matview を道連れにする形。
     let mut setup = VIEW_SETUP.to_vec();
     setup.push("CREATE MATERIALIZED VIEW mv AS SELECT id FROM va");
-    let (got, want, _, _) = differential_raw(&Spec {
+    let got = differential(&Spec {
         label: "sql3721-dv-matview",
         setup: &setup,
         session: &[],
@@ -1749,15 +1749,7 @@ fn drop_view_cascade_chain_and_matview_cascade() {
         guard: true,
         dumps: &[],
     });
-    for i in 0..stmts.len() {
-        assert!(
-            got[i].as_ref().is_err_and(|e| e.starts_with("0A000")),
-            "{}: {:?}",
-            stmts[i],
-            got[i]
-        );
-    }
-    assert!(want[3].is_ok() && want[0].is_err(), "oracle: {want:?}");
+    assert!(got[0].is_err() && got[3].is_ok(), "{got:?}");
 }
 
 /// 生存ビュー（自動更新可・不可・INSTEAD OF トリガ付きの SCHEMA 配下のビュー）は、`DROP VIEW`・`DROP TABLE`・

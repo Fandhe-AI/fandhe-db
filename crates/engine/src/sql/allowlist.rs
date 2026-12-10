@@ -16642,17 +16642,12 @@ impl<'a> Parser<'a> {
                 // `IF NOT EXISTS`（TABLE-36、Issue #1633）。列名の直前に置く。
                 let if_not_exists = self.parse_optional_if_not_exists();
                 let column_name = self.expect_ident()?;
-                // 予約列名（`id`／`tenant_id`／`visibility`。ASCII の大文字小文字を
-                // 無視）は `parse_create_table_column` と同じく構造検証段階で拒否する
-                // （`sql::parser` がこれら 3 語を疑似列・RLS 内部列として扱う契約と
-                // 整合させ、DDL でこれらを隠蔽する列を作らせない。fail-closed。
-                // security.md「アクセス制御の不備」対応）。カタログを参照しない
-                // 判定のため権限ゲートより前に置いても存在オラクルにならない。
-                // `check`／`constraint`（Issue #906・#1067）も `CREATE TABLE` と
-                // 同じ予約列名として揃える（同じ列定義を `CREATE TABLE` で再現
-                // できない列を ALTER 経由で作らせない）。
-                if column_name.eq_ignore_ascii_case("id")
-                    || column_name.eq_ignore_ascii_case("tenant_id")
+                // 予約列名（`tenant_id`／`visibility`／`check`／`constraint`。ASCII の大文字小文字を
+                // 無視）は `parse_create_table_column` と同じく構文段で拒否する（RLS 内部列を隠す列や
+                // `CREATE TABLE` で再現できない列を作らせない。fail-closed）。
+                // `id` は行識別方式に依存するため構文段では通し、実行段（`sql::ddl`）が権限・存在確認の後に
+                // 従来方式・移行済みの表だけ 42601 で拒否する（存在オラクルにならない順序）。
+                if column_name.eq_ignore_ascii_case("tenant_id")
                     || column_name.eq_ignore_ascii_case("visibility")
                     || column_name.eq_ignore_ascii_case("check")
                     || column_name.eq_ignore_ascii_case("constraint")
@@ -19735,7 +19730,16 @@ pub(crate) fn classify_view_body_opts(
         None => validate_sql_tokens_with_subquery_ctx(body, lookup, 0)?,
     };
     let mut relations = Vec::new();
-    check_buffered_body_shape(&stmt, lookup, check, &mut relations)?;
+    // 式つき列の本文は、明示した照合（`COLLATE`）を結果列として外側へ運べない（外側の比較が黙ってバイト列順に
+    // 落ちる経路を作らない）。トークンに `COLLATE` があれば拒否する。
+    if matches!(&stmt, Statement::Scan(v) if has_computed_items(v))
+        && body
+            .iter()
+            .any(|t| matches!(t, Token::Ident(n) if n.eq_ignore_ascii_case("COLLATE")))
+    {
+        return Err(body_form_unsupported());
+    }
+    check_buffered_body_shape(&stmt, lookup, check, allow_lateral, &mut relations)?;
     if is_with {
         collect_cte_definition_relations(body, &mut relations)?;
     }
@@ -19907,6 +19911,7 @@ pub(crate) fn check_buffered_body_shape(
     stmt: &Statement,
     lookup: &impl TableLookup,
     check: ViewBodyCheck,
+    allow_computed: bool,
     out: &mut Vec<String>,
 ) -> Result<(), SqlSurfaceError> {
     // Issue #3238: トップレベルの `Scan`／`Aggregate` の組み込み関数だけの式述語は、
@@ -19915,7 +19920,7 @@ pub(crate) fn check_buffered_body_shape(
     let top_policy = match check {
         ViewBodyCheck::Structural | ViewBodyCheck::Resolved => BodyExprPolicy::BuiltinOnly,
     };
-    check_buffered_body_shape_with(stmt, lookup, top_policy, out)
+    check_buffered_body_shape_with(stmt, lookup, top_policy, allow_computed, out)
 }
 
 /// [`check_buffered_body_shape`] の本体。トップレベルの式述語の扱い `top_policy` を引数に取り、
@@ -19924,13 +19929,24 @@ fn check_buffered_body_shape_with(
     stmt: &Statement,
     lookup: &impl TableLookup,
     top_policy: BodyExprPolicy,
+    allow_computed: bool,
     out: &mut Vec<String>,
 ) -> Result<(), SqlSurfaceError> {
     match stmt {
-        // Issue #1796・SQL-34: 本文の `LIMIT` 省略・`LIMIT ALL` は従来どおり `42601`
-        // （ビュー・CTAS・matview の本文の暗黙上限は #1853／#2212 の範囲。受理範囲を広げない）。
-        Statement::Scan(v) if v.limit_implicit => Err(body_form_unsupported()),
-        Statement::Scan(v) => check_body_scan(v, lookup, top_policy, out),
+        // Issue #1796・SQL-34: 本文の `LIMIT` 省略・`LIMIT ALL` は `42601`（暗黙上限は #1853／#2212 の範囲）。
+        // 例外は `CREATE VIEW` の式つき列の本文（`ORDER BY`・`OFFSET` なし）。参照のたびに結果行数上限で評価し、
+        // 超えたら黙って切り詰めず `54000`。
+        Statement::Scan(v)
+            if v.limit_implicit
+                && !(allow_computed
+                    && has_computed_items(v)
+                    && v.order_by.is_empty()
+                    && v.order_keys.is_empty()
+                    && v.offset == 0) =>
+        {
+            Err(body_form_unsupported())
+        }
+        Statement::Scan(v) => check_body_scan(v, lookup, top_policy, allow_computed, out),
         Statement::Aggregate(v) => check_body_aggregate(v, lookup, top_policy, out),
         // Issue #3324（SQL-62 (7)）: 本文として受理するのは、全 CTE 入力が派生表（LATERAL を含む）の
         // 合成名で、JOIN の `LIMIT` を持つ形だけ（[`is_lateral_view_join`]）。利用者 CTE の入力を持つ JOIN は
@@ -20112,10 +20128,35 @@ fn body_form_unsupported() -> SqlSurfaceError {
     SqlSurfaceError::unsupported("view body form is not supported")
 }
 
+/// 本文の `Scan` の射影が、組み込み関数だけの計算式（別名付きの裸の列参照以外）を含むか。
+fn has_computed_items(v: &ValidatedScan) -> bool {
+    match &v.projection {
+        Projection::Items(items) => items.iter().any(|i| {
+            matches!(i, SelectItem::Expr { expr, alias }
+                if !(matches!(expr, Expr::Ident(_)) && alias.is_some()))
+        }),
+        _ => false,
+    }
+}
+
+/// 計算式の射影項目が、組み込み関数だけの式（UDF 呼び出しなし）か。`*` との併用は不可。
+fn computed_items_are_builtin_only(v: &ValidatedScan) -> bool {
+    match &v.projection {
+        Projection::Items(items) => items.iter().all(|i| match i {
+            SelectItem::Column(n) => n != "*",
+            SelectItem::Expr { expr, .. } => {
+                super::udf_call::first_non_builtin_call(expr).is_none()
+            }
+        }),
+        _ => true,
+    }
+}
+
 fn check_body_scan(
     v: &ValidatedScan,
     lookup: &impl TableLookup,
     policy: BodyExprPolicy,
+    allow_computed: bool,
     out: &mut Vec<String>,
 ) -> Result<(), SqlSurfaceError> {
     // Issue #1352: 投影位置のスカラーサブクエリは参照時の本文評価で解決されない
@@ -20135,7 +20176,7 @@ fn check_body_scan(
             )
         }),
         _ => false,
-    };
+    } && !(allow_computed && computed_items_are_builtin_only(v));
     if !v.window_items.is_empty() || v.has_value_subqueries() || computed_items {
         return Err(body_form_unsupported());
     }
@@ -20201,7 +20242,7 @@ fn check_body_set_tree(
 ) -> Result<(), SqlSurfaceError> {
     match tree {
         SetTree::Branch(scan) | SetTree::LimitedBranch(scan) => {
-            check_body_scan(scan, lookup, BodyExprPolicy::Reject, out)
+            check_body_scan(scan, lookup, BodyExprPolicy::Reject, false, out)
         }
         SetTree::AggregateBranch(agg) => {
             check_body_aggregate(&agg.0, lookup, BodyExprPolicy::Reject, out)
@@ -20294,7 +20335,7 @@ fn check_body_subquery(
     let inner = validate_sql_tokens_with_subquery_ctx(inner_tokens, lookup, depth)?;
     match (&inner, scalar) {
         (Statement::Scan(_), _) | (Statement::Aggregate(_), true) => {
-            check_buffered_body_shape_with(&inner, lookup, BodyExprPolicy::Reject, out)
+            check_buffered_body_shape_with(&inner, lookup, BodyExprPolicy::Reject, false, out)
         }
         _ => Err(body_form_unsupported()),
     }
@@ -23092,7 +23133,7 @@ pub(crate) fn validate_alter_sequence_tokens(
     })
 }
 
-/// `SELECT setval(...)`／`SELECT lastval()` の単独形（TABLE-24・Issue #1691）。書き込み txn を伴う
+/// `SELECT setval(...)`／`SELECT nextval(...)`／`SELECT lastval()` の単独形（TABLE-24・Issue #1691）。書き込み txn を伴う
 /// ため、ストレージに触れない `ConstSelect`（#1531）には乗せず、専用の `ParsedSql::SequenceFunction`
 /// として実行する。構造検証のみでカタログを照会しない（不在・種別・範囲は実行段の判定）。
 ///
@@ -23113,15 +23154,25 @@ pub(crate) enum SequenceFnKind {
         value: i64,
         is_called: bool,
     },
+    /// `nextval('<名>')`。
+    Nextval { name: String },
     /// `lastval()`。
     Lastval,
 }
 
 impl ValidatedSequenceFunction {
-    /// 永続状態を書き換えるか（`setval` のみ真）。wire 層が autocommit の commit 成否の分類
+    /// 永続状態を書き換えるか（`setval`・`nextval` が真）。wire 層が autocommit の commit 成否の分類
     /// （`state=may_be_committed` 契約）に使う。
     pub fn writes(&self) -> bool {
-        matches!(self.kind, SequenceFnKind::Setval { .. })
+        matches!(
+            self.kind,
+            SequenceFnKind::Setval { .. } | SequenceFnKind::Nextval { .. }
+        )
+    }
+
+    /// `nextval` か（PL/pgSQL 本体の拒否文言の分岐用）。
+    pub(crate) fn is_nextval(&self) -> bool {
+        matches!(self.kind, SequenceFnKind::Nextval { .. })
     }
 
     /// 結果列名（別名があれば別名、無ければ関数名）。
@@ -23129,6 +23180,7 @@ impl ValidatedSequenceFunction {
         match (&self.alias, &self.kind) {
             (Some(a), _) => a.clone(),
             (None, SequenceFnKind::Setval { .. }) => "setval".to_string(),
+            (None, SequenceFnKind::Nextval { .. }) => "nextval".to_string(),
             (None, SequenceFnKind::Lastval) => "lastval".to_string(),
         }
     }
@@ -23165,20 +23217,22 @@ fn sequence_name_argument(arg: &Token) -> Result<String, SqlSurfaceError> {
     }
 }
 
-/// 先頭が `SELECT setval (` または `SELECT lastval (` か（`core.rs::EngineCore::parse_tokens_in` の
+/// 先頭が `SELECT setval (`・`SELECT lastval (`・`SELECT nextval (` のいずれかか（`core.rs::EngineCore::parse_tokens_in` の
 /// 分岐判定。`ConstSelect` の一般経路へ流さず、専用の検証器で受理か `0A000`／`42601` の拒否に
 /// 倒すために使う）。
 pub(crate) fn is_sequence_function_select(tokens: &[Token]) -> bool {
     matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
         && matches!(
             tokens.get(1),
-            Some(Token::Ident(w)) if w.eq_ignore_ascii_case("setval") || w.eq_ignore_ascii_case("lastval")
+            Some(Token::Ident(w)) if w.eq_ignore_ascii_case("setval")
+                || w.eq_ignore_ascii_case("lastval")
+                || w.eq_ignore_ascii_case("nextval")
         )
         && matches!(tokens.get(2), Some(Token::Punct('(')))
 }
 
 /// [`ValidatedSequenceFunction`] の構造検証本体（TABLE-24・Issue #1691）。受理する形は
-/// `SELECT setval('<名>', <符号付き整数>[, TRUE|FALSE]) [AS <別名>] [;]` と
+/// `SELECT setval('<名>', <符号付き整数>[, TRUE|FALSE]) [AS <別名>] [;]`・`SELECT nextval('<名>') [AS <別名>] [;]` と
 /// `SELECT lastval() [AS <別名>] [;]` だけ。名前は文字列リテラルで、修飾名・引用付きは `0A000`、
 /// 識別子規則違反は `42601`。値は i64 の範囲外が `22003`、小数・文字列は `42601`、`NULL`・`$n`・
 /// 式・キャストは `0A000`。単独形以外（`FROM`・追加項目・演算子等）も `0A000` で拒否し、
@@ -23188,7 +23242,7 @@ pub(crate) fn validate_sequence_function_tokens(
 ) -> Result<ValidatedSequenceFunction, SqlSurfaceError> {
     let not_standalone = || {
         SqlSurfaceError::feature_not_supported(
-            "setval and lastval are only supported as a standalone SELECT",
+            "setval, lastval and nextval are only supported as a standalone SELECT",
         )
     };
     let mut p = Parser::new(tokens);
@@ -23237,6 +23291,23 @@ pub(crate) fn validate_sequence_function_tokens(
             value,
             is_called,
         }
+    } else if func.eq_ignore_ascii_case("nextval") {
+        let name = match p.advance() {
+            Some(arg @ Token::StringLiteral(_)) => sequence_name_argument(arg)?,
+            Some(arg @ Token::Ident(k)) if k.starts_with('#') => sequence_name_argument(arg)?,
+            Some(Token::Param(_)) => return Err(not_standalone()),
+            _ => {
+                return Err(SqlSurfaceError::unsupported(
+                    "nextval requires a sequence name literal",
+                ))
+            }
+        };
+        if !matches!(p.advance(), Some(Token::Punct(')'))) {
+            return Err(SqlSurfaceError::unsupported(
+                "nextval takes exactly one argument",
+            ));
+        }
+        SequenceFnKind::Nextval { name }
     } else if func.eq_ignore_ascii_case("lastval") {
         if !matches!(p.advance(), Some(Token::Punct(')'))) {
             return Err(SqlSurfaceError::unsupported("lastval takes no arguments"));
@@ -28444,7 +28515,18 @@ fn buffered_scan_statement(
     body: Box<Statement>,
     shape: ParsedScanShape,
 ) -> Result<Statement, SqlSurfaceError> {
-    let outer = buffered_scan_outer(shape)?;
+    buffered_scan_statement_with(view_name, body, shape, false)
+}
+
+/// [`buffered_scan_statement`] の本体。`allow_items` が真のときだけ、組み込み関数だけの式項目を外側に許す
+/// （FROM の関数呼び出しの外側。ビュー・CTE の外側は偽のまま `42601`）。
+fn buffered_scan_statement_with(
+    view_name: String,
+    body: Box<Statement>,
+    shape: ParsedScanShape,
+    allow_items: bool,
+) -> Result<Statement, SqlSurfaceError> {
+    let outer = buffered_scan_outer_with(shape, allow_items)?;
     Ok(Statement::BufferedView(ValidatedBufferedView {
         view_name,
         body,
@@ -28457,14 +28539,36 @@ fn buffered_scan_statement(
 /// [`buffered_scan_statement`] の外側部分（行形）の組み立てと検証。データ変更 CTE の主クエリ
 /// （SQL-63・Issue #1876）も本文が `Statement` でない同じ外側を使うため、検証規則をここに共有する。
 fn buffered_scan_outer(shape: ParsedScanShape) -> Result<BufferedOuter, SqlSurfaceError> {
+    buffered_scan_outer_with(shape, false)
+}
+
+/// [`buffered_scan_outer`] の本体（`allow_items` は [`buffered_scan_statement_with`] を参照）。
+/// 式項目はウィンドウ項目・UDF 呼び出し・サブクエリと併用できない。
+fn buffered_scan_outer_with(
+    shape: ParsedScanShape,
+    allow_items: bool,
+) -> Result<BufferedOuter, SqlSurfaceError> {
     if shape.with_ties {
         return Err(SqlSurfaceError::feature_not_supported(
             "WITH TIES is not supported over a view with an aggregate/LIMIT body",
         ));
     }
+    let items_ok = |p: &Projection| match p {
+        Projection::Items(items) => {
+            allow_items
+                && shape.window_items.is_empty()
+                && items.iter().all(|i| match i {
+                    SelectItem::Column(n) => n != "*",
+                    SelectItem::Expr { expr, .. } => {
+                        super::udf_call::first_non_builtin_call(expr).is_none()
+                    }
+                })
+        }
+        _ => true,
+    };
     if !shape.scalar_subquery_items.is_empty()
         || !shape.embedded_scalar_subqueries.is_empty()
-        || matches!(shape.projection, Projection::Items(_))
+        || !items_ok(&shape.projection)
     {
         return Err(SqlSurfaceError::unsupported(
             "a view with an aggregate/LIMIT body supports only column projections, declarative WHERE, ORDER BY, window functions and aggregates",
@@ -30736,7 +30840,7 @@ fn function_scan_statement(
     }));
     let view_name = main_table_name;
     let stmt = match main {
-        MainShape::Scan(shape) => buffered_scan_statement(view_name, body, shape)?,
+        MainShape::Scan(shape) => buffered_scan_statement_with(view_name, body, shape, true)?,
         MainShape::Aggregate(shape) => aggregate_statement_from_resolved(
             shape.table_name,
             super::view::Resolved::Buffered { view_name, body },
@@ -30755,6 +30859,15 @@ fn function_scan_statement(
             detail: "function scan outer query was not a buffered view".to_string(),
         }),
     }
+}
+
+/// `INSERT ... SELECT` の内側に置く FROM の関数呼び出し（`sql::function_scan::extract` の結果）を検証する。
+/// 組み立ては最上位の `SELECT` と同じ [`function_scan_statement`]。
+pub(crate) fn validate_function_scan_query(
+    parts: super::function_scan::FunctionScanParts,
+    limits: crate::nesting_limits::NestingLimits,
+) -> Result<Statement, SqlSurfaceError> {
+    function_scan_statement(parts, limits)
 }
 
 /// [`validate_sql_tokens`]／[`validate_sql_tokens_with_subquery_ctx`] が共有する
@@ -48153,12 +48266,48 @@ mod sequence_function_tests {
     }
 
     #[test]
+    fn nextval_accepts_the_standalone_forms() {
+        let v = parse("select NEXTVAL('s') as x;").unwrap();
+        assert_eq!(v.kind, SequenceFnKind::Nextval { name: "s".into() });
+        assert_eq!(v.column_name(), "x");
+        assert!(v.writes() && v.is_nextval());
+        assert_eq!(
+            parse("SELECT nextval('s')").unwrap().column_name(),
+            "nextval"
+        );
+    }
+
+    /// 未実装の形（修飾名・引用付き・`FROM`・演算子・数値引数）の拒否の固定。受理は #4211 で結線する。
+    /// この検証器は解決器を通さない構文検証で、テナントの SCHEMA の修飾名は呼び出し側が先に書き換えて受理する。
+    // tracked: #4211
+    #[test]
+    fn nextval_unimplemented_forms_map_to_the_setval_codes() {
+        let code = |sql: &str| parse(sql).expect_err(sql).wire_code();
+        assert_eq!(code("SELECT nextval('a.b')"), "0A000");
+        assert_eq!(code("SELECT nextval('\"a\"')"), "0A000");
+        assert_eq!(code("SELECT nextval('s') FROM t"), "0A000");
+        assert_eq!(code("SELECT nextval('s') AS a b"), "0A000");
+        assert_eq!(code("SELECT nextval('s') + 1"), "0A000");
+        assert_eq!(code("SELECT nextval(1)"), "42601");
+    }
+
+    /// 引数の過不足は PostgreSQL 17 でも拒否される形で、構文エラー（`42601`）に写す。
+    #[test]
+    fn nextval_argument_count_errors_are_syntax_errors() {
+        let code = |sql: &str| parse(sql).expect_err(sql).wire_code();
+        assert_eq!(code("SELECT nextval('s', 1)"), "42601");
+        assert_eq!(code("SELECT nextval()"), "42601");
+    }
+
+    #[test]
     fn detection_requires_the_exact_head() {
         for sql in [
             "SELECT setval FROM t",
             "SELECT 1, setval('s', 1)",
             "EXPLAIN SELECT setval('s', 1)",
-            "SELECT nextval('s')",
+            "SELECT 1, nextval('s')",
+            "EXPLAIN SELECT nextval('s')",
+            "SELECT currval('s')",
         ] {
             let tokens = lexer::tokenize(sql).expect("tokenize");
             assert!(!is_sequence_function_select(&tokens), "{sql}");

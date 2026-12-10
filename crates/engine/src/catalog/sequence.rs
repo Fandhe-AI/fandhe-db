@@ -1253,6 +1253,42 @@ pub(crate) fn setval_in_txn(
     Ok(def.id)
 }
 
+/// `nextval('<名>')` の本体。同一 `write_txn` 内で名前の解決（他種別 `WrongObjectKind`・不在
+/// `TableNotFound`。存在情報はテナント非依存）→ 権限（USAGE か UPDATE。偽なら
+/// [`SetvalError::PermissionDenied`]）→ `admit`（セッション状態の受け入れ可否。偽なら
+/// [`SetvalError::SessionFull`]）→ 採番、を行い `(内部 ID, 払い出し値)` を返す。拒否はすべて値を
+/// 消費する前に返る。ROLLBACK してもメモリ上の現在値は戻らない（非トランザクション性）。
+pub(crate) fn nextval_in_txn(
+    allocator: &SequenceAllocator,
+    write_txn: &redb::WriteTransaction,
+    tenant_id: &str,
+    name: &str,
+    acl_role: Option<u64>,
+    admit: impl FnOnce(u64) -> bool,
+) -> std::result::Result<(u64, i64), SetvalError> {
+    validate_relation_key(name)?;
+    let bytes = load_sequence_bytes_in_txn(write_txn, name)?;
+    let def = decode_sequence_def(&bytes)?;
+    if let Some(role) = acl_role {
+        let privs =
+            super::privilege::sequence_privileges_in_txn(write_txn, tenant_id, def.id, &[role])?;
+        if privs & (super::privilege::PRIV_USAGE | super::privilege::PRIV_UPDATE) == 0 {
+            return Err(SetvalError::PermissionDenied);
+        }
+    }
+    if !admit(def.id) {
+        return Err(SetvalError::SessionFull);
+    }
+    let value = allocator.next_value_in_txn(
+        write_txn,
+        tenant_id,
+        def.id,
+        &def.params,
+        def.restart_value,
+    )?;
+    Ok((def.id, value))
+}
+
 /// 内部 ID `id` の SEQUENCE が定義として存在するか（`lastval` の存在確認用。TABLE-24・Issue #1691）。
 /// 名前ではなく ID で引くため、RENAME 後も真で、DROP 後に同名で作り直しても偽になる。走査は
 /// [`MAX_SEQUENCES`] 件で打ち切り、定義 blob の復号失敗は `CorruptSchema`（fail-closed）。
@@ -2490,6 +2526,33 @@ impl Storage {
         })
         .map_err(super::convert_storage_error)?;
         Ok(id)
+    }
+
+    /// `nextval('<名>')` を autocommit で実行する（自前の書き込み txn で [`nextval_in_txn`] を行い commit する）。
+    /// メモリ上の現在値は txn の中で進み、commit に失敗しても戻らない（非トランザクション性）。
+    /// operation_id 台帳は開かない。`(内部 ID, 値)` を返す。
+    pub(crate) fn next_sequence_value(
+        &self,
+        tenant_id: &str,
+        name: &str,
+        acl_role: Option<u64>,
+        admit: impl FnOnce(u64) -> bool,
+    ) -> std::result::Result<(u64, i64), SetvalError> {
+        validate_relation_key(name)?;
+        let write_txn = self
+            .begin_write_txn()
+            .map_err(super::convert_storage_error)?;
+        let out = nextval_in_txn(
+            self.sequence_allocator(),
+            &write_txn,
+            tenant_id,
+            name,
+            acl_role,
+            admit,
+        )?;
+        crate::recovery::commit_boundary::commit(write_txn)
+            .map_err(super::convert_storage_error)?;
+        Ok(out)
     }
 
     /// 内部 ID `id` の SEQUENCE が存在するかをスナップショット読み取りで返す（autocommit の
