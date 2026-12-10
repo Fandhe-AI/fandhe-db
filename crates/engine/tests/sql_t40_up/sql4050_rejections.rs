@@ -259,7 +259,7 @@ fn merge_with_view_target_or_source_stays_fixed_0a000() {
 
 /// 未結線の guarded（権限は Issue #4151 で受理に変わった）の Tx は、受理側の形（結合形・`MERGE`・CTE・素の SELECT・述語形）の全部を、DDL の種類によらず 1 つの固定文言の
 /// `0A000` で拒否する。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
     let forms = [

@@ -291,8 +291,9 @@ fn self_stacked_principals_without_ddl_permission_stop_at_the_create_stage() {
 /// セッションを分けた形（テスト上の形）。運用者相当の主体は簡易クエリ・拡張クエリとも受理する（Issue #3744）。
 /// ACL の対象は付与が無く、同じ Tx の表は確定済みのカタログに無いので `42P01`（簡易は `Failed`、拡張は Tx を
 /// 保つ）で、成功する経路は無い。基準（確定済みの表）では存在する表への `42501` になり、表が見えない分だけ厳しい側。
-/// この Tx で作った表への ACL の対象の受理は #3713 の範囲（`42P01` のまま）。
-// tracked: #3713
+/// この Tx で作った表への ACL の対象の受理は意図的に見送る（`42P01` のまま）。
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn split_sessions_pin_owner_equivalent_and_acl_subjects() {
     let (core, _g) = world("sql3724-split");
