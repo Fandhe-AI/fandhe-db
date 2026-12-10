@@ -310,7 +310,7 @@ fn analyze_effects_match_the_plain_statement_and_roll_back() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3784, #3713
+// tracked: #3784, #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
@@ -329,7 +329,7 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             "EXPLAIN DELETE FROM t USING u WHERE t.id = u.id",
         ),
-        // tracked: #3713
+        // tracked: #3533
         (
             "guarded",
             &[],

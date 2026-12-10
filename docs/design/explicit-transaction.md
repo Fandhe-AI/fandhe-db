@@ -3089,7 +3089,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 - **PR #3594 の対象外 7 との関係**: 対象外 7 の「運用者権限のセッションだけが表を作れ、ACL 照会の対象外なので DML は成功する」は、
   自分で DDL を積む形の簡易クエリにあたり、実測と一致する。旧想定（ACL の対象が同じ Tx の表へ触れる場合の `42501`）は
   セッションを分けた形でしか起こらない。対象にした形が違い、矛盾しない。
-- **残る拒否と受け皿**: 拡張クエリの ACL の対象（`0A000`）は意図的な拒否（「#3818 の実装記録」。運用者権限つきの束縛ロールは #3744 で受理）。DDL の後の `SET ROLE` は #3533。
+- **残る拒否と受け皿**: 拡張クエリの ACL の対象（`0A000`）は #3533 の残件（「#3818 の実装記録」。運用者権限つきの束縛ロールは #3744 で受理）。DDL の後の `SET ROLE` は #3533。
   `sql3551_txn_extended_after_ddl.rs` の `bound_role_extended_statement_after_ddl_is_rejected` の注記を `tracked: #3533` から `tracked: #3696` に付け替えた（本体は変えない）。
 - **PG17 との照合**: 未実施（受け皿 #3698）。
 - **テスト**: `sql3724_bound_role_same_txn_table.rs`（5 本。自分で積む形の運用者相当・DDL 権限なし、セッションを分けた形、基準の ACL の対象、DDL の後の `SET ROLE`）。
@@ -3139,8 +3139,8 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
   | 未束縛（運用者権限の有無を問わない） | 受理 |
   | 運用者権限つきの束縛ロール（`SET ROLE` の後も） | 受理 |
   | 初期ロールの全権限（現在ロール = セッションのロール） | 受理 |
-  | 初期ロールの全権限で `SET ROLE` の後 | 拒否（`0A000`。意図的な拒否。「#3818 の実装記録」） |
-  | ACL の対象 | 拒否（`0A000`。意図的な拒否。「#3818 の実装記録」） |
+  | 初期ロールの全権限で `SET ROLE` の後 | 拒否（`0A000`。#3533 の残件。「#3818 の実装記録」） |
+  | ACL の対象 | 拒否（`0A000`。#3533 の残件。「#3818 の実装記録」） |
   | 現在ロール ID が 0 | 拒否（fail-closed） |
 
 - **監査表（`object_privileges_enforced()` の読み手。DDL 済みの Tx の拡張クエリで、所有者相当の主体が新たに通る経路）**:
@@ -3177,7 +3177,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 - **Parse と Execute の間の割り込み**（`tests/sql3744_acl_change_between_parse_and_execute.rs`。待機上限の経過に依存するので束ねず単独のバイナリ）: DDL 済みの Tx が write txn を保持する間、別セッションの `REVOKE`・`ALTER ROLE` は待機上限の後に `55P03`（`write lock not available: timed out waiting for writer`）で拒否され、所有者相当の拡張クエリは簡易クエリと同じ結果を返す。Tx を閉じた後は確定できる。writer を取る前（DDL の前）に別セッションの REVOKE が確定した場合は、ACL の対象の古い準備済み文は DDL の後に固定文言の `0A000` で通らず、所有者相当の古い準備済み文は ACL を引かないので簡易クエリと同じ結果になる。運用者権限は現在のセッションの属性で、`ALTER ROLE` では外れない。
 - **巻き戻し**: COMMIT、ROLLBACK、DDL の前・後の SAVEPOINT への `ROLLBACK TO`（後の場合は追加した列と行だけが消え `42703` になる）、戻した後の積み直しを、Tx の中と Tx の後の autocommit（絶対値）で固定した。
 - **既存の拒否固定の更新**: 所有者相当の主体のセルを受理（基準と一致）へ書き換え、ACL の対象の拒否は `tracked: #3713` に付け替えた（#3818 で `sql3551`・`sql3723`・`sql3744_owner_equivalent_extended_after_ddl` の 3 本は `intentional:` へ切り替えた）（`sql3551`・`sql3723`・`sql3724`・`sql3737_*`・`sql3738_roles_matrix`・`sql3740_drop_constraint_boundaries`・`sql3741_txn_auto_name_matrix`・`sql3743_roles`）。#3724 の節の「受理への書き換えは #3744」は本節で完了した。
-- **受け皿**: ACL の対象は意図的な拒否（「#3818 の実装記録」）、一時表の経路・再 Parse の入力を持たない文は意図的な拒否（「#3817 の実装記録」の (1)・(3)）、portal の再計画は #3697、DDL の後の `SET ROLE` は #3533。PostgreSQL 17 実機との照合は #3698。
+- **受け皿**: ACL の対象は #3533 の残件（「#3818 の実装記録」）、一時表の経路・再 Parse の入力を持たない文は意図的な拒否（「#3817 の実装記録」の (1)・(3)）、portal の再計画は #3697、DDL の後の `SET ROLE` は #3533。PostgreSQL 17 実機との照合は #3698。
 
 ## #3745 の実装記録（`ALTER COLUMN TYPE` で `$n` の推論型が変わる文と、列が消えた INSERT・UPDATE の現状固定。SQL-80 のポインタ。親 #3697）
 
@@ -3449,7 +3449,7 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
   - 越境: 他テナントの SCHEMA・表の有無で、alice の拡張クエリ（`3F000`）も DDL 権限の無いロールの拒否（`42501`）も変わらない（存在のオラクルにならない）。
 - **変異確認**: `handshake.rs` の合成条件の腕 `Some(p) if p.bootstrapped => p.ddl_flag` を一時的に常に真へ変えると、拒否側・後からの列挙・フラグの独立・越境の 4 テストが落ちる（確認後に戻した）。
 - **テスト**: `crates/wire-server/tests/wire_sql/wire_sql3816_bootstrapped_ddl_flag_extended_after_ddl.rs`。時間に依存せずポート 0・一意な一時 DB で独立しているため、束ね先 `wire_sql` に入れた。
-- **対象外**: ACL の対象の主体の拡張クエリは意図的な拒否（「#3818 の実装記録」）、DDL の後の `SET ROLE`（#3533）。一時表の経路は意図的な拒否（「#3817 の実装記録」の (1)）。
+- **対象外**: ACL の対象の主体の拡張クエリは #3533 の残件（「#3818 の実装記録」）、DDL の後の `SET ROLE`（#3533）。一時表の経路は意図的な拒否（「#3817 の実装記録」の (1)）。
 
 ## #3817 の実装記録（一時表の経路・準備済み文を持たない portal・解決テナント未束縛の Parse の `0A000` を意図的な拒否として記録する。SQL-80 のポインタ。親 #3696）
 
@@ -5712,7 +5712,7 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 
 | 形 | 扱い | 理由 |
 | -- | ---- | ---- |
-| `SET ROLE`・`RESET ROLE` | 意図的な拒否 | 解決・認可が確定済みカタログを自前で読む。未 commit のメンバーシップから切り替える意味論を定義せず、剥奪の後に古いメンバーシップで切り替える fail-open を避ける |
+| `SET ROLE`・`RESET ROLE` | 未対応（#3533 の残件。#4155 で意図的な拒否から改めた） | 解決・認可が確定済みカタログを自前で読む。未 commit のメンバーシップから切り替える意味論を定義せず、剥奪の後に古いメンバーシップで切り替える fail-open を避ける |
 | ビュー経由の書き込み・INSTEAD OF・DO・ルーチン本体 | 意図的な拒否 | #4152 と同じ理由（独自の read txn・確定済みの解決器を読む） |
 | 結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路と、範囲外の混在 | `tracked: #4155` | 兄弟 #4150〜#4152 と同じ受け皿 |
 | `DROP FUNCTION` の後の全後続文（Function） | 閉じたまま（`tracked: #3713`） | 下記 |
@@ -5841,6 +5841,50 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - `intentional`: 評価後射影形（`LIMIT` 付き）のビューを基底にした `WITH CHECK OPTION` は、更新できない基底のため `0A000`。DDL を積まない世界でも同じ（`view_precheck_source_tests` の `check_option_declaration_reads_the_write_txn`）。
 - テスト: `sql_t40_up/sql3826_*`（簡易・拡張・暗黙 Tx をオラクルと比較、`42P16`・`42P17`・`42601`・`42701`・`42P07`、matview の拒否、COMMIT・ROLLBACK・`ROLLBACK TO`、3 テナント）。`sql3750`・`sql3819`・`sql3821_entries` の拒否固定から本文がビューを指す形を外した。
 - 対象外: matview 本文・Describe 未結線の本文（#3533）、`removed` 後・置換後の同 Tx の読み取り（#3693）、関数 DDL の後（#3713）。
+
+## #4155 の整理記録（Tx 内のセキュリティ系 DDL の後の残る拒否と tracked 注記の解消。SQL-80・SQL-40 のポインタ。親 #3713）
+
+親 #3713 を指していた `tracked:` 注記（67 行）と、#4150〜#4154 が受け皿に置いた #4155 の注記（9 行）を 1 件ずつ仕分け、どちらも 0 件にした。
+新しい形は受理しない。挙動・アサーションは変えない（注記とコメントだけ）。
+
+| 仕分け | 内容 |
+| ------ | ---- |
+| 受理済み・拒否の固定なし | 該当なし。注記を外しただけの行は残っていない（拒否を固定している行は `tracked: #3533` へ、`writes_are_accepted` は `intentional: docs/design/rejection-pin-annotation.md` へ付け替えた） |
+| 別の受け皿 | 関数の DDL（`DROP FUNCTION`・`CREATE FUNCTION`）の後は #3533 の F3 へ付け替えた。併記の #3691・#3693・#3784・#3787・#3826 は残し、#3713 だけを外した |
+| 未対応（受け皿 #3533） | 下の「未対応の形」。注記は `tracked: #3533`（併記の相手番号は残した） |
+| 意図的な拒否 | 下の「意図的な拒否」。注記は `intentional: docs/design/explicit-transaction.md` |
+
+併記の close 済み番号は #3696・#3826 で、注記は変えずに残した（受け皿の実体は #3533 の側にある）。
+
+いずれの形も SQLSTATE は `0A000`（同じ Tx で所有者が作った表に対する ACL の対象の `42P01` だけが例外）。簡易クエリ・拡張クエリ（Parse／Bind／Execute）・`COPY` の入口で同じ固定文言を返し、名前・存在・件数を含まない。
+Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTransaction` のまま。
+
+### 未対応の形（受け皿 #3533）
+
+未実装を理由にした拒否で、意図した差ではない（`rejection-pin-annotation.md` の D9 は根拠にならない）。結線すれば受理に変わる。
+
+| 形 | 理由 |
+| -- | ---- |
+| 結線済みの種別だけの Tx での列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路・UDF 呼び出し） | 読み取り元（解決器・ACL・ポリシー・トリガ定義）を write txn にそろえる結線が無い。確定済みカタログで判定する fail-open を避けるため閉じている |
+| 種別の混在（ロール・ポリシー・権限・トリガの組）と、それらと表・SCHEMA・`dropped`・`removed`・改名の DDL の混在 | 許可リスト（`policy_marks_allow`・`acl_catalog_marks_allow_in`・`trigger_marks_allow_in`）と読み取り元の述語（`ddl_acl_writer_wired`・`ddl_trigger_only`・`ddl_acl_catalog_only`）が単一種別の前提で、和では成り立たない |
+| DDL の後の `SET ROLE`・`RESET ROLE` | 未 commit のメンバーシップから切り替える意味論が未定義。#3533 の残件（「#4154 の実装記録」「#3818 の実装記録」も同じ扱い） |
+| ACL の対象の主体の拡張クエリ | ACL 判定の write txn 対応が前提。#3533 の残件（「#3818 の実装記録」） |
+| `CREATE POLICY ... TO <名前付きロール>` | 暫定の制限（`docs/design/row-security-policy-composition.md` の `TO` 句。#2278 が入るまで）。Tx は autocommit と一致させている。受け皿は #3533 |
+
+### 意図的な拒否
+
+| 形 | 理由 |
+| -- | ---- |
+| ビュー経由の書き込み・INSTEAD OF、DO・ルーチン本体 | 「#4152 の実装記録」に意図した差として記録済み（注記は #4152 の既存の `intentional:` を残した） |
+| ACL の対象から、同じ Tx で所有者が作った表が `42P01` になる形 | 存在を見せない安全側の差 |
+
+比較対象との差: PostgreSQL 17 はこれらの形をすべて受理するので既知の差であり、過剰拒否側（fail-closed）に倒している。
+
+### 関数の DDL の後
+
+`Function` の印（`DROP FUNCTION`）と `has_function_ddl`（`CREATE FUNCTION`）の後は受理しない。Tx 対応の UDF refresh が前提で、理由は「#4154 の実装記録」の Function を結線しない理由を参照する。受け皿は #3533 の F3。
+
+本節の対象外: 新しい形の受理（#3713 の他の子）、Function の受理に要る Tx 対応の UDF refresh の Issue（未起票。起票は承認制）、最終の監査と突合は #4156。
 
 ## #3714 の実装記録（Tx 内の ENUM 型を `ALTER COLUMN TYPE` の型に使い、DML の値解決を write txn で固定する。SQL-80・TABLE-19・TABLE-27 のポインタ）
 

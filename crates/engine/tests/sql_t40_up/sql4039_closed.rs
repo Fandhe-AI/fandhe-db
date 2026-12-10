@@ -9,7 +9,7 @@ const FIXED: &str = "this statement is not supported after privilege, policy, ro
 const USAGE: &str = "GRANT USAGE ON SCHEMA s TO rb";
 
 /// 他の DDL・他種別の権限 DDL と混ざった Tx は従来どおり固定文言で閉じる。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn mixed_or_wider_ddl_keeps_the_fixed_rejection() {
     for ddl in [
@@ -34,7 +34,7 @@ fn mixed_or_wider_ddl_keeps_the_fixed_rejection() {
 }
 
 /// 閉じたままの形（結合 DML・データ変更 CTE・CTAS）は USAGE の DDL の後も拒否される。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn unsupported_forms_stay_closed() {
     for sql in [
