@@ -3488,3 +3488,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 突合（`scripts/check_issue_closeout.sh 3713`）は終了コード 1（UNTRACKED 20・CLOSED-ONLY 29・CYCLE 1）。親 #3713 へのコメントの投稿と close の判断は承認待ち。
 - `make ci` のターゲット別: `lint-md`・`lint-yaml`・`lint-commits`・`fmt-check`・`rejection-pin-check`・`scripts-test`・`core-api-check`・`sort-determinism-check`・`deny` は pass。`lint-editorconfig` は実行環境で ec バイナリを取得できず未検証。`lint`・`test`・`test-default-build`・`crash-test*`・`change-log-oracle`・`tmp-leak-check`・`simd-codegen-check` は docs のみの変更で時間上限（600 秒）に収まらないため未検証（PR の CI で補う）。
 - コード・テスト・注記の変更なし。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### #3784 DDL 済みの Tx で消した名前の同じ種類の作り直しの後の参照を受理する（SQL-80 のポインタ。親 #3693）
+
+- 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
+- テスト: engine の `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`・`sql3784_inherit`。記録: `docs/design/explicit-transaction.md`「#3784 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う取り直し・改名絡みは #3693、自動名は #3785、matview は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。
