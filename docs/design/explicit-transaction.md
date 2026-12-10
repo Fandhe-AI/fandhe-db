@@ -6400,6 +6400,16 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **確認のみ**: `core.rs` の SEQUENCE の存在判定のコメント（#3702。重ね見の区間では write txn を正とする）は実装と一致しており変更しない。`ROLLBACK TO` の水位の復元と `dropped` の挙動は本番コードを変えないため、既存の savepoint のテストで足りる。
 - **対象外**: 残る形の受理は #3533（SCHEMA 配下の CASCADE が matview に届く形は #3703）。PG17 の実機照合は未実施。
 
+## #4236 の記録（DDL 済みの Tx の RENAME COLUMN・DROP SEQUENCE・道連れ DROP TABLE・自動名の取り直しの後の参照のテスト。テストのみ。SQL-80 のポインタ。親 #3533）
+
+- 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。比較対象は同じ DDL を autocommit で先に確定させた世界で、絶対値（SQLSTATE・値）も併せて固定する。
+- `sql4236_rename_column_deps`: CHECK・生成列・DEFAULT（`nextval` を含む）・式索引・部分索引・外部キーが新しい列名で働き、旧い列名が `42703`。ポリシーが参照する列の改名は autocommit と同じ `0A000`（意図的な拒否）で、参照しない列の改名は受理される。
+- `sql4236_rename_column_tenants`: 未確定の改名・ROLLBACK の後は bob・carol の応答が変わらず、COMMIT の後は全員が新しい列名を読む。応答に他テナント名が出ない。
+- `sql4236_sequence_followups`: 消した名前は `42P01`（存在の判定が権限より先）、残る SEQUENCE は USAGE の無い主体だけ `42501`。`search_path` の `public`・SCHEMA の解決。範囲外の採番（`2200H`・CYCLE・負の INCREMENT・`setval` の `22003`）。
+- `sql4236_owned_and_retake`: 道連れ DROP の後の `search_path` 解決（USAGE の無い主体を含む）。消した表のポリシー・RLS が取り直した表に効かない。
+- 既存テストで足りる軸: DROP SEQUENCE の中断は `drop_sequence_in_txn_checkpoints_each_fire_and_leave_nothing`、世代の再利用（道連れ DROP TABLE）は `generation_reuse_does_not_leak_after_rollback`、旧 GRANT は `sql3785_matrix`。
+- 対象外: 中断の掃引・世代キャッシュの再利用・入口（拡張クエリ・COPY）・wire-server の psql 形・変異確認・トリガ（SCHEMA 配下の形は #3533 のまま閉じている）は本 PR で固定していない。受け皿は #4236（open）。
+
 ## #4235 の実装記録
 
 matview を道連れにする `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE`（SQL-80 のポインタ。親 #3533。受理は #3786）の後の参照を、5 つの軸で固定した（テストのみ。本番コードの変更なし）。世界は `sql3786_matrix` と同形（`sql4235_common`）で、比較対象は同じ DDL を autocommit で確定させた世界。
