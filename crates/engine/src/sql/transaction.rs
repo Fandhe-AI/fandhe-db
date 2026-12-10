@@ -2488,6 +2488,7 @@ impl<'e> SessionTransaction<'e> {
             && !self.ddl_removed()
             && !self.ddl_renamed()
             && !self.ddl_column_renamed()
+            && !self.ddl_column_dropped()
     }
 
     /// SCHEMA を削除・改名したか、要素つきで作ったか（[`TxnDdlState::schema_reshaped`]）。`Active` 以外では `false`。
@@ -2551,8 +2552,16 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// この Tx が後続の参照を結線していない形の DDL を積んだか（[`TxnDdlState::removed`]）。`Active` 以外では `false`。
+    /// 結線済みの `DROP COLUMN`（[`TxnDdlState::column_dropped`]）と関数 DDL が同居した Tx も真にする（Issue #4208）。
+    /// ACL の読み取り元の切り替え（`renamed_acl_writer`）は関数 DDL と同居すると `None`（確定済みカタログ）を返し、旧列の列 ACL が
+    /// 同名の新しい列へ効くため、この組は後続の非 DDL 文を固定文言の `0A000` で閉じる。関数 DDL は `ROLLBACK TO` で戻らず、
+    /// DROP と関数 DDL のどちらが先でも真になる（安全側）。
     pub(crate) fn ddl_removed(&self) -> bool {
-        matches!(&self.state, TxnState::Active(a) if a.ddl.removed)
+        matches!(
+            &self.state,
+            TxnState::Active(a)
+                if a.ddl.removed || (a.ddl.column_dropped && !a.function_scopes.is_empty())
+        )
     }
 
     /// 対象テーブルへの書き込みを記録する（読み取りの `written_tables` 判定用に
