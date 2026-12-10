@@ -129,6 +129,7 @@ mod sql3784_inherit;
 mod sql3784_matrix;
 mod sql3784_rewind;
 mod sql3784_tenants;
+mod sql3785_matrix;
 mod sql3798_select_nextval;
 mod sql3818_acl_subject_ddl_reachability;
 mod sql3819_txn_replace_view_after_ddl;

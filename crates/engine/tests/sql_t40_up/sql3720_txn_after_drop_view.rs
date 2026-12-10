@@ -1224,12 +1224,11 @@ fn view_named_like_an_implicit_index_leaves_no_old_acl() {
     }
 }
 
-/// SERIAL の暗黙 SEQUENCE 名が消したビュー名と一致する形（Issue #3741）。SEQUENCE はビューと同じ関係の名前空間に
-/// 載るため、Tx では確定済みカタログの旧ビュー定義・ACL が後続文に効かないよう、後続の非 DDL 文は固定文言の
-/// `0A000` にする。後続文なしの COMMIT 後は自動コミットの世界と一致し、旧ビューの GRANT が新しい表の参照に効かない。
+/// SERIAL の暗黙 SEQUENCE 名が消したビュー名と一致する形（Issue #3741・#3785）。後続文は `recreated` で
+/// write txn 側の ACL・解決を使って受理し、COMMIT 後は自動コミットの世界と一致する。旧ビューの GRANT が
+/// 新しい表・SEQUENCE の参照に効かない。
 #[test]
-// tracked: #3693
-fn view_named_like_an_implicit_sequence_is_strict_in_the_txn() {
+fn view_named_like_an_implicit_sequence_matches_the_autocommit_world_in_the_txn() {
     let vname = "sr_id_seq";
     let table_sql = "CREATE TABLE sr (id SERIAL PRIMARY KEY, body TEXT)";
     let mk = |l: &str| {
@@ -1263,7 +1262,7 @@ fn view_named_like_an_implicit_sequence_is_strict_in_the_txn() {
         Resp::Done("CreateTable(CreateTableOutcome)".into()),
         "{vname}"
     );
-    assert!(matches!(&r[3], Resp::Err("0A000", _)), "{:?}", r[3]);
+    assert_eq!(r[3], id_rows(&[1]), "{vname}");
     let r = txn_script(&core, OWN, &["BEGIN", &drop_sql, table_sql, "COMMIT"]);
     assert_eq!(r[3], Resp::Done("Commit".into()), "{vname}");
     for who in [OWN, RR] {
