@@ -3542,9 +3542,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4197_recreate_cancel`・`sql4197_recreate_ref_cancel`・`sql4197_recreate_cache_reuse`（部品は `sql4197_common`。束ね先 `sql_t40_up`）。記録: `docs/design/explicit-transaction.md`「#4197 の実装記録」。
 - 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
 
-### 対象外
+- 対象外: matview を道連れにする CASCADE の後の作り直しは #3786。HNSW のキャッシュ・種類の違う取り直しは #3533。
 
-- matview を道連れにする CASCADE の後の作り直しは #3786。HNSW のキャッシュ・種類の違う取り直しは #3533。
 ### Issue #3786: DDL 済みの Tx で matview を道連れにする DROP TABLE・DROP VIEW の CASCADE の後の参照（SQL-80）
 
 - 変更: matview を道連れにする public の CASCADE の印を `removed` から `dropped` へ。matview への書き込みの読み替え（`42809`）に重ね見ガードを追加し、消えた名前は `42P01`。

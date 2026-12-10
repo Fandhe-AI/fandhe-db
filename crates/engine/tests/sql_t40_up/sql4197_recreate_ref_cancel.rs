@@ -154,11 +154,11 @@ fn index_on_dropped_view_name_select_cancel_sweep() {
             name: "select",
             shape: &INDEX,
             prefix: INDEX_PREFIX,
-            stmt: "SELECT id FROM b WHERE id = 1",
+            stmt: "SELECT id FROM b WHERE x = 5",
             mutates: false,
             first_value_min: None,
         }),
-        (1, 1),
+        (4, 1),
     );
 }
 

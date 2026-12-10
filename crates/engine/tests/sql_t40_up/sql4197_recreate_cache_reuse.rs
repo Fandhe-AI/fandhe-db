@@ -242,7 +242,7 @@ fn commit_binds_the_cache_to_the_new_definition() {
     no_foreign(&got);
 }
 
-/// ケース C: `ROLLBACK TO`。DROP の前へ戻せば基準のまま、DROP の後・CREATE の後へ戻せばその断面が確定する。
+/// ケース C: `ROLLBACK TO`。DROP の前へ戻して COMMIT すれば基準のまま。CREATE の後へ戻した Tx 内の読みは空で、DROP の後へ戻して COMMIT すればその断面（消えたまま）が確定する。
 #[test]
 fn rollback_to_each_point_then_commit() {
     let (core, _g) = world("sql4197-cc");

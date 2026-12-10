@@ -6298,6 +6298,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 - matview を道連れにする CASCADE の後の作り直し: #3786。
 - 種類の違う取り直し・SCHEMA 配下・`RENAME TO` 済みの Tx での取り直し・PG17 実機照合・HNSW のキャッシュ: #3533。
+
 ### #3786 の実装記録（matview を道連れにする DROP TABLE・DROP VIEW の CASCADE の後の参照。SQL-80）
 
 - **印**: public の `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE` が matview を道連れにする形も `dropped` にする（`removed` を外す）。消えた matview は版表の差分に載らず、重ね見の `overlay_view_absent` が「無い」（`42P01`）を返すため、`dropped` で足りる。
