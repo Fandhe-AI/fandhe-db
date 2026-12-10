@@ -803,6 +803,17 @@ impl EngineCore {
                 scope.acl_src,
             );
         }
+        // 繰り延べで Parse を通したビュー対象の `TRUNCATE` は、必ず Execute 前の `42809`（`reject_truncate_view_targets`）で
+        // 止まり書き込みに届かない。ここで `PRIV_TRUNCATE` を課すと ACL の有無で `42501` と `42809` に分かれるため課さない。
+        // 表へ解決された名前は、Bind の再 Parse の後にこの入口で `PRIV_TRUNCATE` が必ず課される（Issue #3754）。
+        if let ParsedSql::Truncate(stmt) = parsed {
+            // 読み取りの失敗は `?` で伝播させ、検査を省かない（fail-closed）。
+            for name in &stmt.table_names {
+                if self.try_is_view_overlaid(name)? {
+                    return Ok(());
+                }
+            }
+        }
         // SQL-40・Issue #1968: 書き込み系の文（INSERT／UPDATE／DELETE／TRUNCATE 等）も同じ入口で判定する。
         crate::sql::privilege_gate::write::require_write_privileges_resolved(
             &self.storage,
@@ -1270,6 +1281,10 @@ impl EngineCore {
             Ok(tokens) => Self::schema_added_path_src(txn, &tokens)?,
             Err(_) => None,
         };
+        // 明示 Tx の Parse は `TRUNCATE <ビュー>` の種別エラーを確定させない（DROP の後の Bind・Execute が、その時点の
+        // カタログで `42P01`・後順位の表への解決・`42809` を決める。Issue #3754）。`Failed`・自動コミットは従来どおり。
+        let _defer = (txn.status() == crate::sql::transaction::TransactionStatus::InTransaction)
+            .then(super::TruncateViewKindDeferScope::enter);
         let mut prepared = self.parse_sql_prepared_with_declared_in_session_unscrubbed(
             session,
             sql,
@@ -1278,6 +1293,7 @@ impl EngineCore {
             path_src,
             Self::schema_usage_writer(txn)?,
         )?;
+        drop(_defer);
         // ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の ACL 判定は確定済みカタログを引く
         // （Issue #3551・D7・#3744。#3533 の残件）。
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
