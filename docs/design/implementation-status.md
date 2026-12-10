@@ -3453,3 +3453,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - `core/txn_ddl_objects.rs` の 2 か所のビュー一律拒否を外し、write txn 上の事前検査・計画へ流す。matview 本文は固定文言の `0A000`（#3533）。
 - テスト: engine の `sql3826_*`、`sql3750`・`sql3819`・`sql3821_entries` の拒否固定の更新。記録: `docs/design/explicit-transaction.md`「#3826 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: matview 本文（#3533）、`removed` 後（#3693）、関数 DDL の後（#3713）。
+
+### #3797 ENUM 列の結果列の型 OID を text（25）のまま据え置き、差を固定する（SQL-80・WIRE-13 のポインタ。親 #3533）
+
+- 再現の結果、autocommit・Tx・拡張クエリのどれでも `25`・typlen -1 で、照合の形の未対応でも Tx 固有でもない。型固有の OID は #3562 の U7 の判断待ちのため据え置いた。
+- テスト: wire-server の `sql3797_enum_result_oid`。記録: `wire-type-oid-mapping.md`「Issue #3797 追記」・`explicit-transaction.md`「PG17 との差」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 型固有の OID の公告（#3562）。
