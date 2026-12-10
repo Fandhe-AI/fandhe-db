@@ -93,11 +93,17 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   ai-review の reusable workflow の review ジョブ（provider: codex・antigravity・local LLM。
   組織承認済み例外。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06）と、
   次の別枠の限定許可に限る。
-  **別枠: AI レビューの `preflight`・`post_feedback`・集約の `ai-review-gate` は軽量ランナーの public 用
-  （ラベル `gha-light-public`）で動かしてよい**（承認済み 2026-12-09。review ジョブの provider 専用 runner の例外とは別の許可）。
-  使う場所は `.github/workflows/ai-review.yml` の `post-feedback-runner`（preflight・post_feedback）と
-  `gate-runner`（gate）の 2 つの入力だけで、`runs-on`・`runner`・`runner-label` など他の runner 宣言は
-  従来どおり GitHub ホステッドだけ。条件・適用範囲は Fandhe-AI/actions の `docs/runner-policy.md` §3 に従い、ここへ書き写さない。
+  **別枠: 軽量の job は軽量ランナーの public 用（ラベル `gha-light-public`）で動かしてよい**
+  （承認済み 2026-12-10。AI レビューの `preflight`・`post_feedback`・集約の `ai-review-gate` は 2026-12-09 に承認済み。
+  review ジョブの provider 専用 runner の例外とは別の許可）。
+  使う場所は、`.github/workflows/ai-review.yml` の `post-feedback-runner`（preflight・post_feedback）と
+  `gate-runner`（gate）の 2 つの入力と、次の job の `runs-on: gha-light-public`（単独のラベル。
+  `self-hosted` や配列では書かない）だけ。`ci.yml` の `change-log-oracle`・`test-bundles`（shard の結果を集める集約ジョブ）・
+  `core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`（cargo を使わない bash・python3 の検査）、
+  `main-red-notify.yml` の `notify`・`notify-detect-features`、`ai-review.yml` の `skip-guard`
+  （bash と `gh api` だけの判定。ai-review を呼ぶ部分の `uses`・`with` はこの別枠で変えない）。
+  それ以外の runner 宣言（`runner`・`runner-label`・`runner-json` など）と上に挙げない job は
+  従来どおり GitHub ホステッドだけ（対象を足すときはこの一覧を先に変える）。条件・適用範囲は Fandhe-AI/actions の `docs/runner-policy.md` §3 に従い、ここへ書き写さない。
   **束ね先の結合テストを rust-ci の `cargo test` から外して別ジョブで流す変更は、弱体化に当たらない**（オーナー判断
   2026-12-01。PR の待ち時間の短縮のため）。ただし `.claude/rules/github-actions.md`「rust-ci の cargo test から外す
   結合テスト（束ね先）」の条件（外し方は `[[test]]` の `test = false` だけ・`--workspace --all-features` のまま名指しで流す・

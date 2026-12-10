@@ -3471,6 +3471,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql3973_txn_merge_view_source`。`sql3736_txn_merge` の `view-source` の拒否固定は受理側へ移した。
 - 記録: `docs/design/explicit-transaction.md`「#3973 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ビューを読む部分クエリ・EXPLAIN は #3691、`CREATE OR REPLACE VIEW` は #3693、束縛ロールの ACL は #3533。
 
+### #3714 Tx 内の ENUM 型を `ALTER COLUMN TYPE` の型に使い、DML の値解決を write txn で固定する（SQL-80・TABLE-19・TABLE-27 のポインタ）
+
+- `uses_writer_type_resolution` を `ALTER TABLE` 全体で真にし、`ALTER COLUMN TYPE` の型名も共有 write txn の `search_path` で解決する。SCHEMA 配下の表の ENUM 型の列（追加・変更）を受理し、型の SCHEMA の生存・USAGE を write txn で判定し直す。ENUM を目標型にする変更は autocommit と同じ `42804`。
+- 照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）は、SCHEMA 配下の型を作った後の ENUM 型つき `ALTER TABLE` を固定文言の `0A000` のまま閉じる（意図的な安全弁）。
+- テスト: engine `sql3714_txn_enum_alter_type`・`schema_recheck_tests`、wire-server `sql80_txn_object_ddl`。受け皿が #3714 だった拒否固定は更新して注記を外した。記録: `docs/design/explicit-transaction.md`「#3714 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ENUM への変換そのもの（autocommit と同じ制約）、#3823 の ENUM スロットの再計画（#3533）。PG17 の実機照合は未実施。
+
 ### #3754 DROP VIEW の前に Parse した TRUNCATE の SQLSTATE を DROP の確定後と揃える（SQL-80 のポインタ。親 #3533）
 
 - 明示 Tx で DROP VIEW の前に Parse した `TRUNCATE <ビュー>` の種別判定を Bind・Execute へ繰り延べ、DROP 確定後の応答（`42P01`・後順位の表）と一致させた。詳細は `docs/design/explicit-transaction.md`。

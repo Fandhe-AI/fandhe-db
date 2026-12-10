@@ -38,7 +38,7 @@ PLAN-4・PLAN-6・PLAN-7 の受け入れ基準を実測して回帰テスト化�
 | 実測入口 | `crates/engine/benches/tier_latency_bench.rs`（`make bench-tier`） |
 | 判定ロジック | `crates/engine/benches/harness/tier.rs`（時間非依存の純関数群） |
 | CI 回帰 | `crates/engine/tests/tier_latency_accept.rs`（`make ci` 対象。判定ロジックの単体テスト） |
-| CI 配線 | なし。`.github/workflows/bench.yml` に `bench-tier` ジョブは置かない（GitHub ホステッド runner に常駐 Ollama が無く、self-hosted は AI レビューのジョブだけに認められた組織承認済み例外の範囲外のため、opt-in の有無を問わず実測を成功させる CI 経路が存在しない。PR #269 Codex 指摘）。実測は README「ティア別レイテンシ受け入れ基準の実測手順」記載の Actions 外の承認済み手順で運用者が直接実行する |
+| CI 配線 | なし。`.github/workflows/bench.yml` に `bench-tier` ジョブは置かない（GitHub ホステッド runner に常駐 Ollama が無く、self-hosted は組織承認済みの例外（AI レビューの review ジョブの provider 専用 runner と、軽量の job の `gha-light-public`）の範囲外のため、opt-in の有無を問わず実測を成功させる CI 経路が存在しない。PR #269 Codex 指摘）。実測は README「ティア別レイテンシ受け入れ基準の実測手順」記載の Actions 外の承認済み手順で運用者が直接実行する |
 
 判定基準・測定対象・opt-in env 名の一覧・数値基準は spec（`docs/spec/04-behavior/
 query-planning.md` PLAN-4・PLAN-6・PLAN-7）が SSOT であり、実行に必要な env 名は

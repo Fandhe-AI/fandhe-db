@@ -8267,19 +8267,13 @@ impl EngineCore {
         }
     }
 
-    /// 共有 write txn を未修飾の型名の解決に使う文か（`CREATE TABLE` の列型・`DROP TYPE`・`ALTER TABLE` の
-    /// `ADD COLUMN` の列型。`CREATE TABLE AS` と ENUM 型名の `ALTER COLUMN TYPE` を含む `ALTER TABLE` は除く）。
-    /// 同じ未修飾名を文ごとに別の型へ解決しないよう、これらは同じ読み取り元にそろえる（Issue #3547・#3621）。
-    /// ENUM 型名の `ALTER COLUMN TYPE` は確定済みカタログで解決する範囲（Issue #3621 の対象外）なので偽にする。
-    /// 組み込み型名の `ALTER COLUMN TYPE` との混在文は、カタログを引かない位置なので `ADD COLUMN` を writer で解決する。
+    /// 共有 write txn を未修飾の型名の解決に使う文か（`CREATE TABLE` の列型・`DROP TYPE`・`ALTER TABLE`。
+    /// `CREATE TABLE AS` は除く）。同じ未修飾名を文ごとに別の型へ解決しないよう、同じ読み取り元にそろえる。
     fn uses_writer_type_resolution(tokens: &[crate::sql::lexer::Token]) -> bool {
         (crate::sql::allowlist::is_create_table_statement(tokens)
             && !crate::sql::allowlist::is_create_table_as_statement(tokens))
             || crate::sql::allowlist::is_drop_type_statement(tokens)
-            || (crate::sql::allowlist::is_alter_table_statement(tokens)
-                && !crate::sql::type_name_position::alter_table_has_enum_alter_type_position(
-                    tokens,
-                ))
+            || crate::sql::allowlist::is_alter_table_statement(tokens)
     }
 
     /// 共有 write txn を未修飾名の SCHEMA 解決・USAGE の読み取り元にする権限・ポリシー・トリガの DDL か（Issue #4028。
