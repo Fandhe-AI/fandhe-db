@@ -687,3 +687,45 @@ fn alter_table_recheck_honors_revoke_usage_in_the_same_transaction() {
         assert_eq!(run(&txn, sql), Ok(()), "{sql}");
     }
 }
+
+/// `ALTER TABLE` の ENUM 型の依存先の SCHEMA が消えているとき、型の定義が残っていれば不変条件の違反として
+/// 内部エラー（`XX000`）で閉じる。型が無ければ本体の型解決（`42704`）へ渡すため再判定は通る（Issue #3714）。
+#[test]
+fn alter_table_enum_type_in_a_dead_schema_with_a_stale_definition_is_an_internal_error() {
+    let (core, _g, mut o, _a, id) = fixture("recheck-alter-stale-enum");
+    let table_key = format!("#{id}.t");
+    let dead_key = format!("#{}.mood", id + 1000);
+    // 内部キーは字句解析を通らないため、型名を解決済みの形（内部キー）へ差し替えた文を使う。
+    let tokens = crate::sql::lexer::tokenize("ALTER TABLE t ADD COLUMN m mood").expect("tokenize");
+    let mut stmt = crate::sql::allowlist::validate_alter_table_tokens(&tokens).expect("validate");
+    match &mut stmt {
+        crate::sql::allowlist::ValidatedAlterTable::AddColumn(c) => {
+            c.column_type = crate::sql::ddl_column_type::SqlColumnTypeName::Enum(dead_key.clone());
+        }
+        other => panic!("unexpected shape: {other:?}"),
+    }
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(
+        &core,
+        &mut o,
+        &mut txn,
+        "GRANT USAGE ON SCHEMA s TO owner_r",
+    );
+    let run = |txn: &crate::sql::transaction::SessionTransaction<'_>| {
+        let w = txn.write_txn().expect("writer");
+        core.recheck_alter_table_schemas_in_write_txn(&ctx(), &o, w, &table_key, &stmt)
+            .map_err(|e| e.wire_code())
+    };
+    // 型の定義が無い（正常）: 再判定は通し、本体の型解決へ渡す。
+    assert_eq!(run(&txn), Ok(()));
+    // 存在しない SCHEMA の配下に型の定義が残っている（不変条件の違反）。
+    {
+        let w = txn.write_txn().expect("writer");
+        let def: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("enum_types");
+        let mut t = w.open_table(def).expect("open enum_types");
+        t.insert(dead_key.as_str(), b"x".as_slice())
+            .expect("insert stale definition");
+    }
+    assert_eq!(run(&txn), Err("XX000"));
+}
