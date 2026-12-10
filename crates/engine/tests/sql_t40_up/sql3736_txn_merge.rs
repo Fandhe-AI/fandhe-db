@@ -3,7 +3,7 @@
 //!
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
-//! 事後の状態が一致することを固定する。残る拒否（ビュー元・一時表・removed・SCHEMA・guarded）は
+//! 事後の状態が一致することを固定する。残る拒否（一時表・removed・SCHEMA・guarded）は
 //! 固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。拡張クエリ（Parse・Describe(S)・Bind・
 //! Describe(P)・Execute）は Issue #3829 で受理し、同じオラクルと一致することを固定する（Describe は共有 write txn から束縛する）。
 //! 元が部分クエリの形は Issue #3972 で、内側が最上位の読み取りと同じ判定を通る形（実表・結合・集計・集合演算・定数式）に限り
@@ -809,10 +809,13 @@ fn forms_that_stay_rejected_after_ddl() {
     let mg = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE";
     let cases: &[Row] = &[
         (
-            "view-source",
-            &["CREATE VIEW v AS SELECT id, body FROM u"],
+            "view-target-and-view-source",
+            &[
+                "CREATE VIEW v AS SELECT id, body FROM t",
+                "CREATE VIEW w AS SELECT id, body FROM u",
+            ],
             ADD_EXTRA,
-            "MERGE INTO t USING v ON t.id = v.id WHEN MATCHED THEN DELETE",
+            "MERGE INTO v USING w ON v.id = w.id WHEN MATCHED THEN DELETE",
             None,
         ),
         (
@@ -1052,10 +1055,13 @@ fn extended_forms_that_stay_rejected_after_ddl() {
     // (ラベル, 先に作るもの, Tx 内の DDL, 文)
     let cases: &[(&str, &[&str], &str, &str)] = &[
         (
-            "view-source",
-            &["CREATE VIEW v AS SELECT id, body FROM u"],
+            "view-target-and-view-source",
+            &[
+                "CREATE VIEW v AS SELECT id, body FROM t",
+                "CREATE VIEW w AS SELECT id, body FROM u",
+            ],
             ADD_EXTRA,
-            "MERGE INTO t USING v ON t.id = v.id WHEN MATCHED THEN DELETE",
+            "MERGE INTO v USING w ON v.id = w.id WHEN MATCHED THEN DELETE",
         ),
         (
             "subquery-reading-view",

@@ -5885,3 +5885,16 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 `Function` の印（`DROP FUNCTION`）と `has_function_ddl`（`CREATE FUNCTION`）の後は受理しない。Tx 対応の UDF refresh が前提で、理由は「#4154 の実装記録」の Function を結線しない理由を参照する。受け皿は #3533 の F3。
 
 本節の対象外: 新しい形の受理（#3713 の他の子）、Function の受理に要る Tx 対応の UDF refresh の Issue（未起票。起票は承認制）、最終の監査と突合は #4156。
+
+## #3973 の実装記録（DDL 済みの Tx の `MERGE` のビューの元。SQL-79・SQL-80 のポインタ。親 #3691）
+
+- **原則**: 元が単純形ビュー（列別名なし）の `MERGE INTO <実表> USING <ビュー>` は、同じ DDL を先に確定させた世界の Tx と結果・件数・タグ・SQLSTATE が一致する。
+- **拒否点の移動**: #3769 の後は、最初の拒否が解析の段（`check_view_read_shape`）に移っていた。`view_read_shape_allowed` に `MERGE` の腕を足し、元が `MergeSource::Table` の形で、対象と元のちょうど一方がビューの形だけ通す（両方ビューの組は閉じる）。
+- **束縛**: `resolve_merge_table_source` を autocommit と writer 束縛（`bind_merge_stmt_in_writer`）が共有する。writer 側は `ViewWriteSnapshot::over(write_txn)` でビュー定義・基表スキーマを読むため、同じ Tx で作ったビュー・足した列が見える。列別名つき・評価後射影形・matview は固定文言の `0A000`（autocommit と同じ）。
+- **実行**: 変更なし。ビュー述語は基表走査の候補の絞り込みで、書き込むセッションの `PolicyContext`（RLS 暗黙適用）で評価する。トリガの扱いも変えない。
+- **EXPLAIN**: 閉じたまま。解析の段と、`merge_explain_outcome`・VERBOSE 経路の束縛後の `source_view` 検査の 2 段で固定文言の `0A000`（受け皿は #3691）。
+- **閉じたまま**: ビュー対象とビュー元の組・ビューを読む部分クエリの元（#3691）。ビューを対象にする `MERGE` は #3976 で受理済み（束縛で組を多重防御として閉じる）。
+- **テスト**: `sql3973_txn_merge_view_source`（DDL 3 種 × 入口 3 種 × 5 形のオラクル比較と絶対値、同じ Tx で作ったビュー 4 形、閉じた形、`SAVEPOINT`・COMMIT、3 テナントの越境）。`sql3736_txn_merge` の `view-source` の拒否固定は受理側へ移した。
+- **テナントと定義**: ビュー・表の定義はテナント間で共有のカタログに属し、テナントごとの別定義は持てない（行だけがテナントで分かれる）。他テナントが同名のビューを作ろうとしても重複（`42P07`）で拒否される。越境のテストは行の有無の比較（`other_tenants_rows_do_not_change_responses`）と、この拒否の固定（`other_tenants_cannot_redefine_a_same_named_view`）で持つ。
+- **追加の固定**: 同じ Tx で `DROP VIEW` した後は `42P01`（`merge_from_a_view_dropped_in_the_same_tx_is_undefined_table`）、基表の RLS ポリシーは実行者の束縛ロールで評価される（`view_source_merge_sees_only_rows_allowed_by_the_executors_policy`）、`ROLLBACK`・`ROLLBACK TO` の後は autocommit でビューも行も残らない（`rollback_and_rollback_to_leave_no_view_and_no_rows_in_autocommit`）。
+- **対象外**: `CREATE OR REPLACE VIEW`・`removed` 側は #3693、束縛ロールの ACL の狭い拒否は #3533。PG17 実機照合は未実施。依存・`unsafe`・公開 API・CI 構成の変更なし。
