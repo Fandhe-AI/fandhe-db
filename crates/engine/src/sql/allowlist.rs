@@ -48195,6 +48195,7 @@ mod sequence_function_tests {
     }
 
     /// 未実装の形（修飾名・引用付き・`FROM`・演算子・数値引数）の拒否の固定。受理は #4211 で結線する。
+    /// この検証器は解決器を通さない構文検証で、テナントの SCHEMA の修飾名は呼び出し側が先に書き換えて受理する。
     // tracked: #4211
     #[test]
     fn nextval_unimplemented_forms_map_to_the_setval_codes() {

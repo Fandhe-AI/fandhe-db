@@ -148,7 +148,68 @@ fn autocommit_resolution_kind_and_limit() {
     }
 }
 
-/// 未実装の形（`FROM` つき・修飾名・数値引数）の拒否の固定。受理は #4211 で結線する。
+/// 存在しない SCHEMA の修飾は `3F000`、SCHEMA が在って SEQUENCE が無ければ `42P01`（PostgreSQL 17 と同じ）。
+#[test]
+fn autocommit_qualified_name_resolution_errors() {
+    let (core, _g) = new_core("sql3798_qres");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SCHEMA s").unwrap();
+    let missing_schema = auto(&core, "alice", &mut s, "SELECT nextval('a.b')");
+    assert_eq!(code(missing_schema), "3F000");
+    let missing_seq = auto(&core, "alice", &mut s, "SELECT nextval('s.nope')");
+    assert_eq!(code(missing_seq), "42P01");
+}
+
+/// テナントの SCHEMA の修飾名は解決器を通して受理し、autocommit・Tx で同じ値を返す。
+/// SCHEMA・SEQUENCE の定義は共有で、現在値はテナントごと。
+#[test]
+fn tenant_schema_qualified_name_is_accepted() {
+    let (core, _g) = new_core("sql3798_qual");
+    let mut sa = ddl_session();
+    auto(&core, "alice", &mut sa, "CREATE SCHEMA s").unwrap();
+    auto(&core, "alice", &mut sa, "CREATE SEQUENCE s.q START 5").unwrap();
+    auto(&core, "alice", &mut sa, "CREATE SEQUENCE q START 50").unwrap();
+    assert_eq!(nv(&core, "alice", &mut sa, "SELECT nextval('s.q')"), 5);
+    // 修飾なしは別の SEQUENCE（public の `q`）。
+    assert_eq!(nv(&core, "alice", &mut sa, "SELECT nextval('q')"), 50);
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut sa, &mut txn, "BEGIN");
+    assert_eq!(tnv(&core, &mut sa, &mut txn, "SELECT nextval('s.q')"), 6);
+    tx_ok(&core, &mut sa, &mut txn, "ROLLBACK");
+    assert_eq!(nv(&core, "alice", &mut sa, "SELECT nextval('s.q')"), 7);
+    // SCHEMA はテナントごと。他テナントからは存在せず `3F000`（応答は不在の SCHEMA と同じ）。
+    let mut sb = ddl_session();
+    let mut sc = ddl_session();
+    let bob = auto(&core, "bob", &mut sb, "SELECT nextval('s.q')").expect_err("no schema");
+    let carol = auto(&core, "carol", &mut sc, "SELECT nextval('s.q')").expect_err("no schema");
+    assert_eq!(bob.wire_code(), "3F000");
+    assert_eq!(carol.wire_code(), "3F000");
+    assert_eq!(bob.to_string(), carol.to_string());
+    // 拒否は alice の現在値に影響しない。
+    assert_eq!(nv(&core, "alice", &mut sa, "SELECT nextval('s.q')"), 8);
+}
+
+/// 他テナントの SCHEMA の有無で、修飾名の応答（SQLSTATE・文言）が変わらない。
+#[test]
+fn qualified_name_responses_do_not_depend_on_other_tenants_schemas() {
+    let (core_with, _g1) = new_core("sql3798_qx_with");
+    let (core_without, _g2) = new_core("sql3798_qx_without");
+    let mut sa = ddl_session();
+    auto(&core_with, "alice", &mut sa, "CREATE SCHEMA other").unwrap();
+    auto(&core_with, "alice", &mut sa, "CREATE SEQUENCE other.q").unwrap();
+    for sql in ["SELECT nextval('other.q')", "SELECT nextval('other.zz')"] {
+        let mut s1 = ddl_session();
+        let mut s2 = ddl_session();
+        let with = auto(&core_with, "bob", &mut s1, sql).expect_err(sql);
+        let without = auto(&core_without, "bob", &mut s2, sql).expect_err(sql);
+        assert_eq!(with.wire_code(), "3F000", "{sql}");
+        assert_eq!(with.wire_code(), without.wire_code(), "{sql}");
+        assert_eq!(with.to_string(), without.to_string(), "{sql}");
+    }
+}
+
+/// 未実装の形（`FROM` つき・`public.` と組み込み SCHEMA・`pg_temp` の修飾・数値引数）の拒否の固定。
+/// 受理は #4211 で結線する。
 // tracked: #4211
 #[test]
 fn autocommit_unimplemented_forms_are_rejected() {
@@ -156,8 +217,14 @@ fn autocommit_unimplemented_forms_are_rejected() {
     let mut s = ddl_session();
     auto(&core, "alice", &mut s, "CREATE SEQUENCE lim START 1").unwrap();
     auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
-    let qualified = auto(&core, "alice", &mut s, "SELECT nextval('a.b')");
-    assert_eq!(code(qualified), "3F000");
+    for q in [
+        "SELECT nextval('public.lim')",
+        "SELECT nextval('pg_catalog.x')",
+        "SELECT nextval('information_schema.x')",
+        "SELECT nextval('pg_temp.lim')",
+    ] {
+        assert_eq!(code(auto(&core, "alice", &mut s, q)), "0A000", "{q}");
+    }
     let number = auto(&core, "alice", &mut s, "SELECT nextval(1)");
     assert_eq!(code(number), "42601");
     let from = auto(&core, "alice", &mut s, "SELECT nextval('lim') FROM t");
