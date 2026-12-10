@@ -99,6 +99,7 @@ fn mixture_with_an_empty_schema_rejects_copy_like_select() {
 }
 
 /// `TO` に名前付きロールを書いた DDL は、autocommit と同じ拒否（後続文には届かない）。
+// tracked: #3533
 #[test]
 fn named_role_target_is_rejected_like_autocommit() {
     let (core, _g) = world("sql4150_to", true);

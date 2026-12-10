@@ -30,6 +30,7 @@ fn closed(text: &str) -> String {
 }
 
 /// `CREATE SCHEMA s` の後に閉じたままの形（SCHEMA 以外の DDL・権限系 DDL）。
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
@@ -91,6 +92,7 @@ fn the_rejection_text_does_not_depend_on_the_target() {
 }
 
 /// 閉じた形は拡張クエリでも同じ。Parse の段で拒否される形は Parse の失敗、通る形は Execute で固定文言になる。
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_stay_closed_for_the_extended_protocol() {

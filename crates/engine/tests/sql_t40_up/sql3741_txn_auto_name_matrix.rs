@@ -273,6 +273,7 @@ fn expected(kind: Kind, ext: bool) -> ([&'static str; 4], [&'static str; 4]) {
 /// 束縛ロール 4 主体（未束縛の運用者・運用者権限つき・初期ロール・ACL の対象 2 種）× 簡易・拡張 × 4 文を、
 /// 基準世界と DDL を積んだ Tx で絶対値と照合する。旧い GRANT・旧い採番値（100）が取り直した SEQUENCE に効かない。
 #[test]
+// tracked: #3533
 fn drop_column_then_add_serial_matches_the_autocommit_world() {
     for who in ALL_WHO {
         for ext in [None, Some(false)] {

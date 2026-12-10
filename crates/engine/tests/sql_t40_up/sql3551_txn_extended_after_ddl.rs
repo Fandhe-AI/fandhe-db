@@ -672,7 +672,7 @@ fn owner_equivalent_bound_role_extended_statement_after_ddl_is_accepted() {
 }
 
 /// ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）は、DDL 済みの Tx の拡張クエリを
-/// 固定文言の 0A000 で拒否する（fail-closed。ACL の判定が確定済みカタログを引くため。意図的な拒否。Issue #3818）。
+/// 固定文言の 0A000 で拒否する（fail-closed。ACL の判定が確定済みカタログを引くため。#3533 の残件。Issue #3818）。
 /// 所有者が DDL を積み、主体が同じ `SessionTransaction` で流す形はテスト上の形で、実接続では起きない（接続ごとに Tx が別）。
 /// 実接続で ACL の対象が DDL 済みの Tx に到達する形は `sql3818_acl_subject_ddl_reachability` が固定する。
 #[test]

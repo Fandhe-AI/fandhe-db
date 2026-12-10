@@ -184,6 +184,7 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
 }
 
 /// SCHEMA の USAGE だけの Tx は従来どおり受理し、他の印が混ざると拒否へ倒れる。
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#4149 の実装記録」
 #[test]
@@ -285,6 +286,7 @@ fn acl_gate_decides_reads_after_privilege_ddl() {
 }
 
 /// 他テナントに同名のロール・表・SCHEMA があっても、応答（SQLSTATE・全文・Tx の状態）は変わらない。
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#4149 の実装記録」
 #[test]

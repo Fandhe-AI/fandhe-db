@@ -543,6 +543,7 @@ fn rolled_back_explain_and_copy_leave_no_stale_state_for_a_same_named_table() {
 
 /// 結線していない形は `0A000` で fail-closed（Tx は `Failed`）。SCHEMA の DDL・権限の DDL の後の `COPY`・`EXPLAIN`
 /// （DROP の後の `EXPLAIN` は #3721、`COPY FROM` は #3773 で受理。DROP の後の `COPY TO` は別テスト）。
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_forms_after_ddl_are_rejected_with_0a000() {

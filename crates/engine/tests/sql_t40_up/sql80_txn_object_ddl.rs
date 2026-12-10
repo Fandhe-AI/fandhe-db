@@ -489,6 +489,7 @@ fn statements_after_a_schema_change_are_rejected_fail_closed() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {

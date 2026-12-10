@@ -210,7 +210,7 @@ fn denied(form: usize, g: Grant) -> bool {
 
 /// 主体ごとの `BEGIN` → DROP（所有者）→ 文（主体）の結果表（簡易・拡張）。基準と DROP を積んだ Tx の両方を絶対値で固定し、
 /// 他テナント（bob・carol）の行の有無でも変わらない。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000` で、
-/// 基準より広く通らない（#3744・#3818 の意図的な拒否）。
+/// 基準より広く通らない（#3744・#3818・#3533 の残件）。
 // intentional: docs/design/explicit-transaction.md
 #[test]
 #[allow(clippy::needless_range_loop)]
