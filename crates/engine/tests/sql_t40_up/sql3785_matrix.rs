@@ -141,13 +141,25 @@ fn retaken_sequence_starts_from_its_own_start() {
     for c in CASES {
         let setup: Vec<&str> = BASE.iter().chain(c.setup).copied().collect();
         let w = Worlds::new(&format!("sql3785-s-{}", c.label), &setup, c.ddl);
-        let q = "INSERT INTO x (n) VALUES (DEFAULT) RETURNING n";
+        // ADD COLUMN の形は元の列 k が NOT NULL のため、k を明示して 2 回採番する。
+        let qs: [&str; 2] = if c.label.contains("add") {
+            [
+                "INSERT INTO x (k, n) VALUES (1, DEFAULT) RETURNING n",
+                "INSERT INTO x (k, n) VALUES (2, DEFAULT) RETURNING n",
+            ]
+        } else {
+            [
+                "INSERT INTO x (n) VALUES (DEFAULT) RETURNING n",
+                "INSERT INTO x (n) VALUES (DEFAULT) RETURNING n",
+            ]
+        };
         let mut s = crate::sql3737_txn_update_delete_triggers::ddl_session();
-        let stacked = w.stacked_split(&mut ddl_role(1), &mut s, c.ddl, &[q, q]);
-        let oracle = w.oracle_run(&mut s, &[q, q]);
+        let stacked = w.stacked_split(&mut ddl_role(1), &mut s, c.ddl, &qs);
+        let oracle = w.oracle_run(&mut s, &qs);
         assert_eq!(stacked, oracle, "{}", c.label);
+        // 成功のみ（一意制約違反などの `23xxx` を成功扱いにしない）。
         assert!(
-            stacked[0].starts_with("ok") || stacked[0].starts_with("23"),
+            stacked.iter().all(|r| r.starts_with("ok")),
             "{}: {stacked:?}",
             c.label
         );
@@ -283,4 +295,25 @@ fn other_tenants_objects_do_not_change_alices_responses() {
             "42P01: undefined table: x_n_seq"
         ]
     );
+}
+
+/// 表名の取り直しが結線しない形（消したビュー名）のとき、自動名の取り直しが結線済みでも後続文は固定文言の `0A000`。
+#[test]
+fn unwired_table_name_retake_wins_over_wired_auto_name() {
+    let ddl = [
+        "DROP VIEW x",
+        "DROP VIEW x_n_seq",
+        "CREATE TABLE x (n SERIAL PRIMARY KEY)",
+    ];
+    let mut all: Vec<&str> = BASE.to_vec();
+    all.extend([
+        "CREATE VIEW x AS SELECT id FROM b",
+        "CREATE VIEW x_n_seq AS SELECT id FROM b",
+    ]);
+    let w = Worlds::new("sql3785-mix", &all, &ddl);
+    for q in ["SELECT n FROM x", "INSERT INTO x (n) VALUES (DEFAULT)"] {
+        let mut owner = crate::sql3737_txn_update_delete_triggers::ddl_session();
+        let stacked = w.stacked_split(&mut ddl_role(1), &mut owner, &ddl, &[q]);
+        assert!(stacked[0].starts_with("0A000"), "{q}: {stacked:?}");
+    }
 }

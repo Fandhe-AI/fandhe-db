@@ -556,8 +556,9 @@ fn only_this_form_changes_the_mark() {
         shown.push((ddls.join(";"), r));
         let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
     }
-    for (i, (d, r)) in shown.iter().enumerate() {
-        if i == 3 {
+    for (d, r) in &shown {
+        // 暗黙 SEQUENCE の自動名の取り直し（BIGSERIAL の作り直し）だけが受理側。
+        if d.contains("BIGSERIAL") {
             assert!(!r.starts_with("0A000"), "{d}: {r}");
         } else {
             assert!(r.starts_with("0A000"), "{d}: {r}");
