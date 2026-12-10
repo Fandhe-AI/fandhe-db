@@ -3507,6 +3507,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 構文段の `id` の予約を実行段へ移し、従来方式・移行済みの表だけ `42601`、採番方式の表は通常の列として受理する。カタログ層にも最下層ガード。判定は権限・存在確認の後（権限なしは `42501`）。
 - テスト: engine `sql3800_add_column_id_serial`。記録: `docs/design/explicit-transaction.md`「#3800 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: IDENTITY の埋め戻しの差は #3711・#3712。PG17 の実機照合は未実施。
 
+### #3799 INSERT ... SELECT の内側の整数 `generate_series` と式つき列のビュー定義を受理する（SQL-80・SQL-67・TABLE-18 のポインタ。親 #3533）
+
+- 再現の結果、どちらも Tx 固有ではなく autocommit でも同じ未対応だった。FROM の関数の外側の式項目・整数 `generate_series`・式つき列の評価後射影形ビューを実装した。
+- テスト: engine の `sql3799_insert_select_srf_expr_view`・`function_scan` の単体テスト。PG17 照合: `scripts/pg17_compare/txn_ddl/srf_expr_view.scn`。記録: `explicit-transaction.md`「後続の記録（#3799）」・`create-view.md`・`lateral-derived-table.md`。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: ビュー経由の更新（#3691）、`INSERT ... SELECT` の内側の再帰 CTE（#3533）。
+
 ### #4208 明示 Tx で `DROP COLUMN` の後に同名の列を `ADD COLUMN` したときの旧列の列 ACL の fail-open を閉じる（SQL-80・SQL-40 のポインタ。親 #3533）
 
 - 再現: 簡易クエリ・`COPY`・複数アクションの `DROP COLUMN a, ADD COLUMN a`・SCHEMA 配下の表で、旧列 `a` の列 ACL が新しい列へ効いた（autocommit の基準は `42501`）。拡張クエリ・Describe は固定文言の `0A000` で閉じていた。
