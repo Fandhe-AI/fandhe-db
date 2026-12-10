@@ -55,7 +55,8 @@ const FORMS: &[(&str, &str)] = &[
 const SCHEMA_DROPPED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after dropping a table inside a schema in a transaction block yet [Failed]";
 
 const NAMES: &[&str] = &[
-    "rjo_t", "rjo_u", "rjo_v", "rjo_s1", "rjo_s2", "rjo_sch", "rjo_st",
+    "rjo_t", "rjo_t2", "rjo_u", "rjo_v", "rjo_w", "rjo_s1", "rjo_s2", "rjo_sch", "rjo_st",
+    "rjo_role",
 ];
 
 fn world_with(label: &str, others: bool) -> World {
@@ -106,7 +107,8 @@ fn remaining_removed_forms_reject_with_the_fixed_text_for_every_tenant_layout() 
     }
 }
 
-/// 対照: 同じ DDL を確定させた後は受理される（拒否は Tx 内の未結線による差）。
+/// 対照（`rename-back` の 1 形だけ）: 同じ DDL を確定させた後は同じ後続文が受理される（拒否は Tx 内の未結線による差）。
+/// 他の形は確定側の対照を持たない（設計記録「#3787 の整理記録」）。
 #[test]
 fn committed_oracle_accepts_the_same_follow_up() {
     let w = world_with("sql3787-oracle", false);

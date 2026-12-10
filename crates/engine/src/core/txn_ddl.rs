@@ -726,7 +726,7 @@ fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS（Issue #4036）も受理する。`CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
-/// （関数は #3533、残りは #3533 の残件。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
+/// （受け皿は #3533。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// 定数 SELECT は、共有 write txn から SCHEMA の実在を引いて受理する（Issue #4037）。
 /// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリの閉鎖は [`check_prepared_portal_after_ddl`] が担い、`COPY` は許可リストを通さず `check_post_ddl_copy` で判定する。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。

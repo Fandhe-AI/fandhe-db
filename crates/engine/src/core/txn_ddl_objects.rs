@@ -551,7 +551,7 @@ impl EngineCore {
     /// `CREATE OR REPLACE VIEW` を共有 write txn へ積む（`CreateView` の腕から呼ばれる。SQL-80）。
     /// - DDL を積んでいない Tx: 確定済みカタログで検査する（writer 保持中は write txn の起点と一致）。
     /// - DDL を積んだ Tx: writer 取得後に write txn 上で検査し、失敗は `mark_ddl_started` の前に返す。
-    /// - 関数・guarded・`removed`・SCHEMA の DDL の後は固定文言の `0A000`（関数は #3533、removed は #3533、残りは #3533 の残件）。
+    /// - 関数・guarded・`removed`・SCHEMA の DDL の後は固定文言の `0A000`（受け皿は #3533）。
     fn execute_create_or_replace_view_in_txn<'e>(
         &'e self,
         ctx: &PolicyContext,
