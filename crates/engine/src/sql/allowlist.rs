@@ -48194,9 +48194,10 @@ mod sequence_function_tests {
         );
     }
 
-    /// intentional: docs/design/sequence-namespace-and-ledger.md
+    /// 未実装の形（修飾名・引用付き・`FROM`・演算子・数値引数）の拒否の固定。受理は #4211 で結線する。
+    // tracked: #4211
     #[test]
-    fn nextval_rejections_map_to_the_setval_codes() {
+    fn nextval_unimplemented_forms_map_to_the_setval_codes() {
         let code = |sql: &str| parse(sql).expect_err(sql).wire_code();
         assert_eq!(code("SELECT nextval('a.b')"), "0A000");
         assert_eq!(code("SELECT nextval('\"a\"')"), "0A000");
@@ -48204,6 +48205,12 @@ mod sequence_function_tests {
         assert_eq!(code("SELECT nextval('s') AS a b"), "0A000");
         assert_eq!(code("SELECT nextval('s') + 1"), "0A000");
         assert_eq!(code("SELECT nextval(1)"), "42601");
+    }
+
+    /// 引数の過不足は PostgreSQL 17 でも拒否される形で、構文エラー（`42601`）に写す。
+    #[test]
+    fn nextval_argument_count_errors_are_syntax_errors() {
+        let code = |sql: &str| parse(sql).expect_err(sql).wire_code();
         assert_eq!(code("SELECT nextval('s', 1)"), "42601");
         assert_eq!(code("SELECT nextval()"), "42601");
     }

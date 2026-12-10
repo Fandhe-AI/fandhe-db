@@ -3,6 +3,7 @@
 //!
 //! 値・件数は PG17 の実測に合わせた絶対値で固定する。採番は非トランザクション（ROLLBACK で値を戻さない）。
 
+use engine::catalog::ColumnType;
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
@@ -72,7 +73,10 @@ fn single(out: SqlOutcome, column: &str) -> i64 {
     assert_eq!(q.columns.len(), 1);
     assert_eq!(q.rows.len(), 1);
     match &q.columns[0] {
-        ColumnMeta::Computed { name, .. } => assert_eq!(name, column),
+        ColumnMeta::Computed { name, ty, .. } => {
+            assert_eq!(name, column);
+            assert_eq!(*ty, Some(ColumnType::BigInt));
+        }
         other => panic!("unexpected column meta: {other:?}"),
     }
     match q.rows[0].cells[0] {
@@ -119,9 +123,9 @@ fn autocommit_sequence_of_values_and_alias() {
     assert_eq!(single(last, "lastval"), 501);
 }
 
-/// intentional: docs/design/sequence-namespace-and-ledger.md
+/// 解決・種別・上限到達は PostgreSQL 17 と同じ SQLSTATE で、拒否は値を消費しない。
 #[test]
-fn autocommit_rejections_and_limit() {
+fn autocommit_resolution_kind_and_limit() {
     let (core, _g) = new_core("sql3798_rej");
     let mut s = ddl_session();
     auto(
@@ -134,12 +138,6 @@ fn autocommit_rejections_and_limit() {
     auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
     let nope = auto(&core, "alice", &mut s, "SELECT nextval('nope')");
     assert_eq!(code(nope), "42P01");
-    let qualified = auto(&core, "alice", &mut s, "SELECT nextval('a.b')");
-    assert_eq!(code(qualified), "3F000");
-    let number = auto(&core, "alice", &mut s, "SELECT nextval(1)");
-    assert_eq!(code(number), "42601");
-    let from = auto(&core, "alice", &mut s, "SELECT nextval('lim') FROM t");
-    assert_eq!(code(from), "0A000");
     let table = auto(&core, "alice", &mut s, "SELECT nextval('t')");
     assert_eq!(code(table), "42809");
     assert_eq!(nv(&core, "alice", &mut s, "SELECT nextval('lim')"), 1);
@@ -148,6 +146,24 @@ fn autocommit_rejections_and_limit() {
         let r = auto(&core, "alice", &mut s, "SELECT nextval('lim')");
         assert_eq!(code(r), "2200H");
     }
+}
+
+/// 未実装の形（`FROM` つき・修飾名・数値引数）の拒否の固定。受理は #4211 で結線する。
+// tracked: #4211
+#[test]
+fn autocommit_unimplemented_forms_are_rejected() {
+    let (core, _g) = new_core("sql3798_unimpl");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE lim START 1").unwrap();
+    auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
+    let qualified = auto(&core, "alice", &mut s, "SELECT nextval('a.b')");
+    assert_eq!(code(qualified), "3F000");
+    let number = auto(&core, "alice", &mut s, "SELECT nextval(1)");
+    assert_eq!(code(number), "42601");
+    let from = auto(&core, "alice", &mut s, "SELECT nextval('lim') FROM t");
+    assert_eq!(code(from), "0A000");
+    // 拒否は値を消費しない。
+    assert_eq!(nv(&core, "alice", &mut s, "SELECT nextval('lim')"), 1);
 }
 
 #[test]
@@ -272,4 +288,89 @@ fn tx_savepoint_around_ddl_rolls_back_the_sequence_but_not_issued_values() {
     assert_eq!(gone.wire_code(), "42P01");
     tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
     assert_eq!(nv(&core, "alice", &mut s, "SELECT nextval('keep')"), 7);
+}
+
+/// 越境: alice の定義の有無で、bob の不在・存在の応答（SQLSTATE・文言・値）が変わらない。
+#[test]
+fn other_tenants_definition_state_does_not_change_responses() {
+    let (core_with, _g1) = new_core("sql3798_x_with");
+    let (core_without, _g2) = new_core("sql3798_x_without");
+    let mut sa = ddl_session();
+    auto(&core_with, "alice", &mut sa, "CREATE SEQUENCE sq START 5").unwrap();
+    assert_eq!(nv(&core_with, "alice", &mut sa, "SELECT nextval('sq')"), 5);
+    let mut sb1 = ddl_session();
+    let mut sb2 = ddl_session();
+    let with = auto(&core_with, "bob", &mut sb1, "SELECT nextval('other')").expect_err("absent");
+    let without =
+        auto(&core_without, "bob", &mut sb2, "SELECT nextval('other')").expect_err("absent");
+    assert_eq!(with.wire_code(), without.wire_code());
+    assert_eq!(with.to_string(), without.to_string());
+    // alice が採番を進めても、bob の初回は START から。
+    assert_eq!(nv(&core_with, "bob", &mut sb1, "SELECT nextval('sq')"), 5);
+}
+
+/// 権限（束縛ロール）: 解決（`42P01`・`42809`）→ 権限（`42501`）の順で、USAGE だけ・UPDATE だけでも通り、
+/// 拒否は値を消費しない。
+#[test]
+fn bound_role_privileges_for_select_nextval() {
+    let (core, _g) = new_core("sql3798_acl");
+    let mut op = ddl_session();
+    auto(&core, "alice", &mut op, "CREATE ROLE ra").unwrap();
+    auto(&core, "alice", &mut op, "CREATE ROLE rb").unwrap();
+    auto(&core, "alice", &mut op, "CREATE SEQUENCE q START 5").unwrap();
+    auto(&core, "alice", &mut op, "CREATE TABLE t (a INTEGER)").unwrap();
+    let mut b = SessionState::default();
+    assert!(b.bind_resolution_tenant("alice"));
+    b.bind_role_ids(2, 2);
+
+    // 権限なし: 42501。不在は権限なしでも 42P01、別の種類は 42809（どちらも権限より先）。
+    assert_eq!(
+        code(auto(&core, "alice", &mut b, "SELECT nextval('q')")),
+        "42501"
+    );
+    assert_eq!(
+        code(auto(&core, "alice", &mut b, "SELECT nextval('nope')")),
+        "42P01"
+    );
+    assert_eq!(
+        code(auto(&core, "alice", &mut b, "SELECT nextval('t')")),
+        "42809"
+    );
+
+    // USAGE だけで通る。拒否の間に値は消費されていない。
+    let mut own = SessionState::default();
+    own.bind_role_ids(1, 1);
+    own.allow_ddl();
+    auto(&core, "alice", &mut own, "GRANT USAGE ON SEQUENCE q TO rb").unwrap();
+    assert_eq!(nv(&core, "alice", &mut b, "SELECT nextval('q')"), 5);
+    auto(
+        &core,
+        "alice",
+        &mut own,
+        "REVOKE USAGE ON SEQUENCE q FROM rb",
+    )
+    .unwrap();
+    assert_eq!(
+        code(auto(&core, "alice", &mut b, "SELECT nextval('q')")),
+        "42501"
+    );
+
+    // UPDATE だけでも通る。
+    auto(&core, "alice", &mut own, "GRANT UPDATE ON SEQUENCE q TO rb").unwrap();
+    assert_eq!(nv(&core, "alice", &mut b, "SELECT nextval('q')"), 6);
+    auto(
+        &core,
+        "alice",
+        &mut own,
+        "REVOKE UPDATE ON SEQUENCE q FROM rb",
+    )
+    .unwrap();
+
+    // SELECT だけでは通らず、拒否の後も値は消費されていない（所有者の次の採番が 7）。
+    auto(&core, "alice", &mut own, "GRANT SELECT ON SEQUENCE q TO rb").unwrap();
+    assert_eq!(
+        code(auto(&core, "alice", &mut b, "SELECT nextval('q')")),
+        "42501"
+    );
+    assert_eq!(nv(&core, "alice", &mut op, "SELECT nextval('q')"), 7);
 }

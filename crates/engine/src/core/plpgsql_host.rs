@@ -115,7 +115,7 @@ fn classify(parsed: &ParsedSql) -> Result<bool, SqlSurfaceError> {
             | Statement::SetOperation(_),
         ) => Ok(false),
         ParsedSql::SessionRouted(routed) => classify(routed.inner()),
-        // 本体での `nextval` の受理は別 Issue。従来と同じ固定文言の拒否を保つ。
+        // 本体での `nextval` の受理は #3763。従来と同じ固定文言の拒否を保つ。
         ParsedSql::SequenceFunction(f) if f.is_nextval() => {
             Err(crate::sql::parser::reject_sequence_call_literal())
         }
