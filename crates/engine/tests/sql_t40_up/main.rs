@@ -299,6 +299,7 @@ mod sql4197_recreate_cache_reuse;
 mod sql4197_recreate_cancel;
 mod sql4197_recreate_ref_cancel;
 mod sql41_bool_literal_where;
+mod sql4232_dm_cte_deferred_fk;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;
 mod sql42_aggregate_expr_types;

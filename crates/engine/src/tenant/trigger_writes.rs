@@ -7,7 +7,7 @@
 //! `core` の `execute_in_active_txn`（`INSERT`・`INSERT ... SELECT` の腕）がフォーム関数の呼び出しを
 //! [`TriggerWrittenTablesScope`] で囲み、`tenant/trigger_insert.rs` が書いた表名を [`record`] へ渡す。
 //! 呼び出しが `Ok` なら `core` が [`TriggerWrittenTablesScope::take`] で表名を取り出して
-//! `mark_written` する。区間が張られていない `InTxn` 経路（ビュー経由・一時表・データ変更 CTE 等）では
+//! `mark_written` する。区間が張られていない `InTxn` 経路（ビュー経由・一時表等）では
 //! [`record`] が `false` を返し、呼び出し側が文の終わりに遅延 FK を即時検査する（PostgreSQL より
 //! 厳しいが、fail-open にはならない側に倒す）。
 

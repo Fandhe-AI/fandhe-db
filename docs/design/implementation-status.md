@@ -3583,3 +3583,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `removed` の doc・コメントを実装に揃え、`tracked: … #3693` の注記 78 行を open の受け皿（#3533）へ付け替えた。本番の判定は変更なし。
 - テスト: engine の `sql3787_removed_rejections`。記録: `docs/design/explicit-transaction.md`「#3787 の整理記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 残る形の受理は #3533（#3703）。
+
+### Issue #4232: データ変更 CTE の副文のトリガが書いた表の遅延 FK を Tx の終端で検査する（TABLE-17・TABLE-45・SQL-63 のポインタ）
+
+- 変更: `core.rs` のデータ変更 CTE の腕が `TriggerWrittenTablesScope` を張り、副文のトリガが書いた表を `mark_written` する。これで `INITIALLY DEFERRED` の FK は COMMIT で `23503`・Tx ごと巻き戻し、即時制約は従来どおり文末に検査する。
+- テスト: engine の `sql4232_dm_cte_deferred_fk`（束ね先 `sql_t40_up`。autocommit・明示 Tx・DDL 済みの Tx × 簡易・拡張、3 テナント）。変異確認は腕を外すと 3 件が落ちる。記録: `docs/design/explicit-transaction.md`「#4232 の実装記録」。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: `SET CONSTRAINTS` は非対応のまま（`42601`。`foreign-key.md` の D14。受け皿の Issue は起票待ち）。
