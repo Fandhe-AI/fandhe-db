@@ -1782,7 +1782,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP TYPE`（`public` の ENUM。#3781） | 印なし（`CREATE TYPE` と同じ。型は関係と名前空間が別） |
 | `DROP TYPE`（SCHEMA 配下の ENUM。#4023） | 印なし（public と同じ。`IF EXISTS` の skip は印を戻す） |
 | `RENAME TO`（public の表・SEQUENCE の単独形で、改名先が確定済みカタログに無い。#3782） | `renamed`＋`dropped`（下の「#3782 の実装記録」） |
-| `DROP VIEW`（CASCADE で matview が消える）・SCHEMA 配下や改名先が確定済みの `RENAME TO`・SCHEMA 配下の `RENAME COLUMN`（public の `RENAME COLUMN` は #3783 で `column_renamed`） | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
+| SCHEMA 配下や改名先が確定済みの `RENAME TO`・SCHEMA 配下の `RENAME COLUMN`（public の `RENAME COLUMN` は #3783 で `column_renamed`） | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る同じ種類の名前の作り直し | `recreated`（#3784。「#3784 の実装記録」） |
 | 同上で、種類の違う取り直し・改名済み・SCHEMA 配下・SERIAL の自動名の取り直し | `removed`（受け皿 #3693・#3785） |
 
