@@ -120,7 +120,7 @@ fn expression_and_partial_indexes_follow_the_new_name() {
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn policy_referenced_column_rename_is_refused_like_autocommit() {
-    use crate::sql3737_txn_update_delete_triggers::tx;
+    use crate::sql3737_txn_update_delete_triggers::{ctx, tx};
     use crate::sql3782_common::{step_ok, tag};
     let setup = [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, o INTEGER)",
@@ -132,16 +132,22 @@ fn policy_referenced_column_rename_is_refused_like_autocommit() {
         (RENAME, true),
         ("ALTER TABLE t RENAME COLUMN o TO o2", false),
     ] {
-        let mut got = Vec::new();
-        for core in [&w.oracle, &w.stacked] {
-            let mut s = owner_session();
-            let mut t = core.new_session_transaction();
-            step_ok(core, &mut s, &mut t, "BEGIN");
-            got.push(tag(&tx(core, "alice", &mut s, &mut t, q)));
-            let _ = tx(core, "alice", &mut s, &mut t, "ROLLBACK");
+        // 基準は明示 Tx を張らない autocommit。
+        let auto_got =
+            tag(&w
+                .oracle
+                .execute_sql_in_session(&ctx("alice"), &mut owner_session(), q));
+        let mut s = owner_session();
+        let mut t = w.stacked.new_session_transaction();
+        step_ok(&w.stacked, &mut s, &mut t, "BEGIN");
+        let stacked = tag(&tx(&w.stacked, "alice", &mut s, &mut t, q));
+        let _ = tx(&w.stacked, "alice", &mut s, &mut t, "ROLLBACK");
+        assert_eq!(auto_got, stacked, "{q}");
+        if refused {
+            assert!(stacked.starts_with("0A000"), "{q}: {stacked}");
+        } else {
+            assert!(stacked.starts_with("ok"), "{q}: {stacked}");
         }
-        assert_eq!(got[0], got[1], "{q}");
-        assert_eq!(got[1].starts_with("0A000"), refused, "{q}: {got:?}");
     }
 }
 

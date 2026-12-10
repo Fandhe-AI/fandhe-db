@@ -33,12 +33,13 @@ fn owned_drop_search_path_without_usage() {
                 .stacked_split(&mut ddl_role(1), &mut mk(), &[ddl], &[&pre, q])
                 .remove(1);
             assert_eq!(oracle, stacked, "{path} {who}");
-            assert!(
-                stacked.starts_with("42P01")
-                    || stacked.starts_with("42501")
-                    || stacked.starts_with("ok"),
-                "{path} {who}: {stacked}"
-            );
+            // 期待値は who と path の組ごとに固定する（USAGE の無い rb には SCHEMA 内の存在が見えない）。
+            let want = match (who, path) {
+                ("rb", _) => "42P01",
+                ("owner", _) => "ok",
+                _ => unreachable!(),
+            };
+            assert!(stacked.starts_with(want), "{path} {who}: {stacked}");
         }
     }
 }

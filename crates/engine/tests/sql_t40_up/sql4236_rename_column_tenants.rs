@@ -12,6 +12,11 @@ use crate::temp_db::CleanupGuard;
 const RENAME: &str = "ALTER TABLE t RENAME COLUMN a TO b";
 const TENANTS: [&str; 3] = ["alice", "bob", "carol"];
 
+/// テナントごとに一意な行の識別値（行の取り違えを検知する）。
+fn marker(i: usize) -> usize {
+    (i + 1) * 10
+}
+
 fn world(label: &str) -> (EngineCore, CleanupGuard) {
     let (core, g) = new_core(label);
     let mut s = ddl_session();
@@ -21,9 +26,9 @@ fn world(label: &str) -> (EngineCore, CleanupGuard) {
         &mut s,
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
     );
-    for t in TENANTS {
+    for (i, t) in TENANTS.iter().enumerate() {
         let mut o = ddl_session_for(t);
-        let q = format!("INSERT INTO t (id, a) VALUES (1, {})", t.len());
+        let q = format!("INSERT INTO t (id, a) VALUES (1, {})", marker(i));
         auto(&core, t, &mut o, &q);
     }
     (core, g)
@@ -46,7 +51,7 @@ fn uncommitted_rename_is_invisible_and_commit_publishes_it() {
     let before = reads(&core);
     for (i, t) in TENANTS.iter().enumerate() {
         assert!(
-            before[i * 2].contains(&t.len().to_string()),
+            before[i * 2].contains(&marker(i).to_string()),
             "{t}: {before:?}"
         );
         assert!(before[i * 2 + 1].contains("42703"), "{t}: {before:?}");
@@ -79,7 +84,7 @@ fn uncommitted_rename_is_invisible_and_commit_publishes_it() {
         assert!(after[i * 2].contains("42703"), "{t}: {after:?}");
         assert!(!after[i * 2 + 1].contains("42703"), "{t}: {after:?}");
         assert!(
-            after[i * 2 + 1].contains(&t.len().to_string()),
+            after[i * 2 + 1].contains(&marker(i).to_string()),
             "{t}: {after:?}"
         );
     }
