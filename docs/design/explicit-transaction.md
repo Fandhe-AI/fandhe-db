@@ -6275,7 +6275,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | EXPLAIN | (0, 0) |
 | INSERT / INSERT SELECT / UPDATE / DELETE / TRUNCATE | (2, 1) / (3, 1) / (6, 1) / (6, 1) / (8, 2) |
 | ビュー SELECT / SEQUENCE INSERT | (6, 1) / (3, 1) |
-| 索引に取られたビュー名の SELECT / INSERT | (1, 1) / (2, 1) |
+| 索引に取られたビュー名の SELECT / INSERT | (4, 1) / (2, 1) |
 
 変更ログの強制有効時は確認点を下限で比べる。
 

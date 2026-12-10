@@ -328,12 +328,12 @@ fn commit_plain(core: &EngineCore, target: &Target, r: &Reference) {
 fn first_value(core: &EngineCore, target: &Target) {
     if let Some(min) = target.first_value_min {
         let got = tag(&auto_as(core, "alice", "SELECT nextval('sq')"));
+        // 成功した単一行の単一セルだけを整数として読む（エラーコードや行数を数値扱いしない）。
         let n: i64 = got
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse()
-            .unwrap_or_else(|_| panic!("{got}"));
+            .strip_prefix("ok SELECT 1 [")
+            .and_then(|r| r.strip_suffix(']'))
+            .and_then(|c| c.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{got}"));
         assert!(n >= min, "{got}");
     }
 }
