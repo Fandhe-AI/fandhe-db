@@ -8,7 +8,7 @@
 use engine::core::EngineCore;
 use engine::interrupt::install_fire_after_checks_counting_immediate;
 
-use crate::sql3737_common::probe_auto;
+use crate::sql3737_common::{probe_auto, probe_in_tx};
 use crate::sql3746_common::*;
 
 const KNN: &str = "SELECT id FROM t ORDER BY embedding <#> '[1.0, 0.0]' LIMIT 4";
@@ -25,6 +25,8 @@ const REUSE: [&str; 4] = [
 ];
 const ALICE_RANK: &str = "3;1;2";
 const BOB_RANK: &str = "3;2;1";
+/// TX_WRITE の後の Tx 内の alice の順位。
+const TX_RANK: &str = "1;2;3";
 
 fn world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) {
     let (core, g) = new_core(label);
@@ -128,6 +130,8 @@ fn rollback_leaves_no_trace_in_caches() {
     let (mut s, mut t) = begin_session(&core, None);
     tx_ok(&core, &mut s, &mut t, TX_WRITE);
     let st = core.sql_arena_cache_stats();
+    assert_eq!(probe_in_tx(&core, &mut s, &mut t, KNN), TX_RANK);
+    assert_eq!(core.sql_arena_cache_stats().entries, st.entries);
     tx_ok(&core, &mut s, &mut t, CASCADE);
     assert_eq!(core.sql_arena_cache_stats().entries, st.entries);
     assert_eq!(seen(&core), base, "during tx");
@@ -168,6 +172,9 @@ fn cancelled_cascade_leaves_no_trace_in_caches() {
     let base = warm(&core);
     let (mut s, mut t) = begin_session(&core, None);
     tx_ok(&core, &mut s, &mut t, TX_WRITE);
+    let st = core.sql_arena_cache_stats();
+    assert_eq!(probe_in_tx(&core, &mut s, &mut t, KNN), TX_RANK);
+    assert_eq!(core.sql_arena_cache_stats().entries, st.entries);
     {
         let _g = install_fire_after_checks_counting_immediate(0);
         let e = tx(&core, &mut s, &mut t, CASCADE).expect_err("cancelled");
