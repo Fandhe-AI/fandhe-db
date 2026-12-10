@@ -3018,11 +3018,12 @@ PG17 実測（`scripts/pg17_compare.sh scripts/pg17_compare/txn_ddl/srf_expr_vie
 | -- | ---- | ------ | ---- |
 | `generate_series(1, 5, 0)` の簡易クエリ | 列の RowDescription を返したあと `22023` | RowDescription なしで `22023` | (b) 意図的な差（SQLSTATE は一致。実行前に列を公開しない） |
 | 同名の UDF を持つテナントの `generate_series` | 組み込みが先 | ルーチンが先 | (b) 意図的な差（既存 UDF の互換性） |
-| `generate_series` の数値・時刻型の引数 | 成功 | `0A000` | (b) 意図的な差（整数だけ実装。`intentional:` 注記済み） |
-| DDL 済みの Tx の単独 `SELECT ... FROM generate_series` | 成功 | `0A000` | (b) 意図的な差（`INSERT ... SELECT` の内側だけ開けた） |
+| `generate_series` の数値・時刻型の引数 | 成功 | `0A000` | (a) 未対応（#3160。整数だけ実装。拒否固定は `tracked: #3160`） |
+| DDL 済みの Tx の単独 `SELECT ... FROM generate_series` | 成功 | `0A000` | (a) 未対応（#3533。`INSERT ... SELECT` の内側だけ開けた） |
+| `generate_series` の行数が結果行数上限を超える | 成功（上限なし） | `54000` | (b) 意図的な差（DoS を避ける fail-closed の安全弁。`intentional:` 注記済み） |
 | 式つき列のビューが表の行数上限超過 | 成功 | `54000` | (b) 意図的な差（fail-closed） |
-| 式つき列のビュー経由の書き込み | 更新可 | `55000` | (b) 意図的な差（評価後射影形は自動更新の対象外。ビュー経由の更新は #3691） |
-| `EXPLAIN INSERT ... SELECT ... generate_series` | 成功 | 従来の拒否のまま | (b) 意図的な差 |
+| 式つき列のビュー経由の書き込み | 計算列（式の列）への書き込みは `55000`。計算列を含まない列だけの書き込みは更新可（PG の自動更新ビューの規則。本作業では PG17 実測していない） | 計算列への書き込みは `55000`。ビューが自動更新の対象外のため、計算列を含まない列だけの書き込みも `55000` | 計算列への書き込みは一致。列の部分集合の書き込みは (a) 未対応（#3691） |
+| `EXPLAIN INSERT ... SELECT ... generate_series` | 成功 | 従来の拒否のまま | (a) 未対応（#3533） |
 
 テナント境界: 他テナントの同名ルーチン・行の有無で、件数・タグ・文言は変わらない（結合テスト `sql3799_insert_select_srf_expr_view`）。未検証: 旧方式（疑似列 `id`）の表を本文にした式つき列のビューでの `id` の解決・wire-server 側の RowDescription の個別テスト。
 
