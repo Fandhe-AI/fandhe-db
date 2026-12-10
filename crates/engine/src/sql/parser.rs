@@ -6394,6 +6394,20 @@ fn resolve_conflict_target_constraint(
     })
 }
 
+/// 列リスト形 `ON CONFLICT (<col>, ...)` の索引推論だけを行う（Bind の段の早期判定。結果は捨てる）。
+/// 制約名形・対象省略は何もしない。`DO UPDATE` 側の束縛は実行本体が従来の順で行う。
+pub(crate) fn infer_conflict_target_columns(
+    clause: &OnConflictClause,
+    schema: &TableSchema,
+) -> Result<(), SqlSurfaceError> {
+    match &clause.target {
+        ConflictTargetSpec::Columns(cols) => {
+            resolve_conflict_target_columns(cols, schema).map(|_| ())
+        }
+        ConflictTargetSpec::Constraint(_) | ConflictTargetSpec::Omitted => Ok(()),
+    }
+}
+
 /// 列リスト形 `ON CONFLICT (<col>, ...)` の解決（[`resolve_conflict_target`] の本体）。
 fn resolve_conflict_target_columns(
     target: &[String],
