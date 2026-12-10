@@ -30,13 +30,14 @@ CI は PR ごとに走るため、遅いジョブはそのまま開発速度の�
 - 例外 3（別枠。組織承認済み 2026-12-10〔AI レビューの `preflight`・`post_feedback`・集約の `ai-review-gate` は 2026-12-09〕。
   例外 2 の review ジョブの例外とは別の、限定的な許可）: 軽量の job は、軽量ランナーの public 用（ラベル `gha-light-public`）で動かしてよい。
   条件・適用範囲は Fandhe-AI/actions の `docs/runner-policy.md` §3 に従い、ここへ書き写さない
-  （要点: ビルド・テスト・Docker・sudo・apt・`GITHUB_TOKEN` 以外の secrets・公開や release を使わない軽い job だけ）。書いてよい場所は次の 2 つだけ。
+  （要点: cargo・node・pip などの取得やビルド、Docker・sudo・apt・`GITHUB_TOKEN` 以外の secrets・公開や release を使わない軽い job だけ。
+  標準ライブラリだけの bash・python3 の検査・単体テストは可）。書いてよい場所は次の 2 つだけ。AGENTS.md「CI・ワークフローの改変（P1）」にも同じ一覧がある（変えるときは両方）。
   - `ai-review.yml`（wrapper）の `post-feedback-runner: gha-light-public`（preflight・post_feedback）と `gate-runner: gha-light-public`（gate）
   - 次の job の `runs-on: gha-light-public`（単独のラベル。`self-hosted` や配列では書かない）。`ci.yml` の `change-log-oracle`・`test-bundles`
     （shard の結果を集める集約ジョブ）・`core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`
     （cargo を使わない bash・python3 の検査）、`main-red-notify.yml` の `notify`・`notify-detect-features`、`ai-review.yml` の `skip-guard`
     （bash と `gh api` だけの判定。ai-review を呼ぶ部分の `uses`・`with` はこの例外で変えない）
-  `runner`・`runner-label`・`runner-json` など他の runner 宣言と、上に挙げない job（shard・cargo・Docker・大きい checkout の job など）は、
+  `runner`・`runner-label`・`runner-json` など他の runner 宣言と、上に挙げない job（shard・cargo・Docker・ビルド成果物や cache を取り込む job など）は、
   従来どおり GitHub ホステッドだけ。対象を足すときは AGENTS.md「CI・ワークフローの改変（P1）」とこの一覧を先に変える。
 - reusable workflow（`Fandhe-AI/actions`）には `runner-label: ubuntu-latest` / `runner-json: '"ubuntu-latest"'` / `post-feedback-runner: ubuntu-latest` を、その workflow が持つ入力に応じて明示する（`ai-review.yml` は `post-feedback-runner` と `gate-runner` だけで、両方とも例外 3 により `gha-light-public` にしてよい。review ジョブの runner は呼び出し先が provider ごとに持つ）
 - 第三者 action は SHA 固定（`# vX.Y.Z` コメント付き）。`@latest` を許すのは `Fandhe-AI/actions` のみ（AGENTS.md「CI・ワークフローの改変」）
