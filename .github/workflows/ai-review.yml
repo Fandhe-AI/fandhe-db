@@ -50,7 +50,8 @@ jobs:
   # （Fandhe-AI/actions の ai-review/README.md「skip-branch-prefixes の受容済み残留リスク」。
   # 第三者の write コラボレーターを迎える・作成主体が変わる場合は見直す）。
   skip-guard:
-    runs-on: ubuntu-latest
+    # 軽量の job（Fandhe-AI/actions の docs/runner-policy.md §3）。GitHub ホステッドの同時実行の枠を空けるため軽量ランナーの public 用で動かす
+    runs-on: gha-light-public
     # ハングしたジョブの無期限実行を防ぐ
     timeout-minutes: 5
     # PR の変更ファイル一覧と tree の取得にのみ使う（読み取り専用）
