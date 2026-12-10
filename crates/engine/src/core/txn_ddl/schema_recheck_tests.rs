@@ -456,6 +456,55 @@ fn alter_table_wrapper_honors_revoke_of_usage_for_plain_forms() {
     assert_eq!(run(&txn), Err("42501"));
 }
 
+/// SCHEMA 配下の表の `ALTER TABLE` が別 SCHEMA の ENUM 型を列型にするとき、型の SCHEMA の USAGE も write txn 上で
+/// 判定し直す（Issue #3714）。同じ Tx の REVOKE の後は古い権限で通らず（`42501`）、GRANT の後は通る。
+#[test]
+fn alter_table_wrapper_rechecks_usage_of_the_enum_type_schema() {
+    use crate::sql::allowlist::ValidatedAlterTable as A;
+    use crate::sql::ddl_column_type::SqlColumnTypeName as T;
+    let (core, _g, mut o, a, id) = fixture("recheck-alter-enum-type");
+    core.execute_sql_in_session(&ctx(), &mut o, "CREATE SCHEMA s2")
+        .expect("create schema");
+    let id2 = core
+        .storage
+        .schema_id("t1", "s2")
+        .expect("id")
+        .expect("some");
+    core.execute_sql_in_session(&ctx(), &mut o, "GRANT USAGE ON SCHEMA s TO alice")
+        .expect("grant");
+    let key = format!("#{id}.t");
+    for sql in [
+        "ALTER TABLE t ADD COLUMN m mood",
+        "ALTER TABLE t ALTER COLUMN c TYPE mood[]",
+    ] {
+        let mut stmt = parse_alter(sql);
+        let ty = T::Enum(format!("#{id2}.mood"));
+        match &mut stmt {
+            A::AddColumn(c) => c.column_type = ty,
+            A::AlterColumnType(c) => {
+                c.column_type = T::Array {
+                    elem: Box::new(ty),
+                    max_len: None,
+                    ndims: 1,
+                }
+            }
+            other => panic!("unexpected form: {other:?}"),
+        }
+        let run = |txn: &crate::sql::transaction::SessionTransaction<'_>| {
+            let w = txn.write_txn().expect("writer");
+            core.recheck_alter_table_schemas_in_write_txn(&ctx(), &a, w, &key, &stmt)
+                .map_err(|e| e.wire_code())
+        };
+        let mut txn = core.new_session_transaction();
+        exec(&core, &mut o, &mut txn, "BEGIN");
+        exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+        assert_eq!(run(&txn), Err("42501"), "{sql}");
+        exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s2 TO alice");
+        assert_eq!(run(&txn), Ok(()), "{sql}");
+        exec(&core, &mut o, &mut txn, "ROLLBACK");
+    }
+}
+
 fn parse_alter(sql: &str) -> crate::sql::allowlist::ValidatedAlterTable {
     let tokens = crate::sql::lexer::tokenize(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     crate::sql::allowlist::validate_alter_table_tokens(&tokens)
@@ -489,7 +538,7 @@ fn variant_label(a: &crate::sql::allowlist::ValidatedAlterTable) -> &'static str
 
 /// `schema_alter_shape_allowed` の真偽表（SQL-80・TABLE-27 のポインタ）。全 variant と、列型の種類ごとの値を固定する。
 /// `SetSchema`（真）・`RowSecurity`（偽）は呼び出し元で先に分岐し到達しないが、現状の値を固定する。
-// tracked: #3714, #3533
+// tracked: #3533
 #[test]
 fn schema_alter_shape_allowed_truth_table() {
     use std::collections::BTreeSet;
@@ -530,15 +579,15 @@ fn schema_alter_shape_allowed_truth_table() {
             "ALTER TABLE t ALTER COLUMN a SET NOT NULL, ALTER COLUMN b DROP DEFAULT",
             true,
         ),
-        ("ALTER TABLE t ADD COLUMN m mood", false),
-        ("ALTER TABLE t ADD COLUMN m mood[]", false),
-        ("ALTER TABLE t ALTER COLUMN c TYPE mood", false),
-        ("ALTER TABLE t ALTER COLUMN c TYPE mood[]", false),
+        ("ALTER TABLE t ADD COLUMN m mood", true),
+        ("ALTER TABLE t ADD COLUMN m mood[]", true),
+        ("ALTER TABLE t ALTER COLUMN c TYPE mood", true),
+        ("ALTER TABLE t ALTER COLUMN c TYPE mood[]", true),
         ("ALTER TABLE t ALTER COLUMN c DROP EXPRESSION", true),
         ("ALTER TABLE t ENABLE ROW LEVEL SECURITY", false),
         (
             "ALTER TABLE t ADD COLUMN a INTEGER, ADD COLUMN m mood",
-            false,
+            true,
         ),
         (
             "ALTER TABLE t ADD COLUMN a INTEGER, ALTER COLUMN b DROP EXPRESSION",
@@ -637,4 +686,46 @@ fn alter_table_recheck_honors_revoke_usage_in_the_same_transaction() {
     for sql in forms {
         assert_eq!(run(&txn, sql), Ok(()), "{sql}");
     }
+}
+
+/// `ALTER TABLE` の ENUM 型の依存先の SCHEMA が消えているとき、型の定義が残っていれば不変条件の違反として
+/// 内部エラー（`XX000`）で閉じる。型が無ければ本体の型解決（`42704`）へ渡すため再判定は通る（Issue #3714）。
+#[test]
+fn alter_table_enum_type_in_a_dead_schema_with_a_stale_definition_is_an_internal_error() {
+    let (core, _g, mut o, _a, id) = fixture("recheck-alter-stale-enum");
+    let table_key = format!("#{id}.t");
+    let dead_key = format!("#{}.mood", id + 1000);
+    // 内部キーは字句解析を通らないため、型名を解決済みの形（内部キー）へ差し替えた文を使う。
+    let tokens = crate::sql::lexer::tokenize("ALTER TABLE t ADD COLUMN m mood").expect("tokenize");
+    let mut stmt = crate::sql::allowlist::validate_alter_table_tokens(&tokens).expect("validate");
+    match &mut stmt {
+        crate::sql::allowlist::ValidatedAlterTable::AddColumn(c) => {
+            c.column_type = crate::sql::ddl_column_type::SqlColumnTypeName::Enum(dead_key.clone());
+        }
+        other => panic!("unexpected shape: {other:?}"),
+    }
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(
+        &core,
+        &mut o,
+        &mut txn,
+        "GRANT USAGE ON SCHEMA s TO owner_r",
+    );
+    let run = |txn: &crate::sql::transaction::SessionTransaction<'_>| {
+        let w = txn.write_txn().expect("writer");
+        core.recheck_alter_table_schemas_in_write_txn(&ctx(), &o, w, &table_key, &stmt)
+            .map_err(|e| e.wire_code())
+    };
+    // 型の定義が無い（正常）: 再判定は通し、本体の型解決へ渡す。
+    assert_eq!(run(&txn), Ok(()));
+    // 存在しない SCHEMA の配下に型の定義が残っている（不変条件の違反）。
+    {
+        let w = txn.write_txn().expect("writer");
+        let def: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("enum_types");
+        let mut t = w.open_table(def).expect("open enum_types");
+        t.insert(dead_key.as_str(), b"x".as_slice())
+            .expect("insert stale definition");
+    }
+    assert_eq!(run(&txn), Err("XX000"));
 }
