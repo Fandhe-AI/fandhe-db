@@ -788,3 +788,73 @@ fn refresh_body_does_not_evaluate_other_contexts_in_the_executors_statement() {
     }
     assert_eq!(checks[0], checks[1], "{checks:?}");
 }
+
+// --- #4003: 拡張クエリ（Parse/Bind/Execute）の入口 ---------------------------------------------
+
+/// DDL 権限と解決テナントを束縛したセッション（wire-server の接続と同じ）。
+fn ext_session(tenant: &str) -> SessionState {
+    let mut session = ddl_session();
+    assert!(session.bind_resolution_tenant(tenant));
+    session
+}
+
+/// 拡張クエリの呼び出し順（Parse → Bind → Describe → Execute）で `CREATE UNIQUE INDEX` を 1 文実行する。
+fn ext_index(core: &EngineCore, tenant: &str) -> Observed {
+    observe(|| {
+        let mut session = ext_session(tenant);
+        let mut txn = core.new_session_transaction();
+        let prepared = std::sync::Arc::new(core.parse_sql_prepared_with_declared_in_txn(
+            &session,
+            &txn,
+            INDEX,
+            &[],
+        )?);
+        let refreshed = core.refresh_prepared_in_txn(&session, &txn, &prepared)?;
+        let parsed = core.bind_refreshed_in_txn(&session, &txn, &refreshed, &[])?;
+        core.describe_parsed_in_txn(&session, &txn, &parsed)?;
+        core.execute_prepared_in_txn(&ctx(tenant), &mut session, &mut txn, &refreshed, &parsed)
+    })
+}
+
+/// 拡張クエリでも、bob の文脈の重複・量によらず alice の観測値は bob の実体が無い世界と一致する。
+#[test]
+fn alice_unique_index_via_extended_query_matches_the_world_without_bob_entity() {
+    let mut base: Option<Observed> = None;
+    for (name, spec) in Spec::all() {
+        let (_g, core) = world(&format!("t42x-ext-{name}"), &spec);
+        auto_ok(&core, "alice", MV);
+        let seen = ext_index(&core, "alice");
+        assert!(seen.result.is_ok(), "{name}: {seen:?}");
+        assert!(seen.checks > 0, "{name}: the scan must pass check points");
+        match &base {
+            None => base = Some(seen),
+            Some(b) => assert_eq!(&seen, b, "{name} differs from the world without bob"),
+        }
+        assert!(auto(&core, "alice", CONCURRENTLY).result.is_ok(), "{name}");
+    }
+}
+
+/// alice の文脈の重複は、拡張クエリでも全世界で `23505` かつ同一の固定文言・確認点の数になる。
+#[test]
+fn alice_duplicate_via_extended_query_is_23505_with_a_fixed_message_in_every_world() {
+    let mut base: Option<Observed> = None;
+    for (name, spec) in Spec::all() {
+        let spec = Spec {
+            alice_extra: vec!["a1"],
+            ..spec
+        };
+        let (_g, core) = world(&format!("t42x-ext-dup-{name}"), &spec);
+        auto_ok(&core, "alice", MV);
+        let seen = ext_index(&core, "alice");
+        assert_eq!(seen.code(), Some("23505"), "{name}: {seen:?}");
+        let text = format!("{seen:?}");
+        for leaked in ["alice", "bob", "carol", "a1", "dup", "b1", "c1"] {
+            assert!(!text.contains(leaked), "{name}: leaks {leaked}: {text}");
+        }
+        match &base {
+            None => base = Some(seen),
+            Some(b) => assert_eq!(&seen, b, "{name}"),
+        }
+        auto_ok(&core, "alice", "CREATE INDEX ux_body ON mv (body)");
+    }
+}
