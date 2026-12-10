@@ -842,6 +842,40 @@ fn truncate_prefers_a_temp_table_over_a_same_named_view() {
     }
 }
 
+/// Issue #3754 の追補（PR #4202 の指摘の確認）: 別の DDL を積んだ Tx での `TRUNCATE <確定済みのビュー>` は、簡易と
+/// DDL の前に Parse した拡張が `42809`、DDL の後に Parse した拡張が固定文言の `0A000`（ビューの読み取りの拒否）。
+/// これは #3754 の前から同じで、`42809` が `0A000` に変わる退行ではない。いずれも基表の行は残る。
+/// 同じ Tx で作ったビューへの `TRUNCATE` は、どの経路も書き込みへ届かず `42P01`（#3754 の前から同じ）。
+#[test]
+fn truncate_a_view_in_a_tx_with_other_ddl_never_reaches_the_write() {
+    let (core, _g) = path_world("sql3754-otherddl");
+    let rows = auto_resp(&core, OPERATOR, "SELECT id FROM t");
+    let wrong = Resp::Err("42809", "wrong object type: v".to_string());
+    let after_ddl = Resp::Err(
+        "0A000",
+        "not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet"
+            .to_string(),
+    );
+    let pre_a = ["CREATE TABLE x (id int)"];
+    for (ext, expect) in [
+        (None, &wrong),
+        (Some(false), &after_ddl),
+        (Some(true), &wrong),
+    ] {
+        let mut o = obs(OPERATOR, &pre_a, "TRUNCATE v");
+        o.ext = ext;
+        assert_eq!(run_obs(&core, &o).0, *expect, "a ext={ext:?}");
+    }
+    let pre_b = ["CREATE VIEW nv AS SELECT id, body FROM t"];
+    for ext in [None, Some(false), Some(true)] {
+        let mut o = obs(OPERATOR, &pre_b, "TRUNCATE nv");
+        o.ext = ext;
+        let expect = Resp::Err("42P01", "undefined table: nv".to_string());
+        assert_eq!(run_obs(&core, &o).0, expect, "b ext={ext:?}");
+    }
+    assert_eq!(auto_resp(&core, OPERATOR, "SELECT id FROM t"), rows);
+}
+
 // ---------------------------------------------------------------------
 // 受入基準 4: ACL・ポリシー・所有者・トリガ
 // ---------------------------------------------------------------------

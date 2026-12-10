@@ -3788,11 +3788,8 @@ impl EngineCore {
         stmt: &crate::sql::allowlist::ValidatedTruncate,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         for name in &stmt.table_names {
-            if self
-                .view_definition_overlaid(name)
-                .map_err(crate::catalog::table_lookup_error)?
-                .is_some()
-            {
+            // 同じ Tx で作ったビューも拾う（`is_view_overlaid` と同じ判定。読めないときはビュー扱いで拒否側に倒す）。
+            if self.is_view_overlaid(name) {
                 return Err(crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
                     name: name.clone(),
                 });
