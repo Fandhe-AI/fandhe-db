@@ -304,6 +304,17 @@ fn alter_add_column_serial_and_identity_syntax_stage_expands_the_declaration() {
             SerialKind::Big,
             SqlColumnTypeName::BigInt,
         ),
+        // `id` は構文段を通る（従来方式・移行済みの表の拒否は実行段。#3800）。
+        (
+            "ALTER TABLE t ADD COLUMN id SERIAL",
+            SerialKind::Int,
+            SqlColumnTypeName::Integer,
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN ID BIGSERIAL",
+            SerialKind::Big,
+            SqlColumnTypeName::BigInt,
+        ),
     ] {
         let a = parse_add(sql);
         assert_eq!(a.serial, Some(kind), "{sql}");
@@ -343,7 +354,6 @@ fn alter_add_column_serial_and_identity_combination_rules() {
             "22023",
         ),
         ("ALTER TABLE t ADD COLUMN n SERIAL[]", "0A000"),
-        ("ALTER TABLE t ADD COLUMN id SERIAL", "42601"),
     ] {
         let tokens = tokenize(sql).expect("tokenize");
         let err = crate::sql::allowlist::validate_alter_table_tokens(&tokens)

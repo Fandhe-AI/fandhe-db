@@ -16642,17 +16642,12 @@ impl<'a> Parser<'a> {
                 // `IF NOT EXISTS`（TABLE-36、Issue #1633）。列名の直前に置く。
                 let if_not_exists = self.parse_optional_if_not_exists();
                 let column_name = self.expect_ident()?;
-                // 予約列名（`id`／`tenant_id`／`visibility`。ASCII の大文字小文字を
-                // 無視）は `parse_create_table_column` と同じく構造検証段階で拒否する
-                // （`sql::parser` がこれら 3 語を疑似列・RLS 内部列として扱う契約と
-                // 整合させ、DDL でこれらを隠蔽する列を作らせない。fail-closed。
-                // security.md「アクセス制御の不備」対応）。カタログを参照しない
-                // 判定のため権限ゲートより前に置いても存在オラクルにならない。
-                // `check`／`constraint`（Issue #906・#1067）も `CREATE TABLE` と
-                // 同じ予約列名として揃える（同じ列定義を `CREATE TABLE` で再現
-                // できない列を ALTER 経由で作らせない）。
-                if column_name.eq_ignore_ascii_case("id")
-                    || column_name.eq_ignore_ascii_case("tenant_id")
+                // 予約列名（`tenant_id`／`visibility`／`check`／`constraint`。ASCII の大文字小文字を
+                // 無視）は `parse_create_table_column` と同じく構文段で拒否する（RLS 内部列を隠す列や
+                // `CREATE TABLE` で再現できない列を作らせない。fail-closed）。
+                // `id` は行識別方式に依存するため構文段では通し、実行段（`sql::ddl`）が権限・存在確認の後に
+                // 従来方式・移行済みの表だけ 42601 で拒否する（#3800。存在オラクルにならない順序）。
+                if column_name.eq_ignore_ascii_case("tenant_id")
                     || column_name.eq_ignore_ascii_case("visibility")
                     || column_name.eq_ignore_ascii_case("check")
                     || column_name.eq_ignore_ascii_case("constraint")
