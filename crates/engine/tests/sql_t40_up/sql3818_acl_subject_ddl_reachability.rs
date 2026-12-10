@@ -450,12 +450,11 @@ const AFTER_SCHEMA_DDL: &str = "0A000: not supported inside an explicit transact
 const AFTER_SCHEMA_DDL_SIMPLE: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [Failed]";
 
 /// 所有者なら通る種別（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME`）は、ACL の対象でも DDL 済みの Tx に到達する。到達した後の
-/// 拡張クエリは固定文言の `0A000`（意図的な拒否。根拠は設計記録）。この Tx は `schema_changed` で閉じており、所有者相当の対照も
+/// 拡張クエリは固定文言の `0A000`（未対応。受け皿は #3533。根拠は設計記録）。この Tx は `schema_changed` で閉じており、所有者相当の対照も
 /// 同じ文言になり、簡易クエリは別の固定文言で拒否される（Tx は `Failed`）。付与の無い世界でも後段の判定は基準と同じ
 /// （Parse の段の `42501`）。権限の変更（所有する表への `GRANT`・`ALTER DEFAULT PRIVILEGES`）は Issue #4151 で受理に変わった
 /// （下の `acl_subject_reaches_privilege_ddl_and_reads_are_accepted`）。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3818 の実装記録」
+// tracked: #3533
 #[test]
 fn acl_subject_reaches_ddl_through_owner_kinds_and_stays_rejected() {
     // (行, 拡張クエリの固定文言, 簡易クエリの固定文言, 所有者相当の対照の固定文言（状態を除く。無ければ対照を取らない）)

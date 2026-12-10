@@ -115,7 +115,7 @@ const FOLLOWERS: &[&str] = &[
 ];
 
 /// 種別ごと・2 種の混在のどれでも、後続文は従来と同じ固定文言の `0A000`。DDL・`SET`/`SHOW` は通る。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#4149 の実装記録」
 #[test]
@@ -136,7 +136,7 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
         "GRANT SELECT ON docs TO carol",
     ]);
     sets.push(vec!["DROP FUNCTION trg2", "DROP TRIGGER g ON sa.t"]);
-    // 結線済みの `Trigger` と他の種別の混在は閉じる（Issue #4153。受け皿は #4155）。
+    // 結線済みの `Trigger` と他の種別の混在は閉じる（Issue #4153。#3533 の残件）。
     sets.push(vec![
         "DROP TRIGGER g ON sa.t",
         "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
@@ -184,7 +184,7 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
 }
 
 /// SCHEMA の USAGE だけの Tx は従来どおり受理し、他の印が混ざると拒否へ倒れる。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#4149 の実装記録」
 #[test]
@@ -201,7 +201,7 @@ fn schema_usage_only_keeps_its_own_acceptance() {
 }
 
 /// `ROLLBACK TO` は印の集合ごと戻る。前に立てた印は残り、後の印だけが消える。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#4149 の実装記録」
 #[test]
@@ -286,7 +286,7 @@ fn acl_gate_decides_reads_after_privilege_ddl() {
 }
 
 /// 他テナントに同名のロール・表・SCHEMA があっても、応答（SQLSTATE・全文・Tx の状態）は変わらない。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#4149 の実装記録」
 #[test]

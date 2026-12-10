@@ -7844,7 +7844,7 @@ impl EngineCore {
 
     /// [`Self::refresh_prepared_in_txn`] の本体（重ね見は呼び出し元が張る）。読み取り元の選択と Tx の版の照合を行う。
     /// DDL 済みの Tx で、ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の文は固定文言の
-    /// `0A000`（Issue #3551・D7・#3744。受け皿は #3713）。
+    /// `0A000`（Issue #3551・D7・#3744。#3533 の残件。「#3818 の実装記録」）。
     pub(crate) fn refresh_prepared_for_txn(
         &self,
         session: &crate::sql::mode::SessionState,

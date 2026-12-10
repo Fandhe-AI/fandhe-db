@@ -175,8 +175,8 @@ fn table() -> Vec<(Who, bool, &'static str, &'static str)> {
 
 /// 主体ごとの `BEGIN` → DDL（所有者）→ `MERGE`（主体）の結果表（簡易・拡張）。基準と DDL を積んだ Tx の両方を絶対値で固定し、
 /// 他テナント（bob・carol）の行の有無でも変わらない。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000` で、
-/// 基準より広く通らない（#3818 の意図的な拒否）。
-// intentional: docs/design/explicit-transaction.md
+/// 基準より広く通らない（#3818・#3533 の残件）。
+// tracked: #3533
 #[test]
 fn bound_role_matrix_for_merge_after_ddl_is_pinned_per_principal_and_entry() {
     for (who, extended, base, ddl) in table() {
@@ -218,8 +218,8 @@ fn update_only_grant_suffices_for_an_update_only_merge() {
 }
 
 /// 同じ Tx の中の `REVOKE`（DDL の後）は、主体の `MERGE` に古い権限で通る経路を残さない。DDL 済みの Tx は guarded で固定文言の
-/// `0A000`、`REVOKE` を確定させた基準の世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。受け皿 #3713）。
-// tracked: #3713
+/// `0A000`、`REVOKE` を確定させた基準の世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。#3533 の残件）。
+// tracked: #3533
 #[test]
 fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
     for extended in [false, true] {

@@ -916,7 +916,7 @@ fn set_default_nextval_after_restart_draws_from_the_restarted_position() {
     assert_eq!(column_n(&core), vec![1, 2, 1]);
 }
 
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn view_replace_and_schema_with_elements_are_rejected_after_create_function_in_the_txn() {
     let (core, _g) = new_core("sql3554-after-function");
