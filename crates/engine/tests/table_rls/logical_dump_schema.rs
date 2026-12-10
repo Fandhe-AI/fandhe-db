@@ -21,6 +21,71 @@ use engine::storage::{Storage, Visibility};
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
+/// `CREATE ROLE ... PASSWORD 'SCRAM-SHA-256$...'` の SCRAM verifier の値だけを `PASSWORD ''` に置き換える。
+/// 越境検査の対象文字列を作る前処理で、乱数を含む base64 の verifier に他テナントの名前が偶然現れても誤検知しないようにする。
+/// `LEGACY PASSWORD` の旧形式ハッシュなど、それ以外の値は残し、他テナントの資格情報の漏えいを検出できるようにする。
+/// 引用符の二重化（`''`）はリテラルの内側として扱う。
+fn strip_password_literals(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    // 取り除くのは乱数を含む SCRAM verifier の値だけ。`LEGACY PASSWORD` の旧形式ハッシュなどは越境検査の対象に残す。
+    const HEAD: &str = "PASSWORD 'SCRAM-SHA-256$";
+    while let Some(pos) = rest.find(HEAD) {
+        let head_end = pos + "PASSWORD '".len();
+        if rest[..pos].ends_with("LEGACY ") {
+            out.push_str(&rest[..head_end]);
+            rest = &rest[head_end..];
+            continue;
+        }
+        out.push_str(&rest[..head_end]);
+        let body = &rest[head_end..];
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        let mut close = None;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                close = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        match close {
+            Some(c) => rest = &body[c..],
+            // 閉じていないリテラルは取り除かずに残す（検査対象から外さない側）。
+            None => {
+                out.push_str(body);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// ダンプの各文を、`PASSWORD` の値を除いたうえで改行区切りに連結する。越境検査（部分文字列の不在確認）の入力に使う。
+fn dump_text_without_passwords(stmts: &[(DdlSection, String)]) -> String {
+    stmts
+        .iter()
+        .map(|(_, s)| strip_password_literals(s))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `name` が識別子の境界（前後が英数字・`_` でない位置）で現れるか。自テナント側の存在確認に使い、
+/// 別の語の一部との偶然の一致を存在の根拠にしない。
+fn has_ident(text: &str, name: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, m)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + m.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
 fn ctx(tenant: &str) -> PolicyContext {
     PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
         .expect("valid tenant")
@@ -279,11 +344,7 @@ fn other_tenants_objects_never_appear_in_a_tenants_dump() {
         "ALTER TABLE shared_t ENABLE ROW LEVEL SECURITY",
     );
     let a = dump(&src, &SchemaDdlScope::shared_and_tenant("tenant-a")).expect("dump a");
-    let text: String = a
-        .iter()
-        .map(|(_, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = dump_text_without_passwords(&a);
     for secret in [
         "b_secret",
         "bt1",
@@ -294,20 +355,16 @@ fn other_tenants_objects_never_appear_in_a_tenants_dump() {
     ] {
         assert!(!text.contains(secret), "{secret} leaked into tenant-a dump");
     }
-    assert!(text.contains("a_only") && text.contains("role_of_a"));
+    assert!(has_ident(&text, "a_only") && has_ident(&text, "role_of_a"));
     let b = dump(&src, &SchemaDdlScope::shared_and_tenant("tenant-b")).expect("dump b");
-    let text_b: String = b
-        .iter()
-        .map(|(_, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text_b = dump_text_without_passwords(&b);
     for secret in ["a_only", "at1", "role_of_a"] {
         assert!(
             !text_b.contains(secret),
             "{secret} leaked into tenant-b dump"
         );
     }
-    assert!(text_b.contains("b_secret") && text_b.contains("pol_of_b"));
+    assert!(has_ident(&text_b, "b_secret") && has_ident(&text_b, "pol_of_b"));
     // 他テナントしか SCHEMA を持たない状況でも、テナントを持たない共有分の書き出しは成功する。
     dump(&src, &SchemaDdlScope::shared_only()).expect("shared dump");
 }
@@ -408,11 +465,7 @@ fn other_tenants_schema_scoped_sequences_do_not_affect_the_dump() {
     ok(&src, "tenant-b", "INSERT INTO b_secret.bt DEFAULT VALUES");
     let after = dump(&src, &scope).expect("dump with other tenant state");
     assert_eq!(before, after);
-    let text: String = after
-        .iter()
-        .map(|(_, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = dump_text_without_passwords(&after);
     assert!(!text.contains("b_secret"));
     let b = dump(&src, &SchemaDdlScope::shared_and_tenant("tenant-b")).expect("dump b");
     assert!(b
@@ -459,7 +512,7 @@ fn schema_scoped_enum_types_round_trip_and_other_tenants_do_not_leak() {
             "CREATE TYPE app.zeta AS ENUM ('a', 'it''s')",
         ]
     );
-    assert!(!after.iter().any(|(_, s)| s.contains("secret")));
+    assert!(!dump_text_without_passwords(&after).contains("secret"));
     // 空の DB へ復元して再書き出しが一致する。
     let dst = open_core(&p2);
     replay(&dst, "tenant-a", &before);
@@ -673,11 +726,7 @@ fn another_tenants_roles_and_privileges_never_reach_the_dump() {
         "GRANT USAGE ON SCHEMA hidden_schema TO other_secret",
     );
     let a_dump = dump_text(&src, "tenant-a");
-    let all: String = a_dump
-        .iter()
-        .map(|(_, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let all = dump_text_without_passwords(&a_dump);
     for leaked in [
         "other_secret",
         "hidden_schema",

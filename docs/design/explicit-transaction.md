@@ -2804,7 +2804,7 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | IDENTITY ALWAYS への明示値（`428C9`）・BY DEFAULT への明示値と採番 | 一致 | 同 | 一致 |
 | 表を作った後の `SAVEPOINT` へ戻る `ROLLBACK TO` の後の採番・`IF NOT EXISTS`・不正なオプション | 一致 | 同 | 一致 |
 | `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3533。engine 側の埋め戻し規則は `sql80_txn_add_column_serial.rs` が固定） |
-| 既存行のある表への `ADD COLUMN ... serial` | 成功 | `42601` | (c) #3800（既存行のある表への `ADD COLUMN serial`） |
+| 既存行のある表への `ADD COLUMN ... serial` | 成功 | 成功（#3800） | engine 側の規則はテストで固定。PG17 の実機照合は #3533（原因は列名 `id` の構文段の予約。採番方式の表では受理） |
 | Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | `0A000` | (c) #3798（Tx 内および自動コミットの `SELECT nextval(...)` の形） |
 | `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `0A000`（`SELECT nextval(...)` の形が通らないため観測できない） | 上の行に同じ |
 
@@ -2993,7 +2993,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 1. ENUM 列の結果列の型 OID（本実装は `25`）: #3797 で据え置きと判断（型固有の OID の公告は #3562 の U7）
 2. `SELECT nextval('seq')` の形（Tx 内・自動コミットともに `0A000`。ただし他の形の採番は通る）: #3798
 3. `INSERT ... SELECT` の内側の集合返却関数（`42601`）・式つき列のビュー定義（`42601`）: #3799
-4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800
+4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800（解消。列名 `id` の予約が原因で、採番方式の表では受理）
 
 （2〜4 は、照合に使った形が本実装で未対応なだけの可能性があり、各 Issue の着手前に最小の再現を確かめる。）
 
@@ -6121,3 +6121,12 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 - **テスト**: `sql3785_matrix`（基準の世界との 1 文ずつの一致・採番・旧 GRANT の不継承・SAVEPOINT の巻き戻し・他テナントの SCHEMA）。#3741・#3720・#3780 の既存テストと wire の `sql80_txn_object_ddl` を受理側へ更新。
 - **対象外**: ビューを道連れにする CASCADE の matview は #3786、種類の違う明示名・`RENAME`・`DROP SEQUENCE` の後の `CREATE INDEX` は #3693、入口の網羅は #4196、中断・世代キャッシュの網羅は #4197。PG17 の実機照合は未実施。
+
+## #3800 の実装記録
+
+- 原因: 既存行・Tx・SERIAL ではなく、`ADD COLUMN` の列名 `id` を構文段が無条件に `42601` にしていた。空の表・autocommit でも同じで、`n serial` の形は #3605 以降で受理済み。
+- 変更: 構文段の予約から `id` を外し、実行段（`reject_pseudo_id_column`）で疑似列 `id` を持つ表（従来方式・移行済み）だけ同じ固定文言の `42601` にする。カタログの `add_column_to_catalog_in_txn` にも最下層ガードを置く（fail-closed）。
+- 判定順: DDL 権限（`42501`）→ 表の存在（`42P01`／`42809`）→ `id` の判定。権限の無い主体への `ADD COLUMN id` は `42601` でなく `42501` になる。`IF NOT EXISTS` でも緩めない。
+- 採番規則は #3605 のまま（テナントごとに START から、行キー順）。NoSQL の `alter_table.add_column` も同じ入口。
+- テスト: `sql3800_add_column_id_serial`（autocommit・Tx の COMMIT／ROLLBACK／SAVEPOINT・複数アクション・3 テナント）。
+- 対象外: `ADD COLUMN ... IDENTITY` の PG17 との差（#3711・#3712）、採番方式の表の `id` 列の DROP／RENAME／TYPE の予約解除。PG17 の実機照合は未実施。

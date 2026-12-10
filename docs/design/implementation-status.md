@@ -3506,3 +3506,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 自動名の取り直しを `Wired`（`recreated`）と `Strict`（`removed`）に分類。SEQUENCE・表・ビュー・索引の取り直しを受理し、SCHEMA 配下・`renamed`・matview は `removed` のまま。重ね見の `non_table_relations` から SEQUENCE のキーを外し、旧ビューが読める不一致を直した。
 - テスト: engine の `sql3785_matrix` と `sql3741_*`・`sql3720_*`・`sql3780_*` の更新、wire の `sql80_txn_object_ddl`。記録: `docs/design/explicit-transaction.md`「#3785 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う明示名・`RENAME` は #3693、matview の CASCADE は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。PG17 の実機照合は未実施。
+
+### #3800 採番方式の表への `ADD COLUMN id ...`（SERIAL 系を含む）を受理する（SQL-80・TABLE-23・TABLE-24 のポインタ）
+
+- 構文段の `id` の予約を実行段へ移し、従来方式・移行済みの表だけ `42601`、採番方式の表は通常の列として受理する。カタログ層にも最下層ガード。判定は権限・存在確認の後（権限なしは `42501`）。
+- テスト: engine `sql3800_add_column_id_serial`。記録: `docs/design/explicit-transaction.md`「#3800 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: IDENTITY の埋め戻しの差は #3711・#3712。PG17 の実機照合は未実施。

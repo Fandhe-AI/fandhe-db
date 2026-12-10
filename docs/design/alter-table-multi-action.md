@@ -10,7 +10,7 @@
 | `IF NOT EXISTS` の位置 | `ADD COLUMN` の直後（`ADD COLUMN IF NOT EXISTS <列> <型>`）。`COLUMN` 省略形は未対応のまま |
 | skip 判定 | 実行段で、書き込み前のスキーマに同名の生存列があれば成功扱い。型解決（ENUM 未登録 `42601`・VECTOR `0A000`）と DEFAULT の束縛より前に判定する。墓標（DROP 済み列）は名前空間に入らないので追加へ進む |
 | skip 時の副作用 | なし（commit しない。カタログ・行・台帳・表の世代とも不変）。NoticeResponse は送らない（wire-server に Notice の送出基盤が無い。#1613・#1614 と同じ） |
-| 不変にする拒否 | 予約列名（`42601`）・表の不在（`42P01`／`42809`）・DDL 権限（`42501`）は `IF NOT EXISTS` でも緩めない。構造検証はカタログを参照しないため存在オラクルにならない |
+| 不変にする拒否 | 予約列名（`42601`。`id` は #3800 以降、従来方式・移行済みの表に対し実行段）・表の不在（`42P01`／`42809`）・DDL 権限（`42501`）は `IF NOT EXISTS` でも緩めない。構造検証はカタログを参照しないため存在オラクルにならない |
 | 複数アクションの構文 | `ALTER TABLE <表> <アクション>, <アクション>, ...`。1 個なら従来の単一 variant、2 個以上なら `ValidatedAlterTable::Multiple` |
 | 複数に含められる種別 | 列単位のカタログ操作のみ: ADD COLUMN（`IF NOT EXISTS` 可）・DROP COLUMN・SET／DROP DEFAULT・SET／DROP NOT NULL |
 | 含められない種別 | RENAME は `42601`。ADD UNIQUE／CHECK／FOREIGN KEY／PRIMARY KEY・DROP CONSTRAINT・ALTER COLUMN TYPE は `0A000`（固定文言）。いずれも構文段で判定 |

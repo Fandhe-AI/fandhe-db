@@ -1832,6 +1832,7 @@ fn allocated_self_reference_and_empty_parent_add_constraint() {
 }
 
 /// 採番方式の親・子の id 参照 FK を持つ表の `ALTER COLUMN TYPE`・`RENAME COLUMN` の追随（Issue #3181）。
+// tracked: #4209
 #[test]
 fn allocated_id_reference_follows_alter_type_and_rename() {
     let (core, _g) = new_core("t23-fk-id-alter-follow");
@@ -1878,7 +1879,7 @@ fn allocated_id_reference_follows_alter_type_and_rename() {
         "42804"
     );
     // 親の `id` 列の型変更・改名は SQL 構文段が予約名として 42601／42703 で拒否する
-    // （カタログを見ない存在オラクル対策。採番方式の `id` への緩和は別途。対象外節参照）。
+    // （カタログを見ない存在オラクル対策。採番方式の `id` への緩和は #4209）。
     assert_eq!(
         code_of(&core, &alice, "ALTER TABLE users ALTER COLUMN id TYPE TEXT"),
         "42601"
