@@ -63,12 +63,17 @@ fn write_portal_bound_before_recreate_leaves_no_row() {
     let err = execute(&core, &mut s, &mut txn, &portal).expect_err("stale portal");
     assert_eq!(format!("{}: {err}", err.wire_code()), PORTAL_MSG);
     txn.fail();
+    // 失敗した Tx への COMMIT は確定せず 25P02 で拒否され、ROLLBACK 後も行は残らない。
     let commit = brief(&tx(&core, "alice", &mut s, &mut txn, "COMMIT"));
-    let _ = commit;
+    assert_eq!(
+        commit,
+        "25P02: current transaction is aborted, commands ignored until end of transaction block"
+    );
+    tx(&core, "alice", &mut s, &mut txn, "ROLLBACK").expect("rollback");
     assert_eq!(state(&core, TABLE.old_probe), "1,10");
 }
 
-/// Parse だけ DDL の前で、Bind が DDL の後の形。旧定義の列・行を返さない（観測した結果を固定する）。
+/// Parse だけ DDL の前で、Bind が DDL の後の形。旧定義の列・行を返さない（種類ごとの結果を絶対値で固定する）。
 #[test]
 fn parse_before_and_bind_after_recreate_never_reads_the_old_definition() {
     for kind in [&TABLE, &VIEW, &SEQ, &INDEX] {
@@ -89,9 +94,16 @@ fn parse_before_and_bind_after_recreate_never_reads_the_old_definition() {
             .and_then(|p| execute(&core, &mut s, &mut txn, &p));
         let shown = brief(&got);
         let simple = brief(&tx(&core, "alice", &mut s, &mut txn, reference(kind)));
-        if kind.name == "sequence" {
-            assert_eq!(shown, "RETURNING Insert 1 [100]");
-        } else if got.is_ok() {
+        // 種類ごとの期待値（Ok の内容か SQLSTATE）を絶対値で固定する。
+        let want = match kind.name {
+            "table" => "42703: column does not exist: v",
+            "view" => "42703: column does not exist: id",
+            "sequence" => "RETURNING Insert 1 [100]",
+            _ => "42P01: undefined table: vw",
+        };
+        assert_eq!(shown, want, "{}", kind.name);
+        if kind.name != "sequence" {
+            // 簡易クエリで同じ文を流した結果と一致する（SEQUENCE は同じキーの再挿入になるので比べない）。
             assert_eq!(shown, simple, "{}", kind.name);
         }
         let _ = tx(&core, "alice", &mut s, &mut txn, "ROLLBACK");

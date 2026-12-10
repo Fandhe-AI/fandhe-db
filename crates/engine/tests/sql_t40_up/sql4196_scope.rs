@@ -38,15 +38,13 @@ fn later_schema_is_never_read_or_written() {
         ("EXPLAIN SELECT w FROM t", "Explain(", ""),
     ];
     for (q, want, st) in cases {
-        let (got, _) = observe(&PATH_TABLE, Some(PATH), &[q], false);
+        let (got, state) = observe(&PATH_TABLE, Some(PATH), &[q], false);
         assert!(got[0].starts_with(want), "{q}: {got:?}");
-        // 作り直した `public.t` にだけ書かれ、`s.t` は 1 行のまま。
+        // 作り直した `public.t` の状態（失敗した文では空のまま）を絶対値で固定する。
+        assert_eq!(state, st, "{q}");
+        // `s.t` は 1 行のまま。
         let (core, _g) = world("sql4196-path-after", &PATH_TABLE, false, false);
-        let out =
-            crate::sql4196_common::run(&core, Entry::Implicit, Some(PATH), PATH_TABLE.ddl, &[q]);
-        if out.last().map(String::as_str) == Some("COMMIT") {
-            assert_eq!(probe_auto(&core, "alice", PATH_TABLE.probe), st, "{q}");
-        }
+        crate::sql4196_common::run(&core, Entry::Implicit, Some(PATH), PATH_TABLE.ddl, &[q]);
         assert_eq!(probe_auto(&core, "alice", S_ROWS), "1,s-row", "{q}");
     }
 }

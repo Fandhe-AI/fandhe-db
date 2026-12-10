@@ -25,6 +25,8 @@ fn check(kind: &Kind, cases: &[Case]) {
     }
 }
 
+const COPY_ROWS_AFTER: &str = "COPY t (id, w) FROM STDIN\n2\tb\n3\tc\n";
+
 #[test]
 fn table_references_after_recreate() {
     check(
@@ -152,8 +154,6 @@ fn several_references_in_one_message_match() {
     assert_eq!(st, "1,u;2,b;3,c");
 }
 
-const COPY_ROWS_AFTER: &str = "COPY t (id, w) FROM STDIN\n2\tb\n3\tc\n";
-
 /// 途中で失敗した複数文メッセージは全体が戻る。旧定義は確定済みのカタログに残り、続く autocommit で旧定義のとおり読める。
 #[test]
 fn failing_message_restores_the_old_definition() {
@@ -163,19 +163,24 @@ fn failing_message_restores_the_old_definition() {
             state(&core, kind.old_probe)
         };
         let (core, _g) = world(&format!("sql4196-fail-{}", kind.name), kind, false, false);
-        let msg = match kind.name {
-            "table" => "SELECT v FROM t",
-            "view" | "index" => "SELECT id FROM vw",
-            _ => "SELECT id FROM nope",
+        // SEQUENCE は作り直した採番を 1 つ消費した後に失敗させ、全体が戻ることを見る。
+        let msg: &[&str] = match kind.name {
+            "table" => &["SELECT v FROM t"],
+            "view" | "index" => &["SELECT id FROM vw"],
+            _ => &[
+                "INSERT INTO p (id, n) VALUES (1, nextval('sq'))",
+                "SELECT id FROM nope",
+            ],
         };
-        let implicit = run(&core, Entry::Implicit, None, kind.ddl, &[msg]);
+        let implicit = run(&core, Entry::Implicit, None, kind.ddl, msg);
         let (core2, _g2) = world(&format!("sql4196-failx-{}", kind.name), kind, false, false);
-        let explicit = run(&core2, Entry::Explicit, None, kind.ddl, &[msg]);
+        let explicit = run(&core2, Entry::Explicit, None, kind.ddl, msg);
+        let failed = &implicit[msg.len() - 1];
         if kind.name == "table" || kind.name == "view" {
             // 旧定義（`v`・`id`）は DDL の後では見えない。
-            assert!(implicit[0].starts_with("42703"), "{implicit:?}");
+            assert!(failed.starts_with("42703"), "{implicit:?}");
         } else {
-            assert!(implicit[0].starts_with("42P01"), "{implicit:?}");
+            assert!(failed.starts_with("42P01"), "{implicit:?}");
         }
         assert_eq!(implicit, explicit, "{}", kind.name);
         assert_eq!(implicit.last().map(String::as_str), Some("ABORT"));
