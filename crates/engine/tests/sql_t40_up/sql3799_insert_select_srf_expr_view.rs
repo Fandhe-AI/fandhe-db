@@ -5,6 +5,7 @@
 //! autocommit・明示 Tx（COMMIT・ROLLBACK・DDL の前後の `ROLLBACK TO`）で、行の値・件数・列型を絶対値で固定する。
 //! 数値・時刻の引数、`INSERT ... SELECT` の内側のルーチン集合返却関数、ビュー等の外側の式項目は固定の拒否のまま。
 
+use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
@@ -158,6 +159,7 @@ fn from_generate_series_returns_integer_rows_and_column_types() {
     assert_eq!(rows(&q), ints(&[&[8, 1], &[10, 2]]));
 }
 
+// tracked: #3160
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn series_errors_are_fixed_and_leave_no_effects() {
@@ -293,7 +295,7 @@ fn insert_select_from_generate_series_savepoints() {
 
 /// 外側の式項目は `FROM` の関数の外側だけ。ルーチン集合返却関数は `INSERT ... SELECT` の内側で従来どおり拒否し、
 /// 数値引数・ビュー等の外側の式項目も固定の拒否のまま。
-// intentional: docs/design/lateral-derived-table.md
+// tracked: #3533
 #[test]
 fn unsupported_forms_stay_rejected() {
     let (core, _g, mut s) = setup("sql3799_rejects");
@@ -337,7 +339,7 @@ fn unsupported_forms_stay_rejected() {
 }
 
 /// テナント境界: 他テナントの同名ルーチン・行の有無で、alice の件数・タグ・文言は変わらない。
-// intentional: docs/design/explicit-transaction.md
+// tracked: #3533
 #[test]
 fn other_tenants_routines_do_not_change_the_response() {
     let (core, _g, mut s) = setup("sql3799_tenants");
@@ -353,6 +355,21 @@ fn other_tenants_routines_do_not_change_the_response() {
     let after = inserted(&auto(&core, "alice", &mut s, INS));
     assert_eq!(before, 2);
     assert_eq!(after, before);
+    // carol は定義も行も持たない第三者。bob の定義の有無と同様に alice の応答を変えない。
+    let mut sc = session();
+    let alice_rows = dst_rows(&core, &mut s);
+    assert_eq!(inserted(&auto(&core, "carol", &mut sc, INS)), before);
+    // carol の行は alice から見えず、alice の件数・タグも変わらない。
+    assert_eq!(dst_rows(&core, &mut s), alice_rows);
+    let after_carol = inserted(&auto(&core, "alice", &mut s, INS));
+    assert_eq!(after_carol, before);
+    let e_c = auto_err(
+        &core,
+        "carol",
+        &mut sc,
+        "SELECT * FROM generate_series(1, 5, 0)",
+    );
+    assert_eq!(e_c.wire_code(), "22023");
     let e_a = auto_err(
         &core,
         "alice",
@@ -508,7 +525,7 @@ fn computed_column_view_survives_reopen() {
 }
 
 /// 式つき列のビューの対象外の形は固定の拒否のまま。
-// intentional: docs/design/create-view.md
+// tracked: #3160, #3691
 #[test]
 fn computed_column_view_unsupported_forms_stay_rejected() {
     let (core, _g, mut s) = setup_src("sql3799_view_rejects");
@@ -573,6 +590,22 @@ fn computed_column_view_respects_tenant_boundaries() {
         "SELECT id, v FROM sv ORDER BY id",
     ));
     assert_eq!(rows(&q), ints(&[&[350, 5]]));
+    // carol は表も行も持たない第三者。alice・bob の結果は変わらず、carol 自身は空の結果になる。
+    let mut sc = session();
+    let q = query(auto(
+        &core,
+        "carol",
+        &mut sc,
+        "SELECT id, v FROM sv ORDER BY id",
+    ));
+    assert!(rows(&q).is_empty());
+    let after_carol = rows(&query(auto(
+        &core,
+        "alice",
+        &mut s,
+        "SELECT id, v FROM sv ORDER BY id",
+    )));
+    assert_eq!(after_carol, before);
 }
 
 /// 本文が結果行数上限（既定 10000）を超えたら黙って切り詰めず `54000`（式つき列のビュー本文は暗黙上限）。
@@ -592,4 +625,129 @@ fn computed_column_view_body_over_the_cap_fails_closed() {
     }
     let e = auto_err(&core, "alice", &mut s, "SELECT id FROM sv WHERE id > 12299");
     assert_eq!(e.wire_code(), "54000");
+}
+
+/// ロール ID で束縛したセッション（`bind_role_ids`。権限・行ポリシーの検査を受ける）。
+fn bound(tenant: &str, id: u64) -> SessionState {
+    let mut s = SessionState::default();
+    s.bind_role_ids(id, id);
+    assert!(s.bind_resolution_tenant(tenant));
+    s
+}
+
+/// 式つき列のビューの権限: ビューの権限が無いと `42501`、基底表だけの付与でも `42501`、ビューだけの付与で読める。
+/// 基底表の行ポリシーで見えない行は式の計算（集計を含む）に入らない。
+#[test]
+fn computed_column_view_privileges_and_row_policy() {
+    let (core, _g, mut s) = setup_src("sql3799_view_priv");
+    // ロール ID は作成順（adm=1・only_view=2・only_base=3・nobody=4）。
+    for sql in [
+        "CREATE ROLE adm",
+        "CREATE ROLE only_view",
+        "CREATE ROLE only_base",
+        "CREATE ROLE nobody",
+        "INSERT INTO src (id, v) VALUES (3, 50)",
+        VIEW,
+    ] {
+        auto(&core, "alice", &mut s, sql);
+    }
+    let mut adm = bound("alice", 1);
+    adm.allow_ddl();
+    for sql in [
+        "GRANT SELECT ON sv TO only_view",
+        "GRANT SELECT ON src TO only_base",
+    ] {
+        auto(&core, "alice", &mut adm, sql);
+    }
+    let read = "SELECT id, v FROM sv ORDER BY id";
+    // ビューの権限が無い・基底表だけに付与のどちらも `42501`。
+    for id in [3, 4] {
+        let mut r = bound("alice", id);
+        assert_eq!(
+            auto_err(&core, "alice", &mut r, read).wire_code(),
+            "42501",
+            "role {id}"
+        );
+    }
+    // ビューだけに付与すれば、基底表の権限が無くても読める（行ポリシー前は 3 行）。
+    let mut r = bound("alice", 2);
+    assert_eq!(
+        rows(&query(auto(&core, "alice", &mut r, read))),
+        ints(&[&[301, 1], &[302, 2], &[303, 50]])
+    );
+    // 基底表の行ポリシー（テナント以外の条件）で `v = 50` の行を隠す。
+    for sql in [
+        "ALTER TABLE src ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON src USING (v < 10)",
+    ] {
+        auto(&core, "alice", &mut s, sql);
+    }
+    let mut r = bound("alice", 2);
+    assert_eq!(
+        rows(&query(auto(&core, "alice", &mut r, read))),
+        ints(&[&[301, 1], &[302, 2]])
+    );
+    // 隠れた行は集計・述語にも入らない（`303` は現れず、件数は 2）。
+    assert_eq!(
+        rows(&query(auto(
+            &core,
+            "alice",
+            &mut r,
+            "SELECT count(*), max(id) FROM sv"
+        ))),
+        vec![vec![Cell::Integer(2), Cell::SignedInteger(302)]]
+    );
+    assert!(rows(&query(auto(
+        &core,
+        "alice",
+        &mut r,
+        "SELECT id FROM sv WHERE id = 303"
+    )))
+    .is_empty());
+}
+
+/// 旧方式（疑似列 `id`）の表を本文にした式つき列のビュー: 実挙動を確かめる。
+#[test]
+fn computed_column_view_over_legacy_pseudo_id_table() {
+    let path = unique_db_path("sql3799_view_legacy");
+    let _g = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    storage
+        .create_table(&TableSchema::new(
+            "lt",
+            vec![ColumnDef::new("n", ColumnType::BigInt, false)],
+        ))
+        .expect("lt");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let mut s = session();
+    auto(
+        &core,
+        "alice",
+        &mut s,
+        "INSERT INTO lt (id, n) VALUES (1, 10)",
+    );
+    // 受理される（拒否・fail-open ではない）。疑似列 `id` は表の行 ID に解決され、他テナントの行は入らない。
+    let o = auto(
+        &core,
+        "alice",
+        &mut s,
+        "CREATE VIEW lv AS SELECT id + 300 AS id, n FROM lt",
+    );
+    assert!(matches!(o, SqlOutcome::CreateView(_)), "{o:?}");
+    let q = query(auto(&core, "alice", &mut s, "SELECT id, n FROM lv"));
+    // 旧方式の表の `id` の算術は直接の `SELECT id + 300 FROM lt` と同じく倍精度で返る（値は 301）。
+    assert_eq!(
+        rows(&q),
+        vec![vec![Cell::Float(301.0), Cell::SignedInteger(10)]]
+    );
+    let direct = query(auto(
+        &core,
+        "alice",
+        &mut s,
+        "SELECT id + 300 AS id, n FROM lt",
+    ));
+    assert_eq!(rows(&direct), rows(&q));
+    let mut sb = session();
+    let q = query(auto(&core, "bob", &mut sb, "SELECT id, n FROM lv"));
+    assert!(rows(&q).is_empty());
 }
