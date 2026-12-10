@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 struct Overlay {
     storage_addr: usize,
     schemas: HashMap<String, Option<TableSchema>>,
-    /// write txn 上のビュー・matview・SEQUENCE のキー。`non_table_scanned` が真のときだけ埋める
+    /// write txn 上のビュー・matview のキー。`non_table_scanned` が真のときだけ埋める
     /// （`overlay_view_absent` 専用。未修飾名の存在判定は [`NonTableProbe`] の点照会で行い、この集合を使わない。Issue #3633）。
     non_table_relations: HashSet<String>,
     /// `non_table_relations` を write txn から読んだか。結線済みの DROP を積んだ Tx（`dropped`）や、`removed` で
@@ -328,9 +328,11 @@ impl TxnCatalogOverlayScope {
         let refs = (may_lose_views || with_views) && may_reference_relations();
         let non_table_scanned = may_lose_views && refs;
         let non_table_relations = if non_table_scanned {
-            let (mut rels, seqs) = crate::catalog::non_table_relation_keys_split_in_txn(write_txn)
-                .map_err(crate::catalog::table_lookup_error)?;
-            rels.extend(seqs);
+            // SEQUENCE のキーは含めない。同名の確定済みビューが消えて SEQUENCE が名前を取った形で、旧ビューを
+            // 「在る」と誤判定しないため。
+            let (rels, _sequences) =
+                crate::catalog::non_table_relation_keys_split_in_txn(write_txn)
+                    .map_err(crate::catalog::table_lookup_error)?;
             rels
         } else {
             HashSet::new()
