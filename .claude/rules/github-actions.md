@@ -90,8 +90,9 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
   `--workspace --all-features` のまま `--test <名前>` で名指しして流す。`-p` で crate を選ばない（依存の feature の解決が変わり、
   rust-ci と別の構成を検査することになるため）
 - 集約ジョブは `needs` + `if: always()` で、shard のジョブの `needs.<id>.result` が `success` のときだけ成功する
-  （skipped・cancelled・failure は失敗。`change-log-oracle` と同じ形）。集約・shard のどちらにも `if:`・変更パスによる省略を付けない
-  （外した target はこのジョブだけが検査するため、どの PR でも必ず流す）
+  （skipped・cancelled・failure は失敗。`change-log-oracle` と同じ形）。集約・shard のどちらにもジョブ単位の `if:` を付けない
+  （外した target はこのジョブだけが検査するため、どの PR でも必ず起動する）。変更パスによる省略は、下の「docs だけの PR の step の省略」で
+  shard の step を省くことだけ（shard は起動して success で終わり、集約の判定は変えない。2026-12-10 ユーザー承認）
 - `test = false` の target は `cargo clippy --all-targets` の対象からも外れるため、同じ集約の clippy の shard で
   `cargo clippy --workspace --all-features --test <名前>… -- -D warnings` を流して補う
 - 振り分けは `scripts/` のスクリプト（`scripts/test_bundles.sh`。`make test-bundles SHARD=<shard>`）が `cargo metadata --no-deps` から毎回作り、手書きの一覧を持たない。
@@ -114,9 +115,9 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
   release・schedule・`workflow_dispatch`・Issue を書き込む workflow（`release.yml`・`sync-issue-behavior-ids.yml`・`update-external.yml`）は cancel しない。
   `detect-features.yml`（main への push と `workflow_dispatch` だけ）は `cancel-in-progress: false`（実行 1 本＋最新 1 本の待ち。連続マージでも実行中の commit の macOS の結果を残す。2026-12-08 の利用者の決定）
 - **必須チェックを含む workflow に workflow 単位の `paths` / `paths-ignore` を付けない**（対象外 PR で check が生成されず pending のままマージ不能になる）。
-  ジョブ内で変更検知する場合は、PR の変更ファイル一覧 API で判定し、取得失敗・件数の不一致（3000 件以上を含む）は fail-closed で「変更あり」とし、rename は旧パスも照合する（2026-12-08 に消した `detect-features.yml` の旧 `detect-changes` と同型）
-- **検証ジョブの skip 化・弱体化は AGENTS.md「CI・ワークフローの改変」で P1 扱い**。docs のみの PR で `ci.yml` の独立ジョブを省略する案
-  （`ci-changes` ジョブ + `if:`）は codex review が P1 として指摘したため採用していない。導入するには AGENTS.md の例外をオーナーが先に合意すること。
+  ジョブ内で変更検知する場合は Fandhe-AI/actions の `changed-paths`（判定できないときは全体実行に倒す）を使う（下の「docs だけの PR の step の省略」）
+- **検証ジョブの skip 化・弱体化は AGENTS.md「CI・ワークフローの改変」で P1 扱い**。例外は下の「docs だけの PR の step の省略」
+  （オーナー判断 2026-12-09。AGENTS.md の同項の例外）だけ。ジョブ単位で省く旧案（`ci-changes` ジョブ + `if:`）は codex review の P1 指摘のとおり採用しない。
   同様に既存の workflow のジョブへの `permissions` の追加（`pull-requests: read` 等）も P1 のため、既存の `contents: read` の範囲で実現する
   （例外は下の `main-red-notify.yml`。PR のコードを動かさない別 workflow の notify ジョブだけに Issue の操作の権限を付ける）
 - draft PR は現状スキップしない（draft でも CI の早期フィードバックを得る運用）。スキップする場合は `ready_for_review` を `types` に含める
@@ -130,12 +131,40 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
   要る `actions: read`・`contents: read`・`issues: write` を付ける（checkout しない。workflow_run は既定ブランチの定義だけが動く）。
   監視先を足すには AGENTS.md「CI・ワークフローの改変」の例外を先に変える
 
+### docs だけの PR の step の省略
+
+オーナー判断 2026-12-09（GitHub ホステッド runner の同時実行の枠を空けるため。AGENTS.md「CI・ワークフローの改変」の例外）。
+PR の変更がすべて下の skip 対象に一致したときだけ、重いジョブの checkout と判定より後の step を省く。ジョブは起動して success で
+終わるため、必須チェックの名前は毎回報告され、集約ジョブの判定も変わらない。
+
+- 判定: Fandhe-AI/actions の `changed-paths@latest` を checkout（`fetch-depth: 2`。テストマージの commit の親を読むため）の直後、
+  PR のコードを動かす step より前に置く。消費側の `if` は `github.base_ref != 'main' || steps.paths.outputs.run != 'false'`
+  （出力が欠けたとき・main 以外を向き先とする PR・main への push は全体実行。skip の check-run は head の commit に付くため、
+  別のブランチ向けの結果で main の必須チェックを満たさないようにする）。rust-ci は reusable の `skip-globs`・`always-run-globs` 入力に、
+  向き先が main の PR のときだけ同じ一覧を渡す。ジョブ単位の `if:`・判定用のジョブと `needs`・workflow の `paths` は使わない
+- 省く: rust-ci の fmt・clippy・test（reusable 側。cargo deny は reusable 側が省かない）、独立ジョブの `test-default-build`・
+  crash-test 系 9 本・`tmp-leak-check`・`change-log-oracle (shard N)`・`test-bundles (engine|wire-server|clippy)`・`simd-codegen-check`・`cross-check`
+  （`test-bundles` の shard は 2026-12-10 ユーザー承認。集約の `test-bundles` は従来どおり shard の結果だけを見る）
+- 省かない: lint-docs（全ジョブ）、rust-ci の cargo deny、集約の `test-bundles`・`change-log-oracle`、
+  `core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`（数十秒で済み、`rejection-pin-check`・`scripts-test` は
+  `docs/design` や `scripts/` を読む）、`ai-review.yml`（`skip-guard` を含む）
+- skip 対象（`ci.yml` の `CHANGED_PATHS_SKIP_GLOBS` と rust-ci の `skip-globs` は同じ一覧）: `.claude/**`・`CLAUDE.md`・`AGENTS.md`・
+  `README.md`・`CHANGELOG.md`・`docs/design/**`。常時実行（`always-run-globs`）: `.claude/hooks/**`・`.claude/settings*.json`（挙動を持つ）と
+  `docs/design/tls-scram-design.md`（wire-server の結合テスト `tls_auth` が読み、`tmp-leak-check` もそれを流す）。
+  `crates/**`（`crates/*/docs/**` は結合テストが読む）・`docs/spec`（submodule）・`.agents/**`・`skills-lock.json` は入れない。
+  `.github/**`・`.gitmodules` は changed-paths の組み込みで常に全体実行
+- skip 対象を足すときは、そのパスをテスト・スクリプト・ビルドが読まないことを `git grep`（`include_str!`・`CARGO_MANIFEST_DIR` からの相対パス・
+  `scripts/` の読み込み）で確かめる。読むものは入れないか `always-run-globs` に入れる
+- ruleset の strict は無効なので、skip した PR の後で base に入った変更との組み合わせは PR では検査されない。
+  main への push の全体実行（新しい push で置き換えられたときは main の先端の run）で拾う前提
+
 ## ジョブ・ワークフローを追加するときのチェックリスト
 
 1. 新しいワークフローを作らず、既存ワークフローへのジョブ追加を優先する（ワークフロー数を増やさない）。
    例外の `main-red-notify.yml` は、`ci.yml`・`detect-features.yml` の run の完了を `workflow_run` で受けるため別ワークフローにしている（上の「発火条件の方針」）
 2. 必須にするジョブ名は ruleset の更新が要る。命名は既存ジョブ（kebab-case）に揃える
-3. 独立ジョブ（生の steps）は `permissions: contents: read`・`timeout-minutes`・SHA 固定の `actions/checkout`（`fetch-depth` は既定の 1 のまま。ただし `rejection-pin-check` は `origin/main` との merge-base を取るため `fetch-depth: 0`。submodule は取得しない）にする
+3. 独立ジョブ（生の steps）は `permissions: contents: read`・`timeout-minutes`・SHA 固定の `actions/checkout`（`fetch-depth` は既定の 1 のまま。ただし `rejection-pin-check` は `origin/main` との merge-base を取るため `fetch-depth: 0`、上の「docs だけの PR の step の省略」で step を省くジョブは `fetch-depth: 2`。submodule は取得しない）にする。
+   重いジョブを足すときは、同節の「省く」「省かない」のどちらに入れるかを決める（迷ったら省かない）
 4. 不要な `needs` を作らない（独立ジョブは並列）。ジョブを matrix で分割するときは、`strategy.fail-fast: false` にし、
    既存の必須チェック名を持つ集約ジョブ（`needs` + `if: always()` で、`needs.<id>.result` が `success` のときだけ成功）を置いて
    ruleset を変えずに済ませる（例: `change-log-oracle-shard` と集約の `change-log-oracle`）。ただし shard（matrix）のジョブ名も autoMerge の G0 のため必須に入っているので、shard の増減・改名で matrix の値を変えると必須チェックが pending のままマージ不能になり、ruleset の更新が要る。shard の名前を必須に足すときは上の「必須チェックと集約ジョブ」の手順（main の push で成功してから 1 件ずつ追加）に従う。分割は target 単位にし、
