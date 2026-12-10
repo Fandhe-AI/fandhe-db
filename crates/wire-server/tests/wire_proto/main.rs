@@ -49,6 +49,7 @@ mod sql4035_txn_schema_added_joined;
 mod sql4036_txn_schema_added_writes;
 mod sql4037_txn_schema_fn;
 mod sql4040_txn_schema_usage_extended;
+mod sql4196_txn_recreate_entries;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;
 mod sql70_raise_notice;
