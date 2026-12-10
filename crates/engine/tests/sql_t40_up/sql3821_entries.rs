@@ -160,20 +160,14 @@ fn implicit_transaction_messages_match_oracle() {
     }
 }
 
-/// 残る拒否（関数 DDL の後・本文がビューを指す形）は、簡易・拡張・暗黙 Tx のどれでも固定文言の `0A000` で、名前を含まない。
-// tracked: #3713, #3693
+/// 残る拒否（関数 DDL の後）は、簡易・拡張・暗黙 Tx のどれでも固定文言の `0A000` で、名前を含まない。
+// tracked: #3713
 #[test]
 fn remaining_rejections_are_fixed_messages_for_every_entry() {
-    let forms = [
-        (
-            "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
-            "CREATE VIEW v (a, b) AS SELECT id, n FROM t",
-        ),
-        (
-            "CREATE VIEW base1 AS SELECT id, n FROM t",
-            "CREATE VIEW v (a, b) AS SELECT id, n FROM base1",
-        ),
-    ];
+    let forms = [(
+        "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
+        "CREATE VIEW v (a, b) AS SELECT id, n FROM t",
+    )];
     for (setup, form) in forms {
         for entry in [Entry::Simple, Entry::Ext] {
             let (core, _g) = world("sql3821-rej", false);
@@ -183,16 +177,12 @@ fn remaining_rejections_are_fixed_messages_for_every_entry() {
             let text = shown_tx(&r, &txn);
             assert!(text.starts_with("0A000: "), "{entry:?} {form}: {text}");
             assert!(text.contains("not supported"), "{text}");
-            for name in ["base1", "f1"] {
-                assert!(!text.contains(name), "{text}");
-            }
+            assert!(!text.contains("f1"), "{text}");
         }
         let (core, _g) = world("sql3821-rej-i", false);
         let e = implicit(&core, &[setup, form], None).expect_err(form);
         assert!(e.starts_with("0A000: "), "{form}: {e}");
-        for name in ["base1", "f1"] {
-            assert!(!e.contains(name), "{e}");
-        }
+        assert!(!e.contains("f1"), "{e}");
         assert!(state(&core, "alice").contains("v=42P01"), "nothing remains");
     }
 }
