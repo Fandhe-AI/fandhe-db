@@ -6124,7 +6124,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | `require_copy_privileges`（COPY） | 同上 | 同上 |
 | PL/pgSQL 本体・トリガ本体の `parse_tokens_gated` | 同上（`plpgsql_host.rs`） | 同じ選択点を共有 |
 | 拡張クエリ・Describe（ACL の対象の主体） | 変更なし（DDL の後は固定文言の `0A000`） | 受け皿 #3533 |
-| CTAS・ビュー系の DDL | 変更なし（`column_dropped` は閉じない） | 名前の解決は変わらない |
+| CTAS・ビュー系の DDL | 変更なし（`column_dropped` は閉じない） | 名前の解決は変わらない。前提: DDL を流す主体は ACL を引かない（`CREATE VIEW` の本体が `rb` の ACL で縛られない。単一セッションのテストで固定） |
 | 権限・ポリシー等の DDL と同居した Tx | 変更なし（固定文言の `0A000`） | #3316 の閉じ方 |
 | 関数 DDL と同居した Tx | `ddl_removed()` が真になり `0A000` | 切り替えられない組を閉じる |
 | 空の SCHEMA を足した Tx | `ddl_schema_added_only` が偽になり `0A000` | 同上 |
@@ -6145,3 +6145,4 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 ### 対象外
 
 - 拡張クエリ・Describe の ACL の対象の主体の受理は #3533。
+- 関数 DDL と同居したとき、および空の SCHEMA と同居したときの拒否（固定文言の `0A000`）の受理は #3533。
