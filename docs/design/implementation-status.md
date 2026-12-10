@@ -3549,3 +3549,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: matview を道連れにする public の CASCADE の印を `removed` から `dropped` へ。matview への書き込みの読み替え（`42809`）に重ね見ガードを追加し、消えた名前は `42P01`。
 - テスト: engine の `sql3786_matrix`。既存の拒否固定（sql3720・sql3721・sql3780）を受理側へ更新。記録: `docs/design/explicit-transaction.md`「#3786 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 中断の確認点（#3533）、SCHEMA 配下（#3703・#3693）。
+
+### #3934 Tx 内の CREATE TABLE ... AS の積み残し（拡張クエリ・ACL 主体の行列・暗黙 Tx と期限・no-op と GRANT 後）を固定する（SQL-52・SQL-80・WIRE-16 のポインタ。親 #3533）
+
+- テスト: engine の `sql3934_extended`・`sql3934_acl_matrix`・`sql3934_sweep`・`sql3934_schema_followups`（部品は `sql3934_common`。束ね先 `sql_t40_up`）と、実時間の `sql80_txn_ddl_deadline` への追記（束ねない）。記録: `docs/design/explicit-transaction.md`「#3934 の実装記録」。
+- 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。拡張クエリの CTAS は DDL 済みの Tx で受理されることを実測で確認した。
+- 対象外: 権限系 DDL・SCHEMA の DDL の後の CTAS の受理は #3533。Tx 内の REFRESH・DROP MATERIALIZED VIEW は #3703。

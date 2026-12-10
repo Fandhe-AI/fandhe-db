@@ -261,3 +261,174 @@ fn writer_wait_is_cut_by_the_transaction_remaining_time() {
     );
     tx(&core, &mut holder_session, &mut holder, "ROLLBACK").expect("rollback holder");
 }
+const CTAS_OP: &str = "CREATE TABLE dst AS SELECT id, k FROM t USING OPERATION_ID 'ctas-op'";
+
+/// `dst` が無く、台帳も残っていない（同じ CTAS が新しい Tx で通る）ことを確かめる。
+fn assert_ctas_left_nothing(core: &EngineCore) {
+    let mut session = ddl_session();
+    let err = core
+        .execute_sql_in_session(&ctx(), &mut session, "SELECT id FROM dst")
+        .expect_err("table must not exist");
+    assert_eq!(err.wire_code(), "42P01");
+    let mut txn = core.new_session_transaction();
+    tx(core, &mut session, &mut txn, "BEGIN").expect("begin");
+    tx(core, &mut session, &mut txn, CTAS_OP).expect("no ledger or table left behind");
+    tx(core, &mut session, &mut txn, "ROLLBACK").expect("rollback");
+}
+
+#[test]
+fn ctas_after_the_duration_limit_is_54000_and_leaves_nothing() {
+    let (core, _g) = new_core("sql3934-deadline-after", Duration::from_millis(150));
+    let mut session = ddl_session();
+    auto(
+        &core,
+        &mut session,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT)",
+    );
+    auto(
+        &core,
+        &mut session,
+        "INSERT INTO t (id, k) VALUES (1, 1), (2, 2) USING OPERATION_ID 'seed'",
+    );
+    // 明示 Tx（DDL を積む前・後）。上限は Tx の開始から数える。
+    for pre in [None, Some("CREATE TABLE early (n INTEGER)")] {
+        let mut txn = core.new_session_transaction();
+        tx(&core, &mut session, &mut txn, "BEGIN").expect("begin");
+        if let Some(pre) = pre {
+            tx(&core, &mut session, &mut txn, pre).expect("ddl inside the limit");
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let err = tx(&core, &mut session, &mut txn, CTAS_OP).expect_err("duration limit");
+        assert_eq!(err.wire_code(), "54000", "{pre:?}");
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        let _ = tx(&core, &mut session, &mut txn, "ROLLBACK");
+        assert_ctas_left_nothing(&core);
+    }
+    // 暗黙 Tx も同じ上限を受ける。
+    let mut txn = core.new_session_transaction();
+    core.begin_implicit_transaction(&mut txn, &session)
+        .expect("begin implicit");
+    std::thread::sleep(Duration::from_millis(400));
+    let err = tx(&core, &mut session, &mut txn, CTAS_OP).expect_err("duration limit");
+    assert_eq!(err.wire_code(), "54000");
+    txn.abort_implicit();
+    assert_ctas_left_nothing(&core);
+}
+
+/// 明示 Tx を開始し、DDL（`CREATE TABLE early`）を 1 つ積む。
+fn begin<'a>(core: &'a EngineCore, session: &mut SessionState) -> SessionTransaction<'a> {
+    let mut txn = core.new_session_transaction();
+    tx(core, session, &mut txn, "BEGIN").expect("begin");
+    tx(core, session, &mut txn, "CREATE TABLE early (n INTEGER)").expect("ddl");
+    txn
+}
+
+#[test]
+fn ctas_hits_the_transaction_deadline_mid_row_loop() {
+    // 位置は中断確認点（poll）の回数で決める。較正で CTAS の総 poll 回数 K を数え、本番では目標の poll で Tx の期限が
+    // 過ぎるまで待つ。全位置の網羅は `sql_t40_up` の確認点の掃引が担い、ここは `54000` への写像と痕跡なしの代表点。
+    const ROWS_PER_CHUNK: u64 = 500;
+    const CHUNKS: u64 = 7;
+    const MAX_DURATION: Duration = Duration::from_secs(2);
+    let path = unique_db_path("sql3934-deadline-loop");
+    let _guard = CleanupGuard(path.clone());
+    let open_core = |max_duration: Duration| {
+        let storage = Storage::open(&path).expect("open storage");
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider)).with_transaction_limits(
+            TransactionLimits {
+                max_duration,
+                max_statements: 1000,
+            },
+        )
+    };
+    let (total, empty_total) = {
+        let core = open_core(Duration::from_secs(600));
+        let mut session = ddl_session();
+        auto(
+            &core,
+            &mut session,
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT)",
+        );
+        auto(
+            &core,
+            &mut session,
+            "CREATE TABLE e (id BIGINT PRIMARY KEY, k BIGINT)",
+        );
+        for chunk in 0..CHUNKS {
+            let values: Vec<String> = (0..ROWS_PER_CHUNK)
+                .map(|i| {
+                    let n = chunk * ROWS_PER_CHUNK + i + 1;
+                    format!("({n}, {n})")
+                })
+                .collect();
+            auto(
+                &core,
+                &mut session,
+                &format!(
+                    "INSERT INTO t (id, k) VALUES {} USING OPERATION_ID 'seed-{chunk}'",
+                    values.join(", ")
+                ),
+            );
+        }
+        let count_polls = |sql: &str| -> u32 {
+            let mut session = ddl_session();
+            let mut txn = begin(&core, &mut session);
+            let polls = Rc::new(Cell::new(0u32));
+            let counter = Rc::clone(&polls);
+            let guard = InterruptScope::install(Box::new(move || {
+                counter.set(counter.get() + 1);
+                None
+            }));
+            tx(&core, &mut session, &mut txn, sql).expect("calibration ctas");
+            drop(guard);
+            tx(&core, &mut session, &mut txn, "ROLLBACK").expect("rollback");
+            polls.get()
+        };
+        (
+            count_polls(CTAS_OP),
+            count_polls("CREATE TABLE dst AS SELECT id, k FROM e USING OPERATION_ID 'ctas-op'"),
+        )
+    };
+    assert!(
+        total >= 4 && total > empty_total + 3,
+        "row loop did not dominate the poll count: {total} vs empty {empty_total}"
+    );
+    for target in [1, total / 2, total - 1] {
+        let core = open_core(MAX_DURATION);
+        let mut session = ddl_session();
+        let t0 = Instant::now();
+        let mut txn = begin(&core, &mut session);
+        let t1 = Instant::now();
+        let seen = Rc::new(Cell::new(0u32));
+        let reached_before_deadline = Rc::new(Cell::new(false));
+        let (seen_in, reached_in) = (Rc::clone(&seen), Rc::clone(&reached_before_deadline));
+        let guard = InterruptScope::install(Box::new(move || {
+            let n = seen_in.get() + 1;
+            seen_in.set(n);
+            if n == target {
+                reached_in.set(Instant::now() < t0 + MAX_DURATION);
+                while Instant::now() < t1 + MAX_DURATION {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            None
+        }));
+        let err = tx(&core, &mut session, &mut txn, CTAS_OP).expect_err("deadline in the loop");
+        drop(guard);
+        assert_eq!(err.wire_code(), "54000", "target {target} of {total}");
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        assert!(seen.get() >= target, "did not reach poll {target}");
+        assert!(
+            reached_before_deadline.get(),
+            "deadline passed before poll {target}"
+        );
+        assert!(
+            seen.get() <= target + 1,
+            "ran past the expiry check: {} (target {target} of {total})",
+            seen.get()
+        );
+        tx(&core, &mut session, &mut txn, "ROLLBACK").expect("rollback");
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+        assert_ctas_left_nothing(&core);
+    }
+}
