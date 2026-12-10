@@ -524,3 +524,15 @@ Tx 内の設計と判定順は [explicit-transaction.md](explicit-transaction.md
 - 状態行の削除は、中断する版だけ `retain` の代わりに上限つき（256 件）のバッチ収集とカーソルで行う（`retain` の closure の中から中断できないため）。
 - `DROP SCHEMA CASCADE`・`ALTER SEQUENCE RENAME`・`DROP TABLE` の所有 SEQUENCE の削除は、#3647 の時点では従来の中断しない版のままだった。Issue #3707 で、共有 write txn（Tx）の入口だけ中断する版（`drop_sequence_interruptible_in_txn`・`rename_sequence_checked_in_txn`・`drop_owned_sequences_interruptible_in_txn`）を使うようにした。自動コミットは従来どおり中断しない版（確認点を通らない）。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3707 の実装記録」。
 - 中断は `CatalogError::Interrupted` で、`map_sequence_error` が `57014` へ写す（Tx の持続時間超過は Tx 側の写像で `54000`）。
+
+## Issue #3798 実装記録（`SELECT nextval('<名>')` の単独形。SQL-80・TABLE-24・TASK-349 のポインタ）
+
+Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#3798 の実装記録」に置く。ここでは、拒否を残す形の根拠（`intentional:` 注記の参照先）を記す。
+
+### 拒否を残す形（fail-closed。`intentional:` 注記の根拠）
+
+- 単独形（`SELECT nextval('<名>') [AS <別名>]`）以外は受理しない。`FROM`・追加の選択項目・演算子・式位置（`INSERT ... VALUES (nextval(..))` の外の `SELECT` 内の式）は固定文言の `0A000`。値の消費を伴う式を読み取り文の途中で評価する経路を作らないための安全側の拒否で、PostgreSQL 17 は受理する既知の差。
+- `$n`（バインドパラメータ）・引用付き識別子は `0A000`。拡張クエリは Parse の段で閉じ、値を消費する前に返る。
+- 数値引数（`nextval(1)`）・引数の過不足・識別子規則違反は `42601`。
+- `currval` の単独形は未対応のまま。受け皿の Issue は無い（起票は承認制のため、PR 本文で要判断として挙げる）。
+- PL/pgSQL 本体での `nextval` は従来と同じ固定文言の `0A000`（受け皿は #3763）。

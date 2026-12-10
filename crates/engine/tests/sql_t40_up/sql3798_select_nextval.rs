@@ -250,3 +250,26 @@ fn tenants_are_independent_and_absent_responses_match() {
     assert_eq!(a.wire_code(), b.wire_code());
     assert_eq!(a.to_string().replace("yy", "zz"), b.to_string());
 }
+
+#[test]
+fn tx_savepoint_around_ddl_rolls_back_the_sequence_but_not_issued_values() {
+    let (core, _g) = new_core("sql3798_sp_ddl");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE keep START 5").unwrap();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "SAVEPOINT p");
+    tx_ok(&core, &mut s, &mut txn, "CREATE SEQUENCE inner_sq START 7");
+    assert_eq!(
+        tnv(&core, &mut s, &mut txn, "SELECT nextval('inner_sq')"),
+        7
+    );
+    assert_eq!(tnv(&core, &mut s, &mut txn, "SELECT nextval('keep')"), 5);
+    tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO p");
+    // DDL は戻り、確定済みの SEQUENCE の払い出し済みの値は戻らない。
+    assert_eq!(tnv(&core, &mut s, &mut txn, "SELECT nextval('keep')"), 6);
+    let gone = tx(&core, &mut s, &mut txn, "SELECT nextval('inner_sq')").expect_err("rolled back");
+    assert_eq!(gone.wire_code(), "42P01");
+    tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
+    assert_eq!(nv(&core, "alice", &mut s, "SELECT nextval('keep')"), 7);
+}
