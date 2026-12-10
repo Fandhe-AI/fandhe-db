@@ -687,3 +687,142 @@ fn three_tenants_never_resolve_each_others_enum_types() {
     assert_eq!(tx(&core, "bob", b, &mut txn, "ROLLBACK TO x"), "ok");
     assert_eq!(tx(&core, "bob", b, &mut txn, "ROLLBACK"), "ok");
 }
+
+/// 束縛ロール（ID 1・DDL 許可）の主体。SQL 経由で REVOKE を積めるのはこの形だけ（`sql4029_roles` の記録）。
+fn bound_owner() -> SessionState {
+    let mut s = SessionState::default();
+    assert!(s.bind_resolution_tenant("alice"));
+    s.bind_role_ids(1, 1);
+    s.allow_ddl();
+    s
+}
+
+fn revoke_world(label: &str) -> (EngineCore, CleanupGuard) {
+    let (core, g) = new_core(label);
+    let mut op = session_for("alice");
+    setup(
+        &core,
+        "alice",
+        &mut op,
+        &[
+            "CREATE ROLE ra",
+            "CREATE ROLE rb",
+            "CREATE SCHEMA s",
+            "CREATE SCHEMA s2",
+            "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body INT)",
+            "CREATE TYPE s2.mood AS ENUM ('a')",
+        ],
+    );
+    (core, g)
+}
+
+const REVOKES: [&str; 2] = [
+    "REVOKE USAGE ON SCHEMA s2 FROM rb",
+    "REVOKE USAGE ON SCHEMA s2 FROM PUBLIC",
+];
+const ADD_S2: &str = "ALTER TABLE s.t ADD COLUMN m s2.mood";
+
+/// 同じ Tx で `REVOKE USAGE ON SCHEMA s2` の後に、その SCHEMA の ENUM 型を `ADD COLUMN` に使う。
+/// 簡易クエリ・拡張クエリとも REVOKE を確定させた autocommit と同じ結果になる。DDL 許可つきの束縛ロールは
+/// 所有者相当で SCHEMA の ACL を引かないため `ok`（`42501` は SQL 経由では作れない。`sql4029_roles` の記録）。
+#[test]
+fn revoke_usage_then_add_column_with_the_schema_type_matches_autocommit() {
+    for revoke in REVOKES {
+        let (oracle_core, _go) = revoke_world("sql3714-revoke-auto");
+        let mut o = bound_owner();
+        assert_eq!(
+            auto(&oracle_core, "alice", &mut o, revoke),
+            "ok",
+            "{revoke}"
+        );
+        let oracle = auto(&oracle_core, "alice", &mut o, ADD_S2);
+        assert_eq!(oracle, "ok", "{revoke}: autocommit");
+
+        let (core, _g) = revoke_world("sql3714-revoke-simple");
+        let mut s = bound_owner();
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut txn, "BEGIN");
+        tx_ok(&core, &mut s, &mut txn, revoke);
+        let simple = tx(&core, "alice", &mut s, &mut txn, ADD_S2);
+        assert_eq!(simple, oracle, "{revoke}: simple vs autocommit");
+        if simple == "ok" {
+            tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
+        }
+
+        let (core, _g) = revoke_world("sql3714-revoke-ext");
+        let mut s = bound_owner();
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut txn, "BEGIN");
+        tx_ok(&core, &mut s, &mut txn, revoke);
+        let ext = ext_values(&core, &mut s, &mut txn, ADD_S2, &[]);
+        assert_eq!(ext, oracle, "{revoke}: extended vs autocommit");
+        if ext != "ok" {
+            // 拒否された ALTER は列を残さない（Tx は中止されうるため確定済みの世界で確かめる）。
+            let mut chk = session_for("alice");
+            assert_eq!(auto(&core, "alice", &mut chk, "SELECT m FROM s.t"), "42703");
+        }
+    }
+}
+
+/// 同じ Tx で SCHEMA を作ってから型・表を作った後の、未修飾の型名の `ALTER TABLE` は固定文言の `0A000` で閉じる
+/// （SCHEMA を足した Tx の後続文の範囲。確定済みの `public` の同名の型へは解決されず、列も足されない）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn unqualified_type_name_after_creating_the_schema_in_the_txn_is_closed() {
+    let pre = [
+        "CREATE TYPE public.mood AS ENUM ('p')",
+        "SET search_path TO s, public",
+    ];
+    let ddls = [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body INT)",
+    ];
+    for stmt in [
+        "ALTER TABLE s.t ADD COLUMN m mood",
+        "ALTER TABLE s.t ALTER COLUMN body TYPE mood",
+    ] {
+        let (got, _oracle) = tx_vs_oracle("unq-closed", &pre, &ddls, stmt);
+        assert_eq!(got, "0A000", "{stmt}");
+    }
+}
+
+/// 確定済みの SCHEMA に同じ Tx で型を作った場合、`search_path` で解決する未修飾の型名は同じ Tx の型を引く。
+/// 確定済みの `public` の同名の型へ解決されると、SCHEMA 配下の表の依存先にできず `42501` になる。
+#[test]
+fn unqualified_type_name_resolves_to_the_type_created_in_the_same_txn() {
+    let pre = [
+        "CREATE SCHEMA s",
+        "CREATE TYPE public.mood AS ENUM ('p')",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body INT)",
+        "SET search_path TO s, public",
+    ];
+    let ddls = ["CREATE TYPE s.mood AS ENUM ('a')"];
+    check(
+        "unq-add",
+        &pre,
+        &ddls,
+        "ALTER TABLE s.t ADD COLUMN m mood",
+        "ok",
+    );
+    check(
+        "unq-alter",
+        &pre,
+        &ddls,
+        "ALTER TABLE s.t ALTER COLUMN body TYPE mood",
+        "42804",
+    );
+    // 依存の有無で解決先を判別する: 追加した列は s.mood に依存し、public.mood は消せる。
+    let (core, _g) = new_core("sql3714-unq-dep");
+    let mut s = session_for("alice");
+    setup(&core, "alice", &mut s, &pre);
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    for d in ddls {
+        tx_ok(&core, &mut s, &mut txn, d);
+    }
+    tx_ok(&core, &mut s, &mut txn, "ALTER TABLE s.t ADD COLUMN m mood");
+    tx_ok(&core, &mut s, &mut txn, "DROP TYPE public.mood");
+    tx_is(&core, &mut s, &mut txn, "DROP TYPE s.mood", "2BP01");
+    tx_ok(&core, &mut s, &mut txn, "ROLLBACK");
+}
