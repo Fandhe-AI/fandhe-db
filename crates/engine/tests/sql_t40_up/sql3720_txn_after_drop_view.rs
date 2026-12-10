@@ -425,16 +425,21 @@ fn summarize(r: Result<SqlOutcome, SqlSurfaceError>) -> Resp {
 struct Who {
     tenant: &'static str,
     role: Option<u64>,
+    /// 真なら `allow_ddl` を付けず、ACL の検査が有効な主体にする。
+    acl_only: bool,
 }
 
 const OPERATOR: Who = Who {
     tenant: "alice",
     role: None,
+    acl_only: false,
 };
 
 fn session_of(who: Who) -> SessionState {
     let mut s = SessionState::default();
-    s.allow_ddl();
+    if !who.acl_only {
+        s.allow_ddl();
+    }
     if let Some(r) = who.role {
         s.bind_role_ids(r, r);
     }
@@ -531,14 +536,23 @@ fn run_obs(core: &EngineCore, o: &Obs<'_>) -> (Resp, Option<Resp>) {
 const OWN: Who = Who {
     tenant: "alice",
     role: Some(1),
+    acl_only: false,
 };
 const RR: Who = Who {
     tenant: "alice",
     role: Some(2),
+    acl_only: false,
+};
+/// ACL の主体（ID 2。DDL 権限なし）。`session_of` と違い `allow_ddl` を付けず、権限の検査が有効になる。
+const ACL: Who = Who {
+    tenant: "alice",
+    role: Some(2),
+    acl_only: true,
 };
 const BOB: Who = Who {
     tenant: "bob",
     role: None,
+    acl_only: false,
 };
 
 fn dump_of(core: &EngineCore, tenant: &str) -> Vec<String> {
@@ -783,7 +797,11 @@ fn truncate_parsed_before_drop_view_is_decided_by_the_catalog_at_execute() {
     }
     // 3 テナント: bob・carol の応答（SQLSTATE・文言）は alice と同じで、他テナントの行・定義の有無で変わらない。
     for tenant in ["bob", "carol"] {
-        let who = Who { tenant, role: None };
+        let who = Who {
+            tenant,
+            role: None,
+            acl_only: false,
+        };
         let pre = ["DROP VIEW v"];
         let mut o = obs(who, &pre, "TRUNCATE v");
         o.ext = Some(true);
@@ -842,30 +860,19 @@ fn truncate_prefers_a_temp_table_over_a_same_named_view() {
     }
 }
 
-/// Issue #3754 の追補（PR #4202 の指摘の確認）: 別の DDL を積んだ Tx での `TRUNCATE <確定済みのビュー>` は、簡易と
-/// DDL の前に Parse した拡張が `42809`、DDL の後に Parse した拡張が固定文言の `0A000`（ビューの読み取りの拒否）。
-/// これは #3754 の前から同じで、`42809` が `0A000` に変わる退行ではない。いずれも基表の行は残る。
-/// 同じ Tx で作ったビューへの `TRUNCATE` は、どの経路も書き込みへ届かず `42P01`（#3754 の前から同じ）。
-// tracked: #3533
+/// Issue #3754 の追補: 別の DDL を積んだ Tx での `TRUNCATE <確定済みのビュー>` は、簡易・拡張（DDL の前後に Parse）の
+/// どれでも `42809`（#3754 の前と同じ。繰り延べがビューの展開の印を立てて `0A000` にしない）。同じ Tx で作ったビューへの
+/// `TRUNCATE` は、どの経路も書き込みへ届かず `42P01`。いずれも基表の行は残る。
 #[test]
 fn truncate_a_view_in_a_tx_with_other_ddl_never_reaches_the_write() {
     let (core, _g) = path_world("sql3754-otherddl");
     let rows = auto_resp(&core, OPERATOR, "SELECT id FROM t");
     let wrong = Resp::Err("42809", "wrong object type: v".to_string());
-    let after_ddl = Resp::Err(
-        "0A000",
-        "not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet"
-            .to_string(),
-    );
     let pre_a = ["CREATE TABLE x (id int)"];
-    for (ext, expect) in [
-        (None, &wrong),
-        (Some(false), &after_ddl),
-        (Some(true), &wrong),
-    ] {
+    for ext in [None, Some(false), Some(true)] {
         let mut o = obs(OPERATOR, &pre_a, "TRUNCATE v");
         o.ext = ext;
-        assert_eq!(run_obs(&core, &o).0, *expect, "a ext={ext:?}");
+        assert_eq!(run_obs(&core, &o).0, wrong, "a ext={ext:?}");
     }
     let pre_b = ["CREATE VIEW nv AS SELECT id, body FROM t"];
     for ext in [None, Some(false), Some(true)] {
@@ -875,6 +882,72 @@ fn truncate_a_view_in_a_tx_with_other_ddl_never_reaches_the_write() {
         assert_eq!(run_obs(&core, &o).0, expect, "b ext={ext:?}");
     }
     assert_eq!(auto_resp(&core, OPERATOR, "SELECT id FROM t"), rows);
+}
+
+/// 所有者ロール `own`（ID 1）がビュー `public.v` と後順位の SCHEMA `s` の表 `s.v` を持ち、ACL の主体 `r`（ID 2）には
+/// `s.v` の TRUNCATE（`granted`）または SELECT だけを与える世界。`drop_first` なら `public.v` を先に確定して消す。
+fn truncate_acl_world(label: &str, granted: bool, drop_first: bool) -> (EngineCore, CleanupGuard) {
+    let (core, g) = new_core(label);
+    for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
+        auto_as(&core, OPERATOR, sql);
+    }
+    let grant = if granted { "TRUNCATE" } else { "SELECT" };
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO t (id, body) VALUES (10, 'x') USING OPERATION_ID 'op-t-10'",
+        "CREATE SCHEMA s",
+        "GRANT USAGE ON SCHEMA s TO r",
+        "CREATE TABLE s.v (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO s.v (id, body) VALUES (7, 'x') USING OPERATION_ID 'op-sv-7'",
+        &format!("GRANT {grant} ON s.v TO r"),
+        "CREATE VIEW public.v AS SELECT id, body FROM t",
+        "GRANT SELECT ON public.v TO r",
+    ] {
+        auto_as(&core, OWN, sql);
+    }
+    if drop_first {
+        auto_as(&core, OWN, "DROP VIEW public.v");
+    }
+    (core, g)
+}
+
+/// Issue #3754 の追補: ACL の主体（DDL 権限なし）の `TRUNCATE <ビュー>` は、繰り延べで Parse を通しても、ビューには
+/// TRUNCATE 権限を要求せず権限の有無に依らず `42809`。表に解決された名前（後順位の `s.v`）だけ TRUNCATE 権限が効き、
+/// 未 GRANT は `42501`。ビューの有無・ACL でビューの応答が分かれない。
+#[test]
+fn truncate_privilege_is_required_only_for_a_name_that_resolves_to_a_table() {
+    let sp = ["SET search_path TO public, s"];
+    for granted in [true, false] {
+        let (live, _g) = truncate_acl_world(&format!("sql3754-acl-{granted}"), granted, false);
+        let (gone, _g2) = truncate_acl_world(&format!("sql3754-acl-gone-{granted}"), granted, true);
+        let wrong = Resp::Err("42809", "wrong object type: v".to_string());
+        let table = |core: &EngineCore, ext: Option<bool>, sql: &str| {
+            let mut o = obs(ACL, &[], sql);
+            o.sess_pre = &sp;
+            o.ext = ext;
+            run_obs(core, &o).0
+        };
+        for ext in [None, Some(false), Some(true)] {
+            // ビューが解決される世界は権限に依らず `42809`。
+            assert_eq!(
+                table(&live, ext, "TRUNCATE v"),
+                wrong,
+                "granted={granted} ext={ext:?}"
+            );
+            // 表へ解決される世界（ビューが消えている）と、表の直接指定は TRUNCATE 権限が効く。
+            for (core, sql) in [(&gone, "TRUNCATE v"), (&live, "TRUNCATE s.v")] {
+                let r = table(core, ext, sql);
+                if granted {
+                    assert!(!matches!(r, Resp::Err(..)), "{sql} ext={ext:?}: {r:?}");
+                } else {
+                    assert!(
+                        matches!(&r, Resp::Err(c, _) if *c == "42501"),
+                        "{sql} ext={ext:?}: {r:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1236,7 +1309,11 @@ fn other_connections_keep_reading_while_a_drop_view_is_pending() {
             let tx = tx.clone();
             let core = &core;
             sc.spawn(move || {
-                let who = Who { tenant, role: None };
+                let who = Who {
+                    tenant,
+                    role: None,
+                    acl_only: false,
+                };
                 let r = (
                     tenant,
                     auto_resp(core, who, "SELECT id FROM v"),
@@ -1275,7 +1352,11 @@ fn responses_are_identical_across_tenants_and_blind_to_foreign_schema_objects() 
         .collect();
     assert_eq!(alice[0], (undefined_v(), None));
     for (tenant, ids) in [("bob", [20, 21]), ("carol", [30, 31])] {
-        let who = Who { tenant, role: None };
+        let who = Who {
+            tenant,
+            role: None,
+            acl_only: false,
+        };
         for (sql, a) in STMTS.iter().zip(&alice) {
             let r = run_obs(&core, &obs(who, &["DROP VIEW v"], sql));
             if let Resp::Err(..) = a.0 {

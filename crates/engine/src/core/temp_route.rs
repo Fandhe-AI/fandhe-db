@@ -803,6 +803,14 @@ impl EngineCore {
                 scope.acl_src,
             );
         }
+        // 繰り延べで Parse を通したビュー対象の `TRUNCATE` は、必ず Execute 前の `42809`（`reject_truncate_view_targets`）で
+        // 止まり書き込みに届かない。ここで `PRIV_TRUNCATE` を課すと ACL の有無で `42501` と `42809` に分かれるため課さない。
+        // 表へ解決された名前は、Bind の再 Parse の後にこの入口で `PRIV_TRUNCATE` が必ず課される（Issue #3754）。
+        if let ParsedSql::Truncate(stmt) = parsed {
+            if stmt.table_names.iter().any(|n| self.is_view_overlaid(n)) {
+                return Ok(());
+            }
+        }
         // SQL-40・Issue #1968: 書き込み系の文（INSERT／UPDATE／DELETE／TRUNCATE 等）も同じ入口で判定する。
         crate::sql::privilege_gate::write::require_write_privileges_resolved(
             &self.storage,

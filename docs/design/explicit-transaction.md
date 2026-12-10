@@ -5850,5 +5850,7 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - 繰り延べ: 明示 Tx（`InTransaction`）の拡張クエリの Parse だけ、対象名が表または永続ビュー（重ね見で消えていない）なら Parse を成功させる（`ViewAsRelationLookup`）。索引・matview・不在名は従来どおり Parse で `42809`・`42P01`。
 - 再解決: DROP を挟むと Tx の版が変わり、Bind の再 Parse が `42P01`（または後順位の同名の表への解決）を返す。
 - 安全網: Execute の前（`reject_truncate_view_targets`）で全対象名を検査し、ビューが残っていれば書き込む前に `42809`。`ROLLBACK`・`ROLLBACK TO` で DROP が戻った場合もここで止まる。
+- 繰り延べの判定（`ViewAsRelationLookup`）は `TableLookup::view_definition` を経由せず `is_view_overlaid` で行う。経由するとビューの展開の印が立ち、別の DDL を積んだ Tx の Parse が `0A000` になる（#3754 の前は `42809`）。
+- 権限: ビュー対象の `TRUNCATE` は Parse の権限検査（`PRIV_TRUNCATE`）を課さず、Execute 前の `42809` に任せる。ACL の有無で `42501` と `42809` に分かれない。表へ解決された名前は Bind の再 Parse で `PRIV_TRUNCATE` が課される。
 - 変えないもの: 自動コミット・`Failed` の Parse（従来どおり `42809`）。ビューの有無だけで判定し、行・ACL・他テナントの定義に依存しない。
 - テスト: `crates/engine/tests/sql_t40_up/sql3720_txn_after_drop_view.rs`。

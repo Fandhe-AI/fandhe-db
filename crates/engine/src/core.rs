@@ -3766,15 +3766,10 @@ impl<L: crate::sql::allowlist::TableLookup> crate::sql::allowlist::TableLookup
         if self.inner.table_exists(name)? {
             return Ok(true);
         }
-        // 一時表が同名の永続ビューを隠す判定と読み取りの記録は inner 側が行う。
-        if self.inner.view_definition(name)?.is_none() {
-            return Ok(false);
-        }
-        Ok(self
-            .core
-            .view_definition_overlaid(name)
-            .map_err(crate::catalog::table_lookup_error)?
-            .is_some())
+        // 一時表が同名の永続ビューを隠す判定は上の `inner.table_exists` が済ませている（一時表が在れば真）。
+        // `TableLookup::view_definition` は経由しない（DDL 済みの Tx の解析区間でビューの展開の印が立ち、
+        // `check_view_read_shape` が `0A000` にするため。Parse 前の `42809` と同じ応答に保つ）。
+        Ok(self.core.is_view_overlaid(name))
     }
 }
 
