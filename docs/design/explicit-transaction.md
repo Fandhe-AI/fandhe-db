@@ -5849,7 +5849,7 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 
 | 仕分け | 内容 |
 | ------ | ---- |
-| 受理済み・拒否の固定なし | 注記だけが古い 11 行は外した（拒否を固定する語彙が本体に無い、または既に `intentional:` がある） |
+| 受理済み・拒否の固定なし | 該当なし。注記を外しただけの行は残っていない（拒否を固定している行は `tracked: #3533` へ、`writes_are_accepted` は `intentional: docs/design/rejection-pin-annotation.md` へ付け替えた） |
 | 別の受け皿 | 関数の DDL（`DROP FUNCTION`・`CREATE FUNCTION`）の後は #3533 の F3 へ付け替えた。併記の #3691・#3693・#3784・#3787・#3826 は残し、#3713 だけを外した |
 | 未対応（受け皿 #3533） | 下の「未対応の形」。注記は `tracked: #3533`（併記の相手番号は残した） |
 | 意図的な拒否 | 下の「意図的な拒否」。注記は `intentional: docs/design/explicit-transaction.md` |
