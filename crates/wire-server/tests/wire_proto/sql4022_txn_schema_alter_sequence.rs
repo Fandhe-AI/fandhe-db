@@ -65,7 +65,7 @@ fn draw(id: u32) -> String {
 }
 
 /// 簡易クエリの明示 Tx: `RESTART WITH` の後に払い出せて COMMIT で確定し、`RENAME TO` の後は `0A000` で閉じて
-/// （受け皿 #3782・#3693）ROLLBACK で元の名前へ戻る。COMMIT した改名の後は旧名が無い。
+/// （受け皿 #3533）ROLLBACK で元の名前へ戻る。COMMIT した改名の後は旧名が無い。
 #[test]
 // tracked: #3533
 fn psql_style_schema_alter_sequence_commit_or_roll_back() {

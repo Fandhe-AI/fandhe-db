@@ -200,7 +200,7 @@ fn statements_after_drop_are_closed_and_never_resolve_to_public() {
     assert_eq!(ids_of(&core, "alice", "public.v"), Ok(vec![]));
 }
 
-/// 残す拒否: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3701）は固定文言の `0A000`、Tx は Failed、
+/// 残す拒否: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3533）は固定文言の `0A000`、Tx は Failed、
 /// ROLLBACK 後に何も残らない。
 #[test]
 // tracked: #3533

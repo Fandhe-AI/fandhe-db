@@ -9,7 +9,7 @@
 //!   包含しない構成では、明示 Tx（`BEGIN` 後の文）では writer の取得・名前の存在判定より前に固定の `42501` で拒否される
 //!   （#3629 の判断。暗黙 Tx は開始時に writer を取る既存の契約で、競合時は `55P03` が先。wire 側のテストが固定する）。
 //!   包含する構成では受理される。autocommit は main のまま成功し、扱いは #3632。
-//! - Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は main と同じ `0A000` のまま（受け皿 #3555）。構成によらない。
+//! - Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は main と同じ `0A000` のまま（受け皿 #3703）。構成によらない。
 //! - 同じ Tx で DDL を積んだ後の CREATE・SCHEMA 配下などの未対応の形も `0A000`（受け皿 #3533）。
 //!
 //! `sql80_txn_object_ddl.rs` と同じ流儀。
