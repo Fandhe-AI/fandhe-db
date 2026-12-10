@@ -914,6 +914,22 @@ pub(super) fn check_post_ddl_statement(
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
     // 一時カタログ・`search_path` の振り分けの包みは中身で判定する（包んだままだと許可対象の文も拒否される）。
     let parsed = parsed.peel_session_route();
+    // 関数の DDL と作り直しが同居する Tx は、後続文を固定文言の `0A000` で閉じる
+    // （`renamed_acl_writer` は関数 DDL と同居すると `None` を返し、確定済みカタログの旧 ACL・旧所有者が新しい
+    // オブジェクトへ効くため。P0・fail-closed）。Tx 制御とセッション変数の `SET`/`SHOW` だけ許す。
+    if acl_writer_marks_with_function_ddl(txn) {
+        let allowed = match parsed {
+            ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => true,
+            ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+            _ => false,
+        };
+        if !allowed {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                POST_DDL_COPY_UNSUPPORTED,
+            ));
+        }
+        return Ok(());
+    }
     // SQL-80・Issue #3316: 権限・ポリシー・ロール・トリガ・関数削除の DDL を積んだ Tx は、権限ゲート・ポリシー
     // 適用・トリガの発火・関数の解決が確定済みカタログを読むため、古い判定で後続文を通さない（fail-closed）。
     // DDL・Tx 制御・セッション変数の `SET`/`SHOW` だけを許す。文言は文の種類だけで、名前・存在を含めない。
@@ -1179,6 +1195,11 @@ pub(super) fn check_post_ddl_copy(
     if !txn.has_ddl() {
         return Ok(());
     }
+    if acl_writer_marks_with_function_ddl(txn) {
+        return Err(SqlSurfaceError::transaction_feature_not_supported(
+            POST_DDL_COPY_UNSUPPORTED,
+        ));
+    }
     if !guarded_marks_all_wired(txn) && !txn.ddl_schema_usage_only() {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -1210,6 +1231,14 @@ pub(super) fn check_post_ddl_copy(
 pub(super) fn copy_is_persistent(parsed: &ParsedSql) -> bool {
     !matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent())
         && matches!(parsed.peel_session_route(), ParsedSql::Copy(_))
+}
+
+/// 関数の DDL と作り直し（`recreated`）が同居する Tx か。`renamed_acl_writer` はこの組を `None`（確定済みカタログの
+/// ACL）にし、旧オブジェクトの ACL・所有者が同名の新オブジェクトへ効くため、後続文はここで閉じる
+/// （[`check_post_ddl_statement`]・[`check_post_ddl_copy`]）。改名（`renamed`）は新名の ACL が確定済みカタログに無く
+/// 拒否側に倒れる（旧名は存在しない）ため対象外で、`origin/main` でも旧 ACL が通る経路は無い。
+fn acl_writer_marks_with_function_ddl(txn: &SessionTransaction<'_>) -> bool {
+    txn.has_function_ddl() && txn.ddl_recreated()
 }
 
 /// 結線済みの `RENAME TO` を積んだ Tx で、権限ゲートの ACL の読み取り元にする共有 write txn（Issue #3782）。

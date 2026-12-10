@@ -5895,6 +5895,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **残す拒否**（`removed`・固定文言の `0A000`）: 種類の違う取り直し、`RENAME TO` 済みの Tx での取り直し、SCHEMA 配下、`CREATE OR REPLACE VIEW`、SERIAL・IDENTITY の自動名の取り直し（#3785）。受け皿は #3693。
 - **読み取り箇所の監査**: ACL 系（簡易クエリ・COPY・関数 EXECUTE・PL/pgSQL 本体）は `renamed_acl_writer` 経由で write txn。表スキーマ・ビュー定義・SEQUENCE は既存の重ね見（`dropped` で受理済み）。世代キャッシュは Writer の `snapshot()` が `None` で使わない（V4）。
 - **テスト**: `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`・`sql3784_inherit`。拒否固定の注記は `tracked: #3693` へ付け替え、同じ種類の取り直しで `removed` を作っていたテストは種類の違う取り直しへ差し替えた。
+- **関数 DDL との同居（P0）**: `renamed_acl_writer` は関数 DDL と同居すると `None`（確定済みカタログの ACL）を返す。作り直し（`recreated`）と関数 DDL が同じ Tx に入ると旧 ACL が新オブジェクトへ効いたため、`acl_writer_marks_with_function_ddl` で後続文（`COPY` を含む）を固定文言の `0A000` に閉じた（Tx 制御・セッション変数の `SET`/`SHOW` は許す）。改名（`RENAME TO`）と関数 DDL の混在は `origin/main` でも新名の ACL が確定済みカタログに無く拒否側（`42P01`）に倒れ、旧 ACL が通る経路は無いため対象外。`sql3784_fnmix` で固定。
 - **型**: `CREATE TYPE`・`DROP TYPE` は従来どおり `removed` を立てず（#3781 の経路で受理）、`recreated` も立てない。エンジンに型の ACL・所有者は無く（`GRANT ... ON TYPE` は `0A000`）、引き継ぐ旧 USAGE が存在しない。同じ Tx の `DROP TYPE` → `CREATE TYPE` の後は write txn の型定義だけが効く（`sql3784_inherit` で固定）。
 - **既知の差・対象外**: 暗黙 Tx・psql 形・COPY・EXPLAIN の入口の網羅と `search_path` の固定は #4196、中断（`57014`）と世代キャッシュは #4197、DDL の前に Bind した portal は #3697、残る拒否（種類の違う取り直し等）は #3693。PG17 の実機照合は未実施。
 
