@@ -90,7 +90,7 @@ fn unwired_ddl_keeps_view_writes_closed() {
     }
 }
 
-// intentional: docs/design/explicit-transaction.md
+// tracked: #4228
 #[test]
 fn trigger_bodies_cannot_write_through_a_view_after_ddl() {
     let w = built(
