@@ -3477,6 +3477,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）は、SCHEMA 配下の型を作った後の ENUM 型つき `ALTER TABLE` を固定文言の `0A000` のまま閉じる（意図的な安全弁）。
 - テスト: engine `sql3714_txn_enum_alter_type`・`schema_recheck_tests`、wire-server `sql80_txn_object_ddl`。受け皿が #3714 だった拒否固定は更新して注記を外した。記録: `docs/design/explicit-transaction.md`「#3714 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ENUM への変換そのもの（autocommit と同じ制約）、#3823 の ENUM スロットの再計画（#3533）。PG17 の実機照合は未実施。
 
+### #3754 DROP VIEW の前に Parse した TRUNCATE の SQLSTATE を DROP の確定後と揃える（SQL-80 のポインタ。親 #3533）
+
+- 明示 Tx で DROP VIEW の前に Parse した `TRUNCATE <ビュー>` の種別判定を Bind・Execute へ繰り延べ、DROP 確定後の応答（`42P01`・後順位の表）と一致させた。詳細は `docs/design/explicit-transaction.md`。
+
 ### #3799 INSERT ... SELECT の内側の整数 `generate_series` と式つき列のビュー定義を受理する（SQL-80・SQL-67・TABLE-18 のポインタ。親 #3533）
 
 - 再現の結果、どちらも Tx 固有ではなく autocommit でも同じ未対応だった。FROM の関数の外側の式項目・整数 `generate_series`・式つき列の評価後射影形ビューを実装した。
