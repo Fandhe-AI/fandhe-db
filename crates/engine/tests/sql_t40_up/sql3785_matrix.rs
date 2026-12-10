@@ -298,6 +298,7 @@ fn other_tenants_objects_do_not_change_alices_responses() {
 }
 
 /// 表名の取り直しが結線しない形（消したビュー名）のとき、自動名の取り直しが結線済みでも後続文は固定文言の `0A000`。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_table_name_retake_wins_over_wired_auto_name() {
     let ddl = [
