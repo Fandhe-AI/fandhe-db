@@ -1,7 +1,7 @@
 //! 明示・暗黙トランザクション内の `CREATE MATERIALIZED VIEW`（SQL-80・SQL-31・WIRE-16・TABLE-42 のポインタ、
 //! Issue #3555。設計記録: `docs/design/explicit-transaction.md`）を、生バイトの wire クライアント越しに検証する
 //! 結合テスト。コマンドタグ（`SELECT n`・`CREATE MATERIALIZED VIEW`）と、Tx 内の `REFRESH`・`DROP` の `0A000`
-//! （受け皿 #3555）、暗黙トランザクションの原子性（後続の文の失敗でメッセージ全体がロールバックされる）、
+//! （受け皿 #3703）、暗黙トランザクションの原子性（後続の文の失敗でメッセージ全体がロールバックされる）、
 //! 未対応の形の `0A000`（受け皿は #3533）を固定する。`sql80_txn_table_ddl.rs` と同じ流儀。
 
 use crate::common;
@@ -82,7 +82,7 @@ fn seed(stream: &mut std::net::TcpStream) {
 }
 
 /// psql 形（文末 `;`）の明示 Tx で、各文のコマンドタグが autocommit と同じで、COMMIT で確定する。
-// tracked: #3555
+// tracked: #3703
 #[test]
 fn psql_style_transaction_tags_and_commit() {
     let (core, _guard) = new_core();
@@ -108,7 +108,7 @@ fn psql_style_transaction_tags_and_commit() {
     );
     expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
 
-    // `REFRESH`・`DROP MATERIALIZED VIEW` は Tx 内では受理しない（`0A000` のまま。受け皿 #3555）。
+    // `REFRESH`・`DROP MATERIALIZED VIEW` は Tx 内では受理しない（`0A000` のまま。受け皿 #3703）。
     for sql in [
         "REFRESH MATERIALIZED VIEW mv;",
         "DROP MATERIALIZED VIEW mv_nd;",

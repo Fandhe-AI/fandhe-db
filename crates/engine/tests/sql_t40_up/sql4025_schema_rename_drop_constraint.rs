@@ -70,7 +70,7 @@ fn accepted_shapes_match_autocommit() {
 }
 
 /// 改名の後は後続の DDL 以外が閉じ、`ROLLBACK TO` で戻る。COMMIT・ROLLBACK の後の状態も確かめる。
-// tracked: #3699, #3693
+// tracked: #3693
 #[test]
 fn rename_state_and_savepoints() {
     let (core, _g) = new_core("sql4025-rename");
@@ -108,7 +108,7 @@ fn rename_state_and_savepoints() {
 }
 
 /// 改名の後、未修飾名が `search_path` 上の `public` の同名へ取り違えられず、`public` は無傷。
-// tracked: #3699, #3693
+// tracked: #3693
 #[test]
 fn statements_after_rename_never_resolve_to_public() {
     let (core, _g) = new_core("sql4025-public");

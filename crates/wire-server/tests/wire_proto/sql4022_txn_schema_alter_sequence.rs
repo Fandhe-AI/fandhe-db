@@ -65,9 +65,9 @@ fn draw(id: u32) -> String {
 }
 
 /// 簡易クエリの明示 Tx: `RESTART WITH` の後に払い出せて COMMIT で確定し、`RENAME TO` の後は `0A000` で閉じて
-/// （受け皿 #3782・#3693）ROLLBACK で元の名前へ戻る。COMMIT した改名の後は旧名が無い。
+/// （受け皿 #3693）ROLLBACK で元の名前へ戻る。COMMIT した改名の後は旧名が無い。
 #[test]
-// tracked: #3782, #3693
+// tracked: #3693
 fn psql_style_schema_alter_sequence_commit_or_roll_back() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -108,7 +108,7 @@ fn psql_style_schema_alter_sequence_commit_or_roll_back() {
 
 /// 暗黙 Tx（複数文メッセージ）: 後続が失敗すると改名も戻り、成功すれば全体が確定する。
 #[test]
-// tracked: #3782, #3693
+// tracked: #3693
 fn implicit_transaction_message_with_schema_alter_sequence_commits_or_rolls_back_as_a_whole() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
