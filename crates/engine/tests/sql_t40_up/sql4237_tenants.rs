@@ -31,6 +31,14 @@ fn world(
                         "INSERT INTO s.t (id, body) VALUES (1, 'x')",
                         "CREATE MATERIALIZED VIEW s.m AS SELECT id FROM s.t",
                         "CREATE INDEX m_idx ON s.m (id)",
+                        "CREATE MATERIALIZED VIEW s.mv AS SELECT id FROM s.t",
+                        "CREATE MATERIALIZED VIEW s.mvv AS SELECT id FROM s.t",
+                        "CREATE MATERIALIZED VIEW s.mvd AS SELECT id FROM s.t",
+                        "CREATE MATERIALIZED VIEW s.mvu AS SELECT id FROM s.t",
+                        "CREATE UNIQUE INDEX mv_uidx ON s.mv (id)",
+                        "CREATE INDEX mvv_idx ON s.mvv (id)",
+                        "CREATE INDEX mvd_idx ON s.mvd (id)",
+                        "CREATE INDEX mvu_idx ON s.mvu (id)",
                     ]
                     .map(String::from),
                 );
@@ -102,7 +110,7 @@ fn uncommitted_cascade_is_invisible_and_commit_applies_to_all_tenants() {
                     gone.iter().map(move |x| {
                         let mut s = ddl_session();
                         let mut tx = core.new_session_transaction();
-                        tx_ok(core, &mut s, &mut tx, "BEGIN");
+                        tx_as(core, t, &mut s, &mut tx, "BEGIN").expect("begin");
                         let r = tag(&tx_as(core, t, &mut s, &mut tx, &stmt(STMTS[0], x)));
                         let _ = tx_as(core, t, &mut s, &mut tx, "ROLLBACK");
                         assert!(!r.contains("alice") || *t == "alice", "{label}: {r}");
