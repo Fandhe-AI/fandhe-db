@@ -324,7 +324,7 @@ CACHE は引き続き `0A000` で、内部の値は 1 固定のまま。永続�
 
 ### 10.3 対象外・申し送り
 
-- SELECT 位置の `nextval`／`currval`（#1690 からの申し送り）: 本 Issue では拡張していない。`SequenceFnKind` に `Nextval`／`Currval` を足せば小差分で対応できる。追記先（既存 Issue か新規起票か）はユーザー確認が要る
+- SELECT 位置の `nextval` の単独形は #3798 で受理した（`SequenceFnKind::Nextval`。式位置・`$n` は `0A000`）。`currval` の単独形は未対応のまま。追記先（既存 Issue か新規起票か）はユーザー確認が要る
 - ROLLBACK の後にクラッシュした場合の `setval` の消失（PostgreSQL は即時に永続化する）。補強 txn と同じ系統として扱い、#1692 で不採用と確定した（[§11.2](#112-補強-txn-の不採用)）
 - `INSERT VALUES (lastval())`・`setval` の `$n`・`NULL` 引数（PostgreSQL は strict で `NULL` を返す）・キャスト付き引数は `0A000`／`42601`
 - 修飾名（#1717）、CACHE（後続）

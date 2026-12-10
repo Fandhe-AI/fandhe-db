@@ -1,4 +1,4 @@
-//! SEQUENCE 関数 `setval`／`lastval` の実行本体（TABLE-24・ERR-6。設計記録:
+//! SEQUENCE 関数 `setval`／`lastval`／`nextval` の実行本体（TABLE-24・ERR-6。設計記録:
 //! `docs/design/sequence-namespace-and-ledger.md` §10）。
 //!
 //! `core.rs` の `ParsedSql::SequenceFunction` 腕（autocommit・明示／暗黙トランザクション・Describe）から
@@ -19,7 +19,7 @@
 //! トランザクション内は共有 write txn に書いて即時にメモリへ反映する（ROLLBACK してもメモリは戻らず、
 //! PostgreSQL の `setval` の非トランザクション性と同じ）。
 
-use crate::catalog::sequence::{SetvalArgs, SetvalError};
+use crate::catalog::sequence::{AllocError, SetvalArgs, SetvalError};
 use crate::catalog::{CatalogError, ColumnType};
 use crate::sql::allowlist::{SequenceFnKind, SqlSurfaceError, ValidatedSequenceFunction};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
@@ -69,6 +69,43 @@ fn map_setval_error(e: SetvalError, poisoned: bool) -> SqlSurfaceError {
         }
         SetvalError::Alloc(_) => internal("sequence allocator unavailable"),
         SetvalError::PermissionDenied => SqlSurfaceError::InsufficientPrivilege,
+    }
+}
+
+/// `nextval` の失敗を SQL 表層のエラーへ写像する（上限到達 `2200H`・件数上限 `54000`・権限 `42501`・
+/// ロック毒化 `XX000`。カタログ系は SEQUENCE DDL と同じ写像）。文言は固定で値・テナントを含まない。
+fn map_nextval_error(e: SetvalError, poisoned: bool) -> SqlSurfaceError {
+    match e {
+        SetvalError::Alloc(AllocError::LimitReached { ascending }) => {
+            SqlSurfaceError::SequenceGeneratorLimitExceeded { ascending }
+        }
+        SetvalError::Alloc(AllocError::Poisoned) => internal("sequence allocator unavailable"),
+        SetvalError::OutOfRange => internal("sequence value unavailable"),
+        other => map_setval_error(other, poisoned),
+    }
+}
+
+/// `nextval` が払い出した値をセッションの `currval`／`lastval` へ記録する。
+fn record_nextval(
+    session: &SessionState,
+    storage: &Storage,
+    tenant_id: &str,
+    sequence_id: u64,
+    value: i64,
+) -> Result<(), SqlSurfaceError> {
+    let handle = session.sequences_handle();
+    let mut state = handle
+        .lock()
+        .map_err(|_| internal("sequence session state unavailable"))?;
+    if state.record_nextval(
+        tenant_id,
+        sequence_id,
+        value,
+        storage.sequence_allocator().generation(sequence_id),
+    ) {
+        Ok(())
+    } else {
+        Err(SqlSurfaceError::payload_too_large("too many sequences"))
     }
 }
 
@@ -152,6 +189,20 @@ pub(crate) fn execute_autocommit(
             }
             Ok(result(f, *value))
         }
+        SequenceFnKind::Nextval { name } => {
+            let poisoned = std::cell::Cell::new(false);
+            let (id, value) = storage
+                .next_sequence_value(
+                    tenant_id,
+                    name,
+                    crate::sql::schema_privilege::acl_checked_principal(session),
+                    admit_fn(session, tenant_id, true, &poisoned),
+                )
+                .map_err(|e| map_nextval_error(e, poisoned.get()))?;
+            // 値は消費済み。件数上限は `admit_fn` が事前検査済みで、ここで失敗しうるのはロックの毒化だけ。
+            record_nextval(session, storage, tenant_id, id, value)?;
+            Ok(result(f, value))
+        }
         SequenceFnKind::Lastval => lastval(
             storage,
             session,
@@ -201,6 +252,20 @@ pub(crate) fn execute_in_txn(
                 record_session(session, storage, tenant_id, id, *value)?;
             }
             Ok((result(f, *value), true))
+        }
+        SequenceFnKind::Nextval { name } => {
+            let poisoned = std::cell::Cell::new(false);
+            let (id, value) = crate::catalog::sequence::nextval_in_txn(
+                storage.sequence_allocator(),
+                write_txn,
+                tenant_id,
+                name,
+                crate::sql::schema_privilege::acl_checked_principal(session),
+                admit_fn(session, tenant_id, true, &poisoned),
+            )
+            .map_err(|e| map_nextval_error(e, poisoned.get()))?;
+            record_nextval(session, storage, tenant_id, id, value)?;
+            Ok((result(f, value), true))
         }
         SequenceFnKind::Lastval => {
             let r = lastval(

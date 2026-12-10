@@ -10362,7 +10362,7 @@ impl EngineCore {
         {
             return Err(
                 crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
-                    "bind parameters are not supported in setval / lastval",
+                    "bind parameters are not supported in setval / lastval / nextval",
                 ),
             );
         }

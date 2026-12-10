@@ -23092,7 +23092,7 @@ pub(crate) fn validate_alter_sequence_tokens(
     })
 }
 
-/// `SELECT setval(...)`／`SELECT lastval()` の単独形（TABLE-24・Issue #1691）。書き込み txn を伴う
+/// `SELECT setval(...)`／`SELECT nextval(...)`／`SELECT lastval()` の単独形（TABLE-24・Issue #1691）。書き込み txn を伴う
 /// ため、ストレージに触れない `ConstSelect`（#1531）には乗せず、専用の `ParsedSql::SequenceFunction`
 /// として実行する。構造検証のみでカタログを照会しない（不在・種別・範囲は実行段の判定）。
 ///
@@ -23113,15 +23113,25 @@ pub(crate) enum SequenceFnKind {
         value: i64,
         is_called: bool,
     },
+    /// `nextval('<名>')`。
+    Nextval { name: String },
     /// `lastval()`。
     Lastval,
 }
 
 impl ValidatedSequenceFunction {
-    /// 永続状態を書き換えるか（`setval` のみ真）。wire 層が autocommit の commit 成否の分類
+    /// 永続状態を書き換えるか（`setval`・`nextval` が真）。wire 層が autocommit の commit 成否の分類
     /// （`state=may_be_committed` 契約）に使う。
     pub fn writes(&self) -> bool {
-        matches!(self.kind, SequenceFnKind::Setval { .. })
+        matches!(
+            self.kind,
+            SequenceFnKind::Setval { .. } | SequenceFnKind::Nextval { .. }
+        )
+    }
+
+    /// `nextval` か（PL/pgSQL 本体の拒否文言の分岐用）。
+    pub(crate) fn is_nextval(&self) -> bool {
+        matches!(self.kind, SequenceFnKind::Nextval { .. })
     }
 
     /// 結果列名（別名があれば別名、無ければ関数名）。
@@ -23129,6 +23139,7 @@ impl ValidatedSequenceFunction {
         match (&self.alias, &self.kind) {
             (Some(a), _) => a.clone(),
             (None, SequenceFnKind::Setval { .. }) => "setval".to_string(),
+            (None, SequenceFnKind::Nextval { .. }) => "nextval".to_string(),
             (None, SequenceFnKind::Lastval) => "lastval".to_string(),
         }
     }
@@ -23165,20 +23176,22 @@ fn sequence_name_argument(arg: &Token) -> Result<String, SqlSurfaceError> {
     }
 }
 
-/// 先頭が `SELECT setval (` または `SELECT lastval (` か（`core.rs::EngineCore::parse_tokens_in` の
+/// 先頭が `SELECT setval (`・`SELECT lastval (`・`SELECT nextval (` のいずれかか（`core.rs::EngineCore::parse_tokens_in` の
 /// 分岐判定。`ConstSelect` の一般経路へ流さず、専用の検証器で受理か `0A000`／`42601` の拒否に
 /// 倒すために使う）。
 pub(crate) fn is_sequence_function_select(tokens: &[Token]) -> bool {
     matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
         && matches!(
             tokens.get(1),
-            Some(Token::Ident(w)) if w.eq_ignore_ascii_case("setval") || w.eq_ignore_ascii_case("lastval")
+            Some(Token::Ident(w)) if w.eq_ignore_ascii_case("setval")
+                || w.eq_ignore_ascii_case("lastval")
+                || w.eq_ignore_ascii_case("nextval")
         )
         && matches!(tokens.get(2), Some(Token::Punct('(')))
 }
 
 /// [`ValidatedSequenceFunction`] の構造検証本体（TABLE-24・Issue #1691）。受理する形は
-/// `SELECT setval('<名>', <符号付き整数>[, TRUE|FALSE]) [AS <別名>] [;]` と
+/// `SELECT setval('<名>', <符号付き整数>[, TRUE|FALSE]) [AS <別名>] [;]`・`SELECT nextval('<名>') [AS <別名>] [;]` と
 /// `SELECT lastval() [AS <別名>] [;]` だけ。名前は文字列リテラルで、修飾名・引用付きは `0A000`、
 /// 識別子規則違反は `42601`。値は i64 の範囲外が `22003`、小数・文字列は `42601`、`NULL`・`$n`・
 /// 式・キャストは `0A000`。単独形以外（`FROM`・追加項目・演算子等）も `0A000` で拒否し、
@@ -23188,7 +23201,7 @@ pub(crate) fn validate_sequence_function_tokens(
 ) -> Result<ValidatedSequenceFunction, SqlSurfaceError> {
     let not_standalone = || {
         SqlSurfaceError::feature_not_supported(
-            "setval and lastval are only supported as a standalone SELECT",
+            "setval, lastval and nextval are only supported as a standalone SELECT",
         )
     };
     let mut p = Parser::new(tokens);
@@ -23237,6 +23250,23 @@ pub(crate) fn validate_sequence_function_tokens(
             value,
             is_called,
         }
+    } else if func.eq_ignore_ascii_case("nextval") {
+        let name = match p.advance() {
+            Some(arg @ Token::StringLiteral(_)) => sequence_name_argument(arg)?,
+            Some(arg @ Token::Ident(k)) if k.starts_with('#') => sequence_name_argument(arg)?,
+            Some(Token::Param(_)) => return Err(not_standalone()),
+            _ => {
+                return Err(SqlSurfaceError::unsupported(
+                    "nextval requires a sequence name literal",
+                ))
+            }
+        };
+        if !matches!(p.advance(), Some(Token::Punct(')'))) {
+            return Err(SqlSurfaceError::unsupported(
+                "nextval takes exactly one argument",
+            ));
+        }
+        SequenceFnKind::Nextval { name }
     } else if func.eq_ignore_ascii_case("lastval") {
         if !matches!(p.advance(), Some(Token::Punct(')'))) {
             return Err(SqlSurfaceError::unsupported("lastval takes no arguments"));
@@ -48153,12 +48183,39 @@ mod sequence_function_tests {
     }
 
     #[test]
+    fn nextval_accepts_the_standalone_forms() {
+        let v = parse("select NEXTVAL('s') as x;").unwrap();
+        assert_eq!(v.kind, SequenceFnKind::Nextval { name: "s".into() });
+        assert_eq!(v.column_name(), "x");
+        assert!(v.writes() && v.is_nextval());
+        assert_eq!(
+            parse("SELECT nextval('s')").unwrap().column_name(),
+            "nextval"
+        );
+    }
+
+    #[test]
+    fn nextval_rejections_map_to_the_setval_codes() {
+        let code = |sql: &str| parse(sql).expect_err(sql).wire_code();
+        assert_eq!(code("SELECT nextval('a.b')"), "0A000");
+        assert_eq!(code("SELECT nextval('\"a\"')"), "0A000");
+        assert_eq!(code("SELECT nextval('s') FROM t"), "0A000");
+        assert_eq!(code("SELECT nextval('s') AS a b"), "0A000");
+        assert_eq!(code("SELECT nextval('s') + 1"), "0A000");
+        assert_eq!(code("SELECT nextval(1)"), "42601");
+        assert_eq!(code("SELECT nextval('s', 1)"), "42601");
+        assert_eq!(code("SELECT nextval()"), "42601");
+    }
+
+    #[test]
     fn detection_requires_the_exact_head() {
         for sql in [
             "SELECT setval FROM t",
             "SELECT 1, setval('s', 1)",
             "EXPLAIN SELECT setval('s', 1)",
-            "SELECT nextval('s')",
+            "SELECT 1, nextval('s')",
+            "EXPLAIN SELECT nextval('s')",
+            "SELECT currval('s')",
         ] {
             let tokens = lexer::tokenize(sql).expect("tokenize");
             assert!(!is_sequence_function_select(&tokens), "{sql}");

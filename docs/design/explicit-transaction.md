@@ -917,7 +917,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - **未対応として `0A000` を維持**: DDL を積んだ後の `CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（#3533）、SCHEMA 配下の関係の DDL（#3533）、
   matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）（RESTART の後の `nextval`・`setval` は #3702 で受理した）
 - **public SEQUENCE の RESTART は全テナントの状態行を消す**（autocommit の既存の決定。`sequence-namespace-and-ledger.md` §9.2。Tx 内でも同じ。ROLLBACK では全テナントが不変）。人の確認事項として残す
-- **PostgreSQL 17 との照合**: 実機で照合した形は `CREATE OR REPLACE VIEW` の列の削除（`42P16`）に限る。`ALTER SEQUENCE` の transactional と `nextval` の非 transactional、自己参照の `42P17` は未照合（`SELECT nextval(...)` は #3798）。結果は「PG17 との差（Issue #3698）」節。根拠は PostgreSQL 17 の既知の挙動（`ALTER SEQUENCE` は transactional で `nextval` は非 transactional、
+- **PostgreSQL 17 との照合**: 実機で照合した形は `CREATE OR REPLACE VIEW` の列の削除（`42P16`）に限る。`ALTER SEQUENCE` の transactional と `nextval` の非 transactional、自己参照の `42P17` は未照合（`SELECT nextval(...)` の単独形は #3798 で受理済み。再照合は未実施）。結果は「PG17 との差（Issue #3698）」節。根拠は PostgreSQL 17 の既知の挙動（`ALTER SEQUENCE` は transactional で `nextval` は非 transactional、
   `CREATE OR REPLACE VIEW` の列の削除・型変更・改名は `42P16`、自己参照は `42P17`）。
 - **#3551 との統合（拡張クエリ）**: 4 つの形はいずれも `mark_ddl_started` を通り、`restore_ddl_started`（no-op の `DROP SCHEMA IF EXISTS` を含む）
   と `ROLLBACK TO` の復元でも `TxnCatalogView` の `view_epoch` は進むだけで戻らない。DDL の前に Parse した準備済み文は版の不一致で再 Parse され、
@@ -2084,7 +2084,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `scripts/pg17_compare/txn_ddl/serial_identity.scn`・`isolated_forms.scn` は RESTART の前後で `SELECT nextval(...)` を観測する
   シナリオだが、最初の `SELECT nextval(...)` が本実装で拒否されて後続が中断状態になるため比較にならない。
   RESTART の後に `INSERT` で採番する命令を持つシナリオは無く、RESTART と `SAVEPOINT` の組み合わせも照合していない。
-  `SELECT nextval(...)` を受理した後に照合し直す。受け皿は #3798。「PG17 との差（Issue #3698）」節も参照）:
+  `SELECT nextval(...)` の単独形は #3798 で受理した。再照合は未実施で、「#3798 の実装記録」を参照。「PG17 との差（Issue #3698）」節も参照）:
 
   | 流れ | 結果 |
   | ---- | ---- |
@@ -2802,8 +2802,8 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | 表を作った後の `SAVEPOINT` へ戻る `ROLLBACK TO` の後の採番・`IF NOT EXISTS`・不正なオプション | 一致 | 同 | 一致 |
 | `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3533。engine 側の埋め戻し規則は `sql80_txn_add_column_serial.rs` が固定） |
 | 既存行のある表への `ADD COLUMN ... serial` | 成功 | `42601` | (c) #3800（既存行のある表への `ADD COLUMN serial`） |
-| Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | `0A000` | (c) #3798（Tx 内および自動コミットの `SELECT nextval(...)` の形） |
-| `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `0A000`（`SELECT nextval(...)` の形が通らないため観測できない） | 上の行に同じ |
+| Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | 受理（#3798。engine・wire のテストが同じ絶対値を固定） | 解消（#3798。再照合は未実施） |
+| `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `5`・`100`（#3798。engine のテストが固定） | 解消（#3798。再照合は未実施） |
 
 #### 後続の記録（#3546・#3548・#3549・#3554・#3720・#3721・#3722・#3695）
 
@@ -2988,7 +2988,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 照合時点で受け皿の無かった差は、ユーザー承認のうえ次のとおり起票した。
 
 1. ENUM 列の結果列の型 OID（本実装は `25`）: #3797 で据え置きと判断（型固有の OID の公告は #3562 の U7）
-2. `SELECT nextval('seq')` の形（Tx 内・自動コミットともに `0A000`。ただし他の形の採番は通る）: #3798
+2. `SELECT nextval('seq')` の形（起票時は Tx 内・自動コミットともに `0A000`）: #3798 で単独形を受理（`currval` の単独形・式位置・`$n` は未対応のまま）
 3. `INSERT ... SELECT` の内側の集合返却関数（`42601`）・式つき列のビュー定義（`42601`）: #3799
 4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800
 
@@ -5841,3 +5841,14 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 - `intentional`: 評価後射影形（`LIMIT` 付き）のビューを基底にした `WITH CHECK OPTION` は、更新できない基底のため `0A000`。DDL を積まない世界でも同じ（`view_precheck_source_tests` の `check_option_declaration_reads_the_write_txn`）。
 - テスト: `sql_t40_up/sql3826_*`（簡易・拡張・暗黙 Tx をオラクルと比較、`42P16`・`42P17`・`42601`・`42701`・`42P07`、matview の拒否、COMMIT・ROLLBACK・`ROLLBACK TO`、3 テナント）。`sql3750`・`sql3819`・`sql3821_entries` の拒否固定から本文がビューを指す形を外した。
 - 対象外: matview 本文・Describe 未結線の本文（#3533）、`removed` 後・置換後の同 Tx の読み取り（#3693）、関数 DDL の後（#3713）。
+
+## #3798 の実装記録（`SELECT nextval('<名>')` の単独形の受理。SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
+
+- **再現**: 着手前の `SELECT nextval('s')` は autocommit・Tx のどちらも式の束縛が固定文言（`nextval and currval are not supported in this context`・`0A000`）で拒否していた。Tx 固有ではなく、単独形が許可リストに無かっただけ。
+- **構文**: `SELECT nextval('<名>') [AS <別名>] [;]` を `setval`・`lastval` と同じ専用検証器で受理する。`$n`・修飾名・引用付きは `0A000`、識別子規則違反・引数の過不足・数値引数は `42601`、`FROM`・追加項目・演算子は `0A000`。`currval` の単独形・式位置は従来どおり。
+- **実行**: 判定順は解決（不在 `42P01`・他種別 `42809`）→ 権限（USAGE か UPDATE。`42501`）→ セッション件数の事前検査（`54000`）→ 採番（上限到達 `2200H`）→ `currval`・`lastval` の記録。拒否は値を消費する前に返る。autocommit は自前の write txn で採番して commit し、Tx 内は共有 write txn で採番する（RESTART 済み ID は #3702 の Tx カーソル）。
+- **非トランザクション性**: ROLLBACK・`ROLLBACK TO` でメモリ上の現在値は戻らない（PostgreSQL と同じ）。書き込み文として扱うため READ ONLY の Tx は `25006`、wire の autocommit は commit 境界を通る。
+- **PL/pgSQL 本体**: 本体での `nextval` の受理は #3763 の範囲。本体の分類は従来と同じ固定文言の `0A000` を保つ。
+- **テナント境界**: 定義はカタログ共有で、現在値・`currval`・`lastval` はテナントごと。不在の応答は名前以外が一致する。
+- **PG17 の再照合**: 未実施（docker 環境が前提の手動ツール）。engine のテストは上の表の PG17 実測値（`5`・`100`・`500`）と同じ絶対値で固定した。
+- テスト: engine の `sql3798_select_nextval`・allowlist の単体テスト、wire-server の `wire_sequence_setval::select_nextval_simple_and_extended`。
