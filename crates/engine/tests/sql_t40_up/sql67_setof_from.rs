@@ -455,6 +455,7 @@ fn definitions_survive_reopen() {
 }
 
 /// 未対応の形は固定の `0A000`（スカラー位置の集合返却関数は最初の 1 行を返さず拒否する）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn unsupported_forms_are_rejected_fail_closed() {
     let (core, mut s, _g) = setup("sql67_setof_reject");

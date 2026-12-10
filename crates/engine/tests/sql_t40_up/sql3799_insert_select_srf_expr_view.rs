@@ -158,6 +158,7 @@ fn from_generate_series_returns_integer_rows_and_column_types() {
     assert_eq!(rows(&q), ints(&[&[8, 1], &[10, 2]]));
 }
 
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn series_errors_are_fixed_and_leave_no_effects() {
     let (core, _g, mut s) = setup("sql3799_errors");
@@ -336,6 +337,7 @@ fn unsupported_forms_stay_rejected() {
 }
 
 /// テナント境界: 他テナントの同名ルーチン・行の有無で、alice の件数・タグ・文言は変わらない。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn other_tenants_routines_do_not_change_the_response() {
     let (core, _g, mut s) = setup("sql3799_tenants");
