@@ -155,8 +155,16 @@ fn multi_statement_message_commits_or_aborts_as_a_whole() {
     others_untouched(&mut b, &mut c);
 }
 
-/// 応答を ReadyForQuery まで読み、CopyData の本体を連結して返す（`drain` と同じ戻り値に足す）。
-fn drain_copy_data(stream: &mut TcpStream) -> (Vec<u8>, Vec<String>, Option<(String, String)>, u8) {
+/// `drain_copy_data` の戻り値。
+struct DrainedCopy {
+    data: Vec<u8>,
+    tags: Vec<String>,
+    err: Option<(String, String)>,
+    status: u8,
+}
+
+/// 応答を ReadyForQuery まで読み、CopyData の本体を連結して返す（`drain` の内容に足す）。
+fn drain_copy_data(stream: &mut TcpStream) -> DrainedCopy {
     let (mut data, mut tags, mut err) = (Vec::new(), Vec::new(), None);
     loop {
         let (kind, body) = read_message(stream);
@@ -167,7 +175,14 @@ fn drain_copy_data(stream: &mut TcpStream) -> (Vec<u8>, Vec<String>, Option<(Str
                 tags.push(String::from_utf8_lossy(&body[..end]).into_owned());
             }
             b'E' => err = Some(error_fields(&body)),
-            b'Z' => return (data, tags, err, body.first().copied().unwrap_or(0)),
+            b'Z' => {
+                return DrainedCopy {
+                    data,
+                    tags,
+                    err,
+                    status: body.first().copied().unwrap_or(0),
+                }
+            }
             _ => {}
         }
     }
@@ -201,7 +216,12 @@ fn psql_style_copy_after_recreate() {
     send_length_prefixed_message(&mut a, b'c', b"");
     assert_eq!(drain(&mut a), (vec!["COPY 2".to_string()], None, b'T'));
     send_simple_query(&mut a, "COPY t TO STDOUT;");
-    let (data, tags, err, status) = drain_copy_data(&mut a);
+    let DrainedCopy {
+        data,
+        tags,
+        err,
+        status,
+    } = drain_copy_data(&mut a);
     assert_eq!(
         (tags, err.is_none(), status),
         (vec!["COPY 2".to_string()], true, b'T')
