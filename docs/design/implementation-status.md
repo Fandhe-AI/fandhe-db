@@ -3458,3 +3458,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 再現の結果、autocommit・Tx・拡張クエリのどれでも `25`・typlen -1 で、照合の形の未対応でも Tx 固有でもない。型固有の OID は #3562 の U7 の判断待ちのため据え置いた。
 - テスト: wire-server の `sql3797_enum_result_oid`。記録: `wire-type-oid-mapping.md`「Issue #3797 追記」・`explicit-transaction.md`「PG17 との差」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 型固有の OID の公告（#3562）。
+
+### #3799 INSERT ... SELECT の内側の整数 `generate_series` と式つき列のビュー定義を受理する（SQL-80・SQL-67・TABLE-18 のポインタ。親 #3533）
+
+- 再現の結果、どちらも Tx 固有ではなく autocommit でも同じ未対応だった。FROM の関数の外側の式項目・整数 `generate_series`・式つき列の評価後射影形ビューを実装した。
+- テスト: engine の `sql3799_insert_select_srf_expr_view`・`function_scan` の単体テスト。PG17 照合: `scripts/pg17_compare/txn_ddl/srf_expr_view.scn`。記録: `explicit-transaction.md`「後続の記録（#3799）」・`create-view.md`・`lateral-derived-table.md`。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: ビュー経由の更新（#3691）、`INSERT ... SELECT` の内側の再帰 CTE（#3533）。

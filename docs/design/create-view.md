@@ -1059,3 +1059,10 @@ TABLE-18・TABLE-38・TABLE-41・TABLE-43・SQL-24・RLS-10 (b) のポインタ�
 - 依存: 本文の relation 一覧に、JOIN の実表に加えて LATERAL の内側（CTE 入力の slot）が読む実表・ビューを含める。`DROP TABLE` は内側だけが読む表でも `2BP01`、`OR REPLACE` は再検証（存在しない内側の表は `42P01`、失敗した置換は元のビューを変えない）
 - 参照時は同じ分類を再実行し、参照者の `ctx`・同じ `read_txn` で CTE 入力つき JOIN の実行器が評価する（作成者の可視性は引き継がない。RLS-10 (b)）。ビュー経由の `EXPLAIN` は集計・LIMIT・JOIN 本文のビューと同じ `42601`。照合の検査（`check_buffered_view_collations`）は内側の表も含める
 - 試験: `sql62_lateral_view.rs`・`rls10_lateral_paths.rs`。設計は [lateral-derived-table.md](lateral-derived-table.md)
+
+## Issue #3799 追記（式つき列のビュー）
+
+- `CREATE VIEW v AS SELECT id + 300 AS id, v FROM src` を評価後射影形として受理する。単純形（インライン展開）は式の列を外側のあらゆる位置へ置換する必要があり、CTE・派生表と共有するため広げない。
+- 本文の条件: 組み込み関数だけの式（UDF・サブクエリ・`COLLATE` は `42601`）、`ORDER BY`／`OFFSET`／ウィンドウなし、`SELECT *` との併用なし。`CREATE MATERIALIZED VIEW`・CTAS は従来どおり `42601`。
+- `LIMIT` のない本文は参照のたびに結果行数上限で評価し、超えたら `54000`（黙って切り詰めない）。表が上限より大きいと外側の WHERE・LIMIT によらず `54000`。
+- 対象外（`intentional:` 注記済み）: 式つき列のビュー経由の書き込み（`55000`）。ビュー経由の更新は #3691。

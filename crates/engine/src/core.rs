@@ -9878,6 +9878,18 @@ impl EngineCore {
             )
         };
         let mut implicit_limit: Option<u32> = None;
+        // 組み込みの `generate_series` を FROM に置く内側だけ、FROM の関数呼び出しの検証器へ回す
+        // （ルーチンの集合返却関数は従来どおり拒否。解決・実行段が同名ルーチンの有無を見る）。
+        let series_inner = match crate::sql::function_scan::extract(&inner_tokens)? {
+            Some(parts) if crate::sql::function_scan::is_series_name(&parts.name) => Some(
+                crate::sql::allowlist::validate_function_scan_query(parts, self.nesting_limits)?,
+            ),
+            _ => None,
+        };
+        let validate_inner = |tokens: &[crate::sql::lexer::Token]| match &series_inner {
+            Some(q) => Ok(q.clone()),
+            None => validate_inner(tokens),
+        };
         let query = match validate_inner(&inner_tokens) {
             Ok(q) => q,
             Err(first_err) => {
@@ -14988,25 +15000,36 @@ impl EngineCore {
                 // Issue #3695: matview の葉（本文を導出しない）と、集計 SELECT に窓関数をかける経路（本文は集計文）。
                 // 評価後射影形ビュー・具体化 CTE・関数呼び出し FROM・再帰 CTE は従来どおり拒否（fail-closed）。
                 // Issue #3776: 具体化 CTE（本文が `Scan`・`Aggregate`・`RecursiveCte`）も write txn から導出する。
-                ParsedSql::Statement(Statement::BufferedView(v)) => matches!(
-                    (v.origin, v.body.as_ref()),
-                    (
-                        crate::sql::allowlist::BufferedOrigin::View,
-                        Statement::MaterializedView(_)
-                            | Statement::Select(_)
-                            | Statement::Scan(_)
-                            | Statement::Aggregate(_)
-                            | Statement::Join(_)
-                            | Statement::SetOperation(_)
-                            | Statement::ConstSelect(_)
-                    ) | (
-                        crate::sql::allowlist::BufferedOrigin::GroupedWindow,
-                        Statement::Aggregate(_)
-                    ) | (
-                        crate::sql::allowlist::BufferedOrigin::MaterializedCte,
-                        Statement::Scan(_) | Statement::Aggregate(_) | Statement::RecursiveCte(_)
+                ParsedSql::Statement(Statement::BufferedView(v)) => {
+                    // 組み込みの `generate_series` は列を宣言型だけで導き、カタログに触れない。
+                    matches!(
+                        (v.origin, v.body.as_ref()),
+                        (
+                            crate::sql::allowlist::BufferedOrigin::FunctionScan,
+                            Statement::FunctionScan(s)
+                        ) if crate::sql::function_scan::is_series_name(&s.name)
+                    ) || matches!(
+                        (v.origin, v.body.as_ref()),
+                        (
+                            crate::sql::allowlist::BufferedOrigin::View,
+                            Statement::MaterializedView(_)
+                                | Statement::Select(_)
+                                | Statement::Scan(_)
+                                | Statement::Aggregate(_)
+                                | Statement::Join(_)
+                                | Statement::SetOperation(_)
+                                | Statement::ConstSelect(_)
+                        ) | (
+                            crate::sql::allowlist::BufferedOrigin::GroupedWindow,
+                            Statement::Aggregate(_)
+                        ) | (
+                            crate::sql::allowlist::BufferedOrigin::MaterializedCte,
+                            Statement::Scan(_)
+                                | Statement::Aggregate(_)
+                                | Statement::RecursiveCte(_)
+                        )
                     )
-                ),
+                }
                 ParsedSql::Statement(Statement::RecursiveCte(_)) => true,
                 // Issue #3969: データ変更 CTE は表スキーマを write txn から引く（`Read` 主クエリの内側の判定は再帰側が行う）。
                 ParsedSql::DataModifyingCte(_) => true,
@@ -16916,6 +16939,34 @@ impl EngineCore {
             crate::sql::allowlist::Statement::MaterializedView(validated) => {
                 let result = crate::sql::matview::execute_read(read_txn, ctx, &validated)?;
                 Ok(crate::sql::SqlOutcome::Query(result))
+            }
+            // ルーチンの本体は Tx とセッションを要するため、この読み取り専用の経路では実行しない
+            // （`execute_function_scan` が担う）。カタログに触れない組み込みの `generate_series` だけ、
+            // `INSERT ... SELECT` の内側として純粋に評価する。
+            crate::sql::allowlist::Statement::FunctionScan(scan) => {
+                let plan = crate::sql::function_scan::plan(session.udfs(), &scan)?;
+                match plan.source {
+                    crate::sql::function_scan::ScanSource::Series { wide } => {
+                        crate::sql::function_scan::column_metas(&plan)?;
+                        let rows = crate::sql::function_scan::series_cells(
+                            session.udfs(),
+                            &scan,
+                            wide,
+                            limits.max_result_rows(),
+                        )?;
+                        let result = crate::sql::function_scan::result_from_rows(
+                            &plan,
+                            scan.ordinality,
+                            rows,
+                        )?;
+                        Ok(crate::sql::SqlOutcome::Query(result))
+                    }
+                    crate::sql::function_scan::ScanSource::Routine(_) => Err(
+                        crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
+                            "a set-returning function is not supported in this context",
+                        ),
+                    ),
+                }
             }
             _ => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),

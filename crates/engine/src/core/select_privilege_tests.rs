@@ -1045,7 +1045,7 @@ fn internal_keys_named(f: &Fx, name: &str) -> Vec<String> {
 
 /// 作成時の検証を通った正常な定義では、`WITH HOLD` カーソルの定義の指紋（Issue #3574）が誤って
 /// `CorruptSchema` にならない（誤拒否の確認）。作成が受理された形は、根にした指紋が `Ok` になることを固定する。
-/// CTE・導出表・`EXTRACT`・テナント SCHEMA 修飾の基底表・LIMIT の無い JOIN は作成時に拒否される（本文の許可形状外・
+/// CTE・導出表・テナント SCHEMA 修飾の基底表・LIMIT の無い JOIN は作成時に拒否される（本文の許可形状外・
 /// `SchemaDependencyForbidden`）ため、指紋の対象にならない。この拒否が緩んだらこの表の `false` を直して再評価する。
 /// `search_path` による未修飾の解決は、保存本文が内部キーでも指紋が `Ok` になることを確かめる。
 #[test]
@@ -1062,7 +1062,7 @@ fn held_cursor_identity_accepts_every_form_the_creation_path_accepts() {
         ("CREATE MATERIALIZED VIEW m_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "m_cte", false),
         ("CREATE VIEW w_shadow AS WITH cb AS (SELECT n FROM ca) SELECT n FROM cb", "w_shadow", false),
         ("CREATE VIEW w_der AS SELECT n FROM (SELECT n FROM ca) AS d", "w_der", false),
-        ("CREATE VIEW w_ext AS SELECT EXTRACT(EPOCH FROM n) AS e FROM ca", "w_ext", false),
+        ("CREATE VIEW w_ext AS SELECT EXTRACT(EPOCH FROM n) AS e FROM ca", "w_ext", true),
         ("CREATE VIEW w_sch AS SELECT n FROM s.t", "w_sch", false),
         ("CREATE MATERIALIZED VIEW m_sch AS SELECT n FROM s.t", "m_sch", false),
         ("CREATE VIEW w_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "w_dist", true),

@@ -2815,9 +2815,9 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | `CREATE VIEW` を同じ Tx で読む | 成功 | 成功（#3769 で受理） | 一致 |
 | `CREATE OR REPLACE VIEW` の列の削除 | `42P16` | `0A000` | (a) #3701 |
 | `DROP` の後の `EXPLAIN`・`EXPLAIN INSERT ... SELECT`（受理か否かと SQLSTATE） | 一致 | 同 | 一致 |
-| `INSERT ... SELECT` の内側の集合返却関数（`generate_series`） | 成功 | `42601` | (c) #3799（内側の集合返却関数） |
+| `INSERT ... SELECT` の内側の集合返却関数（`generate_series`） | 成功 | 成功（#3799 で受理） | 一致 |
 | `INSERT ... SELECT` の内側の再帰 CTE | 成功 | `0A000` | (a) #3533（内側の形の拡張。専用の Issue は無い） |
-| `INSERT ... SELECT` の内側の組み込み関数（`abs`）・ビュー経由 | 成功 | 組み込み関数は同。`CREATE VIEW ... AS SELECT id + 300 AS id` は `42601` | (c) #3799（式つき列のビュー定義） |
+| `INSERT ... SELECT` の内側の組み込み関数（`abs`）・ビュー経由 | 成功 | 成功（#3799 で式つき列のビュー定義を受理） | 一致 |
 | Tx 内の `CREATE MATERIALIZED VIEW` を同じ Tx で読む | 成功 | 成功（#3769 で受理） | 一致 |
 
 #### 後続の記録（#3815）: 型変更・列削除・Bind 済み portal・`UPDATE ... FROM` の拡張クエリ
@@ -2989,10 +2989,42 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 
 1. ENUM 列の結果列の型 OID（本実装は `25`）: #3797 で据え置きと判断（型固有の OID の公告は #3562 の U7）
 2. `SELECT nextval('seq')` の形（Tx 内・自動コミットともに `0A000`。ただし他の形の採番は通る）: #3798
-3. `INSERT ... SELECT` の内側の集合返却関数（`42601`）・式つき列のビュー定義（`42601`）: #3799
+3. `INSERT ... SELECT` の内側の集合返却関数（`42601`）・式つき列のビュー定義（`42601`）: #3799（受理に変えた。下の「後続の記録（#3799）」）
 4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800
 
 （2〜4 は、照合に使った形が本実装で未対応なだけの可能性があり、各 Issue の着手前に最小の再現を確かめる。）
+
+### 後続の記録（#3799）: `INSERT ... SELECT` の内側の `generate_series` と式つき列のビュー（SQL-80・SQL-67・TABLE-18 のポインタ）
+
+再現（着手前）: 照合の形が未対応なだけで、Tx 固有ではなかった。autocommit・`BEGIN` 直後・DDL を積んだ Tx のどれでも同じ SQLSTATE だった。
+
+| 形 | 結果（変更前） | 原因 |
+| -- | -------------- | ---- |
+| `SELECT * FROM generate_series(1,2)` | `42883`（DDL 済みの Tx は `0A000`） | 組み込みの集合返却関数が無い |
+| `SELECT 10 + g, g FROM f(1,2) AS g`（`f` は SETOF の UDF） | `42601` | FROM の関数の外側が式項目を持てない |
+| `INSERT INTO dst SELECT ... FROM <関数>` | `42601` | 内側の検証が FROM の関数を通さない |
+| `CREATE VIEW sv AS SELECT id + 300 AS id, v FROM src` | `42601` | 評価後射影形の本文が式項目・暗黙上限を拒否 |
+
+変更:
+
+- 組み込みの整数 `generate_series`（2・3 引数。全部 `integer` なら `integer`、1 つでも `bigint` なら `bigint`）。同名のルーチンがあればルーチンを先に引く（既存の同名 UDF の挙動を変えない）。件数は確保の前に求め、結果行数上限を超えたら `54000`、刻み 0 は `22023`、NULL 引数は空集合。
+- FROM の関数の外側に限り、組み込み関数だけの式項目を受理する（評価は外側 WHERE と同じ式プログラム）。ビュー・CTE の外側は従来どおり `42601`。
+- `INSERT ... SELECT` の内側の `generate_series` を受理する（Tx・DDL 済みの Tx・SAVEPOINT を含む）。ルーチンの集合返却関数は従来どおり内側では `42601`。同名ルーチンを持つテナントが内側で呼ぶと固定文言の `0A000`。
+- 式つき列の `CREATE VIEW` を、単純形ではなく評価後射影形として受理する（式の列をあらゆる位置へ置換する単純形は広げない）。本文は組み込み関数だけ・`ORDER BY`／`OFFSET`／ウィンドウ・`COLLATE` なし。本文は参照のたびに結果行数上限で評価し、超えたら黙って切り詰めず `54000`。
+
+PG17 実測（`scripts/pg17_compare.sh scripts/pg17_compare/txn_ddl/srf_expr_view.scn`、`postgres:17.11`）: 行の値・件数・タグ・列型 OID・Tx（COMMIT・ROLLBACK・DDL の前後の `ROLLBACK TO`）・式つき列のビューの読み取りは一致した。記録の差は 1 件だけ（下表の先頭）。
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| `generate_series(1, 5, 0)` の簡易クエリ | 列の RowDescription を返したあと `22023` | RowDescription なしで `22023` | (b) 意図的な差（SQLSTATE は一致。実行前に列を公開しない） |
+| 同名の UDF を持つテナントの `generate_series` | 組み込みが先 | ルーチンが先 | (b) 意図的な差（既存 UDF の互換性） |
+| `generate_series` の数値・時刻型の引数 | 成功 | `0A000` | (b) 意図的な差（整数だけ実装。`intentional:` 注記済み） |
+| DDL 済みの Tx の単独 `SELECT ... FROM generate_series` | 成功 | `0A000` | (b) 意図的な差（`INSERT ... SELECT` の内側だけ開けた） |
+| 式つき列のビューが表の行数上限超過 | 成功 | `54000` | (b) 意図的な差（fail-closed） |
+| 式つき列のビュー経由の書き込み | 更新可 | `55000` | (b) 意図的な差（評価後射影形は自動更新の対象外。ビュー経由の更新は #3691） |
+| `EXPLAIN INSERT ... SELECT ... generate_series` | 成功 | 従来の拒否のまま | (b) 意図的な差 |
+
+テナント境界: 他テナントの同名ルーチン・行の有無で、件数・タグ・文言は変わらない（結合テスト `sql3799_insert_select_srf_expr_view`）。未検証: 旧方式（疑似列 `id`）の表を本文にした式つき列のビューでの `id` の解決・wire-server 側の RowDescription の個別テスト。
 
 ### 後続の記録（#3711）: 既定 ACL の暗黙 SEQUENCE への効き
 

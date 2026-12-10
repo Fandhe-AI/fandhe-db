@@ -485,10 +485,15 @@ fn unsupported_forms_are_rejected_fail_closed() {
     }
     // 先頭のリレーションが関数でない複数リレーションの形は従来どおり構文誤り。
     assert_eq!(code(&core, &mut s, "SELECT * FROM t, f(1)"), "42601");
-    // 組み込みの集合返却関数は未対応（この実装に無い関数名は不在と同じ `42883`）。
+    // 組み込みの集合返却関数は整数の `generate_series` だけ（Issue #3799）。他の名前は不在と同じ `42883`、
+    // 整数でない引数は固定の `0A000`。
     assert_eq!(
-        code(&core, &mut s, "SELECT * FROM generate_series(1, 3)"),
+        code(&core, &mut s, "SELECT * FROM generate_series_x(1, 3)"),
         "42883"
+    );
+    assert_eq!(
+        code(&core, &mut s, "SELECT * FROM generate_series(1.5, 3)"),
+        "0A000"
     );
     // 引数の個数不一致は不在と同じ `42883`、列参照の引数は定数式として拒否される（`22000`）。
     assert_eq!(code(&core, &mut s, "SELECT * FROM f()"), "42883");
