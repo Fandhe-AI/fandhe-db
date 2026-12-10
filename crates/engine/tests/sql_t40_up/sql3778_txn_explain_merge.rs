@@ -339,7 +339,7 @@ fn savepoint_rollback_and_restack() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3784, #3533
+// tracked: #3691, #3693, #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
@@ -367,7 +367,7 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             "EXPLAIN MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"
                 .to_string(),
         ),
-        // tracked: #3784
+        // tracked: #3693
         (
             "removed",
             &["CREATE SEQUENCE q"],

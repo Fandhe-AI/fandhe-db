@@ -576,7 +576,7 @@ fn unwired_ddl_keeps_extended_view_writes_closed() {
     for (label, ddls) in [
         (
             "renamed",
-            vec!["DROP TABLE t", "CREATE TABLE t (id BIGINT PRIMARY KEY)"],
+            vec!["DROP TABLE t", "CREATE VIEW t AS SELECT id FROM u"],
         ),
         ("schema", vec!["CREATE SCHEMA q"]),
         (

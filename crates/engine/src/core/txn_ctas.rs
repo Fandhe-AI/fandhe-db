@@ -85,6 +85,7 @@ impl EngineCore {
                 || txn.ddl_removed()
                 || txn.ddl_renamed()
                 || txn.ddl_column_renamed()
+                || txn.ddl_recreated()
                 || (txn.ddl_schema_changed() && !txn.ddl_schema_added_only())
                 || txn.ddl_schema_relations_dropped()
                 // V2: DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。引く主体がここへ届いたら閉じる。
