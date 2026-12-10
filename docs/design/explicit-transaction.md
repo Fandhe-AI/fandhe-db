@@ -2802,7 +2802,7 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | 表を作った後の `SAVEPOINT` へ戻る `ROLLBACK TO` の後の採番・`IF NOT EXISTS`・不正なオプション | 一致 | 同 | 一致 |
 | `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3533。engine 側の埋め戻し規則は `sql80_txn_add_column_serial.rs` が固定） |
 | 既存行のある表への `ADD COLUMN ... serial` | 成功 | `42601` | (c) #3800（既存行のある表への `ADD COLUMN serial`） |
-| Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | 受理（#3798。engine・wire のテストが同じ絶対値を固定） | 解消（#3798。再照合で一致） |
+| Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`501`） | 受理（#3798。engine・wire のテストが同じ絶対値を固定） | 解消（#3798。再照合で一致） |
 | `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `5`・`100`（#3798。engine のテストが固定） | 解消（#3798。再照合で一致） |
 
 #### 後続の記録（#3546・#3548・#3549・#3554・#3720・#3721・#3722・#3695）
@@ -2988,7 +2988,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 照合時点で受け皿の無かった差は、ユーザー承認のうえ次のとおり起票した。
 
 1. ENUM 列の結果列の型 OID（本実装は `25`）: #3797 で据え置きと判断（型固有の OID の公告は #3562 の U7）
-2. `SELECT nextval('seq')` の形（起票時は Tx 内・自動コミットともに `0A000`）: #3798 で単独形を受理（`currval` の単独形・式位置・`$n` は未対応のまま）
+2. `SELECT nextval('seq')` の形（起票時は Tx 内・自動コミットともに `0A000`）: #3798 で単独形を受理（`currval` の単独形・式位置・`$n`・修飾名は未対応のままで、受け皿は #4211）
 3. `INSERT ... SELECT` の内側の集合返却関数（`42601`）・式つき列のビュー定義（`42601`）: #3799
 4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800
 
@@ -5943,3 +5943,4 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **テナント境界**: 定義はカタログ共有で、現在値・`currval`・`lastval` はテナントごと。不在の応答は名前以外が一致する。
 - **PG17 の再照合**: `scripts/pg17_compare.sh` で `serial_identity.scn`・`isolated_forms.scn` を流し、`nextval` の値（`5`・`100`・`501`、`ROLLBACK` 後の `42P01`・`ALTER SEQUENCE RESTART` の取り消し）の記録が PG17 と一致した。両シナリオの他の差は別 Issue の既知の差（`ADD COLUMN serial` など）で本 Issue の範囲外。engine のテストは同じ絶対値で固定した。
 - テスト: engine の `sql3798_select_nextval`・allowlist の単体テスト、wire-server の `wire_sequence_setval::select_nextval_simple_and_extended`。
+- **対象外**: `SELECT` の中の `nextval`・`currval` の式位置、`$n`、`currval` の単独形、修飾名の受理は #4211。これらの拒否を固定するテストは `tracked: #4211`。PL/pgSQL 本体の `nextval` は #3763。

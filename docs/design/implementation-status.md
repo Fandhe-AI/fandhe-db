@@ -3480,4 +3480,4 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
 - 再現の結果、autocommit・Tx のどちらも式の束縛が `0A000` で拒否しており、Tx 固有ではなく単独形が未対応なだけだった。`setval`・`lastval` と同じ専用経路へ足し、値・件数・非トランザクション性を engine・wire のテストで固定した。
-- 記録: `explicit-transaction.md`「#3798 の実装記録」。`nextval` の記録は PG17 の再照合で一致。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: `currval` の単独形・式位置・`$n`（受け皿の Issue なし）、PL/pgSQL 本体での `nextval`（#3763）。
+- 記録: `explicit-transaction.md`「#3798 の実装記録」。`nextval` の記録は PG17 の再照合で一致。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: `currval` の単独形・式位置・`$n`（#4211）、PL/pgSQL 本体での `nextval`（#3763）。
