@@ -248,7 +248,7 @@ fn non_builtin_and_unsupported_forms_are_rejected_and_not_persisted() {
         "SELECT * FROM t WHERE visible()",
         "SELECT * FROM t WHERE s = 'a' OR visible()",
         "SELECT * FROM t WHERE lower(s) LIKE 'a%'",
-        "SELECT n + 1 FROM t WHERE n > 3",
+        "SELECT nosuchfn(n) FROM t WHERE n > 3",
         "SELECT * FROM t WHERE n IN (SELECT n FROM t)",
         "WITH x AS (SELECT * FROM t WHERE n > 3) SELECT * FROM x",
     ];
@@ -917,7 +917,7 @@ fn view_definition_rejections_carry_cause_specific_messages() {
             "x_proj",
             "CREATE VIEW x_proj AS SELECT n + 1 FROM lim",
             "42601",
-            "unsupported SQL syntax: view body form is not supported",
+            "unsupported SQL syntax: a view cannot reference a view with an aggregate/LIMIT body in this position",
         ),
         (
             "x_replace",

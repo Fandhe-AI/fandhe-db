@@ -127,35 +127,29 @@ impl EngineCore {
         // （本体は DDL を実行できず、実行中にレジストリは変わらない）。
         let udfs = session.udfs().clone();
         let plan = crate::sql::function_scan::plan(&udfs, scan)?;
-        let columns = crate::sql::function_scan::column_metas(&plan)?;
-        let rows = match crate::sql::function_scan::eval_args(&udfs, scan, &plan)? {
-            // STRICT で NULL 引数: 本体を実行せず空集合（PostgreSQL と同じ）。
-            None => Vec::new(),
-            Some(values) => {
-                let (may_write, _guard) = enter_routine_call(&plan.def);
-                self.run_set_routine_active(ctx, session, txn, &plan.def, values, may_write)?
+        crate::sql::function_scan::column_metas(&plan)?;
+        let rows = match &plan.source {
+            // 組み込みの整数 `generate_series`: ルーチンを起動せず純粋に行を作る。
+            crate::sql::function_scan::ScanSource::Series { wide } => {
+                crate::sql::function_scan::series_cells(
+                    &udfs,
+                    scan,
+                    *wide,
+                    limits.max_result_rows(),
+                )?
+            }
+            crate::sql::function_scan::ScanSource::Routine(def) => {
+                match crate::sql::function_scan::eval_args(&udfs, scan, &plan)? {
+                    // STRICT で NULL 引数: 本体を実行せず空集合（PostgreSQL と同じ）。
+                    None => Vec::new(),
+                    Some(values) => {
+                        let (may_write, _guard) = enter_routine_call(def);
+                        self.run_set_routine_active(ctx, session, txn, def, values, may_write)?
+                    }
+                }
             }
         };
-        // `WITH ORDINALITY`（Issue #3360）は本体の行へ 1 始まりの序数（`bigint`）を末尾に足す。
-        let ordinality = scan.ordinality;
-        let rows = rows
-            .into_iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let mut cells: Vec<crate::sql::exec::Cell> =
-                    r.into_iter().map(|v| v.cell).collect();
-                if ordinality {
-                    let n = i64::try_from(i.saturating_add(1)).unwrap_or(i64::MAX);
-                    cells.push(crate::sql::exec::Cell::SignedInteger(n));
-                }
-                crate::sql::exec::ResultRow {
-                    id: 0,
-                    score: 0.0,
-                    cells,
-                }
-            })
-            .collect();
-        let result = crate::sql::exec::QueryResult { columns, rows };
+        let result = crate::sql::function_scan::result_from_rows(&plan, scan.ordinality, rows)?;
         // 列名リスト（`AS x(c)`）の改名・外側の処理は `plan_outer`／`apply_outer`。
         self.finish_buffered_view(&*session, validated, result, &limits)
     }

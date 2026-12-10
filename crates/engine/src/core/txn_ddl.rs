@@ -1350,6 +1350,7 @@ pub(super) fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) ->
 ///   （`calling a LANGUAGE sql or plpgsql function is not supported in this context`）で拒否する。束縛は型検査だけで
 ///   本体を評価しないため、書き込み・台帳・監査は残らない。ゲートの固定文言ではなく、オラクルと同じ文言にそろえる。
 /// - matview の葉: 実行段（`matview::execute_read`）が write txn 上の実体を、読み手の文脈の行だけで読む。
+/// - 組み込みの `generate_series` を FROM に置く形: 行源が純粋でカタログに触れない。
 ///
 /// 列挙した形だけ `true` にし、新しい variant は `false`（fail-closed）に倒す。
 fn post_ddl_insert_select_inner_allowed(session: &SessionState, stmt: &Statement) -> bool {
@@ -1361,6 +1362,11 @@ fn post_ddl_insert_select_inner_allowed(session: &SessionState, stmt: &Statement
         Statement::BufferedView(v) => match (v.origin, v.body.as_ref()) {
             (BufferedOrigin::View, body) => post_ddl_view_body_allowed(session, body),
             (BufferedOrigin::GroupedWindow, body) => post_ddl_read_allowed(session, body),
+            // 組み込みの整数 `generate_series`（カタログ・記憶域に触れない純粋な行源）。同名のルーチンが
+            // 解決された場合は実行段が固定文言の `0A000` で拒否する。
+            (BufferedOrigin::FunctionScan, Statement::FunctionScan(scan)) => {
+                crate::sql::function_scan::is_series_name(&scan.name)
+            }
             _ => false,
         },
         other => post_ddl_read_allowed(session, other),
