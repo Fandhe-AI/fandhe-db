@@ -260,11 +260,11 @@ fn merge_from_a_view_dropped_in_the_same_tx_is_undefined_table() {
         let a = observe(&p.a, entry, &p.ddls, &[], INS);
         let b = observe(&p.b, entry, &[], &[], INS);
         assert_eq!(a, b, "{entry:?}");
-        // 拡張クエリの Parse の拒否は Tx の状態を変えない（接続層が応答する）。
-        let status = if entry == Entry::Ext {
-            "InTransaction"
-        } else {
-            "Failed"
+        // 拡張クエリの Parse の拒否は Tx の状態を変えない（接続層が応答する）。暗黙 Tx は拒否で巻き戻る。
+        let status = match entry {
+            Entry::Simple => "Failed",
+            Entry::Ext => "InTransaction",
+            Entry::Implicit => "Idle",
         };
         assert_eq!(
             b,
