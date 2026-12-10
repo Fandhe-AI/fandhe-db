@@ -207,13 +207,19 @@ fn remaining_verbose_rejection_is_0a000_and_fails_the_tx() {
                 b'I',
             );
         }
-        // removed: DROP の後に同名で作り直した表。
+        // removed: DROP の後に確定済みの名前への `RENAME TO`（`removed`）。
         expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
         expect_tag(&mut alice, "DROP TABLE u;", "DROP TABLE", b'T');
         expect_tag(
             &mut alice,
-            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+            "CREATE TABLE u2 (id BIGINT PRIMARY KEY, body TEXT);",
             "CREATE TABLE",
+            b'T',
+        );
+        expect_tag(
+            &mut alice,
+            "ALTER TABLE u2 RENAME TO u;",
+            "ALTER TABLE",
             b'T',
         );
         let msg = expect_error(&mut alice, &format!("{sql};"), "0A000", b'E');
@@ -226,8 +232,14 @@ fn remaining_verbose_rejection_is_0a000_and_fails_the_tx() {
         expect_tag(&mut alice, "DROP TABLE u;", "DROP TABLE", b'T');
         expect_tag(
             &mut alice,
-            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+            "CREATE TABLE u2 (id BIGINT PRIMARY KEY, body TEXT);",
             "CREATE TABLE",
+            b'T',
+        );
+        expect_tag(
+            &mut alice,
+            "ALTER TABLE u2 RENAME TO u;",
+            "ALTER TABLE",
             b'T',
         );
         let (stage, code, ext_msg, status) = extended_error(&mut alice, sql);
