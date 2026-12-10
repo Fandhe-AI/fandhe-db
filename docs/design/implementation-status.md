@@ -3522,3 +3522,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 再現の結果、autocommit・Tx のどちらも式の束縛が `0A000` で拒否しており、Tx 固有ではなく単独形が未対応なだけだった。`setval`・`lastval` と同じ専用経路へ足し、値・件数・非トランザクション性を engine・wire のテストで固定した。
 - 記録: `explicit-transaction.md`「#3798 の実装記録」。`nextval` の記録は PG17 の再照合で一致。依存・`unsafe`・公開 API・CI 構成の変更なし。テナントの SCHEMA の修飾名（`'s.q'`）は解決器を通して受理済みで、値と越境（3 テナント）を固定した。対象外: `currval` の単独形・式位置・`$n`・`public.`・組み込み SCHEMA・`pg_temp` の修飾（#4211）、PL/pgSQL 本体での `nextval`（#3763）。
+
+### #4208 明示 Tx で `DROP COLUMN` の後に同名の列を `ADD COLUMN` したときの旧列の列 ACL の fail-open を閉じる（SQL-80・SQL-40 のポインタ。親 #3533）
+
+- 再現: 簡易クエリ・`COPY`・複数アクションの `DROP COLUMN a, ADD COLUMN a`・SCHEMA 配下の表で、旧列 `a` の列 ACL が新しい列へ効いた（autocommit の基準は `42501`）。拡張クエリ・Describe は固定文言の `0A000` で閉じていた。
+- 修正: `DROP COLUMN`（複数アクションの子を含む）に専用の印 `column_dropped` を足し、ACL の読み取り元（`renamed_acl_writer`）を write txn へ切り替える（write txn の列 ACL は DROP が消す）。`column_renamed` は CTAS・ビュー系 DDL を閉じる読み手を伴うため流用しない。`ROLLBACK TO` で戻す。
+- テスト: engine の `sql4208_column_acl_after_drop`（全入口・列の改名との組み合わせ・`ROLLBACK TO`・3 テナント・SCHEMA 配下）。記録: `docs/design/explicit-transaction.md`「#4208 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 切り替えられない組（空の SCHEMA を足した Tx・関数 DDL と同居した Tx）は、`ddl_schema_added_only` から印を除き、#4203 の `acl_writer_marks` へ印を足し、`ddl_removed()` も同じ式（`ddl_acl_writer_marks`）と関数 DDL の同居で真にして固定文言の `0A000` で閉じる。`SET ROLE` した単一セッション（明示・拡張・暗黙 Tx。DDL を流せる主体は ACL を引かない前提の固定を含む）もテストで固定した。
+- 対象外: 拡張クエリ・Describe の ACL の対象の主体（#3533）。

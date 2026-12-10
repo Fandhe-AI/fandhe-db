@@ -6177,3 +6177,55 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **PG17 の再照合**: `scripts/pg17_compare.sh` で `serial_identity.scn`・`isolated_forms.scn` を流し、`nextval` の値（`5`・`100`・`501`、`ROLLBACK` 後の `42P01`・`ALTER SEQUENCE RESTART` の取り消し）の記録が PG17 と一致した。両シナリオの他の差は別 Issue の既知の差（`ADD COLUMN serial` など）で本 Issue の範囲外。engine のテストは同じ絶対値で固定した。
 - テスト: engine の `sql3798_select_nextval`・allowlist の単体テスト、wire-server の `wire_sequence_setval::select_nextval_simple_and_extended`。
 - **対象外**: `SELECT` の中の `nextval`・`currval` の式位置、`$n`、`currval` の単独形、`public.`・組み込み SCHEMA・`pg_temp` の修飾名の受理は #4211（テナントの SCHEMA の修飾名は受理済み）。これらの拒否を固定するテストは `tracked: #4211`。PL/pgSQL 本体の `nextval` は #3763。
+
+## #4208 の実装記録（`DROP COLUMN` の後に同名の列を `ADD COLUMN` したときの旧列の列 ACL。SQL-80・SQL-40 のポインタ。親 #3533）
+
+### 再現（修正前）
+
+- 世界: 所有者（運用者権限つきの束縛ロール）が DDL を積み、旧列 `a` に列単位の `SELECT`・`UPDATE`・`INSERT` を付与された束縛ロール `rb` が同じ Tx で後続文を流す。比較対象は同じ DDL を autocommit で確定させた世界。
+- 漏れた入口: 簡易クエリの `SELECT a FROM t` が新しい列の既定値を返した（基準は `42501`）。簡易クエリの `COPY t (a) TO STDOUT` も同じ。`DROP COLUMN a, ADD COLUMN a`（複数アクション）も同じ。SCHEMA 配下の表（`s.t`）も同じ。
+- すでに閉じていた入口: 拡張クエリ（DDL の前・後に Parse）と Describe は、ACL の対象の主体に対し DDL の後は固定文言の `0A000`（#4155 の整理記録の「ACL の対象の拡張クエリ」）。
+- `DROP COLUMN a` だけの Tx は、基準が `42501` のところ `rb` が `42703` を得た（確定済みカタログの旧付与で通り、列の形は write txn から読むため）。権限の無い主体へ列の有無を返す差で、同じ修正で基準と一致する。
+- `RENAME COLUMN a TO b` の後に `ADD COLUMN a` する形と `DROP`→`ADD`→`RENAME` の形は、#3783 の `column_renamed` ですでに基準と一致していた（テストで固定）。
+- 暗黙 Tx は、DDL を流せる主体が運用者権限つきで ACL を引かないため、運用者権限つきの束縛ロールのまま DDL を積む形は ACL を引かない（基準と一致する）。DDL を流せる主体は `SET ROLE rb`（`BEGIN` の前）の後も ACL を引かない（所有者相当）ため、ACL を引く主体と DDL を積む主体は常に別セッションになる。この前提と、`SET ROLE` した単一セッションの明示 Tx・拡張クエリ・暗黙 Tx が積む世界と基準で一致することをテストで固定した（前提が変わるとテストが失敗する）。
+- 同居する DDL で、旧付与が新しい列へ効いた形が 2 つあった（いずれも関数 DDL を伴わない形ではなく、ACL の読み取り元を write txn へ切り替えられない組）。(1) `DROP COLUMN`・`ADD COLUMN` の後に空の SCHEMA を足した Tx（`ddl_schema_added_only` が `column_dropped` を除いていなかった）。(2) 関数 DDL の後に `DROP COLUMN`・`ADD COLUMN` した Tx（`renamed_acl_writer` は関数 DDL と同居すると `None`）。
+
+### 案の選択（案 A）
+
+- **案 A（採用）**: `DROP COLUMN`（複数アクションの子を含む）を、ACL の読み取り元を write txn へ切り替える印にする。write txn の列 ACL は DROP が消し（`remove_column_acl_interruptible_in_txn`）、`ADD COLUMN` は付与を作らない。そのため write txn を読めば旧付与は新しい列に効かない。テストで、DROP の後・ADD の後は基準と一致することを確かめた。同じ Tx の `GRANT`・`REVOKE` との同居は、`ddl_guarded_clean` が `ddl_column_dropped()` を除外するため ACL の切り替え先が無く、基準と一致するか固定文言の `0A000` で閉じる（拡張クエリ・Describe は既存の経路で `42501` になりうるが、成功は返さない）。案 B（`0A000` で閉じる）は、DROP の後の読み取りを一律に失うため採らない。
+- **印は新設（`column_dropped`）**: `column_renamed` を流用しなかった。`column_renamed` は CTAS・ビュー系の DDL・`ddl_guarded_clean` を閉じる読み手が付いており（名前の入れ替えを確定済みカタログで引く経路の安全弁）、DROP COLUMN の後に付けると DROP COLUMN の後の `CREATE VIEW`・CTAS が新たに `0A000` になる回帰を生む。`column_dropped` は ACL の読み取り元（`renamed_acl_writer`）だけを切り替える。
+- **閉じる述語は 1 か所**: 印を立てる条件は `alter_drops_column`（`txn_ddl.rs`）だけが持つ。判定は構文の形で、カタログ・行を読まない。変更のない `DROP COLUMN`（全アクションが冪等な no-op）は印を立てない。
+- **切り替えられない組は固定文言の `0A000`**: `renamed_acl_writer` が `None` を返す組（関数 DDL・SCHEMA の DDL・`removed`・結線していない権限系 DDL）は、同じ式から導いた述語で閉じる。(1) `ddl_schema_added_only` から `column_dropped` を除き、SCHEMA の DDL と同居した Tx を「SCHEMA の DDL の後」の `0A000` へ倒す。(2) #4203 が導入した `acl_writer_marks`（`renamed_acl_writer` の受理条件と、関数 DDL と同居したときに閉じる `acl_writer_marks_with_function_ddl` が共有する式）へ `column_dropped` を足した。式の本体は `SessionTransaction::ddl_acl_writer_marks` の 1 か所で、`ddl_removed()` も同じ式と関数 DDL の同居で真になる（後続の非 DDL 文・`COPY`・Describe に加え、CTAS・ビュー系 DDL の入口も既存の `removed` の閉じ方で `0A000`。関数 DDL は `ROLLBACK TO` で戻らないため、取り消した後も閉じたまま）。同居した Tx の DDL は #4203 の閉じ方で `0A000` になる。
+- **`ROLLBACK TO`**: `TxnDdlState::column_dropped` を `WriteMarks::ddl_column_dropped` に保存し、`capture_write_marks`・復元で戻す。write txn の ACL は savepoint と同じく戻るため、DROP の前へ戻れば旧付与が読める（確定済みと同じ）。
+
+### 読み手の監査表
+
+| 読み手 | 読み取り元 | 根拠 |
+| ------ | ---------- | ---- |
+| `parse_tokens_gated` の ACL（簡易クエリ） | `renamed_acl_writer` = write txn | DROP が消した列 ACL を読む |
+| `require_copy_privileges`（COPY） | 同上 | 同上 |
+| PL/pgSQL 本体・トリガ本体の `parse_tokens_gated` | 同上（`plpgsql_host.rs`） | 同じ選択点を共有 |
+| 拡張クエリ・Describe（ACL の対象の主体） | 変更なし（DDL の後は固定文言の `0A000`） | 受け皿 #3533 |
+| CTAS・ビュー系の DDL | 変更なし（`column_dropped` は閉じない） | 名前の解決は変わらない。前提: DDL を流す主体は ACL を引かない（`CREATE VIEW` の本体が `rb` の ACL で縛られない。単一セッションのテストで固定） |
+| 権限・ポリシー等の DDL と同居した Tx | `ddl_guarded_clean` が `column_dropped` を除外するため基準と一致するか固定文言の `0A000` | #3316 の閉じ方 |
+| 関数 DDL と同居した Tx | `ddl_removed()` が真になり `0A000` | 切り替えられない組を閉じる |
+| 空の SCHEMA を足した Tx | `ddl_schema_added_only` が偽になり `0A000` | 同上 |
+
+### テスト・確認
+
+- `sql_t40_up/sql4208_column_acl_after_drop.rs`:
+  - `every_route_matches_the_committed_world_or_is_closed`（簡易・拡張〔DDL の前・後に Parse〕・Describe・`COPY` × 9 つの DDL 列（空の SCHEMA・関数 DDL との同居を含む）× 9 つの probe を、基準と一致するか固定文言の `0A000` で固定）。
+  - `old_column_grant_never_reaches_a_re_added_column`（`42501` と `0A000` の絶対値）。
+  - `grants_in_the_same_txn_follow_the_new_column`（同じ Tx の `GRANT`・`REVOKE`。基準と一致するか閉じた応答〔固定文言の `0A000`〕。拡張クエリ・Describe の `42501` は許容）。
+  - `rollback_to_restores_the_acl_source_at_each_position`（`ROLLBACK TO` を DROP の前・DROP と ADD の間・ADD の後）。
+  - `other_tenants_neither_change_the_response_nor_are_changed`（alice・bob・carol。bob・carol は列 `a` を DROP せず、自分の表の旧付与で自分の行を読める。他テナントの行・ロール・表・付与の有無が alice の応答を変えず、bob・carol の観測も Tx の確定・巻き戻しで変わらない）。
+  - `schema_scoped_table_matches_the_committed_world_or_is_closed`（SCHEMA 配下の表）。
+  - `single_session_after_set_role_matches_the_committed_world_or_is_closed`（`SET ROLE rb` した単一セッションの明示 Tx・拡張クエリ・暗黙 Tx。この主体は ACL を引かない前提の固定を含む）。
+  - `function_ddl_with_drop_column_closes_the_re_add_and_the_reads`（関数 DDL と同居した `DROP COLUMN` の後は、同名の列の `ADD COLUMN` も `rb` の読み取りも固定文言の `0A000`）。
+- 変異確認: `renamed_acl_writer` から `ddl_column_dropped()` を外すと、`every_route_…`・`old_column_grant_…`・`schema_scoped_…`・`rollback_to_…`・`grants_in_…` の 5 テストが失敗する（簡易クエリと `COPY` が `ok` を返す）。3 テナントのテストは alice だけの世界との一致を見るため、この変異では失敗しない（確定後の `42501` と他テナントの不変を固定する）。
+- 拒否固定のテストには `tracked: #3533`（ACL の対象の拡張クエリの `0A000`）を付けた。
+
+### 対象外
+
+- 拡張クエリ・Describe の ACL の対象の主体の受理は #3533。
+- 関数 DDL と同居したとき、および空の SCHEMA と同居したときの拒否（固定文言の `0A000`）の受理は #3533。

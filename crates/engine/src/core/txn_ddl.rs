@@ -1249,10 +1249,10 @@ pub(super) fn copy_is_persistent(parsed: &ParsedSql) -> bool {
         && matches!(parsed.peel_session_route(), ParsedSql::Copy(_))
 }
 
-/// ACL を write txn で引く結線済みの印（`RENAME TO`・`RENAME COLUMN`・作り直し）のどれかが立っているか。
+/// ACL を write txn で引く結線済みの印（`RENAME TO`・`RENAME COLUMN`・`DROP COLUMN`・作り直し）のどれかが立っているか。
 /// [`renamed_acl_writer`] の受理条件と [`acl_writer_marks_with_function_ddl`] の閉じる条件が同じ式を使う（1 か所）。
 fn acl_writer_marks(txn: &SessionTransaction<'_>) -> bool {
-    txn.ddl_renamed() || txn.ddl_column_renamed() || txn.ddl_recreated()
+    txn.ddl_acl_writer_marks()
 }
 
 /// 関数の DDL と [`acl_writer_marks`] が同居する Tx か。`renamed_acl_writer` はこの組を `None`（確定済みカタログの
@@ -1690,6 +1690,17 @@ fn is_temp_joined_dml(parsed: &ParsedSql) -> bool {
             parsed.peel_session_route(),
             ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_)
         )
+}
+
+/// `ALTER TABLE` が列を DROP するアクションを含むか（単独・複数アクション。Issue #4208）。
+/// ACL の読み取り元を write txn へ切り替える印（`column_dropped`）を立てる判定の唯一の式。
+fn alter_drops_column(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
+    use crate::sql::allowlist::ValidatedAlterTable as V;
+    match stmt {
+        V::DropColumn(_) => true,
+        V::Multiple(m) => m.actions.iter().any(|a| matches!(a, V::DropColumn(_))),
+        _ => false,
+    }
 }
 
 /// `ALTER TABLE` が追加する SERIAL・IDENTITY 列の名前（単独・複数アクション。Issue #3741）。
@@ -2771,6 +2782,11 @@ impl EngineCore {
                         stmt,
                         crate::sql::allowlist::ValidatedAlterTable::RenameColumn(_)
                     );
+                // Issue #4208: `DROP COLUMN`（複数アクションの子を含む）は ACL の読み取り元だけを write txn へ切り替える印
+                // （`column_dropped`）にする。列の ACL は名前がキーで、確定済みカタログには旧列の ACL が残る一方、write txn の ACL は
+                // DROP が消している（`remove_column_acl_interruptible_in_txn`）。同じ Tx で同名の列を `ADD COLUMN` し直すと、
+                // 確定済みカタログを読む判定では旧付与が新しい列へ効く（fail-open）。SCHEMA 配下の表も同じ（ACL は内部キーで引く）。
+                let wired_drop_column = changed && alter_drops_column(stmt);
                 let removes_name = !wired_rename
                     && !wired_column
                     && matches!(
@@ -2808,6 +2824,9 @@ impl EngineCore {
                 }
                 if wired_column {
                     txn.mark_ddl_column_renamed();
+                }
+                if wired_drop_column {
+                    txn.mark_ddl_column_dropped();
                 }
                 // Issue #4025: SCHEMA 配下の `RENAME TO` は旧名が消えるため、未修飾名が `search_path` 上の
                 // `public` の同名へ取り違えられないよう DROP と同じ厳格側の印も立てる（受け皿は #3782・#3693）。
