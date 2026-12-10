@@ -321,7 +321,7 @@ fn verbose_writes_nothing() {
 }
 
 /// `removed`・`schema_changed`・未結線の guarded（権限は Issue #4151 で受理に変わった）の Tx の VERBOSE は従来どおり固定文言の `0A000`（表名・列名を含まない）。
-// tracked: #3693, #3533
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_stay_fixed_and_do_not_leak() {

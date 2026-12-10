@@ -102,7 +102,7 @@ fn chains_swaps_and_re_adds_match_the_committed_world() {
 }
 
 /// 結線しない形は固定文言の `0A000` のまま（CTAS）。CTAS の文言は対象の有無で変わらない。
-/// tracked: #3693
+/// tracked: #3533
 #[test]
 fn forms_that_stay_closed_after_rename_column() {
     let w = Worlds::new("sql3783-closed", SETUP, &[]);

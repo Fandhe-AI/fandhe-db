@@ -179,7 +179,7 @@ fn savepoint_rollback_restores_view_state() {
 /// DROP の後は Tx 制御と `SET`/`SHOW` 以外を `0A000` で閉じる（`schema_relations_dropped`。受け皿 #3693）。
 /// `search_path = s, public` で `s.v` を消した後の未修飾の `v` が `public.v` へ取り違えられない（閉じる）。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn statements_after_drop_are_closed_and_never_resolve_to_public() {
     let (core, _g) = world("sql4020-closed");
     auto_ok(&core, "CREATE TABLE public.p (id BIGINT PRIMARY KEY)");

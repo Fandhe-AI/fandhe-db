@@ -3549,3 +3549,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: matview を道連れにする public の CASCADE の印を `removed` から `dropped` へ。matview への書き込みの読み替え（`42809`）に重ね見ガードを追加し、消えた名前は `42P01`。
 - テスト: engine の `sql3786_matrix`。既存の拒否固定（sql3720・sql3721・sql3780）を受理側へ更新。記録: `docs/design/explicit-transaction.md`「#3786 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 中断の確認点（#3533）、SCHEMA 配下（#3703・#3693）。
+
+### Issue #3787: DDL 済みの Tx の `removed` 印の残る形の棚卸しと注記の整理（SQL-80）
+
+- 変更: `removed` の doc・コメントを実装に揃え、`tracked: … #3693` の注記 78 行を open の受け皿（#3533）へ付け替えた。本番の判定は変更なし。
+- テスト: engine の `sql3787_removed_rejections`。記録: `docs/design/explicit-transaction.md`「#3787 の整理記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 残る形の受理は #3533（#3703）。
+

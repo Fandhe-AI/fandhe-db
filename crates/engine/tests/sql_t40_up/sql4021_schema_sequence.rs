@@ -209,7 +209,7 @@ fn dependent_sequence_drop_is_2bp01() {
 
 /// DROP の後は Tx 制御と `SET`/`SHOW` 以外を `0A000` で閉じる。消した後の未修飾 `q` が `public.q` へ取り違えられない。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn statements_after_drop_are_closed_and_never_resolve_to_public() {
     let (core, _g) = world("sql4021-closed");
     auto_ok(&core, "CREATE SEQUENCE q");

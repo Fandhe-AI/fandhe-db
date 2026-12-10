@@ -576,7 +576,7 @@ fn no_stale_catalog_path() {
 }
 
 /// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。文言は対象の有無で変わらず、名前を含まない。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn only_this_form_changes_the_mark() {
     let (core, _g) = world("sql3781-keep");

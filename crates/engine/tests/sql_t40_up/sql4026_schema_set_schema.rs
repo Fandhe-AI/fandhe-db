@@ -129,7 +129,7 @@ fn no_op_keeps_transaction_open() {
 }
 
 /// 移動の後は後続の非 DDL 文が閉じ、`ROLLBACK TO` で戻る。COMMIT・ROLLBACK の後の状態も確かめる。
-// tracked: #3699, #3693
+// tracked: #3533
 #[test]
 fn move_state_and_savepoints() {
     let (core, _g) = new_core("sql4026-move");
@@ -184,7 +184,7 @@ fn move_state_and_savepoints() {
 }
 
 /// 移動の後、未修飾名が `search_path` 上の `public` の同名へ取り違えられず、`public` は無傷。
-// tracked: #3699, #3693
+// tracked: #3533
 #[test]
 fn statements_after_move_never_resolve_to_public() {
     let (core, _g) = new_core("sql4026-public");

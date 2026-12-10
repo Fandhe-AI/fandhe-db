@@ -419,7 +419,7 @@ fn rollback_to_restores_the_old_definition() {
 }
 
 /// 同じ Tx で消した名前の OR REPLACE は新規作成になり、後続の読み取りは厳格側（`0A000`）に倒れる。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn drop_then_replace_same_name() {
     let (core, _g) = new_core("sql3819-drop-replace");
@@ -458,7 +458,7 @@ fn drop_then_replace_same_name() {
 }
 
 /// 残る拒否は固定文言の `0A000` で、名前を含まない。
-// tracked: #3533, #3693
+// tracked: #3533
 #[test]
 fn remaining_rejections_are_fixed_messages() {
     let forms: [(&[&str], &str); 2] = [

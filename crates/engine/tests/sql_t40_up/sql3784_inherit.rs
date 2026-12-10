@@ -301,7 +301,7 @@ fn recreated_objects_start_fresh_with_absolute_values() {
 /// 作り直し（表）の後の、カタログを読む形の `CREATE VIEW`（列別名・`WITH CHECK OPTION`・`OR REPLACE`）は
 /// 固定文言の `0A000` で閉じ、対象の名前の有無・名前に依らず同じ文言（名前を含まない）。素の `CREATE VIEW` は受理する。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn catalog_reading_create_view_after_a_recreate_is_closed_with_a_fixed_message() {
     let ddl = [
         "DROP TABLE t",
@@ -333,7 +333,7 @@ fn catalog_reading_create_view_after_a_recreate_is_closed_with_a_fixed_message()
 /// `public` の表にはトリガを付けられない（旧トリガが作り直した表で発火する経路が無い）。SCHEMA 配下の表の
 /// 作り直しは従来どおり閉じたまま（固定文言の `0A000`）。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn triggers_cannot_survive_a_public_recreate() {
     let setup = [
         "CREATE TABLE audit (tg TEXT)",
@@ -362,7 +362,7 @@ fn triggers_cannot_survive_a_public_recreate() {
 }
 
 /// 種類の違う取り直し（残る拒否）の文言は、対象の種類・名前に依らず同じで、名前を含まない。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn rejected_retake_message_does_not_depend_on_the_target() {
     let w = Worlds::new("sql3784-rej", SETUP, &[]);

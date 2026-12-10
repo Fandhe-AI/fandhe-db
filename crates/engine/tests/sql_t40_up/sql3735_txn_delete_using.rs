@@ -601,7 +601,7 @@ fn delete_triggers_fire_like_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3533, #3693
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {

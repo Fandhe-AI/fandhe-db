@@ -1047,7 +1047,7 @@ fn bound_role_extended_queries_never_return_rows_of_a_dropped_view() {
 /// 固定文言の `0A000` で閉じる（受け皿は #3693）。ROLLBACK 後は元のビュー・権限・トリガのまま、COMMIT 後は
 /// 自動コミットで DROP した世界と一致する（ロール別の応答）。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn schema_scoped_views_with_acl_policy_or_trigger_can_be_dropped_in_a_transaction() {
     for variant in ["granted", "rls", "trigger"] {
         let mut worlds = Vec::new();
@@ -1124,7 +1124,7 @@ fn schema_scoped_views_with_acl_policy_or_trigger_can_be_dropped_in_a_transactio
 /// （論理ダンプ・ロール別の応答）が自動コミットで同じ順に実行した世界と一致する。旧ビューの GRANT・所有者が
 /// 新しいオブジェクトへ付いていない（GRANT 済みのロール `r` の応答が自動コミットの世界と同じ）。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn retaking_a_dropped_view_name_is_strict_and_leaves_no_old_acl_after_commit() {
     for (label, create) in [
         ("table", "CREATE TABLE v (id BIGINT PRIMARY KEY, body TEXT)"),

@@ -105,7 +105,7 @@ fn column_grants_follow_the_new_name() {
 
 /// 入れ替えは `0A000` で閉じたまま: 旧名 `t` の ACL（付与あり）が、改名して `t` を名乗った別の表 `other`（付与なし）の
 /// 行へ効く経路が無い（P0）。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn swap_never_lets_the_old_acl_reach_another_table() {
     use crate::sql3782_common::step_ok;

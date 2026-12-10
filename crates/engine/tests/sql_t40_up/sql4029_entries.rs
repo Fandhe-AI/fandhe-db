@@ -275,7 +275,7 @@ fn copy_after_ddl_matches_oracle() {
 }
 
 /// `DROP INDEX`・`DROP TABLE` の後の `COPY` は固定文言で閉じ、Tx 全体が戻る。
-// tracked: #3693
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn copy_after_drop_is_closed() {

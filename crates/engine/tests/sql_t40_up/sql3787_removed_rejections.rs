@@ -1,0 +1,116 @@
+//! DDL 済みの Tx の `removed` 印が残る形の拒否の固定文言とテナント越境（SQL-80 のポインタ、Issue #3787。設計記録:
+//! `docs/design/explicit-transaction.md` の「#3787 の整理記録」）。
+//!
+//! 残る形ごとに、後続の `SELECT`・`EXPLAIN SELECT` が固定文言の `0A000`（Tx は `Failed`）で、対象の名前・存在・件数を含まず、
+//! bob・carol が同名のオブジェクトを持つ世界と持たない世界で alice の応答が一致することを固定する。
+
+use crate::sql3743_common::*;
+
+const SETUP: &[&str] = &[
+    "CREATE ROLE rjo_role",
+    "CREATE TABLE rjo_t (k INTEGER)",
+    "CREATE TABLE rjo_u (k INTEGER)",
+    "CREATE TABLE rjo_w (k INTEGER)",
+    "CREATE VIEW rjo_v AS SELECT k FROM rjo_u",
+    "CREATE SEQUENCE rjo_s1",
+    "CREATE SEQUENCE rjo_s2",
+];
+
+/// 表・ビュー・SEQUENCE は DB 共有のため alice だけが作る。SCHEMA 配下は各テナントが同名で持つ。
+const PER_TENANT: &[&str] = &[
+    "CREATE SCHEMA rjo_sch",
+    "CREATE TABLE rjo_sch.rjo_st (k INTEGER)",
+    "INSERT INTO rjo_u (k) VALUES (1)",
+];
+
+const FIXED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed]";
+
+/// 残る形（`removed` を立てる DDL の列。` ;; ` 区切りで順に実行する）。
+const FORMS: &[(&str, &str)] = &[
+    (
+        "rename-back",
+        "ALTER TABLE rjo_t RENAME TO rjo_t2 ;; ALTER TABLE rjo_t2 RENAME TO rjo_t",
+    ),
+    (
+        "rename-to-dropped-name",
+        "DROP TABLE rjo_w ;; ALTER TABLE rjo_t RENAME TO rjo_w",
+    ),
+    (
+        "view-to-table",
+        "DROP VIEW rjo_v ;; CREATE TABLE rjo_v (k INTEGER)",
+    ),
+    (
+        "replace-view",
+        "CREATE OR REPLACE VIEW rjo_v AS SELECT k FROM rjo_w",
+    ),
+    (
+        "sequence-rename-to-dropped-name",
+        "DROP SEQUENCE rjo_s2 ;; ALTER SEQUENCE rjo_s1 RENAME TO rjo_s2",
+    ),
+    ("schema-drop", "DROP TABLE rjo_sch.rjo_st"),
+];
+
+/// `schema_relations_dropped` を伴う形の門の固定文言。
+const SCHEMA_DROPPED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after dropping a table inside a schema in a transaction block yet [Failed]";
+
+const NAMES: &[&str] = &[
+    "rjo_t", "rjo_u", "rjo_v", "rjo_s1", "rjo_s2", "rjo_sch", "rjo_st",
+];
+
+fn world_with(label: &str, others: bool) -> World {
+    let w = world(label);
+    for tenant in ["alice", "bob", "carol"] {
+        if tenant != "alice" && !others {
+            continue;
+        }
+        let mut s = operator(tenant);
+        let shared: &[&str] = if tenant == "alice" { SETUP } else { &[] };
+        for q in shared.iter().chain(PER_TENANT) {
+            auto(&w, tenant, &mut s, q);
+        }
+    }
+    w
+}
+
+/// alice の Tx で `ddl` を積んだ後の `sql` の観測（文言と Tx の状態）。
+fn alice_after(w: &World, ddl: &str, sql: &str) -> String {
+    let mut s = owner("alice");
+    let mut t = w.core.new_session_transaction();
+    ok(&w.core, "alice", &mut s, &mut t, "BEGIN");
+    ok(&w.core, "alice", &mut s, &mut t, ddl);
+    let r = run(&w.core, "alice", &mut s, &mut t, sql);
+    let out = format!("{} [{:?}]", shown(&r), t.status());
+    let _ = run(&w.core, "alice", &mut s, &mut t, "ROLLBACK");
+    out
+}
+
+// tracked: #3533
+#[test]
+fn remaining_removed_forms_reject_with_the_fixed_text_for_every_tenant_layout() {
+    for (name, ddl) in FORMS {
+        for sql in ["SELECT k FROM rjo_u", "EXPLAIN SELECT k FROM rjo_u"] {
+            let alone = alice_after(&world_with(&format!("sql3787-a-{name}"), false), ddl, sql);
+            let shared = alice_after(&world_with(&format!("sql3787-s-{name}"), true), ddl, sql);
+            assert_eq!(alone, shared, "{name} {sql}");
+            let want = if name.starts_with("schema-") {
+                SCHEMA_DROPPED
+            } else {
+                FIXED
+            };
+            assert_eq!(alone, want, "{name} {sql}");
+            for n in NAMES {
+                assert!(!alone.contains(n), "{name}: the text names {n}");
+            }
+        }
+    }
+}
+
+/// 対照: 同じ DDL を確定させた後は受理される（拒否は Tx 内の未結線による差）。
+#[test]
+fn committed_oracle_accepts_the_same_follow_up() {
+    let w = world_with("sql3787-oracle", false);
+    let mut s = operator("alice");
+    auto(&w, "alice", &mut s, "ALTER TABLE rjo_t RENAME TO rjo_t2");
+    auto(&w, "alice", &mut s, "ALTER TABLE rjo_t2 RENAME TO rjo_t");
+    auto(&w, "alice", &mut s, "SELECT k FROM rjo_u");
+}

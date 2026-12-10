@@ -458,7 +458,7 @@ fn copy_to_after_drop_is_accepted() {
 }
 
 /// `removed`（`ALTER TABLE ... RENAME TO`）・SCHEMA 配下の DROP の後の `COPY FROM` は従来どおり拒否のまま。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn removed_and_schema_drop_stay_rejected() {
     for (i, ddls) in [

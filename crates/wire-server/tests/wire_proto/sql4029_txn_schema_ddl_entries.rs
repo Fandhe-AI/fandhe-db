@@ -374,7 +374,7 @@ fn ddl_after_copy_commits_or_fails_the_whole_transaction() {
 }
 
 /// DDL の後の `COPY ... FROM STDIN`: `DROP INDEX`・`DROP TABLE` の後は固定文言で閉じ、それ以外は受理される。
-// tracked: #3693
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn copy_after_ddl_matrix() {

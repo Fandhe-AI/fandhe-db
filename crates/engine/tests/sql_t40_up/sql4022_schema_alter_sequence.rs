@@ -213,7 +213,7 @@ fn rename_to_name_only_in_public_is_accepted() {
 
 /// 改名の後は Tx 制御と `SET`/`SHOW` 以外を `0A000` で閉じる。未修飾名が `public` の同名へ取り違えられない。
 #[test]
-// tracked: #3699, #3693
+// tracked: #3533
 fn statements_after_rename_are_closed_and_never_resolve_to_public() {
     let followups = [
         draw_insert("q2").1,

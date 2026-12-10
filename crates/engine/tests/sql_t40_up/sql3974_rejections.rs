@@ -55,7 +55,7 @@ fn rejections_shared_with_autocommit_match_the_oracle() {
     }
 }
 
-// tracked: #3691, #3693, #3533
+// tracked: #3691, #3533
 #[test]
 fn unwired_ddl_keeps_view_writes_closed() {
     for (label, ddls) in [

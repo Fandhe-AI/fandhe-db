@@ -270,7 +270,7 @@ fn lastval_history_survives_a_rolled_back_drop() {
 
 /// 種類の違う取り直し・`RENAME TO` は固定文言の `0A000`（Tx は `Failed` または後続文が閉じる）のまま。
 /// 同じ種類の作り直し（`CREATE SEQUENCE s`）は Issue #3784 で受理した（`sql3784_matrix.rs`）。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn name_reuse_and_rename_stay_rejected() {
     for follow in [

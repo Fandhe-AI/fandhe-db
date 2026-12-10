@@ -521,7 +521,7 @@ fn generation_reuse_does_not_leak_after_rollback() {
 }
 
 /// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。
-// tracked: #3693
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn only_this_form_changes_the_mark() {

@@ -388,7 +388,7 @@ fn verbose_view_join_matches_autocommit() {
     let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
 }
 
-// tracked: #3533, #3693
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
@@ -401,7 +401,7 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             &[ADD_EXTRA],
             format!("{V}WITH c AS (SELECT id, body FROM vw ORDER BY id LIMIT 2) SELECT id FROM c"),
         ),
-        // tracked: #3693
+        // tracked: #3533
         (
             "removed",
             &[],

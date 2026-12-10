@@ -81,7 +81,7 @@ fn prepare(stream: &mut std::net::TcpStream) {
 /// 簡易クエリの明示 Tx: `CREATE VIEW s.v` は COMMIT で確定し、`DROP VIEW s.v` の後は `0A000` で閉じて（受け皿 #3693）
 /// ROLLBACK で戻る。COMMIT 後は `s.v` が無い。`OR REPLACE` は受理を広げない（#3701・#3819）。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn psql_style_schema_view_create_and_drop_commit_or_roll_back() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -121,7 +121,7 @@ fn psql_style_schema_view_create_and_drop_commit_or_roll_back() {
 
 /// 暗黙 Tx（複数文メッセージ）: 作成は確定し、`DROP VIEW` の後の文は `0A000` でメッセージ全体が戻る。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn implicit_transaction_message_with_schema_view_commits_or_rolls_back_as_a_whole() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
