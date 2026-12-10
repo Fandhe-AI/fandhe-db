@@ -8,7 +8,7 @@ use crate::sql4040_common::{ctx, ext_stages, member, owner, step_ok, world};
 const USAGE: &str = "GRANT USAGE ON SCHEMA s TO rb";
 
 /// 閉じたままの形は、ACL で判定される主体も所有者相当の主体も、いずれかの段で拒否される。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn unsupported_forms_stay_closed_in_extended_queries() {
     for sql in [
@@ -39,7 +39,7 @@ fn unsupported_forms_stay_closed_in_extended_queries() {
 }
 
 /// 他種別の権限 DDL と混ざった Tx は、拡張クエリでも許可リストの外として拒否される。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn mixed_ddl_stays_closed_in_extended_queries() {
     for ddl in [

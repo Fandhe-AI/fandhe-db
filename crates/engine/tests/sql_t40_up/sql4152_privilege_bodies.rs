@@ -87,7 +87,7 @@ fn view_writes_and_do_stay_closed() {
 }
 
 /// 混在と一時表の COPY は書き込みでも閉じたまま。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn mixtures_and_temp_copy_stay_closed() {
     let (core, _g) = world("sql4152-mix", false);

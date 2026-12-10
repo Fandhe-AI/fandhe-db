@@ -108,7 +108,7 @@ const FOLLOWERS: &[&str] = &[
 
 /// どの種別の印でも、後続文は同じ固定文言の `0A000` になり（名前を含まない）、Tx は `Failed` になる。
 /// 対照として、DDL と `SET`/`SHOW` は通る（権限・ロール・所有者の印だけは読み取り・書き込みも通る）。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3727 の実装記録」
 #[test]
@@ -162,7 +162,7 @@ fn followers_are_rejected_with_a_fixed_message_for_every_kind() {
 }
 
 /// `ROLLBACK TO` は savepoint の時点の集合へ戻す。前の種別が残る間は拒否が残り、残らなければ通る。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3727 の実装記録」
 #[test]
@@ -204,7 +204,7 @@ fn rollback_to_returns_to_the_savepoint_set() {
 }
 
 /// 版が一致する拡張クエリ（Parse → Bind → Execute）の Execute も、印が立っている間は固定文言の `0A000`。
-// tracked: #3696, #3713
+// tracked: #3696, #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠の節: 「#3727 の実装記録」
 #[test]

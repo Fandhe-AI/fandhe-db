@@ -711,7 +711,7 @@ fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS（Issue #4036）も受理する。`CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
-/// （受け皿は #3713、残りは意図的な拒否。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
+/// （関数は #3533、残りは #3533 の残件。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// 定数 SELECT は、共有 write txn から SCHEMA の実在を引いて受理する（Issue #4037）。
 /// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリの閉鎖は [`check_prepared_portal_after_ddl`] が担い、`COPY` は許可リストを通さず `check_post_ddl_copy` で判定する。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
@@ -783,7 +783,7 @@ pub(super) fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
 /// `Policy` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4150）。ポリシーの適用点は write txn を読む
 /// （`policy_write_txn_tests`）ため、読み取り・DML・EXPLAIN・COPY はそれで判定される。確定済みカタログや独自の
 /// read txn を読む形（CTAS・結合 DML・`MERGE`・データ変更 CTE・SEQUENCE 関数・一時表の経路等）は固定文言の `0A000`
-/// のまま（受け皿は #4155）。DDL・Tx 制御・`SET`/`SHOW` は従来どおり受理する。
+/// のまま（#3533 の残件。「#4155 の整理記録」）。DDL・Tx 制御・`SET`/`SHOW` は従来どおり受理する。
 fn policy_marks_allow(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
     ddl_control_or_session_allowed(parsed) || schema_usage_only_allows(session, parsed, temp_routed)
 }
@@ -818,7 +818,7 @@ fn ddl_control_or_session_allowed(parsed: &ParsedSql) -> bool {
 /// `ddl_acl_catalog_only`（印が 3 種別の部分集合で他の DDL なし）のときだけ、[`schema_usage_only_allows`] が列挙する形
 /// （読み取り・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系）を受理する。解決器・USAGE・表の ACL・
 /// 関数 EXECUTE・COPY の宛先・ロールの閉包・所有者は同じ write txn を読む（`ddl_acl_writer_wired`）。
-/// `SET ROLE`・ビュー経由の書き込み・DO・列挙外の形と他種別との混在（受け皿は #4155）は固定文言の `0A000`。
+/// ビュー経由の書き込み・DO（意図的な拒否）と、`SET ROLE`・列挙外の形・他種別との混在（#3533。「#4155 の整理記録」）は固定文言の `0A000`。
 fn acl_catalog_marks_allow_in(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -832,7 +832,7 @@ fn acl_catalog_marks_allow_in(
 /// `Trigger` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4153。SQL-80・TABLE-45 のポインタ）。
 /// `ddl_trigger_only`（印がちょうど `{Trigger}`）のときだけ、[`schema_usage_only_allows`] が列挙する形を受理する。
 /// 発火計画・NOT NULL の延期判定は write txn のトリガ定義を読む。ビュー経由の書き込み・DO・列挙外の形と
-/// 混在（受け皿は #4155）は固定文言の `0A000`。
+/// 混在（#3533 の残件。「#4155 の整理記録」）は固定文言の `0A000`。
 fn trigger_marks_allow_in(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -846,7 +846,7 @@ fn trigger_marks_allow_in(
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
 /// 受理する形の許可リスト。解決器・`search_path`・ACL は write txn から引く（`EngineCore::schema_usage_writer`）。
 /// 列挙外（結合 DML・データ変更 CTE・CTAS・`setval`・一時表の経路・ルーチン呼び出し・カーソル等）は既定で `false`
-/// （従来の guarded の許可リストで判定される。受け皿は #3713）。拡張クエリも [`usage_only_extended_allows`] で同じ形だけ受理する（Issue #4040）。
+/// （従来の guarded の許可リストで判定される）。拡張クエリも [`usage_only_extended_allows`] で同じ形だけ受理する（Issue #4040）。
 fn schema_usage_only_allows(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
     if temp_routed {
         return false;
@@ -1029,7 +1029,7 @@ pub(super) fn check_post_ddl_statement(
         // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SCHEMA 配下や改名先が
         // 確定済みの `RENAME TO`・他の `RENAME`。受け皿は #3693）だけ拒否する。`DROP SEQUENCE`・RESTART の無いオプション変更は
         // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（意図的な拒否）の間だけ拒否する。
-        // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。受け皿は #3713）。
+        // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。#3533 の残件）。
         ParsedSql::SequenceFunction(_) => {
             !removed
                 && (!schema_changed || added_only)
@@ -1181,7 +1181,7 @@ pub(super) fn check_post_ddl_copy(
     if !guarded_marks_all_wired(txn) && !txn.ddl_schema_usage_only() {
         return Err(after_guarded_ddl_unsupported());
     }
-    // 権限・ロール・所有者は、印がその 3 種別だけで、一時表を参照しない永続の `COPY`（両方向）だけ受理する（混在は #4155）。
+    // 権限・ロール・所有者は、印がその 3 種別だけで、一時表を参照しない永続の `COPY`（両方向）だけ受理する（混在は #3533 の残件）。
     if txn.guarded_marks().intersects(ACL_CATALOG_KINDS)
         && !(txn.ddl_acl_catalog_only() && is_persistent)
     {
@@ -1453,7 +1453,7 @@ pub(super) fn extended_after_ddl_needs_acl(session: &SessionState) -> bool {
 }
 
 /// DDL を積んだ Tx で、ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）の拡張クエリが
-/// 確定済みカタログの ACL を引く文を拒否する（Issue #3551・D7・#3744。ACL の対象の拒否は意図的な拒否で、`docs/design/explicit-transaction.md` の「#3818 の実装記録」。その他の受け皿は #3533）。
+/// 確定済みカタログの ACL を引く文を拒否する（Issue #3551・D7・#3744。ACL の対象の拒否は #3533 の残件で、`docs/design/explicit-transaction.md` の「#3818 の実装記録」。その他の受け皿は #3533）。
 /// 同じ Tx で作った表・変えたスキーマを確定済みカタログの権限判定が知らず、古い判定で通す経路を作らない
 /// （fail-closed）。DDL・Tx 制御・`SET`/`SHOW` は通す。所有者相当の主体（権限ゲートが ACL を引かない）・
 /// ACL を検査しないセッション・DDL を積んでいない Tx では何もしない。
