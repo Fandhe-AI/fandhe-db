@@ -339,27 +339,27 @@ fn savepoint_rollback_and_restack() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3691, #3784, #3533
+// tracked: #3784, #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
     let cases: Vec<Row> = vec![
-        // tracked: #3691
+        // tracked: #3533
         (
             "view-target",
             &["CREATE VIEW vw AS SELECT id, body FROM t"],
             ADD_EXTRA,
             "EXPLAIN MERGE INTO vw USING u ON vw.id = u.id WHEN MATCHED THEN DELETE".to_string(),
         ),
-        // tracked: #3691
+        // tracked: #3533
         (
             "view-source",
             &["CREATE VIEW vw AS SELECT id, body FROM u"],
             ADD_EXTRA,
             "EXPLAIN MERGE INTO t USING vw ON t.id = vw.id WHEN MATCHED THEN DELETE".to_string(),
         ),
-        // tracked: #3691
+        // tracked: #3533
         (
             "subquery-source",
             &[],

@@ -303,7 +303,8 @@ fn rewind_around_view_creation_and_rollback_to() {
     assert!(again.contains("rows_affected: 2"), "{again}");
 }
 
-// tracked: #3691
+// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_with_view_source() {
     let cases: &[(&str, &str, &str)] = &[

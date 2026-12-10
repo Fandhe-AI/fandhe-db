@@ -317,8 +317,8 @@ const A_VIEW: &str = "0A000: not supported inside an explicit transaction: readi
 type RejCase<'a> = (&'a str, Vec<&'a str>, &'a str, &'a str, &'a str, &'a str);
 
 /// 残る拒否は、どの段で落ちても固定文言の `0A000` で、他テナントの行の有無・名前を含まず、書き込みも台帳の記録も残さない。
-/// 段はビュー（#3533・#3691。Parse の時点によって Parse または Describe(S)・refresh）・それ以外（Execute）。
-// tracked: #3784, #3691, #3533
+/// 段はビュー（#3533。Parse の時点によって Parse または Describe(S)・refresh）・それ以外（Execute）。
+// tracked: #3784, #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_at_every_stage() {
@@ -351,7 +351,7 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             A_GUARD,
             "exec",
         ),
-        // tracked: #3691
+        // tracked: #3533
         (
             "subquery-source",
             vec![],
@@ -360,7 +360,7 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             A_DDL,
             "exec",
         ),
-        // tracked: #3691
+        // tracked: #3533
         (
             "view-source",
             vec!["CREATE VIEW vw AS SELECT id, body FROM u"],

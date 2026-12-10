@@ -512,7 +512,7 @@ fn commit_rollback_and_savepoints_keep_temp_rows_and_ddl_consistent() {
 }
 
 // 拡張クエリの版ゲートの除外はこの 2 形だけ。同じ状況の一時表の SELECT・素の UPDATE は #3817 の文言の `0A000` のまま。
-// tracked: #3691
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn version_gate_exemption_is_limited_to_the_two_joined_forms() {
