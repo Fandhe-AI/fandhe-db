@@ -165,6 +165,7 @@ mod sql4153_trigger_followers;
 mod sql4153_trigger_rejections;
 mod sql4154_acl_catalog_followers;
 mod sql4154_common;
+mod sql4208_column_acl_after_drop;
 
 mod sql3748_boundaries;
 mod sql3748_common;
