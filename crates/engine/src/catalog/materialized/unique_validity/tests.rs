@@ -599,3 +599,116 @@ fn concurrent_eligibility_treats_broken_or_mismatched_state_as_ineligible() {
     put_raw(&s, "alice", &encode_entries(&entries).expect("encode"));
     assert!(!eligible(&s, "alice"));
 }
+
+/// 走査の上限は差し替えられないため単体で固定する（上限の値は変えない）。
+/// 上限ちょうどは通り、1 行超過は固定文言で失敗し、他文脈の記録は変わらない。
+#[test]
+fn create_unique_index_over_the_scan_cap_fails_closed_and_keeps_other_contexts_validity() {
+    use crate::catalog::CreateIndexError;
+    use crate::result_limits::MAX_RESULT_ROWS_HARD_CAP;
+    let (_g, s) = setup("uv-scan-cap");
+    mark(&s, "ux", "bob");
+    mark(&s, "uy", "carol");
+    assert_eq!(read(&s, "ux", "bob"), UniqueValidity::Valid);
+    assert_eq!(read(&s, "uy", "carol"), UniqueValidity::Valid);
+
+    let lineage = super::super::test_support::lineage_of(&s, "mv");
+    let rows: Vec<Vec<Value>> = (0..MAX_RESULT_ROWS_HARD_CAP)
+        .map(|i| row(&format!("r{i}"), i as i32))
+        .collect();
+    super::super::test_support::put_entity_raw(
+        &s,
+        "mv",
+        lineage.generation,
+        lineage.version,
+        &ctx("alice"),
+        &rows,
+    );
+
+    // 上限ちょうどは走査できる。
+    let uz = unique_index("uz", "mv", &["label"]);
+    s.create_index_bound(&uz, &[], None, None, Some(&key("alice")))
+        .map_err(|_| ())
+        .expect("exactly at the cap");
+    assert_eq!(read(&s, "uz", "alice"), UniqueValidity::Valid);
+    s.drop_index("uz").expect("drop");
+
+    // 行表へ 1 行だけ直接足して超過させる（メタの件数は上限内のまま）。
+    let txn = s.begin_write_txn().expect("txn");
+    {
+        let name = super::super::test_support::current_rows_table(&s, "mv");
+        let rows_def: super::super::MatviewRowsDef = redb::TableDefinition::new(&name);
+        let columns = s
+            .materialized_view_definition("mv")
+            .expect("def")
+            .expect("matview")
+            .columns;
+        let schema = TableSchema::new("mv", columns);
+        let encoded = crate::row_codec::encode_row(
+            &schema,
+            "alice",
+            Visibility::Private,
+            &row("over-cap", -1),
+        )
+        .expect("enc");
+        let mut t = txn.open_table(rows_def).expect("rows");
+        t.insert(
+            (key("alice").as_bytes(), MAX_RESULT_ROWS_HARD_CAP as u64),
+            encoded.as_slice(),
+        )
+        .expect("insert");
+    }
+    crate::storage::commit_log::note_ddl(&txn, "mv");
+    crate::catalog::bump_table_generation_in_txn(&txn, "mv").expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+
+    let before = raw(&s);
+    let names = |s: &Storage| -> Vec<String> {
+        s.list_indexes()
+            .expect("list")
+            .into_iter()
+            .map(|d| d.name)
+            .collect()
+    };
+    let names_before = names(&s);
+    match s.create_index_bound(&uz, &[], None, None, Some(&key("alice"))) {
+        Err(CreateIndexError::Catalog(CatalogError::CorruptSchema(m))) => {
+            assert_eq!(m, "materialized view entity row count out of range");
+        }
+        other => panic!("expected CorruptSchema, got ok={}", other.is_ok()),
+    }
+    assert_eq!(raw(&s), before, "validity records must not change");
+    assert_eq!(names(&s), names_before);
+    assert_eq!(read(&s, "ux", "bob"), UniqueValidity::Valid);
+    assert_eq!(read(&s, "uy", "carol"), UniqueValidity::Valid);
+    assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
+    assert_eq!(read(&s, "uy", "alice"), UniqueValidity::Invalid);
+}
+
+/// 稼働中バックアップの複製は、元と同じ記録を読み、記録の無い文脈を無効として読む。
+#[test]
+fn live_backup_copy_reads_the_same_unique_validity_and_missing_contexts_as_invalid() {
+    let dir = crate::test_util::temp_db::TempDir::new("uv-backup-copy-dest");
+    let dest = dir.path().join("copy.redb");
+    let (_g, s) = setup("uv-backup-copy");
+    mark(&s, "ux", "alice");
+    mark(&s, "uy", "bob");
+    let before = raw(&s);
+    assert!(!before.is_empty());
+
+    s.export_snapshot(&dest).expect("export");
+    // export 後の書き込みは複製に入らない。
+    mark(&s, "ux", "carol");
+    assert_eq!(read(&s, "ux", "carol"), UniqueValidity::Valid);
+
+    let copy = Storage::open(&dest).expect("open copy");
+    assert_eq!(raw(&copy), before);
+    assert_eq!(read(&copy, "ux", "alice"), UniqueValidity::Valid);
+    assert_eq!(read(&copy, "uy", "bob"), UniqueValidity::Valid);
+    assert_eq!(read(&copy, "ux", "carol"), UniqueValidity::Invalid);
+    assert_eq!(read(&copy, "ux", "dave"), UniqueValidity::Invalid);
+    assert!(copy
+        .verify_integrity(&crate::storage::IntegrityOptions::default())
+        .expect("verify")
+        .is_consistent());
+}
