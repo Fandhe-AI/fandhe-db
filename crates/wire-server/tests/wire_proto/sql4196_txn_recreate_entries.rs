@@ -155,12 +155,42 @@ fn multi_statement_message_commits_or_aborts_as_a_whole() {
     others_untouched(&mut b, &mut c);
 }
 
-/// psql 形の COPY: 作り直した表の新しい列へ取り込める。旧列は `42703` で Tx は `E`。`COPY TO` は新しい行だけを返す。
+/// 応答を ReadyForQuery まで読み、CopyData の本体を連結して返す（`drain` と同じ戻り値に足す）。
+fn drain_copy_data(stream: &mut TcpStream) -> (Vec<u8>, Vec<String>, Option<(String, String)>, u8) {
+    let (mut data, mut tags, mut err) = (Vec::new(), Vec::new(), None);
+    loop {
+        let (kind, body) = read_message(stream);
+        match kind {
+            b'd' => data.extend_from_slice(&body),
+            b'C' => {
+                let end = body.iter().position(|b| *b == 0).unwrap_or(body.len());
+                tags.push(String::from_utf8_lossy(&body[..end]).into_owned());
+            }
+            b'E' => err = Some(error_fields(&body)),
+            b'Z' => return (data, tags, err, body.first().copied().unwrap_or(0)),
+            _ => {}
+        }
+    }
+}
+
+/// psql 形の COPY: 作り直しと同じ Tx で、旧列は `42703` で Tx は `E`（ROLLBACK で旧行へ戻る）。
+/// 新しい列へは取り込め、`COPY TO` は新しい 2 行だけを返す。
 #[test]
 fn psql_style_copy_after_recreate() {
     let (core, _g) = new_core("sql4196-wire-copy");
     let (mut a, mut b, mut c) = connect_three(core);
     seed(&mut a, &mut b, &mut c);
+    expect_tag(&mut a, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut a, "DROP TABLE t;", "DROP TABLE", b'T');
+    expect_tag(&mut a, CREATE_NEW, "CREATE TABLE", b'T');
+    send_simple_query(&mut a, "COPY t (v) FROM STDIN;");
+    let (_, err, status) = drain(&mut a);
+    assert_eq!(err.map(|e| e.0).as_deref(), Some("42703"));
+    assert_eq!(status, b'E');
+    expect_tag(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(simple(&mut a, "SELECT id, v FROM t;").rows, ["1|10"]);
+    others_untouched(&mut b, &mut c);
+
     expect_tag(&mut a, "BEGIN;", "BEGIN", b'T');
     expect_tag(&mut a, "DROP TABLE t;", "DROP TABLE", b'T');
     expect_tag(&mut a, CREATE_NEW, "CREATE TABLE", b'T');
@@ -171,24 +201,21 @@ fn psql_style_copy_after_recreate() {
     send_length_prefixed_message(&mut a, b'c', b"");
     assert_eq!(drain(&mut a), (vec!["COPY 2".to_string()], None, b'T'));
     send_simple_query(&mut a, "COPY t TO STDOUT;");
-    let (tags, err, status) = drain(&mut a);
+    let (data, tags, err, status) = drain_copy_data(&mut a);
     assert_eq!(
         (tags, err.is_none(), status),
         (vec!["COPY 2".to_string()], true, b'T')
     );
+    let text = String::from_utf8_lossy(&data).into_owned();
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["1\ta", "2\tb"], "{text:?}");
     expect_tag(&mut a, "COMMIT;", "COMMIT", b'I');
     assert_eq!(
         simple(&mut a, "SELECT id, w FROM t ORDER BY id;").rows,
         ["1|a", "2|b"]
     );
     others_untouched(&mut b, &mut c);
-
-    expect_tag(&mut a, "BEGIN;", "BEGIN", b'T');
-    send_simple_query(&mut a, "COPY t (v) FROM STDIN;");
-    let (_, err, status) = drain(&mut a);
-    assert_eq!(err.map(|e| e.0).as_deref(), Some("42703"));
-    assert_eq!(status, b'E');
-    expect_tag(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
 /// EXPLAIN は作り直した定義で解決する（旧列は `42703`）。

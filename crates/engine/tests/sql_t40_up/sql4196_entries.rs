@@ -186,5 +186,12 @@ fn failing_message_restores_the_old_definition() {
         assert_eq!(implicit.last().map(String::as_str), Some("ABORT"));
         assert_eq!(state(&core, kind.old_probe), untouched, "{}", kind.name);
         assert_eq!(state(&core2, kind.old_probe), untouched, "{}", kind.name);
+        if kind.name == "sequence" {
+            // SEQUENCE 自体が旧定義（START 5）へ戻り、作り直した定義（START 100）の採番が残らない。
+            let (fresh, _g3) = world("sql4196-seqfresh", kind, false, false);
+            let want = state(&fresh, "SELECT nextval('sq')");
+            assert_eq!(state(&core, "SELECT nextval('sq')"), want);
+            assert_eq!(state(&core2, "SELECT nextval('sq')"), want);
+        }
     }
 }

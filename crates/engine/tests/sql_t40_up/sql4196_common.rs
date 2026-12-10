@@ -123,13 +123,17 @@ pub(crate) fn world(
 
 pub(crate) const OTHERS: [&str; 2] = ["bob", "carol"];
 
-/// 他テナントの確定済みの状態（旧定義の読み取りと `s.t`）。
+/// 他テナントの確定済みの状態（旧定義・作り直し後の定義それぞれの読み取りと `s.t`）。
 pub(crate) fn others_snapshot(core: &EngineCore, kind: &Kind) -> Vec<String> {
     OTHERS
         .iter()
         .flat_map(|t| {
-            [kind.old_probe, "SELECT id, body FROM s.t ORDER BY id"]
-                .map(|q| format!("{t}: {}", probe_auto(core, t, q)))
+            [
+                kind.old_probe,
+                kind.probe,
+                "SELECT id, body FROM s.t ORDER BY id",
+            ]
+            .map(|q| format!("{t}: {}", probe_auto(core, t, q)))
         })
         .collect()
 }
