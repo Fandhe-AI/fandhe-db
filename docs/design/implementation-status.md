@@ -3536,3 +3536,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4208_column_acl_after_drop`（全入口・列の改名との組み合わせ・`ROLLBACK TO`・3 テナント・SCHEMA 配下）。記録: `docs/design/explicit-transaction.md`「#4208 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 切り替えられない組（空の SCHEMA を足した Tx・関数 DDL と同居した Tx）は、`ddl_schema_added_only` から印を除き、#4203 の `acl_writer_marks` へ印を足し、`ddl_removed()` も同じ式（`ddl_acl_writer_marks`）と関数 DDL の同居で真にして固定文言の `0A000` で閉じる。`SET ROLE` した単一セッション（明示・拡張・暗黙 Tx。DDL を流せる主体は ACL を引かない前提の固定を含む）もテストで固定した。
 - 対象外: 拡張クエリ・Describe の ACL の対象の主体（#3533）。
+
+### #4197 作り直しの後の中断（57014）と世代キャッシュの非漏えいを固定する（SQL-80 のポインタ。親 #3693）
+
+- テスト: engine の `sql4197_recreate_cancel`・`sql4197_recreate_ref_cancel`・`sql4197_recreate_cache_reuse`（部品は `sql4197_common`。束ね先 `sql_t40_up`）。記録: `docs/design/explicit-transaction.md`「#4197 の実装記録」。
+- 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### 対象外
+
+- matview を道連れにする CASCADE の後の作り直しは #3786。HNSW のキャッシュ・種類の違う取り直しは #3533。
