@@ -136,7 +136,7 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
         "GRANT SELECT ON docs TO carol",
     ]);
     sets.push(vec!["DROP FUNCTION trg2", "DROP TRIGGER g ON sa.t"]);
-    // 結線済みの `Trigger` と他の種別の混在は閉じる（Issue #4153。意図的な拒否）。
+    // 結線済みの `Trigger` と他の種別の混在は閉じる（Issue #4153。#3533 の残件）。
     sets.push(vec![
         "DROP TRIGGER g ON sa.t",
         "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",

@@ -329,7 +329,7 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             "EXPLAIN DELETE FROM t USING u WHERE t.id = u.id",
         ),
-        // intentional: docs/design/explicit-transaction.md
+        // tracked: #3533
         (
             "guarded",
             &[],

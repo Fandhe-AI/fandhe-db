@@ -376,7 +376,7 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
         ),
         // intentional: docs/design/explicit-transaction.md
         ("schema-changed", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("EXPLAIN {M_DEL}")),
-        // intentional: docs/design/explicit-transaction.md
+        // tracked: #3533
         ("guarded", &[], "CREATE ROLE rx", format!("EXPLAIN {M_DEL}")),
     ];
     for (label, setup, ddl, sql) in cases {

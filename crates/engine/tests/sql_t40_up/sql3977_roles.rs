@@ -218,9 +218,8 @@ fn update_only_grant_suffices_for_an_update_only_merge() {
 }
 
 /// 同じ Tx の中の `REVOKE`（DDL の後）は、主体の `MERGE` に古い権限で通る経路を残さない。DDL 済みの Tx は guarded で固定文言の
-/// `0A000`、`REVOKE` を確定させた基準の世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。意図的な拒否）。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+/// `0A000`、`REVOKE` を確定させた基準の世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。#3533 の残件）。
+// tracked: #3533
 #[test]
 fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
     for extended in [false, true] {

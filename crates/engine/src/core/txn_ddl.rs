@@ -818,7 +818,7 @@ fn ddl_control_or_session_allowed(parsed: &ParsedSql) -> bool {
 /// `ddl_acl_catalog_only`（印が 3 種別の部分集合で他の DDL なし）のときだけ、[`schema_usage_only_allows`] が列挙する形
 /// （読み取り・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系）を受理する。解決器・USAGE・表の ACL・
 /// 関数 EXECUTE・COPY の宛先・ロールの閉包・所有者は同じ write txn を読む（`ddl_acl_writer_wired`）。
-/// `SET ROLE`・ビュー経由の書き込み・DO・列挙外の形と他種別との混在（意図的な拒否。「#4155 の整理記録」）は固定文言の `0A000`。
+/// ビュー経由の書き込み・DO（意図的な拒否）と、`SET ROLE`・列挙外の形・他種別との混在（#3533。「#4155 の整理記録」）は固定文言の `0A000`。
 fn acl_catalog_marks_allow_in(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -1453,7 +1453,7 @@ pub(super) fn extended_after_ddl_needs_acl(session: &SessionState) -> bool {
 }
 
 /// DDL を積んだ Tx で、ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）の拡張クエリが
-/// 確定済みカタログの ACL を引く文を拒否する（Issue #3551・D7・#3744。ACL の対象の拒否は意図的な拒否で、`docs/design/explicit-transaction.md` の「#3818 の実装記録」。その他の受け皿は #3533）。
+/// 確定済みカタログの ACL を引く文を拒否する（Issue #3551・D7・#3744。ACL の対象の拒否は #3533 の残件で、`docs/design/explicit-transaction.md` の「#3818 の実装記録」。その他の受け皿は #3533）。
 /// 同じ Tx で作った表・変えたスキーマを確定済みカタログの権限判定が知らず、古い判定で通す経路を作らない
 /// （fail-closed）。DDL・Tx 制御・`SET`/`SHOW` は通す。所有者相当の主体（権限ゲートが ACL を引かない）・
 /// ACL を検査しないセッション・DDL を積んでいない Tx では何もしない。

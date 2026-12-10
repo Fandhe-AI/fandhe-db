@@ -676,8 +676,7 @@ fn owner_equivalent_bound_role_extended_statement_after_ddl_is_accepted() {
 /// 所有者が DDL を積み、主体が同じ `SessionTransaction` で流す形はテスト上の形で、実接続では起きない（接続ごとに Tx が別）。
 /// 実接続で ACL の対象が DDL 済みの Tx に到達する形は `sql3818_acl_subject_ddl_reachability` が固定する。
 #[test]
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3818 の実装記録」
+// tracked: #3533
 fn acl_subject_extended_statement_after_ddl_is_rejected() {
     let (core, _guard) = new_core("sql3551-acl-subject");
     let c = ctx("alice");

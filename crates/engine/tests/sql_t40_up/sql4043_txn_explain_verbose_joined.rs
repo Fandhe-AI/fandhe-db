@@ -401,9 +401,9 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
         ("schema-join", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("{V}{jd}")),
         // intentional: docs/design/explicit-transaction.md
         ("schema-merge", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("{V}{M_DEL}")),
-        // intentional: docs/design/explicit-transaction.md
+        // tracked: #3533
         ("guarded-join", &[], "CREATE ROLE rx", format!("{V}{jd}")),
-        // intentional: docs/design/explicit-transaction.md
+        // tracked: #3533
         ("guarded-merge", &[], "CREATE ROLE rx", format!("{V}{M_DEL}")),
     ];
     for (label, setup, ddl, sql) in cases {

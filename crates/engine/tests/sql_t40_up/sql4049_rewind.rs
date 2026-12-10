@@ -225,8 +225,7 @@ fn rollback_to_after_ddl_keeps_the_ddl_and_undoes_later_writes() {
 }
 
 /// 拡張クエリの Execute が失敗して `Failed` になった後、`ROLLBACK TO` で `InTransaction` に戻り、同じ文の再送が基準と一致する。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+// tracked: #3533
 #[test]
 fn failed_extended_execute_recovers_via_rollback_to() {
     for name in NAMES {

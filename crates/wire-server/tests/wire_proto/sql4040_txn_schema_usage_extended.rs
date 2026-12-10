@@ -146,8 +146,7 @@ fn usage_grant_tx_accepts_the_extended_protocol() {
 }
 
 /// 閉じたままの形（結合 DML）は、拡張クエリでも `0A000` で拒否される。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+// tracked: #3533
 #[test]
 fn unsupported_forms_stay_closed_over_the_extended_protocol() {
     let (addr, _g) = serve();

@@ -39,9 +39,8 @@ fn writes_are_accepted() {
     }
 }
 
-/// 列挙外の形（結合 DML・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル）も閉じたまま（意図的な拒否）。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+/// 列挙外の形（結合 DML・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル）も閉じたまま（#3533 の残件）。
+// tracked: #3533
 #[test]
 fn unlisted_forms_stay_closed() {
     for sql in [
@@ -61,9 +60,8 @@ fn unlisted_forms_stay_closed() {
     }
 }
 
-/// 他の DDL・他種別との混在は、読み取りも固定文言で閉じる（意図的な拒否）。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+/// 他の DDL・他種別との混在は、読み取りも固定文言で閉じる（#3533 の残件）。
+// tracked: #3533
 #[test]
 fn mixtures_stay_closed() {
     let mixes: &[&[&str]] = &[
@@ -179,8 +177,7 @@ fn responses_do_not_depend_on_other_tenants() {
 
 /// 関数 EXECUTE の拒否集合も同じ write txn から引く。同じ Tx の `GRANT`／`REVOKE EXECUTE` の後は、UDF を呼ぶ読み取りが
 /// オラクルと一致し、確定済みの ACL で決まらない。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+// tracked: #3533
 #[test]
 fn function_execute_follows_the_write_txn() {
     let revoke_public = "REVOKE EXECUTE ON FUNCTION f FROM PUBLIC";
@@ -219,7 +216,7 @@ fn function_execute_follows_the_write_txn() {
         ] {
             let oracle = run_one(false, pre, ddl, sql);
             let target = run_one(true, pre, ddl, sql);
-            // 受理する形はオラクルと一致し、閉じた形（ルーチンを呼ぶ定数 SELECT。意図的な拒否）は固定文言で拒否する。
+            // 受理する形はオラクルと一致し、閉じた形（ルーチンを呼ぶ定数 SELECT。#3533 の残件）は固定文言で拒否する。
             assert!(
                 oracle == target || (target.starts_with("0A000") && target.contains(FIXED)),
                 "{sql} / {ddl}: {oracle} / {target}"
@@ -228,9 +225,8 @@ fn function_execute_follows_the_write_txn() {
     }
 }
 
-/// 一時表を参照する `COPY` は、権限の DDL の後は受理しない（意図的な拒否）。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+/// 一時表を参照する `COPY` は、権限の DDL の後は受理しない（#3533 の残件）。
+// tracked: #3533
 #[test]
 fn temp_table_copy_stays_closed() {
     let (core, _g) = world("sql4151-temp", false);

@@ -292,9 +292,8 @@ fn bound_role_matrix_for_insert_after_drop_is_pinned_per_principal_and_entry() {
 /// 同じ Tx の中の `REVOKE`（DROP の後）は、主体の文に古い権限で通る経路を残さない。`s` の中の表への `REVOKE` は、表の DDL の後は
 /// DDL の段で固定文言の `0A000` になり Tx が `Failed` になる（主体の文へは届かない）。公開表 `audit` への `REVOKE` は積めるが、
 /// その後の主体の文は guarded（権限・ポリシー・ロール・トリガの DDL の後）で固定文言の `0A000`。`REVOKE` を確定させた基準の
-/// 世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。意図的な拒否）。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+/// 世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。#3533 の残件）。
+// tracked: #3533
 #[test]
 #[allow(clippy::needless_range_loop)]
 fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {

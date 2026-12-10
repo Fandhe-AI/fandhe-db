@@ -25,8 +25,7 @@ fn begin<'a>(core: &'a EngineCore, s: &mut SessionState, ddls: &[&str]) -> Sessi
 }
 
 /// 許可リストの外の形は、固定文言の `0A000`（名前を含まない）で Tx が `Failed` になる。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+// tracked: #3533
 #[test]
 fn forms_outside_the_allowlist_stay_rejected() {
     let forms = [

@@ -418,7 +418,7 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             &["CREATE SCHEMA s1", "DROP SCHEMA s1"],
             format!("{V}{}", SHAPES[0]),
         ),
-        // intentional: docs/design/explicit-transaction.md
+        // tracked: #3533
         (
             "guarded",
             &[],

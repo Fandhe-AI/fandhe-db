@@ -377,8 +377,7 @@ fn assert_rejected(label: &str, setup: &[&str], ddl: &[&str], sql: &str) {
 const COPY_T: &str = "COPY t (id, body) FROM STDIN USING OPERATION_ID 'c3723-rej'";
 
 /// 権限・ポリシー等の DDL（`guarded`）の後は拒否のまま（確定済みカタログから権限を読むため）。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+// tracked: #3533
 #[test]
 fn extended_copy_after_guarded_ddl_is_still_rejected() {
     assert_rejected(
@@ -507,11 +506,10 @@ fn extended_copy_with_an_owner_equivalent_bound_role_after_ddl_is_accepted() {
     }
 }
 
-/// ACL の照会が要る主体の拡張クエリの `COPY` は、DDL 済みの Tx では拒否のまま（意図的な拒否。Issue #3818）。
+/// ACL の照会が要る主体の拡張クエリの `COPY` は、DDL 済みの Tx では拒否のまま（#3533 の残件。Issue #3818）。
 /// 所有者が DDL を積み、主体が同じ `SessionTransaction` で流す形はテスト上の形で、実接続では起きない。
 /// 実接続で ACL の対象が DDL 済みの Tx に到達する形は `sql3818_acl_subject_ddl_reachability` が固定する。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3818 の実装記録」
+// tracked: #3533
 #[test]
 fn extended_copy_with_an_acl_subject_after_ddl_is_still_rejected() {
     let (core, _guard) = new_core("sql3723-acl-subject");

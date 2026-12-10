@@ -88,8 +88,7 @@ fn removed_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
 }
 
 /// 未結線の `guarded`（ロール・トリガ等の DDL。権限は Issue #4151 で受理に変わった）の Tx の `USING PLAN` は従来どおり固定文言の拒否。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+// tracked: #3533
 #[test]
 fn guarded_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
     assert_fixed_rejection(GUARDED_CLOSED);

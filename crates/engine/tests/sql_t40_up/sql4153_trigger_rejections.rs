@@ -35,8 +35,7 @@ fn assert_closed(e: &SqlSurfaceError, what: &str) {
 }
 
 /// 許可リストの外の形は固定文言の `0A000` で、Tx は `Failed`。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
+// tracked: #3533
 #[test]
 fn forms_outside_the_allowlist_stay_rejected() {
     let forms = [
@@ -62,8 +61,6 @@ fn forms_outside_the_allowlist_stay_rejected() {
 
 /// `Trigger` と他の印（ロール・RLS・権限・関数の DROP）が混ざった Tx は、SELECT も COPY も固定文言の `0A000`。
 // tracked: #3533
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4155 の整理記録」
 #[test]
 fn mixture_with_another_kind_stays_rejected() {
     let (core, _g) = world("sql4153_mix");

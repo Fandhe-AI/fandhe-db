@@ -5,7 +5,7 @@
 //! Describe(P) → Execute 前の同一性・権限の再検査 → Execute。`sql3737_txn_update_delete_triggers::ext` は同一性・Describe(S)・
 //! 再検査を呼ばないので使わない）。各ケースは「DDL を同じ Tx に積んだ世界」「同じ DDL を autocommit で先に確定させた世界の
 //! DDL を積んでいない Tx（基準）」「DDL を積んだ Tx の簡易クエリ（対照）」を流し、結果・Tx の状態の一致と絶対値の両方を固定する。
-//! 越境は alice・bob・carol の 3 テナントで確かめる。ACL の対象の拒否は意図的な拒否（Issue #3818。「#3818 の実装記録」）、COPY は #3723 の範囲。
+//! 越境は alice・bob・carol の 3 テナントで確かめる。ACL の対象の拒否は #3533 の残件（Issue #3818。「#3818 の実装記録」）、COPY は #3723 の範囲。
 
 use engine::core::EngineCore;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -897,11 +897,10 @@ fn acl_world(label: &str, target: Target) -> (EngineCore, crate::temp_db::Cleanu
 /// `acl_subject_stays_rejected_with_a_fixed_message` が文ごと・段ごとに集める、世界ごとの `to_string()` の記録。
 type AclDump = Vec<(usize, Stage, Vec<(Target, String)>)>;
 
-/// ACL の対象（束縛済みで所有者相当でない）は DDL 済みの Tx の拡張クエリが固定文言の `0A000`（意図的な拒否。Issue #3818）。
+/// ACL の対象（束縛済みで所有者相当でない）は DDL 済みの Tx の拡張クエリが固定文言の `0A000`（#3533 の残件。Issue #3818）。
 /// Parse・Describe(S)・Bind・Describe(P)・Execute の各段と SELECT・INSERT・UPDATE・COPY の形を表駆動で流し、対象が付与済み・
 /// 付与なし（・Parse は存在しない）の世界の `to_string()` が完全一致すること、文言が固定であることを確かめる。
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3818 の実装記録」
+// tracked: #3533
 #[test]
 fn acl_subject_stays_rejected_with_a_fixed_message() {
     let mut dump: AclDump = Vec::new();

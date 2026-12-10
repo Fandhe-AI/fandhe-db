@@ -342,7 +342,7 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             A_SCHEMA,
             "exec",
         ),
-        // intentional: docs/design/explicit-transaction.md
+        // tracked: #3533
         (
             "guarded",
             vec![],
