@@ -133,6 +133,7 @@ mod sql3821_tenants;
 mod sql3853_txn_on_conflict_after_drop_index;
 mod sql3970_txn_temp_joined_dml;
 mod sql3971_txn_joined_dml_view_source;
+mod sql3973_txn_merge_view_source;
 mod sql3974_common;
 mod sql3974_matrix;
 mod sql3974_rejections;
