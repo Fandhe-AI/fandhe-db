@@ -3518,3 +3518,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 各入口で、作り直した名前（表・ビュー・SEQUENCE・消したビュー名の索引）への参照が、DDL を先に確定させた比較対象の世界と一致することを固定した。fail-open は見つからず、src の変更なし。
 - テスト: engine の `sql4196_entries`・`sql4196_portal`・`sql4196_scope`、wire の `sql4196_txn_recreate_entries`。記録: `explicit-transaction.md`「#4196 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 中断（`57014`）と世代キャッシュは #4197。PG17 の実機照合は未実施。
+
+### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
+
+- 再現の結果、autocommit・Tx のどちらも式の束縛が `0A000` で拒否しており、Tx 固有ではなく単独形が未対応なだけだった。`setval`・`lastval` と同じ専用経路へ足し、値・件数・非トランザクション性を engine・wire のテストで固定した。
+- 記録: `explicit-transaction.md`「#3798 の実装記録」。`nextval` の記録は PG17 の再照合で一致。依存・`unsafe`・公開 API・CI 構成の変更なし。テナントの SCHEMA の修飾名（`'s.q'`）は解決器を通して受理済みで、値と越境（3 テナント）を固定した。対象外: `currval` の単独形・式位置・`$n`・`public.`・組み込み SCHEMA・`pg_temp` の修飾（#4211）、PL/pgSQL 本体での `nextval`（#3763）。
