@@ -484,7 +484,7 @@ fn rollback_to_restores_the_acl_source_at_each_position() {
     }
 }
 
-/// 3 テナント（alice・bob・carol）。他テナントが同名の表・ロール・列の付与を持つ（carol は列 `a` を DROP 済み）世界でも、alice の応答は
+/// 3 テナント（alice・bob・carol）。他テナントが同名のロール・列の付与つきの自分の表（列 `a` は DROP しない）を持つ世界でも、alice の応答は
 /// alice だけの世界と完全に一致する。alice の Tx が確定・巻き戻しのどちらでも、bob・carol の観測は変わらない。
 #[test]
 fn other_tenants_neither_change_the_response_nor_are_changed() {

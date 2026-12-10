@@ -6175,13 +6175,14 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 ### テスト・確認
 
 - `sql_t40_up/sql4208_column_acl_after_drop.rs`:
-  - `every_route_matches_the_committed_world_or_is_closed`（簡易・拡張〔DDL の前・後に Parse〕・Describe・`COPY` × 7 つの DDL 列 × 9 つの probe を、基準と一致するか固定文言の `0A000` で固定）。
+  - `every_route_matches_the_committed_world_or_is_closed`（簡易・拡張〔DDL の前・後に Parse〕・Describe・`COPY` × 9 つの DDL 列（空の SCHEMA・関数 DDL との同居を含む）× 9 つの probe を、基準と一致するか固定文言の `0A000` で固定）。
   - `old_column_grant_never_reaches_a_re_added_column`（`42501` と `0A000` の絶対値）。
   - `grants_in_the_same_txn_follow_the_new_column`（同じ Tx の `GRANT`・`REVOKE`。基準と一致するか閉じた応答〔固定文言の `0A000`〕。拡張クエリ・Describe の `42501` は許容）。
   - `rollback_to_restores_the_acl_source_at_each_position`（`ROLLBACK TO` を DROP の前・DROP と ADD の間・ADD の後）。
-  - `other_tenants_neither_change_the_response_nor_are_changed`（alice・bob・carol。他テナントの行・ロール・表・付与の有無が alice の応答を変えず、bob・carol の観測も Tx の確定・巻き戻しで変わらない）。
+  - `other_tenants_neither_change_the_response_nor_are_changed`（alice・bob・carol。bob・carol は列 `a` を DROP せず、自分の表の旧付与で自分の行を読める。他テナントの行・ロール・表・付与の有無が alice の応答を変えず、bob・carol の観測も Tx の確定・巻き戻しで変わらない）。
   - `schema_scoped_table_matches_the_committed_world_or_is_closed`（SCHEMA 配下の表）。
   - `single_session_after_set_role_matches_the_committed_world_or_is_closed`（`SET ROLE rb` した単一セッションの明示 Tx・拡張クエリ・暗黙 Tx。この主体は ACL を引かない前提の固定を含む）。
+  - `function_ddl_with_drop_column_closes_the_re_add_and_the_reads`（関数 DDL と同居した `DROP COLUMN` の後は、同名の列の `ADD COLUMN` も `rb` の読み取りも固定文言の `0A000`）。
 - 変異確認: `renamed_acl_writer` から `ddl_column_dropped()` を外すと、`every_route_…`・`old_column_grant_…`・`schema_scoped_…`・`rollback_to_…`・`grants_in_…` の 5 テストが失敗する（簡易クエリと `COPY` が `ok` を返す）。3 テナントのテストは alice だけの世界との一致を見るため、この変異では失敗しない（確定後の `42501` と他テナントの不変を固定する）。
 - 拒否固定のテストには `tracked: #3533`（ACL の対象の拡張クエリの `0A000`）を付けた。
 
