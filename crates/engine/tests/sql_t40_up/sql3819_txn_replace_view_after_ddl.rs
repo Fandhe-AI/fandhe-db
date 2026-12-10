@@ -458,10 +458,10 @@ fn drop_then_replace_same_name() {
 }
 
 /// 残る拒否は固定文言の `0A000` で、名前を含まない。
-// tracked: #3533, #3693, #3826
+// tracked: #3533, #3693
 #[test]
 fn remaining_rejections_are_fixed_messages() {
-    let forms: [(&[&str], &str); 5] = [
+    let forms: [(&[&str], &str); 2] = [
         // 関数の後（#3533）
         (
             &["CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$"],
@@ -472,21 +472,6 @@ fn remaining_rejections_are_fixed_messages() {
             &["CREATE OR REPLACE VIEW v AS SELECT id, n FROM t"],
             "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
         ),
-        // 本文が同じ Tx で作ったビューを指す（#3826）
-        (
-            &["CREATE VIEW base1 AS SELECT id, n FROM t"],
-            "CREATE OR REPLACE VIEW v AS SELECT id, n FROM base1",
-        ),
-        // 本文が確定済みのビューを指す（#3826）
-        (
-            &["CREATE SEQUENCE zz"],
-            "CREATE OR REPLACE VIEW fresh AS SELECT id, n FROM v",
-        ),
-        // 旧定義の本文がビューを指す（#3826）
-        (
-            &["CREATE SEQUENCE zz"],
-            "CREATE OR REPLACE VIEW w2 AS SELECT id, n FROM t",
-        ),
     ];
     for (i, (setups, form)) in forms.iter().enumerate() {
         let (_c, _g, obs) = target(&format!("sql3819-rej{i}"), setups, form, false);
@@ -495,9 +480,7 @@ fn remaining_rejections_are_fixed_messages() {
         };
         assert_eq!(code, "0A000", "{form}");
         assert!(msg.contains("not supported"), "{msg}");
-        for name in ["base1", "f1", "fresh", "w2"] {
-            assert!(!msg.contains(name), "{msg}");
-        }
+        assert!(!msg.contains("f1"), "{msg}");
     }
 }
 

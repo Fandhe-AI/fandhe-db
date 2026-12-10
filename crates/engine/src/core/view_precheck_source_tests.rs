@@ -183,7 +183,7 @@ fn column_aliases_describe_a_statement_body_over_the_write_txn() {
 
 /// CHECK OPTION の宣言: 述語は write txn の基表スキーマで束縛され、基底が Tx で作った更新できない形なら
 /// 拒否する（確定済みでは基底が無く、作成段に任せて通る）。
-// tracked: #3826
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn check_option_declaration_reads_the_write_txn() {
     let (core, _g) = new_core("view-src-check-option");
