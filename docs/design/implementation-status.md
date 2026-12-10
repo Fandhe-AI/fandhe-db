@@ -3583,3 +3583,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `removed` の doc・コメントを実装に揃え、`tracked: … #3693` の注記 78 行を open の受け皿（#3533）へ付け替えた。本番の判定は変更なし。
 - テスト: engine の `sql3787_removed_rejections`。記録: `docs/design/explicit-transaction.md`「#3787 の整理記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 残る形の受理は #3533（#3703）。
+
+### Issue #4236: DDL 済みの Tx の後の参照の残るテスト
+
+- 変更: テストのみ（本番コードの変更なし）。
+- テスト: engine の `sql4236_*`（`rename_column_deps`・`rename_column_tenants`・`sequence_followups`・`owned_and_retake`）。記録: `docs/design/explicit-transaction.md`「#4236 の記録」。
+- 対象外: 中断の掃引・キャッシュ再利用・入口・wire・変異確認は #4236 に残す。
