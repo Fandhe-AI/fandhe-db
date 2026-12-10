@@ -232,25 +232,19 @@ fn failed_constraint_leaves_nothing_after_rollback_to() {
     assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2, 3, 4, 5]));
 }
 
-/// 対象外の形は固定文言の `0A000`。対象の有無で文言が変わらず、内部キー（`#`）を含まない。
-// tracked: #3714
+/// SCHEMA 配下の表への ENUM 型の列の追加は autocommit と同じ結果になり、内部キー（`#`）を含まない（Issue #3714）。
 #[test]
-fn unsupported_shapes_are_a_fixed_0a000() {
-    let shapes = ["ALTER TABLE s.t ADD COLUMN m s.mood"];
-    for sql in shapes {
-        let (core, _g) = new_core("sql3747-unsupported");
-        world(&core);
-        let (mut session, mut txn) = begin_session(&core, None);
-        let with_table = brief(&tx(&core, &mut session, &mut txn, sql));
-        assert!(with_table.starts_with("0A000"), "{sql}: {with_table}");
-        assert!(!with_table.contains('#'), "{sql}: {with_table}");
-        let (empty, _g2) = new_core("sql3747-unsupported-empty");
-        auto_ok(&empty, "CREATE SCHEMA s");
-        let (mut s2, mut t2) = begin_session(&empty, None);
-        let without_table = brief(&tx(&empty, &mut s2, &mut t2, sql));
-        assert_eq!(with_table, without_table, "{sql}");
-        assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2, 3]));
-    }
+fn enum_add_column_matches_autocommit() {
+    let sql = "ALTER TABLE s.t ADD COLUMN m s.mood";
+    let (base, _g1) = new_core("sql3747-enum-add-base");
+    world(&base);
+    let want = brief(&auto_as(&base, "alice", sql));
+    let (core, _g) = new_core("sql3747-enum-add");
+    world(&core);
+    let (mut session, mut txn) = begin_session(&core, None);
+    let got = brief(&tx(&core, &mut session, &mut txn, sql));
+    assert!(!got.contains('#'), "{got}");
+    assert_eq!(got, want);
 }
 
 /// 外部キー: 同じ SCHEMA の親・`public` の親・無い親のいずれも autocommit と一致する。
@@ -387,7 +381,7 @@ fn unqualified_alter_resolves_to_the_schema_table_only() {
     );
 }
 /// 既存の ENUM 型の列（autocommit で作成済み）への `DROP COLUMN`・`SET DEFAULT` は、write txn の表スキーマに
-/// 埋め込まれた型定義を読み、autocommit と同じ結果になる（Issue #3747。ENUM 型の列の追加は #3714）。
+/// 埋め込まれた型定義を読み、autocommit と同じ結果になる（Issue #3747）。
 #[test]
 fn existing_enum_column_alters_match_autocommit() {
     let make = |core: &EngineCore| {

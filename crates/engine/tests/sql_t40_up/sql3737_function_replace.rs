@@ -425,7 +425,7 @@ fn replace_privileges_match_a_tx_without_ddl() {
 /// 7: DROP FUNCTION の後の UPDATE・DELETE は、置換の有無にかかわらず固定文言の `0A000`（権限・ポリシー・ロール・トリガの
 /// DDL と同じ。`sql3737_boundary_texts.rs` の `statements_after_trigger_privilege_role_and_schema_ddl_stay_closed` は
 /// CREATE TRIGGER・GRANT・CREATE ROLE・CREATE SCHEMA を固定する）。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn drop_function_keeps_following_dml_closed() {
     let want = "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";

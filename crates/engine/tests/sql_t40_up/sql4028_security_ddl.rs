@@ -221,7 +221,7 @@ fn update_of_a_column_added_in_the_same_tx_is_accepted() {
 }
 
 /// 後続の非 DDL 文は従来どおり固定文言の `0A000`。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn later_statements_stay_guarded() {
     let (core, _g) = world("sql4028-guarded");

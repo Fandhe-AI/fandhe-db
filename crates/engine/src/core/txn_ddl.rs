@@ -300,35 +300,34 @@ fn map_set_schema_target_missing(e: crate::catalog::CatalogError) -> SqlSurfaceE
 
 /// SCHEMA 配下の表への `ALTER TABLE` のうち Tx 内で受理する形か（Issue #3747。SQL-80・TABLE-27 のポインタ）。
 ///
-/// 正の許可リストで、列単位のアクション（`DROP EXPRESSION` を含み、ENUM 型の列の追加を除く。SERIAL・IDENTITY は Issue #4027）・単独の制約の追加・
-/// 単独の `RENAME COLUMN`・非 ENUM の `ALTER COLUMN TYPE`（Issue #4024）・単独の `RENAME TO`・
-/// `DROP CONSTRAINT`（Issue #4025）だけを受理する。`SET SCHEMA` は専用の入口が先に受理する（Issue #4026）ため
-/// ここでは到達しない。ENUM 型への変更は偽（固定文言の `0A000`。
-/// 受け皿は ENUM 型の列が #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
+/// 正の許可リストで、列単位のアクション（`DROP EXPRESSION`・ENUM 型の列の追加を含む。SERIAL・IDENTITY は Issue #4027）・
+/// 単独の制約の追加・単独の `RENAME COLUMN`・`ALTER COLUMN TYPE`（ENUM 型名を含む）・単独の `RENAME TO`・
+/// `DROP CONSTRAINT` だけを受理する。`SET SCHEMA` は専用の入口が先に受理するためここでは到達しない。
+/// `alter_table_in_txn_target` の `Some` を流用しない。
 fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;
     fn column_action(a: &A) -> bool {
-        match a {
-            A::AddColumn(c) => !sql_type_may_name_enum(&c.column_type),
-            A::DropColumn(_)
-            | A::AlterColumnSetNotNull(_)
-            | A::AlterColumnDropNotNull(_)
-            | A::AlterColumnSetDefault(_)
-            | A::AlterColumnDropDefault(_)
-            | A::AlterColumnDropExpression(_) => true,
-            _ => false,
-        }
+        matches!(
+            a,
+            A::AddColumn(_)
+                | A::DropColumn(_)
+                | A::AlterColumnSetNotNull(_)
+                | A::AlterColumnDropNotNull(_)
+                | A::AlterColumnSetDefault(_)
+                | A::AlterColumnDropDefault(_)
+                | A::AlterColumnDropExpression(_)
+        )
     }
     match stmt {
         A::Multiple(m) => m.actions.iter().all(column_action),
         A::AddUnique(_) | A::AddPrimaryKey(_) | A::AddCheck(_) | A::AddForeignKey(_) => true,
         A::RenameColumn(_) | A::RenameTable(_) | A::DropConstraint(_) | A::SetSchema(_) => true,
-        A::AlterColumnType(c) => !sql_type_may_name_enum(&c.column_type),
+        A::AlterColumnType(_) => true,
         other => column_action(other),
     }
 }
 
-/// `ALTER TABLE` が参照する SCHEMA 配下の依存先（外部キーの参照先・`DEFAULT nextval` の SEQUENCE）のキーのうち、
+/// `ALTER TABLE` が参照する SCHEMA 配下の依存先（外部キーの参照先・`DEFAULT nextval` の SEQUENCE・ENUM 型）のキーのうち、
 /// 異なる `schema_id` ごとの代表キー（記述順。Issue #3747）。
 fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> Vec<String> {
     use crate::sql::allowlist::{InsertLiteral, ValidatedAlterTable as A};
@@ -338,9 +337,22 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
                 out.push(name.as_str());
             }
         };
+        // ENUM 型名（配列の要素を含む）。型の SCHEMA の生存・USAGE も write txn で判定し直す。
+        fn enum_name(ty: &crate::sql::ddl_column_type::SqlColumnTypeName) -> Option<&str> {
+            use crate::sql::ddl_column_type::SqlColumnTypeName as T;
+            match ty {
+                T::Enum(n) => Some(n.as_str()),
+                T::Array { elem, .. } => enum_name(elem),
+                _ => None,
+            }
+        }
         match a {
             A::Multiple(m) => m.actions.iter().for_each(|c| collect(c, out)),
-            A::AddColumn(c) => seq(&c.default, out),
+            A::AddColumn(c) => {
+                seq(&c.default, out);
+                out.extend(enum_name(&c.column_type));
+            }
+            A::AlterColumnType(c) => out.extend(enum_name(&c.column_type)),
             A::AlterColumnSetDefault(c) => seq(&c.default, out),
             A::AddForeignKey(c) => out.push(c.foreign_key.parent_table()),
             _ => {}
@@ -435,8 +447,9 @@ pub(super) fn post_ddl_explain_dml_allowed(d: &crate::sql::explain_dml::ExplainD
         ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
         ExplainDml::UpdateFrom(v) => explain_dml_sources_are_tables(&v.sources),
         ExplainDml::DeleteUsing(v) => explain_dml_sources_are_tables(&v.sources),
-        // `MERGE` は元が実表の形だけ受理する（部分クエリの元は #3691）。ビュー対象・ビュー元は構文で区別できないが、
-        // `check_view_read_shape` が EXPLAIN 系のビューを読む形を先に閉じる（受け皿は #3691）。
+        // `MERGE` は元が表名の形だけ受理する（部分クエリの元は #3691）。ビュー元・ビュー対象は構文で区別できないが、
+        // `check_view_read_shape` が EXPLAIN 系のビューを読む形を先に閉じ、束縛後の検査（多重防御）も固定文言の
+        // `0A000` で閉じる（受け皿は #3691）。
         ExplainDml::Merge(v) => {
             matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
         }
@@ -491,8 +504,7 @@ fn explain_allowed_after_ddl_inner(
     }
 }
 
-/// 列型の構文木が ENUM 型名（別名・配列の要素を含む）を指しうるか（Issue #3609）。型名の解決が確定済み
-/// カタログに残る `ALTER TABLE` を、同じ Tx で SCHEMA 配下の型を作った後に拒否するための判定。
+/// 列型の構文木が ENUM 型名（別名・配列の要素を含む）を指しうるか。
 fn sql_type_may_name_enum(ty: &crate::sql::ddl_column_type::SqlColumnTypeName) -> bool {
     use crate::sql::ddl_column_type::SqlColumnTypeName as T;
     match ty {
@@ -504,7 +516,7 @@ fn sql_type_may_name_enum(ty: &crate::sql::ddl_column_type::SqlColumnTypeName) -
     }
 }
 
-/// `ALTER TABLE` のアクションが ENUM 型の列型を持つか（`Multiple` の子を含む。Issue #3609）。
+/// `ALTER TABLE` のアクションが ENUM 型の列型を持つか（`Multiple` の子を含む）。照合の根拠が無い経路の安全弁が使う。
 fn alter_table_uses_enum_type(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;
     match stmt {
@@ -711,7 +723,7 @@ fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS（Issue #4036）も受理する。`CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
-/// （受け皿は #3713、残りは意図的な拒否。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
+/// （関数は #3533、残りは #3533 の残件。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// 定数 SELECT は、共有 write txn から SCHEMA の実在を引いて受理する（Issue #4037）。
 /// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリの閉鎖は [`check_prepared_portal_after_ddl`] が担い、`COPY` は許可リストを通さず `check_post_ddl_copy` で判定する。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
@@ -783,7 +795,7 @@ pub(super) fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
 /// `Policy` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4150）。ポリシーの適用点は write txn を読む
 /// （`policy_write_txn_tests`）ため、読み取り・DML・EXPLAIN・COPY はそれで判定される。確定済みカタログや独自の
 /// read txn を読む形（CTAS・結合 DML・`MERGE`・データ変更 CTE・SEQUENCE 関数・一時表の経路等）は固定文言の `0A000`
-/// のまま（受け皿は #4155）。DDL・Tx 制御・`SET`/`SHOW` は従来どおり受理する。
+/// のまま（#3533 の残件。「#4155 の整理記録」）。DDL・Tx 制御・`SET`/`SHOW` は従来どおり受理する。
 fn policy_marks_allow(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
     ddl_control_or_session_allowed(parsed) || schema_usage_only_allows(session, parsed, temp_routed)
 }
@@ -818,7 +830,7 @@ fn ddl_control_or_session_allowed(parsed: &ParsedSql) -> bool {
 /// `ddl_acl_catalog_only`（印が 3 種別の部分集合で他の DDL なし）のときだけ、[`schema_usage_only_allows`] が列挙する形
 /// （読み取り・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系）を受理する。解決器・USAGE・表の ACL・
 /// 関数 EXECUTE・COPY の宛先・ロールの閉包・所有者は同じ write txn を読む（`ddl_acl_writer_wired`）。
-/// `SET ROLE`・ビュー経由の書き込み・DO・列挙外の形と他種別との混在（受け皿は #4155）は固定文言の `0A000`。
+/// ビュー経由の書き込み・DO（意図的な拒否）と、`SET ROLE`・列挙外の形・他種別との混在（#3533。「#4155 の整理記録」）は固定文言の `0A000`。
 fn acl_catalog_marks_allow_in(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -832,7 +844,7 @@ fn acl_catalog_marks_allow_in(
 /// `Trigger` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4153。SQL-80・TABLE-45 のポインタ）。
 /// `ddl_trigger_only`（印がちょうど `{Trigger}`）のときだけ、[`schema_usage_only_allows`] が列挙する形を受理する。
 /// 発火計画・NOT NULL の延期判定は write txn のトリガ定義を読む。ビュー経由の書き込み・DO・列挙外の形と
-/// 混在（受け皿は #4155）は固定文言の `0A000`。
+/// 混在（#3533 の残件。「#4155 の整理記録」）は固定文言の `0A000`。
 fn trigger_marks_allow_in(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -846,7 +858,7 @@ fn trigger_marks_allow_in(
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
 /// 受理する形の許可リスト。解決器・`search_path`・ACL は write txn から引く（`EngineCore::schema_usage_writer`）。
 /// 列挙外（結合 DML・データ変更 CTE・CTAS・`setval`・一時表の経路・ルーチン呼び出し・カーソル等）は既定で `false`
-/// （従来の guarded の許可リストで判定される。受け皿は #3713）。拡張クエリも [`usage_only_extended_allows`] で同じ形だけ受理する（Issue #4040）。
+/// （従来の guarded の許可リストで判定される）。拡張クエリも [`usage_only_extended_allows`] で同じ形だけ受理する（Issue #4040）。
 fn schema_usage_only_allows(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
     if temp_routed {
         return false;
@@ -1029,7 +1041,7 @@ pub(super) fn check_post_ddl_statement(
         // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SCHEMA 配下や改名先が
         // 確定済みの `RENAME TO`・他の `RENAME`。受け皿は #3693）だけ拒否する。`DROP SEQUENCE`・RESTART の無いオプション変更は
         // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（意図的な拒否）の間だけ拒否する。
-        // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。受け皿は #3713）。
+        // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。#3533 の残件）。
         ParsedSql::SequenceFunction(_) => {
             !removed
                 && (!schema_changed || added_only)
@@ -1091,8 +1103,9 @@ pub(super) fn check_post_ddl_statement(
             !removed && (!schema_changed || added_only) && joined_dml_shape_allowed(session, parsed)
         }
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
-        // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
-        // `resolve_from`）が持つ多重防御。ビュー対象は Issue #3976 で束縛が受理する。内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
+        // （単純形ビューも `Table`）ため、種別の最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
+        // `resolve_from`）が持つ。元の単純形ビューは Issue #3973、ビュー対象は Issue #3976 で受理し、ビュー対象とビュー元の組・
+        // 内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
         // Issue #3981 で実行本体に任せた（事前拒否しない）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(_) => {
@@ -1181,7 +1194,7 @@ pub(super) fn check_post_ddl_copy(
     if !guarded_marks_all_wired(txn) && !txn.ddl_schema_usage_only() {
         return Err(after_guarded_ddl_unsupported());
     }
-    // 権限・ロール・所有者は、印がその 3 種別だけで、一時表を参照しない永続の `COPY`（両方向）だけ受理する（混在は #4155）。
+    // 権限・ロール・所有者は、印がその 3 種別だけで、一時表を参照しない永続の `COPY`（両方向）だけ受理する（混在は #3533 の残件）。
     if txn.guarded_marks().intersects(ACL_CATALOG_KINDS)
         && !(txn.ddl_acl_catalog_only() && is_persistent)
     {
@@ -1416,6 +1429,17 @@ pub(super) fn check_extended_execute_after_ddl(
             ))
         };
     }
+    // 照合の根拠が無い文は、同じ Tx で SCHEMA 配下の ENUM 型を作った後の ENUM 型つき `ALTER TABLE` を閉じる
+    // （型名が確定済みカタログで書き換わっていて、同名の別の型を指しうる。固定文言。名前・存在を含めない）。
+    if txn.ddl_schema_types_created() {
+        if let ParsedSql::AlterTable(stmt) = inner {
+            if alter_table_uses_enum_type(stmt) {
+                return Err(SqlSurfaceError::transaction_feature_not_supported(
+                    "ALTER TABLE with an ENUM column type is not supported after creating a type inside a schema in a transaction block yet",
+                ));
+            }
+        }
+    }
     // Issue #3746: SCHEMA 配下の表を DROP した Tx も、未修飾名の再解決が `public` の同名の表へ向きうるため全面的に閉じる。
     if txn.ddl_schema_relations_dropped() {
         return check_after_schema_relation_dropped(inner);
@@ -1459,7 +1483,7 @@ pub(super) fn extended_after_ddl_needs_acl(session: &SessionState) -> bool {
 }
 
 /// DDL を積んだ Tx で、ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）の拡張クエリが
-/// 確定済みカタログの ACL を引く文を拒否する（Issue #3551・D7・#3744。ACL の対象の拒否は意図的な拒否で、`docs/design/explicit-transaction.md` の「#3818 の実装記録」。その他の受け皿は #3533）。
+/// 確定済みカタログの ACL を引く文を拒否する（Issue #3551・D7・#3744。ACL の対象の拒否は #3533 の残件で、`docs/design/explicit-transaction.md` の「#3818 の実装記録」。その他の受け皿は #3533）。
 /// 同じ Tx で作った表・変えたスキーマを確定済みカタログの権限判定が知らず、古い判定で通す経路を作らない
 /// （fail-closed）。DDL・Tx 制御・`SET`/`SHOW` は通す。所有者相当の主体（権限ゲートが ACL を引かない）・
 /// ACL を検査しないセッション・DDL を積んでいない Tx では何もしない。
@@ -1893,9 +1917,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -1961,9 +1988,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -2039,9 +2069,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -2264,9 +2297,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -2537,19 +2573,10 @@ impl EngineCore {
                     ));
                 };
                 // Issue #3747: SCHEMA 配下の表は正の許可リストの形だけ受理する（writer を取る前に固定文言の `0A000`。
-                // 対象の有無で応答を変えない。受け皿は ENUM 型の列が #3714・列アクション以外の複数アクションが #3533）。
+                // 対象の有無で応答を変えない。受け皿は列アクション以外の複数アクションが #3533）。
                 let in_schema = is_schema_key(table_name);
                 if in_schema && !schema_alter_shape_allowed(stmt) {
                     return Err(schema_scoped_ddl_unsupported());
-                }
-                // Issue #3609: この Tx で SCHEMA 配下の ENUM 型を作った後は、`ADD COLUMN`・`ALTER COLUMN TYPE` の
-                // 型名が確定済みカタログで解決され、同じ Tx の型を見落として別の型（`public` の同名）へ黙って
-                // 解決されうる。ENUM 型の列型を持つ形は writer を取る前に固定文言の `0A000` にする
-                // （fail-closed。名前・存在を含めない。受け皿は #3621・#3533）。
-                if txn.ddl_schema_types_created() && alter_table_uses_enum_type(stmt) {
-                    return Err(SqlSurfaceError::transaction_feature_not_supported(
-                        "ALTER TABLE with an ENUM column type is not supported after creating a type inside a schema in a transaction block yet",
-                    ));
                 }
                 txn.ensure_writer(ctx)?;
                 if in_schema {
@@ -2988,12 +3015,14 @@ fn view_read_shape_allowed(
         ParsedSql::ExplainInsert(t) => insert_ok(t, false),
         ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
         ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
-        // Issue #3976: 対象がビューで元が非ビューの実表の `MERGE` だけ開く（`expanded` は文全体で 1 つの印のため、
-        // 元のビュー〔#3973〕・部分クエリの元は閉じたまま）。ビューの形の判定は束縛が持つ。
-        ParsedSql::Merge(v) => {
-            is_view(v.target.table())
-                && matches!(&v.source, crate::sql::allowlist::MergeSource::Table(rel) if !is_view(rel.table()))
-        }
+        // Issue #3973・#3976: `MERGE` は元が表名の形で、対象と元のちょうど一方だけがビューの形を開く（`expanded` は文全体で
+        // 1 つの印のため、ビュー対象とビュー元の組・部分クエリの元は閉じたまま。ビューの形の最終判定は束縛が持つ）。
+        ParsedSql::Merge(v) => match &v.source {
+            crate::sql::allowlist::MergeSource::Table(rel) => {
+                is_view(v.target.table()) != is_view(rel.table())
+            }
+            _ => false,
+        },
         ParsedSql::ViewInsert(v) => v.post_ddl_checked(),
         ParsedSql::ViewUpdate(v) => v.post_ddl_checked(),
         ParsedSql::ViewDelete(v) => v.post_ddl_checked(),
