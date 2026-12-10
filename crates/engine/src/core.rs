@@ -83,6 +83,9 @@ mod txn_ddl_objects;
 mod txn_matview_ddl;
 mod txn_security_ddl;
 
+// 拡張クエリの Bind の段の `ON CONFLICT (列)` 索引推論（SQL-49・WIRE-16）。
+mod conflict_bind_check;
+
 // INSERT ... SELECT の実行本体（SQL-51・Issue #1733）。
 mod insert_select_exec;
 

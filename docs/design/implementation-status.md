@@ -3489,10 +3489,23 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - `make ci` のターゲット別: `lint-md`・`lint-yaml`・`lint-commits`・`fmt-check`・`rejection-pin-check`・`scripts-test`・`core-api-check`・`sort-determinism-check`・`deny` は pass。`lint-editorconfig` は実行環境で ec バイナリを取得できず未検証。`lint`・`test`・`test-default-build`・`crash-test*`・`change-log-oracle`・`tmp-leak-check`・`simd-codegen-check` は docs のみの変更で時間上限（600 秒）に収まらないため未検証（PR の CI で補う）。
 - コード・テスト・注記の変更なし。依存・`unsafe`・公開 API・CI 構成の変更なし。
 
+### #3933 拡張クエリの `ON CONFLICT (列)` の索引推論を Bind の段で返す（SQL-49・SQL-80・WIRE-16 のポインタ。親 #3533）
+
+- 判断: PG17 と同じ Bind の段にそろえた。理由と読み取り源の規則・行列は `docs/design/sql-upsert.md`「Issue #3933 追記」、#3853 の記録への後続注記は `docs/design/explicit-transaction.md`。
+- 変更: `EngineCore::check_conflict_inference_at_bind`（inherent 関数の追加のみ。trait 不変）と wire の Bind の呼び出し。Execute の判定は残す。
+- テスト: `sql3933_bind_on_conflict_inference`（engine）、`sql3933_extended_on_conflict_bind_stage`（wire）。`sql3740_txn_drop_constraint` の 2 テストは Bind の段だけを許す形へ締めた。
+- 依存・`unsafe`・CI 構成の変更なし。PG17 実機での追加照合は未検証。
+- 対象外: 未知列の推論対象は `42P10` のまま（PG17 は `42703`。`sql-upsert.md` の Issue #1707 追記で記録済みの差）。
+
 ### #3784 DDL 済みの Tx で消した名前の同じ種類の作り直しの後の参照を受理する（SQL-80 のポインタ。親 #3693）
 
 - 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
 - テスト: engine の `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`・`sql3784_inherit`。記録: `docs/design/explicit-transaction.md`「#3784 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う取り直し・改名絡みは #3693、自動名は #3785、matview は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。
+
+### #3800 採番方式の表への `ADD COLUMN id ...`（SERIAL 系を含む）を受理する（SQL-80・TABLE-23・TABLE-24 のポインタ）
+
+- 構文段の `id` の予約を実行段へ移し、従来方式・移行済みの表だけ `42601`、採番方式の表は通常の列として受理する。カタログ層にも最下層ガード。判定は権限・存在確認の後（権限なしは `42501`）。
+- テスト: engine `sql3800_add_column_id_serial`。記録: `docs/design/explicit-transaction.md`「#3800 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: IDENTITY の埋め戻しの差は #3711・#3712。PG17 の実機照合は未実施。
 
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
