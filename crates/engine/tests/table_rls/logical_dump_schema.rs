@@ -21,14 +21,22 @@ use engine::storage::{Storage, Visibility};
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
-/// `PASSWORD '...'` の文字列リテラル（SCRAM verifier など乱数を含む値）を `PASSWORD ''` に置き換える。
-/// 越境検査の対象文字列を作る前処理で、base64 の verifier に他テナントの名前が偶然現れても誤検知しないようにする。
+/// `CREATE ROLE ... PASSWORD 'SCRAM-SHA-256$...'` の SCRAM verifier の値だけを `PASSWORD ''` に置き換える。
+/// 越境検査の対象文字列を作る前処理で、乱数を含む base64 の verifier に他テナントの名前が偶然現れても誤検知しないようにする。
+/// `LEGACY PASSWORD` の旧形式ハッシュなど、それ以外の値は残し、他テナントの資格情報の漏えいを検出できるようにする。
 /// 引用符の二重化（`''`）はリテラルの内側として扱う。
 fn strip_password_literals(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut rest = sql;
-    while let Some(pos) = rest.find("PASSWORD '") {
+    // 取り除くのは乱数を含む SCRAM verifier の値だけ。`LEGACY PASSWORD` の旧形式ハッシュなどは越境検査の対象に残す。
+    const HEAD: &str = "PASSWORD 'SCRAM-SHA-256$";
+    while let Some(pos) = rest.find(HEAD) {
         let head_end = pos + "PASSWORD '".len();
+        if rest[..pos].ends_with("LEGACY ") {
+            out.push_str(&rest[..head_end]);
+            rest = &rest[head_end..];
+            continue;
+        }
         out.push_str(&rest[..head_end]);
         let body = &rest[head_end..];
         let bytes = body.as_bytes();
@@ -47,8 +55,11 @@ fn strip_password_literals(sql: &str) -> String {
         }
         match close {
             Some(c) => rest = &body[c..],
-            // 閉じていないリテラルは残りすべてを値として落とす（検査対象から外す側）。
-            None => rest = "",
+            // 閉じていないリテラルは取り除かずに残す（検査対象から外さない側）。
+            None => {
+                out.push_str(body);
+                rest = "";
+            }
         }
     }
     out.push_str(rest);
