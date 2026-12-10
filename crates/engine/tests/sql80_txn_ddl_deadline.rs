@@ -261,6 +261,7 @@ fn writer_wait_is_cut_by_the_transaction_remaining_time() {
     );
     tx(&core, &mut holder_session, &mut holder, "ROLLBACK").expect("rollback holder");
 }
+
 const CTAS_OP: &str = "CREATE TABLE dst AS SELECT id, k FROM t USING OPERATION_ID 'ctas-op'";
 
 /// `dst` が無く、台帳も残っていない（同じ CTAS が新しい Tx で通る）ことを確かめる。
