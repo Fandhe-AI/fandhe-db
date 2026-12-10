@@ -6119,7 +6119,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **関数 DDL との同居（P0）**: `renamed_acl_writer` は関数 DDL と同居すると `None`（確定済みカタログの ACL）を返す。ACL を write txn で引く印（作り直し・`RENAME TO`・`RENAME COLUMN`）と関数 DDL が同じ Tx に入ると旧 ACL（列 ACL を含む）が新しいオブジェクト・同名の新しい列へ効いたため、`acl_writer_marks_with_function_ddl`（`renamed_acl_writer` と同じ印の式を共有）で後続文（`COPY` を含む）と Describe を固定文言の `0A000` に閉じた（Tx 制御・セッション変数の `SET`/`SHOW` は許す。`SET ROLE`・`RESET ROLE` は閉じる）。`has_function_ddl` は `ROLLBACK TO` で戻らないため、関数 DDL を取り消した後も閉じたままになる（安全側の制限。DDL の前の savepoint へ戻せば作り直しの印は戻り、旧定義のとおり読める）。`sql3784_fnmix` で固定。
 - **既知の別件**: 同じ Tx の `ALTER TABLE ... DROP COLUMN a` → `ADD COLUMN a` の後、旧列 `a` の列 ACL が新しい列へ効く（autocommit の世界では `42501`）。関数 DDL が無くても起き、`origin/main` にも同じ挙動がある（この PR の変更とは独立）。受け皿は PR の対象外節に記す。
 - **型**: `CREATE TYPE`・`DROP TYPE` は従来どおり `removed` を立てず（#3781 の経路で受理）、`recreated` も立てない。エンジンに型の ACL・所有者は無く（`GRANT ... ON TYPE` は `0A000`）、引き継ぐ旧 USAGE が存在しない。同じ Tx の `DROP TYPE` → `CREATE TYPE` の後は write txn の型定義だけが効く（`sql3784_inherit` で固定）。
-- **既知の差・対象外**: 暗黙 Tx・psql 形・COPY・EXPLAIN の入口の網羅と `search_path` の固定は #4196、中断（`57014`）と世代キャッシュは #4197、DDL の前に Bind した portal は #3697、残る拒否（種類の違う取り直し等）は #3693。PG17 の実機照合は未実施。
+- **既知の差・対象外**: 暗黙 Tx・psql 形・COPY・EXPLAIN の入口の網羅と `search_path` の固定は #4196 で固定済み、中断（`57014`）と世代キャッシュは #4197、DDL の前に Bind した portal は #3697、残る拒否（種類の違う取り直し等）は #3693。PG17 の実機照合は未実施。
 
 - **カタログの読み取り箇所（`recreated` の Tx）**:
 
@@ -6165,6 +6165,27 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - 採番規則は #3605 のまま（テナントごとに START から、行キー順）。NoSQL の `alter_table.add_column` も同じ入口。
 - テスト: `sql3800_add_column_id_serial`（autocommit・Tx の COMMIT／ROLLBACK／SAVEPOINT・複数アクション・3 テナント）。
 - 対象外: `ADD COLUMN ... IDENTITY` の PG17 との差（#3711・#3712）、採番方式の表の `id` 列の DROP／RENAME／TYPE の予約解除。PG17 の実機照合は未実施。
+
+## #4196 の実装記録
+
+作り直した名前への参照の入口の網羅と `search_path`（SQL-80 のポインタ。親 #3693）。
+
+- **結果**: 暗黙 Tx・psql 形・簡易クエリの `COPY FROM`／`COPY TO`・`EXPLAIN`（`ANALYZE` を含む）・`search_path = public, s` のどの入口でも、作り直した名前（表・ビュー・SEQUENCE・消したビュー名の索引）への参照は比較対象の世界と一致した。fail-open は見つからず、src は変更していない。
+- **比較対象の世界**: 同じ DDL を autocommit で先に確定させ、DDL を積まない Tx で同じ文を流す。明示 Tx に積む世界・暗黙 Tx（複数文メッセージ）に積む世界と、簡約表示と確定後の状態を比べ、先頭の応答（SQLSTATE・件数・行）は絶対値でも固定する。`EXPLAIN ANALYZE` の経過時間だけは数値を伏せて比べる。
+- **入口と種類**:
+
+| 入口 | 受理 | 拒否（SQLSTATE） |
+| ---- | ---- | ---------------- |
+| 暗黙 Tx・明示 Tx の文 | 新しい列・新しい定義の読み書き、`nextval` は新しい START から | 旧列 `42703`、新しい CHECK `23514`、索引に取られたビュー名 `42P01` |
+| `COPY FROM`・`COPY TO` | 新しい列への取り込み・走査 | 旧列 `42703`、ビューへの `COPY FROM` `42P01` |
+| `EXPLAIN`（`ANALYZE` を含む） | 新しい定義で解決 | 旧列 `42703`、索引に取られたビュー名 `42P01`。確定済みの旧定義では解決しない |
+
+- **暗黙 Tx の失敗**: メッセージ全体が戻り、旧定義・旧行・旧ビュー・旧 SEQUENCE が確定済みカタログに残る。続く autocommit は旧定義のとおり読める。明示 Tx は失敗した段の文言が一致する。
+- **`search_path = public, s`**: 未修飾の作成先は public で、作り直しの印を立てて受理される。未修飾の `t` は作り直した `public.t` に解決し、後順位の `s.t` は読みも書きもされない（Tx の中でも COMMIT の後でも 1 行のまま）。
+- **portal**: DDL の前に Parse・Bind して後に Execute する形は #3822 の固定文言の `0A000`（Tx は `Failed`、行を残さない。意図的な差）。Parse だけ DDL の前の形は、観測した結果（表・ビューの旧列は `42703`、索引に取られた名前は `42P01`、SEQUENCE は新しい START）を固定し、旧定義を返さない。
+- **3 テナント**: bob・carol が同じキーの行・同名の SCHEMA `s` と `s.t` を持っても、alice の応答は変わらず、bob・carol の確定済みの状態は前後で変わらない。wire では 3 接続で psql 形・複数文メッセージ・COPY・EXPLAIN・portal・`search_path` を固定した。
+- **テスト**: engine の `sql4196_entries`・`sql4196_portal`・`sql4196_scope`（部品は `sql4196_common`）、wire の `sql4196_txn_recreate_entries`。
+- **対象外**: 中断（`57014`）と世代キャッシュは #4197。PG17 の実機照合は未実施。
 
 ## #3798 の実装記録（`SELECT nextval('<名>')` の単独形の受理。SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
