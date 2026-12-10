@@ -3565,6 +3565,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - CI: rust-ci と test-bundles の clippy はどちらも `--all-features` で、既定 feature の clippy は CI に無い。
 - テストのみの変更。本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: CI へ既定 feature の clippy を足すこと（別 Issue。起票はユーザー承認待ち）。GPU バッチ検索の挙動の変更は対応しない。
+
 ### Issue #3787: DDL 済みの Tx の `removed` 印の残る形の棚卸しと注記の整理（SQL-80）
 
 - 変更: `removed` の doc・コメントを実装に揃え、`tracked: … #3693` の注記 78 行を open の受け皿（#3533）へ付け替えた。本番の判定は変更なし。
