@@ -248,7 +248,8 @@ SQL-17・SQL-18・SQL-20・SQL-32）。契約の詳細は spec を正とし、�
   Issue #3178 で受理済み。親の存在検査は #3179、連鎖・遅延検査は #3180 で対応済み）。主キーを持たない
   採番方式の親への列省略 FK は PG と同じ `42830`。
 - **ALTER**: 採番方式の表でも `ALTER TABLE` の `id` 列そのもの（DROP／RENAME／TYPE／`ADD PRIMARY KEY (id)`）は構文段で
-  従来どおり拒否する（対象外）。ADD は #3800 で受理（従来方式・移行済みの表だけ実行段で `42601`）。`CREATE TABLE` で宣言した `id` は通常の列。
+  従来どおり拒否する（対象外。採番方式の表の `id` 列への DROP／RENAME／ALTER COLUMN TYPE の受理は #4209）。ADD は #3800 で受理（従来方式・移行済みの表だけ実行段で `42601`。疑似列 `id` を隠す列を作らせない fail-closed の安全弁）。
+  `ADD COLUMN` の `tenant_id`・`visibility` は RLS 内部列を隠す列を作らせないため、`check`・`constraint` は `CREATE TABLE` で再現できない列を ALTER 経由で作らせないため、いずれも構文段で `42601`。`CREATE TABLE` で宣言した `id` は通常の列。
 - **DDL のゲート**: カタログ・制約・ALTER の内部処理は `require_table_schema_write_any_identity`（方式を問わない）を使い、
   id 指定の書き込み API だけが `require_table_schema_write`（ゲートあり）を使う。
 - **テスト**: `tests/table23_no_implicit_id.rs`（PK なし表・`id` 列宣言・`SELECT *`・RETURNING・UPSERT・COPY・ビュー・マテビュー・

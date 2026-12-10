@@ -16646,7 +16646,7 @@ impl<'a> Parser<'a> {
                 // 無視）は `parse_create_table_column` と同じく構文段で拒否する（RLS 内部列を隠す列や
                 // `CREATE TABLE` で再現できない列を作らせない。fail-closed）。
                 // `id` は行識別方式に依存するため構文段では通し、実行段（`sql::ddl`）が権限・存在確認の後に
-                // 従来方式・移行済みの表だけ 42601 で拒否する（#3800。存在オラクルにならない順序）。
+                // 従来方式・移行済みの表だけ 42601 で拒否する（存在オラクルにならない順序）。
                 if column_name.eq_ignore_ascii_case("tenant_id")
                     || column_name.eq_ignore_ascii_case("visibility")
                     || column_name.eq_ignore_ascii_case("check")

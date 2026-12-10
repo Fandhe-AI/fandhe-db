@@ -3,11 +3,13 @@
 //!
 //! `id` は従来方式・移行済みの表だけ実行段で 42601 になり、採番方式の表では通常の列として受理される。
 
+use engine::catalog::ColumnType;
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
-use engine::sql::exec::Cell;
+use engine::sql::ddl::{AlterTableAction, AlterTableOutcome};
+use engine::sql::exec::{Cell, ColumnMeta};
 use engine::sql::mode::SessionState;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
@@ -180,6 +182,16 @@ fn tx_commit_rollback_and_savepoints() {
         panic!("select expected")
     };
     assert_eq!(r.rows.len(), 3);
+    // Tx 内の値そのもの（k と id が 1・2・3。追加で入れた k=4 は ROLLBACK TO で消えている）。
+    let seen: Vec<(Option<i64>, Option<i64>)> = r
+        .rows
+        .iter()
+        .map(|row| (int_cell(row.cells.first()), int_cell(row.cells.get(1))))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![(Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(3))]
+    );
     step("ROLLBACK TO before").expect("rb before");
     assert_eq!(
         step("SELECT id FROM fill").expect_err("gone").wire_code(),
@@ -259,14 +271,26 @@ fn permission_and_existence_come_before_id_check() {
     assert_eq!(format!("{a:?}"), format!("{b:?}"));
 }
 
+fn add_column_outcome(table: &str, col: &str) -> SqlOutcome {
+    SqlOutcome::AlterTable(AlterTableOutcome {
+        table_name: table.to_string(),
+        action: AlterTableAction::AddColumn {
+            column_name: col.to_string(),
+        },
+    })
+}
+
+/// 他テナントの行の有無で `ALTER` の応答（表名・確定した変更内容。件数は持たない）も採番値も変わらない。
 #[test]
 fn tenants_are_independent() {
     let (core, _g) = new_core("sql3800-tenants");
     ok(&core, "alice", "CREATE TABLE fill (k INTEGER)");
     fill(&core, "alice", "fill", 3);
     fill(&core, "carol", "fill", 5);
-    let out = ok(&core, "carol", "ALTER TABLE fill ADD COLUMN id SERIAL");
-    assert!(matches!(out, SqlOutcome::AlterTable { .. }));
+    let carol = ok(&core, "carol", "ALTER TABLE fill ADD COLUMN id SERIAL");
+    assert_eq!(carol, add_column_outcome("fill", "id"));
+    let alice = ok(&core, "alice", "ALTER TABLE fill ADD COLUMN id SERIAL");
+    assert_eq!(alice, add_column_outcome("fill", "id"));
     for (t, n) in [("alice", 3), ("bob", 0), ("carol", 5)] {
         assert_eq!(
             ids(&core, t, "fill"),
@@ -274,4 +298,116 @@ fn tenants_are_independent() {
             "{t}"
         );
     }
+
+    // 他テナントの行が無い別 DB の alice の応答と、中身まで等しい。
+    let (solo, _g2) = new_core("sql3800-tenants-solo");
+    ok(&solo, "alice", "CREATE TABLE fill (k INTEGER)");
+    fill(&solo, "alice", "fill", 3);
+    let solo_out = ok(&solo, "alice", "ALTER TABLE fill ADD COLUMN id SERIAL");
+    assert_eq!(solo_out, alice);
+    assert_eq!(ids(&solo, "alice", "fill"), ids(&core, "alice", "fill"));
+}
+
+/// 足した列の型（engine の結果メタ。wire の型 OID の根拠）。SERIAL=int4(23)・BIGSERIAL=int8(20)・
+/// SMALLSERIAL=int2(21)。コマンドタグは wire 層が固定の `ALTER TABLE` を返す（応答は `AddColumn`）。
+#[test]
+fn added_serial_column_has_pg17_result_type() {
+    for (ty, want) in [
+        ("SERIAL", ColumnType::Integer),
+        ("BIGSERIAL", ColumnType::BigInt),
+        ("SMALLSERIAL", ColumnType::SmallInt),
+    ] {
+        let (core, _g) = new_core("sql3800-oid");
+        ok(&core, "alice", "CREATE TABLE fill (k INTEGER)");
+        fill(&core, "alice", "fill", 2);
+        let out = ok(
+            &core,
+            "alice",
+            &format!("ALTER TABLE fill ADD COLUMN id {ty}"),
+        );
+        assert_eq!(out, add_column_outcome("fill", "id"), "{ty}");
+        let r = core
+            .execute_sql(&ctx("alice"), "SELECT k, id FROM fill ORDER BY k LIMIT 10")
+            .expect("select");
+        assert_eq!(
+            r.columns.get(1),
+            Some(&ColumnMeta::Scalar {
+                name: "id".to_string(),
+                ty: want
+            }),
+            "{ty}"
+        );
+    }
+}
+
+/// 移行済み（`MigratedId`）の表でも従来方式と同じく 42601（疑似列 `id` を隠す列を作らせない）。
+#[test]
+fn migrated_table_rejects_add_column_id() {
+    let path = unique_db_path("sql3800-migrated");
+    let _g = CleanupGuard(path.clone());
+    {
+        let core = EngineCore::open(&path).expect("open");
+        core.execute_sql_in_session_legacy(
+            &ctx("alice"),
+            &mut ddl_session(),
+            "CREATE TABLE mt (body TEXT)",
+        )
+        .expect("legacy create");
+    }
+    let core = EngineCore::open(&path).expect("reopen migrates");
+    for sql in [
+        "ALTER TABLE mt ADD COLUMN id SERIAL",
+        "ALTER TABLE mt ADD COLUMN ID TEXT",
+        "ALTER TABLE mt ADD COLUMN IF NOT EXISTS id TEXT",
+        "ALTER TABLE mt ADD COLUMN x INTEGER, ADD COLUMN id SERIAL",
+    ] {
+        // intentional: docs/design/rowid-primary-key-separation.md
+        assert_eq!(code(&core, "alice", sql), "42601", "{sql}");
+        // Tx 内の経路も同じ。
+        let c = ctx("alice");
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        core.execute_sql_in_txn(&c, &mut session, &mut txn, "BEGIN")
+            .expect("begin");
+        let e = core
+            .execute_sql_in_txn(&c, &mut session, &mut txn, sql)
+            .expect_err(sql);
+        // intentional: docs/design/rowid-primary-key-separation.md
+        assert_eq!(e.wire_code(), "42601", "tx {sql}");
+    }
+    assert!(!column_present(&core, "mt", "x"));
+}
+
+/// Tx 内の経路（`apply_alter_action_in_txn`）でも、権限・存在の判定が `id` の判定より先に来る。
+#[test]
+fn tx_permission_and_existence_come_before_id_check() {
+    let (core, _g) = new_core("sql3800-tx-order");
+    ok(&core, "alice", "CREATE TABLE fill (k INTEGER)");
+    core.execute_sql_in_session_legacy(
+        &ctx("alice"),
+        &mut ddl_session(),
+        "CREATE TABLE lt (body TEXT)",
+    )
+    .expect("legacy");
+    let c = ctx("alice");
+    let tx_err = |session: &mut SessionState, sql: &str| {
+        let mut txn = core.new_session_transaction();
+        core.execute_sql_in_txn(&c, session, &mut txn, "BEGIN")
+            .expect("begin");
+        core.execute_sql_in_txn(&c, session, &mut txn, sql)
+            .expect_err(sql)
+    };
+    // 権限なし: 従来方式の表でも `id` の 42601 ではなく 42501。
+    for sql in [
+        "ALTER TABLE fill ADD COLUMN id SERIAL",
+        "ALTER TABLE lt ADD COLUMN id SERIAL",
+    ] {
+        let e = tx_err(&mut SessionState::default(), sql);
+        assert_eq!(e.wire_code(), "42501", "{sql}");
+    }
+    // 存在しない表: `id` でも他の列名でも応答が同じ。
+    let a = tx_err(&mut ddl_session(), "ALTER TABLE nope ADD COLUMN id SERIAL");
+    let b = tx_err(&mut ddl_session(), "ALTER TABLE nope ADD COLUMN zz SERIAL");
+    assert_eq!(a.wire_code(), "42P01");
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
 }
