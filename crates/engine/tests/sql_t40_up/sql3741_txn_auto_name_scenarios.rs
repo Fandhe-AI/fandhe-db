@@ -671,7 +671,7 @@ fn entries_are_accepted_after_retake_and_match_the_autocommit_world() {
 /// 残る `S`（6・7・9 列）は種類の違う明示名の取り直し・`DROP SEQUENCE` の後の `CREATE INDEX`・`RENAME` で、受け皿は #3693。
 /// 選ばなかった組: `RENAME` を消す側にする形（`removed` で、常に `S`。#3552 の既存テスト）。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn drop_side_by_retake_side_table() {
     const VICTIMS: [(&str, &[&str], &str); 6] = [
         (

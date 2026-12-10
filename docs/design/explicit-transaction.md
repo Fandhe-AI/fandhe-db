@@ -1782,9 +1782,11 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP TYPE`（`public` の ENUM。#3781） | 印なし（`CREATE TYPE` と同じ。型は関係と名前空間が別） |
 | `DROP TYPE`（SCHEMA 配下の ENUM。#4023） | 印なし（public と同じ。`IF EXISTS` の skip は印を戻す） |
 | `RENAME TO`（public の表・SEQUENCE の単独形で、改名先が確定済みカタログに無い。#3782） | `renamed`＋`dropped`（下の「#3782 の実装記録」） |
-| SCHEMA 配下や改名先が確定済みの `RENAME TO`・SCHEMA 配下の `RENAME COLUMN`（public の `RENAME COLUMN` は #3783 で `column_renamed`） | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
+| SCHEMA 配下や改名先が確定済みの `RENAME TO`・SCHEMA 配下の `RENAME COLUMN`（public の `RENAME COLUMN` は #3783 で `column_renamed`） | `removed`（従来どおり。受け皿 #3533。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る同じ種類の名前の作り直し | `recreated`（#3784。「#3784 の実装記録」） |
-| 同上で、種類の違う取り直し・改名済み・SCHEMA 配下・SERIAL の自動名の取り直し | `removed`（受け皿 #3693・#3785） |
+| 同上で、種類の違う取り直し・改名済み・SCHEMA 配下の取り直し、SCHEMA 配下・改名済み・matview 等の自動名の取り直し（結線済みの種類の自動名は `recreated`。#3785） | `removed`（受け皿 #3533） |
+| SCHEMA 配下の `DROP TABLE`・`DROP VIEW`・`DROP SEQUENCE`・`DROP INDEX`、`SET SCHEMA` | `removed`（SCHEMA 配下の DROP（`DROP INDEX` を除く）と `SET SCHEMA` は `schema_relations_dropped` も立つ。受け皿 #3533） |
+| 同じ Tx で消した名前を再利用する CTAS、既存のビューを置換するか消した名前を再利用する `CREATE OR REPLACE VIEW`、消した SEQUENCE/ビューの名前での `CREATE INDEX` | `removed`（新しい名前への作成は `removed` を立てない。受け皿 #3533） |
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
 - **`search_path`**: 同じ Tx で DROP 済みの表（重ね見が `Some(None)`）は `OverlayRelation::DroppedInWriteTxn` とし、存在判定は偽にする。後順位の SCHEMA の同名の表へ解決する（PG と同じ）。
@@ -3419,7 +3421,7 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 
 - **受理する形**: 対象に SCHEMA 配下の表（修飾名、または `search_path` で解決された未修飾名）を含む `DROP TABLE` を、明示 Tx・暗黙 Tx で受理する。1 表・複数・`public` との混在・`IF EXISTS`（全部不在・一部不在）・`RESTRICT`（`2BP01`）・`CASCADE`（ビュー・外部キー）・同じ Tx で作った表。結果・タグ・SQLSTATE・文言・COMMIT 後の各表の状態は、同じ文を autocommit で流した世界と一致する（テストで固定）。#3725 の「`DROP TABLE` は従来の `0A000`」は本 Issue で受理に変えた。
 - **判定順**（`EngineCore::execute_table_ddl_in_txn_inner` の `DropTable` の腕）: 一時表の振り分け → `require_ddl`（`42501`。カタログ読み取りより前）→ `ensure_writer` → SCHEMA ごとの再判定（`recheck_drop_table_schemas_in_write_txn`。#3725 の共通関数で生存と USAGE を write txn 上で判定し直す）→ matview を道連れにする `CASCADE` の事前拒否 → `mark_ddl_started` → 本体（`execute_drop_table_in_txn`。中断は #3810 の写像のまま `57014`）→ 印。事前判定は何も書かないため、失敗しても `ROLLBACK TO` で戻れる。
-- **所有者**: autocommit の `DropTable` の腕は DDL 権限（`require_ddl`）だけを要求し、表・SCHEMA の所有者ゲートを持たない。Tx 内でも足さず、autocommit に合わせる（Tx 内だけ権限を広げも縮めもしない）。受入基準の「所有者の再判定」は、DDL 権限と SCHEMA の USAGE の再判定で満たす。DDL 権限のあるセッションは所有者相当で ACL を引かないため、同じ Tx の `REVOKE` の後の `42501` は SQL 経由では観測できず、共通関数を直接呼ぶ単体テスト（`schema_recheck_tests.rs`）が固定する。 REVOKE の後の DDL は、DDL 権限が所有者相当のため引き続き SQL 経由では観測できない。名前解決（SELECT・DML・EXPLAIN・COPY）の側は #4041 で、所有者以外の REVOKE により固定した。
+- **所有者**: autocommit の `DropTable` の腕は DDL 権限（`require_ddl`）だけを要求し、表・SCHEMA の所有者ゲートを持たない。Tx 内でも足さず、autocommit に合わせる（Tx 内だけ権限を広げも縮めもしない）。受入基準の「所有者の再判定」は、DDL 権限と SCHEMA の USAGE の再判定で満たす。DDL 権限のあるセッションは所有者相当で ACL を引かないため、同じ Tx の `REVOKE` の後の `42501` は SQL 経由では観測できず、共通関数を直接呼ぶ単体テスト（`schema_recheck_tests.rs`）が固定する。REVOKE の後の DDL は、DDL 権限が所有者相当のため引き続き SQL 経由では観測できない。名前解決（SELECT・DML・EXPLAIN・COPY）の側は #4041 で、所有者以外の REVOKE により固定した。
 - **SCHEMA の不在**: `DropIndex` のような早期 return はしない。不在は USAGE を判定せずに本体へ渡す（整合したカタログでは消えた SCHEMA の表も消えており、本体の解決が autocommit と同じ `42P01` か `IF EXISTS` の skip を返す。複数対象のエラーの優先順位も一致する）。不在の SCHEMA に属する対象が write txn に残っていれば、書く前に内部エラー（fail-closed）。内部キーとして読めない名前も内部エラー。
 - **新しい印 `schema_relations_dropped`**: SCHEMA 配下の対象を含む DROP が成功し、全件 skip でなかったときに、`removed` と一緒に立てる（`dropped` は立てない）。混在・一部 skip も常に厳格側。理由: `search_path = s, public` で `s.t` を消すと、後続文の未修飾の `t` が `public.t` へ解決され、別の表を読み書きしうる（P0）。`removed` だけでは表・索引・VIEW・SEQUENCE・型・権限系の DDL が通るため、立っている間の受理は Tx 制御・セッション変数の `SET`/`SHOW` だけにする（固定文言の `0A000`。名前・存在・件数を含まない）。`check_post_ddl_statement`（簡易クエリ）・`check_extended_execute_after_ddl`（拡張 Execute）・`check_prepared_portal_after_ddl_inner`（portal。起動条件に印を追加）・`check_post_ddl_describe`（形によらず）・`check_post_ddl_copy` に結線した。`schema_relations_created` と違い `ROLLBACK TO` で戻す（`WriteMarks`。write txn の内容も同じ時点へ戻るため、戻しても解決は食い違わない。受入基準の「戻した後の積み直し」）。後続文の受理は #3693。
 - **matview を道連れにする `CASCADE`**: 閉包に matview が入る形は、印の前に固定文言の `0A000` で拒否する（`Storage::drop_tables_cascade_reaches_matview_in_txn`。読み取り専用で、本体と同じ `enumerate_drop_dependents_with` を中断確認つきで使う）。事後検査にしないのは、本体が書いた後の拒否だと Tx を基底へ戻すしかなくなるため。理由: autocommit の実体化・認可の扱い（#3632）と Tx 内の matview DDL（#3703）が未決で、先取りしない。`RESTRICT` と `conservative` な閉包は本体の `2BP01` に任せる。
@@ -3948,7 +3950,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **受理する形**: 修飾名（`s.t`）と `search_path` で解決した未修飾名（内部キー `#<id>.<name>`）の作成先。同じ Tx で SCHEMA 配下に作った表を読む CTAS も通る。
 - **判定順**: DDL 権限（`42501`）→ 作成先の検査 → DDL 済みで閉じる形の `0A000` → writer → SCHEMA 配下なら write txn 上の再判定（生存 → USAGE → CREATE。`recheck_schema_creation_in_write_txn`。`CREATE TABLE` の腕と共有）→ 台帳の事前照合 → 名前の確認 → 内側の検証 → 印 → 本体。再判定を台帳・名前より前に置くのは、消えた・権限の無い SCHEMA について台帳や表の有無を返さないため（台帳必須モードの `23502` にもならない）。
 - **印**: `Created` のときだけ `schema_relations_created` を立てる（`ROLLBACK TO` で戻らない安全側の印）。`LedgerOnly`・`Nothing`・既存名の経路では立てない。落とすと拡張クエリの Bind の再解決が `public` の同名の表へ向く fail-open になる。
-- **SQL 経由で観測できない範囲**: 同じ Tx の `GRANT`・`REVOKE` は `guarded` の印で CTAS を先に閉じ、DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。この反映は共通関数の単体テスト（`core/txn_ddl/schema_recheck_tests.rs`）で担保する（CTAS は同じ関数を呼ぶ）。別セッションの確定の反映は結合テストで固定する。 REVOKE の後の DDL は、DDL 権限が所有者相当のため引き続き SQL 経由では観測できない。名前解決（SELECT・DML・EXPLAIN・COPY）の側は #4041 で、所有者以外の REVOKE により固定した。
+- **SQL 経由で観測できない範囲**: 同じ Tx の `GRANT`・`REVOKE` は `guarded` の印で CTAS を先に閉じ、DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。この反映は共通関数の単体テスト（`core/txn_ddl/schema_recheck_tests.rs`）で担保する（CTAS は同じ関数を呼ぶ）。別セッションの確定の反映は結合テストで固定する。REVOKE の後の DDL は、DDL 権限が所有者相当のため引き続き SQL 経由では観測できない。名前解決（SELECT・DML・EXPLAIN・COPY）の側は #4041 で、所有者以外の REVOKE により固定した。
 - **テナント**: 他テナントだけにある SCHEMA と存在しない SCHEMA は同じ SQLSTATE・文言・遷移。内側の問い合わせは書き込むセッションの `PolicyContext` で読む。エラー文言に内部キーを出さない。
 - **残す拒否**: 同じ Tx の `CREATE SCHEMA` の直後は `CREATE TABLE` と同じ位置・同じ SQLSTATE で拒否（#3700）。SCHEMA 配下の表を作った後の拡張 Execute は固定文言の `0A000`（#3700）。権限系 DDL の後は #3713。一時表の CTAS は autocommit でも未対応（`intentional:`）。
   - #3934 で確認: 権限系 DDL の後の CTAS は固定文言の `0A000` のまま（受け皿 #3533。「#3934 の実装記録」）。
@@ -6374,3 +6376,26 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **T10（GRANT の後の CTAS）**: Issue 本文の T10 の定義は確認できず、#3861 の記録と PR の対象外の記述から「同じ Tx で GRANT（表権限・SCHEMA の USAGE・CREATE）を積んだ後の CTAS が閉じる」と解釈した。public・SCHEMA 配下・両入口で固定文言の `0A000`（Failed・痕跡なし・名前を含まない）。無い SCHEMA は `3F000`。対照として GRANT の後の `CREATE TABLE` は受理される。注記は `tracked: #3533`（#4155 の整理と同じ受け皿）。
 - **テスト**: `sql_t40_up/sql3934_extended.rs`・`sql3934_acl_matrix.rs`・`sql3934_sweep.rs`・`sql3934_schema_followups.rs`（共通 `sql3934_common.rs`）、`sql80_txn_ddl_deadline.rs` の追記。
 - **対象外**: 権限系 DDL・SCHEMA の DDL の後の CTAS の受理は #3533。一時表の CTAS は autocommit でも未対応（`intentional:`）。Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は #3703。wire-server 越しの暗黙 Tx の応答は #3863 で固定済み。
+
+### #3787 の整理記録（DDL 済みの Tx の `removed` 印の残る形と注記の整理。SQL-80 のポインタ）
+
+- **印の意味**: `removed` は「後続の参照をまだ結線していない形」の DDL を積んだ印。確定済みカタログを名前で読む後続文が旧名・旧定義を見るため、許可リストを閉じて固定文言の `0A000` にする（fail-closed）。印・門・許可リストは変更しない。
+- **棚卸し**（`mark_ddl_done(true, …)` の生成箇所。受け皿は全て #3533。SCHEMA 配下の CASCADE が matview に届く形は #3703）:
+
+| 形 | 立てる条件 | 同時の印・門 | 固定テスト |
+| --- | --- | --- | --- |
+| `SET SCHEMA`（`core/txn_ddl.rs`） | 移動に成功したとき | `schema_relations_dropped`（SCHEMA の文言） | `sql4026_schema_set_schema` |
+| `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE`・CTAS の取り直し | 消した名前の再作成で、結線済みの作り直しでない（種類違い・SCHEMA 配下・改名済み・自動名が厳格側） | — | `sql3787_removed_rejections`（`view-to-table`）・`sql3551`・`sql3860` |
+| `DROP TABLE`・`DROP VIEW`・`DROP SEQUENCE`・`DROP INDEX` | SCHEMA 配下の対象（`DROP INDEX` は印のみ） | `schema_relations_dropped`（`DROP INDEX` を除く） | `sql4020`〜`sql4023`・`sql3787_removed_rejections`（`schema-drop`） |
+| `ALTER TABLE ... RENAME TO`・`RENAME COLUMN`・`ADD COLUMN` の自動名 | 改名先が確定済み・入れ替え・元の名前への戻し、SCHEMA 配下、自動名が厳格側 | SCHEMA 配下の `RENAME TO` は `schema_relations_dropped` も立つ | `sql3743_rejections`・`sql3721`・`sql3740`・`sql3787_removed_rejections` |
+| `ALTER SEQUENCE ... RENAME TO` | SCHEMA 配下、または改名先が確定済み | SCHEMA 配下は `schema_relations_dropped` も立つ | `sql4022`・`sql3787_removed_rejections` |
+| `CREATE INDEX` | 消したビュー・SEQUENCE の名前の取り直し | — | `sql3782_matrix` |
+| `CREATE OR REPLACE VIEW` | 既存のビューを置換、または同じ Tx で消した名前の再作成 | — | `sql3819`・`sql3787_removed_rejections` |
+
+- **派生の印**: ACL を write txn で引く印（作り直し・`RENAME TO`・`RENAME COLUMN`）と関数 DDL の同居では、`ddl_removed()` が `acl_writer_marks_with_function_ddl` から派生して真になる（`mark_ddl_done` の生成箇所ではないため表に含めない。`sql4208_column_acl_after_drop` で固定）。
+- **印を立てない形**: `CREATE MATERIALIZED VIEW`・要素つき `CREATE SCHEMA`（`schema_reshaped`）・SCHEMA/TYPE の DDL・public の各 `DROP`（`dropped`。matview と所有 SEQUENCE の道連れを含む）・結線済みの `RENAME`（`renamed`＋`dropped`）・public の `RENAME COLUMN`（`column_renamed`）・`DROP COLUMN`（`column_dropped`）・結線済みの作り直し（`recreated`）・`ALTER SEQUENCE` の RESTART・オプション変更。
+- **門と文言**: `schema_relations_dropped` を伴う形は SCHEMA の固定文言、その他の `removed` は「after DDL」の固定文言。いずれも対象の名前・存在・件数を含まない。
+- **注記の仕分け**: close 済みの #3555・#3696・#3973・#3701 を指していた 9 行は #3703・#3533・#3632 へ付け替え（`--check-closed` は 0 件）。`crates/` の 78 行の `tracked: … #3693` から `#3693` と close 済みの番号（#3699・#3782）を外し、open の番号が残らない行は #3533 に付け替えた。`tracked:` の文字列を含む行内コメント 1 行は「受け皿 #3533」の表記へ直した。docs の過去の節の経緯記録（`tracked:` を含む 7 行）は注記ではないため書き換えない。
+- **新しいテスト**: `sql3787_removed_rejections`（残る形 × `SELECT`・`EXPLAIN SELECT` × bob・carol が同名オブジェクトを持つ世界と持たない世界で文言・Tx の状態が一致。確定済みの対照は `rename-back` の 1 形だけで、同じ DDL を確定した後は同じ後続文が受理されることを見る。他の形は確定側の対照を持たない）。`SET SCHEMA` は権限の前提が別のため既存の `sql4026_schema_set_schema` が固定する。拡張クエリ・暗黙 Tx・`COPY`（`FROM STDIN`・`TO STDOUT`）の入口も同じ世界の対で固定した（`extended_and_implicit_entries_…`・`copy_entries_…`）。入口ごとの差は、暗黙 Tx は中止後の状態が `Idle`、SCHEMA の門は拡張クエリの Parse の段で拒否されて Tx は `InTransaction` のまま、`COPY` の入口の門は SCHEMA の形でも「after DDL」の固定文言、の 3 点（いずれも名前・存在・件数を含まない）。
+- **確認のみ**: `core.rs` の SEQUENCE の存在判定のコメント（#3702。重ね見の区間では write txn を正とする）は実装と一致しており変更しない。`ROLLBACK TO` の水位の復元と `dropped` の挙動は本番コードを変えないため、既存の savepoint のテストで足りる。
+- **対象外**: 残る形の受理は #3533（SCHEMA 配下の CASCADE が matview に届く形は #3703）。PG17 の実機照合は未実施。

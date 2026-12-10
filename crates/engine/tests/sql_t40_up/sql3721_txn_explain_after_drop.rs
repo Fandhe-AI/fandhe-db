@@ -262,7 +262,7 @@ fn dml_on_dropped_index_name_matches_committed_drop() {
 }
 
 /// `removed` の Tx は `EXPLAIN` も `EXPLAIN ANALYZE` も `0A000` のまま（受け皿は #3693）。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn removed_tx_still_rejects_explain() {
     for sql in [
@@ -1137,7 +1137,7 @@ fn search_path_never_resolves_into_another_tenants_schema() {
 /// 3e: `DROP INDEX i` の後に同じ名前の表を作った Tx は `removed` 相当へ倒れ、その名前を対象にした DML・`EXPLAIN` 系
 /// はもちろん、無関係な表への DML も `0A000`（fail-closed。オラクルは全て受理）。何も実行・反映されず、COMMIT 後の
 /// 表の中身は変わらない。受け皿は #3693（`removed` の Tx）。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn dml_on_a_table_reusing_a_dropped_index_name_is_rejected_without_effect() {
     let stmts = strings(&[
@@ -1702,7 +1702,7 @@ fn base_table_explain_after_drop_view_matches_oracle() {
 
 /// `CASCADE` の連鎖（`va` の依存先 `vb` も消える）は `dropped` のまま、両方 `42P01`・基表は受理。matview を道連れにした
 /// CASCADE は `removed` のまま、基表の `EXPLAIN` も `0A000`（受け皿は #3693）。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn drop_view_cascade_chain_and_matview_cascade() {
     let stmts = strings(&[

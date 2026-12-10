@@ -219,7 +219,7 @@ impl EngineCore {
                 if in_schema && !outcome.skipped {
                     // Issue #4020: SCHEMA 配下の DROP は常に厳格側（`removed`）に倒す（#3746 の `DROP TABLE` と同じ）。
                     // ACL・所有者・INSTEAD OF トリガを同じ write txn で消すため、確定済みカタログを読む後続を閉じ、
-                    // 未修飾名が `public` の同名へ解決されうる後続文も閉じる（`schema_relations_dropped`。受け皿は #3693）。
+                    // 未修飾名が `public` の同名へ解決されうる後続文も閉じる（`schema_relations_dropped`。受け皿は #3533）。
                     txn.mark_ddl_done(true, Vec::new());
                     txn.mark_schema_relation_dropped();
                 } else {
@@ -303,7 +303,7 @@ impl EngineCore {
                 // 採番器の現在値は commit 成功後にだけ捨てる（`vec![id]`）。
                 if in_schema {
                     // SCHEMA 配下の DROP は厳格側（`removed`）に倒し、未修飾名が `public` の同名へ解決されうる
-                    // 後続も閉じる（#3746・#4020 と同じ。受け皿 #3693）。
+                    // 後続も閉じる（#3746・#4020 と同じ。受け皿 #3533）。
                     txn.mark_ddl_done(true, vec![id]);
                     txn.mark_schema_relation_dropped();
                 } else {
@@ -363,7 +363,7 @@ impl EngineCore {
                 }
                 if renames && in_schema {
                     // 未修飾名が確定済みカタログで `public` の同名へ解決されうる後続を全入口で閉じる
-                    // （採番は非トランザクションのため取り違えは ROLLBACK で戻らない。受け皿 #3699・#3693）。
+                    // （採番は非トランザクションのため取り違えは ROLLBACK で戻らない。受け皿 #3533）。
                     txn.mark_schema_relation_dropped();
                 }
                 Ok(SqlOutcome::AlterSequence(outcome))
@@ -551,7 +551,7 @@ impl EngineCore {
     /// `CREATE OR REPLACE VIEW` を共有 write txn へ積む（`CreateView` の腕から呼ばれる。SQL-80）。
     /// - DDL を積んでいない Tx: 確定済みカタログで検査する（writer 保持中は write txn の起点と一致）。
     /// - DDL を積んだ Tx: writer 取得後に write txn 上で検査し、失敗は `mark_ddl_started` の前に返す。
-    /// - 関数・guarded・`removed`・SCHEMA の DDL の後は固定文言の `0A000`（関数は #3533、removed は #3693、残りは #3533 の残件）。
+    /// - 関数・guarded・`removed`・SCHEMA の DDL の後は固定文言の `0A000`（受け皿は #3533）。
     fn execute_create_or_replace_view_in_txn<'e>(
         &'e self,
         ctx: &PolicyContext,

@@ -1256,7 +1256,7 @@ fn parse_time_baseline_columns_do_not_outlive_a_rolled_back_definition() {
 /// DROP の後に同名の表を作り直した Tx（`recreated`。Issue #3784）の拡張クエリは、簡易クエリと同じく新しい表を読む。
 /// 種類の違う取り直し（表 → ビュー。`removed`）は両経路とも `0A000` で拒否する。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn extended_statement_after_drop_and_recreate_of_the_same_name_follows_simple_query() {
     let (core, _guard) = new_core("sql3551-recreate");
     let mut session = session_for("alice");
@@ -1874,7 +1874,7 @@ fn describe_of_join_and_union_mixes_altered_and_unchanged_tables() {
 /// 送ったときの受理・拒否（`wire_code`）が一致する（拡張クエリ経路が `EXPLAIN` の許可判定を緩めも締めもしない）。
 /// DROP の後（`dropped`。#3721 で受理）・`removed` の後も同じ。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
     let setups: [&[&str]; 3] = [
         &["ALTER TABLE t ADD COLUMN extra TEXT"],

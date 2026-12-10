@@ -286,7 +286,7 @@ fn verbose_of_cte_routes_agrees_with_committed_world() {
     }
 }
 
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn removed_state_stays_fixed_0a000_regardless_of_existence() {
     let removed = ["DROP TABLE u", "CREATE VIEW u AS SELECT id FROM t"];

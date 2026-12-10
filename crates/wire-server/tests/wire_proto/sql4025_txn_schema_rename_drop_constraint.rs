@@ -102,7 +102,7 @@ fn alice(label: &str) -> (TcpStream, impl Drop) {
 }
 
 /// 簡易クエリの明示 Tx で表を改名する。改名後の参照は閉じ、ROLLBACK・`ROLLBACK TO` で戻り、COMMIT で確定する。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn psql_style_rename_commits_or_rolls_back() {
     let (mut s, _g) = alice("sql4025-wire-rename");
@@ -159,7 +159,7 @@ fn psql_style_drop_constraint_keeps_transaction_open() {
 }
 
 /// 複数文メッセージ（暗黙 Tx）は全体が戻る。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn implicit_transaction_message_rolls_back_as_a_whole() {
     let (mut s, _g) = alice("sql4025-wire-implicit");
@@ -179,7 +179,7 @@ fn implicit_transaction_message_rolls_back_as_a_whole() {
 }
 
 /// 拡張クエリでも同じ受理・拒否・状態になる。簡易クエリで積んだ DDL の後の拡張の DDL も通る。
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn extended_rename_and_drop_constraint() {
     let (mut s, _g) = alice("sql4025-wire-ext");

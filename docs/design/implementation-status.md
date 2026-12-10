@@ -3577,3 +3577,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql3934_extended`・`sql3934_acl_matrix`・`sql3934_sweep`・`sql3934_schema_followups`（部品は `sql3934_common`。束ね先 `sql_t40_up`）と、実時間の `sql80_txn_ddl_deadline` への追記（束ねない）。記録: `docs/design/explicit-transaction.md`「#3934 の実装記録」。
 - 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。拡張クエリの CTAS は DDL 済みの Tx で受理されることを実測で確認した。
 - 対象外: 権限系 DDL・SCHEMA の DDL の後の CTAS の受理は #3533。Tx 内の REFRESH・DROP MATERIALIZED VIEW は #3703。
+
+### Issue #3787: DDL 済みの Tx の `removed` 印の残る形の棚卸しと注記の整理（SQL-80）
+
+- 変更: `removed` の doc・コメントを実装に揃え、`tracked: … #3693` の注記 78 行を open の受け皿（#3533）へ付け替えた。本番の判定は変更なし。
+- テスト: engine の `sql3787_removed_rejections`。記録: `docs/design/explicit-transaction.md`「#3787 の整理記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 残る形の受理は #3533（#3703）。

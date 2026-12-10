@@ -566,9 +566,9 @@ struct TxnDdlState {
     /// （差分は redb の実内容から取るので部分的な書き込みも時点へ戻る。印も `WriteMarks` の水位で戻る。
     /// Issue #3317）。
     started: bool,
-    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（SCHEMA 配下や改名先が確定済みの
-    /// `RENAME TO`・`RENAME COLUMN`、matview を
-    /// 道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、同じ Tx で消した名前の再作成）を積んだか。確定済みカタログで行う後続文の
+    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（SCHEMA 配下の DROP・`SET SCHEMA`、
+    /// 改名先が確定済みの `RENAME TO`、未結線の再作成・取り直し、`CREATE OR REPLACE VIEW` の置換等。列挙は
+    /// `docs/design/explicit-transaction.md` の「#3787 の整理記録」）を積んだか。確定済みカタログで行う後続文の
     /// 解析・ビュー展開・`nextval` が古い名前・定義を見るため、この間は DDL 以外の文を `0A000` にする
     /// （暫定。受け皿は #3533）。
     removed: bool,
@@ -635,7 +635,7 @@ struct TxnDdlState {
     /// 固定文言の `0A000` で閉じる（確定済みカタログで書き換えた型名が同名の別の型を指しうるため。fail-closed）。
     /// 簡易クエリと刻印つきの準備済み文は型名を共有 write txn で解決するため対象外。`ROLLBACK TO` でも戻さない。
     schema_types_created: bool,
-    /// この Tx で SCHEMA 配下の表を `DROP TABLE` したか（Issue #3746。SQL-80・TABLE-27 のポインタ。受け皿は #3693）。
+    /// この Tx で SCHEMA 配下の表を `DROP TABLE` したか（Issue #3746。SQL-80・TABLE-27 のポインタ。受け皿は #3533）。
     /// `search_path = s, public` で `s.t` を消すと、後続文の未修飾の `t` は `public.t` へ解決されうる（別の表を読み書きする
     /// fail-open）。SCHEMA 配下の対象を含む DROP が成功したら常に立て、Tx 制御・セッション変数の `SET`/`SHOW` 以外を
     /// 固定文言の `0A000` にする。`schema_relations_created` と違い `ROLLBACK TO` で戻す
@@ -2371,8 +2371,8 @@ impl<'e> SessionTransaction<'e> {
             && !self.has_function_ddl()
     }
 
-    /// DDL 本体の成功を記録する（[`Self::mark_ddl_started`] の後に呼ぶ）。`removed` は表・索引を DROP した
-    /// こと、`evict_sequences` は commit 成功後に採番器から捨てる SEQUENCE の内部 ID
+    /// DDL 本体の成功を記録する（[`Self::mark_ddl_started`] の後に呼ぶ）。`removed` は後続の参照を
+    /// 結線していない形の DDL を積んだこと、`evict_sequences` は commit 成功後に採番器から捨てる SEQUENCE の内部 ID
     /// （[`TxnDdlState::evict_sequences`]）。
     pub(crate) fn mark_ddl_done(&mut self, removed: bool, evict_sequences: Vec<u64>) {
         if let TxnState::Active(active) = &mut self.state {

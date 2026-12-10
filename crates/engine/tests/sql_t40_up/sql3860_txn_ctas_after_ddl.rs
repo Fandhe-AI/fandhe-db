@@ -248,7 +248,7 @@ fn name_checks_follow_the_write_txn() {
 
 /// 同じ Tx で DROP した名前の再作成は成功し、`removed` の印で以降の非 DDL 文は閉じる。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn recreating_a_dropped_name_marks_removed() {
     let (core, _g) = world("sql3860-recreate");
     auto_ok(&core, "alice", "CREATE TABLE gone_t (n INTEGER)");
@@ -271,7 +271,7 @@ fn recreating_a_dropped_name_marks_removed() {
 
 /// 名前が消える DDL の後は従来どおり固定文言の `0A000`（表も行も残らない）。
 #[test]
-// tracked: #3693
+// tracked: #3533
 fn ctas_after_removed_ddl_is_rejected_with_the_fixed_message() {
     let (core, _g) = world("sql3860-removed");
     let mut s = ddl_session();

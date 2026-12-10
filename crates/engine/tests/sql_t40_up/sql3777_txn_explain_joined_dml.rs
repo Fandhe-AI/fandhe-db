@@ -310,12 +310,12 @@ fn analyze_effects_match_the_plain_statement_and_roll_back() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3693, #3533
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
     let cases: [(&str, &[&str], &str, &str); 3] = [
-        // tracked: #3693
+        // tracked: #3533
         (
             "removed",
             &["CREATE SEQUENCE q"],

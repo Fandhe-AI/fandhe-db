@@ -199,11 +199,11 @@ fn verbose_reads_the_write_txn_catalog() {
     assert!(!before.contains("extra") && added != before);
 }
 
-// tracked: #3693
+// tracked: #3533
 #[test]
 fn unwired_forms_stay_fixed_0a000_without_leaking() {
     let cases: [(&[&str], &str); 1] = [
-        // removed（DROP 後の同名再作成）。tracked: #3693
+        // removed（DROP 後の同名再作成）。受け皿 #3533
         (
             &["DROP TABLE u", "CREATE VIEW u AS SELECT id FROM t"],
             "EXPLAIN (VERBOSE) SELECT id FROM u",

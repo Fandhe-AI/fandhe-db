@@ -259,7 +259,7 @@ const TX_CREATE_STATEMENTS: [&str; 6] = [
 /// （`WITH NO DATA`・`IF NOT EXISTS`・存在する名前を含む）が固定の `42501` で拒否される（#3629 の判断。
 /// autocommit の扱いは #3632 で決める）。Tx 内の `REFRESH`・`DROP` は main と同じ `0A000`（受け皿 #3703）。
 /// 拒否後は ROLLBACK でき、何も変わらない。
-// tracked: #3703
+// tracked: #3632, #3703
 #[test]
 fn wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transaction() {
     let (addr, _guard) = spawn("wire-mv-tx-cross");

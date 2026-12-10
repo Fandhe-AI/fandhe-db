@@ -96,7 +96,7 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
 /// この Tx で SCHEMA 配下の表を `DROP TABLE` した後（`schema_relations_dropped`。Issue #3746。SQL-80・TABLE-27 の
 /// ポインタ）の受理判定。`search_path = s, public` で `s.t` を消した後の未修飾の `t` は `public.t` へ解決されうる
 /// ため、Tx 制御・セッション変数の `SET`/`SHOW` 以外を固定文言の `0A000` にする（名前・存在・件数を含めない。
-/// fail-closed。後続文の受理は #3693）。簡易クエリ・拡張 Execute・Describe・COPY の全入口が共有する。
+/// fail-closed。後続文の受理は #3533）。簡易クエリ・拡張 Execute・Describe・COPY の全入口が共有する。
 fn check_after_schema_relation_dropped(parsed: &ParsedSql) -> Result<(), SqlSurfaceError> {
     let allowed = match parsed {
         ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => true,
@@ -726,7 +726,7 @@ fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS（Issue #4036）も受理する。`CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
-/// （関数は #3533、残りは #3533 の残件。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
+/// （受け皿は #3533。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
 /// 定数 SELECT は、共有 write txn から SCHEMA の実在を引いて受理する（Issue #4037）。
 /// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリの閉鎖は [`check_prepared_portal_after_ddl`] が担い、`COPY` は許可リストを通さず `check_post_ddl_copy` で判定する。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
@@ -896,8 +896,8 @@ fn schema_usage_only_allows(session: &SessionState, parsed: &ParsedSql, temp_rou
 /// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの両方向で受理。Issue #3773・#3774。拡張クエリも Issue #4046 で受理）。
-/// 後続の参照を結線していない形の DDL（`removed`。`RENAME COLUMN`・SCHEMA 配下や改名先が確定済みの `RENAME TO`、
-/// matview を道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、消した名前の再作成。受け皿は #3533）を積んだ後は、
+/// 後続の参照を結線していない形の DDL（`removed`。SCHEMA 配下の DROP・`RENAME COLUMN`・`SET SCHEMA`、改名先が確定済みの `RENAME TO`、
+/// 未結線の再作成・置換。列挙は設計記録「#3787 の整理記録」。受け皿は #3533）を積んだ後は、
 /// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
 /// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
 /// `DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。Issue #3549）と、`DROP VIEW`（matview を道連れに
@@ -1058,7 +1058,7 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::Insert(_) => !removed,
         // Issue #3702: `setval`・`lastval` の実行本体は定義・ACL・存在を共有 write txn から読む（`sql::sequence_fn`）。
         // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SCHEMA 配下や改名先が
-        // 確定済みの `RENAME TO`・他の `RENAME`。受け皿は #3693）だけ拒否する。`DROP SEQUENCE`・RESTART の無いオプション変更は
+        // 確定済みの `RENAME TO`・他の `RENAME`。受け皿は #3533）だけ拒否する。`DROP SEQUENCE`・RESTART の無いオプション変更は
         // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（意図的な拒否）の間だけ拒否する。
         // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。#3533 の残件）。
         ParsedSql::SequenceFunction(_) => {
@@ -1195,8 +1195,7 @@ pub(super) fn check_post_ddl_statement(
 /// （`EngineCore::begin_copy_in_txn_unscrubbed`）から入るため、同じ条件をここで再現する。
 ///
 /// 受理するのは、同等の `INSERT`（`COPY FROM`）・`SELECT`（`COPY TO`）が DDL 後に受理される条件
-/// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・`removed`〔matview
-/// を道連れにした DROP・名前の再利用〕でない）に限る。権限・ポリシーは確定済みカタログから読まれるため、
+/// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・`removed`〔未結線の形〕でない）に限る。権限・ポリシーは確定済みカタログから読まれるため、
 /// guarded の後に開けると fail-open になる（P0）。
 /// `dropped`（表・索引・ビューの DROP）は、簡易クエリでは `COPY FROM`（Issue #3773）・`COPY TO`（Issue #3774）の
 /// 両方向を受理する（`COPY TO` は write txn を読み取り源にする読み取りで、トリガ・外部キーの波及に関わらない）。
@@ -2698,7 +2697,7 @@ impl EngineCore {
                 // ビュー・外部キーの連鎖だけの DROP も重ね見が消えた名前を「無い」とするため `dropped` で足りる。
                 if in_schema && !outcome.skipped {
                     // Issue #3746: SCHEMA 配下の対象を含む DROP は、混在・一部 skip も含め常に厳格側（`removed`）に倒し、
-                    // 未修飾名が `public` の同名の表へ解決されうる後続文を閉じる（`schema_relations_dropped`。受け皿は #3693）。
+                    // 未修飾名が `public` の同名の表へ解決されうる後続文を閉じる（`schema_relations_dropped`。受け皿は #3533）。
                     txn.mark_ddl_done(true, evict);
                     txn.mark_schema_relation_dropped();
                 } else {
@@ -2762,7 +2761,7 @@ impl EngineCore {
                 }
                 // `RENAME COLUMN` と、結線していない形の `RENAME TO` は、DROP の後と同じく後続の非 DDL 文を拒否する。権限ゲート
                 // （表・列の ACL）・ビュー展開・`search_path` は確定済みカタログを名前で読むため、名前の入れ替えで古い ACL のまま
-                // 別の表・列の行を読む fail-open を作らない（SQL-80・Issue #3552。受け皿は #3693）。結線した形（public の表の
+                // 別の表・列の行を読む fail-open を作らない（SQL-80・Issue #3552。受け皿は #3533）。結線した形（public の表の
                 // 単独 `RENAME TO` で、改名先が確定済みカタログに無い）は `renamed`＋`dropped` にとどめる（Issue #3782）。
                 // `ADD CONSTRAINT`・`DROP CONSTRAINT`・`ALTER COLUMN TYPE` は表・列・ビューの名前も ACL・ポリシー・トリガの
                 // 対応先も変えないため、`ADD COLUMN` 等と同じく実行・解析とも write txn／重ね見で新しいスキーマを見る（Issue #3740）。
@@ -2825,7 +2824,7 @@ impl EngineCore {
                     txn.mark_ddl_column_dropped();
                 }
                 // Issue #4025: SCHEMA 配下の `RENAME TO` は旧名が消えるため、未修飾名が `search_path` 上の
-                // `public` の同名へ取り違えられないよう DROP と同じ厳格側の印も立てる（受け皿は #3782・#3693）。
+                // `public` の同名へ取り違えられないよう DROP と同じ厳格側の印も立てる（受け皿は #3533）。
                 if in_schema
                     && changed
                     && matches!(
@@ -2975,7 +2974,7 @@ impl EngineCore {
                 }
                 // Issue #3549: 索引は ACL・ポリシー・トリガを持たず、実行の読み取り源は writer のため `dropped`
                 // （許可リストは閉じない）。
-                // Issue #3725: SCHEMA 配下の索引の DROP は後続文の受理の拡大（受け皿は #3693）に踏み込まず、閉じる側
+                // Issue #3725: SCHEMA 配下の索引の DROP は後続文の受理の拡大（受け皿は #3533）に踏み込まず、閉じる側
                 // （`removed`）に倒す。
                 if in_schema && !outcome.skipped() {
                     txn.mark_ddl_done(true, Vec::new());
