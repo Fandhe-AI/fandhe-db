@@ -583,7 +583,7 @@ struct TxnDdlState {
     /// 結線済みの `RENAME COLUMN`（public の表）を積んだか（Issue #3783）。`dropped` は立てない。立っている間は
     /// ACL・列の形の判定を write txn で行う（本体〔関数・トリガ〕の解析ゲートも write txn を読む）。CTAS・ビュー系の DDL は閉じたままにする。
     column_renamed: bool,
-    /// 結線済みの `DROP COLUMN`（public の表。複数アクションの子を含む）を積んだか（Issue #4208）。確定済みカタログには旧列の ACL が
+    /// 結線済みの `DROP COLUMN`（SCHEMA 配下の表を含む。複数アクションの子を含む）を積んだか（Issue #4208）。確定済みカタログには旧列の ACL が
     /// 残る一方、write txn の ACL は DROP が消しているため、立っている間は ACL の判定を write txn で行う（同名の列を `ADD COLUMN` し直しても
     /// 旧付与が効かない）。`column_renamed` と違い、列の名前は消えるだけで表・ビューの名前解決は変えないため、CTAS・ビュー系の DDL は閉じない。
     column_dropped: bool,
