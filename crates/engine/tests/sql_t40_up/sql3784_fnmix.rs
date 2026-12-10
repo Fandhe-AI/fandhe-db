@@ -330,6 +330,7 @@ fn rollback_to_keeps_the_function_ddl_restriction() {
 
 /// DDL の前に Parse した文を DDL の後に Execute する形、Parse・Describe の段も、旧 ACL の列・型を見せず閉じる。
 #[test]
+// intentional: docs/design/explicit-transaction.md
 fn portal_and_describe_are_closed_after_function_ddl_and_recreate() {
     let w = Worlds::new("sql3784-fnmix-portal", SETUP, &[]);
     let core = &w.stacked;
