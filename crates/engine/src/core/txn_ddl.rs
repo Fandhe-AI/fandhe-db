@@ -578,8 +578,11 @@ pub(super) fn check_post_ddl_describe(
     let is_copy = matches!(parsed.peel_session_route(), ParsedSql::Copy(_));
     // SCHEMA 配下の表を DROP した Tx、または SCHEMA 配下へ表・型を作った Tx の Describe は、Execute と同じ判定を通す
     // （拒否する形の列を公告しない）。
+    // 関数 DDL と ACL の印（作り直し・改名）が同居する Tx は、Describe も旧 ACL で列を公告しないよう同じ判定で閉じる。
     if txn.has_ddl()
-        && (txn.ddl_schema_relations_dropped() || txn.ddl_schema_added_then_populated())
+        && (txn.ddl_schema_relations_dropped()
+            || txn.ddl_schema_added_then_populated()
+            || acl_writer_marks_with_function_ddl(txn))
     {
         if is_copy {
             check_post_ddl_copy(txn, copy_is_persistent(parsed))?;
@@ -1235,12 +1238,18 @@ pub(super) fn copy_is_persistent(parsed: &ParsedSql) -> bool {
         && matches!(parsed.peel_session_route(), ParsedSql::Copy(_))
 }
 
-/// 関数の DDL と作り直し（`recreated`）が同居する Tx か。`renamed_acl_writer` はこの組を `None`（確定済みカタログの
-/// ACL）にし、旧オブジェクトの ACL・所有者が同名の新オブジェクトへ効くため、後続文はここで閉じる
-/// （[`check_post_ddl_statement`]・[`check_post_ddl_copy`]）。改名（`renamed`）は新名の ACL が確定済みカタログに無く
-/// 拒否側に倒れる（旧名は存在しない）ため対象外で、`origin/main` でも旧 ACL が通る経路は無い。
+/// ACL を write txn で引く結線済みの印（`RENAME TO`・`RENAME COLUMN`・作り直し）のどれかが立っているか。
+/// [`renamed_acl_writer`] の受理条件と [`acl_writer_marks_with_function_ddl`] の閉じる条件が同じ式を使う（1 か所）。
+fn acl_writer_marks(txn: &SessionTransaction<'_>) -> bool {
+    txn.ddl_renamed() || txn.ddl_column_renamed() || txn.ddl_recreated()
+}
+
+/// 関数の DDL と [`acl_writer_marks`] が同居する Tx か。`renamed_acl_writer` はこの組を `None`（確定済みカタログの
+/// ACL）にし、旧オブジェクト・旧列の ACL・所有者が同名の新オブジェクト・新列へ効くため、後続文・Describe はここで閉じる
+/// （[`check_post_ddl_statement`]・[`check_post_ddl_copy`]・[`check_post_ddl_describe`]）。`has_function_ddl` は
+/// `ROLLBACK TO` で戻らないため、取り消した関数 DDL の後も閉じたまま（安全側）。
 fn acl_writer_marks_with_function_ddl(txn: &SessionTransaction<'_>) -> bool {
-    txn.has_function_ddl() && txn.ddl_recreated()
+    txn.has_function_ddl() && acl_writer_marks(txn)
 }
 
 /// 結線済みの `RENAME TO` を積んだ Tx で、権限ゲートの ACL の読み取り元にする共有 write txn（Issue #3782）。
@@ -1251,7 +1260,7 @@ pub(super) fn renamed_acl_writer<'t>(
     txn: &'t SessionTransaction<'_>,
 ) -> Option<&'t redb::WriteTransaction> {
     let wired = txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
-        && (txn.ddl_renamed() || txn.ddl_column_renamed() || txn.ddl_recreated())
+        && acl_writer_marks(txn)
         && !txn.ddl_removed()
         && guarded_marks_all_wired(txn)
         && !txn.has_function_ddl()
