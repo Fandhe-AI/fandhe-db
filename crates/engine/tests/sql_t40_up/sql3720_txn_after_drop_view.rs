@@ -802,8 +802,9 @@ fn truncate_parsed_before_drop_view_is_decided_by_the_catalog_at_execute() {
 }
 
 /// Issue #3754 の追補: 同じ Tx で `DROP VIEW v` → `CREATE TABLE v` した後の `TRUNCATE v` は、名前が消える DDL の後の
-/// TRUNCATE として従来どおり固定文言の `0A000`（受け皿 #3533・#3700）で拒否される。古いビューの定義を見た `42809` には
+/// TRUNCATE として従来どおり固定文言の `0A000` で拒否される。古いビューの定義を見た `42809` には
 /// ならない。簡易・拡張（Parse が DROP の前後）のどれでも同じ。
+// tracked: #3533
 #[test]
 fn truncate_after_drop_view_and_create_table_is_rejected_with_0a000_not_42809() {
     let (core, _g) = path_world("sql3754-recreate");
