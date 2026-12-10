@@ -623,11 +623,9 @@ struct TxnDdlState {
     /// `schema_added`・`schema_reshaped` と同じく `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
     schema_relations_created: bool,
     /// この Tx で SCHEMA 配下の ENUM 型（内部キー `#<id>.<name>`）を作ったか（Issue #3609）。
-    /// 簡易クエリと刻印つきの準備済み文の `ALTER TABLE` は型名を共有 write txn で解決する（Issue #3714）。
-    /// 立てた後は、照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）の ENUM 型つき `ALTER TABLE` だけを
-    /// 固定文言の `0A000` にする（確定済みカタログで書き換えた型名が同名の別の型を指しうるため。fail-closed）。
-    /// `ROLLBACK TO` でも戻さない（`schema_relations_created` と同じ。
-    /// 安全側で、後続文の拒否が増えるだけ）。
+    /// 立てた後は、照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）の ENUM 型つき `ALTER TABLE` を
+    /// 固定文言の `0A000` で閉じる（確定済みカタログで書き換えた型名が同名の別の型を指しうるため。fail-closed）。
+    /// 簡易クエリと刻印つきの準備済み文は型名を共有 write txn で解決するため対象外。`ROLLBACK TO` でも戻さない。
     schema_types_created: bool,
     /// この Tx で SCHEMA 配下の表を `DROP TABLE` したか（Issue #3746。SQL-80・TABLE-27 のポインタ。受け皿は #3693）。
     /// `search_path = s, public` で `s.t` を消すと、後続文の未修飾の `t` は `public.t` へ解決されうる（別の表を読み書きする
