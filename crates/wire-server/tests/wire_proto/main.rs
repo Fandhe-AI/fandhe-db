@@ -36,6 +36,7 @@ mod sql3782_txn_after_rename;
 mod sql3797_enum_result_oid;
 mod sql38_set_transaction;
 mod sql3933_extended_on_conflict_bind_stage;
+mod sql3970_txn_temp_joined_dml;
 mod sql3975_txn_view_write_extended;
 mod sql3982_txn_dropped_insert_select_triggers;
 mod sql4020_txn_schema_view;
