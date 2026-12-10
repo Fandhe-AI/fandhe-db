@@ -231,6 +231,7 @@ fn old_trigger_policy_and_rls_do_not_apply_to_the_recreated_table() {
 
 /// 型には ACL が無い（`GRANT ... ON TYPE` は未対応で `0A000`）。同じ Tx で `DROP TYPE` → `CREATE TYPE` しても、
 /// 引き継ぐ旧 USAGE が存在せず、新しい型は基準の世界と同じ応答で使える。
+// tracked: #3533
 #[test]
 fn type_has_no_acl_to_inherit_and_recreated_type_matches_the_oracle() {
     let setup = [
@@ -361,6 +362,7 @@ fn triggers_cannot_survive_a_public_recreate() {
 }
 
 /// 種類の違う取り直し（残る拒否）の文言は、対象の種類・名前に依らず同じで、名前を含まない。
+// tracked: #3693
 #[test]
 fn rejected_retake_message_does_not_depend_on_the_target() {
     let w = Worlds::new("sql3784-rej", SETUP, &[]);
