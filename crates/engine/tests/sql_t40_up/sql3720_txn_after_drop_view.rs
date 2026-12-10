@@ -846,6 +846,7 @@ fn truncate_prefers_a_temp_table_over_a_same_named_view() {
 /// DDL の前に Parse した拡張が `42809`、DDL の後に Parse した拡張が固定文言の `0A000`（ビューの読み取りの拒否）。
 /// これは #3754 の前から同じで、`42809` が `0A000` に変わる退行ではない。いずれも基表の行は残る。
 /// 同じ Tx で作ったビューへの `TRUNCATE` は、どの経路も書き込みへ届かず `42P01`（#3754 の前から同じ）。
+// tracked: #3533
 #[test]
 fn truncate_a_view_in_a_tx_with_other_ddl_never_reaches_the_write() {
     let (core, _g) = path_world("sql3754-otherddl");
