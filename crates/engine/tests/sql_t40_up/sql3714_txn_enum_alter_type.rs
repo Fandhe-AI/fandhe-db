@@ -766,7 +766,7 @@ fn revoke_usage_then_add_column_with_the_schema_type_matches_autocommit() {
 
 /// 同じ Tx で SCHEMA を作ってから型・表を作った後の、未修飾の型名の `ALTER TABLE` は固定文言の `0A000` で閉じる
 /// （SCHEMA を足した Tx の後続文の範囲。確定済みの `public` の同名の型へは解決されず、列も足されない）。
-// intentional: docs/design/explicit-transaction.md
+// tracked: #3533
 #[test]
 fn unqualified_type_name_after_creating_the_schema_in_the_txn_is_closed() {
     let pre = [
