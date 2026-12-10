@@ -4,7 +4,7 @@
 //!
 //! 比較対象の世界は、同じ DDL を autocommit で先に確定させ、DDL を積まない Tx で同じ文を流す世界。
 //! Tx 内の世界は、結果・タグ・SQLSTATE・文言が比較対象の世界と一致し、巻き戻しと COMMIT の後の状態も揃う。
-//! 残す拒否（同名の再作成〔#3784〕）は固定文言の `0A000` である。
+//! 残す拒否（種類の違う取り直し〔#3693〕）は固定文言の `0A000` である。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -268,12 +268,12 @@ fn lastval_history_survives_a_rolled_back_drop() {
     assert_eq!(cell_int(q.rows[0].cells.first()), 10);
 }
 
-/// 同名の再作成・`RENAME TO` は固定文言の `0A000`（Tx は `Failed` または後続文が閉じる）のまま。
-// tracked: #3784
+/// 種類の違う取り直し・`RENAME TO` は固定文言の `0A000`（Tx は `Failed` または後続文が閉じる）のまま。
+/// 同じ種類の作り直し（`CREATE SEQUENCE s`）は Issue #3784 で受理した（`sql3784_matrix.rs`）。
+// tracked: #3693
 #[test]
 fn name_reuse_and_rename_stay_rejected() {
     for follow in [
-        "CREATE SEQUENCE s",
         "CREATE TABLE s (id BIGINT PRIMARY KEY)",
         "CREATE VIEW s AS SELECT id FROM p",
         "CREATE INDEX s ON p (n)",

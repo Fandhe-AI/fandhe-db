@@ -659,7 +659,7 @@ fn fk_children_of_a_cascaded_parent_stay_writable() {
 
 /// 厳格側へ倒す形（後続の参照を結線していない。受け皿 #3533）は `0A000` のまま、ROLLBACK で痕跡が残らない。
 #[test]
-// tracked: #3533, #3784
+// tracked: #3533, #3693
 // intentional: docs/design/explicit-transaction.md
 fn unwired_forms_after_drop_stay_rejected_with_0a000() {
     let (core, _guard) = new_core("sql3549-strict");
@@ -688,11 +688,8 @@ fn unwired_forms_after_drop_stay_rejected_with_0a000() {
     );
     tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
     // DROP の後の同名の再作成（表・ビュー・SEQUENCE）。
-    for create in [
-        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
-        "CREATE VIEW t AS SELECT id FROM u",
-        "CREATE SEQUENCE t",
-    ] {
+    // 表の作り直しは Issue #3784 で受理した（`sql3784_matrix.rs`）。種類の違う取り直しだけ閉じたまま。
+    for create in ["CREATE VIEW t AS SELECT id FROM u", "CREATE SEQUENCE t"] {
         begin(&core, "alice", &mut session, &mut txn);
         tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE t");
         tx_ok(&core, "alice", &mut session, &mut txn, create);

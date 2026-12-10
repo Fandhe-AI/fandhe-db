@@ -205,10 +205,7 @@ fn unwired_forms_stay_fixed_0a000_without_leaking() {
     let cases: [(&[&str], &str); 1] = [
         // removed（DROP 後の同名再作成）。tracked: #3693
         (
-            &[
-                "DROP TABLE u",
-                "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
-            ],
+            &["DROP TABLE u", "CREATE VIEW u AS SELECT id FROM t"],
             "EXPLAIN (VERBOSE) SELECT id FROM u",
         ),
     ];
