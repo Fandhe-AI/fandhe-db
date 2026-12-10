@@ -1909,9 +1909,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -1977,9 +1980,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -2055,9 +2061,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
@@ -2280,9 +2289,12 @@ impl EngineCore {
                             RelationKey::parse(n),
                             Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
                         );
+                        // 関係名と ENUM 型名は別の名前空間のため、どちらかが残っていれば不変条件の違反（fail-closed）。
                         if same
-                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                            && (crate::catalog::relation_name_exists_in_txn(write_txn, n)
                                 .map_err(|_| internal())?
+                                || crate::catalog::enum_type_exists_in(write_txn, n)
+                                    .map_err(|_| internal())?)
                         {
                             return Err(internal());
                         }
