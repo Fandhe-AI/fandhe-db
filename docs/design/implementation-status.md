@@ -3465,6 +3465,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録: `docs/design/explicit-transaction.md`「#4155 の整理記録」。テスト本体・アサーション・本番ロジックは変えていない。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 新しい形の受理、Function の受理に要る Tx 対応の UDF refresh（未起票）、最終の監査と突合は #4156。
 
+### #3973 DDL 済みの Tx で `MERGE` のビューの元を受理する（SQL-79・SQL-80 のポインタ。親 #3691）
+
+- 解析の段の形判定に `MERGE` を足し、元の解決を autocommit と writer 束縛で共有した（`resolve_merge_table_source`）。ビュー定義・基表スキーマは共有 write txn から読む。EXPLAIN は解析の段と束縛後の検査の 2 段で閉じたまま。
+- テスト: `sql3973_txn_merge_view_source`。`sql3736_txn_merge` の `view-source` の拒否固定は受理側へ移した。
+- 記録: `docs/design/explicit-transaction.md`「#3973 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ビューを読む部分クエリ・EXPLAIN は #3691、`CREATE OR REPLACE VIEW` は #3693、束縛ロールの ACL は #3533。
+
 ### #3784 DDL 済みの Tx で消した名前の同じ種類の作り直しの後の参照を受理する（SQL-80 のポインタ。親 #3693）
 
 - 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
