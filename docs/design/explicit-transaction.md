@@ -6325,7 +6325,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | 名前が消える DDL・`CREATE OR REPLACE VIEW` の後 | #3691 を除去 | #3693・#3533 を保持 | 他番号は変えない |
 | 前記のうち根拠を書ける形 | #3691 | `intentional:`（下の表） | 下の表 |
 | `sql3976` の `forms_that_stay_rejected_with_a_view_target` | #3691, #3973 | #3533 | #3973 は close 済みのため同時に除く |
-| `sql3799` の `computed_column_view_unsupported_forms_stay_rejected` | #3160, #3691 | #3160 と `intentional: docs/design/create-view.md` | 自動更新不可のビューへの書き込みの `55000` は autocommit と同じ意図的な拒否（`create-view.md`） |
+| `sql3799` の `computed_column_view_unsupported_forms_stay_rejected` | #3160, #3691 | #3160 | 式つき列のビューへの書き込みの `55000` は autocommit と同じ。受け皿の扱いは要判断（本表では #3691 だけ外した） |
 | `sql3736` の受理テスト `extended_merge_parsed_before_ddl_passes_in_session_with_temp_table` | #3691 | 注記なし | 受理テスト。`expect` 文言から拒否の語彙を除いた。アサーションは不変 |
 
 ### 結線しない形（意図的）
@@ -6349,7 +6349,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 ### 突合
 
-- `scripts/check_issue_closeout.sh 3691` は終了コード 1。untracked=43・closed-only=64・cycles=3・ok=24。過去 PR の対象外節の書式の検出で、#3691 を受け皿とする `tracked:` 注記とは別。親 #3691 の close は人が判断する。
+- `scripts/check_issue_closeout.sh 3691` は終了コード 1。untracked=43・closed-only=70・cycles=3・ok=18。過去 PR の対象外節の書式の検出で、#3691 を受け皿とする `tracked:` 注記とは別。親 #3691 の close は人が判断する。
 - PG17 の実機照合は未実施。
 
 ### 対象外
