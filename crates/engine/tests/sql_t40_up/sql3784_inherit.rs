@@ -9,7 +9,7 @@ use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session};
 use crate::sql3782_common::{step_ok, tag, Worlds};
 
 /// 束縛ロール（DDL 権限なし。付与されたものだけ使える）。
-fn role(id: u64) -> SessionState {
+pub(crate) fn role(id: u64) -> SessionState {
     let mut s = SessionState::default();
     assert!(s.bind_resolution_tenant("alice"));
     s.bind_role_ids(id, id);
@@ -17,13 +17,13 @@ fn role(id: u64) -> SessionState {
 }
 
 /// 束縛ロール（DDL 権限つき。`ACL` を引かない運用者側）。
-fn ddl_role(id: u64) -> SessionState {
+pub(crate) fn ddl_role(id: u64) -> SessionState {
     let mut s = role(id);
     s.allow_ddl();
     s
 }
 
-const RB: u64 = 2;
+pub(crate) const RB: u64 = 2;
 const RC: u64 = 3;
 
 const SETUP: &[&str] = &[

@@ -6096,3 +6096,28 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | ビューの読み取り（`view_definition`）・SEQUENCE（`sequence_name_exists`・Tx カーソル） | 共有 write txn の重ね見 | `dropped` で受理済みの経路。作り直した定義は write txn にあり、旧 ACL は `renamed_acl_writer` が write txn で引くため効かない |
 | 型の USAGE | なし | 型に ACL・所有者が無い（`GRANT ... ON TYPE` は `0A000`）。型名の解決は共有 write txn（#3781） |
 | `check_post_ddl_statement`・`txn_ctas`・`view_precheck_blocked` | Tx の印 | `recreated` で閉じる（CTAS・ビュー系 DDL は従来どおり拒否） |
+
+## #3785 の実装記録（SERIAL・IDENTITY の暗黙 SEQUENCE の自動名が消した名前を取り直す形の後の参照。SQL-80 のポインタ。親 #3693）
+
+- **印**: `recreated`（#3784 と同じ）。`auto_names_reuse_dropped` が `None`・`Wired`・`Strict` に分類し、`Wired` で `recreated`、`Strict` で従来どおり `removed` を立てる。`CREATE TABLE`（同名の表の作り直しとの同時発生を含む）と `ADD COLUMN` の腕が使う。所有 SEQUENCE の名前の走査（確認点 `owned_sequence_names_scan`・`MAX_SEQUENCES` 超過のエラー・`57014` の写像）は変えない。
+- **`Wired` の条件**: `dropped` の Tx、SCHEMA 配下でない、`renamed` でない、取り直された名前の確定済みカタログの種類が SEQUENCE・表・ビュー・索引のどれか（`retaken_kind_is_wired` の点照会。失敗は固定文言の内部エラー）。それ以外（matview・SCHEMA 配下・`renamed`）は `Strict`。
+- **安全性の根拠（P0）**: 暗黙 SEQUENCE の ACL は再利用されない内部 ID をキーにするため、消した SEQUENCE の ACL も関係の名前キーの ACL も新しい SEQUENCE に付かない。所有者・SCHEMA 解決は `recreated` により write txn で引く（`renamed_acl_writer`）。採番の状態も内部 ID がキーで、START から始まる。
+- **重ね見の修正**: `TxnCatalogOverlay` の `non_table_relations`（`overlay_view_absent` 専用）に SEQUENCE のキーが入っていたため、消したビューの名前を SEQUENCE が取ると旧ビューが「在る」と判定され、確定済みの旧ビュー定義が読めた（基準の世界は `42P01`）。ビュー・matview のキーだけにした。
+- **種類の違う取り直しの実測**: ビュー・表・索引・SEQUENCE を消す各組で、`SELECT`・`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`EXPLAIN`・`nextval`・`setval`・`SELECT * FROM <取り直した名前>` が基準の世界と一致することを `sql3785_matrix` で確かめた。ビューの組は上の重ね見の修正の後に一致した。
+- **6 × 10 の表**（`drop_side_by_retake_side_table`）: 自動名の列（0〜4）を `A` にした。6・7・9 列（種類の違う明示名の取り直し・`DROP SEQUENCE` の後の `CREATE INDEX`・`RENAME`）は他の子の形のため `S` のまま（受け皿は #3693）。
+- **据え置き（受理のまま基準と一致）**: `Storage::relation_name_exists` は SEQUENCE を見ない、`DROP COLUMN n, ADD COLUMN n SERIAL`、`DROP INDEX i` → `CREATE INDEX i`、`ADD UNIQUE`・`ADD PRIMARY KEY` の自動名。
+- **残る拒否**: SCHEMA 配下の自動名、`renamed` の Tx、matview、DDL の前に Parse・Bind した portal（#3697 で意図的な差として記録済み）。固定文言で名前・存在・件数を含まない。
+- **カタログの読み取り箇所の監査**:
+
+| 関数・箇所 | 読み取り元 | そう読んでよい根拠 |
+| ---------- | ---------- | ------------------ |
+| `auto_names_reuse_dropped` | write txn の所有 SEQUENCE の走査 | 本体成功後の write txn。上限・中断の確認点は変えない |
+| `retaken_kind_is_wired` | 確定済みカタログの点照会 | 種類の判定だけに使い結果を返さない。失敗は固定文言の内部エラー |
+| `choose_implicit_sequence_name_in_txn` | write txn の `relation_name_taken_in_txn` | 自動名の選択は write txn を正とする |
+| `renamed_acl_writer`・`acl_writer_for` | write txn | `recreated` で ACL・所有者・SCHEMA 解決を write txn にそろえる |
+| `sequence_privileges_in_txn`・Tx カーソルの採番 | 内部 ID のキー | 名前の取り直しで旧 ACL・採番値が付かない |
+| ビュー・表スキーマの重ね見 | write txn | `overlay_view_absent` は SEQUENCE のキーを含めない |
+| 世代キャッシュ | 使わない（V4） | Writer の `snapshot()` が `None` |
+
+- **テスト**: `sql3785_matrix`（基準の世界との 1 文ずつの一致・採番・旧 GRANT の不継承・SAVEPOINT の巻き戻し・他テナントの SCHEMA）。#3741・#3720・#3780 の既存テストと wire の `sql80_txn_object_ddl` を受理側へ更新。
+- **対象外**: ビューを道連れにする CASCADE の matview は #3786、種類の違う明示名・`RENAME`・`DROP SEQUENCE` の後の `CREATE INDEX` は #3693、入口の網羅は #4196、中断・世代キャッシュの網羅は #4197。PG17 の実機照合は未実施。

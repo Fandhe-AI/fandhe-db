@@ -3501,3 +3501,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。
 - テスト: engine の `sql3784_matrix`・`sql3784_acl`・`sql3784_rewind`・`sql3784_tenants`・`sql3784_inherit`。記録: `docs/design/explicit-transaction.md`「#3784 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う取り直し・改名絡みは #3693、自動名は #3785、matview は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。
+
+### #3785 DDL 済みの Tx で SERIAL・IDENTITY の暗黙 SEQUENCE の自動名が消した名前を取り直す形の後の参照を受理する（SQL-80 のポインタ。親 #3693）
+
+- 自動名の取り直しを `Wired`（`recreated`）と `Strict`（`removed`）に分類。SEQUENCE・表・ビュー・索引の取り直しを受理し、SCHEMA 配下・`renamed`・matview は `removed` のまま。重ね見の `non_table_relations` から SEQUENCE のキーを外し、旧ビューが読める不一致を直した。
+- テスト: engine の `sql3785_matrix` と `sql3741_*`・`sql3720_*`・`sql3780_*` の更新、wire の `sql80_txn_object_ddl`。記録: `docs/design/explicit-transaction.md`「#3785 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 種類の違う明示名・`RENAME` は #3693、matview の CASCADE は #3786、入口の網羅は #4196、中断・世代キャッシュは #4197。PG17 の実機照合は未実施。

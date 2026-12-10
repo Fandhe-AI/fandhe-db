@@ -521,7 +521,7 @@ fn generation_reuse_does_not_leak_after_rollback() {
 }
 
 /// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。
-// tracked: #3786, #3693, #3785
+// tracked: #3786, #3693
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn only_this_form_changes_the_mark() {
@@ -538,6 +538,7 @@ fn only_this_form_changes_the_mark() {
         vec!["DROP TABLE sq CASCADE"],
         vec!["DROP TABLE s.t, plain"],
         vec!["DROP TABLE s.t"],
+        // 暗黙 SEQUENCE の自動名が取り直す形は受理する（Issue #3785）。
         vec![
             "DROP TABLE bq",
             "CREATE TABLE bq (id BIGSERIAL PRIMARY KEY)",
@@ -555,7 +556,11 @@ fn only_this_form_changes_the_mark() {
         shown.push((ddls.join(";"), r));
         let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
     }
-    for (d, r) in &shown {
-        assert!(r.starts_with("0A000"), "{d}: {r}");
+    for (i, (d, r)) in shown.iter().enumerate() {
+        if i == 3 {
+            assert!(!r.starts_with("0A000"), "{d}: {r}");
+        } else {
+            assert!(r.starts_with("0A000"), "{d}: {r}");
+        }
     }
 }
