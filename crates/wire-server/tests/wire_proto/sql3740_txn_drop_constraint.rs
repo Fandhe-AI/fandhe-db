@@ -274,13 +274,8 @@ fn extended_statements_parsed_after_drop_constraint_see_the_dropped_state() {
         b'B',
         &bind_with_params("", "ups", &["4", "c1", "4"]),
     );
-    let (kind, _) = read_message(&mut stream);
-    if kind == b'2' {
-        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
-        expect_error_response_with_sqlstate(&mut stream, "42P10");
-    } else {
-        assert_eq!(kind, b'E', "an error at Bind");
-    }
+    // 推論の失敗は Bind の段で返る（`BindComplete` を出さない。Issue #3933）。
+    expect_error_response_with_sqlstate(&mut stream, "42P10");
     send_sync(&mut stream);
     assert_eq!(read_ready_for_query_status(&mut stream), b'E');
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
@@ -354,13 +349,8 @@ fn extended_statement_parsed_before_begin_is_bound_after_drop_constraint() {
         b'B',
         &bind_with_params("", "ups", &["4", "c1", "4"]),
     );
-    let (kind, _) = read_message(&mut stream);
-    if kind == b'2' {
-        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
-        expect_error_response_with_sqlstate(&mut stream, "42P10");
-    } else {
-        assert_eq!(kind, b'E', "an error at Bind");
-    }
+    // 推論の失敗は Bind の段で返る（`BindComplete` を出さない。Issue #3933）。
+    expect_error_response_with_sqlstate(&mut stream, "42P10");
     send_sync(&mut stream);
     assert_eq!(read_ready_for_query_status(&mut stream), b'E');
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');

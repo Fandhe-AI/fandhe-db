@@ -543,3 +543,33 @@ Issue #1736 の対象省略形）。
   （同一文 → `23505`・式／WHERE 違い → `22023`）は #1739／#1740 の結線と同時に追加した
   （WHERE 側は `crates/engine/tests/sql49_upsert_do_update_where.rs`）。
   `INSERT ... SELECT ... ON CONFLICT` は送られた文のトークン列をハッシュするため対象外。
+
+## Issue #3933 追記（拡張クエリの `ON CONFLICT (列)` の索引推論を Bind の段で返す。SQL-49・SQL-80・WIRE-16 のポインタ）
+
+### 判断
+
+- 既定の「PG17 にそろえる」を採った。PG17 は計画を Bind で行うため、索引推論の失敗（`42P10`）は Bind の段で返り `BindComplete` が出ない。本実装は従来 Execute の段で返していた（#3853 の PG17 照合で判明。DDL に依らない既存の差）。
+- 理由: (1) Tx の状態の差は生まれない（Bind の段のエラーも Execute の段のエラーも、wire は Sync まで読み捨て、明示 Tx は `Failed`・Sync 後の `ReadyForQuery` は Tx 内 `E`・autocommit `I` で PG17 と同じ）。(2) `INSERT ... SELECT` は既に静的な推論の誤りを Bind（`bind_insert_select`）で返しており先例がある。(3) 変更は列リスト形の `ON CONFLICT` を持つ VALUES 形 `INSERT` の Bind だけで、表スキーマの読み取りは 1 回。
+
+### 実装
+
+- `EngineCore::check_conflict_inference_at_bind`（`core/conflict_bind_check.rs`）を wire の Bind（`handle_bind_body`）が、同一性の照合の後・portal の保持の前に呼ぶ。推論そのものは `parser::infer_conflict_target_columns`（`resolve_conflict_target_columns` を呼ぶだけ。`DO UPDATE` の束縛は Bind へ移さない）。
+- 読み取り源は Execute と同じ: writer を持つ Tx（DDL 済みを含む）は共有 write txn、それ以外（autocommit・writer を取る前の Tx）は最新の確定済みカタログ。BEGIN 時点のスナップショットは使わない（PG17 も計画で最新を読み、BEGIN の後に別接続が作った一意索引を拒否しないため）。
+- 結果は捨てる。Execute は従来どおり自分で読んだスキーマで推論し直す（多重防御）。Bind と Execute の間の DDL は、autocommit なら Execute の `42P10`、Tx 内で DDL を積んだ場合は既存の `0A000`（#3822）のまま。
+- 対象外（段を変えない）: `ON CONSTRAINT`・対象省略・`EXPLAIN INSERT`（PG17 も Execute で計画する）・一時表（一時側へ振り分けた文）・`INSERT ... SELECT`（既に Bind の段）・データ変更 CTE。Describe(S) は従来どおり成功する（`RETURNING` 無しは `NoData`）。
+
+### 行列（簡易クエリは変更なし）
+
+| 形 | PG17 | 変更前 | 変更後 |
+| ---- | ---- | ---- | ---- |
+| 簡易クエリ（全形） | `42P10` | `42P10` | 同じ |
+| 拡張・VALUES・`$n` あり/なし・名前つき/無名・autocommit/Tx | Bind で `42P10`（#3853 の実測。VALUES・無名の文と portal） | Execute で `42P10` | Bind で `42P10`（`BindComplete` なし） |
+| 拡張・Sync の後 | Tx 内 `E`・autocommit `I` | 同じ | 同じ |
+| 拡張・`INSERT ... SELECT` | 未検証 | Bind（Describe）で `42P10` | 同じ |
+| 拡張・`EXPLAIN INSERT` | 未検証（PG17 は Execute で計画） | Execute | 同じ |
+
+PG17 実機の追加照合（名前つきの文・portal、`RETURNING`、`$n` なし、`EXPLAIN` 等）は本 Issue の環境では未検証。`drop_index_on_conflict.scn` の追記は行っていない。
+
+### テナント境界
+
+- 推論はセッションの解決済みの表名だけを読み、文言は固定（名前・件数を含まない）。権限・USAGE・同一性の既存の Bind の段の拒否が先に判定されるため、権限の無い主体へ索引の有無は返らない。3 テナントで段・文言が一致することを `sql3933_extended_on_conflict_bind_stage` で固定した。

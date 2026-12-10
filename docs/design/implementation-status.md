@@ -3488,3 +3488,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 突合（`scripts/check_issue_closeout.sh 3713`）は終了コード 1（UNTRACKED 20・CLOSED-ONLY 29・CYCLE 1）。親 #3713 へのコメントの投稿と close の判断は承認待ち。
 - `make ci` のターゲット別: `lint-md`・`lint-yaml`・`lint-commits`・`fmt-check`・`rejection-pin-check`・`scripts-test`・`core-api-check`・`sort-determinism-check`・`deny` は pass。`lint-editorconfig` は実行環境で ec バイナリを取得できず未検証。`lint`・`test`・`test-default-build`・`crash-test*`・`change-log-oracle`・`tmp-leak-check`・`simd-codegen-check` は docs のみの変更で時間上限（600 秒）に収まらないため未検証（PR の CI で補う）。
 - コード・テスト・注記の変更なし。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+### #3933 拡張クエリの `ON CONFLICT (列)` の索引推論を Bind の段で返す（SQL-49・SQL-80・WIRE-16 のポインタ。親 #3533）
+
+- 判断: PG17 と同じ Bind の段にそろえた。理由と読み取り源の規則・行列は `docs/design/sql-upsert.md`「Issue #3933 追記」、#3853 の記録への後続注記は `docs/design/explicit-transaction.md`。
+- 変更: `EngineCore::check_conflict_inference_at_bind`（inherent 関数の追加のみ。trait 不変）と wire の Bind の呼び出し。Execute の判定は残す。
+- テスト: `sql3933_bind_on_conflict_inference`（engine）、`sql3933_extended_on_conflict_bind_stage`（wire）。`sql3740_txn_drop_constraint` の 2 テストは Bind の段だけを許す形へ締めた。
+- 依存・`unsafe`・CI 構成の変更なし。PG17 実機での追加照合は未検証。
+- 対象外: 未知列の推論対象は `42P10` のまま（PG17 は `42703`。`sql-upsert.md` の Issue #1707 追記で記録済みの差）。
