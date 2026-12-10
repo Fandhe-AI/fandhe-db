@@ -3476,3 +3476,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - `uses_writer_type_resolution` を `ALTER TABLE` 全体で真にし、`ALTER COLUMN TYPE` の型名も共有 write txn の `search_path` で解決する。SCHEMA 配下の表の ENUM 型の列（追加・変更）を受理し、型の SCHEMA の生存・USAGE を write txn で判定し直す。ENUM を目標型にする変更は autocommit と同じ `42804`。
 - 照合の根拠が無い経路（生の `ParsedSql`・版が食い違う portal）は、SCHEMA 配下の型を作った後の ENUM 型つき `ALTER TABLE` を固定文言の `0A000` のまま閉じる（意図的な安全弁）。
 - テスト: engine `sql3714_txn_enum_alter_type`・`schema_recheck_tests`、wire-server `sql80_txn_object_ddl`。受け皿が #3714 だった拒否固定は更新して注記を外した。記録: `docs/design/explicit-transaction.md`「#3714 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: ENUM への変換そのもの（autocommit と同じ制約）、#3823 の ENUM スロットの再計画（#3533）。PG17 の実機照合は未実施。
+
+### #3978 DDL 済みの Tx の結合 DML・データ変更 CTE・ビュー経由の更新の残る拒否を整理し `tracked: #3691` を解消する（SQL-80 のポインタ。親 #3691）
+
+- `crates` 配下の `tracked:` 注記から #3691 を除いた。未対応の形は #3533、他番号（#3784・#3693）は保持、根拠を書ける形は `intentional:` へ付け替えた。`sql3976` の close 済み #3973 も同時に除いた。
+- `sql3736_txn_merge` の受理テストは `expect` 文言から拒否の語彙を除いて注記を外した。挙動・アサーションは不変。src のコメントの受け皿も更新した。
+- 記録: `docs/design/explicit-transaction.md`「#3978 の整理記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 未対応の形の受理は #3533、親 #3691 の close は人が判断。PG17 の実機照合は未実施。
