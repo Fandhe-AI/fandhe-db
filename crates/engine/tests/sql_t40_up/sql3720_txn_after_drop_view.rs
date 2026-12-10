@@ -789,13 +789,56 @@ fn truncate_parsed_before_drop_view_is_decided_by_the_catalog_at_execute() {
         o.ext = Some(true);
         let mut a = obs(OPERATOR, &pre, "TRUNCATE v");
         a.ext = Some(true);
-        assert_eq!(run_obs(&core, &o), run_obs(&core, &a), "{tenant}");
+        let got = run_obs(&core, &o);
+        assert_eq!(got, run_obs(&core, &a), "{tenant}");
+        // 値そのもの（SQLSTATE・文言）も固定する。DROP 確定後の世界と同じ `42P01`。
+        assert_eq!(got.0, undefined_v(), "{tenant}");
     }
     assert_eq!(
         rows_t(),
         before,
         "other tenants must not change the base table"
     );
+}
+
+/// Issue #3754 の追補: 同じ Tx で `DROP VIEW v` → `CREATE TABLE v` した後の `TRUNCATE v` は、名前が消える DDL の後の
+/// TRUNCATE として従来どおり固定文言の `0A000`（受け皿 #3533・#3700）で拒否される。古いビューの定義を見た `42809` には
+/// ならない。簡易・拡張（Parse が DROP の前後）のどれでも同じ。
+#[test]
+fn truncate_after_drop_view_and_create_table_is_rejected_with_0a000_not_42809() {
+    let (core, _g) = path_world("sql3754-recreate");
+    let pre = [
+        "DROP VIEW v",
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO v (id, body) VALUES (1, 'x')",
+    ];
+    let expect = Resp::Err(
+        "0A000",
+        "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
+            .to_string(),
+    );
+    for ext in [None, Some(false), Some(true)] {
+        let mut o = obs(OPERATOR, &pre, "TRUNCATE v");
+        o.ext = ext;
+        assert_eq!(run_obs(&core, &o).0, expect, "ext={ext:?}");
+    }
+}
+
+/// 同じ名前の一時表と永続ビューが共存するとき、`TRUNCATE <名前>` は一時表を空にし、`42809` にならない。
+#[test]
+fn truncate_prefers_a_temp_table_over_a_same_named_view() {
+    let (core, _g) = path_world("sql3754-temp");
+    let sess_pre = ["CREATE TEMP TABLE v (id BIGINT PRIMARY KEY, body TEXT)"];
+    let pre = ["INSERT INTO v (id, body) VALUES (1, 'x')"];
+    for ext in [None, Some(false), Some(true)] {
+        let mut o = obs(OPERATOR, &pre, "TRUNCATE v");
+        o.sess_pre = &sess_pre;
+        o.ext = ext;
+        o.follow = Some("SELECT id FROM v");
+        let (first, follow) = run_obs(&core, &o);
+        assert!(!matches!(first, Resp::Err(..)), "ext={ext:?}: {first:?}");
+        assert_eq!(follow, Some(id_rows(&[])), "ext={ext:?}");
+    }
 }
 
 // ---------------------------------------------------------------------
