@@ -2689,25 +2689,21 @@ impl EngineCore {
                     // `IF EXISTS` で対象が無い no-op は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                // Issue #3549・#3780: matview を道連れにした DROP は、後続の matview の解析が確定済みカタログの
-                // 古い定義を読むため厳格側（`removed`）に倒す（受け皿は #3786）。SERIAL・IDENTITY の所有 SEQUENCE を
+                // Issue #3786: matview を道連れにした DROP も、消えた matview は重ね見の `overlay_view_absent` が
+                // 「無い」とするため `dropped` で足りる。SERIAL・IDENTITY の所有 SEQUENCE を
                 // 道連れにした DROP は、SEQUENCE の名前解決・採番が write txn を正とする（`overlay_sequence`・
                 // `DroppedInWriteTxn`。#3608・#3702・#3779）ため `dropped` で足りる。`dropped` を立てるのは、
                 // 同名の再作成・自動名の取り直しの検出（`reuses_dropped_name`・`auto_names_reuse_dropped`）が
                 // `dropped` を前提にしており、印が無いと確定済みカタログに残る旧 SEQUENCE の名前が開く（fail-open）ため。
                 // ビュー・外部キーの連鎖だけの DROP も重ね見が消えた名前を「無い」とするため `dropped` で足りる。
-                let strict = outcome
-                    .cascaded
-                    .iter()
-                    .any(|o| matches!(o, crate::catalog::CascadedObject::MaterializedView { .. }));
                 if in_schema && !outcome.skipped {
                     // Issue #3746: SCHEMA 配下の対象を含む DROP は、混在・一部 skip も含め常に厳格側（`removed`）に倒し、
                     // 未修飾名が `public` の同名の表へ解決されうる後続文を閉じる（`schema_relations_dropped`。受け皿は #3693）。
                     txn.mark_ddl_done(true, evict);
                     txn.mark_schema_relation_dropped();
                 } else {
-                    txn.mark_ddl_done(!outcome.skipped && strict, evict);
-                    if !outcome.skipped && !strict {
+                    txn.mark_ddl_done(false, evict);
+                    if !outcome.skipped {
                         txn.mark_ddl_dropped();
                     }
                 }
