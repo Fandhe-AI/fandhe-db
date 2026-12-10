@@ -3941,6 +3941,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **V2**: DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。ACL の照会が要る主体が DDL 済みの Tx のこの入口へ届いたら `0A000`（構造上は到達しない防御）。
 - **V4**: 本体の読み取りは write txn（`snapshot()` が無い）と writer つき Describe だけで、世代キャッシュの lookup・insert を増やしていない。ROLLBACK 後の世代の再利用でも漏れないことをテストで確認した。
 - **V7（拡張クエリ）**: `check_extended_execute_after_ddl` の許可リストには足していない。DDL 済みの Tx の拡張クエリの CTAS は従来どおり固定文言の `0A000`（受け皿 #3697）。
+  - #3934 で確認: wire 順の拡張 CTAS は DDL 済みの Tx でも受理される（「#3934 の実装記録」）。固定文言の `0A000` で閉じるのは、Bind の後に DDL が入った portal と刻印を持たない生の `ParsedSql` だけで、どちらも意図的（V7）。
 - テスト: `sql_t40_up/sql3860_txn_ctas_after_ddl.rs`（オラクルとの一致・消えた表と列の SQLSTATE・名前・残す拒否・ルーチンの拒否・COMMIT／ROLLBACK／`ROLLBACK TO`・3 テナント）。
 - **対象外**: #3861・#3863・#3769（ビュー経由の読み取り）・#3693・#3700・#3713・#3697・#3703。
 
@@ -3952,6 +3953,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **SQL 経由で観測できない範囲**: 同じ Tx の `GRANT`・`REVOKE` は `guarded` の印で CTAS を先に閉じ、DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。この反映は共通関数の単体テスト（`core/txn_ddl/schema_recheck_tests.rs`）で担保する（CTAS は同じ関数を呼ぶ）。別セッションの確定の反映は結合テストで固定する。REVOKE の後の DDL は、DDL 権限が所有者相当のため引き続き SQL 経由では観測できない。名前解決（SELECT・DML・EXPLAIN・COPY）の側は #4041 で、所有者以外の REVOKE により固定した。
 - **テナント**: 他テナントだけにある SCHEMA と存在しない SCHEMA は同じ SQLSTATE・文言・遷移。内側の問い合わせは書き込むセッションの `PolicyContext` で読む。エラー文言に内部キーを出さない。
 - **残す拒否**: 同じ Tx の `CREATE SCHEMA` の直後は `CREATE TABLE` と同じ位置・同じ SQLSTATE で拒否（#3700）。SCHEMA 配下の表を作った後の拡張 Execute は固定文言の `0A000`（#3700）。権限系 DDL の後は #3713。一時表の CTAS は autocommit でも未対応（`intentional:`）。
+  - #3934 で確認: 権限系 DDL の後の CTAS は固定文言の `0A000` のまま（受け皿 #3533。「#3934 の実装記録」）。
 - **要件の解釈**: 許可リスト・名前解決器は緩めない。このため「同じ Tx で `CREATE SCHEMA` した SCHEMA への CTAS」は通さない（オーナー確認事項。受け皿 #3700）。
 - テスト: `sql_t40_up/sql3861_txn_ctas_schema_target.rs`、`sql80_txn_ctas.rs` の `schema_scoped_target_is_accepted`（旧拒否固定を置き換え）。
 - **対象外**: #3700・#3713・#3697・#3863。一時表の CTAS は autocommit でも未対応（`intentional:`）。
@@ -6358,6 +6360,22 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 - 上の「未対応の形」の受理は #3533。
 - 親 #3691 の close と突合結果のコメントは人が実施する（承認制）。
+
+## #3934 の実装記録（Tx 内 CTAS の積み残しの固定。SQL-52・SQL-80・WIRE-16 のポインタ。親 #3533）
+
+本番コードの変更はない。実測した現状をテストで固定し、残る拒否の受け皿と根拠を記録する。
+
+- **拡張クエリ（wire 順）**: 束縛済みセッションの DDL 済みの Tx で、wire-server と同じ順（Parse → Describe → refresh → Bind → 再 Describe → 同一性・権限の再検査 → Execute）の CTAS は受理される。件数・COMMIT 後の表は、DDL を autocommit で先に確定させた世界（オラクル）と簡易クエリに一致する（CREATE TABLE・ADD COLUMN・ENUM・INDEX・CTAS の連鎖・集計・SCHEMA 配下の作成先・同じ Tx の表を内側が読む形）。消えた表・列・名前の衝突は `42P01`・`42703`・`42P07` で、文言もオラクルと一致する。Describe は NoData で本体を実行しない。
+- **意図的に閉じる経路**: Bind の後に DDL が入った portal（固定文言「the portal was bound before DDL in this transaction; bind it again」）と、刻印を持たない生の `ParsedSql`（公開入口 `execute_parsed_in_txn`。wire の経路ではない）は固定文言の `0A000` で Tx を Failed にし、表・台帳を残さない。根拠は V7 の記録（#3551・#3822。照合の根拠が無い文を通さない fail-closed）。注記は `intentional:`。
+- **ACL 主体の行列**（`sql3934_acl_matrix`）: 運用者権限のある主体（未束縛の運用者・束縛ロール `ra`）は DDL を積む前と `CREATE TABLE` を積んだ後に受理する。運用者権限の無い主体（付与あり・初期ロールの全権限のみ・既定）は、作成先を問わず入口の権限ゲートで `42501`（固定文言）、無い SCHEMA は名前解決の `3F000`。両入口で一致する。運用者権限の無い主体が DDL 済みの Tx に入れるのは所有者で通る種別（`ALTER SCHEMA so RENAME TO ...`）だけで、その後は SCHEMA の DDL の後の固定文言の `0A000`（受け皿 #3533）が先に効く。例外として、簡易クエリで SCHEMA 配下を作成先にする `rb` は権限検査が先で `42501` になる（拡張クエリは閉鎖が先）。`ra` から `rb` への `SET ROLE` は `42501` で、`rb` として CTAS を流す経路は無い。
+- **`extended_after_ddl_needs_acl`（V2）**: 運用者権限を要する入口の権限ゲートより後ろにあり、SQL からは到達しない多重防御。到達する主体が現れたら fail-open の疑いとして扱う。
+- **テナント**: 拒否の応答は他テナントの SCHEMA・表・行の有無で変わらない。carol のように SCHEMA を持たないテナントは、存在しない SCHEMA と同じ `3F000`。
+- **確認点の掃引**（`sql3934_sweep`。実時間に依存せず束ねる）: 暗黙 Tx（public・SCHEMA 配下の作成先）と DDL 済みの明示 Tx の CTAS を、全確認点で期限切れ（`57014`）にし、表・先行の INSERT・台帳（`operation_id` 両方）が残らないこと、総確認数ちょうどで成功すること、確認数が行数で増えることを固定した。暗黙 Tx は失敗した時点で自ら終わる（Idle）。
+- **持続時間の上限**（`tests/sql80_txn_ddl_deadline.rs`。時間計測のため束ねない）: 明示 Tx（DDL の前・後）・暗黙 Tx で上限を過ぎた後の CTAS は `54000`。行ループの途中（確認点の回数で位置を決め、そこで期限まで待つ代表点 3 つ）で `54000`・Failed になり、ROLLBACK の後に表も台帳も残らない（行数は 1 文あたりの行数上限 4096 以内）。
+- **SCHEMA 配下の積み残し**（`sql3934_schema_followups`）: 暗黙 Tx の COMMIT（修飾名・`search_path`）と abort（表・行・台帳）、終了後の次の Tx に印が持ち越されないこと、同じ `SessionTransaction` の再オープン（COMMIT・ROLLBACK の後）、`operation_id` 付きの `IF NOT EXISTS` の no-op（印を立てず台帳だけ。COMMIT 後の再送 `23505`・別の文 `22023`・ROLLBACK では残らない・存在しない SCHEMA は台帳より前に `3F000`）を固定した。
+- **T10（GRANT の後の CTAS）**: Issue 本文の T10 の定義は確認できず、#3861 の記録と PR の対象外の記述から「同じ Tx で GRANT（表権限・SCHEMA の USAGE・CREATE）を積んだ後の CTAS が閉じる」と解釈した。public・SCHEMA 配下・両入口で固定文言の `0A000`（Failed・痕跡なし・名前を含まない）。無い SCHEMA は `3F000`。対照として GRANT の後の `CREATE TABLE` は受理される。注記は `tracked: #3533`（#4155 の整理と同じ受け皿）。
+- **テスト**: `sql_t40_up/sql3934_extended.rs`・`sql3934_acl_matrix.rs`・`sql3934_sweep.rs`・`sql3934_schema_followups.rs`（共通 `sql3934_common.rs`）、`sql80_txn_ddl_deadline.rs` の追記。
+- **対象外**: 権限系 DDL・SCHEMA の DDL の後の CTAS の受理は #3533。一時表の CTAS は autocommit でも未対応（`intentional:`）。Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は #3703。wire-server 越しの暗黙 Tx の応答は #3863 で固定済み。
 
 ### #3787 の整理記録（DDL 済みの Tx の `removed` 印の残る形と注記の整理。SQL-80 のポインタ）
 
