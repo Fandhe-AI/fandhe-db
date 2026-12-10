@@ -47,6 +47,8 @@ pub(crate) struct WriteMarks {
     pub(crate) ddl_column_renamed: bool,
     /// [`TxnDdlState::column_dropped`] の保存値（Issue #4208。`ROLLBACK TO` で戻す）。
     pub(crate) ddl_column_dropped: bool,
+    /// [`TxnDdlState::recreated`] の保存値（Issue #3784）。
+    pub(crate) ddl_recreated: bool,
     /// 権限・ポリシー等の DDL を積んだ印（Issue #3316）。
     pub(crate) ddl_guarded: crate::sql::transaction::GuardedMarks,
     /// 表・索引の DDL を積んだ印（Issue #3316）。

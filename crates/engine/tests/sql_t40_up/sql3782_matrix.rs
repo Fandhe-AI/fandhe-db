@@ -110,7 +110,7 @@ fn writes_before_and_after_rename_commit_under_the_new_name() {
 
 /// 入れ替え・元の名前への戻し・消した名前への改名・旧名の取り直しは、確定済みカタログの名前が別のオブジェクトを
 /// 指しうるため固定文言の `0A000` で閉じたまま（対象の有無で文言が変わらない）。
-/// tracked: #3784
+/// tracked: #3693
 #[test]
 fn renames_onto_committed_names_stay_closed() {
     use crate::sql3737_txn_update_delete_triggers::tx;

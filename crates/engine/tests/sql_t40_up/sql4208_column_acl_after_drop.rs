@@ -76,11 +76,10 @@ const SCENARIOS: &[(&str, &[&str])] = &[
     // ACL の読み取り元を write txn へ切り替えられない DDL との同居（切り替えられない形は固定文言の `0A000` で閉じる）。
     ("drop_add_empty_schema", &[DROP, ADD, "CREATE SCHEMA s2"]),
     (
-        "function_ddl_drop_add",
+        "function_ddl_drop",
         &[
             "CREATE FUNCTION one() RETURNS BIGINT LANGUAGE sql AS $$ SELECT 1 $$",
             DROP,
-            ADD,
         ],
     ),
 ];
@@ -673,5 +672,37 @@ fn single_session_after_set_role_matches_the_committed_world_or_is_closed() {
                 assert_matches_or_closed(&format!("{name} {entry:?} {sql}"), &oracle, &stacked);
             }
         }
+    }
+}
+
+/// 関数 DDL と同居した `DROP COLUMN` の後は、同名の列を `ADD COLUMN` し直す DDL も後続文も固定文言の `0A000` で閉じる
+/// （ACL の読み取り元を write txn へ切り替えられないため。旧付与が新しい列に効く形を作らせない）。
+// tracked: #3533
+// 閉じた Tx の後続文の受理は #3533 で扱う。
+#[test]
+fn function_ddl_with_drop_column_closes_the_re_add_and_the_reads() {
+    let w = World::new("fn-drop-add", &[], false);
+    let mut owner = owner_for("alice");
+    let mut subject = subject_for("alice");
+    let core = &w.stacked;
+    let ddl = [
+        "CREATE FUNCTION one() RETURNS BIGINT LANGUAGE sql AS $$ SELECT 1 $$",
+        "ALTER TABLE t DROP COLUMN a",
+    ];
+    // 1 本目の Tx: 同名の列の再追加（DDL）が閉じる。2 本目の Tx: `rb` の読み取りが閉じる（失敗で Tx が中断するため分ける）。
+    for follow in [fill(ADD, "t"), "SELECT a FROM t".to_string()] {
+        let mut t = core.new_session_transaction();
+        step(core, "alice", &mut owner, &mut t, "BEGIN");
+        for d in ddl {
+            step(core, "alice", &mut owner, &mut t, d);
+        }
+        let who = if follow.starts_with("SELECT") {
+            &mut subject
+        } else {
+            &mut owner
+        };
+        let got = tag(&tx(core, "alice", who, &mut t, &follow));
+        assert!(got.starts_with("0A000"), "{follow}: {got}");
+        let _ = tx(core, "alice", &mut owner, &mut t, "ROLLBACK");
     }
 }
