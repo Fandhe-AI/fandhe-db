@@ -185,13 +185,17 @@ pub(crate) fn show(r: &Result<SqlOutcome, SqlSurfaceError>, t: &SessionTransacti
     format!("{body} [{:?}]", t.status())
 }
 
-/// 同じ文を新しい Tx で流して台帳が残っていない（`23505` にならない）ことを確かめ、ROLLBACK で戻す。
+/// 同じ文を新しい Tx で流して成功する（台帳が残っていれば `23505` で失敗する）ことを確かめ、ROLLBACK で戻す。
+/// 成功以外（`23505` 以外の失敗を含む）は `false` を返し、エラー内容を標準エラーへ出す。
 pub(crate) fn ledger_absent(core: &EngineCore, tenant: &str, sql: &str) -> bool {
     let mut s = ddl_session();
     let mut t = core.new_session_transaction();
     tx_ok(core, tenant, &mut s, &mut t, "BEGIN");
     let r = tx(core, tenant, &mut s, &mut t, sql);
-    let absent = !matches!(&r, Err(e) if e.wire_code() == "23505");
+    let absent = r.is_ok();
+    if let Err(e) = &r {
+        eprintln!("ledger_absent: {tenant}: {sql}: {}: {e}", e.wire_code());
+    }
     let _ = tx(core, tenant, &mut s, &mut t, "ROLLBACK");
     absent
 }
