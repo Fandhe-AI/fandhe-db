@@ -179,7 +179,7 @@ fn unprivileged_denial_does_not_depend_on_objects() {
 /// 所有する表への実際に変わる `GRANT`（guarded）と所有する SCHEMA の `DROP SCHEMA`（`schema_changed`）で ACL の対象が
 /// DDL 済みの Tx に届いた後の `CREATE VIEW`。所有者相当（`RoleDdl`）を対照に、測った結果を絶対値で固定する。
 /// 拒否は固定文言で、対象の有無・他の主体の情報を含まない。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 // 根拠は同文書の「#3818 の実装記録」「#3821 の実装記録」。
 #[test]

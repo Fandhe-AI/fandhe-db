@@ -3459,6 +3459,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 再現の結果、autocommit・Tx・拡張クエリのどれでも `25`・typlen -1 で、照合の形の未対応でも Tx 固有でもない。型固有の OID は #3562 の U7 の判断待ちのため据え置いた。
 - テスト: wire-server の `sql3797_enum_result_oid`。記録: `wire-type-oid-mapping.md`「Issue #3797 追記」・`explicit-transaction.md`「PG17 との差」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 型固有の OID の公告（#3562）。
 
+### #4155 Tx 内のセキュリティ系 DDL の後の残る拒否を記録し tracked 注記を解消する（SQL-80・SQL-40 のポインタ。親 #3713）
+
+- `tracked: #3713` の注記 67 行と `tracked: #4155` の注記 9 行を仕分けた。関数の DDL の後は #3533、併記の open 番号は残し、他の未対応の形（結合 DML・`MERGE`・CTE・CTAS・混在・`SET ROLE`・ACL の対象の拡張クエリなど）は `tracked: #3533` へ付け替えた。`intentional:` はビュー経由の書き込み・DO・ルーチン本体と同じ Tx の表の `42P01` だけ。本節の時点で両番号の注記行は 0 件。
+- 記録: `docs/design/explicit-transaction.md`「#4155 の整理記録」。テスト本体・アサーション・本番ロジックは変えていない。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 新しい形の受理、Function の受理に要る Tx 対応の UDF refresh（未起票）、最終の監査と突合は #4156。
+
 ### #3784 DDL 済みの Tx で消した名前の同じ種類の作り直しの後の参照を受理する（SQL-80 のポインタ。親 #3693）
 
 - 印 `recreated` を足し、表・ビュー・SEQUENCE・消したビュー名の索引の作り直しで `removed` にしない。ACL の読み取り元を write txn にそろえ、旧 ACL を引き継がない。種類の違う取り直し等は `removed` のまま。

@@ -2,7 +2,7 @@
 //!
 //! 開く形は `sql3748_matrix.rs` が固定する。ここでは「立っている印がすべて結線済みの文だけ通す」範囲を超えて開いて
 //! いないことを、固定文言の `0A000`（名前・存在・件数を含まない）で確かめる。表・型以外の DDL（#3749 で `CREATE TABLE`・`CREATE TYPE` は受理）は意図的な拒否、
-//! 権限系 DDL の受け皿は #3713。データ変更 CTE・CTAS は #4036 で受理した（`sql4036_*.rs`）。結合 DML は #4035 で受理した（閉じたままの形は `sql4035_rejections.rs`）。
+//! 権限系 DDL の後の残る形は #3533 の残件。データ変更 CTE・CTAS は #4036 で受理した（`sql4036_*.rs`）。結合 DML は #4035 で受理した（閉じたままの形は `sql4035_rejections.rs`）。
 
 use crate::sql3748_common::{base_world, session_for, tx_as, tx_ok, verdict, wire_ext};
 
@@ -30,7 +30,7 @@ fn closed(text: &str) -> String {
 }
 
 /// `CREATE SCHEMA s` の後に閉じたままの形（SCHEMA 以外の DDL・権限系 DDL）。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
@@ -41,7 +41,7 @@ fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
         "CREATE INDEX ti ON t (body)",
         "ALTER TABLE t ADD COLUMN c INTEGER",
         "DROP TABLE t",
-        // 権限系 DDL（受け皿は #3713）
+        // 権限系 DDL（#3533 の残件）
         "CREATE ROLE rx",
     ] {
         let got = run("sql3748-rej", &["CREATE SCHEMA s"], stmt, false);
@@ -92,7 +92,7 @@ fn the_rejection_text_does_not_depend_on_the_target() {
 }
 
 /// 閉じた形は拡張クエリでも同じ。Parse の段で拒否される形は Parse の失敗、通る形は Execute で固定文言になる。
-// tracked: #3713
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_stay_closed_for_the_extended_protocol() {
@@ -138,7 +138,7 @@ fn reshaped_in_either_order_stays_closed() {
 }
 
 /// 保護対象 DDL（`guarded`）・名前を消す DDL（`removed`）との組み合わせは閉じたまま（SCHEMA の文言）。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn guarded_and_removed_combinations_stay_closed() {
     let cases: &[(&str, &[&str])] = &[
@@ -188,7 +188,7 @@ fn schema_functions_inside_insert_select_match_the_autocommit_world() {
 
 /// `guarded`・`removed` と組み合わさった Tx では、新しい SCHEMA 配下の修飾名の解決に共有 write txn を使わない
 /// （`42501` 等が出ない。固定文言の `0A000` か、確定済みカタログの `3F000` のどちらか）。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn guarded_and_removed_do_not_expose_the_writer_to_qualified_names() {
     let cases: &[(&str, &[&str])] = &[

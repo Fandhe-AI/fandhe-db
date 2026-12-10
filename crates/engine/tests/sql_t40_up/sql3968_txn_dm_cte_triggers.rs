@@ -1089,7 +1089,7 @@ fn dm_cte_triggers_do_not_cross_tenants() {
 
 // 許可リストが先に作用する形（removed・SCHEMA の変更・guarded）は、トリガ付きの表でもトリガの文言ではなく従来の固定文言
 // の `0A000` のまま。書き込みも監査行も残らない。
-// tracked: #3533, #3713, #3693
+// tracked: #3533, #3693
 #[test]
 fn forms_that_stay_rejected_after_ddl_on_a_table_with_triggers() {
     let del_trg = trg("g", "AFTER", "DELETE", "s.tt", "ROW", "rec");

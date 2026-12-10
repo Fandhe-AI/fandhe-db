@@ -458,11 +458,11 @@ fn drop_then_replace_same_name() {
 }
 
 /// 残る拒否は固定文言の `0A000` で、名前を含まない。
-// tracked: #3713, #3693
+// tracked: #3533, #3693
 #[test]
 fn remaining_rejections_are_fixed_messages() {
     let forms: [(&[&str], &str); 2] = [
-        // 関数の後（#3713）
+        // 関数の後（#3533）
         (
             &["CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$"],
             "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",

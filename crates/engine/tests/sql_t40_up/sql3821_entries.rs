@@ -161,7 +161,7 @@ fn implicit_transaction_messages_match_oracle() {
 }
 
 /// 残る拒否（関数 DDL の後）は、簡易・拡張・暗黙 Tx のどれでも固定文言の `0A000` で、名前を含まない。
-// tracked: #3713
+// tracked: #3533
 #[test]
 fn remaining_rejections_are_fixed_messages_for_every_entry() {
     let forms = [(
