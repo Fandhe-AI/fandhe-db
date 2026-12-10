@@ -558,7 +558,7 @@ fn only_this_form_changes_the_mark() {
         let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
     }
     for (d, r) in &shown {
-        // 暗黙 SEQUENCE の自動名の取り直し（BIGSERIAL の作り直し）だけが受理側。
+        // 暗黙 SEQUENCE の自動名の取り直し（BIGSERIAL の作り直し）と、`DROP TABLE sq CASCADE`（matview を道連れにする形）が受理側。
         if d.contains("BIGSERIAL") || d == "DROP TABLE sq CASCADE" {
             assert!(!r.starts_with("0A000"), "{d}: {r}");
         } else {

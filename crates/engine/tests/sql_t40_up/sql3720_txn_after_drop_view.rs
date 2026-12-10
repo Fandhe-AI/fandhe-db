@@ -1491,7 +1491,7 @@ fn trigger_bodies_routines_and_cursors_never_read_the_dropped_view() {
     assert!(matches!(r, Resp::Err("0A000", _)), "{r:?}");
 }
 
-/// CASCADE: 依存ビューの連鎖は全部「無い」になり、matview が連鎖に入る形（直接・ビュー越し）は厳格側のまま。
+/// CASCADE: 依存ビューの連鎖は全部「無い」になり、matview が連鎖に入る形（直接・ビュー越し）も受理側。
 /// `DROP VIEW` が連鎖で消すのはビューと matview だけ（外部キーは表の DROP だけ）。
 #[test]
 fn cascade_chains_are_dropped_and_matview_in_the_chain_is_accepted() {
