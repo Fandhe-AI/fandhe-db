@@ -282,8 +282,7 @@ fn drop_table_cascade_removed_view_dml_is_undefined_table() {
 }
 
 #[test]
-// tracked: #3693
-fn cascade_removing_matview_stays_strict() {
+fn cascade_removing_matview_is_accepted() {
     let (core, _g) = new_core("sql3720-matview");
     seed(&core);
     setup(&core, "alice", "CREATE VIEW v AS SELECT id, body FROM t");
@@ -294,7 +293,16 @@ fn cascade_removing_matview_stays_strict() {
     );
     assert_eq!(
         probe(&core, "alice", &["DROP VIEW v CASCADE"], "SELECT id FROM u"),
-        Err("0A000")
+        Ok(2)
+    );
+    assert_eq!(
+        probe(
+            &core,
+            "alice",
+            &["DROP VIEW v CASCADE"],
+            "SELECT id FROM mv"
+        ),
+        Err("42P01")
     );
 }
 
@@ -1483,11 +1491,10 @@ fn trigger_bodies_routines_and_cursors_never_read_the_dropped_view() {
     assert!(matches!(r, Resp::Err("0A000", _)), "{r:?}");
 }
 
-/// CASCADE: 依存ビューの連鎖は全部「無い」になり、matview が連鎖に入る形（直接・ビュー越し）は厳格側のまま。
+/// CASCADE: 依存ビューの連鎖は全部「無い」になり、matview が連鎖に入る形（直接・ビュー越し）も受理側。
 /// `DROP VIEW` が連鎖で消すのはビューと matview だけ（外部キーは表の DROP だけ）。
 #[test]
-// tracked: #3693
-fn cascade_chains_are_removed_and_matview_in_the_chain_stays_strict() {
+fn cascade_chains_are_dropped_and_matview_in_the_chain_is_accepted() {
     let (core, _g) = acl_world("sql3720-chain", "granted", false);
     auto_as(&core, OWN, "CREATE VIEW dep AS SELECT id FROM v");
     auto_as(&core, OWN, "CREATE VIEW dep2 AS SELECT id FROM dep");
@@ -1505,14 +1512,19 @@ fn cascade_chains_are_removed_and_matview_in_the_chain_stays_strict() {
         run_obs(&core, &obs(OPERATOR, &pre, "SELECT id FROM u")),
         (id_rows(&[1]), None)
     );
-    // matview が連鎖の末端（ビュー越し）にある形は厳格側。
+    // matview が連鎖の末端（ビュー越し）にある形も受理する。
     auto_as(
         &core,
         OWN,
         "CREATE MATERIALIZED VIEW mv AS SELECT id FROM dep2",
     );
     for pre in [["DROP VIEW v CASCADE"], ["DROP VIEW dep CASCADE"]] {
-        let (r, _) = run_obs(&core, &obs(OPERATOR, &pre, "SELECT id FROM u"));
-        assert!(matches!(r, Resp::Err("0A000", _)), "{pre:?}: {r:?}");
+        assert_eq!(
+            run_obs(&core, &obs(OPERATOR, &pre, "SELECT id FROM u")),
+            (id_rows(&[1]), None),
+            "{pre:?}"
+        );
+        let (r, _) = run_obs(&core, &obs(OPERATOR, &pre, "SELECT id FROM mv"));
+        assert!(matches!(r, Resp::Err("42P01", _)), "{pre:?}: {r:?}");
     }
 }

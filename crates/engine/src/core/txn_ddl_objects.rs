@@ -214,13 +214,8 @@ impl EngineCore {
                     // `IF EXISTS` で対象が無い no-op は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                // Issue #3720: `DROP VIEW` は `DROP TABLE` と同じく、重ね見が消えた名前を「無い」とする `dropped` で
-                // 足りる。ただし CASCADE が matview を道連れにした場合は、`materialized_view_columns` が確定済みカタログ
-                // の古い定義を読むため厳格側（`removed`）に倒す（受け皿は #3693）。
-                let strict = outcome
-                    .cascaded
-                    .iter()
-                    .any(|o| matches!(o, crate::catalog::CascadedObject::MaterializedView { .. }));
+                // matview を道連れにした DROP も `dropped` で足りる。消えた matview は版表の差分に載らず、
+                // 重ね見の `overlay_view_absent` が「無い」を返す（Issue #3786）。
                 if in_schema && !outcome.skipped {
                     // Issue #4020: SCHEMA 配下の DROP は常に厳格側（`removed`）に倒す（#3746 の `DROP TABLE` と同じ）。
                     // ACL・所有者・INSTEAD OF トリガを同じ write txn で消すため、確定済みカタログを読む後続を閉じ、
@@ -228,8 +223,8 @@ impl EngineCore {
                     txn.mark_ddl_done(true, Vec::new());
                     txn.mark_schema_relation_dropped();
                 } else {
-                    txn.mark_ddl_done(!outcome.skipped && strict, Vec::new());
-                    if !outcome.skipped && !strict {
+                    txn.mark_ddl_done(false, Vec::new());
+                    if !outcome.skipped {
                         txn.mark_ddl_dropped();
                     }
                 }

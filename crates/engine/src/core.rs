@@ -3848,6 +3848,20 @@ impl EngineCore {
 }
 
 impl EngineCore {
+    /// matview の定義を、同じ Tx で消えた名前は「無い」として引く（`view_definition_overlaid` の matview 版）。
+    /// 判定できない区間（非表のキーを未走査）は確定済みカタログのまま（fail-closed）。
+    fn matview_definition_overlaid(
+        &self,
+        name: &str,
+    ) -> crate::catalog::Result<Option<crate::catalog::materialized::MaterializedViewDef>> {
+        if crate::sql::txn_overlay::overlay_view_absent(&self.storage, name) {
+            return Ok(None);
+        }
+        self.storage.materialized_view_definition(name)
+    }
+}
+
+impl EngineCore {
     /// 指定パスの `redb` データベースを開き、既定の検索エンジン
     /// （[`crate::search_engine::default_engine`]）を注入した `EngineCore` を構築する。
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
@@ -6969,7 +6983,8 @@ impl EngineCore {
                     // matview（TABLE-42・Issue #1664）も行を直接書けないオブジェクト。表・ビュー・
                     // 索引と名前空間を共有するため、書き込み対象にされたら `42809` へ揃える。
                     // 照会の失敗は「存在しない」と同一視せず、同じ写像で `XX000` にする。
-                    Ok(false) => match self.storage.materialized_view_definition(name) {
+                    // 重ね見が張られた区間で同じ Tx が消した matview は「無い」とする（`42P01` のまま）。
+                    Ok(false) => match self.matview_definition_overlaid(name) {
                         Ok(def) => def.is_some(),
                         Err(lookup_err) => return crate::catalog::table_lookup_error(lookup_err),
                     },
@@ -6995,7 +7010,7 @@ impl EngineCore {
         e: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
         if let crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name } = &e {
-            match self.storage.materialized_view_definition(name) {
+            match self.matview_definition_overlaid(name) {
                 Ok(Some(_)) => {
                     return crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
                         name: name.clone(),

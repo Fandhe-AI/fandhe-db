@@ -1774,15 +1774,15 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | DDL | 印 |
 | --- | --- |
 | `DROP TABLE`（matview を道連れにしない。SERIAL・IDENTITY の所有 SEQUENCE の道連れを含む。#3780） | `dropped` |
-| `DROP TABLE`（CASCADE で matview が消える） | `removed`（受け皿 #3786） |
+| `DROP TABLE`（CASCADE で matview が消える。#3786） | `dropped` |
 | `DROP INDEX` | `dropped` |
-| `DROP VIEW`（CASCADE で matview が消える形を除く。#3720） | `dropped` |
+| `DROP VIEW`（CASCADE で matview が消える形を含む。#3720・#3786） | `dropped` |
 | `DROP SEQUENCE`（#3779） | `dropped`（`ddl_evict` を積む。同名の再作成は厳格側） |
 | `ALTER SEQUENCE` の RESTART・オプション変更（#3779） | 印なし |
 | `DROP TYPE`（`public` の ENUM。#3781） | 印なし（`CREATE TYPE` と同じ。型は関係と名前空間が別） |
 | `DROP TYPE`（SCHEMA 配下の ENUM。#4023） | 印なし（public と同じ。`IF EXISTS` の skip は印を戻す） |
 | `RENAME TO`（public の表・SEQUENCE の単独形で、改名先が確定済みカタログに無い。#3782） | `renamed`＋`dropped`（下の「#3782 の実装記録」） |
-| `DROP VIEW`（CASCADE で matview が消える）・SCHEMA 配下や改名先が確定済みの `RENAME TO`・SCHEMA 配下の `RENAME COLUMN`（public の `RENAME COLUMN` は #3783 で `column_renamed`） | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
+| SCHEMA 配下や改名先が確定済みの `RENAME TO`・SCHEMA 配下の `RENAME COLUMN`（public の `RENAME COLUMN` は #3783 で `column_renamed`） | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る同じ種類の名前の作り直し | `recreated`（#3784。「#3784 の実装記録」） |
 | 同上で、種類の違う取り直し・改名済み・SCHEMA 配下・SERIAL の自動名の取り直し | `removed`（受け皿 #3693・#3785） |
 
@@ -6250,3 +6250,12 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 - 拡張クエリ・Describe の ACL の対象の主体の受理は #3533。
 - 関数 DDL と同居したとき、および空の SCHEMA と同居したときの拒否（固定文言の `0A000`）の受理は #3533。
+
+### #3786 の実装記録（matview を道連れにする DROP TABLE・DROP VIEW の CASCADE の後の参照。SQL-80）
+
+- **印**: public の `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE` が matview を道連れにする形も `dropped` にする（`removed` を外す）。消えた matview は版表の差分に載らず、重ね見の `overlay_view_absent` が「無い」（`42P01`）を返すため、`dropped` で足りる。
+- **読み替えの修正**: `reclassify_write_to_view_error_for`・`reclassify_matview_write_error` の matview 定義の照会を `matview_definition_overlaid` へ替え、同じ Tx が消した matview への書き込みが `42809` でなく `42P01` になるようにした（重ね見が判定できない区間は従来どおり確定済みカタログ）。
+- **残す拒否**（固定文言の `0A000`）: SCHEMA 配下の CASCADE が matview に届く形（#3703）、種類の違う名前の取り直し・他の `removed` の形（#3693）、DDL の前に Parse・Bind した portal（#3697）。
+- **監査（確定済みカタログを読む箇所）**: 上記 2 関数は重ね見ガードを追加。`TableLookup::materialized_view_columns` は重ね見つきの実装を通る。matview の実体の読み取りは Tx では write txn が渡る。
+- **テスト**: engine の `sql3786_matrix`（オラクル一致と絶対値）。既存の拒否固定（sql3720・sql3721・sql3780）は受理側へ更新。
+- **対象外**: `DROP VIEW ... CASCADE` の連鎖への中断の確認点の追加は #3533。matview の実体化の認可は #3632。SCHEMA 配下は #3703・#3693。PG17 の実機照合は未実施。

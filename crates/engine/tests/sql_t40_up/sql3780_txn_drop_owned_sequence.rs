@@ -521,7 +521,7 @@ fn generation_reuse_does_not_leak_after_rollback() {
 }
 
 /// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。
-// tracked: #3786, #3693
+// tracked: #3693
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn only_this_form_changes_the_mark() {
@@ -535,6 +535,7 @@ fn only_this_form_changes_the_mark() {
     );
     let mut shown = Vec::new();
     for ddls in [
+        // matview を道連れにする CASCADE は受理する（Issue #3786）。
         vec!["DROP TABLE sq CASCADE"],
         vec!["DROP TABLE s.t, plain"],
         vec!["DROP TABLE s.t"],
@@ -557,8 +558,8 @@ fn only_this_form_changes_the_mark() {
         let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
     }
     for (d, r) in &shown {
-        // 暗黙 SEQUENCE の自動名の取り直し（BIGSERIAL の作り直し）だけが受理側。
-        if d.contains("BIGSERIAL") {
+        // 暗黙 SEQUENCE の自動名の取り直し（BIGSERIAL の作り直し）と、`DROP TABLE sq CASCADE`（matview を道連れにする形）が受理側。
+        if d.contains("BIGSERIAL") || d == "DROP TABLE sq CASCADE" {
             assert!(!r.starts_with("0A000"), "{d}: {r}");
         } else {
             assert!(r.starts_with("0A000"), "{d}: {r}");
