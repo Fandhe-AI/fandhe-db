@@ -251,3 +251,130 @@ fn other_tenants_rows_do_not_change_responses() {
         Some("42P01: undefined table: nv [Failed]")
     );
 }
+
+/// 同じ Tx で `DROP VIEW vw` した後の `MERGE ... USING vw` は、DROP を先に確定させた世界と一致し `42P01`。
+#[test]
+fn merge_from_a_view_dropped_in_the_same_tx_is_undefined_table() {
+    let p = pair("d3973", &["DROP VIEW vc", "DROP VIEW vw"]);
+    for entry in ENTRIES {
+        let a = observe(&p.a, entry, &p.ddls, &[], INS);
+        let b = observe(&p.b, entry, &[], &[], INS);
+        assert_eq!(a, b, "{entry:?}");
+        // 拡張クエリの Parse の拒否は Tx の状態を変えない（接続層が応答する）。
+        let status = if entry == Entry::Ext {
+            "InTransaction"
+        } else {
+            "Failed"
+        };
+        assert_eq!(
+            b,
+            format!("42P01: undefined table: vw [{status}]"),
+            "{entry:?}"
+        );
+    }
+}
+
+/// ビュー・表の定義はテナント間で共有のカタログに属し、テナントごとに別の定義は持てない（行だけがテナントで分かれる）。
+/// bob が alice と同名のビューを別の定義で作ろうとしても重複で拒否され、alice の定義は変わらない（行の有無の比較は
+/// `other_tenants_rows_do_not_change_responses`）。
+#[test]
+fn other_tenants_cannot_redefine_a_same_named_view() {
+    let w = built("v3973", &[]);
+    let mut b = operator("bob");
+    let r = w.core.execute_sql_in_session(
+        &ctx("bob"),
+        &mut b,
+        "CREATE VIEW vw AS SELECT id, body FROM u WHERE id > 100",
+    );
+    assert_eq!(shown(&r), "42P07: relation already exists: vw");
+    let a = observe(&w, Entry::Simple, &[], &[], INS);
+    assert_eq!(
+        a,
+        "Merge(MergeOutcome { rows_affected: 3 }) [InTransaction]"
+    );
+}
+
+/// ROLLBACK・ROLLBACK TO の後に、autocommit でビューと行の有無を確かめる。
+#[test]
+fn rollback_and_rollback_to_leave_no_view_and_no_rows_in_autocommit() {
+    let w = built("r3973", &[]);
+    let read = |sql: &str| {
+        let mut s = SessionState::default();
+        shown(&w.core.execute_sql_in_session(&ctx("alice"), &mut s, sql))
+    };
+    let mut s = operator_session("alice");
+    let mut t = w.core.new_session_transaction();
+    ok(&w.core, "alice", &mut s, &mut t, "BEGIN");
+    ok(&w.core, "alice", &mut s, &mut t, "SAVEPOINT a");
+    ok(&w.core, "alice", &mut s, &mut t, NV);
+    ok(&w.core, "alice", &mut s, &mut t, M_NV);
+    ok(&w.core, "alice", &mut s, &mut t, "ROLLBACK TO a");
+    ok(&w.core, "alice", &mut s, &mut t, "COMMIT");
+    assert_eq!(read("SELECT id FROM t"), "SELECT 0 []");
+    assert_eq!(read("SELECT id FROM nv"), "42P01: undefined table: nv");
+
+    let mut s = operator_session("alice");
+    let mut t = w.core.new_session_transaction();
+    ok(&w.core, "alice", &mut s, &mut t, "BEGIN");
+    ok(&w.core, "alice", &mut s, &mut t, NV);
+    ok(&w.core, "alice", &mut s, &mut t, M_NV);
+    ok(&w.core, "alice", &mut s, &mut t, "ROLLBACK");
+    assert_eq!(read("SELECT id FROM t"), "SELECT 0 []");
+    assert_eq!(read("SELECT id FROM nv"), "42P01: undefined table: nv");
+}
+
+/// 基表 `u` に RLS のポリシー（`id > 1`）があるとき、ビュー元の MERGE は実行者（束縛ロール）のポリシーで絞られた行だけを
+/// 対象にする。DDL を同じ Tx に積んだ世界と、先に確定させた世界で一致する。
+#[test]
+fn view_source_merge_sees_only_rows_allowed_by_the_executors_policy() {
+    const EXTRA: &str = "ALTER TABLE t ADD COLUMN extra TEXT";
+    let owner_session = || {
+        let mut s = SessionState::default();
+        s.allow_ddl();
+        s.bind_role_ids(1, 1);
+        assert!(s.bind_resolution_tenant("alice"));
+        s
+    };
+    let role_session = || {
+        let mut s = SessionState::default();
+        s.allow_ddl();
+        s.bind_role_ids(2, 2);
+        assert!(s.bind_resolution_tenant("alice"));
+        s
+    };
+    let make = |label: &str, committed: &[&str]| {
+        let w = crate::sql3743_common::world(label);
+        let mut op = operator_session("alice");
+        auto(&w, "alice", &mut op, "CREATE ROLE own");
+        auto(&w, "alice", &mut op, "CREATE ROLE r");
+        let mut o = owner_session();
+        for q in crate::sql3769_common::SETUP
+            .iter()
+            .chain(
+                [
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON t TO r",
+                    "GRANT SELECT ON u TO r",
+                    "GRANT SELECT ON vw TO r",
+                    "ALTER TABLE u ENABLE ROW LEVEL SECURITY",
+                    "CREATE POLICY u_sel ON u FOR SELECT USING (id > 1)",
+                ]
+                .iter(),
+            )
+            .chain(committed.iter())
+        {
+            auto(&w, "alice", &mut o, q);
+        }
+        w
+    };
+    let a = make("p3973-a", &[]);
+    let b = make("p3973-b", &[EXTRA]);
+    for entry in ENTRIES {
+        let ra = observe_one(&a, "alice", entry, &mut role_session(), &[EXTRA], &[], INS);
+        let rb = observe_one(&b, "alice", entry, &mut role_session(), &[], &[], INS);
+        assert_eq!(ra, rb, "{entry:?}");
+        assert_eq!(
+            rb, "Merge(MergeOutcome { rows_affected: 2 }) [InTransaction]",
+            "{entry:?}"
+        );
+    }
+}

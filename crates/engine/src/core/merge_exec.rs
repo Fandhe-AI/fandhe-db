@@ -459,10 +459,13 @@ impl EngineCore {
     }
 
     /// [`Self::bind_merge_stmt_with_schemas`] の、共有 write txn からスキーマを読む版（Issue #3736。SQL-80 のポインタ）。
-    /// DDL を積んだ明示 Tx 専用で、同じ Tx で作った表・足した列を束縛できる（実行器は write txn から再読込して
-    /// 照合するため、確定済みスナップショットで束縛すると食い違う）。対象は実表または単純形ビュー
-    /// （INSTEAD OF・指紋・基底表スキーマとも write txn から導く。Issue #3976）、元は実表（ビューは固定文言の `0A000`）。部分クエリの元は Issue #3972 で、内側が許可リストと同じ述語を通る形だけ write txn から束縛する。束縛規則は `bind_merge` を共有する。write txn の
-    /// `snapshot()` は `None` のため世代キーのキャッシュには載らない。
+    /// DDL を積んだ明示 Tx 専用で、同じ Tx で作った表・足した列・ビューを束縛できる（実行器は write txn から再読込して
+    /// 照合するため、確定済みスナップショットで束縛すると食い違う）。対象は実表または単純形ビュー（INSTEAD OF・指紋・
+    /// 基底表スキーマとも write txn から導く。Issue #3976）。元は実表または単純形ビュー（Issue #3973。`source_view`・
+    /// `source_visible` も write txn から導く）で、列別名つき・評価後射影形・matview は固定文言の `0A000`。
+    /// ビュー対象とビュー元の組は多重防御で閉じる。部分クエリの元は Issue #3972 で、内側が許可リストと同じ述語を通る形だけ
+    /// write txn から束縛する。束縛規則は `bind_merge` を共有する。write txn の `snapshot()` は `None` のため
+    /// 世代キーのキャッシュには載らない。
     pub(super) fn bind_merge_stmt_in_writer(
         &self,
         session: &SessionState,
@@ -549,7 +552,7 @@ impl EngineCore {
 
     /// Issue #3829: DDL 済みの Tx の拡張クエリ（Describe(S)・Describe(P)・Bind の再解決）が、`MERGE` の結果列を
     /// 共有 write txn から導く。Execute の束縛（[`Self::bind_merge_stmt_in_writer`]）と同じ入口を通すので、束縛規則・
-    /// ビューと部分クエリの拒否文言・読み取り元が Describe と Execute で一致する。`dummy_flags` は Describe の
+    /// ビュー対象とビュー元の組・部分クエリの拒否文言・読み取り元が Describe と Execute で一致する。`dummy_flags` は Describe の
     /// `$n` ダミー値フラグ。`RETURNING` なしは `None`。
     pub(super) fn describe_merge_writer(
         &self,

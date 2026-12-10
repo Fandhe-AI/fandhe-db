@@ -118,9 +118,7 @@ impl EngineCore {
             }
             ParsedSql::ExplainDml(explain) => {
                 // Issue #4043: 結合形・`MERGE` の `output:` 列導出も、writer があれば共有 write txn から行う。
-                // 入口（`txn_ddl::post_ddl_explain_dml_allowed`）と同じ述語で受理しない形（部分クエリの元。
-                // 受け皿は #3691）だけ多重防御で固定文言の `0A000`。`bind_merge_stmt_in_writer` は部分クエリの元を
-                // 受理するため、この防御は必須。ビュー元は下の `MERGE` の腕が束縛後に閉じる。writer 版の束縛は実行器と同じで世代キャッシュを経由しない（V4）。
+                // 入口と同じ述語で受理しない形は多重防御で固定文言の `0A000`（ビューは `MERGE` の腕が閉じる）。
                 if writer.is_some() && !super::txn_ddl::post_ddl_explain_dml_allowed(explain) {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(
                         "this statement form is not supported after DDL inside a transaction block yet",
@@ -159,8 +157,8 @@ impl EngineCore {
                         Some(w) => {
                             let (bound, schemas) =
                                 self.bind_merge_stmt_in_writer(session, w, v, &[])?;
-                            // 多重防御: ビュー元は束縛が通すため、解析の段とは独立に閉じる（受け皿は #3691）。
-                            if schemas.source_view.is_some() {
+                            // 多重防御: 束縛はビュー元・ビュー対象を通すため、解析の段とは独立に閉じる（受け皿は #3691）。
+                            if schemas.source_view.is_some() || schemas.target_view.is_some() {
                                 return Err(crate::catalog::view_read_after_ddl_unsupported());
                             }
                             bound
