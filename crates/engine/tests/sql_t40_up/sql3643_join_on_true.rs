@@ -277,9 +277,14 @@ fn a_visible_column_named_true_keeps_the_column_meaning() {
 fn a_quoted_true_without_such_a_column_stays_undefined_column() {
     let (core, _g) = open();
     for t in TENANTS {
-        for kw in ["JOIN", "LEFT JOIN"] {
+        for (kw, on) in [
+            ("JOIN", "\"true\""),
+            ("LEFT JOIN", "\"true\""),
+            ("JOIN", "(\"true\")"),
+            ("LEFT JOIN", "((\"true\"))"),
+        ] {
             let sql = format!(
-                "SELECT d.id AS a, e.id AS b FROM docs d {kw} docs2 e ON \"true\" ORDER BY a, b LIMIT 100"
+                "SELECT d.id AS a, e.id AS b FROM docs d {kw} docs2 e ON {on} ORDER BY a, b LIMIT 100"
             );
             let err = query(&core, t, &sql).expect_err("quoted true is a column reference");
             assert!(
