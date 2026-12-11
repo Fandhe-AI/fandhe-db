@@ -6467,7 +6467,7 @@ Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` �
 - **検査の範囲**: 遅延するのは `INITIALLY DEFERRED` の FK だけ。`NOT DEFERRABLE`・`DEFERRABLE INITIALLY IMMEDIATE` は従来どおり文末に検査し、明示 Tx は `Failed` になる。違反は COMMIT で `23503` になり Tx 全体が巻き戻る（子表・対象表とも何も残らない）。
 - **`SET CONSTRAINTS` は非対応のまま**（`42601`。`foreign-key.md` の D14）。受入基準の「`SET CONSTRAINTS ... IMMEDIATE` で即時検査に戻る」は、この構文が無いため実装できない。非対応を固定するテストを置いた。
 - **変異確認**: 腕の `TriggerWrittenTablesScope`（区間の張り出しと `take()` の記録）を外すと、`sql4232` の 9 件のうち 6 件（遅延が COMMIT まで効く 2 件・3 テナント・`SAVEPOINT` の 3 件）が落ちる。残る 3 件（即時制約・`SET CONSTRAINTS` の非対応・副文の失敗）は腕の有無に依らない固定である。
-- **変異確認（`take()` のループ）**: `trigger_scope.take()` からの `mark_written` のループだけを消しても `sql4232` の 9 件は全て通る（生き残る）。COMMIT の検査対象が `written_by_tenant` と表世代由来の dirty 集合の和で、トリガが書いた表は世代の bump で dirty に入るため。ループは記録の取りこぼしを防ぐ二重化として残し、観測で殺せる形は無い。`SAVEPOINT` の 4 件（簡易・拡張）は `ROLLBACK TO` の後の巻き戻しと見逃しを固定する。
+- **変異確認（`take()` のループ）**: `trigger_scope.take()` からの `mark_written` のループだけを消しても `sql4232` の 9 件は全て通る（生き残る）。COMMIT の検査対象が `written_by_tenant` と表世代由来の dirty 集合の和で、トリガが書いた表は世代の bump で dirty に入るため。ループは記録の取りこぼしを防ぐ二重化として残し、観測で殺せる形は無い。`SAVEPOINT` の 3 件（簡易・拡張）は `ROLLBACK TO` の後の巻き戻しと見逃しを、副文の失敗の 1 件は Tx が `Failed` になり何も残らないことを固定する。
 - **テスト**: `sql4232_dm_cte_deferred_fk.rs`（束ね先 `sql_t40_up`）。トリガの時点（BEFORE・AFTER）× 副文の形（INSERT・UPDATE・DELETE）× 経路（autocommit・明示 Tx・DDL 済みの Tx × 簡易・拡張）で、遅延（COMMIT で `23503`・親行を COMMIT 前に足せば確定）・即時（`NOT DEFERRABLE`・`INITIALLY IMMEDIATE` は文末）・`SET CONSTRAINTS` の `42601` を固定する。3 テナントでは、bob だけが親行を持つ世界でも alice の結果が alice だけの世界と一致し、応答に他テナントの名前が出ない。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - **対象外**: `SET CONSTRAINTS` の実装（受け皿は #4242）。
