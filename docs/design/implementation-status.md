@@ -3614,3 +3614,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4232_dm_cte_deferred_fk`（束ね先 `sql_t40_up`。autocommit・明示 Tx・DDL 済みの Tx × 簡易・拡張、3 テナント）。変異確認は腕を外すと 9 件のうち 6 件が落ちる。記録: `docs/design/explicit-transaction.md`「#4232 の実装記録」。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: `SET CONSTRAINTS` は非対応のまま（`42601`。`foreign-key.md` の D14。受け皿は #4242）。
+
+### Issue #3541: scan_where_nosort_k500 の退行（66838ad60 対 7617fafaa）をハーネスを揃えた A/B で切り分ける（#3226・#3301 の追跡）
+
+- 変更: 計測の記録のみ。`bench-data/scan-harness-ab-3541/`（`run_round.sh`・`make_summary.sh`・生データ・`NOTES.md`）と `hybrid-rrf-latency-breakdown.md` の「Issue #3541」節を追加。本番コード・依存・CI 構成の変更なし。
+- 結果: x86_64 本機（共有機・参考値）の 2x2（バイナリ × ハーネス・N=5）で、5 比較とも比は 0.993〜1.005 で帯内。Mac mini の +7〜9% は本機で再現せず、原因は未特定（bisect せず）。
+- 対象外: Mac mini での 2x2 再計測（受け皿の Issue は未起票・承認待ち）。
