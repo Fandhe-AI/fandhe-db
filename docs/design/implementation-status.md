@@ -3626,3 +3626,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: 計測の記録のみ。`bench-data/scan-harness-ab-3541/`（`run_round.sh`・`make_summary.sh`・生データ・`NOTES.md`）と `hybrid-rrf-latency-breakdown.md` の「Issue #3541」節を追加。本番コード・依存・CI 構成の変更なし。
 - 結果: x86_64 本機（共有機・参考値）の 2x2（バイナリ × ハーネス・N=5）で、5 比較とも比は 0.993〜1.005 で帯内。Mac mini の +7〜9% は本機で再現せず、原因は未特定（bisect せず）。
 - 対象外: Mac mini での 2x2 再計測（受け皿の Issue は未起票・承認待ち）。
+
+### Issue #3584: Mac mini の A/B 計測スクリプトの負荷の検査とビルド先の排他（#3226・#3301 の追跡）
+
+- 変更: `bench-data/mac-mini-ab-3226/` の `run_all.sh`・`build_stash.sh`・`make_summary.sh` と `NOTES.md`。本番コード・依存・CI 構成の変更なし。計測済みのデータ・`summarize-output.md` は変えていない（再生成で差分なし）。
+- 内容: 負荷の取得失敗・書式不正・記録失敗では、計測を始めず（または run を確定せず）非 0 で止まる。`BENCH_ROUNDS` は 10 進で扱う。同じ `BENCH_TARGET` の退避は `mkdir` ロックで排他する。冒頭のペア数は検証済みの値から作る。
+- 検証: docker の bash 3.2.57 でスタブ（sysctl・uptime・python）により確認。macOS の `/bin/bash` では未確認。
+- 対象外: `scan-harness-ab-3541/run_round.sh` にある同じ形の `stamp` と `load1` の問題（受け皿の Issue は未起票・承認待ち）。
