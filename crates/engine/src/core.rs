@@ -6403,8 +6403,7 @@ impl EngineCore {
         &self,
         sql: &str,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
-        let tokens = crate::sql::lexer::tokenize_marked(sql)?;
-        let tokens = crate::sql::cursor::insert_omitted_delimiter(sql, tokens, &self.result_limits);
+        let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
         self.parse_tokens(tokens)
     }
 
@@ -10352,8 +10351,7 @@ impl EngineCore {
         path: Option<PreparedPathInput<'_>>,
         gate: &mut PathGate,
     ) -> Result<PreparedSql, crate::sql::allowlist::SqlSurfaceError> {
-        let lexed = crate::sql::lexer::tokenize_with_params(sql)?;
-        let lexed = crate::sql::cursor::insert_omitted_delimiter(sql, lexed, &self.result_limits);
+        let lexed = crate::sql::cursor::tokenize_with_params_motion(sql, &self.result_limits)?;
         let mut tokens = Self::normalize_row_count_clauses(lexed)?;
         // `schema.table` のテーブル参照を解決して未修飾の名前（public）または内部キー（テナントの
         // SCHEMA 配下）へ置き換える（TABLE-27・Issue #1714・#1717）。位置推論・型推論・Bind の再
@@ -12570,8 +12568,7 @@ impl EngineCore {
         session: &mut crate::sql::mode::SessionState,
         sql: &str,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        let tokens = crate::sql::lexer::tokenize_marked(sql)?;
-        let tokens = crate::sql::cursor::insert_omitted_delimiter(sql, tokens, &self.result_limits);
+        let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
         // SQL-38 (4)・Issue #1958: `LOCK` はトランザクション外なら、構造検証の後・SCHEMA 解決と
         // `search_path` ゲートより前に `25P01` にする（名前由来の `3F000`／`42P01` に化けさせない）。
         if crate::sql::lock_table::is_lock_statement(&tokens) {
@@ -12747,9 +12744,7 @@ impl EngineCore {
             let _session_tz_scope = session_time_zone_scope(session);
             // `parse_sql` と同じ字句解析 → 構文検証に、一時カタログの細かいゲートを足したもの。
             let parsed = (|| {
-                let tokens = crate::sql::lexer::tokenize_marked(sql)?;
-                let tokens =
-                    crate::sql::cursor::insert_omitted_delimiter(sql, tokens, &self.result_limits);
+                let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
                 // SQL-38 (4)・Issue #1958: `Idle`（トランザクション外）の `LOCK` は構造検証の後、
                 // 名前解決・`search_path` ゲートより前に `25P01`（`Failed` は上で `25P02` 済み）。
                 if txn.status() == crate::sql::transaction::TransactionStatus::Idle

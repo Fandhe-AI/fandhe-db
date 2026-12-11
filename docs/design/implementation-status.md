@@ -3677,3 +3677,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: テストのみ。省略形（`FETCH c`）と明示形（`FETCH NEXT FROM c`）で、Bind の後に `CLOSE` と同名の再 `DECLARE` をすると最初の Execute が `34000` になり、再宣言した個体の位置が動かないことを固定する。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `wire15_cursor_portal_binding.rs` の `first_execute_rejected_after_redeclare_with_fetch_without_from`・`first_execute_rejected_after_redeclare_with_fetch_next_from`・対照の `first_execute_of_fetch_without_from_returns_row_from_bound_cursor`。
 - 対象外: 束縛処理（`CursorBinding`・`fetch_cursor_binding`）の変更（テストだけで通ることを確認）。
+
+### Issue #3617: 区切り語を省いた FETCH／MOVE の字句解析を 1 回にする（WIRE-27 のポインタ。#3556 の追跡）
+
+- 内容: `sql::lexer` に引用付き識別子の位置を同時に返す入口（`tokenize_marked_quoted_at`・`tokenize_with_params_quoted_at`）を足し、`insert_omitted_delimiter` は文字列を取らず位置を受け取る形にした（再解析を廃止）。入口 4 か所は `sql::cursor::tokenize_marked_motion`／`tokenize_with_params_motion` を呼ぶ。受理・拒否・SQLSTATE・文言は不変。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `fetch_move_main_parity.tsv` の既存照合テスト（再生成なし）、`sql::cursor::motion_parity::omitted_delimiter_lexes_once_per_entry`（走査本体の呼び出しが 1 回・補完単独は 0 回）、`sql::lexer::tests::quoted_at_returns_positions_and_same_tokens`。
+- 対象外: 入力上限（`MAX_INPUT_LEN`・`MAX_TOKEN_COUNT`）の変更。
