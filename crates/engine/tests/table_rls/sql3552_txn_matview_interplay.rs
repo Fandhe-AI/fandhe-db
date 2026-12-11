@@ -212,3 +212,50 @@ fn committed_matview_survives_refused_alter_of_its_base_table() {
     }
     auto_ok(&core, "SELECT body FROM mv");
 }
+
+/// 依存するマテビューの名前（固定文言にも基底表名にも部分一致しない）。
+const SECRET_MV: &str = "secret_dep_mv";
+
+/// 依存による暫定拒否の応答は、依存するオブジェクトの名前を含まない（存在の漏えいを避ける固定文言）。
+#[test]
+// intentional: docs/design/alter-table-rename-table.md, docs/design/alter-table-rename-column.md
+fn matview_dependent_alter_refusal_does_not_name_the_dependent() {
+    let mv_sql = format!("CREATE MATERIALIZED VIEW {SECRET_MV} AS SELECT body FROM docs");
+    for ddl in [
+        "ALTER TABLE docs RENAME TO docs2",
+        "ALTER TABLE docs RENAME COLUMN body TO body2",
+        "ALTER TABLE docs ALTER COLUMN n TYPE BIGINT",
+    ] {
+        let (core, _g) = new_core("s3638-mv-auto");
+        auto_ok(&core, &mv_sql);
+        let auto_err = core
+            .execute_sql_in_session(&ctx(), &mut ddl_session(), ddl)
+            .expect_err(ddl);
+
+        let (core2, _g2) = new_core("s3638-mv-tx");
+        let mut session = ddl_session();
+        let mut txn = core2.new_session_transaction();
+        tx_ok(&core2, &mut session, &mut txn, "BEGIN");
+        tx_ok(&core2, &mut session, &mut txn, &mv_sql);
+        let tx_err = tx(&core2, &mut session, &mut txn, ddl).expect_err(ddl);
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{ddl}");
+
+        for (path, err) in [("autocommit", &auto_err), ("tx", &tx_err)] {
+            assert_eq!(
+                err.wire_code(),
+                MATVIEW_DEPENDENT_ALTER_CODE,
+                "{path}: {ddl}"
+            );
+            for shown in [err.to_string(), format!("{err:?}")] {
+                assert!(!shown.contains(SECRET_MV), "{path}: {ddl}: {shown}");
+            }
+        }
+        tx_ok(&core2, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(
+            read_rows(&core, &format!("SELECT body FROM {SECRET_MV}")),
+            Ok(1),
+            "{ddl}"
+        );
+        assert_eq!(read_rows(&core, "SELECT body FROM docs"), Ok(1), "{ddl}");
+    }
+}
