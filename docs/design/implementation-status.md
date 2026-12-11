@@ -3627,6 +3627,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 結果: x86_64 本機（共有機・参考値）の 2x2（バイナリ × ハーネス・N=5）で、5 比較とも比は 0.993〜1.005 で帯内。Mac mini の +7〜9% は本機で再現せず、原因は未特定（bisect せず）。
 - 対象外: Mac mini での 2x2 再計測（受け皿の Issue は未起票・承認待ち）。
 
+### Issue #3586: hybrid に残る O(N) 固定費の削減（#3218・#3220・#3221 の続き）
+
+- 変更: `core::SearchedIds` に借用 variant（`SortedIds`・`SortedSlots`）を追加し、`EngineCore::search`・`PrefilterSnapshot::search_with`・`search_with_hnsw` の縮退分岐の返却 id 検証から毎クエリの HashMap を除いた。狭義昇順でない列は従来の HashMap へ倒す。依存・unsafe・公開 API の変更なし。
+- テスト: `core::searched_ids_tests::sorted_variants_selected_and_fallback_to_counts`・`sorted_variants_match_hashmap_for_all_short_sequences`、`rls::tests::duplicate_slot_provider_result_is_rejected`（既存の範囲外拒否テストと併せて固定）。
+- 計測: 微小コストのみ（`docs/design/hybrid-rrf-latency-breakdown.md` の「Issue #3586」節）。経路全体の A/B は未検証。
+- 対象外: text_eval の `words`・`candidates` 詰め直し、`SearchTimeFilter`・`VisibleIdSet::Set`（理由は同節。受け皿の Issue は未起票）。
+
 ### Issue #3584: Mac mini の A/B 計測スクリプトの負荷の検査とビルド先の排他（#3226・#3301 の追跡）
 
 - 変更: `bench-data/mac-mini-ab-3226/` の `run_all.sh`・`build_stash.sh`・`make_summary.sh` と `NOTES.md`。本番コード・依存・CI 構成の変更なし。計測済みのデータ・`summarize-output.md` は変えていない（再生成で差分なし）。
