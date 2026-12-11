@@ -20973,18 +20973,17 @@ fn split_matview_data_clause(tokens: &[Token]) -> (&[Token], bool) {
 pub(crate) enum StoredBodyRelations {
     /// 本文が直接読む relation（重複なし・名前順）。
     Listed(Vec<String>),
-    /// 構造検証が LATERAL の保留を返す本文。依存先の確定に列の束縛（カタログ）が要るため確定できない。
-    LateralDeferred,
     /// 集計項目の `FILTER` 内の副問い合わせが、実行時が受理する単一表の走査・集計の形ではなく、依存先を確定できない
     /// （JOIN・派生表・値のみ・`unnest`・集合演算など。実行時も `42601` で失敗する形）。
     UnlistedFilterSubquery,
 }
 
-/// 保存済みの通常ビュー本文を作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状・LATERAL の保留）へ通し、
+/// 保存済みの通常ビュー本文を作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状）へ通し、
 /// 本文が直接読む relation（重複なし・名前順）を返す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が
-/// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。依存先を確定できない本文
-/// （[`StoredBodyRelations`] の `LateralDeferred`・`UnlistedFilterSubquery`）は、呼び出し側が固定のエラーで拒否する
-/// （Issue #3641）。カタログは引かない。別名・列数などの意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の
+/// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。LATERAL の本文は左側の列の束縛を
+/// 依存先列挙用のモードで切り離して全体を解析する（[`lateral_deferred_body_relations`]）。依存先を確定できない本文
+/// （`UnlistedFilterSubquery`）は、呼び出し側が固定のエラーで拒否する。カタログは引かない。
+/// 別名・列数などの意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の
 /// 本文は `Err`（呼び出し側は `CorruptSchema` にする）。作成・依存記録が使う構造検証の `relations` が辿らない、集計項目の
 /// `FILTER (WHERE ...)` 内の副問い合わせの表は、検証済みの AST から別に集めて加える（共有の `relations` は変えない）。
 pub(crate) fn stored_view_body_relations(
@@ -21026,11 +21025,42 @@ fn stored_body_relations(
             }
             relations
         }
-        ViewBodyKind::LateralDeferred { .. } => return Ok(StoredBodyRelations::LateralDeferred),
+        ViewBodyKind::LateralDeferred { .. } => {
+            let mut relations = lateral_deferred_body_relations(tokens)?;
+            relations.sort();
+            relations.dedup();
+            return Ok(StoredBodyRelations::Listed(relations));
+        }
     };
     relations.sort();
     relations.dedup();
     Ok(StoredBodyRelations::Listed(relations))
+}
+
+/// 構造検証が左側の列を引けず保留した LATERAL 本文の依存先を、作成時と同じパーサー（派生表ゲート）で本文全体を
+/// 解析して列挙する。左側の列の束縛だけを依存先列挙用のモードで切り離し、カタログは読まない（ルックアップを
+/// 受け取らない）。許可形状（外側の `LIMIT` または集計）は作成時と同じ検査で確かめ、満たさない本文は `Err`。
+fn lateral_deferred_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
+    let body = strip_trailing_semicolons(tokens);
+    let stmt = match super::derived_table::gate_dependencies_only(
+        body,
+        crate::nesting_limits::NestingLimits::default(),
+    )? {
+        Some(stmt) if is_lateral_view_join(&stmt) => stmt,
+        _ => return Err(body_form_unsupported()),
+    };
+    let mut relations = Vec::new();
+    check_buffered_body_shape(
+        &stmt,
+        &StructuralOnlyLookup,
+        ViewBodyCheck::Structural,
+        true,
+        &mut relations,
+    )?;
+    if !collect_aggregate_filter_relations(&stmt, &mut relations) {
+        return Err(body_form_unsupported());
+    }
+    Ok(relations)
 }
 
 /// 集計項目の `FILTER (WHERE ...)` 述語の副問い合わせが読む relation を `out` へ集める。全て列挙できたときだけ `true`。

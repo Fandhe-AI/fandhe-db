@@ -248,10 +248,10 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("sql/cursor_recheck/tests.rs", 1229),
     ("sql/cursor_recheck/tests.rs", 1312),
     ("sql/cursor_recheck/tests.rs", 1920),
-    ("sql/cursor_recheck/tests.rs", 2292),
-    ("sql/cursor_recheck/tests.rs", 2396),
-    ("sql/cursor_recheck/tests.rs", 2528),
-    ("sql/cursor_recheck/tests.rs", 2651),
+    ("sql/cursor_recheck/tests.rs", 2337),
+    ("sql/cursor_recheck/tests.rs", 2441),
+    ("sql/cursor_recheck/tests.rs", 2573),
+    ("sql/cursor_recheck/tests.rs", 2696),
     // Issue #3316（SQL-80）: ロール・メンバーシップ・既定権限・関数削除の書き込み本体を `Storage::run_catalog_write`
     // （単独 commit と明示 Tx の共有 write txn への相乗りの共通入口）へ移した。commit するのは本体が `target` なしで
     // 呼ばれた autocommit のときだけで、本体がロール・メンバーシップ・既定権限・関数カタログの専用表だけを書く

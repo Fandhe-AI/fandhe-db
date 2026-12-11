@@ -2163,25 +2163,70 @@ fn view_alias_followed_by_clause_does_not_reject_the_declaration() {
     }
 }
 
-/// #3593 の閉包が拒否する形（LATERAL の保留・集計 `FILTER` 内の受理されない副問い合わせ）は、`CREATE VIEW` で作成できるが、
-/// `WITH HOLD` の宣言は固定の `0A000` で拒否される（受け皿は #3641）。
-// intentional: docs/design/sql-cursor-with-hold.md
-// tracked: #3641
+/// 相関 LATERAL を含むビュー（ビューを根にしても matview の下でも）の `WITH HOLD` の宣言は成功し、宣言後に内側の表の定義を
+/// 変えると定義の再検査が失効（`55000`）にする。
 #[test]
-fn lateral_and_unsupported_filter_views_are_rejected_at_declaration_with_0a000() {
-    let (core, _cleanup) = core_with_tables("held-0a000");
+fn lateral_views_are_declared_and_invalidated_by_inner_table_changes() {
+    let (core, _cleanup) = core_with_tables("held-lateral");
     create_view_sql(
         &core,
         "CREATE VIEW vl AS SELECT d.k AS dk, x2.k AS xk FROM t d, LATERAL (SELECT k FROM t2 x WHERE x.k = d.k ORDER BY k LIMIT 2) x2 LIMIT 100",
     );
+    create_view_sql(&core, "CREATE MATERIALIZED VIEW ml AS SELECT * FROM vl");
+    put_role(core.storage_for_test(), ROLE, "r_bound");
+    for table in ["t", "t2"] {
+        grant(core.storage_for_test(), TENANT, table, PRIV_SELECT);
+    }
+    for name in ["vl", "ml"] {
+        let premise = declare_view(&core, name).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(
+            premise.fingerprint.iter().any(|e| e.name == "t2"),
+            "{name}: inner table must be in the fingerprint"
+        );
+        let storage = core.storage_for_test();
+        assert_eq!(
+            code(recheck_at_operation(
+                storage,
+                None,
+                &premise,
+                &session(),
+                &test_ctx()
+            )),
+            "ok",
+            "{name}"
+        );
+        storage
+            .alter_table_add_column(
+                "t2",
+                ColumnDef::new(format!("extra_{name}"), ColumnType::Text, true),
+            )
+            .expect("alter t2");
+        assert_eq!(
+            code(recheck_at_operation(
+                storage,
+                None,
+                &premise,
+                &session(),
+                &test_ctx()
+            )),
+            "55000",
+            "{name}"
+        );
+    }
+}
+
+/// 集計 `FILTER` 内の受理されない副問い合わせ（作成はできるが実行時に `42601` で失敗する形）を持つビューの `WITH HOLD` の
+/// 宣言は、固定の `0A000` で拒否される（成功しうる宣言を拒否しない。docs/design/sql-cursor-with-hold.md D4）。
+// intentional: docs/design/sql-cursor-with-hold.md
+#[test]
+fn unsupported_filter_views_are_rejected_at_declaration_with_0a000() {
+    let (core, _cleanup) = core_with_tables("held-0a000");
     create_view_sql(
         &core,
         "CREATE VIEW vf AS SELECT count(*) FILTER (WHERE k IN (SELECT k FROM (SELECT k FROM t2) d)) AS c FROM t",
     );
-    for name in ["vl", "vf"] {
-        let err = declare_view(&core, name).expect_err("must be rejected");
-        assert_eq!(err.wire_code(), "0A000", "{name}: {err:?}");
-    }
+    let err = declare_view(&core, "vf").expect_err("must be rejected");
+    assert_eq!(err.wire_code(), "0A000", "{err:?}");
 }
 
 /// テスト終了時に一時ファイルを消す。
