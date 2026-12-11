@@ -316,6 +316,7 @@ pub(super) fn dedup_sorted_prefix(
             .saturating_mul(std::mem::size_of::<u32>())
             .saturating_add(
                 keys.len()
+                    .saturating_mul(2)
                     .saturating_mul(std::mem::size_of::<Option<super::values::CmpVal<'_>>>()),
             ),
     )?;

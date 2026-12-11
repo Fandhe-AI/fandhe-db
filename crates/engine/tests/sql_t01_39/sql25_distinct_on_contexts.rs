@@ -494,6 +494,7 @@ fn from_less_distinct_on_returns_the_single_row() {
     };
     assert_eq!(rows("SELECT DISTINCT ON (1) 1, 'a'"), 1);
     assert_eq!(rows("SELECT DISTINCT ON (x) 1 AS x, 2"), 1);
+    assert_eq!(rows("SELECT DISTINCT ON (x) 1 AS x, 1 AS x"), 1);
     assert_eq!(rows("SELECT DISTINCT ON (x, 2) 1 AS x, 2"), 1);
     assert_eq!(rows("SELECT DISTINCT ON (x) 1 AS x WHERE false"), 0);
     assert_eq!(rows("SELECT DISTINCT ON (1) 1 LIMIT 1 OFFSET 1"), 0);
@@ -505,6 +506,7 @@ fn from_less_distinct_on_returns_the_single_row() {
         ("SELECT DISTINCT ON (1 1", "42601"),
         ("SELECT DISTINCT ON (1,) 1", "42601"),
         ("SELECT DISTINCT ON (5) 1", "42P10"),
+        ("SELECT DISTINCT ON (x) 1 AS x, 2 AS x", "0A000"),
         ("SELECT DISTINCT ON (1) count(*)", "0A000"),
     ] {
         assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
@@ -633,6 +635,48 @@ fn implicit_limit_applies_to_group_count_and_ignores_invisible_groups() {
     // 入力行（13）は上限より多いが、グループ数が上限以下なら成功する。
     let ctx = ctx_for("tenant-a", false);
     assert_eq!(run(&core, &ctx, &queries[0].1).len(), 4);
+}
+
+/// 括弧なしの DISTINCT ON 枝の直後の `OFFSET` は集合演算全体に掛かり、枝は吸い込まない。
+/// 枝の途中の `OFFSET` は `42601`。
+#[test]
+fn set_operation_distinct_on_branch_does_not_swallow_offset() {
+    let (core, _g) = build("sql25-don-ctx-set-offset", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let other = "SELECT grp, id, owner FROM dv WHERE id = 5";
+    let total = run(&core, &ctx, &format!("{other} UNION ALL {C_NONE}")).len();
+    assert!(total >= 2);
+    let got = run(&core, &ctx, &format!("{other} UNION ALL {C_NONE} OFFSET 1")).len();
+    assert_eq!(got, total - 1);
+    let got = run(
+        &core,
+        &ctx,
+        &format!("{other} UNION ALL {C_NONE} OFFSET 1000"),
+    )
+    .len();
+    assert_eq!(got, 0);
+    for sql in [
+        format!("{C_NONE} OFFSET 1 UNION ALL {other}"),
+        format!("{C_NONE} OFFSET 1 ROWS UNION ALL {other}"),
+    ] {
+        assert_eq!(err_of(&core, &ctx, &sql).0, "42601", "{sql}");
+    }
+}
+
+/// `DECLARE CURSOR` の `WITH ... JOIN` 主クエリは DISTINCT ON の CTE 本文を `0A000` で拒否する。
+#[test]
+fn cursor_with_join_rejects_distinct_on_cte_body() {
+    use engine::sql::mode::SessionState;
+    let (core, _g) = build("sql25-don-ctx-cursor-join", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let sql = format!(
+        "DECLARE cc_j CURSOR FOR WITH c AS ({C_ASC}) SELECT c.id FROM c JOIN dw ON c.id = dw.id"
+    );
+    let mut session = SessionState::default();
+    let err = core
+        .execute_sql_in_session(&ctx, &mut session, &sql)
+        .expect_err("must be rejected");
+    assert_eq!(err.wire_code(), "0A000", "{sql}");
 }
 
 /// 受理した 5 つの入口以外（ビュー本文・CTAS・INSERT ... SELECT・サブクエリ内側・EXPLAIN・カーソル）は

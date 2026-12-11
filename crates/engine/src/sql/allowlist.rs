@@ -25762,6 +25762,18 @@ fn build_set_distinct_on_branch(
         }
         _ => {}
     }
+    // 括弧なしの枝が枝内に `LIMIT`／`OFFSET`／`ORDER BY` を持つ形は `42601`（黙って上書きしない。
+    // fail-closed。実効キーの補完は下の `finalize_distinct_on`）。
+    if !limited
+        && (shape.limit.is_some()
+            || shape.offset != 0
+            || !shape.order_by.is_empty()
+            || !shape.order_keys.is_empty())
+    {
+        return Err(SqlSurfaceError::unsupported(
+            "LIMIT/OFFSET/ORDER BY are not allowed inside an unparenthesized set operation branch",
+        ));
+    }
     let prefix_len = finalize_distinct_on(&on_exprs, &mut shape)?;
     if shape
         .order_keys
@@ -25794,6 +25806,11 @@ fn build_set_distinct_on_branch(
 fn set_branch_end(tokens: &[Token], start: usize) -> usize {
     let mut depth = 0usize;
     let mut i = start;
+    // DISTINCT ON の枝は、括弧なしの末尾 `OFFSET`／`FETCH` も集合演算全体に掛かるため枝に含めない
+    // （枝が吸い込むと全体の `OFFSET` が黙って落ちる。Issue #3558）。
+    let distinct_on_branch = tokens
+        .get(start..)
+        .is_some_and(|rest| super::distinct::is_distinct_on_head(rest, 1));
     while let Some(t) = tokens.get(i) {
         match t {
             Token::Punct('(') => depth += 1,
@@ -25802,6 +25819,14 @@ fn set_branch_end(tokens: &[Token], start: usize) -> usize {
                     return i;
                 }
                 depth -= 1;
+            }
+            Token::Ident(name)
+                if depth == 0
+                    && distinct_on_branch
+                    && (name.eq_ignore_ascii_case("OFFSET")
+                        || name.eq_ignore_ascii_case("FETCH")) =>
+            {
+                return i;
             }
             Token::Ident(name)
                 if depth == 0
@@ -30505,6 +30530,17 @@ fn validate_with_statement(
         CteEvaluation::AllowMaterialize | CteEvaluation::CursorJoinInputs
     ) && looks_like_join(main_src)
     {
+        // DISTINCT ON の CTE 本文は具体化経路でしか評価できず、`CursorJoinInputs` はその経路を持たない
+        // ため固定 `0A000` で拒否する（Issue #3558。fail-closed）。
+        if cte_evaluation != CteEvaluation::AllowMaterialize
+            && ctes
+                .iter()
+                .any(|d| d.tail.as_ref().is_some_and(|t| t.distinct_on.is_some()))
+        {
+            return Err(distinct_on_not_here(
+                "SELECT DISTINCT ON is not supported in this context",
+            ));
+        }
         return Ok(WithOutcome::Read(validate_with_join_main(
             main_src, &ctes, lookup, limits,
         )?));
@@ -31811,12 +31847,18 @@ fn validate_from_less_distinct_on(
                 }
             },
             Expr::Ident(name) => {
-                if !validated
+                let mut matched = validated
                     .items
                     .iter()
-                    .any(|it| it.alias.as_deref() == Some(name.as_str()))
-                {
+                    .filter(|it| it.alias.as_deref() == Some(name.as_str()));
+                let Some(first) = matched.next() else {
                     return Err(SqlSurfaceError::undefined_column(name));
+                };
+                // 同名の出力別名が異なる式を指すときは曖昧（単一表経路の `resolve_alias` と同じ）。
+                if matched.any(|it| it.expr != first.expr) {
+                    return Err(SqlSurfaceError::feature_not_supported(
+                        "SELECT DISTINCT ON key is ambiguous among output column names",
+                    ));
                 }
             }
             _ => {
