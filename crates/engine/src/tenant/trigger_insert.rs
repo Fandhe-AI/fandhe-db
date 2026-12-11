@@ -239,7 +239,12 @@ pub(super) fn settle_trigger_written_tables(
         return Ok(());
     }
     for t in &tables {
-        crate::constraint::enforce_deferred_foreign_keys_in_txn(write_txn, ctx.tenant_id(), t)?;
+        crate::constraint::enforce_deferred_foreign_keys_in_txn(
+            write_txn,
+            ctx.tenant_id(),
+            t,
+            &crate::constraint::DeferredScope::Declared,
+        )?;
     }
     Ok(())
 }

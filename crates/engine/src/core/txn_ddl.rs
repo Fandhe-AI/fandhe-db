@@ -99,7 +99,9 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
 /// fail-closed。後続文の受理は #3533）。簡易クエリ・拡張 Execute・Describe・COPY の全入口が共有する。
 fn check_after_schema_relation_dropped(parsed: &ParsedSql) -> Result<(), SqlSurfaceError> {
     let allowed = match parsed {
-        ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => true,
+        ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) | ParsedSql::SetConstraints(_) => {
+            true
+        }
         ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
         _ => false,
     };
@@ -737,7 +739,7 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         | ParsedSql::DropSchema(_)
         | ParsedSql::AlterSchema(_)
         | ParsedSql::Transaction(_)
-        | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetTransaction(_) | ParsedSql::SetConstraints(_)
         | ParsedSql::Insert(_)
         | ParsedSql::Update(_)
         | ParsedSql::Delete(_)
@@ -822,7 +824,8 @@ fn ddl_control_or_session_allowed(parsed: &ParsedSql) -> bool {
         | ParsedSql::AlterSequence(_)
         | ParsedSql::DropType(_)
         | ParsedSql::Transaction(_)
-        | ParsedSql::SetTransaction(_) => true,
+        | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetConstraints(_) => true,
         other if is_security_ddl(other) => true,
         ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
         _ => false,
@@ -934,7 +937,9 @@ pub(super) fn check_post_ddl_statement(
     // オブジェクトへ効くため。P0・fail-closed）。Tx 制御とセッション変数の `SET`/`SHOW` だけ許す。
     if acl_writer_marks_with_function_ddl(txn) {
         let allowed = match parsed {
-            ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => true,
+            ParsedSql::Transaction(_)
+            | ParsedSql::SetTransaction(_)
+            | ParsedSql::SetConstraints(_) => true,
             ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
             _ => false,
         };
@@ -963,7 +968,8 @@ pub(super) fn check_post_ddl_statement(
                 | ParsedSql::DropSchema(_)
                 | ParsedSql::AlterSchema(_)
                 | ParsedSql::Transaction(_)
-                | ParsedSql::SetTransaction(_) => true,
+                | ParsedSql::SetTransaction(_)
+                | ParsedSql::SetConstraints(_) => true,
                 ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
                 _ => false,
             }
@@ -1001,7 +1007,8 @@ pub(super) fn check_post_ddl_statement(
             | ParsedSql::CreateIndex(_)
             | ParsedSql::DropIndex(_)
             | ParsedSql::Transaction(_)
-            | ParsedSql::SetTransaction(_) => true,
+            | ParsedSql::SetTransaction(_)
+            | ParsedSql::SetConstraints(_) => true,
             // Issue #3315: SCHEMA の DDL は常に、VIEW・SEQUENCE・ENUM 型の DDL は SCHEMA の DDL を積む前なら、
             // 保護対象 DDL の後も受理する（拡張 Execute 経路と同じ結果にそろえる）。
             ParsedSql::CreateSchema(_) | ParsedSql::DropSchema(_) | ParsedSql::AlterSchema(_) => {
@@ -1457,7 +1464,8 @@ pub(super) fn check_extended_execute_after_ddl(
             | ParsedSql::DropSchema(_)
             | ParsedSql::AlterSchema(_)
             | ParsedSql::Transaction(_)
-            | ParsedSql::SetTransaction(_) => true,
+            | ParsedSql::SetTransaction(_)
+            | ParsedSql::SetConstraints(_) => true,
             ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
             _ => false,
         };
@@ -1474,7 +1482,9 @@ pub(super) fn check_extended_execute_after_ddl(
     // Tx 制御・セッション変数の `SET`/`SHOW` 以外を固定文言の `0A000` にする（fail-closed。受け皿は #3533）。
     if txn.ddl_schema_relations_created() {
         let allowed = match inner {
-            ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => true,
+            ParsedSql::Transaction(_)
+            | ParsedSql::SetTransaction(_)
+            | ParsedSql::SetConstraints(_) => true,
             ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
             _ => false,
         };
@@ -1511,7 +1521,8 @@ pub(super) fn check_extended_execute_after_ddl(
         | ParsedSql::DropSchema(_)
         | ParsedSql::AlterSchema(_)
         | ParsedSql::Transaction(_)
-        | ParsedSql::SetTransaction(_) => true,
+        | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetConstraints(_) => true,
         // Issue #3315: VIEW・SEQUENCE・ENUM 型の DDL（SCHEMA の DDL を積んだ後は拒否）。
         ParsedSql::CreateView(_)
         | ParsedSql::DropView(_)

@@ -1447,6 +1447,12 @@ pub enum SqlSurfaceError {
     /// `OVER <名前>`／`OVER (<名前> ...)` が `WINDOW` 句に無い名前（前方参照を含む）を参照した
     /// （SQL-64 (3)・Issue #1892。ERR-6: `42704`）。`name` はクライアントが書いた綴りのみ。
     UndefinedWindow { name: String },
+    /// `SET CONSTRAINTS` が指した制約名が、呼び出し元テナントの解決範囲に無い（Issue #4242。ERR-6: `42704`）。
+    /// 他テナントにしか無い名前も同じ経路・同じ文言（存在を秘匿する）。`name` は利用者が書いた綴りのみ。
+    UndefinedConstraint { name: String },
+    /// `SET CONSTRAINTS ... DEFERRED` が `NOT DEFERRABLE` の制約を指した（Issue #4242。ERR-6: `42809`）。
+    /// `name` は利用者が書いた綴りのみ。
+    ConstraintNotDeferrable { name: String },
     /// 索引 DDL が参照した列が対象テーブルに存在しない、または FROM ありの SELECT／DML が
     /// 参照した列がスキーマに存在しない（TASK-206・INDEX-7、Issue #908、Issue #2332。
     /// DDL 側は [`crate::catalog::CatalogError::ColumnNotFound`] の写像。ERR-6: `42703`）。
@@ -1582,6 +1588,10 @@ impl SqlSurfaceError {
             Self::UndefinedObject { name } => Self::UndefinedObject { name: f(&name) },
             Self::UndefinedType { name } => Self::UndefinedType { name: f(&name) },
             Self::UndefinedWindow { name } => Self::UndefinedWindow { name: f(&name) },
+            Self::UndefinedConstraint { name } => Self::UndefinedConstraint { name: f(&name) },
+            Self::ConstraintNotDeferrable { name } => {
+                Self::ConstraintNotDeferrable { name: f(&name) }
+            }
             Self::UndefinedColumn { name } => Self::UndefinedColumn { name: f(&name) },
             Self::AmbiguousColumn { name } => Self::AmbiguousColumn { name: f(&name) },
             Self::DuplicateAlias { name } => Self::DuplicateAlias { name: f(&name) },
@@ -2224,6 +2234,8 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::UndefinedType { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedCollation { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedWindow { .. } => ErrorClass::UndefinedObject,
+            SqlSurfaceError::UndefinedConstraint { .. } => ErrorClass::UndefinedObject,
+            SqlSurfaceError::ConstraintNotDeferrable { .. } => ErrorClass::WrongObjectType,
             SqlSurfaceError::UndefinedColumn { .. }
             | SqlSurfaceError::ColumnReferenceWithoutFrom
             | SqlSurfaceError::PreparedColumnVanished => ErrorClass::UndefinedColumn,
@@ -2669,6 +2681,12 @@ impl std::fmt::Display for SqlSurfaceError {
             }
             SqlSurfaceError::UndefinedWindow { name } => {
                 write!(f, "window does not exist: {name}")
+            }
+            SqlSurfaceError::UndefinedConstraint { name } => {
+                write!(f, "constraint \"{name}\" does not exist")
+            }
+            SqlSurfaceError::ConstraintNotDeferrable { name } => {
+                write!(f, "constraint \"{name}\" is not deferrable")
             }
             SqlSurfaceError::UndefinedColumn { name } => {
                 write!(f, "column does not exist: {name}")
@@ -17879,7 +17897,7 @@ impl<'a> Parser<'a> {
     ///   のみ置ける。`NOT DEFERRABLE INITIALLY DEFERRED`（矛盾）・各グループの重複は `42601`。`NOT` を消費するのは
     ///   次が `DEFERRABLE` のときだけで、それ以外の `NOT ...` は呼び出し元の余剰トークン判定に委ねる。
     ///
-    /// `SET CONSTRAINTS`・PK/UNIQUE への `DEFERRABLE`・後続の `CONSTRAINT <name>` 等は本メソッドが消費せず、
+    /// PK/UNIQUE への `DEFERRABLE`・後続の `CONSTRAINT <name>` 等は本メソッドが消費せず、
     /// 呼び出し元の後続判定（カンマ・閉じ括弧）が余剰トークンとして `42601` で拒否する（前置の
     /// `CONSTRAINT <name> REFERENCES` は呼び出し元 `parse_create_table_column` が名前を読んでから呼ぶ）。
     fn parse_references_clause(&mut self) -> Result<ParsedReferences, SqlSurfaceError> {

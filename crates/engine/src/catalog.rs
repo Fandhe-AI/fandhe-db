@@ -20152,6 +20152,103 @@ pub(crate) fn catalog_has_key(read_txn: &redb::ReadTransaction, key: &str) -> Re
     Ok(found)
 }
 
+/// `SET CONSTRAINTS` が名前で指せる制約 1 件（Issue #4242。[`find_constraints_by_name_in_txn`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamedConstraintHit {
+    /// `None` は `public` の関係、`Some(id)` は呼び出し元テナントの SCHEMA 配下の関係。
+    pub(crate) schema_id: Option<u64>,
+    /// 一致した制約名（要求した名前のどれか）。
+    pub(crate) name: String,
+    /// 制約を宣言した関係の内部キー。
+    pub(crate) relation_key: String,
+    /// 外部キーのときだけ `Some(DEFERRABLE か)`。主キー・UNIQUE・CHECK は `None`。
+    pub(crate) fk_deferrable: Option<bool>,
+}
+
+/// `names` のいずれかを制約名に持つ主キー・UNIQUE・CHECK・外部キーを、`public` の関係と `tenant_id` 自身の
+/// SCHEMA 配下の関係から 1 回の走査で集める（`SET CONSTRAINTS` の名前解決。Issue #4242）。他テナントの
+/// SCHEMA 配下の関係は、復号する前にキーだけで捨てる（存在も件数も観測できない）。カタログの走査は
+/// [`MAX_LIST_TABLES`] で打ち切り、`site` の確認点で文の期限・切断を確認する。読み取り集合へは記録しない
+/// （呼び出し元が `ReadSetScope` の外で呼ぶ）。
+pub(crate) fn find_constraints_by_name_in_txn(
+    read_txn: &impl crate::storage::read_source::ReadSource,
+    tenant_id: &str,
+    names: &std::collections::BTreeSet<String>,
+) -> Result<Vec<NamedConstraintHit>> {
+    let mut hits = Vec::new();
+    if names.is_empty() {
+        return Ok(hits);
+    }
+    let own_schemas = namespace::schema_names_for_tenant_in_txn(read_txn, tenant_id)?;
+    let keys: Vec<String> = {
+        let table = match read_txn.open_table(CATALOG_TABLE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(hits),
+            Err(e) => return Err(e.into()),
+        };
+        let mut keys = Vec::new();
+        for (scanned, entry) in table.iter()?.enumerate() {
+            crate::interrupt::check_reason_at("set_constraints_scan")
+                .map_err(CatalogError::Interrupted)?;
+            if scanned >= MAX_LIST_TABLES {
+                return Err(CatalogError::Invalid(format!(
+                    "too many tables: exceeds {MAX_LIST_TABLES}"
+                )));
+            }
+            let (key, _) = entry?;
+            let key = key.value();
+            match namespace::RelationKey::parse(key)? {
+                namespace::RelationKey::Public(_) => keys.push(key.to_string()),
+                namespace::RelationKey::InSchema { schema_id, .. }
+                    if own_schemas.contains_key(&schema_id) =>
+                {
+                    keys.push(key.to_string());
+                }
+                namespace::RelationKey::InSchema { .. } => {}
+            }
+        }
+        keys
+    };
+    for key in keys {
+        crate::interrupt::check_reason_at("set_constraints_scan")
+            .map_err(CatalogError::Interrupted)?;
+        let schema_id = match namespace::RelationKey::parse(&key)? {
+            namespace::RelationKey::Public(_) => None,
+            namespace::RelationKey::InSchema { schema_id, .. } => Some(schema_id),
+        };
+        let schema = get_table_schema_in_txn_impl(read_txn, &key, false)?;
+        let mut push = |name: &str, fk_deferrable: Option<bool>| {
+            if names.contains(name) {
+                hits.push(NamedConstraintHit {
+                    schema_id,
+                    name: name.to_string(),
+                    relation_key: key.clone(),
+                    fk_deferrable,
+                });
+            }
+        };
+        if let Some(pk) = schema.primary_key_constraint_name_effective() {
+            push(&pk, None);
+        }
+        for u in schema.unique_constraints() {
+            push(u.name(), None);
+        }
+        for c in schema.checks() {
+            push(&c.name, None);
+        }
+        for fk in schema.foreign_keys() {
+            push(
+                fk.name(),
+                Some(!matches!(
+                    fk.deferrability(),
+                    ForeignKeyDeferrability::NotDeferrable
+                )),
+            );
+        }
+    }
+    Ok(hits)
+}
+
 /// [`Storage::list_tables`] が共有するトランザクションスコープの実装本体。
 fn list_tables_in_txn(
     read_txn: &impl crate::storage::read_source::ReadSource,

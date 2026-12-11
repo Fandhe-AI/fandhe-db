@@ -744,6 +744,9 @@ struct ActiveTxn<'e> {
     /// INSERT／TRUNCATE の 2 箇所のみ）。
     written_by_tenant: std::collections::BTreeSet<(String, String)>,
     has_writes: bool,
+    /// `SET CONSTRAINTS` の指定（Issue #4242。この Tx の権威。writer があれば frame へ写しを置く）。
+    /// Tx と一緒に捨てられるため、COMMIT・ROLLBACK 後は宣言どおりに戻る。
+    constraint_modes: crate::constraint::ConstraintModes,
     /// 暗黙トランザクション内で UDF カタログ（`CREATE [OR REPLACE] FUNCTION`。Issue #2882）へ書いた
     /// テナント scope の集合。カタログの世代は commit 成功後にだけ進める必要があるため、書いた時点
     /// ではなく [`commit_active`] が永続側の commit 成功の直後にこの集合へ対して bump する
@@ -1227,6 +1230,7 @@ impl<'e> SessionTransaction<'e> {
                     matview_enqueues,
                     started_at,
                     has_writes,
+                    constraint_modes,
                     function_scopes,
                     ddl,
                     session_at_begin,
@@ -1246,6 +1250,7 @@ impl<'e> SessionTransaction<'e> {
                     temp,
                     matview_enqueues,
                     has_writes,
+                    &constraint_modes,
                     &written_by_tenant,
                     &written_tables,
                     &function_scopes,
@@ -1397,6 +1402,7 @@ impl<'e> SessionTransaction<'e> {
                     written_tables: HashSet::new(),
                     written_by_tenant: std::collections::BTreeSet::new(),
                     has_writes: false,
+                    constraint_modes: crate::constraint::ConstraintModes::default(),
                     function_scopes: std::collections::BTreeSet::new(),
                     ddl: TxnDdlState::default(),
                     session_at_begin: session.clone(),
@@ -1451,6 +1457,7 @@ impl<'e> SessionTransaction<'e> {
                     matview_enqueues,
                     started_at,
                     has_writes,
+                    constraint_modes,
                     function_scopes,
                     ddl,
                     session_at_begin,
@@ -1479,6 +1486,7 @@ impl<'e> SessionTransaction<'e> {
                     temp,
                     matview_enqueues,
                     has_writes,
+                    &constraint_modes,
                     &written_by_tenant,
                     &written_tables,
                     &function_scopes,
@@ -1609,6 +1617,7 @@ impl<'e> SessionTransaction<'e> {
             has_writes: active.has_writes,
             written_tables: active.written_tables.clone(),
             written_by_tenant: active.written_by_tenant.clone(),
+            constraint_modes: active.constraint_modes.savepoint_copy(),
             ddl_started: active.ddl.started,
             ddl_removed: active.ddl.removed,
             ddl_dropped: active.ddl.dropped,
@@ -1951,6 +1960,11 @@ impl<'e> SessionTransaction<'e> {
         active.has_writes = marks.has_writes;
         active.written_tables = marks.written_tables;
         active.written_by_tenant = marks.written_by_tenant;
+        // `SET CONSTRAINTS` の指定も savepoint 時点へ戻す（`deferred_ever` は戻さない。Issue #4242）。
+        active
+            .constraint_modes
+            .restore_from(&marks.constraint_modes);
+        Self::sync_constraint_modes(active);
         // DDL 状態の印も savepoint 時点へ戻す（SQL-80・Issue #3317）。取り消した DROP TABLE が道連れにした
         // 所有 SEQUENCE を commit 後に捨てると採番が重複するため、列も水位まで切り詰める。
         active.ddl.started = marks.ddl_started;
@@ -2142,6 +2156,50 @@ impl<'e> SessionTransaction<'e> {
             }
         }
         active.statements = active.statements.saturating_add(1);
+        Ok(())
+    }
+
+    /// 文単位の FK 検査が読む `SET CONSTRAINTS` の指定の写しを、writer の frame へ置く（Issue #4242）。
+    /// 権威は `ActiveTxn::constraint_modes`。writer が無ければ何もしない（取得時に置く）。
+    fn sync_constraint_modes(active: &ActiveTxn<'_>) {
+        if let Some(w) = active.writer.as_deref() {
+            crate::storage::commit_log::set_constraint_modes(w, &active.constraint_modes);
+        }
+    }
+
+    /// `SET CONSTRAINTS` の適用（TABLE-17・TABLE-21、Issue #4242）。`target` は呼び出し元テナントの範囲で
+    /// 解決済み（`sql::set_constraints::resolve_target`）。
+    ///
+    /// - 文数・持続時間の上限だけを計上する。`queried` は立てず、後続の `SET TRANSACTION` を妨げない。
+    /// - `IMMEDIATE` への切り替えは、溜まっている違反を**この文の中で**検査する。違反は `23503` で、
+    ///   モードは変えない（呼び出し元が `fail_for` で `Failed`／`FailedRecoverable` へ遷移させる）。
+    ///   writer が無ければ書き込みも無いので走査せず、writer も取得しない。
+    /// - 暗黙トランザクションでも `abort` せずそのまま適用する。
+    pub(crate) fn set_constraints(
+        &mut self,
+        target: &crate::constraint::ConstraintTarget,
+        deferred: bool,
+    ) -> Result<(), SqlSurfaceError> {
+        self.check_statement_limits(None)?;
+        let TxnState::Active(active) = &mut self.state else {
+            return Err(internal_error());
+        };
+        let next = active.constraint_modes.with_applied(target, deferred);
+        if !deferred && active.has_writes {
+            if let Some(write_txn) = active.writer.as_deref() {
+                enforce_deferred_in_dirty_tables(
+                    active.storage,
+                    write_txn,
+                    &active.written_tables,
+                    &active.written_by_tenant,
+                    &active.ddl,
+                    &crate::constraint::DeferredScope::NowImmediate(&next),
+                    "set constraints",
+                )?;
+            }
+        }
+        active.constraint_modes = next;
+        Self::sync_constraint_modes(active);
         Ok(())
     }
 
@@ -2772,6 +2830,10 @@ impl<'e> SessionTransaction<'e> {
                     Err(e) => return Err(map_write_lock_err(e)),
                 };
                 active.writer = Some(w);
+                // `SET CONSTRAINTS` を writer 取得前に受理していたら、文単位検査が読む写しを置く（Issue #4242）。
+                if active.constraint_modes != crate::constraint::ConstraintModes::default() {
+                    Self::sync_constraint_modes(active);
+                }
                 // 巻き戻し先の基底 savepoint を、writer がまだテーブルを開く前のここで取る
                 // （Issue #1943。redb は dirty な writer からは作れない）。明示 Tx では、後の
                 // `SAVEPOINT` が書き込み済みの状態を基底 + 差分で巻き戻せるよう（Issue #2879）、
@@ -3205,6 +3267,42 @@ fn internal_error() -> SqlSurfaceError {
     }
 }
 
+/// 「書き込んだテナント × dirty テーブル」の各組について `scope` の遅延 `FOREIGN KEY` を検査する
+/// （COMMIT と `SET CONSTRAINTS ... IMMEDIATE` の切り替え時が共有する）。`mark_written` が記録するのは文が
+/// 直接対象にしたテーブルだけで、参照アクションの連鎖で書き換わった子テーブルは含まれない。連鎖先は別の
+/// 遅延 FK を持ちうるため、テーブル世代由来の dirty 集合との和を取り、テナント集合は上位集合
+/// （全書き込みテナント）を使う（fail-closed）。writer の破棄・セッションの復元は呼び出し元の責務。
+fn enforce_deferred_in_dirty_tables(
+    storage: &crate::storage::Storage,
+    write_txn: &redb::WriteTransaction,
+    written_tables: &HashSet<String>,
+    written_by_tenant: &std::collections::BTreeSet<(String, String)>,
+    ddl: &TxnDdlState,
+    scope: &crate::constraint::DeferredScope<'_>,
+    op: &'static str,
+) -> Result<(), SqlSurfaceError> {
+    let dirty = collect_dirty_tables(storage, write_txn, written_tables)?;
+    let tenants: std::collections::BTreeSet<&String> =
+        written_by_tenant.iter().map(|(tenant, _)| tenant).collect();
+    let pairs = tenants
+        .iter()
+        .flat_map(|tenant| dirty.iter().map(move |table| (*tenant, table)));
+    for (tenant_id, table) in pairs {
+        // 同じ Tx で DROP した表は検査の対象にならない（スキーマが無く `TableNotFound` で落ちるのを防ぐ。
+        // SQL-80・Issue #3313）。DDL を積んでいない Tx の挙動は従来どおり。
+        if ddl.started {
+            match crate::catalog::get_table_schema_in_txn_impl(write_txn, table, false) {
+                Ok(_) => {}
+                Err(crate::catalog::CatalogError::TableNotFound(_)) => continue,
+                Err(_) => return Err(internal_error()),
+            }
+        }
+        crate::constraint::enforce_deferred_foreign_keys_in_txn(write_txn, tenant_id, table, scope)
+            .map_err(|e| crate::sql::exec::map_write_error(e, op))?;
+    }
+    Ok(())
+}
+
 /// `Active` から取り出した共有書き込みトランザクションを確定する共通本体
 /// （明示 [`SessionTransaction::commit`]・暗黙 [`SessionTransaction::commit_implicit`]
 /// が共有する。遅延制約検査と commit の順序・ロールバック扱いの契約を 1 箇所に保つ）。
@@ -3222,6 +3320,7 @@ fn commit_active(
     temp: Option<TempTxn>,
     matview_enqueues: Vec<PendingMatviewEnqueue<'_>>,
     has_writes: bool,
+    constraint_modes: &crate::constraint::ConstraintModes,
     written_by_tenant: &std::collections::BTreeSet<(String, String)>,
     written_tables: &HashSet<String>,
     function_scopes: &std::collections::BTreeSet<String>,
@@ -3236,49 +3335,29 @@ fn commit_active(
         return Err(internal_error());
     }
     if let (true, Some(write_txn)) = (has_writes, writer.as_deref()) {
-        // 遅延 FK 検査の対象は「書き込んだテナント × dirty テーブル」の直積
-        // （Issue #1179）。`mark_written` が記録するのは文が直接対象にしたテーブル
-        // だけで、参照アクション（`CASCADE`・`SET NULL`・`SET DEFAULT`）の連鎖で
-        // 書き換わった子テーブルは含まれない。連鎖先は別の `INITIALLY DEFERRED` FK
-        // を持ちうるため、記録だけに頼ると COMMIT で違反を見逃す（fail-open）。
-        // テーブル世代（書き換えた全経路が bump する契約）由来の dirty 集合との和を
-        // 取り、テナント集合は上位集合（fail-closed）として全書き込みテナントを使う。
-        let dirty = match collect_dirty_tables(storage, write_txn, written_tables) {
-            Ok(dirty) => dirty,
-            Err(_) => {
-                drop(writer);
-                *session = session_at_begin;
-                return Err(internal_error());
-            }
+        // 遅延 FK 検査の対象は「書き込んだテナント × dirty テーブル」の直積（Issue #1179。
+        // [`enforce_deferred_in_dirty_tables`]）。DEFERRED の指定を 1 度でも受理した Tx は、個別指定の鍵
+        // （子表の内部キー・FK 名）が同じ Tx の RENAME・DROP/再作成でずれても素通りしないよう、
+        // `NOT DEFERRABLE` 以外のすべての FK を検査する（Issue #4242。fail-closed）。
+        let scope = if constraint_modes.deferred_ever() {
+            crate::constraint::DeferredScope::AllDeferrable
+        } else {
+            crate::constraint::DeferredScope::Declared
         };
-        let tenants: std::collections::BTreeSet<&String> =
-            written_by_tenant.iter().map(|(tenant, _)| tenant).collect();
-        let pairs = tenants
-            .iter()
-            .flat_map(|tenant| dirty.iter().map(move |table| (*tenant, table)));
-        for (tenant_id, table) in pairs {
-            // 同じ Tx で DROP した表は検査の対象にならない（スキーマが無く `TableNotFound` で commit が
-            // 落ちるのを防ぐ。SQL-80・Issue #3313）。DDL を積んでいない Tx の挙動は従来どおり。
-            if ddl.started {
-                match crate::catalog::get_table_schema_in_txn_impl(write_txn, table, false) {
-                    Ok(_) => {}
-                    Err(crate::catalog::CatalogError::TableNotFound(_)) => continue,
-                    Err(_) => {
-                        drop(writer);
-                        *session = session_at_begin;
-                        return Err(internal_error());
-                    }
-                }
-            }
-            if let Err(e) =
-                crate::constraint::enforce_deferred_foreign_keys_in_txn(write_txn, tenant_id, table)
-            {
-                // `writer` を drop（abort）し permit を解放したうえで開始時点の
-                // セッション状態を復元する（commit 自体の失敗と同じロールバック扱い）。
-                drop(writer);
-                *session = session_at_begin;
-                return Err(crate::sql::exec::map_write_error(e, "commit"));
-            }
+        if let Err(e) = enforce_deferred_in_dirty_tables(
+            storage,
+            write_txn,
+            written_tables,
+            written_by_tenant,
+            ddl,
+            &scope,
+            "commit",
+        ) {
+            // `writer` を drop（abort）し permit を解放したうえで開始時点のセッション状態を復元する
+            // （commit 自体の失敗と同じロールバック扱い）。
+            drop(writer);
+            *session = session_at_begin;
+            return Err(e);
         }
     }
     // 一時側の commit・`ON COMMIT` は書き込みの有無によらず実行するため、writer が無くても

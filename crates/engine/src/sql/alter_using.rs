@@ -459,6 +459,8 @@ pub(crate) fn redact_row_conversion_error(e: SqlSurfaceError) -> SqlSurfaceError
         | E::UndefinedType { .. }
         | E::UndefinedCollation { .. }
         | E::UndefinedWindow { .. }
+        | E::UndefinedConstraint { .. }
+        | E::ConstraintNotDeferrable { .. }
         | E::UndefinedColumn { .. }
         | E::CheckViolation { .. }
         | E::WithCheckOptionViolation

@@ -118,6 +118,7 @@ fn assert_describe_matches_execute(core: &EngineCore, ctx: &PolicyContext, sql: 
         | SqlOutcome::Move(_)
         | SqlOutcome::Do
         | SqlOutcome::SetTransaction
+        | SqlOutcome::SetConstraints
         | SqlOutcome::Lock => None,
     };
 

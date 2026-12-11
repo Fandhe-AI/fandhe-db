@@ -118,7 +118,7 @@ pub(crate) fn classify(parsed: &ParsedSql) -> ReadRequirement {
         // 実行でき、CTAS・CREATE VIEW の読み取り元も所有者相当として扱う。DO の埋め込み SQL は
         // `plpgsql_host` が `parse_tokens_gated` を通るため、その文ごとに分類される。
         ParsedSql::Transaction(_)
-        | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetTransaction(_) | ParsedSql::SetConstraints(_)
         | ParsedSql::DropTable(_)
         | ParsedSql::CreateTable(_)
         | ParsedSql::CreateTempTable(_)
