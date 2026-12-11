@@ -13,7 +13,7 @@
 //! - ROLLBACK は値を戻さない（欠番）が `currval` は保持される（TABLE-24 (1)(4)）
 //! - テナントごとに独立して採番し、未知の名前の `42P01` はテナントによらず同一（TABLE-24 (2)）
 //! - 再起動後に続きの値が出る。同じ `operation_id` の再送は値を消費しない（TABLE-24 (3)）
-//! - 未対応の位置（SELECT・WHERE・UPDATE SET・UPSERT・COPY 等）は `0A000`
+//! - 未対応の位置（SELECT・WHERE・UPDATE SET・UPSERT 等）は `0A000`。COPY の省略列は確定時に採番する（Issue #3762）
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;

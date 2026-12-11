@@ -582,9 +582,9 @@ fn identity_requires_ddl_permission() {
 }
 
 /// COPY は PostgreSQL と同じく IDENTITY 列へ入力値をそのまま書く（ALWAYS でも `428C9` にしない）。
-/// IDENTITY 列を省略した COPY は既存の「COPY では採番しない」に従い `0A000`。
+/// IDENTITY 列を省略した COPY は、確定時の書き込み段が所有 SEQUENCE から採番する（Issue #3762）。
 #[test]
-fn copy_writes_identity_values_but_does_not_number_omitted_columns() {
+fn copy_writes_identity_values_and_numbers_omitted_columns() {
     let (_p, _g, core) = fixture("identity-copy");
     ok(
         &core,
@@ -608,12 +608,12 @@ fn copy_writes_identity_values_but_does_not_number_omitted_columns() {
     )
     .expect("copy with explicit identity value");
     assert_eq!(column_n(&core, "alice"), vec![42]);
-    let omitted = run_copy(
+    run_copy(
         "COPY t (id, v) FROM STDIN USING OPERATION_ID 'c2'",
         b"2\tx\n",
-    );
-    let err = omitted.expect_err("omitted identity column must not be numbered by COPY");
-    assert_eq!(err.wire_code(), "0A000");
+    )
+    .expect("omitted identity column is numbered by COPY");
+    assert_eq!(column_n(&core, "alice"), vec![42, 1]);
 }
 
 /// 自動更新可能ビュー経由の書き込みも、基表へ書き換えた後に同じ束縛を通るため、ALWAYS 列への

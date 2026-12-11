@@ -99,6 +99,7 @@ mod sql3747_matrix;
 mod sql3750_txn_create_view_precheck;
 mod sql3751_policy_ddl_entry;
 mod sql3752_acl_ddl_entry;
+mod sql3762_copy_default_nextval;
 mod sql3763_body_sequence;
 mod sql3769_cancel;
 mod sql3769_common;
