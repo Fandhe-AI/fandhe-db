@@ -337,9 +337,8 @@ pub(crate) fn check_set_target(name: &str, schema: &TableSchema) -> Result<usize
 }
 
 /// 式に現れる非修飾の列名をスコープ全体で照合する。対象表と FROM 側の両方に該当すれば
-/// `42702`、FROM 側だけなら `0A000`。`RETURNING` の式（`sql::dml_from_returning`）専用の境界で、SET 右辺は
-/// Issue #3296 以降 [`bind_update_from_with_udfs`] が参照を直接解決する。どの表にも無い名前は
-/// 既存の式束縛（対象表のスキーマ）が未知列として扱う。
+/// `42702`、FROM 側だけなら `0A000`。どの表にも無い名前は既存の式束縛（対象表のスキーマ）が
+/// 未知列として扱う。
 pub(crate) fn check_set_expr_scope(
     scope: &BindingScope<'_>,
     unqualified: &[String],

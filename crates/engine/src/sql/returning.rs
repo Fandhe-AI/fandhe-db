@@ -11,6 +11,7 @@
 //! `sql::scan::computed_value_to_cell` を共有する。
 
 use crate::catalog::TableSchema;
+use crate::row_codec::ScalarRef;
 use crate::row_codec::Value;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::exec::{Cell, ColumnMeta, ResultRow};
@@ -213,7 +214,7 @@ pub(crate) fn project_row(
     projection: &[ProjectedColumn],
     budget: &mut usize,
 ) -> Result<ResultRow, SqlSurfaceError> {
-    project_row_with(id, values, projection, budget, None)
+    project_row_with(id, values, projection, budget, None, &[])
 }
 
 /// [`project_row`] の本体。`eval` が `Some` のときだけ式項目（`Computed`）を評価する。
@@ -223,6 +224,7 @@ fn project_row_with(
     projection: &[ProjectedColumn],
     budget: &mut usize,
     mut eval: Option<&mut ReturningProjector<'_>>,
+    extra: &[Option<ScalarRef<'_>>],
 ) -> Result<ResultRow, SqlSurfaceError> {
     // 式項目があるときだけ行ビューを組み立てる（式なしの文は従来と同一コスト）。
     let payloads = match eval.as_deref() {
@@ -313,11 +315,11 @@ fn project_row_with(
                 Some(Value::Uuid(u)) => Cell::Uuid(*u),
                 None => return Err(returning_bug("value index out of range")),
             },
-            ProjectedColumn::Computed { result_ty, .. } => {
+            ProjectedColumn::Computed { .. } => {
                 let (Some(p), Some(scratch)) = (eval.as_deref_mut(), payloads.as_deref()) else {
                     return Err(returning_bug("computed projection evaluator is missing"));
                 };
-                p.eval_cell(id, values, scratch, col_idx, result_ty.as_ref(), budget)?
+                p.eval_cell(id, values, scratch, extra, col_idx, budget)?
             }
         };
         cells.push(cell);
@@ -341,6 +343,7 @@ pub(crate) struct ReturningProjector<'a> {
     scratch: Vec<crate::sql::expr_program::StackValue>,
     /// スキーマ上の VECTOR 列の位置（無ければ `None`）。
     vector_index: Option<usize>,
+    /// 対象表の列数。評価ビューは対象行の値をここまで `None` で埋め、続けて `extra` を置く。
     column_count: usize,
     has_computed: bool,
 }
@@ -348,6 +351,16 @@ pub(crate) struct ReturningProjector<'a> {
 impl<'a> ReturningProjector<'a> {
     /// `projection` の式項目をコンパイルして評価器を作る。
     pub(crate) fn new(projection: &'a [ProjectedColumn], schema: &TableSchema) -> Self {
+        Self::with_target_len(projection, schema, schema.columns.len())
+    }
+
+    /// 合成スキーマ（対象表の列 `target_len` 個の後ろへ FROM／USING 側の列を足したもの。Issue #3557）
+    /// の式を評価する評価器を作る。後ろの列の値は [`Self::project_row_joined`] の `extra` で渡す。
+    pub(crate) fn with_target_len(
+        projection: &'a [ProjectedColumn],
+        schema: &TableSchema,
+        target_len: usize,
+    ) -> Self {
         let programs: Vec<_> = projection
             .iter()
             .map(|col| match col {
@@ -366,7 +379,7 @@ impl<'a> ReturningProjector<'a> {
                 .columns
                 .iter()
                 .position(|c| matches!(c.ty, crate::catalog::ColumnType::Vector(_))),
-            column_count: schema.columns.len(),
+            column_count: target_len,
             has_computed,
         }
     }
@@ -383,8 +396,20 @@ impl<'a> ReturningProjector<'a> {
         values: &[Value],
         budget: &mut usize,
     ) -> Result<ResultRow, SqlSurfaceError> {
+        self.project_row_joined(id, values, &[], budget)
+    }
+
+    /// [`Self::project_row`] に、合成スキーマの後ろの列の値 `extra`（FROM／USING 側のセルの借用形）を
+    /// 加えて投影する。
+    pub(crate) fn project_row_joined(
+        &mut self,
+        id: u64,
+        values: &[Value],
+        extra: &[Option<ScalarRef<'_>>],
+        budget: &mut usize,
+    ) -> Result<ResultRow, SqlSurfaceError> {
         let projection = self.projection;
-        project_row_with(id, values, projection, budget, Some(self))
+        project_row_with(id, values, projection, budget, Some(self), extra)
     }
 
     /// 式項目 1 つを評価してセルへ写す。評価エラーは SELECT と同じ `SqlSurfaceError` のまま返す。
@@ -393,10 +418,14 @@ impl<'a> ReturningProjector<'a> {
         id: u64,
         values: &[Value],
         payloads: &[Option<Vec<u8>>],
+        extra: &[Option<ScalarRef<'_>>],
         col_idx: usize,
-        result_ty: Option<&crate::catalog::ColumnType>,
         budget: &mut usize,
     ) -> Result<Cell, SqlSurfaceError> {
+        let result_ty = match self.projection.get(col_idx) {
+            Some(ProjectedColumn::Computed { result_ty, .. }) => result_ty.as_ref(),
+            _ => return Err(returning_bug("computed column missing at evaluation time")),
+        };
         let program = self
             .programs
             .get(col_idx)
@@ -404,6 +433,7 @@ impl<'a> ReturningProjector<'a> {
             .ok_or_else(|| returning_bug("computed program missing at evaluation time"))?;
         let mut view = crate::sql::exec::candidate_scalar_view(values, payloads);
         view.resize(self.column_count, None);
+        view.extend(extra.iter().copied());
         let embedding: &[f32] = match self.vector_index.and_then(|i| values.get(i)) {
             Some(Value::Vector(v)) => v.as_slice(),
             _ => &[],

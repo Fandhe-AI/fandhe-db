@@ -3652,3 +3652,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `sql::group_by` の索引の列挙形のスロットループ（`observe_group_slots`）を `interrupt::RowCheck` 経由にした。ほかの形（全走査・候補走査形・JOIN 集約・`VectorColumn`）は計測で負担が帯内のため変更しない。`tests/sql_t40_up/sql3585_group_by_row_check.rs` と `bench-data/aggregate-shapes-3585/`（計測ツール・生データ・`NOTES.md`）を追加し、設計記録を `aggregate-loop-regression.md` に追記した。
 - 結果: Mac mini の同一ホスト A/B（7 巡）で、#2888 の直前に対し main が +5% を超える形は無い。列挙形は C/M 0.934 / 0.935 で採用条件を満たした。
 - 対象外: `window`・`gin_scan`・`join::exec` ほかの行ごとの `check()`（本 Issue の対象の集計の形の外で、計測していない）。
+
+### Issue #3557: UPDATE ... FROM／DELETE ... USING の RETURNING で FROM／USING 側の列を式の中で参照する（SQL-53・SQL-21・RLS-10 のポインタ。#3534 の追跡）
+
+- 内容: 構文段が RETURNING の式の列参照をプレースホルダで運び（`DmlFromReturningItem::Expr` の `unqualified` を `refs` へ置換）、束縛段が同じスコープで解決して合成スキーマ「対象列 ++ source の取り出し列」で束縛する。評価は `ReturningProjector`（`project_row_joined`）を共有し、`join::dml::source_scalar` で source のセルを借用形へ写す。計画段は式が読む列を走査へ載せる。依存・`unsafe`・CI 構成の変更なし。
+- 検証: engine の lib 単体テスト（束縛・投影・構文）・`sql53_dml_from_using_returning_expr.rs`（行・列名・型・Describe 一致・`42702`／`42703`／`42P01`・評価時エラーで行と台帳が残らない・3 テナントの越境）・wire の `wire_sql53_dml_from_using_returning_expr.rs`。拒否固定テストは受理へ更新した。PG 17 の実機照合は未実施。
+- 対象外: MERGE の RETURNING で元の列を式で参照する形、source の疑似列 `id`・写像できない型（VECTOR 系・BIT 等）の式参照は `0A000` のまま（受け皿 #3534）。列権限の細粒度（表単位の権限が必要）は従来どおり。
