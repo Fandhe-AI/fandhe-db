@@ -23,7 +23,8 @@ pub(crate) mod integrity_audit;
 mod unique_index;
 
 use crate::catalog::{
-    CatalogError, ColumnType, ForeignKeyDef, ForeignKeyMatch, ReferentialAction, TableSchema,
+    CatalogError, ColumnType, ForeignKeyDef, ForeignKeyDeferrability, ForeignKeyMatch,
+    ReferentialAction, TableSchema,
 };
 use crate::row_codec::ScalarRef;
 use crate::storage::change_log::{CaptureWriteTxn as _, CapturingTable};
@@ -535,12 +536,146 @@ pub(crate) enum FkCheckMode {
 }
 
 impl FkCheckMode {
-    /// `fk` をこのモードの下で文単位検査の対象に含めるか。
-    fn includes(self, fk: &ForeignKeyDef) -> bool {
+    /// `fk`（子表の内部キー `child_table`）をこのモードの下で文単位検査の対象に含めるか。
+    /// `ImmediateOnly` の判定は宣言ではなく、`SET CONSTRAINTS` を反映した実効モード
+    /// （[`fk_is_deferred_now`]）で行う。
+    fn includes(
+        self,
+        write_txn: &redb::WriteTransaction,
+        child_table: &str,
+        fk: &ForeignKeyDef,
+    ) -> bool {
         match self {
             FkCheckMode::All => true,
-            FkCheckMode::ImmediateOnly => !fk.is_initially_deferred(),
+            FkCheckMode::ImmediateOnly => !fk_is_deferred_now(write_txn, child_table, fk),
             FkCheckMode::Skip => false,
+        }
+    }
+}
+
+/// 明示トランザクションの `SET CONSTRAINTS`（TABLE-17・TABLE-21、Issue #4242）が積んだ検査時点の指定。
+/// 権威は `sql::transaction::ActiveTxn` の 1 件で、書き込みトランザクションの frame
+/// （`storage::commit_log`）へは文単位検査の参照用の写しを置く（写しが無い・古い場合も
+/// 宣言どおりか COMMIT の検査で拾う側へ倒れる）。個別指定の鍵は `(子表の内部キー, FK 名)`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ConstraintModes {
+    /// `ALL` の指定（`Some(true)` は DEFERRED、`Some(false)` は IMMEDIATE）。`None` は宣言どおり。
+    all: Option<bool>,
+    /// 個別指定（`ALL` より優先する。`true` は DEFERRED）。
+    overrides: std::collections::BTreeMap<(String, String), bool>,
+    /// この Tx で DEFERRED の指定が 1 度でも成功したか。単調（`ROLLBACK TO` でも下ろさない）で、
+    /// COMMIT の検査対象を広げる（[`DeferredScope::AllDeferrable`]）。
+    deferred_ever: bool,
+}
+
+/// `SET CONSTRAINTS` の対象。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConstraintTarget {
+    All,
+    /// 解決済みの DEFERRABLE な FK の `(子表の内部キー, FK 名)`。
+    Fks(std::collections::BTreeSet<(String, String)>),
+}
+
+impl ConstraintModes {
+    /// `fk`（子表 `child_table`）がいま遅延中か。`NOT DEFERRABLE` は常に即時。
+    pub(crate) fn effective_deferred(&self, child_table: &str, fk: &ForeignKeyDef) -> bool {
+        if matches!(fk.deferrability(), ForeignKeyDeferrability::NotDeferrable) {
+            return false;
+        }
+        if let Some(d) = self
+            .overrides
+            .get(&(child_table.to_string(), fk.name().to_string()))
+        {
+            return *d;
+        }
+        self.all.unwrap_or_else(|| fk.is_initially_deferred())
+    }
+
+    /// 指定を適用した写しを返す（元は変えない）。`ALL` は個別指定をすべて消す。
+    pub(crate) fn with_applied(&self, target: &ConstraintTarget, deferred: bool) -> Self {
+        let mut next = self.clone();
+        match target {
+            ConstraintTarget::All => {
+                next.all = Some(deferred);
+                next.overrides.clear();
+            }
+            ConstraintTarget::Fks(keys) => {
+                for key in keys {
+                    next.overrides.insert(key.clone(), deferred);
+                }
+            }
+        }
+        next.deferred_ever |= deferred;
+        next
+    }
+
+    /// 表の改名で子表の内部キーが変わるとき、個別指定の鍵を新しいキーへ移す（移さないと宣言どおりへ戻る）。
+    pub(crate) fn rename_child_key(&mut self, old_key: &str, new_key: &str) {
+        let moved: Vec<((String, String), bool)> = self
+            .overrides
+            .iter()
+            .filter(|((t, _), _)| t == old_key)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for ((t, fk), v) in moved {
+            self.overrides.remove(&(t, fk.clone()));
+            self.overrides.insert((new_key.to_string(), fk), v);
+        }
+    }
+
+    pub(crate) fn deferred_ever(&self) -> bool {
+        self.deferred_ever
+    }
+
+    /// `ROLLBACK TO` 用: `saved` の指定へ戻す。`deferred_ever` は単調なので下ろさない。
+    pub(crate) fn restore_from(&mut self, saved: &Self) {
+        self.all = saved.all;
+        self.overrides = saved.overrides.clone();
+    }
+
+    /// `ROLLBACK TO` が戻す部分（`deferred_ever` を除いた写し）。
+    pub(crate) fn savepoint_copy(&self) -> Self {
+        Self {
+            all: self.all,
+            overrides: self.overrides.clone(),
+            deferred_ever: false,
+        }
+    }
+}
+
+/// 文単位検査の時点での `fk` の実効モード（遅延中なら真）。書き込みトランザクションに写しが無ければ宣言どおり。
+fn fk_is_deferred_now(
+    write_txn: &redb::WriteTransaction,
+    child_table: &str,
+    fk: &ForeignKeyDef,
+) -> bool {
+    crate::storage::commit_log::with_constraint_modes(write_txn, |m| {
+        m.effective_deferred(child_table, fk)
+    })
+    .unwrap_or_else(|| fk.is_initially_deferred())
+}
+
+/// [`enforce_deferred_foreign_keys_in_txn`] が検査する FK の範囲。
+pub(crate) enum DeferredScope<'a> {
+    /// 宣言が `INITIALLY DEFERRED` の FK（`SET CONSTRAINTS DEFERRED` の無い Tx の COMMIT）。
+    Declared,
+    /// `NOT DEFERRABLE` 以外のすべて（DEFERRED を 1 度でも受理した Tx の COMMIT。鍵のずれによる素通りを防ぐ）。
+    AllDeferrable,
+    /// 指定を適用した後に即時となる DEFERRABLE な FK（`SET CONSTRAINTS ... IMMEDIATE` の切り替え時）。
+    NowImmediate(&'a ConstraintModes),
+}
+
+impl DeferredScope<'_> {
+    fn includes(&self, child_table: &str, fk: &ForeignKeyDef) -> bool {
+        match self {
+            DeferredScope::Declared => fk.is_initially_deferred(),
+            DeferredScope::AllDeferrable => {
+                !matches!(fk.deferrability(), ForeignKeyDeferrability::NotDeferrable)
+            }
+            DeferredScope::NowImmediate(m) => {
+                !matches!(fk.deferrability(), ForeignKeyDeferrability::NotDeferrable)
+                    && !m.effective_deferred(child_table, fk)
+            }
         }
     }
 }
@@ -3054,7 +3189,7 @@ fn enforce_foreign_keys_in_txn(
     let (specs, mask) = foreign_key_specs(schema)?;
     let specs: Vec<ForeignKeySpec<'_>> = specs
         .into_iter()
-        .filter(|spec| fk_mode.includes(spec.fk))
+        .filter(|spec| fk_mode.includes(write_txn, table_name, spec.fk))
         .collect();
     if specs.is_empty() {
         return Ok(());
@@ -3774,7 +3909,7 @@ pub(crate) fn enforce_referencing_rows_with_triggers_in_txn(
                 continue;
             }
         }
-        if !fk_mode.includes(fk) {
+        if !fk_mode.includes(write_txn, &child_schema.name, fk) {
             continue;
         }
         let child_columns = fk.columns().to_vec();
@@ -3934,7 +4069,7 @@ fn verify_no_action_backstop_by_scan(
 ) -> Result<(), TenantWriteError> {
     let referencing = crate::catalog::referencing_foreign_keys_in_txn(write_txn, table_name)?;
     for (child_schema, fk) in &referencing {
-        if !fk_mode.includes(fk) {
+        if !fk_mode.includes(write_txn, &child_schema.name, fk) {
             continue;
         }
         enforce_referencing_rows_by_scan_for_fk(
@@ -3966,12 +4101,13 @@ pub(crate) fn enforce_deferred_foreign_keys_in_txn(
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
     table: &str,
+    scope: &DeferredScope<'_>,
 ) -> Result<(), TenantWriteError> {
     let schema = crate::catalog::require_table_schema_write_any_identity(write_txn, table)?;
 
     // `table` を子とする宣言（このスキーマの `foreign_keys()`）。
     for fk in schema.foreign_keys() {
-        if !fk.is_initially_deferred() {
+        if !scope.includes(table, fk) {
             continue;
         }
         let parent = parent_schema_for(write_txn, table, fk)?;
@@ -3989,7 +4125,7 @@ pub(crate) fn enforce_deferred_foreign_keys_in_txn(
     // `table` を親とする他テーブル（自己参照は上のループで既に検査済み）の宣言。
     let referencing = crate::catalog::referencing_foreign_keys_in_txn(write_txn, table)?;
     for (child_schema, fk) in &referencing {
-        if !fk.is_initially_deferred() || child_schema.name == table {
+        if !scope.includes(&child_schema.name, fk) || child_schema.name == table {
             continue;
         }
         enforce_referencing_rows_by_scan_for_fk(
@@ -4015,7 +4151,7 @@ pub(crate) fn enforce_immediate_foreign_keys_by_scan_in_txn(
 ) -> Result<(), TenantWriteError> {
     let schema = crate::catalog::require_table_schema_write_any_identity(write_txn, table)?;
     for fk in schema.foreign_keys() {
-        if fk.is_initially_deferred() {
+        if fk_is_deferred_now(write_txn, table, fk) {
             continue;
         }
         let parent = parent_schema_for(write_txn, table, fk)?;
@@ -5072,6 +5208,61 @@ fn apply_referential_action(
 
 #[cfg(test)]
 mod tests {
+    /// `ConstraintModes` の実効モード・優先順位・savepoint の写し（Issue #4242）。
+    #[test]
+    fn constraint_modes_precedence_and_savepoint_copy() {
+        use super::{ConstraintModes, ConstraintTarget};
+        use crate::catalog::{ForeignKeyDef, ForeignKeyDeferrability as D, ReferentialAction};
+        let fk = |name: &str, d: D| {
+            ForeignKeyDef::new(
+                vec!["a".into()],
+                "p".into(),
+                vec!["id".into()],
+                ReferentialAction::NoAction,
+                ReferentialAction::NoAction,
+            )
+            .with_name(name.into())
+            .with_options(crate::catalog::ForeignKeyMatch::Simple, d)
+        };
+        let nd = fk("nd", D::NotDeferrable);
+        let ii = fk("ii", D::DeferrableInitiallyImmediate);
+        let id = fk("id_", D::DeferrableInitiallyDeferred);
+        let m = ConstraintModes::default();
+        assert!(!m.effective_deferred("c", &nd));
+        assert!(!m.effective_deferred("c", &ii));
+        assert!(m.effective_deferred("c", &id));
+
+        let all_def = m.with_applied(&ConstraintTarget::All, true);
+        assert!(all_def.deferred_ever());
+        assert!(
+            !all_def.effective_deferred("c", &nd),
+            "NOT DEFERRABLE は不変"
+        );
+        assert!(all_def.effective_deferred("c", &ii));
+
+        let one =
+            ConstraintTarget::Fks([("c".to_string(), "ii".to_string())].into_iter().collect());
+        let named_imm = all_def.with_applied(&one, false);
+        assert!(
+            !named_imm.effective_deferred("c", &ii),
+            "個別指定が ALL に優先する"
+        );
+        assert!(named_imm.effective_deferred("c", &id));
+        assert!(
+            named_imm.effective_deferred("c2", &ii),
+            "鍵は子表ごと（別の表の同名は影響しない）"
+        );
+        let reset = named_imm.with_applied(&ConstraintTarget::All, false);
+        assert!(!reset.effective_deferred("c", &id), "ALL は個別指定を消す");
+
+        // savepoint の写しは `deferred_ever` を持たず、復元しても下ろさない。
+        let snap = m.savepoint_copy();
+        let mut cur = all_def.clone();
+        cur.restore_from(&snap);
+        assert!(cur.deferred_ever());
+        assert!(!cur.effective_deferred("c", &ii));
+    }
+
     use super::*;
     use crate::catalog::{ColumnDef, TableSchema};
     use crate::policy::PolicyContext;

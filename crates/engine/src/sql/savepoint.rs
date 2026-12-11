@@ -34,6 +34,8 @@ pub(crate) struct WriteMarks {
     pub(crate) has_writes: bool,
     pub(crate) written_tables: HashSet<String>,
     pub(crate) written_by_tenant: BTreeSet<(String, String)>,
+    /// `SET CONSTRAINTS` の指定（`deferred_ever` を除く。Issue #4242）。
+    pub(crate) constraint_modes: crate::constraint::ConstraintModes,
     /// 表・索引の DDL を積み始めていたか（SQL-80・Issue #3317）。`ROLLBACK TO` が DDL 状態の印を
     /// 時点へ戻すための水位で、dirty テーブルからは導出しない（表世代を進めない DDL もあるため）。
     pub(crate) ddl_started: bool,

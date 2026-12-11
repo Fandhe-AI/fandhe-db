@@ -241,6 +241,7 @@ pub(crate) mod schema_privilege;
 pub mod search_path;
 pub(crate) mod sequence_fn;
 pub(crate) mod sequence_scope;
+pub mod set_constraints;
 pub(crate) mod set_op;
 pub(crate) mod set_op_explain;
 pub(crate) mod sparse_cache;
@@ -495,6 +496,9 @@ pub enum SqlOutcome {
     /// `wire-server::simple_query` は `CommandComplete` タグ `SET` を返す。
     /// **BREAKING CHANGE**: variant 追加。
     SetTransaction,
+    /// `SET CONSTRAINTS`（Issue #4242）の成功応答。`wire-server::simple_query` は `CommandComplete`
+    /// タグ `SET CONSTRAINTS` を返す。**BREAKING CHANGE**: variant 追加。
+    SetConstraints,
     /// `COMMIT [WORK|TRANSACTION]`（SQL-31・TASK-221）が成功したことを示す応答。
     /// `wire-server::simple_query` は `CommandComplete` タグ `COMMIT` を返す。
     Commit,

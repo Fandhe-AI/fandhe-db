@@ -2275,6 +2275,9 @@ pub enum ParsedSql {
     Transaction(crate::sql::transaction::ValidatedTxnControl),
     /// `SET TRANSACTION`／`SET SESSION CHARACTERISTICS AS TRANSACTION`（Issue #1939）。
     SetTransaction(crate::sql::transaction::ValidatedSetTransaction),
+    /// `SET CONSTRAINTS { ALL | <name>, ... } { DEFERRED | IMMEDIATE }`（Issue #4242）。名前解決と適用は
+    /// 実行時（呼び出し元テナントの範囲。`sql::set_constraints`）。
+    SetConstraints(crate::sql::set_constraints::ValidatedSetConstraints),
     /// `DROP TABLE [IF EXISTS] <table> [, <table>]*`（SQL-23・TASK-203、Issue #902。複数指定は
     /// TABLE-37 (1)・Issue #1639）。DDL 実行権限ゲート
     /// （`sql::ddl::require_ddl_permission`）の判定は
@@ -2730,6 +2733,7 @@ fn statement_clock_scope(
         ParsedSql::Truncate(_) => true,
         ParsedSql::Transaction(_)
         | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetConstraints(_)
         | ParsedSql::DropTable(_)
         | ParsedSql::CreateTable(_)
         | ParsedSql::CreateTableAs(_)
@@ -2824,6 +2828,7 @@ fn insert_sequence_scope(
         | ParsedSql::ViewUpdate(_)
         | ParsedSql::Transaction(_)
         | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetConstraints(_)
         | ParsedSql::DropTable(_)
         | ParsedSql::CreateTable(_)
         | ParsedSql::CreateTableAs(_)
@@ -2925,6 +2930,7 @@ fn insert_default_clock_scope(
         | ParsedSql::ViewUpdate(_)
         | ParsedSql::Transaction(_)
         | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetConstraints(_)
         | ParsedSql::DropTable(_)
         | ParsedSql::CreateTable(_)
         | ParsedSql::CreateTableAs(_)
@@ -5930,6 +5936,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::Begin
                     | crate::sql::SqlOutcome::StartTransaction
                     | crate::sql::SqlOutcome::SetTransaction
+                    | crate::sql::SqlOutcome::SetConstraints
                     | crate::sql::SqlOutcome::Commit
                     | crate::sql::SqlOutcome::Rollback
                     | crate::sql::SqlOutcome::Savepoint
@@ -6010,6 +6017,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::Begin
                     | crate::sql::SqlOutcome::StartTransaction
                     | crate::sql::SqlOutcome::SetTransaction
+                    | crate::sql::SqlOutcome::SetConstraints
                     | crate::sql::SqlOutcome::Commit
                     | crate::sql::SqlOutcome::Rollback
                     | crate::sql::SqlOutcome::Savepoint
@@ -6087,6 +6095,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::Begin
                     | crate::sql::SqlOutcome::StartTransaction
                     | crate::sql::SqlOutcome::SetTransaction
+                    | crate::sql::SqlOutcome::SetConstraints
                     | crate::sql::SqlOutcome::Commit
                     | crate::sql::SqlOutcome::Rollback
                     | crate::sql::SqlOutcome::Savepoint
@@ -6171,6 +6180,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::Begin
                     | crate::sql::SqlOutcome::StartTransaction
                     | crate::sql::SqlOutcome::SetTransaction
+                    | crate::sql::SqlOutcome::SetConstraints
                     | crate::sql::SqlOutcome::Commit
                     | crate::sql::SqlOutcome::Rollback
                     | crate::sql::SqlOutcome::Savepoint
@@ -6274,6 +6284,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::Begin
                     | crate::sql::SqlOutcome::StartTransaction
                     | crate::sql::SqlOutcome::SetTransaction
+                    | crate::sql::SqlOutcome::SetConstraints
                     | crate::sql::SqlOutcome::Commit
                     | crate::sql::SqlOutcome::Rollback
                     | crate::sql::SqlOutcome::Savepoint
@@ -8471,7 +8482,8 @@ impl EngineCore {
         // 解決より前に拒否する（TABLE-27・Issue #1714。fail-closed）。
         crate::sql::temp_catalog::reject_public_qualified_temp(&tokens, temp)?;
         let txn_control_head = crate::sql::transaction::is_transaction_control_head(&tokens)
-            || crate::sql::transaction::is_set_transaction_head(&tokens);
+            || crate::sql::transaction::is_set_transaction_head(&tokens)
+            || crate::sql::set_constraints::is_set_constraints_head(&tokens);
         // TABLE-44・Issue #1683: 次の 3 種は一時表の行を読み書きしないためトークン走査を飛ばす。
         // `CREATE [TEMP] TABLE` は列定義だけで（FOREIGN KEY の参照先が一時表の名前なら実行段が
         // `42P16`／`0A000`）、`DROP TABLE` は実行段が自セッションの一時カタログで名前を解決する。
@@ -8576,6 +8588,7 @@ impl EngineCore {
                 parsed,
                 ParsedSql::Transaction(_)
                     | ParsedSql::SetTransaction(_)
+                    | ParsedSql::SetConstraints(_)
                     | ParsedSql::CreateTable(_)
                     | ParsedSql::CreateTempTable(_)
                     | ParsedSql::DropTable(_)
@@ -9064,6 +9077,10 @@ impl EngineCore {
         if crate::sql::transaction::is_set_transaction_head(&tokens) {
             let v = crate::sql::transaction::validate_set_transaction_tokens(&tokens)?;
             return Ok(ParsedSql::SetTransaction(v));
+        }
+        if crate::sql::set_constraints::is_set_constraints_head(&tokens) {
+            let v = crate::sql::set_constraints::validate_set_constraints_tokens(&tokens)?;
+            return Ok(ParsedSql::SetConstraints(v));
         }
 
         // TABLE-24・Issue #1691: `SELECT setval(...)`／`SELECT lastval()` は専用の検証器で受理するか
@@ -11532,7 +11549,9 @@ impl EngineCore {
         if self.storage.is_read_replica()
             && !matches!(
                 parsed,
-                ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_)
+                ParsedSql::Transaction(_)
+                    | ParsedSql::SetTransaction(_)
+                    | ParsedSql::SetConstraints(_)
             )
             && !read_only_permits(parsed)
         {
@@ -12512,6 +12531,19 @@ impl EngineCore {
                     "transaction control statements are not supported by this entry point",
                 ))
             }
+            // Issue #4242: トランザクション外の `SET CONSTRAINTS` は PostgreSQL と同じく警告つきで成功し、
+            // 効果は無い（名前の解決エラーは出す）。
+            ParsedSql::SetConstraints(v) => {
+                crate::notice::push_notice(crate::notice::Notice {
+                    level: crate::notice::NoticeLevel::Warning,
+                    sqlstate: "25P01".to_string(),
+                    message: "SET CONSTRAINTS can only be used in transaction blocks".to_string(),
+                    detail: None,
+                    hint: None,
+                });
+                self.resolve_set_constraints_committed(ctx, session, v)?;
+                Ok(crate::sql::SqlOutcome::SetConstraints)
+            }
             // Issue #1759・WIRE-21 (1): 拡張クエリの `COPY` は Parse／Bind／Describe まで受理し、
             // Execute は wire-server が先に横取りして `begin_copy*` へ結線する（Issue #1760）ため
             // 通常は到達しない。他の呼び出し元への防御的な fail-closed（`0A000`・副作用なし。
@@ -12988,6 +13020,15 @@ impl EngineCore {
             TransactionStatus::Idle => self.execute_parsed_in_session_inner(ctx, session, parsed),
             TransactionStatus::Failed => Err(txn.take_failed_error()),
             TransactionStatus::InTransaction => {
+                // Issue #4242: `SET CONSTRAINTS` は読み取り集合・DDL 後の許可リストを通さず、名前の解決と適用を
+                // ここで行う（READ ONLY・DDL 済みの Tx でも受理。失敗は他の文と同じく Tx を `Failed` にする）。
+                if let ParsedSql::SetConstraints(v) = parsed {
+                    let result = self.execute_set_constraints_in_active_txn(ctx, session, txn, v);
+                    if let Err(e) = &result {
+                        txn.fail_for(e);
+                    }
+                    return result;
+                }
                 // Issue #1129: 分割実行（`PARTITIONED` 付き `UPDATE`／`DELETE`・`CANCEL`）は
                 // 黙って原子実行へ切り替えず `25001` で拒否する（トランザクションは `Failed`）。
                 if is_partitioned_write(parsed) {
@@ -13006,6 +13047,60 @@ impl EngineCore {
                 result
             }
         }
+    }
+
+    /// 確定済みの状態を読んで `SET CONSTRAINTS` の名前を解決する（トランザクション外。結果は捨てる。
+    /// 存在しない名前・`DEFERRED` が `NOT DEFERRABLE` を指す場合のエラーだけを観測する）。
+    fn resolve_set_constraints_committed(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        v: &crate::sql::set_constraints::ValidatedSetConstraints,
+    ) -> Result<crate::constraint::ConstraintTarget, crate::sql::allowlist::SqlSurfaceError> {
+        use redb::ReadableDatabase;
+        if v.names.is_none() {
+            return Ok(crate::constraint::ConstraintTarget::All);
+        }
+        let read = self.storage.db().begin_read().map_err(|_| {
+            crate::sql::allowlist::SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            }
+        })?;
+        let tenant = ctx.tenant_id();
+        crate::sql::set_constraints::resolve_target(&read, session, tenant, v, &|id| {
+            self.check_schema_usage_for_in_txn(&read, tenant, session, id)
+        })
+    }
+
+    /// `Active` な Tx の `SET CONSTRAINTS`（Issue #4242）。名前は呼び出し元テナントの範囲で、同じ Tx の DDL が
+    /// 見える読み取り源（writer があれば write txn、無ければ `BEGIN` 時点）から解決する。解決は読み取り集合の
+    /// 区間の外で行う（記録すると、後の writer 取得が無関係な commit で `40001` になる）。
+    fn execute_set_constraints_in_active_txn<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        v: &crate::sql::set_constraints::ValidatedSetConstraints,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::transaction::TxnReadSource;
+        // 上限超過の Tx にカタログ走査をさせないため、解決より先に文数・持続時間を検査する。
+        txn.check_set_constraints_limits()?;
+        let tenant = ctx.tenant_id();
+        let target = match txn.read_source()? {
+            TxnReadSource::BeginSnapshot(snap) => {
+                crate::sql::set_constraints::resolve_target(snap, session, tenant, v, &|id| {
+                    self.check_schema_usage_for_in_txn(snap, tenant, session, id)
+                })?
+            }
+            TxnReadSource::Writer(w) => {
+                crate::sql::set_constraints::resolve_target(w, session, tenant, v, &|id| {
+                    self.check_schema_usage_for_in_txn(w, tenant, session, id)
+                })?
+            }
+            TxnReadSource::Committed => self.resolve_set_constraints_committed(ctx, session, v)?,
+        };
+        txn.set_constraints(&target, v.deferred)?;
+        Ok(crate::sql::SqlOutcome::SetConstraints)
     }
 
     /// [`Self::execute_parsed_in_txn`] の `Active` 分岐本体（SQL-31・TASK-221。
@@ -15807,7 +15902,9 @@ impl EngineCore {
             }
             // `BEGIN`／`COMMIT`／`ROLLBACK`（SQL-31・TASK-221）は結果列を持たない
             // （`CommandComplete` のみ）。
-            ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => Ok(None),
+            ParsedSql::Transaction(_)
+            | ParsedSql::SetTransaction(_)
+            | ParsedSql::SetConstraints(_) => Ok(None),
             // Issue #1759: `COPY` は結果列を持たない（Describe は NoData。CopyIn/CopyOut の
             // 開始は Execute 側の責務で Issue #1760）。
             ParsedSql::Copy(_) => Ok(None),

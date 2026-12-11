@@ -395,7 +395,7 @@ pub(crate) fn classify_write(parsed: &ParsedSql) -> WriteRequirement {
         | ParsedSql::Lock(_)
         // トランザクション・セッション制御・DDL・関数呼び出し（DDL は運用者権限ゲートが担う）。
         | ParsedSql::Transaction(_)
-        | ParsedSql::SetTransaction(_)
+        | ParsedSql::SetTransaction(_) | ParsedSql::SetConstraints(_)
         | ParsedSql::DropTable(_)
         | ParsedSql::CreateTable(_)
         | ParsedSql::CreateTempTable(_)

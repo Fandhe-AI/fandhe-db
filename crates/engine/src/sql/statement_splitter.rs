@@ -1739,6 +1739,11 @@ mod tests {
             classify_statement("SET search_mode = 'recall'"),
             StatementEffect::SessionLocal
         );
+        // Issue #4242: `SET CONSTRAINTS` はセッション限定（Tx の指定を変えるだけで永続状態へ書かない）。
+        assert_eq!(
+            classify_statement("SET CONSTRAINTS ALL DEFERRED"),
+            StatementEffect::SessionLocal
+        );
         // Issue #3336: `MOVE` は位置だけを動かすため `ReadOnly`。
         assert_eq!(
             classify_statement("MOVE FORWARD 2 IN c"),

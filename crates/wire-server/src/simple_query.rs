@@ -926,6 +926,10 @@ pub(crate) fn map_outcome(outcome: SqlOutcome) -> OutcomeResponse {
         SqlOutcome::SetTransaction => OutcomeResponse::Command {
             tag: "SET".to_string(),
         },
+        // Issue #4242: `SET CONSTRAINTS` は PostgreSQL と同じ固有のタグ。
+        SqlOutcome::SetConstraints => OutcomeResponse::Command {
+            tag: "SET CONSTRAINTS".to_string(),
+        },
         SqlOutcome::Commit => OutcomeResponse::Command {
             tag: "COMMIT".to_string(),
         },

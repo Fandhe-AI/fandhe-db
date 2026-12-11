@@ -3689,3 +3689,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: `testdata/fetch_move_main_parity.md` を新設し、採取コミット（4fe153f7）・現在のコードから作らない禁止・採取用の一時テストと手順・照合記録を置いた。`motion_parity` の doc comment は契約と記録への参照に縮めた。TSV の内容・依存・`unsafe`・CI 構成の変更なし。
 - 検証: 4fe153f7 を実際にビルドして 3712 行を採取し、`cut -f1,2` との diff が空（全行一致）。`motion_parity` の既存テスト。
 - 対象外: TSV の内容の変更。採取の自動化（スクリプト・make ターゲット）。
+
+### Issue #4242: `SET CONSTRAINTS` で遅延可能な外部キーの検査時点を切り替える（TABLE-17・TABLE-21・SQL-31・SQL-69 のポインタ。#4232 の追跡）
+
+- 変更: `SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }` を受理する（`sql::set_constraints`・`ParsedSql::SetConstraints`・`SqlOutcome::SetConstraints`。タグ `SET CONSTRAINTS`）。モードは `ActiveTxn.constraint_modes` に持ち、write トランザクションの frame の写しを `FkCheckMode::includes`・MERGE の補完走査が引く。IMMEDIATE への切り替えは溜まった違反をその文が `23503` で拒否し、COMMIT は `deferred_ever` で検査対象を広げる。savepoint は `WriteMarks` で復元。名前は自テナントと `public` だけをカタログ 1 走査で解決する。設計: `foreign-key.md`「SET CONSTRAINTS」節。
+- テスト: engine の `sql4242_*`（束ね先 `sql_t40_up`。切り替え・名前・savepoint・MERGE・データ変更 CTE・3 テナント・簡易/拡張）、`constraint`・`set_constraints`・`statement_splitter` の単体、wire の `sql4242_set_constraints`（タグ・警告 `25P01`・`23503` と ReadyForQuery・NoData・暗黙 Tx）。`sql4232`・`table17` の `42601` の固定は受理側へ更新。変異確認: 実効モードの参照・COMMIT の拡張・切り替え時検査・savepoint 復元の各無効化でテストが落ちる。
+- 依存・`unsafe`・CI 構成の変更なし。公開 API は `SqlOutcome`・`ParsedSql` の variant 追加（BREAKING 注記）と `SqlSurfaceError` の 2 variant。
+- 対象外: PL/pgSQL 本体・`DO` の中の `SET CONSTRAINTS`（現状 `0A000`。受け皿の Issue は未起票・承認待ち）。`RESTRICT`・一時表の制約名の PG との差は `foreign-key.md` に記録。spec 側 TABLE-21 の改訂は spec リポの課題。
