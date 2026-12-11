@@ -1,0 +1,300 @@
+{
+  "meta": {
+    "db": "self",
+    "version": "wire-server (path=<BENCH_ROOT>/stash/7617faf/wire-server; sha256=755d966804cf)",
+    "connection": "loopback TCP (psycopg simple query protocol)",
+    "config": "exact",
+    "rows": 23000,
+    "dim": 128,
+    "timestamp": "2026-12-11T11:11:44+0900",
+    "nproc": 10,
+    "loadavg": [
+      1.955078125,
+      4.1748046875,
+      4.5517578125
+    ],
+    "python": "3.15.0",
+    "host": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+    "warmup": 5,
+    "iters": 50,
+    "index": "exact (no index)",
+    "search_engine": "default",
+    "hnsw_args": [],
+    "knn_reaches_hnsw": false,
+    "planner": null,
+    "durability": "immediate (default)",
+    "durability_warning_observed": false,
+    "fixture_norm": {
+      "max_abs_norm_deviation": 8.663331629854554e-08,
+      "zero_norm_docs": 0,
+      "zero_norm_queries": 0,
+      "visible_docs": 23000
+    }
+  },
+  "phases": {
+    "vector_knn": {
+      "n": 50,
+      "min_us": 296.12425714731216,
+      "p50_us": 312.4997019767761,
+      "p95_us": 338.91666680574417,
+      "p99_us": 343.2091325521469,
+      "mean_us": 314.88072127103806,
+      "max_us": 343.2091325521469
+    },
+    "vector_knn_where": {
+      "n": 50,
+      "min_us": 238.7920394539833,
+      "p50_us": 253.66619229316711,
+      "p95_us": 273.2910215854645,
+      "p99_us": 282.16652572155,
+      "mean_us": 256.57402351498604,
+      "max_us": 282.16652572155
+    },
+    "point_where": {
+      "note": "vector_knn_where と同一クエリ形のため統合（task 指示準拠）",
+      "n": 50,
+      "min_us": 238.7920394539833,
+      "p50_us": 253.66619229316711,
+      "p95_us": 273.2910215854645,
+      "p99_us": 282.16652572155,
+      "mean_us": 256.57402351498604,
+      "max_us": 282.16652572155
+    },
+    "where_compound_count": {
+      "n": 50,
+      "min_us": 72.70835340023041,
+      "p50_us": 83.58247578144073,
+      "p95_us": 120.79160660505295,
+      "p99_us": 137.87485659122467,
+      "mean_us": 88.05323392152786,
+      "max_us": 137.87485659122467,
+      "result": 7599
+    },
+    "agg_count": {
+      "n": 50,
+      "min_us": 38.166530430316925,
+      "p50_us": 44.00033503770828,
+      "p95_us": 55.54221570491791,
+      "p99_us": 65.24939090013504,
+      "mean_us": 44.667404145002365,
+      "max_us": 65.24939090013504,
+      "result": 23000
+    },
+    "agg_multi": {
+      "n": 50,
+      "min_us": 61.707571148872375,
+      "p50_us": 68.16629320383072,
+      "p95_us": 74.04014468193054,
+      "p99_us": 80.0006091594696,
+      "mean_us": 68.81149485707283,
+      "max_us": 80.0006091594696,
+      "result": [
+        23000,
+        283511500.0,
+        12326.58695652174,
+        1.0,
+        25000.0
+      ]
+    },
+    "group_by_having": {
+      "n": 50,
+      "min_us": 66.24963134527206,
+      "p50_us": 68.54161620140076,
+      "p95_us": 74.16680455207825,
+      "p99_us": 86.50030940771103,
+      "mean_us": 69.51427087187767,
+      "max_us": 86.50030940771103,
+      "result": [
+        [
+          "en",
+          15379
+        ],
+        [
+          "ja",
+          7621
+        ]
+      ]
+    },
+    "hybrid_rrf": {
+      "n": 50,
+      "min_us": 667.8327918052673,
+      "p50_us": 781.9999009370804,
+      "p95_us": 1361.791044473648,
+      "p99_us": 5012.833513319492,
+      "mean_us": 903.1324461102486,
+      "max_us": 5012.833513319492
+    },
+    "hybrid_rrf_depth50": {
+      "n": 50,
+      "min_us": 483.99996012449265,
+      "p50_us": 608.8325753808022,
+      "p95_us": 1586.3748267292976,
+      "p99_us": 5822.124890983105,
+      "mean_us": 766.4241641759872,
+      "max_us": 5822.124890983105,
+      "pool_depth": 50,
+      "window": 50,
+      "dense_fetch_k_initial": 100,
+      "dense_gt_recall_at_10": 0.9520000000000001,
+      "dense_gt_recall_at_10_strict": 0.8845000000000001,
+      "topic_hit_rate_at_10": 0.9985,
+      "overlap_at_10_vs_depth200": 0.9805000000000004
+    },
+    "hybrid_rrf_depth200": {
+      "n": 50,
+      "min_us": 660.0404158234596,
+      "p50_us": 789.4579321146011,
+      "p95_us": 1374.916173517704,
+      "p99_us": 5162.416957318783,
+      "mean_us": 910.1334027945995,
+      "max_us": 5162.416957318783,
+      "pool_depth": 200,
+      "window": 200,
+      "dense_fetch_k_initial": 400,
+      "dense_gt_recall_at_10": 0.9455,
+      "dense_gt_recall_at_10_strict": 0.878,
+      "topic_hit_rate_at_10": 1.0
+    },
+    "mode_recall": {
+      "n": 50,
+      "min_us": 283.2096070051193,
+      "p50_us": 312.99982219934464,
+      "p95_us": 326.3745456933975,
+      "p99_us": 334.2917189002037,
+      "mean_us": 312.96828761696815,
+      "max_us": 334.2917189002037
+    },
+    "mode_precision": {
+      "n": 50,
+      "min_us": 267.87538081407547,
+      "p50_us": 292.5833687186241,
+      "p95_us": 306.33341521024704,
+      "p99_us": 319.54143196344376,
+      "mean_us": 292.0216880738735,
+      "max_us": 319.54143196344376
+    },
+    "bulk_knn_k200": {
+      "n": 50,
+      "min_us": 853.9166301488876,
+      "p50_us": 919.6251630783081,
+      "p95_us": 959.1244161128998,
+      "p99_us": 973.5831990838051,
+      "mean_us": 916.0507470369339,
+      "max_us": 973.5831990838051,
+      "k": 200,
+      "rows_returned": 200,
+      "ef_search": null,
+      "ef_effective": null
+    },
+    "bulk_knn_k1000": {
+      "n": 50,
+      "min_us": 2997.749485075474,
+      "p50_us": 3069.20800358057,
+      "p95_us": 3123.6251816153526,
+      "p99_us": 3169.1668555140495,
+      "mean_us": 3067.03832000494,
+      "max_us": 3169.1668555140495,
+      "k": 1000,
+      "rows_returned": 1000,
+      "ef_search": null,
+      "ef_effective": null
+    },
+    "bulk_knn_where_k200": {
+      "n": 50,
+      "min_us": 776.4576002955437,
+      "p50_us": 827.7073502540588,
+      "p95_us": 871.4161813259125,
+      "p99_us": 875.5000308156013,
+      "mean_us": 828.2498642802238,
+      "max_us": 875.5000308156013,
+      "k": 200,
+      "rows_returned": 200,
+      "ef_search": null,
+      "ef_effective": null
+    },
+    "bulk_hybrid_k200": {
+      "n": 50,
+      "min_us": 1130.041666328907,
+      "p50_us": 1253.6244466900826,
+      "p95_us": 1896.8340009450912,
+      "p99_us": 5613.749846816063,
+      "mean_us": 1386.0391266644,
+      "max_us": 5613.749846816063,
+      "k": 200,
+      "rows_returned": 200,
+      "ef_search": null,
+      "ef_effective": null,
+      "dense_fetch_k_initial": null,
+      "dense_fetch_k_may_expand": null
+    },
+    "scan_where_nosort_k500": {
+      "n": 50,
+      "min_us": 1443.2501047849655,
+      "p50_us": 1482.541672885418,
+      "p95_us": 1499.4172379374504,
+      "p99_us": 1502.16743350029,
+      "mean_us": 1481.534093618393,
+      "max_us": 1502.16743350029,
+      "k": 500,
+      "rows_returned": 500
+    },
+    "rls_isolation": {
+      "n": 50,
+      "min_us": 63.332729041576385,
+      "p50_us": 64.37581032514572,
+      "p95_us": 87.83303201198578,
+      "p99_us": 89.83444422483444,
+      "mean_us": 66.71417504549026,
+      "max_us": 89.83444422483444,
+      "tenant_b_count": 25000
+    },
+    "udf_call": {
+      "n": 50,
+      "min_us": 282.45802968740463,
+      "p50_us": 305.958092212677,
+      "p95_us": 325.0418230891228,
+      "p99_us": 347.37493842840195,
+      "mean_us": 307.00499191880226,
+      "max_us": 347.37493842840195
+    },
+    "explain": {
+      "n": 50,
+      "min_us": 71.33372128009796,
+      "p50_us": 78.54215800762177,
+      "p95_us": 79.95869964361191,
+      "p99_us": 100.29040277004242,
+      "mean_us": 78.68833839893341,
+      "max_us": 100.29040277004242,
+      "sample_output": [
+        "mode: recall",
+        "mode_source: default",
+        "engine: parallel_brute_force",
+        "ann_plan: plain_scan_engine",
+        "scalar_plan: plain_scan"
+      ]
+    },
+    "ingest_bulk": {
+      "rows": 25000,
+      "seconds": 3.467082416638732,
+      "rows_per_sec": 7210.673700752983,
+      "copies": 391,
+      "rows_per_copy": 64,
+      "last_copy_rows": 40,
+      "format": "csv",
+      "table": "docs_bulk",
+      "commit_granularity": "per_copy",
+      "note": "391 回の COPY FROM STDIN（CSV・各 64 行以下。過去の計測の分割幅に合わせて分割）。commit は COPY ごと（pgvector は単一 COPY）。投入先は専用テーブル docs_bulk（fixture の docs は不変）で tenant／visibility は接続テナントの tenant-a／private に固定（fixture 値は投入しない）。計測区間は CSV 化＋COPY のみで、pgvector が含める tsvector 補完・索引作成に相当する処理は無い"
+    },
+    "ingest_single_stmt": {
+      "rows": 1000,
+      "seconds": 4.4729474587365985,
+      "rows_per_sec": 223.56622992447444,
+      "commit_granularity": "per_statement"
+    },
+    "recall_at_10": {
+      "recall_at_10": 1.0,
+      "recall_at_10_strict": 0.9325,
+      "queries": 200
+    }
+  }
+}
