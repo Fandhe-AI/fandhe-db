@@ -535,4 +535,4 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - `$n`（バインドパラメータ）・引用付き識別子は `0A000`。拡張クエリは Parse の段で閉じ、値を消費する前に返る。
 - 数値引数（`nextval(1)`）・引数の過不足・識別子規則違反は `42601`。
 - 未実装の形（`SELECT` の中の `nextval`・`currval` の式位置、`$n`、`currval` の単独形、`public.`・組み込み SCHEMA・`pg_temp` の修飾名。テナントの SCHEMA の修飾名は解決器を通して受理する）の拒否は意図的ではなく暫定で、受理は #4211 で扱う（テストは `tracked: #4211`）。
-- PL/pgSQL 本体での `nextval` は従来と同じ固定文言の `0A000`（受け皿は #3763）。
+- PL/pgSQL 本体の単独形の `nextval`・`setval` は受理済み（#3763）。式位置は #4211。

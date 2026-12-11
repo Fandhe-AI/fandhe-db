@@ -769,6 +769,27 @@ impl CorePlHost<'_, '_> {
                 self.core
                     .execute_trigger_view_delete(handle, self.ctx, self.session, &stmt)
             }
+            // 単独形の採番関数（Issue #3763）。書き込みは試行を数え、DDL 済みの Tx の閉じる状態では拒否する。
+            ParsedSql::SequenceFunction(f) => {
+                if f.writes() {
+                    if crate::sql::txn_overlay::overlay_active(&self.core.storage)
+                        && !crate::sql::txn_overlay::body_view_writes_allowed(&self.core.storage)
+                    {
+                        return Err(unsupported(BODY_UNSUPPORTED));
+                    }
+                    if let HostTxn::Trigger(b) = &mut self.txn {
+                        b.write_attempts = b.write_attempts.saturating_add(1);
+                    }
+                }
+                let storage = &self.core.storage;
+                let session = &*self.session;
+                let tenant = self.ctx.tenant_id();
+                handle
+                    .run_sequence_write(|wtx| {
+                        crate::sql::sequence_fn::execute_in_txn(storage, wtx, session, tenant, &f)
+                    })
+                    .map(CoreOutcome::Query)
+            }
             // `INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... RETURNING`／`USING`・データ変更 CTE・
             // 一時表への振り分け等はすべて拒否する（許可リスト）。
             _ => Err(unsupported(BODY_UNSUPPORTED)),
