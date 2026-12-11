@@ -998,6 +998,9 @@ struct OpenCursor {
     /// 別インスタンスと区別するために使う
     /// （`docs/design/sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節参照）。
     id: u64,
+    /// `WITH HOLD` の個体か（commit 成功時に held 登録簿へ移る。ADR `sql-cursor-with-hold.md` D1・D2）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    hold: bool,
 }
 
 /// 明示トランザクション（[`crate::sql::transaction::ActiveTxn`]）が保持する
@@ -1063,6 +1066,18 @@ impl CursorRegistry {
         result: QueryResult,
         scroll: CursorScroll,
     ) -> Result<(), SqlSurfaceError> {
+        self.declare_with_hold(name, result, scroll, false)
+    }
+
+    /// [`Self::declare`] に `WITH HOLD` の印を足した版（結線は #3340。`WITH HOLD` は宣言時に `0A000` で拒否中）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn declare_with_hold(
+        &mut self,
+        name: String,
+        result: QueryResult,
+        scroll: CursorScroll,
+        hold: bool,
+    ) -> Result<(), SqlSurfaceError> {
         self.check_can_declare(&name)?;
         let bytes = estimate_result_bytes(&result);
         let total = self.total_bytes.saturating_add(bytes);
@@ -1084,6 +1099,7 @@ impl CursorRegistry {
                 scroll,
                 bytes,
                 id,
+                hold,
             },
         );
         Ok(())
@@ -1220,6 +1236,64 @@ impl CursorRegistry {
         self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
         Ok(())
     }
+
+    /// commit 成功時の移動（ADR D1・D2）。`hold` の個体だけを `held` へ移し、`WITHOUT HOLD` は残す。
+    /// 行集合は複製せず、id・位置・`scroll`・バイト課金を保つ。失敗しない。
+    ///
+    /// 不変条件: 名前は宣言時に一意（#3340）。万一衝突したら held 側の既存を残し、移す側を捨てる（fail-closed）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn move_held_into(&mut self, held: &mut CursorRegistry) {
+        let names: Vec<String> = self
+            .cursors
+            .iter()
+            .filter(|(_, c)| c.hold)
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in names {
+            let Some(cursor) = self.cursors.remove(&name) else {
+                continue;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(cursor.bytes);
+            if held.cursors.contains_key(&name) {
+                continue;
+            }
+            held.total_bytes = held.total_bytes.saturating_add(cursor.bytes);
+            held.cursors.insert(name, cursor);
+        }
+    }
+
+    /// 識別子 `id` の `WITH HOLD` の個体を閉じる。閉じたら `true`。
+    /// `WITHOUT HOLD` と不在の `id` は何もせず `false`（同名の別個体も巻き込まない）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn close_held_by_id(&mut self, id: u64) -> bool {
+        let Some(name) = self
+            .cursors
+            .iter()
+            .find(|(_, c)| c.hold && c.id == id)
+            .map(|(n, _)| n.clone())
+        else {
+            return false;
+        };
+        if let Some(removed) = self.cursors.remove(&name) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+        true
+    }
+}
+
+/// 送出されずに捨てられた中断 portal が束縛していた `WITH HOLD` の個体を閉じる（ADR D2・D6）。
+/// commit による移動の前後どちらでも漏れないよう、Tx 登録簿と held 登録簿の両方に効かせる。
+///
+/// 前提: `id` は接続単位で一意（D1。`next_id` の移設は #3340）。どちらかで閉じれば `true`。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn close_abandoned_cursor(
+    txn: Option<&mut CursorRegistry>,
+    held: &mut CursorRegistry,
+    id: u64,
+) -> bool {
+    let in_txn = txn.is_some_and(|t| t.close_held_by_id(id));
+    let in_held = held.close_held_by_id(id);
+    in_txn || in_held
 }
 
 #[cfg(test)]
@@ -1828,6 +1902,113 @@ mod tests {
             second_id > first_id,
             "cursor id must increase monotonically"
         );
+    }
+
+    /// 部品の結合試験用（ADR `sql-cursor-with-hold.md` D2・D6。Issue #3582）。
+    fn registry_from(next_id: u64) -> CursorRegistry {
+        CursorRegistry {
+            next_id,
+            ..CursorRegistry::default()
+        }
+    }
+
+    fn rows_result(n: u64) -> QueryResult {
+        QueryResult {
+            columns: vec![],
+            rows: (1..=n)
+                .map(|id| crate::sql::exec::ResultRow {
+                    id,
+                    score: 0.0,
+                    cells: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    /// Tx 登録簿に 5 行の `WITH HOLD` を宣言し 3 行進めた状態（FETCH portal が中断した状況）。
+    fn suspended_hold() -> (CursorRegistry, u64) {
+        let mut tx = CursorRegistry::new();
+        tx.declare_with_hold("h".into(), rows_result(5), CursorScroll::Scroll, true)
+            .unwrap();
+        tx.fwd("h", 3).unwrap();
+        let id = tx.cursor_id("h").unwrap();
+        (tx, id)
+    }
+
+    #[test]
+    fn abandoned_close_before_move_is_not_carried_over() {
+        let (mut tx, id) = suspended_hold();
+        let mut held = CursorRegistry::new();
+        assert!(close_abandoned_cursor(Some(&mut tx), &mut held, id));
+        tx.move_held_into(&mut held);
+        assert_eq!(held.fwd("h", 1).unwrap_err().wire_code(), "34000");
+        assert_eq!(tx.total_bytes, 0);
+        assert_eq!(held.total_bytes, 0);
+    }
+
+    #[test]
+    fn abandoned_close_after_move_closes_held_instance() {
+        let (mut tx, id) = suspended_hold();
+        let mut held = CursorRegistry::new();
+        tx.move_held_into(&mut held);
+        assert!(close_abandoned_cursor(Some(&mut tx), &mut held, id));
+        assert_eq!(held.fwd("h", 1).unwrap_err().wire_code(), "34000");
+        assert_eq!(held.total_bytes, 0);
+        assert_eq!(tx.total_bytes, 0);
+    }
+
+    #[test]
+    fn abandoned_close_reaches_previously_held_instance() {
+        let (mut tx, id) = suspended_hold();
+        let mut held = CursorRegistry::new();
+        tx.move_held_into(&mut held);
+        let mut next_tx = registry_from(tx.next_id());
+        next_tx
+            .declare_with_hold("other".into(), rows_result(2), CursorScroll::NoScroll, true)
+            .unwrap();
+        assert!(close_abandoned_cursor(Some(&mut next_tx), &mut held, id));
+        assert_eq!(held.fwd("h", 1).unwrap_err().wire_code(), "34000");
+        assert_eq!(next_tx.fwd("other", 1).unwrap().rows.len(), 1);
+    }
+
+    #[test]
+    fn move_without_abandoned_portal_keeps_position() {
+        let (mut tx, id) = suspended_hold();
+        let mut held = CursorRegistry::new();
+        tx.move_held_into(&mut held);
+        assert_eq!(held.cursor_id("h"), Some(id));
+        let next = held.fwd("h", 1).unwrap();
+        assert_eq!(next.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![4]);
+        assert!(
+            held.back("h", FetchCount::Rows(1), 100).is_ok(),
+            "scroll is preserved"
+        );
+        assert!(tx.cursor_id("h").is_none());
+    }
+
+    #[test]
+    fn close_held_by_id_ignores_without_hold() {
+        let mut tx = CursorRegistry::new();
+        tx.declare("w".into(), rows_result(2), CursorScroll::NoScroll)
+            .unwrap();
+        let id = tx.cursor_id("w").unwrap();
+        let mut held = CursorRegistry::new();
+        assert!(!close_abandoned_cursor(Some(&mut tx), &mut held, id));
+        assert!(tx.cursor_id("w").is_some());
+        tx.move_held_into(&mut held);
+        assert!(tx.cursor_id("w").is_some());
+        assert!(held.cursor_id("w").is_none());
+        assert!(!tx.close_held_by_id(u64::MAX));
+    }
+
+    #[test]
+    fn close_held_by_id_does_not_touch_same_name_other_instance() {
+        let (mut tx, old_id) = suspended_hold();
+        assert!(tx.close_held_by_id(old_id));
+        tx.declare_with_hold("h".into(), rows_result(2), CursorScroll::NoScroll, true)
+            .unwrap();
+        assert!(!tx.close_held_by_id(old_id));
+        assert_eq!(tx.fwd("h", 1).unwrap().rows.len(), 1);
     }
 
     #[test]
