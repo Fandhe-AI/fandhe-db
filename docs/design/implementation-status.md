@@ -3640,3 +3640,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 負荷の取得失敗・書式不正・記録失敗では、計測を始めず（または run を確定せず）非 0 で止まる。`BENCH_ROUNDS` は 10 進で扱う。同じ `BENCH_TARGET` の退避は `mkdir` ロックで排他する。冒頭のペア数は検証済みの値から作る。
 - 検証: docker の bash 3.2.57 でスタブ（sysctl・uptime・python）により確認。macOS の `/bin/bash` では未確認。
 - 対象外: `scan-harness-ab-3541/run_round.sh` にある同じ形の `stamp` と `load1` の問題（受け皿の Issue は未起票・承認待ち）。
+
+### Issue #3585: 集計の残りの形で #2888 の行ごとの中断確認の負担を計測し RowCheck を広げる（#3208 の追跡。SQL-71・SQL-25 のポインタ）
+
+- 変更: `sql::group_by` の索引の列挙形のスロットループ（`observe_group_slots`）を `interrupt::RowCheck` 経由にした。ほかの形（全走査・候補走査形・JOIN 集約・`VectorColumn`）は計測で負担が帯内のため変更しない。`tests/sql_t40_up/sql3585_group_by_row_check.rs` と `bench-data/aggregate-shapes-3585/`（計測ツール・生データ・`NOTES.md`）を追加し、設計記録を `aggregate-loop-regression.md` に追記した。
+- 結果: Mac mini の同一ホスト A/B（7 巡）で、#2888 の直前に対し main が +5% を超える形は無い。列挙形は C/M 0.934 / 0.935 で採用条件を満たした。
+- 対象外: `window`・`gin_scan`・`join::exec` ほかの行ごとの `check()`（本 Issue の対象の集計の形の外で、計測していない）。

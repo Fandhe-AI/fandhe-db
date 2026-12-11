@@ -19,7 +19,7 @@ engine には中断の仕組みが無かったため、実行中の文を外か�
 
 - `InterruptScope::install(poll)` が thread-local に `poll` を積み、RAII ガードの drop で外す（入れ子可）
 - 走査ループは `interrupt::check()?` を呼ぶ。スコープが無ければ何もしない。`CHECK_STRIDE`（1024）回に 1 回、導入後の初回は必ず `poll` を評価する。中断が確定したら以降はラッチして同じ理由で失敗させる
-- 集計の 3 つの行ループ（#3208）は `interrupt::RowCheck`（ループ局所のカウンタ）経由で、`ROW_CHECK_INTERVAL`（`CHECK_STRIDE` と同じ 1024）行ごとに間引きを通さず即時評価する。行ごとの thread-local アクセスを避けるための変更で、遅延の上限の記述は不変（[aggregate-loop-regression.md](aggregate-loop-regression.md)）
+- 集計の 3 つの行ループ（#3208）と GROUP BY の索引の列挙形のスロットループ（#3585）は `interrupt::RowCheck`（ループ局所のカウンタ）経由で、`ROW_CHECK_INTERVAL`（`CHECK_STRIDE` と同じ 1024）行ごとに間引きを通さず即時評価する。行ごとの thread-local アクセスを避けるための変更で、遅延の上限の記述は不変（[aggregate-loop-regression.md](aggregate-loop-regression.md)）。GROUP BY の全走査・候補走査形・JOIN 集約は計測で負担が帯内だったため行ごとの `check()` のまま
 - `poll` が返す `InterruptReason` は `ClientGone`（本件）・`UserCancel`・`StatementTimeout`（#1951 の `DeadlineScope` が発生させる）
 - エラーは `SqlSurfaceError::QueryCanceled` から `ErrorClass::QueryCanceled`（`57014`、ラベル `QUERY_CANCELED`）。文言は PostgreSQL と同じ固定の英語で、理由・件数・テナント・行の内容を含めない。HTTP への射影は 503
 - 確認点: `sql::scan::with_visible_row`（全走査経路が通る入口。順序なし・経路 (A)・(B) の両パス・PK 点検索・GIN 候補）、`sql::window` の実体化ループ、`sql::group_by`・`sql::aggregate` の行取り込みループ、`sql::relation_snapshot` の入力読み込み、`sql::join::exec` のプローブと一致ペアのループ
@@ -62,7 +62,7 @@ commit 前の読み取り側 SQL 実行ループに `interrupt::check()?` を結
 | JOIN | `join::exec`（ビルド側・プローブ側・一致ペア・実体化・順序配列構築・ソート直後） | 既存＋新規（ビルド側を無条件化・実体化・順序配列・ソート直後） |
 | JOIN | `join::residual`（残余 WHERE・ORDER BY のキー抽出・ソート直後）・`join::mod`（出力射影）・`join::aggregate`（取り込み・確定・ソート直後・出力） | 新規（#1952） |
 | JOIN | `join::nlj`・`join::semi` | 既存（#1798） |
-| GROUP BY・集約 | `group_by`（索引経路のグループ・スロット・候補、グループ確定、ソート直後、出力射影） | 新規（#1952） |
+| GROUP BY・集約 | `group_by`（索引経路のグループ・スロット・候補、グループ確定、ソート直後、出力射影）。列挙形のスロットは `RowCheck`（#3585） | 新規（#1952） |
 | GROUP BY・集約 | `group_by`・`aggregate` の行取り込み、`window` | 既存（#1798） |
 | 集合演算 | `set_op::eval_tree`（UNION／INTERSECT／EXCEPT の行ループ） | 新規（#1952） |
 | サブクエリ | `subquery`（IN・数量比較・スカラー投影の統合・相関集約・相関キー構築） | 新規（#1952）。本文の評価は既存経路 |
