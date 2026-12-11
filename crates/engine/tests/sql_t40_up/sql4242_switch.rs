@@ -1077,6 +1077,7 @@ fn works_with_temp_tables_and_a_search_path_that_hides_public() {
 
 /// PL/pgSQL 本体・`DO` の中の `SET CONSTRAINTS` は黙って成功しない（受理するなら Tx の指定として効く）。
 #[test]
+// intentional: docs/design/foreign-key.md
 fn inside_a_do_block_it_is_not_a_silent_no_op() {
     both(|e| {
         fixture!("do", core, s, txn);
