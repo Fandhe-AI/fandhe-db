@@ -3717,3 +3717,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 束縛段の拒否を外し、確定時の書き込み段が行の順に採番する。セッションなしの確定入口は `begin_copy` 時の ACL 主体で SEQUENCE の権限を検査する。受信時のバイト計上を確定時に揃えた。設計: `sequence-namespace-and-ledger.md`「Issue #3762 実装記録」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql3762_copy_default_nextval`（全形・RESTART・setval・台帳・失敗・権限・3 テナント）、wire の `wire_sql3762_copy_default_nextval`、`crash-test-sequence` の `*-copy` モード。PG17.11 の絶対値は手動の psql 実測。
 - 対象外: 失敗時の払い出し個数と、トリガ本体が同じ SEQUENCE を採番する場合の順序の PG17 との差（対応しない。設計記録の既知の差の表）。`pg17_compare.py` の COPY 指示子は未実装。
+
+### Issue #3643: 普通の JOIN の `ON true` を定数の真として束縛する（SQL-60・SQL-62・TABLE-18 のポインタ）
+
+- 内容: 非修飾の `true` 1 葉の ON が列として解決できないときは、直積の段として束縛する（`sql::join::on_split::is_constant_true_on`）。これにより、`CREATE VIEW` が通るのに参照が `42703` になる形（`JOIN ... ON true JOIN LATERAL unnest(...) ON true` を含む）の作成と参照の判定が揃う。設計: `multi-way-join.md`「Issue #3643 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3643_join_on_true`（直接の SELECT・外部結合・3 relation・ビューとマテリアライズドビュー・列 `"true"` が見える場合・3 テナント）。PG17 の実機照合は未実施（未検証）。
+- 対象外: `ON false`・`ON true AND ...` 等の定数を含む ON、`UPDATE ... FROM`・`MERGE` の `ON true`、列 `true` が見えるときの裸の `ON true` のリテラル扱い（受け皿 Issue 未確定）。

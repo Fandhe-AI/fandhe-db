@@ -23,6 +23,28 @@ use crate::sql::udf_call::BinOp;
 use super::plan::{collect_leaf_colrefs, flatten_conjuncts, relation_bit};
 use super::using::JoinScope;
 
+/// ON が非修飾の `true` 1 葉だけで、その名前の列が見えないとき `true`（定数の真＝直積の段）。
+///
+/// 引用付き `"true"` は構文段で裸の `true` と区別できないため、見える列が無いときだけ定数とする。
+/// 列 `true` が見える場合・修飾付き・他の形は `false`（従来の列参照）。曖昧（`42702`）などの
+/// 束縛エラーは伝播する。
+pub(super) fn is_constant_true_on(
+    on: &JoinWhereExpr,
+    scope: &JoinScope<'_>,
+) -> Result<bool, SqlSurfaceError> {
+    let JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column }) = on else {
+        return Ok(false);
+    };
+    if column.qualifier().is_some() || !column.name().eq_ignore_ascii_case("true") {
+        return Ok(false);
+    }
+    match scope.resolve(column) {
+        Err(SqlSurfaceError::UndefinedColumn { .. }) => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// ON の葉 1 個の分類結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OnClass {

@@ -189,6 +189,7 @@ mod sql4231_roles;
 mod sql4231_view_subquery;
 mod sql4231_visibility;
 
+mod sql3643_join_on_true;
 mod sql3748_boundaries;
 mod sql3748_common;
 mod sql3748_matrix;
