@@ -663,7 +663,21 @@ fn set_operation_distinct_on_branch_does_not_swallow_offset() {
     }
 }
 
+/// 別名が offset／fetch の DISTINCT ON 枝は、末尾 OFFSET 句と誤認されず集合演算で受理される。
+#[test]
+fn set_branch_alias_named_offset_or_fetch_is_accepted() {
+    let (core, _g) = build("sql25-don-ctx-alias-offset", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let other = "SELECT grp, id, owner FROM dv WHERE id = 5";
+    for alias in ["offset", "fetch"] {
+        let sql =
+            format!("SELECT DISTINCT ON (grp) grp AS {alias}, id, owner FROM dv UNION ALL {other}");
+        assert!(!run(&core, &ctx, &sql).is_empty(), "{sql}");
+    }
+}
+
 /// `DECLARE CURSOR` の `WITH ... JOIN` 主クエリは DISTINCT ON の CTE 本文を `0A000` で拒否する。
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn cursor_with_join_rejects_distinct_on_cte_body() {
     use engine::sql::mode::SessionState;

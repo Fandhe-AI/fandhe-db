@@ -25799,6 +25799,17 @@ fn build_set_distinct_on_branch(
     Ok(scan)
 }
 
+/// 直前トークンが式・表名・別名の末尾か（末尾の `OFFSET`／`FETCH` 句の開始位置の判定用）。
+/// `AS`・`,`・`.`・演算子・`FROM`／`WHERE`／`AND` の直後は識別子位置なので偽。
+fn ends_operand(t: &Token) -> bool {
+    match t {
+        Token::Ident(n) => !n.eq_ignore_ascii_case("AS"),
+        Token::Number(_) | Token::StringLiteral(_) => true,
+        Token::Punct(c) => matches!(c, ')' | ']'),
+        _ => false,
+    }
+}
+
 /// 集合演算の枝が終わる位置を返す（`tokens[start..]` から走査し、括弧の深さ 0 で
 /// 集合演算子・対応の無い `)`・`ORDER`・`LIMIT` に達した位置。無ければ末尾）。
 /// `ORDER`／`LIMIT` で止めるのは、括弧なしの末尾 `ORDER BY`／`LIMIT` が PostgreSQL では
@@ -25811,6 +25822,7 @@ fn set_branch_end(tokens: &[Token], start: usize) -> usize {
     let distinct_on_branch = tokens
         .get(start..)
         .is_some_and(|rest| super::distinct::is_distinct_on_head(rest, 1));
+    let mut seen_from = false;
     while let Some(t) = tokens.get(i) {
         match t {
             Token::Punct('(') => depth += 1,
@@ -25820,11 +25832,16 @@ fn set_branch_end(tokens: &[Token], start: usize) -> usize {
                 }
                 depth -= 1;
             }
+            Token::Keyword(Keyword::From) if depth == 0 => seen_from = true,
             Token::Ident(name)
                 if depth == 0
                     && distinct_on_branch
+                    && seen_from
                     && (name.eq_ignore_ascii_case("OFFSET")
-                        || name.eq_ignore_ascii_case("FETCH")) =>
+                        || name.eq_ignore_ascii_case("FETCH"))
+                    && i.checked_sub(1)
+                        .and_then(|j| tokens.get(j))
+                        .is_some_and(ends_operand) =>
             {
                 return i;
             }
