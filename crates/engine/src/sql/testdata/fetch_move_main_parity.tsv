@@ -4,7 +4,7 @@
   FETCH 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
   FETCH FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
   FETCH NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-  FETCH NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+  FETCH NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
   FETCH NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
   FETCH NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
   FETCH c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
@@ -14,13 +14,13 @@
   MOVE 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
   MOVE FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
   MOVE NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-  MOVE NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+  MOVE NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
   MOVE NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
   MOVE NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
   MOVE c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
 "FETCH"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-"FETCH" "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-"FETCH" "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"FETCH" "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
+"FETCH" "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 "FETCH" $1	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "FETCH" $1 c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "FETCH" -1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
@@ -30,31 +30,31 @@
 "FETCH" 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 "FETCH" 5	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 "FETCH" 5 FROM c	OK c Forward(Rows(5))	OK c Forward(Rows(5))
-"FETCH" 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"FETCH" 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 "FETCH" ALL	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"FETCH" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"FETCH" FORWARD	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+"FETCH" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+"FETCH" FORWARD	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK FORWARD Forward(Rows(1))
 "FETCH" FORWARD FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"FETCH" FORWARD c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+"FETCH" FORWARD c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
 "FETCH" FROM	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "FETCH" FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "FETCH" FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "FETCH" FROM c d	ERR 42601 unsupported SQL syntax: unsupported clause after FETCH statement	ERR 42601 unsupported SQL syntax: unsupported clause after FETCH statement
 "FETCH" IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"FETCH" NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"FETCH" NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
 "FETCH" NEXT "in" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "FETCH" NEXT $1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 "FETCH" NEXT FROM	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "FETCH" NEXT FROM $1	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "FETCH" NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"FETCH" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"FETCH" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 "FETCH" NEXT c d	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"FETCH" c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+"FETCH" c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
 "FETCH" c d	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "FETCH" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "MOVE"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-"MOVE" "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-"MOVE" "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"MOVE" "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
+"MOVE" "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 "MOVE" $1	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "MOVE" $1 c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "MOVE" -1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
@@ -64,31 +64,31 @@
 "MOVE" 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 "MOVE" 5	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 "MOVE" 5 FROM c	OK c Forward(Rows(5))	OK c Forward(Rows(5))
-"MOVE" 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"MOVE" 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 "MOVE" ALL	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"MOVE" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"MOVE" FORWARD	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+"MOVE" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+"MOVE" FORWARD	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK FORWARD Forward(Rows(1))
 "MOVE" FORWARD FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"MOVE" FORWARD c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+"MOVE" FORWARD c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
 "MOVE" FROM	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "MOVE" FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "MOVE" FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "MOVE" FROM c d	ERR 42601 unsupported SQL syntax: unsupported clause after MOVE statement	ERR 42601 unsupported SQL syntax: unsupported clause after MOVE statement
 "MOVE" IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"MOVE" NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"MOVE" NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
 "MOVE" NEXT "in" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "MOVE" NEXT $1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 "MOVE" NEXT FROM	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "MOVE" NEXT FROM $1	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "MOVE" NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"MOVE" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"MOVE" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 "MOVE" NEXT c d	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"MOVE" c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+"MOVE" c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
 "MOVE" c d	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "MOVE" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "fetch"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-"fetch" "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-"fetch" "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"fetch" "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
+"fetch" "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 "fetch" $1	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "fetch" $1 c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "fetch" -1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
@@ -98,31 +98,31 @@
 "fetch" 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 "fetch" 5	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 "fetch" 5 FROM c	OK c Forward(Rows(5))	OK c Forward(Rows(5))
-"fetch" 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"fetch" 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 "fetch" ALL	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"fetch" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"fetch" FORWARD	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+"fetch" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+"fetch" FORWARD	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK FORWARD Forward(Rows(1))
 "fetch" FORWARD FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"fetch" FORWARD c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+"fetch" FORWARD c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
 "fetch" FROM	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "fetch" FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "fetch" FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "fetch" FROM c d	ERR 42601 unsupported SQL syntax: unsupported clause after FETCH statement	ERR 42601 unsupported SQL syntax: unsupported clause after FETCH statement
 "fetch" IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"fetch" NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"fetch" NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
 "fetch" NEXT "in" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "fetch" NEXT $1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 "fetch" NEXT FROM	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "fetch" NEXT FROM $1	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "fetch" NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"fetch" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"fetch" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 "fetch" NEXT c d	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"fetch" c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+"fetch" c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
 "fetch" c d	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "fetch" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 "move"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-"move" "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-"move" "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"move" "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
+"move" "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 "move" $1	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "move" $1 c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "move" -1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
@@ -132,26 +132,26 @@
 "move" 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 "move" 5	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 "move" 5 FROM c	OK c Forward(Rows(5))	OK c Forward(Rows(5))
-"move" 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"move" 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 "move" ALL	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"move" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"move" FORWARD	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+"move" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+"move" FORWARD	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK FORWARD Forward(Rows(1))
 "move" FORWARD FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"move" FORWARD c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+"move" FORWARD c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
 "move" FROM	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "move" FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "move" FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "move" FROM c d	ERR 42601 unsupported SQL syntax: unsupported clause after MOVE statement	ERR 42601 unsupported SQL syntax: unsupported clause after MOVE statement
 "move" IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"move" NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"move" NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
 "move" NEXT "in" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 "move" NEXT $1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 "move" NEXT FROM	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "move" NEXT FROM $1	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "move" NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-"move" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+"move" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 "move" NEXT c d	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-"move" c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+"move" c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
 "move" c d	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 "move" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 /* " */ FETCH 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
@@ -244,7 +244,7 @@
 /* k */ FETCH 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 /* k */ FETCH FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 /* k */ FETCH NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-/* k */ FETCH NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+/* k */ FETCH NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 /* k */ FETCH NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 /* k */ FETCH NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 /* k */ FETCH c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
@@ -254,7 +254,7 @@
 /* k */ MOVE 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 /* k */ MOVE FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 /* k */ MOVE NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-/* k */ MOVE NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+/* k */ MOVE NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 /* k */ MOVE NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 /* k */ MOVE NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 /* k */ MOVE c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
@@ -265,7 +265,7 @@ FETCH\t10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10
 FETCH\t5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 FETCH\tFROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH\tNEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-FETCH\tNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH\tNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH\tNEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH\tNEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH\tc	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
@@ -275,7 +275,7 @@ FETCH\n10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10
 FETCH\n5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 FETCH\nFROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH\nNEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-FETCH\nNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH\nNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH\nNEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH\nNEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH\nc	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
@@ -285,7 +285,7 @@ FETCH  10001 c  	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=
 FETCH  5 c  	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 FETCH  FROM c  	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH  NEXT  	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-FETCH  NEXT "c"  	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH  NEXT "c"  	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH  NEXT FROM c  	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH  NEXT c  	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH  c  	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
@@ -293,19 +293,19 @@ FETCH "" c	LEXERR	LEXERR
 FETCH "ABSOLUTE" +1 "IN" c	OK c Absolute(1)	OK c Absolute(1)
 FETCH "ABSOLUTE" +1 FROM c	OK c Absolute(1)	OK c Absolute(1)
 FETCH "ABSOLUTE" +1 IN c	OK c Absolute(1)	OK c Absolute(1)
-FETCH "ABSOLUTE" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ABSOLUTE" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
 FETCH "ABSOLUTE" -1 "IN" c	OK c Absolute(-1)	OK c Absolute(-1)
 FETCH "ABSOLUTE" -1 FROM c	OK c Absolute(-1)	OK c Absolute(-1)
 FETCH "ABSOLUTE" -1 IN c	OK c Absolute(-1)	OK c Absolute(-1)
-FETCH "ABSOLUTE" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ABSOLUTE" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(-1)
 FETCH "ABSOLUTE" 0 "IN" c	OK c Absolute(0)	OK c Absolute(0)
 FETCH "ABSOLUTE" 0 FROM c	OK c Absolute(0)	OK c Absolute(0)
 FETCH "ABSOLUTE" 0 IN c	OK c Absolute(0)	OK c Absolute(0)
-FETCH "ABSOLUTE" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ABSOLUTE" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(0)
 FETCH "ABSOLUTE" 1 "IN" c	OK c Absolute(1)	OK c Absolute(1)
 FETCH "ABSOLUTE" 1 FROM c	OK c Absolute(1)	OK c Absolute(1)
 FETCH "ABSOLUTE" 1 IN c	OK c Absolute(1)	OK c Absolute(1)
-FETCH "ABSOLUTE" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ABSOLUTE" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
 FETCH "ABSOLUTE" 1.5 "IN" c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
 FETCH "ABSOLUTE" 1.5 FROM c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
 FETCH "ABSOLUTE" 1.5 IN c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
@@ -313,15 +313,15 @@ FETCH "ABSOLUTE" 1.5 c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 
 FETCH "ABSOLUTE" 10000 "IN" c	OK c Absolute(10000)	OK c Absolute(10000)
 FETCH "ABSOLUTE" 10000 FROM c	OK c Absolute(10000)	OK c Absolute(10000)
 FETCH "ABSOLUTE" 10000 IN c	OK c Absolute(10000)	OK c Absolute(10000)
-FETCH "ABSOLUTE" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ABSOLUTE" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(10000)
 FETCH "ABSOLUTE" 10001 "IN" c	OK c Absolute(10001)	OK c Absolute(10001)
 FETCH "ABSOLUTE" 10001 FROM c	OK c Absolute(10001)	OK c Absolute(10001)
 FETCH "ABSOLUTE" 10001 IN c	OK c Absolute(10001)	OK c Absolute(10001)
-FETCH "ABSOLUTE" 10001 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ABSOLUTE" 10001 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(10001)
 FETCH "ABSOLUTE" 3 "IN" c	OK c Absolute(3)	OK c Absolute(3)
 FETCH "ABSOLUTE" 3 FROM c	OK c Absolute(3)	OK c Absolute(3)
 FETCH "ABSOLUTE" 3 IN c	OK c Absolute(3)	OK c Absolute(3)
-FETCH "ABSOLUTE" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ABSOLUTE" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(3)
 FETCH "ABSOLUTE" 4294967296 "IN" c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
 FETCH "ABSOLUTE" 4294967296 FROM c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
 FETCH "ABSOLUTE" 4294967296 IN c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
@@ -347,9 +347,9 @@ FETCH "ALL" "IN" c	OK c Forward(All)	OK c Forward(All)
 FETCH "ALL" "IN" in	OK in Forward(All)	OK in Forward(All)
 FETCH "ALL" "IN" next	OK next Forward(All)	OK next Forward(All)
 FETCH "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+FETCH "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(All)
+FETCH "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "ALL" FROM "c"	OK c Forward(All)	OK c Forward(All)
 FETCH "ALL" FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -367,9 +367,9 @@ FETCH "ALL" IN c	OK c Forward(All)	OK c Forward(All)
 FETCH "ALL" IN in	OK in Forward(All)	OK in Forward(All)
 FETCH "ALL" IN next	OK next Forward(All)	OK next Forward(All)
 FETCH "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
 FETCH "ALL" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH "BACKWARD" "ALL" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "BACKWARD" "ALL" "IN" "c"	OK c Backward(All)	OK c Backward(All)
 FETCH "BACKWARD" "ALL" "IN" "in"	OK in Backward(All)	OK in Backward(All)
@@ -379,9 +379,9 @@ FETCH "BACKWARD" "ALL" "IN" c	OK c Backward(All)	OK c Backward(All)
 FETCH "BACKWARD" "ALL" "IN" in	OK in Backward(All)	OK in Backward(All)
 FETCH "BACKWARD" "ALL" "IN" next	OK next Backward(All)	OK next Backward(All)
 FETCH "BACKWARD" "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "BACKWARD" "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "BACKWARD" "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "BACKWARD" "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
+FETCH "BACKWARD" "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Backward(All)
+FETCH "BACKWARD" "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 FETCH "BACKWARD" "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "BACKWARD" "ALL" FROM "c"	OK c Backward(All)	OK c Backward(All)
 FETCH "BACKWARD" "ALL" FROM "in"	OK in Backward(All)	OK in Backward(All)
@@ -399,9 +399,9 @@ FETCH "BACKWARD" "ALL" IN c	OK c Backward(All)	OK c Backward(All)
 FETCH "BACKWARD" "ALL" IN in	OK in Backward(All)	OK in Backward(All)
 FETCH "BACKWARD" "ALL" IN next	OK next Backward(All)	OK next Backward(All)
 FETCH "BACKWARD" "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "BACKWARD" "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
 FETCH "BACKWARD" "ALL" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "BACKWARD" "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 FETCH "BACKWARD" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "BACKWARD" "IN" "c"	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "BACKWARD" "IN" "in"	OK in Backward(Rows(1))	OK in Backward(Rows(1))
@@ -411,25 +411,25 @@ FETCH "BACKWARD" "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "BACKWARD" "IN" in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 FETCH "BACKWARD" "IN" next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 FETCH "BACKWARD" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "BACKWARD" "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "BACKWARD" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "BACKWARD" "next"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+FETCH "BACKWARD" "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Backward(Rows(1))
+FETCH "BACKWARD" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Backward(Rows(1))
+FETCH "BACKWARD" "next"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK next Backward(Rows(1))
 FETCH "BACKWARD" +1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "BACKWARD" +1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "BACKWARD" +1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
-FETCH "BACKWARD" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
 FETCH "BACKWARD" -1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "BACKWARD" -1 FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "BACKWARD" -1 IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-FETCH "BACKWARD" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH "BACKWARD" 0 "IN" c	OK c Current { backward: true }	OK c Current { backward: true }
 FETCH "BACKWARD" 0 FROM c	OK c Current { backward: true }	OK c Current { backward: true }
 FETCH "BACKWARD" 0 IN c	OK c Current { backward: true }	OK c Current { backward: true }
-FETCH "BACKWARD" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Current { backward: true }
 FETCH "BACKWARD" 1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "BACKWARD" 1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "BACKWARD" 1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
-FETCH "BACKWARD" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
 FETCH "BACKWARD" 1.5 "IN" c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
 FETCH "BACKWARD" 1.5 FROM c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
 FETCH "BACKWARD" 1.5 IN c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
@@ -437,7 +437,7 @@ FETCH "BACKWARD" 1.5 c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 
 FETCH "BACKWARD" 10000 "IN" c	OK c Backward(Rows(10000))	OK c Backward(Rows(10000))
 FETCH "BACKWARD" 10000 FROM c	OK c Backward(Rows(10000))	OK c Backward(Rows(10000))
 FETCH "BACKWARD" 10000 IN c	OK c Backward(Rows(10000))	OK c Backward(Rows(10000))
-FETCH "BACKWARD" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(10000))
 FETCH "BACKWARD" 10001 "IN" c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 FETCH "BACKWARD" 10001 FROM c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 FETCH "BACKWARD" 10001 IN c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
@@ -445,7 +445,7 @@ FETCH "BACKWARD" 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must
 FETCH "BACKWARD" 3 "IN" c	OK c Backward(Rows(3))	OK c Backward(Rows(3))
 FETCH "BACKWARD" 3 FROM c	OK c Backward(Rows(3))	OK c Backward(Rows(3))
 FETCH "BACKWARD" 3 IN c	OK c Backward(Rows(3))	OK c Backward(Rows(3))
-FETCH "BACKWARD" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(3))
 FETCH "BACKWARD" 4294967296 "IN" c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
 FETCH "BACKWARD" 4294967296 FROM c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
 FETCH "BACKWARD" 4294967296 IN c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
@@ -471,9 +471,9 @@ FETCH "BACKWARD" ALL "IN" c	OK c Backward(All)	OK c Backward(All)
 FETCH "BACKWARD" ALL "IN" in	OK in Backward(All)	OK in Backward(All)
 FETCH "BACKWARD" ALL "IN" next	OK next Backward(All)	OK next Backward(All)
 FETCH "BACKWARD" ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "BACKWARD" ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "BACKWARD" ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "BACKWARD" ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
+FETCH "BACKWARD" ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Backward(All)
+FETCH "BACKWARD" ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 FETCH "BACKWARD" ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "BACKWARD" ALL FROM "c"	OK c Backward(All)	OK c Backward(All)
 FETCH "BACKWARD" ALL FROM "in"	OK in Backward(All)	OK in Backward(All)
@@ -491,9 +491,9 @@ FETCH "BACKWARD" ALL IN c	OK c Backward(All)	OK c Backward(All)
 FETCH "BACKWARD" ALL IN in	OK in Backward(All)	OK in Backward(All)
 FETCH "BACKWARD" ALL IN next	OK next Backward(All)	OK next Backward(All)
 FETCH "BACKWARD" ALL all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "BACKWARD" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
 FETCH "BACKWARD" ALL in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "BACKWARD" ALL next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "BACKWARD" ALL next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 FETCH "BACKWARD" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "BACKWARD" FROM "c"	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "BACKWARD" FROM "in"	OK in Backward(Rows(1))	OK in Backward(Rows(1))
@@ -511,9 +511,9 @@ FETCH "BACKWARD" IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "BACKWARD" IN in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 FETCH "BACKWARD" IN next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 FETCH "BACKWARD" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "BACKWARD" c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+FETCH "BACKWARD" c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Backward(Rows(1))
 FETCH "BACKWARD" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "BACKWARD" next	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+FETCH "BACKWARD" next	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK next Backward(Rows(1))
 FETCH "FIRST" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "FIRST" "IN" "c"	OK c Absolute(1)	OK c Absolute(1)
 FETCH "FIRST" "IN" "in"	OK in Absolute(1)	OK in Absolute(1)
@@ -523,9 +523,9 @@ FETCH "FIRST" "IN" c	OK c Absolute(1)	OK c Absolute(1)
 FETCH "FIRST" "IN" in	OK in Absolute(1)	OK in Absolute(1)
 FETCH "FIRST" "IN" next	OK next Absolute(1)	OK next Absolute(1)
 FETCH "FIRST" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FIRST" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FIRST" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "FIRST" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FIRST" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
+FETCH "FIRST" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Absolute(1)
+FETCH "FIRST" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(1)
 FETCH "FIRST" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "FIRST" FROM "c"	OK c Absolute(1)	OK c Absolute(1)
 FETCH "FIRST" FROM "in"	OK in Absolute(1)	OK in Absolute(1)
@@ -543,9 +543,9 @@ FETCH "FIRST" IN c	OK c Absolute(1)	OK c Absolute(1)
 FETCH "FIRST" IN in	OK in Absolute(1)	OK in Absolute(1)
 FETCH "FIRST" IN next	OK next Absolute(1)	OK next Absolute(1)
 FETCH "FIRST" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FIRST" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FIRST" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
 FETCH "FIRST" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "FIRST" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FIRST" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(1)
 FETCH "FORWARD" "ALL" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "FORWARD" "ALL" "IN" "c"	OK c Forward(All)	OK c Forward(All)
 FETCH "FORWARD" "ALL" "IN" "in"	OK in Forward(All)	OK in Forward(All)
@@ -555,9 +555,9 @@ FETCH "FORWARD" "ALL" "IN" c	OK c Forward(All)	OK c Forward(All)
 FETCH "FORWARD" "ALL" "IN" in	OK in Forward(All)	OK in Forward(All)
 FETCH "FORWARD" "ALL" "IN" next	OK next Forward(All)	OK next Forward(All)
 FETCH "FORWARD" "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FORWARD" "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FORWARD" "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "FORWARD" "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+FETCH "FORWARD" "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(All)
+FETCH "FORWARD" "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH "FORWARD" "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "FORWARD" "ALL" FROM "c"	OK c Forward(All)	OK c Forward(All)
 FETCH "FORWARD" "ALL" FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -575,9 +575,9 @@ FETCH "FORWARD" "ALL" IN c	OK c Forward(All)	OK c Forward(All)
 FETCH "FORWARD" "ALL" IN in	OK in Forward(All)	OK in Forward(All)
 FETCH "FORWARD" "ALL" IN next	OK next Forward(All)	OK next Forward(All)
 FETCH "FORWARD" "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FORWARD" "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
 FETCH "FORWARD" "ALL" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "FORWARD" "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH "FORWARD" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "FORWARD" "IN" "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "FORWARD" "IN" "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -587,25 +587,25 @@ FETCH "FORWARD" "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "FORWARD" "IN" in	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 FETCH "FORWARD" "IN" next	OK next Forward(Rows(1))	OK next Forward(Rows(1))
 FETCH "FORWARD" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FORWARD" "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "FORWARD" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "FORWARD" "next"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+FETCH "FORWARD" "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
+FETCH "FORWARD" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(Rows(1))
+FETCH "FORWARD" "next"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK next Forward(Rows(1))
 FETCH "FORWARD" +1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "FORWARD" +1 FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "FORWARD" +1 IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-FETCH "FORWARD" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH "FORWARD" -1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "FORWARD" -1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "FORWARD" -1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
-FETCH "FORWARD" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
 FETCH "FORWARD" 0 "IN" c	OK c Current { backward: false }	OK c Current { backward: false }
 FETCH "FORWARD" 0 FROM c	OK c Current { backward: false }	OK c Current { backward: false }
 FETCH "FORWARD" 0 IN c	OK c Current { backward: false }	OK c Current { backward: false }
-FETCH "FORWARD" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Current { backward: false }
 FETCH "FORWARD" 1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "FORWARD" 1 FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "FORWARD" 1 IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-FETCH "FORWARD" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH "FORWARD" 1.5 "IN" c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
 FETCH "FORWARD" 1.5 FROM c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
 FETCH "FORWARD" 1.5 IN c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
@@ -613,7 +613,7 @@ FETCH "FORWARD" 1.5 c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1
 FETCH "FORWARD" 10000 "IN" c	OK c Forward(Rows(10000))	OK c Forward(Rows(10000))
 FETCH "FORWARD" 10000 FROM c	OK c Forward(Rows(10000))	OK c Forward(Rows(10000))
 FETCH "FORWARD" 10000 IN c	OK c Forward(Rows(10000))	OK c Forward(Rows(10000))
-FETCH "FORWARD" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(10000))
 FETCH "FORWARD" 10001 "IN" c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 FETCH "FORWARD" 10001 FROM c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 FETCH "FORWARD" 10001 IN c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
@@ -621,7 +621,7 @@ FETCH "FORWARD" 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must 
 FETCH "FORWARD" 3 "IN" c	OK c Forward(Rows(3))	OK c Forward(Rows(3))
 FETCH "FORWARD" 3 FROM c	OK c Forward(Rows(3))	OK c Forward(Rows(3))
 FETCH "FORWARD" 3 IN c	OK c Forward(Rows(3))	OK c Forward(Rows(3))
-FETCH "FORWARD" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(3))
 FETCH "FORWARD" 4294967296 "IN" c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
 FETCH "FORWARD" 4294967296 FROM c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
 FETCH "FORWARD" 4294967296 IN c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
@@ -647,9 +647,9 @@ FETCH "FORWARD" ALL "IN" c	OK c Forward(All)	OK c Forward(All)
 FETCH "FORWARD" ALL "IN" in	OK in Forward(All)	OK in Forward(All)
 FETCH "FORWARD" ALL "IN" next	OK next Forward(All)	OK next Forward(All)
 FETCH "FORWARD" ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FORWARD" ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FORWARD" ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "FORWARD" ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+FETCH "FORWARD" ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(All)
+FETCH "FORWARD" ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH "FORWARD" ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "FORWARD" ALL FROM "c"	OK c Forward(All)	OK c Forward(All)
 FETCH "FORWARD" ALL FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -667,9 +667,9 @@ FETCH "FORWARD" ALL IN c	OK c Forward(All)	OK c Forward(All)
 FETCH "FORWARD" ALL IN in	OK in Forward(All)	OK in Forward(All)
 FETCH "FORWARD" ALL IN next	OK next Forward(All)	OK next Forward(All)
 FETCH "FORWARD" ALL all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FORWARD" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
 FETCH "FORWARD" ALL in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "FORWARD" ALL next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "FORWARD" ALL next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH "FORWARD" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "FORWARD" FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "FORWARD" FROM "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -687,9 +687,9 @@ FETCH "FORWARD" IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "FORWARD" IN in	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 FETCH "FORWARD" IN next	OK next Forward(Rows(1))	OK next Forward(Rows(1))
 FETCH "FORWARD" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "FORWARD" c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+FETCH "FORWARD" c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
 FETCH "FORWARD" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "FORWARD" next	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+FETCH "FORWARD" next	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK next Forward(Rows(1))
 FETCH "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "IN" "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "IN" "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -707,9 +707,9 @@ FETCH "LAST" "IN" c	OK c Absolute(-1)	OK c Absolute(-1)
 FETCH "LAST" "IN" in	OK in Absolute(-1)	OK in Absolute(-1)
 FETCH "LAST" "IN" next	OK next Absolute(-1)	OK next Absolute(-1)
 FETCH "LAST" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "LAST" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "LAST" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "LAST" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "LAST" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(-1)
+FETCH "LAST" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Absolute(-1)
+FETCH "LAST" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(-1)
 FETCH "LAST" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "LAST" FROM "c"	OK c Absolute(-1)	OK c Absolute(-1)
 FETCH "LAST" FROM "in"	OK in Absolute(-1)	OK in Absolute(-1)
@@ -727,9 +727,9 @@ FETCH "LAST" IN c	OK c Absolute(-1)	OK c Absolute(-1)
 FETCH "LAST" IN in	OK in Absolute(-1)	OK in Absolute(-1)
 FETCH "LAST" IN next	OK next Absolute(-1)	OK next Absolute(-1)
 FETCH "LAST" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "LAST" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "LAST" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(-1)
 FETCH "LAST" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "LAST" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "LAST" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(-1)
 FETCH "NEXT" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "NEXT" "IN" "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "NEXT" "IN" "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -771,9 +771,9 @@ FETCH "NEXT" "NEXT" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 
 FETCH "NEXT" "NEXT" in	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH "NEXT" "NEXT" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH "NEXT" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "NEXT" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "NEXT" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "NEXT" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "NEXT" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
+FETCH "NEXT" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(Rows(1))
+FETCH "NEXT" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(Rows(1))
 FETCH "NEXT" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "NEXT" FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "NEXT" FROM "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -823,9 +823,9 @@ FETCH "NEXT" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42
 FETCH "NEXT" NEXT in	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH "NEXT" NEXT next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH "NEXT" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "NEXT" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "NEXT" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH "NEXT" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "NEXT" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "NEXT" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(Rows(1))
 FETCH "PRIOR" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH "PRIOR" "IN" "c"	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "PRIOR" "IN" "in"	OK in Backward(Rows(1))	OK in Backward(Rows(1))
@@ -835,9 +835,9 @@ FETCH "PRIOR" "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "PRIOR" "IN" in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 FETCH "PRIOR" "IN" next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 FETCH "PRIOR" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "PRIOR" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "PRIOR" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "PRIOR" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "PRIOR" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
+FETCH "PRIOR" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Backward(Rows(1))
+FETCH "PRIOR" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(Rows(1))
 FETCH "PRIOR" 1 "IN" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH "PRIOR" 1 "IN" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH "PRIOR" 1 "IN" "in"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
@@ -887,25 +887,25 @@ FETCH "PRIOR" IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH "PRIOR" IN in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 FETCH "PRIOR" IN next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 FETCH "PRIOR" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "PRIOR" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "PRIOR" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
 FETCH "PRIOR" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "PRIOR" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "PRIOR" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(Rows(1))
 FETCH "RELATIVE" +1 "IN" c	OK c Relative(1)	OK c Relative(1)
 FETCH "RELATIVE" +1 FROM c	OK c Relative(1)	OK c Relative(1)
 FETCH "RELATIVE" +1 IN c	OK c Relative(1)	OK c Relative(1)
-FETCH "RELATIVE" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "RELATIVE" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(1)
 FETCH "RELATIVE" -1 "IN" c	OK c Relative(-1)	OK c Relative(-1)
 FETCH "RELATIVE" -1 FROM c	OK c Relative(-1)	OK c Relative(-1)
 FETCH "RELATIVE" -1 IN c	OK c Relative(-1)	OK c Relative(-1)
-FETCH "RELATIVE" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "RELATIVE" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(-1)
 FETCH "RELATIVE" 0 "IN" c	OK c Current { backward: false }	OK c Current { backward: false }
 FETCH "RELATIVE" 0 FROM c	OK c Current { backward: false }	OK c Current { backward: false }
 FETCH "RELATIVE" 0 IN c	OK c Current { backward: false }	OK c Current { backward: false }
-FETCH "RELATIVE" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "RELATIVE" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Current { backward: false }
 FETCH "RELATIVE" 1 "IN" c	OK c Relative(1)	OK c Relative(1)
 FETCH "RELATIVE" 1 FROM c	OK c Relative(1)	OK c Relative(1)
 FETCH "RELATIVE" 1 IN c	OK c Relative(1)	OK c Relative(1)
-FETCH "RELATIVE" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "RELATIVE" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(1)
 FETCH "RELATIVE" 1.5 "IN" c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
 FETCH "RELATIVE" 1.5 FROM c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
 FETCH "RELATIVE" 1.5 IN c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5	ERR 42601 unsupported SQL syntax: malformed FETCH count: 1.5
@@ -913,15 +913,15 @@ FETCH "RELATIVE" 1.5 c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 
 FETCH "RELATIVE" 10000 "IN" c	OK c Relative(10000)	OK c Relative(10000)
 FETCH "RELATIVE" 10000 FROM c	OK c Relative(10000)	OK c Relative(10000)
 FETCH "RELATIVE" 10000 IN c	OK c Relative(10000)	OK c Relative(10000)
-FETCH "RELATIVE" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "RELATIVE" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(10000)
 FETCH "RELATIVE" 10001 "IN" c	OK c Relative(10001)	OK c Relative(10001)
 FETCH "RELATIVE" 10001 FROM c	OK c Relative(10001)	OK c Relative(10001)
 FETCH "RELATIVE" 10001 IN c	OK c Relative(10001)	OK c Relative(10001)
-FETCH "RELATIVE" 10001 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "RELATIVE" 10001 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(10001)
 FETCH "RELATIVE" 3 "IN" c	OK c Relative(3)	OK c Relative(3)
 FETCH "RELATIVE" 3 FROM c	OK c Relative(3)	OK c Relative(3)
 FETCH "RELATIVE" 3 IN c	OK c Relative(3)	OK c Relative(3)
-FETCH "RELATIVE" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "RELATIVE" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(3)
 FETCH "RELATIVE" 4294967296 "IN" c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
 FETCH "RELATIVE" 4294967296 FROM c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
 FETCH "RELATIVE" 4294967296 IN c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296	ERR 42601 unsupported SQL syntax: malformed FETCH count: 4294967296
@@ -939,15 +939,16 @@ FETCH "RELATIVE" 99999999999999999999 FROM c	ERR 42601 unsupported SQL syntax: m
 FETCH "RELATIVE" 99999999999999999999 IN c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 99999999999999999999	ERR 42601 unsupported SQL syntax: malformed FETCH count: 99999999999999999999
 FETCH "RELATIVE" 99999999999999999999 c	ERR 42601 unsupported SQL syntax: malformed FETCH count: 99999999999999999999	ERR 42601 unsupported SQL syntax: malformed FETCH count: 99999999999999999999
 FETCH "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
+FETCH "current_date"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK current_date Forward(Rows(1))
+FETCH "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(Rows(1))
+FETCH "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(Rows(1))
 FETCH "next" FROM c /* k */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "next" FROM c ;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "next" FROM c;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH "next" FROM c; x	ERR 42601 unsupported SQL syntax: unsupported clause after FETCH statement	ERR 42601 unsupported SQL syntax: unsupported clause after FETCH statement
 FETCH "next" FROM c;;	ERR 42601 unsupported SQL syntax: unsupported clause after FETCH statement	ERR 42601 unsupported SQL syntax: unsupported clause after FETCH statement
-FETCH "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH $1	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 FETCH $1 c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 FETCH +1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
@@ -960,7 +961,7 @@ FETCH -- k\n10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1
 FETCH -- k\n5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 FETCH -- k\nFROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH -- k\nNEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-FETCH -- k\nNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH -- k\nNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH -- k\nNEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH -- k\nNEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH -- k\nc	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
@@ -1017,7 +1018,7 @@ FETCH /* k */ 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be
 FETCH /* k */ 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 FETCH /* k */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH /* k */ NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-FETCH /* k */ NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH /* k */ NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH /* k */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH /* k */ NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH /* k */ c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
@@ -1040,6 +1041,7 @@ FETCH 10000 IN c	OK c Forward(Rows(10000))	OK c Forward(Rows(10000))
 FETCH 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(10000))
 FETCH 10001	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 FETCH 10001 "IN" c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
+FETCH 10001 "c"	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 FETCH 10001 /* " */ c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 FETCH 10001 /* "' */ c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 FETCH 10001 /* ' " ' */ c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
@@ -1187,9 +1189,9 @@ FETCH ALL "IN" c	OK c Forward(All)	OK c Forward(All)
 FETCH ALL "IN" in	OK in Forward(All)	OK in Forward(All)
 FETCH ALL "IN" next	OK next Forward(All)	OK next Forward(All)
 FETCH ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+FETCH ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(All)
+FETCH ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH ALL FROM "c"	OK c Forward(All)	OK c Forward(All)
 FETCH ALL FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -1219,9 +1221,9 @@ FETCH BACKWARD "ALL" "IN" c	OK c Backward(All)	OK c Backward(All)
 FETCH BACKWARD "ALL" "IN" in	OK in Backward(All)	OK in Backward(All)
 FETCH BACKWARD "ALL" "IN" next	OK next Backward(All)	OK next Backward(All)
 FETCH BACKWARD "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH BACKWARD "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH BACKWARD "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH BACKWARD "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH BACKWARD "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
+FETCH BACKWARD "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Backward(All)
+FETCH BACKWARD "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 FETCH BACKWARD "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH BACKWARD "ALL" FROM "c"	OK c Backward(All)	OK c Backward(All)
 FETCH BACKWARD "ALL" FROM "in"	OK in Backward(All)	OK in Backward(All)
@@ -1239,9 +1241,9 @@ FETCH BACKWARD "ALL" IN c	OK c Backward(All)	OK c Backward(All)
 FETCH BACKWARD "ALL" IN in	OK in Backward(All)	OK in Backward(All)
 FETCH BACKWARD "ALL" IN next	OK next Backward(All)	OK next Backward(All)
 FETCH BACKWARD "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH BACKWARD "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH BACKWARD "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
 FETCH BACKWARD "ALL" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH BACKWARD "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH BACKWARD "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 FETCH BACKWARD "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH BACKWARD "IN" "c"	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH BACKWARD "IN" "in"	OK in Backward(Rows(1))	OK in Backward(Rows(1))
@@ -1251,9 +1253,9 @@ FETCH BACKWARD "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH BACKWARD "IN" in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 FETCH BACKWARD "IN" next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 FETCH BACKWARD "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH BACKWARD "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH BACKWARD "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH BACKWARD "next"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+FETCH BACKWARD "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Backward(Rows(1))
+FETCH BACKWARD "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Backward(Rows(1))
+FETCH BACKWARD "next"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK next Backward(Rows(1))
 FETCH BACKWARD +1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH BACKWARD +1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH BACKWARD +1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
@@ -1311,9 +1313,9 @@ FETCH BACKWARD ALL "IN" c	OK c Backward(All)	OK c Backward(All)
 FETCH BACKWARD ALL "IN" in	OK in Backward(All)	OK in Backward(All)
 FETCH BACKWARD ALL "IN" next	OK next Backward(All)	OK next Backward(All)
 FETCH BACKWARD ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH BACKWARD ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH BACKWARD ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH BACKWARD ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH BACKWARD ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
+FETCH BACKWARD ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Backward(All)
+FETCH BACKWARD ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 FETCH BACKWARD ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH BACKWARD ALL FROM "c"	OK c Backward(All)	OK c Backward(All)
 FETCH BACKWARD ALL FROM "in"	OK in Backward(All)	OK in Backward(All)
@@ -1363,9 +1365,9 @@ FETCH FIRST "IN" c	OK c Absolute(1)	OK c Absolute(1)
 FETCH FIRST "IN" in	OK in Absolute(1)	OK in Absolute(1)
 FETCH FIRST "IN" next	OK next Absolute(1)	OK next Absolute(1)
 FETCH FIRST "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH FIRST "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH FIRST "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH FIRST "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH FIRST "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
+FETCH FIRST "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Absolute(1)
+FETCH FIRST "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(1)
 FETCH FIRST FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH FIRST FROM "c"	OK c Absolute(1)	OK c Absolute(1)
 FETCH FIRST FROM "in"	OK in Absolute(1)	OK in Absolute(1)
@@ -1396,9 +1398,9 @@ FETCH FORWARD "ALL" "IN" c	OK c Forward(All)	OK c Forward(All)
 FETCH FORWARD "ALL" "IN" in	OK in Forward(All)	OK in Forward(All)
 FETCH FORWARD "ALL" "IN" next	OK next Forward(All)	OK next Forward(All)
 FETCH FORWARD "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH FORWARD "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH FORWARD "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH FORWARD "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH FORWARD "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+FETCH FORWARD "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(All)
+FETCH FORWARD "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH FORWARD "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH FORWARD "ALL" FROM "c"	OK c Forward(All)	OK c Forward(All)
 FETCH FORWARD "ALL" FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -1416,9 +1418,9 @@ FETCH FORWARD "ALL" IN c	OK c Forward(All)	OK c Forward(All)
 FETCH FORWARD "ALL" IN in	OK in Forward(All)	OK in Forward(All)
 FETCH FORWARD "ALL" IN next	OK next Forward(All)	OK next Forward(All)
 FETCH FORWARD "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH FORWARD "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH FORWARD "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
 FETCH FORWARD "ALL" in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH FORWARD "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH FORWARD "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH FORWARD "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH FORWARD "IN" "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH FORWARD "IN" "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -1428,9 +1430,10 @@ FETCH FORWARD "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH FORWARD "IN" in	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 FETCH FORWARD "IN" next	OK next Forward(Rows(1))	OK next Forward(Rows(1))
 FETCH FORWARD "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH FORWARD "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH FORWARD "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH FORWARD "next"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+FETCH FORWARD "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
+FETCH FORWARD "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(Rows(1))
+FETCH FORWARD "next"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK next Forward(Rows(1))
+FETCH FORWARD "null"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK null Forward(Rows(1))
 FETCH FORWARD +1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH FORWARD +1 FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH FORWARD +1 IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
@@ -1488,9 +1491,9 @@ FETCH FORWARD ALL "IN" c	OK c Forward(All)	OK c Forward(All)
 FETCH FORWARD ALL "IN" in	OK in Forward(All)	OK in Forward(All)
 FETCH FORWARD ALL "IN" next	OK next Forward(All)	OK next Forward(All)
 FETCH FORWARD ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH FORWARD ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH FORWARD ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH FORWARD ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH FORWARD ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+FETCH FORWARD ALL "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(All)
+FETCH FORWARD ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 FETCH FORWARD ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH FORWARD ALL FROM "c"	OK c Forward(All)	OK c Forward(All)
 FETCH FORWARD ALL FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -1588,9 +1591,9 @@ FETCH LAST "IN" c	OK c Absolute(-1)	OK c Absolute(-1)
 FETCH LAST "IN" in	OK in Absolute(-1)	OK in Absolute(-1)
 FETCH LAST "IN" next	OK next Absolute(-1)	OK next Absolute(-1)
 FETCH LAST "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH LAST "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH LAST "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH LAST "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH LAST "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(-1)
+FETCH LAST "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Absolute(-1)
+FETCH LAST "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(-1)
 FETCH LAST FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 FETCH LAST FROM "c"	OK c Absolute(-1)	OK c Absolute(-1)
 FETCH LAST FROM "in"	OK in Absolute(-1)	OK in Absolute(-1)
@@ -1653,15 +1656,16 @@ FETCH NEXT "NEXT" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42
 FETCH NEXT "NEXT" in	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH NEXT "NEXT" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH NEXT "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH NEXT "c" /* k */	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH NEXT "c" ;	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH NEXT "c";	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
+FETCH NEXT "c" /* k */	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
+FETCH NEXT "c" ;	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
+FETCH NEXT "c";	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH NEXT "c"; x	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH NEXT "c";;	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH NEXT "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
+FETCH NEXT "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Forward(Rows(1))
 FETCH NEXT "in" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-FETCH NEXT "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH NEXT "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(Rows(1))
+FETCH NEXT "null"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK null Forward(Rows(1))
 FETCH NEXT $1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH NEXT /* " */ c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 FETCH NEXT /* " */ in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
@@ -1815,9 +1819,9 @@ FETCH PRIOR "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH PRIOR "IN" in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 FETCH PRIOR "IN" next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 FETCH PRIOR "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH PRIOR "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-FETCH PRIOR "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-FETCH PRIOR "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+FETCH PRIOR "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
+FETCH PRIOR "in"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK in Backward(Rows(1))
+FETCH PRIOR "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(Rows(1))
 FETCH PRIOR 1 "IN" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH PRIOR 1 "IN" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 FETCH PRIOR 1 "IN" "in"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
@@ -1959,7 +1963,7 @@ MOVE\t10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=100
 MOVE\t5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 MOVE\tFROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE\tNEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-MOVE\tNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE\tNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE\tNEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE\tNEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE\tc	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
@@ -1969,7 +1973,7 @@ MOVE\n10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=100
 MOVE\n5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 MOVE\nFROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE\nNEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-MOVE\nNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE\nNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE\nNEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE\nNEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE\nc	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
@@ -1979,26 +1983,26 @@ MOVE  10001 c  	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=1
 MOVE  5 c  	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 MOVE  FROM c  	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE  NEXT  	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-MOVE  NEXT "c"  	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE  NEXT "c"  	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE  NEXT FROM c  	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE  NEXT c  	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE  c  	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
 MOVE "ABSOLUTE" +1 "IN" c	OK c Absolute(1)	OK c Absolute(1)
 MOVE "ABSOLUTE" +1 FROM c	OK c Absolute(1)	OK c Absolute(1)
 MOVE "ABSOLUTE" +1 IN c	OK c Absolute(1)	OK c Absolute(1)
-MOVE "ABSOLUTE" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ABSOLUTE" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
 MOVE "ABSOLUTE" -1 "IN" c	OK c Absolute(-1)	OK c Absolute(-1)
 MOVE "ABSOLUTE" -1 FROM c	OK c Absolute(-1)	OK c Absolute(-1)
 MOVE "ABSOLUTE" -1 IN c	OK c Absolute(-1)	OK c Absolute(-1)
-MOVE "ABSOLUTE" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ABSOLUTE" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(-1)
 MOVE "ABSOLUTE" 0 "IN" c	OK c Absolute(0)	OK c Absolute(0)
 MOVE "ABSOLUTE" 0 FROM c	OK c Absolute(0)	OK c Absolute(0)
 MOVE "ABSOLUTE" 0 IN c	OK c Absolute(0)	OK c Absolute(0)
-MOVE "ABSOLUTE" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ABSOLUTE" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(0)
 MOVE "ABSOLUTE" 1 "IN" c	OK c Absolute(1)	OK c Absolute(1)
 MOVE "ABSOLUTE" 1 FROM c	OK c Absolute(1)	OK c Absolute(1)
 MOVE "ABSOLUTE" 1 IN c	OK c Absolute(1)	OK c Absolute(1)
-MOVE "ABSOLUTE" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ABSOLUTE" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
 MOVE "ABSOLUTE" 1.5 "IN" c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
 MOVE "ABSOLUTE" 1.5 FROM c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
 MOVE "ABSOLUTE" 1.5 IN c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
@@ -2006,15 +2010,15 @@ MOVE "ABSOLUTE" 1.5 c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.
 MOVE "ABSOLUTE" 10000 "IN" c	OK c Absolute(10000)	OK c Absolute(10000)
 MOVE "ABSOLUTE" 10000 FROM c	OK c Absolute(10000)	OK c Absolute(10000)
 MOVE "ABSOLUTE" 10000 IN c	OK c Absolute(10000)	OK c Absolute(10000)
-MOVE "ABSOLUTE" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ABSOLUTE" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(10000)
 MOVE "ABSOLUTE" 10001 "IN" c	OK c Absolute(10001)	OK c Absolute(10001)
 MOVE "ABSOLUTE" 10001 FROM c	OK c Absolute(10001)	OK c Absolute(10001)
 MOVE "ABSOLUTE" 10001 IN c	OK c Absolute(10001)	OK c Absolute(10001)
-MOVE "ABSOLUTE" 10001 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ABSOLUTE" 10001 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(10001)
 MOVE "ABSOLUTE" 3 "IN" c	OK c Absolute(3)	OK c Absolute(3)
 MOVE "ABSOLUTE" 3 FROM c	OK c Absolute(3)	OK c Absolute(3)
 MOVE "ABSOLUTE" 3 IN c	OK c Absolute(3)	OK c Absolute(3)
-MOVE "ABSOLUTE" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ABSOLUTE" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(3)
 MOVE "ABSOLUTE" 4294967296 "IN" c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
 MOVE "ABSOLUTE" 4294967296 FROM c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
 MOVE "ABSOLUTE" 4294967296 IN c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
@@ -2040,9 +2044,9 @@ MOVE "ALL" "IN" c	OK c Forward(All)	OK c Forward(All)
 MOVE "ALL" "IN" in	OK in Forward(All)	OK in Forward(All)
 MOVE "ALL" "IN" next	OK next Forward(All)	OK next Forward(All)
 MOVE "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+MOVE "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(All)
+MOVE "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "ALL" FROM "c"	OK c Forward(All)	OK c Forward(All)
 MOVE "ALL" FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -2060,9 +2064,9 @@ MOVE "ALL" IN c	OK c Forward(All)	OK c Forward(All)
 MOVE "ALL" IN in	OK in Forward(All)	OK in Forward(All)
 MOVE "ALL" IN next	OK next Forward(All)	OK next Forward(All)
 MOVE "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
 MOVE "ALL" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE "BACKWARD" "ALL" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "BACKWARD" "ALL" "IN" "c"	OK c Backward(All)	OK c Backward(All)
 MOVE "BACKWARD" "ALL" "IN" "in"	OK in Backward(All)	OK in Backward(All)
@@ -2072,9 +2076,9 @@ MOVE "BACKWARD" "ALL" "IN" c	OK c Backward(All)	OK c Backward(All)
 MOVE "BACKWARD" "ALL" "IN" in	OK in Backward(All)	OK in Backward(All)
 MOVE "BACKWARD" "ALL" "IN" next	OK next Backward(All)	OK next Backward(All)
 MOVE "BACKWARD" "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "BACKWARD" "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "BACKWARD" "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "BACKWARD" "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
+MOVE "BACKWARD" "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Backward(All)
+MOVE "BACKWARD" "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 MOVE "BACKWARD" "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "BACKWARD" "ALL" FROM "c"	OK c Backward(All)	OK c Backward(All)
 MOVE "BACKWARD" "ALL" FROM "in"	OK in Backward(All)	OK in Backward(All)
@@ -2092,9 +2096,9 @@ MOVE "BACKWARD" "ALL" IN c	OK c Backward(All)	OK c Backward(All)
 MOVE "BACKWARD" "ALL" IN in	OK in Backward(All)	OK in Backward(All)
 MOVE "BACKWARD" "ALL" IN next	OK next Backward(All)	OK next Backward(All)
 MOVE "BACKWARD" "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "BACKWARD" "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
 MOVE "BACKWARD" "ALL" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "BACKWARD" "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 MOVE "BACKWARD" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "BACKWARD" "IN" "c"	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "BACKWARD" "IN" "in"	OK in Backward(Rows(1))	OK in Backward(Rows(1))
@@ -2104,25 +2108,25 @@ MOVE "BACKWARD" "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "BACKWARD" "IN" in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 MOVE "BACKWARD" "IN" next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 MOVE "BACKWARD" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "BACKWARD" "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "BACKWARD" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "BACKWARD" "next"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+MOVE "BACKWARD" "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Backward(Rows(1))
+MOVE "BACKWARD" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Backward(Rows(1))
+MOVE "BACKWARD" "next"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK next Backward(Rows(1))
 MOVE "BACKWARD" +1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "BACKWARD" +1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "BACKWARD" +1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
-MOVE "BACKWARD" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
 MOVE "BACKWARD" -1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "BACKWARD" -1 FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "BACKWARD" -1 IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-MOVE "BACKWARD" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE "BACKWARD" 0 "IN" c	OK c Current { backward: true }	OK c Current { backward: true }
 MOVE "BACKWARD" 0 FROM c	OK c Current { backward: true }	OK c Current { backward: true }
 MOVE "BACKWARD" 0 IN c	OK c Current { backward: true }	OK c Current { backward: true }
-MOVE "BACKWARD" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Current { backward: true }
 MOVE "BACKWARD" 1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "BACKWARD" 1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "BACKWARD" 1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
-MOVE "BACKWARD" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
 MOVE "BACKWARD" 1.5 "IN" c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
 MOVE "BACKWARD" 1.5 FROM c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
 MOVE "BACKWARD" 1.5 IN c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
@@ -2130,7 +2134,7 @@ MOVE "BACKWARD" 1.5 c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.
 MOVE "BACKWARD" 10000 "IN" c	OK c Backward(Rows(10000))	OK c Backward(Rows(10000))
 MOVE "BACKWARD" 10000 FROM c	OK c Backward(Rows(10000))	OK c Backward(Rows(10000))
 MOVE "BACKWARD" 10000 IN c	OK c Backward(Rows(10000))	OK c Backward(Rows(10000))
-MOVE "BACKWARD" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(10000))
 MOVE "BACKWARD" 10001 "IN" c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 MOVE "BACKWARD" 10001 FROM c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 MOVE "BACKWARD" 10001 IN c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
@@ -2138,7 +2142,7 @@ MOVE "BACKWARD" 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must 
 MOVE "BACKWARD" 3 "IN" c	OK c Backward(Rows(3))	OK c Backward(Rows(3))
 MOVE "BACKWARD" 3 FROM c	OK c Backward(Rows(3))	OK c Backward(Rows(3))
 MOVE "BACKWARD" 3 IN c	OK c Backward(Rows(3))	OK c Backward(Rows(3))
-MOVE "BACKWARD" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(3))
 MOVE "BACKWARD" 4294967296 "IN" c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
 MOVE "BACKWARD" 4294967296 FROM c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
 MOVE "BACKWARD" 4294967296 IN c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
@@ -2164,9 +2168,9 @@ MOVE "BACKWARD" ALL "IN" c	OK c Backward(All)	OK c Backward(All)
 MOVE "BACKWARD" ALL "IN" in	OK in Backward(All)	OK in Backward(All)
 MOVE "BACKWARD" ALL "IN" next	OK next Backward(All)	OK next Backward(All)
 MOVE "BACKWARD" ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "BACKWARD" ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "BACKWARD" ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "BACKWARD" ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
+MOVE "BACKWARD" ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Backward(All)
+MOVE "BACKWARD" ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 MOVE "BACKWARD" ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "BACKWARD" ALL FROM "c"	OK c Backward(All)	OK c Backward(All)
 MOVE "BACKWARD" ALL FROM "in"	OK in Backward(All)	OK in Backward(All)
@@ -2184,9 +2188,9 @@ MOVE "BACKWARD" ALL IN c	OK c Backward(All)	OK c Backward(All)
 MOVE "BACKWARD" ALL IN in	OK in Backward(All)	OK in Backward(All)
 MOVE "BACKWARD" ALL IN next	OK next Backward(All)	OK next Backward(All)
 MOVE "BACKWARD" ALL all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "BACKWARD" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
 MOVE "BACKWARD" ALL in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "BACKWARD" ALL next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "BACKWARD" ALL next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 MOVE "BACKWARD" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "BACKWARD" FROM "c"	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "BACKWARD" FROM "in"	OK in Backward(Rows(1))	OK in Backward(Rows(1))
@@ -2204,9 +2208,9 @@ MOVE "BACKWARD" IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "BACKWARD" IN in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 MOVE "BACKWARD" IN next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 MOVE "BACKWARD" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "BACKWARD" c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+MOVE "BACKWARD" c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Backward(Rows(1))
 MOVE "BACKWARD" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "BACKWARD" next	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+MOVE "BACKWARD" next	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK next Backward(Rows(1))
 MOVE "FIRST" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "FIRST" "IN" "c"	OK c Absolute(1)	OK c Absolute(1)
 MOVE "FIRST" "IN" "in"	OK in Absolute(1)	OK in Absolute(1)
@@ -2216,9 +2220,9 @@ MOVE "FIRST" "IN" c	OK c Absolute(1)	OK c Absolute(1)
 MOVE "FIRST" "IN" in	OK in Absolute(1)	OK in Absolute(1)
 MOVE "FIRST" "IN" next	OK next Absolute(1)	OK next Absolute(1)
 MOVE "FIRST" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FIRST" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FIRST" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "FIRST" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FIRST" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
+MOVE "FIRST" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Absolute(1)
+MOVE "FIRST" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(1)
 MOVE "FIRST" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "FIRST" FROM "c"	OK c Absolute(1)	OK c Absolute(1)
 MOVE "FIRST" FROM "in"	OK in Absolute(1)	OK in Absolute(1)
@@ -2236,9 +2240,9 @@ MOVE "FIRST" IN c	OK c Absolute(1)	OK c Absolute(1)
 MOVE "FIRST" IN in	OK in Absolute(1)	OK in Absolute(1)
 MOVE "FIRST" IN next	OK next Absolute(1)	OK next Absolute(1)
 MOVE "FIRST" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FIRST" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FIRST" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
 MOVE "FIRST" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "FIRST" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FIRST" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(1)
 MOVE "FORWARD" "ALL" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "FORWARD" "ALL" "IN" "c"	OK c Forward(All)	OK c Forward(All)
 MOVE "FORWARD" "ALL" "IN" "in"	OK in Forward(All)	OK in Forward(All)
@@ -2248,9 +2252,9 @@ MOVE "FORWARD" "ALL" "IN" c	OK c Forward(All)	OK c Forward(All)
 MOVE "FORWARD" "ALL" "IN" in	OK in Forward(All)	OK in Forward(All)
 MOVE "FORWARD" "ALL" "IN" next	OK next Forward(All)	OK next Forward(All)
 MOVE "FORWARD" "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FORWARD" "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FORWARD" "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "FORWARD" "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+MOVE "FORWARD" "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(All)
+MOVE "FORWARD" "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE "FORWARD" "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "FORWARD" "ALL" FROM "c"	OK c Forward(All)	OK c Forward(All)
 MOVE "FORWARD" "ALL" FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -2268,9 +2272,9 @@ MOVE "FORWARD" "ALL" IN c	OK c Forward(All)	OK c Forward(All)
 MOVE "FORWARD" "ALL" IN in	OK in Forward(All)	OK in Forward(All)
 MOVE "FORWARD" "ALL" IN next	OK next Forward(All)	OK next Forward(All)
 MOVE "FORWARD" "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FORWARD" "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
 MOVE "FORWARD" "ALL" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "FORWARD" "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE "FORWARD" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "FORWARD" "IN" "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "FORWARD" "IN" "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -2280,25 +2284,25 @@ MOVE "FORWARD" "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "FORWARD" "IN" in	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 MOVE "FORWARD" "IN" next	OK next Forward(Rows(1))	OK next Forward(Rows(1))
 MOVE "FORWARD" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FORWARD" "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "FORWARD" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "FORWARD" "next"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+MOVE "FORWARD" "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
+MOVE "FORWARD" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(Rows(1))
+MOVE "FORWARD" "next"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK next Forward(Rows(1))
 MOVE "FORWARD" +1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "FORWARD" +1 FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "FORWARD" +1 IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-MOVE "FORWARD" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE "FORWARD" -1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "FORWARD" -1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "FORWARD" -1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
-MOVE "FORWARD" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
 MOVE "FORWARD" 0 "IN" c	OK c Current { backward: false }	OK c Current { backward: false }
 MOVE "FORWARD" 0 FROM c	OK c Current { backward: false }	OK c Current { backward: false }
 MOVE "FORWARD" 0 IN c	OK c Current { backward: false }	OK c Current { backward: false }
-MOVE "FORWARD" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Current { backward: false }
 MOVE "FORWARD" 1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "FORWARD" 1 FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "FORWARD" 1 IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-MOVE "FORWARD" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE "FORWARD" 1.5 "IN" c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
 MOVE "FORWARD" 1.5 FROM c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
 MOVE "FORWARD" 1.5 IN c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
@@ -2306,7 +2310,7 @@ MOVE "FORWARD" 1.5 c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
 MOVE "FORWARD" 10000 "IN" c	OK c Forward(Rows(10000))	OK c Forward(Rows(10000))
 MOVE "FORWARD" 10000 FROM c	OK c Forward(Rows(10000))	OK c Forward(Rows(10000))
 MOVE "FORWARD" 10000 IN c	OK c Forward(Rows(10000))	OK c Forward(Rows(10000))
-MOVE "FORWARD" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(10000))
 MOVE "FORWARD" 10001 "IN" c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 MOVE "FORWARD" 10001 FROM c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
 MOVE "FORWARD" 10001 IN c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1..=10000)
@@ -2314,7 +2318,7 @@ MOVE "FORWARD" 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must b
 MOVE "FORWARD" 3 "IN" c	OK c Forward(Rows(3))	OK c Forward(Rows(3))
 MOVE "FORWARD" 3 FROM c	OK c Forward(Rows(3))	OK c Forward(Rows(3))
 MOVE "FORWARD" 3 IN c	OK c Forward(Rows(3))	OK c Forward(Rows(3))
-MOVE "FORWARD" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(3))
 MOVE "FORWARD" 4294967296 "IN" c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
 MOVE "FORWARD" 4294967296 FROM c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
 MOVE "FORWARD" 4294967296 IN c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
@@ -2340,9 +2344,9 @@ MOVE "FORWARD" ALL "IN" c	OK c Forward(All)	OK c Forward(All)
 MOVE "FORWARD" ALL "IN" in	OK in Forward(All)	OK in Forward(All)
 MOVE "FORWARD" ALL "IN" next	OK next Forward(All)	OK next Forward(All)
 MOVE "FORWARD" ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FORWARD" ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FORWARD" ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "FORWARD" ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+MOVE "FORWARD" ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(All)
+MOVE "FORWARD" ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE "FORWARD" ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "FORWARD" ALL FROM "c"	OK c Forward(All)	OK c Forward(All)
 MOVE "FORWARD" ALL FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -2360,9 +2364,9 @@ MOVE "FORWARD" ALL IN c	OK c Forward(All)	OK c Forward(All)
 MOVE "FORWARD" ALL IN in	OK in Forward(All)	OK in Forward(All)
 MOVE "FORWARD" ALL IN next	OK next Forward(All)	OK next Forward(All)
 MOVE "FORWARD" ALL all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FORWARD" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" ALL c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
 MOVE "FORWARD" ALL in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "FORWARD" ALL next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "FORWARD" ALL next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE "FORWARD" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "FORWARD" FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "FORWARD" FROM "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -2380,9 +2384,9 @@ MOVE "FORWARD" IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "FORWARD" IN in	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 MOVE "FORWARD" IN next	OK next Forward(Rows(1))	OK next Forward(Rows(1))
 MOVE "FORWARD" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "FORWARD" c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+MOVE "FORWARD" c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
 MOVE "FORWARD" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "FORWARD" next	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+MOVE "FORWARD" next	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK next Forward(Rows(1))
 MOVE "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "IN" "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "IN" "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -2400,9 +2404,9 @@ MOVE "LAST" "IN" c	OK c Absolute(-1)	OK c Absolute(-1)
 MOVE "LAST" "IN" in	OK in Absolute(-1)	OK in Absolute(-1)
 MOVE "LAST" "IN" next	OK next Absolute(-1)	OK next Absolute(-1)
 MOVE "LAST" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "LAST" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "LAST" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "LAST" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "LAST" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(-1)
+MOVE "LAST" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Absolute(-1)
+MOVE "LAST" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(-1)
 MOVE "LAST" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "LAST" FROM "c"	OK c Absolute(-1)	OK c Absolute(-1)
 MOVE "LAST" FROM "in"	OK in Absolute(-1)	OK in Absolute(-1)
@@ -2420,9 +2424,9 @@ MOVE "LAST" IN c	OK c Absolute(-1)	OK c Absolute(-1)
 MOVE "LAST" IN in	OK in Absolute(-1)	OK in Absolute(-1)
 MOVE "LAST" IN next	OK next Absolute(-1)	OK next Absolute(-1)
 MOVE "LAST" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "LAST" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "LAST" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(-1)
 MOVE "LAST" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "LAST" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "LAST" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(-1)
 MOVE "NEXT" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "NEXT" "IN" "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "NEXT" "IN" "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -2464,9 +2468,9 @@ MOVE "NEXT" "NEXT" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 4
 MOVE "NEXT" "NEXT" in	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE "NEXT" "NEXT" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE "NEXT" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "NEXT" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "NEXT" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "NEXT" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "NEXT" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
+MOVE "NEXT" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(Rows(1))
+MOVE "NEXT" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(Rows(1))
 MOVE "NEXT" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "NEXT" FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "NEXT" FROM "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -2516,9 +2520,9 @@ MOVE "NEXT" NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 426
 MOVE "NEXT" NEXT in	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE "NEXT" NEXT next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE "NEXT" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "NEXT" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "NEXT" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE "NEXT" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "NEXT" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "NEXT" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(Rows(1))
 MOVE "PRIOR" "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE "PRIOR" "IN" "c"	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "PRIOR" "IN" "in"	OK in Backward(Rows(1))	OK in Backward(Rows(1))
@@ -2528,9 +2532,9 @@ MOVE "PRIOR" "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "PRIOR" "IN" in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 MOVE "PRIOR" "IN" next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 MOVE "PRIOR" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "PRIOR" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "PRIOR" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "PRIOR" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "PRIOR" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
+MOVE "PRIOR" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Backward(Rows(1))
+MOVE "PRIOR" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(Rows(1))
 MOVE "PRIOR" 1 "IN" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE "PRIOR" 1 "IN" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE "PRIOR" 1 "IN" "in"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
@@ -2580,25 +2584,25 @@ MOVE "PRIOR" IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE "PRIOR" IN in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 MOVE "PRIOR" IN next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 MOVE "PRIOR" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "PRIOR" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "PRIOR" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
 MOVE "PRIOR" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "PRIOR" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "PRIOR" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(Rows(1))
 MOVE "RELATIVE" +1 "IN" c	OK c Relative(1)	OK c Relative(1)
 MOVE "RELATIVE" +1 FROM c	OK c Relative(1)	OK c Relative(1)
 MOVE "RELATIVE" +1 IN c	OK c Relative(1)	OK c Relative(1)
-MOVE "RELATIVE" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "RELATIVE" +1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(1)
 MOVE "RELATIVE" -1 "IN" c	OK c Relative(-1)	OK c Relative(-1)
 MOVE "RELATIVE" -1 FROM c	OK c Relative(-1)	OK c Relative(-1)
 MOVE "RELATIVE" -1 IN c	OK c Relative(-1)	OK c Relative(-1)
-MOVE "RELATIVE" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "RELATIVE" -1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(-1)
 MOVE "RELATIVE" 0 "IN" c	OK c Current { backward: false }	OK c Current { backward: false }
 MOVE "RELATIVE" 0 FROM c	OK c Current { backward: false }	OK c Current { backward: false }
 MOVE "RELATIVE" 0 IN c	OK c Current { backward: false }	OK c Current { backward: false }
-MOVE "RELATIVE" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "RELATIVE" 0 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Current { backward: false }
 MOVE "RELATIVE" 1 "IN" c	OK c Relative(1)	OK c Relative(1)
 MOVE "RELATIVE" 1 FROM c	OK c Relative(1)	OK c Relative(1)
 MOVE "RELATIVE" 1 IN c	OK c Relative(1)	OK c Relative(1)
-MOVE "RELATIVE" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "RELATIVE" 1 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(1)
 MOVE "RELATIVE" 1.5 "IN" c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
 MOVE "RELATIVE" 1.5 FROM c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
 MOVE "RELATIVE" 1.5 IN c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.5
@@ -2606,15 +2610,15 @@ MOVE "RELATIVE" 1.5 c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 1.
 MOVE "RELATIVE" 10000 "IN" c	OK c Relative(10000)	OK c Relative(10000)
 MOVE "RELATIVE" 10000 FROM c	OK c Relative(10000)	OK c Relative(10000)
 MOVE "RELATIVE" 10000 IN c	OK c Relative(10000)	OK c Relative(10000)
-MOVE "RELATIVE" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "RELATIVE" 10000 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(10000)
 MOVE "RELATIVE" 10001 "IN" c	OK c Relative(10001)	OK c Relative(10001)
 MOVE "RELATIVE" 10001 FROM c	OK c Relative(10001)	OK c Relative(10001)
 MOVE "RELATIVE" 10001 IN c	OK c Relative(10001)	OK c Relative(10001)
-MOVE "RELATIVE" 10001 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "RELATIVE" 10001 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(10001)
 MOVE "RELATIVE" 3 "IN" c	OK c Relative(3)	OK c Relative(3)
 MOVE "RELATIVE" 3 FROM c	OK c Relative(3)	OK c Relative(3)
 MOVE "RELATIVE" 3 IN c	OK c Relative(3)	OK c Relative(3)
-MOVE "RELATIVE" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "RELATIVE" 3 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Relative(3)
 MOVE "RELATIVE" 4294967296 "IN" c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
 MOVE "RELATIVE" 4294967296 FROM c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
 MOVE "RELATIVE" 4294967296 IN c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296	ERR 42601 unsupported SQL syntax: malformed MOVE count: 4294967296
@@ -2632,15 +2636,16 @@ MOVE "RELATIVE" 99999999999999999999 FROM c	ERR 42601 unsupported SQL syntax: ma
 MOVE "RELATIVE" 99999999999999999999 IN c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 99999999999999999999	ERR 42601 unsupported SQL syntax: malformed MOVE count: 99999999999999999999
 MOVE "RELATIVE" 99999999999999999999 c	ERR 42601 unsupported SQL syntax: malformed MOVE count: 99999999999999999999	ERR 42601 unsupported SQL syntax: malformed MOVE count: 99999999999999999999
 MOVE "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
+MOVE "current_date"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK current_date Forward(Rows(1))
+MOVE "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(Rows(1))
+MOVE "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(Rows(1))
 MOVE "next" FROM c /* k */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "next" FROM c ;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "next" FROM c;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE "next" FROM c; x	ERR 42601 unsupported SQL syntax: unsupported clause after MOVE statement	ERR 42601 unsupported SQL syntax: unsupported clause after MOVE statement
 MOVE "next" FROM c;;	ERR 42601 unsupported SQL syntax: unsupported clause after MOVE statement	ERR 42601 unsupported SQL syntax: unsupported clause after MOVE statement
-MOVE "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE $1	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 MOVE $1 c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 MOVE +1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
@@ -2653,7 +2658,7 @@ MOVE -- k\n10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 1.
 MOVE -- k\n5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 MOVE -- k\nFROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE -- k\nNEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-MOVE -- k\nNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE -- k\nNEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE -- k\nNEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE -- k\nNEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE -- k\nc	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
@@ -2710,7 +2715,7 @@ MOVE /* k */ 10001 c	ERR 22000 invalid input: LIMIT 10001 out of range (must be 
 MOVE /* k */ 5 c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(5))
 MOVE /* k */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE /* k */ NEXT	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK NEXT Forward(Rows(1))
-MOVE /* k */ NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE /* k */ NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE /* k */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE /* k */ NEXT c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE /* k */ c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
@@ -2880,9 +2885,9 @@ MOVE ALL "IN" c	OK c Forward(All)	OK c Forward(All)
 MOVE ALL "IN" in	OK in Forward(All)	OK in Forward(All)
 MOVE ALL "IN" next	OK next Forward(All)	OK next Forward(All)
 MOVE ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+MOVE ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(All)
+MOVE ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE ALL FROM "c"	OK c Forward(All)	OK c Forward(All)
 MOVE ALL FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -2912,9 +2917,9 @@ MOVE BACKWARD "ALL" "IN" c	OK c Backward(All)	OK c Backward(All)
 MOVE BACKWARD "ALL" "IN" in	OK in Backward(All)	OK in Backward(All)
 MOVE BACKWARD "ALL" "IN" next	OK next Backward(All)	OK next Backward(All)
 MOVE BACKWARD "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE BACKWARD "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE BACKWARD "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE BACKWARD "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE BACKWARD "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
+MOVE BACKWARD "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Backward(All)
+MOVE BACKWARD "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 MOVE BACKWARD "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE BACKWARD "ALL" FROM "c"	OK c Backward(All)	OK c Backward(All)
 MOVE BACKWARD "ALL" FROM "in"	OK in Backward(All)	OK in Backward(All)
@@ -2932,9 +2937,9 @@ MOVE BACKWARD "ALL" IN c	OK c Backward(All)	OK c Backward(All)
 MOVE BACKWARD "ALL" IN in	OK in Backward(All)	OK in Backward(All)
 MOVE BACKWARD "ALL" IN next	OK next Backward(All)	OK next Backward(All)
 MOVE BACKWARD "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE BACKWARD "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE BACKWARD "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
 MOVE BACKWARD "ALL" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE BACKWARD "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE BACKWARD "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 MOVE BACKWARD "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE BACKWARD "IN" "c"	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE BACKWARD "IN" "in"	OK in Backward(Rows(1))	OK in Backward(Rows(1))
@@ -2944,9 +2949,9 @@ MOVE BACKWARD "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE BACKWARD "IN" in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 MOVE BACKWARD "IN" next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 MOVE BACKWARD "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE BACKWARD "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE BACKWARD "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE BACKWARD "next"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+MOVE BACKWARD "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Backward(Rows(1))
+MOVE BACKWARD "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Backward(Rows(1))
+MOVE BACKWARD "next"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK next Backward(Rows(1))
 MOVE BACKWARD +1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE BACKWARD +1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE BACKWARD +1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
@@ -3004,9 +3009,9 @@ MOVE BACKWARD ALL "IN" c	OK c Backward(All)	OK c Backward(All)
 MOVE BACKWARD ALL "IN" in	OK in Backward(All)	OK in Backward(All)
 MOVE BACKWARD ALL "IN" next	OK next Backward(All)	OK next Backward(All)
 MOVE BACKWARD ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE BACKWARD ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE BACKWARD ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE BACKWARD ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE BACKWARD ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(All)
+MOVE BACKWARD ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Backward(All)
+MOVE BACKWARD ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(All)
 MOVE BACKWARD ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE BACKWARD ALL FROM "c"	OK c Backward(All)	OK c Backward(All)
 MOVE BACKWARD ALL FROM "in"	OK in Backward(All)	OK in Backward(All)
@@ -3056,9 +3061,9 @@ MOVE FIRST "IN" c	OK c Absolute(1)	OK c Absolute(1)
 MOVE FIRST "IN" in	OK in Absolute(1)	OK in Absolute(1)
 MOVE FIRST "IN" next	OK next Absolute(1)	OK next Absolute(1)
 MOVE FIRST "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE FIRST "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE FIRST "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE FIRST "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE FIRST "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(1)
+MOVE FIRST "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Absolute(1)
+MOVE FIRST "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(1)
 MOVE FIRST FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE FIRST FROM "c"	OK c Absolute(1)	OK c Absolute(1)
 MOVE FIRST FROM "in"	OK in Absolute(1)	OK in Absolute(1)
@@ -3089,9 +3094,9 @@ MOVE FORWARD "ALL" "IN" c	OK c Forward(All)	OK c Forward(All)
 MOVE FORWARD "ALL" "IN" in	OK in Forward(All)	OK in Forward(All)
 MOVE FORWARD "ALL" "IN" next	OK next Forward(All)	OK next Forward(All)
 MOVE FORWARD "ALL" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE FORWARD "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE FORWARD "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE FORWARD "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE FORWARD "ALL" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+MOVE FORWARD "ALL" "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(All)
+MOVE FORWARD "ALL" "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE FORWARD "ALL" FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE FORWARD "ALL" FROM "c"	OK c Forward(All)	OK c Forward(All)
 MOVE FORWARD "ALL" FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -3109,9 +3114,9 @@ MOVE FORWARD "ALL" IN c	OK c Forward(All)	OK c Forward(All)
 MOVE FORWARD "ALL" IN in	OK in Forward(All)	OK in Forward(All)
 MOVE FORWARD "ALL" IN next	OK next Forward(All)	OK next Forward(All)
 MOVE FORWARD "ALL" all	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE FORWARD "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE FORWARD "ALL" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
 MOVE FORWARD "ALL" in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE FORWARD "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE FORWARD "ALL" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE FORWARD "IN" "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE FORWARD "IN" "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE FORWARD "IN" "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
@@ -3121,9 +3126,9 @@ MOVE FORWARD "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE FORWARD "IN" in	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 MOVE FORWARD "IN" next	OK next Forward(Rows(1))	OK next Forward(Rows(1))
 MOVE FORWARD "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE FORWARD "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE FORWARD "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE FORWARD "next"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+MOVE FORWARD "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
+MOVE FORWARD "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(Rows(1))
+MOVE FORWARD "next"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK next Forward(Rows(1))
 MOVE FORWARD +1 "IN" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE FORWARD +1 FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE FORWARD +1 IN c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
@@ -3181,9 +3186,9 @@ MOVE FORWARD ALL "IN" c	OK c Forward(All)	OK c Forward(All)
 MOVE FORWARD ALL "IN" in	OK in Forward(All)	OK in Forward(All)
 MOVE FORWARD ALL "IN" next	OK next Forward(All)	OK next Forward(All)
 MOVE FORWARD ALL "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE FORWARD ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE FORWARD ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE FORWARD ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE FORWARD ALL "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(All)
+MOVE FORWARD ALL "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(All)
+MOVE FORWARD ALL "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(All)
 MOVE FORWARD ALL FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE FORWARD ALL FROM "c"	OK c Forward(All)	OK c Forward(All)
 MOVE FORWARD ALL FROM "in"	OK in Forward(All)	OK in Forward(All)
@@ -3281,9 +3286,9 @@ MOVE LAST "IN" c	OK c Absolute(-1)	OK c Absolute(-1)
 MOVE LAST "IN" in	OK in Absolute(-1)	OK in Absolute(-1)
 MOVE LAST "IN" next	OK next Absolute(-1)	OK next Absolute(-1)
 MOVE LAST "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE LAST "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE LAST "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE LAST "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE LAST "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Absolute(-1)
+MOVE LAST "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Absolute(-1)
+MOVE LAST "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Absolute(-1)
 MOVE LAST FROM "all"	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name	ERR 42601 unsupported SQL syntax: ALL is not allowed as a cursor name
 MOVE LAST FROM "c"	OK c Absolute(-1)	OK c Absolute(-1)
 MOVE LAST FROM "in"	OK in Absolute(-1)	OK in Absolute(-1)
@@ -3346,15 +3351,15 @@ MOVE NEXT "NEXT" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 426
 MOVE NEXT "NEXT" in	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE NEXT "NEXT" next	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE NEXT "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE NEXT "c" /* k */	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE NEXT "c" ;	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE NEXT "c";	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE NEXT "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
+MOVE NEXT "c" /* k */	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
+MOVE NEXT "c" ;	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
+MOVE NEXT "c";	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE NEXT "c"; x	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE NEXT "c";;	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE NEXT "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
+MOVE NEXT "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Forward(Rows(1))
 MOVE NEXT "in" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
-MOVE NEXT "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE NEXT "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(Rows(1))
 MOVE NEXT $1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE NEXT /* " */ c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 MOVE NEXT /* " */ in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
@@ -3509,9 +3514,9 @@ MOVE PRIOR "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE PRIOR "IN" in	OK in Backward(Rows(1))	OK in Backward(Rows(1))
 MOVE PRIOR "IN" next	OK next Backward(Rows(1))	OK next Backward(Rows(1))
 MOVE PRIOR "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE PRIOR "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
-MOVE PRIOR "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-MOVE PRIOR "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+MOVE PRIOR "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Backward(Rows(1))
+MOVE PRIOR "in"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK in Backward(Rows(1))
+MOVE PRIOR "next"	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Backward(Rows(1))
 MOVE PRIOR 1 "IN" "all"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE PRIOR 1 "IN" "c"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
 MOVE PRIOR 1 "IN" "in"	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
@@ -3643,8 +3648,8 @@ MOVE c;;	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 un
 MOVE in	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 MOVE next	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK next Forward(Rows(1))
 fetch	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-fetch "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
-fetch "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+fetch "c"	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward(Rows(1))
+fetch "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 fetch $1	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 fetch $1 c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 fetch -1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
@@ -3677,8 +3682,8 @@ fetch c	ERR 42601 unsupported SQL syntax: malformed FETCH statement	OK c Forward
 fetch c d	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 fetch in	ERR 42601 unsupported SQL syntax: malformed FETCH statement	ERR 42601 unsupported SQL syntax: malformed FETCH statement
 move	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-move "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
-move "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN
+move "c"	ERR 42601 unsupported SQL syntax: malformed MOVE statement	OK c Forward(Rows(1))
+move "next" c	ERR 42601 unsupported SQL syntax: expected FROM or IN	OK c Forward(Rows(1))
 move $1	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 move $1 c	ERR 42601 unsupported SQL syntax: malformed MOVE statement	ERR 42601 unsupported SQL syntax: malformed MOVE statement
 move -1	ERR 42601 unsupported SQL syntax: expected FROM or IN	ERR 42601 unsupported SQL syntax: expected FROM or IN

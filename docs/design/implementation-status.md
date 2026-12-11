@@ -3695,3 +3695,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: `core/plpgsql_trigger_host.rs` に `ViewInsert`／`ViewUpdate`／`ViewDelete` の腕と `execute_trigger_view_*` を足し、`run_view_write` の枠で基表形へ書き換えて既存の `execute_trigger_*` へ流す。DDL を積んだ Tx は重ね見の `body_view_writes`（`sql/txn_overlay.rs`）で、セッション経路より狭い条件のときだけ受理する。`core.rs` に `prepare_view_insert` を切り出した（挙動不変）。設計は `plpgsql-subset.md` の「Issue #4228 追記」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql4228_trigger_body_view_write`（autocommit・明示 Tx の DDL 前後・COMMIT／ROLLBACK のオラクル一致、閉じる形、`WITH CHECK OPTION`、`EXCEPTION`）、`sql4228_tenants`（3 テナント・束縛ロール）、`sql3974_rejections` の受理側への書き換え。
 - 対象外: 本体の `nextval`・`setval`（#3763）。INSTEAD OF つきビューへの本体からの書き込み（対応しない。理由は設計記録）。
+
+### Issue #3614: FETCH／MOVE の引用付き識別子を区切り語なしでも受理する（WIRE-27・WIRE-15 のポインタ）
+
+- 内容: `sql::cursor::insert_omitted_delimiter` を、字句解析が返す引用付きトークンの位置（#3617。再解析なし）で末尾の引用付きトークンを常にカーソル名として扱って判定し、`FROM` を補った列が区切り語必須の解析で受理されるときだけ補う形に変えた（区切り語必須の解析は不変）。テストは `sql::cursor::motion_parity`（`testdata/fetch_move_main_parity.tsv` は結果の列と手書き行だけ更新。main の列は既存行で不変）、`sql_cursor_pg17_parity`・`sql_cursor`・`wire15_cursor`。引用付きの向き語・文頭語の形の PG17 実測は未実施。対象外: 予約語の綴りのカーソル名（#3615）、main 列の採取手順の固定（#3618）、引用なしの大文字カーソル名の畳み込み（既存の識別子契約により対応しない）。
