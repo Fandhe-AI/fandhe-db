@@ -13066,7 +13066,10 @@ impl EngineCore {
                 detail: "internal error".to_string(),
             }
         })?;
-        crate::sql::set_constraints::resolve_target(&read, session, ctx.tenant_id(), v)
+        let tenant = ctx.tenant_id();
+        crate::sql::set_constraints::resolve_target(&read, session, tenant, v, &|id| {
+            self.check_schema_usage_for_in_txn(&read, tenant, session, id)
+        })
     }
 
     /// `Active` な Tx の `SET CONSTRAINTS`（Issue #4242）。名前は呼び出し元テナントの範囲で、同じ Tx の DDL が
@@ -13080,12 +13083,19 @@ impl EngineCore {
         v: &crate::sql::set_constraints::ValidatedSetConstraints,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::transaction::TxnReadSource;
+        // 上限超過の Tx にカタログ走査をさせないため、解決より先に文数・持続時間を検査する。
+        txn.check_set_constraints_limits()?;
+        let tenant = ctx.tenant_id();
         let target = match txn.read_source()? {
             TxnReadSource::BeginSnapshot(snap) => {
-                crate::sql::set_constraints::resolve_target(snap, session, ctx.tenant_id(), v)?
+                crate::sql::set_constraints::resolve_target(snap, session, tenant, v, &|id| {
+                    self.check_schema_usage_for_in_txn(snap, tenant, session, id)
+                })?
             }
             TxnReadSource::Writer(w) => {
-                crate::sql::set_constraints::resolve_target(w, session, ctx.tenant_id(), v)?
+                crate::sql::set_constraints::resolve_target(w, session, tenant, v, &|id| {
+                    self.check_schema_usage_for_in_txn(w, tenant, session, id)
+                })?
             }
             TxnReadSource::Committed => self.resolve_set_constraints_committed(ctx, session, v)?,
         };

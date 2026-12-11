@@ -609,6 +609,20 @@ impl ConstraintModes {
         next
     }
 
+    /// 表の改名で子表の内部キーが変わるとき、個別指定の鍵を新しいキーへ移す（移さないと宣言どおりへ戻る）。
+    pub(crate) fn rename_child_key(&mut self, old_key: &str, new_key: &str) {
+        let moved: Vec<((String, String), bool)> = self
+            .overrides
+            .iter()
+            .filter(|((t, _), _)| t == old_key)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for ((t, fk), v) in moved {
+            self.overrides.remove(&(t, fk.clone()));
+            self.overrides.insert((new_key.to_string(), fk), v);
+        }
+    }
+
     pub(crate) fn deferred_ever(&self) -> bool {
         self.deferred_ever
     }

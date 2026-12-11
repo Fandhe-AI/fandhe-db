@@ -333,7 +333,7 @@ v9 対応が前提）の両方について、COMMIT 直前の事後状態を全�
 
 `SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }` で、`DEFERRABLE` な FK の
 検査時点を明示トランザクションの中で切り替える。対応ビヘイビア: TABLE-17・TABLE-21・SQL-31・SQL-69
-（ポインタのみ。spec 側の TABLE-21 は本機能を対象外と記述しており、改訂は spec リポ側の課題）。
+（ポインタのみ。spec 側との整合の確認・改訂は spec リポ側の課題）。
 
 - **状態**: `ActiveTxn.constraint_modes`（`constraint::ConstraintModes`）が唯一の正。`ALL` の指定、
   `(子表の内部キー, FK 名)` ごとの個別指定、`DEFERRED` を 1 度でも受理したかの印 `deferred_ever`

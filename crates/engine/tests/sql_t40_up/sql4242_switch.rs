@@ -1089,13 +1089,105 @@ fn inside_a_do_block_it_is_not_a_silent_no_op() {
             &mut txn,
             "DO $$ BEGIN SET CONSTRAINTS ALL DEFERRED; END $$",
         );
-        if r == "OK" {
-            // 受理した場合は後続の文に効く（no-op ではない）。
-            assert_eq!(
-                run(&core, e, "alice", &mut s, &mut txn, &child("ci", 1)),
-                "OK"
-            );
-        }
+        // `DO` の本体は Tx の指定を変えられない（黙って成功させない）。
+        assert_eq!(r, "0A000");
         tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    });
+}
+
+/// `SET CONSTRAINTS` は表の改名後も個別指定を保つ（宣言へ戻らず、文末で検査される）。
+#[test]
+fn an_immediate_override_survives_a_table_rename() {
+    both(|e| {
+        fixture!("rename-override", core, s, txn);
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        assert_eq!(
+            run(
+                &core,
+                e,
+                "alice",
+                &mut s,
+                &mut txn,
+                "SET CONSTRAINTS cd_fk IMMEDIATE"
+            ),
+            "OK"
+        );
+        assert_eq!(
+            run(
+                &core,
+                e,
+                "alice",
+                &mut s,
+                &mut txn,
+                "ALTER TABLE cd RENAME TO cd_moved"
+            ),
+            "OK"
+        );
+        assert_eq!(
+            run(&core, e, "alice", &mut s, &mut txn, &child("cd_moved", 1)),
+            "23503"
+        );
+    });
+}
+
+/// SCHEMA の USAGE が無い主体は、修飾名では `42501`、未修飾名の探索では当該 SCHEMA を飛ばす。
+#[test]
+fn schema_usage_is_required_to_resolve_a_constraint_name() {
+    use super::sql4039_common::{member, owner, run as prep, world};
+    let (core, _guard) = world("sql4242-usage", false);
+    let mut o = owner(0);
+    for q in [
+        "CREATE TABLE s.par (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE s.chd (id BIGINT, pid BIGINT, CONSTRAINT chd_fk FOREIGN KEY (pid) REFERENCES s.par (id) DEFERRABLE)",
+    ] {
+        prep(&core, "alice", &mut o, q);
+    }
+    both(|e| {
+        let mut m = member(0);
+        assert!(m.bind_resolution_tenant("alice"));
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut m, &mut txn, "BEGIN");
+        assert_eq!(
+            run(
+                &core,
+                e,
+                "alice",
+                &mut m,
+                &mut txn,
+                "SET CONSTRAINTS s.chd_fk DEFERRED"
+            ),
+            "42501"
+        );
+        let mut m = member(0);
+        assert!(m.bind_resolution_tenant("alice"));
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut m, &mut txn, "BEGIN");
+        assert_eq!(
+            run(
+                &core,
+                e,
+                "alice",
+                &mut m,
+                &mut txn,
+                "SET CONSTRAINTS ALL DEFERRED"
+            ),
+            "OK"
+        );
+        let mut m = member(0);
+        assert!(m.bind_resolution_tenant("alice"));
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut m, &mut txn, "BEGIN");
+        tx_ok(&core, "alice", &mut m, &mut txn, "SET search_path = s");
+        assert_eq!(
+            run(
+                &core,
+                e,
+                "alice",
+                &mut m,
+                &mut txn,
+                "SET CONSTRAINTS chd_fk DEFERRED"
+            ),
+            "42704"
+        );
     });
 }

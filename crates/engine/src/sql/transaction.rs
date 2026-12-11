@@ -2167,6 +2167,19 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
+    /// 表の改名（`RENAME TO`）で子表の内部キーが変わったとき、`SET CONSTRAINTS` の個別指定を新しいキーへ移す。
+    pub(crate) fn rename_constraint_mode_keys(&mut self, old_key: &str, new_key: &str) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.constraint_modes.rename_child_key(old_key, new_key);
+            Self::sync_constraint_modes(active);
+        }
+    }
+
+    /// `SET CONSTRAINTS` の文数・持続時間の上限検査（名前解決のカタログ走査より先に呼ぶ。1 文として計上する）。
+    pub(crate) fn check_set_constraints_limits(&mut self) -> Result<(), SqlSurfaceError> {
+        self.check_statement_limits(None)
+    }
+
     /// `SET CONSTRAINTS` の適用（TABLE-17・TABLE-21、Issue #4242）。`target` は呼び出し元テナントの範囲で
     /// 解決済み（`sql::set_constraints::resolve_target`）。
     ///
@@ -2180,7 +2193,6 @@ impl<'e> SessionTransaction<'e> {
         target: &crate::constraint::ConstraintTarget,
         deferred: bool,
     ) -> Result<(), SqlSurfaceError> {
-        self.check_statement_limits(None)?;
         let TxnState::Active(active) = &mut self.state else {
             return Err(internal_error());
         };

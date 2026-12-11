@@ -117,6 +117,7 @@ pub(crate) fn resolve_target(
     session: &SessionState,
     tenant_id: &str,
     v: &ValidatedSetConstraints,
+    check_usage: &dyn Fn(u64) -> Result<(), SqlSurfaceError>,
 ) -> Result<ConstraintTarget, SqlSurfaceError> {
     let Some(names) = &v.names else {
         return Ok(ConstraintTarget::All);
@@ -141,6 +142,10 @@ pub(crate) fn resolve_target(
                 .map_err(crate::catalog::table_lookup_error)?
                 .map(Some)
         };
+        // 解決した SCHEMA の USAGE（自テナント内の解決の後で見る。不在・他テナントは先に `None`）。
+        if let Some(Some(sid)) = id {
+            check_usage(sid)?;
+        }
         if let Some(found) = id {
             by_schema_name.insert(name, found);
         }
@@ -148,10 +153,15 @@ pub(crate) fn resolve_target(
     };
     for elem in session.search_path().elems() {
         if let Some(n) = crate::sql::search_path::expand_elem(session, elem) {
-            if let Some(id) = lookup_schema(&n)? {
-                if !path.contains(&id) {
-                    path.push(id);
+            // USAGE の無い SCHEMA は探索から黙って飛ばす（修飾名の指定だけが `42501`）。
+            match lookup_schema(&n) {
+                Ok(Some(id)) => {
+                    if !path.contains(&id) {
+                        path.push(id);
+                    }
                 }
+                Ok(None) | Err(SqlSurfaceError::InsufficientPrivilege) => {}
+                Err(e) => return Err(e),
             }
         }
     }

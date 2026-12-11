@@ -2770,6 +2770,15 @@ impl EngineCore {
                     // 全アクションが冪等な no-op（`ADD COLUMN IF NOT EXISTS` の既存列等）は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
+                if changed {
+                    if let crate::sql::allowlist::ValidatedAlterTable::RenameTable(r) = stmt {
+                        // `SET CONSTRAINTS` の個別指定は子表の内部キーで引くため、改名先のキーへ移す。
+                        let new_key =
+                            crate::catalog::namespace::sibling_key(table_name, &r.new_table_name)
+                                .map_err(|_| internal())?;
+                        txn.rename_constraint_mode_keys(table_name, &new_key);
+                    }
+                }
                 // `RENAME COLUMN` と、結線していない形の `RENAME TO` は、DROP の後と同じく後続の非 DDL 文を拒否する。権限ゲート
                 // （表・列の ACL）・ビュー展開・`search_path` は確定済みカタログを名前で読むため、名前の入れ替えで古い ACL のまま
                 // 別の表・列の行を読む fail-open を作らない（SQL-80・Issue #3552。受け皿は #3533）。結線した形（public の表の

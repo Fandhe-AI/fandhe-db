@@ -229,6 +229,7 @@ fn create_table_rejects_missing_view_and_index_targets() {
 }
 
 #[test]
+// intentional: docs/design/foreign-key.md
 fn create_table_rejects_unsupported_foreign_key_shapes_with_42601() {
     let (core, path) = new_core("fk-ddl-42601");
     let _guard = CleanupGuard(path);
