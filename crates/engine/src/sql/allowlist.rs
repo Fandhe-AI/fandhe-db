@@ -25799,14 +25799,62 @@ fn build_set_distinct_on_branch(
     Ok(scan)
 }
 
-/// 直前トークンが式・表名・別名の末尾か（末尾の `OFFSET`／`FETCH` 句の開始位置の判定用）。
-/// `AS`・`,`・`.`・演算子・`FROM`／`WHERE`／`AND` の直後は識別子位置なので偽。
+/// 直後に項（式・表参照）を要求する語。lexer はこれらも [`Token::Ident`] にするため、直前がこれらの
+/// ときは項が未完で、次の `offset`／`fetch` は列名（識別子）になる。
+const OPERAND_EXPECTING_WORDS: &[&str] = &[
+    "AS", "NOT", "AND", "OR", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "SIMILAR", "WHEN", "THEN",
+    "ELSE", "CASE", "DISTINCT", "ON", "USING", "BY", "ALL", "ANY", "SOME", "EXISTS", "COLLATE",
+    "ESCAPE", "WHERE", "HAVING", "JOIN", "LATERAL", "TO",
+];
+
+/// 直前トークンが式・表名・別名の項を完結させているか。演算子・区切り・上の語の直後は未完で偽。
+/// 引用付き・修飾付きの項（`Token::QualifiedIdent`・`QuotedBoolWord`・`QuotedNull`・`Param`）も真。
 fn ends_operand(t: &Token) -> bool {
     match t {
-        Token::Ident(n) => !n.eq_ignore_ascii_case("AS"),
-        Token::Number(_) | Token::StringLiteral(_) => true,
+        Token::Ident(n) => !OPERAND_EXPECTING_WORDS
+            .iter()
+            .any(|k| n.eq_ignore_ascii_case(k)),
+        Token::Number(_)
+        | Token::StringLiteral(_)
+        | Token::Param(_)
+        | Token::QualifiedIdent { .. }
+        | Token::QuotedBoolWord(_)
+        | Token::QuotedNull(_) => true,
         Token::Punct(c) => matches!(c, ')' | ']'),
         _ => false,
+    }
+}
+
+/// `tokens[i]`（識別子 `OFFSET`／`FETCH`）が、括弧なしの枝の末尾に置かれた句の開始位置か。
+/// 非予約語として列名にもなるため、直前だけでなく構文上の位置の両側で判定する。
+/// - 直前: 項が完結している（[`ends_operand`]）。演算子・`NOT`・`OR` などの直後は列名。
+/// - 直後: `OFFSET` は式の開始（数値・`$n`・`(`・符号）、`FETCH` は `FIRST`／`NEXT`。
+///   `offset = 2` や `offset > 3` のように演算子が続く形は列名。
+///
+/// どちらかが曖昧なら偽（枝を切らず通常経路に任せる）。偽陰性は枝内の句として
+/// `42601` で拒否される（句を黙って落とす受理にならない）。
+fn starts_trailing_clause(tokens: &[Token], i: usize) -> bool {
+    let Some(Token::Ident(name)) = tokens.get(i) else {
+        return false;
+    };
+    let prev_ends = i
+        .checked_sub(1)
+        .and_then(|j| tokens.get(j))
+        .is_some_and(ends_operand);
+    if !prev_ends {
+        return false;
+    }
+    let next = tokens.get(i.saturating_add(1));
+    if name.eq_ignore_ascii_case("OFFSET") {
+        matches!(
+            next,
+            Some(Token::Number(_) | Token::Param(_) | Token::Punct('(' | '+' | '-'))
+        )
+    } else if name.eq_ignore_ascii_case("FETCH") {
+        matches!(next, Some(Token::Ident(n))
+            if n.eq_ignore_ascii_case("FIRST") || n.eq_ignore_ascii_case("NEXT"))
+    } else {
+        false
     }
 }
 
@@ -25833,15 +25881,11 @@ fn set_branch_end(tokens: &[Token], start: usize) -> usize {
                 depth -= 1;
             }
             Token::Keyword(Keyword::From) if depth == 0 => seen_from = true,
-            Token::Ident(name)
+            Token::Ident(_)
                 if depth == 0
                     && distinct_on_branch
                     && seen_from
-                    && (name.eq_ignore_ascii_case("OFFSET")
-                        || name.eq_ignore_ascii_case("FETCH"))
-                    && i.checked_sub(1)
-                        .and_then(|j| tokens.get(j))
-                        .is_some_and(ends_operand) =>
+                    && starts_trailing_clause(tokens, i) =>
             {
                 return i;
             }
@@ -49002,4 +49046,68 @@ pub(crate) fn where_tail_tokens(tokens: &[Token]) -> Vec<Token> {
         }
     }
     Vec::new()
+}
+
+/// [`set_branch_end`] が DISTINCT ON の枝で、末尾の句としての `OFFSET`／`FETCH` だけを枝の終端に
+/// し、列名としての `offset`／`fetch` では切らないことの確認（Issue #3558）。
+#[cfg(test)]
+mod set_branch_end_tests {
+    use super::*;
+
+    /// 枝（`SELECT` 先頭）の終端位置にあるトークン数と、全トークン数を返す。
+    fn cut(sql: &str) -> (usize, usize) {
+        let tokens = lexer::tokenize(sql).expect("tokenize");
+        (set_branch_end(&tokens, 0), tokens.len())
+    }
+
+    const HEAD: &str = "SELECT DISTINCT ON (grp) grp FROM dv";
+
+    #[test]
+    fn column_named_offset_or_fetch_does_not_end_the_branch() {
+        for tail in [
+            "WHERE NOT offset = 'a'",
+            "WHERE id = 1 OR offset = 2",
+            "WHERE id = 1 AND offset > 2",
+            "WHERE id = 1 OR NOT fetch = 2",
+            "WHERE x IS NOT NULL AND offset = 1",
+            "WHERE x BETWEEN 1 AND offset",
+            "WHERE offset = 1",
+            "WHERE fetch IS NULL",
+            "WHERE CASE WHEN offset = 1 THEN fetch ELSE 2 END = 3",
+        ] {
+            let sql = format!("{HEAD} {tail} UNION ALL SELECT grp FROM dw");
+            let tokens = lexer::tokenize(&sql).expect("tokenize");
+            let end = set_branch_end(&tokens, 0);
+            assert!(
+                matches!(tokens.get(end), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("UNION")),
+                "{sql}: cut at {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_clause_ends_the_branch_after_any_operand_form() {
+        for tail in [
+            "WHERE id = 1 OFFSET 1",
+            "WHERE id = dv.id OFFSET 1",
+            "WHERE id = dv.offset OFFSET 1",
+            "WHERE id = 1 AND flag = \"true\" OFFSET 1",
+            "WHERE name = 'x' OFFSET 2 ROWS",
+            "WHERE (id = 1) OFFSET (1)",
+            "WHERE id = 1 FETCH FIRST 1 ROWS ONLY",
+            "WHERE id = dv.id FETCH NEXT 2 ROWS ONLY",
+            "OFFSET 1",
+            "AS t OFFSET 1",
+        ] {
+            let sql = format!("{HEAD} {tail}");
+            let (end, len) = cut(&sql);
+            assert!(end < len, "{sql}: branch was not cut");
+            let tokens = lexer::tokenize(&sql).expect("tokenize");
+            assert!(
+                matches!(tokens.get(end), Some(Token::Ident(n))
+                    if n.eq_ignore_ascii_case("OFFSET") || n.eq_ignore_ascii_case("FETCH")),
+                "{sql}: cut at {end}"
+            );
+        }
+    }
 }

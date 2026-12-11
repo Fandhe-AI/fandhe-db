@@ -116,6 +116,7 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 | JOIN | 構文段が ON キー（列参照・出力位置）を `ValidatedJoin::distinct_on` に保持。集計形との併用は `0A000` | 束縛段が `ORDER BY` と同じ解決器（`bind_plain_order_key`）で `(rel, pos, fallbacks)` の同一性を比べ、実効キーを組む。実行段が整列後に `dedup_sorted_prefix` で先頭 `k` キーの先頭タプルだけを残す |
 | FROM なし | ON キーを検証し、`DISTINCT ON (...)` を除いた定数式 SELECT として扱う | 0 行か 1 行のため重複排除は恒等 |
 
+- 括弧なしの枝の末尾 `OFFSET`／`FETCH` は集合演算全体に掛かるため、`set_branch_end` が枝の終端にする。両語は非予約語で列名にもなるうえ、`NOT`・`OR`・`IS` などの語も `Token::Ident` なので、直前の語だけでは決めず構文上の位置の両側で判定する（`starts_trailing_clause`）。直前が項を完結している（修飾列・引用付き語・パラメータ・`)` を含む。演算子・`NOT`・`AND`・`OR` などの直後は未完）ことと、直後が句の引数の開始（`OFFSET` は数値・`$n`・`(`・符号、`FETCH` は `FIRST`／`NEXT`）であることの両方を満たすときだけ句とする。曖昧なら枝を切らず通常経路に任せる（枝内の句は `42601` で拒否され、句を黙って落とす受理にならない）
 - JOIN の代表は、実効キーが等しいグループの中で、結合直後の決定的なタプル順（安定ソート前の順）で最初の可視タプル。PostgreSQL は `ORDER BY` で決まらない同点の代表を定めないため、PostgreSQL が返しうる結果の 1 つを決定的に選ぶ。`sort_unstable*` は使わない
 - JOIN の `LIMIT` 省略時の上限（`54000`）は並べ替え前の件数ではなく、重複排除後のグループ数に掛かる。最終段の早期中断（`final_stop_of`）は `DISTINCT ON` では使わない。キー値の抽出は確保前に `JoinBudget` へ計上する
 - 集合演算の枝・CTE の上限も可視行ではなくグループ数に掛かる（経路 (B) の契約。§5）

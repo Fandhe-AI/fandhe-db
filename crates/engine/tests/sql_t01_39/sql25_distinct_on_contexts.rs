@@ -100,6 +100,37 @@ fn build(label: &str, rows: &[Truth], cap: Option<usize>) -> (EngineCore, Cleanu
             .expect("insert row");
         }
     }
+    // 予約語と同名の列を持つ表 `kw`（列名 `offset`・`fetch` の回帰用）。
+    storage
+        .create_table(&TableSchema::new(
+            "kw",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(DIM as u32), false),
+                ColumnDef::new("grp", ColumnType::Text, true),
+                ColumnDef::new("offset", ColumnType::Text, false),
+                ColumnDef::new("fetch", ColumnType::Text, false),
+            ],
+        ))
+        .expect("create kw");
+    for (n, (tenant, id, vis, grp)) in rows.iter().enumerate() {
+        engine::tenant::insert_typed_row(
+            &storage,
+            "kw",
+            &ctx_for(tenant, true),
+            *id,
+            *vis,
+            &[
+                Value::Vector(vec![0.0f32; DIM]),
+                grp.map(|g| Value::Text(g.to_string()))
+                    .unwrap_or(Value::Null),
+                Value::Text((*tenant).to_string()),
+                Value::Text(format!("t{id}")),
+            ],
+            &engine::recovery::required_op_id::OperationId::parse(&format!("op-kw-{n}"))
+                .expect("valid operation_id"),
+        )
+        .expect("insert kw row");
+    }
     let mut core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
     if let Some(cap) = cap {
         core = core.with_result_limits(ResultLimits::new(cap));
@@ -674,6 +705,76 @@ fn set_branch_alias_named_offset_or_fetch_is_accepted() {
             format!("SELECT DISTINCT ON (grp) grp AS {alias}, id, owner FROM dv UNION ALL {other}");
         assert!(!run(&core, &ctx, &sql).is_empty(), "{sql}");
     }
+}
+
+/// 列名としての `offset`／`fetch`（演算子・`NOT`・`OR` の直後・修飾列・引用付き）は枝の終端と
+/// 誤認されず、末尾の句としての `OFFSET`／`FETCH` は修飾列・引用付き識別子の直後でも集合演算全体に
+/// 掛かる（PostgreSQL 17 と同じ結果）。
+#[test]
+fn set_branch_offset_fetch_columns_vs_trailing_clauses() {
+    let (core, _g) = build("sql25-don-ctx-kw-columns", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let a = |g: Option<&str>, id: u64| (g.map(str::to_string), id, "tenant-a".to_string());
+    let mut distinct_part = vec![
+        a(Some("k"), 5),
+        a(Some("m"), 7),
+        a(Some("q"), 9),
+        a(None, 11),
+    ];
+    let other = "SELECT grp, id, owner FROM dv WHERE id = 5";
+    let mut expected = distinct_part.clone();
+    expected.push((Some("k".to_string()), 5, "tenant-a".to_string()));
+    expected.push((Some("k".to_string()), 5, "tenant-b".to_string()));
+    expected.sort();
+    distinct_part.sort();
+    let head = "SELECT DISTINCT ON (grp) grp, id";
+    // 列名として使う形（列は引用付きで PostgreSQL でも有効）。末尾の句は無いので全行が返る。
+    for left in [
+        format!("{head}, \"offset\" FROM kw WHERE NOT \"offset\" <> 'tenant-a'"),
+        format!("{head}, \"offset\" FROM kw WHERE id = 99 OR \"offset\" = 'tenant-a'"),
+        format!("{head}, \"offset\" FROM kw WHERE NOT \"fetch\" = 'x' AND \"offset\" = 'tenant-a'"),
+        format!("{head}, \"offset\" FROM kw WHERE \"offset\" = 'tenant-a'"),
+        format!("{head}, \"fetch\" FROM kw WHERE \"offset\" = 'tenant-a' AND \"fetch\" <> 'x'"),
+    ] {
+        for sql in [
+            format!("{left} UNION ALL {other}"),
+            format!("{other} UNION ALL {left}"),
+        ] {
+            if sql.contains("\"fetch\" FROM") {
+                // 第 3 列が `fetch`（`t<id>`）の枝は owner と値が異なるため件数だけ固定する。
+                assert_eq!(run(&core, &ctx, &sql).len(), expected.len(), "{sql}");
+            } else {
+                assert_eq!(sorted(run(&core, &ctx, &sql)), expected, "{sql}");
+            }
+        }
+    }
+    // 修飾列・引用付き識別子の直後の末尾 OFFSET／FETCH は集合演算全体に掛かる。
+    for (left, tail, drop) in [
+        (
+            format!("{head}, \"offset\" FROM kw WHERE id > 0 AND \"offset\" = 'tenant-a'"),
+            "OFFSET 1",
+            1,
+        ),
+        (
+            format!("{head}, \"offset\" FROM kw WHERE \"offset\" = 'tenant-a'"),
+            "OFFSET 2",
+            2,
+        ),
+        (
+            format!("{head}, \"offset\" FROM kw WHERE \"offset\" = 'tenant-a'"),
+            "OFFSET 1 ROWS",
+            1,
+        ),
+    ] {
+        let sql = format!("{other} UNION ALL {left} {tail}");
+        let got = run(&core, &ctx, &sql);
+        assert_eq!(got.len(), expected.len() - drop, "{sql}");
+        assert!(got.iter().all(|r| expected.contains(r)), "{sql}");
+    }
+    let sql = format!(
+        "{other} UNION ALL {head}, \"offset\" FROM kw WHERE \"offset\" = 'tenant-a' FETCH FIRST 2 ROWS ONLY"
+    );
+    assert_eq!(run(&core, &ctx, &sql).len(), 2, "{sql}");
 }
 
 /// `DECLARE CURSOR` の `WITH ... JOIN` 主クエリは DISTINCT ON の CTE 本文を `0A000` で拒否する。
