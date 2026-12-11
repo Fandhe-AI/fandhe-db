@@ -25,77 +25,77 @@ STASH="$(cd "${STASH}" && pwd)"
 
 labels=(); bins=(); harns=()
 while IFS=$'\t' read -r l b h rest; do
-  [[ -z "${l}" ]] && continue
-  [[ "${l}" =~ ^[a-z0-9_-]+$ ]] || { echo "invalid label: ${l}" >&2; exit 2; }
-  [[ "${b}" =~ ^[0-9a-f]{7}$ && "${h}" =~ ^[0-9a-f]{7}$ && -z "${rest}" ]] || { echo "invalid arm line: ${l}" >&2; exit 2; }
-  for x in "${labels[@]:-}"; do [[ "${x}" == "${l}" ]] && { echo "duplicate label: ${l}" >&2; exit 2; }; done
-  [[ -x "${STASH}/${b}/wire-server" && -f "${STASH}/${h}/src/scripts/crossdb_bench/run.py" ]] \
-    || { echo "not stashed: ${l}" >&2; exit 2; }
-  labels+=("${l}"); bins+=("${b}"); harns+=("${h}")
+    [[ -z "${l}" ]] && continue
+    [[ "${l}" =~ ^[a-z0-9_-]+$ ]] || { echo "invalid label: ${l}" >&2; exit 2; }
+    [[ "${b}" =~ ^[0-9a-f]{7}$ && "${h}" =~ ^[0-9a-f]{7}$ && -z "${rest}" ]] || { echo "invalid arm line: ${l}" >&2; exit 2; }
+    for x in "${labels[@]:-}"; do [[ "${x}" == "${l}" ]] && { echo "duplicate label: ${l}" >&2; exit 2; }; done
+    [[ -x "${STASH}/${b}/wire-server" && -f "${STASH}/${h}/src/scripts/crossdb_bench/run.py" ]] \
+        || { echo "not stashed: ${l}" >&2; exit 2; }
+    labels+=("${l}"); bins+=("${b}"); harns+=("${h}")
 done <"${ARMS}"
 [[ ${#labels[@]} -ge 2 ]] || { echo "at least 2 arms required" >&2; exit 2; }
 
 if [[ "${ROUND}" -eq 1 ]]; then
-  mkdir -p "$(dirname "${OUT}")"
-  mkdir "${OUT}" 2>/dev/null || { echo "out dir already exists or cannot be created: ${OUT}" >&2; exit 2; }
+    mkdir -p "$(dirname "${OUT}")"
+    mkdir "${OUT}" 2>/dev/null || { echo "out dir already exists or cannot be created: ${OUT}" >&2; exit 2; }
 else
-  [[ -d "${OUT}" ]] || { echo "out dir missing for round ${ROUND}: ${OUT}" >&2; exit 2; }
-  for l in "${labels[@]}"; do
-    [[ ! -e "${OUT}/${l}-run${ROUND}" ]] || { echo "round ${ROUND} already measured: ${l}" >&2; exit 2; }
-  done
+    [[ -d "${OUT}" ]] || { echo "out dir missing for round ${ROUND}: ${OUT}" >&2; exit 2; }
+    for l in "${labels[@]}"; do
+        [[ ! -e "${OUT}/${l}-run${ROUND}" ]] || { echo "round ${ROUND} already measured: ${l}" >&2; exit 2; }
+    done
 fi
 OUT="$(cd "${OUT}" && pwd)"
 LOG="${OUT}/loadavg.log"
 
 # 1 分平均。Linux は /proc/loadavg、macOS は `{ a b c }` の形を検証して取り出す
 load1() {
-  local raw f1 a f5 rest num='^[0-9]+(\.[0-9]+)?$'
-  if [[ -r /proc/loadavg ]]; then
-    read -r a rest </proc/loadavg
-  else
-    raw="$(LC_ALL=C sysctl -n vm.loadavg)" || { echo "sysctl vm.loadavg failed" >&2; exit 6; }
-    read -r f1 a _ _ f5 rest <<<"${raw}" || true
-    [[ "${f1}" == "{" && "${f5}" == "}" && -z "${rest}" ]] || { echo "unexpected vm.loadavg: ${raw}" >&2; exit 6; }
-  fi
-  [[ "${a}" =~ ${num} ]] || { echo "unexpected loadavg: ${a}" >&2; exit 6; }
-  printf '%s\n' "${a}"
+    local raw f1 a f5 rest num='^[0-9]+(\.[0-9]+)?$'
+    if [[ -r /proc/loadavg ]]; then
+        read -r a rest </proc/loadavg
+    else
+        raw="$(LC_ALL=C sysctl -n vm.loadavg)" || { echo "sysctl vm.loadavg failed" >&2; exit 6; }
+        read -r f1 a _ _ f5 rest <<<"${raw}" || true
+        [[ "${f1}" == "{" && "${f5}" == "}" && -z "${rest}" ]] || { echo "unexpected vm.loadavg: ${raw}" >&2; exit 6; }
+    fi
+    [[ "${a}" =~ ${num} ]] || { echo "unexpected loadavg: ${a}" >&2; exit 6; }
+    printf '%s\n' "${a}"
 }
 stamp() { echo "$(date -u +%FT%TZ) $1: $(uptime) | load1 $(load1)" >>"${LOG}"; }
 
 settled=0; waited=0
 while :; do
-  l1="$(load1)"
-  if awk -v a="${l1}" -v b="${SETTLE}" 'BEGIN { exit !(a + 0 < b + 0) }'; then settled=1; break; fi
-  [[ "${waited}" -ge "${MAXSEC}" ]] && break
-  sleep 15; waited=$((waited + 15))
+    l1="$(load1)"
+    if awk -v a="${l1}" -v b="${SETTLE}" 'BEGIN { exit !(a + 0 < b + 0) }'; then settled=1; break; fi
+    [[ "${waited}" -ge "${MAXSEC}" ]] && break
+    sleep 15; waited=$((waited + 15))
 done
 if [[ "${settled}" -ne 1 ]]; then
-  stamp "round ${ROUND} aborted: load1 ${l1} did not drop below ${SETTLE}"
-  echo "loadavg did not settle below ${SETTLE} (last: ${l1}); not measuring" >&2
-  exit 6
+    stamp "round ${ROUND} aborted: load1 ${l1} did not drop below ${SETTLE}"
+    echo "loadavg did not settle below ${SETTLE} (last: ${l1}); not measuring" >&2
+    exit 6
 fi
 stamp "round ${ROUND} start"
 
 order=("${!labels[@]}")
 if (( ROUND % 2 == 0 )); then
-  order=(); for (( i=${#labels[@]}-1; i>=0; i-- )); do order+=("${i}"); done
+    order=(); for (( i=${#labels[@]}-1; i>=0; i-- )); do order+=("${i}"); done
 fi
 for i in "${order[@]}"; do
-  l="${labels[i]}"; b="${STASH}/${bins[i]}"; h="${STASH}/${harns[i]}"
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "${tmp}"' EXIT
-  echo "${l}-run${ROUND}" >>"${OUT}/order.log"
-  stamp "before ${l}-run${ROUND}"
-  CROSSDB_SELF_BINARY="${b}/wire-server" CROSSDB_SELF_PORT="${PORT}" \
-    "${PY}" "${h}/src/scripts/crossdb_bench/run.py" --db self --config exact \
-      --rows-file "${b}/fx/docs25k.redb" --queries-file "${b}/fx/queries200.jsonl" \
-      --docs-file "${b}/fx/docs25k.jsonl" --out-dir "${tmp}/res" >"${tmp}/stdout.log" 2>&1 \
-    || { tail -30 "${tmp}/stdout.log" >&2; exit 5; }
-  stamp "after  ${l}-run${ROUND}"
-  mkdir "${OUT}/${l}-run${ROUND}"
-  cp "${tmp}/res/self_exact.json" "${OUT}/${l}-run${ROUND}/self_exact.json"
-  sed -e 's/[[:space:]]*$//' "${tmp}/stdout.log" >"${OUT}/${l}-run${ROUND}/stdout.log"
-  rm -rf "${tmp}"
+    l="${labels[i]}"; b="${STASH}/${bins[i]}"; h="${STASH}/${harns[i]}"
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "${tmp}"' EXIT
+    echo "${l}-run${ROUND}" >>"${OUT}/order.log"
+    stamp "before ${l}-run${ROUND}"
+    CROSSDB_SELF_BINARY="${b}/wire-server" CROSSDB_SELF_PORT="${PORT}" \
+        "${PY}" "${h}/src/scripts/crossdb_bench/run.py" --db self --config exact \
+            --rows-file "${b}/fx/docs25k.redb" --queries-file "${b}/fx/queries200.jsonl" \
+            --docs-file "${b}/fx/docs25k.jsonl" --out-dir "${tmp}/res" >"${tmp}/stdout.log" 2>&1 \
+        || { tail -30 "${tmp}/stdout.log" >&2; exit 5; }
+    stamp "after  ${l}-run${ROUND}"
+    mkdir "${OUT}/${l}-run${ROUND}"
+    cp "${tmp}/res/self_exact.json" "${OUT}/${l}-run${ROUND}/self_exact.json"
+    sed -e 's/[[:space:]]*$//' "${tmp}/stdout.log" >"${OUT}/${l}-run${ROUND}/stdout.log"
+    rm -rf "${tmp}"
 done
 stamp "round ${ROUND} end"
 echo "ROUND_DONE ${ROUND}"
