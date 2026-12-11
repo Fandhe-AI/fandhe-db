@@ -74,7 +74,18 @@ fn build(label: &str, rows: &[Truth], cap: Option<usize>) -> (EngineCore, Cleanu
     storage
         .create_table(&schema("ii", "owner"))
         .expect("create ii");
-    for (table, second) in [("dv", "owner"), ("dw", "tag")] {
+    // 項を待つ語と同じ綴りの表名（引用付きでだけ書ける）。
+    for name in ["on", "not"] {
+        storage
+            .create_table(&schema(name, "owner"))
+            .expect("create keyword-named table");
+    }
+    for (table, second) in [
+        ("dv", "owner"),
+        ("dw", "tag"),
+        ("on", "owner"),
+        ("not", "owner"),
+    ] {
         for (n, (tenant, id, vis, grp)) in rows.iter().enumerate() {
             let ctx = ctx_for(tenant, true);
             let second_value = if second == "owner" {
@@ -775,6 +786,33 @@ fn set_branch_offset_fetch_columns_vs_trailing_clauses() {
         "{other} UNION ALL {head}, \"offset\" FROM kw WHERE \"offset\" = 'tenant-a' FETCH FIRST 2 ROWS ONLY"
     );
     assert_eq!(run(&core, &ctx, &sql).len(), 2, "{sql}");
+}
+
+/// 項を待つ語と同じ綴りの引用付き表名の直後（別名は集合演算の枝では 42601 のため単体テストで固定）の `OFFSET`／`FETCH` も集合演算全体に掛かる。
+#[test]
+fn set_branch_keyword_named_table_or_alias_keeps_trailing_clause_on_whole() {
+    let (core, _g) = build("sql25-don-ctx-kw-tables", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let other = "SELECT grp, id, owner FROM dv WHERE id = 5";
+    let head = "SELECT DISTINCT ON (grp) grp, id, owner";
+    for from in ["FROM \"on\"", "FROM \"not\""] {
+        let base = run(&core, &ctx, &format!("{other} UNION ALL {head} {from}")).len();
+        assert!(base >= 2, "{from}");
+        let got = run(
+            &core,
+            &ctx,
+            &format!("{other} UNION ALL {head} {from} OFFSET 1"),
+        )
+        .len();
+        assert_eq!(got, base - 1, "{from}");
+        let got = run(
+            &core,
+            &ctx,
+            &format!("{other} UNION ALL {head} {from} FETCH FIRST 1 ROWS ONLY"),
+        )
+        .len();
+        assert_eq!(got, 1, "{from}");
+    }
 }
 
 /// `DECLARE CURSOR` の `WITH ... JOIN` 主クエリは DISTINCT ON の CTE 本文を `0A000` で拒否する。

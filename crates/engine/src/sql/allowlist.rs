@@ -25799,17 +25799,25 @@ fn build_set_distinct_on_branch(
     Ok(scan)
 }
 
-/// 直後に項（式・表参照）を要求する語。lexer はこれらも [`Token::Ident`] にするため、直前がこれらの
-/// ときは項が未完で、次の `offset`／`fetch` は列名（識別子）になる。
+/// 式の位置で、直後に項を要求する語。lexer はこれらも [`Token::Ident`] にし、引用付きかどうかを
+/// 区別しない。式の位置にだけ適用し、FROM 句の表参照・別名には適用しない（[`BranchScan`]）。
 const OPERAND_EXPECTING_WORDS: &[&str] = &[
     "AS", "NOT", "AND", "OR", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "SIMILAR", "WHEN", "THEN",
     "ELSE", "CASE", "DISTINCT", "ON", "USING", "BY", "ALL", "ANY", "SOME", "EXISTS", "COLLATE",
     "ESCAPE", "WHERE", "HAVING", "JOIN", "LATERAL", "TO",
 ];
 
-/// 直前トークンが式・表名・別名の項を完結させているか。演算子・区切り・上の語の直後は未完で偽。
-/// 引用付き・修飾付きの項（`Token::QualifiedIdent`・`QuotedBoolWord`・`QuotedNull`・`Param`）も真。
-fn ends_operand(t: &Token) -> bool {
+/// 結合の修飾語（直後に `JOIN` が続くため、別名と読まない）。
+const JOIN_MODIFIER_WORDS: &[&str] = &[
+    "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER",
+];
+
+/// FROM 句の中で別名の後ろに続く節の開始語（別名と読まない）。
+const CLAUSE_START_WORDS: &[&str] = &["ON", "USING", "GROUP", "WINDOW", "OFFSET", "FETCH"];
+
+/// 式の位置で、トークン `t` が項を完結させているか。引用付きの語は区別できないため、
+/// 項を待つ語と綴りが同じなら未完とする（曖昧なら枝を切らない側）。
+fn expr_ends_operand(t: &Token) -> bool {
     match t {
         Token::Ident(n) => !OPERAND_EXPECTING_WORDS
             .iter()
@@ -25825,23 +25833,126 @@ fn ends_operand(t: &Token) -> bool {
     }
 }
 
+/// 枝の走査中の構文上の位置（深さ 0）。
+#[derive(Clone, Copy, PartialEq)]
+enum BranchPos {
+    /// SELECT リスト・`WHERE`・`ON` などの式の位置。
+    Expr,
+    /// `FROM`・`JOIN`・`,` の直後。次の名前は綴りによらず表参照。
+    TableRef,
+    /// 表参照の直後。別名（裸・`AS` 付き）か次の節が続く。
+    AfterTable,
+    /// `AS` の直後。次の名前は綴りによらず別名。
+    AfterAs,
+}
+
+/// 括弧なしの枝の深さ 0 を左から読み、直前までで項が完結しているかを保つ。
+/// FROM 句の表参照と別名は綴りに関わらず完結した項とし、式の位置にだけ
+/// [`OPERAND_EXPECTING_WORDS`] を適用する。
+struct BranchScan {
+    pos: BranchPos,
+    complete: bool,
+}
+
+impl BranchScan {
+    fn new() -> Self {
+        Self {
+            pos: BranchPos::Expr,
+            complete: false,
+        }
+    }
+
+    fn word_in(t: &Token, words: &[&str]) -> bool {
+        matches!(t, Token::Ident(n) if words.iter().any(|k| n.eq_ignore_ascii_case(k)))
+    }
+
+    /// 深さ 0 の閉じ括弧（括弧内は 1 項）。派生表なら別名待ちに移る。
+    fn close_paren(&mut self) {
+        self.complete = true;
+        if self.pos == BranchPos::TableRef {
+            self.pos = BranchPos::AfterTable;
+        }
+    }
+
+    /// 深さ 0 のトークン `t`（括弧を除く）を読み進める。
+    fn step(&mut self, t: &Token) {
+        if matches!(t, Token::Keyword(Keyword::From)) {
+            *self = Self {
+                pos: BranchPos::TableRef,
+                complete: false,
+            };
+            return;
+        }
+        if matches!(t, Token::Keyword(Keyword::Where)) {
+            *self = Self {
+                pos: BranchPos::Expr,
+                complete: false,
+            };
+            return;
+        }
+        match (self.pos, t) {
+            (BranchPos::TableRef, Token::Ident(n))
+                if !["LATERAL", "ONLY"]
+                    .iter()
+                    .any(|k| n.eq_ignore_ascii_case(k)) =>
+            {
+                self.pos = BranchPos::AfterTable;
+                self.complete = true;
+            }
+            (BranchPos::TableRef, Token::QualifiedIdent { .. }) => {
+                self.pos = BranchPos::AfterTable;
+                self.complete = true;
+            }
+            (BranchPos::AfterAs, Token::Ident(_)) => {
+                self.pos = BranchPos::AfterTable;
+                self.complete = true;
+            }
+            (BranchPos::AfterTable, Token::Punct(',')) => {
+                self.pos = BranchPos::TableRef;
+                self.complete = false;
+            }
+            (BranchPos::AfterTable, Token::Ident(n)) if n.eq_ignore_ascii_case("AS") => {
+                self.pos = BranchPos::AfterAs;
+                self.complete = false;
+            }
+            (BranchPos::AfterTable, Token::Ident(n)) if n.eq_ignore_ascii_case("JOIN") => {
+                self.pos = BranchPos::TableRef;
+                self.complete = false;
+            }
+            (BranchPos::AfterTable, t) if Self::word_in(t, JOIN_MODIFIER_WORDS) => {
+                self.complete = false;
+            }
+            (BranchPos::AfterTable, t) if Self::word_in(t, CLAUSE_START_WORDS) => {
+                self.pos = BranchPos::Expr;
+                self.complete = false;
+            }
+            (BranchPos::AfterTable, Token::Ident(_)) => self.complete = true,
+            (BranchPos::Expr, Token::Ident(n))
+                if n.eq_ignore_ascii_case("JOIN") && self.complete =>
+            {
+                self.pos = BranchPos::TableRef;
+                self.complete = false;
+            }
+            _ => {
+                // 想定外の並びは式の位置へ戻し、保守的（語の一覧）に判定する。
+                self.pos = BranchPos::Expr;
+                self.complete = expr_ends_operand(t);
+            }
+        }
+    }
+}
+
 /// `tokens[i]`（識別子 `OFFSET`／`FETCH`）が、括弧なしの枝の末尾に置かれた句の開始位置か。
-/// 非予約語として列名にもなるため、直前だけでなく構文上の位置の両側で判定する。
-/// - 直前: 項が完結している（[`ends_operand`]）。演算子・`NOT`・`OR` などの直後は列名。
+/// 非予約語として列名にもなるため、前後の両側で判定する。
+/// - 直前: 項が完結している（`complete`。FROM 句の名前は綴りによらず完結）。
 /// - 直後: `OFFSET` は式の開始（数値・`$n`・`(`・符号）、`FETCH` は `FIRST`／`NEXT`。
-///   `offset = 2` や `offset > 3` のように演算子が続く形は列名。
 ///
-/// どちらかが曖昧なら偽（枝を切らず通常経路に任せる）。偽陰性は枝内の句として
-/// `42601` で拒否される（句を黙って落とす受理にならない）。
-fn starts_trailing_clause(tokens: &[Token], i: usize) -> bool {
+/// 曖昧なら偽（枝を切らず通常経路に任せる。枝内の句は `42601` で拒否される）。
+fn starts_trailing_clause(tokens: &[Token], i: usize, complete: bool) -> bool {
     let Some(Token::Ident(name)) = tokens.get(i) else {
         return false;
     };
-    let prev_ends = i
-        .checked_sub(1)
-        .and_then(|j| tokens.get(j))
-        .is_some_and(ends_operand);
-    if !prev_ends {
+    if !complete {
         return false;
     }
     let next = tokens.get(i.saturating_add(1));
@@ -25862,30 +25973,41 @@ fn starts_trailing_clause(tokens: &[Token], i: usize) -> bool {
 /// 集合演算子・対応の無い `)`・`ORDER`・`LIMIT` に達した位置。無ければ末尾）。
 /// `ORDER`／`LIMIT` で止めるのは、括弧なしの末尾 `ORDER BY`／`LIMIT` が PostgreSQL では
 /// 集合演算全体に掛かるため（最後の枝の一部と解釈すると結果が異なる。Issue #1191）。
+/// DISTINCT ON の枝は末尾 `OFFSET`／`FETCH` でも止める（枝が吸い込むと全体の句が落ちる）。
 fn set_branch_end(tokens: &[Token], start: usize) -> usize {
     let mut depth = 0usize;
     let mut i = start;
-    // DISTINCT ON の枝は、括弧なしの末尾 `OFFSET`／`FETCH` も集合演算全体に掛かるため枝に含めない
-    // （枝が吸い込むと全体の `OFFSET` が黙って落ちる。Issue #3558）。
     let distinct_on_branch = tokens
         .get(start..)
         .is_some_and(|rest| super::distinct::is_distinct_on_head(rest, 1));
     let mut seen_from = false;
+    let mut scan = BranchScan::new();
     while let Some(t) = tokens.get(i) {
         match t {
-            Token::Punct('(') => depth += 1,
+            Token::Punct('(') => {
+                if depth == 0 && scan.pos == BranchPos::Expr {
+                    scan.complete = false;
+                }
+                depth += 1;
+            }
             Token::Punct(')') => {
                 if depth == 0 {
                     return i;
                 }
                 depth -= 1;
+                if depth == 0 {
+                    scan.close_paren();
+                }
             }
-            Token::Keyword(Keyword::From) if depth == 0 => seen_from = true,
+            Token::Keyword(Keyword::From) if depth == 0 => {
+                seen_from = true;
+                scan.step(t);
+            }
             Token::Ident(_)
                 if depth == 0
                     && distinct_on_branch
                     && seen_from
-                    && starts_trailing_clause(tokens, i) =>
+                    && starts_trailing_clause(tokens, i, scan.complete) =>
             {
                 return i;
             }
@@ -25897,6 +26019,7 @@ fn set_branch_end(tokens: &[Token], start: usize) -> usize {
                 return i;
             }
             Token::Keyword(Keyword::Limit | Keyword::Order) if depth == 0 => return i,
+            _ if depth == 0 => scan.step(t),
             _ => {}
         }
         i += 1;
@@ -49085,6 +49208,42 @@ mod set_branch_end_tests {
         }
     }
 
+    /// FROM 句の表参照・別名は、項を待つ語と同じ綴り（引用付き）でも完結した項。
+    #[test]
+    fn table_reference_spelled_like_operator_word_ends_the_branch() {
+        for from in [
+            "FROM \"on\" OFFSET 1",
+            "FROM \"not\" FETCH FIRST 1 ROWS ONLY",
+            "FROM \"between\" OFFSET 1 ROWS",
+            "FROM dv AS \"is\" OFFSET 1",
+            "FROM dv \"not\" OFFSET 1",
+            "FROM dv, \"in\" OFFSET 1",
+        ] {
+            let sql = format!("SELECT DISTINCT ON (grp) grp {from}");
+            let (end, len) = cut(&sql);
+            assert!(end < len, "{sql}: branch was not cut");
+        }
+    }
+
+    /// 式の位置の `offset`／`fetch` は、FROM 句の後でも列名のまま（切らない）。
+    #[test]
+    fn column_after_join_or_alias_stays_a_column() {
+        for tail in [
+            "FROM \"on\" WHERE NOT offset = 1",
+            "FROM dv AS \"not\" WHERE id = 1 OR offset = 2",
+            "FROM dv JOIN dw ON NOT offset = 1 WHERE fetch = 2",
+            "FROM dv JOIN dw ON dv.id = dw.id AND offset > 1",
+        ] {
+            let sql = format!("SELECT DISTINCT ON (grp) grp {tail} UNION ALL SELECT grp FROM dw");
+            let tokens = lexer::tokenize(&sql).expect("tokenize");
+            let end = set_branch_end(&tokens, 0);
+            assert!(
+                matches!(tokens.get(end), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("UNION")),
+                "{sql}: cut at {end}"
+            );
+        }
+    }
+
     #[test]
     fn trailing_clause_ends_the_branch_after_any_operand_form() {
         for tail in [
@@ -49098,6 +49257,12 @@ mod set_branch_end_tests {
             "WHERE id = dv.id FETCH NEXT 2 ROWS ONLY",
             "OFFSET 1",
             "AS t OFFSET 1",
+            "AS \"not\" OFFSET 1",
+            "\"is\" OFFSET 1",
+            "JOIN \"between\" ON dv.id = 1 OFFSET 1",
+            ", \"on\" OFFSET 1",
+            "LEFT JOIN \"on\" AS \"in\" ON id = 1 FETCH FIRST 1 ROWS ONLY",
+            "WHERE x = (SELECT 1) OFFSET 1",
         ] {
             let sql = format!("{HEAD} {tail}");
             let (end, len) = cut(&sql);
