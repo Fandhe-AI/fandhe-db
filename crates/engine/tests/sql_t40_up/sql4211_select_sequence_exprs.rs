@@ -165,6 +165,9 @@ fn rejected_forms_do_not_consume() {
         "SELECT nextval('sq') LIMIT 1",
         "SELECT max(nextval('sq'))",
         "SELECT nextval('sq'::text)",
+        "SELECT 1 WHERE nextval('sq') > 0",
+        "SELECT nextval('sq') WHERE nextval('sq') > 0",
+        "SELECT nextval(\"#1.sq\")",
     ] {
         let r = auto(&core, "alice", &mut s, q);
         assert!(r.is_err(), "{q}");
@@ -515,4 +518,29 @@ fn name_resolution_failure_in_later_item_consumes_nothing() {
         "55000"
     );
     assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
+}
+
+/// 後続項目の権限不足（`42501`）は、先行項目の採番より前に返り、値も `currval` も変わらない。
+#[test]
+fn privilege_denied_in_later_item_consumes_nothing() {
+    let (core, _g) = new_core("sql4211_acl_prescan");
+    let mut op = ddl_session();
+    auto(&core, "alice", &mut op, "CREATE ROLE ra").unwrap();
+    auto(&core, "alice", &mut op, "CREATE ROLE rb").unwrap();
+    auto(&core, "alice", &mut op, "CREATE SEQUENCE sq START 1").unwrap();
+    auto(&core, "alice", &mut op, "CREATE SEQUENCE sq2 START 1").unwrap();
+    let mut own = SessionState::default();
+    own.bind_role_ids(1, 1);
+    own.allow_ddl();
+    auto(&core, "alice", &mut own, "GRANT USAGE ON SEQUENCE sq TO rb").unwrap();
+    let mut b = SessionState::default();
+    assert!(b.bind_resolution_tenant("alice"));
+    b.bind_role_ids(2, 2);
+    for q in [
+        "SELECT nextval('sq'), nextval('sq2')",
+        "SELECT nextval('sq'), currval('sq2')",
+    ] {
+        assert_eq!(code(auto(&core, "alice", &mut b, q)), "42501", "{q}");
+    }
+    assert_eq!(one(&core, &mut b, "SELECT nextval('sq')", "nextval"), 1);
 }

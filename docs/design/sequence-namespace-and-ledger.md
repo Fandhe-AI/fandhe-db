@@ -540,12 +540,12 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 ## Issue #4211 実装記録（SELECT 内の `nextval`・`currval` の式位置・`$n`・`currval` 単独形・修飾名。SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
 
 - 経路: 単独形の `nextval`（`SELECT nextval(<引数>) [AS <別名>]`）は従来の `ParsedSql::SequenceFunction`。それ以外の `FROM` なし `SELECT` の中の `nextval`・`currval`（演算・キャスト・複数項目・`currval` の単独形・`nextval(NULL)`）は、ルーチン呼び出し（Issue #2218）と同じ畳み込み（`sql::routine_fold`）で評価する。呼び出しを `bigint` の型付きリテラルへ置き換え、以降の束縛・評価は既存のまま（`BoundExpr` は変えない）。呼び出しを含む文は暗黙 Tx（autocommit）または明示 Tx の共有 write txn で実行する。
-- 評価順: 引数を先に・左から右、行の中は項目の左から右。解決（不在 `42P01`・他種別 `42809`）→ 権限（`nextval` は USAGE か UPDATE、`currval` は USAGE か SELECT。`42501`）→ 採番／現在値（未定義 `55000`）。`NULL` 引数は `NULL` を返し値を消費しない。上限到達 `2200H` などの途中失敗は、それまでに払い出した値を消費済みとして残す（PG と同じ非トランザクション）。ROLLBACK・`ROLLBACK TO` でも値と `currval` は戻らない。
+- 評価順: 引数を先に・左から右、行の中は項目の左から右。解決（不在 `42P01`・他種別 `42809`）→ 権限（`nextval` は USAGE か UPDATE、`currval` は USAGE か SELECT。`42501`。解決と権限は `Run` の前に全項目で検証し、拒否時は先行項目も採番しない）→ 採番／現在値（未定義 `55000`）。`NULL` 引数は `NULL` を返し値を消費しない。上限到達 `2200H` などの途中失敗は、それまでに払い出した値を消費済みとして残す（PG と同じ非トランザクション）。ROLLBACK・`ROLLBACK TO` でも値と `currval` は戻らない。
 - 修飾名: `public.<名>` は search_path を介さず public の名前、組み込み SCHEMA・`pg_temp` の修飾は SEQUENCE が無いため `42P01`、テナント SCHEMA の修飾は従来どおり解決器が内部キーへ置き換える。解決は `sql::sequence_fn::normalize_sequence_name` の 1 箇所。`setval`・INSERT の `VALUES`・列 `DEFAULT` の修飾名は変えない。
 - `$n`: `SELECT` の `nextval($n)`・`currval($n)` の唯一の引数だけ受理する（`setval`・`lastval` の `$n` は従来どおり `0A000`）。公告する引数型は text（OID 25）、結果列は bigint（OID 20）。
 - DDL を積んだ Tx: 呼び出しが `nextval`・`currval` だけの `SELECT` は、`SequenceFunction` と同じ条件（`removed` でなく、SCHEMA の DDL を積んでいない〔`added_only` は可〕）で受理する。
 - 既知の差・制限（fail-closed。`FROM` つきの拒否を固定するテストは `tracked: #4211`）:
-  - `FROM` つき・行に依存する式・投影以外の位置（`WHERE`・`ORDER BY` 等）・`CASE` の分岐や `COALESCE` の第 2 引数以降・集計・`LIMIT`／`OFFSET`・サブクエリ・`INSERT ... SELECT`・CTAS・ビュー本文・PL/pgSQL 本体は固定文言の `0A000` のまま。受理しない形は値を消費しない。
+  - `FROM` つき・行に依存する式・投影以外の位置（`WHERE`・`ORDER BY` 等）・`CASE` の分岐や `COALESCE` の第 2 引数以降・集計・`LIMIT`／`OFFSET`・サブクエリ・`INSERT ... SELECT`・CTAS・ビュー本文は固定文言の `0A000` のまま。PL/pgSQL 本体は、VOLATILE 関数の本体の式位置だけ SELECT と同じ畳み込みで受理し、STABLE／IMMUTABLE 等の書き込み禁止の関数の本体は `0A000`。受理しない形は値を消費しない。
   - 式評価器は整数を f64 で運ぶため、2^53 を超える値は、呼び出しだけを返す項目（i32 を超える値は整数リテラルとして bigint になる）以外の演算・キャストで `22003` になる（値は消費済み）。
   - 単項マイナス（`-nextval(..)`）は既存の構文段が受理しない。
   - Bind した `$n` の名前は、実行セッションの名前解決（SCHEMA 修飾・search_path）を通してから評価する。

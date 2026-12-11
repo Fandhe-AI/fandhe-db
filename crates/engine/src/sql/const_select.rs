@@ -172,6 +172,7 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
             // （TABLE-27 (7)・Issue #1718）。束縛段（`udf_call::schema_fn_bool_arg`）が定数として読む。
             let is_schema_fn = name.eq_ignore_ascii_case("current_schemas");
             // `nextval`／`currval` の名前引数は、解決器が置いた内部キー（`#` 始まりの識別子）を通す（Issue #4211）。
+            // `#` 始まりの識別子は保存済み本文の再読込以外で字句解析器が生成しないため、利用者入力は到達しない。
             let is_sequence_fn =
                 name.eq_ignore_ascii_case("nextval") || name.eq_ignore_ascii_case("currval");
             args.iter().try_for_each(|a| match a {
@@ -937,6 +938,16 @@ fn fold_and_bind(
     mut mode: FoldMode<'_>,
 ) -> Result<BoundConstSelect, SqlSurfaceError> {
     reject_unsupported_routine_context(validated, registry)?;
+    // `WHERE` の中の `nextval`／`currval` は受理しない（投影以外の位置は `0A000`。採番前に全段で拒否する）。
+    if let Some(ConstSelectCondition::Expr(e)) = validated.where_clause() {
+        let mut f = Folder::new(registry, FoldMode::Detect);
+        let _ = f.fold(e, false);
+        if f.found_sequence() {
+            return Err(SqlSurfaceError::unsupported(
+                "nextval and currval are supported only in the select list",
+            ));
+        }
+    }
     // 列参照・集計の禁止検査は畳み込み（評価）より前に済ませる（引数の列参照を評価前に `42703` にする）。
     validated
         .items()

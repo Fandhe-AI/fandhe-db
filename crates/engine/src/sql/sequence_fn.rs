@@ -409,14 +409,31 @@ pub(crate) fn resolve_arg_name(
     }
 }
 
-/// 名前が SEQUENCE として解決できるかだけを確認する（不在 `42P01`・他種別 `42809`。値は消費しない）。
-pub(crate) fn check_sequence_resolves<R: crate::storage::read_source::ReadSource>(
+/// 事前検証: 名前の解決（不在 `42P01`・他種別 `42809`）→ 権限（`nextval` は USAGE か UPDATE、`currval` は
+/// USAGE か SELECT。`42501`）だけを確認する。値の消費・現在値の参照はしない（後続項目の拒否で先行項目の採番を進めない）。
+pub(crate) fn check_sequence_access<R: crate::storage::read_source::ReadSource>(
     src: &R,
+    session: &SessionState,
+    tenant_id: &str,
+    func: crate::sql::allowlist::SequenceFunc,
     name: &str,
 ) -> Result<(), SqlSurfaceError> {
-    crate::catalog::sequence::resolve_sequence_in_src(src, name)
-        .map(|_| ())
-        .map_err(|c| crate::sql::ddl::map_sequence_error(c, "sequence lookup failed"))
+    let map = |c| crate::sql::ddl::map_sequence_error(c, "sequence lookup failed");
+    let def = crate::catalog::sequence::resolve_sequence_in_src(src, name).map_err(map)?;
+    let needed = match func {
+        crate::sql::allowlist::SequenceFunc::Currval => {
+            crate::catalog::privilege::PRIV_USAGE | crate::catalog::privilege::PRIV_SELECT
+        }
+        _ => crate::catalog::privilege::PRIV_USAGE | crate::catalog::privilege::PRIV_UPDATE,
+    };
+    crate::sql::object_privilege::check_any_of(
+        crate::sql::schema_privilege::acl_checked_principal(session),
+        needed,
+        &|role| {
+            crate::catalog::privilege::sequence_privileges_in_txn(src, tenant_id, def.id, &[role])
+                .map_err(|e| crate::sql::ddl::map_sequence_error(e, "sequence lookup failed"))
+        },
+    )
 }
 
 /// 式位置の `nextval`（共有 write txn 上）。名前の解決・権限・採番・`currval` 記録は standalone と同じ。
