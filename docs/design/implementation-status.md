@@ -3723,3 +3723,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: `check_body_aggregate` が `FILTER` 内の副問い合わせの表を共有の relation 一覧へ足す。`DROP TABLE`／`DROP VIEW` の RESTRICT・CASCADE、作成時の存在検査（`42P01`）、循環検査、`RENAME` 等の保守ゲートに波及する。設計: `create-view.md`「Issue #3645 追記」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql3645_view_filter_dependency`（各述語形・GROUP BY・複数項目・CASCADE・ビュー・無関係な DROP・不在の表・列挙できない形）、`select_privilege_tests` の不在の表の形を作成時拒否へ移した。
 - 対象外: 参照されない CTE 定義の中の `FILTER` 副問い合わせの表（受け皿の open Issue は未確定）。
+
+### Issue #3642: LATERAL ビューの左側への同名列の ADD COLUMN（TABLE-18・SQL-62 のポインタ）
+
+- 内容: `ADD COLUMN` の共通本体が、依存ビューの分類の失敗・LATERAL の外側参照の束縛結果の変化を `0A000` で拒否する。参照時の LATERAL 本文の曖昧・未知の列は `42702`／`42703`。設計: `lateral-derived-table.md`「Issue #3642 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql62_lateral_view`（形 1・形 2・内側の表への追加・変種・明示 Tx・偽陽性なし）、`sql::view` の単体テスト。PostgreSQL 17 実機との照合は未実施。
+- 対象外: 作成時の解決を保存して受理する方式。LATERAL を含まない相関副問い合わせの同種の束縛変化（受け皿の Issue は未起票）。

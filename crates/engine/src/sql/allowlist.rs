@@ -19823,6 +19823,25 @@ fn is_lateral_view_join(stmt: &Statement) -> bool {
     matches!(stmt, Statement::Join(v) if is_lateral_view_join_validated(v))
 }
 
+/// LATERAL の外側参照の束縛結果（relation ごとの `outer_refs`）。LATERAL を含まない文は `None`。
+/// 列追加の前後で比べ、非修飾の外側参照が別の表の列へ黙って束縛し直される変化を検出する。
+pub(crate) type LateralBindingSignature = Vec<Option<Vec<(usize, String)>>>;
+
+/// [`LateralBindingSignature`] を取り出す。
+pub(crate) fn lateral_binding_signature(stmt: &Statement) -> Option<LateralBindingSignature> {
+    let Statement::Join(v) = stmt else {
+        return None;
+    };
+    let inputs = v.cte_inputs.as_deref()?;
+    Some(
+        inputs
+            .lateral
+            .iter()
+            .map(|l| l.as_ref().map(|l| l.outer_refs.clone()))
+            .collect(),
+    )
+}
+
 fn is_lateral_view_join_validated(v: &ValidatedJoin) -> bool {
     let Some(inputs) = v.cte_inputs.as_deref() else {
         return false;

@@ -14,6 +14,7 @@ use engine::row_codec::Value;
 use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::exec::{Cell, QueryResult};
 use engine::sql::mode::SessionState;
+use engine::sql::transaction::TransactionStatus;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
@@ -313,4 +314,122 @@ fn lateral_view_is_usable_through_the_extended_protocol() {
         .expect("describe")
         .expect("columns");
     assert_eq!(columns.len(), 2);
+}
+
+/// 左側の 2 表（docs・docs2）の片方だけが列 `j` を持つ。LATERAL の非修飾 `j` は docs の列へ束縛される。
+const J_BODY: &str = "SELECT d.id AS did, t.lang AS tl FROM docs d, docs2 e, LATERAL (SELECT lang FROM other x WHERE x.lang = d.lang AND x.body = j ORDER BY lang LIMIT 2) t LIMIT 100";
+const ADD_REFUSED: &str = "0A000";
+
+fn open_with_j() -> (EngineCore, CleanupGuard) {
+    let (core, g) = open();
+    ddl(&core, "alice", "ALTER TABLE docs ADD COLUMN j text").expect("add j");
+    ddl(
+        &core,
+        "alice",
+        "CREATE TABLE docs2 (embedding vector(2), lang text, body text)",
+    )
+    .expect("create docs2");
+    (core, g)
+}
+
+fn view_rows(core: &EngineCore, view: &str) -> Vec<Vec<Cell>> {
+    let sql = format!("SELECT * FROM {view} ORDER BY did, tl LIMIT 100");
+    cells(&query(core, "alice", &sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
+}
+
+/// 列が表に在るか（`SELECT <列> FROM <表>` が解決できるか）。
+fn has_column(core: &EngineCore, table: &str, column: &str) -> bool {
+    query(
+        core,
+        "alice",
+        &format!("SELECT {column} FROM {table} LIMIT 1"),
+    )
+    .is_ok()
+}
+
+// intentional: docs/design/lateral-derived-table.md
+#[test]
+fn add_column_that_makes_an_outer_ref_ambiguous_is_refused_and_the_view_keeps_working() {
+    let (core, _g) = open_with_j();
+    ddl(&core, "alice", &format!("CREATE VIEW v_j AS {J_BODY}")).expect("create");
+    let before = view_rows(&core, "v_j");
+    let sql = "ALTER TABLE docs2 ADD COLUMN j text";
+    assert_eq!(code(ddl(&core, "alice", sql), sql), ADD_REFUSED);
+    assert!(!has_column(&core, "docs2", "j"));
+    assert_eq!(view_rows(&core, "v_j"), before);
+    // 変種（複数アクション・生成列・SERIAL）も同じ契約で、何も適用されない。
+    for sql in [
+        "ALTER TABLE docs2 ADD COLUMN k int, ADD COLUMN j text",
+        "ALTER TABLE docs2 ADD COLUMN j text GENERATED ALWAYS AS (lang) STORED",
+        "ALTER TABLE docs2 ADD COLUMN j text DEFAULT 'ja'",
+    ] {
+        assert_eq!(code(ddl(&core, "alice", sql), sql), ADD_REFUSED, "{sql}");
+        assert!(!has_column(&core, "docs2", "j"), "{sql}");
+        assert!(!has_column(&core, "docs2", "k"), "{sql}");
+    }
+    assert_eq!(view_rows(&core, "v_j"), before);
+}
+
+// intentional: docs/design/lateral-derived-table.md
+#[test]
+fn add_column_to_the_inner_table_that_would_rebind_an_outer_ref_is_refused() {
+    let (core, _g) = open_with_j();
+    ddl(&core, "alice", &format!("CREATE VIEW v_j AS {J_BODY}")).expect("create");
+    let before = view_rows(&core, "v_j");
+    let sql = "ALTER TABLE other ADD COLUMN j text";
+    assert_eq!(code(ddl(&core, "alice", sql), sql), ADD_REFUSED);
+    assert!(!has_column(&core, "other", "j"));
+    assert_eq!(view_rows(&core, "v_j"), before);
+}
+
+#[test]
+fn add_column_that_does_not_touch_the_binding_is_accepted() {
+    let (core, _g) = open_with_j();
+    ddl(&core, "alice", &format!("CREATE VIEW v_j AS {J_BODY}")).expect("create");
+    let before = view_rows(&core, "v_j");
+    for sql in [
+        "ALTER TABLE docs2 ADD COLUMN extra int",
+        "ALTER TABLE docs ADD COLUMN extra2 int",
+        "ALTER TABLE other ADD COLUMN extra3 int",
+    ] {
+        ddl(&core, "alice", sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(view_rows(&core, "v_j"), before);
+}
+
+// intentional: docs/design/lateral-derived-table.md
+#[test]
+fn add_column_refusal_inside_an_explicit_transaction_fails_the_transaction() {
+    let (core, _g) = open_with_j();
+    // Tx 内で作ったビュー（共有 write txn 上の未 commit 定義）も保護される。
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    let p = ctx("alice");
+    core.execute_sql_in_txn(&p, &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    let create = format!("CREATE VIEW v_tx AS {J_BODY}");
+    core.execute_sql_in_txn(&p, &mut session, &mut txn, &create)
+        .expect("create in tx");
+    let sql = "ALTER TABLE docs2 ADD COLUMN j text";
+    let err = core
+        .execute_sql_in_txn(&p, &mut session, &mut txn, sql)
+        .expect_err(sql);
+    assert_eq!(err.wire_code(), ADD_REFUSED);
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    core.execute_sql_in_txn(&p, &mut session, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    assert!(!has_column(&core, "docs2", "j"));
+}
+
+#[test]
+fn unqualified_unnest_argument_is_protected_the_same_way() {
+    let (core, _g) = open_with_j();
+    ddl(&core, "alice", "ALTER TABLE docs ADD COLUMN arr integer[]").expect("add arr");
+    let body =
+        "SELECT d.id AS did, u.v AS tl FROM docs d, docs2 e, LATERAL unnest(arr) AS u(v) LIMIT 100";
+    ddl(&core, "alice", &format!("CREATE VIEW v_u AS {body}")).expect("create");
+    let sql = "ALTER TABLE docs2 ADD COLUMN arr integer[]";
+    assert_eq!(code(ddl(&core, "alice", sql), sql), ADD_REFUSED);
+    assert!(query(&core, "alice", "SELECT * FROM v_u LIMIT 100").is_ok());
 }

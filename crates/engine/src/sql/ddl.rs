@@ -4120,6 +4120,11 @@ fn map_add_column_error(e: CatalogError) -> SqlSurfaceError {
         }
         CatalogError::Invalid(detail) => SqlSurfaceError::UnsupportedSyntax { detail },
         CatalogError::TypeNotFound(name) => SqlSurfaceError::UndefinedType { name },
+        // 依存ビューの列束縛を壊す・変える追加（Issue #3642）。表名・ビュー名は含めない。
+        CatalogError::DependentViewsExist(_) => SqlSurfaceError::FeatureNotSupported {
+            detail: "cannot add a column that would change how a dependent view resolves its columns"
+                .to_string(),
+        },
         // 明示トランザクション（SQL-31・TASK-221）が単一ライタを保持中で書き込み
         // ゲートの待機上限を超えた。他の DDL・書き込み入口と同じく `55P03`。
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
@@ -4148,7 +4153,6 @@ fn map_add_column_error(e: CatalogError) -> SqlSurfaceError {
         | CatalogError::ProtectedColumn(_)
         | CatalogError::IncompatibleTypeChange { .. }
         | CatalogError::ViewNotFound(_)
-        | CatalogError::DependentViewsExist(_)
         | CatalogError::ViewDefinitionChanged(_)
         | CatalogError::ViewReferenceCycle(_)
         | CatalogError::ViewLimitExceeded(_)
