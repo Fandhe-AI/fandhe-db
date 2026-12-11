@@ -382,7 +382,13 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
     let is_alter =
         matches!(tokens.first(), Some(Token::Ident(a)) if a.eq_ignore_ascii_case("ALTER"));
     let mut seen_using = false;
+    // `JOIN` 出現済みかも走査中に保持する（毎回の先頭からの再走査を避け O(n) を保つ）。
+    let mut seen_join = false;
     for i in 0..tokens.len() {
+        if matches!(tokens.get(i), Some(Token::Ident(j)) if j.eq_ignore_ascii_case("JOIN")) {
+            seen_join = true;
+            continue;
+        }
         if matches!(tokens.get(i), Some(Token::Keyword(Keyword::Where))) {
             seen_where = true;
             continue;
@@ -397,7 +403,10 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
         // ALTER 文の `USING` 句以降（ALTER COLUMN TYPE の式。Issue #1635）は、`"true"`／`"false"`
         // を裸のリテラルと区別するため印を残す（`Parser::new` が `Ident` へ戻して列参照にする）。
         let alter_using = is_alter && seen_using;
-        if !alter_using && !(seen_where && quoted_bool_word_in_leaf_position(tokens, i)) {
+        if !alter_using
+            && !(seen_where && quoted_bool_word_in_leaf_position(tokens, i))
+            && !(seen_join && quoted_bool_word_after_join_on(tokens, i))
+        {
             if let Some(Token::QuotedBoolWord(s)) = tokens.get(i).cloned() {
                 if let Some(slot) = tokens.get_mut(i) {
                     *slot = Token::Ident(s);
@@ -405,6 +414,28 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
             }
         }
     }
+}
+
+/// `tokens[i]` が JOIN の `ON` 直後（任意個の `(` を挟んでよい）の真偽語か（引用付き `"true"` を
+/// 裸の `true` と区別するため印を残す。構文段は JOIN の ON でのみこの印を読み、列名として扱う）。
+/// `JOIN` が先行するかは呼び出し側（`seen_join`）が保証する。直後が `(` の形は対象外。
+fn quoted_bool_word_after_join_on(tokens: &[Token], i: usize) -> bool {
+    let mut j = i;
+    let prev_is_on = loop {
+        let Some(k) = j.checked_sub(1) else {
+            break false;
+        };
+        match tokens.get(k) {
+            Some(Token::Punct('(')) => j = k,
+            Some(Token::Ident(w)) => break w.eq_ignore_ascii_case("ON"),
+            _ => break false,
+        }
+    };
+    prev_is_on
+        && !matches!(
+            i.checked_add(1).and_then(|k| tokens.get(k)),
+            Some(Token::Punct('('))
+        )
 }
 
 /// 新版が書く永続化ビュー本文の先頭マーカー（ブロックコメント。字句解析では空白扱い）。
