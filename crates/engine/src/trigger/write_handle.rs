@@ -19,7 +19,7 @@
 //! 本番の結線は `core::plpgsql_trigger_host`（`run_insert`・`run_write` の `UPDATE`・`run_delete`・`with_read_source`・
 //! `function_def`／`table_schema`）。外側の行ループが進行中の表への `DELETE` は `trigger::row_loop` の暫定ガードで拒否する。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::catalog::TableSchema;
 use crate::policy::PolicyContext;
@@ -58,6 +58,8 @@ pub(crate) struct TriggerWriteHandle<'a> {
     /// 入れ子の発火に使う通過証。`None`（未結線の経路）なら入れ子は従来どおり `0A000`。
     runtime: Option<&'a super::TriggerRuntime<'a>>,
     written_tables: RefCell<Vec<String>>,
+    /// 本体が採番状態（`nextval`・`setval`）を書いたか。表を書かなくても外側の write txn を確定させる根拠。
+    sequence_written: Cell<bool>,
 }
 
 impl<'a> TriggerWriteHandle<'a> {
@@ -73,6 +75,7 @@ impl<'a> TriggerWriteHandle<'a> {
             ctx,
             runtime,
             written_tables: RefCell::new(Vec::new()),
+            sequence_written: Cell::new(false),
         }
     }
 
@@ -348,6 +351,32 @@ impl<'a> TriggerWriteHandle<'a> {
         f: impl FnOnce(WriteTarget<'_>) -> Result<T, SqlSurfaceError>,
     ) -> Result<T, SqlSurfaceError> {
         self.run_write(table, f)
+    }
+
+    /// 採番関数（`nextval`・`setval`・`lastval`）を外側の write txn で実行する。永続状態を書いた場合は
+    /// 書いた印を立てる（表を書かない本体でも外側の文が write txn を確定し、払い出し済みの値を失わない）。
+    pub(crate) fn run_sequence_write<T>(
+        &self,
+        f: impl FnOnce(&redb::WriteTransaction) -> Result<(T, bool), SqlSurfaceError>,
+    ) -> Result<T, SqlSurfaceError> {
+        // 失敗しても状態行が書かれた可能性（setval の後段の失敗等）に備え、実行前に印を立てない契約にする:
+        // 失敗は外側の文ごと巻き戻る。
+        let (out, wrote) = f(self.write_txn)?;
+        if wrote {
+            self.sequence_written.set(true);
+        }
+        Ok(out)
+    }
+
+    /// トリガが採番状態を書いたか。
+    pub(crate) fn wrote_sequence(&self) -> bool {
+        self.sequence_written.get()
+    }
+
+    /// トリガが表または採番状態を書いたか（外側の文が write txn を確定する判定。遅延 FK の対象は
+    /// [`Self::written_tables`] のまま）。
+    pub(crate) fn wrote_any(&self) -> bool {
+        self.sequence_written.get() || !self.written_tables.borrow().is_empty()
     }
 
     /// これまでにトリガが書いた表名（重複なし。書いた順）。

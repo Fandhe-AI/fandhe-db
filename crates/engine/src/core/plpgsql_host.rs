@@ -16,7 +16,7 @@
 //! `--max-plpgsql-statements` が抑える。operation_id も持たず、台帳は外側の文の単位で 1 つ）。
 //!
 //! fail-closed: 解析・実行のエラーは固定文言のまま返し、明示 Tx は `Failed`（後続は `25P02`）にする。本体で許す文は
-//! DML と `SELECT` 系だけで、DDL・Tx 制御・`SET`・`COPY`・`USING OPERATION_ID`・`PARTITIONED` は `0A000`。
+//! DML・`SELECT` 系・単独形の `nextval`／`setval`／`lastval`（Issue #3763）だけで、DDL・Tx 制御・`SET`・`COPY`・`USING OPERATION_ID`・`PARTITIONED` は `0A000`。
 //! `Ledgered` 構成では本体の書き込みを `23502` で拒否する。
 
 use std::collections::HashSet;
@@ -93,8 +93,8 @@ fn unsupported(detail: &str) -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(detail)
 }
 
-/// 本体・動的 SQL で許す文か（書き込みなら `Some(true)`）。許可リスト解析を通った文のうち、DML と
-/// `SELECT` 系以外（DDL・Tx 制御・`SET`・`COPY`・カーソル等）は `0A000`。
+/// 本体・動的 SQL で許す文か（書き込みなら `Ok(true)`）。許可リスト解析を通った文のうち、DML・`SELECT` 系・
+/// 単独形の採番関数以外（DDL・Tx 制御・`SET`・`COPY`・カーソル等）は `0A000`。
 fn classify(parsed: &ParsedSql) -> Result<bool, SqlSurfaceError> {
     match parsed {
         ParsedSql::Insert(_)
@@ -115,10 +115,8 @@ fn classify(parsed: &ParsedSql) -> Result<bool, SqlSurfaceError> {
             | Statement::SetOperation(_),
         ) => Ok(false),
         ParsedSql::SessionRouted(routed) => classify(routed.inner()),
-        // 本体での `nextval` の受理は #3763。従来と同じ固定文言の拒否を保つ。
-        ParsedSql::SequenceFunction(f) if f.is_nextval() => {
-            Err(crate::sql::parser::reject_sequence_call_literal())
-        }
+        // 単独形の `nextval`・`setval` は書き込み、`lastval` は読み取り（トップレベルと同じ実行本体）。
+        ParsedSql::SequenceFunction(f) => Ok(f.writes()),
         _ => Err(unsupported(
             "this statement is not supported inside a PL/pgSQL body",
         )),

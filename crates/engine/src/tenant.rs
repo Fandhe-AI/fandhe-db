@@ -2759,7 +2759,7 @@ pub(crate) fn record_ledger_only_unchecked(
                 .map_err(TenantWriteError::TriggerFailed)?;
             }
             trigger_insert::settle_trigger_written_tables(write_txn, &target, ctx, &writes)?;
-            trigger_wrote = !writes.written_tables().is_empty();
+            trigger_wrote = writes.wrote_any();
         }
         let effect = match outcome {
             ledger::RecordOutcome::Recorded => TxnEffect::Wrote,

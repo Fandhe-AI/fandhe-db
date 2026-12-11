@@ -11662,7 +11662,7 @@ impl EngineCore {
                             session,
                             view_instead_of::InsteadOfStmt::Insert(stmt),
                         )
-                        .map(|(outcome, _tables)| outcome);
+                        .map(|(outcome, _tables, _seq)| outcome);
                 }
                 self.execute_view_insert(
                     || crate::tenant::WriteTarget::Autocommit(&self.storage),
@@ -11693,7 +11693,7 @@ impl EngineCore {
                             session,
                             view_instead_of::InsteadOfStmt::Delete(stmt),
                         )
-                        .map(|(outcome, _tables)| outcome);
+                        .map(|(outcome, _tables, _seq)| outcome);
                 }
                 self.execute_view_delete(
                     || crate::tenant::WriteTarget::Autocommit(&self.storage),
@@ -11723,7 +11723,7 @@ impl EngineCore {
                             session,
                             view_instead_of::InsteadOfStmt::Update(stmt),
                         )
-                        .map(|(outcome, _tables)| outcome);
+                        .map(|(outcome, _tables, _seq)| outcome);
                 }
                 self.execute_view_update(
                     || crate::tenant::WriteTarget::Autocommit(&self.storage),
@@ -13148,7 +13148,7 @@ impl EngineCore {
                     }
                     // INSTEAD OF トリガ（Issue #3193）。トリガ本体が書いた表を COMMIT 時の遅延 FK 検査の対象にする
                     // （ビュー自体は行を持たないため `mark_written` はビュー名では行わない）。
-                    let (outcome, tables) = self.execute_view_instead_of(
+                    let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
                         session,
@@ -13156,6 +13156,9 @@ impl EngineCore {
                     )?;
                     for table in &tables {
                         txn.mark_written(ctx.tenant_id(), table);
+                    }
+                    if seq_written {
+                        txn.mark_sequence_written();
                     }
                     return Ok(outcome);
                 }
@@ -13187,7 +13190,7 @@ impl EngineCore {
                     if txn.has_ddl() {
                         return Err(Self::instead_of_after_ddl_rejection());
                     }
-                    let (outcome, tables) = self.execute_view_instead_of(
+                    let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
                         session,
@@ -13195,6 +13198,9 @@ impl EngineCore {
                     )?;
                     for table in &tables {
                         txn.mark_written(ctx.tenant_id(), table);
+                    }
+                    if seq_written {
+                        txn.mark_sequence_written();
                     }
                     return Ok(outcome);
                 }
@@ -13224,7 +13230,7 @@ impl EngineCore {
                     if txn.has_ddl() {
                         return Err(Self::instead_of_after_ddl_rejection());
                     }
-                    let (outcome, tables) = self.execute_view_instead_of(
+                    let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
                         session,
@@ -13232,6 +13238,9 @@ impl EngineCore {
                     )?;
                     for table in &tables {
                         txn.mark_written(ctx.tenant_id(), table);
+                    }
+                    if seq_written {
+                        txn.mark_sequence_written();
                     }
                     return Ok(outcome);
                 }
