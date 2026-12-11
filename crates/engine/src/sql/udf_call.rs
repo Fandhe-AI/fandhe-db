@@ -10002,7 +10002,9 @@ fn rem_numeric_operand(
     }
 }
 
-/// 小数リテラルを含む `%`（束縛結果が numeric の剰余）の構文か。
+/// 束縛結果が numeric の剰余（`NumericArith(Rem)`）になる `%` の構文か。小数リテラル由来に限らず、
+/// 集計式項目の numeric_mode（`sum(a) % sum(b)`）が作る numeric の剰余も一致する。いずれも
+/// 比較は正確な numeric 比較（`NumericCompare`）で、結果は変わらない。
 fn is_decimal_literal_rem(expr: &Expr, bound: &BoundExpr) -> bool {
     matches!(
         (expr, bound),
