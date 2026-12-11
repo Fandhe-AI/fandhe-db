@@ -14544,6 +14544,28 @@ impl Storage {
         Ok(())
     }
 
+    /// [`Self::validate_alter_column_target`] から `id` を除いた版（DROP COLUMN・ALTER COLUMN TYPE・
+    /// RENAME COLUMN 用）。`id` が疑似列の表への操作は、スキーマを読んだ後の本体が `ProtectedColumn` で拒否する。
+    pub(crate) fn validate_alter_column_target_except_id(
+        table_name: &str,
+        column_name: &str,
+    ) -> Result<()> {
+        validate_relation_key(table_name)?;
+        validate_identifier(column_name)?;
+        if column_name == "tenant_id" || column_name == "visibility" {
+            return Err(CatalogError::ProtectedColumn(column_name.to_string()));
+        }
+        Ok(())
+    }
+
+    /// 疑似列 `id` を持つ表（従来方式・移行済み）で、`id`（ASCII 大文字小文字無視）への操作を拒否する最下層ガード。
+    fn reject_pseudo_id_target(schema: &TableSchema, column_name: &str) -> Result<()> {
+        if schema.has_pseudo_id() && column_name.eq_ignore_ascii_case("id") {
+            return Err(CatalogError::ProtectedColumn(column_name.to_string()));
+        }
+        Ok(())
+    }
+
     /// 既定値が SEQUENCE 由来（SERIAL の `DEFAULT nextval`・IDENTITY）か。
     fn is_sequence_default(default: &ColumnDefault) -> bool {
         matches!(
@@ -14899,11 +14921,7 @@ impl Storage {
         column_name: &str,
         behavior: DropBehavior,
     ) -> Result<Vec<String>> {
-        validate_relation_key(table_name)?;
-        validate_identifier(column_name)?;
-        if column_name == "id" || column_name == "tenant_id" || column_name == "visibility" {
-            return Err(CatalogError::ProtectedColumn(column_name.to_string()));
-        }
+        Self::validate_alter_column_target_except_id(table_name, column_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         let (dropped_sequence_ids, cascaded) = Self::alter_table_drop_column_with_behavior_in_txn(
             &write_txn,
@@ -15066,6 +15084,7 @@ impl Storage {
                     }
                     _ => None,
                 });
+            Self::reject_pseudo_id_target(&schema, column_name)?;
             let (logical_index, physical_index, ty) =
                 target.ok_or_else(|| CatalogError::ColumnNotFound(column_name.to_string()))?;
             if ty.is_vector_family() {
@@ -15252,10 +15271,7 @@ impl Storage {
         // ASCII の大文字小文字を無視して判定し、RLS 内部列を隠蔽する列を作らせない
         // （SQL 表層は構文段でも拒否する多層防御）。
         for name in [old_name, new_name] {
-            if name.eq_ignore_ascii_case("id")
-                || name.eq_ignore_ascii_case("tenant_id")
-                || name.eq_ignore_ascii_case("visibility")
-            {
+            if name.eq_ignore_ascii_case("tenant_id") || name.eq_ignore_ascii_case("visibility") {
                 return Err(CatalogError::ProtectedColumn(name.to_string()));
             }
         }
@@ -15312,6 +15328,8 @@ impl Storage {
             let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
             decode_schema_with_resolver(table_name, &existing, &mut resolve)?
         };
+        Self::reject_pseudo_id_target(&schema, old_name)?;
+        Self::reject_pseudo_id_target(&schema, new_name)?;
         if !schema.columns.iter().any(|c| c.name == old_name) {
             return Err(CatalogError::ColumnNotFound(old_name.to_string()).into());
         }
@@ -17283,7 +17301,7 @@ impl Storage {
         )
             -> Result<(ColumnType, Option<crate::collation::Collation>, AlterPlan)>,
     ) -> std::result::Result<(), AlterCheckError> {
-        Self::validate_alter_column_target(table_name, column_name)?;
+        Self::validate_alter_column_target_except_id(table_name, column_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         // 本体の最後の書き込みの後に、対象表の世代更新 → 最終確認 → DDL 印の一括適用を入口で 1 回だけ行う。
         let notes =
@@ -17307,7 +17325,7 @@ impl Storage {
         )
             -> Result<(ColumnType, Option<crate::collation::Collation>, AlterPlan)>,
     ) -> std::result::Result<Vec<String>, AlterCheckError> {
-        Self::validate_alter_column_target(table_name, column_name)?;
+        Self::validate_alter_column_target_except_id(table_name, column_name)?;
         // 直接参照する matview があれば列単位の追随が入るまで（別 Issue で追跡）拒否する（TABLE-42・
         // Issue #1664 の暫定ガード。文言はビューの既存拒否と揃える）。
         if !materialized::materialized_views_referencing_with(write_txn, table_name, true)?
@@ -17357,6 +17375,7 @@ impl Storage {
             };
             let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
             let old_schema = decode_schema_with_resolver(table_name, &existing, &mut resolve)?;
+            Self::reject_pseudo_id_target(&old_schema, column_name)?;
             let mut schema = old_schema.clone();
             let logical_index = schema
                 .columns

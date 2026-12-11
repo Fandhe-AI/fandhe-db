@@ -248,7 +248,7 @@ SQL-17・SQL-18・SQL-20・SQL-32）。契約の詳細は spec を正とし、�
   Issue #3178 で受理済み。親の存在検査は #3179、連鎖・遅延検査は #3180 で対応済み）。主キーを持たない
   採番方式の親への列省略 FK は PG と同じ `42830`。
 - **ALTER**: 採番方式の表でも `ALTER TABLE` の `id` 列そのもの（DROP／RENAME／TYPE／`ADD PRIMARY KEY (id)`）は構文段で
-  従来どおり拒否する（対象外。採番方式の表の `id` 列への DROP／RENAME／ALTER COLUMN TYPE の受理は #4209）。ADD は #3800 で受理（従来方式・移行済みの表だけ実行段で `42601`。疑似列 `id` を隠す列を作らせない fail-closed の安全弁）。
+  従来どおり拒否する。採番方式の表の `id` 列への DROP／RENAME／ALTER COLUMN TYPE は #4209 で受理（下記）。ADD は #3800 で受理（従来方式・移行済みの表だけ実行段で `42601`。疑似列 `id` を隠す列を作らせない fail-closed の安全弁）。
   `ADD COLUMN` の `tenant_id`・`visibility` は RLS 内部列を隠す列を作らせないため、`check`・`constraint` は `CREATE TABLE` で再現できない列を ALTER 経由で作らせないため、いずれも構文段で `42601`。`CREATE TABLE` で宣言した `id` は通常の列。
 - **DDL のゲート**: カタログ・制約・ALTER の内部処理は `require_table_schema_write_any_identity`（方式を問わない）を使い、
   id 指定の書き込み API だけが `require_table_schema_write`（ゲートあり）を使う。
@@ -373,3 +373,10 @@ SQL-17・SQL-18・SQL-20・SQL-32）。契約の詳細は spec を正とし、�
   連続性・孤児ゼロ・FK／PK 違反の拒否・読み取り専用の一意索引検証を確かめる。
 - **残る未対応の形**: 整数でない `id`（`id TEXT PRIMARY KEY`）への FK と `UNIQUE (id, x)` への複合 FK は `42830` のまま
   （fail-closed）。受け皿 Issue は未確定（PR の「対象外」節で扱う）。
+
+## #4209: 採番方式の表の `id` 列への DROP・RENAME・ALTER COLUMN TYPE（TABLE-23・TABLE-24 のポインタ）
+
+- 構文段（`sql::allowlist`）は `id` を予約名から外した。`ALTER COLUMN id` は `TYPE`／`SET DATA TYPE` だけを通し、他の副操作は `42601`。`tenant_id`・`visibility`・`check`・`constraint` の予約は無条件のまま。
+- 実行段（`sql::ddl`）で `has_pseudo_id()`（`id` は大文字小文字無視。RENAME は改名元・改名先の両方）を判定する。判定順は DDL 権限 → 表の存在 → `id` → 型の解決。従来方式・移行済みの表は今の応答を保つ（DROP・TYPE は `42601`、RENAME は `42703`）。
+- カタログ層は `id` を除いた txn 前検査を使い、3 本体の最下層で `has_pseudo_id()` が真なら `ProtectedColumn` を返す（多層防御）。SET/DROP NOT NULL・DEFAULT 系の保護列判定は変えない。
+- 対象外: `ALTER COLUMN id` の SET/DROP NOT NULL・DEFAULT・EXPRESSION・IDENTITY 系、`ADD PRIMARY KEY (id)` の構文段拒否、`id` に限らない DROP COLUMN の依存契約（PK・UNIQUE・CHECK・索引は `2BP01`）と、ポリシー・トリガ・マテビューが参照する列の RENAME／TYPE の暫定ガード。
