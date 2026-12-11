@@ -5,7 +5,7 @@
   - <harness_src_dir> は scripts/crossdb_bench を含む退避ソースの根（固定したハーネス）
   - 各シナリオはサーバーを新しく起動して 1 つだけ測る（前段の状態を持ち込まない）。計測の定義
     （WARMUP・ITERS・measure）はハーネスの common.measure をそのまま使う
-  - SQL は固定文字列のみ（入力から組み立てない）
+  - 計測対象の COUNT(*) は固定文字列。after_* の前段クエリだけ、フィクスチャ入力（PROBE_QUERIES）から vec_literal・sql_escape_literal で組み立てる
 シナリオ:
   a_first    tenant-a 接続の COUNT(*)（先頭位置）
   b_first    tenant-b の新しい接続の COUNT(*)（先頭位置。rls_isolation と同じ形）
