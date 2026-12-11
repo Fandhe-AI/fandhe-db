@@ -3723,3 +3723,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 非修飾の `true` 1 葉の ON が列として解決できないときは、直積の段として束縛する（`sql::join::on_split::is_constant_true_on`）。これにより、`CREATE VIEW` が通るのに参照が `42703` になる形（`JOIN ... ON true JOIN LATERAL unnest(...) ON true` を含む）の作成と参照の判定が揃う。設計: `multi-way-join.md`「Issue #3643 追記」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql3643_join_on_true`（直接の SELECT・外部結合・3 relation・ビューとマテリアライズドビュー・列 `"true"` が見える場合・3 テナント）。PG17 の実機照合は未実施（未検証）。
 - 対象外: `ON false`・`ON true AND ...` 等の定数を含む ON、`UPDATE ... FROM`・`MERGE` の `ON true`、列 `true` が見えるときの裸の `ON true` のリテラル扱い（受け皿 Issue 未確定）。
+
+### Issue #3645: 集計の FILTER 内でだけ読む表をビューの依存に含める（TABLE-18 のポインタ）
+
+- 内容: `check_body_aggregate` が `FILTER` 内の副問い合わせの表を共有の relation 一覧へ足す。`DROP TABLE`／`DROP VIEW` の RESTRICT・CASCADE、作成時の存在検査（`42P01`）、循環検査、`RENAME` 等の保守ゲートに波及する。設計: `create-view.md`「Issue #3645 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3645_view_filter_dependency`（各述語形・GROUP BY・複数項目・CASCADE・ビュー・無関係な DROP・不在の表・列挙できない形）、`select_privilege_tests` の不在の表の形を作成時拒否へ移した。
+- 対象外: 参照されない CTE 定義の中の `FILTER` 副問い合わせの表（受け皿の open Issue は未確定）。

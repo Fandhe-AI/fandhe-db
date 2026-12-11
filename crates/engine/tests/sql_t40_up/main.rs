@@ -37,6 +37,7 @@ mod sql3552_txn_alter_constraints;
 mod sql3554_txn_extended_after_object_ddl;
 mod sql3554_txn_object_ddl_forms;
 mod sql3585_group_by_row_check;
+mod sql3645_view_filter_dependency;
 mod sql3695_txn_insert_select_inner_forms;
 mod sql3702_txn_restart_numbering;
 mod sql3705_txn_probe_tenant_invisibility;
