@@ -23,6 +23,7 @@ mod sql25_distinct_on_determinism;
 mod sql25_keyset;
 mod sql25_multi_group_by;
 mod sql25_offset;
+mod sql25_quoted_operator_word_names;
 mod sql25_scalar_order_by;
 mod sql26_datetime_functions;
 mod sql26_extract;

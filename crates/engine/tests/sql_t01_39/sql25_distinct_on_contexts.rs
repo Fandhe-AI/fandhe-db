@@ -120,6 +120,8 @@ fn build(label: &str, rows: &[Truth], cap: Option<usize>) -> (EngineCore, Cleanu
                 ColumnDef::new("grp", ColumnType::Text, true),
                 ColumnDef::new("offset", ColumnType::Text, false),
                 ColumnDef::new("fetch", ColumnType::Text, false),
+                ColumnDef::new("not", ColumnType::Text, false),
+                ColumnDef::new("or", ColumnType::Text, false),
             ],
         ))
         .expect("create kw");
@@ -134,6 +136,8 @@ fn build(label: &str, rows: &[Truth], cap: Option<usize>) -> (EngineCore, Cleanu
                 Value::Vector(vec![0.0f32; DIM]),
                 grp.map(|g| Value::Text(g.to_string()))
                     .unwrap_or(Value::Null),
+                Value::Text((*tenant).to_string()),
+                Value::Text(format!("t{id}")),
                 Value::Text((*tenant).to_string()),
                 Value::Text(format!("t{id}")),
             ],
@@ -786,6 +790,29 @@ fn set_branch_offset_fetch_columns_vs_trailing_clauses() {
         "{other} UNION ALL {head}, \"offset\" FROM kw WHERE \"offset\" = 'tenant-a' FETCH FIRST 2 ROWS ONLY"
     );
     assert_eq!(run(&core, &ctx, &sql).len(), 2, "{sql}");
+}
+
+/// 式の位置の引用付き列名（`"not"`・`"or"`）の直後の末尾 `OFFSET`／`FETCH` も集合演算全体に掛かる。
+#[test]
+fn set_branch_quoted_operator_word_column_keeps_trailing_clause_on_whole() {
+    let (core, _g) = build("sql25-don-ctx-kw-cols-quoted", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let other = "SELECT grp, id, owner FROM dv WHERE id = 5";
+    let head = "SELECT DISTINCT ON (grp) grp, id, \"not\" FROM kw";
+    let groups = oracle(&visible(&ROWS, "tenant-a", true)).len();
+    let total = groups + 2;
+    for pred in [
+        "WHERE \"offset\" = \"not\"",
+        "WHERE \"or\" = \"or\"",
+        "WHERE \"fetch\" = \"or\"",
+    ] {
+        let base = format!("{other} UNION ALL {head} {pred}");
+        assert_eq!(run(&core, &ctx, &base).len(), total, "{base}");
+        let sql = format!("{base} OFFSET 1");
+        assert_eq!(run(&core, &ctx, &sql).len(), total - 1, "{sql}");
+        let sql = format!("{base} FETCH FIRST 1 ROWS ONLY");
+        assert_eq!(run(&core, &ctx, &sql).len(), 1, "{sql}");
+    }
 }
 
 /// 項を待つ語と同じ綴りの引用付き表名の直後（別名は集合演算の枝では 42601 のため単体テストで固定）の `OFFSET`／`FETCH` も集合演算全体に掛かる。
