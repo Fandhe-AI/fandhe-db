@@ -535,7 +535,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 引用付き識別子は `0A000`。`$n` は #3798 の時点では `0A000`（Parse の段で閉じ、値を消費する前に返る）だったが、`nextval`・`currval` の引数は Issue #4211 で受理した。
 - 数値引数（`nextval(1)`）・引数の過不足・識別子規則違反は `42601`。
 - 式位置・`$n`・`currval`・`public.` 等の修飾名の受理は Issue #4211（下記）で扱った。`FROM` つきなどの残りは同節に記す。
-- PL/pgSQL 本体での `nextval` は従来と同じ固定文言の `0A000`（受け皿は #3763）。
+- PL/pgSQL 本体の単独形の `nextval`・`setval` は受理済み（#3763）。本体の式位置（VOLATILE 関数）も SELECT と同じ畳み込みで受理する。
 
 ## Issue #4211 実装記録（SELECT 内の `nextval`・`currval` の式位置・`$n`・`currval` 単独形・修飾名。SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
 
@@ -551,4 +551,4 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
   - Bind した `$n` の名前は、実行セッションの名前解決（SCHEMA 修飾・search_path）を通してから評価する。
   - `currval` は読み取り経路で writer を取らず評価する。READ ONLY の Tx でも定義・権限・セッション値の確認だけで成功する。
   - PG17 照合ハーネスでの再照合は未実施（docker 環境が無いため。値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外: PL/pgSQL 本体の `nextval`（#3763）。`$n` の引数 OID を regclass（2205）にすることと数値（OID）引数（#3344 の範囲）。
+- 対象外: PL/pgSQL 本体の式位置の STABLE/IMMUTABLE 関数での採番。`$n` の引数 OID を regclass（2205）にすることと数値（OID）引数（#3344 の範囲）。

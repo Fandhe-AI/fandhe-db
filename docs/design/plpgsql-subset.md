@@ -1184,4 +1184,11 @@ FALSE・NULL。三値論理・数値の規則・NEW／OLD の束縛は通常の�
 ### 既知の差
 
 - 同じ Tx で作ったビューは、本体の解析が確定済みカタログを見るため `42P01` になる（閉じる側）。
-- 本体の `nextval`・`setval` は #3763 が担う。
+- 本体の単独形の `nextval`・`setval`・`lastval` は受理済み（#3763。下の追記）。
+
+### Issue #3763 追記: 本体の nextval・setval
+
+- 経路: `x := nextval(..)`・`SELECT nextval(..) INTO x`・`PERFORM nextval/setval(..)` はトップレベルと同じ `sql::sequence_fn::execute_in_txn` を通る。関数・`DO` は `classify` が書き込みとして受理し、トリガ関数は `TriggerWriteHandle::run_sequence_write` 経由で外側の write txn へ書く。
+- 永続化: 窓口が「採番状態を書いた」印を持ち、外側の文の write txn の確定判定は「表を書いた、または採番状態を書いた」で決める（遅延 FK の対象は表名の集合のまま）。INSTEAD OF の本体も同じ印を返す。
+- 閉じたまま: 式位置（`x := nextval('s') + 1` 等）・`currval`・数値変数を値に使う `setval`（`tracked: #4211`）、`IMMUTABLE`／`STABLE` 関数（書き込み扱い。PG は STABLE でも許す既知の差）、`Ledgered` 構成（`23502`）、トリガ本体の `EXCEPTION` による捕捉（`0A000`）、DDL 済みで閉じる状態の Tx のトリガ本体（`0A000`）。
+- PG17 の実機照合: 未実施（未検証）。

@@ -685,29 +685,27 @@ fn do_block_in_a_plain_txn_numbers_from_the_shared_position() {
     }
 }
 
-/// トリガ本体の式位置の `nextval`・`setval`（`x := nextval`・`SELECT nextval INTO`・`PERFORM nextval`・`PERFORM setval`）は、
-/// RESTART を積んだ Tx でも autocommit でも固定文言の `0A000` で拒否され、採番を消費しない（受理は #3763）。
-// tracked: #3763
+/// トリガ本体の単独形の `nextval`・`setval`（`x := nextval`・`SELECT nextval INTO`・`PERFORM nextval`・`PERFORM setval`。
+/// Issue #3763）は、RESTART を積んだ Tx でも autocommit で確定済みの RESTART でも受理される。ROLLBACK 後の次の値は
+/// PG と同じ位置（払い出し・`setval` は巻き戻らない。同じ Tx の RESTART 自体は巻き戻る）になる。
 #[test]
-fn trigger_body_expression_nextval_and_setval_stay_unsupported() {
-    const NEXTVAL_TEXT: &str =
-        "feature not supported: nextval and currval are not supported in this context";
+fn trigger_body_standalone_nextval_and_setval_are_accepted() {
+    // (本体, RESTART を同じ Tx に積んだ世界 A の ROLLBACK 後の次の値, RESTART を確定済みの世界 B の同じ値)
     let bodies = [
         (
             "DECLARE x BIGINT; BEGIN x := nextval('s'); RETURN NEW; END",
-            NEXTVAL_TEXT,
+            13,
+            11,
         ),
         (
             "DECLARE x BIGINT; BEGIN SELECT nextval('s') INTO x; RETURN NEW; END",
-            NEXTVAL_TEXT,
+            13,
+            11,
         ),
-        ("BEGIN PERFORM nextval('s'); RETURN NEW; END", NEXTVAL_TEXT),
-        (
-            "BEGIN PERFORM setval('s', 50); RETURN NEW; END",
-            "feature not supported: this statement is not supported inside a PL/pgSQL body",
-        ),
+        ("BEGIN PERFORM nextval('s'); RETURN NEW; END", 13, 11),
+        ("BEGIN PERFORM setval('s', 50); RETURN NEW; END", 13, 51),
     ];
-    for (body, text) in bodies {
+    for (body, a_next, b_next) in bodies {
         for restarted in [false, true] {
             let (core, _g) = world("sql3742-body-expr", Timing::BeforeRow, Body::Explicit);
             auto_ok(&core, "alice", "DROP TRIGGER trg ON app.tt");
@@ -722,18 +720,14 @@ fn trigger_body_expression_nextval_and_setval_stay_unsupported() {
                 "CREATE TRIGGER trg2 BEFORE INSERT ON app.tt FOR EACH ROW EXECUTE FUNCTION trg2()",
             );
             let (mut session, mut txn) = open_txn(&core, restarted, &["ALTER SEQUENCE s RESTART"]);
-            let err = fire(&core, &mut session, &mut txn, Entry::Insert, &[1])
-                .expect_err("expression nextval in a trigger body");
-            assert_eq!(err.0, "0A000", "{body} restarted={restarted}");
-            assert_eq!(err.1, text, "{body} restarted={restarted}");
+            fire(&core, &mut session, &mut txn, Entry::Insert, &[1])
+                .unwrap_or_else(|e| panic!("{body} restarted={restarted}: {e:?}"));
             tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-            // 世界 B（`restarted = false`）は RESTART を autocommit で確定済みなので START の 10、世界 A は ROLLBACK で 13。
             assert_eq!(
                 auto_next(&core, "alice", "s"),
-                if restarted { 13 } else { 10 },
-                "{body} restarted={restarted}: the rejection must not consume or move the sequence"
+                if restarted { a_next } else { b_next },
+                "{body} restarted={restarted}"
             );
-            assert_eq!(audit_ns(&core, &mut ddl_session()), Vec::<i64>::new());
         }
     }
 }

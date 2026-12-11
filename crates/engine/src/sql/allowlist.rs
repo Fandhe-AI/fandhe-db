@@ -23205,11 +23205,6 @@ impl ValidatedSequenceFunction {
         )
     }
 
-    /// `nextval` か（PL/pgSQL 本体の拒否文言の分岐用）。
-    pub(crate) fn is_nextval(&self) -> bool {
-        matches!(self.kind, SequenceFnKind::Nextval { .. })
-    }
-
     /// 結果列名（別名があれば別名、無ければ関数名）。
     pub(crate) fn column_name(&self) -> String {
         match (&self.alias, &self.kind) {
@@ -48393,7 +48388,7 @@ mod sequence_function_tests {
         let v = parse("select NEXTVAL('s') as x;").unwrap();
         assert_eq!(v.kind, SequenceFnKind::Nextval { name: "s".into() });
         assert_eq!(v.column_name(), "x");
-        assert!(v.writes() && v.is_nextval());
+        assert!(v.writes());
         assert_eq!(
             parse("SELECT nextval('s')").unwrap().column_name(),
             "nextval"
