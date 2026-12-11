@@ -456,16 +456,17 @@ fn parse_motion_lenient(
 
 /// 区切り語を省いた `FETCH`／`MOVE`（`FETCH [ <direction> ] <name>`）に `FROM` を補う（Issue #3556）。
 ///
-/// 字句解析の返り値（`tokens`）は main と同じ。この関数は省略形が受理される文に限り `FROM` を 1 個挿入するので、
-/// 後段（`parse_tokens_gated`・名前解決・`search_path` の判定・権限ゲート等）は、省略形では `FROM` を補った列
-/// （明示形と同じ列）を見る。補うのは「引用付き識別子を一切含まず、区切り語を省いただけで受理される形」だけで、
-/// 引用付き識別子を含む文・区切り語を伴う文・拒否される形・`FETCH`／`MOVE` 以外は何も変えず、後段も main と
-/// 同じ列を見る。補わない文は、区切り語必須の従来の構文解析（[`validate_fetch_tokens`]・
-/// [`validate_move_tokens`]）が従来と同じ結果を返す。engine の簡易クエリ・拡張クエリ・明示 Tx の
-/// 入口が字句解析の直後に呼ぶ。PL/pgSQL の動的文字列（`EXECUTE`）は呼ばない（従来どおり区切り語必須）。
+/// `tokens` は字句解析の返り値、`quoted_at` は同じ字句解析が返した「引用付き識別子から作られたトークン」の
+/// 位置（昇順・各値は `tokens.len()` 未満。文頭語を含む）。この関数は字句解析を呼ばない。
+/// 省略形が受理される文に限り `FROM` を 1 個挿入するので、後段（`parse_tokens_gated`・名前解決・
+/// `search_path` の判定・権限ゲート等）は、省略形では `FROM` を補った列（明示形と同じ列）を見る。
+/// 補うのは「引用付き識別子を一切含まず、区切り語を省いただけで受理される形」だけで、引用付き識別子を含む文・
+/// 区切り語を伴う文・拒否される形・`FETCH`／`MOVE` 以外は何も変えない。補わない文は、区切り語必須の
+/// 従来の構文解析（[`validate_fetch_tokens`]・[`validate_move_tokens`]）が従来と同じ結果を返す。
+/// PL/pgSQL の動的文字列（`EXECUTE`）は呼ばない。
 pub(crate) fn insert_omitted_delimiter(
-    sql: &str,
     mut tokens: Vec<Token>,
+    quoted_at: &[usize],
     result_limits: &crate::result_limits::ResultLimits,
 ) -> Vec<Token> {
     let kind = match tokens.first() {
@@ -473,28 +474,37 @@ pub(crate) fn insert_omitted_delimiter(
         Some(Token::Ident(h)) if h.eq_ignore_ascii_case("MOVE") => CursorMotion::Move,
         _ => return tokens,
     };
+    // 引用付き識別子が 1 個でもあれば補わない（従来の区切り語必須の読み方のまま）。
+    if !quoted_at.is_empty() {
+        return tokens;
+    }
     let Ok((_, _, false)) = parse_motion_lenient(&tokens, result_limits, kind) else {
         return tokens;
     };
-    // 引用付き識別子（文頭語を含む）は字句解析で `Ident` に潰れるため、字句解析が返す「引用付き識別子から
-    // 作られたトークン」の位置情報で判定する（コメント・文字列リテラル中の `"` は引用ではない）。再解析に
-    // 失敗する・トークン数が合わない場合は補わない（従来の読み方のまま）。省略形が受理される文だけが
-    // ここまで来るため、再解析のコストはその場合に限られる。
-    let Ok((relexed, quoted)) = crate::sql::lexer::tokenize_with_params_quoted(sql) else {
-        return tokens;
-    };
-    // 簡易クエリ（`tokenize_marked`）・拡張クエリ（`tokenize_with_params`）・ここでの再解析（params 許可 + 位置情報）は
-    // `$` の扱いが異なるため、どの入力でもトークン数が一致するとは保証できない。食い違えば位置情報が使えないので、
-    // `debug_assert` にはせず補わない（fail-closed。従来の区切り語必須の読み方のまま）。
-    if relexed.len() != tokens.len() || quoted.iter().any(|q| *q) {
-        return tokens;
-    }
     // 名前は末尾（末尾の単一 `;` を除く）の 1 トークン。その直前に `FROM` を挿入する。
     let end = crate::sql::lexer::strip_one_trailing_semicolon(&tokens).len();
     if let Some(at) = end.checked_sub(1) {
         tokens.insert(at, Token::Keyword(Keyword::From));
     }
     tokens
+}
+
+/// 簡易クエリ・明示 Tx 用。[`crate::sql::lexer::tokenize_marked`] の直後に区切り語の省略を補う（字句解析は 1 回）。
+pub(crate) fn tokenize_marked_motion(
+    sql: &str,
+    result_limits: &crate::result_limits::ResultLimits,
+) -> Result<Vec<Token>, crate::sql::lexer::LexError> {
+    let (tokens, quoted_at) = crate::sql::lexer::tokenize_marked_quoted_at(sql)?;
+    Ok(insert_omitted_delimiter(tokens, &quoted_at, result_limits))
+}
+
+/// 拡張クエリ用。[`crate::sql::lexer::tokenize_with_params`] の直後に区切り語の省略を補う（字句解析は 1 回）。
+pub(crate) fn tokenize_with_params_motion(
+    sql: &str,
+    result_limits: &crate::result_limits::ResultLimits,
+) -> Result<Vec<Token>, crate::sql::lexer::LexError> {
+    let (tokens, quoted_at) = crate::sql::lexer::tokenize_with_params_quoted_at(sql)?;
+    Ok(insert_omitted_delimiter(tokens, &quoted_at, result_limits))
 }
 
 /// `[ <direction> ] [ FROM | IN ] <name>` を読み、`(名前, 向き, 区切り語を明示したか)` を返す。
@@ -1344,10 +1354,8 @@ mod tests {
 
     /// 本番の入口と同じく、字句解析の直後に区切り語の省略を補ってから構文検証へ渡す。
     fn tokens_of(sql: &str) -> Vec<Token> {
-        insert_omitted_delimiter(
-            sql,
-            crate::sql::lexer::tokenize(sql).expect("tokenize"),
-            &Default::default(),
+        crate::sql::lexer::demote_quoted_null(
+            tokenize_marked_motion(sql, &Default::default()).expect("tokenize"),
         )
     }
 
@@ -3131,6 +3139,16 @@ mod motion_parity {
         }
     }
 
+    /// 本番の入口と同じ経路（字句解析と区切り語の補完を 1 組で行う）。
+    fn lex_motion(sql: &str) -> Result<Vec<Token>, crate::sql::lexer::LexError> {
+        let limits = crate::result_limits::ResultLimits::default();
+        if sql.contains('$') {
+            tokenize_with_params_motion(sql, &limits)
+        } else {
+            tokenize_marked_motion(sql, &limits)
+        }
+    }
+
     /// 生成時に決めた「引用付き識別子を入れたか」のラベル（文字列から再判定しない独立した基準）。
     fn quoted_label(sql: &str) -> bool {
         static LABELS: std::sync::OnceLock<std::collections::HashMap<String, bool>> =
@@ -3150,9 +3168,8 @@ mod motion_parity {
     }
 
     fn outcome(sql: &str) -> String {
-        let limits = crate::result_limits::ResultLimits::default();
-        match lex(sql) {
-            Ok(t) => outcome_of_tokens(&insert_omitted_delimiter(sql, t, &limits)),
+        match lex_motion(sql) {
+            Ok(t) => outcome_of_tokens(&t),
             Err(_) => "LEXERR".to_string(),
         }
     }
@@ -3220,6 +3237,52 @@ mod motion_parity {
     }
 
     #[test]
+    fn omitted_delimiter_lexes_once_per_entry() {
+        use crate::sql::lexer::tokenize_impl_calls;
+        let limits = crate::result_limits::ResultLimits::default();
+        let from = Token::Keyword(Keyword::From);
+        // (文, FROM が補われるか)
+        let cases = [
+            ("FETCH c", true),
+            ("FETCH NEXT c", true),
+            ("MOVE 5 c", true),
+            ("fetch c;", true),
+            ("FETCH $1 c", false),
+            ("FETCH \"c\"", false),
+            ("FETCH \"next\" c", false),
+            ("FETCH \"next\" FROM c", false),
+            ("\"FETCH\" c", false),
+            ("FETCH NEXT FROM c", false),
+            ("FETCH ALL", false),
+        ];
+        for (sql, inserted) in cases {
+            let before = tokenize_impl_calls();
+            let t = if sql.contains('$') {
+                tokenize_with_params_motion(sql, &limits)
+            } else {
+                tokenize_marked_motion(sql, &limits)
+            }
+            .expect("lex");
+            assert_eq!(tokenize_impl_calls() - before, 1, "{sql}");
+            let plain = lex(sql).expect("lex");
+            assert_eq!(t.len(), plain.len() + usize::from(inserted), "{sql}");
+            assert_eq!(
+                t.contains(&from),
+                plain.contains(&from) || inserted,
+                "{sql}"
+            );
+            // 補完単独は字句解析を呼ばない。
+            let before = tokenize_impl_calls();
+            let _ = insert_omitted_delimiter(plain, &[], &limits);
+            assert_eq!(tokenize_impl_calls() - before, 0, "{sql}");
+        }
+        // 位置が示す引用付き識別子を含む文には補わない。
+        let (t, q) = crate::sql::lexer::tokenize_marked_quoted_at("FETCH \"c\"").expect("lex");
+        assert_eq!(q, vec![1]);
+        assert_eq!(insert_omitted_delimiter(t.clone(), &q, &limits), t);
+    }
+
+    #[test]
     fn token_stream_differs_from_main_only_by_one_inserted_from() {
         let golden = include_str!("testdata/fetch_move_main_parity.tsv");
         let rows: Vec<Vec<&str>> = golden.lines().map(|l| l.split('\t').collect()).collect();
@@ -3231,11 +3294,7 @@ mod motion_parity {
             let Ok(public) = lex(&sql) else {
                 continue;
             };
-            let normalized = insert_omitted_delimiter(
-                &sql,
-                public.clone(),
-                &crate::result_limits::ResultLimits::default(),
-            );
+            let normalized = lex_motion(&sql).expect("同じ入力で字句解析は成功する");
             let changed = normalized != public;
             assert_eq!(changed, main != now, "挿入は省略形の受理と一致する: {sql}");
             if changed {
