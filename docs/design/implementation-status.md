@@ -3671,3 +3671,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: `bind_expr_any` の `%` が、小数リテラルを含む組を `BuiltinFn::NumericArith(Rem)`（`decimal_arith`）へ束縛する。小数リテラルの剰余との比較は `BuiltinFn::NumericCompare`（`cmp_exact`）で評価する。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql42_remainder_numeric_literal.rs`（値・型・scale・`22012`・`22003`・`42883`・WHERE・CHECK・テナント境界）。期待値は PostgreSQL 17 の実測（`7.5 % 2`=`1.5`、`0.3 % 0.1`=`0.0`、`-7.5 % 2`=`-1.5`、`7.5 % -2`=`1.5`、`10 % 3.00`=`1.00`、`7.25 % 0.5`=`0.25`、`5.5 % 2.25`=`1.00`、`1e3 % 7`=`6`、ゼロ除算は `22012`、`float8 % numeric` は `42883`）。拒否固定テストは受理へ更新した。
 - 対象外: 剰余の結果の入れ子算術・`CASE`・関数引数、numeric 型との組、範囲外リテラル・38 桁超の中間値・2^53 超の整数被演算子、INSERT VALUES／DEFAULT の畳み込み（受け皿 #3534）。
+
+### Issue #3616: 同名カーソルの再宣言後も省略形の FETCH の portal がカーソルの個体に束縛されることを固定する（WIRE-15・WIRE-27 のポインタ）
+
+- 内容: テストのみ。省略形（`FETCH c`）と明示形（`FETCH NEXT FROM c`）で、Bind の後に `CLOSE` と同名の再 `DECLARE` をすると最初の Execute が `34000` になり、再宣言した個体の位置が動かないことを固定する。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `wire15_cursor_portal_binding.rs` の `first_execute_rejected_after_redeclare_with_fetch_without_from`・`first_execute_rejected_after_redeclare_with_fetch_next_from`・対照の `first_execute_of_fetch_without_from_returns_row_from_bound_cursor`。
+- 対象外: 束縛処理（`CursorBinding`・`fetch_cursor_binding`）の変更（テストだけで通ることを確認）。
