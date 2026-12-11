@@ -548,7 +548,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
   - `FROM` つき・行に依存する式・投影以外の位置（`WHERE`・`ORDER BY` 等）・`CASE` の分岐や `COALESCE` の第 2 引数以降・集計・`LIMIT`／`OFFSET`・サブクエリ・`INSERT ... SELECT`・CTAS・ビュー本文・PL/pgSQL 本体は固定文言の `0A000` のまま。受理しない形は値を消費しない。
   - 式評価器は整数を f64 で運ぶため、2^53 を超える値は、呼び出しだけを返す項目（i32 を超える値は整数リテラルとして bigint になる）以外の演算・キャストで `22003` になる（値は消費済み）。
   - 単項マイナス（`-nextval(..)`）は既存の構文段が受理しない。
-  - Bind 後の再解析は解決器を通さない。`$n` に渡した未修飾名は search_path ではなく public で引き、テナント SCHEMA の修飾名は `0A000`。
-  - READ ONLY の Tx と読み取り専用の経路での `currval` は writer の取得が `25006` で拒否される（PG は許可）。
+  - Bind した `$n` の名前は、実行セッションの名前解決（SCHEMA 修飾・search_path）を通してから評価する。
+  - `currval` は読み取り経路で writer を取らず評価する。READ ONLY の Tx でも定義・権限・セッション値の確認だけで成功する。
   - PG17 照合ハーネスでの再照合は未実施（docker 環境が無いため。値は SEQUENCE の定義から決まる絶対値で固定）。
 - 対象外: PL/pgSQL 本体の `nextval`（#3763）。`$n` の引数 OID を regclass（2205）にすることと数値（OID）引数（#3344 の範囲）。

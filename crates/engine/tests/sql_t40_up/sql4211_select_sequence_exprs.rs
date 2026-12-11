@@ -473,3 +473,23 @@ fn invalid_name_shape_in_later_item_consumes_nothing() {
     );
     assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
 }
+
+/// 後続項目の束縛エラー（未定義関数）は、先行項目の採番より前に拒否する。
+#[test]
+fn bind_error_in_later_item_consumes_nothing() {
+    let (core, _g) = new_core("sql4211_bind_err");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    let r = auto(
+        &core,
+        "alice",
+        &mut s,
+        "SELECT nextval('sq'), missing_function()",
+    );
+    assert!(r.is_err());
+    assert_eq!(
+        code(auto(&core, "alice", &mut s, "SELECT currval('sq')")),
+        "55000"
+    );
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
+}
