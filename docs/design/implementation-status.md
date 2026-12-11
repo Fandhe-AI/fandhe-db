@@ -3658,3 +3658,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 構文段が RETURNING の式の列参照をプレースホルダで運び（`DmlFromReturningItem::Expr` の `unqualified` を `refs` へ置換）、束縛段が同じスコープで解決して合成スキーマ「対象列 ++ source の取り出し列」で束縛する。評価は `ReturningProjector`（`project_row_joined`）を共有し、`join::dml::source_scalar` で source のセルを借用形へ写す。計画段は式が読む列を走査へ載せる。依存・`unsafe`・CI 構成の変更なし。
 - 検証: engine の lib 単体テスト（束縛・投影・構文）・`sql53_dml_from_using_returning_expr.rs`（行・列名・型・Describe 一致・`42702`／`42703`／`42P01`・評価時エラーで行と台帳が残らない・3 テナントの越境）・wire の `wire_sql53_dml_from_using_returning_expr.rs`。拒否固定テストは受理へ更新した。PG 17 の実機照合は未実施。
 - 対象外: MERGE の RETURNING で元の列を式で参照する形、source の疑似列 `id`・写像できない型（VECTOR 系・BIT 等）の式参照は `0A000` のまま（受け皿 #3534）。列権限の細粒度（表単位の権限が必要）は従来どおり。
+
+### Issue #3641: WITH HOLD カーソルの定義の照合で相関・unnest の LATERAL を含むビューを扱う（#3593 の追跡。WIRE-27 のポインタ）
+
+- 変更: `catalog::privilege` の閉包が、LATERAL の保留の本文を固定の `0A000` で拒否するのをやめ、依存先を列挙する。`sql::lateral_bind` に `LateralBindMode`（`Resolve` は従来どおり・`DependenciesOnly` は列集合を引けない左側 relation を書かれた綴りで束縛）を足し、`sql::derived_table::gate_dependencies_only`（ルックアップを取らず `StructuralOnlyLookup` 固定。実行形を組まない）と `sql::allowlist` の `lateral_deferred_body_relations`（許可形状の検査は作成時と同じ）で本文全体を解析する。`StoredBodyRelations::LateralDeferred` と LATERAL 用の固定文言・写像を削除した。依存・`unsafe`・CI 構成の変更なし。
+- テスト: `catalog::privilege::tests`（根・ビュー・matview の下・`unnest` の到達と定義変更での指紋の変化、表定義を読まないこと、`CorruptSchema` の形）、`core::select_privilege_tests`（SQL の DDL での到達・作成時の `Resolved` の依存先との一致・作成後の `ADD COLUMN`）、`sql::cursor_recheck::tests`（宣言の成功と内側の表の変更での失効 `55000`）。
+- 集計 `FILTER` 内の受理されない副問い合わせの拒否は、意図的な拒否として残す（設計記録 D4。理由つき）。
+- 対象外: 作成経路の字句走査（`lateral_body_relations`。存在確認・`DROP TABLE` の `2BP01`）を構文解析へ置き換えること（本 Issue は指紋の閉包だけ。受け皿の Issue は未起票・承認待ち）。

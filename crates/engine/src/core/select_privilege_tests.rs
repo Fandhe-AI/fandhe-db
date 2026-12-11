@@ -1260,15 +1260,20 @@ fn lateral_views_do_not_depend_on_an_unrelated_table_named_lateral() {
     );
 }
 
-/// 構造検証が LATERAL の保留を返すビュー（左側の列の束縛が要る相関 LATERAL・`unnest`）は、`WITH HOLD` カーソルの定義の指紋で
-/// 固定のエラー（`0A000`）になる。ビューを根にしても、matview の下でも同じで、`CorruptSchema` ではない。受け皿は #3641。
-/// 閉包はカタログ（表定義・列の一覧）を読まない（`held_cursor_definition_identity_in_txn` はルックアップを受け取らない）。
-// intentional: docs/design/sql-cursor-with-hold.md
-// tracked: #3641
-#[test]
-fn held_cursor_identity_rejects_lateral_deferred_views_with_a_fixed_error() {
+/// 閉包を `root` の内部キーで取る（`root` は 1 件に決まるビュー・matview の名前）。
+fn held_closure(
+    f: &Fx,
+    root: &str,
+) -> crate::catalog::Result<Vec<(String, crate::catalog::privilege::RelationIdentity)>> {
+    use redb::ReadableDatabase;
+    let keys = internal_keys_named(f, root);
+    assert_eq!(keys.len(), 1, "{root}: {keys:?}");
+    let rt = f.core.storage_for_test().db().begin_read().expect("read");
+    crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+}
+
+fn array_table_da(f: &Fx) {
     use crate::catalog::{ArrayElemType, ArrayType};
-    let f = fx("selpriv-held-lateral-rejected");
     f.core
         .storage_for_test()
         .create_table(&TableSchema::new(
@@ -1283,22 +1288,161 @@ fn held_cursor_identity_rejects_lateral_deferred_views_with_a_fixed_error() {
             ],
         ))
         .expect("array table");
+}
+
+/// 相関 LATERAL・`unnest` を含むビューは、`WITH HOLD` カーソルの定義の指紋の閉包が内側・左側の表まで届き、
+/// その定義の変更（`ALTER TABLE`）で指紋が変わる。ビューを根にしても、matview の下でも同じ。
+/// 閉包はカタログ（表定義・列の一覧）を読まない（`held_cursor_definition_identity_in_txn` はルックアップを受け取らない）。
+#[test]
+fn held_cursor_identity_follows_lateral_views_to_inner_and_left_tables() {
+    let f = fx("selpriv-held-lateral");
+    array_table_da(&f);
     f.admin_run("CREATE VIEW v_corr AS SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100");
     f.admin_run("CREATE VIEW v_unnest AS SELECT d.id AS did, u.x AS ux FROM da d, LATERAL unnest(d.arr) AS u(x) LIMIT 100");
     f.admin_run("CREATE MATERIALIZED VIEW m_corr AS SELECT * FROM v_corr");
-    for root in ["v_corr", "v_unnest", "m_corr"] {
-        let keys = internal_keys_named(&f, root);
-        assert_eq!(keys.len(), 1, "{root}: {keys:?}");
-        use redb::ReadableDatabase;
-        let rt = f.core.storage_for_test().db().begin_read().expect("read");
-        let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys);
-        assert!(
-            matches!(&r, Err(crate::catalog::CatalogError::Invalid(m)) if m == crate::catalog::privilege::HELD_CURSOR_LATERAL_DEFINITION_MESSAGE),
-            "{root}: {r:?}"
-        );
-        let e = crate::catalog::table_lookup_error(r.expect_err("rejected"));
-        assert_eq!(e.wire_code(), "0A000", "{root}");
+    f.admin_run("CREATE VIEW v_over AS SELECT did FROM v_corr");
+    for (root, tables) in [
+        ("v_corr", vec!["ca", "cb"]),
+        ("v_unnest", vec!["da"]),
+        ("m_corr", vec!["ca", "cb"]),
+    ] {
+        let ids = held_closure(&f, root).unwrap_or_else(|e| panic!("{root}: {e:?}"));
+        for t in &tables {
+            assert!(
+                ids.iter().any(|(k, _)| k == t),
+                "{root}: {t} missing {ids:?}"
+            );
+        }
     }
+    let alter =
+        |table: &str, col: &str| f.admin_run(&format!("ALTER TABLE {table} ADD COLUMN {col} TEXT"));
+    for (root, table) in [
+        ("v_corr", "cb"),
+        ("v_corr", "ca"),
+        ("m_corr", "cb"),
+        ("v_unnest", "da"),
+    ] {
+        let before = held_closure(&f, root).expect("before");
+        alter(table, &format!("zz_{root}"));
+        let after = held_closure(&f, root).expect("after");
+        assert_ne!(
+            before, after,
+            "{root}: {table} definition change must change the closure"
+        );
+    }
+    // ビューの下にあるビュー（matview を介さない）でも同じ。
+    let ids = held_closure(&f, "v_over");
+    assert!(ids.is_ok(), "{ids:?}");
+}
+
+/// 閉包が列挙する依存先は、作成時の実カタログでの再検証（`Resolved`）が返す relation の集合と一致する（取りこぼしを
+/// 作らない）。作成が受理された LATERAL 本文だけを比べる。
+#[test]
+fn held_cursor_lateral_dependencies_match_the_creation_path() {
+    let f = fx("selpriv-held-lateral-diff");
+    array_table_da(&f);
+    for sql in [
+        "CREATE TABLE ea (k BIGINT, arr BIGINT[])",
+        "CREATE TABLE eb (m BIGINT, j BIGINT)",
+        "CREATE TABLE \"lateral\" (n BIGINT)",
+        "CREATE TABLE \"group\" (n BIGINT)",
+        "CREATE TABLE \"join\" (n BIGINT)",
+    ] {
+        f.admin_run(sql);
+    }
+    let inner = "(SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2)";
+    let bodies: Vec<String> = vec![
+        format!("SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL {inner} t LIMIT 100"),
+        format!("SELECT d.id AS did, t.n AS tn FROM ca d LEFT JOIN LATERAL {inner} t ON true LIMIT 100"),
+        format!("SELECT d.id AS did, t.n AS tn FROM ca d CROSS JOIN LATERAL {inner} t LIMIT 100"),
+        format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN LATERAL {inner} t ON t.n = d.n LIMIT 100"),
+        format!("SELECT d.id AS did, t.n AS tn FROM (SELECT n FROM ca) d, LATERAL {inner} t LIMIT 100"),
+        "SELECT e.k AS ek, t.m AS tm FROM ea e, LATERAL (SELECT m FROM eb WHERE j = e.k ORDER BY m LIMIT 2) t LIMIT 100".to_string(),
+        "SELECT d.id AS did, u.x AS ux FROM da d, LATERAL unnest(d.arr) AS u(x) LIMIT 100".to_string(),
+        "SELECT d.id AS did, u.x AS ux FROM da d, LATERAL unnest(arr) AS u(x) LIMIT 100".to_string(),
+        "SELECT d.id AS did, u.x AS ux, u.o AS uo FROM da d, LATERAL unnest(d.arr) WITH ORDINALITY AS u(x, o) LIMIT 100".to_string(),
+        "SELECT e.id AS eid, u.x AS ux FROM ea e LEFT JOIN LATERAL unnest(e.arr) AS u(x) ON true LIMIT 100".to_string(),
+        "SELECT d.id AS did, t.n AS tn FROM \"lateral\" d, LATERAL (SELECT n FROM \"group\" x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100".to_string(),
+        "SELECT d.id AS did, t.n AS tn FROM \"group\" d JOIN LATERAL (SELECT n FROM \"join\" x WHERE x.n = d.n ORDER BY n LIMIT 2) t ON true LIMIT 100".to_string(),
+        "SELECT d.id AS did, lateral.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) lateral LIMIT 100".to_string(),
+        "SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n AND x.n > 0 ORDER BY n LIMIT 2) t WHERE d.n > 0 LIMIT 100".to_string(),
+        "SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb ORDER BY n LIMIT 2) t LIMIT 100".to_string(),
+        "SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cc WHERE n IN (SELECT n FROM cb) ORDER BY n LIMIT 2) t LIMIT 100".to_string(),
+    ];
+    let mut accepted = 0usize;
+    for (i, body) in bodies.iter().enumerate() {
+        let name = format!("w_diff{i}");
+        let mut s = bound(f.admin, A, true);
+        let created = f.core.execute_sql_in_session(
+            &ctx(A),
+            &mut s,
+            &format!("CREATE VIEW {name} AS {body}"),
+        );
+        if created.is_err() {
+            continue;
+        }
+        accepted += 1;
+        let keys = internal_keys_named(&f, &name);
+        assert_eq!(keys.len(), 1, "{body}");
+        let def = crate::sql::allowlist::TableLookup::view_definition(
+            f.core.storage_for_test(),
+            keys.first().expect("key"),
+        )
+        .expect("lookup")
+        .expect("view def");
+        let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql).expect("tokenize");
+        let resolved = match crate::sql::allowlist::classify_view_body(
+            &tokens,
+            f.core.storage_for_test(),
+            crate::sql::allowlist::ViewBodyCheck::Resolved,
+        )
+        .expect("resolved")
+        {
+            crate::sql::allowlist::ViewBodyKind::Buffered { mut relations, .. } => {
+                relations.sort();
+                relations.dedup();
+                relations
+            }
+            _ => panic!("{body}: unexpected kind"),
+        };
+        let listed = match crate::sql::allowlist::stored_view_body_relations(&tokens)
+            .unwrap_or_else(|e| panic!("{body}: {e:?}"))
+        {
+            crate::sql::allowlist::StoredBodyRelations::Listed(v) => v,
+            other => panic!("{body}: {other:?}"),
+        };
+        assert_eq!(listed, resolved, "{body}");
+    }
+    assert!(
+        accepted >= 12,
+        "too few accepted creation forms: {accepted}"
+    );
+}
+
+/// 作成後の `ADD COLUMN` で、内側の表または別の左側の表に外側参照と同名の列が増えても、閉包・宣言は誤って拒否されない
+/// （閉包は列を引かない）。表の定義の変更なので指紋は変わる。
+#[test]
+fn held_cursor_identity_ignores_columns_added_after_lateral_view_creation() {
+    let f = fx("selpriv-held-lateral-addcol");
+    for sql in [
+        "CREATE TABLE ea (k BIGINT)",
+        "CREATE TABLE eb (m BIGINT, j BIGINT)",
+    ] {
+        f.admin_run(sql);
+    }
+    f.admin_run("CREATE VIEW v_un AS SELECT e.k AS ek, t.m AS tm FROM ea e, LATERAL (SELECT m FROM eb WHERE j = e.k ORDER BY m LIMIT 2) t LIMIT 100");
+    f.admin_run("CREATE MATERIALIZED VIEW m_un AS SELECT * FROM v_un");
+    let before_v = held_closure(&f, "v_un").expect("before view");
+    let before_m = held_closure(&f, "m_un").expect("before matview");
+    // 外側参照 `k` と同名の列を内側の表へ足す（参照時の再束縛は曖昧になりうるが、閉包は列を引かない）。
+    f.admin_run("ALTER TABLE eb ADD COLUMN k BIGINT");
+    let after_v = held_closure(&f, "v_un").expect("after view");
+    let after_m = held_closure(&f, "m_un").expect("after matview");
+    assert_ne!(before_v, after_v);
+    assert_ne!(before_m, after_m);
+    f.admin_run("ALTER TABLE ea ADD COLUMN j BIGINT");
+    assert!(held_closure(&f, "v_un").is_ok());
+    assert!(held_closure(&f, "m_un").is_ok());
 }
 
 /// LATERAL を含まない本文は、予約語名・`lateral` 名の表を読んでも、指紋が取れて表まで届き、その表の変更で変わる
@@ -1422,9 +1566,8 @@ fn held_cursor_identity_follows_an_unconditional_unique_index() {
 /// にせず固定のエラー（`0A000`）で拒否する。形で決まる形では「実行時の SELECT が成功する ⇔ 指紋を作れる」が成り立つ。
 /// 内側の表の実在・相関参照・列の束縛と式の型・`SELECT *` の列数はカタログ依存で純粋な判定に含まれないため、その形
 /// （相関 `EXISTS`・不在の表・`SELECT *`・式の型の不一致。表の第 3 項が `true`）は SELECT が失敗しても指紋は作れる（依存先を多めに集めるだけで漏れにならない。SELECT のときは実行時のエラー
-/// 〔相関 `EXISTS` は `42601`、不在の表は `42P01`〕になる）。受け皿は #3641。
+/// 〔相関 `EXISTS` は `42601`、不在の表は `42P01`〕になる）。
 // intentional: docs/design/sql-cursor-with-hold.md
-// tracked: #3641
 #[test]
 fn held_cursor_identity_handles_every_aggregate_filter_subquery_the_creation_path_accepts() {
     use redb::ReadableDatabase;
