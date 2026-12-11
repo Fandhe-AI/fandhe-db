@@ -3601,3 +3601,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: テストのみ。実測で比較対象・明示 Tx・暗黙 Tx・拡張クエリとも `42P01` と一致したため、本番コードの変更なし。
 - テスト: engine の `sql4237_index_name_writes`・`sql4237_tenants`（部品 `sql4237_common`）。記録: `docs/design/explicit-transaction.md`「#4237 の実装記録」。PG17 の実機照合は未実施。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 生きている索引名への `COPY ... FROM` の PG17 との差（受け皿は未起票）。残る拒否の受理は #3533（#3703）。
+
+### Issue #4231: DDL 済みの Tx の結合 DML の中断・束縛ロール・世代キャッシュと実ソケットの残る固定（SQL-53・SQL-80・TABLE-45 のポインタ。親 #3691）
+
+- テスト: engine の `sql4231_cancel`・`sql4231_roles`・`sql4231_visibility`・`sql4231_cache_reuse`・`sql4231_view_subquery`（部品は `sql4231_common`。束ね先 `sql_t40_up`）と、wire-server の `sql3970_txn_temp_joined_dml`（束ね先 `wire_proto`）。記録: `docs/design/explicit-transaction.md`「#4231 の実装記録」。
+- 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。実測と基準の差・安全性の差は無し。世代キャッシュは arena・スカラー索引・HNSW を固定し、変異で落ちることを確かめた。
+- 対象外: 拒否が残る形の受理は #3533。データ変更 CTE の腕の遅延 FK は #4232。
