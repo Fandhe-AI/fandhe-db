@@ -1066,3 +1066,12 @@ TABLE-18・TABLE-38・TABLE-41・TABLE-43・SQL-24・RLS-10 (b) のポインタ�
 - 本文の条件: 組み込み関数だけの式（UDF・サブクエリ・`COLLATE` は `42601`）、ウィンドウなし、`LIMIT` 省略時は `ORDER BY`／`OFFSET` なし（明示 `LIMIT` つきは `ORDER BY`・`OFFSET` を本文で適用して受理）、`SELECT *` との併用なし。`CREATE MATERIALIZED VIEW`・CTAS は従来どおり `42601`。
 - `LIMIT` のない本文は参照のたびに結果行数上限で評価し、超えたら `54000`（黙って切り詰めない）。表が上限より大きいと外側の WHERE・LIMIT によらず `54000`。
 - 対象外（`intentional:` 注記済み）: 式つき列のビュー経由の書き込み（`55000`）。ビュー経由の更新は #3691。
+
+## Issue #3645 追記: 集計の FILTER 内の表を依存に含める（TABLE-18 のポインタ）
+
+- 原因: 構造検証の `check_body_aggregate` が主表と外側の `WHERE` だけを辿り、集計項目の `FILTER (WHERE ...)` 内の副問い合わせ（`IN`／`EXISTS`／スカラー比較／量化比較）が読む表を relation 一覧（SSOT）に入れていなかった。`DROP TABLE` が `2BP01` で止まらなかった
+- 修正: `check_body_aggregate` が `aggregate_filter_relations` で内側の表を一覧の末尾へ足す（先頭は主表のまま）。最上位の集計・集合演算の集計枝・評価後射影形ビュー上の外側集計・スカラー副問い合わせ内の集計のすべてに効く。`WITH HOLD` カーソルの閉包（`stored_view_body_relations`）も同じ関数を使い、列挙できない形の検出に使う
+- 挙動の変化: `DROP TABLE`／`DROP VIEW` は `FILTER` 内だけで読む表・ビューでも `2BP01`（CASCADE は連鎖削除）。`RENAME`・`DROP COLUMN`・`ALTER TYPE` は評価後射影形ビューが読む表と同じ保守的な拒否。作成時に `FILTER` 内の表が無ければ `42P01`。`OR REPLACE` の循環検査・エクスポートの並び・`DROP SCHEMA` の依存検査にも入る
+- 列挙できない `FILTER` 副問い合わせ（派生表・JOIN など）: 作成を拒否せず、集められた分だけを依存とする。実行は常に `42601` で失敗し、表を DROP してもビューがさらに壊れることはない。保存済み本文の導出を `Err`（`Unverifiable`）にすると無関係な DDL や自身の DROP が止まるため避けた。`WITH HOLD` 宣言の `0A000` 拒否は `sql-cursor-with-hold.md` のとおり不変
+- 既存ビュー: 依存は保存せず DDL ごとに本文から導出するため、移行なしで効く。修正前に `FILTER` 内の表が DROP 済みの宙づりビューは、`DROP VIEW` と無関係な表の DROP は通り、その基底ビューへの `OR REPLACE` は依存ビューの再検証で `0A000`（fail-closed）になる。作り直すか DROP する
+- 試験: `sql3645_view_filter_dependency.rs`

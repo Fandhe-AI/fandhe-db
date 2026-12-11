@@ -3717,3 +3717,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 束縛段の拒否を外し、確定時の書き込み段が行の順に採番する。セッションなしの確定入口は `begin_copy` 時の ACL 主体で SEQUENCE の権限を検査する。受信時のバイト計上を確定時に揃えた。設計: `sequence-namespace-and-ledger.md`「Issue #3762 実装記録」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql3762_copy_default_nextval`（全形・RESTART・setval・台帳・失敗・権限・3 テナント）、wire の `wire_sql3762_copy_default_nextval`、`crash-test-sequence` の `*-copy` モード。PG17.11 の絶対値は手動の psql 実測。
 - 対象外: 失敗時の払い出し個数と、トリガ本体が同じ SEQUENCE を採番する場合の順序の PG17 との差（対応しない。設計記録の既知の差の表）。`pg17_compare.py` の COPY 指示子は未実装。
+
+### Issue #3645: 集計の FILTER 内でだけ読む表をビューの依存に含める（TABLE-18 のポインタ）
+
+- 内容: `check_body_aggregate` が `FILTER` 内の副問い合わせの表を共有の relation 一覧へ足す。`DROP TABLE`／`DROP VIEW` の RESTRICT・CASCADE、作成時の存在検査（`42P01`）、循環検査、`RENAME` 等の保守ゲートに波及する。設計: `create-view.md`「Issue #3645 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3645_view_filter_dependency`（各述語形・GROUP BY・複数項目・CASCADE・ビュー・無関係な DROP・不在の表・列挙できない形）、`select_privilege_tests` の不在の表の形を作成時拒否へ移した。
+- 対象外: 参照されない CTE 定義の中の `FILTER` 副問い合わせの表（受け皿の open Issue は未確定）。
