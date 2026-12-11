@@ -3666,6 +3666,36 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 集計 `FILTER` 内の受理されない副問い合わせの拒否は、意図的な拒否として残す（設計記録 D4。理由つき）。
 - 対象外: 作成経路の字句走査（`lateral_body_relations`。存在確認・`DROP TABLE` の `2BP01`）を構文解析へ置き換えること（本 Issue は指紋の閉包だけ。受け皿の Issue は未起票・承認待ち）。
 
+### Issue #3559: 小数リテラルを被演算子にした `%` を numeric の剰余として受理する（SQL-42 のポインタ。#3534 の追跡）
+
+- 内容: `bind_expr_any` の `%` が、小数リテラルを含む組を `BuiltinFn::NumericArith(Rem)`（`decimal_arith`）へ束縛する。小数リテラルの剰余との比較は `BuiltinFn::NumericCompare`（`cmp_exact`）で評価する。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql42_remainder_numeric_literal.rs`（値・型・scale・`22012`・`22003`・`42883`・WHERE・CHECK・テナント境界）。期待値は PostgreSQL 17 の実測（`7.5 % 2`=`1.5`、`0.3 % 0.1`=`0.0`、`-7.5 % 2`=`-1.5`、`7.5 % -2`=`1.5`、`10 % 3.00`=`1.00`、`7.25 % 0.5`=`0.25`、`5.5 % 2.25`=`1.00`、`1e3 % 7`=`6`、ゼロ除算は `22012`、`float8 % numeric` は `42883`）。拒否固定テストは受理へ更新した。
+- 対象外: 剰余の結果の入れ子算術・`CASE`・関数引数、numeric 型との組、範囲外リテラル・38 桁超の中間値・2^53 超の整数被演算子、INSERT VALUES／DEFAULT の畳み込み（受け皿 #3534）。
+
+### Issue #3616: 同名カーソルの再宣言後も省略形の FETCH の portal がカーソルの個体に束縛されることを固定する（WIRE-15・WIRE-27 のポインタ）
+
+- 内容: テストのみ。省略形（`FETCH c`）と明示形（`FETCH NEXT FROM c`）で、Bind の後に `CLOSE` と同名の再 `DECLARE` をすると最初の Execute が `34000` になり、再宣言した個体の位置が動かないことを固定する。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `wire15_cursor_portal_binding.rs` の `first_execute_rejected_after_redeclare_with_fetch_without_from`・`first_execute_rejected_after_redeclare_with_fetch_next_from`・対照の `first_execute_of_fetch_without_from_returns_row_from_bound_cursor`。
+- 対象外: 束縛処理（`CursorBinding`・`fetch_cursor_binding`）の変更（テストだけで通ることを確認）。
+
+### Issue #3617: 区切り語を省いた FETCH／MOVE の字句解析を 1 回にする（WIRE-27 のポインタ。#3556 の追跡）
+
+- 内容: `sql::lexer` に引用付き識別子の位置を同時に返す入口（`tokenize_marked_quoted_at`・`tokenize_with_params_quoted_at`）を足し、`insert_omitted_delimiter` は文字列を取らず位置を受け取る形にした（再解析を廃止）。入口 4 か所は `sql::cursor::tokenize_marked_motion`／`tokenize_with_params_motion` を呼ぶ。受理・拒否・SQLSTATE・文言は不変。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `fetch_move_main_parity.tsv` の既存照合テスト（再生成なし）、`sql::cursor::motion_parity::omitted_delimiter_lexes_once_per_entry`（走査本体の呼び出しが 1 回・補完単独は 0 回）、`sql::lexer::tests::quoted_at_returns_positions_and_same_tokens`。
+- 対象外: 入力上限（`MAX_INPUT_LEN`・`MAX_TOKEN_COUNT`）の変更。
+
+### Issue #3618: 互換性比較表 TSV の main 列の採取元を変更前のコミットに固定して記録する（WIRE-27 のポインタ。#3556・#3598 の追跡）
+
+- 内容: `testdata/fetch_move_main_parity.md` を新設し、採取コミット（4fe153f7）・現在のコードから作らない禁止・採取用の一時テストと手順・照合記録を置いた。`motion_parity` の doc comment は契約と記録への参照に縮めた。TSV の内容・依存・`unsafe`・CI 構成の変更なし。
+- 検証: 4fe153f7 を実際にビルドして 3712 行を採取し、`cut -f1,2` との diff が空（全行一致）。`motion_parity` の既存テスト。
+- 対象外: TSV の内容の変更。採取の自動化（スクリプト・make ターゲット）。
+
+### Issue #4228: トリガ関数の本体からビューへの INSERT・UPDATE・DELETE を受理する（TABLE-43・TABLE-45・SQL-68・SQL-80・RLS-10 のポインタ）
+
+- 内容: `core/plpgsql_trigger_host.rs` に `ViewInsert`／`ViewUpdate`／`ViewDelete` の腕と `execute_trigger_view_*` を足し、`run_view_write` の枠で基表形へ書き換えて既存の `execute_trigger_*` へ流す。DDL を積んだ Tx は重ね見の `body_view_writes`（`sql/txn_overlay.rs`）で、セッション経路より狭い条件のときだけ受理する。`core.rs` に `prepare_view_insert` を切り出した（挙動不変）。設計は `plpgsql-subset.md` の「Issue #4228 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql4228_trigger_body_view_write`（autocommit・明示 Tx の DDL 前後・COMMIT／ROLLBACK のオラクル一致、閉じる形、`WITH CHECK OPTION`、`EXCEPTION`）、`sql4228_tenants`（3 テナント・束縛ロール）、`sql3974_rejections` の受理側への書き換え。
+- 対象外: 本体の `nextval`・`setval`（#3763）。INSTEAD OF つきビューへの本体からの書き込み（対応しない。理由は設計記録）。
+
 ### Issue #3558: DISTINCT ON を CTE の本文・JOIN・集合演算・派生表・FROM なしの文で受理する（#3534 の追跡。SQL-25 のポインタ）
 
 - 変更: セッション最上位の 5 つの入口で `SELECT DISTINCT ON` を受理し、重複排除を実行段まで運ぶ。検証は最上位と共有の `parse_distinct_on_shape`・`check_distinct_on_prefix`・`finalize_distinct_on` に分け、先頭一致の規則本体を `distinct::check_prefix_keys`・`effective_order_plan` へ総称化した。CTE 本文・派生表は `CteBodyTail::distinct_on` を持つ tail 付き本文（具体化経路）、集合演算の枝は通常の広域取得の構築経路、JOIN は構文段の ON キーと束縛段の共有解決器と実行段の `dedup_sorted_prefix`、FROM なしは定数式 SELECT。`EXPLAIN` と評価後射影形の層・LATERAL の再評価は `0A000`。依存・unsafe・公開 API の変更なし。設計記録は `select-distinct-on.md` §7。

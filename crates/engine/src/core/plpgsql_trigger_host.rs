@@ -15,7 +15,8 @@
 //!
 //! fail-closed: 受け付ける文は明示的な許可リストだけで、それ以外は固定文言の `0A000`。許可は `FROM` なしの
 //! `SELECT`・`INSERT ... VALUES`・`UPDATE`／`DELETE`（単一行と述語形）・表を読む `SELECT`（外側の write txn を読み取り源に
-//! し、自 txn の未 commit の変更が見える）。ビュー・一時表・SCHEMA 修飾・`RETURNING`・`ON CONFLICT`・`UPDATE ... FROM`・
+//! し、自 txn の未 commit の変更が見える）・自動更新可能なビューへの `INSERT`／`UPDATE`／`DELETE`（Issue #4228。
+//! 基表形へ書き換えて上の基表 DML へ流す）。一時表・SCHEMA 修飾・`RETURNING`・`ON CONFLICT`・`UPDATE ... FROM`・
 //! `DELETE ... USING`・`USING PLAN`・`FOR UPDATE`・WHERE 内サブクエリは不可。本体の書き込みは台帳に記録しない（外側の文の 1 エントリだけが
 //! 載る。D10）。外側の行ループが進行中の表への本体の `DELETE` は `trigger::row_loop` の暫定ガード（D6）で `0A000`。
 
@@ -469,6 +470,150 @@ impl EngineCore {
     }
 }
 
+/// トリガ本体のビュー書き込みが INSTEAD OF トリガを持つビューへ向かう形の固定文言（名前・値を含めない）。
+const BODY_VIEW_INSTEAD_OF_UNSUPPORTED: &str =
+    "writing to a view with INSTEAD OF triggers is not supported inside a trigger function body";
+
+impl EngineCore {
+    /// ビュー書き込みの共通の前段。SCHEMA 修飾のビュー・DDL 済みの Tx で閉じる状態・INSTEAD OF つきビューを
+    /// 固定文言の `0A000` で拒否する（Issue #4228）。判定は呼び出しテナントの scope と同じ write txn から読む。
+    fn check_trigger_view_write(
+        &self,
+        handle: &TriggerWriteHandle<'_>,
+        ctx: &PolicyContext,
+        view: &str,
+        event: u8,
+    ) -> Result<(), SqlSurfaceError> {
+        if view.starts_with('#') {
+            return Err(unsupported(BODY_UNSUPPORTED));
+        }
+        if crate::sql::txn_overlay::overlay_active(&self.storage)
+            && !crate::sql::txn_overlay::body_view_writes_allowed(&self.storage)
+        {
+            return Err(Self::instead_of_after_ddl_rejection());
+        }
+        if self.view_has_instead_of(ctx, view, event, Some(handle.write_txn()))? {
+            return Err(unsupported(BODY_VIEW_INSTEAD_OF_UNSUPPORTED));
+        }
+        Ok(())
+    }
+
+    /// トリガ本体の `INSERT INTO <view> ...` の実行。基表形へ書き換えた文を [`Self::execute_trigger_insert`] へ流す
+    /// （`WITH CHECK OPTION` と指紋照合は `run_view_write` の区間が運び、窓口の記録・台帳 D10・本体ガードは基表名で効く）。
+    fn execute_trigger_view_insert(
+        &self,
+        handle: &TriggerWriteHandle<'_>,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedViewInsert,
+    ) -> Result<CoreOutcome, SqlSurfaceError> {
+        use crate::catalog::trigger::TriggerEvents;
+        if stmt.operation_id().is_some() {
+            return Err(unsupported(BODY_UNSUPPORTED));
+        }
+        self.check_trigger_view_write(handle, ctx, stmt.view_name(), TriggerEvents::INSERT)?;
+        self.run_view_write(
+            stmt.view_name(),
+            Some(handle.write_txn()),
+            |snap| Self::prepare_view_insert(snap, stmt),
+            |(rewritten, _)| rewritten.insert.table_name.clone(),
+            |(rewritten, _)| rewritten.check_predicates.clone(),
+            |(rewritten, schema)| {
+                // 基表の疑似列 `id` を省略するビュー経由の INSERT は、通常の文と同じく受理しない。
+                if crate::sql::parser::insert_omits_pseudo_id(&rewritten.insert, &schema) {
+                    return Err(SqlSurfaceError::FeatureNotSupported {
+                        detail: "omitting the id pseudo-column is not supported through a view"
+                            .to_string(),
+                    });
+                }
+                self.execute_trigger_insert(handle, ctx, session, &rewritten.insert)
+                    .map(CoreOutcome::Insert)
+            },
+            Some(crate::sql::view_write_scope::InsteadOfGuard::new(
+                ctx.tenant_id(),
+                TriggerEvents::INSERT,
+            )),
+        )
+        .map(|(outcome, _base)| outcome)
+    }
+
+    /// トリガ本体の `UPDATE <view> ...` の実行（[`Self::execute_trigger_view_insert`] と同じ構成）。
+    fn execute_trigger_view_update(
+        &self,
+        handle: &TriggerWriteHandle<'_>,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedViewUpdate,
+    ) -> Result<CoreOutcome, SqlSurfaceError> {
+        use crate::catalog::trigger::TriggerEvents;
+        if stmt.operation_id().is_some() {
+            return Err(unsupported(BODY_UNSUPPORTED));
+        }
+        self.check_trigger_view_write(handle, ctx, stmt.view_name(), TriggerEvents::UPDATE)?;
+        self.run_view_write(
+            stmt.view_name(),
+            Some(handle.write_txn()),
+            |snap| crate::sql::view_dml::rewrite_view_update(snap, stmt),
+            |rewritten| match &rewritten.update {
+                ValidatedUpdateForm::Single(v) => v.table_name.clone(),
+                ValidatedUpdateForm::Predicate(v) => v.table_name().to_string(),
+            },
+            |rewritten| rewritten.check_predicates.clone(),
+            |rewritten| {
+                // ビューの述語を AND 合成した後の WHERE で、サブクエリの有無を求め直す。
+                let has_subquery = match &rewritten.update {
+                    ValidatedUpdateForm::Single(_) => false,
+                    ValidatedUpdateForm::Predicate(v) => {
+                        super::dml_subquery_exec::where_has_subquery(v.where_predicates())
+                    }
+                };
+                self.execute_trigger_update(handle, ctx, session, &rewritten.update, has_subquery)
+                    .map(CoreOutcome::Update)
+            },
+            Some(crate::sql::view_write_scope::InsteadOfGuard::new(
+                ctx.tenant_id(),
+                TriggerEvents::UPDATE,
+            )),
+        )
+        .map(|(outcome, _base)| outcome)
+    }
+
+    /// トリガ本体の `DELETE FROM <view> ...` の実行（[`Self::execute_trigger_view_insert`] と同じ構成）。
+    fn execute_trigger_view_delete(
+        &self,
+        handle: &TriggerWriteHandle<'_>,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedViewDelete,
+    ) -> Result<CoreOutcome, SqlSurfaceError> {
+        use crate::catalog::trigger::TriggerEvents;
+        if stmt.operation_id().is_some() {
+            return Err(unsupported(BODY_UNSUPPORTED));
+        }
+        self.check_trigger_view_write(handle, ctx, stmt.view_name(), TriggerEvents::DELETE)?;
+        self.run_view_write(
+            stmt.view_name(),
+            Some(handle.write_txn()),
+            |snap| crate::sql::view_dml::rewrite_view_delete(snap, stmt),
+            |rewritten| match &rewritten.delete {
+                DeleteStatement::SingleRow(v) => v.table_name.clone(),
+                DeleteStatement::Predicate(v) => v.table_name().to_string(),
+            },
+            // DELETE は `WITH CHECK OPTION` の検査対象外。
+            |_| Vec::new(),
+            |rewritten| {
+                self.execute_trigger_delete(handle, ctx, session, &rewritten.delete)
+                    .map(CoreOutcome::Delete)
+            },
+            Some(crate::sql::view_write_scope::InsteadOfGuard::new(
+                ctx.tenant_id(),
+                TriggerEvents::DELETE,
+            )),
+        )
+        .map(|(outcome, _base)| outcome)
+    }
+}
+
 /// トリガ本体の文が使う時刻の文脈。外側の文が張った時刻（`INSERT` の既定時刻・式スコープの時刻）が
 /// あれば引き継ぎ、無ければ（`UPDATE`／`DELETE` 等）ここで確定する。
 fn trigger_fallback_clock() -> Result<crate::sql::time_fn::StatementClock, SqlSurfaceError> {
@@ -602,7 +747,29 @@ impl CorePlHost<'_, '_> {
                 self.core
                     .execute_trigger_select(handle, self.ctx, self.session, stmt)
             }
-            // `INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... RETURNING`／`USING`・ビュー・データ変更 CTE・
+            ParsedSql::ViewInsert(stmt) if writes => {
+                // 書き込みの試行を数える（成功・失敗を問わず、実行の前に数える）。
+                if let HostTxn::Trigger(b) = &mut self.txn {
+                    b.write_attempts = b.write_attempts.saturating_add(1);
+                }
+                self.core
+                    .execute_trigger_view_insert(handle, self.ctx, self.session, &stmt)
+            }
+            ParsedSql::ViewUpdate(stmt) if writes => {
+                if let HostTxn::Trigger(b) = &mut self.txn {
+                    b.write_attempts = b.write_attempts.saturating_add(1);
+                }
+                self.core
+                    .execute_trigger_view_update(handle, self.ctx, self.session, &stmt)
+            }
+            ParsedSql::ViewDelete(stmt) if writes => {
+                if let HostTxn::Trigger(b) = &mut self.txn {
+                    b.write_attempts = b.write_attempts.saturating_add(1);
+                }
+                self.core
+                    .execute_trigger_view_delete(handle, self.ctx, self.session, &stmt)
+            }
+            // `INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... RETURNING`／`USING`・データ変更 CTE・
             // 一時表への振り分け等はすべて拒否する（許可リスト）。
             _ => Err(unsupported(BODY_UNSUPPORTED)),
         }

@@ -1024,7 +1024,8 @@ Issue #2228 の内部 API（`invoke_trigger_function_in_txn`）は両方を要�
 | `INSERT ... VALUES`（単一行・複数行） | 実行。SQL `INSERT` と同じ束縛・実行関数を通す。行数・バッチの上限は通常と同じ。入れ子の発火には束縛済みの通過証を引き継ぐ（深さ上限 `54001`） |
 | `UPDATE`（単一行 `id` 指定形・述語形） | 実行（Issue #3186。下の「Issue #3186 追記」） |
 | `DELETE`・表を読む `SELECT`（`SELECT INTO`・`PERFORM`・`FOR` を含む） | 実行（「Issue #3187 追記」） |
-| `INSERT` の `ON CONFLICT`・`RETURNING`・`INSERT ... SELECT`・ビュー・データ変更 CTE・SCHEMA 修飾の書き込み先・一時表への振り分け | `0A000`（許可リストに無い形。既知の差） |
+| 自動更新可能なビューへの `INSERT`・`UPDATE`・`DELETE` | 実行（Issue #4228。「Issue #4228 追記」） |
+| `INSERT` の `ON CONFLICT`・`RETURNING`・`INSERT ... SELECT`・データ変更 CTE・SCHEMA 修飾の書き込み先・一時表への振り分け | `0A000`（許可リストに無い形。既知の差） |
 
 ### 台帳（D10）
 
@@ -1041,7 +1042,7 @@ Issue #2228 の内部 API（`invoke_trigger_function_in_txn`）は両方を要�
 ### 既知の差・対象外
 
 - `UPDATE` は #3186、`DELETE`・表を読む `SELECT` は #3187 で対応済み
-- 一時表・SCHEMA 修飾の書き込み先・`ON CONFLICT`・`RETURNING`・`INSERT ... SELECT`・ビュー:
+- 一時表・SCHEMA 修飾の書き込み先・`ON CONFLICT`・`RETURNING`・`INSERT ... SELECT`（ビューは #4228 で対応済み）:
   本 Issue では `0A000`（本体からのルーチン呼び出しは上記のとおり `42883`）（受け皿の Issue は無い。要対応事項）
 - 書き込み後の `EXCEPTION` 捕捉は `0A000`（上記）
 - 構文解析は確定済みのカタログで行う。同じ Tx 内で作ったばかりの表を本体が参照すると、解析段で不在になる（fail-closed）
@@ -1078,7 +1079,7 @@ Issue #3184 節の「#3185 の担当」はこれで解消した。
 - 入れ子の発火には束縛済みの通過証を引き継ぐ（深さ上限 `54001`）。書き込み前に `write_attempts` を数え、
   書き込み後の `EXCEPTION` 捕捉は `0A000` のまま
 - 固定の `0A000` で拒否する形: `RETURNING`・WHERE 内のサブクエリ（#3187 は DELETE のみ対応。UPDATE への拡張は受け皿の Issue なし。要対応事項）・`UPDATE ... FROM`・
-  ビュー・一時表・データ変更 CTE・SCHEMA 修飾の書き込み先（内部キー）・`USING OPERATION_ID`／`PARTITIONED`
+  一時表・データ変更 CTE・SCHEMA 修飾の書き込み先（内部キー）・`USING OPERATION_ID`／`PARTITIONED`
 
 ### 自己変更の衝突（D6）の安全弁
 
@@ -1093,7 +1094,7 @@ AFTER STATEMENT からの同表 `UPDATE` は許す。入れ子（BEFORE UPDATE O
 
 ### 既知の差・対象外（#3186）
 
-- 本体の `UPDATE ... RETURNING`・`UPDATE ... FROM`・ビュー・一時表・SCHEMA 修飾の書き込み先は `0A000`（受け皿の Issue は無い）
+- 本体の `UPDATE ... RETURNING`・`UPDATE ... FROM`・一時表・SCHEMA 修飾の書き込み先は `0A000`（受け皿の Issue は無い）
 - SCHEMA 修飾の書き込み先は、関数定義時の埋め込み SQL の検証で拒否される場合がある（実行時の拒否は多重防御）
 - 一時表を持つ発火元セッションからの本体 `UPDATE` の `0A000` 固定テストは未整備（解析段で一時表の経路に振り分けられ、許可リストに無い）
 - wire・psql 経由の E2E は #3185、RLS・台帳・crash の網羅的な再検証は #3188 で実施済み（[trigger-ledger-consistency.md](trigger-ledger-consistency.md)）
@@ -1107,7 +1108,7 @@ AFTER STATEMENT からの同表 `UPDATE` は許す。入れ子（BEFORE UPDATE O
 | -- | ---- |
 | `DELETE`（単一行 `WHERE id = n`・述語形。`WHERE` のサブクエリを含む） | 実行。SQL `DELETE` と同じ束縛・実行関数を通す。台帳は記録せず（D10）、影響行数・走査行数の上限は通常と同じ。対象表の DELETE トリガは入れ子で発火し、深さ上限 `54001`。実行前に書き込みの試行を数える（`EXCEPTION` の fail-open 防止） |
 | 表を読む `SELECT`（`Select`〔`USING PLAN` なし〕・集計・広域取得・JOIN・集合演算。単純なビューは解析段で基表へ展開される） | 実行。外側の write txn が読み取り源なので、同じ文の先の行・同じ Tx の先の文の未 commit の変更が見える。RLS・束縛・上限は通常の読み取りと同じ実行本体を共有する（キャッシュは使わない） |
-| `DELETE ... RETURNING`・`DELETE ... USING`・データ変更 CTE・ビューへの `DELETE`・一時表・SCHEMA 修飾の対象・`USING PLAN` 付き `SELECT`・評価後射影形ビュー・`EXPLAIN` 等 | `0A000`（許可リストに無い形。`FOR UPDATE`・`USING PLAN` 付きの `SELECT` は `CREATE FUNCTION` の時点でも拒否される） |
+| `DELETE ... RETURNING`・`DELETE ... USING`・データ変更 CTE・一時表・SCHEMA 修飾の対象・`USING PLAN` 付き `SELECT`・評価後射影形ビュー・`EXPLAIN` 等 | `0A000`（許可リストに無い形。`FOR UPDATE`・`USING PLAN` 付きの `SELECT` は `CREATE FUNCTION` の時点でも拒否される） |
 
 テナント境界: `DELETE` の行キーは常に呼び出しテナントの `PolicyContext` から作られ、`SELECT` も `ctx` 付きの共通実行本体を通るため、
 他テナントの行は読めず消せない。権限は派生セッション（発火元の主体の写し）のロールで判定され（`42501`）、広がらない。
@@ -1124,7 +1125,7 @@ BEFORE STATEMENT・ループ後の AFTER ROW・AFTER STATEMENT・別表への `D
 ### 既知の差・対象外（Issue #3187）
 
 - 同じ表の行ループ中の本体 `DELETE` は `0A000`（BEFORE INSERT で同じ表の既存行を消す「置換」パターンを含む）
-- `DELETE ... RETURNING`・`USING`・ビュー・データ変更 CTE・一時表・SCHEMA 修飾の対象のトリガ本体での対応（受け皿の Issue は無い。要対応事項）
+- `DELETE ... RETURNING`・`USING`・データ変更 CTE・一時表・SCHEMA 修飾の対象のトリガ本体での対応（受け皿の Issue は無い。要対応事項）
 - 本体 `UPDATE` は #3186、wire 経由の E2E は #3185、RLS・台帳・crash の網羅的な再検証は #3188 で実施済み（[trigger-ledger-consistency.md](trigger-ledger-consistency.md)）
 
 ## Issue #3190 追記（行トリガの `WHEN` の評価経路）
@@ -1135,3 +1136,52 @@ TABLE-45・SQL-68 ポインタ。`CREATE TRIGGER ... WHEN (<条件>)` の評価�
 `run_trigger_with_handle` を `may_write: false` で呼ぶ。`TriggerOutcome::Proceed` が TRUE、`Skip` が
 FALSE・NULL。三値論理・数値の規則・NEW／OLD の束縛は通常のトリガ本体と同一。条件の形は条件式の節
 （`IF`・`WHILE` と同じ）に従い、`IS DISTINCT FROM` など評価できない形は発火時に `0A000`。
+
+## Issue #4228 追記（トリガ本体のビュー書き込み。TABLE-43・TABLE-45・SQL-68・SQL-80・RLS-10 ポインタ）
+
+自動更新可能なビューへの `INSERT`・`UPDATE`・`DELETE` を本体で受理する。影響行数・基表の行・外側の文のコマンドタグは
+ビューへの直接の文と同じ。autocommit と明示 Tx（DDL の前後・COMMIT・ROLLBACK）で同じ結果になる。
+
+### 経路（D1）
+
+- `run_tokens_trigger` に `ViewInsert`／`ViewUpdate`／`ViewDelete` の腕を足し、書き込みの試行を数えてから
+  `execute_trigger_view_*` へ流す。
+- 書き換えと指紋は `run_view_write`（セッション経路と同じ枠。writer 指定で試行 1 回）が担い、書き換え後の基表形を
+  既存の `execute_trigger_insert`／`update`／`delete` へ渡す。窓口の記録（遅延 FK）・台帳 D10・`#` の拒否・
+  `RETURNING`／`ON CONFLICT` の拒否・D6 の行ループガード・入れ子の発火は、基表名に対して既存の関数がそのまま担う。
+- `WITH CHECK OPTION` の述語と指紋照合は `run_view_write` が張る `ViewWriteScope` が窓口の書き込みへ運ぶ。
+- 採らなかった案: (a) セッション用の `execute_view_*` を直接呼ぶ（窓口の記録・D10・本体ガードを迂回する）、
+  (b) `ViewWriteScope` を張らずに基表の関数へ渡す（`WITH CHECK OPTION` を黙って外す fail-open）。
+
+### 閉じる形（D2）
+
+| 形 | 扱い |
+| -- | ---- |
+| 自動更新できないビュー・`WITH CHECK OPTION` 違反・述語のサブクエリ・`id` 以外の NOT NULL 違反 | ビューへの直接の文と同じコード（`55000`・`44000`・`42601`・`23502`）。外側の文ごと取り消される |
+| INSTEAD OF トリガを持つビュー | 固定文言の `0A000`（入れ子の INSTEAD OF の発火は未対応。受け皿の Issue は起票せず、対応しない。理由: 本体が参照できるビューは `public` のものだけで、`public` の表・ビューへはトリガを作れないため実際には到達しない。多重防御として判定を残す） |
+| SCHEMA 修飾のビュー・SCHEMA 配下の基表 | `0A000`（本体の既存規則。定義時の検証で拒否される場合がある） |
+| `RETURNING`・`ON CONFLICT`・疑似列 `id` の省略・`USING OPERATION_ID`・`PARTITIONED` | `0A000` |
+| 基表の BEFORE／AFTER トリガ | 発火する（通過証を引き継ぐ。深さ上限 `54001`） |
+
+### DDL を積んだ Tx（D3）
+
+- 本体の解析は重ね見の区間を開かず確定済みカタログを読むため、セッション経路の検査済みの印を持てない。代わりに、重ね見の
+  `Overlay.body_view_writes` に「この Tx の状態で本体のビュー書き込みを受理してよいか」を文の入口で記録する。
+- 規則は、名前を消す DDL（`removed`）・SCHEMA の DDL・SCHEMA 配下の関係の DROP・保護対象 DDL の印のどれも無い
+  ときだけ真。セッション経路が受理する状態より狭い側に固定する（fail-closed）。偽のとき本体のビュー書き込みは
+  `this statement is not supported after DDL inside a transaction block yet` の `0A000`。
+- 重ね見を張る入口は簡易クエリの通常の文だけが真にしうる。拡張クエリ・COPY の確定などの入口は偽（閉じる側）。
+  重ね見が無い（autocommit・DDL なしの Tx）ときは制約なし。
+- 本体の基表書き込み（`PathSnap::Writer`）も同じ重ね見に立つ。
+
+### 権限・テナント（D4）
+
+- 権限は派生セッションのロール（発火元の写し）で、解析段のゲートがビューに対するビットを判定する（セッション経路と
+  同じ主体・同じビット）。`SECURITY DEFINER` は従来どおり `0A000`。
+- INSTEAD OF の判定・ビュー定義・基表スキーマは呼び出しテナントの scope と同じ write txn から引く。新しい固定文言は
+  ビュー名・基表名・他テナントの情報を含めない。
+
+### 既知の差
+
+- 同じ Tx で作ったビューは、本体の解析が確定済みカタログを見るため `42P01` になる（閉じる側）。
+- 本体の `nextval`・`setval` は #3763 が担う。

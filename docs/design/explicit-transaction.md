@@ -6348,7 +6348,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - DROP の後のビュー書き込み、一時表の経路の版の食い違い（`SELECT`・素の `UPDATE`）。
 - INSTEAD OF つきビューへの DML、データ変更 CTE の主クエリがビューを読む形、列別名つきビューを元にする結合 DML（autocommit との一致は未確認）。
 - matview を元にする結合 DML・`MERGE`（`sql3971`・`sql3973`。autocommit も固定文言の `0A000`）。PG17 は受理するため意図的な拒否とは書かず #3533 が担う。
-- トリガ関数の本体からのビュー書き込み（`sql3974`。autocommit も同じ文言 `feature not supported: this statement is not supported inside a trigger function body` の `0A000`）。本体の許可リストに無い未対応の形で、#4228 が担う。
+- トリガ関数の本体からのビュー書き込み（`sql3974`。autocommit も同じ文言 `feature not supported: this statement is not supported inside a trigger function body` の `0A000`）。本体の許可リストに無い未対応の形だった。Issue #4228 で受理した（`docs/design/plpgsql-subset.md` の「Issue #4228 追記」）。
 - 独立 Issue にすべきかの判断は承認待ち（未起票）。
 
 ### 突合

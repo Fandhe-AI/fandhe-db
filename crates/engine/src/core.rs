@@ -6403,8 +6403,7 @@ impl EngineCore {
         &self,
         sql: &str,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
-        let tokens = crate::sql::lexer::tokenize_marked(sql)?;
-        let tokens = crate::sql::cursor::insert_omitted_delimiter(sql, tokens, &self.result_limits);
+        let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
         self.parse_tokens(tokens)
     }
 
@@ -10352,8 +10351,7 @@ impl EngineCore {
         path: Option<PreparedPathInput<'_>>,
         gate: &mut PathGate,
     ) -> Result<PreparedSql, crate::sql::allowlist::SqlSurfaceError> {
-        let lexed = crate::sql::lexer::tokenize_with_params(sql)?;
-        let lexed = crate::sql::cursor::insert_omitted_delimiter(sql, lexed, &self.result_limits);
+        let lexed = crate::sql::cursor::tokenize_with_params_motion(sql, &self.result_limits)?;
         let mut tokens = Self::normalize_row_count_clauses(lexed)?;
         // `schema.table` のテーブル参照を解決して未修飾の名前（public）または内部キー（テナントの
         // SCHEMA 配下）へ置き換える（TABLE-27・Issue #1714・#1717）。位置推論・型推論・Bind の再
@@ -12570,8 +12568,7 @@ impl EngineCore {
         session: &mut crate::sql::mode::SessionState,
         sql: &str,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        let tokens = crate::sql::lexer::tokenize_marked(sql)?;
-        let tokens = crate::sql::cursor::insert_omitted_delimiter(sql, tokens, &self.result_limits);
+        let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
         // SQL-38 (4)・Issue #1958: `LOCK` はトランザクション外なら、構造検証の後・SCHEMA 解決と
         // `search_path` ゲートより前に `25P01` にする（名前由来の `3F000`／`42P01` に化けさせない）。
         if crate::sql::lock_table::is_lock_statement(&tokens) {
@@ -12747,9 +12744,7 @@ impl EngineCore {
             let _session_tz_scope = session_time_zone_scope(session);
             // `parse_sql` と同じ字句解析 → 構文検証に、一時カタログの細かいゲートを足したもの。
             let parsed = (|| {
-                let tokens = crate::sql::lexer::tokenize_marked(sql)?;
-                let tokens =
-                    crate::sql::cursor::insert_omitted_delimiter(sql, tokens, &self.result_limits);
+                let tokens = crate::sql::cursor::tokenize_marked_motion(sql, &self.result_limits)?;
                 // SQL-38 (4)・Issue #1958: `Idle`（トランザクション外）の `LOCK` は構造検証の後、
                 // 名前解決・`search_path` ゲートより前に `25P01`（`Failed` は上で `25P02` 済み）。
                 if txn.status() == crate::sql::transaction::TransactionStatus::Idle
@@ -23414,6 +23409,28 @@ impl EngineCore {
         Err(SqlSurfaceError::LockNotAvailable)
     }
 
+    /// ビューへの `INSERT` の書き換えと基表スキーマの取得（セッション経路・トリガ本体が共有する）。
+    fn prepare_view_insert(
+        snap: &crate::sql::view_write_scope::ViewWriteSrc<'_>,
+        stmt: &crate::sql::allowlist::ValidatedViewInsert,
+    ) -> Result<
+        (
+            crate::sql::view_insert::RewrittenViewInsert,
+            crate::catalog::TableSchema,
+        ),
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        use crate::sql::allowlist::SqlSurfaceError;
+        let rewritten = crate::sql::view_insert::rewrite_view_insert(snap, stmt)?;
+        let schema = snap
+            .table_schema(&rewritten.insert.table_name)
+            .map_err(|e| match e {
+                CatalogError::TableNotFound(name) => SqlSurfaceError::UndefinedTable { name },
+                other => crate::catalog::table_lookup_error(other),
+            })?;
+        Ok((rewritten, schema))
+    }
+
     /// ビューへの `INSERT`（TABLE-43・Issue #1671）の実行本体。autocommit 腕・明示トランザクション腕
     /// から呼ばれる。現在のカタログでビューを基表形の INSERT へ書き換え
     /// （[`crate::sql::view_insert::rewrite_view_insert`]）、既存の基表 INSERT 経路
@@ -23429,22 +23446,10 @@ impl EngineCore {
         instead_of_guard: Option<crate::sql::view_write_scope::InsteadOfGuard>,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<(crate::sql::SqlOutcome, String), crate::sql::allowlist::SqlSurfaceError> {
-        use crate::sql::allowlist::SqlSurfaceError;
         self.run_view_write(
             stmt.view_name(),
             writer,
-            |snap| {
-                let rewritten = crate::sql::view_insert::rewrite_view_insert(snap, stmt)?;
-                let schema =
-                    snap.table_schema(&rewritten.insert.table_name)
-                        .map_err(|e| match e {
-                            CatalogError::TableNotFound(name) => {
-                                SqlSurfaceError::UndefinedTable { name }
-                            }
-                            other => crate::catalog::table_lookup_error(other),
-                        })?;
-                Ok((rewritten, schema))
-            },
+            |snap| Self::prepare_view_insert(snap, stmt),
             |(rewritten, _)| rewritten.insert.table_name.clone(),
             |(rewritten, _)| rewritten.check_predicates.clone(),
             |(rewritten, schema)| {
