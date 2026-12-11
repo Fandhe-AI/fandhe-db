@@ -1192,3 +1192,46 @@ fn schema_usage_is_required_to_resolve_a_constraint_name() {
         );
     });
 }
+
+/// `SET CONSTRAINTS` は 1 文として文数の上限に数える。上限を越えた文はカタログを走査せず `54000` で失敗する。
+#[test]
+fn set_constraints_counts_toward_the_statement_limit() {
+    use engine::sql::transaction::TransactionLimits;
+    use std::time::Duration;
+    both(|e| {
+        let (core, _guard) = new_core("sql4242-stmt-limit");
+        schema(&core);
+        let core = core.with_transaction_limits(TransactionLimits {
+            max_duration: Duration::from_secs(60),
+            max_statements: 3,
+        });
+        let mut s = ddl_session_for("alice");
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        for _ in 0..3 {
+            assert_eq!(
+                run(
+                    &core,
+                    e,
+                    "alice",
+                    &mut s,
+                    &mut txn,
+                    "SET CONSTRAINTS ALL DEFERRED"
+                ),
+                "OK"
+            );
+        }
+        assert_eq!(
+            run(
+                &core,
+                e,
+                "alice",
+                &mut s,
+                &mut txn,
+                "SET CONSTRAINTS ALL DEFERRED"
+            ),
+            "54000"
+        );
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+    });
+}
