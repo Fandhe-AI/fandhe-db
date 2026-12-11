@@ -7426,10 +7426,19 @@ pub(super) fn bind_expr_any(
                 && prebound_lhs.is_none()
                 && matches!(&**lhs, Expr::Number(_))
                 && !matches!(&**rhs, Expr::Number(_));
+            // Issue #3559: `%` の小数リテラル被演算子（小数・指数表記・int8 超の整数）は
+            // `rem_numeric_operand` が生の文字列から正確な `Decimal` を作る。f64 経由の
+            // `parse_number_literal`（2^53・有限性の検証）を通さないよう、束縛はプレースホルダに置き換える。
+            let rem_literal_slot = |e: &Expr| -> Option<(BoundExpr, ExprType)> {
+                (*op == BinOp::Rem && rem_decimal_literal(e))
+                    .then(|| (BoundExpr::Number(0.5), ExprType::Scalar))
+            };
             let lhs_first = if let Some(pre) = prebound_lhs {
                 Some(pre)
             } else if defer_lhs {
                 None
+            } else if let Some(slot) = rem_literal_slot(lhs) {
+                Some(slot)
             } else if is_comparison || numeric_mode {
                 Some(bind_expr_any(lhs, env, node_budget)?)
             } else {
@@ -7445,6 +7454,8 @@ pub(super) fn bind_expr_any(
             };
             let (r, rt) = if let Some(b) = exact_rhs {
                 (b, ExprType::Numeric)
+            } else if let Some(slot) = rem_literal_slot(rhs) {
+                slot
             } else if is_comparison || numeric_mode {
                 bind_expr_any(rhs, env, node_budget)?
             } else {

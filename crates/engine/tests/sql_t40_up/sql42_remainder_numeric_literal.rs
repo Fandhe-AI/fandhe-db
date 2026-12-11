@@ -276,3 +276,18 @@ fn out_of_range_is_22003_not_approximated() {
         "22003"
     );
 }
+
+/// int8 超の整数・2^53 超の指数表記のリテラルは f64 を経由せず正確な numeric で剰余を取る。
+/// 表現できない非有限相当（`1e309`）は近似せず 0A000（numeric の 38 桁超は未対応）。
+#[test]
+fn large_literals_bypass_f64_literal_guard() {
+    let (core, _p, _g) = setup("sql42-remnum-large");
+    for (sql, want) in [
+        ("SELECT 10000000000000000000 % 7", "3"),
+        ("SELECT 7 % 10000000000000000000", "7"),
+        ("SELECT 1e16 % 7", "4"),
+    ] {
+        assert_eq!(scalar_text(&core, sql), want, "{sql}");
+    }
+    assert_eq!(code(&core, "t1", "SELECT 1e309 % 1"), "0A000");
+}
