@@ -7,6 +7,8 @@
 //! - `DEFERRABLE INITIALLY DEFERRED`: 明示 Tx（DDL 済みを含む）では文が成功し、違反は COMMIT で `23503` になって
 //!   Tx ごと巻き戻る。autocommit は 1 文が 1 Tx なので文の終わりに `23503`。
 //! - `NOT DEFERRABLE`・`DEFERRABLE INITIALLY IMMEDIATE`: どの経路でも文末に `23503`（明示 Tx は `Failed`）。
+//! - `SAVEPOINT` との組み合わせ: `ROLLBACK TO` で巻き戻した副文の書き込みは COMMIT の検査から外れ、残した
+//!   違反は巻き戻しで見逃されない。副文の失敗は Tx を `Failed` にし、何も残さない。
 //! - `SET CONSTRAINTS` は非対応のため `42601` のまま（fail-closed。`docs/design/foreign-key.md` の D14）。
 //! - 3 テナント（alice・bob・carol）で、他テナントの表・親行・制約が検査にも応答にも現れない。
 //!
@@ -337,6 +339,7 @@ fn immediate_fk_written_by_a_dm_cte_trigger_is_still_checked_at_the_end_of_the_s
 
 /// `SET CONSTRAINTS` は非対応（`42601`）のままで、即時検査への切り替えも遅延への切り替えも黙って受理しない。
 /// autocommit・明示 Tx のどちらでも同じ。
+/// tracked: #4242
 #[test]
 fn set_constraints_stays_unsupported() {
     let (core, _g) = single("setc", "AFTER", Kind::Deferred);
@@ -407,5 +410,121 @@ fn three_tenants_never_see_each_others_rows_or_constraints() {
                 "{label}"
             );
         }
+    }
+}
+
+/// 明示 Tx（簡易・拡張）で `steps` を順に流す。`ext_cte` が真なら `WITH` で始まる文だけ拡張クエリで流す。
+/// 各ステップの `code`（`OK` か `ERR`）を返し、最後の Tx の状態を添える。
+fn run_steps(
+    core: &EngineCore,
+    extended: bool,
+    steps: &[&str],
+) -> (Vec<String>, TransactionStatus) {
+    let mut s = ddl_session_for("alice");
+    let mut txn: SessionTransaction<'_> = core.new_session_transaction();
+    let mut out = Vec::new();
+    for q in steps {
+        let r = if extended && q.starts_with("WITH") {
+            ext(core, "alice", &mut s, &mut txn, q)
+        } else {
+            tx(core, "alice", &mut s, &mut txn, q)
+        };
+        out.push(code(&r));
+    }
+    (out, txn.status())
+}
+
+const CTE5: &str =
+    "WITH d AS (INSERT INTO s.tt (id, body) VALUES (5, 'n') RETURNING id) SELECT id FROM d";
+const CTE6: &str =
+    "WITH d AS (INSERT INTO s.tt (id, body) VALUES (6, 'm') RETURNING id) SELECT id FROM d";
+
+fn assert_nothing_left(core: &EngineCore, ctxt: &str) {
+    assert_eq!(
+        auto_rows(core, "alice", "SELECT id, pid FROM dc"),
+        "[]",
+        "{ctxt}"
+    );
+    assert_eq!(
+        auto_rows(core, "alice", "SELECT id, body FROM s.tt ORDER BY id"),
+        TT_BASE,
+        "{ctxt}"
+    );
+}
+
+/// `SAVEPOINT` の後の副文の違反は `ROLLBACK TO` で消え、COMMIT は成功して何も残らない。
+#[test]
+fn savepoint_rollback_to_drops_the_deferred_fk_check_of_a_dm_cte() {
+    for extended in [false, true] {
+        let (core, _g) = single(&format!("sp-rb-{extended}"), "AFTER", Kind::Deferred);
+        let (r, st) = run_steps(
+            &core,
+            extended,
+            &["BEGIN", "SAVEPOINT sp", CTE5, "ROLLBACK TO sp", "COMMIT"],
+        );
+        assert!(r.iter().all(|c| c == "OK"), "{extended}: {r:?}");
+        assert_eq!(st, TransactionStatus::Idle, "{extended}");
+        assert_nothing_left(&core, &format!("{extended}"));
+    }
+}
+
+/// 同じ形で `ROLLBACK TO` せずに COMMIT すると `23503` で Tx ごと巻き戻る。
+#[test]
+fn savepoint_without_rollback_to_fails_at_commit() {
+    for extended in [false, true] {
+        let (core, _g) = single(&format!("sp-keep-{extended}"), "AFTER", Kind::Deferred);
+        let (r, st) = run_steps(&core, extended, &["BEGIN", "SAVEPOINT sp", CTE5, "COMMIT"]);
+        assert_eq!(&r[..3], ["OK", "OK", "OK"], "{extended}: {r:?}");
+        assert!(r[3].starts_with("23503"), "{extended}: {r:?}");
+        assert_eq!(st, TransactionStatus::Idle, "{extended}");
+        assert_nothing_left(&core, &format!("{extended}"));
+    }
+}
+
+/// `SAVEPOINT` の前の違反を残したまま、後の副文を `ROLLBACK TO` で巻き戻しても、前の違反は COMMIT で `23503`
+/// になる（巻き戻しで書き込みの記録が丸ごと消えて見逃されない）。
+#[test]
+fn savepoint_rollback_to_keeps_the_earlier_violation() {
+    for extended in [false, true] {
+        let (core, _g) = single(&format!("sp-earlier-{extended}"), "AFTER", Kind::Deferred);
+        let (r, st) = run_steps(
+            &core,
+            extended,
+            &[
+                "BEGIN",
+                CTE5,
+                "SAVEPOINT sp",
+                CTE6,
+                "ROLLBACK TO sp",
+                "COMMIT",
+            ],
+        );
+        assert_eq!(&r[..5], ["OK", "OK", "OK", "OK", "OK"], "{extended}: {r:?}");
+        assert!(r[5].starts_with("23503"), "{extended}: {r:?}");
+        assert_eq!(st, TransactionStatus::Idle, "{extended}");
+        assert_nothing_left(&core, &format!("{extended}"));
+    }
+}
+
+/// 副文が 2 つで 2 つ目が失敗（主キー重複）する形は、Tx を `Failed` にし、ROLLBACK の後に何も残らない。
+#[test]
+fn second_substatement_failure_fails_the_tx_and_leaves_nothing() {
+    let two = "WITH a AS (INSERT INTO s.tt (id, body) VALUES (5, 'n') RETURNING id), \
+               b AS (INSERT INTO s.tt (id, body) VALUES (1, 'dup') RETURNING id) \
+               SELECT id FROM a";
+    for extended in [false, true] {
+        let (core, _g) = single(&format!("two-{extended}"), "AFTER", Kind::Deferred);
+        let mut s = ddl_session_for("alice");
+        let mut txn: SessionTransaction<'_> = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        let r = if extended {
+            ext(&core, "alice", &mut s, &mut txn, two)
+        } else {
+            tx(&core, "alice", &mut s, &mut txn, two)
+        };
+        assert!(r.is_err(), "{extended}: {}", show(&r));
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{extended}");
+        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        assert_nothing_left(&core, &format!("{extended}"));
     }
 }
