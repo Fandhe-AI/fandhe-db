@@ -1367,7 +1367,7 @@ fn wire27_rollback_to_keeps_older_scroll_cursor_and_closes_newer_one() {
 }
 
 /// 区切り語必須の拒否の ErrorResponse のメッセージは main と同じ（Issue #3556）。区切り語を省いても
-/// 受理されない形（引用付き識別子・余剰トークン）の文言が main と同じ。
+/// 受理されない形（`ALL` の名前・余剰トークン）の文言が main と同じ。
 #[test]
 fn wire27_rejected_delimiter_forms_keep_main_error_messages() {
     let (core, _guard) = new_core_with_rows();
@@ -1375,9 +1375,9 @@ fn wire27_rejected_delimiter_forms_keep_main_error_messages() {
     let addr = spawn_server_with_engine(&users_path, core);
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     for (sql, message) in [
-        ("FETCH \"next\" c;", "expected FROM or IN"),
-        ("FETCH FORWARD \"c\";", "malformed FETCH statement"),
-        ("MOVE FORWARD \"c\";", "malformed MOVE statement"),
+        ("FETCH NEXT \"all\";", "expected FROM or IN"),
+        ("MOVE FORWARD \"all\";", "expected FROM or IN"),
+        ("FETCH NEXT c d;", "expected FROM or IN"),
     ] {
         simple_ok(&mut stream, "BEGIN;", "BEGIN");
         send_simple_query(&mut stream, sql);
@@ -1385,4 +1385,30 @@ fn wire27_rejected_delimiter_forms_keep_main_error_messages() {
         assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{sql}");
         simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
     }
+}
+
+/// 二重引用符付きの語を含む区切り語なしの形が受理される（`FROM` を補った形と同じ結果）。
+/// 存在しないカーソル名は `34000` で、他のカーソルの存在情報を漏らさない。
+#[test]
+fn wire27_quoted_omitted_delimiter_forms_are_accepted() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE c SCROLL CURSOR FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "MOVE FORWARD \"c\";", "MOVE 1");
+    send_simple_query(&mut stream, "FETCH \"next\" c;");
+    read_row_description(&mut stream);
+    assert_eq!(peek_message_type(&mut stream), b'D');
+    read_data_row(&mut stream);
+    assert_eq!(read_command_complete(&mut stream), "FETCH 1");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "FETCH NEXT \"nope\";");
+    expect_error_response_with_sqlstate(&mut stream, "34000");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
 }

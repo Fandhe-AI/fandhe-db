@@ -3665,3 +3665,5 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `catalog::privilege::tests`（根・ビュー・matview の下・`unnest` の到達と定義変更での指紋の変化、表定義を読まないこと、`CorruptSchema` の形）、`core::select_privilege_tests`（SQL の DDL での到達・作成時の `Resolved` の依存先との一致・作成後の `ADD COLUMN`）、`sql::cursor_recheck::tests`（宣言の成功と内側の表の変更での失効 `55000`）。
 - 集計 `FILTER` 内の受理されない副問い合わせの拒否は、意図的な拒否として残す（設計記録 D4。理由つき）。
 - 対象外: 作成経路の字句走査（`lateral_body_relations`。存在確認・`DROP TABLE` の `2BP01`）を構文解析へ置き換えること（本 Issue は指紋の閉包だけ。受け皿の Issue は未起票・承認待ち）。
+
+- Issue #3614（FETCH／MOVE の引用付き識別子を区切り語なしでも受理。WIRE-27・WIRE-15）: `sql::cursor::insert_omitted_delimiter` を、再解析を先に行い、末尾の引用付きトークンを常にカーソル名として扱って判定し、`FROM` を補った列が区切り語必須の解析で受理されるときだけ補う形に変えた（区切り語必須の解析は不変）。テストは `sql::cursor::motion_parity`（`testdata/fetch_move_main_parity.tsv` は結果の列と手書き行だけ更新。main の列は既存行で不変）、`sql_cursor_pg17_parity`・`sql_cursor`・`wire15_cursor`。引用付きの向き語・文頭語の形の PG17 実測は未実施。対象外: 予約語の綴りのカーソル名（#3615）、字句解析の 1 回化（#3617）、main 列の採取手順の固定（#3618）、引用なしの大文字カーソル名の畳み込み（既存の識別子契約により対応しない）。

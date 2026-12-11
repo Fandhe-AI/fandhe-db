@@ -411,30 +411,36 @@ fn ambiguous_fetch_forms_match_pg17_measurements() {
     check_forms(AMBIGUOUS_FORMS_PG17);
 }
 
-/// 二重引用符付きの文頭語・向き語・`ALL`・`IN`・カーソル名を含む形と、件数だけで上限を超える形
-/// （`22000`）は、区切り語が必須だった従来（main）の結果のまま（Issue #3556）。区切り語を省いた形は拒否（`42601`）、区切り語を伴う形は受理する。
-/// 全組み合わせの照合は `sql::cursor` の単体テスト（`testdata/fetch_move_main_parity.tsv`）が持ち、
-/// ここでは単純問い合わせの経路（字句解析から実行まで）で代表を固定する。
-const QUOTED_FORMS_UNCHANGED: &[(&str, &str)] = &[
-    ("FETCH \"next\" c", "err:42601"),
-    ("MOVE \"next\" c", "err:42601"),
-    ("FETCH NEXT \"in\"", "err:42601"),
-    ("FETCH NEXT \"c\"", "err:42601"),
-    ("FETCH \"next\"", "err:42601"),
-    ("\"FETCH\" c", "err:42601"),
-    ("\"MOVE\" NEXT c", "err:42601"),
-    ("FETCH 10001", "err:22000"),
-    ("MOVE 10001", "err:22000"),
-    ("FETCH 10001 c", "err:22000"),
+/// 二重引用符付きの語を含む区切り語なしの形は、同じ文に `FROM` を補った形と同じ結果になる（Issue #3614）。
+/// 期待値は PG17 の実測ではない。全組み合わせの照合は `sql::cursor` の単体テスト
+/// （`testdata/fetch_move_main_parity.tsv`）が持ち、ここでは単純問い合わせの経路で代表を固定する。
+const QUOTED_OMITTED_FORMS: &[(&str, &str)] = &[
+    ("FETCH \"next\" c", "rows:1"),
+    ("MOVE \"next\" c", "move:1"),
+    ("FETCH NEXT \"in\"", "err:34000"),
+    ("FETCH NEXT \"c\"", "rows:1"),
+    ("FETCH \"next\"", "rows:3"),
+    ("\"FETCH\" c", "rows:1"),
+    ("\"MOVE\" NEXT c", "move:1"),
     ("FETCH \"next\" FROM c", "rows:1"),
     ("FETCH NEXT \"in\" c", "rows:1"),
     ("FETCH NEXT FROM \"c\"", "rows:1"),
 ];
 
-/// 引用付きの形が従来どおりであること。
+/// 件数だけで上限を超える形（`22000`）と、引用付きでも名前にならない形（`ALL`）は拒否のまま。
+const QUOTED_REJECTED_FORMS: &[(&str, &str)] = &[
+    ("FETCH 10001", "err:22000"),
+    ("MOVE 10001", "err:22000"),
+    ("FETCH 10001 c", "err:22000"),
+    ("FETCH 10001 \"c\"", "err:22000"),
+    ("FETCH NEXT \"all\"", "err:42601"),
+];
+
+/// 引用付きの区切り語なしの形が `FROM` を補った形と同じ結果であること。
 #[test]
-fn quoted_motion_forms_keep_pre_omission_results() {
-    check_forms(QUOTED_FORMS_UNCHANGED);
+fn quoted_omitted_forms_match_the_explicit_forms() {
+    check_forms(QUOTED_OMITTED_FORMS);
+    check_forms(QUOTED_REJECTED_FORMS);
 }
 
 /// 文ごとに新しい Tx で `c`（SCROLL）と向き語名のカーソルを用意して実行し、結果が期待どおりか確かめる。
