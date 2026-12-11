@@ -671,6 +671,8 @@ fn observe_group_enumeration(
     // 索引全体を無条件で `to_string`/`to_vec` する既存の infallible な複製を
     // 避け、容量検査より前に確保が起きないようにする）。スロット列
     // （`&[u32]`）は借用のまま [`observe_group_slots`] へ渡せるため複製不要。
+    // スロット単位の確認は列挙全体で 1 つの RowCheck を共有する（グループごとに作ると即時評価が増える）。
+    let mut row_check = crate::interrupt::RowCheck::new();
     for (value, slots) in groups {
         // Issue #1952: 協調的中断の確認点（索引経路のグループ値ごと。`with_visible_row` を通らない
         // commit 前の読み取り経路）。
@@ -690,6 +692,7 @@ fn observe_group_enumeration(
             continue;
         }
         match observe_group_slots(
+            &mut row_check,
             snapshot,
             slots,
             schema,
@@ -735,6 +738,7 @@ fn observe_group_enumeration(
             return Ok(true);
         }
         match observe_group_slots(
+            &mut row_check,
             snapshot,
             &null_slots,
             schema,
@@ -785,6 +789,7 @@ fn observe_group_count_only(
 /// （[`observe_group_enumeration`] のドキュメント参照）。
 #[allow(clippy::too_many_arguments)]
 fn observe_group_slots(
+    row_check: &mut crate::interrupt::RowCheck,
     snapshot: &crate::sql::arena_cache::SqlArenaSnapshot,
     slots: &[u32],
     schema: &TableSchema,
@@ -801,8 +806,8 @@ fn observe_group_slots(
     let arena = snapshot.arena();
     let mut expr_scratch: Vec<StackValue> = Vec::new();
     for &slot in slots {
-        // Issue #1952: 協調的中断の確認点（索引経路のスロットごと。commit 前の読み取り経路）。
-        crate::interrupt::check()?;
+        // Issue #1952・#3585: 協調的中断の確認点（列挙形のスロットごと。commit 前の読み取り経路）。
+        row_check.tick()?;
         let slot_idx = usize::try_from(slot)
             .map_err(|_| accumulator_bug("candidate slot does not fit in usize"))?;
         // 集計 `id` 値は rowid → 応答境界（従来方式の表の `id` 列値）を明示的に通す
