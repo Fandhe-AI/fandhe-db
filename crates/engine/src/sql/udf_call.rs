@@ -7426,6 +7426,15 @@ pub(super) fn bind_expr_any(
                 && prebound_lhs.is_none()
                 && matches!(&**lhs, Expr::Number(_))
                 && !matches!(&**rhs, Expr::Number(_));
+            // Issue #3559: 数値リテラルと `%` 式の比較では、リテラルの束縛を `%` 側の束縛後へ遅らせる
+            // （`%` が numeric 剰余なら、リテラルは f64 検証を通さず正確な `Decimal` で比較する）。
+            let cmp_rem_other = |e: &Expr| matches!(e, Expr::Binary { op: BinOp::Rem, .. });
+            let cmp_defer_lhs = is_comparison
+                && prebound_lhs.is_none()
+                && matches!(&**lhs, Expr::Number(_))
+                && cmp_rem_other(rhs);
+            let cmp_defer_rhs =
+                is_comparison && matches!(&**rhs, Expr::Number(_)) && cmp_rem_other(lhs);
             // Issue #3559: `%` の小数リテラル被演算子（小数・指数表記・int8 超の整数）は
             // `rem_numeric_operand` が生の文字列から正確な `Decimal` を作る。f64 経由の
             // `parse_number_literal`（2^53・有限性の検証）を通さないよう、束縛はプレースホルダに置き換える。
@@ -7435,7 +7444,7 @@ pub(super) fn bind_expr_any(
             };
             let lhs_first = if let Some(pre) = prebound_lhs {
                 Some(pre)
-            } else if defer_lhs {
+            } else if defer_lhs || cmp_defer_lhs {
                 None
             } else if let Some(slot) = rem_literal_slot(lhs) {
                 Some(slot)
@@ -7454,6 +7463,12 @@ pub(super) fn bind_expr_any(
             };
             let (r, rt) = if let Some(b) = exact_rhs {
                 (b, ExprType::Numeric)
+            } else if cmp_defer_rhs
+                && lhs_first
+                    .as_ref()
+                    .is_some_and(|(b, _)| is_decimal_literal_rem(lhs, b))
+            {
+                (BoundExpr::Number(0.5), ExprType::Scalar)
             } else if let Some(slot) = rem_literal_slot(rhs) {
                 slot
             } else if is_comparison || numeric_mode {
@@ -7464,7 +7479,10 @@ pub(super) fn bind_expr_any(
             let (l, lt) = match lhs_first {
                 Some(x) => x,
                 None => match (rt == ExprType::Numeric, literal_exact(lhs)) {
-                    (true, Some(b)) => (b, ExprType::Numeric),
+                    (true, Some(b)) if !cmp_defer_lhs => (b, ExprType::Numeric),
+                    _ if cmp_defer_lhs && is_decimal_literal_rem(rhs, &r) => {
+                        (BoundExpr::Number(0.5), ExprType::Scalar)
+                    }
                     _ => bind_expr_any(lhs, env, node_budget)?,
                 },
             };
@@ -7474,19 +7492,26 @@ pub(super) fn bind_expr_any(
             {
                 // Issue #3559: 小数リテラルの `%` の結果は、numeric 式・数値リテラル・整数式とだけ
                 // 正確に比較する。それ以外の組は従来どおり cast-only の拒否へ任せる。
-                let side = |e: &Expr, b: &BoundExpr, t: ExprType| -> Option<BoundExpr> {
+                let side = |e: &Expr,
+                            b: &BoundExpr,
+                            t: ExprType|
+                 -> Result<Option<BoundExpr>, SqlSurfaceError> {
                     if t == ExprType::Numeric {
-                        return is_decimal_literal_rem(e, b).then(|| b.clone());
+                        return Ok(is_decimal_literal_rem(e, b).then(|| b.clone()));
                     }
                     if let Expr::Number(raw) = e {
+                        // 表現できないリテラル（38 桁超・scale 超過）は近似せず 0A000。
                         return crate::numeric::parse_literal_exact(raw)
-                            .ok()
-                            .map(BoundExpr::Numeric);
+                            .map(|d| Some(BoundExpr::Numeric(d)))
+                            .map_err(|_| SqlSurfaceError::FeatureNotSupported {
+                                detail: "numeric comparison literal is out of supported range"
+                                    .to_string(),
+                            });
                     }
-                    rem_integer_operand(e, b, env)
-                        .then(|| rem_harden_operand(Some(e), b.clone(), env))
+                    Ok(rem_integer_operand(e, b, env)
+                        .then(|| rem_harden_operand(Some(e), b.clone(), env)))
                 };
-                if let (Some(nl), Some(nr)) = (side(lhs, &l, lt), side(rhs, &r, rt)) {
+                if let (Some(nl), Some(nr)) = (side(lhs, &l, lt)?, side(rhs, &r, rt)?) {
                     return Ok((
                         BoundExpr::Builtin {
                             f: BuiltinFn::NumericCompare(*op),
@@ -7518,7 +7543,9 @@ pub(super) fn bind_expr_any(
             if *op == BinOp::Rem
                 && lt == ExprType::Scalar
                 && rt == ExprType::Scalar
-                && !(rem_integer_operand(lhs, &l, env) && rem_integer_operand(rhs, &r, env))
+                && (rem_decimal_literal(lhs)
+                    || rem_decimal_literal(rhs)
+                    || !(rem_integer_operand(lhs, &l, env) && rem_integer_operand(rhs, &r, env)))
             {
                 // Issue #3559: 小数リテラルを含む組は PG と同じく numeric の剰余で評価する
                 // （f64 の fmod は経由しない）。非リテラル側は整数と証明できるものだけを通す。
@@ -9985,7 +10012,7 @@ fn text_arithmetic_error() -> SqlSurfaceError {
 
 /// `%` の被演算子が numeric になる数値リテラルか（小数・指数表記・int8 を超える整数。Issue #3559）。
 fn rem_decimal_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Number(raw) if classify_exact_int_literal(raw).is_none())
+    matches!(expr, Expr::Number(raw) if classify_integer_literal(raw).is_none())
 }
 
 /// 小数リテラルを含む `%` の被演算子を numeric レーンへ載せる。リテラルは正確な `Decimal`、
@@ -9997,7 +10024,7 @@ fn rem_numeric_operand(
     env: &BindEnv<'_>,
 ) -> Result<BoundExpr, SqlSurfaceError> {
     if let Expr::Number(raw) = expr {
-        if classify_exact_int_literal(raw).is_none() {
+        if classify_integer_literal(raw).is_none() {
             return crate::numeric::parse_literal_exact(raw)
                 .map(BoundExpr::Numeric)
                 .map_err(|_| SqlSurfaceError::FeatureNotSupported {

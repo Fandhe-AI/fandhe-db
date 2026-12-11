@@ -279,6 +279,8 @@ fn out_of_range_is_22003_not_approximated() {
 
 /// int8 超の整数・2^53 超の指数表記のリテラルは f64 を経由せず正確な numeric で剰余を取る。
 /// 表現できない非有限相当（`1e309`）は近似せず 0A000（numeric の 38 桁超は未対応）。
+///
+/// tracked: #3534
 #[test]
 fn large_literals_bypass_f64_literal_guard() {
     let (core, _p, _g) = setup("sql42-remnum-large");
@@ -290,4 +292,24 @@ fn large_literals_bypass_f64_literal_guard() {
         assert_eq!(scalar_text(&core, sql), want, "{sql}");
     }
     assert_eq!(code(&core, "t1", "SELECT 1e309 % 1"), "0A000");
+    // 正の 2^63 は int8 超なので numeric レーンに入る。
+    assert_eq!(scalar_text(&core, "SELECT 9223372036854775808 % 7"), "1");
+    // `%` と比較する大きなリテラルも f64 検証を通さず正確に比較する（左右どちらでも）。
+    for cond in [
+        "0.3 % 0.1 < 10000000000000000000",
+        "10000000000000000000 > 0.3 % 0.1",
+        "1e16 % 1e17 = 1e16",
+        "1e16 = 1e16 % 1e17",
+    ] {
+        let r = query(
+            &core,
+            "t1",
+            &format!("SELECT id FROM t WHERE {cond} LIMIT 10"),
+        );
+        assert_eq!(ids_sorted(&r), vec![1, 2, 3, 4, 5], "{cond}");
+    }
+    for cond in ["7.5 % 2 = 1e309", "1e309 = 7.5 % 2"] {
+        let sql = format!("SELECT id FROM t WHERE {cond} LIMIT 10");
+        assert_eq!(code(&core, "t1", &sql), "0A000", "{sql}");
+    }
 }
