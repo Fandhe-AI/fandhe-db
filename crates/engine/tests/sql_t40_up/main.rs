@@ -308,6 +308,7 @@ mod sql4197_recreate_cache_reuse;
 mod sql4197_recreate_cancel;
 mod sql4197_recreate_ref_cancel;
 mod sql41_bool_literal_where;
+mod sql4209_alter_id_column;
 mod sql4232_dm_cte_deferred_fk;
 mod sql4235_cache_reuse;
 mod sql4235_cancel;
