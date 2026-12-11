@@ -391,21 +391,19 @@ fn ledgered_core_body_delete_records_only_the_outer_statement() {
 // (11) 窓口が受けない形・許可リスト外の形は固定の `0A000` で拒否され、副作用が残らない。
 //
 // intentional: docs/design/plpgsql-subset.md
-// `DELETE ... RETURNING`・`DELETE ... USING`・データ変更 CTE・ビューへの `DELETE` は、窓口と文種ゲートの
+// `DELETE ... RETURNING`・`DELETE ... USING`・データ変更 CTE は、窓口と文種ゲートの
 // 許可リストに無い形（設計記録「Issue #3187 追記」）。`FOR UPDATE`・`USING PLAN` 付きの `SELECT` は
 // `CREATE FUNCTION` の時点で拒否される（さらに手前の層）。
 #[test]
 fn forms_outside_the_allowlist_are_rejected_without_side_effects() {
     let (core, _g) = core_with("trgdel-reject", LedgerMode::Optional);
     base_tables(&core);
-    ok(&core, "t1", "CREATE VIEW av AS SELECT n FROM audit");
     ok(&core, "t1", "CREATE TABLE src (n INTEGER)");
     ok(&core, "t1", "INSERT INTO audit (n) VALUES (1)");
     for (i, stmt) in [
         "DELETE FROM audit RETURNING n",
         "DELETE FROM audit USING src WHERE audit.n = src.n",
         "WITH d AS (DELETE FROM audit RETURNING n) SELECT n FROM d",
-        "DELETE FROM av",
     ]
     .iter()
     .enumerate()

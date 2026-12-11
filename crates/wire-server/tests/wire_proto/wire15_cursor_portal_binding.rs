@@ -1139,3 +1139,70 @@ fn first_execute_without_swap_returns_rows_from_bound_cursor() {
     assert_eq!(kind, b'Z');
     simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
 }
+
+/// 同名・同列構成で宣言し直した後の最初の Execute が、旧個体を実行せず拒否されることを確かめる。
+/// 省略形（`FROM` を補う経路）と明示形は同じ照合を通る。
+fn assert_first_execute_rejected_after_redeclare(fetch_sql: &str) {
+    let (core, _guard) = new_core_with_documents_table();
+    seed_rows(&core, 5);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    let declare = "DECLARE c CURSOR FOR SELECT id FROM documents ORDER BY id LIMIT 5";
+    simple_ok(&mut stream, "BEGIN", "BEGIN");
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+    parse_and_bind(&mut stream, "sf", "pf", fetch_sql);
+    simple_ok(&mut stream, "CLOSE c", "CLOSE CURSOR");
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+    simple_ok(&mut stream, "SAVEPOINT s", "SAVEPOINT");
+
+    assert_first_execute_rejected(&mut stream);
+
+    simple_ok(&mut stream, "ROLLBACK TO s", "ROLLBACK");
+    assert_eq!(
+        simple_fetch_one_id(&mut stream),
+        "1",
+        "the redeclared cursor must not have moved: {fetch_sql}"
+    );
+    simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+}
+
+#[test]
+fn first_execute_rejected_after_redeclare_with_fetch_without_from() {
+    assert_first_execute_rejected_after_redeclare("FETCH c");
+}
+
+#[test]
+fn first_execute_rejected_after_redeclare_with_fetch_next_from() {
+    assert_first_execute_rejected_after_redeclare("FETCH NEXT FROM c");
+}
+
+/// 対照: 省略形でも個体が同じなら、最初の Execute は束縛したカーソルの続きの行を返す。
+#[test]
+fn first_execute_of_fetch_without_from_returns_row_from_bound_cursor() {
+    let (core, _guard) = new_core_with_documents_table();
+    seed_rows(&core, 5);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE c CURSOR FOR SELECT id FROM documents ORDER BY id LIMIT 5",
+        "DECLARE CURSOR",
+    );
+    parse_and_bind(&mut stream, "sf", "pf", "FETCH c");
+    simple_ok(&mut stream, "MOVE FORWARD 1 IN c", "MOVE 1");
+
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("pf", 0));
+    let (kind, body) = read_message(&mut stream);
+    assert_eq!(kind, b'D', "expected DataRow");
+    assert_eq!(data_row_first_column(&body), "2");
+    assert_eq!(read_command_complete(&mut stream), "FETCH 1");
+    send_sync(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'Z');
+    simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+}

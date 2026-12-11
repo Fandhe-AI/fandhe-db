@@ -435,17 +435,14 @@ fn update_set_resend_distinguishes_remainder_from_division() {
 /// 未対応の形は fail-closed で拒否する（Issue #3273）。ケースごとに根拠が異なる。
 /// - 構文不完全形（`n % = 0`）は通常の構文エラー `42601`。
 /// - float 列の `%`（`42883`）は PostgreSQL にも無い意図的な拒否で、根拠は設計記録 modulo-operator.md。
-/// - 小数リテラルの `%`（`0A000`）は未対応分で、受け皿 #3534 で追跡する。
 ///
 /// intentional: docs/design/modulo-operator.md
-/// tracked: #3534
 #[test]
 fn unsupported_forms_are_rejected_fail_closed() {
     let (core, _p, _g) = setup("sql42-rem-reject");
     for (sql, expected) in [
         ("SELECT id FROM t WHERE n % = 0 LIMIT 10", "42601"),
         ("SELECT id FROM t WHERE r % 2 = 0 LIMIT 10", "42883"),
-        ("SELECT id FROM t WHERE 0.3 % 0.1 = 0 LIMIT 10", "0A000"),
     ] {
         assert_eq!(code(&core, "t1", sql), expected, "{sql}");
     }

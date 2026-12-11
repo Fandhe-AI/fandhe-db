@@ -617,8 +617,7 @@ pub fn tokenize_with_params(input: &str) -> Result<Vec<Token>, LexError> {
 pub(crate) fn tokenize_with_params_quoted(
     input: &str,
 ) -> Result<(Vec<Token>, Vec<bool>), LexError> {
-    let mut quoted_at: Vec<usize> = Vec::new();
-    let tokens = tokenize_impl(input, true, true, false, Some(&mut quoted_at))?;
+    let (tokens, quoted_at) = tokenize_with_params_quoted_at(input)?;
     let mut quoted = vec![false; tokens.len()];
     for i in quoted_at {
         if let Some(q) = quoted.get_mut(i) {
@@ -626,6 +625,35 @@ pub(crate) fn tokenize_with_params_quoted(
         }
     }
     Ok((tokens, quoted))
+}
+
+/// [`tokenize_marked`] と同一の字句解析に、二重引用符付き識別子から作られたトークンの位置を添えて返す。
+/// 位置は昇順で、各値は返したトークン列の長さ未満（引用が無ければ空で、確保も起きない）。
+pub(crate) fn tokenize_marked_quoted_at(input: &str) -> Result<(Vec<Token>, Vec<usize>), LexError> {
+    let mut quoted_at: Vec<usize> = Vec::new();
+    let tokens = tokenize_impl(input, false, true, false, Some(&mut quoted_at))?;
+    Ok((tokens, quoted_at))
+}
+
+/// [`tokenize_with_params`] と同一の字句解析に、引用付き識別子の位置を添えて返す。
+/// 位置の契約は [`tokenize_marked_quoted_at`] と同じ。
+pub(crate) fn tokenize_with_params_quoted_at(
+    input: &str,
+) -> Result<(Vec<Token>, Vec<usize>), LexError> {
+    let mut quoted_at: Vec<usize> = Vec::new();
+    let tokens = tokenize_impl(input, true, true, false, Some(&mut quoted_at))?;
+    Ok((tokens, quoted_at))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TOKENIZE_IMPL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// このスレッドでの走査本体の呼び出し回数（テスト専用）。
+#[cfg(test)]
+pub(crate) fn tokenize_impl_calls() -> usize {
+    TOKENIZE_IMPL_CALLS.with(|c| c.get())
 }
 
 /// [`tokenize`]／[`tokenize_with_params`] が共有する走査本体。`allow_params` が
@@ -638,6 +666,8 @@ fn tokenize_impl(
     allow_internal_keys: bool,
     mut quoted_out: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Token>, LexError> {
+    #[cfg(test)]
+    TOKENIZE_IMPL_CALLS.with(|c| c.set(c.get() + 1));
     if input.len() > MAX_INPUT_LEN {
         return Err(LexError {
             message: format!("input too large: {} bytes", input.len()),
@@ -2507,6 +2537,21 @@ mod tests {
     }
 
     // --- tokenize_with_params（Issue #935・WIRE-12）---------------------------
+
+    #[test]
+    fn quoted_at_returns_positions_and_same_tokens() {
+        let sql = "SELECT \"a\", b, \"c\" -- \"x\"";
+        let (t, q) = tokenize_marked_quoted_at(sql).expect("lex");
+        assert_eq!(t, tokenize_marked(sql).expect("lex"));
+        assert_eq!(q, vec![1, 5]);
+        let sql = "FETCH $1 \"c\"";
+        let (t, q) = tokenize_with_params_quoted_at(sql).expect("lex");
+        assert_eq!(t, tokenize_with_params(sql).expect("lex"));
+        assert_eq!(q, vec![2]);
+        let (_, q) = tokenize_marked_quoted_at("FETCH c").expect("lex");
+        assert!(q.is_empty());
+        assert!(tokenize_marked_quoted_at("FETCH $1 c").is_err());
+    }
 
     #[test]
     fn tokenize_with_params_accepts_placeholder() {

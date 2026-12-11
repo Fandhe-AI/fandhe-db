@@ -2093,6 +2093,9 @@ pub enum BuiltinFn {
     /// 近似なしで計算する（桁あふれは `22003`、0 除算は `22012`）。`bind_expr_any` の
     /// `Expr::Binary` 腕が [`BindEnv::numeric_arith`] のときだけ挿入する。
     NumericArith(BinOp),
+    /// 小数リテラルの `%` の結果（NUMERIC）との比較（`> < >= <= =`。Issue #3559）。
+    /// 引数 2 個は NUMERIC 値か 2^53 以内の整数で、`numeric::cmp_exact` で丸めなく比較する。
+    NumericCompare(BinOp),
     /// `clock_timestamp() -> Timestamp`（呼び出しごとに壁時計を読む。SQL-37・Issue #1586）。
     /// 他の時刻関数と違い束縛時に定数化せず、評価のたびに `sql::time_fn::now_micros` を呼ぶ。
     /// 畳み込み・共通部分式の 1 回化の対象外（[`is_foldable_builtin`]）。
@@ -2599,6 +2602,7 @@ pub(crate) fn builtin_signature(f: BuiltinFn) -> (&'static [ExprType], ExprType)
         }
         BuiltinFn::ExactIntCompare(_) => (&[ExprType::Scalar, ExprType::Scalar], ExprType::Bool),
         BuiltinFn::NumericArith(_) => (&[ExprType::Numeric, ExprType::Numeric], ExprType::Numeric),
+        BuiltinFn::NumericCompare(_) => (&[ExprType::Numeric, ExprType::Numeric], ExprType::Bool),
         // 戻り値型は TIMESTAMP（D8 の暫定。TIMESTAMPTZ 型の実装時に切り替える）。
         BuiltinFn::ClockTimestamp => (&[], ExprType::Timestamp),
         BuiltinFn::TextCompare(_, _) => (&[ExprType::Text, ExprType::Text], ExprType::Bool),
@@ -2754,7 +2758,7 @@ pub(crate) fn is_foldable_builtin(f: BuiltinFn) -> bool {
         // Issue #2881: 運び手（`Numeric`）を返しうるため `FoldedConst`（`Scalar`／`Bool` のみ）で表せない。
         BuiltinFn::ExactIntArith(_, _) | BuiltinFn::ExactIntCompare(_) => false,
         // NUMERIC を `FoldedConst`（`Scalar`／`Bool` のみ）で表せないため畳み込まない。
-        BuiltinFn::NumericArith(_) => false,
+        BuiltinFn::NumericArith(_) | BuiltinFn::NumericCompare(_) => false,
     }
 }
 
@@ -7422,10 +7426,28 @@ pub(super) fn bind_expr_any(
                 && prebound_lhs.is_none()
                 && matches!(&**lhs, Expr::Number(_))
                 && !matches!(&**rhs, Expr::Number(_));
+            // Issue #3559: 数値リテラルと `%` 式の比較では、リテラルの束縛を `%` 側の束縛後へ遅らせる
+            // （`%` が numeric 剰余なら、リテラルは f64 検証を通さず正確な `Decimal` で比較する）。
+            let cmp_rem_other = |e: &Expr| matches!(e, Expr::Binary { op: BinOp::Rem, .. });
+            let cmp_defer_lhs = is_comparison
+                && prebound_lhs.is_none()
+                && matches!(&**lhs, Expr::Number(_))
+                && cmp_rem_other(rhs);
+            let cmp_defer_rhs =
+                is_comparison && matches!(&**rhs, Expr::Number(_)) && cmp_rem_other(lhs);
+            // Issue #3559: `%` の小数リテラル被演算子（小数・指数表記・int8 超の整数）は
+            // `rem_numeric_operand` が生の文字列から正確な `Decimal` を作る。f64 経由の
+            // `parse_number_literal`（2^53・有限性の検証）を通さないよう、束縛はプレースホルダに置き換える。
+            let rem_literal_slot = |e: &Expr| -> Option<(BoundExpr, ExprType)> {
+                (*op == BinOp::Rem && rem_decimal_literal(e))
+                    .then(|| (BoundExpr::Number(0.5), ExprType::Scalar))
+            };
             let lhs_first = if let Some(pre) = prebound_lhs {
                 Some(pre)
-            } else if defer_lhs {
+            } else if defer_lhs || cmp_defer_lhs {
                 None
+            } else if let Some(slot) = rem_literal_slot(lhs) {
+                Some(slot)
             } else if is_comparison || numeric_mode {
                 Some(bind_expr_any(lhs, env, node_budget)?)
             } else {
@@ -7441,6 +7463,14 @@ pub(super) fn bind_expr_any(
             };
             let (r, rt) = if let Some(b) = exact_rhs {
                 (b, ExprType::Numeric)
+            } else if cmp_defer_rhs
+                && lhs_first
+                    .as_ref()
+                    .is_some_and(|(b, _)| is_decimal_literal_rem(lhs, b))
+            {
+                (BoundExpr::Number(0.5), ExprType::Scalar)
+            } else if let Some(slot) = rem_literal_slot(rhs) {
+                slot
             } else if is_comparison || numeric_mode {
                 bind_expr_any(rhs, env, node_budget)?
             } else {
@@ -7449,10 +7479,48 @@ pub(super) fn bind_expr_any(
             let (l, lt) = match lhs_first {
                 Some(x) => x,
                 None => match (rt == ExprType::Numeric, literal_exact(lhs)) {
-                    (true, Some(b)) => (b, ExprType::Numeric),
+                    (true, Some(b)) if !cmp_defer_lhs => (b, ExprType::Numeric),
+                    _ if cmp_defer_lhs && is_decimal_literal_rem(rhs, &r) => {
+                        (BoundExpr::Number(0.5), ExprType::Scalar)
+                    }
                     _ => bind_expr_any(lhs, env, node_budget)?,
                 },
             };
+            if is_comparison
+                && (lt == ExprType::Numeric || rt == ExprType::Numeric)
+                && (is_decimal_literal_rem(lhs, &l) || is_decimal_literal_rem(rhs, &r))
+            {
+                // Issue #3559: 小数リテラルの `%` の結果は、numeric 式・数値リテラル・整数式とだけ
+                // 正確に比較する。それ以外の組は従来どおり cast-only の拒否へ任せる。
+                let side = |e: &Expr,
+                            b: &BoundExpr,
+                            t: ExprType|
+                 -> Result<Option<BoundExpr>, SqlSurfaceError> {
+                    if t == ExprType::Numeric {
+                        return Ok(is_decimal_literal_rem(e, b).then(|| b.clone()));
+                    }
+                    if let Expr::Number(raw) = e {
+                        // 表現できないリテラル（38 桁超・scale 超過）は近似せず 0A000。
+                        return crate::numeric::parse_literal_exact(raw)
+                            .map(|d| Some(BoundExpr::Numeric(d)))
+                            .map_err(|_| SqlSurfaceError::FeatureNotSupported {
+                                detail: "numeric comparison literal is out of supported range"
+                                    .to_string(),
+                            });
+                    }
+                    Ok(rem_integer_operand(e, b, env)
+                        .then(|| rem_harden_operand(Some(e), b.clone(), env)))
+                };
+                if let (Some(nl), Some(nr)) = (side(lhs, &l, lt)?, side(rhs, &r, rt)?) {
+                    return Ok((
+                        BoundExpr::Builtin {
+                            f: BuiltinFn::NumericCompare(*op),
+                            args: vec![nl, nr],
+                        },
+                        ExprType::Bool,
+                    ));
+                }
+            }
             if numeric_mode {
                 if lt == ExprType::Numeric || rt == ExprType::Numeric {
                     let l = numeric_operand(lhs, l, lt, env)?;
@@ -7475,21 +7543,24 @@ pub(super) fn bind_expr_any(
             if *op == BinOp::Rem
                 && lt == ExprType::Scalar
                 && rt == ExprType::Scalar
-                && !(rem_integer_operand(lhs, &l, env) && rem_integer_operand(rhs, &r, env))
+                && (rem_decimal_literal(lhs)
+                    || rem_decimal_literal(rhs)
+                    || !(rem_integer_operand(lhs, &l, env) && rem_integer_operand(rhs, &r, env)))
             {
-                return Err(
-                    if matches!(&**lhs, Expr::Number(_)) && !rem_integer_operand(lhs, &l, env)
-                        || matches!(&**rhs, Expr::Number(_)) && !rem_integer_operand(rhs, &r, env)
-                    {
-                        SqlSurfaceError::FeatureNotSupported {
-                            detail:
-                                "remainder with a non-integer literal requires a numeric operand"
-                                    .to_string(),
-                        }
-                    } else {
-                        rem_operator_error()
-                    },
-                );
+                // Issue #3559: 小数リテラルを含む組は PG と同じく numeric の剰余で評価する
+                // （f64 の fmod は経由しない）。非リテラル側は整数と証明できるものだけを通す。
+                if rem_decimal_literal(lhs) || rem_decimal_literal(rhs) {
+                    let l = rem_numeric_operand(lhs, l, env)?;
+                    let r = rem_numeric_operand(rhs, r, env)?;
+                    return Ok((
+                        BoundExpr::Builtin {
+                            f: BuiltinFn::NumericArith(BinOp::Rem),
+                            args: vec![l, r],
+                        },
+                        ExprType::Numeric,
+                    ));
+                }
+                return Err(rem_operator_error());
             }
             // `%` の被演算子の中間演算（`+ - * / %`）は f64 の丸めを剰余へ持ち込まないため、
             // 各演算を整数の checked 演算（|v| <= 2^53 を超えれば 22003）へ置き換える。
@@ -9937,6 +10008,52 @@ fn bind_binary(
 /// `operator does not exist` 相当で `42883`。値・列名は含めない固定文言）。
 fn text_arithmetic_error() -> SqlSurfaceError {
     SqlSurfaceError::undefined_function("operator does not exist: arithmetic on text operand")
+}
+
+/// `%` の被演算子が numeric になる数値リテラルか（小数・指数表記・int8 を超える整数。Issue #3559）。
+fn rem_decimal_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Number(raw) if classify_integer_literal(raw).is_none())
+}
+
+/// 小数リテラルを含む `%` の被演算子を numeric レーンへ載せる。リテラルは正確な `Decimal`、
+/// 非リテラルは整数と証明できるものだけを通す（float 等は PG 同様 `42883`）。
+/// 表現できないリテラル（38 桁・scale 超過）は近似せず `0A000`。
+fn rem_numeric_operand(
+    expr: &Expr,
+    bound: BoundExpr,
+    env: &BindEnv<'_>,
+) -> Result<BoundExpr, SqlSurfaceError> {
+    if let Expr::Number(raw) = expr {
+        if classify_integer_literal(raw).is_none() {
+            return crate::numeric::parse_literal_exact(raw)
+                .map(BoundExpr::Numeric)
+                .map_err(|_| SqlSurfaceError::FeatureNotSupported {
+                    detail: "remainder with a non-integer literal requires a numeric operand"
+                        .to_string(),
+                });
+        }
+    }
+    if rem_integer_operand(expr, &bound, env) {
+        Ok(rem_harden_operand(Some(expr), bound, env))
+    } else {
+        Err(rem_operator_error())
+    }
+}
+
+/// 束縛結果が numeric の剰余（`NumericArith(Rem)`）になる `%` の構文か。小数リテラル由来に限らず、
+/// 集計式項目の numeric_mode（`sum(a) % sum(b)`）が作る numeric の剰余も一致する。いずれも
+/// 比較は正確な numeric 比較（`NumericCompare`）で、結果は変わらない。
+fn is_decimal_literal_rem(expr: &Expr, bound: &BoundExpr) -> bool {
+    matches!(
+        (expr, bound),
+        (
+            Expr::Binary { op: BinOp::Rem, .. },
+            BoundExpr::Builtin {
+                f: BuiltinFn::NumericArith(BinOp::Rem),
+                ..
+            }
+        )
+    )
 }
 
 /// `%` の未対応の被演算子型の組（VECTOR・DATE・BOOL 等）のエラー。PostgreSQL の
@@ -13141,6 +13258,25 @@ pub(crate) fn apply_builtin<'a>(
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                     return Err(SqlSurfaceError::Internal {
                         detail: "arithmetic operator in exact integer comparison".to_string(),
+                    });
+                }
+            };
+            Ok(ExprValue::Bool(result))
+        }
+        BuiltinFn::NumericCompare(op) => {
+            use std::cmp::Ordering;
+            let a = take_decimal_arg(args, 0)?;
+            let b = take_decimal_arg(args, 1)?;
+            let ord = crate::numeric::cmp_exact(&a, &b);
+            let result = match op {
+                BinOp::Gt => ord == Ordering::Greater,
+                BinOp::Lt => ord == Ordering::Less,
+                BinOp::Ge => ord != Ordering::Less,
+                BinOp::Le => ord != Ordering::Greater,
+                BinOp::Eq => ord == Ordering::Equal,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "arithmetic operator in numeric comparison".to_string(),
                     });
                 }
             };
