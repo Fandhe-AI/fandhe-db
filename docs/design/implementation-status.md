@@ -3696,6 +3696,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 検証: `sql4228_trigger_body_view_write`（autocommit・明示 Tx の DDL 前後・COMMIT／ROLLBACK のオラクル一致、閉じる形、`WITH CHECK OPTION`、`EXCEPTION`）、`sql4228_tenants`（3 テナント・束縛ロール）、`sql3974_rejections` の受理側への書き換え。
 - 対象外: 本体の `nextval`・`setval`（#3763）。INSTEAD OF つきビューへの本体からの書き込み（対応しない。理由は設計記録）。
 
+### Issue #3614: FETCH／MOVE の引用付き識別子を区切り語なしでも受理する（WIRE-27・WIRE-15 のポインタ）
+
+- 内容: `sql::cursor::insert_omitted_delimiter` を、字句解析が返す引用付きトークンの位置（#3617。再解析なし）で末尾の引用付きトークンを常にカーソル名として扱って判定し、`FROM` を補った列が区切り語必須の解析で受理されるときだけ補う形に変えた（区切り語必須の解析は不変）。テストは `sql::cursor::motion_parity`（`testdata/fetch_move_main_parity.tsv` は結果の列と手書き行だけ更新。main の列は既存行で不変）、`sql_cursor_pg17_parity`・`sql_cursor`・`wire15_cursor`。引用付きの向き語・文頭語の形の PG17 実測は未実施。対象外: 予約語の綴りのカーソル名（#3615）、main 列の採取手順の固定（#3618）、引用なしの大文字カーソル名の畳み込み（既存の識別子契約により対応しない）。
+
 ### Issue #3558: DISTINCT ON を CTE の本文・JOIN・集合演算・派生表・FROM なしの文で受理する（#3534 の追跡。SQL-25 のポインタ）
 
 - 変更: セッション最上位の 5 つの入口で `SELECT DISTINCT ON` を受理し、重複排除を実行段まで運ぶ。検証は最上位と共有の `parse_distinct_on_shape`・`check_distinct_on_prefix`・`finalize_distinct_on` に分け、先頭一致の規則本体を `distinct::check_prefix_keys`・`effective_order_plan` へ総称化した。CTE 本文・派生表は `CteBodyTail::distinct_on` を持つ tail 付き本文（具体化経路）、集合演算の枝は通常の広域取得の構築経路、JOIN は構文段の ON キーと束縛段の共有解決器と実行段の `dedup_sorted_prefix`、FROM なしは定数式 SELECT。`EXPLAIN` と評価後射影形の層・LATERAL の再評価は `0A000`。依存・unsafe・公開 API の変更なし。設計記録は `select-distinct-on.md` §7。

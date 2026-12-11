@@ -2425,7 +2425,7 @@ fn omitted_delimiter_matches_explicit_form_through_search_path_and_temp_routes()
 }
 
 /// 区切り語必須の拒否のエラー文言は main と同じ（Issue #3556）。簡易クエリ・拡張クエリ（Parse）の両方で、
-/// 区切り語を省いても受理されない形（引用付き識別子・余剰トークン）の文言が従来のまま。
+/// 区切り語を省いても受理されない形（`ALL` の名前・余剰トークン）の文言が従来のまま。
 #[test]
 fn rejected_forms_keep_main_error_messages_on_simple_and_extended_paths() {
     let (engine, path) = new_core();
@@ -2433,10 +2433,9 @@ fn rejected_forms_keep_main_error_messages_on_simple_and_extended_paths() {
     let caller = ctx("tenant-a");
     seed_rows(&engine, &caller, 2);
     let cases = [
-        (r#"FETCH "next" c"#, "expected FROM or IN"),
+        (r#"FETCH NEXT "all""#, "expected FROM or IN"),
         ("FETCH NEXT c d", "expected FROM or IN"),
-        (r#"FETCH FORWARD "c""#, "malformed FETCH statement"),
-        (r#"MOVE FORWARD "c""#, "malformed MOVE statement"),
+        (r#"MOVE FORWARD "all""#, "expected FROM or IN"),
     ];
     for (sql, want) in cases {
         let mut session = SessionState::default();
