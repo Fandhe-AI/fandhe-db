@@ -23854,8 +23854,9 @@ impl<'a> Parser<'a> {
         }
         match self.advance() {
             // 引用付き `"true"`／`"false"` は列名（従来経路。Issue #1526・PR #2297 指摘）。
-            Some(Token::Ident(name)) | Some(Token::QuotedBoolWord(name)) => {
-                Ok(ColumnRef::unqualified(name.clone()))
+            Some(Token::Ident(name)) => Ok(ColumnRef::unqualified(name.clone())),
+            Some(Token::QuotedBoolWord(name)) => {
+                Ok(ColumnRef::unqualified_quoted_bool_word(name.clone()))
             }
             Some(Token::QualifiedIdent { qualifier, name }) => {
                 Ok(ColumnRef::qualified(qualifier.clone(), name.clone()))

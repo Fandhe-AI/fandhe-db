@@ -156,6 +156,14 @@ fn outer_joins_on_true_are_accepted() {
             );
             let r = query(&core, t, &sql).unwrap_or_else(|e| panic!("{t}: {sql}: {e}"));
             assert!(!r.rows.is_empty(), "{t}: {sql}");
+            // 両側が非空なら NULL 補完は起きず、直積と同じ行数になる。
+            let cross = query(
+                &core,
+                t,
+                "SELECT d.id AS a, e.id AS b FROM docs d CROSS JOIN docs2 e ORDER BY a, b LIMIT 100",
+            )
+            .expect("cross");
+            assert_eq!(r.rows.len(), cross.rows.len(), "{t}: {sql}");
         }
     }
     // 右が空の表でも、左は NULL 補完で残る。
@@ -263,4 +271,21 @@ fn a_visible_column_named_true_keeps_the_column_meaning() {
         .rows
         .iter()
         .all(|x| x.cells.get(1) == Some(&Cell::Integer(201))));
+}
+
+#[test]
+fn a_quoted_true_without_such_a_column_stays_undefined_column() {
+    let (core, _g) = open();
+    for t in TENANTS {
+        for kw in ["JOIN", "LEFT JOIN"] {
+            let sql = format!(
+                "SELECT d.id AS a, e.id AS b FROM docs d {kw} docs2 e ON \"true\" ORDER BY a, b LIMIT 100"
+            );
+            let err = query(&core, t, &sql).expect_err("quoted true is a column reference");
+            assert!(
+                matches!(err, SqlSurfaceError::UndefinedColumn { .. }),
+                "{t}: {sql}: {err:?}"
+            );
+        }
+    }
 }

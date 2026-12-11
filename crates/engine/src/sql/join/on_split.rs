@@ -25,7 +25,8 @@ use super::using::JoinScope;
 
 /// ON が非修飾の `true` 1 葉だけで、その名前の列が見えないとき `true`（定数の真＝直積の段）。
 ///
-/// 引用付き `"true"` は構文段で裸の `true` と区別できないため、見える列が無いときだけ定数とする。
+/// 引用付き `"true"`（構文段が印を保持）は常に列参照として扱い、列が無ければ `42703` のまま。
+/// 裸の `true` は、その名前の列が見えないときだけ定数とする（ACL で列が見えない場合も含む）。
 /// 列 `true` が見える場合・修飾付き・他の形は `false`（従来の列参照）。曖昧（`42702`）などの
 /// 束縛エラーは伝播する。
 pub(super) fn is_constant_true_on(
@@ -35,7 +36,10 @@ pub(super) fn is_constant_true_on(
     let JoinWhereExpr::Leaf(JoinWherePredicate::BoolColumn { column }) = on else {
         return Ok(false);
     };
-    if column.qualifier().is_some() || !column.name().eq_ignore_ascii_case("true") {
+    if column.qualifier().is_some()
+        || column.is_quoted_bool_word()
+        || !column.name().eq_ignore_ascii_case("true")
+    {
         return Ok(false);
     }
     match scope.resolve(column) {

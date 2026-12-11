@@ -397,7 +397,10 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
         // ALTER 文の `USING` 句以降（ALTER COLUMN TYPE の式。Issue #1635）は、`"true"`／`"false"`
         // を裸のリテラルと区別するため印を残す（`Parser::new` が `Ident` へ戻して列参照にする）。
         let alter_using = is_alter && seen_using;
-        if !alter_using && !(seen_where && quoted_bool_word_in_leaf_position(tokens, i)) {
+        if !alter_using
+            && !(seen_where && quoted_bool_word_in_leaf_position(tokens, i))
+            && !quoted_bool_word_after_join_on(tokens, i)
+        {
             if let Some(Token::QuotedBoolWord(s)) = tokens.get(i).cloned() {
                 if let Some(slot) = tokens.get_mut(i) {
                     *slot = Token::Ident(s);
@@ -405,6 +408,25 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
             }
         }
     }
+}
+
+/// `tokens[i]` が JOIN の `ON` 直後の真偽語か（引用付き `"true"` を裸の `true` と区別するため
+/// 印を残す。構文段は JOIN の ON でのみこの印を読み、列名として扱う）。
+/// `JOIN` が先行しない `ON`（`CREATE INDEX ... ON` 等）と直後が `(` の形は対象外。
+fn quoted_bool_word_after_join_on(tokens: &[Token], i: usize) -> bool {
+    let prev_is_on = i
+        .checked_sub(1)
+        .and_then(|j| tokens.get(j))
+        .is_some_and(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("ON")));
+    prev_is_on
+        && !matches!(
+            i.checked_add(1).and_then(|k| tokens.get(k)),
+            Some(Token::Punct('('))
+        )
+        && tokens
+            .iter()
+            .take(i)
+            .any(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("JOIN")))
 }
 
 /// 新版が書く永続化ビュー本文の先頭マーカー（ブロックコメント。字句解析では空白扱い）。
