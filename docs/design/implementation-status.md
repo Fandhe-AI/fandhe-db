@@ -3705,4 +3705,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 構文段が `id` を予約名から外し（`ALTER COLUMN id` は `TYPE`／`SET DATA TYPE` のみ）、実行段が `has_pseudo_id()` で判定する。カタログの 3 本体に最下層ガードを置いた。従来方式・移行済みの表は今の拒否のまま。設計: `docs/design/rowid-primary-key-separation.md`。
 - 検証: `sql4209_alter_id_column`（RENAME・TYPE・DROP の値・型・PK・SERIAL・明示 Tx の COMMIT／ROLLBACK／ROLLBACK TO、従来方式の拒否保持、判定順、3 テナント）、`table23_no_implicit_id` の受理側への書き換え。PG17 の実機照合は未実施（期待値は文書化された挙動に基づく。未検証）。
 - 対象外: `ALTER COLUMN id` の他の副操作の受理（PG17 との差）、`ADD PRIMARY KEY (id)` の構文段拒否、`id` に限らない DROP COLUMN の依存契約・RENAME／TYPE の暫定ガード。受け皿の open Issue は未確定（要オーナー判断）。
-
