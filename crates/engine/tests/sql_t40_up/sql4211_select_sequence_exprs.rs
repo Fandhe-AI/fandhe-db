@@ -357,3 +357,73 @@ fn from_and_row_dependent_forms_are_rejected_without_consuming() {
     }
     assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
 }
+
+/// 混在した拒否対象の式は、先行項目の採番より前に拒否する。
+#[test]
+fn mixed_rejected_expression_consumes_nothing() {
+    let (core, _g) = new_core("sql4211_mixed");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    let r = auto(
+        &core,
+        "alice",
+        &mut s,
+        "SELECT nextval('sq'), COALESCE(1, nextval('sq'))",
+    );
+    assert!(r.is_err());
+    assert_eq!(
+        code(auto(&core, "alice", &mut s, "SELECT currval('sq')")),
+        "55000"
+    );
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
+}
+
+/// READ ONLY Tx の `currval` は writer を要求せず読める。
+#[test]
+fn read_only_tx_allows_currval() {
+    let (core, _g) = new_core("sql4211_ro_currval");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 7").unwrap();
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 7);
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN READ ONLY").unwrap();
+    let out = tx(&core, &mut s, &mut txn, "SELECT currval('sq')");
+    assert_eq!(row(out, &["currval"]), vec![7]);
+    let e = tx(&core, &mut s, &mut txn, "SELECT nextval('sq') + 1").expect_err("ro");
+    assert_eq!(e.wire_code(), "25006");
+}
+
+/// 非 VOLATILE 関数の本体は `nextval` を式位置でも呼べない。
+#[test]
+fn non_volatile_function_body_cannot_call_nextval() {
+    let (core, _g) = new_core("sql4211_stable");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    auto(
+        &core,
+        "alice",
+        &mut s,
+        "CREATE FUNCTION f() RETURNS int AS 'SELECT nextval(''sq'') + 0' LANGUAGE sql STABLE",
+    )
+    .unwrap();
+    assert!(auto(&core, "alice", &mut s, "SELECT f()").is_err());
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
+}
+
+/// Bind した修飾名はリテラルと同じ名前解決を通る。
+#[test]
+fn bound_qualified_name_resolves_like_a_literal() {
+    let (core, _g) = new_core("sql4211_bind_qual");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SCHEMA s").unwrap();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE s.q START 5").unwrap();
+    let prepared = core.parse_sql_prepared("SELECT nextval($1)").unwrap();
+    let parsed = core
+        .bind_prepared(&prepared, &[Some(b"s.q".to_vec())])
+        .unwrap();
+    let out = core
+        .execute_parsed_in_session(&ctx("alice"), &mut s, &parsed)
+        .unwrap();
+    let SqlOutcome::Query(q) = out else { panic!() };
+    assert_eq!(q.rows[0].cells[0], Cell::SignedInteger(5));
+}

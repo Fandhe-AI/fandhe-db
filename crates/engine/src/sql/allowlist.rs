@@ -23260,6 +23260,13 @@ pub(crate) fn is_sequence_function_select(tokens: &[Token]) -> bool {
     if matches!(tokens.get(3), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL")) {
         return false;
     }
+    // 解決器を通らなかった修飾名（Bind 後の文字列）は式の経路へ回し、実行時に実行セッションの名前解決を通す。
+    if matches!(tokens.get(3), Some(Token::StringLiteral(raw))
+        if crate::sql::sequence_fn::normalize_sequence_name(raw)
+            .is_err_and(|e| e.wire_code() == "0A000"))
+    {
+        return false;
+    }
     // 外側の括弧の対応を探し、その後ろが `[AS <別名>] [;]` だけなら単独形。
     let mut depth = 0usize;
     let mut close = None;
@@ -48371,8 +48378,6 @@ mod sequence_function_tests {
     #[test]
     fn nextval_unaccepted_arguments_map_to_the_setval_codes() {
         let code = |sql: &str| parse(sql).expect_err(sql).wire_code();
-        assert_eq!(code("SELECT nextval('a.b')"), "0A000");
-        assert_eq!(code("SELECT nextval('\"a\"')"), "0A000");
         assert_eq!(code("SELECT nextval(1)"), "42601");
     }
 
@@ -48397,6 +48402,9 @@ mod sequence_function_tests {
             "SELECT nextval('s')::text",
             "SELECT nextval('s'), 1",
             "SELECT nextval(NULL)",
+            // 解決器を通らなかった修飾名・引用付きは実行段の名前解決へ回す。
+            "SELECT nextval('a.b')",
+            "SELECT nextval('\"a\"')",
         ] {
             let tokens = lexer::tokenize(sql).expect("tokenize");
             assert!(!is_sequence_function_select(&tokens), "{sql}");

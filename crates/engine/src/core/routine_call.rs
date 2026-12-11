@@ -65,40 +65,103 @@ struct RoutineCallHost<'a, 'e> {
     txn: &'a mut SessionTransaction<'e>,
 }
 
+impl RoutineCallHost<'_, '_> {
+    /// 名前引数を relation キーへ解決する。文字列リテラルは、簡易クエリの Parse と同じ規則（テナント SCHEMA の
+    /// 修飾 → `search_path`）を実行セッションで適用する（Bind 後の文字列は Parse の書き換えを通らないため）。
+    fn resolve_sequence_key(&self, name: &SequenceArgName) -> Result<String, SqlSurfaceError> {
+        use crate::sql::lexer::{Keyword, Token};
+        let SequenceArgName::Literal(lit) = name else {
+            return crate::sql::sequence_fn::resolve_arg_name(name);
+        };
+        let mut tokens = vec![
+            Token::Keyword(Keyword::Select),
+            Token::Ident("nextval".to_string()),
+            Token::Punct('('),
+            Token::StringLiteral(lit.clone()),
+            Token::Punct(')'),
+        ];
+        let tenant = self.ctx.tenant_id();
+        let writer = EngineCore::schema_resolve_writer(self.txn)?;
+        let resolver = self
+            .core
+            .schema_resolver_for_src(self.ctx, self.session, writer);
+        crate::sql::relation_name::rewrite_relation_names_full(&mut tokens, Some(&resolver))?;
+        let gate = self.core.resolve_search_path_for_statement(
+            &mut tokens,
+            self.session,
+            tenant,
+            writer.map(super::PathSnap::Writer),
+            None,
+        )?;
+        if let Some(e) = gate.deferred {
+            return Err(e);
+        }
+        match tokens.get(3) {
+            Some(Token::Ident(key)) => {
+                crate::sql::sequence_fn::resolve_arg_name(&SequenceArgName::Key(key.clone()))
+            }
+            Some(Token::StringLiteral(s)) => crate::sql::sequence_fn::normalize_sequence_name(s),
+            _ => Err(SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            }),
+        }
+    }
+}
+
 impl SequenceInvoker for RoutineCallHost<'_, '_> {
-    /// 式位置の `nextval`／`currval`（Issue #4211）。文を実行している write txn の上で、名前の解決・権限・
-    /// 採番を standalone の `nextval` と同じ順で行う。READ ONLY Tx は writer の取得が `25006` で拒否する。
+    /// 式位置の `nextval`／`currval`（Issue #4211）。名前の解決・権限・採番は standalone の `nextval` と
+    /// 同じ順で行う。`nextval` は書き込み不可の関数の中では拒否し、READ ONLY Tx では `25006`。
+    /// `currval` は値を消費しないため writer を取らず、writer 取得済みのときだけ同じ txn へ現在値を永続化する。
     fn sequence_call(
         &mut self,
         func: SequenceFunc,
         name: &SequenceArgName,
     ) -> Result<i64, SqlSurfaceError> {
-        let key = crate::sql::sequence_fn::resolve_arg_name(name)?;
-        self.txn.ensure_writer(self.ctx)?;
+        let key = self.resolve_sequence_key(name)?;
         let tenant = self.ctx.tenant_id();
+        let storage = &self.core.storage;
+        if func == SequenceFunc::Currval {
+            let Some(write_txn) = self.txn.write_txn() else {
+                let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) =
+                    self.txn.read_source()?
+                else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    });
+                };
+                return crate::sql::sequence_fn::currval_value(
+                    storage,
+                    snap,
+                    self.session,
+                    tenant,
+                    &key,
+                )
+                .map(|(v, _)| v);
+            };
+            let value = crate::sql::sequence_fn::currval_value_persisting(
+                storage,
+                write_txn,
+                self.session,
+                tenant,
+                &key,
+            )?;
+            self.txn.mark_sequence_written();
+            return Ok(value);
+        }
+        if in_non_writing_call() {
+            return Err(SqlSurfaceError::unsupported(
+                "a non-volatile function cannot modify data",
+            ));
+        }
+        self.txn.ensure_writer(self.ctx)?;
         let write_txn = self
             .txn
             .write_txn()
             .ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             })?;
-        let storage = &self.core.storage;
-        let value = match func {
-            SequenceFunc::Nextval => crate::sql::sequence_fn::nextval_value(
-                storage,
-                write_txn,
-                self.session,
-                tenant,
-                &key,
-            )?,
-            SequenceFunc::Currval => crate::sql::sequence_fn::currval_value(
-                storage,
-                write_txn,
-                self.session,
-                tenant,
-                &key,
-            )?,
-        };
+        let value =
+            crate::sql::sequence_fn::nextval_value(storage, write_txn, self.session, tenant, &key)?;
         self.txn.mark_sequence_written();
         Ok(value)
     }

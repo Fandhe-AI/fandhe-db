@@ -1289,15 +1289,22 @@ pub(crate) fn nextval_in_txn(
     Ok((def.id, value))
 }
 
-/// 名前（relation キー）から SEQUENCE の定義を write txn 内で引く（`currval` の解決用）。他種別の
-/// relation は `WrongObjectKind`、不在は `TableNotFound`（`nextval_in_txn` と同じ判定）。
-pub(crate) fn resolve_sequence_in_txn(
-    write_txn: &redb::WriteTransaction,
-    name: &str,
-) -> Result<SequenceDef> {
+/// 名前（relation キー）から SEQUENCE の定義を読み取り源で引く（`currval` の解決用）。他種別の relation は
+/// `WrongObjectKind`、不在は `TableNotFound`（`nextval_in_txn` と同じ判定）。
+pub(crate) fn resolve_sequence_in_src<R: ReadSource>(src: &R, name: &str) -> Result<SequenceDef> {
     validate_relation_key(name)?;
-    let bytes = load_sequence_bytes_in_txn(write_txn, name)?;
-    decode_sequence_def(&bytes)
+    let found = match src.open_table(SEQUENCES_TABLE) {
+        Ok(t) => t.get(sequence_key(name))?.map(|g| g.value().to_vec()),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    match found {
+        Some(bytes) => decode_sequence_def(&bytes),
+        None if super::relation_name_exists_in(src, name)? => {
+            Err(CatalogError::WrongObjectKind(name.to_string()))
+        }
+        None => Err(CatalogError::TableNotFound(name.to_string())),
+    }
 }
 
 /// 内部 ID `id` の SEQUENCE が定義として存在するか（`lastval` の存在確認用。TABLE-24・Issue #1691）。

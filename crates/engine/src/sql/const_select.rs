@@ -951,6 +951,19 @@ fn fold_and_bind(
     if let Some(ConstSelectCondition::Expr(e)) = validated.where_clause() {
         reject_non_constant(e)?;
     }
+    // 実行（`Run`）の前に式全体の受理可否を畳み込みだけで検証し、拒否する形が 1 つでもあれば
+    // 何も採番・起動せずに拒否する（非トランザクションの採番を拒否された文で進めない）。
+    if matches!(mode, FoldMode::Run(_)) {
+        let mut check = Folder::new(registry, FoldMode::Describe);
+        if let Some(ConstSelectCondition::Expr(e)) = validated.where_clause() {
+            check.fold(e, false)?;
+        }
+        for item in validated.items() {
+            if item.aggregate().is_none() {
+                check.fold(item.expr(), false)?;
+            }
+        }
+    }
     let mut folder = Folder::new(registry, mode);
     let where_expr = match validated.where_clause() {
         Some(ConstSelectCondition::Expr(e)) => Some(folder.fold(e, false)?),

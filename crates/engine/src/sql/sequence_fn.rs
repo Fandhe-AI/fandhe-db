@@ -412,40 +412,51 @@ pub(crate) fn nextval_value(
     Ok(value)
 }
 
-/// 式位置の `currval`（共有 write txn 上）。解決（不在 `42P01`・他種別 `42809`）→ 権限（USAGE か SELECT。
-/// `42501`）→ このセッションの現在値（未定義 `55000`）の順。メモリ上の現在値は同じ txn へ永続化する
-/// （INSERT の `currval` と同じ。値は戻さない）。
-pub(crate) fn currval_value(
+/// 式位置の `currval`（読み取り源 `src` 上。書き込みを要求しない）。解決（不在 `42P01`・他種別 `42809`）→
+/// 権限（USAGE か SELECT。`42501`）→ このセッションの現在値（未定義 `55000`）の順。戻りは (値, SEQUENCE の ID)。
+pub(crate) fn currval_value<R: crate::storage::read_source::ReadSource>(
+    storage: &Storage,
+    src: &R,
+    session: &SessionState,
+    tenant_id: &str,
+    name: &str,
+) -> Result<(i64, u64), SqlSurfaceError> {
+    let map = |c| crate::sql::ddl::map_sequence_error(c, "currval failed");
+    let def = crate::catalog::sequence::resolve_sequence_in_src(src, name).map_err(map)?;
+    crate::sql::object_privilege::check_any_of(
+        crate::sql::schema_privilege::acl_checked_principal(session),
+        crate::catalog::privilege::PRIV_USAGE | crate::catalog::privilege::PRIV_SELECT,
+        &|role| {
+            crate::catalog::privilege::sequence_privileges_in_txn(src, tenant_id, def.id, &[role])
+                .map_err(|e| crate::sql::ddl::map_sequence_error(e, "currval failed"))
+        },
+    )?;
+    let value = session
+        .sequences_handle()
+        .lock()
+        .map_err(|_| internal("sequence session state unavailable"))?
+        .currval(
+            tenant_id,
+            def.id,
+            storage.sequence_allocator().generation(def.id),
+        )
+        .ok_or(SqlSurfaceError::SequenceNotYetDefined)?;
+    Ok((value, def.id))
+}
+
+/// 書き込み済みの共有 write txn 上の `currval`。値の参照は [`currval_value`] と同じで、メモリ上の現在値を
+/// 同じ txn へ永続化する（INSERT の `currval` と同じ。値は戻さない）。
+pub(crate) fn currval_value_persisting(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
     session: &SessionState,
     tenant_id: &str,
     name: &str,
 ) -> Result<i64, SqlSurfaceError> {
-    let map = |c| crate::sql::ddl::map_sequence_error(c, "currval failed");
-    let def = crate::catalog::sequence::resolve_sequence_in_txn(write_txn, name).map_err(map)?;
-    crate::sql::object_privilege::check_any_of(
-        crate::sql::schema_privilege::acl_checked_principal(session),
-        crate::catalog::privilege::PRIV_USAGE | crate::catalog::privilege::PRIV_SELECT,
-        &|role| {
-            crate::catalog::privilege::sequence_privileges_in_txn(
-                write_txn,
-                tenant_id,
-                def.id,
-                &[role],
-            )
-            .map_err(|e| crate::sql::ddl::map_sequence_error(e, "currval failed"))
-        },
-    )?;
-    let allocator = storage.sequence_allocator();
-    let value = session
-        .sequences_handle()
-        .lock()
-        .map_err(|_| internal("sequence session state unavailable"))?
-        .currval(tenant_id, def.id, allocator.generation(def.id))
-        .ok_or(SqlSurfaceError::SequenceNotYetDefined)?;
-    allocator
-        .persist_current_in_txn(write_txn, tenant_id, def.id)
+    let (value, id) = currval_value(storage, write_txn, session, tenant_id, name)?;
+    storage
+        .sequence_allocator()
+        .persist_current_in_txn(write_txn, tenant_id, id)
         .map_err(|e| match e {
             AllocError::Catalog(c) => crate::sql::ddl::map_sequence_error(c, "currval failed"),
             _ => internal("sequence allocator unavailable"),
