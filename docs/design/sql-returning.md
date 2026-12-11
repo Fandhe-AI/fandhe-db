@@ -59,8 +59,9 @@ UDF の呼び出しは、セッションの UDF レジストリで解決する�
 | `... RETURNING shout(lang) ...`（宣言的 UDF・WASM UDF。Issue #3250） | 受理（型・値・列名は同じ式の `SELECT` と一致する） |
 | `... RETURNING w(lang) ...`（`LANGUAGE sql｜plpgsql` 関数。書き込みを試みうる） | `0A000`（書き込み前。行・台帳を残さない。意図的な拒否） |
 | データ変更 CTE の副文・ビュー経由の INSERT／UPDATE／DELETE の `RETURNING` に別名・式・組み込み関数・宣言的／WASM UDF（Issue #3251） | 受理（基表 DML と同じ束縛・評価。ビューは公開名で書く。routine は `0A000`） |
-| `UPDATE ... FROM`／`DELETE ... USING` の `RETURNING` に、任意の relation の列への `AS` 別名と対象表の列だけを参照する式・関数・UDF（Issue #3251） | 受理 |
-| `UPDATE ... FROM`／`DELETE ... USING` の `RETURNING` の式の中で FROM／USING 側の列を参照する形（Issue #3251） | `0A000`（未対応。SET の式と同じ境界。受け皿 #3534） |
+| `UPDATE ... FROM`／`DELETE ... USING` の `RETURNING` に、任意の relation の列への `AS` 別名と式・関数・UDF（FROM／USING 側の列を含む形は Issue #3557） | 受理 |
+| `UPDATE ... FROM`／`DELETE ... USING` の `RETURNING` の式の中で、FROM／USING 側の疑似列 `id`・写像できない型（VECTOR 系・BIT 等）の列を参照する形（Issue #3557） | `0A000`（受け皿 #3534） |
+| `MERGE ... RETURNING` の式の中で元（source）の列を参照する形 | `0A000`（受け皿 #3534） |
 | NoSQL の `returning` に式・`AS` 別名・関数呼び出しの文字列（Issue #3251） | `42601`（対応しない。「各面への展開」節） |
 | `... RETURNING my_udf(lang) ...`（未定義の関数） | `42883` |
 | `... RETURNING (SELECT ...) ...`・式の内側のサブクエリ・集計関数 | `42601`（他表を読む経路を作らない） |
@@ -318,7 +319,7 @@ MAX_SCAN_RESULT_BYTES`・`sql::exec::MAX_CANDIDATE_SCALAR_BYTES` と同じ
 | 項目 | 方針 |
 | ---- | ---- |
 | 名前解決 | `sql::relation::BindingScope`（`relations[0]` = 対象表、以降 FROM／USING の宣言順）を再利用。第 2 の解決器は作らない |
-| 受理する形 | `*`・`<公開名>.*`・列参照（修飾あり・なし）とその `AS` 別名（任意の relation・疑似列 `id` を含む）・対象表の列だけを参照する式・組み込み関数・UDF（Issue #3251）。`*`／`<公開名>.*` への `AS` は `42601` |
+| 受理する形 | `*`・`<公開名>.*`・列参照（修飾あり・なし）とその `AS` 別名（任意の relation・疑似列 `id` を含む）・式・組み込み関数・UDF（Issue #3251。FROM／USING 側の列を含む式は Issue #3557）。`*`／`<公開名>.*` への `AS` は `42601` |
 | 裸の `*` | 対象表の展開に続けて FROM／USING の各表を宣言順に並べる（JOIN の `SELECT *` と同規則。採番方式の表は疑似列 `id` なし）。PG 17.11 の `RETURNING *`（UPDATE・DELETE とも対象表 → FROM／USING の全列）と列順が一致することを Issue #3204 で照合した |
 | 出力列名・型 | 修飾つきでも列名のみ。型は `ColumnMeta` |
 | 対象表の列 | `returning::project_row` へ委譲。対象表の列だけを参照する場合は従来と同じ列・行（単体テストで完全一致を固定） |
@@ -339,8 +340,19 @@ MAX_SCAN_RESULT_BYTES`・`sql::exec::MAX_CANDIDATE_SCALAR_BYTES` と同じ
 - **PG 17.11 との照合**: 非修飾の両表共通列は `42702`、`<公開名>.*` は該当表の全列、`AS` 別名は Issue #3251 で受理した（列名だけが別名になる）。
 - **併用**: `RETURNING ... USING OPERATION_ID` は台帳結線済み（#3203）で受理する。
 - **まだ拒否する形**: トリガのある対象表は `0A000`（単一表の `RETURNING` は Issue #3192 で発火するが、結合形は通過証を渡さない）。
-  FROM／USING が 2 表以上は変換器の `0A000`、FROM／USING 側の列を式の中で参照する形は `0A000`（Issue #3251）。FROM 側表の
-  `SELECT` 権限が無いロールは `42501`（結合テストで固定）。
+  FROM／USING が 2 表以上は変換器の `0A000`。FROM 側表の `SELECT` 権限が無いロールは `42501`（結合テストで固定）。
+- **式の中の FROM／USING 側の列（Issue #3557）**: 構文段は式中の列参照を修飾の有無によらず出現順に `ColumnRef` として運び、式には
+  プレースホルダ識別子（SET の式と同じ `dml_from::SET_REF_PREFIX`）を置く。束縛段は同じ `BindingScope` で参照を解決し
+  （`42P01`・`42702`・`42703`）、対象表の列だけなら元の列名へ戻して従来の経路へ、source の列を含むなら合成スキーマ
+  「対象列 ++ source の取り出し列」（列名は NUL 始まり `\0retsrc<k>`。SET の `\0src` とは別）へ写して
+  `bind_returning_with_udfs` で束縛する。評価は `returning::ReturningProjector` を共有し、行ごとに source のセルを
+  `join::dml::source_scalar` で借用形へ写して評価ビューの後ろへ足す（第 2 の式評価器を作らない）。外部結合の NULL 補完側は NULL。
+  計画段は式が読む列を `returning_columns` へ載せ、セル位置は出力列と同じ `assign_source_cells` が確定する（未確定は `XX000`）。
+  式の結果は確保前に `MAX_RETURNING_RESULT_BYTES` で検査する（`54000`）。出力列名・束縛エラーの文言に合成名を出さない
+  （既定の列名は利用者が書いた名前から求め、文言に混ざれば利用者の名前へ戻す。戻せなければ固定文言）。
+  束縛・変換のエラーは書き込み前、評価時のエラー（`22012` 等）は commit 前に中止するので、行・台帳を残さない。
+  拒否のまま残す形（受け皿 #3534）: MERGE の source 参照、source の疑似列 `id`、`source_type_supported` が偽の型。
+  PG 17 の実機での照合は未実施（SQLSTATE は PG の名前解決の規則に基づく。実機検証はしていない）。
 
 ## 対象外・申し送り
 
@@ -427,7 +439,7 @@ INSERT／UPDATE／DELETE の該当イベントにトリガのある表でも、`
 | -- | ---------- | ---------- |
 | データ変更 CTE | 別名・式・組み込み関数・宣言的／WASM UDF（セッションのレジストリで解決）。外側は公開名（別名・既定名・列名リストの改名後）で引く | routine `0A000`・サブクエリ `42601`・集計・`*` と他項目の併用 `0A000`（基表と同じ）。公開名の重複は `42702` |
 | ビュー経由の INSERT／UPDATE／DELETE | 同上。公開名で書き、物理名へ写す。式の既定名は公開名から導き、物理名は漏れない | 非公開列 `42703`・`id` 別名の公開名を式で参照 `0A000`・INSTEAD OF トリガのビュー（従来どおり）・採番方式／`id` 省略 INSERT と式項目の併用 `0A000` |
-| `UPDATE ... FROM`／`DELETE ... USING` | 任意の relation の列への `AS` 別名、対象表の列だけを参照する式・関数・UDF | FROM／USING 側の列を式の中で参照する形 `0A000`（結合中間行を評価器へ渡す基盤が無い。SET の式と同じ境界）。非修飾の両表共通列は `42702` |
+| `UPDATE ... FROM`／`DELETE ... USING` | 任意の relation の列への `AS` 別名、式・関数・UDF（FROM／USING 側の列を含む形も。Issue #3557） | source の疑似列 `id`・写像できない型を式で参照する形は `0A000`。非修飾の両表共通列は `42702` |
 | NoSQL `returning` | 変更しない（対応しない） | 式・別名の文字列は `42601`。根拠は `docs/spec/04-behavior/nosql-surface.md` NOSQL-22 と `docs/spec/04-behavior/records/pg-parity-gap-holds-2026-11-13.md` の項目 2（ポインタのみ） |
 
 - **順序（fail-closed）**: ビューは公開列の範囲検査を物理名への写像より前に行う（filter oracle を避ける）。データ変更 CTE は参照されない副文を

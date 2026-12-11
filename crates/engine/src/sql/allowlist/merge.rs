@@ -191,7 +191,7 @@ impl<'a> Parser<'a> {
         let returning_start = self
             .peek_contextual_keyword("RETURNING")
             .then_some(self.pos);
-        let returning = self.parse_merge_returning_clause(target.exposed_name())?;
+        let returning = self.parse_merge_returning_clause()?;
         self.reject_merge_partitioned()?;
         let operation_id = self.parse_operation_id_clause()?;
         self.reject_merge_partitioned()?;

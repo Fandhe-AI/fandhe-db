@@ -446,8 +446,8 @@ fn returning_with_operation_id_commits_ledger_and_rejects_resend() {
     assert_eq!(after, xs(&core, &alice));
 }
 
-/// 未対応の形は fail-closed（副作用ゼロ）: FROM 側の列を含む式・項目なし・曖昧な列・句順の誤り。
-// FROM／USING 側の列を式の中で参照する RETURNING
+/// 未対応の形は fail-closed（副作用ゼロ）: サブクエリ・項目なし・曖昧な列・不正な修飾・句順の誤り。
+// 受理しない RETURNING の形の拒否
 // tracked: #3534
 #[test]
 fn unsupported_returning_forms_fail_closed_without_side_effects() {
@@ -456,19 +456,6 @@ fn unsupported_returning_forms_fail_closed_without_side_effects() {
     seed(&core, &alice);
     let before = xs(&core, &alice);
     for (sql, code) in [
-        (
-            "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING lower(s.k)",
-            "0A000",
-        ),
-        (
-            "DELETE FROM t USING s WHERE t.k = s.k RETURNING s.v + 1",
-            "0A000",
-        ),
-        // 非修飾の `v` は FROM 側だけの列（式の中での参照は未対応）。
-        (
-            "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING v + 1",
-            "0A000",
-        ),
         // 式の非修飾名が両表に該当すれば曖昧。
         (
             "DELETE FROM t USING s WHERE t.k = s.k RETURNING upper(k)",

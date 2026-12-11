@@ -10,10 +10,11 @@
 //! - 結線（Issue #3204）: 構文段（`parse_dml_from_returning_clause`）→ 束縛（`sql::dml_from`）→
 //!   計画（`sql::join::dml_plan` が [`BoundFromReturning::assign_source_cells`] でセル位置を確定）
 //!   → 実行（`core::dml_join_exec` が [`joined_returning_collector`] を組み立てる）。
-//! - 受理範囲（Issue #3251）: 任意の relation の列参照への `AS` 別名と、**対象表の列だけ**を参照する
-//!   式・組み込み関数・UDF。式は `parser::bind_returning_with_udfs`・[`returning::ReturningProjector`]
-//!   へ委譲する（第 2 の式評価器を作らない）。FROM／USING 側の列を式の中で参照する形は、結合中間行を
-//!   評価器へ渡す基盤が無いため構文段が `0A000` で拒否する（fail-closed。SET の式と同じ境界）。
+//! - 受理範囲（Issue #3251・#3557）: 任意の relation の列参照への `AS` 別名と、式・組み込み関数・UDF。
+//!   式は `parser::bind_returning_with_udfs`・[`returning::ReturningProjector`] へ委譲する（第 2 の式
+//!   評価器を作らない）。FROM／USING 側の列を含む式は、SET の式（Issue #3296）と同じ合成スキーマ
+//!   「対象列 ++ source の取り出し列」で束縛し、行ごとに source のセルを借用形へ写して評価する。
+//!   MERGE・source の疑似列 `id`・写像できない型を含む式は `0A000`（fail-closed）。
 
 use crate::policy::PolicyContext;
 use crate::row_codec::Value;
@@ -38,12 +39,14 @@ pub(crate) enum DmlFromReturningItem {
     Column(ColumnRef),
     /// `AS` 別名付きの列参照（任意の relation の列・疑似列 `id`。Issue #3251）。
     AliasedColumn(ColumnRef, String),
-    /// 対象表の列だけを参照する式項目（Issue #3251）。`item` は `SelectItem::Expr`。`unqualified` は
-    /// 構文段が集めた、実際に非修飾で書かれた識別子（FROM／USING 側にも該当する名前の検出に使う。
-    /// 対象表で修飾した参照は構文段が非修飾へ正規化済みで、FROM／USING 側の修飾参照は構文段が `0A000`）。
+    /// 式項目（Issue #3251・#3557）。`item` は `SelectItem::Expr` で、式中の列参照は出現順に
+    /// プレースホルダ識別子（`dml_from::SET_REF_PREFIX`）へ置き換え済み。`refs[k]` がプレースホルダ
+    /// `k` の元の参照（修飾の有無とも保持）で、解決は束縛段が行う。
+    ///
+    /// **BREAKING CHANGE**（Issue #3557）: `unqualified` を `refs` へ置き換えた。
     Expr {
         item: crate::sql::allowlist::SelectItem,
-        unqualified: Vec<String>,
+        refs: Vec<ColumnRef>,
     },
     /// `merge_action()`（`MERGE ... RETURNING` の最上位項目だけ。Issue #3356。`AS` 別名つき）。
     MergeAction { alias: Option<String> },
@@ -70,6 +73,16 @@ pub(crate) struct FromReturningColumn {
     merge_action: bool,
 }
 
+/// 式が読む FROM／USING 側の列 1 つ（Issue #3557）。合成スキーマの `target_len + k` 番目の列に対応する。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReturningSourceInput {
+    pub(crate) relation: usize,
+    pub(crate) slot: ColumnSlot,
+    ty: crate::catalog::ColumnType,
+    /// 一致行 `cells` 内の位置。計画段（[`BoundFromReturning::assign_source_cells`]）が確定する。
+    source_cell: Option<usize>,
+}
+
 /// 束縛済みの `RETURNING`。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BoundFromReturning {
@@ -77,6 +90,10 @@ pub(crate) struct BoundFromReturning {
     /// 対象表側（`relation == 0`）の出力列の投影（出力順）。式項目（`Computed`）を含みうる。
     /// 評価は文ごとに 1 回作る [`returning::ReturningProjector`] が行う。
     target_projection: Vec<ProjectedColumn>,
+    /// 式が読む FROM／USING 側の列（重複なし。合成スキーマの対象列の後ろへ同じ順で並ぶ）。
+    source_inputs: Vec<ReturningSourceInput>,
+    /// 式の評価に使う合成スキーマ（対象表 ++ `source_inputs`）。source 参照の式があるときだけ `Some`。
+    eval_schema: Option<crate::catalog::TableSchema>,
 }
 
 impl BoundFromReturning {
@@ -86,7 +103,19 @@ impl BoundFromReturning {
         &'a self,
         target_schema: &crate::catalog::TableSchema,
     ) -> returning::ReturningProjector<'a> {
-        returning::ReturningProjector::new(&self.target_projection, target_schema)
+        match &self.eval_schema {
+            Some(eval) => returning::ReturningProjector::with_target_len(
+                &self.target_projection,
+                eval,
+                target_schema.columns.len(),
+            ),
+            None => returning::ReturningProjector::new(&self.target_projection, target_schema),
+        }
+    }
+
+    /// 式が読む FROM／USING 側の列（relation, 列スロット）。計画段が走査列へ載せる（Issue #3557）。
+    pub(crate) fn source_input_slots(&self) -> impl Iterator<Item = (usize, ColumnSlot)> + '_ {
+        self.source_inputs.iter().map(|i| (i.relation, i.slot))
     }
 
     /// FROM／USING 側（`relation >= 1`）の各出力列が読むセル位置を確定する。`locate` は
@@ -100,6 +129,9 @@ impl BoundFromReturning {
             if col.relation != 0 {
                 col.source_cell = Some(locate(col.relation, col.slot)?);
             }
+        }
+        for input in &mut self.source_inputs {
+            input.source_cell = Some(locate(input.relation, input.slot)?);
         }
         Ok(())
     }
@@ -278,6 +310,8 @@ fn bind_returning_items(
     let mut acc = BoundFromReturning {
         columns: Vec::new(),
         target_projection: Vec::new(),
+        source_inputs: Vec::new(),
+        eval_schema: None,
     };
     for item in &ret.items {
         match item {
@@ -324,34 +358,154 @@ fn bind_returning_items(
                     scope,
                 )?;
             }
-            DmlFromReturningItem::Expr { item, unqualified } => {
-                // 非修飾名のスコープ照合（FROM／USING 側だけに該当なら `0A000`、両方なら `42702`）を、
-                // 式の束縛より先に行う（SET の式と同じ順序・同じ境界）。
-                crate::sql::dml_from::check_set_expr_scope(scope, unqualified)?;
-                let (_, target_schema) = scope
-                    .relations()
-                    .first()
-                    .ok_or_else(|| bug("target relation missing"))?;
-                let projection = crate::sql::allowlist::Projection::Items(vec![item.clone()]);
-                let mut bound = crate::sql::parser::bind_returning_with_udfs(
-                    Some(&projection),
-                    target_schema,
-                    udfs,
-                )?
-                .ok_or_else(|| bug("expression item not bound"))?;
-                let (Some(projected), None) = (bound.pop(), bound.pop()) else {
-                    return Err(bug("expression item bound to an unexpected column count"));
-                };
-                let meta = returning::column_meta(std::slice::from_ref(&projected), target_schema)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| bug("expression item has no column meta"))?;
-                // 式項目は対象表側の投影（`slot` は FROM／USING 側の位置解決にだけ使うため未使用）。
-                push_entry(&mut acc, 0, ColumnSlot::Id, meta, Some(projected))?;
+            DmlFromReturningItem::Expr { item, refs } => {
+                bind_expr_item(&mut acc, item, refs, scope, udfs, source_first)?;
             }
         }
     }
     Ok(acc)
+}
+
+/// 合成スキーマ上の FROM／USING 側の列 `k` の名前。NUL を含むため利用者の識別子と衝突しない
+/// （SET の `\u{0}src` とは別の接頭辞）。
+fn source_input_name(k: usize) -> String {
+    format!("\u{0}retsrc{k}")
+}
+
+/// 束縛エラーの文言に混ざった合成名を、`names`（合成名と利用者が書いた列名の対）で利用者の名前へ戻す。
+/// 対に無い合成名は固定語へ丸める（合成名を結果へ漏らさない。fail-closed）。変換は
+/// [`SqlSurfaceError::map_text`] で行い、どの variant でも元の SQLSTATE を保つ。
+fn scrub_synthetic_names(err: SqlSurfaceError, names: &[(String, String)]) -> SqlSurfaceError {
+    const PREFIX: &str = "\u{0}retsrc";
+    let fix = |text: &str| {
+        let mut out = text.to_string();
+        // 添字の大きい名前から置き換える（`retsrc1` が `retsrc10` の接頭辞になるため）。
+        let mut sorted: Vec<&(String, String)> = names.iter().collect();
+        sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| b.0.cmp(&a.0)));
+        for (synthetic, user) in sorted {
+            out = out.replace(synthetic.as_str(), user);
+        }
+        // 対に無い合成名（NUL＋接頭辞＋添字）は固定語へ丸める。
+        while let Some(pos) = out.find(PREFIX) {
+            let digits = out[pos + PREFIX.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .count();
+            out.replace_range(pos..pos + PREFIX.len() + digits, "column");
+        }
+        out.replace('\0', "")
+    };
+    err.map_text(&fix)
+}
+
+/// 式項目 1 つを束縛する。参照は同じスコープで解決し（`42P01`・`42702`・`42703`）、対象表の列だけなら
+/// 元の列名へ戻して対象表のスキーマで、FROM／USING 側を含むなら合成スキーマで束縛する。
+fn bind_expr_item(
+    acc: &mut BoundFromReturning,
+    item: &crate::sql::allowlist::SelectItem,
+    refs: &[ColumnRef],
+    scope: &BindingScope<'_>,
+    udfs: &crate::sql::udf_call::UdfRegistry,
+    source_first: bool,
+) -> Result<(), SqlSurfaceError> {
+    let crate::sql::allowlist::SelectItem::Expr { expr, alias } = item else {
+        return Err(bug("expression item has an unexpected shape"));
+    };
+    let resolved = refs
+        .iter()
+        .map(|r| scope.resolve(r))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (_, target_schema) = scope
+        .relations()
+        .first()
+        .ok_or_else(|| bug("target relation missing"))?;
+    let user_names: Vec<String> = refs.iter().map(|r| r.name().to_string()).collect();
+    // 合成名（累積添字 k）と利用者が書いた列名の対。エラー文言を戻すのに使う。
+    let mut synthetic_names: Vec<(String, String)> = Vec::new();
+    let uses_source = resolved.iter().any(|r| r.relation() != 0);
+    if uses_source && source_first {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "MERGE RETURNING: expressions referencing the source are not supported yet",
+        ));
+    }
+    let mut names = Vec::with_capacity(resolved.len());
+    for (r, user_name) in resolved.iter().zip(&user_names) {
+        if r.relation() == 0 {
+            names.push(crate::sql::dml_from::target_slot_name(r, target_schema)?);
+            continue;
+        }
+        let ColumnSlot::Column(_) = r.slot() else {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "RETURNING: the pseudo column id of the FROM/USING table cannot be used in an expression",
+            ));
+        };
+        let ty = r
+            .column_type()
+            .cloned()
+            .ok_or_else(|| bug("source column type missing"))?;
+        if !crate::sql::join::dml_plan::source_type_supported(&ty) {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "RETURNING: the FROM/USING column type is not supported in an expression",
+            ));
+        }
+        let k = match acc
+            .source_inputs
+            .iter()
+            .position(|i| i.relation == r.relation() && i.slot == r.slot())
+        {
+            Some(k) => k,
+            None => {
+                let eval = acc
+                    .eval_schema
+                    .get_or_insert_with(|| (*target_schema).clone());
+                let k = acc.source_inputs.len();
+                eval.columns.push(crate::catalog::ColumnDef::new(
+                    source_input_name(k),
+                    ty.clone(),
+                    true,
+                ));
+                acc.source_inputs.push(ReturningSourceInput {
+                    relation: r.relation(),
+                    slot: r.slot(),
+                    ty,
+                    source_cell: None,
+                });
+                k
+            }
+        };
+        synthetic_names.push((source_input_name(k), user_name.clone()));
+        names.push(source_input_name(k));
+    }
+    let mapped = crate::sql::dml_from::restore_set_refs(expr, &names);
+    // 既定の列名は利用者が書いた名前から求める（合成名を結果の列名へ出さない）。
+    let alias = match alias {
+        Some(a) => Some(a.clone()),
+        None if uses_source => Some(crate::sql::parser::default_expr_alias(
+            &crate::sql::dml_from::restore_set_refs(expr, &user_names),
+        )),
+        None => None,
+    };
+    let schema = match (&acc.eval_schema, uses_source) {
+        (Some(eval), true) => eval,
+        _ => target_schema,
+    };
+    let projection =
+        crate::sql::allowlist::Projection::Items(vec![crate::sql::allowlist::SelectItem::Expr {
+            expr: mapped,
+            alias,
+        }]);
+    let mut bound = crate::sql::parser::bind_returning_with_udfs(Some(&projection), schema, udfs)
+        .map_err(|e| scrub_synthetic_names(e, &synthetic_names))?
+        .ok_or_else(|| bug("expression item not bound"))?;
+    let (Some(projected), None) = (bound.pop(), bound.pop()) else {
+        return Err(bug("expression item bound to an unexpected column count"));
+    };
+    let meta = returning::column_meta(std::slice::from_ref(&projected), schema)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| bug("expression item has no column meta"))?;
+    // 式項目は対象表側の投影（`slot` は FROM／USING 側の位置解決にだけ使うため未使用）。
+    push_entry(acc, 0, ColumnSlot::Id, meta, Some(projected))
 }
 
 /// 列メタデータ（`RowDescription` 相当）。
@@ -372,6 +526,43 @@ fn clone_from_cell(cell: &Cell, budget: &mut usize) -> Result<Cell, SqlSurfaceEr
     Ok(cell.clone())
 }
 
+/// 式が読む FROM／USING 側のセル 1 つ。範囲外・未確定の位置は `XX000`。
+fn source_input_cell<'a>(
+    input: &ReturningSourceInput,
+    from_rows: &[FromRowRef<'a>],
+) -> Result<&'a Cell, SqlSurfaceError> {
+    let side = from_rows
+        .get(input.relation.saturating_sub(1))
+        .ok_or_else(|| bug("FROM/USING row missing"))?;
+    let pos = input
+        .source_cell
+        .ok_or_else(|| bug("FROM/USING cell position unresolved"))?;
+    side.cells
+        .get(pos)
+        .ok_or_else(|| bug("FROM/USING cell index out of range"))
+}
+
+/// 配列セルの借用形は正準ペイロードを要するため、行ごとの所有バッファへ書き出す（配列を読まない式
+/// では確保しない）。
+fn source_array_payloads(
+    bound: &BoundFromReturning,
+    from_rows: &[FromRowRef<'_>],
+) -> Result<Vec<Option<Vec<u8>>>, SqlSurfaceError> {
+    bound
+        .source_inputs
+        .iter()
+        .map(|input| match source_input_cell(input, from_rows)? {
+            Cell::Array(a) => {
+                let mut buf = Vec::new();
+                crate::row_codec::write_array_elements_payload(&mut buf, a)
+                    .map_err(|_| bug("source array column could not be re-encoded"))?;
+                Ok(Some(buf))
+            }
+            _ => Ok(None),
+        })
+        .collect()
+}
+
 /// 対象行 1 行と、その SET／削除判定に使った FROM／USING 側の一致行から結果行を組む。
 /// `from_rows` の `relation - 1` 番目が relation `relation` の行（`BindingScope` の
 /// 宣言順）。対象側のセル（式項目を含む）は `eval`（[`BoundFromReturning::projector`]）が 1 回で
@@ -390,11 +581,28 @@ pub(crate) fn project_joined_row(
         .map_err(|e| SqlSurfaceError::Internal {
             detail: format!("failed to reserve RETURNING cells: {e}"),
         })?;
-    // 対象表側の出力列は 1 回の投影でまとめて評価する（列が無ければ評価しない）。
+    // 対象表側の出力列は 1 回の投影でまとめて評価する（列が無ければ評価しない）。式が読む
+    // FROM／USING 側のセルは借用形へ写して渡す（Issue #3557）。
     let mut target_cells = if bound.target_projection.is_empty() {
         Vec::new()
     } else {
-        eval.project_row(target_id, target_values, budget)?.cells
+        let payloads = source_array_payloads(bound, from_rows)?;
+        let mut extra = Vec::new();
+        extra
+            .try_reserve(bound.source_inputs.len())
+            .map_err(|e| SqlSurfaceError::Internal {
+                detail: format!("failed to reserve RETURNING source view: {e}"),
+            })?;
+        for (input, payload) in bound.source_inputs.iter().zip(&payloads) {
+            let cell = source_input_cell(input, from_rows)?;
+            extra.push(crate::sql::join::dml::source_scalar(
+                cell,
+                &input.ty,
+                payload.as_deref(),
+            )?);
+        }
+        eval.project_row_joined(target_id, target_values, &extra, budget)?
+            .cells
     };
     for col in &bound.columns {
         if col.relation == 0 {
@@ -936,5 +1144,179 @@ mod tests {
         }
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].cells, vec![Cell::Text("v".into())]);
+    }
+
+    /// 式項目 `<fn>(ref0 [, ref1 ...])` を作る（参照はプレースホルダへ置き換え済みの形）。
+    fn call_item(func: &str, refs: Vec<ColumnRef>, alias: Option<&str>) -> DmlFromReturningItem {
+        use crate::sql::udf_call::Expr;
+        let args = (0..refs.len())
+            .map(|k| Expr::Ident(format!("{}{k}", crate::sql::dml_from::SET_REF_PREFIX)))
+            .collect();
+        DmlFromReturningItem::Expr {
+            item: crate::sql::allowlist::SelectItem::Expr {
+                expr: Expr::Call {
+                    name: func.to_string(),
+                    args,
+                },
+                alias: alias.map(str::to_string),
+            },
+            refs,
+        }
+    }
+
+    /// FROM／USING 側の列を含む式は合成スキーマで束縛され、既定の列名は利用者の列名・関数名になる。
+    /// 同じ列の重複参照は 1 つの入力にまとまり、対象表だけの式は入力を持たない。
+    #[test]
+    fn sql3557_expression_over_source_column_binds_with_synthetic_schema() {
+        let t = schema("t", &["x", "k"]);
+        let s = schema("s", &["y", "k"]);
+        let scope = two_scope(&t, &s);
+        let b = bind_from_returning(
+            &ret(vec![
+                call_item("lower", vec![ColumnRef::qualified("b", "y")], None),
+                call_item(
+                    "concat",
+                    vec![
+                        ColumnRef::qualified("b", "y"),
+                        ColumnRef::qualified("a", "k"),
+                    ],
+                    Some("w"),
+                ),
+                call_item("upper", vec![ColumnRef::qualified("a", "x")], None),
+            ]),
+            &scope,
+        )
+        .expect("bind");
+        assert_eq!(b.source_inputs.len(), 1);
+        let eval = b.eval_schema.as_ref().expect("eval schema");
+        assert_eq!(eval.columns.len(), t.columns.len() + 1);
+        let names: Vec<_> = column_meta(&b)
+            .into_iter()
+            .map(|m| match m {
+                ColumnMeta::Computed { name, .. } => name,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, vec!["lower", "w", "upper"]);
+        let only_target = bind_from_returning(
+            &ret(vec![call_item(
+                "upper",
+                vec![ColumnRef::qualified("a", "x")],
+                None,
+            )]),
+            &scope,
+        )
+        .expect("bind");
+        assert!(only_target.source_inputs.is_empty() && only_target.eval_schema.is_none());
+    }
+
+    /// 解決の失敗は既存の規則（`42702`・`42703`・`42P01`）、MERGE の source 参照と source の疑似列 `id`
+    /// は `0A000`。束縛エラーの文言に合成名（NUL）を含めない。
+    // MERGE の source 参照・source の疑似列 id の式参照の拒否
+    // tracked: #3534
+    #[test]
+    fn sql3557_expression_errors_and_synthetic_name_scrub() {
+        let t = schema("t", &["x", "k"]);
+        let s = schema("s", &["y", "k"]);
+        let scope = two_scope(&t, &s);
+        let code = |refs: Vec<ColumnRef>| {
+            bind_from_returning(&ret(vec![call_item("lower", refs, None)]), &scope)
+                .expect_err("must fail")
+                .wire_code()
+        };
+        assert_eq!(code(vec![ColumnRef::unqualified("k")]), "42702");
+        assert_eq!(code(vec![ColumnRef::qualified("b", "nope")]), "42703");
+        assert_eq!(code(vec![ColumnRef::qualified("zz", "y")]), "42P01");
+        assert_eq!(code(vec![ColumnRef::qualified("b", "id")]), "0A000");
+        let merge = bind_merge_returning(
+            &ret(vec![call_item(
+                "lower",
+                vec![ColumnRef::qualified("b", "y")],
+                None,
+            )]),
+            &scope,
+            &crate::sql::udf_call::UdfRegistry::default(),
+        )
+        .expect_err("merge source reference");
+        assert_eq!(merge.wire_code(), "0A000");
+        // 型エラー（text 列への数値演算など）の文言に合成名が出ない。
+        let err = bind_from_returning(
+            &ret(vec![call_item(
+                "abs",
+                vec![ColumnRef::qualified("b", "y")],
+                None,
+            )]),
+            &scope,
+        )
+        .expect_err("type error");
+        assert!(!err.to_string().contains('\0'), "{err}");
+        // 対象表の列が source 列より先に出る式でも、合成名は source 側の利用者名へ戻る（誤置換・NUL 残りなし）。
+        let err = bind_from_returning(
+            &ret(vec![call_item(
+                "abs",
+                vec![
+                    ColumnRef::qualified("a", "x"),
+                    ColumnRef::qualified("b", "y"),
+                ],
+                None,
+            )]),
+            &scope,
+        )
+        .expect_err("arity error");
+        assert!(!err.to_string().contains('\0'), "{err}");
+        let scrubbed = scrub_synthetic_names(
+            SqlSurfaceError::unsupported(format!("bad {}", source_input_name(0))),
+            &[(source_input_name(0), "y".to_string())],
+        );
+        assert!(scrubbed.to_string().contains("bad y"), "{scrubbed}");
+        let fallback = scrub_synthetic_names(
+            SqlSurfaceError::unsupported(format!("bad {}", source_input_name(3))),
+            &[(source_input_name(0), "y".to_string())],
+        );
+        assert!(!fallback.to_string().contains('\0'));
+        // 添字が対に無い・variant が 3 種以外でも SQLSTATE を保つ。
+        let mismatch = scrub_synthetic_names(
+            SqlSurfaceError::DatatypeMismatch {
+                detail: format!("bad {}", source_input_name(1)),
+            },
+            &[(source_input_name(1), "y".to_string())],
+        );
+        assert_eq!(mismatch.wire_code(), "42804");
+        assert!(mismatch.to_string().contains("bad y"), "{mismatch}");
+    }
+
+    /// 式が読む source のセルは位置確定後に評価へ渡り、NULL は NULL のまま伝わる。位置未確定は `XX000`。
+    #[test]
+    fn sql3557_projection_reads_source_cells_and_fails_closed_when_unresolved() {
+        let t = schema("t", &["x", "k"]);
+        let s = schema("s", &["y", "k"]);
+        let scope = two_scope(&t, &s);
+        let b = bind_from_returning(
+            &ret(vec![call_item(
+                "upper",
+                vec![ColumnRef::qualified("b", "y")],
+                None,
+            )]),
+            &scope,
+        )
+        .expect("bind");
+        let from = [FromRowRef {
+            cells: &[Cell::Null, Cell::Text("abc".into())],
+        }];
+        let values = [Value::Null, Value::Null];
+        let mut eval = b.projector(&t);
+        let err = super::project_joined_row(1, &values, &from, &b, &mut eval, &mut 0)
+            .expect_err("unresolved");
+        assert_eq!(err.wire_code(), "XX000");
+        let b = with_cells(b);
+        let mut eval = b.projector(&t);
+        let row = super::project_joined_row(1, &values, &from, &b, &mut eval, &mut 0).expect("row");
+        assert_eq!(row.cells, vec![Cell::Text("ABC".into())]);
+        let null_from = [FromRowRef {
+            cells: &[Cell::Null, Cell::Null],
+        }];
+        let row =
+            super::project_joined_row(1, &values, &null_from, &b, &mut eval, &mut 0).expect("row");
+        assert_eq!(row.cells, vec![Cell::Null]);
     }
 }
