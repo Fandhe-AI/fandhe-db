@@ -13569,10 +13569,17 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {
                     detail: "internal error".to_string(),
                 })?;
+                // 副文のトリガ（BEFORE・AFTER）が書いた表も COMMIT 時の遅延 FK 検査の対象にする（Issue #4232。
+                // 張らないと `record` が `false` を返し、トリガが書いた表の遅延 FK を文末に即時検査してしまう）。
+                let trigger_scope =
+                    crate::tenant::trigger_writes::TriggerWrittenTablesScope::enter();
                 let (outcome, written) =
                     self.execute_data_modifying_cte(write_txn, ctx, session, stmt, txn.has_ddl())?;
                 for table in &written {
                     txn.mark_written(ctx.tenant_id(), table);
+                }
+                for table in trigger_scope.take() {
+                    txn.mark_written(ctx.tenant_id(), &table);
                 }
                 Ok(outcome)
             }

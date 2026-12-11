@@ -4112,7 +4112,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テナント**: トリガは自テナントの定義だけを引く。bob・carol が全イベント・全レベルのトリガを持つ世界でも alice の応答は変わらず、bob・carol の状態も変わらない。alice の未コミットの監査行は他テナントから見えない。
 - **本体の読み取り元**: 本体が同じ Tx で足した列を読む・書く形、作った表へ書く形は比較対象と一致する。`DROP TABLE` 済みの表を読む本体は両世界で `42P01`。
 - テスト: `sql3968_txn_dm_cte_triggers.rs`（行列・絶対値・本体の読み取り元・拒否・巻き戻し・中断・3 テナント・残る拒否）。`sql3967_txn_data_modifying_cte.rs` の事前拒否の固定は新テストへ置き換えた。
-- 変えていないもの: 許可リスト・`TriggerWrittenTablesScope`（データ変更 CTE の腕は張っておらず、トリガが書いた表の遅延 FK は文末に即時検査される。DDL の有無によらない既存の挙動）・依存・`unsafe`・公開 API・CI 構成。
+- 変えていないもの: 許可リスト・依存・`unsafe`・公開 API・CI 構成。`TriggerWrittenTablesScope` は #3968 の時点ではデータ変更 CTE の腕に張っておらず、トリガが書いた表の遅延 FK は文末に即時検査されていた（DDL の有無によらない既存の挙動）。この点は #4232 で張った（下の「#4232 の実装記録」）。
 - **対象外**: 拡張クエリの受理と発火の固定は #3969、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕の撤去は #3692、ビューを読む主クエリは #3769、`removed`・`schema_changed`・`guarded` は #3533・#3782・#3713。
 
 ## #3972 の実装記録（DDL 済みの Tx の `MERGE` の部分クエリの元。SQL-79・SQL-80 のポインタ。親 #3691）
@@ -6459,3 +6459,15 @@ Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` �
 - **実ソケット**（wire-server の `sql3970_txn_temp_joined_dml`）: DDL 済みの Tx の一時表だけの結合 DML を、3 接続・簡易・拡張（DDL の前に Parse した名前つきの文を含む）で固定した。タグ（`UPDATE 2`・`DELETE 2`）・`RETURNING` の DataRow・ReadyForQuery の状態・ROLLBACK／COMMIT の後の一時表の行・bob と carol の一時表と永続表が変わらないこと。永続表との混在と `USING OPERATION_ID` は `0A000` で状態は `E`、ROLLBACK で `I` に戻る（`tracked: #3533`・`intentional:`）。wire 層の中断は時間依存になるため扱わない（#3739 と同じ判断）。
 - **注記**: `tracked: #3533` は `0A000` を固定するテスト（`sql4231_roles` の 2 件、`sql4231_view_subquery`、wire の拒否のテスト）に付けた。
 - **対象外**: 拒否が残る形の受理は #3533。データ変更 CTE の腕の遅延 FK は #4232。
+
+## #4232 の実装記録（データ変更 CTE の副文のトリガが書いた表の遅延 FK を Tx の終端で検査する。TABLE-17・TABLE-45・SQL-63 のポインタ）
+
+- **原因**: 単独の INSERT・UPDATE・DELETE・MERGE の腕は `TriggerWrittenTablesScope` を張り、トリガが書いた表を `mark_written` して COMMIT 時の遅延 FK 検査へ載せる。データ変更 CTE の腕（`core.rs` の `ParsedSql::DataModifyingCte`）だけが張っておらず、`record` が `false` を返して `settle_trigger_written_tables` が文末に即時検査していた。拒否側に倒れる（fail-closed）が、`DEFERRABLE INITIALLY DEFERRED` の FK を COMMIT まで遅延する挙動と食い違っていた。
+- **変更**: データ変更 CTE の腕が `execute_data_modifying_cte` の前後で区間を張り、副文のトリガ（BEFORE・AFTER）が書いた表を、副文の対象表と同じく `mark_written` する。本体（`dm_cte_exec.rs`）・許可リスト・カタログは変えていない。autocommit は暗黙 Tx がこの腕を通るため、同じ変更で「文の終わり＝COMMIT」の検査になる。
+- **検査の範囲**: 遅延するのは `INITIALLY DEFERRED` の FK だけ。`NOT DEFERRABLE`・`DEFERRABLE INITIALLY IMMEDIATE` は従来どおり文末に検査し、明示 Tx は `Failed` になる。違反は COMMIT で `23503` になり Tx 全体が巻き戻る（子表・対象表とも何も残らない）。
+- **`SET CONSTRAINTS` は非対応のまま**（`42601`。`foreign-key.md` の D14）。受入基準の「`SET CONSTRAINTS ... IMMEDIATE` で即時検査に戻る」は、この構文が無いため実装できない。非対応を固定するテストを置いた。
+- **変異確認**: 腕の `TriggerWrittenTablesScope`（区間の張り出しと `take()` の記録）を外すと、`sql4232` の 9 件のうち 6 件（遅延が COMMIT まで効く 2 件・3 テナント・`SAVEPOINT` の 3 件）が落ちる。残る 3 件（即時制約・`SET CONSTRAINTS` の非対応・副文の失敗）は腕の有無に依らない固定である。
+- **変異確認（`take()` のループ）**: `trigger_scope.take()` からの `mark_written` のループだけを消しても `sql4232` の 9 件は全て通る（生き残る）。COMMIT の検査対象が `written_by_tenant` と表世代由来の dirty 集合の和で、トリガが書いた表は世代の bump で dirty に入るため。ループは記録の取りこぼしを防ぐ二重化として残し、観測で殺せる形は無い。`SAVEPOINT` の 3 件（簡易・拡張）は `ROLLBACK TO` の後の巻き戻しと見逃しを、副文の失敗の 1 件は Tx が `Failed` になり何も残らないことを固定する。
+- **テスト**: `sql4232_dm_cte_deferred_fk.rs`（束ね先 `sql_t40_up`）。トリガの時点（BEFORE・AFTER）× 副文の形（INSERT・UPDATE・DELETE）× 経路（autocommit・明示 Tx・DDL 済みの Tx × 簡易・拡張）で、遅延（COMMIT で `23503`・親行を COMMIT 前に足せば確定）・即時（`NOT DEFERRABLE`・`INITIALLY IMMEDIATE` は文末）・`SET CONSTRAINTS` の `42601` を固定する。3 テナントでは、bob だけが親行を持つ世界でも alice の結果が alice だけの世界と一致し、応答に他テナントの名前が出ない。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- **対象外**: `SET CONSTRAINTS` の実装（受け皿は #4242）。
