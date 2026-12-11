@@ -2401,6 +2401,10 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
         // パターン 8: `ON CONFLICT ... DO UPDATE SET <col> = <col> + $n`（Issue #2427）。
         let is_upsert_add = layout.upsert_add_slots.contains_key(&i);
 
+        // `SELECT` 内の `nextval($n)`・`currval($n)` の唯一の引数（Issue #4211）。Bind が文字列
+        // リテラルへ置換して再解析するため、名前の解決は簡易クエリと同じ実行段が行う。
+        let is_sequence_arg = is_sequence_arg_at(tokens, i);
+
         // Issue #1593: パターン 1〜4 の `$n` に `::` が続く形（`WHERE id = $1::int`・
         // `<=> $1::vector` 等）は許可しない。構文段で構造葉でなくなる述語と序数カウンタを
         // ずらさないための fail-closed（型推論は式の内側のパターン 7 だけが担う）。
@@ -2420,7 +2424,8 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
             || is_insert_value
             || is_update_set_value
             || is_in_expr
-            || is_upsert_add)
+            || is_upsert_add
+            || is_sequence_arg)
         {
             return Err(SqlSurfaceError::unsupported(format!(
                 "parameter placeholder ${n} is not supported at this position"
@@ -2435,6 +2440,16 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
     }
 
     Ok(max_index)
+}
+
+/// `tokens[i]` の `$n` が、`SELECT` 内の `nextval($n)`・`currval($n)` の唯一の引数か（Issue #4211）。
+fn is_sequence_arg_at(tokens: &[Token], i: usize) -> bool {
+    let at = |d: usize| i.checked_sub(d).and_then(|j| tokens.get(j));
+    matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
+        && matches!(at(2), Some(Token::Ident(f))
+            if f.eq_ignore_ascii_case("nextval") || f.eq_ignore_ascii_case("currval"))
+        && matches!(at(1), Some(Token::Punct('(')))
+        && matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct(')')))
 }
 
 /// `$n` の出現位置の種別（型推論の入力。[`infer_param_positions`] が返す）。
@@ -3581,6 +3596,10 @@ pub(crate) fn substitute_dummy_typed_with(
         // （`'0'` だと DATE／UUID 等の列で Describe 用の束縛が `22007`／`22P02` になるため）。
         if distinct_slots.contains(&i) {
             return Ok::<_, std::convert::Infallible>(vec![Token::Ident("NULL".to_string())]);
+        }
+        // `nextval($n)`・`currval($n)` の引数は識別子規則を満たすダミーにする（`'0'` は名前として無効）。
+        if is_sequence_arg_at(tokens, i) {
+            return Ok::<_, std::convert::Infallible>(vec![Token::StringLiteral("s".to_string())]);
         }
         Ok::<_, std::convert::Infallible>(vec![match kind_of(kinds, n) {
             ParamLiteralKind::String => overrides

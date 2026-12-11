@@ -171,7 +171,15 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
             // `current_schemas(true|false)` の真偽リテラル（`Ident` として解析される）は列参照ではない
             // （TABLE-27 (7)・Issue #1718）。束縛段（`udf_call::schema_fn_bool_arg`）が定数として読む。
             let is_schema_fn = name.eq_ignore_ascii_case("current_schemas");
+            // `nextval`／`currval` の名前引数は、解決器が置いた内部キー（`#` 始まりの識別子）を通す（Issue #4211）。
+            let is_sequence_fn =
+                name.eq_ignore_ascii_case("nextval") || name.eq_ignore_ascii_case("currval");
             args.iter().try_for_each(|a| match a {
+                Expr::Ident(n)
+                    if is_sequence_fn && (n.starts_with('#') || n.eq_ignore_ascii_case("null")) =>
+                {
+                    Ok(())
+                }
                 Expr::Ident(n)
                     if is_schema_fn
                         && (n.eq_ignore_ascii_case("true")
@@ -857,9 +865,21 @@ pub fn run(
 /// 検証済みの文がセッションのルーチン（`LANGUAGE sql|plpgsql`）を呼ぶか（Issue #2218）。core の実行経路
 /// （暗黙 Tx への振り分け・Tx 上の実行）が使う判定で、ルーチンが 1 件も無ければ式木を走査しない。
 pub(crate) fn calls_routine(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> bool {
-    if !registry.has_routines() {
-        return false;
-    }
+    let (routine, sequence) = detect_calls(validated, registry);
+    routine || sequence
+}
+
+/// 呼び出しが `nextval`／`currval` だけ（ルーチンを含まない）か（Issue #4211。DDL を積んだ Tx の受理判定用）。
+pub(crate) fn calls_sequence_only(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
+) -> bool {
+    let (routine, sequence) = detect_calls(validated, registry);
+    sequence && !routine
+}
+
+/// 式木を走査して（ルーチンの呼び出しがあるか, `nextval`／`currval` の呼び出しがあるか）を返す。
+fn detect_calls(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> (bool, bool) {
     let mut f = Folder::new(registry, FoldMode::Detect);
     let mut scan = |e: &Expr| {
         // `Detect` は式木を変えず、拒否もしない。
@@ -888,7 +908,7 @@ pub(crate) fn calls_routine(validated: &ValidatedConstSelect, registry: &UdfRegi
             }
         }
     }
-    f.found()
+    (f.found(), f.found_sequence())
 }
 
 /// 集計・`HAVING`・`LIMIT`／`OFFSET` を伴う文の中のルーチン呼び出しを拒否する（PostgreSQL が評価しない

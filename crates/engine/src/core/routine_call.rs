@@ -17,9 +17,9 @@ use std::cell::Cell as StdCell;
 use super::EngineCore;
 use crate::plpgsql::host::PlScalar;
 use crate::policy::PolicyContext;
-use crate::sql::allowlist::{SqlSurfaceError, ValidatedConstSelect};
+use crate::sql::allowlist::{SequenceFunc, SqlSurfaceError, ValidatedConstSelect};
 use crate::sql::mode::SessionState;
-use crate::sql::routine_fold::RoutineInvoker;
+use crate::sql::routine_fold::{RoutineInvoker, SequenceArgName, SequenceInvoker};
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::udf_call::RoutineDefinition;
 
@@ -63,6 +63,45 @@ struct RoutineCallHost<'a, 'e> {
     ctx: &'a PolicyContext,
     session: &'a mut SessionState,
     txn: &'a mut SessionTransaction<'e>,
+}
+
+impl SequenceInvoker for RoutineCallHost<'_, '_> {
+    /// 式位置の `nextval`／`currval`（Issue #4211）。文を実行している write txn の上で、名前の解決・権限・
+    /// 採番を standalone の `nextval` と同じ順で行う。READ ONLY Tx は writer の取得が `25006` で拒否する。
+    fn sequence_call(
+        &mut self,
+        func: SequenceFunc,
+        name: &SequenceArgName,
+    ) -> Result<i64, SqlSurfaceError> {
+        let key = crate::sql::sequence_fn::resolve_arg_name(name)?;
+        self.txn.ensure_writer(self.ctx)?;
+        let tenant = self.ctx.tenant_id();
+        let write_txn = self
+            .txn
+            .write_txn()
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            })?;
+        let storage = &self.core.storage;
+        let value = match func {
+            SequenceFunc::Nextval => crate::sql::sequence_fn::nextval_value(
+                storage,
+                write_txn,
+                self.session,
+                tenant,
+                &key,
+            )?,
+            SequenceFunc::Currval => crate::sql::sequence_fn::currval_value(
+                storage,
+                write_txn,
+                self.session,
+                tenant,
+                &key,
+            )?,
+        };
+        self.txn.mark_sequence_written();
+        Ok(value)
+    }
 }
 
 impl RoutineInvoker for RoutineCallHost<'_, '_> {

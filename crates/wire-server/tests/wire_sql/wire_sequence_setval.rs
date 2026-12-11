@@ -4,7 +4,7 @@
 //! 採番・永続化・トランザクションの意味論は `crates/engine/tests/table24_sequence_setval.rs` が
 //! 確定オラクルとして検証済みのため、本ファイルは (1) 簡易クエリで結果が bigint（OID 20）の
 //! 1 列 1 行として返ること (2) 範囲外・未定義の SQLSTATE（`22003`・`55000`）
-//! (3) 拡張クエリ（Parse／Bind／Execute）でも同じ経路を通り、`$n` 付きは `0A000` で拒否される
+//! (3) 拡張クエリ（Parse／Bind／Execute）でも同じ経路を通り、`setval`／`lastval` の `$n` は `0A000` で拒否される
 //! こと、を確認する。
 
 use crate::common;
@@ -203,22 +203,70 @@ fn select_nextval_simple_and_extended() {
     assert_eq!(kind, b'Z', "expected ReadyForQuery");
 }
 
-/// `SELECT nextval($1)` は Parse で `0A000`（未実装の形。受理は #4211 で結線する）。拒否は値を消費しない。
-// tracked: #4211
+/// 値 1 個（テキスト形式）を束縛する Bind メッセージ本体。
+fn bind_body_one_text_param(value: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(0); // portal
+    body.push(0); // statement
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&(value.len() as i32).to_be_bytes());
+    body.extend_from_slice(value.as_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body
+}
+
+/// `SELECT nextval($1)`・`SELECT currval($1)`（Issue #4211）: 引数の型 OID は 25（text）、結果列の OID は
+/// 20（bigint）。Bind した名前で採番し、未定義の名前は Execute で `42P01`。拒否は値を消費しない。
 #[test]
-fn select_nextval_bind_parameter_is_rejected_at_parse() {
+fn select_sequence_function_bind_parameter_is_accepted() {
     let (core, _guard) = setup();
     let mut stream = connect(Arc::clone(&core));
 
+    for (sql, name, expected) in [
+        ("SELECT nextval($1)", "nextval", "1"),
+        ("SELECT currval($1)", "currval", "1"),
+        ("SELECT nextval($1) + 1", "?column?", "3"),
+    ] {
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        let (kind, _) = read_message(&mut stream);
+        assert_eq!(kind, b'1', "expected ParseComplete: {sql}");
+        send_length_prefixed_message(&mut stream, b'D', b"S\0");
+        let (kind, params) = read_message(&mut stream);
+        assert_eq!(kind, b't', "expected ParameterDescription: {sql}");
+        assert_eq!(params, [0, 1, 0, 0, 0, 25], "{sql}");
+        assert_eq!(
+            read_row_description_with_oids(&mut stream),
+            vec![(name.to_string(), 20)],
+            "{sql}"
+        );
+        send_length_prefixed_message(&mut stream, b'B', &bind_body_one_text_param("s"));
+        let (kind, _) = read_message(&mut stream);
+        assert_eq!(kind, b'2', "expected BindComplete: {sql}");
+        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+        assert_eq!(read_data_row(&mut stream), vec![Some(expected.to_string())]);
+        assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+        send_length_prefixed_message(&mut stream, b'S', b"");
+        let (kind, _) = read_message(&mut stream);
+        assert_eq!(kind, b'Z', "expected ReadyForQuery: {sql}");
+    }
+
+    // 未定義の名前は Execute で 42P01。値は消費されず、次の nextval は 3。
     send_length_prefixed_message(&mut stream, b'P', &parse_body("", "SELECT nextval($1)", 0));
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'1');
+    send_length_prefixed_message(&mut stream, b'B', &bind_body_one_text_param("nope"));
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'2');
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
     send_length_prefixed_message(&mut stream, b'S', b"");
     let (kind, _) = read_message(&mut stream);
     assert_eq!(kind, b'Z', "expected ReadyForQuery");
 
     send_simple_query(&mut stream, "SELECT nextval('s')");
     let _ = read_row_description_with_oids(&mut stream);
-    assert_eq!(read_data_row(&mut stream), vec![Some("1".to_string())]);
+    assert_eq!(read_data_row(&mut stream), vec![Some("3".to_string())]);
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     read_ready_for_query(&mut stream);
 }

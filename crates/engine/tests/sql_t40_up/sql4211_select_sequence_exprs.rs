@@ -1,0 +1,359 @@
+//! `SELECT` 内の `nextval`・`currval` の式位置・`currval` 単独形・修飾名（SQL-40・SQL-80・TABLE-24・
+//! TABLE-27 のポインタ、Issue #4211。設計記録: `docs/design/sequence-namespace-and-ledger.md`）の結合テスト。
+//!
+//! 値・件数は SEQUENCE の定義（START・INCREMENT）から決まる絶対値で固定する。採番は非トランザクション。
+
+use engine::catalog::ColumnType;
+use engine::core::EngineCore;
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::exec::{Cell, ColumnMeta};
+use engine::sql::mode::SessionState;
+use engine::sql::transaction::SessionTransaction;
+use engine::sql::SqlOutcome;
+use engine::storage::{Storage, Visibility};
+
+use crate::temp_db;
+use temp_db::{unique_db_path, CleanupGuard};
+
+fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let storage = Storage::open(&path).expect("open storage");
+    (
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_write_lock_wait(std::time::Duration::from_millis(150)),
+        CleanupGuard(path),
+    )
+}
+
+fn ctx(tenant: &str) -> PolicyContext {
+    PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+fn ddl_session() -> SessionState {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    session
+}
+
+fn auto(
+    core: &EngineCore,
+    tenant: &str,
+    s: &mut SessionState,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_session(&ctx(tenant), s, sql)
+}
+
+fn tx<'a>(
+    core: &'a EngineCore,
+    s: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx("alice"), s, txn, sql)
+}
+
+fn code(r: Result<SqlOutcome, SqlSurfaceError>) -> &'static str {
+    r.expect_err("must fail").wire_code()
+}
+
+/// 1 行の結果の全セルを `bigint` の値として読む（列名・型も固定する）。
+fn row(out: Result<SqlOutcome, SqlSurfaceError>, names: &[&str]) -> Vec<i64> {
+    let SqlOutcome::Query(q) = out.unwrap_or_else(|e| panic!("{e:?}")) else {
+        panic!("expected a query result");
+    };
+    assert_eq!(q.rows.len(), 1);
+    let got: Vec<&str> = q
+        .columns
+        .iter()
+        .map(|c| match c {
+            ColumnMeta::Computed { name, ty, .. } => {
+                assert_eq!(*ty, Some(ColumnType::BigInt));
+                name.as_str()
+            }
+            other => panic!("unexpected column meta: {other:?}"),
+        })
+        .collect();
+    assert_eq!(got, names);
+    q.rows[0]
+        .cells
+        .iter()
+        .map(|c| match c {
+            Cell::SignedInteger(v) => *v,
+            other => panic!("unexpected cell: {other:?}"),
+        })
+        .collect()
+}
+
+fn one(core: &EngineCore, s: &mut SessionState, sql: &str, name: &str) -> i64 {
+    row(auto(core, "alice", s, sql), &[name])[0]
+}
+
+#[test]
+fn currval_standalone_and_undefined() {
+    let (core, _g) = new_core("sql4211_currval");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 5").unwrap();
+    // 未定義は 55000。拒否は値を消費しない。
+    assert_eq!(
+        code(auto(&core, "alice", &mut s, "SELECT currval('sq')")),
+        "55000"
+    );
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 5);
+    assert_eq!(one(&core, &mut s, "SELECT currval('sq')", "currval"), 5);
+    assert_eq!(one(&core, &mut s, "SELECT currval('sq') AS c", "c"), 5);
+    assert_eq!(
+        one(&core, &mut s, "SELECT currval('public.sq')", "currval"),
+        5
+    );
+    assert_eq!(
+        code(auto(&core, "alice", &mut s, "SELECT currval('nope')")),
+        "42P01"
+    );
+    // currval は消費しない。
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 6);
+}
+
+#[test]
+fn expression_positions_and_multiple_items() {
+    let (core, _g) = new_core("sql4211_expr");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 5").unwrap();
+    assert_eq!(
+        one(&core, &mut s, "SELECT nextval('sq') + 1", "?column?"),
+        6
+    );
+    assert_eq!(
+        one(&core, &mut s, "SELECT nextval('sq') * 2", "?column?"),
+        12
+    );
+    // 1 行の中の複数項目は左から右。
+    let r = row(
+        auto(
+            &core,
+            "alice",
+            &mut s,
+            "SELECT nextval('sq'), currval('sq') AS c, nextval('sq')",
+        ),
+        &["nextval", "c", "nextval"],
+    );
+    assert_eq!(r, vec![7, 7, 8]);
+    // 文字列へのキャスト。
+    let out = auto(&core, "alice", &mut s, "SELECT nextval('sq')::text AS t").unwrap();
+    let SqlOutcome::Query(q) = out else { panic!() };
+    assert_eq!(q.rows[0].cells[0], Cell::Text("9".to_string()));
+    // NULL 引数は NULL を返し値を消費しない。
+    let out = auto(&core, "alice", &mut s, "SELECT nextval(NULL)").unwrap();
+    let SqlOutcome::Query(q) = out else { panic!() };
+    assert_eq!(q.rows[0].cells[0], Cell::Null);
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 10);
+}
+
+#[test]
+fn rejected_forms_do_not_consume() {
+    let (core, _g) = new_core("sql4211_rej");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
+    for q in [
+        "SELECT nextval('sq') FROM t",
+        "SELECT CASE WHEN true THEN 1 ELSE nextval('sq') END",
+        "SELECT COALESCE(1, nextval('sq'))",
+        "SELECT nextval('sq') LIMIT 1",
+        "SELECT max(nextval('sq'))",
+        "SELECT nextval('sq'::text)",
+    ] {
+        let r = auto(&core, "alice", &mut s, q);
+        assert!(r.is_err(), "{q}");
+    }
+    for q in [
+        "SELECT nextval('nope') + 1",
+        "SELECT nextval('t') + 1",
+        "SELECT nextval('pg_temp.sq') + 1",
+    ] {
+        let r = code(auto(&core, "alice", &mut s, q));
+        assert!(r == "42P01" || r == "42809", "{q}: {r}");
+    }
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
+}
+
+#[test]
+fn limit_reached_mid_statement_keeps_consumed_values() {
+    let (core, _g) = new_core("sql4211_limit");
+    let mut s = ddl_session();
+    auto(
+        &core,
+        "alice",
+        &mut s,
+        "CREATE SEQUENCE lim MAXVALUE 2 START 1",
+    )
+    .unwrap();
+    let r = auto(
+        &core,
+        "alice",
+        &mut s,
+        "SELECT nextval('lim'), nextval('lim'), nextval('lim')",
+    );
+    assert_eq!(code(r), "2200H");
+    // 2 件は消費済みで、currval は最後に払い出した値。
+    assert_eq!(one(&core, &mut s, "SELECT currval('lim')", "currval"), 2);
+}
+
+#[test]
+fn explicit_tx_rollback_does_not_rewind() {
+    let (core, _g) = new_core("sql4211_tx");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 5").unwrap();
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    assert_eq!(
+        row(
+            tx(&core, &mut s, &mut txn, "SELECT nextval('sq') + 1"),
+            &["?column?"]
+        ),
+        vec![6]
+    );
+    tx(&core, &mut s, &mut txn, "SAVEPOINT p").unwrap();
+    let r = row(
+        tx(
+            &core,
+            &mut s,
+            &mut txn,
+            "SELECT nextval('sq'), nextval('sq')",
+        ),
+        &["nextval", "nextval"],
+    );
+    assert_eq!(r, vec![6, 7]);
+    tx(&core, &mut s, &mut txn, "ROLLBACK TO p").unwrap();
+    let r = row(
+        tx(&core, &mut s, &mut txn, "SELECT currval('sq')"),
+        &["currval"],
+    );
+    assert_eq!(r, vec![7]);
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    assert_eq!(one(&core, &mut s, "SELECT currval('sq')", "currval"), 7);
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 8);
+}
+
+#[test]
+fn read_only_tx_rejects_nextval_expression() {
+    let (core, _g) = new_core("sql4211_ro");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq").unwrap();
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN READ ONLY").unwrap();
+    let e = tx(&core, &mut s, &mut txn, "SELECT nextval('sq') + 1").expect_err("ro");
+    assert_eq!(e.wire_code(), "25006");
+}
+
+#[test]
+fn tenant_schema_qualified_in_expression_and_isolation() {
+    let (core, _g) = new_core("sql4211_tenant");
+    let mut sa = ddl_session();
+    auto(&core, "alice", &mut sa, "CREATE SCHEMA s").unwrap();
+    auto(&core, "alice", &mut sa, "CREATE SEQUENCE s.q START 5").unwrap();
+    auto(&core, "alice", &mut sa, "CREATE SEQUENCE q START 50").unwrap();
+    assert_eq!(
+        one(&core, &mut sa, "SELECT nextval('s.q') + 0", "?column?"),
+        5
+    );
+    assert_eq!(one(&core, &mut sa, "SELECT currval('s.q')", "currval"), 5);
+    assert_eq!(
+        one(&core, &mut sa, "SELECT nextval('public.q') + 0", "?column?"),
+        50
+    );
+    let mut sb = ddl_session();
+    // bob は alice の現在値を読めない。応答は未定義と同じ 55000。
+    assert_eq!(
+        code(auto(&core, "bob", &mut sb, "SELECT currval('q')")),
+        "55000"
+    );
+    let bob = auto(&core, "bob", &mut sb, "SELECT currval('s.q')").expect_err("no schema");
+    assert_eq!(bob.wire_code(), "3F000");
+    assert_eq!(
+        row(
+            auto(&core, "bob", &mut sb, "SELECT nextval('q') + 0"),
+            &["?column?"]
+        ),
+        vec![50]
+    );
+}
+
+#[test]
+fn integer_boundaries() {
+    let (core, _g) = new_core("sql4211_bounds");
+    let mut s = ddl_session();
+    auto(
+        &core,
+        "alice",
+        &mut s,
+        "CREATE SEQUENCE big START 9223372036854775806 MAXVALUE 9223372036854775807",
+    )
+    .unwrap();
+    assert_eq!(
+        one(&core, &mut s, "SELECT nextval('big')", "nextval"),
+        9223372036854775806
+    );
+    assert_eq!(
+        one(&core, &mut s, "SELECT currval('big')", "currval"),
+        9223372036854775806
+    );
+    assert_eq!(
+        one(&core, &mut s, "SELECT nextval('big')", "nextval"),
+        i64::MAX
+    );
+    assert_eq!(
+        one(&core, &mut s, "SELECT currval('big')", "currval"),
+        i64::MAX
+    );
+}
+
+/// `$n` の引数は Parse・Describe・Bind・実行を通り、`nextval`・`currval` とも Text（OID 25）の引数として公告される。
+#[test]
+fn bind_parameter_argument_is_accepted() {
+    let (core, _g) = new_core("sql4211_param");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 5").unwrap();
+    for (sql, expected) in [
+        ("SELECT nextval($1)", 5),
+        ("SELECT currval($1)", 5),
+        ("SELECT nextval($1) + 1", 7),
+    ] {
+        let prepared = core
+            .parse_sql_prepared(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert!(
+            core.describe_prepared_in_session(&s, &prepared).is_ok(),
+            "{sql}"
+        );
+        let parsed = core
+            .bind_prepared(&prepared, &[Some(b"sq".to_vec())])
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let out = core
+            .execute_parsed_in_session(&ctx("alice"), &mut s, &parsed)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let SqlOutcome::Query(q) = out else { panic!() };
+        assert_eq!(q.rows[0].cells[0], Cell::SignedInteger(expected), "{sql}");
+    }
+}
+
+/// `FROM` つき・行に依存する式・投影以外の位置の拒否の固定。受理は #4211 の残件で扱う。拒否は値を消費しない。
+// tracked: #4211
+#[test]
+fn from_and_row_dependent_forms_are_rejected_without_consuming() {
+    let (core, _g) = new_core("sql4211_from");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
+    for q in [
+        "SELECT nextval('sq') FROM t",
+        "SELECT nextval('sq'), a FROM t",
+        "SELECT a + nextval('sq') FROM t",
+    ] {
+        assert_eq!(code(auto(&core, "alice", &mut s, q)), "0A000", "{q}");
+    }
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
+}

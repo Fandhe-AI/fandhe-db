@@ -2994,11 +2994,6 @@ impl UdfRegistry {
             .insert(name.to_ascii_lowercase(), Arc::new(def));
     }
 
-    /// ルーチンが 1 件でも登録されているか（呼び出し位置の走査を省く判定）。
-    pub(crate) fn has_routines(&self) -> bool {
-        !self.routines.is_empty()
-    }
-
     /// 宣言的 UDF・WASM UDF を名前（大文字小文字を区別しない）で削除し、削除したら `true`
     /// （`DROP FUNCTION` から呼ばれる。同じ名前空間を共有するため両方の表から外す）。
     pub(crate) fn remove(&mut self, name: &str) -> bool {

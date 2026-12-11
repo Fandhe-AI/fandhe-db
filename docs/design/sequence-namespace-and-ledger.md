@@ -531,8 +531,24 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 ### 拒否を残す形（fail-closed。`intentional:` 注記の根拠）
 
-- 単独形（`SELECT nextval('<名>') [AS <別名>]`）以外は受理しない。`FROM`・追加の選択項目・演算子・式位置（`INSERT ... VALUES (nextval(..))` の外の `SELECT` 内の式）は固定文言の `0A000`。値の消費を伴う式を読み取り文の途中で評価する経路を作らないための安全側の拒否で、PostgreSQL 17 は受理する既知の差。
-- `$n`（バインドパラメータ）・引用付き識別子は `0A000`。拡張クエリは Parse の段で閉じ、値を消費する前に返る。
+- 単独形（`SELECT nextval('<名>') [AS <別名>]`）以外は受理しない。`FROM`・追加の選択項目・演算子・式位置（`INSERT ... VALUES (nextval(..))` の外の `SELECT` 内の式）は固定文言の `0A000`。値の消費を伴う式を読み取り文の途中で評価する経路を作らないための安全側の拒否で、PostgreSQL 17 は受理する既知の差（`FROM` なしの式位置は Issue #4211 で受理した。下記）。
+- 引用付き識別子は `0A000`。`$n` は #3798 の時点では `0A000`（Parse の段で閉じ、値を消費する前に返る）だったが、`nextval`・`currval` の引数は Issue #4211 で受理した。
 - 数値引数（`nextval(1)`）・引数の過不足・識別子規則違反は `42601`。
-- 未実装の形（`SELECT` の中の `nextval`・`currval` の式位置、`$n`、`currval` の単独形、`public.`・組み込み SCHEMA・`pg_temp` の修飾名。テナントの SCHEMA の修飾名は解決器を通して受理する）の拒否は意図的ではなく暫定で、受理は #4211 で扱う（テストは `tracked: #4211`）。
+- 式位置・`$n`・`currval`・`public.` 等の修飾名の受理は Issue #4211（下記）で扱った。`FROM` つきなどの残りは同節に記す。
 - PL/pgSQL 本体での `nextval` は従来と同じ固定文言の `0A000`（受け皿は #3763）。
+
+## Issue #4211 実装記録（SELECT 内の `nextval`・`currval` の式位置・`$n`・`currval` 単独形・修飾名。SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 経路: 単独形の `nextval`（`SELECT nextval(<引数>) [AS <別名>]`）は従来の `ParsedSql::SequenceFunction`。それ以外の `FROM` なし `SELECT` の中の `nextval`・`currval`（演算・キャスト・複数項目・`currval` の単独形・`nextval(NULL)`）は、ルーチン呼び出し（Issue #2218）と同じ畳み込み（`sql::routine_fold`）で評価する。呼び出しを `bigint` の型付きリテラルへ置き換え、以降の束縛・評価は既存のまま（`BoundExpr` は変えない）。呼び出しを含む文は暗黙 Tx（autocommit）または明示 Tx の共有 write txn で実行する。
+- 評価順: 引数を先に・左から右、行の中は項目の左から右。解決（不在 `42P01`・他種別 `42809`）→ 権限（`nextval` は USAGE か UPDATE、`currval` は USAGE か SELECT。`42501`）→ 採番／現在値（未定義 `55000`）。`NULL` 引数は `NULL` を返し値を消費しない。上限到達 `2200H` などの途中失敗は、それまでに払い出した値を消費済みとして残す（PG と同じ非トランザクション）。ROLLBACK・`ROLLBACK TO` でも値と `currval` は戻らない。
+- 修飾名: `public.<名>` は search_path を介さず public の名前、組み込み SCHEMA・`pg_temp` の修飾は SEQUENCE が無いため `42P01`、テナント SCHEMA の修飾は従来どおり解決器が内部キーへ置き換える。解決は `sql::sequence_fn::normalize_sequence_name` の 1 箇所。`setval`・INSERT の `VALUES`・列 `DEFAULT` の修飾名は変えない。
+- `$n`: `SELECT` の `nextval($n)`・`currval($n)` の唯一の引数だけ受理する（`setval`・`lastval` の `$n` は従来どおり `0A000`）。公告する引数型は text（OID 25）、結果列は bigint（OID 20）。
+- DDL を積んだ Tx: 呼び出しが `nextval`・`currval` だけの `SELECT` は、`SequenceFunction` と同じ条件（`removed` でなく、SCHEMA の DDL を積んでいない〔`added_only` は可〕）で受理する。
+- 既知の差・制限（fail-closed。`FROM` つきの拒否を固定するテストは `tracked: #4211`）:
+  - `FROM` つき・行に依存する式・投影以外の位置（`WHERE`・`ORDER BY` 等）・`CASE` の分岐や `COALESCE` の第 2 引数以降・集計・`LIMIT`／`OFFSET`・サブクエリ・`INSERT ... SELECT`・CTAS・ビュー本文・PL/pgSQL 本体は固定文言の `0A000` のまま。受理しない形は値を消費しない。
+  - 式評価器は整数を f64 で運ぶため、2^53 を超える値は、呼び出しだけを返す項目（i32 を超える値は整数リテラルとして bigint になる）以外の演算・キャストで `22003` になる（値は消費済み）。
+  - 単項マイナス（`-nextval(..)`）は既存の構文段が受理しない。
+  - Bind 後の再解析は解決器を通さない。`$n` に渡した未修飾名は search_path ではなく public で引き、テナント SCHEMA の修飾名は `0A000`。
+  - READ ONLY の Tx と読み取り専用の経路での `currval` は writer の取得が `25006` で拒否される（PG は許可）。
+  - PG17 照合ハーネスでの再照合は未実施（docker 環境が無いため。値は SEQUENCE の定義から決まる絶対値で固定）。
+- 対象外: PL/pgSQL 本体の `nextval`（#3763）。`$n` の引数 OID を regclass（2205）にすることと数値（OID）引数（#3344 の範囲）。

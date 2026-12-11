@@ -1289,6 +1289,17 @@ pub(crate) fn nextval_in_txn(
     Ok((def.id, value))
 }
 
+/// 名前（relation キー）から SEQUENCE の定義を write txn 内で引く（`currval` の解決用）。他種別の
+/// relation は `WrongObjectKind`、不在は `TableNotFound`（`nextval_in_txn` と同じ判定）。
+pub(crate) fn resolve_sequence_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<SequenceDef> {
+    validate_relation_key(name)?;
+    let bytes = load_sequence_bytes_in_txn(write_txn, name)?;
+    decode_sequence_def(&bytes)
+}
+
 /// 内部 ID `id` の SEQUENCE が定義として存在するか（`lastval` の存在確認用。TABLE-24・Issue #1691）。
 /// 名前ではなく ID で引くため、RENAME 後も真で、DROP 後に同名で作り直しても偽になる。走査は
 /// [`MAX_SEQUENCES`] 件で打ち切り、定義 blob の復号失敗は `CorruptSchema`（fail-closed）。

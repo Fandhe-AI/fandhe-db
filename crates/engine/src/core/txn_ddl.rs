@@ -1161,6 +1161,13 @@ pub(super) fn check_post_ddl_statement(
             // 実行経路で許可リスト・トリガ判定を再適用する。残る拒否は `removed`・`schema_changed`・guarded・ビュー・DDL によらない拒否で、記録は設計記録の「#4052 の実装記録」。
             !removed && explain_allowed_after_ddl(session, parsed)
         }
+        // Issue #4211: 式位置の `nextval`・`currval`（`SELECT` の畳み込み）は、`SequenceFunction` と同じく共有 write txn から
+        // 定義・ACL・存在を読む。同じ条件で受理する。
+        ParsedSql::Statement(Statement::ConstSelect(v))
+            if crate::sql::const_select::calls_sequence_only(v, session.udfs()) =>
+        {
+            !removed && (!schema_changed || added_only) && !temp_routed
+        }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
             | Statement::SetTimeZone { .. }
