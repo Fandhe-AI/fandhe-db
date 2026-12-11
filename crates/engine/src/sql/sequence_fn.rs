@@ -409,6 +409,16 @@ pub(crate) fn resolve_arg_name(
     }
 }
 
+/// 名前が SEQUENCE として解決できるかだけを確認する（不在 `42P01`・他種別 `42809`。値は消費しない）。
+pub(crate) fn check_sequence_resolves<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    name: &str,
+) -> Result<(), SqlSurfaceError> {
+    crate::catalog::sequence::resolve_sequence_in_src(src, name)
+        .map(|_| ())
+        .map_err(|c| crate::sql::ddl::map_sequence_error(c, "sequence lookup failed"))
+}
+
 /// 式位置の `nextval`（共有 write txn 上）。名前の解決・権限・採番・`currval` 記録は standalone と同じ。
 pub(crate) fn nextval_value(
     storage: &Storage,

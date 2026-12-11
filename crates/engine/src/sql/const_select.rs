@@ -934,7 +934,7 @@ fn reject_unsupported_routine_context(
 fn fold_and_bind(
     validated: &ValidatedConstSelect,
     registry: &UdfRegistry,
-    mode: FoldMode<'_>,
+    mut mode: FoldMode<'_>,
 ) -> Result<BoundConstSelect, SqlSurfaceError> {
     reject_unsupported_routine_context(validated, registry)?;
     // 列参照・集計の禁止検査は畳み込み（評価）より前に済ませる（引数の列参照を評価前に `42703` にする）。
@@ -953,9 +953,11 @@ fn fold_and_bind(
     }
     // 実行（`Run`）の前に式全体の受理可否を畳み込みだけで検証し、拒否する形が 1 つでもあれば
     // 何も採番・起動せずに拒否する（非トランザクションの採番を拒否された文で進めない）。
-    if matches!(mode, FoldMode::Run(_)) {
+    if let FoldMode::Run(invoker) = &mut mode {
         // 呼び出しを型付き NULL に置換した式全体を束縛まで済ませ、未定義関数・型不一致も採番前に拒否する。
-        fold_and_bind(validated, registry, FoldMode::Describe)?;
+        // SEQUENCE の名前の解決（不在・種別・修飾 SCHEMA）も同じ段で確認し、後続項目の拒否で先行項目の
+        // 採番だけが進まないようにする。
+        fold_and_bind(validated, registry, FoldMode::Preflight(&mut **invoker))?;
     }
     let mut folder = Folder::new(registry, mode);
     let where_expr = match validated.where_clause() {

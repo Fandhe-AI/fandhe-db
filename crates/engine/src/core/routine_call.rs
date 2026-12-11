@@ -109,6 +109,25 @@ impl RoutineCallHost<'_, '_> {
 }
 
 impl SequenceInvoker for RoutineCallHost<'_, '_> {
+    /// 事前検証: 名前の解決だけを確認する（権限・採番・現在値の参照はしない）。
+    fn sequence_check(
+        &mut self,
+        _func: SequenceFunc,
+        name: &SequenceArgName,
+    ) -> Result<(), SqlSurfaceError> {
+        let key = self.resolve_sequence_key(name)?;
+        if let Some(write_txn) = self.txn.write_txn() {
+            return crate::sql::sequence_fn::check_sequence_resolves(write_txn, &key);
+        }
+        let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) = self.txn.read_source()?
+        else {
+            return Err(SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            });
+        };
+        crate::sql::sequence_fn::check_sequence_resolves(snap, &key)
+    }
+
     /// 式位置の `nextval`／`currval`（Issue #4211）。名前の解決・権限・採番は standalone の `nextval` と
     /// 同じ順で行う。`nextval` は書き込み不可の関数の中では拒否し、READ ONLY Tx では `25006`。
     /// `currval` は値を消費しないため writer を取らず、writer 取得済みのときだけ同じ txn へ現在値を永続化する。

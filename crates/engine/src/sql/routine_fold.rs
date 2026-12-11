@@ -44,6 +44,14 @@ pub(crate) trait SequenceInvoker {
         func: crate::sql::allowlist::SequenceFunc,
         name: &SequenceArgName,
     ) -> Result<i64, SqlSurfaceError>;
+
+    /// 採番・参照の前に名前の解決だけを確認する（不在 `42P01`・他種別 `42809`・組み込み／`pg_temp` 修飾 `42P01`・
+    /// 非対応の修飾 `0A000`）。値を消費せず、現在値も変えない。
+    fn sequence_check(
+        &mut self,
+        func: crate::sql::allowlist::SequenceFunc,
+        name: &SequenceArgName,
+    ) -> Result<(), SqlSurfaceError>;
 }
 
 /// `nextval`／`currval` の名前引数。
@@ -73,6 +81,9 @@ pub(crate) enum FoldMode<'a> {
     Detect,
     /// 束縛だけを行い、呼び出しを戻り値型の型付き NULL にする（本体は実行しない）。
     Describe,
+    /// `Describe` に加えて、`nextval`／`currval` の名前の解決（存在・種別・修飾 SCHEMA）だけを確認する。
+    /// `Run` の前の事前検証用で、値は消費しない。
+    Preflight(&'a mut dyn SequenceInvoker),
     /// 引数を評価して起動し、結果を型付きリテラルにする。
     Run(&'a mut dyn RoutineInvoker),
 }
@@ -287,6 +298,9 @@ impl<'a, 'b> Folder<'a, 'b> {
         // 名前の形の不正（引用付き・識別子規則違反）は採番の前に、`Describe` を含む全段で拒否する。
         if let Some(SequenceArgName::Literal(raw)) = &name {
             crate::sql::sequence_fn::check_sequence_name_shape(raw)?;
+        }
+        if let (FoldMode::Preflight(invoker), Some(name)) = (&mut self.mode, &name) {
+            invoker.sequence_check(func, name)?;
         }
         let run = self.active && matches!(self.mode, FoldMode::Run(_));
         let Some(name) = name.filter(|_| run) else {

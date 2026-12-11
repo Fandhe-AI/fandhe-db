@@ -1289,8 +1289,8 @@ pub(crate) fn nextval_in_txn(
     Ok((def.id, value))
 }
 
-/// 名前（relation キー）から SEQUENCE の定義を読み取り源で引く（`currval` の解決用）。他種別の relation は
-/// `WrongObjectKind`、不在は `TableNotFound`（`nextval_in_txn` と同じ判定）。
+/// 名前（relation キー）から SEQUENCE の定義を読み取り源で引く（`currval` の解決用）。解決は
+/// `nextval_in_txn` と同じ判定（他種別 `WrongObjectKind`・不在 `TableNotFound`）で、名前表はテナント非依存。
 pub(crate) fn resolve_sequence_in_src<R: ReadSource>(src: &R, name: &str) -> Result<SequenceDef> {
     validate_relation_key(name)?;
     let found = match src.open_table(SEQUENCES_TABLE) {

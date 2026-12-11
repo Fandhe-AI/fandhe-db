@@ -493,3 +493,26 @@ fn bind_error_in_later_item_consumes_nothing() {
     );
     assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
 }
+
+/// 後続項目の名前解決の拒否（不在 `42P01`・他種別 `42809`・`pg_temp` 修飾 `42P01`）は、先行項目の採番より前に
+/// 返り、値も `currval` も変わらない。
+#[test]
+fn name_resolution_failure_in_later_item_consumes_nothing() {
+    let (core, _g) = new_core("sql4211_resolve_prescan");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    auto(&core, "alice", &mut s, "CREATE TABLE t (a INT)").unwrap();
+    for (q, want) in [
+        ("SELECT nextval('sq'), nextval('nope')", "42P01"),
+        ("SELECT nextval('sq'), nextval('pg_temp.sq')", "42P01"),
+        ("SELECT nextval('sq'), nextval('t')", "42809"),
+        ("SELECT nextval('sq'), currval('nope')", "42P01"),
+    ] {
+        assert_eq!(code(auto(&core, "alice", &mut s, q)), want, "{q}");
+    }
+    assert_eq!(
+        code(auto(&core, "alice", &mut s, "SELECT currval('sq')")),
+        "55000"
+    );
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
+}
