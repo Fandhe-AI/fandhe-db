@@ -20982,7 +20982,8 @@ pub(crate) enum StoredBodyRelations {
 /// 本文が直接読む relation（重複なし・名前順）を返す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が
 /// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。LATERAL の本文は左側の列の束縛を
 /// 依存先列挙用のモードで切り離して全体を解析する（[`lateral_deferred_body_relations`]）。依存先を確定できない本文
-/// （`UnlistedFilterSubquery`）は、呼び出し側が固定のエラーで拒否する。カタログは引かない。別名・列数などの意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の
+/// （`UnlistedFilterSubquery`）は、呼び出し側が固定のエラーで拒否する。カタログは引かない。
+/// 別名・列数などの意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の
 /// 本文は `Err`（呼び出し側は `CorruptSchema` にする）。作成・依存記録が使う構造検証の `relations` が辿らない、集計項目の
 /// `FILTER (WHERE ...)` 内の副問い合わせの表は、検証済みの AST から別に集めて加える（共有の `relations` は変えない）。
 pub(crate) fn stored_view_body_relations(

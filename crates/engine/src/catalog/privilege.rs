@@ -1015,7 +1015,8 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
 /// LATERAL（相関・`unnest`）を含む通常ビュー本文は、左側の列の束縛だけを依存先列挙用のモードで切り離し、作成時と同じ
 /// パーサーで本文全体を解析して列挙する（カタログを読まない）。作成時の許可形状に通らない本文は `CorruptSchema`。
 /// 依存先を確定できない集計 `FILTER` 内の副問い合わせは固定の `0A000`（`CorruptSchema` とは区別し、`table_lookup_error` で写る）で
-/// 拒否する。見逃しが出ないのは、材料が格納バイト列全体と版で、宣言後の変更がバイト列・版の差として現れるため。意味の妥当性は宣言時の SELECT が同じ
+/// 拒否する。見逃しが出ないのは、材料が格納バイト列全体と版で、
+/// 宣言後の変更がバイト列・版の差として現れるため。意味の妥当性は宣言時の SELECT が同じ
 /// スナップショットで確かめ、matview の下のビュー本文は DECLARE で評価されない。保存済み定義の意味的な破損の検出は
 /// 閉包の責務ではない。`ReadSource` を受けるのは、宣言時の 1 つのスナップショットで取るため。
 #[cfg_attr(not(test), allow(dead_code))] // 指紋 `relation_definition_fingerprint_in_txn` が呼ぶ（結線は #3340）
