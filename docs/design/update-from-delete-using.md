@@ -170,6 +170,7 @@ SQL-53 (b)・RLS-10・RECOVER-10/11・SQL-28 のポインタ。等値キーが�
 - Issue #3292 の追加テスト: `sql53_dml_from_using_view.rs`（sql_t40_up）・`table44_temp_table_dml_from.rs`（table_rls）
 - `crates/engine/tests/sql_t40_up/sql53_dml_from_using_bind.rs`: 構文・束縛・変換器の拒否表・台帳の基本
 - `crates/engine/tests/sql_t40_up/sql53_dml_from_using_exec.rs`: dispatch の最小固定と RETURNING
+- `crates/engine/tests/sql_t40_up/sql53_dml_from_using_returning_expr.rs`（Issue #3557）: RETURNING の式が FROM／USING 側の列を参照する形の受理・名前解決の SQLSTATE・拒否・3 テナントの越境
 - `crates/engine/tests/sql_t40_up/sql53_dml_from_using_multi_join.rs`（Issue #3294）: JOIN ON・多方向結合・LEFT の NULL 補完・交差結合・多重一致・上限・RLS（3 表の越境）・RETURNING・再送冪等・fail-closed の拒否・Describe の一致・`search_path` ゲート
 - `crates/engine/tests/sql_t40_up/sql53_dml_from_using_acceptance.rs`（Issue #3205）: SQL 経由の受け入れ。多重一致・RLS（他テナントの件数が漏れない）・上限（`54000`・副作用ゼロ）・再送冪等・明示 Tx（COMMIT／ROLLBACK・read-your-writes・Failed）・自己結合・末尾 `;`・未対応形の fail-closed
 - `crates/engine/src/core/dml_join_exec_tests.rs`: 実行器の単体テスト（走査位置 `matches` の固定を含む）
@@ -218,11 +219,11 @@ SQL-53 (b)・RLS-10・RECOVER-10・RECOVER-11・SQL-28 のポインタ。依存�
 
 SQL-53 (b)・RLS-10・RECOVER-10・RECOVER-11・SQL-28 のポインタ。依存・unsafe の変更なし。
 
-- **構文段**: SET 右辺の式を解析する間だけ `Parser::dml_from_set_refs` を有効にし、式中の列参照を出現順に `ColumnRef`（修飾の有無とも保持）へ積んで、式には NUL 始まりのプレースホルダ識別子（`dml_from::SET_REF_PREFIX` + 通し番号）を置く。名前ベースの書き換えをしないため、対象表修飾の参照と FROM 側の同名列を取り違えない。`RETURNING` の式項目は従来経路のまま（FROM 側の修飾は `0A000`）
+- **構文段**: SET 右辺の式を解析する間だけ `Parser::dml_from_set_refs` を有効にし、式中の列参照を出現順に `ColumnRef`（修飾の有無とも保持）へ積んで、式には NUL 始まりのプレースホルダ識別子（`dml_from::SET_REF_PREFIX` + 通し番号）を置く。名前ベースの書き換えをしないため、対象表修飾の参照と FROM 側の同名列を取り違えない。`RETURNING` の式項目も同じ仕組みで参照を運ぶ（Issue #3557。[sql-returning.md](sql-returning.md) の「式の中の FROM／USING 側の列」）
 - **行値代入**: `parse_update_row_assignment`（Issue #1747）の本体を、右辺要素の解析器を引数に取る `parse_row_assignment_with` へ抽出し、単一表 UPDATE と FROM 形が同じ規則（`ROW`・1 列は `ROW` 必須で `42601`・個数不一致 `42601`・部分クエリ源 `0A000`・代入数の累計上限）を共有する。要素ごとの列参照 1 個は従来の `Column`、式は `Expr`、`DEFAULT` は `Value`
 - **束縛**: 参照を同じスコープで解決する。対象表の列だけの式はプレースホルダを列名へ戻して従来の式束縛へ、FROM 側を含む式は `BoundUpdateFrom::set_joined_exprs` へ載せる
 - **変換**: `plan_set` が参照ごとに合成スキーマ上の名前へ写して `bind_set_expr` で束縛する（型の照合・暗黙キャスト・式非対応の代入先型の `0A000`・範囲外 `22003` は単一表 SET と同じ）。source 列の登録は `register_source_column` に集約した。source の疑似列 `id` と写像できない型は `0A000`。実行器は変更しない
 - **SQLSTATE**: 列数の不一致・1 列の括弧形 `42601`、型の不整合 `42804`、部分クエリ源 `0A000`、未知の修飾子 `42P01`、曖昧な非修飾名 `42702`、未知列 `42703`
 - **権限・RLS**: 変更なし。FROM 側の SELECT 権限はトークン走査の読み取りゲート、source の走査は書き込むセッションの `PolicyContext`
 - **判定順**: 式の型検査は変換器が行うため、`RETURNING` の束縛エラーが式の `42804` より先に返ることがある（どちらも書き込み前の拒否）
-- **まだ拒否する形**: `RETURNING` の式の中で FROM／USING 側の列を参照する形（`0A000` のまま。受け皿は #3534）
+- **RETURNING の式**: FROM／USING 側の列を参照する式は Issue #3557 で受理した。まだ拒否する形は source の疑似列 `id`・写像できない型・MERGE の source 参照（`0A000`。受け皿は #3534）

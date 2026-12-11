@@ -780,11 +780,12 @@ fn wire_returning_expressions_over_cte_view_and_from_using_surfaces() {
     assert_eq!(read_command_complete(&mut stream), "DELETE 1");
     read_ready_for_query(&mut stream);
 
-    // FROM／USING 側の列を式の中で参照する形は 0A000（接続は維持される）。
+    // FROM／USING 側の列を式の中で参照する形も受理する（一致する行が残っていないため 0 行。Issue #3557）。
     send_simple_query(
         &mut stream,
         "DELETE FROM docs USING langs WHERE docs.id = langs.id RETURNING upper(langs.label);",
     );
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    assert_eq!(read_row_description(&mut stream), vec!["upper".to_string()]);
+    assert_eq!(read_command_complete(&mut stream), "DELETE 0");
     read_ready_for_query(&mut stream);
 }

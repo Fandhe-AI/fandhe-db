@@ -560,7 +560,7 @@ fn build_folded_source(
     })
 }
 
-/// `RETURNING` が参照する source（relation 1 以上）の列を、SET 用の列とは別の `returning_columns` へ
+/// `RETURNING` が参照する source（relation 1 以上）の列（出力列と式の入力）を、SET 用の列とは別の `returning_columns` へ
 /// 重複なしで集める。SET の式評価ビュー（`source_scalar`。VECTOR 等は写像できない）へ載せないため
 /// 分離する。単一表 source で疑似列 `id` が参照されていれば真を返す（畳み込み source の疑似列 `id` は
 /// 通常の畳み込み列として `returning_columns` に載る）。列型は制限しない（セルを複製して返すだけ）。
@@ -573,11 +573,14 @@ fn returning_source_columns(
     let Some(ret) = returning else {
         return Ok(include_pseudo_id);
     };
-    for col in &ret.columns {
-        if col.relation == 0 {
-            continue;
-        }
-        match map.column(col.relation, col.slot)? {
+    // 出力列と、式が読む列（Issue #3557）。式側の疑似列 `id` は束縛段が拒否済みで来ない。
+    let output = ret
+        .columns
+        .iter()
+        .filter(|c| c.relation != 0)
+        .map(|c| (c.relation, c.slot));
+    for (relation, slot) in output.chain(ret.source_input_slots()) {
+        match map.column(relation, slot)? {
             None => include_pseudo_id = true,
             Some(i) => {
                 if !returning_columns.contains(&i) {
@@ -608,7 +611,7 @@ fn resolve_returning(
 }
 /// source 列が SET 式の入力として結合ビューへ写像できる型か（`sql::join::dml::source_scalar` が
 /// 扱う型と一致させる。写像できない型は実行時の `XX000` にせず変換の段階で拒否する）。
-pub(super) fn source_type_supported(ty: &ColumnType) -> bool {
+pub(crate) fn source_type_supported(ty: &ColumnType) -> bool {
     cell_scalar_supports(ty)
         || matches!(
             ty,

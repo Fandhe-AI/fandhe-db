@@ -16205,9 +16205,9 @@ impl<'a> Parser<'a> {
     /// 受理する項目は次のとおり（Issue #3251 で別名・式を追加）。
     /// - `*`・`<公開名>.*`（直後の `AS` は `42601`）。
     /// - 列参照（修飾あり・なし）と、その `AS <別名>`（任意の relation の列・疑似列 `id`）。
-    /// - 対象表の列だけを参照する式・関数呼び出し（任意で `AS <別名>`）。対象表（`target_exposed`）で
-    ///   修飾した参照は非修飾へ正規化し、FROM／USING 側の修飾参照は `0A000`（fail-closed。
-    ///   SET の式と同じ境界）。サブクエリは `42601`・集計は `42803`（基表の `RETURNING` と同じ）。
+    /// - 式・関数呼び出し（任意で `AS <別名>`）。列参照は修飾の有無によらずプレースホルダへ置き換えて
+    ///   運び、解決は束縛段が行う（Issue #3557）。サブクエリは `42601`・集計は `42803`（基表の
+    ///   `RETURNING` と同じ）。
     ///
     /// 呼び出し元は `parse_update_from`／`parse_delete_using`（Issue #3204 で結線）で、項目の束縛は
     /// `sql::dml_from_returning` が行う。
@@ -16215,10 +16215,9 @@ impl<'a> Parser<'a> {
     /// 最上位項目の `merge_action()` だけを追加で受理する（解析中の状態フラグはエラー時も戻す）。
     pub(crate) fn parse_merge_returning_clause(
         &mut self,
-        target_exposed: &str,
     ) -> Result<Option<crate::sql::dml_from_returning::DmlFromReturning>, SqlSurfaceError> {
         let prev = std::mem::replace(&mut self.in_merge_returning, true);
-        let result = self.parse_dml_from_returning_clause(target_exposed);
+        let result = self.parse_dml_from_returning_clause();
         self.in_merge_returning = prev;
         result
     }
@@ -16241,7 +16240,6 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_dml_from_returning_clause(
         &mut self,
-        target_exposed: &str,
     ) -> Result<Option<crate::sql::dml_from_returning::DmlFromReturning>, SqlSurfaceError> {
         use crate::sql::dml_from_returning::{
             DmlFromReturning, DmlFromReturningItem, MAX_DML_FROM_RETURNING_ITEMS,
@@ -16303,7 +16301,7 @@ impl<'a> Parser<'a> {
                         DmlFromReturningItem::Column(colref)
                     }
                 }
-                _ => self.parse_dml_from_returning_expr_item(target_exposed)?,
+                _ => self.parse_dml_from_returning_expr_item()?,
             };
             if star
                 && (self.peek_ident_matches("AS") || matches!(self.peek(), Some(Token::Punct('('))))
@@ -16366,20 +16364,16 @@ impl<'a> Parser<'a> {
             && Self::returning_item_boundary(self.tokens.get(self.pos.saturating_add(3)))
     }
 
-    /// FROM／USING つき DML の `RETURNING` の式項目 1 つ（Issue #3251）。`dml_from_target` を対象表の
-    /// 公開名に設定して式を読む間、対象表で修飾した列は非修飾へ正規化され、FROM／USING 側の修飾列は
-    /// `0A000`、実際に非修飾で書かれた識別子は `dml_from_unqualified` に集まる（束縛段が FROM／USING 側
-    /// との衝突を検査する）。状態はエラー時も元へ戻す。
+    /// FROM／USING つき DML の `RETURNING` の式項目 1 つ（Issue #3251・#3557）。式中の列参照は
+    /// 修飾の有無によらず出現順に積み（`dml_from_set_refs`）、式にはプレースホルダ識別子を置く。解決
+    /// （`42P01`・`42702`・`42703`）は束縛段が同じスコープで行う。状態はエラー時も元へ戻す。
     fn parse_dml_from_returning_expr_item(
         &mut self,
-        target_exposed: &str,
     ) -> Result<crate::sql::dml_from_returning::DmlFromReturningItem, SqlSurfaceError> {
         use crate::sql::dml_from_returning::DmlFromReturningItem;
-        let prev = self.dml_from_target.replace(target_exposed.to_string());
-        self.dml_from_unqualified.clear();
+        let prev = self.dml_from_set_refs.replace(Vec::new());
         let parsed = self.parse_projection_infix(0);
-        self.dml_from_target = prev;
-        let unqualified = std::mem::take(&mut self.dml_from_unqualified);
+        let refs = std::mem::replace(&mut self.dml_from_set_refs, prev).unwrap_or_default();
         let expr = parsed?;
         let alias = if self.peek_ident_matches("AS") {
             self.advance();
@@ -16394,23 +16388,22 @@ impl<'a> Parser<'a> {
                     "RETURNING does not support subqueries",
                 ));
             }
-            // 非修飾で書かれた識別子だけがスコープ照合の対象。対象表で修飾された `(t.k)` は
-            // 式パーサーが非修飾へ正規化済みなので、対象表の修飾を戻して FROM／USING 側と衝突させない。
-            let colref = if unqualified.iter().any(|u| u == name) {
-                crate::sql::relation::ColumnRef::unqualified(name.clone())
-            } else {
-                crate::sql::relation::ColumnRef::qualified(target_exposed, name.clone())
-            };
-            return Ok(match alias {
-                Some(a) => DmlFromReturningItem::AliasedColumn(colref, a),
-                None => DmlFromReturningItem::Column(colref),
-            });
+            if let (true, [colref]) = (
+                name.starts_with(crate::sql::dml_from::SET_REF_PREFIX),
+                refs.as_slice(),
+            ) {
+                let colref = colref.clone();
+                return Ok(match alias {
+                    Some(a) => DmlFromReturningItem::AliasedColumn(colref, a),
+                    None => DmlFromReturningItem::Column(colref),
+                });
+            }
         }
         let item = SelectItem::Expr { expr, alias };
         if let Some(err) = returning_item_rejection(&item) {
             return Err(err);
         }
-        Ok(DmlFromReturningItem::Expr { item, unqualified })
+        Ok(DmlFromReturningItem::Expr { item, refs })
     }
 
     /// 文末専用句 `PARTITIONED [CHUNK <n>]`（Issue #1129・SQL-19）の構造パース。
@@ -24213,7 +24206,7 @@ impl<'a> Parser<'a> {
         self.expect_keyword(Keyword::From)?;
         let (from, from_steps) = self.parse_dml_relation_list(&target)?;
         let where_clause = self.parse_dml_from_where()?;
-        let returning = self.parse_dml_from_returning_clause(target.exposed_name())?;
+        let returning = self.parse_dml_from_returning_clause()?;
         let operation_id = self.parse_operation_id_clause()?;
         // 文ハッシュは検証入口が元のトークン列から算出して差し替える（QuotedNull 正規化前の列を使うため）。
         let statement_hash = placeholder_statement_hash()?;
@@ -24241,7 +24234,7 @@ impl<'a> Parser<'a> {
         self.expect_contextual_keyword("USING")?;
         let (using, using_steps) = self.parse_dml_relation_list(&target)?;
         let where_clause = self.parse_dml_from_where()?;
-        let returning = self.parse_dml_from_returning_clause(target.exposed_name())?;
+        let returning = self.parse_dml_from_returning_clause()?;
         let operation_id = self.parse_operation_id_clause()?;
         let statement_hash = placeholder_statement_hash()?;
         Ok(ParsedDeleteUsing {
@@ -34458,7 +34451,7 @@ mod tests {
     }
 
     /// SQL-53・Issue #1756・#3251: FROM／USING つき DML の RETURNING は `*`・`t.*`・列参照・別名・
-    /// 対象表の式を受理し、FROM／USING 側の修飾列を含む式・サブクエリ・集計は拒否する。
+    /// 式（FROM／USING 側の参照を含む）を受理し、サブクエリ・集計は拒否する。
     #[test]
     fn dml_from_returning_clause_accepts_aliases_and_target_expressions() {
         use super::*;
@@ -34466,7 +34459,7 @@ mod tests {
         let parse = |sql: &str| {
             let toks = crate::sql::lexer::tokenize(sql).expect("lex");
             let mut p = Parser::new(&toks);
-            p.parse_dml_from_returning_clause("t")
+            p.parse_dml_from_returning_clause()
                 .and_then(|r| p.expect_end_of_statement().map(|_| r))
         };
         let ok = parse("RETURNING *, t.*, a, s.b")
@@ -34491,8 +34484,11 @@ mod tests {
             .expect("present");
         assert!(matches!(expr.items[0], DmlFromReturningItem::Expr { .. }));
         match &expr.items[1] {
-            DmlFromReturningItem::Expr { unqualified, .. } => {
-                assert_eq!(unqualified, &vec!["a".to_string()]);
+            DmlFromReturningItem::Expr { refs, .. } => {
+                assert_eq!(
+                    refs,
+                    &vec![crate::sql::relation::ColumnRef::unqualified("a")]
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -34515,9 +34511,21 @@ mod tests {
             paren.items[1],
             DmlFromReturningItem::AliasedColumn(..)
         ));
+        // FROM／USING 側の列を含む式は参照を出現順に運ぶ（解決は束縛段。Issue #3557）。
+        let joined = parse("RETURNING lower(s.a), s.a + t.b")
+            .expect("joined expr")
+            .expect("present");
+        match (&joined.items[0], &joined.items[1]) {
+            (
+                DmlFromReturningItem::Expr { refs: r0, .. },
+                DmlFromReturningItem::Expr { refs: r1, .. },
+            ) => {
+                assert_eq!(r0.len(), 1);
+                assert_eq!(r1.len(), 2);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
         for (bad, code) in [
-            ("RETURNING lower(s.a)", "0A000"),
-            ("RETURNING s.a + 1", "0A000"),
             ("RETURNING *  AS x", "42601"),
             ("RETURNING a x", "42601"),
             ("RETURNING count(a)", "42601"),
