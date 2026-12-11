@@ -22729,9 +22729,6 @@ impl Parser<'_> {
         }
     }
 
-    /// `ALTER COLUMN <col>` 直後が IDENTITY 列の操作（`ADD GENERATED`／`SET GENERATED`／
-    /// `DROP IDENTITY`／`RESTART`／`SET {INCREMENT|START|MINVALUE|MAXVALUE|CYCLE|NO ...}`）か
-    /// 判定する（消費しない。TABLE-24・Issue #1695）。
     /// `ALTER COLUMN <col>` の直後が `TYPE` または `SET DATA TYPE` か（トークンは消費しない）。
     fn alter_column_is_type_change(&self) -> bool {
         self.peek_contextual_keyword("TYPE")
@@ -22739,6 +22736,9 @@ impl Parser<'_> {
                 && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("DATA")))
     }
 
+    /// `ALTER COLUMN <col>` 直後が IDENTITY 列の操作（`ADD GENERATED`／`SET GENERATED`／
+    /// `DROP IDENTITY`／`RESTART`／`SET {INCREMENT|START|MINVALUE|MAXVALUE|CYCLE|NO ...}`）か
+    /// 判定する（消費しない。TABLE-24・Issue #1695）。
     fn is_alter_column_identity_action(&self) -> bool {
         if self.peek_ident_matches("RESTART") {
             return true;
