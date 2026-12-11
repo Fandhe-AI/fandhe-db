@@ -284,6 +284,10 @@ impl<'a, 'b> Folder<'a, 'b> {
                 "calling nextval or currval in a conditionally evaluated expression is not supported",
             ));
         }
+        // 名前の形の不正（引用付き・識別子規則違反）は採番の前に、`Describe` を含む全段で拒否する。
+        if let Some(SequenceArgName::Literal(raw)) = &name {
+            crate::sql::sequence_fn::check_sequence_name_shape(raw)?;
+        }
         let run = self.active && matches!(self.mode, FoldMode::Run(_));
         let Some(name) = name.filter(|_| run) else {
             return Ok(typed_null(&CastType::Int8));

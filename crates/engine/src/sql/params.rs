@@ -3458,6 +3458,13 @@ fn substitute_with<E>(
         match token {
             Token::Param(n) => {
                 let mut produced = value_for(*n, i)?;
+                // `nextval($n)`・`currval($n)` の文字列値は括弧で包み、式の経路（実行セッションの名前解決）へ回す。
+                if is_sequence_arg_at(tokens, i)
+                    && matches!(produced.as_slice(), [Token::StringLiteral(_)])
+                {
+                    produced.insert(0, Token::Punct('('));
+                    produced.push(Token::Punct(')'));
+                }
                 // Issue #2797: 型付きの負値（`-` + `$typed:<型>` + 数値の 3 トークン）。直前が単項の `-`
                 // なら二重否定を畳み、二項の `-` の直後なら括弧で包む（`plpgsql::subst` と同じ規則。
                 // 定数式の解析は `-(..)` を受理しないため、単項の場合は括弧では包めない）。

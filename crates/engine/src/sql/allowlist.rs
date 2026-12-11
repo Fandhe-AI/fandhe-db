@@ -23260,6 +23260,11 @@ pub(crate) fn is_sequence_function_select(tokens: &[Token]) -> bool {
     if matches!(tokens.get(3), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL")) {
         return false;
     }
+    // 括弧で包んだ引数は Bind 後の `$n`（`sql::params` が包む）。実行セッションの名前解決（search_path・
+    // SCHEMA 修飾）を通すため式の経路へ回す。
+    if matches!(tokens.get(3), Some(Token::Punct('('))) {
+        return false;
+    }
     // 解決器を通らなかった修飾名（Bind 後の文字列）は式の経路へ回し、実行時に実行セッションの名前解決を通す。
     if matches!(tokens.get(3), Some(Token::StringLiteral(raw))
         if crate::sql::sequence_fn::normalize_sequence_name(raw)

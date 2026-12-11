@@ -375,6 +375,25 @@ pub(crate) fn normalize_sequence_name(raw: &str) -> Result<String, SqlSurfaceErr
     ))
 }
 
+/// 文字列引数の名前の形だけを検証する（解決・存在確認はしない。式位置の事前検証用）。引用付きは `0A000`、
+/// `.` で分けた各部が識別子規則に反するものは `42601`。SCHEMA の解決は実行セッションが行うため、
+/// 修飾の種別による拒否（`42P01`・`0A000`）は含めない。
+pub(crate) fn check_sequence_name_shape(raw: &str) -> Result<(), SqlSurfaceError> {
+    if raw.contains('"') {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "schema-qualified or quoted sequence names are not supported",
+        ));
+    }
+    let invalid = || SqlSurfaceError::unsupported("invalid sequence name");
+    match raw.split_once('.') {
+        None => crate::catalog::validate_identifier(raw).map_err(|_| invalid()),
+        Some((schema, rest)) => {
+            crate::catalog::validate_identifier(schema).map_err(|_| invalid())?;
+            crate::catalog::validate_identifier(rest).map_err(|_| invalid())
+        }
+    }
+}
+
 /// 名前引数を relation キーへ（内部キーは再検証だけ、文字列は [`normalize_sequence_name`]）。
 pub(crate) fn resolve_arg_name(
     arg: &crate::sql::routine_fold::SequenceArgName,

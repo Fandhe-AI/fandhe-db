@@ -427,3 +427,49 @@ fn bound_qualified_name_resolves_like_a_literal() {
     let SqlOutcome::Query(q) = out else { panic!() };
     assert_eq!(q.rows[0].cells[0], Cell::SignedInteger(5));
 }
+
+/// Bind した未修飾名も、リテラルと同じく実行セッションの `search_path` を通って同じ SEQUENCE を採番する。
+#[test]
+fn bound_unqualified_name_follows_search_path_like_a_literal() {
+    let (core, _g) = new_core("sql4211_bind_path");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SCHEMA s").unwrap();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE s.q START 100").unwrap();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE q START 1").unwrap();
+    auto(&core, "alice", &mut s, "SET search_path = s, public").unwrap();
+    let prepared = core.parse_sql_prepared("SELECT nextval($1)").unwrap();
+    let parsed = core
+        .bind_prepared(&prepared, &[Some(b"q".to_vec())])
+        .unwrap();
+    let out = core
+        .execute_parsed_in_session(&ctx("alice"), &mut s, &parsed)
+        .unwrap();
+    let SqlOutcome::Query(q) = out else { panic!() };
+    assert_eq!(q.rows[0].cells[0], Cell::SignedInteger(100));
+    // 同じ名前のリテラルも s.q（次の値 101）、public.q は未消費。
+    assert_eq!(one(&core, &mut s, "SELECT nextval('q')", "nextval"), 101);
+    assert_eq!(
+        one(&core, &mut s, "SELECT nextval('public.q')", "nextval"),
+        1
+    );
+}
+
+/// 名前の形が不正な項目は、先行項目の採番より前に拒否する（値も `currval` も変わらない）。
+#[test]
+fn invalid_name_shape_in_later_item_consumes_nothing() {
+    let (core, _g) = new_core("sql4211_shape_prescan");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    for q in [
+        "SELECT nextval('sq'), nextval('\"sq\"')",
+        "SELECT nextval('sq'), nextval('1bad')",
+        "SELECT nextval('sq'), currval('a.b.c')",
+    ] {
+        assert!(auto(&core, "alice", &mut s, q).is_err(), "{q}");
+    }
+    assert_eq!(
+        code(auto(&core, "alice", &mut s, "SELECT currval('sq')")),
+        "55000"
+    );
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
+}
