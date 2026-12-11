@@ -2026,3 +2026,34 @@ Issue #3226・#3301 の Mac mini で見えた 66838ad60 対 7617fafaa の +7〜9
 - 結論: 本機では元の条件の再現が帯内で、+7〜9% は再現しなかった。binary 起因・harness 起因のどちらの結論も出さない。bisect は行っていない（差が無い区間では二分できない）。engine は変えていない
 - 可能性（未検証。推定）: Mac mini（Apple M4）固有のコード配置・キャッシュ・コンパイラ出力の差、または Mac mini 側の run 間のずれ（#3301 の 3ef68d68 は同じ 7617fafaa に対し 0.98 だった）
 - 要対応: 原因の確定には Mac mini で同じスクリプト（`run_round.sh`。macOS でも動く）の 2x2 を再計測する必要がある。受け皿の Issue は未起票（起票にはユーザー承認が要る）
+
+## Issue #3586: hybrid に残る O(N) 固定費の計測と削減
+
+x86_64 本機（共有機・参考値。`BENCH_DEDICATED_ENV` 未設定）。生データと再現手順は `bench-data/o-n-residual-3586/`（`micro.rs`・`micro-result.txt`）。
+
+### 微小コスト（min-of-200。構築 + 検証 400 件）
+
+| N | 候補列 | 旧: HashMap 構築（µs） | 新: 狭義昇順判定 + 二分探索 400 件（µs） |
+| -- | ------ | ---------------------- | ---------------------------------------- |
+| 25,000 | 恒等（全可視） | 276.4 | 12.1 |
+| 25,000 | mask 1/10 | 24.2 | 4.6 |
+| 100,000 | 恒等 | 1252.7 | 37.1 |
+| 100,000 | mask 1/10 | 100.5 | 7.8 |
+
+### 実施した項目
+
+- 候補 A: `EngineCore::search`・`PrefilterSnapshot::search_with`・`search_with_hnsw` の縮退分岐が毎クエリ作っていた `searched_id_counts` の HashMap を、`SearchedIds`（恒等列なら `Identity`）へ置換。N = 25,000 で約 0.28 ms の構築が消える
+- 候補 B: mask（`kept`）・NULL 行除外（`dense_slots`）の経路は、狭義昇順であることを毎回線形に確かめ、借用 variant（`SortedIds`・`SortedSlots`）で二分探索する。確かめられない列は従来の HashMap へ倒す（fail-closed）。hybrid の fetch_k 再試行ごとのアダプタにも効く
+- 検証の契約（件数・非有限・重複・順序・候補外 id の拒否）は `*_result_is_valid_with` を共有しており変えていない
+
+### 実施しない項目と理由
+
+- 候補 C `eval_group` の `words`（BTreeMap）: 大きさは N ではなくクエリ語数と前方一致の展開数で決まる。N に比例せず、辞書順の加算順（ビット一致の根拠）を保つ必要があるため見送り
+- 候補 C `candidates` の詰め直し: 一致文書数 M に比例するが、経路全体の A/B を共有機で取れておらず効果は未検証。見送り
+- `PrefilterSnapshot.visible_id_counts`: 構築時に 1 回作るキャッシュで毎クエリのコストではない
+- `SearchTimeFilter` の HashMap・`hybrid.rs::VisibleIdSet::Set` の BTreeSet: 疎側 API へ波及するため本 Issue では触らない（未計測）
+
+### 未検証
+
+- 経路全体（`sql_c1_bench`・hybrid の p50）の前後 A/B は取っていない。微小コストのみで、経路全体への寄与率は未検証
+- 結果のビット一致は `core::searched_ids_tests`（全列挙で HashMap オラクルと一致）と既存の結合テストで確認した

@@ -745,35 +745,47 @@ impl IdMultiset for HashMap<u64, usize> {
     }
 }
 
-/// 密側の返却 id 検証に使う、探索した候補 id の多重集合（Issue #3220）。
-/// `sql/exec.rs` の密側検索（hybrid の fetch_k 再試行ごとのアダプタ・kNN 本体）が使う。
-/// 恒等スロット列（0..n）だけは HashMap を作らず O(1) で判定する（スロット番号は
-/// 可視集合内で一意なので件数は常に 1）。それ以外は従来どおり HashMap（fail-closed）。
-pub(crate) enum SearchedIds {
-    /// 恒等スロット列 `0..len`。各 id の件数は 1。
+/// 密側の返却 id 検証に使う、探索した候補 id の多重集合（Issue #3220・#3586）。
+/// 恒等スロット列と狭義昇順の列は HashMap を作らず判定する（各 id の件数は 1）。
+/// どちらでもない列は従来どおり HashMap（fail-closed）。
+pub(crate) enum SearchedIds<'a> {
+    /// 恒等スロット列 `0..len`。
     Identity { len: u64 },
-    /// 一般の多重集合（非恒等・mask・NULL 行除外 `dense` ありの経路）。
+    /// 狭義昇順の候補 id 列（`dense == None` の mask 由来）。二分探索で判定する。
+    SortedIds(&'a [u64]),
+    /// 狭義昇順の密側候補スロット（`dense_slots`・`dense_subset`）。
+    SortedSlots(&'a [u32]),
+    /// 一般の多重集合（重複・逆順を含む列）。
     Counts(HashMap<u64, usize>),
 }
 
-impl SearchedIds {
-    /// `dense` が `None` かつ `all_ids` が実際に `0..n` の恒等列だと確認できたときだけ
-    /// `Identity`。それ以外（mask で絞った部分集合・NULL 行除外・変換失敗を含む）は
-    /// 従来の [`searched_id_counts`] へ倒す。構築の仕方を仮定せず毎回線形に確かめる
-    /// （ハッシュ構築より桁違いに安い）。
-    pub(crate) fn from_ids_checked(all_ids: &[u64], dense: Option<&[u32]>) -> Self {
-        if dense.is_none() {
-            let identity = all_ids
-                .iter()
-                .enumerate()
-                .all(|(i, &id)| u64::try_from(i).is_ok_and(|i| i == id));
-            if identity {
-                if let Ok(len) = u64::try_from(all_ids.len()) {
-                    return SearchedIds::Identity { len };
+impl<'a> SearchedIds<'a> {
+    /// 列の形を毎回線形に確かめ、満たさない列は [`searched_id_counts`] へ倒す。
+    /// `dense` が `Some` のとき `all_ids` は見ない（[`searched_id_counts`] と同じ意味論）。
+    pub(crate) fn from_ids_checked(all_ids: &'a [u64], dense: Option<&'a [u32]>) -> Self {
+        match dense {
+            Some(slots) => {
+                if slots.windows(2).all(|w| w[0] < w[1]) {
+                    SearchedIds::SortedSlots(slots)
+                } else {
+                    SearchedIds::Counts(searched_id_counts(all_ids, dense))
                 }
             }
+            None => {
+                let identity = all_ids
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &id)| u64::try_from(i).is_ok_and(|i| i == id));
+                if identity {
+                    if let Ok(len) = u64::try_from(all_ids.len()) {
+                        return SearchedIds::Identity { len };
+                    }
+                } else if all_ids.windows(2).all(|w| w[0] < w[1]) {
+                    return SearchedIds::SortedIds(all_ids);
+                }
+                SearchedIds::Counts(searched_id_counts(all_ids, dense))
+            }
         }
-        SearchedIds::Counts(searched_id_counts(all_ids, dense))
     }
 
     /// id が候補集合に属するか。
@@ -782,10 +794,15 @@ impl SearchedIds {
     }
 }
 
-impl IdMultiset for SearchedIds {
+impl IdMultiset for SearchedIds<'_> {
     fn available(&self, id: u64) -> Option<usize> {
         match self {
             SearchedIds::Identity { len } => (id < *len).then_some(1),
+            SearchedIds::SortedIds(ids) => ids.binary_search(&id).is_ok().then_some(1),
+            SearchedIds::SortedSlots(slots) => u32::try_from(id)
+                .ok()
+                .and_then(|s| slots.binary_search(&s).ok())
+                .map(|_| 1),
             SearchedIds::Counts(c) => c.get(&id).copied(),
         }
     }
@@ -23221,8 +23238,8 @@ impl EngineCore {
         // 一切返さず fail-closed に拒否する（部分的なフィルタリング・並べ替えはしない）。
         //
         // 検証対象はスロット識別子の集合（スロットは重複しないため各件数は 1）。
-        let visible_id_counts = searched_id_counts(&slot_ids, dense.as_deref());
-        if !provider_result_is_valid(&hits, k, &visible_id_counts) {
+        let searched = SearchedIds::from_ids_checked(&slot_ids, dense.as_deref());
+        if !provider_result_is_valid_with(&hits, k, &searched) {
             return Err(CoreError::ProviderResultRejected);
         }
         // 検証を通過した候補だけをテナント修飾済みヒットへ解決する（TABLE-12・RLS-9）。
@@ -28007,6 +28024,75 @@ mod searched_ids_tests {
                         provider_result_is_valid_with(&cand, k, &identity),
                         provider_result_is_valid_with(&cand, k, &counts),
                         "provider n={n} k={k} seq={seq:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Issue #3586: 狭義昇順の列の借用 variant 選択と、重複・逆順の HashMap 退避の固定。
+    #[test]
+    fn sorted_variants_selected_and_fallback_to_counts() {
+        let v = |ids: &[u64], dense: Option<&[u32]>| match SearchedIds::from_ids_checked(ids, dense)
+        {
+            SearchedIds::Identity { .. } => "identity",
+            SearchedIds::SortedIds(_) => "ids",
+            SearchedIds::SortedSlots(_) => "slots",
+            SearchedIds::Counts(_) => "counts",
+        };
+        assert_eq!(v(&[1, 3, 5], None), "ids");
+        assert_eq!(v(&[1, 1], None), "counts");
+        assert_eq!(v(&[3, 1], None), "counts");
+        assert_eq!(v(&[0, 1, 2], Some(&[0, 2])), "slots");
+        assert_eq!(v(&[0, 1, 2], Some(&[])), "slots");
+        assert_eq!(v(&[0, 1, 2], Some(&[2, 0])), "counts");
+        assert_eq!(v(&[0, 1, 2], Some(&[1, 1])), "counts");
+    }
+
+    /// Issue #3586: 部分集合（狭義昇順）の検証結果が HashMap と全列挙で一致する。
+    #[test]
+    fn sorted_variants_match_hashmap_for_all_short_sequences() {
+        let pool: Vec<u64> = (0..=5).chain([u64::from(u32::MAX) + 1, u64::MAX]).collect();
+        for mask in 0..(1_u32 << 5) {
+            let subset: Vec<u32> = (0..5_u32).filter(|b| mask & (1 << b) != 0).collect();
+            let ids: Vec<u64> = subset.iter().map(|&s| u64::from(s) + 1).collect();
+            let by_ids = SearchedIds::from_ids_checked(&ids, None);
+            let by_slots = SearchedIds::from_ids_checked(&[], Some(&subset));
+            let oracle_ids = visible_id_counts(&ids);
+            let oracle_slots = searched_id_counts(&[], Some(&subset));
+            for k in 0..=3_usize {
+                let mut seqs: Vec<Vec<u64>> = vec![vec![]];
+                let mut frontier: Vec<Vec<u64>> = vec![vec![]];
+                for _ in 0..=k {
+                    let mut next = Vec::new();
+                    for f in &frontier {
+                        for &p in &pool {
+                            let mut v = f.clone();
+                            v.push(p);
+                            next.push(v);
+                        }
+                    }
+                    seqs.extend(next.iter().cloned());
+                    frontier = next;
+                }
+                for seq in seqs {
+                    let cand: Vec<CandidateHit> = seq
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &id)| CandidateHit {
+                            id,
+                            score: 1.0 - i as f32 * 0.1,
+                        })
+                        .collect();
+                    assert_eq!(
+                        provider_result_is_valid_with(&cand, k, &by_ids),
+                        provider_result_is_valid_with(&cand, k, &oracle_ids),
+                        "ids mask={mask} k={k} seq={seq:?}"
+                    );
+                    assert_eq!(
+                        provider_result_is_valid_with(&cand, k, &by_slots),
+                        provider_result_is_valid_with(&cand, k, &oracle_slots),
+                        "slots mask={mask} k={k} seq={seq:?}"
                     );
                 }
             }
