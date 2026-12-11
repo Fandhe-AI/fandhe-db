@@ -3646,3 +3646,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `sql::group_by` の索引の列挙形のスロットループ（`observe_group_slots`）を `interrupt::RowCheck` 経由にした。ほかの形（全走査・候補走査形・JOIN 集約・`VectorColumn`）は計測で負担が帯内のため変更しない。`tests/sql_t40_up/sql3585_group_by_row_check.rs` と `bench-data/aggregate-shapes-3585/`（計測ツール・生データ・`NOTES.md`）を追加し、設計記録を `aggregate-loop-regression.md` に追記した。
 - 結果: Mac mini の同一ホスト A/B（7 巡）で、#2888 の直前に対し main が +5% を超える形は無い。列挙形は C/M 0.934 / 0.935 で採用条件を満たした。
 - 対象外: `window`・`gin_scan`・`join::exec` ほかの行ごとの `check()`（本 Issue の対象の集計の形の外で、計測していない）。
+
+### Issue #3641: WITH HOLD カーソルの定義の照合で相関・unnest の LATERAL を含むビューを扱う（#3593 の追跡。WIRE-27 のポインタ）
+
+- 変更: `catalog::privilege` の閉包が、LATERAL の保留の本文を固定の `0A000` で拒否するのをやめ、依存先を列挙する。`sql::lateral_bind` に `LateralBindMode`（`Resolve` は従来どおり・`DependenciesOnly` は列集合を引けない左側 relation を書かれた綴りで束縛）を足し、`sql::derived_table::gate_dependencies_only`（ルックアップを取らず `StructuralOnlyLookup` 固定。実行形を組まない）と `sql::allowlist` の `lateral_deferred_body_relations`（許可形状の検査は作成時と同じ）で本文全体を解析する。`StoredBodyRelations::LateralDeferred` と LATERAL 用の固定文言・写像を削除した。依存・`unsafe`・CI 構成の変更なし。
+- テスト: `catalog::privilege::tests`（根・ビュー・matview の下・`unnest` の到達と定義変更での指紋の変化、表定義を読まないこと、`CorruptSchema` の形）、`core::select_privilege_tests`（SQL の DDL での到達・作成時の `Resolved` の依存先との一致・作成後の `ADD COLUMN`）、`sql::cursor_recheck::tests`（宣言の成功と内側の表の変更での失効 `55000`）。
+- 集計 `FILTER` 内の受理されない副問い合わせの拒否は、意図的な拒否として残す（設計記録 D4。理由つき）。
+- 対象外: 作成経路の字句走査（`lateral_body_relations`。存在確認・`DROP TABLE` の `2BP01`）を構文解析へ置き換えること（本 Issue は指紋の閉包だけ。受け皿の Issue は未起票・承認待ち）。

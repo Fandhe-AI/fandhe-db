@@ -33,7 +33,7 @@ use crate::sql::allowlist::{JoinLateral, LateralUnnest};
 use crate::sql::cte::{CteDef, CteMaterialization};
 use crate::sql::lateral_bind::{
     bind_lateral_body, bind_lateral_unnest_arg, split_for_execution, strip_inner_alias,
-    LateralBinding,
+    LateralBindMode, LateralBinding,
 };
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::qualified_column::normalize_single_table_qualifiers;
@@ -651,6 +651,7 @@ fn resolve(
     st: &mut ExtractState,
     lookup: &impl TableLookup,
     limits: NestingLimits,
+    mode: LateralBindMode,
 ) -> Result<DerivedFromClause, SqlSurfaceError> {
     let mut scope_defs: Vec<CteDef> = Vec::new();
     // 左側を持つ LATERAL（先頭以外）があるときだけ、置換後の外側トークン列を構文解析して FROM の
@@ -671,6 +672,7 @@ fn resolve(
         LevelCtx {
             depth_level: 1,
             outer_rels: outer_rels.as_deref(),
+            mode,
         },
         lookup,
         limits,
@@ -690,6 +692,8 @@ struct LevelCtx<'a> {
     /// 置換後の外側トークン列を構文解析した FROM の relation 一覧（LATERAL の左側を求める。
     /// 最上位で左側を持つ LATERAL があるときだけ `Some`）。
     outer_rels: Option<&'a [TableRef]>,
+    /// 左側の列の束縛の動作（保存済み本文の依存先列挙だけが `DependenciesOnly`）。
+    mode: LateralBindMode,
 }
 
 /// [`resolve`] の 1 階層分（`depth_level` は `raw` の入れ子深さ）。再帰の段数は
@@ -706,6 +710,7 @@ fn resolve_level(
     let LevelCtx {
         depth_level,
         outer_rels,
+        mode,
     } = level;
     let mut tables: Vec<DerivedTable> = Vec::new();
     for r in raw {
@@ -724,6 +729,7 @@ fn resolve_level(
                     LevelCtx {
                         depth_level: depth_level.saturating_add(1),
                         outer_rels: None,
+                        mode,
                     },
                     lookup,
                     limits,
@@ -763,7 +769,8 @@ fn resolve_level(
                     // 合成 CTE は「左側 relation の当該列を出力列数だけ投影する本文」にする（評価はしない。
                     // 公開列名・relation の解決と既存の検証を通すための足場で、行は外側タプルごとに
                     // `sql::join::lateral` が配列セルから作る）。
-                    let arg = bind_lateral_unnest_arg(&r.body, left, &mut columns, reject_left)?;
+                    let arg =
+                        bind_lateral_unnest_arg(&r.body, left, &mut columns, reject_left, mode)?;
                     let width = if f.ordinality { 2 } else { 1 };
                     if r.column_aliases.len() > width {
                         return Err(SqlSurfaceError::DerivedTableColumnListTooLong {
@@ -814,7 +821,8 @@ fn resolve_level(
                         }),
                     )
                 } else {
-                    let bound = bind_lateral_body(&body_tokens, left, &mut columns, reject_left)?;
+                    let bound =
+                        bind_lateral_body(&body_tokens, left, &mut columns, reject_left, mode)?;
                     // 内側の別名による修飾（`t.col`）は本文の検証の前に非修飾へ正規化する。
                     let normalized = normalize_single_table_qualifiers(&bound.tokens)?.into_owned();
                     // 取り除いた相関連言の本文も、同じ正規化・別名除去を通す（Issue #3322）。
@@ -846,7 +854,24 @@ fn resolve_level(
         let mut lateral_exec: Option<JoinLateral> = None;
         let mut lateral_reject: Option<String> = None;
         if let (Some(_), Some(binding)) = (r.lateral, lateral_binding.as_ref()) {
-            if binding.is_correlated() && r.using_or_natural {
+            if mode == LateralBindMode::DependenciesOnly {
+                // 依存先の列挙では実行形を組まない（左側の列を引けない）。作成時に拒否される副問い合わせの形は、
+                // 取り除いた連言の中の表を落とさないよう fail-closed で拒否する。
+                if unnest_spec.is_none() && binding.is_correlated() {
+                    let has_subquery = |t: &[Token]| {
+                        t.windows(2).any(|w| {
+                            matches!(w, [Token::Punct('('), Token::Keyword(Keyword::Select)])
+                        })
+                    };
+                    if has_subquery(&body_tokens)
+                        || correlated_body.as_deref().is_some_and(has_subquery)
+                    {
+                        return Err(SqlSurfaceError::feature_not_supported(
+                            "subqueries in a LATERAL subquery referencing outer columns are not supported yet",
+                        ));
+                    }
+                }
+            } else if binding.is_correlated() && r.using_or_natural {
                 // 相関 LATERAL の USING／NATURAL は PostgreSQL が受理するが、本実装は未対応（固定 `0A000`）。
                 lateral_reject = Some(
                     "USING and NATURAL JOIN with a LATERAL subquery referencing outer columns are not supported yet"
@@ -1174,8 +1199,43 @@ pub(crate) fn gate(
     let Some((raw, outer)) = extract_at(tokens, &mut st, 1, true)? else {
         return Ok(None);
     };
-    let clause = resolve(raw, outer, &[], &mut st, lookup, limits)?;
+    let clause = resolve(
+        raw,
+        outer,
+        &[],
+        &mut st,
+        lookup,
+        limits,
+        LateralBindMode::Resolve,
+    )?;
     build_statement(clause, &[], lookup, limits).map(Some)
+}
+
+/// 保存済み本文の依存先列挙専用の [`gate`]。左側の列の束縛を [`LateralBindMode::DependenciesOnly`] で切り離し、
+/// カタログを読まずに（[`StructuralOnlyLookup`] 固定。ルックアップは引数に取らない）本文全体を作成時と同じ
+/// パーサーで解析する。返す文は実行に使わない（実行形を持たない）。
+pub(crate) fn gate_dependencies_only(
+    tokens: &[Token],
+    limits: NestingLimits,
+) -> Result<Option<Statement>, SqlSurfaceError> {
+    if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select))) {
+        return Ok(None);
+    }
+    let lookup = crate::sql::allowlist::StructuralOnlyLookup;
+    let mut st = ExtractState::for_limits(limits);
+    let Some((raw, outer)) = extract_at(tokens, &mut st, 1, true)? else {
+        return Ok(None);
+    };
+    let clause = resolve(
+        raw,
+        outer,
+        &[],
+        &mut st,
+        &lookup,
+        limits,
+        LateralBindMode::DependenciesOnly,
+    )?;
+    build_statement(clause, &[], &lookup, limits).map(Some)
 }
 
 /// [`gate`] の非再帰 `WITH` 版。呼び出し元は `allowlist::validate_with_statement`（セッション最上位の
@@ -1197,7 +1257,15 @@ pub(crate) fn gate_with(
         return Err(crate::sql::cte::data_modifying_cte_unsupported());
     }
     validate_cte_definitions(&ctes, lookup, limits)?;
-    let clause = resolve(raw, outer, &ctes, &mut st, lookup, limits)?;
+    let clause = resolve(
+        raw,
+        outer,
+        &ctes,
+        &mut st,
+        lookup,
+        limits,
+        LateralBindMode::Resolve,
+    )?;
     build_statement(clause, &ctes, lookup, limits).map(Some)
 }
 

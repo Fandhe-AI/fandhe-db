@@ -1012,10 +1012,10 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
 /// 読んで指紋の材料にする。定義の復号・本文の字句解析と参照名の抽出・件数とバイトの上限・重複の打ち切り・循環で、
 /// 読めない・形が不正な定義は `Err(CorruptSchema)`、上限超過は `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。
 /// 依存先の実在・別名・列数・`CHECK OPTION`・表定義の復号可否など定義の意味の妥当性は見ない（`Missing` は材料に入れる）。
-/// 構造検証が LATERAL の保留を返す通常ビュー本文は、依存先の確定に列の束縛が要るため確定できず、固定のエラー
-/// （[`held_cursor_unsupported_lateral_definition`]。`CorruptSchema` とは区別し、`table_lookup_error` で `0A000` に写る）で
-/// 拒否する（宣言を拒否する。再検査では定義の変更としてカーソルの失効になる。受け皿は Issue #3641）。見逃しが出ないのは、
-/// 材料が格納バイト列全体と版で、宣言後の変更がバイト列・版の差として現れるため。意味の妥当性は宣言時の SELECT が同じ
+/// LATERAL（相関・`unnest`）を含む通常ビュー本文は、左側の列の束縛だけを依存先列挙用のモードで切り離し、作成時と同じ
+/// パーサーで本文全体を解析して列挙する（カタログを読まない）。作成時の許可形状に通らない本文は `CorruptSchema`。
+/// 依存先を確定できない集計 `FILTER` 内の副問い合わせは固定の `0A000`（`CorruptSchema` とは区別し、`table_lookup_error` で写る）で
+/// 拒否する。見逃しが出ないのは、材料が格納バイト列全体と版で、宣言後の変更がバイト列・版の差として現れるため。意味の妥当性は宣言時の SELECT が同じ
 /// スナップショットで確かめ、matview の下のビュー本文は DECLARE で評価されない。保存済み定義の意味的な破損の検出は
 /// 閉包の責務ではない。`ReadSource` を受けるのは、宣言時の 1 つのスナップショットで取るため。
 #[cfg_attr(not(test), allow(dead_code))] // 指紋 `relation_definition_fingerprint_in_txn` が呼ぶ（結線は #3340）
@@ -1077,10 +1077,7 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                         CatalogError::CorruptSchema("invalid stored view body".to_string())
                     })? {
                     crate::sql::allowlist::StoredBodyRelations::Listed(deps) => deps,
-                    // 依存先を確定できない本文は固定のエラーで拒否する（Issue #3641。内部エラーにしない）。
-                    crate::sql::allowlist::StoredBodyRelations::LateralDeferred => {
-                        return Err(held_cursor_unsupported_lateral_definition());
-                    }
+                    // 依存先を確定できない本文は固定のエラーで拒否する（内部エラーにしない）。
                     crate::sql::allowlist::StoredBodyRelations::UnlistedFilterSubquery => {
                         return Err(held_cursor_unsupported_filter_definition());
                     }
@@ -1127,20 +1124,9 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
     Ok(out)
 }
 
-/// `WITH HOLD` カーソルの定義の指紋が、LATERAL の保留の本文（左側の列の束縛が要る相関 LATERAL・`unnest`）を依存先に
-/// 持つときの固定文言（Issue #3641。識別子・本文を含めない）。
-pub(crate) const HELD_CURSOR_LATERAL_DEFINITION_MESSAGE: &str =
-    "a view with a LATERAL subquery is not supported by a WITH HOLD cursor yet";
-
-/// [`HELD_CURSOR_LATERAL_DEFINITION_MESSAGE`] を載せた拒否エラー（[`CatalogError::Invalid`]。`CorruptSchema` と区別する）。
-/// `catalog::table_lookup_error` が `0A000` に写す。
-pub(crate) fn held_cursor_unsupported_lateral_definition() -> CatalogError {
-    CatalogError::Invalid(HELD_CURSOR_LATERAL_DEFINITION_MESSAGE.to_string())
-}
-
 /// `WITH HOLD` カーソルの定義の指紋が、集計項目の `FILTER` 内に実行時が受理しない形の副問い合わせ（JOIN・派生表・
 /// 値のみ・`unnest`・集合演算など。作成は受理されるが SELECT は `42601` で失敗する）を持つビューを拒否する固定文言。
-/// LATERAL の文言とは原因が異なるため別にする（識別子・本文を含めない）。
+/// 識別子・本文を含めない固定文言。
 pub(crate) const HELD_CURSOR_FILTER_DEFINITION_MESSAGE: &str =
     "a view with an unsupported aggregate FILTER subquery is not supported by a WITH HOLD cursor";
 

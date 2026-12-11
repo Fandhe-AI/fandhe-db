@@ -71,6 +71,15 @@ fn outer_position_unsupported() -> SqlSurfaceError {
 pub(crate) const UNRESOLVABLE_LEFT_COLUMNS: &str =
     "columns of the relation referenced by a LATERAL subquery cannot be resolved";
 
+/// 左側 relation の列束縛の動作。`Resolve` は列集合を引けない参照を固定の `0A000` で拒否する（実行・作成の経路）。
+/// `DependenciesOnly` は保存済み本文の依存先列挙専用で、列集合を引けない左側 relation への参照を書かれた綴りの
+/// まま束縛する（どの relation へ束縛しても依存先の集合は変わらない。実行形は組まない）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LateralBindMode {
+    Resolve,
+    DependenciesOnly,
+}
+
 fn unresolvable_left_columns() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(UNRESOLVABLE_LEFT_COLUMNS)
 }
@@ -215,6 +224,7 @@ pub(crate) fn bind_lateral_body<F>(
     left: &[TableRef],
     columns: &mut F,
     reject_left_ref: bool,
+    mode: LateralBindMode,
 ) -> Result<BoundBody, SqlSurfaceError>
 where
     F: FnMut(&TableRef) -> Result<Option<Vec<String>>, SqlSurfaceError>,
@@ -346,11 +356,13 @@ where
                 if reject_left_ref {
                     return Err(SqlSurfaceError::LateralReferenceInvalidJoinType);
                 }
-                let Some(cols) = lc.get(ridx)? else {
-                    return Err(unresolvable_left_columns());
-                };
-                let Some(col) = find_col(cols, name).cloned() else {
-                    return Err(SqlSurfaceError::undefined_column(name.clone()));
+                let col = match lc.get(ridx)? {
+                    Some(cols) => match find_col(cols, name).cloned() {
+                        Some(col) => col,
+                        None => return Err(SqlSurfaceError::undefined_column(name.clone())),
+                    },
+                    None if mode == LateralBindMode::DependenciesOnly => name.clone(),
+                    None => return Err(unresolvable_left_columns()),
                 };
                 if let Some(slot) = out.get_mut(i) {
                     *slot = Token::Ident(lateral_ref_placeholder(ridx, &col));
@@ -506,6 +518,7 @@ pub(crate) fn bind_lateral_unnest_arg<F>(
     left: &[TableRef],
     columns: &mut F,
     reject_left_ref: bool,
+    mode: LateralBindMode,
 ) -> Result<LateralOuterRef, SqlSurfaceError>
 where
     F: FnMut(&TableRef) -> Result<Option<Vec<String>>, SqlSurfaceError>,
@@ -527,11 +540,13 @@ where
             if reject_left_ref {
                 return Err(SqlSurfaceError::LateralReferenceInvalidJoinType);
             }
-            let Some(cols) = lc.get(ridx)? else {
-                return Err(unresolvable_left_columns());
-            };
-            let Some(col) = find_col(cols, name).cloned() else {
-                return Err(SqlSurfaceError::undefined_column(name.clone()));
+            let col = match lc.get(ridx)? {
+                Some(cols) => match find_col(cols, name).cloned() {
+                    Some(col) => col,
+                    None => return Err(SqlSurfaceError::undefined_column(name.clone())),
+                },
+                None if mode == LateralBindMode::DependenciesOnly => name.clone(),
+                None => return Err(unresolvable_left_columns()),
             };
             Ok(LateralOuterRef {
                 rel_index: ridx,
@@ -543,9 +558,13 @@ where
         {
             let mut hit: Option<LateralOuterRef> = None;
             let mut all_known = true;
+            let mut first_unknown: Option<usize> = None;
             for ridx in 0..left.len() {
                 let cols = lc.get(ridx)?;
                 all_known &= cols.is_some();
+                if cols.is_none() && first_unknown.is_none() {
+                    first_unknown = Some(ridx);
+                }
                 if let Some(col) = cols.and_then(|cols| find_col(cols, n)) {
                     if hit.is_some() {
                         return Err(SqlSurfaceError::AmbiguousColumn { name: n.clone() });
@@ -559,7 +578,13 @@ where
             match hit {
                 Some(_) if reject_left_ref => Err(SqlSurfaceError::LateralReferenceInvalidJoinType),
                 Some(r) => Ok(r),
-                None if !all_known => Err(unresolvable_left_columns()),
+                None if !all_known => match (mode, first_unknown) {
+                    (LateralBindMode::DependenciesOnly, Some(rel_index)) => Ok(LateralOuterRef {
+                        rel_index,
+                        column: n.clone(),
+                    }),
+                    _ => Err(unresolvable_left_columns()),
+                },
                 None => Err(SqlSurfaceError::undefined_column(n.clone())),
             }
         }
@@ -761,7 +786,7 @@ mod tests {
 
     fn bind(sql: &str, left: &[TableRef]) -> Result<BoundBody, SqlSurfaceError> {
         let toks = tokenize(sql).expect("tokenize");
-        bind_lateral_body(&toks, left, &mut cols_of, false)
+        bind_lateral_body(&toks, left, &mut cols_of, false, LateralBindMode::Resolve)
     }
 
     fn d() -> TableRef {
@@ -774,7 +799,7 @@ mod tests {
         reject: bool,
     ) -> Result<LateralOuterRef, SqlSurfaceError> {
         let toks = tokenize(sql).expect("tokenize");
-        bind_lateral_unnest_arg(&toks, left, &mut cols_of, reject)
+        bind_lateral_unnest_arg(&toks, left, &mut cols_of, reject, LateralBindMode::Resolve)
     }
 
     /// Issue #3360: `unnest` の引数は左側の列の裸の参照 1 個だけ。SQLSTATE は本文の束縛と同じ規則。
@@ -853,7 +878,8 @@ mod tests {
         ] {
             let toks = tokenize(sql).expect("tokenize");
             for reject in [false, true] {
-                bind_lateral_body(&toks, &left, &mut cols_of, reject).expect(sql);
+                bind_lateral_body(&toks, &left, &mut cols_of, reject, LateralBindMode::Resolve)
+                    .expect(sql);
             }
         }
     }
@@ -863,9 +889,11 @@ mod tests {
         let toks = tokenize("SELECT title AS b FROM docs x ORDER BY b LIMIT 1").expect("tokenize");
         let left = [TableRef::with_alias("other", "o")];
         // 出力別名 `b` は物理列ではないが、RIGHT／FULL（reject_left_ref）でも 42703 にしない。
-        bind_lateral_body(&toks, &left, &mut cols_of, true).expect("alias resolves");
+        bind_lateral_body(&toks, &left, &mut cols_of, true, LateralBindMode::Resolve)
+            .expect("alias resolves");
         let toks = tokenize("SELECT title FROM docs x ORDER BY b LIMIT 1").expect("tokenize");
-        let err = bind_lateral_body(&toks, &left, &mut cols_of, true).expect_err("42703");
+        let err = bind_lateral_body(&toks, &left, &mut cols_of, true, LateralBindMode::Resolve)
+            .expect_err("42703");
         assert_eq!(err.wire_code(), "42703");
     }
 
@@ -874,7 +902,8 @@ mod tests {
         // 左側 `other` に列 `k` があっても、ORDER BY の別名 `k` は出力別名として解決する。
         let toks = tokenize("SELECT title AS k FROM docs x ORDER BY k LIMIT 1").expect("tokenize");
         let left = [TableRef::with_alias("other", "o")];
-        bind_lateral_body(&toks, &left, &mut cols_of, true).expect("alias wins");
+        bind_lateral_body(&toks, &left, &mut cols_of, true, LateralBindMode::Resolve)
+            .expect("alias wins");
     }
 
     #[test]
@@ -885,11 +914,13 @@ mod tests {
             "SELECT CAST(title AS t) FROM docs x WHERE t = 'a' AND lang = o.k ORDER BY id",
         )
         .expect("tokenize");
-        let err = bind_lateral_body(&toks, &left, &mut cols_of, true).expect_err("42703");
+        let err = bind_lateral_body(&toks, &left, &mut cols_of, true, LateralBindMode::Resolve)
+            .expect_err("42703");
         assert_eq!(err.wire_code(), "42703");
         let toks = tokenize("SELECT title AS t FROM docs x WHERE t = 'a' AND lang = o.k")
             .expect("tokenize");
-        let err = bind_lateral_body(&toks, &left, &mut cols_of, true).expect_err("42703");
+        let err = bind_lateral_body(&toks, &left, &mut cols_of, true, LateralBindMode::Resolve)
+            .expect_err("42703");
         assert_eq!(err.wire_code(), "42703");
     }
 
@@ -953,7 +984,8 @@ mod tests {
                 _ => cols_of(t)?,
             })
         };
-        let err = bind_lateral_body(&toks, &left, &mut cols, false).expect_err("ambiguous");
+        let err = bind_lateral_body(&toks, &left, &mut cols, false, LateralBindMode::Resolve)
+            .expect_err("ambiguous");
         assert_eq!(err.wire_code(), "42702");
     }
 
