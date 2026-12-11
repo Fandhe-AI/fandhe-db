@@ -579,6 +579,9 @@ where
                 Some(_) if reject_left_ref => Err(SqlSurfaceError::LateralReferenceInvalidJoinType),
                 Some(r) => Ok(r),
                 None if !all_known => match (mode, first_unknown) {
+                    (LateralBindMode::DependenciesOnly, Some(_)) if reject_left_ref => {
+                        Err(SqlSurfaceError::LateralReferenceInvalidJoinType)
+                    }
                     (LateralBindMode::DependenciesOnly, Some(rel_index)) => Ok(LateralOuterRef {
                         rel_index,
                         column: n.clone(),
@@ -800,6 +803,25 @@ mod tests {
     ) -> Result<LateralOuterRef, SqlSurfaceError> {
         let toks = tokenize(sql).expect("tokenize");
         bind_lateral_unnest_arg(&toks, left, &mut cols_of, reject, LateralBindMode::Resolve)
+    }
+
+    /// 依存先列挙（`DependenciesOnly`）でも、列集合を引けない左側への非修飾参照は RIGHT／FULL で `42P10`。
+    #[test]
+    fn unnest_dependencies_only_unqualified_unknown_rejects_left_ref() {
+        let left = [TableRef::with_alias("opaque", "o")];
+        let toks = tokenize("x").expect("tokenize");
+        let run = |reject| {
+            bind_lateral_unnest_arg(
+                &toks,
+                &left,
+                &mut cols_of,
+                reject,
+                LateralBindMode::DependenciesOnly,
+            )
+        };
+        assert_eq!(run(true).expect_err("reject").wire_code(), "42P10");
+        let r = run(false).expect("deps");
+        assert_eq!((r.rel_index, r.column.as_str()), (0, "x"));
     }
 
     /// Issue #3360: `unnest` の引数は左側の列の裸の参照 1 個だけ。SQLSTATE は本文の束縛と同じ規則。
