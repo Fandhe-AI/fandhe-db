@@ -10,7 +10,7 @@
 #     同じ BENCH_TARGET を使う build_stash.sh どうしは <BENCH_TARGET>/.build_stash.lock（mkdir）で排他する。
 #     保持はビルドの開始から 2 つのバイナリのコピー完了まで（manifest のハッシュを別 sha の成果物から取らないため）。
 #     取得待ちは BENCH_LOCK_WAIT 秒（既定 3600）で、超えたら停止する。残ったロックは自動では奪わない
-#     （他プロセスが生きているか判断できないため。前の実行が異常終了した場合は手で rmdir する）。
+#     （他プロセスが生きているか判断できないため。前の実行が異常終了した場合は手で rm -rf する。owner ファイルがあり rmdir は失敗する）。
 #     排他の対象は build_stash.sh どうしだけで、同じ target を使う他のスクリプトや手動の cargo とは排他しない
 #   - 出力: <stash_dir>/<sha7>/{wire-server,seed_docs,fx/,src/} と <stash_dir>/manifest.tsv
 #     （sha・バイナリと Cargo.lock の sha256・fixture の sha256。パスは含めない）
@@ -73,10 +73,10 @@ for s in "$@"; do
   mkdir "${d}" 2>/dev/null || { echo "duplicate or uncreatable sha dir: ${full:0:7}" >&2; exit 2; }
   mkdir "${d}/src" "${d}/fx"
   git -C "${REPO_ROOT}" archive "${full}" | tar -x -C "${d}/src"
-  # 共有 CARGO_TARGET_DIR で古いコミットの成果物を取り違えないよう、mtime を現在時刻へ揃えて再ビルドさせる
-  # （run_bisect_step.sh と同じ理由）
-  find "${d}/src" -type f -exec touch {} +
   acquire_lock
+  # 共有 CARGO_TARGET_DIR で古いコミットの成果物を取り違えないよう、mtime を現在時刻へ揃えて再ビルドさせる
+  # （run_bisect_step.sh と同じ理由。ロック待ちの後に揃えるため他の実行の成果物より新しくなる）
+  find "${d}/src" -type f -exec touch {} +
   (
     cd "${d}/src"
     cargo build --release --locked --manifest-path crates/wire-server/Cargo.toml >"${d}/build.log" 2>&1
