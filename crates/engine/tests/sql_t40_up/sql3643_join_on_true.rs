@@ -74,6 +74,9 @@ fn open() -> (EngineCore, CleanupGuard) {
         storage.create_table(&schema(t)).expect("create table");
     }
     storage.create_table(&flags_schema()).expect("create flags");
+    storage
+        .create_table(&schema("empty_t"))
+        .expect("create empty_t");
     for (t, base) in [("docs", 0u64), ("docs2", 100)] {
         for (i, tenant, vis, a) in [
             (1u64, "alice", Visibility::Public, vec![1, 2]),
@@ -155,15 +158,15 @@ fn outer_joins_on_true_are_accepted() {
             assert!(!r.rows.is_empty(), "{t}: {sql}");
         }
     }
-    // 右が空になる述語でも、左は NULL 補完で残る。
+    // 右が空の表でも、左は NULL 補完で残る。
     let r = query(
         &core,
         "bob",
-        "SELECT d.id AS a, e.id AS b FROM docs d LEFT JOIN (SELECT id FROM docs2 WHERE id < 0) e ON true ORDER BY a LIMIT 100",
-    );
-    if let Ok(r) = r {
-        assert!(r.rows.iter().all(|x| x.cells.get(1) == Some(&Cell::Null)));
-    }
+        "SELECT d.id AS a, e.id AS b FROM docs d LEFT JOIN empty_t e ON true ORDER BY a LIMIT 100",
+    )
+    .expect("left join onto an empty right side");
+    assert!(!r.rows.is_empty());
+    assert!(r.rows.iter().all(|x| x.cells.get(1) == Some(&Cell::Null)));
 }
 
 const LAT_ON: &str = "SELECT d.id AS a, e.id AS b, u.x AS x FROM docs d JOIN docs2 e ON true JOIN LATERAL unnest(d.arr) AS u(x) ON true";
