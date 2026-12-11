@@ -25804,7 +25804,7 @@ fn build_set_distinct_on_branch(
 const OPERAND_EXPECTING_WORDS: &[&str] = &[
     "AS", "NOT", "AND", "OR", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "SIMILAR", "WHEN", "THEN",
     "ELSE", "CASE", "DISTINCT", "ON", "USING", "BY", "ALL", "ANY", "SOME", "EXISTS", "COLLATE",
-    "ESCAPE", "WHERE", "HAVING", "JOIN", "LATERAL", "TO",
+    "ESCAPE", "WHERE", "HAVING", "JOIN", "LATERAL", "TO", "ZONE",
 ];
 
 /// 結合の修飾語（直後に `JOIN` が続くため、別名と読まない）。
@@ -49221,6 +49221,14 @@ mod set_branch_end_tests {
             let (end, len) = cut(&sql);
             assert!(end < len, "{sql}: branch was not cut");
         }
+    }
+
+    /// `AT TIME ZONE` の直後の列名 `offset` は、`OFFSET -` と続いても句にしない（切らない）。
+    #[test]
+    fn column_after_time_zone_is_not_a_clause() {
+        let sql = format!("{HEAD} WHERE ts AT TIME ZONE offset - 1 > 0");
+        let (end, len) = cut(&sql);
+        assert_eq!(end, len, "{sql}");
     }
 
     /// 曖昧な形（`OFFSET (` が関数呼び出しとも読める位置）は枝を切らない。

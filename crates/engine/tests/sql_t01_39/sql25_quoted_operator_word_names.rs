@@ -387,9 +387,10 @@ fn quoted_operator_word_table_does_not_cross_tenants() {
                 "{sql}: {bob:?}"
             );
         }
+        // 行を持たないテナントには、他テナントの行が 1 件も見えない。
         assert_eq!(
-            run("carol", "SELECT n FROM \"or\""),
-            Err("42P01"),
+            run("carol", "SELECT n FROM \"on\" ORDER BY n"),
+            Ok(vec![]),
             "extended={extended}"
         );
     }
@@ -406,6 +407,7 @@ fn code_of(core: &EngineCore, tenant: &str, s: &mut SessionState, sql: &str) -> 
 /// 検査される。引用なしの `JOIN` と同じ結果であること（`b` は public にだけ在るので 42P01）。
 #[test]
 fn quoted_join_word_keeps_search_path_check_for_following_relation() {
+    // `a "join" b` を JOIN と読む既存の挙動を拒否側で固定する（PostgreSQL は別名と読む）。
     let (core, _g) = open("sql25-qow-search-path");
     let mut op = operator("alice");
     for q in [
@@ -429,6 +431,7 @@ fn quoted_join_word_keeps_search_path_check_for_following_relation() {
 /// 権限の無いロールは、`"join"` を挟んだ形でも `b` を読めない（`a` だけに SELECT 権限）。
 #[test]
 fn quoted_join_word_keeps_privilege_check_for_following_relation() {
+    // `a "join" b` を JOIN と読む既存の挙動を拒否側で固定する（PostgreSQL は別名と読む）。
     let (core, _g) = open("sql25-qow-join-acl");
     let mut op = operator("alice");
     for q in ["CREATE ROLE ra", "CREATE ROLE rb"] {
