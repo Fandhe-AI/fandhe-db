@@ -25579,7 +25579,7 @@ fn parse_set_branch(
     // 括弧なしの末尾 `ORDER BY`／`LIMIT` は集合演算全体に掛かるため枝には含めない）
     // までのスライスを既存の集計形状パーサーへ渡す。
     let branch_start = p.pos;
-    let branch_end = set_branch_end(&p.tokens, &p.quoted_null, branch_start);
+    let branch_end = set_branch_end(&p.tokens, branch_start);
     if let Some(slice) = p.tokens.get(branch_start..branch_end) {
         // Issue #3270（SQL-42 ポインタ）: 深さ 0 に `FROM` が無い枝は定数枝。トップレベルの
         // `validate_select_statement` と同じく、集計形の判定より前に振り分ける。
@@ -25799,6 +25799,14 @@ fn build_set_distinct_on_branch(
     Ok(scan)
 }
 
+/// 式の位置で、直後に項を要求する語。lexer はこれらも [`Token::Ident`] にし、引用付きかどうかを
+/// 区別しない。式の位置にだけ適用し、FROM 句の表参照・別名には適用しない（[`BranchScan`]）。
+const OPERAND_EXPECTING_WORDS: &[&str] = &[
+    "AS", "NOT", "AND", "OR", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "SIMILAR", "WHEN", "THEN",
+    "ELSE", "CASE", "DISTINCT", "ON", "USING", "BY", "ALL", "ANY", "SOME", "EXISTS", "COLLATE",
+    "ESCAPE", "WHERE", "HAVING", "JOIN", "LATERAL", "TO",
+];
+
 /// 結合の修飾語（直後に `JOIN` が続くため、別名と読まない）。
 const JOIN_MODIFIER_WORDS: &[&str] = &[
     "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER",
@@ -25807,12 +25815,13 @@ const JOIN_MODIFIER_WORDS: &[&str] = &[
 /// FROM 句の中で別名の後ろに続く節の開始語（別名と読まない）。
 const CLAUSE_START_WORDS: &[&str] = &["ON", "USING", "GROUP", "WINDOW", "OFFSET", "FETCH"];
 
-/// 式の位置で、トークン `t` が項を完結させているか。引用付きの語は [`Token::QuotedNull`] なので
-/// 常に完結した項で、引用なしの [`lexer::OPERAND_EXPECTING_WORDS`] だけが未完。
-/// 引用の印を持たない字句解析（`tokenize`）のトークン列では、同じ綴りは未完とする（切らない側）。
+/// 式の位置で、トークン `t` が項を完結させているか。引用付きの語は区別できないため、
+/// 項を待つ語と綴りが同じなら未完とする（曖昧なら枝を切らない側）。
 fn expr_ends_operand(t: &Token) -> bool {
     match t {
-        Token::Ident(n) => !lexer::is_operand_expecting_word(n),
+        Token::Ident(n) => !OPERAND_EXPECTING_WORDS
+            .iter()
+            .any(|k| n.eq_ignore_ascii_case(k)),
         Token::Number(_)
         | Token::StringLiteral(_)
         | Token::Param(_)
@@ -25839,7 +25848,7 @@ enum BranchPos {
 
 /// 括弧なしの枝の深さ 0 を左から読み、直前までで項が完結しているかを保つ。
 /// FROM 句の表参照と別名は綴りに関わらず完結した項とし、式の位置にだけ
-/// [`lexer::OPERAND_EXPECTING_WORDS`] を適用する。
+/// [`OPERAND_EXPECTING_WORDS`] を適用する。
 struct BranchScan {
     pos: BranchPos,
     complete: bool,
@@ -25865,20 +25874,8 @@ impl BranchScan {
         }
     }
 
-    /// 引用付きの語（深さ 0）。常に識別子（表名・別名・列名）で、完結した項。
-    fn step_quoted(&mut self) {
-        if matches!(self.pos, BranchPos::TableRef | BranchPos::AfterAs) {
-            self.pos = BranchPos::AfterTable;
-        }
-        self.complete = true;
-    }
-
     /// 深さ 0 のトークン `t`（括弧を除く）を読み進める。
     fn step(&mut self, t: &Token) {
-        if matches!(t, Token::QuotedNull(_)) {
-            self.step_quoted();
-            return;
-        }
         if matches!(t, Token::Keyword(Keyword::From)) {
             *self = Self {
                 pos: BranchPos::TableRef,
@@ -25946,24 +25943,24 @@ impl BranchScan {
 }
 
 /// `tokens[i]`（識別子 `OFFSET`／`FETCH`）が、括弧なしの枝の末尾に置かれた句の開始位置か。
-/// 非予約語として列名にもなるため、前後の両側で判定する。
-/// - 直前: 項が完結している（`complete`。FROM 句の名前は綴りによらず完結）。
-/// - 直後: `OFFSET` は式の開始（数値・`$n`・`(`・符号）、`FETCH` は `FIRST`／`NEXT`。
+/// 非予約語で列名にもなるため、直後の形で決める。
+/// - `OFFSET <数値>`・`OFFSET $n`・`FETCH FIRST|NEXT`: 列名の直後に数値や `FIRST` が並ぶ文は無いので、
+///   直前の語（引用付きの `"not"` なども含む）によらず句。
+/// - `OFFSET (`・`OFFSET +`・`OFFSET -`: 関数呼び出し・二項演算の列名とも読めるため、直前で
+///   項が完結している（`complete`）ときだけ句。
 ///
 /// 曖昧なら偽（枝を切らず通常経路に任せる。枝内の句は `42601` で拒否される）。
 fn starts_trailing_clause(tokens: &[Token], i: usize, complete: bool) -> bool {
     let Some(Token::Ident(name)) = tokens.get(i) else {
         return false;
     };
-    if !complete {
-        return false;
-    }
     let next = tokens.get(i.saturating_add(1));
     if name.eq_ignore_ascii_case("OFFSET") {
-        matches!(
-            next,
-            Some(Token::Number(_) | Token::Param(_) | Token::Punct('(' | '+' | '-'))
-        )
+        match next {
+            Some(Token::Number(_) | Token::Param(_)) => true,
+            Some(Token::Punct('(' | '+' | '-')) => complete,
+            _ => false,
+        }
     } else if name.eq_ignore_ascii_case("FETCH") {
         matches!(next, Some(Token::Ident(n))
             if n.eq_ignore_ascii_case("FIRST") || n.eq_ignore_ascii_case("NEXT"))
@@ -25977,7 +25974,7 @@ fn starts_trailing_clause(tokens: &[Token], i: usize, complete: bool) -> bool {
 /// `ORDER`／`LIMIT` で止めるのは、括弧なしの末尾 `ORDER BY`／`LIMIT` が PostgreSQL では
 /// 集合演算全体に掛かるため（最後の枝の一部と解釈すると結果が異なる。Issue #1191）。
 /// DISTINCT ON の枝は末尾 `OFFSET`／`FETCH` でも止める（枝が吸い込むと全体の句が落ちる）。
-fn set_branch_end(tokens: &[Token], quoted: &[usize], start: usize) -> usize {
+fn set_branch_end(tokens: &[Token], start: usize) -> usize {
     let mut depth = 0usize;
     let mut i = start;
     let distinct_on_branch = tokens
@@ -25986,14 +25983,6 @@ fn set_branch_end(tokens: &[Token], quoted: &[usize], start: usize) -> usize {
     let mut seen_from = false;
     let mut scan = BranchScan::new();
     while let Some(t) = tokens.get(i) {
-        // 引用付きの語（`Parser` が `Ident` へ降格した位置を含む）は句・演算子にならない。
-        if matches!(t, Token::QuotedNull(_)) || quoted.binary_search(&i).is_ok() {
-            if depth == 0 {
-                scan.step_quoted();
-            }
-            i += 1;
-            continue;
-        }
         match t {
             Token::Punct('(') => {
                 if depth == 0 && scan.pos == BranchPos::Expr {
@@ -49190,8 +49179,8 @@ mod set_branch_end_tests {
 
     /// 枝（`SELECT` 先頭）の終端位置にあるトークン数と、全トークン数を返す。
     fn cut(sql: &str) -> (usize, usize) {
-        let tokens = lexer::tokenize_marked(sql).expect("tokenize");
-        (set_branch_end(&tokens, &[], 0), tokens.len())
+        let tokens = lexer::tokenize(sql).expect("tokenize");
+        (set_branch_end(&tokens, 0), tokens.len())
     }
 
     const HEAD: &str = "SELECT DISTINCT ON (grp) grp FROM dv";
@@ -49210,8 +49199,8 @@ mod set_branch_end_tests {
             "WHERE CASE WHEN offset = 1 THEN fetch ELSE 2 END = 3",
         ] {
             let sql = format!("{HEAD} {tail} UNION ALL SELECT grp FROM dw");
-            let tokens = lexer::tokenize_marked(&sql).expect("tokenize");
-            let end = set_branch_end(&tokens, &[], 0);
+            let tokens = lexer::tokenize(&sql).expect("tokenize");
+            let end = set_branch_end(&tokens, 0);
             assert!(
                 matches!(tokens.get(end), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("UNION")),
                 "{sql}: cut at {end}"
@@ -49219,7 +49208,7 @@ mod set_branch_end_tests {
         }
     }
 
-    /// 式の位置の引用付きの語（`"not"`・`"or"`）は完結した項で、直後の句が枝を終える。
+    /// 式の位置の引用付きの語（`"not"`・`"or"`）の直後でも、数値・`FIRST` で始まる句が枝を終える。
     #[test]
     fn quoted_operator_word_in_expression_ends_the_branch() {
         for tail in [
@@ -49232,6 +49221,14 @@ mod set_branch_end_tests {
             let (end, len) = cut(&sql);
             assert!(end < len, "{sql}: branch was not cut");
         }
+    }
+
+    /// 曖昧な形（`OFFSET (` が関数呼び出しとも読める位置）は枝を切らない。
+    #[test]
+    fn ambiguous_offset_paren_after_operator_word_does_not_cut() {
+        let sql = format!("{HEAD} WHERE x = NOT OFFSET (1)");
+        let (end, len) = cut(&sql);
+        assert_eq!(end, len, "{sql}");
     }
 
     /// FROM 句の表参照・別名は、項を待つ語と同じ綴り（引用付き）でも完結した項。
@@ -49261,8 +49258,8 @@ mod set_branch_end_tests {
             "FROM dv JOIN dw ON dv.id = dw.id AND offset > 1",
         ] {
             let sql = format!("SELECT DISTINCT ON (grp) grp {tail} UNION ALL SELECT grp FROM dw");
-            let tokens = lexer::tokenize_marked(&sql).expect("tokenize");
-            let end = set_branch_end(&tokens, &[], 0);
+            let tokens = lexer::tokenize(&sql).expect("tokenize");
+            let end = set_branch_end(&tokens, 0);
             assert!(
                 matches!(tokens.get(end), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("UNION")),
                 "{sql}: cut at {end}"
@@ -49293,7 +49290,7 @@ mod set_branch_end_tests {
             let sql = format!("{HEAD} {tail}");
             let (end, len) = cut(&sql);
             assert!(end < len, "{sql}: branch was not cut");
-            let tokens = lexer::tokenize_marked(&sql).expect("tokenize");
+            let tokens = lexer::tokenize(&sql).expect("tokenize");
             assert!(
                 matches!(tokens.get(end), Some(Token::Ident(n))
                     if n.eq_ignore_ascii_case("OFFSET") || n.eq_ignore_ascii_case("FETCH")),

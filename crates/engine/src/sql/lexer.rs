@@ -214,31 +214,7 @@ pub enum Token {
     /// 生成する。許可リストの `Parser` は構築時にこれを `Ident` へ戻して識別子位置
     /// （テーブル名・列名等）では受理し、値位置（`expect_literal`）でだけ
     /// NULL 定数として受理せず `42601` で拒否する（`SET lang = "NULL"` が NULL 更新に化けるのを防ぐ）。
-    ///
-    /// `NOT`・`OR`・`ON` など式の中で直後に項を要求する語（[`OPERAND_EXPECTING_WORDS`]）の引用付きも
-    /// 同じトークンにする。引用なしの語と区別でき、`Parser` は同様に `Ident` へ戻す。
     QuotedNull(String),
-}
-
-/// 式の中で直後に項を要求する語（引用なしでは演算子・構文語として読まれる）。
-/// 引用付きで書かれた同じ綴りは [`Token::QuotedNull`] になる（[`is_operand_expecting_word`]）。
-pub(crate) const OPERAND_EXPECTING_WORDS: &[&str] = &[
-    "AS", "NOT", "AND", "OR", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "SIMILAR", "WHEN", "THEN",
-    "ELSE", "CASE", "DISTINCT", "ON", "USING", "BY", "ALL", "ANY", "SOME", "EXISTS", "COLLATE",
-    "ESCAPE", "WHERE", "HAVING", "JOIN", "LATERAL", "TO",
-];
-
-/// 走査済みのトークン列の先頭が `SELECT`・`WITH` か（読み取り文。[`demote_quoted_null_for_select`] と共通）。
-fn is_select_head(tokens: &[Token]) -> bool {
-    matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
-        || matches!(tokens.first(), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("WITH"))
-}
-
-/// `s` が [`OPERAND_EXPECTING_WORDS`] のいずれかと大小無視で一致するか。
-pub(crate) fn is_operand_expecting_word(s: &str) -> bool {
-    OPERAND_EXPECTING_WORDS
-        .iter()
-        .any(|k| s.eq_ignore_ascii_case(k))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,28 +599,6 @@ pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
         .collect()
 }
 
-/// [`demote_quoted_null`] の SELECT・WITH 先頭の文向け。項を待つ語の綴り（[`OPERAND_EXPECTING_WORDS`]）の
-/// 引用付きは `QuotedNull` のまま残す（`sql::allowlist::set_branch_end` が完結した項と読む）。
-/// 他の文種（`FETCH`・`MOVE` の区切り語判定など）は `Ident` に降格する従来の扱いのまま。
-pub fn demote_quoted_null_for_select(tokens: Vec<Token>) -> Vec<Token> {
-    if !is_select_head(&tokens) {
-        return demote_quoted_null(tokens);
-    }
-    tokens
-        .into_iter()
-        .map(|t| match t {
-            Token::QuotedNull(s)
-                if !is_value_function_keyword(&s)
-                    && !s.eq_ignore_ascii_case("ARRAY")
-                    && !is_operand_expecting_word(&s) =>
-            {
-                Token::Ident(s)
-            }
-            other => other,
-        })
-        .collect()
-}
-
 /// [`tokenize`] の `$n` プレースホルダ対応版（Issue #935・WIRE-12・TASK-217）。
 /// 拡張クエリプロトコルの Parse（`sql::params`）だけがこの関数を呼ぶ。簡易クエリ
 /// プロトコル・許可リスト構造検証（`sql::allowlist`）は引き続き [`tokenize`]
@@ -938,10 +892,6 @@ fn tokenize_impl(
                     || content.eq_ignore_ascii_case("DEFAULT")
                     // 引用付き `"case"` は SET 右辺で `CASE WHEN ...` の開始と区別して列参照にする（Issue #3351）。
                     || content.eq_ignore_ascii_case("CASE")
-                    // 引用付きの「項を待つ語」と同じ綴り（`"not"`・`"or"` 等）は、枝の終端判定で
-                    // 完結した項と読ませるために印を残す（`sql::allowlist::set_branch_end`）。
-                    // 他の文種（`FETCH`・`MOVE` の区切り語判定など）の字句は変えない。
-                    || (is_operand_expecting_word(content) && is_select_head(&tokens))
                     || (is_create_function_head(&tokens)
                         && (is_clause_word(content) || is_standard_body_started(&tokens)))))
                 || is_value_function_keyword(content)

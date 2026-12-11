@@ -5801,10 +5801,8 @@ impl EngineCore {
         // 異なるエラーコードを返してしまう。fail-closed の観点でもエラー契約は入力の
         // 意味論的妥当性に関わらず一貫させるべきであり、statement 種別のみで判定する）。
         let resolver = self.schema_resolver(ctx);
-        // 字句は本実装のセッション経路と同じ（印つきで字句解析し、`demote_quoted_null_for_select` で降格する）。
-        let resolved_tokens = crate::sql::lexer::demote_quoted_null_for_select(
-            crate::sql::relation_name::tokenize_resolved_with(sql, true, Some(&resolver))?,
-        );
+        let resolved_tokens =
+            crate::sql::relation_name::tokenize_resolved_with(sql, false, Some(&resolver))?;
         match crate::sql::allowlist::validate_session_sql_tokens(
             &resolved_tokens,
             &self.storage,
@@ -9054,7 +9052,7 @@ impl EngineCore {
         let tokens = if literal_sensitive_head || from_less_select_head {
             tokens
         } else {
-            crate::sql::lexer::demote_quoted_null_for_select(tokens)
+            crate::sql::lexer::demote_quoted_null(tokens)
         };
         let txn_control_head = crate::sql::transaction::is_transaction_control_head(&tokens);
         if txn_control_head {

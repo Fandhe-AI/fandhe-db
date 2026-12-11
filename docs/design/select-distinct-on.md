@@ -116,8 +116,11 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 | JOIN | 構文段が ON キー（列参照・出力位置）を `ValidatedJoin::distinct_on` に保持。集計形との併用は `0A000` | 束縛段が `ORDER BY` と同じ解決器（`bind_plain_order_key`）で `(rel, pos, fallbacks)` の同一性を比べ、実効キーを組む。実行段が整列後に `dedup_sorted_prefix` で先頭 `k` キーの先頭タプルだけを残す |
 | FROM なし | ON キーを検証し、`DISTINCT ON (...)` を除いた定数式 SELECT として扱う | 0 行か 1 行のため重複排除は恒等 |
 
-- 括弧なしの枝の末尾 `OFFSET`／`FETCH` は集合演算全体に掛かるため、`set_branch_end` が枝の終端にする。両語は非予約語で列名にもなるため、前後の両側で判定する（`starts_trailing_clause`）。直前は項が完結していること、直後は句の引数の開始（`OFFSET` は数値・`$n`・`(`・符号、`FETCH` は `FIRST`／`NEXT`）であること。曖昧なら枝を切らず通常経路に任せる（枝内の句は `42601` で拒否され、句を黙って落とさない）
-- 項の完結は、語の綴りではなく字句と構文上の位置で決める。引用付きの識別子のうち綴りが項を待つ語（`lexer::OPERAND_EXPECTING_WORDS`。`NOT`・`OR`・`IS`・`ON` など）と同じものは、lexer が既存の `Token::QuotedNull`（引用付き `NULL` などと同じ印。`Parser::new` が `Ident` へ降格して位置を保つ）にし、`demote_quoted_null` もこれを残す。`set_branch_end` は `QuotedNull` と `Parser` が記録した引用位置を常に完結した項として読む。FROM 句の位置（`FROM`・`JOIN`・`,` の直後の名前と別名）は `BranchScan` が追い、引用なしの語でも綴りによらず完結した項とする。項を待つ語の一覧は式の位置の引用なしの語だけに適用する
+- 括弧なしの枝の末尾 `OFFSET`／`FETCH` は集合演算全体に掛かるため、`set_branch_end` が枝の終端にする。両語は非予約語で列名にもなるうえ、`NOT`・`OR`・`ON` などの語も引用付きを含めて `Token::Ident` になる。字句は変えず、直後のトークンの形で句を決める（`starts_trailing_clause`）
+  - `OFFSET <数値>`・`OFFSET $n`・`FETCH FIRST|NEXT`: 列名の直後に数値や `FIRST` が並ぶ文は無いため、直前の語（引用付きの `"not"` を含む）によらず句
+  - `OFFSET (`・`OFFSET +`・`OFFSET -`: 関数呼び出し・二項演算の列名とも読めるため、直前で項が完結している（`BranchScan`。FROM 句の表参照・別名は綴りによらず完結、式の位置だけ項を待つ語を未完とする）ときだけ句
+  - 曖昧なら枝を切らず通常経路に任せる（枝内の句は `42601` で拒否され、句を黙って落とさない）
+- lexer・名前解決・権限検査・search_path の走査器は変えない（引用付きの語を別トークンにすると、綴りで構文語を見る走査器の読みが食い違うため。表名・列名・別名の権限・RLS・テナント境界の回帰は `sql25_quoted_operator_word_names.rs`）
 - 別名は集合演算の枝では `42601`（既存の制約）のため、別名の形は単体テスト（`set_branch_end_tests`）だけで固定する
 - JOIN の代表は、実効キーが等しいグループの中で、結合直後の決定的なタプル順（安定ソート前の順）で最初の可視タプル。PostgreSQL は `ORDER BY` で決まらない同点の代表を定めないため、PostgreSQL が返しうる結果の 1 つを決定的に選ぶ。`sort_unstable*` は使わない
 - JOIN の `LIMIT` 省略時の上限（`54000`）は並べ替え前の件数ではなく、重複排除後のグループ数に掛かる。最終段の早期中断（`final_stop_of`）は `DISTINCT ON` では使わない。キー値の抽出は確保前に `JoinBudget` へ計上する
