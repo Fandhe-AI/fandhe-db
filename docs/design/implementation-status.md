@@ -3584,9 +3584,27 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql3787_removed_rejections`。記録: `docs/design/explicit-transaction.md`「#3787 の整理記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 残る形の受理は #3533（#3703）。
 
+### Issue #4236: DDL 済みの Tx の後の参照の残るテスト
+
+- 変更: テストのみ（本番コードの変更なし）。
+- テスト: engine の `sql4236_*`（`rename_column_deps`・`rename_column_tenants`・`sequence_followups`・`owned_and_retake`）。記録: `docs/design/explicit-transaction.md`「#4236 の記録」。
+- 対象外: 中断の掃引・キャッシュ再利用・入口・wire・変異確認は #4236 に残す。
+
+### Issue #4235: matview を道連れにする CASCADE の後の参照の固定（SQL-80）
+
+- 変更: テストのみ。本番コードの変更なし。
+- テスト: engine の `sql4235_rewind`・`sql4235_tenants`・`sql4235_entries`・`sql4235_cancel`・`sql4235_cache_reuse`、wire-server の `sql4235_txn_matview_cascade_entries`。記録: `docs/design/explicit-transaction.md`「#4235 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 消えた matview の索引名への書き込みは #4237、残る拒否の受理は #3533（#3703）。
+
+### Issue #4237: CASCADE で消えた matview の索引名への書き込みの SQLSTATE の実測と固定（SQL-80）
+
+- 変更: テストのみ。実測で比較対象・明示 Tx・暗黙 Tx・拡張クエリとも `42P01` と一致したため、本番コードの変更なし。
+- テスト: engine の `sql4237_index_name_writes`・`sql4237_tenants`（部品 `sql4237_common`）。記録: `docs/design/explicit-transaction.md`「#4237 の実装記録」。PG17 の実機照合は未実施。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 生きている索引名への `COPY ... FROM` の PG17 との差（受け皿は未起票）。残る拒否の受理は #3533（#3703）。
+
 ### Issue #4232: データ変更 CTE の副文のトリガが書いた表の遅延 FK を Tx の終端で検査する（TABLE-17・TABLE-45・SQL-63 のポインタ）
 
 - 変更: `core.rs` のデータ変更 CTE の腕が `TriggerWrittenTablesScope` を張り、副文のトリガが書いた表を `mark_written` する。これで `INITIALLY DEFERRED` の FK は COMMIT で `23503`・Tx ごと巻き戻し、即時制約は従来どおり文末に検査する。
 - テスト: engine の `sql4232_dm_cte_deferred_fk`（束ね先 `sql_t40_up`。autocommit・明示 Tx・DDL 済みの Tx × 簡易・拡張、3 テナント）。変異確認は腕を外すと 3 件が落ちる。記録: `docs/design/explicit-transaction.md`「#4232 の実装記録」。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
-- 対象外: `SET CONSTRAINTS` は非対応のまま（`42601`。`foreign-key.md` の D14。受け皿の Issue は起票待ち）。
+- 対象外: `SET CONSTRAINTS` は非対応のまま（`42601`。`foreign-key.md` の D14。受け皿は #4242）。

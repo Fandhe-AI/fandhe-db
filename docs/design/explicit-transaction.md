@@ -6400,6 +6400,52 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **確認のみ**: `core.rs` の SEQUENCE の存在判定のコメント（#3702。重ね見の区間では write txn を正とする）は実装と一致しており変更しない。`ROLLBACK TO` の水位の復元と `dropped` の挙動は本番コードを変えないため、既存の savepoint のテストで足りる。
 - **対象外**: 残る形の受理は #3533（SCHEMA 配下の CASCADE が matview に届く形は #3703）。PG17 の実機照合は未実施。
 
+## #4236 の記録（DDL 済みの Tx の RENAME COLUMN・DROP SEQUENCE・道連れ DROP TABLE・自動名の取り直しの後の参照のテスト。テストのみ。SQL-80 のポインタ。親 #3533）
+
+- 本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。比較対象は同じ DDL を autocommit で先に確定させた世界で、絶対値（SQLSTATE・値）も併せて固定する。
+- `sql4236_rename_column_deps`: CHECK・生成列・DEFAULT（`nextval` を含む）・式索引・部分索引・外部キーが新しい列名で働き、旧い列名が `42703`。ポリシーが参照する列の改名は autocommit と同じ `0A000`（意図的な拒否）で、参照しない列の改名は受理される。
+- `sql4236_rename_column_tenants`: 未確定の改名・ROLLBACK の後は bob・carol の応答が変わらず、COMMIT の後は全員が新しい列名を読む。応答に他テナント名が出ない。
+- `sql4236_sequence_followups`: 消した名前は `42P01`（存在の判定が権限より先）、残る SEQUENCE は USAGE の無い主体だけ `42501`。`search_path` の `public`・SCHEMA の解決。範囲外の採番（`2200H`・CYCLE・負の INCREMENT・`setval` の `22003`）。
+- `sql4236_owned_and_retake`: 道連れ DROP の後の `search_path` 解決（USAGE の無い主体を含む）。消した表のポリシー・RLS が取り直した表に効かない。
+- 既存テストで足りる軸: DROP SEQUENCE の中断は `drop_sequence_in_txn_checkpoints_each_fire_and_leave_nothing`、世代の再利用（道連れ DROP TABLE）は `generation_reuse_does_not_leak_after_rollback`、旧 GRANT は `sql3785_matrix`。
+- 対象外: 中断の掃引・世代キャッシュの再利用・入口（拡張クエリ・COPY）・wire-server の psql 形・変異確認・トリガ（SCHEMA 配下の形は #3533 のまま閉じている）は本 PR で固定していない。受け皿は #4236（open）。
+
+## #4235 の実装記録
+
+matview を道連れにする `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE`（SQL-80 のポインタ。親 #3533。受理は #3786）の後の参照を、5 つの軸で固定した（テストのみ。本番コードの変更なし）。世界は `sql3786_matrix` と同形（`sql4235_common`）で、比較対象は同じ DDL を autocommit で確定させた世界。
+
+| 軸 | テスト | 固定した内容 |
+| -- | ------ | ------------ |
+| 巻き戻し | `sql4235_rewind` | `ROLLBACK` で道連れの matview・ビュー・表が戻る。`ROLLBACK TO` の 3 点で消えた側・書き込みの有無が期待どおり。積み直し後の COMMIT がオラクルと一致 |
+| テナント | `sql4235_tenants` | 他テナントの行の有無で alice の応答が変わらない・名前を含まない。未確定の消去は 3 テナントから見えない。COMMIT 後は全テナント同じ扱い。他テナントの SCHEMA の同名オブジェクトは存在を漏らさない |
+| 入口 | `sql4235_entries`・wire の `sql4235_txn_matview_cascade_entries` | 簡易・暗黙 Tx・`COPY`・EXPLAIN・拡張クエリ・psql 形の受理と拒否。DDL の前に Bind した portal は固定文言の `0A000`（`intentional`）。SCHEMA 配下の CASCADE が matview に届く形は `0A000`（`tracked: #3703`） |
+| 中断 | `sql4235_cancel` | 確認点・poll・期限切れの掃引（`57014`・`Failed`・`ROLLBACK TO` で復帰・部分適用なし・再送一致・確定後がオラクルと一致） |
+| 世代キャッシュ | `sql4235_cache_reuse` | ROLLBACK・COMMIT・中断の後に世代番号が再利用されても、Tx 内の内容が別セッション・他テナントへ返らない |
+
+- **較正（確認点, poll）**: `DROP VIEW v CASCADE`・`DROP VIEW dep CASCADE` は (0, 0)（期限切れでも中断されない。確認点の追加は #3533 の受け皿）、`DROP TABLE t CASCADE` は (94, 2)。後続の生存側の参照は `SELECT ... FROM mvu` (4, 1)・`INSERT` (4, 1)・`UPDATE` (7, 1)・`DELETE` (8, 1)・`EXPLAIN` (2, 1)・`TRUNCATE` (10, 2)。変更ログ強制有効時は確認点を下限で比べる。
+- **束ねた根拠**: 位置は回数で決め時計を読まないため `sql_t40_up` に置く。
+- **除外**: 消えた matview の索引名への書き込みの SQLSTATE は #4237。HNSW のキャッシュは opt-in のため対象外。拡張クエリの `COPY` は既存の `sql4046` が固定する。`INSERT ... SELECT FROM <matview>` と `EXPLAIN` の matview は matview 自体の制約で拒否されるため、オラクルとの一致だけを見る。
+- **対象外**: 残る拒否の受理は #3533（SCHEMA 配下は #3703）。PG17 の実機照合は未実施。
+
+## #4237 の実装記録（CASCADE で消えた matview の索引名への書き込みの SQLSTATE。SQL-80 のポインタ。親 #3533）
+
+- 結論: 実測の結果、修正は不要だった。本番コードの変更なし。応答をテストで固定した（`sql4237_index_name_writes`・`sql4237_tenants`。部品は `sql4237_common`。束ね先 `sql_t40_up`）。
+- 世界: `sql4235` と同形に、matview へ UNIQUE 索引（`mv_uidx`）と通常索引（`mvv_idx`・`mvd_idx`・生存側の `mvu_idx`）を足した。比較対象は同じ DDL を autocommit で先に確定させた世界。
+- 実測（3 形 `DROP VIEW v CASCADE`・`DROP VIEW dep CASCADE`・`DROP TABLE t CASCADE` × `INSERT`・`UPDATE`・`DELETE`・`DELETE ... WHERE`・`COPY ... FROM STDIN`・`EXPLAIN` 付き DML。比較対象・明示 Tx・暗黙 Tx は全件一致）:
+
+| 対象 | DML・`EXPLAIN` DML | `COPY ... FROM` | 終端 |
+| ---- | ------------------ | --------------- | ---- |
+| 消えた matview の索引名 | `42P01`（`undefined table: <名>`） | `42P01` | `ABORT` |
+| 生きている matview の索引名（`mvu_idx`） | `42809` | `42P01` | `ABORT` |
+
+- 拡張クエリ（CASCADE の後の Parse または Bind）: 消えた索引名は `42P01`、`mvu_idx` は `42809`。
+- `ROLLBACK TO`: CASCADE より前の savepoint へ戻すと索引が復活し `42809` に戻る。CASCADE の後の savepoint へ戻しても `42P01` のまま。
+- テナント: 他テナントの行・SCHEMA の同名 matview・索引の有無で応答は変わらず、テナント名を含まない。未コミットの間は bob・carol・別セッションとも `42809`、COMMIT 後は 3 テナントとも比較対象と同じ `42P01`。
+- 変異確認: 簡易クエリ・拡張クエリの種別補正（`reclassify_dropped_index_name`）へ probe を渡さないようにすると、絶対値の 3 テストが落ちる。
+- PG17 との照合: 実機照合は未実施。PG の既知の挙動（存在しない関係への DML・COPY は `42P01`、生きている索引への DML は `42809`）と一致する見込みだが、一致を確認したとは書かない。
+- 既知の差（本 Issue の対象外）: 生きている索引名への `COPY ... FROM` は autocommit の時点でこちらが `42P01`、PG17 は `42809` の見込み。DDL 済みの Tx に固有ではない。受け皿は未起票（起票にはユーザー承認が要る）。
+- 測っていない形: 同じ Tx で作った matview に索引を張ってから CASCADE で消す形。
+
 ## #4232 の実装記録（データ変更 CTE の副文のトリガが書いた表の遅延 FK を Tx の終端で検査する。TABLE-17・TABLE-45・SQL-63 のポインタ）
 
 - **原因**: 単独の INSERT・UPDATE・DELETE・MERGE の腕は `TriggerWrittenTablesScope` を張り、トリガが書いた表を `mark_written` して COMMIT 時の遅延 FK 検査へ載せる。データ変更 CTE の腕（`core.rs` の `ParsedSql::DataModifyingCte`）だけが張っておらず、`record` が `false` を返して `settle_trigger_written_tables` が文末に即時検査していた。拒否側に倒れる（fail-closed）が、`DEFERRABLE INITIALLY DEFERRED` の FK を COMMIT まで遅延する挙動と食い違っていた。
@@ -6409,4 +6455,4 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **変異確認**: 腕の `TriggerWrittenTablesScope` を外すと、新設テスト 5 件のうち 3 件（遅延が COMMIT まで効く 2 件と 3 テナント）が落ちる。残る 2 件（即時制約・`SET CONSTRAINTS` の非対応）は腕の有無に依らない固定である。
 - **テスト**: `sql4232_dm_cte_deferred_fk.rs`（束ね先 `sql_t40_up`）。トリガの時点（BEFORE・AFTER）× 副文の形（INSERT・UPDATE・DELETE）× 経路（autocommit・明示 Tx・DDL 済みの Tx × 簡易・拡張）で、遅延（COMMIT で `23503`・親行を COMMIT 前に足せば確定）・即時（`NOT DEFERRABLE`・`INITIALLY IMMEDIATE` は文末）・`SET CONSTRAINTS` の `42601` を固定する。3 テナントでは、bob だけが親行を持つ世界でも alice の結果が alice だけの世界と一致し、応答に他テナントの名前が出ない。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
-- **対象外**: `SET CONSTRAINTS` の実装（受け皿の Issue は起票待ち）。
+- **対象外**: `SET CONSTRAINTS` の実装（受け皿は #4242）。
