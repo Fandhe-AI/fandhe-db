@@ -197,7 +197,7 @@
 | FK の参照アクションが、該当イベントのトリガを持つ子表に及ぶ形 | 子表の ROW トリガは子行ごとに発火（Issue #3284。親にトリガが無くても。NoSQL の単一行／述語形 `update`・`delete` も同じ経路で発火する。`constraint/referential_triggers.rs`）。結線の無い経路（結合形の RETURNING 付き・分割実行・UPSERT の `DO UPDATE`・NoSQL の `RETURNING`／分割実行／UPSERT・生の行 API）と、子表の FOR EACH STATEMENT トリガは `0A000` |
 | `COPY ... FROM STDIN`（永続表） | 結線（#3281）。セッション入口 `commit_copy_in_txn_in_session` だけが主体の写しと通過証を渡す。セッションなしの公開入口（`commit_copy_in`・ダンプ復元）は `0A000` のまま |
 | NoSQL（HTTP）表層の `insert`・単一行／述語形の `update`・`delete`（Issue #3282） | 結線済み。入口が `Some(&runtime.bind(self))` と発火元の主体の写し（`TriggerSubjectScope`）を渡す。`RETURNING` 付き・分割実行・UPSERT は未結線で `0A000`（SQL 表層の `RETURNING` 付きは Issue #3192 で結線済み） |
-| ビュー経由の書き込み | 初版はガードにより `0A000`。結線は追跡候補（データ変更 CTE の副文は共有のフォーム関数を通って発火する。#3968 の実測） |
+| ビュー経由の書き込み | 初版はガードにより `0A000`。トリガ本体からのビュー書き込みは Issue #4228 で結線済み（`plpgsql-subset.md`）。それ以外は追跡候補（データ変更 CTE の副文は共有のフォーム関数を通って発火する。#3968 の実測） |
 | `ALTER TABLE` による行の書き換え・CTAS・マテリアライズドビューの更新 | 発火しない（PG と同じ。ガード対象外と明示） |
 
 - UPSERT の順序（PG と同じ）: INSERT の BEFORE ROW を呼んでから衝突を判定し、衝突すれば

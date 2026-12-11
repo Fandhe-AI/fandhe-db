@@ -178,6 +178,8 @@ mod sql4153_trigger_rejections;
 mod sql4154_acl_catalog_followers;
 mod sql4154_common;
 mod sql4208_column_acl_after_drop;
+mod sql4228_tenants;
+mod sql4228_trigger_body_view_write;
 mod sql4231_cache_reuse;
 mod sql4231_cancel;
 mod sql4231_common;
