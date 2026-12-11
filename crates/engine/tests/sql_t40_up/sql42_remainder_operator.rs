@@ -232,20 +232,15 @@ fn unsupported_operand_types_are_42883() {
     }
 }
 
-/// 小数リテラルの剰余は f64 の fmod（`0.3 % 0.1` が約 0.1）へ流さず fail-closed で拒否する（0A000）。
-/// 未対応分で、受け皿 #3534 で追跡する。
-///
-/// tracked: #3534
+/// 小数リテラルの剰余は f64 の fmod（`0.3 % 0.1` が約 0.1）へ流さず numeric の剰余で評価する（Issue #3559）。
+/// 値・型・scale の網羅は `sql42_remainder_numeric_literal.rs`。
 #[test]
-fn decimal_literal_remainder_is_rejected_not_approximated() {
+fn decimal_literal_remainder_uses_numeric() {
     let (core, ctx, _g) = setup();
-    for sql in [
-        "SELECT 0.3 % 0.1",
-        "SELECT 7.5 % 2",
-        "SELECT n FROM t WHERE 0.3 % 0.1 = 0",
-    ] {
-        assert_eq!(code(&core, &ctx, sql), "0A000", "{sql}");
+    for sql in ["SELECT 0.3 % 0.1", "SELECT 7.5 % 2"] {
+        run(&core, &ctx, sql);
     }
+    run(&core, &ctx, "SELECT n FROM t WHERE 0.3 % 0.1 = 0");
 }
 
 #[test]

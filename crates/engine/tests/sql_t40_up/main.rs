@@ -327,6 +327,7 @@ mod sql42_projection_alias;
 mod sql42_projection_infix_expr;
 mod sql42_projection_result_types;
 mod sql42_remainder_contexts;
+mod sql42_remainder_numeric_literal;
 mod sql42_remainder_operator;
 mod sql42_set_op_expr_projection;
 mod sql42_text_concat_operator;

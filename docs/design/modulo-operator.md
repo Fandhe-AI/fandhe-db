@@ -18,4 +18,6 @@ SQL-42 の項）。本書は、`sql42_remainder_operator.rs` のテストが固�
 | ベクトル型の列に対する `%`（`embedding % 2`） | `42883` | 同上 | `%` はベクトルに対する定義が無く、fail-closed のまま拒否する。PostgreSQL 17 との比較はしていない（根拠にしない） |
 
 - PostgreSQL 17 の確認は、公式の `postgres:17` コンテナで同じ形の文を実行した（使い捨て・資格情報なし）。確認したのは real・double precision・integer・text に限る
-- 上の表以外の形（numeric・BIGINT の範囲検査など）の SQLSTATE は本書では断定しない。小数リテラルの剰余はこの例外で、期待値は `0A000` に固定される（`decimal_literal_remainder_is_rejected_not_approximated`）。これは未対応分で、受け皿 Issue #3534 を `tracked:` 注記で指しており、意図的な拒否ではないため根拠はここに書かない
+- 小数リテラル（`7.5`・`1e3`・int8 を超える整数）を被演算子にした `%` は、PostgreSQL 17 と同じく numeric の剰余で評価する（Issue #3559。`7.5 % 2` は `1.5`、`0.3 % 0.1` は `0.0`、`10 % 3.00` は `1.00`。符号は被除数、scale は両辺の大きい方。f64 の fmod は経由しない）。ゼロ除算は `22012`。相手の被演算子は整数と証明できる式だけを通し、`r % 1.5`・`1.5 % d` は PostgreSQL 17 にも `numeric % float` が無いため `42883`（`intentional:`）。`WHERE`・`CHECK` の `= 0` 等の比較は `NumericCompare`（`cmp_exact`）で丸めなく行う。比較の相手は小数リテラルの剰余・数値リテラル・整数式に限る。
+- 小数リテラルの剰余で残る未対応は fail-closed で、受け皿は Issue #3534。剰余の結果をさらに算術・`CASE`・`COALESCE`・関数引数へ渡す形、numeric 型との組、`parse_literal_exact` の範囲を超えるリテラルは `0A000`。38 桁を超える中間値と 2^53 を超える整数被演算子は `22003`（PostgreSQL は値を返すが近似しない）。結果列のメタは既存の約束 numeric(38,16) で、PostgreSQL の typmod（-1）とは異なる。テストは `sql42_remainder_numeric_literal.rs`。
+- 上の表以外の形（numeric・BIGINT の範囲検査など）の SQLSTATE は本書では断定しない。
