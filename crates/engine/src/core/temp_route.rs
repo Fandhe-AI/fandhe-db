@@ -594,11 +594,10 @@ impl EngineCore {
             crate::sql::policy_applicability::RowSecurityScope::enter(session.row_security());
         let Some(target) = batch.temp.clone() else {
             let was_idle = txn.status() == TransactionStatus::Idle;
-            // 移行済み表への `id` 省略 COPY（TABLE-24・Issue #1700）は所有 SEQUENCE から採番するため、
-            // INSERT 文と同じ採番文脈（アロケータとセッションの `currval` 状態）を張る。
-            // 省略しない COPY には張らない（従来の挙動を変えない。セッションなしの公開入口
-            // `commit_copy_in_txn` は明示 txn で採番文脈が無く `0A000` で fail-closed になる）。
-            let _sequence_scope = batch.bounds.iter().any(|b| b.id_omitted).then(|| {
+            // `id` 省略の COPY（TABLE-24・Issue #1700）と `DEFAULT nextval` の列の省略（Issue #3762）は
+            // 書き込み段が採番するため、INSERT 文と同じ採番文脈（アロケータとセッションの `currval` 状態）を
+            // 張る。印の無い COPY には張らない。
+            let _sequence_scope = batch.has_sequence_marks().then(|| {
                 crate::sql::sequence_scope::SequenceScope::enter(
                     Arc::clone(self.storage.sequence_allocator()),
                     session.sequences_handle(),
@@ -619,6 +618,14 @@ impl EngineCore {
             }
             return Ok(outcome);
         };
+        // 一時表は採番を持たない（定義時に `DEFAULT nextval` を拒否済み。多層防御で印があれば拒否する）。
+        if batch.has_sequence_marks() {
+            return Err(
+                crate::sql::allowlist::SqlSurfaceError::FeatureNotSupported {
+                    detail: "nextval is not supported for temporary tables".to_string(),
+                },
+            );
+        }
         match txn.status() {
             TransactionStatus::Failed => Err(txn.take_failed_error()),
             TransactionStatus::Idle => {

@@ -3711,3 +3711,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 関数・`DO` は `classify` が単独形の採番関数を受理し、トリガ関数は窓口の専用メソッドで外側の write txn へ書く。採番状態の書き込み印で、表を書かない本体でも write txn を確定する。設計: `docs/design/plpgsql-subset.md`「Issue #3763 追記」。
 - 検証: `sql3763_body_sequence`（関数・`DO`・明示 Tx・閉じた形・開き直し後の永続・3 テナント）、`sql3742_txn_restart_numbering_entries` の受理側への書き換え。PG17 の実機照合は未実施（未検証）。
 - 対象外: 式位置・`currval`・数値変数の `setval` の受理は #4211。
+
+### Issue #3762: DEFAULT nextval の列を省いた COPY FROM STDIN で採番する（TABLE-24・SQL-80 のポインタ）
+
+- 内容: 束縛段の拒否を外し、確定時の書き込み段が行の順に採番する。セッションなしの確定入口は `begin_copy` 時の ACL 主体で SEQUENCE の権限を検査する。受信時のバイト計上を確定時に揃えた。設計: `sequence-namespace-and-ledger.md`「Issue #3762 実装記録」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3762_copy_default_nextval`（全形・RESTART・setval・台帳・失敗・権限・3 テナント）、wire の `wire_sql3762_copy_default_nextval`、`crash-test-sequence` の `*-copy` モード。PG17.11 の絶対値は手動の psql 実測。
+- 対象外: 失敗時の払い出し個数と、トリガ本体が同じ SEQUENCE を採番する場合の順序の PG17 との差（対応しない。設計記録の既知の差の表）。`pg17_compare.py` の COPY 指示子は未実装。

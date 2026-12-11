@@ -16,6 +16,8 @@
 //! 段（サブコマンド名の接尾辞で選ぶ）:
 //! - `*-identity`（TABLE-24）: `mig_rows (n BIGINT, via TEXT)` を作って開き直し（移行で所有 SEQUENCE が付く）、`id` 省略 INSERT の採番を検証する。
 //!   `n` が 1..=行数で連続し、`n` の順に `id` が狭義単調増加すること。`finish-identity` は再送の `23505`・内容違いの `22023` と `max + 1` を確かめる。
+//! - `*-copy`（TABLE-24・SQL-80）: `copy_rows (n BIGINT DEFAULT nextval(..), via TEXT)` へ `n` を省いた `COPY FROM STDIN`（1 文 3 行）を書く。
+//!   行 id が 1..=行数で連続し、`n` が id の順に狭義単調増加、`via` の 3 行組が全か無か。`finish-copy` は再送 `23505`・内容違い `22023`・`max + 1`。
 //! - `*-do`（SQL-68・RLS-10）: `DO` を偶数 k は autocommit、奇数 k は明示 Tx + 証人 `do_w` への `USING OPERATION_ID 'do-<k>'` INSERT で書く。
 //!   k ごとに `do_a`・`do_b` が全か無か、適用済みの k が 0 からの連続、奇数 k で台帳・証人・本体が一致、第 2 テナントが不変。
 //! - `*-trigger`・`*-generated`・`*-savepoint`（`write-savepoint-pause` を含む）は `mod trigger_fire`・`mod generated`・`mod savepoint` のドキュメントコメントを参照。
@@ -68,7 +70,8 @@ fn main() {
                  verify-identity|finish-identity|self-check-identity|write-do|verify-do|finish-do|\
                  self-check-do|write-trigger|verify-trigger|finish-trigger|self-check-trigger|write-savepoint|verify-savepoint|finish-savepoint|\
                  self-check-savepoint|write-savepoint-pause|write-generated|verify-generated|\
-                 finish-generated|self-check-generated> <db_path> [stage]"
+                 finish-generated|self-check-generated|write-copy|verify-copy|finish-copy|\
+                 self-check-copy> <db_path> [stage]"
             );
             std::process::exit(2);
         }
@@ -95,6 +98,10 @@ fn main() {
         "finish-savepoint" => report(savepoint::finish_inner(&path)),
         "self-check-savepoint" => savepoint::run_self_check(&path),
         "write-savepoint-pause" => run_write_savepoint_pause(&path, stage.as_deref()),
+        "write-copy" => run_write_copy(&path),
+        "verify-copy" => report(copy_default::verify_inner(&path)),
+        "finish-copy" => report(copy_default::finish_inner(&path)),
+        "self-check-copy" => copy_default::run_self_check(&path),
         "write-generated" => run_write_generated(&path),
         "verify-generated" => report(generated::verify_inner(&path)),
         "finish-generated" => report(generated::finish_inner(&path)),
@@ -2635,5 +2642,320 @@ fn run_write_generated(path: &str) -> i32 {
             eprintln!("ERROR: {reason}");
             1
         }
+    }
+}
+
+fn run_write_copy(path: &str) -> i32 {
+    match copy_default::write_inner(path) {
+        Ok(()) => 0,
+        Err(reason) => {
+            eprintln!("ERROR: {reason}");
+            1
+        }
+    }
+}
+
+/// Issue #3762（TABLE-24・SQL-80）の `DEFAULT nextval` の列を省いた COPY の段（`*-copy` サブコマンド）。
+/// 1 文 `K` 行の COPY が全か無かで永続化され、採番値が id の順に狭義単調増加することを SIGKILL 後に検証する。
+mod copy_default {
+    use super::*;
+    use engine::core::CopyPlan;
+
+    const COPY_TABLE: &str = "copy_rows";
+    const COPY_SEQ: &str = "crash_copy_seq";
+    /// 1 文の行数。
+    const K: u64 = 3;
+
+    /// `(id, n, via)`。
+    type Row = (u64, i64, String);
+
+    fn open_ready(path: &str) -> Result<EngineCore, String> {
+        let core = open_core(path)?;
+        let ctx = tenant_ctx()?;
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        for sql in [
+            format!("CREATE SEQUENCE {COPY_SEQ}"),
+            format!("CREATE TABLE {COPY_TABLE} (n BIGINT DEFAULT nextval('{COPY_SEQ}'), via TEXT)"),
+        ] {
+            match core.execute_sql_in_session_legacy(&ctx, &mut session, &sql) {
+                Ok(_) => {}
+                Err(e) if is_already_exists(&e) => {}
+                Err(e) => return Err(format!("ddl failed ({sql}): {e}")),
+            }
+        }
+        Ok(core)
+    }
+
+    fn stmt(first: u64) -> String {
+        format!("COPY {COPY_TABLE} (id, via) FROM STDIN USING OPERATION_ID 'copy-{first}'")
+    }
+
+    fn data(first: u64, via: &str) -> String {
+        (0..K).map(|i| format!("{}\t{via}\n", first + i)).collect()
+    }
+
+    /// COPY を開始→投入→確定する（wire-server の CopyIn 完了処理と同じ呼び出し順）。
+    fn run_copy<'e>(
+        core: &'e EngineCore,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut engine::sql::transaction::SessionTransaction<'e>,
+        sql: &str,
+        data: &str,
+    ) -> Result<u64, SqlSurfaceError> {
+        let CopyPlan::From(mut cs) = core.begin_copy_in_txn(ctx, session, txn, sql)? else {
+            return Err(SqlSurfaceError::Internal {
+                detail: "expected COPY FROM plan".to_string(),
+            });
+        };
+        cs.feed(data.as_bytes())?;
+        let batch = cs.finish()?;
+        core.commit_copy_in_txn_in_session(ctx, session, txn, batch)
+            .map(|o| o.rows_affected)
+    }
+
+    fn read_rows(core: &EngineCore, ctx: &PolicyContext) -> Result<Vec<Row>, String> {
+        let result = core
+            .execute_sql(
+                ctx,
+                &format!("SELECT id, n, via FROM {COPY_TABLE} LIMIT {SCAN_LIMIT}"),
+            )
+            .map_err(|e| format!("scan failed: {e}"))?;
+        if result.rows.len() as u64 >= SCAN_LIMIT {
+            return Err("row count reached this tool's scan limit".to_string());
+        }
+        let mut rows = Vec::new();
+        for row in &result.rows {
+            let n = match row.cells.get(1) {
+                Some(Cell::SignedInteger(n)) => *n,
+                other => return Err(format!("unexpected n cell for id={}: {other:?}", row.id)),
+            };
+            let via = match row.cells.get(2) {
+                Some(Cell::Text(v)) => v.clone(),
+                other => return Err(format!("unexpected via cell for id={}: {other:?}", row.id)),
+            };
+            rows.push((row.id, n, via));
+        }
+        rows.sort_unstable_by_key(|r| r.0);
+        Ok(rows)
+    }
+
+    /// id 連続・`n` の狭義単調増加（1 以上）。
+    fn check_order(rows: &[Row]) -> Result<(), String> {
+        if rows.is_empty() {
+            return Err("no rows found".to_string());
+        }
+        let mut prev = 0i64;
+        for (index, (id, n, _)) in rows.iter().enumerate() {
+            if *id != index as u64 + 1 {
+                return Err(format!(
+                    "id gap or duplicate: expected={} actual={id}",
+                    index + 1
+                ));
+            }
+            if *n < 1 || *n <= prev {
+                return Err(format!(
+                    "n is not strictly increasing in id order: id={id} n={n} previous={prev}"
+                ));
+            }
+            prev = *n;
+        }
+        Ok(())
+    }
+
+    /// オラクル本体。戻り値は `(行数, 最大の n)`。3 行組（`via` が同じ）が欠けていれば部分適用として拒否する。
+    pub(super) fn check_rows(rows: &[Row]) -> Result<(u64, i64), String> {
+        check_order(rows)?;
+        if !(rows.len() as u64).is_multiple_of(K) {
+            return Err(format!(
+                "row count {} is not a statement boundary",
+                rows.len()
+            ));
+        }
+        for (g, chunk) in rows.chunks(K as usize).enumerate() {
+            let first = g as u64 * K + 1;
+            let want = format!("copy-{first}");
+            if chunk.iter().any(|r| r.2 != want) {
+                return Err(format!(
+                    "statement group starting at id={first} is partial or mixed"
+                ));
+            }
+        }
+        let max = rows.last().map_or(0, |r| r.1);
+        Ok((rows.len() as u64, max))
+    }
+
+    fn verify_with(core: &EngineCore, ctx: &PolicyContext) -> Result<(u64, i64), String> {
+        check_rows(&read_rows(core, ctx)?)
+    }
+
+    pub(super) fn verify_inner(path: &str) -> Result<(u64, i64), String> {
+        let core = open_core(path)?;
+        verify_with(&core, &tenant_ctx()?)
+    }
+
+    pub(super) fn write_inner(path: &str) -> Result<(), String> {
+        let core = open_ready(path)?;
+        let ctx = tenant_ctx()?;
+        let existing = read_rows(&core, &ctx)?;
+        let mut first = existing.len() as u64 + 1;
+        let stdout = std::io::stdout();
+        let mut handle = stdout.lock();
+        for stmt_idx in 0..MAX_ROWS {
+            let mut session = SessionState::default();
+            let mut txn = core.new_session_transaction();
+            if stmt_idx % ROLLBACK_EVERY == 0 {
+                // 払い出し値をメモリ上で永続値より先行させる（ログ専用）。
+                let probe_first = 1_000_000_000 + first;
+                let _ = core.execute_sql_in_txn(&ctx, &mut session, &mut txn, "BEGIN");
+                run_copy(
+                    &core,
+                    &ctx,
+                    &mut session,
+                    &mut txn,
+                    &stmt(probe_first),
+                    &data(probe_first, "rolledback"),
+                )
+                .map_err(|e| format!("rollback probe failed: {e}"))?;
+                core.execute_sql_in_txn(&ctx, &mut session, &mut txn, "ROLLBACK")
+                    .map_err(|e| format!("rollback failed: {e}"))?;
+                writeln!(handle, "ROLLEDBACK first={probe_first}")
+                    .map_err(|e| format!("stdout write failed: {e}"))?;
+            }
+            let mut session = SessionState::default();
+            let mut txn = core.new_session_transaction();
+            run_copy(
+                &core,
+                &ctx,
+                &mut session,
+                &mut txn,
+                &stmt(first),
+                &data(first, &format!("copy-{first}")),
+            )
+            .map_err(|e| format!("copy failed at first={first}: {e}"))?;
+            let total = first + K - 1;
+            let max = read_rows(&core, &ctx)?.last().map_or(0, |r| r.1);
+            writeln!(handle, "COMMITTED op=copy-{first} rows={total} n={max}")
+                .map_err(|e| format!("stdout write failed: {e}"))?;
+            handle
+                .flush()
+                .map_err(|e| format!("stdout flush failed: {e}"))?;
+            first = total + 1;
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_inner(path: &str) -> Result<(u64, i64), String> {
+        let core = open_core(path)?;
+        let ctx = tenant_ctx()?;
+        let (rows, max) = verify_with(&core, &ctx)?;
+        let first = rows - K + 1;
+        let run = |via: &str| {
+            let mut session = SessionState::default();
+            let mut txn = core.new_session_transaction();
+            run_copy(
+                &core,
+                &ctx,
+                &mut session,
+                &mut txn,
+                &stmt(first),
+                &data(first, via),
+            )
+        };
+        // (i) 同じ op・同じ内容の再送は台帳が拒否し、表も採番位置も変えない。
+        match run(&format!("copy-{first}")) {
+            Err(e) if e.wire_code() == "23505" => {}
+            other => return Err(format!("resend was not rejected with 23505: {other:?}")),
+        }
+        if verify_with(&core, &ctx)? != (rows, max) {
+            return Err("resend changed the table".to_string());
+        }
+        // (ii) 内容違いの再送は 22023。
+        match run("changed") {
+            Err(e) if e.wire_code() == "22023" => {}
+            other => {
+                return Err(format!(
+                    "mismatch probe was not rejected with 22023: {other:?}"
+                ))
+            }
+        }
+        // (iii) 新しい 1 行の採番値はちょうど max + 1（拒否が値を消費していない）。
+        let id = rows + 1;
+        let mut session = SessionState::default();
+        let mut txn = core.new_session_transaction();
+        run_copy(
+            &core,
+            &ctx,
+            &mut session,
+            &mut txn,
+            &format!(
+                "COPY {COPY_TABLE} (id, via) FROM STDIN USING OPERATION_ID 'copy-finish-{id}'"
+            ),
+            &format!("{id}\tfinish\n"),
+        )
+        .map_err(|e| format!("finish copy failed: {e}"))?;
+        let after = read_rows(&core, &ctx)?;
+        check_order(&after)?;
+        let new_n = after.last().map_or(0, |r| r.1);
+        if new_n != max + 1 {
+            return Err(format!(
+                "next value is {new_n}, expected {} (a rejected COPY consumed a value)",
+                max + 1
+            ));
+        }
+        Ok((after.len() as u64, new_n))
+    }
+
+    pub(super) fn run_self_check(_path: &str) -> i32 {
+        match self_check_inner() {
+            Ok(()) => {
+                println!("SELF-CHECK ok=true");
+                0
+            }
+            Err(reason) => {
+                println!("SELF-CHECK ok=false reason={reason}");
+                1
+            }
+        }
+    }
+
+    fn self_check_inner() -> Result<(), String> {
+        let g = |first: u64, n0: i64| -> Vec<Row> {
+            (0..K)
+                .map(|i| (first + i, n0 + i as i64, format!("copy-{first}")))
+                .collect()
+        };
+        let good: Vec<Row> = [g(1, 1), g(4, 4)].concat();
+        if check_rows(&good) != Ok((6, 6)) {
+            return Err("oracle rejected a valid sequence".to_string());
+        }
+        let mut missing_group = g(1, 1);
+        missing_group.extend(g(7, 4));
+        let mut duplicate = g(1, 1);
+        duplicate.extend(g(1, 4));
+        let mut reversed = g(1, 4);
+        reversed.extend(g(4, 1));
+        let mut partial = g(1, 1);
+        partial.truncate(2);
+        let mut mixed = g(1, 1);
+        mixed[1].2 = "copy-9".to_string();
+        let mut null_like = g(1, 1);
+        null_like[0].1 = 0;
+        let bad: [(&str, Vec<Row>); 6] = [
+            ("missing group", missing_group),
+            ("duplicate id", duplicate),
+            ("reversed n", reversed),
+            ("partial group", partial),
+            ("mixed group", mixed),
+            ("n below start", null_like),
+        ];
+        for (label, rows) in &bad {
+            if check_rows(rows).is_ok() {
+                return Err(format!("oracle accepted a bad sequence: {label}"));
+            }
+        }
+        Ok(())
     }
 }
