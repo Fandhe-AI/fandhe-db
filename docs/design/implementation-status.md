@@ -3689,3 +3689,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: `testdata/fetch_move_main_parity.md` を新設し、採取コミット（4fe153f7）・現在のコードから作らない禁止・採取用の一時テストと手順・照合記録を置いた。`motion_parity` の doc comment は契約と記録への参照に縮めた。TSV の内容・依存・`unsafe`・CI 構成の変更なし。
 - 検証: 4fe153f7 を実際にビルドして 3712 行を採取し、`cut -f1,2` との diff が空（全行一致）。`motion_parity` の既存テスト。
 - 対象外: TSV の内容の変更。採取の自動化（スクリプト・make ターゲット）。
+
+### Issue #4228: トリガ関数の本体からビューへの INSERT・UPDATE・DELETE を受理する（TABLE-43・TABLE-45・SQL-68・SQL-80・RLS-10 のポインタ）
+
+- 内容: `core/plpgsql_trigger_host.rs` に `ViewInsert`／`ViewUpdate`／`ViewDelete` の腕と `execute_trigger_view_*` を足し、`run_view_write` の枠で基表形へ書き換えて既存の `execute_trigger_*` へ流す。DDL を積んだ Tx は重ね見の `body_view_writes`（`sql/txn_overlay.rs`）で、セッション経路より狭い条件のときだけ受理する。`core.rs` に `prepare_view_insert` を切り出した（挙動不変）。設計は `plpgsql-subset.md` の「Issue #4228 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql4228_trigger_body_view_write`（autocommit・明示 Tx の DDL 前後・COMMIT／ROLLBACK のオラクル一致、閉じる形、`WITH CHECK OPTION`、`EXCEPTION`）、`sql4228_tenants`（3 テナント・束縛ロール）、`sql3974_rejections` の受理側への書き換え。
+- 対象外: 本体の `nextval`・`setval`（#3763）。INSTEAD OF つきビューへの本体からの書き込み（対応しない。理由は設計記録）。
+

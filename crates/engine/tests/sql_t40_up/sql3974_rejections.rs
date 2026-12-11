@@ -90,9 +90,9 @@ fn unwired_ddl_keeps_view_writes_closed() {
     }
 }
 
-// tracked: #4228
+// Issue #4228 で受理側へ変えた。本体のビュー書き込みは DDL の有無によらず同じ結果になる（詳細は `sql4228_*`）。
 #[test]
-fn trigger_bodies_cannot_write_through_a_view_after_ddl() {
+fn trigger_bodies_write_through_a_view_after_ddl() {
     let w = built(
         "r3974-body",
         &[
@@ -108,17 +108,20 @@ fn trigger_bodies_cannot_write_through_a_view_after_ddl() {
         &mut operator("alice"),
         &["INSERT INTO s.t (id, body) VALUES (1, 'x')"],
     );
-    // トリガ本体のビュー書き込みは DDL の有無によらず拒否される（本体は印の無い解析で、許可リストが閉じる）。
-    assert!(plain[1].starts_with("0A000"), "{plain:?}");
+    assert!(plain[1].starts_with("Insert"), "{plain:?}");
     let out = script(
         &w,
         "alice",
         &mut operator("alice"),
-        &[ADD_COLUMN, "INSERT INTO s.t (id, body) VALUES (2, 'y')"],
+        &[
+            ADD_COLUMN,
+            "INSERT INTO s.t (id, body) VALUES (2, 'y')",
+            "COMMIT",
+        ],
     );
     assert_eq!(out[2], plain[1], "{out:?}");
     assert_eq!(
         read(&w, "alice", "SELECT id FROM u ORDER BY id"),
-        "ROWS [1;2;3]"
+        "ROWS [1;2;3;40]"
     );
 }

@@ -51,6 +51,9 @@ struct Overlay {
     view_reads_open: bool,
     /// 開いた区間でビュー・matview の定義を実際に返したか（形の判定が使う）。
     view_expanded: bool,
+    /// この Tx の状態で、トリガ関数の本体からのビュー書き込みを受理してよいか（[`view_write_after_ddl_allowed`]）。
+    /// 簡易クエリの通常の文の入口だけが真にしうる。他の入口は偽（閉じる側）。
+    body_view_writes: bool,
 }
 
 /// ビュー読み取りを開いた区間でのビュー定義の引き方。
@@ -257,9 +260,18 @@ impl TxnCatalogOverlayScope {
         session: &SessionState,
         sql: &str,
     ) -> Result<Option<Self>, SqlSurfaceError> {
-        Self::enter_with(storage, txn, path_active_of(session), true, || {
+        let mut scope = Self::enter_with(storage, txn, path_active_of(session), true, || {
             statement_may_reference_relations(sql)
-        })
+        })?;
+        if scope.is_some() {
+            let allowed = view_write_after_ddl_allowed(txn);
+            OVERLAY.with(|cell| {
+                if let Some(o) = cell.borrow_mut().as_mut() {
+                    o.body_view_writes = allowed;
+                }
+            });
+        }
+        Ok(scope.take())
     }
 
     /// COPY FROM の確定（CopyDone 後の書き込み区間。Issue #3719）用の版。確定処理はセッションを受け取らないため、
@@ -354,6 +366,7 @@ impl TxnCatalogOverlayScope {
                 may_lose_views,
                 view_reads_open: false,
                 view_expanded: false,
+                body_view_writes: false,
             })
         });
         Ok(Some(Self { prev }))
@@ -400,6 +413,25 @@ fn changed_view_definitions(
         matviews.insert(key, matview.map(|d| d.columns));
     }
     Ok((views, matviews, true))
+}
+
+/// DDL を積んだ Tx で、トリガ関数の本体からのビュー書き込みを受理してよいか。簡易クエリの
+/// ビュー書き込み（`core/txn_ddl.rs` の `check_post_ddl_statement`）が受理する Tx の状態より狭い側に固定する
+/// （名前を消す DDL・SCHEMA の DDL・保護対象 DDL の印のどれかがあれば偽。fail-closed）。
+fn view_write_after_ddl_allowed(txn: &SessionTransaction<'_>) -> bool {
+    !txn.ddl_removed()
+        && !txn.ddl_schema_changed()
+        && !txn.ddl_schema_relations_dropped()
+        && txn.guarded_marks().is_empty()
+}
+
+/// 重ね見の区間（DDL を積んだ Tx の文）で、トリガ関数の本体からのビュー書き込みを受理してよいか。
+/// 重ね見が無い（autocommit・DDL なしの Tx）ときは真（制約は無い）。
+pub(crate) fn body_view_writes_allowed(storage: &Storage) -> bool {
+    OVERLAY.with(|cell| match cell.borrow().as_ref() {
+        Some(o) if o.storage_addr == addr_of(storage) => o.body_view_writes,
+        _ => true,
+    })
 }
 
 /// セッションの `search_path` が SCHEMA の解決を走らせうるか（非表の関係の走査の要否の判定材料）。

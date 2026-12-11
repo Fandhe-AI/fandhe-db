@@ -1096,8 +1096,8 @@ pub(super) fn check_post_ddl_statement(
         // `_ => false` で拒否したまま（データ変更 CTE は Issue #3967 で下の腕が受理する）。
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => !removed,
         // Issue #3974（SQL-80・TABLE-43 のポインタ）: ビューへの `INSERT`・`UPDATE`・`DELETE` は、解析を重ね見の区間で検査した
-        // 文（`post_ddl_checked`）だけ簡易クエリで受理する。実行は共有 write txn を読む。印の無い文（PL/pgSQL 本体・区間外の
-        // 解析）は閉じたまま（受け皿は #3533）。INSTEAD OF つきビューへの書き込みは別経路で固定文言の `0A000` に閉じる（受け皿は #3533）。
+        // 文（`post_ddl_checked`）だけ簡易クエリで受理する。実行は共有 write txn を読む。印の無い文（セッション内の PL/pgSQL 本体・区間外の
+        // 解析。トリガ関数の本体は Issue #4228 で、重ね見の `body_view_writes`〔`sql::txn_overlay`〕が別に判定する）は閉じたまま（受け皿は #3533）。INSTEAD OF つきビューへの書き込みは別経路で固定文言の `0A000` に閉じる（受け皿は #3533）。
         ParsedSql::ViewInsert(v) => {
             !removed && !schema_changed && !temp_routed && v.post_ddl_checked()
         }

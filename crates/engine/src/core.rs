@@ -23409,6 +23409,28 @@ impl EngineCore {
         Err(SqlSurfaceError::LockNotAvailable)
     }
 
+    /// ビューへの `INSERT` の書き換えと基表スキーマの取得（セッション経路・トリガ本体が共有する）。
+    fn prepare_view_insert(
+        snap: &crate::sql::view_write_scope::ViewWriteSrc<'_>,
+        stmt: &crate::sql::allowlist::ValidatedViewInsert,
+    ) -> Result<
+        (
+            crate::sql::view_insert::RewrittenViewInsert,
+            crate::catalog::TableSchema,
+        ),
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        use crate::sql::allowlist::SqlSurfaceError;
+        let rewritten = crate::sql::view_insert::rewrite_view_insert(snap, stmt)?;
+        let schema = snap
+            .table_schema(&rewritten.insert.table_name)
+            .map_err(|e| match e {
+                CatalogError::TableNotFound(name) => SqlSurfaceError::UndefinedTable { name },
+                other => crate::catalog::table_lookup_error(other),
+            })?;
+        Ok((rewritten, schema))
+    }
+
     /// ビューへの `INSERT`（TABLE-43・Issue #1671）の実行本体。autocommit 腕・明示トランザクション腕
     /// から呼ばれる。現在のカタログでビューを基表形の INSERT へ書き換え
     /// （[`crate::sql::view_insert::rewrite_view_insert`]）、既存の基表 INSERT 経路
@@ -23424,22 +23446,10 @@ impl EngineCore {
         instead_of_guard: Option<crate::sql::view_write_scope::InsteadOfGuard>,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<(crate::sql::SqlOutcome, String), crate::sql::allowlist::SqlSurfaceError> {
-        use crate::sql::allowlist::SqlSurfaceError;
         self.run_view_write(
             stmt.view_name(),
             writer,
-            |snap| {
-                let rewritten = crate::sql::view_insert::rewrite_view_insert(snap, stmt)?;
-                let schema =
-                    snap.table_schema(&rewritten.insert.table_name)
-                        .map_err(|e| match e {
-                            CatalogError::TableNotFound(name) => {
-                                SqlSurfaceError::UndefinedTable { name }
-                            }
-                            other => crate::catalog::table_lookup_error(other),
-                        })?;
-                Ok((rewritten, schema))
-            },
+            |snap| Self::prepare_view_insert(snap, stmt),
             |(rewritten, _)| rewritten.insert.table_name.clone(),
             |(rewritten, _)| rewritten.check_predicates.clone(),
             |(rewritten, schema)| {
