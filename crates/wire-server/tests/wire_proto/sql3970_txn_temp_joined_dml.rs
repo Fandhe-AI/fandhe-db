@@ -251,7 +251,13 @@ fn ext_parse(stream: &mut TcpStream, name: &str, sql: &str) {
 }
 
 /// Bind・Describe(P)・Execute・Sync を送り、DataRow の件数・コマンドタグ・`ReadyForQuery`（`T`）を確かめる。
-fn bind_execute(stream: &mut TcpStream, statement: &str, returning: bool, rows: usize, tag: &str) {
+fn bind_execute(
+    stream: &mut TcpStream,
+    statement: &str,
+    returning: bool,
+    expected_rows: &[&str],
+    tag: &str,
+) {
     send_length_prefixed_message(stream, b'B', &bind_body("", statement));
     send_describe(stream, b'P', "");
     send_execute_portal(stream);
@@ -269,10 +275,13 @@ fn bind_execute(stream: &mut TcpStream, statement: &str, returning: bool, rows: 
         let (kind, _) = read_message(stream);
         assert_eq!(kind, b'n', "NoData: {statement}");
     }
-    for _ in 0..rows {
-        let (kind, _) = read_message(stream);
+    let mut actual_rows = Vec::new();
+    for _ in 0..expected_rows.len() {
+        let (kind, body) = read_message(stream);
         assert_eq!(kind, b'D', "DataRow: {statement}");
+        actual_rows.push(decode_row(&body));
     }
+    assert_eq!(actual_rows, expected_rows, "DataRow values: {statement}");
     assert_eq!(read_command_complete(stream), tag, "{statement}");
     assert_eq!(read_ready_for_query_status(stream), b'T', "{statement}");
 }
@@ -291,7 +300,7 @@ fn extended_temp_joined_dml_after_ddl_reports_exact_tags_and_rows() {
     send_sync(&mut alice);
     assert_eq!(read_ready_for_query_status(&mut alice), b'T');
     expect_tag(&mut alice, DDL, "ALTER TABLE", b'T');
-    bind_execute(&mut alice, "s_upd", true, 2, "UPDATE 2");
+    bind_execute(&mut alice, "s_upd", true, &["1,x", "2,y"], "UPDATE 2");
     assert_eq!(
         rows_of(&mut alice, b'T'),
         ["1,x", "2,y", "3,alice-c"],
@@ -299,7 +308,7 @@ fn extended_temp_joined_dml_after_ddl_reports_exact_tags_and_rows() {
     );
     // DDL の後に Parse した文。
     ext_parse(&mut alice, "", DEL);
-    bind_execute(&mut alice, "", false, 0, "DELETE 2");
+    bind_execute(&mut alice, "", false, &[], "DELETE 2");
     assert_eq!(rows_of(&mut alice, b'T'), ["3,alice-c"], "after delete");
     assert_others_untouched(&mut bob, &mut carol);
     expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');

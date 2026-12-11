@@ -76,7 +76,7 @@ fn recover<'a>(
     assert_eq!(probes(w, s, t), baseline, "{what}: after resend rollback");
 }
 
-/// 1 つの世界で、確認点の N 回目・poll の N 回目・期限切れのそれぞれで `MERGE` を中断し、各位置の観測を返す。
+/// 1 つの世界で、確認点の N 回目・poll の N 回目・期限切れのそれぞれで `stmt`（`UPDATE ... FROM`・`DELETE ... USING`）を中断し、各位置の観測を返す。
 /// `ddl_in_tx` が偽なら DDL を先に確定させた基準の世界。
 fn sweep(
     stmt: &str,
@@ -128,6 +128,7 @@ fn sweep(
         let step = (checks / 10).max(1);
         let mut v: Vec<u32> = (0..checks).step_by(step as usize).collect();
         v.extend([checks.saturating_sub(2), checks.saturating_sub(1)]);
+        v.sort_unstable();
         v.dedup();
         v
     } else {
