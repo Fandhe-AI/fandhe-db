@@ -3729,3 +3729,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: `check_body_aggregate` が `FILTER` 内の副問い合わせの表を共有の relation 一覧へ足す。`DROP TABLE`／`DROP VIEW` の RESTRICT・CASCADE、作成時の存在検査（`42P01`）、循環検査、`RENAME` 等の保守ゲートに波及する。設計: `create-view.md`「Issue #3645 追記」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql3645_view_filter_dependency`（各述語形・GROUP BY・複数項目・CASCADE・ビュー・無関係な DROP・不在の表・列挙できない形）、`select_privilege_tests` の不在の表の形を作成時拒否へ移した。
 - 対象外: 参照されない CTE 定義の中の `FILTER` 副問い合わせの表（受け皿の open Issue は未確定）。
+
+### Issue #3638: マテビューが参照する表の RENAME TO の拒否コードを固定する（TABLE-38 のポインタ）
+
+- 内容: `XX000` への落ち込みは #3597 で解消済み。本 Issue で拒否の文言に依存オブジェクトの名前を含めないことをテストで固定し、`DependentViewsExist` の経路を棚卸しした（production コードの変更なし）。設計: `alter-table-rename-table.md`「Issue #3638 追記」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 検証: `sql3552_txn_matview_interplay::matview_dependent_alter_refusal_does_not_name_the_dependent`（自動コミット・明示 Tx）、`alter_error_mappings_pin_user_reachable_variants_and_keep_internal_ones_xx000`。
+- 対象外: マテビュー定義の改名への追随（受け皿の open Issue は未確定）。
