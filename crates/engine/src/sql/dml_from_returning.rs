@@ -372,36 +372,30 @@ fn source_input_name(k: usize) -> String {
     format!("\u{0}retsrc{k}")
 }
 
-/// 束縛エラーの文言に合成名が混ざっていれば、利用者が書いた列名へ戻す。戻しても NUL が残るときは
-/// 固定文言へ丸める（合成名を結果へ漏らさない。fail-closed）。
-fn scrub_synthetic_names(err: SqlSurfaceError, user_names: &[String]) -> SqlSurfaceError {
-    if !err.to_string().contains('\0') {
-        return err;
-    }
+/// 束縛エラーの文言に混ざった合成名を、`names`（合成名と利用者が書いた列名の対）で利用者の名前へ戻す。
+/// 対に無い合成名は固定語へ丸める（合成名を結果へ漏らさない。fail-closed）。変換は
+/// [`SqlSurfaceError::map_text`] で行い、どの variant でも元の SQLSTATE を保つ。
+fn scrub_synthetic_names(err: SqlSurfaceError, names: &[(String, String)]) -> SqlSurfaceError {
+    const PREFIX: &str = "\u{0}retsrc";
     let fix = |text: &str| {
         let mut out = text.to_string();
         // 添字の大きい名前から置き換える（`retsrc1` が `retsrc10` の接頭辞になるため）。
-        for (k, name) in user_names.iter().enumerate().rev() {
-            out = out.replace(&source_input_name(k), name);
+        let mut sorted: Vec<&(String, String)> = names.iter().collect();
+        sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| b.0.cmp(&a.0)));
+        for (synthetic, user) in sorted {
+            out = out.replace(synthetic.as_str(), user);
         }
-        out
+        // 対に無い合成名（NUL＋接頭辞＋添字）は固定語へ丸める。
+        while let Some(pos) = out.find(PREFIX) {
+            let digits = out[pos + PREFIX.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .count();
+            out.replace_range(pos..pos + PREFIX.len() + digits, "column");
+        }
+        out.replace('\0', "")
     };
-    let fixed = match &err {
-        SqlSurfaceError::UnsupportedSyntax { detail } => {
-            Some(SqlSurfaceError::unsupported(fix(detail)))
-        }
-        SqlSurfaceError::InvalidInput { detail } => {
-            Some(SqlSurfaceError::invalid_input(fix(detail)))
-        }
-        SqlSurfaceError::FeatureNotSupported { detail } => {
-            Some(SqlSurfaceError::feature_not_supported(fix(detail)))
-        }
-        _ => None,
-    };
-    match fixed {
-        Some(e) if !e.to_string().contains('\0') => e,
-        _ => SqlSurfaceError::unsupported("invalid RETURNING expression"),
-    }
+    err.map_text(&fix)
 }
 
 /// 式項目 1 つを束縛する。参照は同じスコープで解決し（`42P01`・`42702`・`42703`）、対象表の列だけなら
@@ -426,6 +420,8 @@ fn bind_expr_item(
         .first()
         .ok_or_else(|| bug("target relation missing"))?;
     let user_names: Vec<String> = refs.iter().map(|r| r.name().to_string()).collect();
+    // 合成名（累積添字 k）と利用者が書いた列名の対。エラー文言を戻すのに使う。
+    let mut synthetic_names: Vec<(String, String)> = Vec::new();
     let uses_source = resolved.iter().any(|r| r.relation() != 0);
     if uses_source && source_first {
         return Err(SqlSurfaceError::feature_not_supported(
@@ -433,7 +429,7 @@ fn bind_expr_item(
         ));
     }
     let mut names = Vec::with_capacity(resolved.len());
-    for r in &resolved {
+    for (r, user_name) in resolved.iter().zip(&user_names) {
         if r.relation() == 0 {
             names.push(crate::sql::dml_from::target_slot_name(r, target_schema)?);
             continue;
@@ -477,6 +473,7 @@ fn bind_expr_item(
                 k
             }
         };
+        synthetic_names.push((source_input_name(k), user_name.clone()));
         names.push(source_input_name(k));
     }
     let mapped = crate::sql::dml_from::restore_set_refs(expr, &names);
@@ -498,7 +495,7 @@ fn bind_expr_item(
             alias,
         }]);
     let mut bound = crate::sql::parser::bind_returning_with_udfs(Some(&projection), schema, udfs)
-        .map_err(|e| scrub_synthetic_names(e, &user_names))?
+        .map_err(|e| scrub_synthetic_names(e, &synthetic_names))?
         .ok_or_else(|| bug("expression item not bound"))?;
     let (Some(projected), None) = (bound.pop(), bound.pop()) else {
         return Err(bug("expression item bound to an unexpected column count"));
@@ -1253,16 +1250,39 @@ mod tests {
         )
         .expect_err("type error");
         assert!(!err.to_string().contains('\0'), "{err}");
+        // 対象表の列が source 列より先に出る式でも、合成名は source 側の利用者名へ戻る（誤置換・NUL 残りなし）。
+        let err = bind_from_returning(
+            &ret(vec![call_item(
+                "abs",
+                vec![
+                    ColumnRef::qualified("a", "x"),
+                    ColumnRef::qualified("b", "y"),
+                ],
+                None,
+            )]),
+            &scope,
+        )
+        .expect_err("arity error");
+        assert!(!err.to_string().contains('\0'), "{err}");
         let scrubbed = scrub_synthetic_names(
             SqlSurfaceError::unsupported(format!("bad {}", source_input_name(0))),
-            &["y".to_string()],
+            &[(source_input_name(0), "y".to_string())],
         );
         assert!(scrubbed.to_string().contains("bad y"), "{scrubbed}");
         let fallback = scrub_synthetic_names(
             SqlSurfaceError::unsupported(format!("bad {}", source_input_name(3))),
-            &["y".to_string()],
+            &[(source_input_name(0), "y".to_string())],
         );
         assert!(!fallback.to_string().contains('\0'));
+        // 添字が対に無い・variant が 3 種以外でも SQLSTATE を保つ。
+        let mismatch = scrub_synthetic_names(
+            SqlSurfaceError::DatatypeMismatch {
+                detail: format!("bad {}", source_input_name(1)),
+            },
+            &[(source_input_name(1), "y".to_string())],
+        );
+        assert_eq!(mismatch.wire_code(), "42804");
+        assert!(mismatch.to_string().contains("bad y"), "{mismatch}");
     }
 
     /// 式が読む source のセルは位置確定後に評価へ渡り、NULL は NULL のまま伝わる。位置未確定は `XX000`。
