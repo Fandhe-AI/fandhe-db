@@ -16851,7 +16851,7 @@ impl<'a> Parser<'a> {
             if self.peek_contextual_keyword("COLUMN") {
                 self.advance();
                 let column_name = self.expect_ident()?;
-                reject_reserved_alter_column_name(&column_name)?;
+                reject_reserved_alter_column_name_except_id(&column_name)?;
                 let behavior = self.parse_optional_drop_behavior();
                 return Ok(ParsedAlterTableShape::DropColumn {
                     table_name,
@@ -16879,7 +16879,12 @@ impl<'a> Parser<'a> {
             self.advance();
             self.expect_contextual_keyword("COLUMN")?;
             let column_name = self.expect_ident()?;
-            reject_reserved_alter_column_name(&column_name)?;
+            if !column_name.eq_ignore_ascii_case("id") {
+                reject_reserved_alter_column_name(&column_name)?;
+            } else if !self.alter_column_is_type_change() {
+                // `id` は `TYPE`／`SET DATA TYPE` だけ受理する（採番方式の表の通常列。それ以外は従来どおり）。
+                return Err(reserved_column_error(&column_name));
+            }
             // IDENTITY 列の変更（`ADD GENERATED`・`SET GENERATED`・`DROP IDENTITY`・`RESTART`・
             // `SET <SEQUENCE オプション>`。TABLE-24・Issue #1695）は未対応。黙って `42601` にせず
             // `0A000` で明示する（fail-closed。カタログを見ない判定のため存在オラクルにならない）。
@@ -22722,6 +22727,13 @@ impl Parser<'_> {
                 }
             }
         }
+    }
+
+    /// `ALTER COLUMN <col>` の直後が `TYPE` または `SET DATA TYPE` か（トークンは消費しない）。
+    fn alter_column_is_type_change(&self) -> bool {
+        self.peek_contextual_keyword("TYPE")
+            || (self.peek_contextual_keyword("SET")
+                && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("DATA")))
     }
 
     /// `ALTER COLUMN <col>` 直後が IDENTITY 列の操作（`ADD GENERATED`／`SET GENERATED`／
@@ -32592,14 +32604,22 @@ pub(crate) fn validate_truncate_tokens(
     })
 }
 
-/// `DROP COLUMN`／`ALTER COLUMN TYPE` の対象列名が予約列名（`id`／`tenant_id`／
+/// `DROP COLUMN`／`ALTER COLUMN` の対象列名が予約列名（`id`／`tenant_id`／
 /// `visibility`／`check`／`constraint`。ASCII 大文字小文字無視）なら `42601`
 /// （Issue #1167）。`ADD COLUMN` と同じ判定で、カタログを照会しないため権限
 /// ゲートより前に置いても存在オラクルにならない。engine 側の保護列判定
 /// （`ProtectedColumn`）は大文字小文字を区別するため、表層で吸収する。
 fn reject_reserved_alter_column_name(column_name: &str) -> Result<(), SqlSurfaceError> {
-    if column_name.eq_ignore_ascii_case("id")
-        || column_name.eq_ignore_ascii_case("tenant_id")
+    if column_name.eq_ignore_ascii_case("id") {
+        return Err(reserved_column_error(column_name));
+    }
+    reject_reserved_alter_column_name_except_id(column_name)
+}
+
+/// [`reject_reserved_alter_column_name`] から `id` を除いた版。`id` が疑似列かは表の方式で決まるため、
+/// 判定は実行段（`sql::ddl`）とカタログ層が行う。
+fn reject_reserved_alter_column_name_except_id(column_name: &str) -> Result<(), SqlSurfaceError> {
+    if column_name.eq_ignore_ascii_case("tenant_id")
         || column_name.eq_ignore_ascii_case("visibility")
         || column_name.eq_ignore_ascii_case("check")
         || column_name.eq_ignore_ascii_case("constraint")
@@ -32611,21 +32631,24 @@ fn reject_reserved_alter_column_name(column_name: &str) -> Result<(), SqlSurface
     Ok(())
 }
 
+fn reserved_column_error(column_name: &str) -> SqlSurfaceError {
+    SqlSurfaceError::unsupported(format!("column name {column_name:?} is reserved"))
+}
+
 /// `RENAME COLUMN` の改名元・改名先が予約名なら拒否する（Issue #1619）。内部列
-/// （`id`／`tenant_id`／`visibility`。ASCII 大文字小文字無視）は TABLE-38 に従い
+/// （`tenant_id`／`visibility`。ASCII 大文字小文字無視。`id` は表の方式で実行段が判定する）は TABLE-38 に従い
 /// `42703`（利用者列としては存在しない扱い）、キーワード衝突名（`check`／
 /// `constraint`）は `42601`。カタログを照会しないため権限ゲートより前に置いても
 /// 存在オラクルにならない。
 fn reject_reserved_rename_column_name(column_name: &str) -> Result<(), SqlSurfaceError> {
-    if column_name.eq_ignore_ascii_case("id")
-        || column_name.eq_ignore_ascii_case("tenant_id")
+    if column_name.eq_ignore_ascii_case("tenant_id")
         || column_name.eq_ignore_ascii_case("visibility")
     {
         return Err(SqlSurfaceError::UndefinedColumn {
             name: column_name.to_string(),
         });
     }
-    reject_reserved_alter_column_name(column_name)
+    reject_reserved_alter_column_name_except_id(column_name)
 }
 
 /// `ALTER TABLE` 文（`ADD COLUMN`／`ADD [CONSTRAINT] UNIQUE`／
