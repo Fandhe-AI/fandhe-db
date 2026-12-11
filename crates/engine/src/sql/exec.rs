@@ -2630,8 +2630,8 @@ pub(crate) fn execute_statement_with_cache_observed(
     // Issue #2043: 密側（NULL 行除外後）の返却 id 検証用の多重集合。provider へ実際に渡した候補
     // （`dense_slots`、無ければ全スロット）に限定する。疎側・hybrid の可視集合は
     // 全スロット（`slot_ids`）のまま保持する。
-    // Issue #3220: `slot_ids` が実際に 0..n の恒等列で `dense_slots` が無いときだけ HashMap を
-    // 作らず O(1) 判定にする（mask で絞った kept・NULL 行除外は従来の多重集合へ倒す）。
+    // Issue #3220・#3586: 恒等列・狭義昇順の列（mask の kept・NULL 行除外）は HashMap を作らず
+    // 判定する。確かめられない列だけ従来の多重集合へ倒す。
     let dense_id_counts = core::SearchedIds::from_ids_checked(&slot_ids, dense_slots.as_deref());
     let has_null_rows = arena.null_row_count() != 0;
     // 静的には HNSW 適格だったのに実行時の NULL 行で外れた縮退は、`EXPLAIN ANALYZE` の観測へ
