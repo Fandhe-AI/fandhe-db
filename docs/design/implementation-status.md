@@ -3633,3 +3633,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `core::searched_ids_tests::sorted_variants_selected_and_fallback_to_counts`・`sorted_variants_match_hashmap_for_all_short_sequences`、`rls::tests::duplicate_slot_provider_result_is_rejected`（既存の範囲外拒否テストと併せて固定）。
 - 計測: 微小コストのみ（`docs/design/hybrid-rrf-latency-breakdown.md` の「Issue #3586」節）。経路全体の A/B は未検証。
 - 対象外: text_eval の `words`・`candidates` 詰め直し、`SearchTimeFilter`・`VisibleIdSet::Set`（理由は同節。受け皿の Issue は未起票）。
+
+### Issue #3584: Mac mini の A/B 計測スクリプトの負荷の検査とビルド先の排他（#3226・#3301 の追跡）
+
+- 変更: `bench-data/mac-mini-ab-3226/` の `run_all.sh`・`build_stash.sh`・`make_summary.sh` と `NOTES.md`。本番コード・依存・CI 構成の変更なし。計測済みのデータ・`summarize-output.md` は変えていない（再生成で差分なし）。
+- 内容: 負荷の取得失敗・書式不正・記録失敗では、計測を始めず（または run を確定せず）非 0 で止まる。`BENCH_ROUNDS` は 10 進で扱う。同じ `BENCH_TARGET` の退避は `mkdir` ロックで排他する。冒頭のペア数は検証済みの値から作る。
+- 検証: docker の bash 3.2.57 でスタブ（sysctl・uptime・python）により確認。macOS の `/bin/bash` では未確認。
+- 対象外: `scan-harness-ab-3541/run_round.sh` にある同じ形の `stamp` と `load1` の問題（受け皿の Issue は未起票・承認待ち）。
