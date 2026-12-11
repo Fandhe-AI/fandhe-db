@@ -474,12 +474,18 @@ pub(crate) fn insert_omitted_delimiter(
     };
     // 引用付き識別子は字句解析で `Ident` に潰れるため、位置情報つきの再解析で判定する。
     // 再解析の失敗・トークン数の不一致（`$` の扱いの差）は補わない。
-    let Ok((relexed, quoted)) = crate::sql::lexer::tokenize_with_params_quoted(sql) else {
-        return tokens;
+    // 二重引用符が無ければ引用付きの名前は存在しないため、再解析を省く。
+    let quoted = if sql.as_bytes().contains(&b'"') {
+        let Ok((relexed, quoted)) = crate::sql::lexer::tokenize_with_params_quoted(sql) else {
+            return tokens;
+        };
+        if relexed.len() != tokens.len() {
+            return tokens;
+        }
+        quoted
+    } else {
+        Vec::new()
     };
-    if relexed.len() != tokens.len() {
-        return tokens;
-    }
     let end = crate::sql::lexer::strip_one_trailing_semicolon(&tokens).len();
     let Some(at) = end.checked_sub(1).filter(|at| *at > 0) else {
         return tokens;
@@ -2851,7 +2857,7 @@ mod tests {
 /// 各文を公開の字句解析→構文検証へ渡した結果（SQLSTATE とエラー文言を含む。例: `ERR 42601 <文言>`）を採取する。
 /// 「本実装の結果」は [`outcome`] で求めて 3 列の TSV に書き出す。本実装の結果が main と食い違ってよいのは、
 /// 区切り語を省いただけの形の受理（main が `42601`。引用付き識別子を含む形を含む）だけで、エラー文言を含む他の全行は
-/// main と完全に一致する（最終版は 3712 行で確認済み）。
+/// main と完全に一致する。
 #[cfg(test)]
 mod motion_parity {
     use super::*;
@@ -3314,7 +3320,7 @@ mod motion_parity {
             if got != now {
                 mismatches.push(format!("{sql}: got {got} want {now}"));
             }
-            // 逆向きの基準: 引用付き識別子を含まない省略形（コメント除去後）は、`FROM` を補った形の
+            // 逆向きの基準: 区切り語を省いた形（引用付き識別子を含む形も含む）は、`FROM` を補った形の
             // 結果と必ず一致する。補った形が受理されるのに本実装が拒否してよいのは、名前が引用なしの
             // `IN` のとき（区切り語を省いた位置では `IN` は名前にならない）だけ。
             if let Ok(public) = lex(&sql) {
