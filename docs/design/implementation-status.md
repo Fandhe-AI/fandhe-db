@@ -3659,3 +3659,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `catalog::privilege::tests`（根・ビュー・matview の下・`unnest` の到達と定義変更での指紋の変化、表定義を読まないこと、`CorruptSchema` の形）、`core::select_privilege_tests`（SQL の DDL での到達・作成時の `Resolved` の依存先との一致・作成後の `ADD COLUMN`）、`sql::cursor_recheck::tests`（宣言の成功と内側の表の変更での失効 `55000`）。
 - 集計 `FILTER` 内の受理されない副問い合わせの拒否は、意図的な拒否として残す（設計記録 D4。理由つき）。
 - 対象外: 作成経路の字句走査（`lateral_body_relations`。存在確認・`DROP TABLE` の `2BP01`）を構文解析へ置き換えること（本 Issue は指紋の閉包だけ。受け皿の Issue は未起票・承認待ち）。
+
+### Issue #3558: DISTINCT ON を CTE の本文・JOIN・集合演算・派生表・FROM なしの文で受理する（#3534 の追跡。SQL-25 のポインタ）
+
+- 変更: セッション最上位の 5 つの入口で `SELECT DISTINCT ON` を受理し、重複排除を実行段まで運ぶ。検証は最上位と共有の `parse_distinct_on_shape`・`check_distinct_on_prefix`・`finalize_distinct_on` に分け、先頭一致の規則本体を `distinct::check_prefix_keys`・`effective_order_plan` へ総称化した。CTE 本文・派生表は `CteBodyTail::distinct_on` を持つ tail 付き本文（具体化経路）、集合演算の枝は通常の広域取得の構築経路、JOIN は構文段の ON キーと束縛段の共有解決器と実行段の `dedup_sorted_prefix`、FROM なしは定数式 SELECT。`EXPLAIN` と評価後射影形の層・LATERAL の再評価は `0A000`。依存・unsafe・公開 API の変更なし。設計記録は `select-distinct-on.md` §7。
+- テスト: `sql_t01_39/sql25_distinct_on_contexts.rs`（5 入口・3 テナント・独立オラクル・対照 DB・上限・SQLSTATE の同一性）、`sql::allowlist::tests`・`sql::distinct::tests`・`sql::join::residual::dedup_tests`。`distinct_on_in_unsupported_contexts_stays_rejected` は受理側の固定へ更新し、残る拒否は `distinct_on_remaining_contexts_stay_rejected`（`tracked: #3534`）に分けた。
+- PG17 照合: `scripts/pg17_compare/distinct_on/`（`postgres:17.11`）。受理形・`42P10`・`42703` は一致し、差は本実装が拒否する形だけ（`select-distinct-on.md` §7）。
+- 対象外（受け皿 #3534）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN・集合演算の FROM なし定数枝・FROM なしの `ORDER BY` と式の ON キー・CTE 本文のビュー越しの未知列の先行判定・他の入口（ビュー本文・CTAS・カーソル・`INSERT ... SELECT`・`COPY`・サブクエリ内側・`EXPLAIN`）。

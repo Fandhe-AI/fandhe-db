@@ -1,6 +1,6 @@
 # SELECT DISTINCT ON の構文解析と ORDER BY 先頭一致の検証
 
-- ステータス: 実装記録（Issue #3260・#3261・#3262。親 #3259）
+- ステータス: 実装記録（Issue #3260・#3261・#3262・#3558。親 #3259・#3534）
 - 対応ビヘイビア: SQL-25 のポインタ（`docs/spec/04-behavior/sql-surface.md`）。spec 本文は転記しない
 - 依存・unsafe の変更なし
 
@@ -8,7 +8,7 @@
 
 Issue #3260 は構文解析・個数上限・`ORDER BY` 先頭一致の検証、#3261 は行を返す実行段（ソート後重複排除）を担う。`ORDER BY` なしの決定性の固定・`sort-determinism-check` への登録・RLS 越境の網羅試験は #3262 が担う（§6）。
 
-整合した文は、セッション最上位の入口に限り受理して行を返す（§5）。それ以外の入口と未対応の形は、通常の広域取得として黙って実行せず `0A000` で fail-closed に拒否する（重複排除を黙って落とした結果を返さない）。
+整合した文は、セッション最上位の入口に限り受理して行を返す（§5。Issue #3558 で CTE 本文・JOIN・集合演算の枝・派生表・FROM なしの文を加えた。§7）。それ以外の入口と未対応の形は、通常の広域取得として黙って実行せず `0A000` で fail-closed に拒否する（重複排除を黙って落とした結果を返さない）。
 
 ## 2. 判定順序
 
@@ -23,7 +23,7 @@ Issue #3260 は構文解析・個数上限・`ORDER BY` 先頭一致の検証、
 
 - 集計・`GROUP BY`・`HAVING`・ウィンドウ・距離順位付け・`USING PLAN`・投影のスカラーサブクエリとの併用は `0A000`
 - 検出位置は共有の検証経路 `validate_select_statement`。Parse／Describe・ビュー本文・カーソル等の入口は同じ分類になる
-- CTE 本文・WITH 主クエリは `parse_distinct_shape` 冒頭で `0A000`。JOIN・集合演算・派生表・FROM なしは従来どおり拒否のまま（#3259）
+- WITH 主クエリは `parse_distinct_shape` 冒頭で `0A000`（#3534）。CTE 本文・JOIN・集合演算の枝・派生表・FROM なしは §7 で受理する
 - 列名 `on` は `DISTINCT` 直後でも、3 番目のトークンが `(` でなければ従来の経路で解釈する
 
 ## 3. 先頭一致の規則
@@ -36,11 +36,14 @@ PostgreSQL と同じ。`ORDER BY` キーを先頭から見て、`ON` 集合に�
 
 ## 4. 既知の差と引き継ぎ
 
-- 未知列: PostgreSQL は未知列を `42P10` より先に判定する。本実装は、先頭一致を拒否する直前に限り、実テーブルの列集合で ON 式・`ORDER BY` キーの裸の列参照を照合して `42703` を先に返す（もともとエラーになる経路で SQLSTATE が変わるだけ）。整合した文の未知列は束縛段の `42703`。ビュー越し・式の内側の列参照は先行判定の対象外で、この場合だけ `42P10` が先に出る（受け皿 #3259）
+- 未知列: PostgreSQL は未知列を `42P10` より先に判定する。本実装は、先頭一致を拒否する直前に限り、実テーブルの列集合で ON 式・`ORDER BY` キーの裸の列参照を照合して `42703` を先に返す（もともとエラーになる経路で SQLSTATE が変わるだけ）。整合した文の未知列は束縛段の `42703`。ビュー越し・CTE 本文・集合演算の枝のビュー越し・式の内側の列参照は先行判定の対象外で、この場合だけ `42P10` が先に出る（受け皿 #3534）
 - 実効ソートキー数の上限: ON キーと `ORDER BY` の合計（重複除く）が `MAX_SCALAR_ORDER_KEYS`（8）を超えると `54000`。PostgreSQL にはこの上限がない（受け皿 #3259）
 - `INTERVAL` 型の ON キーは `0A000`（グループ同一性の規則が未確定。`GROUP BY`／`DISTINCT` と同じ扱い）（受け皿 #3259）
 - `ORDER BY` なしの決定性の固定・`sort-determinism-check` への登録・RLS 越境の網羅試験: §6（Issue #3262 で完了）
-- JOIN・集合演算・派生表・CTE・サブクエリ内側・評価後射影形ビュー・カーソル・`COPY`・`INSERT ... SELECT`・CTAS・ビュー本文・`EXPLAIN` 文脈の DISTINCT ON: #3259
+- 受理していない入口（受け皿 #3534）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN（CTE・派生表を入力にする JOIN）・集合演算の FROM なし定数枝・FROM なしの文の `ORDER BY` と式の ON キー・LATERAL 内側
+- 受理しない入口（挙動を変えない）: サブクエリ内側・評価後射影形ビュー・カーソル・`COPY`・`INSERT ... SELECT`・CTAS・ビュー本文・`EXPLAIN` 文脈の DISTINCT ON（#3259）
+- 集合演算の括弧付きの枝は、`DISTINCT ON` でなくても `LIMIT` が必須（`42601`）。PostgreSQL は `LIMIT` なしの括弧付き枝を受理する。先頭一致の不一致は `LIMIT` の検査より先に `42P10` で報告する
+- FROM なしの文の `DISTINCT ON` は 0 行か 1 行で重複排除は恒等。ON キーは出力位置（範囲外は `42P10`）か別名だけ（未知の名前は `42703`）で、式・集計項目との併用は `0A000`（PostgreSQL は受理する）
 
 ## 5. 実行段（Issue #3261）
 
@@ -67,7 +70,7 @@ PostgreSQL と同じ。`ORDER BY` キーを先頭から見て、`ON` 集合に�
 
 ### 入口の分類
 
-受理は `validate_select_statement` の `allow_distinct_on`（`AllowMaterialize` かつ深さ 0 の入口だけが真）で制御する。ビュー本文・CTAS・カーソル・サブクエリ内側・`INSERT ... SELECT`・`COPY`・`EXPLAIN` は偽のため `0A000`。`scan_has_unrendered_explain_shape` と `check_row_locking` にも DISTINCT ON の明示拒否を置く。
+受理は `validate_sql_tokens_impl` の `allow_distinct_on`（`AllowMaterialize` かつ深さ 0 の入口だけが真）で制御する。この 1 つの判定を、単一表・JOIN・集合演算・FROM なしの各経路が共有する（§7）。ビュー本文・CTAS・カーソル・サブクエリ内側・`INSERT ... SELECT`・`COPY`・`EXPLAIN` は偽のため `0A000`。`scan_has_unrendered_explain_shape` と `check_row_locking` にも DISTINCT ON の明示拒否を置く。
 
 ## 6. ORDER BY なし・同点の決定性（Issue #3262）
 
@@ -94,3 +97,41 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 - `crates/engine/tests/sql_t01_39/sql25_distinct_on_determinism.rs`: 代表の (id, tenant) 最小、ON キーのみの `ORDER BY`、再現性と挿入順非依存、不可視行の非影響（private 行を除いた対照 DB との一致）、`LIMIT`／`OFFSET` の総当たり、`LIMIT` 省略・`LIMIT ALL` の上限、不可視グループが上限に影響しないこと、未対応形の fail-closed
 - `crates/engine/tests/sql_t01_39/sql25_distinct.rs`: `ORDER BY` なしの代表 id を順序込みで比較
 - `crates/wire-server/tests/wire_sql/wire_sql25_distinct.rs`: 簡易クエリ（末尾 `;` 単独送信を含む）・拡張クエリでの固定行
+
+## 7. CTE 本文・JOIN・集合演算の枝・派生表・FROM なし（Issue #3558）
+
+セッション最上位（`allow_distinct_on` が真）の 5 つの入口で受理する。判定（`42601`・`42P10`・`54000`・`0A000`）は最上位と共有し、第 2 の検証器を持たない。
+
+### 検証の共有
+
+- `validate_distinct_on_select` を `parse_distinct_on_shape`（併用不可・構文・個数）、`check_distinct_on_prefix`（FROM 解決後の窓・未知列・先頭一致）、`finalize_distinct_on`（`WITH TIES`・式内サブクエリ・実効キー）に分けた。最上位・CTE 本文・集合演算の枝が同じ関数を呼ぶ
+- JOIN は式を持たないため、先頭一致の規則本体を `distinct::check_prefix_keys`・`effective_order_plan`（キー型に依らない）へ切り出し、式版と共有する
+
+### 入口ごとの扱い
+
+| 入口 | 受理の形 | 実行 |
+| ---- | -------- | ---- |
+| CTE 本文・派生表 | `CteBodyTail::distinct_on`（前置長）を持つ tail 付き本文。tail を常に持つので具体化経路でだけ評価される | `tail_cte_body_scan` が `ValidatedScan::distinct_on` を載せ、`sql::scan` 経路 (B) を共有する。CTE を JOIN の入力にする slot も同じ |
+| 集合演算の枝 | 括弧なし・括弧付き（`ORDER BY`／`LIMIT` 付き）。評価後射影形ビュー・列別名つきビューは `0A000` | 通常の広域取得の構築経路を通す。保持量は枝の上限（`MAX_SET_OP_ROWS`）までのグループ数 |
+| JOIN | 構文段が ON キー（列参照・出力位置）を `ValidatedJoin::distinct_on` に保持。集計形との併用は `0A000` | 束縛段が `ORDER BY` と同じ解決器（`bind_plain_order_key`）で `(rel, pos, fallbacks)` の同一性を比べ、実効キーを組む。実行段が整列後に `dedup_sorted_prefix` で先頭 `k` キーの先頭タプルだけを残す |
+| FROM なし | ON キーを検証し、`DISTINCT ON (...)` を除いた定数式 SELECT として扱う | 0 行か 1 行のため重複排除は恒等 |
+
+- JOIN の代表は、実効キーが等しいグループの中で、結合直後の決定的なタプル順（安定ソート前の順）で最初の可視タプル。PostgreSQL は `ORDER BY` で決まらない同点の代表を定めないため、PostgreSQL が返しうる結果の 1 つを決定的に選ぶ。`sort_unstable*` は使わない
+- JOIN の `LIMIT` 省略時の上限（`54000`）は並べ替え前の件数ではなく、重複排除後のグループ数に掛かる。最終段の早期中断（`final_stop_of`）は `DISTINCT ON` では使わない。キー値の抽出は確保前に `JoinBudget` へ計上する
+- 集合演算の枝・CTE の上限も可視行ではなくグループ数に掛かる（経路 (B) の契約。§5）
+- `EXPLAIN` は重複排除の段を描画できないため、CTE 本文・派生表を含め `0A000`（固定文言）で拒否する
+- `derived_cte_layer`（評価後射影形の層）と LATERAL の再評価は重複排除を運べないため、`DISTINCT ON` の本文は `0A000`
+- RLS: どの入口も行は既存の RLS 済み走査（scan の `with_visible_row`・JOIN の側の走査・具体化した CTE の評価）から来る。不可視行は代表・グループ数・`54000` の成否に現れない。ON キーは通常のソートキーとして公開列検査に乗る
+
+### PG17 との照合（Issue #3558）
+
+`scripts/pg17_compare/distinct_on/` のシナリオを `postgres:17.11` と本実装に流した結果（SQLSTATE・受理か否か・行と行順）。
+
+- 一致: CTE 本文（`MATERIALIZED` 指定・本文と外側の `LIMIT`／`OFFSET`・JOIN の入力・`42P10`・`42703`）、派生表（単独・JOIN の入力・`42P10`）、JOIN（内部・左外部・修飾・別名・序数の ON キー・`NULLS FIRST`・`LIMIT`／`OFFSET`・複数キー・`42P10`・`42703`・範囲外序数の `42P10`）、集合演算（`UNION [ALL]`・`INTERSECT`・`EXCEPT`・括弧付き `ORDER BY ... LIMIT` の枝・不一致の `42P10`。括弧なしの枝は代表が一意に決まる行だけ）、FROM なし（行・0 行・`LIMIT`／`OFFSET`・`42703`・`42601`・範囲外序数の `42P10`）
+- 差（本実装が `0A000` または `42601` で拒否し、PostgreSQL は受理する形。受け皿 #3534）: FROM なしの `ORDER BY`（`42601`）・式の ON キー・集計項目・WITH 主クエリ・JOIN の式キー・`GROUP BY` との併用
+- 括弧なしの枝で `ORDER BY` を持たない `DISTINCT ON` の代表は、PostgreSQL が定めない。本実装は §6 の契約（`id` 昇順）を選ぶため、グループに複数行があると PostgreSQL の実行結果と異なりうる
+
+### 固定しているテスト
+
+- `crates/engine/tests/sql_t01_39/sql25_distinct_on_contexts.rs`: 5 入口の行と行順（独立オラクル・3 テナント・private 可否・`LIMIT`／`OFFSET` の総当たり・NULL キー・複数参照・JOIN の入力）、JOIN の決定性（再実行・挿入順）、不一致・個数超過・併用・未知列の SQLSTATE と文言が全テナントで同一、private 行を除いた対照 DB との一致、`LIMIT` 省略時の上限がグループ数に掛かること、他の入口の拒否
+- `sql::allowlist::tests`（`distinct_on_in_cte_join_set_derived_and_from_less_contexts` ほか）・`sql::distinct::tests`（先頭一致の総称版）・`sql::join::residual::dedup_tests`（NULL・NaN・`-0.0` の同一視と予算超過）

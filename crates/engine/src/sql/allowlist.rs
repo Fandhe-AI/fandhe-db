@@ -25745,13 +25745,14 @@ fn build_set_distinct_on_branch(
         crate::nesting_limits::NestingLimits::default(),
     )?;
     reject_aggregate_in_branch_items(&shape.projection)?;
+    let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
+    check_distinct_on_prefix(&on_exprs, &shape, &resolved, lookup)?;
+    // 括弧付きの枝の `LIMIT` 必須は先頭一致の検査の後（PostgreSQL と同じく不一致を先に報告する）。
     if limited && shape.limit.is_none() {
         return Err(SqlSurfaceError::unsupported(
             "a parenthesized set operation branch requires LIMIT",
         ));
     }
-    let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
-    check_distinct_on_prefix(&on_exprs, &shape, &resolved, lookup)?;
     match &resolved {
         super::view::Resolved::Buffered { .. } => {
             return Err(distinct_on_not_here(
@@ -31803,9 +31804,14 @@ fn validate_from_less_distinct_on(
     let validated = p.parse_const_select()?;
     for expr in &on_exprs {
         match expr {
-            Expr::Number(n) => match n.parse::<usize>() {
-                Ok(pos) if (1..=validated.items.len()).contains(&pos) => {}
-                _ => {
+            Expr::Number(n) => match n.parse::<i64>() {
+                Ok(pos)
+                    if usize::try_from(pos)
+                        .is_ok_and(|p| (1..=validated.items.len()).contains(&p)) => {}
+                Ok(position) => {
+                    return Err(SqlSurfaceError::OrderByPositionNotInSelectList { position });
+                }
+                Err(_) => {
                     return Err(SqlSurfaceError::feature_not_supported(
                         "SELECT DISTINCT ON position is not supported here",
                     ));
