@@ -3620,3 +3620,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: production コード・依存・公開 API・CI 構成の変更なし。`docs/design/bench-data/mac-mini-ab-3583/` を新設（ハーネスを 1 つの sha で固定して輪番計測する `run_fixed_harness.sh`、差分プローブ `probe_rls.py`、ablation `ablation_nodepth.sh`、`make_summary.sh`・`summarize-output.md`、生データ）。
 - 結果: Mac mini の同一ホスト A/B（7617fafaa のハーネスで固定・5 ペア）で、66838ad60・main（5c754f65）対 7617fafaa の `rls_isolation`・`vector_knn_where` は固定帯 ±5% の内側（median の比 1.0052・0.9981・1.0162・1.0207）。2×2 と ablation で、#3542 の差は kNN の演算子（`<#>`・`<=>`）と `hybrid_rrf_depth{50,200}`（#3225）の追加というハーネス側の差と分かった。bisect・是正は不要。詳細は [aggregate-loop-regression.md](aggregate-loop-regression.md)・[bench-data/mac-mini-ab-3583/](bench-data/mac-mini-ab-3583/NOTES.md)。
 - 対象外: `window` つき hybrid の後に COUNT(*) が遅くなる仕組みは未特定（受け皿の Issue は未起票）。`self_db.py` の「どのテナントも 23,000」のコメントと `seed_docs.rs` の説明が RLS-11 の現行契約（tenant-b は Public + 自テナントの Private の 25,000）と食い違う。#3541（`scan_where_nosort_k500`）は本 Issue では判定していない。
+
+### Issue #3541: scan_where_nosort_k500 の退行（66838ad60 対 7617fafaa）をハーネスを揃えた A/B で切り分ける（#3226・#3301 の追跡）
+
+- 変更: 計測の記録のみ。`bench-data/scan-harness-ab-3541/`（`run_round.sh`・`make_summary.sh`・生データ・`NOTES.md`）と `hybrid-rrf-latency-breakdown.md` の「Issue #3541」節を追加。本番コード・依存・CI 構成の変更なし。
+- 結果: x86_64 本機（共有機・参考値）の 2x2（バイナリ × ハーネス・N=5）で、5 比較とも比は 0.993〜1.005 で帯内。Mac mini の +7〜9% は本機で再現せず、原因は未特定（bisect せず）。
+- 対象外: Mac mini での 2x2 再計測（受け皿の Issue は未起票・承認待ち）。
