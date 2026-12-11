@@ -3683,3 +3683,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: `sql::lexer` に引用付き識別子の位置を同時に返す入口（`tokenize_marked_quoted_at`・`tokenize_with_params_quoted_at`）を足し、`insert_omitted_delimiter` は文字列を取らず位置を受け取る形にした（再解析を廃止）。入口 4 か所は `sql::cursor::tokenize_marked_motion`／`tokenize_with_params_motion` を呼ぶ。受理・拒否・SQLSTATE・文言は不変。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `fetch_move_main_parity.tsv` の既存照合テスト（再生成なし）、`sql::cursor::motion_parity::omitted_delimiter_lexes_once_per_entry`（走査本体の呼び出しが 1 回・補完単独は 0 回）、`sql::lexer::tests::quoted_at_returns_positions_and_same_tokens`。
 - 対象外: 入力上限（`MAX_INPUT_LEN`・`MAX_TOKEN_COUNT`）の変更。
+
+### Issue #3618: 互換性比較表 TSV の main 列の採取元を変更前のコミットに固定して記録する（WIRE-27 のポインタ。#3556・#3598 の追跡）
+
+- 内容: `testdata/fetch_move_main_parity.md` を新設し、採取コミット（4fe153f7）・現在のコードから作らない禁止・採取用の一時テストと手順・照合記録を置いた。`motion_parity` の doc comment は契約と記録への参照に縮めた。TSV の内容・依存・`unsafe`・CI 構成の変更なし。
+- 検証: 4fe153f7 を実際にビルドして 3712 行を採取し、`cut -f1,2` との diff が空（全行一致）。`motion_parity` の既存テスト。
+- 対象外: TSV の内容の変更。採取の自動化（スクリプト・make ターゲット）。
