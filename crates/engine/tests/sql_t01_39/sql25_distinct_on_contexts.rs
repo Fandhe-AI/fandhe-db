@@ -306,10 +306,8 @@ fn derived_table_distinct_on_matches_oracle() {
             .flat_map(|x| ids.iter().filter(|i| **i == x.1).map(move |_| x.clone()))
             .collect();
         assert_eq!(sorted(run(&core, ctx, &sql)), sorted(want), "{label} {sql}");
-        let sql = format!(
-            "SELECT dw.id FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv WHERE dv.id = dw.id ORDER BY grp, id) d"
-        );
-        let (code, _) = err_of(&core, ctx, &sql);
+        let sql = "SELECT dw.id FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv WHERE dv.id = dw.id ORDER BY grp, id) d";
+        let (code, _) = err_of(&core, ctx, sql);
         assert_eq!(code, "0A000", "{label} {sql}");
     });
 }
