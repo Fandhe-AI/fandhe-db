@@ -87,6 +87,9 @@ pub(crate) struct CteBodyTail {
     /// 本文のウィンドウ項目（SQL-62・Issue #1863。無ければ空）。窓つき本文は `ORDER BY`／`LIMIT`
     /// の語が無くても `tail` を持ち、本文の広域取得へそのまま載る。
     pub(crate) window_items: Vec<WindowSelectItem>,
+    /// `SELECT DISTINCT ON` のグループ前置長（Issue #3558）。立つ本文は `order_keys` に実効キー
+    /// （ON キー＋`ORDER BY`）を持ち、`order_by` は空。tail を常に持つので必ず具体化経路で評価される。
+    pub(crate) distinct_on: Option<usize>,
 }
 
 /// 集計・`GROUP BY`／`HAVING`・`SELECT DISTINCT`（脱糖後の集計形）の CTE 本文（SQL-62・Issue #1863）。

@@ -998,7 +998,7 @@ fn plan_correlated_execution(
         || def
             .tail
             .as_ref()
-            .is_some_and(|t| !t.window_items.is_empty())
+            .is_some_and(|t| !t.window_items.is_empty() || t.distinct_on.is_some())
     {
         return Err(shape_unsupported());
     }

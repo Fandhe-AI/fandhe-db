@@ -542,6 +542,7 @@ fn build_folded_source(
         limit: None,
         offset: 0,
         cte_inputs: None,
+        distinct_on: None,
     };
     let real = others
         .iter()
