@@ -3646,3 +3646,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: `sql::cursor` に `OpenCursor.hold`・`CursorRegistry::declare_with_hold`・`move_held_into`（hold の個体だけを複製せず移す）・`close_held_by_id`（`WITHOUT HOLD` と不在は `false`）・`close_abandoned_cursor`（Tx 登録簿と held 登録簿の両方に効く閉鎖の 1 か所）を追加。ADR `sql-cursor-with-hold.md` D2 の例外は #3596 で反映済み。`WITH HOLD` は引き続き `0A000` で、結線は #3340
 - 検証: `cursor.rs` の単体テスト（`abandoned_close_before_move_is_not_carried_over`・`abandoned_close_after_move_closes_held_instance`・`abandoned_close_reaches_previously_held_instance`・`move_without_abandoned_portal_keeps_position`・`close_held_by_id_*`）で移動の前後どちらの順でも閉鎖が漏れないことを固定
 - 対象外: `WITH HOLD` の受理・held 登録簿の結線・`next_id` の接続単位化・`PortalStore` 側の D6 集約・wire の end-to-end の固定は #3340。応答の優先順位は #3631
+
+### Issue #3585: 集計の残りの形で #2888 の行ごとの中断確認の負担を計測し RowCheck を広げる（#3208 の追跡。SQL-71・SQL-25 のポインタ）
+
+- 変更: `sql::group_by` の索引の列挙形のスロットループ（`observe_group_slots`）を `interrupt::RowCheck` 経由にした。ほかの形（全走査・候補走査形・JOIN 集約・`VectorColumn`）は計測で負担が帯内のため変更しない。`tests/sql_t40_up/sql3585_group_by_row_check.rs` と `bench-data/aggregate-shapes-3585/`（計測ツール・生データ・`NOTES.md`）を追加し、設計記録を `aggregate-loop-regression.md` に追記した。
+- 結果: Mac mini の同一ホスト A/B（7 巡）で、#2888 の直前に対し main が +5% を超える形は無い。列挙形は C/M 0.934 / 0.935 で採用条件を満たした。
+- 対象外: `window`・`gin_scan`・`join::exec` ほかの行ごとの `check()`（本 Issue の対象の集計の形の外で、計測していない）。

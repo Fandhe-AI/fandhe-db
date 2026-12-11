@@ -8,8 +8,8 @@
 //! - wire-server の `post_auth_loop` が `'Q'`／`'E'` のメッセージ処理ごとにスコープを入れる。
 //! - 確認点: `sql::scan`・`window`・`group_by`・`aggregate`・`join`・`relation_snapshot` の行ループ、
 //!   書き込み（INSERT／UPDATE／DELETE／UPSERT／TRUNCATE）・COPY・ベクトル検索（arena 走査・DISTANCE
-//!   段）・GPU バッチ。集計の行ループは [`RowCheck`] 経由で、行ごとのコストをループ局所のカウンタ
-//!   だけにする（[`ROW_CHECK_INTERVAL`] 行ごとに即時評価）。
+//!   段）・GPU バッチ。集計の行ループと GROUP BY の索引の列挙形のスロットループは [`RowCheck`] 経由で、
+//!   行ごとのコストをループ局所のカウンタだけにする（[`ROW_CHECK_INTERVAL`] 行ごとに即時評価）。
 //! - 文単位のデッドライン（[`DeadlineScope`]・[`StatementDeadline`]）は同じ [`check`] に時刻比較を
 //!   足して実現し、poll スタックとは別の thread-local スロットに持つ（`deadline.rs` の `//!` 参照）。
 //!   書き込みロック待ちは期限内に計上する（[`effective_lock_wait`]・[`lock_wait_error`]）。分割実行
