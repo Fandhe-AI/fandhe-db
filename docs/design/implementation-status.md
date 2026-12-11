@@ -3640,3 +3640,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 負荷の取得失敗・書式不正・記録失敗では、計測を始めず（または run を確定せず）非 0 で止まる。`BENCH_ROUNDS` は 10 進で扱う。同じ `BENCH_TARGET` の退避は `mkdir` ロックで排他する。冒頭のペア数は検証済みの値から作る。
 - 検証: docker の bash 3.2.57 でスタブ（sysctl・uptime・python）により確認。macOS の `/bin/bash` では未確認。
 - 対象外: `scan-harness-ab-3541/run_round.sh` にある同じ形の `stamp` と `load1` の問題（受け皿の Issue は未起票・承認待ち）。
+
+### Issue #3582: 未送信の行を残した portal の閉鎖と held 登録簿への移動の部品（WIRE-27・親 #3340）
+
+- 内容: `sql::cursor` に `OpenCursor.hold`・`CursorRegistry::declare_with_hold`・`move_held_into`（hold の個体だけを複製せず移す）・`close_held_by_id`（`WITHOUT HOLD` と不在は `false`）・`close_abandoned_cursor`（Tx 登録簿と held 登録簿の両方に効く閉鎖の 1 か所）を追加。ADR `sql-cursor-with-hold.md` D2 の例外は #3596 で反映済み。`WITH HOLD` は引き続き `0A000` で、結線は #3340
+- 検証: `cursor.rs` の単体テスト（`abandoned_close_before_move_is_not_carried_over`・`abandoned_close_after_move_closes_held_instance`・`abandoned_close_reaches_previously_held_instance`・`move_without_abandoned_portal_keeps_position`・`close_held_by_id_*`）で移動の前後どちらの順でも閉鎖が漏れないことを固定
+- 対象外: `WITH HOLD` の受理・held 登録簿の結線・`next_id` の接続単位化・`PortalStore` 側の D6 集約・wire の end-to-end の固定は #3340。応答の優先順位は #3631
