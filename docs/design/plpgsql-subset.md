@@ -1216,7 +1216,7 @@ FALSE・NULL。三値論理・数値の規則・NEW／OLD の束縛は通常の�
 
 ### 既知の差
 
-- 裸の `表%ROWTYPE`・`表.列%TYPE` は `search_path` 上の自テナントの SCHEMA を引かない（`public` の表だけを引く）。PG17 は USAGE のある SCHEMA の表を引く。USAGE の有無によらず `42P01` で、権限の緩みではない。固定は下のテスト。本リポの Issue 起票は承認を要するため受け皿は未起票。
+- 裸の `表%ROWTYPE`・`表.列%TYPE` は `search_path` 上の自テナントの SCHEMA を引かない（`public` の表だけを引く）。PG17 は USAGE のある SCHEMA の表を引く。USAGE の有無によらず `42P01` で、権限の緩みではない。固定は下のテスト。本 Issue の対象外（挙動の変更をしない）で、fail-closed 側の差のため現状は対応しない。広げる場合は別 Issue で扱う（Issue 起票はオーナー承認後）。
 
 ### テスト
 
