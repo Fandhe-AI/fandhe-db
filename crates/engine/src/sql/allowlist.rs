@@ -19918,7 +19918,7 @@ fn is_lateral_view_join(stmt: &Statement) -> bool {
     matches!(stmt, Statement::Join(v) if is_lateral_view_join_validated(v))
 }
 
-/// LATERAL の外側参照の束縛結果（relation ごとの `outer_refs`）。LATERAL を含まない文は `None`。
+/// LATERAL の外側参照の束縛結果（relation ごとの `sites`。出現順・重複あり）。LATERAL を含まない文は `None`。
 /// 列追加の前後で比べ、非修飾の外側参照が別の表の列へ黙って束縛し直される変化を検出する。
 pub(crate) type LateralBindingSignature = Vec<Option<Vec<(usize, String)>>>;
 
