@@ -3717,3 +3717,34 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 関数・`DO` は `classify` が単独形の採番関数を受理し、トリガ関数は窓口の専用メソッドで外側の write txn へ書く。採番状態の書き込み印で、表を書かない本体でも write txn を確定する。設計: `docs/design/plpgsql-subset.md`「Issue #3763 追記」。
 - 検証: `sql3763_body_sequence`（関数・`DO`・明示 Tx・閉じた形・開き直し後の永続・3 テナント）、`sql3742_txn_restart_numbering_entries` の受理側への書き換え。PG17 の実機照合は未実施（未検証）。
 - 対象外: 式位置・`currval`・数値変数の `setval` の受理は #4211。
+
+### Issue #3762: DEFAULT nextval の列を省いた COPY FROM STDIN で採番する（TABLE-24・SQL-80 のポインタ）
+
+- 内容: 束縛段の拒否を外し、確定時の書き込み段が行の順に採番する。セッションなしの確定入口は `begin_copy` 時の ACL 主体で SEQUENCE の権限を検査する。受信時のバイト計上を確定時に揃えた。設計: `sequence-namespace-and-ledger.md`「Issue #3762 実装記録」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3762_copy_default_nextval`（全形・RESTART・setval・台帳・失敗・権限・3 テナント）、wire の `wire_sql3762_copy_default_nextval`、`crash-test-sequence` の `*-copy` モード。PG17.11 の絶対値は手動の psql 実測。
+- 対象外: 失敗時の払い出し個数と、トリガ本体が同じ SEQUENCE を採番する場合の順序の PG17 との差（対応しない。設計記録の既知の差の表）。`pg17_compare.py` の COPY 指示子は未実装。
+
+### Issue #3643: 普通の JOIN の `ON true` を定数の真として束縛する（SQL-60・SQL-62・TABLE-18 のポインタ）
+
+- 内容: 非修飾の `true` 1 葉の ON が列として解決できないときは、直積の段として束縛する（`sql::join::on_split::is_constant_true_on`）。これにより、`CREATE VIEW` が通るのに参照が `42703` になる形（`JOIN ... ON true JOIN LATERAL unnest(...) ON true` を含む）の作成と参照の判定が揃う。設計: `multi-way-join.md`「Issue #3643 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3643_join_on_true`（直接の SELECT・外部結合・3 relation・ビューとマテリアライズドビュー・列 `"true"` が見える場合・3 テナント）。PG17 の実機照合は未実施（未検証）。
+- 対象外: `ON false`・`ON true AND ...` 等の定数を含む ON、`UPDATE ... FROM`・`MERGE` の `ON true`、列 `true` が見えるときの裸の `ON true` のリテラル扱い（受け皿 Issue 未確定）。
+
+### Issue #3645: 集計の FILTER 内でだけ読む表をビューの依存に含める（TABLE-18 のポインタ）
+
+- 内容: `check_body_aggregate` が `FILTER` 内の副問い合わせの表を共有の relation 一覧へ足す。`DROP TABLE`／`DROP VIEW` の RESTRICT・CASCADE、作成時の存在検査（`42P01`）、循環検査、`RENAME` 等の保守ゲートに波及する。設計: `create-view.md`「Issue #3645 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3645_view_filter_dependency`（各述語形・GROUP BY・複数項目・CASCADE・ビュー・無関係な DROP・不在の表・列挙できない形）、`select_privilege_tests` の不在の表の形を作成時拒否へ移した。
+- 対象外: 参照されない CTE 定義の中の `FILTER` 副問い合わせの表（受け皿の open Issue は未確定）。
+
+### Issue #3638: マテビューが参照する表の RENAME TO の拒否コードを固定する（TABLE-38 のポインタ）
+
+- 内容: `XX000` への落ち込みは #3597 で解消済み。本 Issue で拒否の文言に依存オブジェクトの名前を含めないことをテストで固定し、`DependentViewsExist` の経路を棚卸しした（production コードの変更なし）。設計: `alter-table-rename-table.md`「Issue #3638 追記」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 検証: `sql3552_txn_matview_interplay::matview_dependent_alter_refusal_does_not_name_the_dependent`（自動コミット・明示 Tx）、`alter_error_mappings_pin_user_reachable_variants_and_keep_internal_ones_xx000`。
+- 対象外: マテビュー定義の改名への追随（受け皿の open Issue は未確定）。
+
+### Issue #3558: DISTINCT ON を CTE の本文・JOIN・集合演算・派生表・FROM なしの文で受理する（#3534 の追跡。SQL-25 のポインタ）
+
+- 変更: セッション最上位の 5 つの入口で `SELECT DISTINCT ON` を受理し、重複排除を実行段まで運ぶ。検証は最上位と共有の `parse_distinct_on_shape`・`check_distinct_on_prefix`・`finalize_distinct_on` に分け、先頭一致の規則本体を `distinct::check_prefix_keys`・`effective_order_plan` へ総称化した。CTE 本文・派生表は `CteBodyTail::distinct_on` を持つ tail 付き本文（具体化経路）、集合演算の枝は通常の広域取得の構築経路、JOIN は構文段の ON キーと束縛段の共有解決器と実行段の `dedup_sorted_prefix`、FROM なしは定数式 SELECT。`EXPLAIN` と評価後射影形の層・LATERAL の再評価は `0A000`。依存・unsafe・公開 API の変更なし。設計記録は `select-distinct-on.md` §7。
+- テスト: `sql_t01_39/sql25_distinct_on_contexts.rs`（5 入口・3 テナント・独立オラクル・対照 DB・上限・SQLSTATE の同一性）、`sql::allowlist::tests`・`sql::distinct::tests`・`sql::join::residual::dedup_tests`。`distinct_on_in_unsupported_contexts_stays_rejected` は受理側の固定へ更新し、残る拒否は `distinct_on_remaining_contexts_stay_rejected`（`tracked: #3534`）に分けた。
+- PG17 照合: `scripts/pg17_compare/distinct_on/`（`postgres:17.11`）。受理形・`42P10`・`42703` は一致し、差は本実装が拒否する形だけ（`select-distinct-on.md` §7）。
+- 対象外（受け皿 #3534）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN・集合演算の FROM なし定数枝・FROM なしの `ORDER BY` と式の ON キー・CTE 本文のビュー越しの未知列の先行判定・他の入口（ビュー本文・CTAS・カーソル・`INSERT ... SELECT`・`COPY`・サブクエリ内側・`EXPLAIN`）。

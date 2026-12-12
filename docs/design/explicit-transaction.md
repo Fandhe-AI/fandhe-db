@@ -2307,7 +2307,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **意味論（#3702 と同じ。Issue の言い回しとの差）**: RESTART より後の savepoint へ戻しても採番は戻らない（行・状態は戻り、カーソルは続く）。RESTART より前へ戻すと
   RESTART ごと取り消され、RESTART 前の現在値の続きになる。RESTART 前に払い出した値は ROLLBACK でも戻らない。他テナントの採番位置は alice の Tx の途中・ROLLBACK・失敗では
   不変で、COMMIT すると public SEQUENCE の RESTART が全テナントへ効き、START から始まる（既存の決定。RESTART を autocommit で行った世界と一致）。alice が払い出した値は漏れない。
-- **COPY の `DEFAULT nextval` 省略は拒否のまま（受理は #3762）**: `DEFAULT nextval` の列（SERIAL・IDENTITY を含む）を省いた COPY は、Tx・RESTART の有無によらず
+- **COPY の `DEFAULT nextval` 省略は拒否のまま（受理は #3762。#3762 で受理済み。`sequence-namespace-and-ledger.md`「Issue #3762 実装記録」）**: `DEFAULT nextval` の列（SERIAL・IDENTITY を含む）を省いた COPY は、Tx・RESTART の有無によらず
   `0A000`（`nextval and currval are not supported in this context`。`sequence-namespace-and-ledger.md` の 8.5・8.6 と #1700 の既存仕様）で、autocommit でも拒否する機能未対応で、受理への変更は
   `src` の挙動変更になり、このテスト Issue の範囲を超える。代わりに (1) 拒否そのもの（autocommit・DDL の無い Tx・RESTART 済みの Tx で SQLSTATE と文言が同一・値を消費しない）、
   (2) 実際に採番する COPY を、移行済み表の `id` 省略（#1700。同じ Tx の `RESTART WITH 100` の後に 100 から始まる）とトリガ本体の `nextval` で固定した。

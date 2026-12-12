@@ -7,9 +7,9 @@
 //! 「絶対値のみ」は、RESTART 自体を巻き戻す流れ（ROLLBACK・RESTART 前の savepoint への `ROLLBACK TO`）で、比べる世界が無い。
 //! 入口は簡易 `INSERT`・拡張クエリの Execute・簡易クエリの `COPY FROM STDIN` の全部に掛ける。
 //!
-//! COPY の `DEFAULT nextval` の列の省略は、RESTART の有無によらず（autocommit でも）`0A000` の機能未対応のまま
-//! （受理は #3762）なので、拒否そのものと値を消費しないことを固定し、実際に採番する COPY は移行済み表の `id` 省略
-//! （Issue #1700）とトリガ本体の `nextval` で固定する。`DO` は DDL を積んだ Tx では固定文言の `0A000` のまま（#3533）。
+//! COPY の `DEFAULT nextval` の列の省略は #3762 で受理され、RESTART の値から行の順に採番する（世界の比較で固定する）。
+//! 移行済み表の `id` 省略（Issue #1700）とトリガ本体の `nextval` も COPY で採番する。`DO` は DDL を積んだ Tx では
+//! 固定文言の `0A000` のまま（#3533）。
 
 use engine::core::EngineCore;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -566,28 +566,20 @@ fn migrated_id_copy_rolled_back_leaves_the_shared_position() {
     assert_eq!(auto_next(&core, "alice", "items_id_seq"), 11);
 }
 
-/// `DEFAULT nextval` の列を省いた COPY は、autocommit・DDL の無い Tx・RESTART 済みの Tx のどれでも同じ SQLSTATE と文言で
-/// 拒否され、値を 1 つも消費しない（次は 13 のまま）。autocommit でも拒否する機能未対応で、受理は #3762。
-// tracked: #3762
+/// `DEFAULT nextval` の列を省いた COPY は、RESTART を同じ Tx に積んだ世界と、RESTART を先に確定して DDL の無い Tx で流した
+/// 世界で同じ値（RESTART の値から行の順）を採番して受理する（受理は #3762。他の形は `sql3762_*`）。
 #[test]
-fn copy_omitting_a_default_nextval_column_stays_rejected_and_consumes_nothing() {
-    let (core, _g) = world("sql3742-copy-default", Timing::BeforeRow, Body::Explicit);
-    auto_ok(
-        &core,
-        "alice",
-        "CREATE TABLE cd (id BIGINT PRIMARY KEY, n BIGINT DEFAULT nextval('s'))",
-    );
-    let mut messages = Vec::new();
-    for shape in ["autocommit", "plain_tx", "restarted_tx"] {
-        let mut session = bound_session();
-        let mut txn = core.new_session_transaction();
-        if shape != "autocommit" {
-            tx_ok(&core, &mut session, &mut txn, "BEGIN");
-        }
-        if shape == "restarted_tx" {
-            tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
-        }
-        let err = copy_stmt_as(
+fn copy_omitting_a_default_nextval_column_numbers_from_the_restart_value() {
+    let mut worlds = Vec::new();
+    for restart_in_tx in [true, false] {
+        let (core, _g) = world("sql3742-copy-default", Timing::BeforeRow, Body::Explicit);
+        auto_ok(
+            &core,
+            "alice",
+            "CREATE TABLE cd (id BIGINT PRIMARY KEY, n BIGINT DEFAULT nextval('s'))",
+        );
+        let (mut session, mut txn) = open_txn(&core, restart_in_tx, &["ALTER SEQUENCE s RESTART"]);
+        let rows = copy_stmt_as(
             &core,
             "alice",
             &mut session,
@@ -595,22 +587,22 @@ fn copy_omitting_a_default_nextval_column_stays_rejected_and_consumes_nothing() 
             "COPY cd (id) FROM STDIN",
             b"1\n2\n",
         )
-        .expect_err(shape);
-        assert_eq!(err.wire_code(), "0A000", "{shape}");
-        messages.push(err.to_string());
-        if shape != "autocommit" {
-            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-        }
+        .expect("copy");
+        assert_eq!(rows, 2);
+        let sql = "SELECT n FROM cd ORDER BY id";
+        let ns: Vec<i64> = match tx_ok(&core, &mut session, &mut txn, sql) {
+            SqlOutcome::Query(r) => r
+                .rows
+                .iter()
+                .map(|row| int_cell(row.cells.first()))
+                .collect(),
+            other => panic!("{sql}: unexpected outcome {other:?}"),
+        };
+        tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        worlds.push((ns, auto_next(&core, "alice", "s")));
     }
-    assert!(
-        messages.windows(2).all(|w| w[0] == w[1]),
-        "the rejection text must not depend on the transaction shape: {messages:?}"
-    );
-    assert_eq!(
-        messages[0],
-        "feature not supported: nextval and currval are not supported in this context"
-    );
-    assert_eq!(auto_next(&core, "alice", "s"), 13);
+    assert_eq!(worlds[0], worlds[1], "world A and B must agree");
+    assert_eq!(worlds[0], (vec![10, 11], 12));
 }
 
 // ---------------------------------------------------------------------------

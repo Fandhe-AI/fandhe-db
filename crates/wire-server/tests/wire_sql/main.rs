@@ -81,6 +81,7 @@ mod wire_sql3723_txn_extended_copy;
 mod wire_sql3739_txn_trigger_copy;
 mod wire_sql3742_txn_restart_copy;
 mod wire_sql3744_owner_equivalent_extended_after_ddl;
+mod wire_sql3762_copy_default_nextval;
 mod wire_sql3816_bootstrapped_ddl_flag_extended_after_ddl;
 mod wire_sql4034_txn_schema_extended_copy;
 mod wire_sql42_aggregate_arith_types;

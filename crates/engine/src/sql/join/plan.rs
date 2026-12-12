@@ -23,8 +23,9 @@ use std::collections::HashMap;
 
 use crate::catalog::{ColumnType, TableSchema};
 use crate::sql::allowlist::{
-    JoinAggregate, JoinCondition, JoinKind, JoinProjection, JoinSelectItem, JoinWhereExpr,
-    JoinWherePredicate, Projection, SqlSurfaceError, ValidatedJoin, ValidatedScan, WherePredicate,
+    JoinAggregate, JoinCondition, JoinKind, JoinOrderKey, JoinProjection, JoinSelectItem,
+    JoinWhereExpr, JoinWherePredicate, Projection, SqlSurfaceError, ValidatedJoin, ValidatedScan,
+    WherePredicate,
 };
 use crate::sql::exec::ColumnMeta;
 use crate::sql::order_value::NullPlacement;
@@ -32,7 +33,7 @@ use crate::sql::parser::{AggregateInput, AggregateTarget, BoundAggregateItem};
 use crate::sql::relation::{BindingScope, ColumnRef, ColumnSlot, TableRef};
 use crate::sql::udf_call::{BinOp, UdfRegistry};
 
-use super::on_split::classify_on;
+use super::on_split::{classify_on, is_constant_true_on};
 use super::using::{
     bind_using_step, natural_using_names, relation_columns, slot_type, JoinScope, MergedColumn,
     VisibleCol,
@@ -198,6 +199,8 @@ pub(super) enum Shape {
     Plain {
         output: Vec<OutputColumn>,
         order: Vec<PlainOrder>,
+        /// `DISTINCT ON` のグループ前置長（`order` の先頭 `k` キーが ON 集合。Issue #3558）。
+        distinct_prefix: Option<usize>,
     },
     Aggregate(AggPlan),
 }
@@ -995,36 +998,40 @@ pub(super) fn build_plan<'a>(
                 visible.extend(relation_columns(new_rel, new_schema));
                 let step_scope =
                     JoinScope::new(step_base, merged.clone(), visible.clone(), has_using);
-                // ON の AND 連鎖を結合キーと残余述語へ分解する（Issue #1829・SQL-60 ポインタ）。
-                // 列解決エラーは分類より前に確定する。
-                let split = classify_on(on, &step_scope, new_rel)?;
-                if split.keys.is_empty() && step.kind == JoinKind::Full {
-                    // Issue #1838（D11）: キー無し FULL はここでは拒否せず、束縛をすべて終えた後
-                    // （WHERE の外部結合簡約の後）で `0A000` か従来の `42601` を決める。
-                    keyless_full_on.push(k);
-                }
-                // Issue #1839: キー無しの非 FULL 段は拒否せず NLJ へ流す。ON には葉が 1 個以上あるため
-                // キー無しは常に ON 残余ありで、`exec::join_step` が NLJ を選ぶ（D1）。
-                keys.reserve(split.keys.len());
-                for (acc, new) in &split.keys {
-                    let acc_class = key_class(acc.column_type())?;
-                    let new_class = key_class(new.column_type())?;
-                    if acc_class != new_class {
-                        return Err(SqlSurfaceError::datatype_mismatch(
-                            "JOIN key type mismatch between the two sides",
-                        ));
+                // ON が定数の真の段は直積の段（`Cross`）と同じ形にする（キー・残余は空）。
+                // FULL もキー無し FULL の拒否（#1838）には入れない。
+                if !is_constant_true_on(on, &step_scope)? {
+                    // ON の AND 連鎖を結合キーと残余述語へ分解する（Issue #1829・SQL-60 ポインタ）。
+                    // 列解決エラーは分類より前に確定する。
+                    let split = classify_on(on, &step_scope, new_rel)?;
+                    if split.keys.is_empty() && step.kind == JoinKind::Full {
+                        // Issue #1838（D11）: キー無し FULL はここでは拒否せず、束縛をすべて終えた後
+                        // （WHERE の外部結合簡約の後）で `0A000` か従来の `42601` を決める。
+                        keyless_full_on.push(k);
                     }
-                    let acc_col = b.col_from(acc.relation(), acc.slot(), acc.column_type())?;
-                    let new_col = b.col_from(new.relation(), new.slot(), new.column_type())?;
-                    keys.push(StepKey {
-                        acc_rel: acc_col.rel,
-                        acc_pos: acc_col.pos,
-                        new_pos: new_col.pos,
-                        class: acc_class,
-                    });
+                    // Issue #1839: キー無しの非 FULL 段は拒否せず NLJ へ流す。ON には葉が 1 個以上あるため
+                    // キー無しは常に ON 残余ありで、`exec::join_step` が NLJ を選ぶ（D1）。
+                    keys.reserve(split.keys.len());
+                    for (acc, new) in &split.keys {
+                        let acc_class = key_class(acc.column_type())?;
+                        let new_class = key_class(new.column_type())?;
+                        if acc_class != new_class {
+                            return Err(SqlSurfaceError::datatype_mismatch(
+                                "JOIN key type mismatch between the two sides",
+                            ));
+                        }
+                        let acc_col = b.col_from(acc.relation(), acc.slot(), acc.column_type())?;
+                        let new_col = b.col_from(new.relation(), new.slot(), new.column_type())?;
+                        keys.push(StepKey {
+                            acc_rel: acc_col.rel,
+                            acc_pos: acc_col.pos,
+                            new_pos: new_col.pos,
+                            class: acc_class,
+                        });
+                    }
+                    // 残余述語は一致条件として段のスコープで束縛する（Issue #1830）。
+                    on_res = bind_on_residuals(&mut b, step_scope, &split, udfs)?;
                 }
-                // 残余述語は一致条件として段のスコープで束縛する（Issue #1830）。
-                on_res = bind_on_residuals(&mut b, step_scope, &split, udfs)?;
             }
             JoinCondition::Cross => {
                 // CROSS JOIN（Issue #1831）: 条件なしの直積。右 relation の全列を可視列へ足すだけで、
@@ -1431,99 +1438,148 @@ fn build_plain_shape(
     }
     let mut order: Vec<PlainOrder> = Vec::with_capacity(validated.order_by.len());
     for key in &validated.order_by {
-        // SQL-56 (2)・Issue #1792: 序数は出力列（`*` 展開後・SELECT リスト順）の位置。
-        // 範囲外は `42P10`（文とスキーマだけで決まり、行の内容に依存しない）。
-        if let Some(position) = key.ordinal {
-            let out_index = usize::try_from(position)
-                .ok()
-                .filter(|p| *p >= 1 && *p <= output.len())
-                .map(|p| p - 1)
-                .ok_or(SqlSurfaceError::OrderByPositionNotInSelectList { position })?;
-            let (c, fallbacks) = match &validated.projection {
-                JoinProjection::Columns(colrefs) => {
-                    let colref =
-                        colrefs
-                            .get(out_index)
-                            .ok_or_else(|| SqlSurfaceError::Internal {
-                                detail: "JOIN ORDER BY position out of range".to_string(),
-                            })?;
-                    match b.scope.resolve_coalesce(colref)? {
-                        Some(idx) => b.merged_cols(idx)?,
-                        None => (b.col(colref)?, Vec::new()),
-                    }
-                }
-                // USING を含む結合の `*` は可視列の並び（統合列が先頭）に従う。スキーマから
-                // 位置を再計算すると列並びがずれるため、可視列から直接引く。
-                JoinProjection::All if b.scope.has_using() => {
-                    let v = b.scope.visible().get(out_index).copied().ok_or_else(|| {
-                        SqlSurfaceError::Internal {
-                            detail: "JOIN ORDER BY position out of range".to_string(),
-                        }
-                    })?;
-                    b.visible_cols(v)?
-                }
-                JoinProjection::All => {
-                    // `*` は関係ごとに `id`（従来方式の表のみ）＋宣言列の順に展開済み。
-                    let mut remaining = out_index;
-                    let mut found = None;
-                    for (rel, schema) in b.schemas.iter().enumerate() {
-                        let width = usize::from(schema.has_pseudo_id())
-                            .saturating_add(schema.columns.len());
-                        if remaining < width {
-                            found = Some((rel, *schema, remaining));
-                            break;
-                        }
-                        remaining -= width;
-                    }
-                    let (rel, schema, local) = found.ok_or_else(|| SqlSurfaceError::Internal {
+        order.push(bind_plain_order_key(validated, b, &output, key)?);
+    }
+    let mut distinct_prefix = None;
+    if let Some(on_keys) = &validated.distinct_on {
+        // ON キーも ORDER BY と同じ解決器を通し、解決先 `(rel, pos, fallbacks)` の同一性で先頭一致を判定する。
+        let mut on: Vec<PlainOrder> = Vec::with_capacity(on_keys.len());
+        for key in on_keys {
+            on.push(bind_plain_order_key(validated, b, &output, key)?);
+        }
+        let id = |o: &PlainOrder| (o.rel, o.pos, o.fallbacks.clone());
+        let on_ids: Vec<_> = on.iter().map(id).collect();
+        let sort_ids: Vec<_> = order.iter().map(id).collect();
+        crate::sql::distinct::check_prefix_keys(&on_ids, &sort_ids)?;
+        let (plan, prefix_len) = crate::sql::distinct::effective_order_plan(&on_ids, &sort_ids);
+        if plan.len() > crate::sql::allowlist::MAX_SCALAR_ORDER_KEYS {
+            return Err(SqlSurfaceError::payload_too_large(
+                "too many DISTINCT ON and ORDER BY expressions",
+            ));
+        }
+        let mut sort_slots: Vec<Option<PlainOrder>> = order.into_iter().map(Some).collect();
+        let mut on_slots: Vec<Option<PlainOrder>> = on.into_iter().map(Some).collect();
+        let internal = || SqlSurfaceError::Internal {
+            detail: "JOIN DISTINCT ON key plan out of range".to_string(),
+        };
+        let mut effective: Vec<PlainOrder> = Vec::with_capacity(plan.len());
+        for k in plan {
+            let picked = match k {
+                crate::sql::distinct::EffectiveKey::Sort(i) => sort_slots.get_mut(i),
+                crate::sql::distinct::EffectiveKey::On(j) => on_slots.get_mut(j),
+            };
+            effective.push(picked.and_then(Option::take).ok_or_else(internal)?);
+        }
+        if prefix_len == 0 || prefix_len > effective.len() {
+            return Err(internal());
+        }
+        order = effective;
+        distinct_prefix = Some(prefix_len);
+    }
+    Ok(Shape::Plain {
+        output,
+        order,
+        distinct_prefix,
+    })
+}
+
+/// 非集計形の `ORDER BY`／`DISTINCT ON` キー 1 つを出力列・別名・USING 統合列・序数に照らして解決する
+/// （両者が共有する唯一の解決器。Issue #3558）。
+fn bind_plain_order_key(
+    validated: &ValidatedJoin,
+    b: &mut Binder<'_, '_>,
+    output: &[OutputColumn],
+    key: &JoinOrderKey,
+) -> Result<PlainOrder, SqlSurfaceError> {
+    // SQL-56 (2)・Issue #1792: 序数は出力列（`*` 展開後・SELECT リスト順）の位置。
+    // 範囲外は `42P10`（文とスキーマだけで決まり、行の内容に依存しない）。
+    if let Some(position) = key.ordinal {
+        let out_index = usize::try_from(position)
+            .ok()
+            .filter(|p| *p >= 1 && *p <= output.len())
+            .map(|p| p - 1)
+            .ok_or(SqlSurfaceError::OrderByPositionNotInSelectList { position })?;
+        let (c, fallbacks) = match &validated.projection {
+            JoinProjection::Columns(colrefs) => {
+                let colref = colrefs
+                    .get(out_index)
+                    .ok_or_else(|| SqlSurfaceError::Internal {
                         detail: "JOIN ORDER BY position out of range".to_string(),
                     })?;
-                    let (slot, ty) =
-                        if schema.has_pseudo_id() && local == 0 {
-                            (ColumnSlot::Id, None)
-                        } else {
-                            let idx = local - usize::from(schema.has_pseudo_id());
-                            let def = schema.columns.get(idx).ok_or_else(|| {
-                                SqlSurfaceError::Internal {
-                                    detail: "JOIN ORDER BY position out of range".to_string(),
-                                }
-                            })?;
-                            (ColumnSlot::Column(idx), Some(def.ty.clone()))
-                        };
-                    (b.col_from(rel, slot, ty.as_ref())?, Vec::new())
-                }
-            };
-            order.push(plain_order_for(&c, fallbacks, key.descending, key.nulls)?);
-            continue;
-        }
-        // 非修飾の ORDER BY 対象が SELECT リストの別名に一致するときは、PostgreSQL と
-        // 同じく出力列（別名の指す列）を優先する。実在列の同名があっても別名側を採る。
-        let target = match (&validated.projection, key.target.qualifier()) {
-            (JoinProjection::Columns(colrefs), None) if !validated.column_aliases.is_empty() => {
-                let mut hits = colrefs
-                    .iter()
-                    .zip(validated.column_aliases.iter())
-                    .filter(|(_, a)| a.as_deref() == Some(key.target.name()));
-                match (hits.next(), hits.next()) {
-                    (Some(_), Some(_)) => {
-                        return Err(SqlSurfaceError::invalid_input(format!(
-                            "ORDER BY target {:?} is ambiguous",
-                            key.target.name()
-                        )))
-                    }
-                    (Some((colref, _)), None) => colref,
-                    _ => &key.target,
+                match b.scope.resolve_coalesce(colref)? {
+                    Some(idx) => b.merged_cols(idx)?,
+                    None => (b.col(colref)?, Vec::new()),
                 }
             }
-            _ => &key.target,
+            // USING を含む結合の `*` は可視列の並び（統合列が先頭）に従う。スキーマから
+            // 位置を再計算すると列並びがずれるため、可視列から直接引く。
+            JoinProjection::All if b.scope.has_using() => {
+                let v = b.scope.visible().get(out_index).copied().ok_or_else(|| {
+                    SqlSurfaceError::Internal {
+                        detail: "JOIN ORDER BY position out of range".to_string(),
+                    }
+                })?;
+                b.visible_cols(v)?
+            }
+            JoinProjection::All => {
+                // `*` は関係ごとに `id`（従来方式の表のみ）＋宣言列の順に展開済み。
+                let mut remaining = out_index;
+                let mut found = None;
+                for (rel, schema) in b.schemas.iter().enumerate() {
+                    let width =
+                        usize::from(schema.has_pseudo_id()).saturating_add(schema.columns.len());
+                    if remaining < width {
+                        found = Some((rel, *schema, remaining));
+                        break;
+                    }
+                    remaining -= width;
+                }
+                let (rel, schema, local) = found.ok_or_else(|| SqlSurfaceError::Internal {
+                    detail: "JOIN ORDER BY position out of range".to_string(),
+                })?;
+                let (slot, ty) = if schema.has_pseudo_id() && local == 0 {
+                    (ColumnSlot::Id, None)
+                } else {
+                    let idx = local - usize::from(schema.has_pseudo_id());
+                    let def = schema
+                        .columns
+                        .get(idx)
+                        .ok_or_else(|| SqlSurfaceError::Internal {
+                            detail: "JOIN ORDER BY position out of range".to_string(),
+                        })?;
+                    (ColumnSlot::Column(idx), Some(def.ty.clone()))
+                };
+                (b.col_from(rel, slot, ty.as_ref())?, Vec::new())
+            }
         };
-        let (c, fallbacks) = match b.scope.resolve_coalesce(target)? {
-            Some(idx) => b.merged_cols(idx)?,
-            None => (b.col(target)?, Vec::new()),
-        };
-        order.push(plain_order_for(&c, fallbacks, key.descending, key.nulls)?);
+        return plain_order_for(&c, fallbacks, key.descending, key.nulls);
     }
-    Ok(Shape::Plain { output, order })
+    // 非修飾の ORDER BY 対象が SELECT リストの別名に一致するときは、PostgreSQL と
+    // 同じく出力列（別名の指す列）を優先する。実在列の同名があっても別名側を採る。
+    let target = match (&validated.projection, key.target.qualifier()) {
+        (JoinProjection::Columns(colrefs), None) if !validated.column_aliases.is_empty() => {
+            let mut hits = colrefs
+                .iter()
+                .zip(validated.column_aliases.iter())
+                .filter(|(_, a)| a.as_deref() == Some(key.target.name()));
+            match (hits.next(), hits.next()) {
+                (Some(_), Some(_)) => {
+                    return Err(SqlSurfaceError::invalid_input(format!(
+                        "ORDER BY target {:?} is ambiguous",
+                        key.target.name()
+                    )))
+                }
+                (Some((colref, _)), None) => colref,
+                _ => &key.target,
+            }
+        }
+        _ => &key.target,
+    };
+    let (c, fallbacks) = match b.scope.resolve_coalesce(target)? {
+        Some(idx) => b.merged_cols(idx)?,
+        None => (b.col(target)?, Vec::new()),
+    };
+    plain_order_for(&c, fallbacks, key.descending, key.nulls)
 }
 
 fn build_aggregate_shape(
