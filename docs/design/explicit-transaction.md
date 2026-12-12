@@ -5370,7 +5370,8 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 | Describe(S) | 同上 | `recheck_prepared_schema_usage_writer` | writer |
 | Bind | refresh が解決済み | 同上 | writer |
 | Execute 前の再検査（`recheck_prepared_read_privileges_in_txn`） | - | 同上 | writer |
-| 非 refresh 分岐の USAGE 再検査（Bind は `recheck_prepared_schema_usage_in_txn`、Describe(S) は表の権限も判定する `recheck_prepared_privileges_for_describe_in_txn`） | - | 同上 | - |
+| 非 refresh 分岐の USAGE 再検査（Bind: `recheck_prepared_schema_usage_in_txn`） | - | 同上 | - |
+| 非 refresh 分岐の再検査（Describe(S): 表の権限も判定する `recheck_prepared_privileges_for_describe_in_txn`） | - | 同上 | writer |
 | `COPY` の宛先の記録（Bind）・照合（`require_copy_target_current`） | writer | - | - |
 
 - Describe(P) は wire-server が Bind 時に保持した列を返し、engine を呼ばない。Bind が REVOKE の後の列を公告しないため、公告の漏れは起きない。Bind より前の portal は Execute の版の照合で閉じる。
