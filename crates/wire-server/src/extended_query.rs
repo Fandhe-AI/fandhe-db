@@ -2619,10 +2619,22 @@ fn execute_portal<'e, S: WireStream>(
             .and_then(|portal| portal.prepared_snapshot.clone());
         let outcome = crate::simple_query::execute_with_emergency_registration(stream, || {
             match prepared_for_exec.as_deref() {
-                Some(prepared) => {
-                    engine.execute_prepared_in_txn(ctx, session, txn, prepared, &parsed)
-                }
-                None => engine.execute_parsed_in_txn(ctx, session, txn, &parsed),
+                // Bind 時の結果列を渡し、`RETURNING` つきの書き込みは定義が変わっていれば書く前に拒否させる。
+                Some(prepared) => engine.execute_prepared_in_txn_expecting(
+                    ctx,
+                    session,
+                    txn,
+                    prepared,
+                    &parsed,
+                    expected_columns.as_deref(),
+                ),
+                None => engine.execute_parsed_in_txn_expecting(
+                    ctx,
+                    session,
+                    txn,
+                    &parsed,
+                    expected_columns.as_deref(),
+                ),
             }
         });
         let pending_notices = notices.finish();

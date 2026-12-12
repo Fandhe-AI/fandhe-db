@@ -3749,6 +3749,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - PG17 照合: `scripts/pg17_compare/distinct_on/`（`postgres:17.11`）。受理形・`42P10`・`42703` は一致し、差は本実装が拒否する形だけ（`select-distinct-on.md` §7）。
 - 対象外（受け皿 #3534）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN・集合演算の FROM なし定数枝・FROM なしの `ORDER BY` と式の ON キー・CTE 本文のビュー越しの未知列の先行判定・他の入口（ビュー本文・CTAS・カーソル・`INSERT ... SELECT`・`COPY`・サブクエリ内側・`EXPLAIN`）。
 
+**Issue #3564（fix(engine): 書き込み文の RETURNING の列を権限の判定と同じ時点の表定義から導く。親 #3563。SQL-40 のポインタ。詳細は [schema-tenant-namespace.md](schema-tenant-namespace.md) の「判定の時点（Issue #3561）」）**: 依存・`unsafe`・公開 API の破壊的変更なし。書き込み文の Describe(S)・Bind は `RETURNING` の列を、重ね見または最新のスナップショット（`describe_write_target_schema`）から導き、`BEGIN` 時点の表定義を引かない。`bind_insert_select` は束縛に使った表定義も返し、列の型の導出に同じ定義を使う。Bind 時の結果列は `execute_prepared_in_txn_expecting`・`execute_parsed_in_txn_expecting`（`core/returning_expect.rs`）で Execute へ渡し、実行時の列と食い違えば書き込みの前に `0A000` で拒否する。テストは engine の `core/schema_acl_tests.rs`（`explicit_txn_returning_columns_use_latest_acl_snapshot`・`explicit_txn_insert_select_returning_type_follows_one_definition` ほか）・`sql_t01_39/sql31_returning_expect.rs`、wire-server の `wire_sql/wire_returning_definition_change.rs`。
+
 ### Issue #3642: LATERAL ビューの左側への同名列の ADD COLUMN（TABLE-18・SQL-62 のポインタ）
 
 - 内容: `ADD COLUMN` の共通本体が、依存ビューの分類の失敗・LATERAL の外側参照の束縛結果の変化を `0A000` で拒否する。参照時の LATERAL 本文の曖昧・未知の列は `42702`／`42703`。設計: `lateral-derived-table.md`「Issue #3642 追記」。依存・`unsafe`・CI 構成の変更なし。
