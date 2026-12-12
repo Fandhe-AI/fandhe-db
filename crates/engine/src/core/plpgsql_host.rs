@@ -469,15 +469,23 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         let mut writes = self.gate_parsed(&parsed)?;
         // 式位置の `nextval`（`PERFORM nextval('s') + 0` 等。Issue #4211）は `ConstSelect` として読み取りに
         // 分類されるが、採番は書き込みなので単独形と同じゲート（揮発性・台帳必須）へ通す。`currval` は対象外。
-        if let ParsedSql::Statement(Statement::ConstSelect(v)) = &parsed {
-            if crate::sql::const_select::calls_nextval(v, self.session.udfs()) {
-                if !self.opts.may_write {
-                    return Err(unsupported(
-                        "a non-volatile PL/pgSQL function cannot modify data",
-                    ));
-                }
-                writes = true;
+        let calls_nextval = match &parsed {
+            ParsedSql::Statement(Statement::ConstSelect(v)) => {
+                crate::sql::const_select::calls_nextval(v, self.session.udfs())
             }
+            // Issue #4280: `FROM` つき `SELECT` の投影の `nextval` も同じゲートへ通す。
+            ParsedSql::Statement(Statement::Scan(v)) => {
+                crate::sql::sequence_scan::scan_calls_nextval(v, self.session.udfs())
+            }
+            _ => false,
+        };
+        if calls_nextval {
+            if !self.opts.may_write {
+                return Err(unsupported(
+                    "a non-volatile PL/pgSQL function cannot modify data",
+                ));
+            }
+            writes = true;
         }
         if writes {
             // 本体の文は operation_id を持たない。台帳必須の構成では書き込みを実行前に拒否する

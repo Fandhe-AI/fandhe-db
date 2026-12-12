@@ -1,0 +1,241 @@
+//! `FROM` つき `SELECT` の投影位置にある `nextval`・`currval` の分割と合流（Issue #4280）。
+//!
+//! 役割: 最上位の単一表走査（[`ValidatedScan`]）の投影から採番項目を抜き取り、残りの走査と、行ごとに
+//! 評価する定数式（[`ValidatedConstSelect`]）へ分ける。結果は元の SELECT リスト上の位置へ合流する。
+//! 共有の束縛器は変えず、非対応の併用は採番前に固定文言の `0A000` で拒否する（fail-closed）。
+//! 評価順は行優先・項目の左から右。エラー文言に名前・値を含めない。
+
+use crate::sql::allowlist::{
+    ConstSelectItem, Projection, SelectItem, SqlSurfaceError, ValidatedConstSelect, ValidatedScan,
+};
+use crate::sql::exec::{Cell, ColumnMeta, QueryResult};
+use crate::sql::routine_fold::{FoldMode, Folder};
+use crate::sql::udf_call::{Expr, UdfRegistry};
+
+/// 分割の結果。
+pub(crate) struct SequenceScanPlan {
+    /// 採番項目を除いた走査。
+    pub(crate) remaining: ValidatedScan,
+    /// 採番項目だけの定数式（行ごとに評価する）。
+    pub(crate) items: ValidatedConstSelect,
+    /// 採番項目の元の SELECT リスト上の位置（昇順）。
+    pub(crate) positions: Vec<usize>,
+}
+
+/// 式が (`nextval`／`currval` を含むか, ルーチンを含むか, `nextval` を含むか)。
+fn detect(expr: &Expr, registry: &UdfRegistry) -> (bool, bool, bool) {
+    let mut f = Folder::new(registry, FoldMode::Detect);
+    // `Detect` は式木を変えず、拒否もしない。
+    let _ = f.fold(expr, false);
+    (f.found_sequence(), f.found(), f.found_nextval())
+}
+
+fn items_of(v: &ValidatedScan) -> &[SelectItem] {
+    match v.projection() {
+        Projection::Items(items) => items,
+        _ => &[],
+    }
+}
+
+/// 投影に `nextval`／`currval` を含む走査か。
+pub(crate) fn scan_calls_sequence(v: &ValidatedScan, registry: &UdfRegistry) -> bool {
+    items_of(v).iter().any(|i| match i {
+        SelectItem::Expr { expr, .. } => detect(expr, registry).0,
+        SelectItem::Column(_) => false,
+    })
+}
+
+/// 投影に `nextval`（採番する側）を含むか。`currval` だけなら偽（PL/pgSQL 本体の書き込みゲート用）。
+pub(crate) fn scan_calls_nextval(v: &ValidatedScan, registry: &UdfRegistry) -> bool {
+    items_of(v).iter().any(|i| match i {
+        SelectItem::Expr { expr, .. } => detect(expr, registry).2,
+        SelectItem::Column(_) => false,
+    })
+}
+
+fn unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "nextval and currval in a FROM query support only a constant select-list item on a single table without ORDER BY, LIMIT, OFFSET, windows or subqueries",
+    )
+}
+
+/// 採番項目を抜き取って走査と定数式に分ける。
+/// - 前提: [`scan_calls_sequence`] が真
+/// - エラー: 非対応の併用・行に依存する項目・ルーチンを含む項目は `0A000`（採番前）
+pub(crate) fn split(
+    v: &ValidatedScan,
+    registry: &UdfRegistry,
+) -> Result<SequenceScanPlan, SqlSurfaceError> {
+    if !v.order_by.is_empty()
+        || !v.order_keys.is_empty()
+        || !v.limit_implicit
+        || v.offset != 0
+        || !v.window_items.is_empty()
+        || v.distinct_on.is_some()
+        || v.with_ties
+        || v.has_value_subqueries()
+    {
+        return Err(unsupported());
+    }
+    let mut seq_items = Vec::new();
+    let mut positions = Vec::new();
+    let mut rest: Vec<SelectItem> = Vec::new();
+    for (idx, item) in items_of(v).iter().enumerate() {
+        match item {
+            SelectItem::Expr { expr, alias } if detect(expr, registry).0 => {
+                if detect(expr, registry).1
+                    || crate::sql::const_select::reject_non_constant(expr).is_err()
+                {
+                    return Err(unsupported());
+                }
+                seq_items.push(ConstSelectItem {
+                    expr: expr.clone(),
+                    alias: alias.clone(),
+                    aggregate: None,
+                });
+                positions.push(idx);
+            }
+            other => rest.push(other.clone()),
+        }
+    }
+    if seq_items.is_empty() {
+        return Err(unsupported());
+    }
+    let projection = if rest.iter().all(|i| matches!(i, SelectItem::Column(_))) {
+        Projection::Columns(
+            rest.into_iter()
+                .filter_map(|i| match i {
+                    SelectItem::Column(n) => Some(n),
+                    SelectItem::Expr { .. } => None,
+                })
+                .collect(),
+        )
+    } else {
+        Projection::Items(rest)
+    };
+    let mut remaining = v.clone();
+    remaining.projection = projection;
+    Ok(SequenceScanPlan {
+        remaining,
+        items: ValidatedConstSelect {
+            items: seq_items,
+            where_clause: None,
+            having: None,
+            limit: None,
+            offset: None,
+        },
+        positions,
+    })
+}
+
+fn too_large() -> SqlSurfaceError {
+    SqlSurfaceError::Internal {
+        detail: "sequence select result is too large".to_string(),
+    }
+}
+
+/// 採番項目の列メタと行ごとのセルを、`positions` の位置へ挿入して合流する。
+/// - 前提: `per_row` は `result.rows` と同じ行数で、各行は `metas` と同じ件数
+/// - エラー: 件数・位置の不整合は `Internal`、バイト上限超過は確保前に拒否
+pub(crate) fn merge(
+    mut result: QueryResult,
+    metas: Vec<ColumnMeta>,
+    per_row: Vec<Vec<Cell>>,
+    positions: &[usize],
+) -> Result<QueryResult, SqlSurfaceError> {
+    let mismatch = || SqlSurfaceError::Internal {
+        detail: "sequence select merge mismatch".to_string(),
+    };
+    if per_row.len() != result.rows.len()
+        || metas.len() != positions.len()
+        || per_row.iter().any(|r| r.len() != positions.len())
+    {
+        return Err(mismatch());
+    }
+    let mut total = crate::sql::cursor::estimate_result_bytes(&result);
+    for cells in &per_row {
+        for c in cells {
+            let b = std::mem::size_of::<Cell>()
+                .checked_add(crate::sql::cursor::estimate_cell_bytes(c))
+                .ok_or_else(too_large)?;
+            total = total.checked_add(b).ok_or_else(too_large)?;
+        }
+    }
+    if total > crate::arena::MAX_ARENA_TOTAL_BYTES {
+        return Err(too_large());
+    }
+    for (meta, &pos) in metas.into_iter().zip(positions) {
+        if pos > result.columns.len() {
+            return Err(mismatch());
+        }
+        result.columns.insert(pos, meta);
+    }
+    for (row, cells) in result.rows.iter_mut().zip(per_row) {
+        row.cells
+            .try_reserve(cells.len())
+            .map_err(|_| too_large())?;
+        for (cell, &pos) in cells.into_iter().zip(positions) {
+            if pos > row.cells.len() {
+                return Err(mismatch());
+            }
+            row.cells.insert(pos, cell);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::exec::ResultRow;
+
+    fn meta(name: &str) -> ColumnMeta {
+        ColumnMeta::Computed {
+            name: name.to_string(),
+            ty: None,
+        }
+    }
+
+    fn result(cols: &[&str], rows: &[&[i64]]) -> QueryResult {
+        QueryResult {
+            columns: cols.iter().map(|c| meta(c)).collect(),
+            rows: rows
+                .iter()
+                .map(|r| ResultRow {
+                    id: 0,
+                    score: 0.0,
+                    cells: r.iter().map(|v| Cell::SignedInteger(*v)).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn merge_inserts_at_positions() {
+        let r = result(&["a", "b"], &[&[1, 2], &[3, 4]]);
+        let per_row = vec![
+            vec![Cell::SignedInteger(10), Cell::SignedInteger(11)],
+            vec![Cell::SignedInteger(20), Cell::SignedInteger(21)],
+        ];
+        let out = merge(r, vec![meta("x"), meta("y")], per_row, &[0, 2]).unwrap();
+        assert_eq!(out.columns.len(), 4);
+        let cells: Vec<_> = out.rows[1].cells.clone();
+        assert_eq!(
+            cells,
+            vec![
+                Cell::SignedInteger(20),
+                Cell::SignedInteger(3),
+                Cell::SignedInteger(21),
+                Cell::SignedInteger(4)
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_rejects_mismatches() {
+        let r = result(&["a"], &[&[1]]);
+        assert!(merge(r.clone(), vec![meta("x")], Vec::new(), &[0]).is_err());
+        let per_row = vec![vec![Cell::Null]];
+        assert!(merge(r, vec![meta("x")], per_row, &[5]).is_err());
+    }
+}

@@ -219,6 +219,10 @@ impl EngineCore {
             super::ParsedSql::Statement(Statement::BufferedView(v)) => {
                 Self::is_function_scan_view(v)
             }
+            // Issue #4280: 投影に `nextval`／`currval` を持つ単一表走査も暗黙 Tx で実行する。
+            super::ParsedSql::Statement(Statement::Scan(v)) => {
+                crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs())
+            }
             _ => false,
         }
     }
@@ -304,5 +308,63 @@ impl EngineCore {
         };
         let result = crate::sql::const_select::run_with_routines(validated, &udfs, &mut host)?;
         Ok(crate::sql::SqlOutcome::Query(result))
+    }
+
+    /// 投影に `nextval`／`currval` を持つ単一表走査（Issue #4280）を、開いている Tx の上で実行する。呼び出し元は
+    /// `execute_in_active_txn` の専用の腕だけ。
+    /// - 順序: 形の検査（`0A000`）→ 採番項目の名前解決・権限（`42P01`／`42809`→`42501`。行の有無によらない）→
+    ///   残りの走査（`54000` はここで返り消費ゼロ）→ 出力行ごと・項目の左から右に採番 → 位置へ合流。
+    /// - 行が 0 件なら writer を取らず採番しない。途中の失敗は払い出し済みの値を戻さない。
+    /// - 走査は呼び出し元の `PolicyContext`（RLS）だけで行う。
+    pub(super) fn execute_scan_with_sequences<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        validated: &crate::sql::allowlist::ValidatedScan,
+    ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        use crate::sql::allowlist::Statement;
+        let udfs = session.udfs().clone();
+        let plan = crate::sql::sequence_scan::split(validated, &udfs)?;
+        let metas = {
+            let mut host = RoutineCallHost {
+                core: self,
+                ctx,
+                session,
+                txn,
+            };
+            crate::sql::const_select::preflight_sequences(&plan.items, &udfs, &mut host)?.columns()
+        };
+        let crate::sql::SqlOutcome::Query(result) =
+            self.read_only_in_active_txn(ctx, session, &*txn, Statement::Scan(plan.remaining))?
+        else {
+            return Err(SqlSurfaceError::Internal {
+                detail: "sequence scan did not return a query result".to_string(),
+            });
+        };
+        let mut per_row: Vec<Vec<crate::sql::exec::Cell>> = Vec::new();
+        per_row
+            .try_reserve(result.rows.len())
+            .map_err(|_| SqlSurfaceError::Internal {
+                detail: "sequence select result is too large".to_string(),
+            })?;
+        {
+            let mut host = RoutineCallHost {
+                core: self,
+                ctx,
+                session,
+                txn,
+            };
+            for _ in &result.rows {
+                crate::interrupt::check()?;
+                per_row.push(crate::sql::const_select::run_sequence_row(
+                    &plan.items,
+                    &udfs,
+                    &mut host,
+                )?);
+            }
+        }
+        let merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
+        Ok(crate::sql::SqlOutcome::Query(merged))
     }
 }

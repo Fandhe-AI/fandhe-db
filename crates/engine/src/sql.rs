@@ -151,6 +151,7 @@ pub mod policy_ddl;
 pub(crate) mod privilege_gate;
 pub mod role_ddl;
 pub(crate) mod routine_fold;
+pub(crate) mod sequence_scan;
 pub mod trigger_ddl;
 pub(crate) mod udf_load;
 pub(crate) mod upsert_add;

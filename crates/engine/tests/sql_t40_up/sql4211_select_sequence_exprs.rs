@@ -152,6 +152,7 @@ fn expression_positions_and_multiple_items() {
     assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 10);
 }
 
+// tracked: #3534
 #[test]
 fn rejected_forms_do_not_consume() {
     let (core, _g) = new_core("sql4211_rej");
@@ -159,7 +160,7 @@ fn rejected_forms_do_not_consume() {
     auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
     auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
     for q in [
-        "SELECT nextval('sq') FROM t",
+        "SELECT nextval('sq') FROM t LIMIT 1",
         "SELECT CASE WHEN true THEN 1 ELSE nextval('sq') END",
         "SELECT COALESCE(1, nextval('sq'))",
         "SELECT nextval('sq') LIMIT 1",
@@ -343,22 +344,17 @@ fn bind_parameter_argument_is_accepted() {
     }
 }
 
-/// `FROM` つき・行に依存する式・投影以外の位置の拒否の固定。PG17 が受理する未実装の形で、
-/// 受け皿は `FROM` つきが #4280、それ以外が #3534。拒否は値を消費しない。
-// tracked: #4280
+/// 行に依存する式の拒否の固定。PG17 が受理する未実装の形で、拒否は値を消費しない。
+/// `FROM` つきで行に依存しない形の受理は `sql4280_select_sequence_from`。
+// tracked: #3534
 #[test]
-fn from_and_row_dependent_forms_are_rejected_without_consuming() {
+fn row_dependent_forms_are_rejected_without_consuming() {
     let (core, _g) = new_core("sql4211_from");
     let mut s = ddl_session();
     auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
     auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
-    for q in [
-        "SELECT nextval('sq') FROM t",
-        "SELECT nextval('sq'), a FROM t",
-        "SELECT a + nextval('sq') FROM t",
-    ] {
-        assert_eq!(code(auto(&core, "alice", &mut s, q)), "0A000", "{q}");
-    }
+    let q = "SELECT a + nextval('sq') FROM t";
+    assert_eq!(code(auto(&core, "alice", &mut s, q)), "0A000", "{q}");
     assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
 }
 
