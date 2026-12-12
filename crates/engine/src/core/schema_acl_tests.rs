@@ -1298,3 +1298,63 @@ fn explicit_txn_prepared_orders_checks_within_each_point() {
     core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
         .expect("rollback");
 }
+
+/// カーソル文の Describe(S)（wire が解決結果を使い回す分岐で呼ぶ入口）は、Parse の後の表の SELECT の
+/// 取り消しも Bind と同じ `42501`・同じ文言で拒否する（Issue #3568）。取り消し前は通り、列は返さない。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn cursor_describe_rechecks_table_select_like_bind() {
+    let (core, _g, mut o, mut a) = fixture("sacl_cursor_desc");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &a,
+            "DECLARE c CURSOR FOR SELECT id, name FROM s.t",
+            &[],
+        )
+        .expect("parse");
+    for in_txn in [false, true] {
+        let mut txn = core.new_session_transaction();
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+                .expect("begin");
+        }
+        core.recheck_prepared_privileges_for_describe_in_txn(
+            &a,
+            &txn,
+            &prepared,
+            &prepared.dummy_parsed,
+        )
+        .unwrap_or_else(|e| panic!("in_txn={in_txn}: {} {e}", e.wire_code()));
+        assert!(core
+            .describe_parsed_in_txn(&a, &txn, &prepared.dummy_parsed)
+            .expect("columns")
+            .is_none());
+        ok(&core, "t1", &mut o, "REVOKE SELECT ON s.t FROM alice");
+        // USAGE だけを見る入口は通る（表の権限を見ない）。
+        assert!(core
+            .recheck_prepared_schema_usage_in_txn(&a, &txn, &prepared)
+            .is_ok());
+        let described = core
+            .recheck_prepared_privileges_for_describe_in_txn(
+                &a,
+                &txn,
+                &prepared,
+                &prepared.dummy_parsed,
+            )
+            .expect_err("select revoked");
+        let bound = core
+            .bind_prepared_in_txn(&a, &txn, &prepared, &[])
+            .expect_err("select revoked");
+        assert_eq!(described.wire_code(), "42501", "in_txn={in_txn}");
+        assert_eq!(bound.wire_code(), "42501", "in_txn={in_txn}");
+        assert_eq!(described.to_string(), bound.to_string(), "in_txn={in_txn}");
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+                .expect("rollback");
+        }
+        ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
+    }
+}

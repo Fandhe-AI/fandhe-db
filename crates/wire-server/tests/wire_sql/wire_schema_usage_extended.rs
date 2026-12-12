@@ -6,7 +6,7 @@
 //! PostgreSQL 17 の不在は `42P01` で、`3F000` は同 ADR D4 の既存の差。他テナントの SCHEMA は不在と同じ `3F000` で、
 //! 応答本体まで区別できない。拡張クエリは Parse が USAGE を見ないため、表の SELECT 権限が
 //! あれば Parse は通り、Bind と文の Describe（'D' 'S'。カーソル文の DECLARE を含む）で `42501` になる。どの段でも
-//! 行（DataRow）と列メタ（RowDescription）は返らない。
+//! 行（DataRow）と列メタ（RowDescription）は返らない。カーソル文の Describe(S) は表の SELECT の取り消しも Bind と同じく反映する。
 //!
 //! 束縛の作り方は `wire_privilege_oracle.rs` と同じ（users ファイルのユーザー `alice` と同名の LOGIN ロールが
 //! テナント内にあるため、接続が現在ロールへ束縛される）。engine の単体は `core/schema_acl_tests.rs`。
@@ -443,6 +443,59 @@ fn wire_revoke_usage_after_parse_is_reflected_by_describe_and_bind() {
             "42501",
         );
         assert_eq!(described, bound, "{name}: describe and bind wording");
+    }
+}
+
+/// カーソル文（`DECLARE ... CURSOR FOR SELECT`）は Parse の後に表の SELECT だけを取り消すと、Describe(S) も
+/// Bind と同じ `42501`・同じ文言で拒否する（Issue #3568）。取り消し前は ParameterDescription・NoData を返す
+/// （自動コミットと、`BEGIN` の後に取り消す明示トランザクションの両方）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn wire_cursor_describe_rechecks_table_select_like_bind() {
+    for in_txn in [false, true] {
+        let (addr, _guard, core) = serve(&format!("wire-cursor-describe-{in_txn}"), false);
+        let mut owner = bound_session(OWNER, true);
+        setup(
+            &core,
+            OBSERVER_TENANT,
+            &mut owner,
+            "GRANT USAGE ON SCHEMA s TO alice",
+        );
+        let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        let sql = "DECLARE c CURSOR FOR SELECT id, name FROM s.t";
+        assert_eq!(kinds(&parse_named(&mut a, "cur", sql)), b"1Z".to_vec());
+        // 陰性対照: 取り消し前は ParameterDescription・NoData。
+        assert_eq!(
+            kinds(&describe_named(&mut a, "cur")),
+            b"tnZ".to_vec(),
+            "in_txn={in_txn}: before revoke"
+        );
+        if in_txn {
+            assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec());
+        }
+        setup(
+            &core,
+            OBSERVER_TENANT,
+            &mut owner,
+            "REVOKE SELECT ON s.t FROM alice",
+        );
+        let described = expect_error_at("describe", &describe_named(&mut a, "cur"), b"EZ", "42501");
+        if in_txn {
+            // 拒否で中断した Tx を畳み、Bind を新しい Tx で試す。
+            assert_eq!(kinds(&simple(&mut a, "ROLLBACK")), b"CZ".to_vec());
+            assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec());
+        }
+        let bound = expect_error_at(
+            "bind",
+            &bind_execute_named(&mut a, "cur", None),
+            b"EZ",
+            "42501",
+        );
+        assert_eq!(described, bound, "in_txn={in_txn}: wording");
+        if in_txn {
+            let _ = simple(&mut a, "ROLLBACK");
+        }
     }
 }
 

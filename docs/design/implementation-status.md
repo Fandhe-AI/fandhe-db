@@ -3768,3 +3768,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 続きの Execute は、保持行を送る前に最初の Execute と同じゲート（`recheck_portal_read_gate`: 同一性 → 生存 → USAGE → 表の権限）を通す。拒否のときは portal を `Failed` にして保持行を手放す。production の変更は wire-server のみ。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」の続きの Execute。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `wire_schema_usage_extended` の `wire_suspended_*` 3 件（修正前は取り消し後も行を返して失敗することを確認）。
 - 対象外: 残る差 (1)(3) は受け皿 #3563。持ち越したカーソルの中断 portal の再開時の再検査の結線は受け皿 #3340。
+
+### Issue #3568: DECLARE ... CURSOR FOR SELECT の Describe(S) を Bind と同じ表の権限の判定に揃える（SQL-40・RLS-12 のポインタ）
+
+- 内容: Describe(S) の解決結果を使い回す分岐（束縛ロールではカーソル文）が USAGE だけを再検査していたのを、新設の `recheck_prepared_privileges_for_describe_in_txn`（`core/temp_route.rs`）へ差し替え、Bind と同じ `check_prepared_acl_by_point` で生存 → USAGE → 表の権限を判定する。Execute 直前の再検査と本体を共有し、出口は Bind と同じ Tx 対応の scrub。列の導出は従来のまま。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
+- 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。

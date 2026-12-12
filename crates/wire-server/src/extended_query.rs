@@ -1817,12 +1817,13 @@ fn handle_describe_body(
                             .describe_prepared_in_txn(session, txn, prepared)
                             .map_err(HandlerError::Sql)?
                     } else {
-                        // Issue #3532: 解決結果を使い回す分岐（束縛ロールではカーソル文が通る）でも、Bind と
-                        // 同じく SCHEMA 修飾の USAGE を Describe 時点の ACL で検査する（Parse は USAGE を見ない）。
-                        // 上の 2 分岐は `describe_prepared_in_txn` が内部で検査する。拒否は Bind と同じ `42501`。
-                        // 読み取り元は `describe_prepared_in_txn` と同じ（writer 取得前は `BEGIN` 時点。Issue #3561）。
+                        // 解決結果を使い回す分岐（束縛ロールではカーソル文が通る）でも、Bind と同じく時点ごとに
+                        // 生存 → USAGE → 表の権限を判定してから、カーソルの列を従来の経路で導く
+                        // （Parse は権限を見ない。上の 2 分岐は `describe_prepared_in_txn` が内部で検査する）。
                         engine
-                            .recheck_prepared_schema_usage_in_txn(session, txn, prepared)
+                            .recheck_prepared_privileges_for_describe_in_txn(
+                                session, txn, prepared, parsed,
+                            )
                             .map_err(HandlerError::Sql)?;
                         engine
                             .describe_parsed_in_txn(session, txn, parsed)

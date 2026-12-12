@@ -1377,43 +1377,67 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         parsed: &ParsedSql,
     ) -> Result<(), SqlSurfaceError> {
-        let result = (|| {
-            let parsed = parsed.peel_session_route();
-            // SCHEMA の USAGE の DDL だけの Tx は、共有 write txn の判定だけで通す（確定済みとの AND にしない。Issue #4040）。
-            if let Some(w) = Self::schema_usage_writer(txn)? {
-                self.recheck_prepared_schema_usage_writer(session, prepared, w)?;
-                return self.require_prepared_read_privileges_src(
-                    session,
-                    prepared,
-                    parsed,
-                    crate::sql::privilege_gate::read::AclSource::Writer(w),
-                );
-            }
-            let read_snap = Self::describe_snapshot(txn)?;
-            // Bind と同じ規則（`check_prepared_acl_by_point`）で、時点ごとに生存 → USAGE → 表の権限を判定し直す
-            // （Bind 後の `REVOKE USAGE` も反映する）。
-            let usage_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap);
-            let select_snap = Self::acl_snapshot_for(parsed, read_snap);
-            let latest_own;
-            let latest = if session.object_privileges_enforced()
-                && (read_snap.is_some() || usage_snap.is_none() || select_snap.is_none())
-            {
-                latest_own = self.begin_read_txn()?;
-                Some(&latest_own)
-            } else {
-                None
-            };
-            self.check_prepared_acl_by_point(
+        let result =
+            self.recheck_prepared_read_privileges_unscrubbed(session, txn, prepared, parsed);
+        self.scrub_for_session(session, result)
+    }
+
+    /// Describe(S) が、解決結果を使い回す分岐（束縛ロールではカーソル文）で呼ぶ権限の再検査。読み取り元と
+    /// 判定順は Bind と同じ（`check_prepared_acl_by_point`）で、時点ごとに生存 → USAGE → 表の権限を判定する。
+    /// 拒否は Bind と同じ `42501`・`42P01` で、出口も Bind と同じ Tx 対応の scrub を通す。未束縛のセッションは何もしない。
+    pub fn recheck_prepared_privileges_for_describe_in_txn(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        parsed: &ParsedSql,
+    ) -> Result<(), SqlSurfaceError> {
+        self.recheck_prepared_read_privileges_unscrubbed(session, txn, prepared, parsed)
+            .map_err(|e| self.scrub_error_in_txn(session, txn, e))
+    }
+
+    /// 上の 2 つの入口が共有する判定の本体（scrub しない）。
+    fn recheck_prepared_read_privileges_unscrubbed(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        parsed: &ParsedSql,
+    ) -> Result<(), SqlSurfaceError> {
+        let parsed = parsed.peel_session_route();
+        // SCHEMA の USAGE の DDL だけの Tx は、共有 write txn の判定だけで通す（確定済みとの AND にしない。Issue #4040）。
+        if let Some(w) = Self::schema_usage_writer(txn)? {
+            self.recheck_prepared_schema_usage_writer(session, prepared, w)?;
+            return self.require_prepared_read_privileges_src(
                 session,
                 prepared,
-                read_snap,
-                read_snap.is_some(),
-                latest,
-                || Ok(parsed),
-            )?;
-            Ok(())
-        })();
-        self.scrub_for_session(session, result)
+                parsed,
+                crate::sql::privilege_gate::read::AclSource::Writer(w),
+            );
+        }
+        let read_snap = Self::describe_snapshot(txn)?;
+        // Bind と同じ規則（`check_prepared_acl_by_point`）で、時点ごとに生存 → USAGE → 表の権限を判定し直す
+        // （Bind 後の `REVOKE USAGE` も反映する）。
+        let usage_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap);
+        let select_snap = Self::acl_snapshot_for(parsed, read_snap);
+        let latest_own;
+        let latest = if session.object_privileges_enforced()
+            && (read_snap.is_some() || usage_snap.is_none() || select_snap.is_none())
+        {
+            latest_own = self.begin_read_txn()?;
+            Some(&latest_own)
+        } else {
+            None
+        };
+        self.check_prepared_acl_by_point(
+            session,
+            prepared,
+            read_snap,
+            read_snap.is_some(),
+            latest,
+            || Ok(parsed),
+        )?;
+        Ok(())
     }
 
     /// 準備済み文の参照先（文に直接現れる表・ビュー・matview）の同一性を、実行時のカタログ（明示 Tx では
@@ -1526,8 +1550,9 @@ impl EngineCore {
     /// 読み取り元で判定する: writer 取得前は `BEGIN` 時点のスナップショット（Issue #2403 の読み取り元の契約。
     /// 最新のカタログで判定する静的な `EXPLAIN`・`USING PLAN` は除く）、それ以外は最新の確定済みスナップショット。
     /// `BEGIN` 時点で判定したときは、最新の確定済み状態でも生存と USAGE を確かめる（両方の時点で満たすときだけ通す）。
-    /// wire-server の Bind・Describe(S) が、解決結果を使い回す分岐（`PreparedStatement::Parsed`）で呼ぶ
-    /// （Parse は USAGE を見ないため、拡張クエリではここが USAGE の検査点）。
+    /// wire-server の Bind が、解決結果を使い回す分岐（`PreparedStatement::Parsed`）で呼ぶ
+    /// （Parse は USAGE を見ないため、拡張クエリではここが USAGE の検査点）。Describe(S) の同じ分岐は、
+    /// 表の権限も判定する [`Self::recheck_prepared_privileges_for_describe_in_txn`] を使う。
     pub fn recheck_prepared_schema_usage_in_txn(
         &self,
         session: &SessionState,
