@@ -324,7 +324,7 @@ CACHE は引き続き `0A000` で、内部の値は 1 固定のまま。永続�
 
 ### 10.3 対象外・申し送り
 
-- SELECT 位置の `nextval` の単独形は #3798 で受理した（`SequenceFnKind::Nextval`。式位置・`$n` は `0A000`）。`currval` の単独形は未対応のまま。追記先（既存 Issue か新規起票か）はユーザー確認が要る
+- SELECT 位置の `nextval` の単独形は #3798 で受理した（`SequenceFnKind::Nextval`）。式位置・`$n`・`currval` の単独形は #4211 で受理した。追記先（既存 Issue か新規起票か）はユーザー確認が要る
 - ROLLBACK の後にクラッシュした場合の `setval` の消失（PostgreSQL は即時に永続化する）。補強 txn と同じ系統として扱い、#1692 で不採用と確定した（[§11.2](#112-補強-txn-の不採用)）
 - `INSERT VALUES (lastval())`・`setval` の `$n`・`NULL` 引数（PostgreSQL は strict で `NULL` を返す）・キャスト付き引数は `0A000`／`42601`
 - 修飾名（#1717）、CACHE（後続）
@@ -566,7 +566,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 修飾名: `public.<名>` は search_path を介さず public の名前、組み込み SCHEMA・`pg_temp` の修飾は SEQUENCE が無いため `42P01`、テナント SCHEMA の修飾は従来どおり解決器が内部キーへ置き換える。解決は `sql::sequence_fn::normalize_sequence_name` の 1 箇所。`setval`・INSERT の `VALUES`・列 `DEFAULT` の修飾名は変えない。
 - `$n`: `SELECT` の `nextval($n)`・`currval($n)` の唯一の引数だけ受理する（`setval`・`lastval` の `$n` は従来どおり `0A000`）。公告する引数型は text（OID 25）、結果列は bigint（OID 20）。
 - DDL を積んだ Tx: 呼び出しが `nextval`・`currval` だけの `SELECT` は、`SequenceFunction` と同じ条件（`removed` でなく、SCHEMA の DDL を積んでいない〔`added_only` は可〕）で受理する。
-- 既知の差・制限（fail-closed。`FROM` つきの拒否を固定するテストは `tracked: #4211`）:
+- 既知の差・制限（fail-closed。`FROM` つきの拒否を固定するテストは `tracked: #3534`）:
   - `FROM` つき・行に依存する式・投影以外の位置（`WHERE`・`ORDER BY` 等）・`CASE` の分岐や `COALESCE` の第 2 引数以降・集計・`LIMIT`／`OFFSET`・サブクエリ・`INSERT ... SELECT`・CTAS・ビュー本文は固定文言の `0A000` のまま。PL/pgSQL 本体は、VOLATILE 関数の本体の式位置だけ SELECT と同じ畳み込みで受理し、STABLE／IMMUTABLE 等の書き込み禁止の関数の本体は `0A000`。受理しない形は値を消費しない。
   - 式評価器は整数を f64 で運ぶため、2^53 を超える値は、呼び出しだけを返す項目（i32 を超える値は整数リテラルとして bigint になる）以外の演算・キャストで `22003` になる（値は消費済み）。
   - 単項マイナス（`-nextval(..)`）は既存の構文段が受理しない。

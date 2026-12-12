@@ -2995,7 +2995,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 照合時点で受け皿の無かった差は、ユーザー承認のうえ次のとおり起票した。
 
 1. ENUM 列の結果列の型 OID（本実装は `25`）: #3797 で据え置きと判断（型固有の OID の公告は #3562 の U7）
-2. `SELECT nextval('seq')` の形（起票時は Tx 内・自動コミットともに `0A000`）: #3798 で単独形を受理（テナントの SCHEMA の修飾名は解決器を通して受理済み。`currval` の単独形・式位置・`$n`・`public.`・組み込み SCHEMA・`pg_temp` の修飾は #4211 で受理。`FROM` つきなどの残りは #4211 の残件）
+2. `SELECT nextval('seq')` の形（起票時は Tx 内・自動コミットともに `0A000`）: #3798 で単独形を受理（テナントの SCHEMA の修飾名は解決器を通して受理済み。`currval` の単独形・式位置・`$n`・`public.`・組み込み SCHEMA・`pg_temp` の修飾は #4211 で受理。`FROM` つきなどの残りは #3534）
 3. `INSERT ... SELECT` の内側の集合返却関数（`42601`）・式つき列のビュー定義（`42601`）: #3799（受理に変えた。下の「後続の記録（#3799）」）
 4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800（解消。列名 `id` の予約が原因で、採番方式の表では受理）
 
@@ -6198,11 +6198,11 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **構文**: `SELECT nextval('<名>') [AS <別名>] [;]` を `setval`・`lastval` と同じ専用検証器で受理する。テナントの SCHEMA の修飾名（`'s.q'`）は解決器（`rewrite_sequence_name_literals`）が `#<schema_id>.<name>` に直して受理し、SCHEMA が無ければ `3F000`・SEQUENCE が無ければ `42P01`（PG17 と同じ。SCHEMA はテナントごとで、他テナントの SCHEMA は存在しない扱い）。`$n`・`public.`・組み込み SCHEMA・`pg_temp` の修飾・引用付きは `0A000`、識別子規則違反・引数の過不足・数値引数は `42601`、`FROM`・追加項目・演算子は `0A000`。`currval` の単独形・式位置は従来どおり。
 - **実行**: 判定順は解決（不在 `42P01`・他種別 `42809`）→ 権限（USAGE か UPDATE。`42501`）→ セッション件数の事前検査（`54000`）→ 採番（上限到達 `2200H`）→ `currval`・`lastval` の記録。拒否は値を消費する前に返る。autocommit は自前の write txn で採番して commit し、Tx 内は共有 write txn で採番する（RESTART 済み ID は #3702 の Tx カーソル）。
 - **非トランザクション性**: ROLLBACK・`ROLLBACK TO` でメモリ上の現在値は戻らない（PostgreSQL と同じ）。書き込み文として扱うため READ ONLY の Tx は `25006`、wire の autocommit は commit 境界を通る。
-- **PL/pgSQL 本体**: 本体の単独形の `nextval` は受理済み（#3763）。式位置は #4211。
+- **PL/pgSQL 本体**: 本体の単独形の `nextval` は受理済み（#3763）。式位置は #4211 で受理した（VOLATILE 関数の本体）。
 - **テナント境界**: 定義はカタログ共有で、現在値・`currval`・`lastval` はテナントごと。不在の応答は名前以外が一致する。
 - **PG17 の再照合**: `scripts/pg17_compare.sh` で `serial_identity.scn`・`isolated_forms.scn` を流し、`nextval` の値（`5`・`100`・`501`、`ROLLBACK` 後の `42P01`・`ALTER SEQUENCE RESTART` の取り消し）の記録が PG17 と一致した。両シナリオの他の差は別 Issue の既知の差（`ADD COLUMN serial` など）で本 Issue の範囲外。engine のテストは同じ絶対値で固定した。
 - テスト: engine の `sql3798_select_nextval`・allowlist の単体テスト、wire-server の `wire_sequence_setval::select_nextval_simple_and_extended`。
-- **対象外**: `SELECT` の中の `nextval`・`currval` の式位置・`$n`・`currval` の単独形・修飾名は #4211 で受理した（記録は `sequence-namespace-and-ledger.md`「Issue #4211」）。`FROM` つきなどの拒否を固定するテストは `tracked: #4211`。PL/pgSQL 本体の `nextval` は #3763。
+- **対象外**: `SELECT` の中の `nextval`・`currval` の式位置・`$n`・`currval` の単独形・修飾名は #4211 で受理した（記録は `sequence-namespace-and-ledger.md`「Issue #4211」）。`FROM` つきなどの拒否を固定するテストは `tracked: #3534`。PL/pgSQL 本体の `nextval` は #3763 で受理し、VOLATILE 関数の式位置は #4211 で受理した。
 
 ## #4208 の実装記録（`DROP COLUMN` の後に同名の列を `ADD COLUMN` したときの旧列の列 ACL。SQL-80・SQL-40 のポインタ。親 #3533）
 

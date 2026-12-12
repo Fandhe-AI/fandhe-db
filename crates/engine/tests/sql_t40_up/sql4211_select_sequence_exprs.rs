@@ -343,8 +343,9 @@ fn bind_parameter_argument_is_accepted() {
     }
 }
 
-/// `FROM` つき・行に依存する式・投影以外の位置の拒否の固定。受理は #4211 の残件で扱う。拒否は値を消費しない。
-// tracked: #4211
+/// `FROM` つき・行に依存する式・投影以外の位置の拒否の固定。PG17 が受理する未実装の形で、
+/// 受け皿は #3534。拒否は値を消費しない。
+// tracked: #3534
 #[test]
 fn from_and_row_dependent_forms_are_rejected_without_consuming() {
     let (core, _g) = new_core("sql4211_from");

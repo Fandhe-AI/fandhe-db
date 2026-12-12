@@ -134,8 +134,11 @@ fn do_block_accepts_body_sequence_calls() {
     assert_eq!(auto_next(&core, "alice", "s"), 41);
 }
 
-/// 数値変数の `setval`・`STABLE` 関数は閉じたままで、採番を消費しない（数値変数は #4211）。
-// tracked: #4211
+/// 数値変数の `setval`・`STABLE` 関数は閉じたままで、採番を消費しない。
+/// 数値変数の `setval` は PG17 が受理する未実装の形（受け皿は #3534）。`STABLE` 関数の本体の採番は書き込み禁止の
+/// 関数を閉じる安全弁で、根拠は `sequence-namespace-and-ledger.md`「Issue #4211 実装記録」の既知の差。
+// tracked: #3534
+// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
 fn closed_forms_stay_rejected_and_consume_nothing() {
     let (core, _g) = new_core("sql3763-closed");
