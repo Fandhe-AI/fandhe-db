@@ -88,12 +88,13 @@ impl EngineCore {
             (InsertSelectTxn::InTxn(write_txn), true) => Some(*write_txn),
             _ => None,
         };
-        let bound = self.bind_insert_select(
+        let (bound, _) = self.bind_insert_select(
             session,
             stmt,
             &crate::sql::parser::LiteralSkip::NONE,
             &self.result_limits,
             writer,
+            None,
         )?;
         self.execute_insert_select(
             mode,
@@ -133,6 +134,12 @@ impl EngineCore {
         // RETURNING は評価より前に束縛する（未知の列は SELECT を走らせる前に `42703`）。
         let returning =
             crate::sql::parser::bind_returning_with_udfs(req.returning, &schema, session.udfs())?;
+        // Issue #3564: Bind 後に定義が変わっていれば、台帳・内側 SELECT・書き込みの前に拒否する。
+        if let Some(projection) = returning.as_ref() {
+            super::returning_expect::verify(req.returning, || {
+                crate::sql::returning::column_meta(projection, &schema)
+            })?;
+        }
         let targets = resolve_target_columns(&schema, req.columns)?;
 
         // `ON CONFLICT` の静的束縛（対象解決・SET 右辺）は台帳照合・内側 SELECT の評価より前に行う

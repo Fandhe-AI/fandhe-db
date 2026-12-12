@@ -33,12 +33,12 @@ const OWNER: u64 = 2;
 /// 他テナントで SCHEMA `zz_secret_s` を作るロールの ID。
 const FOREIGN_OWNER: u64 = 3;
 
-fn ctx(tenant: &str) -> PolicyContext {
+pub(crate) fn ctx(tenant: &str) -> PolicyContext {
     PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
         .expect("valid tenant")
 }
 
-fn bound_session(id: u64, ddl: bool) -> SessionState {
+pub(crate) fn bound_session(id: u64, ddl: bool) -> SessionState {
     let mut s = SessionState::default();
     s.bind_role_ids(id, id);
     if ddl {
@@ -47,7 +47,7 @@ fn bound_session(id: u64, ddl: bool) -> SessionState {
     s
 }
 
-fn setup(core: &EngineCore, tenant: &str, s: &mut SessionState, sql: &str) {
+pub(crate) fn setup(core: &EngineCore, tenant: &str, s: &mut SessionState, sql: &str) {
     if let Err(e) = core.execute_sql_in_session(&ctx(tenant), s, sql) {
         panic!("setup {tenant}: {sql}: {e}");
     }
@@ -114,10 +114,10 @@ fn serve(
 }
 
 /// 応答 1 件（種別バイト・本体）。
-type Reply = (u8, Vec<u8>);
+pub(crate) type Reply = (u8, Vec<u8>);
 
 /// ReadyForQuery（'Z'）までの応答をすべて読む。
-fn read_until_ready(stream: &mut TcpStream) -> Vec<Reply> {
+pub(crate) fn read_until_ready(stream: &mut TcpStream) -> Vec<Reply> {
     let mut out = Vec::new();
     loop {
         let reply = read_message(stream);
@@ -172,17 +172,17 @@ fn parse_bind_describe_portal(stream: &mut TcpStream, sql: &str) -> Vec<Reply> {
     read_until_ready(stream)
 }
 
-fn simple(stream: &mut TcpStream, sql: &str) -> Vec<Reply> {
+pub(crate) fn simple(stream: &mut TcpStream, sql: &str) -> Vec<Reply> {
     send_simple_query(stream, sql);
     read_until_ready(stream)
 }
 
-fn kinds(replies: &[Reply]) -> Vec<u8> {
+pub(crate) fn kinds(replies: &[Reply]) -> Vec<u8> {
     replies.iter().map(|(k, _)| *k).collect()
 }
 
 /// ErrorResponse 本体から指定のフィールド（`C`・`M` など）の値を取り出す。
-fn field(body: &[u8], kind: u8) -> String {
+pub(crate) fn field(body: &[u8], kind: u8) -> String {
     let mut rest = body;
     while let Some((&ty, tail)) = rest.split_first() {
         if ty == 0 {
@@ -199,7 +199,12 @@ fn field(body: &[u8], kind: u8) -> String {
 
 /// 応答列が `expected` の種別列と一致し、その中の ErrorResponse が `sqlstate` であることを確認して、
 /// ErrorResponse の文言を返す。行（'D'）・列メタ（'T'）が無いことは種別列の一致で固定される。
-fn expect_error_at(label: &str, replies: &[Reply], expected: &[u8], sqlstate: &str) -> String {
+pub(crate) fn expect_error_at(
+    label: &str,
+    replies: &[Reply],
+    expected: &[u8],
+    sqlstate: &str,
+) -> String {
     assert_eq!(
         kinds(replies),
         expected.to_vec(),
@@ -346,14 +351,14 @@ fn wire_foreign_schema_is_indistinguishable_from_missing_on_every_step() {
 }
 
 /// 名前付きの文を Parse だけして Sync する（USAGE が有効な時点の Parse を、後の Describe・Bind と分けるため）。
-fn parse_named(stream: &mut TcpStream, name: &str, sql: &str) -> Vec<Reply> {
+pub(crate) fn parse_named(stream: &mut TcpStream, name: &str, sql: &str) -> Vec<Reply> {
     send_length_prefixed_message(stream, b'P', &parse_body(name, sql, 0));
     send_length_prefixed_message(stream, b'S', &[]);
     read_until_ready(stream)
 }
 
 /// 名前付きの文の Describe(S) だけを送って Sync する。
-fn describe_named(stream: &mut TcpStream, name: &str) -> Vec<Reply> {
+pub(crate) fn describe_named(stream: &mut TcpStream, name: &str) -> Vec<Reply> {
     let mut body = vec![b'S'];
     body.extend_from_slice(name.as_bytes());
     body.push(0);
@@ -442,7 +447,11 @@ fn wire_revoke_usage_after_parse_is_reflected_by_describe_and_bind() {
 }
 
 /// 名前付き portal へ Bind して Sync する（明示トランザクションの中では Sync の後も portal が残る）。
-fn bind_named_portal(stream: &mut TcpStream, portal: &str, statement: &str) -> Vec<Reply> {
+pub(crate) fn bind_named_portal(
+    stream: &mut TcpStream,
+    portal: &str,
+    statement: &str,
+) -> Vec<Reply> {
     let mut body = Vec::new();
     body.extend_from_slice(portal.as_bytes());
     body.push(0);
@@ -456,7 +465,7 @@ fn bind_named_portal(stream: &mut TcpStream, portal: &str, statement: &str) -> V
     read_until_ready(stream)
 }
 
-fn execute_portal(stream: &mut TcpStream, portal: &str) -> Vec<Reply> {
+pub(crate) fn execute_portal(stream: &mut TcpStream, portal: &str) -> Vec<Reply> {
     send_length_prefixed_message(stream, b'E', &execute_body(portal, 0));
     send_length_prefixed_message(stream, b'S', &[]);
     read_until_ready(stream)

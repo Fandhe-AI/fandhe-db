@@ -42,6 +42,7 @@ mod sql29_subquery_scalar;
 mod sql30_window;
 mod sql31_deferred_writer;
 mod sql31_deferred_writer_regression;
+mod sql31_returning_expect;
 mod sql31_serialization_failure;
 mod sql31_serialization_failure_concurrent;
 mod sql31_serialization_failure_tenants;

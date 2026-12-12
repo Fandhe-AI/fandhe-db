@@ -89,6 +89,9 @@ mod conflict_bind_check;
 // INSERT ... SELECT の実行本体（SQL-51・Issue #1733）。
 mod insert_select_exec;
 
+// 準備済み文の Execute が Bind 時の `RETURNING` の列と実行時の定義の差を書き込み前に検出する（Issue #3564）。
+mod returning_expect;
+
 // `EXPLAIN INSERT` の実行本体（束縛までを行い書き込まない。Issue #2051）。
 mod insert_explain_exec;
 
@@ -8288,15 +8291,13 @@ impl EngineCore {
         write_txn: &redb::WriteTransaction,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
-        let bound = self.bind_insert_select(session, stmt, skip, limits, Some(write_txn))?;
+        let (bound, schema) =
+            self.bind_insert_select(session, stmt, skip, limits, Some(write_txn), None)?;
         match bound.returning {
-            Some(projection) => {
-                let schema = table_schema_in(write_txn, &stmt.table_name)?;
-                Ok(Some(crate::sql::returning::column_meta(
-                    &projection,
-                    &schema,
-                )?))
-            }
+            Some(projection) => Ok(Some(crate::sql::returning::column_meta(
+                &projection,
+                &schema,
+            )?)),
             None => Ok(None),
         }
     }
@@ -8707,6 +8708,22 @@ impl EngineCore {
         prepared: &PreparedSql,
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        self.execute_prepared_in_txn_expecting(ctx, session, txn, prepared, parsed, None)
+    }
+
+    /// [`Self::execute_prepared_in_txn`] に、Bind 時に確定した結果列 `expected_columns` を渡す版（Issue #3564）。
+    /// `RETURNING` つきの `INSERT`・`INSERT ... SELECT`・`DELETE`・`UPDATE` は、実行時の表定義から導く列が
+    /// `expected_columns` と食い違えば、行・台帳に触れる前に固定文言の `0A000` で拒否する（Bind 後の表の作り直し）。
+    pub fn execute_prepared_in_txn_expecting<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        prepared: &PreparedSql,
+        parsed: &ParsedSql,
+        expected_columns: Option<&[crate::sql::exec::ColumnMeta]>,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
         self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
@@ -8724,6 +8741,19 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        self.execute_parsed_in_txn_expecting(ctx, session, txn, parsed, None)
+    }
+
+    /// [`Self::execute_parsed_in_txn`] の、Bind 時の結果列を渡す版（[`Self::execute_prepared_in_txn_expecting`] と同じ契約）。
+    pub fn execute_parsed_in_txn_expecting<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        parsed: &ParsedSql,
+        expected_columns: Option<&[crate::sql::exec::ColumnMeta]>,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
         self.execute_parsed_in_txn_unscrubbed(ctx, session, txn, parsed)
@@ -10119,6 +10149,10 @@ impl EngineCore {
     /// 確定済みカタログではなく write txn から読む（同じ Tx の DDL の結果を見る。実行本体の
     /// `dml_table_schema` と同じ読み取り源）。それ以外（autocommit・DDL 済みでない Tx・Describe・EXPLAIN）は
     /// `None` で、従来どおり確定済みカタログを読む。
+    ///
+    /// `target_snap` は `writer` が無いときの挿入先スキーマの読み取り元（呼び出し側が開いた最新の確定済み
+    /// スナップショット。重ね見があればそちらが優先。`None` なら新しく開く）。束縛に使った挿入先スキーマを
+    /// 返し、呼び出し側は `RETURNING` の列の導出に同じ定義を使う（束縛と列を別の定義で読まない）。
     fn bind_insert_select(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -10126,8 +10160,12 @@ impl EngineCore {
         skip: &crate::sql::parser::LiteralSkip,
         limits: &crate::result_limits::ResultLimits,
         writer: Option<&redb::WriteTransaction>,
+        target_snap: Option<&redb::ReadTransaction>,
     ) -> Result<
-        crate::sql::insert_select::BoundInsertSelectTarget,
+        (
+            crate::sql::insert_select::BoundInsertSelectTarget,
+            crate::catalog::TableSchema,
+        ),
         crate::sql::allowlist::SqlSurfaceError,
     > {
         // `LIMIT` を暗黙付与した文（Issue #2615）は、付与値（行数上限 + 1）が Describe の `LIMIT` 範囲検査で
@@ -10156,7 +10194,7 @@ impl EngineCore {
         // 重ね見が無ければ従来どおり確定済みカタログ（`describe_schema_overlaid` が `read_txn_with_schema` へ戻る）。
         let schema = match writer {
             Some(write_txn) => table_schema_in(write_txn, &stmt.table_name)?,
-            None => self.describe_schema_overlaid(&stmt.table_name)?,
+            None => self.describe_write_target_schema(target_snap, &stmt.table_name)?,
         };
         let bound = crate::sql::insert_select::bind(stmt, &schema, &source, session.udfs())?;
         // `ON CONFLICT` 併用（Issue #2614）の静的な誤りは Describe 段・内側 SELECT の評価前に返す
@@ -10171,7 +10209,7 @@ impl EngineCore {
                 crate::sql::insert_select::resolve_target_columns(&schema, Some(&bound.columns))?;
             crate::sql::insert_select::reject_omitted_id_upsert(&schema, &targets)?;
         }
-        Ok(bound)
+        Ok((bound, schema))
     }
 
     /// Issue #927・SQL-29 (a)・TASK-213: `Self::parse_sql_prepared` が拡張
@@ -14342,6 +14380,20 @@ impl EngineCore {
             } else {
                 None
             };
+            // 列を最新から導く文の読み取り元（Issue #3564）。`BEGIN` 時点で判定するときは、最新の判定に使った `extra`
+            // （権限を判定しない主体は最新を 1 回だけ開く）。それ以外の `src` はすでに最新。
+            let columns_own;
+            let latest_for_columns = if reads_begin {
+                match extra {
+                    Some(latest) => Some(latest),
+                    None => {
+                        columns_own = self.begin_read_txn()?;
+                        Some(&columns_own)
+                    }
+                }
+            } else {
+                src
+            };
             // Issue #3532: Bind と同じ USAGE の再検査（`describe_prepared_in_session` と同じ理由）。
             // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
             if let Some(w) = Self::schema_usage_writer(txn)? {
@@ -14423,8 +14475,9 @@ impl EngineCore {
                 &prepared.where_equality_dummy_flags,
                 &self.result_limits,
                 if overlaid { None } else { src },
-                // 最新のカタログで列を導く文（`USING PLAN`）は、権限判定に使った同じ最新のスナップショットで導く。
-                if reads_begin || overlaid { None } else { src },
+                // 最新のカタログで列を導く文（`USING PLAN`・書き込み文の `RETURNING`。Issue #3564）は、最新の権限判定に
+                // 使った同じスナップショットで導く（`BEGIN` 時点で判定する明示 Tx では、その最新側の `extra`）。
+                if overlaid { None } else { latest_for_columns },
                 None,
             )
         })();
@@ -14951,6 +15004,26 @@ impl EngineCore {
         }
     }
 
+    /// 書き込み文の `RETURNING` の列を導く書き込み先の表定義（Issue #3564）。重ね見（DDL 済みの Tx）→
+    /// 呼び出し側が権限の判定に使った最新の確定済みスナップショット `latest_snap` → 無ければ新しく開いた最新、の順。
+    /// `BEGIN` 時点のスナップショットは読まない（書き込みは writer 取得後の最新の定義で行うため）。
+    fn describe_write_target_schema(
+        &self,
+        latest_snap: Option<&redb::ReadTransaction>,
+        table_name: &str,
+    ) -> Result<crate::catalog::TableSchema, crate::sql::allowlist::SqlSurfaceError> {
+        match crate::sql::txn_overlay::overlay_schema(&self.storage, table_name) {
+            Some(Some(schema)) => Ok(schema),
+            Some(None) => Err(crate::sql::allowlist::SqlSurfaceError::UndefinedTable {
+                name: table_name.to_string(),
+            }),
+            None => match latest_snap {
+                Some(snap) => table_schema_in(snap, table_name),
+                None => Ok(self.read_txn_with_schema(table_name)?.1),
+            },
+        }
+    }
+
     /// [`Self::describe_schema_overlaid`] の複数テーブル版。重ね見に載っていない表は、1 つの read txn
     /// （同一スナップショット）でまとめて確定済みカタログから取得する（[`Self::read_txn_with_schemas`] と同じ保証。
     /// 表ごとに read txn を開くと、並行 COMMIT を跨いで表同士の型が食い違いうる）。Tx 内で変更された表だけを
@@ -15089,8 +15162,8 @@ impl EngineCore {
     }
 
     /// [`Self::describe_parsed_in_session_snap`] の本体。`latest_snap` は、`BEGIN` 時点ではなく最新のカタログで
-    /// 列を導く文（`USING PLAN` の SELECT。実行が自前で確定スナップショットを開く）に使う、呼び出し側が開いた最新の
-    /// 確定済みスナップショット（`None` なら各照会が開く）。Describe(S)（`describe_prepared_in_*`）が、権限判定と
+    /// 列を導く文（`USING PLAN` の SELECT・書き込み文の `RETURNING`。実行が自前で最新を開く）に使う、呼び出し側が
+    /// 開いた最新の確定済みスナップショット（`None` なら各照会が開く）。Describe(S)（`describe_prepared_in_*`）が、権限判定と
     /// 同じトランザクションを渡して列の導出を同じ時点にそろえる（Issue #3561）。
     ///
     /// `writer` は、DDL を積んだ Tx の `INSERT ... SELECT` の内側 SELECT を束縛するときだけ `Some`
@@ -15239,7 +15312,7 @@ impl EngineCore {
                 limits,
             ),
             ParsedSql::Insert(stmt) => {
-                let schema = self.describe_schema_overlaid(&stmt.table_name)?;
+                let schema = self.describe_write_target_schema(latest_snap, &stmt.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     stmt.returning.as_ref(),
                     &schema,
@@ -15267,21 +15340,19 @@ impl EngineCore {
                 .map(Some),
             // SQL-51・Issue #1732: 束縛（列数・型）を通した上で、`RETURNING` の列メタだけを返す。
             ParsedSql::InsertSelect(stmt) => {
-                let bound = self.bind_insert_select(
+                let (bound, schema) = self.bind_insert_select(
                     session,
                     stmt,
                     skip_vector_literal_validation,
                     limits,
                     None,
+                    latest_snap,
                 )?;
                 match bound.returning {
-                    Some(projection) => {
-                        let schema = self.describe_schema_overlaid(&stmt.table_name)?;
-                        Ok(Some(crate::sql::returning::column_meta(
-                            &projection,
-                            &schema,
-                        )?))
-                    }
+                    Some(projection) => Ok(Some(crate::sql::returning::column_meta(
+                        &projection,
+                        &schema,
+                    )?)),
                     None => Ok(None),
                 }
             }
@@ -15359,7 +15430,7 @@ impl EngineCore {
             // Issue #1691: 結果列（1 列・bigint）だけを返し、`setval` の書き込みは実行しない。
             ParsedSql::SequenceFunction(stmt) => Ok(Some(crate::sql::sequence_fn::columns(stmt))),
             ParsedSql::Delete(DeleteStatement::SingleRow(v)) => {
-                let schema = self.describe_schema_overlaid(&v.table_name)?;
+                let schema = self.describe_write_target_schema(latest_snap, &v.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning.as_ref(),
                     &schema,
@@ -15376,7 +15447,7 @@ impl EngineCore {
             // で `RETURNING` を実行結線済みのため、`INSERT`・単一行 `DELETE` と
             // 同じ規則で結果列を返す（`RETURNING` なしは `None`）。
             ParsedSql::Delete(DeleteStatement::Predicate(v)) => {
-                let schema = self.describe_schema_overlaid(v.table_name())?;
+                let schema = self.describe_write_target_schema(latest_snap, v.table_name())?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning(),
                     &schema,
@@ -15390,7 +15461,7 @@ impl EngineCore {
                 }
             }
             ParsedSql::Update(ValidatedUpdateForm::Single(v)) => {
-                let schema = self.describe_schema_overlaid(&v.table_name)?;
+                let schema = self.describe_write_target_schema(latest_snap, &v.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning.as_ref(),
                     &schema,
@@ -15404,7 +15475,7 @@ impl EngineCore {
                 }
             }
             ParsedSql::Update(ValidatedUpdateForm::Predicate(v)) => {
-                let schema = self.describe_schema_overlaid(v.table_name())?;
+                let schema = self.describe_write_target_schema(latest_snap, v.table_name())?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning(),
                     &schema,
@@ -23841,6 +23912,10 @@ impl EngineCore {
                 .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "execute_insert_returning_form called without RETURNING".to_string(),
             })?;
+        // Issue #3564: Bind 後に定義が変わっていれば、書き込みの前に拒否する。
+        returning_expect::verify(stmt.returning.as_ref(), || {
+            crate::sql::returning::column_meta(&returning, &schema)
+        })?;
         self.reject_index_derived_conflict_constraint(
             &stmt.table_name,
             stmt.on_conflict.as_ref(),
@@ -24677,6 +24752,10 @@ impl EngineCore {
         .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
             detail: "execute_predicate_delete_returning_form called without RETURNING".to_string(),
         })?;
+        // Issue #3564: Bind 後に定義が変わっていれば、書き込みの前に拒否する。
+        returning_expect::verify(stmt.returning(), || {
+            crate::sql::returning::column_meta(&returning, &schema)
+        })?;
         let resolved = match pre {
             Some(resolved) => resolved,
             None => {
@@ -24722,6 +24801,10 @@ impl EngineCore {
                 .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "execute_delete_returning_form called without RETURNING".to_string(),
             })?;
+        // Issue #3564: Bind 後に定義が変わっていれば、書き込みの前に拒否する。
+        returning_expect::verify(stmt.returning.as_ref(), || {
+            crate::sql::returning::column_meta(&returning, &schema)
+        })?;
         let bound = crate::sql::parser::bind_delete(stmt)?;
         crate::sql::exec::execute_delete_returning_in(
             target,
@@ -25035,6 +25118,10 @@ impl EngineCore {
                 .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
                     detail: "execute_update_returning_form called without RETURNING".to_string(),
                 })?;
+        // Issue #3564: Bind 後に定義が変わっていれば、書き込みの前に拒否する。
+        returning_expect::verify(projection, || {
+            crate::sql::returning::column_meta(&returning, &schema)
+        })?;
         match stmt {
             ValidatedUpdateForm::Single(_) => {
                 let _sparsevec_limits_scope = self.sparsevec_limits_scope();

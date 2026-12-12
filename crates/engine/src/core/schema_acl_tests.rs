@@ -832,13 +832,74 @@ fn explicit_txn_refresh_resolves_using_plan_on_latest_catalog() {
         .expect("rollback");
 }
 
-/// 書き込み文の `RETURNING` の列は、writer 取得前の明示トランザクションでも最新の確定済みの表定義から導く
-/// （書き込みは writer 取得後の最新の定義で行うため、実行時の結果列と揃える）。権限判定の時点（`BEGIN` 時点と
-/// 最新）との差は設計記録 `docs/design/schema-tenant-namespace.md` の「判定の時点（Issue #3561）」の残る差で、
-/// #3563 で扱う。`BEGIN` の後に別の接続が表を別の列の型で作り直すと、Describe(S) は新しい定義の型を返す。
+/// 書き込み文の `RETURNING` の列は、writer 取得前の明示トランザクションでも、最新の権限判定に使うスナップショットと
+/// 同じ最新の表定義から導く（書き込みは writer 取得後の最新の定義で行うため、実行時の結果列と揃える。
+/// 設計記録 `docs/design/schema-tenant-namespace.md` の「判定の時点（Issue #3561）」）。`BEGIN` の後に別の接続が
+/// 表を別の列の型で作り直すと、Describe(S) は新しい定義の型を返す。
 #[test]
-fn explicit_txn_returning_columns_use_latest_table_definition() {
-    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_returning");
+fn explicit_txn_returning_columns_use_latest_acl_snapshot() {
+    for (i, sql) in [
+        "DELETE FROM s.w WHERE id = $1 RETURNING n",
+        "INSERT INTO s.w (id, n) VALUES ($1, $2) RETURNING n",
+        "UPDATE s.w SET n = $1 WHERE id = $2 RETURNING n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g, mut o, mut a) = fixture(&format!("sacl_prep_txn_returning{i}"));
+        ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "CREATE TABLE s.w (id BIGINT PRIMARY KEY, n BIGINT)",
+        );
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON s.w TO alice",
+        );
+        assert!(a.bind_resolution_tenant("t1"));
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+            .unwrap_or_else(|e| panic!("parse {sql} {} {e}", e.wire_code()));
+        let mut txn = core.new_session_transaction();
+        core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+            .expect("begin");
+        ok(&core, "t1", &mut o, "DROP TABLE s.w");
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "CREATE TABLE s.w (id BIGINT PRIMARY KEY, n TEXT)",
+        );
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON s.w TO alice",
+        );
+        let columns = core
+            .describe_prepared_in_txn(&a, &txn, &prepared)
+            .unwrap_or_else(|e| panic!("describe {sql} {} {e}", e.wire_code()))
+            .expect("columns");
+        let shown = format!("{columns:?}");
+        assert!(
+            shown.contains("Text") && !shown.contains("BigInt"),
+            "{sql}: {shown}"
+        );
+        core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+            .expect("rollback");
+    }
+}
+
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）。最新の判定を通らない定義から列を返さない
+/// 作り直しの後に最新の権限が無ければ、`BEGIN` 時点で通る文でも `42501` で、列を返さない。
+#[test]
+fn explicit_txn_returning_columns_not_returned_without_latest_privilege() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_returning_denied");
     ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
     ok(
         &core,
@@ -865,18 +926,95 @@ fn explicit_txn_returning_columns_use_latest_table_definition() {
         &mut o,
         "CREATE TABLE s.w (id BIGINT PRIMARY KEY, n TEXT)",
     );
-    ok(&core, "t1", &mut o, "GRANT SELECT, DELETE ON s.w TO alice");
-    let columns = core
+    let err = core
         .describe_prepared_in_txn(&a, &txn, &prepared)
-        .unwrap_or_else(|e| panic!("describe {} {e}", e.wire_code()))
-        .expect("columns");
-    let shown = format!("{columns:?}");
-    assert!(
-        shown.contains("Text") && !shown.contains("BigInt"),
-        "{shown}"
+        .expect_err("denied");
+    assert_eq!(err.wire_code(), "42501", "{err}");
+}
+
+/// `INSERT ... SELECT` の `RETURNING` の型は、束縛に使った挿入先の定義から導く（`BEGIN` の後に列の順が変わる
+/// 作り直しでも、別の列の型も `XX000` も返さない）。
+#[test]
+fn explicit_txn_insert_select_returning_type_follows_one_definition() {
+    for (i, order) in [
+        "a BIGINT, b TEXT",
+        "b TEXT, a BIGINT",
+        "c BOOLEAN, b TEXT, a BIGINT",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g, mut o, mut a) = fixture(&format!("sacl_prep_txn_ins_sel{i}"));
+        ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "CREATE TABLE s.w (id BIGINT PRIMARY KEY, a BIGINT, b TEXT)",
+        );
+        ok(&core, "t1", &mut o, "GRANT SELECT, INSERT ON s.w TO alice");
+        assert!(a.bind_resolution_tenant("t1"));
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_session(
+                &a,
+                "INSERT INTO s.w (id, a, b) SELECT id, id, name FROM s.t RETURNING a",
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code()));
+        let mut txn = core.new_session_transaction();
+        core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+            .expect("begin");
+        ok(&core, "t1", &mut o, "DROP TABLE s.w");
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            &format!("CREATE TABLE s.w (id BIGINT PRIMARY KEY, {order})"),
+        );
+        ok(&core, "t1", &mut o, "GRANT SELECT, INSERT ON s.w TO alice");
+        let columns = core
+            .describe_prepared_in_txn(&a, &txn, &prepared)
+            .unwrap_or_else(|e| panic!("describe {order}: {} {e}", e.wire_code()))
+            .expect("columns");
+        let shown = format!("{columns:?}");
+        assert!(
+            shown.contains("BigInt") && !shown.contains("Text") && !shown.contains("Bool"),
+            "{order}: {shown}"
+        );
+    }
+}
+
+/// Describe(S) は `BEGIN` 時点の表定義を引かない。権限を判定しない主体では、`BEGIN` の後に作られた表への
+/// 書き込み文も、`RETURNING` の有無によらず列を導ける（最新の確定済みスナップショットから導く）。
+#[test]
+fn explicit_txn_write_describe_works_for_table_created_after_begin() {
+    let (core, _g, mut o, _a) = fixture("sacl_prep_txn_new_table");
+    let mut u = SessionState::default();
+    assert!(u.bind_resolution_tenant("t1"));
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut u, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(
+        &core,
+        "t1",
+        &mut o,
+        "CREATE TABLE s.late (id BIGINT PRIMARY KEY, n BIGINT)",
     );
-    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
-        .expect("rollback");
+    for (sql, has_columns) in [
+        (
+            "INSERT INTO s.late (id, n) VALUES ($1, $2) RETURNING n",
+            true,
+        ),
+        ("INSERT INTO s.late (id, n) VALUES ($1, $2)", false),
+    ] {
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_session(&u, sql, &[])
+            .unwrap_or_else(|e| panic!("parse {sql} {} {e}", e.wire_code()));
+        let columns = core
+            .describe_prepared_in_txn(&u, &txn, &prepared)
+            .unwrap_or_else(|e| panic!("describe {sql} {} {e}", e.wire_code()));
+        assert_eq!(columns.is_some(), has_columns, "{sql}: {columns:?}");
+    }
 }
 
 #[test]
