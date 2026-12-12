@@ -355,13 +355,14 @@ impl EngineCore {
                 session,
                 txn,
             };
+            // 走査結果の分を先に計上し、採番結果は 1 行ごとに保持前へ累計して上限（1 GiB）で打ち切る。
+            let mut total = crate::sql::cursor::estimate_result_bytes(&result);
             for _ in &result.rows {
                 crate::interrupt::check()?;
-                per_row.push(crate::sql::const_select::run_sequence_row(
-                    &plan.items,
-                    &udfs,
-                    &mut host,
-                )?);
+                let cells =
+                    crate::sql::const_select::run_sequence_row(&plan.items, &udfs, &mut host)?;
+                total = crate::sql::sequence_scan::charge_row(total, &cells)?;
+                per_row.push(cells);
             }
         }
         let merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;

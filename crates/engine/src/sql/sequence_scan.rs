@@ -53,7 +53,7 @@ pub(crate) fn scan_calls_nextval(v: &ValidatedScan, registry: &UdfRegistry) -> b
     })
 }
 
-fn unsupported() -> SqlSurfaceError {
+pub(crate) fn unsupported() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(
         "nextval and currval in a FROM query support only a constant select-list item on a single table without ORDER BY, LIMIT, OFFSET, windows or subqueries",
     )
@@ -134,6 +134,23 @@ fn too_large() -> SqlSurfaceError {
     }
 }
 
+/// 採番項目 1 行分のセル `cells` を累計 `total` へ加え、既存の結果バイト上限（`MAX_ARENA_TOTAL_BYTES`）を
+/// 超えるなら確保前に拒否する。呼び出し元は `execute_scan_with_sequences` の行ループ（保持前に 1 行ごと）と
+/// [`merge`]（最終確認）。上限超過・加算の桁あふれは fail-closed で `Internal`。
+pub(crate) fn charge_row(total: usize, cells: &[Cell]) -> Result<usize, SqlSurfaceError> {
+    let mut total = total;
+    for c in cells {
+        let b = std::mem::size_of::<Cell>()
+            .checked_add(crate::sql::cursor::estimate_cell_bytes(c))
+            .ok_or_else(too_large)?;
+        total = total.checked_add(b).ok_or_else(too_large)?;
+    }
+    if total > crate::arena::MAX_ARENA_TOTAL_BYTES {
+        return Err(too_large());
+    }
+    Ok(total)
+}
+
 /// 採番項目の列メタと行ごとのセルを、`positions` の位置へ挿入して合流する。
 /// - 前提: `per_row` は `result.rows` と同じ行数で、各行は `metas` と同じ件数
 /// - エラー: 件数・位置の不整合は `Internal`、バイト上限超過は確保前に拒否
@@ -154,15 +171,7 @@ pub(crate) fn merge(
     }
     let mut total = crate::sql::cursor::estimate_result_bytes(&result);
     for cells in &per_row {
-        for c in cells {
-            let b = std::mem::size_of::<Cell>()
-                .checked_add(crate::sql::cursor::estimate_cell_bytes(c))
-                .ok_or_else(too_large)?;
-            total = total.checked_add(b).ok_or_else(too_large)?;
-        }
-    }
-    if total > crate::arena::MAX_ARENA_TOTAL_BYTES {
-        return Err(too_large());
+        total = charge_row(total, cells)?;
     }
     for (meta, &pos) in metas.into_iter().zip(positions) {
         if pos > result.columns.len() {
@@ -229,6 +238,15 @@ mod tests {
                 Cell::SignedInteger(4)
             ]
         );
+    }
+
+    #[test]
+    fn charge_row_stops_at_the_byte_limit_before_retention() {
+        let big = Cell::Text("x".repeat(1024));
+        let near = crate::arena::MAX_ARENA_TOTAL_BYTES - 16;
+        assert!(charge_row(near, std::slice::from_ref(&big)).is_err());
+        assert!(charge_row(usize::MAX - 8, std::slice::from_ref(&big)).is_err());
+        assert!(charge_row(0, &[big]).is_ok());
     }
 
     #[test]

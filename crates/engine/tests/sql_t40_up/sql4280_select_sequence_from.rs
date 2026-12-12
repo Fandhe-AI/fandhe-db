@@ -525,3 +525,59 @@ fn volatile_function_body_consumes() {
     assert_eq!(grid(auto(&core, &mut s, "SELECT f()")), vec![some(&[1])]);
     assert_eq!(next(&core, &mut s, "sq"), 3);
 }
+
+/// guarded DDL（POLICY）を積んだ Tx では、採番付きの走査も `SELECT nextval(...)`（FROM なし）と同じく 0A000 で閉じ、
+/// 値を消費しない（ゲート `post_ddl_read_allowed` が採番付き `Scan` を読み取りとして素通りさせない）。
+// intentional: guarded DDL 後の採番は書き込み扱いで、受理しない
+#[test]
+fn guarded_ddl_transaction_rejects_sequence_scan() {
+    let (core, _g, mut s) = setup("sql4280_guarded", 2);
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    tx(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE POLICY t_sel ON t FOR SELECT USING (a > 0)",
+    )
+    .unwrap();
+    assert_eq!(
+        code(tx(&core, &mut s, &mut txn, "SELECT nextval('sq') FROM t")),
+        "0A000"
+    );
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    // 比較対象: FROM なしの `SELECT nextval(...)` も同じ 0A000。
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    tx(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE POLICY t_sel ON t FOR SELECT USING (a > 0)",
+    )
+    .unwrap();
+    assert_eq!(
+        code(tx(&core, &mut s, &mut txn, "SELECT nextval('sq')")),
+        "0A000"
+    );
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+}
+
+/// 一時表に対する採番付き走査は Describe と Execute が同じ SQLSTATE で拒否する（残る拒否。受け皿 #3534）。
+// tracked: #3534
+#[test]
+fn temp_table_sequence_scan_describe_matches_execute() {
+    let (core, _g, mut s) = setup("sql4280_temp", 1);
+    auto(&core, &mut s, "CREATE TEMP TABLE tt (a INTEGER)").unwrap();
+    auto(&core, &mut s, "INSERT INTO tt (a) VALUES (1)").unwrap();
+    let sql = "SELECT nextval('sq') FROM tt";
+    let exec = code(auto(&core, &mut s, sql));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let desc = core
+        .describe_prepared_in_session(&s, &prepared)
+        .expect_err("describe must reject");
+    assert_eq!(desc.wire_code(), exec);
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+}
