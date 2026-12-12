@@ -3755,8 +3755,53 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - PG17 照合: `scripts/pg17_compare/distinct_on/`（`postgres:17.11`）。受理形・`42P10`・`42703` は一致し、差は本実装が拒否する形だけ（`select-distinct-on.md` §7）。
 - 対象外（受け皿 #3534）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN・集合演算の FROM なし定数枝・FROM なしの `ORDER BY` と式の ON キー・CTE 本文のビュー越しの未知列の先行判定・他の入口（ビュー本文・CTAS・カーソル・`INSERT ... SELECT`・`COPY`・サブクエリ内側・`EXPLAIN`）。
 
+**Issue #3564（fix(engine): 書き込み文の RETURNING の列を権限の判定と同じ時点の表定義から導く。親 #3563。SQL-40 のポインタ。詳細は [schema-tenant-namespace.md](schema-tenant-namespace.md) の「判定の時点（Issue #3561）」）**: 依存・`unsafe`・公開 API の破壊的変更なし。書き込み文の Describe(S)・Bind は `RETURNING` の列を、重ね見または最新のスナップショット（`describe_write_target_schema`）から導き、`BEGIN` 時点の表定義を引かない。`bind_insert_select` は束縛に使った表定義も返し、列の型の導出に同じ定義を使う。Bind 時の結果列は `execute_prepared_in_txn_expecting`・`execute_parsed_in_txn_expecting`（`core/returning_expect.rs`）で Execute へ渡し、実行時の列と食い違えば書き込みの前に `0A000` で拒否する。テストは engine の `core/schema_acl_tests.rs`（`explicit_txn_returning_columns_use_latest_acl_snapshot`・`explicit_txn_insert_select_returning_type_follows_one_definition` ほか）・`sql_t01_39/sql31_returning_expect.rs`、wire-server の `wire_sql/wire_returning_definition_change.rs`。
+
 ### Issue #3642: LATERAL ビューの左側への同名列の ADD COLUMN（TABLE-18・SQL-62 のポインタ）
 
 - 内容: `ADD COLUMN` の共通本体が、依存ビューの分類の失敗・LATERAL の外側参照の束縛結果の変化を `0A000` で拒否する。参照時の LATERAL 本文の曖昧・未知の列は `42702`／`42703`。設計: `lateral-derived-table.md`「Issue #3642 追記」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql62_lateral_view`（形 1・形 2・内側の表への追加・変種・明示 Tx・偽陽性なし）、`sql::view` の単体テスト。PostgreSQL 17 実機との照合は未実施。
 - 対象外（受け皿 #3534）: 作成時の解決を保存して受理する方式。LATERAL を含まない相関副問い合わせの同種の束縛変化・一時表と RLS のある表を経由する経路の未固定分（いずれも受け皿 #3534）。
+
+### Issue #3566: 準備済み文の判定順を時点ごとの生存 → USAGE → 表の権限に揃える（SQL-40・RLS-12 のポインタ）
+
+- 内容: Bind・Describe(S)・Execute 直前の再検査の 3 入口を共通の `check_prepared_acl_by_point`（`core/temp_route.rs`）へ集約し、`BEGIN` 時点の判定を終えてから最新の判定へ進む。判定の集合は変えない。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」。依存・`unsafe` の変更なし。
+- 検証: `schema_acl_tests` の 3 件、wire の `wire_begin_point_table_privilege_precedes_latest_liveness`（修正前に `42P01` で失敗することを確認）。
+- 対象外: 残る差 (1)(3) は受け皿 #3563。簡易クエリの明示トランザクションの判定は変えない。
+
+### Issue #3567: 行数上限で中断した portal の続きの Execute でも権限を再検査する（SQL-40 のポインタ）
+
+- 内容: 続きの Execute は、保持行を送る前に最初の Execute と同じゲート（`recheck_portal_read_gate`: 同一性 → 生存 → USAGE → 表の権限）を通す。拒否のときは portal を `Failed` にして保持行を手放す。production の変更は wire-server のみ。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」の続きの Execute。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `wire_schema_usage_extended` の `wire_suspended_*` 3 件（修正前は取り消し後も行を返して失敗することを確認）。
+- 対象外: 残る差 (1)(3) は受け皿 #3563。持ち越したカーソルの中断 portal の再開時の再検査の結線は受け皿 #3340。
+
+### Issue #3568: DECLARE ... CURSOR FOR SELECT の Describe(S) を Bind と同じ表の権限の判定に揃える（SQL-40・RLS-12 のポインタ）
+
+- 内容: Describe(S) の解決結果を使い回す分岐（束縛ロールではカーソル文）が USAGE だけを再検査していたのを、新設の `recheck_prepared_privileges_for_describe_in_txn`（`core/temp_route.rs`）へ差し替え、Bind と同じ `check_prepared_acl_by_point` で生存 → USAGE → 表の権限を判定する。Execute 直前の再検査と本体を共有し、出口は Bind と同じ Tx 対応の scrub。列の導出は従来のまま。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
+- 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。
+
+### Issue #3675: rls13_policy_search の HNSW 経由の試験の揺れの原因を記録し、失敗時の診断を残す（RLS-13 のポインタ）
+
+- 原因: 並列構築の形状の揺れ → 可視マスクの分断 → `mask_splits_graph` による全件走査への縮退 → ANN 経路の通過判定（`subset_searches >= 1`）の失敗。結果は正しく、落ちるのは通過判定だけ。重なりの閾値は関与しない。逐次構築になる行数への変更と前提検査は PR #4079 で入っている。
+- CI の証拠: run 47485585451・47466209618（いずれも `change-log-oracle (shard 2)`）で `ANN 経路を通っていない（空振り）` かつ `mask_splits_graph:3`。11-27 の手元失敗の assert は記録が無く復元できないため、上記は推論。
+- 変更: 2 試験の assert メッセージに round・返った ID・`hnsw_index_cache_stats()` を含める。判定条件は不変（`builds` と `subset_searches` の検査は 2 本に分割）。production・依存・CI 構成の変更なし。
+- 検証: `table_rls` バイナリで `rls13_policy_search::` を 30 回・全体を 20 回、失敗 0 件。#4079 の前も手元では落ちなかったため、退行が無いことの確認であり直ったことの証拠ではない。#4079 以降に失敗した ci.yml の 39 run に該当の失敗は 0 件。負荷下（`change-log-oracle` feature）の繰り返しは未検証。
+- 対象外: `core_misc/hnsw_cache.rs`・`hnsw_subset_mask_scan.rs`・`hnsw_acorn_recall.rs` の同種の揺れは対応しない。理由: 揺れが観測されておらず、#3675 の対象外（見つかった時点で別途起票する）。
+
+### Issue #4160: bench-c1 の診断 A/B の b 側を <=> と同じコサイン距離にそろえる（SQL-1・SQL-33・TASK-83 のポインタ）
+
+- 変更: `sql_c1_bench.rs` の診断 A/B の b 側を `EngineCore::search`（内積）から `SearchProvider::search_cosine`（既定エンジン・ノルム² 事前計算）へ替え、ラベルを `diagnostic_ab(sql_surface_vs_cosine_kernel)` に改名。計測前に両側の Top-20 の一致を確かめ、不一致なら `unavailable` を出して計測を省く。a 側は従来どおり SQL 表層の `<=>`。`#4158` の節の対象外（A/B の距離の不一致）への対応。
+- `VectorCore::search` は変えない: CORE-1 の公開窓口で `core_api.snapshot` の対象であり、合否に含めない診断のために本番 API の距離の意味を変えない。
+- 合否（p95・Top-20 一致率）の入力は不変。本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 検証: `c1_bench_accept` で b 側のヘルパが SQL 表層（コールド・ウォーム）と順序込みで一致し、内積の順とは一致しないことを `CpuScalarProvider`・既定エンジンの両方で確認。`make bench-c1` の実走は未検証（`workflow_dispatch` 限定・10 万行 × 768 次元）。
+- 対象外: なし。
+
+### Issue #4109: fandhe-db-engine の公開パッケージを crates.io の上限未満にし、サイズ検査を足す
+
+- 原因: `include` が無く、`tests/`（約 22.0MB）・`benches/`・`examples/` を含む git 管理ファイルすべてが入っていた。`cargo publish --dry-run` はサーバー側の上限を検査しない。
+- 変更前: `Packaged 1808 files, 52.0MiB (11.5MiB compressed)`、`.crate` は 12,051,745 バイト（上限 10,485,760）。
+- 変更: `crates/engine/Cargo.toml` に `include = ["/src/**", "/Cargo.toml", "/tests/support/wasm_encoder.rs", "/tests/fixtures/table23_legacy_pre_rowid.redb"]`（後ろ 2 件は src 内の単体テストが参照する）。変更後は `Packaged 639 files, 29.2MiB (6.8MiB compressed)`、`.crate` は約 7.1MB（7,103,159 バイト）。外れたもの: 上記 2 件を除く `tests/`（1092 件）・`benches/`（57 件）・`examples/`（19 件）・`api/core_api.snapshot`・`docs/ann-future-work.md`。ライブラリのビルドに要らない（`build.rs` は無く、src から src の外を参照するのは上記 2 件だけ）。
+- 再発の検知: `make package-size-check`（`scripts/check_package_size.sh`）が `.crate` を 8 MiB（上限の 80%）と比べる。CI は必須ジョブ `test-default-build` の step に置き、新しいジョブ名は足さない（必須チェック名は不変）。
+- 観察: `src/` の圧縮後サイズは 30 日前 6.07MB → 15 日前 6.86MB → 現在 7.11MB と伸びており、数か月で再び閾値に届きうる。
+- 対象外: `src/` 内のテスト専用ファイル（圧縮後約 0.7MB）は外さない。理由: 名前での除外は `#[cfg(test)]` 以外の経路を誤って外す恐れがあり、検証ビルドが既定 feature しか見ないため検出できない。crates.io への上限引き上げの申請・クレートの分割はオーナー判断で、受け皿の Issue は未起票（起票は承認を待つ）。

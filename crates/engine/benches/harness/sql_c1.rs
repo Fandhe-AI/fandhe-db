@@ -15,6 +15,8 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use engine::kernel::{CosineSearchInput, KernelError, SearchProvider};
+
 /// ベクトルリテラルの生バイト長上限（`sql::parser::MAX_VECTOR_LITERAL_BYTES` と
 /// 同一値のつもりで手動複製した定数。当該定数は private のため独自に定義する。
 /// SQL-1 の受理形状に合わせて上限超過分の追記コストを打ち切る。
@@ -276,7 +278,7 @@ pub fn render_recall_line(
     }
 }
 
-/// `diagnostic_ab(sql_surface_vs_core_search)` 診断行の描画（TASK-83・Issue #278）。
+/// `diagnostic_ab(sql_surface_vs_cosine_kernel)` 診断行の描画（TASK-83・Issue #278）。
 ///
 /// A/B 診断は合否に含めない参考情報だが、`a_median`/`b_median`/`median_ratio` は
 /// 実測値であるため既定では出力しない。`verbose=false` では算出可能である旨
@@ -290,9 +292,37 @@ pub fn render_ab_line(
 ) -> String {
     if verbose {
         format!(
-            "diagnostic_ab(sql_surface_vs_core_search): a_median={a_median:?} b_median={b_median:?} median_ratio={median_ratio:.4} (verbose; not counted toward pass/fail)"
+            "diagnostic_ab(sql_surface_vs_cosine_kernel): a_median={a_median:?} b_median={b_median:?} median_ratio={median_ratio:.4} (verbose; not counted toward pass/fail)"
         )
     } else {
-        "diagnostic_ab(sql_surface_vs_core_search): available=true (not counted toward pass/fail; values suppressed, set BENCH_SQL_C1_VERBOSE=1 outside GitHub Actions to print)".to_string()
+        "diagnostic_ab(sql_surface_vs_cosine_kernel): available=true (not counted toward pass/fail; values suppressed, set BENCH_SQL_C1_VERBOSE=1 outside GitHub Actions to print)".to_string()
     }
+}
+
+/// SQL 表層の `<=>` 全走査と同じ `SearchProvider::search_cosine`（C2）で Top-k の id を返す。
+///
+/// 診断 A/B の b 側。`row_norms_sq` は呼び出し側が計測区間の外で一度だけ求めて渡す。
+pub fn cosine_kernel_top_k_ids(
+    provider: &dyn SearchProvider,
+    ids: &[u64],
+    vectors: &[f32],
+    row_norms_sq: &[f32],
+    dim: u32,
+    query: &[f32],
+    k: usize,
+) -> Result<Vec<u64>, KernelError> {
+    let hits = provider.search_cosine(CosineSearchInput {
+        ids,
+        vectors,
+        row_norms_sq: Some(row_norms_sq),
+        dim,
+        query,
+        k,
+    })?;
+    Ok(hits.into_iter().map(|hit| hit.id).collect())
+}
+
+/// 診断 A/B の両側が同じ件数・同じ順序の Top-k を返したかを判定する。
+pub fn ab_sides_agree(a: &[u64], b: &[u64], k: usize) -> bool {
+    a.len() == k && a == b
 }

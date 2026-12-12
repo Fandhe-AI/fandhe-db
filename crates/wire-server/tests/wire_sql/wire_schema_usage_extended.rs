@@ -6,7 +6,7 @@
 //! PostgreSQL 17 の不在は `42P01` で、`3F000` は同 ADR D4 の既存の差。他テナントの SCHEMA は不在と同じ `3F000` で、
 //! 応答本体まで区別できない。拡張クエリは Parse が USAGE を見ないため、表の SELECT 権限が
 //! あれば Parse は通り、Bind と文の Describe（'D' 'S'。カーソル文の DECLARE を含む）で `42501` になる。どの段でも
-//! 行（DataRow）と列メタ（RowDescription）は返らない。
+//! 行（DataRow）と列メタ（RowDescription）は返らない。カーソル文の Describe(S) は表の SELECT の取り消しも Bind と同じく反映する。
 //!
 //! 束縛の作り方は `wire_privilege_oracle.rs` と同じ（users ファイルのユーザー `alice` と同名の LOGIN ロールが
 //! テナント内にあるため、接続が現在ロールへ束縛される）。engine の単体は `core/schema_acl_tests.rs`。
@@ -33,12 +33,12 @@ const OWNER: u64 = 2;
 /// 他テナントで SCHEMA `zz_secret_s` を作るロールの ID。
 const FOREIGN_OWNER: u64 = 3;
 
-fn ctx(tenant: &str) -> PolicyContext {
+pub(crate) fn ctx(tenant: &str) -> PolicyContext {
     PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
         .expect("valid tenant")
 }
 
-fn bound_session(id: u64, ddl: bool) -> SessionState {
+pub(crate) fn bound_session(id: u64, ddl: bool) -> SessionState {
     let mut s = SessionState::default();
     s.bind_role_ids(id, id);
     if ddl {
@@ -47,7 +47,7 @@ fn bound_session(id: u64, ddl: bool) -> SessionState {
     s
 }
 
-fn setup(core: &EngineCore, tenant: &str, s: &mut SessionState, sql: &str) {
+pub(crate) fn setup(core: &EngineCore, tenant: &str, s: &mut SessionState, sql: &str) {
     if let Err(e) = core.execute_sql_in_session(&ctx(tenant), s, sql) {
         panic!("setup {tenant}: {sql}: {e}");
     }
@@ -114,10 +114,10 @@ fn serve(
 }
 
 /// 応答 1 件（種別バイト・本体）。
-type Reply = (u8, Vec<u8>);
+pub(crate) type Reply = (u8, Vec<u8>);
 
 /// ReadyForQuery（'Z'）までの応答をすべて読む。
-fn read_until_ready(stream: &mut TcpStream) -> Vec<Reply> {
+pub(crate) fn read_until_ready(stream: &mut TcpStream) -> Vec<Reply> {
     let mut out = Vec::new();
     loop {
         let reply = read_message(stream);
@@ -172,17 +172,17 @@ fn parse_bind_describe_portal(stream: &mut TcpStream, sql: &str) -> Vec<Reply> {
     read_until_ready(stream)
 }
 
-fn simple(stream: &mut TcpStream, sql: &str) -> Vec<Reply> {
+pub(crate) fn simple(stream: &mut TcpStream, sql: &str) -> Vec<Reply> {
     send_simple_query(stream, sql);
     read_until_ready(stream)
 }
 
-fn kinds(replies: &[Reply]) -> Vec<u8> {
+pub(crate) fn kinds(replies: &[Reply]) -> Vec<u8> {
     replies.iter().map(|(k, _)| *k).collect()
 }
 
 /// ErrorResponse 本体から指定のフィールド（`C`・`M` など）の値を取り出す。
-fn field(body: &[u8], kind: u8) -> String {
+pub(crate) fn field(body: &[u8], kind: u8) -> String {
     let mut rest = body;
     while let Some((&ty, tail)) = rest.split_first() {
         if ty == 0 {
@@ -199,7 +199,12 @@ fn field(body: &[u8], kind: u8) -> String {
 
 /// 応答列が `expected` の種別列と一致し、その中の ErrorResponse が `sqlstate` であることを確認して、
 /// ErrorResponse の文言を返す。行（'D'）・列メタ（'T'）が無いことは種別列の一致で固定される。
-fn expect_error_at(label: &str, replies: &[Reply], expected: &[u8], sqlstate: &str) -> String {
+pub(crate) fn expect_error_at(
+    label: &str,
+    replies: &[Reply],
+    expected: &[u8],
+    sqlstate: &str,
+) -> String {
     assert_eq!(
         kinds(replies),
         expected.to_vec(),
@@ -346,14 +351,14 @@ fn wire_foreign_schema_is_indistinguishable_from_missing_on_every_step() {
 }
 
 /// 名前付きの文を Parse だけして Sync する（USAGE が有効な時点の Parse を、後の Describe・Bind と分けるため）。
-fn parse_named(stream: &mut TcpStream, name: &str, sql: &str) -> Vec<Reply> {
+pub(crate) fn parse_named(stream: &mut TcpStream, name: &str, sql: &str) -> Vec<Reply> {
     send_length_prefixed_message(stream, b'P', &parse_body(name, sql, 0));
     send_length_prefixed_message(stream, b'S', &[]);
     read_until_ready(stream)
 }
 
 /// 名前付きの文の Describe(S) だけを送って Sync する。
-fn describe_named(stream: &mut TcpStream, name: &str) -> Vec<Reply> {
+pub(crate) fn describe_named(stream: &mut TcpStream, name: &str) -> Vec<Reply> {
     let mut body = vec![b'S'];
     body.extend_from_slice(name.as_bytes());
     body.push(0);
@@ -441,8 +446,65 @@ fn wire_revoke_usage_after_parse_is_reflected_by_describe_and_bind() {
     }
 }
 
+/// カーソル文（`DECLARE ... CURSOR FOR SELECT`）は Parse の後に表の SELECT だけを取り消すと、Describe(S) も
+/// Bind と同じ `42501`・同じ文言で拒否する（Issue #3568）。取り消し前は ParameterDescription・NoData を返す
+/// （自動コミットと、`BEGIN` の後に取り消す明示トランザクションの両方）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn wire_cursor_describe_rechecks_table_select_like_bind() {
+    for in_txn in [false, true] {
+        let (addr, _guard, core) = serve(&format!("wire-cursor-describe-{in_txn}"), false);
+        let mut owner = bound_session(OWNER, true);
+        setup(
+            &core,
+            OBSERVER_TENANT,
+            &mut owner,
+            "GRANT USAGE ON SCHEMA s TO alice",
+        );
+        let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        let sql = "DECLARE c CURSOR FOR SELECT id, name FROM s.t";
+        assert_eq!(kinds(&parse_named(&mut a, "cur", sql)), b"1Z".to_vec());
+        // 陰性対照: 取り消し前は ParameterDescription・NoData。
+        assert_eq!(
+            kinds(&describe_named(&mut a, "cur")),
+            b"tnZ".to_vec(),
+            "in_txn={in_txn}: before revoke"
+        );
+        if in_txn {
+            assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec());
+        }
+        setup(
+            &core,
+            OBSERVER_TENANT,
+            &mut owner,
+            "REVOKE SELECT ON s.t FROM alice",
+        );
+        let described = expect_error_at("describe", &describe_named(&mut a, "cur"), b"EZ", "42501");
+        if in_txn {
+            // 拒否で中断した Tx を畳み、Bind を新しい Tx で試す。
+            assert_eq!(kinds(&simple(&mut a, "ROLLBACK")), b"CZ".to_vec());
+            assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec());
+        }
+        let bound = expect_error_at(
+            "bind",
+            &bind_execute_named(&mut a, "cur", None),
+            b"EZ",
+            "42501",
+        );
+        assert_eq!(described, bound, "in_txn={in_txn}: wording");
+        if in_txn {
+            let _ = simple(&mut a, "ROLLBACK");
+        }
+    }
+}
+
 /// 名前付き portal へ Bind して Sync する（明示トランザクションの中では Sync の後も portal が残る）。
-fn bind_named_portal(stream: &mut TcpStream, portal: &str, statement: &str) -> Vec<Reply> {
+pub(crate) fn bind_named_portal(
+    stream: &mut TcpStream,
+    portal: &str,
+    statement: &str,
+) -> Vec<Reply> {
     let mut body = Vec::new();
     body.extend_from_slice(portal.as_bytes());
     body.push(0);
@@ -456,7 +518,7 @@ fn bind_named_portal(stream: &mut TcpStream, portal: &str, statement: &str) -> V
     read_until_ready(stream)
 }
 
-fn execute_portal(stream: &mut TcpStream, portal: &str) -> Vec<Reply> {
+pub(crate) fn execute_portal(stream: &mut TcpStream, portal: &str) -> Vec<Reply> {
     send_length_prefixed_message(stream, b'E', &execute_body(portal, 0));
     send_length_prefixed_message(stream, b'S', &[]);
     read_until_ready(stream)
@@ -515,5 +577,223 @@ fn wire_portal_bound_before_revoke_usage_is_rejected_at_execute() {
         kinds(&simple(&mut a, "ROLLBACK")),
         b"CZ".to_vec(),
         "rollback"
+    );
+}
+
+/// `BEGIN` 時点で USAGE があり SELECT が無い主体（`SET ROLE` 先）に、`BEGIN` の後に SELECT を付与して Parse し SCHEMA を
+/// 削除しても、Describe(S)・Bind・Execute は最新の `42P01` ではなく `BEGIN` 時点の表の権限の `42501`（Parse 時の拒否と同じ
+/// 文言）を返す（時点ごとに生存 → USAGE → 表の権限。Issue #3566）。行・列メタは返らない。段ごとに別のサーバーで試す
+/// （エラーの後のトランザクションは中断状態になるため）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn wire_begin_point_table_privilege_precedes_latest_liveness() {
+    for step in ["describe", "bind", "execute"] {
+        let (addr, _guard, core) = serve(&format!("wire-schema-by-point-{step}"), false);
+        let mut op = SessionState::default();
+        op.allow_ddl();
+        setup(&core, OBSERVER_TENANT, &mut op, "CREATE ROLE rr");
+        let mut owner = bound_session(OWNER, true);
+        for sql in [
+            "GRANT USAGE ON SCHEMA s TO alice",
+            "GRANT USAGE ON SCHEMA s TO rr",
+            "GRANT rr TO alice",
+        ] {
+            setup(&core, OBSERVER_TENANT, &mut owner, sql);
+        }
+        let sql = "SELECT id, name FROM s.t";
+        // 参照の文言: 同じ主体（USAGE あり・SELECT なし）の Parse の拒否。
+        let mut c = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        assert_eq!(kinds(&simple(&mut c, "SET ROLE rr")), b"CZ".to_vec());
+        let table = expect_error_at(
+            "reference",
+            &parse_named(&mut c, "ref", sql),
+            b"EZ",
+            "42501",
+        );
+
+        let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        assert_eq!(
+            kinds(&simple(&mut a, "BEGIN")),
+            b"CZ".to_vec(),
+            "{step}: begin"
+        );
+        if step == "execute" {
+            // alice（USAGE・SELECT あり）で Bind した portal を、`SET ROLE rr` の後に Execute する。
+            assert_eq!(kinds(&parse_named(&mut a, "st", sql)), b"1Z".to_vec());
+            assert_eq!(kinds(&bind_named_portal(&mut a, "p", "st")), b"2Z".to_vec());
+            assert_eq!(kinds(&simple(&mut a, "SET ROLE rr")), b"CZ".to_vec());
+        } else {
+            assert_eq!(kinds(&simple(&mut a, "SET ROLE rr")), b"CZ".to_vec());
+        }
+        setup(
+            &core,
+            OBSERVER_TENANT,
+            &mut owner,
+            "GRANT SELECT ON s.t TO rr",
+        );
+        if step != "execute" {
+            assert_eq!(kinds(&parse_named(&mut a, "st", sql)), b"1Z".to_vec());
+        }
+        setup(&core, OBSERVER_TENANT, &mut owner, "DROP SCHEMA s CASCADE");
+        let replies = match step {
+            "describe" => describe_named(&mut a, "st"),
+            "bind" => bind_execute_named(&mut a, "st", None),
+            _ => execute_portal(&mut a, "p"),
+        };
+        let message = expect_error_at(step, &replies, b"EZ", "42501");
+        assert_eq!(message, table, "{step}: wording");
+    }
+}
+
+/// 名前付きの文を名前付き portal へ Sync なしで Bind する（応答は読まない）。
+fn send_bind_named_portal_no_sync(stream: &mut TcpStream, portal: &str, statement: &str) {
+    let mut body = Vec::new();
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    body.extend_from_slice(statement.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&[0u8; 6]); // param format・param・result format の各 count
+    send_length_prefixed_message(stream, b'B', &body);
+}
+
+/// 応答を `until` の種別が現れるまで読む。
+fn read_until_kind(stream: &mut TcpStream, until: u8) -> Vec<Reply> {
+    let mut out = Vec::new();
+    loop {
+        let reply = read_message(stream);
+        let done = reply.0 == until;
+        out.push(reply);
+        if done {
+            return out;
+        }
+    }
+}
+
+/// Execute を `max_rows` 付きで送り Sync する。
+fn execute_with_limit(stream: &mut TcpStream, portal: &str, max_rows: i32) -> Vec<Reply> {
+    send_length_prefixed_message(stream, b'E', &execute_body(portal, max_rows));
+    send_length_prefixed_message(stream, b'S', &[]);
+    read_until_ready(stream)
+}
+
+/// 3 行の `s.t` を読む名前付き portal `p` を max_rows=1 で中断させるところまで進める。
+/// 自動コミットは Sync を挟まず（Sync で portal が破棄されるため）、明示 Tx は `BEGIN` の後に進める。
+fn suspend_portal(
+    addr: std::net::SocketAddr,
+    core: &EngineCore,
+    explicit_tx: bool,
+    sql: &str,
+) -> TcpStream {
+    let mut owner = bound_session(OWNER, true);
+    for s in [
+        "INSERT INTO s.t (id, name) VALUES (2, 'y'), (3, 'z')",
+        "GRANT USAGE ON SCHEMA s TO alice",
+        "GRANT INSERT ON s.t TO alice",
+    ] {
+        setup(core, OBSERVER_TENANT, &mut owner, s);
+    }
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    if explicit_tx {
+        assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec(), "begin");
+        assert_eq!(kinds(&parse_named(&mut a, "st", sql)), b"1Z".to_vec());
+        assert_eq!(kinds(&bind_named_portal(&mut a, "p", "st")), b"2Z".to_vec());
+        assert_eq!(
+            kinds(&execute_with_limit(&mut a, "p", 1)),
+            b"DsZ".to_vec(),
+            "first execute"
+        );
+    } else {
+        send_length_prefixed_message(&mut a, b'P', &parse_body("st", sql, 0));
+        send_bind_named_portal_no_sync(&mut a, "p", "st");
+        send_length_prefixed_message(&mut a, b'E', &execute_body("p", 1));
+        let first = read_until_kind(&mut a, b's');
+        assert_eq!(kinds(&first), b"12Ds".to_vec(), "first execute");
+    }
+    a
+}
+
+/// 行数上限で中断した portal の続きの Execute は、取り消し（USAGE・表の SELECT）の後に `42501` で行を返さず、
+/// 保持行を手放す（Issue #3567。自動コミット・明示トランザクションの両方）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn wire_suspended_portal_resume_rechecks_after_revoke() {
+    let sql = "SELECT id, name FROM s.t ORDER BY id";
+    for revoke in [
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+        "REVOKE SELECT ON s.t FROM alice",
+    ] {
+        for explicit_tx in [false, true] {
+            let label = format!("{revoke} explicit={explicit_tx}");
+            let (addr, _guard, core) = serve("wire-resume-recheck", false);
+            let mut a = suspend_portal(addr, &core, explicit_tx, sql);
+            let mut owner = bound_session(OWNER, true);
+            setup(&core, OBSERVER_TENANT, &mut owner, revoke);
+            if explicit_tx {
+                expect_error_at(&label, &execute_with_limit(&mut a, "p", 0), b"EZ", "42501");
+                expect_error_at(
+                    &format!("{label} again"),
+                    &execute_with_limit(&mut a, "p", 0),
+                    b"EZ",
+                    "25P02",
+                );
+                assert_eq!(kinds(&simple(&mut a, "ROLLBACK")), b"CZ".to_vec());
+                let after = execute_with_limit(&mut a, "p", 0);
+                assert!(!kinds(&after).contains(&b'D'), "{label}: no rows after");
+            } else {
+                // 2 つ目の Execute はエラー後の読み捨てで無応答になる。
+                send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+                send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+                send_length_prefixed_message(&mut a, b'S', &[]);
+                expect_error_at(&label, &read_until_ready(&mut a), b"EZ", "42501");
+                let after = execute_with_limit(&mut a, "p", 0);
+                assert!(!kinds(&after).contains(&b'D'), "{label}: no rows after");
+            }
+        }
+    }
+}
+
+/// 陰性対照: 取り消しが無ければ、続きの Execute は残りの行と `CommandComplete` を返す。
+#[test]
+fn wire_suspended_portal_resume_without_revoke_returns_remaining_rows() {
+    let sql = "SELECT id, name FROM s.t ORDER BY id";
+    for explicit_tx in [false, true] {
+        let (addr, _guard, core) = serve("wire-resume-control", false);
+        let mut a = suspend_portal(addr, &core, explicit_tx, sql);
+        send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+        send_length_prefixed_message(&mut a, b'S', &[]);
+        assert_eq!(
+            kinds(&read_until_ready(&mut a)),
+            b"DDCZ".to_vec(),
+            "explicit={explicit_tx}"
+        );
+    }
+}
+
+/// commit 済みの書き込み文（`INSERT ... RETURNING`）の中断保持分も、USAGE の取り消しの後は `42501` で拒否し、
+/// commit 済みであることを detail（`state=may_be_committed`）で示す。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn wire_suspended_write_portal_resume_is_rejected_with_may_be_committed() {
+    let (addr, _guard, core) = serve("wire-resume-write", false);
+    let sql = "INSERT INTO s.t (id, name) VALUES (10, 'a'), (11, 'b') RETURNING id";
+    let mut a = suspend_portal(addr, &core, false, sql);
+    let mut owner = bound_session(OWNER, true);
+    setup(
+        &core,
+        OBSERVER_TENANT,
+        &mut owner,
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+    );
+    send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+    send_length_prefixed_message(&mut a, b'S', &[]);
+    let replies = read_until_ready(&mut a);
+    expect_error_at("write resume", &replies, b"EZ", "42501");
+    let (_, body) = &replies[0];
+    assert!(
+        field(body, b'D').contains("may_be_committed"),
+        "detail marks committed"
     );
 }

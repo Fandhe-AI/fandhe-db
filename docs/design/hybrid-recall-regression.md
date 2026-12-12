@@ -147,9 +147,9 @@ verbose_requested_from_env`・Issue #277〜#279 で確立した「既定出力�
 - **`recall.yml` への非注入**: `.github/workflows/recall.yml` は
   `RECALL_VERBOSE` を意図的に注入しない運用と、上記テスト側の拒否を
   二重化する（`bench.yml` の `BENCH_VERBOSE` と同型）。
-- **転記禁止**: `RECALL_VERBOSE=1` で得た実測値そのものを本ドキュメント・
-  PR 本文・Issue・コミットメッセージ等の public 資産へ転記しない
-  （`.claude/rules/spec-confidentiality.md`）。
+- **実測値の記録**: `RECALL_VERBOSE=1` で得た実測値そのものは本ドキュメント・
+  PR 本文・Issue 等へ記録してよい（オーナー判断 2026-08-29・
+  `.claude/rules/spec-confidentiality.md`）。spec 本文の転記は引き続き禁止。
 
 同種の出力方針は `crates/engine/tests/rerank_recall.rs`・
 `crates/engine/tests/query_planning_recall.rs`・
