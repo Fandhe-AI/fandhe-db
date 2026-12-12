@@ -990,10 +990,6 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         self.relation_schema(key)?.ok_or_else(not_found)
     }
 
-    /// 解決済みの関係キーのスキーマを引く（`42702` 検査・`%TYPE`・`%ROWTYPE` の共通の読み口。Issue #3719）。
-    /// トリガ発火文脈は外側の write txn（同じ Tx の DDL 済みの形）から読み、それ以外（関数・`DO`）は従来どおり
-    /// 確定済みカタログを読む（DDL 後の `DO`・ルーチンは別途拒否される。読み取り元は変えない）。
-    /// 不在（`TableNotFound`・`Invalid`）は `None`。それ以外の読み取りの失敗は `Err` で伝播する。
     /// `42702` の検査が衝突列の SELECT 権限を引く ACL の読み取り元（本体の文のゲートと同じ源）。
     fn conflict_acl_source(
         &self,
@@ -1016,6 +1012,10 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         })
     }
 
+    /// 解決済みの関係キーのスキーマを引く（`42702` 検査・`%TYPE`・`%ROWTYPE` の共通の読み口。Issue #3719）。
+    /// トリガ発火文脈は外側の write txn（同じ Tx の DDL 済みの形）から読み、それ以外（関数・`DO`）は従来どおり
+    /// 確定済みカタログを読む（DDL 後の `DO`・ルーチンは別途拒否される。読み取り元は変えない）。
+    /// 不在（`TableNotFound`・`Invalid`）は `None`。それ以外の読み取りの失敗は `Err` で伝播する。
     fn relation_schema(&self, key: &str) -> Result<Option<TableSchema>, SqlSurfaceError> {
         match &self.txn {
             HostTxn::Trigger(b) => b.handle.relation_schema(key),
