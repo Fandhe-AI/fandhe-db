@@ -1685,6 +1685,14 @@ crates.io の登録はオーナー作業。`wire-server` 単体の公開・dry-r
 - 最初の OIDC での公開が通ったら、2 クレートとも crates.io の Settings で「Require trusted publishing for all new
   versions」を有効にし、API トークンでの公開を拒否させる（新しいクレートの初回公開には影響しない）
 
+#### 公開パッケージの範囲とサイズ
+
+`fandhe-db-engine` の `.crate` に入るのは `src/` と `Cargo.toml`、および `src/` の単体テストが参照する support・fixture 2 ファイルだけ（`crates/engine/Cargo.toml` の `include`）。
+それ以外の `tests/`・`benches/`・`examples/`・`api/`・`docs/` は入らない。crates.io の既定の上限（10 MiB）は
+`cargo publish --dry-run` では検査されないため、`make package-size-check` が `cargo package` の圧縮後サイズを
+8 MiB（上限の 80%）と比べる。CI では `test-default-build` ジョブの step で流れる。閾値を超えたら、`include` の見直し、
+`src/` 内のテスト専用ファイルの扱いの再検討、crates.io への上限引き上げの申請・クレートの分割（後ろ 2 つはオーナー判断）で対処する。
+
 #### 新しいクレートの初回公開
 
 Trusted Publishing は crates.io に既にあるクレートにしか登録できない。workspace に公開対象のクレートを

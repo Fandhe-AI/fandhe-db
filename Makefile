@@ -203,6 +203,11 @@ crash-test-prebuild: ## crash-test 系の release バイナリを 1 つの tar �
 tmp-leak-check: ## テスト一時領域の残置検出ゲート
 	scripts/check_tmp_leak.sh
 
+# 公開パッケージ（engine の .crate）の圧縮後サイズ検査（Issue #4109。crates.io の上限 10MiB の手前で失敗させる）
+.PHONY: package-size-check
+package-size-check: ## 公開パッケージ（engine の .crate）の圧縮後サイズが閾値以下か検査する
+	@scripts/check_package_size.sh
+
 # コア API（VectorCore/SearchProvider）シグネチャ差分検知（TASK-125・CORE-1。cargo 不要のテキスト比較）
 .PHONY: core-api-check
 core-api-check: ## コア API（VectorCore/SearchProvider）シグネチャ差分検知
@@ -269,7 +274,7 @@ worktree-lag-check-selftest: ## worktree-lag-check のセルフテスト
 	@scripts/tests/check_worktree_lag_test.sh
 
 .PHONY: ci
-ci: lint-docs fmt-check lint test test-default-build crash-test crash-test-interrupt crash-test-cross-table crash-test-ddl crash-test-txn-kill-points crash-test-unique-index crash-test-partitioned-dml crash-test-temp-table crash-test-view-write crash-test-sequence crash-test-gin-index change-log-oracle tmp-leak-check core-api-check sort-determinism-check rejection-pin-check scripts-test simd-codegen-check deny ## CI（ci.yml）と同等のチェックを一括実行する
+ci: lint-docs fmt-check lint test test-default-build crash-test crash-test-interrupt crash-test-cross-table crash-test-ddl crash-test-txn-kill-points crash-test-unique-index crash-test-partitioned-dml crash-test-temp-table crash-test-view-write crash-test-sequence crash-test-gin-index change-log-oracle tmp-leak-check package-size-check core-api-check sort-determinism-check rejection-pin-check scripts-test simd-codegen-check deny ## CI（ci.yml）と同等のチェックを一括実行する
 
 # TASK-127 の性能・Recall 受け入れ基準回帰ベンチを実行する（時間依存のため ci には含めない。.github/workflows/bench.yml から週次 schedule / workflow_dispatch で実行）
 .PHONY: bench-simd
