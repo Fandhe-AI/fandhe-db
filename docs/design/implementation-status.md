@@ -3774,3 +3774,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: Describe(S) の解決結果を使い回す分岐（束縛ロールではカーソル文）が USAGE だけを再検査していたのを、新設の `recheck_prepared_privileges_for_describe_in_txn`（`core/temp_route.rs`）へ差し替え、Bind と同じ `check_prepared_acl_by_point` で生存 → USAGE → 表の権限を判定する。Execute 直前の再検査と本体を共有し、出口は Bind と同じ Tx 対応の scrub。列の導出は従来のまま。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
 - 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。
+
+### Issue #3637: PL/pgSQL の変数と列の衝突（42702）と権限ゲートの順序の再現と設計記録（SQL-68・RLS-10 のポインタ）
+
+- 内容: 再現テスト（`sql_t40_up/sql3637_plpgsql_conflict_privilege_order.rs`）で、付与なしのロールでは衝突の有無が `42702` と `42501` の差になる main の現状を固定し、`plpgsql-subset.md`「Issue #3637 追記」に候補比較と推奨案（付与ゼロでは判定しない）を提案として記録した。production・依存・`unsafe`・CI の変更なし。オーナーの承認は未取得。
+- 検証: `DO`・ルーチン・トリガの 3 経路と最上位 SQL の基線を実行。列単位・表単位付与下のトリガ経路、PG17 実機照合は未検証。
+- 対象外: 実装 Issue は未起票（草案は設計記録。起票は承認後。受け皿は親 #3306）。式の最上位 `FROM` は #3636、`%TYPE`・`%ROWTYPE` の権限は #3630。
