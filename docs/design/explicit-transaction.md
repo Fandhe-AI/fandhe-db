@@ -6202,7 +6202,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **テナント境界**: 定義はカタログ共有で、現在値・`currval`・`lastval` はテナントごと。不在の応答は名前以外が一致する。
 - **PG17 の再照合**: `scripts/pg17_compare.sh` で `serial_identity.scn`・`isolated_forms.scn` を流し、`nextval` の値（`5`・`100`・`501`、`ROLLBACK` 後の `42P01`・`ALTER SEQUENCE RESTART` の取り消し）の記録が PG17 と一致した。両シナリオの他の差は別 Issue の既知の差（`ADD COLUMN serial` など）で本 Issue の範囲外。engine のテストは同じ絶対値で固定した。
 - テスト: engine の `sql3798_select_nextval`・allowlist の単体テスト、wire-server の `wire_sequence_setval::select_nextval_simple_and_extended`。
-- **対象外**: `SELECT` の中の `nextval`・`currval` の式位置・`$n`・`currval` の単独形・修飾名は #4211 で受理した（記録は `sequence-namespace-and-ledger.md`「Issue #4211」）。`FROM` つきなどの拒否を固定するテストは `tracked: #4280`（`FROM` つきの受理は #4280、それ以外の形の受け皿は #3534）。PL/pgSQL 本体の `nextval` は #3763 で受理し、VOLATILE 関数の式位置は #4211 で受理した。
+- **対象外**: `SELECT` の中の `nextval`・`currval` の式位置・`$n`・`currval` の単独形・修飾名は #4211 で受理した（記録は `sequence-namespace-and-ledger.md`「Issue #4211」）。`FROM` つきで行に依存しない形は #4280 で受理した（それ以外の形の受け皿は #3534）。PL/pgSQL 本体の `nextval` は #3763 で受理し、VOLATILE 関数の式位置は #4211 で受理した。
 
 ## #4208 の実装記録（`DROP COLUMN` の後に同名の列を `ADD COLUMN` したときの旧列の列 ACL。SQL-80・SQL-40 のポインタ。親 #3533）
 
