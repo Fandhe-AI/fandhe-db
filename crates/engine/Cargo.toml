@@ -17,7 +17,13 @@ description = "Local-first vector query database engine: search kernels, RLS-sty
 # example・API スナップショットは公開面に要らず、含めると crates.io の上限（既定 10MiB）を超える。
 # 先頭の `/` で根に固定する（固定しないと `src/**/tests/` 等の子モジュールまで外れる）。
 # サイズの検査は `make package-size-check`（scripts/check_package_size.sh）。
-include = ["/src/**", "/Cargo.toml"]
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    # src/ 内の単体テストが参照する support・fixture（配布物で `cargo test --lib` を通すため）
+    "/tests/support/wasm_encoder.rs",
+    "/tests/fixtures/table23_legacy_pre_rowid.redb",
+]
 
 [lib]
 name = "engine"

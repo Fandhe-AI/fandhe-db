@@ -18,7 +18,7 @@ command -v cargo >/dev/null || die "cargo is required"
 command -v jq >/dev/null || die "jq is required"
 
 cd "${ROOT_DIR}"
-cargo package -p "${PACKAGE}" --no-verify --allow-dirty >&2
+cargo package -p "${PACKAGE}" --allow-dirty >&2
 
 meta="$(cargo metadata --no-deps --format-version 1)"
 version="$(jq -r --arg p "${PACKAGE}" '.packages[] | select(.name == $p) | .version' <<<"${meta}")"
