@@ -171,7 +171,16 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
             // `current_schemas(true|false)` の真偽リテラル（`Ident` として解析される）は列参照ではない
             // （TABLE-27 (7)・Issue #1718）。束縛段（`udf_call::schema_fn_bool_arg`）が定数として読む。
             let is_schema_fn = name.eq_ignore_ascii_case("current_schemas");
+            // `nextval`／`currval` の名前引数は、解決器が置いた内部キー（`#` 始まりの識別子）を通す（Issue #4211）。
+            // `#` 始まりの識別子は保存済み本文の再読込以外で字句解析器が生成しないため、利用者入力は到達しない。
+            let is_sequence_fn =
+                name.eq_ignore_ascii_case("nextval") || name.eq_ignore_ascii_case("currval");
             args.iter().try_for_each(|a| match a {
+                Expr::Ident(n)
+                    if is_sequence_fn && (n.starts_with('#') || n.eq_ignore_ascii_case("null")) =>
+                {
+                    Ok(())
+                }
                 Expr::Ident(n)
                     if is_schema_fn
                         && (n.eq_ignore_ascii_case("true")
@@ -857,9 +866,27 @@ pub fn run(
 /// 検証済みの文がセッションのルーチン（`LANGUAGE sql|plpgsql`）を呼ぶか（Issue #2218）。core の実行経路
 /// （暗黙 Tx への振り分け・Tx 上の実行）が使う判定で、ルーチンが 1 件も無ければ式木を走査しない。
 pub(crate) fn calls_routine(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> bool {
-    if !registry.has_routines() {
-        return false;
-    }
+    let (routine, sequence, _) = detect_calls(validated, registry);
+    routine || sequence
+}
+
+/// 呼び出しが `nextval`／`currval` だけ（ルーチンを含まない）か（Issue #4211。DDL を積んだ Tx の受理判定用）。
+pub(crate) fn calls_sequence_only(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
+) -> bool {
+    let (routine, sequence, _) = detect_calls(validated, registry);
+    sequence && !routine
+}
+
+/// 呼び出しに `nextval`（採番する側）を含むか。`currval` だけの文は偽（Issue #4211）。PL/pgSQL 本体が
+/// 式位置の採番を書き込みとして台帳必須のゲートへ通す判定に使う（`core::plpgsql_host`）。
+pub(crate) fn calls_nextval(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> bool {
+    detect_calls(validated, registry).2
+}
+
+/// 式木を走査して（ルーチンの呼び出しがあるか, `nextval`／`currval` の呼び出しがあるか, `nextval` の呼び出しがあるか）を返す。
+fn detect_calls(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> (bool, bool, bool) {
     let mut f = Folder::new(registry, FoldMode::Detect);
     let mut scan = |e: &Expr| {
         // `Detect` は式木を変えず、拒否もしない。
@@ -888,7 +915,7 @@ pub(crate) fn calls_routine(validated: &ValidatedConstSelect, registry: &UdfRegi
             }
         }
     }
-    f.found()
+    (f.found(), f.found_sequence(), f.found_nextval())
 }
 
 /// 集計・`HAVING`・`LIMIT`／`OFFSET` を伴う文の中のルーチン呼び出しを拒否する（PostgreSQL が評価しない
@@ -914,9 +941,19 @@ fn reject_unsupported_routine_context(
 fn fold_and_bind(
     validated: &ValidatedConstSelect,
     registry: &UdfRegistry,
-    mode: FoldMode<'_>,
+    mut mode: FoldMode<'_>,
 ) -> Result<BoundConstSelect, SqlSurfaceError> {
     reject_unsupported_routine_context(validated, registry)?;
+    // `WHERE` の中の `nextval`／`currval` は受理しない（投影以外の位置は `0A000`。採番前に全段で拒否する）。
+    if let Some(ConstSelectCondition::Expr(e)) = validated.where_clause() {
+        let mut f = Folder::new(registry, FoldMode::Detect);
+        let _ = f.fold(e, false);
+        if f.found_sequence() {
+            return Err(SqlSurfaceError::unsupported(
+                "nextval and currval are supported only in the select list",
+            ));
+        }
+    }
     // 列参照・集計の禁止検査は畳み込み（評価）より前に済ませる（引数の列参照を評価前に `42703` にする）。
     validated
         .items()
@@ -930,6 +967,14 @@ fn fold_and_bind(
         })?;
     if let Some(ConstSelectCondition::Expr(e)) = validated.where_clause() {
         reject_non_constant(e)?;
+    }
+    // 実行（`Run`）の前に式全体の受理可否を畳み込みだけで検証し、拒否する形が 1 つでもあれば
+    // 何も採番・起動せずに拒否する（非トランザクションの採番を拒否された文で進めない）。
+    if let FoldMode::Run(invoker) = &mut mode {
+        // 呼び出しを型付き NULL に置換した式全体を束縛まで済ませ、未定義関数・型不一致も採番前に拒否する。
+        // SEQUENCE の名前の解決（不在・種別・修飾 SCHEMA）も同じ段で確認し、後続項目の拒否で先行項目の
+        // 採番だけが進まないようにする。
+        fold_and_bind(validated, registry, FoldMode::Preflight(&mut **invoker))?;
     }
     let mut folder = Folder::new(registry, mode);
     let where_expr = match validated.where_clause() {

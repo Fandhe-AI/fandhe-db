@@ -7226,10 +7226,12 @@ fn view_def_dependence_on(def: &ViewDef, target: &str) -> ViewDependence {
 /// [`revalidate_dependent_views_in_txn`] が呼ぶ。全定義を [`MAX_VIEWS`] 上限付きで 1 回走査し、
 /// `view_def_dependence_on` の逆辺を再帰なしの BFS で辿る（打ち切りは [`MAX_VIEW_CHAIN_WALK`]）。
 /// 本文を再検証できないビュー（`Unverifiable`）と上限超過は fail-closed で拒否する
-/// （`DependentViewsExist(target)`／`ViewLimitExceeded`）。
+/// （`DependentViewsExist(target)`／`ViewLimitExceeded`）。`skip_unverifiable` が真なら
+/// 再検証できないビューは拒否せず閉包へ含め、束縛の分類を呼び出し側（ADD COLUMN の前後比較）に委ねる。
 fn dependent_views_closure_in_txn(
     views_table: &redb::Table<'_, &str, &[u8]>,
     target: &str,
+    skip_unverifiable: bool,
 ) -> Result<Vec<(String, ViewDef)>> {
     let mut all: Vec<(String, ViewDef)> = Vec::new();
     for entry in views_table.iter()? {
@@ -7270,10 +7272,29 @@ fn dependent_views_closure_in_txn(
             Err(_) => unverifiable.push(idx),
         }
     }
+    // `skip_unverifiable` では、依存先を列挙できないビューを拒否せず閉包へ入れる（Issue #3642）。
+    // 本文の形（`view_body_shape`）が失敗しても束縛の分類（`classify_view_body`）は成功し得て、
+    // 逆辺に載らない表へ黙って束縛し直される経路を残さないため。追加前に分類できないものは
+    // 呼び出し側が対象外にし、分類できるものは追加後に束縛結果を比べる。
+    if skip_unverifiable {
+        for &i in &unverifiable {
+            let (name, def) = &all[i];
+            if visited.insert(name.clone()) {
+                if visited.len() > MAX_VIEW_CHAIN_WALK {
+                    return Err(CatalogError::ViewLimitExceeded(
+                        "view reference chain too long".to_string(),
+                    ));
+                }
+                closure.insert(name.clone(), def.clone());
+                queue.push_back(name.clone());
+            }
+        }
+    }
     while let Some(current) = queue.pop_front() {
-        if unverifiable
-            .iter()
-            .any(|&i| all[i].1.base_relation != current)
+        if !skip_unverifiable
+            && unverifiable
+                .iter()
+                .any(|&i| all[i].1.base_relation != current)
         {
             return Err(CatalogError::DependentViewsExist(target.to_string()));
         }
@@ -7296,6 +7317,97 @@ fn dependent_views_closure_in_txn(
     Ok(closure.into_iter().collect())
 }
 
+/// 閉包のビューを現カタログで分類し、LATERAL の外側参照の束縛結果を返す。分類できない本文は
+/// `None`（呼び出し側が前後比較から外す）。
+fn view_binding_snapshot_in_txn(
+    write_txn: &redb::WriteTransaction,
+    catalog_table: &redb::Table<'_, &'static str, &'static [u8]>,
+    views_table: &redb::Table<'_, &'static str, &'static [u8]>,
+    def: &ViewDef,
+) -> std::result::Result<
+    Option<Option<crate::sql::allowlist::LateralBindingSignature>>,
+    SqlSurfaceError,
+> {
+    let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql)
+        .map_err(|_| SqlSurfaceError::payload_too_large("view body"))?;
+    let lookup = TxnViewLookup {
+        write_txn,
+        catalog_table,
+        views_table,
+    };
+    match crate::sql::allowlist::classify_view_body(
+        &tokens,
+        &lookup,
+        crate::sql::allowlist::ViewBodyCheck::Resolved,
+    )? {
+        crate::sql::allowlist::ViewBodyKind::Buffered { stmt, .. } => Ok(Some(
+            crate::sql::allowlist::lateral_binding_signature(&stmt),
+        )),
+        _ => Ok(Some(None)),
+    }
+}
+
+/// `ADD COLUMN` が依存ビューの列束縛を壊す・変えるかを検査する（Issue #3642）。
+/// `before` で追加前の束縛結果を取り、`after` で追加後に同じ分類をして比べる。
+struct AddColumnViewGuard {
+    before: Vec<(
+        String,
+        ViewDef,
+        Option<crate::sql::allowlist::LateralBindingSignature>,
+    )>,
+}
+
+impl AddColumnViewGuard {
+    /// 追加前の束縛結果を記録する。依存ビューが無ければ `None`。
+    fn before(
+        write_txn: &redb::WriteTransaction,
+        catalog_table: &redb::Table<'_, &'static str, &'static [u8]>,
+        views_table: &redb::Table<'_, &'static str, &'static [u8]>,
+        target: &str,
+    ) -> Result<Option<Self>> {
+        let closure = dependent_views_closure_in_txn(views_table, target, true)?;
+        if closure.is_empty() {
+            return Ok(None);
+        }
+        let mut before = Vec::new();
+        for (name, def) in closure {
+            crate::interrupt::check_reason_at("catalog_scan_29")
+                .map_err(CatalogError::Interrupted)?;
+            // 追加前から分類できない本文は、追加前の参照時にもともと失敗するため比較の対象外。
+            // 追加後に分類が成功へ変わる場合も、エラーが結果を返す側へ変わるだけで、
+            // 以前に返った結果が黙って変わることはないため受理してよい。
+            if let Ok(Some(sig)) =
+                view_binding_snapshot_in_txn(write_txn, catalog_table, views_table, &def)
+            {
+                before.push((name, def, sig));
+            }
+        }
+        Ok(Some(Self { before }))
+    }
+
+    /// 追加後の分類が失敗する、または束縛結果が変わるなら `DependentViewsExist(target)`。
+    fn after(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        catalog_table: &redb::Table<'_, &'static str, &'static [u8]>,
+        views_table: &redb::Table<'_, &'static str, &'static [u8]>,
+        target: &str,
+    ) -> Result<()> {
+        for (_, def, sig) in &self.before {
+            crate::interrupt::check_reason_at("catalog_scan_29")
+                .map_err(CatalogError::Interrupted)?;
+            match view_binding_snapshot_in_txn(write_txn, catalog_table, views_table, def) {
+                Ok(Some(now)) if &now == sig => {}
+                Err(SqlSurfaceError::PayloadTooLarge { detail }) if detail != "view body" => {
+                    return Err(CatalogError::ViewLimitExceeded(detail));
+                }
+                _ => return Err(CatalogError::DependentViewsExist(target.to_string())),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `CREATE OR REPLACE VIEW` の置換 txn 内で、未 commit の新定義を前提に `target` の依存ビュー
 /// （推移閉包）を再検証する（TABLE-41 (3)・Issue #1661。[`Storage::create_or_replace_view_checked`]
 /// が insert 後に呼ぶ）。依存ビューごとに (1) 作成時と同じ [`validate_new_view_body_in_txn`]
@@ -7313,7 +7425,7 @@ fn revalidate_dependent_views_in_txn(
     appends_columns: bool,
 ) -> Result<()> {
     let broken = || CatalogError::DependentViewsExist(target.to_string());
-    for (dep_name, def) in dependent_views_closure_in_txn(views_table, target)? {
+    for (dep_name, def) in dependent_views_closure_in_txn(views_table, target, false)? {
         let shape = view_body_shape(&def.body_sql).map_err(|_| broken())?;
         if appends_columns {
             let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql)
@@ -14795,6 +14907,7 @@ impl Storage {
     }
 
     /// 列をカタログへ足す共通本体（行は読まない）。列を足す前と後のスキーマを返す。
+    /// 依存ビューの列束縛が壊れる・変わる追加は `DependentViewsExist`（`0A000`）で拒否する。
     /// 生成列の可否の判定は呼び出し元（[`Self::alter_table_add_column_in_txn`] のガードと
     /// [`Self::alter_table_add_generated_column_in_txn`]）の責務。
     fn add_column_to_catalog_in_txn(
@@ -14876,10 +14989,15 @@ impl Storage {
                 });
             }
             let old_schema = schema.clone();
+            let views_table = write_txn.open_table_logged(VIEWS_TABLE)?;
+            let guard = AddColumnViewGuard::before(write_txn, &table, &views_table, table_name)?;
             schema.columns.push(column);
             let encoded = encode_schema(&schema)?;
             table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
+            if let Some(guard) = guard {
+                guard.after(write_txn, &table, &views_table, table_name)?;
+            }
             (old_schema, schema)
         };
         Ok(result)

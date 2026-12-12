@@ -4263,6 +4263,8 @@ pub(crate) struct JoinLateral {
     /// 参照する左側 relation の列 `(結合連鎖の添字, 列名)`。`WherePredicate` 内の予約内部名
     /// （`correlation::lateral_ref_placeholder`）と対応する。
     pub(crate) outer_refs: Vec<(usize, String)>,
+    /// 外側参照の出現ごとの束縛先（出現順・重複あり）。ADD COLUMN の前後比較の署名用（Issue #3642）。
+    pub(crate) sites: Vec<(usize, String)>,
     /// 外側参照を含む連言（基底の行に外側タプルごとにかける相関述語）。`unnest` が `Some` のときは空。
     pub(crate) correlated: Vec<WherePredicate>,
     /// 集合を返す組み込み関数 `unnest(<左側の配列列>)` の relation（Issue #3360。L18〜L22）。`Some` のとき
@@ -19916,6 +19918,25 @@ fn is_lateral_view_join(stmt: &Statement) -> bool {
     matches!(stmt, Statement::Join(v) if is_lateral_view_join_validated(v))
 }
 
+/// LATERAL の外側参照の束縛結果（relation ごとの `sites`。出現順・重複あり）。LATERAL を含まない文は `None`。
+/// 列追加の前後で比べ、非修飾の外側参照が別の表の列へ黙って束縛し直される変化を検出する。
+pub(crate) type LateralBindingSignature = Vec<Option<Vec<(usize, String)>>>;
+
+/// [`LateralBindingSignature`] を取り出す。
+pub(crate) fn lateral_binding_signature(stmt: &Statement) -> Option<LateralBindingSignature> {
+    let Statement::Join(v) = stmt else {
+        return None;
+    };
+    let inputs = v.cte_inputs.as_deref()?;
+    Some(
+        inputs
+            .lateral
+            .iter()
+            .map(|l| l.as_ref().map(|l| l.sites.clone()))
+            .collect(),
+    )
+}
+
 fn is_lateral_view_join_validated(v: &ValidatedJoin) -> bool {
     let Some(inputs) = v.cte_inputs.as_deref() else {
         return false;
@@ -23351,16 +23372,75 @@ fn sequence_name_argument(arg: &Token) -> Result<String, SqlSurfaceError> {
     }
 }
 
-/// 先頭が `SELECT setval (`・`SELECT lastval (`・`SELECT nextval (` のいずれかか（`core.rs::EngineCore::parse_tokens_in` の
-/// 分岐判定。`ConstSelect` の一般経路へ流さず、専用の検証器で受理か `0A000`／`42601` の拒否に
-/// 倒すために使う）。
+/// 先頭が `SELECT setval (`・`SELECT lastval (` か、単独形の `SELECT nextval ( ... ) [AS <別名>] [;]` か
+/// （`core.rs::EngineCore::parse_tokens_in` の分岐判定。`ConstSelect` の一般経路へ流さず、専用の検証器で
+/// 受理か `0A000`／`42601` の拒否に倒すために使う）。`nextval` が式の一部（演算・キャスト・複数項目・
+/// `currval`）の形は、式位置の畳み込み（`sql::routine_fold`。Issue #4211）が扱うため `false`。
 pub(crate) fn is_sequence_function_select(tokens: &[Token]) -> bool {
+    let head = |w: &str| {
+        matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
+            && matches!(tokens.get(1), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(w))
+            && matches!(tokens.get(2), Some(Token::Punct('(')))
+    };
+    if head("setval") || head("lastval") {
+        return true;
+    }
+    if !head("nextval") {
+        return false;
+    }
+    // `nextval(NULL)` は STRICT で `NULL` を返す形。式位置の畳み込みが扱う。
+    if matches!(tokens.get(3), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL")) {
+        return false;
+    }
+    // 括弧で包んだ引数は Bind 後の `$n`（`sql::params` が包む）。実行セッションの名前解決（search_path・
+    // SCHEMA 修飾）を通すため式の経路へ回す。
+    if matches!(tokens.get(3), Some(Token::Punct('('))) {
+        return false;
+    }
+    // 解決器を通らなかった修飾名（Bind 後の文字列）は式の経路へ回し、実行時に実行セッションの名前解決を通す。
+    if matches!(tokens.get(3), Some(Token::StringLiteral(raw))
+        if crate::sql::sequence_fn::normalize_sequence_name(raw)
+            .is_err_and(|e| e.wire_code() == "0A000"))
+    {
+        return false;
+    }
+    // 外側の括弧の対応を探し、その後ろが `[AS <別名>] [;]` だけなら単独形。
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, t) in tokens.iter().enumerate().skip(2) {
+        match t {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else { return true };
+    let mut rest = tokens.iter().skip(close.saturating_add(1)).peekable();
+    if matches!(rest.peek(), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("AS")) {
+        rest.next();
+        if !matches!(rest.next(), Some(Token::Ident(_))) {
+            return false;
+        }
+    }
+    if matches!(rest.peek(), Some(Token::Punct(';'))) {
+        rest.next();
+    }
+    rest.next().is_none()
+}
+
+/// `SELECT setval (`・`SELECT lastval (` で始まるか（`$n` を `0A000` で拒否する判定用）。
+pub(crate) fn is_setval_or_lastval_select(tokens: &[Token]) -> bool {
     matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
         && matches!(
             tokens.get(1),
             Some(Token::Ident(w)) if w.eq_ignore_ascii_case("setval")
                 || w.eq_ignore_ascii_case("lastval")
-                || w.eq_ignore_ascii_case("nextval")
         )
         && matches!(tokens.get(2), Some(Token::Punct('(')))
 }
@@ -23427,7 +23507,10 @@ pub(crate) fn validate_sequence_function_tokens(
         }
     } else if func.eq_ignore_ascii_case("nextval") {
         let name = match p.advance() {
-            Some(arg @ Token::StringLiteral(_)) => sequence_name_argument(arg)?,
+            // `public.`・組み込み SCHEMA・`pg_temp` の修飾は `nextval` だけ解決する（Issue #4211）。
+            Some(Token::StringLiteral(raw)) => {
+                crate::sql::sequence_fn::normalize_sequence_name(raw)?
+            }
             Some(arg @ Token::Ident(k)) if k.starts_with('#') => sequence_name_argument(arg)?,
             Some(Token::Param(_)) => return Err(not_standalone()),
             _ => {
@@ -49076,18 +49159,43 @@ mod sequence_function_tests {
         );
     }
 
-    /// 未実装の形（修飾名・引用付き・`FROM`・演算子・数値引数）の拒否の固定。受理は #4211 で結線する。
+    /// 単独形のうち受理しない引数（テナント SCHEMA 以外の修飾名・引用付き・数値）の拒否の固定。
     /// この検証器は解決器を通さない構文検証で、テナントの SCHEMA の修飾名は呼び出し側が先に書き換えて受理する。
-    // tracked: #4211
+    // intentional: docs/design/sequence-namespace-and-ledger.md
     #[test]
-    fn nextval_unimplemented_forms_map_to_the_setval_codes() {
+    fn nextval_unaccepted_arguments_map_to_the_setval_codes() {
         let code = |sql: &str| parse(sql).expect_err(sql).wire_code();
-        assert_eq!(code("SELECT nextval('a.b')"), "0A000");
-        assert_eq!(code("SELECT nextval('\"a\"')"), "0A000");
-        assert_eq!(code("SELECT nextval('s') FROM t"), "0A000");
-        assert_eq!(code("SELECT nextval('s') AS a b"), "0A000");
-        assert_eq!(code("SELECT nextval('s') + 1"), "0A000");
         assert_eq!(code("SELECT nextval(1)"), "42601");
+    }
+
+    /// `public.`・組み込み SCHEMA・`pg_temp` の修飾名（Issue #4211）。
+    #[test]
+    fn nextval_resolves_public_and_rejects_builtin_qualifiers() {
+        let v = parse("SELECT nextval('public.s')").unwrap();
+        assert_eq!(v.kind, SequenceFnKind::Nextval { name: "s".into() });
+        for q in ["pg_catalog.s", "information_schema.s", "pg_temp.s"] {
+            let e = parse(&format!("SELECT nextval('{q}')")).expect_err(q);
+            assert_eq!(e.wire_code(), "42P01", "{q}");
+        }
+    }
+
+    /// 単独形以外の `nextval`（演算・キャスト・複数項目・`FROM`）は式位置の畳み込みへ回す。
+    #[test]
+    fn nextval_expression_forms_are_not_claimed() {
+        for sql in [
+            "SELECT nextval('s') FROM t",
+            "SELECT nextval('s') AS a b",
+            "SELECT nextval('s') + 1",
+            "SELECT nextval('s')::text",
+            "SELECT nextval('s'), 1",
+            "SELECT nextval(NULL)",
+            // 解決器を通らなかった修飾名・引用付きは実行段の名前解決へ回す。
+            "SELECT nextval('a.b')",
+            "SELECT nextval('\"a\"')",
+        ] {
+            let tokens = lexer::tokenize(sql).expect("tokenize");
+            assert!(!is_sequence_function_select(&tokens), "{sql}");
+        }
     }
 
     /// 引数の過不足は PostgreSQL 17 でも拒否される形で、構文エラー（`42601`）に写す。

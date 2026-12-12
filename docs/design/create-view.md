@@ -1075,3 +1075,8 @@ TABLE-18・TABLE-38・TABLE-41・TABLE-43・SQL-24・RLS-10 (b) のポインタ�
 - 列挙できない `FILTER` 副問い合わせ（派生表・JOIN など）: 作成を拒否せず、集められた分だけを依存とする。実行は常に `42601` で失敗し、表を DROP してもビューがさらに壊れることはない。保存済み本文の導出を `Err`（`Unverifiable`）にすると無関係な DDL や自身の DROP が止まるため避けた。`WITH HOLD` 宣言の `0A000` 拒否は `sql-cursor-with-hold.md` のとおり不変
 - 既存ビュー: 依存は保存せず DDL ごとに本文から導出するため、移行なしで効く。修正前に `FILTER` 内の表が DROP 済みの宙づりビューは、`DROP VIEW` と無関係な表の DROP は通り、その基底ビューへの `OR REPLACE` は依存ビューの再検証で `0A000`（fail-closed）になる。作り直すか DROP する
 - 試験: `sql3645_view_filter_dependency.rs`
+
+### Issue #3642 追記（ADD COLUMN と依存ビューの束縛）
+
+- 依存ビューの列束縛を壊す、または LATERAL の外側参照の束縛結果を変える `ALTER TABLE ... ADD COLUMN` は、固定文言の `0A000` で拒否する（PostgreSQL は作成時の解決を保持して受理する。未照合）。
+- 参照時の LATERAL 本文の曖昧・未知の列は `XX000` ではなく `42702`／`42703`。判定規則と方式の比較は `lateral-derived-table.md`「Issue #3642 追記」。

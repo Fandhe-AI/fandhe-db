@@ -817,7 +817,8 @@ fn resolve_level(
                     (
                         scaffold,
                         Some(LateralBinding {
-                            outer_refs: vec![arg],
+                            outer_refs: vec![arg.clone()],
+                            sites: vec![arg],
                         }),
                     )
                 } else {
@@ -879,7 +880,8 @@ fn resolve_level(
                 );
             } else if let Some((u, arg)) = unnest_spec.take() {
                 lateral_exec = Some(JoinLateral {
-                    outer_refs: vec![(arg.rel_index, arg.column)],
+                    outer_refs: vec![(arg.rel_index, arg.column.clone())],
+                    sites: vec![(arg.rel_index, arg.column)],
                     correlated: Vec::new(),
                     unnest: Some(u),
                 });
@@ -1050,6 +1052,11 @@ fn plan_correlated_execution(
     let exec = JoinLateral {
         outer_refs: binding
             .outer_refs
+            .iter()
+            .map(|r| (r.rel_index, r.column.clone()))
+            .collect(),
+        sites: binding
+            .sites
             .iter()
             .map(|r| (r.rel_index, r.column.clone()))
             .collect(),

@@ -478,7 +478,8 @@ fn reparse_stored_body(
 /// [`classify_view_body`] の経路（許可リスト構造検証＋本文形状検査）を、
 /// 参照時の実カタログ（[`BufferedBodyLookup`] 越し）で通す。本文の FROM が別の評価後射影形
 /// ビューを指す場合は再帰的に解決する（Issue #1411）が、入れ子の深さが
-/// `MAX_VIEW_NESTING_DEPTH` を超えたら `54000`。それ以外の失敗（破損・非互換な形状）は
+/// `MAX_VIEW_NESTING_DEPTH` を超えたら `54000`。LATERAL 本文の曖昧・未知の列は `42702`／`42703`。
+/// それ以外の失敗（破損・非互換な形状）は
 /// 固定文言の `XX000` へ丸める（本文のリテラルを含めない）。
 fn reparse_buffered_body(
     lookup: &impl TableLookup,
@@ -508,6 +509,11 @@ fn reparse_buffered_body(
         }
         // 入れ子の深さ超過は規則に基づく拒否として呼び出し元へ伝える。
         Err(e @ SqlSurfaceError::PayloadTooLarge { .. }) => Err(e),
+        // LATERAL 本文の曖昧・未知の列は作成時（`42702`／`42703`）と同じコードで返す。
+        // 列名は本文中の綴りだけでリテラルを含まない。
+        Err(
+            e @ (SqlSurfaceError::AmbiguousColumn { .. } | SqlSurfaceError::UndefinedColumn { .. }),
+        ) if super::derived_table::contains_lateral(&tokens) => Err(e),
         Err(_) => Err(corrupt_view_error()),
     }
 }
@@ -1183,6 +1189,36 @@ mod tests {
         let err = resolve_from(&lookup, "v").err().expect("must fail");
         assert_eq!(err.wire_code(), "XX000");
         assert!(!format!("{err:?}").contains("leak-me"));
+    }
+
+    /// 列を引ける表 `docs`（列 `id`・`arr`）と 1 つのビューだけを持つ照会。
+    struct ColumnLookup(ViewDef);
+
+    impl TableLookup for ColumnLookup {
+        fn table_exists(&self, name: &str) -> Result<bool, SqlSurfaceError> {
+            Ok(name == "docs")
+        }
+
+        fn view_definition(&self, name: &str) -> Result<Option<ViewDef>, SqlSurfaceError> {
+            Ok((name == "v").then(|| self.0.clone()))
+        }
+
+        fn table_columns(&self, name: &str) -> Result<Option<Vec<String>>, SqlSurfaceError> {
+            Ok((name == "docs").then(|| vec!["id".to_string(), "arr".to_string()]))
+        }
+    }
+
+    /// LATERAL 本文の未知・曖昧の列は、固定文言の `XX000` ではなく作成時と同じ `42703`／`42702` で返る。
+    #[test]
+    fn lateral_body_column_errors_keep_their_codes_at_reference_time() {
+        for (arg, code) in [("no_such_col", "42703"), ("arr", "42702")] {
+            let body = format!(
+                "SELECT d.id FROM docs d , docs e , LATERAL unnest ( {arg} ) AS u ( x ) LIMIT 10"
+            );
+            let lookup = ColumnLookup(def("docs", &body));
+            let err = resolve_from(&lookup, "v").err().expect("must fail");
+            assert_eq!(err.wire_code(), code, "{arg}: {err:?}");
+        }
     }
 
     /// 評価後射影形ビューの連鎖（Issue #1411）。評価後射影形本文の FROM が評価後射影形

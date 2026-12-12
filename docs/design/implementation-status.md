@@ -3524,6 +3524,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4196_entries`・`sql4196_portal`・`sql4196_scope`、wire の `sql4196_txn_recreate_entries`。記録: `explicit-transaction.md`「#4196 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 中断（`57014`）と世代キャッシュは #4197。PG17 の実機照合は未実施。
 
+### #4211 SELECT 内の `nextval`・`currval` の式位置・`$n`・`currval` 単独形・修飾名を受理する（SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 内容: `FROM` なし `SELECT` の式位置・複数項目・`currval` 単独形・`nextval(NULL)` を畳み込み（`sql::routine_fold`）で評価し、`nextval($n)`・`currval($n)` の `$n`、`public.`・組み込み SCHEMA・`pg_temp` の修飾名を受理した。autocommit は暗黙 Tx、明示 Tx は共有 write txn。DDL を積んだ Tx は `SequenceFunction` と同じ条件で受理。
+- 記録: `sequence-namespace-and-ledger.md`「Issue #4211」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合ハーネスでの再照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
+- 対象外・残件: `FROM` つきの拒否（受け皿は #4280）、行に依存する式・投影以外の位置などの拒否（受け皿は #3534）、PL/pgSQL 本体の数値変数の `setval`（#3534）、`$n` の引数 OID の regclass 化（#3344）。
+
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
 - 再現の結果、autocommit・Tx のどちらも式の束縛が `0A000` で拒否しており、Tx 固有ではなく単独形が未対応なだけだった。`setval`・`lastval` と同じ専用経路へ足し、値・件数・非トランザクション性を engine・wire のテストで固定した。
@@ -3710,7 +3716,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: 関数・`DO` は `classify` が単独形の採番関数を受理し、トリガ関数は窓口の専用メソッドで外側の write txn へ書く。採番状態の書き込み印で、表を書かない本体でも write txn を確定する。設計: `docs/design/plpgsql-subset.md`「Issue #3763 追記」。
 - 検証: `sql3763_body_sequence`（関数・`DO`・明示 Tx・閉じた形・開き直し後の永続・3 テナント）、`sql3742_txn_restart_numbering_entries` の受理側への書き換え。PG17 の実機照合は未実施（未検証）。
-- 対象外: 式位置・`currval`・数値変数の `setval` の受理は #4211。
+- 対象外: 式位置・`currval` の受理は #4211 で完了。数値変数の `setval` の受理は #3534。
 
 ### Issue #3762: DEFAULT nextval の列を省いた COPY FROM STDIN で採番する（TABLE-24・SQL-80 のポインタ）
 
@@ -3744,3 +3750,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象外（受け皿 #3534）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN・集合演算の FROM なし定数枝・FROM なしの `ORDER BY` と式の ON キー・CTE 本文のビュー越しの未知列の先行判定・他の入口（ビュー本文・CTAS・カーソル・`INSERT ... SELECT`・`COPY`・サブクエリ内側・`EXPLAIN`）。
 
 **Issue #3564（fix(engine): 書き込み文の RETURNING の列を権限の判定と同じ時点の表定義から導く。親 #3563。SQL-40 のポインタ。詳細は [schema-tenant-namespace.md](schema-tenant-namespace.md) の「判定の時点（Issue #3561）」）**: 依存・`unsafe`・公開 API の破壊的変更なし。書き込み文の Describe(S)・Bind は `RETURNING` の列を、重ね見または最新のスナップショット（`describe_write_target_schema`）から導き、`BEGIN` 時点の表定義を引かない。`bind_insert_select` は束縛に使った表定義も返し、列の型の導出に同じ定義を使う。Bind 時の結果列は `execute_prepared_in_txn_expecting`・`execute_parsed_in_txn_expecting`（`core/returning_expect.rs`）で Execute へ渡し、実行時の列と食い違えば書き込みの前に `0A000` で拒否する。テストは engine の `core/schema_acl_tests.rs`（`explicit_txn_returning_columns_use_latest_table_definition`・`explicit_txn_insert_select_returning_type_follows_one_definition` ほか）・`sql_t01_39/sql31_returning_expect.rs`、wire-server の `wire_sql/wire_returning_definition_change.rs`。
+
+### Issue #3642: LATERAL ビューの左側への同名列の ADD COLUMN（TABLE-18・SQL-62 のポインタ）
+
+- 内容: `ADD COLUMN` の共通本体が、依存ビューの分類の失敗・LATERAL の外側参照の束縛結果の変化を `0A000` で拒否する。参照時の LATERAL 本文の曖昧・未知の列は `42702`／`42703`。設計: `lateral-derived-table.md`「Issue #3642 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql62_lateral_view`（形 1・形 2・内側の表への追加・変種・明示 Tx・偽陽性なし）、`sql::view` の単体テスト。PostgreSQL 17 実機との照合は未実施。
+- 対象外（受け皿 #3534）: 作成時の解決を保存して受理する方式。LATERAL を含まない相関副問い合わせの同種の束縛変化・一時表と RLS のある表を経由する経路の未固定分（いずれも受け皿 #3534）。

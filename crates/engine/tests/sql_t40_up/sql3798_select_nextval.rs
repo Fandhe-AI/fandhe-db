@@ -209,29 +209,30 @@ fn qualified_name_responses_do_not_depend_on_other_tenants_schemas() {
     }
 }
 
-/// 未実装の形（`FROM` つき・`public.` と組み込み SCHEMA・`pg_temp` の修飾・数値引数）の拒否の固定。
-/// 受理は #4211 で結線する。
-// tracked: #4211
+/// `public.` の修飾は受理し、組み込み SCHEMA・`pg_temp` の修飾は SEQUENCE が無いため `42P01`（Issue #4211）。
+/// 引用付きは意図的に `0A000`、数値引数は `42601`。拒否は値を消費しない。
+// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
-fn autocommit_unimplemented_forms_are_rejected() {
+fn autocommit_public_and_builtin_qualified_names() {
     let (core, _g) = new_core("sql3798_unimpl");
     let mut s = ddl_session();
     auto(&core, "alice", &mut s, "CREATE SEQUENCE lim START 1").unwrap();
-    auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
     for q in [
-        "SELECT nextval('public.lim')",
         "SELECT nextval('pg_catalog.x')",
         "SELECT nextval('information_schema.x')",
         "SELECT nextval('pg_temp.lim')",
     ] {
-        assert_eq!(code(auto(&core, "alice", &mut s, q)), "0A000", "{q}");
+        assert_eq!(code(auto(&core, "alice", &mut s, q)), "42P01", "{q}");
     }
+    let quoted = auto(&core, "alice", &mut s, "SELECT nextval('\"lim\"')");
+    assert_eq!(code(quoted), "0A000");
     let number = auto(&core, "alice", &mut s, "SELECT nextval(1)");
     assert_eq!(code(number), "42601");
-    let from = auto(&core, "alice", &mut s, "SELECT nextval('lim') FROM t");
-    assert_eq!(code(from), "0A000");
-    // 拒否は値を消費しない。
-    assert_eq!(nv(&core, "alice", &mut s, "SELECT nextval('lim')"), 1);
+    assert_eq!(
+        nv(&core, "alice", &mut s, "SELECT nextval('public.lim')"),
+        1
+    );
+    assert_eq!(nv(&core, "alice", &mut s, "SELECT nextval('lim')"), 2);
 }
 
 #[test]
