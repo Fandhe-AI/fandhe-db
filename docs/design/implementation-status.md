@@ -3756,3 +3756,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: `ADD COLUMN` の共通本体が、依存ビューの分類の失敗・LATERAL の外側参照の束縛結果の変化を `0A000` で拒否する。参照時の LATERAL 本文の曖昧・未知の列は `42702`／`42703`。設計: `lateral-derived-table.md`「Issue #3642 追記」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql62_lateral_view`（形 1・形 2・内側の表への追加・変種・明示 Tx・偽陽性なし）、`sql::view` の単体テスト。PostgreSQL 17 実機との照合は未実施。
 - 対象外（受け皿 #3534）: 作成時の解決を保存して受理する方式。LATERAL を含まない相関副問い合わせの同種の束縛変化・一時表と RLS のある表を経由する経路の未固定分（いずれも受け皿 #3534）。
+
+### Issue #3566: 準備済み文の判定順を時点ごとの生存 → USAGE → 表の権限に揃える（SQL-40・RLS-12 のポインタ）
+
+- 内容: Bind・Describe(S)・Execute 直前の再検査の 3 入口を共通の `check_prepared_acl_by_point`（`core/temp_route.rs`）へ集約し、`BEGIN` 時点の判定を終えてから最新の判定へ進む。判定の集合は変えない。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」。依存・`unsafe` の変更なし。
+- 検証: `schema_acl_tests` の 3 件、wire の `wire_begin_point_table_privilege_precedes_latest_liveness`（修正前に `42P01` で失敗することを確認）。
+- 対象外: 残る差 (1)(3) は受け皿 #3563。簡易クエリの明示トランザクションの判定は変えない。

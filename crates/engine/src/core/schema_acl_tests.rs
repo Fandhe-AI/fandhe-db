@@ -1134,3 +1134,167 @@ fn explicit_txn_describe_resolves_enum_type_on_the_same_source_as_bind() {
     core.execute_sql_in_txn(&ctx("t1"), &mut o, &mut txn, "ROLLBACK")
         .expect("rollback");
 }
+
+/// 時点ごとの判定順（生存 → USAGE → 表の権限）の試験用に、USAGE の拒否と表の権限の拒否の文言を取る。
+fn denial_messages(
+    core: &EngineCore,
+    o: &mut SessionState,
+    a: &mut SessionState,
+) -> (String, String) {
+    ok(core, "t1", o, "REVOKE SELECT ON s.t FROM alice");
+    let usage = message(core, "t1", a, "SELECT id, name FROM s.t");
+    ok(core, "t1", o, "GRANT USAGE ON SCHEMA s TO alice");
+    let table = message(core, "t1", a, "SELECT id, name FROM s.t");
+    assert_ne!(usage, table, "denial messages must be distinguishable");
+    (usage, table)
+}
+
+/// `BEGIN` 時点では USAGE があり SELECT が無いロールに、`BEGIN` の後に SELECT を付与して Parse し SCHEMA を削除しても、
+/// Describe(S)・Bind は最新の `42P01` ではなく `BEGIN` 時点の表の権限の `42501` を返す（時点ごとに判定を終えてから
+/// 次の時点へ進む。Issue #3566）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn explicit_txn_prepared_checks_begin_point_acl_before_latest_liveness() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_by_point");
+    assert!(a.bind_resolution_tenant("t1"));
+    let (_usage, table) = denial_messages(&core, &mut o, &mut a);
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
+    let sqls = [
+        "SELECT id, name FROM s.t",
+        "SELECT id, name FROM s.t WHERE id = $1",
+    ];
+    let prepared: Vec<_> = sqls
+        .iter()
+        .map(|sql| {
+            core.parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+                .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+        })
+        .collect();
+    ok(&core, "t1", &mut o, "DROP SCHEMA s CASCADE");
+    for (sql, p) in sqls.iter().zip(&prepared) {
+        let err = core
+            .describe_prepared_in_txn(&a, &txn, p)
+            .expect_err("describe");
+        assert_eq!(
+            (err.wire_code(), err.to_string()),
+            ("42501", table.clone()),
+            "{sql}"
+        );
+        let err = core
+            .bind_prepared_in_txn(&a, &txn, p, &bind_values(sql))
+            .expect_err("bind");
+        assert_eq!(
+            (err.wire_code(), err.to_string()),
+            ("42501", table.clone()),
+            "{sql}"
+        );
+    }
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
+
+/// Execute 直前の再検査も同じ順にする。`BEGIN` 時点で USAGE だけを持つ主体は、`BEGIN` の後に SELECT を付与され
+/// SCHEMA が削除されても、表の権限の `42501` で拒否する（Issue #3566）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn portal_execute_checks_begin_point_acl_before_latest_liveness() {
+    let (core, _g, mut o, mut a) = fixture("sacl_portal_by_point");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    assert!(a.bind_resolution_tenant("t1"));
+    let bob_id = mk_role(&core, "t1", "bob");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO bob");
+    let mut b = bound(bob_id, false);
+    assert!(b.bind_resolution_tenant("t1"));
+    let table = message(&core, "t1", &mut b, "SELECT id, name FROM s.t");
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&a, "SELECT id, name FROM s.t", &[])
+        .expect("parse");
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    let bound_stmt = core
+        .bind_prepared_in_txn(&a, &txn, &prepared, &[])
+        .expect("bind");
+    ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO bob");
+    ok(&core, "t1", &mut o, "DROP SCHEMA s CASCADE");
+    let err = core
+        .recheck_prepared_read_privileges_in_txn(&b, &txn, &prepared, &bound_stmt)
+        .expect_err("execute");
+    assert_eq!((err.wire_code(), err.to_string()), ("42501", table));
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
+
+/// 各時点の中の順序（生存 → USAGE → 表の権限）。`BEGIN` 時点で USAGE も SELECT も無ければ USAGE の拒否、最新で両方
+/// 取り消されても USAGE の拒否、さらに SCHEMA が削除されていれば `42P01`。`BEGIN` 時点の表の権限の欠落は、最新の時点の
+/// USAGE の取り消しより先に返す（Issue #3566）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn explicit_txn_prepared_orders_checks_within_each_point() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_within_point");
+    assert!(a.bind_resolution_tenant("t1"));
+    let (usage, table) = denial_messages(&core, &mut o, &mut a);
+    let sql = "SELECT id, name FROM s.t";
+    let prepared = {
+        ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
+        core.parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+            .expect("parse")
+    };
+    let mut txn = core.new_session_transaction();
+    let expect = |txn: &_, a: &SessionState, want: (&str, &str), what: &str| {
+        for r in [
+            core.describe_prepared_in_txn(a, txn, &prepared).map(|_| ()),
+            core.bind_prepared_in_txn(a, txn, &prepared, &[])
+                .map(|_| ()),
+        ] {
+            let err = r.expect_err(what);
+            assert_eq!((err.wire_code(), err.to_string().as_str()), want, "{what}");
+        }
+    };
+    // BEGIN 時点: USAGE も SELECT も無い。
+    ok(&core, "t1", &mut o, "REVOKE SELECT ON s.t FROM alice");
+    ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    expect(&txn, &a, ("42501", &usage), "begin: no usage no select");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    // BEGIN 時点は USAGE だけ。BEGIN の後に USAGE を取り消し SELECT を付与する。
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
+    ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
+    expect(
+        &txn,
+        &a,
+        ("42501", &table),
+        "begin table before latest usage",
+    );
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    // BEGIN 時点は両方あり、BEGIN の後に両方取り消す。
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
+    ok(&core, "t1", &mut o, "REVOKE SELECT ON s.t FROM alice");
+    expect(&txn, &a, ("42501", &usage), "latest: usage before select");
+    ok(&core, "t1", &mut o, "DROP SCHEMA s CASCADE");
+    for r in [
+        core.describe_prepared_in_txn(&a, &txn, &prepared)
+            .map(|_| ()),
+        core.bind_prepared_in_txn(&a, &txn, &prepared, &[])
+            .map(|_| ()),
+    ] {
+        assert_eq!(r.expect_err("dropped").wire_code(), "42P01");
+    }
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}

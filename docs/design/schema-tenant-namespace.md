@@ -678,7 +678,7 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 - 文言: USAGE の拒否は簡易クエリ・Bind・Describe(S) で同じ固定文言。SELECT 権限も無い表では、簡易クエリは USAGE の拒否の文言、拡張クエリの Parse は表単位の権限の拒否の文言になる（SQLSTATE はどちらも `42501`）。どの文言も表名・SCHEMA 名・内部キー（`#`）・テナント ID を含まない。`3F000` の文言は利用者が書いた SCHEMA 名だけを含む
 - `DROP SCHEMA` の行は engine の単体（Bind の再検査は `prepared_recheck_reports_dropped_schema_as_undefined_table`、明示トランザクションの中と外の Describe(S)・Bind は `explicit_txn_prepared_rejects_schema_dropped_after_begin`）で確認した結果。権限拒否（`42501`）に化けさせず不在として扱う
 
-判定の時点（Issue #3561）: 準備済み文の Bind・Describe(S)・Execute（portal の実行直前の再検査）は、SCHEMA の生存・USAGE・表の権限（SELECT 等）を次の読み取り元で判定する。判定順は、SCHEMA の生存と USAGE（`BEGIN` 時点 → 最新）の後に、表の権限（`BEGIN` 時点 → 最新）。
+判定の時点（Issue #3561）: 準備済み文の Bind・Describe(S)・Execute（portal の実行直前の再検査）は、SCHEMA の生存・USAGE・表の権限（SELECT 等）を次の読み取り元で判定する。判定順は、時点ごとに生存 → USAGE → 表の権限を済ませてから次の時点へ進む（`BEGIN` 時点 → 最新。Issue #3566）。3 入口は共通の判定 `check_prepared_acl_by_point` で順序を 1 か所に決める。Bind の束縛は、`BEGIN` 時点の USAGE の判定の後・表の権限の判定の前に行うため、束縛の誤りが最新の時点の判定より先に返りうる。
 
 - **writer 取得前の明示トランザクション**: `BEGIN` 時点のスナップショットと、1 回だけ開いた最新の確定済みスナップショットの両方で判定し、両方で満たすときだけ通す（fail-closed）。最新の状態で SCHEMA が消えていれば `42P01`、USAGE・表の権限が欠ければ `42501`。列と行は `BEGIN` 時点から導く（[explicit-transaction.md](explicit-transaction.md) と Issue #2403 の読み取り元の契約）。
 - **最新のカタログで判定する文**（静的な `EXPLAIN`・`USING PLAN` の SELECT）: 明示トランザクションの中でも、1 回だけ開いた最新の確定済みスナップショットで、再解決・生存・USAGE・表の権限を判定する（wire-server が先に呼ぶ `refresh_prepared_in_txn` も同じ）。`USING PLAN` の Describe(S) は列も同じスナップショットで導く
@@ -687,7 +687,7 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 - **Execute**: portal の実行直前の再検査（`recheck_prepared_read_privileges_in_txn`）も同じ規則で生存・USAGE を判定し直す。取り消しより前に Bind した portal も、取り消しの後の Execute は `42501` で行を返さない
 - **書き込み文の `RETURNING` の列（Issue #3564）**: INSERT・UPDATE・DELETE（`INSERT ... SELECT` を含む）の Describe(S)・Bind は、`RETURNING` の列を実行時と同じ最新の表定義（重ね見 → 権限判定に使った最新のスナップショット）から導く。`BEGIN` 時点の表定義は読まないため、`BEGIN` の後に表が作り直された場合も、`BEGIN` 時点に表が無い場合も、Bind・Execute は通る。`INSERT ... SELECT` は 1 回だけ取得した表定義を束縛と列の型の両方に渡し、列の順が変わる作り直しでも別の列の型も `XX000` も返さない。Bind の後に定義が変わった場合は、Execute が書き込みの前に実行時の列と Bind 時の列を比べ、食い違えば固定文言の `0A000` で拒否する（行も台帳〔operation_id〕も消費しない）。期待値は文単位でスレッドに張り、トリガ本体・データ変更 CTE が再入して実行する別の文には効かせない
 - **PostgreSQL 17 との対応**: PostgreSQL 17 はカタログの検査を最新の状態で行う。`BEGIN` の後の `DROP SCHEMA` が `42P01`、`REVOKE USAGE` が `42501` になる点は PostgreSQL 17 と同じ。表の権限も最新の状態で判定に加わり、`BEGIN` 時点の判定（Issue #1967・#2403 の契約）は残したまま、追加の拒否条件として重ねる。この規則は拡張クエリの準備済み文に適用し、簡易クエリの明示トランザクションの判定は変えていない
-- **残る差**: (1) 自動コミットの Bind は、生存・USAGE・表の権限を同じスナップショットで判定するが、束縛時の再検証と portal の列の導出、Execute の行の読み取りは、それぞれ別に開く最新のスナップショットを読む。(2) 解消済み（Issue #3564。上の「書き込み文の `RETURNING` の列」）。(3) `USING PLAN` は、wire-server が先に呼ぶ再解決と Describe(S) の判定・列の導出が、それぞれ別に開く最新のスナップショットを読む（#3563）。(4) Bind・Describe(S)・Execute は、両時点の生存・USAGE を判定してから表の権限を判定するため、時点ごとに生存 → USAGE → 表の権限の順で判定した場合と、返す SQLSTATE が異なる形がある（#3563）
+- **残る差**: (1) 自動コミットの Bind は、生存・USAGE・表の権限を同じスナップショットで判定するが、束縛時の再検証と portal の列の導出、Execute の行の読み取りは、それぞれ別に開く最新のスナップショットを読む。(2) 解消済み（Issue #3564。上の「書き込み文の `RETURNING` の列」）。(3) `USING PLAN` は、wire-server が先に呼ぶ再解決と Describe(S) の判定・列の導出が、それぞれ別に開く最新のスナップショットを読む（#3563）。(4) 解消済み（Issue #3566。上の判定順）
 - `GRANT ... ON SCHEMA` も同じ考え方: 不在（と他テナント）の SCHEMA は `3F000`、権限の無い付与者は `42501`。組み込み SCHEMA（`public`・`pg_catalog` など）への付与は状態に依存しない構文段の `0A000`（[role-privilege-model.md](role-privilege-model.md) §13 K2）
 
 固定するテスト:
@@ -698,6 +698,8 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | 同 `usage_denial_survives_residual_column_qualifier` | 列修飾が残る文でも `42501` |
 | 同 `schema_grant_error_contracts` | GRANT の `0A000`・`0LP01`・`3F000`・`42501` |
 | 同 `other_tenant_schema_is_indistinguishable_from_missing` | 他テナントの SCHEMA が不在と同じ `3F000`・同じ文言 |
+| 同 `explicit_txn_prepared_checks_begin_point_acl_before_latest_liveness`・`portal_execute_checks_begin_point_acl_before_latest_liveness`・`explicit_txn_prepared_orders_checks_within_each_point` | 時点ごとの判定順（`BEGIN` 時点の表の権限の `42501` が最新の `42P01`・USAGE の取り消しより先。各時点の中は生存 → USAGE → 表の権限） |
+| `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_begin_point_table_privilege_precedes_latest_liveness` | 同じ形を wire 越しの Describe(S)・Bind・Execute で固定 |
 | 同 `prepared_describe_requires_usage_for_bound_role` | engine の Describe(S) の `42501`（Bind と同じ文言） |
 | 同 `explicit_txn_prepared_checks_usage_and_select_at_begin_snapshot` | 明示トランザクションの Describe(S)・Bind が `BEGIN` 時点の USAGE と SELECT で判定し、同時に有効だった時点が無ければ `42501` |
 | 同 `explicit_txn_prepared_explain_checks_usage_at_latest_like_select` | 静的な `EXPLAIN` は明示トランザクションでも USAGE を表の権限と同じ最新の状態で判定し、`BEGIN` 後の取り消しで `42501` |

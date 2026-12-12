@@ -14406,21 +14406,15 @@ impl EngineCore {
                     crate::sql::privilege_gate::read::AclSource::Writer(w),
                 )?;
             } else {
-                self.recheck_prepared_schema_usage_snap(session, prepared, src, extra)?;
-                self.require_prepared_read_privileges_acl(
+                // 時点ごとに生存 → USAGE → 表の権限。`BEGIN` 時点でない入口は `src`（最新）を読み取り元にする。
+                self.check_prepared_acl_by_point(
                     session,
                     prepared,
-                    &prepared.dummy_parsed,
                     src,
+                    reads_begin,
+                    if reads_begin { extra } else { src },
+                    || Ok(&prepared.dummy_parsed),
                 )?;
-                if let Some(latest) = extra {
-                    self.require_prepared_read_privileges_acl(
-                        session,
-                        prepared,
-                        &prepared.dummy_parsed,
-                        Some(latest),
-                    )?;
-                }
             }
             // カーソル文は txn の開いているカーソルから列を引く（従来の経路）。
             if matches!(prepared.dummy_parsed, ParsedSql::Cursor(_)) {

@@ -1390,9 +1390,8 @@ impl EngineCore {
                 );
             }
             let read_snap = Self::describe_snapshot(txn)?;
-            // Issue #3561: Bind と同じ規則で、SCHEMA の生存・USAGE と表の権限を判定し直す（Bind 後の
-            // `REVOKE USAGE` も反映する）。writer 取得前の明示 Tx は `BEGIN` 時点と最新の確定済み状態の両方で、
-            // それ以外は 1 回だけ開く最新の確定済みスナップショットで判定する。
+            // Bind と同じ規則（`check_prepared_acl_by_point`）で、時点ごとに生存 → USAGE → 表の権限を判定し直す
+            // （Bind 後の `REVOKE USAGE` も反映する）。
             let usage_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap);
             let select_snap = Self::acl_snapshot_for(parsed, read_snap);
             let latest_own;
@@ -1404,22 +1403,14 @@ impl EngineCore {
             } else {
                 None
             };
-            let extra = |chosen: Option<&redb::ReadTransaction>| chosen.and(latest);
-            self.recheck_prepared_schema_usage_snap(
+            self.check_prepared_acl_by_point(
                 session,
                 prepared,
-                usage_snap.or(latest),
-                extra(usage_snap),
+                read_snap,
+                read_snap.is_some(),
+                latest,
+                || Ok(parsed),
             )?;
-            self.require_prepared_read_privileges_acl(
-                session,
-                prepared,
-                parsed,
-                select_snap.or(latest),
-            )?;
-            if let Some(latest) = extra(select_snap) {
-                self.require_prepared_read_privileges_acl(session, prepared, parsed, Some(latest))?;
-            }
             Ok(())
         })();
         self.scrub_for_session(session, result)
@@ -1561,6 +1552,47 @@ impl EngineCore {
             self.recheck_prepared_schema_usage_snap(session, prepared, snap, latest)
         })();
         self.scrub_for_session(session, result)
+    }
+
+    /// 準備済み文の USAGE と表の権限を、時点ごとに「生存 → USAGE → 表の権限」の順で判定する共通入口。
+    /// - 前提: `primary` は呼び出し側が選んだ読み取り元。`primary_is_begin` は `BEGIN` 時点のスナップショットか。
+    ///   `latest` は呼び出し側が開いた最新の確定済みスナップショット（`primary` の判定が最新に落ちる文の読み取り元も兼ねる）
+    /// - 戻り値: `target` の結果。USAGE の判定の後・表の権限の判定の前に 1 回だけ評価する（Bind の束縛）
+    /// - エラー: `BEGIN` 時点の判定を終えてから最新の判定へ進む。どちらかを満たさなければ拒否する（fail-closed）
+    pub(super) fn check_prepared_acl_by_point<P: std::borrow::Borrow<ParsedSql>>(
+        &self,
+        session: &SessionState,
+        prepared: &super::PreparedSql,
+        primary: Option<&redb::ReadTransaction>,
+        primary_is_begin: bool,
+        latest: Option<&redb::ReadTransaction>,
+        target: impl FnOnce() -> Result<P, SqlSurfaceError>,
+    ) -> Result<P, SqlSurfaceError> {
+        let usage_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, primary);
+        self.recheck_prepared_schema_usage_snap(session, prepared, usage_snap.or(latest), None)?;
+        let parsed = target()?;
+        let select_snap = Self::acl_snapshot_for(parsed.borrow(), primary);
+        self.require_prepared_read_privileges_acl(
+            session,
+            prepared,
+            parsed.borrow(),
+            select_snap.or(latest),
+        )?;
+        // `acl_snapshot_for` が最新を選んだ判定は上で最新に対して済んでいる。`BEGIN` 時点で判定した分だけ最新でも重ねる。
+        if let (true, Some(latest)) = (primary_is_begin, latest) {
+            if usage_snap.is_some() {
+                self.recheck_prepared_schema_usage_snap(session, prepared, Some(latest), None)?;
+            }
+            if select_snap.is_some() {
+                self.require_prepared_read_privileges_acl(
+                    session,
+                    prepared,
+                    parsed.borrow(),
+                    Some(latest),
+                )?;
+            }
+        }
+        Ok(parsed)
     }
 
     /// USAGE 再検査の本体。生存確認と全参照先の USAGE 判定を、`snap`（`None` なら参照先がある場合だけ
@@ -1786,41 +1818,15 @@ impl EngineCore {
                     } else {
                         None
                     };
-                    // `BEGIN` 時点で判定するときだけ、最新の状態での判定を追加の拒否条件として重ねる。
-                    let extra = |chosen: Option<&redb::ReadTransaction>| {
-                        if reads_begin && chosen.is_some() {
-                            latest
-                        } else {
-                            None
-                        }
-                    };
-                    // SCHEMA 修飾の USAGE を Bind 時点の ACL で再検査する（Parse は主体を持たない入口で
-                    // 解決するため、Parse 後の `REVOKE` を Execute へ反映する。Issue #2234、設計記録 K12）。
-                    self.recheck_prepared_schema_usage_snap(
+                    // 時点ごとに生存 → USAGE → 束縛 → 表の権限（Issue #2234・K12・SQL-40。Parse 後の `REVOKE` を反映する）。
+                    self.check_prepared_acl_by_point(
                         session,
                         prepared,
-                        usage_snap.or(latest),
-                        extra(usage_snap),
-                    )?;
-                    let parsed = self.bind_prepared_snap(prepared, values, read_snap)?;
-                    // SQL-40・Issue #1967: Parse と Execute の間の `REVOKE` を反映するため、束縛済みの
-                    // セッションでは Bind のたびに権限を再検査する（副作用の前）。読み取り元は USAGE と同じ。
-                    let select_snap = Self::acl_snapshot_for(&parsed, read_snap);
-                    self.require_prepared_read_privileges_acl(
-                        session,
-                        prepared,
-                        &parsed,
-                        select_snap.or(latest),
-                    )?;
-                    if let Some(latest) = extra(select_snap) {
-                        self.require_prepared_read_privileges_acl(
-                            session,
-                            prepared,
-                            &parsed,
-                            Some(latest),
-                        )?;
-                    }
-                    parsed
+                        read_snap,
+                        reads_begin,
+                        latest,
+                        || self.bind_prepared_snap(prepared, values, read_snap),
+                    )?
                 };
                 // `COPY`（Issue #1760）は Execute で元 SQL を現在のカタログへ再解決する
                 // （`begin_copy_temp`）ため、Bind 後に一時表が作成・削除されると宛先が永続表から
