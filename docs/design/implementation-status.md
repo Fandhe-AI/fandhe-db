@@ -3748,3 +3748,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t01_39/sql25_distinct_on_contexts.rs`（5 入口・3 テナント・独立オラクル・対照 DB・上限・SQLSTATE の同一性）、`sql::allowlist::tests`・`sql::distinct::tests`・`sql::join::residual::dedup_tests`。`distinct_on_in_unsupported_contexts_stays_rejected` は受理側の固定へ更新し、残る拒否は `distinct_on_remaining_contexts_stay_rejected`（`tracked: #3534`）に分けた。
 - PG17 照合: `scripts/pg17_compare/distinct_on/`（`postgres:17.11`）。受理形・`42P10`・`42703` は一致し、差は本実装が拒否する形だけ（`select-distinct-on.md` §7）。
 - 対象外（受け皿 #3534）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN・集合演算の FROM なし定数枝・FROM なしの `ORDER BY` と式の ON キー・CTE 本文のビュー越しの未知列の先行判定・他の入口（ビュー本文・CTAS・カーソル・`INSERT ... SELECT`・`COPY`・サブクエリ内側・`EXPLAIN`）。
+
+### Issue #3642: LATERAL ビューの左側への同名列の ADD COLUMN（TABLE-18・SQL-62 のポインタ）
+
+- 内容: `ADD COLUMN` の共通本体が、依存ビューの分類の失敗・LATERAL の外側参照の束縛結果の変化を `0A000` で拒否する。参照時の LATERAL 本文の曖昧・未知の列は `42702`／`42703`。設計: `lateral-derived-table.md`「Issue #3642 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql62_lateral_view`（形 1・形 2・内側の表への追加・変種・明示 Tx・偽陽性なし）、`sql::view` の単体テスト。PostgreSQL 17 実機との照合は未実施。
+- 対象外（受け皿 #3534）: 作成時の解決を保存して受理する方式。LATERAL を含まない相関副問い合わせの同種の束縛変化・一時表と RLS のある表を経由する経路の未固定分（いずれも受け皿 #3534）。

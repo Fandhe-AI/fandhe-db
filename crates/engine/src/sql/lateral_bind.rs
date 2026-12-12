@@ -36,6 +36,10 @@ pub(crate) struct LateralOuterRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LateralBinding {
     pub(crate) outer_refs: Vec<LateralOuterRef>,
+    /// 外側参照の出現ごとの束縛先（本文中の出現順・重複を除かない）。列追加の前後で、
+    /// 参照箇所ごとの束縛変化（同じ列を指す別の箇所が残って `outer_refs` が変わらない場合）を比べる
+    /// ための署名に使う（Issue #3642）。
+    pub(crate) sites: Vec<LateralOuterRef>,
 }
 
 impl LateralBinding {
@@ -449,6 +453,7 @@ where
             inner_columns: None,
         });
     }
+    let sites = refs.clone();
     refs.sort();
     refs.dedup();
 
@@ -501,7 +506,10 @@ where
     }
     Ok(BoundBody {
         tokens,
-        binding: LateralBinding { outer_refs: refs },
+        binding: LateralBinding {
+            outer_refs: refs,
+            sites,
+        },
         correlated_body: Some(correlated_body),
         inner_columns: inner_cols,
     })

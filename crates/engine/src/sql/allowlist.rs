@@ -4263,6 +4263,8 @@ pub(crate) struct JoinLateral {
     /// 参照する左側 relation の列 `(結合連鎖の添字, 列名)`。`WherePredicate` 内の予約内部名
     /// （`correlation::lateral_ref_placeholder`）と対応する。
     pub(crate) outer_refs: Vec<(usize, String)>,
+    /// 外側参照の出現ごとの束縛先（出現順・重複あり）。ADD COLUMN の前後比較の署名用（Issue #3642）。
+    pub(crate) sites: Vec<(usize, String)>,
     /// 外側参照を含む連言（基底の行に外側タプルごとにかける相関述語）。`unnest` が `Some` のときは空。
     pub(crate) correlated: Vec<WherePredicate>,
     /// 集合を返す組み込み関数 `unnest(<左側の配列列>)` の relation（Issue #3360。L18〜L22）。`Some` のとき
@@ -19914,6 +19916,25 @@ fn lateral_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceErr
 /// リレーションがすべて派生表の合成名（利用者 CTE の入力を含まない）のもの。
 fn is_lateral_view_join(stmt: &Statement) -> bool {
     matches!(stmt, Statement::Join(v) if is_lateral_view_join_validated(v))
+}
+
+/// LATERAL の外側参照の束縛結果（relation ごとの `sites`。出現順・重複あり）。LATERAL を含まない文は `None`。
+/// 列追加の前後で比べ、非修飾の外側参照が別の表の列へ黙って束縛し直される変化を検出する。
+pub(crate) type LateralBindingSignature = Vec<Option<Vec<(usize, String)>>>;
+
+/// [`LateralBindingSignature`] を取り出す。
+pub(crate) fn lateral_binding_signature(stmt: &Statement) -> Option<LateralBindingSignature> {
+    let Statement::Join(v) = stmt else {
+        return None;
+    };
+    let inputs = v.cte_inputs.as_deref()?;
+    Some(
+        inputs
+            .lateral
+            .iter()
+            .map(|l| l.as_ref().map(|l| l.sites.clone()))
+            .collect(),
+    )
 }
 
 fn is_lateral_view_join_validated(v: &ValidatedJoin) -> bool {

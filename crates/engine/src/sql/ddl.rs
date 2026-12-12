@@ -4120,6 +4120,13 @@ fn map_add_column_error(e: CatalogError) -> SqlSurfaceError {
         }
         CatalogError::Invalid(detail) => SqlSurfaceError::UnsupportedSyntax { detail },
         CatalogError::TypeNotFound(name) => SqlSurfaceError::UndefinedType { name },
+        // 依存ビューの列束縛を壊す・変える追加（Issue #3642）。表名・ビュー名は含めない。
+        // 依存ビューの束縛検査の上限超過（ビュー数・連鎖長）。他のビュー DDL と同じ `54000`。
+        CatalogError::ViewLimitExceeded(detail) => SqlSurfaceError::PayloadTooLarge { detail },
+        CatalogError::DependentViewsExist(_) => SqlSurfaceError::FeatureNotSupported {
+            detail: "cannot add a column that would change how a dependent view resolves its columns"
+                .to_string(),
+        },
         // 明示トランザクション（SQL-31・TASK-221）が単一ライタを保持中で書き込み
         // ゲートの待機上限を超えた。他の DDL・書き込み入口と同じく `55P03`。
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
@@ -4148,10 +4155,8 @@ fn map_add_column_error(e: CatalogError) -> SqlSurfaceError {
         | CatalogError::ProtectedColumn(_)
         | CatalogError::IncompatibleTypeChange { .. }
         | CatalogError::ViewNotFound(_)
-        | CatalogError::DependentViewsExist(_)
         | CatalogError::ViewDefinitionChanged(_)
         | CatalogError::ViewReferenceCycle(_)
-        | CatalogError::ViewLimitExceeded(_)
         | CatalogError::SchemaAlreadyExists(_)
         | CatalogError::SchemaNotFound(_)
         | CatalogError::ReservedSchemaName(_)
@@ -6336,5 +6341,12 @@ mod tests {
             .expect("multi success");
         assert_eq!(generation(), g0 + 1);
         assert_eq!(schema().columns.len(), 3);
+    }
+
+    /// ADD COLUMN の依存ビュー検査の上限超過（Issue #3642）は、他のビュー DDL と同じ `54000` になる。
+    #[test]
+    fn add_column_view_limit_exceeded_maps_to_54000() {
+        let e = map_add_column_error(CatalogError::ViewLimitExceeded("limit".into()));
+        assert_eq!(e.wire_code(), "54000", "{e:?}");
     }
 }
