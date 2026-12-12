@@ -796,7 +796,7 @@ pub(crate) fn require_table_select(
 }
 
 /// 呼び出し主体が `relation` の `cols` への SELECT（表単位または列単位の付与）を持つか。
-/// 現在ロール未束縛・運用者権限は真。権限不足（`42501`）だけを偽に写し、読み取りの失敗・中断は伝播する。
+/// 現在ロール未束縛・運用者権限は真。権限不足（`42501`）と対象表の不在（`42P01`。fail-closed）を偽に写し、読み取りの失敗・中断は伝播する。
 pub(crate) fn has_select_on_columns(
     storage: &Storage,
     tenant: &str,
@@ -810,9 +810,10 @@ pub(crate) fn has_select_on_columns(
         return Ok(true);
     }
     let wants = Want::split(relation, PRIV_SELECT, ColumnSpec::Names(cols));
-    match require_relations_bits(storage, tenant, &principal, &wants, &[], acl_src, &[]) {
+    let parsed = [relation.to_string()];
+    match require_relations_bits(storage, tenant, &principal, &wants, &[], acl_src, &parsed) {
         Ok(()) => Ok(true),
-        Err(e) if e.wire_code() == "42501" => Ok(false),
+        Err(e) if matches!(e.wire_code(), "42501" | "42P01") => Ok(false),
         Err(e) => Err(e),
     }
 }

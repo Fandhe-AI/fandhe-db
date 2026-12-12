@@ -676,18 +676,28 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                     }
                 }
             }
+            clash_cols.sort();
+            clash_cols.dedup();
             if !clash_cols.is_empty() {
                 // 最上位の `FROM` で新しく拾う参照は、衝突列を読めない主体には判定しない（変数として置換して
                 // 実行し、文の権限ゲートが `42501` を返す。衝突の有無で応答を変えない）。
                 if as_expr && !plain_positions.contains(&p.index) {
-                    let readable = crate::sql::privilege_gate::read::has_select_on_columns(
-                        &self.core.storage,
-                        self.ctx.tenant_id(),
-                        self.session,
-                        rel,
-                        clash_cols,
-                        acl_src,
-                    )?;
+                    // 列ごとに判定し、読める衝突列が 1 つでもあれば衝突として扱う（読める列と読めない列が
+                    // 混在しても、非公開列の存在が `42702` の有無で判別できない）。
+                    let mut readable = false;
+                    for col in clash_cols {
+                        if crate::sql::privilege_gate::read::has_select_on_columns(
+                            &self.core.storage,
+                            self.ctx.tenant_id(),
+                            self.session,
+                            rel,
+                            vec![col],
+                            acl_src,
+                        )? {
+                            readable = true;
+                            break;
+                        }
+                    }
                     if !readable {
                         continue;
                     }

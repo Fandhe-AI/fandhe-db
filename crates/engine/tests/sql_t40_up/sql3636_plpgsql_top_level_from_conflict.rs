@@ -237,3 +237,18 @@ fn from_inside_expression_forms_is_not_a_relation() {
         );
     }
 }
+
+/// 衝突列が複数あり読める列と読めない列が混在するとき、読める衝突列が 1 つでもあれば `42702`
+/// （全列 AND で判定すると、非公開列 `m` の存在が応答の差で判別できる）。
+#[test]
+fn mixed_readable_clash_columns_get_42702() {
+    let w = world("sql3636-mixed", &[]);
+    let q = "DO $$DECLARE n INTEGER := 1; m INTEGER := 1; v INTEGER; BEGIN v := 1 FROM t WHERE n >= m; END$$";
+    // `rc` は `n` だけ読める。`n`・`m` の両方が衝突し、読める `n` があるので `42702`。
+    let mut s = session("alice", Some(3), false);
+    let err = w
+        .core
+        .execute_sql_in_session(&ctx("alice"), &mut s, q)
+        .expect_err("conflict");
+    assert_eq!(err.wire_code(), "42702");
+}
