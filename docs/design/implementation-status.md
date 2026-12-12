@@ -3782,3 +3782,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: 2 試験の assert メッセージに round・返った ID・`hnsw_index_cache_stats()` を含める。判定条件は不変（`builds` と `subset_searches` の検査は 2 本に分割）。production・依存・CI 構成の変更なし。
 - 検証: `table_rls` バイナリで `rls13_policy_search::` を 30 回・全体を 20 回、失敗 0 件。#4079 の前も手元では落ちなかったため、退行が無いことの確認であり直ったことの証拠ではない。#4079 以降に失敗した ci.yml の 39 run に該当の失敗は 0 件。負荷下（`change-log-oracle` feature）の繰り返しは未検証。
 - 対象外: `core_misc/hnsw_cache.rs`・`hnsw_subset_mask_scan.rs`・`hnsw_acorn_recall.rs` の同種の揺れは対応しない。理由: 揺れが観測されておらず、#3675 の対象外（見つかった時点で別途起票する）。
+
+### Issue #4160: bench-c1 の診断 A/B の b 側を <=> と同じコサイン距離にそろえる（SQL-1・SQL-33・TASK-83 のポインタ）
+
+- 変更: `sql_c1_bench.rs` の診断 A/B の b 側を `EngineCore::search`（内積）から `SearchProvider::search_cosine`（既定エンジン・ノルム² 事前計算）へ替え、ラベルを `diagnostic_ab(sql_surface_vs_cosine_kernel)` に改名。計測前に両側の Top-20 の一致を確かめ、不一致なら `unavailable` を出して計測を省く。a 側は従来どおり SQL 表層の `<=>`。`#4158` の節の対象外（A/B の距離の不一致）への対応。
+- `VectorCore::search` は変えない: CORE-1 の公開窓口で `core_api.snapshot` の対象であり、合否に含めない診断のために本番 API の距離の意味を変えない。
+- 合否（p95・Top-20 一致率）の入力は不変。本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 検証: `c1_bench_accept` で b 側のヘルパが SQL 表層（コールド・ウォーム）と順序込みで一致し、内積の順とは一致しないことを `CpuScalarProvider`・既定エンジンの両方で確認。`make bench-c1` の実走は未検証（`workflow_dispatch` 限定・10 万行 × 768 次元）。
+- 対象外: なし。

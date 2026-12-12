@@ -4,9 +4,9 @@
 //! `simd_bench.rs` は `SearchProvider` 単体の p95。`EngineCore::execute_sql` 経由の
 //! C1 p95 は本ベンチが計測する（毎クエリ候補行を redb から再デコードするのが支配項）。
 //!
-//! - 診断 A/B: SQL 表層 vs `EngineCore::search` の interleaved A/B（[`harness::ab::run_ab`]）。
-//!   合否に含めない。後者は `PrefilterCache` がウォームで、距離も内積（前者の `<=>` は
-//!   コサイン距離）なので `median_ratio` は参考値。
+//! - 診断 A/B: SQL 表層 vs 同じコサイン距離のカーネル（`SearchProvider::search_cosine`・
+//!   既定エンジン・ノルム² 事前計算）の interleaved A/B（[`harness::ab::run_ab`]）。
+//!   合否に含めない。計測前に両側の Top-20 の一致を確かめ、不一致なら計測を省く。
 //! - 専有環境: 自動判定できないため `BENCH_DEDICATED_ENV=1` の run でのみ宣言を記録する
 //!   （[`dedicated_env_attested_from_env`]）。未設定の run は条件7 の判定対象から明示的に
 //!   除外する（silent skip にしない）。
@@ -37,12 +37,12 @@ use harness::protocol::{run, MeasurementConfig};
 use harness::rng::DeterministicRng;
 use harness::scalar_reference::top_k_ids_cosine_scalar;
 use harness::sql_c1::{
-    c1_statement, render_ab_line, render_p95_line, render_recall_line, resolve_verbose,
-    vector_literal,
+    ab_sides_agree, c1_statement, cosine_kernel_top_k_ids, render_ab_line, render_p95_line,
+    render_recall_line, resolve_verbose, vector_literal,
 };
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
-use engine::core::{EngineCore, VectorCore};
+use engine::core::EngineCore;
 use engine::policy::PolicyContext;
 use engine::search_engine;
 use engine::storage::{RowInput, Storage, Visibility};
@@ -276,46 +276,58 @@ fn main() {
         render_recall_line(TOP_K, RECALL_QUERY_COUNT, recall_min, recall_ok, verbose)
     );
 
-    // --- 診断 A/B: SQL 表層 vs EngineCore::search（VectorCore trait 経由。合否には含めない） ---
+    // --- 診断 A/B: SQL 表層 vs 同じコサイン距離のカーネル（合否には含めない） ---
     let ab_query = rng.next_vector(DIM);
     let ab_literal = vector_literal(&ab_query).expect("finite query vector");
     let ab_sql = c1_statement(TABLE, COLUMN, &ab_literal, TOP_K)
         .expect("well-formed C1 statement from validated identifiers");
-    match run_ab(
-        &config,
-        || -> Vec<u64> {
-            core.execute_sql(&ctx, &ab_sql)
-                .expect("execute_sql must succeed for well-formed synthetic C1 query")
-                .rows
-                .into_iter()
-                .map(|row| row.id)
-                .collect()
-        },
-        || -> Vec<u64> {
-            core.search(&ctx, TABLE, &ab_query, TOP_K)
-                .expect("VectorCore::search must succeed for well-formed synthetic input")
-                .into_iter()
-                .map(|hit| hit.id)
-                .collect()
-        },
-    ) {
-        Ok(ab) => {
-            println!(
-                "{}",
-                render_ab_line(
-                    ab.a.summary.median,
-                    ab.b.summary.median,
-                    ab.median_ratio,
-                    verbose
-                )
-            );
-        }
-        Err(e) => {
-            // A/B は診断情報であり合否に含めないため、算出不能（分母 0 等）でも
-            // 本体の pass/fail には影響させない。ただし silent にはせず記録する。
-            println!(
-                "diagnostic_ab(sql_surface_vs_core_search): unavailable ({e}) (not counted toward pass/fail)"
-            );
+    let ab_provider = search_engine::default_engine();
+    let ab_norms = engine::kernel::row_norms_sq(&flat_vectors, DIM as u32)
+        .expect("row norms must be allocatable for the bench corpus");
+    let run_sql_side = || -> Vec<u64> {
+        core.execute_sql(&ctx, &ab_sql)
+            .expect("execute_sql must succeed for well-formed synthetic C1 query")
+            .rows
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
+    };
+    let run_kernel_side = || -> Vec<u64> {
+        cosine_kernel_top_k_ids(
+            ab_provider.as_ref(),
+            &ids,
+            &flat_vectors,
+            &ab_norms,
+            DIM as u32,
+            &ab_query,
+            TOP_K,
+        )
+        .expect("search_cosine must succeed for well-formed synthetic input")
+    };
+    if !ab_sides_agree(&run_sql_side(), &run_kernel_side(), TOP_K) {
+        println!(
+            "diagnostic_ab(sql_surface_vs_cosine_kernel): unavailable (top-k ids differ between sides) (not counted toward pass/fail)"
+        );
+    } else {
+        match run_ab(&config, run_sql_side, run_kernel_side) {
+            Ok(ab) => {
+                println!(
+                    "{}",
+                    render_ab_line(
+                        ab.a.summary.median,
+                        ab.b.summary.median,
+                        ab.median_ratio,
+                        verbose
+                    )
+                );
+            }
+            Err(e) => {
+                // A/B は診断情報であり合否に含めないため、算出不能でも本体の pass/fail には
+                // 影響させない。ただし silent にはせず記録する。
+                println!(
+                    "diagnostic_ab(sql_surface_vs_cosine_kernel): unavailable ({e}) (not counted toward pass/fail)"
+                );
+            }
         }
     }
 
