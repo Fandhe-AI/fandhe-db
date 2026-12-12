@@ -466,7 +466,19 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 super::txn_ddl::renamed_acl_writer(txn),
             )?
         };
-        let writes = self.gate_parsed(&parsed)?;
+        let mut writes = self.gate_parsed(&parsed)?;
+        // 式位置の `nextval`（`PERFORM nextval('s') + 0` 等。Issue #4211）は `ConstSelect` として読み取りに
+        // 分類されるが、採番は書き込みなので単独形と同じゲート（揮発性・台帳必須）へ通す。`currval` は対象外。
+        if let ParsedSql::Statement(Statement::ConstSelect(v)) = &parsed {
+            if crate::sql::const_select::calls_nextval(v, self.session.udfs()) {
+                if !self.opts.may_write {
+                    return Err(unsupported(
+                        "a non-volatile PL/pgSQL function cannot modify data",
+                    ));
+                }
+                writes = true;
+            }
+        }
         if writes {
             // 本体の文は operation_id を持たない。台帳必須の構成では書き込みを実行前に拒否する
             // （副作用ゼロ。D8）。

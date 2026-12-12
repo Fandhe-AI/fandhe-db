@@ -10481,14 +10481,14 @@ impl EngineCore {
         }
         // TABLE-24・Issue #1691: `setval`／`lastval` は実値を要する構文形のため `$n` を一律 `0A000` で
         // 拒否する（ダミー置換より前に判定する。位置検査の `42601` より優先）。
-        if crate::sql::allowlist::is_sequence_function_select(&tokens)
+        if crate::sql::allowlist::is_setval_or_lastval_select(&tokens)
             && tokens
                 .iter()
                 .any(|t| matches!(t, crate::sql::lexer::Token::Param(_)))
         {
             return Err(
                 crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
-                    "bind parameters are not supported in setval / lastval / nextval",
+                    "bind parameters are not supported in setval / lastval",
                 ),
             );
         }

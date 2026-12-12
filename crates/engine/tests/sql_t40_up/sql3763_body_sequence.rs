@@ -134,8 +134,11 @@ fn do_block_accepts_body_sequence_calls() {
     assert_eq!(auto_next(&core, "alice", "s"), 41);
 }
 
-/// 式位置・数値変数の `setval`・`STABLE` 関数は閉じたままで、採番を消費しない（式位置・数値変数は #4211）。
-// tracked: #4211
+/// 数値変数の `setval`・`STABLE` 関数は閉じたままで、採番を消費しない。
+/// 数値変数の `setval` は PG17 が受理する未実装の形（受け皿は #3534）。`STABLE` 関数の本体の採番は書き込み禁止の
+/// 関数を閉じる安全弁で、根拠は `sequence-namespace-and-ledger.md`「Issue #4211 実装記録」の既知の差。
+// tracked: #3534
+// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
 fn closed_forms_stay_rejected_and_consume_nothing() {
     let (core, _g) = new_core("sql3763-closed");
@@ -143,10 +146,6 @@ fn closed_forms_stay_rejected_and_consume_nothing() {
     auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
     let mut s = bound_session();
     let bodies = [
-        (
-            "VOLATILE",
-            "DECLARE x BIGINT; BEGIN x := nextval('s') + 1; RETURN x; END",
-        ),
         (
             "VOLATILE",
             "DECLARE x BIGINT := 5; BEGIN PERFORM setval('s', x); RETURN 0; END",
@@ -169,6 +168,19 @@ fn closed_forms_stay_rejected_and_consume_nothing() {
         );
     }
     assert_eq!(auto_next(&core, "alice", "s"), 10);
+}
+
+/// 本体の式位置の `nextval` は VOLATILE 関数で受理し、1 回だけ採番する。
+#[test]
+fn volatile_body_accepts_expression_position_nextval() {
+    let (core, _g) = new_core("sql3763-expr");
+    probe_table(&core, "alice");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
+    let mut s = bound_session();
+    let sql = "CREATE FUNCTION e() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ DECLARE x BIGINT; BEGIN x := nextval('s') + 1; RETURN x; END $$";
+    sess_run(&core, "alice", &mut s, sql).expect("create");
+    sess_run(&core, "alice", &mut s, "SELECT e()").expect("call");
+    assert_eq!(auto_next(&core, "alice", "s"), 11);
 }
 
 /// BEFORE ROW トリガが `RETURN NULL` で表を書かず、本体が採番だけを行う形でも、autocommit・明示 Tx の COMMIT の
@@ -270,4 +282,81 @@ fn body_sequence_calls_stay_inside_the_tenant() {
         (d.wire_code(), d.to_string())
     );
     assert_eq!(auto_next(&core, "bob", "bsch.q"), 101);
+}
+
+/// 台帳必須（`Ledgered`）の構成で、本体の採番を行う関数を作って呼ぶ（作成は `Ledgered` でも通る）。
+fn ledgered_core(path: &Path) -> EngineCore {
+    use engine::recovery::required_op_id::LedgerMode;
+    let storage = Storage::open(path).expect("open storage");
+    EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_ledger_mode(LedgerMode::Ledgered)
+}
+
+/// `Ledgered` 構成では、本体の式位置の `nextval` も単独形と同じく `23502` で拒否し、値を消費しない。
+/// `currval` は書き込みではないので対象外。
+#[test]
+fn ledgered_body_rejects_expression_position_nextval_like_the_standalone_form() {
+    let path = unique_db_path("sql3763-ledgered-expr");
+    let _g = CleanupGuard(path.clone());
+    let core = ledgered_core(&path);
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    sess_run(&core, "alice", &mut s, "CREATE SEQUENCE s START 10").expect("seq");
+    sess_int(&core, "alice", &mut s, "SELECT nextval('s')");
+    let bodies = [
+        "x := nextval('s');",
+        "PERFORM nextval('s') + 0;",
+        "x := nextval('s') + 1;",
+        "SELECT nextval('s') + 1 INTO x;",
+    ];
+    for (i, body) in bodies.iter().enumerate() {
+        let create = format!(
+            "CREATE FUNCTION l{i}() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ DECLARE x BIGINT; BEGIN {body} RETURN 1; END $$"
+        );
+        sess_run(&core, "alice", &mut s, &create).unwrap_or_else(|e| panic!("{create}: {e:?}"));
+        let err = sess_run(&core, "alice", &mut s, &format!("SELECT l{i}()"))
+            .expect_err("ledgered body nextval");
+        assert_eq!(err.wire_code(), "23502", "{body}");
+    }
+    // `currval` だけの本体は読み取りなので通る。
+    let create = "CREATE FUNCTION lc() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ DECLARE x BIGINT; BEGIN x := currval('s') + 1; RETURN x; END $$";
+    sess_run(&core, "alice", &mut s, create).expect("create lc");
+    assert_eq!(sess_int(&core, "alice", &mut s, "SELECT lc()"), 11);
+    // 拒否は値を消費していない（次の採番が 11 の続きの 11 になる）。
+    assert_eq!(sess_int(&core, "alice", &mut s, "SELECT nextval('s')"), 11);
+}
+
+/// `Ledgered` 構成のトップレベル（本体の外）の `SELECT` は operation_id を付けられず、単独形の `nextval` も
+/// 従来から受理する。式位置の `nextval` も同じ扱いで受理する（本体の中だけが `23502`）。
+#[test]
+fn ledgered_top_level_expression_nextval_is_accepted_like_the_standalone_form() {
+    let path = unique_db_path("sql3763-ledgered-top");
+    let _g = CleanupGuard(path.clone());
+    let core = ledgered_core(&path);
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    sess_run(&core, "alice", &mut s, "CREATE SEQUENCE s START 10").expect("seq");
+    assert_eq!(sess_int(&core, "alice", &mut s, "SELECT nextval('s')"), 10);
+    assert_eq!(
+        sess_int(&core, "alice", &mut s, "SELECT nextval('s') + 1"),
+        12
+    );
+}
+
+/// `STABLE` 関数の本体の式位置の `nextval` は、`Ledgered` でも揮発性の拒否（`0A000`）が先に返る。
+/// 書き込み禁止の関数を閉じる安全弁で、根拠は `sequence-namespace-and-ledger.md`「Issue #4211 実装記録」の既知の差。
+// intentional: docs/design/sequence-namespace-and-ledger.md
+#[test]
+fn ledgered_stable_body_expression_nextval_keeps_the_volatility_rejection() {
+    let path = unique_db_path("sql3763-ledgered-stable");
+    let _g = CleanupGuard(path.clone());
+    let core = ledgered_core(&path);
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    sess_run(&core, "alice", &mut s, "CREATE SEQUENCE s START 10").expect("seq");
+    let create = "CREATE FUNCTION st() RETURNS bigint LANGUAGE plpgsql STABLE AS $$ DECLARE x BIGINT; BEGIN x := nextval('s') + 1; RETURN x; END $$";
+    sess_run(&core, "alice", &mut s, create).expect("create");
+    let err = sess_run(&core, "alice", &mut s, "SELECT st()").expect_err("stable");
+    assert_eq!(err.wire_code(), "0A000");
+    assert_eq!(sess_int(&core, "alice", &mut s, "SELECT nextval('s')"), 10);
 }
