@@ -37,7 +37,7 @@ fn role_session(role_id: u64) -> SessionState {
 }
 
 /// 所有者 `own`（role id 1）・観測側 `r`（role id 2）・表 `docs (n, m)`・`r` が INSERT できる表 `ev`、
-/// `docs` を読む 2 つの本体のトリガ（変数 `m`／`zz`）を備えた core。所有者セッションを返す。
+/// `docs` を読む 2 つの通常の plpgsql 関数 `s.f_m`／`s.f_zz`（本体の変数 `m`／`zz`）を備えた core。所有者セッションを返す。
 fn world(label: &str) -> (EngineCore, CleanupGuard, SessionState) {
     let path = unique_db_path(label);
     let storage = Storage::open(&path).expect("open storage");
