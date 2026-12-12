@@ -7280,6 +7280,11 @@ fn dependent_views_closure_in_txn(
         for &i in &unverifiable {
             let (name, def) = &all[i];
             if visited.insert(name.clone()) {
+                if visited.len() > MAX_VIEW_CHAIN_WALK {
+                    return Err(CatalogError::ViewLimitExceeded(
+                        "view reference chain too long".to_string(),
+                    ));
+                }
                 closure.insert(name.clone(), def.clone());
                 queue.push_back(name.clone());
             }
