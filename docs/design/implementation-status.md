@@ -3818,3 +3818,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 再発の検知: `make package-size-check`（`scripts/check_package_size.sh`）が `.crate` を 8 MiB（上限の 80%）と比べる。CI は必須ジョブ `test-default-build` の step に置き、新しいジョブ名は足さない（必須チェック名は不変）。
 - 観察: `src/` の圧縮後サイズは 30 日前 6.07MB → 15 日前 6.86MB → 現在 7.11MB と伸びており、数か月で再び閾値に届きうる。
 - 対象外: `src/` 内のテスト専用ファイル（圧縮後約 0.7MB）は外さない。理由: 名前での除外は `#[cfg(test)]` 以外の経路を誤って外す恐れがあり、検証ビルドが既定 feature しか見ないため検出できない。crates.io への上限引き上げの申請・クレートの分割はオーナー判断で、受け皿の Issue は未起票（起票は承認を待つ）。
+
+### Issue #3576: 同じ名前で作り直された表を別の表として識別する（SQL-40 のポインタ）
+
+- 内容: 準備済み文の Bind の内側（自動コミット）と、明示 Tx の `BEGIN` 時点と最新の比較で、#3581 の定義の版を使って作り直しを検知し、固定文言の `0A000` で公開前に拒否する（`check_prepared_relation_identity_at_bind`・`check_prepared_acl_by_point` の末尾）。portal の同一性の等価（Execute の照合）は変えない。設計: `schema-tenant-namespace.md`「同じ名前の作り直し（Issue #3576）」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: engine の `recreated_table_identity_tests`（窓 2 の判定を外すと明示 Tx の 3 件が失敗することを確認）、wire の `wire_recreated_table_identity`。
+- 対象外: 作成のときだけ進む識別子の新設（`ALTER` の拒否を無くせるが新しい保存表が要る。オーナー判断の事項）。Bind の後・Execute の前の作り直しでの portal の列と実行時の列の食い違い、本文が同一のまま作り直したビューの portal の照合は従来のまま（受け皿は #3563 の残る差）。

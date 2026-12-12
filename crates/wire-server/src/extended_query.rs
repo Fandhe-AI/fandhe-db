@@ -2119,7 +2119,7 @@ fn handle_bind_body(
 
     if let Some(prepared) = refreshed.as_deref() {
         engine
-            .check_prepared_relation_identity(session, txn, prepared, &relation_identity)
+            .check_prepared_relation_identity_at_bind(session, txn, prepared, &relation_identity)
             .map_err(HandlerError::Sql)?;
     }
     // `ON CONFLICT (列)` の索引推論の失敗は PG17 と同じく Bind の段で返す（`BindComplete` を出さない）。

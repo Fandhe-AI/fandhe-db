@@ -1267,15 +1267,31 @@ pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
     Ok(out)
 }
 
+/// 閉包の同一性と、同じスナップショットで引いた定義の版。
+pub(crate) type IdentitiesWithRevisions = (Vec<(String, RelationIdentity)>, Vec<(String, u64)>);
+
+/// [`relation_identity_closure_in_txn`] の閉包の各 relation について、同じスナップショットで定義の版
+/// （[`super::relation_revision`]。Issue #3576）も引く。版は作り直し（`DROP` → 同名の `CREATE`）で必ず進み、
+/// 再利用されないため、同じ名前の別の表を取り違えない。件数の上限・読み取りの失敗は `Err`（fail-closed）。
+pub(crate) fn relation_identity_closure_with_revisions_in_txn<R: ReadSource>(
+    src: &R,
+    roots: &[String],
+) -> Result<IdentitiesWithRevisions> {
+    let ids = relation_identity_closure_in_txn(src, roots)?;
+    let keys: Vec<String> = ids.iter().map(|(n, _)| n.clone()).collect();
+    let revisions = super::relation_revision::relation_revisions_in_txn(src, &keys)?;
+    Ok((ids, revisions))
+}
+
 impl Storage {
-    /// [`relation_identity_closure_in_txn`] を新しい読み取り Tx で呼ぶ。
-    pub(crate) fn relation_identities(
+    /// [`relation_identity_closure_with_revisions_in_txn`] を新しい読み取り Tx で呼ぶ。
+    pub(crate) fn relation_identities_with_revisions(
         &self,
         roots: &[String],
-    ) -> Result<Vec<(String, RelationIdentity)>> {
+    ) -> Result<IdentitiesWithRevisions> {
         use redb::ReadableDatabase;
         let rt = self.db().begin_read()?;
-        relation_identity_closure_in_txn(&rt, roots)
+        relation_identity_closure_with_revisions_in_txn(&rt, roots)
     }
 }
 

@@ -187,6 +187,9 @@ mod commit_log_tests;
 // 読み取り系の文の SELECT 権限検査（SQL-40・Issue #1967）。
 #[cfg(test)]
 mod select_privilege_tests;
+// 同じ名前で作り直された表の識別（SQL-40・Issue #3576）。
+#[cfg(test)]
+mod recreated_table_identity_tests;
 // 書き込み系の文の権限検査（SQL-40・Issue #1968）。
 #[cfg(test)]
 mod dml_privilege_tests;

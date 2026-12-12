@@ -1,0 +1,357 @@
+//! 同じ名前で作り直された表の識別（Issue #3576。SQL-40 のポインタ。設計は
+//! `docs/design/schema-tenant-namespace.md`「同じ名前の作り直し」）の単体テスト。
+//!
+//! 自動コミットの Bind は wire と同じ呼び出し順（同一性 → 束縛 → 列の導出 → Bind 用の照合）で呼ぶ。
+//! 判定の後・列の導出の前の DDL は wire 越しに決定的に起こせないため、ここで固定する。
+
+use super::EngineCore;
+use crate::catalog::role::{RoleAttributes, RoleDef};
+use crate::catalog::{ColumnDef, ColumnType, TableSchema};
+use crate::kernel::CpuScalarProvider;
+use crate::policy::PolicyContext;
+use crate::sql::mode::SessionState;
+use crate::storage::{Storage, Visibility};
+use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
+
+const A: &str = "tenant-a";
+
+struct Fx {
+    core: EngineCore,
+    _g: CleanupGuard,
+    admin: u64,
+    alice: u64,
+}
+
+fn ctx() -> PolicyContext {
+    PolicyContext::with_visibilities(A, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+fn role(storage: &Storage, name: &str) -> u64 {
+    storage
+        .create_role(
+            A,
+            &RoleDef {
+                id: 0,
+                name: name.to_string(),
+                attributes: RoleAttributes::default(),
+                connection_limit: -1,
+                valid_until: None,
+                scram_verifier: Vec::new(),
+                legacy_phc: Vec::new(),
+            },
+        )
+        .expect("role")
+}
+
+fn fx(label: &str) -> Fx {
+    let path = unique_db_path(label);
+    let g = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open");
+    storage
+        .create_table(&TableSchema::new(
+            "ca",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                ColumnDef::new("n", ColumnType::BigInt, false),
+            ],
+        ))
+        .expect("table");
+    let admin = role(&storage, "admin_r");
+    let alice = role(&storage, "alice");
+    Fx {
+        core: EngineCore::from_storage(storage, Box::new(CpuScalarProvider)),
+        _g: g,
+        admin,
+        alice,
+    }
+}
+
+fn bound(id: u64, ddl: bool) -> SessionState {
+    let mut s = SessionState::default();
+    s.bind_role_ids(id, id);
+    assert!(s.bind_resolution_tenant(A));
+    if ddl {
+        s.allow_ddl();
+    }
+    s
+}
+
+impl Fx {
+    fn admin_run(&self, sql: &str) {
+        let mut s = bound(self.admin, true);
+        self.core
+            .execute_sql_in_session(&ctx(), &mut s, sql)
+            .unwrap_or_else(|e| panic!("{sql} must succeed, got {e:?}"));
+    }
+
+    /// 同じ名前で、別の列の構成の表へ作り直す（任意で `alice` へ SELECT を付ける）。
+    fn recreate_ca(&self, grant: bool) {
+        self.admin_run("DROP TABLE ca");
+        self.admin_run("CREATE TABLE ca (embedding VECTOR(2), n BIGINT, extra TEXT)");
+        if grant {
+            self.admin_run("GRANT SELECT ON ca TO alice");
+        }
+    }
+
+    fn begin(&self, s: &mut SessionState) -> crate::sql::transaction::SessionTransaction<'_> {
+        let mut txn = self.core.new_session_transaction();
+        self.core
+            .execute_sql_in_txn(&ctx(), s, &mut txn, "BEGIN")
+            .expect("begin");
+        txn
+    }
+}
+
+const SQL: &str = "SELECT n FROM ca LIMIT 5";
+
+/// 自動コミットの Bind: 同一性の取得の後・列の導出の前に表が作り直されたら、Bind 用の照合が `0A000` で拒否する。
+/// 作り直しが無い場合と、行の書き込みだけを挟んだ場合は、Bind 用の照合も Execute の照合も通る。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+#[test]
+fn autocommit_bind_rejects_table_recreated_between_identity_and_describe() {
+    for (label, grant) in [("grant", true), ("nogrant", false)] {
+        let f = fx(&format!("recreated-bind-{label}"));
+        f.admin_run("GRANT SELECT ON ca TO alice");
+        let s = bound(f.alice, false);
+        let prepared = f
+            .core
+            .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+            .expect("parse");
+        let txn = f.core.new_session_transaction();
+
+        // 陰性対照: 行の書き込みだけ。
+        let identity = f
+            .core
+            .prepared_relation_identity_in_txn(&s, &txn, &prepared)
+            .expect("identity");
+        f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
+        f.admin_run("UPDATE ca SET n = 2");
+        f.admin_run("DELETE FROM ca");
+        f.core
+            .check_prepared_relation_identity_at_bind(&s, &txn, &prepared, &identity)
+            .expect("row writes keep the bind check");
+        f.core
+            .check_prepared_relation_identity(&s, &txn, &prepared, &identity)
+            .expect("row writes keep the execute check");
+
+        let identity = f
+            .core
+            .prepared_relation_identity_in_txn(&s, &txn, &prepared)
+            .expect("identity");
+        let parsed = f
+            .core
+            .bind_refreshed_in_txn(&s, &txn, &prepared, &[])
+            .expect("bind");
+        f.recreate_ca(grant);
+        let _ = f.core.describe_parsed_in_txn(&s, &txn, &parsed);
+        let e = f
+            .core
+            .check_prepared_relation_identity_at_bind(&s, &txn, &prepared, &identity)
+            .expect_err("recreated table must be rejected");
+        assert_eq!(e.wire_code(), "0A000", "{label}");
+        let msg = e.to_string();
+        for needle in ["ca", "tenant", "#"] {
+            assert!(!msg.contains(needle), "{needle} leaked: {msg}");
+        }
+        // Execute の照合は従来どおり、種別だけを比べる（表の作り直しは同じ種別）。
+        f.core
+            .check_prepared_relation_identity(&s, &txn, &prepared, &identity)
+            .expect("execute check compares identity only");
+    }
+}
+
+/// 版は比べるだけで、portal の同一性の等価には入らない: `ALTER TABLE` の後も Execute の照合は通る。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+#[test]
+fn execute_check_ignores_revisions_after_alter() {
+    let f = fx("recreated-exec-alter");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    let s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+        .expect("parse");
+    let txn = f.core.new_session_transaction();
+    let identity = f
+        .core
+        .prepared_relation_identity_in_txn(&s, &txn, &prepared)
+        .expect("identity");
+    f.admin_run("ALTER TABLE ca ADD COLUMN extra TEXT");
+    f.core
+        .check_prepared_relation_identity(&s, &txn, &prepared, &identity)
+        .expect("alter keeps the execute check");
+    let e = f
+        .core
+        .check_prepared_relation_identity_at_bind(&s, &txn, &prepared, &identity)
+        .expect_err("alter inside the bind window is rejected (fail-closed)");
+    assert_eq!(e.wire_code(), "0A000");
+}
+
+/// 明示 Tx: `BEGIN` の後に取り消し → 削除 → 同名の作成 → 付与されても、Describe(S)・Bind・
+/// Execute の再検査は `0A000` で拒否する（`BEGIN` 時点の取り消しを作り直しで覆い隠せない）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+#[test]
+fn explicit_txn_rejects_table_recreated_after_begin_even_with_new_grant() {
+    let f = fx("recreated-explicit");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    let mut s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+        .expect("parse");
+    let txn = f.begin(&mut s);
+    let parsed = f
+        .core
+        .bind_prepared_in_txn(&s, &txn, &prepared, &[])
+        .expect("bind before recreation");
+    f.admin_run("REVOKE SELECT ON ca FROM alice");
+    f.recreate_ca(true);
+
+    for (what, r) in [
+        (
+            "describe",
+            f.core.describe_prepared_in_txn(&s, &txn, &prepared).err(),
+        ),
+        (
+            "bind",
+            f.core.bind_prepared_in_txn(&s, &txn, &prepared, &[]).err(),
+        ),
+        (
+            "recheck",
+            f.core
+                .recheck_prepared_read_privileges_in_txn(&s, &txn, &prepared, &parsed)
+                .err(),
+        ),
+    ] {
+        let e = r.unwrap_or_else(|| panic!("{what} must be rejected"));
+        assert_eq!(e.wire_code(), "0A000", "{what}");
+    }
+}
+
+/// 拒否の順序: `BEGIN` 時点で SELECT が無ければ、作り直されても `42501`（`0A000` にして DDL の有無を示さない）。
+/// 新しい表に SELECT が無い場合も `42501`。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+#[test]
+fn explicit_txn_denial_comes_before_recreation_check() {
+    // BEGIN 時点で権限が無い。
+    let f = fx("recreated-order-begin");
+    let mut s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[]);
+    assert_eq!(prepared.err().map(|e| e.wire_code()), Some("42501"));
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+        .expect("parse");
+    f.admin_run("REVOKE SELECT ON ca FROM alice");
+    let txn = f.begin(&mut s);
+    f.recreate_ca(true);
+    let e = f
+        .core
+        .bind_prepared_in_txn(&s, &txn, &prepared, &[])
+        .expect_err("denied at begin");
+    assert_eq!(e.wire_code(), "42501");
+
+    // 新しい表に権限が無い。
+    let f = fx("recreated-order-latest");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    let mut s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+        .expect("parse");
+    let txn = f.begin(&mut s);
+    f.recreate_ca(false);
+    let e = f
+        .core
+        .bind_prepared_in_txn(&s, &txn, &prepared, &[])
+        .expect_err("denied on the new table");
+    assert_eq!(e.wire_code(), "42501");
+}
+
+/// 明示 Tx の対照: DDL が無い場合と行の書き込みだけの場合は通る。`ALTER TABLE` は版が進むため `0A000`
+/// （意図した fail-closed）。権限を判定しないセッションは従来どおり。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+#[test]
+fn explicit_txn_controls() {
+    let f = fx("recreated-explicit-controls");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    let mut s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+        .expect("parse");
+    let txn = f.begin(&mut s);
+    f.core
+        .bind_prepared_in_txn(&s, &txn, &prepared, &[])
+        .expect("no ddl");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
+    f.core
+        .bind_prepared_in_txn(&s, &txn, &prepared, &[])
+        .expect("row writes only");
+    f.core
+        .describe_prepared_in_txn(&s, &txn, &prepared)
+        .expect("describe after row writes");
+
+    // 権限を判定しないセッションは、作り直しの後も `BEGIN` 時点の表で通る。
+    let mut open = SessionState::default();
+    assert!(open.bind_resolution_tenant(A));
+    let prepared_open = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&open, SQL, &[])
+        .expect("parse");
+    let txn_open = f.begin(&mut open);
+    f.recreate_ca(false);
+    f.core
+        .bind_prepared_in_txn(&open, &txn_open, &prepared_open, &[])
+        .expect("unenforced session keeps the begin snapshot");
+
+    let f = fx("recreated-explicit-alter");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    let mut s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+        .expect("parse");
+    let txn = f.begin(&mut s);
+    f.admin_run("ALTER TABLE ca ADD COLUMN extra TEXT");
+    let e = f
+        .core
+        .bind_prepared_in_txn(&s, &txn, &prepared, &[])
+        .expect_err("alter after begin is rejected (fail-closed)");
+    assert_eq!(e.wire_code(), "0A000");
+}
+
+/// ビューの下の基底表だけを作り直した場合も `0A000`。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+#[test]
+fn explicit_txn_rejects_recreated_base_table_under_a_view() {
+    let f = fx("recreated-view-base");
+    f.admin_run("CREATE VIEW v AS SELECT n FROM ca");
+    f.admin_run("GRANT SELECT ON v TO alice");
+    let mut s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, "SELECT n FROM v", &[])
+        .expect("parse");
+    let txn = f.begin(&mut s);
+    f.admin_run("DROP VIEW v");
+    f.admin_run("DROP TABLE ca");
+    f.admin_run("CREATE TABLE ca (embedding VECTOR(2), n BIGINT)");
+    f.admin_run("CREATE VIEW v AS SELECT n FROM ca");
+    f.admin_run("GRANT SELECT ON v TO alice");
+    let e = f
+        .core
+        .bind_prepared_in_txn(&s, &txn, &prepared, &[])
+        .expect_err("recreated view and base must be rejected");
+    assert_eq!(e.wire_code(), "0A000");
+}
