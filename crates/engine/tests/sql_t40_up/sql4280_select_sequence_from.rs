@@ -528,7 +528,7 @@ fn volatile_function_body_consumes() {
 
 /// guarded DDL（POLICY）を積んだ Tx では、採番付きの走査も `SELECT nextval(...)`（FROM なし）と同じく 0A000 で閉じ、
 /// 値を消費しない（ゲート `post_ddl_read_allowed` が採番付き `Scan` を読み取りとして素通りさせない）。
-// intentional: guarded DDL 後の採番は書き込み扱いで、受理しない
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn guarded_ddl_transaction_rejects_sequence_scan() {
     let (core, _g, mut s) = setup("sql4280_guarded", 2);
