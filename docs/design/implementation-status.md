@@ -3795,7 +3795,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 原因: `include` が無く、`tests/`（約 22.0MB）・`benches/`・`examples/` を含む git 管理ファイルすべてが入っていた。`cargo publish --dry-run` はサーバー側の上限を検査しない。
 - 変更前: `Packaged 1808 files, 52.0MiB (11.5MiB compressed)`、`.crate` は 12,051,745 バイト（上限 10,485,760）。
-- 変更: `crates/engine/Cargo.toml` に `include = ["/src/**", "/Cargo.toml"]`。変更後は `Packaged 639 files, 29.2MiB (6.8MiB compressed)`、`.crate` は約 7.1MB（7,103,159 バイト）。外れたもの: `tests/`（1092 件）・`benches/`（57 件）・`examples/`（19 件）・`api/core_api.snapshot`・`docs/ann-future-work.md`。ライブラリのビルドに要らない（`build.rs` は無く、src から src の外への `include_str!`・`#[path]` も無い）。
+- 変更: `crates/engine/Cargo.toml` に `include = ["/src/**", "/Cargo.toml", "/tests/support/wasm_encoder.rs", "/tests/fixtures/table23_legacy_pre_rowid.redb"]`（後ろ 2 件は src 内の単体テストが参照する）。変更後は `Packaged 639 files, 29.2MiB (6.8MiB compressed)`、`.crate` は約 7.1MB（7,103,159 バイト）。外れたもの: 上記 2 件を除く `tests/`（1092 件）・`benches/`（57 件）・`examples/`（19 件）・`api/core_api.snapshot`・`docs/ann-future-work.md`。ライブラリのビルドに要らない（`build.rs` は無く、src から src の外を参照するのは上記 2 件だけ）。
 - 再発の検知: `make package-size-check`（`scripts/check_package_size.sh`）が `.crate` を 8 MiB（上限の 80%）と比べる。CI は必須ジョブ `test-default-build` の step に置き、新しいジョブ名は足さない（必須チェック名は不変）。
 - 観察: `src/` の圧縮後サイズは 30 日前 6.07MB → 15 日前 6.86MB → 現在 7.11MB と伸びており、数か月で再び閾値に届きうる。
 - 対象外: `src/` 内のテスト専用ファイル（圧縮後約 0.7MB）は外さない。理由: 名前での除外は `#[cfg(test)]` 以外の経路を誤って外す恐れがあり、検証ビルドが既定 feature しか見ないため検出できない。crates.io への上限引き上げの申請・クレートの分割はオーナー判断で、受け皿の Issue は未起票（起票は承認を待つ）。
