@@ -3781,4 +3781,4 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - CI の証拠: run 47485585451・47466209618（いずれも `change-log-oracle (shard 2)`）で `ANN 経路を通っていない（空振り）` かつ `mask_splits_graph:3`。11-27 の手元失敗の assert は記録が無く復元できないため、上記は推論。
 - 変更: 2 試験の assert メッセージに round・返った ID・`hnsw_index_cache_stats()` を含める。判定条件は不変（`builds` と `subset_searches` の検査は 2 本に分割）。production・依存・CI 構成の変更なし。
 - 検証: `table_rls` バイナリで `rls13_policy_search::` を 30 回・全体を 20 回、失敗 0 件。#4079 の前も手元では落ちなかったため、退行が無いことの確認であり直ったことの証拠ではない。#4079 以降に失敗した ci.yml の 39 run に該当の失敗は 0 件。負荷下（`change-log-oracle` feature）の繰り返しは未検証。
-- 対象外: `core_misc/hnsw_cache.rs`・`hnsw_subset_mask_scan.rs`・`hnsw_acorn_recall.rs` の同種の揺れの有無は未確認（要判断・受け皿未起票）。
+- 対象外: `core_misc/hnsw_cache.rs`・`hnsw_subset_mask_scan.rs`・`hnsw_acorn_recall.rs` の同種の揺れは対応しない。理由: 揺れが観測されておらず、#3675 の対象外（見つかった時点で別途起票する）。
