@@ -206,9 +206,15 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 確定範囲（オーナー判断、2026-11-21。#3342 のコメント）: 本書で確定するのは次だけとする。
 
 - D1: カタログの可視性（TABLE-51 (1) に従う）と、行・定義の出し方の fail-closed の規則
-- D2: 既定は拒否（カタログへの書き込み・DDL は `42501`、永続的な定義からの参照は `0A000`、書き込みを含む文からの参照は `0A000`）
+- D2: 既定は拒否（カタログへの書き込み・DDL は `42501`、永続的な定義からの参照は `0A000`、書き込みを含む文からの参照は `0A000`）。この確定範囲の記述は元のままとし、下の「未決の決定」の整理は含めない
 - D3: 4 段の段階分けと各段の提供範囲（組み込み SCHEMA で修飾した未提供の参照は `0A000`）。受け入れ条件の骨格は §5
 - D4 の「要件」と「範囲の分割」: OID の 4 つの範囲の割り当て
+
+未決の決定（確定範囲に含めない。オーナーの承認を未取得）: D2 の整理（Issue #3577）。規則 W（提供済み一覧との照合による `42501`）と D3 の `0A000` を両立させるため、確定範囲の D2 の応答を次のとおり変える。承認はマージ前にオーナーが判断し、結果を #3577 に記録する。承認されるまで本書の D2 の規則 W・C は提案であり、確定ではない。
+
+- 未提供のカタログへの書き込み・DDL: `42501` から `0A000`（D3）へ分ける
+- 組み込み SCHEMA を作成先にする作成系 DDL: `42501` に揃える（現状は `0A000`）
+- 外部契約の変更（`wire_code` の振り分け）なので、spec 側の対応が要る。対応する TASK-nn・ビヘイビア ID は現時点で見つかっておらず、関連する既存のポインタは TABLE-51 だけである。fandhe-db-spec 側での対応（TABLE-51 への追記。§9 参照）が必要で、本書は spec 本文を転記しない
 
 確定範囲の外の事項は §9 に挙げ、#3562 で扱う。決まるまでは既定の拒否（O1・D2）のままにする。
 
@@ -247,14 +253,31 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 
 ### D2. 読み取り専用の強制
 
-- 提供するカタログの表・ビュー（D3）への `INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`COPY ... FROM`・`MERGE`・`LOCK`、
-  およびそれらを対象にする DDL（`ALTER`・`DROP`・`CREATE INDEX`・`CREATE TRIGGER`・`CREATE POLICY`・`GRANT`・`REVOKE`・`COMMENT`）は
-  `42501`（`permission denied for table <名前>`。PostgreSQL 17 で一般の利用者がカタログへ書いたときの応答に合わせる。SQLSTATE と文言の
-  実機での確認は実装 Issue I2 で行う）。
-- 判定は束縛段で、名前が組み込み SCHEMA に解決した時点で行う（副作用ゼロ。利用者のオブジェクトの存否を見ない）。
-  テナントに依存しない固定の応答になる。
-- `pg_catalog`・`information_schema` を作成先にする作成系 DDL（`CREATE TABLE pg_catalog.x` 等）も `42501` に揃える（PostgreSQL 17 の応答の実機確認は I2）
-  （現状の `0A000` から変わる。拒否の固定テストは [rejection-pin-annotation.md](rejection-pin-annotation.md) の手順で付け替える）。
+- 書き込み・既存のカタログを対象にする DDL（規則 W）。対象の文は `INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`COPY ... FROM`・`MERGE`・`LOCK`、
+  および `ALTER`・`DROP`・`CREATE INDEX`・`CREATE TRIGGER`・`CREATE POLICY`・`GRANT`・`REVOKE`・`COMMENT`
+  （`CREATE INDEX`・`TRIGGER`・`POLICY` は既存のカタログの relation を対象にする DDL なのでここに含める）。判定は束縛段で 3 段に行う。
+  1. 対象の名前が組み込み SCHEMA（`pg_catalog`・`information_schema`）に解決するかを見る。
+  2. 解決したら、提供済み一覧と SCHEMA 名・relation 名の組で照合する。
+  3. 一覧にあれば `42501`（`permission denied for table <名前>`。PostgreSQL 17 で一般の利用者がカタログへ書いたときの応答に合わせる。SQLSTATE と文言の
+     実機での確認は実装 Issue I2 で行う）。一覧に無ければ、D3「提供しないもの」と同じ固定文言の `0A000`。結果はこの 2 値だけで、
+     組み込み SCHEMA への解決だけでは `42501` にしない。
+- 提供済み一覧: 生成元は D3 の段 1〜4 の提供範囲の記述だけとする（一覧を別に手で持たない。D3 の「提供しないもの」からも本項を参照する）。サーバーのビルドごとに固定し、テナント・ロール・`search_path`・可視集合・セッションの状態に依らない。
+  中身は D3 の段 1〜4 のうち、そのビルドが実際に提供している表・ビューの名前で、段を実装するたびに増える。
+  このため同じビルドの中で、名前ごとの書き込みの応答と読み取りの応答は食い違わない（読み取りで `0A000` になる名前は書き込みでも `0A000`）。
+  例えば U7 の規則が決まるまで提供しない `information_schema` のビュー（D3 の段 3 の行）は、書き込みでも `0A000` の側に入る。
+- 組み込み SCHEMA を作成先にする作成系 DDL（規則 C）。対象は組み込み SCHEMA の中に新しいオブジェクトを作る DDL
+  （`CREATE TABLE`・`VIEW`・`MATERIALIZED VIEW`・`SEQUENCE`・`TYPE`・`FUNCTION`・CTAS 等。作成先が修飾名でも `search_path` から選ばれた場合でも同じ）と、
+  利用者のオブジェクトを組み込み SCHEMA へ移す `ALTER ... SET SCHEMA`（移動先として扱う）。判定は作成先（移動先）の SCHEMA だけで行い、
+  作成名は一覧と照合しない（作成名が提供済みか未提供か、同名のオブジェクトがあるかを見ない）。一律に `42501` とする
+  （PostgreSQL 17 の応答の実機確認は I2。食い違えば I2 で確かめて本書を改める）。現状の `0A000` から変わる。
+  拒否の固定テストは [rejection-pin-annotation.md](rejection-pin-annotation.md) の手順で付け替える。
+  `pg_temp` は本規則の対象外で、一時表の ADR のままとする。
+- 組み込み SCHEMA 自体を対象にする DDL は規則 W・C の対象外で、現状の応答を維持する（本書では変えない）。現状の応答と固定している箇所: `CREATE SCHEMA pg_catalog`（`pg_` 接頭辞の予約名）は `42939`、`CREATE SCHEMA information_schema` は `42P06`、`DROP SCHEMA pg_catalog`・`DROP SCHEMA information_schema` は `42501`（拒否の実装は engine の SCHEMA DDL の実行経路。固定テストは `crates/engine/tests/table_rls/table27_schema_ddl.rs` の `reserved_and_builtin_names`）、`GRANT ... ON SCHEMA pg_catalog` は `0A000`（固定テストは `crates/engine/tests/table_rls/sql40_schema_grant.rs`）。`ALTER SCHEMA` の応答は I2 で実機に当てて確かめ、本表に足す。
+- 規則 W・C とも束縛段で判定し、副作用はゼロ。利用者のオブジェクトの存否も他テナントの状態も見ない固定の応答になる。
+  未修飾の名前がどこまで組み込み SCHEMA に解決するかは #3562 の U5 に委ね、解決の結果が組み込み SCHEMA になった場合に規則 W を適用する。
+- 優先順位: 1 つの文が規則 W・C の対象（書き込み先・作成先）と、後続の項の読み側の `0A000`（CTAS・`INSERT ... SELECT` の元など）の両方に当たる場合は、
+  対象の判定を先に行う。例えば提供済みのカタログへの `INSERT ... SELECT` は、元もカタログを読む場合でも `42501`。組み込み SCHEMA への CTAS は `42501`。
+  どちらも名前と文の形だけで決まる固定の応答である。
 - **永続して保存される式・本文のすべて**からカタログを参照することは `0A000` で拒否する。少なくとも次を含む。
   - ビュー・matview の本文
   - CHECK・DEFAULT・生成列の式、式索引の式、部分索引の `WHERE`
@@ -366,7 +389,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 
 他テナントの行・他セッションの状態を映すため出さないもの（`pg_stat_*`・`pg_statio_*`・`pg_stat_activity`・`pg_locks`・`pg_prepared_xacts`・
 サイズ系関数・`pg_authid`・`pg_shadow`・`pg_statistic`・`pg_settings`）と、上の表に無いカタログの表・ビュー・関数は、組み込み
-SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同じ）とする。未修飾の名前でどこまでをカタログとして扱うか
+SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同じ）とする。書き込み・DDL の対象にした場合も同じ `0A000` になる（D2 の規則 W。提供済み一覧の生成元は本節 D3 の提供範囲だけ）。未修飾の名前でどこまでをカタログとして扱うか
 （暗黙の `pg_catalog` の探索で打ち切る名前と、利用者の表へのフォールスルー）は #3562 の U5 で決める。
 未提供の名前を `42P01` にしない理由: 実在する PostgreSQL のカタログについて「無い」と答えると
 道具が誤った分岐をとるため、「未対応」と区別して返す。
@@ -406,7 +429,7 @@ SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同�
 | ----- | ---- | ---- | ---------- |
 | I1 OID 台帳 | D4 の範囲と要件 R1〜R6 を満たす払い出し（方式は #3562 の U1〜U4 で決める）、全 DDL 経路（作成・削除・改名・`SET SCHEMA`・`CASCADE`・ロールバック）への結線、既存のオブジェクトへの付与、一時表のセッション内 OID | なし | (a) テナント B の作成・削除・ロールバックの前後で、テナント A の次の OID と既存の OID が変わらない（R1） (b) A と B のオブジェクトの OID が同じ値でも、どちらからも他方のオブジェクトが観測できない（R2） (c) 再起動・改名で OID が変わらず、削除・巻き戻しの後に再利用しない。トランザクションの中で読んだ未 commit の OID も含む（R4。復旧・昇格の後の条件は #3562 の U3） (d) レプリカ・読み取り専用トランザクションで書かない（R6） (e) バックアップ・PITR・レプリケーション後に OID が一致 (f) 既存のオブジェクトへの付与が冪等で、付与順が他テナントに依存しない (g) 範囲の枯渇が `54000` で、他テナントの状態に依存しない (h) 逆引きのコストが自テナントの可視集合だけで決まる（R5） (i) `public` の DDL の作成・削除・従属物の増減が、他テナントの OID の欠番・進み幅・順序に現れないことを 3 テナントで確かめる（O1。方式と検証の方法は #3562 の U1） (j) 一時表を作った 2 つのセッションで `pg_type` と型ロードの結果が食い違わない |
 | P1〜P10 カタログ外の前提 | §3.4 の表（修飾した関数名・型名、`OPERATOR(...)`・`COLLATE pg_catalog.default`、`oid`・`name`・`"char"` 型、`version()`・`current_database()`・`current_setting`・`set_config`、一般の `SHOW`／`SET SESSION`、FROM のある文での `current_schemas`、`pg_advisory_lock`、`pg_is_in_recovery()`、`generate_series`・`array_upper`、`unnest`・`generate_subscripts`・`row_number() OVER`） | なし | 各関数・構文の PostgreSQL 17 との突き合わせ。テナント依存の値を返さないこと。`version()` はテナントに依らない固定値。`current_setting(k)`・`SHOW k` は、すべての k で同じ値を返す（同じ状態を読む）。公開する GUC を 2 つに分け、一覧を P4・P5 の Issue で決める。サーバーで固定のキー（`server_version`・`server_version_num` 等）は固定値を返し、セッションの状態のキー（`transaction_read_only`・`default_transaction_read_only`・`TimeZone`・`search_path`、`set_config`・`SET SESSION` で変えられるキー）は自セッションの現在値を返す。一覧に無いキーは固定文言で拒否する。P5・P8: `transaction_read_only` は現在のトランザクションが書き込みを拒否する状態か（レプリカでの接続、読み取り専用のトランザクション）を返し、`default_transaction_read_only` はセッションの既定（設定どおりの値。PostgreSQL 17 はレプリカでも強制しない）を返し、`pg_is_in_recovery()` はレプリカで true・プライマリで false を返す。固定値にしない。libpq の `target_session_attrs` は、`read-only`・`read-write` を読み取り専用の状態（P5）だけで、`primary`・`standby` をリカバリーの状態（P8）だけで判定する。3 つの接続先と 4 つの値の受理・拒否を、下の「P5・P8 の `target_session_attrs` の期待」の表のとおり PostgreSQL 17 と突き合わせて固定する（Issue #3578）。P7: (a) 同じテナントの 2 セッションが同じキーを取り合うと後者が待つ (b) 別テナントの 2 セッションは同じキーでも待たない (c) 他テナントがロックを保持しているかどうかで、自テナントの取得の成否・待ち時間・`pg_try_advisory_lock` の結果が変わらない (d) ロックの寿命: セッション単位のロックは `pg_advisory_unlock`・`pg_advisory_unlock_all`、セッションの終了、異常切断のいずれでも解放され、保持者が切断した後に同じテナントの待機セッションが取得できる。トランザクション単位のロックを提供する場合は txn の終わりで解放される (e) 待機中のセッションが切断した場合、待ちは取り消され、ロックを取得しないまま残らない（後続の待機セッションの取得を妨げない） |
-| I2 仮想カタログの基盤 | 組み込み SCHEMA の relation を読み取り専用の仮想表として解決する層、D2 の `42501`・`0A000`、未修飾の名前の解決（#3562 の U5 の決定に従う）、結果の上限、キャッシュの規則（可視行はキャッシュせず実行のたびに導く。束縛の結果を再利用するなら、再利用の条件にテナント・`search_path`・実効ロール・ACL の世代・カタログ世代・セッションの一時カタログの状態を含めるか、可視性に依存する部分を実行時に再評価する） | I1 | (a) カタログを対象にする書き込み・DDL（D2 の 1 つ目の項）がすべて `42501` で副作用ゼロ。カタログを読み元にする禁止された文（CTAS・`INSERT ... SELECT`・`COPY (SELECT ...) TO` の元、`UPDATE`・`DELETE`・`MERGE` の読み側。可視集合を読む関数・キャストを含む）は `0A000` で副作用ゼロ。両者を別のテストで固定する。`INSERT ... VALUES`・`UPDATE ... SET` の式にカタログの関数・キャストを置いた場合、`EXPLAIN ANALYZE` で DML を実行する場合、拡張クエリで DML を準備する場合も `0A000` になる。書き込みを含む CTE と、カタログを読む兄弟の CTE・副問い合わせ・外側の SELECT を組み合わせた文も `0A000` になる。カタログの参照と `nextval`・`setval`・`set_config`・書き込みを行いうる UDF の呼び出しを同じ文に置いた場合も、更新の前に `0A000` になり、SEQUENCE の状態・GUC が変わらない (b) 永続定義からの参照（可視集合を読む関数・キャストを含む）が `0A000` (c) NoSQL が `0A000` (d) 準備済み文の再利用がテナント・ロール・セッションをまたがない（同じテナントで `SET ROLE` の前後、`GRANT`／`REVOKE` の前後、一時表の作成・削除の前後、別セッションで結果が正しく変わる） (e) 組み込み SCHEMA で修飾した未提供の表が `0A000` のまま |
+| I2 仮想カタログの基盤 | 組み込み SCHEMA の relation を読み取り専用の仮想表として解決する層、D2 の規則 W（ビルド固定の定数である提供済み一覧との照合）・規則 C の `42501` と `0A000`、未修飾の名前の解決（#3562 の U5 の決定に従う）、結果の上限、キャッシュの規則（可視行はキャッシュせず実行のたびに導く。束縛の結果を再利用するなら、再利用の条件にテナント・`search_path`・実効ロール・ACL の世代・カタログ世代・セッションの一時カタログの状態を含めるか、可視性に依存する部分を実行時に再評価する） | I1 | (a) 次の 3 つを別々のテストで固定し、どれも副作用ゼロ。(a1) 提供済み一覧にあるカタログへの書き込み・DDL が `42501` (a2) 一覧に無いカタログへの書き込み・DDL が `0A000`（提供しない `pg_stat_activity` と、D3 にあってもそのビルドで未提供の名前） (a3) 組み込み SCHEMA を作成先・移動先にする作成系 DDL が `42501`（作成名が提供済みの名前と同じ場合・修飾名・`search_path` の場合を含む）。(a1)〜(a3) の応答が、利用者のオブジェクトの存否にも他テナントの状態にも依らないこと（B が同名の表を持つ場合と持たない場合で一致）も確かめる。優先順位（対象の判定が先）の例として、提供済みのカタログへの `INSERT ... SELECT` で元もカタログを読む場合が `42501` になることも固定する。カタログを読み元にする禁止された文（CTAS・`INSERT ... SELECT`・`COPY (SELECT ...) TO` の元、`UPDATE`・`DELETE`・`MERGE` の読み側。可視集合を読む関数・キャストを含む）は `0A000` で副作用ゼロ。両者を別のテストで固定する。`INSERT ... VALUES`・`UPDATE ... SET` の式にカタログの関数・キャストを置いた場合、`EXPLAIN ANALYZE` で DML を実行する場合、拡張クエリで DML を準備する場合も `0A000` になる。書き込みを含む CTE と、カタログを読む兄弟の CTE・副問い合わせ・外側の SELECT を組み合わせた文も `0A000` になる。カタログの参照と `nextval`・`setval`・`set_config`・書き込みを行いうる UDF の呼び出しを同じ文に置いた場合も、更新の前に `0A000` になり、SEQUENCE の状態・GUC が変わらない (b) 永続定義からの参照（可視集合を読む関数・キャストを含む）が `0A000` (c) NoSQL が `0A000` (d) 準備済み文の再利用がテナント・ロール・セッションをまたがない（同じテナントで `SET ROLE` の前後、`GRANT`／`REVOKE` の前後、一時表の作成・削除の前後、別セッションで結果が正しく変わる） (e) 組み込み SCHEMA で修飾した未提供の表が、参照・書き込み・DDL のいずれでも `0A000` のまま（(a2) と同じ固定文言） |
 | I3 段 1 | D3 段 1 の表・関数・型、組み込み型の行と RowDescription の型 OID の一致（方式は #3562 の U7） | I2・P1〜P4（Npgsql は `version()` を送る）・P6・P9（pgjdbc の `TypeInfoCache` が `current_schemas` を FROM のある文で使い、`generate_series`・`array_upper` を使う） | (a) 3 テナントで互いの ENUM 型が `pg_type`・`pg_enum` に出ない (b) B の ENUM の作成・削除で A の行・件数・OID・並びが変わらない（A の出力をバイト単位で比較） (c) `pg_type` の組み込み行と `WireType` の一致 (d) 層 B: Npgsql の接続、pgjdbc の未知 OID 照会、psycopg の `TypeInfo.fetch`、Rails の型の遅延読み込み |
 | I4 段 2 | D3 段 2 と `regclass` | I3・P4〜P7 | (a) B の SCHEMA・表の名前で `'b.t'::regclass`・`'t'::regclass`・`to_regclass` が不在と同じ応答・同じ文言 (b) B のオブジェクトの OID 値 v を A の `regclass` 出力に渡すと、v が A の可視集合に無ければ数のまま、A の可視集合に同じ値のオブジェクトがあれば A のオブジェクトの名前になる（B の名前は出ない。R2）。両方の場合をテストで固定する (c) `adbin` の `text` へのキャストと `pg_get_expr` の出力に内部の鍵・テナント ID・見えない参照先の名前が出ず、見えない参照を含む定義は NULL になる（D1） (c') `public` の表の `reltuples` 等が固定値で、B の行数に依存しない (d) `relowner`・`relhastriggers` が自テナントの分だけで決まる (e) 明示トランザクションの中の DDL が commit 前に他セッションへ出ない (f) 一時表が同じテナントの別セッションに出ない (g) 層 B: Rails のスキーマ読み込みと、索引のメタデータを要しない `db:migrate`（表の作成・列の追加など。`dump_schema_after_migration = false` で実行し、索引の存在確認など Rails が `pg_index`・`pg_am`・`pg_get_indexdef` を引く操作を含まない）、Django の `migrate`、Alembic の `upgrade`、Prisma の `migrate deploy`（対象はテナント固有の SCHEMA に限る。テスト用に事前に作った自テナントの SCHEMA を Prisma の接続設定で指定し、マイグレーション履歴の表と、マイグレーションが作る・変えるオブジェクトをその SCHEMA の中に閉じる。共有の `public` を対象にする実行は I4 の受け入れ条件に含めない。P7 のロックの名前空間はテナントで閉じるため、別テナントから同じ共有の `public` へ当てるマイグレーションを直列化しないことによる。テナント固有の SCHEMA は自テナントからしか届かないので、同じテナントのセッション間の競合（P7 の (a)）で直列化が足りる。SCHEMA 配下と `public` の間の依存は schema ADR の D7 で `42501` になるため、マイグレーションは `public` のオブジェクトを参照しない） (h) SQLAlchemy の dialect 初期化（`pg_catalog.version()`〔P1・P4〕・`current_schema()`・`SHOW standard_conforming_strings`〔P5〕）を通って Alembic が接続できる |
 | I5 段 3 | D3 段 3、`information_schema`、RowDescription の table OID・attnum | I4・P10・#3562 の U7 のうちロール権限による絞り込みの規則の確定（`information_schema` の行の絞り込みに要る。決まるまで段 3 の `information_schema` のビューは提供しない） | (a) `information_schema` の行がロール権限で PostgreSQL 17 と同じく絞られ、他テナントの ACL を見ない (b) `pg_roles` にログイン識別子・他テナントのロールが出ない (b') `pg_views.definition`・`pg_index.indexprs`・`indpred`・`pg_proc.prosrc`（列の直接の読み出しと `text` へのキャスト）と `pg_get_viewdef`・`pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_functiondef` の出力が D1 の定義を返す経路の契約に従う（内部の鍵・テナント ID・見えない参照先の名前が出ず、該当する定義は NULL） (b'') `pg_get_partkeydef` は引数によらず NULL を返す（見える表・他テナントの表の OID・存在しない OID のいずれも。存在の手がかりにならない。D1） (c) B のロールの OID 値を A の `pg_get_userbyid` に渡すと、A に無ければ `unknown (OID=<n>)`、A に同じ値のロールがあれば A のロール名（R2） (d) 層 B: Rails の索引のメタデータを引くマイグレーション（索引の存在確認や列で指定する `remove_index` など。該当する操作は原文で確かめる）と `db:schema:dump`（通常の表（`r`）で `pg_get_partkeydef` が NULL を返し、出力に `PARTITION BY` のオプションが出ない）、SQLAlchemy の reflection、Alembic の autogenerate、Prisma の `db pull`、Django の `inspectdb`、pgjdbc の `getTables`・`getColumns`・`getPrimaryKeys` |
@@ -415,6 +438,7 @@ SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同�
 - 確定するのは段の分け方と受け入れ条件の骨格である。#3562 の未決の決定（払い出し方式など）に合わせて、各 Issue の受け入れ条件を
   具体化する。起票済みのツリー #3343 との対応付けは §9 の U8。
 - 各段の Issue は、棚卸しの該当行の SQL を原文で確かめ直すことを受け入れ条件に含める（§3.1）。
+- 各段の Issue（I3〜I6）は、提供済み一覧に足した名前について、書き込み・DDL が `42501` になること（I2 の (a1) の形）と、その段で提供しない名前が `0A000` のままであること（(a2) の形）をテストに加える。I2 の時点で一覧が空でもテストを skip させない（一覧から生成するテストと、未提供の例の固定テストを分ける）。
 - P5・P8 の `target_session_attrs` の期待（PostgreSQL 17・libpq 17。Issue #3578）。受理・拒否の結果を PostgreSQL 17 と突き合わせる。
 
   | 接続先 | `read-write` | `read-only` | `primary` | `standby` |
