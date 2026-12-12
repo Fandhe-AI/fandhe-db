@@ -575,6 +575,7 @@ fn hnsw_ip_ops_returns_k_policy_passing_rows_through_the_ann_path() {
     );
     // bob からは自分のカナリア行が先頭に見える（検知が vacuous でないことの確認）。
     let as_bob = ranked_ids(&core, "bob", &sql);
+    let stats = core.hnsw_index_cache_stats();
     assert!(
         as_bob.first().is_some_and(|id| (5001..=5005).contains(id)),
         "{as_bob:?} {stats:?}"
