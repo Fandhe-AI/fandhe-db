@@ -344,6 +344,8 @@ fn ledgered_top_level_expression_nextval_is_accepted_like_the_standalone_form() 
 }
 
 /// `STABLE` 関数の本体の式位置の `nextval` は、`Ledgered` でも揮発性の拒否（`0A000`）が先に返る。
+/// 書き込み禁止の関数を閉じる安全弁で、根拠は `sequence-namespace-and-ledger.md`「Issue #4211 実装記録」の既知の差。
+// intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
 fn ledgered_stable_body_expression_nextval_keeps_the_volatility_rejection() {
     let path = unique_db_path("sql3763-ledgered-stable");
