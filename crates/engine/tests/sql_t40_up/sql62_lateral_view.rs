@@ -347,7 +347,8 @@ fn has_column(core: &EngineCore, table: &str, column: &str) -> bool {
     .is_ok()
 }
 
-// intentional: docs/design/lateral-derived-table.md
+// tracked: #3534
+// PG17 は作成時の解決を保持して ADD COLUMN を受理する。本実装は暫定で 0A000 に拒否する（設計記録 lateral-derived-table.md「Issue #3642 追記」）。
 #[test]
 fn add_column_that_makes_an_outer_ref_ambiguous_is_refused_and_the_view_keeps_working() {
     let (core, _g) = open_with_j();
@@ -370,7 +371,8 @@ fn add_column_that_makes_an_outer_ref_ambiguous_is_refused_and_the_view_keeps_wo
     assert_eq!(view_rows(&core, "v_j"), before);
 }
 
-// intentional: docs/design/lateral-derived-table.md
+// tracked: #3534
+// PG17 は作成時の解決を保持して ADD COLUMN を受理する。本実装は暫定で 0A000 に拒否する（設計記録 lateral-derived-table.md「Issue #3642 追記」）。
 #[test]
 fn add_column_to_the_inner_table_that_would_rebind_an_outer_ref_is_refused() {
     let (core, _g) = open_with_j();
@@ -397,7 +399,8 @@ fn add_column_that_does_not_touch_the_binding_is_accepted() {
     assert_eq!(view_rows(&core, "v_j"), before);
 }
 
-// intentional: docs/design/lateral-derived-table.md
+// tracked: #3534
+// PG17 は作成時の解決を保持して ADD COLUMN を受理する。本実装は暫定で 0A000 に拒否する（設計記録 lateral-derived-table.md「Issue #3642 追記」）。
 #[test]
 fn add_column_refusal_inside_an_explicit_transaction_fails_the_transaction() {
     let (core, _g) = open_with_j();
@@ -422,6 +425,8 @@ fn add_column_refusal_inside_an_explicit_transaction_fails_the_transaction() {
     assert!(!has_column(&core, "docs2", "j"));
 }
 
+// tracked: #3534
+// PG17 は作成時の解決を保持して ADD COLUMN を受理する。本実装は暫定で 0A000 に拒否する（設計記録 lateral-derived-table.md「Issue #3642 追記」）。
 #[test]
 fn unqualified_unnest_argument_is_protected_the_same_way() {
     let (core, _g) = open_with_j();
