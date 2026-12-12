@@ -75,6 +75,8 @@ runner コストが約 3 倍になる。Environment `recall-gate` を各 job に
   （独立評価後も 3 step は同一 job 内で順に実行される）。
 - 各 gate の実測値・閾値の数値は本 ADR・関連ドキュメントに書かない
   （spec-confidentiality・Issue #303）。
+  追記: 2026-08-29 のオーナー判断以降は実測値の記載可（閾値は SSOT の重複を避けて
+  書かない）。上記は本 ADR 作成時点の記述範囲。
 
 ## 申し送り
 
