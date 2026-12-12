@@ -7861,9 +7861,7 @@ impl EngineCore {
                         Some(w),
                     )
                 }
-                // 最新のカタログで列を導く文（`USING PLAN`）は、呼び出し側が開いた同じスナップショットで導く
-                // （Issue #3565）。`path_src` の `Read` は呼び出し側が `acl_snapshot_for` で選んだ読み取り元で、
-                // 最新クラスの文では最新か `None`（`BEGIN` 時点のスナップショットは渡されない）。
+                // 最新のカタログで列を導く文は、呼び出し側が開いた同じスナップショットで導く（`path_src`）。
                 _ => self.describe_parsed_in_session_src(
                     session,
                     &reparsed.dummy_parsed,
