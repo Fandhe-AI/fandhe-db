@@ -3774,3 +3774,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: Describe(S) の解決結果を使い回す分岐（束縛ロールではカーソル文）が USAGE だけを再検査していたのを、新設の `recheck_prepared_privileges_for_describe_in_txn`（`core/temp_route.rs`）へ差し替え、Bind と同じ `check_prepared_acl_by_point` で生存 → USAGE → 表の権限を判定する。Execute 直前の再検査と本体を共有し、出口は Bind と同じ Tx 対応の scrub。列の導出は従来のまま。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
 - 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。
+
+### Issue #3675: rls13_policy_search の HNSW 経由の試験の揺れの原因を記録し、失敗時の診断を残す（RLS-13 のポインタ）
+
+- 原因: 並列構築の形状の揺れ → 可視マスクの分断 → `mask_splits_graph` による全件走査への縮退 → ANN 経路の通過判定（`subset_searches >= 1`）の失敗。結果は正しく、落ちるのは通過判定だけ。重なりの閾値は関与しない。逐次構築になる行数への変更と前提検査は PR #4079 で入っている。
+- CI の証拠: run 47485585451・47466209618（いずれも `change-log-oracle (shard 2)`）で `ANN 経路を通っていない（空振り）` かつ `mask_splits_graph:3`。11-27 の手元失敗の assert は記録が無く復元できないため、上記は推論。
+- 変更: 2 試験の assert メッセージに round・返った ID・`hnsw_index_cache_stats()` を含める。判定条件は不変（`builds` と `subset_searches` の検査は 2 本に分割）。production・依存・CI 構成の変更なし。
+- 検証: `table_rls` バイナリで `rls13_policy_search::` を 30 回・全体を 20 回、失敗 0 件。#4079 の前も手元では落ちなかったため、退行が無いことの確認であり直ったことの証拠ではない。#4079 以降に失敗した ci.yml の 39 run に該当の失敗は 0 件。負荷下（`change-log-oracle` feature）の繰り返しは未検証。
+- 対象外: `core_misc/hnsw_cache.rs`・`hnsw_subset_mask_scan.rs`・`hnsw_acorn_recall.rs` の同種の揺れは対応しない。理由: 揺れが観測されておらず、#3675 の対象外（見つかった時点で別途起票する）。
