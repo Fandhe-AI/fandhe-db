@@ -592,3 +592,155 @@ fn wire_begin_point_table_privilege_precedes_latest_liveness() {
         assert_eq!(message, table, "{step}: wording");
     }
 }
+
+/// 名前付きの文を名前付き portal へ Sync なしで Bind する（応答は読まない）。
+fn send_bind_named_portal_no_sync(stream: &mut TcpStream, portal: &str, statement: &str) {
+    let mut body = Vec::new();
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    body.extend_from_slice(statement.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&[0u8; 6]); // param format・param・result format の各 count
+    send_length_prefixed_message(stream, b'B', &body);
+}
+
+/// 応答を `until` の種別が現れるまで読む。
+fn read_until_kind(stream: &mut TcpStream, until: u8) -> Vec<Reply> {
+    let mut out = Vec::new();
+    loop {
+        let reply = read_message(stream);
+        let done = reply.0 == until;
+        out.push(reply);
+        if done {
+            return out;
+        }
+    }
+}
+
+/// Execute を `max_rows` 付きで送り Sync する。
+fn execute_with_limit(stream: &mut TcpStream, portal: &str, max_rows: i32) -> Vec<Reply> {
+    send_length_prefixed_message(stream, b'E', &execute_body(portal, max_rows));
+    send_length_prefixed_message(stream, b'S', &[]);
+    read_until_ready(stream)
+}
+
+/// 3 行の `s.t` を読む名前付き portal `p` を max_rows=1 で中断させるところまで進める。
+/// 自動コミットは Sync を挟まず（Sync で portal が破棄されるため）、明示 Tx は `BEGIN` の後に進める。
+fn suspend_portal(
+    addr: std::net::SocketAddr,
+    core: &EngineCore,
+    explicit_tx: bool,
+    sql: &str,
+) -> TcpStream {
+    let mut owner = bound_session(OWNER, true);
+    for s in [
+        "INSERT INTO s.t (id, name) VALUES (2, 'y'), (3, 'z')",
+        "GRANT USAGE ON SCHEMA s TO alice",
+        "GRANT INSERT ON s.t TO alice",
+    ] {
+        setup(core, OBSERVER_TENANT, &mut owner, s);
+    }
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    if explicit_tx {
+        assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec(), "begin");
+        assert_eq!(kinds(&parse_named(&mut a, "st", sql)), b"1Z".to_vec());
+        assert_eq!(kinds(&bind_named_portal(&mut a, "p", "st")), b"2Z".to_vec());
+        assert_eq!(
+            kinds(&execute_with_limit(&mut a, "p", 1)),
+            b"DsZ".to_vec(),
+            "first execute"
+        );
+    } else {
+        send_length_prefixed_message(&mut a, b'P', &parse_body("st", sql, 0));
+        send_bind_named_portal_no_sync(&mut a, "p", "st");
+        send_length_prefixed_message(&mut a, b'E', &execute_body("p", 1));
+        let first = read_until_kind(&mut a, b's');
+        assert_eq!(kinds(&first), b"12Ds".to_vec(), "first execute");
+    }
+    a
+}
+
+/// 行数上限で中断した portal の続きの Execute は、取り消し（USAGE・表の SELECT）の後に `42501` で行を返さず、
+/// 保持行を手放す（Issue #3567。自動コミット・明示トランザクションの両方）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn wire_suspended_portal_resume_rechecks_after_revoke() {
+    let sql = "SELECT id, name FROM s.t ORDER BY id";
+    for revoke in [
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+        "REVOKE SELECT ON s.t FROM alice",
+    ] {
+        for explicit_tx in [false, true] {
+            let label = format!("{revoke} explicit={explicit_tx}");
+            let (addr, _guard, core) = serve("wire-resume-recheck", false);
+            let mut a = suspend_portal(addr, &core, explicit_tx, sql);
+            let mut owner = bound_session(OWNER, true);
+            setup(&core, OBSERVER_TENANT, &mut owner, revoke);
+            if explicit_tx {
+                expect_error_at(&label, &execute_with_limit(&mut a, "p", 0), b"EZ", "42501");
+                expect_error_at(
+                    &format!("{label} again"),
+                    &execute_with_limit(&mut a, "p", 0),
+                    b"EZ",
+                    "25P02",
+                );
+                assert_eq!(kinds(&simple(&mut a, "ROLLBACK")), b"CZ".to_vec());
+                let after = execute_with_limit(&mut a, "p", 0);
+                assert!(!kinds(&after).contains(&b'D'), "{label}: no rows after");
+            } else {
+                // 2 つ目の Execute はエラー後の読み捨てで無応答になる。
+                send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+                send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+                send_length_prefixed_message(&mut a, b'S', &[]);
+                expect_error_at(&label, &read_until_ready(&mut a), b"EZ", "42501");
+                let after = execute_with_limit(&mut a, "p", 0);
+                assert!(!kinds(&after).contains(&b'D'), "{label}: no rows after");
+            }
+        }
+    }
+}
+
+/// 陰性対照: 取り消しが無ければ、続きの Execute は残りの行と `CommandComplete` を返す。
+#[test]
+fn wire_suspended_portal_resume_without_revoke_returns_remaining_rows() {
+    let sql = "SELECT id, name FROM s.t ORDER BY id";
+    for explicit_tx in [false, true] {
+        let (addr, _guard, core) = serve("wire-resume-control", false);
+        let mut a = suspend_portal(addr, &core, explicit_tx, sql);
+        send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+        send_length_prefixed_message(&mut a, b'S', &[]);
+        assert_eq!(
+            kinds(&read_until_ready(&mut a)),
+            b"DDCZ".to_vec(),
+            "explicit={explicit_tx}"
+        );
+    }
+}
+
+/// commit 済みの書き込み文（`INSERT ... RETURNING`）の中断保持分も、USAGE の取り消しの後は `42501` で拒否し、
+/// commit 済みであることを detail（`state=may_be_committed`）で示す。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn wire_suspended_write_portal_resume_is_rejected_with_may_be_committed() {
+    let (addr, _guard, core) = serve("wire-resume-write", false);
+    let sql = "INSERT INTO s.t (id, name) VALUES (10, 'a'), (11, 'b') RETURNING id";
+    let mut a = suspend_portal(addr, &core, false, sql);
+    let mut owner = bound_session(OWNER, true);
+    setup(
+        &core,
+        OBSERVER_TENANT,
+        &mut owner,
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+    );
+    send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+    send_length_prefixed_message(&mut a, b'S', &[]);
+    let replies = read_until_ready(&mut a);
+    expect_error_at("write resume", &replies, b"EZ", "42501");
+    let (_, body) = &replies[0];
+    assert!(
+        field(body, b'D').contains("may_be_committed"),
+        "detail marks committed"
+    );
+}
