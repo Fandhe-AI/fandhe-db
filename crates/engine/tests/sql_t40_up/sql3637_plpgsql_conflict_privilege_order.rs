@@ -104,13 +104,11 @@ fn code(v: &Verdict) -> Option<&str> {
 #[test]
 fn without_any_grant_conflict_code_differs_from_privilege_denial_in_do_and_routine() {
     let (core, _guard, _owner) = world("sql3637-p0");
-    for build in [do_embedded] {
-        let hit = run_as_r(&core, &build("m"));
-        let miss = run_as_r(&core, &build("zz"));
-        assert_eq!(code(&hit), Some("42702"), "{hit:?}");
-        assert_eq!(code(&miss), Some("42501"), "{miss:?}");
-        assert_ne!(hit, miss);
-    }
+    let hit = run_as_r(&core, &do_embedded("m"));
+    let miss = run_as_r(&core, &do_embedded("zz"));
+    assert_eq!(code(&hit), Some("42702"), "{hit:?}");
+    assert_eq!(code(&miss), Some("42501"), "{miss:?}");
+    assert_ne!(hit, miss);
     let hit = run_as_r(&core, "SELECT s.f_m()");
     let miss = run_as_r(&core, "SELECT s.f_zz()");
     assert_eq!(code(&hit), Some("42702"), "{hit:?}");
@@ -122,10 +120,8 @@ fn without_any_grant_conflict_code_differs_from_privilege_denial_in_do_and_routi
 fn with_column_level_select_conflict_is_42702_and_other_name_succeeds() {
     let (core, _guard, mut owner) = world("sql3637-p1");
     owner_exec(&core, &mut owner, "GRANT SELECT (n) ON docs TO r");
-    for build in [do_embedded] {
-        assert_eq!(code(&run_as_r(&core, &build("m"))), Some("42702"));
-        assert_eq!(run_as_r(&core, &build("zz")), Ok(()));
-    }
+    assert_eq!(code(&run_as_r(&core, &do_embedded("m"))), Some("42702"));
+    assert_eq!(run_as_r(&core, &do_embedded("zz")), Ok(()));
     assert_eq!(code(&run_as_r(&core, "SELECT s.f_m()")), Some("42702"));
     assert_eq!(run_as_r(&core, "SELECT s.f_zz()"), Ok(()));
 }
@@ -135,10 +131,8 @@ fn with_column_level_select_conflict_is_42702_and_other_name_succeeds() {
 fn with_table_level_select_conflict_is_42702_and_other_name_succeeds() {
     let (core, _guard, mut owner) = world("sql3637-p2");
     owner_exec(&core, &mut owner, "GRANT SELECT ON docs TO r");
-    for build in [do_embedded] {
-        assert_eq!(code(&run_as_r(&core, &build("m"))), Some("42702"));
-        assert_eq!(run_as_r(&core, &build("zz")), Ok(()));
-    }
+    assert_eq!(code(&run_as_r(&core, &do_embedded("m"))), Some("42702"));
+    assert_eq!(run_as_r(&core, &do_embedded("zz")), Ok(()));
     assert_eq!(code(&run_as_r(&core, "SELECT s.f_m()")), Some("42702"));
     assert_eq!(run_as_r(&core, "SELECT s.f_zz()"), Ok(()));
 }
