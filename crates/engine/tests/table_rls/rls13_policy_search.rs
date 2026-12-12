@@ -441,22 +441,29 @@ fn hnsw_returns_k_policy_passing_rows_through_the_ann_path() {
     let expected: Vec<u64> = (HIDE + 1..=HIDE + K as u64).collect();
     // 1 回目でベースを用意し、2 回目以降で ANN を通る。
     let mut last = Vec::new();
-    for _ in 0..3 {
+    for round in 0..3 {
         last = ranked_ids(&core, "alice", &sql);
-        assert_eq!(last.len(), K, "候補が足りる限り LIMIT k 件を返す");
+        let stats = core.hnsw_index_cache_stats();
+        assert_eq!(
+            last.len(),
+            K,
+            "候補が足りる限り LIMIT k 件を返す (round {round}): {last:?} {stats:?}"
+        );
         assert!(
             last.iter().all(|id| *id > HIDE),
-            "隠れた行は出ない: {last:?}"
+            "隠れた行は出ない (round {round}): {last:?} {stats:?}"
         );
     }
+    let stats = core.hnsw_index_cache_stats();
     let overlap = last.iter().filter(|id| expected.contains(id)).count();
     assert!(
         overlap * 10 >= K * 8,
-        "厳密解との重なり {overlap}/{K}: {last:?}"
+        "厳密解との重なり {overlap}/{K}: {last:?} {stats:?}"
     );
-    let stats = core.hnsw_index_cache_stats();
+    assert!(stats.builds >= 1, "索引が構築されていない: {stats:?}");
+    // mask_splits_graph が正なら可視マスクの分断による全件走査への縮退（結果は正しい）。
     assert!(
-        stats.builds >= 1 && stats.subset_searches >= 1,
+        stats.subset_searches >= 1,
         "ANN 経路を通っていない（空振り）: {stats:?}"
     );
 }
@@ -541,28 +548,35 @@ fn hnsw_ip_ops_returns_k_policy_passing_rows_through_the_ann_path() {
     let sql = format!("SELECT id FROM docs ORDER BY embedding <#> '[1,0]' LIMIT {K}");
     let expected: Vec<u64> = (HIDE + 1..=HIDE + K as u64).collect();
     let mut last = Vec::new();
-    for _ in 0..3 {
+    for round in 0..3 {
         last = ranked_ids(&core, "alice", &sql);
-        assert_eq!(last.len(), K, "候補が足りる限り LIMIT k 件を返す");
+        let stats = core.hnsw_index_cache_stats();
+        assert_eq!(
+            last.len(),
+            K,
+            "候補が足りる限り LIMIT k 件を返す (round {round}): {last:?} {stats:?}"
+        );
         assert!(
             last.iter().all(|id| *id > HIDE && *id < 5001),
-            "隠れた行・他テナントの行は出ない: {last:?}"
+            "隠れた行・他テナントの行は出ない (round {round}): {last:?} {stats:?}"
         );
     }
+    let stats = core.hnsw_index_cache_stats();
     let overlap = last.iter().filter(|id| expected.contains(id)).count();
     assert!(
         overlap * 10 >= K * 8,
-        "厳密解との重なり {overlap}/{K}: {last:?}"
+        "厳密解との重なり {overlap}/{K}: {last:?} {stats:?}"
     );
-    let stats = core.hnsw_index_cache_stats();
+    assert!(stats.builds >= 1, "索引が構築されていない: {stats:?}");
+    // mask_splits_graph が正なら可視マスクの分断による全件走査への縮退（結果は正しい）。
     assert!(
-        stats.builds >= 1 && stats.subset_searches >= 1,
+        stats.subset_searches >= 1,
         "ANN 経路を通っていない（空振り）: {stats:?}"
     );
     // bob からは自分のカナリア行が先頭に見える（検知が vacuous でないことの確認）。
     let as_bob = ranked_ids(&core, "bob", &sql);
     assert!(
         as_bob.first().is_some_and(|id| (5001..=5005).contains(id)),
-        "{as_bob:?}"
+        "{as_bob:?} {stats:?}"
     );
 }
