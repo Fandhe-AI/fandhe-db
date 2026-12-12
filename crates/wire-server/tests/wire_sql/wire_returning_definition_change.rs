@@ -10,8 +10,7 @@
 use crate::common;
 use crate::temp_db;
 use crate::wire_schema_usage_extended::{
-    bound_session, ctx, execute_portal, expect_error_at, kinds, parse_named, read_until_ready,
-    setup, simple, Reply,
+    bound_session, execute_portal, expect_error_at, kinds, parse_named, setup, simple, Reply,
 };
 
 use std::net::TcpStream;
