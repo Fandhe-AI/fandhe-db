@@ -4263,6 +4263,8 @@ pub(crate) struct JoinLateral {
     /// 参照する左側 relation の列 `(結合連鎖の添字, 列名)`。`WherePredicate` 内の予約内部名
     /// （`correlation::lateral_ref_placeholder`）と対応する。
     pub(crate) outer_refs: Vec<(usize, String)>,
+    /// 外側参照の出現ごとの束縛先（出現順・重複あり）。ADD COLUMN の前後比較の署名用（Issue #3642）。
+    pub(crate) sites: Vec<(usize, String)>,
     /// 外側参照を含む連言（基底の行に外側タプルごとにかける相関述語）。`unnest` が `Some` のときは空。
     pub(crate) correlated: Vec<WherePredicate>,
     /// 集合を返す組み込み関数 `unnest(<左側の配列列>)` の relation（Issue #3360。L18〜L22）。`Some` のとき
@@ -19930,7 +19932,7 @@ pub(crate) fn lateral_binding_signature(stmt: &Statement) -> Option<LateralBindi
         inputs
             .lateral
             .iter()
-            .map(|l| l.as_ref().map(|l| l.outer_refs.clone()))
+            .map(|l| l.as_ref().map(|l| l.sites.clone()))
             .collect(),
     )
 }

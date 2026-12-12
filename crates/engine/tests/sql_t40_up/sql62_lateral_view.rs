@@ -484,3 +484,19 @@ fn add_column_rebinding_a_schema_qualified_lateral_view_is_refused() {
     assert_eq!(code(ddl(&core, "alice", sql), sql), ADD_REFUSED);
     assert_eq!(view_rows(&core, "sx.v_j"), before);
 }
+
+// tracked: #3534
+// PG17 は作成時の解決を保持して ADD COLUMN を受理する。本実装は暫定で 0A000 に拒否する（設計記録 lateral-derived-table.md「Issue #3642 追記」）。
+#[test]
+fn add_column_rebinding_only_one_of_several_outer_ref_sites_is_refused() {
+    let (core, _g) = open_with_j();
+    // 裸の `j` と修飾の `d.j` はどちらも docs.j を指す。内側へ `j` を足すと裸の `j` だけが内側へ
+    // 束縛し直される（`d.j` が残るので、列の集合だけを比べると変化に気づけない）。
+    let body = "SELECT d.id AS did, t.lang AS tl FROM docs d, docs2 e, LATERAL (SELECT lang FROM other x WHERE x.body = j AND x.lang = d.j ORDER BY lang LIMIT 2) t LIMIT 100";
+    ddl(&core, "alice", &format!("CREATE VIEW v_s AS {body}")).expect("create");
+    let before = view_rows(&core, "v_s");
+    let sql = "ALTER TABLE other ADD COLUMN j text";
+    assert_eq!(code(ddl(&core, "alice", sql), sql), ADD_REFUSED);
+    assert!(!has_column(&core, "other", "j"));
+    assert_eq!(view_rows(&core, "v_s"), before);
+}
