@@ -40,7 +40,7 @@ fandhe-db/
 │   ├── detect-features.yml        # Issue #468・#570 の Apple Silicon 実機での feature 検出（情報提供専用。main への push と workflow_dispatch のみ・PR では起動しない）
 │   ├── sync-issue-behavior-ids.yml # spec の issue→ビヘイビア ID 対応表から open issue 本文の ID 節（マーカー区間のみ）を同期（main の docs/spec 更新 push + workflow_dispatch〔既定 dry-run〕。pull_request 非対応・SUBMODULE_PAT 必須）
 │   ├── update-external.yml        # submodule・スキルの自動追従（Fandhe-AI/actions の reusable workflow を包む薄い wrapper）
-│   └── release.yml                # crates.io 公開（Fandhe-AI/actions の crates-release.yml を 40 桁 SHA 固定で呼ぶ薄い呼び出し側。workflow_dispatch・auth: oidc〔crates.io の Trusted Publishing。新規クレートの初回公開は README の手順〕・environment crates-io-release 承認ゲート・既定 dry-run-only・publish は expected_sha 必須）
+│   └── release.yml                # crates.io 公開（Fandhe-AI/actions の crates-release.yml を @latest で呼ぶ薄い呼び出し側。workflow_dispatch・auth: oidc〔crates.io の Trusted Publishing。新規クレートの初回公開は README の手順〕・environment crates-io-release 承認ゲート・既定 dry-run-only・publish は expected_sha 必須）
 ├── .claude/
 │   ├── agents/                    # カテゴリ別 subagent 定義
 │   ├── rules/                     # 運用ルール

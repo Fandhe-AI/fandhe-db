@@ -294,3 +294,155 @@ pub(super) fn sort_by_keys(
         })
         .collect()
 }
+
+/// `DISTINCT ON`（Issue #3558）の重複排除。`order` は [`sort_by_keys`] で整列済みのタプル列で、
+/// `keys` は ON 集合（実効キー列の先頭 `k` 個）。先頭 `k` キーがすべて等しい連続区間（グループ）の
+/// 先頭タプルだけを残す。等値は並べ替えと同じ比較器（NULL 同士・NaN 同士・`-0.0` と `0.0` は同一）。
+/// 区間の先頭は安定ソートにより結合直後の決定的順序で最初のタプル。保持は `order` 以下の 1 本の列で、
+/// 確保前に予算へ計上する。
+pub(super) fn dedup_sorted_prefix(
+    order: Vec<u32>,
+    tuples: &super::exec::Tuples,
+    keys: &[PlainOrder],
+    sides: &[Vec<ResultRow>],
+    budget: &mut JoinBudget,
+) -> Result<Vec<u32>, SqlSurfaceError> {
+    if keys.is_empty() || order.is_empty() {
+        return Ok(order);
+    }
+    budget.charge(
+        order
+            .len()
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(
+                keys.len()
+                    .saturating_mul(2)
+                    .saturating_mul(std::mem::size_of::<Option<super::values::CmpVal<'_>>>()),
+            ),
+    )?;
+    let mut kept: Vec<u32> = Vec::with_capacity(order.len());
+    let mut prev: Vec<Option<super::values::CmpVal<'_>>> = Vec::with_capacity(keys.len());
+    let mut cur: Vec<Option<super::values::CmpVal<'_>>> = Vec::with_capacity(keys.len());
+    for &ti in &order {
+        // Issue #1952: 協調的中断の確認点（重複排除のタプルごと。commit 前の読み取り経路）。
+        crate::interrupt::check()?;
+        let tuple = tuples
+            .get(ti as usize)
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "JOIN tuple index out of range".to_string(),
+            })?;
+        cur.clear();
+        for k in keys {
+            cur.push(
+                match cell_with_fallbacks(sides, tuple, k.rel, k.pos, &k.fallbacks)? {
+                    None => None,
+                    Some(cell) => cmp_val(cell, &k.class)?,
+                },
+            );
+        }
+        let same_group = !kept.is_empty()
+            && keys.iter().enumerate().all(|(j, k)| {
+                compare_order(
+                    prev.get(j).and_then(|v| v.as_ref()),
+                    cur.get(j).and_then(|v| v.as_ref()),
+                    k.descending,
+                    k.nulls,
+                ) == std::cmp::Ordering::Equal
+            });
+        if !same_group {
+            kept.push(ti);
+            std::mem::swap(&mut prev, &mut cur);
+        }
+    }
+    Ok(kept)
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+    use crate::sql::exec::Cell;
+    use crate::sql::join::exec::Tuples;
+    use crate::sql::join::values::CmpClass;
+    use crate::sql::order_value::NullPlacement;
+
+    fn key(class: CmpClass) -> PlainOrder {
+        PlainOrder {
+            rel: 0,
+            pos: 0,
+            fallbacks: Vec::new(),
+            class,
+            descending: false,
+            nulls: NullPlacement::pg_default(false),
+        }
+    }
+
+    fn side(cells: Vec<Cell>) -> Vec<ResultRow> {
+        cells
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| ResultRow {
+                id: i as u64,
+                score: 0.0,
+                cells: vec![c],
+            })
+            .collect()
+    }
+
+    fn dedup(class: CmpClass, cells: Vec<Cell>) -> Vec<u32> {
+        let n = cells.len();
+        let sides = vec![side(cells)];
+        let tuples = Tuples::from_flat(1, (0..n as u32).map(Some).collect()).expect("tuples");
+        let order: Vec<u32> = (0..n as u32).collect();
+        let mut budget = JoinBudget::new(1 << 20);
+        dedup_sorted_prefix(order, &tuples, &[key(class)], &sides, &mut budget).expect("dedup")
+    }
+
+    /// NULL 同士・NaN 同士・`-0.0` と `0.0` は同一グループ（並べ替えと同じ比較器）。
+    #[test]
+    fn nulls_nans_and_signed_zeros_form_one_group_each() {
+        assert_eq!(
+            dedup(CmpClass::Integer, vec![Cell::Null, Cell::Null]),
+            vec![0]
+        );
+        assert_eq!(
+            dedup(
+                CmpClass::Float,
+                vec![Cell::Float(f64::NAN), Cell::Float(-f64::NAN)]
+            ),
+            vec![0]
+        );
+        assert_eq!(
+            dedup(CmpClass::Float, vec![Cell::Float(0.0), Cell::Float(-0.0)]),
+            vec![0]
+        );
+        assert_eq!(
+            dedup(
+                CmpClass::Float,
+                vec![
+                    Cell::Float(1.0),
+                    Cell::Float(2.0),
+                    Cell::Float(2.0),
+                    Cell::Null
+                ]
+            ),
+            vec![0, 1, 3]
+        );
+    }
+
+    /// 予算超過は確保前に `54000`（部分結果を返さない）。
+    #[test]
+    fn budget_exhaustion_is_54000() {
+        let sides = vec![side(vec![Cell::Integer(1), Cell::Integer(2)])];
+        let tuples = Tuples::from_flat(1, vec![Some(0), Some(1)]).expect("tuples");
+        let mut budget = JoinBudget::new(1);
+        let err = dedup_sorted_prefix(
+            vec![0, 1],
+            &tuples,
+            &[key(CmpClass::Integer)],
+            &sides,
+            &mut budget,
+        )
+        .expect_err("over budget");
+        assert_eq!(err.wire_code(), "54000");
+    }
+}

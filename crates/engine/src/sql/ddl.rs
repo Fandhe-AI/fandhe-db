@@ -5696,6 +5696,11 @@ mod tests {
                 assert!(!shown.contains("#7."), "{shown}");
             }
         }
+        // 依存オブジェクトの名前は応答に出さない（固定文言）。
+        for (_, map) in maps {
+            let shown = map(CatalogError::DependentViewsExist("secret_dep_mv".into())).to_string();
+            assert!(!shown.contains("secret_dep_mv"), "{shown}");
+        }
         for (map_name, map) in maps {
             for (variant, make, code) in user_reachable {
                 assert_eq!(map(make()).wire_code(), code, "{map_name}: {variant}");

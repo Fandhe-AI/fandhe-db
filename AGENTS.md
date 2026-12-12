@@ -77,10 +77,9 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   `permissions` の拡大、lint・検証ジョブの弱体化・skip 化。
   **`Fandhe-AI/actions`（組織内の上流リポジトリ）への参照は例外で、可変タグ `@latest` を
   使う**（組織方針。`@latest` への統一・SHA pin の除去を指摘しない）。
-  ただし `release.yml` が呼ぶ `Fandhe-AI/actions` の `crates-release.yml` は 40 桁 SHA で固定する
-  （Fandhe-AI/actions の `docs/crates-release.md` §7.2。crates.io の Trusted Publishing は呼ばれる側の
-  ワークフローを区別しないため、可変参照だと呼ばれる側の変更が本リポジトリの公開権限のまま動く）。
-  SHA の更新は `release.yml` の PR で行う（`@latest` への統一を求めない）。
+  `release.yml` が呼ぶ `Fandhe-AI/actions` の `crates-release.yml` も同じく `@latest` で参照する。
+  この 1 件だけ 2026-12-06 に 40 桁 SHA 固定の例外としていたが、2026-12-11 にオーナーが撤回した
+  （Fandhe-AI 組織のものは安全とする判断）。`@latest` への統一を指摘しない。
   **`release.yml` の `crates-release.yml` を呼ぶジョブ（`release`）への `id-token: write` も例外**とする
   （Fandhe-AI/actions#421。crates.io の Trusted Publishing〔OIDC〕で公開するため。共通ワークフローの publish
   ジョブは権限を宣言せず、このジョブの権限をそのまま使う。Fandhe-AI/actions の `docs/crates-release.md` §7.5 と
