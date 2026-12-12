@@ -554,15 +554,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         let mut site_positions: Vec<usize> = sites.iter().map(|s| s.pos).collect();
         // 式は実行時に `SELECT <式>` として評価されるため、同じ形で走査する（最上位の `FROM` の表を拾う）。
         // 前置なしの走査で拾える位置は従来の順序（衝突を先に判定）のまま、新しく拾う参照だけ権限を先に見る。
-        let mut plain_positions: HashSet<usize> = HashSet::new();
         if as_expr {
-            for p in crate::sql::relation_name::relation_positions(&work).positions {
-                plain_positions.insert(
-                    p.index
-                        .checked_add(1)
-                        .ok_or_else(|| internal("PL/pgSQL expression too long"))?,
-                );
-            }
             work.insert(0, Token::Keyword(Keyword::Select));
             for p in &mut site_positions {
                 *p = p
@@ -645,6 +637,13 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         }
         let hides_public = self.session.search_path_hides_public();
         let walk = crate::sql::relation_name::relation_positions(&work);
+        // 前置なしでも拾える参照の位置は、書き換え後の `work` と同じ座標で求める（書き換えの前後で
+        // トークン位置がずれるため、書き換え前の位置を持ち越して比べると権限判定が外れうる）。
+        let plain_positions = if as_expr {
+            plain_relation_positions(&work)?
+        } else {
+            HashSet::new()
+        };
         let acl_src = self.conflict_acl_source()?;
         for p in walk.positions {
             if site_positions.contains(&p.index) {
@@ -1040,6 +1039,22 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         }
     }
 }
+/// 先頭に `SELECT` を前置した式のトークン列 `prefixed` のうち、前置なしの走査でも関係位置として拾える
+/// 参照の位置（`prefixed` の座標）。最上位の `FROM` の表（前置して初めて拾える参照）を除くのに使う。
+/// 書き換え済みのトークン列に対して呼ぶ（`check_conflicts_uncached`）。
+fn plain_relation_positions(prefixed: &[Token]) -> Result<HashSet<usize>, SqlSurfaceError> {
+    let body = prefixed.get(1..).unwrap_or(&[]);
+    crate::sql::relation_name::relation_positions(body)
+        .positions
+        .iter()
+        .map(|p| {
+            p.index
+                .checked_add(1)
+                .ok_or_else(|| internal("PL/pgSQL expression too long"))
+        })
+        .collect()
+}
+
 /// 語（`IS`・`NOT` 等）の一致（大文字小文字を区別しない）。
 fn is_word(t: &Token, w: &str) -> bool {
     matches!(t, Token::Ident(s) if s.eq_ignore_ascii_case(w))
@@ -1700,5 +1715,37 @@ impl EngineCore {
         };
         let ret = run_trigger_function(inv.body, &inv.vars, &mut host, &mut budget)?;
         map_trigger_return(inv.schema, ret)
+    }
+}
+
+#[cfg(test)]
+mod plain_position_tests {
+    use super::*;
+
+    fn ident(s: &str) -> Token {
+        Token::Ident(s.to_string())
+    }
+
+    /// 前置なしで拾える位置は前置した列の座標で返り、最上位の `FROM` の表（前置して初めて拾える）は含まない。
+    /// 書き換えで関係名が 1 トークンへ縮約された列でも同じ座標系で比べられる（Issue #3636）。
+    #[test]
+    fn plain_positions_use_the_prefixed_coordinate() {
+        // SELECT ( SELECT 1 FROM #k.a ) + 1 FROM #k.b
+        let toks = vec![
+            Token::Keyword(Keyword::Select),
+            Token::Punct('('),
+            Token::Keyword(Keyword::Select),
+            Token::Number("1".into()),
+            Token::Keyword(Keyword::From),
+            ident("#k.a"),
+            Token::Punct(')'),
+            Token::Punct('+'),
+            Token::Number("1".into()),
+            Token::Keyword(Keyword::From),
+            ident("#k.b"),
+        ];
+        let plain = plain_relation_positions(&toks).expect("positions");
+        assert!(plain.contains(&5), "{plain:?}");
+        assert!(!plain.contains(&10), "{plain:?}");
     }
 }

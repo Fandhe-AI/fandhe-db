@@ -252,3 +252,40 @@ fn mixed_readable_clash_columns_get_42702() {
         .expect_err("conflict");
     assert_eq!(err.wire_code(), "42702");
 }
+
+/// 衝突検査が読む最新スキーマにだけ存在する列（BEGIN 後に別セッションが追加）は、ACL 時点の形に無いため
+/// 列権限のみのロールでは読める扱いにならない。列の追加有無で応答が変わらない（列名の存在オラクルを作らない）。
+#[test]
+fn column_added_after_begin_is_not_readable_by_column_grantee() {
+    let w = world("sql3636-snapshot", &[]);
+    let mut rc = session("alice", Some(3), false);
+    let mut txn = w.core.new_session_transaction();
+    let mut other = session("alice", None, true);
+    w.core
+        .execute_sql_in_txn(&ctx("alice"), &mut rc, &mut txn, "BEGIN")
+        .expect("begin");
+    w.core
+        .execute_sql_in_txn(&ctx("alice"), &mut rc, &mut txn, "SELECT n FROM t")
+        .expect("pin snapshot");
+    w.core
+        .execute_sql_in_session(
+            &ctx("alice"),
+            &mut other,
+            "ALTER TABLE t ADD COLUMN p INTEGER",
+        )
+        .expect("add column");
+    let mut probe = |var: &str| -> Obs {
+        let q = format!(
+            "DO $$DECLARE {var} INTEGER := 1; v INTEGER; BEGIN v := 1 FROM t WHERE n >= {var}; END$$"
+        );
+        w.core
+            .execute_sql_in_txn(&ctx("alice"), &mut rc, &mut txn, &q)
+            .map(|_| ())
+            .map_err(|e| (e.wire_code(), format!("{e}")))
+    };
+    // 衝突側は失敗すると Tx が中断するため、衝突しない側を先に流す。
+    let plain = probe("k");
+    let clash = probe("p");
+    assert_eq!(plain, Ok(()));
+    assert_eq!(clash, plain);
+}
