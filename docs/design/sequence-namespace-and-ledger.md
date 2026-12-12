@@ -534,8 +534,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 単独形（`SELECT nextval('<名>') [AS <別名>]`）以外は受理しない。`FROM`・追加の選択項目・演算子・式位置（`INSERT ... VALUES (nextval(..))` の外の `SELECT` 内の式）は固定文言の `0A000`。値の消費を伴う式を読み取り文の途中で評価する経路を作らないための安全側の拒否で、PostgreSQL 17 は受理する既知の差（`FROM` なしの式位置は Issue #4211 で受理した。下記）。
 - 引用付き識別子は `0A000`。`$n` は #3798 の時点では `0A000`（Parse の段で閉じ、値を消費する前に返る）だったが、`nextval`・`currval` の引数は Issue #4211 で受理した。
 - 数値引数（`nextval(1)`）・引数の過不足・識別子規則違反は `42601`。
-- 未実装の形（`SELECT` の中の `nextval`・`currval` の式位置、`$n`、`currval` の単独形、`public.`・組み込み SCHEMA・`pg_temp` の修飾名。テナントの SCHEMA の修飾名は解決器を通して受理する）の拒否は意図的ではなく暫定で、受理は #4211 で扱う（テストは `tracked: #4211`）。
-- PL/pgSQL 本体の単独形の `nextval`・`setval` は受理済み（#3763）。式位置は #4211。
+- 式位置・`$n`・`currval`・`public.` 等の修飾名の受理は Issue #4211（下記）で扱った。`FROM` つきなどの残りは同節に記す。
+- PL/pgSQL 本体の単独形の `nextval`・`setval` は受理済み（#3763）。本体の式位置（VOLATILE 関数）も SELECT と同じ畳み込みで受理する。
 
 ## Issue #3762 実装記録（COPY の `DEFAULT nextval` の省略。TABLE-24・SQL-80 のポインタ）
 
@@ -558,9 +558,6 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - **一時表**: `DEFAULT nextval` は定義時に拒否され、COPY の確定入口も印があれば固定文言の `0A000` で拒否する（多層防御。`intentional:` の根拠はこの項）。
 - **crash**: `make crash-test-sequence` の `*-copy` モード（1 文 3 行の全か無か・`n` の単調増加・再送 `23505`・内容違い `22023`・`max + 1`）。
 - **未検証**: PG17 との照合は手動の psql 実測（上表）で、`scripts/pg17_compare.py` の COPY 指示子は未対応。
-
-- 式位置・`$n`・`currval`・`public.` 等の修飾名の受理は Issue #4211（下記）で扱った。`FROM` つきなどの残りは同節に記す。
-- PL/pgSQL 本体の単独形の `nextval`・`setval` は受理済み（#3763）。本体の式位置（VOLATILE 関数）も SELECT と同じ畳み込みで受理する。
 
 ## Issue #4211 実装記録（SELECT 内の `nextval`・`currval` の式位置・`$n`・`currval` 単独形・修飾名。SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
 
