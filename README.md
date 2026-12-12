@@ -1643,7 +1643,7 @@ SEARCH-10 の評価指標を、決定的合成コーパス（正解不在クエ�
 `-p`/`--package` に渡す名前だけが公開名になる（例: `cargo test -p fandhe-db-engine`）。
 
 公開は `release` workflow の `workflow_dispatch` からのみ行う（タグ push 起点は不採用）。
-処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（40 桁 SHA で固定。
+処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（`@latest` で参照。
 設計は同リポジトリの `docs/crates-release.md`、使い方は `crates-release/README.md`）で、
 `release.yml` は入力・権限・直列化・リポジトリ固有の値だけを持つ。
 
