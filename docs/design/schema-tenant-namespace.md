@@ -681,12 +681,12 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 判定の時点（Issue #3561）: 準備済み文の Bind・Describe(S)・Execute（portal の実行直前の再検査）は、SCHEMA の生存・USAGE・表の権限（SELECT 等）を次の読み取り元で判定する。判定順は、SCHEMA の生存と USAGE（`BEGIN` 時点 → 最新）の後に、表の権限（`BEGIN` 時点 → 最新）。
 
 - **writer 取得前の明示トランザクション**: `BEGIN` 時点のスナップショットと、1 回だけ開いた最新の確定済みスナップショットの両方で判定し、両方で満たすときだけ通す（fail-closed）。最新の状態で SCHEMA が消えていれば `42P01`、USAGE・表の権限が欠ければ `42501`。列と行は `BEGIN` 時点から導く（[explicit-transaction.md](explicit-transaction.md) と Issue #2403 の読み取り元の契約）。
-- **最新のカタログで判定する文**（静的な `EXPLAIN`・`USING PLAN` の SELECT）: 明示トランザクションの中でも、1 回だけ開いた最新の確定済みスナップショットで、再解決・生存・USAGE・表の権限を判定する（wire-server が先に呼ぶ `refresh_prepared_in_txn` も同じ）。`USING PLAN` の Describe(S) は列も同じスナップショットで導く
+- **最新のカタログで判定する文**（静的な `EXPLAIN`・`USING PLAN` の SELECT）: 明示トランザクションの中でも、1 回だけ開いた最新の確定済みスナップショットで、再解決・生存・USAGE・表の権限を判定する（Bind が先に呼ぶ `refresh_prepared_in_txn` も同じ）。`USING PLAN` の Describe(S) は列も同じスナップショットで導く。Describe(S)（Issue #3565）は入口（`describe_prepared_in_txn`・`describe_prepared_in_session`）で最新の確定済みスナップショットを 1 回だけ開き、再解決（path 解決・再 Parse）・列の互換性確認・生存・USAGE・表の権限・列の導出の全段へ同じものを渡す。互換性確認（`refresh_prepared_snap` 系）は渡されたスナップショットで列を導き、公告列と比べる。wire-server はこれらの文の Describe(S) で `refresh_prepared_in_txn` を別に呼ばない（`prepared_reads_latest_catalog`）
 - **それ以外**（自動コミット、writer 取得後、`Idle`）: 1 回だけ開いた最新の確定済みスナップショットを、生存・USAGE・表の権限に共有する。Describe(S) は列の導出も同じスナップショットで行う
 - **理由**: 判定ごとに別の時点を読むと、USAGE と SELECT が同時に有効だった時点が一度も無くても列メタデータや行を返しうる（例: `BEGIN` 時点では SELECT だけがあり、その後に別の接続が SELECT を取り消してから USAGE を付与した場合）。最新の状態だけを見る判定に変えると、列・行の読み取り元（`BEGIN` 時点）と判定の時点が離れる。そのため `BEGIN` 時点の判定を残したまま、最新の状態での判定を追加の拒否条件として重ねる。最新の状態で消えた SCHEMA を追加の判定から外すと、取り消しの後に SCHEMA を削除された場合に取り消しを見落とすため、外さずに `42P01` にする
 - **Execute**: portal の実行直前の再検査（`recheck_prepared_read_privileges_in_txn`）も同じ規則で生存・USAGE を判定し直す。取り消しより前に Bind した portal も、取り消しの後の Execute は `42501` で行を返さない
 - **PostgreSQL 17 との対応**: PostgreSQL 17 はカタログの検査を最新の状態で行う。`BEGIN` の後の `DROP SCHEMA` が `42P01`、`REVOKE USAGE` が `42501` になる点は PostgreSQL 17 と同じ。表の権限も最新の状態で判定に加わり、`BEGIN` 時点の判定（Issue #1967・#2403 の契約）は残したまま、追加の拒否条件として重ねる。この規則は拡張クエリの準備済み文に適用し、簡易クエリの明示トランザクションの判定は変えていない
-- **残る差**: (1) 自動コミットの Bind は、生存・USAGE・表の権限を同じスナップショットで判定するが、束縛時の再検証と portal の列の導出、Execute の行の読み取りは、それぞれ別に開く最新のスナップショットを読む。(2) 書き込み文の `RETURNING` の列は最新の表定義から導く（書き込みは writer の取得後に最新の定義で行うため。判定の時点との差。#3563 で扱う）。(3) `USING PLAN` は、wire-server が先に呼ぶ再解決と Describe(S) の判定・列の導出が、それぞれ別に開く最新のスナップショットを読む（#3563）。(4) Bind・Describe(S)・Execute は、両時点の生存・USAGE を判定してから表の権限を判定するため、時点ごとに生存 → USAGE → 表の権限の順で判定した場合と、返す SQLSTATE が異なる形がある（#3563）
+- **残る差**: (1) 自動コミットの Bind は、生存・USAGE・表の権限を同じスナップショットで判定するが、束縛時の再検証と portal の列の導出、Execute の行の読み取りは、それぞれ別に開く最新のスナップショットを読む。(2) 書き込み文の `RETURNING` の列は最新の表定義から導く（書き込みは writer の取得後に最新の定義で行うため。判定の時点との差。#3563 で扱う）。(3) 解消済み（Issue #3565。上の「最新のカタログで判定する文」）。残る差は、Bind の再解決の読み取り元、重ね見の区間（DDL 済みの Tx）の読み取り元、再 Parse の中の権限ゲートが最新を別に開くこと（Describe(S) の判定より新しい時点の追加の拒否条件で、fail-closed 側に倒れる）、`BEGIN` 時点を読む文の追加判定（`extra`）が最新を別に開くこと（#3563）。(4) Bind・Describe(S)・Execute は、両時点の生存・USAGE を判定してから表の権限を判定するため、時点ごとに生存 → USAGE → 表の権限の順で判定した場合と、返す SQLSTATE が異なる形がある（#3563）
 - `GRANT ... ON SCHEMA` も同じ考え方: 不在（と他テナント）の SCHEMA は `3F000`、権限の無い付与者は `42501`。組み込み SCHEMA（`public`・`pg_catalog` など）への付与は状態に依存しない構文段の `0A000`（[role-privilege-model.md](role-privilege-model.md) §13 K2）
 
 固定するテスト:
@@ -707,6 +707,10 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | 同 `explicit_txn_prepared_rejects_select_revoked_after_begin` | `BEGIN` 後に表の SELECT を取り消すと Describe(S)・Bind が `42501` |
 | 同 `portal_execute_rechecks_usage_revoked_after_bind` | 取り消しより前に Bind した portal の Execute 直前の再検査が `42501`（自動コミット・明示トランザクション） |
 | 同 `explicit_txn_refresh_resolves_using_plan_on_latest_catalog`（拒否ではない側の固定） | `refresh_prepared_in_txn` が `USING PLAN` を最新のカタログで解決し直し、`0A000` にしない |
+| 同 `refresh_compat_check_uses_passed_snapshot` | 互換性確認が渡されたスナップショットの列と公告列を比べる（互換なら通り、非互換なら `0A000`） |
+| 同 `describe_shares_one_snapshot_from_refresh_to_columns` | `USING PLAN` の Describe(S) が再解決から列の導出まで 1 つのスナップショットで行い、互換性を確かめていない列を返さず `0A000`（`Idle`・明示トランザクション） |
+| 同 `static_explain_describe_reads_one_snapshot` | 静的な `EXPLAIN` の Describe(S) の再解決と権限が、同じスナップショットで判定される |
+| `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_latest_catalog_statements_describe_after_reresolution` | wire 越しの `USING PLAN`・静的な `EXPLAIN` の Describe(S) が再解決後に int8 の列・`QUERY PLAN` を返し、非互換は `0A000` |
 | 同 `explicit_txn_returning_columns_use_latest_table_definition`（拒否ではない側の固定） | 書き込み文の `RETURNING` の列は、明示トランザクションでも最新の表定義から導かれる（#3563 で扱う差） |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_portal_bound_before_revoke_usage_is_rejected_at_execute` | 取り消しより前に Bind した portal の Execute が wire 越しに `42501` で、行を返さない |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` | 上の表の段ごとの応答（wire 越し）と、他テナントの SCHEMA の応答が不在の双子とバイト一致すること |

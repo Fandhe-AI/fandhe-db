@@ -517,3 +517,86 @@ fn wire_portal_bound_before_revoke_usage_is_rejected_at_execute() {
         "rollback"
     );
 }
+
+/// 最新のカタログで判定する文（`USING PLAN` の SELECT・静的な `EXPLAIN`）の Describe(S) は、Parse の後に
+/// `search_path` の前方へ現れた表へ解決し直し、互換なら列（int8）を、公告と食い違えば `0A000` を返す
+/// （互換性を確かめていない列を返さない。Issue #3565）。静的な `EXPLAIN` は `QUERY PLAN` の 1 列のまま通る。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn wire_latest_catalog_statements_describe_after_reresolution() {
+    let (addr, _guard, core) = serve("wire-latest-catalog-describe", false);
+    let mut owner = bound_session(OWNER, true);
+    for sql in [
+        "GRANT USAGE ON SCHEMA s TO alice",
+        "CREATE TABLE public.v (embedding VECTOR(2), n BIGINT)",
+        "GRANT SELECT ON public.v TO alice",
+    ] {
+        setup(&core, OBSERVER_TENANT, &mut owner, sql);
+    }
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    assert_eq!(
+        kinds(&simple(&mut a, "SET search_path = s, public")),
+        b"CZ".to_vec(),
+        "set search_path"
+    );
+    let plan = "SELECT n FROM v USING PLAN('q') LIMIT 5";
+    let explain = "EXPLAIN SELECT n FROM v";
+    for (name, sql) in [("stmt_plan", plan), ("stmt_explain", explain)] {
+        assert_eq!(
+            kinds(&parse_named(&mut a, name, sql)),
+            b"1Z".to_vec(),
+            "{name}: parse"
+        );
+        // 陰性対照: 解決が変わる前の Describe(S) は成功する。
+        assert_eq!(
+            kinds(&describe_named(&mut a, name)),
+            b"tTZ".to_vec(),
+            "{name}: describe before"
+        );
+    }
+    // 互換（BIGINT）な `s.v` が前方に現れる: 公告どおり int8 の列を返す。
+    for sql in [
+        "CREATE TABLE s.v (embedding VECTOR(2), n BIGINT)",
+        "GRANT SELECT ON s.v TO alice",
+    ] {
+        setup(&core, OBSERVER_TENANT, &mut owner, sql);
+    }
+    let replies = describe_named(&mut a, "stmt_plan");
+    assert_eq!(kinds(&replies), b"tTZ".to_vec(), "plan: compatible");
+    let row_description = replies
+        .iter()
+        .find(|(k, _)| *k == b'T')
+        .map(|(_, body)| body.clone())
+        .expect("row description");
+    // 列数 (2) + 列名 `n\0` (2) + 表 OID (4) + 列番号 (2) の後に型 OID (4)。
+    let type_oid = row_description
+        .get(10..14)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(i32::from_be_bytes);
+    assert_eq!(type_oid, Some(20), "plan: int8 column");
+    assert_eq!(
+        kinds(&describe_named(&mut a, "stmt_explain")),
+        b"tTZ".to_vec(),
+        "explain: compatible"
+    );
+    // 互換でない（TEXT）`s.v` へ作り直されると、`USING PLAN` は `0A000`。静的な `EXPLAIN` は列が変わらず通る。
+    for sql in [
+        "DROP TABLE s.v",
+        "CREATE TABLE s.v (embedding VECTOR(2), n TEXT)",
+        "GRANT SELECT ON s.v TO alice",
+    ] {
+        setup(&core, OBSERVER_TENANT, &mut owner, sql);
+    }
+    expect_error_at(
+        "plan: incompatible",
+        &describe_named(&mut a, "stmt_plan"),
+        b"EZ",
+        "0A000",
+    );
+    assert_eq!(
+        kinds(&describe_named(&mut a, "stmt_explain")),
+        b"tTZ".to_vec(),
+        "explain: still describable"
+    );
+}
