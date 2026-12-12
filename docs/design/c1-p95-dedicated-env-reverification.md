@@ -32,8 +32,8 @@ TASK-158（性能計測プロトコル基盤 `crates/engine/benches/harness/`）
 （`core::EngineCore::search` が使う `PrefilterCache`〔TASK-169〕は SQL 経路では使われ
 ない）ため、p95 の支配項が provider 側ではなく SQL 実行計画側にある可能性がある。
 ロードマップ（MS-3）も基準未達時の切り分けを求めており、本タスクでは SQL 表層 vs
-`EngineCore::search`（`VectorCore` trait 経由）の interleaved A/B を診断情報として
-同時に取得する。
+同じコサイン距離のカーネル（`SearchProvider::search_cosine`）の interleaved A/B を
+診断情報として同時に取得する（当初の b 側は `EngineCore::search`。Issue #4160 で替えた）。
 
 本タスクの測定対象は engine の内部実行器（SQL 表層 `EngineCore::execute_sql`）とし、
 wire プロトコル経路（TASK-73・WIRE-1 の簡易クエリで `execute_sql` へ接続済み）の
@@ -48,7 +48,7 @@ end-to-end 再測定は TASK-165 の管轄とする。
 | 測定対象 | `EngineCore::execute_sql(ctx, "SELECT id FROM documents ORDER BY embedding <=> '[...]' LIMIT 20")`（SQL-1 の規範形。`harness::sql_c1` が構造検証つきで組み立てる） |
 | データ | 100,000 行 × 768 次元・k=20（本ベンチが選んだ計測構成。既存 `simd_bench.rs` の行数・次元に揃えて比較可能にしたもので、spec の計測条件の転記ではない。決定的シード RNG で生成し、`tenant::insert_rows` で 10,000 行単位のチャンク投入） |
 | プロトコル | `harness::protocol::run`（warmup 20・計測 50・決定的シード）→ `harness::accept::p95_from_samples` / `check_p95_within_limit`。Recall@20 は `harness::scalar_reference::top_k_ids_cosine_scalar`（`<=>` と同じコサイン距離のスカラー総当たり。SQL-1・SQL-33 のポインタ）との Top-20 一致率を 20 クエリの worst-query で判定（下の実施記録の `CpuScalarProvider` は `<=>` の意味変更前の内積のオラクル。Issue #4158） |
-| 診断 A/B | `harness::ab::run_ab` で SQL 表層 vs `EngineCore::search` を interleaved 計測し `median_ratio` を出力（**合否には含めない**。`EngineCore::search` は内積のスコア降順で、SQL 表層の `<=>`〔コサイン距離〕とは距離の定義が異なる。SQL 表層オーバーヘッドの切り分け材料。ただし `EngineCore::search` 側は `PrefilterCache`〔TASK-169〕を経由するため、テーブル内容が変わらない本ベンチでは初回以降キャッシュがウォームな状態で計測される——`median_ratio` は「SQL 表層のコールドな arena 再構築」と「キャッシュヒット時の `EngineCore::search`」の比であり、両経路の候補デコード実装そのものを対称条件で比較した値ではない点に注意） |
+| 診断 A/B | `harness::ab::run_ab` で SQL 表層 vs `SearchProvider::search_cosine`（既定エンジン・ノルム² は計測前に事前計算〔C2〕）を interleaved 計測し `median_ratio` を出力（**合否には含めない**）。両側とも `<=>` と同じコサイン距離・k=20 で、計測前に Top-20 の一致を確かめ、不一致なら計測を省いて `unavailable` と出す。`median_ratio` は「SQL 表層の全体（構文解析・束縛・アリーナ照合・契約検証・行の解決）」と「同じカーネル単体」の比で、SQL 表層オーバーヘッドの切り分け材料。b 側を `VectorCore::search` にしないのは、CORE-1 の公開窓口で `core_api.snapshot` の対象であり、診断のために本番 API の距離の意味を変えないため（Issue #4160） |
 | 閾値注入 | `BENCH_SQL_C1_MAX_P95_MS`・`BENCH_SQL_C1_MIN_RECALL`（SQL-1 専用の Environment `bench-gate` variables。Issue #286 で variables から repo secrets へ、その後 codex-review P0 指摘（PR #299）で Environment `bench-gate` へ移行し、2026-12-08 に variables へ戻した。`simd_bench.rs` の `BENCH_MAX_P95_MS`／`BENCH_MIN_RECALL` は provider 単体 CORE-3・SEARCH-4・CORE-4 の基準であり出所が異なるため流用しない）。未設定・不正値は fail-closed で非ゼロ終了する。標準出力は既定では pass/fail・非数値状態のみを記録する（閾値・実測値そのものは出力しない）。実測値は `BENCH_SQL_C1_VERBOSE=1`（GitHub Actions 外の opt-in）に限り出力する（Issue #278。`contrast_bench.rs`・CORE-5 対応〔PR #224〕と同一方針） |
 | 専有環境の宣言 | `BENCH_DEDICATED_ENV=1` の opt-in フラグ。未設定（既定）では「専有環境として宣言されていない」ことを明示し、条件7 の判定対象から除外する（p95/Recall 自体の pass/fail は常に出力） |
 | CI 対象 | `tests/c1_bench_accept.rs`（`make ci` 対象）が SQL 文字列生成・識別子検証・往復性・環境記録の非 panic のみを時間非依存に検証する。時間依存の実測（`bench-c1`）は `.github/workflows/bench.yml` の `workflow_dispatch` 限定ジョブから実行し、schedule には含めない |
@@ -92,7 +92,7 @@ CPU・KVM）上で行った。`sql_c1_bench.rs` が出力する `EnvReport`（OS
    - データ投入（`tenant::insert_rows` のチャンク投入）
    - SQL 表層 C1 の p95 計測・出力
    - `CpuScalarProvider` 参照実装との Recall@k（`recall_min=1.000000`）
-   - SQL 表層 vs `EngineCore::search` の interleaved A/B 診断出力
+   - SQL 表層 vs `EngineCore::search` の interleaved A/B 診断出力（当時の b 側。Issue #4160 以前）
    - `conditional_go_7` の「未評価」表示・`BENCH_DEDICATED_ENV=1` 時の「宣言済み」表示
 
 この疎通確認により、seeding のテナント境界付き API 経由投入・SQL 文字列生成・
@@ -112,7 +112,7 @@ CPU・KVM）上で行った。`sql_c1_bench.rs` が出力する `EnvReport`（OS
 | ---- | -------- | --------- |
 | p95（SQL 表層 C1、rows=100,000 dim=768 k=20。専有環境・`BENCH_DEDICATED_ENV=1`） | 実施済み | fail（僅差） |
 | Recall@20（vs `CpuScalarProvider`。専有環境） | 実施済み | pass |
-| A/B `median_ratio`（SQL 表層 / `EngineCore::search`。診断情報・合否対象外） | 実施済み | 対象外 |
+| A/B `median_ratio`（SQL 表層 / `EngineCore::search`〔内積。Issue #4160 以前の b 側〕。診断情報・合否対象外） | 実施済み | 対象外 |
 | `conditional_go_7`（専有環境宣言込みの総合判定） | 実施済み | fail |
 
 上表はオーナーが専有環境（Apple M4 Max・他負荷なし）で `BENCH_DEDICATED_ENV=1
@@ -223,7 +223,7 @@ SQL 経路への `PrefilterCache`（TASK-169）適用は、単一 `read_txn` ス
 3. 実行前後に `cat /proc/loadavg`・`nproc`・`lscpu | grep 'Model name'` を控え、
    run-to-run 変動を確認するため 2 回以上実行する。
 4. 標準出力の `p95_latency(sql_c1)`・`topk_consistency(sql_c1_vs_scalar_exhaustive)`・
-   `diagnostic_ab(sql_surface_vs_core_search)`・`conditional_go_7` の各行の
+   `diagnostic_ab(sql_surface_vs_cosine_kernel)`・`conditional_go_7` の各行の
    「実施済み」「pass/fail」を上表へ転記する（p95・`recall_min`・`median_ratio`・
    閾値の数値そのものは本ドキュメント〔public 資産〕へは転記せず、非公開記録先へ
    保存する。Issue #278）。
