@@ -842,6 +842,75 @@ fn set_branch_keyword_named_table_or_alias_keeps_trailing_clause_on_whole() {
     }
 }
 
+/// 各入口で、最上位と同じ優先順位（名前解決 42P01 → 列の解決 42703 → 先頭一致 42P10）になる。
+#[test]
+fn error_precedence_is_name_then_column_then_prefix_in_every_entry() {
+    let (core, _g) = build("sql25-don-ctx-precedence", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    // (入口の雛形, 表, 列キー)。`{t}` は FROM の表、`{k}` は ORDER BY のキー。
+    let shapes: [(&str, &str, &str, &str); 5] = [
+        (
+            "top-level",
+            "SELECT DISTINCT ON (grp) grp FROM {t} ORDER BY {k}",
+            "{k}",
+            "",
+        ),
+        (
+            "cte",
+            "WITH c AS (SELECT DISTINCT ON (grp) grp FROM {t} ORDER BY {k}) SELECT * FROM c",
+            "{k}",
+            "",
+        ),
+        (
+            "derived",
+            "SELECT * FROM (SELECT DISTINCT ON (grp) grp FROM {t} ORDER BY {k}) x",
+            "{k}",
+            "",
+        ),
+        (
+            "set-branch",
+            "SELECT grp FROM dw UNION ALL (SELECT DISTINCT ON (grp) grp FROM {t} ORDER BY {k} LIMIT 5)",
+            "{k}",
+            "",
+        ),
+        (
+            "join",
+            "SELECT DISTINCT ON (a.grp) a.grp FROM {t} a JOIN dw b ON a.id = b.id ORDER BY {k}",
+            "a.{k}",
+            "",
+        ),
+    ];
+    for (entry, tmpl, key, _) in shapes {
+        let sql = |t: &str, k: &str| {
+            tmpl.replace("{t}", t)
+                .replace("{k}", &key.replace("{k}", k))
+        };
+        // 存在しない表: 先頭一致も不一致だが、42P01 が先。
+        let (c, m) = err_of(&core, &ctx, &sql("missing", "id"));
+        assert_eq!(c, "42P01", "{entry}: missing table: {m}");
+        // 実在する表の未知の列: 先頭一致も不一致だが、42703 が先。
+        let (c, _) = err_of(&core, &ctx, &sql("dv", "nosuch"));
+        assert_eq!(c, "42703", "{entry}: unknown column");
+        // 名前も列も正しく、先頭一致だけ不一致。
+        let (c, _) = err_of(&core, &ctx, &sql("dv", "id"));
+        assert_eq!(c, "42P10", "{entry}: prefix mismatch");
+    }
+}
+
+/// ON キーの未知の列も、先頭一致の不一致より先に 42703 になる（最上位・CTE 本文・派生表）。
+#[test]
+fn unknown_on_key_column_precedes_prefix_mismatch() {
+    let (core, _g) = build("sql25-don-ctx-on-key", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    for sql in [
+        "SELECT DISTINCT ON (nosuch) grp FROM dv ORDER BY id",
+        "WITH c AS (SELECT DISTINCT ON (nosuch) grp FROM dv ORDER BY id) SELECT * FROM c",
+        "SELECT * FROM (SELECT DISTINCT ON (nosuch) grp FROM dv ORDER BY id) x",
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, "42703", "{sql}");
+    }
+}
+
 /// `DECLARE CURSOR` の `WITH ... JOIN` 主クエリは DISTINCT ON の CTE 本文を `0A000` で拒否する。
 // intentional: docs/design/select-distinct-on.md
 #[test]

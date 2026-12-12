@@ -19409,6 +19409,7 @@ fn parse_cte_body_with_tail(
             offset: shape.offset,
             window_items: shape.window_items,
             distinct_on: None,
+            distinct_on_prefix_mismatch: false,
         },
     ))
 }
@@ -19417,7 +19418,8 @@ fn parse_cte_body_with_tail(
 /// 検証は最上位と共有の [`parse_distinct_on_shape`]・[`finalize_distinct_on`] に委ね、本文の制約
 /// （列名投影・単純 `WHERE`・`WITH TIES` 不可）は [`parse_cte_body_with_tail`] と同じにする。tail を常に
 /// 返すので、具体化経路でだけ評価される（インライン展開で重複排除を落とさない）。FROM が無い列集合を
-/// 持たないため、未知列（42703）の先行判定は行わない。
+/// 持たないため、先頭一致の不一致（42P10）は拒否せず `distinct_on_prefix_mismatch` に載せ、FROM の解決
+/// （42P01）・列の解決（42703）の後に定義の検証が拒否する（最上位と同じ優先順位）。
 fn parse_cte_distinct_on_body(
     inner: &[Token],
     limits: crate::nesting_limits::NestingLimits,
@@ -19428,12 +19430,16 @@ fn parse_cte_distinct_on_body(
             "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
         ));
     }
-    super::distinct::check_distinct_on_order_prefix(
+    let prefix_mismatch = match super::distinct::check_distinct_on_order_prefix(
         &on_exprs,
         &shape.projection,
         &shape.order_by,
         &shape.order_keys,
-    )?;
+    ) {
+        Ok(()) => false,
+        Err(SqlSurfaceError::DistinctOnOrderByMismatch) => true,
+        Err(e) => return Err(e),
+    };
     if shape.with_ties {
         return Err(SqlSurfaceError::feature_not_supported(
             "WITH TIES is not supported in a CTE body",
@@ -19444,7 +19450,12 @@ fn parse_cte_distinct_on_body(
             "CTE body with ORDER BY/LIMIT does not support expression projection items",
         ));
     }
-    let prefix_len = finalize_distinct_on(&on_exprs, &mut shape)?;
+    // 不一致の本文は実効キーを組めない（組み立ては検証が拒否する）。前置長は使われない。
+    let prefix_len = if prefix_mismatch {
+        0
+    } else {
+        finalize_distinct_on(&on_exprs, &mut shape)?
+    };
     check_body_predicates_with(&shape.where_predicates, BodyPredicateTable::CteStrict)?;
     super::parser::validate_search_offset(shape.offset)?;
     Ok((
@@ -19454,12 +19465,30 @@ fn parse_cte_distinct_on_body(
             where_predicates: shape.where_predicates,
         },
         super::cte::CteBodyTail {
-            order_by: Vec::new(),
-            order_keys: shape.order_keys,
+            // 不一致の本文は ON キーと `ORDER BY` を列の解決（42703）の検査にだけ載せる（実行しない）。
+            order_by: if prefix_mismatch {
+                shape.order_by
+            } else {
+                Vec::new()
+            },
+            order_keys: if prefix_mismatch {
+                shape
+                    .order_keys
+                    .into_iter()
+                    .chain(on_exprs.into_iter().map(|expr| ScanOrderKey::Expr {
+                        expr,
+                        descending: false,
+                        nulls: None,
+                    }))
+                    .collect()
+            } else {
+                shape.order_keys
+            },
             limit: shape.limit,
             offset: shape.offset,
             window_items: Vec::new(),
             distinct_on: Some(prefix_len),
+            distinct_on_prefix_mismatch: prefix_mismatch,
         },
     ))
 }
@@ -29549,6 +29578,10 @@ fn tail_cte_body_scan(
         limits.max_cte_nesting_depth(),
         &mut budget,
     )?;
+    // 多層防御: 先頭一致の不一致の本文は組み立てない（定義の検証が先に拒否する）。
+    if tail.distinct_on_prefix_mismatch {
+        return Err(SqlSurfaceError::DistinctOnOrderByMismatch);
+    }
     let mut scan = build_scan_from_resolved(
         select_body.table_name.clone(),
         inner,
@@ -30309,6 +30342,14 @@ pub(super) fn validate_cte_definition_at(
         tail_order_by,
     )?;
     super::view::check_order_exprs_within_view(exposed.as_deref(), tail_order_keys)?;
+    // `DISTINCT ON` の先頭一致の不一致は、名前解決（42P01）と列の解決（42703）の後に報告する。
+    if def
+        .tail
+        .as_ref()
+        .is_some_and(|t| t.distinct_on_prefix_mismatch)
+    {
+        return Err(SqlSurfaceError::DistinctOnOrderByMismatch);
+    }
     // 窓つき本文（SQL-62・Issue #1863）: 窓項目の列（`PARTITION BY`・`ORDER BY`・引数）も同じ
     // 公開列集合に収める。列名リストは窓列を数えられない `compose` ではなく静的な出力列で検査する。
     if let Some(window_items) = def
