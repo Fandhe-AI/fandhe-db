@@ -105,6 +105,11 @@ CPU・KVM）上で行った。`sql_c1_bench.rs` が出力する `EnvReport`（OS
 > **非数値状態**のみを記録する運用へ改めた。実測値の数値そのもの（p95・
 > `recall_min`・`median_ratio`）は非公開記録先へ保存し、本ドキュメント（public
 > 資産）へは転記しない（`docs/design/tier-latency-acceptance.md` と同運用）。
+>
+> 追記（2026-08-29 のオーナー判断以降）: 実測値の公開は許可されたため、上の転記禁止は
+> 効力を持たない。下表へ実測値を書き足してよい（閾値は Environment `bench-gate` の
+> variables が SSOT なので重複記載しない）。stdout の既定非出力は挙動として据え置く
+> （オーナー判断 2026-08-29・[spec-confidentiality](../../.claude/rules/spec-confidentiality.md)）。
 
 ### 専有環境での実測（オーナー実施）
 
@@ -118,8 +123,8 @@ CPU・KVM）上で行った。`sql_c1_bench.rs` が出力する `EnvReport`（OS
 上表はオーナーが専有環境（Apple M4 Max・他負荷なし）で `BENCH_DEDICATED_ENV=1
 BENCH_SQL_C1_VERBOSE=1 make bench-c1` を実行した結果を反映する（Issue #314）。
 p95 は閾値の僅差（1.2 倍以内）で fail、Recall@20 は pass だった。実測値・閾値の
-数値そのものは本ドキュメント（public 資産）へは転記しない（Issue #278・上記
-「実測結果」節冒頭の運用ノート参照）。
+数値そのものは本表へ記録しなかった（Issue #278 当時の運用。上記「実測結果」節冒頭の
+追記のとおり、2026-08-29 のオーナー判断以降は記録してよい）。
 
 ## Conditional Go 条件7 の判定: 未充足（僅差 fail。主因切り分け・engine 側対応は Issue #314 で実施済み）
 
@@ -188,7 +193,8 @@ SQL 経路への `PrefilterCache`（TASK-169）適用は、単一 `read_txn` ス
 
 本ホスト（共有仮想化環境。複数 Issue の worktree が並行稼働）で `make bench-c1`
 の before/after を複数回実行し、中央値・p95 の変化方向を確認した（実測値そのもの
-は本ドキュメントへ転記しない。上記「実測結果」節の運用ノートと同じ理由）。
+は本ドキュメントへ記録していない。Issue #278 当時の運用で、上記「実測結果」節の
+追記のとおり現在は記録してよい）。
 
 - 中央値（median）: 複数回の実行を通じて一貫して改善方向が見られた
 - p95: 実行間で改善が見られた回と、共有ホストのノイズに埋もれ明確な傾向が
@@ -224,9 +230,9 @@ SQL 経路への `PrefilterCache`（TASK-169）適用は、単一 `read_txn` ス
    run-to-run 変動を確認するため 2 回以上実行する。
 4. 標準出力の `p95_latency(sql_c1)`・`topk_consistency(sql_c1_vs_scalar_exhaustive)`・
    `diagnostic_ab(sql_surface_vs_cosine_kernel)`・`conditional_go_7` の各行の
-   「実施済み」「pass/fail」を上表へ転記する（p95・`recall_min`・`median_ratio`・
-   閾値の数値そのものは本ドキュメント〔public 資産〕へは転記せず、非公開記録先へ
-   保存する。Issue #278）。
+   「実施済み」「pass/fail」を上表へ転記する（p95・`recall_min`・`median_ratio` の
+   実測値は上表へ併記してよい。閾値は正が Environment `bench-gate` の variables
+   なので重複記載しない。Issue #278、オーナー判断 2026-08-29・[spec-confidentiality](../../.claude/rules/spec-confidentiality.md)）。
 5. `pass=true` かつ `dedicated_env=attested` であれば、本ドキュメントのステータスを
    Accepted に更新し、条件7 を「充足」へ書き換える。基準未達の場合は「未充足
    （実測・専有環境）」として観察（A/B 比から読める切り分け所見）を追記する。
