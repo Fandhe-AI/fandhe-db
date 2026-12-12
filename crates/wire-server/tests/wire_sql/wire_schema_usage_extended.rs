@@ -526,3 +526,69 @@ fn wire_portal_bound_before_revoke_usage_is_rejected_at_execute() {
         "rollback"
     );
 }
+
+/// `BEGIN` 時点で USAGE があり SELECT が無い主体（`SET ROLE` 先）に、`BEGIN` の後に SELECT を付与して Parse し SCHEMA を
+/// 削除しても、Describe(S)・Bind・Execute は最新の `42P01` ではなく `BEGIN` 時点の表の権限の `42501`（Parse 時の拒否と同じ
+/// 文言）を返す（時点ごとに生存 → USAGE → 表の権限。Issue #3566）。行・列メタは返らない。段ごとに別のサーバーで試す
+/// （エラーの後のトランザクションは中断状態になるため）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn wire_begin_point_table_privilege_precedes_latest_liveness() {
+    for step in ["describe", "bind", "execute"] {
+        let (addr, _guard, core) = serve(&format!("wire-schema-by-point-{step}"), false);
+        let mut op = SessionState::default();
+        op.allow_ddl();
+        setup(&core, OBSERVER_TENANT, &mut op, "CREATE ROLE rr");
+        let mut owner = bound_session(OWNER, true);
+        for sql in [
+            "GRANT USAGE ON SCHEMA s TO alice",
+            "GRANT USAGE ON SCHEMA s TO rr",
+            "GRANT rr TO alice",
+        ] {
+            setup(&core, OBSERVER_TENANT, &mut owner, sql);
+        }
+        let sql = "SELECT id, name FROM s.t";
+        // 参照の文言: 同じ主体（USAGE あり・SELECT なし）の Parse の拒否。
+        let mut c = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        assert_eq!(kinds(&simple(&mut c, "SET ROLE rr")), b"CZ".to_vec());
+        let table = expect_error_at(
+            "reference",
+            &parse_named(&mut c, "ref", sql),
+            b"EZ",
+            "42501",
+        );
+
+        let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        assert_eq!(
+            kinds(&simple(&mut a, "BEGIN")),
+            b"CZ".to_vec(),
+            "{step}: begin"
+        );
+        if step == "execute" {
+            // alice（USAGE・SELECT あり）で Bind した portal を、`SET ROLE rr` の後に Execute する。
+            assert_eq!(kinds(&parse_named(&mut a, "st", sql)), b"1Z".to_vec());
+            assert_eq!(kinds(&bind_named_portal(&mut a, "p", "st")), b"2Z".to_vec());
+            assert_eq!(kinds(&simple(&mut a, "SET ROLE rr")), b"CZ".to_vec());
+        } else {
+            assert_eq!(kinds(&simple(&mut a, "SET ROLE rr")), b"CZ".to_vec());
+        }
+        setup(
+            &core,
+            OBSERVER_TENANT,
+            &mut owner,
+            "GRANT SELECT ON s.t TO rr",
+        );
+        if step != "execute" {
+            assert_eq!(kinds(&parse_named(&mut a, "st", sql)), b"1Z".to_vec());
+        }
+        setup(&core, OBSERVER_TENANT, &mut owner, "DROP SCHEMA s CASCADE");
+        let replies = match step {
+            "describe" => describe_named(&mut a, "st"),
+            "bind" => bind_execute_named(&mut a, "st", None),
+            _ => execute_portal(&mut a, "p"),
+        };
+        let message = expect_error_at(step, &replies, b"EZ", "42501");
+        assert_eq!(message, table, "{step}: wording");
+    }
+}
