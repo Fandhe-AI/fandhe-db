@@ -3528,7 +3528,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: `FROM` なし `SELECT` の式位置・複数項目・`currval` 単独形・`nextval(NULL)` を畳み込み（`sql::routine_fold`）で評価し、`nextval($n)`・`currval($n)` の `$n`、`public.`・組み込み SCHEMA・`pg_temp` の修飾名を受理した。autocommit は暗黙 Tx、明示 Tx は共有 write txn。DDL を積んだ Tx は `SequenceFunction` と同じ条件で受理。
 - 記録: `sequence-namespace-and-ledger.md`「Issue #4211」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合ハーネスでの再照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外・残件: `FROM` つきの拒否（受け皿は #4280）、行に依存する式・投影以外の位置などの拒否（受け皿は #3534）、PL/pgSQL 本体の数値変数の `setval`（#3534）、`$n` の引数 OID の regclass 化（#3344）。
+- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式・投影以外の位置などの拒否（受け皿は #3534）、PL/pgSQL 本体の数値変数の `setval`（#3534）、`$n` の引数 OID の regclass 化（#3344）。
+
+### #4280 `SELECT ... FROM` の投影位置の `nextval`・`currval` を行ごとに払い出す（SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 内容: 最上位の単一表走査の実行時に、投影の採番項目を抜き取って残りを走査し、出力行ごと・項目の左から右に採番して位置へ合流する（`sql::sequence_scan`。共有の束縛器の拒否は緩めない）。解決・権限は走査より前に全項目で検査し、行が 0 件なら採番しない。
+- 記録: `sequence-namespace-and-ledger.md`「Issue #4280」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
+- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #3534）。
 
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 

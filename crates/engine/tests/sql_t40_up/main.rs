@@ -190,6 +190,7 @@ mod sql4231_common;
 mod sql4231_roles;
 mod sql4231_view_subquery;
 mod sql4231_visibility;
+mod sql4280_select_sequence_from;
 
 mod sql3643_join_on_true;
 mod sql3748_boundaries;

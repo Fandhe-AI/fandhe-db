@@ -534,7 +534,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 単独形（`SELECT nextval('<名>') [AS <別名>]`）以外は受理しない。`FROM`・追加の選択項目・演算子・式位置（`INSERT ... VALUES (nextval(..))` の外の `SELECT` 内の式）は固定文言の `0A000`。値の消費を伴う式を読み取り文の途中で評価する経路を作らないための安全側の拒否で、PostgreSQL 17 は受理する既知の差（`FROM` なしの式位置は Issue #4211 で受理した。下記）。
 - 引用付き識別子は `0A000`。`$n` は #3798 の時点では `0A000`（Parse の段で閉じ、値を消費する前に返る）だったが、`nextval`・`currval` の引数は Issue #4211 で受理した。
 - 数値引数（`nextval(1)`）・引数の過不足・識別子規則違反は `42601`。
-- 式位置・`$n`・`currval`・`public.` 等の修飾名の受理は Issue #4211（下記）で扱った。`FROM` つきなどの残りは同節に記す。
+- 式位置・`$n`・`currval`・`public.` 等の修飾名の受理は Issue #4211（下記）で扱った。`FROM` つきは Issue #4280（下記）で受理した。
 - PL/pgSQL 本体の単独形の `nextval`・`setval` は受理済み（#3763）。本体の式位置（VOLATILE 関数）も SELECT と同じ畳み込みで受理する。
 
 ## Issue #3762 実装記録（COPY の `DEFAULT nextval` の省略。TABLE-24・SQL-80 のポインタ）
@@ -574,3 +574,14 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
   - `currval` は読み取り経路で writer を取らず評価する。READ ONLY の Tx でも定義・権限・セッション値の確認だけで成功する。
   - PG17 照合ハーネスでの再照合は未実施（docker 環境が無いため。値は SEQUENCE の定義から決まる絶対値で固定）。
 - 対象外: PL/pgSQL 本体の式位置の STABLE/IMMUTABLE 関数での採番。`$n` の引数 OID を regclass（2205）にすることと数値（OID）引数（#3344 の範囲）。
+
+## Issue #4280 実装記録（`SELECT ... FROM` の投影位置の `nextval`・`currval`。SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 経路: 共有の束縛器の拒否は緩めず、最上位の単一表走査（単純形ビューを畳み込んだ形を含む）の実行時だけで受理する（`sql::sequence_scan`）。投影から `nextval`・`currval` の項目を抜き取り、残りの走査と、採番項目だけの定数式に分ける。走査の結果行ごとに定数式を評価し（`routine_fold` の畳み込み。第 2 の評価器は作らない）、元の SELECT リスト上の位置へ合流する。暗黙 Tx（autocommit）または明示 Tx の上で実行する。
+- 評価順: 形の検査（`0A000`）→ 全採番項目の解決・権限（`42P01`／`42809` → `42501`。走査より前。行の有無によらない）→ 残りの走査（`--max-result-rows` 超過の `54000` はここで返り消費ゼロ）→ 出力行ごと・項目の左から右に採番。`WHERE` を通った行だけが採番される。行が 0 件なら writer を取らず採番しない（`currval` は未定義でも評価されず成功）。途中の失敗（`2200H` 等）は払い出し済みの値を消費済みとして残す。ROLLBACK・`ROLLBACK TO` でも戻らない。
+- 読み取り源: 走査は呼び出し元の `PolicyContext`（RLS）だけで行い、writer 未取得なら BEGIN 時点、取得済みなら write txn を読む。採番の件数は自テナントの可視行だけで決まる。
+- READ ONLY Tx: `currval` だけの形は成功し、`nextval` を含む形は行が 1 件以上のとき `25006`。PL/pgSQL 本体は VOLATILE の関数だけ受理し、STABLE／IMMUTABLE は `0A000`。DDL を積んだ Tx は、走査の受理条件と式位置の採番の条件（`removed` でなく、SCHEMA の DDL を積んでいないか `added_only`）の論理積で受理する。
+- Describe: 採番項目を抜き取って残りだけを束縛し、列メタを位置へ合流する（値は消費しない）。結果列は bigint（OID 20）。`$n` の名前引数は #4211 と同じ（Bind 後に再解析）。
+- 既知の差（fail-closed）: PG は 0 行の結果では項目を評価しないため `42809`・`42501` を返さないが、本実装は走査前に検査するため 0 行でも返す。
+- 残る拒否（`0A000` または構文段の拒否。値は消費しない。受け皿は #3534）: 行に依存する式（`a + nextval(..)`）・`ORDER BY`・`LIMIT`・`OFFSET`・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
+- 未検証: PG17 との照合は未実施（docker 環境が無いため。期待値は PG の評価規則〔投影は出力行ごと・左から右、`nextval` は非トランザクション〕から導いた絶対値）。読み取りレプリカの `25006` は結合テストから構築できないため未検証（#4211 の `ConstSelect` と同じ入口を通る）。

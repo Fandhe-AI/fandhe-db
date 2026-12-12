@@ -13439,6 +13439,12 @@ impl EngineCore {
             {
                 self.execute_const_select_routines(ctx, session, txn, validated)
             }
+            // Issue #4280: 投影に `nextval`／`currval` を持つ単一表走査は、残りを走査してから行ごとに採番する。
+            ParsedSql::Statement(Statement::Scan(validated))
+                if crate::sql::sequence_scan::scan_calls_sequence(validated, session.udfs()) =>
+            {
+                self.execute_scan_with_sequences(ctx, session, txn, validated)
+            }
             // 検索・集計・広域取得・`EXPLAIN`・JOIN・評価後射影形ビュー・集合演算はすべて
             // 同じ読み取り経路へ入る（Issue #1179・#1192・#1353）。dirty テーブルの有無・
             // `USING PLAN`／`EXPLAIN` の読み取り源の切り替えは `read_only_in_active_txn`
@@ -15543,6 +15549,14 @@ impl EngineCore {
                 )?))
             }
             ParsedSql::Statement(Statement::Scan(validated)) => {
+                // Issue #4280: 採番項目は抜き取って残りだけを束縛し、列メタは位置どおりに合流する（値は消費しない）。
+                let seq_plan =
+                    if crate::sql::sequence_scan::scan_calls_sequence(validated, session.udfs()) {
+                        Some(crate::sql::sequence_scan::split(validated, session.udfs())?)
+                    } else {
+                        None
+                    };
+                let validated = seq_plan.as_ref().map_or(validated, |p| &p.remaining);
                 let schema = self.describe_table_schema(snap, writer, validated.table_name())?;
                 // Issue #2953: INT8VEC 列の半径検索（`WHERE v <-> $1 < r ORDER BY id` 等）の `$n` 由来
                 // ダミー値だけを有効なゼロベクトルへ置換して束縛する（実リテラルは Describe でも検証する）。
@@ -15561,7 +15575,24 @@ impl EngineCore {
                 // SQL-30・TASK-214（Issue #930）: ウィンドウ項目を含む広域取得の
                 // Describe 列は `scan_columns` が実行時（`sql::window::
                 // execute_window_scan`）と同じ写像で組み立てる。
-                Ok(Some(crate::sql::describe::scan_columns(&bound, &schema)?))
+                let mut columns = crate::sql::describe::scan_columns(&bound, &schema)?;
+                if let Some(plan) = &seq_plan {
+                    let metas =
+                        crate::sql::const_select::bind_describe(&plan.items, session.udfs())?
+                            .columns();
+                    let empty = crate::sql::exec::QueryResult {
+                        columns,
+                        rows: Vec::new(),
+                    };
+                    columns = crate::sql::sequence_scan::merge(
+                        empty,
+                        metas,
+                        Vec::new(),
+                        &plan.positions,
+                    )?
+                    .columns;
+                }
+                Ok(Some(columns))
             }
             // Issue #929（SQL-29 (c)・TASK-213）: 検索本体（各枝の行走査）は実行せず、
             // 全枝を束縛して型整合検証（§2.2）を行った結果列（左端の枝の列）だけを

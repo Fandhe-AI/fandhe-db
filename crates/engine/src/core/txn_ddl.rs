@@ -1168,6 +1168,15 @@ pub(super) fn check_post_ddl_statement(
         {
             !removed && (!schema_changed || added_only) && !temp_routed
         }
+        // Issue #4280: 投影に `nextval`・`currval` を持つ単一表走査。読み取り（走査）と採番の両方の条件を満たすときだけ受理する。
+        ParsedSql::Statement(stmt @ Statement::Scan(v))
+            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) =>
+        {
+            !removed
+                && (!schema_changed || added_only)
+                && !temp_routed
+                && post_ddl_top_level_read_allowed(session, stmt)
+        }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
             | Statement::SetTimeZone { .. }

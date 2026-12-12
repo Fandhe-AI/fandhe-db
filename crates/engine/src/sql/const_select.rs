@@ -24,7 +24,7 @@ use crate::sql::allowlist::{
     SqlSurfaceError, ValidatedConstSelect,
 };
 use crate::sql::exec::{scalar_cell_for, Cell, ColumnMeta, QueryResult, ResultRow};
-use crate::sql::routine_fold::{FoldMode, Folder, RoutineInvoker};
+use crate::sql::routine_fold::{FoldMode, Folder, RoutineInvoker, SequenceInvoker};
 use crate::sql::udf_call::{
     bind_const_expr, bind_const_projection_expr, bind_projection_expr, classify_integer_literal,
     eval, eval_with_scalars, into_owned_vector, BoundExpr, Expr, ExprType, ExprValue, NumericKind,
@@ -111,7 +111,7 @@ impl BoundConstSelect {
 
 /// 列参照・集計関数を含む式を拒否する（`Expr` の全 variant を網羅し、将来 variant が
 /// 増えたらコンパイルエラーで検査漏れに気付けるようにする）。
-fn reject_non_constant(expr: &Expr) -> Result<(), SqlSurfaceError> {
+pub(crate) fn reject_non_constant(expr: &Expr) -> Result<(), SqlSurfaceError> {
     reject_non_constant_with(expr, false)
 }
 
@@ -941,7 +941,18 @@ fn reject_unsupported_routine_context(
 fn fold_and_bind(
     validated: &ValidatedConstSelect,
     registry: &UdfRegistry,
+    mode: FoldMode<'_>,
+) -> Result<BoundConstSelect, SqlSurfaceError> {
+    fold_and_bind_with(validated, registry, mode, false)
+}
+
+/// [`fold_and_bind`] の本体。`preflighted` が真なら `Run` の事前検証を省く（呼び出し側が
+/// [`preflight_sequences`] を済ませている行ごとの実行用）。
+fn fold_and_bind_with(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
     mut mode: FoldMode<'_>,
+    preflighted: bool,
 ) -> Result<BoundConstSelect, SqlSurfaceError> {
     reject_unsupported_routine_context(validated, registry)?;
     // `WHERE` の中の `nextval`／`currval` は受理しない（投影以外の位置は `0A000`。採番前に全段で拒否する）。
@@ -970,7 +981,7 @@ fn fold_and_bind(
     }
     // 実行（`Run`）の前に式全体の受理可否を畳み込みだけで検証し、拒否する形が 1 つでもあれば
     // 何も採番・起動せずに拒否する（非トランザクションの採番を拒否された文で進めない）。
-    if let FoldMode::Run(invoker) = &mut mode {
+    if let (FoldMode::Run(invoker), false) = (&mut mode, preflighted) {
         // 呼び出しを型付き NULL に置換した式全体を束縛まで済ませ、未定義関数・型不一致も採番前に拒否する。
         // SEQUENCE の名前の解決（不在・種別・修飾 SCHEMA）も同じ段で確認し、後続項目の拒否で先行項目の
         // 採番だけが進まないようにする。
@@ -1053,4 +1064,33 @@ pub(crate) fn run_with_routines(
     }
     let bound = fold_and_bind(validated, registry, FoldMode::Run(invoker))?;
     execute(&bound)
+}
+
+/// `FROM` つき `SELECT` から抜き出した採番項目の事前検証（`sql::sequence_scan`）。名前の形・解決・権限を
+/// 全項目で 1 回だけ確認し、値は消費しない。戻り値の列メタは採番項目の結果列。
+pub(crate) fn preflight_sequences(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
+    invoker: &mut dyn SequenceInvoker,
+) -> Result<BoundConstSelect, SqlSurfaceError> {
+    fold_and_bind(validated, registry, FoldMode::Preflight(invoker))
+}
+
+/// 採番項目 1 行分を起動して評価し、セルを返す。
+/// - 前提: 同じ `validated` で [`preflight_sequences`] が成功済み（解決・権限の再検証を省く）
+/// - エラー: 採番の失敗（`2200H` 等）。払い出し済みの値は戻らない
+pub(crate) fn run_sequence_row(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
+    invoker: &mut dyn RoutineInvoker,
+) -> Result<Vec<Cell>, SqlSurfaceError> {
+    let bound = fold_and_bind_with(validated, registry, FoldMode::Run(invoker), true)?;
+    let mut result = execute(&bound)?;
+    result
+        .rows
+        .pop()
+        .map(|r| r.cells)
+        .ok_or_else(|| SqlSurfaceError::Internal {
+            detail: "sequence row produced no result".to_string(),
+        })
 }
