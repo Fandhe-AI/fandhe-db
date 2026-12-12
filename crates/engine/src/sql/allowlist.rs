@@ -16858,7 +16858,7 @@ impl<'a> Parser<'a> {
             if self.peek_contextual_keyword("COLUMN") {
                 self.advance();
                 let column_name = self.expect_ident()?;
-                reject_reserved_alter_column_name(&column_name)?;
+                reject_reserved_alter_column_name_except_id(&column_name)?;
                 let behavior = self.parse_optional_drop_behavior();
                 return Ok(ParsedAlterTableShape::DropColumn {
                     table_name,
@@ -16886,7 +16886,12 @@ impl<'a> Parser<'a> {
             self.advance();
             self.expect_contextual_keyword("COLUMN")?;
             let column_name = self.expect_ident()?;
-            reject_reserved_alter_column_name(&column_name)?;
+            if !column_name.eq_ignore_ascii_case("id") {
+                reject_reserved_alter_column_name(&column_name)?;
+            } else if !self.alter_column_is_type_change() {
+                // `id` は `TYPE`／`SET DATA TYPE` だけ受理する（採番方式の表の通常列。それ以外は従来どおり）。
+                return Err(reserved_column_error(&column_name));
+            }
             // IDENTITY 列の変更（`ADD GENERATED`・`SET GENERATED`・`DROP IDENTITY`・`RESTART`・
             // `SET <SEQUENCE オプション>`。TABLE-24・Issue #1695）は未対応。黙って `42601` にせず
             // `0A000` で明示する（fail-closed。カタログを見ない判定のため存在オラクルにならない）。
@@ -20287,7 +20292,11 @@ fn check_body_aggregate(
     push_relation(out, &v.table_name);
     v.where_predicates
         .iter()
-        .try_for_each(|p| check_body_pred(p, lookup, policy, out))
+        .try_for_each(|p| check_body_pred(p, lookup, policy, out))?;
+    // `FILTER` 内の副問い合わせの表も依存先に含める（Issue #3645）。列挙できない形は作成を拒否せず、
+    // 集められた分だけを足す（実行は常に `42601` で失敗するため、依存を欠いても結果は変わらない）。
+    aggregate_filter_relations(v, out);
+    Ok(())
 }
 
 /// 集合演算の全枝（`Branch`／`LimitedBranch`／`AggregateBranch`）へ同じ形状検査を
@@ -21042,7 +21051,7 @@ pub(crate) enum StoredBodyRelations {
 /// （`UnlistedFilterSubquery`）は、呼び出し側が固定のエラーで拒否する。カタログは引かない。
 /// 別名・列数などの意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の
 /// 本文は `Err`（呼び出し側は `CorruptSchema` にする）。作成・依存記録が使う構造検証の `relations` が辿らない、集計項目の
-/// `FILTER (WHERE ...)` 内の副問い合わせの表は、検証済みの AST から別に集めて加える（共有の `relations` は変えない）。
+/// `FILTER (WHERE ...)` 内の副問い合わせの表は、検証済みの AST から別に集めて加える（共有の `relations` にも同じ表が入る）。
 pub(crate) fn stored_view_body_relations(
     tokens: &[Token],
 ) -> Result<StoredBodyRelations, SqlSurfaceError> {
@@ -21124,9 +21133,8 @@ fn lateral_deferred_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlS
 /// 構造検証の `check_body_aggregate` は主表と外側の `WHERE` だけを辿るが、実行時（`sql::subquery::
 /// resolve_aggregate_item_filters` → `execute_inner_query`）は `FILTER` 内の副問い合わせを
 /// `validate_sql_tokens_with_subquery_ctx_limits` で検証し、単一表の走査（`Statement::Scan`）・集計
-/// （`Statement::Aggregate`）だけを実行する（それ以外は `42601`）。抽出は同じ検証・同じ形に合わせる。作成時に `FILTER` 内の
-/// 副問い合わせを受理するのは単独の集計形（`Statement::Aggregate`）だけで、集合演算の集計枝は `subquery_ctx` を持たず
-/// `42601` で拒否される（実 SQL で確認済み）ため、集合演算の枝は辿らない。
+/// （`Statement::Aggregate`）だけを実行する（それ以外は `42601`）。抽出は同じ検証・同じ形に合わせる。共有の `relations`
+/// は `check_body_aggregate` が同じ関数で集める。ここは完全性の判定（列挙できない形の検出）にも使う。
 fn collect_aggregate_filter_relations(stmt: &Statement, out: &mut Vec<String>) -> bool {
     match stmt {
         Statement::Aggregate(v) => aggregate_filter_relations(v, out),
@@ -21135,22 +21143,30 @@ fn collect_aggregate_filter_relations(stmt: &Statement, out: &mut Vec<String>) -
 }
 
 fn aggregate_filter_relations(v: &ValidatedAggregate, out: &mut Vec<String>) -> bool {
-    v.items.iter().all(|item| match item {
-        AggregateSelectItem::Aggregate(agg) => {
-            agg.filter.iter().all(|p| filter_pred_relations(p, out))
-        }
-        _ => true,
-    })
+    let preds = v.items.iter().flat_map(|item| match item {
+        AggregateSelectItem::Aggregate(agg) => agg.filter.iter(),
+        _ => [].iter(),
+    });
+    visit_all_filter_preds(preds, out)
+}
+
+/// 全述語を短絡せず訪問し、全て列挙できたときだけ `true`（列挙できない葉があっても後続の表を取りこぼさない）。
+fn visit_all_filter_preds<'a>(
+    preds: impl Iterator<Item = &'a WherePredicate>,
+    out: &mut Vec<String>,
+) -> bool {
+    let mut complete = true;
+    for p in preds {
+        complete &= filter_pred_relations(p, out);
+    }
+    complete
 }
 
 fn filter_pred_relations(pred: &WherePredicate, out: &mut Vec<String>) -> bool {
     use crate::sql::subquery::InnerScanIntent;
     match pred {
         WherePredicate::Not(inner) => filter_pred_relations(inner, out),
-        WherePredicate::Or(branches) => branches
-            .iter()
-            .flatten()
-            .all(|leaf| filter_pred_relations(leaf, out)),
+        WherePredicate::Or(branches) => visit_all_filter_preds(branches.iter().flatten(), out),
         // 述語の用途ごとの内側の用途は、実行側（`sql::subquery` の `resolve_*`）と同じ対応にする。
         WherePredicate::InSubquery {
             inner_tokens,
@@ -21198,7 +21214,7 @@ fn inner_subquery_relations(
         _ => return false,
     };
     push_relation(out, table);
-    preds.iter().all(|p| filter_pred_relations(p, out))
+    visit_all_filter_preds(preds.iter(), out)
 }
 
 /// [`ValidatedCreateMaterializedView`] の構造検証本体（`core.rs::parse_tokens` から呼ばれる。
@@ -22788,6 +22804,13 @@ impl Parser<'_> {
         }
     }
 
+    /// `ALTER COLUMN <col>` の直後が `TYPE` または `SET DATA TYPE` か（トークンは消費しない）。
+    fn alter_column_is_type_change(&self) -> bool {
+        self.peek_contextual_keyword("TYPE")
+            || (self.peek_contextual_keyword("SET")
+                && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("DATA")))
+    }
+
     /// `ALTER COLUMN <col>` 直後が IDENTITY 列の操作（`ADD GENERATED`／`SET GENERATED`／
     /// `DROP IDENTITY`／`RESTART`／`SET {INCREMENT|START|MINVALUE|MAXVALUE|CYCLE|NO ...}`）か
     /// 判定する（消費しない。TABLE-24・Issue #1695）。
@@ -23255,11 +23278,6 @@ impl ValidatedSequenceFunction {
             self.kind,
             SequenceFnKind::Setval { .. } | SequenceFnKind::Nextval { .. }
         )
-    }
-
-    /// `nextval` か（PL/pgSQL 本体の拒否文言の分岐用）。
-    pub(crate) fn is_nextval(&self) -> bool {
-        matches!(self.kind, SequenceFnKind::Nextval { .. })
     }
 
     /// 結果列名（別名があれば別名、無ければ関数名）。
@@ -23900,8 +23918,9 @@ impl<'a> Parser<'a> {
         }
         match self.advance() {
             // 引用付き `"true"`／`"false"` は列名（従来経路。Issue #1526・PR #2297 指摘）。
-            Some(Token::Ident(name)) | Some(Token::QuotedBoolWord(name)) => {
-                Ok(ColumnRef::unqualified(name.clone()))
+            Some(Token::Ident(name)) => Ok(ColumnRef::unqualified(name.clone())),
+            Some(Token::QuotedBoolWord(name)) => {
+                Ok(ColumnRef::unqualified_quoted_bool_word(name.clone()))
             }
             Some(Token::QualifiedIdent { qualifier, name }) => {
                 Ok(ColumnRef::qualified(qualifier.clone(), name.clone()))
@@ -33110,14 +33129,22 @@ pub(crate) fn validate_truncate_tokens(
     })
 }
 
-/// `DROP COLUMN`／`ALTER COLUMN TYPE` の対象列名が予約列名（`id`／`tenant_id`／
+/// `DROP COLUMN`／`ALTER COLUMN` の対象列名が予約列名（`id`／`tenant_id`／
 /// `visibility`／`check`／`constraint`。ASCII 大文字小文字無視）なら `42601`
 /// （Issue #1167）。`ADD COLUMN` と同じ判定で、カタログを照会しないため権限
 /// ゲートより前に置いても存在オラクルにならない。engine 側の保護列判定
 /// （`ProtectedColumn`）は大文字小文字を区別するため、表層で吸収する。
 fn reject_reserved_alter_column_name(column_name: &str) -> Result<(), SqlSurfaceError> {
-    if column_name.eq_ignore_ascii_case("id")
-        || column_name.eq_ignore_ascii_case("tenant_id")
+    if column_name.eq_ignore_ascii_case("id") {
+        return Err(reserved_column_error(column_name));
+    }
+    reject_reserved_alter_column_name_except_id(column_name)
+}
+
+/// [`reject_reserved_alter_column_name`] から `id` を除いた版。`id` が疑似列かは表の方式で決まるため、
+/// 判定は実行段（`sql::ddl`）とカタログ層が行う。
+fn reject_reserved_alter_column_name_except_id(column_name: &str) -> Result<(), SqlSurfaceError> {
+    if column_name.eq_ignore_ascii_case("tenant_id")
         || column_name.eq_ignore_ascii_case("visibility")
         || column_name.eq_ignore_ascii_case("check")
         || column_name.eq_ignore_ascii_case("constraint")
@@ -33129,21 +33156,24 @@ fn reject_reserved_alter_column_name(column_name: &str) -> Result<(), SqlSurface
     Ok(())
 }
 
+fn reserved_column_error(column_name: &str) -> SqlSurfaceError {
+    SqlSurfaceError::unsupported(format!("column name {column_name:?} is reserved"))
+}
+
 /// `RENAME COLUMN` の改名元・改名先が予約名なら拒否する（Issue #1619）。内部列
-/// （`id`／`tenant_id`／`visibility`。ASCII 大文字小文字無視）は TABLE-38 に従い
+/// （`tenant_id`／`visibility`。ASCII 大文字小文字無視。`id` は表の方式で実行段が判定する）は TABLE-38 に従い
 /// `42703`（利用者列としては存在しない扱い）、キーワード衝突名（`check`／
 /// `constraint`）は `42601`。カタログを照会しないため権限ゲートより前に置いても
 /// 存在オラクルにならない。
 fn reject_reserved_rename_column_name(column_name: &str) -> Result<(), SqlSurfaceError> {
-    if column_name.eq_ignore_ascii_case("id")
-        || column_name.eq_ignore_ascii_case("tenant_id")
+    if column_name.eq_ignore_ascii_case("tenant_id")
         || column_name.eq_ignore_ascii_case("visibility")
     {
         return Err(SqlSurfaceError::UndefinedColumn {
             name: column_name.to_string(),
         });
     }
-    reject_reserved_alter_column_name(column_name)
+    reject_reserved_alter_column_name_except_id(column_name)
 }
 
 /// `ALTER TABLE` 文（`ADD COLUMN`／`ADD [CONSTRAINT] UNIQUE`／
@@ -48998,7 +49028,7 @@ mod sequence_function_tests {
         let v = parse("select NEXTVAL('s') as x;").unwrap();
         assert_eq!(v.kind, SequenceFnKind::Nextval { name: "s".into() });
         assert_eq!(v.column_name(), "x");
-        assert!(v.writes() && v.is_nextval());
+        assert!(v.writes());
         assert_eq!(
             parse("SELECT nextval('s')").unwrap().column_name(),
             "nextval"

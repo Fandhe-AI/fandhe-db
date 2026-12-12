@@ -1832,7 +1832,6 @@ fn allocated_self_reference_and_empty_parent_add_constraint() {
 }
 
 /// 採番方式の親・子の id 参照 FK を持つ表の `ALTER COLUMN TYPE`・`RENAME COLUMN` の追随（Issue #3181）。
-// tracked: #4209
 #[test]
 fn allocated_id_reference_follows_alter_type_and_rename() {
     let (core, _g) = new_core("t23-fk-id-alter-follow");
@@ -1878,11 +1877,21 @@ fn allocated_id_reference_follows_alter_type_and_rename() {
         ),
         "42804"
     );
-    // 親の `id` 列の型変更・改名は SQL 構文段が予約名として 42601／42703 で拒否する
-    // （カタログを見ない存在オラクル対策。採番方式の `id` への緩和は #4209）。
+    // 採番方式の親の `id` は通常の列で、子が参照する列の型を TEXT へ変えても FK の型不一致で拒否される。
     assert_eq!(
         code_of(&core, &alice, "ALTER TABLE users ALTER COLUMN id TYPE TEXT"),
-        "42601"
+        "42804"
+    );
+    // 親の `id` の改名は FK に追随する（依存拒否が効き続ける）。
+    assert!(code_of(&core, &alice, "ALTER TABLE users RENAME COLUMN id TO uid").starts_with("ok"));
+    assert_eq!(code_of(&core, &alice, "DROP TABLE users"), "2BP01");
+    assert_eq!(
+        code_of(
+            &core,
+            &alice,
+            "INSERT INTO posts (author, body) VALUES (9, 'y')"
+        ),
+        "23503"
     );
     // 参照元列の改名は FK に追随し、改名後も FK 宣言は残る（依存拒否が効く）。
     assert!(code_of(

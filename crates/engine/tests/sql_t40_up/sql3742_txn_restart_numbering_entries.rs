@@ -7,9 +7,9 @@
 //! 「絶対値のみ」は、RESTART 自体を巻き戻す流れ（ROLLBACK・RESTART 前の savepoint への `ROLLBACK TO`）で、比べる世界が無い。
 //! 入口は簡易 `INSERT`・拡張クエリの Execute・簡易クエリの `COPY FROM STDIN` の全部に掛ける。
 //!
-//! COPY の `DEFAULT nextval` の列の省略は、RESTART の有無によらず（autocommit でも）`0A000` の機能未対応のまま
-//! （受理は #3762）なので、拒否そのものと値を消費しないことを固定し、実際に採番する COPY は移行済み表の `id` 省略
-//! （Issue #1700）とトリガ本体の `nextval` で固定する。`DO` は DDL を積んだ Tx では固定文言の `0A000` のまま（#3533）。
+//! COPY の `DEFAULT nextval` の列の省略は #3762 で受理され、RESTART の値から行の順に採番する（世界の比較で固定する）。
+//! 移行済み表の `id` 省略（Issue #1700）とトリガ本体の `nextval` も COPY で採番する。`DO` は DDL を積んだ Tx では
+//! 固定文言の `0A000` のまま（#3533）。
 
 use engine::core::EngineCore;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -566,28 +566,20 @@ fn migrated_id_copy_rolled_back_leaves_the_shared_position() {
     assert_eq!(auto_next(&core, "alice", "items_id_seq"), 11);
 }
 
-/// `DEFAULT nextval` の列を省いた COPY は、autocommit・DDL の無い Tx・RESTART 済みの Tx のどれでも同じ SQLSTATE と文言で
-/// 拒否され、値を 1 つも消費しない（次は 13 のまま）。autocommit でも拒否する機能未対応で、受理は #3762。
-// tracked: #3762
+/// `DEFAULT nextval` の列を省いた COPY は、RESTART を同じ Tx に積んだ世界と、RESTART を先に確定して DDL の無い Tx で流した
+/// 世界で同じ値（RESTART の値から行の順）を採番して受理する（受理は #3762。他の形は `sql3762_*`）。
 #[test]
-fn copy_omitting_a_default_nextval_column_stays_rejected_and_consumes_nothing() {
-    let (core, _g) = world("sql3742-copy-default", Timing::BeforeRow, Body::Explicit);
-    auto_ok(
-        &core,
-        "alice",
-        "CREATE TABLE cd (id BIGINT PRIMARY KEY, n BIGINT DEFAULT nextval('s'))",
-    );
-    let mut messages = Vec::new();
-    for shape in ["autocommit", "plain_tx", "restarted_tx"] {
-        let mut session = bound_session();
-        let mut txn = core.new_session_transaction();
-        if shape != "autocommit" {
-            tx_ok(&core, &mut session, &mut txn, "BEGIN");
-        }
-        if shape == "restarted_tx" {
-            tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
-        }
-        let err = copy_stmt_as(
+fn copy_omitting_a_default_nextval_column_numbers_from_the_restart_value() {
+    let mut worlds = Vec::new();
+    for restart_in_tx in [true, false] {
+        let (core, _g) = world("sql3742-copy-default", Timing::BeforeRow, Body::Explicit);
+        auto_ok(
+            &core,
+            "alice",
+            "CREATE TABLE cd (id BIGINT PRIMARY KEY, n BIGINT DEFAULT nextval('s'))",
+        );
+        let (mut session, mut txn) = open_txn(&core, restart_in_tx, &["ALTER SEQUENCE s RESTART"]);
+        let rows = copy_stmt_as(
             &core,
             "alice",
             &mut session,
@@ -595,22 +587,22 @@ fn copy_omitting_a_default_nextval_column_stays_rejected_and_consumes_nothing() 
             "COPY cd (id) FROM STDIN",
             b"1\n2\n",
         )
-        .expect_err(shape);
-        assert_eq!(err.wire_code(), "0A000", "{shape}");
-        messages.push(err.to_string());
-        if shape != "autocommit" {
-            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-        }
+        .expect("copy");
+        assert_eq!(rows, 2);
+        let sql = "SELECT n FROM cd ORDER BY id";
+        let ns: Vec<i64> = match tx_ok(&core, &mut session, &mut txn, sql) {
+            SqlOutcome::Query(r) => r
+                .rows
+                .iter()
+                .map(|row| int_cell(row.cells.first()))
+                .collect(),
+            other => panic!("{sql}: unexpected outcome {other:?}"),
+        };
+        tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        worlds.push((ns, auto_next(&core, "alice", "s")));
     }
-    assert!(
-        messages.windows(2).all(|w| w[0] == w[1]),
-        "the rejection text must not depend on the transaction shape: {messages:?}"
-    );
-    assert_eq!(
-        messages[0],
-        "feature not supported: nextval and currval are not supported in this context"
-    );
-    assert_eq!(auto_next(&core, "alice", "s"), 13);
+    assert_eq!(worlds[0], worlds[1], "world A and B must agree");
+    assert_eq!(worlds[0], (vec![10, 11], 12));
 }
 
 // ---------------------------------------------------------------------------
@@ -685,29 +677,27 @@ fn do_block_in_a_plain_txn_numbers_from_the_shared_position() {
     }
 }
 
-/// トリガ本体の式位置の `nextval`・`setval`（`x := nextval`・`SELECT nextval INTO`・`PERFORM nextval`・`PERFORM setval`）は、
-/// RESTART を積んだ Tx でも autocommit でも固定文言の `0A000` で拒否され、採番を消費しない（受理は #3763）。
-// tracked: #3763
+/// トリガ本体の単独形の `nextval`・`setval`（`x := nextval`・`SELECT nextval INTO`・`PERFORM nextval`・`PERFORM setval`。
+/// Issue #3763）は、RESTART を積んだ Tx でも autocommit で確定済みの RESTART でも受理される。ROLLBACK 後の次の値は
+/// PG と同じ位置（払い出し・`setval` は巻き戻らない。同じ Tx の RESTART 自体は巻き戻る）になる。
 #[test]
-fn trigger_body_expression_nextval_and_setval_stay_unsupported() {
-    const NEXTVAL_TEXT: &str =
-        "feature not supported: nextval and currval are not supported in this context";
+fn trigger_body_standalone_nextval_and_setval_are_accepted() {
+    // (本体, RESTART を同じ Tx に積んだ世界 A の ROLLBACK 後の次の値, RESTART を確定済みの世界 B の同じ値)
     let bodies = [
         (
             "DECLARE x BIGINT; BEGIN x := nextval('s'); RETURN NEW; END",
-            NEXTVAL_TEXT,
+            13,
+            11,
         ),
         (
             "DECLARE x BIGINT; BEGIN SELECT nextval('s') INTO x; RETURN NEW; END",
-            NEXTVAL_TEXT,
+            13,
+            11,
         ),
-        ("BEGIN PERFORM nextval('s'); RETURN NEW; END", NEXTVAL_TEXT),
-        (
-            "BEGIN PERFORM setval('s', 50); RETURN NEW; END",
-            "feature not supported: this statement is not supported inside a PL/pgSQL body",
-        ),
+        ("BEGIN PERFORM nextval('s'); RETURN NEW; END", 13, 11),
+        ("BEGIN PERFORM setval('s', 50); RETURN NEW; END", 13, 51),
     ];
-    for (body, text) in bodies {
+    for (body, a_next, b_next) in bodies {
         for restarted in [false, true] {
             let (core, _g) = world("sql3742-body-expr", Timing::BeforeRow, Body::Explicit);
             auto_ok(&core, "alice", "DROP TRIGGER trg ON app.tt");
@@ -722,18 +712,14 @@ fn trigger_body_expression_nextval_and_setval_stay_unsupported() {
                 "CREATE TRIGGER trg2 BEFORE INSERT ON app.tt FOR EACH ROW EXECUTE FUNCTION trg2()",
             );
             let (mut session, mut txn) = open_txn(&core, restarted, &["ALTER SEQUENCE s RESTART"]);
-            let err = fire(&core, &mut session, &mut txn, Entry::Insert, &[1])
-                .expect_err("expression nextval in a trigger body");
-            assert_eq!(err.0, "0A000", "{body} restarted={restarted}");
-            assert_eq!(err.1, text, "{body} restarted={restarted}");
+            fire(&core, &mut session, &mut txn, Entry::Insert, &[1])
+                .unwrap_or_else(|e| panic!("{body} restarted={restarted}: {e:?}"));
             tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-            // 世界 B（`restarted = false`）は RESTART を autocommit で確定済みなので START の 10、世界 A は ROLLBACK で 13。
             assert_eq!(
                 auto_next(&core, "alice", "s"),
-                if restarted { 13 } else { 10 },
-                "{body} restarted={restarted}: the rejection must not consume or move the sequence"
+                if restarted { a_next } else { b_next },
+                "{body} restarted={restarted}"
             );
-            assert_eq!(audit_ns(&core, &mut ddl_session()), Vec::<i64>::new());
         }
     }
 }

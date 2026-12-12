@@ -179,14 +179,14 @@ impl EngineCore {
     }
 
     /// 振り分け先の入口。`stmt` が `stmt.event()` の INSTEAD OF トリガを持つビューへの書き込みであることは
-    /// 呼び出し元が確認済み。戻り値の第 2 要素はトリガ本体が書いた表（明示 Tx の `mark_written` 用）。
+    /// 呼び出し元が確認済み。戻り値の第 2 要素はトリガ本体が書いた表（明示 Tx の `mark_written` 用）、第 3 要素は採番状態を書いたか。
     pub(super) fn execute_view_instead_of(
         &self,
         mode: InsteadOfMode<'_>,
         ctx: &PolicyContext,
         session: &mut SessionState,
         stmt: InsteadOfStmt<'_>,
-    ) -> Result<(SqlOutcome, Vec<String>), SqlSurfaceError> {
+    ) -> Result<(SqlOutcome, Vec<String>, bool), SqlSurfaceError> {
         Self::reject_unsupported_instead_of_form(&stmt)?;
         let view_key = stmt.view_name().to_string();
         let recheck = crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
@@ -211,9 +211,9 @@ impl EngineCore {
                 // 照会失敗も拒否側。fail-closed）。要求ビットは書き込み権限のみ（OLD 行の内部取得は SELECT を要求しない）。
                 Self::recheck_view_write_privilege(recheck.as_ref(), &write_txn, &view_key)?;
                 let schema = self.instead_of_view_schema(session, &view_key)?;
-                let (outcome, tables) = self
+                let (outcome, tables, seq_written) = self
                     .run_instead_of(&write_txn, false, ctx, session, &stmt, &view_key, &schema)?;
-                if tables.is_empty() {
+                if tables.is_empty() && !seq_written {
                     // 何も書いていない（全行が `NULL` 返却・0 行）。commit せず abort で閉じる。
                     drop(write_txn);
                 } else {
@@ -222,7 +222,7 @@ impl EngineCore {
                         .map_err(crate::catalog::convert_storage_error)
                         .map_err(instead_of_catalog_error)?;
                 }
-                Ok((outcome, tables))
+                Ok((outcome, tables, seq_written))
             }
             InsteadOfMode::InTxn(write_txn) => {
                 Self::recheck_view_write_privilege(recheck.as_ref(), write_txn, &view_key)?;
@@ -317,7 +317,7 @@ impl EngineCore {
         stmt: &InsteadOfStmt<'_>,
         view_key: &str,
         schema: &TableSchema,
-    ) -> Result<(SqlOutcome, Vec<String>), SqlSurfaceError> {
+    ) -> Result<(SqlOutcome, Vec<String>, bool), SqlSurfaceError> {
         let runtime = self.trigger_runtime.bind(self);
         // 計画は書き込み txn の中で 1 回だけ読む（文の開始時に同じ txn から決める。D5）。ここで空なら、
         // 振り分けの判定後にトリガが DROP された競合なので、再試行を促す（`55P03`）。
@@ -463,7 +463,7 @@ impl EngineCore {
                 .map_err(crate::sql::exec::map_insert_write_error)?;
             }
         }
-        Ok((outcome, written))
+        Ok((outcome, written, writes.wrote_sequence()))
     }
 
     /// INSERT の `VALUES` を合成スキーマへ束縛し、行値（`schema.columns` と同じ幅・順）の列にする。行数は

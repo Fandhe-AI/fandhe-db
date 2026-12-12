@@ -33,7 +33,7 @@ use crate::sql::parser::{AggregateInput, AggregateTarget, BoundAggregateItem};
 use crate::sql::relation::{BindingScope, ColumnRef, ColumnSlot, TableRef};
 use crate::sql::udf_call::{BinOp, UdfRegistry};
 
-use super::on_split::classify_on;
+use super::on_split::{classify_on, is_constant_true_on};
 use super::using::{
     bind_using_step, natural_using_names, relation_columns, slot_type, JoinScope, MergedColumn,
     VisibleCol,
@@ -998,36 +998,40 @@ pub(super) fn build_plan<'a>(
                 visible.extend(relation_columns(new_rel, new_schema));
                 let step_scope =
                     JoinScope::new(step_base, merged.clone(), visible.clone(), has_using);
-                // ON の AND 連鎖を結合キーと残余述語へ分解する（Issue #1829・SQL-60 ポインタ）。
-                // 列解決エラーは分類より前に確定する。
-                let split = classify_on(on, &step_scope, new_rel)?;
-                if split.keys.is_empty() && step.kind == JoinKind::Full {
-                    // Issue #1838（D11）: キー無し FULL はここでは拒否せず、束縛をすべて終えた後
-                    // （WHERE の外部結合簡約の後）で `0A000` か従来の `42601` を決める。
-                    keyless_full_on.push(k);
-                }
-                // Issue #1839: キー無しの非 FULL 段は拒否せず NLJ へ流す。ON には葉が 1 個以上あるため
-                // キー無しは常に ON 残余ありで、`exec::join_step` が NLJ を選ぶ（D1）。
-                keys.reserve(split.keys.len());
-                for (acc, new) in &split.keys {
-                    let acc_class = key_class(acc.column_type())?;
-                    let new_class = key_class(new.column_type())?;
-                    if acc_class != new_class {
-                        return Err(SqlSurfaceError::datatype_mismatch(
-                            "JOIN key type mismatch between the two sides",
-                        ));
+                // ON が定数の真の段は直積の段（`Cross`）と同じ形にする（キー・残余は空）。
+                // FULL もキー無し FULL の拒否（#1838）には入れない。
+                if !is_constant_true_on(on, &step_scope)? {
+                    // ON の AND 連鎖を結合キーと残余述語へ分解する（Issue #1829・SQL-60 ポインタ）。
+                    // 列解決エラーは分類より前に確定する。
+                    let split = classify_on(on, &step_scope, new_rel)?;
+                    if split.keys.is_empty() && step.kind == JoinKind::Full {
+                        // Issue #1838（D11）: キー無し FULL はここでは拒否せず、束縛をすべて終えた後
+                        // （WHERE の外部結合簡約の後）で `0A000` か従来の `42601` を決める。
+                        keyless_full_on.push(k);
                     }
-                    let acc_col = b.col_from(acc.relation(), acc.slot(), acc.column_type())?;
-                    let new_col = b.col_from(new.relation(), new.slot(), new.column_type())?;
-                    keys.push(StepKey {
-                        acc_rel: acc_col.rel,
-                        acc_pos: acc_col.pos,
-                        new_pos: new_col.pos,
-                        class: acc_class,
-                    });
+                    // Issue #1839: キー無しの非 FULL 段は拒否せず NLJ へ流す。ON には葉が 1 個以上あるため
+                    // キー無しは常に ON 残余ありで、`exec::join_step` が NLJ を選ぶ（D1）。
+                    keys.reserve(split.keys.len());
+                    for (acc, new) in &split.keys {
+                        let acc_class = key_class(acc.column_type())?;
+                        let new_class = key_class(new.column_type())?;
+                        if acc_class != new_class {
+                            return Err(SqlSurfaceError::datatype_mismatch(
+                                "JOIN key type mismatch between the two sides",
+                            ));
+                        }
+                        let acc_col = b.col_from(acc.relation(), acc.slot(), acc.column_type())?;
+                        let new_col = b.col_from(new.relation(), new.slot(), new.column_type())?;
+                        keys.push(StepKey {
+                            acc_rel: acc_col.rel,
+                            acc_pos: acc_col.pos,
+                            new_pos: new_col.pos,
+                            class: acc_class,
+                        });
+                    }
+                    // 残余述語は一致条件として段のスコープで束縛する（Issue #1830）。
+                    on_res = bind_on_residuals(&mut b, step_scope, &split, udfs)?;
                 }
-                // 残余述語は一致条件として段のスコープで束縛する（Issue #1830）。
-                on_res = bind_on_residuals(&mut b, step_scope, &split, udfs)?;
             }
             JoinCondition::Cross => {
                 // CROSS JOIN（Issue #1831）: 条件なしの直積。右 relation の全列を可視列へ足すだけで、

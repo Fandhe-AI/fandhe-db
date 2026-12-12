@@ -930,17 +930,35 @@ pub enum AlterTableAction {
     },
 }
 
-/// 疑似列 `id` を持つ表（従来方式・移行済み）への `id` 列の追加を 42601 で拒否する。
+/// 疑似列 `id` を持つ表（従来方式・移行済み）への `id` 列の追加・削除・型変更を 42601 で拒否する。
 /// - 前提: DDL 権限ゲートと表の存在確認の後に呼ぶ（行識別方式は権限を持つ主体にだけ見える）
-/// - 文言: 固定（値・テナントを含めない）。`IF NOT EXISTS` の skip より前に判定する
+/// - 文言: 固定（値・テナントを含めない）。`IF NOT EXISTS` の skip・型の解決より前に判定する
 fn reject_pseudo_id_column(
     schema: &crate::catalog::TableSchema,
     column_name: &str,
 ) -> Result<(), SqlSurfaceError> {
     if schema.has_pseudo_id() && column_name.eq_ignore_ascii_case("id") {
-        return Err(SqlSurfaceError::unsupported(
-            "column name \"id\" is reserved",
-        ));
+        return Err(SqlSurfaceError::unsupported(format!(
+            "column name {column_name:?} is reserved"
+        )));
+    }
+    Ok(())
+}
+
+/// 疑似列 `id` を持つ表の `RENAME COLUMN` で、改名元・改名先の `id` を 42703 で拒否する（改名元を先に判定）。
+fn reject_pseudo_id_rename(
+    schema: &crate::catalog::TableSchema,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), SqlSurfaceError> {
+    if schema.has_pseudo_id() {
+        for name in [old_name, new_name] {
+            if name.eq_ignore_ascii_case("id") {
+                return Err(SqlSurfaceError::UndefinedColumn {
+                    name: name.to_string(),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -2073,7 +2091,8 @@ fn execute_constraint_alter_in_txn(
             )
         }
         ValidatedAlterTable::RenameColumn(stmt) => {
-            schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
+            let schema = schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
+            reject_pseudo_id_rename(&schema, &stmt.column_name, &stmt.new_column_name)?;
             Storage::alter_table_in_shared_txn_with_notes(write_txn, &stmt.table_name, |txn| {
                 let notes = Storage::alter_table_rename_column_in_txn(
                     txn,
@@ -2128,6 +2147,7 @@ fn execute_constraint_alter_in_txn(
         }
         ValidatedAlterTable::AlterColumnType(stmt) => {
             let schema = schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
+            reject_pseudo_id_column(&schema, &stmt.column_name)?;
             // 別名と ENUM の衝突判定は write txn 上で行う（同じ Tx で `DROP TYPE` した型を見落とさない）。
             let target =
                 resolve_alter_target_type(storage, &stmt.column_type, limits, Some(write_txn))?;
@@ -2327,8 +2347,11 @@ fn apply_alter_action_in_txn(
         }
         ValidatedAlterTable::DropColumn(stmt) => {
             let map = map_drop_alter_column_error;
-            Storage::validate_alter_column_target(table_name, &stmt.column_name)
+            Storage::validate_alter_column_target_except_id(table_name, &stmt.column_name)
                 .map_err(|e| alter_in_txn_error(e, map))?;
+            let schema = get_table_schema_in_txn_impl(txn, table_name, false)
+                .map_err(|e| alter_in_txn_error(e, map))?;
+            reject_pseudo_id_column(&schema, &stmt.column_name).map_err(AlterCheckError::Sql)?;
             // 所有 SEQUENCE は削除せず、列名だけ記録する（全アクション適用後に呼び出し元が一括処理）。
             // `CASCADE` で連鎖削除した生成列も記録する（Issue #3331）。
             let (_, cascaded) = Storage::alter_table_drop_column_with_behavior_in_txn(
@@ -2655,7 +2678,8 @@ pub(crate) fn execute_alter_table_drop_column(
     storage: &Storage,
     stmt: &ValidatedAlterTableDropColumn,
 ) -> Result<AlterTableOutcome, SqlSurfaceError> {
-    ensure_table_exists(storage, &stmt.table_name)?;
+    let schema = table_schema_or_missing(storage, &stmt.table_name)?;
+    reject_pseudo_id_column(&schema, &stmt.column_name)?;
     storage
         .alter_table_drop_column_with_behavior(&stmt.table_name, &stmt.column_name, stmt.behavior)
         .map_err(|e| match e {
@@ -2683,7 +2707,8 @@ pub(crate) fn execute_alter_table_rename_column(
     storage: &Storage,
     stmt: &ValidatedAlterTableRenameColumn,
 ) -> Result<AlterTableOutcome, SqlSurfaceError> {
-    ensure_table_exists(storage, &stmt.table_name)?;
+    let schema = table_schema_or_missing(storage, &stmt.table_name)?;
+    reject_pseudo_id_rename(&schema, &stmt.column_name, &stmt.new_column_name)?;
     storage
         .alter_table_rename_column(&stmt.table_name, &stmt.column_name, &stmt.new_column_name)
         .map_err(|e| match e {
@@ -2922,7 +2947,8 @@ pub(crate) fn execute_alter_table_alter_column_type(
     stmt: &ValidatedAlterTableAlterColumnType,
     limits: &SchemaLimits,
 ) -> Result<AlterTableOutcome, SqlSurfaceError> {
-    ensure_table_exists(storage, &stmt.table_name)?;
+    let schema = table_schema_or_missing(storage, &stmt.table_name)?;
+    reject_pseudo_id_column(&schema, &stmt.column_name)?;
     let target = resolve_alter_target_type(storage, &stmt.column_type, limits, None)?;
     check_column_collation(&target, stmt.collation)?;
     precheck_alter_type_conversion(storage, stmt, &target)?;
@@ -3264,8 +3290,16 @@ fn check_column_collation(
 /// 対象テーブルの存在確認（不在なら `42P01`／`42809`）。読み出し失敗は
 /// [`map_drop_alter_column_error`] で fail-closed に写す。
 fn ensure_table_exists(storage: &Storage, table_name: &str) -> Result<(), SqlSurfaceError> {
+    table_schema_or_missing(storage, table_name).map(|_| ())
+}
+
+/// [`ensure_table_exists`] と同じ判定で、存在すればスキーマを返す。
+fn table_schema_or_missing(
+    storage: &Storage,
+    table_name: &str,
+) -> Result<TableSchema, SqlSurfaceError> {
     match storage.get_table_schema(table_name) {
-        Ok(_) => Ok(()),
+        Ok(schema) => Ok(schema),
         Err(CatalogError::TableNotFound(_)) => Err(undefined_table_or_view(storage, table_name)),
         Err(other) => Err(map_drop_alter_column_error(other)),
     }
@@ -5657,6 +5691,11 @@ mod tests {
                 let shown = map(make()).to_string();
                 assert!(!shown.contains("#7."), "{shown}");
             }
+        }
+        // 依存オブジェクトの名前は応答に出さない（固定文言）。
+        for (_, map) in maps {
+            let shown = map(CatalogError::DependentViewsExist("secret_dep_mv".into())).to_string();
+            assert!(!shown.contains("secret_dep_mv"), "{shown}");
         }
         for (map_name, map) in maps {
             for (variant, make, code) in user_reachable {

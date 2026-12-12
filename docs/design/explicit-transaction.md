@@ -2307,7 +2307,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **意味論（#3702 と同じ。Issue の言い回しとの差）**: RESTART より後の savepoint へ戻しても採番は戻らない（行・状態は戻り、カーソルは続く）。RESTART より前へ戻すと
   RESTART ごと取り消され、RESTART 前の現在値の続きになる。RESTART 前に払い出した値は ROLLBACK でも戻らない。他テナントの採番位置は alice の Tx の途中・ROLLBACK・失敗では
   不変で、COMMIT すると public SEQUENCE の RESTART が全テナントへ効き、START から始まる（既存の決定。RESTART を autocommit で行った世界と一致）。alice が払い出した値は漏れない。
-- **COPY の `DEFAULT nextval` 省略は拒否のまま（受理は #3762）**: `DEFAULT nextval` の列（SERIAL・IDENTITY を含む）を省いた COPY は、Tx・RESTART の有無によらず
+- **COPY の `DEFAULT nextval` 省略は拒否のまま（受理は #3762。#3762 で受理済み。`sequence-namespace-and-ledger.md`「Issue #3762 実装記録」）**: `DEFAULT nextval` の列（SERIAL・IDENTITY を含む）を省いた COPY は、Tx・RESTART の有無によらず
   `0A000`（`nextval and currval are not supported in this context`。`sequence-namespace-and-ledger.md` の 8.5・8.6 と #1700 の既存仕様）で、autocommit でも拒否する機能未対応で、受理への変更は
   `src` の挙動変更になり、このテスト Issue の範囲を超える。代わりに (1) 拒否そのもの（autocommit・DDL の無い Tx・RESTART 済みの Tx で SQLSTATE と文言が同一・値を消費しない）、
   (2) 実際に採番する COPY を、移行済み表の `id` 省略（#1700。同じ Tx の `RESTART WITH 100` の後に 100 から始まる）とトリガ本体の `nextval` で固定した。
@@ -2328,7 +2328,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **変異確認**（コミットしない）: Tx カーソルの分岐を外す（15 件が落ちる）、`rollback_sequence_restarts_to` を無効にする（2 件）、COMMIT 後のメモリ上の現在値の破棄を外す（6 件）で、
   新テストが落ちることを確認した。
 - **対象外**: RESTART の無い `ALTER`・`RENAME`・`DROP SEQUENCE` の後の参照は #3693、SCHEMA 配下の SEQUENCE の DDL は #3699、DDL を積んだ Tx の `DO` は意図的な拒否（「#3854 の実装記録」）、拡張クエリの COPY は #3723
-  （wire では DDL を積まない Tx の拡張 COPY だけが既存テストにある。RESTART 済みの Tx の拡張 COPY は固定していない）、COPY の `DEFAULT nextval` の採番の受理は #3762、PL/pgSQL 本体の式位置の `nextval`・`setval` の受理は #3763。
+  （wire では DDL を積まない Tx の拡張 COPY だけが既存テストにある。RESTART 済みの Tx の拡張 COPY は固定していない）、COPY の `DEFAULT nextval` の採番の受理は #3762、PL/pgSQL 本体の単独形の `nextval`・`setval` は受理済み（#3763）。
 
 ## #3737 の実装記録（DDL 済みの Tx の UPDATE・DELETE のトリガを発火させる）
 
@@ -6198,7 +6198,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **構文**: `SELECT nextval('<名>') [AS <別名>] [;]` を `setval`・`lastval` と同じ専用検証器で受理する。テナントの SCHEMA の修飾名（`'s.q'`）は解決器（`rewrite_sequence_name_literals`）が `#<schema_id>.<name>` に直して受理し、SCHEMA が無ければ `3F000`・SEQUENCE が無ければ `42P01`（PG17 と同じ。SCHEMA はテナントごとで、他テナントの SCHEMA は存在しない扱い）。`$n`・`public.`・組み込み SCHEMA・`pg_temp` の修飾・引用付きは `0A000`、識別子規則違反・引数の過不足・数値引数は `42601`、`FROM`・追加項目・演算子は `0A000`。`currval` の単独形・式位置は従来どおり。
 - **実行**: 判定順は解決（不在 `42P01`・他種別 `42809`）→ 権限（USAGE か UPDATE。`42501`）→ セッション件数の事前検査（`54000`）→ 採番（上限到達 `2200H`）→ `currval`・`lastval` の記録。拒否は値を消費する前に返る。autocommit は自前の write txn で採番して commit し、Tx 内は共有 write txn で採番する（RESTART 済み ID は #3702 の Tx カーソル）。
 - **非トランザクション性**: ROLLBACK・`ROLLBACK TO` でメモリ上の現在値は戻らない（PostgreSQL と同じ）。書き込み文として扱うため READ ONLY の Tx は `25006`、wire の autocommit は commit 境界を通る。
-- **PL/pgSQL 本体**: 本体での `nextval` の受理は #3763 の範囲。本体の分類は従来と同じ固定文言の `0A000` を保つ。
+- **PL/pgSQL 本体**: 本体の単独形の `nextval` は受理済み（#3763）。式位置は #4211。
 - **テナント境界**: 定義はカタログ共有で、現在値・`currval`・`lastval` はテナントごと。不在の応答は名前以外が一致する。
 - **PG17 の再照合**: `scripts/pg17_compare.sh` で `serial_identity.scn`・`isolated_forms.scn` を流し、`nextval` の値（`5`・`100`・`501`、`ROLLBACK` 後の `42P01`・`ALTER SEQUENCE RESTART` の取り消し）の記録が PG17 と一致した。両シナリオの他の差は別 Issue の既知の差（`ADD COLUMN serial` など）で本 Issue の範囲外。engine のテストは同じ絶対値で固定した。
 - テスト: engine の `sql3798_select_nextval`・allowlist の単体テスト、wire-server の `wire_sequence_setval::select_nextval_simple_and_extended`。

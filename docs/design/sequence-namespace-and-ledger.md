@@ -535,4 +535,26 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - `$n`（バインドパラメータ）・引用付き識別子は `0A000`。拡張クエリは Parse の段で閉じ、値を消費する前に返る。
 - 数値引数（`nextval(1)`）・引数の過不足・識別子規則違反は `42601`。
 - 未実装の形（`SELECT` の中の `nextval`・`currval` の式位置、`$n`、`currval` の単独形、`public.`・組み込み SCHEMA・`pg_temp` の修飾名。テナントの SCHEMA の修飾名は解決器を通して受理する）の拒否は意図的ではなく暫定で、受理は #4211 で扱う（テストは `tracked: #4211`）。
-- PL/pgSQL 本体での `nextval` は従来と同じ固定文言の `0A000`（受け皿は #3763）。
+- PL/pgSQL 本体の単独形の `nextval`・`setval` は受理済み（#3763）。式位置は #4211。
+
+## Issue #3762 実装記録（COPY の `DEFAULT nextval` の省略。TABLE-24・SQL-80 のポインタ）
+
+§8.5・§8.6・§13.1・§13.3・「補足（Issue #1700）」の「COPY の `DEFAULT nextval` 省略は `0A000`」は #3762 で受理に変わった（履歴として残す）。
+
+- **採番の位置**: 束縛段（`bind_copy_record`）は拒否せず、`DefaultSequence` の印と仮値 `Null` を運ぶ。採番は確定時の書き込み段（`assign_sequence_values`。台帳照合の後）が行の順・列の順に行う。再送の `23505` は値を消費せず、受信中は writer を持たない（#2400）。
+- **文脈と ACL**: セッション入口（`commit_copy_in_txn_in_session`）は印があれば `SequenceScope::enter`（`currval`・`lastval` を更新）。セッションなしの入口（`commit_copy_in`・`commit_copy_in_txn`）はスコープが無いときだけ、`begin_copy` 時の束縛ロール（`CopyInBatch::sequence_acl_role`）を主体にしたセッションなしスコープを張る。主体を `None` に落とすと所有されない SEQUENCE の USAGE/UPDATE 検査を素通しするため。
+- **バイト計上**: 受信時（`bound_insert_byte_len`）も確定時と同じく採番の印 1 つにつき 8 バイトを加える。
+- **失敗時の払い出し（PG17.11 実測との既知の差）**: 払い出した値は戻さない点は PG と同じで、行は残らない。個数はエンジンが「受信段の失敗は 0 個、採番後の失敗は全行分」、PG は「読み取った行ごとに評価」のため次の差が出る。
+
+| 失敗 | PG17 の消費 | エンジンの消費 |
+| ---- | ---- | ---- |
+| k 行目のデータ不正・フィールド数の違い（受信段） | 失敗行より前の行数 | 0 |
+| 4 行中 3 行目の CHECK 違反 | 3 | 4 |
+| UNIQUE 違反・MAXVALUE 超過・ROLLBACK | 行数分（MAXVALUE は上限まで） | 同じ |
+
+対応しない理由: 再送で消費しない不変条件と、受信中に writer を持たない方針（§11.2。失敗経路で値を書く補強 txn は不採用）に反するため。
+
+- **行トリガ**: 複数行 INSERT と同じく全行を採番してから行トリガを発火する。トリガ本体が同じ SEQUENCE を採番する場合、PG の行ごとの交互の順とずれうる（共通の性質。今回は直さない）。
+- **一時表**: `DEFAULT nextval` は定義時に拒否され、COPY の確定入口も印があれば固定文言の `0A000` で拒否する（多層防御。`intentional:` の根拠はこの項）。
+- **crash**: `make crash-test-sequence` の `*-copy` モード（1 文 3 行の全か無か・`n` の単調増加・再送 `23505`・内容違い `22023`・`max + 1`）。
+- **未検証**: PG17 との照合は手動の psql 実測（上表）で、`scripts/pg17_compare.py` の COPY 指示子は未対応。

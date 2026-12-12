@@ -11662,7 +11662,7 @@ impl EngineCore {
                             session,
                             view_instead_of::InsteadOfStmt::Insert(stmt),
                         )
-                        .map(|(outcome, _tables)| outcome);
+                        .map(|(outcome, _tables, _seq)| outcome);
                 }
                 self.execute_view_insert(
                     || crate::tenant::WriteTarget::Autocommit(&self.storage),
@@ -11693,7 +11693,7 @@ impl EngineCore {
                             session,
                             view_instead_of::InsteadOfStmt::Delete(stmt),
                         )
-                        .map(|(outcome, _tables)| outcome);
+                        .map(|(outcome, _tables, _seq)| outcome);
                 }
                 self.execute_view_delete(
                     || crate::tenant::WriteTarget::Autocommit(&self.storage),
@@ -11723,7 +11723,7 @@ impl EngineCore {
                             session,
                             view_instead_of::InsteadOfStmt::Update(stmt),
                         )
-                        .map(|(outcome, _tables)| outcome);
+                        .map(|(outcome, _tables, _seq)| outcome);
                 }
                 self.execute_view_update(
                     || crate::tenant::WriteTarget::Autocommit(&self.storage),
@@ -13148,7 +13148,7 @@ impl EngineCore {
                     }
                     // INSTEAD OF トリガ（Issue #3193）。トリガ本体が書いた表を COMMIT 時の遅延 FK 検査の対象にする
                     // （ビュー自体は行を持たないため `mark_written` はビュー名では行わない）。
-                    let (outcome, tables) = self.execute_view_instead_of(
+                    let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
                         session,
@@ -13156,6 +13156,9 @@ impl EngineCore {
                     )?;
                     for table in &tables {
                         txn.mark_written(ctx.tenant_id(), table);
+                    }
+                    if seq_written {
+                        txn.mark_sequence_written();
                     }
                     return Ok(outcome);
                 }
@@ -13187,7 +13190,7 @@ impl EngineCore {
                     if txn.has_ddl() {
                         return Err(Self::instead_of_after_ddl_rejection());
                     }
-                    let (outcome, tables) = self.execute_view_instead_of(
+                    let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
                         session,
@@ -13195,6 +13198,9 @@ impl EngineCore {
                     )?;
                     for table in &tables {
                         txn.mark_written(ctx.tenant_id(), table);
+                    }
+                    if seq_written {
+                        txn.mark_sequence_written();
                     }
                     return Ok(outcome);
                 }
@@ -13224,7 +13230,7 @@ impl EngineCore {
                     if txn.has_ddl() {
                         return Err(Self::instead_of_after_ddl_rejection());
                     }
-                    let (outcome, tables) = self.execute_view_instead_of(
+                    let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
                         session,
@@ -13232,6 +13238,9 @@ impl EngineCore {
                     )?;
                     for table in &tables {
                         txn.mark_written(ctx.tenant_id(), table);
+                    }
+                    if seq_written {
+                        txn.mark_sequence_written();
                     }
                     return Ok(outcome);
                 }
@@ -21118,6 +21127,9 @@ impl EngineCore {
                         self.dml_limits.max_insert_rows_per_statement,
                     )?
                     .with_row_security(session.row_security())
+                    .with_sequence_acl_role(crate::sql::schema_privilege::acl_checked_principal(
+                        session,
+                    ))
                     .with_privilege_recheck(
                         crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
                             session,
@@ -21541,6 +21553,7 @@ impl EngineCore {
         // 効かせる。既にスレッドに期限があれば厳しい方が勝つ（緩めない）。writer 取得の前に確認する。
         let _deadline_scope = crate::interrupt::DeadlineScope::install(batch.deadline);
         batch.deadline.check()?;
+        let _sequence_scope = self.sessionless_copy_sequence_scope(&batch);
         // 出口で SCHEMA 配下の relation の内部キー（`#<id>.<name>`）を表示名へ戻す
         // （COPY 開始後に別接続が表を削除した場合の `UndefinedTable` 等。ADR D2・Issue #1717）。
         self.commit_copy_in_with_target(
@@ -21604,6 +21617,7 @@ impl EngineCore {
                     batch.operation_id.as_ref().map(|id| id.as_str()),
                 )?;
                 let table = batch.table.clone();
+                let _sequence_scope = self.sessionless_copy_sequence_scope(&batch);
                 // Issue #1953（SQL-71）: COPY 開始時の期限を writer 取得と行ループへ効かせる。
                 let _deadline_scope = crate::interrupt::DeadlineScope::install(batch.deadline);
                 // AFTER ROW トリガが書いた表も COMMIT 時の遅延 FK 検査の対象にする（INSERT と同じ。Issue #3281）。
@@ -21652,6 +21666,21 @@ impl EngineCore {
         }
     }
 
+    /// セッションなしの COPY 確定入口が採番文脈を持たないときだけ、`begin_copy` 時の ACL 主体付きの
+    /// セッションなしスコープを張る（Issue #3762。既にスコープがあれば上書きしない）。一時表は対象外
+    /// （入口が先に拒否する）。
+    fn sessionless_copy_sequence_scope(
+        &self,
+        batch: &crate::sql::copy::CopyInBatch,
+    ) -> Option<crate::sql::sequence_scope::SequenceScope> {
+        (batch.has_sequence_marks() && crate::sql::sequence_scope::current().is_none()).then(|| {
+            crate::sql::sequence_scope::SequenceScope::enter_sessionless_with_acl(
+                Arc::clone(self.storage.sequence_allocator()),
+                batch.sequence_acl_role,
+            )
+        })
+    }
+
     fn commit_copy_in_with_target(
         &self,
         target: crate::tenant::WriteTarget<'_>,
@@ -21673,6 +21702,8 @@ impl EngineCore {
             privilege_recheck,
             // 期限は公開入口が `DeadlineScope` へ入れ済み。
             deadline: _,
+            // 採番の ACL 主体は入口が採番スコープへ入れ済み。
+            sequence_acl_role: _,
         } = batch;
         // RLS-13・Issue #2278: COPY 開始時の `row_security` を検査点の直前に復元する。公開入口
         // （`commit_copy_in`／`commit_copy_in_txn`）は呼び出し側のスコープ外で呼ばれうるため、

@@ -59,3 +59,10 @@ Issue #1623（親 #1622、TABLE-38 のポインタ）。仕様本文は転記せ
 ## 明示トランザクション内（Issue #3552）
 
 `ALTER TABLE ... RENAME TO` は明示・暗黙 Tx で受理する。本体は自動コミットと同じ `alter_table_rename_in_txn` で、ROLLBACK で改名は残らない。改名後の同じ Tx の後続の読み取り・DML などの非 DDL 文は `0A000` で拒否する（受け皿 #3533）。トランザクション制御・`SET TRANSACTION`・セッション変数の `SET`／`SHOW`・表・索引などの DDL は許可する。
+
+## Issue #3638 追記
+
+- マテビューが読む表の `RENAME TO` の拒否は、自動コミットも共有 Tx も `0A000`（固定文言）。理由は上の「`RENAME TO` と `SET SCHEMA` の違い」のとおり、定義の追随が入るまでの暫定拒否であり、確定した依存拒否の `2BP01`（`SET SCHEMA`）と分けている。`XX000` への落ち込みは `map_alter_shared_user_errors` を導入した #3597 で解消済みで、本 Issue では次を足した。
+  - 拒否の文言に依存オブジェクトの名前を含めないことのテスト固定（`sql3552_txn_matview_interplay` と `ddl.rs` の写像の単体テスト）。
+  - `DependentViewsExist` の経路の棚卸し。`ALTER TABLE` 系の写像（`map_drop_alter_column_error`・`map_alter_constraint_error`・`map_rename_column_error`）は先頭で共通部を通り `0A000`。`DROP`・`CREATE VIEW` 系は専用の写像で `2BP01` 系。`table_lookup_error`・`CREATE TABLE`・`ADD COLUMN` の `Internal` 腕は、発生元が `DependentViewsExist` を返さないため到達しない。
+- 対象外: マテビュー定義を改名へ追随させること（受け皿の open Issue は未確定）。
