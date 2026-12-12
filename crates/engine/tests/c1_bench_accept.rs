@@ -18,8 +18,9 @@ mod harness;
 use harness::env_report::EnvReport;
 use harness::scalar_reference::{top_k_ids_cosine_scalar, top_k_ids_scalar};
 use harness::sql_c1::{
-    c1_statement, c1_where_statement, render_ab_line, render_p95_line, render_recall_line,
-    resolve_verbose, vector_literal, SqlC1Error, MAX_VECTOR_LITERAL_BYTES,
+    ab_sides_agree, c1_statement, c1_where_statement, cosine_kernel_top_k_ids, render_ab_line,
+    render_p95_line, render_recall_line, resolve_verbose, vector_literal, SqlC1Error,
+    MAX_VECTOR_LITERAL_BYTES,
 };
 
 use engine::sql::allowlist::SqlSurfaceError;
@@ -264,6 +265,28 @@ mod e2e {
             actual, expected,
             "C1 template result must match the independent exact oracle's ordered top-k"
         );
+
+        // 診断 A/B の b 側（`search_cosine`）が SQL 表層と順序込みで一致する。2 回目の
+        // 実行はアリーナキャッシュがウォームな経路。
+        let norms = engine::kernel::row_norms_sq(&flat, 3).expect("norms");
+        let warm: Vec<u64> = core
+            .execute_sql(&ctx, &sql)
+            .expect("warm execute_sql")
+            .rows
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        let default_provider = engine::search_engine::default_engine();
+        let providers: [&dyn engine::kernel::SearchProvider; 2] =
+            [&CpuScalarProvider, default_provider.as_ref()];
+        for provider in providers {
+            let side_b = cosine_kernel_top_k_ids(provider, &ids, &flat, &norms, 3, &query, 3)
+                .expect("cosine kernel succeeds");
+            assert_eq!(side_b, actual);
+            assert_eq!(side_b, warm);
+            assert_ne!(side_b, inner_product);
+            assert!(ab_sides_agree(&actual, &side_b, 3));
+        }
     }
 }
 
@@ -358,6 +381,14 @@ mod verbose_opt_in {
     }
 
     #[test]
+    fn ab_sides_agree_requires_same_order_and_k() {
+        assert!(ab_sides_agree(&[1, 2, 3], &[1, 2, 3], 3));
+        assert!(!ab_sides_agree(&[1, 2, 3], &[1, 3, 2], 3));
+        assert!(!ab_sides_agree(&[1, 2], &[1, 2], 3));
+        assert!(!ab_sides_agree(&[], &[], 3));
+    }
+
+    #[test]
     fn render_ab_line_non_verbose_excludes_measured_values() {
         let a_median = Duration::from_millis(5);
         let b_median = Duration::from_millis(6);
@@ -366,6 +397,7 @@ mod verbose_opt_in {
         assert!(!line.contains(&format!("{a_median:?}")));
         assert!(!line.contains(&format!("{b_median:?}")));
         assert!(!line.contains(&format!("{median_ratio:.4}")));
+        assert!(line.contains("diagnostic_ab(sql_surface_vs_cosine_kernel)"));
         assert!(line.contains("available=true"));
         assert!(line.contains("not counted toward pass/fail"));
     }
@@ -376,6 +408,7 @@ mod verbose_opt_in {
         let b_median = Duration::from_millis(6);
         let median_ratio = 0.8333;
         let line = render_ab_line(a_median, b_median, median_ratio, true);
+        assert!(line.contains("diagnostic_ab(sql_surface_vs_cosine_kernel)"));
         assert!(line.contains(&format!("{a_median:?}")));
         assert!(line.contains(&format!("{b_median:?}")));
         assert!(line.contains(&format!("{median_ratio:.4}")));

@@ -97,9 +97,8 @@ lossy view・Zipf 語彙・低頻度 2 語 AND クエリ）を複製・踏襲し
 
 ## 実測結果・パラメータ感度・目標値確定の判断材料
 
-指標の実測値・感度スイープの結果・目標値確定のためのユーザー確認事項は
-public リポジトリ（本ドキュメント・テストコード・PR 本文）へは一切転記しない
-（`.claude/rules/spec-confidentiality.md`）。
+指標の実測値・感度スイープの結果は、public の docs・Issue・PR に書いてよい
+（2026-08-29 のオーナー判断。`.claude/rules/spec-confidentiality.md`）。spec 本文の転記は引き続き禁止。
 実測・感度スイープはローカル専用の `make precision-report` で再現できる
 （CI・GitHub Actions からは実行しない）。結果の記録・判断は spec 側（上記ポインタ）で管理する。
 
