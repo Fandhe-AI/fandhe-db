@@ -109,7 +109,7 @@ CPU・KVM）上で行った。`sql_c1_bench.rs` が出力する `EnvReport`（OS
 > 追記（2026-08-29 のオーナー判断以降）: 実測値の公開は許可されたため、上の転記禁止は
 > 効力を持たない。下表へ実測値を書き足してよい（閾値は Environment `bench-gate` の
 > variables が SSOT なので重複記載しない）。stdout の既定非出力は挙動として据え置く
-> オーナー判断 2026-08-29・[spec-confidentiality](../../.claude/rules/spec-confidentiality.md)。
+> （オーナー判断 2026-08-29・[spec-confidentiality](../../.claude/rules/spec-confidentiality.md)）。
 
 ### 専有環境での実測（オーナー実施）
 
@@ -232,7 +232,7 @@ SQL 経路への `PrefilterCache`（TASK-169）適用は、単一 `read_txn` ス
    `diagnostic_ab(sql_surface_vs_cosine_kernel)`・`conditional_go_7` の各行の
    「実施済み」「pass/fail」を上表へ転記する（p95・`recall_min`・`median_ratio`・
    実測値は上表へ併記してよい。閾値は正が Environment `bench-gate` の variables
-   なので重複記載しない。Issue #278・（オーナー判断 2026-08-29・[spec-confidentiality](../../.claude/rules/spec-confidentiality.md)））。
+   なので重複記載しない。Issue #278、オーナー判断 2026-08-29・[spec-confidentiality](../../.claude/rules/spec-confidentiality.md)）。
 5. `pass=true` かつ `dedicated_env=attested` であれば、本ドキュメントのステータスを
    Accepted に更新し、条件7 を「充足」へ書き換える。基準未達の場合は「未充足
    （実測・専有環境）」として観察（A/B 比から読める切り分け所見）を追記する。
