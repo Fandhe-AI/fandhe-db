@@ -7227,7 +7227,7 @@ fn view_def_dependence_on(def: &ViewDef, target: &str) -> ViewDependence {
 /// `view_def_dependence_on` の逆辺を再帰なしの BFS で辿る（打ち切りは [`MAX_VIEW_CHAIN_WALK`]）。
 /// 本文を再検証できないビュー（`Unverifiable`）と上限超過は fail-closed で拒否する
 /// （`DependentViewsExist(target)`／`ViewLimitExceeded`）。`skip_unverifiable` が真なら
-/// 再検証できないビューは拒否せず閉包から外す（参照時にもともと失敗するため）。
+/// 再検証できないビューは拒否せず閉包へ含め、束縛の分類を呼び出し側（ADD COLUMN の前後比較）に委ねる。
 fn dependent_views_closure_in_txn(
     views_table: &redb::Table<'_, &str, &[u8]>,
     target: &str,
@@ -7270,6 +7270,19 @@ fn dependent_views_closure_in_txn(
                 }
             }
             Err(_) => unverifiable.push(idx),
+        }
+    }
+    // `skip_unverifiable` では、依存先を列挙できないビューを拒否せず閉包へ入れる（Issue #3642）。
+    // 本文の形（`view_body_shape`）が失敗しても束縛の分類（`classify_view_body`）は成功し得て、
+    // 逆辺に載らない表へ黙って束縛し直される経路を残さないため。追加前に分類できないものは
+    // 呼び出し側が対象外にし、分類できるものは追加後に束縛結果を比べる。
+    if skip_unverifiable {
+        for &i in &unverifiable {
+            let (name, def) = &all[i];
+            if visited.insert(name.clone()) {
+                closure.insert(name.clone(), def.clone());
+                queue.push_back(name.clone());
+            }
         }
     }
     while let Some(current) = queue.pop_front() {
@@ -7355,7 +7368,9 @@ impl AddColumnViewGuard {
         for (name, def) in closure {
             crate::interrupt::check_reason_at("catalog_scan_29")
                 .map_err(CatalogError::Interrupted)?;
-            // 追加前から分類できない本文は、追加の有無にかかわらず参照時に失敗するため対象外。
+            // 追加前から分類できない本文は、追加前の参照時にもともと失敗するため比較の対象外。
+            // 追加後に分類が成功へ変わる場合も、エラーが結果を返す側へ変わるだけで、
+            // 以前に返った結果が黙って変わることはないため受理してよい。
             if let Ok(Some(sig)) =
                 view_binding_snapshot_in_txn(write_txn, catalog_table, views_table, &def)
             {

@@ -438,3 +438,49 @@ fn unqualified_unnest_argument_is_protected_the_same_way() {
     assert_eq!(code(ddl(&core, "alice", sql), sql), ADD_REFUSED);
     assert!(query(&core, "alice", "SELECT * FROM v_u LIMIT 100").is_ok());
 }
+
+// tracked: #3534
+// PG17 は作成時の解決を保持して ADD COLUMN を受理する。本実装は暫定で 0A000 に拒否する（設計記録 lateral-derived-table.md「Issue #3642 追記」）。
+#[test]
+fn add_column_rebinding_a_lower_lateral_view_is_refused_through_a_view_of_a_view() {
+    let (core, _g) = open_with_j();
+    ddl(&core, "alice", &format!("CREATE VIEW v1 AS {J_BODY}")).expect("create v1");
+    ddl(
+        &core,
+        "alice",
+        "CREATE VIEW v2 AS SELECT did, tl FROM v1 LIMIT 100",
+    )
+    .expect("create v2");
+    let before1 = view_rows(&core, "v1");
+    let before2 = view_rows(&core, "v2");
+    let sql = "ALTER TABLE docs2 ADD COLUMN j text";
+    assert_eq!(code(ddl(&core, "alice", sql), sql), ADD_REFUSED);
+    assert!(!has_column(&core, "docs2", "j"));
+    assert_eq!(view_rows(&core, "v1"), before1);
+    assert_eq!(view_rows(&core, "v2"), before2);
+}
+
+// tracked: #3534
+// PG17 は作成時の解決を保持して ADD COLUMN を受理する。本実装は暫定で 0A000 に拒否する（設計記録 lateral-derived-table.md「Issue #3642 追記」）。
+#[test]
+fn add_column_rebinding_a_schema_qualified_lateral_view_is_refused() {
+    let (core, _g) = open_with_j();
+    ddl(&core, "alice", "CREATE SCHEMA sx").expect("schema");
+    // SCHEMA 配下のビューは同じ SCHEMA の表だけを読めるため、3 表とも sx に置く。
+    for sql in [
+        "CREATE TABLE sx.docs (id bigint, embedding vector(2), lang text, j text)",
+        "CREATE TABLE sx.docs2 (embedding vector(2), lang text, body text)",
+        "CREATE TABLE sx.other (embedding vector(2), lang text, body text)",
+    ] {
+        ddl(&core, "alice", sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let body = J_BODY
+        .replace("docs d", "sx.docs d")
+        .replace("docs2 e", "sx.docs2 e")
+        .replace("other x", "sx.other x");
+    ddl(&core, "alice", &format!("CREATE VIEW sx.v_j AS {body}")).expect("create sx.v_j");
+    let before = view_rows(&core, "sx.v_j");
+    let sql = "ALTER TABLE sx.docs2 ADD COLUMN j text";
+    assert_eq!(code(ddl(&core, "alice", sql), sql), ADD_REFUSED);
+    assert_eq!(view_rows(&core, "sx.v_j"), before);
+}
