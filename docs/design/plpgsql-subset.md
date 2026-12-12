@@ -1191,5 +1191,5 @@ FALSE・NULL。三値論理・数値の規則・NEW／OLD の束縛は通常の�
 - 経路: `x := nextval(..)`・`SELECT nextval(..) INTO x`・`PERFORM nextval/setval(..)` はトップレベルと同じ `sql::sequence_fn::execute_in_txn` を通る。関数・`DO` は `classify` が書き込みとして受理し、トリガ関数は `TriggerWriteHandle::run_sequence_write` 経由で外側の write txn へ書く。
 - 永続化: 窓口が「採番状態を書いた」印を持ち、外側の文の write txn の確定判定は「表を書いた、または採番状態を書いた」で決める（遅延 FK の対象は表名の集合のまま）。INSTEAD OF の本体も同じ印を返す。
 - 受理済み（#4211）: VOLATILE 関数の本体の式位置（`x := nextval('s') + 1` 等）と `currval` は SELECT と同じ畳み込みで受理する（`sequence-namespace-and-ledger.md`「Issue #4211 実装記録」）。
-- 閉じたまま: 数値変数を値に使う `setval`（`tracked: #3534`）、`IMMUTABLE`／`STABLE` 関数（書き込み扱い。PG は STABLE でも許す既知の差）、`Ledgered` 構成（`23502`）、トリガ本体の `EXCEPTION` による捕捉（`0A000`）、DDL 済みで閉じる状態の Tx のトリガ本体（`0A000`）。
+- 閉じたまま: 数値変数を値に使う `setval`（`tracked: #3534`）、`IMMUTABLE`／`STABLE` 関数（書き込み扱い。PG は STABLE でも許す既知の差）、`Ledgered` 構成（`23502`。式位置の `nextval` も単独形と同じく書き込みとして実行前に拒否し、`currval` は対象外。トップレベルの `SELECT` は operation_id を付けられず従来から単独形・式位置とも受理）、トリガ本体の `EXCEPTION` による捕捉（`0A000`）、DDL 済みで閉じる状態の Tx のトリガ本体（`0A000`）。
 - PG17 の実機照合: 未実施（未検証）。

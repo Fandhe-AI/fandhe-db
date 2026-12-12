@@ -866,7 +866,7 @@ pub fn run(
 /// 検証済みの文がセッションのルーチン（`LANGUAGE sql|plpgsql`）を呼ぶか（Issue #2218）。core の実行経路
 /// （暗黙 Tx への振り分け・Tx 上の実行）が使う判定で、ルーチンが 1 件も無ければ式木を走査しない。
 pub(crate) fn calls_routine(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> bool {
-    let (routine, sequence) = detect_calls(validated, registry);
+    let (routine, sequence, _) = detect_calls(validated, registry);
     routine || sequence
 }
 
@@ -875,12 +875,18 @@ pub(crate) fn calls_sequence_only(
     validated: &ValidatedConstSelect,
     registry: &UdfRegistry,
 ) -> bool {
-    let (routine, sequence) = detect_calls(validated, registry);
+    let (routine, sequence, _) = detect_calls(validated, registry);
     sequence && !routine
 }
 
-/// 式木を走査して（ルーチンの呼び出しがあるか, `nextval`／`currval` の呼び出しがあるか）を返す。
-fn detect_calls(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> (bool, bool) {
+/// 呼び出しに `nextval`（採番する側）を含むか。`currval` だけの文は偽（Issue #4211）。PL/pgSQL 本体が
+/// 式位置の採番を書き込みとして台帳必須のゲートへ通す判定に使う（`core::plpgsql_host`）。
+pub(crate) fn calls_nextval(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> bool {
+    detect_calls(validated, registry).2
+}
+
+/// 式木を走査して（ルーチンの呼び出しがあるか, `nextval`／`currval` の呼び出しがあるか, `nextval` の呼び出しがあるか）を返す。
+fn detect_calls(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> (bool, bool, bool) {
     let mut f = Folder::new(registry, FoldMode::Detect);
     let mut scan = |e: &Expr| {
         // `Detect` は式木を変えず、拒否もしない。
@@ -909,7 +915,7 @@ fn detect_calls(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> (bo
             }
         }
     }
-    (f.found(), f.found_sequence())
+    (f.found(), f.found_sequence(), f.found_nextval())
 }
 
 /// 集計・`HAVING`・`LIMIT`／`OFFSET` を伴う文の中のルーチン呼び出しを拒否する（PostgreSQL が評価しない

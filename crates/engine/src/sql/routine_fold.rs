@@ -98,6 +98,8 @@ pub(crate) struct Folder<'a, 'b> {
     found: bool,
     /// `Detect` で `nextval`／`currval` の呼び出しを見つけたか（Issue #4211）。
     found_sequence: bool,
+    /// `Detect` で `nextval` の呼び出し（採番する側）を見つけたか。`currval` だけでは立たない。
+    found_nextval: bool,
 }
 
 fn unsupported(detail: &'static str) -> SqlSurfaceError {
@@ -119,6 +121,7 @@ impl<'a, 'b> Folder<'a, 'b> {
             active: true,
             found: false,
             found_sequence: false,
+            found_nextval: false,
         }
     }
 
@@ -140,6 +143,11 @@ impl<'a, 'b> Folder<'a, 'b> {
     /// `Detect` で `nextval`／`currval` の呼び出しを見つけたか。
     pub(crate) fn found_sequence(&self) -> bool {
         self.found_sequence
+    }
+
+    /// `Detect` で `nextval` の呼び出しを見つけたか（`currval` は数えない）。
+    pub(crate) fn found_nextval(&self) -> bool {
+        self.found_nextval
     }
 
     /// 式木 `e` を畳み込んだ式を返す。`conditional` は評価が条件付きになる位置か。
@@ -272,6 +280,7 @@ impl<'a, 'b> Folder<'a, 'b> {
     ) -> Result<Expr, SqlSurfaceError> {
         if matches!(self.mode, FoldMode::Detect) {
             self.found_sequence = true;
+            self.found_nextval |= func == crate::sql::allowlist::SequenceFunc::Nextval;
             return Ok(original.clone());
         }
         let [arg] = args else {
