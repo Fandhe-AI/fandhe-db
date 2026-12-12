@@ -230,7 +230,7 @@ SQL 経路への `PrefilterCache`（TASK-169）適用は、単一 `read_txn` ス
    run-to-run 変動を確認するため 2 回以上実行する。
 4. 標準出力の `p95_latency(sql_c1)`・`topk_consistency(sql_c1_vs_scalar_exhaustive)`・
    `diagnostic_ab(sql_surface_vs_cosine_kernel)`・`conditional_go_7` の各行の
-   「実施済み」「pass/fail」を上表へ転記する（p95・`recall_min`・`median_ratio`・
+   「実施済み」「pass/fail」を上表へ転記する（p95・`recall_min`・`median_ratio` の
    実測値は上表へ併記してよい。閾値は正が Environment `bench-gate` の variables
    なので重複記載しない。Issue #278、オーナー判断 2026-08-29・[spec-confidentiality](../../.claude/rules/spec-confidentiality.md)）。
 5. `pass=true` かつ `dedicated_env=attested` であれば、本ドキュメントのステータスを
