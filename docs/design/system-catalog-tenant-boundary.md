@@ -111,8 +111,8 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 
 必須度の区分:
 
-- **接続**: 接続確立（またはドライバの初期化）に必須。応答しないと接続できない
-- **通常**: アプリの通常動作（モデルのスキーマ読み込み・未知 OID の解決）またはマイグレーションの実行に必須
+- **接続**: 物理接続の確立（ドライバ・dialect の初期化を含む。物理接続ごと、またはデータソース・Engine ごとに 1 回）に必須。応答しないと接続できない。マイグレーションの道具が行う初期化は含まない
+- **通常**: アプリの通常動作（モデルのスキーマ読み込み・未知 OID の解決）またはマイグレーションの実行に必須。マイグレーションの道具が接続の直後に行う初期化（SCHEMA・履歴表の存在確認、ロックの取得、版数の照会）を含む
 - **反映**: reflection・introspection・メタデータ API の呼び出し時だけ
 - **psql**: psql のメタコマンドの実行時だけ
 
@@ -139,8 +139,8 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 | pgx（参考） | 接続時は発行しない。`LoadType` の明示呼び出し時 | `pg_type`（`typtype`・`typbasetype`・`typelem`・`typdelim`・`typrelid`）・`pg_attribute`・`pg_range` | `$1::text::regtype::oid` | 反映 | [conn.go](https://raw.githubusercontent.com/jackc/pgx/fa2327dde4ca94ab956f3f7025d92543012f5d0b/conn.go) 〔要約経由〕 |
 | SQLAlchemy 2.x | 接続時（dialect の初期化） | `pg_catalog.version()`・`current_schema()`・`show standard_conforming_strings` | — | 接続 | [base.py](https://raw.githubusercontent.com/sqlalchemy/sqlalchemy/4b13b4a246f3c53b8ed717648194f8893e70ff30/lib/sqlalchemy/dialects/postgresql/base.py) 〔要約経由〕 |
 | SQLAlchemy 2.x | reflection（`has_table`・`get_columns`・`get_pk_constraint`・`get_foreign_keys`・`get_indexes`・`get_check_constraints`・`get_enums` ほか） | `pg_class`（`relpersistence`・`relkind`）・`pg_namespace`・`pg_attribute`（`attgenerated`・`attidentity`）・`pg_attrdef`・`pg_description`・`pg_collation`・`pg_type`・`pg_enum`・`pg_sequence`・`pg_constraint`・`pg_index`（`indkey`・`indclass`・`indoption`・`indnkeyatts`・`indnullsnotdistinct`）・`pg_am`・`pg_opclass`・`pg_inherits`・`pg_tablespace`。関数 `pg_table_is_visible`・`pg_type_is_visible`・`format_type`・`pg_get_expr`・`pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_viewdef`・`pg_get_serial_sequence`・`unnest`・`generate_subscripts` | `attrelid::regclass::text`・`'pg_catalog.pg_class'::regclass` | 反映（`has_table` は Alembic 経由で通常） | 同上・[pg_catalog.py](https://raw.githubusercontent.com/sqlalchemy/sqlalchemy/b435816d5463eeb30e869a0d70a385eb2e4f5930/lib/sqlalchemy/dialects/postgresql/pg_catalog.py) 〔要約経由〕 |
-| Alembic | migrate 時・autogenerate 時 | `alembic_version` の存在確認は SQLAlchemy の `has_table`。autogenerate の serial 判定で `pg_class`・`pg_depend`・`pg_attribute` | `'pg_class'::regclass`・`cast(:seqname as regclass)` | 通常（存在確認）・反映 | [ddl/postgresql.py](https://raw.githubusercontent.com/sqlalchemy/alembic/66ba1a0d2b1547ecc676f6314996cf7a6b576406/alembic/ddl/postgresql.py)・[runtime/migration.py](https://raw.githubusercontent.com/sqlalchemy/alembic/d4f380b7244f82d51df55d89ad33aa87d52a593c/alembic/runtime/migration.py) 〔要約経由〕 |
-| Prisma（prisma-engines） | migrate の接続直後 | `pg_namespace` の存在確認・`version()`・`current_setting('server_version_num')`・`pg_advisory_lock(...)`。`_prisma_migrations` の存在は `pg_class`・`pg_namespace`（`relkind='r'`・`nspname = ANY($1)`） | — | 通常 | [flavour/postgres.rs](https://raw.githubusercontent.com/prisma/prisma-engines/0edf323efd1d98336f3f0a68684b56f689b900d3/schema-engine/connectors/sql-schema-connector/src/flavour/postgres.rs) 〔要約経由〕 |
+| Alembic | migrate 時・autogenerate 時 | `alembic_version` の存在確認は SQLAlchemy の `has_table`。autogenerate の serial 判定で `pg_class`・`pg_depend`・`pg_attribute` | `'pg_class'::regclass`・`cast(:seqname as regclass)` | 通常（履歴表の初期化の存在確認）・反映 | [ddl/postgresql.py](https://raw.githubusercontent.com/sqlalchemy/alembic/66ba1a0d2b1547ecc676f6314996cf7a6b576406/alembic/ddl/postgresql.py)・[runtime/migration.py](https://raw.githubusercontent.com/sqlalchemy/alembic/d4f380b7244f82d51df55d89ad33aa87d52a593c/alembic/runtime/migration.py) 〔要約経由〕 |
+| Prisma（prisma-engines） | migrate の初期化（schema engine が接続した直後。物理接続の確立ではない） | `pg_namespace` の存在確認・`version()`・`current_setting('server_version_num')`・`pg_advisory_lock(...)`。`_prisma_migrations` の存在は `pg_class`・`pg_namespace`（`relkind='r'`・`nspname = ANY($1)`） | — | 通常 | [flavour/postgres.rs](https://raw.githubusercontent.com/prisma/prisma-engines/0edf323efd1d98336f3f0a68684b56f689b900d3/schema-engine/connectors/sql-schema-connector/src/flavour/postgres.rs) 〔要約経由〕 |
 | Prisma | `db pull`・`migrate dev` の差分計算 | `pg_class`（`relispartition`・`relhassubclass`・`relrowsecurity`・`reloptions`・`reltype > 0`）・`pg_namespace`・`pg_constraint`・`pg_views`・`pg_type`・`pg_enum`・`information_schema.columns`（`data_type`・`udt_name`・`numeric_precision` ほか）・`pg_attribute`・`pg_attrdef`・`pg_index`・`pg_am`・`pg_opclass`・`pg_proc`・`pg_language`・`pg_extension`・`information_schema.sequences`。関数 `obj_description`・`col_description`・`format_type`・`pg_get_expr`・`pg_get_constraintdef`・`pg_get_functiondef` | `typinput::regproc::text` | 反映 | [postgres.rs](https://raw.githubusercontent.com/prisma/prisma-engines/2997580c8cb38878f73e100453e7b27119e8faeb/schema-engine/sql-schema-describer/src/postgres.rs)（`load_migrations_table` の SQL は未確認） 〔要約経由〕 |
 | Rails（ActiveRecord main） | 接続確立直後 | `SET SESSION`（`standard_conforming_strings`・`intervalstyle`・`client_min_messages`・`timezone`。値が ParameterStatus と違うときだけ）・`SET search_path`。型マップは既知 OID の固定表で、問い合わせしない | — | 接続 | [postgresql_adapter.rb](https://raw.githubusercontent.com/rails/rails/408e6a3e29d6a7ebc212c352eeac094c053598d6/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb) 〔要約経由〕 |
 | Rails | 型マップに無い OID を初めて見たとき | `pg_type`（`oid`・`typname`・`typelem`・`typdelim`・`typinput`・`typtype`・`typbasetype`）LEFT JOIN `pg_range`（`rngsubtype`）。初回は `typtype IN ('r','e','d')` の一括も | 旧版のみ `'pg_catalog'::regnamespace` | 通常 | 同上 〔呼び出し元は原文確認。SQL の列は要約経由〕 |
@@ -158,11 +158,24 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 
 ### 3.3 棚卸しから読み取れること
 
-- **接続時にカタログを必ず引くのは Npgsql だけ**だった（型ロード）。psql・libpq・pgjdbc・psycopg・node-postgres・pgx は
-  接続時にカタログを引かない。SQLAlchemy・Prisma・Rails・Django は接続時に**カタログ以外**の文（`version()`・`SHOW`・
-  `SET`・`set_config`・`current_setting`・`pg_advisory_lock`）を送る。
-- **通常動作で必須**なのは、未知 OID の型照会（pgjdbc・Rails）と、表の存在確認・列定義の読み込み（Rails・Alembic・Django・
-  Prisma）。本サーバーが公告する型 OID はすべて組み込み型（WIRE-13 のポインタ）なので、未知 OID の照会は現状では起きにくい。
+- **物理接続の確立でカタログを引くのは Npgsql だけ**だった（型ロード。D3 の段 1）。psql・libpq・pgjdbc・psycopg・
+  node-postgres・pgx は接続時にカタログを引かない。
+- **物理接続の確立・ドライバ／dialect の初期化でカタログ以外の文を送る**のは SQLAlchemy（`version()`・`current_schema()`・
+  `SHOW`）・Rails（`SET`）・Django（`set_config`）で、条件付きで libpq・pgjdbc も送る。これらはカタログの段ではなく
+  §3.4 の P4・P5（ほか）で満たす。
+- **マイグレーションの初期化（接続の直後。区分は「通常」）**で引く道具がある。Prisma の migrate は SCHEMA の存在確認に
+  `pg_namespace`、履歴表の存在確認に `pg_class`・`pg_namespace` を引き、あわせて `version()`・`current_setting`・
+  `pg_advisory_lock` を送る。Alembic・Django・Rails も履歴表の存在確認でカタログを引く。
+  - Prisma の `pg_namespace` 参照は、物理接続の確立ではなくマイグレーションの初期化の条件に当たる。表そのものは段 1 で
+    提供される（Npgsql の型ロードのため）が、Prisma の初期化全体が通るのは段 2（`pg_class` の全列）と P4・P7 がそろった
+    ときで、検証は §5 の I4 の (g) に当たる。段 1 の受け入れ（I3 の接続の検証）に Prisma は含めない。
+  - `pg_namespace` の行は D1 の可視集合（組み込み＋自テナントの SCHEMA）に限られるため、存在確認の応答は他テナントの
+    SCHEMA の存在を映さない。
+  - Prisma の物理接続の確立（実行時のクライアント）の問い合わせは棚卸ししていない（未確認）。出典は schema engine の
+    migrate 経路だけである。
+- **通常動作で必須**なのは、未知 OID の型照会（pgjdbc・Rails）と、アプリの表の存在確認・列定義の読み込み（Rails・Django・
+  Alembic・Prisma のマイグレーション本体）。本サーバーが公告する型 OID はすべて組み込み型（WIRE-13 のポインタ）なので、
+  未知 OID の照会は現状では起きにくい。
 - 権限関数（`has_table_privilege` 等）で絞るのは pgjdbc の設定時と psql `\l+` だけで、他は `pg_table_is_visible` と
   名前の除外（`pg_catalog`・`pg_toast`・`information_schema`）で絞る。
 - `information_schema` を使うのは Prisma（`columns`・`sequences`）と pgjdbc の `_pg_expandarray` だけだった。
