@@ -1677,6 +1677,14 @@ Repository `Fandhe-AI/fandhe-db`・Workflow `release.yml`・Environment `crates-
 crates.io の登録はオーナー作業。`wire-server` 単体の公開・dry-run は engine の同じ版が crates.io に
 無い間は依存解決で失敗するため、新しい版の公開は `all` を使う。
 
+#### 公開パッケージの範囲とサイズ
+
+`fandhe-db-engine` の `.crate` に入るのは `src/` と `Cargo.toml` だけ（`crates/engine/Cargo.toml` の `include`）。
+`tests/`・`benches/`・`examples/`・`api/`・`docs/` は入らない。crates.io の既定の上限（10 MiB）は
+`cargo publish --dry-run` では検査されないため、`make package-size-check` が `cargo package` の圧縮後サイズを
+8 MiB（上限の 80%）と比べる。CI では `test-default-build` ジョブの step で流れる。閾値を超えたら、`include` の見直し、
+`src/` 内のテスト専用ファイルの扱いの再検討、crates.io への上限引き上げの申請・クレートの分割（後ろ 2 つはオーナー判断）で対処する。
+
 切り替えの後に残る長期トークンの経路はオーナー作業で閉じる（どちらも本リポジトリの変更では閉じられない）。
 
 - Organization secret の `CARGO_REGISTRY_TOKEN` は、`release.yml` が使わなくなった後も本リポジトリの workflow から
