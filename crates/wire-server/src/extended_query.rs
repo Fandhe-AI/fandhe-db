@@ -2356,6 +2356,44 @@ fn fetch_cursor_binding(
     }
 }
 
+/// portal の読み取り権限ゲート（最初の Execute と、中断保持分の再送の前に共通）。
+/// - 前提: `session.object_privileges_enforced()` のときだけ判定する（未束縛なら何もしない）
+/// - エラー: 同一性の不一致（`0A000`）→ 生存・USAGE・表の権限（`42P01`/`42501`）の順。
+///   準備済み文が無ければ fail-closed で `42501`
+fn recheck_portal_read_gate<'e>(
+    engine: &'e EngineCore,
+    session: &SessionState,
+    txn: &engine::sql::transaction::SessionTransaction<'e>,
+    portal: &Portal,
+) -> Result<(), engine::sql::allowlist::SqlSurfaceError> {
+    if !session.object_privileges_enforced() {
+        return Ok(());
+    }
+    // 本文は Bind 時の定義のまま。参照先が DROP・再作成されていれば権限より先に失効させる。
+    let parsed = match &portal.body {
+        PortalBody::Parsed(parsed) => parsed,
+        PortalBody::Empty => {
+            return Err(engine::sql::allowlist::SqlSurfaceError::InsufficientPrivilege)
+        }
+    };
+    match portal.prepared_snapshot.as_ref() {
+        Some(prepared) => engine
+            .check_prepared_relation_identity(session, txn, prepared, &portal.relation_identity)
+            .and_then(|()| {
+                engine.recheck_prepared_read_privileges_in_txn(session, txn, prepared, parsed)
+            }),
+        None => Err(engine::sql::allowlist::SqlSurfaceError::InsufficientPrivilege),
+    }
+}
+
+/// 中断保持分が commit 済みの書き込み文の結果を運んでいるか。
+fn portal_committed(portal: &Portal) -> bool {
+    match &portal.state {
+        PortalState::Suspended(rows) => rows.committed,
+        _ => false,
+    }
+}
+
 /// Execute 本体（`crate::simple_query::execute_with_emergency_registration` と
 /// `map_outcome`/`TagShape` を再利用し、簡易クエリの `run_statement` と同じ
 /// 緊急応答登録位置・タグ組み立て規則を共有する。WIRE-11: 第 2 の実行器を
@@ -2471,33 +2509,16 @@ fn execute_portal<'e, S: WireStream>(
             }
         }
 
-        // SQL-40・Issue #1967: 結果を初めて具体化する前に読み取り権限を現在の主体で再検査する
+        // SQL-40・Issue #1967: 結果を初めて具体化する前に読み取り権限を現在の主体で再検査する（中断保持分の再送も同じゲート）
         // （Bind 後の `REVOKE` や、別 portal の `SET ROLE` を反映する。fail-closed）。準備済み文が
         // 引けない場合も拒否する。未束縛のセッションでは何もしない。
         if session.object_privileges_enforced() {
-            // 実行する本文は Bind 時に展開した定義のまま。参照先が DROP・置換・再作成されていれば、現在の
-            // 名前の権限で通すと古い本文（別の表）を読めてしまうため、権限の再検査より前に失効させる。
-            // portal が保持する同一性は複製せず参照で照合する。
             let gate = {
                 let portal = state
                     .portals
                     .get(portal_name)
                     .ok_or(HandlerError::UnknownPortal)?;
-                match portal.prepared_snapshot.as_ref() {
-                    Some(prepared) => engine
-                        .check_prepared_relation_identity(
-                            session,
-                            txn,
-                            prepared,
-                            &portal.relation_identity,
-                        )
-                        .and_then(|()| {
-                            engine.recheck_prepared_read_privileges_in_txn(
-                                session, txn, prepared, &parsed,
-                            )
-                        }),
-                    None => Err(engine::sql::allowlist::SqlSurfaceError::InsufficientPrivilege),
-                }
+                recheck_portal_read_gate(engine, session, txn, portal)
             };
             if let Err(e) = gate {
                 if let Some(portal) = state.portals.get_mut(portal_name) {
@@ -2829,6 +2850,39 @@ fn execute_portal<'e, S: WireStream>(
             txn.fail();
         }
         return response.map(|()| PortalExecution::Responded);
+    }
+
+    // 完了済み portal（`Done`）はタグの再送だけで行を送らないため、再検査の対象外。
+    let resume_gate = {
+        let portal = state
+            .portals
+            .get(portal_name)
+            .ok_or(HandlerError::UnknownPortal)?;
+        let binding_ok = portal
+            .cursor_binding
+            .as_ref()
+            .is_none_or(|b| b.is_still_valid(txn));
+        match &portal.state {
+            // カーソル束縛の照合（`34000`）が先。権限の再検査は束縛が有効なときだけ行う。
+            PortalState::Suspended(_) if binding_ok => Some((
+                recheck_portal_read_gate(engine, session, txn, portal),
+                portal_committed(portal),
+            )),
+            _ => None,
+        }
+    };
+    if let Some((Err(e), committed)) = resume_gate {
+        // 保持行は 1 行も送らずに手放す（fail-closed）。
+        if let Some(portal) = state.portals.get_mut(portal_name) {
+            portal.state = PortalState::Failed;
+        }
+        txn.fail();
+        let err = HandlerError::Sql(e);
+        return Err(if committed {
+            HandlerError::PostCommit(Box::new(err))
+        } else {
+            err
+        });
     }
 
     let portal = state
