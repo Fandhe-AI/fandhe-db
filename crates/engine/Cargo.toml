@@ -13,6 +13,11 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 description = "Local-first vector query database engine: search kernels, RLS-style tenant boundary, redb persistence"
+# 公開パッケージに入れるのはライブラリのソースだけにする（許可リスト）。結合テスト・ベンチ・
+# example・API スナップショットは公開面に要らず、含めると crates.io の上限（既定 10MiB）を超える。
+# 先頭の `/` で根に固定する（固定しないと `src/**/tests/` 等の子モジュールまで外れる）。
+# サイズの検査は `make package-size-check`（scripts/check_package_size.sh）。
+include = ["/src/**", "/Cargo.toml"]
 
 [lib]
 name = "engine"
