@@ -1,0 +1,10 @@
+# 派生表の DISTINCT ON（Issue #3558）。
+Q CREATE TABLE dv (id int PRIMARY KEY, grp text, owner text)
+Q CREATE TABLE dw (id int PRIMARY KEY, grp text, tag text)
+Q INSERT INTO dv VALUES (1, 'k', 'a'), (2, 'k', 'b'), (3, 'm', 'a'), (4, 'm', 'b'), (5, NULL, 'a'), (6, NULL, 'b'), (7, 'q', 'c')
+Q INSERT INTO dw VALUES (1, 'k', 'x'), (2, 'k', 'y'), (4, 'm', 'z'), (5, NULL, 'w'), (7, 'q', 'v')
+Q SELECT * FROM (SELECT DISTINCT ON (grp) grp, id, owner FROM dv ORDER BY grp, id) t
+Q SELECT * FROM (SELECT DISTINCT ON (grp) grp, id, owner FROM dv ORDER BY grp, id DESC) t
+Q SELECT * FROM (SELECT DISTINCT ON (grp) grp, id, owner FROM dv ORDER BY grp, id LIMIT 2 OFFSET 1) t
+Q SELECT d.grp, d.id, dw.tag FROM (SELECT DISTINCT ON (grp) grp, id, owner FROM dv ORDER BY grp, id) d JOIN dw ON d.id = dw.id ORDER BY d.id
+Q SELECT * FROM (SELECT DISTINCT ON (grp) grp, id, owner FROM dv ORDER BY id) t

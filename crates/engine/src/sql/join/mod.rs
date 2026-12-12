@@ -907,7 +907,15 @@ fn final_stop_of(prepared: &PreparedJoin<'_>, limits: &JoinLimits) -> Option<usi
         prepared.limit,
         prepared.plan.residual.is_empty(),
     ) {
-        (Shape::Plain { .. }, None, true) => prepared.offset.checked_add(limits.max_result_rows),
+        // `DISTINCT ON` は重複排除で件数が減るため、最終段の早期中断を使わない（Issue #3558）。
+        (
+            Shape::Plain {
+                distinct_prefix: None,
+                ..
+            },
+            None,
+            true,
+        ) => prepared.offset.checked_add(limits.max_result_rows),
         _ => None,
     }
 }
@@ -953,12 +961,33 @@ fn finish_join(
         Shape::Plain {
             output,
             order: keys,
+            distinct_prefix,
         } => {
-            // Issue #1797: 件数判定（`LIMIT` 省略）は並べ替え・行組み立ての前に行う。
-            if limit.is_none() && order.len().saturating_sub(offset) > limits.max_result_rows {
+            // Issue #1797: 件数判定（`LIMIT` 省略）は並べ替え・行組み立ての前に行う。`DISTINCT ON` は
+            // 重複排除でグループ数まで減るため、判定は重複排除の後（グループ数）に掛ける（Issue #3558）。
+            if distinct_prefix.is_none()
+                && limit.is_none()
+                && order.len().saturating_sub(offset) > limits.max_result_rows
+            {
                 return Err(crate::sql::scan::row_limit_exceeded());
             }
             let order = residual::sort_by_keys(order, &tuples, keys, sides, &mut budget)?;
+            let order = match distinct_prefix {
+                Some(k) => {
+                    let on_keys = keys.get(..*k).ok_or_else(|| SqlSurfaceError::Internal {
+                        detail: "JOIN DISTINCT ON prefix out of range".to_string(),
+                    })?;
+                    let deduped =
+                        residual::dedup_sorted_prefix(order, &tuples, on_keys, sides, &mut budget)?;
+                    if limit.is_none()
+                        && deduped.len().saturating_sub(offset) > limits.max_result_rows
+                    {
+                        return Err(crate::sql::scan::row_limit_exceeded());
+                    }
+                    deduped
+                }
+                None => order,
+            };
             // Issue #1796・SQL-34: `LIMIT` 省略・`LIMIT ALL`（`None`）は OFFSET 以降の全件を対象にし、
             // 行を組み立てる前に件数が結果行数上限を超えるかを判定する（超過は `54000`）。
             let start = offset.min(order.len());
@@ -1228,6 +1257,7 @@ mod tests {
             limit: Some(limit),
             offset: 0,
             cte_inputs: None,
+            distinct_on: None,
         }
     }
     use crate::sql::udf_call::UdfRegistry;
@@ -1900,6 +1930,7 @@ mod tests {
             limit: Some(10),
             offset: 0,
             cte_inputs: None,
+            distinct_on: None,
         }
     }
 
