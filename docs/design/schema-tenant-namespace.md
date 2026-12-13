@@ -740,4 +740,4 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_portal_bound_before_revoke_usage_is_rejected_at_execute` | 取り消しより前に Bind した portal の Execute が wire 越しに `42501` で、行を返さない |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` | 上の表の段ごとの応答（wire 越し）と、他テナントの SCHEMA の応答が不在の双子とバイト一致すること |
 | `wire_recreated_table_identity.rs` の `wire_autocommit_column_type_change_after_bind_is_rejected_at_execute` | 自動コミットで Bind の後に列の型が変わる作り直しは Execute で固定文言の `0A000`、列が同一なら新しい表の行を返す |
-| 同 `wire_suspended_write_portal_resume_is_rejected_with_may_be_committed` | commit 済みの書き込み文の保持行も `42501`、detail は `state=may_be_committed` |
+| `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_suspended_write_portal_resume_is_rejected_with_may_be_committed` | commit 済みの書き込み文の保持行も `42501`、detail は `state=may_be_committed` |
