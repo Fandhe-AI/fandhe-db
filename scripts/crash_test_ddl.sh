@@ -86,7 +86,7 @@ stop_writer() {
     state="$(ps -o stat= -p "${pid}" 2>/dev/null)"
     case "${state}" in
       T*) return 0 ;;
-      "") return 1 ;;
+      ""|Z*) return 1 ;;
     esac
     sleep 0.01
     waited=$((waited + 1))
@@ -129,8 +129,9 @@ for set_no in $(seq 1 "${SETS}"); do
   # セットごとに新規 DB を作り直す。set のトラップは
   # このセットのループを抜けるたびに実行され、次セットの WORKDIR 再代入前に
   # 前セットの WORKDIR を必ず片付ける。
+  # 狙い撃ちの反復で止めた writer が中断時に残らないよう、writer も kill する。
   # shellcheck disable=SC2064
-  trap "rm -rf '${WORKDIR}'" EXIT
+  trap "[ -n \"\${writer_pid:-}\" ] && kill -9 \"\${writer_pid}\" 2>/dev/null; rm -rf '${WORKDIR}'" EXIT
   DB_PATH="${WORKDIR}/crash_test_ddl.redb"
   WRITE_LOG="${WORKDIR}/write.log"
 
@@ -201,6 +202,8 @@ for set_no in $(seq 1 "${SETS}"); do
       trap - EXIT
       exit 1
     fi
+    # 回収済みの pid を EXIT トラップで kill しない（pid の再利用に当たらないため）。
+    writer_pid=
 
     verify_output="$("${BIN}" verify "${DB_PATH}")"
     echo "${verify_output}"
