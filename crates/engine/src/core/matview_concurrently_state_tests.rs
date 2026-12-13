@@ -39,8 +39,16 @@ fn first_pending_refresher_gets_0a000_regardless_of_other_tenants_worlds() {
             seed(&core.storage, "bob", 100 + i, "bb");
         }
         run_ok(&core, "bob", MV);
+        core.drain_materialization_jobs_for_test(10_000);
         if !bob_materialized {
             corrupt_meta(&core, "bob");
+        }
+        // 前提の確認: 実体化済みの bob は索引なしで 55000、未実体化の bob は 0A000。
+        let bob = run(&core, "bob", CONC);
+        if bob_materialized {
+            assert!(bob.starts_with("err 55000"), "{label}: {bob}");
+        } else {
+            assert_fixed_0a000(&bob);
         }
         // alice は注入文脈に無く、初回待ちのまま（旧実体なし）。
         let out = run(&core, "alice", CONC);
