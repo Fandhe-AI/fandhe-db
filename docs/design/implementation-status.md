@@ -3528,7 +3528,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: `FROM` なし `SELECT` の式位置・複数項目・`currval` 単独形・`nextval(NULL)` を畳み込み（`sql::routine_fold`）で評価し、`nextval($n)`・`currval($n)` の `$n`、`public.`・組み込み SCHEMA・`pg_temp` の修飾名を受理した。autocommit は暗黙 Tx、明示 Tx は共有 write txn。DDL を積んだ Tx は `SequenceFunction` と同じ条件で受理。
 - 記録: `sequence-namespace-and-ledger.md`「Issue #4211」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合ハーネスでの再照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外・残件: `FROM` つきの拒否（受け皿は #4280）、行に依存する式・投影以外の位置などの拒否（受け皿は #3534）、PL/pgSQL 本体の数値変数の `setval`（#3534）、`$n` の引数 OID の regclass 化（#3344）。
+- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式・投影以外の位置などの拒否（受け皿は #3534）、PL/pgSQL 本体の数値変数の `setval`（#3534）、`$n` の引数 OID の regclass 化（#3344）。
+
+### #4280 `SELECT ... FROM` の投影位置の `nextval`・`currval` を行ごとに払い出す（SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 内容: 最上位の単一表走査の実行時に、投影の採番項目を抜き取って残りを走査し、出力行ごと・項目の左から右に採番して位置へ合流する（`sql::sequence_scan`。共有の束縛器の拒否は緩めない）。解決・権限は走査より前に全項目で検査し、行が 0 件なら採番しない。
+- 記録: `sequence-namespace-and-ledger.md`「Issue #4280」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
+- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #3534）。
 
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
@@ -3779,3 +3785,41 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: production コードの変更なし。SELECT 権限を要求せず修飾名だけ USAGE を要求する契約と PG17 の根拠、裸の名前の既知の差を設計記録へ追記。設計: `plpgsql-subset.md`「Issue #3630 追記」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `plpgsql_type_privilege_tests` の 4 件（`percent_type_and_rowtype_do_not_require_table_select` ほか）。
+
+### Issue #3636: PL/pgSQL の式の最上位の FROM で変数と列の衝突を検出する（SQL-80 のポインタ）
+
+- 内容: 式の `42702` 検査を `SELECT` 前置の形で走査し、最上位の `FROM` の表を拾う。新しく拾う参照は衝突列への SELECT を持つ主体にだけ `42702` を返し、持たない主体は従来どおり文の権限ゲートの `42501`（応答は衝突の有無で変わらない）。設計: `plpgsql-subset.md`「Issue #3636 追記」。
+- 検証: `sql_t40_up` の `sql3636_plpgsql_top_level_from_conflict`（修正前は所有者相当で成功して失敗することを確認）。DO・ルーチン・トリガの 3 経路。PG17 との比較は未検証。
+- 対象外: 括弧付き副問い合わせ・埋め込み SQL の順序は受け皿 #4293（設計は `plpgsql-subset.md`「Issue #3637 追記」）。
+- 追補: 前置なしで拾える参照の位置を書き換え後のトークン列と同じ座標で求める。最新スキーマで見つけた衝突列の権限判定は、ACL 時点の形に無い列を表単位（厳しい側）へ倒す（`ColumnSpec::NamesStrict`）。BEGIN 後に別セッションが追加した列で `42702` の有無が変わらないことを `column_added_after_begin_is_not_readable_by_column_grantee` で固定。
+
+### Issue #3637: PL/pgSQL の変数と列の衝突（42702）と権限ゲートの順序の再現と設計記録（SQL-68・RLS-10 のポインタ）
+
+- 内容: 再現テスト（`sql_t40_up/sql3637_plpgsql_conflict_privilege_order.rs`）で、付与なしのロールでは衝突の有無が `42702` と `42501` の差になる main の現状を固定し、`plpgsql-subset.md`「Issue #3637 追記」に候補比較と推奨案（付与ゼロでは判定しない）を記録した（推奨案 (B) と付与ゼロへの統一はオーナー承認済み 2026-12-13）。production・依存・`unsafe`・CI の変更なし。
+- 検証: `DO`・ルーチン・トリガの 3 経路と最上位 SQL の基線を実行。列単位・表単位付与下のトリガ経路、PG17 実機照合は未検証。
+- 対象外: 実装は #4293（推奨案 (B) と #3636 の規則の付与ゼロへの統一はオーナー承認済み 2026-12-13）。式の最上位 `FROM` は #3636、`%TYPE`・`%ROWTYPE` の権限は #3630。
+
+### Issue #3675: rls13_policy_search の HNSW 経由の試験の揺れの原因を記録し、失敗時の診断を残す（RLS-13 のポインタ）
+
+- 原因: 並列構築の形状の揺れ → 可視マスクの分断 → `mask_splits_graph` による全件走査への縮退 → ANN 経路の通過判定（`subset_searches >= 1`）の失敗。結果は正しく、落ちるのは通過判定だけ。重なりの閾値は関与しない。逐次構築になる行数への変更と前提検査は PR #4079 で入っている。
+- CI の証拠: run 47485585451・47466209618（いずれも `change-log-oracle (shard 2)`）で `ANN 経路を通っていない（空振り）` かつ `mask_splits_graph:3`。11-27 の手元失敗の assert は記録が無く復元できないため、上記は推論。
+- 変更: 2 試験の assert メッセージに round・返った ID・`hnsw_index_cache_stats()` を含める。判定条件は不変（`builds` と `subset_searches` の検査は 2 本に分割）。production・依存・CI 構成の変更なし。
+- 検証: `table_rls` バイナリで `rls13_policy_search::` を 30 回・全体を 20 回、失敗 0 件。#4079 の前も手元では落ちなかったため、退行が無いことの確認であり直ったことの証拠ではない。#4079 以降に失敗した ci.yml の 39 run に該当の失敗は 0 件。負荷下（`change-log-oracle` feature）の繰り返しは未検証。
+- 対象外: `core_misc/hnsw_cache.rs`・`hnsw_subset_mask_scan.rs`・`hnsw_acorn_recall.rs` の同種の揺れは対応しない。理由: 揺れが観測されておらず、#3675 の対象外（見つかった時点で別途起票する）。
+
+### Issue #4160: bench-c1 の診断 A/B の b 側を <=> と同じコサイン距離にそろえる（SQL-1・SQL-33・TASK-83 のポインタ）
+
+- 変更: `sql_c1_bench.rs` の診断 A/B の b 側を `EngineCore::search`（内積）から `SearchProvider::search_cosine`（既定エンジン・ノルム² 事前計算）へ替え、ラベルを `diagnostic_ab(sql_surface_vs_cosine_kernel)` に改名。計測前に両側の Top-20 の一致を確かめ、不一致なら `unavailable` を出して計測を省く。a 側は従来どおり SQL 表層の `<=>`。`#4158` の節の対象外（A/B の距離の不一致）への対応。
+- `VectorCore::search` は変えない: CORE-1 の公開窓口で `core_api.snapshot` の対象であり、合否に含めない診断のために本番 API の距離の意味を変えない。
+- 合否（p95・Top-20 一致率）の入力は不変。本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 検証: `c1_bench_accept` で b 側のヘルパが SQL 表層（コールド・ウォーム）と順序込みで一致し、内積の順とは一致しないことを `CpuScalarProvider`・既定エンジンの両方で確認。`make bench-c1` の実走は未検証（`workflow_dispatch` 限定・10 万行 × 768 次元）。
+- 対象外: なし。
+
+### Issue #4109: fandhe-db-engine の公開パッケージを crates.io の上限未満にし、サイズ検査を足す
+
+- 原因: `include` が無く、`tests/`（約 22.0MB）・`benches/`・`examples/` を含む git 管理ファイルすべてが入っていた。`cargo publish --dry-run` はサーバー側の上限を検査しない。
+- 変更前: `Packaged 1808 files, 52.0MiB (11.5MiB compressed)`、`.crate` は 12,051,745 バイト（上限 10,485,760）。
+- 変更: `crates/engine/Cargo.toml` に `include = ["/src/**", "/Cargo.toml", "/tests/support/wasm_encoder.rs", "/tests/fixtures/table23_legacy_pre_rowid.redb"]`（後ろ 2 件は src 内の単体テストが参照する）。変更後は `Packaged 639 files, 29.2MiB (6.8MiB compressed)`、`.crate` は約 7.1MB（7,103,159 バイト）。外れたもの: 上記 2 件を除く `tests/`（1092 件）・`benches/`（57 件）・`examples/`（19 件）・`api/core_api.snapshot`・`docs/ann-future-work.md`。ライブラリのビルドに要らない（`build.rs` は無く、src から src の外を参照するのは上記 2 件だけ）。
+- 再発の検知: `make package-size-check`（`scripts/check_package_size.sh`）が `.crate` を 8 MiB（上限の 80%）と比べる。CI は必須ジョブ `test-default-build` の step に置き、新しいジョブ名は足さない（必須チェック名は不変）。
+- 観察: `src/` の圧縮後サイズは 30 日前 6.07MB → 15 日前 6.86MB → 現在 7.11MB と伸びており、数か月で再び閾値に届きうる。
+- 対象外: `src/` 内のテスト専用ファイル（圧縮後約 0.7MB）は外さない。理由: 名前での除外は `#[cfg(test)]` 以外の経路を誤って外す恐れがあり、検証ビルドが既定 feature しか見ないため検出できない。crates.io への上限引き上げの申請・クレートの分割はオーナー判断で、受け皿の Issue は未起票（起票は承認を待つ）。

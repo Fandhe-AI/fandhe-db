@@ -37,6 +37,7 @@ mod sql3552_txn_alter_constraints;
 mod sql3554_txn_extended_after_object_ddl;
 mod sql3554_txn_object_ddl_forms;
 mod sql3585_group_by_row_check;
+mod sql3637_plpgsql_conflict_privilege_order;
 mod sql3645_view_filter_dependency;
 mod sql3695_txn_insert_select_inner_forms;
 mod sql3702_txn_restart_numbering;
@@ -190,7 +191,9 @@ mod sql4231_common;
 mod sql4231_roles;
 mod sql4231_view_subquery;
 mod sql4231_visibility;
+mod sql4280_select_sequence_from;
 
+mod sql3636_plpgsql_top_level_from_conflict;
 mod sql3643_join_on_true;
 mod sql3748_boundaries;
 mod sql3748_common;
