@@ -724,8 +724,6 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | `wire_schema_usage_extended.rs` の `wire_suspended_portal_resume_rechecks_after_revoke` | 中断した portal の続きの Execute が、USAGE・表の SELECT の取り消しの後に `42501` で行を返さず、保持行を手放す（自動コミット・明示 Tx。明示 Tx は後続が `25P02`） |
 | 同 `wire_suspended_portal_resume_without_revoke_returns_remaining_rows` | 陰性対照: 取り消しが無ければ残りの行と `CommandComplete` を返す |
 | 同 `wire_suspended_portal_resume_rejects_recreated_view` | 中断した portal の続きの Execute が、ビューの作り直し（本文が同一・本文を変更）の後に権限を付け直しても `0A000` で行を返さず、保持行を手放す（自動コミット・明示 Tx） |
-| `wire_recreated_table_identity.rs` の `wire_autocommit_column_type_change_after_bind_is_rejected_at_execute` | 自動コミットで Bind の後に列の型が変わる作り直しは Execute で固定文言の `0A000`、列が同一なら新しい表の行を返す |
-| 同 `wire_suspended_write_portal_resume_is_rejected_with_may_be_committed` | commit 済みの書き込み文の保持行も `42501`、detail は `state=may_be_committed` |
 | 同 `explicit_txn_prepared_reflects_usage_revoked_after_begin` | `BEGIN` 後の `REVOKE USAGE` は明示トランザクションの Describe(S)・Bind・使い回し分岐の再検査でも `42501`、トランザクションの外でも `42501` |
 | 同 `explicit_txn_prepared_using_plan_describes_on_latest_catalog` | `USING PLAN` の Describe(S) は明示トランザクションでも最新のカタログで判定し列を導く（通常の SELECT は `BEGIN` 時点の列） |
 | 同 `explicit_txn_prepared_rejects_schema_dropped_after_begin` | `BEGIN` 後の `DROP SCHEMA ... CASCADE` で Describe(S)・Bind・使い回し分岐の再検査が `42P01`。トランザクションの外でも `42P01` |
@@ -741,3 +739,5 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | 同 `explicit_txn_returning_columns_use_latest_table_definition`（拒否ではない側の固定） | 書き込み文の `RETURNING` の列は、明示トランザクションでも最新の表定義から導かれる（#3563 で扱う差） |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_portal_bound_before_revoke_usage_is_rejected_at_execute` | 取り消しより前に Bind した portal の Execute が wire 越しに `42501` で、行を返さない |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` | 上の表の段ごとの応答（wire 越し）と、他テナントの SCHEMA の応答が不在の双子とバイト一致すること |
+| `wire_recreated_table_identity.rs` の `wire_autocommit_column_type_change_after_bind_is_rejected_at_execute` | 自動コミットで Bind の後に列の型が変わる作り直しは Execute で固定文言の `0A000`、列が同一なら新しい表の行を返す |
+| 同 `wire_suspended_write_portal_resume_is_rejected_with_may_be_committed` | commit 済みの書き込み文の保持行も `42501`、detail は `state=may_be_committed` |
