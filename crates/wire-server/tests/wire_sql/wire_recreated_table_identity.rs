@@ -15,6 +15,8 @@ use crate::wire_schema_usage_extended::{
     parse_named, read_until_ready, setup, simple,
 };
 
+use crate::wire_returning_definition_change::bind_then_flush;
+
 use std::sync::Arc;
 
 use engine::core::EngineCore;
@@ -241,4 +243,27 @@ fn wire_bind_reports_recreation_before_result_format_errors() {
     let replies = read_until_ready(&mut a);
     expect_error_at("bind formats", &replies, b"EZ", "0A000");
     let _ = simple(&mut a, "ROLLBACK");
+}
+
+/// 自動コミットで Bind の後に表が別の列の型で作り直されると、続きの Execute は portal の列と実行時の列の
+/// 食い違いとして固定文言の `0A000` で拒否し、列メタも行も返さない。列が同一の作り直しは新しい表の行を返す。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）。Bind の後の列の食い違いは Execute で固定文言の 0A000 で拒否する
+#[test]
+fn wire_autocommit_column_type_change_after_bind_is_rejected_at_execute() {
+    let (addr, _guard, core) = serve("wire-recreated-auto-exec-type");
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    assert_eq!(kinds(&parse_named(&mut a, "stmt", SQL)), b"1Z".to_vec());
+    bind_then_flush(&mut a, "p", "stmt");
+    recreate_w(&core, "DOUBLE PRECISION", true);
+    let message = expect_error_at("execute", &execute_portal(&mut a, "p"), b"EZ", "0A000");
+    assert_eq!(message, "cached plan must not change result type");
+
+    // 陰性対照: 列が同一の作り直しは、最新の判定を通った新しい表から読む。
+    let (addr, _guard, core) = serve("wire-recreated-auto-exec-same");
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    assert_eq!(kinds(&parse_named(&mut a, "stmt", SQL)), b"1Z".to_vec());
+    bind_then_flush(&mut a, "p", "stmt");
+    recreate_w(&core, "BIGINT", true);
+    assert_eq!(kinds(&execute_portal(&mut a, "p")), b"DCZ".to_vec());
 }
