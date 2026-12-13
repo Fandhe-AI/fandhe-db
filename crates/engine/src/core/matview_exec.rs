@@ -429,7 +429,7 @@ impl EngineCore {
     /// TABLE-42 (1)(3)(4)・Issue #1665）。
     ///
     /// 判定順: 書き込みゲート → 定義のロード（無ければ `42P01`、表・ビュー・索引の名前なら
-    /// `42809`）→ （`CONCURRENTLY` なら）未実体化 `0A000` → 実行者の文脈で一意性が有効な UNIQUE 索引なし `55000`
+    /// `42809`）→ （`CONCURRENTLY` なら）実行者の文脈が未実体化 `0A000` → 実行者の文脈で一意性が有効な UNIQUE 索引なし `55000`
     /// → 旧実体の消去 → 列形状の再検証 → 照合順序 → 文脈ごとの評価と逐次書き込み
     /// → commit（1 回だけ）。評価の読み取り源と書き込みは同一 write txn で、読み手は MVCC
     /// スナップショットで旧実体を読み続けブロックされない。
@@ -473,7 +473,15 @@ impl EngineCore {
         // 未実体化（0A000）を適格判定（55000）より先に判定する（PostgreSQL と同順）。
         let refresher_key = ContextKey::from_context(refresher);
         if stmt.concurrently() {
-            if !def.populated {
+            // 実行者の文脈の実体の有無を点読みで判定する。他文脈の状態は読まない。読めない・
+            // decode できない・I/O エラーは受理せず同じ固定文言で拒否する（fail-closed）。
+            if !crate::catalog::materialized::context_materialized_in(
+                &*write_txn,
+                &def.name,
+                refresher,
+            )
+            .unwrap_or(false)
+            {
                 return Err(SqlSurfaceError::feature_not_supported(
                     "REFRESH MATERIALIZED VIEW CONCURRENTLY cannot be used when the materialized view is not populated",
                 ));

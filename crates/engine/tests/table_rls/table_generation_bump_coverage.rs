@@ -139,6 +139,9 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("core/matview_job_tests.rs", 134),
     ("core/matview_job_tests.rs", 140),
     ("core/matview_job_tests.rs", 729),
+    // Issue #4313: `stamp_with`（任意の TimeZone で印を立てるテスト fixture）の commit 入口。上と同じく印の永続状態表だけを書き、
+    // 世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
+    ("core/matview_job_tests.rs", 801),
     // Issue #3950: `core/matview_startup_sweep.rs` の起動時の掃除の commit（`commit_sweep`。外れた文脈の実体・印・有効性の
     // 削除と、孤児の世代の掃除要求の登録の両方が通る）。書き込むのは matview の実体・印・一意性の有効性・掃除要求の表だけで、
     // `CATALOG_TABLE`・`user_rows` には触れず、表世代も進めない（外れた文脈には到達する読み手がいない）。掃除ジョブと同じ

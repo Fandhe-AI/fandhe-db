@@ -3883,3 +3883,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 原因: 1 文の実行は 0.1ms 前後で、ランダム待機の kill が生成列の段（stage 5）の実行中に当たるのは 60 反復で 2〜6 件程度だった。0 件の run が数 % の確率で起き、run 全体の観測 0 件の失敗判定に掛かっていた。
 - 変更: `scripts/crash_test_ddl.sh` の各セットの通常の 60 反復の後に、狙い撃ちの反復を 3 回足した。writer を SIGSTOP で止めて write.log の最後の進行行を覗き、`STMT ... stage=5` なら止めたまま SIGKILL、そうでなければ SIGCONT で再開して覗き直す（上限 500 回。上限なら通常どおり SIGKILL）。kill 後の分類・判定は通常の反復と同じで、stage 5 の実行中の観測が 0 件なら従来どおり失敗する。通常の反復の待機・判定は変えていない。
 - 対象外: なし。
+
+### Issue #4314: REFRESH ... CONCURRENTLY の未実体化の判定を実行者の文脈の状態で行う（TABLE-42 のポインタ）
+
+- 変更: `catalog/materialized.rs` に `context_materialized_in` を足し、`matview_exec.rs` の前提検査を共有フラグ `populated` の直接判定から置き換えた。実行者が初回待ち・初回失敗のときは `55000` ではなく `0A000`。メタ不明・I/O エラーも固定文言の `0A000`（fail-closed）
+- 設計記録: `docs/design/matview-materialization-boundary.md` の 4 節と末尾の記録。PG17 照合シナリオ `scripts/pg17_compare/matview_concurrently/`（SAME）
+- 依存・CI の変更: なし
+- 対象外: Tx 内の REFRESH の受理（#3703）。
