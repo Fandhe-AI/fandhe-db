@@ -2441,6 +2441,49 @@ fn identity_lookup_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
 mod identity_error_tests {
     use super::*;
 
+    fn identity(
+        ids: Vec<(&str, crate::catalog::privilege::RelationIdentity)>,
+        revisions: Vec<(&str, u64)>,
+    ) -> PreparedRelationIdentity {
+        PreparedRelationIdentity {
+            ids: ids.into_iter().map(|(n, i)| (n.to_string(), i)).collect(),
+            revisions: revisions
+                .into_iter()
+                .map(|(n, v)| (n.to_string(), v))
+                .collect(),
+        }
+    }
+
+    /// Execute の照合: ids が同じで版だけが違うとき、ビュー・matview は不一致、表は一致（表の版は比べない）。
+    // intentional: docs/design/schema-tenant-namespace.md
+    // 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直されたビューは別のビューとして固定文言の 0A000 で拒否する
+    #[test]
+    fn matches_for_execute_compares_revisions_only_for_views() {
+        use crate::catalog::privilege::RelationIdentity as R;
+        let body = || b"def".to_vec();
+        for (id, same_rev_matches_other) in [
+            (R::View(body()), false),
+            (R::MaterializedView(body()), false),
+            (R::Table, true),
+        ] {
+            let a = identity(vec![("r", id.clone())], vec![("r", 1)]);
+            let b = identity(vec![("r", id.clone())], vec![("r", 2)]);
+            assert!(a.matches_for_execute(&a), "{id:?} same revision");
+            assert_eq!(
+                a.matches_for_execute(&b),
+                same_rev_matches_other,
+                "{id:?} differing revision"
+            );
+            // 版が片側に無い場合も、ビュー・matview は不一致（fail-closed）。
+            let none = identity(vec![("r", id.clone())], vec![]);
+            assert_eq!(none.matches_for_execute(&a), same_rev_matches_other);
+        }
+        // ids が違えば版が同じでも不一致。
+        let a = identity(vec![("r", R::View(b"x".to_vec()))], vec![("r", 1)]);
+        let b = identity(vec![("r", R::View(b"y".to_vec()))], vec![("r", 1)]);
+        assert!(!a.matches_for_execute(&b));
+    }
+
     #[test]
     fn identity_limit_errors_are_54000_not_internal() {
         let e = identity_lookup_error(crate::catalog::CatalogError::ViewLimitExceeded(

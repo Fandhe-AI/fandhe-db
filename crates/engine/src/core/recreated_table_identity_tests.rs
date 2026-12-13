@@ -358,6 +358,8 @@ fn explicit_txn_rejects_recreated_base_table_under_a_view() {
 
 /// 本文が同一のまま作り直したビューは、Execute の照合でも `0A000` になる（ビューは版も比べる）。
 /// 表の ALTER は通る（`execute_check_ignores_revisions_after_alter`）。
+/// ビューの `ids` は定義のバイト列そのものなので、本文が同一なら作り直しても `ids` は変わらない（実測）。
+/// このテストが拒否されるのは版の比較（`matches_for_execute`）だけによる。
 // intentional: docs/design/schema-tenant-namespace.md
 // 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直されたビューは別のビューとして固定文言の 0A000 で拒否する
 #[test]
