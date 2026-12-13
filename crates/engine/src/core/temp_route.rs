@@ -2368,7 +2368,8 @@ pub struct PreparedRelationIdentity {
 }
 
 impl PreparedRelationIdentity {
-    /// Execute の照合。`ids` の一致に加え、ビュー・matview の要素だけ定義の版も一致を求める（表は求めない）。
+    /// Execute の照合。`ids` の一致に加え、ビュー・matview の要素だけ定義の版も求める（表は求めない）。
+    /// 版は両側に在って一致する場合だけ通す（欠落は None 同士でも不一致。fail-closed）。
     fn matches_for_execute(&self, expected: &Self) -> bool {
         if self.ids != expected.ids {
             return false;
@@ -2379,7 +2380,7 @@ impl PreparedRelationIdentity {
                 return true;
             }
             let rev = |r: &Self| r.revisions.iter().find(|(n, _)| n == name).map(|(_, v)| *v);
-            rev(self) == rev(expected)
+            matches!((rev(self), rev(expected)), (Some(a), Some(b)) if a == b)
         })
     }
 
@@ -2477,6 +2478,9 @@ mod identity_error_tests {
             // 版が片側に無い場合も、ビュー・matview は不一致（fail-closed）。
             let none = identity(vec![("r", id.clone())], vec![]);
             assert_eq!(none.matches_for_execute(&a), same_rev_matches_other);
+            assert_eq!(a.matches_for_execute(&none), same_rev_matches_other);
+            // 両側とも版が無い場合（None 同士）もビュー・matview は不一致。
+            assert_eq!(none.matches_for_execute(&none), same_rev_matches_other);
         }
         // ids が違えば版が同じでも不一致。
         let a = identity(vec![("r", R::View(b"x".to_vec()))], vec![("r", 1)]);
