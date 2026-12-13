@@ -1383,7 +1383,7 @@ impl EngineCore {
     ) -> Result<(), SqlSurfaceError> {
         let result =
             self.recheck_prepared_read_privileges_unscrubbed(session, txn, prepared, parsed);
-        self.scrub_for_session(session, result)
+        result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
     /// Describe(S) が、解決結果を使い回す分岐（束縛ロールではカーソル文）で呼ぶ権限の再検査。読み取り元と
@@ -1396,6 +1396,9 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         parsed: &ParsedSql,
     ) -> Result<(), SqlSurfaceError> {
+        // Bind と同じ順（拡張クエリの DDL 済み Tx の拒否が権限の判定より先）。
+        super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)
+            .map_err(|e| self.scrub_error_in_txn(session, txn, e))?;
         self.recheck_prepared_read_privileges_unscrubbed(session, txn, prepared, parsed)
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
@@ -1481,7 +1484,7 @@ impl EngineCore {
             .map_err(identity_lookup_error)?;
             Ok(PreparedRelationIdentity { ids, revisions })
         })();
-        self.scrub_for_session(session, result)
+        result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
     /// `expected`（Bind 時の同一性）が現在のカタログと一致するかを確かめる。1 つでも違えば（DROP・置換・
@@ -1498,8 +1501,9 @@ impl EngineCore {
             return Ok(());
         }
         let current = self.prepared_relation_identity_in_txn(session, txn, prepared)?;
-        // 定義の版は比べない（索引・制約の DDL で既存の portal を失効させない。`sql-cursor-with-hold.md` D4）。
-        if current.ids == expected.ids {
+        // 表の版は比べない（索引・制約の DDL で既存の portal を失効させない。`sql-cursor-with-hold.md` D4）。
+        // ビュー・matview は本文が同一の作り直しも拾うため版も比べる。
+        if current.matches_for_execute(expected) {
             Ok(())
         } else {
             Err(relations_changed_error())
@@ -1586,7 +1590,7 @@ impl EngineCore {
             };
             self.recheck_prepared_schema_usage_snap(session, prepared, snap, latest)
         })();
-        self.scrub_for_session(session, result)
+        result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
     /// 準備済み文の USAGE と表の権限を、時点ごとに「生存 → USAGE → 表の権限」の順で判定する共通入口。
@@ -2359,11 +2363,28 @@ impl EngineCore {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreparedRelationIdentity {
     ids: Vec<(String, crate::catalog::privilege::RelationIdentity)>,
-    /// `ids` と同じスナップショットで引いた定義の版（Bind の内側の照合だけが使う。Issue #3576）。
+    /// `ids` と同じスナップショットで引いた定義の版。Bind の内側の照合（Issue #3576）と、
+    /// Execute の照合のビュー・matview の要素（Issue #4299）が使う。
     revisions: Vec<(String, u64)>,
 }
 
 impl PreparedRelationIdentity {
+    /// Execute の照合。`ids` の一致に加え、ビュー・matview の要素だけ定義の版も求める（表は求めない）。
+    /// 版は両側に在って一致する場合だけ通す（欠落は None 同士でも不一致。fail-closed）。
+    fn matches_for_execute(&self, expected: &Self) -> bool {
+        if self.ids != expected.ids {
+            return false;
+        }
+        expected.ids.iter().all(|(name, id)| {
+            use crate::catalog::privilege::RelationIdentity as R;
+            if !matches!(id, R::View(_) | R::MaterializedView(_)) {
+                return true;
+            }
+            let rev = |r: &Self| r.revisions.iter().find(|(n, _)| n == name).map(|(_, v)| *v);
+            matches!((rev(self), rev(expected)), (Some(a), Some(b)) if a == b)
+        })
+    }
+
     /// 保持している量の見積り（名前・定義のバイト数・版。portal の接続単位の保持量へ算入する）。
     pub fn retained_bytes(&self) -> usize {
         let ids = self.ids.iter().fold(0usize, |acc, (n, id)| {
@@ -2421,6 +2442,52 @@ fn identity_lookup_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
 #[cfg(test)]
 mod identity_error_tests {
     use super::*;
+
+    fn identity(
+        ids: Vec<(&str, crate::catalog::privilege::RelationIdentity)>,
+        revisions: Vec<(&str, u64)>,
+    ) -> PreparedRelationIdentity {
+        PreparedRelationIdentity {
+            ids: ids.into_iter().map(|(n, i)| (n.to_string(), i)).collect(),
+            revisions: revisions
+                .into_iter()
+                .map(|(n, v)| (n.to_string(), v))
+                .collect(),
+        }
+    }
+
+    /// Execute の照合: ids が同じで版だけが違うとき、ビュー・matview は不一致、表は一致（表の版は比べない）。
+    // intentional: docs/design/schema-tenant-namespace.md
+    // 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直されたビューは別のビューとして固定文言の 0A000 で拒否する
+    #[test]
+    fn matches_for_execute_compares_revisions_only_for_views() {
+        use crate::catalog::privilege::RelationIdentity as R;
+        let body = || b"def".to_vec();
+        for (id, same_rev_matches_other) in [
+            (R::View(body()), false),
+            (R::MaterializedView(body()), false),
+            (R::Table, true),
+        ] {
+            let a = identity(vec![("r", id.clone())], vec![("r", 1)]);
+            let b = identity(vec![("r", id.clone())], vec![("r", 2)]);
+            assert!(a.matches_for_execute(&a), "{id:?} same revision");
+            assert_eq!(
+                a.matches_for_execute(&b),
+                same_rev_matches_other,
+                "{id:?} differing revision"
+            );
+            // 版が片側に無い場合も、ビュー・matview は不一致（fail-closed）。
+            let none = identity(vec![("r", id.clone())], vec![]);
+            assert_eq!(none.matches_for_execute(&a), same_rev_matches_other);
+            assert_eq!(a.matches_for_execute(&none), same_rev_matches_other);
+            // 両側とも版が無い場合（None 同士）もビュー・matview は不一致。
+            assert_eq!(none.matches_for_execute(&none), same_rev_matches_other);
+        }
+        // ids が違えば版が同じでも不一致。
+        let a = identity(vec![("r", R::View(b"x".to_vec()))], vec![("r", 1)]);
+        let b = identity(vec![("r", R::View(b"y".to_vec()))], vec![("r", 1)]);
+        assert!(!a.matches_for_execute(&b));
+    }
 
     #[test]
     fn identity_limit_errors_are_54000_not_internal() {

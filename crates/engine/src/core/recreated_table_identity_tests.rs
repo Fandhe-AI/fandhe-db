@@ -355,3 +355,41 @@ fn explicit_txn_rejects_recreated_base_table_under_a_view() {
         .expect_err("recreated view and base must be rejected");
     assert_eq!(e.wire_code(), "0A000");
 }
+
+/// 本文が同一のまま作り直したビューは、Execute の照合でも `0A000` になる（ビューは版も比べる）。
+/// 表の ALTER は通る（`execute_check_ignores_revisions_after_alter`）。
+/// ビューの `ids` は定義のバイト列そのものなので、本文が同一なら作り直しても `ids` は変わらない（実測）。
+/// このテストが拒否されるのは版の比較（`matches_for_execute`）だけによる。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直されたビューは別のビューとして固定文言の 0A000 で拒否する
+#[test]
+fn execute_check_rejects_view_recreated_with_same_body() {
+    let f = fx("recreated-view-same-body");
+    f.admin_run("CREATE VIEW va AS SELECT n FROM ca");
+    f.admin_run("GRANT SELECT ON va TO alice");
+    let s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, "SELECT n FROM va", &[])
+        .expect("parse");
+    let txn = f.core.new_session_transaction();
+    let identity = f
+        .core
+        .prepared_relation_identity_in_txn(&s, &txn, &prepared)
+        .expect("identity");
+    f.core
+        .check_prepared_relation_identity(&s, &txn, &prepared, &identity)
+        .expect("unchanged view passes");
+    f.admin_run("DROP VIEW va");
+    f.admin_run("CREATE VIEW va AS SELECT n FROM ca");
+    f.admin_run("GRANT SELECT ON va TO alice");
+    let e = f
+        .core
+        .check_prepared_relation_identity(&s, &txn, &prepared, &identity)
+        .expect_err("same-body recreated view must be rejected");
+    assert_eq!(e.wire_code(), "0A000");
+    let msg = e.to_string();
+    for needle in ["va", "tenant", "#"] {
+        assert!(!msg.contains(needle), "{needle} leaked: {msg}");
+    }
+}
