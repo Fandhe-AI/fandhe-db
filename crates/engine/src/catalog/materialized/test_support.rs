@@ -98,6 +98,24 @@ pub(crate) fn remove_context_meta_raw(s: &Storage, name: &str, context: &PolicyC
     crate::recovery::commit_boundary::commit(txn).expect("commit");
 }
 
+/// 現行の世代の、`context` の実体のメタを decode 不能なバイト列へ書き換える（読めない状態の fail-closed の検証用）。
+pub(crate) fn corrupt_context_meta_raw(s: &Storage, name: &str, context: &PolicyContext) {
+    let key = ContextKey::from_context(context);
+    let loc = EntityLocation::at(name, lineage_of(s, name).generation).expect("loc");
+    let txn = s.begin_write_txn().expect("w");
+    {
+        let mut meta = txn.open_table(GENERATION_ENTITY_META_TABLE).expect("meta");
+        meta.insert(
+            (name, loc.meta_key(&key).as_slice()),
+            [0xFFu8; 3].as_slice(),
+        )
+        .expect("ins");
+    }
+    crate::storage::commit_log::note_ddl(&txn, name);
+    bump_table_generation_in_txn(&txn, name).expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
 /// `contexts` の実体を旧レイアウト（`matview_entities` の v1 値と `matview_rows/{名前}`）へ書く（定義は触らない）。
 /// 変更ログ有効の DB でも使えるよう、捕捉の包み（`*_logged`）を通して書く。
 fn put_legacy_entities(

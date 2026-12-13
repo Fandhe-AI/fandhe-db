@@ -3890,3 +3890,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 挙動差: 既存 DB の v1 状態は全文脈で無効と読むため、`REFRESH ... CONCURRENTLY` は plain の `REFRESH`（または実体化ジョブの入れ替え・`CREATE UNIQUE INDEX`）で v2 に書き直されるまで `55000` になる（ダンプ復元後と同じ回復手順）。
 - 検証: `core/matview_unique_validity_generation_tests.rs`（`WITH NO DATA` → `WITH DATA`・同名の再作成・掃除の未完了・v1。関門を通る形で旧世代の値を書き戻し、`read_unique_validity` の無効・bob の `CONCURRENTLY` の `55000`・`ON CONFLICT` の `42809`・alice の成功を確認）、`catalog/materialized/tests.rs`・`unique_validity/tests.rs` の世代・v1・世代 0 のケース。`read_unique_validity` の世代の比較を外すと新テストが失敗することを確認し、元に戻した。`table_generation_bump_coverage` の行番号を更新した。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 更新待ち・更新失敗の文脈の有効性と適格は #4316。
+
+### Issue #4314: REFRESH ... CONCURRENTLY の未実体化の判定を実行者の文脈の状態で行う（TABLE-42 のポインタ）
+
+- 変更: `catalog/materialized.rs` に `context_materialized_in` を足し、`matview_exec.rs` の前提検査を共有フラグ `populated` の直接判定から置き換えた。実行者が初回待ち・初回失敗のときは `55000` ではなく `0A000`。メタ不明・I/O エラーも固定文言の `0A000`（fail-closed）
+- 設計記録: `docs/design/matview-materialization-boundary.md` の 4 節と末尾の記録。PG17 照合シナリオ `scripts/pg17_compare/matview_concurrently/`（SAME）
+- 依存・CI の変更: なし
+- 対象外: Tx 内の REFRESH の受理（#3703）。
