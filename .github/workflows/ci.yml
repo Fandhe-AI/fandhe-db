@@ -154,6 +154,10 @@ jobs:
       - name: Run test-default-build
         if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make test-default-build
+      # 公開パッケージ（engine の .crate）が crates.io の上限に近づいていないか（Issue #4109）。新しいジョブ名を足さず本ジョブに置く
+      - name: Run package-size-check
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
+        run: make package-size-check
 
   # --------------------------------------------------
   # crash-test 系の共有ビルド

@@ -198,6 +198,7 @@ impl EngineCore {
             &crate::sql::parser::LiteralSkip::NONE,
             &self.result_limits,
             schema_txn,
+            None,
         )?;
         let conflict = match insert.on_conflict.as_ref() {
             None => None,

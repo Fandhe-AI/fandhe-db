@@ -1168,6 +1168,13 @@ pub(super) fn check_post_ddl_statement(
         {
             !removed && (!schema_changed || added_only) && !temp_routed
         }
+        // Issue #4280: 投影に `nextval`・`currval` を持つ単一表走査。読み取り（走査）と採番の両方の条件を満たすときだけ受理する。
+        // 単一表の `Scan` は [`post_ddl_read_allowed`] が常に受理する形なので、ここは採番側の条件だけを足す。
+        ParsedSql::Statement(Statement::Scan(v))
+            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) =>
+        {
+            !removed && (!schema_changed || added_only) && !temp_routed
+        }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
             | Statement::SetTimeZone { .. }
@@ -1340,10 +1347,10 @@ const POST_DDL_COPY_UNSUPPORTED: &str =
 pub(super) fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     match stmt {
         Statement::Select(v) => v.using_plan().is_none(),
-        Statement::Aggregate(_)
-        | Statement::Scan(_)
-        | Statement::Join(_)
-        | Statement::SetOperation(_) => true,
+        // Issue #4280: 採番付きの `Scan` は書き込み（カーソル更新）を伴うため、読み取りとして素通りさせない
+        // （受理は `check_post_ddl_statement` の専用腕だけ）。
+        Statement::Scan(v) => !crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()),
+        Statement::Aggregate(_) | Statement::Join(_) | Statement::SetOperation(_) => true,
         Statement::ConstSelect(v) => !crate::sql::const_select::calls_routine(v, session.udfs()),
         _ => false,
     }

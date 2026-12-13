@@ -122,6 +122,9 @@ cat <<'EOF'
   tmp-leak-check
       テスト一時領域の残置検出ゲート
       $ scripts/check_tmp_leak.sh
+  package-size-check
+      公開パッケージ（engine の .crate）の圧縮後サイズが閾値以下か検査する
+      $ scripts/check_package_size.sh
   core-api-check
       コア API（VectorCore/SearchProvider）シグネチャ差分検知
       $ scripts/core_api_check.sh

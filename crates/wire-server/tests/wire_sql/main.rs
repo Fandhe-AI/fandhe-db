@@ -49,6 +49,7 @@ mod wire_privilege_oracle;
 mod wire_restore_generation;
 mod wire_result_rows_cap;
 mod wire_returning;
+mod wire_returning_definition_change;
 mod wire_role_ddl;
 mod wire_row_compare;
 mod wire_row_lock;
