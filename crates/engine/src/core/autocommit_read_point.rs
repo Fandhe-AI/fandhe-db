@@ -81,12 +81,26 @@ impl EngineCore {
         }
     }
 
+    /// 固定スナップショットを取り出さずに借りて `f` を呼ぶ。固定が無い、または別のコアの固定なら `None`。
+    /// `f` は固定の取り出し・張り替えを呼んではならない。
+    pub(super) fn with_pinned_snapshot<R>(
+        &self,
+        f: impl FnOnce(&redb::ReadTransaction) -> R,
+    ) -> Option<R> {
+        let key = self.pin_key();
+        PINNED.with(|p| match p.borrow().as_ref() {
+            Some((k, snap)) if *k == key => Some(f(snap)),
+            _ => None,
+        })
+    }
+
     /// 固定スナップショットの持ち主の識別（一時表のコアなど、別の `EngineCore` が取り出さないための比較用）。
     fn pin_key(&self) -> usize {
         std::ptr::from_ref(self) as usize
     }
 
-    /// `parsed` が、固定したスナップショットで読める永続側の読み取り文（`USING PLAN` を除く）か。
+    /// `parsed` が、固定したスナップショットで読める永続側の読み取り文か。静的な `EXPLAIN`
+    /// （JSON の包みを含む）も対象。`USING PLAN` は LLM 呼び出しを跨ぐので、VERBOSE は 2 回読むので対象外。
     pub(super) fn pinnable_read(parsed: &super::ParsedSql) -> bool {
         use super::ParsedSql;
         let inner = match parsed {
@@ -95,6 +109,12 @@ impl EngineCore {
             other => other,
         };
         match inner {
+            // VERBOSE は計画の後に追加情報のため最新を読み直す（2 回読む形は固定しない）。
+            ParsedSql::ExplainJson(target) => Self::pinnable_read(target),
+            ParsedSql::Statement(Statement::Explain(target)) => !matches!(
+                target,
+                crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some()
+            ),
             ParsedSql::Statement(Statement::Select(v)) => v.using_plan().is_none(),
             ParsedSql::Statement(
                 Statement::Aggregate(_)
@@ -121,13 +141,23 @@ pub(super) struct PinnedReadScope {
 
 impl PinnedReadScope {
     /// `point` が開いていて `parsed` が固定できる読み取り文のときだけ張る。張らないときは `point` をその場で破棄する。
+    /// 暗黙の write Tx で読むルーチン呼び出しの文も張らない（commit を跨いで握らないため）。
     pub(super) fn enter(
         engine: &EngineCore,
+        session: &SessionState,
         parsed: &super::ParsedSql,
         point: AutocommitReadPoint,
     ) -> Self {
         let snap = match point.snap {
-            Some(snap) if EngineCore::pinnable_read(parsed) => snap,
+            Some(snap)
+                if EngineCore::pinnable_read(parsed)
+                    && !EngineCore::calls_session_routine(
+                        session,
+                        Self::unwrap_persistent(parsed),
+                    ) =>
+            {
+                snap
+            }
             _ => {
                 return Self {
                     prev: None,
@@ -138,6 +168,16 @@ impl PinnedReadScope {
         Self {
             prev: PINNED.with(|p| p.borrow_mut().replace((engine.pin_key(), snap))),
             armed: true,
+        }
+    }
+}
+
+impl PinnedReadScope {
+    /// 永続側の包み（`SessionRouted`）を剥がした文。
+    fn unwrap_persistent(parsed: &super::ParsedSql) -> &super::ParsedSql {
+        match parsed {
+            super::ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            other => other,
         }
     }
 }
