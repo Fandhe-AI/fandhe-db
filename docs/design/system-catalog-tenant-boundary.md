@@ -596,7 +596,7 @@ O7 の「P 群は段 1 の前に置く」は、2026-12-13 の U9 の決定で §
 
 ## 9. 未決と決定済みの事項
 
-なお #3562 の U1・U3・U4・U5・U8・U9 は 2026-12-13 にオーナーが決定した（[判断材料](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676299204)・[採用](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676062855)）。U2・U6・U7・U10 は未決で、推奨を既定とし着手時に確認する。
+なお #3562 の U1・U3・U4・U5・U8・U9 は 2026-12-13 にオーナーが決定した（[判断材料](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676062855)・[採用](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676299204)）。U2・U6・U7・U10 は未決で、推奨を既定とし着手時に確認する。
 比較・決定の検討材料（本書の以前の版の D4 の払い出し方式の案・退けた代替案、D5〜D10、O2・O5・O10 の内容）は [#3562 のコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7068360472) にある。
 未決の間は既定の拒否（O1・D2）のままにする。決めたら本書に決定を追記するか、実装 Issue の受け入れ条件に移す。
 
