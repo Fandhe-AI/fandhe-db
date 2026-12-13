@@ -17,6 +17,22 @@ impl EngineCore {
         txn: &SessionTransaction<'_>,
         parsed: &ParsedSql,
     ) -> Result<(), SqlSurfaceError> {
+        self.check_conflict_inference_at_bind_at(
+            session,
+            txn,
+            parsed,
+            &super::AutocommitReadPoint::empty(),
+        )
+    }
+
+    /// [`Self::check_conflict_inference_at_bind`] の、自動コミットの共有スナップショット `point` を使う版（Issue #4302）。
+    pub fn check_conflict_inference_at_bind_at(
+        &self,
+        session: &SessionState,
+        txn: &SessionTransaction<'_>,
+        parsed: &ParsedSql,
+        point: &super::AutocommitReadPoint,
+    ) -> Result<(), SqlSurfaceError> {
         let persistent = match parsed {
             ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
             ParsedSql::SessionRouted(_) => return Ok(()),
@@ -34,7 +50,10 @@ impl EngineCore {
         let result = (|| {
             let schema = match txn.write_txn() {
                 Some(write_txn) => table_schema_in(write_txn, &stmt.table_name)?,
-                None => self.read_txn_with_schema(&stmt.table_name)?.1,
+                None => match point.snapshot() {
+                    Some(snap) => table_schema_in(snap, &stmt.table_name)?,
+                    None => self.read_txn_with_schema(&stmt.table_name)?.1,
+                },
             };
             crate::sql::parser::infer_conflict_target_columns(clause, &schema)
         })();

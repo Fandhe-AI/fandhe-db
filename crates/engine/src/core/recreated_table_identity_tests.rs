@@ -393,3 +393,153 @@ fn execute_check_rejects_view_recreated_with_same_body() {
         assert!(!msg.contains(needle), "{needle} leaked: {msg}");
     }
 }
+
+/// 自動コミットの共有スナップショット（Issue #4302）。`point` を開いた後の作り直し・取り消しは、`point` を渡した
+/// 段（同一性・束縛）には見えず、渡さない段（従来の入口）には見える。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）の「それ以外」と残る差 (1)。Bind 内は 1 つのスナップショットで判定する
+#[test]
+fn autocommit_bind_stages_share_the_opened_snapshot() {
+    let f = fx("readpoint-bind");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    let s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+        .expect("parse");
+    let txn = f.core.new_session_transaction();
+    let point = f.core.open_autocommit_read_point(&txn).expect("point");
+    assert!(point.is_open());
+    let before = f
+        .core
+        .prepared_relation_identity_in_txn_at(&s, &txn, &prepared, &point)
+        .expect("identity");
+
+    // 作り直し後に付与も無い: 最新を読む段は拒否し、`point` を読む段は作り直し前の状態で通る。
+    f.recreate_ca(false);
+    let shared = f
+        .core
+        .prepared_relation_identity_in_txn_at(&s, &txn, &prepared, &point)
+        .expect("identity at point");
+    assert_eq!(shared, before, "the point must not see the recreation");
+    let fresh = f
+        .core
+        .prepared_relation_identity_in_txn(&s, &txn, &prepared)
+        .expect("identity fresh");
+    assert_ne!(fresh, before);
+    f.core
+        .bind_refreshed_in_txn_at(&s, &txn, &prepared, &[], &point)
+        .expect("every decision of the bind comes from the one snapshot");
+    let e = f
+        .core
+        .bind_refreshed_in_txn(&s, &txn, &prepared, &[])
+        .expect_err("a fresh snapshot has no grant on the recreated table");
+    assert_eq!(e.wire_code(), "42501");
+    assert!(!e.to_string().contains('#'));
+
+    // Bind の終わりの照合は新しい最新を読むので、Bind 中の作り直しは従来どおり `0A000`。
+    let e = f
+        .core
+        .check_prepared_relation_identity_at_bind(&s, &txn, &prepared, &before)
+        .expect_err("the end-of-bind check still sees the recreation");
+    assert_eq!(e.wire_code(), "0A000");
+}
+
+/// 明示 Tx では共有スナップショットは空で、`BEGIN` 時点の読み取り元の選択は変わらない。
+#[test]
+fn explicit_txn_has_no_autocommit_read_point() {
+    let f = fx("readpoint-explicit");
+    let mut s = bound(f.alice, false);
+    let txn = f.begin(&mut s);
+    assert!(!f
+        .core
+        .open_autocommit_read_point(&txn)
+        .expect("point")
+        .is_open());
+}
+
+/// Execute: ゲートが読んだスナップショットのまま読み取る。ゲートの後に増えた行は見えず、点を渡さなければ見える。
+/// 一時表の文は別のコアが実行するので、固定したスナップショットを取り出さない。
+#[test]
+fn autocommit_execute_reads_the_snapshot_the_gate_checked() {
+    let f = fx("readpoint-exec");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
+    let mut s = bound(f.alice, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+        .expect("parse");
+    let mut txn = f.core.new_session_transaction();
+    let parsed = f
+        .core
+        .bind_refreshed_in_txn(&s, &txn, &prepared, &[])
+        .expect("bind");
+    macro_rules! rows {
+        ($point:expr) => {
+            match f
+                .core
+                .execute_prepared_in_txn_expecting_at(
+                    &ctx(),
+                    &mut s,
+                    &mut txn,
+                    &prepared,
+                    &parsed,
+                    None,
+                    $point,
+                )
+                .expect("execute")
+            {
+                crate::sql::SqlOutcome::Query(r) => r.rows.len(),
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        };
+    }
+
+    let point = f.core.open_autocommit_read_point(&txn).expect("point");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (2, '[1,2]', 2)");
+    assert_eq!(rows!(point), 1);
+    let empty = crate::core::AutocommitReadPoint::empty();
+    assert_eq!(rows!(empty), 2);
+
+    // 固定は 1 回の実行だけに効く。次の実行は新しい行を見る。
+    let point = f.core.open_autocommit_read_point(&txn).expect("point");
+    assert_eq!(rows!(point), 2);
+
+    // 一時表の文は、点が開いていても一時表の行を読む。
+    f.core
+        .execute_sql_in_session(
+            &ctx(),
+            &mut s,
+            "CREATE TEMP TABLE tmp1 (id BIGINT PRIMARY KEY, n BIGINT)",
+        )
+        .expect("temp table");
+    f.core
+        .execute_sql_in_session(&ctx(), &mut s, "INSERT INTO tmp1 (id, n) VALUES (7, 7)")
+        .expect("temp row");
+    let tprep = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, "SELECT n FROM tmp1 LIMIT 5", &[])
+        .expect("parse temp");
+    let tparsed = f
+        .core
+        .bind_refreshed_in_txn(&s, &txn, &tprep, &[])
+        .expect("bind temp");
+    let point = f.core.open_autocommit_read_point(&txn).expect("point");
+    match f
+        .core
+        .execute_prepared_in_txn_expecting_at(
+            &ctx(),
+            &mut s,
+            &mut txn,
+            &tprep,
+            &tparsed,
+            None,
+            point,
+        )
+        .expect("temp execute")
+    {
+        crate::sql::SqlOutcome::Query(r) => assert_eq!(r.rows.len(), 1),
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}

@@ -1094,6 +1094,7 @@ impl EngineCore {
             None,
             (None, None, None),
             true,
+            None,
         );
         self.scrub_for_session(session, result)
     }
@@ -1109,7 +1110,7 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        self.bind_prepared_in_txn_impl(session, txn, prepared, values, true)
+        self.bind_prepared_in_txn_impl(session, txn, prepared, values, true, None)
     }
 
     /// [`Self::bind_prepared_in_txn`] の再解決なし版（Issue #3197）。呼び出し元が
@@ -1124,7 +1125,26 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        self.bind_prepared_in_txn_impl(session, txn, prepared, values, false)
+        self.bind_refreshed_in_txn_at(
+            session,
+            txn,
+            prepared,
+            values,
+            &super::AutocommitReadPoint::empty(),
+        )
+    }
+
+    /// [`Self::bind_refreshed_in_txn`] の、自動コミットの共有スナップショット `point` を使う版（Issue #4302）。
+    /// USAGE・表の権限の判定と束縛の再 parse が `point` の 1 つの時点を読む。
+    pub fn bind_refreshed_in_txn_at(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        values: &[Option<Vec<u8>>],
+        point: &super::AutocommitReadPoint,
+    ) -> Result<ParsedSql, SqlSurfaceError> {
+        self.bind_prepared_in_txn_impl(session, txn, prepared, values, false, point.snapshot())
     }
 
     /// 拡張クエリの公開入口が返すエラーを、解決テナントに応じて scrub する共通の出口（内部キー `#<id>.<name>` を
@@ -1150,8 +1170,9 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
         refresh: bool,
+        shared: Option<&redb::ReadTransaction>,
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        self.bind_prepared_in_txn_unscrubbed(session, txn, prepared, values, refresh)
+        self.bind_prepared_in_txn_unscrubbed(session, txn, prepared, values, refresh, shared)
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
@@ -1163,6 +1184,7 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
         refresh: bool,
+        shared: Option<&redb::ReadTransaction>,
     ) -> Result<ParsedSql, SqlSurfaceError> {
         // Issue #3551: DDL 済みの Tx の Bind は、再 parse・検証・ビュー展開の名前解決を write txn の内容
         // （重ね見）で行う。重ね見は拒否の判定（ビュー展開・`ON CONFLICT ON CONSTRAINT` 等）も兼ねる。
@@ -1175,7 +1197,7 @@ impl EngineCore {
         // Issue #3769: 束縛・再解決の区間だけビュー・matview の定義を write txn から読み、定義を返した文は
         // 簡易クエリと同じ形の判定を通す（それ以外は従来の固定文言の `0A000`）。
         let (result, expanded) = crate::sql::txn_overlay::with_view_reads(&self.storage, || {
-            self.bind_prepared_in_txn_body(session, txn, prepared, values, refresh)
+            self.bind_prepared_in_txn_body(session, txn, prepared, values, refresh, shared)
         });
         if expanded {
             let parsed = result?;
@@ -1195,12 +1217,13 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
         refresh: bool,
+        shared: Option<&redb::ReadTransaction>,
     ) -> Result<ParsedSql, SqlSurfaceError> {
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         // Tx の版を持つ文・DDL 済みの Tx は、Tx の版の照合つきで解決し直してから束縛する
         // （版が食い違う文は再 Parse して公告済みの内容と照合する）。
         if refresh && (txn.has_ddl() || prepared.catalog_view().is_some()) {
-            let refreshed = self.refresh_prepared_for_txn(session, txn, prepared)?;
+            let refreshed = self.refresh_prepared_for_txn_at(session, txn, prepared, shared)?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             let read_snap = Self::begin_snapshot_of(txn)?;
             return self.bind_prepared_in_session_snap(
@@ -1214,6 +1237,7 @@ impl EngineCore {
                     Self::schema_usage_writer(txn)?,
                 ),
                 false,
+                shared,
             );
         }
         let read_snap = Self::begin_snapshot_of(txn)?;
@@ -1235,6 +1259,7 @@ impl EngineCore {
                 Self::schema_usage_writer(txn)?,
             ),
             refresh,
+            shared,
         )
     }
 
@@ -1381,8 +1406,33 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         parsed: &ParsedSql,
     ) -> Result<(), SqlSurfaceError> {
-        let result =
-            self.recheck_prepared_read_privileges_unscrubbed(session, txn, prepared, parsed);
+        self.recheck_prepared_read_privileges_in_txn_at(
+            session,
+            txn,
+            prepared,
+            parsed,
+            &super::AutocommitReadPoint::empty(),
+        )
+    }
+
+    /// [`Self::recheck_prepared_read_privileges_in_txn`] の、自動コミットの共有スナップショット `point` を使う版
+    /// （Issue #4302）。最新の判定が `point` を読むので、同一性の照合（[`Self::check_prepared_relation_identity_at`]）と
+    /// 同じ時点になる。
+    pub fn recheck_prepared_read_privileges_in_txn_at(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        parsed: &ParsedSql,
+        point: &super::AutocommitReadPoint,
+    ) -> Result<(), SqlSurfaceError> {
+        let result = self.recheck_prepared_read_privileges_unscrubbed(
+            session,
+            txn,
+            prepared,
+            parsed,
+            point.snapshot(),
+        );
         result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
@@ -1399,7 +1449,7 @@ impl EngineCore {
         // Bind と同じ順（拡張クエリの DDL 済み Tx の拒否が権限の判定より先）。
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))?;
-        self.recheck_prepared_read_privileges_unscrubbed(session, txn, prepared, parsed)
+        self.recheck_prepared_read_privileges_unscrubbed(session, txn, prepared, parsed, None)
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
@@ -1410,6 +1460,7 @@ impl EngineCore {
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         prepared: &super::PreparedSql,
         parsed: &ParsedSql,
+        shared: Option<&redb::ReadTransaction>,
     ) -> Result<(), SqlSurfaceError> {
         let parsed = parsed.peel_session_route();
         // SCHEMA の USAGE の DDL だけの Tx は、共有 write txn の判定だけで通す（確定済みとの AND にしない。Issue #4040）。
@@ -1431,8 +1482,13 @@ impl EngineCore {
         let latest = if session.object_privileges_enforced()
             && (read_snap.is_some() || usage_snap.is_none() || select_snap.is_none())
         {
-            latest_own = self.begin_read_txn()?;
-            Some(&latest_own)
+            match shared {
+                Some(s) => Some(s),
+                None => {
+                    latest_own = self.begin_read_txn()?;
+                    Some(&latest_own)
+                }
+            }
         } else {
             None
         };
@@ -1457,6 +1513,23 @@ impl EngineCore {
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         prepared: &super::PreparedSql,
     ) -> Result<PreparedRelationIdentity, SqlSurfaceError> {
+        self.prepared_relation_identity_in_txn_at(
+            session,
+            txn,
+            prepared,
+            &super::AutocommitReadPoint::empty(),
+        )
+    }
+
+    /// [`Self::prepared_relation_identity_in_txn`] の、自動コミットの共有スナップショット `point` を使う版
+    /// （Issue #4302）。`BEGIN` 時点のスナップショットが無いとき、最新を開き直さず `point` から引く。
+    pub fn prepared_relation_identity_in_txn_at(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        point: &super::AutocommitReadPoint,
+    ) -> Result<PreparedRelationIdentity, SqlSurfaceError> {
         let result = (|| {
             if !session.object_privileges_enforced()
                 || matches!(prepared.route, PreparedRoute::Temp(_))
@@ -1473,7 +1546,7 @@ impl EngineCore {
                 } else {
                     None
                 };
-            let (ids, revisions) = match read_snap {
+            let (ids, revisions) = match read_snap.or(point.snapshot()) {
                 Some(snap) => {
                     crate::catalog::privilege::relation_identity_closure_with_revisions_in_txn(
                         snap, &names,
@@ -1497,10 +1570,28 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         expected: &PreparedRelationIdentity,
     ) -> Result<(), SqlSurfaceError> {
+        self.check_prepared_relation_identity_at(
+            session,
+            txn,
+            prepared,
+            expected,
+            &super::AutocommitReadPoint::empty(),
+        )
+    }
+
+    /// [`Self::check_prepared_relation_identity`] の、自動コミットの共有スナップショット `point` を使う版（Issue #4302）。
+    pub fn check_prepared_relation_identity_at(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        expected: &PreparedRelationIdentity,
+        point: &super::AutocommitReadPoint,
+    ) -> Result<(), SqlSurfaceError> {
         if !session.object_privileges_enforced() {
             return Ok(());
         }
-        let current = self.prepared_relation_identity_in_txn(session, txn, prepared)?;
+        let current = self.prepared_relation_identity_in_txn_at(session, txn, prepared, point)?;
         // 表の版は比べない（索引・制約の DDL で既存の portal を失効させない。`sql-cursor-with-hold.md` D4）。
         // ビュー・matview は本文が同一の作り直しも拾うため版も比べる。
         if current.matches_for_execute(expected) {
@@ -1573,6 +1664,23 @@ impl EngineCore {
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         prepared: &super::PreparedSql,
     ) -> Result<(), SqlSurfaceError> {
+        self.recheck_prepared_schema_usage_in_txn_at(
+            session,
+            txn,
+            prepared,
+            &super::AutocommitReadPoint::empty(),
+        )
+    }
+
+    /// [`Self::recheck_prepared_schema_usage_in_txn`] の、自動コミットの共有スナップショット `point` を使う版
+    /// （Issue #4302）。`BEGIN` 時点のスナップショットで判定しないときは `point` を読む。
+    pub fn recheck_prepared_schema_usage_in_txn_at(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        point: &super::AutocommitReadPoint,
+    ) -> Result<(), SqlSurfaceError> {
         let result = (|| {
             if let Some(w) = Self::schema_usage_writer(txn)? {
                 return self.recheck_prepared_schema_usage_writer(session, prepared, w);
@@ -1588,7 +1696,12 @@ impl EngineCore {
             } else {
                 None
             };
-            self.recheck_prepared_schema_usage_snap(session, prepared, snap, latest)
+            self.recheck_prepared_schema_usage_snap(
+                session,
+                prepared,
+                snap.or(point.snapshot()),
+                latest,
+            )
         })();
         result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
@@ -1796,6 +1909,7 @@ impl EngineCore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_prepared_in_session_snap(
         &self,
         session: &SessionState,
@@ -1810,6 +1924,9 @@ impl EngineCore {
             Option<&redb::WriteTransaction>,
         ),
         refresh: bool,
+        // 自動コミットで共有する最新のスナップショット。`read_snap`（`BEGIN` 時点）が無いときだけ、再解決・束縛・
+        // 最新側の権限判定が自前で開く代わりにこれを読む（Issue #4302）。
+        shared: Option<&redb::ReadTransaction>,
     ) -> Result<ParsedSql, SqlSurfaceError> {
         let temp = session.temp_tables();
         match &prepared.route {
@@ -1846,6 +1963,7 @@ impl EngineCore {
                 // （自動コミット）では、ここで 1 つ確定したスナップショットを両方に使い、2 回の照会の間に別接続が
                 // 先行 path へ同名の表を作っても、検証した表と記録する表がずれないようにする（Issue #3197）。
                 let own_snap = if read_snap.is_none()
+                    && shared.is_none()
                     && matches!(prepared.dummy_parsed, ParsedSql::Copy(_))
                     && (session.search_path_may_hold_tenant_schema()
                         || session.search_path_hides_public())
@@ -1857,7 +1975,7 @@ impl EngineCore {
                 // `BEGIN` 時点のスナップショットか（呼び出し元が渡した読み取り元。`COPY` 用に自前で開いた
                 // 最新のスナップショットとは区別する。Issue #3561 の最新状態での USAGE の追加判定に使う）。
                 let reads_begin = read_snap.is_some();
-                let read_snap = read_snap.or(own_snap.as_ref());
+                let read_snap = read_snap.or(shared).or(own_snap.as_ref());
                 // Issue #3197: Parse 後に変わった path・カタログで解決し直す（解決が変わっていれば再 Parse した
                 // 文を使う。以降の検査・束縛は解決後の文に対して行う）。
                 // `refresh == false` は呼び出し元が解決済みの文を渡した入口（二重解決を避ける）。
@@ -1866,6 +1984,7 @@ impl EngineCore {
                 let refreshed = if refresh {
                     let path_src = writer_src.or_else(|| {
                         Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap)
+                            .or(shared)
                             .map(super::PathSnap::Read)
                     });
                     self.refresh_prepared_src(session, prepared, path_src, overlay_probe)?
@@ -1902,8 +2021,13 @@ impl EngineCore {
                     let latest = if session.object_privileges_enforced()
                         && (usage_snap.is_none() || reads_begin)
                     {
-                        latest_own = self.begin_read_txn()?;
-                        Some(&latest_own)
+                        match shared {
+                            Some(s) => Some(s),
+                            None => {
+                                latest_own = self.begin_read_txn()?;
+                                Some(&latest_own)
+                            }
+                        }
                     } else {
                         None
                     };

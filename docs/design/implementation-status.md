@@ -3851,3 +3851,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 検証: `recreated_table_identity_tests`（本文が同一のビューの作り直し。ビューの `ids` は定義のバイト列なので作り直しで変わらず、版の比較だけが拒否する）・`temp_route` の単体テスト（`matches_for_execute` は版だけの差でビュー・matview を拒否し、表は通す）・`schema_acl_tests`（カーソルの Describe(S) の DDL 後の拒否）。
 - 未検証: Tx を持つ入口の出口の scrub 統一（`scrub_error_in_txn`）は固定するテストが無い。`schema_added` のみの Tx には表が無く、3 入口（同一性の取得・Execute 直前の再検査・USAGE の再検査）が内部キーつきの文言を返す状態を作れないため。
 - 対象外: 自動コミットの Bind・Execute を 1 スナップショットにする統合、続きの Execute の `0A000` の wire テスト、portal の列の食い違いの特性テストは未実装（#4299 に残る）。依存の変更なし。
+
+### Issue #4302: 自動コミットの Bind・Execute を 1 メッセージ内で 1 つのスナップショットにする（SQL-40・RLS-12 のポインタ）
+
+- 変更: `EngineCore::open_autocommit_read_point`（`Idle` のときだけ最新の確定済みスナップショットを 1 回開く `AutocommitReadPoint`。`Clone` なし・portal 非保存）と、Bind の各段・Execute の同一性の照合・権限の再検査の `_at` 版を追加。wire の `handle_bind_body`・`execute_portal` が 1 つ開いて全段へ渡す。Execute は `execute_prepared_in_txn_expecting_at` が、`USING PLAN` を除く永続側の読み取り文の実際の読み取りにも同じスナップショットを使う（文単位のスレッドローカルを最初の読み取り腕が 1 回だけ取り出す）。Bind の終わりの照合は新しい最新のまま。既存の入口は空のハンドルへ委譲し挙動を変えない。設計: `schema-tenant-namespace.md`「自動コミットの Bind・Execute」。依存・`unsafe` の変更なし。
+- 解釈: 受入基準の「Bind から Execute まで同じスナップショット」は、設計記録が採らないと確定した portal への保持（DoS）を避け、Bind の内側と Execute の内側をそれぞれ 1 つにする形で満たした。Bind と Execute の間は Execute の照合・列の比較・ACL の再検査が守る。
+- 検証: engine の `recreated_table_identity_tests`（`autocommit_bind_stages_share_the_opened_snapshot`・`autocommit_execute_reads_the_snapshot_the_gate_checked`。ハンドルを空にすると失敗することを確認。一時表の対照を含む）。競合の挟み込みは wire 越しに決定的に起こせないため engine で固定。
+- 対象外: Bind から Execute を跨ぐ保持（DoS のため採らない確定事項）。`USING PLAN`・静的な `EXPLAIN`・書き込み文・`COPY` の読み取りの共有。
