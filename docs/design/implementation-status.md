@@ -3883,3 +3883,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 原因: 1 文の実行は 0.1ms 前後で、ランダム待機の kill が生成列の段（stage 5）の実行中に当たるのは 60 反復で 2〜6 件程度だった。0 件の run が数 % の確率で起き、run 全体の観測 0 件の失敗判定に掛かっていた。
 - 変更: `scripts/crash_test_ddl.sh` の各セットの通常の 60 反復の後に、狙い撃ちの反復を 3 回足した。writer を SIGSTOP で止めて write.log の最後の進行行を覗き、`STMT ... stage=5` なら止めたまま SIGKILL、そうでなければ SIGCONT で再開して覗き直す（上限 500 回。上限なら通常どおり SIGKILL）。kill 後の分類・判定は通常の反復と同じで、stage 5 の実行中の観測が 0 件なら従来どおり失敗する。通常の反復の待機・判定は変えていない。
 - 対象外: なし。
+
+### Issue #4315: matview の一意性の有効性の状態を世代に結び付ける（TABLE-42 のポインタ）
+
+- 変更: `matview_unique_validity` の値を v2（`[版][世代 u64 LE][件数][エントリ*]`）にした。キー・型の組（`SHAPES`）は不変。`read_unique_validity` は、現行の世代の実体メタ（関門）に加えて値の世代の一致を要求し、v1・世代 0・世代違い・decode 不能・未帰属の定義を無効と読む。`encode_eligible_entries` は世代を受け取り（世代 0 は有効にしない）、`mark_*`・`mark_index_valid_for_context_in_txn` は現行の世代で書き、別の世代・v1 の既存値は引き継がない。`remove_index_unique_validity_in_txn` は保存された世代のまま書き戻し、v1 は消す。DROP・CREATE の同期消去と起動時の文脈の掃除は変えない。方式の理由は `matview-materialization-boundary.md` の 8 節「状態の世代化（#4315）」。
+- 挙動差: 既存 DB の v1 状態は全文脈で無効と読むため、`REFRESH ... CONCURRENTLY` は plain の `REFRESH`（または実体化ジョブの入れ替え・`CREATE UNIQUE INDEX`）で v2 に書き直されるまで `55000` になる（ダンプ復元後と同じ回復手順）。
+- 検証: `core/matview_unique_validity_generation_tests.rs`（`WITH NO DATA` → `WITH DATA`・同名の再作成・掃除の未完了・v1。関門を通る形で旧世代の値を書き戻し、`read_unique_validity` の無効・bob の `CONCURRENTLY` の `55000`・`ON CONFLICT` の `42809`・alice の成功を確認）、`catalog/materialized/tests.rs`・`unique_validity/tests.rs` の世代・v1・世代 0 のケース。`read_unique_validity` の世代の比較を外すと新テストが失敗することを確認し、元に戻した。`table_generation_bump_coverage` の行番号を更新した。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 更新待ち・更新失敗の文脈の有効性と適格は #4316。

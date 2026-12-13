@@ -146,6 +146,20 @@ fn raw(s: &Storage) -> BTreeMap<(String, Vec<u8>), Vec<u8>> {
     out
 }
 
+/// `mv` の現行の定義の世代（未帰属・定義なしなら 0）。
+fn current_gen(s: &Storage) -> u64 {
+    let rt = s.db().begin_read().expect("read");
+    match super::super::entity_location::resolve_in(&rt, "mv").expect("resolve") {
+        super::super::entity_location::Resolved::At(loc, _) => loc.generation(),
+        _ => 0,
+    }
+}
+
+/// 世代つき（v2）の値を現行の世代で符号化する。
+fn enc(s: &Storage, entries: &Entries) -> Vec<u8> {
+    encode_entries(current_gen(s), entries).expect("enc")
+}
+
 fn raw_of(s: &Storage, tenant: &str) -> Option<Vec<u8>> {
     raw(s)
         .get(&("mv".to_string(), key(tenant).as_bytes().to_vec()))
@@ -223,11 +237,20 @@ fn malformed_state_reads_invalid_never_err() {
     let mut trailing = good.clone();
     trailing.push(0);
     let mut huge_count = good.clone();
-    huge_count[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+    huge_count[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+    let g = current_gen(&s);
+    let mut zero_gen = good.clone();
+    zero_gen[1..9].copy_from_slice(&0u64.to_le_bytes());
+    let mut older_gen = good.clone();
+    older_gen[1..9].copy_from_slice(&(g - 1).to_le_bytes());
+    let mut newer_gen = good.clone();
+    newer_gen[1..9].copy_from_slice(&(g + 1).to_le_bytes());
     let mut long_name = vec![VALIDITY_FORMAT_VERSION];
+    long_name.extend_from_slice(&g.to_le_bytes());
     long_name.extend_from_slice(&1u32.to_le_bytes());
     long_name.extend_from_slice(&u32::MAX.to_le_bytes());
     let mut bad_utf8 = vec![VALIDITY_FORMAT_VERSION];
+    bad_utf8.extend_from_slice(&g.to_le_bytes());
     bad_utf8.extend_from_slice(&1u32.to_le_bytes());
     bad_utf8.extend_from_slice(&2u32.to_le_bytes());
     bad_utf8.extend_from_slice(&[0xff, 0xfe]);
@@ -238,6 +261,9 @@ fn malformed_state_reads_invalid_never_err() {
         good[..good.len() - 1].to_vec(),
         trailing,
         huge_count,
+        zero_gen,
+        older_gen,
+        newer_gen,
         long_name,
         bad_utf8,
     ];
@@ -252,11 +278,11 @@ fn malformed_state_reads_invalid_never_err() {
     // 列リストの不一致・未知の索引名。
     let mut entries = Entries::new();
     entries.insert("ux".to_string(), vec!["n".to_string()]);
-    put_raw(&s, "alice", &encode_entries(&entries).expect("enc"));
+    put_raw(&s, "alice", &enc(&s, &entries));
     assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
     let mut entries = Entries::new();
     entries.insert("ghost".to_string(), vec!["label".to_string()]);
-    put_raw(&s, "alice", &encode_entries(&entries).expect("enc"));
+    put_raw(&s, "alice", &enc(&s, &entries));
     assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
 
     // 壊れた値の上に有効を書くと、新しいエントリだけが有効になる。
@@ -340,7 +366,7 @@ fn drop_index_removes_only_that_index_from_every_context() {
         );
     }
     for v in raw(&s).values() {
-        let entries = decode_entries(v).expect("decode");
+        let (_, entries) = decode_entries(v).expect("decode");
         assert!(!entries.contains_key("ux"), "DROP 直後の状態に ux が無い");
     }
     // 同名・同列で作り直すと、実行者（alice）の文脈だけが有効になる（Issue #3865）。bob・carol は
@@ -474,7 +500,7 @@ fn only_eligible_declarations_are_recorded() {
     ))
     .expect("plain");
     fill(&s);
-    let entries = decode_entries(&raw_of(&s, "alice").expect("alice")).expect("decode");
+    let (_, entries) = decode_entries(&raw_of(&s, "alice").expect("alice")).expect("decode");
     assert_eq!(
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["ux", "uy"]
@@ -492,7 +518,7 @@ fn create_unique_index_prunes_stale_and_survives_corrupt_values() {
     let mut entries = Entries::new();
     entries.insert("ghost".to_string(), vec!["label".to_string()]);
     entries.insert("ux".to_string(), vec!["n".to_string()]);
-    put_raw(&s, "bob", &encode_entries(&entries).expect("enc"));
+    put_raw(&s, "bob", &enc(&s, &entries));
     let bob_before = raw_of(&s, "bob");
     create_index_as(&s, &unique_index("uz", "mv", &["label", "n"]), "alice");
     assert_eq!(read(&s, "uz", "alice"), UniqueValidity::Valid);
@@ -501,7 +527,7 @@ fn create_unique_index_prunes_stale_and_survives_corrupt_values() {
     }
     assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
     assert_eq!(raw_of(&s, "bob"), bob_before, "bob の値は触れられない");
-    let alice = decode_entries(&raw_of(&s, "alice").expect("alice")).expect("decode");
+    let (_, alice) = decode_entries(&raw_of(&s, "alice").expect("alice")).expect("decode");
     assert_eq!(
         alice.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["uz"]
@@ -596,7 +622,7 @@ fn concurrent_eligibility_treats_broken_or_mismatched_state_as_ineligible() {
     // 宣言（label）と列リストが違うエントリ。
     let mut entries = Entries::new();
     entries.insert("ux".to_string(), vec!["n".to_string()]);
-    put_raw(&s, "alice", &encode_entries(&entries).expect("encode"));
+    put_raw(&s, "alice", &enc(&s, &entries));
     assert!(!eligible(&s, "alice"));
 }
 
@@ -711,4 +737,85 @@ fn live_backup_copy_reads_the_same_unique_validity_and_missing_contexts_as_inval
         .verify_integrity(&crate::storage::IntegrityOptions::default())
         .expect("verify")
         .is_consistent());
+}
+
+/// 世代なし（v1）の値を組む（載せる版以外は v2 と同じ並び）。
+fn v1_value(entries: &Entries) -> Vec<u8> {
+    let mut out = vec![1u8];
+    push_count(&mut out, entries.len()).expect("count");
+    for (index, columns) in entries {
+        push_str(&mut out, index).expect("index");
+        push_count(&mut out, columns.len()).expect("cols");
+        for c in columns {
+            push_str(&mut out, c).expect("col");
+        }
+    }
+    out
+}
+
+fn ux_entries() -> Entries {
+    let mut entries = Entries::new();
+    entries.insert("ux".to_string(), vec!["label".to_string()]);
+    entries
+}
+
+#[test]
+fn v1_state_reads_invalid_even_with_entity_meta_and_matching_entries() {
+    let (_g, s) = setup("uv-v1-invalid");
+    put_raw(&s, "alice", &v1_value(&ux_entries()));
+    assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
+    // v1 の上に有効を書くと、v2 の新しいエントリだけが有効になる。
+    mark(&s, "uy", "alice");
+    assert_eq!(read(&s, "uy", "alice"), UniqueValidity::Valid);
+    assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
+    let (g, _) = decode_entries(&raw_of(&s, "alice").expect("alice")).expect("v2");
+    assert_eq!(g, current_gen(&s));
+}
+
+#[test]
+fn state_of_another_generation_reads_invalid_and_is_not_inherited() {
+    let (_g, s) = setup("uv-other-gen");
+    let other = encode_entries(current_gen(&s) + 1, &ux_entries()).expect("enc");
+    put_raw(&s, "alice", &other);
+    assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
+    mark(&s, "uy", "alice");
+    assert_eq!(read(&s, "uy", "alice"), UniqueValidity::Valid);
+    assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
+
+    // CREATE UNIQUE INDEX 相当の記録も、別の世代のエントリを引き継がない。
+    let older = encode_entries(current_gen(&s) - 1, &ux_entries()).expect("enc");
+    put_raw(&s, "bob", &older);
+    let ux = index_def(&s, "ux");
+    let uy = index_def(&s, "uy");
+    apply_txn(&s, |t| {
+        mark_index_valid_for_context_in_txn(t, &uy, &[ux.clone(), uy.clone()], &key("bob"))
+            .expect("mark");
+    });
+    assert_eq!(read(&s, "uy", "bob"), UniqueValidity::Valid);
+    assert_eq!(read(&s, "ux", "bob"), UniqueValidity::Invalid);
+}
+
+#[test]
+fn drop_index_keeps_the_stored_generation_and_removes_v1_values() {
+    let (_g, s) = setup("uv-drop-index-gen");
+    mark(&s, "ux", "alice");
+    mark(&s, "uy", "alice");
+    let (before, _) = decode_entries(&raw_of(&s, "alice").expect("alice")).expect("v2");
+    put_raw(&s, "bob", &v1_value(&ux_entries()));
+    apply_txn(&s, |t| {
+        remove_index_unique_validity_in_txn(t, "mv", "ux").expect("remove");
+    });
+    let (after, entries) = decode_entries(&raw_of(&s, "alice").expect("alice")).expect("v2");
+    assert_eq!(after, before, "残すエントリは保存された世代のまま");
+    assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["uy"]);
+    assert_eq!(read(&s, "uy", "alice"), UniqueValidity::Valid);
+    assert!(raw_of(&s, "bob").is_none(), "v1 の値はキーごと消える");
+}
+
+#[test]
+fn zero_generation_is_never_encoded() {
+    let (_g, s) = setup("uv-zero-gen");
+    let defs = vec![index_def(&s, "ux")];
+    assert!(encode_eligible_entries(&defs, 0).expect("enc").is_none());
+    assert!(encode_eligible_entries(&defs, 1).expect("enc").is_some());
 }

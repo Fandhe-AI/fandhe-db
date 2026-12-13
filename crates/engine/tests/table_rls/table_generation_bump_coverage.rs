@@ -104,7 +104,11 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("catalog/materialized/unique_validity/tests.rs", 125),
-    ("catalog/materialized/unique_validity/tests.rs", 321),
+    ("catalog/materialized/unique_validity/tests.rs", 347),
+    // Issue #4315: `catalog/materialized/unique_validity.rs` の試験用の状態の書き戻し（`put_raw_state_for_test`）の commit 入口。
+    // 書き込むのは UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
+    // （バンプ対象の表が構造的に存在しない）ため対象外。
+    ("catalog/materialized/unique_validity.rs", 508),
     // Issue #3939: `catalog/materialized/materialization_marks/tests.rs` のテスト fixture の commit 入口（`txn_commit`）。
     // 書き込むのは matview の実体化待ちの印の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。

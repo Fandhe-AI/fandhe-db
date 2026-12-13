@@ -1276,7 +1276,7 @@ fn write_entities_in_txn(
                 enforce_unique_rows(&sets, rows, false)?;
             }
         }
-        validity = unique_validity::encode_eligible_entries(&defs)?;
+        validity = unique_validity::encode_eligible_entries(&defs, generation)?;
     }
     delete_all_meta_in_txn(write_txn, name, generation)?;
     delete_rows_table_in_txn(write_txn, name, generation)?;
@@ -1503,7 +1503,7 @@ pub(crate) fn write_context_entity_in_txn(
         enforce_unique_rows(&sets, rows, interruptible)?;
     }
     // 書き込み後に論理エラーを返す余地を残さないよう、記録する値は書き込み前に符号化しておく。
-    let validity = unique_validity::encode_eligible_entries(&defs)?;
+    let validity = unique_validity::encode_eligible_entries(&defs, loc.generation())?;
     // 符号化前提（テナント ID の非空・長さ上限）は行数に関係なく先に検査する。行ループ内だけで
     // 検査すると行 0 件の文脈で素通りし、行ありの文脈と成否が分かれる（空・非空の parity 崩れ）。
     if ctx.tenant_id().is_empty() || u8::try_from(ctx.tenant_id().len()).is_err() {
@@ -2078,8 +2078,8 @@ pub(crate) fn drop_materialized_view_with(
         }
     }
     super::relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
-    // 一意性の有効性は鍵に世代を持たないので、掃除要求に任せず同じ txn で消す（作り直しが古い「有効」を
-    // 引き継がない。Issue #3858・#3947）。件数は UNIQUE 索引を持つ文脈数で、実体の行数には依存しない。
+    // 一意性の有効性は値に世代を持ち、読み取りも世代を照合する。多重防御として掃除要求に任せず同じ txn でも消す
+    // （Issue #3858・#3947・#4315）。件数は UNIQUE 索引を持つ文脈数で、実体の行数には依存しない。
     unique_validity::remove_all_unique_validity_with(write_txn, name, interruptible)?;
     // 実体（世代つきのメタ・行表・印）は消さず、（名前・世代）の掃除要求を書く（TABLE-42。Issue #3947）。
     // 要求を起点にした削除は掃除ジョブ（#3949）が行う。読み取りは定義が無いので `42P01`、作り直しは新しい世代。
