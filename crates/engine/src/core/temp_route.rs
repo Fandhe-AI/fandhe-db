@@ -836,6 +836,7 @@ impl EngineCore {
     /// Issue #1684）。一時カタログが空、または文が一時表の名前を含まなければ従来と同一。一時表の
     /// 名前を含む文は一時コアで構造検証し（一時表だけを参照する DML・読み取り・索引 DDL のみ。
     /// 混在・対象外の文種は `0A000`）、結果を一時表の経路として印付けする。
+    /// - 権限: 主体を受ける入口として表・列の ACL を検査する（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn parse_sql_prepared_with_declared_in_session(
         &self,
         session: &SessionState,
@@ -1079,6 +1080,7 @@ impl EngineCore {
     ///   変わっていれば `0A000`。
     /// - それ以外: 従来の [`Self::bind_prepared`]。一時カタログが空でなければ、文が一時表の名前を
     ///   含まないことを確かめてから永続側の文として世代つきで包む（含めば陳腐化＝`0A000`）。
+    /// - 権限: 主体を受ける入口として表・列の ACL を検査する（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn bind_prepared_in_session(
         &self,
         session: &SessionState,
@@ -1099,6 +1101,7 @@ impl EngineCore {
     /// [`Self::bind_prepared_in_session`] の明示トランザクション対応版（拡張クエリの Bind。Issue #2403）。
     /// writer 取得前のトランザクションでは、永続側の再 parse（検証・ビュー展開）を `BEGIN` 時点の
     /// スナップショットのカタログで行い、簡易クエリ経路と検証の参照時点を揃える。
+    /// - 権限: 主体を受ける入口として表・列の ACL を検査する（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn bind_prepared_in_txn(
         &self,
         session: &SessionState,
@@ -1113,6 +1116,7 @@ impl EngineCore {
     /// [`crate::core::EngineCore::refresh_prepared_in_txn`] で解決し直した文を渡す入口で、Bind の中で再度 refresh しない。
     /// 検査・束縛・関係の同一性・portal の保持が同じ 1 回の解決結果を見る（refresh を 2 回挟むと、その間に別接続が
     /// path 前方へ同名の関係を作った場合に、同一性検査の対象と実際の束縛先が食い違う）。
+    /// - 権限: 主体を受ける入口として表・列の ACL を検査する（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn bind_refreshed_in_txn(
         &self,
         session: &SessionState,

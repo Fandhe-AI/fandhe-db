@@ -105,7 +105,8 @@
   値の表現は既存の型付きセル（`sql::exec::Cell`＋`catalog::ColumnType`）の再利用を推奨し、
   最終判断は #2225
 - `%TYPE`・`%ROWTYPE`・`RECORD` は呼び出し時に表のカタログから解決する。対応は既存
-  `ColumnType` の集合に限り、それ以外（多相型など）は `0A000`
+  `ColumnType` の集合に限り、それ以外（多相型など）は `0A000`。参照先の表の SELECT 権限は要求せず（PG17 と同じ）、
+  修飾名のときだけ SCHEMA の USAGE を要求する（`42501`。「Issue #3630 追記」）
 
 ### D5. 実行モデル: 同一 Tx・同一 RLS・書き込み経路の事前決定
 
@@ -565,7 +566,7 @@ SQL 構文解析器は列の存在を束縛段（実行時）まで確かめな�
   （文が `42P01`）も、public の同名の表の列では判定しない
 - `x%TYPE`（変数の型を引く形）は `0A000`。`表.列%TYPE`・`スキーマ.表.列%TYPE`・`表%ROWTYPE` は呼び出し
   テナントの SCHEMA 解決器で解く。表が無い場合も他テナントの SCHEMA の表の場合も、区別のない同じ
-  `42P01`（列が無ければ `42703`）
+  `42P01`（列が無ければ `42703`）。USAGE の無い自テナントの修飾名は表の有無より先に `42501`
 - 真偽値・NULL・文字列の変数が、リテラルを受理しない位置（例: 真偽値を `SELECT` の項目の算術式の中）に
   来る場合は、許可リストの拒否（`42703`／`42601`）がそのまま返る。日付・時刻の変数は `CAST` が受理される
   位置でだけ使える。テキスト変数は文字列リテラルとして置換するため、PostgreSQL が型付きパラメータとして
@@ -1208,6 +1209,42 @@ FALSE・NULL。三値論理・数値の規則・NEW／OLD の束縛は通常の�
 - 受理済み（#4211）: VOLATILE 関数の本体の式位置（`x := nextval('s') + 1` 等）と `currval` は SELECT と同じ畳み込みで受理する（`sequence-namespace-and-ledger.md`「Issue #4211 実装記録」）。
 - 閉じたまま: 数値変数を値に使う `setval`（`tracked: #3534`）、`IMMUTABLE`／`STABLE` 関数（書き込み扱い。PG は STABLE でも許す既知の差）、`Ledgered` 構成（`23502`。式位置の `nextval` も単独形と同じく書き込みとして実行前に拒否し、`currval` は対象外。トップレベルの `SELECT` は operation_id を付けられず従来から単独形・式位置とも受理）、トリガ本体の `EXCEPTION` による捕捉（`0A000`）、DDL 済みで閉じる状態の Tx のトリガ本体（`0A000`）。
 - PG17 の実機照合: 未実施（未検証）。
+
+## Issue #3630 追記（`%TYPE`・`%ROWTYPE` の権限。SQL-68・SQL-40・RLS-12 ポインタ）
+
+### 契約
+
+- 参照先の表・列の SELECT 権限は検査しない。型（列名・列型）だけを引き、行は読まない。
+- 修飾名（`スキーマ.表.列%TYPE`・`スキーマ.表%ROWTYPE`）は SCHEMA の USAGE を検査し、無ければ `42501`。表の有無（`42P01`）より先に判定する。
+- 宣言が通っても、本体で表を読む文は通常どおり SELECT 権限で拒否される。
+- 他テナントの実在する SCHEMA の表・存在しない SCHEMA・存在しない表は、束縛ロールでも未束縛でも同じ `42P01`・同じ固定文言。束縛ロールの USAGE の拒否は自テナントの SCHEMA にだけ起き、他テナントの SCHEMA の存在を `42501` で漏らさない。素の `SELECT` は `3F000` だが、この経路は `42P01` に寄せる。
+
+### 根拠（PG17）
+
+- `pl_comp.c` の `plpgsql_parse_cwordtype`・`plpgsql_parse_cwordrowtype` は `RangeVarGetRelid` で関係を解決し、表の ACL 検査（`pg_class_aclcheck` 等）を呼ばない。
+- `namespace.c` の `RangeVarGetRelidExtended` は修飾名のとき `LookupExplicitNamespace`（`object_aclcheck` の `ACL_USAGE`）を呼ぶ。
+- 単語 1 つの `%ROWTYPE` は `plpgsql_parse_wordrowtype` → `RelnameGetRelid`（search_path）。
+- SQL 水準の `%TYPE` の `parse_type.c` の `LookupTypeNameExtended` も表の権限を見ない（補足）。
+- 実機照合: 未実施（未検証）。
+
+実装位置は `core::plpgsql_host` の `typed_relation_schema`・`resolve_type`。`42501` 以外はすべて `42P01` へ写す（fail-closed）。
+
+### 既知の差
+
+- 裸の `表%ROWTYPE`・`表.列%TYPE` は `search_path` 上の自テナントの SCHEMA を引かない（`public` の表だけを引く）。PG17 は USAGE のある SCHEMA の表を引く。USAGE の有無によらず `42P01` で、権限の緩みではない。固定は下のテスト。本 Issue の対象外（挙動の変更をしない）で、fail-closed 側の差のため現状は対応しない。広げる場合は別 Issue で扱う（Issue 起票はオーナー承認後）。
+
+### テスト
+
+`crates/engine/src/core/plpgsql_type_privilege_tests.rs`（束縛・非 DDL のロールで実行）。
+
+| テスト | 固定する性質 |
+| ------ | ------------ |
+| `percent_type_and_rowtype_do_not_require_table_select` | SELECT 権限が無くても宣言が通り、本体の読み取りは `42501` |
+| `qualified_percent_type_requires_schema_usage` | 修飾名は USAGE が無ければ表の有無より先に `42501`。付与・取り消しで切り替わる |
+| `bare_percent_rowtype_does_not_resolve_through_tenant_schema_on_search_path` | 裸の名前の既知の差 |
+| `percent_type_on_other_tenant_schema_is_indistinguishable_from_missing` | 他テナント・不在の区別が `42P01`・同文言 |
+
+- 対象外: 挙動の変更。明示 Tx は範囲外で、autocommit の `DO` のみ固定。
 
 ## Issue #3637 追記（変数と列の衝突 `42702` と権限ゲートの順序。SQL-68・RLS-10 のポインタ）
 

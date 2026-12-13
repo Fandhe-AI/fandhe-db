@@ -3781,6 +3781,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
 - 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。
 
+### Issue #3630: PL/pgSQL の %TYPE・%ROWTYPE の権限の契約を固定する（SQL-68・SQL-40・RLS-12 のポインタ）
+
+- 内容: production コードの変更なし。SELECT 権限を要求せず修飾名だけ USAGE を要求する契約と PG17 の根拠、裸の名前の既知の差を設計記録へ追記。設計: `plpgsql-subset.md`「Issue #3630 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `plpgsql_type_privilege_tests` の 4 件（`percent_type_and_rowtype_do_not_require_table_select` ほか）。
+
 ### Issue #3636: PL/pgSQL の式の最上位の FROM で変数と列の衝突を検出する（SQL-80 のポインタ）
 
 - 内容: 式の `42702` 検査を `SELECT` 前置の形で走査し、最上位の `FROM` の表を拾う。新しく拾う参照は衝突列への SELECT を持つ主体にだけ `42702` を返し、持たない主体は従来どおり文の権限ゲートの `42501`（応答は衝突の有無で変わらない）。設計: `plpgsql-subset.md`「Issue #3636 追記」。
@@ -3824,3 +3829,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 内容: 準備済み文の Bind の内側（自動コミット）と、明示 Tx の `BEGIN` 時点と最新の比較で、#3581 の定義の版を使って作り直しを検知し、固定文言の `0A000` で公開前に拒否する（`check_prepared_relation_identity_at_bind`・`check_prepared_acl_by_point` の末尾）。portal の同一性の等価（Execute の照合）は変えない。設計: `schema-tenant-namespace.md`「同じ名前の作り直し（Issue #3576）」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: engine の `recreated_table_identity_tests`（窓 2 の判定を外すと明示 Tx の 3 件が失敗することを確認）、wire の `wire_recreated_table_identity`。
 - 対象外: 作成のときだけ進む識別子の新設（`ALTER` の拒否を無くせるが新しい保存表が要る。オーナー判断の事項。受け皿 #3563）。Bind の後・Execute の前の作り直しでの portal の列と実行時の列の食い違い、本文が同一のまま作り直したビューの portal の照合は従来のまま（受け皿は #3563 の残る差）。
+
+### Issue #4273: `execute_parsed_in_*` の権限検査の記録（RLS-12・SQL-40 のポインタ）
+
+- 変更: 主体なしの parse・bind の結果を束縛済みセッションの実行入口へ渡すと、単発の SELECT・DML の表・列 ACL が現状は検査されないことを、観測された挙動として doc コメントと `privilege-check-paths.md` 「実行入口の責務」へ記録した。契約ではなく、将来変わりうる。挙動は不変。
+- 未決: 未検査の `ParsedSql` を拒否するか、検査済みを型で保証するかは別途判断する。SQL-40 との整合は spec 側の課題として追跡する。
+- 検証: `table_rls` の `rls12_unchecked_parsed_execute::` で、テナント境界・TRUNCATE／分割実行／`nextval` の `42501`・検査つき入口の `42501` を固定。付与の無いロールの SELECT・DML の成否は固定しない。
