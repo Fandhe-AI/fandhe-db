@@ -1572,3 +1572,49 @@ fn cursor_describe_rejects_after_ddl_like_bind() {
         .expect_err("rejected after ddl");
     assert_eq!(e.wire_code(), "0A000");
 }
+
+/// 権限の無い主体（USAGE も SELECT も付与されていない）でも、DDL を積んだ Tx のカーソル Describe(S) は
+/// 権限の判定（`42501`）より先に Bind と同じ `0A000` を返す。DDL の無い Tx では `42501` になる（陰性対照）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn cursor_describe_after_ddl_rejects_before_privilege_check() {
+    let (core, _g, mut o, mut a) = fixture("sacl_cursor_desc_ddl_nopriv");
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &a,
+            "DECLARE c CURSOR FOR SELECT id, name FROM s.t",
+            &[],
+        )
+        .expect("parse");
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut o, &mut txn, "BEGIN")
+        .expect("begin");
+    let e = core
+        .recheck_prepared_privileges_for_describe_in_txn(
+            &a,
+            &txn,
+            &prepared,
+            &prepared.dummy_parsed,
+        )
+        .expect_err("no privilege without ddl");
+    assert_eq!(e.wire_code(), "42501", "control: no ddl");
+    core.execute_sql_in_txn(
+        &ctx("t1"),
+        &mut o,
+        &mut txn,
+        "CREATE TABLE s.x1 (id BIGINT)",
+    )
+    .expect("ddl");
+    assert!(txn.has_ddl());
+    let e = core
+        .recheck_prepared_privileges_for_describe_in_txn(
+            &a,
+            &txn,
+            &prepared,
+            &prepared.dummy_parsed,
+        )
+        .expect_err("rejected after ddl");
+    assert_eq!(e.wire_code(), "0A000");
+}
