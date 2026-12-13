@@ -15,14 +15,14 @@ use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
 
 const A: &str = "tenant-a";
 
-struct Fx {
-    core: EngineCore,
+pub(super) struct Fx {
+    pub(super) core: EngineCore,
     _g: CleanupGuard,
-    admin: u64,
-    alice: u64,
+    pub(super) admin: u64,
+    pub(super) alice: u64,
 }
 
-fn ctx() -> PolicyContext {
+pub(super) fn ctx() -> PolicyContext {
     PolicyContext::with_visibilities(A, [Visibility::Public, Visibility::Private])
         .expect("valid tenant")
 }
@@ -44,7 +44,7 @@ fn role(storage: &Storage, name: &str) -> u64 {
         .expect("role")
 }
 
-fn fx(label: &str) -> Fx {
+pub(super) fn fx(label: &str) -> Fx {
     let path = unique_db_path(label);
     let g = CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open");
@@ -67,7 +67,7 @@ fn fx(label: &str) -> Fx {
     }
 }
 
-fn bound(id: u64, ddl: bool) -> SessionState {
+pub(super) fn bound(id: u64, ddl: bool) -> SessionState {
     let mut s = SessionState::default();
     s.bind_role_ids(id, id);
     assert!(s.bind_resolution_tenant(A));
@@ -78,7 +78,7 @@ fn bound(id: u64, ddl: bool) -> SessionState {
 }
 
 impl Fx {
-    fn admin_run(&self, sql: &str) {
+    pub(super) fn admin_run(&self, sql: &str) {
         let mut s = bound(self.admin, true);
         self.core
             .execute_sql_in_session(&ctx(), &mut s, sql)
@@ -103,7 +103,7 @@ impl Fx {
     }
 }
 
-const SQL: &str = "SELECT n FROM ca LIMIT 5";
+pub(super) const SQL: &str = "SELECT n FROM ca LIMIT 5";
 
 /// 自動コミットの Bind: 同一性の取得の後・列の導出の前に表が作り直されたら、Bind 用の照合が `0A000` で拒否する。
 /// 作り直しが無い場合と、行の書き込みだけを挟んだ場合は、Bind 用の照合も Execute の照合も通る。
@@ -554,7 +554,7 @@ fn autocommit_execute_reads_the_snapshot_the_gate_checked() {
 }
 
 /// 読み取り文を Bind 済みにする（テスト用）。
-fn prepare_read(
+pub(super) fn prepare_read(
     f: &Fx,
     s: &SessionState,
     txn: &crate::sql::transaction::SessionTransaction<'_>,
@@ -572,7 +572,7 @@ fn prepare_read(
 }
 
 /// Bind 済みの読み取り文を `point` つきで実行して行数を返す（テスト用）。
-fn exec_rows<'a>(
+pub(super) fn exec_rows<'a>(
     f: &'a Fx,
     s: &mut SessionState,
     txn: &mut crate::sql::transaction::SessionTransaction<'a>,

@@ -81,12 +81,39 @@ impl EngineCore {
         }
     }
 
+    /// 固定スナップショットを借りて `f` を呼ぶ。固定が無い、または別のコアの固定なら `None`。
+    /// `f` の実行中は固定を一時的に外し（`RefCell` の借用を持ち越さない）、終わったら戻す。
+    /// `f` から固定を再訪しても panic せず「固定なし」に見える。
+    pub(super) fn with_pinned_snapshot<R>(
+        &self,
+        f: impl FnOnce(&redb::ReadTransaction) -> R,
+    ) -> Option<R> {
+        let key = self.pin_key();
+        let (k, snap) = PINNED.with(|p| {
+            let mut slot = p.borrow_mut();
+            match slot.as_ref() {
+                Some((k, _)) if *k == key => slot.take(),
+                _ => None,
+            }
+        })?;
+        let out = f(&snap);
+        PINNED.with(|p| {
+            let mut slot = p.borrow_mut();
+            if slot.is_none() {
+                *slot = Some((k, snap));
+            }
+        });
+        Some(out)
+    }
+
     /// 固定スナップショットの持ち主の識別（一時表のコアなど、別の `EngineCore` が取り出さないための比較用）。
     fn pin_key(&self) -> usize {
         std::ptr::from_ref(self) as usize
     }
 
-    /// `parsed` が、固定したスナップショットで読める永続側の読み取り文（`USING PLAN` を除く）か。
+    /// `parsed` が、固定したスナップショットで読める永続側の読み取り文か。静的な `EXPLAIN`
+    /// （JSON の包みを含む）も対象。`USING PLAN` は LLM 呼び出しを跨ぐので、VERBOSE は 2 回読むので対象外。
+    /// `EXPLAIN VERBOSE`・`EXPLAIN ANALYZE` は別の `ParsedSql` の variant で、下の `_ => false` で固定しない。
     pub(super) fn pinnable_read(parsed: &super::ParsedSql) -> bool {
         use super::ParsedSql;
         let inner = match parsed {
@@ -95,6 +122,12 @@ impl EngineCore {
             other => other,
         };
         match inner {
+            // VERBOSE は計画の後に追加情報のため最新を読み直す（2 回読む形は固定しない）。
+            ParsedSql::ExplainJson(target) => Self::pinnable_read(target),
+            ParsedSql::Statement(Statement::Explain(target)) => !matches!(
+                target,
+                crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some()
+            ),
             ParsedSql::Statement(Statement::Select(v)) => v.using_plan().is_none(),
             ParsedSql::Statement(
                 Statement::Aggregate(_)
@@ -121,13 +154,23 @@ pub(super) struct PinnedReadScope {
 
 impl PinnedReadScope {
     /// `point` が開いていて `parsed` が固定できる読み取り文のときだけ張る。張らないときは `point` をその場で破棄する。
+    /// 暗黙の write Tx で読むルーチン呼び出しの文も張らない（commit を跨いで握らないため）。
     pub(super) fn enter(
         engine: &EngineCore,
+        session: &SessionState,
         parsed: &super::ParsedSql,
         point: AutocommitReadPoint,
     ) -> Self {
         let snap = match point.snap {
-            Some(snap) if EngineCore::pinnable_read(parsed) => snap,
+            Some(snap)
+                if EngineCore::pinnable_read(parsed)
+                    && !EngineCore::calls_session_routine(
+                        session,
+                        Self::unwrap_persistent(parsed),
+                    ) =>
+            {
+                snap
+            }
             _ => {
                 return Self {
                     prev: None,
@@ -138,6 +181,16 @@ impl PinnedReadScope {
         Self {
             prev: PINNED.with(|p| p.borrow_mut().replace((engine.pin_key(), snap))),
             armed: true,
+        }
+    }
+}
+
+impl PinnedReadScope {
+    /// 永続側の包み（`SessionRouted`）を剥がした文。
+    fn unwrap_persistent(parsed: &super::ParsedSql) -> &super::ParsedSql {
+        match parsed {
+            super::ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            other => other,
         }
     }
 }

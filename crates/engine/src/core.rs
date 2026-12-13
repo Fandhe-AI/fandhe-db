@@ -193,6 +193,8 @@ mod commit_log_tests;
 mod select_privilege_tests;
 // 同じ名前で作り直された表の識別（SQL-40・Issue #3576）。
 #[cfg(test)]
+mod autocommit_read_point_tests;
+#[cfg(test)]
 mod recreated_table_identity_tests;
 // 書き込み系の文の権限検査（SQL-40・Issue #1968）。
 #[cfg(test)]
@@ -8794,7 +8796,7 @@ impl EngineCore {
         } else {
             AutocommitReadPoint::empty()
         };
-        let _pin = autocommit_read_point::PinnedReadScope::enter(self, parsed, point);
+        let _pin = autocommit_read_point::PinnedReadScope::enter(self, session, parsed, point);
         let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
@@ -12773,6 +12775,41 @@ impl EngineCore {
         )
     }
 
+    /// 自動コミットの文の関数 EXECUTE の拒否集合。固定スナップショットがあれば、その時点と最新の和集合を
+    /// 張る（ゲートと同じ点に揃えつつ、最新だけの判定より通る集合を広げない）。固定が無ければ [`Self::function_acl_scope`]。
+    fn function_acl_scope_pinned(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+    ) -> Result<
+        Option<crate::sql::object_privilege::FunctionAclScope>,
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        use crate::sql::object_privilege::FunctionAclScope;
+        if FunctionAclScope::is_active() || session.udfs().catalog_entry_count() == 0 {
+            return Ok(None);
+        }
+        let Some(role) = crate::sql::schema_privilege::acl_checked_principal(session) else {
+            return Ok(None);
+        };
+        let at_pin = self.with_pinned_snapshot(|snap| {
+            crate::catalog::privilege::denied_function_keys_in_txn(snap, ctx.tenant_id(), role)
+        });
+        let Some(at_pin) = at_pin else {
+            return self.function_acl_scope(ctx, session);
+        };
+        let at_pin = at_pin.map_err(|_| crate::sql::allowlist::SqlSurfaceError::Internal {
+            detail: "could not evaluate function privileges".to_string(),
+        })?;
+        // 最新側の拒否集合は単一の合成経路（`AclSource::Latest`）で引き、固定点の分だけを足す。
+        self.function_acl_scope_union(
+            ctx,
+            session,
+            crate::sql::privilege_gate::read::AclSource::Latest,
+            Some(at_pin),
+        )
+    }
+
     /// [`Self::function_acl_scope`] の、拒否集合を引く読み取り元を選べる版。`Writer` は同じ Tx の未 commit の
     /// GRANT・REVOKE を含み、失敗しても `Latest` へ落ちない。明示 Tx の入口は `acl_writer_for` が `Some` のとき `Writer` を渡す。
     pub(crate) fn function_acl_scope_src(
@@ -12780,6 +12817,21 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &crate::sql::mode::SessionState,
         src: crate::sql::privilege_gate::read::AclSource<'_>,
+    ) -> Result<
+        Option<crate::sql::object_privilege::FunctionAclScope>,
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        self.function_acl_scope_union(ctx, session, src, None)
+    }
+
+    /// [`Self::function_acl_scope_src`] の本体。`extra` は固定点で引いた拒否集合で、`src` 側の集合へ和で足す
+    /// （通る集合を広げない）。拒否集合の読み取り元と合成規則はここだけに置く。
+    fn function_acl_scope_union(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        src: crate::sql::privilege_gate::read::AclSource<'_>,
+        extra: Option<std::collections::BTreeSet<String>>,
     ) -> Result<
         Option<crate::sql::object_privilege::FunctionAclScope>,
         crate::sql::allowlist::SqlSurfaceError,
@@ -12801,6 +12853,8 @@ impl EngineCore {
         .map_err(|_| crate::sql::allowlist::SqlSurfaceError::Internal {
             detail: "could not evaluate function privileges".to_string(),
         })?;
+        let mut denied = denied;
+        denied.extend(extra.into_iter().flatten());
         Ok(Some(FunctionAclScope::enter(denied)))
     }
 
@@ -13016,6 +13070,9 @@ impl EngineCore {
                 session,
                 crate::sql::privilege_gate::read::AclSource::Writer(w),
             )?,
+            None if txn.status() == crate::sql::transaction::TransactionStatus::Idle => {
+                self.function_acl_scope_pinned(ctx, session)?
+            }
             None => self.function_acl_scope(ctx, session)?,
         };
         use crate::sql::transaction::{TransactionStatus, TxnControl};
@@ -19085,7 +19142,8 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         match src {
             ExplainReadSource::Committed => {
-                let (read_txn, schema) = self.read_txn_with_schema(validated.table_name())?;
+                let read_txn = self.statement_read_txn()?;
+                let schema = table_schema_in(&read_txn, validated.table_name())?;
                 self.run_search_explain_in(ctx, validated, session, &read_txn, &schema)
             }
             ExplainReadSource::Writer(w) => {
@@ -19404,7 +19462,8 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         match src {
             ExplainReadSource::Committed => {
-                let (read_txn, schema) = self.read_txn_with_schema(validated.table_name())?;
+                let read_txn = self.statement_read_txn()?;
+                let schema = table_schema_in(&read_txn, validated.table_name())?;
                 self.run_relational_explain_aggregate_in(validated, session, &read_txn, &schema)
             }
             ExplainReadSource::Writer(w) => {
@@ -19579,7 +19638,7 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         match src {
             ExplainReadSource::Committed => {
-                let read_txn = self.begin_read_txn()?;
+                let read_txn = self.statement_read_txn()?;
                 self.run_cte_explain_in(validated, session, &read_txn, None)
             }
             ExplainReadSource::Writer(w) => self.run_cte_explain_in(validated, session, w, Some(w)),
@@ -19723,7 +19782,7 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         match src {
             ExplainReadSource::Committed => {
-                let read_txn = self.begin_read_txn()?;
+                let read_txn = self.statement_read_txn()?;
                 self.run_buffered_cte_explain_in(source, view, session, &read_txn, None)
             }
             ExplainReadSource::Writer(w) => {
@@ -20027,7 +20086,7 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         match src {
             ExplainReadSource::Committed => {
-                let read_txn = self.begin_read_txn()?;
+                let read_txn = self.statement_read_txn()?;
                 self.run_relational_explain_scan_in(validated, session, &read_txn)
             }
             ExplainReadSource::Writer(w) => {
@@ -20075,7 +20134,8 @@ impl EngineCore {
         let names = crate::sql::join::collect_join_tables(validated);
         let node = match src {
             ExplainReadSource::Committed => {
-                let (read_txn, schemas) = self.read_txn_with_schemas(&names)?;
+                let read_txn = self.statement_read_txn()?;
+                let schemas = table_schemas_in(&read_txn, &names)?;
                 self.join_explain_node(&read_txn, &schemas, validated, session, None)?
             }
             ExplainReadSource::Writer(w) => {
@@ -20244,7 +20304,8 @@ impl EngineCore {
         crate::sql::set_op::collect_branch_tables(&validated.tree, &mut names);
         let node = match src {
             ExplainReadSource::Committed => {
-                let (read_txn, schemas) = self.read_txn_with_schemas(&names)?;
+                let read_txn = self.statement_read_txn()?;
+                let schemas = table_schemas_in(&read_txn, &names)?;
                 self.set_operation_explain_node(&read_txn, &schemas, validated, session)?
             }
             ExplainReadSource::Writer(w) => {
