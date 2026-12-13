@@ -670,20 +670,14 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             let Some(schema) = self.relation_schema(rel)? else {
                 continue;
             };
-            let mut clash_cols: Vec<String> = Vec::new();
-            for n in &names {
-                if n.eq_ignore_ascii_case("id") && schema.has_pseudo_id() {
-                    clash_cols.push("id".to_string());
-                }
-                for c in &schema.columns {
-                    if c.name.eq_ignore_ascii_case(n) {
-                        clash_cols.push(c.name.clone());
-                    }
-                }
-            }
-            clash_cols.sort();
-            clash_cols.dedup();
-            if !clash_cols.is_empty() {
+            let has_clash = names.iter().any(|n| {
+                (n.eq_ignore_ascii_case("id") && schema.has_pseudo_id())
+                    || schema
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(n))
+            });
+            if has_clash {
                 // 付与ゼロの主体と ACL 源に無い表は判定しない（変数として置換し、文の権限ゲートが拒否する）。
                 let absent = crate::sql::privilege_gate::read::relation_grant_absence(
                     &self.core.storage,
