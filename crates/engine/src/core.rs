@@ -167,6 +167,9 @@ mod matview_legacy_migration_tests;
 // matview の UNIQUE 索引の一意性の有効性の記録を SQL 経路で検証する（TABLE-42・Issue #3862）。
 #[cfg(test)]
 mod matview_unique_validity_tests;
+// matview の一意性の有効性が世代に結び付くこと（旧世代の「有効」が新しい世代の適格に使われない）を検証する（TABLE-42・Issue #4315）。
+#[cfg(test)]
+mod matview_unique_validity_generation_tests;
 // `REFRESH ... CONCURRENTLY` の未実体化の判定が実行者の文脈の状態だけで決まることを 3 テナントで検証する（TABLE-42・Issue #4314）。
 #[cfg(test)]
 mod matview_concurrently_state_tests;
