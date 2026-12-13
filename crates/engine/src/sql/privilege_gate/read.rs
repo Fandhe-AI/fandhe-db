@@ -795,27 +795,42 @@ pub(crate) fn require_table_select(
     )
 }
 
-/// 呼び出し主体が `relation` の `cols` への SELECT（表単位または列単位の付与）を持つか。
-/// 現在ロール未束縛・運用者権限は真。権限不足（`42501`）と対象表の不在（`42P01`）・ACL 時点の形に無い列（表単位の権限だけが満たす）を偽に写し（fail-closed）、読み取りの失敗・中断は伝播する。
-pub(crate) fn has_select_on_columns(
+/// 呼び出し主体が `relation` に付与を 1 つも持たないか（表単位・列単位とも。INHERIT 閉包・PUBLIC を含み、
+/// 所有者は付与ありと数える）。
+/// - 戻り値: `Some(true)` は付与ゼロ、`Some(false)` は付与あり、`None` は ACL 源に `relation` が無い。
+/// - 現在ロール未束縛・運用者権限は `Some(false)`（呼び出し側は従来どおり判定する）。
+/// - エラー: 読み取りの失敗・中断は伝播する（fail-closed）。
+pub(crate) fn relation_grant_absence(
     storage: &Storage,
     tenant: &str,
     session: &SessionState,
     relation: &str,
-    cols: Vec<String>,
     acl_src: AclSource<'_>,
-) -> Result<bool, SqlSurfaceError> {
+) -> Result<Option<bool>, SqlSurfaceError> {
     let principal = Principal::from_session(session);
     if !principal.needs_acl_lookup() {
-        return Ok(true);
+        return Ok(Some(false));
     }
-    let wants = Want::split(relation, PRIV_SELECT, ColumnSpec::NamesStrict(cols));
-    let parsed = [relation.to_string()];
-    match require_relations_bits(storage, tenant, &principal, &wants, &[], acl_src, &parsed) {
-        Ok(()) => Ok(true),
-        Err(e) if matches!(e.wire_code(), "42501" | "42P01") => Ok(false),
-        Err(e) => Err(e),
+    let role_id = principal.current_role_id().unwrap_or(0);
+    let keys = [relation.to_string()];
+    let grants = match acl_src {
+        AclSource::Snapshot(src) => relation_grants_in_txn(src, tenant, &keys, role_id),
+        AclSource::Writer(src) => relation_grants_in_txn(src, tenant, &keys, role_id),
+        AclSource::Latest => {
+            use redb::ReadableDatabase;
+            let rt = storage
+                .db()
+                .begin_read()
+                .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
+            relation_grants_in_txn(&rt, tenant, &keys, role_id)
+        }
     }
+    .map_err(crate::catalog::table_lookup_error)?;
+    Ok(grants
+        .into_iter()
+        .next()
+        .flatten()
+        .map(|g| g.table_bits == 0 && g.column_bits.is_empty()))
 }
 
 #[cfg(test)]

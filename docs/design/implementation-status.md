@@ -3790,14 +3790,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: 式の `42702` 検査を `SELECT` 前置の形で走査し、最上位の `FROM` の表を拾う。新しく拾う参照は衝突列への SELECT を持つ主体にだけ `42702` を返し、持たない主体は従来どおり文の権限ゲートの `42501`（応答は衝突の有無で変わらない）。設計: `plpgsql-subset.md`「Issue #3636 追記」。
 - 検証: `sql_t40_up` の `sql3636_plpgsql_top_level_from_conflict`（修正前は所有者相当で成功して失敗することを確認）。DO・ルーチン・トリガの 3 経路。PG17 との比較は未検証。
-- 対象外: 括弧付き副問い合わせ・埋め込み SQL の順序は受け皿 #4293（設計は `plpgsql-subset.md`「Issue #3637 追記」）。
-- 追補: 前置なしで拾える参照の位置を書き換え後のトークン列と同じ座標で求める。最新スキーマで見つけた衝突列の権限判定は、ACL 時点の形に無い列を表単位（厳しい側）へ倒す（`ColumnSpec::NamesStrict`）。BEGIN 後に別セッションが追加した列で `42702` の有無が変わらないことを `column_added_after_begin_is_not_readable_by_column_grantee` で固定。
+- 対象外: 括弧付き副問い合わせ・埋め込み SQL の順序は受け皿 #4293（#4293 で実装済み。設計は `plpgsql-subset.md`「Issue #3637 追記」）。
+- 追補: 前置なしで拾える参照の位置を書き換え後のトークン列と同じ座標で求める。列単位の厳格側への倒し（`ColumnSpec::NamesStrict`）は #4293 で付与ゼロの規則に置き換えた。BEGIN 後に追加した列は付与のある主体で `42702` になることを `column_added_after_begin_conflicts_for_grant_holder` で固定。
 
 ### Issue #3637: PL/pgSQL の変数と列の衝突（42702）と権限ゲートの順序の再現と設計記録（SQL-68・RLS-10 のポインタ）
 
 - 内容: 再現テスト（`sql_t40_up/sql3637_plpgsql_conflict_privilege_order.rs`）で、付与なしのロールでは衝突の有無が `42702` と `42501` の差になる main の現状を固定し、`plpgsql-subset.md`「Issue #3637 追記」に候補比較と推奨案（付与ゼロでは判定しない）を記録した（推奨案 (B) と付与ゼロへの統一はオーナー承認済み 2026-12-13）。production・依存・`unsafe`・CI の変更なし。
 - 検証: `DO`・ルーチン・トリガの 3 経路と最上位 SQL の基線を実行。列単位・表単位付与下のトリガ経路、PG17 実機照合は未検証。
-- 対象外: 実装は #4293（推奨案 (B) と #3636 の規則の付与ゼロへの統一はオーナー承認済み 2026-12-13）。式の最上位 `FROM` は #3636、`%TYPE`・`%ROWTYPE` の権限は #3630。
+- 対象外: 実装は #4293（実装済み。推奨案 (B) と #3636 の規則の付与ゼロへの統一はオーナー承認済み 2026-12-13）。式の最上位 `FROM` は #3636、`%TYPE`・`%ROWTYPE` の権限は #3630。
 
 ### Issue #3675: rls13_policy_search の HNSW 経由の試験の揺れの原因を記録し、失敗時の診断を残す（RLS-13 のポインタ）
 
@@ -3836,3 +3836,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: 主体なしの parse・bind の結果を束縛済みセッションの実行入口へ渡すと、単発の SELECT・DML の表・列 ACL が現状は検査されないことを、観測された挙動として doc コメントと `privilege-check-paths.md` 「実行入口の責務」へ記録した。契約ではなく、将来変わりうる。挙動は不変。
 - 未決: 未検査の `ParsedSql` を拒否するか、検査済みを型で保証するかは別途判断する。SQL-40 との整合は spec 側の課題として追跡する。
 - 検証: `table_rls` の `rls12_unchecked_parsed_execute::` で、テナント境界・TRUNCATE／分割実行／`nextval` の `42501`・検査つき入口の `42501` を固定。付与の無いロールの SELECT・DML の成否は固定しない。
+
+### Issue #4293: PL/pgSQL の変数と列の衝突判定を付与ゼロの主体で省く（SQL-68・RLS-10 のポインタ）
+
+- 変更: `check_conflicts_uncached` が、付与ゼロの主体（表単位・列単位とも付与なし。PUBLIC・INHERIT 閉包込み、所有者は付与あり）と ACL 源に無い表では衝突を判定しない（`privilege_gate::read::relation_grant_absence`）。#3636 の列単位の規則（`has_select_on_columns`・`ColumnSpec::NamesStrict`・`plain_relation_positions`）は撤去し、すべての関係位置（括弧付き副問い合わせ・埋め込み SQL の読み書き）へ同じ規則を適用する。判定を省いた結果は ACL 源が Latest のとき `conflict_checked` に記録しない。設計: `plpgsql-subset.md`「Issue #3637 追記」。
+- 検証: `sql_t40_up` の `sql3637_*`（付与ゼロの一致・トリガ・短絡・PUBLIC／継承／所有者・書き込みだけの主体の `42702` と行数不変・明示 Tx のスナップショット）と `sql3636_*`。キャッシュ規則は結合テストで未固定（未検証）。
+- 対象外: `%TYPE`・`%ROWTYPE` の権限は #3630。SELECT を含まない付与だけの主体（DELETE・TRUNCATE・INSERT・UPDATE・REFERENCES など）に列の有無が分かる点は既知の差で対応しない（設計記録）。依存の変更なし。
