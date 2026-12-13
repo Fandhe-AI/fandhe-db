@@ -3781,6 +3781,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
 - 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。
 
+### Issue #3636: PL/pgSQL の式の最上位の FROM で変数と列の衝突を検出する（SQL-80 のポインタ）
+
+- 内容: 式の `42702` 検査を `SELECT` 前置の形で走査し、最上位の `FROM` の表を拾う。新しく拾う参照は衝突列への SELECT を持つ主体にだけ `42702` を返し、持たない主体は従来どおり文の権限ゲートの `42501`（応答は衝突の有無で変わらない）。設計: `plpgsql-subset.md`「Issue #3636 追記」。
+- 検証: `sql_t40_up` の `sql3636_plpgsql_top_level_from_conflict`（修正前は所有者相当で成功して失敗することを確認）。DO・ルーチン・トリガの 3 経路。PG17 との比較は未検証。
+- 対象外: 括弧付き副問い合わせ・埋め込み SQL の順序は受け皿 #3637。
+- 追補: 前置なしで拾える参照の位置を書き換え後のトークン列と同じ座標で求める。最新スキーマで見つけた衝突列の権限判定は、ACL 時点の形に無い列を表単位（厳しい側）へ倒す（`ColumnSpec::NamesStrict`）。BEGIN 後に別セッションが追加した列で `42702` の有無が変わらないことを `column_added_after_begin_is_not_readable_by_column_grantee` で固定。
+
 ### Issue #3675: rls13_policy_search の HNSW 経由の試験の揺れの原因を記録し、失敗時の診断を残す（RLS-13 のポインタ）
 
 - 原因: 並列構築の形状の揺れ → 可視マスクの分断 → `mask_splits_graph` による全件走査への縮退 → ANN 経路の通過判定（`subset_searches >= 1`）の失敗。結果は正しく、落ちるのは通過判定だけ。重なりの閾値は関与しない。逐次構築になる行数への変更と前提検査は PR #4079 で入っている。

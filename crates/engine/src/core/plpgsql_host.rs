@@ -528,13 +528,14 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         key: (u8, usize),
         tokens: &[Token],
         sites: &[VarSite],
+        as_expr: bool,
     ) -> Result<(), SqlSurfaceError> {
         let cache_key = (key.0, key.1, self.session.search_path_epoch());
         if self.conflict_checked.contains(&cache_key) {
             return Ok(());
         }
         // 検査済みの記録は検査が衝突なしで完了したときだけ残す（Err 後の再実行で素通りさせない。fail-closed）。
-        self.check_conflicts_uncached(tokens, sites)?;
+        self.check_conflicts_uncached(tokens, sites, as_expr)?;
         self.conflict_checked.insert(cache_key);
         Ok(())
     }
@@ -544,6 +545,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         &mut self,
         tokens: &[Token],
         sites: &[VarSite],
+        as_expr: bool,
     ) -> Result<(), SqlSurfaceError> {
         let names: Vec<&str> = sites
             .iter()
@@ -557,7 +559,17 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             return Ok(());
         }
         let mut work: Vec<Token> = tokens.to_vec();
-        let site_positions: Vec<usize> = sites.iter().map(|s| s.pos).collect();
+        let mut site_positions: Vec<usize> = sites.iter().map(|s| s.pos).collect();
+        // 式は実行時に `SELECT <式>` として評価されるため、同じ形で走査する（最上位の `FROM` の表を拾う）。
+        // 前置なしの走査で拾える位置は従来の順序（衝突を先に判定）のまま、新しく拾う参照だけ権限を先に見る。
+        if as_expr {
+            work.insert(0, Token::Keyword(Keyword::Select));
+            for p in &mut site_positions {
+                *p = p
+                    .checked_add(1)
+                    .ok_or_else(|| internal("PL/pgSQL expression too long"))?;
+            }
+        }
         // 本体の文（`run_tokens`・`run_tokens_trigger`）と同じ読み取り源・重ね見で未修飾名を解決する。
         // 読み取りの失敗・中断は握りつぶさず伝播する（fail-closed）。
         let (trig_resolver, sess_resolver);
@@ -633,6 +645,14 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         }
         let hides_public = self.session.search_path_hides_public();
         let walk = crate::sql::relation_name::relation_positions(&work);
+        // 前置なしでも拾える参照の位置は、書き換え後の `work` と同じ座標で求める（書き換えの前後で
+        // トークン位置がずれるため、書き換え前の位置を持ち越して比べると権限判定が外れうる）。
+        let plain_positions = if as_expr {
+            plain_relation_positions(&work)?
+        } else {
+            HashSet::new()
+        };
+        let acl_src = self.conflict_acl_source()?;
         for p in walk.positions {
             if site_positions.contains(&p.index) {
                 continue;
@@ -652,14 +672,43 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             let Some(schema) = self.relation_schema(rel)? else {
                 continue;
             };
-            let clash = names.iter().any(|n| {
-                (n.eq_ignore_ascii_case("id") && schema.has_pseudo_id())
-                    || schema
-                        .columns
-                        .iter()
-                        .any(|c| c.name.eq_ignore_ascii_case(n))
-            });
-            if clash {
+            let mut clash_cols: Vec<String> = Vec::new();
+            for n in &names {
+                if n.eq_ignore_ascii_case("id") && schema.has_pseudo_id() {
+                    clash_cols.push("id".to_string());
+                }
+                for c in &schema.columns {
+                    if c.name.eq_ignore_ascii_case(n) {
+                        clash_cols.push(c.name.clone());
+                    }
+                }
+            }
+            clash_cols.sort();
+            clash_cols.dedup();
+            if !clash_cols.is_empty() {
+                // 最上位の `FROM` で新しく拾う参照は、衝突列を読めない主体には判定しない（変数として置換して
+                // 実行し、文の権限ゲートが `42501` を返す。衝突の有無で応答を変えない）。
+                if as_expr && !plain_positions.contains(&p.index) {
+                    // 列ごとに判定し、読める衝突列が 1 つでもあれば衝突として扱う（読める列と読めない列が
+                    // 混在しても、非公開列の存在が `42702` の有無で判別できない）。
+                    let mut readable = false;
+                    for col in clash_cols {
+                        if crate::sql::privilege_gate::read::has_select_on_columns(
+                            &self.core.storage,
+                            self.ctx.tenant_id(),
+                            self.session,
+                            rel,
+                            vec![col],
+                            acl_src,
+                        )? {
+                            readable = true;
+                            break;
+                        }
+                    }
+                    if !readable {
+                        continue;
+                    }
+                }
                 return Err(SqlSurfaceError::ambiguous_column(
                     "(a PL/pgSQL variable conflicts with a column)",
                 ));
@@ -958,6 +1007,28 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         self.relation_schema(key)?.ok_or_else(not_found)
     }
 
+    /// `42702` の検査が衝突列の SELECT 権限を引く ACL の読み取り元（本体の文のゲートと同じ源）。
+    fn conflict_acl_source(
+        &self,
+    ) -> Result<crate::sql::privilege_gate::read::AclSource<'_>, SqlSurfaceError> {
+        use crate::sql::privilege_gate::read::AclSource;
+        Ok(match &self.txn {
+            HostTxn::Trigger(b) => AclSource::Writer(b.handle.write_txn()),
+            HostTxn::Session(txn) => {
+                if let Some(w) = super::txn_ddl::renamed_acl_writer(txn) {
+                    AclSource::Writer(w)
+                } else if txn.status() == TransactionStatus::InTransaction {
+                    match txn.read_source()? {
+                        TxnReadSource::BeginSnapshot(s) => AclSource::Snapshot(s),
+                        _ => AclSource::Latest,
+                    }
+                } else {
+                    AclSource::Latest
+                }
+            }
+        })
+    }
+
     /// 解決済みの関係キーのスキーマを引く（`42702` 検査・`%TYPE`・`%ROWTYPE` の共通の読み口。Issue #3719）。
     /// トリガ発火文脈は外側の write txn（同じ Tx の DDL 済みの形）から読み、それ以外（関数・`DO`）は従来どおり
     /// 確定済みカタログを読む（DDL 後の `DO`・ルーチンは別途拒否される。読み取り元は変えない）。
@@ -976,6 +1047,22 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         }
     }
 }
+/// 先頭に `SELECT` を前置した式のトークン列 `prefixed` のうち、前置なしの走査でも関係位置として拾える
+/// 参照の位置（`prefixed` の座標）。最上位の `FROM` の表（前置して初めて拾える参照）を除くのに使う。
+/// 書き換え済みのトークン列に対して呼ぶ（`check_conflicts_uncached`）。
+fn plain_relation_positions(prefixed: &[Token]) -> Result<HashSet<usize>, SqlSurfaceError> {
+    let body = prefixed.get(1..).unwrap_or(&[]);
+    crate::sql::relation_name::relation_positions(body)
+        .positions
+        .iter()
+        .map(|p| {
+            p.index
+                .checked_add(1)
+                .ok_or_else(|| internal("PL/pgSQL expression too long"))
+        })
+        .collect()
+}
+
 /// 語（`IS`・`NOT` 等）の一致（大文字小文字を区別しない）。
 fn is_word(t: &Token, w: &str) -> bool {
     matches!(t, Token::Ident(s) if s.eq_ignore_ascii_case(w))
@@ -1050,7 +1137,7 @@ impl PlHost for CorePlHost<'_, '_> {
             return Ok(v);
         }
         let key = (0u8, std::ptr::from_ref(expr) as usize);
-        self.check_conflicts(key, &expr.tokens, &expr.var_refs)?;
+        self.check_conflicts(key, &expr.tokens, &expr.var_refs, true)?;
         if expr.cond {
             let c = self.eval_cond(expr, env, _budget)?;
             return Ok(match c {
@@ -1100,7 +1187,7 @@ impl PlHost for CorePlHost<'_, '_> {
             };
         }
         let key = (0u8, std::ptr::from_ref(expr) as usize);
-        self.check_conflicts(key, &expr.tokens, &expr.var_refs)?;
+        self.check_conflicts(key, &expr.tokens, &expr.var_refs, true)?;
         // 以降のオペランドは置換前のトークン列の範囲で扱う。変数 1 個だけのオペランドは値を環境から直接
         // 取り、SQL を経由しない（経由すると大きな整数・浮動小数が整数精度の検査で `22003` になる）。
         let orig = expr.tokens.as_slice();
@@ -1190,7 +1277,7 @@ impl PlHost for CorePlHost<'_, '_> {
         _budget: &mut ExecBudget,
     ) -> Result<HostOutcome, SqlSurfaceError> {
         let key = (1u8, std::ptr::from_ref(sql) as usize);
-        self.check_conflicts(key, &sql.tokens, &sql.var_refs)?;
+        self.check_conflicts(key, &sql.tokens, &sql.var_refs, false)?;
         let toks = subst::substitute(
             &sql.tokens,
             &sql.var_refs,
@@ -1636,5 +1723,37 @@ impl EngineCore {
         };
         let ret = run_trigger_function(inv.body, &inv.vars, &mut host, &mut budget)?;
         map_trigger_return(inv.schema, ret)
+    }
+}
+
+#[cfg(test)]
+mod plain_position_tests {
+    use super::*;
+
+    fn ident(s: &str) -> Token {
+        Token::Ident(s.to_string())
+    }
+
+    /// 前置なしで拾える位置は前置した列の座標で返り、最上位の `FROM` の表（前置して初めて拾える）は含まない。
+    /// 書き換えで関係名が 1 トークンへ縮約された列でも同じ座標系で比べられる（Issue #3636）。
+    #[test]
+    fn plain_positions_use_the_prefixed_coordinate() {
+        // SELECT ( SELECT 1 FROM #k.a ) + 1 FROM #k.b
+        let toks = vec![
+            Token::Keyword(Keyword::Select),
+            Token::Punct('('),
+            Token::Keyword(Keyword::Select),
+            Token::Number("1".into()),
+            Token::Keyword(Keyword::From),
+            ident("#k.a"),
+            Token::Punct(')'),
+            Token::Punct('+'),
+            Token::Number("1".into()),
+            Token::Keyword(Keyword::From),
+            ident("#k.b"),
+        ];
+        let plain = plain_relation_positions(&toks).expect("positions");
+        assert!(plain.contains(&5), "{plain:?}");
+        assert!(!plain.contains(&10), "{plain:?}");
     }
 }
