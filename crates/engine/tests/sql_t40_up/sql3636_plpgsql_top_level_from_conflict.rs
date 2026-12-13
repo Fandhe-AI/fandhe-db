@@ -1,7 +1,7 @@
 //! PL/pgSQL の式の最上位の `FROM`（`v := 1 FROM t WHERE n >= m`）での変数と列の衝突（`42702`）の検出
 //! （SQL-80 のポインタ、Issue #3636。設計記録: `docs/design/plpgsql-subset.md`「42702 の検出」）。
 //!
-//! 衝突列を読める主体は `42702`、読めない主体は衝突の有無で応答が変わらない（`42501`。P0）。
+//! 付与を 1 つでも持つ主体は `42702`、付与ゼロの主体は衝突の有無で応答が変わらない（`42501`。P0。Issue #4293）。
 //! 短絡で評価されない式・値に依存して失敗する式（`LIMIT NULL`）は新しく失敗させない。
 //! DO・ルーチン・トリガ本体の 3 経路で固定する。
 
@@ -162,18 +162,18 @@ fn codes(o: &[Obs; 3]) -> Vec<&'static str> {
         .collect()
 }
 
-/// 衝突列を読める主体（所有者・表の SELECT・衝突列への列権限）は 3 経路・3 形すべてで `42702`。
+/// 付与を持つ主体（未束縛・表の SELECT・列権限）は 3 経路・3 形すべてで `42702`。
 /// 衝突しない変数名なら通る。
 #[test]
 fn readable_roles_get_42702() {
     let w = world("sql3636-readable", &[]);
-    for role in [None, Some(5), Some(4)] {
+    for role in [None, Some(5), Some(4), Some(3)] {
         for (form, expr) in FORMS {
             let got = observe(&w, role, form, expr, "m");
             assert_eq!(codes(&got), ["42702"; 3], "{role:?}/{form}");
         }
     }
-    for role in [None, Some(5)] {
+    for role in [None, Some(5), Some(3)] {
         for (form, expr) in FORMS {
             let got = observe(&w, role, form, expr, "k");
             assert_eq!(codes(&got), ["ok"; 3], "{role:?}/{form}/k");
@@ -181,18 +181,15 @@ fn readable_roles_get_42702() {
     }
 }
 
-/// 衝突列を読めない主体の応答（SQLSTATE・文言）は、衝突の有無で完全一致する（列名のオラクルを作らない）。
+/// 付与ゼロの主体の応答（SQLSTATE・文言）は、衝突の有無で完全一致する（列名のオラクルを作らない）。
 #[test]
-fn unreadable_roles_see_identical_responses() {
+fn zero_grant_role_sees_identical_responses() {
     let w = world("sql3636-unreadable", &[]);
-    // `rb`: 権限なし。`rc`: `n` だけ読める（本体は `n` しか読まないので両方通る）。
-    for (role, want) in [(Some(2), "42501"), (Some(3), "ok")] {
-        for (form, expr) in FORMS {
-            let clash = observe(&w, role, form, expr, "m");
-            let plain = observe(&w, role, form, expr, "k");
-            assert_eq!(clash, plain, "{role:?}/{form}");
-            assert_eq!(codes(&clash), [want; 3], "{role:?}/{form}");
-        }
+    for (form, expr) in FORMS {
+        let clash = observe(&w, Some(2), form, expr, "m");
+        let plain = observe(&w, Some(2), form, expr, "k");
+        assert_eq!(clash, plain, "{form}");
+        assert_eq!(codes(&clash), ["42501"; 3], "{form}");
     }
 }
 
@@ -238,13 +235,12 @@ fn from_inside_expression_forms_is_not_a_relation() {
     }
 }
 
-/// 衝突列が複数あり読める列と読めない列が混在するとき、読める衝突列が 1 つでもあれば `42702`
-/// （全列 AND で判定すると、非公開列 `m` の存在が応答の差で判別できる）。
+/// 衝突列が複数あり付与が一部の列だけでも、付与を持つ主体は `42702`。
 #[test]
 fn mixed_readable_clash_columns_get_42702() {
     let w = world("sql3636-mixed", &[]);
     let q = "DO $$DECLARE n INTEGER := 1; m INTEGER := 1; v INTEGER; BEGIN v := 1 FROM t WHERE n >= m; END$$";
-    // `rc` は `n` だけ読める。`n`・`m` の両方が衝突し、読める `n` があるので `42702`。
+    // `rc` は `n` だけ付与を持つ。`n`・`m` の両方が衝突するので `42702`。
     let mut s = session("alice", Some(3), false);
     let err = w
         .core
@@ -253,10 +249,10 @@ fn mixed_readable_clash_columns_get_42702() {
     assert_eq!(err.wire_code(), "42702");
 }
 
-/// 衝突検査が読む最新スキーマにだけ存在する列（BEGIN 後に別セッションが追加）は、ACL 時点の形に無いため
-/// 列権限のみのロールでは読める扱いにならない。列の追加有無で応答が変わらない（列名の存在オラクルを作らない）。
+/// 衝突検査が読む最新スキーマにだけ存在する列（BEGIN 後に別セッションが追加）は、付与を持つ主体には `42702`
+/// （スキーマは最新、ACL はスナップショット。開示は C5(c) の範囲）。衝突しない名前は成功する。
 #[test]
-fn column_added_after_begin_is_not_readable_by_column_grantee() {
+fn column_added_after_begin_conflicts_for_grant_holder() {
     let w = world("sql3636-snapshot", &[]);
     let mut rc = session("alice", Some(3), false);
     let mut txn = w.core.new_session_transaction();
@@ -287,5 +283,5 @@ fn column_added_after_begin_is_not_readable_by_column_grantee() {
     let plain = probe("k");
     let clash = probe("p");
     assert_eq!(plain, Ok(()));
-    assert_eq!(clash, plain);
+    assert_eq!(clash.map_err(|e| e.0), Err("42702"));
 }
