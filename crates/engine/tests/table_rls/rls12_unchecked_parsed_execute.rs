@@ -1,4 +1,4 @@
-//! 主体を取らない parse・bind の結果を、束縛済みセッションの実行入口へ渡したときの権限検査の契約
+//! 主体を取らない parse・bind の結果を、束縛済みセッションの実行入口へ渡したときの権限検査の現状の挙動
 //! （Issue #4273。ポインタ: RLS-12・SQL-40。設計記録 `docs/design/privilege-check-paths.md`）。
 //!
 //! - 表・列の ACL は主体を受ける parse・bind の入口で検査し、`execute_parsed_in_*` は再検査しない
@@ -157,7 +157,7 @@ fn unchecked_parse_bind_execute_skips_relation_acl() {
 }
 
 // intentional: docs/design/privilege-check-paths.md
-// 節「実行入口（execute_parsed_in_*）の責務」: Tx 入口（自動コミットと明示 Tx）も同じ契約。
+// 節「実行入口（execute_parsed_in_*）の責務」: Tx 入口（自動コミットと明示 Tx）も同じ挙動。
 #[test]
 fn unchecked_parse_bind_execute_in_txn_skips_relation_acl() {
     let (core, _g) = world("rls12-unchecked-txn");
