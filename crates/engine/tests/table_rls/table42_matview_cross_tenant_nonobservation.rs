@@ -330,7 +330,7 @@ fn drop_schema_cascade_does_not_observe_other_tenants_state() {
 }
 
 /// 3 テナントを注入した構成の Tx 内の `CREATE MATERIALIZED VIEW` は、他テナントの状態によらず固定文言の
-/// `42501`（#3629）で拒否され、何も書かれない。包含の関門を緩めるかは #3632 の判断に残す。
+/// `42501`（#3629）で拒否され、何も書かれない。包含の関門は緩めない（据え置きと決定。設計記録の 3.7）。
 // intentional: docs/design/matview-materialization-boundary.md
 #[test]
 fn txn_create_is_refused_with_the_same_message_in_every_world() {

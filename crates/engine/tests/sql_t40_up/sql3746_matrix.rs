@@ -183,7 +183,7 @@ fn restrict_and_cascade_match_autocommit() {
 }
 
 /// matview を道連れにする CASCADE は固定文言の `0A000`（名前を含まない）。何も書かず、`ROLLBACK TO` で復帰できる。
-/// RESTRICT は autocommit と同じ `2BP01`。受け皿は #3632・#3703。
+/// RESTRICT は autocommit と同じ `2BP01`。受け皿は #3703。
 // tracked: #3703
 #[test]
 fn cascade_reaching_a_matview_is_rejected_without_writes() {
