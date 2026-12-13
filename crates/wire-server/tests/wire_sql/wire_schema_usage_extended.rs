@@ -583,6 +583,7 @@ fn wire_portal_bound_before_revoke_usage_is_rejected_at_execute() {
 /// 最新のカタログで判定する文（`USING PLAN` の SELECT・静的な `EXPLAIN`）の Describe(S) は、Parse の後に
 /// `search_path` の前方へ現れた表へ解決し直し、互換なら列（int8）を、公告と食い違えば `0A000` を返す
 /// （互換性を確かめていない列を返さない。Issue #3565）。静的な `EXPLAIN` は `QUERY PLAN` の 1 列のまま通る。
+/// 判定と列の導出の間の競合は wire 越しに決定的に起こせないため engine 側のテストが固定し、本テストは再解決後の応答の確認に留める。
 // intentional: docs/design/schema-tenant-namespace.md
 // 根拠の節: 判定の時点（Issue #3561）
 #[test]
