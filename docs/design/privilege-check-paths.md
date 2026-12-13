@@ -1,7 +1,7 @@
 # 権限モデルの現状と検査経路一覧
 
 - ステータス: 記録（現行実装の一覧。記録時点の origin/main `eed0319f`）
-- 対応 Issue: #1973（親 #1970・Phase 6 #1929）
+- 対応 Issue: #1973（親 #1970・Phase 6 #1929）。`execute_parsed_in_*` の契約は #4273
 - ビヘイビア ID ポインタ: RLS-12・SQL-40（`docs/spec/04-behavior/`。契約本文は spec を正とし、本書へは転記しない）。
   DDL 権限に関する SQL-23、`wire_code` の WIRE-2 も同様にポインタのみ
 - 関連コード: `crates/engine/src/sql/ddl.rs`（`require_ddl_permission`）・`crates/engine/src/core.rs`
@@ -170,7 +170,51 @@ SQL 表層・HTTP 表層の主体付き入口だけがゲートを通る。
 | `insert_row`・`update_row`・`delete_row` | 行単位の生 API |
 | `execute_insert_sql`・`execute_update_sql`・`execute_delete_sql`・`execute_truncate_sql` | セッションなしの SQL 入口 |
 | `parse_sql` + `execute_parsed_*`（セッションなし） | 同上 |
+| 主体なしの parse・bind（`parse_sql`／`parse_sql_prepared` + `bind_prepared`）の結果を、束縛済みの `SessionState` とともに `execute_parsed_in_session`／`execute_parsed_in_txn(_expecting)`／`execute_prepared_in_txn(_expecting)` へ渡す形 | 表・列の ACL は検査しない。効くのは次節の実行段の検査だけ（Issue #4273） |
 | `commit_copy_in`・`commit_copy_in_txn` | バッチが `privilege_recheck` を運ぶため、COPY を `begin_copy*` で開始した主体の権限は commit で再判定される |
+
+### 実行入口（`execute_parsed_in_*`）の責務（Issue #4273）
+
+束縛済みロールの `SessionState` を渡しても、`parse_sql_prepared` → `bind_prepared` → `execute_parsed_in_session`／
+`execute_parsed_in_txn(_expecting)`／`execute_prepared_in_txn(_expecting)` の流れでは、単発の SELECT・INSERT・UPDATE・DELETE の
+表・列の ACL は検査されない（同じ文を `execute_sql_in_session` へ渡すと `42501`）。**この入口は ACL を再検査しない**ことを契約とし、
+検査は主体を受ける parse・bind の入口（`parse_sql_prepared_with_declared_in_session`・`bind_prepared_in_session`・
+`bind_prepared_in_txn`・`bind_refreshed_in_txn`）が担う。
+
+判断（自律判断。オーナー承認は未取得）: 検査済みでない `ParsedSql` を拒否しない。理由は次のとおり。
+
+1. 検査済みと未検査の結果は同じ型 `ParsedSql` で、出自を区別できない。`ParsedSql` は公開 enum でクレート外でも組み立てられ、
+   刻印を載せるには不透明型の導入（公開 API の破壊的変更）が要る
+2. 主体だけで一律に拒否すると、検査済みの正規の流れ（`bind_prepared_in_session` → `execute_parsed_in_session`。
+   `rls12_column_privilege_paths`・`rls12_privilege_existence_oracle` の行列が使う）も壊れる
+3. 実行段の再検査は入口の検査と同値にならない。読み取り・書き込みゲートはトークン列を入力にする（列単位の要求を含む）ため、
+   `ParsedSql` からは全列近似しかできず、列単位の付与で通るロールが誤って `42501` になる。第 2 の判定器を作る方針にも反する
+4. 「主体を持たない Rust API」の既存の記録の延長（主体なしの parse・bind の結果を主体付きの実行入口へ渡す組み合わせを明示した）
+5. 本番経路は変わらない。wire の拡張クエリは束縛ロールなら Bind のたびに `bind_refreshed_in_txn` で再検査し、
+   HTTP 表層は `execute_parsed_in_session`（`http/query/ddl.rs`）へ検査済みの結果だけを渡す
+
+SSOT との関係（オーナー確認待ち）: SQL-40 の操作欄は engine Rust API を含む全経路での検査と読める。本節は確定ではなく、
+SQL-40 の文言と主体なし Rust API の記録の整合は spec 側の課題としてオーナーへ報告する（本文は転記しない）。
+
+実行段で効く検査と、parse・bind の段だけにある検査の分担:
+
+| 段 | 検査 |
+| -- | ---- |
+| 実行段（未検査の `ParsedSql` でも効く） | DDL 権限ゲート（`core.rs` の各腕）、GRANT／REVOKE の束縛判定、TRUNCATE（CASCADE の閉包が write txn 内で決まるため）、分割実行 DML（チャンクごとに別 txn で長時間に及び、途中の REVOKE を反映するため）、COPY の commit 時の再判定、SEQUENCE の ACL（`nextval` 等）、テナント境界・RLS |
+| parse・bind の段だけ | 表・列の SELECT／INSERT／UPDATE／DELETE（行ロック句・EXPLAIN・DECLARE を含む）、SCHEMA 修飾の USAGE |
+
+TRUNCATE・分割実行の再判定は TOCTOU と閉包のための多重防御であり、入口の検査の代わりに当てにしない。
+
+固定した挙動（根拠テスト `crates/engine/tests/table_rls/rls12_unchecked_parsed_execute.rs`）:
+
+| 流れ（付与の無い束縛ロール） | 結果 |
+| ---------------------------- | ---- |
+| 主体なしの parse・bind → `execute_parsed_in_session`／`execute_parsed_in_txn`（自動コミット・明示 Tx）の単発 SELECT・INSERT・UPDATE・DELETE | 成功。他テナントの行は読めず変わらない |
+| 同じ流れの TRUNCATE・分割実行 UPDATE・`nextval` | `42501`（固定文言。表名・ロール名・テナントを含まない） |
+| `execute_sql_in_session`・`parse_sql_prepared_with_declared_in_session`・`bind_prepared_in_session` | `42501` |
+
+対応しない: 検査済みを型で保証する API（不透明な検査済み型）の新設、未検査の `ParsedSql` の拒否。理由は公開 API の破壊的変更で
+オーナー判断が要るため（受け皿の Issue は未起票）。
 
 ## ゲート対象外・特例の経路
 
@@ -248,6 +292,7 @@ SQL 表層・HTTP 表層の主体付き入口だけがゲートを通る。
   書き込み先と必要ビットを返すか、対象外の理由をコメントへ記録する。CASCADE のように文の外へ及ぶ書き込みは write txn 内で再判定する
 - [ ] HTTP の op は `principal.session_state()` で `SessionState` を作り、engine の bound API へ渡す（`SessionState::default()` を
   本番コードで直接組み立てない）。bound 書き込み API は SQL 表層と同じビット関数から必要ビットを決める
+- [ ] `ParsedSql` を受ける公開の実行入口を新設するときは、表・列の ACL を再検査しないことと、検査を担う入口を doc コメントに書く
 - [ ] 本書の検査経路一覧・README の `--ddl-allowed-users` 節・`implementation-status.md` を更新する
 
 ## 移行先（未実装・ポインタのみ）
@@ -277,6 +322,7 @@ SQL 表層・HTTP 表層の主体付き入口だけがゲートを通る。
 | `git grep -n 'ddl_allowed()' -- crates/engine/src` | `sql/privilege_gate.rs`（`Principal::from_session`）と `sql/mode.rs`（定義・`owner_equivalent`）、`sql/grant_ddl.rs`・`sql/role_ddl.rs`（メンバーシップの root 判定。#2238 後も DDL 権限のまま）、テストのみ |
 | `git grep -n 'owner_equivalent()' -- crates/engine/src` | `sql/privilege_gate.rs`（`Principal::from_session`・`is_owner_equivalent`）と `sql/schema_privilege.rs`。初期ロールの全権限（#2238）はここだけに作用し、DDL の判定（`ddl_allowed`）には混ぜない |
 | `git grep -n 'allow_ddl()' -- crates/wire-server/src` | 本番注入点は `handshake.rs` と `http/query/ddl.rs`。`extended_query.rs` は `#[cfg(test)]` |
+| `git grep -n 'pub fn execute_parsed_in_' -- crates/engine/src` | `core.rs` の 5 入口。wire-server からの呼び出しは `extended_query.rs`（`execute_prepared_in_txn_expecting`・`execute_parsed_in_txn_expecting`）と `http/query/ddl.rs`（`execute_parsed_in_session`）だけ。#4273 の記録時点（`execute_prepared_in_txn` も同様に数える） |
 | `git grep -n '42501' -- crates/engine/src crates/wire-server/src` | 権限ゲート以外の発生源は上表のとおり |
 
 ## セキュリティ観点（OWASP Top 10）
