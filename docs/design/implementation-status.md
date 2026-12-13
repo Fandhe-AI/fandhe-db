@@ -3877,3 +3877,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: engine の `autocommit_read_point_tests` に 1 本追加した。`SELECT * FROM f()`（関数スキャンのビュー）が `pinnable_read` で真・`calls_session_routine` でも真になり、`PinnedReadScope::enter` が点を張らない（`with_pinned_snapshot` が `None`）ことを直接確かめる。対照の通常の読み取りは固定される。実行は点より新しい writer の時点を読む。本番コードは変更していない。
 - 検証: `enter` の `calls_session_routine` 条件を外すと新テストが失敗することを確認し、元に戻した。依存・`unsafe` の変更なし。
 - 対象外: なし。
+
+### Issue #4307: crash-test-ddl の生成列の段で kill が当たらない不定期失敗の解消（TABLE-50・PERSIST-1 のポインタ）
+
+- 原因: 1 文の実行は 0.1ms 前後で、ランダム待機の kill が生成列の段（stage 5）の実行中に当たるのは 60 反復で 2〜6 件程度だった。0 件の run が数 % の確率で起き、run 全体の観測 0 件の失敗判定に掛かっていた。
+- 変更: `scripts/crash_test_ddl.sh` の各セットの通常の 60 反復の後に、狙い撃ちの反復を 3 回足した。writer を SIGSTOP で止めて write.log の最後の進行行を覗き、`STMT ... stage=5` なら止めたまま SIGKILL、そうでなければ SIGCONT で再開して覗き直す（上限 500 回。上限なら通常どおり SIGKILL）。kill 後の分類・判定は通常の反復と同じで、stage 5 の実行中の観測が 0 件なら従来どおり失敗する。通常の反復の待機・判定は変えていない。
+- 対象外: なし。
