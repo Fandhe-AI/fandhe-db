@@ -12798,15 +12798,16 @@ impl EngineCore {
         let Some(at_pin) = at_pin else {
             return self.function_acl_scope(ctx, session);
         };
-        let internal = |_| crate::sql::allowlist::SqlSurfaceError::Internal {
+        let at_pin = at_pin.map_err(|_| crate::sql::allowlist::SqlSurfaceError::Internal {
             detail: "could not evaluate function privileges".to_string(),
-        };
-        let mut denied = self
-            .storage
-            .denied_function_keys(ctx.tenant_id(), role)
-            .map_err(internal)?;
-        denied.extend(at_pin.map_err(internal)?);
-        Ok(Some(FunctionAclScope::enter(denied)))
+        })?;
+        // 最新側の拒否集合は単一の合成経路（`AclSource::Latest`）で引き、固定点の分だけを足す。
+        self.function_acl_scope_union(
+            ctx,
+            session,
+            crate::sql::privilege_gate::read::AclSource::Latest,
+            Some(at_pin),
+        )
     }
 
     /// [`Self::function_acl_scope`] の、拒否集合を引く読み取り元を選べる版。`Writer` は同じ Tx の未 commit の
@@ -12816,6 +12817,21 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &crate::sql::mode::SessionState,
         src: crate::sql::privilege_gate::read::AclSource<'_>,
+    ) -> Result<
+        Option<crate::sql::object_privilege::FunctionAclScope>,
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        self.function_acl_scope_union(ctx, session, src, None)
+    }
+
+    /// [`Self::function_acl_scope_src`] の本体。`extra` は固定点で引いた拒否集合で、`src` 側の集合へ和で足す
+    /// （通る集合を広げない）。拒否集合の読み取り元と合成規則はここだけに置く。
+    fn function_acl_scope_union(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        src: crate::sql::privilege_gate::read::AclSource<'_>,
+        extra: Option<std::collections::BTreeSet<String>>,
     ) -> Result<
         Option<crate::sql::object_privilege::FunctionAclScope>,
         crate::sql::allowlist::SqlSurfaceError,
@@ -12837,6 +12853,8 @@ impl EngineCore {
         .map_err(|_| crate::sql::allowlist::SqlSurfaceError::Internal {
             detail: "could not evaluate function privileges".to_string(),
         })?;
+        let mut denied = denied;
+        denied.extend(extra.into_iter().flatten());
         Ok(Some(FunctionAclScope::enter(denied)))
     }
 

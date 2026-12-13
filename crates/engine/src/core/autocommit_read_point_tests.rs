@@ -16,7 +16,7 @@ fn parse(f: &Fx, s: &SessionState, sql: &str) -> ParsedSql {
 #[test]
 fn autocommit_pin_classification_of_explain_forms() {
     let f = fx("readpoint-classify");
-    f.admin_run("GRANT SELECT ON ca TO alice");
+    f.admin_run("GRANT SELECT, INSERT, UPDATE ON ca TO alice");
     let s = bound(f.alice, false);
     for sql in [
         "EXPLAIN SELECT n FROM ca LIMIT 5",
@@ -30,15 +30,13 @@ fn autocommit_pin_classification_of_explain_forms() {
         "EXPLAIN INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)",
         "UPDATE ca SET n = n WHERE n > 0",
     ] {
-        if let Ok(p) = f
+        let p = f
             .core
             .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
-        {
-            let txn = f.core.new_session_transaction();
-            if let Ok(parsed) = f.core.bind_refreshed_in_txn(&s, &txn, &p, &[]) {
-                assert!(!EngineCore::pinnable_read(&parsed), "{sql}");
-            }
-        }
+            .expect(sql);
+        let txn = f.core.new_session_transaction();
+        let parsed = f.core.bind_refreshed_in_txn(&s, &txn, &p, &[]).expect(sql);
+        assert!(!EngineCore::pinnable_read(&parsed), "{sql}");
     }
 }
 

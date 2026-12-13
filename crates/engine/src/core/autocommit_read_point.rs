@@ -81,17 +81,29 @@ impl EngineCore {
         }
     }
 
-    /// 固定スナップショットを取り出さずに借りて `f` を呼ぶ。固定が無い、または別のコアの固定なら `None`。
-    /// `f` は固定の取り出し・張り替えを呼んではならない。
+    /// 固定スナップショットを借りて `f` を呼ぶ。固定が無い、または別のコアの固定なら `None`。
+    /// `f` の実行中は固定を一時的に外し（`RefCell` の借用を持ち越さない）、終わったら戻す。
+    /// `f` から固定を再訪しても panic せず「固定なし」に見える。
     pub(super) fn with_pinned_snapshot<R>(
         &self,
         f: impl FnOnce(&redb::ReadTransaction) -> R,
     ) -> Option<R> {
         let key = self.pin_key();
-        PINNED.with(|p| match p.borrow().as_ref() {
-            Some((k, snap)) if *k == key => Some(f(snap)),
-            _ => None,
-        })
+        let (k, snap) = PINNED.with(|p| {
+            let mut slot = p.borrow_mut();
+            match slot.as_ref() {
+                Some((k, _)) if *k == key => slot.take(),
+                _ => None,
+            }
+        })?;
+        let out = f(&snap);
+        PINNED.with(|p| {
+            let mut slot = p.borrow_mut();
+            if slot.is_none() {
+                *slot = Some((k, snap));
+            }
+        });
+        Some(out)
     }
 
     /// 固定スナップショットの持ち主の識別（一時表のコアなど、別の `EngineCore` が取り出さないための比較用）。
@@ -101,6 +113,7 @@ impl EngineCore {
 
     /// `parsed` が、固定したスナップショットで読める永続側の読み取り文か。静的な `EXPLAIN`
     /// （JSON の包みを含む）も対象。`USING PLAN` は LLM 呼び出しを跨ぐので、VERBOSE は 2 回読むので対象外。
+    /// `EXPLAIN VERBOSE`・`EXPLAIN ANALYZE` は別の `ParsedSql` の variant で、下の `_ => false` で固定しない。
     pub(super) fn pinnable_read(parsed: &super::ParsedSql) -> bool {
         use super::ParsedSql;
         let inner = match parsed {
