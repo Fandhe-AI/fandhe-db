@@ -3890,3 +3890,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計記録: `docs/design/matview-materialization-boundary.md` の 4 節と末尾の記録。PG17 照合シナリオ `scripts/pg17_compare/matview_concurrently/`（SAME）
 - 依存・CI の変更: なし
 - 対象外: Tx 内の REFRESH の受理（#3703）。
+
+## Issue #4330（DDL 済みの Tx の結合 DML・`MERGE`・ビュー書き込みと DROP・RENAME・作り直しの後の参照の PG17 実機照合。SQL-80・SQL-53・SQL-79・TABLE-43 のポインタ。親 #3533）
+
+- 変更: 照合シナリオ 5 ファイル（`scripts/pg17_compare/txn_ddl/` の `joined_dml_view_source`・`merge_after_ddl`・`view_write_after_ddl`・`drop_rename_recreate_refs`・`add_column_backfill`）と、`docs/design/explicit-transaction.md` の「PG17 との差」節（環境表・系統 5 の 2 行の解消・F5 の SQLSTATE の項目の解消・「後続の記録（#4330）」）
+- 結果: 照合した 160 形のうち、一致 105・差 55（受け皿の内訳は #4333・#4355・#4335・#4336 と、既存の意図的な差 #3978・#3822）。系統 5 の未照合の 2 行は一致。本実装が PG17 より寛容な形は無かった
+- 実測: 同じ `postgres:17.11` と main の `0563765b`。PG17 と本実装の記録を 2 回流して完全に一致した
+- 依存・`unsafe`・公開 API・CI 構成・本番コード・ドライバの変更: なし
+- 対象外: 差を揃える実装（#4333〜#4336・#4355）。テナント境界・束縛ロールの主体別の照合（単一テナントのユーザーでは作れないため対応しない）。

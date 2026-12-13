@@ -1,0 +1,588 @@
+# Issue #4330（SQL-80・SQL-53 のポインタ。親 #3533）: DDL 済みの Tx で DROP・RENAME・作り直しをした後の参照（SELECT・INSERT・nextval・拡張クエリ）。
+# 「# @f」「# @m」の行は結果の突合用の目印（ドライバは注釈として読み飛ばす）。
+# 1 形 1 Tx。matview は BEGIN の前（autocommit）で作る。
+Q CREATE TABLE t (k int PRIMARY KEY, sid serial)
+Q INSERT INTO t (k) VALUES (1), (2)
+Q CREATE TABLE b (k int PRIMARY KEY, w int)
+Q INSERT INTO b VALUES (1, 10)
+Q CREATE VIEW vt AS SELECT k, sid FROM t
+Q CREATE SEQUENCE sq START 5
+Q CREATE TYPE mood AS ENUM ('a', 'b')
+Q CREATE TABLE tid (k int, gid int GENERATED ALWAYS AS IDENTITY)
+Q CREATE TABLE tc (k int PRIMARY KEY, w int CONSTRAINT tc_w_chk CHECK (w > 0))
+Q INSERT INTO tc VALUES (1, 5)
+Q CREATE VIEW vc AS SELECT k, w FROM tc
+Q CREATE TABLE mb (k int PRIMARY KEY)
+Q INSERT INTO mb VALUES (1)
+Q CREATE MATERIALIZED VIEW mvb AS SELECT k FROM mb
+Q CREATE VIEW vmb AS SELECT k FROM mb
+Q CREATE MATERIALIZED VIEW mvv AS SELECT k FROM vmb
+# === DROP VIEW
+# 消したビューの読み取り（42P01）
+# @f 1
+Q BEGIN
+Q DROP VIEW vt
+# @m 1:s
+Q SELECT k FROM vt
+Q ROLLBACK
+# 基表の読み取り（成功）
+# @f 2
+Q BEGIN
+Q DROP VIEW vt
+# @m 2:s
+Q SELECT k, sid FROM t ORDER BY k LIMIT 10
+Q ROLLBACK
+# 同名の作り直し
+# @f 3
+Q BEGIN
+Q DROP VIEW vt
+# @m 3:s
+Q CREATE VIEW vt AS SELECT k FROM t
+Q ROLLBACK
+# DROP VIEW の後、DDL の前に Parse した SELECT を実行
+# @f 4
+Q BEGIN
+Q DROP VIEW vt
+P e1a SELECT k FROM vt WHERE k = $1
+B p1a e1a 1
+# @m 4:a
+E p1a
+S
+Q ROLLBACK
+P e1b SELECT k FROM vt WHERE k = $1
+S
+Q BEGIN
+Q DROP VIEW vt
+# @m 4:bd
+D S e1b
+S
+Q ROLLBACK
+Q BEGIN
+Q DROP VIEW vt
+B p1b e1b 1
+# @m 4:be
+E p1b
+S
+Q ROLLBACK
+# === DROP SEQUENCE
+# 消した SEQUENCE の nextval
+# @f 5
+Q BEGIN
+Q DROP SEQUENCE sq
+# @m 5:s
+Q SELECT nextval('sq')
+Q ROLLBACK
+# 消した SEQUENCE の currval
+# @f 6
+Q BEGIN
+Q DROP SEQUENCE sq
+# @m 6:s
+Q SELECT currval('sq')
+Q ROLLBACK
+# それを DEFAULT に持たない表への INSERT
+# @f 7
+Q BEGIN
+Q DROP SEQUENCE sq
+# @m 7:s
+Q INSERT INTO t (k) VALUES (3)
+Q ROLLBACK
+# 同名の SEQUENCE の作り直し
+# @f 8
+Q BEGIN
+Q DROP SEQUENCE sq
+# @m 8:s
+Q CREATE SEQUENCE sq START 50
+Q ROLLBACK
+# DROP SEQUENCE の後、DDL の前に Parse した nextval
+# @f 9
+Q BEGIN
+Q DROP SEQUENCE sq
+P e2a SELECT nextval('sq')
+B p2a e2a
+# @m 9:a
+E p2a
+S
+Q ROLLBACK
+P e2b SELECT nextval('sq')
+S
+Q BEGIN
+Q DROP SEQUENCE sq
+# @m 9:bd
+D S e2b
+S
+Q ROLLBACK
+Q BEGIN
+Q DROP SEQUENCE sq
+B p2b e2b
+# @m 9:be
+E p2b
+S
+Q ROLLBACK
+# 作り直した SEQUENCE の nextval
+# @f 10
+Q BEGIN
+Q DROP SEQUENCE sq
+Q CREATE SEQUENCE sq START 50
+# @m 10:s
+Q SELECT nextval('sq')
+Q ROLLBACK
+# === DROP TYPE
+# 消した型名の参照
+# @f 11
+Q BEGIN
+Q DROP TYPE mood
+# @m 11:s
+Q SELECT 'a'::mood
+Q ROLLBACK
+# CREATE TABLE での使用
+# @f 12
+Q BEGIN
+Q DROP TYPE mood
+# @m 12:s
+Q CREATE TABLE tm (m mood)
+Q ROLLBACK
+# 対照（型と無関係）
+# @f 13
+Q BEGIN
+Q DROP TYPE mood
+# @m 13:s
+Q SELECT 1
+Q ROLLBACK
+# 作り直した型での CREATE TABLE
+# @f 14
+Q BEGIN
+Q DROP TYPE mood
+Q CREATE TYPE mood AS ENUM ('x')
+# @m 14:s
+Q CREATE TABLE tm (m mood)
+Q ROLLBACK
+# 作り直した型の旧ラベルの参照
+# @f 15
+Q BEGIN
+Q DROP TYPE mood
+Q CREATE TYPE mood AS ENUM ('x')
+# @m 15:s
+Q SELECT 'a'::mood
+Q ROLLBACK
+# === 所有 SEQUENCE を道連れにする DROP TABLE
+# serial の所有 SEQUENCE（t_sid_seq）の nextval
+# @f 16
+Q BEGIN
+Q DROP TABLE t CASCADE
+# @m 16:s
+Q SELECT nextval('t_sid_seq')
+Q ROLLBACK
+# IDENTITY の所有 SEQUENCE の nextval
+# @f 17
+Q BEGIN
+Q DROP TABLE tid
+# @m 17:s
+Q SELECT nextval('tid_gid_seq')
+Q ROLLBACK
+# 自動名の取り直し: t を作り直した後の nextval
+# @f 18
+Q BEGIN
+Q DROP TABLE t CASCADE
+Q CREATE TABLE t (k int, sid serial)
+# @m 18:s
+Q SELECT nextval('t_sid_seq')
+Q ROLLBACK
+# 自動名の取り直し: 作り直した t への INSERT の採番
+# @f 19
+Q BEGIN
+Q DROP TABLE t CASCADE
+Q CREATE TABLE t (k int, sid serial)
+# @m 19:s
+Q INSERT INTO t (k) VALUES (9)
+Q SELECT k, sid FROM t ORDER BY k LIMIT 10
+Q ROLLBACK
+# === RENAME TO
+# 新名の SELECT
+# @f 20
+Q BEGIN
+Q ALTER TABLE b RENAME TO b2
+# @m 20:s
+Q SELECT k, w FROM b2 ORDER BY k
+Q ROLLBACK
+# 旧名の SELECT（42P01）
+# @f 21
+Q BEGIN
+Q ALTER TABLE b RENAME TO b2
+# @m 21:s
+Q SELECT k, w FROM b ORDER BY k
+Q ROLLBACK
+# 新名への INSERT
+# @f 22
+Q BEGIN
+Q ALTER TABLE b RENAME TO b2
+# @m 22:s
+Q INSERT INTO b2 VALUES (2, 20)
+Q ROLLBACK
+# 旧名への INSERT（42P01）
+# @f 23
+Q BEGIN
+Q ALTER TABLE b RENAME TO b2
+# @m 23:s
+Q INSERT INTO b VALUES (2, 20)
+Q ROLLBACK
+# 旧名で Parse した SELECT を RENAME の後に実行
+# @f 24
+Q BEGIN
+Q ALTER TABLE b RENAME TO b2
+P e3a SELECT k, w FROM b WHERE k = $1
+B p3a e3a 1
+# @m 24:a
+E p3a
+S
+Q ROLLBACK
+P e3b SELECT k, w FROM b WHERE k = $1
+S
+Q BEGIN
+Q ALTER TABLE b RENAME TO b2
+# @m 24:bd
+D S e3b
+S
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE b RENAME TO b2
+B p3b e3b 1
+# @m 24:be
+E p3b
+S
+Q ROLLBACK
+# === RENAME COLUMN
+# 新列名の SELECT
+# @f 25
+Q BEGIN
+Q ALTER TABLE b RENAME COLUMN w TO w2
+# @m 25:s
+Q SELECT k, w2 FROM b
+Q ROLLBACK
+# 旧列名の SELECT（42703）
+# @f 26
+Q BEGIN
+Q ALTER TABLE b RENAME COLUMN w TO w2
+# @m 26:s
+Q SELECT k, w FROM b
+Q ROLLBACK
+# 新列名への INSERT
+# @f 27
+Q BEGIN
+Q ALTER TABLE b RENAME COLUMN w TO w2
+# @m 27:s
+Q INSERT INTO b (k, w2) VALUES (2, 20)
+Q ROLLBACK
+# 旧列名への INSERT（42703）
+# @f 28
+Q BEGIN
+Q ALTER TABLE b RENAME COLUMN w TO w2
+# @m 28:s
+Q INSERT INTO b (k, w) VALUES (2, 20)
+Q ROLLBACK
+# 旧列名で Parse した SELECT を RENAME COLUMN の後に実行
+# @f 29
+Q BEGIN
+Q ALTER TABLE b RENAME COLUMN w TO w2
+P e4a SELECT k, w FROM b WHERE k = $1
+B p4a e4a 1
+# @m 29:a
+E p4a
+S
+Q ROLLBACK
+P e4b SELECT k, w FROM b WHERE k = $1
+S
+Q BEGIN
+Q ALTER TABLE b RENAME COLUMN w TO w2
+# @m 29:bd
+D S e4b
+S
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE b RENAME COLUMN w TO w2
+B p4b e4b 1
+# @m 29:be
+E p4b
+S
+Q ROLLBACK
+# === DROP CONSTRAINT
+# DROP CONSTRAINT の後に違反する INSERT（成功を期待）
+# @f 30
+Q BEGIN
+Q ALTER TABLE tc DROP CONSTRAINT tc_w_chk
+# @m 30:s
+Q INSERT INTO tc VALUES (2, -1)
+Q SELECT k, w FROM tc ORDER BY k LIMIT 10
+Q ROLLBACK
+# DROP CONSTRAINT の後にその表を読むビューの読み取り
+# @f 31
+Q BEGIN
+Q ALTER TABLE tc DROP CONSTRAINT tc_w_chk
+# @m 31:s
+Q SELECT k, w FROM vc ORDER BY k LIMIT 10
+Q ROLLBACK
+# 対照: 制約が残る表への違反 INSERT（23514）
+# @f 32
+Q BEGIN
+# @m 32:s
+Q INSERT INTO tc VALUES (2, -1)
+Q ROLLBACK
+# 同じ制約の二重 DROP（42704）
+# @f 33
+Q BEGIN
+Q ALTER TABLE tc DROP CONSTRAINT tc_w_chk
+# @m 33:s
+Q ALTER TABLE tc DROP CONSTRAINT tc_w_chk
+Q ROLLBACK
+# === 同名の作り直し
+# 表から表: 旧い列の参照（42703）
+# @f 34
+Q BEGIN
+Q DROP TABLE b
+Q CREATE TABLE b (k int, w2 text)
+# @m 34:s
+Q SELECT k, w FROM b
+Q ROLLBACK
+# 表から表: 新しい列の参照
+# @f 35
+Q BEGIN
+Q DROP TABLE b
+Q CREATE TABLE b (k int, w2 text)
+# @m 35:s
+Q SELECT k, w2 FROM b
+Q ROLLBACK
+# ビューからビュー: 作り直したビューの読み取り
+# @f 36
+Q BEGIN
+Q DROP VIEW vc
+Q CREATE VIEW vc AS SELECT k FROM b
+# @m 36:s
+Q SELECT k FROM vc
+Q ROLLBACK
+# ビューからビュー: 旧い列の参照（42703）
+# @f 37
+Q BEGIN
+Q DROP VIEW vc
+Q CREATE VIEW vc AS SELECT k FROM b
+# @m 37:s
+Q SELECT k, w FROM vc
+Q ROLLBACK
+# 種類違い: ビューを消して同名の表を作る
+# @f 38
+Q BEGIN
+Q DROP VIEW vt
+Q CREATE TABLE vt (k int)
+# @m 38:s
+Q SELECT k FROM vt
+Q ROLLBACK
+# 種類違い: 表を消して同名のビューを作る
+# @f 39
+Q BEGIN
+Q DROP TABLE b
+Q CREATE VIEW b AS SELECT k FROM tc
+# @m 39:s
+Q SELECT k FROM b
+Q ROLLBACK
+# 種類違い: SEQUENCE を消して同名の表を作る
+# @f 40
+Q BEGIN
+Q DROP SEQUENCE sq
+Q CREATE TABLE sq (k int)
+# @m 40:s
+Q SELECT nextval('sq')
+Q ROLLBACK
+# === CASCADE で matview を道連れにする
+# DROP TABLE CASCADE の後の matview（直接の元）
+# @f 41
+Q BEGIN
+Q DROP TABLE mb CASCADE
+# @m 41:s
+Q SELECT k FROM mvb
+Q ROLLBACK
+# DROP VIEW CASCADE の後の matview（ビュー経由）
+# @f 42
+Q BEGIN
+Q DROP VIEW vmb CASCADE
+# @m 42:s
+Q SELECT k FROM mvv
+Q ROLLBACK
+# DROP TABLE CASCADE の後の matview（表・ビュー経由）
+# @f 43
+Q BEGIN
+Q DROP TABLE mb CASCADE
+# @m 43:s
+Q SELECT k FROM mvv
+Q ROLLBACK
+# DROP TABLE CASCADE の後の REFRESH
+# @f 44
+Q BEGIN
+Q DROP TABLE mb CASCADE
+# @m 44:s
+Q REFRESH MATERIALIZED VIEW mvb
+Q ROLLBACK
+# === 改名の入れ替え・戻し・消した名前への改名
+Q CREATE TABLE ra (k int PRIMARY KEY)
+Q CREATE TABLE rb (k int PRIMARY KEY, w int)
+Q INSERT INTO ra VALUES (1)
+Q INSERT INTO rb VALUES (2, 20)
+# 入れ替え: ra の読み取り（元の rb の行）
+# @f 45
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rtmp
+Q ALTER TABLE rb RENAME TO ra
+Q ALTER TABLE rtmp RENAME TO rb
+# @m 45:s
+Q SELECT k FROM ra
+Q ROLLBACK
+# 入れ替え: rb の読み取り（元の ra）
+# @f 46
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rtmp
+Q ALTER TABLE rb RENAME TO ra
+Q ALTER TABLE rtmp RENAME TO rb
+# @m 46:s
+Q SELECT k, w FROM rb
+Q ROLLBACK
+# 入れ替え: ra に w がある（元の rb の列）
+# @f 47
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rtmp
+Q ALTER TABLE rb RENAME TO ra
+Q ALTER TABLE rtmp RENAME TO rb
+# @m 47:s
+Q SELECT k, w FROM ra
+Q ROLLBACK
+# 入れ替え: DDL の前に Parse した SELECT
+# @f 48
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rtmp
+Q ALTER TABLE rb RENAME TO ra
+Q ALTER TABLE rtmp RENAME TO rb
+P e5a SELECT k FROM ra WHERE k = $1
+B p5a e5a 2
+# @m 48:a
+E p5a
+S
+Q ROLLBACK
+P e5b SELECT k FROM ra WHERE k = $1
+S
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rtmp
+Q ALTER TABLE rb RENAME TO ra
+Q ALTER TABLE rtmp RENAME TO rb
+# @m 48:bd
+D S e5b
+S
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rtmp
+Q ALTER TABLE rb RENAME TO ra
+Q ALTER TABLE rtmp RENAME TO rb
+B p5b e5b 2
+# @m 48:be
+E p5b
+S
+Q ROLLBACK
+# 元の名前への戻し: 戻した名前の読み取り
+# @f 49
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rz
+Q ALTER TABLE rz RENAME TO ra
+# @m 49:s
+Q SELECT k FROM ra
+Q ROLLBACK
+# 元の名前への戻し: 戻した名前への INSERT
+# @f 50
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rz
+Q ALTER TABLE rz RENAME TO ra
+# @m 50:s
+Q INSERT INTO ra VALUES (5)
+Q SELECT k FROM ra ORDER BY k LIMIT 10
+Q ROLLBACK
+# 元の名前への戻し: 経由した名前の読み取り（42P01）
+# @f 51
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rz
+Q ALTER TABLE rz RENAME TO ra
+# @m 51:s
+Q SELECT k FROM rz
+Q ROLLBACK
+# 元の名前への戻し: DDL の前に Parse した SELECT
+# @f 52
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rz
+Q ALTER TABLE rz RENAME TO ra
+P e6a SELECT k FROM ra WHERE k = $1
+B p6a e6a 1
+# @m 52:a
+E p6a
+S
+Q ROLLBACK
+P e6b SELECT k FROM ra WHERE k = $1
+S
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rz
+Q ALTER TABLE rz RENAME TO ra
+# @m 52:bd
+D S e6b
+S
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rz
+Q ALTER TABLE rz RENAME TO ra
+B p6b e6b 1
+# @m 52:be
+E p6b
+S
+Q ROLLBACK
+# 消した名前への改名: 改名した表の読み取り
+# @f 53
+Q BEGIN
+Q DROP TABLE rb
+Q ALTER TABLE ra RENAME TO rb
+# @m 53:s
+Q SELECT k FROM rb
+Q ROLLBACK
+# 消した名前への改名: 旧名の読み取り（42P01）
+# @f 54
+Q BEGIN
+Q DROP TABLE rb
+Q ALTER TABLE ra RENAME TO rb
+# @m 54:s
+Q SELECT k FROM ra
+Q ROLLBACK
+# 既存の名前への改名（42P07）
+# @f 55
+Q BEGIN
+Q ALTER TABLE ra RENAME TO rb
+# @m 55:s
+Q SELECT k FROM rb
+Q ROLLBACK
+# RENAME TO の後の CTAS（新名）
+# @f 56
+Q BEGIN
+Q ALTER TABLE b RENAME TO b2
+# @m 56:s
+Q CREATE TABLE ctas AS SELECT k, w FROM b2
+Q ROLLBACK
+# RENAME TO の後の CTAS（旧名。42P01）
+# @f 57
+Q BEGIN
+Q ALTER TABLE b RENAME TO b2
+# @m 57:s
+Q CREATE TABLE ctas AS SELECT k, w FROM b
+Q ROLLBACK
+# 対照: DDL なしの CTAS
+# @f 58
+Q BEGIN
+# @m 58:s
+Q CREATE TABLE ctas AS SELECT k, w FROM b
+Q SELECT k, w FROM ctas ORDER BY k LIMIT 10
+Q ROLLBACK
+# 複数名の DROP VIEW（vt2 は無い。42P01）
+# @f 59
+Q BEGIN
+Q DROP VIEW vt, vt2
+# @m 59:s
+Q SELECT k FROM vt
+Q ROLLBACK
