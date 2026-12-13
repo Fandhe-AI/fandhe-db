@@ -47,6 +47,10 @@ pub(crate) enum ColumnSpec {
     Any,
     /// 構文木が確定した列名（`INSERT` の列リスト・`UPDATE` の `SET` 対象）。
     Names(Vec<String>),
+    /// [`Self::Names`] と同じだが、ACL 時点の形に存在しない名前は表単位（厳しい側）へ倒す。
+    /// 最新スキーマで見つけた列を古い ACL 時点の形で判定する呼び出し（`42702` 検査）が使い、
+    /// 存在しない列の判定を列権限のみのロールに成功させない（fail-closed）。
+    NamesStrict(Vec<String>),
     /// 文全体のトークン列から列を集める（単一 relation の読み取りの形だけ）。
     Scan,
     /// [`Self::Scan`] から、書き込み先の列の宣言位置（`INSERT` の列リスト・`UPDATE` の `SET` 左辺）を除く。
@@ -108,7 +112,7 @@ fn too_many() -> SqlSurfaceError {
 pub(crate) fn check_explicit_count(wants: &[Want]) -> Result<(), SqlSurfaceError> {
     let mut total = 0usize;
     for w in wants {
-        if let ColumnSpec::Names(v) = &w.cols {
+        if let ColumnSpec::Names(v) | ColumnSpec::NamesStrict(v) = &w.cols {
             total = total.saturating_add(v.len());
             if total > MAX_COLUMN_DEMANDS {
                 return Err(too_many());
@@ -146,6 +150,21 @@ pub(crate) fn resolve(
                 // 取りこぼしても実在列の経路は開かない: 実在列として束縛される名前は完全一致で要求に入る。
                 if let Some(c) = shape.columns.iter().find(|c| c.as_str() == n.as_str()) {
                     set.insert(c.clone());
+                }
+            }
+            Ok(finish(set))
+        }
+        ColumnSpec::NamesStrict(names) => {
+            let mut set = BTreeSet::new();
+            for n in names {
+                if shape.pseudo_id && n.eq_ignore_ascii_case("id") {
+                    return Ok(ColumnDemand::TableOnly);
+                }
+                match shape.columns.iter().find(|c| c.as_str() == n.as_str()) {
+                    Some(c) => {
+                        set.insert(c.clone());
+                    }
+                    None => return Ok(ColumnDemand::TableOnly),
                 }
             }
             Ok(finish(set))

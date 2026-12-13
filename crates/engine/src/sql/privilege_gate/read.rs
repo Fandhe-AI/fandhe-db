@@ -795,5 +795,28 @@ pub(crate) fn require_table_select(
     )
 }
 
+/// 呼び出し主体が `relation` の `cols` への SELECT（表単位または列単位の付与）を持つか。
+/// 現在ロール未束縛・運用者権限は真。権限不足（`42501`）と対象表の不在（`42P01`）・ACL 時点の形に無い列（表単位の権限だけが満たす）を偽に写し（fail-closed）、読み取りの失敗・中断は伝播する。
+pub(crate) fn has_select_on_columns(
+    storage: &Storage,
+    tenant: &str,
+    session: &SessionState,
+    relation: &str,
+    cols: Vec<String>,
+    acl_src: AclSource<'_>,
+) -> Result<bool, SqlSurfaceError> {
+    let principal = Principal::from_session(session);
+    if !principal.needs_acl_lookup() {
+        return Ok(true);
+    }
+    let wants = Want::split(relation, PRIV_SELECT, ColumnSpec::NamesStrict(cols));
+    let parsed = [relation.to_string()];
+    match require_relations_bits(storage, tenant, &principal, &wants, &[], acl_src, &parsed) {
+        Ok(()) => Ok(true),
+        Err(e) if matches!(e.wire_code(), "42501" | "42P01") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests;

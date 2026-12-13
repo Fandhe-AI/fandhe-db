@@ -3528,7 +3528,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: `FROM` なし `SELECT` の式位置・複数項目・`currval` 単独形・`nextval(NULL)` を畳み込み（`sql::routine_fold`）で評価し、`nextval($n)`・`currval($n)` の `$n`、`public.`・組み込み SCHEMA・`pg_temp` の修飾名を受理した。autocommit は暗黙 Tx、明示 Tx は共有 write txn。DDL を積んだ Tx は `SequenceFunction` と同じ条件で受理。
 - 記録: `sequence-namespace-and-ledger.md`「Issue #4211」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合ハーネスでの再照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外・残件: `FROM` つきの拒否（受け皿は #4280）、行に依存する式・投影以外の位置などの拒否（受け皿は #3534）、PL/pgSQL 本体の数値変数の `setval`（#3534）、`$n` の引数 OID の regclass 化（#3344）。
+- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式・投影以外の位置などの拒否（受け皿は #3534）、PL/pgSQL 本体の数値変数の `setval`（#3534）、`$n` の引数 OID の regclass 化（#3344）。
+
+### #4280 `SELECT ... FROM` の投影位置の `nextval`・`currval` を行ごとに払い出す（SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 内容: 最上位の単一表走査の実行時に、投影の採番項目を抜き取って残りを走査し、出力行ごと・項目の左から右に採番して位置へ合流する（`sql::sequence_scan`。共有の束縛器の拒否は緩めない）。解決・権限は走査より前に全項目で検査し、行が 0 件なら採番しない。
+- 記録: `sequence-namespace-and-ledger.md`「Issue #4280」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
+- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #3534）。
 
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
@@ -3775,11 +3781,18 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
 - 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。
 
+### Issue #3636: PL/pgSQL の式の最上位の FROM で変数と列の衝突を検出する（SQL-80 のポインタ）
+
+- 内容: 式の `42702` 検査を `SELECT` 前置の形で走査し、最上位の `FROM` の表を拾う。新しく拾う参照は衝突列への SELECT を持つ主体にだけ `42702` を返し、持たない主体は従来どおり文の権限ゲートの `42501`（応答は衝突の有無で変わらない）。設計: `plpgsql-subset.md`「Issue #3636 追記」。
+- 検証: `sql_t40_up` の `sql3636_plpgsql_top_level_from_conflict`（修正前は所有者相当で成功して失敗することを確認）。DO・ルーチン・トリガの 3 経路。PG17 との比較は未検証。
+- 対象外: 括弧付き副問い合わせ・埋め込み SQL の順序は受け皿 #4293（設計は `plpgsql-subset.md`「Issue #3637 追記」）。
+- 追補: 前置なしで拾える参照の位置を書き換え後のトークン列と同じ座標で求める。最新スキーマで見つけた衝突列の権限判定は、ACL 時点の形に無い列を表単位（厳しい側）へ倒す（`ColumnSpec::NamesStrict`）。BEGIN 後に別セッションが追加した列で `42702` の有無が変わらないことを `column_added_after_begin_is_not_readable_by_column_grantee` で固定。
+
 ### Issue #3637: PL/pgSQL の変数と列の衝突（42702）と権限ゲートの順序の再現と設計記録（SQL-68・RLS-10 のポインタ）
 
 - 内容: 再現テスト（`sql_t40_up/sql3637_plpgsql_conflict_privilege_order.rs`）で、付与なしのロールでは衝突の有無が `42702` と `42501` の差になる main の現状を固定し、`plpgsql-subset.md`「Issue #3637 追記」に候補比較と推奨案（付与ゼロでは判定しない）を提案として記録した。production・依存・`unsafe`・CI の変更なし。オーナーの承認は未取得。
 - 検証: `DO`・ルーチン・トリガの 3 経路と最上位 SQL の基線を実行。列単位・表単位付与下のトリガ経路、PG17 実機照合は未検証。
-- 対象外: 実装 Issue は未起票（草案は設計記録。起票は承認後。受け皿は親 #3306）。式の最上位 `FROM` は #3636、`%TYPE`・`%ROWTYPE` の権限は #3630。
+- 対象外: 実装は #4293（推奨案 (B) と #3636 の規則の付与ゼロへの統一はオーナー承認済み 2026-12-13）。式の最上位 `FROM` は #3636、`%TYPE`・`%ROWTYPE` の権限は #3630。
 
 ### Issue #3675: rls13_policy_search の HNSW 経由の試験の揺れの原因を記録し、失敗時の診断を残す（RLS-13 のポインタ）
 
