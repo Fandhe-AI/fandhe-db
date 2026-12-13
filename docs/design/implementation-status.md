@@ -3828,6 +3828,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: 準備済み文の Bind の内側（自動コミット）と、明示 Tx の `BEGIN` 時点と最新の比較で、#3581 の定義の版を使って作り直しを検知し、固定文言の `0A000` で公開前に拒否する（`check_prepared_relation_identity_at_bind`・`check_prepared_acl_by_point` の末尾）。portal の同一性の等価（Execute の照合）は変えない。設計: `schema-tenant-namespace.md`「同じ名前の作り直し（Issue #3576）」。依存・`unsafe`・CI 構成の変更なし。
 - 検証: engine の `recreated_table_identity_tests`（窓 2 の判定を外すと明示 Tx の 3 件が失敗することを確認）、wire の `wire_recreated_table_identity`。
+- 追補（レビュー対応）: 行ロック句つき SELECT（`SelectForUpdate`）も作り直しの検査の対象に含めた。Bind の同一性の照合は結果形式の検証より前に置く。`classify` の他の読み取りの種類（`ExplainAnalyze`・カーソルの宣言を含む）は `Select` に分類され既に対象。
 - 対象外: 作成のときだけ進む識別子の新設（`ALTER` の拒否を無くせるが新しい保存表が要る。オーナー判断の事項。受け皿 #3563）。Bind の後・Execute の前の作り直しでの portal の列と実行時の列の食い違い、本文が同一のまま作り直したビューの portal の照合は従来のまま（受け皿は #3563 の残る差）。
 
 ### Issue #4273: `execute_parsed_in_*` の権限検査の記録（RLS-12・SQL-40 のポインタ）
