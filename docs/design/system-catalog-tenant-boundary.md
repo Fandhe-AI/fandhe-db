@@ -222,7 +222,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 
 ### 追加の決定（オーナー判断、2026-12-13。#3562）
 
-#3562 の U1・U3・U4（D4）、U5（D3）、U8・U9（§5・§7）をオーナーが決めた。判断材料は [#3562 のコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676062855)、採用は [オーナーのコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676299204) にある。決定の中身は上の記録先に書く。U2・U6・U7・U10 は未決のままで、推奨を既定とし着手時に確認する（§9）。決まるまで・前提がそろうまでカタログは既定の拒否（O1・D2）のままにし、テナント境界（RLS 相当）は緩めない。
+Issue #3562 の U1・U3・U4（D4）、U5（D3）、U8・U9（§5・§7）をオーナーが決めた。判断材料は [#3562 のコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676062855)、採用は [オーナーのコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676299204) にある。決定の中身は上の記録先に書く。U2・U6・U7・U10 は未決のままで、推奨を既定とし着手時に確認する（§9）。決まるまで・前提がそろうまでカタログは既定の拒否（O1・D2）のままにし、テナント境界（RLS 相当）は緩めない。
 
 ### D1. 見える行の規則（fail-closed）
 
