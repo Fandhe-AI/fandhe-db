@@ -1527,3 +1527,48 @@ fn static_explain_describe_reads_one_snapshot() {
         }
     }
 }
+
+/// カーソル文の Describe(S) の入口は、DDL を積んだ Tx で Bind と同じ `0A000` を権限の判定より先に返す。
+/// DDL の無い Tx では通る（陰性対照）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn cursor_describe_rejects_after_ddl_like_bind() {
+    let (core, _g, mut o, mut a) = fixture("sacl_cursor_desc_ddl");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &a,
+            "DECLARE c CURSOR FOR SELECT id, name FROM s.t",
+            &[],
+        )
+        .expect("parse");
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut o, &mut txn, "BEGIN")
+        .expect("begin");
+    core.recheck_prepared_privileges_for_describe_in_txn(
+        &a,
+        &txn,
+        &prepared,
+        &prepared.dummy_parsed,
+    )
+    .expect("no ddl yet");
+    core.execute_sql_in_txn(
+        &ctx("t1"),
+        &mut o,
+        &mut txn,
+        "CREATE TABLE s.x1 (id BIGINT)",
+    )
+    .expect("ddl");
+    assert!(txn.has_ddl());
+    let e = core
+        .recheck_prepared_privileges_for_describe_in_txn(
+            &a,
+            &txn,
+            &prepared,
+            &prepared.dummy_parsed,
+        )
+        .expect_err("rejected after ddl");
+    assert_eq!(e.wire_code(), "0A000");
+}

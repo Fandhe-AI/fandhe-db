@@ -3844,3 +3844,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `check_conflicts_uncached` が、付与ゼロの主体（表単位・列単位とも付与なし。PUBLIC・INHERIT 閉包込み、所有者は付与あり）と ACL 源に無い表では衝突を判定しない（`privilege_gate::read::relation_grant_absence`）。#3636 の列単位の規則（`has_select_on_columns`・`ColumnSpec::NamesStrict`・`plain_relation_positions`）は撤去し、すべての関係位置（括弧付き副問い合わせ・埋め込み SQL の読み書き）へ同じ規則を適用する。判定を省いた結果は ACL 源が Latest のとき `conflict_checked` に記録しない。設計: `plpgsql-subset.md`「Issue #3637 追記」。
 - 検証: `sql_t40_up` の `sql3637_*`（付与ゼロの一致・トリガ・短絡・PUBLIC／継承／所有者・書き込みだけの主体の `42702` と行数不変・明示 Tx のスナップショット）と `sql3636_*`。キャッシュ規則は結合テストで未固定（未検証）。
 - 対象外: `%TYPE`・`%ROWTYPE` の権限は #3630。SELECT を含まない付与だけの主体（DELETE・TRUNCATE・INSERT・UPDATE・REFERENCES など）に列の有無が分かる点は既知の差で対応しない（設計記録）。依存の変更なし。
+
+### Issue #4299: 準備済み文の判定の時点の残る差の整理（SQL-40・RLS-12 のポインタ）
+
+- 変更: Tx を持つ拡張クエリの入口の出口を Tx 対応の scrub に統一。カーソル文の Describe(S) の再検査入口に DDL 済み Tx の拒否を追加。Execute の同一性の照合でビュー・matview の定義の版も比べる（表は比べない）。設計記録の「残る差」を整理。
+- 検証: `recreated_table_identity_tests`（本文が同一のビューの作り直し）・`schema_acl_tests`（カーソルの Describe(S) の DDL 後の拒否）。
+- 対象外: 自動コミットの Bind・Execute を 1 スナップショットにする統合、続きの Execute の `0A000` の wire テスト、portal の列の食い違いの特性テストは未実装（#4299 に残る）。依存の変更なし。
