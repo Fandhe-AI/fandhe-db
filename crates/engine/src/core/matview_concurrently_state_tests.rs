@@ -18,7 +18,7 @@ fn assert_fixed_0a000(out: &str) {
 }
 
 fn corrupt_meta(core: &EngineCore, tenant: &str) {
-    // 現行世代の文脈のメタを消して「実体なし」へ倒す（decode 不能は別途単体で固定）。
+    // 現行世代の文脈のメタを消して「実体なし」へ倒す（decode 不能は `unreadable_meta_is_rejected_fail_closed`）。
     crate::catalog::materialized::test_support::remove_context_meta_raw(
         &core.storage,
         "mv",
@@ -101,4 +101,20 @@ fn shared_ddl_effects_are_accepted_differences() {
     run_ok(&core, "bob", "DROP MATERIALIZED VIEW mv");
     let out = run(&core, "alice", CONC);
     assert!(out.starts_with("err 42P01"), "{out}");
+}
+
+// intentional: docs/design/matview-materialization-boundary.md
+// 4 節（状態が decode できないときは受理しない: 索引なしの実体化済みなら 55000 になるところが 0A000 で拒否される）
+#[test]
+fn unreadable_meta_is_rejected_fail_closed() {
+    let (core, _g) = new_core_with("cs-corrupt", Some(&["bob", "carol"]));
+    run_ok(&core, "bob", MV);
+    core.drain_materialization_jobs_for_test(10_000);
+    assert!(run(&core, "bob", CONC).starts_with("err 55000"));
+    crate::catalog::materialized::test_support::corrupt_context_meta_raw(
+        &core.storage,
+        "mv",
+        &super::matview_job_tests::ctx("bob"),
+    );
+    assert_fixed_0a000(&run(&core, "bob", CONC));
 }
