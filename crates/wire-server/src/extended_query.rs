@@ -2110,6 +2110,13 @@ fn handle_bind_body(
         }
     };
 
+    // 作り直された表の列数・型特性を結果形式の検証で露出させないよう、同一性の照合を先に行う。
+    if let Some(prepared) = refreshed.as_deref() {
+        engine
+            .check_prepared_relation_identity_at_bind(session, txn, prepared, &relation_identity)
+            .map_err(HandlerError::Sql)?;
+    }
+
     // 結果 format code の解決・事前検査（WIRE-14）。列ごとの
     // `FormatCode`（`Text`／`Binary`）へ解決したうえで、binary 指定列が
     // すべて対応型（TEXT・数値・真偽値・bytea・uuid。`Computed` は静的型が対応型の場合。Issue #1407）であることを `RowDescription` 送出前に確定する
@@ -2126,11 +2133,6 @@ fn handle_bind_body(
             .map_err(HandlerError::BinaryFormat)?;
     }
 
-    if let Some(prepared) = refreshed.as_deref() {
-        engine
-            .check_prepared_relation_identity(session, txn, prepared, &relation_identity)
-            .map_err(HandlerError::Sql)?;
-    }
     // `ON CONFLICT (列)` の索引推論の失敗は PG17 と同じく Bind の段で返す（`BindComplete` を出さない）。
     // Execute の判定は残る（Bind 後の DDL に対する多重防御）。
     if let PortalBody::Parsed(parsed) = &portal_body {

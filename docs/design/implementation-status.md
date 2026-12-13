@@ -3781,6 +3781,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
 - 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。
 
+### Issue #3630: PL/pgSQL の %TYPE・%ROWTYPE の権限の契約を固定する（SQL-68・SQL-40・RLS-12 のポインタ）
+
+- 内容: production コードの変更なし。SELECT 権限を要求せず修飾名だけ USAGE を要求する契約と PG17 の根拠、裸の名前の既知の差を設計記録へ追記。設計: `plpgsql-subset.md`「Issue #3630 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `plpgsql_type_privilege_tests` の 4 件（`percent_type_and_rowtype_do_not_require_table_select` ほか）。
+
 ### Issue #3636: PL/pgSQL の式の最上位の FROM で変数と列の衝突を検出する（SQL-80 のポインタ）
 
 - 内容: 式の `42702` 検査を `SELECT` 前置の形で走査し、最上位の `FROM` の表を拾う。新しく拾う参照は衝突列への SELECT を持つ主体にだけ `42702` を返し、持たない主体は従来どおり文の権限ゲートの `42501`（応答は衝突の有無で変わらない）。設計: `plpgsql-subset.md`「Issue #3636 追記」。
@@ -3820,3 +3825,16 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象外: `src/` 内のテスト専用ファイル（圧縮後約 0.7MB）は外さない。理由: 名前での除外は `#[cfg(test)]` 以外の経路を誤って外す恐れがあり、検証ビルドが既定 feature しか見ないため検出できない。crates.io への上限引き上げの申請・クレートの分割はオーナー判断で、受け皿の Issue は未起票（起票は承認を待つ）。
 
 **Issue #3565（fix(engine): USING PLAN・静的な EXPLAIN の Describe(S) で最新のスナップショットを 1 回だけ開く。親 #3563）**: 依存の追加・更新・`unsafe`・公開 API の破壊的変更なし。追加した公開 API は `EngineCore::prepared_reads_latest_catalog`（`acl_snapshot_for` が `None` を返す文の判定。内部の述語 `runs_on_latest_catalog` へ一本化）。`refresh_prepared_src_view` の互換性確認は、最新クラスの文では渡された読み取り元を列の導出（`latest_snap`）にも使う。`describe_prepared_in_txn_observed` は最新のスナップショットを注入できる `describe_prepared_in_txn_at` へ分けた。wire-server の `handle_describe_body` は、これらの文では `refresh_prepared_in_txn` を別に呼ばず `describe_prepared_in_txn` だけを呼ぶ。テストは engine の `core/schema_acl_tests.rs`（`refresh_compat_check_uses_passed_snapshot`・`describe_shares_one_snapshot_from_refresh_to_columns`・`static_explain_describe_reads_one_snapshot`）と wire-server の `wire_latest_catalog_statements_describe_after_reresolution`。残る差は [schema-tenant-namespace.md](schema-tenant-namespace.md) の「判定の時点（Issue #3561）」の「残る差」（#3563）。
+
+### Issue #3576: 同じ名前で作り直された表を別の表として識別する（SQL-40 のポインタ）
+
+- 内容: 準備済み文の Bind の内側（自動コミット）と、明示 Tx の `BEGIN` 時点と最新の比較で、#3581 の定義の版を使って作り直しを検知し、固定文言の `0A000` で公開前に拒否する（`check_prepared_relation_identity_at_bind`・`check_prepared_acl_by_point` の末尾）。portal の同一性の等価（Execute の照合）は変えない。設計: `schema-tenant-namespace.md`「同じ名前の作り直し（Issue #3576）」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: engine の `recreated_table_identity_tests`（窓 2 の判定を外すと明示 Tx の 3 件が失敗することを確認）、wire の `wire_recreated_table_identity`。
+- 追補（レビュー対応）: 行ロック句つき SELECT（`SelectForUpdate`）も作り直しの検査の対象に含めた。Bind の同一性の照合は結果形式の検証より前に置く。`classify` の他の読み取りの種類（`ExplainAnalyze`・カーソルの宣言を含む）は `Select` に分類され既に対象。
+- 対象外: 作成のときだけ進む識別子の新設（`ALTER` の拒否を無くせるが新しい保存表が要る。オーナー判断の事項。受け皿 #3563）。Bind の後・Execute の前の作り直しでの portal の列と実行時の列の食い違い、本文が同一のまま作り直したビューの portal の照合は従来のまま（受け皿は #3563 の残る差）。
+
+### Issue #4273: `execute_parsed_in_*` の権限検査の記録（RLS-12・SQL-40 のポインタ）
+
+- 変更: 主体なしの parse・bind の結果を束縛済みセッションの実行入口へ渡すと、単発の SELECT・DML の表・列 ACL が現状は検査されないことを、観測された挙動として doc コメントと `privilege-check-paths.md` 「実行入口の責務」へ記録した。契約ではなく、将来変わりうる。挙動は不変。
+- 未決: 未検査の `ParsedSql` を拒否するか、検査済みを型で保証するかは別途判断する。SQL-40 との整合は spec 側の課題として追跡する。
+- 検証: `table_rls` の `rls12_unchecked_parsed_execute::` で、テナント境界・TRUNCATE／分割実行／`nextval` の `42501`・検査つき入口の `42501` を固定。付与の無いロールの SELECT・DML の成否は固定しない。
