@@ -1460,17 +1460,7 @@ impl EngineCore {
             {
                 return Ok(PreparedRelationIdentity::default());
             }
-            let mut names: Vec<String> = Vec::new();
-            for n in crate::sql::search_path::resolved_relation_ref_names(&prepared.tokens) {
-                if !names.contains(&n) {
-                    names.push(n);
-                }
-                if names.len() > crate::sql::privilege_gate::read::MAX_READ_RELATION_REFS {
-                    return Err(SqlSurfaceError::payload_too_large(
-                        "too many relation references",
-                    ));
-                }
-            }
+            let names = prepared_relation_names(prepared)?;
             let read_snap =
                 if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction {
                     match txn.read_source()? {
@@ -1480,20 +1470,16 @@ impl EngineCore {
                 } else {
                     None
                 };
-            // 文に直接現れる名前に加え、解析が直接解決した名前も取る（収集器の取りこぼしに依存しない）。
-            for n in &prepared.parsed_relations {
-                if !names.contains(n) {
-                    names.push(n.clone());
-                }
-            }
-            let ids = match read_snap {
+            let (ids, revisions) = match read_snap {
                 Some(snap) => {
-                    crate::catalog::privilege::relation_identity_closure_in_txn(snap, &names)
+                    crate::catalog::privilege::relation_identity_closure_with_revisions_in_txn(
+                        snap, &names,
+                    )
                 }
-                None => self.storage.relation_identities(&names),
+                None => self.storage.relation_identities_with_revisions(&names),
             }
             .map_err(identity_lookup_error)?;
-            Ok(PreparedRelationIdentity(ids))
+            Ok(PreparedRelationIdentity { ids, revisions })
         })();
         self.scrub_for_session(session, result)
     }
@@ -1512,12 +1498,32 @@ impl EngineCore {
             return Ok(());
         }
         let current = self.prepared_relation_identity_in_txn(session, txn, prepared)?;
+        // 定義の版は比べない（索引・制約の DDL で既存の portal を失効させない。`sql-cursor-with-hold.md` D4）。
+        if current.ids == expected.ids {
+            Ok(())
+        } else {
+            Err(relations_changed_error())
+        }
+    }
+
+    /// Bind の終わり（列の導出の後・portal の保存の前）の照合（Issue #3576）。[`Self::check_prepared_relation_identity`]
+    /// に加えて定義の版も比べる。`expected` は Bind の先頭で同じ読み取り元から取った値で、版は作り直しのたびに
+    /// 進み再利用されないため、両端で一致すれば間の権限判定・再解析・列の導出は同じ表を見ている。
+    pub fn check_prepared_relation_identity_at_bind(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        expected: &PreparedRelationIdentity,
+    ) -> Result<(), SqlSurfaceError> {
+        if !session.object_privileges_enforced() {
+            return Ok(());
+        }
+        let current = self.prepared_relation_identity_in_txn(session, txn, prepared)?;
         if &current == expected {
             Ok(())
         } else {
-            Err(SqlSurfaceError::feature_not_supported(
-                "the relations referenced by this portal changed since it was bound",
-            ))
+            Err(relations_changed_error())
         }
     }
 
@@ -1620,8 +1626,58 @@ impl EngineCore {
                     Some(latest),
                 )?;
             }
+            // 行と列を `BEGIN` 時点から返す読み取りの文は、`BEGIN` 時点に在った relation が最新で作り直されて
+            // いれば拒否する。最新の判定は最新の表に付いた権限を見るため、`BEGIN` 時点の表の権限の取り消し
+            // （Issue #3561）を作り直しで覆い隠せてしまう（Issue #3576）。判定をすべて通した後に置くので、
+            // 権限の無い主体には従来どおり `42501`・`42P01` が先に返る。
+            if let (true, Some(begin)) = (select_snap.is_some(), primary) {
+                use crate::sql::privilege_gate::read::{classify, ReadRequirement};
+                if matches!(
+                    classify(parsed.borrow()),
+                    ReadRequirement::Select
+                        | ReadRequirement::SelectPrecise
+                        | ReadRequirement::SelectForUpdate
+                ) {
+                    Self::check_relations_not_recreated(prepared, begin, latest)?;
+                }
+            }
         }
         Ok(parsed)
+    }
+
+    /// `begin` で在った relation（表・ビュー・matview）が `latest` で別の種別・別の定義の版になっていれば
+    /// `0A000`。`latest` で不在（`DROP`）の relation は従来の判定（`42P01` など）に任せる。版の読み取りの失敗・
+    /// 件数の超過は `Err`（「変化なし」に倒さない）。
+    fn check_relations_not_recreated(
+        prepared: &super::PreparedSql,
+        begin: &redb::ReadTransaction,
+        latest: &redb::ReadTransaction,
+    ) -> Result<(), SqlSurfaceError> {
+        use crate::catalog::privilege::{
+            relation_identity_closure_with_revisions_in_txn as closure, RelationIdentity,
+        };
+        let names = prepared_relation_names(prepared)?;
+        let (begin_ids, begin_revs) = closure(begin, &names).map_err(identity_lookup_error)?;
+        let (latest_ids, latest_revs) = closure(latest, &names).map_err(identity_lookup_error)?;
+        for ((name, b), (_, b_rev)) in begin_ids.iter().zip(&begin_revs) {
+            if matches!(b, RelationIdentity::Missing) {
+                continue;
+            }
+            let Some(pos) = latest_ids.iter().position(|(n, _)| n == name) else {
+                continue;
+            };
+            let (Some((_, l)), Some((_, l_rev))) = (latest_ids.get(pos), latest_revs.get(pos))
+            else {
+                return Err(relations_changed_error());
+            };
+            if matches!(l, RelationIdentity::Missing) {
+                continue;
+            }
+            if std::mem::discriminant(b) != std::mem::discriminant(l) || b_rev != l_rev {
+                return Err(relations_changed_error());
+            }
+        }
+        Ok(())
     }
 
     /// USAGE 再検査の本体。生存確認と全参照先の USAGE 判定を、`snap`（`None` なら参照先がある場合だけ
@@ -2301,16 +2357,54 @@ impl EngineCore {
 /// Bind 時点で文が直接参照した relation の同一性（[`EngineCore::prepared_relation_identity_in_txn`]）。
 /// wire-server は portal ごとに保持して Execute 前に照合するだけで、中身は読まない。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PreparedRelationIdentity(Vec<(String, crate::catalog::privilege::RelationIdentity)>);
+pub struct PreparedRelationIdentity {
+    ids: Vec<(String, crate::catalog::privilege::RelationIdentity)>,
+    /// `ids` と同じスナップショットで引いた定義の版（Bind の内側の照合だけが使う。Issue #3576）。
+    revisions: Vec<(String, u64)>,
+}
 
 impl PreparedRelationIdentity {
-    /// 保持している量の見積り（名前と定義のバイト数。portal の接続単位の保持量へ算入する）。
+    /// 保持している量の見積り（名前・定義のバイト数・版。portal の接続単位の保持量へ算入する）。
     pub fn retained_bytes(&self) -> usize {
-        self.0.iter().fold(0usize, |acc, (n, id)| {
+        let ids = self.ids.iter().fold(0usize, |acc, (n, id)| {
             acc.saturating_add(n.len())
                 .saturating_add(id.retained_bytes())
+        });
+        self.revisions.iter().fold(ids, |acc, (n, _)| {
+            acc.saturating_add(n.len())
+                .saturating_add(crate::catalog::relation_revision::RELATION_REVISION_RETAINED_BYTES)
         })
     }
+}
+
+/// portal の照合が失敗したときの固定文言の `0A000`（名前・版・他テナントの情報を含めない）。
+fn relations_changed_error() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "the relations referenced by this portal changed since it was bound",
+    )
+}
+
+/// 準備済み文が直接参照する relation 名（トークン列の解決結果と解析が直接解決した名前。重複なし）。
+/// 件数は [`MAX_READ_RELATION_REFS`] 以内（超過は `54000`）。
+fn prepared_relation_names(prepared: &super::PreparedSql) -> Result<Vec<String>, SqlSurfaceError> {
+    let mut names: Vec<String> = Vec::new();
+    for n in crate::sql::search_path::resolved_relation_ref_names(&prepared.tokens) {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+        if names.len() > crate::sql::privilege_gate::read::MAX_READ_RELATION_REFS {
+            return Err(SqlSurfaceError::payload_too_large(
+                "too many relation references",
+            ));
+        }
+    }
+    // 収集器の取りこぼしに依存しないよう、解析が直接解決した名前も取る。
+    for n in &prepared.parsed_relations {
+        if !names.contains(n) {
+            names.push(n.clone());
+        }
+    }
+    Ok(names)
 }
 
 /// 同一性の取得（[`EngineCore::prepared_relation_identity_in_txn`]）で起きたカタログエラーの写像。定義の合計・
