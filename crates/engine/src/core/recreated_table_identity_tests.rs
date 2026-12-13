@@ -456,6 +456,15 @@ fn explicit_txn_has_no_autocommit_read_point() {
         .open_autocommit_read_point(&s, &txn)
         .expect("point")
         .is_open());
+
+    // 権限を強制しない（未束縛の）セッションは、自動コミットでも読み取り Tx を開かない。
+    let unbound = SessionState::default();
+    let idle = f.core.new_session_transaction();
+    assert!(!f
+        .core
+        .open_autocommit_read_point(&unbound, &idle)
+        .expect("point")
+        .is_open());
 }
 
 /// Execute: ゲートが読んだスナップショットのまま読み取る。ゲートの後に増えた行は見えず、点を渡さなければ見える。
@@ -541,5 +550,121 @@ fn autocommit_execute_reads_the_snapshot_the_gate_checked() {
     {
         crate::sql::SqlOutcome::Query(r) => assert_eq!(r.rows.len(), 1),
         other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+/// 読み取り文を Bind 済みにする（テスト用）。
+fn prepare_read(
+    f: &Fx,
+    s: &SessionState,
+    txn: &crate::sql::transaction::SessionTransaction<'_>,
+    sql: &str,
+) -> (super::PreparedSql, super::ParsedSql) {
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(s, sql, &[])
+        .expect("parse");
+    let parsed = f
+        .core
+        .bind_refreshed_in_txn(s, txn, &prepared, &[])
+        .expect("bind");
+    (prepared, parsed)
+}
+
+/// Bind 済みの読み取り文を `point` つきで実行して行数を返す（テスト用）。
+fn exec_rows<'a>(
+    f: &'a Fx,
+    s: &mut SessionState,
+    txn: &mut crate::sql::transaction::SessionTransaction<'a>,
+    bound_stmt: &(super::PreparedSql, super::ParsedSql),
+    point: crate::core::AutocommitReadPoint,
+) -> usize {
+    match f
+        .core
+        .execute_prepared_in_txn_expecting_at(
+            &ctx(),
+            s,
+            txn,
+            &bound_stmt.0,
+            &bound_stmt.1,
+            None,
+            point,
+        )
+        .expect("execute")
+    {
+        crate::sql::SqlOutcome::Query(r) => r.rows.len(),
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+/// Execute のゲートを `point` で通した後に別接続で `REVOKE` と行の追加が入っても、同じ `point` の読み取りは
+/// ゲートの時点の内容で行う（判定と読み取りが同じ時点）。対照として、最新で判定し直す呼び出しは `42501`。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）の残る差 (1)。REVOKE は最新の判定で拒否する（共有点の判定は点の時点に固定）
+#[test]
+fn autocommit_gate_and_read_share_one_point_across_revoke() {
+    let f = fx("readpoint-revoke");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
+    let mut s = bound(f.alice, false);
+    let mut txn = f.core.new_session_transaction();
+    let stmt = prepare_read(&f, &s, &txn, SQL);
+    let (prepared, parsed) = (&stmt.0, &stmt.1);
+    let identity = f
+        .core
+        .prepared_relation_identity_in_txn(&s, &txn, prepared)
+        .expect("identity");
+
+    let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
+    f.core
+        .check_prepared_relation_identity_at(&s, &txn, prepared, &identity, &point)
+        .expect("identity at point");
+    f.core
+        .recheck_prepared_read_privileges_in_txn_at(&s, &txn, prepared, parsed, &point)
+        .expect("gate passes at the point");
+
+    f.admin_run("REVOKE SELECT ON ca FROM alice");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (2, '[1,2]', 2)");
+
+    // 同じ `point` の読み取りは、ゲートの時点（付与あり・1 行）のまま。
+    assert_eq!(exec_rows(&f, &mut s, &mut txn, &stmt, point), 1);
+
+    // 対照: 最新で判定し直す呼び出しは `42501`（他表の存在情報を含まない）。
+    let e = f
+        .core
+        .recheck_prepared_read_privileges_in_txn(&s, &txn, prepared, parsed)
+        .expect_err("a fresh gate sees the revoke");
+    assert_eq!(e.wire_code(), "42501");
+    assert!(!e.to_string().contains('#'));
+}
+
+/// RLS ポリシー式・UDF・ビュー展開を含む SELECT でも、外側の文が固定点を 1 回目に取り出して読む
+/// （式の評価・展開が先に別の読み取り Tx を開いて固定分を消費しない）。点の後の行の追加は見えない。
+#[test]
+fn autocommit_outer_statement_takes_the_pinned_point_with_rls_udf_view() {
+    let f = fx("readpoint-reentry");
+    f.admin_run("CREATE FUNCTION plus1(x) AS x + 1");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    f.admin_run("ALTER TABLE ca ENABLE ROW LEVEL SECURITY");
+    f.admin_run("CREATE POLICY p ON ca USING (n > 0)");
+    f.admin_run("CREATE VIEW vca AS SELECT n FROM ca");
+    f.admin_run("GRANT SELECT ON vca TO alice");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
+    let mut s = bound(f.alice, false);
+    f.core.load_session_udfs(&ctx(), &mut s).expect("load udfs");
+    let mut txn = f.core.new_session_transaction();
+    for sql in [
+        "SELECT n FROM ca LIMIT 5",
+        "SELECT n FROM ca WHERE plus1(n) > 0 LIMIT 5",
+        "SELECT n FROM vca LIMIT 5",
+        "SELECT n FROM vca WHERE plus1(n) > 0 LIMIT 5",
+    ] {
+        let stmt = prepare_read(&f, &s, &txn, sql);
+        let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
+        f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (9, '[1,2]', 9)");
+        assert_eq!(exec_rows(&f, &mut s, &mut txn, &stmt, point), 1, "{sql}");
+        let empty = crate::core::AutocommitReadPoint::empty();
+        assert_eq!(exec_rows(&f, &mut s, &mut txn, &stmt, empty), 2, "{sql}");
+        f.admin_run("DELETE FROM ca WHERE n = 9");
     }
 }
