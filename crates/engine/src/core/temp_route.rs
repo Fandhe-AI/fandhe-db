@@ -2363,7 +2363,8 @@ impl EngineCore {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreparedRelationIdentity {
     ids: Vec<(String, crate::catalog::privilege::RelationIdentity)>,
-    /// `ids` と同じスナップショットで引いた定義の版（Bind の内側の照合だけが使う。Issue #3576）。
+    /// `ids` と同じスナップショットで引いた定義の版。Bind の内側の照合（Issue #3576）と、
+    /// Execute の照合のビュー・matview の要素（Issue #4299）が使う。
     revisions: Vec<(String, u64)>,
 }
 
