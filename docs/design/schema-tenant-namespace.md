@@ -706,7 +706,7 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
   - 一時表: 使わない。別の `EngineCore` で実行するセッションの所有物で、他の接続が変えられず ACL も無い
   - `calls_session_routine` の文（`nextval` を含む走査・関数スキャンのビュー）: 暗黙の write Tx（writer）で読むので点を使わず、入口で手放す（commit を跨いで握らない）。読み取りは点より新しい writer の時点
   - 関数 EXECUTE の拒否集合: 点が固定された自動コミットの文は「点の時点」と「最新」の拒否集合の和集合を使う。判定の点に揃えつつ、通る集合を従来（最新だけ）より広げない。点が無い文（書き込み・ルーチンの文・`USING PLAN`）は従来どおり最新
-  - 固定するテスト: `core/autocommit_read_point_tests.rs`（`autocommit_pin_classification_of_explain_forms`・`autocommit_static_explain_reads_the_pinned_point`・`autocommit_write_reads_the_writer_not_the_point`・`autocommit_session_routine_statement_reads_the_implicit_writer`・`autocommit_function_acl_is_checked_at_the_pin_and_latest`）。競合の挟み込みは wire 越しに決定的に起こせないため engine で固定する。`USING PLAN` は LLM を伴うため分類のみ
+  - 固定するテスト: `core/autocommit_read_point_tests.rs`（`autocommit_pin_classification_of_explain_forms`・`autocommit_static_explain_reads_the_pinned_point`・`autocommit_write_reads_the_writer_not_the_point`・`autocommit_session_routine_statement_reads_the_implicit_writer`・`autocommit_function_scan_view_skips_the_pin_and_reads_the_implicit_writer`（Issue #4310。関数スキャンのビューが点を張らないことを `with_pinned_snapshot` で直接確かめる）・`autocommit_function_acl_is_checked_at_the_pin_and_latest`）。競合の挟み込みは wire 越しに決定的に起こせないため engine で固定する。`USING PLAN` は LLM を伴うため分類のみ
 
 - **残る差**（Issue #4299 で整理。SQL-40・RLS-12 のポインタ）:
   - (1) 自動コミットの Bind の内側と Execute の内側は、それぞれ 1 つのスナップショットで完結する（Issue #4302。上の「自動コミットの Bind・Execute」）。Bind と Execute の間は別のスナップショットで、Bind の終わりの照合と、Bind の後・Execute の前の作り直しを捕まえる Execute の照合が守る。

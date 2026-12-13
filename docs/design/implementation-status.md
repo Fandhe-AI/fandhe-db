@@ -3870,4 +3870,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: 静的な `EXPLAIN`（JSON の包みを含む）の Execute が、ゲートと同じ点で読む（`pinnable_read` の拡張と、`Committed` の 7 腕が固定点を取り出す）。`calls_session_routine` の文は暗黙の write Tx で読むため、`PinnedReadScope::enter` が点を張らず入口で手放す（commit を跨いで握らない）。関数 EXECUTE の拒否集合は、点が固定された自動コミットの文で「点の時点」と「最新」の和集合にした（通る集合を広げない）。
 - 使わない経路（理由は `schema-tenant-namespace.md`「共有点を使わない経路（Issue #4308）」）: `USING PLAN`・`EXPLAIN (VERBOSE)`・`EXPLAIN ANALYZE`・書き込み文・`COPY`・一時表。
 - 検証: engine の `autocommit_read_point_tests`（5 本）。静的 `EXPLAIN` の点と関数 ACL の和集合の判定を戻すと失敗することを確認した。依存・`unsafe` の変更なし。
-- 未検証: `USING PLAN` は LLM を伴うため分類の固定のみで、実行は固定していない。関数スキャンのビューは `nextval` の走査と同じ判定（`calls_session_routine`）だが、専用のテストは無い。
+- 未検証: `USING PLAN` は LLM を伴うため分類の固定のみで、実行は固定していない。関数スキャンのビューは Issue #4310 の `autocommit_read_point_tests::autocommit_function_scan_view_skips_the_pin_and_reads_the_implicit_writer` で固定した。
+
+### Issue #4310: 関数スキャンのビューが共有点を使わないことの固定（SQL-40・RLS-12 のポインタ）
+
+- 変更: engine の `autocommit_read_point_tests` に 1 本追加した。`SELECT * FROM f()`（関数スキャンのビュー）が `pinnable_read` で真・`calls_session_routine` でも真になり、`PinnedReadScope::enter` が点を張らない（`with_pinned_snapshot` が `None`）ことを直接確かめる。対照の通常の読み取りは固定される。実行は点より新しい writer の時点を読む。本番コードは変更していない。
+- 検証: `enter` の `calls_session_routine` 条件を外すと新テストが失敗することを確認し、元に戻した。依存・`unsafe` の変更なし。
+- 対象外: なし。
