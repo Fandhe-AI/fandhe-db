@@ -3781,6 +3781,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
 - 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。
 
+### Issue #3630: PL/pgSQL の %TYPE・%ROWTYPE の権限の契約を固定する（SQL-68・SQL-40・RLS-12 のポインタ）
+
+- 内容: production コードの変更なし。SELECT 権限を要求せず修飾名だけ USAGE を要求する契約と PG17 の根拠、裸の名前の既知の差を設計記録へ追記。設計: `plpgsql-subset.md`「Issue #3630 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `plpgsql_type_privilege_tests` の 4 件（`percent_type_and_rowtype_do_not_require_table_select` ほか）。
+
 ### Issue #3636: PL/pgSQL の式の最上位の FROM で変数と列の衝突を検出する（SQL-80 のポインタ）
 
 - 内容: 式の `42702` 検査を `SELECT` 前置の形で走査し、最上位の `FROM` の表を拾う。新しく拾う参照は衝突列への SELECT を持つ主体にだけ `42702` を返し、持たない主体は従来どおり文の権限ゲートの `42501`（応答は衝突の有無で変わらない）。設計: `plpgsql-subset.md`「Issue #3636 追記」。

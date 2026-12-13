@@ -267,6 +267,9 @@ mod function_define;
 mod plpgsql_boundary_tests;
 #[cfg(test)]
 mod plpgsql_host_tests;
+// PL/pgSQL の %TYPE／%ROWTYPE の権限・テナント境界（Issue #3630・SQL-68）。
+#[cfg(test)]
+mod plpgsql_type_privilege_tests;
 // 本番のトリガ関数 invoker とセッション無しのホストの結合テスト（Issue #3184・SQL-68）。
 #[cfg(test)]
 mod plpgsql_trigger_invoker_tests;
