@@ -232,7 +232,7 @@ RLS-7 の暗黙適用がそのまま効く。カーソルは接続ごとの `Ses
 | カーソル名の重複 | `22000` | PostgreSQL は `42P03` を返すが、本リポは既存の `22000`（`InvalidInput`）へ写像した（実装既定値。ERR-6 ポインタ） |
 | ベクトル順位付けの `SELECT`・規範形以外の構文 | `42601` | |
 | 同じトランザクションで書き込み済みのテーブルに対する `DECLARE` | 成功（未 commit 変更を反映） | Issue #1179 で `0A000` から変更 |
-| `Failed` 中の `DECLARE`／`FETCH`／`CLOSE` | `25P02` | 既存の仕組み |
+| `Failed` 中の `DECLARE`／`FETCH`／`CLOSE` | `25P02` | 既存の仕組み。期限切れを未通知の最初の文は `54000`。持ち越したカーソルの優先順位は [sql-cursor-with-hold.md](sql-cursor-with-hold.md) |
 | 内側がデータ変更 CTE（書き込みを伴う `WITH`。単一表・JOIN の主クエリとも） | `0A000` | 意図的な拒否（PG17 と同じくカーソルに載せない・fail-closed）。検証の段で固定し書き込みへ到達しない。Issue #3176 |
 
 - `Active` 中にエラーが起きた場合は、既存どおり種類を問わず `Failed` へ
