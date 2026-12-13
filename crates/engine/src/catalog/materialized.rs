@@ -1711,6 +1711,69 @@ pub(crate) fn finish_streamed_create_in_txn(
     Ok(())
 }
 
+/// 定義を 1 回だけ点 `get` し、同じ blob から定義の復号と世代・版を読む（世代の判定と定義が食い違わない）。
+fn load_def_and_lineage_in<R: ReadSource>(
+    read_txn: &R,
+    name: &str,
+) -> Result<(MaterializedViewDef, MatviewLineage)> {
+    let table = match read_txn.open_table(MATERIALIZED_VIEWS_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Err(CatalogError::ViewNotFound(name.to_string()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let guard = table
+        .get(name)?
+        .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
+    let lineage = lineage::lineage_of_bytes(guard.value())?;
+    Ok((decode_materialized_view_def(name, guard.value())?, lineage))
+}
+
+/// 文脈 `key` の現行世代のメタを点読みする（世代つきを先に、無ければ帰属済みの旧レイアウト #3938。
+/// 世代 0 は旧レイアウトのみ）。戻り値は（件数, 行表名）。他文脈のキーは読まない（旧レイアウトの
+/// 帰属判定の先頭点検を除く）。
+fn read_context_meta_in<R: ReadSource>(
+    read_txn: &R,
+    name: &str,
+    lineage: MatviewLineage,
+    key: &ContextKey,
+) -> Result<Option<(u64, String)>> {
+    match resolved_of(name, lineage) {
+        Resolved::At(loc, definition_version) => {
+            entity_location::read_meta_in(read_txn, name, loc, definition_version, key)
+        }
+        Resolved::Unattributed => entity_location::read_unattributed_meta_in(read_txn, name, key),
+        Resolved::NoDefinition => Ok(None),
+    }
+}
+
+/// 実行者の文脈 `ctx` が「実体化済み」か（`populated` 真かつ現行世代の自分のメタが読めて decode できる）。
+/// `read_materialized_view_in` が `Some` を返す条件のうち行の読み出しを除いたものと同じ述語。
+/// - 他文脈の状態は読まない。
+/// - 破損・形式違反は `Ok(false)`（fail-closed）。`Err` は定義の欠如（`ViewNotFound`）と I/O エラーだけ。
+pub(crate) fn context_materialized_in<R: ReadSource>(
+    read_txn: &R,
+    name: &str,
+    ctx: &PolicyContext,
+) -> Result<bool> {
+    validate_relation_key(name)?;
+    let (def, lineage) = match load_def_and_lineage_in(read_txn, name) {
+        Ok(v) => v,
+        Err(CatalogError::CorruptSchema(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !def.populated {
+        return Ok(false);
+    }
+    let key = ContextKey::from_context(ctx);
+    match read_context_meta_in(read_txn, name, lineage, &key) {
+        Ok(found) => Ok(found.is_some()),
+        Err(CatalogError::CorruptSchema(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// `ctx` に対応する実体を、呼び出し元の読み取り源 `read_txn` から読む。定義が無ければ
 /// `Err(ViewNotFound)`、その文脈の実体が無ければ `Ok(None)`（未実体化）。確定済みスナップ
 /// ショットでも明示トランザクション／実体化中の write txn でも同じコードで読めるよう
@@ -1722,37 +1785,14 @@ pub(crate) fn read_materialized_view_in<R: ReadSource>(
     ctx: &PolicyContext,
 ) -> Result<Option<MaterializedViewEntity>> {
     validate_relation_key(name)?;
-    // 定義を 1 回だけ点 `get` し、同じ blob から定義の復号と世代・版を読む（世代の判定と定義が食い違わない）。
-    let (def, resolved) = {
-        let table = match read_txn.open_table(MATERIALIZED_VIEWS_TABLE) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => {
-                return Err(CatalogError::ViewNotFound(name.to_string()));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let guard = table
-            .get(name)?
-            .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
-        let lineage = lineage::lineage_of_bytes(guard.value())?;
-        (decode_materialized_view_def(name, guard.value())?, lineage)
-    };
+    let (def, resolved) = load_def_and_lineage_in(read_txn, name)?;
     // 未実体化（`populated` 偽）は、実体を見る前に全文脈で `Ok(None)`（`55000`）。世代が違う実体・
     // 世代 0（未帰属の v1）は旧レイアウトだけを読み取り専用で読む（Issue #3938）。世代が違う実体は読まない（Issue #3937）。
     if !def.populated {
         return Ok(None);
     }
     let key = ContextKey::from_context(ctx);
-    let resolved = resolved_of(name, resolved);
-    // 世代つきのメタを先に見て、無いときだけ帰属済みの旧レイアウト（#3938）を読む。行表名もメタの出所で決まる。
-    let found = match resolved {
-        Resolved::At(loc, definition_version) => {
-            entity_location::read_meta_in(read_txn, name, loc, definition_version, &key)?
-        }
-        // 世代 0（移行前の v1）は旧レイアウトを読み取り専用で読む。書き込みは移行後に限る（Issue #3938）。
-        Resolved::Unattributed => entity_location::read_unattributed_meta_in(read_txn, name, &key)?,
-        Resolved::NoDefinition => None,
-    };
+    let found = read_context_meta_in(read_txn, name, resolved, &key)?;
     let Some((row_count, rows_table_name)) = found else {
         return Ok(None);
     };

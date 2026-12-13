@@ -167,6 +167,9 @@ mod matview_legacy_migration_tests;
 // matview の UNIQUE 索引の一意性の有効性の記録を SQL 経路で検証する（TABLE-42・Issue #3862）。
 #[cfg(test)]
 mod matview_unique_validity_tests;
+// `REFRESH ... CONCURRENTLY` の未実体化の判定が実行者の文脈の状態だけで決まることを 3 テナントで検証する（TABLE-42・Issue #4314）。
+#[cfg(test)]
+mod matview_concurrently_state_tests;
 // DROP・連鎖削除が実体を消さず掃除要求を書くことを 3 テナントで検証する（TABLE-42・Issue #3947）。
 #[cfg(test)]
 mod matview_drop_cleanup_tests;
