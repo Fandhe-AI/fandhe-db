@@ -133,6 +133,54 @@ fn autocommit_session_routine_statement_reads_the_implicit_writer() {
     assert_eq!(exec_rows(&f, &mut s, &mut txn, &stmt, point), 2);
 }
 
+/// 関数スキャンのビュー（`SELECT ... FROM f()`）は `calls_session_routine` に入り、点を張らずに入口で手放す。
+/// 暗黙の write Tx で読むので、点より新しい行が見える。
+#[test]
+fn autocommit_function_scan_view_skips_the_pin_and_reads_the_implicit_writer() {
+    use super::autocommit_read_point::PinnedReadScope;
+    use crate::sql::allowlist::Statement;
+
+    let f = fx("readpoint-fnscan");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
+    f.admin_run("CREATE FUNCTION sf() RETURNS SETOF BIGINT LANGUAGE sql AS $$ SELECT n FROM ca $$");
+    let mut s = bound(f.alice, false);
+    f.core.load_session_udfs(&ctx(), &mut s).expect("load");
+    let mut txn = f.core.new_session_transaction();
+    let stmt = prepare_read(&f, &s, &txn, "SELECT * FROM sf()");
+
+    // 分類: 関数スキャンのビューで、固定できる読み取り文だが、ルーチン呼び出しとして点を使わない。
+    match &stmt.1 {
+        ParsedSql::Statement(Statement::BufferedView(v)) => {
+            assert!(EngineCore::is_function_scan_view(v));
+        }
+        other => panic!("unexpected parsed form {other:?}"),
+    }
+    assert!(EngineCore::pinnable_read(&stmt.1));
+    assert!(EngineCore::calls_session_routine(&s, &stmt.1));
+
+    // 入口で点を手放す。対照の通常の読み取りは点を固定する。
+    {
+        let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
+        assert!(point.is_open());
+        let _pin = PinnedReadScope::enter(&f.core, &s, &stmt.1, point);
+        assert!(f.core.with_pinned_snapshot(|_| ()).is_none());
+    }
+    {
+        let plain = prepare_read(&f, &s, &txn, "SELECT n FROM ca LIMIT 5");
+        let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
+        assert!(point.is_open());
+        let _pin = PinnedReadScope::enter(&f.core, &s, &plain.1, point);
+        assert!(f.core.with_pinned_snapshot(|_| ()).is_some());
+    }
+
+    // 実行は暗黙の writer の時点で読む。
+    let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
+    assert!(point.is_open());
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (2, '[1,2]', 2)");
+    assert_eq!(exec_rows(&f, &mut s, &mut txn, &stmt, point), 2);
+}
+
 /// 関数 EXECUTE の拒否集合は「点の時点」と「最新」の和集合。点の後の `REVOKE` も、点の時点で未付与の関数も拒否する。
 // intentional: docs/design/schema-tenant-namespace.md
 // 根拠の節: 共有点を使わない経路（Issue #4308）。関数 EXECUTE の拒否集合は点と最新の和集合で、通る集合を広げない
