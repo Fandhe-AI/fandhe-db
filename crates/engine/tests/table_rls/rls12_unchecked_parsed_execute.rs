@@ -171,7 +171,10 @@ fn unchecked_parse_bind_execute_in_txn_keeps_tenant_boundary() {
                     .expect("begin");
             }
             let out = core.execute_parsed_in_txn(&c, &mut s, &mut txn, &parsed);
-            drop(out);
+            if let Ok(SqlOutcome::Query(q)) = out {
+                let dump = format!("{:?}", q.rows);
+                assert!(!dump.contains(FOREIGN_TOKEN), "tenant boundary: {dump}");
+            }
             if explicit {
                 core.execute_sql_in_txn(&c, &mut s, &mut txn, "ROLLBACK")
                     .expect("rollback");

@@ -8609,7 +8609,7 @@ impl EngineCore {
     /// `execute_parsed_in_session_unscrubbed` の公開入口。判定順序・エラー契約・実行結果は同関数と同一で、
     /// 出口でだけ SCHEMA 配下の relation の内部キー（`#<id>.<name>`）を利用者向けの
     /// `<schema>.<name>` へ戻す（TABLE-27・Issue #1717、ADR D2。内部 ID を文言へ出さない）。
-    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測された挙動であり、契約としては未確定）。
+    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測の記録であり契約ではない。将来変わりうる）。
     ///   主体付きの parse・bind（`bind_prepared_in_session` 等）を経た `parsed` を渡すこと
     ///   （`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn execute_parsed_in_session(
@@ -8703,7 +8703,7 @@ impl EngineCore {
 
     /// [`Self::execute_prepared_in_txn_unscrubbed`] の公開入口。出口でだけ SCHEMA 配下の relation の内部キーを
     /// 利用者向けの `<schema>.<name>` へ戻す（[`Self::execute_parsed_in_txn`] と同じ）。
-    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測された挙動であり、契約としては未確定）。
+    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測の記録であり契約ではない。将来変わりうる）。
     ///   主体付きの parse・bind（`bind_prepared_in_session` 等）を経た `parsed` を渡すこと
     ///   （`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn execute_prepared_in_txn<'e>(
@@ -8720,7 +8720,7 @@ impl EngineCore {
     /// [`Self::execute_prepared_in_txn`] に、Bind 時に確定した結果列 `expected_columns` を渡す版（Issue #3564）。
     /// `RETURNING` つきの `INSERT`・`INSERT ... SELECT`・`DELETE`・`UPDATE` は、実行時の表定義から導く列が
     /// `expected_columns` と食い違えば、行・台帳に触れる前に固定文言の `0A000` で拒否する（Bind 後の表の作り直し）。
-    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測された挙動であり、契約としては未確定）。
+    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測の記録であり契約ではない。将来変わりうる）。
     ///   主体付きの parse・bind（`bind_prepared_in_session` 等）を経た `parsed` を渡すこと
     ///   （`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn execute_prepared_in_txn_expecting<'e>(
@@ -8743,7 +8743,7 @@ impl EngineCore {
     /// `execute_parsed_in_txn_unscrubbed` の公開入口。判定順序・エラー契約・実行結果は同関数と同一で、
     /// 出口でだけ SCHEMA 配下の relation の内部キー（`#<id>.<name>`）を利用者向けの
     /// `<schema>.<name>` へ戻す（TABLE-27・Issue #1717、ADR D2。内部 ID を文言へ出さない）。
-    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測された挙動であり、契約としては未確定）。
+    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測の記録であり契約ではない。将来変わりうる）。
     ///   主体付きの parse・bind（`bind_prepared_in_session` 等）を経た `parsed` を渡すこと
     ///   （`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn execute_parsed_in_txn<'e>(
@@ -8757,7 +8757,7 @@ impl EngineCore {
     }
 
     /// [`Self::execute_parsed_in_txn`] の、Bind 時の結果列を渡す版（[`Self::execute_prepared_in_txn_expecting`] と同じ契約）。
-    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測された挙動であり、契約としては未確定）。
+    /// - 権限: 現状の実装は表・列の ACL を再検査しない（観測の記録であり契約ではない。将来変わりうる）。
     ///   主体付きの parse・bind（`bind_prepared_in_session` 等）を経た `parsed` を渡すこと
     ///   （`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn execute_parsed_in_txn_expecting<'e>(
@@ -10302,7 +10302,7 @@ impl EngineCore {
     /// 上限を超える場合のエラーは通常の構造検証エラーと同じ分類
     /// （`42601`／`54000`）で返る。`$n` を含まない SQL は
     /// [`Self::parse_sql`] と完全に同一の結果を `param_count() == 0` として包む。
-    /// - 権限: 現状は主体を取らないため表・列の ACL を検査しない（観測された挙動。契約としては未確定）。
+    /// - 権限: 現状は主体を取らないため表・列の ACL を検査しない（観測の記録であり契約ではない）。
     ///   束縛ロールでは `*_in_session`／`*_in_txn` 版を使う（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn parse_sql_prepared(
         &self,
@@ -10317,7 +10317,7 @@ impl EngineCore {
     /// 位置・未参照番号は宣言型をスロット型とし（`42P18` にしない）、推論型がある位置は
     /// 推論型のまま宣言型を並べて保持する。`declared` が `param_count` より長い余剰分は
     /// ここでは無視する（過剰宣言の `08P01` は wire-server が判定する）。
-    /// - 権限: 現状は主体を取らないため表・列の ACL を検査しない（観測された挙動。契約としては未確定）。
+    /// - 権限: 現状は主体を取らないため表・列の ACL を検査しない（観測の記録であり契約ではない）。
     ///   束縛ロールでは `*_in_session`／`*_in_txn` 版を使う（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn parse_sql_prepared_with_declared(
         &self,
@@ -11472,7 +11472,7 @@ impl EngineCore {
     /// `bind_prepared_unscrubbed` の公開入口。判定順序・エラー契約・結果は同関数と同一で、出口でだけ
     /// エラー文言の内部キー（`#<id>.<name>`）をテナントの SCHEMA 名へ戻す（TABLE-27・Issue #1717、
     /// ADR D2）。
-    /// - 権限: 現状は主体を取らないため表・列の ACL を検査しない（観測された挙動。契約としては未確定）。
+    /// - 権限: 現状は主体を取らないため表・列の ACL を検査しない（観測の記録であり契約ではない）。
     ///   束縛ロールでは `*_in_session`／`*_in_txn` 版を使う（`docs/design/privilege-check-paths.md` 「実行入口の責務」）。
     pub fn bind_prepared(
         &self,

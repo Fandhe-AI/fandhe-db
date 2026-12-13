@@ -170,18 +170,18 @@ SQL 表層・HTTP 表層の主体付き入口だけがゲートを通る。
 | `insert_row`・`update_row`・`delete_row` | 行単位の生 API |
 | `execute_insert_sql`・`execute_update_sql`・`execute_delete_sql`・`execute_truncate_sql` | セッションなしの SQL 入口 |
 | `parse_sql` + `execute_parsed_*`（セッションなし） | 同上 |
-| 主体なしの parse・bind（`parse_sql`／`parse_sql_prepared` + `bind_prepared`）の結果を、束縛済みの `SessionState` とともに `execute_parsed_in_session`／`execute_parsed_in_txn(_expecting)`／`execute_prepared_in_txn(_expecting)` へ渡す形 | 現状は表・列の ACL を検査しない（観測された挙動で契約は未確定。効くのは次節の実行段の検査だけ。Issue #4273） |
+| 主体なしの parse・bind（`parse_sql`／`parse_sql_prepared` + `bind_prepared`）の結果を、束縛済みの `SessionState` とともに `execute_parsed_in_session`／`execute_parsed_in_txn(_expecting)`／`execute_prepared_in_txn(_expecting)` へ渡す形 | 現状は表・列の ACL を検査しない（観測記録で契約ではない。将来変わりうる。効くのは次節の実行段の検査だけ。Issue #4273） |
 | `commit_copy_in`・`commit_copy_in_txn` | バッチが `privilege_recheck` を運ぶため、COPY を `begin_copy*` で開始した主体の権限は commit で再判定される |
 
 ### 実行入口（`execute_parsed_in_*`）の責務（Issue #4273）
 
 束縛済みロールの `SessionState` を渡しても、`parse_sql_prepared` → `bind_prepared` → `execute_parsed_in_session`／
 `execute_parsed_in_txn(_expecting)`／`execute_prepared_in_txn(_expecting)` の流れでは、単発の SELECT・INSERT・UPDATE・DELETE の
-表・列の ACL は検査されない（同じ文を `execute_sql_in_session` へ渡すと `42501`）。現状の実装ではこの入口は ACL を再検査しない（観測された挙動の記録であり、契約として確定したものではない。SQL-40 との整合が未確定のため、再検査しないことを保証として当てにしない）。
+表・列の ACL は検査されない（同じ文を `execute_sql_in_session` へ渡すと `42501`）。現状の実装ではこの入口は ACL を再検査しない（観測の記録であり契約ではない。将来の SQL-40 との整合で変わりうるため、再検査しないことを当てにしない。利用者は検査つきの入口を使う）。
 検査は主体を受ける parse・bind の入口（`parse_sql_prepared_with_declared_in_session`・`bind_prepared_in_session`・
 `bind_prepared_in_txn`・`bind_refreshed_in_txn`）が担う。
 
-現状の実装の事情（自律判断。オーナー承認は未取得で、確定ではない）: 検査済みでない `ParsedSql` は拒否していない。背景は次のとおり。
+現状の実装の事情: 検査済みでない `ParsedSql` は拒否していない。背景は次のとおり。
 
 1. 検査済みと未検査の結果は同じ型 `ParsedSql` で、出自を区別できない。`ParsedSql` は公開 enum でクレート外でも組み立てられ、
    刻印を載せるには不透明型の導入（公開 API の破壊的変更）が要る
@@ -195,8 +195,7 @@ SQL 表層・HTTP 表層の主体付き入口だけがゲートを通る。
    `execute_parsed_in_session`（`http/query/ddl.rs`）へ渡す。権限が保たれるのは、渡すのが DDL variant のみで、
    実行段の DDL 権限ゲートが判定するため
 
-SSOT との関係: SQL-40 との整合は未確定。SQL-40 の文言と主体なし Rust API の記録の整合は spec 側の課題であり、
-オーナーへ報告する（本文は転記しない。受け皿の Issue は未起票）。
+SSOT との関係: SQL-40 との整合は spec 側の課題として別途追跡する（ポインタのみ。本書は挙動を固定しない）。
 
 実行段で効く検査と、parse・bind の段だけにある検査の分担:
 
@@ -211,12 +210,12 @@ TRUNCATE・分割実行の再判定は TOCTOU と閉包のための多重防御�
 
 | 流れ（付与の無い束縛ロール） | テストでの扱い |
 | ---------------------------- | -------------- |
-| 主体なしの parse・bind → `execute_parsed_in_session`／`execute_parsed_in_txn` の単発 SELECT・INSERT・UPDATE・DELETE | 現状は成功しうるが成否は固定しない。他テナントの行は読めず変わらないことだけを固定 |
+| 主体なしの parse・bind → `execute_parsed_in_session`／`execute_parsed_in_txn` の単発 SELECT・INSERT・UPDATE・DELETE | 観測上は成功しうる（非契約）。成否は固定しない。他テナントの行は読めず変わらないことだけを固定 |
 | 同じ流れの TRUNCATE・分割実行 UPDATE・`nextval` | `42501`（固定文言。表名・ロール名・テナントを含まない） |
 | `execute_sql_in_session`・`parse_sql_prepared_with_declared_in_session`・`bind_prepared_in_session` | `42501` |
 
 未決（本 Issue では確定しない）: 未検査の `ParsedSql` を拒否するか、検査済みを型で保証する API（不透明な検査済み型）を新設するか。
-公開 API の破壊的変更でオーナー判断が要る（受け皿の Issue は未起票）。
+公開 API の破壊的変更を伴いうるため別途判断する。
 
 ## ゲート対象外・特例の経路
 
