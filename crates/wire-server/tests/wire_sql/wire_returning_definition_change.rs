@@ -87,7 +87,7 @@ fn recreate_w(core: &EngineCore) {
 }
 
 /// 名前付き portal へ Bind して Flush し、BindComplete だけを読む（Sync しない）。
-fn bind_then_flush(stream: &mut TcpStream, portal: &str, statement: &str) {
+pub(crate) fn bind_then_flush(stream: &mut TcpStream, portal: &str, statement: &str) {
     let mut body = Vec::new();
     body.extend_from_slice(portal.as_bytes());
     body.push(0);

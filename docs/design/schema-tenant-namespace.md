@@ -698,13 +698,14 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 - **PostgreSQL 17 との対応**: PostgreSQL 17 はカタログの検査を最新の状態で行う。`BEGIN` の後の `DROP SCHEMA` が `42P01`、`REVOKE USAGE` が `42501` になる点は PostgreSQL 17 と同じ。表の権限も最新の状態で判定に加わり、`BEGIN` 時点の判定（Issue #1967・#2403 の契約）は残したまま、追加の拒否条件として重ねる。この規則は拡張クエリの準備済み文に適用し、簡易クエリの明示トランザクションの判定は変えていない。PostgreSQL 17 は中断した portal の続きで権限を再検査しないが、本実装は意図して fail-closed にする（上の「続きの Execute」）
 - **残る差**（Issue #4299 で整理。SQL-40・RLS-12 のポインタ）:
   - (1) 自動コミットの Bind の再検証・列の導出と Execute の読み取りは、それぞれ別に開く最新のスナップショットを読む。Bind の内側は定義の版の照合で作り直しを拒否する（Issue #3576）。Bind の後・Execute の前の作り直しは、Execute の照合で捕まえる。
-    - 表: 種別の照合に加え、実行時の列と portal の列の比較（`ResultTypeChanged`・`0A000`）と、最新の状態での ACL の再検査（`42501`・`42P01`）が行・列を守る。列が同一の作り直しは、最新の判定を通った新しい表から読む（権限の漏れは無い）。作り直しの識別子の新設は別途判断待ち（#4300）。
-    - ビュー・matview: Execute の照合は定義の版も比べる。本文が同一のまま作り直したビューも `0A000` で拒否する。表の版は比べない（索引・制約の DDL で portal を失効させない。`sql-cursor-with-hold.md` D4）。
+    - 表: 種別の照合に加え、実行時の列と portal の列の比較（`ResultTypeChanged`・`0A000`）と、最新の状態での ACL の再検査（`42501`・`42P01`）が行・列を守る。列が同一の作り直しは、最新の判定を通った新しい表から読む（権限の漏れは無い）。列の食い違いの拒否は wire の `wire_autocommit_column_type_change_after_bind_is_rejected_at_execute` が固定する（Execute の応答は固定文言 `cached plan must not change result type` の `0A000`）。作り直しの識別子の新設は別途判断待ち（#4300）。
+    - ビュー・matview: Execute の照合は定義の版も比べる。本文が同一のまま作り直したビューも `0A000` で拒否する。続きの Execute への適用は wire の `wire_suspended_portal_resume_rejects_recreated_view` が固定する（自動コミットは Execute の同一性の照合、明示 Tx は `BEGIN` 時点と最新の作り直しの照合が拒否する）。表の版は比べない（索引・制約の DDL で portal を失効させない。`sql-cursor-with-hold.md` D4）。
     - portal へスナップショットを持たせて Bind から Execute まで握る案は採らない。Sync の時点はクライアントが決め、握り続けると redb のページを回収できなくなる（DoS）ため。
     - 未解消: 1 つのスナップショットで Bind と Execute の内側をそれぞれ完結させる統合は未実装（#4299 に残る）。
   - (2)(4) 解消済み（Issue #3564・#3566）。(3) は Issue #3565 で解消し、残る差は fail-closed 側の既知の差として確定する。
   - (3) の残る差は、設計上の評価（テストでは未検証）として、通る集合を広げず拒否を足す側にだけ倒れると見る: 明示 Tx の Bind の再解決より新しい権限判定、重ね見の区間（DDL 済みの Tx。書き込み Tx の内容は外から変わらず、ACL の照会が要る主体の文は DDL 後の拒否が先に働く）、再 Parse の中の権限ゲートが最新を別に開くこと（Describe(S) の判定との AND）、`BEGIN` 時点を読む文の追加判定（`extra`）。
   - 出口: Tx を持つ拡張クエリの入口（Execute 直前の再検査・同一性の取得・USAGE の再検査）は Bind と同じ Tx 対応の scrub を通す。カーソル文の Describe(S) の再検査の入口も、DDL 済みの Tx の拒否（`0A000`）を権限の判定より先に通す。
+  - 出口の統一はテストでは固定しない。`scrub_error_in_txn` と通常の scrub の結果が違うのは、空の SCHEMA だけを足した Tx で、文言に未確定の SCHEMA の内部キーが現れる場合に限る。3 入口はその文言を返す状態を作れない（束縛ロールは DDL 済みの Tx の Bind を `0A000` で閉じ、表を作ると「空の SCHEMA だけを足した」状態から外れ、その SCHEMA を指す名前は Parse で解決に失敗して portal ができない）。テスト専用の継ぎ目は本番コードへ足さない。
 - `GRANT ... ON SCHEMA` も同じ考え方: 不在（と他テナント）の SCHEMA は `3F000`、権限の無い付与者は `42501`。組み込み SCHEMA（`public`・`pg_catalog` など）への付与は状態に依存しない構文段の `0A000`（[role-privilege-model.md](role-privilege-model.md) §13 K2）
 
 固定するテスト:
@@ -722,7 +723,7 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | 同 `explicit_txn_prepared_explain_checks_usage_at_latest_like_select` | 静的な `EXPLAIN` は明示トランザクションでも USAGE を表の権限と同じ最新の状態で判定し、`BEGIN` 後の取り消しで `42501` |
 | `wire_schema_usage_extended.rs` の `wire_suspended_portal_resume_rechecks_after_revoke` | 中断した portal の続きの Execute が、USAGE・表の SELECT の取り消しの後に `42501` で行を返さず、保持行を手放す（自動コミット・明示 Tx。明示 Tx は後続が `25P02`） |
 | 同 `wire_suspended_portal_resume_without_revoke_returns_remaining_rows` | 陰性対照: 取り消しが無ければ残りの行と `CommandComplete` を返す |
-| 同 `wire_suspended_write_portal_resume_is_rejected_with_may_be_committed` | commit 済みの書き込み文の保持行も `42501`、detail は `state=may_be_committed` |
+| 同 `wire_suspended_portal_resume_rejects_recreated_view` | 中断した portal の続きの Execute が、ビューの作り直し（本文が同一・本文を変更）の後に権限を付け直しても `0A000` で行を返さず、保持行を手放す（自動コミット・明示 Tx） |
 | 同 `explicit_txn_prepared_reflects_usage_revoked_after_begin` | `BEGIN` 後の `REVOKE USAGE` は明示トランザクションの Describe(S)・Bind・使い回し分岐の再検査でも `42501`、トランザクションの外でも `42501` |
 | 同 `explicit_txn_prepared_using_plan_describes_on_latest_catalog` | `USING PLAN` の Describe(S) は明示トランザクションでも最新のカタログで判定し列を導く（通常の SELECT は `BEGIN` 時点の列） |
 | 同 `explicit_txn_prepared_rejects_schema_dropped_after_begin` | `BEGIN` 後の `DROP SCHEMA ... CASCADE` で Describe(S)・Bind・使い回し分岐の再検査が `42P01`。トランザクションの外でも `42P01` |
@@ -738,3 +739,5 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | 同 `explicit_txn_returning_columns_use_latest_table_definition`（拒否ではない側の固定） | 書き込み文の `RETURNING` の列は、明示トランザクションでも最新の表定義から導かれる（#3563 で扱う差） |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_portal_bound_before_revoke_usage_is_rejected_at_execute` | 取り消しより前に Bind した portal の Execute が wire 越しに `42501` で、行を返さない |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` | 上の表の段ごとの応答（wire 越し）と、他テナントの SCHEMA の応答が不在の双子とバイト一致すること |
+| `wire_recreated_table_identity.rs` の `wire_autocommit_column_type_change_after_bind_is_rejected_at_execute` | 自動コミットで Bind の後に列の型が変わる作り直しは Execute で固定文言の `0A000`、列が同一なら新しい表の行を返す |
+| `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_suspended_write_portal_resume_is_rejected_with_may_be_committed` | commit 済みの書き込み文の保持行も `42501`、detail は `state=may_be_committed` |
