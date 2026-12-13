@@ -7,6 +7,7 @@
 
 use super::EngineCore;
 use crate::sql::allowlist::{SqlSurfaceError, Statement};
+use crate::sql::mode::SessionState;
 use crate::sql::transaction::{SessionTransaction, TransactionStatus};
 use std::cell::RefCell;
 
@@ -38,18 +39,22 @@ impl AutocommitReadPoint {
 }
 
 impl EngineCore {
-    /// `txn` が自動コミット（`Idle`）のときだけ、最新の確定済みスナップショットを 1 回開いて返す。
-    /// それ以外は空を返す（明示 Tx の読み取り元の選択は変えない）。
+    /// `txn` が自動コミット（`Idle`）で、`session` が権限を強制するときだけ、最新の確定済みスナップショットを
+    /// 1 回開いて返す。それ以外は空を返す（明示 Tx の読み取り元の選択は変えない。権限を強制しない
+    /// セッションは判定の時点が無いので読み取り Tx を握らない）。
+    /// - エラー: 開けなければ、他の拡張クエリの判定と同じく Tx 対応の scrub を通して返す
     pub fn open_autocommit_read_point(
         &self,
+        session: &SessionState,
         txn: &SessionTransaction<'_>,
     ) -> Result<AutocommitReadPoint, SqlSurfaceError> {
-        if txn.status() != TransactionStatus::Idle {
+        if txn.status() != TransactionStatus::Idle || !session.object_privileges_enforced() {
             return Ok(AutocommitReadPoint::empty());
         }
-        Ok(AutocommitReadPoint {
-            snap: Some(self.begin_read_txn()?),
-        })
+        match self.begin_read_txn() {
+            Ok(snap) => Ok(AutocommitReadPoint { snap: Some(snap) }),
+            Err(e) => Err(self.scrub_error_in_txn(session, txn, e)),
+        }
     }
 
     /// 読み取り腕が使うスナップショット。文単位で固定されたものがあれば 1 回だけ取り出し、無ければ新しく開く。

@@ -408,7 +408,7 @@ fn autocommit_bind_stages_share_the_opened_snapshot() {
         .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
         .expect("parse");
     let txn = f.core.new_session_transaction();
-    let point = f.core.open_autocommit_read_point(&txn).expect("point");
+    let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
     assert!(point.is_open());
     let before = f
         .core
@@ -453,7 +453,7 @@ fn explicit_txn_has_no_autocommit_read_point() {
     let txn = f.begin(&mut s);
     assert!(!f
         .core
-        .open_autocommit_read_point(&txn)
+        .open_autocommit_read_point(&s, &txn)
         .expect("point")
         .is_open());
 }
@@ -496,14 +496,14 @@ fn autocommit_execute_reads_the_snapshot_the_gate_checked() {
         };
     }
 
-    let point = f.core.open_autocommit_read_point(&txn).expect("point");
+    let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
     f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (2, '[1,2]', 2)");
     assert_eq!(rows!(point), 1);
     let empty = crate::core::AutocommitReadPoint::empty();
     assert_eq!(rows!(empty), 2);
 
     // 固定は 1 回の実行だけに効く。次の実行は新しい行を見る。
-    let point = f.core.open_autocommit_read_point(&txn).expect("point");
+    let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
     assert_eq!(rows!(point), 2);
 
     // 一時表の文は、点が開いていても一時表の行を読む。
@@ -525,7 +525,7 @@ fn autocommit_execute_reads_the_snapshot_the_gate_checked() {
         .core
         .bind_refreshed_in_txn(&s, &txn, &tprep, &[])
         .expect("bind temp");
-    let point = f.core.open_autocommit_read_point(&txn).expect("point");
+    let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
     match f
         .core
         .execute_prepared_in_txn_expecting_at(

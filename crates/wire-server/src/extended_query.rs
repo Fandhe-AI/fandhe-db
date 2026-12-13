@@ -1972,7 +1972,7 @@ fn handle_bind_body(
     // Issue #4302: 自動コミットの Bind は、再解決・同一性・権限の判定・列の導出を 1 つの確定済みスナップショットで
     // 行う（portal には保存せず、この関数の終わりで手放す）。終わりの照合だけは新しい最新を読む。
     let point = engine
-        .open_autocommit_read_point(txn)
+        .open_autocommit_read_point(session, txn)
         .map_err(HandlerError::Sql)?;
     let refreshed: Option<std::sync::Arc<PreparedSql>> = match prepared_arc(statement) {
         Some(prepared) => Some(
@@ -2543,7 +2543,7 @@ fn execute_portal<'e, S: WireStream>(
         // （portal には保存せず、実行入口へ渡して手放す）。
         let mut point = engine::core::AutocommitReadPoint::empty();
         if session.object_privileges_enforced() {
-            let gate = match engine.open_autocommit_read_point(txn) {
+            let gate = match engine.open_autocommit_read_point(session, txn) {
                 Ok(opened) => {
                     let portal = state
                         .portals
@@ -2906,9 +2906,11 @@ fn execute_portal<'e, S: WireStream>(
             PortalState::Suspended(_) if binding_ok => Some((
                 // 再送は読み取りをしない。ゲートの 1 つの時点だけに使い、すぐ手放す。
                 if session.object_privileges_enforced() {
-                    engine.open_autocommit_read_point(txn).and_then(|point| {
-                        recheck_portal_read_gate(engine, session, txn, portal, &point)
-                    })
+                    engine
+                        .open_autocommit_read_point(session, txn)
+                        .and_then(|point| {
+                            recheck_portal_read_gate(engine, session, txn, portal, &point)
+                        })
                 } else {
                     Ok(())
                 },
