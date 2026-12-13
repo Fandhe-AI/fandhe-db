@@ -147,6 +147,19 @@ fn raw(s: &Storage) -> BTreeMap<(String, Vec<u8>), Vec<u8>> {
 }
 
 /// `mv` の現行の定義の世代（未帰属・定義なしなら 0）。
+/// matview を作り直して世代を 2 以上へ進める（旧世代 `g - 1` が 0 にならず、復号できる旧世代になる）。
+fn advance_generation(s: &Storage) {
+    s.drop_materialized_view("mv").expect("drop");
+    s.create_materialized_view(&def("mv")).expect("recreate");
+    fill(s);
+    s.create_index(&unique_index("ux", "mv", &["label"]))
+        .expect("ux");
+    s.create_index(&unique_index("uy", "mv", &["n"]))
+        .expect("uy");
+    clear_state(s);
+    assert!(current_gen(s) >= 2, "generation must be advanced");
+}
+
 fn current_gen(s: &Storage) -> u64 {
     let rt = s.db().begin_read().expect("read");
     match super::super::entity_location::resolve_in(&rt, "mv").expect("resolve") {
@@ -229,6 +242,7 @@ fn three_contexts_are_independent() {
 #[test]
 fn malformed_state_reads_invalid_never_err() {
     let (_g, s) = setup("uv-malformed");
+    advance_generation(&s);
     mark(&s, "ux", "alice");
     let good = raw_of(&s, "alice").expect("good");
 
@@ -775,6 +789,7 @@ fn v1_state_reads_invalid_even_with_entity_meta_and_matching_entries() {
 #[test]
 fn state_of_another_generation_reads_invalid_and_is_not_inherited() {
     let (_g, s) = setup("uv-other-gen");
+    advance_generation(&s);
     let other = encode_entries(current_gen(&s) + 1, &ux_entries()).expect("enc");
     put_raw(&s, "alice", &other);
     assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
