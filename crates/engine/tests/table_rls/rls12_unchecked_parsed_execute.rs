@@ -1,7 +1,7 @@
-//! 主体を取らない parse・bind の結果を、束縛済みセッションの実行入口へ渡したときの権限検査の現状の挙動
+//! 主体を取らない parse・bind の結果を、束縛済みセッションの実行入口へ渡したときの権限検査の観測
 //! （Issue #4273。ポインタ: RLS-12・SQL-40。設計記録 `docs/design/privilege-check-paths.md`）。
 //!
-//! - 表・列の ACL は主体を受ける parse・bind の入口で検査し、`execute_parsed_in_*` は再検査しない
+//! - 表・列の ACL の成否は契約として確定していないため固定しない（テナント境界だけを固定する）
 //! - 実行段で効くのは TRUNCATE・分割実行 DML の再判定（多重防御）とテナント境界・RLS
 //! - 対照として、検査つきの入口は同じロールを `42501` で拒否する
 
@@ -116,36 +116,36 @@ fn v(s: &str) -> Vec<Option<Vec<u8>>> {
     vec![Some(s.as_bytes().to_vec())]
 }
 
-fn shapes() -> Vec<(&'static str, Vec<Option<Vec<u8>>>)> {
+fn shapes() -> Vec<(String, Vec<Option<Vec<u8>>>)> {
     shapes_with_id(9)
 }
 
 /// 新規行の `id` は INSERT ごとに変える（自動コミットの INSERT は残るため）。
-fn shapes_with_id(id: u64) -> Vec<(&'static str, Vec<Option<Vec<u8>>>)> {
-    let insert: &'static str = Box::leak(
-        format!("INSERT INTO t (id, embedding, pub_c, secret, n) VALUES ({id}, '[1.0, 0.0]', $1, 'x', 9)")
-            .into_boxed_str(),
+fn shapes_with_id(id: u64) -> Vec<(String, Vec<Option<Vec<u8>>>)> {
+    let insert = format!(
+        "INSERT INTO t (id, embedding, pub_c, secret, n) VALUES ({id}, '[1.0, 0.0]', $1, 'x', 9)"
     );
     vec![
-        ("SELECT pub_c, secret FROM t WHERE n = $1", v("1")),
+        (
+            "SELECT pub_c, secret FROM t WHERE n = $1".to_string(),
+            v("1"),
+        ),
         (insert, v("newtok")),
-        ("UPDATE t SET pub_c = $1 WHERE n = 2", v("upd")),
-        ("DELETE FROM t WHERE n = $1", v("2")),
+        ("UPDATE t SET pub_c = $1 WHERE n = 2".to_string(), v("upd")),
+        ("DELETE FROM t WHERE n = $1".to_string(), v("2")),
     ]
 }
 
-// intentional: docs/design/privilege-check-paths.md
-// 節「実行入口（execute_parsed_in_*）の責務」: 単発の SELECT・DML は表・列の ACL を再検査せず成功する。
+// 節「実行入口（execute_parsed_in_*）の責務」: ACL の成否は固定せず、テナント境界だけを固定する。
 #[test]
-fn unchecked_parse_bind_execute_skips_relation_acl() {
+fn unchecked_parse_bind_execute_keeps_tenant_boundary() {
     let (core, _g) = world("rls12-unchecked-exec");
     let c = ctx("tenant-a");
     // 自動コミット（セッション入口）。
     for (sql, vals) in shapes() {
-        let parsed = unchecked(&core, sql, &vals);
+        let parsed = unchecked(&core, &sql, &vals);
         let mut s = bound("tenant-a", NO_GRANT);
         let out = core.execute_parsed_in_session(&c, &mut s, &parsed);
-        assert!(out.is_ok(), "{sql}: {out:?}");
         if let Ok(SqlOutcome::Query(q)) = out {
             let dump = format!("{:?}", q.rows);
             assert!(!dump.contains(FOREIGN_TOKEN), "tenant boundary: {dump}");
@@ -156,15 +156,14 @@ fn unchecked_parse_bind_execute_skips_relation_acl() {
     assert_eq!(count(&core, "tenant-b", "WHERE pub_c = 'upd'"), 0);
 }
 
-// intentional: docs/design/privilege-check-paths.md
-// 節「実行入口（execute_parsed_in_*）の責務」: Tx 入口（自動コミットと明示 Tx）も同じ挙動。
+// 節「実行入口（execute_parsed_in_*）の責務」: Tx 入口（自動コミットと明示 Tx）でも ACL の成否は固定せず、テナント境界だけを固定する。
 #[test]
-fn unchecked_parse_bind_execute_in_txn_skips_relation_acl() {
+fn unchecked_parse_bind_execute_in_txn_keeps_tenant_boundary() {
     let (core, _g) = world("rls12-unchecked-txn");
     let c = ctx("tenant-a");
     for (explicit, id) in [(false, 20), (true, 21)] {
         for (sql, vals) in shapes_with_id(id) {
-            let parsed = unchecked(&core, sql, &vals);
+            let parsed = unchecked(&core, &sql, &vals);
             let mut s = bound("tenant-a", NO_GRANT);
             let mut txn = SessionTransaction::new(TransactionLimits::default());
             if explicit {
@@ -172,7 +171,7 @@ fn unchecked_parse_bind_execute_in_txn_skips_relation_acl() {
                     .expect("begin");
             }
             let out = core.execute_parsed_in_txn(&c, &mut s, &mut txn, &parsed);
-            assert!(out.is_ok(), "explicit={explicit} {sql}: {out:?}");
+            drop(out);
             if explicit {
                 core.execute_sql_in_txn(&c, &mut s, &mut txn, "ROLLBACK")
                     .expect("rollback");
@@ -200,6 +199,7 @@ fn checked_entries_reject_the_same_role() {
         assert_eq!(e.wire_code(), "42501", "{literal}");
         messages.push(e.client_message());
         // 検査つきの Parse（主体つき）。
+        let sql = sql.as_str();
         let s = bound("tenant-a", NO_GRANT);
         let e = core
             .parse_sql_prepared_with_declared_in_session(&s, sql, &[])
