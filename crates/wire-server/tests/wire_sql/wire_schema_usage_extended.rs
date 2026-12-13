@@ -881,3 +881,64 @@ fn wire_suspended_write_portal_resume_is_rejected_with_may_be_committed() {
         "detail marks committed"
     );
 }
+
+/// 行数上限で中断した portal の続きの Execute は、参照先のビューが作り直された後に権限を付け直しても
+/// `0A000` で行を返さず、保持行を手放す。自動コミットは Execute の同一性の照合（定義の本文・版の差）、
+/// 明示トランザクションは `BEGIN` 時点と最新の作り直しの照合で拒否する。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）。作り直されたビューは別の関係として続きの Execute でも固定文言の 0A000 で拒否する
+#[test]
+fn wire_suspended_portal_resume_rejects_recreated_view() {
+    let sql = "SELECT id, name FROM s.v ORDER BY id";
+    let view = "SELECT id, name FROM s.t";
+    for (shape, recreated) in [
+        ("same body", view.to_string()),
+        ("changed body", format!("{view} WHERE id > 0")),
+    ] {
+        for explicit_tx in [false, true] {
+            let label = format!("{shape} explicit={explicit_tx}");
+            let (addr, _guard, core) = serve("wire-resume-recreated-view", false);
+            let mut owner = bound_session(OWNER, true);
+            for s in [
+                format!("CREATE VIEW s.v AS {view}"),
+                "GRANT SELECT ON s.v TO alice".to_string(),
+            ] {
+                setup(&core, OBSERVER_TENANT, &mut owner, &s);
+            }
+            let mut a = suspend_portal(addr, &core, explicit_tx, sql);
+            for s in [
+                "DROP VIEW s.v".to_string(),
+                format!("CREATE VIEW s.v AS {recreated}"),
+                "GRANT SELECT ON s.v TO alice".to_string(),
+            ] {
+                setup(&core, OBSERVER_TENANT, &mut owner, &s);
+            }
+            let message = if explicit_tx {
+                let m =
+                    expect_error_at(&label, &execute_with_limit(&mut a, "p", 0), b"EZ", "0A000");
+                expect_error_at(
+                    &format!("{label} again"),
+                    &execute_with_limit(&mut a, "p", 0),
+                    b"EZ",
+                    "25P02",
+                );
+                assert_eq!(kinds(&simple(&mut a, "ROLLBACK")), b"CZ".to_vec());
+                m
+            } else {
+                // 2 つ目の Execute はエラー後の読み捨てで無応答になる。
+                send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+                send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+                send_length_prefixed_message(&mut a, b'S', &[]);
+                expect_error_at(&label, &read_until_ready(&mut a), b"EZ", "0A000")
+            };
+            assert!(
+                message.ends_with(
+                    "the relations referenced by this portal changed since it was bound"
+                ),
+                "{label}: wording {message:?}"
+            );
+            let after = execute_with_limit(&mut a, "p", 0);
+            assert!(!kinds(&after).contains(&b'D'), "{label}: no rows after");
+        }
+    }
+}

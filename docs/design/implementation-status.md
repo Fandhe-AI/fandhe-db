@@ -3851,3 +3851,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 検証: `recreated_table_identity_tests`（本文が同一のビューの作り直し。ビューの `ids` は定義のバイト列なので作り直しで変わらず、版の比較だけが拒否する）・`temp_route` の単体テスト（`matches_for_execute` は版だけの差でビュー・matview を拒否し、表は通す）・`schema_acl_tests`（カーソルの Describe(S) の DDL 後の拒否）。
 - 未検証: Tx を持つ入口の出口の scrub 統一（`scrub_error_in_txn`）は固定するテストが無い。`schema_added` のみの Tx には表が無く、3 入口（同一性の取得・Execute 直前の再検査・USAGE の再検査）が内部キーつきの文言を返す状態を作れないため。
 - 対象外: 自動コミットの Bind・Execute を 1 スナップショットにする統合、続きの Execute の `0A000` の wire テスト、portal の列の食い違いの特性テストは未実装（#4299 に残る）。依存の変更なし。
+
+### Issue #4303: 続きの Execute の 0A000・portal の列の食い違いの固定（SQL-40・RLS-12 のポインタ）
+
+- 変更: テストと設計記録だけ（本番コードは不変）。`bind_then_flush` を `pub(crate)` にした。
+- 検証: wire の `wire_suspended_portal_resume_rejects_recreated_view`（ビューの作り直し 2 形 × 自動コミット・明示 Tx）と `wire_autocommit_column_type_change_after_bind_is_rejected_at_execute`（wire の列の比較の `0A000`・列が同一なら行を返す陰性対照）。`matches_for_execute` の版の比較と wire の列の比較を外すと、それぞれ失敗することを確認した。
+- 未検証: Tx 対応の scrub 統一（`scrub_error_in_txn`）。3 入口が内部キーつきの文言を返す状態を作れず固定できない。理由は `schema-tenant-namespace.md` の「残る差」の出口の項。依存の変更なし。
