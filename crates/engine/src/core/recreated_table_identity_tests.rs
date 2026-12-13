@@ -668,3 +668,50 @@ fn autocommit_outer_statement_takes_the_pinned_point_with_rls_udf_view() {
         f.admin_run("DELETE FROM ca WHERE n = 9");
     }
 }
+
+/// `Idle` で開いた点を `BEGIN` 後の Tx へ渡しても無視する: `BEGIN` 後の `REVOKE` を、点なしと同じく `42501` で
+/// 検出する（古い点で最新の判定をすり替えて取り消しの検査をすり抜けない）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）。REVOKE は最新の判定で拒否し、`Idle` 以外では共有点を使わない
+#[test]
+fn idle_point_is_ignored_once_the_txn_has_begun() {
+    let f = fx("readpoint-stale-after-begin");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    let mut s = bound(f.alice, false);
+    let idle = f.core.new_session_transaction();
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, SQL, &[])
+        .expect("parse");
+    let point = f.core.open_autocommit_read_point(&s, &idle).expect("point");
+    assert!(point.is_open());
+    let txn = f.begin(&mut s);
+    let parsed = f
+        .core
+        .bind_prepared_in_txn(&s, &txn, &prepared, &[])
+        .expect("bind before revoke");
+    f.admin_run("REVOKE SELECT ON ca FROM alice");
+
+    let baseline = f
+        .core
+        .recheck_prepared_read_privileges_in_txn(&s, &txn, &prepared, &parsed)
+        .expect_err("a point-less recheck sees the revoke");
+    assert_eq!(baseline.wire_code(), "42501");
+    for (what, r) in [
+        (
+            "recheck",
+            f.core
+                .recheck_prepared_read_privileges_in_txn_at(&s, &txn, &prepared, &parsed, &point)
+                .err(),
+        ),
+        (
+            "bind",
+            f.core
+                .bind_refreshed_in_txn_at(&s, &txn, &prepared, &[], &point)
+                .err(),
+        ),
+    ] {
+        let e = r.unwrap_or_else(|| panic!("{what} must see the revoke"));
+        assert_eq!(e.wire_code(), "42501", "{what}");
+    }
+}

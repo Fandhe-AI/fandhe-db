@@ -32,9 +32,17 @@ impl AutocommitReadPoint {
         self.snap.is_some()
     }
 
-    /// 共有するスナップショット（空なら `None`）。
-    pub(crate) fn snapshot(&self) -> Option<&redb::ReadTransaction> {
-        self.snap.as_ref()
+    /// 共有するスナップショット。空、または `txn` が `Idle` でなければ `None`。
+    /// - 理由: `Idle` で開いた点を `BEGIN` 後などの Tx へ渡しても、最新判定を古い点にすり替えない（fail-closed）
+    pub(crate) fn snapshot_for(
+        &self,
+        txn: &SessionTransaction<'_>,
+    ) -> Option<&redb::ReadTransaction> {
+        if txn.status() == TransactionStatus::Idle {
+            self.snap.as_ref()
+        } else {
+            None
+        }
     }
 }
 

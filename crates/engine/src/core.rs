@@ -7975,7 +7975,7 @@ impl EngineCore {
                 session,
                 prepared.base_tokens(),
             )?;
-            self.refresh_prepared_for_txn_at(session, txn, prepared, point.snapshot())
+            self.refresh_prepared_for_txn_at(session, txn, prepared, point.snapshot_for(txn))
         })();
         match result {
             Ok(Some(fresh)) => Ok(std::sync::Arc::new(fresh)),
@@ -14637,7 +14637,7 @@ impl EngineCore {
         point: &AutocommitReadPoint,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
-        self.describe_parsed_in_txn_unscrubbed_at(session, txn, parsed, point.snapshot())
+        self.describe_parsed_in_txn_unscrubbed_at(session, txn, parsed, point.snapshot_for(txn))
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 

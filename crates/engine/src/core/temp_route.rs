@@ -1144,7 +1144,14 @@ impl EngineCore {
         values: &[Option<Vec<u8>>],
         point: &super::AutocommitReadPoint,
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        self.bind_prepared_in_txn_impl(session, txn, prepared, values, false, point.snapshot())
+        self.bind_prepared_in_txn_impl(
+            session,
+            txn,
+            prepared,
+            values,
+            false,
+            point.snapshot_for(txn),
+        )
     }
 
     /// 拡張クエリの公開入口が返すエラーを、解決テナントに応じて scrub する共通の出口（内部キー `#<id>.<name>` を
@@ -1431,7 +1438,7 @@ impl EngineCore {
             txn,
             prepared,
             parsed,
-            point.snapshot(),
+            point.snapshot_for(txn),
         );
         result.map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
@@ -1546,7 +1553,7 @@ impl EngineCore {
                 } else {
                     None
                 };
-            let (ids, revisions) = match read_snap.or(point.snapshot()) {
+            let (ids, revisions) = match read_snap.or(point.snapshot_for(txn)) {
                 Some(snap) => {
                     crate::catalog::privilege::relation_identity_closure_with_revisions_in_txn(
                         snap, &names,
@@ -1699,7 +1706,7 @@ impl EngineCore {
             self.recheck_prepared_schema_usage_snap(
                 session,
                 prepared,
-                snap.or(point.snapshot()),
+                snap.or(point.snapshot_for(txn)),
                 latest,
             )
         })();

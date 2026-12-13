@@ -50,7 +50,7 @@ impl EngineCore {
         let result = (|| {
             let schema = match txn.write_txn() {
                 Some(write_txn) => table_schema_in(write_txn, &stmt.table_name)?,
-                None => match point.snapshot() {
+                None => match point.snapshot_for(txn) {
                     Some(snap) => table_schema_in(snap, &stmt.table_name)?,
                     None => self.read_txn_with_schema(&stmt.table_name)?.1,
                 },
