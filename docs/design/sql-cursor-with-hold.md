@@ -166,7 +166,7 @@ D4 と D7 は Tx 登録簿の個体を再検査しない側に揃える）。状
   | Parse・Bind | `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）・空文字列以外は、構造検証の後、解析・個体の照会より前に行 1・2 |
   | Describe(Portal) | 持ち越したカーソルの `FETCH` の portal（Bind 時に held 登録簿の個体を記録したもの）は `25P02` で拒否する。再検査・照会をせず、個体を閉じず、列情報を返さない。期限切れの未通知の `54000` は消費せず `25P02` 固定にする（Describe の副作用なしの契約を保つ）。それ以外の portal（Tx 登録簿の個体・`FETCH` 以外）は従来どおり受理する |
   | Describe(Statement) | 未決（下の「未決事項」） |
-  | Execute | 未実行の `ROLLBACK`・`ROLLBACK TO SAVEPOINT` の portal と空 portal 以外は行 1・2 で、portal を `Failed` にする。保持行を捨てる `Suspended` の portal だけは、束縛した個体も閉じる（後始末） |
+  | Execute | 未実行の `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）の portal と空 portal 以外は行 1・2 で、portal を `Failed` にする。保持行を捨てる `Suspended` の portal だけは、束縛した個体も閉じる（後始末） |
   | Close・Sync・Flush | 受理する。破棄に伴う閉鎖は D6 に従う |
 
   Describe(Portal) を `25P02` で拒否する根拠は 2 つある。再検査をせずに Bind 時の列を返すと、`REVOKE` の後に列情報を返す fail-open になる。
