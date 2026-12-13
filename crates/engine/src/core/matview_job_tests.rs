@@ -750,3 +750,97 @@ fn public_only_reader_is_failed_by_its_own_context_job() {
         "{r:?}"
     );
 }
+
+const TS_MV: &str =
+    "CREATE MATERIALIZED VIEW tsmv AS SELECT body FROM tsdocs WHERE ts >= '2026-01-01 00:30:00'";
+/// 2026-01-01 00:00:00 UTC（1970 起点マイクロ秒）。
+const TS_2026_UTC_US: i64 = 1_767_225_600_000_000;
+const HOUR_US: i64 = 3_600_000_000;
+
+/// 各テナントに 00:00Z・01:00Z の 2 行（本文 `<tenant>-0`・`<tenant>-1`）を持つ `tsdocs` を足す。
+fn seed_tsdocs(core: &EngineCore) {
+    core.storage
+        .create_table(&TableSchema::new(
+            "tsdocs",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                ColumnDef::new("ts", ColumnType::TimestampTz, false),
+                ColumnDef::new("body", ColumnType::Text, false),
+            ],
+        ))
+        .expect("create tsdocs");
+    for (n, t) in TENANTS.iter().enumerate() {
+        for h in 0..2_i64 {
+            let id = 100 + n as u64 * 10 + h as u64;
+            crate::tenant::insert_typed_row(
+                &core.storage,
+                "tsdocs",
+                &ctx(t),
+                id,
+                Visibility::Private,
+                &[
+                    Value::Vector(vec![id as f32, 0.0]),
+                    Value::TimestampTz(TS_2026_UTC_US + h * HOUR_US),
+                    Value::Text(format!("{t}-{h}")),
+                ],
+                &OperationId::parse(&format!("seed-ts-{id}")).expect("operation id"),
+            )
+            .expect("seed ts row");
+        }
+    }
+}
+
+fn tokyo() -> crate::datetime::SessionTimeZone {
+    crate::datetime::SessionTimeZone::parse_setting("Asia/Tokyo").expect("tokyo")
+}
+
+fn stamp_with(core: &EngineCore, name: &str, tenant: &str, tz: &crate::datetime::SessionTimeZone) {
+    let lineage = lineage_of(&core.storage, name);
+    let txn = core.storage.begin_write_txn().expect("writer");
+    stamp_pending_mark_in_txn(&txn, name, lineage, &key(tenant), tz).expect("stamp");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+fn run_tsmv(core: &EngineCore, tenant: &str, tz: &crate::datetime::SessionTimeZone) -> String {
+    stamp_with(core, "tsmv", tenant, tz);
+    let lineage = lineage_of(&core.storage, "tsmv");
+    let out = core.run_materialization_job(&job("tsmv", lineage, tenant));
+    assert_eq!(out, Ok(Outcome::Materialized));
+    run(core, tenant, "SELECT body FROM tsmv")
+}
+
+fn rows_of(body: &[&str]) -> String {
+    let rows: Vec<String> = body
+        .iter()
+        .map(|b| format!("ResultRow {{ id: 0, score: 0.0, cells: [Text(\"{b}\")] }}"))
+        .collect();
+    format!(
+        "ok Query(QueryResult {{ columns: [Scalar {{ name: \"body\", ty: Text }}], rows: [{}] }})",
+        rows.join(", ")
+    )
+}
+
+/// 現状の観測（Issue #4313 の判断で変わる）: 印が Tokyo でも、スコープの無いスレッドで流すジョブは
+/// 時刻リテラルを UTC で束縛する。スコープを張ったスレッドで流すと、その値が他文脈の束縛へ届く。
+#[test]
+fn job_binds_literals_by_the_thread_local_not_by_the_mark() {
+    let (core, _g) = new_core("job-tz-observe");
+    seed_tsdocs(&core);
+    run_ok(&core, "alice", TS_MV);
+    core.drain_materialization_jobs_for_test(10_000);
+    assert_eq!(
+        run(&core, "bob", "SELECT body FROM tsmv"),
+        rows_of(&["bob-1"])
+    );
+    assert_eq!(run_tsmv(&core, "bob", &tokyo()), rows_of(&["bob-1"]));
+    let scoped = {
+        let _tz = crate::datetime::SessionTimeZoneScope::enter(tokyo());
+        run_tsmv(&core, "bob", &tokyo())
+    };
+    assert_eq!(scoped, rows_of(&["bob-0", "bob-1"]));
+    // 張ったスコープは区間を出ると戻る。
+    assert_eq!(
+        format!("{:?}", crate::datetime::current_session_time_zone()),
+        format!("{:?}", tz())
+    );
+}
