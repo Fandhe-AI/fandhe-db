@@ -3848,5 +3848,6 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ### Issue #4299: 準備済み文の判定の時点の残る差の整理（SQL-40・RLS-12 のポインタ）
 
 - 変更: Tx を持つ拡張クエリの入口の出口を Tx 対応の scrub に統一。カーソル文の Describe(S) の再検査入口に DDL 済み Tx の拒否を追加。Execute の同一性の照合でビュー・matview の定義の版も比べる（表は比べない）。設計記録の「残る差」を整理。
-- 検証: `recreated_table_identity_tests`（本文が同一のビューの作り直し）・`schema_acl_tests`（カーソルの Describe(S) の DDL 後の拒否）。
+- 検証: `recreated_table_identity_tests`（本文が同一のビューの作り直し。ビューの `ids` は定義のバイト列なので作り直しで変わらず、版の比較だけが拒否する）・`temp_route` の単体テスト（`matches_for_execute` は版だけの差でビュー・matview を拒否し、表は通す）・`schema_acl_tests`（カーソルの Describe(S) の DDL 後の拒否）。
+- 未検証: Tx を持つ入口の出口の scrub 統一（`scrub_error_in_txn`）は固定するテストが無い。`schema_added` のみの Tx には表が無く、3 入口（同一性の取得・Execute 直前の再検査・USAGE の再検査）が内部キーつきの文言を返す状態を作れないため。
 - 対象外: 自動コミットの Bind・Execute を 1 スナップショットにする統合、続きの Execute の `0A000` の wire テスト、portal の列の食い違いの特性テストは未実装（#4299 に残る）。依存の変更なし。
