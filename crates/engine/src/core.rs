@@ -92,6 +92,10 @@ mod insert_select_exec;
 // 準備済み文の Execute が Bind 時の `RETURNING` の列と実行時の定義の差を書き込み前に検出する（Issue #3564）。
 mod returning_expect;
 
+// 自動コミットの拡張クエリが 1 メッセージの中で共有する確定済みスナップショット（Issue #4302）。
+mod autocommit_read_point;
+pub use autocommit_read_point::AutocommitReadPoint;
+
 // `EXPLAIN INSERT` の実行本体（束縛までを行い書き込まない。Issue #2051）。
 mod insert_explain_exec;
 
@@ -7951,6 +7955,18 @@ impl EngineCore {
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         prepared: &std::sync::Arc<PreparedSql>,
     ) -> Result<std::sync::Arc<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
+        self.refresh_prepared_in_txn_at(session, txn, prepared, &AutocommitReadPoint::empty())
+    }
+
+    /// [`Self::refresh_prepared_in_txn`] の、自動コミットの共有スナップショット `point` を使う版（Issue #4302）。
+    /// `point` が空なら従来と同じ。
+    pub fn refresh_prepared_in_txn_at(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &std::sync::Arc<PreparedSql>,
+        point: &AutocommitReadPoint,
+    ) -> Result<std::sync::Arc<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let result = (|| {
             // Issue #3551: DDL 済みの Tx では、名前解決を write txn の内容（重ね見）で行う。
             let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
@@ -7959,7 +7975,7 @@ impl EngineCore {
                 session,
                 prepared.base_tokens(),
             )?;
-            self.refresh_prepared_for_txn(session, txn, prepared)
+            self.refresh_prepared_for_txn_at(session, txn, prepared, point.snapshot_for(txn))
         })();
         match result {
             Ok(Some(fresh)) => Ok(std::sync::Arc::new(fresh)),
@@ -7971,11 +7987,13 @@ impl EngineCore {
     /// [`Self::refresh_prepared_in_txn`] の本体（重ね見は呼び出し元が張る）。読み取り元の選択と Tx の版の照合を行う。
     /// DDL 済みの Tx で、ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の文は固定文言の
     /// `0A000`（Issue #3551・D7・#3744。#3533 の残件。「#3818 の実装記録」）。
-    pub(crate) fn refresh_prepared_for_txn(
+    /// `shared` は自動コミットで共有する最新のスナップショットで、読み取り元が他に無いときだけ名前解決に使う。
+    pub(crate) fn refresh_prepared_for_txn_at(
         &self,
         session: &crate::sql::mode::SessionState,
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         prepared: &PreparedSql,
+        shared: Option<&redb::ReadTransaction>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
@@ -7985,7 +8003,7 @@ impl EngineCore {
         // 共有 write txn を参照できないため、Bind・Describe(S) のここで解決し直す。Issue #3547）。
         let path_src = match snap {
             Some(s) => Some(PathSnap::Read(s)),
-            None => Self::writer_path_src(txn, prepared)?,
+            None => Self::writer_path_src(txn, prepared)?.or(shared.map(PathSnap::Read)),
         };
         self.refresh_prepared_src_view(
             session,
@@ -8745,6 +8763,38 @@ impl EngineCore {
         parsed: &ParsedSql,
         expected_columns: Option<&[crate::sql::exec::ColumnMeta]>,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        self.execute_prepared_in_txn_expecting_at(
+            ctx,
+            session,
+            txn,
+            prepared,
+            parsed,
+            expected_columns,
+            AutocommitReadPoint::empty(),
+        )
+    }
+
+    /// [`Self::execute_prepared_in_txn_expecting`] に、自動コミットの共有スナップショット `point` を渡す版（Issue #4302）。
+    /// - 前提: `point` は Execute の再検査が読んだものと同じ（呼び出し元が 1 つ開いて両方へ渡す）
+    /// - 動作: `Idle` の永続側の読み取り文（`USING PLAN` を除く）だけが、実際の読み取りに `point` を使う。
+    ///   それ以外の文は `point` をここで破棄する（LLM 呼び出し・commit の間は握らない）
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_prepared_in_txn_expecting_at<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        prepared: &PreparedSql,
+        parsed: &ParsedSql,
+        expected_columns: Option<&[crate::sql::exec::ColumnMeta]>,
+        point: AutocommitReadPoint,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        let point = if txn.status() == crate::sql::transaction::TransactionStatus::Idle {
+            point
+        } else {
+            AutocommitReadPoint::empty()
+        };
+        let _pin = autocommit_read_point::PinnedReadScope::enter(self, parsed, point);
         let _expect = returning_expect::ExpectScope::enter(parsed, expected_columns);
         Self::check_resolution_tenant(session, ctx)?;
         let names = self.txn_display_names(ctx.tenant_id(), txn);
@@ -14205,6 +14255,19 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
+        self.describe_parsed_in_txn_unscrubbed_at(session, txn, parsed, None)
+    }
+
+    /// [`Self::describe_parsed_in_txn_unscrubbed`] の本体。`shared` は自動コミットで共有する最新のスナップショットで、
+    /// 読み取り元が他に無い（`BEGIN` 時点でも writer でもない）ときだけ列の導出に使う。
+    fn describe_parsed_in_txn_unscrubbed_at(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+        shared: Option<&redb::ReadTransaction>,
+    ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
+    {
         // 永続側の文を包んだ形（拡張クエリの Bind が一時カタログが空でないセッションで作る）の中身が
         // カーソル文なら、包みを外した文として扱う（世代の検査は先に済ませる）。
         let cursor = match parsed {
@@ -14285,13 +14348,16 @@ impl EngineCore {
         if let Some(r) = self.describe_view_write_in_txn_writer(session, txn, parsed) {
             return r;
         }
-        self.describe_parsed_in_session_snap(
+        let shared = if snap.is_none() { shared } else { None };
+        self.describe_parsed_in_session_src(
             session,
             parsed,
             &crate::sql::parser::LiteralSkip::NONE,
             &[],
             &self.result_limits,
-            snap,
+            snap.or(shared),
+            shared,
+            None,
         )
     }
 
@@ -14559,7 +14625,19 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
-        self.describe_parsed_in_txn_unscrubbed(session, txn, parsed)
+        self.describe_parsed_in_txn_at(session, txn, parsed, &AutocommitReadPoint::empty())
+    }
+
+    /// [`Self::describe_parsed_in_txn`] の、自動コミットの共有スナップショット `point` を使う版（Issue #4302）。
+    pub fn describe_parsed_in_txn_at(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+        point: &AutocommitReadPoint,
+    ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
+    {
+        self.describe_parsed_in_txn_unscrubbed_at(session, txn, parsed, point.snapshot_for(txn))
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
 
@@ -16636,7 +16714,7 @@ impl EngineCore {
                     )?;
                     Ok(crate::sql::SqlOutcome::Query(result))
                 } else {
-                    let read_txn = self.begin_read_txn()?;
+                    let read_txn = self.statement_read_txn()?;
                     self.execute_read_statement(
                         ctx,
                         session,
@@ -16655,7 +16733,7 @@ impl EngineCore {
             // [`Self::execute_bound_aggregate_in_session`] が同じ実行本体を束縛済み
             // 計画向けに再利用する）。
             crate::sql::allowlist::Statement::Aggregate(validated) => {
-                let read_txn = self.begin_read_txn()?;
+                let read_txn = self.statement_read_txn()?;
                 self.execute_read_statement(
                     ctx,
                     session,
@@ -16673,7 +16751,7 @@ impl EngineCore {
             // を共有する（TASK-186・NOSQL-3: [`Self::execute_bound_scan_in_session`]
             // が同じ実行本体を束縛済み計画向けに再利用する）。
             crate::sql::allowlist::Statement::Scan(validated) => {
-                let read_txn = self.begin_read_txn()?;
+                let read_txn = self.statement_read_txn()?;
                 self.execute_read_statement(
                     ctx,
                     session,
@@ -16701,7 +16779,7 @@ impl EngineCore {
             // 適用）は `sql::set_op::execute` が担う（第 2 の実行器を作らない
             // 方針は `Statement::Scan` と同じ）。
             crate::sql::allowlist::Statement::SetOperation(validated) => {
-                let read_txn = self.begin_read_txn()?;
+                let read_txn = self.statement_read_txn()?;
                 self.execute_read_statement(
                     ctx,
                     session,
@@ -16715,7 +16793,7 @@ impl EngineCore {
             // まとめて解決する。実行本体（束縛・型検証・ハッシュ結合・RLS 独立
             // 適用）は `sql::join::execute` が担う（第 2 の実行器を作らない）。
             crate::sql::allowlist::Statement::Join(validated) => {
-                let read_txn = self.begin_read_txn()?;
+                let read_txn = self.statement_read_txn()?;
                 self.execute_read_statement(
                     ctx,
                     session,
@@ -16727,7 +16805,7 @@ impl EngineCore {
             // ショット上で実行してから外側の射影を適用する
             // （[`Self::execute_read_statement`] の同名アーム参照）。
             crate::sql::allowlist::Statement::BufferedView(validated) => {
-                let read_txn = self.begin_read_txn()?;
+                let read_txn = self.statement_read_txn()?;
                 self.execute_read_statement(
                     ctx,
                     session,

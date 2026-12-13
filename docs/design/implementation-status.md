@@ -3857,3 +3857,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: テストと設計記録だけ（本番コードは不変）。`bind_then_flush` を `pub(crate)` にした。
 - 検証: wire の `wire_suspended_portal_resume_rejects_recreated_view`（ビューの作り直し 2 形 × 自動コミット・明示 Tx）と `wire_autocommit_column_type_change_after_bind_is_rejected_at_execute`（wire の列の比較の `0A000`・列が同一なら行を返す陰性対照）。`matches_for_execute` の版の比較と wire の列の比較を外すと、それぞれ失敗することを確認した。
 - 未検証: Tx 対応の scrub 統一（`scrub_error_in_txn`）。3 入口が内部キーつきの文言を返す状態を作れず固定できない。理由は `schema-tenant-namespace.md` の「残る差」の出口の項。依存の変更なし。
+
+### Issue #4302: 自動コミットの Bind・Execute を 1 メッセージ内で 1 つのスナップショットにする（SQL-40・RLS-12 のポインタ）
+
+- 変更: `EngineCore::open_autocommit_read_point`（`Idle` のときだけ最新の確定済みスナップショットを 1 回開く `AutocommitReadPoint`。`Clone` なし・portal 非保存）と、Bind の各段・Execute の同一性の照合・権限の再検査の `_at` 版を追加。wire の `handle_bind_body`・`execute_portal` が 1 つ開いて全段へ渡す。Execute は `execute_prepared_in_txn_expecting_at` が、`USING PLAN` を除く永続側の読み取り文の実際の読み取りにも同じスナップショットを使う（文単位のスレッドローカルを最初の読み取り腕が 1 回だけ取り出す）。Bind の終わりの照合は新しい最新のまま。既存の入口は空のハンドルへ委譲し挙動を変えない。設計: `schema-tenant-namespace.md`「自動コミットの Bind・Execute」。依存・`unsafe` の変更なし。
+- 解釈: 本 PR は #4302 の部分実装（`Refs`）。受入基準の「Bind から Execute まで同じスナップショット」の読み替え（portal への保持は DoS のため採らず、Bind の内側と Execute の内側をそれぞれ 1 つにする）は確定ではなく、#4302 で扱う。Bind と Execute の間は Execute の照合・列の比較・ACL の再検査が守る。
+- 検証: engine の `recreated_table_identity_tests`（`autocommit_bind_stages_share_the_opened_snapshot`・`autocommit_execute_reads_the_snapshot_the_gate_checked`・`autocommit_gate_and_read_share_one_point_across_revoke`（REVOKE を挟んでもゲートと読み取りが同じ点）・`autocommit_outer_statement_takes_the_pinned_point_with_rls_udf_view`。ハンドルを空にすると失敗することを確認。一時表の対照を含む）。競合の挟み込みは wire 越しに決定的に起こせないため engine で固定。
+- 対象外（#4302 に残る）: Bind から Execute を跨ぐ保持（DoS のため採らない方針だが受入基準の読み替えは未確定）。`USING PLAN`・静的な `EXPLAIN`・書き込み文・`COPY`・一時表の読み取りの共有。権限を強制しないセッションは点を開かない。wire 越しのテスト。

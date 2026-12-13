@@ -1969,17 +1969,22 @@ fn handle_bind_body(
     // （Execute 前に照合する）。Bind が展開するビュー本文と権限の判定対象を同じ定義にそろえる。
     // Issue #3197: Parse 後に変わった `search_path`・カタログで準備済み文を解決し直す。同一性・Bind・portal の
     // 保持が、実行される解決と同じ文（解決が変わっていれば再 Parse した文）を見るよう、ここで 1 度だけ行う。
+    // Issue #4302: 自動コミットの Bind は、再解決・同一性・権限の判定・列の導出を 1 つの確定済みスナップショットで
+    // 行う（portal には保存せず、この関数の終わりで手放す）。終わりの照合だけは新しい最新を読む。
+    let point = engine
+        .open_autocommit_read_point(session, txn)
+        .map_err(HandlerError::Sql)?;
     let refreshed: Option<std::sync::Arc<PreparedSql>> = match prepared_arc(statement) {
         Some(prepared) => Some(
             engine
-                .refresh_prepared_in_txn(session, txn, prepared)
+                .refresh_prepared_in_txn_at(session, txn, prepared, &point)
                 .map_err(HandlerError::Sql)?,
         ),
         None => None,
     };
     let relation_identity = match refreshed.as_deref() {
         Some(prepared) => engine
-            .prepared_relation_identity_in_txn(session, txn, prepared)
+            .prepared_relation_identity_in_txn_at(session, txn, prepared, &point)
             .map_err(HandlerError::Sql)?,
         None => engine::core::PreparedRelationIdentity::default(),
     };
@@ -2048,11 +2053,11 @@ fn handle_bind_body(
                 let _session_tz_scope =
                     engine::datetime::SessionTimeZoneScope::enter(session.time_zone().clone());
                 engine
-                    .bind_refreshed_in_txn(session, txn, prepared, &decoded)
+                    .bind_refreshed_in_txn_at(session, txn, prepared, &decoded, &point)
                     .map_err(HandlerError::Sql)?
             };
             let columns = engine
-                .describe_parsed_in_txn(session, txn, &bound)
+                .describe_parsed_in_txn_at(session, txn, &bound, &point)
                 .map_err(HandlerError::Sql)?;
             (PortalBody::Parsed(Box::new(bound)), columns)
         }
@@ -2088,7 +2093,7 @@ fn handle_bind_body(
                 let _session_tz_scope =
                     engine::datetime::SessionTimeZoneScope::enter(session.time_zone().clone());
                 engine
-                    .bind_refreshed_in_txn(session, txn, prepared, &[])
+                    .bind_refreshed_in_txn_at(session, txn, prepared, &[], &point)
                     .map_err(HandlerError::Sql)?
             } else {
                 // 解決結果を使い回す分岐でも、SCHEMA 修飾の USAGE は Bind 時点の ACL で再検査する
@@ -2096,7 +2101,7 @@ fn handle_bind_body(
                 // 権限の無い束縛ロールが `$n` 無しの文で USAGE 検査を迂回できる。Issue #2234、K12）。
                 // 読み取り元は engine の Bind と同じ選び方（Issue #3561）。
                 engine
-                    .recheck_prepared_schema_usage_in_txn(session, txn, prepared)
+                    .recheck_prepared_schema_usage_in_txn_at(session, txn, prepared, &point)
                     .map_err(HandlerError::Sql)?;
                 (**parsed).clone()
             };
@@ -2104,7 +2109,7 @@ fn handle_bind_body(
             // （`handle_describe_body` と同じ理由。`FETCH` の portal 列メタは
             // Bind 時点で開いているカーソルの列を反映する）。
             let columns = engine
-                .describe_parsed_in_txn(session, txn, &parsed)
+                .describe_parsed_in_txn_at(session, txn, &parsed, &point)
                 .map_err(HandlerError::Sql)?;
             (PortalBody::Parsed(Box::new(parsed)), columns)
         }
@@ -2137,7 +2142,7 @@ fn handle_bind_body(
     // Execute の判定は残る（Bind 後の DDL に対する多重防御）。
     if let PortalBody::Parsed(parsed) = &portal_body {
         engine
-            .check_conflict_inference_at_bind(session, txn, parsed)
+            .check_conflict_inference_at_bind_at(session, txn, parsed, &point)
             .map_err(HandlerError::Sql)?;
     }
     // portal が保持する Bind 時点の準備済み文（Execute の権限・同一性の再検査が、実行する本文と同じ解決を見る）。
@@ -2370,6 +2375,7 @@ fn fetch_cursor_binding(
 
 /// portal の読み取り権限ゲート（最初の Execute と、中断保持分の再送の前に共通）。
 /// - 前提: `session.object_privileges_enforced()` のときだけ判定する（未束縛なら何もしない）
+/// - 同一性の照合と権限の再検査は `point`（自動コミットの共有スナップショット。Issue #4302）の 1 つの時点で行う
 /// - エラー: 同一性の不一致（`0A000`）→ 生存・USAGE・表の権限（`42P01`/`42501`）の順。
 ///   準備済み文が無ければ fail-closed で `42501`
 fn recheck_portal_read_gate<'e>(
@@ -2377,6 +2383,7 @@ fn recheck_portal_read_gate<'e>(
     session: &SessionState,
     txn: &engine::sql::transaction::SessionTransaction<'e>,
     portal: &Portal,
+    point: &engine::core::AutocommitReadPoint,
 ) -> Result<(), engine::sql::allowlist::SqlSurfaceError> {
     if !session.object_privileges_enforced() {
         return Ok(());
@@ -2390,9 +2397,17 @@ fn recheck_portal_read_gate<'e>(
     };
     match portal.prepared_snapshot.as_ref() {
         Some(prepared) => engine
-            .check_prepared_relation_identity(session, txn, prepared, &portal.relation_identity)
+            .check_prepared_relation_identity_at(
+                session,
+                txn,
+                prepared,
+                &portal.relation_identity,
+                point,
+            )
             .and_then(|()| {
-                engine.recheck_prepared_read_privileges_in_txn(session, txn, prepared, parsed)
+                engine.recheck_prepared_read_privileges_in_txn_at(
+                    session, txn, prepared, parsed, point,
+                )
             }),
         None => Err(engine::sql::allowlist::SqlSurfaceError::InsufficientPrivilege),
     }
@@ -2524,13 +2539,21 @@ fn execute_portal<'e, S: WireStream>(
         // SQL-40・Issue #1967: 結果を初めて具体化する前に読み取り権限を現在の主体で再検査する（中断保持分の再送も同じゲート）
         // （Bind 後の `REVOKE` や、別 portal の `SET ROLE` を反映する。fail-closed）。準備済み文が
         // 引けない場合も拒否する。未束縛のセッションでは何もしない。
+        // Issue #4302: 自動コミットでは、ゲートが読んだスナップショットを読み取り文の実行まで共有する
+        // （portal には保存せず、実行入口へ渡して手放す）。
+        let mut point = engine::core::AutocommitReadPoint::empty();
         if session.object_privileges_enforced() {
-            let gate = {
-                let portal = state
-                    .portals
-                    .get(portal_name)
-                    .ok_or(HandlerError::UnknownPortal)?;
-                recheck_portal_read_gate(engine, session, txn, portal)
+            let gate = match engine.open_autocommit_read_point(session, txn) {
+                Ok(opened) => {
+                    let portal = state
+                        .portals
+                        .get(portal_name)
+                        .ok_or(HandlerError::UnknownPortal)?;
+                    let gate = recheck_portal_read_gate(engine, session, txn, portal, &opened);
+                    point = opened;
+                    gate
+                }
+                Err(e) => Err(e),
             };
             if let Err(e) = gate {
                 if let Some(portal) = state.portals.get_mut(portal_name) {
@@ -2653,21 +2676,25 @@ fn execute_portal<'e, S: WireStream>(
         let outcome = crate::simple_query::execute_with_emergency_registration(stream, || {
             match prepared_for_exec.as_deref() {
                 // Bind 時の結果列を渡し、`RETURNING` つきの書き込みは定義が変わっていれば書く前に拒否させる。
-                Some(prepared) => engine.execute_prepared_in_txn_expecting(
+                Some(prepared) => engine.execute_prepared_in_txn_expecting_at(
                     ctx,
                     session,
                     txn,
                     prepared,
                     &parsed,
                     expected_columns.as_deref(),
+                    point,
                 ),
-                None => engine.execute_parsed_in_txn_expecting(
-                    ctx,
-                    session,
-                    txn,
-                    &parsed,
-                    expected_columns.as_deref(),
-                ),
+                None => {
+                    drop(point);
+                    engine.execute_parsed_in_txn_expecting(
+                        ctx,
+                        session,
+                        txn,
+                        &parsed,
+                        expected_columns.as_deref(),
+                    )
+                }
             }
         });
         let pending_notices = notices.finish();
@@ -2877,7 +2904,16 @@ fn execute_portal<'e, S: WireStream>(
         match &portal.state {
             // カーソル束縛の照合（`34000`）が先。権限の再検査は束縛が有効なときだけ行う。
             PortalState::Suspended(_) if binding_ok => Some((
-                recheck_portal_read_gate(engine, session, txn, portal),
+                // 再送は読み取りをしない。ゲートの 1 つの時点だけに使い、すぐ手放す。
+                if session.object_privileges_enforced() {
+                    engine
+                        .open_autocommit_read_point(session, txn)
+                        .and_then(|point| {
+                            recheck_portal_read_gate(engine, session, txn, portal, &point)
+                        })
+                } else {
+                    Ok(())
+                },
                 portal_committed(portal),
             )),
             _ => None,
