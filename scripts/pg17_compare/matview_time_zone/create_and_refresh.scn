@@ -1,0 +1,16 @@
+# matview 本文の TZ 無し時刻リテラルの束縛に効く TimeZone（Issue #4313。TABLE-42 のポインタ）。
+# UTC で CREATE し、行を足してから Asia/Tokyo で REFRESH する。続けて逆向きを行う。
+Q CREATE TABLE tzdocs (id int PRIMARY KEY, ts timestamptz, body text)
+Q INSERT INTO tzdocs VALUES (1, '2026-01-01 00:00:00+00', 'x-0'), (2, '2026-01-01 01:00:00+00', 'x-1')
+Q SET TimeZone = 'UTC'
+Q CREATE MATERIALIZED VIEW mv_utc AS SELECT body FROM tzdocs WHERE ts >= '2026-01-01 00:30:00'
+Q SELECT body FROM mv_utc ORDER BY body
+Q SET TimeZone = 'Asia/Tokyo'
+Q CREATE MATERIALIZED VIEW mv_tokyo AS SELECT body FROM tzdocs WHERE ts >= '2026-01-01 00:30:00'
+Q SELECT body FROM mv_tokyo ORDER BY body
+Q INSERT INTO tzdocs VALUES (3, '2026-01-01 02:00:00+00', 'x-2')
+Q REFRESH MATERIALIZED VIEW mv_utc
+Q SELECT body FROM mv_utc ORDER BY body
+Q SET TimeZone = 'UTC'
+Q REFRESH MATERIALIZED VIEW mv_tokyo
+Q SELECT body FROM mv_tokyo ORDER BY body

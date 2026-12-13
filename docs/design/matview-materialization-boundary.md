@@ -573,8 +573,8 @@ Issue #3703 の手順へ次の順で接続する。
 | ---- | ---- | -------------- | ---------- |
 | `row_security = off` | 実行者の文脈だけに効く。RLS 有効の表を自分で実体化する実行者は `42501` で、定義・印・他テナントの実体は残らない。他テナントの実体は off でも on でも同じで、各自のポリシーで絞られた行になる | `row_security_off_of_the_executor_*`・`other_tenants_rls_*` | 不要の見立て（オーナー判断: #3632） |
 | 文の期限 | 実行者の評価だけが `57014` で、定義・印は残らず、REFRESH は旧実体のまま。期限切れのスレッドでジョブを流しても他テナントの実体は期限なしと一致する | `statement_deadline_of_the_executor_*` | 不要の見立て（オーナー判断: #3632） |
-| `TimeZone`（TZ 無しの時刻リテラルの束縛） | 実行者の文脈だけが実行者の TimeZone で評価され、他文脈は UTC のまま評価される。同じ本文でも実行者と他テナントで束縛が食い違う（CREATE・REFRESH とも） | `time_zone_of_the_executor_*` | 要検討: 印の TimeZone での束縛（オーナー判断: #3632） |
-| 実行者の thread-local を持つスレッドでジョブが走る場合 | 公開 API から作れず未観測。本番は無スコープの専用スレッドで回す。コードの読み取りのみ | なし | 修正候補: ジョブ本体で `RowSecurityScope`・`SessionTimeZoneScope` を張る（#3632） |
+| `TimeZone`（TZ 無しの時刻リテラルの束縛） | 実行者の文脈だけが実行者の TimeZone で評価され、他文脈は UTC のまま評価される。同じ本文でも実行者と他テナントで束縛が食い違う（CREATE・REFRESH とも） | `time_zone_of_the_executor_*` | PG17 照合で差あり（下の #4313 の記録）。TimeZone の意味論はオーナー判断待ち（#4313） |
+| 実行者の thread-local を持つスレッドでジョブが走る場合 | 公開 API から作れず未観測。本番は無スコープの専用スレッドで回す。コードの読み取りのみ | なし | 原因は実測で確定（下の #4313 の記録）。スコープを張る修正は TimeZone の意味論の判断後（#4313） |
 
 - 受け皿はすべて #3632。修正と実行境界の設計は本 Issue の対象外
 
@@ -588,3 +588,12 @@ Issue #3703 の手順へ次の順で接続する。
 - 変わる挙動: 他テナントの CREATE・REFRESH で `populated` が真でも、実行者が初回待ち・初回失敗なら `55000` ではなく `0A000`。
 - テスト: `core/matview_concurrently_state_tests.rs`（他テナントの世界を変えても応答が一致、判定順、共有 DDL の受容差）。
 - PG17 照合: `scripts/pg17_compare/matview_concurrently/prerequisite_order.scn` を `postgres:17.11` で照合し SAME（未実体化＋索引なしが `0A000`、実体化済み＋索引なしが `55000`）。ハーネスは単一テナントなので、多テナントの差はエンジンのテストが受け持つ。
+
+## 実装の記録（Issue #4313: ジョブの評価区間のスコープ）
+
+- 状態: 実測と PG17 照合まで。本番コードの変更なし。ジョブ本体でスコープを張る修正は、下の差についてオーナーの判断を得てから行う
+- 原因の実測: `crates/engine/src/core/matview_job_tests.rs` の `job_binds_literals_by_the_thread_local_not_by_the_mark`。印を Tokyo にしても、スコープの無いスレッドで流したジョブの実体は UTC 束縛の 1 行（`bob-1`）。同じ印を `SessionTimeZoneScope` を張ったスレッドで流すと 2 行（`bob-0`・`bob-1`）になる。TZ 無しの時刻リテラルの束縛は thread-local を読み、ジョブは印の TimeZone を評価用セッションへ写すだけで束縛には届いていない。実行者の thread-local が他文脈へ届くことも同じテストで確認した。`row_security` の thread-local がジョブの読み取りに効くかは、ポリシーを持つ世界で未測定
+- PG17 照合: `scripts/pg17_compare/matview_time_zone/create_and_refresh.scn`（`postgres:17`・17.12）。基表の ts は 00:00Z・01:00Z、本文は `ts >= '2026-01-01 00:30:00'`。UTC で CREATE すると `x-1`、Tokyo で CREATE すると `x-0`・`x-1`。ここまでは本リポと一致する
+- 差: 行を足したあとの REFRESH。PG17 は REFRESH したセッションの TimeZone を束縛に使わず、CREATE 時の TimeZone で固定する（UTC で CREATE した mv を Tokyo で REFRESH しても `x-1`・`x-2`）。本リポは REFRESH を実行した文脈を実行者の TimeZone で束縛し直す（`x-0`・`x-1`・`x-2`）。#4313 の受入基準の前提（REFRESH のセッションの TimeZone が効く）とは逆の結果で、実装には入っていない
+- オーナーへの選択肢: (1) PG17 に寄せる。CREATE 時の TimeZone を定義側へ持たせ、全文脈・全 REFRESH をそれで束縛する（2 節の「定義へ持たせない」決定を覆す）。(2) 他文脈を印の TimeZone で束縛する（本 Issue の提案。REFRESH は PG17 と違うまま）。(3) 現状維持（他文脈は UTC。意図的な差）。(2)(3) とは独立に、ジョブの評価区間で `RowSecurityScope` と `SessionTimeZoneScope` を張り、実行者の thread-local の残りを断つ修正を足せる
+- 受け皿の番号の付け替えは #4317 の範囲
