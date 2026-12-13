@@ -3890,3 +3890,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計記録: `docs/design/matview-materialization-boundary.md` の 4 節と末尾の記録。PG17 照合シナリオ `scripts/pg17_compare/matview_concurrently/`（SAME）
 - 依存・CI の変更: なし
 - 対象外: Tx 内の REFRESH の受理（#3703）。
+
+### Issue #4327: `tracked: #3533` の注記を子 Issue へ仕分け、Tx 固有でない拒否を #3534 へ移す
+
+- 変更: `crates/` の `tracked: #3533` の注記 214 行を、拒否する形に対応する open の子 Issue（#3703・#4329・#4332〜#4341・#4343〜#4347・#4350・#4354）へ付け替えた。受け皿が複数ある行は 1 行に併記する（書式は `docs/design/rejection-pin-annotation.md` の D2）。行別注記は行ごとに付け替え、fn 直前の注記は関数内の行の和にした。挙動・アサーションは変えていない
+- #3534 へ移した形（autocommit でも同じ拒否であることをテストで確認済み）: `ALTER COLUMN TYPE` を含む複数アクション、matview・列別名つきビューを元にする `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`、`CREATE POLICY ... TO <名前付きロール>`、ビューを使う部分クエリの結合 DML の行列。新規テスト `sql3971_txn_joined_dml_view_source::matview_and_aliased_view_sources_are_rejected_in_autocommit_too` を足した
+- 設計記録: `docs/design/row-security-policy-composition.md` の `TO` 句の記述と実装の差は PR 本文に記録した（記録の更新は別 Issue）
+- 依存・CI の変更: なし
+- 対象外: 各形の受理（付け替え先の各子 Issue）。#3534 本文への追記（オーナー承認を経て行う）。
