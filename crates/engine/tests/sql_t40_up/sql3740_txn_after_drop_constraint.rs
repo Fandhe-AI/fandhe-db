@@ -416,7 +416,7 @@ fn drop_constraint_if_exists_cascade_restrict_are_rejected_like_autocommit() {
 }
 
 // FETCH は DDL を積んだ Tx で固定文言の `0A000`（受け皿 #3533）。印の有無の検出にだけ使う。
-// tracked: #3533
+// tracked: #4337
 #[test]
 fn missing_constraint_failure_leaves_no_ddl_mark_after_rollback_to() {
     let (core, _g) = setup("sql3740-missing");

@@ -521,7 +521,7 @@ fn failed_statement_marks_tx_failed_and_keeps_only_earlier_statements() {
 /// 残る拒否（RENAME を積んだ `removed` の Tx・SCHEMA 配下の DDL・マテビュー）は、対象が他テナントの表・誰も持たない表・
 /// 名前の違う表のどれでも、SQLSTATE も文言も同じ（`to_string()`）。DROP CONSTRAINT を積んだ Tx でも同じ。
 // RENAME を積んだ Tx の非 DDL 文の拒否（受け皿 #3693）。
-// tracked: #3533
+// tracked: #4336
 #[test]
 fn remaining_rejections_do_not_depend_on_the_target() {
     let templates = [
@@ -1568,7 +1568,7 @@ fn routine_calls_after_drop_constraint_are_gated_not_stale() {
 /// 依存するビュー・matview があっても拒否されない。外した後のビュー・matview の読み取りは、DDL を積んだ Tx では固定文言の
 /// `0A000`（受け皿 #3533。DROP を先に確定させた世界は 2 行を返すので過剰な拒否で、古い行は返らない）で、存在しない名前は
 /// DROP を先に確定させた世界と同じ `42P01`。
-// tracked: #3533
+// tracked: #4336
 #[test]
 fn drop_constraint_with_dependent_views_matches_autocommit() {
     const VIEW: &str = "CREATE VIEW vw AS SELECT id, count(*) AS c FROM t GROUP BY id";

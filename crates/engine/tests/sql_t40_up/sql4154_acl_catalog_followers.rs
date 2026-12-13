@@ -129,7 +129,7 @@ fn losing_access_rejects_with_42501_and_gaining_accepts() {
 }
 
 /// `SET ROLE`・`RESET ROLE` は未対応（#3533）のまま（固定文言の `0A000`）。剥奪の後に古いメンバーシップで切り替えない。
-// tracked: #3533
+// tracked: #4354
 #[test]
 fn set_role_stays_closed_after_role_and_owner_ddl() {
     let (core, _g) = world("sql4154-setrole", false);
@@ -154,7 +154,7 @@ fn set_role_stays_closed_after_role_and_owner_ddl() {
 }
 
 /// 他の種別・DDL との混在と、結合 DML・データ変更 CTE・カーソルは固定文言の `0A000` で閉じたまま。
-// tracked: #3533
+// tracked: #4345, #4346
 #[test]
 fn mixtures_and_unlisted_forms_stay_closed() {
     let mixes: &[&[&str]] = &[

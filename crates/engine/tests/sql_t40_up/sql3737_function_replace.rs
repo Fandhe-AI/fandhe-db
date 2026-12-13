@@ -90,7 +90,7 @@ fn replace_then_ddl_fires_only_the_new_body() {
 
 /// 2: DDL → 置換は固定文言の `0A000` で、Tx は `Failed`。続く文は `25P02`。簡易・拡張クエリで同じ。DDL の前の置換と
 /// 後の置換を挟んだ形（置換 → DDL → 置換）も同じ拒否。
-// tracked: #3533
+// tracked: #4350
 #[test]
 fn replace_after_ddl_is_rejected_with_a_fixed_text_and_fails_the_tx() {
     let mut texts = Vec::new();
@@ -425,7 +425,7 @@ fn replace_privileges_match_a_tx_without_ddl() {
 /// 7: DROP FUNCTION の後の UPDATE・DELETE は、置換の有無にかかわらず固定文言の `0A000`（権限・ポリシー・ロール・トリガの
 /// DDL と同じ。`sql3737_boundary_texts.rs` の `statements_after_trigger_privilege_role_and_schema_ddl_stay_closed` は
 /// CREATE TRIGGER・GRANT・CREATE ROLE・CREATE SCHEMA を固定する）。
-// tracked: #3533
+// tracked: #4350
 #[test]
 fn drop_function_keeps_following_dml_closed() {
     let want = "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";

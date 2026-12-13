@@ -355,7 +355,7 @@ fn committed_table_without_grant_is_denied_for_acl_subject() {
 }
 
 /// DDL の後の `SET ROLE` は、表の DDL の後でも固定文言の `0A000`（Tx は `Failed`）。運用者相当の主体でも同じ。
-// tracked: #3533
+// tracked: #4354
 #[test]
 fn set_role_after_table_ddl_is_rejected_with_a_fixed_message() {
     let (core, _g) = world("sql3724-set-role-after-ddl");

@@ -82,7 +82,7 @@ fn seed(stream: &mut std::net::TcpStream) {
 }
 
 /// psql 形（文末 `;`）の明示 Tx で、各文のコマンドタグが autocommit と同じで、COMMIT で確定する。
-// tracked: #3533, #3703
+// tracked: #3703, #4340
 #[test]
 fn psql_style_transaction_tags_and_commit() {
     let (core, _guard) = new_core();
@@ -176,7 +176,7 @@ fn implicit_transaction_is_atomic() {
 }
 
 /// 未対応の形（同じ Tx で表の DDL を積んだ後の CREATE）は `0A000` で、Tx は失敗状態になり ROLLBACK で戻る。
-// tracked: #3533
+// tracked: #4340
 #[test]
 fn create_after_table_ddl_is_rejected_with_0a000() {
     let (core, _guard) = new_core();

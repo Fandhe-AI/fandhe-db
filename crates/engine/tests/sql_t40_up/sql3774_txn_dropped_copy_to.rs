@@ -596,7 +596,7 @@ const REJECT: &str =
 
 /// `removed`（`ALTER TABLE ... RENAME TO`）・SCHEMA 配下の DROP・SCHEMA の DDL の後の `COPY TO` は固定文言の `0A000` で
 /// `Failed`。文言は対象の表が有る場合と無い場合で一致する（名前・存在を含めない）。
-// tracked: #3533
+// tracked: #4335, #4338
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
@@ -637,7 +637,7 @@ fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
 }
 
 /// 権限の DDL（guarded）の後の `COPY TO` は拒否のまま。
-// tracked: #3533
+// tracked: #4346
 #[test]
 fn guarded_ddl_keeps_copy_to_rejected() {
     let (core, _g) = new_core("sql3774-guarded");

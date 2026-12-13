@@ -1031,7 +1031,7 @@ fn portal_bound_under_dropped_state_is_rejected_after_rollback_to() {
 
 /// DECLARE 済みカーソルの FETCH は、DROP の前に宣言しても後に宣言しても、DDL を積んだ Tx に共通の固定文言で拒否され、
 /// DROP を積まない世界では受理される。拒否は fail-closed 側で、行は何も返らない。
-// tracked: #3533
+// tracked: #4337
 #[test]
 fn cursor_fetch_after_drop_constraint_is_rejected_by_the_ddl_gate() {
     use Step::*;

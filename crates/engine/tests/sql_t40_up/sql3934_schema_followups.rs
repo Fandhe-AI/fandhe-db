@@ -295,7 +295,7 @@ fn ctas_after_grant(core: &EngineCore, grant: &str, target: &str, ext: bool) -> 
 
 /// 同じ Tx の `GRANT`（表権限・SCHEMA の USAGE・CREATE）の後の CTAS は、作成先（public・SCHEMA 配下）と入口を問わず
 /// 固定文言で閉じ、Tx は Failed になり、表・台帳が残らない。文言に名前・内部キーを含まない。
-// tracked: #3533
+// tracked: #4347
 #[test]
 fn ctas_after_grant_is_closed_with_the_fixed_message() {
     let (core, _g) = grant_world("sql3934-grant", false);

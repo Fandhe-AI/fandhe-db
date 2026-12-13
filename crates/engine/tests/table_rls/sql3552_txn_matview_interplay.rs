@@ -126,7 +126,7 @@ fn autocommit_code(ddl: &str) -> &'static str {
 
 const MV: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
 
-// tracked: #3533
+// tracked: #4340
 #[test]
 fn create_matview_after_rename_or_alter_type_is_rejected_with_0a000() {
     for ddl in [

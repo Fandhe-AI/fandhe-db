@@ -721,7 +721,7 @@ fn triggers_for_other_events_do_not_block_update_from() {
     }
 }
 
-// tracked: #3533
+// tracked: #4333
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {

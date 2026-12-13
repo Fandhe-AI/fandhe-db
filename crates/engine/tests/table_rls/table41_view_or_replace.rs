@@ -643,7 +643,7 @@ fn ddl_permission_gate_precedes_compatibility_check() {
 /// Issue #3554: 明示 Tx 内の `CREATE OR REPLACE VIEW` は共有 write txn に積まれ、ROLLBACK で旧定義のまま、
 /// COMMIT で新定義になる。DDL を積んだ後の置換は確定済みカタログの検査が write txn と食い違いうるため
 /// `0A000`（fail-closed）。
-// tracked: #3533
+// tracked: #4339
 #[test]
 fn replace_inside_explicit_transaction_commits_or_rolls_back() {
     let (core, _g) = open_core("t41r-txn");
