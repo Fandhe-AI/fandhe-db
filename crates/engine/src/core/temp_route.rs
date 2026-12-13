@@ -1630,7 +1630,9 @@ impl EngineCore {
                 use crate::sql::privilege_gate::read::{classify, ReadRequirement};
                 if matches!(
                     classify(parsed.borrow()),
-                    ReadRequirement::Select | ReadRequirement::SelectPrecise
+                    ReadRequirement::Select
+                        | ReadRequirement::SelectPrecise
+                        | ReadRequirement::SelectForUpdate
                 ) {
                     Self::check_relations_not_recreated(prepared, begin, latest)?;
                 }

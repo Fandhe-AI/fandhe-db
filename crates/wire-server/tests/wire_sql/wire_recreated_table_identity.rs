@@ -12,7 +12,7 @@ use crate::common;
 use crate::temp_db;
 use crate::wire_schema_usage_extended::{
     bind_named_portal, bound_session, describe_named, execute_portal, expect_error_at, kinds,
-    parse_named, setup, simple,
+    parse_named, read_until_ready, setup, simple,
 };
 
 use std::sync::Arc;
@@ -181,4 +181,64 @@ fn wire_autocommit_describe_follows_the_checked_table() {
     recreate_w(&core, "DOUBLE PRECISION", false);
     let described = describe_named(&mut a, "stmt");
     expect_error_at("describe without grant", &described, b"EZ", "42501");
+}
+
+/// 行ロック句つき SELECT も作り直しを拒否する。権限は SELECT に加えて UPDATE を付け直す。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+#[test]
+fn wire_explicit_txn_rejects_recreated_table_for_locking_select() {
+    for (label, sql) in [
+        ("update", "SELECT n FROM w FOR UPDATE"),
+        ("share", "SELECT n FROM w FOR SHARE SKIP LOCKED"),
+    ] {
+        for step in ["describe", "bind", "execute"] {
+            let (addr, _guard, core) = serve(&format!("wire-recreated-lock-{label}-{step}"));
+            let mut owner = bound_session(OWNER, true);
+            setup(&core, TENANT, &mut owner, "GRANT UPDATE ON w TO alice");
+            let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+            assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec(), "begin");
+            assert_eq!(kinds(&parse_named(&mut a, "stmt", sql)), b"1Z".to_vec());
+            if step == "execute" {
+                assert_eq!(
+                    kinds(&bind_named_portal(&mut a, "old", "stmt")),
+                    b"2Z".to_vec()
+                );
+            }
+            setup(&core, TENANT, &mut owner, "REVOKE UPDATE ON w FROM alice");
+            recreate_w(&core, "DOUBLE PRECISION", true);
+            setup(&core, TENANT, &mut owner, "GRANT UPDATE ON w TO alice");
+            let replies = match step {
+                "describe" => describe_named(&mut a, "stmt"),
+                "bind" => bind_named_portal(&mut a, "p", "stmt"),
+                _ => execute_portal(&mut a, "old"),
+            };
+            expect_error_at(step, &replies, b"EZ", "0A000");
+            let _ = simple(&mut a, "ROLLBACK");
+        }
+    }
+}
+
+/// Bind の結果形式の指定が列数と合わなくても、作り直しの検出（0A000）が先に返る。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 同じ名前の作り直し（Issue #3576）。作り直された表は別の表として固定文言の 0A000 で拒否する
+#[test]
+fn wire_bind_reports_recreation_before_result_format_errors() {
+    let (addr, _guard, core) = serve("wire-recreated-bind-formats");
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec(), "begin");
+    assert_eq!(kinds(&parse_named(&mut a, "stmt", SQL)), b"1Z".to_vec());
+    recreate_w(&core, "DOUBLE PRECISION", true);
+    let mut body = Vec::new();
+    body.extend_from_slice(b"p\0stmt\0");
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&2i16.to_be_bytes());
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&1i16.to_be_bytes());
+    send_length_prefixed_message(&mut a, b'B', &body);
+    send_length_prefixed_message(&mut a, b'S', &[]);
+    let replies = read_until_ready(&mut a);
+    expect_error_at("bind formats", &replies, b"EZ", "0A000");
+    let _ = simple(&mut a, "ROLLBACK");
 }
