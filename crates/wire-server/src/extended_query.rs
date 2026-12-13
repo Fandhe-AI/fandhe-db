@@ -1789,6 +1789,15 @@ fn handle_describe_body(
                         .describe_prepared_in_txn(session, txn, prepared)
                         .map_err(HandlerError::Sql)?
                 }
+                // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、再解決・権限・列の導出を
+                // 1 つの最新スナップショットで行う。
+                PreparedStatement::Parsed { prepared, .. }
+                    if EngineCore::prepared_reads_latest_catalog(prepared) =>
+                {
+                    engine
+                        .describe_prepared_in_txn(session, txn, prepared)
+                        .map_err(HandlerError::Sql)?
+                }
                 // WIRE-15・TASK-218: `describe_parsed_in_txn` へ切り替え、
                 // `ParsedSql::Cursor(CursorStatement::Fetch { .. })` に限り
                 // `txn` が保持する開いているカーソルの列メタデータを返す

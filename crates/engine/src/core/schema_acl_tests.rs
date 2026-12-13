@@ -1358,3 +1358,172 @@ fn cursor_describe_rechecks_table_select_like_bind() {
         ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
     }
 }
+
+/// `USING PLAN` の準備済み文を Parse した後に `s.v`（`public.v` の前に見える）が現れる形の下準備。
+/// Parse 時は `public.v`（`n BIGINT`）に解決し、公告列は BIGINT。alice の `search_path` は `s, public`。
+fn plan_describe_fixture(
+    tag: &str,
+    sql: &str,
+) -> (
+    EngineCore,
+    CleanupGuard,
+    SessionState,
+    SessionState,
+    super::PreparedSql,
+) {
+    let (core, g, mut o, mut a) = fixture(tag);
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    ok(
+        &core,
+        "t1",
+        &mut o,
+        "CREATE TABLE public.v (embedding VECTOR(2), n BIGINT)",
+    );
+    ok(&core, "t1", &mut o, "GRANT SELECT ON public.v TO alice");
+    ok(&core, "t1", &mut a, "SET search_path = s, public");
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code()));
+    (core, g, o, a, prepared)
+}
+
+/// `s.v` を指定の列の型で作り直し、alice へ SELECT を付与する。
+fn recreate_sv(core: &EngineCore, o: &mut SessionState, ty: &str) {
+    ok(core, "t1", o, "DROP TABLE IF EXISTS s.v");
+    ok(
+        core,
+        "t1",
+        o,
+        &format!("CREATE TABLE s.v (embedding VECTOR(2), n {ty})"),
+    );
+    ok(core, "t1", o, "GRANT SELECT ON s.v TO alice");
+}
+
+const USING_PLAN_V: &str = "SELECT n FROM v USING PLAN('q') LIMIT 5";
+
+/// 互換性確認（`refresh_prepared_snap`）は、渡されたスナップショットの列と公告列を比べる（Issue #3565）。
+/// 渡した後に表が作り直されても、渡したスナップショットで互換なら通り、非互換なら `0A000`（互換性を確かめていない
+/// 列を通さない）。最新の定義と比べると両方向とも逆になる。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn refresh_compat_check_uses_passed_snapshot() {
+    let (core, _g, mut o, a, prepared) = plan_describe_fixture("sacl_refresh_snap", USING_PLAN_V);
+    // (i) 渡したスナップショットでは互換（BIGINT）、最新では非互換（TEXT）。
+    recreate_sv(&core, &mut o, "BIGINT");
+    let snap = core.begin_read_txn().expect("snapshot");
+    recreate_sv(&core, &mut o, "TEXT");
+    let refreshed = core
+        .refresh_prepared_snap(&a, &prepared, Some(&snap))
+        .unwrap_or_else(|e| panic!("compatible at the passed snapshot {} {e}", e.wire_code()));
+    assert!(refreshed.is_some(), "re-resolved to s.v");
+    // (ii) 渡したスナップショットでは非互換（TEXT）、最新では互換（BIGINT）。
+    recreate_sv(&core, &mut o, "TEXT");
+    let snap = core.begin_read_txn().expect("snapshot");
+    recreate_sv(&core, &mut o, "BIGINT");
+    let err = core
+        .refresh_prepared_snap(&a, &prepared, Some(&snap))
+        .expect_err("incompatible at the passed snapshot");
+    assert_eq!(err.wire_code(), "0A000");
+}
+
+/// Describe(S) は、再解決・互換性確認・列の導出を入口が開く 1 つの最新スナップショットで行う（Issue #3565）。
+/// 再解決の後に表定義が変わる形で、(i) スナップショットで互換なら、その列（BIGINT）を返す。(ii) スナップショットで
+/// 非互換なら、互換性を確かめていない列（TEXT）を返さず `0A000`。陰性対照として、自前で最新を開く公開入口は
+/// 最新の定義に従う。`Idle` と writer 取得前の明示 Tx の両方で固定する。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn describe_shares_one_snapshot_from_refresh_to_columns() {
+    let (core, _g, mut o, mut a, prepared) =
+        plan_describe_fixture("sacl_describe_one_snap", USING_PLAN_V);
+    for in_txn in [false, true] {
+        let mut txn = core.new_session_transaction();
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+                .expect("begin");
+        }
+        let at = |snap: &redb::ReadTransaction| {
+            core.describe_prepared_in_txn_at(&a, &txn, &prepared, Some(snap), &mut |_| {})
+        };
+        // (i) スナップショットでは互換、最新では非互換。
+        recreate_sv(&core, &mut o, "BIGINT");
+        let snap = core.begin_read_txn().expect("snapshot");
+        recreate_sv(&core, &mut o, "TEXT");
+        let shown = format!(
+            "{:?}",
+            at(&snap)
+                .unwrap_or_else(|e| panic!("in_txn={in_txn}: (i) {} {e}", e.wire_code()))
+                .expect("columns")
+        );
+        assert!(
+            shown.contains("BigInt") && !shown.contains("Text"),
+            "in_txn={in_txn}: {shown}"
+        );
+        let err = core
+            .describe_prepared_in_txn(&a, &txn, &prepared)
+            .expect_err("latest is incompatible");
+        assert_eq!(err.wire_code(), "0A000", "in_txn={in_txn}: (i) latest");
+        // (ii) スナップショットでは非互換、最新では互換。
+        recreate_sv(&core, &mut o, "TEXT");
+        let snap = core.begin_read_txn().expect("snapshot");
+        recreate_sv(&core, &mut o, "BIGINT");
+        let err = at(&snap).expect_err("incompatible at the snapshot");
+        assert_eq!(err.wire_code(), "0A000", "in_txn={in_txn}: (ii)");
+        let shown = format!(
+            "{:?}",
+            core.describe_prepared_in_txn(&a, &txn, &prepared)
+                .unwrap_or_else(|e| panic!("in_txn={in_txn}: (ii) latest {} {e}", e.wire_code()))
+                .expect("columns")
+        );
+        assert!(shown.contains("BigInt"), "in_txn={in_txn}: {shown}");
+        ok(&core, "t1", &mut o, "DROP TABLE s.v");
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+                .expect("rollback");
+        }
+    }
+}
+
+/// 静的な `EXPLAIN` の Describe(S) も、再解決と権限の判定を入口が開く 1 つの最新スナップショットで行う
+/// （Issue #3565）。スナップショットに `s.v` が無ければ `public.v`（SELECT あり）に解決して通り、最新で作られた
+/// SELECT の無い `s.v` には解決しない。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn static_explain_describe_reads_one_snapshot() {
+    let (core, _g, mut o, mut a, prepared) =
+        plan_describe_fixture("sacl_explain_one_snap", "EXPLAIN SELECT n FROM v");
+    for in_txn in [false, true] {
+        let mut txn = core.new_session_transaction();
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+                .expect("begin");
+        }
+        let snap = core.begin_read_txn().expect("snapshot");
+        // 最新では alice に SELECT の無い `s.v` が `public.v` の前に現れる。
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "CREATE TABLE s.v (embedding VECTOR(2), n BIGINT)",
+        );
+        let shown = format!(
+            "{:?}",
+            core.describe_prepared_in_txn_at(&a, &txn, &prepared, Some(&snap), &mut |_| {})
+                .unwrap_or_else(|e| panic!("in_txn={in_txn}: at snapshot {} {e}", e.wire_code()))
+                .expect("columns")
+        );
+        assert!(shown.contains("QUERY PLAN"), "in_txn={in_txn}: {shown}");
+        let err = core
+            .describe_prepared_in_txn(&a, &txn, &prepared)
+            .expect_err("no select on s.v at latest");
+        assert_eq!(err.wire_code(), "42501", "in_txn={in_txn}: latest");
+        ok(&core, "t1", &mut o, "DROP TABLE s.v");
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+                .expect("rollback");
+        }
+    }
+}

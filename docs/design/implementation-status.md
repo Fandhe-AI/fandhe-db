@@ -3824,6 +3824,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 観察: `src/` の圧縮後サイズは 30 日前 6.07MB → 15 日前 6.86MB → 現在 7.11MB と伸びており、数か月で再び閾値に届きうる。
 - 対象外: `src/` 内のテスト専用ファイル（圧縮後約 0.7MB）は外さない。理由: 名前での除外は `#[cfg(test)]` 以外の経路を誤って外す恐れがあり、検証ビルドが既定 feature しか見ないため検出できない。crates.io への上限引き上げの申請・クレートの分割はオーナー判断で、受け皿の Issue は未起票（起票は承認を待つ）。
 
+**Issue #3565（fix(engine): USING PLAN・静的な EXPLAIN の Describe(S) で最新のスナップショットを 1 回だけ開く。親 #3563）**: 依存の追加・更新・`unsafe`・公開 API の破壊的変更なし。追加した公開 API は `EngineCore::prepared_reads_latest_catalog`（`acl_snapshot_for` が `None` を返す文の判定。内部の述語 `runs_on_latest_catalog` へ一本化）。`refresh_prepared_src_view` の互換性確認は、最新クラスの文では渡された読み取り元を列の導出（`latest_snap`）にも使う。`describe_prepared_in_txn_observed` は最新のスナップショットを注入できる `describe_prepared_in_txn_at` へ分けた。wire-server の `handle_describe_body` は、これらの文では `refresh_prepared_in_txn` を別に呼ばず `describe_prepared_in_txn` だけを呼ぶ。テストは engine の `core/schema_acl_tests.rs`（`refresh_compat_check_uses_passed_snapshot`・`describe_shares_one_snapshot_from_refresh_to_columns`・`static_explain_describe_reads_one_snapshot`）と wire-server の `wire_latest_catalog_statements_describe_after_reresolution`。残る差は [schema-tenant-namespace.md](schema-tenant-namespace.md) の「判定の時点（Issue #3561）」の「残る差」（#3563）。
+
 ### Issue #3576: 同じ名前で作り直された表を別の表として識別する（SQL-40 のポインタ）
 
 - 内容: 準備済み文の Bind の内側（自動コミット）と、明示 Tx の `BEGIN` 時点と最新の比較で、#3581 の定義の版を使って作り直しを検知し、固定文言の `0A000` で公開前に拒否する（`check_prepared_relation_identity_at_bind`・`check_prepared_acl_by_point` の末尾）。portal の同一性の等価（Execute の照合）は変えない。設計: `schema-tenant-namespace.md`「同じ名前の作り直し（Issue #3576）」。依存・`unsafe`・CI 構成の変更なし。

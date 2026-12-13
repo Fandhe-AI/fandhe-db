@@ -7870,13 +7870,20 @@ impl EngineCore {
                         Some(w),
                     )
                 }
-                _ => self.describe_parsed_in_session_snap(
+                // 最新のカタログで列を導く文は、呼び出し側が開いた同じスナップショットで導く（`path_src`）。
+                _ => self.describe_parsed_in_session_src(
                     session,
                     &reparsed.dummy_parsed,
                     &reparsed.literal_skip,
                     &reparsed.where_equality_dummy_flags,
                     &self.result_limits,
                     read_snap,
+                    if Self::runs_on_latest_catalog(&reparsed.dummy_parsed) {
+                        read_snap
+                    } else {
+                        None
+                    },
+                    None,
                 ),
             },
         };
@@ -9947,15 +9954,29 @@ impl EngineCore {
         parsed: &ParsedSql,
         read_snap: Option<&'a redb::ReadTransaction>,
     ) -> Option<&'a redb::ReadTransaction> {
+        if Self::runs_on_latest_catalog(parsed) {
+            None
+        } else {
+            read_snap
+        }
+    }
+
+    /// 最新の確定済みカタログで権限を判定・実行する文か（静的な `EXPLAIN`・`USING PLAN` の SELECT。
+    /// [`Self::acl_snapshot_for`] が `None` を返す文と同じ）。
+    fn runs_on_latest_catalog(parsed: &ParsedSql) -> bool {
         use crate::sql::allowlist::Statement;
         let peeled = parsed.peel_session_route();
-        if Self::static_explain_runs_on_latest_catalog(peeled) {
-            return None;
-        }
-        match peeled {
-            ParsedSql::Statement(Statement::Select(s)) if s.using_plan().is_some() => None,
-            _ => read_snap,
-        }
+        Self::static_explain_runs_on_latest_catalog(peeled)
+            || matches!(
+                peeled,
+                ParsedSql::Statement(Statement::Select(s)) if s.using_plan().is_some()
+            )
+    }
+
+    /// 準備済み文が最新の確定済みカタログで判定・実行される文か（Issue #3565）。wire 層が、Describe(S) で
+    /// 再解決を別に呼ばず [`Self::describe_prepared_in_txn`] だけへ渡すかの判定に使う。
+    pub fn prepared_reads_latest_catalog(prepared: &PreparedSql) -> bool {
+        Self::runs_on_latest_catalog(&prepared.dummy_parsed)
     }
 
     /// [`Self::acl_snapshot_for`] の 3 状態版。静的な EXPLAIN・`USING PLAN` では `Snapshot` を `Latest` へ、
@@ -14358,6 +14379,21 @@ impl EngineCore {
         observe: &mut dyn FnMut(&PreparedSql),
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
+        self.describe_prepared_in_txn_at(session, txn, prepared, None, observe)
+    }
+
+    /// [`Self::describe_prepared_in_txn_observed`] の本体。`injected_latest` が `Some` なら、最新の確定済み
+    /// スナップショットを自前で開かずそれを使う（Issue #3565。呼び出し元は上の入口と、再解決の後に表定義が
+    /// 変わる形を作る単体テストだけ）。`None` は入口が 1 回だけ開く。
+    pub(crate) fn describe_prepared_in_txn_at(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &PreparedSql,
+        injected_latest: Option<&redb::ReadTransaction>,
+        observe: &mut dyn FnMut(&PreparedSql),
+    ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
+    {
         let result = (|| {
             // Issue #3551: DDL 済みの Tx では、再解決・列の導出を write txn 上のスキーマ（重ね見）で行う。
             let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
@@ -14377,6 +14413,8 @@ impl EngineCore {
             let latest_own;
             let src = if reads_begin {
                 begin_snap
+            } else if injected_latest.is_some() {
+                injected_latest
             } else {
                 latest_own = self.begin_read_txn()?;
                 Some(&latest_own)
