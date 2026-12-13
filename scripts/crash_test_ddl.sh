@@ -18,7 +18,11 @@
 # の実行中の kill と、生成列の段（stage 5）の実行中の kill を、それぞれ run 全体で 1 度も観測しなければ失敗にする（空虚な成功の拒否）。判定単位を
 # 反復ごとにしないのは遅い runner での不安定化を避けるため（アサーションの弱体化ではない）。
 #
-# 使い方: scripts/crash_test_ddl.sh [セット数（既定 1）] [反復回数（既定 60）]
+# 生成列の段の狙い撃ち: 各セットの通常の反復の後に GEN_TARGET_REPS 回、SIGSTOP で止めた writer の最後の
+# 進行行が `STMT ... stage=5` のときだけ SIGKILL する反復を足す（1 文は 0.1ms 前後で、ランダム待機では
+# run 全体で 0 件になることがあるため）。止めるのは狙いを付けるためだけで、分類と判定は通常の反復と同じ。
+#
+# 使い方: scripts/crash_test_ddl.sh [セット数（既定 1）] [反復回数（既定 60。セットごとに狙い撃ちの反復を足す）]
 
 set -u
 
@@ -67,7 +71,48 @@ rm -rf "${SELF_DIR}"
 # 開始同期をここで取る（コールド runner での初回コミット遅延を見込んだ余裕）。
 WRITE_START_TIMEOUT_TENTHS=300
 
-total_iterations=$((SETS * ITERATIONS))
+# 生成列の段の狙い撃ちの反復数（セットごと）と、1 反復で止めて覗く回数の上限。上限に達したら
+# そのまま SIGKILL する（通常の反復と同じ扱い。stage 5 の観測 0 件の失敗判定は下で従来どおり行う）。
+GEN_TARGET_REPS=3
+GEN_TARGET_MAX_PEEKS=500
+# SIGSTOP が効いた（状態 T）ことの確認の上限（10ms 単位）。
+STOP_CONFIRM_TIMEOUT_HUNDREDTHS=100
+
+# writer を SIGSTOP で止め、停止を確かめる。止まらなければ非 0。
+stop_writer() {
+  local pid="$1" waited=0 state
+  kill -STOP "${pid}" 2>/dev/null || return 1
+  while [ "${waited}" -lt "${STOP_CONFIRM_TIMEOUT_HUNDREDTHS}" ]; do
+    state="$(ps -o stat= -p "${pid}" 2>/dev/null)"
+    case "${state}" in
+      T*) return 0 ;;
+      "") return 1 ;;
+    esac
+    sleep 0.01
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+# 止めた writer の最後の進行行が生成列の段の実行中（STMT ... stage=5）になるまで
+# 「止めて覗いて再開」を繰り返す。戻り時、writer は止まっている（SIGKILL は止まったプロセスにも効く）。
+aim_generated_stage() {
+  local pid="$1" peek=0 last
+  while [ "${peek}" -lt "${GEN_TARGET_MAX_PEEKS}" ]; do
+    stop_writer "${pid}" || return 1
+    last="$(tail -n 2 "${WRITE_LOG}" | grep -E '^(STMT step=[0-9]+ stage=[0-9]+|COMMITTED batch=[0-9]+ rows=[0-9]+)$' | tail -1)"
+    if [[ "${last}" =~ ^STMT\ step=[0-9]+\ stage=5$ ]]; then
+      return 0
+    fi
+    kill -CONT "${pid}" 2>/dev/null || return 1
+    sleep "0.00$((1 + RANDOM % 9))"
+    peek=$((peek + 1))
+  done
+  return 0
+}
+
+reps_per_set=$((ITERATIONS + GEN_TARGET_REPS))
+total_iterations=$((SETS * reps_per_set))
 completed=0
 # kill 位置の観測数（run 全体）。before/after は実行中の kill の結果（文の前/後）、by_stage は段別
 # （0 CREATE TABLE / 1 INSERT / 2 ALTER / 3 CREATE INDEX / 4 CREATE UNIQUE INDEX / 5 ADD COLUMN GENERATED / 6 DROP TABLE）。
@@ -91,8 +136,8 @@ for set_no in $(seq 1 "${SETS}"); do
 
   last_rows=0
 
-  for i in $(seq 1 "${ITERATIONS}"); do
-    echo "=== set ${set_no}/${SETS} iteration ${i}/${ITERATIONS} ==="
+  for i in $(seq 1 "${reps_per_set}"); do
+    echo "=== set ${set_no}/${SETS} iteration ${i}/${reps_per_set} ==="
 
     : > "${WRITE_LOG}"
     "${BIN}" write "${DB_PATH}" >>"${WRITE_LOG}" 2>&1 &
@@ -124,9 +169,18 @@ for set_no in $(seq 1 "${SETS}"); do
       exit 1
     fi
 
-    # コミット中に kill が当たる確率を上げるための短いランダム待機（10〜300ms）。
-    wait_ms=$((10 + RANDOM % 291))
-    sleep "0.$(printf '%03d' "${wait_ms}")"
+    if [ "${i}" -le "${ITERATIONS}" ]; then
+      # コミット中に kill が当たる確率を上げるための短いランダム待機（10〜300ms）。
+      wait_ms=$((10 + RANDOM % 291))
+      sleep "0.$(printf '%03d' "${wait_ms}")"
+    elif ! aim_generated_stage "${writer_pid}"; then
+      echo "ERROR: could not stop and inspect writer pid ${writer_pid} at set ${set_no} iteration ${i}" >&2
+      kill -9 "${writer_pid}" 2>/dev/null
+      wait "${writer_pid}" 2>/dev/null
+      rm -rf "${WORKDIR}"
+      trap - EXIT
+      exit 1
+    fi
 
     if ! kill -9 "${writer_pid}" 2>/dev/null; then
       echo "ERROR: kill -9 failed for writer pid ${writer_pid} at set ${set_no} iteration ${i} (writer may have already exited on its own); this iteration cannot verify SIGKILL crash resilience" >&2
@@ -257,4 +311,4 @@ if [ "${gen_inflight}" -le 0 ]; then
   exit 1
 fi
 
-echo "crash_test_ddl.sh: OK (${SETS} sets x ${ITERATIONS} iterations = ${completed} SIGKILL reps; in-flight kills ddl=${ddl_inflight} generated=${gen_inflight} before=${inflight_before} after=${inflight_after} by_stage=${inflight_by_stage[*]})"
+echo "crash_test_ddl.sh: OK (${SETS} sets x (${ITERATIONS} + ${GEN_TARGET_REPS} targeted) iterations = ${completed} SIGKILL reps; in-flight kills ddl=${ddl_inflight} generated=${gen_inflight} before=${inflight_before} after=${inflight_after} by_stage=${inflight_by_stage[*]})"
