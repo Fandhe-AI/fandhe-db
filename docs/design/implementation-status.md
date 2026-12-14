@@ -3904,6 +3904,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 付け替え先: TimeZone・thread-local は #4313、`populated` と `CONCURRENTLY` の SQLSTATE は #4314、有効性の状態の世代化は #4315、更新待ち・更新失敗の文脈の有効性と適格は #4316、Tx 内の REFRESH・DROP と `DROP TABLE/VIEW ... CASCADE` が matview に及ぶ形は #3703
 - 依存・`unsafe`・公開 API・CI 構成の変更なし
 - 対象外: #3632 の close は突合の後に行う。Tx 内の REFRESH・DROP・`DROP SCHEMA ... CASCADE` は #3703。spec（TABLE-42）の改訂の要否は spec リポ側で扱う。
+
 ## Issue #4330（DDL 済みの Tx の結合 DML・`MERGE`・ビュー書き込みと DROP・RENAME・作り直しの後の参照の PG17 実機照合。SQL-80・SQL-53・SQL-79・TABLE-43 のポインタ。親 #3533）
 
 - 変更: 照合シナリオ 5 ファイル（`scripts/pg17_compare/txn_ddl/` の `joined_dml_view_source`・`merge_after_ddl`・`view_write_after_ddl`・`drop_rename_recreate_refs`・`add_column_backfill`）と、`docs/design/explicit-transaction.md` の「PG17 との差」節（環境表・系統 5 の 2 行の解消・F5 の SQLSTATE の項目の解消・「後続の記録（#4330）」）
