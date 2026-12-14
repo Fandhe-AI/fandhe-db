@@ -113,7 +113,7 @@
       "source": "Fandhe-AI/agent-reference-skills",
       "sourceType": "github",
       "skillPath": "skills/make/SKILL.md",
-      "computedHash": "794c6b0b6c370d9f9cf69b6f1e51e495c920a27ff80d289be51fec47418d43d1"
+      "computedHash": "469e6f0ef76328ea5fc5260b35359033f1209ca5b788ef780bc6ad277e5ae5a1"
     },
     "nvidia-cuda": {
       "source": "Fandhe-AI/agent-reference-skills",
