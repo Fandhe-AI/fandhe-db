@@ -8,7 +8,7 @@
 //! - Tx 内の CREATE（`WITH NO DATA`・`IF NOT EXISTS`・存在する名前を含む全形）は、実行者が注入された全文脈を
 //!   包含しない構成では、明示 Tx（`BEGIN` 後の文）では writer の取得・名前の存在判定より前に固定の `42501` で拒否される
 //!   （#3629 の判断。暗黙 Tx は開始時に writer を取る既存の契約で、競合時は `55P03` が先。wire 側のテストが固定する）。
-//!   包含する構成では受理される。autocommit は main のまま成功し、扱いは #3632。
+//!   包含する構成では受理される。autocommit は分離した実行境界のまま成功する。
 //! - Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は main と同じ `0A000` のまま（受け皿 #3703）。構成によらない。
 //! - 同じ Tx で DDL を積んだ後の CREATE・SCHEMA 配下などの未対応の形も `0A000`（受け皿 #3533）。
 //!
@@ -548,7 +548,7 @@ fn every_create_form_in_a_transaction_is_accepted_or_rejected_by_inclusion() {
 }
 
 /// autocommit は別テナントの文脈を含む注入集合でも main と同じく成功し、文脈ごとの実体を作る
-/// （#3629 の拒否は Tx 内だけ。autocommit の扱いは #3632 で決める）。
+/// （#3629 の拒否は Tx 内だけ。autocommit は分離した実行境界のまま）。
 #[test]
 fn autocommit_with_cross_tenant_contexts_is_unchanged() {
     let (core, _g) = new_cross_tenant_core("s80-mv-auto-cross");
@@ -1270,7 +1270,7 @@ fn expiry_in_the_conversion_loop_of_a_create_is_detected() {
 }
 
 /// autocommit の CREATE・REFRESH の行数あたりの確認回数は、main と変わらない（変換区間の確認は Tx 内の CREATE
-/// だけ。autocommit の扱いは #3632）。
+/// だけ。autocommit は分離した実行境界のまま）。
 #[test]
 fn autocommit_check_count_per_row_is_unchanged_by_the_conversion_loop_check() {
     let (small, _g1) = new_core("s80-mv-conv-auto-small");

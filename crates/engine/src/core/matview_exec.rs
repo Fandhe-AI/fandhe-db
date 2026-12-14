@@ -157,7 +157,7 @@ impl EngineCore {
 
     /// 明示・暗黙 Tx の入口（`core/txn_matview_ddl.rs`）が、`CREATE MATERIALIZED VIEW`（
     /// `WITH NO DATA`・`IF NOT EXISTS` を含む全形）の実行前に、実体化対象の文脈を解決して認可する
-    /// （#3629 の判断。P0。autocommit は対象外で、判断は #3632）。対象のどの文脈についても、実行者が
+    /// （#3629 の判断。P0。autocommit は対象外。分離した実行境界で、#3632 で決定）。対象のどの文脈についても、実行者が
     /// その文脈の見える行をすべて見られる（同一テナントで可視性が包含される）場合に限り受理し、満たさなければ
     /// 固定文言の `42501` を返す。判定は注入された文脈の集合と実行者の値だけで決まり、文の対象名・存在・
     /// 本文・データに依存しないため、名前の有無で応答が変わらない。入口が名前の存在判定
@@ -551,7 +551,7 @@ impl EngineCore {
                 session,
                 &plan,
                 &def.columns,
-                // REFRESH は autocommit のみ（Tx 内の受理は #3632 の判断待ち）。確認は足さず main のまま。
+                // REFRESH は autocommit のみ（Tx 内の受理は #3703）。確認は足さず従来のまま。
                 EvalLimits {
                     cap,
                     interruptible: false,
@@ -642,7 +642,7 @@ impl EngineCore {
     ///
     /// `limits.interruptible` が真のとき、行値への変換ループで行ごとに期限・切断を確認する（Issue #3555）。
     /// 呼び出し元は `create_materialized_view_body`（Tx 内の CREATE のみ真）と
-    /// `execute_refresh_materialized_view`（常に偽）。autocommit は main の確認点のまま（扱いは #3632）。
+    /// `execute_refresh_materialized_view`（常に偽）。autocommit は従来の確認点のまま（#3632 で決定）。
     /// 検出した `57014`・`54000` は呼び出し元が Tx 内では文脈によらず伝播する。
     pub(super) fn eval_matview_body_for(
         &self,
