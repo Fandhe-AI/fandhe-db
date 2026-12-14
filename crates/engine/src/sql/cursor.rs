@@ -1034,6 +1034,9 @@ struct OpenCursor {
     /// 宣言時に取った再検査の記録（`WITH HOLD` のときだけ `Some`。ADR D4）。保持量は `bytes` に算入済み
     /// （`Box` の中身は `retained_bytes` が数え、ポインタ分は `bytes` 側で足す）。
     premise: Option<Box<crate::sql::cursor_recheck::HeldCursorPremise>>,
+    /// 未送信の行を wire 層の中断 portal に残している間 `true`（`WITH HOLD` の個体のみ。ADR D2）。
+    /// `true` の間の別の取得は `55000`。COMMIT による移動を越えて残る。
+    pending_portal_rows: bool,
 }
 
 /// 記録 1 件の課金量（保持バイト数に `Box` のポインタ分を足した値。ADR D5）。登録時の課金と、行の生成前の
@@ -1189,12 +1192,13 @@ impl CursorRegistry {
                 id,
                 hold,
                 premise: premise.map(Box::new),
+                pending_portal_rows: false,
             },
         );
         Ok(())
     }
 
-    /// 不在（`34000`）と NO SCROLL での後退走査（`55000`）の共通前段。`fetch`／`move_cursor` が
+    /// 不在（`34000`）→ 中断 portal に未送信の行がある個体（`55000`）→ NO SCROLL での後退走査（`55000`）の共通前段。`fetch`／`move_cursor` が
     /// 同一の判定順を共有する（拒否時は位置を変えない）。
     fn checked_cursor_mut(
         &mut self,
@@ -1206,6 +1210,9 @@ impl CursorRegistry {
             .cursors
             .get_mut(name)
             .ok_or_else(SqlSurfaceError::invalid_cursor_name)?;
+        if cursor.hold && cursor.pending_portal_rows {
+            return Err(SqlSurfaceError::CursorPendingInSuspendedPortal);
+        }
         if check_scroll
             && cursor.scroll != CursorScroll::Scroll
             && cursor.position.requires_backward_scan(direction)
@@ -1246,12 +1253,9 @@ impl CursorRegistry {
     /// `DECLARE` 時点で `max_result_rows` により cap 済みのため SQL 経路からは通常到達しない
     /// 多層防御）→ (4) 位置の更新と行の切り出し。エラー文言は固定で名前・件数を含めない。
     ///
-    /// 取得位置はエンジン実行の成功時点で進む（応答の送出確定を待たない）。これが
-    /// 安全なのは、wire 側で応答生成・送出に失敗した場合は必ず明示トランザクションが
-    /// `Failed` へ遷移（または切断で破棄）し、本レジストリごとカーソルが消える
-    /// ためで、行を飛ばした位置から次の `FETCH` が再開する経路は存在しない
-    /// （`wire-server::extended_query::execute_portal`・`simple_query` の応答失敗
-    /// 経路・`handshake::post_auth_loop` 参照）。
+    /// 取得位置はエンジン実行の成功時点で進む（応答の送出確定を待たない）。応答を届けられなかった
+    /// 個体は、wire 側が `SessionTransaction::close_abandoned_cursor` で id を指定して閉じる
+    /// （`WITH HOLD` は held 登録簿にも効く。`WITHOUT HOLD` は Tx の失敗とともに消える）。
     pub(crate) fn fetch(
         &mut self,
         name: &str,
@@ -1345,9 +1349,16 @@ impl CursorRegistry {
         }
     }
 
+    /// 識別子 `id` の `WITH HOLD` の個体に、中断 portal の未送信行の印を付け外しする。
+    /// `WITHOUT HOLD` と不在の `id` は何もしない。
+    pub(crate) fn set_pending_by_id(&mut self, id: u64, pending: bool) {
+        if let Some(c) = self.cursors.values_mut().find(|c| c.hold && c.id == id) {
+            c.pending_portal_rows = pending;
+        }
+    }
+
     /// 識別子 `id` の `WITH HOLD` の個体を閉じる。閉じたら `true`。
     /// `WITHOUT HOLD` と不在の `id` は何もせず `false`（同名の別個体も巻き込まない）。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn close_held_by_id(&mut self, id: u64) -> bool {
         let Some(name) = self
             .cursors
@@ -1368,7 +1379,6 @@ impl CursorRegistry {
 /// commit による移動の前後どちらでも漏れないよう、Tx 登録簿と held 登録簿の両方に効かせる。
 ///
 /// 前提: `id` は接続単位で一意（D1）。どちらかで閉じれば `true`。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn close_abandoned_cursor(
     txn: Option<&mut CursorRegistry>,
     held: &mut CursorRegistry,
@@ -2267,6 +2277,37 @@ mod tests {
         assert!(tx.cursor_id("w").is_some());
         assert!(held.cursor_id("w").is_none());
         assert!(!tx.close_held_by_id(u64::MAX));
+    }
+
+    #[test]
+    fn pending_mark_rejects_fetch_with_55000_and_keeps_position() {
+        let (mut tx, id) = suspended_hold();
+        tx.set_pending_by_id(id, true);
+        let err = tx.fwd("h", 1).unwrap_err();
+        assert_eq!(err.wire_code(), "55000");
+        assert!(matches!(
+            err,
+            SqlSurfaceError::CursorPendingInSuspendedPortal
+        ));
+        assert_eq!(tx.fwd("missing", 1).unwrap_err().wire_code(), "34000");
+        tx.set_pending_by_id(id, false);
+        let next = tx.fwd("h", 1).unwrap();
+        assert_eq!(next.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn pending_mark_survives_move_and_ignores_without_hold() {
+        let (mut tx, id) = suspended_hold();
+        tx.declare("w".into(), rows_result(2), CursorScroll::NoScroll)
+            .unwrap();
+        let wid = tx.cursor_id("w").unwrap();
+        tx.set_pending_by_id(id, true);
+        tx.set_pending_by_id(wid, true);
+        let mut held = CursorRegistry::new();
+        tx.move_held_into(&mut held);
+        assert_eq!(held.fwd("h", 1).unwrap_err().wire_code(), "55000");
+        assert_eq!(tx.fwd("w", 1).unwrap().rows.len(), 1);
+        assert!(held.close("h").is_ok(), "CLOSE ignores the mark");
     }
 
     #[test]

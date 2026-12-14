@@ -69,6 +69,7 @@ mod sql_create_table_named_unique_references;
 mod sql_cursor;
 mod sql_cursor_pg17_parity;
 mod sql_cursor_with_hold;
+mod sql_cursor_with_hold_abandon;
 mod sql_cursor_with_hold_recheck;
 mod sql_cursor_with_hold_temp;
 mod sql_ddl_add_column;

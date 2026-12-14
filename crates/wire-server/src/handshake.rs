@@ -598,7 +598,7 @@ fn post_auth_loop<'e, S: WireStream>(
             }
             // WIRE-11・Issue #1174: Sync を越えて保持された名前付き portal のうち
             // 所属トランザクションが終わったものを、以降の処理に先立って破棄する。
-            extended.purge_expired_portals(txn.active_generation());
+            extended.purge_expired_portals(txn);
         }
 
         // SQL-31・TASK-221: `Active` の間は、型バイトに続く長さ・本文の受信全体にも持続時間上限
@@ -747,7 +747,7 @@ fn post_auth_loop<'e, S: WireStream>(
                 // 確立した無名 portal を残したまま simple Query を発行すると、後続の `Execute("")` が
                 // simple Query 実行前の古い portal を誤って再開してしまう。名前付き
                 // statement／portal は維持する（PostgreSQL と同じ挙動）。
-                extended.discard_unnamed_for_simple_query();
+                extended.discard_unnamed_for_simple_query(txn.as_mut());
 
                 // SQL-31・TASK-221: `engine` が `Some` の間は `txn` も `Some`
                 // （`post_auth_loop` 呼び出し元で対で構築する）。受信経路で
@@ -938,6 +938,7 @@ fn post_auth_loop<'e, S: WireStream>(
                         txn_status,
                         active_generation,
                         &ready_frames,
+                        txn.as_mut(),
                     )? {
                         crate::extended_query::LoopSignal::Continue => {}
                         crate::extended_query::LoopSignal::Closed => return Ok(()),
@@ -959,10 +960,12 @@ fn post_auth_loop<'e, S: WireStream>(
                 }
             },
             b'C' => match engine {
-                Some(_engine) => match crate::extended_query::handle_close(stream, extended)? {
-                    crate::extended_query::LoopSignal::Continue => {}
-                    crate::extended_query::LoopSignal::Closed => return Ok(()),
-                },
+                Some(_engine) => {
+                    match crate::extended_query::handle_close(stream, extended, txn.as_mut())? {
+                        crate::extended_query::LoopSignal::Continue => {}
+                        crate::extended_query::LoopSignal::Closed => return Ok(()),
+                    }
+                }
                 None => {
                     framing::validate_typed_message_length_prefix(
                         stream,

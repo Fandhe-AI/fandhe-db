@@ -946,6 +946,92 @@ struct Portal {
     relation_identity: engine::core::PreparedRelationIdentity,
 }
 
+/// 中断 portal が束縛した `WITH HOLD` の個体への要求の受け口（ADR `sql-cursor-with-hold.md` D6）。
+/// portal の保持行を手放す全経路が [`set_state`]・[`release_portal`]・[`close_binding`] 経由で呼ぶ。
+/// 閉鎖は id 指定で、`WITHOUT HOLD`・不在の個体には何もしない。
+trait RetainedCursorSink {
+    fn close_abandoned(&mut self, id: u64);
+    fn set_pending(&mut self, id: u64, pending: bool);
+}
+
+impl RetainedCursorSink for engine::sql::transaction::SessionTransaction<'_> {
+    fn close_abandoned(&mut self, id: u64) {
+        let _ = engine::sql::transaction::SessionTransaction::close_abandoned_cursor(self, id);
+    }
+    fn set_pending(&mut self, id: u64, pending: bool) {
+        self.set_cursor_rows_pending(id, pending);
+    }
+}
+
+/// 接続が engine 未接続の経路（Tx が無く、カーソルも無い）では何もしない。
+impl RetainedCursorSink for Option<&mut engine::sql::transaction::SessionTransaction<'_>> {
+    fn close_abandoned(&mut self, id: u64) {
+        if let Some(t) = self.as_mut() {
+            RetainedCursorSink::close_abandoned(&mut **t, id);
+        }
+    }
+    fn set_pending(&mut self, id: u64, pending: bool) {
+        if let Some(t) = self.as_mut() {
+            RetainedCursorSink::set_pending(&mut **t, id, pending);
+        }
+    }
+}
+
+/// 応答を届けられなかった取得が動かした個体を id で閉じる（`moved` は実行直後の `take_cursor_motion`）。
+fn close_moved(txn: &mut engine::sql::transaction::SessionTransaction<'_>, moved: Option<u64>) {
+    if let Some(id) = moved {
+        RetainedCursorSink::close_abandoned(txn, id);
+    }
+}
+
+/// 未送信の行（空でない `Suspended` の保持フレーム）を持つか。
+fn holds_unsent_rows(portal: &Portal) -> bool {
+    matches!(&portal.state, PortalState::Suspended(r) if !r.frames.is_empty())
+}
+
+/// portal の状態遷移の唯一の入口。保持行を持つ状態から `Failed`／`Ready` へ倒すときは束縛した個体を閉じ、
+/// `Suspended`・`Done` へ移るときは未送信行の印を付け外しする。
+fn set_state(portal: &mut Portal, next: PortalState, sink: &mut dyn RetainedCursorSink) {
+    let was = holds_unsent_rows(portal);
+    portal.state = next;
+    let Some(binding) = &portal.cursor_binding else {
+        return;
+    };
+    match &portal.state {
+        PortalState::Failed | PortalState::Ready => {
+            if was {
+                sink.close_abandoned(binding.cursor_id);
+            }
+        }
+        // 印は個体単位で共有されるため、自分が未送信行を持っていたときだけ外す（別 portal の印を消さない）。
+        PortalState::Done { .. } => {
+            if was {
+                sink.set_pending(binding.cursor_id, false);
+            }
+        }
+        PortalState::Suspended(r) => {
+            let now = !r.frames.is_empty();
+            if now || was {
+                sink.set_pending(binding.cursor_id, now);
+            }
+        }
+    }
+}
+
+/// 再開の送出ループが途中で失敗した portal の束縛個体を閉じる（保持行を一部だけ送出した状態で残さない）。
+fn close_binding(portal: &Portal, sink: &mut dyn RetainedCursorSink) {
+    if let Some(binding) = &portal.cursor_binding {
+        sink.close_abandoned(binding.cursor_id);
+    }
+}
+
+/// portal を捨てる（削除・置換・失効）経路の入口。保持行があれば束縛した個体を閉じる。
+fn release_portal(portal: &Portal, sink: &mut dyn RetainedCursorSink) {
+    if holds_unsent_rows(portal) {
+        close_binding(portal, sink);
+    }
+}
+
 /// 接続単位で portal を保持する（[`PreparedStatementStore`] と同型の設計）。
 pub(crate) struct PortalStore {
     portals: std::collections::HashMap<String, Portal>,
@@ -966,7 +1052,12 @@ impl PortalStore {
         }
     }
 
-    fn insert(&mut self, name: String, portal: Portal) -> Result<(), PortalStoreError> {
+    fn insert(
+        &mut self,
+        name: String,
+        portal: Portal,
+        sink: &mut dyn RetainedCursorSink,
+    ) -> Result<(), PortalStoreError> {
         let is_anonymous = name.is_empty();
         if !is_anonymous {
             if name.len() > MAX_STATEMENT_NAME_LEN {
@@ -990,7 +1081,9 @@ impl PortalStore {
             Some(total) if total <= MAX_BOUND_PARAM_BYTES_PER_SESSION => {}
             _ => return Err(PortalStoreError::BoundBytesExceeded),
         }
-        self.portals.insert(name, portal);
+        if let Some(replaced) = self.portals.insert(name, portal) {
+            release_portal(&replaced, sink);
+        }
         Ok(())
     }
 
@@ -1004,15 +1097,17 @@ impl PortalStore {
 
     /// Close（'C'。portal 対象）が呼ぶ。存在しない名前を渡しても何もせず成功
     /// する（PostgreSQL と同じ挙動）。
-    fn remove(&mut self, name: &str) {
-        self.portals.remove(name);
+    fn remove(&mut self, name: &str, sink: &mut dyn RetainedCursorSink) {
+        if let Some(removed) = self.portals.remove(name) {
+            release_portal(&removed, sink);
+        }
     }
 
     /// 簡易クエリ（`'Q'`）処理の直前に無名 portal のみを破棄する
     /// （[`ExtendedQueryState::discard_unnamed_for_simple_query`] が呼ぶ。
     /// PostgreSQL が simple Query の暗黙 Bind と同一視する契約）。
-    fn remove_anonymous(&mut self) {
-        self.portals.remove("");
+    fn remove_anonymous(&mut self, sink: &mut dyn RetainedCursorSink) {
+        self.remove("", sink);
     }
 
     /// 全 portal を破棄する（[`handle_sync`] が `Idle`／`Failed`・世代不明の
@@ -1021,8 +1116,10 @@ impl PortalStore {
     /// TASK-221・Issue #1174）。名前付き prepared statement
     /// （[`PreparedStatementStore`]）はこの対象外——Close(Statement) または
     /// 接続終了まで保持される。
-    fn clear_all(&mut self) {
-        self.portals.clear();
+    fn clear_all(&mut self, sink: &mut dyn RetainedCursorSink) {
+        for (_, portal) in self.portals.drain() {
+            release_portal(&portal, sink);
+        }
     }
 
     /// 明示トランザクション中の Sync（[`handle_sync`] が `InTransaction` かつ
@@ -1030,11 +1127,13 @@ impl PortalStore {
     /// `generation` と一致しない名前付き portal を破棄し、一致する名前付き
     /// portal だけを Sync 越しに保持する（`survived_sync` を立てる。WIRE-11・
     /// SQL-31・TASK-221・Issue #1174）。無名 portal は保持しない（fail-closed）。
-    fn retain_named_for_generation(&mut self, generation: u64) {
+    fn retain_named_for_generation(&mut self, generation: u64, sink: &mut dyn RetainedCursorSink) {
         self.portals.retain(|name, p| {
             let keep = !name.is_empty() && p.bound_txn_generation == Some(generation);
             if keep {
                 p.survived_sync = true;
+            } else {
+                release_portal(p, sink);
             }
             keep
         });
@@ -1045,16 +1144,34 @@ impl PortalStore {
     /// （`COMMIT`／`ROLLBACK`／abort／期限切れ後の失効。`handshake::post_auth_loop`
     /// が各メッセージ処理の先頭で呼ぶ）。`survived_sync == false` の portal は
     /// 同一 Sync サイクル内の既存挙動を保つため対象外。
-    fn discard_retained_outside_generation(&mut self, current: Option<u64>) {
-        self.portals
-            .retain(|_, p| !(p.survived_sync && p.bound_txn_generation != current));
+    fn discard_retained_outside_generation(
+        &mut self,
+        current: Option<u64>,
+        sink: &mut dyn RetainedCursorSink,
+    ) {
+        self.portals.retain(|_, p| {
+            let expired = p.survived_sync && p.bound_txn_generation != current;
+            if expired {
+                release_portal(p, sink);
+            }
+            !expired
+        });
     }
 
     /// Close(Statement) が対象 statement から作った portal をまとめて閉じる
     /// （PostgreSQL と同じ挙動）。
-    fn remove_all_for_statement(&mut self, statement_name: &str) {
-        self.portals
-            .retain(|_, p| p.source_statement != statement_name);
+    fn remove_all_for_statement(
+        &mut self,
+        statement_name: &str,
+        sink: &mut dyn RetainedCursorSink,
+    ) {
+        self.portals.retain(|_, p| {
+            let drop_it = p.source_statement == statement_name;
+            if drop_it {
+                release_portal(p, sink);
+            }
+            !drop_it
+        });
     }
 
     /// `exclude` 以外の全 portal が `Suspended` 状態で保持している未送出
@@ -1129,18 +1246,25 @@ impl ExtendedQueryState {
     /// `Execute("")` を送るクライアントが、本来 `34000`（`HandlerError::UnknownPortal`）になるべき再実行を、
     /// simple Query 実行前の古い portal スナップショットに対して再開・再実行してしまう（commit 済み書き込みの
     /// 二重実行や既に消費済みの中断行の誤配信につながる）。名前付き statement／portal は PostgreSQL 同様に維持する。
-    pub(crate) fn discard_unnamed_for_simple_query(&mut self) {
+    pub(crate) fn discard_unnamed_for_simple_query(
+        &mut self,
+        mut txn: Option<&mut engine::sql::transaction::SessionTransaction<'_>>,
+    ) {
         self.statements.remove("");
-        self.portals.remove_anonymous();
+        self.portals.remove_anonymous(&mut txn);
     }
 
     /// Sync を越えて保持した名前付き portal のうち、所属トランザクションが
     /// 終了したものを破棄する（`handshake::post_auth_loop` がループ先頭で
     /// `release_if_expired`／`fail` の直後に呼ぶ。Bind・Describe・Execute・
     /// 中断保持バイト集計のすべてに先行させるための単一入口）。
-    pub(crate) fn purge_expired_portals(&mut self, active_generation: Option<u64>) {
+    pub(crate) fn purge_expired_portals(
+        &mut self,
+        txn: &mut engine::sql::transaction::SessionTransaction<'_>,
+    ) {
+        let generation = txn.active_generation();
         self.portals
-            .discard_retained_outside_generation(active_generation);
+            .discard_retained_outside_generation(generation, txn);
     }
 }
 
@@ -2178,7 +2302,7 @@ fn handle_bind_body(
 
     state
         .portals
-        .insert(msg.portal_name, portal)
+        .insert(msg.portal_name, portal, &mut *txn)
         .map_err(HandlerError::PortalStore)
 }
 
@@ -2303,7 +2427,7 @@ fn run_copy_portal<'e, S: WireStream>(
     match step {
         crate::copy::CopyStep::Completed { tag } => {
             if let Some(portal) = state.portals.get_mut(portal_name) {
-                portal.state = PortalState::Done { tag };
+                set_state(portal, PortalState::Done { tag }, &mut *txn);
             }
             // CommandComplete を Sync 待ちにせず届ける（バッファ付き・TLS の WireStream で、
             // 完了応答を待ってから Sync を送るクライアントのハングを防ぐ）。
@@ -2454,7 +2578,7 @@ fn execute_portal<'e, S: WireStream>(
         && !portal_is_exempt_while_failed(state, portal_name)
     {
         if let Some(portal) = state.portals.get_mut(portal_name) {
-            portal.state = PortalState::Failed;
+            set_state(portal, PortalState::Failed, &mut *txn);
         }
         return Err(HandlerError::Sql(txn.take_failed_error()));
     }
@@ -2527,7 +2651,7 @@ fn execute_portal<'e, S: WireStream>(
                 .is_some_and(|b| b.is_still_valid(txn));
             if !still_valid {
                 if let Some(portal) = state.portals.get_mut(portal_name) {
-                    portal.state = PortalState::Failed;
+                    set_state(portal, PortalState::Failed, &mut *txn);
                 }
                 txn.fail();
                 return Err(HandlerError::Sql(
@@ -2557,7 +2681,7 @@ fn execute_portal<'e, S: WireStream>(
             };
             if let Err(e) = gate {
                 if let Some(portal) = state.portals.get_mut(portal_name) {
-                    portal.state = PortalState::Failed;
+                    set_state(portal, PortalState::Failed, &mut *txn);
                 }
                 txn.fail();
                 return Err(HandlerError::Sql(e));
@@ -2586,7 +2710,7 @@ fn execute_portal<'e, S: WireStream>(
                 .portals
                 .get_mut(portal_name)
                 .ok_or(HandlerError::UnknownPortal)?;
-            portal.state = PortalState::Failed;
+            set_state(portal, PortalState::Failed, &mut *txn);
             // 包みを外した元 SQL は `begin_copy*` が現在のカタログで再解決するため、Bind 後に
             // 同名の一時表が作られると宛先が化ける。通常経路の粗いゲートと同じ世代検査を先に行い、
             // 陳腐化した portal は `0A000` で拒否する。
@@ -2659,13 +2783,15 @@ fn execute_portal<'e, S: WireStream>(
                 .portals
                 .get_mut(portal_name)
                 .ok_or(HandlerError::UnknownPortal)?;
-            portal.state = PortalState::Failed;
+            set_state(portal, PortalState::Failed, &mut *txn);
         }
 
         // PL/pgSQL の通知（Issue #2227・SQL-70）を実行区間だけ溜め、応答の前に書く。通知の書き出し失敗は
         // 無視する（壊れたストリームなら直後の応答の書き込みが失敗し、そちらが commit 後の失敗として
         // `PostCommit` へ包まれる）。
         let notices = engine::notice::StatementNotices::enter();
+        // 古い記録を捨ててから実行し、この Execute が動かした個体を実行直後に取る（応答を届けられないときに閉じる）。
+        let _ = txn.take_cursor_motion();
         // Issue #3551: Bind 時に解決した準備済み文を持つ portal は、Tx の表・索引の見え方の版を照合して実行する
         // （DDL 済みの Tx でも簡易クエリと同じ受理範囲）。持たない portal は従来の入口（DDL 済みの Tx では
         // DDL・Tx 制御・`SET`/`SHOW` 以外を拒否する安全弁）へ渡す。
@@ -2698,14 +2824,17 @@ fn execute_portal<'e, S: WireStream>(
             }
         });
         let pending_notices = notices.finish();
+        let moved = txn.take_cursor_motion();
         // 同期レプリケーション（Issue #2245）: commit した LSN の確認を、応答を書く前に待つ。取れなければ
         // commit 済みの応答を `may_be_committed` のエラー（`PostCommit`）へ差し替える。
         if crate::sync_commit_wait::await_sync_commit(engine, || false).is_err() {
+            close_moved(txn, moved);
             return Err(HandlerError::PostCommit(Box::new(internal_error(
                 crate::sync_commit_wait::NOT_CONFIRMED_MESSAGE,
             ))));
         }
         if let Err(e) = crate::error_response::write_notices(stream, &pending_notices) {
+            close_moved(txn, moved);
             let err = io_to_handler(e);
             return Err(if is_write_statement && outcome.is_ok() {
                 HandlerError::PostCommit(Box::new(err))
@@ -2713,7 +2842,10 @@ fn execute_portal<'e, S: WireStream>(
                 err
             });
         }
-        let outcome = outcome.map_err(HandlerError::Sql)?;
+        let outcome = outcome.map_err(|e| {
+            close_moved(txn, moved);
+            HandlerError::Sql(e)
+        })?;
 
         // ここに到達した時点で `is_write_statement` なら commit は既に成功している（上のコメント参照）。
         // これ以降（結果列整合検査・行エンコード・中断バイト上限判定・応答フレーム送出）で発生する失敗は
@@ -2728,13 +2860,9 @@ fn execute_portal<'e, S: WireStream>(
             }
         };
 
-        // カーソル `FETCH` はエンジン実行が成功した時点（上の `execute_parsed_in_txn`）で取得位置を進める。
-        // 以降の応答生成（行エンコード・中断保持バイト上限・送出）が失敗した場合、位置だけが進んで行が
-        // クライアントへ届かないまま次の `FETCH` が続きを返してはならない。ここで明示トランザクションを
-        // 直ちに `Failed` へ遷移させ（カーソルは `ActiveTxn` とともに破棄される）、以降の `FETCH` は
-        // `25P02` になる（PostgreSQL の「エラーでトランザクションを中断する」契約・SQL-31）。
-        // `handshake::post_auth_loop` もエラー応答後に同じ遷移を行う（`respond_error_and_await_sync` 参照）が、
-        // その受け渡しに依存せずこの失敗箇所で局所的に保証する。`fail` は `Active` 以外では何もしない（冪等）。
+        // カーソル `FETCH` はエンジン実行の成功時点で取得位置を進める。応答を届けられなかった場合は、
+        // 動かした個体を id で閉じ（`WITH HOLD` は held 登録簿にも効く）、明示 Tx を `Failed` へ倒す。
+        // `fail` は `Active` 以外では何もしない（冪等）。
         let is_cursor_fetch = matches!(
             parsed.peel_session_route(),
             ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
@@ -2746,7 +2874,7 @@ fn execute_portal<'e, S: WireStream>(
                         .portals
                         .get_mut(portal_name)
                         .ok_or(HandlerError::UnknownPortal)?;
-                    portal.state = PortalState::Done { tag: tag.clone() };
+                    set_state(portal, PortalState::Done { tag: tag.clone() }, &mut *txn);
                     write_command_complete(stream, &tag).map_err(commit_wrap)
                 }
                 crate::simple_query::OutcomeResponse::Rows { result, shape } => {
@@ -2859,7 +2987,7 @@ fn execute_portal<'e, S: WireStream>(
                             .portals
                             .get_mut(portal_name)
                             .ok_or(HandlerError::UnknownPortal)?;
-                        portal.state = PortalState::Done { tag };
+                        set_state(portal, PortalState::Done { tag }, &mut *txn);
                         return Ok(());
                     }
 
@@ -2874,19 +3002,26 @@ fn execute_portal<'e, S: WireStream>(
                         .portals
                         .get_mut(portal_name)
                         .ok_or(HandlerError::UnknownPortal)?;
-                    portal.state = PortalState::Suspended(PortalRows {
-                        frames,
-                        columns: result.columns.clone(),
-                        columns_bytes,
-                        shape,
-                        committed: is_write_statement,
-                    });
+                    set_state(
+                        portal,
+                        PortalState::Suspended(PortalRows {
+                            frames,
+                            columns: result.columns.clone(),
+                            columns_bytes,
+                            shape,
+                            committed: is_write_statement,
+                        }),
+                        &mut *txn,
+                    );
                     Ok(())
                 }
             }
         })();
-        if response.is_err() && is_cursor_fetch {
-            txn.fail();
+        if response.is_err() {
+            close_moved(txn, moved);
+            if is_cursor_fetch {
+                txn.fail();
+            }
         }
         return response.map(|()| PortalExecution::Responded);
     }
@@ -2922,7 +3057,7 @@ fn execute_portal<'e, S: WireStream>(
     if let Some((Err(e), committed)) = resume_gate {
         // 保持行は 1 行も送らずに手放す（fail-closed）。
         if let Some(portal) = state.portals.get_mut(portal_name) {
-            portal.state = PortalState::Failed;
+            set_state(portal, PortalState::Failed, &mut *txn);
         }
         txn.fail();
         let err = HandlerError::Sql(e);
@@ -2956,110 +3091,137 @@ fn execute_portal<'e, S: WireStream>(
     if let (PortalState::Suspended(_), Some(binding)) = (&portal.state, &portal.cursor_binding) {
         let still_valid = binding.is_still_valid(txn);
         if !still_valid {
-            portal.state = PortalState::Failed;
+            set_state(portal, PortalState::Failed, &mut *txn);
             return Err(HandlerError::Sql(
                 engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
             ));
         }
     }
 
-    let finished_tag = {
-        let rows = match &mut portal.state {
-            PortalState::Suspended(rows) => rows,
-            // `Ready` はここに至る前に実行済みへ遷移し、`Done` は直前で早期 return 済みのはず。
-            // `Failed` は実行を試みたが失敗した終端状態で、再実行を許さず `HandlerError::PortalFailed`
-            // を返す（失敗した portal への再 Execute は正常なクライアント操作として到達しうるため、
-            // 「内部エラー」ではなくクライアントに意味の伝わるエラーへ写像する）。内部状態機械の
-            // 不変条件が将来崩れた場合に備え、それ以外（到達しないはずの `Ready`/`Done`）は panic ではなく
-            // fail-closed な内部エラーへ倒す（wire 入力経路で panic を避ける方針）。
-            PortalState::Failed => return Err(HandlerError::PortalFailed),
-            PortalState::Ready | PortalState::Done { .. } => {
-                return Err(internal_error(
-                    "portal state machine invariant violated: expected Suspended state",
-                ))
-            }
-        };
+    let was_suspended = matches!(portal.state, PortalState::Suspended(_));
+    let was_unsent = holds_unsent_rows(portal);
+    let finished = (|| -> Result<Option<String>, HandlerError> {
+        let finished_tag = {
+            let rows = match &mut portal.state {
+                PortalState::Suspended(rows) => rows,
+                // `Ready` はここに至る前に実行済みへ遷移し、`Done` は直前で早期 return 済みのはず。
+                // `Failed` は実行を試みたが失敗した終端状態で、再実行を許さず `HandlerError::PortalFailed`
+                // を返す（失敗した portal への再 Execute は正常なクライアント操作として到達しうるため、
+                // 「内部エラー」ではなくクライアントに意味の伝わるエラーへ写像する）。内部状態機械の
+                // 不変条件が将来崩れた場合に備え、それ以外（到達しないはずの `Ready`/`Done`）は panic ではなく
+                // fail-closed な内部エラーへ倒す（wire 入力経路で panic を避ける方針）。
+                PortalState::Failed => return Err(HandlerError::PortalFailed),
+                PortalState::Ready | PortalState::Done { .. } => {
+                    return Err(internal_error(
+                        "portal state machine invariant violated: expected Suspended state",
+                    ))
+                }
+            };
 
-        // この中断保持分の送出継続が、先行する Execute で既に commit 済みの
-        // 書き込み系文の結果を運んでいるか（`PortalRows::committed`。
-        // `PortalRows` を構築した Execute 呼び出し内で確定済みの値をそのまま
-        // 引き継ぐ）。以降のエンコード・IO 失敗はこの値に応じて
-        // `HandlerError::PostCommit` へ包む。
-        let committed = rows.committed;
-        let commit_wrap = |e: HandlerError| -> HandlerError {
-            if committed {
-                HandlerError::PostCommit(Box::new(e))
+            // この中断保持分の送出継続が、先行する Execute で既に commit 済みの
+            // 書き込み系文の結果を運んでいるか（`PortalRows::committed`。
+            // `PortalRows` を構築した Execute 呼び出し内で確定済みの値をそのまま
+            // 引き継ぐ）。以降のエンコード・IO 失敗はこの値に応じて
+            // `HandlerError::PostCommit` へ包む。
+            let committed = rows.committed;
+            let commit_wrap = |e: HandlerError| -> HandlerError {
+                if committed {
+                    HandlerError::PostCommit(Box::new(e))
+                } else {
+                    e
+                }
+            };
+
+            let total = rows.frames.len();
+            let take = if max_rows <= 0 {
+                total
             } else {
-                e
+                (max_rows as usize).min(total)
+            };
+
+            // 会計値（行本体の見積りを含む）は送出バッファの容量ヒントには過大のため
+            // 行数ベースの概算に留める（上限は `with_capacity_hint` 側で抑えられる）。
+            let hint: usize = take.saturating_mul(64);
+            let mut buffer = crate::response_buffer::ResponseBuffer::with_capacity_hint(
+                MAX_RESPONSE_BUFFER_BYTES,
+                hint,
+            );
+            for _ in 0..take {
+                if let Some((row, _)) = rows.frames.pop_front() {
+                    // 送出時点のセッション TimeZone で整形する（中断中の変更を反映）。
+                    let mut frame = Vec::new();
+                    result_encoder::encode_data_row_into_with_columns_in_tz(
+                        &row,
+                        &rows.columns,
+                        &portal.result_formats,
+                        &mut frame,
+                        session.time_zone(),
+                    )
+                    .map_err(|_| commit_wrap(internal_error("failed to encode data row")))?;
+                    buffer
+                        .push_frame(stream, &frame)
+                        .map_err(|e| commit_wrap(io_to_handler(e)))?;
+                }
+                if buffer.len() >= MAX_RESPONSE_BUFFER_BYTES {
+                    buffer
+                        .flush(stream)
+                        .map_err(|e| commit_wrap(io_to_handler(e)))?;
+                }
             }
-        };
 
-        let total = rows.frames.len();
-        let take = if max_rows <= 0 {
-            total
-        } else {
-            (max_rows as usize).min(total)
-        };
-
-        // 会計値（行本体の見積りを含む）は送出バッファの容量ヒントには過大のため
-        // 行数ベースの概算に留める（上限は `with_capacity_hint` 側で抑えられる）。
-        let hint: usize = take.saturating_mul(64);
-        let mut buffer = crate::response_buffer::ResponseBuffer::with_capacity_hint(
-            MAX_RESPONSE_BUFFER_BYTES,
-            hint,
-        );
-        for _ in 0..take {
-            if let Some((row, _)) = rows.frames.pop_front() {
-                // 送出時点のセッション TimeZone で整形する（中断中の変更を反映）。
-                let mut frame = Vec::new();
-                result_encoder::encode_data_row_into_with_columns_in_tz(
-                    &row,
-                    &rows.columns,
-                    &portal.result_formats,
-                    &mut frame,
-                    session.time_zone(),
-                )
-                .map_err(|_| commit_wrap(internal_error("failed to encode data row")))?;
+            // PostgreSQL 17 の `PortalRun` は完了タグの件数に「その回の Execute で処理した
+            // 件数」を使い（pquery.c の `qc->nprocessed = nprocessed`）、`max_rows` ちょうどで
+            // 残りが尽きた回も `PortalSuspended` で終える（`PortalRunSelect` の `atEnd` は
+            // `nprocessed < count` のときだけ立つ）。次の Execute が 0 行と `SELECT 0` を返す。
+            let suspends = max_rows > 0 && take == max_rows as usize;
+            if !suspends {
+                let tag = rows.shape.render(take);
+                let msg = result_encoder::encode_command_complete(&tag).map_err(|_| {
+                    commit_wrap(internal_error("failed to encode command complete"))
+                })?;
                 buffer
-                    .push_frame(stream, &frame)
+                    .push_frame(stream, &msg)
                     .map_err(|e| commit_wrap(io_to_handler(e)))?;
-            }
-            if buffer.len() >= MAX_RESPONSE_BUFFER_BYTES {
                 buffer
                     .flush(stream)
                     .map_err(|e| commit_wrap(io_to_handler(e)))?;
+                Some(tag)
+            } else {
+                buffer
+                    .push_frame(stream, &result_encoder::encode_portal_suspended())
+                    .map_err(|e| commit_wrap(io_to_handler(e)))?;
+                buffer
+                    .flush(stream)
+                    .map_err(|e| commit_wrap(io_to_handler(e)))?;
+                None
+            }
+        };
+        Ok(finished_tag)
+    })();
+    match finished {
+        Ok(Some(tag)) => {
+            set_state(portal, PortalState::Done { tag }, &mut *txn);
+            // 送出で frames が空になり set_state からは所有が見えないため、再開前の保持有無で印を外す。
+            if was_unsent {
+                if let Some(binding) = &portal.cursor_binding {
+                    txn.set_cursor_rows_pending(binding.cursor_id, false);
+                }
             }
         }
-
-        // PostgreSQL 17 の `PortalRun` は完了タグの件数に「その回の Execute で処理した
-        // 件数」を使い（pquery.c の `qc->nprocessed = nprocessed`）、`max_rows` ちょうどで
-        // 残りが尽きた回も `PortalSuspended` で終える（`PortalRunSelect` の `atEnd` は
-        // `nprocessed < count` のときだけ立つ）。次の Execute が 0 行と `SELECT 0` を返す。
-        let suspends = max_rows > 0 && take == max_rows as usize;
-        if !suspends {
-            let tag = rows.shape.render(take);
-            let msg = result_encoder::encode_command_complete(&tag)
-                .map_err(|_| commit_wrap(internal_error("failed to encode command complete")))?;
-            buffer
-                .push_frame(stream, &msg)
-                .map_err(|e| commit_wrap(io_to_handler(e)))?;
-            buffer
-                .flush(stream)
-                .map_err(|e| commit_wrap(io_to_handler(e)))?;
-            Some(tag)
-        } else {
-            buffer
-                .push_frame(stream, &result_encoder::encode_portal_suspended())
-                .map_err(|e| commit_wrap(io_to_handler(e)))?;
-            buffer
-                .flush(stream)
-                .map_err(|e| commit_wrap(io_to_handler(e)))?;
-            None
+        Ok(None) => {
+            if let Some(binding) = &portal.cursor_binding {
+                let now = holds_unsent_rows(portal);
+                if now || was_unsent {
+                    txn.set_cursor_rows_pending(binding.cursor_id, now);
+                }
+            }
         }
-    };
-
-    if let Some(tag) = finished_tag {
-        portal.state = PortalState::Done { tag };
+        Err(e) => {
+            if was_suspended {
+                close_binding(portal, &mut *txn);
+            }
+            return Err(e);
+        }
     }
     Ok(PortalExecution::Responded)
 }
@@ -3084,6 +3246,7 @@ pub(crate) fn handle_sync<S: WireStream>(
     txn_status: engine::sql::transaction::TransactionStatus,
     active_generation: Option<u64>,
     ready_frames: &[u8],
+    mut txn: Option<&mut engine::sql::transaction::SessionTransaction<'_>>,
 ) -> io::Result<LoopSignal> {
     let _body = match framing::read_length_prefixed_body(stream, 4, 4) {
         Ok(b) => b,
@@ -3104,9 +3267,11 @@ pub(crate) fn handle_sync<S: WireStream>(
     // （`Idle`／`Failed`・世代不明）は全 portal を破棄する（fail-closed）。
     match (txn_status, active_generation) {
         (engine::sql::transaction::TransactionStatus::InTransaction, Some(generation)) => {
-            state.portals.retain_named_for_generation(generation);
+            state
+                .portals
+                .retain_named_for_generation(generation, &mut txn);
         }
-        _ => state.portals.clear_all(),
+        _ => state.portals.clear_all(&mut txn),
     }
     // `txn_status` は `handshake::post_auth_loop` が接続単位で保持する `SessionTransaction::status()` を
     // そのまま渡す（WIRE-19・SQL-31・TASK-221。BEGIN 後もトランザクションが終了したように
@@ -3127,6 +3292,7 @@ pub(crate) fn handle_sync<S: WireStream>(
 pub(crate) fn handle_close<S: WireStream>(
     stream: &mut S,
     state: &mut ExtendedQueryState,
+    mut txn: Option<&mut engine::sql::transaction::SessionTransaction<'_>>,
 ) -> io::Result<LoopSignal> {
     let body = match framing::read_length_prefixed_body(
         stream,
@@ -3147,10 +3313,10 @@ pub(crate) fn handle_close<S: WireStream>(
             match msg.target {
                 TargetKind::Statement => {
                     state.statements.remove(&msg.name);
-                    state.portals.remove_all_for_statement(&msg.name);
+                    state.portals.remove_all_for_statement(&msg.name, &mut txn);
                 }
                 TargetKind::Portal => {
-                    state.portals.remove(&msg.name);
+                    state.portals.remove(&msg.name, &mut txn);
                 }
             }
             stream.write_all(&result_encoder::encode_close_complete())?;
@@ -3358,7 +3524,7 @@ mod tests {
         );
         assert!(accepted <= MAX_PREPARED_SQL_BYTES_PER_SESSION / pad);
         // 旧文を保持する portal を閉じると容量が戻る。
-        state.portals.clear_all();
+        state.portals.clear_all(&mut Recorder::default());
         handle_parse_body(
             &core,
             &session,
@@ -3916,6 +4082,237 @@ mod tests {
         store.remove("does-not-exist");
     }
 
+    #[derive(Default)]
+    struct Recorder {
+        closed: Vec<u64>,
+        pending: Vec<(u64, bool)>,
+    }
+
+    impl RetainedCursorSink for Recorder {
+        fn close_abandoned(&mut self, id: u64) {
+            self.closed.push(id);
+        }
+        fn set_pending(&mut self, id: u64, pending: bool) {
+            self.pending.push((id, pending));
+        }
+    }
+
+    fn suspended_state(rows: usize) -> PortalState {
+        let frames = (0..rows)
+            .map(|i| {
+                (
+                    engine::sql::exec::ResultRow {
+                        id: i as u64,
+                        score: 0.0,
+                        cells: Vec::new(),
+                    },
+                    1,
+                )
+            })
+            .collect();
+        PortalState::Suspended(PortalRows {
+            frames,
+            columns: Vec::new(),
+            columns_bytes: 0,
+            shape: crate::simple_query::TagShape::Dynamic("SELECT"),
+            committed: false,
+        })
+    }
+
+    fn bound_portal(id: Option<u64>, state: PortalState) -> Portal {
+        let mut p = portal_with_bound_bytes(0);
+        p.cursor_binding = id.map(|cursor_id| CursorBinding {
+            cursor_name: "c".into(),
+            txn_generation: 1,
+            cursor_id,
+        });
+        p.bound_txn_generation = Some(1);
+        p.state = state;
+        p
+    }
+
+    /// 保持行のある portal だけが束縛 id を閉じ、それ以外の状態・束縛なしは閉じない。
+    fn releasing_cases() -> Vec<(Portal, bool)> {
+        vec![
+            (bound_portal(Some(1), suspended_state(2)), true),
+            (bound_portal(Some(2), suspended_state(0)), false),
+            (bound_portal(Some(3), PortalState::Ready), false),
+            (
+                bound_portal(
+                    Some(4),
+                    PortalState::Done {
+                        tag: "SELECT 1".into(),
+                    },
+                ),
+                false,
+            ),
+            (bound_portal(Some(5), PortalState::Failed), false),
+            (bound_portal(None, suspended_state(2)), false),
+        ]
+    }
+
+    #[test]
+    fn state_change_does_not_clear_another_portals_pending_mark() {
+        let mut rec = Recorder::default();
+        let mut p1 = bound_portal(Some(1), suspended_state(0));
+        set_state(&mut p1, suspended_state(0), &mut rec);
+        set_state(
+            &mut p1,
+            PortalState::Done {
+                tag: "FETCH 0".into(),
+            },
+            &mut rec,
+        );
+        assert!(
+            rec.pending.is_empty(),
+            "no-rows portal must not touch the mark"
+        );
+        let mut p2 = bound_portal(Some(1), suspended_state(2));
+        set_state(
+            &mut p2,
+            PortalState::Done {
+                tag: "FETCH 2".into(),
+            },
+            &mut rec,
+        );
+        assert_eq!(rec.pending, vec![(1, false)]);
+    }
+
+    #[test]
+    fn release_closes_only_portals_with_unsent_rows() {
+        for (portal, expect) in releasing_cases() {
+            let mut rec = Recorder::default();
+            release_portal(&portal, &mut rec);
+            assert_eq!(!rec.closed.is_empty(), expect);
+        }
+    }
+
+    #[test]
+    fn every_discard_path_releases_unsent_rows() {
+        let build = || {
+            let mut store = PortalStore::new();
+            let mut rec = Recorder::default();
+            for (i, (mut p, _)) in releasing_cases().into_iter().enumerate() {
+                p.source_statement = "s".into();
+                p.survived_sync = true;
+                store.insert(format!("p{i}"), p, &mut rec).unwrap();
+            }
+            store
+        };
+        let expected = vec![1u64];
+        let mut rec = Recorder::default();
+        build().clear_all(&mut rec);
+        assert_eq!(rec.closed, expected);
+        let mut rec = Recorder::default();
+        build().remove_all_for_statement("s", &mut rec);
+        assert_eq!(rec.closed, expected);
+        let mut rec = Recorder::default();
+        build().retain_named_for_generation(2, &mut rec);
+        assert_eq!(rec.closed, expected);
+        let mut rec = Recorder::default();
+        build().discard_retained_outside_generation(None, &mut rec);
+        assert_eq!(rec.closed, expected);
+        let mut rec = Recorder::default();
+        build().remove("p0", &mut rec);
+        assert_eq!(rec.closed, expected);
+        let mut rec = Recorder::default();
+        build().remove("p1", &mut rec);
+        assert!(rec.closed.is_empty());
+    }
+
+    #[test]
+    fn anonymous_paths_release_unsent_rows() {
+        let mut store = PortalStore::new();
+        let mut rec = Recorder::default();
+        store
+            .insert(
+                String::new(),
+                bound_portal(Some(7), suspended_state(1)),
+                &mut rec,
+            )
+            .unwrap();
+        store
+            .insert(
+                String::new(),
+                bound_portal(Some(8), suspended_state(1)),
+                &mut rec,
+            )
+            .unwrap();
+        assert_eq!(rec.closed, vec![7], "replacement releases the old portal");
+        store.remove_anonymous(&mut rec);
+        assert_eq!(rec.closed, vec![7, 8]);
+        store
+            .insert(
+                String::new(),
+                bound_portal(Some(9), suspended_state(1)),
+                &mut rec,
+            )
+            .unwrap();
+        store.retain_named_for_generation(1, &mut rec);
+        assert_eq!(rec.closed, vec![7, 8, 9], "anonymous never survives Sync");
+    }
+
+    #[test]
+    fn set_state_closes_on_failed_and_toggles_mark() {
+        let mut rec = Recorder::default();
+        let mut p = bound_portal(Some(1), PortalState::Failed);
+        set_state(&mut p, suspended_state(2), &mut rec);
+        assert_eq!(rec.pending, vec![(1, true)]);
+        set_state(&mut p, suspended_state(0), &mut rec);
+        assert_eq!(rec.pending.last(), Some(&(1, false)));
+        assert!(rec.closed.is_empty());
+        set_state(&mut p, suspended_state(2), &mut rec);
+        set_state(&mut p, PortalState::Failed, &mut rec);
+        assert_eq!(rec.closed, vec![1]);
+        let mut done = bound_portal(Some(2), suspended_state(1));
+        set_state(
+            &mut done,
+            PortalState::Done {
+                tag: "SELECT 0".into(),
+            },
+            &mut rec,
+        );
+        assert_eq!(rec.closed, vec![1], "Done is not an abandonment");
+        assert_eq!(rec.pending.last(), Some(&(2, false)));
+    }
+
+    /// 保持行を手放す経路が入口の関数を迂回していないことを、ソースの形で固定する（書き忘れを CI で止める）。
+    #[test]
+    fn portal_state_and_store_mutations_go_through_entry_points() {
+        let text = include_str!("extended_query.rs");
+        let prod = text
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("prod");
+        let assignments = prod.matches(".state = ").count();
+        assert_eq!(
+            assignments, 1,
+            "portal.state must only be assigned in set_state"
+        );
+        let start = prod.find("impl PortalStore {").expect("impl");
+        let end = prod
+            .find("pub(crate) struct ExtendedQueryState")
+            .expect("end");
+        for chunk in prod[start..end].split("\n    fn ") {
+            let mutates = [
+                "self.portals.remove(",
+                "self.portals.clear(",
+                "self.portals.retain(",
+                "self.portals.insert(",
+                "self.portals.drain(",
+            ]
+            .iter()
+            .any(|m| chunk.contains(m));
+            if mutates {
+                assert!(
+                    chunk.contains("release_portal("),
+                    "bypass: {}",
+                    &chunk[..chunk.len().min(60)]
+                );
+            }
+        }
+    }
+
     fn portal_with_bound_bytes(bound_bytes: usize) -> Portal {
         Portal {
             source_statement: String::new(),
@@ -3937,34 +4334,59 @@ mod tests {
         let mut store = PortalStore::new();
         let half = MAX_BOUND_PARAM_BYTES_PER_SESSION / 2;
         store
-            .insert("a".to_string(), portal_with_bound_bytes(half))
+            .insert(
+                "a".to_string(),
+                portal_with_bound_bytes(half),
+                &mut Recorder::default(),
+            )
             .expect("first fits");
         store
-            .insert("b".to_string(), portal_with_bound_bytes(half))
+            .insert(
+                "b".to_string(),
+                portal_with_bound_bytes(half),
+                &mut Recorder::default(),
+            )
             .expect("second fills the limit exactly");
         // 上限超過は拒否される。
         assert!(matches!(
-            store.insert("c".to_string(), portal_with_bound_bytes(1)),
+            store.insert(
+                "c".to_string(),
+                portal_with_bound_bytes(1),
+                &mut Recorder::default()
+            ),
             Err(PortalStoreError::BoundBytesExceeded)
         ));
         // 無名 portal は同名置換のため、既存の無名分を差し引いて判定する。
         store
-            .insert(String::new(), portal_with_bound_bytes(0))
+            .insert(
+                String::new(),
+                portal_with_bound_bytes(0),
+                &mut Recorder::default(),
+            )
             .expect("zero bytes fits at the limit");
         assert!(matches!(
-            store.insert(String::new(), portal_with_bound_bytes(1)),
+            store.insert(
+                String::new(),
+                portal_with_bound_bytes(1),
+                &mut Recorder::default()
+            ),
             Err(PortalStoreError::BoundBytesExceeded)
         ));
         // 除去後は再び受理される。
-        store.remove("a");
+        store.remove("a", &mut Recorder::default());
         store
-            .insert("c".to_string(), portal_with_bound_bytes(half))
+            .insert(
+                "c".to_string(),
+                portal_with_bound_bytes(half),
+                &mut Recorder::default(),
+            )
             .expect("credit returns after removal");
-        store.clear_all();
+        store.clear_all(&mut Recorder::default());
         store
             .insert(
                 "d".to_string(),
                 portal_with_bound_bytes(MAX_BOUND_PARAM_BYTES_PER_SESSION),
+                &mut Recorder::default(),
             )
             .expect("credit returns after clear_all");
     }
@@ -4096,6 +4518,7 @@ mod tests {
                         survived_sync: false,
                         bound_bytes: 0,
                     },
+                    &mut Recorder::default(),
                 )
                 .expect("insert within limit succeeds");
         }
@@ -4114,6 +4537,7 @@ mod tests {
                 survived_sync: false,
                 bound_bytes: 0,
             },
+            &mut Recorder::default(),
         );
         assert!(matches!(result, Err(PortalStoreError::TooManyPortals)));
     }
@@ -4137,6 +4561,7 @@ mod tests {
                     survived_sync: false,
                     bound_bytes: 0,
                 },
+                &mut Recorder::default(),
             )
             .expect("insert succeeds");
         store
@@ -4155,10 +4580,11 @@ mod tests {
                     survived_sync: false,
                     bound_bytes: 0,
                 },
+                &mut Recorder::default(),
             )
             .expect("insert succeeds");
 
-        store.remove_anonymous();
+        store.remove_anonymous(&mut Recorder::default());
         assert!(store.get("").is_none());
         assert!(store.get("named").is_some());
     }
@@ -4182,6 +4608,7 @@ mod tests {
                     survived_sync: false,
                     bound_bytes: 0,
                 },
+                &mut Recorder::default(),
             )
             .expect("insert succeeds");
         store
@@ -4200,10 +4627,11 @@ mod tests {
                     survived_sync: false,
                     bound_bytes: 0,
                 },
+                &mut Recorder::default(),
             )
             .expect("insert succeeds");
 
-        store.remove_all_for_statement("stmt1");
+        store.remove_all_for_statement("stmt1", &mut Recorder::default());
         assert!(store.get("p1").is_none());
         assert!(store.get("p2").is_some());
     }
@@ -4234,11 +4662,15 @@ mod tests {
             ("none", None),
         ] {
             store
-                .insert(name.to_string(), portal_bound_at(generation, false))
+                .insert(
+                    name.to_string(),
+                    portal_bound_at(generation, false),
+                    &mut Recorder::default(),
+                )
                 .expect("insert succeeds");
         }
 
-        store.retain_named_for_generation(7);
+        store.retain_named_for_generation(7, &mut Recorder::default());
         assert!(store.get("").is_none());
         assert!(store.get("other").is_none());
         assert!(store.get("none").is_none());
@@ -4255,17 +4687,21 @@ mod tests {
             ("kept_none", None, true),
         ] {
             store
-                .insert(name.to_string(), portal_bound_at(generation, survived))
+                .insert(
+                    name.to_string(),
+                    portal_bound_at(generation, survived),
+                    &mut Recorder::default(),
+                )
                 .expect("insert succeeds");
         }
 
-        store.discard_retained_outside_generation(Some(7));
+        store.discard_retained_outside_generation(Some(7), &mut Recorder::default());
         assert!(store.get("fresh_other").is_some());
         assert!(store.get("kept_same").is_some());
         assert!(store.get("kept_stale").is_none());
         assert!(store.get("kept_none").is_none());
 
-        store.discard_retained_outside_generation(None);
+        store.discard_retained_outside_generation(None, &mut Recorder::default());
         assert!(store.get("kept_same").is_none());
         assert!(store.get("fresh_other").is_some());
     }
