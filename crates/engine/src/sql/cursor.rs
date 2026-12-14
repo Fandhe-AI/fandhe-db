@@ -1146,6 +1146,11 @@ impl CursorRegistry {
         self.cursors.get(name).map(|c| c.premise.as_deref())
     }
 
+    /// 名前のカーソルが `WITH HOLD` か（不在は `None`）。
+    pub(crate) fn is_hold(&self, name: &str) -> Option<bool> {
+        self.cursors.get(name).map(|c| c.hold)
+    }
+
     /// 名前のカーソルが登録済みか。
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.cursors.contains_key(name)

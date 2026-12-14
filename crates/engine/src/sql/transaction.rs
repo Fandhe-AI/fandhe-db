@@ -3114,29 +3114,51 @@ impl<'e> SessionTransaction<'e> {
         self.cursor_registry_for(name)?.close(name)
     }
 
-    /// `name` のカーソルが `Active` なトランザクション内に存在すれば、その
-    /// 結果列メタデータを返す（Describe 専用の読み取り専用アクセサ。
-    /// `core.rs::EngineCore::describe_parsed_in_txn` が使う。検索本体・
-    /// カーソルの取得位置には一切触れない）。
-    pub(crate) fn cursor_columns(&self, name: &str) -> Option<Vec<crate::sql::exec::ColumnMeta>> {
+    /// `name` の登録簿（`Active` は Tx 登録簿 → held 登録簿、`Idle` は held 登録簿。他の状態は `None`）。
+    /// 戻り値の `bool` は held 登録簿か。
+    fn cursor_registry_ref(
+        &self,
+        name: &str,
+    ) -> Option<(&crate::sql::cursor::CursorRegistry, bool)> {
         match &self.state {
-            TxnState::Active(active) => active.cursors.columns(name),
+            TxnState::Active(active) if active.cursors.contains(name) => {
+                Some((&active.cursors, false))
+            }
+            TxnState::Active(_) | TxnState::Idle => Some((&self.held_cursors, true)),
             _ => None,
         }
     }
 
-    /// `name` のカーソルが `Active` なトランザクション内に存在すれば、その
-    /// `DECLARE` インスタンス固有の識別子を返す。
-    /// `pub` — `wire-server::extended_query` が拡張クエリの portal 束縛検証
-    /// から直接呼ぶ。`Idle`／`Failed`、またはカーソルが `CLOSE` 済み・
-    /// 再 `DECLARE` された別インスタンスであれば `None`／不一致となり、
-    /// 呼び出し元はその中断保持分の再送出を拒否する契約。`docs/design/
-    /// sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節参照）。
-    pub fn cursor_id(&self, name: &str) -> Option<u64> {
-        match &self.state {
-            TxnState::Active(active) => active.cursors.cursor_id(name),
-            _ => None,
+    /// `name` のカーソルの結果列メタデータ（Describe 専用の読み取り専用アクセサ。取得位置に触れない）。
+    /// held 登録簿の個体は、宣言時のロールと `session` が一致しなければ `None`（他ロールの列を返さない）。
+    pub(crate) fn cursor_columns(
+        &self,
+        name: &str,
+        session: &crate::sql::mode::SessionState,
+    ) -> Option<Vec<crate::sql::exec::ColumnMeta>> {
+        let (registry, held) = self.cursor_registry_ref(name)?;
+        if held {
+            match registry.premise_of(name)? {
+                Some(p) if crate::sql::cursor_recheck::role_matches(p, session) => {}
+                _ => return None,
+            }
         }
+        registry.columns(name)
+    }
+
+    /// `name` のカーソルの `DECLARE` インスタンス固有の識別子（`Active` は Tx 登録簿 → held 登録簿、`Idle` は
+    /// held 登録簿）。`pub` — `wire-server::extended_query` が portal 束縛の照合に使う。
+    /// `Failed`・不在・`CLOSE` 済み・再 `DECLARE` された別インスタンスは `None`／不一致で、
+    /// 呼び出し元は中断保持分の再送出を拒否する契約（`docs/design/sql-cursor.md`「portal 束縛」節）。
+    pub fn cursor_id(&self, name: &str) -> Option<u64> {
+        self.cursor_registry_ref(name)?.0.cursor_id(name)
+    }
+
+    /// [`Self::cursor_id`] と、その個体が `WITH HOLD` か。wire の Bind が束縛の記録に使う。
+    pub fn cursor_identity(&self, name: &str) -> Option<(u64, bool)> {
+        let (registry, _) = self.cursor_registry_ref(name)?;
+        let id = registry.cursor_id(name)?;
+        Some((id, registry.is_hold(name)?))
     }
 
     /// writer の取得時に直列化の失敗（`40001`）を検出したとき、`Active` を `Failed` へ

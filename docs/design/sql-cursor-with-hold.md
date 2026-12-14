@@ -877,6 +877,18 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 受理は閉じたまま（試験用の入口で開ける）。試験: `tests/wire_proto/wire27_with_hold_portal_release.rs`・`tests/sql_named/sql_cursor_with_hold_abandon.rs`・`extended_query.rs` の単体試験
 - 対象外: 同じ Sync サイクルの portal の失効（#4409）、held の個体の portal への束縛・Describe・再開時の再検査（#4405）、優先順位表の 1 か所での結線（#4410）、`CLOSE ALL`（#4406）、受理の開放（#4408）、網羅試験（#3341）。簡易クエリの暗黙 Tx の commit 失敗・差し替えの閉鎖は engine 実装の経路を単体では固定しておらず、結合試験は未整備（#3341 で扱う）
 
+## 実装記録（#4405: FETCH の portal の束縛・Describe・最初の Execute・再開での個体の照合と再検査）
+
+- engine: `cursor_id`・`cursor_columns` は held 登録簿も引く（`Active` は Tx 登録簿 → held、`Idle` は held。`Failed` は `None`）。held の列の照会は宣言時のロールと一致しなければ `None`（`ctx` を取らない多層防御）。`cursor_identity` が id と `hold` を返す
+- engine の公開入口: `check_cursor_caller_in_txn`（行 5 のみ。読み取り専用で閉じない）、`recheck_cursor_before_use_in_txn`（個体の照合 `34000` → ロール → D4 の再検査。`42501`／`55000` で held 登録簿から閉じ、ロールの不一致は閉じない。Tx 登録簿の個体は再検査しない）
+- wire の `CursorBinding` は `Idle` の束縛を表すため世代を `Option` にし、Bind 時の `hold` を持つ。Bind は存在を漏らさないよう行 5（ロールと `ctx`）だけを照合する（D4 の再検査は掛けない）
+- Describe(Statement) は held の個体に行 5 → 6 を掛ける。Describe(Portal) は、Bind 時に `WITH HOLD` の個体へ束縛した `FETCH` portal だけ、個体の照合と再検査の後に列を返す。`WITHOUT HOLD` の portal の Describe は従来のまま（PG17 との整合を変えない）。Describe の失敗は従来の Describe のエラーと同じく Tx の状態を変えない
+- 同じ Sync サイクルで Tx 登録簿の `WITH HOLD` の個体へ束縛して `COMMIT` した後の Describe(Portal) は、世代が一致せず `34000`（fail-closed）
+- 再開は、世代と id の照合 → engine の公開入口 → 既存の読み取り権限ゲートの順。どれで拒否しても portal を `Failed` へ倒し、保持行を持つ portal は束縛した個体を閉じる（ロールの不一致でも閉じる）
+- 失敗済みの Tx は新しい照合・再検査・閉鎖を行わない（Describe の `25P02` は #4407）
+- 受理は閉じたまま。試験: `tests/wire_proto/wire27_with_hold_portal_binding.rs`・`wire15_cursor_portal_binding.rs`（`WITH HOLD` の節）・`tests/sql_named/sql_cursor_with_hold_recheck.rs`
+- 対象外: 失敗済み Tx の Describe（#4407）、受理の開放（#4408）、網羅試験・3 テナントの越境試験・PG17 の実測（#3341）
+
 ## 判断記録
 
 | 項目 | 内容 |

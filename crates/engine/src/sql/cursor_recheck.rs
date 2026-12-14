@@ -8,8 +8,8 @@
 //! 確定状態でも許されなかった組で照合が通って保持行を返す: P0）。
 //!
 //! 呼び出し元: `DECLARE ... WITH HOLD` が [`capture_premise_in_txn`] を呼び（#4401）、held 登録簿の個体への
-//! `FETCH`／`MOVE`（Tx 外・明示 Tx 内）が [`recheck_at_operation`] を呼ぶ（#4402）。Describe(Portal)・中断 portal の
-//! 再開・最初の Execute の結線は #4405。
+//! `FETCH`／`MOVE`（Tx 外・明示 Tx 内）が [`recheck_at_operation`] を呼ぶ（#4402）。Describe・最初の Execute・
+//! 中断 portal の再開は `EngineCore` の公開入口経由で同じ照合を呼ぶ（#4405）。
 //!
 //! 契約（spec: WIRE-27・RLS-7・SQL-40）:
 //! - 失敗は [`HeldCursorInvalidated`] で、行は返さない。閉じる失敗（`42501`・`55000`）とカーソルを残す
@@ -534,6 +534,13 @@ pub(crate) fn check_caller(
         return Err(HeldCursorInvalidated::RoleMismatch);
     }
     Ok(())
+}
+
+/// ロールの照合だけを行う（`ctx` を取らない多層防御。`ctx` を含む完全な照合は [`check_caller`]）。
+pub(crate) fn role_matches(premise: &HeldCursorPremise, session: &SessionState) -> bool {
+    session.session_role_id() == premise.session_role_id
+        && session.current_role_id() == premise.current_role_id
+        && Principal::from_session(session).needs_acl_lookup() == premise.needs_acl
 }
 
 /// 再検査の定義の段（ADR D4 の 1）。ロールの食い違いと、記録した relation の解決・定義（実表の定義を含む）の照合だけを

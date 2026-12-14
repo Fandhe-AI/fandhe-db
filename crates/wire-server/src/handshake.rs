@@ -837,7 +837,7 @@ fn post_auth_loop<'e, S: WireStream>(
                 match (engine, txn.as_mut()) {
                     (Some(engine), Some(txn)) => {
                         match crate::extended_query::handle_describe(
-                            stream, engine, session, txn, extended,
+                            stream, engine, ctx, session, txn, extended,
                         )? {
                             crate::extended_query::LoopSignal::Continue => {}
                             crate::extended_query::LoopSignal::Closed => return Ok(()),
@@ -862,7 +862,7 @@ fn post_auth_loop<'e, S: WireStream>(
             b'B' => match (engine, txn.as_mut()) {
                 (Some(engine), Some(txn)) => {
                     match crate::extended_query::handle_bind(
-                        stream, engine, session, txn, extended,
+                        stream, engine, ctx, session, txn, extended,
                     )? {
                         crate::extended_query::LoopSignal::Continue => {}
                         crate::extended_query::LoopSignal::Closed => return Ok(()),
