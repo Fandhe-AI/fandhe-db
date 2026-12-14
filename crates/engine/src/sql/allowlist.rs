@@ -953,6 +953,9 @@ pub enum ViewNotUpdatableReason {
 /// のため、網羅的 `match` を書いている下流コードは腕を追加するまでコンパイルが通らない。移行方針:
 /// `CursorCanOnlyScanForward` と同様に `55000` の固定文言の失敗として扱う。spec 側の対応は spec リポ側の
 /// 課題として PR 本文で報告する。
+///
+/// **Issue #4404 で追加した破壊的変更（BREAKING CHANGE）**: `CursorPendingInSuspendedPortal` variant を
+/// 追加した（未送信の行を中断 portal に残した個体への別の取得を拒否する `55000`）。移行方針は同上。
 #[derive(Debug, Clone)]
 pub enum SqlSurfaceError {
     /// 許可リスト外の構文（構文解析失敗を含む）。
@@ -1149,6 +1152,10 @@ pub enum SqlSurfaceError {
     /// （[`Self::CursorCanOnlyScanForward`]。カーソルを残す）とは文言で区別し、こちらはカーソルを閉じる。
     /// 文言は固定で、カーソル名・relation 名・件数・テナントを含めない。
     CursorNoLongerValid,
+    /// 未送信の行を中断 portal に残している `WITH HOLD` の個体へ、別の取得（別 portal・簡易クエリの
+    /// `FETCH`／`MOVE`）を要求した（`55000`。WIRE-27・ADR `sql-cursor-with-hold.md` D2・Issue #4404）。
+    /// 位置は変えない。文言は固定で、カーソル名・件数を含めない。
+    CursorPendingInSuspendedPortal,
     /// `currval` を、そのセッションで `nextval` を一度も呼んでいない SEQUENCE に対して呼んだ
     /// （TABLE-24・ERR-6: `55000`。Issue #1690）。名前・値・テナントを含まない固定文言。
     SequenceNotYetDefined,
@@ -2147,6 +2154,7 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::MaterializedViewNotPopulated
             | SqlSurfaceError::CursorCanOnlyScanForward
             | SqlSurfaceError::CursorNoLongerValid
+            | SqlSurfaceError::CursorPendingInSuspendedPortal
             | SqlSurfaceError::MaterializedViewNotRefreshableConcurrently
             | SqlSurfaceError::SequenceNotYetDefined
             | SqlSurfaceError::LastvalNotYetDefined
@@ -2396,6 +2404,9 @@ impl std::fmt::Display for SqlSurfaceError {
             }
             SqlSurfaceError::CursorNoLongerValid => {
                 write!(f, "cursor is no longer valid")
+            }
+            SqlSurfaceError::CursorPendingInSuspendedPortal => {
+                write!(f, "cursor has unsent rows in a suspended portal")
             }
             SqlSurfaceError::MaterializedViewNotRefreshableConcurrently => {
                 write!(f, "cannot refresh materialized view concurrently")

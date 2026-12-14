@@ -1031,6 +1031,9 @@ pub struct SessionTransaction<'e> {
     held_cursors: crate::sql::cursor::CursorRegistry,
     /// 次に払い出すカーソル識別子（接続単位・単調増加。2 層の登録簿で共有し、再利用しない）。
     next_cursor_id: u64,
+    /// 直近の `FETCH`／`MOVE` が成功して動かした個体の識別子（[`Self::take_cursor_motion`] で取り出す）。
+    /// 応答を届けられなかった個体を wire 層が id で閉じるための記録。
+    last_cursor_motion: Option<u64>,
 }
 
 impl<'e> SessionTransaction<'e> {
@@ -1047,6 +1050,7 @@ impl<'e> SessionTransaction<'e> {
             reported_time_zone: None,
             held_cursors: crate::sql::cursor::CursorRegistry::new(),
             next_cursor_id: 0,
+            last_cursor_motion: None,
         }
     }
 
@@ -3060,8 +3064,11 @@ impl<'e> SessionTransaction<'e> {
         direction: crate::sql::cursor::FetchDirection,
         max_rows: usize,
     ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
-        self.cursor_registry_for(name)?
-            .fetch(name, direction, max_rows)
+        let registry = self.cursor_registry_for(name)?;
+        let id = registry.cursor_id(name);
+        let result = registry.fetch(name, direction, max_rows)?;
+        self.last_cursor_motion = id;
+        Ok(result)
     }
 
     /// `MOVE`。
@@ -3070,7 +3077,36 @@ impl<'e> SessionTransaction<'e> {
         name: &str,
         direction: crate::sql::cursor::FetchDirection,
     ) -> Result<u64, SqlSurfaceError> {
-        self.cursor_registry_for(name)?.move_cursor(name, direction)
+        let registry = self.cursor_registry_for(name)?;
+        let id = registry.cursor_id(name);
+        let moved = registry.move_cursor(name, direction)?;
+        self.last_cursor_motion = id;
+        Ok(moved)
+    }
+
+    /// 直近の成功した `FETCH`／`MOVE` が動かした個体の識別子を取り出して消す（失敗した操作では記録されない）。
+    /// wire 層は文の実行の直前に 1 回呼んで古い値を捨て、直後にもう 1 回呼んで使う。
+    pub fn take_cursor_motion(&mut self) -> Option<u64> {
+        self.last_cursor_motion.take()
+    }
+
+    /// 識別子 `id` の `WITH HOLD` の個体を、Tx 登録簿と held 登録簿の両方から閉じる（ADR D2・D6）。
+    /// どの状態でも held 登録簿に効き、`ROLLBACK` でも戻らない。`WITHOUT HOLD`・不在の `id` は何もしない。
+    pub fn close_abandoned_cursor(&mut self, id: u64) -> bool {
+        let txn_registry = match &mut self.state {
+            TxnState::Active(a) | TxnState::FailedRecoverable(a) => Some(&mut a.cursors),
+            _ => None,
+        };
+        crate::sql::cursor::close_abandoned_cursor(txn_registry, &mut self.held_cursors, id)
+    }
+
+    /// 識別子 `id` の `WITH HOLD` の個体に、中断 portal の未送信行の印を付け外しする（`true` の間、
+    /// 別の取得は `55000`）。両登録簿を引き、`WITHOUT HOLD`・不在の `id` は何もしない。
+    pub fn set_cursor_rows_pending(&mut self, id: u64, pending: bool) {
+        if let TxnState::Active(a) | TxnState::FailedRecoverable(a) = &mut self.state {
+            a.cursors.set_pending_by_id(id, pending);
+        }
+        self.held_cursors.set_pending_by_id(id, pending);
     }
 
     /// `CLOSE`。登録簿から外すだけで、`ROLLBACK` でも戻らない。
