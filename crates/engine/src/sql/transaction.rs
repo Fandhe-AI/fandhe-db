@@ -2939,28 +2939,27 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
-    /// `DECLARE` の事前検査（内側 SELECT の実行前）。held 登録簿の同名は `22000`、本数の上限は
-    /// 宣言先の登録簿単位で判定する（合算は #4400）。`Active`・`Idle` 以外は `XX000`。
+    /// `DECLARE` の事前検査（内側 SELECT の実行前）。同名は `22000`、本数の上限は `54000`。
+    /// `Active` は Tx 登録簿と held 登録簿の合計、`Idle` は held 登録簿で判定する。
+    /// `Active`・`Idle` 以外は `XX000`。
     pub(crate) fn ensure_cursor_declarable(&self, name: &str) -> Result<(), SqlSurfaceError> {
         match &self.state {
-            TxnState::Active(active) => {
-                if self.held_cursors.contains(name) {
-                    return Err(SqlSurfaceError::invalid_input(format!(
-                        "cursor \"{name}\" already exists"
-                    )));
-                }
-                active.cursors.ensure_capacity_for_declare(name)
-            }
-            TxnState::Idle => self.held_cursors.ensure_capacity_for_declare(name),
+            TxnState::Active(active) => active
+                .cursors
+                .ensure_capacity_for_declare(name, Some(&self.held_cursors)),
+            TxnState::Idle => self.held_cursors.ensure_capacity_for_declare(name, None),
             _ => Err(internal_error()),
         }
     }
 
-    /// 宣言先の登録簿の残バイト数（`DECLARE` の内側 SELECT の生成予算）。
+    /// 接続の残バイト数（`DECLARE` の内側 SELECT の生成予算）。`Active` は Tx 登録簿と
+    /// held 登録簿の合計を差し引く。
     pub(crate) fn cursor_remaining_bytes(&self) -> Result<usize, SqlSurfaceError> {
         match &self.state {
-            TxnState::Active(active) => Ok(active.cursors.remaining_bytes()),
-            TxnState::Idle => Ok(self.held_cursors.remaining_bytes()),
+            TxnState::Active(active) => {
+                Ok(active.cursors.remaining_bytes(Some(&self.held_cursors)))
+            }
+            TxnState::Idle => Ok(self.held_cursors.remaining_bytes(None)),
             _ => Err(internal_error()),
         }
     }
@@ -2980,13 +2979,18 @@ impl<'e> SessionTransaction<'e> {
         })?;
         match &mut self.state {
             TxnState::Active(active) => {
-                active
-                    .cursors
-                    .declare_with_hold(name, result, scroll, hold, id)?;
+                active.cursors.declare_with_hold(
+                    name,
+                    result,
+                    scroll,
+                    hold,
+                    id,
+                    Some(&self.held_cursors),
+                )?;
             }
             TxnState::Idle if hold => {
                 self.held_cursors
-                    .declare_with_hold(name, result, scroll, true, id)?;
+                    .declare_with_hold(name, result, scroll, true, id, None)?;
             }
             TxnState::Idle => return Err(SqlSurfaceError::NoActiveSqlTransaction),
             _ => return Err(internal_error()),

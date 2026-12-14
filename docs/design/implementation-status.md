@@ -3928,3 +3928,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_cursor_with_hold`（engine）・`wire15_cursor` の wire27 の 2 本。拒否固定の注記は `tracked: #4408` へ付け替えた
 - 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
 - 対象外: 合算上限・`ROLLBACK TO` からの復帰（#4400）、D4 の記録と課金（#4401）、再検査と閉鎖（#4402）、宣言の読み取り Tx 化（#4403）、D6 の閉鎖（#4404）、拡張クエリの束縛（#4405）、`CLOSE ALL`（#4406）、失敗済み Tx の Describe（#4407）、本番での受理の開放（#4408）、網羅試験（#3341）、`DISCARD ALL`（#3545）。
+
+## Issue #4400（WITH HOLD カーソルの本数・バイト数の上限を Tx 登録簿と held 登録簿の合算にする。受理は閉じたまま。WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 変更: `CursorRegistry` の本数・残容量・登録時の検査が相手側の登録簿の使用量を受け取り、`SessionTransaction` が `Active` では Tx 登録簿と held 登録簿の合計、`Idle` では held 登録簿で判定する。定数・文言・判定点は変えない。COMMIT は課金を移すだけ
+- 設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4400）」
+- テスト: `cursor.rs` の単体、`sql_cursor_with_hold`（engine）、`wire15_cursor` の wire27 の 2 本（合算上限・`54000` からの savepoint 復帰）
+- 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
+- 対象外: D4 の記録の課金（#4401）、拡張クエリの束縛（#4405）、`CLOSE ALL`（#4406）、本番での受理の開放（#4408）、網羅試験（#3341）。
