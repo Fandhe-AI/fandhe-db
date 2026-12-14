@@ -3920,3 +3920,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実測: 同じ `postgres:17.11` と main の `0563765b`。PG17 と本実装の記録を 2 回流して完全に一致した
 - 依存・`unsafe`・公開 API・CI 構成・本番コード・ドライバの変更: なし
 - 対象外: 差を揃える実装（#4333〜#4336・#4355）。テナント境界・束縛ロールの主体別の照合（単一テナントのユーザーでは作れないため対応しない）。
+
+## Issue #4399（WITH HOLD カーソルの 2 層の登録簿と COMMIT 時の移動。受理は閉じたまま。WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 変更: `SessionTransaction` に held 登録簿と接続単位のカーソル id を追加、`commit`・`commit_implicit` の成功後に `WITH HOLD` を移動、`Idle` と `Active` のカーソル文の振り分け、Tx 外の `DECLARE ... WITH HOLD`。`CursorStatement::Declare` に `hold` を追加（BREAKING CHANGE）。受理は `#[doc(hidden)]` のテスト用の入口だけで開く
+- 設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4399）」
+- テスト: `sql_cursor_with_hold`（engine）・`wire15_cursor` の wire27 の 2 本。拒否固定の注記は `tracked: #4408` へ付け替えた
+- 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
+- 対象外: 合算上限・`ROLLBACK TO` からの復帰（#4400）、D4 の記録と課金（#4401）、再検査と閉鎖（#4402）、宣言の読み取り Tx 化（#4403）、D6 の閉鎖（#4404）、拡張クエリの束縛（#4405）、`CLOSE ALL`（#4406）、失敗済み Tx の Describe（#4407）、本番での受理の開放（#4408）、網羅試験（#3341）、`DISCARD ALL`（#3545）。

@@ -1666,7 +1666,7 @@ fn scroll_cursor_respects_tenant_boundary() {
 }
 
 /// `WITH HOLD` は `0A000` で拒否され、Tx は `Failed`（`ROLLBACK` 以外は `25P02`）。
-// tracked: #3340
+// tracked: #4408
 #[test]
 fn declare_with_hold_is_0a000_and_fails_transaction() {
     let (engine, path) = new_core();

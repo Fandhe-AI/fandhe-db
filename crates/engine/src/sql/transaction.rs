@@ -1016,6 +1016,11 @@ pub struct SessionTransaction<'e> {
     /// 取り消しで戻った値が通知されなくなる）ため。トランザクション状態機械とは無関係な、
     /// 接続単位の記録を `txn`（全応答経路が既に受け取る接続単位の値）に相乗りさせている。
     reported_time_zone: Option<String>,
+    /// COMMIT を越えて持ち越した `WITH HOLD` カーソルの登録簿（接続単位。ADR `sql-cursor-with-hold.md` D1）。
+    /// Tx 登録簿（`ActiveTxn::cursors`）と合わせて 2 層になる。`ROLLBACK`・失敗・期限切れでは残る。
+    held_cursors: crate::sql::cursor::CursorRegistry,
+    /// 次に払い出すカーソル識別子（接続単位・単調増加。2 層の登録簿で共有し、再利用しない）。
+    next_cursor_id: u64,
 }
 
 impl<'e> SessionTransaction<'e> {
@@ -1030,6 +1035,8 @@ impl<'e> SessionTransaction<'e> {
             generation: 0,
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             reported_time_zone: None,
+            held_cursors: crate::sql::cursor::CursorRegistry::new(),
+            next_cursor_id: 0,
         }
     }
 
@@ -1233,6 +1240,7 @@ impl<'e> SessionTransaction<'e> {
                     written_by_tenant,
                     written_tables,
                     storage,
+                    mut cursors,
                     ..
                 } = *active;
                 if started_at.elapsed() > self.limits.max_duration {
@@ -1240,7 +1248,7 @@ impl<'e> SessionTransaction<'e> {
                     *session = session_at_begin;
                     return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
                 }
-                commit_active(
+                let committed = commit_active(
                     storage,
                     writer,
                     temp,
@@ -1252,7 +1260,12 @@ impl<'e> SessionTransaction<'e> {
                     &ddl,
                     session_at_begin,
                     session,
-                )
+                );
+                // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
+                if committed.is_ok() {
+                    cursors.move_held_into(&mut self.held_cursors);
+                }
+                committed
             }
             other => {
                 self.state = other;
@@ -1458,6 +1471,7 @@ impl<'e> SessionTransaction<'e> {
                     written_tables,
                     storage,
                     savepoint_base,
+                    mut cursors,
                     ..
                 } = *active;
                 // COMMIT が始まった後は巻き戻さない。commit 中の redb のページ解放を
@@ -1473,7 +1487,7 @@ impl<'e> SessionTransaction<'e> {
                     return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
                 }
                 // 状態は冒頭の `mem::replace` で既に `Idle`。成否によらず `Idle`。
-                commit_active(
+                let committed = commit_active(
                     storage,
                     writer,
                     temp,
@@ -1485,7 +1499,12 @@ impl<'e> SessionTransaction<'e> {
                     &ddl,
                     session_at_begin,
                     session,
-                )
+                );
+                // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
+                if committed.is_ok() {
+                    cursors.move_held_into(&mut self.held_cursors);
+                }
+                committed
             }
             TxnState::Failed {
                 session_at_begin,
@@ -1564,9 +1583,9 @@ impl<'e> SessionTransaction<'e> {
         };
         match plan {
             Ok(plan) => {
+                let wm = self.next_cursor_id;
                 if let TxnState::Active(active) = &mut self.state {
                     use crate::sql::savepoint::SavepointKind;
-                    let wm = active.cursors.next_id();
                     let op_wm = active.seen_operation_ids.len();
                     // 巻き戻せる savepoint だけ書き込み記録を複製する（ROLLBACK TO で復元。Issue #1945）。
                     let marks = Self::capture_write_marks(active);
@@ -2005,6 +2024,7 @@ impl<'e> SessionTransaction<'e> {
         &mut self,
         session: &SessionState,
     ) -> Result<usize, SqlSurfaceError> {
+        let next_cursor_id = self.next_cursor_id;
         let TxnState::Active(active) = &mut self.state else {
             return Err(internal_error());
         };
@@ -2018,7 +2038,7 @@ impl<'e> SessionTransaction<'e> {
         let TxnState::Active(active) = &mut self.state else {
             return Err(internal_error());
         };
-        let wm = active.cursors.next_id();
+        let wm = next_cursor_id;
         let marks = (kind == crate::sql::savepoint::SavepointKind::Restorable)
             .then(|| Self::capture_write_marks(active));
         let op_wm = active.seen_operation_ids.len();
@@ -2919,14 +2939,98 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
-    /// `Active` のときのみ、カーソル集合への可変参照を返す（`DECLARE`/
-    /// `FETCH`/`CLOSE` の実行本体〔`core.rs::EngineCore::
-    /// execute_cursor_in_active_txn`〕が使う）。
-    pub(crate) fn cursors_mut(&mut self) -> Option<&mut crate::sql::cursor::CursorRegistry> {
-        match &mut self.state {
-            TxnState::Active(active) => Some(&mut active.cursors),
-            _ => None,
+    /// `DECLARE` の事前検査（内側 SELECT の実行前）。held 登録簿の同名は `22000`、本数の上限は
+    /// 宣言先の登録簿単位で判定する（合算は #4400）。`Active`・`Idle` 以外は `XX000`。
+    pub(crate) fn ensure_cursor_declarable(&self, name: &str) -> Result<(), SqlSurfaceError> {
+        match &self.state {
+            TxnState::Active(active) => {
+                if self.held_cursors.contains(name) {
+                    return Err(SqlSurfaceError::invalid_input(format!(
+                        "cursor \"{name}\" already exists"
+                    )));
+                }
+                active.cursors.ensure_capacity_for_declare(name)
+            }
+            TxnState::Idle => self.held_cursors.ensure_capacity_for_declare(name),
+            _ => Err(internal_error()),
         }
+    }
+
+    /// 宣言先の登録簿の残バイト数（`DECLARE` の内側 SELECT の生成予算）。
+    pub(crate) fn cursor_remaining_bytes(&self) -> Result<usize, SqlSurfaceError> {
+        match &self.state {
+            TxnState::Active(active) => Ok(active.cursors.remaining_bytes()),
+            TxnState::Idle => Ok(self.held_cursors.remaining_bytes()),
+            _ => Err(internal_error()),
+        }
+    }
+
+    /// 確定した行集合をカーソルとして登録する。`Active` は Tx 登録簿、`Idle` の `WITH HOLD` は
+    /// held 登録簿へ直接入れる（`Idle` の `WITHOUT HOLD` は `25P01`）。id は登録に成功したときだけ進める。
+    pub(crate) fn declare_cursor(
+        &mut self,
+        name: String,
+        result: crate::sql::exec::QueryResult,
+        scroll: crate::sql::cursor::CursorScroll,
+        hold: bool,
+    ) -> Result<(), SqlSurfaceError> {
+        let id = self.next_cursor_id;
+        let next = id.checked_add(1).ok_or_else(|| {
+            SqlSurfaceError::payload_too_large("cursor identifier space exhausted".to_string())
+        })?;
+        match &mut self.state {
+            TxnState::Active(active) => {
+                active
+                    .cursors
+                    .declare_with_hold(name, result, scroll, hold, id)?;
+            }
+            TxnState::Idle if hold => {
+                self.held_cursors
+                    .declare_with_hold(name, result, scroll, true, id)?;
+            }
+            TxnState::Idle => return Err(SqlSurfaceError::NoActiveSqlTransaction),
+            _ => return Err(internal_error()),
+        }
+        self.next_cursor_id = next;
+        Ok(())
+    }
+
+    /// `name` を持つ登録簿（`Active` は Tx 登録簿、無ければ held 登録簿。`Idle` は held 登録簿）。
+    /// 名前の有無で決めるため、後退走査の拒否など登録簿内のエラーを握りつぶさない。
+    fn cursor_registry_for(
+        &mut self,
+        name: &str,
+    ) -> Result<&mut crate::sql::cursor::CursorRegistry, SqlSurfaceError> {
+        match &mut self.state {
+            TxnState::Active(active) if active.cursors.contains(name) => Ok(&mut active.cursors),
+            TxnState::Active(_) | TxnState::Idle => Ok(&mut self.held_cursors),
+            _ => Err(internal_error()),
+        }
+    }
+
+    /// `FETCH`（`34000`・`55000`・`54000` は登録簿の契約どおり）。
+    pub(crate) fn fetch_cursor(
+        &mut self,
+        name: &str,
+        direction: crate::sql::cursor::FetchDirection,
+        max_rows: usize,
+    ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
+        self.cursor_registry_for(name)?
+            .fetch(name, direction, max_rows)
+    }
+
+    /// `MOVE`。
+    pub(crate) fn move_cursor(
+        &mut self,
+        name: &str,
+        direction: crate::sql::cursor::FetchDirection,
+    ) -> Result<u64, SqlSurfaceError> {
+        self.cursor_registry_for(name)?.move_cursor(name, direction)
+    }
+
+    /// `CLOSE`。登録簿から外すだけで、`ROLLBACK` でも戻らない。
+    pub(crate) fn close_cursor(&mut self, name: &str) -> Result<(), SqlSurfaceError> {
+        self.cursor_registry_for(name)?.close(name)
     }
 
     /// `name` のカーソルが `Active` なトランザクション内に存在すれば、その

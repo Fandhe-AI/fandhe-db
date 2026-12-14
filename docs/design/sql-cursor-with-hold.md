@@ -819,6 +819,16 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
   拒否する（fail-closed）。D4 の定義の再検査で `55000` を返してカーソルを閉じる。PG17 は COMMIT の時点で行を固めて古い行を
   返し続けるため、PG17 との差として記録する
 
+## 実装記録（#4399: 2 層の登録簿と COMMIT 時の移動。受理は閉じたまま）
+
+- 構造: `SessionTransaction` が held 登録簿（`held_cursors`）と接続単位の id（`next_cursor_id`）を持つ。id は `checked_add` で払い出し、Tx 登録簿と held 登録簿で共有して再利用しない。`CursorRegistry` は id を持たず、呼び出し元が渡す
+- 移動: `commit`・`commit_implicit` が `commit_active` の `Ok` の後だけ `move_held_into` を呼ぶ。`commit_active` が永続側の commit の後に `Err`（一時表の確定・`ON COMMIT`）を返す場合は移さない。カーソルは失われるが外へ漏れず、fail-closed になる
+- 暗黙 Tx: 書き込みが最後の文以外にある複数文メッセージの `DECLARE` は暗黙の `Active` の中で走るため、`commit_implicit` も移動の対象にした。書き込みを含まない複数文は文ごとに `Idle` の経路を通る
+- 振り分け: `Active` の `FETCH`／`MOVE`／`CLOSE` は Tx 登録簿に名前があればそちら、無ければ held 登録簿を引く（`34000` を受けてから回さないので `55000`・`54000` を握りつぶさない）。`Idle` は held 登録簿だけ。Tx 外の `DECLARE ... WITH HOLD` は確定状態で行を確定して held 登録簿へ入れる
+- 本数・バイト数の上限は登録簿ごとの判定のまま（合算は #4400）
+- 受理の入口: 既定は `0A000`。開けるのは `#[doc(hidden)]` の `EngineCore::accept_with_hold_cursors_for_tests` だけで、インスタンス単位。SQL・wire・CLI・環境変数・feature からは開けない。本番での開放は #4408 で行い、この入口は取り除く
+- `cursor_id`・`cursor_columns`（wire の portal 束縛）は #4405 まで Tx 登録簿だけを見る。held 登録簿の個体への拡張クエリの `FETCH` は `34000` のまま（fail-closed）
+
 ## 判断記録
 
 | 項目 | 内容 |
