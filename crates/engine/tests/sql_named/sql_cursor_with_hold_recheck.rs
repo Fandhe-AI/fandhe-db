@@ -254,6 +254,8 @@ fn tx_registry_cursor_is_not_rechecked_until_commit() {
     assert_eq!(r.code(FETCH_A), "42501");
 }
 
+// 同じ Tx で DDL を積んだ後の FETCH は再検査より前に 0A000 とする（D4 の読み取り源の節）。
+// intentional: docs/design/sql-cursor-with-hold.md
 #[test]
 fn fetch_after_ddl_in_the_same_txn_is_0a000_before_the_recheck() {
     let (engine, _g) = new_core();
