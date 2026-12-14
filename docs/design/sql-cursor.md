@@ -197,7 +197,8 @@ RLS-7 の暗黙適用がそのまま効く。カーソルは接続ごとの `Ses
 - **`CLOSE`**: 受理するのは `CLOSE <name>` のみ。`CLOSE ALL` は明示的に
   拒否する（`ALL` 自体は識別子として妥当な形のため、拒否しないと「たまたま
   `ALL` という名前のカーソルが存在する場合にだけ動く曖昧な構文」になって
-  しまう）。
+  しまう）。試験用の入口（`accept_with_hold_cursors_for_tests`）で開けた engine は `CLOSE ALL` も受理する。本番での開放は #4408
+  （[sql-cursor-with-hold.md](sql-cursor-with-hold.md) の「実装記録（#4406）」）。
 - **カーソル名**: `catalog::validate_identifier`（テーブル名・列名と同じ
   `[A-Za-z_][A-Za-z0-9_]*`・63 バイト以下）で検証する。テーブル名・列名と
   同じくケースを正規化せず検証する（本 DB の識別子は既に大文字小文字を

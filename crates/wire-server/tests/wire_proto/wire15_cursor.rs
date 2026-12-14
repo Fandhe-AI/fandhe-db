@@ -1475,6 +1475,49 @@ fn wire27_with_hold_cursor_survives_commit_when_opened_by_test_entry() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }
 
+// --- CLOSE ALL（Issue #4406・WIRE-27） ----------------------------------------------------
+
+/// 既定のサーバーでは `CLOSE ALL;` が ErrorResponse `42601` で、状態は `I` のまま。
+// tracked: #4408
+#[test]
+fn wire27_close_all_is_42601_on_default_server() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    expect_simple_error(&mut stream, "CLOSE ALL;", "42601", b'I');
+}
+
+/// 受理を開けたサーバーでは、psql と同じ形の `CLOSE ALL;` が Tx の外・中の両方でタグ `CLOSE CURSOR` を返し、
+/// 持ち越したカーソルは以後 `34000` になる。
+#[test]
+fn wire27_close_all_returns_close_cursor_tag_and_closes_held_cursors() {
+    let (core, _guard) = new_core_with_options(None, false, true);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "COMMIT;", "COMMIT");
+    simple_ok(&mut stream, "CLOSE ALL;", "CLOSE CURSOR");
+    expect_simple_error(&mut stream, "FETCH 1 FROM h;", "34000", b'I');
+
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE t CURSOR FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "CLOSE ALL;", "CLOSE CURSOR");
+    expect_simple_error(&mut stream, "FETCH 1 FROM t;", "34000", b'E');
+}
+
 /// Tx の外の `FETCH` 応答（RowDescription・DataRow・CommandComplete・状態 `I`）を読み、行数を返す。
 fn read_idle_fetch_rows(stream: &mut std::net::TcpStream) -> usize {
     let _ = read_row_description(stream);

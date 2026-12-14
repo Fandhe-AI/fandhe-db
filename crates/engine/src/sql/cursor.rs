@@ -111,6 +111,9 @@ pub enum CursorStatement {
     Close {
         name: String,
     },
+    /// `CLOSE ALL`（Issue #4406）。Tx 登録簿と held 登録簿の全カーソルをロールに関わらず閉じる。
+    /// 受理は `WITH HOLD` と同じ入口で開く。BREAKING CHANGE: 公開 enum への variant 追加。
+    CloseAll,
 }
 
 /// `FETCH`／`MOVE` の構文解析を共有するための文の種別（エラー文言の出し分け専用）。
@@ -131,10 +134,8 @@ impl CursorMotion {
 }
 
 /// カーソル名の識別子検証（テーブル名・列名と同じ [`crate::catalog::
-/// validate_identifier`] 規則）。`CLOSE ALL`（バッチクローズ。本実装は
-/// 対象外）はここで明示的に拒否する——`ALL` 自体は識別子として妥当な形の
-/// ため、明示的に締め出さないと「たまたま `ALL` という名前のカーソルが
-/// 存在する場合にだけ動く曖昧な構文」になってしまう。
+/// validate_identifier`] 規則）。名前としての `ALL` は拒否する——`CLOSE ALL` は
+/// [`validate_close_tokens`] が別に受理するため、`ALL` という名前のカーソルを許すと曖昧になる。
 fn validate_cursor_name(raw: &str) -> Result<String, SqlSurfaceError> {
     if raw.eq_ignore_ascii_case("ALL") {
         return Err(SqlSurfaceError::unsupported(
@@ -734,12 +735,24 @@ fn parse_fetch_direction<'a>(
     ))
 }
 
-/// `CLOSE <name>`（規範形のみ）。先頭トークンが `CLOSE`（大小無視）であることは
-/// 呼び出し元（`core.rs::parse_tokens`）が確認済みの前提。
-pub(crate) fn validate_close_tokens(tokens: &[Token]) -> Result<CursorStatement, SqlSurfaceError> {
+/// `CLOSE <name>`（規範形のみ）と、`accept_close_all` のときの `CLOSE ALL`。先頭トークンが `CLOSE`
+/// （大小無視）であることは呼び出し元（`core.rs::parse_tokens`）が確認済みの前提。
+/// `ALL` は 1 語だけを受理し、後続があれば従来の経路で `42601`。引用付きの `"ALL"` も字句解析後は
+/// 同じ `Ident` になり区別できないため `CLOSE ALL` として読む。
+pub(crate) fn validate_close_tokens(
+    tokens: &[Token],
+    accept_close_all: bool,
+) -> Result<CursorStatement, SqlSurfaceError> {
     // 末尾の単一 `;` を受理する（Issue #3171）。
     let tokens = crate::sql::lexer::strip_one_trailing_semicolon(tokens);
     let rest = tokens.split_first().map_or(&[][..], |(_, tail)| tail);
+    if accept_close_all {
+        if let [Token::Ident(w)] = rest {
+            if w.eq_ignore_ascii_case("ALL") {
+                return Ok(CursorStatement::CloseAll);
+            }
+        }
+    }
     let (name_token, rest) = rest
         .split_first()
         .ok_or_else(|| SqlSurfaceError::unsupported("malformed CLOSE statement"))?;
@@ -1325,6 +1338,12 @@ impl CursorRegistry {
         Ok(())
     }
 
+    /// 全カーソルを閉じて課金を 0 に戻す（`CLOSE ALL`）。失敗しない。
+    pub(crate) fn close_all(&mut self) {
+        self.cursors.clear();
+        self.total_bytes = 0;
+    }
+
     /// commit 成功時の移動（ADR D1・D2）。`hold` の個体だけを `held` へ移し、`WITHOUT HOLD` は残す。
     /// 行集合は複製せず、id・位置・`scroll`・バイト課金を保つ。失敗しない。
     ///
@@ -1908,7 +1927,7 @@ mod tests {
                 crate::sql::lexer::tokenize_marked(sql).expect("tokenize"),
             )
         };
-        let stmt = validate_close_tokens(&toks("CLOSE \"current_date\"")).expect("close");
+        let stmt = validate_close_tokens(&toks("CLOSE \"current_date\""), false).expect("close");
         assert_eq!(
             stmt,
             CursorStatement::Close {
@@ -1929,16 +1948,60 @@ mod tests {
     }
 
     #[test]
-    fn close_rejects_all() {
-        let err = validate_close_tokens(&tokens_of("CLOSE ALL")).expect_err("rejected");
-        assert_eq!(err.wire_code(), "42601");
-        let stmt = validate_close_tokens(&tokens_of("CLOSE c")).expect("accepted");
+    fn close_all_is_accepted_when_opened() {
+        for sql in ["CLOSE ALL", "close all", "CLOSE ALL;"] {
+            let stmt = validate_close_tokens(&tokens_of(sql), true).expect(sql);
+            assert_eq!(stmt, CursorStatement::CloseAll, "{sql}");
+        }
+        for sql in ["CLOSE ALL;;", "CLOSE ALL x", "CLOSE ALL ALL", "CLOSE"] {
+            let err = validate_close_tokens(&tokens_of(sql), true).expect_err(sql);
+            assert_eq!(err.wire_code(), "42601", "{sql}");
+        }
+        let stmt = validate_close_tokens(&tokens_of("CLOSE c"), true).expect("accepted");
         assert_eq!(
             stmt,
             CursorStatement::Close {
                 name: "c".to_string()
             }
         );
+    }
+
+    // tracked: #4408
+    #[test]
+    fn close_all_is_rejected_until_opened() {
+        for sql in ["CLOSE ALL", "CLOSE ALL;"] {
+            let err = validate_close_tokens(&tokens_of(sql), false).expect_err(sql);
+            assert_eq!(err.wire_code(), "42601", "{sql}");
+        }
+        let stmt = validate_close_tokens(&tokens_of("CLOSE c"), false).expect("accepted");
+        assert_eq!(
+            stmt,
+            CursorStatement::Close {
+                name: "c".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn registry_close_all_resets_count_and_charge() {
+        let mut registry = CursorRegistry::new();
+        let empty = QueryResult {
+            columns: vec![],
+            rows: vec![],
+        };
+        for i in 0..MAX_CURSORS_PER_SESSION {
+            registry
+                .declare(format!("c{i}"), empty.clone(), CursorScroll::NoScroll)
+                .expect("within limit");
+        }
+        registry.close_all();
+        assert_eq!(registry.charged_bytes(), 0);
+        assert!(!registry.contains("c0"));
+        for i in 0..MAX_CURSORS_PER_SESSION {
+            registry
+                .declare(format!("n{i}"), empty.clone(), CursorScroll::NoScroll)
+                .expect("slots freed");
+        }
     }
 
     #[test]
@@ -2451,7 +2514,7 @@ mod tests {
             );
         }
         assert_eq!(
-            validate_close_tokens(&tokens_of("CLOSE c;")).expect("close"),
+            validate_close_tokens(&tokens_of("CLOSE c;"), false).expect("close"),
             CursorStatement::Close {
                 name: "c".to_string()
             }
@@ -2464,7 +2527,7 @@ mod tests {
         );
         assert!(declare.is_ok(), "{declare:?}");
         for sql in ["CLOSE c;;", "CLOSE ALL;"] {
-            let err = validate_close_tokens(&tokens_of(sql)).expect_err(sql);
+            let err = validate_close_tokens(&tokens_of(sql), false).expect_err(sql);
             assert_eq!(err.wire_code(), "42601", "{sql}");
         }
         for sql in ["FETCH 1 FROM c;;", "FETCH ALL FROM c;;"] {

@@ -877,6 +877,18 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 受理は閉じたまま（試験用の入口で開ける）。試験: `tests/wire_proto/wire27_with_hold_portal_release.rs`・`tests/sql_named/sql_cursor_with_hold_abandon.rs`・`extended_query.rs` の単体試験
 - 対象外: 同じ Sync サイクルの portal の失効（#4409）、held の個体の portal への束縛・Describe・再開時の再検査（#4405）、優先順位表の 1 か所での結線（#4410）、`CLOSE ALL`（#4406）、受理の開放（#4408）、網羅試験（#3341）。簡易クエリの暗黙 Tx の commit 失敗・差し替えの閉鎖は engine 実装の経路を単体では固定しておらず、結合試験は未整備（#3341 で扱う）
 
+## 実装記録（#4406: `CLOSE ALL`）
+
+- 構造: `CursorStatement::CloseAll`（公開 enum への variant 追加。BREAKING CHANGE）・`validate_close_tokens(tokens, accept_close_all)`・`CursorRegistry::close_all`（本数と課金を 0 に戻す）・`SessionTransaction::close_all_cursors`（`Active` は両登録簿、`Idle` は held 登録簿。それ以外の状態は `internal_error` で閉じない）。タグは `SqlOutcome::CloseCursor` で件数は返さない
+- 受理の入口: `WITH HOLD` と同じ `with_hold_cursors_accepted`（試験用の入口 `accept_with_hold_cursors_for_tests`）で開く。既定は従来どおり `42601`。D3 が両者の同時の開放を定めているため新しいフラグは作らず、#4408 が入口を取り除けば同時に開く
+- ロールの照合も D4 の再検査も掛けない（ロールに関わらず全て閉じる）。`ROLLBACK`・`ROLLBACK TO` で戻らない
+- 優先順位の行 1〜4 は既存の parse 前の判定で効く（`Failed` は `25P02`・期限切れの最初の文は `54000`・文数と持続時間の上限）。カーソルは閉じない
+- Tx 文脈の無い入口（`dump_restore` の SQL 実行・HTTP の DDL）は `Close` と同じ固定の `34000`。登録簿が見えないため、成功を装わない
+- `search_path` の除外（`temp_route.rs`）と権限ゲート（`NotApplicable`）は `Close` と同じ
+- 引用付きの `CLOSE "ALL"`: 字句解析後は `Ident` で区別できず、`CLOSE ALL` と同じに読む（意図した差。PG17 は `ALL` という名前のカーソルが無いエラー）。区別するには lexer の変更が要り、他の文種へ波及するため行わない。試験で固定（実測は #3341）
+- 試験: `tests/sql_named/sql_cursor_close_all.rs`・`tests/sql4406_close_all_txn_expiry.rs`（実時間に依存するため単独）・`tests/wire_proto/wire15_cursor.rs`（タグ）・`sql/cursor.rs` の単体試験
+- 対象外: 本番での受理の開放（#4408）、`CLOSE <name>` のロールの照合・優先順位の 1 か所での結線（#4410）、プーラー向けの文書（#4412）、`DISCARD ALL`（#3545）、網羅試験・PG17 の実測（#3341）
+
 ## 判断記録
 
 | 項目 | 内容 |
