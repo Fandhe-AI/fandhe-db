@@ -14019,8 +14019,8 @@ impl EngineCore {
     ///   内側 SELECT 自体の実行は [`Self::execute_cursor_inner_query`] へ
     ///   委譲し、実行後に確定した [`crate::sql::exec::QueryResult`] をバイト
     ///   上限判定込みで登録する（[`crate::sql::cursor::CursorRegistry::declare`]）。
-    /// - `FETCH`／`CLOSE`: `CursorRegistry` への委譲のみ。検索本体は再実行
-    ///   しない。
+    /// - `FETCH`／`MOVE`／`CLOSE`: `CursorRegistry` への委譲。検索本体は再実行
+    ///   しない。held 登録簿の個体への `FETCH`／`MOVE` は D4 の再検査を先に行う。
     fn execute_cursor_in_active_txn<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -14039,17 +14039,50 @@ impl EngineCore {
             } => self.declare_cursor_rows(ctx, session, txn, name, query, *scroll, *hold, false),
             CursorStatement::Fetch { name, direction } => {
                 // `ALL` の上限は結果行数 cap と同じ値で多層防御として判定する（Issue #3174・#3335）。
+                self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
                 let result =
                     txn.fetch_cursor(name, *direction, self.result_limits.max_result_rows())?;
                 Ok(crate::sql::SqlOutcome::Fetch(result))
             }
             CursorStatement::Move { name, direction } => {
+                self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
                 let moved = txn.move_cursor(name, *direction)?;
                 Ok(crate::sql::SqlOutcome::Move(moved))
             }
             CursorStatement::Close { name } => {
                 txn.close_cursor(name)?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
+            }
+        }
+    }
+
+    /// held 登録簿の個体への `FETCH`／`MOVE` の前に D4 の再検査を行う（Tx 登録簿の個体・不在は素通し）。
+    /// 失敗した個体は held 登録簿から閉じる（`34000` のロール不一致は閉じない）。読み取り源は操作ごとに
+    /// 開く確定済みの読み取り Tx と、writer があればその Tx（厳しい側）。
+    fn recheck_held_cursor_before_motion(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'_>,
+        name: &str,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::cursor_recheck::{recheck_at_operation, HeldCursorInvalidated};
+        use crate::sql::transaction::HeldLookup;
+
+        let verdict = match txn.held_cursor_lookup(name)? {
+            HeldLookup::NotHeld => return Ok(()),
+            HeldLookup::HeldWithoutPremise => Err(HeldCursorInvalidated::PremiseChanged),
+            HeldLookup::Held(premise) => {
+                recheck_at_operation(&self.storage, txn.write_txn(), premise, session, ctx)
+            }
+        };
+        match verdict {
+            Ok(()) => Ok(()),
+            Err(inv) => {
+                if inv.closes_cursor() {
+                    txn.close_held_cursor(name);
+                }
+                Err(inv.into_error())
             }
         }
     }
@@ -14087,11 +14120,13 @@ impl EngineCore {
                 self.declare_cursor_rows(ctx, session, txn, name, query, *scroll, true, true)
             }
             CursorStatement::Fetch { name, direction } => {
+                self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
                 let result =
                     txn.fetch_cursor(name, *direction, self.result_limits.max_result_rows())?;
                 Ok(crate::sql::SqlOutcome::Fetch(result))
             }
             CursorStatement::Move { name, direction } => {
+                self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
                 let moved = txn.move_cursor(name, *direction)?;
                 Ok(crate::sql::SqlOutcome::Move(moved))
             }

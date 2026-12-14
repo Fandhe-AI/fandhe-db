@@ -1033,8 +1033,6 @@ struct OpenCursor {
     hold: bool,
     /// 宣言時に取った再検査の記録（`WITH HOLD` のときだけ `Some`。ADR D4）。保持量は `bytes` に算入済み
     /// （`Box` の中身は `retained_bytes` が数え、ポインタ分は `bytes` 側で足す）。
-    // 照合側の結線は #4402。それまで読み出しは無い。
-    #[allow(dead_code)]
     premise: Option<Box<crate::sql::cursor_recheck::HeldCursorPremise>>,
 }
 
@@ -1135,6 +1133,14 @@ impl CursorRegistry {
             self.total_bytes
                 .saturating_add(other.map_or(0, Self::charged_bytes)),
         )
+    }
+
+    /// 名前のカーソルの再検査の記録。外側の `None` は不在、内側の `None` は記録なし。
+    pub(crate) fn premise_of(
+        &self,
+        name: &str,
+    ) -> Option<Option<&crate::sql::cursor_recheck::HeldCursorPremise>> {
+        self.cursors.get(name).map(|c| c.premise.as_deref())
     }
 
     /// 名前のカーソルが登録済みか。

@@ -3944,3 +3944,5 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `cursor_recheck/tests.rs` の単体（課金・移動・予算の境界・指紋上限の `54000`）
 - 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
 - 対象外: 操作ごとの再検査の結線と閉鎖（#4402）、宣言の読み取り Tx 化（#4403）、作成のときだけ進む識別子（#4300）、本番での受理の開放（#4408）、網羅試験（#3341）。
+
+- #4402（WITH HOLD の再検査・閉鎖）: held 登録簿の個体への `FETCH`／`MOVE` のたびに D4 の再検査を行い、`42501`／`55000` で閉じる（Tx 登録簿の個体は対象外）。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4402）」。テスト: `tests/sql_named/sql_cursor_with_hold_recheck.rs`・`cursor_recheck/tests.rs`。対象外: `CLOSE` の照合・優先順位表（#4410）、Describe・portal の再開（#4405）、宣言の読み取り Tx 化（#4403）、`CLOSE ALL`（#4406）、受理の開放（#4408）。依存・CI の変更なし。
