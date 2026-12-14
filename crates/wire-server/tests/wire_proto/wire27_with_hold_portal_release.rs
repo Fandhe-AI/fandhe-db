@@ -187,6 +187,22 @@ fn completed_portal_then_commit_keeps_the_held_cursor() {
 }
 
 #[test]
+fn resumed_portal_completing_releases_the_unsent_rows_mark() {
+    let (core, _g) = new_core();
+    let mut s = connect(core);
+    begin_with_hold_cursor(&mut s);
+    parse_bind(&mut s, "p", "FETCH 3 FROM c");
+    execute_suspending(&mut s, "p", 1);
+    send_length_prefixed_message(&mut s, b'E', &cstr_body(&["p"], &0i32.to_be_bytes()));
+    for _ in 0..2 {
+        assert_eq!(read_message(&mut s).0, b'D');
+    }
+    assert_eq!(read_message(&mut s).0, b'C');
+    sync(&mut s);
+    assert_eq!(simple_result(&mut s, "FETCH 1 FROM c"), Ok(1));
+}
+
+#[test]
 fn close_portal_inside_tx_then_commit_does_not_carry_the_cursor_over() {
     let (core, _g) = new_core();
     let mut s = connect(core);

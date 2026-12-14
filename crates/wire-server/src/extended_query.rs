@@ -3199,7 +3199,15 @@ fn execute_portal<'e, S: WireStream>(
         Ok(finished_tag)
     })();
     match finished {
-        Ok(Some(tag)) => set_state(portal, PortalState::Done { tag }, &mut *txn),
+        Ok(Some(tag)) => {
+            set_state(portal, PortalState::Done { tag }, &mut *txn);
+            // 送出で frames が空になり set_state からは所有が見えないため、再開前の保持有無で印を外す。
+            if was_unsent {
+                if let Some(binding) = &portal.cursor_binding {
+                    txn.set_cursor_rows_pending(binding.cursor_id, false);
+                }
+            }
+        }
         Ok(None) => {
             if let Some(binding) = &portal.cursor_binding {
                 let now = holds_unsent_rows(portal);
