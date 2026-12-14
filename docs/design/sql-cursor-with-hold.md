@@ -842,7 +842,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 宣言: `WITH HOLD` の `DECLARE` は、行を生成するのと同じ読み取り源 1 つで「記録つきの権限ゲート → `capture_premise_in_txn` → 行の生成」を順に行い、記録を `OpenCursor` へ持たせる（`WITHOUT HOLD` は従来どおり記録を取らない）。起点は解析が実在を確認した直接参照名
 - 課金（D5）: カーソル 1 本の課金は「行の概算 + 記録の保持量」。記録の保持量は行の生成より前に残容量から差し引く（`rows_budget_after_premise`）。記録だけで残容量を超えれば行を生成せず `54000`。課金は `bytes` に含めるので、合算上限・COMMIT の移動（再課金なし）・`CLOSE`・savepoint の巻き戻しは変更なしで記録の分も扱う
 - 指紋の件数・バイトの上限超過は `54000` で `DECLARE` が失敗し、カーソルを作らない。起点の消失は `55000`
-- 残る隙: `Committed` 枝の検証（`validate_declare_inner`）は読み取り Tx を開く前の照会のまま。参照先が消えれば `55000`／`42501` で拒否する側に倒れる。塞ぐのは #4403
+- 残る隙: `Committed` 枝の検証（`validate_declare_inner`）は読み取り Tx を開く前の照会のまま。参照先が消えれば `55000`／`42501` で拒否する側に倒れる。#4403 で塞いだ
 - 受理は閉じたまま（試験用の入口で開ける）。照合側の結線は #4402
 
 ## 実装記録（#4402: FETCH・MOVE ごとの再検査と閉鎖）
@@ -856,6 +856,15 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - `BYPASSRLS` の剥奪: `ALTER ROLE ... BYPASSRLS` は `42501` で拒否され、`PolicyActor::from_session` の `bypass_rls` は常に `false`。宣言時と操作時が同じ値になるため、SQL から剥奪による `55000` は作れない（結合テストで前提を固定）。属性を付与できるようにするときは、`visibility_actor` が読み取り判定と同じ読み取り源から実属性を取り、可視性の指紋（`VisibilityPrint` が `bypass_rls` を比較に含む）で照合させること。受け皿の Issue は無く、オーナーの判断事項
 - 受理は閉じたまま（試験用の入口で開ける）
 - 対象外: `CLOSE` の照合・優先順位表の 1 か所化・`ALL` の `54000` との隣接（#4410）、Describe・portal の再開（#4405）、宣言の読み取り Tx 化（#4403）、`CLOSE ALL`（#4406）、網羅試験（#3341）
+
+## 実装記録（#4403: 宣言の単一の読み取り Tx と一時表の拒否）
+
+- 変更点: `declare_cursor_rows` は、確定状態を読む経路（Tx 外・writer 取得済みで dirty も DDL も無い明示 Tx）で入口に読み取り Tx を 1 本だけ開き、検証（`validate_declare_inner`・ビューの展開を含む）・権限ゲート・前提の記録・行の生成へ同じ Tx を渡す。`BeginSnapshot`・`Writer` 枝は従来どおり 1 つの読み取り源を使う
+- 試験フック: `#[cfg(test)]` のスレッドローカル（`core/declare_stage_hook.rs`）で、`Entered`・`ReadSourceOpened`・`Validated`・`PremiseCaptured` の各段に別セッションのビュー置換を差し込む。結果の組は「置換前の行と指紋」か「置換後の行と指紋」だけになる（単体試験 `core/with_hold_declare_snapshot_tests.rs`）。Tx 内の `Committed` 枝は writer の permit を持つ宣言側と DDL が衝突するため差し込み試験を置かず、Tx 外と同じ実装を共有する
+- parse 段の名前解決（search_path・修飾名から内部キー `#<schema_id>.<name>` への変換）は単一の読み取り Tx の外に残す。キーは再利用されず、参照先が消えれば同じ読み取り Tx の中で `42P01`／`55000` で拒否され、作り直されれば行と指紋（定義の版を含む）が新しい側で揃う
+- 一時表: 一時表を含む `DECLARE ... WITH HOLD` は `route_temp_statement` 経由で `0A000`（`feature not supported: this statement is not supported on temporary tables`）。`pg_temp.` 修飾は `0A000`（`feature not supported: relations in this schema are not supported`）。カーソルは作られない。持ち越した後に同名の一時表を作っても、再検査は永続の relation の定義で照合するため、行・位置・閉鎖は変わらない。試験: `tests/sql_named/sql_cursor_with_hold_temp.rs`
+- 受理は閉じたまま（試験用の入口で開ける）
+- 対象外: Describe・portal の再開（#4405）、`CLOSE ALL`（#4406）、網羅試験（#3341）、本番での受理の開放（#4408）。一時表を含む WITH HOLD の受理は D4 の一時表の項で範囲外
 
 ## 判断記録
 
