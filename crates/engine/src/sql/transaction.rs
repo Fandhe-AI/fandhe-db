@@ -997,6 +997,16 @@ impl Default for TransactionLimits {
     }
 }
 
+/// [`SessionTransaction::held_cursor_lookup`] の結果。
+pub(crate) enum HeldLookup<'a> {
+    /// held 登録簿に無い（Tx 登録簿の個体、または不在）。
+    NotHeld,
+    /// held 登録簿の個体と、その再検査の記録。
+    Held(&'a crate::sql::cursor_recheck::HeldCursorPremise),
+    /// held 登録簿の個体だが記録が無い（fail-closed で閉じる）。
+    HeldWithoutPremise,
+}
+
 /// 接続（セッション）ごとに 1 つ保持する明示トランザクションの状態機械。
 pub struct SessionTransaction<'e> {
     state: TxnState<'e>,
@@ -3022,6 +3032,25 @@ impl<'e> SessionTransaction<'e> {
             TxnState::Active(_) | TxnState::Idle => Ok(&mut self.held_cursors),
             _ => Err(internal_error()),
         }
+    }
+
+    /// held 登録簿の個体の有無と再検査の記録（D4。`FETCH`／`MOVE` の再検査の入口）。
+    /// 登録簿の選び方は [`Self::cursor_registry_for`] と同じで、Tx 登録簿の個体は `NotHeld`。
+    pub(crate) fn held_cursor_lookup(&self, name: &str) -> Result<HeldLookup<'_>, SqlSurfaceError> {
+        match &self.state {
+            TxnState::Active(active) if active.cursors.contains(name) => Ok(HeldLookup::NotHeld),
+            TxnState::Active(_) | TxnState::Idle => Ok(match self.held_cursors.premise_of(name) {
+                None => HeldLookup::NotHeld,
+                Some(None) => HeldLookup::HeldWithoutPremise,
+                Some(Some(p)) => HeldLookup::Held(p),
+            }),
+            _ => Err(internal_error()),
+        }
+    }
+
+    /// 再検査に失敗した held 個体を閉じる（held 登録簿だけ。`ROLLBACK` でも戻らない）。不在なら何もしない。
+    pub(crate) fn close_held_cursor(&mut self, name: &str) {
+        let _ = self.held_cursors.close(name);
     }
 
     /// `FETCH`（`34000`・`55000`・`54000` は登録簿の契約どおり）。

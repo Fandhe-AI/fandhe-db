@@ -7,8 +7,9 @@
 //! 開かない（段ごとに別の読み取りを使うと、定義の狭め置換と `SELECT` 付与が同じ commit で確定したとき、どの
 //! 確定状態でも許されなかった組で照合が通って保持行を返す: P0）。
 //!
-//! 呼び出し元: `DECLARE ... WITH HOLD` が [`capture_premise_in_txn`] を呼ぶ（#4401）。Tx 外の `FETCH`／`MOVE`・
-//! Describe(Portal)・中断 portal の再開が [`recheck_at_operation`] を呼ぶ結線は #4402（それまでは単体テストだけが呼ぶ）。
+//! 呼び出し元: `DECLARE ... WITH HOLD` が [`capture_premise_in_txn`] を呼び（#4401）、held 登録簿の個体への
+//! `FETCH`／`MOVE`（Tx 外・明示 Tx 内）が [`recheck_at_operation`] を呼ぶ（#4402）。Describe(Portal)・中断 portal の
+//! 再開・最初の Execute の結線は #4405。
 //!
 //! 契約（spec: WIRE-27・RLS-7・SQL-40）:
 //! - 失敗は [`HeldCursorInvalidated`] で、行は返さない。閉じる失敗（`42501`・`55000`）とカーソルを残す
@@ -18,9 +19,6 @@
 //! - カタログ由来の入力は必ず引数の読み取り源から読む。
 //! - テナントは宣言したセッションのもの。他テナントの状態は結果を変えず、`table_generation` は使わない
 //!   （他テナントの書き込みの有無を観測させない）。
-
-// 照合側の結線は #4402。それまで照合の関数は単体テストだけが呼ぶ。
-#![cfg_attr(not(test), allow(dead_code))]
 
 use crate::catalog::policy::PolicyCommand;
 use crate::catalog::privilege::owner::is_owner_in_txn;
@@ -685,6 +683,7 @@ fn recheck_stages<A: ReadSource, B: ReadSource>(
 
 /// 読み取り源 1 つに対する再検査（単体テストと、呼び出し元の Tx を持たない呼び出し用）。読み取り源は `src` の 1 つだけで、
 /// `&Storage`・`&EngineCore` を取らない。ロールの照合を先頭で行う。
+#[cfg(test)]
 pub(crate) fn recheck_in_txn<R: ReadSource>(
     src: &R,
     premise: &HeldCursorPremise,

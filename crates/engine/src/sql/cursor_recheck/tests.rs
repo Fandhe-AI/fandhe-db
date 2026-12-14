@@ -643,6 +643,47 @@ fn switched_role_requires_set_membership_until_revoked() {
     );
 }
 
+/// 再検査の呼び出し先（定義・ロール・SCHEMA・権限・可視性）には名前付きの取り消しの確認点が無い（#4402 の調査）。
+/// 確認点が足されたらこの固定が落ちる。名前なしの確認点は記録に出ないため、呼び出しグラフの調査結果は ADR に書く。
+#[test]
+fn recheck_passes_no_named_interrupt_site() {
+    let f = fixture("sites");
+    const FROM: u64 = 99;
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let mut s = SessionState::default();
+    s.bind_role_ids(ROLE, FROM);
+    let txn = f.storage.begin_write_txn().expect("begin write");
+    crate::catalog::role::put_membership_in_txn(
+        &txn,
+        TENANT,
+        FROM,
+        ROLE,
+        crate::catalog::role::MembershipOptions {
+            set: true,
+            ..Default::default()
+        },
+    )
+    .expect("put membership");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    let _ = crate::interrupt::take_site_log();
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "ok"
+    );
+    let sites: Vec<&str> = crate::interrupt::take_site_log()
+        .into_iter()
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(sites, Vec::<&str>::new());
+}
+
 /// `FORCE` の切替は、判定の結果（ここでは `Skip` のまま）が同じでも指紋の不一致になる。
 #[test]
 fn force_toggle_is_premise_changed() {
