@@ -1789,3 +1789,83 @@ fn replace_context_entity_refuses_while_legacy_layout_is_pending() {
         if m == "materialized view entities are pending legacy attribution"));
     drop(txn);
 }
+
+#[test]
+fn unique_validity_of_an_older_generation_is_invalid_even_when_the_gate_passes() {
+    use unique_validity::{read_unique_validity, UniqueValidity};
+    let (_g, _p, s) = open("mv-validity-stored-generation");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let b = ctx("b");
+    s.create_index(&scalar_index("ux", "mv", &["label"]).with_unique(true))
+        .expect("index");
+    s.replace_materialized_view_entities("mv", &[(b.clone(), vec![row("y", 1)])], 10)
+        .expect("replace");
+    let declared = s
+        .list_indexes()
+        .expect("list")
+        .into_iter()
+        .find(|d| d.name == "ux")
+        .expect("ux");
+    let key_b = ContextKey::from_context(&b);
+    let valid = |s: &Storage| {
+        let rt = s.db().begin_read().expect("read");
+        read_unique_validity(&rt, &declared, &key_b).expect("validity")
+    };
+    assert_eq!(valid(&s), UniqueValidity::Valid);
+    // 世代を進め、新しい世代の b のメタだけを書く（状態は更新しない）。関門は通るが、状態の世代が古い。
+    let txn = s.begin_write_txn().expect("w");
+    let current = lineage_of(&s, "mv").generation;
+    lineage::store_lineage_in_txn(
+        &txn,
+        "mv",
+        MatviewLineage {
+            generation: current + 1,
+            version: 1,
+        },
+    )
+    .expect("advance");
+    crate::storage::commit_log::note_ddl(&txn, "mv");
+    bump_table_generation_in_txn(&txn, "mv").expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    put_entity_raw(&s, "mv", current + 1, 1, &b, &[row("y", 1)]);
+    {
+        let rt = s.db().begin_read().expect("read");
+        assert!(entity_location::meta_exists_in(
+            &rt,
+            "mv",
+            entity_location::EntityLocation::at("mv", current + 1).expect("loc"),
+            &key_b
+        )
+        .expect("meta"));
+    }
+    assert_eq!(valid(&s), UniqueValidity::Invalid);
+    // 新しい世代で書き直せば有効に戻る。
+    s.replace_materialized_view_entities("mv", &[(b.clone(), vec![row("y", 1)])], 10)
+        .expect("rewrite");
+    assert_eq!(valid(&s), UniqueValidity::Valid);
+}
+
+#[test]
+fn unattributed_definition_never_reads_valid() {
+    use unique_validity::{read_unique_validity, UniqueValidity};
+    let (_g, _p, s) = open("mv-validity-unattributed");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let a = ctx("a");
+    s.create_index(&scalar_index("ux", "mv", &["label"]).with_unique(true))
+        .expect("index");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("replace");
+    revert_to_legacy_layout(&s, "mv", &[(&a, &[row("x", 1)])]);
+    let declared = s
+        .list_indexes()
+        .expect("list")
+        .into_iter()
+        .find(|d| d.name == "ux")
+        .expect("ux");
+    let key_a = ContextKey::from_context(&a);
+    let rt = s.db().begin_read().expect("read");
+    assert_eq!(
+        read_unique_validity(&rt, &declared, &key_a).expect("validity"),
+        UniqueValidity::Invalid
+    );
+}

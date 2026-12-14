@@ -3884,6 +3884,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `scripts/crash_test_ddl.sh` の各セットの通常の 60 反復の後に、狙い撃ちの反復を 3 回足した。writer を SIGSTOP で止めて write.log の最後の進行行を覗き、`STMT ... stage=5` なら止めたまま SIGKILL、そうでなければ SIGCONT で再開して覗き直す（上限 500 回。上限なら通常どおり SIGKILL）。kill 後の分類・判定は通常の反復と同じで、stage 5 の実行中の観測が 0 件なら従来どおり失敗する。通常の反復の待機・判定は変えていない。
 - 対象外: なし。
 
+### Issue #4315: matview の一意性の有効性の状態を世代に結び付ける（TABLE-42 のポインタ）
+
+- 変更: `matview_unique_validity` の値を v2（`[版][世代 u64 LE][件数][エントリ*]`）にした。キー・型の組（`SHAPES`）は不変。`read_unique_validity` は、現行の世代の実体メタ（関門）に加えて値の世代の一致を要求し、v1・世代 0・世代違い・decode 不能・未帰属の定義を無効と読む。`encode_eligible_entries` は世代を受け取り（世代 0 は有効にしない）、`mark_*`・`mark_index_valid_for_context_in_txn` は現行の世代で書き、別の世代・v1 の既存値は引き継がない。`remove_index_unique_validity_in_txn` は保存された世代のまま書き戻し、v1 は消す。DROP・CREATE の同期消去と起動時の文脈の掃除は変えない。方式の理由は `matview-materialization-boundary.md` の 8 節「状態の世代化（#4315）」。
+- 挙動差: 既存 DB の v1 状態は全文脈で無効と読むため、`REFRESH ... CONCURRENTLY` は plain の `REFRESH`（または実体化ジョブの入れ替え・`CREATE UNIQUE INDEX`）で v2 に書き直されるまで `55000` になる（ダンプ復元後と同じ回復手順）。
+- 検証: `core/matview_unique_validity_generation_tests.rs`（`WITH NO DATA` → `WITH DATA`・同名の再作成・掃除の未完了・v1。関門を通る形で旧世代の値を書き戻し、`read_unique_validity` の無効・bob の `CONCURRENTLY` の `55000`・`ON CONFLICT` の `42809`・alice の成功を確認）、`catalog/materialized/tests.rs`・`unique_validity/tests.rs` の世代・v1・世代 0 のケース。`read_unique_validity` の世代の比較を外すと新テストが失敗することを確認し、元に戻した。`table_generation_bump_coverage` の行番号を更新した。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 更新待ち・更新失敗の文脈の有効性と適格は #4316。
+
 ### Issue #4314: REFRESH ... CONCURRENTLY の未実体化の判定を実行者の文脈の状態で行う（TABLE-42 のポインタ）
 
 - 変更: `catalog/materialized.rs` に `context_materialized_in` を足し、`matview_exec.rs` の前提検査を共有フラグ `populated` の直接判定から置き換えた。実行者が初回待ち・初回失敗のときは `55000` ではなく `0A000`。メタ不明・I/O エラーも固定文言の `0A000`（fail-closed）
@@ -3897,3 +3904,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 付け替え先: TimeZone・thread-local は #4313、`populated` と `CONCURRENTLY` の SQLSTATE は #4314、有効性の状態の世代化は #4315、更新待ち・更新失敗の文脈の有効性と適格は #4316、Tx 内の REFRESH・DROP と `DROP TABLE/VIEW ... CASCADE` が matview に及ぶ形は #3703
 - 依存・`unsafe`・公開 API・CI 構成の変更なし
 - 対象外: #3632 の close は突合の後に行う。Tx 内の REFRESH・DROP・`DROP SCHEMA ... CASCADE` は #3703。spec（TABLE-42）の改訂の要否は spec リポ側で扱う。
+## Issue #4330（DDL 済みの Tx の結合 DML・`MERGE`・ビュー書き込みと DROP・RENAME・作り直しの後の参照の PG17 実機照合。SQL-80・SQL-53・SQL-79・TABLE-43 のポインタ。親 #3533）
+
+- 変更: 照合シナリオ 5 ファイル（`scripts/pg17_compare/txn_ddl/` の `joined_dml_view_source`・`merge_after_ddl`・`view_write_after_ddl`・`drop_rename_recreate_refs`・`add_column_backfill`）と、`docs/design/explicit-transaction.md` の「PG17 との差」節（環境表・系統 5 の 2 行の解消・F5 の SQLSTATE の項目の解消・「後続の記録（#4330）」）
+- 結果: 照合した 161 形のうち、一致 105・差 56（受け皿の内訳は #4333・#4355・#4335・#4336 と、既存の意図的な差 #3978・#3822）。系統 5 の未照合の 2 行は一致。本実装が PG17 より寛容な形は無かった
+- 実測: 同じ `postgres:17.11` と main の `0563765b`。PG17 と本実装の記録を 2 回流して完全に一致した
+- 依存・`unsafe`・公開 API・CI 構成・本番コード・ドライバの変更: なし
+- 対象外: 差を揃える実装（#4333〜#4336・#4355）。テナント境界・束縛ロールの主体別の照合（単一テナントのユーザーでは作れないため対応しない）。
