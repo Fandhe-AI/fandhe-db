@@ -2724,6 +2724,7 @@ Tx 内 DDL の実装（#3546〜#3554 ほか）が「未検証」のまま残し�
 | #3815 の実測 | 同じ `postgres:17.11`（同じイメージ ID）と、main の `a1c5f71b` の wire-server（release）。新しい 7 ファイル（`param_type_change`・`result_column_type`・`vanished_column`・`rewind_positions`・`autocommit_after_commit`・`update_from`・`bound_portal`）だけを流し、PG17 と本実装の記録（`PG17_KEEP_OUT`）を 2 回流して完全に一致することを確かめた。既存シナリオは流し直していない |
 | #3711 の実測 | 同じ `postgres:17.11`（同じイメージ ID）、docker 29.10.0。新しい 1 ファイル（`default_acl_implicit_sequence`）だけを流し、PG 側の記録を 2 回流して一致することを確かめた。終了コードは 1（本実装側が `has_sequence_privilege` 未対応のため。実行失敗ではない） |
 | #3855 の実測 | 同じ `postgres:17.11`（同じイメージ ID `sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f`）、docker 29.10.0、main の `65209d1d` の wire-server（release）。新しい 9 ファイル（`quoted_reserved_` の `true`・`false`・`null`・`user`・`current_user`・`session_user`・`current_date`・`current_timestamp`・`control`）だけを流し、PG17 と本実装の記録（`PG17_KEEP_OUT`）を 2 回流して完全に一致することを確かめた。既存シナリオは流し直していない。終了コードは両回とも 1（差あり）で、実行失敗ではない |
+| #4330 の実測 | 同じ `postgres:17.11`（同じイメージ ID `sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f`）、docker 29.10.0、main の `0563765b` の wire-server（release）。新しい 5 ファイル（`joined_dml_view_source`・`merge_after_ddl`・`view_write_after_ddl`・`drop_rename_recreate_refs`・`add_column_backfill`）だけを 1 ファイルずつ流し、PG17 と本実装の記録（`PG17_KEEP_OUT`）を 2 回流して 10 件すべて完全に一致することを確かめた。既存シナリオは流し直していない。終了コードは 4 ファイルが 1（差あり）、`add_column_backfill` が 0（全件一致）で、2（実行失敗）は無い。レビュー指摘で `view_write_after_ddl` の列の `DROP`（依存による `2BP01` の形と `CASCADE` の形に分けた）と基表の改名の後の読み取り（新名 `u2` へ直した）を直し、同じイメージと `3df1b159` の wire-server（release）でこの 1 ファイルだけを 2 回流し直して記録が完全に一致することを確かめた（終了コードは両回とも 1） |
 
 ### 手順
 
@@ -2768,6 +2769,8 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 
 旧記録の「本実装は `42P01`、PG は `3F000`」は、今の実装では `0A000` と `42P01` の差になっている。
 
+親 #3533 の F5 の SQLSTATE の項目（`DROP SCHEMA ... CASCADE` の後の参照が `42P01` か `3F000` か）は、本系統の実測（PG17 は `42P01`）で解消済み。本実装との差（`0A000`）の扱いは #3697 の記録に従う。
+
 #### 系統 3: 拡張クエリの再計画
 
 | 形（Tx 内の DDL の後） | PG17 | 本実装 | 扱い |
@@ -2807,8 +2810,8 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | Tx 内 `CREATE TABLE` の SERIAL・IDENTITY の採番、`ROLLBACK` の後の参照（`42P01`）、作り直した後の採番 | 一致 | 同 | 一致 |
 | IDENTITY ALWAYS への明示値（`428C9`）・BY DEFAULT への明示値と採番 | 一致 | 同 | 一致 |
 | 表を作った後の `SAVEPOINT` へ戻る `ROLLBACK TO` の後の採番・`IF NOT EXISTS`・不正なオプション | 一致 | 同 | 一致 |
-| `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3533。engine 側の埋め戻し規則は `sql80_txn_add_column_serial.rs` が固定） |
-| 既存行のある表への `ADD COLUMN ... serial` | 成功 | 成功（#3800） | engine 側の規則はテストで固定。PG17 の実機照合は #3533（原因は列名 `id` の構文段の予約。採番方式の表では受理） |
+| `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | 同上 | 解消（#4330 で 1 形 1 Tx に分けて再照合し一致。「後続の記録（#4330）」の埋め戻しの表） |
+| 既存行のある表への `ADD COLUMN ... serial` | 成功 | 成功（#3800） | 解消（#4330 で実測し一致。「後続の記録（#4330）」の埋め戻しの表。列名 `id` の構文段の予約は #3800 の記録のまま） |
 | Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`501`） | 受理（#3798。engine・wire のテストが同じ絶対値を固定） | 解消（#3798。再照合で一致） |
 | `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `5`・`100`（#3798。engine のテストが固定） | 解消（#3798。再照合で一致） |
 
@@ -3051,6 +3054,107 @@ PG17 実測（`scripts/pg17_compare.sh scripts/pg17_compare/txn_ddl/srf_expr_vie
 - **固定したテスト**: `crates/engine/tests/table_rls/sql40_default_privileges_txn_sequence.rs`（autocommit と Tx の一致・`ADD COLUMN` の不適用・既定なしの全拒否・明示 GRANT の陽性対照・3 テナントの越境・ROLLBACK と内部 ID の再利用）。`ADD COLUMN` の不適用の固定には `intentional` の注記を付けた。
 - **照合環境**: 照合シナリオ `scripts/pg17_compare/txn_ddl/default_acl_implicit_sequence.scn`。`postgres:17.11`（イメージ ID `sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f`）、docker 29.10.0。PG 側の記録を 2 回流して完全に一致した。本実装側はハーネスのユーザーがカタログのロールに束縛されず、`has_sequence_privilege` も未対応（`42883`）のため観測できない。本実装の列は engine の結合テストを正とする。
 - **系統 5 の埋め戻し**: 既存行のある表への `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` は、今回も照合していない（PG17 実機照合の受け皿は #3533）。
+
+### 後続の記録（#4330）: 結合 DML・`MERGE`・ビュー書き込みと DROP・RENAME・作り直しの後の参照（SQL-80・SQL-53・SQL-79・TABLE-43 のポインタ。親 #3533）
+
+DDL 済みの Tx の結合 DML・`MERGE`・ビュー書き込みと、DROP・RENAME・作り直しの後の参照を、#3698 と同じ使い捨ての `postgres:17.11` で実測した。本小節は、旧い節（#3718・#3735・#3736・#3827〜#3829・#3971〜#3976・#3978・#3779〜#3787・#4235〜#4237・#3800・#3712）の「PG17 の実機照合は未実施」の記述の正とする（旧い節は書き換えない）。差を揃える実装は対象外で、差ごとの受け皿を「扱い」の列に書く。本番コード・ドライバ（`scripts/pg17_compare.py`）は変えていない。
+
+**流したシナリオ**（`scripts/pg17_compare/txn_ddl/`。環境と手順は上の「環境」「手順」）
+
+| ファイル | 投入した SQL の要旨 |
+| -------- | ------------------- |
+| `joined_dml_view_source.scn` | 表 `u`・`src`・無関係の `z`、`src` を読む単純形・連鎖・WHERE つき・列別名つきのビューと matview を autocommit で作る。Tx 内で `ALTER TABLE z ADD COLUMN ... DEFAULT`（基表への `ADD COLUMN`・`DROP VIEW`・Tx 内の `CREATE VIEW`・`CREATE TABLE` の形もある）をした後に `UPDATE ... FROM`・`DELETE ... USING`（元は実表・ビュー・matview・部分クエリ）とデータ変更 CTE を流す |
+| `merge_after_ddl.scn` | 同じ前提に、対象用のビュー（単純形・`WITH CHECK OPTION`・集約）を足す。DDL の後に `MERGE`（対象と元の組み合わせ・`MATCHED` の `UPDATE`・`DELETE`・`NOT MATCHED` の `INSERT`）を流す |
+| `view_write_after_ddl.scn` | 単純形・`CHECK OPTION`・集約・列別名のビューと matview。確定済みのビュー・基表に `ADD COLUMN` した後・同じ Tx で作ったビューへの `INSERT`・`UPDATE`・`DELETE`（`RETURNING` を含む）、`DROP VIEW`・作り直し・基表の `RENAME`・`DROP COLUMN`（依存による拒否と `CASCADE`）・`DROP TABLE ... CASCADE` の後の書き込み、INSTEAD OF トリガつきビュー、Bind の後に DDL を挟んだ portal の Execute |
+| `drop_rename_recreate_refs.scn` | `DROP VIEW`・`DROP SEQUENCE`・`DROP TYPE`・所有 SEQUENCE を道連れにする `DROP TABLE`・`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT`・同名の作り直し・自動名の取り直し・matview を道連れにする `CASCADE`・改名の入れ替え・戻し・消した名前への改名・`RENAME` の後の CTAS を、Tx 内の DDL の後の `SELECT`・`INSERT`・`nextval` で確かめる。matview は `BEGIN` の前に作る |
+| `add_column_backfill.scn` | 3 行ある表へ `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY`・`BY DEFAULT AS IDENTITY`・`serial` を足し、`COMMIT` の前後の値・続く `INSERT` の採番・`ROLLBACK` の後・所有 SEQUENCE の `nextval`・同じ Tx での `DROP COLUMN`・空の表を、形ごとに表を作り直して流す |
+
+- **方針**: 1 形 1 Tx（`BEGIN` から `ROLLBACK`・`COMMIT` で閉じる。先行する拒否の `25P02` が後続の形を隠さない。#3698 で IDENTITY の埋め戻しが未照合になった原因への対処）。表・ビュー・matview・行は Tx の外で準備し、受理された形は後続の `SELECT` で行の値まで比べた。DDL は結線済みの種別（無関係の表への `ADD COLUMN`、または対象の基表への `ADD COLUMN`）を使い、差が DDL の種別でなく照合したい形に出るようにした。
+- **拡張クエリの 2 形**: (i) DDL の後に Parse・Bind・Execute、(ii) `BEGIN` の前に Parse し、DDL の後に Describe(S)、別の Tx で Bind・Execute（#3815 の流儀）。表の「簡易」は簡易クエリ、「(i)」「(ii)」は上の 2 形。表に書かない段は両側が一致している。(ii) の Parse が本実装で拒否される形は、後続の Describe・Execute が `08P01`（宣言なし）になるので、表では Parse の段の拒否だけを書く。
+- **照合しなかった形**: テナント境界・束縛ロールの主体別の表（単一テナントのユーザーでは作れないため対応しない。#3698 と同じ理由）。宣言 OID の要る引数の形（ドライバが宣言 OID を送れないため未照合）。DROP・RENAME・作り直しの拡張クエリは、DDL の前に Parse した `SELECT` の代表形に限った。
+- **件数**: 照合した形は結合 DML 30・`MERGE` 20・ビュー書き込み 36・DROP/RENAME/作り直し 59・埋め戻し 16（いずれも簡易と拡張の別段は 1 形に数える）。一致 15・11・25・38・16、差 15・9・11・21・0。差は下の表のとおり、すべて受け皿の番号か意図的な差の記録に割り当てた（新しい Issue は起票していない）。
+- **fail-open の疑い**: 本実装が PG17 より寛容な形（PG17 が拒否し本実装が受理）は見つからなかった。差はすべて、本実装が受理しない（`0A000`・`42601`・`2BP01`）か、拒否の段・SQLSTATE が違う側。INSTEAD OF トリガつきビューは、本実装が `CREATE TRIGGER` の段で `0A000` を返しトリガが作られないため、PG17 と同じ前提を作れず照合できていない（下の表）。
+
+#### 結合 DML（`joined_dml_view_source.scn`）
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| `UPDATE ... FROM`・`DELETE ... USING` の元が実表・単純形ビュー・連鎖ビュー・WHERE つきビュー、`RETURNING`、元の基表への `ADD COLUMN`、Tx 内で作った表・ビュー（簡易・(i)・(ii)） | 受理（`UPDATE 1`・`DELETE 1`。値も一致） | 同 | 一致 |
+| `DROP VIEW` した後にそのビューを元にする（簡易・(i)・Execute） | `42P01` | 同 | 一致 |
+| 同上の (ii) の Describe(S) | 成功（`PARAMS 23`・`NODATA`。古い計画で答える） | `42P01` | (a) #4355（拒否の段の差） |
+| 元が matview | 受理（`UPDATE 1`・`DELETE 1`） | `0A000` | (a) #4355 |
+| 元が列別名つきビュー | 受理 | `0A000` | (a) #4333 |
+| 元が部分クエリ（実表・内側が matview） | 受理 | `42601`（Parse の段） | (a) #4355 |
+| 元が部分クエリ（内側が単純形ビュー） | 受理 | `42601`（Parse の段） | (a) #4333 |
+| データ変更 CTE の主クエリがビュー（`DELETE`・`INSERT` の CTE。簡易） | 受理（行 `1・2・4`） | `42601` | (a) #4333 |
+| データ変更 CTE の主クエリが実表（対照。簡易） | 受理 | `0A000` | (a) #4333 |
+
+#### `MERGE`（`merge_after_ddl.scn`）
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| 対象・元とも実表（`UPDATE`・`INSERT`・`DELETE`）、元の表への `ADD COLUMN`、元が単純形・連鎖ビュー・実表の部分クエリ、Tx 内で作った表・ビューが元、対象が単純形ビュー（実表の元・`DELETE`）（簡易・(i)・(ii)） | 受理（`MERGE 3`・`MERGE 2`） | 同 | 一致 |
+| 対象ビューの `WITH CHECK OPTION` 違反 | `44000` | 同 | 一致 |
+| 元が matview | 受理（`MERGE 3`） | `0A000` | (a) #4355 |
+| 元が部分クエリ（内側が単純形ビュー） | 受理 | `0A000` | (a) #4333 |
+| 元が部分クエリ（内側が matview） | 受理 | `0A000` | (a) #4355 |
+| 対象が単純形ビューで元が部分クエリ（実表） | 受理 | `0A000` | (a) #4355 |
+| 対象・元がともにビュー | 受理 | `0A000` | (b) 意図的な差（#3978 の記録。`intentional:` 注記済み） |
+| `DROP VIEW` した元・対象（簡易・(i)・Execute） | `42P01` | 同 | 一致 |
+| 同上の (ii) の Describe(S) | 成功（`NODATA`） | `42P01` | (a) #4355 |
+| 自動更新不可のビューが対象 | `55000`（Parse の段） | `55000`（簡易・(i)・Execute は一致。(ii) は Describe の段） | (a) #4355（拒否の段の差） |
+| matview が対象 | `0A000`（Parse の段） | `0A000`（簡易・(i)・Execute は一致。(ii) は Describe の段） | (a) #4355（拒否の段の差） |
+
+#### ビュー書き込み（`view_write_after_ddl.scn`）
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| 単純形ビューへの `INSERT`・`UPDATE`・`DELETE`（`RETURNING` を含む）。確定済み・基表への `ADD COLUMN` の後・同じ Tx で作った・列別名つき（簡易・(i)・(ii)） | 受理（値も一致） | 同 | 一致 |
+| `CHECK OPTION` 違反の `INSERT`・`UPDATE`、範囲内の `INSERT` | `44000`・受理 | 同 | 一致 |
+| `DROP VIEW` して同名で作り直した後の書き込み、基表を `CASCADE` で `DROP` した後の `INSERT`（`42P01`） | 同左 | 同 | 一致 |
+| ビューが依存する基表の列の `DROP COLUMN`（`CASCADE` なし） | `2BP01`（依存による拒否。後続の文は `25P02`） | 同 | 一致 |
+| 基表の列を `DROP COLUMN ... CASCADE` した後のビューへの `INSERT`・基表の読み取り | `ALTER TABLE` が成功し依存するビューも消える。`INSERT` は `42P01`、基表の読み取りは残る列で成功 | `ALTER TABLE` が `2BP01`（`CASCADE` を受理しない） | (a) #4355 |
+| `DROP VIEW` の後の `INSERT`・`UPDATE`・`DELETE`（簡易・(i)・Execute） | `42P01` | 同 | 一致 |
+| 同上の (ii) の Describe(S) | 成功（`PARAMS 23`・`NODATA`） | `42P01` | (a) #4333 |
+| 自動更新不可のビューへの `INSERT`・`DELETE` | `55000`（Parse の段） | `55000`（簡易・(i)・Execute は一致。(ii) は Describe の段） | (a) #4355（拒否の段の差） |
+| matview への `INSERT`・`DELETE` | `42809` | `42809`（簡易・(i)・Execute は一致。(ii) は Parse の段） | (a) #4355（拒否の段の差） |
+| 基表を `RENAME` した後のビューへの `INSERT`（ビューが基表の改名に追随する）と新名の読み取り | `ALTER TABLE` が成功し `INSERT 0 1`、新名の `SELECT` に挿入した行が見える | `ALTER TABLE ... RENAME TO` が `0A000` | (a) #4355 |
+| INSTEAD OF トリガつきビューへの `INSERT` | `CREATE TRIGGER` が成功しトリガが発火（ログ表に 1 行） | `CREATE TRIGGER ... INSTEAD OF` が `0A000`。トリガ無しのビューへ書き込まれ、ログ表は 0 行 | (a) #4355（`CREATE TRIGGER` の段の未対応。トリガ発火後の書き込みは未照合） |
+| Bind の後に DDL を挟んだ portal の Execute | 成功（`INSERT 0 1`） | `0A000` | (b) 既知の意図的な差（#3822） |
+
+#### DROP・RENAME・作り直し（`drop_rename_recreate_refs.scn`）
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| `DROP VIEW` の後の消したビューの読み取り（`42P01`）・基表の読み取り・同名の作り直し | 同左 | 同 | 一致 |
+| `DROP SEQUENCE` の後の `nextval`（`42P01`）・それを DEFAULT に持たない表への `INSERT`・同名の SEQUENCE の作り直しと `nextval` | 同左 | 同 | 一致 |
+| `DROP TYPE` の後の型名の参照・`CREATE TABLE` での使用、作り直した型での `CREATE TABLE` | 同左（拒否・受理とも） | 同 | 一致 |
+| serial・IDENTITY の所有 SEQUENCE を道連れにする `DROP TABLE` の後の `nextval`、自動名の取り直し（`t_sid_seq`）後の `nextval`・`INSERT` の採番 | 同左 | 同 | 一致 |
+| `RENAME TO`・`RENAME COLUMN` の後の新名・旧名の `SELECT`・`INSERT`（`42P01`・`42703` を含む）、`DROP CONSTRAINT` の後の違反する `INSERT`・ビューの読み取り、制約が残る表への違反（`23514`）、二重の `DROP CONSTRAINT`（`42704`） | 同左 | 同 | 一致 |
+| 表から表・ビューからビューの作り直しの後の新旧の列の参照 | 同左 | 同 | 一致 |
+| `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE` の後の matview の `SELECT` | `42P01` | 同 | 一致 |
+| 元の名前を経由した名前の参照（`42P01`）・消した名前への改名の後の旧名・既存の名前への改名（`42P07`） | 同左 | 同 | 一致 |
+| `DROP VIEW`・`DROP SEQUENCE`・`RENAME TO`・`RENAME COLUMN` の後に、DDL の前に Parse した文の Describe(S)・Execute | Describe は `ParameterDescription` を返してから `42P01`・`42703`（`DROP SEQUENCE` の後の `nextval` も `42P01`） | `ParameterDescription` なしで `42P01`・`42703`。ただし `DROP SEQUENCE` の後の `nextval` は Describe が成功する。Execute は一致 | (a) #4355（Describe の応答の差） |
+| `DROP SEQUENCE` の後の `currval` | `42P01` | `0A000` | (a) #4355 |
+| `DROP TYPE` して同名で作り直した後の旧ラベルの参照（`'a'::mood`） | `22P02` | `42704` | (a) #4355 |
+| `DROP TABLE ... CASCADE` の後の `REFRESH MATERIALIZED VIEW` | `42P01` | `0A000` | (a) #4355 |
+| 種類違いの作り直し（ビューを消して同名の表、表を消して同名のビュー、SEQUENCE を消して同名の表）の後の参照 | 受理・受理・`42809` | `0A000` | (a) #4335 |
+| 改名の入れ替え（a→tmp、b→a、tmp→b）・元の名前への戻し・消した名前への改名の後の新しい名前の `SELECT`・`INSERT`（簡易）と DDL の前に Parse した `SELECT`（(i)・(ii)） | 受理（行・列とも入れ替わる）、旧名の参照は `42703`・`42P01` | `0A000` | (a) #4335 |
+| `RENAME TO` の後の CTAS（新名・旧名） | 新名は受理、旧名は `42P01` | どちらも `0A000` | (a) #4336 |
+| 複数名の `DROP VIEW`（存在しない名前を含む） | `42P01`（存在する名前を含めて失敗） | `42601`（複数名の `DROP VIEW` が未対応） | (a) #4355 |
+
+#### 埋め戻し（`add_column_backfill.scn`）
+
+3 行ある表（`k` = 10・20・30）で、形ごとに表を作り直して流した。PG17 の値はすべて本実装と一致した（照合した 16 形に差なし）。
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| `ADD COLUMN gid int GENERATED ALWAYS AS IDENTITY`・`GENERATED BY DEFAULT AS IDENTITY`・`ADD COLUMN sid serial` の `COMMIT` の前後の既存行の値 | `1・2・3`（行順に埋め戻す） | 同 | 一致 |
+| 続く `INSERT`（同じ Tx の中・`COMMIT` の後）の採番 | `4` | 同 | 一致 |
+| `ROLLBACK` の後の列の参照 | `42703`（`k` だけの読み取りは成功） | 同 | 一致 |
+| 埋め戻しの後の所有 SEQUENCE の `nextval`（`<表>_<列>_seq`） | `4` | 同 | 一致 |
+| 同じ Tx で `ADD COLUMN` して `DROP COLUMN` した後の読み取り | 成功（`k` の 3 行） | 同 | 一致 |
+| 空の表への `ADD COLUMN ... IDENTITY` の後の `INSERT` の採番 | `1・2` | 同 | 一致 |
 
 ## #3723 の実装記録（DDL 済みの Tx の拡張クエリの `COPY`。SQL-80 のポインタ。WIRE-17・WIRE-20・WIRE-21 は関連。親 #3696）
 
