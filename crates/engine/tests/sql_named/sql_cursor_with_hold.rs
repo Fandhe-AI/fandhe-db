@@ -345,3 +345,244 @@ fn default_engine_rejects_with_hold_outside_and_inside_txn() {
     assert_eq!(c.txn.status(), TransactionStatus::Failed);
     c.ok("ROLLBACK");
 }
+
+// --- 本数・バイト数の上限は Tx 登録簿と held 登録簿の合算（#4400）-----------
+
+/// 1 行あたり約 3 MiB の `TEXT` を持つ 3 行（`LIMIT 3` で約 9 MiB）を投入した engine（受理は開ける）。
+fn new_large_text_core() -> (EngineCore, std::path::PathBuf) {
+    use engine::catalog::{ColumnDef, ColumnType, TableSchema};
+    let path = unique_db_path("sql-cursor-with-hold-big");
+    let storage = Storage::open(&path).expect("open storage");
+    storage
+        .create_table(&TableSchema::new(
+            "documents",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                ColumnDef::new("lang", ColumnType::Text, false),
+            ],
+        ))
+        .expect("create table");
+    let big = "x".repeat(3 * 1024 * 1024);
+    for id in 1..=3u64 {
+        engine::tenant::insert_typed_row(
+            &storage,
+            "documents",
+            &ctx("tenant-a"),
+            id,
+            Visibility::Public,
+            &[
+                engine::row_codec::Value::Vector(vec![1.0, 0.0]),
+                engine::row_codec::Value::Text(big.clone()),
+            ],
+            &engine::recovery::required_op_id::OperationId::parse(&format!("big-{id}"))
+                .expect("valid operation id"),
+        )
+        .expect("seed large row");
+    }
+    let engine = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .accept_with_hold_cursors_for_tests();
+    (engine, path)
+}
+
+fn big_select(limit: u32) -> String {
+    format!("SELECT id, lang FROM documents LIMIT {limit}")
+}
+
+#[test]
+fn count_limit_is_shared_between_held_and_txn_registries() {
+    let (engine, path) = new_core(true);
+    let _cleanup = CleanupGuard(path);
+    seed(&engine, &ctx("tenant-a"), 1..=3);
+    let mut c = Conn::new(&engine, "tenant-a");
+    for i in 0..6 {
+        c.ok(&format!("DECLARE o{i} CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    }
+    c.ok("BEGIN");
+    for i in 0..10 {
+        let hold = if i % 2 == 0 {
+            "WITH HOLD"
+        } else {
+            "WITHOUT HOLD"
+        };
+        c.ok(&format!("DECLARE t{i} CURSOR {hold} FOR {SELECT_ALL}"));
+    }
+    assert_eq!(
+        c.code(&format!("DECLARE t10 CURSOR FOR {SELECT_ALL}")),
+        "54000"
+    );
+    assert_eq!(c.txn.status(), TransactionStatus::Failed);
+    c.ok("ROLLBACK");
+    // 持ち越していた 6 本だけが残るので、Tx の外でも 10 本まで宣言できる。
+    for i in 0..10 {
+        c.ok(&format!("DECLARE n{i} CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    }
+    assert_eq!(
+        c.code(&format!("DECLARE n10 CURSOR WITH HOLD FOR {SELECT_ALL}")),
+        "54000"
+    );
+    assert_eq!(c.txn.status(), TransactionStatus::Idle);
+}
+
+#[test]
+fn commit_at_exact_count_limit_succeeds_and_does_not_recharge() {
+    let (engine, path) = new_core(true);
+    let _cleanup = CleanupGuard(path);
+    seed(&engine, &ctx("tenant-a"), 1..=3);
+    let mut c = Conn::new(&engine, "tenant-a");
+    for i in 0..6 {
+        c.ok(&format!("DECLARE o{i} CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    }
+    c.ok("BEGIN");
+    for i in 0..10 {
+        c.ok(&format!("DECLARE t{i} CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    }
+    c.ok("COMMIT");
+    assert_eq!(c.txn.status(), TransactionStatus::Idle);
+    for i in 0..6 {
+        assert_eq!(c.fetch(&format!("FETCH 1 FROM o{i}")), vec![1]);
+    }
+    for i in 0..10 {
+        assert_eq!(c.fetch(&format!("FETCH 1 FROM t{i}")), vec![1]);
+    }
+    let sql = format!("DECLARE extra CURSOR WITH HOLD FOR {SELECT_ALL}");
+    assert_eq!(c.code(&sql), "54000");
+    c.ok("CLOSE t0");
+    c.ok(&sql);
+}
+
+#[test]
+fn byte_budget_is_shared_between_held_and_txn_registries() {
+    let (engine, path) = new_large_text_core();
+    let _cleanup = CleanupGuard(path);
+    let mut c = Conn::new(&engine, "tenant-a");
+    c.ok(&format!(
+        "DECLARE h1 CURSOR WITH HOLD FOR {}",
+        big_select(3)
+    ));
+    c.ok("BEGIN");
+    assert_eq!(
+        c.code(&format!("DECLARE t CURSOR FOR {}", big_select(3))),
+        "54000"
+    );
+    c.ok("ROLLBACK");
+    let outside = format!("DECLARE h2 CURSOR WITH HOLD FOR {}", big_select(3));
+    assert_eq!(c.code(&outside), "54000");
+    c.ok("CLOSE h1");
+    c.ok(&outside);
+}
+
+#[test]
+fn commit_within_byte_budget_succeeds_without_recharge() {
+    let (engine, path) = new_large_text_core();
+    let _cleanup = CleanupGuard(path);
+    let mut c = Conn::new(&engine, "tenant-a");
+    c.ok(&format!(
+        "DECLARE h1 CURSOR WITH HOLD FOR {}",
+        big_select(2)
+    ));
+    c.ok("BEGIN");
+    c.ok(&format!(
+        "DECLARE h2 CURSOR WITH HOLD FOR {}",
+        big_select(2)
+    ));
+    c.ok("COMMIT");
+    assert_eq!(c.txn.status(), TransactionStatus::Idle);
+    assert_eq!(c.fetch("FETCH 1 FROM h1"), vec![1]);
+    assert_eq!(c.fetch("FETCH 1 FROM h2"), vec![1]);
+    // 約 12 MiB が課金済みのまま（増えも減りもしない）。
+    assert_eq!(
+        c.code(&format!(
+            "DECLARE h3 CURSOR WITH HOLD FOR {}",
+            big_select(2)
+        )),
+        "54000"
+    );
+    c.ok(&format!(
+        "DECLARE h4 CURSOR WITH HOLD FOR {}",
+        big_select(1)
+    ));
+}
+
+#[test]
+fn declare_54000_with_savepoint_recovers_and_carries_only_earlier_holds() {
+    let (engine, path) = new_core(true);
+    let _cleanup = CleanupGuard(path);
+    seed(&engine, &ctx("tenant-a"), 1..=3);
+    let mut c = Conn::new(&engine, "tenant-a");
+    for i in 0..8 {
+        c.ok(&format!("DECLARE o{i} CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    }
+    c.ok("BEGIN");
+    c.ok(&format!("DECLARE a CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    c.ok("SAVEPOINT s");
+    for i in 0..7 {
+        c.ok(&format!("DECLARE b{i} CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    }
+    assert_eq!(
+        c.code(&format!("DECLARE z CURSOR WITH HOLD FOR {SELECT_ALL}")),
+        "54000"
+    );
+    assert_eq!(c.txn.status(), TransactionStatus::Failed);
+    assert_eq!(c.code("COMMIT"), "25P02");
+    assert_eq!(c.txn.status(), TransactionStatus::Failed);
+    c.ok("ROLLBACK TO SAVEPOINT s");
+    assert_eq!(c.txn.status(), TransactionStatus::InTransaction);
+    c.ok("COMMIT");
+    assert_eq!(c.txn.status(), TransactionStatus::Idle);
+    assert_eq!(c.fetch("FETCH 1 FROM a"), vec![1]);
+    for i in 0..8 {
+        assert_eq!(c.fetch(&format!("FETCH 1 FROM o{i}")), vec![1]);
+    }
+    for i in 0..7 {
+        assert_eq!(c.code(&format!("FETCH 1 FROM b{i}")), "34000");
+    }
+}
+
+#[test]
+fn declare_54000_without_savepoint_keeps_state_until_rollback() {
+    let (engine, path) = new_core(true);
+    let _cleanup = CleanupGuard(path);
+    seed(&engine, &ctx("tenant-a"), 1..=3);
+    let mut c = Conn::new(&engine, "tenant-a");
+    for i in 0..15 {
+        c.ok(&format!("DECLARE o{i} CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    }
+    c.ok("BEGIN");
+    c.ok(&format!("DECLARE x CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    assert_eq!(
+        c.code(&format!("DECLARE y CURSOR WITH HOLD FOR {SELECT_ALL}")),
+        "54000"
+    );
+    assert_eq!(c.txn.status(), TransactionStatus::Failed);
+    assert_eq!(c.code("COMMIT"), "25P02");
+    assert_eq!(c.txn.status(), TransactionStatus::Failed);
+    c.ok("ROLLBACK");
+    assert_eq!(c.txn.status(), TransactionStatus::Idle);
+    assert_eq!(c.code("FETCH 1 FROM x"), "34000");
+    for i in 0..15 {
+        assert_eq!(c.fetch(&format!("FETCH 1 FROM o{i}")), vec![1]);
+    }
+}
+
+#[test]
+fn psql_shaped_statements_with_trailing_semicolon() {
+    let (engine, path) = new_core(true);
+    let _cleanup = CleanupGuard(path);
+    seed(&engine, &ctx("tenant-a"), 1..=5);
+    let mut c = Conn::new(&engine, "tenant-a");
+    c.ok("BEGIN;");
+    c.ok(&format!(
+        "DECLARE h SCROLL CURSOR WITH HOLD FOR {SELECT_ALL};"
+    ));
+    c.ok("COMMIT;");
+    assert_eq!(c.fetch("FETCH 2 FROM h;"), vec![1, 2]);
+    for i in 1..MAX_HELD {
+        c.ok(&format!("DECLARE h{i} CURSOR WITH HOLD FOR {SELECT_ALL};"));
+    }
+    assert_eq!(
+        c.code(&format!("DECLARE hx CURSOR WITH HOLD FOR {SELECT_ALL};")),
+        "54000"
+    );
+}
+
+const MAX_HELD: usize = 16;

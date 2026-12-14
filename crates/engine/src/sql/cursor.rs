@@ -1052,16 +1052,32 @@ impl CursorRegistry {
         Self::default()
     }
 
+    /// 本数（[`Self::len`]）。
+    pub(crate) fn len(&self) -> usize {
+        self.cursors.len()
+    }
+
+    /// 課金済みバイト数（登録済みカーソルの保持量の合計）。
+    pub(crate) fn charged_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     /// `DECLARE` 実行前チェック（内側 SELECT を実行する**前**に呼ぶ）。
     /// 重複名（`22000`）・同時カーソル数の上限超過（`54000`）を、内側 SELECT の
-    /// 実行コストをかける前に検出する。
-    fn check_can_declare(&self, name: &str) -> Result<(), SqlSurfaceError> {
-        if self.cursors.contains_key(name) {
+    /// 実行コストをかける前に検出する。`other` は接続の相手側の登録簿で、
+    /// 名前と本数は自登録簿との合算で判定する。
+    fn check_can_declare(
+        &self,
+        name: &str,
+        other: Option<&CursorRegistry>,
+    ) -> Result<(), SqlSurfaceError> {
+        if self.cursors.contains_key(name) || other.is_some_and(|o| o.contains(name)) {
             return Err(SqlSurfaceError::invalid_input(format!(
                 "cursor \"{name}\" already exists"
             )));
         }
-        if self.cursors.len() >= MAX_CURSORS_PER_SESSION {
+        let count = self.len().saturating_add(other.map_or(0, Self::len));
+        if count >= MAX_CURSORS_PER_SESSION {
             return Err(SqlSurfaceError::payload_too_large(format!(
                 "cursor count exceeds limit {MAX_CURSORS_PER_SESSION}"
             )));
@@ -1071,15 +1087,22 @@ impl CursorRegistry {
 
     /// [`Self::check_can_declare`] と同じ判定を、内側 SELECT を実行する前に
     /// `core.rs` から呼べるよう公開する（`pub(crate)`）。
-    pub(crate) fn ensure_capacity_for_declare(&self, name: &str) -> Result<(), SqlSurfaceError> {
-        self.check_can_declare(name)
+    pub(crate) fn ensure_capacity_for_declare(
+        &self,
+        name: &str,
+        other: Option<&CursorRegistry>,
+    ) -> Result<(), SqlSurfaceError> {
+        self.check_can_declare(name, other)
     }
 
     /// セッションのカーソル合計バイト上限（[`MAX_CURSOR_BYTES_PER_SESSION`]）から
-    /// 既存カーソルの保持量を差し引いた残容量（`DECLARE` の内側 SELECT の生成
+    /// 自登録簿と `other` の保持量を差し引いた残容量（`DECLARE` の内側 SELECT の生成
     /// 予算。`core.rs::EngineCore::execute_cursor_in_active_txn` が実行前に呼ぶ）。
-    pub(crate) fn remaining_bytes(&self) -> usize {
-        MAX_CURSOR_BYTES_PER_SESSION.saturating_sub(self.total_bytes)
+    pub(crate) fn remaining_bytes(&self, other: Option<&CursorRegistry>) -> usize {
+        MAX_CURSOR_BYTES_PER_SESSION.saturating_sub(
+            self.total_bytes
+                .saturating_add(other.map_or(0, Self::charged_bytes)),
+        )
     }
 
     /// 名前のカーソルが登録済みか。
@@ -1089,6 +1112,7 @@ impl CursorRegistry {
 
     /// 内側 SELECT の実行結果を確定済みカーソルとして登録する。
     /// - 前提: 直前に [`Self::ensure_capacity_for_declare`] を呼び済み。`id` は接続単位で未使用
+    /// - 本数・バイト数は `other`（相手側の登録簿）との合算で判定する
     /// - エラー: 重複名 `22000`・本数・バイト数の上限超過 `54000`（登録されない）
     pub(crate) fn declare_with_hold(
         &mut self,
@@ -1097,11 +1121,13 @@ impl CursorRegistry {
         scroll: CursorScroll,
         hold: bool,
         id: u64,
+        other: Option<&CursorRegistry>,
     ) -> Result<(), SqlSurfaceError> {
-        self.check_can_declare(&name)?;
+        self.check_can_declare(&name, other)?;
         let bytes = estimate_result_bytes(&result);
         let total = self.total_bytes.saturating_add(bytes);
-        if total > MAX_CURSOR_BYTES_PER_SESSION {
+        let combined = total.saturating_add(other.map_or(0, Self::charged_bytes));
+        if combined > MAX_CURSOR_BYTES_PER_SESSION {
             return Err(SqlSurfaceError::payload_too_large(format!(
                 "cursor byte budget exceeds limit {MAX_CURSOR_BYTES_PER_SESSION}"
             )));
@@ -1335,7 +1361,7 @@ mod tests {
             hold: bool,
         ) -> Result<(), SqlSurfaceError> {
             let id = TEST_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.declare_with_hold(name, result, scroll, hold, id)
+            self.declare_with_hold(name, result, scroll, hold, id, None)
         }
         fn fwd(&mut self, name: &str, n: usize) -> Result<QueryResult, SqlSurfaceError> {
             self.fetch(name, FetchDirection::Forward(FetchCount::Rows(n)), 100)
@@ -1995,6 +2021,123 @@ mod tests {
         }
     }
 
+    fn declare_with_other(
+        reg: &mut CursorRegistry,
+        name: &str,
+        result: QueryResult,
+        hold: bool,
+        other: Option<&CursorRegistry>,
+    ) -> Result<(), SqlSurfaceError> {
+        let id = TEST_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        reg.declare_with_hold(name.into(), result, CursorScroll::NoScroll, hold, id, other)
+    }
+
+    #[test]
+    fn count_limit_is_combined_with_other_registry() {
+        let mut held = CursorRegistry::new();
+        for i in 0..6 {
+            held.declare_h(
+                format!("h{i}"),
+                rows_result(1),
+                CursorScroll::NoScroll,
+                true,
+            )
+            .unwrap();
+        }
+        let mut tx = CursorRegistry::new();
+        for i in 0..(MAX_CURSORS_PER_SESSION - 6) {
+            declare_with_other(
+                &mut tx,
+                &format!("t{i}"),
+                rows_result(1),
+                false,
+                Some(&held),
+            )
+            .unwrap();
+        }
+        let err = tx
+            .ensure_capacity_for_declare("x", Some(&held))
+            .unwrap_err();
+        assert_eq!(err.wire_code(), "54000");
+        let err = declare_with_other(&mut tx, "x", rows_result(1), false, Some(&held)).unwrap_err();
+        assert_eq!(err.wire_code(), "54000");
+        // 相手側なしなら自登録簿の本数だけで判定する。
+        tx.ensure_capacity_for_declare("x", None).unwrap();
+    }
+
+    #[test]
+    fn held_only_count_limit_and_duplicate_in_other() {
+        let mut held = CursorRegistry::new();
+        for i in 0..MAX_CURSORS_PER_SESSION {
+            held.declare_h(
+                format!("h{i}"),
+                rows_result(1),
+                CursorScroll::NoScroll,
+                true,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            held.ensure_capacity_for_declare("x", None)
+                .unwrap_err()
+                .wire_code(),
+            "54000"
+        );
+        let mut held2 = CursorRegistry::new();
+        held2
+            .declare_h("a".into(), rows_result(1), CursorScroll::NoScroll, true)
+            .unwrap();
+        let tx = CursorRegistry::new();
+        assert_eq!(
+            tx.ensure_capacity_for_declare("a", Some(&held2))
+                .unwrap_err()
+                .wire_code(),
+            "22000"
+        );
+    }
+
+    #[test]
+    fn remaining_bytes_and_registration_are_combined() {
+        let mut held = CursorRegistry::new();
+        held.declare_h("h".into(), rows_result(3), CursorScroll::NoScroll, true)
+            .unwrap();
+        let tx = CursorRegistry::new();
+        assert_eq!(
+            tx.remaining_bytes(Some(&held)),
+            MAX_CURSOR_BYTES_PER_SESSION - held.charged_bytes()
+        );
+        held.total_bytes = MAX_CURSOR_BYTES_PER_SESSION;
+        assert_eq!(tx.remaining_bytes(Some(&held)), 0);
+        assert_eq!(tx.remaining_bytes(None), MAX_CURSOR_BYTES_PER_SESSION);
+
+        // 登録時の最後の検査: 合計が上限を超えると登録されない。
+        held.total_bytes = MAX_CURSOR_BYTES_PER_SESSION - 1;
+        let mut tx = CursorRegistry::new();
+        let err = declare_with_other(&mut tx, "t", rows_result(2), false, Some(&held)).unwrap_err();
+        assert_eq!(err.wire_code(), "54000");
+        assert_eq!(tx.len(), 0);
+        assert_eq!(tx.charged_bytes(), 0);
+    }
+
+    #[test]
+    fn move_held_into_transfers_charge_without_recharging() {
+        let mut held = CursorRegistry::new();
+        held.declare_h("h0".into(), rows_result(2), CursorScroll::NoScroll, true)
+            .unwrap();
+        let mut tx = CursorRegistry::new();
+        declare_with_other(&mut tx, "a", rows_result(3), true, Some(&held)).unwrap();
+        declare_with_other(&mut tx, "b", rows_result(4), false, Some(&held)).unwrap();
+        let before_total = held.charged_bytes() + tx.charged_bytes();
+        let held_before = held.charged_bytes();
+        let a_bytes = estimate_result_bytes(&rows_result(3));
+        let b_bytes = estimate_result_bytes(&rows_result(4));
+        tx.move_held_into(&mut held);
+        assert_eq!(held.charged_bytes(), held_before + a_bytes);
+        assert_eq!(tx.charged_bytes(), b_bytes);
+        assert_eq!(held.len(), 2);
+        assert_eq!(held.charged_bytes() + tx.charged_bytes(), before_total);
+    }
+
     /// Tx 登録簿に 5 行の `WITH HOLD` を宣言し 3 行進めた状態（FETCH portal が中断した状況）。
     fn suspended_hold() -> (CursorRegistry, u64) {
         let mut tx = CursorRegistry::new();
@@ -2408,7 +2551,7 @@ mod tests {
         let a = registry_with_scroll(4, CursorScroll::Scroll);
         let b = registry_with_scroll(4, CursorScroll::NoScroll);
         assert_eq!(a.total_bytes, b.total_bytes);
-        assert_eq!(a.remaining_bytes(), b.remaining_bytes());
+        assert_eq!(a.remaining_bytes(None), b.remaining_bytes(None));
     }
 
     /// `Absolute`／`Relative`／`Current` の参照モデル（1 始まり。PG の定義どおり

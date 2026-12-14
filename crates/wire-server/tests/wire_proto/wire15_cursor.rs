@@ -1474,3 +1474,98 @@ fn wire27_with_hold_cursor_survives_commit_when_opened_by_test_entry() {
     assert_eq!(read_command_complete(&mut stream), "FETCH 2");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }
+
+/// Tx の外の `FETCH` 応答（RowDescription・DataRow・CommandComplete・状態 `I`）を読み、行数を返す。
+fn read_idle_fetch_rows(stream: &mut std::net::TcpStream) -> usize {
+    let _ = read_row_description(stream);
+    let mut rows = 0;
+    while peek_message_type(stream) == b'D' {
+        let _ = read_data_row(stream);
+        rows += 1;
+    }
+    let _ = read_command_complete(stream);
+    assert_eq!(read_ready_for_query_status(stream), b'I');
+    rows
+}
+
+/// 送った文が ErrorResponse（`sqlstate`）になり、ReadyForQuery の状態が `status` であること。
+fn expect_simple_error(stream: &mut std::net::TcpStream, sql: &str, sqlstate: &str, status: u8) {
+    send_simple_query(stream, sql);
+    expect_error_response_with_sqlstate(stream, sqlstate);
+    assert_eq!(read_ready_for_query_status(stream), status);
+}
+
+/// 簡易クエリ・末尾 `;` で、Tx 登録簿と held 登録簿の合算の本数上限（`54000`）が
+/// Tx の外・Tx の中の両方で効き、COMMIT が上限ちょうどで成功すること。
+#[test]
+fn wire27_with_hold_combined_cursor_count_limit_over_simple_query() {
+    let (core, _guard) = new_core_with_options(None, false, true);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    for i in 0..16 {
+        simple_ok(
+            &mut stream,
+            &format!("DECLARE h{i} CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;"),
+            "DECLARE CURSOR",
+        );
+    }
+    send_simple_query(&mut stream, "COMMIT;");
+    assert_eq!(read_command_complete(&mut stream), "COMMIT");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+
+    expect_simple_error(
+        &mut stream,
+        "DECLARE x CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "54000",
+        b'I',
+    );
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    expect_simple_error(
+        &mut stream,
+        "DECLARE t CURSOR FOR SELECT id FROM docs LIMIT 100;",
+        "54000",
+        b'E',
+    );
+    simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
+    send_simple_query(&mut stream, "FETCH 1 FROM h0;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 1);
+}
+
+/// `54000` で Failed になった Tx は、前に `SAVEPOINT` があれば `ROLLBACK TO` で `T` へ戻り、
+/// `COMMIT` では savepoint より前の `WITH HOLD` だけが持ち越される。
+#[test]
+fn wire27_with_hold_savepoint_recovery_after_54000_over_simple_query() {
+    let (core, _guard) = new_core_with_options(None, false, true);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let decl =
+        |name: &str| format!("DECLARE {name} CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;");
+
+    for i in 0..8 {
+        simple_ok(&mut stream, &decl(&format!("o{i}")), "DECLARE CURSOR");
+    }
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(&mut stream, &decl("a"), "DECLARE CURSOR");
+    simple_ok(&mut stream, "SAVEPOINT s;", "SAVEPOINT");
+    for i in 0..7 {
+        simple_ok(&mut stream, &decl(&format!("b{i}")), "DECLARE CURSOR");
+    }
+    expect_simple_error(&mut stream, &decl("z"), "54000", b'E');
+    expect_simple_error(&mut stream, "COMMIT;", "25P02", b'E');
+    send_simple_query(&mut stream, "ROLLBACK TO SAVEPOINT s;");
+    assert_eq!(read_command_complete(&mut stream), "ROLLBACK");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    send_simple_query(&mut stream, "COMMIT;");
+    assert_eq!(read_command_complete(&mut stream), "COMMIT");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+
+    send_simple_query(&mut stream, "FETCH 1 FROM a;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 1);
+    send_simple_query(&mut stream, "FETCH 1 FROM o0;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 1);
+    expect_simple_error(&mut stream, "FETCH 1 FROM b0;", "34000", b'I');
+}

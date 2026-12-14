@@ -825,9 +825,17 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 移動: `commit`・`commit_implicit` が `commit_active` の `Ok` の後だけ `move_held_into` を呼ぶ。`commit_active` が永続側の commit の後に `Err`（一時表の確定・`ON COMMIT`）を返す場合は移さない。カーソルは失われるが外へ漏れず、fail-closed になる
 - 暗黙 Tx: 書き込みが最後の文以外にある複数文メッセージの `DECLARE` は暗黙の `Active` の中で走るため、`commit_implicit` も移動の対象にした。書き込みを含まない複数文は文ごとに `Idle` の経路を通る
 - 振り分け: `Active` の `FETCH`／`MOVE`／`CLOSE` は Tx 登録簿に名前があればそちら、無ければ held 登録簿を引く（`34000` を受けてから回さないので `55000`・`54000` を握りつぶさない）。`Idle` は held 登録簿だけ。Tx 外の `DECLARE ... WITH HOLD` は確定状態で行を確定して held 登録簿へ入れる
-- 本数・バイト数の上限は登録簿ごとの判定のまま（合算は #4400）
+- 本数・バイト数の上限の合算は #4400 で実装（次の節）
 - 受理の入口: 既定は `0A000`。開けるのは `#[doc(hidden)]` の `EngineCore::accept_with_hold_cursors_for_tests` だけで、インスタンス単位。SQL・wire・CLI・環境変数・feature からは開けない。本番での開放は #4408 で行い、この入口は取り除く
 - `cursor_id`・`cursor_columns`（wire の portal 束縛）は #4405 まで Tx 登録簿だけを見る。held 登録簿の個体への拡張クエリの `FETCH` は `34000` のまま（fail-closed）
+
+## 実装記録（#4400: 本数・バイト数の上限の合算）
+
+- 判定: `CursorRegistry` の本数（`ensure_capacity_for_declare`）・残容量（`remaining_bytes`）・登録時の検査（`declare_with_hold`）が、相手側の登録簿を `Option<&CursorRegistry>` で受け取り、自登録簿との合計で判定する。同名の `22000` も相手側を見る。`Active` は Tx 登録簿に held 登録簿を、`Idle` は held 登録簿だけ（相手なし）を渡す
+- 定数・文言・判定点は変えない（`MAX_CURSORS_PER_SESSION`・`MAX_CURSOR_BYTES_PER_SESSION`。`DECLARE` の時点で `54000`）。足し算は `saturating_add`
+- COMMIT: `move_held_into` は課金を移すだけで新しく課金しない。上限ちょうどまで宣言できた Tx は `COMMIT` が成功し、カーソルを黙って閉じない
+- `54000` の後: `SAVEPOINT` があれば `ROLLBACK TO SAVEPOINT` で戻れ、続く `COMMIT` は savepoint より前の `WITH HOLD` だけを持ち越す。無ければ `COMMIT` は `25P02` で状態を変えず、`ROLLBACK` で Tx 内の `WITH HOLD` は破棄され、前の Tx から持ち越した個体は残る
+- テスト: `cursor.rs` の単体、`sql_cursor_with_hold`（engine。簡易形の末尾 `;` を含む）、`wire15_cursor` の wire27（簡易クエリ）。受理は閉じたまま（試験用の入口で開ける）
 
 ## 判断記録
 
