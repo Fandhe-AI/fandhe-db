@@ -1003,8 +1003,18 @@ fn set_state(portal: &mut Portal, next: PortalState, sink: &mut dyn RetainedCurs
                 sink.close_abandoned(binding.cursor_id);
             }
         }
-        PortalState::Done { .. } => sink.set_pending(binding.cursor_id, false),
-        PortalState::Suspended(r) => sink.set_pending(binding.cursor_id, !r.frames.is_empty()),
+        // 印は個体単位で共有されるため、自分が未送信行を持っていたときだけ外す（別 portal の印を消さない）。
+        PortalState::Done { .. } => {
+            if was {
+                sink.set_pending(binding.cursor_id, false);
+            }
+        }
+        PortalState::Suspended(r) => {
+            let now = !r.frames.is_empty();
+            if now || was {
+                sink.set_pending(binding.cursor_id, now);
+            }
+        }
     }
 }
 
@@ -3089,6 +3099,7 @@ fn execute_portal<'e, S: WireStream>(
     }
 
     let was_suspended = matches!(portal.state, PortalState::Suspended(_));
+    let was_unsent = holds_unsent_rows(portal);
     let finished = (|| -> Result<Option<String>, HandlerError> {
         let finished_tag = {
             let rows = match &mut portal.state {
@@ -3191,7 +3202,10 @@ fn execute_portal<'e, S: WireStream>(
         Ok(Some(tag)) => set_state(portal, PortalState::Done { tag }, &mut *txn),
         Ok(None) => {
             if let Some(binding) = &portal.cursor_binding {
-                txn.set_cursor_rows_pending(binding.cursor_id, holds_unsent_rows(portal));
+                let now = holds_unsent_rows(portal);
+                if now || was_unsent {
+                    txn.set_cursor_rows_pending(binding.cursor_id, now);
+                }
             }
         }
         Err(e) => {
@@ -4127,6 +4141,33 @@ mod tests {
             (bound_portal(Some(5), PortalState::Failed), false),
             (bound_portal(None, suspended_state(2)), false),
         ]
+    }
+
+    #[test]
+    fn state_change_does_not_clear_another_portals_pending_mark() {
+        let mut rec = Recorder::default();
+        let mut p1 = bound_portal(Some(1), suspended_state(0));
+        set_state(&mut p1, suspended_state(0), &mut rec);
+        set_state(
+            &mut p1,
+            PortalState::Done {
+                tag: "FETCH 0".into(),
+            },
+            &mut rec,
+        );
+        assert!(
+            rec.pending.is_empty(),
+            "no-rows portal must not touch the mark"
+        );
+        let mut p2 = bound_portal(Some(1), suspended_state(2));
+        set_state(
+            &mut p2,
+            PortalState::Done {
+                tag: "FETCH 2".into(),
+            },
+            &mut rec,
+        );
+        assert_eq!(rec.pending, vec![(1, false)]);
     }
 
     #[test]
