@@ -14133,37 +14133,82 @@ impl EngineCore {
 
         // 構文解析段は構造検証のみのため、実カタログで内側 SELECT を再検証する（ビュー展開を含む）。
         // 検証のカタログ引き先は実行の読み取り源と一致させる（Issue #2403）。
+        // lookup は一時カタログを持たない `SessionRelationLookup` で包み、解析が実在を確認した直接参照名だけを集める
+        // （`WITH HOLD` の再検査の起点。解決の挙動は変えない）。
+        let hits = crate::sql::temp_catalog::RelationHits::default();
+        let no_temp = crate::sql::temp_catalog::SessionTempCatalog::default();
+        macro_rules! wrap {
+            ($base:expr) => {
+                &crate::sql::temp_catalog::SessionRelationLookup::new(
+                    $base,
+                    &no_temp,
+                    hits.temp_cell(),
+                )
+                .with_recorded_names(hits.names_cell())
+            };
+        }
         let inner = match source_of(txn, outside_txn)? {
             TxnReadSource::BeginSnapshot(snap) => crate::sql::cursor::validate_declare_inner(
                 query,
-                &crate::catalog::ViewWriteSnapshot::over(snap),
+                wrap!(&crate::catalog::ViewWriteSnapshot::over(snap)),
                 self.nesting_limits,
             )?,
             TxnReadSource::Writer(w) => crate::sql::cursor::validate_declare_inner(
                 query,
-                &crate::catalog::ViewWriteSnapshot::over(w),
+                wrap!(&crate::catalog::ViewWriteSnapshot::over(w)),
                 self.nesting_limits,
             )?,
             TxnReadSource::Committed => crate::sql::cursor::validate_declare_inner(
                 query,
-                &self.storage,
+                wrap!(&self.storage),
                 self.nesting_limits,
             )?,
         };
+        let parsed = hits.recorded_names();
         txn.ensure_cursor_declarable(name)?;
         // 既存カーソルの保持量を差し引いた残容量を内側 SELECT の生成予算にする。
         let remaining_bytes = txn.cursor_remaining_bytes()?;
         // 読み取り源は [`SessionTransaction::read_source`] の三分岐（SQL-19・SQL-31・Issue #2403）。
-        let outcome = match source_of(txn, outside_txn)? {
-            TxnReadSource::BeginSnapshot(snap) => {
-                self.execute_cursor_inner_query(ctx, session, &inner, remaining_bytes, snap)?
-            }
+        let (outcome, premise) = match source_of(txn, outside_txn)? {
+            TxnReadSource::BeginSnapshot(snap) => self.declare_cursor_source(
+                ctx,
+                session,
+                &inner,
+                query,
+                &parsed,
+                remaining_bytes,
+                hold,
+                snap,
+            )?,
             TxnReadSource::Writer(write_txn) => {
-                self.execute_cursor_inner_query(ctx, session, &inner, remaining_bytes, write_txn)?
+                // 宣言時の SCHEMA・ACL の存在確認を、この 1 回の宣言の間だけ共有する（Issue #3706。間に書き込みは無い）。
+                let table_existence = crate::storage::read_source::TableExistenceCache::default();
+                self.declare_cursor_source(
+                    ctx,
+                    session,
+                    &inner,
+                    query,
+                    &parsed,
+                    remaining_bytes,
+                    hold,
+                    &crate::storage::read_source::ExistenceCachedWriteTxn::new(
+                        write_txn,
+                        &table_existence,
+                    ),
+                )?
             }
             TxnReadSource::Committed => {
                 let read_txn = self.begin_read_txn()?;
-                self.execute_cursor_inner_query(ctx, session, &inner, remaining_bytes, &read_txn)?
+                self.declare_cursor_source(
+                    ctx,
+                    session,
+                    &inner,
+                    query,
+                    &parsed,
+                    remaining_bytes,
+                    hold,
+                    &read_txn,
+                )?
             }
         };
         let crate::sql::SqlOutcome::Query(result) = outcome else {
@@ -14172,8 +14217,58 @@ impl EngineCore {
                 detail: "internal error".to_string(),
             });
         };
-        txn.declare_cursor(name.to_string(), result, scroll, hold)?;
+        txn.declare_cursor(name.to_string(), result, scroll, hold, premise)?;
         Ok(crate::sql::SqlOutcome::DeclareCursor)
+    }
+
+    /// `DECLARE` の行の生成を、読み取り源 `src` 1 つで行う（`WITH HOLD` のときはゲート・記録・生成が同じ `src`）。
+    ///
+    /// `hold` なら、権限ゲート（記録つき）→ 再検査の記録の取得 → 記録の保持量を `remaining_bytes` から差し引く →
+    /// 行の生成の順に進む（ADR `sql-cursor-with-hold.md` D4・D5）。記録だけで残容量を超えるなら行は生成せず `54000`、
+    /// 指紋の上限超過も `54000`、起点の消失は `55000`。`hold == false` は記録を取らず従来どおり。
+    #[allow(clippy::too_many_arguments)]
+    fn declare_cursor_source<R: crate::storage::read_source::ReadSource>(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        inner: &crate::sql::allowlist::Statement,
+        query: &[crate::sql::lexer::Token],
+        parsed: &[String],
+        remaining_bytes: usize,
+        hold: bool,
+        src: &R,
+    ) -> Result<
+        (
+            crate::sql::SqlOutcome,
+            Option<crate::sql::cursor_recheck::HeldCursorPremise>,
+        ),
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        if !hold {
+            let outcome =
+                self.execute_cursor_inner_query(ctx, session, inner, remaining_bytes, src)?;
+            return Ok((outcome, None));
+        }
+        let record = crate::sql::privilege_gate::read::require_read_privileges_declared_in_txn(
+            src,
+            ctx.tenant_id(),
+            session,
+            query,
+            crate::sql::privilege_gate::read::ReadRequirement::Select,
+            parsed,
+        )?;
+        let premise = crate::sql::cursor_recheck::capture_premise_in_txn(
+            ctx,
+            session,
+            parsed.to_vec(),
+            record,
+        )?;
+        let rows_budget = crate::sql::cursor::rows_budget_after_premise(
+            remaining_bytes,
+            crate::sql::cursor::premise_charge_bytes(&premise),
+        )?;
+        let outcome = self.execute_cursor_inner_query(ctx, session, inner, rows_budget, src)?;
+        Ok((outcome, Some(premise)))
     }
 
     /// 明示トランザクション内の読み取り系文（`Active` のときのみ呼ばれる）。

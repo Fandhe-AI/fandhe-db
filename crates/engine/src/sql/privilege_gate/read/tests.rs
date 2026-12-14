@@ -63,3 +63,15 @@ fn recursive_cte_self_reference_is_not_collected_for_dml_forms() {
         assert!(got.contains(&"ca".to_string()), "{sql}: {got:?}");
     }
 }
+
+#[test]
+fn schema_ids_of_tokens_collects_internal_keys_in_every_position() {
+    let tokens = vec![
+        Token::Ident("#7.f".to_string()),
+        Token::Ident("#9.s".to_string()),
+        Token::Ident("#7.g".to_string()),
+        Token::Ident("plain".to_string()),
+        Token::Ident("#0.bad".to_string()),
+    ];
+    assert_eq!(super::schema_ids_of_tokens(&tokens), [7, 9]);
+}
