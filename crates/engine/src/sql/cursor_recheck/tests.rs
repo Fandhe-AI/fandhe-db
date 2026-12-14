@@ -2781,3 +2781,156 @@ fn declaration_resolution_fails_closed_on_catalog_lookup_failure() {
     let r = ResolvedTokens::resolve_in_txn::<redb::WriteTransaction>(&w, TENANT, &s, &tokens);
     assert!(r.is_err(), "a failed catalog lookup must be rejected");
 }
+
+// --- 宣言時の記録と課金（#4401。ADR D4・D5）-----------------------------------
+
+fn empty_result() -> crate::sql::exec::QueryResult {
+    crate::sql::exec::QueryResult {
+        columns: vec![],
+        rows: vec![],
+    }
+}
+
+#[test]
+fn rows_budget_after_premise_boundaries() {
+    use crate::sql::cursor::rows_budget_after_premise as f;
+    assert_eq!(f(100, 30).expect("ok"), 70);
+    assert_eq!(f(100, 100).expect("ok"), 0);
+    assert_eq!(f(0, 0).expect("ok"), 0);
+    assert_eq!(f(usize::MAX, usize::MAX).expect("ok"), 0);
+    assert_eq!(f(100, 101).expect_err("over").wire_code(), "54000");
+    assert_eq!(f(0, 1).expect_err("over").wire_code(), "54000");
+}
+
+#[test]
+fn premise_bytes_are_charged_moved_and_released_with_the_cursor() {
+    use crate::sql::cursor::CursorRegistry;
+    let (core, _cleanup) = core_with_tables("premise-charge");
+    let storage = core.storage_for_test();
+    let premise = capture_on(&begin_read(storage), "t", &SessionState::default());
+    let p = premise.retained_bytes();
+    assert!(p > 0);
+    let charge = p + std::mem::size_of::<usize>();
+    let base = crate::sql::cursor::estimate_result_bytes(&empty_result());
+
+    let mut reg = CursorRegistry::new();
+    reg.declare_with_hold(
+        "h".into(),
+        empty_result(),
+        crate::sql::cursor::CursorScroll::NoScroll,
+        true,
+        1,
+        None,
+        Some(premise),
+    )
+    .expect("declare");
+    assert_eq!(reg.charged_bytes(), base + charge);
+    assert_eq!(
+        reg.remaining_bytes(None),
+        crate::sql::cursor::MAX_CURSOR_BYTES_PER_SESSION - (base + charge)
+    );
+
+    // 移しても課金は変わらない（再課金しない）。
+    let mut held = CursorRegistry::new();
+    reg.move_held_into(&mut held);
+    assert_eq!(reg.charged_bytes(), 0);
+    assert_eq!(held.charged_bytes(), base + charge);
+    // 合算: 相手側の保持量として残容量・登録時の判定に含まれる。
+    assert_eq!(
+        CursorRegistry::new().remaining_bytes(Some(&held)),
+        crate::sql::cursor::MAX_CURSOR_BYTES_PER_SESSION - (base + charge)
+    );
+    held.close("h").expect("close");
+    assert_eq!(held.charged_bytes(), 0);
+
+    // `hold == false` で記録を渡す形は拒否する。
+    let premise = capture_on(&begin_read(storage), "t", &SessionState::default());
+    let err = CursorRegistry::new()
+        .declare_with_hold(
+            "x".into(),
+            empty_result(),
+            crate::sql::cursor::CursorScroll::NoScroll,
+            false,
+            2,
+            None,
+            Some(premise),
+        )
+        .expect_err("premise without hold");
+    assert_eq!(err.wire_code(), "XX000");
+}
+
+#[test]
+fn with_hold_declare_charges_premise_and_commit_does_not_recharge() {
+    let (core, _cleanup) = core_with_tables("premise-declare");
+    let core = core.accept_with_hold_cursors_for_tests();
+    let ctx = test_ctx();
+    let mut s = SessionState::default();
+    let mut txn = core.new_session_transaction();
+    macro_rules! run {
+        ($sql:expr) => {
+            core.execute_sql_in_txn(&ctx, &mut s, &mut txn, $sql)
+                .unwrap_or_else(|e| panic!("{}: {e}", $sql))
+        };
+    }
+    run!("BEGIN");
+    run!("DECLARE w CURSOR WITHOUT HOLD FOR SELECT id FROM t LIMIT 10");
+    let (without, _) = txn.cursor_charged_bytes_for_test();
+    run!("CLOSE w");
+    run!("DECLARE h CURSOR WITH HOLD FOR SELECT id FROM t LIMIT 10");
+    let (with, held0) = txn.cursor_charged_bytes_for_test();
+    assert_eq!(held0, 0);
+    assert!(
+        with > without,
+        "premise bytes must be charged: {with} vs {without}"
+    );
+    run!("COMMIT");
+    let (tx1, held1) = txn.cursor_charged_bytes_for_test();
+    assert_eq!((tx1, held1), (0, with));
+}
+
+/// 指紋の保持量が上限を超える宣言は `54000` で失敗し、カーソルを作らない（`WITHOUT HOLD` は記録を取らず通る）。
+#[test]
+fn with_hold_declare_over_fingerprint_limit_is_54000_and_creates_nothing() {
+    let (core, _cleanup) = core_with_tables("premise-limit");
+    let core = core.accept_with_hold_cursors_for_tests();
+    // 1 本の本文は 64 KiB 未満なので、50 KiB のビューを UNION ALL して定義の合計を指紋の上限（256 KiB）超へ積む。
+    let lit = "x".repeat(50 * 1024);
+    let count = crate::catalog::privilege::MAX_IDENTITY_BYTES / (50 * 1024) + 2;
+    for i in 0..count {
+        create_view_sql(
+            &core,
+            &format!("CREATE VIEW vbig{i} AS SELECT k FROM t WHERE k <> '{lit}'"),
+        );
+    }
+    let top = (0..count)
+        .map(|i| format!("SELECT k FROM vbig{i}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let ctx = test_ctx();
+    let mut s = SessionState::default();
+    let mut txn = core.new_session_transaction();
+    let sql = format!("DECLARE h CURSOR WITH HOLD FOR {top}");
+    let err = core
+        .execute_sql_in_txn(&ctx, &mut s, &mut txn, &sql)
+        .expect_err("over the limit");
+    assert_eq!(err.wire_code(), "54000", "{err}");
+    assert!(
+        err.to_string().contains("definitions exceed the limit"),
+        "{err}"
+    );
+    assert_eq!(txn.cursor_charged_bytes_for_test(), (0, 0));
+    // 本数も消費していない（同名の再宣言が `22000` にならない）。
+    let err = core
+        .execute_sql_in_txn(&ctx, &mut s, &mut txn, &sql)
+        .expect_err("still over the limit");
+    assert_eq!(err.wire_code(), "54000");
+    core.execute_sql_in_txn(&ctx, &mut s, &mut txn, "BEGIN")
+        .expect("begin");
+    core.execute_sql_in_txn(
+        &ctx,
+        &mut s,
+        &mut txn,
+        &format!("DECLARE w CURSOR WITHOUT HOLD FOR {top}"),
+    )
+    .expect("without hold needs no premise");
+}

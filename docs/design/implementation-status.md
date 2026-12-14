@@ -3936,3 +3936,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `cursor.rs` の単体、`sql_cursor_with_hold`（engine）、`wire15_cursor` の wire27 の 2 本（合算上限・`54000` からの savepoint 復帰）
 - 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
 - 対象外: D4 の記録の課金（#4401）、拡張クエリの束縛（#4405）、`CLOSE ALL`（#4406）、本番での受理の開放（#4408）、網羅試験（#3341）。
+
+## Issue #4401（WITH HOLD の宣言時に D4 の再検査の記録を取り、その保持量を課金する。受理は閉じたまま。WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 変更: `declare_cursor_rows` が `WITH HOLD` のとき、記録つきゲートと `capture_premise_in_txn` を行の生成と同じ読み取り源で呼び、記録を `OpenCursor` へ保持する。課金を「行の概算 + 記録の保持量」にし、記録の分を行の生成より前に差し引く
+- 設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4401）」
+- テスト: `cursor_recheck/tests.rs` の単体（課金・移動・予算の境界・指紋上限の `54000`）
+- 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
+- 対象外: 操作ごとの再検査の結線と閉鎖（#4402）、宣言の読み取り Tx 化（#4403）、作成のときだけ進む識別子（#4300）、本番での受理の開放（#4408）、網羅試験（#3341）。

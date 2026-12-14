@@ -2972,6 +2972,7 @@ impl<'e> SessionTransaction<'e> {
         result: crate::sql::exec::QueryResult,
         scroll: crate::sql::cursor::CursorScroll,
         hold: bool,
+        premise: Option<crate::sql::cursor_recheck::HeldCursorPremise>,
     ) -> Result<(), SqlSurfaceError> {
         let id = self.next_cursor_id;
         let next = id.checked_add(1).ok_or_else(|| {
@@ -2986,17 +2987,28 @@ impl<'e> SessionTransaction<'e> {
                     hold,
                     id,
                     Some(&self.held_cursors),
+                    premise,
                 )?;
             }
             TxnState::Idle if hold => {
                 self.held_cursors
-                    .declare_with_hold(name, result, scroll, true, id, None)?;
+                    .declare_with_hold(name, result, scroll, true, id, None, premise)?;
             }
             TxnState::Idle => return Err(SqlSurfaceError::NoActiveSqlTransaction),
             _ => return Err(internal_error()),
         }
         self.next_cursor_id = next;
         Ok(())
+    }
+
+    /// 課金済みバイト数（Tx 登録簿, held 登録簿）。試験専用。
+    #[cfg(test)]
+    pub(crate) fn cursor_charged_bytes_for_test(&self) -> (usize, usize) {
+        let tx = match &self.state {
+            TxnState::Active(a) => a.cursors.charged_bytes(),
+            _ => 0,
+        };
+        (tx, self.held_cursors.charged_bytes())
     }
 
     /// `name` を持つ登録簿（`Active` は Tx 登録簿、無ければ held 登録簿。`Idle` は held 登録簿）。

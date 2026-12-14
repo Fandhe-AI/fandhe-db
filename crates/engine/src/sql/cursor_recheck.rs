@@ -7,8 +7,8 @@
 //! 開かない（段ごとに別の読み取りを使うと、定義の狭め置換と `SELECT` 付与が同じ commit で確定したとき、どの
 //! 確定状態でも許されなかった組で照合が通って保持行を返す: P0）。
 //!
-//! 呼び出し元（結線は #3340。それまでは単体テストだけが呼ぶ）: Tx 外の `FETCH`／`MOVE`・Describe(Portal)・
-//! 中断 portal の再開が [`recheck_at_operation`] を、`DECLARE` が [`capture_premise_in_txn`] を呼ぶ。
+//! 呼び出し元: `DECLARE ... WITH HOLD` が [`capture_premise_in_txn`] を呼ぶ（#4401）。Tx 外の `FETCH`／`MOVE`・
+//! Describe(Portal)・中断 portal の再開が [`recheck_at_operation`] を呼ぶ結線は #4402（それまでは単体テストだけが呼ぶ）。
 //!
 //! 契約（spec: WIRE-27・RLS-7・SQL-40）:
 //! - 失敗は [`HeldCursorInvalidated`] で、行は返さない。閉じる失敗（`42501`・`55000`）とカーソルを残す
@@ -19,7 +19,7 @@
 //! - テナントは宣言したセッションのもの。他テナントの状態は結果を変えず、`table_generation` は使わない
 //!   （他テナントの書き込みの有無を観測させない）。
 
-// 結線は #3340（`WITH HOLD` の受理と同時に FETCH／MOVE／Describe へ繋ぐ）。それまでは単体テストだけが呼ぶ。
+// 照合側の結線は #4402。それまで照合の関数は単体テストだけが呼ぶ。
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::catalog::policy::PolicyCommand;

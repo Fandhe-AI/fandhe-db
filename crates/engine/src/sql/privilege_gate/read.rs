@@ -314,8 +314,7 @@ fn schema_ids_of_names(names: &[String]) -> Vec<u64> {
     out
 }
 
-// 結線は #3340（`DECLARE` が権限ゲートの記録つき入口を呼んで記録を受け取る）。それまでは単体テストだけが呼ぶ。
-#[cfg_attr(not(test), allow(dead_code))]
+// `DECLARE ... WITH HOLD` が記録つき入口を呼んで記録を受け取る（#4401）。
 impl<'s, R: crate::storage::read_source::ReadSource> GateRecord<'s, R> {
     /// 3 点から記録を作る（単体テスト専用。名前と SCHEMA は、ゲートと同じ関数（`gate_relation_names`）で導く。本番の入口は
     /// ゲートの評価点 [`require_read_privileges_declared_in_txn`] が返す記録だけで、評価した値をそのまま入れる）。
@@ -388,7 +387,6 @@ impl<'s, R: crate::storage::read_source::ReadSource> GateRecord<'s, R> {
 ///
 /// 判定は既存のゲートと同じ（`evaluate_in_txn`・`check`）。記録を使わない既存の入口（`require_read_privileges*`）は変えず、この入口だけが
 /// 保持用のデータ（トークン列の複製など）を所有する。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn require_read_privileges_declared_in_txn<
     's,
     R: crate::storage::read_source::ReadSource,

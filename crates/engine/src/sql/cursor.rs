@@ -1031,6 +1031,28 @@ struct OpenCursor {
     id: u64,
     /// `WITH HOLD` の個体か（commit 成功時に held 登録簿へ移る。ADR `sql-cursor-with-hold.md` D1・D2）。
     hold: bool,
+    /// 宣言時に取った再検査の記録（`WITH HOLD` のときだけ `Some`。ADR D4）。保持量は `bytes` に算入済み
+    /// （`Box` の中身は `retained_bytes` が数え、ポインタ分は `bytes` 側で足す）。
+    // 照合側の結線は #4402。それまで読み出しは無い。
+    #[allow(dead_code)]
+    premise: Option<Box<crate::sql::cursor_recheck::HeldCursorPremise>>,
+}
+
+/// 記録 `premise_bytes` を差し引いた、行の生成予算（ADR D5）。記録だけで `remaining` を超えるなら `54000`。
+pub(crate) fn rows_budget_after_premise(
+    remaining: usize,
+    premise_bytes: usize,
+) -> Result<usize, SqlSurfaceError> {
+    remaining
+        .checked_sub(premise_bytes)
+        .ok_or_else(byte_budget_exceeded)
+}
+
+/// セッションのカーソル合計バイト上限の超過（`54000`）。
+fn byte_budget_exceeded() -> SqlSurfaceError {
+    SqlSurfaceError::payload_too_large(format!(
+        "cursor byte budget exceeds limit {MAX_CURSOR_BYTES_PER_SESSION}"
+    ))
 }
 
 /// 明示トランザクション（[`crate::sql::transaction::ActiveTxn`]）が保持する
@@ -1112,8 +1134,11 @@ impl CursorRegistry {
 
     /// 内側 SELECT の実行結果を確定済みカーソルとして登録する。
     /// - 前提: 直前に [`Self::ensure_capacity_for_declare`] を呼び済み。`id` は接続単位で未使用
-    /// - 本数・バイト数は `other`（相手側の登録簿）との合算で判定する
+    /// - 本数・バイト数は `other`（相手側の登録簿）との合算で判定する。課金は行の概算 + 記録の保持量（ADR D5）
+    /// - `premise` は `hold == true` のときだけ渡す（`false` で `Some` は `Internal`）
     /// - エラー: 重複名 `22000`・本数・バイト数の上限超過 `54000`（登録されない）
+    // 登録の入力（名前・行・スクロール・hold・id・相手側登録簿・記録）をそのまま受ける。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn declare_with_hold(
         &mut self,
         name: String,
@@ -1122,15 +1147,23 @@ impl CursorRegistry {
         hold: bool,
         id: u64,
         other: Option<&CursorRegistry>,
+        premise: Option<crate::sql::cursor_recheck::HeldCursorPremise>,
     ) -> Result<(), SqlSurfaceError> {
+        if premise.is_some() && !hold {
+            return Err(SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            });
+        }
         self.check_can_declare(&name, other)?;
-        let bytes = estimate_result_bytes(&result);
+        let premise_bytes = premise.as_ref().map_or(0, |p| {
+            p.retained_bytes()
+                .saturating_add(std::mem::size_of::<usize>())
+        });
+        let bytes = estimate_result_bytes(&result).saturating_add(premise_bytes);
         let total = self.total_bytes.saturating_add(bytes);
         let combined = total.saturating_add(other.map_or(0, Self::charged_bytes));
         if combined > MAX_CURSOR_BYTES_PER_SESSION {
-            return Err(SqlSurfaceError::payload_too_large(format!(
-                "cursor byte budget exceeds limit {MAX_CURSOR_BYTES_PER_SESSION}"
-            )));
+            return Err(byte_budget_exceeded());
         }
         self.total_bytes = total;
         self.cursors.insert(
@@ -1142,6 +1175,7 @@ impl CursorRegistry {
                 bytes,
                 id,
                 hold,
+                premise: premise.map(Box::new),
             },
         );
         Ok(())
@@ -1361,7 +1395,7 @@ mod tests {
             hold: bool,
         ) -> Result<(), SqlSurfaceError> {
             let id = TEST_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.declare_with_hold(name, result, scroll, hold, id, None)
+            self.declare_with_hold(name, result, scroll, hold, id, None, None)
         }
         fn fwd(&mut self, name: &str, n: usize) -> Result<QueryResult, SqlSurfaceError> {
             self.fetch(name, FetchDirection::Forward(FetchCount::Rows(n)), 100)
@@ -2029,7 +2063,15 @@ mod tests {
         other: Option<&CursorRegistry>,
     ) -> Result<(), SqlSurfaceError> {
         let id = TEST_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        reg.declare_with_hold(name.into(), result, CursorScroll::NoScroll, hold, id, other)
+        reg.declare_with_hold(
+            name.into(),
+            result,
+            CursorScroll::NoScroll,
+            hold,
+            id,
+            other,
+            None,
+        )
     }
 
     #[test]
