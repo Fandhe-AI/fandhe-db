@@ -5,6 +5,7 @@ use super::declare_stage_hook::{install, DeclareStage};
 use super::EngineCore;
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
+use crate::sql::exec::Cell;
 use crate::sql::mode::SessionState;
 use crate::sql::SqlOutcome;
 use crate::storage::{Storage, Visibility};
@@ -80,9 +81,21 @@ fn fetch_all<'a>(
     core: &'a EngineCore,
     s: &mut SessionState,
     txn: &mut crate::sql::transaction::SessionTransaction<'a>,
-) -> Result<usize, String> {
+) -> Result<Vec<i64>, String> {
+    // 各行の n を昇順で返す（件数だけでは置換前後の行の混在を見分けられない）。
     match core.execute_sql_in_txn(&ctx(), s, txn, "FETCH ALL FROM h") {
-        Ok(SqlOutcome::Fetch(r)) => Ok(r.rows.len()),
+        Ok(SqlOutcome::Fetch(r)) => {
+            let mut ns: Vec<i64> = r
+                .rows
+                .iter()
+                .map(|row| match row.cells.first() {
+                    Some(Cell::SignedInteger(n)) => *n,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            ns.sort_unstable();
+            Ok(ns)
+        }
         Ok(other) => panic!("{other:?}"),
         Err(e) => Err(e.wire_code().to_string()),
     }
@@ -109,7 +122,7 @@ fn replace_before_the_read_source_opens_pairs_new_rows_with_new_fingerprint() {
     core.execute_sql_in_txn(&ctx(), &mut s, &mut txn, DECL)
         .expect("declare");
     // 置換後の行 {2,3} と置換後の指紋なので、再検査を通って全行を返す。
-    assert_eq!(fetch_all(&core, &mut s, &mut txn), Ok(2));
+    assert_eq!(fetch_all(&core, &mut s, &mut txn), Ok(vec![2, 3]));
 }
 
 #[test]
