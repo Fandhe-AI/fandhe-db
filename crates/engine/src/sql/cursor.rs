@@ -1038,6 +1038,16 @@ struct OpenCursor {
     premise: Option<Box<crate::sql::cursor_recheck::HeldCursorPremise>>,
 }
 
+/// 記録 1 件の課金量（保持バイト数に `Box` のポインタ分を足した値。ADR D5）。登録時の課金と、行の生成前の
+/// 予算の差し引き（[`rows_budget_after_premise`]）が同じ値を使う。
+pub(crate) fn premise_charge_bytes(
+    premise: &crate::sql::cursor_recheck::HeldCursorPremise,
+) -> usize {
+    premise
+        .retained_bytes()
+        .saturating_add(std::mem::size_of::<usize>())
+}
+
 /// 記録 `premise_bytes` を差し引いた、行の生成予算（ADR D5）。記録だけで `remaining` を超えるなら `54000`。
 pub(crate) fn rows_budget_after_premise(
     remaining: usize,
@@ -1155,10 +1165,7 @@ impl CursorRegistry {
             });
         }
         self.check_can_declare(&name, other)?;
-        let premise_bytes = premise.as_ref().map_or(0, |p| {
-            p.retained_bytes()
-                .saturating_add(std::mem::size_of::<usize>())
-        });
+        let premise_bytes = premise.as_ref().map_or(0, premise_charge_bytes);
         let bytes = estimate_result_bytes(&result).saturating_add(premise_bytes);
         let total = self.total_bytes.saturating_add(bytes);
         let combined = total.saturating_add(other.map_or(0, Self::charged_bytes));

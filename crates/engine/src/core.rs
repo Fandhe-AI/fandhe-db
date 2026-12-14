@@ -14180,16 +14180,23 @@ impl EngineCore {
                 hold,
                 snap,
             )?,
-            TxnReadSource::Writer(write_txn) => self.declare_cursor_source(
-                ctx,
-                session,
-                &inner,
-                query,
-                &parsed,
-                remaining_bytes,
-                hold,
-                write_txn,
-            )?,
+            TxnReadSource::Writer(write_txn) => {
+                // 宣言時の SCHEMA・ACL の存在確認を、この 1 回の宣言の間だけ共有する（Issue #3706。間に書き込みは無い）。
+                let table_existence = crate::storage::read_source::TableExistenceCache::default();
+                self.declare_cursor_source(
+                    ctx,
+                    session,
+                    &inner,
+                    query,
+                    &parsed,
+                    remaining_bytes,
+                    hold,
+                    &crate::storage::read_source::ExistenceCachedWriteTxn::new(
+                        write_txn,
+                        &table_existence,
+                    ),
+                )?
+            }
             TxnReadSource::Committed => {
                 let read_txn = self.begin_read_txn()?;
                 self.declare_cursor_source(
@@ -14258,7 +14265,7 @@ impl EngineCore {
         )?;
         let rows_budget = crate::sql::cursor::rows_budget_after_premise(
             remaining_bytes,
-            premise.retained_bytes(),
+            crate::sql::cursor::premise_charge_bytes(&premise),
         )?;
         let outcome = self.execute_cursor_inner_query(ctx, session, inner, rows_budget, src)?;
         Ok((outcome, Some(premise)))

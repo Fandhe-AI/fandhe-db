@@ -314,6 +314,22 @@ fn schema_ids_of_names(names: &[String]) -> Vec<u64> {
     out
 }
 
+/// 解決済みトークン列の `Ident` が持つ内部キー（`#<id>.<名>`）の SCHEMA ID（重複なし。出現順）。
+fn schema_ids_of_tokens(tokens: &[Token]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for t in tokens {
+        let Token::Ident(name) = t else { continue };
+        if let Ok(crate::catalog::namespace::RelationKey::InSchema { schema_id, .. }) =
+            crate::catalog::namespace::RelationKey::parse(name.as_str())
+        {
+            if !out.contains(&schema_id) {
+                out.push(schema_id);
+            }
+        }
+    }
+    out
+}
+
 // `DECLARE ... WITH HOLD` が記録つき入口を呼んで記録を受け取る（#4401）。
 impl<'s, R: crate::storage::read_source::ReadSource> GateRecord<'s, R> {
     /// 3 点から記録を作る（単体テスト専用。名前と SCHEMA は、ゲートと同じ関数（`gate_relation_names`）で導く。本番の入口は
@@ -408,6 +424,14 @@ pub(crate) fn require_read_privileges_declared_in_txn<
     let eval_names = checked_recorded_names(&wants)?;
     // 記録する SCHEMA: 解決器が確かめた SCHEMA（全位置）と、評価した名前から導いた SCHEMA の和（多めに要求する側）。
     let mut schema_ids = resolved.verified_schemas().to_vec();
+    // `DECLARE` の `tokens` は構文解析段で解決済み（修飾名は内部キー `#<id>.<名>` の `Ident`）のため、解決器は呼ばれず
+    // `verified_schemas` が空になりうる。関数・型・シーケンスなど表の位置ではない参照の SCHEMA も落とさないよう、
+    // 解決済みトークンの内部キーからも SCHEMA を導く。
+    for id in schema_ids_of_tokens(resolved_tokens) {
+        if !schema_ids.contains(&id) {
+            schema_ids.push(id);
+        }
+    }
     for id in schema_ids_of_names(&names) {
         if !schema_ids.contains(&id) {
             schema_ids.push(id);
