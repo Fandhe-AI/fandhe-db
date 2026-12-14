@@ -2655,13 +2655,13 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 
 - 追加: 別表 `matview_unique_validity`（`catalog/materialized/unique_validity.rs`。実体メタ表と同じ型の組で、変更ログ・バックアップ・レプリカ・整合検査の型の組の一覧は変更なし）。読み取りは二値で fail-closed（欠落・破損・不一致はすべて無効）
 - 消去の結線: `delete_all_meta_with`・`write_context_entity_in_txn`・`drop_index_body`。論理ダンプの分類（`NOT_SCHEMA_TABLES`）に追加
-- 対象外: 本番で有効を記録する経路は #3862、適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+- 対象外: 本番で有効を記録する経路は #3862、適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #4315（旧: #3632 の実装 Issue）。
 
 **Issue #3862（feat(engine): matview の実体化・REFRESH で文脈ごとの一意性を判定し有効性を記録する。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「索引（#1667）」と「一意性の有効性の状態（#3858）」）**: 依存・`unsafe`・公開 API・CI 構成は無変更。SQL から見える挙動は不変（読む経路は #3864）。
 
 - 追加: 実体の書き込み（実体化・REFRESH・全置換）で文脈ごとに有効性を記録し、`CREATE UNIQUE INDEX` の全文脈の走査の成功時に実体メタを持つ全文脈で当該索引を有効にする。検査した集合と記録する集合は同じ 1 回の索引カタログ走査から導く。判定できない場合・違反した文脈は無効
 - 挙動差 1 点: 宣言を行数によらず読むため、索引カタログの破損が 0・1 件の文脈でも `CorruptSchema` になる
-- 対象外: 適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限り他文脈を無効にする変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+- 対象外: 適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限り他文脈を無効にする変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #4315（旧: #3632 の実装 Issue）。
 
 **Issue #3864（feat(engine): REFRESH ... CONCURRENTLY の適格判定を実行者の文脈の一意性の有効性で行う。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「REFRESH CONCURRENTLY の方式（#1666・#3864）」）**: 依存・`unsafe`・公開 API・CI 構成は無変更。
 
@@ -2669,14 +2669,14 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 挙動差: 実行者の文脈が無効・印なしのとき `CONCURRENTLY` は `55000`（既存 DB・ダンプ復元後は plain の `REFRESH` を 1 回行う必要がある）。回復は plain REFRESH
 - 前提検査の位置: 旧実体の消去（`clear_entities_for_refresh_in_txn`）より前へ移した（消去が状態を消すため）。`55000`・`0A000` の経路は文脈数に比例する消去を通らない
 - テスト: `catalog/materialized/unique_validity/tests.rs`・`core/matview_unique_validity_tests.rs`・`table_rls/table42_create_materialized_view.rs`（matview への `ON CONFLICT` 4 形が `42809` のままであることの固定）。既存の CONCURRENTLY テストは無変更で通る
-- 対象外: `CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+- 対象外: `CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #4315（旧: #3632 の実装 Issue）。
 
 **Issue #3865（fix(engine): matview への CREATE UNIQUE INDEX の既存実体の走査を実行者の文脈だけに限る。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「索引（#1667）」）**: 依存・`unsafe`・公開 API（`Storage::create_index` のシグネチャ）・CI 構成は無変更。
 
 - 変更: `create_matview_index_in_txn` が実行者の `ContextKey` を受け取り、行表を実行者のキー範囲だけで走査し、有効性も実行者の文脈だけに記録する（`mark_index_valid_for_context_in_txn`）。他文脈の行・状態・文脈数には触れず、欠落を無効と読む。実行者の文脈が無い呼び出し（公開 API）は宣言だけを保存し全文脈が無効のまま。`execute_create_index`・`execute_create_index_in_txn` に `ctx` を足した
 - 挙動差: 他テナントに重複があっても実行者の `CREATE UNIQUE INDEX` は成功し、そのテナントは無効のまま（`CONCURRENTLY` は plain REFRESH まで `55000`）。実行者の文脈に重複があれば従来どおり `23505`。Tx 内の 2 経路は受理のまま（設計記録 6.1 は決定 (a)）
 - テスト: `table_rls/table42_matview_index_drop.rs`（他文脈の重複の非影響・実行者の違反の固定文言と他テナント非依存・作り直しの非継承）・`catalog/materialized/tests.rs`（他文脈の破損行・実行者なし）・`unique_validity/tests.rs`・`core/matview_unique_validity_tests.rs`（期待を実行者のみ有効へ更新）
-- 対象外: 3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+- 対象外: 3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #4315（旧: #3632 の実装 Issue）。
 
 ## Issue #3857（UPDATE・DELETE の WHERE のルーチン呼び出しの拒否を意図的な拒否として記録する。SQL-80 のポインタ。親 #3729）
 
@@ -2693,7 +2693,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 追加: `sql80_txn_matview_ddl.rs`（`table_rls/`）の `drop_base_table_cascade_in_a_transaction_removes_a_committed_matview`。Tx の前に確定した matview がある状態で Tx 内の `DROP TABLE ... CASCADE` は受理し、COMMIT 後は alice・bob・carol とも読み取りが `42P01`、ROLLBACK 後は各テナントの実体と自分の行が残る。
 - アサーションは利用者から見える結果（SQLSTATE・読み取った行）に限り、実体の物理的な有無・掃除要求の有無には依存させない（#3947 の後も変えずに通る）。Tx 内の読み取りは DROP 後に Tx が制限されるため Tx の外で行う。
 - 実測は設計記録の表の想定（受理）と一致したため、表の応答は変えず根拠のテスト名だけを更新した（`matview-materialization-boundary.md` の 6 節・`explicit-transaction.md` の調査記録）。拒否の固定ではないため `tracked:`・`intentional:` の注記は付けていない。
-- 対象外: 連鎖削除を掃除要求の書き込みに置き換える件は #3947、境界の実装と Tx 内の受理の拡張は #3632・#3703。PG17 照合は未実施。
+- 対象外: 連鎖削除を掃除要求の書き込みに置き換える件は #3947、境界の実装は #3936〜#3955 で実装済み、Tx 内の受理の拡張は #3703（旧: #3632・#3703）。PG17 照合は未実施。
 
 ## Issue #3936（matview の定義へ世代と版を持たせ、専用の単調カウンタから世代を払い出す。TABLE-42 のポインタ。親 #3632）
 
@@ -2768,7 +2768,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - テスト: `table_rls/table42_matview_unique_cross_tenant.rs`（既存の `table42_matview_index_drop.rs`・`core/matview_unique_validity_tests.rs` の固定は重複させない）。
 - 設計記録: `create-view.md`（索引・REFRESH CONCURRENTLY の方式・テスト）・`explicit-transaction.md`（VIEW の行）・`matview-materialization-boundary.md` の「#3866 の整合の確認結果」。#3850 の実行境界との整合を同節に記録した。
 - セキュリティ監査: テナント境界・漏えい・fail-closed・DoS・spec の転記の観点の確認結果は PR 本文に記録する。
-- 対象外: REFRESH 本体の全文脈の評価・旧実体の消去による所要時間と `57014` の出方（`refresh_body_still_evaluates_other_contexts_in_the_executors_statement` が現状を固定。`tracked: #3632`）、世代導入時の状態の世代化は #3632。
+- 対象外: REFRESH 本体の全文脈の評価・旧実体の消去による所要時間と `57014` の出方（`refresh_body_still_evaluates_other_contexts_in_the_executors_statement` が現状を固定していた。#3943 で解消済みで、固定テストは現存しない）、世代導入時の状態の世代化は #4315（旧: #3632）。
 
 ## Issue #3968（DDL 済みの Tx のデータ変更 CTE の副文のトリガ発火。簡易クエリ。SQL-63・SQL-80・TABLE-45 のポインタ。親 #3691）
 
@@ -3026,7 +3026,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。Tx 内の `CREATE MATERIALIZED VIEW ... WITH DATA` が autocommit と同じ本体・同じ境界になった（実行者の文脈の評価・書き込み、他文脈の印だけを Tx の write txn に書く）。本体の `enqueue` は `SessionTransaction` が保留し（`PostCommitMaterialization`）、`commit_active` が永続 commit の成功の直後にだけ `enqueue_materialization` へ渡す。`ROLLBACK TO` は `WriteMarks.ddl_matview_enqueue_len` の水位で保留を切り詰める。
 - 既存の固定テストの更新: Tx の期限・切断の確認は実行者の文脈の評価だけに掛かる形へ（1 行あたりの確認数は 5 から 4。`CHECKS_PER_ROW`・`total > 4 * 1100`）。COMMIT 直後の Public のみの文脈は `55000`（`intentional:` 注記）、ジョブを流しきった後は従来の内容へ。`sql80_txn_matview_dml_midstate` の COMMIT のテストは、他文脈がジョブ時点（COMMIT 後）の基底表の内容を持つ期待値へ更新した（設計記録 3.2 の帰結。spec 側の実体化の時点の項の改訂の要否は設計記録 9 節の既存項目）。
 - 新設テスト: `core/txn_matview_create_boundary_tests.rs`、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナント・包含構成・確認点の比較の 3 件、wire-server `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx の 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
-- 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は #3632、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。
+- 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は `42501` に据え置くと決定（#3632。matview-materialization-boundary.md 3.7）、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。
 
 **Issue #4023（feat(engine): Tx 内の SCHEMA 配下の DROP TYPE（ENUM）を受理する。親 #3699。SQL-80・TABLE-27 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4023 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`DropType` の腕が、SCHEMA の生存・USAGE を write txn 上で判定し直して（#3725 の共通関数）受理する。印は public と同じ（なし）。削除後の後続文は比較対象の世界と一致することを実測で確認した。テストは `sql4023_schema_drop_type.rs`（engine・wire-server）を新設。
 
@@ -3080,7 +3080,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。`WITH NO DATA` の txn が書く物を、新しい世代・初期の版・`populated = false` の定義と、旧世代の掃除要求 1 件に限った（`retire_generation_for_no_data_in_txn`・`lineage::advance_generation_in_txn`）。全文脈の旧実体・印・一意性の状態は同期で消さず、実体量・文脈数が実行者の所要時間に乗らない。commit の後は全文脈が固定文言の `55000`、旧世代は掃除ジョブ（#3949）が消す。
 - 帰属待ちの旧レイアウトは世代を進める前に旧世代へ結び付ける（後の `WITH DATA` での復活を防ぐ）。世代 0（移行前）だけ従来の同期削除。一意性の有効性は鍵に世代を組み込まず、現行の世代のメタを関門にする方式を採った。`clear_materialized_view_entities` は同じ方式にしてテスト専用にした。決定の詳細は設計記録 3.8 の実装の記録（Issue #3948）。
 - 新設テスト: `core/matview_refresh_no_data_tests.rs`（3 テナント）。既存の固定テストは、旧実体の物理的な残存・関門による無効へ更新した（強さは保つ）。`table_generation_bump_coverage` の許可リストの行番号を追従した。
-- 対象外: 起動時の回収は #3950、Tx 内の REFRESH の受理は #3703・#3632。
+- 対象外: 起動時の回収は #3950、Tx 内の REFRESH の受理は #3703（旧: #3703・#3632）。
 
 ## Issue #3952: 同名の再作成と掃除の未完了の間に、古い世代を読まず削除済みの世代へ書かないことを固定する（TABLE-42。親 #3632）
 
@@ -3127,7 +3127,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。結合テスト `tests/table_rls/table42_matview_cross_tenant_nonobservation.rs` を追加した（束ね先 `table_rls` に 1 行）。
 - 固定した性質: 他テナントの状態（実体量・ジョブの失敗・停止・掃除の滞留）を変えても、alice の CREATE・REFRESH・DROP・連鎖削除・`DROP SCHEMA ... CASCADE` の応答と確認点の数が一致する。Tx 内の CREATE は全世界で同じ `42501`。読み手の応答は自分の文脈の状態だけで決まり、初回の待ち・失敗・未実体化の `55000` は同一文言。
 - 発見: 基表の走査の確認点は他テナントの行数に比例する（`SELECT` でも同じ）。matview 固有ではないため、設計記録 4 節の残る観測経路へ記録した。
-- 対象外: security-auditor の監査の実施と結果の記録は PR 側で扱う（#3955）。基表の走査の行数依存の解消は #3632 で判断する。
+- 対象外: security-auditor の監査の実施と結果の記録は PR 側で扱う（#3955）。基表の走査の行数依存の解消は受容と決定（#3632。matview-materialization-boundary.md 4 節）。
 
 ## Issue #4029: Tx 内の SCHEMA 配下の索引・DROP TABLE・ALTER TABLE の入口別と束縛ロールの主体別を固定する（SQL-80・TABLE-27。親 #3699）
 
@@ -3408,7 +3408,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - テスト: `table42_matview_session_settings`（`row_security`・文の期限・`TimeZone` を、実行者と注入集合の並びを入れ替えて固定）。
 - 観測: 他テナントの行・評価の成否は実行者の応答に現れない。`TimeZone` だけが実行者の文脈と他文脈で束縛が食い違う。
-- 記録: `docs/design/matview-materialization-boundary.md`「#3753」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 修正と実行境界の設計・他テナントの負荷は #3632。
+- 記録: `docs/design/matview-materialization-boundary.md`「#3753」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: TimeZone・thread-local の修正は #4313、`row_security = off`・文の期限は修正不要と決定（#3632）。実行境界は #3936〜#3955 で実装済み。
 
 ### #3755 PL/pgSQL 本体の FROM が search_path で SCHEMA の表へ解決されるときの 42702 を検出する（SQL-80 のポインタ。親 #3533）
 
@@ -3897,6 +3897,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計記録: `docs/design/matview-materialization-boundary.md` の 4 節と末尾の記録。PG17 照合シナリオ `scripts/pg17_compare/matview_concurrently/`（SAME）
 - 依存・CI の変更: なし
 - 対象外: Tx 内の REFRESH の受理（#3703）。
+
+## Issue #4317（docs(design): #3632 の決定を設計記録へ反映し、受け皿の参照を付け替える。TABLE-42・SQL-80 のポインタ）
+
+- 変更: 2026-12-13 の #3632 の決定を `matview-materialization-boundary.md` に書いた（3.7 に包含しない構成の Tx 内の CREATE の小節、4 節の受容の 4 行、8 節、#3753 の記録）。#3632 を受け皿として指していた記述を、移した先の Issue か決定の記述へ付け替えた（docs・コード・テストのコメント。挙動・アサーションの変更なし）。wire の拒否固定テストの注記は `tracked: #3703` と `intentional:`（設計記録）へ替えた
+- 付け替え先: TimeZone・thread-local は #4313、`populated` と `CONCURRENTLY` の SQLSTATE は #4314、有効性の状態の世代化は #4315、更新待ち・更新失敗の文脈の有効性と適格は #4316、Tx 内の REFRESH・DROP と `DROP TABLE/VIEW ... CASCADE` が matview に及ぶ形は #3703
+- 依存・`unsafe`・公開 API・CI 構成の変更なし
+- 対象外: #3632 の close は突合の後に行う。Tx 内の REFRESH・DROP・`DROP SCHEMA ... CASCADE` は #3703。spec（TABLE-42）の改訂の要否は spec リポ側で扱う。
 
 ### Issue #4327: `tracked: #3533` の注記を子 Issue へ仕分け、Tx 固有でない拒否を #3534 へ移す
 

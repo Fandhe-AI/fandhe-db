@@ -2036,8 +2036,8 @@ impl EngineCore {
     ///
     /// SCHEMA の不在は USAGE を判定せずに本体へ渡す（整合したカタログでは消えた SCHEMA の表も消えており、本体の解決が
     /// autocommit と同じ `42P01`／`IF EXISTS` の skip を返す）。不在の SCHEMA の表が write txn に残っていれば不変条件の
-    /// 違反として内部エラーにする（fail-closed）。matview の道連れは autocommit の実体化・認可の扱い（#3632）と Tx 内の
-    /// matview DDL（#3703）が未決のため先取りせず、固定文言（名前を含めない）の `0A000` にする。
+    /// 違反として内部エラーにする（fail-closed）。matview の道連れは Tx 内の
+    /// matview DDL の受理（#3703）が未決のため先取りせず、固定文言（名前を含めない）の `0A000` にする。
     fn recheck_drop_table_schemas_in_write_txn(
         &self,
         ctx: &PolicyContext,
