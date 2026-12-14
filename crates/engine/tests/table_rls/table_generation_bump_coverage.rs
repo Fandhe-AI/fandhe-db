@@ -199,7 +199,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 3424),
+    ("sql/transaction.rs", 3453),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
@@ -250,15 +250,16 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("sql/cursor_recheck/tests.rs", 230),
     ("sql/cursor_recheck/tests.rs", 462),
     ("sql/cursor_recheck/tests.rs", 619),
-    ("sql/cursor_recheck/tests.rs", 687),
-    ("sql/cursor_recheck/tests.rs", 873),
-    ("sql/cursor_recheck/tests.rs", 1229),
-    ("sql/cursor_recheck/tests.rs", 1312),
-    ("sql/cursor_recheck/tests.rs", 1920),
-    ("sql/cursor_recheck/tests.rs", 2337),
-    ("sql/cursor_recheck/tests.rs", 2441),
-    ("sql/cursor_recheck/tests.rs", 2573),
-    ("sql/cursor_recheck/tests.rs", 2696),
+    ("sql/cursor_recheck/tests.rs", 667),
+    ("sql/cursor_recheck/tests.rs", 728),
+    ("sql/cursor_recheck/tests.rs", 914),
+    ("sql/cursor_recheck/tests.rs", 1270),
+    ("sql/cursor_recheck/tests.rs", 1353),
+    ("sql/cursor_recheck/tests.rs", 1961),
+    ("sql/cursor_recheck/tests.rs", 2378),
+    ("sql/cursor_recheck/tests.rs", 2482),
+    ("sql/cursor_recheck/tests.rs", 2614),
+    ("sql/cursor_recheck/tests.rs", 2737),
     // Issue #3316（SQL-80）: ロール・メンバーシップ・既定権限・関数削除の書き込み本体を `Storage::run_catalog_write`
     // （単独 commit と明示 Tx の共有 write txn への相乗りの共通入口）へ移した。commit するのは本体が `target` なしで
     // 呼ばれた autocommit のときだけで、本体がロール・メンバーシップ・既定権限・関数カタログの専用表だけを書く
