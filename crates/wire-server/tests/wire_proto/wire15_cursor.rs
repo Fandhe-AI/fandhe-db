@@ -67,6 +67,15 @@ fn new_core_with_tables(
     wait: Option<std::time::Duration>,
     with_notes: bool,
 ) -> (Arc<EngineCore>, temp_db::CleanupGuard) {
+    new_core_with_options(wait, with_notes, false)
+}
+
+/// `hold_open` は `WITH HOLD` の受理を開けた engine を返す（テスト専用の入口。既定の構成は閉じたまま）。
+fn new_core_with_options(
+    wait: Option<std::time::Duration>,
+    with_notes: bool,
+    hold_open: bool,
+) -> (Arc<EngineCore>, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path("wire15-cursor");
     let guard = temp_db::CleanupGuard(path.clone());
     let mut storage = Storage::open(&path).expect("open storage");
@@ -116,6 +125,11 @@ fn new_core_with_tables(
     }
 
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let core = if hold_open {
+        core.accept_with_hold_cursors_for_tests()
+    } else {
+        core
+    };
     (Arc::new(core), guard)
 }
 
@@ -901,7 +915,7 @@ fn wire15_declare_set_operation_and_cte_join_over_simple_query_isolates_tenants(
 
 /// psql と同じく末尾 `;` 付きで 1 文ずつ送る `DECLARE c SCROLL CURSOR ...;` → `FETCH`
 /// → `CLOSE` が通る。`WITH HOLD` は ErrorResponse `0A000` で Tx が `Failed`（`'E'`）になる。
-// tracked: #3340, #3341
+// tracked: #4408, #3341
 #[test]
 fn wire15_declare_scroll_cursor_with_trailing_semicolon_over_simple_query() {
     let (core, _guard) = new_core_with_rows();
@@ -1411,4 +1425,52 @@ fn wire27_quoted_omitted_delimiter_forms_are_accepted() {
     send_simple_query(&mut stream, "FETCH NEXT \"nope\";");
     expect_error_response_with_sqlstate(&mut stream, "34000");
     assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+}
+
+// --- WITH HOLD の受理（Issue #4399・WIRE-27） ---------------------------------------------
+
+/// 既定のサーバー（受理を開ける入口を呼ばない構成）は、Tx 外の `DECLARE ... WITH HOLD` も
+/// ErrorResponse `0A000` で拒否し、状態は `I` のまま。
+// tracked: #4408
+#[test]
+fn wire27_declare_with_hold_outside_txn_is_0a000_on_default_server() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    send_simple_query(
+        &mut stream,
+        "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+    );
+    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+}
+
+/// 受理を開けた engine を渡したサーバーでは、psql と同じ形（末尾 `;` の単独送信）の
+/// `BEGIN` → `DECLARE ... WITH HOLD` → `COMMIT` の後も `FETCH` が通り、状態は `I`。
+#[test]
+fn wire27_with_hold_cursor_survives_commit_when_opened_by_test_entry() {
+    let (core, _guard) = new_core_with_options(None, false, true);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE h SCROLL CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "COMMIT;", "COMMIT");
+    send_simple_query(&mut stream, "FETCH 2 FROM h;");
+    let _ = read_row_description(&mut stream);
+    let mut rows = 0;
+    while peek_message_type(&mut stream) == b'D' {
+        let _ = read_data_row(&mut stream);
+        rows += 1;
+    }
+    assert_eq!(rows, 2);
+    assert_eq!(read_command_complete(&mut stream), "FETCH 2");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }

@@ -113,7 +113,7 @@ struct Entry {
     /// `SAVEPOINT` 時点のセッション状態（`SET TIME ZONE`・`search_path`・セッション UDF 等）。
     /// `ROLLBACK TO` が redb の巻き戻しと対にして復元する（全体 `ROLLBACK` と同じ契約）。
     session: Box<SessionState>,
-    /// `SAVEPOINT` 時点のカーソル識別子の高水位（`CursorRegistry::next_id`）。`ROLLBACK TO` は
+    /// `SAVEPOINT` 時点のカーソル識別子の高水位（`SessionTransaction::next_cursor_id`）。`ROLLBACK TO` は
     /// この値以上の識別子を持つカーソル（savepoint より後に宣言されたもの）を閉じる。
     cursor_watermark: u64,
     /// `SAVEPOINT` 時点の書き込み記録。`Restorable`／`Imaged` のときだけ `Some`（`Unrestorable` は

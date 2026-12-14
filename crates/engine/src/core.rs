@@ -1813,6 +1813,9 @@ pub struct EngineCore {
     /// `~` 系（Issue #1787）等が束縛時に [`Self::regex_limits`] を取り出して
     /// [`crate::regex_match::CompiledRegex::compile`] へ渡す。
     regex_limits: crate::regex_limits::RegexLimits,
+    /// `DECLARE ... WITH HOLD` を受理するか（既定 `false`。`0A000` で拒否）。開けるのは
+    /// [`Self::accept_with_hold_cursors_for_tests`] だけで、SQL・wire・CLI・環境変数からは到達できない。
+    with_hold_cursors_accepted: bool,
     /// 全文検索クエリ評価の項数・前方一致展開数の上限（Issue #2115・SEARCH-12 ポインタ）。
     /// 差し替えは [`Self::with_text_query_limits`] のみ（起動時 1 回）。`run_select_plan` が
     /// SQL の `HYBRID`／NoSQL の `hybrid.text` の実行（`sql::exec`）へ引数で渡す（Issue #2116）。
@@ -4085,6 +4088,7 @@ impl EngineCore {
             function_limits: crate::function_limits::FunctionLimits::default(),
             jsonpath_limits: crate::jsonpath_limits::JsonPathLimits::default(),
             regex_limits: crate::regex_limits::RegexLimits::default(),
+            with_hold_cursors_accepted: false,
             text_query_limits: crate::text_query_limits::TextQueryLimits::default(),
             sparsevec_limits: crate::sparsevec_limits::SparseVecLimits::default(),
             headline_limits: crate::headline_limits::HeadlineLimits::default(),
@@ -4571,6 +4575,14 @@ impl EngineCore {
     /// ハード上限と同値の既定。
     pub fn with_regex_limits(mut self, limits: crate::regex_limits::RegexLimits) -> Self {
         self.regex_limits = limits;
+        self
+    }
+
+    /// `DECLARE ... WITH HOLD` の受理を開く（テスト専用の入口。本番経路から呼ばない）。
+    /// インスタンス単位で、他の `EngineCore` には影響しない。本番での開放は #4408 で行い、この入口は取り除く。
+    #[doc(hidden)]
+    pub fn accept_with_hold_cursors_for_tests(mut self) -> Self {
+        self.with_hold_cursors_accepted = true;
         self
     }
 
@@ -9685,6 +9697,7 @@ impl EngineCore {
             let stmt = crate::sql::cursor::validate_declare_tokens_structure_only(
                 &tokens,
                 self.nesting_limits,
+                self.with_hold_cursors_accepted,
             )?;
             return Ok(ParsedSql::Cursor(stmt));
         }
@@ -13184,7 +13197,11 @@ impl EngineCore {
         }
 
         match txn.status() {
-            TransactionStatus::Idle => self.execute_parsed_in_session_inner(ctx, session, parsed),
+            // 持ち越したカーソルの操作と Tx 外の `DECLARE ... WITH HOLD` は held 登録簿を引く。
+            TransactionStatus::Idle => match parsed {
+                ParsedSql::Cursor(stmt) => self.execute_cursor_outside_txn(ctx, session, txn, stmt),
+                _ => self.execute_parsed_in_session_inner(ctx, session, parsed),
+            },
             TransactionStatus::Failed => Err(txn.take_failed_error()),
             TransactionStatus::InTransaction => {
                 // Issue #1129: 分割実行（`PARTITIONED` 付き `UPDATE`／`DELETE`・`CANCEL`）は
@@ -14011,127 +14028,152 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         stmt: &crate::sql::cursor::CursorStatement,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        use crate::sql::allowlist::SqlSurfaceError;
         use crate::sql::cursor::CursorStatement;
-        use crate::sql::transaction::TxnReadSource;
 
         match stmt {
             CursorStatement::Declare {
                 name,
                 query,
                 scroll,
-            } => {
-                // 構文解析段（`parse_tokens`）は構造検証のみでカタログを参照
-                // しないため、ここで内側 SELECT を実カタログに対して再検証する。
-                // 通常の広域取得
-                // `SELECT` と同じ `validate_sql_tokens` を通すことで、FROM が
-                // ビューを指す場合も同じ `sql::view::resolve_from` による展開
-                // （基底テーブル＋ビュー由来述語。RLS は後段の実行経路が参照
-                // セッション自身の `ctx` で暗黙適用する）が適用される。
-                // `table` はビュー展開後の基底テーブル名。
-                // 検証のカタログ引き先は実行の読み取り源（`BEGIN` 時点のスナップショット／共有
-                // write txn／確定状態）と一致させる（Issue #2403。同時 DDL でも検証と実行が食い違わない）。
-                let inner = match txn.read_source()? {
-                    TxnReadSource::BeginSnapshot(snap) => {
-                        crate::sql::cursor::validate_declare_inner(
-                            query,
-                            &crate::catalog::ViewWriteSnapshot::over(snap),
-                            self.nesting_limits,
-                        )?
-                    }
-                    TxnReadSource::Writer(w) => crate::sql::cursor::validate_declare_inner(
-                        query,
-                        &crate::catalog::ViewWriteSnapshot::over(w),
-                        self.nesting_limits,
-                    )?,
-                    TxnReadSource::Committed => crate::sql::cursor::validate_declare_inner(
-                        query,
-                        &self.storage,
-                        self.nesting_limits,
-                    )?,
-                };
-                let registry = txn.cursors_mut().ok_or_else(|| SqlSurfaceError::Internal {
-                    detail: "internal error".to_string(),
-                })?;
-                registry.ensure_capacity_for_declare(name)?;
-                // 既存カーソルの保持量を差し引いた残容量を内側 SELECT の生成予算に
-                // する（`execute_cursor_inner_query` のドキュメント参照）。
-                let remaining_bytes = registry.remaining_bytes();
-                // 読み取り源は [`SessionTransaction::read_source`] の三分岐（SQL-19・SQL-31・
-                // Issue #2403）。writer 取得前は `BEGIN` 時点のスナップショット（DECLARE は
-                // 結果を具体化するので、取得前に宣言したカーソルは BEGIN 時点を保つ）、
-                // 取得後で dirty ありは共有 write txn（Issue #1179）、変更なしは文ごとの確定状態。
-                let outcome = match txn.read_source()? {
-                    TxnReadSource::BeginSnapshot(snap) => self.execute_cursor_inner_query(
-                        ctx,
-                        session,
-                        &inner,
-                        remaining_bytes,
-                        snap,
-                    )?,
-                    TxnReadSource::Writer(write_txn) => self.execute_cursor_inner_query(
-                        ctx,
-                        session,
-                        &inner,
-                        remaining_bytes,
-                        write_txn,
-                    )?,
-                    TxnReadSource::Committed => {
-                        let read_txn = self.begin_read_txn()?;
-                        self.execute_cursor_inner_query(
-                            ctx,
-                            session,
-                            &inner,
-                            remaining_bytes,
-                            &read_txn,
-                        )?
-                    }
-                };
-                let result = match outcome {
-                    crate::sql::SqlOutcome::Query(result) => result,
-                    // `inner` は構造検証段で `Statement::Aggregate`／
-                    // `Statement::Scan`／`Statement::Join`／`Statement::SetOperation` のいずれかであることを保証済み
-                    // （`sql::cursor::validate_declare_tokens` 参照）。いずれも
-                    // `execute_validated_in_session` は必ず `SqlOutcome::Query`
-                    // を返すため、この分岐は公開 API の誤用時のみの防御的経路。
-                    _ => {
-                        return Err(SqlSurfaceError::Internal {
-                            detail: "internal error".to_string(),
-                        })
-                    }
-                };
-                txn.cursors_mut()
-                    .ok_or_else(|| SqlSurfaceError::Internal {
-                        detail: "internal error".to_string(),
-                    })?
-                    .declare(name.clone(), result, *scroll)?;
-                Ok(crate::sql::SqlOutcome::DeclareCursor)
-            }
+                hold,
+            } => self.declare_cursor_rows(ctx, session, txn, name, query, *scroll, *hold, false),
             CursorStatement::Fetch { name, direction } => {
-                let registry = txn.cursors_mut().ok_or_else(|| SqlSurfaceError::Internal {
-                    detail: "internal error".to_string(),
-                })?;
                 // `ALL` の上限は結果行数 cap と同じ値で多層防御として判定する（Issue #3174・#3335）。
                 let result =
-                    registry.fetch(name, *direction, self.result_limits.max_result_rows())?;
+                    txn.fetch_cursor(name, *direction, self.result_limits.max_result_rows())?;
                 Ok(crate::sql::SqlOutcome::Fetch(result))
             }
             CursorStatement::Move { name, direction } => {
-                let registry = txn.cursors_mut().ok_or_else(|| SqlSurfaceError::Internal {
-                    detail: "internal error".to_string(),
-                })?;
-                let moved = registry.move_cursor(name, *direction)?;
+                let moved = txn.move_cursor(name, *direction)?;
                 Ok(crate::sql::SqlOutcome::Move(moved))
             }
             CursorStatement::Close { name } => {
-                txn.cursors_mut()
-                    .ok_or_else(|| SqlSurfaceError::Internal {
-                        detail: "internal error".to_string(),
-                    })?
-                    .close(name)?;
+                txn.close_cursor(name)?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
             }
         }
+    }
+
+    /// `Idle`（Tx 外）のカーソル文。`DECLARE ... WITH HOLD` は確定状態で行集合を確定して held 登録簿へ
+    /// 入れ、`FETCH`／`MOVE`／`CLOSE` は held 登録簿だけを引く（不在は `34000`）。
+    /// `WITHOUT HOLD` の `DECLARE` は `25P01`。
+    fn execute_cursor_outside_txn<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        stmt: &crate::sql::cursor::CursorStatement,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::SqlSurfaceError;
+        use crate::sql::cursor::CursorStatement;
+
+        match stmt {
+            CursorStatement::Declare { hold: false, .. } => {
+                Err(SqlSurfaceError::NoActiveSqlTransaction)
+            }
+            CursorStatement::Declare {
+                name,
+                query,
+                scroll,
+                hold: true,
+            } => {
+                // `execute_parsed_statement` と同じ文の束縛区間（カーソル文は時刻を確定しない）。
+                let _jsonpath_limits_scope =
+                    crate::sql::jsonpath_fn::JsonPathLimitsScope::enter(self.jsonpath_limits);
+                let _regex_limits_scope =
+                    crate::sql::regex_op::RegexLimitsScope::enter(self.regex_limits);
+                let _sparsevec_limits_scope = self.sparsevec_limits_scope();
+                let _session_tz_scope = session_time_zone_scope(session);
+                self.declare_cursor_rows(ctx, session, txn, name, query, *scroll, true, true)
+            }
+            CursorStatement::Fetch { name, direction } => {
+                let result =
+                    txn.fetch_cursor(name, *direction, self.result_limits.max_result_rows())?;
+                Ok(crate::sql::SqlOutcome::Fetch(result))
+            }
+            CursorStatement::Move { name, direction } => {
+                let moved = txn.move_cursor(name, *direction)?;
+                Ok(crate::sql::SqlOutcome::Move(moved))
+            }
+            CursorStatement::Close { name } => {
+                txn.close_cursor(name)?;
+                Ok(crate::sql::SqlOutcome::CloseCursor)
+            }
+        }
+    }
+
+    /// `DECLARE` の本体（`Active` と Tx 外で共有）。内側 SELECT を実カタログで再検証し、本数・重複名の
+    /// 検査 → 残バイト予算 → 実行 → 登録の順に進める。`outside_txn` のときは確定状態から読む。
+    /// 行集合は呼び出し元セッションの `ctx`（RLS）で確定し、以後は再評価しない。
+    #[allow(clippy::too_many_arguments)]
+    fn declare_cursor_rows<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        name: &str,
+        query: &[crate::sql::lexer::Token],
+        scroll: crate::sql::cursor::CursorScroll,
+        hold: bool,
+        outside_txn: bool,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::SqlSurfaceError;
+        use crate::sql::transaction::TxnReadSource;
+
+        fn source_of<'a, 'e>(
+            txn: &'a crate::sql::transaction::SessionTransaction<'e>,
+            outside_txn: bool,
+        ) -> Result<TxnReadSource<'a>, SqlSurfaceError> {
+            if outside_txn {
+                Ok(TxnReadSource::Committed)
+            } else {
+                txn.read_source()
+            }
+        }
+
+        // 構文解析段は構造検証のみのため、実カタログで内側 SELECT を再検証する（ビュー展開を含む）。
+        // 検証のカタログ引き先は実行の読み取り源と一致させる（Issue #2403）。
+        let inner = match source_of(txn, outside_txn)? {
+            TxnReadSource::BeginSnapshot(snap) => crate::sql::cursor::validate_declare_inner(
+                query,
+                &crate::catalog::ViewWriteSnapshot::over(snap),
+                self.nesting_limits,
+            )?,
+            TxnReadSource::Writer(w) => crate::sql::cursor::validate_declare_inner(
+                query,
+                &crate::catalog::ViewWriteSnapshot::over(w),
+                self.nesting_limits,
+            )?,
+            TxnReadSource::Committed => crate::sql::cursor::validate_declare_inner(
+                query,
+                &self.storage,
+                self.nesting_limits,
+            )?,
+        };
+        txn.ensure_cursor_declarable(name)?;
+        // 既存カーソルの保持量を差し引いた残容量を内側 SELECT の生成予算にする。
+        let remaining_bytes = txn.cursor_remaining_bytes()?;
+        // 読み取り源は [`SessionTransaction::read_source`] の三分岐（SQL-19・SQL-31・Issue #2403）。
+        let outcome = match source_of(txn, outside_txn)? {
+            TxnReadSource::BeginSnapshot(snap) => {
+                self.execute_cursor_inner_query(ctx, session, &inner, remaining_bytes, snap)?
+            }
+            TxnReadSource::Writer(write_txn) => {
+                self.execute_cursor_inner_query(ctx, session, &inner, remaining_bytes, write_txn)?
+            }
+            TxnReadSource::Committed => {
+                let read_txn = self.begin_read_txn()?;
+                self.execute_cursor_inner_query(ctx, session, &inner, remaining_bytes, &read_txn)?
+            }
+        };
+        let crate::sql::SqlOutcome::Query(result) = outcome else {
+            // 構造検証段が `Query` を返す形に限っているため、公開 API の誤用時のみの防御的経路。
+            return Err(SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            });
+        };
+        txn.declare_cursor(name.to_string(), result, scroll, hold)?;
+        Ok(crate::sql::SqlOutcome::DeclareCursor)
     }
 
     /// 明示トランザクション内の読み取り系文（`Active` のときのみ呼ばれる）。

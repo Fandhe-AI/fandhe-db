@@ -91,6 +91,9 @@ pub enum CursorStatement {
         query: Vec<Token>,
         /// `SCROLL`／`NO SCROLL` 指定（指定なしは [`CursorScroll::NoScroll`]）。
         scroll: CursorScroll,
+        /// `WITH HOLD` 指定（`WITHOUT HOLD`・指定なしは `false`）。BREAKING CHANGE: 公開 enum の
+        /// variant へのフィールド追加（構築側の更新が必要。`..` 付きの照合は影響を受けない）。
+        hold: bool,
     },
     Fetch {
         name: String,
@@ -163,8 +166,8 @@ fn expect_contextual_ident<'a>(
 /// 修飾語の扱い: `SCROLL`／`NO SCROLL` は [`CursorScroll`] へ、`INSENSITIVE`／`ASENSITIVE`／
 /// `WITHOUT HOLD` は受理して何もしない（もともと INSENSITIVE。同じ修飾語の重複は冪等）。
 /// `SCROLL` と `NO SCROLL`、`INSENSITIVE` と `ASENSITIVE` の併記および構文の誤りは `42601`
-/// （PG17 の `42P11` との差は `docs/design/sql-cursor.md` 参照）。`WITH HOLD`・`BINARY` は
-/// `0A000`（未対応。fail-closed）。判定順は 修飾語・hold の構文 → 内側 SELECT の構造検証 →
+/// （PG17 の `42P11` との差は `docs/design/sql-cursor.md` 参照）。`WITH HOLD` は `accept_hold`
+/// が `false` のとき、`BINARY` は常に `0A000`（未対応。fail-closed）。判定順は 修飾語・hold の構文 → 内側 SELECT の構造検証 →
 /// `0A000`（構文が壊れた文は常に構文エラー）。`FOR` より後ろのトークン列は再トークナイズせず
 /// [`crate::sql::allowlist::validate_sql_tokens`] へそのまま渡す（`validate_insert_tokens`
 /// 等と同じ「トークン列を受け取る本体」の方針）。
@@ -180,6 +183,7 @@ pub(crate) fn validate_declare_tokens(
     tokens: &[Token],
     lookup: &impl TableLookup,
     limits: crate::nesting_limits::NestingLimits,
+    accept_hold: bool,
 ) -> Result<CursorStatement, SqlSurfaceError> {
     let rest = tokens.split_first().map_or(&[][..], |(_, tail)| tail);
     let (name_token, rest) = rest
@@ -195,7 +199,7 @@ pub(crate) fn validate_declare_tokens(
     // 構造検証のみ（結果の `Statement` は保持しない。実カタログでの再検証は
     // `Active` 内の実行時に [`validate_declare_inner`] で行う）。
     validate_declare_inner(rest, lookup, limits)?;
-    if with_hold {
+    if with_hold && !accept_hold {
         return Err(SqlSurfaceError::feature_not_supported(
             "WITH HOLD cursors are not supported",
         ));
@@ -209,6 +213,7 @@ pub(crate) fn validate_declare_tokens(
         name,
         query: rest.to_vec(),
         scroll: options.scroll.unwrap_or_default(),
+        hold: with_hold,
     })
 }
 
@@ -349,8 +354,9 @@ impl TableLookup for AlwaysExistsLookup {
 pub(crate) fn validate_declare_tokens_structure_only(
     tokens: &[Token],
     limits: crate::nesting_limits::NestingLimits,
+    accept_hold: bool,
 ) -> Result<CursorStatement, SqlSurfaceError> {
-    validate_declare_tokens(tokens, &AlwaysExistsLookup, limits)
+    validate_declare_tokens(tokens, &AlwaysExistsLookup, limits, accept_hold)
 }
 
 /// `FETCH [ <direction> ] [ FROM | IN ] <name>`（Issue #3173・#3174・#3335・WIRE-15・WIRE-27 (1)）。
@@ -1018,13 +1024,12 @@ struct OpenCursor {
     /// [`estimate_result_bytes`] によるこのカーソルの概算バイト数
     /// （`CursorRegistry::total_bytes` から差し引くために保持する）。
     bytes: usize,
-    /// この `DECLARE` インスタンス固有の識別子（[`CursorRegistry::next_id`]
-    /// から払い出す単調増加値）。`CLOSE` 後に同じ名前で再 `DECLARE` した
+    /// この `DECLARE` インスタンス固有の識別子（接続単位の単調増加値。
+    /// `SessionTransaction` が払い出す）。`CLOSE` 後に同じ名前で再 `DECLARE` した
     /// 別インスタンスと区別するために使う
     /// （`docs/design/sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節参照）。
     id: u64,
     /// `WITH HOLD` の個体か（commit 成功時に held 登録簿へ移る。ADR `sql-cursor-with-hold.md` D1・D2）。
-    #[cfg_attr(not(test), allow(dead_code))]
     hold: bool,
 }
 
@@ -1040,11 +1045,6 @@ struct OpenCursor {
 pub(crate) struct CursorRegistry {
     cursors: std::collections::BTreeMap<String, OpenCursor>,
     total_bytes: usize,
-    /// 次に `declare` するカーソルへ払い出す識別子（単調増加。オーバーフロー
-    /// 目前で頭打ちにし `id` の再利用を避ける——`MAX_CURSORS_PER_SESSION` に
-    /// より現実的には到達し得ないが、`.claude/rules/coding-rust.md` の
-    /// checked 演算方針に従う）。
-    next_id: u64,
 }
 
 impl CursorRegistry {
@@ -1082,26 +1082,21 @@ impl CursorRegistry {
         MAX_CURSOR_BYTES_PER_SESSION.saturating_sub(self.total_bytes)
     }
 
-    /// 内側 SELECT の実行結果を確定済みカーソルとして登録する。呼び出し元は
-    /// 直前に [`Self::ensure_capacity_for_declare`] を呼び出し済みであること
-    /// （同期実行のため、両者の間に他の変更が割り込む余地はない）。
-    pub(crate) fn declare(
-        &mut self,
-        name: String,
-        result: QueryResult,
-        scroll: CursorScroll,
-    ) -> Result<(), SqlSurfaceError> {
-        self.declare_with_hold(name, result, scroll, false)
+    /// 名前のカーソルが登録済みか。
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.cursors.contains_key(name)
     }
 
-    /// [`Self::declare`] に `WITH HOLD` の印を足した版（結線は #3340。`WITH HOLD` は宣言時に `0A000` で拒否中）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// 内側 SELECT の実行結果を確定済みカーソルとして登録する。
+    /// - 前提: 直前に [`Self::ensure_capacity_for_declare`] を呼び済み。`id` は接続単位で未使用
+    /// - エラー: 重複名 `22000`・本数・バイト数の上限超過 `54000`（登録されない）
     pub(crate) fn declare_with_hold(
         &mut self,
         name: String,
         result: QueryResult,
         scroll: CursorScroll,
         hold: bool,
+        id: u64,
     ) -> Result<(), SqlSurfaceError> {
         self.check_can_declare(&name)?;
         let bytes = estimate_result_bytes(&result);
@@ -1111,10 +1106,6 @@ impl CursorRegistry {
                 "cursor byte budget exceeds limit {MAX_CURSOR_BYTES_PER_SESSION}"
             )));
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
-            SqlSurfaceError::payload_too_large("cursor identifier space exhausted".to_string())
-        })?;
         self.total_bytes = total;
         self.cursors.insert(
             name,
@@ -1234,16 +1225,11 @@ impl CursorRegistry {
         self.cursors.get(name).map(|c| c.id)
     }
 
-    /// 次に払い出すカーソル識別子（savepoint 作成時の高水位として記録する）。
-    pub(crate) fn next_id(&self) -> u64 {
-        self.next_id
-    }
-
     /// 識別子が `watermark` 以上のカーソル（その時点より後に宣言されたもの）をすべて閉じる。
     /// `ROLLBACK TO SAVEPOINT` が、取り消した書き込みを具体化済みのカーソルを残さないために使う
     /// （`transaction.rs::restore_to_savepoint` から呼ばれる。Issue #1946・SQL-69 (5)）。
     ///
-    /// 不変条件: `next_id` は戻さない（portal 束縛の `cursor_id` が再利用されず、閉じた
+    /// 不変条件: 接続単位の `next_cursor_id` は戻さない（portal 束縛の `cursor_id` が再利用されず、閉じた
     /// カーソルを指す portal は照合で必ず拒否される）。残るカーソルの位置も戻さない
     /// （行集合は `DECLARE` 時点で確定済みで、巻き戻しの影響を受けない）。
     pub(crate) fn close_declared_since(&mut self, watermark: u64) {
@@ -1266,7 +1252,6 @@ impl CursorRegistry {
     /// 行集合は複製せず、id・位置・`scroll`・バイト課金を保つ。失敗しない。
     ///
     /// 不変条件: 名前は宣言時に一意（#3340）。万一衝突したら held 側の既存を残し、移す側を捨てる（fail-closed）。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn move_held_into(&mut self, held: &mut CursorRegistry) {
         let names: Vec<String> = self
             .cursors
@@ -1309,7 +1294,7 @@ impl CursorRegistry {
 /// 送出されずに捨てられた中断 portal が束縛していた `WITH HOLD` の個体を閉じる（ADR D2・D6）。
 /// commit による移動の前後どちらでも漏れないよう、Tx 登録簿と held 登録簿の両方に効かせる。
 ///
-/// 前提: `id` は接続単位で一意（D1。`next_id` の移設は #3340）。どちらかで閉じれば `true`。
+/// 前提: `id` は接続単位で一意（D1）。どちらかで閉じれば `true`。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn close_abandoned_cursor(
     txn: Option<&mut CursorRegistry>,
@@ -1326,8 +1311,32 @@ mod tests {
     use super::*;
     use crate::sql::allowlist::SqlSurfaceError;
 
+    /// テスト用の接続単位 id 採番（並列実行でも一意・単調）。
+    static TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn peek_test_id() -> u64 {
+        TEST_ID.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// 旧 API 相当の薄いテスト用ヘルパー（`fetch` の向きを前方向／逆方向へ固定して呼ぶ）。
     impl CursorRegistry {
+        fn declare(
+            &mut self,
+            name: String,
+            result: QueryResult,
+            scroll: CursorScroll,
+        ) -> Result<(), SqlSurfaceError> {
+            self.declare_h(name, result, scroll, false)
+        }
+        fn declare_h(
+            &mut self,
+            name: String,
+            result: QueryResult,
+            scroll: CursorScroll,
+            hold: bool,
+        ) -> Result<(), SqlSurfaceError> {
+            let id = TEST_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.declare_with_hold(name, result, scroll, hold, id)
+        }
         fn fwd(&mut self, name: &str, n: usize) -> Result<QueryResult, SqlSurfaceError> {
             self.fetch(name, FetchDirection::Forward(FetchCount::Rows(n)), 100)
         }
@@ -1380,6 +1389,7 @@ mod tests {
             &tokens_of("DECLARE c CURSOR FOR SELECT id FROM documents LIMIT 10"),
             &FakeCatalog,
             Default::default(),
+            false,
         )
         .expect("scan form accepted");
         match stmt {
@@ -1396,6 +1406,7 @@ mod tests {
             &tokens_of("DECLARE c2 CURSOR FOR SELECT COUNT(*) AS n FROM documents"),
             &FakeCatalog,
             Default::default(),
+            false,
         )
         .expect("aggregate form accepted");
         assert!(matches!(stmt, CursorStatement::Declare { .. }));
@@ -1410,6 +1421,7 @@ mod tests {
             ),
             &FakeCatalog,
             Default::default(),
+            false,
         )
         .expect("join form accepted");
         let CursorStatement::Declare { query, .. } = stmt else {
@@ -1484,13 +1496,14 @@ mod tests {
             ),
             &FakeCatalog,
             Default::default(),
+            false,
         )
         .expect_err("vector ranking SELECT must be rejected");
         assert_eq!(err.wire_code(), "42601");
     }
 
     fn declare_scroll_of(sql: &str) -> CursorScroll {
-        match validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default())
+        match validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default(), false)
             .unwrap_or_else(|e| panic!("{sql}: {e}"))
         {
             CursorStatement::Declare { scroll, .. } => scroll,
@@ -1544,7 +1557,7 @@ mod tests {
         );
     }
 
-    // tracked: #3340
+    // tracked: #4408
     // intentional: docs/design/sql-cursor.md
     #[test]
     fn declare_rejects_with_hold_and_binary_with_0a000() {
@@ -1554,8 +1567,9 @@ mod tests {
             "DECLARE c BINARY CURSOR FOR SELECT id FROM documents LIMIT 1",
             "DECLARE c BINARY SCROLL CURSOR FOR SELECT id FROM documents LIMIT 1",
         ] {
-            let err = validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default())
-                .expect_err(sql);
+            let err =
+                validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default(), false)
+                    .expect_err(sql);
             assert_eq!(err.wire_code(), "0A000", "{sql}");
         }
         // 構文が壊れた文は 0A000 より先に構文エラーになる。
@@ -1563,9 +1577,50 @@ mod tests {
             &tokens_of("DECLARE c CURSOR WITH HOLD FOR SELECT nope"),
             &FakeCatalog,
             Default::default(),
+            false,
         )
         .expect_err("malformed inner");
         assert_eq!(err.wire_code(), "42601");
+    }
+
+    /// 受理を開けた入口（`accept_hold = true`）では `WITH HOLD` が `hold: true` になり、`BINARY` は `0A000` のまま。
+    // tracked: #4408
+    #[test]
+    fn declare_with_hold_is_accepted_only_when_opened() {
+        let parse = |sql: &str, accept: bool| {
+            validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default(), accept)
+        };
+        for (sql, hold) in [
+            (
+                "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1",
+                true,
+            ),
+            (
+                "DECLARE c CURSOR WITHOUT HOLD FOR SELECT id FROM documents LIMIT 1",
+                false,
+            ),
+            (
+                "DECLARE c CURSOR FOR SELECT id FROM documents LIMIT 1",
+                false,
+            ),
+        ] {
+            let Ok(CursorStatement::Declare { hold: got, .. }) = parse(sql, true) else {
+                panic!("{sql}");
+            };
+            assert_eq!(got, hold, "{sql}");
+        }
+        let err = parse(
+            "DECLARE c BINARY CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1",
+            true,
+        )
+        .expect_err("binary");
+        assert_eq!(err.wire_code(), "0A000");
+        let err = parse(
+            "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1",
+            false,
+        )
+        .expect_err("closed");
+        assert_eq!(err.wire_code(), "0A000");
     }
 
     #[test]
@@ -1587,8 +1642,9 @@ mod tests {
             "DECLARE c SCROLL",
             "DECLARE c FOO CURSOR FOR SELECT id FROM documents LIMIT 1",
         ] {
-            let err = validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default())
-                .expect_err(sql);
+            let err =
+                validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default(), false)
+                    .expect_err(sql);
             assert_eq!(err.wire_code(), "42601", "{sql}");
         }
     }
@@ -1784,6 +1840,7 @@ mod tests {
             &toks("DECLARE \"current_date\" CURSOR FOR SELECT COUNT(*) FROM documents"),
             &FakeCatalog,
             Default::default(),
+            false,
         );
         assert!(declare.is_ok(), "{declare:?}");
     }
@@ -1851,21 +1908,19 @@ mod tests {
             .unwrap();
         registry.fwd("old", 1).unwrap();
         let old_bytes = registry.total_bytes;
-        let watermark = registry.next_id();
+        let watermark = peek_test_id();
         registry
             .declare("new1".to_string(), result(&[4, 5]), CursorScroll::NoScroll)
             .unwrap();
         registry
             .declare("new2".to_string(), result(&[6]), CursorScroll::NoScroll)
             .unwrap();
-        let next_before = registry.next_id();
 
         registry.close_declared_since(watermark);
 
         assert_eq!(registry.fwd("new1", 1).unwrap_err().wire_code(), "34000");
         assert_eq!(registry.close("new2").unwrap_err().wire_code(), "34000");
         assert_eq!(registry.total_bytes, old_bytes);
-        assert_eq!(registry.next_id(), next_before);
         // 位置は保たれ、続きの 2 件が返る。
         let rest = registry.fwd("old", 10).unwrap();
         assert_eq!(
@@ -1927,14 +1982,6 @@ mod tests {
         );
     }
 
-    /// 部品の結合試験用（ADR `sql-cursor-with-hold.md` D2・D6。Issue #3582）。
-    fn registry_from(next_id: u64) -> CursorRegistry {
-        CursorRegistry {
-            next_id,
-            ..CursorRegistry::default()
-        }
-    }
-
     fn rows_result(n: u64) -> QueryResult {
         QueryResult {
             columns: vec![],
@@ -1951,7 +1998,7 @@ mod tests {
     /// Tx 登録簿に 5 行の `WITH HOLD` を宣言し 3 行進めた状態（FETCH portal が中断した状況）。
     fn suspended_hold() -> (CursorRegistry, u64) {
         let mut tx = CursorRegistry::new();
-        tx.declare_with_hold("h".into(), rows_result(5), CursorScroll::Scroll, true)
+        tx.declare_h("h".into(), rows_result(5), CursorScroll::Scroll, true)
             .unwrap();
         tx.fwd("h", 3).unwrap();
         let id = tx.cursor_id("h").unwrap();
@@ -1985,9 +2032,9 @@ mod tests {
         let (mut tx, id) = suspended_hold();
         let mut held = CursorRegistry::new();
         tx.move_held_into(&mut held);
-        let mut next_tx = registry_from(tx.next_id());
+        let mut next_tx = CursorRegistry::new();
         next_tx
-            .declare_with_hold("other".into(), rows_result(2), CursorScroll::NoScroll, true)
+            .declare_h("other".into(), rows_result(2), CursorScroll::NoScroll, true)
             .unwrap();
         assert!(close_abandoned_cursor(Some(&mut next_tx), &mut held, id));
         assert_eq!(held.fwd("h", 1).unwrap_err().wire_code(), "34000");
@@ -2028,7 +2075,7 @@ mod tests {
     fn close_held_by_id_does_not_touch_same_name_other_instance() {
         let (mut tx, old_id) = suspended_hold();
         assert!(tx.close_held_by_id(old_id));
-        tx.declare_with_hold("h".into(), rows_result(2), CursorScroll::NoScroll, true)
+        tx.declare_h("h".into(), rows_result(2), CursorScroll::NoScroll, true)
             .unwrap();
         assert!(!tx.close_held_by_id(old_id));
         assert_eq!(tx.fwd("h", 1).unwrap().rows.len(), 1);
@@ -2174,6 +2221,7 @@ mod tests {
             &tokens_of("DECLARE c CURSOR FOR SELECT COUNT(*) FROM documents;"),
             &FakeCatalog,
             Default::default(),
+            false,
         );
         assert!(declare.is_ok(), "{declare:?}");
         for sql in ["CLOSE c;;", "CLOSE ALL;"] {
