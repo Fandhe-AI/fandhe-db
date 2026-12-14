@@ -866,6 +866,17 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 受理は閉じたまま（試験用の入口で開ける）
 - 対象外: Describe・portal の再開（#4405）、`CLOSE ALL`（#4406）、網羅試験（#3341）、本番での受理の開放（#4408）。一時表を含む WITH HOLD の受理は D4 の一時表の項で範囲外
 
+## 実装記録（#4404: 中断 portal の保持行を手放す経路での個体の閉鎖）
+
+- 入口: wire の `extended_query.rs` に portal の状態遷移の唯一の入口 `set_state` と、捨てる経路の入口 `release_portal` を置く。保持行（空でない `Suspended` の frames）を持つ portal を `Failed`・削除・置換・失効で手放すとき、束縛した `cursor_id` の閉鎖を `RetainedCursorSink`（`SessionTransaction` が実装）へ要求する。`max_rows` ちょうどで frames が空の `Suspended` は未送信の行が無いので閉じない
+- 対象経路: `Failed` の Tx の Execute・Sync（`clear_all`・`retain_named_for_generation`）・Tx 終了後の失効・Close(Portal／Statement)・無名 portal の置換と簡易クエリ前の破棄・再開時の照合の失敗・再開の送出ループの失敗。`Done` への遷移は閉じない
+- 構造の試験: `.state` の代入が `set_state` だけであること、`PortalStore` の変更系が `release_portal` を通ることをソースの形で固定する
+- 印: `SessionTransaction::set_cursor_rows_pending` が `WITH HOLD` の個体に未送信行の印を付け外しする。印のある間の別の取得は `55000`（`CursorPendingInSuspendedPortal`。固定文言）。判定は不在の `34000` の後・後退走査の判定の前。`CLOSE` は印を見ない。印は COMMIT の移動を越えて残る
+- 応答を届けられなかった取得: `take_cursor_motion` が直近の成功した `FETCH`／`MOVE` の個体 id を返し、拡張クエリの最初の Execute と簡易クエリ `run_statement_as` が、応答の失敗・暗黙 Tx の commit 失敗・`may_be_committed` への差し替えで、その個体だけを id で閉じる
+- `55000` の後は明示 Tx が失敗し、次のメッセージ先頭の失効（purge）が名前付き portal を捨てて個体を閉じる（既存の失効規則のまま）
+- 受理は閉じたまま（試験用の入口で開ける）。試験: `tests/wire_proto/wire27_with_hold_portal_release.rs`・`tests/sql_named/sql_cursor_with_hold_abandon.rs`・`extended_query.rs` の単体試験
+- 対象外: 同じ Sync サイクルの portal の失効（#4409）、held の個体の portal への束縛・Describe・再開時の再検査（#4405）、優先順位表の 1 か所での結線（#4410）、`CLOSE ALL`（#4406）、受理の開放（#4408）、網羅試験（#3341）。簡易クエリの暗黙 Tx の commit 失敗・差し替えの閉鎖は engine 実装の経路を単体では固定しておらず、結合試験は未整備（#3341 で扱う）
+
 ## 判断記録
 
 | 項目 | 内容 |
