@@ -55,7 +55,11 @@ use redb::ReadableDatabase;
 
 // 一時表（TABLE-44・Issue #1684）の振り分けと実行。永続コアの私的な項目に触れるため子モジュールに
 // 置く（`core.rs` の肥大化を避ける目的も兼ねる）。
+#[cfg(test)]
+mod declare_stage_hook;
 mod temp_route;
+#[cfg(test)]
+mod with_hold_declare_snapshot_tests;
 pub use temp_route::{PreparedRelationIdentity, SessionRoutedSql};
 
 mod ctas_exec;
@@ -14139,6 +14143,7 @@ impl EngineCore {
 
     /// `DECLARE` の本体（`Active` と Tx 外で共有）。内側 SELECT を実カタログで再検証し、本数・重複名の
     /// 検査 → 残バイト予算 → 実行 → 登録の順に進める。`outside_txn` のときは確定状態から読む。
+    /// 確定状態を読む経路は入口で開いた 1 本の読み取り Tx を検証・ゲート・記録・生成へ渡す。
     /// 行集合は呼び出し元セッションの `ctx`（RLS）で確定し、以後は再評価しない。
     #[allow(clippy::too_many_arguments)]
     fn declare_cursor_rows<'e>(
@@ -14182,6 +14187,16 @@ impl EngineCore {
                 .with_recorded_names(hits.names_cell())
             };
         }
+        #[cfg(test)]
+        declare_stage_hook::fire(declare_stage_hook::DeclareStage::Entered);
+        // 確定状態を読む経路は、検証から行の生成まで同じ読み取り Tx を使う（検証と指紋と行の定義を揃える）。
+        let committed_read = if matches!(source_of(txn, outside_txn)?, TxnReadSource::Committed) {
+            Some(self.begin_read_txn()?)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        declare_stage_hook::fire(declare_stage_hook::DeclareStage::ReadSourceOpened);
         let inner = match source_of(txn, outside_txn)? {
             TxnReadSource::BeginSnapshot(snap) => crate::sql::cursor::validate_declare_inner(
                 query,
@@ -14193,12 +14208,22 @@ impl EngineCore {
                 wrap!(&crate::catalog::ViewWriteSnapshot::over(w)),
                 self.nesting_limits,
             )?,
-            TxnReadSource::Committed => crate::sql::cursor::validate_declare_inner(
-                query,
-                wrap!(&self.storage),
-                self.nesting_limits,
-            )?,
+            TxnReadSource::Committed => {
+                let read_txn =
+                    committed_read
+                        .as_ref()
+                        .ok_or_else(|| SqlSurfaceError::Internal {
+                            detail: "internal error".to_string(),
+                        })?;
+                crate::sql::cursor::validate_declare_inner(
+                    query,
+                    wrap!(&crate::catalog::ViewWriteSnapshot::over(read_txn)),
+                    self.nesting_limits,
+                )?
+            }
         };
+        #[cfg(test)]
+        declare_stage_hook::fire(declare_stage_hook::DeclareStage::Validated);
         let parsed = hits.recorded_names();
         txn.ensure_cursor_declarable(name)?;
         // 既存カーソルの保持量を差し引いた残容量を内側 SELECT の生成予算にする。
@@ -14233,7 +14258,12 @@ impl EngineCore {
                 )?
             }
             TxnReadSource::Committed => {
-                let read_txn = self.begin_read_txn()?;
+                let read_txn =
+                    committed_read
+                        .as_ref()
+                        .ok_or_else(|| SqlSurfaceError::Internal {
+                            detail: "internal error".to_string(),
+                        })?;
                 self.declare_cursor_source(
                     ctx,
                     session,
@@ -14242,7 +14272,7 @@ impl EngineCore {
                     &parsed,
                     remaining_bytes,
                     hold,
-                    &read_txn,
+                    read_txn,
                 )?
             }
         };
@@ -14302,6 +14332,8 @@ impl EngineCore {
             remaining_bytes,
             crate::sql::cursor::premise_charge_bytes(&premise),
         )?;
+        #[cfg(test)]
+        declare_stage_hook::fire(declare_stage_hook::DeclareStage::PremiseCaptured);
         let outcome = self.execute_cursor_inner_query(ctx, session, inner, rows_budget, src)?;
         Ok((outcome, Some(premise)))
     }
