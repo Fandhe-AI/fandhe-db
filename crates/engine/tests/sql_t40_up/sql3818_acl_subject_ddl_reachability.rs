@@ -454,7 +454,7 @@ const AFTER_SCHEMA_DDL_SIMPLE: &str = "0A000: not supported inside an explicit t
 /// 同じ文言になり、簡易クエリは別の固定文言で拒否される（Tx は `Failed`）。付与の無い世界でも後段の判定は基準と同じ
 /// （Parse の段の `42501`）。権限の変更（所有する表への `GRANT`・`ALTER DEFAULT PRIVILEGES`）は Issue #4151 で受理に変わった
 /// （下の `acl_subject_reaches_privilege_ddl_and_reads_are_accepted`）。
-// tracked: #3533
+// tracked: #4343
 #[test]
 fn acl_subject_reaches_ddl_through_owner_kinds_and_stays_rejected() {
     // (行, 拡張クエリの固定文言, 簡易クエリの固定文言, 所有者相当の対照の固定文言（状態を除く。無ければ対照を取らない）)

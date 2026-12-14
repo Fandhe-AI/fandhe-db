@@ -3905,6 +3905,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存・`unsafe`・公開 API・CI 構成の変更なし
 - 対象外: #3632 の close は突合の後に行う。Tx 内の REFRESH・DROP・`DROP SCHEMA ... CASCADE` は #3703。spec（TABLE-42）の改訂の要否は spec リポ側で扱う。
 
+### Issue #4327: `tracked: #3533` の注記を子 Issue へ仕分け、Tx 固有でない拒否を #3534 へ移す
+
+- 変更: `crates/` の `tracked: #3533` の注記 214 行を、拒否する形に対応する open の子 Issue（#3703・#4329・#4332〜#4341・#4343〜#4347・#4350・#4354）へ付け替えた。受け皿が複数ある行は 1 行に併記する（書式は `docs/design/rejection-pin-annotation.md` の D2）。行別注記は行ごとに付け替え、fn 直前の注記は関数内の行の和にした。挙動・アサーションは変えていない
+- #3534 へ移した形（autocommit でも同じ拒否であることをテストで確認済み）: `ALTER COLUMN TYPE` を含む複数アクション、matview・列別名つきビューを元にする `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`、`CREATE POLICY ... TO <名前付きロール>`、ビューを使う部分クエリの結合 DML の行列。新規テスト `sql3971_txn_joined_dml_view_source::matview_and_aliased_view_sources_are_rejected_in_autocommit_too` を足した
+- 設計記録: `docs/design/row-security-policy-composition.md` の `TO` 句の記述と実装の差は PR 本文に記録した（記録の更新は別 Issue）
+- 依存・CI の変更: なし
+- 対象外: 各形の受理（付け替え先の各子 Issue）。#3534 本文への追記（オーナー承認を経て行う）。
+
 ## Issue #4330（DDL 済みの Tx の結合 DML・`MERGE`・ビュー書き込みと DROP・RENAME・作り直しの後の参照の PG17 実機照合。SQL-80・SQL-53・SQL-79・TABLE-43 のポインタ。親 #3533）
 
 - 変更: 照合シナリオ 5 ファイル（`scripts/pg17_compare/txn_ddl/` の `joined_dml_view_source`・`merge_after_ddl`・`view_write_after_ddl`・`drop_rename_recreate_refs`・`add_column_backfill`）と、`docs/design/explicit-transaction.md` の「PG17 との差」節（環境表・系統 5 の 2 行の解消・F5 の SQLSTATE の項目の解消・「後続の記録（#4330）」）

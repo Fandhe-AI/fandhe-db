@@ -89,7 +89,7 @@ fn bind_execute<'a>(
         .map_err(step)
 }
 
-// tracked: #3533
+// tracked: #4335
 #[test]
 fn statement_parsed_before_create_or_replace_view_never_reads_the_old_definition() {
     let (core, _g) = new_core("sql3554-ext-replace-view");

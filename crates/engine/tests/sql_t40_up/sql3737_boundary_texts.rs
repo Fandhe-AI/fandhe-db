@@ -275,7 +275,7 @@ fn foreign_schema_objects_look_like_missing_ones() {
 /// B4: 子表の文トリガ（波及する DELETE の起点）と `TRUNCATE ... RESTART IDENTITY`（TRUNCATE トリガあり）の固定文言は、
 /// 対象の有無・名前・件数で変わらず、名前・件数を含まない（`to_string()` の比較。`TRUNCATE` 自体の発火は Issue #3738 で受理）。
 // 子表の文トリガの拒否の根拠は trigger-execution-model.md、`RESTART IDENTITY` と TRUNCATE トリガの組み合わせの拒否の根拠は
-// trigger-statement-truncate.md（いずれも意図的な拒否。Issue #3772 で `tracked: #3533` から付け替え）。
+// trigger-statement-truncate.md（いずれも意図的な拒否）。
 // intentional: docs/design/trigger-execution-model.md, docs/design/trigger-statement-truncate.md
 #[test]
 fn fixed_rejection_texts_do_not_vary_with_the_target() {
@@ -357,7 +357,7 @@ fn fixed_rejection_texts_do_not_vary_with_the_target() {
 
 /// B6: ロールの定義の変更の後（#3533 の残件。権限の DDL だけの Tx は #4152、トリガの DDL だけの Tx は #4153 で受理に変わった）と SCHEMA の DDL の後（#3700）は、UPDATE・DELETE が従来どおり
 /// 固定文言の `0A000` で閉じたまま。拒否された Tx は `ROLLBACK` の後に何も残らない。
-// tracked: #3533
+// tracked: #4345
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn statements_after_role_and_schema_ddl_stay_closed() {

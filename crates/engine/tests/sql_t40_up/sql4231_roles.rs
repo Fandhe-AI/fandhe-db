@@ -194,7 +194,7 @@ fn table(form: usize) -> Vec<(Who, bool, &'static str, &'static str)> {
 /// 主体ごとの `BEGIN` → DDL（所有者）→ 結合 DML（主体）の結果表（2 形 × 簡易・拡張）。基準と DDL を積んだ Tx の両方を絶対値で
 /// 固定し、他テナント（bob・carol）の行の有無でも変わらない。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000` で、
 /// 基準より広く通らない（#3818・#3533 の残件）。
-// tracked: #3533
+// tracked: #4343
 #[test]
 fn bound_role_matrix_for_joined_dml_after_ddl_is_pinned_per_principal_and_entry() {
     let mut diffs = Vec::new();
@@ -270,7 +270,7 @@ fn exact_verb_grant_suffices_for_the_joined_form() {
 
 /// 同じ Tx の中の `REVOKE`（DDL の後）は、主体の結合 DML に古い権限で通る経路を残さない。DDL 済みの Tx は guarded で固定文言の
 /// `0A000`、`REVOKE` を確定させた基準の世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。#3533 の残件）。
-// tracked: #3533
+// tracked: #4344
 #[test]
 fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
     for (form, (_, stmt)) in FORMS.iter().enumerate() {

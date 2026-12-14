@@ -257,7 +257,7 @@ fn rollback_after_body_reads_leaves_the_committed_catalog_unchanged() {
 /// 同じ Tx で作ったビューは確定済みカタログに無く `42P01`。いずれも Tx は `Failed` で部分適用を残さない。
 /// 受け皿は #3533（トリガ本体・ルーチン本体の解析でのビュー読み取りの受理）。
 #[test]
-// tracked: #3533
+// tracked: #4334
 fn live_view_read_in_body_after_ddl_stays_rejected() {
     let pre = [
         "CREATE TABLE vsrc (k INTEGER)",

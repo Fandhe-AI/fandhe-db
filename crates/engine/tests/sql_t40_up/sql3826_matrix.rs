@@ -87,7 +87,7 @@ fn implicit_transaction_matches_oracle() {
 }
 
 /// 本文がマテリアライズドビューを指す形は、write txn の Describe に未結線のため固定文言の `0A000`（名前を含まない）。
-// tracked: #3533
+// tracked: #4334
 #[test]
 fn matview_body_is_rejected_with_fixed_message() {
     let forms = [

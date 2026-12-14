@@ -275,7 +275,7 @@ fn role_ddl_is_invisible_until_commit_and_commits_without_a_table_footprint() {
 
 /// 権限・ポリシー・ロール等を積んだ後の書き込み系の後続文は、古い判定で通さず固定文言の `0A000` にする（名前・存在を含めない）。
 /// `ROLLBACK TO` で制限が解ける。
-// tracked: #3533
+// tracked: #4345
 #[test]
 fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
     let f = fx("sql80_sec_guard");
@@ -543,7 +543,7 @@ fn ddl_inside_do_blocks_stays_unsupported() {
 
 /// 関数・トリガ: 同じ Tx で作ったトリガ関数にトリガを張れ、ROLLBACK では何も残らず、COMMIT で確定する。
 /// 積んだ後の INSERT は古いトリガで発火させず `0A000`。表の DDL の後の `CREATE FUNCTION` は `0A000`。
-/// tracked: #3533
+/// tracked: #4350
 #[test]
 fn trigger_and_function_ddl_commit_and_rollback() {
     let f = fx("sql80_sec_trigger");

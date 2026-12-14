@@ -489,7 +489,7 @@ fn statements_after_a_schema_change_are_rejected_fail_closed() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
-// tracked: #3533
+// tracked: #4345
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {
@@ -1817,7 +1817,7 @@ fn add_column_resolves_the_enum_created_in_the_same_txn_before_a_later_schema() 
 /// 組み込み型名の `ALTER COLUMN TYPE` と混在する文は、`ALTER COLUMN TYPE` を含む複数アクションが未対応なので
 /// `0A000`（autocommit と同じ）。`ADD COLUMN` の `mood` が確定済みの `s.mood` へ書き換わって `42501` になる
 /// ことはない（解決源を文単位でなく型名の位置ごとに選ぶ。Issue #3621）。
-// tracked: #3533
+// tracked: #3534
 #[test]
 fn add_column_mixed_with_builtin_alter_type_is_not_rewritten_to_a_later_schema_type() {
     let (core, _g) = new_core("sql3621-mixed");

@@ -318,13 +318,13 @@ type RejCase<'a> = (&'a str, Vec<&'a str>, &'a str, &'a str, &'a str, &'a str);
 
 /// 残る拒否は、どの段で落ちても固定文言の `0A000` で、他テナントの行の有無・名前を含まず、書き込みも台帳の記録も残さない。
 /// 段はビュー（#3533。Parse の時点によって Parse または Describe(S)・refresh）・それ以外（Execute）。
-// tracked: #3533
+// tracked: #4332, #4335, #4345
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_at_every_stage() {
     // (名前, 事前の DDL, 同じ Tx に積む DDL, 文, 期待する固定文言, 段)。段は `exec` か `view`。
     let cases: Vec<RejCase> = vec![
-        // tracked: #3533
+        // tracked: #4335
         (
             "removed",
             vec!["CREATE SEQUENCE q"],
@@ -342,7 +342,7 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             A_SCHEMA,
             "exec",
         ),
-        // tracked: #3533
+        // tracked: #4345
         (
             "guarded",
             vec![],
@@ -351,7 +351,7 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             A_GUARD,
             "exec",
         ),
-        // tracked: #3533
+        // tracked: #4332
         (
             "subquery-source",
             vec![],
@@ -360,7 +360,7 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             A_DDL,
             "exec",
         ),
-        // tracked: #3533
+        // tracked: #4332
         (
             "view-source",
             vec!["CREATE VIEW vw AS SELECT id, body FROM u"],
@@ -369,7 +369,7 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             A_VIEW,
             "view",
         ),
-        // tracked: #3533
+        // tracked: #4332
         (
             "view-cte",
             vec!["CREATE VIEW vv AS SELECT id, n FROM t"],

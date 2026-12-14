@@ -385,7 +385,7 @@ fn failed_precheck_returns_before_the_ddl_mark_and_rolls_back_to_savepoint() {
 }
 
 /// 残る拒否は固定文言の `0A000` で、名前を含まない。
-// tracked: #3533
+// tracked: #4334
 #[test]
 fn remaining_rejections_are_fixed_messages() {
     let forms = [

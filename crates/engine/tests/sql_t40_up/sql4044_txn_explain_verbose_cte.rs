@@ -388,20 +388,20 @@ fn verbose_view_join_matches_autocommit() {
     let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
 }
 
-// tracked: #3533
+// tracked: #4332, #4335, #4345
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a [&'a str], String);
     let cases: Vec<Row> = vec![
-        // tracked: #3533
+        // tracked: #4332
         (
             "view-cte",
             &["CREATE VIEW vw AS SELECT id, body FROM u"],
             &[ADD_EXTRA],
             format!("{V}WITH c AS (SELECT id, body FROM vw ORDER BY id LIMIT 2) SELECT id FROM c"),
         ),
-        // tracked: #3533
+        // tracked: #4335
         (
             "removed",
             &[],
@@ -415,7 +415,7 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             &["CREATE SCHEMA s1", "DROP SCHEMA s1"],
             format!("{V}{}", SHAPES[0]),
         ),
-        // tracked: #3533
+        // tracked: #4345
         (
             "guarded",
             &[],

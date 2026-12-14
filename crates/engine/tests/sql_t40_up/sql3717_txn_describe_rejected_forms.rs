@@ -218,7 +218,7 @@ fn extended_results<'a>(
     out
 }
 
-// tracked: #3533
+// tracked: #4335
 #[test]
 fn describe_is_rejected_like_execute_after_every_ddl_kind() {
     for (ddl, message) in DDLS {

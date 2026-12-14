@@ -179,7 +179,7 @@ fn savepoint_rollback_restores_view_state() {
 /// DROP の後は Tx 制御と `SET`/`SHOW` 以外を `0A000` で閉じる（`schema_relations_dropped`。受け皿 #3693）。
 /// `search_path = s, public` で `s.v` を消した後の未修飾の `v` が `public.v` へ取り違えられない（閉じる）。
 #[test]
-// tracked: #3533
+// tracked: #4338
 fn statements_after_drop_are_closed_and_never_resolve_to_public() {
     let (core, _g) = world("sql4020-closed");
     auto_ok(&core, "CREATE TABLE public.p (id BIGINT PRIMARY KEY)");
@@ -203,7 +203,7 @@ fn statements_after_drop_are_closed_and_never_resolve_to_public() {
 /// 残す拒否: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3533）は固定文言の `0A000`、Tx は Failed、
 /// ROLLBACK 後に何も残らない。
 #[test]
-// tracked: #3533
+// tracked: #4339
 fn or_replace_in_schema_stays_closed() {
     let (core, _g) = world("sql4020-or-replace");
     let (mut session, mut txn) = begin_session(&core, None);

@@ -211,7 +211,7 @@ fn denied(form: usize, g: Grant) -> bool {
 /// 主体ごとの `BEGIN` → DROP（所有者）→ 文（主体）の結果表（簡易・拡張）。基準と DROP を積んだ Tx の両方を絶対値で固定し、
 /// 他テナント（bob・carol）の行の有無でも変わらない。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000` で、
 /// 基準より広く通らない（#3744・#3818・#3533 の残件）。
-// tracked: #3533
+// tracked: #4343
 #[test]
 #[allow(clippy::needless_range_loop)]
 fn bound_role_matrix_for_insert_after_drop_is_pinned_per_principal_and_entry() {
@@ -293,7 +293,7 @@ fn bound_role_matrix_for_insert_after_drop_is_pinned_per_principal_and_entry() {
 /// DDL の段で固定文言の `0A000` になり Tx が `Failed` になる（主体の文へは届かない）。公開表 `audit` への `REVOKE` は積めるが、
 /// その後の主体の文は guarded（権限・ポリシー・ロール・トリガの DDL の後）で固定文言の `0A000`。`REVOKE` を確定させた基準の
 /// 世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。#3533 の残件）。
-// tracked: #3533
+// tracked: #4344
 #[test]
 #[allow(clippy::needless_range_loop)]
 fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {

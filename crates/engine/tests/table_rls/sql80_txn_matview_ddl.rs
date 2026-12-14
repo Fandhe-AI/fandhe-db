@@ -407,14 +407,14 @@ fn gate_order_and_read_only() {
 }
 
 /// 未対応の形は `0A000` で fail-closed になり、何も残さない（受け皿は #3533）。
-// tracked: #3533
+// tracked: #4340
 #[test]
 fn unsupported_shapes_are_rejected_without_a_trace() {
     let (core, _g) = new_core("s80-mv-unsupported");
     let mut session = ddl_session();
 
     // 同じ Tx で DDL を積んだ後の CREATE（本文の束縛が確定済みカタログを読むため）。
-    // tracked: #3533
+    // tracked: #4340
     for setup in [
         "CREATE TABLE side (note TEXT)",
         "CREATE POLICY p_all ON docs USING (true)",
@@ -435,7 +435,7 @@ fn unsupported_shapes_are_rejected_without_a_trace() {
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
     // 同じ Tx で 2 つ目の CREATE も同様。
-    // tracked: #3533
+    // tracked: #4340
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(
@@ -713,7 +713,7 @@ fn expire_at_every_check_point(core: &EngineCore, sql: &str, settled: impl Fn())
 /// 名前の存在確認は writer 取得後の確定済みスナップショットの点引きで行うため、先行する文が write txn に
 /// 何も積んでいない（何もしない DDL の no-op・savepoint で巻き戻した DDL・失敗した CREATE から戻った後）ときだけ
 /// 受理され、DDL を積んだ後の CREATE は `0A000` になる。最終的な衝突判定は write txn 上（`begin_streamed_create_in_txn`）。
-// tracked: #3533
+// tracked: #4340
 #[test]
 fn snapshot_name_check_agrees_with_the_write_txn_for_prior_statements() {
     let (core, _g) = new_core("s80-mv-snapshot-check");
@@ -1073,7 +1073,7 @@ fn index_on_a_matview_created_in_the_same_transaction_works() {
 
 /// CREATE MATERIALIZED VIEW の後に同じ Tx で許可リストを通る他の DDL の応答（設計記録の表と一致させる）。
 /// 食い違いを残さないため、各文の応答（と COMMIT の可否）を固定する。
-// tracked: #3533, #3703
+// tracked: #3703, #4340
 #[test]
 fn ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table() {
     // (名前, CREATE の後に続ける文, 期待する各応答, COMMIT 後も Tx が生きているか)

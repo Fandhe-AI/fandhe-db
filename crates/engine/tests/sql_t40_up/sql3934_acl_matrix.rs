@@ -213,7 +213,7 @@ fn subjects_without_ddl_privilege_cannot_stack_a_table_before_ctas() {
 
 /// 所有者で通る DDL（`ALTER SCHEMA so RENAME`）を積んだ後は、判定順が主体で変わらない。
 /// SCHEMA の DDL の後の CTAS は固定文言（意図でなく未対応）で閉じ、`rb` の簡易クエリの SCHEMA 配下だけは権限検査が先に走る。
-// tracked: #3533
+// tracked: #4347
 #[test]
 fn after_owned_schema_ddl_the_closure_precedes_the_privilege_gate() {
     for who in [Who::Operator, Who::RoleDdl, Who::BootstrapOnly] {

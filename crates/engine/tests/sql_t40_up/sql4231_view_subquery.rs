@@ -105,7 +105,7 @@ fn brief(r: &Result<engine::sql::SqlOutcome, engine::sql::allowlist::SqlSurfaceE
 
 /// DDL 済みの Tx は基準より広く通らない: 受理するなら結果が基準と一致し、基準が拒否ならどちらも拒否で SQLSTATE が一致する
 /// （基準が受理して DDL 済みの Tx だけ拒否する形は固定文言の `0A000`）。
-// tracked: #3533
+// tracked: #3534, #4333
 #[test]
 fn view_subqueries_in_joined_dml_never_pass_wider_than_the_oracle() {
     let mut bad = Vec::new();
@@ -157,7 +157,7 @@ fn expected(label: &str) -> &'static str {
 
 /// 全セルの絶対値: 基準・DDL 済みの Tx とも同じ拒否で、簡易クエリは Tx を `Failed` にし、拡張クエリは Parse の段で止まって
 /// `InTransaction` のまま。副問い合わせ経由でビューが展開される形は受理されない。
-// tracked: #3533
+// tracked: #3534
 #[test]
 fn view_subquery_matrix_is_pinned() {
     for (label, stmt) in SHAPES {

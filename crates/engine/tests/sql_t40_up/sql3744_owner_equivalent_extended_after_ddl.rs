@@ -900,7 +900,7 @@ type AclDump = Vec<(usize, Stage, Vec<(Target, String)>)>;
 /// ACL の対象（束縛済みで所有者相当でない）は DDL 済みの Tx の拡張クエリが固定文言の `0A000`（#3533 の残件。Issue #3818）。
 /// Parse・Describe(S)・Bind・Describe(P)・Execute の各段と SELECT・INSERT・UPDATE・COPY の形を表駆動で流し、対象が付与済み・
 /// 付与なし（・Parse は存在しない）の世界の `to_string()` が完全一致すること、文言が固定であることを確かめる。
-// tracked: #3533
+// tracked: #4343
 #[test]
 fn acl_subject_stays_rejected_with_a_fixed_message() {
     let mut dump: AclDump = Vec::new();

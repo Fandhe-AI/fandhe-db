@@ -152,7 +152,7 @@ fn table() -> Vec<(Who, bool, &'static str, &'static str)> {
 /// 世界の Tx）と DDL を積んだ Tx の両方を絶対値で固定する。権限は確定済みの `REVOKE` の後に古い権限で通らず、権限の無い主体は
 /// DDL の有無によらず同じ `42501`。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000` で、どの権限でも
 /// 基準より広く通らない（#3533 の残件）。
-// tracked: #3533
+// tracked: #4343
 #[test]
 fn bound_role_matrix_after_ddl_is_pinned_per_principal_and_entry() {
     for (who, extended, base, ddl) in table() {
