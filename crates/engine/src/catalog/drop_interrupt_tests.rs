@@ -537,7 +537,9 @@ fn drop_tables_entry(
     }
 }
 
-fn drop_schema_entry() -> impl Fn(&Storage, &redb::WriteTransaction) -> Result<()> {
+fn drop_schema_entry(
+    matviews: namespace::MatviewCascade,
+) -> impl Fn(&Storage, &redb::WriteTransaction) -> Result<()> {
     move |storage, txn| {
         let r = storage.drop_schema_cascade_gated_in_txn(
             txn,
@@ -546,6 +548,7 @@ fn drop_schema_entry() -> impl Fn(&Storage, &redb::WriteTransaction) -> Result<(
             false,
             privilege::owner::OwnerGate::Skip,
             namespace::CascadeMode {
+                matviews,
                 interruptible: true,
             },
         )?;
@@ -694,7 +697,8 @@ fn drop_schema_cascade_checkpoints_each_fire_and_leave_no_mark() {
     let (core, _g) = setup_drop("drop-schema-sites");
     // Tx からは matview があると止まる（`Reject`）ため、本体の matview ループの確認点はストレージ層で `Drop` を
     // 直接呼んで固定する。
-    let (fired, marks) = storage_sites_leaving_no_mark(&core, drop_schema_entry());
+    let (fired, marks) =
+        storage_sites_leaving_no_mark(&core, drop_schema_entry(namespace::MatviewCascade::Drop));
     assert_eq!(
         fired,
         set(&[
@@ -958,7 +962,7 @@ fn last_check_is_after_the_last_write_for_drop_table_schema_and_rename() {
         "last-drop-schema",
         setup_drop,
         "ddl_final",
-        |storage, txn| drop_schema_entry()(storage, txn),
+        |storage, txn| drop_schema_entry(namespace::MatviewCascade::Drop)(storage, txn),
         |txn| {
             namespace::schema_id_in_txn(txn, "tenant-a", "sc")
                 .unwrap()

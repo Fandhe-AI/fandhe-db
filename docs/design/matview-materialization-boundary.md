@@ -617,6 +617,5 @@ Issue #3703 の手順へ次の順で接続する。
 ## 実装の記録（Issue #3703: Tx 内の REFRESH・DROP・CASCADE の受理）
 
 - 7 節の順（REFRESH → `DROP MATERIALIZED VIEW` → `DROP SCHEMA ... CASCADE` → SCHEMA 配下の `DROP TABLE/VIEW ... CASCADE`）で実装した。6 節の表の該当行は「受理」になった
-- 直接の REFRESH・DROP は包含の認可（`42501`）を掛ける。CASCADE 経由の matview の道連れは認可を掛けない（public の現状と揃える。実行者の文は他文脈の実体に触れず、掃除要求を書くだけのため）
-- オーナー確認事項: この非対称（直接は `42501`、CASCADE 経由は受理）を緩めるか。包含しない構成で Tx 内の直接 DROP・REFRESH を受理するか、CASCADE 経路にも認可を足すかは未決で、現状は fail-closed 側に据え置く
+- 直接の REFRESH・DROP と、matview を道連れにする SCHEMA 配下の CASCADE は包含の認可（`42501`）を掛ける。public の CASCADE は従来どおり既存ゲートだけで、緩めるかはオーナー確認事項
 - 詳細は [explicit-transaction.md](explicit-transaction.md) の「#3703 の実装記録」

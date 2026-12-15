@@ -5554,13 +5554,16 @@ pub(crate) fn execute_alter_schema_in_txn(
 }
 
 /// `DROP SCHEMA`（`CASCADE` あり・なし）を共有 write txn の中で実行する（Issue #3315・#3554）。
-/// 戻り値は [`TxnDropSchema`]。`CASCADE` は配下・依存の matview も同じ txn で消す（掃除要求だけを書く）。
+/// 戻り値は [`TxnDropSchema`]。`CASCADE` は `matviews` が `Drop` なら配下・依存の matview も同じ txn で消す
+/// （掃除要求だけを書く）。`Reject` で matview に届くときは何も書かずに、包含の認可の拒否（`42501`）を返す
+/// （呼び出し側は、実行者が注入された全文脈を包含しない構成でだけ `Reject` を渡す。所有者・権限の検査が先）。
 pub(crate) fn execute_drop_schema_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
     validated: &ValidatedDropSchema,
     gate: OwnerGate,
+    matviews: crate::catalog::namespace::MatviewCascade,
 ) -> Result<TxnDropSchema, SqlSurfaceError> {
     use crate::catalog::namespace::{CascadeMode, DropSchemaCascade, DropSchemaResult};
     if validated.cascade {
@@ -5573,11 +5576,13 @@ pub(crate) fn execute_drop_schema_in_txn(
                 gate,
                 // 共有 write txn の走査・掃除は文の期限・切断を確認する（Issue #3707）。
                 CascadeMode {
+                    matviews,
                     interruptible: true,
                 },
             )
             .map_err(|e| map_schema_error(e, "DROP SCHEMA failed"))?
         {
+            DropSchemaCascade::MatviewBlocked => Err(SqlSurfaceError::InsufficientPrivilege),
             DropSchemaCascade::Dropped { sequence_ids } => Ok(TxnDropSchema::Dropped {
                 sequence_ids,
                 functions_touched: true,

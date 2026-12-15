@@ -96,9 +96,20 @@ pub(crate) enum DropSchemaResult {
     NotFoundSkipped,
 }
 
-/// [`Storage::drop_schema_cascade_gated_in_txn`] の実行形態（走査・掃除の中断確認の有無。Issue #3707）。
+/// `DROP SCHEMA ... CASCADE` の write txn 内本体が、配下・依存の matview をどう扱うか（Issue #3554）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatviewCascade {
+    /// matview も同じ txn で消す（autocommit）。
+    Drop,
+    /// matview があれば何も書かずに [`DropSchemaCascade::MatviewBlocked`] を返す（明示・暗黙 Tx。受け皿は #3555）。
+    Reject,
+}
+
+/// [`Storage::drop_schema_cascade_gated_in_txn`] の実行形態（matview の扱いと、走査・掃除の中断確認の有無。Issue #3707）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CascadeMode {
+    /// 配下・依存の matview の扱い。
+    pub(crate) matviews: MatviewCascade,
     /// 真なら走査・掃除のループで文の期限・切断を確認し、DDL 印の記録の直前に最終確認を置く（共有 write txn）。
     /// 偽は従来どおり中断しない（自動コミット）。
     pub(crate) interruptible: bool,
@@ -111,6 +122,8 @@ pub(crate) enum DropSchemaCascade {
     Dropped { sequence_ids: Vec<u64> },
     /// 存在しなかったため何もしなかった（`IF EXISTS`）。
     NotFoundSkipped,
+    /// matview があるため何も書かずに止めた（[`MatviewCascade::Reject`] のときだけ）。
+    MatviewBlocked,
 }
 
 fn corrupt() -> CatalogError {
@@ -886,11 +899,16 @@ impl Storage {
             if_exists,
             gate,
             CascadeMode {
+                matviews: MatviewCascade::Drop,
                 interruptible: false,
             },
         )? {
             DropSchemaCascade::NotFoundSkipped => return Ok(DropSchemaResult::NotFoundSkipped),
             DropSchemaCascade::Dropped { sequence_ids } => sequence_ids,
+            // `MatviewCascade::Drop` では返らない。万一来たら何も書かずに拒否する（fail-closed）。
+            DropSchemaCascade::MatviewBlocked => {
+                return Err(CatalogError::DependentObjectsStillExist(name.to_string()))
+            }
         };
         let allocator = self.sequence_allocator();
         crate::recovery::commit_boundary::commit_and_finish(write_txn, (), |()| {
@@ -909,7 +927,9 @@ impl Storage {
     /// [`Self::drop_schema_cascade_gated`] の write txn 内本体（begin・commit・commit 後の副作用を含まない。
     /// Issue #3554）。明示・暗黙 Tx は共有 write txn を渡し、commit 成功後に配下 SEQUENCE のメモリ上の現在値の
     /// 破棄（`evict_dropped`）と UDF カタログの世代の更新を呼び出し側が行う。判定順・削除順は autocommit と同じ。
-    /// 配下・依存の matview も同じ txn で消す（掃除要求を書くだけで、他文脈の実体には触れない）。
+    /// `matviews` が [`MatviewCascade::Reject`] のとき、配下または依存の閉包に matview があれば**何も書かずに**
+    /// [`DropSchemaCascade::MatviewBlocked`] を返す（Tx 内の matview の DROP は未対応。受け皿は #3555）。
+    /// 所有者・権限の検査（`42501`）はその判定より前に行うため、権限の無い主体へ matview の有無を返さない。
     /// 世代キャッシュは lookup も insert もしない（write txn から読んだ内容を載せない。V4）。
     ///
     /// commit_log のフレームへの DDL 印（`note_ddl`。取り消せない）は、本体の途中では記録せず候補として集め、
@@ -927,7 +947,10 @@ impl Storage {
         gate: OwnerGate,
         mode: CascadeMode,
     ) -> Result<DropSchemaCascade> {
-        let CascadeMode { interruptible } = mode;
+        let CascadeMode {
+            matviews,
+            interruptible,
+        } = mode;
         validate_tenant_id(tenant_id)?;
         validate_identifier(name)?;
         if is_builtin_schema_name(name) {
@@ -959,6 +982,9 @@ impl Storage {
         if objects.unsupported_kinds {
             return Err(CatalogError::DependentObjectsStillExist(name.to_string()));
         }
+        if matviews == MatviewCascade::Reject && !objects.matviews.is_empty() {
+            return Ok(DropSchemaCascade::MatviewBlocked);
+        }
         // (1) 外部の依存（根集合に含まれない依存側）を求めて先に削除する。
         let roots: Vec<super::dependency::DropTarget> = objects
             .tables
@@ -986,6 +1012,16 @@ impl Storage {
             )?;
             if closure.conservative {
                 return Err(CatalogError::DependentObjectsStillExist(name.to_string()));
+            }
+            if matviews == MatviewCascade::Reject
+                && closure.objects.iter().any(|o| {
+                    matches!(
+                        o,
+                        super::dependency::DependentObject::MaterializedView { .. }
+                    )
+                })
+            {
+                return Ok(DropSchemaCascade::MatviewBlocked);
             }
             let (_, cascade_notes) =
                 super::apply_cascaded_objects_in_txn(write_txn, closure.objects, interruptible)?;

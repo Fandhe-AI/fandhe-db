@@ -593,6 +593,32 @@ fn refresh_and_drop_are_rejected_without_inclusion() {
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
+/// 包含しない構成では、matview を含む SCHEMA の Tx 内 `DROP SCHEMA ... CASCADE` も固定の `42501` で拒否され、
+/// 何も消えない（Issue #3703。P0）。matview を含まない SCHEMA は受理される。
+#[test]
+fn drop_schema_cascade_reaching_a_matview_is_rejected_without_inclusion() {
+    let (core, _g) = new_cross_tenant_core("s80-mv-schema-ex");
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE SCHEMA app CREATE TABLE t1 (id BIGINT PRIMARY KEY)",
+    );
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE SCHEMA plain CREATE TABLE t2 (id BIGINT PRIMARY KEY)",
+    );
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE MATERIALIZED VIEW app.mv AS SELECT id FROM app.t1 WITH NO DATA",
+    );
+    let (code, _) = tx_once(&core, "DROP SCHEMA app CASCADE");
+    assert_eq!(code, "42501");
+    auto_ok(&core, "alice", "SELECT id FROM app.t1");
+    assert_eq!(tx_once(&core, "DROP SCHEMA plain CASCADE").0, "ok");
+}
+
 /// `ROLLBACK TO` は savepoint の後の CREATE を取り消す。
 #[test]
 fn rollback_to_undoes_a_create() {

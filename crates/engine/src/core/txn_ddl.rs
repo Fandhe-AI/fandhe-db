@@ -2097,6 +2097,27 @@ impl EngineCore {
                 Err(e) => return Err(e),
             }
         }
+        if stmt.behavior == crate::catalog::DropBehavior::Cascade {
+            // matview を道連れにする形は、直接の DROP と同じ包含の認可（`42501`）を掛ける（P0）。
+            // 包含する構成では読み取りを省く。
+            for name in stmt.table_names.iter().filter(|n| is_schema_key(n)) {
+                if self.require_matview_targets_covered(ctx, name).is_ok() {
+                    continue;
+                }
+                if self
+                    .storage
+                    .drop_tables_cascade_reaches_matview_in_txn(
+                        write_txn,
+                        &stmt.table_names,
+                        stmt.if_exists,
+                    )
+                    .map_err(crate::sql::ddl::map_drop_table_error)?
+                {
+                    return Err(SqlSurfaceError::InsufficientPrivilege);
+                }
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -2274,6 +2295,16 @@ impl EngineCore {
                 return Ok(());
             }
             Err(e) => return Err(e),
+        }
+        if stmt.behavior() == crate::catalog::DropBehavior::Cascade
+            && self.require_matview_targets_covered(ctx, key).is_err()
+            && self
+                .storage
+                .drop_view_cascade_reaches_matview_in_txn(write_txn, key, stmt.if_exists())
+                .map_err(crate::sql::ddl::map_drop_view_error)?
+        {
+            // matview を道連れにする形は、直接の DROP と同じ包含の認可（`42501`）を掛ける（P0）。
+            return Err(SqlSurfaceError::InsufficientPrivilege);
         }
         Ok(())
     }

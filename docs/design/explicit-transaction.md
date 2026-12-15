@@ -6580,11 +6580,11 @@ Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` �
 ## #3703 の実装記録（Tx 内の REFRESH・DROP MATERIALIZED VIEW・matview に及ぶ CASCADE）
 
 - 関連: SQL-80・TABLE-42 のポインタ。親 #3533。設計記録: [matview-materialization-boundary.md](matview-materialization-boundary.md) の 6・7 節
-- **範囲**: 明示・暗黙 Tx 内の `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [WITH [NO] DATA]`、`DROP MATERIALIZED VIEW [IF EXISTS] [CASCADE | RESTRICT]`（複数名を含む）、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`、SCHEMA 配下の `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE` が matview に届く形を受理する。事前の `0A000`（`MatviewCascade::Reject` と 2 つの到達判定）は外した
+- **範囲**: 明示・暗黙 Tx 内の `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [WITH [NO] DATA]`、`DROP MATERIALIZED VIEW [IF EXISTS] [CASCADE | RESTRICT]`（複数名を含む）、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`、SCHEMA 配下の `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE` が matview に届く形を受理する。事前の `0A000` は外し、包含しない構成の拒否は `42501`（`MatviewCascade::Reject` と 2 つの到達判定を使う）に置き換えた
 - **本体の共有**: `refresh_materialized_view_body`（`core/matview_exec.rs`）を autocommit の包みと Tx で共有する。`Storage::drop_materialized_views_in_txn`（`catalog/materialized.rs`）も同様で、Tx では連鎖削除・実体の削除に間引き付きの確認点を置き、DDL 印は最後の確認の後に 1 回だけ記録する
 - **判定順（REFRESH）**: DDL 権限（`42501`）→ SCHEMA 配下・DDL 後の `0A000`（writer 取得前）→ 包含の認可（`42501`）→ writer → 本体。同期で評価・入れ替えするのは実行者の文脈だけで、他文脈は印を打ち直し、COMMIT の成功後にだけジョブへ積む（ROLLBACK・`ROLLBACK TO`・commit 失敗では積まない）
 - **判定順（DROP）**: DDL 権限 → 名前ごとの包含の認可（存在に依存しない `42501`）→ writer → SCHEMA 配下の再判定（生存・USAGE を write txn 上で）→ 本体。掃除要求を 1 件書くだけで、他文脈の実体には触れない
-- **包含の認可の範囲**: 直接の REFRESH・DROP は、実行者が注入された全文脈を包含しない構成で固定の `42501`。CASCADE 経由（public・SCHEMA 配下とも）は現状どおり所有者・権限の既存ゲートだけで、この認可を掛けない（オーナー確認事項。matview-materialization-boundary.md の 6.1）
+- **包含の認可の範囲**: 直接の REFRESH・DROP は、実行者が注入された全文脈を包含しない構成で固定の `42501`。matview を道連れにする SCHEMA 配下の `DROP TABLE/VIEW ... CASCADE` と `DROP SCHEMA ... CASCADE` も、包含しない構成では何も書かずに `42501`（`DROP SCHEMA` は全文脈、他は同じテナントの文脈で判定）。public の CASCADE は従来どおり既存ゲートだけ
 - **残した拒否**（`0A000`。受け皿 #3533）: 同じ Tx で DDL を積んだ後の REFRESH・DROP、SCHEMA 配下の REFRESH
 - **テスト**: `table_rls/sql80_txn_matview_ddl.rs`（受理・COMMIT・ROLLBACK・`ROLLBACK TO`・`CONCURRENTLY`・`WITH NO DATA`・包含しない構成の `42501` と writer を取らないこと）、`sql80_txn_matview_generation_reuse.rs` の T8（REFRESH の ROLLBACK 後の世代の再利用）、`sql3554`・`sql3746_matrix`・`sql4235_entries`（CASCADE が matview に届く形の受理）、wire の `sql80_txn_matview_ddl.rs`
 - **注記の付け替え**: `tracked: #3703` を `crates/` から全て外した。未対応の例に使っていた拒否固定 4 本は一時表の DDL（`intentional: docs/design/temp-table.md`）へ差し替えた

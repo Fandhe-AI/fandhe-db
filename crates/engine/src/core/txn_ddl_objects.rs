@@ -412,12 +412,20 @@ impl EngineCore {
                 txn.ensure_writer(ctx)?;
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
+                // matview に届く CASCADE は直接の DROP と同じ包含の認可（`42501`）を掛ける。包含しない構成では
+                // matview に届く時点で何も書かずに拒否する（P0。名前の空の判定で全文脈を対象にする）。
+                let matviews = if self.require_matview_targets_covered(ctx, "").is_ok() {
+                    crate::catalog::namespace::MatviewCascade::Drop
+                } else {
+                    crate::catalog::namespace::MatviewCascade::Reject
+                };
                 let result = crate::sql::ddl::execute_drop_schema_in_txn(
                     &self.storage,
                     write_txn,
                     ctx.tenant_id(),
                     stmt,
                     decision.owner_gate(),
+                    matviews,
                 )?;
                 match result {
                     TxnDropSchema::Dropped {
