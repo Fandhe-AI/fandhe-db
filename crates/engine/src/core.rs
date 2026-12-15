@@ -1817,7 +1817,7 @@ pub struct EngineCore {
     /// `~` 系（Issue #1787）等が束縛時に [`Self::regex_limits`] を取り出して
     /// [`crate::regex_match::CompiledRegex::compile`] へ渡す。
     regex_limits: crate::regex_limits::RegexLimits,
-    /// `DECLARE ... WITH HOLD` を受理するか（既定 `false`。`0A000` で拒否）。開けるのは
+    /// `DECLARE ... WITH HOLD` と `CLOSE ALL` を受理するか（既定 `false`。前者は `0A000`・後者は `42601`）。開けるのは
     /// [`Self::accept_with_hold_cursors_for_tests`] だけで、SQL・wire・CLI・環境変数からは到達できない。
     with_hold_cursors_accepted: bool,
     /// 全文検索クエリ評価の項数・前方一致展開数の上限（Issue #2115・SEARCH-12 ポインタ）。
@@ -4582,7 +4582,7 @@ impl EngineCore {
         self
     }
 
-    /// `DECLARE ... WITH HOLD` の受理を開く（テスト専用の入口。本番経路から呼ばない）。
+    /// `DECLARE ... WITH HOLD` と `CLOSE ALL` の受理を開く（テスト専用の入口。本番経路から呼ばない）。
     /// インスタンス単位で、他の `EngineCore` には影響しない。本番での開放は #4408 で行い、この入口は取り除く。
     #[doc(hidden)]
     pub fn accept_with_hold_cursors_for_tests(mut self) -> Self {
@@ -9729,7 +9729,10 @@ impl EngineCore {
             Some(crate::sql::lexer::Token::Ident(name)) if name.eq_ignore_ascii_case("CLOSE")
         );
         if is_close_statement {
-            let stmt = crate::sql::cursor::validate_close_tokens(&tokens)?;
+            let stmt = crate::sql::cursor::validate_close_tokens(
+                &tokens,
+                self.with_hold_cursors_accepted,
+            )?;
             return Ok(ParsedSql::Cursor(stmt));
         }
 
@@ -12698,7 +12701,8 @@ impl EngineCore {
                 }
                 crate::sql::cursor::CursorStatement::Fetch { .. }
                 | crate::sql::cursor::CursorStatement::Move { .. }
-                | crate::sql::cursor::CursorStatement::Close { .. } => {
+                | crate::sql::cursor::CursorStatement::Close { .. }
+                | crate::sql::cursor::CursorStatement::CloseAll => {
                     Err(crate::sql::allowlist::SqlSurfaceError::invalid_cursor_name())
                 }
             },
@@ -14057,6 +14061,10 @@ impl EngineCore {
                 txn.close_cursor(name)?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
             }
+            CursorStatement::CloseAll => {
+                txn.close_all_cursors()?;
+                Ok(crate::sql::SqlOutcome::CloseCursor)
+            }
         }
     }
 
@@ -14175,6 +14183,10 @@ impl EngineCore {
             }
             CursorStatement::Close { name } => {
                 txn.close_cursor(name)?;
+                Ok(crate::sql::SqlOutcome::CloseCursor)
+            }
+            CursorStatement::CloseAll => {
+                txn.close_all_cursors()?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
             }
         }
@@ -14591,7 +14603,8 @@ impl EngineCore {
             return match stmt {
                 crate::sql::cursor::CursorStatement::Declare { .. }
                 | crate::sql::cursor::CursorStatement::Move { .. }
-                | crate::sql::cursor::CursorStatement::Close { .. } => Ok(None),
+                | crate::sql::cursor::CursorStatement::Close { .. }
+                | crate::sql::cursor::CursorStatement::CloseAll => Ok(None),
                 crate::sql::cursor::CursorStatement::Fetch { name, .. } => {
                     // `Failed` 中はカーソルが既に破棄されているが、Execute と同じく
                     // `25P02` を返す（`34000` にしない）。`txn` は読み取り専用のため、期限切れ

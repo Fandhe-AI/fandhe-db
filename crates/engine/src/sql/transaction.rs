@@ -3114,6 +3114,23 @@ impl<'e> SessionTransaction<'e> {
         self.cursor_registry_for(name)?.close(name)
     }
 
+    /// `CLOSE ALL`。`Active` は Tx 登録簿と held 登録簿、`Idle` は held 登録簿を空にする。
+    /// ロールの照合・D4 の再検査はしない。`ROLLBACK`／`ROLLBACK TO` でも戻らない。
+    pub(crate) fn close_all_cursors(&mut self) -> Result<(), SqlSurfaceError> {
+        match &mut self.state {
+            TxnState::Active(active) => {
+                active.cursors.close_all();
+                self.held_cursors.close_all();
+                Ok(())
+            }
+            TxnState::Idle => {
+                self.held_cursors.close_all();
+                Ok(())
+            }
+            _ => Err(internal_error()),
+        }
+    }
+
     /// `name` の登録簿（`Active` は Tx 登録簿 → held 登録簿、`Idle` は held 登録簿。他の状態は `None`）。
     /// 戻り値の `bool` は held 登録簿か。
     fn cursor_registry_ref(

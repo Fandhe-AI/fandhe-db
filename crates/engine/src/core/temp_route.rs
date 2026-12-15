@@ -213,7 +213,8 @@ pub(crate) fn is_search_path_exempt(parsed: &ParsedSql) -> bool {
             | ParsedSql::Cursor(
                 CursorStatement::Fetch { .. }
                     | CursorStatement::Move { .. }
-                    | CursorStatement::Close { .. },
+                    | CursorStatement::Close { .. }
+                    | CursorStatement::CloseAll,
             )
             | ParsedSql::Statement(
                 Statement::SetSearchMode { .. }
