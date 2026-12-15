@@ -82,6 +82,8 @@ pub(crate) mod trigger;
 // 読み取り側（持ち越しカーソルの再検査）は #3340 が結線するまで crate 内の呼び出し元がテストだけになる。
 #[allow(dead_code)]
 pub(crate) mod relation_revision;
+// OID 台帳の正引き・逆引き表（Issue #4374。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4）。
+pub(crate) mod oid_ledger;
 // ロール・メンバーシップ・ログイン名対応表と ACL のカタログ（SQL-39・SQL-40 のポインタ、Issue #1961。設計記録:
 // `docs/design/role-privilege-model.md`）。利用側のうち CREATE／DROP ROLE（#1962）は結線済みで、GRANT #1965・
 // 検査ゲート #1966 ほかが入るまでは crate 内の呼び出し元がテストと relation のライフサイクル掃除だけのため、dead_code を許可する。

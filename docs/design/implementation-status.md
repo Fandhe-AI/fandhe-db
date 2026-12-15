@@ -3954,6 +3954,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - #4406（`CLOSE ALL`）: `CursorStatement::CloseAll` を足し、Tx 登録簿と held 登録簿の全カーソルをロールに関わらず閉じる。受理は `WITH HOLD` と同じ試験用の入口で開き、既定は `42601` のまま。Tx 文脈の無い入口は `34000`。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4406）」。テスト: `tests/sql_named/sql_cursor_close_all.rs`・`tests/sql4406_close_all_txn_expiry.rs`・`tests/wire_proto/wire15_cursor.rs`。対象外: 受理の開放（#4408）、優先順位の結線（#4410）、プーラー向けの文書（#4412）、`DISCARD ALL`（#3545）、網羅試験・PG17 の実測（#3341）。依存・CI の変更なし
 
+- #4374（OID 台帳の正引き・逆引きの redb 表）: `oid_ledger_forward`・`oid_ledger_reverse` の 2 表を遅延作成で足し、符号化・点引き・範囲走査・同一 txn での 2 表書き込み（`catalog/oid_ledger.rs`、`pub(crate)`）を用意した。`SHAPES` の既存の形を再利用し、`ddl_export` の `NOT_SCHEMA_TABLES` へ分類を足した。本番経路からの書き込みは後続の子が結線するまで無い。設計記録: `docs/design/system-catalog-tenant-boundary.md` の D4「実装記録（#4374）」。テスト: `catalog/oid_ledger/tests.rs`（往復・入力検証・復号の fail-closed・隣接テナントの閉じ込め・遅延作成・savepoint・変更ログとレプリカ・整合検査）・`tests/core_misc/oid_ledger_tables.rs`。対象外: 払い出し（#4375）、作成・削除・改名の結線と墓標（#4376〜#4380）、復元・昇格後の停止（#4382）、3 テナントの越境試験（#4383）、共有 `public` のスコープ（#4384）、整合検査での正引き・逆引きの突き合わせ。依存・CI の変更なし。
+
 - #4407（失敗済みの Tx の Describe）: 失敗済みの Tx で、held 登録簿の個体へ束縛した `FETCH` の Describe(Portal) と `FETCH` の Describe(Statement)（候補）を `25P02` で拒否する。照会・再検査・閉鎖をせず `54000` も消費しない。判別は Bind 時の登録簿の記録。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4407）」。テスト: `tests/wire_proto/wire27_with_hold_portal_binding.rs`・`tests/wire27_with_hold_failed_describe_expiry.rs`。対象外: PG17 の実測（#3341）、受理の開放（#4408）、優先順位の結線（#4410）。依存・CI の変更なし。
 
 ## Issue #4381（一時表にセッション内の OID を割り当てる。TABLE-44・TABLE-51 のポインタ）
