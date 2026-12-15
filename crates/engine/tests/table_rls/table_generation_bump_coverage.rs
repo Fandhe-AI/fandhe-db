@@ -84,27 +84,31 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // [`ENUM_TYPES_TABLE`]（`catalog.rs`）のみを書き、`CATALOG_TABLE`／`user_rows/{table_name}` の
     // いずれにも触れない。新規型は定義時点で参照列を 1 つも持ち得ない（型が存在しない列は宣言できない）ため、
     // 影響を受けるテーブルが構造的に存在せずバンプ対象がない。
-    ("catalog.rs", 17721),
+    ("catalog.rs", 17723),
     // `Storage::drop_enum_type`（同上）: 削除前に依存列（当該型を参照する `ColumnType::Enum` 列）が
     // 1 つも無いことを `dependent_tables_in_txn` で検証済みのため、こちらも `CATALOG_TABLE`／
     // `user_rows/{table_name}` のいずれにも触れない（`alter_enum_type_add_value` の commit 呼び出しは
     // 依存テーブルの世代を明示的に進行させるため ALLOWLIST 対象外のまま）。
-    ("catalog.rs", 17873),
+    ("catalog.rs", 17875),
     // `Storage::create_view`（TABLE-18・SQL-23・TASK-205、Issue #909）: ビューは `[VIEWS_TABLE]` のみを書き、
     // `CATALOG_TABLE`／`user_rows/{table_name}` のいずれにも触れない（行を持たない非マテリアライズド定義の
     // ため対象テーブルが存在せずバンプ対象がない）。
-    ("catalog.rs", 17949),
+    ("catalog.rs", 17951),
     // `Storage::drop_view`（同上）: 削除前に依存するビューが 1 つも無いことを `views_depending_on_in_txn` で
     // 検証済みのうえで `[VIEWS_TABLE]` のみを書く。同じ理由でバンプ対象がない。
-    ("catalog.rs", 18071),
+    ("catalog.rs", 18073),
     // `Storage::create_or_replace_view_checked`（TABLE-41 (2)、Issue #1660。`create_or_replace_view` の本体）: `create_view` と同じく
     // `[VIEWS_TABLE]` のみを書く（上書き）。ビューは行ストア・世代を持たないためバンプ対象がない。
-    ("catalog.rs", 18854),
+    ("catalog.rs", 18856),
     // Issue #3858: `catalog/materialized/unique_validity/tests.rs` のテスト fixture の commit 入口。
     // 書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("catalog/materialized/unique_validity/tests.rs", 125),
     ("catalog/materialized/unique_validity/tests.rs", 361),
+    // Issue #4374: `catalog/oid_ledger/tests.rs` の変更ログ・レプリカ試験の commit 入口。
+    // 書き込むのは OID 台帳の正引き・逆引き表だけで、`CATALOG_TABLE`・`user_rows` には触れず、
+    // 世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
+    ("catalog/oid_ledger/tests.rs", 318),
     // Issue #4315: `catalog/materialized/unique_validity.rs` の試験用の状態の書き戻し（`put_raw_state_for_test`）の commit 入口。
     // 書き込むのは UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。
@@ -122,6 +126,10 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("core/matview_unique_validity_tests.rs", 365),
     ("core/matview_unique_validity_tests.rs", 375),
+    // Issue #4316: `core/matview_unique_validity_pending_tests.rs` の状態操作ヘルパー（`remove_state`）の
+    // commit 入口。書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
+    // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
+    ("core/matview_unique_validity_pending_tests.rs", 242),
     // Issue #3940: `core/matview_job.rs` の 1 文脈ジョブの「捨てる経路」の commit。書き込むのは matview の実体化待ちの
     // 印の永続状態表（比較つき削除）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（実体を書く成功の
     // commit は同じファイルの別の呼び出しで、直前に `bump_table_generation_in_txn` を呼ぶ）ため対象外。
@@ -178,14 +186,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 共有 write txn と共有する入口の補助 `finish_alter_with_notes` が、最終の即時確認より前に行う（呼び出し側の
     // 直近に `bump_table_generation_in_txn` の字面が無いため許可する）。共有本体は世代更新も最終確認も DDL 印の記録も
     // 持たない。最終確認の後に世代の書き込みを残さないため。
-    ("catalog.rs", 15378),
-    ("catalog.rs", 17428),
-    ("catalog.rs", 14246),
+    ("catalog.rs", 15380),
+    ("catalog.rs", 17430),
+    ("catalog.rs", 14248),
     // `Storage::alter_table_rename`／`Storage::alter_table_set_schema`（Issue #3198）: 世代 bump は同一 write txn で
     // 先に呼ばれる共有実装 `rename_table_key_in_txn`（旧名・新名・FK 参照元表の世代を進める）が行い、
     // 本呼び出しはその結果を単一 commit で確定させるだけ。
-    ("catalog.rs", 15646),
-    ("catalog.rs", 15693),
+    ("catalog.rs", 15648),
+    ("catalog.rs", 15695),
     // `sql::transaction::SessionTransaction::commit`（SQL-31・TASK-221）:
     // ここで commit する共有 `write_txn` に対象テーブルの `user_rows/{table}`
     // 変更が含まれる場合、その変更を書いた文自身（`tenant::insert_typed_row_
