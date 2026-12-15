@@ -4299,6 +4299,7 @@ pub(crate) fn map_refresh_matview_error(e: CatalogError) -> SqlSurfaceError {
         CatalogError::Invalid(_) => SqlSurfaceError::feature_not_supported(
             "materialized view definition or data cannot be stored",
         ),
+        CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),
@@ -4453,6 +4454,7 @@ pub(crate) fn map_drop_matview_error(e: CatalogError) -> SqlSurfaceError {
             SqlSurfaceError::unsupported("malformed relation reference in DROP MATERIALIZED VIEW")
         }
         CatalogError::ViewLimitExceeded(detail) => SqlSurfaceError::PayloadTooLarge { detail },
+        CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),

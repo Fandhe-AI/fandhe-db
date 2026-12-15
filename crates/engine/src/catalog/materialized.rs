@@ -2061,7 +2061,8 @@ pub(crate) fn drop_materialized_views_in_txn(
         DropBehavior::Restrict => {
             for &name in &existing {
                 check("matview_drop_restrict")?;
-                let referencing = materialized_views_referencing_in_txn(write_txn, name)?;
+                let referencing =
+                    materialized_views_referencing_with(write_txn, name, interruptible)?;
                 if referencing.iter().any(|r| !existing.contains(&r.as_str())) {
                     return Err(CatalogError::DependentViewsExist(name.to_string()));
                 }
@@ -2073,7 +2074,11 @@ pub(crate) fn drop_materialized_views_in_txn(
                 .iter()
                 .map(|n| super::dependency::DropTarget::MaterializedView((*n).to_string()))
                 .collect();
-            let closure = super::dependency::enumerate_drop_dependents_in_txn(write_txn, &roots)?;
+            let closure = super::dependency::enumerate_drop_dependents_with(
+                write_txn,
+                &roots,
+                interruptible,
+            )?;
             if closure.conservative {
                 let first = existing.first().copied().unwrap_or_default();
                 return Err(CatalogError::DependentViewsExist(first.to_string()));

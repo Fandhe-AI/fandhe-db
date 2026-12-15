@@ -51,9 +51,19 @@ const ROWS: &[Row] = &[
         "CREATE MATERIALIZED VIEW tm AS SELECT n FROM tc",
     ),
     (
+        "refresh_matview",
+        &["CREATE MATERIALIZED VIEW tm AS SELECT n FROM tc"],
+        "REFRESH MATERIALIZED VIEW tm",
+    ),
+    (
         "drop_view",
         &["CREATE VIEW tv AS SELECT n FROM tc"],
         "DROP VIEW tv",
+    ),
+    (
+        "drop_matview",
+        &["CREATE MATERIALIZED VIEW tm AS SELECT n FROM tc"],
+        "DROP MATERIALIZED VIEW tm",
     ),
     ("create_index", &[], "CREATE INDEX ti ON tc (n)"),
     (
@@ -286,7 +296,9 @@ fn acl_subject_cannot_stack_server_privilege_ddl_kinds_in_a_transaction() {
         "enable_rls",
         "create_view",
         "create_matview",
+        "refresh_matview",
         "drop_view",
+        "drop_matview",
         "create_index",
         "drop_index",
         "create_type",
@@ -390,19 +402,18 @@ fn acl_subject_name_resolution_after_the_gate_stays_in_tenant() {
 /// （拒否は ACL の対象に固有でない）。
 #[test]
 fn ddl_kinds_rejected_before_the_gate_do_not_depend_on_the_principal() {
-    for name in ["create_temp_table"] {
-        let (setup, ddl) = row(name);
-        let (rb_got, after) = rb_after_ddl(&format!("sql3818-pre-rb-{name}"), setup, ddl);
-        assert!(after.is_none(), "{name}");
-        let (core, _g) = world(&format!("sql3818-pre-ra-{name}"), setup);
-        let mut ra = bound(1, true);
-        let mut t = core.new_session_transaction();
-        let _ = tx(&core, "alice", &mut ra, &mut t, "BEGIN");
-        let r = tx(&core, "alice", &mut ra, &mut t, ddl);
-        assert!(r.is_err(), "{name}");
-        assert_eq!(rb_got, show(&r, &t), "{name}");
-        assert!(rb_got.ends_with("[Failed]"), "{name}: {rb_got}");
-    }
+    let name = "create_temp_table";
+    let (setup, ddl) = row(name);
+    let (rb_got, after) = rb_after_ddl(&format!("sql3818-pre-rb-{name}"), setup, ddl);
+    assert!(after.is_none(), "{name}");
+    let (core, _g) = world(&format!("sql3818-pre-ra-{name}"), setup);
+    let mut ra = bound(1, true);
+    let mut t = core.new_session_transaction();
+    let _ = tx(&core, "alice", &mut ra, &mut t, "BEGIN");
+    let r = tx(&core, "alice", &mut ra, &mut t, ddl);
+    assert!(r.is_err(), "{name}");
+    assert_eq!(rb_got, show(&r, &t), "{name}");
+    assert!(rb_got.ends_with("[Failed]"), "{name}: {rb_got}");
 }
 
 /// 結果が変わらない成功（権限の変更が起きない `GRANT`・`REVOKE`）は印を巻き戻すため、DDL 済みの Tx にならず、
