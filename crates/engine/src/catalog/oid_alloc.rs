@@ -263,6 +263,10 @@ pub(crate) fn ensure_oid_headroom(
             }
             st.loaded = true;
         }
+        // 範囲の残りを超える過去の要求量は満たせないため捨てる（残りで払い出せる要求まで詰まらせない）。
+        if st.pending_demand > RANGE_END.saturating_sub(st.next) {
+            st.pending_demand = 0;
+        }
         let need = want.max(st.pending_demand);
         if st.headroom() >= need {
             drop(table);
