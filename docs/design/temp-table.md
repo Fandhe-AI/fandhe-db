@@ -331,3 +331,15 @@ TABLE-44 (1)(2)(6) のポインタ。一時表は接続ごとのインメモリ�
 
 一時表の独立 in-memory `Storage` も rowid 関連の状態を独立して持つ（ポインタ: TABLE-23・TABLE-44 (6)）。
 契約の詳細は spec を正とし、本書には記載しない。
+
+## Issue #4381 セッション内の OID
+
+一時表とその従属物（制約・裏付け索引・既定値・明示の `CREATE INDEX` の索引）へ、セッション単位の OID を払い出す
+（ポインタ: TABLE-44・TABLE-51、`system-catalog-tenant-boundary.md` の D4・U4）。
+
+- 範囲は `2^31−2^24` 〜 `2^31−1`。払い出し器は `SessionTempCatalog` が持ち（`sql/temp_oid.rs`）、`Arc` の
+  カウンタを複製で共有するため、ROLLBACK・失敗・DROP の後も値は戻らず再利用しない。永続化しない・台帳を使わない。
+- 行型・配列型は作らない。払い出す数は表 1 + PRIMARY KEY 2 + UNIQUE 各 2 + CHECK 各 1 + DEFAULT 列各 1（`oid_demand`）。
+- 確保は件数上限・同名重複の判定の後、行ストアの生成の前に行う。範囲が尽きたら固定文言の `54000`。判定は
+  自セッションのカウンタだけで決まる。
+- カタログ（`pg_catalog`・`information_schema`）の参照は `0A000` のまま。RowDescription の table OID も 0 のまま。

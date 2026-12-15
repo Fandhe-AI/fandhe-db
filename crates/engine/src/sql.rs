@@ -127,9 +127,12 @@ mod serial_expansion_tests;
 pub(crate) mod set_expr;
 pub(crate) mod string_agg;
 pub(crate) mod temp_catalog;
+pub(crate) mod temp_oid;
 // DDL を積んだ Tx の文の区間だけ張る、write txn 上の表スキーマの重ね見（SQL-80・Issue #3313）。
 #[cfg(test)]
 mod temp_catalog_tests;
+#[cfg(test)]
+mod temp_oid_tests;
 #[cfg(test)]
 mod temp_on_commit_tests;
 pub(crate) mod temp_rows;
