@@ -105,8 +105,7 @@ fn assign_oids(
         relation: block.take()?,
         ..TempRelationOids::default()
     };
-    if schema.primary_key().is_some() {
-        let name = format!("{}_pkey", schema.name);
+    if let Some(name) = schema.primary_key_constraint_name_effective() {
         oids.constraints.push((name.clone(), block.take()?));
         oids.constraint_indexes.push((name, block.take()?));
     }
@@ -264,17 +263,41 @@ impl SessionTempCatalog {
     }
 
     /// 明示の `CREATE INDEX` で払い出した索引の OID を表のエントリへ記録する。
-    pub(crate) fn attach_index_oid(&mut self, table: &str, index: &str, oid: u32) {
-        if let Some(entry) = self.tables.get_mut(table) {
-            entry.oids.indexes.insert(index.to_string(), oid);
+    /// 一意索引が UNIQUE 制約へ展開される場合は、同名の制約の OID（`constraint_oid`）も記録する。
+    /// 表が見つからないときは `Internal`（fail-closed。黙って捨てない）。
+    pub(crate) fn attach_index_oid(
+        &mut self,
+        table: &str,
+        index: &str,
+        oid: u32,
+        constraint_oid: Option<u32>,
+    ) -> Result<(), SqlSurfaceError> {
+        let entry = self
+            .tables
+            .get_mut(table)
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "temporary table entry missing while recording index oid".to_string(),
+            })?;
+        entry.oids.indexes.insert(index.to_string(), oid);
+        if let Some(c) = constraint_oid {
+            entry.oids.constraints.push((index.to_string(), c));
+        }
+        Ok(())
+    }
+
+    /// `DROP INDEX` された索引の記録（展開された同名の UNIQUE 制約の記録を含む）を外す
+    /// （払い出した値は戻さない）。
+    pub(crate) fn detach_index_oid(&mut self, index: &str) {
+        for entry in self.tables.values_mut() {
+            if entry.oids.indexes.remove(index).is_some() {
+                entry.oids.constraints.retain(|(n, _)| n != index);
+            }
         }
     }
 
-    /// `DROP INDEX` された索引の記録を外す（払い出した値は戻さない）。
-    pub(crate) fn detach_index_oid(&mut self, index: &str) {
-        for entry in self.tables.values_mut() {
-            entry.oids.indexes.remove(index);
-        }
+    /// `CREATE INDEX` の `table` に対する記録済みの表があるか。
+    pub(crate) fn has_table(&self, table: &str) -> bool {
+        self.tables.contains_key(table)
     }
 
     /// 一時表を取り除き、その識別子を返す（無ければ `None`）。呼び出し元（#1683 の DROP）は

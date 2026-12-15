@@ -2252,10 +2252,18 @@ impl EngineCore {
                     .relation_name_exists(stmt.name())
                     .map_err(|_| internal())?;
                 // 新規の索引だけセッション内 OID を払い出す（枯渇は索引を作る前に `54000`）。
+                // 列だけの一意索引は同名の UNIQUE 制約へ展開されるため、制約用の OID も事前に確保する。
+                let expands_to_constraint = stmt.is_unique()
+                    && stmt.predicate().is_none()
+                    && stmt.expression_keys().iter().all(Option::is_none);
+                if !existed && !session.temp_tables().has_table(&stmt.table) {
+                    return Err(internal());
+                }
                 let mut index_oid = if existed {
                     None
                 } else {
-                    Some(session.temp_tables().oid_allocator().reserve(1)?)
+                    let n = if expands_to_constraint { 2 } else { 1 };
+                    Some(session.temp_tables().oid_allocator().reserve(n)?)
                 };
                 let outcome = crate::sql::ddl::execute_create_index(&core.storage, ctx, stmt)?;
                 // 確定後に容量上限を検査し、超過なら今回作った索引を戻して `54000`（DDL も上限を
@@ -2268,9 +2276,17 @@ impl EngineCore {
                 }
                 if let Some(block) = index_oid.as_mut() {
                     let oid = block.take()?;
-                    session
-                        .temp_tables_mut()
-                        .attach_index_oid(&stmt.table, stmt.name(), oid);
+                    let constraint_oid = if expands_to_constraint {
+                        Some(block.take()?)
+                    } else {
+                        None
+                    };
+                    session.temp_tables_mut().attach_index_oid(
+                        &stmt.table,
+                        stmt.name(),
+                        oid,
+                        constraint_oid,
+                    )?;
                 }
                 session.temp_tables_mut().bump_epoch()?;
                 Ok(crate::sql::SqlOutcome::CreateIndex(outcome))

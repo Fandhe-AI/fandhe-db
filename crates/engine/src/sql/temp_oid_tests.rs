@@ -323,3 +323,31 @@ fn table_44_catalog_reads_stay_rejected_with_temp_tables() {
         assert_eq!(e.0, "0A000", "{sql}");
     }
 }
+
+#[test]
+fn table_44_named_pk_uses_effective_name_and_unique_index_records_constraint_oid() {
+    let path = unique_db_path("temp-oid-pk-unique-index");
+    let _g = CleanupGuard(path.clone());
+    let core = open_core(&path);
+    let mut s = SessionState::default();
+    exec(
+        &core,
+        &mut s,
+        "CREATE TEMP TABLE t (a INTEGER, b INTEGER, CONSTRAINT my_pk PRIMARY KEY (a))",
+    );
+    let o = oids(&s, "t");
+    assert!(o.constraints.iter().any(|(n, _)| n == "my_pk"));
+    assert!(o.constraint_indexes.iter().any(|(n, _)| n == "my_pk"));
+    assert!(!o.constraints.iter().any(|(n, _)| n == "t_pkey"));
+    let used = s.temp_tables().oid_allocator().used();
+    exec(&core, &mut s, "CREATE UNIQUE INDEX ub ON t (b)");
+    // 索引 1 + 展開された UNIQUE 制約 1。
+    assert_eq!(s.temp_tables().oid_allocator().used(), used + 2);
+    let o = oids(&s, "t");
+    assert!(o.indexes.contains_key("ub"));
+    assert!(o.constraints.iter().any(|(n, _)| n == "ub"));
+    exec(&core, &mut s, "DROP INDEX ub");
+    let o = oids(&s, "t");
+    assert!(o.indexes.is_empty());
+    assert!(!o.constraints.iter().any(|(n, _)| n == "ub"));
+}
