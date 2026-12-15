@@ -3970,3 +3970,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 認可: 直接の REFRESH・DROP は包含しない構成で固定の `42501`（writer 取得・存在判定より前）。matview を道連れにする SCHEMA 配下の `DROP TABLE/VIEW ... CASCADE` と `DROP SCHEMA ... CASCADE` も包含しない構成では何も書かずに `42501`（`DROP SCHEMA` は全文脈、他は同じテナントの文脈で判定）。public の CASCADE は従来どおり既存ゲートだけ
 - テスト: engine の `sql80_txn_matview_ddl`・`sql80_txn_matview_generation_reuse`（T8）・`sql3554`・`sql3746_matrix`・`sql4235_entries`、wire の `sql80_txn_matview_ddl`。拒否固定の注記から `tracked: #3703` を除去
 - 対象外: DDL 後・SCHEMA 配下の REFRESH と DDL 後の DROP は #3533、DDL を積んだ Tx の CREATE は #4340。PG17 照合は未実施
+
+**Issue #4316（feat(engine): 更新待ち・更新失敗の matview の文脈の一意性の有効性と適格を決める。TABLE-42 のポインタ。設計記録: [matview-materialization-boundary.md](matview-materialization-boundary.md) の 8 節「更新待ち・更新失敗の文脈の適格（#4316）」）**
+
+- 変更: 本番ロジックは変えない（main の挙動が決定と一致していた）。`concurrent_refresh_eligible_in_txn` の doc に規則を追記。旧実体の有効性を適格に使い、印を読まないことを設計記録へ決定として記録
+- テスト: `core/matview_unique_validity_pending_tests.rs`（待ち → 成功、失敗 → 再試行の成功の入れ替え、更新失敗の重複の `23505`、判定できない状態の fail-closed、待ちの間の `CREATE UNIQUE INDEX`、他テナントの待ち・失敗・初回待ちが実行者の応答に出ないこと）
+- 依存・CI の変更: なし
+- 対象外: なし
