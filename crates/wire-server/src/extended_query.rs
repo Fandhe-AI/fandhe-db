@@ -1936,7 +1936,7 @@ fn describe_statement_rejected_while_failed(statement: &PreparedStatement) -> bo
 
 /// 失敗済みの Tx の Describe(Portal) を `25P02` で拒否する portal か。held 登録簿の個体へ束縛した
 /// `FETCH`、および束縛を欠く `FETCH`（held を否定できないため fail-closed）が対象。
-fn describe_portal_rejected_while_failed(portal: &Portal) -> bool {
+fn describe_portal_rejected_while_failed(portal: &Portal, current_generation: Option<u64>) -> bool {
     let PortalBody::Parsed(parsed) = &portal.body else {
         return false;
     };
@@ -1946,10 +1946,12 @@ fn describe_portal_rejected_while_failed(portal: &Portal) -> bool {
     ) {
         return false;
     }
+    // Sync なしで COMMIT を越えた `WITH HOLD` は Bind 時に Tx 登録簿でも現在は held 登録簿に在るため、
+    // 世代の不一致でも拒否する（fail-closed）。
     portal
         .cursor_binding
         .as_ref()
-        .is_none_or(|b| b.in_held_registry)
+        .is_none_or(|b| b.in_held_registry || (b.hold && b.txn_generation != current_generation))
 }
 
 fn handle_describe_body(
@@ -2051,7 +2053,7 @@ fn handle_describe_body(
             // `WITH HOLD` の個体へ束縛した `FETCH` portal は、列を返す前に個体の照合と D4 の再検査を行う。
             // 失敗済みの Tx は、held 登録簿の個体への `FETCH` を照会も閉鎖もせず `25P02` で拒否する。
             if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
-                if describe_portal_rejected_while_failed(portal) {
+                if describe_portal_rejected_while_failed(portal, txn.active_generation()) {
                     return Err(HandlerError::Sql(
                         engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
                     ));
@@ -4229,11 +4231,45 @@ mod tests {
     #[test]
     fn describe_portal_rejection_ignores_non_fetch_portals() {
         assert!(!describe_portal_rejected_while_failed(
-            &portal_with_bound_bytes(0)
+            &portal_with_bound_bytes(0),
+            None
         ));
         assert!(!describe_statement_rejected_while_failed(
             &PreparedStatement::Empty
         ));
+    }
+
+    #[test]
+    fn describe_portal_rejection_covers_hold_portal_promoted_across_commit() {
+        use engine::kernel::CpuScalarProvider;
+        use engine::storage::Storage;
+        let path = std::env::temp_dir().join(format!(
+            "portal-desc-{}-{:?}.redb",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let storage = Storage::open(&path).expect("open storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let parsed = core.parse_sql("FETCH 1 FROM c").expect("parse fetch");
+        let mut p = portal_with_bound_bytes(0);
+        p.body = PortalBody::Parsed(Box::new(parsed));
+        let binding = |generation, in_held_registry| CursorBinding {
+            cursor_name: "c".into(),
+            txn_generation: generation,
+            cursor_id: 1,
+            hold: true,
+            in_held_registry,
+        };
+        // Bind 時は Tx 登録簿で、Sync なしの COMMIT で held へ昇格した個体（世代が現在と異なる）。
+        p.cursor_binding = Some(binding(Some(1), false));
+        assert!(describe_portal_rejected_while_failed(&p, Some(2)));
+        // 同じ Tx の世代の個体は拒否しない。
+        assert!(!describe_portal_rejected_while_failed(&p, Some(1)));
+        p.cursor_binding = Some(binding(None, true));
+        assert!(describe_portal_rejected_while_failed(&p, Some(2)));
+        p.cursor_binding = None;
+        assert!(describe_portal_rejected_while_failed(&p, Some(2)));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
