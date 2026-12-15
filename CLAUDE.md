@@ -62,7 +62,7 @@ main セッションはオーケストレーションに徹し、調査・実装
 
 ## Rules
 
-規約は `.claude/rules/*.md` を参照。リポ固有の P0 は [spec-confidentiality](.claude/rules/spec-confidentiality.md)（private spec のポインタ表記）・[dependency-policy](.claude/rules/dependency-policy.md)（依存最小・`=x.y.z` 固定・ユーザー承認制）。パス限定の規約は編集時に従う: `Makefile`・`scripts/**` は [makefile.md](.claude/rules/makefile.md)、`.github/workflows/**` は [github-actions.md](.claude/rules/github-actions.md)、lefthook は [git-hooks.md](.claude/rules/git-hooks.md)。スコープ外事項の追跡と親 Issue close 前の突合は [out-of-scope-tracking.md](.claude/rules/out-of-scope-tracking.md)。
+規約は `.claude/rules/*.md` を参照。リポ固有の P0 は [spec-confidentiality](.claude/rules/spec-confidentiality.md)（private spec のポインタ表記）。リポ固有の重要規約として [dependency-policy](.claude/rules/dependency-policy.md)（依存最小・`=x.y.z` 固定・ユーザー承認制）がある。パス限定の規約は編集時に従う: `Makefile`・`scripts/**` は [makefile.md](.claude/rules/makefile.md)、`.github/workflows/**` は [github-actions.md](.claude/rules/github-actions.md)、lefthook は [git-hooks.md](.claude/rules/git-hooks.md)。スコープ外事項の追跡と親 Issue close 前の突合は [out-of-scope-tracking.md](.claude/rules/out-of-scope-tracking.md)。
 
 ## Current Skills
 
