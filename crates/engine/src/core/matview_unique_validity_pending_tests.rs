@@ -33,7 +33,11 @@ const NO_DATA: &str = "REFRESH MATERIALIZED VIEW mv WITH NO DATA";
 const ON_CONFLICT: &str = "INSERT INTO mv (body) VALUES ('x') ON CONFLICT (body) DO NOTHING";
 
 fn limits(retries: u32) -> MaterializationJobLimits {
-    MaterializationJobLimits::new(usize::MAX, Duration::from_secs(60), retries, Duration::ZERO)
+    limits_with_backoff(retries, Duration::ZERO)
+}
+
+fn limits_with_backoff(retries: u32, backoff: Duration) -> MaterializationJobLimits {
+    MaterializationJobLimits::new(usize::MAX, Duration::from_secs(60), retries, backoff)
         .expect("limits")
 }
 
@@ -327,28 +331,44 @@ fn alice_outcomes(label: &str, alice_valid: bool, bob: World, carol: World) -> [
     if first {
         run_ok(&core, "dave", NO_DATA);
     }
-    // 失敗させる文脈（1 件も無ければ注入しない）。
-    let failing: Vec<&'static str> = [(bob, "bob"), (carol, "carol")]
-        .into_iter()
-        .filter(|(w, _)| matches!(w, World::Failed | World::FirstFailed))
-        .map(|(_, t)| t)
-        .collect();
-    // 実行者が alice 以外のときは、ジョブで alice が有効に変わらないよう alice のジョブも失敗させる。
-    let mut failing = failing;
+    // 注入: 待ちの文脈は Busy（失敗に数えず未来へ積み直す）で止め、失敗の文脈は失敗させる。
+    // 実行者が alice 以外のときは、ジョブで alice が有効に変わらないよう alice も失敗させる。
+    let mut plan: Vec<(&'static str, TestInjection)> = Vec::new();
+    for (w, t) in [(bob, "bob"), (carol, "carol")] {
+        match w {
+            World::Pending | World::FirstPending => {
+                plan.push((t, TestInjection::Fail(JobFailure::Busy)))
+            }
+            World::Failed | World::FirstFailed => {
+                plan.push((t, TestInjection::Fail(JobFailure::EvaluationFailed)))
+            }
+            World::Idle => {}
+        }
+    }
     if !alice_valid {
-        failing.push("alice");
+        plan.push(("alice", TestInjection::Fail(JobFailure::EvaluationFailed)));
     }
-    let failing: &'static [&'static str] = Box::leak(failing.into_boxed_slice());
-    if !failing.is_empty() {
-        fail_for(&core, failing);
-    }
+    core.set_materialization_injection_for_test(move |k| {
+        plan.iter().find(|(t, _)| *k == key(t)).map(|(_, i)| *i)
+    });
     run_ok(&core, creator, REFRESH);
-    let drained = [bob, carol]
-        .iter()
-        .any(|w| !matches!(w, World::Pending | World::FirstPending));
-    if drained {
-        // 待ちにしたい文脈が混ざるときは、その文脈だけ印を残すため注入で止める代わりに流しきらない。
-        drain(&core);
+    // 待ちの文脈の積み直しが残るので Deferred で止まる。
+    let last = core.drain_materialization_jobs_for_test(10_000);
+    assert!(
+        matches!(
+            last,
+            MaterializationCycle::Idle | MaterializationCycle::Deferred
+        ),
+        "{last:?}"
+    );
+    // 各世界が意図した印の状態であることを確かめる。
+    for (w, t) in [(bob, "bob"), (carol, "carol")] {
+        let want = match w {
+            World::Idle => None,
+            World::Pending | World::FirstPending => Some(MarkState::Pending),
+            World::Failed | World::FirstFailed => Some(MarkState::Failed),
+        };
+        assert_eq!(mark(&core, t), want, "{label}: {t} {w:?}");
     }
     [
         run(&core, "alice", CONCURRENTLY),
@@ -360,7 +380,10 @@ fn alice_outcomes(label: &str, alice_valid: bool, bob: World, carol: World) -> [
 fn new_core_with_dave(label: &str) -> (EngineCore, CleanupGuard) {
     let (core, g) =
         super::matview_job_tests::new_core_with(label, Some(&["alice", "bob", "carol", "dave"]));
-    (core.with_materialization_job_limits(limits(0)), g)
+    (
+        core.with_materialization_job_limits(limits_with_backoff(0, Duration::from_secs(60))),
+        g,
+    )
 }
 
 // intentional: docs/design/matview-materialization-boundary.md
