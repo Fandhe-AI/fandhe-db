@@ -709,6 +709,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
   既存形式（v1）の値は世代を確かめられないので無効と読み、`REFRESH ... CONCURRENTLY` は plain の `REFRESH` が v2 で書き直すまで `55000`（回復手順）。
   テストは `core/matview_unique_validity_generation_tests.rs`（`WITH NO DATA` の後の `WITH DATA`・同名の再作成・掃除の未完了・v1 の値）と
   `catalog/materialized/unique_validity/tests.rs`・`catalog/materialized/tests.rs`。
+  更新待ち・更新失敗の文脈（旧実体あり）は旧実体の有効性のまま適格に使い、印は読まない（#4316。実行境界の設計記録 8 節）。
 - 残る観測経路: DROP INDEX の掃除は状態を持つ文脈の数（認証構成で決まり、実体の量には依存しない）に比例する。確認点は持たず、走査は文脈数の上限で頭打ちにする。
   実行境界の設計記録 4 節の「索引宣言の削除」と同じ扱いで受容する。
 - 観測経路の解消（#3865）: `CREATE UNIQUE INDEX` の走査と記録は実行者の文脈のキー範囲・点アクセスだけで、他テナントの実体の内容・量・破損・文脈数は
