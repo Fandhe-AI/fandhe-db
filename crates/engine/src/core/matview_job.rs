@@ -352,7 +352,7 @@ impl EngineCore {
         }
 
         // 入れ替え・印の消し込み・commit 記録・表世代の bump を、同じ write txn で行う。
-        replace_context_entity_in_txn(&write_txn, &def, ctx, &rows, cap)
+        replace_context_entity_in_txn(&write_txn, &def, ctx, &rows, cap, false)
             .map_err(|e| write_failure(&e))?;
         drop(rows);
         match remove_mark_if_matches_in_txn(&write_txn, name, job.lineage, &job.context) {

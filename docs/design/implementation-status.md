@@ -3955,3 +3955,20 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - #4406（`CLOSE ALL`）: `CursorStatement::CloseAll` を足し、Tx 登録簿と held 登録簿の全カーソルをロールに関わらず閉じる。受理は `WITH HOLD` と同じ試験用の入口で開き、既定は `42601` のまま。Tx 文脈の無い入口は `34000`。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4406）」。テスト: `tests/sql_named/sql_cursor_close_all.rs`・`tests/sql4406_close_all_txn_expiry.rs`・`tests/wire_proto/wire15_cursor.rs`。対象外: 受理の開放（#4408）、優先順位の結線（#4410）、プーラー向けの文書（#4412）、`DISCARD ALL`（#3545）、網羅試験・PG17 の実測（#3341）。依存・CI の変更なし
 
 - #4374（OID 台帳の正引き・逆引きの redb 表）: `oid_ledger_forward`・`oid_ledger_reverse` の 2 表を遅延作成で足し、符号化・点引き・範囲走査・同一 txn での 2 表書き込み（`catalog/oid_ledger.rs`、`pub(crate)`）を用意した。`SHAPES` の既存の形を再利用し、`ddl_export` の `NOT_SCHEMA_TABLES` へ分類を足した。本番経路からの書き込みは後続の子が結線するまで無い。設計記録: `docs/design/system-catalog-tenant-boundary.md` の D4「実装記録（#4374）」。テスト: `catalog/oid_ledger/tests.rs`（往復・入力検証・復号の fail-closed・隣接テナントの閉じ込め・遅延作成・savepoint・変更ログとレプリカ・整合検査）・`tests/core_misc/oid_ledger_tables.rs`。対象外: 払い出し（#4375）、作成・削除・改名の結線と墓標（#4376〜#4380）、復元・昇格後の停止（#4382）、3 テナントの越境試験（#4383）、共有 `public` のスコープ（#4384）、整合検査での正引き・逆引きの突き合わせ。依存・CI の変更なし。
+
+- #4407（失敗済みの Tx の Describe）: 失敗済みの Tx で、held 登録簿の個体へ束縛した `FETCH` の Describe(Portal) と `FETCH` の Describe(Statement)（候補）を `25P02` で拒否する。照会・再検査・閉鎖をせず `54000` も消費しない。判別は Bind 時の登録簿の記録。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4407）」。テスト: `tests/wire_proto/wire27_with_hold_portal_binding.rs`・`tests/wire27_with_hold_failed_describe_expiry.rs`。対象外: PG17 の実測（#3341）、受理の開放（#4408）、優先順位の結線（#4410）。依存・CI の変更なし。
+
+## Issue #4381（一時表にセッション内の OID を割り当てる。TABLE-44・TABLE-51 のポインタ）
+
+- 変更: `sql/temp_oid.rs` に範囲 `2^31−2^24`〜`2^31−1` の払い出し器を新設し、`CREATE TEMP TABLE` と一時表の `CREATE INDEX` で表・従属物の OID を払い出す。ROLLBACK・DROP で戻さず、枯渇は固定文言の `54000`。行型は作らない
+- 設計記録: `docs/design/temp-table.md` の「Issue #4381 セッション内の OID」
+- テスト: `sql/temp_oid_tests.rs` の単体（割り当て・再利用の禁止・セッション間の独立・枯渇・カタログ拒否の維持）
+- 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
+- 対象外: 永続表の DDL の台帳結線（#4376）で一時 DB に台帳の行を書かないことの確認、一時スキーマの OID（#3346）、カタログが一時表の OID を出す結線（#3345・#3346）。
+
+**Issue #3703（feat(engine): Tx 内の REFRESH MATERIALIZED VIEW・DROP MATERIALIZED VIEW・matview を含む DROP SCHEMA CASCADE を受理する。親 #3533。SQL-80・TABLE-42 のポインタ。設計記録: [explicit-transaction.md](explicit-transaction.md) の「#3703 の実装記録」）**
+
+- 変更: `refresh_materialized_view_body`・`drop_materialized_views_in_txn` を autocommit と Tx で共有。Tx の入口を `core/txn_matview_ddl.rs` に結線。事前の `0A000` を外し、`MatviewCascade::Reject` と 2 つの到達判定は残して包含の認可（`42501`）へ流用。`replace_context_entity_in_txn` に中断確認の引数を追加
+- 認可: 直接の REFRESH・DROP は包含しない構成で固定の `42501`（writer 取得・存在判定より前）。matview を道連れにする SCHEMA 配下の `DROP TABLE/VIEW ... CASCADE` と `DROP SCHEMA ... CASCADE` も包含しない構成では何も書かずに `42501`（`DROP SCHEMA` は全文脈、他は同じテナントの文脈で判定）。public の CASCADE は従来どおり既存ゲートだけ
+- テスト: engine の `sql80_txn_matview_ddl`・`sql80_txn_matview_generation_reuse`（T8）・`sql3554`・`sql3746_matrix`・`sql4235_entries`、wire の `sql80_txn_matview_ddl`。拒否固定の注記から `tracked: #3703` を除去
+- 対象外: DDL 後・SCHEMA 配下の REFRESH と DDL 後の DROP は #3533、DDL を積んだ Tx の CREATE は #4340。PG17 照合は未実施

@@ -1736,7 +1736,7 @@ fn replace_context_entity_swaps_one_context_and_leaves_others_untouched() {
         .expect("d")
         .expect("def");
     let txn = s.begin_write_txn().expect("txn");
-    replace_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], 10).expect("replace");
+    replace_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], 10, false).expect("replace");
     assert_eq!(
         context_entity_version_in(&*txn, "mv", &ContextKey::from_context(&a)).expect("version"),
         Some(lineage_of(&s, "mv").version)
@@ -1784,7 +1784,7 @@ fn replace_context_entity_refuses_while_legacy_layout_is_pending() {
     let txn = s.begin_write_txn().expect("txn");
     let generation = lineage_of(&s, "mv").generation;
     assert!(legacy_layout_pending_in(&*txn, "mv", generation).expect("pending"));
-    let res = replace_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], 10);
+    let res = replace_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], 10, false);
     assert!(matches!(&res, Err(CatalogError::CorruptSchema(m))
         if m == "materialized view entities are pending legacy attribution"));
     drop(txn);
