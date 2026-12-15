@@ -3966,7 +3966,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 **Issue #3703（feat(engine): Tx 内の REFRESH MATERIALIZED VIEW・DROP MATERIALIZED VIEW・matview を含む DROP SCHEMA CASCADE を受理する。親 #3533。SQL-80・TABLE-42 のポインタ。設計記録: [explicit-transaction.md](explicit-transaction.md) の「#3703 の実装記録」）**
 
-- 変更: `refresh_materialized_view_body`・`drop_materialized_views_in_txn` を autocommit と Tx で共有。Tx の入口を `core/txn_matview_ddl.rs` に結線。`MatviewCascade::Reject` と SCHEMA 配下の CASCADE の事前拒否（2 つの到達判定）を削除。`replace_context_entity_in_txn` に中断確認の引数を追加
-- 認可: 直接の REFRESH・DROP は包含しない構成で固定の `42501`（writer 取得・存在判定より前）。CASCADE 経由は認可を掛けない（オーナー確認事項）
+- 変更: `refresh_materialized_view_body`・`drop_materialized_views_in_txn` を autocommit と Tx で共有。Tx の入口を `core/txn_matview_ddl.rs` に結線。事前の `0A000` を外し、`MatviewCascade::Reject` と 2 つの到達判定は残して包含の認可（`42501`）へ流用。`replace_context_entity_in_txn` に中断確認の引数を追加
+- 認可: 直接の REFRESH・DROP は包含しない構成で固定の `42501`（writer 取得・存在判定より前）。matview を道連れにする SCHEMA 配下の `DROP TABLE/VIEW ... CASCADE` と `DROP SCHEMA ... CASCADE` も包含しない構成では何も書かずに `42501`（`DROP SCHEMA` は全文脈、他は同じテナントの文脈で判定）。public の CASCADE は従来どおり既存ゲートだけ
 - テスト: engine の `sql80_txn_matview_ddl`・`sql80_txn_matview_generation_reuse`（T8）・`sql3554`・`sql3746_matrix`・`sql4235_entries`、wire の `sql80_txn_matview_ddl`。拒否固定の注記から `tracked: #3703` を除去
 - 対象外: DDL 後・SCHEMA 配下の REFRESH と DDL 後の DROP は #3533、DDL を積んだ Tx の CREATE は #4340。PG17 照合は未実施
