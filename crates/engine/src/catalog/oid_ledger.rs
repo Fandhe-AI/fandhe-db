@@ -224,7 +224,14 @@ pub(crate) fn lookup_object_in_txn<R: ReadSource>(
         Err(e) => return Err(e.into()),
     };
     let found = table.get((scope, u64::from(oid)))?;
-    found.map(|v| decode_reverse(v.value())).transpose()
+    match found {
+        Some(v) => {
+            // 走査と同じく、行のキーの OID が台帳の範囲外なら破損として拒否する。
+            oid_from_key(u64::from(oid))?;
+            decode_reverse(v.value()).map(Some)
+        }
+        None => Ok(None),
+    }
 }
 
 /// `scope` の逆引きを OID の昇順で `lo..=hi` の範囲だけ返す。範囲は `(scope, lo)..=(scope, hi)` の両端を
@@ -268,7 +275,7 @@ pub(crate) fn scan_reverse_in_txn<R: ReadSource>(
 }
 
 /// `(scope, kind, key)` と `oid` の対を、正引きと逆引きの両方へ同じ txn で書く（表は遅延作成）。
-/// 正引きが別の OID、または逆引きが別の対象を指しているときは何も書かず拒否する。同一内容の再挿入は冪等。
+/// 正引きが別の OID、または逆引きが別の対象を指しているとき、片側の行しか無いときは何も書かず拒否する。同一内容の再挿入は冪等。
 /// OID はテナントの範囲（[`TENANT_OID_MIN`]..=[`TENANT_OID_MAX`]）だけ受け付ける。
 pub(crate) fn insert_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -304,7 +311,11 @@ pub(crate) fn insert_in_txn(
     if fwd_state == Some(false) || rev_state == Some(false) {
         return Err(invalid("oid ledger conflict"));
     }
-    if fwd_state.is_some() && rev_state.is_some() {
+    // 片側だけの行は台帳の破損。黙って補完せず拒否する。
+    if fwd_state.is_some() != rev_state.is_some() {
+        return Err(corrupt());
+    }
+    if fwd_state.is_some() {
         return Ok(());
     }
     forward.insert(fwd_key, forward_value.as_slice())?;

@@ -50,6 +50,8 @@ fn write_ledger(path: &std::path::Path) {
     w.commit().expect("commit");
 }
 
+// 拒否の消失（未知の形として拒否されないこと）を確かめるテスト。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn ledger_tables_pass_integrity_snapshot_and_dump() {
     let path = unique_db_path("oid-ledger-ints");

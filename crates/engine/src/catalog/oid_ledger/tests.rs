@@ -176,6 +176,7 @@ fn corrupt_rows_fail_closed_without_leaking() {
     assert!(is_corrupt(lookup_object_in_txn(&rt, A, OID1)));
     assert!(is_corrupt(lookup_object_in_txn(&rt, A, OID2)));
     assert!(is_corrupt(lookup_object_in_txn(&rt, A, OID2 + 1)));
+    assert!(is_corrupt(lookup_object_in_txn(&rt, A, 5)));
     assert!(is_corrupt(scan_reverse_in_txn(&rt, A, 0, 10, 10)));
     assert!(is_corrupt(scan_reverse_in_txn(&rt, A, 0, u32::MAX, 10)));
 }
@@ -285,6 +286,8 @@ fn savepoint_image_covers_the_ledger_tables() {
     w.abort().expect("abort");
 }
 
+// 拒否の消失（未知の形として拒否されないこと）を確かめるテスト。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn integrity_check_accepts_the_ledger_tables() {
     let (_d, s) = open("oid-ledger-integrity");
@@ -338,4 +341,22 @@ fn change_log_and_replica_carry_the_ledger() {
         lookup_object_in_txn(&rt, A, OID2).expect("rev"),
         Some((OidObjectKind::View, "v".to_string()))
     );
+}
+
+#[test]
+fn half_missing_ledger_row_is_corrupt_not_backfilled() {
+    let (_d, s) = open("oid-ledger-half");
+    raw_rows(
+        &s,
+        &[(("a", 2, "t"), &[1u8, 0, 0, 0, 0x40])],
+        &[(("a", u64::from(OID2)), &[1u8, 2, b'v'])],
+    );
+    // 正引きだけ・逆引きだけの行は、どちらの側から挿入しても補完せず拒否する。
+    assert!(is_corrupt(put(&s, A, OidObjectKind::Table, "t", OID1)));
+    assert!(is_corrupt(put(&s, A, OidObjectKind::Table, "v", OID2)));
+    let rt = s.db().begin_read().expect("read");
+    assert!(lookup_object_in_txn(&rt, A, OID1).expect("rev").is_none());
+    assert!(lookup_oid_in_txn(&rt, A, OidObjectKind::Table, "v")
+        .expect("fwd")
+        .is_none());
 }
