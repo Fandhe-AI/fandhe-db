@@ -13863,9 +13863,10 @@ impl EngineCore {
             | ParsedSql::CreateIndex(_)
             | ParsedSql::DropIndex(_)
             // SQL-80・Issue #3315: VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL も同じ入口（`core/txn_ddl_objects.rs`）。
-            // SQL-80・Issue #3555: `CREATE MATERIALIZED VIEW` も同じ入口（`core/txn_matview_ddl.rs`）。`REFRESH`・
-            // `DROP MATERIALIZED VIEW` は未結線のため下の既定の腕（`0A000`）に残す。
+            // SQL-80・Issue #3555・#3703: matview の `CREATE`・`REFRESH`・`DROP` も同じ入口（`core/txn_matview_ddl.rs`）。
             | ParsedSql::CreateMaterializedView(_)
+            | ParsedSql::RefreshMaterializedView(_)
+            | ParsedSql::DropMaterializedView(_)
             // SQL-52・SQL-80・Issue #3856: DDL を積む前の `WITH DATA` の CTAS も同じ入口（`core/txn_ctas.rs`）。
             | ParsedSql::CreateTableAs(_)
             | ParsedSql::CreateView(_)

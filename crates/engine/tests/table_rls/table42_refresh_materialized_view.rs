@@ -463,7 +463,8 @@ fn gate_order_and_transaction_rejection() {
             "REFRESH MATERIALIZED VIEW mv",
         )
         .expect_err("refresh in txn");
-    assert_eq!(e.wire_code(), "0A000");
+    // 注入された文脈を実行者が包含しない構成では、Tx 内の REFRESH は固定の `42501`（Issue #3703）。
+    assert_eq!(e.wire_code(), "42501");
 }
 
 #[test]

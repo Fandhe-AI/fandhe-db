@@ -192,21 +192,30 @@ const K_SCHEMA: Kind = Kind {
     old_probe: "SELECT id FROM s.m ORDER BY id",
 };
 
-// tracked: #3703
+/// SCHEMA 配下の表の `DROP TABLE ... CASCADE` が matview に届く形は受理される（Issue #3703）。COMMIT で表も matview も
+/// 消え、ROLLBACK では両方が戻る。
 #[test]
-fn schema_cascade_reaching_a_matview_is_rejected_in_an_explicit_tx() {
-    {
+fn schema_cascade_reaching_a_matview_is_accepted_in_an_explicit_tx() {
+    for commit in [false, true] {
         let (core, _g) = world("sql4235-schema", &K_SCHEMA, false, false);
         let before = state(&core, K_SCHEMA.old_probe);
-        let r = {
-            let mut s = ddl_session();
-            let mut t = core.new_session_transaction();
-            tx(&core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
-            let e = tx(&core, "alice", &mut s, &mut t, "DROP TABLE s.t CASCADE");
-            let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
-            brief(&e)
-        };
-        assert!(r.starts_with("0A000"), "{r}");
-        assert_eq!(state(&core, K_SCHEMA.old_probe), before);
+        let mut s = ddl_session();
+        let mut t = core.new_session_transaction();
+        tx(&core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
+        tx(&core, "alice", &mut s, &mut t, "DROP TABLE s.t CASCADE").expect("cascade is accepted");
+        tx(
+            &core,
+            "alice",
+            &mut s,
+            &mut t,
+            if commit { "COMMIT" } else { "ROLLBACK" },
+        )
+        .expect("end");
+        if commit {
+            assert!(state(&core, K_SCHEMA.old_probe).contains("42P01"));
+            assert!(state(&core, K_SCHEMA.probe).contains("42P01"));
+        } else {
+            assert_eq!(state(&core, K_SCHEMA.old_probe), before);
+        }
     }
 }

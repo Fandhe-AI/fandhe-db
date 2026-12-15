@@ -4,7 +4,8 @@
 //! `core/txn_ddl.rs` の `execute_table_ddl_in_txn_inner` が委ねる。本体は autocommit と同じ `matview_exec.rs` の
 //! `create_materialized_view_body` で、共有 write txn を受け取り commit しない（commit は Tx の COMMIT が 1 回だけ行う）。
 //! 同期で評価するのは実行者の文脈だけで、他文脈は印を立てて COMMIT の成功後にジョブを起こす（Issue #3945）。
-//! `REFRESH`・`DROP MATERIALIZED VIEW` は Tx 内では受理せず、`core.rs` の入口が既定の腕（`0A000`）で拒否する。
+//! `REFRESH`・`DROP MATERIALIZED VIEW`（Issue #3703）も同じ入口。REFRESH は SCHEMA 配下・DDL を積んだ後を `0A000` で拒否し、
+//! DROP は名前ごとに包含の認可（`42501`）を掛ける。
 //!
 //! 判定順（権限の無い主体へ対象の有無を返さない）: READ ONLY（`25006`）→ DDL 権限（`42501`）→ 作成先の検査 →
 //! 未対応の形の拒否（`0A000`。writer を取る前・カタログを読む前）→ 実体化の認可（`42501`）→ writer の取得
@@ -118,6 +119,60 @@ impl EngineCore {
                 }
                 txn.mark_ddl_done(false, Vec::new());
                 Ok(SqlOutcome::CreateMaterializedView(body.outcome))
+            }
+            ParsedSql::RefreshMaterializedView(stmt) => {
+                require_ddl(session, DdlStatementKind::RefreshMaterializedView)?;
+                // 未対応の形は writer を取る前・カタログを読む前に `0A000`（本体の束縛・列照合が確定済みカタログを読むため）。
+                if is_schema_key(stmt.name()) {
+                    return Err(schema_scoped_unsupported());
+                }
+                if txn.has_ddl() {
+                    return Err(after_ddl_unsupported());
+                }
+                // 包含の認可は writer の取得・名前の存在判定より前（CREATE と同じ。権限の無い主体へ対象の有無を返さない）。
+                let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
+                txn.ensure_writer(ctx)?;
+                txn.mark_ddl_started();
+                let write_txn = txn.write_txn().ok_or_else(internal)?;
+                // 他文脈の印を立てたときの `enqueue` は、COMMIT の成功後にだけ積む（ROLLBACK・`ROLLBACK TO`・commit
+                // 失敗では積まれない）。本体が失敗したときは保留せず、Tx の復帰不可・巻き戻しで印も消える。
+                let body =
+                    self.refresh_materialized_view_body(write_txn, ctx, session, stmt, targets)?;
+                if let Some(lineage) = body.enqueue {
+                    txn.defer_matview_enqueue(self, stmt.name(), lineage);
+                }
+                txn.mark_ddl_done(false, Vec::new());
+                Ok(SqlOutcome::RefreshMaterializedView(body.outcome))
+            }
+            ParsedSql::DropMaterializedView(stmt) => {
+                require_ddl(session, DdlStatementKind::DropMaterializedView)?;
+                // 包含の認可は名前ごと・存在に依存せず、writer の取得・存在判定より前（P0）。
+                for name in stmt.names() {
+                    self.require_matview_targets_covered(ctx, name)?;
+                }
+                txn.ensure_writer(ctx)?;
+                let in_schema = stmt.names().iter().any(|n| is_schema_key(n));
+                if in_schema {
+                    let write_txn = txn.write_txn().ok_or_else(internal)?;
+                    self.recheck_drop_matview_schemas_in_write_txn(ctx, session, write_txn, stmt)?;
+                }
+                let snap = txn.mark_ddl_started();
+                let write_txn = txn.write_txn().ok_or_else(internal)?;
+                let outcome =
+                    crate::sql::ddl::execute_drop_materialized_view_in_txn(write_txn, stmt)?;
+                if outcome.skipped {
+                    // `IF EXISTS` で対象が無い no-op は印を巻き戻す。
+                    txn.restore_ddl_started(snap);
+                    txn.mark_ddl_done(false, Vec::new());
+                } else if in_schema {
+                    // SCHEMA 配下の DROP は厳格側（`removed`）に倒す（`DROP VIEW` と同じ）。
+                    txn.mark_ddl_done(true, Vec::new());
+                    txn.mark_schema_relation_dropped();
+                } else {
+                    txn.mark_ddl_done(false, Vec::new());
+                    txn.mark_ddl_dropped();
+                }
+                Ok(SqlOutcome::DropMaterializedView(outcome))
             }
             // 呼び出し元の腕が上の種類だけを渡す。到達したら fail-closed。
             _ => Err(internal()),

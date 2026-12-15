@@ -7,7 +7,7 @@
 //! （世代が再利用されなくなる）と結合テストが検査として意味を失うため、先に本テストが落ちる。
 //!
 //! Issue #3704 で、Tx 内の INSERT の後の CREATE・集計形・別テナントを含む注入構成（Tx 内の CREATE が固定の
-//! `42501` で拒否される形）へ広げた。REFRESH の形は Tx 内の REFRESH が未受理のため対象外（受け皿 #3703）。
+//! `42501` で拒否される形）へ広げた。Tx 内の REFRESH の形は結合テストの T8 が固定する。
 
 use crate::catalog::{ColumnDef, ColumnType, TableSchema};
 use crate::core::EngineCore;
