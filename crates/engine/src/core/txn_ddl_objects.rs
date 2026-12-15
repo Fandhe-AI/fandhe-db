@@ -11,11 +11,11 @@
 //! 本体が失敗した Tx は `Failed` になる。
 //!
 //! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の
-//! `CREATE OR REPLACE VIEW`（#3701）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（#3703）。
+//! `CREATE OR REPLACE VIEW`（#3701）。
 //! SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`（#4020）、`CREATE SEQUENCE`・`DROP SEQUENCE`（#4021）、`ALTER SEQUENCE`（#4022）・SCHEMA 配下の `DROP TYPE`（#4023）は受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
-//! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`、
+//! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、
 //! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`
-//! （関数・guarded・削除・SCHEMA の DDL の後。`view_precheck_blocked`）。マテリアライズドビューは `core.rs` の入口が `0A000` で拒否する。
+//! （関数・guarded・削除・SCHEMA の DDL の後。`view_precheck_blocked`）。マテリアライズドビューの DDL は `txn_matview_ddl.rs`。
 //!
 //! SEQUENCE の採番状態は非トランザクション性を保つ（ROLLBACK しても採番済みの値は戻らない）。`RESTART` の後の
 //! 同じ Tx の採番は共有メモリでなく Tx カーソル（`storage::txn_sequence`）で行い、COMMIT でだけ状態行へ書き戻す。
@@ -436,13 +436,6 @@ impl EngineCore {
                         // `IF EXISTS` で不在の no-op は印を巻き戻す。
                         txn.restore_ddl_started(snap);
                         txn.mark_ddl_done(false, Vec::new());
-                    }
-                    TxnDropSchema::MatviewBlocked => {
-                        // 何も書いていない。Tx は `Failed` になる（他の `0A000` と同じ）。
-                        txn.restore_ddl_started(snap);
-                        return Err(SqlSurfaceError::transaction_feature_not_supported(
-                            "DROP SCHEMA CASCADE of a schema with materialized views is not supported inside a transaction block yet",
-                        ));
                     }
                 }
                 Ok(SqlOutcome::DropSchema(

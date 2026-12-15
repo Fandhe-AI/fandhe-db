@@ -1701,8 +1701,7 @@ fn base_table_explain_after_drop_view_matches_oracle() {
 }
 
 /// `CASCADE` の連鎖（`va` の依存先 `vb` も消える）は `dropped` のまま、両方 `42P01`・基表は受理。matview を道連れにした
-/// CASCADE は `removed` のまま、基表の `EXPLAIN` も `0A000`（受け皿は #3693）。
-// tracked: #3703
+/// CASCADE も、消えた名前は `42P01`・基表の `EXPLAIN` は受理（オラクルと一致）。
 #[test]
 fn drop_view_cascade_chain_and_matview_cascade() {
     let stmts = strings(&[

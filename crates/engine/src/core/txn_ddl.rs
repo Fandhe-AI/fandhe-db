@@ -188,6 +188,20 @@ fn map_drop_view_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSur
     }
 }
 
+/// txn の `DROP MATERIALIZED VIEW`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #3703）。
+/// [`map_drop_view_schema_recheck_error`] と同じ形（不在は番兵、中断は `57014`、他は matview の写像）。
+fn map_drop_matview_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_drop_matview_error(other),
+    }
+}
+
 /// txn の `DROP SEQUENCE`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #4021）。
 /// 不在は番兵（本体が `42P01`）、中断は `57014`、他は [`crate::sql::ddl::map_sequence_error`]（fail-closed）。
 fn map_drop_sequence_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
@@ -2031,13 +2045,12 @@ impl EngineCore {
 
     /// Tx 内の SCHEMA 配下を含む `DROP TABLE` の事前判定（Issue #3746。`execute_table_ddl_in_txn_inner` の
     /// `DropTable` の腕から、writer 取得後・DDL の印を立てる前に呼ばれる）。何も書かないため、失敗しても
-    /// `ROLLBACK TO` で戻れる。順序は autocommit の解決器と同じく、SCHEMA ごとの生存・USAGE の再判定（
-    /// [`Self::recheck_schema_target_in_write_txn`]。所有者ゲートは持たない）→ matview を道連れにする `CASCADE` の拒否。
+    /// `ROLLBACK TO` で戻れる。SCHEMA ごとの生存・USAGE を
+    /// [`Self::recheck_schema_target_in_write_txn`] で判定し直す（所有者ゲートは持たない）。
     ///
     /// SCHEMA の不在は USAGE を判定せずに本体へ渡す（整合したカタログでは消えた SCHEMA の表も消えており、本体の解決が
     /// autocommit と同じ `42P01`／`IF EXISTS` の skip を返す）。不在の SCHEMA の表が write txn に残っていれば不変条件の
-    /// 違反として内部エラーにする（fail-closed）。matview の道連れは Tx 内の
-    /// matview DDL の受理（#3703）が未決のため先取りせず、固定文言（名前を含めない）の `0A000` にする。
+    /// 違反として内部エラーにする（fail-closed）。
     fn recheck_drop_table_schemas_in_write_txn(
         &self,
         ctx: &PolicyContext,
@@ -2083,20 +2096,6 @@ impl EngineCore {
                 }
                 Err(e) => return Err(e),
             }
-        }
-        if stmt.behavior == crate::catalog::DropBehavior::Cascade
-            && self
-                .storage
-                .drop_tables_cascade_reaches_matview_in_txn(
-                    write_txn,
-                    &stmt.table_names,
-                    stmt.if_exists,
-                )
-                .map_err(crate::sql::ddl::map_drop_table_error)?
-        {
-            return Err(SqlSurfaceError::transaction_feature_not_supported(
-                "DROP TABLE ... CASCADE that drops a materialized view is not supported for tables inside a schema in a transaction block yet",
-            ));
         }
         Ok(())
     }
@@ -2240,9 +2239,8 @@ impl EngineCore {
     }
 
     /// Tx 内の SCHEMA 配下の `DROP VIEW` の事前判定（Issue #4020。`DropView` の腕から、writer 取得後・DDL の印を
-    /// 立てる前に呼ばれる）。SCHEMA の生存・USAGE を [`Self::recheck_schema_target_in_write_txn`] で判定し直し
-    /// （所有者ゲートは持たない）、`CASCADE` が matview を道連れにする形は固定文言の `0A000`（受け皿 #3703）にする。
-    /// SCHEMA の不在は USAGE を判定せず本体へ渡し（`42P01`／`IF EXISTS` の skip）、ビューが write txn に残っていれば
+    /// 立てる前に呼ばれる）。SCHEMA の生存・USAGE を [`Self::recheck_schema_target_in_write_txn`] で判定し直す
+    /// （所有者ゲートは持たない）。SCHEMA の不在は USAGE を判定せず本体へ渡し（`42P01`／`IF EXISTS` の skip）、ビューが write txn に残っていれば
     /// 内部エラーにする。何も書かないため `ROLLBACK TO` で戻れる。
     pub(super) fn recheck_drop_view_schema_in_write_txn(
         &self,
@@ -2277,15 +2275,45 @@ impl EngineCore {
             }
             Err(e) => return Err(e),
         }
-        if stmt.behavior() == crate::catalog::DropBehavior::Cascade
-            && self
-                .storage
-                .drop_view_cascade_reaches_matview_in_txn(write_txn, key, stmt.if_exists())
-                .map_err(crate::sql::ddl::map_drop_view_error)?
-        {
-            return Err(SqlSurfaceError::transaction_feature_not_supported(
-                "DROP VIEW ... CASCADE that drops a materialized view is not supported for views inside a schema in a transaction block yet",
-            ));
+        Ok(())
+    }
+
+    /// Tx 内の SCHEMA 配下を含む `DROP MATERIALIZED VIEW` の事前判定（Issue #3703。writer 取得後・DDL の印を立てる前に
+    /// 呼ばれる）。SCHEMA 配下の名前ごとに、SCHEMA の生存・USAGE を write txn 上で判定し直す（所有者ゲートは持たない）。
+    /// SCHEMA の不在は本体へ渡し（`42P01`／`IF EXISTS` の skip）、関係が write txn に残っていれば内部エラーにする。
+    /// 何も書かないため `ROLLBACK TO` で戻れる。
+    pub(super) fn recheck_drop_matview_schemas_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        stmt: &crate::sql::allowlist::ValidatedDropMaterializedView,
+    ) -> Result<(), SqlSurfaceError> {
+        use crate::catalog::namespace::RelationKey;
+        for key in stmt.names().iter().filter(|n| is_schema_key(n)) {
+            if !matches!(RelationKey::parse(key), Ok(RelationKey::InSchema { .. })) {
+                return Err(internal());
+            }
+            match self.recheck_schema_target_in_write_txn(
+                ctx,
+                session,
+                write_txn,
+                key,
+                SchemaTargetRecheck {
+                    require_create: false,
+                    missing: map_drop_matview_schema_recheck_error,
+                },
+            ) {
+                Ok(()) => {}
+                Err(SqlSurfaceError::UndefinedObject { .. }) => {
+                    if crate::catalog::relation_name_exists_in_txn(write_txn, key)
+                        .map_err(|_| internal())?
+                    {
+                        return Err(internal());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -3013,9 +3041,10 @@ impl EngineCore {
             | ParsedSql::DropType(_) => {
                 self.execute_object_ddl_in_txn_inner(ctx, session, txn, parsed)
             }
-            // `CREATE MATERIALIZED VIEW` は `txn_matview_ddl.rs`（Issue #3555）。`REFRESH`・`DROP` は Tx 内では
-            // 受理しない（`core.rs` の入口の既定の腕が `0A000`。main と同じ）。
-            ParsedSql::CreateMaterializedView(_) => {
+            // matview の `CREATE`・`REFRESH`・`DROP` は `txn_matview_ddl.rs`（Issue #3555・#3703）。
+            ParsedSql::CreateMaterializedView(_)
+            | ParsedSql::RefreshMaterializedView(_)
+            | ParsedSql::DropMaterializedView(_) => {
                 self.execute_matview_ddl_in_txn_inner(ctx, session, txn, parsed)
             }
             // `CREATE TABLE ... AS` は `txn_ctas.rs`（Issue #3856）。

@@ -51,19 +51,9 @@ const ROWS: &[Row] = &[
         "CREATE MATERIALIZED VIEW tm AS SELECT n FROM tc",
     ),
     (
-        "refresh_matview",
-        &["CREATE MATERIALIZED VIEW tm AS SELECT n FROM tc"],
-        "REFRESH MATERIALIZED VIEW tm",
-    ),
-    (
         "drop_view",
         &["CREATE VIEW tv AS SELECT n FROM tc"],
         "DROP VIEW tv",
-    ),
-    (
-        "drop_matview",
-        &["CREATE MATERIALIZED VIEW tm AS SELECT n FROM tc"],
-        "DROP MATERIALIZED VIEW tm",
     ),
     ("create_index", &[], "CREATE INDEX ti ON tc (n)"),
     (
@@ -400,7 +390,7 @@ fn acl_subject_name_resolution_after_the_gate_stays_in_tenant() {
 /// （拒否は ACL の対象に固有でない）。
 #[test]
 fn ddl_kinds_rejected_before_the_gate_do_not_depend_on_the_principal() {
-    for name in ["refresh_matview", "drop_matview", "create_temp_table"] {
+    for name in ["create_temp_table"] {
         let (setup, ddl) = row(name);
         let (rb_got, after) = rb_after_ddl(&format!("sql3818-pre-rb-{name}"), setup, ddl);
         assert!(after.is_none(), "{name}");

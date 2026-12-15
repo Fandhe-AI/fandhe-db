@@ -343,12 +343,12 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `drop_schema_cascade_gated_in_txn`（`DROP SCHEMA ... CASCADE` の write txn 内本体。Issue #3554）: 先頭の
     // 1 件は autocommit の CASCADE の commit。表・matview の世代 bump は本体（`drop_tables_collecting_sequences`・
     // matview の掃除。同じ txn 内）が済ませており、この関数には bump の呼び出しが無い。
-    ("catalog/namespace.rs", 914),
-    ("catalog/namespace.rs", 817),
-    ("catalog/namespace.rs", 852),
-    ("catalog/namespace.rs", 1149),
-    ("catalog/namespace.rs", 1453),
-    ("catalog/namespace.rs", 1569),
+    ("catalog/namespace.rs", 896),
+    ("catalog/namespace.rs", 804),
+    ("catalog/namespace.rs", 839),
+    ("catalog/namespace.rs", 1113),
+    ("catalog/namespace.rs", 1417),
+    ("catalog/namespace.rs", 1533),
     ("catalog/sequence.rs", 2401),
     ("catalog/sequence.rs", 2419),
     ("catalog/sequence.rs", 2465),
