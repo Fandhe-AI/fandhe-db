@@ -83,6 +83,7 @@ pub(crate) mod trigger;
 #[allow(dead_code)]
 pub(crate) mod relation_revision;
 // OID 台帳の正引き・逆引き表（Issue #4374。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4）。
+pub(crate) mod oid_alloc;
 pub(crate) mod oid_ledger;
 // ロール・メンバーシップ・ログイン名対応表と ACL のカタログ（SQL-39・SQL-40 のポインタ、Issue #1961。設計記録:
 // `docs/design/role-privilege-model.md`）。利用側のうち CREATE／DROP ROLE（#1962）は結線済みで、GRANT #1965・
