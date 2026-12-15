@@ -165,7 +165,7 @@ D4 と D7 は Tx 登録簿の個体を再検査しない側に揃える）。状
   | （共通） | 先行するメッセージがエラーになった場合、Sync までの後続は読み捨てる。portal の後始末は Sync などの別経路で行う（D6）。`08P01` はメッセージ層の検査で、この表の SQLSTATE ではない |
   | Parse・Bind | `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）・空文字列以外は、構造検証の後、解析・個体の照会より前に行 1・2 |
   | Describe(Portal) | 持ち越したカーソルの `FETCH` の portal（Bind 時に held 登録簿の個体を記録したもの）は `25P02` で拒否する。再検査・照会をせず、個体を閉じず、列情報を返さない。期限切れの未通知の `54000` は消費せず `25P02` 固定にする（Describe の副作用なしの契約を保つ）。それ以外の portal（Tx 登録簿の個体・`FETCH` 以外）は従来どおり受理する |
-  | Describe(Statement) | 未決（下の「未決事項」） |
+  | Describe(Statement) | `FETCH` の文は `25P02` で拒否する（候補。オーナーの決定は未。下の「未決事項」）。登録簿を引かず、指す個体に依らない。再検査・照会をせず、`54000` は消費しない |
   | Execute | 未実行の `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）の portal と空 portal 以外は行 1・2 で、portal を `Failed` にする。保持行を捨てる `Suspended` の portal だけは、束縛した個体も閉じる（後始末） |
   | Close・Sync・Flush | 受理する。破棄に伴う閉鎖は D6 に従う |
 
@@ -175,7 +175,10 @@ D4 と D7 は Tx 登録簿の個体を再検査しない側に揃える）。状
 **未決事項（Describe(Statement)）**: 失敗済みの Tx で、`FETCH` の文が held 登録簿の個体を指す場合の Describe(Statement) には、
 Portal と同じ衝突がある（D7 は D4 の再検査を掛けるが、explicit-transaction.md は副作用なしで受理すると定める）。オーナーの決定は
 Portal だけを名指ししている。候補は Portal と同じ `25P02`（fail-closed・副作用なし）で、オーナーの承認は得ていない。#3340 は決定を
-待つか、候補の側で実装して決定が変われば直す。
+待つか、候補の側で実装して決定が変われば直す。#4407 は候補の側で実装した。決定が変わったときに直す箇所は 3 つ:
+wire の `describe_statement_rejected_while_failed`（Statement の腕の早期ゲート）、engine の `describe_parsed_in_txn_unscrubbed_at` の
+`Failed` の判定（多層防御）、試験（`wire27_with_hold_portal_binding.rs` の `failed_tx_describe_statement_*`・
+`wire27_with_hold_failed_describe_expiry.rs`）。
 
 #### 未送信の行を残した portal と COMMIT
 
@@ -588,6 +591,7 @@ D6 で個体を閉じるため、後続の取得は優先順位の行 5 に入�
 | `Failed` の中の持ち越しカーソルへの文 | `25P02` | 既存の parse 前判定。期限切れを未通知の最初の文は `54000`（行 1） |
 | 文数・持続時間の上限（Tx の中の文） | `54000` | 復帰できない `Failed`。行 4（D2） |
 | 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02` | 閉じない。再検査・照会をしない（D2・D7） |
+| 失敗済みの Tx の Describe(Statement)（`FETCH`） | `25P02` | 候補。オーナーの承認は未（D2 の未決事項） |
 | `COMMIT` の直後で Sync の前の `FETCH`／`MOVE` | `34000` | 保持行を残した中断 portal の個体は D6 で閉じた後の不在（D2） |
 | `WITHOUT HOLD` の Tx 外の `DECLARE` | `25P01` | 変更なし |
 | `WITH HOLD` の Tx 外の `DECLARE` | 成功（Q1） | 1 文だけの暗黙の読み取りで確定する（D3） |
@@ -900,6 +904,16 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 引用付きの `CLOSE "ALL"`: 字句解析後は `Ident` で区別できず、`CLOSE ALL` と同じに読む（意図した差。PG17 は `ALL` という名前のカーソルが無いエラー）。区別するには lexer の変更が要り、他の文種へ波及するため行わない。試験で固定（実測は #3341）
 - 試験: `tests/sql_named/sql_cursor_close_all.rs`・`tests/sql4406_close_all_txn_expiry.rs`（実時間に依存するため単独）・`tests/wire_proto/wire15_cursor.rs`（タグ）・`sql/cursor.rs` の単体試験
 - 対象外: 本番での受理の開放（#4408）、`CLOSE <name>` のロールの照合・優先順位の 1 か所での結線（#4410）、プーラー向けの文書（#4412）、`DISCARD ALL`（#3545）、網羅試験・PG17 の実測（#3341）
+
+## 実装記録（#4407: 失敗済みの Tx の Describe）
+
+- 判別: Bind 時に held 登録簿の個体へ束縛したかを `CursorBinding.in_held_registry` に記録する（`SessionTransaction::cursor_in_held_registry`）。失敗済みの Tx では登録簿を引けず、`hold` は Tx 登録簿の `WITH HOLD` も含むため、これらでは判別できない
+- Describe(Portal): 失敗済みの Tx で、held 登録簿の束縛の `FETCH` と、束縛を欠く `FETCH`（fail-closed）を `25P02` で拒否する。照会・再検査・閉鎖・portal の状態変更をせず、`take_failed_error` を呼ばない（`54000` を消費しない）。Tx 登録簿の束縛・`FETCH` 以外は従来どおり受理する
+- Describe(Statement): 失敗済みの Tx の `FETCH` を、照会より前に `25P02` で拒否する（候補。直す箇所は D2 の未決事項）
+- 生きた portal が失敗済みの Tx に残る経路: Sync を挟まずに Bind した名前付き portal の後に、簡易クエリのエラーまたは期限切れで失敗した場合
+- 試験: `tests/wire_proto/wire27_with_hold_portal_binding.rs`（`failed_tx_*`・簡易クエリと拡張クエリの両方で `ROLLBACK` 後に同じ位置から再開）・`tests/wire27_with_hold_failed_describe_expiry.rs`（実時間に依存するため単独）
+- 受理は閉じたまま（試験は `accept_with_hold_cursors_for_tests`）
+- 対象外: PG17 の実測（#3341）、本番での受理の開放（#4408）、優先順位の結線（#4410）
 
 ## 判断記録
 

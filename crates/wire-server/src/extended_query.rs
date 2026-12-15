@@ -892,6 +892,9 @@ struct CursorBinding {
     cursor_id: u64,
     /// Bind 時に `WITH HOLD` の個体へ束縛したか（Describe(Portal) の個体照合・D4 再検査の対象）。
     hold: bool,
+    /// Bind 時に held 登録簿（持ち越した個体）へ束縛したか。失敗済みの Tx では登録簿を引けないため、
+    /// Describe(Portal) の拒否の判別はこの記録で行う（`hold` は Tx 登録簿の `WITH HOLD` も含む）。
+    in_held_registry: bool,
 }
 
 impl CursorBinding {
@@ -1902,6 +1905,7 @@ fn recheck_held_fetch_for_describe(
     txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     parsed: &ParsedSql,
 ) -> Result<(), HandlerError> {
+    // 失敗済みの Tx は `describe_statement_rejected_while_failed` が先に拒否する（多層防御）。
     if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
         return Ok(());
     }
@@ -1915,6 +1919,37 @@ fn recheck_held_fetch_for_describe(
         }
     }
     Ok(())
+}
+
+/// 失敗済みの Tx の Describe(Statement) を `25P02` で拒否する文か（`FETCH`）。登録簿は引かず、
+/// 指す個体に依らず拒否する。オーナーの最終決定は未で、これは候補の挙動
+/// （`docs/design/sql-cursor-with-hold.md`「未決事項（Describe(Statement)）」）。
+fn describe_statement_rejected_while_failed(statement: &PreparedStatement) -> bool {
+    match statement {
+        PreparedStatement::Parsed { parsed, .. } => matches!(
+            parsed.peel_session_route(),
+            ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
+        ),
+        _ => false,
+    }
+}
+
+/// 失敗済みの Tx の Describe(Portal) を `25P02` で拒否する portal か。held 登録簿の個体へ束縛した
+/// `FETCH`、および束縛を欠く `FETCH`（held を否定できないため fail-closed）が対象。
+fn describe_portal_rejected_while_failed(portal: &Portal) -> bool {
+    let PortalBody::Parsed(parsed) = &portal.body else {
+        return false;
+    };
+    if !matches!(
+        parsed.peel_session_route(),
+        ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
+    ) {
+        return false;
+    }
+    portal
+        .cursor_binding
+        .as_ref()
+        .is_none_or(|b| b.in_held_registry)
 }
 
 fn handle_describe_body(
@@ -1932,6 +1967,14 @@ fn handle_describe_body(
                 .statements
                 .get(&msg.name)
                 .ok_or(HandlerError::UnknownStatement)?;
+            // 失敗済みの Tx は照会も再検査もせず拒否する（`54000` の未通知を消費しない）。
+            if txn.status() == engine::sql::transaction::TransactionStatus::Failed
+                && describe_statement_rejected_while_failed(statement)
+            {
+                return Err(HandlerError::Sql(
+                    engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
+                ));
+            }
             // 持ち越した個体への `FETCH` は、列を導く前に行 5 → 6（ロール → D4 の再検査）を掛ける。
             if let PreparedStatement::Parsed { parsed, .. } = statement {
                 recheck_held_fetch_for_describe(engine, ctx, session, txn, parsed)?;
@@ -2006,8 +2049,14 @@ fn handle_describe_body(
                 .get(&msg.name)
                 .ok_or(HandlerError::UnknownPortal)?;
             // `WITH HOLD` の個体へ束縛した `FETCH` portal は、列を返す前に個体の照合と D4 の再検査を行う。
-            // 失敗済みの Tx は従来の経路のまま（新しい閉鎖を足さない）。
-            if txn.status() != engine::sql::transaction::TransactionStatus::Failed {
+            // 失敗済みの Tx は、held 登録簿の個体への `FETCH` を照会も閉鎖もせず `25P02` で拒否する。
+            if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
+                if describe_portal_rejected_while_failed(portal) {
+                    return Err(HandlerError::Sql(
+                        engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
+                    ));
+                }
+            } else {
                 if let PortalBody::Parsed(parsed) = &portal.body {
                     if matches!(
                         parsed.peel_session_route(),
@@ -2565,6 +2614,7 @@ fn fetch_cursor_binding(
                 txn_generation: txn.active_generation(),
                 cursor_id,
                 hold,
+                in_held_registry: txn.cursor_in_held_registry(name),
             })
         }
         _ => None,
@@ -4177,6 +4227,16 @@ mod tests {
     }
 
     #[test]
+    fn describe_portal_rejection_ignores_non_fetch_portals() {
+        assert!(!describe_portal_rejected_while_failed(
+            &portal_with_bound_bytes(0)
+        ));
+        assert!(!describe_statement_rejected_while_failed(
+            &PreparedStatement::Empty
+        ));
+    }
+
+    #[test]
     fn store_remove_of_unknown_name_is_a_no_op() {
         let mut store = PreparedStatementStore::new();
         store.remove("does-not-exist");
@@ -4230,6 +4290,7 @@ mod tests {
             txn_generation: Some(1),
             cursor_id,
             hold: true,
+            in_held_registry: true,
         });
         p.bound_txn_generation = Some(1);
         p.state = state;

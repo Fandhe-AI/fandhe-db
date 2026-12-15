@@ -378,3 +378,181 @@ fn resume_after_close_and_redeclare_is_34000_and_keeps_the_new_cursor() {
     assert!(err.is_some_and(|e| e.contains("34000")));
     assert_eq!(simple_result(&mut s, "FETCH 1 FROM c"), Ok(1));
 }
+
+// 失敗済みの Tx の Describe（Issue #4407）。held 登録簿の個体への `FETCH` は照会も閉鎖もせず `25P02`。
+
+/// 簡易クエリの先頭行の 1 列目（テキスト）。
+fn simple_first(stream: &mut TcpStream, sql: &str) -> Result<String, String> {
+    send_simple_query(stream, sql);
+    let (mut first, mut err) = (None, None);
+    loop {
+        let (k, body) = read_message(stream);
+        match k {
+            b'D' if first.is_none() => {
+                let len = i32::from_be_bytes([body[2], body[3], body[4], body[5]]) as usize;
+                first = Some(String::from_utf8_lossy(&body[6..6 + len]).into_owned());
+            }
+            b'E' if err.is_none() => err = Some(String::from_utf8_lossy(&body).into_owned()),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    err.map_or_else(|| first.ok_or_else(|| "no row".to_string()), Err)
+}
+
+/// 拡張クエリ（Parse/Bind/Execute/Sync）の先頭行の 1 列目。
+fn ext_first(stream: &mut TcpStream, sql: &str) -> Result<String, String> {
+    parse_bind(stream, "", sql);
+    send_length_prefixed_message(stream, b'E', &cstr_body(&[""], &0i32.to_be_bytes()));
+    send_length_prefixed_message(stream, b'S', b"");
+    let (mut first, mut err) = (None, None);
+    loop {
+        let (k, body) = read_message(stream);
+        match k {
+            b'D' if first.is_none() => {
+                let len = i32::from_be_bytes([body[2], body[3], body[4], body[5]]) as usize;
+                first = Some(String::from_utf8_lossy(&body[6..6 + len]).into_owned());
+            }
+            b'E' if err.is_none() => err = Some(String::from_utf8_lossy(&body).into_owned()),
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    err.map_or_else(|| first.ok_or_else(|| "no row".to_string()), Err)
+}
+
+/// 簡易クエリのエラーで Tx を失敗させる。
+fn fail_tx(stream: &mut TcpStream) {
+    assert_code(
+        simple_result(stream, "SELECT * FROM no_such_table"),
+        "42P01",
+    );
+}
+
+#[test]
+fn failed_tx_describe_held_portal_is_25p02_and_fetch_resumes_after_rollback() {
+    let (mut s, _core, _g) = serve("wire27-failed-describe-portal");
+    declare_hold(&mut s, "secret_cur");
+    simple_ok(&mut s, "BEGIN");
+    assert_eq!(
+        simple_first(&mut s, "FETCH 1 FROM secret_cur"),
+        Ok("1".into())
+    );
+    parse_bind(&mut s, "pf", "FETCH 1 FROM secret_cur");
+    fail_tx(&mut s);
+    let r = describe(&mut s, b'P', "pf");
+    assert!(!r.clone().expect_err("rejected").contains("secret_cur"));
+    assert_describe_code(r, "25P02");
+    assert_code(simple_result(&mut s, "FETCH 1 FROM secret_cur"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
+    assert_eq!(
+        simple_first(&mut s, "FETCH 1 FROM secret_cur"),
+        Ok("2".into())
+    );
+    assert_eq!(ext_first(&mut s, "FETCH 1 FROM secret_cur"), Ok("3".into()));
+}
+
+#[test]
+fn failed_tx_describe_held_portal_does_not_recheck_or_close_the_cursor() {
+    let (mut s, core, _g) = serve("wire27-failed-describe-no-recheck");
+    declare_hold(&mut s, "c");
+    simple_ok(&mut s, "BEGIN");
+    parse_bind(&mut s, "pf", "FETCH 1 FROM c");
+    fail_tx(&mut s);
+    revoke(&core, "t");
+    assert_describe_code(describe(&mut s, b'P', "pf"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
+    // 閉じていれば 34000。42501 は Describe が個体を閉じていないことを表す。
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "42501");
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
+}
+
+#[test]
+fn failed_tx_describe_tx_registry_and_non_fetch_portals_are_accepted() {
+    let (mut s, _core, _g) = serve("wire27-failed-describe-tx-registry");
+    for (decl, body, savepoint) in [
+        (
+            "DECLARE c2 CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
+            "FETCH 1 FROM c2",
+            true,
+        ),
+        (
+            "DECLARE c3 CURSOR FOR SELECT id FROM t ORDER BY id",
+            "FETCH 1 FROM c3",
+            true,
+        ),
+        ("SELECT 1", "SELECT id FROM t", true),
+        (
+            "DECLARE c2 CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
+            "FETCH 1 FROM c2",
+            false,
+        ),
+    ] {
+        simple_ok(&mut s, "BEGIN");
+        if savepoint {
+            simple_ok(&mut s, "SAVEPOINT sp");
+        }
+        if decl.starts_with("DECLARE") {
+            simple_ok(&mut s, decl);
+        }
+        // statement 名は Sync を越えて残るため、ケースごとに変える。
+        let name = format!("pf{body}{savepoint}");
+        parse_bind(&mut s, &name, body);
+        fail_tx(&mut s);
+        assert_eq!(
+            describe(&mut s, b'P', &name),
+            Ok(b'T'),
+            "{body} {savepoint}"
+        );
+        simple_ok(&mut s, "ROLLBACK");
+    }
+}
+
+#[test]
+fn failed_tx_describe_statement_of_fetch_is_25p02() {
+    let (mut s, core, _g) = serve("wire27-failed-describe-stmt");
+    declare_hold(&mut s, "c");
+    parse(&mut s, "sf", "FETCH 1 FROM c");
+    sync(&mut s);
+    simple_ok(&mut s, "BEGIN");
+    assert_eq!(simple_first(&mut s, "FETCH 1 FROM c"), Ok("1".into()));
+    fail_tx(&mut s);
+    assert_describe_code(describe(&mut s, b'S', "sf"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
+    assert_eq!(simple_first(&mut s, "FETCH 1 FROM c"), Ok("2".into()));
+    // REVOKE を挟んでも再検査せず 25P02 のままで、個体は閉じない。
+    simple_ok(&mut s, "BEGIN");
+    fail_tx(&mut s);
+    revoke(&core, "t");
+    assert_describe_code(describe(&mut s, b'S', "sf"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "42501");
+}
+
+#[test]
+fn failed_tx_describe_statement_of_tx_registry_fetch_is_25p02() {
+    let (mut s, _core, _g) = serve("wire27-failed-describe-stmt-tx");
+    simple_ok(&mut s, "BEGIN");
+    simple_ok(
+        &mut s,
+        "DECLARE c2 CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
+    );
+    parse(&mut s, "sf", "FETCH 1 FROM c2");
+    fail_tx(&mut s);
+    assert_describe_code(describe(&mut s, b'S', "sf"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
+}
+
+#[test]
+fn failed_recoverable_describe_held_portal_then_rollback_to_resumes() {
+    let (mut s, _core, _g) = serve("wire27-failed-describe-recoverable");
+    declare_hold(&mut s, "c");
+    simple_ok(&mut s, "BEGIN");
+    simple_ok(&mut s, "SAVEPOINT sp");
+    parse_bind(&mut s, "pf", "FETCH 1 FROM c");
+    fail_tx(&mut s);
+    assert_describe_code(describe(&mut s, b'P', "pf"), "25P02");
+    simple_ok(&mut s, "ROLLBACK TO sp");
+    assert_eq!(simple_first(&mut s, "FETCH 1 FROM c"), Ok("1".into()));
+    simple_ok(&mut s, "ROLLBACK");
+}

@@ -3178,6 +3178,12 @@ impl<'e> SessionTransaction<'e> {
         Some((id, registry.is_hold(name)?))
     }
 
+    /// `name` が held 登録簿（`Idle`・`Active` で Tx 登録簿に無い名前）に在るか。`Failed`・不在は `false`。
+    /// wire の Bind が束縛の記録に使い、失敗済みの Tx では登録簿を引かずにこの記録で判別する。
+    pub fn cursor_in_held_registry(&self, name: &str) -> bool {
+        matches!(self.cursor_registry_ref(name), Some((reg, true)) if reg.contains(name))
+    }
+
     /// writer の取得時に直列化の失敗（`40001`）を検出したとき、`Active` を `Failed` へ
     /// 遷移させ、呼び出し元が返すべきエラーを返す（TASK-333・ERR-7・SQL-38・Issue #2398）。
     ///
