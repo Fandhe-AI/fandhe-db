@@ -274,6 +274,8 @@ const NOT_SCHEMA_TABLES: &[&str] = &[
     "role_bootstrap_markers",
     "role_bootstrap_privileges",
     "acl_init",
+    "oid_ledger_forward",
+    "oid_ledger_reverse",
     "default_acl_init",
     "function_deps_by_dependee",
     "function_deps_by_function",
