@@ -3961,3 +3961,5 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql/temp_oid_tests.rs` の単体（割り当て・再利用の禁止・セッション間の独立・枯渇・カタログ拒否の維持）
 - 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
 - 対象外: 永続表の DDL の台帳結線（#4376）で一時 DB に台帳の行を書かないことの確認、一時スキーマの OID（#3346）、カタログが一時表の OID を出す結線（#3345・#3346）。
+
+- #4407（失敗済みの Tx の Describe）: 失敗済みの Tx で、held 登録簿の個体へ束縛した `FETCH` の Describe(Portal) と `FETCH` の Describe(Statement)（候補）を `25P02` で拒否する。照会・再検査・閉鎖をせず `54000` も消費しない。判別は Bind 時の登録簿の記録。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4407）」。テスト: `tests/wire_proto/wire27_with_hold_portal_binding.rs`・`tests/wire27_with_hold_failed_describe_expiry.rs`。対象外: PG17 の実測（#3341）、受理の開放（#4408）、優先順位の結線（#4410）。依存・CI の変更なし。

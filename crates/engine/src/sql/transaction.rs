@@ -1097,6 +1097,14 @@ impl<'e> SessionTransaction<'e> {
         self.is_active().then_some(self.generation)
     }
 
+    /// 明示トランザクションの中（`Active` または失敗状態）にいる間だけ、そのトランザクションの世代番号を返す。
+    /// [`Self::active_generation`] は失敗状態で `None` を返すため、失敗済みの Tx で portal の束縛が同じ
+    /// Tx のものかを突き合わせる用途（Describe(Portal) の `25P02` 判定）にはこちらを使う。
+    /// `Idle` は `None`。
+    pub fn in_transaction_generation(&self) -> Option<u64> {
+        (!matches!(self.state, TxnState::Idle)).then_some(self.generation)
+    }
+
     /// 開始中のトランザクションのアクセスモード（SQL-38・Issue #1932）。`Active` のときだけ
     /// `Some`。#1934 が書き込み文の `25006` 判定に使う。
     pub fn access_mode(&self) -> Option<TxnAccessMode> {
@@ -3176,6 +3184,12 @@ impl<'e> SessionTransaction<'e> {
         let (registry, _) = self.cursor_registry_ref(name)?;
         let id = registry.cursor_id(name)?;
         Some((id, registry.is_hold(name)?))
+    }
+
+    /// `name` が held 登録簿（`Idle`・`Active` で Tx 登録簿に無い名前）に在るか。`Failed`・不在は `false`。
+    /// wire の Bind が束縛の記録に使い、失敗済みの Tx では登録簿を引かずにこの記録で判別する。
+    pub fn cursor_in_held_registry(&self, name: &str) -> bool {
+        matches!(self.cursor_registry_ref(name), Some((reg, true)) if reg.contains(name))
     }
 
     /// writer の取得時に直列化の失敗（`40001`）を検出したとき、`Active` を `Failed` へ
