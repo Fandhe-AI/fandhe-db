@@ -556,3 +556,21 @@ fn failed_recoverable_describe_held_portal_then_rollback_to_resumes() {
     assert_eq!(simple_first(&mut s, "FETCH 1 FROM c"), Ok("1".into()));
     simple_ok(&mut s, "ROLLBACK");
 }
+
+#[test]
+fn failed_tx_describe_hold_portal_promoted_across_commit_is_25p02() {
+    let (mut s, _core, _g) = serve("wire27-failed-describe-promoted");
+    simple_ok(&mut s, "BEGIN");
+    simple_ok(
+        &mut s,
+        "DECLARE c2 CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
+    );
+    parse_bind(&mut s, "pf", "FETCH 1 FROM c2");
+    // COMMIT で held 登録簿へ昇格した個体は、次の Tx が失敗していても同じ Tx の束縛とは見なさない。
+    simple_ok(&mut s, "COMMIT");
+    simple_ok(&mut s, "BEGIN");
+    fail_tx(&mut s);
+    assert_describe_code(describe(&mut s, b'P', "pf"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
+    assert_eq!(simple_first(&mut s, "FETCH 1 FROM c2"), Ok("1".into()));
+}

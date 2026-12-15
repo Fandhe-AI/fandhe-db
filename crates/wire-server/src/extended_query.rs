@@ -2053,7 +2053,7 @@ fn handle_describe_body(
             // `WITH HOLD` の個体へ束縛した `FETCH` portal は、列を返す前に個体の照合と D4 の再検査を行う。
             // 失敗済みの Tx は、held 登録簿の個体への `FETCH` を照会も閉鎖もせず `25P02` で拒否する。
             if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
-                if describe_portal_rejected_while_failed(portal, txn.active_generation()) {
+                if describe_portal_rejected_while_failed(portal, txn.in_transaction_generation()) {
                     return Err(HandlerError::Sql(
                         engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
                     ));

@@ -1097,6 +1097,14 @@ impl<'e> SessionTransaction<'e> {
         self.is_active().then_some(self.generation)
     }
 
+    /// 明示トランザクションの中（`Active` または失敗状態）にいる間だけ、そのトランザクションの世代番号を返す。
+    /// [`Self::active_generation`] は失敗状態で `None` を返すため、失敗済みの Tx で portal の束縛が同じ
+    /// Tx のものかを突き合わせる用途（Describe(Portal) の `25P02` 判定）にはこちらを使う。
+    /// `Idle` は `None`。
+    pub fn in_transaction_generation(&self) -> Option<u64> {
+        (!matches!(self.state, TxnState::Idle)).then_some(self.generation)
+    }
+
     /// 開始中のトランザクションのアクセスモード（SQL-38・Issue #1932）。`Active` のときだけ
     /// `Some`。#1934 が書き込み文の `25006` 判定に使う。
     pub fn access_mode(&self) -> Option<TxnAccessMode> {
