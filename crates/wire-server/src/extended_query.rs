@@ -36,7 +36,8 @@
 //! （トランザクション世代・カーソル個体識別子）を最初の Execute と中断保持分の再開前に突き合わせる。
 //! `COMMIT`／`ROLLBACK`（世代不一致）や `CLOSE`・同名での再 `DECLARE`（個体識別子の不一致）を挟んだ場合は
 //! 蓄積済みフレームを送出しない（`docs/design/sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節。
-//! `Fetch` 以外の文から作った portal は対象外）。
+//! `Fetch` 以外の文から作った portal は対象外）。`Idle` で持ち越した `WITH HOLD` の個体にも束縛でき（世代は
+//! `None`）、Describe(Portal)・最初の Execute・再開のたびに個体・ロール・D4 の再検査の順で照合する（#4405）。
 //!
 //! 中断中の全 portal が保持するバイト数の合計（[`crate::limits::MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`]）は
 //! 接続（セッション）全体の上限として運用する（[`PortalStore::total_suspended_bytes_excluding`]。名前付き portal は
@@ -886,8 +887,11 @@ struct CursorBinding {
     /// `SessionTransaction::cursor_id` を引くために使う（`portal.body` から
     /// 都度再解体しない）。
     cursor_name: String,
-    txn_generation: u64,
+    /// Bind 時の明示 Tx 世代（`Idle` で束縛した held の個体は `None`）。
+    txn_generation: Option<u64>,
     cursor_id: u64,
+    /// Bind 時に `WITH HOLD` の個体へ束縛したか（Describe(Portal) の個体照合・D4 再検査の対象）。
+    hold: bool,
 }
 
 impl CursorBinding {
@@ -895,7 +899,7 @@ impl CursorBinding {
     /// 中断保持分の再送出の双方が共有する照合条件（束縛なしの扱いと失敗時の状態遷移は
     /// 各呼び出し元が決める）。
     fn is_still_valid(&self, txn: &engine::sql::transaction::SessionTransaction) -> bool {
-        txn.active_generation() == Some(self.txn_generation)
+        txn.active_generation() == self.txn_generation
             && txn.cursor_id(&self.cursor_name) == Some(self.cursor_id)
     }
 }
@@ -1794,8 +1798,9 @@ enum DescribeResult {
 pub(crate) fn handle_describe<S: WireStream>(
     stream: &mut S,
     engine: &EngineCore,
+    ctx: &engine::policy::PolicyContext,
     session: &SessionState,
-    txn: &engine::sql::transaction::SessionTransaction<'_>,
+    txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     state: &mut ExtendedQueryState,
 ) -> io::Result<LoopSignal> {
     let body = match framing::read_length_prefixed_body(
@@ -1812,7 +1817,7 @@ pub(crate) fn handle_describe<S: WireStream>(
         }
     };
 
-    match handle_describe_body(engine, session, txn, state, &body) {
+    match handle_describe_body(engine, ctx, session, txn, state, &body) {
         Ok(DescribeResult::Statement(columns, param_oids)) => {
             write_describe_response(stream, &param_oids, columns)?;
             Ok(LoopSignal::Continue)
@@ -1888,10 +1893,35 @@ fn write_describe_response_portal<S: WireStream>(
     stream.flush()
 }
 
+/// Describe(Statement) の対象が持ち越した個体への `FETCH` なら、行 5 → 6 の判定を行う（失敗済みの Tx・
+/// Tx 登録簿の個体・不在は素通し。不在は後段の列の導出が `34000` にする）。
+fn recheck_held_fetch_for_describe(
+    engine: &EngineCore,
+    ctx: &engine::policy::PolicyContext,
+    session: &SessionState,
+    txn: &mut engine::sql::transaction::SessionTransaction<'_>,
+    parsed: &ParsedSql,
+) -> Result<(), HandlerError> {
+    if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
+        return Ok(());
+    }
+    if let ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { name, .. }) =
+        parsed.peel_session_route()
+    {
+        if let Some((id, true)) = txn.cursor_identity(name) {
+            engine
+                .recheck_cursor_before_use_in_txn(ctx, session, txn, name, id)
+                .map_err(HandlerError::Sql)?;
+        }
+    }
+    Ok(())
+}
+
 fn handle_describe_body(
     engine: &EngineCore,
+    ctx: &engine::policy::PolicyContext,
     session: &SessionState,
-    txn: &engine::sql::transaction::SessionTransaction<'_>,
+    txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     state: &ExtendedQueryState,
     body: &[u8],
 ) -> Result<DescribeResult, HandlerError> {
@@ -1902,6 +1932,10 @@ fn handle_describe_body(
                 .statements
                 .get(&msg.name)
                 .ok_or(HandlerError::UnknownStatement)?;
+            // 持ち越した個体への `FETCH` は、列を導く前に行 5 → 6（ロール → D4 の再検査）を掛ける。
+            if let PreparedStatement::Parsed { parsed, .. } = statement {
+                recheck_held_fetch_for_describe(engine, ctx, session, txn, parsed)?;
+            }
             let mut param_oids: Vec<i32> = Vec::new();
             let columns = match statement {
                 PreparedStatement::Empty => None,
@@ -1971,6 +2005,36 @@ fn handle_describe_body(
                 .portals
                 .get(&msg.name)
                 .ok_or(HandlerError::UnknownPortal)?;
+            // `WITH HOLD` の個体へ束縛した `FETCH` portal は、列を返す前に個体の照合と D4 の再検査を行う。
+            // 失敗済みの Tx は従来の経路のまま（新しい閉鎖を足さない）。
+            if txn.status() != engine::sql::transaction::TransactionStatus::Failed {
+                if let PortalBody::Parsed(parsed) = &portal.body {
+                    if matches!(
+                        parsed.peel_session_route(),
+                        ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
+                    ) {
+                        match &portal.cursor_binding {
+                            Some(b) if b.hold => {
+                                let (name, id) = (b.cursor_name.clone(), b.cursor_id);
+                                if !b.is_still_valid(txn) {
+                                    return Err(HandlerError::Sql(
+                                        engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
+                                    ));
+                                }
+                                engine
+                                    .recheck_cursor_before_use_in_txn(ctx, session, txn, &name, id)
+                                    .map_err(HandlerError::Sql)?;
+                            }
+                            Some(_) => {}
+                            None => {
+                                return Err(HandlerError::Sql(
+                                    engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
             Ok(DescribeResult::Portal(
                 portal.columns.clone(),
                 portal.result_formats.clone(),
@@ -2007,6 +2071,7 @@ fn validate_format_codes(codes: &[i16], target_count: usize) -> Result<(), Handl
 pub(crate) fn handle_bind<S: WireStream>(
     stream: &mut S,
     engine: &EngineCore,
+    ctx: &engine::policy::PolicyContext,
     session: &SessionState,
     txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     state: &mut ExtendedQueryState,
@@ -2025,7 +2090,7 @@ pub(crate) fn handle_bind<S: WireStream>(
         }
     };
 
-    match handle_bind_body(engine, session, txn, state, &body) {
+    match handle_bind_body(engine, ctx, session, txn, state, &body) {
         Ok(()) => {
             stream.write_all(&result_encoder::encode_bind_complete())?;
             stream.flush()?;
@@ -2040,6 +2105,7 @@ pub(crate) fn handle_bind<S: WireStream>(
 
 fn handle_bind_body(
     engine: &EngineCore,
+    ctx: &engine::policy::PolicyContext,
     session: &SessionState,
     txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     state: &mut ExtendedQueryState,
@@ -2232,6 +2298,14 @@ fn handle_bind_body(
             // WIRE-15・TASK-218: `describe_parsed_in_txn` へ切り替える
             // （`handle_describe_body` と同じ理由。`FETCH` の portal 列メタは
             // Bind 時点で開いているカーソルの列を反映する）。
+            // 持ち越した個体は、存在を漏らさないようロールと `ctx` の照合（`34000`。閉じない）を先に行う。
+            if let ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { name, .. }) =
+                parsed.peel_session_route()
+            {
+                engine
+                    .check_cursor_caller_in_txn(ctx, session, txn, name)
+                    .map_err(HandlerError::Sql)?;
+            }
             let columns = engine
                 .describe_parsed_in_txn_at(session, txn, &parsed, &point)
                 .map_err(HandlerError::Sql)?;
@@ -2485,12 +2559,12 @@ fn fetch_cursor_binding(
 ) -> Option<CursorBinding> {
     match parsed.peel_session_route() {
         ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { name, .. }) => {
-            let txn_generation = txn.active_generation()?;
-            let cursor_id = txn.cursor_id(name)?;
+            let (cursor_id, hold) = txn.cursor_identity(name)?;
             Some(CursorBinding {
                 cursor_name: name.clone(),
-                txn_generation,
+                txn_generation: txn.active_generation(),
                 cursor_id,
+                hold,
             })
         }
         _ => None,
@@ -2657,6 +2731,24 @@ fn execute_portal<'e, S: WireStream>(
                 return Err(HandlerError::Sql(
                     engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
                 ));
+            }
+            // 持ち越した個体は、位置を動かす前に D4 を再検査する（失敗時は個体を閉じ、行を送らない）。
+            let held = state
+                .portals
+                .get(portal_name)
+                .and_then(|p| p.cursor_binding.as_ref())
+                .filter(|b| b.hold)
+                .map(|b| (b.cursor_name.clone(), b.cursor_id));
+            if let Some((name, id)) = held {
+                if let Err(e) =
+                    engine.recheck_cursor_before_use_in_txn(ctx, session, txn, &name, id)
+                {
+                    if let Some(portal) = state.portals.get_mut(portal_name) {
+                        set_state(portal, PortalState::Failed, &mut *txn);
+                    }
+                    txn.fail();
+                    return Err(HandlerError::Sql(e));
+                }
             }
         }
 
@@ -3036,19 +3128,27 @@ fn execute_portal<'e, S: WireStream>(
             .cursor_binding
             .as_ref()
             .is_none_or(|b| b.is_still_valid(txn));
+        // 個体の照合（`34000`）が通った後に、持ち越した個体の D4 の再検査（ロール → 定義 → 権限 → 可視性）を行う。
+        let held_gate = match (&portal.state, &portal.cursor_binding) {
+            (PortalState::Suspended(_), Some(b)) if binding_ok => engine
+                .recheck_cursor_before_use_in_txn(ctx, session, txn, &b.cursor_name, b.cursor_id),
+            _ => Ok(()),
+        };
         match &portal.state {
             // カーソル束縛の照合（`34000`）が先。権限の再検査は束縛が有効なときだけ行う。
             PortalState::Suspended(_) if binding_ok => Some((
                 // 再送は読み取りをしない。ゲートの 1 つの時点だけに使い、すぐ手放す。
-                if session.object_privileges_enforced() {
-                    engine
-                        .open_autocommit_read_point(session, txn)
-                        .and_then(|point| {
-                            recheck_portal_read_gate(engine, session, txn, portal, &point)
-                        })
-                } else {
-                    Ok(())
-                },
+                held_gate.and_then(|()| {
+                    if session.object_privileges_enforced() {
+                        engine
+                            .open_autocommit_read_point(session, txn)
+                            .and_then(|point| {
+                                recheck_portal_read_gate(engine, session, txn, portal, &point)
+                            })
+                    } else {
+                        Ok(())
+                    }
+                }),
                 portal_committed(portal),
             )),
             _ => None,
@@ -3390,7 +3490,7 @@ mod tests {
         )
         .map_err(|_| ())
         .expect("parse 1");
-        handle_bind_body(&core, &session, &mut txn, &mut state, &bind)
+        handle_bind_body(&core, &test_ctx(), &session, &mut txn, &mut state, &bind)
             .map_err(|_| ())
             .expect("bind");
         let before = format!(
@@ -3451,7 +3551,7 @@ mod tests {
             bind.push(0);
             bind.extend_from_slice(b"s\0");
             bind.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-            handle_bind_body(&core, &session, &mut txn, &mut state, &bind)
+            handle_bind_body(&core, &test_ctx(), &session, &mut txn, &mut state, &bind)
                 .map_err(|_| ())
                 .expect("bind");
         }
@@ -3513,7 +3613,7 @@ mod tests {
             bind.push(0);
             bind.push(0);
             bind.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-            handle_bind_body(&core, &session, &mut txn, &mut state, &bind)
+            handle_bind_body(&core, &test_ctx(), &session, &mut txn, &mut state, &bind)
                 .map_err(|_| ())
                 .expect("bind");
             accepted += 1;
@@ -3605,7 +3705,7 @@ mod tests {
         bind.push(0);
         bind.extend_from_slice(b"s\0");
         bind.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-        handle_bind_body(&core, &alice, &mut txn, &mut state, &bind)
+        handle_bind_body(&core, &test_ctx(), &alice, &mut txn, &mut state, &bind)
             .map_err(|_| ())
             .expect("bind");
         let portal = state.portals.get("p").expect("portal");
@@ -4119,12 +4219,17 @@ mod tests {
         })
     }
 
+    fn test_ctx() -> engine::policy::PolicyContext {
+        engine::policy::PolicyContext::new("tenant-a").expect("valid tenant id")
+    }
+
     fn bound_portal(id: Option<u64>, state: PortalState) -> Portal {
         let mut p = portal_with_bound_bytes(0);
         p.cursor_binding = id.map(|cursor_id| CursorBinding {
             cursor_name: "c".into(),
-            txn_generation: 1,
+            txn_generation: Some(1),
             cursor_id,
+            hold: true,
         });
         p.bound_txn_generation = Some(1);
         p.state = state;

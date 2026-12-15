@@ -14099,6 +14099,45 @@ impl EngineCore {
         }
     }
 
+    /// held 登録簿の個体について、ロールと `ctx` の照合だけを行う（優先順位の表の行 5。読み取り専用で閉じない）。
+    /// 不在・Tx 登録簿の個体は `Ok`。ロールの不一致は不在と同じ `34000`。wire の Bind が使う。
+    pub fn check_cursor_caller_in_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        name: &str,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::SqlSurfaceError;
+        use crate::sql::transaction::HeldLookup;
+
+        match txn.held_cursor_lookup(name)? {
+            HeldLookup::NotHeld => Ok(()),
+            HeldLookup::HeldWithoutPremise => Err(SqlSurfaceError::CursorNoLongerValid),
+            HeldLookup::Held(premise) => {
+                crate::sql::cursor_recheck::check_caller(premise, session, ctx)
+                    .map_err(|inv| inv.into_error())
+            }
+        }
+    }
+
+    /// portal が束縛した個体 `expected_id` の使用前の判定（行 5 の個体照合 → ロール → 行 6 の D4 再検査）。
+    /// 個体が入れ替わっていれば `34000`（閉じない）。held 登録簿の個体の再検査は `FETCH` と同じ
+    /// （`42501`・`55000` で held 登録簿から閉じ、ロールの不一致は閉じない）。Tx 登録簿の個体は再検査しない。
+    pub fn recheck_cursor_before_use_in_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'_>,
+        name: &str,
+        expected_id: u64,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        if txn.cursor_id(name) != Some(expected_id) {
+            return Err(crate::sql::allowlist::SqlSurfaceError::invalid_cursor_name());
+        }
+        self.recheck_held_cursor_before_motion(ctx, session, txn, name)
+    }
+
     /// `Idle`（Tx 外）のカーソル文。`DECLARE ... WITH HOLD` は確定状態で行集合を確定して held 登録簿へ
     /// 入れ、`FETCH`／`MOVE`／`CLOSE` は held 登録簿だけを引く（不在は `34000`）。
     /// `WITHOUT HOLD` の `DECLARE` は `25P01`。
@@ -14575,7 +14614,7 @@ impl EngineCore {
                     if txn.status() == crate::sql::transaction::TransactionStatus::Failed {
                         return Err(crate::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction);
                     }
-                    match txn.cursor_columns(name) {
+                    match txn.cursor_columns(name, session) {
                         Some(columns) => Ok(Some(columns)),
                         None => Err(crate::sql::allowlist::SqlSurfaceError::invalid_cursor_name()),
                     }

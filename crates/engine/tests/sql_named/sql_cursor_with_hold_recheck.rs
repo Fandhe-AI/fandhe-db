@@ -361,3 +361,103 @@ fn bypassrls_cannot_be_granted() {
     let mut op = Conn::admin(&engine, "alice");
     assert_eq!(op.code("ALTER ROLE ra BYPASSRLS"), "42501");
 }
+
+// --- portal 束縛の入口（#4405）---
+
+const NAME_A: &str = "hc_recheck_a";
+
+impl Conn<'_> {
+    fn use_check(&mut self, expected_id: u64) -> Result<(), SqlSurfaceError> {
+        self.engine.recheck_cursor_before_use_in_txn(
+            &self.caller,
+            &self.session,
+            &mut self.txn,
+            NAME_A,
+            expected_id,
+        )
+    }
+
+    fn caller_check(&self) -> Result<(), SqlSurfaceError> {
+        self.engine
+            .check_cursor_caller_in_txn(&self.caller, &self.session, &self.txn, NAME_A)
+    }
+}
+
+#[test]
+fn cursor_identity_is_visible_while_idle_and_active_but_not_when_failed() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(&mut r, DECL_TB);
+    let (id, hold) = r.txn.cursor_identity(NAME_A).expect("idle held");
+    assert!(hold);
+    assert_eq!(r.txn.cursor_id(NAME_A), Some(id));
+    r.ok("BEGIN");
+    assert_eq!(r.txn.cursor_identity(NAME_A), Some((id, true)));
+    let _ = r.err("SELECT * FROM no_such_relation_zz");
+    assert_eq!(r.txn.cursor_id(NAME_A), None);
+}
+
+#[test]
+fn use_check_rejects_a_swapped_individual_with_34000_without_closing() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(&mut r, DECL_TB);
+    let (id, _) = r.txn.cursor_identity(NAME_A).expect("held");
+    assert!(r.use_check(id).is_ok());
+    r.ok(&format!("CLOSE {NAME_A}"));
+    declare_and_commit(&mut r, DECL_TB);
+    let err = r.use_check(id).expect_err("swapped");
+    assert_eq!(err.wire_code(), "34000");
+    assert_eq!(r.rows(FETCH_A), 1, "the new individual is untouched");
+}
+
+#[test]
+fn use_check_keeps_the_cursor_on_role_mismatch_and_closes_on_revoke() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut op = Conn::admin(&engine, "alice");
+    op.ok("GRANT rb TO ra");
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(&mut r, DECL_TB);
+    let (id, _) = r.txn.cursor_identity(NAME_A).expect("held");
+    r.ok("SET ROLE rb");
+    assert_eq!(r.use_check(id).expect_err("role").wire_code(), "34000");
+    assert_eq!(r.caller_check().expect_err("role").wire_code(), "34000");
+    r.ok("RESET ROLE");
+    assert!(r.caller_check().is_ok());
+    op.ok("REVOKE SELECT ON tb FROM ra");
+    assert!(r.caller_check().is_ok(), "the caller check never closes");
+    assert_eq!(r.use_check(id).expect_err("revoked").wire_code(), "42501");
+    assert!(r.txn.cursor_identity(NAME_A).is_none(), "closed");
+}
+
+#[test]
+fn use_check_closes_on_definition_change_with_55000() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(
+        &mut r,
+        "DECLARE hc_recheck_a CURSOR WITH HOLD FOR SELECT n FROM vb",
+    );
+    let (id, _) = r.txn.cursor_identity(NAME_A).expect("held");
+    let mut op = Conn::admin(&engine, "alice");
+    op.ok("CREATE OR REPLACE VIEW vb AS SELECT n FROM tb WHERE n > 0");
+    assert_eq!(r.use_check(id).expect_err("changed").wire_code(), "55000");
+    assert!(r.txn.cursor_identity(NAME_A).is_none());
+}
+
+#[test]
+fn use_check_skips_the_recheck_for_a_tx_registry_cursor() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut r = Conn::role(&engine, "alice", 2);
+    r.ok("BEGIN");
+    r.ok(DECL_TB);
+    let (id, _) = r.txn.cursor_identity(NAME_A).expect("tx registry");
+    let mut op = Conn::admin(&engine, "alice");
+    op.ok("REVOKE SELECT ON tb FROM ra");
+    assert!(r.use_check(id).is_ok());
+}
