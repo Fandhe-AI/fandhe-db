@@ -589,6 +589,13 @@ name = "copy_volume_bench"
 harness = false
 test = false
 
+[[bench]]
+# OID の先取りの上限の媒体比較（Issue #4375）。`BENCH_OID_DIR` にディスク上のディレクトリを渡して手動実行する。
+# harness = false / test = false は他ベンチと同一方針。依存・feature は変更しない。
+name = "oid_prefetch_medium_bench"
+harness = false
+test = false
+
 # 束ね先（`tests/<束ね先>/main.rs`）の結合テストは `test = false` で `cargo test` の既定の選択から外し、
 # CI の rust-ci の test（`cargo test --workspace --all-features`）とは別の `test-bundles` ジョブで
 # `--test <名前>` で名指しして流す（PR の CI の待ち時間の短縮。.claude/rules/github-actions.md

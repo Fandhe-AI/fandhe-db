@@ -276,6 +276,7 @@ const NOT_SCHEMA_TABLES: &[&str] = &[
     "acl_init",
     "oid_ledger_forward",
     "oid_ledger_reverse",
+    "oid_ledger_scope",
     "default_acl_init",
     "function_deps_by_dependee",
     "function_deps_by_function",
