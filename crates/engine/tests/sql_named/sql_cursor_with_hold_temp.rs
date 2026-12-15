@@ -1,7 +1,7 @@
 //! 一時表を含む `DECLARE ... WITH HOLD` の拒否（`0A000`）と、持ち越した後に同名の一時表を作っても
 //! カーソルの行と照合が変わらないことの結合テスト（WIRE-27・TASK-347。設計記録: `docs/design/sql-cursor-with-hold.md`）。
 //!
-//! 受理は `accept_with_hold_cursors_for_tests` で開けた engine だけで通る（本番では閉じている）。
+//! 既定の engine で受理する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -72,8 +72,7 @@ impl<'e> Conn<'e> {
 fn new_core() -> (EngineCore, CleanupGuard) {
     let path = unique_db_path("sql-cursor-with-hold-temp");
     let storage = Storage::open(&path).expect("open storage");
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .accept_with_hold_cursors_for_tests();
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
     let mut op = Conn::new(&core);
     op.ok("CREATE TABLE tb (n INTEGER)");
     for i in 1..=3 {

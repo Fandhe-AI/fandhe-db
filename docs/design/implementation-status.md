@@ -3963,3 +3963,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql/temp_oid_tests.rs` の単体（割り当て・再利用の禁止・セッション間の独立・枯渇・カタログ拒否の維持）
 - 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
 - 対象外: 永続表の DDL の台帳結線（#4376）で一時 DB に台帳の行を書かないことの確認、一時スキーマの OID（#3346）、カタログが一時表の OID を出す結線（#3345・#3346）。
+
+## Issue #4408（WITH HOLD の宣言の受理を開放する。WIRE-27・WIRE-15、TASK-347・TASK-348 のポインタ）
+
+- 変更: 試験用の入口 `EngineCore::accept_with_hold_cursors_for_tests` とフラグを取り除き、`DECLARE ... WITH HOLD` と `CLOSE ALL` を既定で受理する。`BINARY`・一時表・行ロック句つきは拒否のまま
+- 設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4408）」・`docs/design/sql-cursor.md`
+- テスト: 拒否を固定していたテストを受理の固定へ更新（engine の `sql_named`・`sql/cursor.rs`、wire の `wire15_cursor.rs`）。未対応の形の fail-closed の固定を追加
+- 依存・CI の変更: なし
+- 対象外: #4409・#4410・#4411・#4412・#3341・#3545

@@ -1,7 +1,7 @@
 //! 中断 portal を手放すときの個体の閉鎖・未送信行の印・動いた個体の記録の結合テスト
 //! （WIRE-27・TASK-347・TASK-348。設計記録: `docs/design/sql-cursor-with-hold.md`）。
 //!
-//! 受理は `accept_with_hold_cursors_for_tests` で開けた engine だけで通る（本番では閉じている）。
+//! 既定の engine で受理する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -16,7 +16,7 @@ use temp_db::{unique_db_path, CleanupGuard};
 
 const SELECT_ALL: &str = "SELECT id FROM documents LIMIT 100";
 
-fn new_core(open: bool) -> (EngineCore, std::path::PathBuf) {
+fn new_core() -> (EngineCore, std::path::PathBuf) {
     use engine::catalog::{ColumnDef, ColumnType, TableSchema};
     let path = unique_db_path("sql-cursor-with-hold-abandon");
     let storage = Storage::open(&path).expect("open storage");
@@ -30,14 +30,7 @@ fn new_core(open: bool) -> (EngineCore, std::path::PathBuf) {
         ))
         .expect("create table");
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
-    (
-        if open {
-            core.accept_with_hold_cursors_for_tests()
-        } else {
-            core
-        },
-        path,
-    )
+    (core, path)
 }
 
 fn ctx(tenant: &str) -> PolicyContext {
@@ -106,7 +99,7 @@ fn held_conn<'e>(engine: &'e EngineCore) -> Conn<'e> {
 
 #[test]
 fn close_before_commit_is_not_carried_over() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let mut c = held_conn(&engine);
     c.ok("BEGIN");
@@ -119,7 +112,7 @@ fn close_before_commit_is_not_carried_over() {
 
 #[test]
 fn close_after_commit_closes_held_instance_only() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let mut c = held_conn(&engine);
     c.ok("BEGIN");
@@ -134,7 +127,7 @@ fn close_after_commit_closes_held_instance_only() {
 
 #[test]
 fn without_hold_is_not_closed_by_id() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let mut c = held_conn(&engine);
     c.ok("BEGIN");
@@ -146,7 +139,7 @@ fn without_hold_is_not_closed_by_id() {
 
 #[test]
 fn close_in_failed_txn_reaches_held_registry_and_survives_rollback() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let mut c = held_conn(&engine);
     c.ok("BEGIN");
@@ -163,7 +156,7 @@ fn close_in_failed_txn_reaches_held_registry_and_survives_rollback() {
 
 #[test]
 fn pending_mark_rejects_fetch_and_move_with_55000_without_moving() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let mut c = held_conn(&engine);
     c.ok("BEGIN");
@@ -183,7 +176,7 @@ fn pending_mark_rejects_fetch_and_move_with_55000_without_moving() {
 
 #[test]
 fn cursor_motion_is_recorded_only_on_success() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let mut c = held_conn(&engine);
     c.ok("BEGIN");

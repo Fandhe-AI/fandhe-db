@@ -1,7 +1,7 @@
 //! 持ち越したカーソル（`WITH HOLD`）の `FETCH`／`MOVE` ごとの D4 再検査の結合テスト
 //! （WIRE-27・RLS-7・SQL-40。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4402）」）。
 //!
-//! 受理は `accept_with_hold_cursors_for_tests` で開けた engine だけで通る（本番では閉じている）。
+//! 既定の engine で受理する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -96,8 +96,7 @@ impl<'e> Conn<'e> {
 fn new_core() -> (EngineCore, CleanupGuard) {
     let path = unique_db_path("sql-cursor-with-hold-recheck");
     let storage = Storage::open(&path).expect("open storage");
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .accept_with_hold_cursors_for_tests();
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
     (core, CleanupGuard(path))
 }
 

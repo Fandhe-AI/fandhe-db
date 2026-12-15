@@ -48,10 +48,10 @@ fn serve(label: &str) -> (TcpStream, Arc<EngineCore>, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path(label);
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
-    let core = Arc::new(
-        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-            .accept_with_hold_cursors_for_tests(),
-    );
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
     let mut op = SessionState::default();
     op.allow_ddl();
     for sql in [

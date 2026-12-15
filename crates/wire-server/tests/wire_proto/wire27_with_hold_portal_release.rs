@@ -39,7 +39,7 @@ fn new_core() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
         core.execute_sql_in_session(&ctx, &mut session, &sql)
             .expect("seed");
     }
-    (Arc::new(core.accept_with_hold_cursors_for_tests()), guard)
+    (Arc::new(core), guard)
 }
 
 fn cstr_body(parts: &[&str], tail: &[u8]) -> Vec<u8> {

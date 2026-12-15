@@ -50,12 +50,12 @@ fn serve(label: &str, max_duration: Duration) -> (TcpStream, temp_db::CleanupGua
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
     let core = Arc::new(
-        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-            .with_transaction_limits(TransactionLimits {
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider)).with_transaction_limits(
+            TransactionLimits {
                 max_duration,
                 max_statements: 1_000,
-            })
-            .accept_with_hold_cursors_for_tests(),
+            },
+        ),
     );
     let mut op = SessionState::default();
     op.allow_ddl();
