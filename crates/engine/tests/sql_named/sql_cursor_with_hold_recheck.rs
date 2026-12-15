@@ -211,6 +211,23 @@ fn role_mismatch_is_34000_same_as_absent_and_keeps_cursor() {
 }
 
 #[test]
+fn close_by_other_role_is_34000_and_keeps_cursor() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut op = Conn::admin(&engine, "alice");
+    op.ok("GRANT rb TO ra");
+    op.ok("GRANT SELECT ON tb TO rb");
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(&mut r, DECL_TB);
+    r.ok("SET ROLE rb");
+    assert_eq!(r.code("CLOSE hc_recheck_a"), "34000");
+    r.ok("RESET ROLE");
+    assert_eq!(r.rows(FETCH_A), 1);
+    r.ok("CLOSE hc_recheck_a");
+    assert_eq!(r.code(FETCH_A), "34000");
+}
+
+#[test]
 fn switched_role_membership_revoke_is_42501() {
     let (engine, _g) = new_core();
     world(&engine);

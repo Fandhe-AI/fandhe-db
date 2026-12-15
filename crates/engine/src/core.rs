@@ -14043,12 +14043,34 @@ impl EngineCore {
                 Ok(crate::sql::SqlOutcome::Move(moved))
             }
             CursorStatement::Close { name } => {
+                self.check_held_cursor_caller_before_close(ctx, session, txn, name)?;
                 txn.close_cursor(name)?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
             }
             CursorStatement::CloseAll => {
                 txn.close_all_cursors()?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
+            }
+        }
+    }
+
+    /// `CLOSE <name>` の前に、held 登録簿の個体の宣言時ロール・`PolicyContext` と呼び出し元の照合だけを行う。
+    /// 不一致は不在と同じ `34000` で、個体は閉じない。不在・Tx 登録簿の個体・前提を持たない個体は素通し
+    /// （前提を持たない個体は閉じられる側に倒す）。
+    fn check_held_cursor_caller_before_close(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        name: &str,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::transaction::HeldLookup;
+
+        match txn.held_cursor_lookup(name)? {
+            HeldLookup::NotHeld | HeldLookup::HeldWithoutPremise => Ok(()),
+            HeldLookup::Held(premise) => {
+                crate::sql::cursor_recheck::check_caller(premise, session, ctx)
+                    .map_err(|inv| inv.into_error())
             }
         }
     }
@@ -14167,6 +14189,7 @@ impl EngineCore {
                 Ok(crate::sql::SqlOutcome::Move(moved))
             }
             CursorStatement::Close { name } => {
+                self.check_held_cursor_caller_before_close(ctx, session, txn, name)?;
                 txn.close_cursor(name)?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
             }
