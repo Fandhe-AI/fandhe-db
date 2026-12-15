@@ -175,7 +175,7 @@ D4 と D7 は Tx 登録簿の個体を再検査しない側に揃える）。状
 **未決事項（Describe(Statement)）**: 失敗済みの Tx で、`FETCH` の文が held 登録簿の個体を指す場合の Describe(Statement) には、
 Portal と同じ衝突がある（D7 は D4 の再検査を掛けるが、explicit-transaction.md は副作用なしで受理すると定める）。オーナーの決定は
 Portal だけを名指ししている。候補は Portal と同じ `25P02`（fail-closed・副作用なし）で、オーナーの承認は得ていない。#3340 は決定を
-待つか、候補の側で実装して決定が変われば直す。#4407 は候補の側で実装した。決定が変わったときに直す箇所は 3 つ:
+待つか、候補の側で実装して決定が変われば直す。失敗済みの Tx の `FETCH` の Describe(Statement) を `25P02` にする挙動は engine に #4407 以前からあり（Execute と同じ扱い）、#4407 は wire の早期ゲートで照会・再検査より前に同じ結果へ固定した。失敗済みの Tx では held 登録簿と Tx 登録簿を判別できないため、held の個体だけへの限定はできない。決定が変わったときに直す箇所は 3 つ:
 wire の `describe_statement_rejected_while_failed`（Statement の腕の早期ゲート）、engine の `describe_parsed_in_txn_unscrubbed_at` の
 `Failed` の判定（多層防御）、試験（`wire27_with_hold_portal_binding.rs` の `failed_tx_describe_statement_*`・
 `wire27_with_hold_failed_describe_expiry.rs`）。
