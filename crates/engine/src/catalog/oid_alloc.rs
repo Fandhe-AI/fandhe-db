@@ -242,11 +242,14 @@ pub(crate) fn ensure_oid_headroom(
     if alloc.snapshot(scope).is_some_and(|st| enough(&st)) {
         return Ok(());
     }
-    let txn = storage.begin_write_txn().map_err(|e| match e {
+    let mut txn = storage.begin_write_txn().map_err(|e| match e {
         StorageError::WriteLockTimeout => OidAllocError::LockNotAvailable,
         StorageError::WriteTxnHeldByCurrentSession => OidAllocError::Unavailable,
         _ => OidAllocError::Storage,
     })?;
+    // 同期なしの構成でも、払い出し前に上限を同期永続化する（強制終了で上限を失うと OID を再利用するため）。
+    txn.set_durability(redb::Durability::Immediate)
+        .map_err(|_| OidAllocError::Storage)?;
     // writer を持つ間は他の払い出し・先取りが走らないため、ここで読んだ状態は commit まで変わらない。
     let mut st = alloc.snapshot(scope).unwrap_or_else(ScopeState::unloaded);
     {
@@ -286,9 +289,9 @@ pub(crate) fn ensure_oid_headroom(
         st.ceiling = new_ceiling;
         st.pending_demand = 0;
     }
-    crate::recovery::commit_boundary::commit_cleanup(storage, txn)
+    // メモリの上限の反映は commit 後・writer 解放前に行う（解放後だと他 txn の払い出しを古い値で上書きする）。
+    crate::recovery::commit_boundary::commit_cleanup_then(storage, txn, || alloc.store(scope, st))
         .map_err(|_| OidAllocError::Storage)?;
-    alloc.store(scope, st);
     Ok(())
 }
 

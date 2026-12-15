@@ -441,6 +441,16 @@ pub(crate) fn commit_cleanup(
     storage: &storage::Storage,
     write_txn: impl storage::CommitTxn,
 ) -> StorageResult<()> {
+    commit_cleanup_then(storage, write_txn, || {})
+}
+
+/// [`commit_cleanup`] に、commit 成功後・書き込みゲートの permit 解放前に 1 回だけ呼ぶ `after` を足したもの。
+/// commit 後のメモリ状態の反映を、他の書き込みが入る前に終えるために使う（`after` は panic・失敗させない）。
+pub(crate) fn commit_cleanup_then(
+    storage: &storage::Storage,
+    write_txn: impl storage::CommitTxn,
+    after: impl FnOnce(),
+) -> StorageResult<()> {
     let parts = write_txn.split_for_commit();
     if parts
         .capture
@@ -450,7 +460,10 @@ pub(crate) fn commit_cleanup(
         return commit_and_finish_parts(
             parts,
             (),
-            |()| PostCommitResult::Ok,
+            |()| {
+                after();
+                PostCommitResult::Ok
+            },
             |g_c| storage.note_cache_neutral_generation(g_c),
         )
         .map(|((), _)| ());
@@ -463,7 +476,10 @@ pub(crate) fn commit_cleanup(
     commit_and_finish_with(
         write_txn,
         (),
-        |()| PostCommitResult::Ok,
+        |()| {
+            after();
+            PostCommitResult::Ok
+        },
         |_| Ok(()),
         storage::commit_prepared_write_txn,
     )
