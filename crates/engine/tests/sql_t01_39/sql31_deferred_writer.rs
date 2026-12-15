@@ -92,7 +92,7 @@ fn writes_after_first_write_are_serialized_until_rollback() {
 
 /// DDL は `0A000` で拒否され、その間も別セッションの書き込みは成功する（writer を取らない）。
 #[test]
-// tracked: #3703
+// intentional: docs/design/temp-table.md
 fn rejected_ddl_does_not_hold_the_writer() {
     let (core, _g) = new_core("sql31-deferred-ddl");
     let caller = ctx("tenant-a");
@@ -101,14 +101,14 @@ fn rejected_ddl_does_not_hold_the_writer() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    // 表・索引の DDL は writer を取る（SQL-80・Issue #3313）。未対応の DDL（`DROP MATERIALIZED VIEW`。受け皿 #3703）は
+    // 表・索引の DDL は writer を取る（SQL-80・Issue #3313）。一時表の DDL（`CREATE TEMP TABLE`）は
     // writer を取る前に拒否される。
     let err = core
         .execute_sql_in_txn(
             &caller,
             &mut session,
             &mut txn,
-            "DROP MATERIALIZED VIEW IF EXISTS pinned_mv9",
+            "CREATE TEMP TABLE pinned_tmp9 (a BIGINT)",
         )
         .expect_err("DDL is rejected");
     assert_eq!(err.wire_code(), "0A000");

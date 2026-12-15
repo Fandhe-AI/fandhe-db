@@ -19834,7 +19834,7 @@ pub(crate) fn relation_or_sequence_exists_in<R: crate::storage::read_source::Rea
 impl Storage {
     /// `DROP TABLE ... CASCADE` の依存の閉包に matview が入るかを共有 write txn 上で読み取る（Issue #3746）。
     /// Tx 内の SCHEMA 配下の `DROP TABLE` が、matview を道連れにする形を何も書く前に拒否するための読み取り専用の窓口
-    /// （`txn_ddl.rs` の `DropTable` の腕が呼ぶ。matview の道連れは Tx 内の matview DDL の受理（#3703）まで先取りしない）。
+    /// （`txn_ddl.rs` の `DropTable` の腕が呼ぶ。matview の道連れが包含の認可（`42501`）の対象かを判定する）。
     /// 対象の解決は本体（`drop_tables_collecting_sequences` の Phase 1）と同じ順序・同じ誤りで行い、
     /// 種別違いは `WrongObjectKind`（`42809`）、`IF EXISTS` なしの不在は `TableNotFound`（`42P01`）で返す
     /// （matview の事前拒否の `0A000` が autocommit と同じ SQLSTATE を隠さないため）。`IF EXISTS` の不在だけを読み飛ばす。
@@ -19891,7 +19891,7 @@ impl Storage {
 
     /// `DROP VIEW ... CASCADE` の依存の閉包に matview が入るかを共有 write txn 上で読み取る（Issue #4020）。
     /// Tx 内の SCHEMA 配下の `DROP VIEW` が、matview を道連れにする形を何も書く前に拒否するための読み取り専用の窓口
-    /// （`txn_ddl.rs` の `recheck_drop_view_schema_in_write_txn` が呼ぶ。matview の道連れは #3703 が未決のため先取りしない）。
+    /// （`txn_ddl.rs` の `recheck_drop_view_schema_in_write_txn` が呼ぶ。matview の道連れが包含の認可（`42501`）の対象かを判定する）。
     /// 対象の解決は本体（`drop_view_with_behavior_in_txn`）と同じ順序・同じ誤りで行い、種別違いは `WrongObjectKind`
     /// （`42809`）、`IF EXISTS` なしの不在は `ViewNotFound`（`42P01`）、標準形の関数の依存は `2BP01` を先に返す
     /// （事前拒否の `0A000` が autocommit と同じ SQLSTATE を隠さないため）。`IF EXISTS` の不在は偽。依存を正確に検証

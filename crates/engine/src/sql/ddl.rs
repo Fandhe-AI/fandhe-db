@@ -4299,6 +4299,7 @@ pub(crate) fn map_refresh_matview_error(e: CatalogError) -> SqlSurfaceError {
         CatalogError::Invalid(_) => SqlSurfaceError::feature_not_supported(
             "materialized view definition or data cannot be stored",
         ),
+        CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),
@@ -4418,6 +4419,26 @@ pub(crate) fn execute_drop_materialized_view(
     })
 }
 
+/// `DROP MATERIALIZED VIEW` を共有 write txn の中で実行する（Issue #3703）。commit はしない。
+/// 確認点は文の期限・切断を確認する。写像は autocommit と同じ [`map_drop_matview_error`]。
+pub(crate) fn execute_drop_materialized_view_in_txn(
+    write_txn: &redb::WriteTransaction,
+    validated: &ValidatedDropMaterializedView,
+) -> Result<DropMaterializedViewOutcome, SqlSurfaceError> {
+    let report = crate::catalog::materialized::drop_materialized_views_in_txn(
+        write_txn,
+        validated.names(),
+        validated.if_exists(),
+        validated.behavior(),
+        true,
+    )
+    .map_err(map_drop_matview_error)?;
+    Ok(DropMaterializedViewOutcome {
+        skipped: report.dropped == 0,
+        cascaded: report.cascaded,
+    })
+}
+
 /// `Storage::drop_materialized_views` の [`CatalogError`] を SQL 表層の契約へ写像する
 /// （対象不存在 `42P01`、表・ビュー・索引名を指定 `42809`、依存が残存 `2BP01`、書き込みゲート
 /// 待機の超過 `55P03`）。文言に他テナントの情報・内部詳細を含めない。
@@ -4433,6 +4454,7 @@ pub(crate) fn map_drop_matview_error(e: CatalogError) -> SqlSurfaceError {
             SqlSurfaceError::unsupported("malformed relation reference in DROP MATERIALIZED VIEW")
         }
         CatalogError::ViewLimitExceeded(detail) => SqlSurfaceError::PayloadTooLarge { detail },
+        CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),
@@ -5532,18 +5554,18 @@ pub(crate) fn execute_alter_schema_in_txn(
 }
 
 /// `DROP SCHEMA`（`CASCADE` あり・なし）を共有 write txn の中で実行する（Issue #3315・#3554）。
-/// 戻り値は [`TxnDropSchema`]。`CASCADE` は配下・依存の matview があれば何も書かずに
-/// [`TxnDropSchema::MatviewBlocked`] を返す（呼び出し側が `0A000` にする）。
+/// 戻り値は [`TxnDropSchema`]。`CASCADE` は `matviews` が `Drop` なら配下・依存の matview も同じ txn で消す
+/// （掃除要求だけを書く）。`Reject` で matview に届くときは何も書かずに、包含の認可の拒否（`42501`）を返す
+/// （呼び出し側は、実行者が注入された全文脈を包含しない構成でだけ `Reject` を渡す。所有者・権限の検査が先）。
 pub(crate) fn execute_drop_schema_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
     validated: &ValidatedDropSchema,
     gate: OwnerGate,
+    matviews: crate::catalog::namespace::MatviewCascade,
 ) -> Result<TxnDropSchema, SqlSurfaceError> {
-    use crate::catalog::namespace::{
-        CascadeMode, DropSchemaCascade, DropSchemaResult, MatviewCascade,
-    };
+    use crate::catalog::namespace::{CascadeMode, DropSchemaCascade, DropSchemaResult};
     if validated.cascade {
         return match storage
             .drop_schema_cascade_gated_in_txn(
@@ -5554,18 +5576,18 @@ pub(crate) fn execute_drop_schema_in_txn(
                 gate,
                 // 共有 write txn の走査・掃除は文の期限・切断を確認する（Issue #3707）。
                 CascadeMode {
-                    matviews: MatviewCascade::Reject,
+                    matviews,
                     interruptible: true,
                 },
             )
             .map_err(|e| map_schema_error(e, "DROP SCHEMA failed"))?
         {
+            DropSchemaCascade::MatviewBlocked => Err(SqlSurfaceError::InsufficientPrivilege),
             DropSchemaCascade::Dropped { sequence_ids } => Ok(TxnDropSchema::Dropped {
                 sequence_ids,
                 functions_touched: true,
             }),
             DropSchemaCascade::NotFoundSkipped => Ok(TxnDropSchema::Skipped),
-            DropSchemaCascade::MatviewBlocked => Ok(TxnDropSchema::MatviewBlocked),
         };
     }
     let result = crate::catalog::namespace::drop_schema_gated_in_txn(
@@ -5595,8 +5617,6 @@ pub(crate) enum TxnDropSchema {
     },
     /// `IF EXISTS` で不在の no-op。
     Skipped,
-    /// matview があるため何も書かずに止めた（`CASCADE`。受け皿は #3555）。
-    MatviewBlocked,
 }
 
 /// Tx 内 `CREATE TYPE` の事前検査（Issue #3315）。ラベル数の上限と予約名・ラベルの検証だけを行い何も書かない。

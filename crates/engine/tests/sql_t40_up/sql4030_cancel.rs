@@ -109,7 +109,7 @@ fn drop_table_mixed_cancellation_leaves_no_partial_effect() {
 fn drop_table_cascade_cancellation_leaves_no_partial_effect() {
     check_form_with(
         "drop_table_cascade",
-        [(114, 2), (114, 2), (132, 2), (132, 2)],
+        [(111, 2), (111, 2), (129, 2), (129, 2)],
         true,
     );
 }

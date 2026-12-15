@@ -8,12 +8,11 @@
 //!
 //! 読み手は 4 つ: alice（Public+Private）・alice（Public のみ）・bob・carol。値は件数でなく集合の完全一致で照合し、
 //! Public 行は全テナント共有のため bp も alice の 2 文脈に出る（private 行は出ない）。実体化の対象外の bob・carol は常に固定の `55000` で、行・巻き戻した値が応答の文言にも現れないことを確かめる。
-//! Tx 内の `REFRESH` は未受理のため、`REFRESH` は世代の再利用後の autocommit で固定する（受け皿 #3533）。
 //!
 //! Issue #3704 で残りの形へ広げた。T5 は Tx 内の INSERT の後の CREATE（基底表と matview の世代が両方戻る）、
 //! T6 は別テナントを含む注入構成（Tx 内の CREATE は固定の `42501` で拒否されるため、基底表の INSERT と
 //! 確定済み matview への索引 DDL の世代で再利用を固定する）、T7 は集計形（行全体で照合する）。
-//! REFRESH の ROLLBACK 後の形は Tx 内の REFRESH の受理後に足す（受け皿 #3703）。
+//! T8 は Tx 内の REFRESH の ROLLBACK／`ROLLBACK TO` 後の形（Issue #3703）。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
@@ -651,5 +650,56 @@ fn aggregate_matview_rolled_back_then_recreated_reads_only_the_new_counts() {
             "[Numeric(Decimal { unscaled: 2, scale: 0 })]".to_string()
         ]),
         "{sums:?}"
+    );
+}
+
+/// T8: Tx 内の REFRESH を ROLLBACK／`ROLLBACK TO` した後、世代の番号が再利用されても、巻き戻した REFRESH の内容
+/// （同じ Tx の INSERT の行 a9・a8）が 4 つの読み手のどれにも現れない。続く autocommit の REFRESH は新しい内容だけを読む。
+#[test]
+fn refresh_rolled_back_then_reads_only_committed_content() {
+    let (core, _g) = new_core("s80-mv-genreuse-t8");
+    auto_ok(
+        &core,
+        "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
+    );
+    let base = (t(&["a1", "ap", "bp"]), t(&["ap", "bp"]));
+    expect(&core, "SELECT body FROM mv", base.0.clone(), base.1.clone());
+
+    run_tx(
+        &core,
+        &[
+            "BEGIN",
+            &insert_sql(20, "a9"),
+            "REFRESH MATERIALIZED VIEW mv",
+            "ROLLBACK",
+        ],
+    );
+    expect(&core, "SELECT body FROM mv", base.0.clone(), base.1.clone());
+    warm(&core);
+
+    // 巻き戻した番号が再利用される commit の後の REFRESH は、新しい内容だけを読む。
+    auto_ok(&core, &insert_sql(10, "a2"));
+    auto_ok(&core, "REFRESH MATERIALIZED VIEW mv");
+    let now = (t(&["a1", "a2", "ap", "bp"]), t(&["ap", "bp"]));
+    expect(&core, "SELECT body FROM mv", now.0.clone(), now.1.clone());
+
+    run_tx(
+        &core,
+        &[
+            "BEGIN",
+            &insert_sql(21, "a8"),
+            "SAVEPOINT s",
+            "REFRESH MATERIALIZED VIEW mv",
+            "ROLLBACK TO s",
+            "COMMIT",
+        ],
+    );
+    expect(&core, "SELECT body FROM mv", now.0.clone(), now.1.clone());
+    auto_ok(&core, "REFRESH MATERIALIZED VIEW mv");
+    expect(
+        &core,
+        "SELECT body FROM mv",
+        t(&["a1", "a2", "a8", "ap", "bp"]),
+        t(&["ap", "bp"]),
     );
 }

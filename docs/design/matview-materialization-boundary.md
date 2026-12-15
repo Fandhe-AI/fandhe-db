@@ -200,14 +200,14 @@
 - 見え方の変化（3.2 の帰結。ID は TABLE-42・SQL-80 のポインタのみ）: 同じ Tx で CREATE の後に DML を行って COMMIT すると、実行者の文脈は CREATE 時点の内容を持ち、他文脈は COMMIT 後のジョブ時点の内容を持つ（autocommit の他文脈が他セッションの commit 後の内容を持つのと同じ性質）。spec 側の実体化の時点の項の改訂の要否は、9 節の既存の項目に含める。
 - 既存の固定テストの更新（アサーションは弱めていない）: COMMIT 直後の Public のみの文脈の読み取りは `55000`（`intentional:` 注記つき）、ジョブを流しきった後は従来の内容。`sql80_txn_matview_dml_midstate` の COMMIT のテストは、他文脈の期待値を「ジョブ時点の基底表の内容」へ更新した（改名）。Tx の確認点の数は、他文脈の走査の確認が無くなったため 1 行あたり 5 から 4 になり、`CHECKS_PER_ROW`・`total > 4 * 1100` へ更新した（変換区間の確認を外すと 3 になり、下限を下回る）。
 - 新設テスト: `core/txn_matview_create_boundary_tests.rs`（COMMIT 前後のキュー・ROLLBACK・`ROLLBACK TO` の水位・暗黙 Tx・commit 失敗・no-op）、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナントと包含構成と確認点の比較、wire-server の `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx。`table_generation_bump_coverage` の許可リストの行番号を追従した。
-- 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は `42501` に据え置くと決定（#3632。2026-12-13。下の決定の小節）、Tx 内の REFRESH・DROP は #3703、`REFRESH ... WITH NO DATA` は #3948（実装済み。3.8 の記録）、外れた文脈の起動時の回収は #3950。
+- 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は `42501` に据え置くと決定（#3632。2026-12-13。下の決定の小節）、Tx 内の REFRESH・DROP は #3703（実装済み）、`REFRESH ... WITH NO DATA` は #3948（実装済み。3.8 の記録）、外れた文脈の起動時の回収は #3950。
 
 #### 包含しない構成の Tx 内の CREATE の扱い（決定。#3632。2026-12-13）
 
 - 拒否する形: 実行者が注入された全文脈を包含しない構成（複数テナント構成）での、明示 Tx・暗黙 Tx 内の `CREATE MATERIALIZED VIEW` の全形（`WITH DATA`・`WITH NO DATA`・`IF NOT EXISTS`・列別名・存在する名前・しない名前）。
 - SQLSTATE と判定位置: 固定文言の `42501`。名前の存在判定（`IF NOT EXISTS` の no-op を含む）・走査・カタログ変更の前で拒否する。明示 Tx では writer の取得より前に拒否する。暗黙 Tx は開始時に writer を取る既存の契約のため、writer の競合時は `55P03` が先に出る。`55P03` は writer の使用状況だけに依存し、対象の有無に依存しない。
 - 決定: 包含の関門を緩めず、据え置く。理由は fail-closed の維持。判定は注入集合と実行者の値だけで決まり、名前・データに依存しない。関門を緩めると、Tx の期限・取り消しの中で他テナントの文脈を扱う経路を開く。
-- autocommit: 分離した実行境界のまま。実行者の文脈だけを同期で評価し、他文脈は印とジョブで扱う（3.1 の記録）。Tx 内の REFRESH・DROP は `0A000` のままで、受け皿は #3703。
+- autocommit: 分離した実行境界のまま。実行者の文脈だけを同期で評価し、他文脈は印とジョブで扱う（3.1 の記録）。Tx 内の REFRESH・DROP は #3703 で受理した（包含しない構成は同じ固定の `42501`）。
 - 固定しているテスト: wire-server の `wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transaction`・`wire_implicit_transaction_takes_the_writer_before_the_inclusion_rejection`、engine の `txn_create_is_refused_with_the_same_message_in_every_world`。
 
 ### 3.8 `WITH NO DATA` と待ちの失効
@@ -453,15 +453,15 @@
 | ---- | ----------- | ---------------------- | ------------ |
 | CREATE（全文脈を包含する構成） | 受理 | `sql80_txn_matview_ddl.rs`（`table_rls/`）の CREATE 系 | 決定どおり（包含の認可。#3629） |
 | CREATE（包含しない構成） | `42501` | 同上 | 決定どおり |
-| REFRESH | `0A000` | `refresh_and_drop_are_not_accepted_inside_a_transaction` | 決定どおり |
-| DROP MATERIALIZED VIEW（単独） | `0A000` | 同上 | 決定どおり |
+| REFRESH | 受理（#3703。包含しない構成は `42501`） | `refresh_commits_and_rolls_back_in_a_transaction`・`refresh_and_drop_are_rejected_without_inclusion` | 7 節の順で受理 |
+| DROP MATERIALIZED VIEW（単独） | 受理（#3703。包含しない構成は `42501`） | `drop_commits_and_rolls_back_in_a_transaction`・同上 | 7 節の順で受理 |
 | 確定済み matview への UNIQUE 索引 | 受理 | `unique_index_on_a_populated_matview_runs_inside_a_transaction` | **食い違い**（訂正で現状のまま。#3865 で観測経路を解消・#3866 で固定） |
 | 同じ Tx で作った matview への UNIQUE 索引 | 受理 | `ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table` の unique index の行 | **食い違い**（訂正で現状のまま。#3865 で観測経路を解消・#3866 で固定） |
 | `DROP TABLE ... CASCADE`（public。同じ Tx で作った matview） | 受理（matview も消える） | 同上の drop base CASCADE の行 | **食い違い** |
 | `DROP TABLE ... CASCADE`（public。確定済み matview） | 受理（matview も消える） | `sql80_txn_matview_ddl.rs`（`table_rls/`）の `drop_base_table_cascade_in_a_transaction_removes_a_committed_matview` | **食い違い** |
 | `DROP VIEW ... CASCADE`（matview を連鎖） | DROP 自身は受理。後続の読み取りは `0A000` | `cascade_removing_matview_stays_strict` | **食い違い** |
-| SCHEMA 配下の `DROP TABLE ... CASCADE` | `0A000`（何も書かない） | `cascade_reaching_a_matview_is_rejected_without_writes` | 決定どおり |
-| `DROP SCHEMA ... CASCADE`（matview を含む） | `0A000`（何も書かない） | `drop_schema_cascade_with_a_materialized_view_is_rejected_and_drops_nothing` | 決定どおり |
+| SCHEMA 配下の `DROP TABLE ... CASCADE` | 受理（#3703） | `cascade_reaching_a_matview_commits_and_rolls_back` | 7 節の順で受理 |
+| `DROP SCHEMA ... CASCADE`（matview を含む） | 受理（#3703） | `drop_schema_cascade_with_a_materialized_view_commits_and_rolls_back` | 7 節の順で受理 |
 
 「コードの読み取りのみ」だったセルは、11 節の 9（#3951）で固定テストにした。
 
@@ -481,9 +481,9 @@
 Issue #3703 の手順へ次の順で接続する。
 
 1. 境界（印とジョブ。11 節の 1〜3）
-2. REFRESH（11 節の 4）
-3. DROP MATERIALIZED VIEW
-4. `DROP SCHEMA ... CASCADE`
+2. REFRESH（11 節の 4。実装済み。#3703）
+3. DROP MATERIALIZED VIEW（実装済み。#3703）
+4. `DROP SCHEMA ... CASCADE`（実装済み。#3703）
 5. 閉じた経路（6.1 で閉じた場合）の再開放
 
 - 受理を広げるたびに、`rejection-pin-annotation.md` の D1・D10 に従い `tracked:` の注記を付け替える
@@ -613,3 +613,9 @@ Issue #3703 の手順へ次の順で接続する。
 - 差: 行を足したあとの REFRESH。PG17 は REFRESH したセッションの TimeZone を束縛に使わず、CREATE 時の TimeZone で固定する（UTC で CREATE した mv を Tokyo で REFRESH しても `x-1`・`x-2`）。本リポは REFRESH を実行した文脈を実行者の TimeZone で束縛し直す（`x-0`・`x-1`・`x-2`）。#4313 の受入基準の前提（REFRESH のセッションの TimeZone が効く）とは逆の結果で、実装には入っていない
 - オーナーへの選択肢: (1) PG17 に寄せる。CREATE 時の TimeZone を定義側へ持たせ、全文脈・全 REFRESH をそれで束縛する（2 節の「定義へ持たせない」決定を覆す）。(2) 他文脈を印の TimeZone で束縛する（本 Issue の提案。REFRESH は PG17 と違うまま）。(3) 現状維持（他文脈は UTC。意図的な差）。(2)(3) とは独立に、ジョブの評価区間で `RowSecurityScope` と `SessionTimeZoneScope` を張り、実行者の thread-local の残りを断つ修正を足せる
 - 受け皿の番号の付け替えは #4317 の範囲
+
+## 実装の記録（Issue #3703: Tx 内の REFRESH・DROP・CASCADE の受理）
+
+- 7 節の順（REFRESH → `DROP MATERIALIZED VIEW` → `DROP SCHEMA ... CASCADE` → SCHEMA 配下の `DROP TABLE/VIEW ... CASCADE`）で実装した。6 節の表の該当行は「受理」になった
+- 直接の REFRESH・DROP と、matview を道連れにする SCHEMA 配下の CASCADE は包含の認可（`42501`）を掛ける。public の CASCADE は従来どおり既存ゲートだけで、緩めるかはオーナー確認事項
+- 詳細は [explicit-transaction.md](explicit-transaction.md) の「#3703 の実装記録」
