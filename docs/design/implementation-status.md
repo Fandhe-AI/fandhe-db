@@ -3953,3 +3953,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - #4405（WITH HOLD の FETCH portal の束縛・Describe・最初の Execute・再開での照合と再検査）: held 登録簿の個体を `cursor_id` で束縛し（`Idle` を含む）、Describe(Statement／Portal)・最初の Execute・再開のたびに個体・ロール・D4 の順で照合する。`42501`／`55000` は個体を閉じ、ロールの不一致は閉じない。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4405）」。テスト: `tests/wire_proto/wire27_with_hold_portal_binding.rs`・`tests/sql_named/sql_cursor_with_hold_recheck.rs`。対象外: 失敗済み Tx の Describe（#4407）、受理の開放（#4408）、網羅試験（#3341）。依存・CI の変更なし。
 
 - #4406（`CLOSE ALL`）: `CursorStatement::CloseAll` を足し、Tx 登録簿と held 登録簿の全カーソルをロールに関わらず閉じる。受理は `WITH HOLD` と同じ試験用の入口で開き、既定は `42601` のまま。Tx 文脈の無い入口は `34000`。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4406）」。テスト: `tests/sql_named/sql_cursor_close_all.rs`・`tests/sql4406_close_all_txn_expiry.rs`・`tests/wire_proto/wire15_cursor.rs`。対象外: 受理の開放（#4408）、優先順位の結線（#4410）、プーラー向けの文書（#4412）、`DISCARD ALL`（#3545）、網羅試験・PG17 の実測（#3341）。依存・CI の変更なし
+
+## Issue #4381（一時表にセッション内の OID を割り当てる。TABLE-44・TABLE-51 のポインタ）
+
+- 変更: `sql/temp_oid.rs` に範囲 `2^31−2^24`〜`2^31−1` の払い出し器を新設し、`CREATE TEMP TABLE` と一時表の `CREATE INDEX` で表・従属物の OID を払い出す。ROLLBACK・DROP で戻さず、枯渇は固定文言の `54000`。行型は作らない
+- 設計記録: `docs/design/temp-table.md` の「Issue #4381 セッション内の OID」
+- テスト: `sql/temp_oid_tests.rs` の単体（割り当て・再利用の禁止・セッション間の独立・枯渇・カタログ拒否の維持）
+- 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
+- 対象外: 永続表の DDL の台帳結線（#4376）で一時 DB に台帳の行を書かないことの確認、一時スキーマの OID（#3346）、カタログが一時表の OID を出す結線（#3345・#3346）。

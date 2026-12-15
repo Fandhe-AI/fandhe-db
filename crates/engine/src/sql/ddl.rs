@@ -569,8 +569,8 @@ pub(crate) fn map_create_table_catalog_error(e: CatalogError) -> SqlSurfaceError
 ///
 /// 判定順序（fail-closed）: `IF NOT EXISTS` の既存一時表 → `FOREIGN KEY`（一時表の制約は
 /// 一時表だけを参照できるため、永続表の参照は `42P16`。一時表どうしは実行段が未実装で `0A000`）→
-/// スキーマ構築・検証（永続表と共有）→ 件数上限（`54000`）と同名重複（`42P07`）→ 行ストアの
-/// 遅延生成 → 登録。重い確保（行ストア）は上限・重複の判定の後に行い、拒否された文は
+/// スキーマ構築・検証（永続表と共有）→ 件数上限（`54000`）と同名重複（`42P07`）→ OID の確保（`54000`）→
+/// 行ストアの遅延生成 → 登録。重い確保（行ストア）は上限・重複の判定の後に行い、拒否された文は
 /// セッションを変えない。同名の永続表があっても作成できる（一時表が名前解決で優先される）。
 pub(crate) fn execute_create_temp_table(
     session: &mut SessionState,
@@ -665,6 +665,12 @@ pub(crate) fn execute_create_temp_table(
             "too many temporary tables in this session",
         ));
     }
+    // OID の確保（枯渇は `54000`）。行ストアの生成・一時 DB への作成より前に拒否する。確保した値は
+    // 以降の失敗でも戻さない（払い出しは非トランザクション）。
+    let oid_block = session
+        .temp_tables()
+        .oid_allocator()
+        .reserve(crate::sql::temp_catalog::oid_demand(&schema)?)?;
     session.temp_rows_or_init(tenant_id, temp_limits.max_bytes_per_session(), template)?;
     let store = session
         .temp_rows_arc()
@@ -675,10 +681,12 @@ pub(crate) fn execute_create_temp_table(
     // 実行器でこの定義を読む。カタログ登録に失敗した場合は作った実体を戻す（孤児を残さない）。
     store.create_table(&schema)?;
     let name = schema.name.clone();
-    if let Err(e) = session
-        .temp_tables_mut()
-        .register(schema, validated.on_commit, max_tables)
-    {
+    if let Err(e) = session.temp_tables_mut().register_with_oids(
+        schema,
+        validated.on_commit,
+        max_tables,
+        oid_block,
+    ) {
         let _ = store.drop_tables(&[name]);
         return Err(e);
     }

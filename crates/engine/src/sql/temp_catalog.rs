@@ -25,6 +25,7 @@ use std::sync::Arc;
 use crate::catalog::TableSchema;
 use crate::sql::allowlist::{SqlSurfaceError, TableLookup, TempOnCommit};
 use crate::sql::lexer::Token;
+use crate::sql::temp_oid::{OidBlock, SessionOidAllocator};
 
 /// 1 セッションに登録できる一時表の数の既定上限（TABLE-44 (6)）。スキーマ 1 件は小さいが、
 /// `SessionState` は BEGIN／メッセージ単位で `clone` されるため無制限にはしない。
@@ -60,6 +61,69 @@ fn next_temp_relation_id() -> Result<TempRelationId, SqlSurfaceError> {
     Ok(TempRelationId(id))
 }
 
+/// 一時表とその従属物のセッション内 OID（`sql::temp_oid`）。行型・配列型は作らないため持たない。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TempRelationOids {
+    pub(crate) relation: u32,
+    /// 制約名と OID（PRIMARY KEY、UNIQUE（宣言順）、CHECK（宣言順）の順）。
+    pub(crate) constraints: Vec<(String, u32)>,
+    /// PRIMARY KEY・UNIQUE を裏付ける索引の OID（制約ごとに 1 つ。制約と同じ順）。
+    pub(crate) constraint_indexes: Vec<(String, u32)>,
+    /// `DEFAULT` を持つ列の（列名, OID）（列順）。
+    pub(crate) defaults: Vec<(String, u32)>,
+    /// 明示の `CREATE INDEX` で作った索引（索引名 → OID）。
+    pub(crate) indexes: BTreeMap<String, u32>,
+}
+
+/// 1 回の `CREATE TEMP TABLE` が払い出す OID の数（表 + 制約・裏付け索引・既定値）。
+/// 範囲外に溢れる場合は固定文言の `54000`。
+pub(crate) fn oid_demand(schema: &TableSchema) -> Result<u32, SqlSurfaceError> {
+    let pk = u32::from(schema.primary_key().is_some());
+    let uniques = schema.unique_constraints().len();
+    let checks = schema.checks().len();
+    let defaults = schema
+        .columns
+        .iter()
+        .filter(|c| c.default_expr.is_some())
+        .count();
+    let total = (pk + pk)
+        .checked_add(u32::try_from(uniques.saturating_mul(2)).unwrap_or(u32::MAX))
+        .and_then(|n| n.checked_add(u32::try_from(checks).unwrap_or(u32::MAX)))
+        .and_then(|n| n.checked_add(u32::try_from(defaults).unwrap_or(u32::MAX)))
+        .and_then(|n| n.checked_add(1));
+    total.ok_or_else(|| {
+        SqlSurfaceError::payload_too_large(crate::sql::temp_oid::SESSION_OID_EXHAUSTED)
+    })
+}
+
+/// 確保済みのブロックから、[`oid_demand`] と同じ並びで OID を割り当てる。
+fn assign_oids(
+    schema: &TableSchema,
+    mut block: OidBlock,
+) -> Result<TempRelationOids, SqlSurfaceError> {
+    let mut oids = TempRelationOids {
+        relation: block.take()?,
+        ..TempRelationOids::default()
+    };
+    if schema.primary_key().is_some() {
+        let name = format!("{}_pkey", schema.name);
+        oids.constraints.push((name.clone(), block.take()?));
+        oids.constraint_indexes.push((name, block.take()?));
+    }
+    for u in schema.unique_constraints() {
+        oids.constraints.push((u.name().to_string(), block.take()?));
+        oids.constraint_indexes
+            .push((u.name().to_string(), block.take()?));
+    }
+    for c in schema.checks() {
+        oids.constraints.push((c.name.clone(), block.take()?));
+    }
+    for col in schema.columns.iter().filter(|c| c.default_expr.is_some()) {
+        oids.defaults.push((col.name.clone(), block.take()?));
+    }
+    Ok(oids)
+}
+
 /// 一時カタログの 1 エントリ。スキーマは `Arc` 共有（`SessionState` の `clone` を安く保つ）。
 #[derive(Debug, Clone)]
 pub(crate) struct TempTableEntry {
@@ -68,6 +132,8 @@ pub(crate) struct TempTableEntry {
     /// `ON COMMIT` の動作（TABLE-44・Issue #1683）。commit フック
     /// （`SessionState::apply_temp_on_commit`）が読む。
     pub(crate) on_commit: TempOnCommit,
+    /// 表と従属物のセッション内 OID。エントリと一緒に消えるが、払い出した値は再利用しない。
+    pub(crate) oids: TempRelationOids,
 }
 
 /// セッション単位の一時カタログ（モジュールドキュメント参照）。
@@ -78,9 +144,23 @@ pub(crate) struct SessionTempCatalog {
     /// ROLLBACK によるカタログの復元では値も一緒に戻るため、値が等しいことはカタログの状態が
     /// 同じであることを意味する。準備済み文の陳腐化検出（`ParsedSql::SessionRouted`）が使う。
     epoch: u64,
+    /// セッション内 OID の払い出し器。`Clone` で共有するため、BEGIN・SAVEPOINT の複製や
+    /// ROLLBACK の復元で値が戻らない（`sql::temp_oid`）。
+    oids: SessionOidAllocator,
 }
 
 impl SessionTempCatalog {
+    /// 払い出し器を差し替える（枯渇の試験用）。
+    #[cfg(test)]
+    pub(crate) fn set_oid_allocator_for_test(&mut self, oids: SessionOidAllocator) {
+        self.oids = oids;
+    }
+
+    /// セッション内 OID の払い出し器。
+    pub(crate) fn oid_allocator(&self) -> &SessionOidAllocator {
+        &self.oids
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.tables.is_empty()
     }
@@ -116,14 +196,38 @@ impl SessionTempCatalog {
         self.tables.keys().map(String::as_str)
     }
 
-    /// 一時表を登録する。識別子は永続の `CREATE TABLE` と同じ検証（`validate_identifier`）、
-    /// 同名の重複は `42P07`、上限超過は `54000`（確保の前に拒否する）。
+    /// 一時表を登録する。OID は内部で払い出す（[`Self::register_with_oids`] の薄い包み）。
+    #[cfg(test)]
     pub(crate) fn register(
         &mut self,
         schema: TableSchema,
         on_commit: TempOnCommit,
         max_tables: usize,
     ) -> Result<TempRelationId, SqlSurfaceError> {
+        self.check_registrable(&schema, max_tables)?;
+        let block = self.oids.reserve(oid_demand(&schema)?)?;
+        self.insert_entry(schema, on_commit, block)
+    }
+
+    /// 払い出し済みの OID ブロック（[`oid_demand`] の個数）で一時表を登録する。
+    pub(crate) fn register_with_oids(
+        &mut self,
+        schema: TableSchema,
+        on_commit: TempOnCommit,
+        max_tables: usize,
+        block: OidBlock,
+    ) -> Result<TempRelationId, SqlSurfaceError> {
+        self.check_registrable(&schema, max_tables)?;
+        self.insert_entry(schema, on_commit, block)
+    }
+
+    /// 識別子は永続の `CREATE TABLE` と同じ検証（`validate_identifier`）、同名の重複は
+    /// `42P07`、上限超過は `54000`（確保の前に拒否する）。
+    fn check_registrable(
+        &self,
+        schema: &TableSchema,
+        max_tables: usize,
+    ) -> Result<(), SqlSurfaceError> {
         crate::catalog::validate_identifier(&schema.name)
             .map_err(crate::catalog::table_lookup_error)?;
         if self.tables.contains_key(&schema.name) {
@@ -134,6 +238,16 @@ impl SessionTempCatalog {
                 "too many temporary tables in this session",
             ));
         }
+        Ok(())
+    }
+
+    fn insert_entry(
+        &mut self,
+        schema: TableSchema,
+        on_commit: TempOnCommit,
+        block: OidBlock,
+    ) -> Result<TempRelationId, SqlSurfaceError> {
+        let oids = assign_oids(&schema, block)?;
         let id = next_temp_relation_id()?;
         self.bump_epoch()?;
         let name = schema.name.clone();
@@ -143,9 +257,24 @@ impl SessionTempCatalog {
                 id,
                 schema: Arc::new(schema),
                 on_commit,
+                oids,
             },
         );
         Ok(id)
+    }
+
+    /// 明示の `CREATE INDEX` で払い出した索引の OID を表のエントリへ記録する。
+    pub(crate) fn attach_index_oid(&mut self, table: &str, index: &str, oid: u32) {
+        if let Some(entry) = self.tables.get_mut(table) {
+            entry.oids.indexes.insert(index.to_string(), oid);
+        }
+    }
+
+    /// `DROP INDEX` された索引の記録を外す（払い出した値は戻さない）。
+    pub(crate) fn detach_index_oid(&mut self, index: &str) {
+        for entry in self.tables.values_mut() {
+            entry.oids.indexes.remove(index);
+        }
     }
 
     /// 一時表を取り除き、その識別子を返す（無ければ `None`）。呼び出し元（#1683 の DROP）は

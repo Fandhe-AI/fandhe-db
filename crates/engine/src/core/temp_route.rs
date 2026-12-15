@@ -2251,6 +2251,12 @@ impl EngineCore {
                     .storage
                     .relation_name_exists(stmt.name())
                     .map_err(|_| internal())?;
+                // 新規の索引だけセッション内 OID を払い出す（枯渇は索引を作る前に `54000`）。
+                let mut index_oid = if existed {
+                    None
+                } else {
+                    Some(session.temp_tables().oid_allocator().reserve(1)?)
+                };
                 let outcome = crate::sql::ddl::execute_create_index(&core.storage, ctx, stmt)?;
                 // 確定後に容量上限を検査し、超過なら今回作った索引を戻して `54000`（DDL も上限を
                 // 迂回させない）。既存索引への no-op 成功では何も戻さない。
@@ -2260,11 +2266,18 @@ impl EngineCore {
                         return Err(e);
                     }
                 }
+                if let Some(block) = index_oid.as_mut() {
+                    let oid = block.take()?;
+                    session
+                        .temp_tables_mut()
+                        .attach_index_oid(&stmt.table, stmt.name(), oid);
+                }
                 session.temp_tables_mut().bump_epoch()?;
                 Ok(crate::sql::SqlOutcome::CreateIndex(outcome))
             }
             ParsedSql::DropIndex(stmt) => {
                 let outcome = crate::sql::ddl::execute_drop_index(&core.storage, stmt)?;
+                session.temp_tables_mut().detach_index_oid(stmt.name());
                 session.temp_tables_mut().bump_epoch()?;
                 Ok(crate::sql::SqlOutcome::DropIndex(outcome))
             }
