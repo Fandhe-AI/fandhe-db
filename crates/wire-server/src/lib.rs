@@ -81,6 +81,7 @@ pub mod regex_limits_opt;
 pub mod replica;
 #[cfg(unix)]
 pub mod replica_opt;
+#[cfg(unix)]
 pub mod replica_promote_opt;
 #[cfg(unix)]
 pub mod replica_resync;
