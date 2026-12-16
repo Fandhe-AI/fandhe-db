@@ -44,6 +44,7 @@ fandhe-db/
 ├── .claude/
 │   ├── agents/                    # カテゴリ別 subagent 定義
 │   ├── rules/                     # 運用ルール
+│   ├── docs/                      # rules から移した参照データ（主題別。常時ロードされない）
 │   ├── skills/                    # npx skills add 導入スキル
 │   ├── workflows/                 # implement-issue-tree.js (相対 symlink)
 │   └── settings.json              # SessionStart / PostToolUse hooks
