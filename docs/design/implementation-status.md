@@ -4004,3 +4004,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4332_txn_explain_view_forms` を新設し、既存の拒否固定テストの注記を付け替えた。wire の `sql3778_txn_explain_merge` を更新。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 部分クエリ元の内側がビューの形は #4333、matview 元は #3534、`removed`・SCHEMA・guarded の Tx の `EXPLAIN` は #4335・#4338・#4345。
+
+## Issue #4333 DDL 済みの Tx のビューを使う DML の残形（部分クエリ元の内側のビュー・データ変更 CTE の主クエリ・INSTEAD OF）を受理する
+
+- 関連: SQL-80・SQL-63・TABLE-43 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4333 の実装記録」
+- 変更: 形ゲート `view_read_shape_allowed` に `MERGE` の部分クエリ元とデータ変更 CTE の腕を足し、INSTEAD OF の Tx の拒否を外して行型の合成を write txn から導くようにした（`core/view_instead_of.rs`）。
+- テスト: engine の `sql4333_view_dml_forms` を新設し、既存の拒否固定テストの注記を付け替えた。wire の `sql3975_txn_view_write_extended` を更新。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 空の SCHEMA の後のビュー書き込み・`sql3769` の部分クエリ／集合演算／FOR UPDATE のビュー読み取りは受け皿が #4338・#3534 に近似（専用の受け皿なし）。`removed`・guarded は #4335・#4346。

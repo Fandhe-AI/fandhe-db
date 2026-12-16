@@ -343,6 +343,7 @@ mod sql42_remainder_operator;
 mod sql42_set_op_expr_projection;
 mod sql42_text_concat_operator;
 mod sql4332_txn_explain_view_forms;
+mod sql4333_view_dml_forms;
 mod sql43_from_less_select;
 mod sql44_from_alias;
 mod sql44_qualified_star;

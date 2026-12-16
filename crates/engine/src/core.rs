@@ -13370,9 +13370,6 @@ impl EngineCore {
                     crate::catalog::trigger::TriggerEvents::INSERT,
                     Some(write_txn),
                 )? {
-                    if txn.has_ddl() {
-                        return Err(Self::instead_of_after_ddl_rejection());
-                    }
                     // INSTEAD OF トリガ（Issue #3193）。トリガ本体が書いた表を COMMIT 時の遅延 FK 検査の対象にする
                     // （ビュー自体は行を持たないため `mark_written` はビュー名では行わない）。
                     let (outcome, tables, seq_written) = self.execute_view_instead_of(
@@ -13414,9 +13411,6 @@ impl EngineCore {
                     crate::catalog::trigger::TriggerEvents::DELETE,
                     Some(write_txn),
                 )? {
-                    if txn.has_ddl() {
-                        return Err(Self::instead_of_after_ddl_rejection());
-                    }
                     let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
@@ -13454,9 +13448,6 @@ impl EngineCore {
                     crate::catalog::trigger::TriggerEvents::UPDATE,
                     Some(write_txn),
                 )? {
-                    if txn.has_ddl() {
-                        return Err(Self::instead_of_after_ddl_rejection());
-                    }
                     let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,

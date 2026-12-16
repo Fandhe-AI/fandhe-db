@@ -13,7 +13,6 @@ use crate::sql3743_common::{auto, operator, owner, run, shown, world, World};
 use crate::sql4048_common::DDL;
 
 /// ビューを読む形の固定文言（DDL を積んだ Tx）。
-const VIEW_MSG: &str = "not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
 /// `UPDATE ... FROM`・`DELETE ... USING` の元が matview のときの固定文言（autocommit でも同じ）。
 const MV_JOIN_MSG: &str = "feature not supported: UPDATE ... FROM / DELETE ... USING supports only simple views without column aliases as the FROM / USING relation";
 /// `MERGE` の元が matview のときの固定文言（autocommit でも同じ）。
@@ -202,22 +201,6 @@ fn matview_forms_stay_fixed_per_form() {
         operator_alice,
         "0A000",
         MV_MERGE_MSG,
-    );
-}
-
-/// 部分クエリの内側がビューの `MERGE` は、本体が未受理のため `EXPLAIN` も固定文言の `0A000`（受け皿は #4333）。
-// tracked: #4333
-#[test]
-fn merge_with_subquery_over_view_stays_fixed_0a000() {
-    assert_fixed(
-        &[(
-            "merge-subquery-over-view",
-            "MERGE INTO t USING (SELECT id, body FROM vw) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
-        )],
-        DDL,
-        operator_alice,
-        "0A000",
-        VIEW_MSG,
     );
 }
 
