@@ -134,10 +134,6 @@ fn accepted_forms_match_the_oracle_in_every_entry_prefix_and_ddl() {
                         &sql,
                         true,
                     );
-                    eprintln!(
-                        "PROBE {ddl} / {name} [{p}] {entry:?} => {}",
-                        a.chars().take(70).collect::<String>()
-                    );
                     if a != b || is_error(&a) {
                         bad.push(format!("{ddl} / {name} [{p}] {entry:?}\n  A={a}\n  B={b}"));
                     }

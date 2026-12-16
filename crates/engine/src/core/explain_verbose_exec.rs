@@ -118,7 +118,7 @@ impl EngineCore {
             }
             ParsedSql::ExplainDml(explain) => {
                 // Issue #4043: 結合形・`MERGE` の `output:` 列導出も、writer があれば共有 write txn から行う。
-                // 入口と同じ述語で受理しない形は多重防御で固定文言の `0A000`（ビューは `MERGE` の腕が閉じる）。
+                // 入口と同じ述語で受理しない形は多重防御で固定文言の `0A000`（ビューの最終判定は `bind_merge_stmt_in_writer` が担う）。
                 if writer.is_some()
                     && !super::txn_ddl::post_ddl_explain_dml_allowed(session, explain)
                 {
