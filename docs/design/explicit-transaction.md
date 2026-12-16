@@ -6633,7 +6633,7 @@ Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` �
 
 | 形 | 受け皿 |
 | -- | ------ |
-| 部分クエリ元の内側がビュー（`MERGE ... USING (SELECT ... FROM vw)`） | `tracked: #4333`（本体が未受理） |
+| 部分クエリ元の内側がビュー（`MERGE ... USING (SELECT ... FROM vw)`） | #4333 で受理済み（本体・`EXPLAIN` とも） |
 | matview を元にする結合 DML・`MERGE` | `tracked: #3534`（autocommit も同じ拒否） |
 | 両方ともビューの `MERGE`、INSTEAD OF つきビューを対象にする `MERGE`、CTE を入力にするビューの JOIN（`42601`） | `intentional:` |
 | `removed`・SCHEMA・guarded の Tx の `EXPLAIN` | #4335・#4338・#4345（変更なし） |
@@ -6643,3 +6643,30 @@ Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` �
 - engine: `sql4332_txn_explain_view_forms`（形・書き方・DDL・入口の全組の基準との一致、拡張クエリの Parse の前後、`output:` に新しい列、ANALYZE の副作用の `ROLLBACK`・`COMMIT`、トリガの発火、`SAVEPOINT` の積み直し、3 テナントと未確定のビュー・列の不可視、残る拒否の固定文言）。付け替えた既存テストは `sql3778`・`sql3971`・`sql3973`・`sql3976`・`sql4043`・`sql4044`・`sql4049`・`sql4050`。
 - wire: `sql3778_txn_explain_merge` に、部分クエリ元の暗黙 Tx の確定と、ビュー元・ビュー対象・部分クエリ元の簡易・拡張の一致を足した。
 - 未検証: PG17 の実機照合。
+
+## #4333 の実装記録
+
+SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx」。
+
+### 受理した形
+
+| 形 | 入口 |
+| -- | ---- |
+| `MERGE ... USING (SELECT ... FROM <ビュー>)`（対象が実表のとき） | 本体・`EXPLAIN` 系（形ゲートと入口の述語を共有） |
+| データ変更 CTE の主クエリがビューを読む形 | 簡易・拡張（Describe は write txn から導く） |
+| INSTEAD OF つきビューへの `INSERT`・`UPDATE`・`DELETE`（`RETURNING` なし） | 簡易・拡張 |
+
+- INSTEAD OF の行型の合成は共有 write txn のビュー定義とビュー読み取りの区間から導く。確定済みカタログで解決する経路は足していない。Describe と Execute は同時に開いた。
+- INSTEAD OF つきビューの `RETURNING`・`USING OPERATION_ID` は autocommit と同じ固定文言の `0A000`（`tracked: #3534`）。
+
+### 意図的な差・受理しない形
+
+- ビュー対象と部分クエリ元の組は、`expanded` の印が文全体で 1 つのため区別できず、閉じたまま（`intentional:`）。
+- `UPDATE ... FROM (SELECT ...)`・`DELETE ... USING (SELECT ...)` と列別名つき・matview の元は autocommit も拒否する（Tx 固有でないため #3534）。
+- DROP VIEW の後、BEGIN の前に Parse した文の Describe(S) は `42P01`。古い計画で答えると BEGIN 前の確定済みカタログで答えることになるため受理しない。
+- `removed` は #4335、`guarded` は #4346、SCHEMA 配下は #4338 のまま。空の SCHEMA の後のビュー書き込みは未着手。
+
+### テスト
+
+- engine: `sql4333_view_dml_forms`（データ変更 CTE の主クエリ、INSTEAD OF の発火とログ表）、`sql4332` の受理行列に `MERGE` の部分クエリ元を追加、`sql3974`・`sql3975` の INSTEAD OF を受理へ変更。
+- wire: `sql3975_txn_view_write_extended` に INSTEAD OF の受理と `RETURNING` の拒否を追加。

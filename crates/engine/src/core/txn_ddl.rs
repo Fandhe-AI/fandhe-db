@@ -3263,18 +3263,25 @@ fn view_read_shape_allowed(
             _ => false,
         }
     };
+    // `MERGE`: 元が表名なら対象と元のちょうど一方だけがビュー、部分クエリ元なら対象が実表のときだけ内側のビューを読める
+    // （`expanded` は文全体で 1 つの印のため、ビュー対象と部分クエリ元の組は閉じる）。
+    let merge_view_shape_ok =
+        |target: &crate::sql::relation::TableRef, source: &crate::sql::allowlist::MergeSource| {
+            match source {
+                crate::sql::allowlist::MergeSource::Table(rel) => {
+                    is_view(target.table()) != is_view(rel.table())
+                }
+                crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
+                    !is_view(target.table()) && read_ok(query, false)
+                }
+            }
+        };
     let dml_ok = |d: &crate::sql::explain_dml::ExplainDml| {
         use crate::sql::explain_dml::ExplainDml;
         match d {
             ExplainDml::UpdateFrom(v) => dml_sources_wired(&v.sources),
             ExplainDml::DeleteUsing(v) => dml_sources_wired(&v.sources),
-            // `MERGE` は元が表名で、対象と元のちょうど一方だけがビューの形（部分クエリ元は内側のビューが未受理のため閉じる）。
-            ExplainDml::Merge(v) => match &v.source {
-                crate::sql::allowlist::MergeSource::Table(rel) => {
-                    is_view(v.target.table()) != is_view(rel.table())
-                }
-                _ => false,
-            },
+            ExplainDml::Merge(v) => merge_view_shape_ok(&v.target, &v.source),
             ExplainDml::Update(_) | ExplainDml::Delete(_) => false,
         }
     };
@@ -3304,11 +3311,11 @@ fn view_read_shape_allowed(
         ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
         // Issue #3973・#3976: `MERGE` は元が表名の形で、対象と元のちょうど一方だけがビューの形を開く（`expanded` は文全体で
         // 1 つの印のため、ビュー対象とビュー元の組・部分クエリの元は閉じたまま。ビューの形の最終判定は束縛が持つ）。
-        ParsedSql::Merge(v) => match &v.source {
-            crate::sql::allowlist::MergeSource::Table(rel) => {
-                is_view(v.target.table()) != is_view(rel.table())
-            }
-            _ => false,
+        ParsedSql::Merge(v) => merge_view_shape_ok(&v.target, &v.source),
+        // データ変更 CTE は主クエリが読み取りの形だけ開く（副文側の形はオラクルと同じ述語を束縛が通す）。
+        ParsedSql::DataModifyingCte(v) => match &v.main {
+            crate::sql::allowlist::DmMain::Read(read) => read_ok(read, true),
+            crate::sql::allowlist::DmMain::Referenced { .. } => false,
         },
         ParsedSql::ViewInsert(v) => v.post_ddl_checked(),
         ParsedSql::ViewUpdate(v) => v.post_ddl_checked(),

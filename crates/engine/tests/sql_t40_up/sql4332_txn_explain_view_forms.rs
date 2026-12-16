@@ -13,7 +13,7 @@ use crate::sql4049_common::{open, stages, ParseAt};
 use crate::sql4050_common::{run_simple, strs, tg_world, trig, ANALYZE, BASE_PROBES, TG_PROBES};
 
 /// 観測値が失敗（`<SQLSTATE>: <文言>` で始まる）か。
-fn is_error(obs: &str) -> bool {
+pub(crate) fn is_error(obs: &str) -> bool {
     let b = obs.as_bytes();
     b.len() > 7 && b[5] == b':' && b[..5].iter().all(|c| c.is_ascii_alphanumeric())
 }
@@ -59,6 +59,10 @@ const ACCEPTED: &[(&str, &str)] = &[
         "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET body = q.body",
     ),
     (
+        "merge-subquery-over-view",
+        "MERGE INTO t USING (SELECT id, body FROM {V}) AS q ON t.id = q.id WHEN MATCHED THEN UPDATE SET body = q.body",
+    ),
+    (
         "cte-materialized-view",
         "WITH c AS (SELECT id, body FROM {V}) SELECT id, body FROM c",
     ),
@@ -81,7 +85,13 @@ const DDLS: &[(&str, &str, &str, bool)] = &[
     ),
 ];
 
-fn vworld(label: &str, ddl: &str, same_tx_view: bool, in_tx: bool, others: bool) -> World {
+pub(crate) fn vworld(
+    label: &str,
+    ddl: &str,
+    same_tx_view: bool,
+    in_tx: bool,
+    others: bool,
+) -> World {
     let w = world(label);
     seed(&w, false, others);
     let mut op = operator("alice");
@@ -101,7 +111,7 @@ fn vworld(label: &str, ddl: &str, same_tx_view: bool, in_tx: bool, others: bool)
     w
 }
 
-fn observe_pair(
+pub(crate) fn observe_pair(
     label: &str,
     ddl: &str,
     same_tx_view: bool,
@@ -409,18 +419,12 @@ fn uncommitted_view_is_invisible_to_other_sessions_and_tenants() {
 }
 
 /// 残る拒否は固定文言で、名前・件数・他テナントの有無を含まず、他テナントの有無で変わらない。
-// tracked: #3534, #4333
+// tracked: #3534
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_and_do_not_leak() {
     // (名前, 事前の DDL, 文, 期待する SQLSTATE)。注記は関数直前に書く（行ごとの受け皿は設計記録の表）。
     let cases: &[(&str, &str, &str, &str)] = &[
-        (
-            "merge-subquery-over-view",
-            "CREATE VIEW vw AS SELECT id, body FROM u",
-            "MERGE INTO t USING (SELECT id, body FROM vw) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
-            "0A000",
-        ),
         (
             "merge-both-views",
             "CREATE VIEW vw AS SELECT id, body FROM u ;; CREATE VIEW vv AS SELECT id, body FROM t",
