@@ -33,6 +33,7 @@ const REPLICA_FUNCTION_EPOCH_KEY: &str = "\u{0}replica-epoch";
 pub(crate) mod change_log;
 pub(crate) mod commit_log;
 pub mod integrity;
+mod oid_floor_admin;
 mod panic_boundary;
 /// 電源断シミュレーション用 `redb::StorageBackend` の共通モデル（TASK-145）。
 /// 本クレートのユニットテスト（本モジュール下部の `tests::power_loss`）と

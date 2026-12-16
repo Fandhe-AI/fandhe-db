@@ -270,6 +270,9 @@
 //! 標準出力へ出す。昇格した DB は `--change-log` 付きの通常起動でプライマリになる（`replica_promote_opt`。
 //! 終了コードは `replica-resync` と揃える）。
 //!
+//! `oid-floor --db <path> (--show | --floor <N>)`（Issue #4382）: 復元・昇格の後に止めた OID の払い出しを、
+//! 復元元の最終の上限以上の下限を与えて再開する（停止中の DB が対象。`oid_floor_opt`）。
+//!
 //! `--replica-primary <ip:port>`・`--replica-credentials <file>`（任意で `--replica-max-backoff-secs`・
 //! `--replica-batch-records`・`--replica-batch-bytes`）: 読み取りレプリカモード。通常のテナント向けリスナーと
 //! `replica` サブコマンドの適用ループを同じプロセスで動かし、書き込み・DDL・`COPY FROM` は `25006` で拒否する。
@@ -428,6 +431,9 @@ fn main() -> ExitCode {
     }
     if args.get(1).map(String::as_str) == Some("replica-promote") {
         return run_replica_promote(&args[2..]);
+    }
+    if args.get(1).map(String::as_str) == Some("oid-floor") {
+        return run_oid_floor(&args[2..]);
     }
 
     run_server(&args)
@@ -4712,6 +4718,70 @@ fn run_replica_promote(args: &[String]) -> ExitCode {
             })
         }
     }
+}
+
+/// `oid-floor --db <path> (--show | --floor <N>)` サブコマンド（Issue #4382）。排他で開いた停止中の DB に対し、
+/// 状態を標準出力へ 1 行出す、または下限を与えて払い出しの停止を解く。引数・出力・終了コードは
+/// `wire_server::oid_floor_opt`。エラー文にパスを含めない。
+#[cfg(unix)]
+fn run_oid_floor(args: &[String]) -> ExitCode {
+    use engine::catalog::oid_floor::OidFloorError;
+    use engine::storage::Storage;
+    use wire_server::oid_floor_opt::{self as opt, OidFloorAction};
+
+    let parsed = match opt::parse(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            engine::log_stderr!("wire-server: oid-floor: {msg}");
+            return ExitCode::from(opt::EXIT_USAGE);
+        }
+    };
+    let mut storage = match Storage::open(&parsed.db) {
+        Ok(s) => s,
+        Err(e) => {
+            if wire_server::backup_opt::is_already_open(&e) {
+                engine::log_stderr!(
+                    "wire-server: oid-floor: database is in use by another process (stop the server first)"
+                );
+            } else {
+                engine::log_stderr!("wire-server: oid-floor: failed to open database");
+            }
+            return ExitCode::from(opt::EXIT_FAILURE);
+        }
+    };
+    let result = match parsed.action {
+        OidFloorAction::Show => storage.oid_floor_status(),
+        OidFloorAction::SetFloor(n) => storage.set_oid_floor(n),
+    };
+    match result {
+        Ok(st) => {
+            let text = match parsed.action {
+                OidFloorAction::Show => opt::status_report(st.suspended, st.floor, st.minimum),
+                OidFloorAction::SetFloor(_) => opt::done_report(st.floor),
+            };
+            if write_stdout(&text).is_err() {
+                if matches!(parsed.action, OidFloorAction::SetFloor(_)) {
+                    engine::log_stderr!("{}", opt::output_failed_message(st.floor));
+                    return ExitCode::from(opt::EXIT_SET_OUTPUT_FAILED);
+                }
+                return ExitCode::from(opt::EXIT_FAILURE);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            engine::log_stderr!("wire-server: oid-floor: {e}");
+            ExitCode::from(match e {
+                OidFloorError::OutOfRange | OidFloorError::BelowMinimum => opt::EXIT_FLOOR_REJECTED,
+                _ => opt::EXIT_FAILURE,
+            })
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_oid_floor(_args: &[String]) -> ExitCode {
+    engine::log_stderr!("wire-server: oid-floor is supported only on unix platforms");
+    ExitCode::from(wire_server::backup_opt::EXIT_USAGE)
 }
 
 #[cfg(not(unix))]

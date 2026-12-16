@@ -161,7 +161,8 @@ wire-server replica --db <base.redb> --primary <primary-ip>:<port> \
 
 1. 昇格するレプリカのプロセス（`wire-server replica` または読み取りレプリカ）を止める。旧プライマリが生きていれば止める（書き込みの分岐を避ける）
 2. `wire-server replica-promote --db <レプリカ DB>` を実行する。整合検査を通ったときだけ、1 本の保守 commit で変更ログの timeline を分岐させる
-3. 昇格した DB を `wire-server --users <f> --db <レプリカ DB> --change-log ...` でプライマリとして起動する。他のレプリカへ配信するなら `--replication-*` も付ける。読み取り専用は起動フラグ（`--replica-primary`）が持つもので、付けずに起動すれば解ける
+3. 昇格した DB は OID の払い出しを止めた状態になる（DDL が `55000`）。旧プライマリ（またはその最新のバックアップ）で `wire-server oid-floor --db <path> --show` の `minimum` 以上を、昇格した DB へ `oid-floor --db <path> --floor <N>` で与えて再開する（下限の行は変更ログに載らないため、レプリカ自身の `minimum` は旧プライマリの値の代わりにならない）
+4. 昇格した DB を `wire-server --users <f> --db <レプリカ DB> --change-log ...` でプライマリとして起動する。他のレプリカへ配信するなら `--replication-*` も付ける。読み取り専用は起動フラグ（`--replica-primary`）が持つもので、付けずに起動すれば解ける
 
 標準出力（成功時のみ。運用者向けで、テナントのセッションには見せない）:
 

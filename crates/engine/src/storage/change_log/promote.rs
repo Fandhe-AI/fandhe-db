@@ -17,6 +17,7 @@
 //! - 失われる範囲（本 DB が受け取っていない旧プライマリの commit）は「適用済みの LSN より後すべて」としか
 //!   分からず、上限は報告できない
 //! - 台帳（RECOVER-15 (5)）は通常の表として複製済みで、昇格のための変更は要らない
+//! - 同じ commit で OID の払い出しを止める印を付ける（`catalog::oid_floor`。Issue #4382）
 
 use redb::ReadableDatabase as _;
 
@@ -95,7 +96,9 @@ impl Storage {
         let guard = std::mem::replace(&mut self.change_log_on_disk, false);
         let result = self.promote_in_txn(floor);
         self.change_log_on_disk = guard;
-        result
+        let report = result?;
+        self.oid_allocator = Default::default();
+        Ok(report)
     }
 
     fn promote_in_txn(&self, floor: u64) -> Result<PromoteReport, PromoteError> {
@@ -121,6 +124,8 @@ impl Storage {
             // 検査を通ったのにメタが無いのは想定外。fail-closed に拒否する。
             None => return Err(PromoteError::NotReplicaBase),
         };
+        // 旧プライマリが昇格点より後に払い出した OID を知らないため、同じ commit で払い出しを止める（Issue #4382）。
+        crate::catalog::oid_floor::mark_suspended_in_txn(&txn)?;
         crate::recovery::commit_boundary::commit_maintenance(txn)?;
         Ok(PromoteReport {
             applied_lsn: point.end_lsn,

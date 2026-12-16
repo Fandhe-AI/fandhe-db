@@ -395,6 +395,7 @@ pub(crate) fn redact_row_conversion_error(e: SqlSurfaceError) -> SqlSurfaceError
         | E::CursorCanOnlyScanForward
         | E::CursorNoLongerValid
         | E::CursorPendingInSuspendedPortal
+        | E::ObjectIdentifierAllocationSuspended
         | E::SequenceNotYetDefined
         | E::LastvalNotYetDefined
         | E::SequenceGeneratorLimitExceeded { .. }

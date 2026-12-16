@@ -3980,3 +3980,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `core/matview_unique_validity_pending_tests.rs`（待ち → 成功、失敗 → 再試行の成功の入れ替え、更新失敗の重複の `23505`、判定できない状態の fail-closed、待ちの間の `CREATE UNIQUE INDEX`、他テナントの待ち・失敗・初回待ちが実行者の応答に出ないこと）
 - 依存・CI の変更: なし
 - 対象外: なし
+
+## Issue #4382（復元・昇格の後は下限が与えられるまで OID の払い出しを止める。親 #3344）
+
+- 変更: 表 `oid_floor_state`（印と下限。変更ログの対象外）と `catalog/oid_floor.rs`・`storage/oid_floor_admin.rs`・`oid_floor_opt.rs` を足した。物理・増分・PITR の復元の完了点と昇格の保守 commit で印を付け、払い出し器は全スコープ一様に `55000`（`SqlSurfaceError::ObjectIdentifierAllocationSuspended`。BREAKING CHANGE）で拒否する。再開は運用者専用の `wire-server oid-floor --db <path> (--show | --floor <N>)`
+- 設計記録: `docs/design/system-catalog-tenant-boundary.md` の D4「実装記録（#4382）」。運用手順は README と `docs/design/replication-operations.md` §5.1
+- テスト: `catalog/oid_floor/tests.rs`・`oid_floor_opt.rs` の単体、`tests/wire_cli/oid_floor_cli.rs`
+- 依存・CI の変更: なし
+- 対象外: 論理の `dump-restore` の印付けは対応しない（理由は設計記録）。wire 経由の `55000` の固定と `Suspended` の扱いは DDL への結線（#4376）。起動時の停止中の警告は未実装
