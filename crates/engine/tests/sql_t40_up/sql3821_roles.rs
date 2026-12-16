@@ -180,8 +180,7 @@ fn unprivileged_denial_does_not_depend_on_objects() {
 /// DDL 済みの Tx に届いた後の `CREATE VIEW`。所有者相当（`RoleDdl`）を対照に、測った結果を絶対値で固定する。
 /// 拒否は固定文言で、対象の有無・他の主体の情報を含まない。
 // tracked: #4343
-// intentional: docs/design/explicit-transaction.md
-// 根拠は同文書の「#3818 の実装記録」「#3821 の実装記録」。
+// 経緯は同文書の「#3818 の実装記録」「#3821 の実装記録」（#4328 で未対応へ改めた）。
 #[test]
 fn acl_subject_reaching_ddl_marked_transaction_is_fixed() {
     const AFTER_GUARDED: &str = "0A000: not supported inside an explicit transaction: CREATE VIEW with column aliases or CHECK OPTION is not supported after DDL inside a transaction block yet";
