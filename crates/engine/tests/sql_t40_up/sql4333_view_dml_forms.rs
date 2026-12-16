@@ -3,7 +3,7 @@
 //!
 //! 基準（オラクル）は「同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx」。
 
-use crate::sql3743_common::{operator, Entry};
+use crate::sql3743_common::Entry;
 use crate::sql3974_common::run_pair_with;
 use crate::sql4048_common::DDL;
 use crate::sql4332_txn_explain_view_forms::{is_error, observe_pair};
@@ -46,7 +46,6 @@ fn dm_cte_main_over_view_matches_the_oracle() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    let _ = operator;
 }
 
 const IO_SETUP: [&str; 6] = [
@@ -72,4 +71,42 @@ fn instead_of_fires_and_matches_the_oracle() {
     assert!(!a[0].contains("[Failed]"), "{a:?}");
     assert_eq!(a[2], "ROWS [1,a]", "{a:?}");
     assert_eq!(a[3], "ROWS []", "{a:?}");
+}
+
+const IO_UD_SETUP: [&str; 9] = [
+    "CREATE SCHEMA s",
+    "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+    "INSERT INTO s.t (id, body) VALUES (1, 'a'), (2, 'b')",
+    "CREATE TABLE lg (id BIGINT, body TEXT)",
+    "CREATE FUNCTION f_u() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg (id, body) VALUES (OLD.id, NEW.body); RETURN NEW; END $$",
+    "CREATE FUNCTION f_d() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg (id, body) VALUES (OLD.id, OLD.body); RETURN OLD; END $$",
+    "CREATE VIEW s.v AS SELECT id, body FROM s.t",
+    "CREATE TRIGGER g_u INSTEAD OF UPDATE ON s.v FOR EACH ROW EXECUTE FUNCTION f_u()",
+    "CREATE TRIGGER g_d INSTEAD OF DELETE ON s.v FOR EACH ROW EXECUTE FUNCTION f_d()",
+];
+
+/// INSTEAD OF UPDATE・DELETE は OLD 行を読んで発火し、ログ表の書き込みまでオラクルと一致して基表は変わらない。
+#[test]
+fn instead_of_update_delete_fire_and_match_the_oracle() {
+    let (a, b) = run_pair_with(
+        "s4333-io-ud",
+        &IO_UD_SETUP,
+        &["ALTER TABLE u ADD COLUMN extra TEXT"],
+        &[
+            "UPDATE s.v SET body = 'z' WHERE id = 1",
+            "DELETE FROM s.v WHERE id = 2",
+            "COMMIT",
+        ],
+        &[
+            "SELECT id, body FROM lg ORDER BY id",
+            "SELECT id, body FROM s.t ORDER BY id",
+        ],
+    );
+    assert_eq!(a, b);
+    assert!(
+        !a[0].contains("[Failed]") && !a[1].contains("[Failed]"),
+        "{a:?}"
+    );
+    assert_eq!(a[3], "ROWS [1,z;2,b]", "{a:?}");
+    assert_eq!(a[4], "ROWS [1,a;2,b]", "{a:?}");
 }
