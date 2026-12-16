@@ -87,7 +87,6 @@ const fn shape(name: &'static str, cascade: &'static str) -> Shape {
 }
 
 pub(crate) const S_VIEW_DIRECT: Shape = shape("cascade-view-direct", CASCADE_VIEW_DIRECT);
-pub(crate) const S_VIEW_VIA_VIEW: Shape = shape("cascade-view-via-view", CASCADE_VIEW_VIA_VIEW);
 pub(crate) const S_TABLE: Shape = shape("cascade-table", CASCADE_TABLE);
 
 /// 中断の掃引専用。他テナントが `t` へ行を入れ、消える側のビュー・matview（v・dep・mvv・mvd）を他テナントからも観測する
