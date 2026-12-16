@@ -4036,4 +4036,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4337_txn_cursor_after_ddl` を新設し、`sql3720`・`sql3740` の対象行を更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: guarded の Tx のカーソルは #4346、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD` は #3534、DDL 側の `55006` は対応しない（設計記録）。
-

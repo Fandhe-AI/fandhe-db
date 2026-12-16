@@ -6791,4 +6791,3 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 | `sql3740_txn_after_drop_constraint` | 印の探針を「DDL を積む前に宣言したカーソル」に替え、`intentional:` にした |
 
 テストは `sql4337_txn_cursor_after_ddl`（オラクル一致・拒否側・3 テナントと未確定 DDL の不可視）。
-
