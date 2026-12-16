@@ -3988,3 +3988,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 意図的な拒否のまま残すもの: 準備済み文を持たない portal の `COPY`（(2)）と解決テナント未束縛の Parse（(3)）。wire から到達せず engine の公開 API を直接呼ぶ経路でだけ起き、照合の根拠が無い文を通さない V7 の安全弁と同じ fail-closed のため
 - 依存・`unsafe`・公開 API・CI 構成の変更なし
 - 対象外: 一時表の経路の受理は #4341、ACL の対象の受理は #4343。(2)(3) の受理は対応しない（理由は上記）。
+
+## #4329 Tx 内の `DROP VIEW ... CASCADE` の連鎖に中断の確認点を足す
+
+- 関連: SQL-80 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4329 の実装記録」
+- 変更: 共有 write txn の `DROP VIEW ... CASCADE` の依存列挙・連鎖削除・全テナント分の掃除・最終確認を中断可能にした（`catalog.rs`・`sql/ddl.rs`）。autocommit・一時表は不変。
+- テスト: `drop_interrupt_tests.rs`（反転・比例性・autocommit の不変）、`sql4235_cancel.rs`（較正 (41, 2)・(22, 2)・DROP TABLE は (122, 2)。他テナントの観測を含む専用 Shape）。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: なし。
