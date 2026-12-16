@@ -11,7 +11,6 @@ const SETUP: &[&str] = &[
     "INSERT INTO t (id, v) VALUES (1, 10), (2, 20)",
 ];
 const RENAME: &str = "ALTER TABLE t RENAME TO u";
-const CLOSED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
 /// ROLLBACK の後は、Tx の中の改名が autocommit の世界にも後続の Tx にも残らない。
 #[test]

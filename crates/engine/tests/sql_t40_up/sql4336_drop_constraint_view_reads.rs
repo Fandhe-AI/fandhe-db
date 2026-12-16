@@ -27,6 +27,6 @@ fn view_reads_after_drop_constraint_return_duplicates() {
     assert_eq!(oracle, stacked);
     assert_eq!(stacked[2], "ok SELECT 2 [1;3]");
     for r in &stacked {
-        assert!(!r.starts_with("0A000"), "{r}");
+        assert!(r.starts_with("ok"), "{r}");
     }
 }
