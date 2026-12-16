@@ -136,7 +136,6 @@ fn unsupported_body_forms_match_the_oracle_or_close_with_a_fixed_message() {
     let mut bad = Vec::new();
     for body in bodies {
         for extended in [false, true] {
-            let shape: Shape = ("closed", body, "CREATE TABLE pubx (k INTEGER)", None);
             let origin = "UPDATE s.t SET v = 0 WHERE id = 1";
             let oracle = run_body("c4334o", body, extended, Ddl::Committed, origin);
             let got = run_body("c4334t", body, extended, Ddl::InTx, origin);
