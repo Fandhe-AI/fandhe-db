@@ -324,7 +324,7 @@ fn catalog_reading_create_view_after_a_recreate_matches_the_oracle() {
     for q in forms {
         let (got, want) = (run(q), oracle(q));
         assert_eq!(got, want, "{q}");
-        assert!(!got.starts_with("0A000"), "{q}: {got}");
+        assert!(!got.contains("after DDL"), "{q}: {got}");
     }
     assert_eq!(
         run("CREATE VIEW fresh (k) AS SELECT id FROM b"),

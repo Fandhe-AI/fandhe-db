@@ -6681,7 +6681,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 | --- | --- | --- |
 | 本文・基底が matview の列別名つき・CHECK OPTION つき `CREATE VIEW` と `CREATE OR REPLACE VIEW` | 簡易・拡張・暗黙 Tx | matview の一律の門（`relations_read_a_matview_in_txn`）を外した。応答はオラクルと同じ（`42P01`・`42601`・`42701`・CHECK OPTION は `0A000`）。 |
 | 表・ビューの作り直し（`recreated`）の後の列別名つき・CHECK OPTION つき `CREATE VIEW` と `CREATE OR REPLACE VIEW` | 簡易・拡張・暗黙 Tx | 述語を `view_definition_precheck_blocked`（`recreated` を除く）と `view_precheck_blocked`（`recreated` を含む。要素つき `CREATE SCHEMA` 専用）に分けた。 |
-| トリガ本体が生きているビュー・同じ Tx で作ったビューを読む形（`SELECT`・集計・走査） | 簡易・拡張・`COPY ... FROM` の確定区間 | 本体の解析をビュー読み取りの区間（`with_view_reads`）で包み、`expanded` のとき本体専用の形ゲート（`check_body_view_read_shape`）を通す。 |
+| トリガ本体が生きているビュー・同じ Tx で作ったビューを読む形（`SELECT`・集計・走査） | 簡易・拡張（`COPY ... FROM` の確定区間は `enter_for_copy_commit` が定義を読まない重ね見のため、従来どおり閉じたまま。固定文言の `0A000`。受け皿は #3533） | 本体の解析をビュー読み取りの区間（`with_view_reads`）で包み、`expanded` のとき本体専用の形ゲート（`check_body_view_read_shape`）を通す。 |
 
 ### 読み取り箇所の監査
 

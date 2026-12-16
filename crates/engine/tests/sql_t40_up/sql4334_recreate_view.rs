@@ -112,7 +112,6 @@ fn forms_after_a_recreate_match_the_oracle() {
         let w = Worlds::new(&format!("sql4334-rv-{i}"), SETUP, ddl);
         let got = w.stacked_run(&mut ddl_session(), ddl, &[stmt]).remove(0);
         let oracle = w.oracle_run(&mut ddl_session(), &[stmt]).remove(0);
-        eprintln!("RV {stmt} => {got} | oracle {oracle}");
         if got != oracle || got.contains("after DDL") || !got.starts_with(want) {
             bad.push(format!("{stmt}: got {got} / oracle {oracle} / want {want}"));
         }
@@ -121,6 +120,7 @@ fn forms_after_a_recreate_match_the_oracle() {
 }
 
 /// 要素つき `CREATE SCHEMA` は、作り直しの後も従来どおり閉じたまま（固定文言の `0A000`。名前を含まない）。
+// tracked: #3533
 #[test]
 fn create_schema_with_elements_stays_closed_after_a_recreate() {
     let ddl = [

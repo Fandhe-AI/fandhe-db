@@ -105,10 +105,6 @@ fn view_reads_in_bodies_match_the_oracle() {
                 let tag = format!("{} {event} {extended}", shape.0);
                 let oracle = run("o4334", shape, event, stmt, extended, Ddl::Committed);
                 let got = run("t4334", shape, event, stmt, extended, Ddl::InTx);
-                eprintln!(
-                    "TB {tag} => {:?} {:?} | {:?}",
-                    got.stmts, got.after, oracle.stmts
-                );
                 let same = got.stmts == oracle.stmts
                     && got.after == oracle.after
                     && got.probes == oracle.probes;
@@ -128,6 +124,7 @@ fn view_reads_in_bodies_match_the_oracle() {
 
 /// 本体の実行器が受け付けない形（ビューを読む JOIN・集合演算・部分クエリつき DML）は、オラクルと一致するか、
 /// 固定文言の `0A000` で閉じる。閉じるときは名前を含まず、部分適用を残さない。
+// tracked: #3533
 #[test]
 fn unsupported_body_forms_match_the_oracle_or_close_with_a_fixed_message() {
     let bodies = [
@@ -143,11 +140,6 @@ fn unsupported_body_forms_match_the_oracle_or_close_with_a_fixed_message() {
             let origin = "UPDATE s.t SET v = 0 WHERE id = 1";
             let oracle = run_body("c4334o", body, extended, Ddl::Committed, origin);
             let got = run_body("c4334t", body, extended, Ddl::InTx, origin);
-            let _ = shape;
-            eprintln!(
-                "CL {body} {extended} => {:?} | {:?}",
-                got.stmts, oracle.stmts
-            );
             let first = &got.stmts[0];
             let same = got.stmts == oracle.stmts && got.after == oracle.after;
             let closed = first.starts_with("0A000")
@@ -166,6 +158,7 @@ fn unsupported_body_forms_match_the_oracle_or_close_with_a_fixed_message() {
 
 /// 名前を置き換える DDL（`removed` の印）の後は、本体のビュー読み取りを開かず、オラクルと一致するか固定文言の
 /// `0A000` で閉じる。
+// tracked: #3533
 #[test]
 fn replaced_views_keep_body_reads_closed_or_match_the_oracle() {
     let body = format!("SELECT k INTO x FROM vw; {AUDIT}");
@@ -175,7 +168,6 @@ fn replaced_views_keep_body_reads_closed_or_match_the_oracle() {
         let ddl = "CREATE OR REPLACE VIEW vw AS SELECT k FROM vsrc";
         let oracle = run_body_ddl("p4334o", &body, extended, Ddl::Committed, origin, ddl);
         let got = run_body_ddl("p4334t", &body, extended, Ddl::InTx, origin, ddl);
-        eprintln!("RP {extended} => {:?} | {:?}", got.stmts, oracle.stmts);
         let first = &got.stmts[0];
         let same = got.stmts == oracle.stmts && got.after == oracle.after;
         let closed = first.starts_with("0A000")

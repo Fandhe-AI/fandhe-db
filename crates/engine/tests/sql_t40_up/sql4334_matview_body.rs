@@ -53,6 +53,18 @@ const FORMS: &[Form] = &[
         "42701",
     ),
     (
+        "replace existing view with matview body",
+        &[SEQ],
+        "CREATE OR REPLACE VIEW pv AS SELECT id, n FROM secretmv",
+        "42P01",
+    ),
+    (
+        "replace existing view with matview body and aliases",
+        &[SEQ],
+        "CREATE OR REPLACE VIEW pv (id, n) AS SELECT id, n FROM secretmv",
+        "42P01",
+    ),
+    (
         "too many aliases",
         &[SEQ],
         "CREATE VIEW x (a, b, c) AS SELECT * FROM secretmv",
@@ -85,12 +97,14 @@ fn matview_world(
             );
         }
     }
+    // 既存ビューを matview 本文で置き換える形のため、alice は平文のビューを先に確定させておく。
+    auto_ok_as(&core, "alice", "CREATE VIEW pv AS SELECT id, n FROM t");
     (core, g)
 }
 
 fn probe(core: &engine::core::EngineCore, tenant: &str) -> String {
     let mut out = state(core, tenant);
-    for name in ["x", "fresh", "base1"] {
+    for name in ["x", "fresh", "base1", "pv"] {
         out.push_str(&format!(
             " {name}={}",
             shown(&auto_as(
@@ -131,7 +145,6 @@ fn matview_forms_match_the_oracle() {
         for entry in [Entry::Simple, Entry::Ext] {
             let t = observe_form(form, entry, true, "sql4334-mv-t", false);
             let o = observe_form(form, entry, false, "sql4334-mv-o", false);
-            eprintln!("MV {} {entry:?} => {} | {}", form.0, t[0], o[0]);
             let want = form.3;
             let head_ok = if want == "ok" {
                 t[0].starts_with("ok")
@@ -162,7 +175,6 @@ fn implicit_transaction_matches_the_oracle() {
             auto_ok_as(&oc, "alice", d);
         }
         let or = implicit(&oc, &[stmt], None);
-        eprintln!("IMPL {} => {tr:?} | {or:?}", form.0);
         let head_ok = match &tr {
             Ok(()) => form.3 == "ok",
             Err(e) => e.starts_with(form.3),
