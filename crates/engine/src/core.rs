@@ -14132,6 +14132,8 @@ impl EngineCore {
         if txn.cursor_id(name) != Some(expected_id) {
             return Err(crate::sql::allowlist::SqlSurfaceError::invalid_cursor_name());
         }
+        // 中断 portal の再開も `FETCH` と同じ版照合を通す（宣言の後に DDL が入った個体は `0A000`）。
+        txn.check_cursor_catalog_view(name)?;
         self.recheck_held_cursor_before_motion(ctx, session, txn, name)
     }
 

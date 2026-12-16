@@ -317,6 +317,7 @@ fn rollback_to_after_ddl_over_declared_cursor_is_closed_and_missing_name_is_3400
     );
 }
 
+// tracked: #4335, #4346, #3534, #4339
 #[test]
 fn closed_forms_stay_fixed_message_0a000() {
     // removed（改名先が確定済みの RENAME TO）・guarded・WITH HOLD。受け皿: #4335・#4346・#3534。
@@ -416,4 +417,44 @@ fn responses_do_not_depend_on_other_tenants_and_uncommitted_ddl_is_invisible() {
         assert_eq!(r("SELECT id FROM w").err(), Some("42P01"), "{who}");
     }
     step(&core, "alice", &mut s, &mut t, "ROLLBACK").unwrap();
+}
+
+#[test]
+fn resuming_a_portal_after_further_ddl_is_closed_with_the_fixed_message() {
+    let (core, _g) = world("sql4337-resume", false);
+    let mut s = ddl_session();
+    let mut t = core.new_session_transaction();
+    step(&core, "alice", &mut s, &mut t, "BEGIN").unwrap();
+    step(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    )
+    .unwrap();
+    step(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "DECLARE c SCROLL CURSOR FOR SELECT id FROM t",
+    )
+    .unwrap();
+    let id = t.cursor_id("c").expect("declared");
+    // 版が同じ間は再開できる。
+    core.recheck_cursor_before_use_in_txn(&ctx("alice"), &s, &mut t, "c", id)
+        .expect("same view");
+    step(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "ALTER TABLE t ADD COLUMN extra2 TEXT",
+    )
+    .unwrap();
+    let err = core
+        .recheck_cursor_before_use_in_txn(&ctx("alice"), &s, &mut t, "c", id)
+        .expect_err("stale view must be rejected");
+    assert_eq!(format!("{}: {err}", err.wire_code()), GATE);
 }
