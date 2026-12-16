@@ -458,3 +458,46 @@ fn resuming_a_portal_after_further_ddl_is_closed_with_the_fixed_message() {
         .expect_err("stale view must be rejected");
     assert_eq!(format!("{}: {err}", err.wire_code()), GATE);
 }
+
+/// 別テナントの主体からの `FETCH`／`MOVE` は、DDL 済みの Tx でも版照合より先に主体照合で
+/// 不在のカーソルと同じ `34000` になる（held カーソルの存在を漏らさない）。
+#[test]
+fn foreign_tenant_motion_on_a_held_cursor_after_ddl_is_34000_like_absent() {
+    let path = unique_db_path("sql4337-held-foreign");
+    let _g = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .accept_with_hold_cursors_for_tests();
+    auto(&core, "alice", "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    auto(&core, "bob", "CREATE TABLE tb (id BIGINT PRIMARY KEY)");
+    let mut sa = ddl_session();
+    let mut t = core.new_session_transaction();
+    for sql in [
+        "BEGIN",
+        "DECLARE hc SCROLL CURSOR WITH HOLD FOR SELECT id FROM t",
+        "COMMIT",
+    ] {
+        step(&core, "alice", &mut sa, &mut t, sql).unwrap();
+    }
+    let norm = |e: String, n: &str| e.replace(n, "N");
+    for verb in ["FETCH NEXT FROM", "MOVE NEXT FROM"] {
+        let mut run = |name: &str| {
+            let mut sb = ddl_session();
+            step(&core, "bob", &mut sb, &mut t, "BEGIN").unwrap();
+            step(
+                &core,
+                "bob",
+                &mut sb,
+                &mut t,
+                "ALTER TABLE tb ADD COLUMN x TEXT",
+            )
+            .unwrap();
+            let e = step(&core, "bob", &mut sb, &mut t, &format!("{verb} {name}")).unwrap_err();
+            step(&core, "bob", &mut sb, &mut t, "ROLLBACK").unwrap();
+            e
+        };
+        let held = run("hc");
+        assert!(held.starts_with("34000"), "{verb}: {held}");
+        assert_eq!(norm(held, "hc"), norm(run("nope"), "nope"), "{verb}");
+    }
+}
