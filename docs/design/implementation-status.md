@@ -4028,3 +4028,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4336_ctas_after_rename`・`sql4336_drop_constraint_view_reads` を新設し、`sql3860`・`sql3782`・`sql3783`・`sql3740` の対象行を更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: `removed`・作り直しの後は #4335、SCHEMA の DDL の後の CTAS は #4339、権限系 DDL の後の CTAS は #4347。
+
+## Issue #4337 DDL を積んだ Tx のカーソルの FETCH を受理する
+
+- 関連: SQL-80・WIRE-15 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4337 の実装記録」
+- 変更: `check_post_ddl_statement` に `Cursor` の腕を足し、`DECLARE` の内側の形ゲート（`check_post_ddl_cursor_inner`）と、`FETCH`／`MOVE` の宣言時の版の照合（`check_cursor_catalog_view`）を足した。
+- テスト: engine の `sql4337_txn_cursor_after_ddl` を新設し、`sql3720`・`sql3740` の対象行を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: guarded の Tx のカーソルは #4346、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD` は #3534、DDL 側の `55006` は対応しない（設計記録）。

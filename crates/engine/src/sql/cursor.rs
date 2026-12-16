@@ -1050,6 +1050,8 @@ struct OpenCursor {
     /// 未送信の行を wire 層の中断 portal に残している間 `true`（`WITH HOLD` の個体のみ。ADR D2）。
     /// `true` の間の別の取得は `55000`。COMMIT による移動を越えて残る。
     pending_portal_rows: bool,
+    /// 宣言時の Tx の表・索引の見え方の版（DDL を積んでいない間は `None`）。DDL 済みの Tx の `FETCH`／`MOVE` が照合する。
+    declared_view: Option<crate::sql::transaction::TxnCatalogView>,
 }
 
 /// 記録 1 件の課金量（保持バイト数に `Box` のポインタ分を足した値。ADR D5）。登録時の課金と、行の生成前の
@@ -1211,9 +1213,29 @@ impl CursorRegistry {
                 hold,
                 premise: premise.map(Box::new),
                 pending_portal_rows: false,
+                declared_view: None,
             },
         );
         Ok(())
+    }
+
+    /// 宣言直後の個体に、宣言時の Tx の版を刻む（不在なら何もしない）。
+    pub(crate) fn stamp_declared_view(
+        &mut self,
+        name: &str,
+        view: Option<crate::sql::transaction::TxnCatalogView>,
+    ) {
+        if let Some(c) = self.cursors.get_mut(name) {
+            c.declared_view = view;
+        }
+    }
+
+    /// 名前のカーソルの宣言時の版。外側の `None` は不在、内側の `None` は DDL を積む前の宣言。
+    pub(crate) fn declared_view_of(
+        &self,
+        name: &str,
+    ) -> Option<Option<crate::sql::transaction::TxnCatalogView>> {
+        self.cursors.get(name).map(|c| c.declared_view)
     }
 
     /// 不在（`34000`）→ 中断 portal に未送信の行がある個体（`55000`）→ NO SCROLL での後退走査（`55000`）の共通前段。`fetch`／`move_cursor` が

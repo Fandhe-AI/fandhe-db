@@ -1418,7 +1418,6 @@ fn responses_are_identical_across_tenants_and_blind_to_foreign_schema_objects() 
 /// Tx の既存の許可リストの規則（ルーチン呼び出し・FETCH は `0A000`）。トリガ付き表の UPDATE／DELETE は自動コミットと一致する（#3737）。
 /// FROM 付きの SELECT の選択リスト・WHERE の関数呼び出しは、自動コミットでも同じ拒否で応答が一致する。
 #[test]
-// tracked: #4337
 // intentional: docs/design/explicit-transaction.md
 fn trigger_bodies_routines_and_cursors_never_read_the_dropped_view() {
     let (base, _g1) = acl_world("sql3720-rt-b", "granted", true);
@@ -1489,6 +1488,26 @@ fn trigger_bodies_routines_and_cursors_never_read_the_dropped_view() {
     let cur = ["DECLARE c CURSOR FOR SELECT id FROM v", "DROP VIEW v"];
     let (r, _) = run_obs(&core, &obs(OPERATOR, &cur, "FETCH ALL FROM c"));
     assert!(matches!(r, Resp::Err("0A000", _)), "{r:?}");
+    // DROP の後に生きている表で宣言したカーソルは受理し、オラクルと一致する。
+    let live_pre = ["DROP VIEW v", "DECLARE c CURSOR FOR SELECT id FROM u"];
+    let live_base = ["DECLARE c CURSOR FOR SELECT id FROM u"];
+    let (t, b) = (
+        run_obs(&core, &obs(OPERATOR, &live_pre, "FETCH ALL FROM c")),
+        run_obs(&base, &obs(OPERATOR, &live_base, "FETCH ALL FROM c")),
+    );
+    assert!(
+        matches!(&t.0, Resp::Done(d) if d.contains("Fetch(")),
+        "{:?}",
+        t.0
+    );
+    assert_eq!(t, b);
+    // 消えたビューの宣言は両世界で 42P01。
+    let gone_pre = ["DROP VIEW v"];
+    let decl = "DECLARE c CURSOR FOR SELECT id FROM v";
+    assert_eq!(
+        run_obs(&core, &obs(OPERATOR, &gone_pre, decl)),
+        run_obs(&base, &obs(OPERATOR, &[], decl))
+    );
 }
 
 /// CASCADE: 依存ビューの連鎖は全部「無い」になり、matview が連鎖に入る形（直接・ビュー越し）も受理側。

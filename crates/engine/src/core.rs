@@ -14042,12 +14042,18 @@ impl EngineCore {
             } => self.declare_cursor_rows(ctx, session, txn, name, query, *scroll, *hold, false),
             CursorStatement::Fetch { name, direction } => {
                 // `ALL` の上限は結果行数 cap と同じ値で多層防御として判定する（Issue #3174・#3335）。
+                // 版照合の前に主体照合を行う（別ロール・別テナントには不在と同じ `34000`。存在を漏らさない）。
+                self.check_cursor_caller_in_txn(ctx, session, txn, name)?;
+                txn.check_cursor_catalog_view(name)?;
                 self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
                 let result =
                     txn.fetch_cursor(name, *direction, self.result_limits.max_result_rows())?;
                 Ok(crate::sql::SqlOutcome::Fetch(result))
             }
             CursorStatement::Move { name, direction } => {
+                // 版照合の前に主体照合を行う（別ロール・別テナントには不在と同じ `34000`。存在を漏らさない）。
+                self.check_cursor_caller_in_txn(ctx, session, txn, name)?;
+                txn.check_cursor_catalog_view(name)?;
                 self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
                 let moved = txn.move_cursor(name, *direction)?;
                 Ok(crate::sql::SqlOutcome::Move(moved))
@@ -14130,6 +14136,9 @@ impl EngineCore {
         if txn.cursor_id(name) != Some(expected_id) {
             return Err(crate::sql::allowlist::SqlSurfaceError::invalid_cursor_name());
         }
+        // 中断 portal の再開も `FETCH` と同じ版照合を通す（宣言の後に DDL が入った個体は `0A000`）。
+        self.check_cursor_caller_in_txn(ctx, session, txn, name)?;
+        txn.check_cursor_catalog_view(name)?;
         self.recheck_held_cursor_before_motion(ctx, session, txn, name)
     }
 
@@ -14270,6 +14279,9 @@ impl EngineCore {
         };
         #[cfg(test)]
         declare_stage_hook::fire(declare_stage_hook::DeclareStage::Validated);
+        if !outside_txn && txn.has_ddl() {
+            txn_ddl::check_post_ddl_cursor_inner(session, &inner)?;
+        }
         let parsed = hits.recorded_names();
         txn.ensure_cursor_declarable(name)?;
         // 既存カーソルの保持量を差し引いた残容量を内側 SELECT の生成予算にする。
