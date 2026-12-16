@@ -4036,3 +4036,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4337_txn_cursor_after_ddl` を新設し、`sql3720`・`sql3740` の対象行を更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: guarded の Tx のカーソルは #4346、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD` は #3534、DDL 側の `55006` は対応しない（設計記録）。
+
+## Issue #4340 表の DDL を積んだ Tx の CREATE MATERIALIZED VIEW を受理する
+
+- 関連: SQL-80・TABLE-42・SQL-31 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4340 の実装記録」
+- 変更: `check_post_ddl_statement` に `CreateMaterializedView` の腕を足し、`txn_matview_ddl.rs` の一律拒否を多重防御・write txn での名前確認・取り直しの拒否へ置き換えた。本文の束縛を `prepare_create_matview`（`MatviewBinding::Writer`）に切り出し、共有 write txn から読む。
+- テスト: engine の `sql4340_txn_matview_after_table_ddl` を新設し、`sql80_txn_matview_ddl`・`sql3552_txn_matview_interplay`・wire の `sql80_txn_matview_ddl` の対象行を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 権限・関数・`removed`・SCHEMA の DDL の後の CREATE、名前の取り直し、DDL 後の REFRESH・DROP は #3533。PG17 の実機照合は未実施。

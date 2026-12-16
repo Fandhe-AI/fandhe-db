@@ -6596,7 +6596,7 @@ Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` �
 - **残した拒否**（`0A000`。受け皿 #3533）: 同じ Tx で DDL を積んだ後の REFRESH・DROP、SCHEMA 配下の REFRESH
 - **テスト**: `table_rls/sql80_txn_matview_ddl.rs`（受理・COMMIT・ROLLBACK・`ROLLBACK TO`・`CONCURRENTLY`・`WITH NO DATA`・包含しない構成の `42501` と writer を取らないこと）、`sql80_txn_matview_generation_reuse.rs` の T8（REFRESH の ROLLBACK 後の世代の再利用）、`sql3554`・`sql3746_matrix`・`sql4235_entries`（CASCADE が matview に届く形の受理）、wire の `sql80_txn_matview_ddl.rs`
 - **注記の付け替え**: `tracked: #3703` を `crates/` から全て外した。未対応の例に使っていた拒否固定 4 本は一時表の DDL（`intentional: docs/design/temp-table.md`）へ差し替えた
-- **対象外**: DDL 後・SCHEMA 配下の REFRESH と DDL 後の DROP は #3533、DDL を積んだ Tx の CREATE は #4340。PG17 の実機照合は未実施
+- **対象外**: DDL 後・SCHEMA 配下の REFRESH と DDL 後の DROP は #3533、DDL を積んだ Tx の CREATE は #4340 で受理（「#4340 の実装記録」）。PG17 の実機照合は未実施
 
 ## #4329 の実装記録（Tx 内の `DROP VIEW ... CASCADE` の連鎖に中断の確認点を足す）
 
@@ -6791,3 +6791,14 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 | `sql3740_txn_after_drop_constraint` | 印の探針を「DDL を積む前に宣言したカーソル」に替え、`intentional:` にした |
 
 テストは `sql4337_txn_cursor_after_ddl`（オラクル一致・拒否側・3 テナントと未確定 DDL の不可視）。
+
+## #4340 の実装記録（表の DDL を積んだ Tx の `CREATE MATERIALIZED VIEW`。SQL-80・TABLE-42・SQL-31 のポインタ。親 #3533）
+
+- **受理した形**: 表・列・索引・制約の DDL、改名（`RENAME TO`・`RENAME COLUMN`）、`ALTER COLUMN TYPE`、`DROP`（表・索引・ビュー・列）、同名の作り直し（`recreated`）、先行する CREATE（matview を葉にする本文を含む）の後の `CREATE MATERIALIZED VIEW`（`WITH [NO] DATA`・`IF NOT EXISTS`・列別名）。結果・SQLSTATE・COMMIT 後の各文脈の読み取りは、同じ DDL を autocommit で先に確定させた世界と一致する（`table_rls/sql4340_txn_matview_after_table_ddl.rs`）
+- **判定順**: DDL 権限 → 作成先の検査 → 本文の静的検査 → SCHEMA 配下は `0A000` → 多重防御（閉じる印は `0A000`。writer 取得前）→ 実体化の認可（`42501`。writer・名前の判定より前）→ writer → 名前の存在確認（DDL 後は write txn 上で関係・索引・SEQUENCE を確認）→ DROP した名前の取り直しは `0A000` → 重ね見の区間の確認 → 本文の束縛（出力列・評価計画・照合順序。DDL 後は共有 write txn を読む `MatviewBinding::Writer`）→ DDL 後は本文の形のゲート（CTAS の内側と同じ述語）→ DDL の印 → 本体。形のゲートは束縛の後（`42P01`・`42703` をオラクルと同じ順で返す）
+- **読み取り元**: 出力列・評価計画・名前の確認・照合順序の検査・実行者の文脈の評価のすべてが共有 write txn。確定済みカタログで判定・解決する経路は新設していない。世代を鍵にするキャッシュへ write txn の内容は載せない
+- **境界**: 同期で評価するのは実行者の文脈だけで、他文脈の印は COMMIT の成功後にだけジョブへ積む（#3945 の設計のまま）。実行者が注入された全文脈を包含しない構成は、DDL の有無によらず固定の `42501`
+- **閉じたまま**（`0A000`。受け皿 #3533）: 権限・ポリシー・ロール・トリガ・関数の DDL の後、`removed`（結線していない名前を消す DDL）の後、SCHEMA の DDL・SCHEMA 配下の関係の作成・削除の後、SCHEMA 配下の CREATE、同じ Tx で DROP した名前の取り直し、V2（ACL の照会を要する束縛ロール）、一時表の経路、DDL 後の REFRESH・DROP MATERIALIZED VIEW
+- **拡張クエリ**: 版の刻印のある準備済み portal は簡易クエリと同じ許可リストを通る。版の刻印が無い生の解析結果は従来どおり閉じたまま。wire の結合テストは簡易クエリ（明示・暗黙 Tx）のみ固定し、拡張クエリの実機での確認は未実施
+- **試験**: engine の `sql4340_txn_matview_after_table_ddl`（オラクル比較・拒否の固定・ROLLBACK／`ROLLBACK TO`・3 テナント×有無・期限切れ）と、`sql80_txn_matview_ddl`・`sql3552_txn_matview_interplay`・wire の `sql80_txn_matview_ddl` の対象行の更新。PG17 の実機照合は未実施
+- **注記**: `tracked: #4340` を `crates/` から全て外し、閉じたままの行は `tracked: #3533` へ付け替えた

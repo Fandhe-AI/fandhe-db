@@ -11,7 +11,7 @@
 //!   包含する構成では受理される。autocommit は分離した実行境界のまま成功する。
 //! - Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW`（#3703）も同じ認可で、包含しない構成は固定の `42501`。
 //!   同じ Tx で DDL を積んだ後・SCHEMA 配下の REFRESH は `0A000`（受け皿 #3533）。
-//! - 同じ Tx で DDL を積んだ後の CREATE・SCHEMA 配下などの未対応の形も `0A000`（受け皿 #3533）。
+//! - 表の DDL を積んだ後の CREATE は受理する（#4340）。権限・ポリシーの DDL の後・SCHEMA 配下などの未対応の形は `0A000`（受け皿 #3533）。
 //!
 //! `sql80_txn_object_ddl.rs` と同じ流儀。
 
@@ -675,36 +675,54 @@ fn gate_order_and_read_only() {
     assert_eq!(auto_code(&core, "alice", "SELECT body FROM fresh"), "42P01");
 }
 
-/// 未対応の形は `0A000` で fail-closed になり、何も残さない（受け皿は #3533）。
-// tracked: #4340
+/// 未対応の形は `0A000` で fail-closed になり、何も残さない（受け皿は #3533）。表の DDL・先行する CREATE の後は
+/// Issue #4340 で受理する。
+// tracked: #3533
 #[test]
 fn unsupported_shapes_are_rejected_without_a_trace() {
     let (core, _g) = new_core("s80-mv-unsupported");
     let mut session = ddl_session();
 
-    // 同じ Tx で DDL を積んだ後の CREATE（本文の束縛が確定済みカタログを読むため）。
-    // tracked: #4340
-    for setup in [
+    // 表の DDL を積んだ後の CREATE は受理する（Issue #4340。束縛・評価とも write txn を読む）。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
         "CREATE TABLE side (note TEXT)",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_late AS SELECT body FROM docs",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT body FROM mv_late"),
+        "42P01"
+    );
+    // 権限・ポリシーの DDL を積んだ後は閉じたまま（受け皿は #3533）。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
         "CREATE POLICY p_all ON docs USING (true)",
-    ] {
-        let mut txn = core.new_session_transaction();
-        begin(&core, &mut session, &mut txn);
-        tx_ok(&core, &mut session, &mut txn, setup);
-        assert_eq!(
-            tx_code(
-                &core,
-                &mut session,
-                &mut txn,
-                "CREATE MATERIALIZED VIEW mv_late AS SELECT body FROM docs"
-            ),
-            "0A000",
-            "{setup}"
-        );
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    }
-    // 同じ Tx で 2 つ目の CREATE も同様。
-    // tracked: #4340
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE MATERIALIZED VIEW mv_late AS SELECT body FROM docs"
+        ),
+        "0A000"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // 同じ Tx で 2 つ目の CREATE も受理する。
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(
@@ -713,18 +731,19 @@ fn unsupported_shapes_are_rejected_without_a_trace() {
         &mut txn,
         "CREATE MATERIALIZED VIEW mv_new AS SELECT body FROM docs WITH NO DATA",
     );
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "CREATE MATERIALIZED VIEW mv_new2 AS SELECT body FROM docs WITH NO DATA"
-        ),
-        "0A000"
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_new2 AS SELECT body FROM docs WITH NO DATA",
     );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(
         auto_code(&core, "alice", "SELECT body FROM mv_new"),
+        "42P01"
+    );
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT body FROM mv_new2"),
         "42P01"
     );
 
@@ -991,8 +1010,8 @@ fn expire_at_every_check_point(core: &EngineCore, sql: &str, settled: impl Fn())
 
 /// 名前の存在確認は writer 取得後の確定済みスナップショットの点引きで行うため、先行する文が write txn に
 /// 何も積んでいない（何もしない DDL の no-op・savepoint で巻き戻した DDL・失敗した CREATE から戻った後）ときだけ
-/// 受理され、DDL を積んだ後の CREATE は `0A000` になる。最終的な衝突判定は write txn 上（`begin_streamed_create_in_txn`）。
-// tracked: #4340
+/// 受理される。DDL を積んだ後の CREATE は write txn 上で名前を確認する（Issue #4340。既存の名前は `42P07`）。最終的な衝突判定は
+/// write txn 上（`begin_streamed_create_in_txn`）。
 #[test]
 fn snapshot_name_check_agrees_with_the_write_txn_for_prior_statements() {
     let (core, _g) = new_core("s80-mv-snapshot-check");
@@ -1046,7 +1065,7 @@ fn snapshot_name_check_agrees_with_the_write_txn_for_prior_statements() {
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
     assert_eq!(texts(&core, "alice", "SELECT body FROM side").len(), 1);
 
-    // 同じ Tx で DDL を積んだ後は、同じ名前の CREATE も `0A000`（スナップショットが古い名前を見ない）。
+    // 同じ Tx で DDL を積んだ後は、同じ名前の CREATE は write txn 上の確認で `42P07`（オラクルと同じ）。
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(
@@ -1062,7 +1081,7 @@ fn snapshot_name_check_agrees_with_the_write_txn_for_prior_statements() {
             &mut txn,
             "CREATE MATERIALIZED VIEW side2 AS SELECT body FROM docs"
         ),
-        "0A000"
+        "42P07"
     );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 
@@ -1352,7 +1371,7 @@ fn index_on_a_matview_created_in_the_same_transaction_works() {
 
 /// CREATE MATERIALIZED VIEW の後に同じ Tx で許可リストを通る他の DDL の応答（設計記録の表と一致させる）。
 /// 食い違いを残さないため、各文の応答（と COMMIT の可否）を固定する。
-// tracked: #3533, #4340
+// tracked: #3533
 #[test]
 fn ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table() {
     // (名前, CREATE の後に続ける文, 期待する各応答, COMMIT 後も Tx が生きているか)
@@ -1416,7 +1435,7 @@ fn ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table
         (
             "second create",
             &["CREATE MATERIALIZED VIEW mvb AS SELECT body FROM mv"],
-            &["0A000"],
+            &["ok"],
         ),
         (
             "refresh the matview",

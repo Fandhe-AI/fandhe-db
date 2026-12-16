@@ -1086,6 +1086,12 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::InsertSelect(v) => {
             !removed && post_ddl_insert_select_inner_allowed(session, &v.query)
         }
+        // Issue #4340（SQL-80・TABLE-42 のポインタ）: `CREATE MATERIALIZED VIEW` は、本文の束縛・評価計画・名前の確認とも
+        // 共有 write txn を読む（`core/txn_matview_ddl.rs`）。本文の形のゲートは束縛の後に入口が掛ける。`removed`・`schema_changed`・
+        // `schema_relations_created`・一時表の経路は閉じたまま（`guarded` は上の分岐。受け皿は #3533）。
+        ParsedSql::CreateMaterializedView(_) => {
+            !removed && !schema_changed && !temp_routed && !txn.ddl_schema_relations_created()
+        }
         // Issue #3860: `CREATE TABLE ... AS` は、出力列の導出・ENUM の解決・内側の評価・名前の確認とも共有 write txn を読む
         // （`core/txn_ctas.rs`）。内側の形は構文段の後でしか分からないため、形のゲート（`check_post_ddl_ctas_inner`）は
         // 入口が重ね見の区間で検証した後に掛ける。`removed`・`recreated`・`schema_changed` は閉じたまま（`guarded` は上の分岐）。
