@@ -4004,4 +4004,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4332_txn_explain_view_forms` を新設し、既存の拒否固定テストの注記を付け替えた。wire の `sql3778_txn_explain_merge` を更新。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 部分クエリ元の内側がビューの形は #4333、matview 元は #3534、`removed`・SCHEMA・guarded の Tx の `EXPLAIN` は #4335・#4338・#4345。
-
