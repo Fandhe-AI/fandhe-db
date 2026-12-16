@@ -24,7 +24,9 @@ use crate::policy::PolicyContext;
 use crate::sql::allowlist::{BufferedOrigin, SqlSurfaceError, Statement};
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::{require_ddl, DdlStatementKind, Principal};
-use crate::sql::transaction::{GuardedKind, GuardedMarks, SessionTransaction, ACL_CATALOG_KINDS};
+use crate::sql::transaction::{
+    GuardedKind, GuardedMarks, GuardedUnit, SessionTransaction, ACL_CATALOG_KINDS,
+};
 use crate::sql::SqlOutcome;
 
 fn internal() -> SqlSurfaceError {
@@ -791,11 +793,8 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// 後続文を種別ごとに受理する guarded の種別の集合（空 = 全種別が未結線で、従来どおり拒否）。
 /// 種別を足す PR は、和を見る読み手の監査表（`docs/design/explicit-transaction.md`）を同じ PR で見直す。
 /// `SchemaUsage` は入れない（受理は `ddl_schema_usage_only` と列挙した形だけが決める）。
-/// `Policy` は [`policy_marks_allow`]、`Privilege`・`Role`・`Owner` は [`acl_catalog_marks_allow_in`]、`Trigger` は
-/// [`trigger_marks_allow_in`] が列挙した形だけを受理する（Issue #4150・#4151・#4153・#4154。
-/// SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ）。
-/// ACL 系の 3 種別は [`ACL_CATALOG_KINDS`]（読み取り元を write txn へそろえる述語と同じ集合）から導く。別に書くと、
-/// 片方だけへ種別を足したとき受理と読み取り元がずれるため。
+/// 列挙した形は [`guarded_followers_allow`] が受理する（単体テストで `statement_followers` の単位の和と一致を固定）。
+/// ACL 系の 3 種別は [`ACL_CATALOG_KINDS`] から導く（受理と読み取り元をずらさないため）。
 const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::of(GuardedKind::Policy)
     .with(GuardedKind::Trigger)
     .union(ACL_CATALOG_KINDS);
@@ -803,14 +802,6 @@ const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::of(GuardedKind::Policy)
 /// 立っている guarded の印がすべて結線済みの種別か。印が無い Tx は真。
 pub(super) fn guarded_marks_all_wired(txn: &SessionTransaction<'_>) -> bool {
     txn.guarded_marks().is_subset_of(WIRED_GUARDED_KINDS)
-}
-
-/// `Policy` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4150）。ポリシーの適用点は write txn を読む
-/// （`policy_write_txn_tests`）ため、読み取り・DML・EXPLAIN・COPY はそれで判定される。確定済みカタログや独自の
-/// read txn を読む形（CTAS・結合 DML・`MERGE`・データ変更 CTE・SEQUENCE 関数・一時表の経路等）は固定文言の `0A000`
-/// のまま（#3533 の残件。「#4155 の整理記録」）。DDL・Tx 制御・`SET`/`SHOW` は従来どおり受理する。
-fn policy_marks_allow(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
-    ddl_control_or_session_allowed(parsed) || schema_usage_only_allows(session, parsed, temp_routed)
 }
 
 /// DDL・Tx 制御・セキュリティ DDL・セッション変数の `SET`/`SHOW`（結線済みの guarded の許可リストが共通で受理する形）。
@@ -839,33 +830,26 @@ fn ddl_control_or_session_allowed(parsed: &ParsedSql) -> bool {
     }
 }
 
-/// `Privilege`・`Role`・`Owner` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4151・#4152・#4154。SQL-80・SQL-40 のポインタ）。
-/// `ddl_acl_catalog_only`（印が 3 種別の部分集合で他の DDL なし）のときだけ、[`schema_usage_only_allows`] が列挙する形
-/// （読み取り・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系）を受理する。解決器・USAGE・表の ACL・
-/// 関数 EXECUTE・COPY の宛先・ロールの閉包・所有者は同じ write txn を読む（`ddl_acl_writer_wired`）。
-/// ビュー経由の書き込み・DO（意図的な拒否）と、`SET ROLE`・列挙外の形・他種別との混在（#3533。「#4155 の整理記録」）は固定文言の `0A000`。
-fn acl_catalog_marks_allow_in(
+/// 結線済みの guarded を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4150・#4151・#4153・#4154。
+/// SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ）。
+/// - 常に受理: DDL・Tx 制御・セキュリティ DDL・`SET`/`SHOW`。
+/// - 単位が 1 つに定まるとき: [`schema_usage_only_allows`] が列挙する形（読み取り・DML・EXPLAIN・COPY 等）。
+/// - 閉じる（固定文言の `0A000`）: 単位をまたぐ混在・ビュー経由の書き込み・DO・列挙外の形（#3533。「#4155 の整理記録」）。
+fn guarded_followers_allow(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
     parsed: &ParsedSql,
     temp_routed: bool,
 ) -> bool {
     ddl_control_or_session_allowed(parsed)
-        || (txn.ddl_acl_catalog_only() && schema_usage_only_allows(session, parsed, temp_routed))
+        || (guarded_follower_forms_open(txn)
+            && schema_usage_only_allows(session, parsed, temp_routed))
 }
 
-/// `Trigger` を積んだ Tx で受理する形の許可リスト（既定は偽。Issue #4153。SQL-80・TABLE-45 のポインタ）。
-/// `ddl_trigger_only`（印がちょうど `{Trigger}`）のときだけ、[`schema_usage_only_allows`] が列挙する形を受理する。
-/// 発火計画・NOT NULL の延期判定は write txn のトリガ定義を読む。ビュー経由の書き込み・DO・列挙外の形と
-/// 混在（#3533 の残件。「#4155 の整理記録」）は固定文言の `0A000`。
-fn trigger_marks_allow_in(
-    session: &SessionState,
-    txn: &SessionTransaction<'_>,
-    parsed: &ParsedSql,
-    temp_routed: bool,
-) -> bool {
-    ddl_control_or_session_allowed(parsed)
-        || (txn.ddl_trigger_only() && schema_usage_only_allows(session, parsed, temp_routed))
+/// 列挙した形（[`schema_usage_only_allows`]）を開けてよい Tx か。文の形に依らない部分。
+fn guarded_follower_forms_open(txn: &SessionTransaction<'_>) -> bool {
+    txn.guarded_wired_unit()
+        .is_some_and(GuardedUnit::statement_followers)
 }
 
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
@@ -1033,19 +1017,7 @@ pub(super) fn check_post_ddl_statement(
             Err(after_guarded_ddl_unsupported())
         };
     }
-    if txn.guarded_marks().contains(GuardedKind::Policy)
-        && !policy_marks_allow(session, parsed, temp_routed)
-    {
-        return Err(after_guarded_ddl_unsupported());
-    }
-    if txn.guarded_marks().intersects(ACL_CATALOG_KINDS)
-        && !acl_catalog_marks_allow_in(session, txn, parsed, temp_routed)
-    {
-        return Err(after_guarded_ddl_unsupported());
-    }
-    if txn.guarded_marks().contains(GuardedKind::Trigger)
-        && !trigger_marks_allow_in(session, txn, parsed, temp_routed)
-    {
+    if txn.has_guarded_ddl() && !guarded_followers_allow(session, txn, parsed, temp_routed) {
         return Err(after_guarded_ddl_unsupported());
     }
     let allowed = match parsed {
@@ -1262,15 +1234,11 @@ pub(super) fn check_post_ddl_copy(
     if !guarded_marks_all_wired(txn) && !txn.ddl_schema_usage_only() {
         return Err(after_guarded_ddl_unsupported());
     }
-    // 権限・ロール・所有者は、印がその 3 種別だけで、一時表を参照しない永続の `COPY`（両方向）だけ受理する（混在は #3533 の残件）。
-    if txn.guarded_marks().intersects(ACL_CATALOG_KINDS)
-        && !(txn.ddl_acl_catalog_only() && is_persistent)
-    {
-        return Err(after_guarded_ddl_unsupported());
-    }
-    // `Trigger` も同じ形（印が `{Trigger}` だけ・永続の `COPY` だけ）。
-    if txn.guarded_marks().contains(GuardedKind::Trigger)
-        && !(txn.ddl_trigger_only() && is_persistent)
+    // 印が 1 単位に収まるときだけ受理する（混在は #3533 の残件）。権限系・トリガは永続の `COPY`（両方向）に限る。
+    if txn.has_guarded_ddl()
+        && !txn
+            .guarded_wired_unit()
+            .is_some_and(|u| !u.copy_persistent_only() || is_persistent)
     {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -1632,7 +1600,10 @@ fn usage_only_extended_allows(
         return false;
     }
     let inner = parsed.peel_session_route();
-    if txn.ddl_schema_usage_only() || txn.ddl_acl_catalog_only() {
+    if txn
+        .guarded_wired_unit()
+        .is_some_and(GuardedUnit::extended_followers)
+    {
         matches!(inner, ParsedSql::Copy(_)) || schema_usage_only_allows(session, inner, false)
     } else {
         false
@@ -3172,10 +3143,11 @@ mod needs_acl_tests {
 /// guarded の後続文ゲートの述語（Issue #4149。SQL-80・SQL-40 のポインタ）の単体テスト。
 #[cfg(test)]
 mod wired_predicate_tests {
-    use super::{guarded_marks_all_wired, WIRED_GUARDED_KINDS};
+    use super::{guarded_follower_forms_open, guarded_marks_all_wired, WIRED_GUARDED_KINDS};
     use crate::sql::mode::SessionState;
     use crate::sql::transaction::{
-        GuardedKind, GuardedMarks, SessionTransaction, TransactionLimits,
+        GuardedKind, GuardedMarks, GuardedUnit, SessionTransaction, TransactionLimits,
+        ACL_CATALOG_KINDS,
     };
     use crate::storage::Storage;
     use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
@@ -3201,6 +3173,71 @@ mod wired_predicate_tests {
                 .with(GuardedKind::Owner)
                 .with(GuardedKind::Trigger)
         );
+    }
+
+    /// 簡易クエリの許可リストの単位は、結線済みの集合（`SchemaUsage` を除く）と一致する。
+    #[test]
+    fn statement_follower_units_cover_the_wired_set() {
+        let union = crate::sql::transaction::GUARDED_UNITS
+            .into_iter()
+            .filter(|u| u.statement_followers())
+            .fold(GuardedMarks::default(), |acc, u| acc.union(u.kinds()));
+        assert_eq!(union, WIRED_GUARDED_KINDS);
+    }
+
+    /// 全 128 集合 × clean／汚れ × 永続／一時で、開閉・COPY・拡張クエリの判定が旧式の合成と一致する。
+    #[test]
+    fn consolidated_gates_match_the_previous_composition() {
+        let path = unique_db_path("wired-gates");
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path).expect("open storage");
+        for dirty in [false, true] {
+            for bits in 1u8..128 {
+                let mut txn = SessionTransaction::new(TransactionLimits::default());
+                txn.begin(&storage, &SessionState::default()).unwrap();
+                let kinds: Vec<GuardedKind> = ALL_KINDS
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| bits >> i & 1 == 1)
+                    .map(|(_, k)| k)
+                    .collect();
+                for k in &kinds {
+                    txn.mark_ddl_guarded(*k);
+                }
+                if dirty {
+                    txn.mark_ddl_started();
+                }
+                let has = |k: GuardedKind| kinds.contains(&k);
+                let acl = kinds.iter().any(|k| ACL_CATALOG_KINDS.contains(*k));
+                let wired = kinds.iter().all(|k| WIRED_GUARDED_KINDS.contains(*k));
+                let only_acl = kinds.iter().all(|k| ACL_CATALOG_KINDS.contains(*k)) && !dirty;
+                let only_trigger = kinds.iter().all(|k| *k == GuardedKind::Trigger) && !dirty;
+                let only_usage = kinds.iter().all(|k| *k == GuardedKind::SchemaUsage) && !dirty;
+                let ctx = format!("dirty={dirty} {kinds:?}");
+                // 許可リストの本体側の開閉（wired のときだけ意味がある）。
+                if wired {
+                    let old = (!acl || only_acl) && (!has(GuardedKind::Trigger) || only_trigger);
+                    assert_eq!(guarded_follower_forms_open(&txn), old, "{ctx}");
+                }
+                // COPY（`has_ddl` のときの guarded 部分）。
+                for persistent in [false, true] {
+                    let old_ok = (wired || only_usage)
+                        && (!acl || (only_acl && persistent))
+                        && (!has(GuardedKind::Trigger) || (only_trigger && persistent));
+                    if wired || only_usage {
+                        let got = txn
+                            .guarded_wired_unit()
+                            .is_some_and(|u| !u.copy_persistent_only() || persistent);
+                        assert_eq!(got, old_ok, "{ctx} persistent={persistent}");
+                    }
+                }
+                // 拡張クエリ。
+                let ext = txn
+                    .guarded_wired_unit()
+                    .is_some_and(GuardedUnit::extended_followers);
+                assert_eq!(ext, only_usage || (acl && only_acl), "{ctx}");
+            }
+        }
     }
 
     /// 全 128 集合で、述語は「印が `{Policy, Privilege, Role, Owner, Trigger}` の部分集合」と一致する。

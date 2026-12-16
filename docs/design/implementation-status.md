@@ -4044,3 +4044,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4340_txn_matview_after_table_ddl` を新設し、`sql80_txn_matview_ddl`・`sql3552_txn_matview_interplay`・wire の `sql80_txn_matview_ddl` の対象行を更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 権限・関数・`removed`・SCHEMA の DDL の後の CREATE、名前の取り直し、DDL 後の REFRESH・DROP は #3533。PG17 の実機照合は未実施。
+
+## Issue #4342 guarded の許可リストと読み取り元の述語を種別の和を入力にした形へ整理する
+
+- 関連: SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4342 の実装記録」
+- 変更: `GuardedUnit`・`guarded_wired_unit` を新設し、許可リスト 3 本を `guarded_followers_allow` へ統合。COPY・拡張クエリの判定も単位の述語へ寄せた。受理する形・SQLSTATE・文言は不変。
+- テスト: `transaction.rs`・`txn_ddl.rs` の単体テストを追加（参照モデルとの総当たり）。既存テスト・結合テストは無変更。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 混在の受理は #4345、ACL 判定の write txn 対応は #4343。
