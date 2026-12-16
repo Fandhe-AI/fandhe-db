@@ -94,6 +94,7 @@ mod sql40_grant_revoke;
 mod sql40_object_owner;
 mod sql40_schema_grant;
 mod sql40_sequence_function_grant;
+mod sql4340_txn_matview_after_table_ddl;
 mod sql80_txn_matview_ddl;
 mod sql80_txn_matview_dml_midstate;
 mod sql80_txn_matview_generation_reuse;

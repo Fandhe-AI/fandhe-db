@@ -9,8 +9,9 @@
 //!
 //! 判定順（権限の無い主体へ対象の有無を返さない）: READ ONLY（`25006`）→ DDL 権限（`42501`）→ 作成先の検査 →
 //! 未対応の形の拒否（`0A000`。writer を取る前・カタログを読む前）→ 実体化の認可（`42501`）→ writer の取得
-//! （`55P03`・`40001`）→ 作成先の再判定・名前の存在確認（write txn 上）→ DDL の印 → 本体。本体が失敗した Tx は
-//! 復帰不可になる（前の savepoint への `ROLLBACK TO` を除く）。
+//! （`55P03`・`40001`）→ 作成先の再判定・名前の存在確認 → 同じ Tx で DROP した名前の取り直しの拒否（`0A000`）→
+//! 本文の束縛（出力列・評価計画・照合順序。DDL 済みなら write txn から読む）→ DDL 済みなら本文の形のゲート →
+//! DDL の印 → 本体。本体が失敗した Tx は復帰不可になる（前の savepoint への `ROLLBACK TO` を除く）。
 //!
 //! テナント境界（P0）: 本文の評価主体と文脈の集合は autocommit と同じ `materialization_contexts_for` で解決し、
 //! 成功応答の行数は実行者自身の文脈だけ。Tx 内の CREATE は、`WITH NO DATA`・`IF NOT EXISTS` を含めて、実行者が
@@ -18,9 +19,11 @@
 //! （`authorize_txn_matview_targets`）。拒否は名前の存在判定・走査・カタログ変更より前で、他テナントの非公開行に
 //! 依存する評価量が成否・期限超過に表れない（暗黙 Tx では writer 競合の `55P03` が先になりうるが、対象の内容には
 //! 依存しない）。認可済みの文脈は `MatviewTargets::Authorized`（認可関数でしか作れない）で本体へ渡すため、検査を飛ばす経路は無い。
-//! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下のマテビュー（内部キー `#<id>.<name>`）の CREATE、同じ Tx で
-//! DDL を積んだ後の CREATE（本文の束縛が確定済みカタログを読むため）、PL/pgSQL・`DO` の中。
+//! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下のマテビュー（内部キー `#<id>.<name>`）の CREATE、権限・ポリシー・
+//! 関数・SCHEMA の DDL や名前が消える DDL を積んだ後の CREATE、DROP した名前の取り直し、PL/pgSQL・`DO` の中
+//! （受け皿は #3533）。表の DDL を積んだ後の CREATE は受理する（#4340）。
 
+use super::matview_exec::MatviewBinding;
 use super::{EngineCore, ParsedSql};
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::SqlSurfaceError;
@@ -72,7 +75,18 @@ impl EngineCore {
                 if is_schema_key(stmt.name()) {
                     return Err(schema_scoped_unsupported());
                 }
-                if txn.has_ddl() {
+                // 表の DDL を積んだ Tx（#4340）は、束縛・評価・名前の確認とも共有 write txn から読む。許可リストが先に閉じる
+                // 形（権限・関数・名前が消える DDL・SCHEMA の DDL・V2）を、ここでも writer を取る前に再確認する（多重防御）。
+                let after_ddl = txn.has_ddl();
+                if after_ddl
+                    && (txn.has_guarded_ddl()
+                        || txn.has_function_ddl()
+                        || txn.ddl_removed()
+                        || txn.ddl_schema_changed()
+                        || txn.ddl_schema_relations_created()
+                        || txn.ddl_schema_relations_dropped()
+                        || super::txn_ddl::extended_after_ddl_needs_acl(session))
+                {
                     return Err(after_ddl_unsupported());
                 }
                 // 実体化の認可（#3629。`WITH NO DATA` も対象）は、この入口の writer の取得・名前の存在確認（`IF NOT EXISTS`
@@ -80,13 +94,22 @@ impl EngineCore {
                 let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
                 txn.ensure_writer(ctx)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
-                // 名前の存在確認（`42P07`・`IF NOT EXISTS` の skip）は、writer の取得後の確定済みスナップショットの
-                // 点引きで行う（先行する DDL を積んだ Tx は上で `0A000` 済みのため write txn の起点と一致する。何も
-                // 作らず、物理表を列挙しない）。最終的な衝突判定は `begin_streamed_create_in_txn` が write txn 上で行う。
-                let exists = self
-                    .storage
-                    .relation_name_taken_snapshot(stmt.name())
-                    .map_err(crate::sql::ddl::map_create_matview_error)?;
+                // 名前の存在確認（`42P07`・`IF NOT EXISTS` の skip）。DDL を積む前は writer の取得後の確定済みスナップショットの
+                // 点引き（write txn の起点と一致する）、積んだ後は write txn 上で行う。何も作らず、物理表を列挙しない。
+                // 最終的な衝突判定は `begin_streamed_create_in_txn` が write txn 上で行う。
+                let exists = if after_ddl {
+                    let w = txn.write_txn().ok_or_else(internal)?;
+                    crate::catalog::relation_name_exists_in(w, stmt.name())
+                        .and_then(|taken| {
+                            Ok(taken
+                                || crate::catalog::sequence::sequence_exists_in(w, stmt.name())?)
+                        })
+                        .map_err(crate::sql::ddl::map_create_matview_error)?
+                } else {
+                    self.storage
+                        .relation_name_taken_snapshot(stmt.name())
+                        .map_err(crate::sql::ddl::map_create_matview_error)?
+                };
                 if exists {
                     // 何も変えない成功（`IF NOT EXISTS`）は DDL の印を立てない。成功を返す直前に期限・切断を
                     // 即時確認する（writer の取得・存在確認中に生じた期限切れを成功へ変えない）。
@@ -105,6 +128,28 @@ impl EngineCore {
                         })
                     };
                 }
+                // 同じ Tx で DROP した名前の取り直しは閉じる（DROP が積む掃除要求・旧 ACL との関係が未検証。fail-closed）。
+                if after_ddl && self.reuses_dropped_name(txn, stmt.name())? {
+                    return Err(after_ddl_unsupported());
+                }
+                // 重ね見の区間が張られていない経路は、確定済みカタログで検証してしまうため閉じる。
+                if after_ddl && !crate::sql::txn_overlay::overlay_active(&self.storage) {
+                    return Err(after_ddl_unsupported());
+                }
+                // 本文の束縛は DDL の印の前（失敗しても `ROLLBACK TO` で戻せる）。形のゲートは束縛の後（`42P01`・`42703` を
+                // オラクルと同じく先に返す）。
+                let prepared = {
+                    let w = txn.write_txn().ok_or_else(internal)?;
+                    let binding = if after_ddl {
+                        MatviewBinding::Writer(w)
+                    } else {
+                        MatviewBinding::Committed
+                    };
+                    self.prepare_create_matview(binding, w, session, stmt)?
+                };
+                if after_ddl {
+                    super::txn_ddl::check_post_ddl_ctas_inner(session, prepared.stmt(), false)?;
+                }
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
@@ -112,8 +157,9 @@ impl EngineCore {
                 // 文脈の実体・他文脈の印だけ。印を立てたときの `enqueue` は、Tx の COMMIT が成功した後にだけ
                 // ジョブへ積むよう保留する（ROLLBACK・`ROLLBACK TO`・commit 失敗では積まれない）。本体が失敗したときは
                 // 保留せず、残った印は Tx の復帰不可・巻き戻しで定義と一緒に消える。
-                let body =
-                    self.create_materialized_view_body(write_txn, ctx, session, stmt, targets)?;
+                let body = self.create_materialized_view_body(
+                    write_txn, ctx, session, stmt, prepared, targets,
+                )?;
                 if let Some(lineage) = body.enqueue {
                     txn.defer_matview_enqueue(self, stmt.name(), lineage);
                 }
