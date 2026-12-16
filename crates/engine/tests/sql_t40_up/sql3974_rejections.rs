@@ -20,6 +20,7 @@ const INSTEAD_OF: [&str; 8] = [
 ];
 
 /// INSTEAD OF トリガを持つビューへの書き込みは、DDL を先に確定させた世界（オラクル）と結果・状態が一致する。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn instead_of_triggers_match_the_oracle() {
     for (i, stmt) in [
