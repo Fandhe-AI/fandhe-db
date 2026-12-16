@@ -15314,18 +15314,26 @@ impl EngineCore {
         Ok(match crate::sql::view::body_output(lookup, kind)? {
             crate::sql::view::BodyOutput::Names(names) => names,
             crate::sql::view::BodyOutput::Statement(body) => {
-                let metas = self
-                    .describe_parsed_in_session_src(
-                        session,
-                        &ParsedSql::Statement(*body),
-                        &crate::sql::parser::LiteralSkip::NONE,
-                        &[],
-                        &crate::result_limits::ResultLimits::default(),
-                        None,
-                        None,
-                        writer,
-                    )?
-                    .ok_or_else(invalid_body)?;
+                // matview の葉は、本文を導出せず解析時に束縛した定義の列を返す（`lookup` が write txn なら
+                // その内容）。writer ゲート（`describe_parsed_in_session_src`）の対象は広げない。
+                let metas =
+                    if let (Some(_), crate::sql::allowlist::Statement::MaterializedView(v)) =
+                        (writer, body.as_ref())
+                    {
+                        crate::sql::matview::describe_columns(v)
+                    } else {
+                        self.describe_parsed_in_session_src(
+                            session,
+                            &ParsedSql::Statement(*body),
+                            &crate::sql::parser::LiteralSkip::NONE,
+                            &[],
+                            &crate::result_limits::ResultLimits::default(),
+                            None,
+                            None,
+                            writer,
+                        )?
+                        .ok_or_else(invalid_body)?
+                    };
                 metas
                     .into_iter()
                     .map(|m| match m {

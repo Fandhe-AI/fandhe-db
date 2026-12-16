@@ -6670,3 +6670,53 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 
 - engine: `sql4333_view_dml_forms`（データ変更 CTE の主クエリ、INSTEAD OF の発火とログ表）、`sql4332` の受理行列に `MERGE` の部分クエリ元を追加、`sql3974`・`sql3975` の INSTEAD OF を受理へ変更。
 - wire: `sql3975_txn_view_write_extended` に INSTEAD OF の受理と `RETURNING` の拒否を追加。
+
+## #4334 の実装記録（DDL 済みの Tx のビュー定義・本体側の残形の受理。SQL-80・TABLE-41・TABLE-43・TABLE-45 のポインタ。親 #3533）
+
+オラクルは、同じ DDL を autocommit で先に確定させた世界の DDL なしの Tx。受理した形は結果・SQLSTATE・COMMIT 後の状態がオラクルと一致する。
+
+### 受理した形
+
+| 形 | 入口 | 変更 |
+| --- | --- | --- |
+| 本文・基底が matview の列別名つき・CHECK OPTION つき `CREATE VIEW` と `CREATE OR REPLACE VIEW` | 簡易・拡張・暗黙 Tx | matview の一律の門（`relations_read_a_matview_in_txn`）を外した。応答はオラクルと同じ（`42P01`・`42601`・`42701`・CHECK OPTION は `0A000`）。 |
+| 表・ビューの作り直し（`recreated`）の後の列別名つき・CHECK OPTION つき `CREATE VIEW` と `CREATE OR REPLACE VIEW` | 簡易・拡張・暗黙 Tx | 述語を `view_definition_precheck_blocked`（`recreated` を除く）と `view_precheck_blocked`（`recreated` を含む。要素つき `CREATE SCHEMA` 専用）に分けた。 |
+| トリガ本体が生きているビュー・同じ Tx で作ったビューを読む形（`SELECT`・集計・走査） | 簡易・拡張・`COPY ... FROM` の確定区間 | 本体の解析をビュー読み取りの区間（`with_view_reads`）で包み、`expanded` のとき本体専用の形ゲート（`check_body_view_read_shape`）を通す。 |
+
+### 読み取り箇所の監査
+
+- (A) 列別名の突合は `ViewWriteSnapshot::over(w)` で本文を分類し、matview の葉は解析時に束縛した定義の列だけを使う（`view_body_output_names`）。writer ゲート `describe_parsed_in_session_src` の `wired` は広げていない。CHECK OPTION の宣言検査は write txn から matview を引き、オラクルと同じ `not_auto_updatable_check_option()` を返す。
+- (B) 列別名・循環・指紋・宣言検査・計画・作成先の再判定は write txn だけを読む。確定済みカタログの旧定義・旧 ACL は読まない。`recreate_is_wired` は既存どおり確定済みカタログの点照会で種類だけを判定する。
+- (C) 本体のビュー定義は重ね見（write txn の差分）から引く。実行は既存の `execute_trigger_select` で、RLS・権限・走査上限を共有する。第 2 の実行器は作っていない。
+
+### 本体の形ゲート
+
+- 通す形: `Select`（`USING PLAN` なし）・`Aggregate`・`Scan`（最上位と同じ判定 `check_view_read_shape` を再利用）。ビュー書き込み（`ViewInsert`・`ViewUpdate`・`ViewDelete`）は #4228 の `check_trigger_view_write` に任せる。
+- 閉じる形: それ以外（既定で閉じる網羅 `match`）。JOIN は既存の構文段で `42601`、集合演算・部分クエリつき DML はオラクルと同じか、固定文言の `0A000`（名前を含まない）。
+- 開く Tx の条件は `body_view_writes` と同じ状態条件（`removed`・SCHEMA の DDL・SCHEMA 配下の DROP・guarded の後は閉じる）。重ね見に `body_view_reads` を足し、重ね見を張るすべての入口で決める（書き込み側は簡易クエリの入口だけ）。
+
+### 受理しない形
+
+- `INSERT ... SELECT` の内側のルーチン集合返却関数: DDL なしの Tx・DDL を確定させた世界・DDL 済みの Tx の 3 世界で同じ `42601`（trailing tokens）のため、Tx 固有の拒否ではない。`tracked: #3534` へ付け替えた（`sql4334_insert_select_routine_srf` が 3 世界の一致を固定）。
+- 要素つき `CREATE SCHEMA` の作り直し後: 従来どおり固定文言の `0A000`（`sql4334_recreate_view` が固定）。
+- `CREATE FUNCTION` の後の列別名つき `CREATE VIEW`・`CREATE OR REPLACE VIEW`: `tracked: #4350` へ付け替えた。
+- DDL 済みの Tx の `DROP MATERIALIZED VIEW`・`REFRESH`（`CREATE SEQUENCE` の後）は既存の `0A000` のまま（本変更の範囲外）。
+
+### 注記の付け替え
+
+| テスト | 行き先 |
+| --- | --- |
+| `view_precheck_source_tests`・`sql3750` の `remaining_rejections_are_fixed_messages` | `tracked: #4350` |
+| `sql3720` の本体・ルーチン・カーソル | `#4334` を外し `tracked: #4337` と `intentional:` を残す |
+| `sql3799` の `unsupported_forms_stay_rejected`・`other_tenants_routines_do_not_change_the_response` | `tracked: #3534` |
+| `sql3772`・`sql3784`・`sql3826` の対象行 | 受理へ変更し注記を外す |
+
+### テスト
+
+- engine: `sql4334_matview_body`・`sql4334_recreate_view`・`sql4334_trigger_body_view_read`・`sql4334_insert_select_routine_srf`。既存の `sql3772`・`sql3784`・`sql3826` の対象行を受理へ更新。
+- 変異確認: 述語に `ddl_recreated` を戻すと `sql4334_recreate_view` が、本体の形ゲートを常に閉じると `sql4334_trigger_body_view_read` が落ちる。
+- PG17 実機照合は未実施（docker 未使用）。
+
+### 追記
+
+- #3769（開かない区間の「トリガ本体」）・#3826（残る拒否の matview 本文）・#3784（閉じたままの `view_precheck_blocked`）・#3772（比較対象と一致しない形）・#3799（ルーチン集合返却関数の受け皿）は #4334 で上のとおり受理または受け皿を付け替えた。

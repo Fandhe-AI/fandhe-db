@@ -1418,7 +1418,7 @@ fn responses_are_identical_across_tenants_and_blind_to_foreign_schema_objects() 
 /// Tx の既存の許可リストの規則（ルーチン呼び出し・FETCH は `0A000`）。トリガ付き表の UPDATE／DELETE は自動コミットと一致する（#3737）。
 /// FROM 付きの SELECT の選択リスト・WHERE の関数呼び出しは、自動コミットでも同じ拒否で応答が一致する。
 #[test]
-// tracked: #4334, #4337
+// tracked: #4337
 // intentional: docs/design/explicit-transaction.md
 fn trigger_bodies_routines_and_cursors_never_read_the_dropped_view() {
     let (base, _g1) = acl_world("sql3720-rt-b", "granted", true);
