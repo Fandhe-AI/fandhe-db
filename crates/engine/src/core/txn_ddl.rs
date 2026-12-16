@@ -1088,12 +1088,11 @@ pub(super) fn check_post_ddl_statement(
         }
         // Issue #3860: `CREATE TABLE ... AS` は、出力列の導出・ENUM の解決・内側の評価・名前の確認とも共有 write txn を読む
         // （`core/txn_ctas.rs`）。内側の形は構文段の後でしか分からないため、形のゲート（`check_post_ddl_ctas_inner`）は
-        // 入口が重ね見の区間で検証した後に掛ける。`removed` と `schema_changed` は閉じたまま（`guarded` は上の分岐）。
+        // 入口が重ね見の区間で検証した後に掛ける。`removed`・`recreated`・`schema_changed` は閉じたまま（`guarded` は上の分岐）。
+        // 結線済みの RENAME TO・RENAME COLUMN の後は、読み取りが write txn と重ね見で閉じるため受理する（Issue #4336）。
         // 一時表の CTAS は構文段で拒否済みだが、振り分けの包みが付いた形も多重防御として閉じる。
         ParsedSql::CreateTableAs(_) => {
             !removed
-                && !txn.ddl_renamed()
-                && !txn.ddl_column_renamed()
                 && !txn.ddl_recreated()
                 && (!schema_changed || added_only)
                 && !temp_routed
