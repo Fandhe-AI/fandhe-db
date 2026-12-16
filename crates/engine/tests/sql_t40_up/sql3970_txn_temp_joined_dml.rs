@@ -367,7 +367,6 @@ fn mixed_and_operation_id_forms_stay_rejected_like_autocommit() {
 
 // 閉じたままの Tx: removed・schema_changed・guarded の後は、一時表だけの形も固定文言の `0A000`。
 // tracked: #4341
-// intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_transactions_keep_rejecting_temp_only_forms() {
     for (label, ddl, msg) in [
@@ -513,7 +512,6 @@ fn commit_rollback_and_savepoints_keep_temp_rows_and_ddl_consistent() {
 
 // 拡張クエリの版ゲートの除外はこの 2 形だけ。同じ状況の一時表の SELECT・素の UPDATE は #3817 の文言の `0A000` のまま。
 // tracked: #4341
-// intentional: docs/design/explicit-transaction.md
 #[test]
 fn version_gate_exemption_is_limited_to_the_two_joined_forms() {
     for stmt in [

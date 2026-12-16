@@ -986,10 +986,10 @@ fn extended_statements_reading_a_dropped_table_fail_with_42p01() {
 
 /// 一時表の経路の準備済み文は版を刻まないため、DDL 済みの Tx の Execute は再 Bind しても拒否される。
 /// 一時表の文が永続表も参照しうるので受理せず拒否したまま（fail-closed）。文言は実態（再 Bind では直らない）に合わせる。
-/// 意図的な拒否（Issue #3817。wire から到達する）。代替は簡易クエリで、同じ文が DDL 済みの Tx でも通ることを末尾で固定する。
+/// 未対応（受け皿 #4341。記録は Issue #3817。wire から到達する）。代替は簡易クエリで、同じ文が DDL 済みの Tx でも通ることを末尾で固定する。
 #[test]
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3817 の実装記録」の (1)
+// tracked: #4341
+// 経緯: 「#3817 の実装記録」の (1)（#4328 で未対応へ改めた）
 fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
     let (core, _guard) = new_core("sql3551-temp-route");
     let mut session = session_for("alice");

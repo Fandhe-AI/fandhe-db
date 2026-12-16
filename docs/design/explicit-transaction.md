@@ -685,12 +685,12 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - **V6: 他のセッションからの見え方**: redb は commit 前の write txn の内容を他の read txn に見せないため、COMMIT 前の名前・存在は他のセッションから見えない。COMMIT の後は既存の `note_ddl` の記録により、該当する表を読んでいた他の Tx に `40001` が出る（1a-6）。共有されるオブジェクトの DDL はもともと COMMIT 後に全テナントへ見えるため、新しい側チャネルにはならない
 - **V7: 拡張クエリの Parse／Bind／Describe／Execute**（`refresh_prepared_in_txn`・`PreparedPathStamp`。Issue #3551 で実装）: DDL 済みの Tx では名前解決を write txn で行う。できない経路は再 Parse を促す `0A000` にする。ROLLBACK の後は刻印を失効させる。方式は次のとおり
   - **Tx の版**: Tx は表・索引の見え方の版（`TxnCatalogView`＝接続内の Tx の世代＋単調増加の番号）を持つ。番号は DDL を積み始めるたびと `ROLLBACK TO` のたびに進み、`WriteMarks` には入れず戻さない（戻すと、取り消した DDL の後に Parse した文が現在の版と一致する）。DDL を積んでいない間は `None`（確定済みカタログと同じ見え方）。
-  - **刻印**: 準備済み文は Parse・再 Parse の時点の版を持つ。txn 対応の Parse（`parse_sql_prepared_with_declared_in_txn`）が重ね見の下で Parse して刻む。一時表の経路の文は刻まない（版は常に `None`）。DDL 済みの Tx ではそのため版が食い違い、DDL・Tx 制御・`SET`/`SHOW` 以外の Execute は固定文言の `0A000`（`statements using temporary tables are not supported after DDL ...`）で拒否する。一時表の文が永続表も参照しうるので受理しない（fail-closed。意図的な拒否。「#3817 の実装記録」の (1)）。
+  - **刻印**: 準備済み文は Parse・再 Parse の時点の版を持つ。txn 対応の Parse（`parse_sql_prepared_with_declared_in_txn`）が重ね見の下で Parse して刻む。一時表の経路の文は刻まない（版は常に `None`）。DDL 済みの Tx ではそのため版が食い違い、DDL・Tx 制御・`SET`/`SHOW` 以外の Execute は固定文言の `0A000`（`statements using temporary tables are not supported after DDL ...`）で拒否する。一時表の文が永続表も参照しうるので受理しない（fail-closed。未対応で受け皿は #4341。「#3817 の実装記録」の (1)）。
   - **重ね見の各入口**: Parse・Bind（`bind_prepared_in_txn`・`bind_refreshed_in_txn`）・Describe（`describe_prepared_in_txn`・`describe_parsed_in_txn`）・Execute（`execute_prepared_in_txn`）が、DDL 済みの Tx で `sql::txn_overlay` を文の区間に張る。ビュー展開・`ON CONFLICT ON CONSTRAINT`・ファイル形 `INSERT` の拒否は重ね見の有無で判定するため、Execute も張る（張らずに門だけ外すと fail-open になる）。
   - **再 Parse と照合**: 準備済み文の版が現在の版と違えば、`search_path` の判定とは別に元の SQL を再 Parse する。`$n` の個数・型、結果列が Parse 時に公告した内容と違えば `0A000`（PG17 の `cached plan must not change result type` に当たる）。再 Parse の検証エラー（`42703` 等）はそのまま返す。再 Parse の入力を持たない文（解決テナント未束縛のセッションの Parse）は照合できないため `0A000`（意図的な拒否。「#3817 の実装記録」の (3)）。照合できた文には現在の版を刻む。`ROLLBACK`・`ROLLBACK TO`・COMMIT で版が `None` へ戻ったときも、窓の中で Parse した文は同じ規則で再 Parse する。
   - **Execute**: 準備済み文の版が現在と一致すれば、受理の範囲は簡易クエリと同じ関数（`check_post_ddl_statement`・`check_post_ddl_triggers`）が決める。一致しない portal（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）は、DDL・Tx 制御・`SET`/`SHOW` 以外を固定文言の `0A000`（`the portal was bound before DDL in this transaction; bind it again`）で拒否し、Tx を `Failed` にする。分割実行の `25001` は先に返す。
   - **安全弁（intentional）**: 版の刻印を持たない生の `ParsedSql`（公開入口 `execute_parsed_in_txn` が受け取る文）は、DDL 済みの Tx では DDL・Tx 制御・`SET`/`SHOW` 以外を `0A000` にする。照合の根拠が無い文を通さない（fail-closed）。
-  - **束縛ロールのセッション**（#3744 で、所有者相当を除く ACL の照会が要る主体〔`needs_acl_lookup`〕に狭めた）: ACL・同一性の照会が確定済みカタログを引くため、DDL 済みの Tx の拡張クエリは Parse・Bind・Describe・Execute のいずれでも固定文言の `0A000` で拒否する（DDL・Tx 制御・`SET`/`SHOW` は通す。意図的な拒否で、根拠は「#3818 の実装記録」。実測は #3724・#3744・#3818）。古い ACL で通す経路を作らない（V2）。簡易クエリは従来どおり。
+  - **束縛ロールのセッション**（#3744 で、所有者相当を除く ACL の照会が要る主体〔`needs_acl_lookup`〕に狭めた）: ACL・同一性の照会が確定済みカタログを引くため、DDL 済みの Tx の拡張クエリは Parse・Bind・Describe・Execute のいずれでも固定文言の `0A000` で拒否する（DDL・Tx 制御・`SET`/`SHOW` は通す。未対応で受け皿は #4343（ACL 判定の write txn 対応が前提。経緯は「#3818 の実装記録」）。実測は #3724・#3744・#3818）。古い ACL で通す経路を作らない（V2）。簡易クエリは従来どおり。
   - **キャッシュ（V4）**: 重ね見の下の Parse・Describe・Bind は、簡易クエリの Parse と同じ関数（`TableLookup for Storage`）を通る。Describe の列導出（`describe_schema_overlaid`）と `$n` の型推論（`infer_param_types` の `schema_of`）は重ね見を優先する。実行本体が使う `read_txn_with_schema` は変えない（確定済みスナップショットの行と write txn のスキーマを混ぜない）。`describe_parsed_in_session_src`・`bind_prepared_snap` に、世代を鍵にするキャッシュ（`DictionaryCache`・`relation_snapshot`・HNSW）への参照が無いことをコードで確認した。
   - **#3548・#3549 との統合**: 拡張クエリの Describe は `bind_insert_select` を `writer` なしで呼ぶため、`INSERT ... SELECT` の挿入先スキーマも `describe_schema_overlaid`（重ね見があれば write txn、無ければ確定済み）で読む（内側 SELECT の列導出と同じ読み取り源。確定済みの古い表で束縛すると、同じ Tx の `ADD COLUMN` を `42703` にしてしまう）。`ON CONFLICT ON CONSTRAINT` は Describe（`writer` なし）では重ね見の区間を `0A000` で拒否したまま（索引名の判定を write txn で行えないため。受け皿 #3533）。`dropped` の Tx の Execute は `execute_parsed_in_txn_inner` の `check_post_ddl_statement`・`check_post_ddl_triggers` を通るためトリガ判定を素通りしない。`dropped` の Tx での重ね見の入口（`enter_for_prepared`）は文の字句を見られないので、非表の関係のキーを常に走査する（安全側）。消えた表・ビューへの参照は Parse・Bind・Describe・Execute のいずれでも `42P01`。
   - **解消済み（Describe と Execute の食い違い。#3717）**: DDL 済みの Tx で `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE を Describe しても、Execute と同じ `check_post_ddl_statement` で固定文言の `0A000` にする。受理は #3691（データ変更 CTE の簡易クエリは #3967 で受理。`UPDATE ... FROM` の簡易クエリは #3718 で受理し、Describe は `check_simple_query_only_after_ddl` で閉じたまま。受け皿は #3697）。
@@ -2345,7 +2345,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | トリガ本体の型解決・`42702`・本体 SQL の解析 | write txn（#3719） | 変更なし。UPDATE・DELETE 起点でも同じ読み口 |
 | `defer_not_null_scope_for_update`（NOT NULL 検査の延期） | 書き込み先に合わせる（`InTxn` は write txn、autocommit は確定済み。トリガ本体は外側の write txn を窓口経由） | 呼び出し元が束縛と同じ読み取り元を引数で渡す（#4019）。write txn の読み取りに失敗したら延期しない（確定済みへ落とさない）。世代キャッシュは経ない（V4）。単体は `core/not_null_deferral_source_tests.rs`、SQL 入口は `sql4019` の両世界の一致で固定する |
 | `dropped` の Tx（表・索引・ビューを DROP 済み）の UPDATE・DELETE | write txn | 本体が消えた表を読む形は、DROP を確定させた世界と同じ `42P01`（古い定義で通さない）。`sql3720`・`sql3737` が固定する |
-| オブジェクト権限（ACL）の判定（`parse_tokens_gated` → `privilege_gate::write::require_write_privileges`。拡張クエリは `require_write_privileges_resolved`） | 確定済み（`BEGIN` 時点のスナップショット。`acl_snapshot_for`） | 変更なし。判定は構文解析の直後・書き込みの前で、`Principal::needs_acl_lookup`（束縛済みかつ所有者相当でない主体）のときだけ ACL を引く。未束縛・運用者権限・初期ロールの全権限（所有者相当）は引かない。ACL の対象は、運用者権限を要る種別の DDL の段で `42501` となり DDL 済みの Tx に到達しない（所有者なら通る種別・束縛ロールで通る権限の変更は到達する。その後の拡張クエリは意図的な拒否。「#3818 の実装記録」）ため、DDL 後の Tx の ACL 判定は DDL なしの Tx と同じ入口・同じ読み取り元を通る（確認: 下の実測表）。権限の変更（GRANT・REVOKE）の後は guarded（#3713）で閉じている |
+| オブジェクト権限（ACL）の判定（`parse_tokens_gated` → `privilege_gate::write::require_write_privileges`。拡張クエリは `require_write_privileges_resolved`） | 確定済み（`BEGIN` 時点のスナップショット。`acl_snapshot_for`） | 変更なし。判定は構文解析の直後・書き込みの前で、`Principal::needs_acl_lookup`（束縛済みかつ所有者相当でない主体）のときだけ ACL を引く。未束縛・運用者権限・初期ロールの全権限（所有者相当）は引かない。ACL の対象は、運用者権限を要る種別の DDL の段で `42501` となり DDL 済みの Tx に到達しない（所有者なら通る種別・束縛ロールで通る権限の変更は到達する。その後の拡張クエリは未対応で受け皿は #4343。「#3818 の実装記録」）ため、DDL 後の Tx の ACL 判定は DDL なしの Tx と同じ入口・同じ読み取り元を通る（確認: 下の実測表）。権限の変更（GRANT・REVOKE）の後は guarded（#3713）で閉じている |
 | トリガ本体の SQL の権限判定（`plpgsql_trigger_host` の本体解析 → `parse_tokens_gated`） | 確定済み（`BEGIN` 時点のスナップショットを持たないため最新の確定済みの ACL。名前解決だけ write txn の重ね見） | 変更なし。主体は発火元セッションの写し（`trigger::subject::current`）から作る派生セッションで、束縛ロールなら本体の INSERT などにも権限が要る（`42501`）。所有者相当は引かない。権限の変更は guarded で閉じているので、同じ Tx の中で確定済みと食い違う ACL を読む形に到達しない。`sql3737_sessions_and_roles.rs` の `trigger_body_privilege_check_matches_a_tx_without_ddl` が、DDL を積んだ Tx と DDL を確定させた世界の Tx の一致、付与・取り消しで結果が変わることを固定する |
 | 行ポリシー（`CREATE POLICY ... USING`・`WITH CHECK`）の評価（`sql::row_policy::resolve_row_policy`・`sql::policy_eval::compile_in_txn`） | 行を読むのと同じスナップショット（`ReadSource`。DML の書き込みは write txn） | 変更なし。ポリシー定義の変更（CREATE・ALTER・DROP POLICY）の後は guarded（#3713）で閉じており、DDL を積んだ Tx で読むポリシーは確定済みの定義と一致する。各関数の doc が、ポリシーを行と同じスナップショットから 1 回だけ引くこと、再束縛の失敗・破損を `XX000` で拒否し素通しにしないことを述べる（コードで確認）。本変更の UPDATE・DELETE 経路でこの 2 関数の呼び出しは増減していない |
 | トリガ本体が読むビュー（`TableLookup for Storage` の `view_definition`・`overlay_view_absent`。#3772 で棚卸し） | 確定済みカタログ。重ね見の区間では、生きているビューは固定文言の `0A000`、同じ Tx で消したビューは不在（`42P01`）、同じ Tx で作ったビューは確定済みに無く `42P01` | 変更なし。plain・`dropped` の印: DROP 済みのビューは両世界で `42P01`（古い定義で通さない）、生きているビューと同じ Tx で作ったビューは拒否（受け皿 #3769。比較対象は受理）。`removed`・guarded・`schema_changed` は起点の文が本体より前に閉じる。固定: `sql3772_body_catalog_reads` の `body_reads_match_the_committed_ddl_oracle`（`dropped-view`）・`live_view_read_in_body_after_ddl_stays_rejected` |
@@ -3166,7 +3166,7 @@ DDL 済みの Tx の結合 DML・`MERGE`・ビュー書き込みと、DROP・REN
 - **同じ宛先になる根拠**: DDL 済みの Tx の Execute は、Bind 時の記録（pin）を捨てて重ね見の下で元 SQL を再解決する（`begin_copy_in_txn_unscrubbed`。既存の挙動）。ゲートを通った portal では再解決の結果が Bind 時と同じになる。
   版が一致する（Bind の後にこの Tx の DDL・`ROLLBACK TO` が無い）・DDL 済みの Tx は writer を保持するため他の接続の確定でカタログが変わらない（#3743 の記録と同じ論拠）・`search_path` と一時カタログの世代は wire 側の `require_session_current` が照合済み。
   Bind の後に `search_path` の先順位へ同名の表を作ると、版の不一致（加えて SCHEMA 配下の作成の印）で `0A000` になり、別の表へ書かない。
-- **残る拒否と受け皿**: `guarded` は #3713、`schema_changed`・SCHEMA 配下の関係の作成は #3700、`removed` は #3693、`dropped` は #3694、束縛ロールは #3696（ACL の対象の拡張クエリは意図的な拒否。「#3818 の実装記録」）。一時表の経路は意図的な拒否（「#3817 の実装記録」の (1)）。
+- **残る拒否と受け皿**: `guarded` は #3713、`schema_changed`・SCHEMA 配下の関係の作成は #3700、`removed` は #3693、`dropped` は #3694、束縛ロールは #3696（ACL の対象の拡張クエリは未対応で受け皿は #4343。「#3818 の実装記録」）。一時表の経路は未対応で受け皿は #4341（「#3817 の実装記録」の (1)）。
 - **重ね見の区間の変異確認**: 区間を外しても、本リポのテストの形では結果が変わらなかった（宛先の再計算が非表の照会経路〔`probe_of`〕を通るため）。Bind 時の読み取り源と同じにそろえる多重防御として残す。
   版の食い違いの判定を外すと `0A000` の portal テスト（Bind 後の DDL・`ROLLBACK TO`・DDL 前の Bind・準備済み文なし）と #3551 の既存テストが落ちる。SCHEMA 配下の関係の判定を外すと同形のテストが落ちる。`check_post_ddl_copy` と束縛ロールの判定は `begin_copy_in_txn_unscrubbed`・Bind 段の判定と二重になっているため、入口単独の外しは観測されない。
 - **テスト**: engine `sql3723_txn_extended_copy.rs`（簡易クエリとの一致の行列〔索引・列の追加・同じ Tx で作った表・一意索引の重複 × COMMIT・ROLLBACK〕・従来どおりの拒否・版の食い違う portal・同名の表の後作成・陽性対照・`search_path` 越しの宛先・他テナント）。
@@ -3322,7 +3322,7 @@ DDL 済みの Tx の結合 DML・`MERGE`・ビュー書き込みと、DROP・REN
 - **Parse と Execute の間の割り込み**（`tests/sql3744_acl_change_between_parse_and_execute.rs`。待機上限の経過に依存するので束ねず単独のバイナリ）: DDL 済みの Tx が write txn を保持する間、別セッションの `REVOKE`・`ALTER ROLE` は待機上限の後に `55P03`（`write lock not available: timed out waiting for writer`）で拒否され、所有者相当の拡張クエリは簡易クエリと同じ結果を返す。Tx を閉じた後は確定できる。writer を取る前（DDL の前）に別セッションの REVOKE が確定した場合は、ACL の対象の古い準備済み文は DDL の後に固定文言の `0A000` で通らず、所有者相当の古い準備済み文は ACL を引かないので簡易クエリと同じ結果になる。運用者権限は現在のセッションの属性で、`ALTER ROLE` では外れない。
 - **巻き戻し**: COMMIT、ROLLBACK、DDL の前・後の SAVEPOINT への `ROLLBACK TO`（後の場合は追加した列と行だけが消え `42703` になる）、戻した後の積み直しを、Tx の中と Tx の後の autocommit（絶対値）で固定した。
 - **既存の拒否固定の更新**: 所有者相当の主体のセルを受理（基準と一致）へ書き換え、ACL の対象の拒否は `tracked: #3713` に付け替えた（#3818 で `sql3551`・`sql3723`・`sql3744_owner_equivalent_extended_after_ddl` の 3 本は `intentional:` へ切り替えた）（`sql3551`・`sql3723`・`sql3724`・`sql3737_*`・`sql3738_roles_matrix`・`sql3740_drop_constraint_boundaries`・`sql3741_txn_auto_name_matrix`・`sql3743_roles`）。#3724 の節の「受理への書き換えは #3744」は本節で完了した。
-- **受け皿**: ACL の対象は #3533 の残件（「#3818 の実装記録」）、一時表の経路・再 Parse の入力を持たない文は意図的な拒否（「#3817 の実装記録」の (1)・(3)）、portal の再計画は #3697、DDL の後の `SET ROLE` は #3533。PostgreSQL 17 実機との照合は #3698。
+- **受け皿**: ACL の対象は未対応で受け皿は #4343（#3533 の残件。「#3818 の実装記録」）、一時表の経路は未対応で受け皿は #4341（「#3817 の実装記録」の (1)）、再 Parse の入力を持たない文は意図的な拒否（「#3817 の実装記録」の (3)）、portal の再計画は #3697、DDL の後の `SET ROLE` は #3533。PostgreSQL 17 実機との照合は #3698。
 
 ## #3745 の実装記録（`ALTER COLUMN TYPE` で `$n` の推論型が変わる文と、列が消えた INSERT・UPDATE の現状固定。SQL-80 のポインタ。親 #3697）
 
@@ -3594,9 +3594,11 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
   - 越境: 他テナントの SCHEMA・表の有無で、alice の拡張クエリ（`3F000`）も DDL 権限の無いロールの拒否（`42501`）も変わらない（存在のオラクルにならない）。
 - **変異確認**: `handshake.rs` の合成条件の腕 `Some(p) if p.bootstrapped => p.ddl_flag` を一時的に常に真へ変えると、拒否側・後からの列挙・フラグの独立・越境の 4 テストが落ちる（確認後に戻した）。
 - **テスト**: `crates/wire-server/tests/wire_sql/wire_sql3816_bootstrapped_ddl_flag_extended_after_ddl.rs`。時間に依存せずポート 0・一意な一時 DB で独立しているため、束ね先 `wire_sql` に入れた。
-- **対象外**: ACL の対象の主体の拡張クエリは #3533 の残件（「#3818 の実装記録」）、DDL の後の `SET ROLE`（#3533）。一時表の経路は意図的な拒否（「#3817 の実装記録」の (1)）。
+- **対象外**: ACL の対象の主体の拡張クエリは #3533 の残件（「#3818 の実装記録」）、DDL の後の `SET ROLE`（#3533）。一時表の経路は未対応で受け皿は #4341（「#3817 の実装記録」の (1)）。
 
 ## #3817 の実装記録（一時表の経路・準備済み文を持たない portal・解決テナント未束縛の Parse の `0A000` を意図的な拒否として記録する。SQL-80 のポインタ。親 #3696）
+
+> **現状（#4328 で改めた）**: 本節の (1) 一時表の経路は意図的な拒否ではなく未対応で、受け皿は #4341（#3533 のオーナー判断、2026-12-13）。wire から到達し、簡易クエリなら同じ文が通るため、「#3713 のまとめ」「#3978 の整理記録」「#4155 の整理記録」の分類に揃えた。(2)(3) は意図的な拒否のまま（`intentional:`）。wire から到達せず engine の公開 API を直接呼ぶ経路でだけ起き、照合の根拠が無い文を通さない V7 の安全弁と同じ fail-closed であり、#3978・#4155 が未対応とした形とは重ならない。以下は経緯として残し、現状は本注記と「#3713 のまとめ」「#3978 の整理記録」を正とする。(1) を固定するテストは `tracked: #4341` へ付け替えた。
 
 DDL を積んだ明示 Tx の拡張クエリに残る固定文言の `0A000` のうち 3 形を、受け皿つき（追跡中）から意図的な拒否へ切り替えた。受理には変えない。どれも過剰拒否側（受理すべき文を拒否しうるが、誤った結果は返さない）で、テナント境界・権限の判定は緩めていない。受理へ変えるかどうかはオーナー判断の事項で、本 Issue では扱わない。
 
@@ -3623,6 +3625,8 @@ DDL を積んだ明示 Tx の拡張クエリに残る固定文言の `0A000` の
 - **変えていないもの**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成。`txn_ddl.rs`・`temp_route.rs` のコメントの参照先だけを書き換えた
 
 ## #3818 の実装記録（ACL の対象の主体の拡張クエリの `0A000` を意図的な拒否として記録し、DDL の種別ごとの到達性を固定する。SQL-80 のポインタ。親 #3696）
+
+> **現状（#4328 で改めた）**: 本節の「決定」（ACL の対象に受理の経路を足さない意図的な拒否）は、未対応（受け皿は #4343。ACL 判定の write txn 対応が前提）へ改めた。「本節の意図的な拒否はその後も維持する前提」は失効し、#4343 が受理するときに該当テストを更新する。「注記の切り替え（D2）」の `intentional:` は #4327・#4328 で `tracked: #4343` へ戻った。種別ごとの到達性の実測表は今も有効。ACL の対象から同じ Tx の表が `42P01` になる形は別の形で、意図的な拒否のまま。以下は経緯として残し、現状は本注記と「#4155 の整理記録」「#3713 のまとめ」を正とする。
 
 ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済みで所有者相当でない。以下「ACL の対象」）が、DDL 済みの明示 Tx で流す拡張クエリの固定文言の `0A000` を、受け皿つき（追跡中）から意図的な拒否へ切り替えた。受理には変えない。#3744 が受理したのは、運用者権限つきの束縛ロール・初期ロールの全権限の主体（所有者相当。ACL を引かない）だけである。
 
@@ -4240,7 +4244,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
   - どの位置でも `57014`（確認点・期限は `statement timeout`、poll は `user request`）で、Tx は `Failed`（拡張クエリも同じ）、`ROLLBACK TO` で `InTransaction` へ戻り、行の probe は中断前と同じ。同じ operation id の `MERGE` を中断なしで再送すると、台帳の `23505` にならず通常どおり適用される（台帳に残骸が無い）。
   - 結果は基準の世界と完全一致する。他テナントの行の有無では応答の種類が一致する。確認点の総数は他テナントの行を走査するぶん変わりうる（28 と 32）が、応答の中身には出ない。
 - **束縛ロール**（`sql3977_roles.rs`）: 主体（未束縛の運用者・運用者権限つきの束縛ロール・初期ロールの全権限・その運用者権限つき・ACL の対象）× 簡易・拡張 × 基準・DDL 済みを絶対値で固定する。
-  - 所有者相当は 4 主体とも簡易・拡張で受理（`MERGE 3`）。ACL の対象で `t` の全権限＋`u` の SELECT を持つ主体は、簡易は受理、拡張は DDL 済みの Tx で固定文言の `0A000`（#3818 の意図的な拒否）。
+  - 所有者相当は 4 主体とも簡易・拡張で受理（`MERGE 3`）。ACL の対象で `t` の全権限＋`u` の SELECT を持つ主体は、簡易は受理、拡張は DDL 済みの Tx で固定文言の `0A000`（#3818 の拒否。未対応で受け皿は #4343）。
   - 権限が足りない主体（UPDATE だけ・元の SELECT なし・付与なし・確定済みの `REVOKE`〔一部・全部〕の後）は、DDL の有無によらず簡易は `42501`（Tx は `Failed`）、拡張は Bind の段の `42501`（Tx は `InTransaction`）。UPDATE だけの付与は、UPDATE の句だけの `MERGE` を通す一方、INSERT・DELETE の句を含む文には広がらない。
   - 同じ Tx の中の `REVOKE` は guarded で固定文言の `0A000`（拡張クエリは ACL の対象の一般の拒否が先に当たる）。基準（`REVOKE` を確定させた世界）は `42501`。どちらも拒否で古い権限で通らず、差は SQLSTATE だけ（受け皿 #3713）。ACL の対象が自分で DDL を積むと `42501`・`Failed` で、DDL 済みの Tx には届かない。
 - **世代キャッシュ**（`sql3977_cache_reuse.rs`）: トリガの無い公開のベクトル表を `MERGE`（UPDATE で `embedding` を書き換え・DELETE・INSERT）する。
@@ -4316,7 +4320,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **世代キャッシュの固定**: `INSERT` 4 形で、ROLLBACK・`ROLLBACK TO` + COMMIT の後に同じ世代を再利用する別の書き込みを COMMIT しても、取り消した行・並び・トリガが書いた行（`va`）が KNN の順位に出ない。同じ Tx で作った表のスキーマ・行は、別セッションが作った同名の表へ漏れず、Tx を一度も流さない世界と完全一致する。bob（別順位のベクトル）・carol（行なし）の順位は常に確定済みのまま。
 - **束縛ロールの実測**（簡易・拡張 × 基準・DROP を積んだ Tx。他テナントの有無で不変）:
   - 運用者・所有者・初期ロールの全権限（DDL 権限の有無を問わず）: 受理。受理時の `s.t`・`audit` の読みは基準と一致。
-  - ACL の対象 `rb` に全権限を付与: 簡易は受理。拡張は DDL 済みの Tx で固定文言の `0A000`（#3744・#3818 の意図的な拒否。基準より広く通らない）。
+  - ACL の対象 `rb` に全権限を付与: 簡易は受理。拡張は DDL 済みの Tx で固定文言の `0A000`（#3744・#3818 の拒否。未対応で受け皿は #4343。基準より広く通らない）。
   - 権限不足（`s.t` の INSERT なし・元の SELECT なし・UPDATE なし・確定済みの `REVOKE`・付与なし）: DROP の有無によらず `42501`（固定文言。名前・件数を含まない）。簡易は `Failed`、拡張は Bind の段で止まり `InTransaction`。`s` の USAGE も無い主体の簡易クエリだけ関係名を含まない `permission denied`。トリガ本体の `audit` への INSERT の権限不足（invoker の権限）は実行で起きるため拡張も `Failed`、DROP を積んだ Tx の拡張は `0A000`。
   - RLS（`s.t` に INSERT の `WITH CHECK` と SELECT のポリシー）: 通る行は受理、通らない行は基準と同じ `42501`（`new row violates row-level security policy`）。所有者相当も RLS を迂回しない。
   - 同じ Tx の `REVOKE`: 公開表 `audit` への `REVOKE` の後の主体の文は guarded で固定文言の `0A000`（基準は `42501`）。`s` の中の表への `REVOKE` は、表の DDL の後は DDL の段で `0A000` になり Tx が `Failed`（主体の文へ届かない）。どちらも古い権限で通らない。ACL の対象は自分で DROP を積めない（`42501`）。
@@ -5078,7 +5082,7 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 - 届く経路は #3818 の到達種別のうち、所有する表への実際に変わる `GRANT`（guarded）と所有する SCHEMA の `DROP SCHEMA`（`schema_changed`）。
 - guarded の後: ACL の対象は `require_ddl` で `42501`（運用者権限つきの対照は固定文言の `0A000`）。受理へは広がらない。
 - `schema_changed` の後: ACL の対象も対照も「after SCHEMA DDL」の固定文言の `0A000`。門が権限検査より先に効くため、権限の有無・対象の有無で文言は変わらず、名前も含まない。
-- 拡張クエリは Parse 段・Execute 段のどちらでも同じ結果。`tracked: #3713, #3700`・`intentional`（「#3818 の実装記録」）。
+- 拡張クエリは Parse 段・Execute 段のどちらでも同じ結果。`tracked: #3713, #3700, #4343`（「#3818 の実装記録」。#4328 で分類を未対応へ改めた）。
 
 ### SAVEPOINT の組み合わせ
 
@@ -5295,7 +5299,7 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 | `begin_copy_in_txn` の `require_copy_privileges`（読み書き） | 同上 | 同上 |
 | commit 時の `check_in_txn` | write txn | 既存 |
 | PL/pgSQL 本体・トリガ本体の `parse_tokens_gated` | Latest（`None`） | 新名は Latest に無く拒否側。旧名は重ね見が `42P01`（#3713） |
-| 一時表の振り分け・拡張クエリの ACL 主体 | Latest | 拡張クエリの ACL 主体は `0A000`（#3818 の意図的な拒否） |
+| 一時表の振り分け・拡張クエリの ACL 主体 | Latest | 拡張クエリの ACL 主体は `0A000`（#3818 の拒否。未対応で受け皿は #4343） |
 | RLS ポリシー・トリガ・制約・FK・台帳 | write txn（`rename_table_key_in_txn` が付け替え） | autocommit と本体を共有 |
 
 - **テスト**: `sql_t40_up/sql3782_matrix.rs`（表・SEQUENCE・連鎖・COMMIT・入れ替え等の閉じた形）、`sql3782_acl.rs`（束縛ロールの付与・列単位・入れ替え・REVOKE との同居）、`sql3782_dependents.rs`（索引・制約・FK・RLS・`search_path`）、`sql3782_rewind.rs`（ROLLBACK・SAVEPOINT・失敗・拡張クエリ・COPY・3 テナント・閉じる形）、`wire_proto/sql3782_txn_after_rename.rs`（psql 形）。各行は基準の世界（改名を先に確定）との一致と絶対値を持つ。
@@ -5697,7 +5701,7 @@ Tx は失敗状態になり、部分適用しない。
 
 - 判定点は所有者を常に非所有者として扱い、`FORCE` は行の結果を変えず、`TO` は `PUBLIC` だけ。名前付きロールの `TO` は DDL の段で autocommit と同じ拒否（後続文には届かない）。
 - 簡易・拡張（Parse・Bind・Execute）・COPY（TO・FROM。簡易・拡張）の全入口で、運用者・所有者・付与のある非所有者の結果が、同じ DDL を確定済みにした別 DB の結果と一致する。結果が旧定義と変わる組み合わせがある（古いポリシーで通らない）。
-- ACL の照会が要る主体の拡張クエリは「after DDL」の `0A000` のまま（意図的。#3818）。
+- ACL の照会が要る主体の拡張クエリは「after DDL」の `0A000` のまま（未対応で受け皿は #4343。経緯は #3818）。
 - ポリシー DDL の前に Parse した文は、Execute の再照合・再 Bind で新しいポリシーに従う。
 - `USING PLAN`・トリガ本体（`BEGIN` 前に作った行トリガが RLS 対象の表を読む）・`INSERT ... SELECT`・`EXPLAIN INSERT ... SELECT`・`SET row_security = off` の後も、オラクルと一致する。
 
@@ -5795,7 +5799,7 @@ Tx は失敗状態になり、部分適用しない。
 - `WIRED_GUARDED_KINDS` を `{Policy, Privilege, Trigger}` にした。受理は `trigger_marks_allow_in`（`ddl_trigger_only` かつ `schema_usage_only_allows` の列挙）だけが決める。
 - `ddl_trigger_only` は印がちょうど `{Trigger}` で、関係・SCHEMA・型・関数・改名・DROP の DDL を積んでいない形。印の組み合わせ（`{Trigger}` と他の印・DDL）は固定文言の `0A000`（受け皿 #4155）。
 - COPY は `check_post_ddl_copy` に `Trigger` の明示ゲートを足した（`ddl_trigger_only` かつ永続の宛先だけ受理。足さないと結線済みの判定だけで黙って開く）。
-- 拡張クエリの `usage_only_extended_allows` には足さない（ACL の照会が要る主体の拡張クエリは #3818 の意図的な拒否のまま）。`acl_writer_for`・`ddl_acl_writer_wired` にも足さない（トリガの DDL は ACL・USAGE・解決器を変えない）。
+- 拡張クエリの `usage_only_extended_allows` には足さない（ACL の照会が要る主体の拡張クエリは #3818 の拒否のまま。未対応で受け皿は #4343）。`acl_writer_for`・`ddl_acl_writer_wired` にも足さない（トリガの DDL は ACL・USAGE・解決器を変えない）。
 
 ### 読み取り元
 
@@ -6556,7 +6560,7 @@ matview を道連れにする `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE`
 Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` の 2 形へ広げた。実装（src）は変えず、テストだけを足した。実測と基準（同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx）の差は無く、安全性の差も見つからなかった。
 
 - **中断**（`sql4231_cancel`）: 確認点・poll の全位置と期限切れで `57014`、部分適用なし（行・台帳とも）、`ROLLBACK TO` で復帰、同じ文（台帳つき）の再送が通常どおり適用される。較正の総数（確認点, poll）は `UPDATE ... FROM` が (11, 1)、`DELETE ... USING` が (12, 1)。簡易・拡張は同じ。元の行が 1,100 行増える世界は (1111, 2)・(1112, 2) で、先頭・末尾と等間隔の位置を掃く。DDL 済みの Tx と基準は完全一致し、他テナントの有無では応答の種類が一致する。
-- **束縛ロール**（`sql4231_roles`）: 主体（運用者・所有者・初期ロール・ACL の対象）× 付与の種類（全部・別の動詞だけ・元の SELECT なし・なし・動詞の取り消し後・全取り消し後）× 簡易・拡張 × 基準・DDL 済みの Tx × 他テナントの有無を絶対値で固定した。権限の足りない主体は簡易が `42501`（Tx は `Failed`）、拡張が Bind の段の `42501`（`InTransaction`）で、他テナントの有無で変わらず、名前・件数を含まない。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000`（#3818 の意図的な拒否）。同じ Tx の `REVOKE` は guarded の `0A000` で、古い権限で通る経路は無い。ACL の対象が自分で DDL を積むと `42501` で DDL 済みの Tx に届かない。
+- **束縛ロール**（`sql4231_roles`）: 主体（運用者・所有者・初期ロール・ACL の対象）× 付与の種類（全部・別の動詞だけ・元の SELECT なし・なし・動詞の取り消し後・全取り消し後）× 簡易・拡張 × 基準・DDL 済みの Tx × 他テナントの有無を絶対値で固定した。権限の足りない主体は簡易が `42501`（Tx は `Failed`）、拡張が Bind の段の `42501`（`InTransaction`）で、他テナントの有無で変わらず、名前・件数を含まない。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000`（#3818 の拒否。未対応で受け皿は #4343）。同じ Tx の `REVOKE` は guarded の `0A000` で、古い権限で通る経路は無い。ACL の対象が自分で DDL を積むと `42501` で DDL 済みの Tx に届かない。
 - **不可視**（`sql4231_visibility`）: DDL の後・結合 DML の後・`ROLLBACK TO` の後の各段で、alice の別セッション・bob・carol の読みが Tx を流す前と一致し、追加列の読みは `42703` のまま。COMMIT の後は追加列が全テナントの定義に現れる（公開表の定義は共有）が、bob・carol の行は変わらず値は NULL。ROLLBACK の後は Tx を流さなかった世界と一致する。
 - **世代キャッシュ**（`sql4231_cache_reuse`）: arena（既定の core）・スカラー索引・HNSW（opt-in の core）の 3 構成 × 2 形 × 簡易・拡張で、(1) Tx の中の読みの前後でキャッシュの統計（arena の件数・lookup、スカラー索引・HNSW の lookup・構築）が変わらない、(2) Tx を持ったままの間の別セッション・別テナントの読みが確定済みの結果、(3) ROLLBACK／`ROLLBACK TO`→COMMIT と世代を再利用する書き込みの後の結果が、Tx を流さなかった世界（オラクル）と一致する、を固定した。スカラー索引は `tag` の等価述語つきの KNN で `index_scans` が増えること、HNSW は 1,024 行を超える世界で `hits`・`builds` が増えることを前提に確かめている（既存記録の「スカラー索引・HNSW は opt-in の core が要るため対象外」は、スカラー索引は既定の core で観測でき、HNSW は結合テストから opt-in の core を作れるため、本節で固定に置き換えた。順位は近似でも決定的だったため絶対値の固定は arena の世界に置き、他は一致で固定する）。同じ Tx で作った表 `n` を結合 DML してから ROLLBACK し、別のスキーマで作り直した読みへ漏れないことも固定した。
 - **変異確認**: 書き込み txn 由来の読み取りへキャッシュを渡すよう `sql/exec.rs` の分岐を一時的に常時有効へ変えると、`sql4231_cache_reuse` の 4 件すべてと `sql3977_cache_reuse` の 3 件が落ちた。変異は戻し、`crates/*/src` の差分は無い。

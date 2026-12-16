@@ -3980,3 +3980,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `core/matview_unique_validity_pending_tests.rs`（待ち → 成功、失敗 → 再試行の成功の入れ替え、更新失敗の重複の `23505`、判定できない状態の fail-closed、待ちの間の `CREATE UNIQUE INDEX`、他テナントの待ち・失敗・初回待ちが実行者の応答に出ないこと）
 - 依存・CI の変更: なし
 - 対象外: なし
+
+## Issue #4328（docs(design): #3817・#3818 の一時表の経路と ACL の対象の拡張クエリの記録を未対応に揃える。SQL-80 のポインタ。親 #3533）
+
+- 変更: `explicit-transaction.md` の「#3817 の実装記録」「#3818 の実装記録」に「現状（#4328 で改めた）」の注記を足し、節の外で一時表の経路・ACL の対象を意図的な拒否と書いていた記述を未対応（受け皿は一時表の経路が #4341、ACL の対象が #4343）へ書き換えた。分類の語だけを改め、経緯の記述・実測は残した
+- 付け替えた注記: 一時表の経路の `sql3551_txn_extended_after_ddl.rs`（`temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message`）を `tracked: #4341` へ。ACL の対象の `sql4150_policy_followers.rs`・`sql4153_trigger_followers.rs` を `tracked: #4343` へ。`tracked` と `intentional:` が併記されていた `sql3970_txn_temp_joined_dml.rs`・`sql3821_roles.rs` は `intentional:` の行を外した。`temp_route.rs`・`txn_ddl.rs` のコメントも未対応に改めた（挙動・アサーションの変更なし）
+- 意図的な拒否のまま残すもの: 準備済み文を持たない portal の `COPY`（(2)）と解決テナント未束縛の Parse（(3)）。wire から到達せず engine の公開 API を直接呼ぶ経路でだけ起き、照合の根拠が無い文を通さない V7 の安全弁と同じ fail-closed のため
+- 依存・`unsafe`・公開 API・CI 構成の変更なし
+- 対象外: 一時表の経路の受理は #4341、ACL の対象の受理は #4343。(2)(3) の受理は対応しない（理由は上記）。
