@@ -6720,3 +6720,33 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 ### 追記
 
 - #3769（開かない区間の「トリガ本体」）・#3826（残る拒否の matview 本文）・#3784（閉じたままの `view_precheck_blocked`）・#3772（比較対象と一致しない形）・#3799（ルーチン集合返却関数の受け皿）は #4334 で上のとおり受理または受け皿を付け替えた。
+
+## #4336 の実装記録（DDL 済みの Tx の RENAME の後の CTAS と DROP CONSTRAINT の後のビュー読み取り。SQL-52・SQL-80 のポインタ。親 #3533）
+
+### 受理した形
+
+- 結線済みの `RENAME TO`・`RENAME COLUMN`・`ALTER SEQUENCE ... RENAME TO` の後の `CREATE TABLE ... AS`。作成先・内側・出力列は write txn 上の新しい名前で解決し、旧名・旧列はオラクル（DDL を先に確定させた世界）と同じ `42P01`・`42703`。
+- `DROP CONSTRAINT` の後のビュー・matview の読み取りは #3769・#4184 の経路で受理済み（制約に依存した読み方をしない）。
+
+### 変更
+
+- `check_post_ddl_statement` の `CreateTableAs` の腕と、`execute_ctas_in_txn_inner` の多重防御から `ddl_renamed`・`ddl_column_renamed` の項を外した。読み取り箇所はすべて write txn か重ね見で、確定済みカタログの判定は増えない。
+- `removed`（改名先が確定済み・元の名前への戻し）・`recreated`・guarded・関数 DDL・SCHEMA・V2 は閉じたまま。
+
+### 閉じたままの形と受け皿
+
+| 形 | 受け皿 |
+| --- | --- |
+| `removed` の後の CTAS・非 DDL 文 | #4335 |
+| guarded（権限系）の後の CTAS | #4347 |
+| SCHEMA の DDL の後の CTAS | #4339 |
+
+### テスト
+
+- engine: `sql4336_ctas_after_rename`・`sql4336_drop_constraint_view_reads`。`sql3860`・`sql3782`・`sql3783`・`sql3740` の対象行を受理または `tracked: #4335` へ更新。
+- 束縛ロール `ra`（実在しない所有者）の CTAS は両世界とも `42601` になるため、CTAS の比較は未束縛の DDL セッションで行う。
+- PG17 実機照合は未実施。
+
+### 追記
+
+- #3782・#3783・#3860・#3740 の「閉じたまま（受け皿 #3693）」の CTAS の行は #4336 で受理した。

@@ -4020,3 +4020,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4334_matview_body`・`sql4334_recreate_view`・`sql4334_trigger_body_view_read`・`sql4334_insert_select_routine_srf` を新設し、`sql3772`・`sql3784`・`sql3826` の対象行を受理へ更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: `INSERT ... SELECT` の内側のルーチン集合返却関数は Tx 固有でない拒否のため #3534、`CREATE FUNCTION` の後の `CREATE VIEW` は #4350、要素つき `CREATE SCHEMA` の作り直し後は従来どおり閉じたまま（#4350）。
+
+## Issue #4336 DDL 済みの Tx で RENAME の後の CTAS と DROP CONSTRAINT の後のビュー読み取りを受理する
+
+- 関連: SQL-52・SQL-80 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4336 の実装記録」
+- 変更: `check_post_ddl_statement` の `CreateTableAs` の腕と `txn_ctas.rs` の多重防御から `ddl_renamed`・`ddl_column_renamed` を外した。
+- テスト: engine の `sql4336_ctas_after_rename`・`sql4336_drop_constraint_view_reads` を新設し、`sql3860`・`sql3782`・`sql3783`・`sql3740` の対象行を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: `removed`・作り直しの後は #4335、SCHEMA の DDL の後の CTAS は #4339、権限系 DDL の後の CTAS は #4347。

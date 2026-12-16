@@ -4,7 +4,7 @@
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、制約の削除が表・列・ビューの名前も
 //! ACL・ポリシー・トリガの対応先も変えないため、後続の非 DDL 文が write txn／重ね見のスキーマで受理されること、
 //! 外した制約は効かず残る制約は効くこと、`ROLLBACK TO`・`ROLLBACK` で制約が復元すること、他テナントの行が
-//! 判定に現れないことを固定する。RENAME との併用は従来どおり `0A000`（受け皿 #3693）。
+//! 判定に現れないことを固定する。RENAME の後の CTAS は #4336 で受理済み。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;

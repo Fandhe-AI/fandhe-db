@@ -348,6 +348,8 @@ mod sql4334_insert_select_routine_srf;
 mod sql4334_matview_body;
 mod sql4334_recreate_view;
 mod sql4334_trigger_body_view_read;
+mod sql4336_ctas_after_rename;
+mod sql4336_drop_constraint_view_reads;
 mod sql43_from_less_select;
 mod sql44_from_alias;
 mod sql44_qualified_star;
