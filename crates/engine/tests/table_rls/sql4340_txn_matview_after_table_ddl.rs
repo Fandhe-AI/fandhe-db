@@ -191,10 +191,18 @@ fn observe_oracle(core: &EngineCore, ddl: &[&str], create: &str, read: &str) -> 
     observe_in_tx(core, &[], create, read)
 }
 
+/// オラクル比較のケース（名前, 先に確定させる共通の準備, Tx 内の DDL, CREATE, 読み取り）。
+type OracleCase = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static str,
+    &'static str,
+);
+
 #[test]
 fn accepted_shapes_match_the_autocommit_oracle() {
-    // (名前, 先に確定させる共通の準備, Tx 内の DDL, CREATE, 読み取り)
-    let cases: [(&str, &[&str], &[&str], &str, &str); 12] = [
+    let cases: [OracleCase; 12] = [
         (
             "create table then matview over docs",
             &[],
