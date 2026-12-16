@@ -391,9 +391,8 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
 /// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed` を別に要求し、SCHEMA の DDL を積んだ Tx は `schema_added` のみの形だけを許可ゲート（Issue #4035）が通す。結線していない形は
 /// `false`（`0A000`。fail-closed）:
-/// - `MERGE` の元が部分クエリの形（#3533）。`EXPLAIN (VERBOSE)` の結合形と `MERGE` は Issue #4043 で素の `EXPLAIN` と同じ範囲を受理する。素の `EXPLAIN [ANALYZE]` の
-///   `UPDATE ... FROM`・`DELETE ... USING` は実表 source のみ Issue #3777 で、`MERGE` は元が実表の形のみ Issue #3778 で受理する
-/// - JOIN・集合演算・CTE を入力にする形のビュー・VERBOSE（受け皿は #3533）
+/// - 結合 DML・`MERGE` の元・対象がビューまたは部分クエリの形は、本体と同じ述語（[`post_ddl_explain_dml_allowed`]）で受理する
+/// - JOIN・集合演算・CTE を入力にする形のビュー（受け皿は #3533・#4333）
 ///
 /// 具体化経路・再帰 CTE（本文が `Scan`・`Aggregate`・`RecursiveCte` の具体化 CTE）と、CTE・派生表を入力にする JOIN は
 /// Issue #3776 で受理する（[`post_ddl_materialized_cte_allowed`]。素の `SELECT` と判定を共有する）。結果列の導出・走査分類は
@@ -452,20 +451,29 @@ pub(super) fn post_ddl_explain_verbose_target_allowed(
     explain_target_allowed(t, false)
 }
 
-/// DDL を積んだ Tx での `EXPLAIN` 対象の DML を受理してよい形か（Issue #3777・#3778・#4043。SQL-80・SQL-76 のポインタ）。
-/// 素の `EXPLAIN`・`EXPLAIN ANALYZE`・`EXPLAIN (VERBOSE)` と `verbose_lines` の多重防御が共有する唯一の述語で、
-/// 「`EXPLAIN X` は X が受理される場合に限る」を保つため別の判定を持たない。変種を網羅的に判定する（新変種を黙って受理しない）。
-pub(super) fn post_ddl_explain_dml_allowed(d: &crate::sql::explain_dml::ExplainDml) -> bool {
+/// DDL を積んだ Tx での `EXPLAIN` 対象の DML を受理してよい形か（SQL-80・SQL-76 のポインタ）。
+/// 素の `EXPLAIN`・`EXPLAIN ANALYZE`・`EXPLAIN (VERBOSE)` と `verbose_lines` の多重防御が共有する唯一の述語。
+/// 結合形・`MERGE` は本体と同じ述語（[`dml_sources_wired`]・[`joined_dml_shape_allowed`]）に寄せ、
+/// 「`EXPLAIN X` は X が受理される場合に限る」を保つ。ビュー元・ビュー対象の最終判定は束縛が持つ。
+pub(super) fn post_ddl_explain_dml_allowed(
+    session: &SessionState,
+    d: &crate::sql::explain_dml::ExplainDml,
+) -> bool {
     use crate::sql::explain_dml::ExplainDml;
     match d {
         ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
-        ExplainDml::UpdateFrom(v) => explain_dml_sources_are_tables(&v.sources),
-        ExplainDml::DeleteUsing(v) => explain_dml_sources_are_tables(&v.sources),
-        // `MERGE` は元が表名の形だけ受理する（部分クエリの元は #3533）。ビュー元・ビュー対象は構文で区別できないが、
-        // `check_view_read_shape` が EXPLAIN 系のビューを読む形を先に閉じ、束縛後の検査（多重防御）も固定文言の
-        // `0A000` で閉じる（受け皿は #3533）。
-        ExplainDml::Merge(v) => {
-            matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
+        ExplainDml::UpdateFrom(v) => dml_sources_wired(&v.sources),
+        ExplainDml::DeleteUsing(v) => dml_sources_wired(&v.sources),
+        ExplainDml::Merge(v) => merge_source_wired(session, &v.source),
+    }
+}
+
+/// `MERGE` の元が DDL 済みの Tx で受理する形（表名、または本体と同じ判定を通る部分クエリ）か。
+fn merge_source_wired(session: &SessionState, source: &crate::sql::allowlist::MergeSource) -> bool {
+    match source {
+        crate::sql::allowlist::MergeSource::Table(_) => true,
+        crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
+            post_ddl_read_allowed(session, query)
         }
     }
 }
@@ -478,7 +486,7 @@ fn explain_allowed_after_ddl_inner(
     use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
     use crate::sql::insert_explain::ExplainInsertTarget;
     let target_ok = |t: &crate::sql::allowlist::ExplainTarget| explain_target_allowed(t, analyze);
-    let dml_ok = post_ddl_explain_dml_allowed;
+    let dml_ok = |d: &crate::sql::explain_dml::ExplainDml| post_ddl_explain_dml_allowed(session, d);
     // Issue #3722: `INSERT ... SELECT` は内側 SELECT が本体と同じ許可判定を通る形だけ受理する。
     let insert_ok = |t: &ExplainInsertTarget, analyze: bool| match t {
         ExplainInsertTarget::Values(_) => true,
@@ -662,13 +670,6 @@ fn dml_sources_wired(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
     sources.iter().all(each)
 }
 
-/// `EXPLAIN` の結合 DML の source が実表だけか。ビュー source は EXPLAIN 側が未結線のため閉じる（受け皿は #3533）。
-fn explain_dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
-    sources
-        .iter()
-        .all(|s| matches!(s, crate::sql::allowlist::DmlFromSource::Table))
-}
-
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`）の形を、DDL 済みの Tx で受理してよいか（Issue #3718・#3735・#3736・#4035）。
 /// 許可ゲート（[`schema_added_allows`]）と本体の腕が共有する唯一の述語で、ゲートが本体より広がらないようにする。
 /// 結合 DML 以外は `false`。`removed`・`temp_routed` の判定は呼び出し元が行う。
@@ -676,12 +677,7 @@ fn joined_dml_shape_allowed(session: &SessionState, parsed: &ParsedSql) -> bool 
     match parsed {
         ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
         ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
-        ParsedSql::Merge(v) => match &v.source {
-            crate::sql::allowlist::MergeSource::Table(_) => true,
-            crate::sql::allowlist::MergeSource::Subquery { query, .. } => {
-                post_ddl_read_allowed(session, query)
-            }
-        },
+        ParsedSql::Merge(v) => merge_source_wired(session, &v.source),
         _ => false,
     }
 }
@@ -774,9 +770,9 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         ParsedSql::DataModifyingCte(_)
         | ParsedSql::SequenceFunction(_)
         | ParsedSql::CreateTableAs(_) => schema_added_write_form_allowed(session, parsed, true),
-        ParsedSql::ExplainDml(d) => post_ddl_explain_dml_allowed(d),
+        ParsedSql::ExplainDml(d) => post_ddl_explain_dml_allowed(session, d),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
-            ExplainAnalyzeDmlTarget::Dml(d) => post_ddl_explain_dml_allowed(d),
+            ExplainAnalyzeDmlTarget::Dml(d) => post_ddl_explain_dml_allowed(session, d),
             ExplainAnalyzeDmlTarget::Insert(_) => true,
         },
         ParsedSql::ExplainJson(inner) | ParsedSql::ExplainVerbose(inner) => {
@@ -3214,8 +3210,8 @@ mod wired_predicate_tests {
 /// 解析の後で判定する（Issue #3769）。write txn を読み取り源に結線済みの形だけ通し、それ以外は従来と同じ固定文言の
 /// `0A000`（`reading a view after DDL ...`。名前・存在を含めない）で閉じる。`ParsedSql` の変種を網羅的に判定し、
 /// 新しい変種は閉じる側（fail-closed）に倒す。受理する形は「最上位の単一の読み取り（実表・単純形・評価後射影形ビュー・
-/// matview の葉）」「`INSERT ... SELECT` の内側」「その `EXPLAIN [ANALYZE]`」で、JOIN・集合演算・CTE がビューを読む形、
-/// ビューへの書き込み、`VERBOSE`、トリガ・カーソル・`COPY` 等は閉じる。`is_view` は `INSERT` の挿入先がビューかの判定
+/// matview の葉・ビューを入力にする具体化 CTE・再帰 CTE）」「`INSERT ... SELECT` の内側」「結合 DML・`MERGE`」「それらの
+/// `EXPLAIN [ANALYZE]`・`VERBOSE`」で、JOIN・集合演算がビューを読む形、ビューへの書き込み、トリガ・カーソル・`COPY` 等は閉じる。`is_view` は `INSERT` の挿入先がビューかの判定
 /// （ビューを挿入先にする形は閉じる）。
 pub(super) fn check_view_read_shape(
     session: &SessionState,
@@ -3244,6 +3240,8 @@ fn view_read_shape_allowed(
                 post_ddl_read_allowed(session, stmt)
             }
         }
+        // 最上位だけ、ビューを入力にする具体化 CTE・再帰 CTE（origin が `MaterializedCte`）も本体と同じ判定で通す。
+        Statement::BufferedView(_) if top => post_ddl_top_level_read_allowed(session, stmt),
         Statement::BufferedView(v) => {
             matches!(v.origin, BufferedOrigin::View)
                 && post_ddl_view_body_allowed(session, v.body.as_ref())
@@ -3251,12 +3249,34 @@ fn view_read_shape_allowed(
         Statement::MaterializedView(_) => true,
         _ => false,
     };
+    // `EXPLAIN X` は X が受理される場合に限る。CTE は本体の判定（最上位の読み取り）との積にする。
     let explain_ok = |t: &crate::sql::allowlist::ExplainTarget, analyze: bool| {
         use crate::sql::allowlist::ExplainTarget;
-        matches!(
-            t,
-            ExplainTarget::Search(_) | ExplainTarget::Aggregate(_) | ExplainTarget::Scan(_)
-        ) && explain_target_allowed(t, analyze)
+        match t {
+            ExplainTarget::Search(_) | ExplainTarget::Aggregate(_) | ExplainTarget::Scan(_) => {
+                explain_target_allowed(t, analyze)
+            }
+            ExplainTarget::Cte(_) => {
+                explain_target_allowed(t, analyze)
+                    && read_ok(&crate::sql::explain_analyze::executable_statement(t), true)
+            }
+            _ => false,
+        }
+    };
+    let dml_ok = |d: &crate::sql::explain_dml::ExplainDml| {
+        use crate::sql::explain_dml::ExplainDml;
+        match d {
+            ExplainDml::UpdateFrom(v) => dml_sources_wired(&v.sources),
+            ExplainDml::DeleteUsing(v) => dml_sources_wired(&v.sources),
+            // `MERGE` は元が表名で、対象と元のちょうど一方だけがビューの形（部分クエリ元は内側のビューが未受理のため閉じる）。
+            ExplainDml::Merge(v) => match &v.source {
+                crate::sql::allowlist::MergeSource::Table(rel) => {
+                    is_view(v.target.table()) != is_view(rel.table())
+                }
+                _ => false,
+            },
+            ExplainDml::Update(_) | ExplainDml::Delete(_) => false,
+        }
     };
     let insert_ok = |t: &ExplainInsertTarget, analyze: bool| match t {
         ExplainInsertTarget::Select { insert, inner } => {
@@ -3274,6 +3294,12 @@ fn view_read_shape_allowed(
         ParsedSql::Statement(stmt) => read_ok(stmt, true),
         ParsedSql::InsertSelect(v) => !is_view(v.table_name()) && read_ok(&v.query, false),
         ParsedSql::ExplainInsert(t) => insert_ok(t, false),
+        ParsedSql::ExplainDml(d) => dml_ok(d),
+        ParsedSql::ExplainVerbose(inner) => match &**inner {
+            ParsedSql::Statement(Statement::Explain(t)) => explain_ok(t, false),
+            ParsedSql::ExplainDml(d) => dml_ok(d),
+            _ => false,
+        },
         ParsedSql::UpdateFrom(v) => dml_sources_wired(&v.sources),
         ParsedSql::DeleteUsing(v) => dml_sources_wired(&v.sources),
         // Issue #3973・#3976: `MERGE` は元が表名の形で、対象と元のちょうど一方だけがビューの形を開く（`expanded` は文全体で
@@ -3291,7 +3317,7 @@ fn view_read_shape_allowed(
         ParsedSql::ExplainAnalyze(ea) => explain_ok(&ea.target, true),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
             ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t, true),
-            _ => false,
+            ExplainAnalyzeDmlTarget::Dml(d) => dml_ok(d),
         },
         // 永続側の文を包んだ形（`public.` 修飾・search_path・一時表ありのセッション）は中身で判定する。
         // 一時表側は閉じる（fail-closed）。

@@ -97,8 +97,7 @@ impl EngineCore {
         schema_txn: Option<&redb::WriteTransaction>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let udfs = session.udfs();
-        // 結合形（Issue #3777）・`MERGE`（Issue #3778）は write txn から束縛・計画する。`MERGE` の元が部分クエリの形は
-        // `merge_explain_outcome` が多重防御として固定文言で拒否する（入口の許可リストが先に拒否する）。
+        // 結合形・`MERGE` は write txn から束縛・計画する（ビュー・部分クエリの形も本体と同じ束縛規則で閉じる）。
         let load_schema = |table: &str| match schema_txn {
             Some(w) => self.dml_table_schema(&crate::tenant::WriteTarget::InTxn(w), table),
             None => self.load_table_schema_for_dml(table),

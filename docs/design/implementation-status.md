@@ -3996,3 +3996,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `drop_interrupt_tests.rs`（反転・比例性・autocommit の不変）、`sql4235_cancel.rs`（較正 (41, 2)・(22, 2)・DROP TABLE は (122, 2)。他テナントの観測を含む専用 Shape）。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: なし。
+
+## Issue #4332 DDL 済みの Tx の `EXPLAIN` でビュー・部分クエリを元・対象にする結合 DML・`MERGE` とビューを入力にする具体化 CTE・再帰 CTE を受理する
+
+- 関連: SQL-80・SQL-76・SQL-79 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4332 の実装記録」
+- 変更: `post_ddl_explain_dml_allowed` を本体と同じ述語に寄せ、形ゲート `view_read_shape_allowed` に `EXPLAIN` 系の腕を足し、ビューを入力にする再帰 CTE の本体の判定を開いた。`merge_explain_outcome`・`verbose_lines` の多重防御を撤去（束縛が閉じる）。
+- テスト: engine の `sql4332_txn_explain_view_forms` を新設し、既存の拒否固定テストの注記を付け替えた。wire の `sql3778_txn_explain_merge` を更新。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 部分クエリ元の内側がビューの形は #4333、matview 元は #3534、`removed`・SCHEMA・guarded の Tx の `EXPLAIN` は #4335・#4338・#4345。

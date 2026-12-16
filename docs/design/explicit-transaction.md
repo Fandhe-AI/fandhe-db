@@ -6451,11 +6451,11 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | 形 | 入口 | 固定文言 | 理由と比較対象との差 |
 | -- | ---- | -------- | -------------------- |
 | `MERGE` の対象と元がともにビュー | 簡易・拡張 | `not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet`（`sql3736` の `GENERIC`） | `expanded` は文全体で 1 つの印で、どちらがビューを読んだか区別できない。読み取り元を write txn にそろえられないため閉じる（fail-closed） |
-| INSTEAD OF つきビューを対象にする `MERGE`、`MERGE` と `RETURNING` のトリガ依存の拒否 | 簡易・拡張 | `MERGE into a view with INSTEAD OF triggers is not supported` | `docs/design/sql-merge.md` が「対応しない」と確定済み。autocommit も同じ |
+| INSTEAD OF つきビューを対象にする `MERGE`、`MERGE` と `RETURNING` のトリガ依存の拒否（`EXPLAIN` 系にも同じ形が適用される。#4332） | 簡易・拡張 | `MERGE into a view with INSTEAD OF triggers is not supported` | `docs/design/sql-merge.md` が「対応しない」と確定済み。autocommit も同じ |
 
 ### 未対応の形（受け皿 #3533）
 
-- `EXPLAIN` 系で元・対象がビューまたは部分クエリの `UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。
+- `EXPLAIN` 系で元・対象がビューまたは部分クエリの `UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。**#4332 で受理済み**（参照先は「#4332 の実装記録」）。部分クエリ元の内側がビューの形は本体が未受理（#4333）のため `EXPLAIN` も拒否のまま。
 - 部分クエリ元の内側がビュー・matview・ルーチンの形。
 - DROP の後のビュー書き込み、一時表の経路の版の食い違い（`SELECT`・素の `UPDATE`）。
 - INSTEAD OF つきビューへの DML、データ変更 CTE の主クエリがビューを読む形、列別名つきビューを元にする結合 DML（autocommit との一致は未確認）。
@@ -6610,3 +6610,36 @@ Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` �
 - **付随**: `table_generation_bump_coverage.rs` の許可リストの行番号を `catalog.rs` の変更に合わせた。`tracked: #4329` は `crates/` から外した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - **対象外**: なし。PG17 の実機照合は未実施。
+
+## #4332 の実装記録（DDL 済みの Tx の `EXPLAIN` でビュー・部分クエリを元・対象にする結合 DML・`MERGE` とビューを入力にする具体化 CTE・再帰 CTE を受理する。SQL-80・SQL-76・SQL-79 のポインタ。親 #3533）
+
+- **原則**: 「`EXPLAIN X` は X が受理される場合に限る」。`EXPLAIN` と本体で別の判定を持たず、述語を共有する。基準（オラクル）は「同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx」。
+- **D1（入口）**: `post_ddl_explain_dml_allowed` は `session` を取り、`UpdateFrom`・`DeleteUsing` は本体と同じ `dml_sources_wired`、`Merge` は本体と同じ `merge_source_wired`（`Table` は真、`Subquery` は `post_ddl_read_allowed`）で判定する。実表だけの `explain_dml_sources_are_tables` は撤去した。
+- **D2（形ゲート）**: `view_read_shape_allowed` に `ExplainDml`・`ExplainAnalyzeDml` の `Dml`・`ExplainVerbose`（`SELECT` 系と `ExplainDml` だけ）の腕を足した。`MERGE` は元が表名で、対象と元のちょうど一方だけがビューの形を通す。`EXPLAIN` の CTE は「対象の判定」と「本体の最上位の読み取りの判定」の積にした。
+- **D3（本体の CTE）**: ビューを入力にする再帰 CTE は DDL 済みの Tx の本体の `SELECT` も閉じていた（具体化 CTE は通っていた）。形ゲートの `BufferedView` の腕は、最上位のときだけ `post_ddl_top_level_read_allowed` へ寄せ、本体と `EXPLAIN` が同じ判定を共有する。`INSERT ... SELECT` の内側には開かない。
+- **D4（多重防御）**: `merge_explain_outcome` の書き込み側の腕と `verbose_lines` の `Merge` の腕から、部分クエリ元・ビュー元・ビュー対象の多重防御を撤去した。束縛（`bind_merge_stmt_in_writer`）が本体と同じ規則で、両方ともビューの組・INSTEAD OF・部分クエリの内側の形を閉じる。入口と同じ述語による多重防御は残した。
+- **D5・D6**: 読み取り元は write txn の経路だけ（確定済みカタログで解決する経路は足していない）。`EXPLAIN ANALYZE` の副作用は内側の DML へ `check_post_ddl_statement` を再適用する既存の経路を通り、トリガ・台帳・`mark_written` は本体と同じ。
+
+### 受理範囲（autocommit・基準の世界と一致）
+
+| 形 | 素・ANALYZE・FORMAT JSON・VERBOSE |
+| -- | -------------------------------- |
+| `UPDATE ... FROM`・`DELETE ... USING`（ビュー元。`RETURNING` つきを含む） | 受理 |
+| `MERGE` のビュー元・ビュー対象・部分クエリ元 | 受理 |
+| ビューを入力にする具体化 CTE・再帰 CTE | 受理 |
+| `SELECT ... FROM <ビュー>` の VERBOSE | 受理（`sql4050_acceptance` を更新） |
+
+### 注記の付け替え
+
+| 形 | 受け皿 |
+| -- | ------ |
+| 部分クエリ元の内側がビュー（`MERGE ... USING (SELECT ... FROM vw)`） | `tracked: #4333`（本体が未受理） |
+| matview を元にする結合 DML・`MERGE` | `tracked: #3534`（autocommit も同じ拒否） |
+| 両方ともビューの `MERGE`、INSTEAD OF つきビューを対象にする `MERGE`、CTE を入力にするビューの JOIN（`42601`） | `intentional:` |
+| `removed`・SCHEMA・guarded の Tx の `EXPLAIN` | #4335・#4338・#4345（変更なし） |
+
+### テスト
+
+- engine: `sql4332_txn_explain_view_forms`（形・書き方・DDL・入口の全組の基準との一致、拡張クエリの Parse の前後、`output:` に新しい列、ANALYZE の副作用の `ROLLBACK`・`COMMIT`、トリガの発火、`SAVEPOINT` の積み直し、3 テナントと未確定のビュー・列の不可視、残る拒否の固定文言）。付け替えた既存テストは `sql3778`・`sql3971`・`sql3973`・`sql3976`・`sql4043`・`sql4044`・`sql4049`・`sql4050`。
+- wire: `sql3778_txn_explain_merge` に、部分クエリ元の暗黙 Tx の確定と、ビュー元・ビュー対象・部分クエリ元の簡易・拡張の一致を足した。
+- 未検証: PG17 の実機照合。

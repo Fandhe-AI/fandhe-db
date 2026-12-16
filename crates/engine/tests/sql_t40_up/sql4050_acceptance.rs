@@ -76,13 +76,13 @@ pub(crate) const BODIES: &[Row] = &[
 ("delete-using", "DELETE FROM t USING u WHERE t.id = u.id", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
 ("delete-using-returning", "DELETE FROM t USING u WHERE t.id = u.id RETURNING t.id", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
 ("merge-table-source", "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
-("merge-subquery-source", "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["0A000", "0A000", "0A000", "0A000", "0A000", "0A000"]),
-("merge-view-target", "MERGE INTO vw USING u ON vw.id = u.id WHEN MATCHED THEN DELETE", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["0A000", "0A000", "0A000", "0A000", "0A000", "0A000"]),
-("merge-view-source", "MERGE INTO t USING vw ON t.id = vw.id WHEN MATCHED THEN DELETE", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["0A000", "0A000", "0A000", "0A000", "0A000", "0A000"]),
+("merge-subquery-source", "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
+("merge-view-target", "MERGE INTO vw USING u ON vw.id = u.id WHEN MATCHED THEN DELETE", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
+("merge-view-source", "MERGE INTO t USING vw ON t.id = vw.id WHEN MATCHED THEN DELETE", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
 ("cte-materialized", "WITH c AS (SELECT id FROM t ORDER BY id LIMIT 2) SELECT id FROM c", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
 ("cte-recursive", "WITH RECURSIVE r(x) AS (SELECT id FROM t UNION ALL SELECT x + 10 FROM r WHERE x < 30) SELECT x FROM r", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
 ("cte-join", "WITH c AS (SELECT id FROM t) SELECT c.id, u.body FROM c JOIN u ON c.id = u.id", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
-("view-select", "SELECT id FROM vw ORDER BY id", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "0A000", "0A000", "0A000"]),
+("view-select", "SELECT id FROM vw ORDER BY id", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
 ("matview-select", "SELECT id, n FROM mv ORDER BY id", ["42601", "42601", "42601", "42601", "42601", "42601"], ["42601", "42601", "42601", "42601", "42601", "42601"]),
 ("predicate-update", "UPDATE t SET n = 1 WHERE id = 1", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
 ("predicate-delete", "DELETE FROM t WHERE id = 1", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
@@ -90,7 +90,6 @@ pub(crate) const BODIES: &[Row] = &[
 ("select", "SELECT id, n FROM t ORDER BY id", ["OK", "OK", "OK", "OK", "0A000", "0A000"], ["OK", "OK", "OK", "OK", "0A000", "0A000"]),
 ];
 
-// tracked: #4332
 // intentional: docs/design/explicit-transaction.md, docs/design/explain-search-engine-exposure.md
 // `(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の列と `INSERT ... SELECT` の VERBOSE は DDL の有無によらない拒否（#4052 の実装記録）。
 #[test]
