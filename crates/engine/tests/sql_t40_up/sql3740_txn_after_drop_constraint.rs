@@ -384,18 +384,19 @@ fn drop_constraint_if_exists_cascade_restrict_are_rejected_like_autocommit() {
             .expect_err(sql)
             .to_string();
         let (mut s, mut t) = begin(&core);
-        tx_ok(&core, &mut s, &mut t, "SAVEPOINT s0");
-        let tx_err = tx(&core, &mut s, &mut t, sql).expect_err(sql);
-        assert_eq!(tx_err.wire_code(), "42601", "{sql}");
-        assert_eq!(tx_err.to_string(), auto_err, "{sql}");
-        tx_ok(&core, &mut s, &mut t, "ROLLBACK TO SAVEPOINT s0");
-        // 印を立てていない: DDL 済みの Tx で拒否される FETCH が受理される。
+        // 探針: DDL を積む前に宣言したカーソル。印が残れば版が食い違い、FETCH が拒否される。
         tx_ok(
             &core,
             &mut s,
             &mut t,
             "DECLARE c CURSOR FOR SELECT id FROM t",
         );
+        tx_ok(&core, &mut s, &mut t, "SAVEPOINT s0");
+        let tx_err = tx(&core, &mut s, &mut t, sql).expect_err(sql);
+        assert_eq!(tx_err.wire_code(), "42601", "{sql}");
+        assert_eq!(tx_err.to_string(), auto_err, "{sql}");
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK TO SAVEPOINT s0");
+        // 印を立てていない: 宣言時と同じ版なので FETCH が受理される。
         assert_eq!(
             fetch_len(tx_ok(&core, &mut s, &mut t, "FETCH ALL FROM c")),
             2,
@@ -415,12 +416,18 @@ fn drop_constraint_if_exists_cascade_restrict_are_rejected_like_autocommit() {
     }
 }
 
-// FETCH は DDL を積んだ Tx で固定文言の `0A000`（受け皿 #3533）。印の有無の検出にだけ使う。
-// tracked: #4337
+// DDL の前に宣言したカーソルの FETCH は、印が立つと固定文言の `0A000`。印の有無の検出に使う。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn missing_constraint_failure_leaves_no_ddl_mark_after_rollback_to() {
     let (core, _g) = setup("sql3740-missing");
     let (mut s, mut t) = begin(&core);
+    tx_ok(
+        &core,
+        &mut s,
+        &mut t,
+        "DECLARE c CURSOR FOR SELECT id FROM t",
+    );
     tx_ok(&core, &mut s, &mut t, "SAVEPOINT s0");
     assert_eq!(
         tx_code(&core, &mut s, &mut t, "ALTER TABLE t DROP CONSTRAINT nope"),
@@ -431,13 +438,7 @@ fn missing_constraint_failure_leaves_no_ddl_mark_after_rollback_to() {
         query_len(tx_ok(&core, &mut s, &mut t, "SELECT id FROM t")),
         2
     );
-    // 失敗した DROP は DDL の印を残さない: DDL 済みの Tx で拒否される FETCH が受理される（陽性対照は次の Tx）。
-    tx_ok(
-        &core,
-        &mut s,
-        &mut t,
-        "DECLARE c CURSOR FOR SELECT id FROM t",
-    );
+    // 失敗した DROP は DDL の印を残さない: 宣言時と同じ版なので FETCH が受理される（陽性対照は次の Tx）。
     assert_eq!(
         fetch_len(tx_ok(&core, &mut s, &mut t, "FETCH ALL FROM c")),
         2

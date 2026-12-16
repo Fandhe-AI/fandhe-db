@@ -3000,6 +3000,7 @@ impl<'e> SessionTransaction<'e> {
         let next = id.checked_add(1).ok_or_else(|| {
             SqlSurfaceError::payload_too_large("cursor identifier space exhausted".to_string())
         })?;
+        let name_for_stamp = name.clone();
         match &mut self.state {
             TxnState::Active(active) => {
                 active.cursors.declare_with_hold(
@@ -3020,7 +3021,31 @@ impl<'e> SessionTransaction<'e> {
             _ => return Err(internal_error()),
         }
         self.next_cursor_id = next;
+        let view = self.catalog_view();
+        if let TxnState::Active(active) = &mut self.state {
+            active.cursors.stamp_declared_view(&name_for_stamp, view);
+        }
         Ok(())
+    }
+
+    /// DDL 済みの Tx の `FETCH`／`MOVE` の前の照合。宣言の後に DDL・`ROLLBACK TO` で Tx の版が進んだ個体と、
+    /// held 登録簿の個体（再検査は確定済みの読み取り Tx を開くため）は固定文言の `0A000` で拒否する（fail-closed）。
+    /// - 前提: 不在の名前は素通し（後続が `34000` を返す）
+    pub(crate) fn check_cursor_catalog_view(&self, name: &str) -> Result<(), SqlSurfaceError> {
+        let TxnState::Active(active) = &self.state else {
+            return Ok(());
+        };
+        let reject = || {
+            SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported after DDL inside a transaction block yet",
+            )
+        };
+        match active.cursors.declared_view_of(name) {
+            Some(declared) if declared != self.catalog_view() => Err(reject()),
+            Some(_) => Ok(()),
+            None if self.has_ddl() && self.held_cursors.contains(name) => Err(reject()),
+            None => Ok(()),
+        }
     }
 
     /// 課金済みバイト数（Tx 登録簿, held 登録簿）。試験専用。

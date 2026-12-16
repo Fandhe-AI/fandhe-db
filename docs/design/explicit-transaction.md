@@ -6707,7 +6707,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 | テスト | 行き先 |
 | --- | --- |
 | `view_precheck_source_tests`・`sql3750` の `remaining_rejections_are_fixed_messages` | `tracked: #4350` |
-| `sql3720` の本体・ルーチン・カーソル | `#4334` を外し `tracked: #4337` と `intentional:` を残す |
+| `sql3720` の本体・ルーチン・カーソル | `#4334` を外し、カーソルの受け皿 #4337 の注記と `intentional:` を残す（カーソルは #4337 で `intentional:` のみにした） |
 | `sql3799` の `unsupported_forms_stay_rejected`・`other_tenants_routines_do_not_change_the_response` | `tracked: #3534` |
 | `sql3772`・`sql3784`・`sql3826` の対象行 | 受理へ変更し注記を外す |
 
@@ -6750,3 +6750,45 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 ### 追記
 
 - #3782・#3783・#3860・#3740 の「閉じたまま（受け皿 #3693）」の CTAS の行は #4336 で受理した。
+
+## #4337 の実装記録
+
+- 関連: SQL-80・WIRE-15 のポインタ。親 #3533。DDL を積んだ Tx のカーソル（`DECLARE`・`FETCH`・`MOVE`・`CLOSE`）を受理する。
+- 「結線しない形」「未対応の形」の「カーソル」は、表・ビュー・`dropped` 系の DDL の後は受理済み。guarded の種別の後は #4346、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD`・`CLOSE ALL` は #3534 のまま閉じる。
+
+### 受理した形
+
+| DDL の種類 | 宣言 | 取得・移動 |
+| ---------- | ---- | ---------- |
+| `CREATE TABLE`・`ADD COLUMN`・`DROP CONSTRAINT`・`DROP TABLE`・`DROP VIEW`・`CREATE VIEW` | `NO SCROLL`／`SCROLL`、表・ビュー・集計・JOIN・集合演算 | 前方・`ABSOLUTE`・後退（`SCROLL`）・`MOVE`・`CLOSE` |
+
+### 読み取り箇所の監査
+
+| 段 | 読み取り元 |
+| -- | ---------- |
+| 内側 SELECT の検証（`validate_declare_inner`） | write txn（`ViewWriteSnapshot::over(writer)`） |
+| 内側の形ゲート（`check_post_ddl_cursor_inner`） | 最上位の読み取りと同じ判定（`post_ddl_top_level_read_allowed`） |
+| 行の生成（`declare_cursor_source`） | write txn（RLS は呼び出し元の `ctx`） |
+| `FETCH`／`MOVE` | 宣言時に確定した行（カタログを読まない） |
+
+確定済みカタログで判定・解決する経路は足していない。
+
+### 宣言の後に DDL が入る形（意図的な差）
+
+- 実装は `DECLARE` の時点で行を確定するため、PG17 が DDL 側で返す `55006`（使用中の関係）の仕組みを持たない。
+- 宣言時の Tx の版（`TxnCatalogView`）と、`FETCH`／`MOVE` 時の版が食い違う個体は、固定文言の `0A000` で拒否する（Tx は `Failed`。`COMMIT` は `ROLLBACK` になり、PG17 が `55006` で Tx を中断する形と最終状態が一致する）。
+- PG17 が行を返す形（`DROP VIEW`・無関係な DDL・`RENAME`）は過剰拒否側の差になる。DDL 側で `55006` を返すことは対応しない（上記の理由）。
+- `ROLLBACK TO` と何も変えない DDL は版を進めるため、宣言済みの個体は過剰拒否になる（fail-closed。専用の巻き戻し可能なカウンタは作らない）。DDL を積まない間は版が `None` 同士で、従来の挙動は変わらない。
+- 不在の名前は版の照合より先に `34000`。held 登録簿の個体は、DDL 済みの Tx では再検査が確定済みの読み取り Tx を開くため `0A000` で閉じる。
+- `scripts/pg17_compare/txn_ddl/cursor_after_ddl.scn` に形を置いた。本実装側の突合は未実施（実測は計画時の PG17.11 の結果）。
+
+### 注記の付け替え
+
+| テスト | 変更 |
+| ------ | ---- |
+| `sql3720` の `trigger_bodies_routines_and_cursors_never_read_the_dropped_view` | #4337 の注記を外し `intentional:` のみ。生きている表の宣言の受理・消えたビューの宣言の `42P01` を足した |
+| `sql3740_drop_constraint_matrix` | 受理側（DROP の後の宣言）と拒否側（宣言の後の DROP。`intentional:`）に分けた |
+| `sql3740_txn_after_drop_constraint` | 印の探針を「DDL を積む前に宣言したカーソル」に替え、`intentional:` にした |
+
+テストは `sql4337_txn_cursor_after_ddl`（オラクル一致・拒否側・3 テナントと未確定 DDL の不可視）。
+

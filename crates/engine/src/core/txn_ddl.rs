@@ -1184,6 +1184,21 @@ pub(super) fn check_post_ddl_statement(
         {
             !removed && (!schema_changed || added_only) && !temp_routed
         }
+        // Issue #4337: カーソルは宣言時に行を確定し、読み取りは write txn から行う。`DECLARE` の内側の形は入口
+        // （`check_post_ddl_cursor_inner`）、宣言の後に DDL が入った個体は `FETCH`／`MOVE` の入口が閉じる。
+        // `WITH HOLD`・`removed`・SCHEMA の DDL・一時表の経路は閉じたまま。
+        ParsedSql::Cursor(c) => {
+            use crate::sql::cursor::CursorStatement;
+            match c {
+                CursorStatement::Declare { hold, .. } => {
+                    !*hold && !removed && !schema_changed && !temp_routed
+                }
+                CursorStatement::Fetch { .. }
+                | CursorStatement::Move { .. }
+                | CursorStatement::Close { .. } => true,
+                CursorStatement::CloseAll => false,
+            }
+        }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
             | Statement::SetTimeZone { .. }
@@ -1422,6 +1437,22 @@ pub(super) fn check_post_ddl_ctas_inner(
         other => post_ddl_insert_select_inner_allowed(session, other),
     };
     if allowed {
+        Ok(())
+    } else {
+        Err(SqlSurfaceError::transaction_feature_not_supported(
+            "this statement is not supported after DDL inside a transaction block yet",
+        ))
+    }
+}
+
+/// DDL を積んだ Tx の `DECLARE` の内側の問い合わせが、write txn で評価してよい形か（Issue #4337）。
+/// 最上位の読み取りと同じ判定を再利用する。入口（`core.rs` の `declare_cursor_rows`）が、内側の検証の後・
+/// 実行と登録の前に呼ぶ。文言は固定で、対象の名前・存在を含めない。
+pub(super) fn check_post_ddl_cursor_inner(
+    session: &SessionState,
+    inner: &Statement,
+) -> Result<(), SqlSurfaceError> {
+    if !is_session_variable_statement(inner) && post_ddl_top_level_read_allowed(session, inner) {
         Ok(())
     } else {
         Err(SqlSurfaceError::transaction_feature_not_supported(
