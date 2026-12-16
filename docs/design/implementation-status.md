@@ -4012,3 +4012,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4333_view_dml_forms` を新設し、既存の拒否固定テストの注記を付け替えた。wire の `sql3975_txn_view_write_extended` を更新。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 空の SCHEMA の後のビュー書き込み・`sql3769` の部分クエリ／集合演算／FOR UPDATE のビュー読み取りは受け皿が #4338・#3534 に近似（専用の受け皿なし）。`removed`・guarded は #4335・#4346。
+
+## Issue #4334 DDL 済みの Tx のビュー定義・本体側の残形（トリガ本体のビュー読み取り・matview 本文・作り直し後の列別名つき `CREATE VIEW`）を受理する
+
+- 関連: SQL-80・TABLE-41・TABLE-43・TABLE-45 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4334 の実装記録」
+- 変更: matview の一律の門を外し、`view_precheck_blocked` を `recreated` を含まない述語と含む述語に分け、トリガ本体の解析をビュー読み取りの区間で包んで本体専用の形ゲートを通す（`plpgsql_trigger_host.rs`・`sql::txn_overlay` の `body_view_reads`）。
+- テスト: engine の `sql4334_matview_body`・`sql4334_recreate_view`・`sql4334_trigger_body_view_read`・`sql4334_insert_select_routine_srf` を新設し、`sql3772`・`sql3784`・`sql3826` の対象行を受理へ更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: `INSERT ... SELECT` の内側のルーチン集合返却関数は Tx 固有でない拒否のため #3534、`CREATE FUNCTION` の後の `CREATE VIEW` は #4350、要素つき `CREATE SCHEMA` の作り直し後は従来どおり閉じたまま（#4350）。

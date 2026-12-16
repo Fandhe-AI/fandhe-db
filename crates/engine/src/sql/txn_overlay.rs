@@ -54,6 +54,9 @@ struct Overlay {
     /// この Tx の状態で、トリガ関数の本体からのビュー書き込みを受理してよいか（[`view_write_after_ddl_allowed`]）。
     /// 簡易クエリの通常の文の入口だけが真にしうる。他の入口は偽（閉じる側）。
     body_view_writes: bool,
+    /// この Tx の状態で、トリガ関数の本体からのビュー読み取りを受理してよいか（`body_view_writes` と同じ状態条件。
+    /// 重ね見を張るすべての入口で決まる）。
+    body_view_reads: bool,
 }
 
 /// ビュー読み取りを開いた区間でのビュー定義の引き方。
@@ -367,6 +370,7 @@ impl TxnCatalogOverlayScope {
                 view_reads_open: false,
                 view_expanded: false,
                 body_view_writes: false,
+                body_view_reads: view_write_after_ddl_allowed(txn),
             })
         });
         Ok(Some(Self { prev }))
@@ -430,6 +434,15 @@ fn view_write_after_ddl_allowed(txn: &SessionTransaction<'_>) -> bool {
 pub(crate) fn body_view_writes_allowed(storage: &Storage) -> bool {
     OVERLAY.with(|cell| match cell.borrow().as_ref() {
         Some(o) if o.storage_addr == addr_of(storage) => o.body_view_writes,
+        _ => true,
+    })
+}
+
+/// 重ね見の区間（DDL を積んだ Tx の文）で、トリガ関数の本体からのビュー読み取りを受理してよいか。
+/// 重ね見が無い（autocommit・DDL なしの Tx）ときは真（制約は無い）。
+pub(crate) fn body_view_reads_allowed(storage: &Storage) -> bool {
+    OVERLAY.with(|cell| match cell.borrow().as_ref() {
+        Some(o) if o.storage_addr == addr_of(storage) => o.body_view_reads,
         _ => true,
     })
 }

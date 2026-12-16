@@ -3211,7 +3211,7 @@ mod wired_predicate_tests {
 /// `0A000`（`reading a view after DDL ...`。名前・存在を含めない）で閉じる。`ParsedSql` の変種を網羅的に判定し、
 /// 新しい変種は閉じる側（fail-closed）に倒す。受理する形は「最上位の単一の読み取り（実表・単純形・評価後射影形ビュー・
 /// matview の葉・ビューを入力にする具体化 CTE・再帰 CTE）」「`INSERT ... SELECT` の内側」「結合 DML・`MERGE`」「それらの
-/// `EXPLAIN [ANALYZE]`・`VERBOSE`」で、JOIN・集合演算がビューを読む形、ビューへの書き込み、トリガ・カーソル・`COPY` 等は閉じる。`is_view` は `INSERT` の挿入先がビューかの判定
+/// `EXPLAIN [ANALYZE]`・`VERBOSE`」で、JOIN・集合演算がビューを読む形、ビューへの書き込み、カーソル・`COPY` 等は閉じる（トリガ本体は `plpgsql_trigger_host` の本体専用の形ゲートが、同じ判定を再利用して通す）。`is_view` は `INSERT` の挿入先がビューかの判定
 /// （ビューを挿入先にする形は閉じる）。
 pub(super) fn check_view_read_shape(
     session: &SessionState,
