@@ -89,3 +89,36 @@ const fn shape(name: &'static str, cascade: &'static str) -> Shape {
 pub(crate) const S_VIEW_DIRECT: Shape = shape("cascade-view-direct", CASCADE_VIEW_DIRECT);
 pub(crate) const S_VIEW_VIA_VIEW: Shape = shape("cascade-view-via-view", CASCADE_VIEW_VIA_VIEW);
 pub(crate) const S_TABLE: Shape = shape("cascade-table", CASCADE_TABLE);
+
+/// 中断の掃引専用。他テナントが `t` へ行を入れ、消える側のビュー・matview（v・dep・mvv・mvd）を他テナントからも観測する
+/// （中断の前後で他テナントの見え方が変わらないことを非空の検査にする）。他の `sql4235_*` は上の形を使う。
+const OTHER_INSERT_T: &str = "INSERT INTO t (id, body) VALUES ({id}, 'x-{tenant}')";
+
+const READS_VIEWS: &[&str] = &[
+    "SELECT id, body FROM u ORDER BY id",
+    "SELECT id FROM mvu ORDER BY id",
+    "SELECT id FROM mv ORDER BY id",
+    "SELECT id FROM mvv ORDER BY id",
+    "SELECT id FROM mvd ORDER BY id",
+    "SELECT id FROM t ORDER BY id",
+    "SELECT id FROM v ORDER BY id",
+    "SELECT id FROM dep ORDER BY id",
+    "SELECT id FROM vu ORDER BY id",
+];
+
+const fn cancel_shape(name: &'static str, cascade: &'static str) -> Shape {
+    Shape {
+        name,
+        world: SETUP,
+        other_insert: OTHER_INSERT_T,
+        drop: cascade,
+        create: "",
+        reads: READS_VIEWS,
+        writes: WRITES,
+    }
+}
+
+pub(crate) const S_CANCEL_VIEW_DIRECT: Shape =
+    cancel_shape("cancel-view-direct", CASCADE_VIEW_DIRECT);
+pub(crate) const S_CANCEL_VIEW_VIA_VIEW: Shape =
+    cancel_shape("cancel-view-via-view", CASCADE_VIEW_VIA_VIEW);

@@ -3453,8 +3453,10 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 - エラー写像: `map_drop_table_error`・`map_schema_error` に `Interrupted` の腕を足し、固定文言の `57014` へ写す（従来は `XX000` に落ちる経路だった。自動コミットは確認点を通らず到達しない）。
 - Tx から matview を消す経路は #3703 で `DROP MATERIALIZED VIEW`・`DROP SCHEMA CASCADE`・SCHEMA 配下の `DROP TABLE/VIEW ... CASCADE` も加わった（当時の記録は `DROP TABLE ... CASCADE` だけ）。matview の他テナント分の実体の扱いは #3555・#3703 のポインタに従う。
 - 対象外: `DROP VIEW`（自動コミット・Tx）の連鎖削除の走査には確認点を足していない（候補を返す形への付け替えだけ。入口は本体の後に `apply_ddl_records` を呼ぶ）。`ReadSource::open_table` の列挙の中断は #3708。
+  > **現状（#4329 で改めた）**: Tx 内の `DROP VIEW ... CASCADE` は確認点を通る（根と道連れのビューの掃除も中断できる）。自動コミットは従来どおり通らない。「#4329 の実装記録」を参照。
 - タイミング: 全テナント分の ACL・トリガ・ポリシー・台帳・matview のメタの掃除量は他テナントのデータ量に比例するため、Tx 内の期限の成否が他テナントの量に左右されうる。#3552・#3647 で受け入れた先例と同じ扱いで、応答は件数・テナントを含まない `57014` に限る。
 - テスト: `crates/engine/src/catalog/drop_interrupt_tests.rs`。ストレージ層の `storage_sites_leaving_no_mark` が、発火位置ごとに、文の前に積んだ別の表の印だけがフレームに残る（印も水位も不変）こと・txn を破棄した後に fixture が何も失っていないこと・成功時の DDL 印の集合が従来と同じ（連鎖削除したビュー・matview・FK 子表を含む）ことを確かめ、確認点の全集合を `assert_eq!` で固定する。SQL 層は Tx 内の 4 つの文が `57014`・`Failed`・ROLLBACK 後に元のままであることを固定する。最終確認が 1 回だけで最後にあること（切断を最終確認が検出し、書き込みはすべて済んでいる）も固定する。自動コミット・一時表・Tx 内の `DROP VIEW ... CASCADE` が確認点を 1 つも通らないことも固定する（受入基準 3）。fixture で到達しない確認点（`schema_trigger_*` など）は、理由をテストのコメントに書いた。
+  > **現状（#4329 で改めた）**: Tx 内の `DROP VIEW ... CASCADE` は確認点を通るようになり、固定は反転した（「#4329 の実装記録」）。
 - 構造テスト: `tests/table_rls/table_generation_bump_coverage.rs` の許可リストの行番号を追随させた。
 
 ### #3709 の実装記録（`ROLLBACK TO` が変更ログのキー・上限超過と commit 記録の足跡を savepoint 時点へ戻す。SQL-69・SQL-80 ポインタ）
@@ -6421,6 +6423,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **監査（確定済みカタログを読む箇所）**: 上記 2 関数は重ね見ガードを追加。`TableLookup::materialized_view_columns` は重ね見つきの実装を通る。matview の実体の読み取りは Tx では write txn が渡る。
 - **テスト**: engine の `sql3786_matrix`（オラクル一致と絶対値）。既存の拒否固定（sql3720・sql3721・sql3780）は受理側へ更新。
 - **対象外**: `DROP VIEW ... CASCADE` の連鎖への中断の確認点の追加は #3533。matview の実体化の認可は決定済み（autocommit は分離した実行境界、Tx 内の包含しない構成は `42501`。実行境界の設計記録の 3.7）。SCHEMA 配下は #3703・#3693。PG17 の実機照合は未実施。
+  > **現状（#4329 で改めた）**: 連鎖への確認点は足した（「#4329 の実装記録」）。
 
 ## #3978 の整理記録（DDL 済みの Tx の結合 DML・データ変更 CTE・ビュー経由の更新の残る拒否と tracked 注記の解消。SQL-80 のポインタ。親 #3691）
 
@@ -6532,6 +6535,7 @@ matview を道連れにする `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE`
 | 世代キャッシュ | `sql4235_cache_reuse` | ROLLBACK・COMMIT・中断の後に世代番号が再利用されても、Tx 内の内容が別セッション・他テナントへ返らない |
 
 - **較正（確認点, poll）**: `DROP VIEW v CASCADE`・`DROP VIEW dep CASCADE` は (0, 0)（期限切れでも中断されない。確認点の追加は #3533 の受け皿）、`DROP TABLE t CASCADE` は (94, 2)。後続の生存側の参照は `SELECT ... FROM mvu` (4, 1)・`INSERT` (4, 1)・`UPDATE` (7, 1)・`DELETE` (8, 1)・`EXPLAIN` (2, 1)・`TRUNCATE` (10, 2)。変更ログ強制有効時は確認点を下限で比べる。
+  > **現状（#4329 で改めた）**: `DROP VIEW v CASCADE` は (41, 2)・`DROP VIEW dep CASCADE` は (22, 2)・`DROP TABLE t CASCADE` は (122, 2)（「#4329 の実装記録」）。
 - **束ねた根拠**: 位置は回数で決め時計を読まないため `sql_t40_up` に置く。
 - **除外**: 消えた matview の索引名への書き込みの SQLSTATE は #4237。HNSW のキャッシュは opt-in のため対象外。拡張クエリの `COPY` は既存の `sql4046` が固定する。`INSERT ... SELECT FROM <matview>` と `EXPLAIN` の matview は matview 自体の制約で拒否されるため、オラクルとの一致だけを見る。
 - **対象外**: 残る拒否の受理は #3533（SCHEMA 配下は #3703）。PG17 の実機照合は未実施。
@@ -6593,3 +6597,16 @@ Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` �
 - **テスト**: `table_rls/sql80_txn_matview_ddl.rs`（受理・COMMIT・ROLLBACK・`ROLLBACK TO`・`CONCURRENTLY`・`WITH NO DATA`・包含しない構成の `42501` と writer を取らないこと）、`sql80_txn_matview_generation_reuse.rs` の T8（REFRESH の ROLLBACK 後の世代の再利用）、`sql3554`・`sql3746_matrix`・`sql4235_entries`（CASCADE が matview に届く形の受理）、wire の `sql80_txn_matview_ddl.rs`
 - **注記の付け替え**: `tracked: #3703` を `crates/` から全て外した。未対応の例に使っていた拒否固定 4 本は一時表の DDL（`intentional: docs/design/temp-table.md`）へ差し替えた
 - **対象外**: DDL 後・SCHEMA 配下の REFRESH と DDL 後の DROP は #3533、DDL を積んだ Tx の CREATE は #4340。PG17 の実機照合は未実施
+
+## #4329 の実装記録（Tx 内の `DROP VIEW ... CASCADE` の連鎖に中断の確認点を足す）
+
+- 関連: SQL-80 のポインタ。親 #3533。#3707・#4235 の続き。
+- **範囲**: 共有 write txn の `DROP VIEW ... CASCADE` で、依存の列挙（`drop_closure_load`・`drop_closure_walk`）・連鎖削除（`cascade_apply`・matview の掃除）・根と道連れのビューの全テナント分の掃除（版 `drop_view_revision_listing`・ACL・所有者・トリガ）・記録直前の最終確認 `ddl_final` を中断できるようにした。DDL 印は最後の書き込みの後に 1 回だけ記録するため、中断した文はフレームを変えない。
+- **構造**: `Storage::drop_view_with_behavior_in_txn` と `drop_view_in_txn` に `interruptible: bool` を足した。Tx 入口（`execute_drop_view_in_txn`）だけが真で、autocommit（`drop_view_with_behavior`）は偽のまま確認点を通らない。`RESTRICT` の腕は変えない。
+- **副作用**: `drop_view_in_txn` は `DROP TABLE ... CASCADE`・`DROP SCHEMA ... CASCADE` が道連れにするビューの掃除にも使われるため、これらの Tx 内の経路にも `drop_view_revision_listing` が加わった。一時表の経路は偽のまま。
+- **較正（確認点, poll）**: `DROP VIEW v CASCADE` (0, 0) → (41, 2)、`DROP VIEW dep CASCADE` (0, 0) → (22, 2)、`DROP TABLE t CASCADE` (94, 2) → (122, 2)。生存側の参照の較正は不変。変更ログ強制有効時は確認点を下限で比べる（既存の `pin` の仕様）。
+- **テスト**: `drop_interrupt_tests.rs` で旧挙動の固定を反転し、確認点の全集合・成功時の印の集合・最後の確認が `ddl_final` であること・道連れの数に比例して確認点が増えることを固定した（autocommit の `DROP VIEW ... CASCADE` は確認点を通らない固定を追加）。`sql4235_cancel.rs` の 2 形は全確認点・全 poll・過ぎた期限で `57014`・`Failed`・`ROLLBACK TO` での復帰・部分適用なし・再送一致・確定後のオラクル一致を固定する。
+- **3 テナントの検査**: 中断の掃引専用の Shape（`S_CANCEL_VIEW_DIRECT`・`S_CANCEL_VIEW_VIA_VIEW`）は、他テナントが `t` へ行を入れ、v・dep・vu を読みに加えた。他テナント（bob・carol）の観測は中断と `ROLLBACK TO` の後も文の前と一致する。他の `sql4235_*` の Shape は変えていない。
+- **付随**: `table_generation_bump_coverage.rs` の許可リストの行番号を `catalog.rs` の変更に合わせた。`tracked: #4329` は `crates/` から外した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- **対象外**: なし。PG17 の実機照合は未実施。

@@ -5373,13 +5373,18 @@ pub(crate) fn execute_create_or_replace_view_in_txn(
 }
 
 /// `DROP VIEW` を共有 write txn の中で実行する（Issue #3315）。`IF EXISTS` で対象が無いときだけ
-/// `skipped` の成功にする（何も書いていない）。連鎖削除（`CASCADE`）も同じ txn に載る。
+/// `skipped` の成功にする（何も書いていない）。連鎖削除（`CASCADE`）も同じ txn に載り、文の期限・切断で中断できる
+/// （中断は `57014`。DDL 印は最終確認の後にだけ記録する）。
 pub(crate) fn execute_drop_view_in_txn(
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedDropView,
 ) -> Result<DropViewOutcome, SqlSurfaceError> {
-    match Storage::drop_view_with_behavior_in_txn(write_txn, validated.name(), validated.behavior())
-    {
+    match Storage::drop_view_with_behavior_in_txn(
+        write_txn,
+        validated.name(),
+        validated.behavior(),
+        true,
+    ) {
         Ok(cascaded) => Ok(DropViewOutcome {
             skipped: false,
             cascaded,
