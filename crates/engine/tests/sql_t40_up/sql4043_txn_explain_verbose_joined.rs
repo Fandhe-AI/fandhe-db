@@ -355,34 +355,13 @@ fn verbose_writes_nothing_and_leaves_the_ledger_unused() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #4332, #4335, #4345
+// tracked: #4335, #4345
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
     let jd = "UPDATE t SET body = u.body FROM u WHERE t.id = u.id";
     let cases: Vec<Row> = vec![
-        // tracked: #4332
-        (
-            "subquery-source",
-            &[],
-            ADD_EXTRA,
-            format!("{V}MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"),
-        ),
-        // tracked: #4332
-        (
-            "view-target",
-            &["CREATE VIEW vw AS SELECT id, body FROM t"],
-            ADD_EXTRA,
-            format!("{V}MERGE INTO vw USING u ON vw.id = u.id WHEN MATCHED THEN DELETE"),
-        ),
-        // tracked: #4332
-        (
-            "view-source",
-            &["CREATE VIEW vw AS SELECT id, body FROM u"],
-            ADD_EXTRA,
-            format!("{V}UPDATE t SET body = vw.body FROM vw WHERE t.id = vw.id"),
-        ),
         // tracked: #4335
         (
             "removed-join",
@@ -398,13 +377,28 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             format!("{V}{M_DEL}"),
         ),
         // intentional: docs/design/explicit-transaction.md
-        ("schema-join", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("{V}{jd}")),
+        (
+            "schema-join",
+            &[],
+            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
+            format!("{V}{jd}"),
+        ),
         // intentional: docs/design/explicit-transaction.md
-        ("schema-merge", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("{V}{M_DEL}")),
+        (
+            "schema-merge",
+            &[],
+            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
+            format!("{V}{M_DEL}"),
+        ),
         // tracked: #4345
         ("guarded-join", &[], "CREATE ROLE rx", format!("{V}{jd}")),
         // tracked: #4345
-        ("guarded-merge", &[], "CREATE ROLE rx", format!("{V}{M_DEL}")),
+        (
+            "guarded-merge",
+            &[],
+            "CREATE ROLE rx",
+            format!("{V}{M_DEL}"),
+        ),
     ];
     for (label, setup, ddl, sql) in cases {
         let run = |seed_rows: bool| {

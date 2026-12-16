@@ -312,13 +312,12 @@ fn analyze_extended_effects_match_simple_and_roll_back() {
 const A_DDL: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 const A_SCHEMA: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const A_GUARD: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-const A_VIEW: &str = "0A000: not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
 
 type RejCase<'a> = (&'a str, Vec<&'a str>, &'a str, &'a str, &'a str, &'a str);
 
 /// 残る拒否は、どの段で落ちても固定文言の `0A000` で、他テナントの行の有無・名前を含まず、書き込みも台帳の記録も残さない。
 /// 段はビュー（#3533。Parse の時点によって Parse または Describe(S)・refresh）・それ以外（Execute）。
-// tracked: #4332, #4335, #4345
+// tracked: #4335, #4345
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_at_every_stage() {
@@ -350,33 +349,6 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE USING OPERATION_ID 'x3'",
             A_GUARD,
             "exec",
-        ),
-        // tracked: #4332
-        (
-            "subquery-source",
-            vec![],
-            DDL,
-            "EXPLAIN MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
-            A_DDL,
-            "exec",
-        ),
-        // tracked: #4332
-        (
-            "view-source",
-            vec!["CREATE VIEW vw AS SELECT id, body FROM u"],
-            DDL,
-            "EXPLAIN MERGE INTO t USING vw ON t.id = vw.id WHEN MATCHED THEN DELETE",
-            A_VIEW,
-            "view",
-        ),
-        // tracked: #4332
-        (
-            "view-cte",
-            vec!["CREATE VIEW vv AS SELECT id, n FROM t"],
-            DDL,
-            "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) WITH c AS (SELECT id FROM vv) SELECT id FROM c",
-            A_VIEW,
-            "view",
         ),
     ];
     for (name, setup, ddl, sql, want, kind) in cases {
