@@ -526,11 +526,10 @@ fn volatile_function_body_consumes() {
     assert_eq!(next(&core, &mut s, "sq"), 3);
 }
 
-/// guarded DDL（POLICY）を積んだ Tx では、採番付きの走査も `SELECT nextval(...)`（FROM なし）と同じく 0A000 で閉じ、
-/// 値を消費しない（ゲート `post_ddl_read_allowed` が採番付き `Scan` を読み取りとして素通りさせない）。
-// intentional: docs/design/explicit-transaction.md
+/// guarded DDL（POLICY）を積んだ Tx でも、採番付きの走査と `SELECT nextval(...)`（FROM なし）は write txn を読んで受理する
+/// （Issue #4347）。採番は非トランザクションで、ROLLBACK の後も進んだ値が残る。
 #[test]
-fn guarded_ddl_transaction_rejects_sequence_scan() {
+fn guarded_ddl_transaction_accepts_sequence_scan() {
     let (core, _g, mut s) = setup("sql4280_guarded", 2);
     let mut txn = core.new_session_transaction();
     tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
@@ -542,25 +541,15 @@ fn guarded_ddl_transaction_rejects_sequence_scan() {
     )
     .unwrap();
     assert_eq!(
-        code(tx(&core, &mut s, &mut txn, "SELECT nextval('sq') FROM t")),
-        "0A000"
+        grid(tx(&core, &mut s, &mut txn, "SELECT nextval('sq') FROM t")),
+        vec![vec![Some(1)], vec![Some(2)]]
     );
-    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
-    // 比較対象: FROM なしの `SELECT nextval(...)` も同じ 0A000。
-    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
-    tx(
-        &core,
-        &mut s,
-        &mut txn,
-        "CREATE POLICY t_sel ON t FOR SELECT USING (a > 0)",
-    )
-    .unwrap();
     assert_eq!(
-        code(tx(&core, &mut s, &mut txn, "SELECT nextval('sq')")),
-        "0A000"
+        grid(tx(&core, &mut s, &mut txn, "SELECT nextval('sq')")),
+        vec![vec![Some(3)]]
     );
     tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
-    assert_eq!(next(&core, &mut s, "sq"), 1);
+    assert_eq!(next(&core, &mut s, "sq"), 4);
 }
 
 /// 一時表に対する採番付き走査は Describe と Execute が同じ SQLSTATE で拒否する（残る拒否。受け皿 #3534）。

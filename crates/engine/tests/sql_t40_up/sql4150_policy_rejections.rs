@@ -25,13 +25,10 @@ fn begin<'a>(core: &'a EngineCore, s: &mut SessionState, ddls: &[&str]) -> Sessi
 }
 
 /// 許可リストの外の形は、固定文言の `0A000`（名前を含まない）で Tx が `Failed` になる。
-// tracked: #3533, #4347
+// tracked: #3533
 #[test]
 fn forms_outside_the_allowlist_stay_rejected() {
-    let forms = [
-        "CREATE TABLE ctas AS SELECT id FROM docs",
-        "DECLARE c CURSOR FOR SELECT id FROM docs",
-    ];
+    let forms = ["DECLARE c CURSOR FOR SELECT id FROM docs"];
     let (core, _g) = world("sql4150_rej", true);
     for form in forms {
         let mut s = alice();

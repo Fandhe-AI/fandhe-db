@@ -35,13 +35,10 @@ fn assert_closed(e: &SqlSurfaceError, what: &str) {
 }
 
 /// 許可リストの外の形は固定文言の `0A000` で、Tx は `Failed`。
-// tracked: #3533, #4347
+// tracked: #3533
 #[test]
 fn forms_outside_the_allowlist_stay_rejected() {
-    let forms = [
-        "CREATE TABLE ctas AS SELECT id FROM s.docs",
-        "DECLARE c CURSOR FOR SELECT id FROM s.docs",
-    ];
+    let forms = ["DECLARE c CURSOR FOR SELECT id FROM s.docs"];
     let (core, _g) = world("sql4153_rej");
     for form in forms {
         let mut s = alice();

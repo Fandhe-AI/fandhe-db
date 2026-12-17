@@ -7,10 +7,10 @@ use crate::sql4040_common::{ctx, ext_stages, member, owner, step_ok, world};
 
 const USAGE: &str = "GRANT USAGE ON SCHEMA s TO rb";
 
-/// 閉じたままの形は、ACL で判定される主体も所有者相当の主体も、いずれかの段で拒否される。
-// tracked: #4347
+/// 拡張クエリの CTAS は、所有者相当の主体なら受理し、ACL で判定される主体は DDL 権限の検査（`42501`）で拒否される。
+// tracked: #3533
 #[test]
-fn unsupported_forms_stay_closed_in_extended_queries() {
+fn ctas_in_extended_queries_follows_the_principal() {
     for sql in ["CREATE TABLE s.t2 AS SELECT a FROM s.t"] {
         for owner_like in [false, true] {
             let (core, _g) = world("sql4040-closed", false);
@@ -24,10 +24,11 @@ fn unsupported_forms_stay_closed_in_extended_queries() {
                 .parse_sql_prepared_with_declared_in_txn(&m, &txn, sql, &[])
                 .map(Arc::new);
             let (_, v) = ext_stages(&core, "alice", &mut m, &mut txn, prepared, sql);
-            assert!(
-                v.contains('|') && !v.starts_with("rows"),
-                "{sql} (owner_like={owner_like}): {v}"
-            );
+            if owner_like {
+                assert_eq!(v, "CreateTableAs", "{sql}");
+            } else {
+                assert!(v.starts_with("42501"), "{sql}: {v}");
+            }
             let _ = core.execute_sql_in_txn(&ctx("alice"), &mut a, &mut txn, "ROLLBACK");
         }
     }

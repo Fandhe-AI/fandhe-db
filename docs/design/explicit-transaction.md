@@ -6740,7 +6740,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 | 形 | 受け皿 |
 | --- | --- |
 | `removed` の後の CTAS・非 DDL 文 | #4335 |
-| guarded（権限系）の後の CTAS | #4347 |
+| guarded（権限系）の後の CTAS | 受理済み（#4347）。ACL 主体の CTAS（V2）は #3533 |
 | SCHEMA の DDL の後の CTAS | #4339 |
 
 ### テスト
@@ -6913,7 +6913,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | `acl_source_for_wired_txn` | clean な混在だけ `Writer`。関係の DDL を積んだ混在は `acl_source_for_txn` の `WriterGuarded`（同じ Tx で作った表への ACL の対象の `42P01` を保つ。`Writer` へ上げて消さない） |
 | 関数 EXECUTE の拒否集合 | 関係の DDL を積んだ混在も `WriterGuarded` の write txn から引く |
 | `renamed_acl_writer`・`insert_select_writer` | 述語の追従のみ（SchemaUsage の混在で確定済みへ落ちない） |
-| `txn_ctas.rs`・`txn_matview_ddl.rs`・ビュー定義の precheck | `has_guarded_ddl`（和）のまま。CTAS は #4347、ビュー定義の precheck は閉じたまま |
+| `txn_ctas.rs`・`txn_matview_ddl.rs`・ビュー定義の precheck | `has_guarded_ddl`（和）のまま。CTAS は #4347 で `guarded_marks_open` へ置換。ビュー定義の precheck は閉じたまま |
 
 ### 検証
 
@@ -6965,5 +6965,47 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 ### 対象外
 
 - guarded の Tx のカーソル: #3533（専用の受け皿は未起票。#4337 は close 済みで受け皿にならない）
-- CTAS・SEQUENCE 関数・式の中の UDF 呼び出し: #4347。関数 DDL との同居: #4350。`removed` の残形: #4335。一時表の経路: #4341
+- CTAS・SEQUENCE 関数・式の中の UDF 呼び出し: #4347 で受理済み。関数 DDL との同居: #4350。`removed` の残形: #4335。一時表の経路: #4341
 - COPY は既存の結線（#4154・#4345）のまま。ゲートの変更なし
+
+## #4347 の実装記録（guarded の種別の Tx の CTAS・SEQUENCE 関数・式の中の UDF 呼び出し。SQL-80・SQL-40・SQL-52・SQL-63・RLS-13・TABLE-45 のポインタ）
+
+結線済みの guarded の Tx で、CTAS・`setval`／`lastval`・`nextval`／`currval`（FROM なしの定数 SELECT と、投影に採番を持つ単一表の走査）を受理した。宣言的 UDF の式は従来から読み取りの許可形として通り、関数 EXECUTE の拒否集合は write txn から引く。
+
+### 受理の規則
+
+- 許可リスト `schema_usage_only_allows` に 4 本の腕を足した（CTAS・`SequenceFunction`・採番だけの `ConstSelect`・採番つき `Scan`）。条件は `GuardedWiring::is_open()` と、本体の腕と共有する状態述語（`post_ddl_ctas_state_allowed`・`post_ddl_sequence_state_allowed`）。許可リストが本体より広がらず、`ddl_schema_usage_only` の早期 `Ok` でも状態条件を飛ばさない
+- ルーチンを呼ぶ `ConstSelect`（最上位の `SELECT f()` の `LANGUAGE sql|plpgsql`）は従来どおり固定文言の `0A000` で閉じる（意図的な拒否。DDL 済みの Tx でルーチン本体を評価しない決定。#3729・#3854）
+- CTAS 入口の多重防御は `has_guarded_ddl` から `guarded_marks_open`（印が無い、または全種別が結線済みで `is_open`）へ置き換えた。許可リストと同じ判定
+- ACL で判定される主体の CTAS は、DDL 済みの Tx 全般で V2（`extended_after_ddl_needs_acl`）が固定文言の `0A000` で閉じる。guarded 固有ではなく、内側の SELECT・作成先の事前検査を write txn にそろえた監査が無いため開けない。受け皿は #3533（専用の Issue は未起票）
+- 関数 EXECUTE の拒否集合: 結線済み（`guarded_wiring` が `Some`）の Tx は `Latest` へ落とさず `acl_source_for_txn` で引く。`Policy`・`Trigger` だけの Tx は ACL を変えないため結果は変わらず（変異で赤くならない防御）
+
+### 読み取り元の監査
+
+| 読み取り点 | 読み取り元 | 根拠 |
+| --- | --- | --- |
+| 解決器・`search_path`・SCHEMA の USAGE | write txn（`ddl_acl_writer_wired`） | #4343・#4345 |
+| 表 ACL・既定権限 | write txn | 同上。`REVOKE`・`ALTER DEFAULT PRIVILEGES` の後の応答をオラクルと突き合わせた |
+| SEQUENCE の USAGE・SELECT・UPDATE | write txn | `catalog::sequence::*_in_txn(write_txn)`。`GRANT`／`REVOKE` の組をオラクルと突き合わせた |
+| 関数 EXECUTE | write txn | `execute_parsed_in_txn_inner` の `function_acl_src` |
+| ポリシー | write txn | #4150 |
+| 作成先の事前検査（CTAS） | `schema_added_writer`（guarded では `None`）。SCHEMA 配下は取得後に `recheck_schema_creation_in_write_txn` が write txn で判定 | `CREATE TABLE` の腕と同じ。実測でずれは見つからなかった |
+| 名前の存在確認・内側の検証 | write txn・重ね見の区間 | `txn_ctas.rs` |
+
+### 判定順の変化
+
+`REVOKE` の後の CTAS・採番は、従来の固定文言の `0A000` から、オラクルと同じ `42501` へ変わる。SCHEMA 配下に CTAS で作った後の後続文は、`CREATE TABLE s.x` と同じく固定文言の `0A000`（`is_open` が偽。受け皿は #4338）。`schema_added` を積んだ Tx の採番つき `Scan`・拡張クエリの採番は、guarded に依らない従来の SCHEMA の文言のまま。改名の結線（`Writer`）の Tx で、同じ Tx で別ロールが作った表を `rb` が読むと `42P01` ではなく `42501` になる（どちらも拒否で、`CREATE TABLE` の後の読み取りと同じ）。
+
+### テスト
+
+- `sql4347_oracle`: 受理する混在 13 組と単位ごとの代表・SEQUENCE／関数の権限の DDL の状態で、CTAS・採番・UDF の形をオラクルと突き合わせる。COMMIT 後の状態、拡張クエリ、`SAVEPOINT`／`ROLLBACK TO`、閉じる混在（関数 DDL・`removed`・SCHEMA の改名／削除・`Policy` だけで `is_open` が偽の状態）の固定文言、3 テナントと他セッションからの不可視を固定する
+- 既存の固定: CTAS を受理側へ更新（`sql3934_schema_followups`・`sql4039_closed`・`sql4040_closed`・`sql4150`・`sql4151`・`sql4153`）、`sql4280` の guarded の採番つき走査を受理へ、`function_execute_follows_the_write_txn` の弱い選言を厳密化
+- 変異確認: 腕から `open` を外す（`closed_states_*` が赤）。`txn_ctas.rs` の `guarded_marks_open` と早期 `Ok` の状態述語は、前段の許可リストが先に閉じるため結合テストでは赤くならず、lib の `ctas_and_sequence_state_predicates_follow_the_marks` で述語を固定した。関数 EXECUTE の読み取り元を `Latest` へ戻しても結果は変わらない（上記）
+
+### 対象外
+
+- 最上位のルーチン呼び出しと `DO`: 意図的な拒否（#3729・#3854）
+- 関数 DDL の後の UDF 呼び出し: #4350。SCHEMA の DDL の後の CTAS: #4339。SCHEMA 配下の作成の後の後続文: #4338
+- guarded の Tx のカーソル・ACL 主体の CTAS（V2）: #3533（専用の Issue は未起票）
+- 一時表の経路: #4341。`removed` の残形: #4335。DDL の後の `SET ROLE`: #4354
+- PG17 の実機照合は未実施
