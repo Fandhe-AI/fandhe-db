@@ -57,6 +57,7 @@ fn first_word(v: &str) -> &str {
 
 /// どのセルも、オラクルが `42501` なら `42501`。オラクルが受理する文は受理に化けず、固定文言の `0A000` かオラクルと同じ結果。
 #[test]
+// tracked: #4345
 fn revoked_principal_gets_the_oracle_sqlstate() {
     let sc = scenarios();
     let mut denied = 0usize;
