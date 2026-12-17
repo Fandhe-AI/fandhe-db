@@ -38,10 +38,9 @@ fn unsupported_forms_stay_closed_in_extended_queries() {
     }
 }
 
-/// 他種別の権限 DDL と混ざった Tx は、拡張クエリでも許可リストの外として拒否される。
-// tracked: #4345
+/// 他種別の権限 DDL と混ざった Tx は、拡張クエリでも受理する。
 #[test]
-fn mixed_ddl_stays_closed_in_extended_queries() {
+fn mixed_ddl_is_accepted_in_extended_queries() {
     for ddl in [
         "GRANT SELECT ON s.t TO rc",
         "GRANT CREATE ON SCHEMA s TO rc",
@@ -59,6 +58,6 @@ fn mixed_ddl_stays_closed_in_extended_queries() {
             .parse_sql_prepared_with_declared_in_txn(&m, &txn, sql, &[])
             .map(Arc::new);
         let (_, v) = ext_stages(&core, "alice", &mut m, &mut txn, prepared, sql);
-        assert!(v.starts_with("0A000|"), "{ddl}: {v}");
+        assert!(v.starts_with("rows"), "{ddl}: {v}");
     }
 }

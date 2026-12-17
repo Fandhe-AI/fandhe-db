@@ -349,10 +349,9 @@ fn table_created_in_the_same_tx_stays_undefined_for_an_acl_subject() {
     }
 }
 
-/// 受理しない形（DDL の種別の混在）は固定文言の `0A000` で、名前・テナント名・件数を含まない。
-// tracked: #4345
+/// DDL の種別の混在（列の追加と権限の付与）も、拡張クエリで ACL の対象の主体を write txn で判定して受理する。
 #[test]
-fn rejected_forms_use_a_fixed_message_without_names() {
+fn mixed_kinds_are_accepted_in_extended_queries() {
     let (core, _g) = world("sql4343-fixed", true);
     let mut own = owner();
     let mut sub = subject();
@@ -368,15 +367,7 @@ fn rejected_forms_use_a_fixed_message_without_names() {
     .expect("ddl");
     tx(&core, "alice", &mut own, &mut t, "GRANT SELECT ON td TO rb").expect("grant");
     let r = wire_ext(&core, "alice", &mut sub, &mut t, "SELECT n FROM td", 1);
-    let e = r.expect_err("mixed kinds stay closed");
-    assert_eq!(e.wire_code(), "0A000");
-    let text = e.to_string();
-    for banned in ["td", "alice", "bob", "carol", "rb"] {
-        assert!(
-            !text.split_whitespace().any(|w| w == banned),
-            "{banned}: {text}"
-        );
-    }
+    assert!(r.is_ok(), "{}", show(&r, &t));
     let _ = tx(&core, "alice", &mut own, &mut t, "ROLLBACK");
 }
 

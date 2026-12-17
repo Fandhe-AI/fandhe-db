@@ -353,6 +353,7 @@ mod sql4336_ctas_after_rename;
 mod sql4336_drop_constraint_view_reads;
 mod sql4337_txn_cursor_after_ddl;
 mod sql4344_revoke_sqlstate_after_ddl;
+mod sql4345_guarded_mixtures;
 mod sql43_from_less_select;
 mod sql44_from_alias;
 mod sql44_qualified_star;

@@ -388,7 +388,7 @@ fn verbose_view_join_matches_autocommit() {
     let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
 }
 
-// tracked: #4335, #4345
+// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
@@ -407,13 +407,6 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             &[],
             &["CREATE SCHEMA s1", "DROP SCHEMA s1"],
             format!("{V}{}", SHAPES[0]),
-        ),
-        // tracked: #4345
-        (
-            "guarded",
-            &[],
-            &["CREATE ROLE rx", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
-            format!("{V}{}", SHAPES[4]),
         ),
     ];
     for (label, setup, ddl, sql) in cases {
@@ -450,4 +443,37 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             assert!(!msg.contains(needle), "{label}: {msg}");
         }
     }
+}
+
+/// 結線済みの guarded の混在（ロールとポリシー）の Tx の VERBOSE は、同じ DDL を先に確定させた世界（オラクル）と一致する（Issue #4345）。
+#[test]
+fn guarded_mixture_matches_the_committed_ddl_oracle() {
+    let ddls = ["CREATE ROLE rx", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"];
+    let sql = format!("{V}{}", SHAPES[4]);
+    let observe = |label: &str, in_tx: bool| {
+        let (core, _g) = new_core(label);
+        for s in SETUP.iter().take(2) {
+            auto(&core, "alice", s);
+        }
+        let mut s = ddl_session();
+        if !in_tx {
+            for d in ddls {
+                auto(&core, "alice", d);
+            }
+        }
+        let mut t = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut t, "BEGIN");
+        if in_tx {
+            for d in ddls {
+                tx_ok(&core, &mut s, &mut t, d);
+            }
+        }
+        let r = tx(&core, "alice", &mut s, &mut t, &sql);
+        let out = format!("{r:?} {:?}", t.status());
+        let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+        out
+    };
+    let got = observe("sql4044-gm-tx", true);
+    assert_eq!(got, observe("sql4044-gm-oracle", false));
+    assert!(!got.contains("after privilege"), "{got}");
 }

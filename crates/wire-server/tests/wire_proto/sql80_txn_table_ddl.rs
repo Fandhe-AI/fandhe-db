@@ -660,9 +660,8 @@ fn connection_drop_after_ddl_and_savepoint_leaves_nothing_and_frees_the_writer()
     expect_error(&mut second, "SELECT id FROM u LIMIT 1;", "42P01", b'I');
 }
 /// SQL-80・Issue #3316: 関数・ポリシー・行セキュリティ・ロールの DDL も、psql 形（末尾 `;` 付きを 1 文ずつ単独送信）の
-/// 明示 Tx で通り、COMMIT で原子的に確定する。積んだ後の読み取りは固定の `0A000`（古い判定で通さない）で、
-/// `ROLLBACK` の後に通常へ戻る。
-// tracked: #4345
+/// 明示 Tx で通り、COMMIT で原子的に確定する。積んだ後の読み取りは write txn の判定で受理され（Issue #4345）、
+/// `ROLLBACK` の後に何も残らない。
 #[test]
 fn psql_style_security_ddl_commits_and_guards_followers() {
     let (core, _guard) = new_core();
@@ -682,8 +681,8 @@ fn psql_style_security_ddl_commits_and_guards_followers() {
         "ALTER TABLE",
         b'T',
     );
-    // 積んだ後の読み取りは固定の `0A000`（失敗した Tx は `E`）。
-    expect_error(&mut stream, "SELECT id FROM t LIMIT 1;", "0A000", b'E');
+    // 積んだ後の読み取りは受理される（Tx は `T` のまま）。
+    assert_eq!(count_rows(&mut stream, "t"), 0);
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     // ROLLBACK では何も残らない（同名の再作成が通る）。
     expect_tag(&mut stream, "CREATE ROLE reader;", "CREATE ROLE", b'I');
