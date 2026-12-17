@@ -437,7 +437,7 @@ fn remove_range_is_closed_and_bounded() {
 }
 
 #[test]
-fn forward_range_scan_is_closed_scoped_and_bounded() {
+fn forward_range_scan_is_half_open_scoped_and_bounded() {
     let (_d, s) = open("oid-ledger-fwd-range");
     for (scope, kind, key, oid) in [
         (A, OidObjectKind::Constraint, "1/p", OID1),
@@ -453,13 +453,14 @@ fn forward_range_scan_is_closed_scoped_and_bounded() {
         scan_forward_range_in_txn(&r, A, OidObjectKind::Constraint, "1/", "10", 8).expect("scan");
     assert_eq!(
         got,
-        vec![
-            ("1/p".to_string(), OID1),
-            ("1/u/x".to_string(), OID1 + 1),
-            ("10".to_string(), OID1 + 2)
-        ]
+        vec![("1/p".to_string(), OID1), ("1/u/x".to_string(), OID1 + 1)]
     );
-    assert!(scan_forward_range_in_txn(&r, A, OidObjectKind::Constraint, "1/", "10", 2).is_err());
+    assert!(scan_forward_range_in_txn(&r, A, OidObjectKind::Constraint, "1/", "10", 1).is_err());
+    assert!(
+        scan_forward_range_in_txn(&r, A, OidObjectKind::Constraint, "1/", "1/", 2)
+            .expect("empty")
+            .is_empty()
+    );
     assert!(
         scan_forward_range_in_txn(&r, A, OidObjectKind::Constraint, "z", "a", 2)
             .expect("empty")

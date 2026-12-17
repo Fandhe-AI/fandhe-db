@@ -13803,6 +13803,16 @@ pub(crate) fn require_table_schema_write_any_identity(
     write_txn: &redb::WriteTransaction,
     table_name: &str,
 ) -> Result<TableSchema> {
+    require_table_schema_write_any_identity_impl(write_txn, table_name, true)
+}
+
+/// [`require_table_schema_write_any_identity`] の本体。`require_live = false` は複数アクション `ALTER TABLE` の
+/// 中間状態（生存列 0 本）を読み戻す OID 台帳の同期専用で、最終状態の検証は呼び出し側の ALTER が行う。
+pub(crate) fn require_table_schema_write_any_identity_impl(
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    require_live: bool,
+) -> Result<TableSchema> {
     let catalog_table = match write_txn.open_table_logged(CATALOG_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => {
@@ -13816,7 +13826,7 @@ pub(crate) fn require_table_schema_write_any_identity(
     let bytes = guard.value().to_vec();
     drop(guard);
     let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
-    decode_schema_with_resolver(table_name, &bytes, &mut resolve)
+    decode_schema_with_resolver_impl(table_name, &bytes, &mut resolve, require_live)
 }
 
 /// 検証済みのスキーマを同じ write txn で [`CATALOG_TABLE`] へ書き戻す（`validate_schema` →
@@ -18624,8 +18634,9 @@ impl Storage {
                 let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
                 catalog_table.insert(def.table.as_str(), encoded_schema.as_slice())?;
                 relation_revision::stamp_relation_revision_in_txn(write_txn, def.table.as_str())?;
+                drop(catalog_table);
+                oid_ddl::sync_table_dependents_in_txn(write_txn, def.table.as_str())?;
             }
-            oid_ddl::sync_table_dependents_in_txn(write_txn, def.table.as_str())?;
             // GIN 相当索引（INDEX-8、Issue #2207）の初回構築。同じ write txn で全テナント・全可視性の
             // 既存行を 1 回だけ走査して抽出・上限検証・ポスティング書き込みを行う。上限超過は `54000`
             // （commit 前に返るため宣言も索引も残らない）。

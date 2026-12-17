@@ -242,7 +242,7 @@ fn oid_key(oid: u32) -> String {
     format!("{oid:010}")
 }
 
-/// 親 `oid` の従属物（制約・既定値）の鍵の範囲 `<oid>/`..`<oid>0`（`0` は `/` の次の文字。終端は排他）。
+/// 親 `oid` の従属物（制約・既定値）の鍵の範囲 `<oid>/`..`<oid>0`（`0` は `/` の次の文字。終端は排他の半開区間）。
 fn dependent_range(oid: u32) -> (String, String) {
     let p = oid_key(oid);
     (format!("{p}/"), format!("{p}0"))
@@ -315,11 +315,12 @@ pub(crate) fn sync_table_dependents_in_txn(
     else {
         return Ok(());
     };
-    let schema = match super::require_table_schema_write_any_identity(write_txn, table_key) {
-        Ok(schema) => schema,
-        Err(CatalogError::TableNotFound(_)) => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    let schema =
+        match super::require_table_schema_write_any_identity_impl(write_txn, table_key, false) {
+            Ok(schema) => schema,
+            Err(CatalogError::TableNotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
     let (constraints, defaults) = desired_dependent_keys(table_oid, &schema)?;
     let (start, end) = dependent_range(table_oid);
     let mut to_add: Vec<(OidObjectKind, String)> = Vec::new();
@@ -394,7 +395,9 @@ fn desired_dependent_keys(
     let mut defaults = Vec::new();
     for (slot, entry) in schema.physical_slots().enumerate() {
         if let super::PhysicalSlot::Live(_, col) = entry {
-            if col.default_expr.is_some() || col.generated.is_some() {
+            if col.generated.is_some()
+                || matches!(&col.default_expr, Some(d) if !matches!(d, super::ColumnDefault::Identity { .. }))
+            {
                 defaults.push(checked_key(format!("{p}/{slot}"))?);
             }
         }

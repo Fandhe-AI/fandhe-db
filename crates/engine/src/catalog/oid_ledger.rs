@@ -233,7 +233,7 @@ pub(crate) fn lookup_object_in_txn<R: ReadSource>(
     }
 }
 
-/// `scope`・`kind` の正引きのうち、鍵が `start..=end`（両端を閉じる）の行を鍵の昇順で返す。範囲内に別スコープ・
+/// `scope`・`kind` の正引きのうち、鍵が `start..end`（終端は排他の半開区間。`remove_range_in_txn` と同じ）の行を鍵の昇順で返す。範囲内に別スコープ・
 /// 別種別のキーが現れたら内部エラー、件数が `limit`（上限 [`MAX_REVERSE_SCAN`]）を超えたら切り詰めずに拒否する。
 /// 表が無ければ空（表は作らない）。
 pub(crate) fn scan_forward_range_in_txn<R: ReadSource>(
@@ -250,7 +250,7 @@ pub(crate) fn scan_forward_range_in_txn<R: ReadSource>(
     if limit > MAX_REVERSE_SCAN {
         return Err(invalid("oid ledger scan limit too large"));
     }
-    if start > end {
+    if start >= end {
         return Ok(Vec::new());
     }
     let table = match src.open_table(OID_LEDGER_FORWARD_TABLE) {
@@ -260,7 +260,7 @@ pub(crate) fn scan_forward_range_in_txn<R: ReadSource>(
     };
     let code = kind.to_code();
     let mut out = Vec::new();
-    for entry in table.range((scope, code, start)..=(scope, code, end))? {
+    for entry in table.range((scope, code, start)..(scope, code, end))? {
         let (k, v) = entry?;
         let (s, c, key) = k.value();
         if s != scope || c != code {

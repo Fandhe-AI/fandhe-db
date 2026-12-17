@@ -480,3 +480,34 @@ fn catalog_reads_of_dependents_stay_rejected() {
         assert_eq!(code(&core, A, &mut s, sql), "0A000", "{sql}");
     }
 }
+
+#[test]
+fn identity_columns_get_no_default_row() {
+    let (core, _g) = new_core("oid-dep-identity");
+    let mut s = session();
+    run(&core, A, &mut s, "CREATE SCHEMA s");
+    run(
+        &core,
+        A,
+        &mut s,
+        "CREATE TABLE s.i (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
+    );
+    let defaults = of_kind(&dependents(&core, A), OidObjectKind::ColumnDefault);
+    assert!(defaults.is_empty(), "IDENTITY has no default OID");
+}
+
+#[test]
+fn multi_action_alter_through_zero_live_columns_syncs_dependents() {
+    let (core, _g) = new_core("oid-dep-zero-live");
+    let mut s = session();
+    run(&core, A, &mut s, "CREATE SCHEMA s");
+    run(&core, A, &mut s, "CREATE TABLE s.z (a INTEGER DEFAULT 1)");
+    run(
+        &core,
+        A,
+        &mut s,
+        "ALTER TABLE s.z DROP COLUMN a, ADD COLUMN b INTEGER DEFAULT 2",
+    );
+    let defaults = of_kind(&dependents(&core, A), OidObjectKind::ColumnDefault);
+    assert_eq!(defaults.len(), 1);
+}
