@@ -1,26 +1,10 @@
 //! 持ち越した（`WITH HOLD`）カーソルの保持中の常駐量と、`FETCH ALL` の応答を生成するときの
 //! ピークを RSS で実測し、課金値（`estimate_result_bytes` の概算）との係数を出す
-//! （Issue #4411。設計記録: `docs/design/sql-cursor-with-hold.md` の D5「実測（#4411）」）。
+//! （Issue #4411。方式・手順の詳細は `docs/design/sql-cursor-with-hold.md` の D5「実測（#4411）」）。
 //!
-//! 方式: 親プロセスが自身を再実行し、子プロセス 1 つで 1 データ点（プロファイル × 回）を測る。
-//! 表の作成とデータの投入は、さらに別の投入プロセスで行って終了させる（投入で使った確保が
-//! 計測プロセスの allocator に残って、カーソルの確保に再利用されるのを避ける）。子は
-//! in-process のループバックサーバーへ生 TCP で接続し、次を順に行う。
-//!
-//! 1. 小さな読み取りを 1 回流して基準 R0（`VmRSS`）を読む
-//! 2. 同じ宣言（`BEGIN; DECLARE cN CURSOR WITH HOLD ...; COMMIT`）を 2 本持ち越し、1 本目の後を
-//!    R1a、2 本目の後を R1b とする。1 本目の増分（R1a − R0）は allocator の成長を含み、
-//!    2 本目の増分（R1b − R1a）が定常の 1 本あたりの常駐量に近い
-//! 3. `/proc/self/clear_refs` へ `5` を書いて `VmHWM` を現在の RSS へ戻し、`FETCH ALL FROM c1`
-//!    を受信して `VmHWM` を読む（応答生成のピーク増分 = ピーク − R1b）
-//! 4. 測定の後に、同じ宣言を in-process の txn 経路で 2 本行い、課金値
-//!    （`SessionTransaction::cursor_charged_bytes` の held 側 ÷ 2）を読む
-//!
-//! 子には `MALLOC_MMAP_THRESHOLD_` を渡す。認証の Argon2id が使う大きな確保が解放後に heap へ
-//! 残ると、カーソルの確保がそこへ収まって常駐量が過小に出るため。
-//! `unsafe` とカウンティング allocator は使わない（`unsafe` は要承認）。`/proc` が読めない・
-//! `clear_refs` が効かない点は `unavailable` として数値を出さない（fail-closed）。
-//! 計測区間のクライアントは固定長バッファで読み捨て、行ごとの確保をしない。
+//! 親プロセスが自身を再実行し、子プロセス 1 つで 1 データ点を測る。投入は別プロセスで行う。
+//! `unsafe` とカウンティング allocator は使わない。`/proc` が読めない・`clear_refs` が効かない
+//! 点は `unavailable` として数値を出さない（fail-closed）。
 //! 情報提供専用で CI へは配線せず、`GITHUB_ACTIONS` 下では起動直後に拒否する。
 //! 実行: `cargo bench -p fandhe-db-wire-server --bench held_cursor_memory_bench --features bench-internals`。
 
@@ -434,6 +418,7 @@ fn child(profile_name: &str, run: usize) {
     let (tx_charge, held_total) = txn.cursor_charged_bytes();
     // n 本は同一の宣言なので課金値は等しい。1 本あたりへ割る。
     let held_charge = held_total / n;
+    // 課金値が行数以下なら 1 行あたり 1 バイト未満で、計測の前提が崩れた異常として扱う。
     if tx_charge != 0 || held_total % n != 0 || held_charge <= p.rows {
         fail_closed(format!(
             "unexpected charge (tx={tx_charge}, held_total={held_total})"
