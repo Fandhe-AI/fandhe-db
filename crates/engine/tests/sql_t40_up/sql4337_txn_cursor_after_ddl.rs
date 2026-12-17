@@ -466,8 +466,8 @@ fn foreign_tenant_motion_on_a_held_cursor_after_ddl_is_34000_like_absent() {
     let path = unique_db_path("sql4337-held-foreign");
     let _g = CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .accept_with_hold_cursors_for_tests();
+    // WITH HOLD は既定で受理される（#4427）ので、テスト用の有効化は要らない。
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
     auto(&core, "alice", "CREATE TABLE t (id BIGINT PRIMARY KEY)");
     auto(&core, "bob", "CREATE TABLE tb (id BIGINT PRIMARY KEY)");
     let mut sa = ddl_session();
