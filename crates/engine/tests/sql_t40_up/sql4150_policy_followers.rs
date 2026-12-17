@@ -184,6 +184,7 @@ pub(crate) const SUBJECTS: [(&str, Subject); 3] =
     [("operator", operator), ("alice", alice), ("bob", bob)];
 
 /// 全 DDL × 主体 × 文の列 × 入口で、オラクルと一致する（ACL の照会が要る主体の拡張クエリを含む。Issue #4343）。結果が旧定義と変わる組み合わせがある。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn every_entry_matches_the_oracle() {
     let mut changed = 0;

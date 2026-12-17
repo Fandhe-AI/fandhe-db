@@ -905,6 +905,7 @@ const COPY_EXECUTE_AFTER_DDL: &str = "0A000|not supported inside an explicit tra
 /// （Issue #4343）。Parse・Describe(S)・Bind・Describe(P)・Execute の各段と SELECT・INSERT・UPDATE・COPY の形を表駆動で流し、
 /// 対象が付与済み・付与なし（・Parse は存在しない）の世界の `to_string()` が基準と完全一致すること、固定文言の `0A000` に
 /// ならないことを確かめる。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn acl_subject_matches_the_oracle_after_ddl() {
     let mut dump: AclDump = Vec::new();
