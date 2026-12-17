@@ -6048,6 +6048,8 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 ### 印と結線の全体像
 
+> **現状（#4342 で改めた）**: 許可リストは `guarded_followers_allow` の 1 本、読み取り元の述語は `SessionTransaction::guarded_wired_unit`（和が 1 つの結線単位に収まるときだけその単位を返す）から導く。下の表の関数名は経緯。
+
 | `GuardedKind` | 立つ DDL | 結線 | 許可リスト | 読み取り元の述語 |
 | ------------- | -------- | ---- | ---------- | ---------------- |
 | `Policy` | ポリシー・行セキュリティの DDL | 済（#4150） | `policy_marks_allow` | 述語なし（ACL の読み取り元は切り替えない。ポリシーの DDL は ACL を変えない） |
@@ -6802,3 +6804,14 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 - **拡張クエリ**: 版の刻印のある準備済み portal は簡易クエリと同じ許可リストを通る。版の刻印が無い生の解析結果は従来どおり閉じたまま。wire の結合テストは簡易クエリ（明示・暗黙 Tx）のみ固定し、拡張クエリの実機での確認は未実施
 - **試験**: engine の `sql4340_txn_matview_after_table_ddl`（オラクル比較・拒否の固定・ROLLBACK／`ROLLBACK TO`・3 テナント×有無・期限切れ）と、`sql80_txn_matview_ddl`・`sql3552_txn_matview_interplay`・wire の `sql80_txn_matview_ddl` の対象行の更新。PG17 の実機照合は未実施
 - **注記**: `tracked: #4340` を `crates/` から全て外し、閉じたままの行は `tracked: #3533` へ付け替えた
+
+## #4342 の実装記録（guarded の許可リストと読み取り元の述語を種別の和を入力にした形へ整理。SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ。親 #3533）
+
+挙動・SQLSTATE・文言は変えない（リファクタのみ）。
+
+- 単位: `GuardedUnit`（`SchemaUsage`・`AclCatalog`・`Policy`・`Trigger`）が、種別の集合・clean 要否・読み取り元・COPY の永続限定・拡張クエリ・簡易クエリの許可リストの能力を 1 か所の表で持つ。`Policy` だけ clean を要求しない（従来の非対称を保存）。
+- clamp: `guarded_wired_unit` が「和がちょうど 1 つの単位に収まる」ときだけ単位を返す。単位をまたぐ混在は今日と同じく閉じたまま。混在の受理（#4345）はこの 1 か所だけを緩める。許可リストと読み取り元の述語が同じ判定を共有する。
+- 関数の対応: `policy_marks_allow`・`acl_catalog_marks_allow_in`・`trigger_marks_allow_in` は `guarded_followers_allow` へ統合。`ddl_schema_usage_only`・`ddl_acl_catalog_only`・`ddl_trigger_only`・`ddl_acl_writer_wired` は名前を残した薄いラッパー。
+- fail-closed: 新しい種別はどの単位の kinds にも入れない限り `None` で閉じる。
+- テスト: 128 集合 × DDL 状態の参照モデル照合（旧式をそのまま書いた期待値）、名前付きの組、単位の kinds の互いに素、許可リスト・COPY・拡張クエリの開閉の総当たり。既存の結合テストは無変更。
+- 対象外: 混在の受理は #4345、ACL 判定の write txn 対応は #4343。
