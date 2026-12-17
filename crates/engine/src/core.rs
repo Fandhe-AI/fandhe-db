@@ -133,6 +133,8 @@ mod cte_join_budget_tests;
 mod deferred_writer_tests;
 #[cfg(test)]
 mod oid_ledger_ddl_tests;
+#[cfg(test)]
+mod oid_ledger_rename_tests;
 // 明示トランザクションの読み取り集合（SQL-38・Issue #2404）。
 #[cfg(test)]
 mod read_set_tests;

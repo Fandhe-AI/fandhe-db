@@ -1731,6 +1731,16 @@ mod orphan_sites {
                 crate::catalog::sequence::SEQUENCE_STATE_TABLE
             );
             $sec!("triggers", TRIGGERS_TABLE);
+            // OID 台帳の正引き・逆引き（改名・移動の移送が中断で食い違わないことを見る）。
+            // `oid_ledger_scope` はカウンタ表で、先取りの commit で確定状態が変わるため含めない。
+            $sec!(
+                "oid_ledger_forward",
+                crate::catalog::oid_ledger::OID_LEDGER_FORWARD_TABLE
+            );
+            $sec!(
+                "oid_ledger_reverse",
+                crate::catalog::oid_ledger::OID_LEDGER_REVERSE_TABLE
+            );
         };
     }
 
@@ -1894,6 +1904,8 @@ mod orphan_sites {
             "row_security",
             "sequences",
             "triggers",
+            "oid_ledger_forward",
+            "oid_ledger_reverse",
         ] {
             assert!(!before[section].is_empty(), "{section} is empty");
         }
@@ -1970,6 +1982,14 @@ mod orphan_sites {
             .iter()
             .any(|r| r.contains(&format!("\"{tt_key}\" =>"))));
         assert_ne!(after["redb_tables"], before["redb_tables"]);
+        // 台帳は行数が変わらず、正引きの表の鍵だけが付け替わる（逆引きの値は符号化済みで文字列では見ない）。
+        // 鍵は引用符で囲んで完全一致にする（SERIAL の SEQUENCE 名が表名を含むため）。
+        for section in ["oid_ledger_forward", "oid_ledger_reverse"] {
+            assert_eq!(after[section].len(), before[section].len(), "{section}");
+        }
+        let fwd = &after["oid_ledger_forward"];
+        assert!(fwd.iter().any(|r| r.contains(&format!("\"{uu_key}\""))));
+        assert!(!fwd.iter().any(|r| r.contains(&format!("\"{tt_key}\""))));
 
         let (fired, after) =
             fired_sites_leaving_catalog(&core, "ALTER TABLE s.tt DROP CONSTRAINT tt_n", &before);
@@ -2004,9 +2024,19 @@ mod orphan_sites {
         run("CREATE SCHEMA s2");
         run("CREATE TABLE s1.tt (id BIGINT PRIMARY KEY, n INTEGER, k SERIAL)");
         run("CREATE INDEX tt_n ON s1.tt (n)");
-        let fired = first_fired_sites(&core, "ALTER TABLE s1.tt SET SCHEMA s2");
+        let before = snapshot_committed(&core);
+        for section in ["oid_ledger_forward", "oid_ledger_reverse"] {
+            assert_eq!(before[section].len(), 3, "{section}: table, index, serial");
+        }
+        let (fired, after) =
+            fired_sites_leaving_catalog(&core, "ALTER TABLE s1.tt SET SCHEMA s2", &before);
         for site in ["schema_alive_scan_1", "set_schema_scan_1", "ddl_final"] {
             assert!(fired.contains(site), "{site}: {fired:?}");
+        }
+        // 完走時は 3 行とも同じ件数のまま、キーだけが付け替わる。
+        for section in ["oid_ledger_forward", "oid_ledger_reverse"] {
+            assert_eq!(after[section].len(), 3, "{section}");
+            assert_ne!(after[section], before[section], "{section}");
         }
         // 中断の後も元の SCHEMA に残り、移せる（毎回 ROLLBACK 済み）。
         run("ALTER TABLE s1.tt SET SCHEMA s2");
