@@ -4,6 +4,7 @@
 //! 受理した形は、同じ DDL を autocommit で先に確定させた世界（オラクル）の DDL なし Tx と応答・COMMIT 後の状態が一致すること、
 //! 閉じた形は固定文言の `0A000` で他テナントの有無に依らないことを固定する。
 
+use engine::core::cursor_precedence::{BoundCursor, CursorCheck, CursorTarget};
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
@@ -443,8 +444,20 @@ fn resuming_a_portal_after_further_ddl_is_closed_with_the_fixed_message() {
     .unwrap();
     let id = t.cursor_id("c").expect("declared");
     // 版が同じ間は再開できる。
-    core.recheck_cursor_before_use_in_txn(&ctx("alice"), &s, &mut t, "c", id)
-        .expect("same view");
+    core.check_cursor_operation_in_txn(
+        &ctx("alice"),
+        &s,
+        &mut t,
+        CursorCheck::Resume,
+        &CursorTarget {
+            name: "c",
+            bound: Some(BoundCursor {
+                id,
+                generation_ok: true,
+            }),
+        },
+    )
+    .expect("same view");
     step(
         &core,
         "alice",
@@ -454,7 +467,19 @@ fn resuming_a_portal_after_further_ddl_is_closed_with_the_fixed_message() {
     )
     .unwrap();
     let err = core
-        .recheck_cursor_before_use_in_txn(&ctx("alice"), &s, &mut t, "c", id)
+        .check_cursor_operation_in_txn(
+            &ctx("alice"),
+            &s,
+            &mut t,
+            CursorCheck::Resume,
+            &CursorTarget {
+                name: "c",
+                bound: Some(BoundCursor {
+                    id,
+                    generation_ok: true,
+                }),
+            },
+        )
         .expect_err("stale view must be rejected");
     assert_eq!(format!("{}: {err}", err.wire_code()), GATE);
 }

@@ -904,6 +904,17 @@ impl CursorBinding {
     /// Bind 時に記録した世代・カーソル個体が現在も有効かを返す。初回 Execute と
     /// 中断保持分の再送出の双方が共有する照合条件（束縛なしの扱いと失敗時の状態遷移は
     /// 各呼び出し元が決める）。
+    /// 行 5 の照合に渡す期待値（世代は wire だけが知る）。
+    fn bound(
+        &self,
+        txn: &engine::sql::transaction::SessionTransaction,
+    ) -> engine::core::cursor_precedence::BoundCursor {
+        engine::core::cursor_precedence::BoundCursor {
+            id: self.cursor_id,
+            generation_ok: txn.active_generation() == self.txn_generation,
+        }
+    }
+
     fn is_still_valid(&self, txn: &engine::sql::transaction::SessionTransaction) -> bool {
         txn.active_generation() == self.txn_generation
             && txn.cursor_id(&self.cursor_name) == Some(self.cursor_id)
@@ -1940,7 +1951,19 @@ fn recheck_held_fetch_for_describe(
     {
         if let Some((id, true)) = txn.cursor_identity(name) {
             engine
-                .recheck_cursor_before_use_in_txn(ctx, session, txn, name, id)
+                .check_cursor_operation_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    engine::core::cursor_precedence::CursorCheck::DescribeStatement,
+                    &engine::core::cursor_precedence::CursorTarget {
+                        name,
+                        bound: Some(engine::core::cursor_precedence::BoundCursor {
+                            id,
+                            generation_ok: true,
+                        }),
+                    },
+                )
                 .map_err(HandlerError::Sql)?;
         }
     }
@@ -2092,14 +2115,19 @@ fn handle_describe_body(
                     ) {
                         match &portal.cursor_binding {
                             Some(b) if b.hold => {
-                                let (name, id) = (b.cursor_name.clone(), b.cursor_id);
-                                if !b.is_still_valid(txn) {
-                                    return Err(HandlerError::Sql(
-                                        engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
-                                    ));
-                                }
+                                let name = b.cursor_name.clone();
+                                let bound = b.bound(txn);
                                 engine
-                                    .recheck_cursor_before_use_in_txn(ctx, session, txn, &name, id)
+                                    .check_cursor_operation_in_txn(
+                                        ctx,
+                                        session,
+                                        txn,
+                                        engine::core::cursor_precedence::CursorCheck::DescribePortal,
+                                        &engine::core::cursor_precedence::CursorTarget {
+                                            name: &name,
+                                            bound: Some(bound),
+                                        },
+                                    )
                                     .map_err(HandlerError::Sql)?;
                             }
                             Some(_) => {}
@@ -2380,7 +2408,13 @@ fn handle_bind_body(
                 parsed.peel_session_route()
             {
                 engine
-                    .check_cursor_caller_in_txn(ctx, session, txn, name)
+                    .check_cursor_operation_in_txn(
+                        ctx,
+                        session,
+                        txn,
+                        engine::core::cursor_precedence::CursorCheck::Bind,
+                        &engine::core::cursor_precedence::CursorTarget::named(name),
+                    )
                     .map_err(HandlerError::Sql)?;
             }
             let columns = engine
@@ -2789,47 +2823,6 @@ fn execute_portal<'e, S: WireStream>(
             )
         };
 
-        // Issue #3575: 最初の Execute でも、Bind で記録したカーソルの個体と世代を、エンジンで `FETCH`
-        // を実行して位置を動かす前に照合する（`CLOSE` ＋ 同名・同じ結果列の再 `DECLARE` や Tx の
-        // 張り直しで別の個体の行を返さない）。判定順は個体の存在（`34000`）が権限の再検査（`42501`）
-        // より先。`FETCH` なのに束縛が無い場合も fail-closed で拒否する。位置は動かさない。
-        if let ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. }) =
-            parsed.peel_session_route()
-        {
-            let still_valid = state
-                .portals
-                .get(portal_name)
-                .and_then(|p| p.cursor_binding.as_ref())
-                .is_some_and(|b| b.is_still_valid(txn));
-            if !still_valid {
-                if let Some(portal) = state.portals.get_mut(portal_name) {
-                    set_state(portal, PortalState::Failed, &mut *txn);
-                }
-                txn.fail();
-                return Err(HandlerError::Sql(
-                    engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
-                ));
-            }
-            // 持ち越した個体は、位置を動かす前に D4 を再検査する（失敗時は個体を閉じ、行を送らない）。
-            let held = state
-                .portals
-                .get(portal_name)
-                .and_then(|p| p.cursor_binding.as_ref())
-                .filter(|b| b.hold)
-                .map(|b| (b.cursor_name.clone(), b.cursor_id));
-            if let Some((name, id)) = held {
-                if let Err(e) =
-                    engine.recheck_cursor_before_use_in_txn(ctx, session, txn, &name, id)
-                {
-                    if let Some(portal) = state.portals.get_mut(portal_name) {
-                        set_state(portal, PortalState::Failed, &mut *txn);
-                    }
-                    txn.fail();
-                    return Err(HandlerError::Sql(e));
-                }
-            }
-        }
-
         // SQL-40・Issue #1967: 結果を初めて具体化する前に読み取り権限を現在の主体で再検査する（中断保持分の再送も同じゲート）
         // （Bind 後の `REVOKE` や、別 portal の `SET ROLE` を反映する。fail-closed）。準備済み文が
         // 引けない場合も拒否する。未束縛のセッションでは何もしない。
@@ -2969,6 +2962,19 @@ fn execute_portal<'e, S: WireStream>(
             .portals
             .get(portal_name)
             .and_then(|portal| portal.prepared_snapshot.clone());
+        // `FETCH` の portal は、Bind で記録した個体の期待値を engine の行 5 の照合へ渡す（束縛が無ければ `34000`）。
+        let fetch_bound = matches!(
+            parsed.peel_session_route(),
+            ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
+        )
+        .then(|| {
+            state
+                .portals
+                .get(portal_name)
+                .and_then(|p| p.cursor_binding.as_ref())
+                .map(|b| b.bound(txn))
+        });
+        let bound_scope = fetch_bound.map(engine::core::cursor_precedence::BoundCursorScope::enter);
         let outcome = crate::simple_query::execute_with_emergency_registration(stream, || {
             match prepared_for_exec.as_deref() {
                 // Bind 時の結果列を渡し、`RETURNING` つきの書き込みは定義が変わっていれば書く前に拒否させる。
@@ -2993,6 +2999,7 @@ fn execute_portal<'e, S: WireStream>(
                 }
             }
         });
+        drop(bound_scope);
         let pending_notices = notices.finish();
         let moved = txn.take_cursor_motion();
         // 同期レプリケーション（Issue #2245）: commit した LSN の確認を、応答を書く前に待つ。取れなければ
@@ -3209,7 +3216,16 @@ fn execute_portal<'e, S: WireStream>(
         // 個体の照合（`34000`）が通った後に、持ち越した個体の D4 の再検査（ロール → 定義 → 権限 → 可視性）を行う。
         let held_gate = match (&portal.state, &portal.cursor_binding) {
             (PortalState::Suspended(_), Some(b)) if binding_ok => engine
-                .recheck_cursor_before_use_in_txn(ctx, session, txn, &b.cursor_name, b.cursor_id),
+                .check_cursor_operation_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    engine::core::cursor_precedence::CursorCheck::Resume,
+                    &engine::core::cursor_precedence::CursorTarget {
+                        name: &b.cursor_name,
+                        bound: Some(b.bound(txn)),
+                    },
+                ),
             _ => Ok(()),
         };
         match &portal.state {
@@ -3539,6 +3555,29 @@ pub(crate) fn handle_flush<S: WireStream>(stream: &mut S) -> io::Result<LoopSign
 
 #[cfg(test)]
 mod tests {
+    /// 行 5〜7 の判定は engine の 1 か所を通る。呼び出しは Bind・Describe(Statement／Portal)・再開の 4 か所だけで、
+    /// 最初の Execute は束縛の期待値を張ってから engine を呼ぶ。
+    #[test]
+    fn cursor_precedence_is_wired_through_one_engine_entry() {
+        let src = include_str!("extended_query.rs");
+        let prod = src
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        assert_eq!(prod.matches(".check_cursor_operation_in_txn(").count(), 4);
+        for gone in [
+            "check_cursor_caller_in_txn",
+            "recheck_cursor_before_use_in_txn",
+        ] {
+            assert!(!prod.contains(gone), "{gone}");
+        }
+        let scope = prod.find("BoundCursorScope::enter").expect("scope");
+        let exec = prod
+            .find("execute_prepared_in_txn_expecting_at(")
+            .expect("exec");
+        assert!(scope < exec);
+    }
+
     /// Issue #1967: portal は Bind 時点の準備済み文を保持し、後続の無名 statement の置換・破棄に
     /// 影響されない（Execute の権限再検査は現在の statement を引き直さずこの値を使う）。
     #[test]
