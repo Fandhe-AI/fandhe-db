@@ -1,5 +1,5 @@
 //! 中断 portal の保持行を手放す経路で、束縛した `WITH HOLD` の個体が閉じること（WIRE-27・TASK-347・TASK-348。
-//! 設計記録: `docs/design/sql-cursor-with-hold.md`）。受理は `accept_with_hold_cursors_for_tests` で開ける。
+//! 設計記録: `docs/design/sql-cursor-with-hold.md`）。受理は既定で行われる。
 
 use crate::common;
 
@@ -39,7 +39,7 @@ fn new_core() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
         core.execute_sql_in_session(&ctx, &mut session, &sql)
             .expect("seed");
     }
-    (Arc::new(core.accept_with_hold_cursors_for_tests()), guard)
+    (Arc::new(core), guard)
 }
 
 fn cstr_body(parts: &[&str], tail: &[u8]) -> Vec<u8> {

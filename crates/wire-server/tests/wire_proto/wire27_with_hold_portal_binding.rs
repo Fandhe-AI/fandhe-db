@@ -1,6 +1,6 @@
 //! 持ち越したカーソル（`WITH HOLD`）への `FETCH` の portal が、Describe・最初の Execute・中断後の再開の
 //! たびに個体とロールを照合し、D4 の再検査を行うこと（WIRE-27・RLS-7・SQL-40・WIRE-15。設計記録:
-//! `docs/design/sql-cursor-with-hold.md`）。受理は `accept_with_hold_cursors_for_tests` で開ける。
+//! `docs/design/sql-cursor-with-hold.md`）。受理は既定で行われる。
 //!
 //! 束縛の作り方は `wire_sql/wire_schema_usage_extended.rs` と同じ（users ファイルの `alice` と同名の LOGIN ロール）。
 //! サーバーはポート 0・一意な一時 DB で独立させる。
@@ -48,10 +48,10 @@ fn serve(label: &str) -> (TcpStream, Arc<EngineCore>, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path(label);
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
-    let core = Arc::new(
-        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-            .accept_with_hold_cursors_for_tests(),
-    );
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
     let mut op = SessionState::default();
     op.allow_ddl();
     for sql in [

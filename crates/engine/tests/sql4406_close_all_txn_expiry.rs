@@ -39,7 +39,6 @@ fn close_all_after_expiry_is_54000_then_25p02_and_keeps_held() {
         Storage::open(&path).expect("open"),
         Box::new(CpuScalarProvider),
     )
-    .accept_with_hold_cursors_for_tests()
     .with_transaction_limits(TransactionLimits {
         max_duration: Duration::from_secs(3),
         max_statements: 1_000,

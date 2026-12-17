@@ -3967,6 +3967,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
 - 対象外: 永続表の DDL の台帳結線（#4376）で一時 DB に台帳の行を書かないことの確認、一時スキーマの OID（#3346）、カタログが一時表の OID を出す結線（#3345・#3346）。
 
+## Issue #4408（WITH HOLD の宣言の受理を開放する。WIRE-27・WIRE-15、TASK-347・TASK-348 のポインタ）
+
+- 変更: 試験用の入口 `EngineCore::accept_with_hold_cursors_for_tests` とフラグを取り除き、`DECLARE ... WITH HOLD` と `CLOSE ALL` を既定で受理する。`BINARY`・一時表・行ロック句つきは拒否のまま
+- 設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4408）」・`docs/design/sql-cursor.md`
+- テスト: 拒否を固定していたテストを受理の固定へ更新（engine の `sql_named`・`sql/cursor.rs`、wire の `wire15_cursor.rs`）。未対応の形の fail-closed の固定を追加
+- 依存・CI の変更: なし
+- 対象外: #4409・#4410・#4411・#4412・#3341・#3545
+
 **Issue #3703（feat(engine): Tx 内の REFRESH MATERIALIZED VIEW・DROP MATERIALIZED VIEW・matview を含む DROP SCHEMA CASCADE を受理する。親 #3533。SQL-80・TABLE-42 のポインタ。設計記録: [explicit-transaction.md](explicit-transaction.md) の「#3703 の実装記録」）**
 
 - 変更: `refresh_materialized_view_body`・`drop_materialized_views_in_txn` を autocommit と Tx で共有。Tx の入口を `core/txn_matview_ddl.rs` に結線。事前の `0A000` を外し、`MatviewCascade::Reject` と 2 つの到達判定は残して包含の認可（`42501`）へ流用。`replace_context_entity_in_txn` に中断確認の引数を追加

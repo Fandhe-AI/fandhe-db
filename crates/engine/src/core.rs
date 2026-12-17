@@ -1820,9 +1820,6 @@ pub struct EngineCore {
     /// `~` 系（Issue #1787）等が束縛時に [`Self::regex_limits`] を取り出して
     /// [`crate::regex_match::CompiledRegex::compile`] へ渡す。
     regex_limits: crate::regex_limits::RegexLimits,
-    /// `DECLARE ... WITH HOLD` と `CLOSE ALL` を受理するか（既定 `false`。前者は `0A000`・後者は `42601`）。開けるのは
-    /// [`Self::accept_with_hold_cursors_for_tests`] だけで、SQL・wire・CLI・環境変数からは到達できない。
-    with_hold_cursors_accepted: bool,
     /// 全文検索クエリ評価の項数・前方一致展開数の上限（Issue #2115・SEARCH-12 ポインタ）。
     /// 差し替えは [`Self::with_text_query_limits`] のみ（起動時 1 回）。`run_select_plan` が
     /// SQL の `HYBRID`／NoSQL の `hybrid.text` の実行（`sql::exec`）へ引数で渡す（Issue #2116）。
@@ -4112,7 +4109,6 @@ impl EngineCore {
             function_limits: crate::function_limits::FunctionLimits::default(),
             jsonpath_limits: crate::jsonpath_limits::JsonPathLimits::default(),
             regex_limits: crate::regex_limits::RegexLimits::default(),
-            with_hold_cursors_accepted: false,
             text_query_limits: crate::text_query_limits::TextQueryLimits::default(),
             sparsevec_limits: crate::sparsevec_limits::SparseVecLimits::default(),
             headline_limits: crate::headline_limits::HeadlineLimits::default(),
@@ -4599,14 +4595,6 @@ impl EngineCore {
     /// ハード上限と同値の既定。
     pub fn with_regex_limits(mut self, limits: crate::regex_limits::RegexLimits) -> Self {
         self.regex_limits = limits;
-        self
-    }
-
-    /// `DECLARE ... WITH HOLD` と `CLOSE ALL` の受理を開く（テスト専用の入口。本番経路から呼ばない）。
-    /// インスタンス単位で、他の `EngineCore` には影響しない。本番での開放は #4408 で行い、この入口は取り除く。
-    #[doc(hidden)]
-    pub fn accept_with_hold_cursors_for_tests(mut self) -> Self {
-        self.with_hold_cursors_accepted = true;
         self
     }
 
@@ -9725,7 +9713,6 @@ impl EngineCore {
             let stmt = crate::sql::cursor::validate_declare_tokens_structure_only(
                 &tokens,
                 self.nesting_limits,
-                self.with_hold_cursors_accepted,
             )?;
             return Ok(ParsedSql::Cursor(stmt));
         }
@@ -9753,10 +9740,7 @@ impl EngineCore {
             Some(crate::sql::lexer::Token::Ident(name)) if name.eq_ignore_ascii_case("CLOSE")
         );
         if is_close_statement {
-            let stmt = crate::sql::cursor::validate_close_tokens(
-                &tokens,
-                self.with_hold_cursors_accepted,
-            )?;
+            let stmt = crate::sql::cursor::validate_close_tokens(&tokens)?;
             return Ok(ParsedSql::Cursor(stmt));
         }
 
@@ -14078,12 +14062,34 @@ impl EngineCore {
                 Ok(crate::sql::SqlOutcome::Move(moved))
             }
             CursorStatement::Close { name } => {
+                self.check_held_cursor_caller_before_close(ctx, session, txn, name)?;
                 txn.close_cursor(name)?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
             }
             CursorStatement::CloseAll => {
                 txn.close_all_cursors()?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
+            }
+        }
+    }
+
+    /// `CLOSE <name>` の前に、held 登録簿の個体の宣言時ロール・`PolicyContext` と呼び出し元の照合だけを行う。
+    /// 不一致は不在と同じ `34000` で、個体は閉じない。不在・Tx 登録簿の個体・前提を持たない個体は素通し
+    /// （前提を持たない個体は閉じられる側に倒す）。
+    fn check_held_cursor_caller_before_close(
+        &self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        name: &str,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::transaction::HeldLookup;
+
+        match txn.held_cursor_lookup(name)? {
+            HeldLookup::NotHeld | HeldLookup::HeldWithoutPremise => Ok(()),
+            HeldLookup::Held(premise) => {
+                crate::sql::cursor_recheck::check_caller(premise, session, ctx)
+                    .map_err(|inv| inv.into_error())
             }
         }
     }
@@ -14205,6 +14211,7 @@ impl EngineCore {
                 Ok(crate::sql::SqlOutcome::Move(moved))
             }
             CursorStatement::Close { name } => {
+                self.check_held_cursor_caller_before_close(ctx, session, txn, name)?;
                 txn.close_cursor(name)?;
                 Ok(crate::sql::SqlOutcome::CloseCursor)
             }
