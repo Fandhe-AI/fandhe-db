@@ -4512,7 +4512,7 @@ mod tests {
         assert_eq!(rec.pending.last(), Some(&(2, false)));
     }
 
-    /// 保持行を手放す経路が入口の関数を迂回していないことを、ソースの形で固定する（書き忘れを CI で止める）。
+    /// 終わった Tx の保持行つき `WITH HOLD` portal だけを失効させ、閉鎖を `PortalStore` の 1 か所から出すことを確かめる。
     #[test]
     fn expire_unsent_rows_targets_only_ended_hold_portals_with_rows() {
         let mut rec = Recorder::default();
@@ -4565,6 +4565,7 @@ mod tests {
         assert!(!rec3.closed.contains(&1) && !rec3.closed.contains(&2));
     }
 
+    /// 保持行を手放す経路が入口の関数を迂回していないことを、ソースの形で固定する（書き忘れを CI で止める）。
     #[test]
     fn portal_state_and_store_mutations_go_through_entry_points() {
         let text = include_str!("extended_query.rs");

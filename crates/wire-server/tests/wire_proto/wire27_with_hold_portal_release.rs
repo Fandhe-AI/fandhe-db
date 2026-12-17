@@ -323,19 +323,17 @@ fn expired_portal_survives_failed_tx_without_early_expiry() {
     assert!(simple_result(&mut s, "SELECT nope FROM documents").is_err());
     simple_ok(&mut s, "ROLLBACK TO sp");
     send_length_prefixed_message(&mut s, b'E', &cstr_body(&["p"], &0i32.to_be_bytes()));
+    // 未送信の 2 行がそのまま D で返り、完了（C）で終わること（34000 で失効していない）。
     let mut data = 0;
-    loop {
+    let last = loop {
         let (k, body) = read_message(&mut s);
         match k {
             b'D' => data += 1,
-            b'C' | b's' => break,
-            b'E' => {
-                // 世代が合わず拒否されても未送信の行を飛ばさないこと（34000）を許容する。
-                assert!(String::from_utf8_lossy(&body).contains("34000"));
-                break;
-            }
+            b'C' | b's' => break k,
+            b'E' => panic!("unexpected error: {}", String::from_utf8_lossy(&body)),
             _ => {}
         }
-    }
-    assert!(data <= 2);
+    };
+    assert_eq!(data, 2);
+    assert_eq!(last, b'C');
 }
