@@ -4141,3 +4141,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `rename_interrupt_tests`（台帳の 2 表を中断前後のスナップショットへ追加）・`core/oid_ledger_rename_tests.rs`（ROLLBACK・`ROLLBACK TO`・暗黙 Tx・再起動・停止中・2 テナント・カタログ `0A000`。`tracked: #3345, #3346`）
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: UDF・ロール・トリガ・ポリシー（#4378）・従属物の OID（#4379）・導入前のオブジェクト（#4380）・3 テナントの越境（#4383）・共有 `public`（#4384）。storage 直叩きの最終確認試験（`assert_last_check_is_final_after_all_writes`）への台帳の組み込みは行っていない（SQL 層の試験が同じ経路を通るため）
+
+## Issue #4378 UDF・ロール・トリガ・ポリシーの DDL を OID 台帳へ結線する
+
+- 4 種別の作成・削除・改名を、同じ write txn の中で台帳の正引き・逆引きへ結線した。鍵の形・`public` の扱い・他テナントの行の追随は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4378）」。SCHEMA を持たないテナントの初回の作成でも先取りが走る
+- テスト: `core/oid_ledger_tenant_object_tests.rs`（作成・置換・改名・削除・失敗・巻き戻し・R1・停止中・カタログ `0A000`。`tracked: #3345, #3346`）・`catalog/oid_ddl/tests.rs`
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 初期ロールと導入前の 4 種別（#4380）・共有 `public` 表の管理経路の改名・削除での追随（#4384）・従属物の OID（#4379）・3 テナントの越境（#4383）

@@ -118,3 +118,71 @@ fn replica_and_invalid_tenant_scopes_are_disabled() {
     let _g = arm_oid_ddl_scope(&s, "");
     assert!(current().is_none());
 }
+
+#[test]
+fn tenant_object_hooks_are_noops_without_a_guard() {
+    let (_d, s) = open("oid-ddl-to-noguard");
+    let w = s.begin_write_txn().expect("txn");
+    register_tenant_object_in_txn(&w, A, OidObjectKind::Role, "r").expect("noop");
+    move_tenant_object_in_txn(&w, A, OidObjectKind::Role, "r", "q").expect("noop");
+    forget_tenant_object_in_txn(&w, A, OidObjectKind::Role, "q").expect("noop");
+    w.abort().expect("abort");
+}
+
+#[test]
+fn tenant_object_registration_rejects_a_foreign_scope() {
+    let (_d, s) = open("oid-ddl-to-scope");
+    prefetch_oid_headroom(&s, A, 4).expect("prefetch");
+    let _g = arm_oid_ddl_scope(&s, A);
+    let w = s.begin_write_txn().expect("txn");
+    let err = register_tenant_object_in_txn(&w, "b", OidObjectKind::Role, "r").expect_err("scope");
+    assert!(matches!(err, CatalogError::CorruptSchema(m) if m == SCOPE_MISMATCH));
+    // 公開形の鍵でも払い出し、移動・削除は行の scope の点操作で動く。
+    register_tenant_object_in_txn(&w, A, OidObjectKind::Role, "r").expect("create");
+    move_tenant_object_in_txn(&w, A, OidObjectKind::Role, "r", "q").expect("move");
+    crate::recovery::commit_boundary::commit(w).expect("commit");
+    assert_eq!(lookup(&s, OidObjectKind::Role, "r"), None);
+    assert_eq!(lookup(&s, OidObjectKind::Role, "q"), Some(TENANT_OID_MIN));
+    let w = s.begin_write_txn().expect("txn");
+    forget_tenant_object_in_txn(&w, A, OidObjectKind::Role, "q").expect("forget");
+    crate::recovery::commit_boundary::commit(w).expect("commit");
+    assert_eq!(lookup(&s, OidObjectKind::Role, "q"), None);
+}
+
+#[test]
+fn ledger_keys_are_injective_bounded_and_in_schema_range() {
+    assert_eq!(function_ledger_key("#5.f").expect("key"), "#5.f");
+    assert_eq!(role_ledger_key("r").expect("key"), "r");
+    let k = relation_child_ledger_key("#5.t", "a").expect("key");
+    assert_eq!(k, "#5.t/a");
+    assert!(k.as_str() >= "#5." && k.as_str() < "#5/");
+    assert_ne!(
+        relation_child_ledger_key("t", "ab").expect("key"),
+        relation_child_ledger_key("ta", "b").expect("key")
+    );
+    let long = "x".repeat(oid_ledger::MAX_OBJECT_KEY_LEN + 1);
+    assert!(role_ledger_key(&long).is_err());
+    assert!(function_ledger_key("").is_err());
+}
+
+#[test]
+fn schema_range_sweep_covers_functions_triggers_and_policies() {
+    let (_d, s) = open("oid-ddl-to-range");
+    prefetch_oid_headroom(&s, A, 8).expect("prefetch");
+    let _g = arm_oid_ddl_scope(&s, A);
+    let w = s.begin_write_txn().expect("txn");
+    for (k, key) in [
+        (OidObjectKind::Function, "#1.f"),
+        (OidObjectKind::Trigger, "#1.t/tg"),
+        (OidObjectKind::Policy, "#1.t/p"),
+        (OidObjectKind::Policy, "#2.t/p"),
+    ] {
+        register_tenant_object_in_txn(&w, A, k, key).expect("create");
+    }
+    forget_schema_objects_in_txn(&w, 1, false).expect("forget");
+    crate::recovery::commit_boundary::commit(w).expect("commit");
+    assert_eq!(lookup(&s, OidObjectKind::Function, "#1.f"), None);
+    assert_eq!(lookup(&s, OidObjectKind::Trigger, "#1.t/tg"), None);
+    assert_eq!(lookup(&s, OidObjectKind::Policy, "#1.t/p"), None);
+    assert!(lookup(&s, OidObjectKind::Policy, "#2.t/p").is_some());
+}

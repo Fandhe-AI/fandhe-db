@@ -702,6 +702,12 @@ pub(crate) fn create_role_in_txn(
     // 認証前にテナントを解決する対応表は、ロールと同じ txn で常に最新へ保つ（Issue #2233・J3）。
     let identifier = login_identifier_for(tenant, &def.name)?;
     register_login_in_txn(write_txn, &identifier, tenant, id)?;
+    super::oid_ddl::register_tenant_object_in_txn(
+        write_txn,
+        tenant,
+        super::oid_ledger::OidObjectKind::Role,
+        &super::oid_ddl::role_ledger_key(&def.name)?,
+    )?;
     Ok(id)
 }
 
@@ -762,6 +768,12 @@ pub(crate) fn remove_role_in_txn(
     }
     // 対応表の登録も同じ txn で解除する（削除後の認証は不在と同じ経路になる。Issue #2233・J3）。
     remove_login_in_txn(write_txn, &login_identifier_for(tenant, name)?)?;
+    super::oid_ddl::forget_tenant_object_in_txn(
+        write_txn,
+        tenant,
+        super::oid_ledger::OidObjectKind::Role,
+        &super::oid_ddl::role_ledger_key(name)?,
+    )?;
     Ok(true)
 }
 
@@ -1074,6 +1086,13 @@ pub(crate) fn rename_role_in_txn(
         &login_identifier_for(tenant, new_name)?,
         tenant,
         role_id,
+    )?;
+    super::oid_ddl::move_tenant_object_in_txn(
+        write_txn,
+        tenant,
+        super::oid_ledger::OidObjectKind::Role,
+        &super::oid_ddl::role_ledger_key(old_name)?,
+        &super::oid_ddl::role_ledger_key(new_name)?,
     )?;
     Ok(())
 }

@@ -2026,16 +2026,17 @@ mod orphan_sites {
         run("CREATE INDEX tt_n ON s1.tt (n)");
         let before = snapshot_committed(&core);
         for section in ["oid_ledger_forward", "oid_ledger_reverse"] {
-            assert_eq!(before[section].len(), 3, "{section}: table, index, serial");
+            // setup のロール・ポリシー等の行と、表・索引・SERIAL の行。
+            assert_eq!(before[section].len(), 7, "{section}");
         }
         let (fired, after) =
             fired_sites_leaving_catalog(&core, "ALTER TABLE s1.tt SET SCHEMA s2", &before);
         for site in ["schema_alive_scan_1", "set_schema_scan_1", "ddl_final"] {
             assert!(fired.contains(site), "{site}: {fired:?}");
         }
-        // 完走時は 3 行とも同じ件数のまま、キーだけが付け替わる。
+        // 完走時は 全行が同じ件数のまま、キーだけが付け替わる。
         for section in ["oid_ledger_forward", "oid_ledger_reverse"] {
-            assert_eq!(after[section].len(), 3, "{section}");
+            assert_eq!(after[section].len(), 7, "{section}");
             assert_ne!(after[section], before[section], "{section}");
         }
         // 中断の後も元の SCHEMA に残り、移せる（毎回 ROLLBACK 済み）。
