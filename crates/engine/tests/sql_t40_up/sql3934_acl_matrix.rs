@@ -237,15 +237,13 @@ fn after_owned_schema_ddl_the_closure_precedes_the_privilege_gate() {
         format!("{AFTER_SCHEMA_DDL} [Failed]")
     );
     assert_eq!(msg(&run(&core, who, stage, "dst", true)), AFTER_SCHEMA_DDL);
-    // SCHEMA 配下は簡易クエリでは権限検査が先（`42501`）、拡張クエリでは閉鎖が先。どちらも名前を含まない。
+    // SCHEMA 配下は簡易・拡張とも権限検査が先（`42501`。Issue #4343 で拡張クエリも ACL を共有 write txn で判定する）。
+    // どちらも名前を含まない。
     assert_eq!(
         run(&core, who, stage, "s.dst", false),
         format!("{DENIED} [Failed]")
     );
-    assert_eq!(
-        msg(&run(&core, who, stage, "s.dst", true)),
-        AFTER_SCHEMA_DDL
-    );
+    assert_eq!(msg(&run(&core, who, stage, "s.dst", true)), DENIED);
     for ext in [false, true] {
         assert_eq!(
             msg(&run(&core, who, stage, "nos.dst", ext)),

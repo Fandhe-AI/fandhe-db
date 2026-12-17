@@ -159,7 +159,7 @@ impl EngineCore {
     /// `schema_txn` が `None` なら確定済みカタログ、`Some` なら DDL を積んだ Tx の共有 write txn（Issue #3778。
     /// SQL-80・SQL-79・SQL-75 のポインタ）。後者の束縛は `execute_merge_in_txn` と同じ [`Self::bind_merge_stmt_in_writer`]
     /// なので、計画は実行器と一致する。write txn の `snapshot()` は `None` のため世代キャッシュには載らない（V4）。
-    /// 元が部分クエリの形は実行せず、固定の分類行（`source_kind: subquery`）にする（write txn 経路では拒否。受け皿は #3533）。
+    /// 元が部分クエリの形は実行せず、固定の分類行（`source_kind: subquery`）にする（両経路で同じ木）。
     pub(super) fn merge_explain_outcome(
         &self,
         session: &SessionState,
@@ -179,23 +179,7 @@ impl EngineCore {
                 self.merge_explain_tree_from(&read_txn, session, stmt, &bound, &schemas)
             }
             Some(w) => {
-                // 多重防御: 入口の許可リストは部分クエリの元を閉じている。万一到達しても fail-closed。
-                if matches!(stmt.source, MergeSource::Subquery { .. }) {
-                    return Err(SqlSurfaceError::transaction_feature_not_supported(
-                        "this statement is not supported after DDL inside a transaction block yet",
-                    ));
-                }
                 let (bound, schemas) = self.bind_merge_stmt_in_writer(session, w, stmt, &[])?;
-                // 多重防御: EXPLAIN 系のビュー元・ビュー対象は入口（解析の段）で閉じている。束縛後にも固定文言で閉じる
-                // （受け皿は #3533）。
-                if schemas.source_view.is_some() {
-                    return Err(crate::catalog::view_read_after_ddl_unsupported());
-                }
-                if schemas.target_view.is_some() {
-                    return Err(SqlSurfaceError::transaction_feature_not_supported(
-                        "this statement is not supported after DDL inside a transaction block yet",
-                    ));
-                }
                 self.merge_explain_tree_from(w, session, stmt, &bound, &schemas)
             }
         }

@@ -121,12 +121,12 @@ RLS-7 の暗黙適用がそのまま効く。カーソルは接続ごとの `Ses
   | `NO SCROLL`・指定なし | 受理。逆方向の取得は `55000`（`cursor can only scan forward`） |
   | `INSENSITIVE`・`ASENSITIVE`・`WITHOUT HOLD` | 受理して何もしない（もともと INSENSITIVE） |
   | 同じ修飾語の重複 | 受理（冪等。PG と同じ） |
-  | `WITH HOLD` | `0A000`（受け皿 #3340。黙って無視して受理する経路は作らない。方式は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)） |
+  | `WITH HOLD` | 受理（#4408。寿命・上限・再検査・解放は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)。一時表を含む形と行ロック句との併用は拒否のまま） |
   | `BINARY` | `0A000`（意図した拒否。カーソルの行の出力形式は Bind の format code に従う既存の経路しか無い） |
   | `SCROLL` と `NO SCROLL`、`INSENSITIVE` と `ASENSITIVE` の併記 | `42601` |
   | 未知の語・`NO` の後に `SCROLL` が無い・`CURSOR` の後の修飾語・`CURSOR` より前の `WITH HOLD`・`HOLD` の欠落／重複／相反 | `42601` |
 
-  判定順は 修飾語・hold の構文（`42601`）→ 内側 SELECT の構造検証 → `WITH HOLD`／`BINARY` の `0A000`
+  判定順は 修飾語・hold の構文（`42601`）→ 内側 SELECT の構造検証 → `BINARY` の `0A000`
   （構文が壊れた文は常に構文エラー）。`0A000` は構文解析段で返るため、Tx 内では `Failed` になる。
   **意図した PG17 との差**: (1) 指定なしは `NO SCROLL` と同じで、PG が計画により許す逆方向を許さない。
   (2) 矛盾指定は PG17 17.11 の実測で `42P11`（invalid_cursor_definition）だが、ErrorClass を新設せず
@@ -194,10 +194,9 @@ RLS-7 の暗黙適用がそのまま効く。カーソルは接続ごとの `Ses
   受理し、カーソルが無ければ `34000`（`FETCH FROM in`。従来から受理していた形の互換維持。PG17 は
   `42601`。`INTENDED_DIFFERENCES` に固定）。カーソル名は識別子契約に従い予約語の綴り
   （`FETCH FROM group` 等）も `34000` 等で扱う（PG17 は `42601`）。
-- **`CLOSE`**: 受理するのは `CLOSE <name>` のみ。`CLOSE ALL` は明示的に
-  拒否する（`ALL` 自体は識別子として妥当な形のため、拒否しないと「たまたま
-  `ALL` という名前のカーソルが存在する場合にだけ動く曖昧な構文」になって
-  しまう）。試験用の入口（`accept_with_hold_cursors_for_tests`）で開けた engine は `CLOSE ALL` も受理する。本番での開放は #4408
+- **`CLOSE`**: `CLOSE <name>` と `CLOSE ALL` を受理する（#4408 で開放）。`CLOSE ALL` は Tx 登録簿と
+  held 登録簿の全カーソルを閉じ、タグは `CLOSE CURSOR`。`ALL` という名前のカーソルは作れず（曖昧な構文を避ける）、
+  引用付きの `"ALL"` も字句解析後は区別できないため `CLOSE ALL` と読む
   （[sql-cursor-with-hold.md](sql-cursor-with-hold.md) の「実装記録（#4406）」）。
 - **カーソル名**: `catalog::validate_identifier`（テーブル名・列名と同じ
   `[A-Za-z_][A-Za-z0-9_]*`・63 バイト以下）で検証する。テーブル名・列名と
@@ -409,7 +408,7 @@ NO SCROLL でも受理し、タグは行の上なら `MOVE 1`・それ以外は 
 | 指定なしのカーソルの逆方向 | 計画次第で許す | NO SCROLL と同じ（`55000`） | 計画に依存しない決定的な挙動にする |
 | `SCROLL` と `NO SCROLL`・`INSENSITIVE` と `ASENSITIVE` の併記 | `42P11` | `42601` | ErrorClass を新設しない |
 | 同名カーソルの再 `DECLARE` | `42P03` | `22000` | 既存の契約 |
-| `WITH HOLD` | 受理 | `0A000` | 受け皿 #3340（方式は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)） |
+| `WITH HOLD` | 受理 | 受理（持ち越し後に参照先の定義が変われば `55000` で閉じる） | PG17 は持ち越した行を返し続ける。権限・可視性・定義の再検査で閉じる（方式は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)） |
 | `BINARY` | 受理 | `0A000` | 意図した拒否（上記） |
 | カーソル自身の実行が `55000` で失敗した後の `ROLLBACK TO` | そのカーソルは使えなくなる（以降 `55000`） | 位置を保って使い続けられる | 既存の契約（SQL-69 (5)・WIRE-27 (2) のポインタ先）を維持。PG17 に合わせるかは spec 側の判断事項 |
 
@@ -418,8 +417,7 @@ NO SCROLL でも受理し、タグは行の上なら `MOVE 1`・それ以外は 
 
 ## 対象外・申し送り
 
-- `WITH HOLD`（#3339・#3340。寿命・メモリ上限・可視性・解放の方式は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)。Issue #3338）／`CLOSE ALL`／
-  PL/pgSQL 本体内の `MOVE`（範囲外語として `0A000` のまま）。
+- PL/pgSQL 本体内の `MOVE`（範囲外語として `0A000` のまま）。
 - ベクトル順位付けの `SELECT`（SQL-1〜4）のカーソル化（WIRE-15 の対象外）。
 - 主クエリが tail CTE（本文に `ORDER BY`／`LIMIT`／`OFFSET`）を直接読む単一表の `DECLARE`・
   `WITH RECURSIVE`・FROM の派生表・明示 `MATERIALIZED` の具体化経路（カーソルにバイト上限付きの

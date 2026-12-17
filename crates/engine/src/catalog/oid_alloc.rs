@@ -15,6 +15,9 @@
 //!
 //! fail-closed: 行の復号に失敗したら払い出さず `CorruptSchema` 相当の内部エラー。レプリカ・一時 DB は拒否する（R6）。
 //! エラー文言にスコープ・OID の値を含めない。DDL への結線は `oid_ddl`（#4376）が行う。
+//!
+//! 復元・昇格の後（#4382）: [`super::oid_floor`] の印がある間は全スコープで一様に `Suspended`。判定は
+//! スコープの読み書きより前で、表も要求量も残さない。下限は、スコープの行を初めて読むとき開始位置へ反映する。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -25,6 +28,7 @@ use crate::sql::allowlist::SqlSurfaceError;
 use crate::storage::change_log::CaptureWriteTxn as _;
 use crate::storage::{Storage, StorageError};
 
+use super::oid_floor::{self, FloorState};
 use super::oid_ledger::{TENANT_OID_MAX, TENANT_OID_MIN};
 use super::role::validate_tenant;
 
@@ -66,6 +70,8 @@ pub(crate) enum OidAllocError {
     LockNotAvailable,
     /// スコープ名・要求個数が不正。
     Invalid,
+    /// 復元・昇格の後で、下限が与えられるまで払い出しを止めている（`55000`）。
+    Suspended,
     /// 保存先の読み書きの失敗（固定文言）。
     Storage,
     /// 行が復号できない・不変条件を満たさない。
@@ -95,6 +101,7 @@ impl From<OidAllocError> for SqlSurfaceError {
                 SqlSurfaceError::payload_too_large(OID_TXN_HEADROOM_EXCEEDED)
             }
             OidAllocError::ReadOnly => SqlSurfaceError::ReadOnlySqlTransaction,
+            OidAllocError::Suspended => SqlSurfaceError::ObjectIdentifierAllocationSuspended,
             OidAllocError::LockNotAvailable => SqlSurfaceError::LockNotAvailable,
             OidAllocError::Unavailable => internal("object identifier allocation unavailable"),
             OidAllocError::Invalid => internal("invalid object identifier request"),
@@ -162,9 +169,23 @@ impl ScopeState {
 #[derive(Debug, Default)]
 pub(crate) struct OidAllocator {
     scopes: Mutex<HashMap<Box<str>, ScopeState>>,
+    /// 印と下限の遅延読み込みのキャッシュ。変わるのは復元・昇格・管理経路だけで、いずれも `&mut Storage`
+    /// か別プロセスの操作のため、稼働中は古くならない（変えた側が払い出し器ごと作り直す）。
+    floor: Mutex<Option<FloorState>>,
 }
 
 impl OidAllocator {
+    /// 印と下限を返す。壊れた行はキャッシュせず、毎回 `Corrupt`。
+    fn floor_state(&self, storage: &Storage) -> Result<FloorState, OidAllocError> {
+        let mut cached = self.floor.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = *cached {
+            return Ok(st);
+        }
+        let st = oid_floor::read_state(storage.db()).map_err(|_| OidAllocError::Corrupt)?;
+        *cached = Some(st);
+        Ok(st)
+    }
+
     fn snapshot(&self, scope: &str) -> Option<ScopeState> {
         let map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
         map.get(scope).copied()
@@ -206,7 +227,7 @@ fn encode_row(next: u32, ceiling: u32) -> [u8; ROW_LEN] {
 }
 
 /// 版・長さ・範囲・`next <= ceiling` を検証して `(next, ceiling)` を返す。
-fn decode_row(bytes: &[u8]) -> Result<(u32, u32), OidAllocError> {
+pub(super) fn decode_row(bytes: &[u8]) -> Result<(u32, u32), OidAllocError> {
     if bytes.len() != ROW_LEN || bytes.first() != Some(&VERSION) {
         return Err(OidAllocError::Corrupt);
     }
@@ -225,14 +246,21 @@ fn decode_row(bytes: &[u8]) -> Result<(u32, u32), OidAllocError> {
     Ok((next, ceiling))
 }
 
-fn check_context(storage: &Storage, scope: &str) -> Result<(), OidAllocError> {
+/// 文脈を検査し、開始位置の下限を返す。停止中の判定はスコープの検証・読み書きより前に置き、
+/// 結果が他テナントの状態に依らないようにする。
+fn check_context(storage: &Storage, scope: &str) -> Result<u32, OidAllocError> {
     if storage.is_read_replica() {
         return Err(OidAllocError::ReadOnly);
     }
     if storage.is_temp_scoped() {
         return Err(OidAllocError::Unavailable);
     }
-    validate_tenant(scope).map_err(|_| OidAllocError::Invalid)
+    let floor = storage.oid_allocator().floor_state(storage)?;
+    if floor.suspended {
+        return Err(OidAllocError::Suspended);
+    }
+    validate_tenant(scope).map_err(|_| OidAllocError::Invalid)?;
+    Ok(floor.floor)
 }
 
 /// `scope` が `want` 個を超過なく払い出せるよう、先取りの上限を永続化する。
@@ -245,7 +273,7 @@ pub(crate) fn ensure_oid_headroom(
     scope: &str,
     want: u32,
 ) -> Result<(), OidAllocError> {
-    check_context(storage, scope)?;
+    let floor = check_context(storage, scope)?;
     if want == 0 || want > MAX_OIDS_PER_CALL {
         return Err(OidAllocError::Invalid);
     }
@@ -271,11 +299,11 @@ pub(crate) fn ensure_oid_headroom(
                 Some(v) => Some(decode_row(v.value())?),
                 None => None,
             };
-            if let Some((_, ceiling)) = persisted {
-                // 行の上限未満は前のプロセスが払い出した可能性があるため使わない。
-                st.next = ceiling;
-                st.ceiling = ceiling;
-            }
+            // 行の上限未満は前のプロセスが払い出した可能性があるため使わない。行が無いスコープにも
+            // 下限を適用する（復元元で復元点の後に初めて払い出した値を再利用しないため）。
+            let start = persisted.map_or(TENANT_OID_MIN, |(_, c)| c).max(floor);
+            st.next = start;
+            st.ceiling = start;
             st.loaded = true;
         }
         // 範囲の残りを超える過去の要求量は満たせないため捨てる（残りで払い出せる要求まで詰まらせない）。

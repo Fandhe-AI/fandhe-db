@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `DECLARE ... WITH HOLD` と `CLOSE ALL` を既定で受理するようにした（従来は `0A000`／`42601`。Issue #4408・WIRE-27 ポインタ。判断は [sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)）。`BINARY`・一時表を含む形・行ロック句つきは拒否のまま。
+  BREAKING CHANGE: `EngineCore::accept_with_hold_cursors_for_tests`（`#[doc(hidden)]`）を削除した。
 - `ALTER TABLE ... ADD COLUMN` の SERIAL 系（SMALLSERIAL・SERIAL・BIGSERIAL）と IDENTITY 列を受理した（Tx 内・autocommit・複数アクションのすべて。Issue #3605・SQL-80・TABLE-24・TABLE-5 ポインタ。判断は [explicit-transaction.md](docs/design/explicit-transaction.md) の「#3605 の実装記録」節）。暗黙 SEQUENCE の作成・列の追加・既存行への採番の埋め戻し（テナントごとに START から）を 1 つの write txn で行う。
   BREAKING CHANGE: `sql::allowlist::ValidatedAlterTableAddColumn` に公開フィールド `serial`・`identity` を追加した（構造体リテラルで生成する外部コードは追随が必要）。
 - `MERGE ... RETURNING` と `merge_action()` を実行するようにした（Issue #3356・SQL-79・SQL-53 ポインタ。判断は [sql-merge.md](docs/design/sql-merge.md) の §12）。INSERT・UPDATE は書いた後の値、DELETE は削除前の値を返し、元の列も返せる（BY SOURCE の行では NULL。裸の `*` は元の全列に続けて対象の全列）。コマンドタグは `RETURNING` の有無によらず `MERGE n`。**挙動の変更**: 従来固定文言の `0A000` だった `RETURNING` つきの MERGE が実行される。`merge_action()` を MERGE の `RETURNING` の外で使うと `42601`。該当トリガを持つ表との併用・式の内側の `merge_action()`・台帳記録は `0A000` のまま。

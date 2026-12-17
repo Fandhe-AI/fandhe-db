@@ -14,7 +14,7 @@
 
 ## 背景
 
-`DECLARE <name> CURSOR WITH HOLD FOR ...` は構文としては読めるが、固定文言の `0A000` で拒否している
+（ADR 起票時の状態。#4408 で開放済み）`DECLARE <name> CURSOR WITH HOLD FOR ...` は構文としては読めるが、固定文言の `0A000` で拒否していた
 （`sql::cursor::validate_declare_tokens`。判定順は [sql-cursor.md](sql-cursor.md) §4）。カーソルの実体
 （`sql::cursor::CursorRegistry`）は `sql::transaction::ActiveTxn` のフィールドで、トランザクションが終わると
 `ActiveTxn` ごと drop される。この構造のおかげで、次の 3 点が追加コードなしで成り立っている。
@@ -28,6 +28,8 @@
 可視性・解放の規則を決めておく必要がある。
 
 ## 現状（設計の根拠）
+
+この表は ADR 起票時の状態を示す。`WITH HOLD` の `0A000` と `CLOSE ALL` の拒否は #4408 で外した（実装記録を参照）。
 
 | 事項 | 現状 |
 | ---- | ---- |
@@ -192,7 +194,7 @@ D6 で個体を閉じるため、後続の取得は優先順位の行 5 に入�
 
 - (a) Sync を越えた名前付きの portal: メッセージの先頭の `purge_expired_portals` が破棄する（既存の挙動）
 - (b) 同じ Sync サイクルで Bind した portal（`survived_sync == false`）: `discard_retained_outside_generation` の対象外で、今の実装は Sync まで保持行を
-  残すため、そのままでは行 7 の `55000` になる。`34000` を返すには破棄（または閉鎖）の時点を動かす必要があり、**#3340 の要件**とする
+  残すため、そのままでは行 7 の `55000` になる。`34000` を返すため、Tx の終了後の最初のメッセージの前に保持行を捨てる（実装記録（#4409））
 
 実現の形は、「Tx の終了後の最初のメッセージの前に、世代が終わった `Suspended` の portal の保持行を捨てる（または束縛した個体を閉じる）。
 その要求は D6 の 1 か所（`PortalStore` の側）から出す」という不変条件だけを定め、具体の関数は #3340 が決める。`WITHOUT HOLD` の portal の
@@ -467,6 +469,7 @@ D6 で個体を閉じるため、後続の取得は優先順位の行 5 に入�
   パック済みの常駐量より概算が大きい。概算と実メモリの大小は列型と値で変わり、概算は常駐量の上限にも下限にもならない。
   **#3340 の受け入れ条件で、代表的な列型の組み合わせについて、保持中の常駐量と応答の生成時のピークを分けて実測し、概算との
   係数を記録する**
+  （実測と係数は下の「実測（#4411）」）
 - 課金値の合計の上限は、接続あたり 16 MiB × 同時接続数（既定 64・ハード上限 256）で最大 4 GiB。これは課金値の上限であって
   常駐量の上限ではなく、常駐量とピークの見積りは上の実測の係数で行う。中断 portal の上限
   （`MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`）とは別枠のまま。一時表（[temp-table.md](temp-table.md) の総バイト数の上限）と
@@ -481,6 +484,112 @@ D6 で個体を閉じるため、後続の取得は優先順位の行 5 に入�
   （`crates/wire-server/src/handshake.rs`）のローカル変数で、読み取りタイムアウトや切断で `Err` が返るとハンドラを抜けて drop される
   （同所のコメントは、未 commit の write txn の abort もこの drop に依ると明記している）。held 登録簿を `SessionTransaction` に
   置けば同じ drop で消える。コードを読んでの確認であり、#3340 の層 B テストで切断・タイムアウト後の解放を固定する
+
+### D5 の実測（#4411）: 持ち越したカーソルの常駐量と応答の生成時のピーク
+
+#### 測り方
+
+- 手段: 手動ベンチ `crates/wire-server/benches/held_cursor_memory_bench.rs`（`--features bench-internals`・`harness = false`・CI へは配線しない）。
+  Linux の `/proc/self/status` の `VmRSS`・`VmHWM` を読む。`FETCH` の前に `/proc/self/clear_refs` へ `5` を書いて `VmHWM` を現在の RSS へ戻す
+  （戻ったと確認できなければ `unavailable` とし、数値を出さない）。依存の追加も `unsafe` も無い
+- 経路: in-process のループバックサーバーへ生 TCP で接続し、簡易クエリで `BEGIN; DECLARE ... WITH HOLD ...; COMMIT` と
+  `FETCH ALL FROM <name>` を流す（実運用と同じ wire の入口。応答は `ResponseBuffer` の 1 MiB ごとの flush を経る）。
+  計測区間のクライアントは 64 KiB の再利用バッファで読み捨て、行ごとの確保をしない
+- 1 データ点 = 新しいプロセス 1 つ。表の作成とデータの投入は別の投入プロセスで行って終了させ、投入の確保が計測プロセスの allocator へ残らないようにした
+- 2 つを分けて測る
+  - **保持中の常駐量**: 同じ宣言を 2 本持ち越し、1 本目の後の RSS を R1a、2 本目の後を R1b、`DECLARE` の前（小さな読み取りの後）を R0 とする。
+    1 本目の増分 = R1a − R0、**定常の 1 本あたり = R1b − R1a**。1 本目は allocator の成長・一時領域の残り・redb のページキャッシュを含むので、
+    係数は定常の値で読む
+  - **応答の生成時のピーク**: R1b で `VmHWM` を戻し、`FETCH ALL FROM` の 1 本目を受信し終えた時点の `VmHWM` − R1b
+- 課金値: 測定の後に、同じ宣言を in-process の txn 経路（wire と同じ `execute_sql_in_txn`）で 2 本行い、
+  `SessionTransaction::cursor_charged_bytes`（`bench-internals` 限定・バイト合計だけを返す）の held 側を 2 で割る
+- 子には `MALLOC_MMAP_THRESHOLD_=1048576` を渡す。渡さないと、認証の Argon2id の大きな確保が解放後に heap へ残り（約 20 MiB）、
+  カーソルの確保がそこへ収まって定常の常駐量が過小に出た（`P1` で 1 MiB 未満）。この設定は本番の既定ではない
+- 回数: 各プロファイル 5 回（`BENCH_HELD_CURSOR_ROUNDS`）の中央値。5 回の最小〜最大の幅は 1 MiB 未満（定常の常駐量は全プロファイルで 5 回とも同値）
+- 環境: 12th Gen Intel Core i5-12400・Linux 7.0.0-48-generic・glibc 2.43 の malloc（システムの allocator）・rustc 1.100.0・release・2026-12-17。
+  専有環境ではない（他の作業と同居）
+
+#### プロファイルと選んだ理由
+
+課金値の式（`estimate_cell_bytes`）は値の長さの概算で、`Cell` 1 個の大きさ（64 バイト）・`ResultRow`（40 バイト）・確保単位を含まない。
+このため、係数が大きく振れると見込まれる軸（セル数が多く 1 セルが小さい／1 セルが大きい／パック済みの型）を代表させた。
+
+| プロファイル | 内容 | 見込み |
+| ------------ | ---- | ------ |
+| P1 | `BIGINT`・`INTEGER`・`DOUBLE PRECISION`・`TIMESTAMP` 各 4 列（`id` と合わせて 17 列） | セルが小さく、係数は大きい |
+| P2 | 短い `TEXT`（13 文字）8 列 | 同上（`String` の確保が加わる） |
+| P3 | 1 KiB の `TEXT` 1 列 | 中身が支配的で 1 に近い（対照） |
+| P4 | `BIT(4096)` 1 列 | 概算はビット数、実体はパック済みで 1 未満 |
+| P5 | `NULL` ばかり（201 列のうち 1 列だけ値を持つ） | セルが `Cell` 1 個分を占め、概算は 1 バイト。**最悪の係数の候補** |
+| P6 | `VECTOR(128)` | 本 DB の主用途。1 に近い |
+
+行数は「宣言が `54000` にならない範囲」で選んだ。`DECLARE` の内側の `SELECT` は、課金値とは別に行ごとの構造体の大きさ
+（列数 × 64 バイト + 40 バイト）と中身を 16 MiB の残りに対して数えるため（`sql/scan.rs` の `per_row_struct_bytes`）、
+セルが小さく列の多いプロファイルは課金値が 16 MiB に届く前に拒否される。結果の行数の上限は `ResultLimits::new(100_000)` に引き上げて測った（既定は 10,000）。
+
+#### 結果
+
+係数 = 実測 ÷ 課金値（1 本あたり）。MiB は 2^20 バイト。
+
+| プロファイル | 行数 | 列数 | 課金値 | 構造体の下限 | 定常の常駐量 | 係数 | 1 本目の増分 | 係数 | ピーク増分 | 係数 |
+| ------------ | ---: | ---: | -----: | -----------: | -----------: | ---: | -----------: | ---: | ---------: | ---: |
+| P1 固定長の数値 | 6,500 | 17 | 0.95 | 6.99 | 7.11 | 7.52 | 9.18 | 9.71 | 8.58 | 9.08 |
+| P2 短い文字列 | 10,000 | 9 | 1.83 | 5.87 | 8.48 | 4.62 | 11.39 | 6.21 | 9.82 | 5.36 |
+| P3 長い文字列 | 6,000 | 2 | 6.04 | 0.96 | 7.01 | 1.16 | 16.12 | 2.67 | 8.57 | 1.42 |
+| P4 `BIT(4096)` | 1,750 | 2 | 6.89 | 0.28 | 1.20 | 0.17 | 3.15 | 0.46 | 2.84 | 0.41 |
+| P5 `NULL` 主体 | 600 | 201 | 0.16 | 7.38 | 7.46 | 47.75 | 8.60 | 55.00 | 7.64 | 48.85 |
+| P6 `VECTOR(128)` | 11,000 | 2 | 5.71 | 1.76 | 7.47 | 1.31 | 14.77 | 2.59 | 8.95 | 1.57 |
+
+- 構造体の下限 = 行数 ×（`size_of::<ResultRow>()` + 列数 × `size_of::<Cell>()`）。中身（文字列・ベクトル・パック済みのビット）は含まない。
+  定常の常駐量は「構造体の下限 + 中身」と P1・P3・P5・P6 で 0.1〜0.2 MiB 以内に合う（P3 は 0.96 + 課金値の中身 ≒ 7.0）。実測が構造から読めることの確認に使った
+- ピーク増分は、定常の常駐量の 1.0〜1.2 倍（`FETCH` が行を複製するため）。P4 だけは 2.4 倍で、パック済みのビットを `FETCH` がテキストへ展開するため。wire のエンコードの上乗せは 1 MiB の応答バッファの範囲に収まる
+- 同じ表の最悪側を 16 本まで広げた点（P5 の 900 行 × 16 本、5 回）: 課金値は 1 本 0.22 MiB（合計 3.6 MiB。接続の上限 16 MiB の 22%）、
+  持ち越した後の増分は 179 MiB（R0 → 16 本目の後）、定常の 1 本あたり 11.15 MiB（係数 50.1）、`FETCH ALL` のピーク増分は 11.5 MiB
+
+#### 読み取れること
+
+- 課金値の係数は列型で 0.17〜50 に振れる。1 未満はパック済みの型（`BIT`）だけで、セルが小さく列の多い行は 5〜50 倍になる。
+  中身が支配的な行（長い文字列・ベクトル）は 1.2〜1.3 倍
+- 上限の側が課金値でなく生成予算で決まる: 係数が大きい行でも、1 本の `DECLARE` の構造体は生成予算（16 MiB から保持中の課金値を引いた残り）で止まる。
+  ただし生成予算は**保持中の課金値**しか引かないので、課金値が小さい行（P5）は 16 本とも 16 MiB 近くを使える。**接続あたりの常駐量は
+  課金値の 16 MiB でなく、最悪で 16 本 × 約 16 MiB ≒ 250 MiB 前後**になりうる（上の 179 MiB は 1 本 11 MiB の点の実測で、250 MiB は 16 MiB 近くまで寄せた場合の外挿。未実測）
+- 1 本目の増分は定常より大きい（P3 で 16.1 対 7.0）。allocator が一時領域を保持するため。他の接続の確保に再利用される余地があるが、RSS としては見える
+
+#### 限界
+
+- RSS はページ粒度（4 KiB）で、allocator の保持・断片化を含む。確保バイトの厳密な計測ではない。カウンティング allocator は `unsafe` が要るため採らなかった（要承認）
+- 定常の常駐量は 1 接続・1 スレッドの値。複数接続の arena の断片化は測っていない
+- 1 本目の増分には redb のページキャッシュが混ざる。`BENCH_HELD_CURSOR_WARMUP=count`（表全体を走査する集計を先に流す）は、走査の一時領域が残って
+  後の確保に再利用され、常駐量が過小に出たので既定にしなかった
+- 中断 portal の保持行（`MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`）は別枠の予算なので測っていない
+- 課金値を 16 MiB 近くまで寄せた点は P3・P4・P6 の 2 本合計だけ（12〜14 MiB）。P1・P2・P5 は生成予算が先に効くため 16 MiB に届かない（上の読み取り）
+- 手元の 1 環境の値で、`MALLOC_MMAP_THRESHOLD_` を渡した設定。本番の allocator の状態（認証後の保持など）では、常駐量はこれより小さく出うる
+
+### Q2 の再判断の材料（#4411。判断はオーナー待ち）
+
+Q2（保持時間・プロセス全体の常駐量の上限）の「決定」節の文言は変えない。再判断の材料だけをここに置く。
+
+| 項目 | 値 |
+| ---- | -- |
+| 課金値の上限（全接続） | 16 MiB × 64 = 1 GiB（既定）、16 MiB × 256 = 4 GiB（ハード上限） |
+| 課金値の係数（定常） | 0.17（`BIT`）〜 1.2（長い文字列）〜 7.5（固定長の数値）〜 50（`NULL` 主体） |
+| 接続あたりの常駐量（実測） | 代表的な行（係数 1.2〜1.3）で 20 MiB 前後、`NULL` 主体の 16 本で 179 MiB |
+| 接続あたりの常駐量（最悪の外挿） | 16 本 × 約 16 MiB ≒ 250 MiB 前後（課金値は 4 MiB 未満のまま） |
+| プロセス全体の常駐量（外挿） | 250 MiB × 64 ≒ 16 GiB（既定の同時接続）、× 256 ≒ 64 GiB（ハード上限）。接続数 × 接続あたりの掛け算で、同時に最悪の行を持つ接続がそろった場合 |
+| 応答の生成時のピーク | 1 本の `FETCH ALL` で定常の常駐量の 1.0〜1.2 倍（`BIT` は 2.4 倍。最大で約 12 MiB）。同時に `FETCH ALL` する接続数に比例 |
+
+- 課金値の上限（1〜4 GiB）は、常駐量の上限として使えない。係数が最大で約 50 倍になりうるうえ、生成予算が保持中の課金値しか引かないため、
+  課金値が小さい行は 16 本とも大きく持てる
+- 選択肢（Q2 の「決定」節の候補に加えて、実測から出た 1 件を足す）
+  1. 上限を設けない（現状）。接続数の上限だけで抑える。最悪の外挿が数十 GiB になるため、メモリの小さい環境では OOM になりうる
+  2. 持ち越したカーソルの無操作の時間の上限。保持時間は抑えるが、要求を送り続ける接続の常駐量は抑えられず、上の最悪値は変わらない
+  3. プロセス全体の合計の上限（超過は `DECLARE` の `54000`）。常駐量の見積り（課金値でなく構造体を含む値）で数える必要がある
+  4. 課金式の補正（実測から出た候補）。`estimate_cell_bytes` が 1 セルあたり `size_of::<Cell>()` 以上を課金するようにすれば、
+     接続あたり 16 MiB が常駐量の上限にほぼ一致し（係数が 1 前後になる）、3 の合計の上限も課金値のままで足りる。
+     既存の課金値の上限（16 MiB）の意味が変わり、`DECLARE` が拒否される行数が減る点は互換性の判断が要る
+- 実測から見た推奨（案）: 1 だけでは足りない。4 を先に入れて課金値を常駐量に近づけ、そのうえで 3 を課金値の合計で設けるのが、
+  追加の見積りの式を持たずに済む。2 は 3 の代わりにならない。**採否はオーナーが決める**。要と判断された場合は、承認を経て Issue を起票する
+  （「新規の候補」節の「プロセス全体の常駐量の上限・保持時間の上限」と同じ受け皿）
 
 ### D6. 失敗した取得の扱い
 
@@ -830,7 +939,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 暗黙 Tx: 書き込みが最後の文以外にある複数文メッセージの `DECLARE` は暗黙の `Active` の中で走るため、`commit_implicit` も移動の対象にした。書き込みを含まない複数文は文ごとに `Idle` の経路を通る
 - 振り分け: `Active` の `FETCH`／`MOVE`／`CLOSE` は Tx 登録簿に名前があればそちら、無ければ held 登録簿を引く（`34000` を受けてから回さないので `55000`・`54000` を握りつぶさない）。`Idle` は held 登録簿だけ。Tx 外の `DECLARE ... WITH HOLD` は確定状態で行を確定して held 登録簿へ入れる
 - 本数・バイト数の上限の合算は #4400 で実装（次の節）
-- 受理の入口: 既定は `0A000`。開けるのは `#[doc(hidden)]` の `EngineCore::accept_with_hold_cursors_for_tests` だけで、インスタンス単位。SQL・wire・CLI・環境変数・feature からは開けない。本番での開放は #4408 で行い、この入口は取り除く
+- 受理の入口: 当時は `#[doc(hidden)]` の `EngineCore::accept_with_hold_cursors_for_tests` だけで開けた（既定は `0A000`）。#4408 で取り除いた
 - `cursor_id`・`cursor_columns`（wire の portal 束縛）は #4405 まで Tx 登録簿だけを見る。held 登録簿の個体への拡張クエリの `FETCH` は `34000` のまま（fail-closed）
 
 ## 実装記録（#4400: 本数・バイト数の上限の合算）
@@ -896,7 +1005,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 ## 実装記録（#4406: `CLOSE ALL`）
 
 - 構造: `CursorStatement::CloseAll`（公開 enum への variant 追加。BREAKING CHANGE）・`validate_close_tokens(tokens, accept_close_all)`・`CursorRegistry::close_all`（本数と課金を 0 に戻す）・`SessionTransaction::close_all_cursors`（`Active` は両登録簿、`Idle` は held 登録簿。それ以外の状態は `internal_error` で閉じない）。タグは `SqlOutcome::CloseCursor` で件数は返さない
-- 受理の入口: `WITH HOLD` と同じ `with_hold_cursors_accepted`（試験用の入口 `accept_with_hold_cursors_for_tests`）で開く。既定は従来どおり `42601`。D3 が両者の同時の開放を定めているため新しいフラグは作らず、#4408 が入口を取り除けば同時に開く
+- 受理の入口: `WITH HOLD` と同じ `with_hold_cursors_accepted`（試験用の入口 `accept_with_hold_cursors_for_tests`）で開く。当時の既定は `42601`。D3 が両者の同時の開放を定めているため新しいフラグは作らず、#4408 が入口を取り除いて同時に開いた
 - ロールの照合も D4 の再検査も掛けない（ロールに関わらず全て閉じる）。`ROLLBACK`・`ROLLBACK TO` で戻らない
 - 優先順位の行 1〜4 は既存の parse 前の判定で効く（`Failed` は `25P02`・期限切れの最初の文は `54000`・文数と持続時間の上限）。カーソルは閉じない
 - Tx 文脈の無い入口（`dump_restore` の SQL 実行・HTTP の DDL）は `Close` と同じ固定の `34000`。登録簿が見えないため、成功を装わない
@@ -912,8 +1021,57 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - Describe(Statement): 失敗済みの Tx の `FETCH` を、照会より前に `25P02` で拒否する（候補。直す箇所は D2 の未決事項）
 - 生きた portal が失敗済みの Tx に残る経路: Sync を挟まずに Bind した名前付き portal の後に、簡易クエリのエラーまたは期限切れで失敗した場合
 - 試験: `tests/wire_proto/wire27_with_hold_portal_binding.rs`（`failed_tx_*`・簡易クエリと拡張クエリの両方で `ROLLBACK` 後に同じ位置から再開）・`tests/wire27_with_hold_failed_describe_expiry.rs`（実時間に依存するため単独）
-- 受理は閉じたまま（試験は `accept_with_hold_cursors_for_tests`）
+- 受理は当時閉じたまま（#4408 で開放）
 - 対象外: PG17 の実測（#3341）、本番での受理の開放（#4408）、優先順位の結線（#4410）
+
+## 実装記録（#4408: 受理の開放）
+
+- 変更: 試験用の入口 `accept_with_hold_cursors_for_tests` とフラグ `with_hold_cursors_accepted` を取り除いた（BREAKING CHANGE）。`validate_declare_tokens`・`validate_close_tokens` は引数を持たず、`WITH HOLD` と `CLOSE ALL` を常に受理する。CLI・環境変数・feature で閉じ直す経路は作らない
+- 既定で受理する形: Tx の外・中の `DECLARE ... WITH HOLD`（末尾 `;` 付きの単独送信を含む）と COMMIT 後の `FETCH`、`CLOSE ALL`
+- 拒否のまま固定した形: `BINARY`（`0A000`。`WITH HOLD` との併用も）、一時表を含む宣言（`0A000`）、行ロック句つき（`42601`。`DECLARE` の内側は行ロックの解析対象外で、構造検証の段で拒否）。Tx 文脈の無い入口の `DECLARE` は `25P01`・`CLOSE ALL` は `34000` のまま
+- 試験: `tests/sql_named/sql_cursor_with_hold.rs`・`sql_cursor_close_all.rs`・`sql_cursor_pg17_parity.rs`・`sql_cursor.rs`、`sql/cursor.rs` の単体、`tests/wire_proto/wire15_cursor.rs`
+- 対象外: 応答の優先順位の結線と同じ Sync サイクルの portal の破棄（#4409・#4410）、常駐量の実測とプーラー向けの文書（#4411・#4412）、網羅試験・越境試験・PG17 の実測（#3341）、`DISCARD ALL`（#3545）
+
+## 実装記録（#4409: 同じ Sync サイクルの中断 portal の保持行の破棄）
+
+- 入口: `PortalStore::expire_unsent_rows_of_ended_txn`。`purge_expired_portals` が、Sync を越えた portal の既存の失効の後に `in_transaction_generation()` を渡して呼ぶ（呼び出しは `post_auth_loop` の先頭の 1 か所のまま）
+- 対象: `survived_sync == false`・`WITH HOLD` 束縛・保持行あり・束縛時の世代が現在の Tx の世代と異なる portal。`set_state` で新しい終端状態 `PortalState::Expired` へ移し、個体の閉鎖は `set_state` が行う（portal は消さない）
+- 判定に `active_generation` を使わない理由: 復帰できるエラーの間は `None` になり、`ROLLBACK TO` で再開できる portal まで捨てるため。`Idle` で束縛した portal は終わった Tx が無いので対象外
+- Execute: `Expired` の portal は束縛の照合に依らず `34000` で拒否し `Failed` へ移す（`UnknownPortal`・`PortalFailed` の `08P01` にしない）。2 回目は既存どおり `PortalFailed`
+- `WITHOUT HOLD` と `FETCH` 以外の portal: 対象外で挙動は変わらない（`wire15_cursor_portal_binding` の既存試験が無変更で通ることで確認）
+- 対応しない: 同じ `'Q'` の中の `COMMIT; FETCH ...` は `55000` のまま。パージはメッセージの先頭でしか走らず、`55000` は位置を動かさないので未受信の行を飛ばさない（fail-closed）
+- 試験: `extended_query.rs` の単体と構造試験、`tests/wire_proto/wire27_with_hold_portal_release.rs`。`state=may_be_committed` 経路と遅延 FK の `23503` の結合試験は未整備（#3341 で扱う）
+- 対象外: 優先順位の 1 か所での結線（#4410）、網羅試験・越境試験・PG17 の実測（#3341）
+
+### 実装記録（#4410）
+
+- 結線点: `crates/engine/src/core/cursor_precedence.rs`。行 5（個体の照合）→ 表の外の `0A000`（DDL 後の版照合）→ 行 6（D4 の再検査）→ 行 7（登録簿）を `EngineCore::apply_cursor_precedence` が表の順に適用する。SQL の `FETCH`／`MOVE`／`CLOSE <name>`／`CLOSE ALL` と wire の確認（`check_cursor_operation_in_txn`: Bind・Describe(Statement／Portal)・再開）はここだけを通る
+- 適用範囲（`CursorOperation::last_row`）: `CLOSE ALL` は行 4、`CLOSE <name>`・Bind は行 5、Describe は行 6、`FETCH`／`MOVE`・再開は行 7（再開は自分の portal なので行 7 は対象外）
+- 行 1〜4・8 の判定箇所（`PrecedenceRow` の doc にも記す）: 行 1・2 は SQL の parse 前判定・wire の先頭の `Failed` ゲート、行 3 は parse、行 4 は `execute_parsed_in_txn_inner` の `check_and_register_statement`、行 8 は wire の応答経路（`close_moved`・`set_state`）。再開は新しい文ではないので行 4 は掛けない
+- 表の外の既存ゲート: `0A000` は行 5 の後・行 6 の前（`CLOSE` には掛けない）。#1967 の読み取り権限ゲートは最初の Execute では engine の実行の前に走るが、`FETCH` の portal は表を参照せず判定が通る前提で位置を動かさない。再開では行 6 の後
+- 削除した公開関数（BREAKING）: `EngineCore::check_cursor_caller_in_txn`・`recheck_cursor_before_use_in_txn`。置き換え先は `check_cursor_operation_in_txn(ctx, session, txn, CursorCheck, &CursorTarget)`
+- 最初の Execute の順序の是正: wire の事前の照合・再検査をやめ、`BoundCursorScope` で portal の束縛の期待値を engine の `FETCH` へ渡す。行 4 の `54000` が個体の入れ替わり・`REVOKE`・ロールの不一致より先に効き、個体は閉じない。束縛が無い `FETCH` は従来どおり `34000`
+- 記録の無い held 個体: Bind は `55000` で閉じない。`CLOSE` は素通しで閉じる。それ以外は行 6 の `55000` で閉じる（`Active` の `FETCH`／`MOVE` の扱いを `Idle` と揃えた）
+- `57014`: 再検査の呼び出し先に確認点が無い（#4402）ため置かない。見つかれば行 6 と行 7 の間へ足す
+- 行 7 の `ALL` の `54000` は、SQL では `DECLARE` の時点で行集合が `max_result_rows` で切られ到達できない。`#[cfg(test)]` のフックで `FETCH` の上限だけを下げ、engine の単体で固定した（savepoint があれば復帰でき、`MOVE ALL` は対象外）
+- テスト: `core/cursor_precedence.rs`（構造・適用範囲・行 7）、`tests/sql_named/sql_cursor_precedence.rs`、`tests/sql4410_cursor_precedence_expiry.rs`、`tests/wire_proto/wire27_cursor_precedence.rs`、`extended_query.rs` の構造試験
+- 対象外: 解放の各出来事の網羅試験・越境試験・PG17 の実測（#3341）。Describe(Statement) の失敗済み Tx の扱いは未決のまま挙動を変えない
+
+## 実装記録（#4411: 持ち越したカーソルの常駐量と応答の生成時のピークの実測）
+
+- 追加: 手動ベンチ `held_cursor_memory_bench`（`crates/wire-server/benches/`。`harness = false`・`test = false`・`required-features = ["bench-internals"]`）。
+  wire-server の `[features]` に `bench-internals = ["engine/bench-internals"]` を足した（転送だけで依存は増えない）。既定ビルドではベンチもアクセサも現れない
+- engine: `SessionTransaction::cursor_charged_bytes`（`bench-internals` 限定・読み取り専用）。返すのは Tx 登録簿と held 登録簿の課金済みバイト数の合計だけで、
+  行・テナント・カーソル名は返さない。RLS・権限・fail-closed の経路には触れない
+- production の挙動・上限（16 本・16 MiB・結果行数・応答バッファ 1 MiB）は変えていない
+- 結果: 上の「D5 の実測（#4411）」と「Q2 の再判断の材料」。Q2 の決定は変えず、プロセス全体の上限の要否はオーナーへ報告する
+- 対象外: プロセス全体の常駐量・保持時間の上限の実装と課金式の補正（オーナーの Q2 の再判断待ち。要と判断されたら承認を経て起票する。「新規の候補」節）
+
+## 実装記録（#4412: プーラーの利用条件の利用者向け文書）
+
+- `README.md` の「持ち越したカーソル（WITH HOLD）とコネクションプーラーの利用条件」に、D3 の利用条件（`ROLLBACK` 先行 → 既存の初期化 → `CLOSE ALL` の成功確認・失敗した接続の破棄・`DISCARD ALL`（#3545）まで接続を破棄する既定）を書いた。`CLOSE ALL` はリセット文の代わりにしない
+- 試験 `tests/wire_proto/wire27_with_hold_pooler_reset.rs`: 手順の後の `34000`、`Failed` の中の `CLOSE ALL` が `25P02`・`ROLLBACK` では持ち越しが残ること、`CLOSE ALL` を欠く対照、同じロールの新規接続からの `34000`
+- エンジン・wire の挙動の変更なし。対象外: `DISCARD ALL`（#3545）・網羅試験・PG17 の実測（#3341）
 
 ## 判断記録
 

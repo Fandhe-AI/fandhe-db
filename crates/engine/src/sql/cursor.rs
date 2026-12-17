@@ -167,8 +167,7 @@ fn expect_contextual_ident<'a>(
 /// 修飾語の扱い: `SCROLL`／`NO SCROLL` は [`CursorScroll`] へ、`INSENSITIVE`／`ASENSITIVE`／
 /// `WITHOUT HOLD` は受理して何もしない（もともと INSENSITIVE。同じ修飾語の重複は冪等）。
 /// `SCROLL` と `NO SCROLL`、`INSENSITIVE` と `ASENSITIVE` の併記および構文の誤りは `42601`
-/// （PG17 の `42P11` との差は `docs/design/sql-cursor.md` 参照）。`WITH HOLD` は `accept_hold`
-/// が `false` のとき、`BINARY` は常に `0A000`（未対応。fail-closed）。判定順は 修飾語・hold の構文 → 内側 SELECT の構造検証 →
+/// （PG17 の `42P11` との差は `docs/design/sql-cursor.md` 参照）。`BINARY` は `0A000`（未対応。fail-closed）。判定順は 修飾語・hold の構文 → 内側 SELECT の構造検証 →
 /// `0A000`（構文が壊れた文は常に構文エラー）。`FOR` より後ろのトークン列は再トークナイズせず
 /// [`crate::sql::allowlist::validate_sql_tokens`] へそのまま渡す（`validate_insert_tokens`
 /// 等と同じ「トークン列を受け取る本体」の方針）。
@@ -184,7 +183,6 @@ pub(crate) fn validate_declare_tokens(
     tokens: &[Token],
     lookup: &impl TableLookup,
     limits: crate::nesting_limits::NestingLimits,
-    accept_hold: bool,
 ) -> Result<CursorStatement, SqlSurfaceError> {
     let rest = tokens.split_first().map_or(&[][..], |(_, tail)| tail);
     let (name_token, rest) = rest
@@ -200,11 +198,6 @@ pub(crate) fn validate_declare_tokens(
     // 構造検証のみ（結果の `Statement` は保持しない。実カタログでの再検証は
     // `Active` 内の実行時に [`validate_declare_inner`] で行う）。
     validate_declare_inner(rest, lookup, limits)?;
-    if with_hold && !accept_hold {
-        return Err(SqlSurfaceError::feature_not_supported(
-            "WITH HOLD cursors are not supported",
-        ));
-    }
     if options.binary {
         return Err(SqlSurfaceError::feature_not_supported(
             "BINARY cursors are not supported",
@@ -355,9 +348,8 @@ impl TableLookup for AlwaysExistsLookup {
 pub(crate) fn validate_declare_tokens_structure_only(
     tokens: &[Token],
     limits: crate::nesting_limits::NestingLimits,
-    accept_hold: bool,
 ) -> Result<CursorStatement, SqlSurfaceError> {
-    validate_declare_tokens(tokens, &AlwaysExistsLookup, limits, accept_hold)
+    validate_declare_tokens(tokens, &AlwaysExistsLookup, limits)
 }
 
 /// `FETCH [ <direction> ] [ FROM | IN ] <name>`（Issue #3173・#3174・#3335・WIRE-15・WIRE-27 (1)）。
@@ -735,22 +727,17 @@ fn parse_fetch_direction<'a>(
     ))
 }
 
-/// `CLOSE <name>`（規範形のみ）と、`accept_close_all` のときの `CLOSE ALL`。先頭トークンが `CLOSE`
+/// `CLOSE <name>`（規範形のみ）と `CLOSE ALL`。先頭トークンが `CLOSE`
 /// （大小無視）であることは呼び出し元（`core.rs::parse_tokens`）が確認済みの前提。
 /// `ALL` は 1 語だけを受理し、後続があれば従来の経路で `42601`。引用付きの `"ALL"` も字句解析後は
 /// 同じ `Ident` になり区別できないため `CLOSE ALL` として読む。
-pub(crate) fn validate_close_tokens(
-    tokens: &[Token],
-    accept_close_all: bool,
-) -> Result<CursorStatement, SqlSurfaceError> {
+pub(crate) fn validate_close_tokens(tokens: &[Token]) -> Result<CursorStatement, SqlSurfaceError> {
     // 末尾の単一 `;` を受理する（Issue #3171）。
     let tokens = crate::sql::lexer::strip_one_trailing_semicolon(tokens);
     let rest = tokens.split_first().map_or(&[][..], |(_, tail)| tail);
-    if accept_close_all {
-        if let [Token::Ident(w)] = rest {
-            if w.eq_ignore_ascii_case("ALL") {
-                return Ok(CursorStatement::CloseAll);
-            }
+    if let [Token::Ident(w)] = rest {
+        if w.eq_ignore_ascii_case("ALL") {
+            return Ok(CursorStatement::CloseAll);
         }
     }
     let (name_token, rest) = rest
@@ -1050,6 +1037,8 @@ struct OpenCursor {
     /// 未送信の行を wire 層の中断 portal に残している間 `true`（`WITH HOLD` の個体のみ。ADR D2）。
     /// `true` の間の別の取得は `55000`。COMMIT による移動を越えて残る。
     pending_portal_rows: bool,
+    /// 宣言時の Tx の表・索引の見え方の版（DDL を積んでいない間は `None`）。DDL 済みの Tx の `FETCH`／`MOVE` が照合する。
+    declared_view: Option<crate::sql::transaction::TxnCatalogView>,
 }
 
 /// 記録 1 件の課金量（保持バイト数に `Box` のポインタ分を足した値。ADR D5）。登録時の課金と、行の生成前の
@@ -1211,9 +1200,29 @@ impl CursorRegistry {
                 hold,
                 premise: premise.map(Box::new),
                 pending_portal_rows: false,
+                declared_view: None,
             },
         );
         Ok(())
+    }
+
+    /// 宣言直後の個体に、宣言時の Tx の版を刻む（不在なら何もしない）。
+    pub(crate) fn stamp_declared_view(
+        &mut self,
+        name: &str,
+        view: Option<crate::sql::transaction::TxnCatalogView>,
+    ) {
+        if let Some(c) = self.cursors.get_mut(name) {
+            c.declared_view = view;
+        }
+    }
+
+    /// 名前のカーソルの宣言時の版。外側の `None` は不在、内側の `None` は DDL を積む前の宣言。
+    pub(crate) fn declared_view_of(
+        &self,
+        name: &str,
+    ) -> Option<Option<crate::sql::transaction::TxnCatalogView>> {
+        self.cursors.get(name).map(|c| c.declared_view)
     }
 
     /// 不在（`34000`）→ 中断 portal に未送信の行がある個体（`55000`）→ NO SCROLL での後退走査（`55000`）の共通前段。`fetch`／`move_cursor` が
@@ -1496,7 +1505,6 @@ mod tests {
             &tokens_of("DECLARE c CURSOR FOR SELECT id FROM documents LIMIT 10"),
             &FakeCatalog,
             Default::default(),
-            false,
         )
         .expect("scan form accepted");
         match stmt {
@@ -1513,7 +1521,6 @@ mod tests {
             &tokens_of("DECLARE c2 CURSOR FOR SELECT COUNT(*) AS n FROM documents"),
             &FakeCatalog,
             Default::default(),
-            false,
         )
         .expect("aggregate form accepted");
         assert!(matches!(stmt, CursorStatement::Declare { .. }));
@@ -1528,7 +1535,6 @@ mod tests {
             ),
             &FakeCatalog,
             Default::default(),
-            false,
         )
         .expect("join form accepted");
         let CursorStatement::Declare { query, .. } = stmt else {
@@ -1603,14 +1609,13 @@ mod tests {
             ),
             &FakeCatalog,
             Default::default(),
-            false,
         )
         .expect_err("vector ranking SELECT must be rejected");
         assert_eq!(err.wire_code(), "42601");
     }
 
     fn declare_scroll_of(sql: &str) -> CursorScroll {
-        match validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default(), false)
+        match validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default())
             .unwrap_or_else(|e| panic!("{sql}: {e}"))
         {
             CursorStatement::Declare { scroll, .. } => scroll,
@@ -1664,19 +1669,17 @@ mod tests {
         );
     }
 
-    // tracked: #4408
     // intentional: docs/design/sql-cursor.md
     #[test]
-    fn declare_rejects_with_hold_and_binary_with_0a000() {
+    fn declare_rejects_binary_with_0a000() {
         for sql in [
-            "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1",
-            "DECLARE c SCROLL CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1;",
             "DECLARE c BINARY CURSOR FOR SELECT id FROM documents LIMIT 1",
             "DECLARE c BINARY SCROLL CURSOR FOR SELECT id FROM documents LIMIT 1",
+            "DECLARE c BINARY CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1",
+            "DECLARE c BINARY SCROLL CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1;",
         ] {
-            let err =
-                validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default(), false)
-                    .expect_err(sql);
+            let err = validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default())
+                .expect_err(sql);
             assert_eq!(err.wire_code(), "0A000", "{sql}");
         }
         // 構文が壊れた文は 0A000 より先に構文エラーになる。
@@ -1684,22 +1687,21 @@ mod tests {
             &tokens_of("DECLARE c CURSOR WITH HOLD FOR SELECT nope"),
             &FakeCatalog,
             Default::default(),
-            false,
         )
         .expect_err("malformed inner");
         assert_eq!(err.wire_code(), "42601");
     }
 
-    /// 受理を開けた入口（`accept_hold = true`）では `WITH HOLD` が `hold: true` になり、`BINARY` は `0A000` のまま。
-    // tracked: #4408
+    /// `WITH HOLD` は `hold: true`、`WITHOUT HOLD` と指定なしは `hold: false` で受理する。
     #[test]
-    fn declare_with_hold_is_accepted_only_when_opened() {
-        let parse = |sql: &str, accept: bool| {
-            validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default(), accept)
-        };
+    fn declare_with_hold_is_accepted() {
         for (sql, hold) in [
             (
                 "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1",
+                true,
+            ),
+            (
+                "DECLARE c SCROLL CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1;",
                 true,
             ),
             (
@@ -1711,23 +1713,13 @@ mod tests {
                 false,
             ),
         ] {
-            let Ok(CursorStatement::Declare { hold: got, .. }) = parse(sql, true) else {
+            let Ok(CursorStatement::Declare { hold: got, .. }) =
+                validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default())
+            else {
                 panic!("{sql}");
             };
             assert_eq!(got, hold, "{sql}");
         }
-        let err = parse(
-            "DECLARE c BINARY CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1",
-            true,
-        )
-        .expect_err("binary");
-        assert_eq!(err.wire_code(), "0A000");
-        let err = parse(
-            "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 1",
-            false,
-        )
-        .expect_err("closed");
-        assert_eq!(err.wire_code(), "0A000");
     }
 
     #[test]
@@ -1749,9 +1741,8 @@ mod tests {
             "DECLARE c SCROLL",
             "DECLARE c FOO CURSOR FOR SELECT id FROM documents LIMIT 1",
         ] {
-            let err =
-                validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default(), false)
-                    .expect_err(sql);
+            let err = validate_declare_tokens(&tokens_of(sql), &FakeCatalog, Default::default())
+                .expect_err(sql);
             assert_eq!(err.wire_code(), "42601", "{sql}");
         }
     }
@@ -1932,7 +1923,7 @@ mod tests {
                 crate::sql::lexer::tokenize_marked(sql).expect("tokenize"),
             )
         };
-        let stmt = validate_close_tokens(&toks("CLOSE \"current_date\""), false).expect("close");
+        let stmt = validate_close_tokens(&toks("CLOSE \"current_date\"")).expect("close");
         assert_eq!(
             stmt,
             CursorStatement::Close {
@@ -1947,38 +1938,21 @@ mod tests {
             &toks("DECLARE \"current_date\" CURSOR FOR SELECT COUNT(*) FROM documents"),
             &FakeCatalog,
             Default::default(),
-            false,
         );
         assert!(declare.is_ok(), "{declare:?}");
     }
 
     #[test]
-    fn close_all_is_accepted_when_opened() {
+    fn close_all_is_accepted() {
         for sql in ["CLOSE ALL", "close all", "CLOSE ALL;"] {
-            let stmt = validate_close_tokens(&tokens_of(sql), true).expect(sql);
+            let stmt = validate_close_tokens(&tokens_of(sql)).expect(sql);
             assert_eq!(stmt, CursorStatement::CloseAll, "{sql}");
         }
         for sql in ["CLOSE ALL;;", "CLOSE ALL x", "CLOSE ALL ALL", "CLOSE"] {
-            let err = validate_close_tokens(&tokens_of(sql), true).expect_err(sql);
+            let err = validate_close_tokens(&tokens_of(sql)).expect_err(sql);
             assert_eq!(err.wire_code(), "42601", "{sql}");
         }
-        let stmt = validate_close_tokens(&tokens_of("CLOSE c"), true).expect("accepted");
-        assert_eq!(
-            stmt,
-            CursorStatement::Close {
-                name: "c".to_string()
-            }
-        );
-    }
-
-    // tracked: #4408
-    #[test]
-    fn close_all_is_rejected_until_opened() {
-        for sql in ["CLOSE ALL", "CLOSE ALL;"] {
-            let err = validate_close_tokens(&tokens_of(sql), false).expect_err(sql);
-            assert_eq!(err.wire_code(), "42601", "{sql}");
-        }
-        let stmt = validate_close_tokens(&tokens_of("CLOSE c"), false).expect("accepted");
+        let stmt = validate_close_tokens(&tokens_of("CLOSE c")).expect("accepted");
         assert_eq!(
             stmt,
             CursorStatement::Close {
@@ -2519,7 +2493,7 @@ mod tests {
             );
         }
         assert_eq!(
-            validate_close_tokens(&tokens_of("CLOSE c;"), false).expect("close"),
+            validate_close_tokens(&tokens_of("CLOSE c;")).expect("close"),
             CursorStatement::Close {
                 name: "c".to_string()
             }
@@ -2528,11 +2502,10 @@ mod tests {
             &tokens_of("DECLARE c CURSOR FOR SELECT COUNT(*) FROM documents;"),
             &FakeCatalog,
             Default::default(),
-            false,
         );
         assert!(declare.is_ok(), "{declare:?}");
-        for sql in ["CLOSE c;;", "CLOSE ALL;"] {
-            let err = validate_close_tokens(&tokens_of(sql), false).expect_err(sql);
+        for sql in ["CLOSE c;;", "CLOSE ALL;;"] {
+            let err = validate_close_tokens(&tokens_of(sql)).expect_err(sql);
             assert_eq!(err.wire_code(), "42601", "{sql}");
         }
         for sql in ["FETCH 1 FROM c;;", "FETCH ALL FROM c;;"] {

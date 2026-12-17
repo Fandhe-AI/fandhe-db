@@ -42,6 +42,7 @@ const TXN_ONLY_SITE_PREFIXES: &[&str] = &[
     "sequence_state_sweep",
     "index_defs_retain",
     "drop_sequence_final",
+    "drop_view_",
 ];
 
 fn ctx(tenant: &str) -> PolicyContext {
@@ -634,6 +635,7 @@ fn drop_table_cascade_checkpoints_each_fire_and_leave_no_mark() {
             "drop_table_index_defs_scan",
             "drop_table_resolve",
             "drop_table_revision_listing",
+            "drop_view_revision_listing",
             "ledger_scan_1",
             "ledger_scan_2",
             "matview_index_defs_scan",
@@ -715,6 +717,7 @@ fn drop_schema_cascade_checkpoints_each_fire_and_leave_no_mark() {
             "drop_table_index_defs_scan",
             "drop_table_resolve",
             "drop_table_revision_listing",
+            "drop_view_revision_listing",
             "ledger_scan_1",
             "ledger_scan_2",
             "matview_index_defs_scan",
@@ -838,6 +841,7 @@ fn drop_table_cascade_in_txn_fires_as_query_canceled_and_leaves_nothing() {
             "drop_table_index_defs_scan",
             "drop_table_resolve",
             "drop_table_revision_listing",
+            "drop_view_revision_listing",
             "ledger_scan_1",
             "ledger_scan_2",
             "matview_index_defs_scan",
@@ -886,6 +890,7 @@ fn drop_schema_cascade_in_txn_fires_as_query_canceled_and_leaves_nothing() {
             "drop_table_index_defs_scan",
             "drop_table_resolve",
             "drop_table_revision_listing",
+            "drop_view_revision_listing",
             "ledger_scan_1",
             "ledger_scan_2",
             "oid_ledger_forget",
@@ -960,6 +965,17 @@ fn last_check_is_after_the_last_write_for_drop_table_schema_and_rename() {
         },
     );
     assert_last_check_is_final_in(
+        "last-drop-view-cascade",
+        setup_drop_view,
+        "ddl_final",
+        drop_view_cascade_entry,
+        |txn| {
+            !view_exists_in_txn(txn, "v").unwrap()
+                && !view_exists_in_txn(txn, "vd0").unwrap()
+                && !materialized_view_exists_in_txn(txn, "mvd1").unwrap()
+        },
+    );
+    assert_last_check_is_final_in(
         "last-drop-schema",
         setup_drop,
         "ddl_final",
@@ -982,7 +998,7 @@ fn last_check_is_after_the_last_write_for_drop_table_schema_and_rename() {
     );
 }
 
-/// 自動コミット・一時表の DROP 経路と、対象外の Tx 内 `DROP VIEW ... CASCADE` は、確認点を 1 つも通らない
+/// 自動コミット（`DROP VIEW ... CASCADE` を含む）・一時表の DROP 経路は、確認点を 1 つも通らない
 /// （挙動不変。中断できない版のまま）。成功時の結果は従来どおり。
 #[test]
 fn autocommit_drop_paths_pass_no_checkpoint() {
@@ -1001,6 +1017,9 @@ fn autocommit_drop_paths_pass_no_checkpoint() {
     };
     run("ALTER SEQUENCE s RENAME TO s3");
     run("DROP TABLE t");
+    run("CREATE VIEW vd AS SELECT id FROM v");
+    run("CREATE MATERIALIZED VIEW mvd AS SELECT id FROM v WITH NO DATA");
+    run("DROP VIEW v CASCADE");
     run("DROP TABLE p CASCADE");
     run("DROP TABLE o1, o2");
     run("CREATE MATERIALIZED VIEW mv2 AS SELECT v FROM o3 WITH NO DATA");
@@ -1008,30 +1027,72 @@ fn autocommit_drop_paths_pass_no_checkpoint() {
     run("DROP SCHEMA sc CASCADE");
 }
 
-#[test]
-fn drop_view_cascade_in_txn_passes_no_new_checkpoint() {
-    let (core, _g) = setup_drop("drop-view-txn");
-    let mut session = operator();
-    let mut txn = core.new_session_transaction();
-    core.execute_sql_in_txn(&ctx("tenant-a"), &mut session, &mut txn, "BEGIN")
-        .expect("begin");
-    let _ = take_site_log();
-    core.execute_sql_in_txn(
-        &ctx("tenant-a"),
-        &mut session,
-        &mut txn,
-        "DROP VIEW v CASCADE",
-    )
-    .expect("drop view");
-    let passed: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
-    for site in &passed {
-        assert!(
-            !TXN_ONLY_SITE_PREFIXES.iter().any(|p| site.starts_with(p)),
-            "passed {site}: {passed:?}"
-        );
+/// `setup_drop` に、ビュー `v` へ依存するビュー `vd{i}` と matview `mvd{i}` を `k` 組足す。
+fn add_view_dependents(core: &EngineCore, k: usize) {
+    for i in 0..k {
+        for sql in [
+            format!("CREATE VIEW vd{i} AS SELECT id FROM v"),
+            format!("CREATE MATERIALIZED VIEW mvd{i} AS SELECT id FROM v WITH NO DATA"),
+        ] {
+            core.execute_sql_in_session(&ctx("tenant-a"), &mut operator(), &sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
     }
-    core.execute_sql_in_txn(&ctx("tenant-a"), &mut session, &mut txn, "ROLLBACK")
-        .expect("rollback");
+}
+
+fn setup_drop_view(label: &str) -> (EngineCore, CleanupGuard) {
+    let (core, g) = setup_drop(label);
+    add_view_dependents(&core, 2);
+    (core, g)
+}
+
+fn drop_view_cascade_entry(_: &Storage, txn: &redb::WriteTransaction) -> Result<()> {
+    Storage::drop_view_with_behavior_in_txn(txn, "v", DropBehavior::Cascade, true).map(|_| ())
+}
+
+/// Tx 内の `DROP VIEW ... CASCADE`: 依存の列挙・連鎖削除・根の掃除・最終確認の各確認点で中断でき、
+/// 中断した文は DDL 印を残さない。成功時の印の集合は従来と同じ（道連れのビュー・matview と根）。
+#[test]
+fn drop_view_cascade_in_txn_checkpoints_each_fire_and_leave_no_mark() {
+    let (core, _g) = setup_drop_view("drop-view-sites");
+    let (fired, marks) = storage_sites_leaving_no_mark(&core, drop_view_cascade_entry);
+    assert_eq!(
+        fired,
+        set(&[
+            "acl_sweep_1",
+            "cascade_apply",
+            "ddl_final",
+            "drop_closure_load",
+            "drop_closure_walk",
+            "drop_view_revision_listing",
+            "matview_index_defs_scan",
+            "owner_sweep_1",
+            "owner_sweep_2",
+            "trigger_sweep_1",
+        ])
+    );
+    assert_eq!(marks, names(&["mvd0", "mvd1", "v", "vd0", "vd1", "zz_pre"]));
+}
+
+/// 確認点の数は道連れのオブジェクト数に比例して増え、`cascade_apply` は道連れ 1 件につき 1 回通る。
+#[test]
+fn drop_view_cascade_checkpoints_grow_with_dependents() {
+    let count = |k: usize| {
+        let (core, _g) = setup_drop("drop-view-prop");
+        add_view_dependents(&core, k);
+        let storage = core.storage_for_test();
+        let txn = storage.begin_write_txn().expect("begin");
+        let _ = take_site_log();
+        drop_view_cascade_entry(storage, &txn).expect("drop");
+        let log: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
+        let apply = log.iter().filter(|n| **n == "cascade_apply").count();
+        (log.len(), apply)
+    };
+    let (total1, apply1) = count(1);
+    let (total3, apply3) = count(3);
+    assert_eq!(apply1, 2);
+    assert_eq!(apply3, 6);
+    assert!(total3 > total1, "{total1} -> {total3}");
 }
 
 /// 一時表の `ON COMMIT` 等が使う `drop_tables_in_txn` は確認点を 1 つも通らず、DDL 印は従来どおり記録する（挙動不変）。

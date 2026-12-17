@@ -21,7 +21,7 @@
 //! だけ通し、成功応答の行数は実行者自身の文脈の行数だけ。台帳の鍵はテナント単位で、他テナントの `operation_id`・
 //! 台帳の有無は結果に影響しない。write txn の内容を世代を鍵にするキャッシュへ載せない（本体の読み取りは `snapshot()` が無い）。
 //!
-//! 未対応の形（fail-closed の `0A000`）: DDL 済みの Tx の権限・名前が消える DDL・SCHEMA の削除や改名の後と、
+//! 未対応の形（fail-closed の `0A000`）: DDL 済みの Tx の権限・名前が消える DDL・作り直し・SCHEMA の削除や改名の後と、
 //! 結線していない内側の形。一時表の CTAS は構文段で、PL/pgSQL・`DO` の中は `plpgsql_host` で、それぞれ拒否済み。
 
 use super::ctas_exec::CtasTxnEffect;
@@ -83,8 +83,6 @@ impl EngineCore {
         if after_ddl
             && (txn.has_guarded_ddl()
                 || txn.ddl_removed()
-                || txn.ddl_renamed()
-                || txn.ddl_column_renamed()
                 || txn.ddl_recreated()
                 || (txn.ddl_schema_changed() && !txn.ddl_schema_added_only())
                 || txn.ddl_schema_relations_dropped()

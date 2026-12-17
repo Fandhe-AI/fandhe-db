@@ -67,15 +67,6 @@ fn new_core_with_tables(
     wait: Option<std::time::Duration>,
     with_notes: bool,
 ) -> (Arc<EngineCore>, temp_db::CleanupGuard) {
-    new_core_with_options(wait, with_notes, false)
-}
-
-/// `hold_open` は `WITH HOLD` の受理を開けた engine を返す（テスト専用の入口。既定の構成は閉じたまま）。
-fn new_core_with_options(
-    wait: Option<std::time::Duration>,
-    with_notes: bool,
-    hold_open: bool,
-) -> (Arc<EngineCore>, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path("wire15-cursor");
     let guard = temp_db::CleanupGuard(path.clone());
     let mut storage = Storage::open(&path).expect("open storage");
@@ -125,11 +116,6 @@ fn new_core_with_options(
     }
 
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
-    let core = if hold_open {
-        core.accept_with_hold_cursors_for_tests()
-    } else {
-        core
-    };
     (Arc::new(core), guard)
 }
 
@@ -914,8 +900,7 @@ fn wire15_declare_set_operation_and_cte_join_over_simple_query_isolates_tenants(
 // --- DECLARE の SCROLL／NO SCROLL・末尾 `;` の単独送信（Issue #3334・WIRE-27） ----
 
 /// psql と同じく末尾 `;` 付きで 1 文ずつ送る `DECLARE c SCROLL CURSOR ...;` → `FETCH`
-/// → `CLOSE` が通る。`WITH HOLD` は ErrorResponse `0A000` で Tx が `Failed`（`'E'`）になる。
-// tracked: #4408, #3341
+/// → `CLOSE` が通り、同じ形の `WITH HOLD` も受理されて COMMIT の後に `FETCH` できる。
 #[test]
 fn wire15_declare_scroll_cursor_with_trailing_semicolon_over_simple_query() {
     let (core, _guard) = new_core_with_rows();
@@ -935,13 +920,14 @@ fn wire15_declare_scroll_cursor_with_trailing_semicolon_over_simple_query() {
     assert_eq!(tag, "FETCH 2");
     simple_ok(&mut stream, "CLOSE c;", "CLOSE CURSOR");
 
-    send_simple_query(
+    simple_ok(
         &mut stream,
         "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
     );
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
-    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
-    simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
+    simple_ok(&mut stream, "COMMIT;", "COMMIT");
+    send_simple_query(&mut stream, "FETCH 2 FROM h;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 2);
 }
 
 // --- FETCH の向き（Issue #3335・WIRE-27） ----------------------------------------------
@@ -1429,29 +1415,28 @@ fn wire27_quoted_omitted_delimiter_forms_are_accepted() {
 
 // --- WITH HOLD の受理（Issue #4399・WIRE-27） ---------------------------------------------
 
-/// 既定のサーバー（受理を開ける入口を呼ばない構成）は、Tx 外の `DECLARE ... WITH HOLD` も
-/// ErrorResponse `0A000` で拒否し、状態は `I` のまま。
-// tracked: #4408
+/// 既定のサーバーは、Tx 外の `DECLARE ... WITH HOLD` を受理し、`FETCH` が行を返して状態は `I` のまま。
 #[test]
-fn wire27_declare_with_hold_outside_txn_is_0a000_on_default_server() {
+fn wire27_declare_with_hold_outside_txn_on_default_server() {
     let (core, _guard) = new_core_with_rows();
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
     let addr = spawn_server_with_engine(&users_path, core);
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
 
-    send_simple_query(
+    simple_ok(
         &mut stream,
         "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
     );
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
-    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    send_simple_query(&mut stream, "FETCH 2 FROM h;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 2);
 }
 
-/// 受理を開けた engine を渡したサーバーでは、psql と同じ形（末尾 `;` の単独送信）の
+/// 既定のサーバーでは、psql と同じ形（末尾 `;` の単独送信）の
 /// `BEGIN` → `DECLARE ... WITH HOLD` → `COMMIT` の後も `FETCH` が通り、状態は `I`。
 #[test]
-fn wire27_with_hold_cursor_survives_commit_when_opened_by_test_entry() {
-    let (core, _guard) = new_core_with_options(None, false, true);
+fn wire27_with_hold_cursor_survives_commit_on_default_server() {
+    let (core, _guard) = new_core_with_rows();
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
     let addr = spawn_server_with_engine(&users_path, core);
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
@@ -1477,23 +1462,24 @@ fn wire27_with_hold_cursor_survives_commit_when_opened_by_test_entry() {
 
 // --- CLOSE ALL（Issue #4406・WIRE-27） ----------------------------------------------------
 
-/// 既定のサーバーでは `CLOSE ALL;` が ErrorResponse `42601` で、状態は `I` のまま。
-// tracked: #4408
+/// 既定のサーバーでは `CLOSE ALL;` がタグ `CLOSE CURSOR` で通り、状態は `I` のまま。
 #[test]
-fn wire27_close_all_is_42601_on_default_server() {
+fn wire27_close_all_on_default_server() {
     let (core, _guard) = new_core_with_rows();
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
     let addr = spawn_server_with_engine(&users_path, core);
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
 
-    expect_simple_error(&mut stream, "CLOSE ALL;", "42601", b'I');
+    send_simple_query(&mut stream, "CLOSE ALL;");
+    assert_eq!(read_command_complete(&mut stream), "CLOSE CURSOR");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }
 
-/// 受理を開けたサーバーでは、psql と同じ形の `CLOSE ALL;` が Tx の外・中の両方でタグ `CLOSE CURSOR` を返し、
+/// psql と同じ形の `CLOSE ALL;` が Tx の外・中の両方でタグ `CLOSE CURSOR` を返し、
 /// 持ち越したカーソルは以後 `34000` になる。
 #[test]
 fn wire27_close_all_returns_close_cursor_tag_and_closes_held_cursors() {
-    let (core, _guard) = new_core_with_options(None, false, true);
+    let (core, _guard) = new_core_with_rows();
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
     let addr = spawn_server_with_engine(&users_path, core);
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
@@ -1516,6 +1502,30 @@ fn wire27_close_all_returns_close_cursor_tag_and_closes_held_cursors() {
     );
     simple_ok(&mut stream, "CLOSE ALL;", "CLOSE CURSOR");
     expect_simple_error(&mut stream, "FETCH 1 FROM t;", "34000", b'E');
+}
+
+/// 未対応の形（`BINARY`・行ロック句）の `WITH HOLD` は既定のサーバーでも fail-closed で、カーソルを作らない。
+// intentional: docs/design/sql-cursor.md, docs/design/sql-cursor-with-hold.md
+#[test]
+fn wire27_unsupported_with_hold_forms_stay_fail_closed_on_default_server() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    for (sql, sqlstate) in [
+        (
+            "DECLARE h BINARY CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+            "0A000",
+        ),
+        (
+            "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100 FOR UPDATE;",
+            "42601",
+        ),
+    ] {
+        expect_simple_error(&mut stream, sql, sqlstate, b'I');
+        expect_simple_error(&mut stream, "FETCH 1 FROM h;", "34000", b'I');
+    }
 }
 
 /// Tx の外の `FETCH` 応答（RowDescription・DataRow・CommandComplete・状態 `I`）を読み、行数を返す。
@@ -1542,7 +1552,7 @@ fn expect_simple_error(stream: &mut std::net::TcpStream, sql: &str, sqlstate: &s
 /// Tx の外・Tx の中の両方で効き、COMMIT が上限ちょうどで成功すること。
 #[test]
 fn wire27_with_hold_combined_cursor_count_limit_over_simple_query() {
-    let (core, _guard) = new_core_with_options(None, false, true);
+    let (core, _guard) = new_core_with_rows();
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
     let addr = spawn_server_with_engine(&users_path, core);
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
@@ -1581,7 +1591,7 @@ fn wire27_with_hold_combined_cursor_count_limit_over_simple_query() {
 /// `COMMIT` では savepoint より前の `WITH HOLD` だけが持ち越される。
 #[test]
 fn wire27_with_hold_savepoint_recovery_after_54000_over_simple_query() {
-    let (core, _guard) = new_core_with_options(None, false, true);
+    let (core, _guard) = new_core_with_rows();
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
     let addr = spawn_server_with_engine(&users_path, core);
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");

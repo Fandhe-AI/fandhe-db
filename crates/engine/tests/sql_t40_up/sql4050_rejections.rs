@@ -13,9 +13,6 @@ use crate::sql3743_common::{auto, operator, owner, run, shown, world, World};
 use crate::sql4048_common::DDL;
 
 /// ビューを読む形の固定文言（DDL を積んだ Tx）。
-const VIEW_MSG: &str = "not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
-/// 部分クエリを元にする `MERGE` の固定文言（DDL を積んだ Tx）。
-const SUBQUERY_MSG: &str = "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 /// `UPDATE ... FROM`・`DELETE ... USING` の元が matview のときの固定文言（autocommit でも同じ）。
 const MV_JOIN_MSG: &str = "feature not supported: UPDATE ... FROM / DELETE ... USING supports only simple views without column aliases as the FROM / USING relation";
 /// `MERGE` の元が matview のときの固定文言（autocommit でも同じ）。
@@ -156,25 +153,11 @@ fn owner_alice() -> SessionState {
     owner("alice")
 }
 
-/// ビューを入力にする形（具体化 CTE・再帰 CTE・`UPDATE ... FROM`・`DELETE ... USING`）は、形ごとに固定文言の `0A000`
-/// （具体化 CTE・再帰 CTE は #3533、`UPDATE ... FROM`・`DELETE ... USING` も #3533）。CTE を入力にする JOIN の
-/// ビュー入力は autocommit と同じ `42601`。素の SELECT は受理する（受理表は `sql4050_acceptance`）。
-// tracked: #4332
+/// CTE を入力にする JOIN のビュー入力は autocommit と同じ `42601`（DDL を積んだ Tx に固有の拒否ではない）。ビューを入力にする
+/// 具体化 CTE・再帰 CTE・`UPDATE ... FROM`・`DELETE ... USING` は Issue #4332 で受理に変えた（`sql4332_txn_explain_view_forms`）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
-fn view_forms_stay_fixed_0a000_per_form() {
-    let forms = [
-        ("cte-materialized", "WITH c AS (SELECT id FROM vw) SELECT id FROM c"),
-        (
-            "cte-recursive",
-            "WITH RECURSIVE r(x) AS (SELECT id FROM vt UNION ALL SELECT x + 10 FROM r WHERE x < 30) SELECT x FROM r",
-        ),
-        (
-            "update-from",
-            "UPDATE t SET body = vw.body FROM vw WHERE t.id = vw.id",
-        ),
-        ("delete-using", "DELETE FROM t USING vw WHERE t.id = vw.id"),
-    ];
-    assert_fixed(&forms, DDL, operator_alice, "0A000", VIEW_MSG);
+fn view_join_input_stays_42601() {
     assert_fixed(
         &[(
             "cte-join",
@@ -218,42 +201,6 @@ fn matview_forms_stay_fixed_per_form() {
         operator_alice,
         "0A000",
         MV_MERGE_MSG,
-    );
-}
-
-/// `MERGE` の対象・元がビュー・部分クエリの形は、固定文言の `0A000`（部分クエリの元・ビューとも #3533）。
-// tracked: #4332
-#[test]
-fn merge_with_view_target_or_source_stays_fixed_0a000() {
-    assert_fixed(
-        &[
-            (
-                "merge-view-target",
-                "MERGE INTO vw USING u ON vw.id = u.id WHEN MATCHED THEN DELETE",
-            ),
-            (
-                "merge-view-source",
-                "MERGE INTO t USING vw ON t.id = vw.id WHEN MATCHED THEN DELETE",
-            ),
-            (
-                "merge-subquery-over-view",
-                "MERGE INTO t USING (SELECT id, body FROM vw) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
-            ),
-        ],
-        DDL,
-        operator_alice,
-        "0A000",
-        VIEW_MSG,
-    );
-    assert_fixed(
-        &[(
-            "merge-subquery-source",
-            "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
-        )],
-        DDL,
-        operator_alice,
-        "0A000",
-        SUBQUERY_MSG,
     );
 }
 

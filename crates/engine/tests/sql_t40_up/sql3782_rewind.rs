@@ -11,7 +11,6 @@ const SETUP: &[&str] = &[
     "INSERT INTO t (id, v) VALUES (1, 10), (2, 20)",
 ];
 const RENAME: &str = "ALTER TABLE t RENAME TO u";
-const CLOSED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
 /// ROLLBACK の後は、Tx の中の改名が autocommit の世界にも後続の Tx にも残らない。
 #[test]
@@ -241,36 +240,6 @@ fn uncommitted_rename_is_invisible_to_other_tenants_and_sessions() {
     assert!(auto_rows(core, "bob", "SELECT id FROM t").starts_with("42P01"));
     let bob = auto_rows(core, "bob", "SELECT id FROM u");
     assert!(bob.contains("100"), "{bob}");
-}
-
-/// 結線していない形は固定文言の `0A000` のまま: CTAS・ビュー系を `RENAME TO` の後に積む。
-/// tracked: #4336
-#[test]
-fn forms_that_stay_closed_after_rename() {
-    let w = Worlds::new("sql3782-closed", SETUP, &[]);
-    for q in [
-        "CREATE TABLE c AS SELECT id FROM u",
-        "CREATE VIEW vw AS SELECT id FROM u",
-    ] {
-        let core = &w.stacked;
-        let mut who = owner_session();
-        let mut t = core.new_session_transaction();
-        for d in ["BEGIN", RENAME] {
-            step_ok(core, &mut who, &mut t, d);
-        }
-        let first = tag(&tx(core, "alice", &mut who, &mut t, q));
-        let r = if first.starts_with("ok") {
-            tag(&tx(core, "alice", &mut who, &mut t, "SELECT id FROM u"))
-        } else {
-            first
-        };
-        if q.starts_with("CREATE VIEW") {
-            assert!(!r.starts_with("ok"), "{q}: {r}");
-        } else {
-            assert_eq!(r, CLOSED, "{q}");
-        }
-        let _ = tx(core, "alice", &mut who, &mut t, "ROLLBACK");
-    }
 }
 
 /// `CREATE SCHEMA` の後の `RENAME TO` は SCHEMA の文言で固定して拒否し、Tx の後続の未修飾名の文は

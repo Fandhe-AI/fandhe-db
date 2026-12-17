@@ -20,26 +20,23 @@ macro_rules! cascade {
     };
 }
 
-cascade!(C_VIEW_DIRECT, S_VIEW_DIRECT);
-cascade!(C_VIEW_VIA_VIEW, S_VIEW_VIA_VIEW);
+cascade!(C_VIEW_DIRECT, S_CANCEL_VIEW_DIRECT);
+cascade!(C_VIEW_VIA_VIEW, S_CANCEL_VIEW_VIA_VIEW);
 cascade!(C_TABLE, S_TABLE);
 
-// 連鎖の DROP VIEW は確認点を持たず期限切れでも中断されない。確認点の追加は #3533 の受け皿。
-// tracked: #4329
 #[test]
 fn drop_view_direct_cascade_cancel_sweep() {
-    pin(&check(&C_VIEW_DIRECT), (0, 0));
+    pin(&check(&C_VIEW_DIRECT), (43, 2));
 }
 
-// tracked: #4329
 #[test]
 fn drop_view_via_view_cascade_cancel_sweep() {
-    pin(&check(&C_VIEW_VIA_VIEW), (0, 0));
+    pin(&check(&C_VIEW_VIA_VIEW), (23, 2));
 }
 
 #[test]
 fn drop_table_cascade_cancel_sweep() {
-    pin(&check(&C_TABLE), (98, 2));
+    pin(&check(&C_TABLE), (128, 2));
 }
 
 macro_rules! after {

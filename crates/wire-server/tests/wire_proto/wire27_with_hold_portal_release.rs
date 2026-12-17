@@ -1,5 +1,5 @@
 //! 中断 portal の保持行を手放す経路で、束縛した `WITH HOLD` の個体が閉じること（WIRE-27・TASK-347・TASK-348。
-//! 設計記録: `docs/design/sql-cursor-with-hold.md`）。受理は `accept_with_hold_cursors_for_tests` で開ける。
+//! 設計記録: `docs/design/sql-cursor-with-hold.md`）。受理は既定で行われる。
 
 use crate::common;
 
@@ -39,7 +39,7 @@ fn new_core() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
         core.execute_sql_in_session(&ctx, &mut session, &sql)
             .expect("seed");
     }
-    (Arc::new(core.accept_with_hold_cursors_for_tests()), guard)
+    (Arc::new(core), guard)
 }
 
 fn cstr_body(parts: &[&str], tail: &[u8]) -> Vec<u8> {
@@ -232,4 +232,108 @@ fn close_statement_inside_tx_then_commit_does_not_carry_the_cursor_over() {
     sync(&mut s);
     simple_ok(&mut s, "COMMIT");
     assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
+}
+
+/// 前の Tx から持ち越した個体を、後続 Tx の名前付き portal で 1 行だけ送って中断する。
+fn carried_cursor_suspended_in_next_tx(stream: &mut TcpStream) {
+    begin_with_hold_cursor(stream);
+    simple_ok(stream, "COMMIT");
+    simple_ok(stream, "BEGIN");
+    parse_bind(stream, "p", "FETCH 3 FROM c");
+    execute_suspending(stream, "p", 1);
+}
+
+#[test]
+fn same_sync_cycle_declared_in_tx_then_commit_is_34000() {
+    for fetch in ["FETCH 1 FROM c", "MOVE 1 IN c"] {
+        let (core, _g) = new_core();
+        let mut s = connect(core);
+        begin_with_hold_cursor(&mut s);
+        parse_bind(&mut s, "p", "FETCH 3 FROM c");
+        execute_suspending(&mut s, "p", 1);
+        simple_ok(&mut s, "COMMIT");
+        assert_code(simple_result(&mut s, fetch), "34000");
+    }
+}
+
+#[test]
+fn same_sync_cycle_carried_over_then_commit_is_34000() {
+    for fetch in ["FETCH 1 FROM c", "MOVE 1 IN c"] {
+        let (core, _g) = new_core();
+        let mut s = connect(core);
+        carried_cursor_suspended_in_next_tx(&mut s);
+        simple_ok(&mut s, "COMMIT");
+        assert_code(simple_result(&mut s, fetch), "34000");
+    }
+}
+
+#[test]
+fn across_sync_carried_over_then_commit_is_34000() {
+    for fetch in ["FETCH 1 FROM c", "MOVE 1 IN c"] {
+        let (core, _g) = new_core();
+        let mut s = connect(core);
+        carried_cursor_suspended_in_next_tx(&mut s);
+        sync(&mut s);
+        simple_ok(&mut s, "COMMIT");
+        assert_code(simple_result(&mut s, fetch), "34000");
+    }
+}
+
+#[test]
+fn same_sync_cycle_rollback_then_fetch_is_34000() {
+    let (core, _g) = new_core();
+    let mut s = connect(core);
+    carried_cursor_suspended_in_next_tx(&mut s);
+    simple_ok(&mut s, "ROLLBACK");
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
+}
+
+#[test]
+fn execute_of_expired_portal_is_34000_and_closes_the_cursor() {
+    let (core, _g) = new_core();
+    let mut s = connect(core);
+    begin_with_hold_cursor(&mut s);
+    parse_bind(&mut s, "p", "FETCH 3 FROM c");
+    execute_suspending(&mut s, "p", 1);
+    simple_ok(&mut s, "COMMIT");
+    send_length_prefixed_message(&mut s, b'E', &cstr_body(&["p"], &0i32.to_be_bytes()));
+    let (k, body) = read_message(&mut s);
+    assert_eq!(k, b'E');
+    let e = String::from_utf8_lossy(&body).into_owned();
+    assert!(e.contains("34000"), "{e}");
+    sync(&mut s);
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
+}
+
+#[test]
+fn expired_portal_survives_failed_tx_without_early_expiry() {
+    // 復帰できるエラーの間は失効させない（ROLLBACK TO で再開できる）。
+    let (core, _g) = new_core();
+    let mut s = connect(core);
+    simple_ok(&mut s, "BEGIN");
+    simple_ok(
+        &mut s,
+        "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 100",
+    );
+    simple_ok(&mut s, "COMMIT");
+    simple_ok(&mut s, "BEGIN");
+    simple_ok(&mut s, "SAVEPOINT sp");
+    parse_bind(&mut s, "p", "FETCH 3 FROM c");
+    execute_suspending(&mut s, "p", 1);
+    assert!(simple_result(&mut s, "SELECT nope FROM documents").is_err());
+    simple_ok(&mut s, "ROLLBACK TO sp");
+    send_length_prefixed_message(&mut s, b'E', &cstr_body(&["p"], &0i32.to_be_bytes()));
+    // 未送信の 2 行がそのまま D で返り、完了（C）で終わること（34000 で失効していない）。
+    let mut data = 0;
+    let last = loop {
+        let (k, body) = read_message(&mut s);
+        match k {
+            b'D' => data += 1,
+            b'C' | b's' => break k,
+            b'E' => panic!("unexpected error: {}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    };
+    assert_eq!(data, 2);
+    assert_eq!(last, b'C');
 }

@@ -1849,8 +1849,8 @@ impl Storage {
     /// `name` が relation の名前空間（表・ビュー・索引・matview・SEQUENCE）で使用済みかを、**確定済みの
     /// スナップショット（read txn）の点引きだけ**で返す（何も作らず、書き込み用の表を開かない）。Tx 内の
     /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS]` が、writer を取得した**後**に呼ぶ早期の存在確認専用
-    /// （Issue #3555）。writer を保持している間は他の commit が無く、先行する DDL を積んだ Tx の CREATE は
-    /// `core/txn_matview_ddl.rs` が `0A000` で拒否済みなので、スナップショットは write txn の起点と一致する。
+    /// （Issue #3555）。writer を保持している間は他の commit が無く、DDL を積む前の Tx ではスナップショットが write txn の起点と
+    /// 一致する。DDL を積んだ後の CREATE は `core/txn_matview_ddl.rs` が write txn 上で確認する（Issue #4340）。
     /// 最終的な衝突判定（`42P07`・`IF NOT EXISTS` の skip）は `begin_streamed_create_in_txn` が write txn 上で行う。
     pub(crate) fn relation_name_taken_snapshot(&self, name: &str) -> Result<bool> {
         if self.relation_name_exists(name)? {

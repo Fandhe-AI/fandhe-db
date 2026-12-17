@@ -463,7 +463,8 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 crate::sql::txn_overlay::probe_of(txn),
                 // 結線済みの改名を積んだ Tx は ACL を write txn で読む（確定済みカタログの旧列・旧名の ACL を使わない）。
                 // それ以外は従来どおり確定済みカタログ（意図的な拒否）。
-                super::txn_ddl::renamed_acl_writer(txn),
+                super::txn_ddl::renamed_acl_writer(txn)
+                    .map(crate::sql::privilege_gate::read::AclSource::Writer),
             )?
         };
         let mut writes = self.gate_parsed(&parsed)?;

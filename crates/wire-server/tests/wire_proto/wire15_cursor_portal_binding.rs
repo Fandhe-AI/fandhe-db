@@ -10,7 +10,7 @@
 //!
 //! 末尾の「最初の Execute の照合」節（Issue #3575）は、Bind 時に記録した個体との照合を
 //! `WITHOUT HOLD` のカーソルで固定し、その後の `WITH HOLD` の節（#4405）で持ち越した個体でも同じ照合を
-//! 固定する（受理は `accept_with_hold_cursors_for_tests` で開ける。Describe・再開の照合は
+//! 固定する（Describe・再開の照合は
 //! `wire27_with_hold_portal_binding.rs`）。
 
 use crate::common;
@@ -1211,12 +1211,7 @@ fn first_execute_of_fetch_without_from_returns_row_from_bound_cursor() {
 // --- 持ち越したカーソル（`WITH HOLD`）の最初の Execute の照合（Issue #4405・WIRE-27） ---
 
 fn new_hold_core() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
-    let (core, guard) = new_core_with_documents_table();
-    let core = Arc::try_unwrap(core)
-        .ok()
-        .expect("sole owner before serving")
-        .accept_with_hold_cursors_for_tests();
-    (Arc::new(core), guard)
+    new_core_with_documents_table()
 }
 
 /// `Idle`（Tx 外）で宣言した個体は、`CLOSE` と同名・同列の再宣言を挟むと最初の Execute が `34000` になり、

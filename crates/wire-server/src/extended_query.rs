@@ -872,6 +872,9 @@ enum PortalState {
     /// 重複させることを防ぐ（再 Execute は `HandlerError::PortalFailed` で拒否し、実行し直すには
     /// 新しい Bind で portal を作り直す必要がある）。
     Failed,
+    /// Tx の終了で保持行を捨てた `FETCH` の portal の終端状態（[`PortalStore::expire_unsent_rows_of_ended_txn`]）。
+    /// 保持フレームは持たない。再 Execute は `34000` で拒否し、`Failed` へ移す。
+    Expired,
 }
 
 /// カーソル `FETCH`（[`engine::sql::cursor::CursorStatement::Fetch`]）の portal が、Bind で列を求めた時点で
@@ -898,6 +901,17 @@ struct CursorBinding {
 }
 
 impl CursorBinding {
+    /// 行 5 の照合に渡す期待値（世代は wire だけが知る）。
+    fn bound(
+        &self,
+        txn: &engine::sql::transaction::SessionTransaction,
+    ) -> engine::core::cursor_precedence::BoundCursor {
+        engine::core::cursor_precedence::BoundCursor {
+            id: self.cursor_id,
+            generation_ok: txn.active_generation() == self.txn_generation,
+        }
+    }
+
     /// Bind 時に記録した世代・カーソル個体が現在も有効かを返す。初回 Execute と
     /// 中断保持分の再送出の双方が共有する照合条件（束縛なしの扱いと失敗時の状態遷移は
     /// 各呼び出し元が決める）。
@@ -933,9 +947,9 @@ struct Portal {
     /// 所属トランザクションが終了したか（[`PortalStore::discard_retained_outside_generation`]）
     /// の判定に使う（WIRE-11・SQL-31・TASK-221・Issue #1174）。
     bound_txn_generation: Option<u64>,
-    /// Sync を実際に越えて保持された portal か。同一 Sync サイクル内の
-    /// `COMMIT`／`ROLLBACK` 後も `Done` portal の完了タグ再送を許す既存挙動を
-    /// 変えないため、失効パージの対象を「Sync を越えた portal」に限定する印。
+    /// Sync を実際に越えて保持された portal か。[`PortalStore::discard_retained_outside_generation`]
+    /// の削除対象を限定する印（同一サイクルの portal は
+    /// [`PortalStore::expire_unsent_rows_of_ended_txn`] が保持行だけを捨てる）。
     survived_sync: bool,
     /// Bind が束縛した値のバイト合計（`$n` を含まない文は 0）。束縛済み
     /// `ParsedSql` が値を保持するため、接続全体の合計を
@@ -996,7 +1010,7 @@ fn holds_unsent_rows(portal: &Portal) -> bool {
     matches!(&portal.state, PortalState::Suspended(r) if !r.frames.is_empty())
 }
 
-/// portal の状態遷移の唯一の入口。保持行を持つ状態から `Failed`／`Ready` へ倒すときは束縛した個体を閉じ、
+/// portal の状態遷移の唯一の入口。保持行を持つ状態から `Failed`／`Ready`／`Expired` へ倒すときは束縛した個体を閉じ、
 /// `Suspended`・`Done` へ移るときは未送信行の印を付け外しする。
 fn set_state(portal: &mut Portal, next: PortalState, sink: &mut dyn RetainedCursorSink) {
     let was = holds_unsent_rows(portal);
@@ -1005,7 +1019,7 @@ fn set_state(portal: &mut Portal, next: PortalState, sink: &mut dyn RetainedCurs
         return;
     };
     match &portal.state {
-        PortalState::Failed | PortalState::Ready => {
+        PortalState::Failed | PortalState::Ready | PortalState::Expired => {
             if was {
                 sink.close_abandoned(binding.cursor_id);
             }
@@ -1149,8 +1163,7 @@ impl PortalStore {
     /// Sync を越えて保持された portal のうち、所属トランザクション（Bind 時世代）
     /// が `current`（現在の `active_generation`）と異なるものを破棄する
     /// （`COMMIT`／`ROLLBACK`／abort／期限切れ後の失効。`handshake::post_auth_loop`
-    /// が各メッセージ処理の先頭で呼ぶ）。`survived_sync == false` の portal は
-    /// 同一 Sync サイクル内の既存挙動を保つため対象外。
+    /// が各メッセージ処理の先頭で呼ぶ）。`survived_sync == false` の portal は対象外。
     fn discard_retained_outside_generation(
         &mut self,
         current: Option<u64>,
@@ -1163,6 +1176,25 @@ impl PortalStore {
             }
             !expired
         });
+    }
+
+    /// Tx が終わった（`in_txn` が束縛時の世代と異なる）のに未送信の行を残す `WITH HOLD` 束縛の
+    /// `FETCH` portal を、同じ Sync サイクルのものに限り `Expired` へ移して保持行を捨てる
+    /// （束縛した個体は [`set_state`] が閉じる）。`in_txn` は `in_transaction_generation`
+    /// （失敗状態でも世代を返す）を渡す。`Sync` を越えた portal は
+    /// [`Self::discard_retained_outside_generation`] の担当で、`Idle` で束縛した portal は対象外。
+    fn expire_unsent_rows_of_ended_txn(
+        &mut self,
+        in_txn: Option<u64>,
+        sink: &mut dyn RetainedCursorSink,
+    ) {
+        for p in self.portals.values_mut() {
+            let ended = matches!(p.bound_txn_generation, Some(g) if Some(g) != in_txn);
+            let holds = p.cursor_binding.as_ref().is_some_and(|b| b.hold);
+            if !p.survived_sync && ended && holds && holds_unsent_rows(p) {
+                set_state(p, PortalState::Expired, sink);
+            }
+        }
     }
 
     /// Close(Statement) が対象 statement から作った portal をまとめて閉じる
@@ -1201,7 +1233,10 @@ impl PortalStore {
                     .iter()
                     .map(|(_, len)| *len)
                     .fold(rows.columns_bytes, |acc, len| acc.saturating_add(len)),
-                PortalState::Ready | PortalState::Done { .. } | PortalState::Failed => 0,
+                PortalState::Ready
+                | PortalState::Done { .. }
+                | PortalState::Failed
+                | PortalState::Expired => 0,
             })
             .fold(0usize, |acc, n| acc.saturating_add(n))
     }
@@ -1272,6 +1307,8 @@ impl ExtendedQueryState {
         let generation = txn.active_generation();
         self.portals
             .discard_retained_outside_generation(generation, txn);
+        self.portals
+            .expire_unsent_rows_of_ended_txn(txn.in_transaction_generation(), txn);
     }
 }
 
@@ -1914,7 +1951,19 @@ fn recheck_held_fetch_for_describe(
     {
         if let Some((id, true)) = txn.cursor_identity(name) {
             engine
-                .recheck_cursor_before_use_in_txn(ctx, session, txn, name, id)
+                .check_cursor_operation_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    engine::core::cursor_precedence::CursorCheck::DescribeStatement,
+                    &engine::core::cursor_precedence::CursorTarget {
+                        name,
+                        bound: Some(engine::core::cursor_precedence::BoundCursor {
+                            id,
+                            generation_ok: true,
+                        }),
+                    },
+                )
                 .map_err(HandlerError::Sql)?;
         }
     }
@@ -2066,14 +2115,19 @@ fn handle_describe_body(
                     ) {
                         match &portal.cursor_binding {
                             Some(b) if b.hold => {
-                                let (name, id) = (b.cursor_name.clone(), b.cursor_id);
-                                if !b.is_still_valid(txn) {
-                                    return Err(HandlerError::Sql(
-                                        engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
-                                    ));
-                                }
+                                let name = b.cursor_name.clone();
+                                let bound = b.bound(txn);
                                 engine
-                                    .recheck_cursor_before_use_in_txn(ctx, session, txn, &name, id)
+                                    .check_cursor_operation_in_txn(
+                                        ctx,
+                                        session,
+                                        txn,
+                                        engine::core::cursor_precedence::CursorCheck::DescribePortal,
+                                        &engine::core::cursor_precedence::CursorTarget {
+                                            name: &name,
+                                            bound: Some(bound),
+                                        },
+                                    )
                                     .map_err(HandlerError::Sql)?;
                             }
                             Some(_) => {}
@@ -2354,7 +2408,13 @@ fn handle_bind_body(
                 parsed.peel_session_route()
             {
                 engine
-                    .check_cursor_caller_in_txn(ctx, session, txn, name)
+                    .check_cursor_operation_in_txn(
+                        ctx,
+                        session,
+                        txn,
+                        engine::core::cursor_precedence::CursorCheck::Bind,
+                        &engine::core::cursor_precedence::CursorTarget::named(name),
+                    )
                     .map_err(HandlerError::Sql)?;
             }
             let columns = engine
@@ -2763,47 +2823,6 @@ fn execute_portal<'e, S: WireStream>(
             )
         };
 
-        // Issue #3575: 最初の Execute でも、Bind で記録したカーソルの個体と世代を、エンジンで `FETCH`
-        // を実行して位置を動かす前に照合する（`CLOSE` ＋ 同名・同じ結果列の再 `DECLARE` や Tx の
-        // 張り直しで別の個体の行を返さない）。判定順は個体の存在（`34000`）が権限の再検査（`42501`）
-        // より先。`FETCH` なのに束縛が無い場合も fail-closed で拒否する。位置は動かさない。
-        if let ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. }) =
-            parsed.peel_session_route()
-        {
-            let still_valid = state
-                .portals
-                .get(portal_name)
-                .and_then(|p| p.cursor_binding.as_ref())
-                .is_some_and(|b| b.is_still_valid(txn));
-            if !still_valid {
-                if let Some(portal) = state.portals.get_mut(portal_name) {
-                    set_state(portal, PortalState::Failed, &mut *txn);
-                }
-                txn.fail();
-                return Err(HandlerError::Sql(
-                    engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
-                ));
-            }
-            // 持ち越した個体は、位置を動かす前に D4 を再検査する（失敗時は個体を閉じ、行を送らない）。
-            let held = state
-                .portals
-                .get(portal_name)
-                .and_then(|p| p.cursor_binding.as_ref())
-                .filter(|b| b.hold)
-                .map(|b| (b.cursor_name.clone(), b.cursor_id));
-            if let Some((name, id)) = held {
-                if let Err(e) =
-                    engine.recheck_cursor_before_use_in_txn(ctx, session, txn, &name, id)
-                {
-                    if let Some(portal) = state.portals.get_mut(portal_name) {
-                        set_state(portal, PortalState::Failed, &mut *txn);
-                    }
-                    txn.fail();
-                    return Err(HandlerError::Sql(e));
-                }
-            }
-        }
-
         // SQL-40・Issue #1967: 結果を初めて具体化する前に読み取り権限を現在の主体で再検査する（中断保持分の再送も同じゲート）
         // （Bind 後の `REVOKE` や、別 portal の `SET ROLE` を反映する。fail-closed）。準備済み文が
         // 引けない場合も拒否する。未束縛のセッションでは何もしない。
@@ -2943,6 +2962,21 @@ fn execute_portal<'e, S: WireStream>(
             .portals
             .get(portal_name)
             .and_then(|portal| portal.prepared_snapshot.clone());
+        // `FETCH` の portal は、Bind で記録した個体の期待値を engine の行 5 の照合へ渡す（束縛が無ければ
+        // `Some(None)` で `enter(None)` となり `34000`）。portal は上で `Failed` へ倒し済みで、Tx の失敗化は
+        // エラー応答ごとに wire 層が行う。
+        let fetch_bound = matches!(
+            parsed.peel_session_route(),
+            ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
+        )
+        .then(|| {
+            state
+                .portals
+                .get(portal_name)
+                .and_then(|p| p.cursor_binding.as_ref())
+                .map(|b| b.bound(txn))
+        });
+        let bound_scope = fetch_bound.map(engine::core::cursor_precedence::BoundCursorScope::enter);
         let outcome = crate::simple_query::execute_with_emergency_registration(stream, || {
             match prepared_for_exec.as_deref() {
                 // Bind 時の結果列を渡し、`RETURNING` つきの書き込みは定義が変わっていれば書く前に拒否させる。
@@ -2967,6 +3001,7 @@ fn execute_portal<'e, S: WireStream>(
                 }
             }
         });
+        drop(bound_scope);
         let pending_notices = notices.finish();
         let moved = txn.take_cursor_motion();
         // 同期レプリケーション（Issue #2245）: commit した LSN の確認を、応答を書く前に待つ。取れなければ
@@ -3183,7 +3218,16 @@ fn execute_portal<'e, S: WireStream>(
         // 個体の照合（`34000`）が通った後に、持ち越した個体の D4 の再検査（ロール → 定義 → 権限 → 可視性）を行う。
         let held_gate = match (&portal.state, &portal.cursor_binding) {
             (PortalState::Suspended(_), Some(b)) if binding_ok => engine
-                .recheck_cursor_before_use_in_txn(ctx, session, txn, &b.cursor_name, b.cursor_id),
+                .check_cursor_operation_in_txn(
+                    ctx,
+                    session,
+                    txn,
+                    engine::core::cursor_precedence::CursorCheck::Resume,
+                    &engine::core::cursor_precedence::CursorTarget {
+                        name: &b.cursor_name,
+                        bound: Some(b.bound(txn)),
+                    },
+                ),
             _ => Ok(()),
         };
         match &portal.state {
@@ -3225,6 +3269,14 @@ fn execute_portal<'e, S: WireStream>(
         .get_mut(portal_name)
         .ok_or(HandlerError::UnknownPortal)?;
 
+    // Tx の終了で保持行を捨てた portal は、束縛の照合に依らず無条件に `34000` で拒否する（fail-closed）。
+    if matches!(portal.state, PortalState::Expired) {
+        set_state(portal, PortalState::Failed, &mut *txn);
+        return Err(HandlerError::Sql(
+            engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
+        ));
+    }
+
     // 完了済み portal（`Done`）の再 Execute は保持済みの完了タグを再送するだけで行を一切送出しないため、
     // カーソル束縛の検証より先に処理する（`CLOSE`／`COMMIT`／`ROLLBACK` 後に完了済み `FETCH` portal を
     // 再 Execute しても `34000` にせず、`Done` の扱いを `FETCH` 以外の portal と揃える）。
@@ -3263,7 +3315,7 @@ fn execute_portal<'e, S: WireStream>(
                 // 不変条件が将来崩れた場合に備え、それ以外（到達しないはずの `Ready`/`Done`）は panic ではなく
                 // fail-closed な内部エラーへ倒す（wire 入力経路で panic を避ける方針）。
                 PortalState::Failed => return Err(HandlerError::PortalFailed),
-                PortalState::Ready | PortalState::Done { .. } => {
+                PortalState::Ready | PortalState::Done { .. } | PortalState::Expired => {
                     return Err(internal_error(
                         "portal state machine invariant violated: expected Suspended state",
                     ))
@@ -3505,6 +3557,29 @@ pub(crate) fn handle_flush<S: WireStream>(stream: &mut S) -> io::Result<LoopSign
 
 #[cfg(test)]
 mod tests {
+    /// 行 5〜7 の判定は engine の 1 か所を通る。呼び出しは Bind・Describe(Statement／Portal)・再開の 4 か所だけで、
+    /// 最初の Execute は束縛の期待値を張ってから engine を呼ぶ。
+    #[test]
+    fn cursor_precedence_is_wired_through_one_engine_entry() {
+        let src = include_str!("extended_query.rs");
+        let prod = src
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        assert_eq!(prod.matches(".check_cursor_operation_in_txn(").count(), 4);
+        for gone in [
+            "check_cursor_caller_in_txn",
+            "recheck_cursor_before_use_in_txn",
+        ] {
+            assert!(!prod.contains(gone), "{gone}");
+        }
+        let scope = prod.find("BoundCursorScope::enter").expect("scope");
+        let exec = prod
+            .find("execute_prepared_in_txn_expecting_at(")
+            .expect("exec");
+        assert!(scope < exec);
+    }
+
     /// Issue #1967: portal は Bind 時点の準備済み文を保持し、後続の無名 statement の置換・破棄に
     /// 影響されない（Execute の権限再検査は現在の statement を引き直さずこの値を使う）。
     #[test]
@@ -4478,6 +4553,59 @@ mod tests {
         assert_eq!(rec.pending.last(), Some(&(2, false)));
     }
 
+    /// 終わった Tx の保持行つき `WITH HOLD` portal だけを失効させ、閉鎖を `PortalStore` の 1 か所から出すことを確かめる。
+    #[test]
+    fn expire_unsent_rows_targets_only_ended_hold_portals_with_rows() {
+        let mut rec = Recorder::default();
+        let mut store = PortalStore::new();
+        let mut ended = bound_portal(Some(1), suspended_state(2));
+        ended.bound_txn_generation = Some(1);
+        let mut same_gen = bound_portal(Some(2), suspended_state(2));
+        same_gen.bound_txn_generation = Some(3);
+        let mut no_rows = bound_portal(Some(3), suspended_state(0));
+        no_rows.bound_txn_generation = Some(1);
+        let mut idle_bound = bound_portal(Some(4), suspended_state(2));
+        idle_bound.bound_txn_generation = None;
+        let mut survived = bound_portal(Some(5), suspended_state(2));
+        survived.survived_sync = true;
+        let mut without_hold = bound_portal(Some(6), suspended_state(2));
+        if let Some(b) = without_hold.cursor_binding.as_mut() {
+            b.hold = false;
+        }
+        let no_binding = bound_portal(None, suspended_state(2));
+        for (n, p) in [
+            ("ended", ended),
+            ("same", same_gen),
+            ("norows", no_rows),
+            ("idle", idle_bound),
+            ("survived", survived),
+            ("nohold", without_hold),
+            ("nobinding", no_binding),
+        ] {
+            store.portals.insert(n.into(), p);
+        }
+        store.expire_unsent_rows_of_ended_txn(Some(3), &mut rec);
+        assert_eq!(rec.closed, vec![1]);
+        let expired = |n: &str| {
+            store
+                .portals
+                .get(n)
+                .is_some_and(|p| matches!(p.state, PortalState::Expired))
+        };
+        assert!(expired("ended"));
+        for n in ["same", "norows", "idle", "survived", "nohold", "nobinding"] {
+            assert!(!expired(n), "{n}");
+        }
+        // 新しい BEGIN の世代でも、終わった Tx の portal は失効する。
+        let mut rec2 = Recorder::default();
+        store.expire_unsent_rows_of_ended_txn(None, &mut rec2);
+        assert_eq!(rec2.closed, vec![2]);
+        // 失効済みの portal を後で捨てても二重に閉じない。
+        let mut rec3 = Recorder::default();
+        store.clear_all(&mut rec3);
+        assert!(!rec3.closed.contains(&1) && !rec3.closed.contains(&2));
+    }
+
     /// 保持行を手放す経路が入口の関数を迂回していないことを、ソースの形で固定する（書き忘れを CI で止める）。
     #[test]
     fn portal_state_and_store_mutations_go_through_entry_points() {
@@ -4508,6 +4636,17 @@ mod tests {
             if mutates {
                 assert!(
                     chunk.contains("release_portal("),
+                    "bypass: {}",
+                    &chunk[..chunk.len().min(60)]
+                );
+            }
+        }
+        for chunk in prod[start..end].split("\n    fn ") {
+            if chunk.contains("self.portals.values_mut(")
+                || chunk.contains("self.portals.iter_mut(")
+            {
+                assert!(
+                    chunk.contains("set_state(") || chunk.contains("release_portal("),
                     "bypass: {}",
                     &chunk[..chunk.len().min(60)]
                 );
