@@ -1314,7 +1314,7 @@ pub(super) enum AutoNameRetake {
     Strict,
 }
 
-/// 簡易クエリ・`COPY`・関数 EXECUTE の拒否集合の ACL の読み取り元（Issue #4039）。結線済みの改名・列の改名／DROP・作り直し
+/// 結線済みの形の ACL の読み取り元（Issue #4039）。関数 EXECUTE の拒否集合が使う（簡易クエリ・`COPY` は [`acl_source_for_txn`]）。結線済みの改名・列の改名／DROP・作り直し
 /// （[`renamed_acl_writer`]）と、USAGE・権限・ロール・所有者の DDL だけの Tx（`ddl_acl_writer_wired`。Issue #4151）は
 /// [`AclSource::Writer`]。それ以外は `None`（確定済みカタログ。後続の閉鎖ゲートが先に効く形）。
 pub(super) fn acl_source_for_wired_txn<'t>(
@@ -1333,8 +1333,8 @@ pub(super) fn acl_source_for_wired_txn<'t>(
     }
 }
 
-/// 拡張クエリ（Parse・Describe(S)・Bind・Execute 前の再検査・USAGE の再検査・同一性の照会）の、DDL 済みの Tx の読み取り元
-/// （Issue #4343）。[`acl_source_for_wired_txn`] が `Some` ならそれ。それ以外の DDL 済みの Tx（write txn あり）は
+/// 簡易クエリ・`COPY`・拡張クエリ（Parse・Describe(S)・Bind・Execute 前の再検査・USAGE の再検査・同一性の照会）の、DDL 済みの Tx の
+/// 読み取り元（Issue #4343・#4344）。[`acl_source_for_wired_txn`] が `Some` ならそれ。それ以外の DDL 済みの Tx（write txn あり）は
 /// [`AclSource::WriterGuarded`]（write txn で判定し、同じ Tx で作った関係への参照だけ従来どおり `42P01`。確定済みカタログは
 /// 存在の照合にだけ使い、受理には使わない）。DDL を積んでいない Tx・write txn 未取得・`Failed` は `None`。
 pub(super) fn acl_source_for_txn<'t>(

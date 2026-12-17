@@ -702,7 +702,22 @@ fn function_ddl_with_drop_column_closes_the_re_add_and_the_reads() {
             &mut owner
         };
         let got = tag(&tx(core, "alice", who, &mut t, &follow));
-        assert!(got.starts_with("0A000"), "{follow}: {got}");
+        if follow.starts_with("SELECT") {
+            // 読み取りは write txn の ACL で判定し、DDL を確定させた世界と同じ SQLSTATE（#4344）。
+            let mut oowner = owner_for("alice");
+            let mut ot = w.oracle.new_session_transaction();
+            step(&w.oracle, "alice", &mut oowner, &mut ot, "BEGIN");
+            for d in ddl {
+                step(&w.oracle, "alice", &mut oowner, &mut ot, d);
+            }
+            step(&w.oracle, "alice", &mut oowner, &mut ot, "COMMIT");
+            let mut ot = w.oracle.new_session_transaction();
+            let want = tag(&tx(&w.oracle, "alice", &mut subject, &mut ot, &follow));
+            assert!(got.starts_with("42501"), "{follow}: {got}");
+            assert_eq!(got, want, "{follow}");
+        } else {
+            assert!(got.starts_with("0A000"), "{follow}: {got}");
+        }
         let _ = tx(core, "alice", &mut owner, &mut t, "ROLLBACK");
     }
 }
