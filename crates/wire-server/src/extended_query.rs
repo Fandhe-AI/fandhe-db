@@ -901,9 +901,6 @@ struct CursorBinding {
 }
 
 impl CursorBinding {
-    /// Bind 時に記録した世代・カーソル個体が現在も有効かを返す。初回 Execute と
-    /// 中断保持分の再送出の双方が共有する照合条件（束縛なしの扱いと失敗時の状態遷移は
-    /// 各呼び出し元が決める）。
     /// 行 5 の照合に渡す期待値（世代は wire だけが知る）。
     fn bound(
         &self,
@@ -915,6 +912,9 @@ impl CursorBinding {
         }
     }
 
+    /// Bind 時に記録した世代・カーソル個体が現在も有効かを返す。初回 Execute と
+    /// 中断保持分の再送出の双方が共有する照合条件（束縛なしの扱いと失敗時の状態遷移は
+    /// 各呼び出し元が決める）。
     fn is_still_valid(&self, txn: &engine::sql::transaction::SessionTransaction) -> bool {
         txn.active_generation() == self.txn_generation
             && txn.cursor_id(&self.cursor_name) == Some(self.cursor_id)
