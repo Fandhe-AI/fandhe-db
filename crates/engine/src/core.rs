@@ -3287,21 +3287,22 @@ fn oid_ddl_arms(parsed: &ParsedSql) -> bool {
     }
 }
 
-/// writer を取る前に払い出しの先取りを確保する文か（SCHEMA 配下の作成が起きうる文）。
-/// 個数は固定の標準量で、文ごとの見積もりはしない。
-fn oid_prefetch_wanted(parsed: &ParsedSql) -> bool {
+/// writer を取る前に払い出しの先取りを確保する文（SCHEMA 配下の作成が起きうる文）の DDL 文種。
+/// 個数は固定の標準量で、文ごとの見積もりはしない。先取りの前に同じ文種の権限検査を通すために返す。
+fn oid_prefetch_kind(parsed: &ParsedSql) -> Option<crate::sql::privilege_gate::DdlStatementKind> {
+    use crate::sql::privilege_gate::DdlStatementKind as K;
     match parsed {
-        ParsedSql::SessionRouted(routed) => oid_prefetch_wanted(routed.inner()),
-        ParsedSql::CreateTable(_)
-        | ParsedSql::CreateTableAs(_)
-        | ParsedSql::CreateView(_)
-        | ParsedSql::CreateMaterializedView(_)
-        | ParsedSql::CreateIndex(_)
-        | ParsedSql::CreateType(_)
-        | ParsedSql::CreateSequence(_)
-        | ParsedSql::AlterTable(_) => true,
-        ParsedSql::CreateSchema(stmt) => !stmt.elements.is_empty(),
-        _ => false,
+        ParsedSql::SessionRouted(routed) => oid_prefetch_kind(routed.inner()),
+        ParsedSql::CreateTable(_) => Some(K::CreateTable),
+        ParsedSql::CreateTableAs(_) => Some(K::CreateTableAs),
+        ParsedSql::CreateView(_) => Some(K::CreateView),
+        ParsedSql::CreateMaterializedView(_) => Some(K::CreateMaterializedView),
+        ParsedSql::CreateIndex(_) => Some(K::CreateIndex),
+        ParsedSql::CreateType(_) => Some(K::CreateType),
+        ParsedSql::CreateSequence(_) => Some(K::CreateSequence),
+        ParsedSql::AlterTable(_) => Some(K::AlterTable),
+        ParsedSql::CreateSchema(stmt) if !stmt.elements.is_empty() => Some(K::CreateSchema),
+        _ => None,
     }
 }
 
@@ -11805,7 +11806,10 @@ impl EngineCore {
         } else {
             crate::catalog::oid_ddl::suspend_oid_ddl_scope()
         };
-        if armed && oid_prefetch_wanted(parsed) && self.oid_prefetch_needed(ctx, parsed) {
+        // 権限のない文は先取りの commit もロック待ちも起こさず、本体が本来の `42501` を返す。
+        let permitted = oid_prefetch_kind(parsed)
+            .is_some_and(|k| crate::sql::privilege_gate::require_ddl(session, k).is_ok());
+        if armed && permitted && self.oid_prefetch_needed(ctx, parsed) {
             crate::catalog::oid_ddl::prefetch_oid_headroom(
                 &self.storage,
                 ctx.tenant_id(),

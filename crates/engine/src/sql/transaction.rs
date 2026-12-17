@@ -1435,16 +1435,22 @@ impl<'e> SessionTransaction<'e> {
                     // `begin_read_txn()` と同じ確定状態になる（writer の前に開くとゲート待ちの間の
                     // 他者の commit を跨ぎうる）。失敗時は writer を解放して固定文言の `XX000`。
                     TxnOrigin::Implicit => {
-                        // OID の払い出しの先取り（Issue #4376）。束縛済みのテナントだけが対象で、
-                        // 待たない取得はロックを待たない約束のため行わない。
-                        if let (false, Some(tenant)) =
-                            (acquire.is_nowait(), session.resolution_tenant())
-                        {
-                            crate::catalog::oid_ddl::prefetch_oid_headroom(
-                                storage,
-                                tenant,
-                                crate::catalog::oid_ddl::PREFETCH_WANT,
-                            )?;
+                        // OID の払い出しの先取り（Issue #4376）。束縛済みのテナントだけが対象。
+                        // 待たない取得は待たない先取りにする。
+                        if let Some(tenant) = session.resolution_tenant() {
+                            if acquire.is_nowait() {
+                                crate::catalog::oid_ddl::prefetch_oid_headroom_nowait(
+                                    storage,
+                                    tenant,
+                                    crate::catalog::oid_ddl::PREFETCH_WANT,
+                                )?;
+                            } else {
+                                crate::catalog::oid_ddl::prefetch_oid_headroom(
+                                    storage,
+                                    tenant,
+                                    crate::catalog::oid_ddl::PREFETCH_WANT,
+                                )?;
+                            }
                         }
                         let acquired = if acquire.is_nowait() {
                             storage.begin_explicit_write_txn_nowait()
@@ -2866,8 +2872,14 @@ impl<'e> SessionTransaction<'e> {
                     return Err(SqlSurfaceError::ReadOnlySqlTransaction);
                 }
                 // OID の払い出しの先取り（Issue #4376）。writer を取る前の独立した commit で確保する。
-                // 待たない取得（`NOWAIT`・`SKIP LOCKED`）はロックを待たない約束のため行わない。
-                if !acquire.is_nowait() {
+                // 待たない取得（`NOWAIT`・`SKIP LOCKED`）は待たない先取りにする。
+                if acquire.is_nowait() {
+                    crate::catalog::oid_ddl::prefetch_oid_headroom_nowait(
+                        active.storage,
+                        ctx.tenant_id(),
+                        crate::catalog::oid_ddl::PREFETCH_WANT,
+                    )?;
+                } else {
                     crate::catalog::oid_ddl::prefetch_oid_headroom(
                         active.storage,
                         ctx.tenant_id(),

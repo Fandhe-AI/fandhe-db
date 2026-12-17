@@ -433,3 +433,64 @@ fn prefetch_commit_does_not_raise_serialization_failure() {
         assert_eq!(ledger(&core, A).len(), 1, "change_log={change_log}");
     }
 }
+
+/// 権限のないセッションは先取りの commit を起こさず、本来の `42501` で失敗する。
+#[test]
+fn denied_ddl_does_not_prefetch() {
+    let (core, _g) = new_core("oid-ddl-denied-prefetch");
+    let mut ok = session();
+    run(&core, A, &mut ok, "CREATE SCHEMA s");
+    assert!(!scope_table_exists(&core));
+    let mut denied = SessionState::default();
+    assert_eq!(
+        code(&core, A, &mut denied, "CREATE TABLE s.t (a TEXT)"),
+        "42501"
+    );
+    assert!(!scope_table_exists(&core));
+}
+
+/// 停止中は OID を要る作成だけが `55000`。DML・明示 Tx の書き込み・`public` 向け DDL は拒否しない。
+#[test]
+fn suspended_rejects_only_oid_allocating_ddl() {
+    let (core, _g) = new_core("oid-ddl-suspended");
+    let mut s = session();
+    run(&core, A, &mut s, "CREATE SCHEMA s");
+    run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
+    let mut core = core;
+    core.storage
+        .advance_restore_generation_with_floor(0)
+        .expect("advance");
+    core.storage
+        .oid_allocator()
+        .set_state_for_test(A, TENANT_OID_MIN, TENANT_OID_MIN);
+    run(&core, A, &mut s, "INSERT INTO p (a) VALUES ('x')");
+    run(&core, A, &mut s, "CREATE TABLE q (a TEXT)");
+    let mut txn = core.new_session_transaction();
+    txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+    txn_run(&core, A, &mut s, &mut txn, "INSERT INTO p (a) VALUES ('y')");
+    txn_run(&core, A, &mut s, &mut txn, "UPDATE p SET a = 'z'");
+    txn_run(&core, A, &mut s, &mut txn, "COMMIT");
+    assert_eq!(code(&core, A, &mut s, "CREATE TABLE s.t (a TEXT)"), "55000");
+    assert!(ledger(&core, A).is_empty());
+}
+
+/// 待たない取得で writer を得た明示 Tx でも、先取りの枠が確保され SCHEMA 配下の作成が `54000` にならない。
+#[test]
+fn nowait_writer_txn_can_create_schema_objects() {
+    {
+        let lock = "LOCK TABLE p IN ACCESS EXCLUSIVE MODE NOWAIT";
+        let (core, _g) = new_core("oid-ddl-nowait");
+        let mut s = session();
+        run(&core, A, &mut s, "CREATE SCHEMA s");
+        run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
+        core.storage
+            .oid_allocator()
+            .set_state_for_test(A, TENANT_OID_MIN, TENANT_OID_MIN);
+        let mut txn = core.new_session_transaction();
+        txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+        txn_run(&core, A, &mut s, &mut txn, lock);
+        txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
+        txn_run(&core, A, &mut s, &mut txn, "COMMIT");
+        assert_eq!(ledger(&core, A).len(), 1, "{lock}");
+    }
+}

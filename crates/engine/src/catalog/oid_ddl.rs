@@ -21,7 +21,7 @@ use crate::sql::allowlist::SqlSurfaceError;
 use crate::storage::Storage;
 
 use super::oid_alloc::{
-    allocate_with_in_txn, ensure_oid_headroom, OidAllocError, OidAllocator, MAX_OIDS_PER_CALL,
+    allocate_with_in_txn, ensure_oid_headroom_with, OidAllocError, OidAllocator, MAX_OIDS_PER_CALL,
     OID_TXN_RESERVE,
 };
 use super::oid_ledger::{self, OidObjectKind};
@@ -47,6 +47,8 @@ const SCHEMA_KINDS: [OidObjectKind; 6] = [
 struct Active {
     scope: Box<str>,
     alloc: Arc<OidAllocator>,
+    /// 張った時点で払い出せない理由（停止中・印の読み取り失敗）。OID を要る作成だけが失敗する。
+    blocked: Option<OidAllocError>,
 }
 
 struct Frame {
@@ -86,9 +88,15 @@ pub(crate) fn arm_oid_ddl_scope(storage: &Storage, tenant: &str) -> OidDdlScopeG
     if storage.is_read_replica() || storage.is_temp_scoped() || validate_tenant(tenant).is_err() {
         return push(None);
     }
+    let blocked = match storage.oid_allocator().is_suspended(storage) {
+        Ok(false) => None,
+        Ok(true) => Some(OidAllocError::Suspended),
+        Err(e) => Some(e),
+    };
     push(Some(Active {
         scope: tenant.into(),
         alloc: Arc::clone(storage.oid_allocator()),
+        blocked,
     }))
 }
 
@@ -123,12 +131,12 @@ fn record_failure(e: OidAllocError) {
 }
 
 /// 現在の区間が有効ならスコープと払い出し器を返す。
-fn current() -> Option<(Box<str>, Arc<OidAllocator>)> {
+fn current() -> Option<(Box<str>, Arc<OidAllocator>, Option<OidAllocError>)> {
     STACK.with(|s| {
         s.borrow()
             .last()
             .and_then(|f| f.active.as_ref())
-            .map(|a| (a.scope.clone(), Arc::clone(&a.alloc)))
+            .map(|a| (a.scope.clone(), Arc::clone(&a.alloc), a.blocked.clone()))
     })
 }
 
@@ -146,9 +154,13 @@ pub(crate) fn register_created_in_txn(
     if !is_schema_key(key) {
         return Ok(());
     }
-    let Some((scope, alloc)) = current() else {
+    let Some((scope, alloc, blocked)) = current() else {
         return Ok(());
     };
+    if let Some(e) = blocked {
+        record_failure(e);
+        return Err(CatalogError::CorruptSchema(ALLOC_FAILED.to_string()));
+    }
     oid_ledger::remove_in_txn(write_txn, &scope, kind, key)?;
     let mut block = allocate_with_in_txn(&alloc, write_txn, &scope, 1).map_err(|e| {
         record_failure(e);
@@ -170,7 +182,7 @@ pub(crate) fn forget_dropped_in_txn(
     if !is_schema_key(key) {
         return Ok(());
     }
-    let Some((scope, _)) = current() else {
+    let Some((scope, _, _)) = current() else {
         return Ok(());
     };
     oid_ledger::remove_in_txn(write_txn, &scope, kind, key)?;
@@ -184,7 +196,7 @@ pub(crate) fn forget_schema_objects_in_txn(
     schema_id: u64,
     interruptible: bool,
 ) -> Result<()> {
-    let Some((scope, _)) = current() else {
+    let Some((scope, _, _)) = current() else {
         return Ok(());
     };
     let start = format!("#{schema_id}.");
@@ -222,24 +234,45 @@ pub(crate) fn prefetch_oid_headroom(
     tenant: &str,
     want: u32,
 ) -> std::result::Result<(), SqlSurfaceError> {
+    prefetch_with(storage, tenant, want, true)
+}
+
+/// [`prefetch_oid_headroom`] の待たない版（`NOWAIT`・`SKIP LOCKED`）。writer を他者が保持していれば
+/// 何もせず `Ok`（後続の待たない取得が競合を報告する）。
+pub(crate) fn prefetch_oid_headroom_nowait(
+    storage: &Storage,
+    tenant: &str,
+    want: u32,
+) -> std::result::Result<(), SqlSurfaceError> {
+    prefetch_with(storage, tenant, want, false)
+}
+
+fn prefetch_with(
+    storage: &Storage,
+    tenant: &str,
+    want: u32,
+    wait: bool,
+) -> std::result::Result<(), SqlSurfaceError> {
     if storage.is_read_replica() || storage.is_temp_scoped() || validate_tenant(tenant).is_err() {
         return Ok(());
     }
     let want = want.clamp(1, MAX_OIDS_PER_CALL);
-    match ensure_oid_headroom(storage, tenant, want) {
+    match ensure_oid_headroom_with(storage, tenant, want, wait) {
         Ok(()) => Ok(()),
-        Err(OidAllocError::Exhausted) => match ensure_oid_headroom(storage, tenant, 1) {
+        Err(OidAllocError::Exhausted) => match ensure_oid_headroom_with(storage, tenant, 1, wait) {
             Ok(()) | Err(OidAllocError::Exhausted) => Ok(()),
-            Err(e) => prefetch_failure(e),
+            Err(e) => prefetch_failure(e, wait),
         },
-        Err(e) => prefetch_failure(e),
+        Err(e) => prefetch_failure(e, wait),
     }
 }
 
-fn prefetch_failure(e: OidAllocError) -> std::result::Result<(), SqlSurfaceError> {
+fn prefetch_failure(e: OidAllocError, wait: bool) -> std::result::Result<(), SqlSurfaceError> {
     match e {
         // この文脈では先取りできない（writer を保持している等）。払い出し側の判定に委ねる。
-        OidAllocError::Unavailable | OidAllocError::ReadOnly => Ok(()),
+        // 停止中も委ねる（OID を要る作成だけが `55000`。DML・`public` 向け DDL は拒否しない）。
+        OidAllocError::Unavailable | OidAllocError::ReadOnly | OidAllocError::Suspended => Ok(()),
+        OidAllocError::LockNotAvailable if !wait => Ok(()),
         // 待機中に文の期限が来ていたら `55P03` ではなく `57014`（writer 取得と同じ写像）。
         OidAllocError::LockNotAvailable => Err(crate::interrupt::lock_wait_error()),
         other => Err(SqlSurfaceError::from(other)),

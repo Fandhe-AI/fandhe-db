@@ -186,6 +186,11 @@ impl OidAllocator {
         Ok(st)
     }
 
+    /// 復元・昇格後の停止中か（印の読み取りに失敗したときは `Err`）。
+    pub(crate) fn is_suspended(&self, storage: &Storage) -> Result<bool, OidAllocError> {
+        Ok(self.floor_state(storage)?.suspended)
+    }
+
     fn snapshot(&self, scope: &str) -> Option<ScopeState> {
         let map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
         map.get(scope).copied()
@@ -268,10 +273,21 @@ fn check_context(storage: &Storage, scope: &str) -> Result<u32, OidAllocError> {
 /// 呼び出し元が writer を持っていない時点で呼ぶ（持っていれば `Unavailable`）。利用者の txn とは別の
 /// 短い commit で上限を進め、成功した後にだけメモリの上限を進める。残りが十分なら何も書かない。
 /// レプリカ・一時 DB は拒否する。範囲に収まらない要求は何も書かず `Exhausted`。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ensure_oid_headroom(
     storage: &Storage,
     scope: &str,
     want: u32,
+) -> Result<(), OidAllocError> {
+    ensure_oid_headroom_with(storage, scope, want, true)
+}
+
+/// [`ensure_oid_headroom`] の本体。`wait` が偽なら writer を待たず、他者が保持していれば `LockNotAvailable`。
+pub(crate) fn ensure_oid_headroom_with(
+    storage: &Storage,
+    scope: &str,
+    want: u32,
+    wait: bool,
 ) -> Result<(), OidAllocError> {
     let floor = check_context(storage, scope)?;
     if want == 0 || want > MAX_OIDS_PER_CALL {
@@ -282,7 +298,12 @@ pub(crate) fn ensure_oid_headroom(
     if alloc.snapshot(scope).is_some_and(|st| enough(&st)) {
         return Ok(());
     }
-    let mut txn = storage.begin_write_txn().map_err(|e| match e {
+    let begun = if wait {
+        storage.begin_write_txn()
+    } else {
+        storage.begin_explicit_write_txn_nowait()
+    };
+    let mut txn = begun.map_err(|e| match e {
         StorageError::WriteLockTimeout => OidAllocError::LockNotAvailable,
         StorageError::WriteTxnHeldByCurrentSession => OidAllocError::Unavailable,
         _ => OidAllocError::Storage,
