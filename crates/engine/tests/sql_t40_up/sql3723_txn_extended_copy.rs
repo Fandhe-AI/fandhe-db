@@ -376,14 +376,14 @@ fn assert_rejected(label: &str, setup: &[&str], ddl: &[&str], sql: &str) {
 
 const COPY_T: &str = "COPY t (id, body) FROM STDIN USING OPERATION_ID 'c3723-rej'";
 
-/// 権限・ポリシー等の DDL（`guarded`）の後は拒否のまま（確定済みカタログから権限を読むため）。
-// tracked: #4346
+/// 関数の DDL を含む `guarded` の後は拒否のまま（確定済みカタログから権限を読むため）。
+// tracked: #4350
 #[test]
 fn extended_copy_after_guarded_ddl_is_still_rejected() {
     assert_rejected(
         "guarded",
-        &[],
-        &["CREATE ROLE rx", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
+        &["CREATE FUNCTION f3723() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$"],
+        &["CREATE ROLE rx", "DROP FUNCTION f3723"],
         COPY_T,
     );
 }

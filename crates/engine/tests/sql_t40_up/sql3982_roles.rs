@@ -281,10 +281,8 @@ fn bound_role_matrix_for_insert_after_drop_is_pinned_per_principal_and_entry() {
 }
 
 /// 同じ Tx の中の `REVOKE`（DROP の後）は、主体の文に古い権限で通る経路を残さない。`s` の中の表への `REVOKE` は、表の DDL の後は
-/// DDL の段で固定文言の `0A000` になり Tx が `Failed` になる（主体の文へは届かない）。公開表 `audit` への `REVOKE` は積めるが、
-/// その後の主体の文は guarded（権限・ポリシー・ロール・トリガの DDL の後）で固定文言の `0A000`。`REVOKE` を確定させた基準の
-/// 世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。#3533 の残件）。
-// tracked: #4345
+/// DDL の段で固定文言の `0A000` になり Tx が `Failed` になる（主体の文へは届かない）。公開表 `audit` への `REVOKE` は積め、
+/// その後の主体の文は write txn の ACL で判定されて `42501`（`REVOKE` を確定させた基準の世界と同じ。Issue #4345）。
 #[test]
 #[allow(clippy::needless_range_loop)]
 fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
@@ -334,16 +332,9 @@ fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
                 } else {
                     run(&w.core, "alice", &mut subject, &mut t, sql)
                 };
-                // 公開表 `audit` への `REVOKE` の後は、簡易・拡張とも guarded（権限・ポリシー・ロール・トリガの DDL の後）の固定文言の
-                // `0A000`（トリガ本体の権限は実行の段で判定される。古い権限で通らない）。
                 assert_eq!(
                     code(&r),
-                    "0A000",
-                    "form={form} ext={extended}: {}",
-                    shown(&r)
-                );
-                assert!(
-                    shown(&r).contains("after privilege, policy, role or trigger DDL"),
+                    "42501",
                     "form={form} ext={extended}: {}",
                     shown(&r)
                 );

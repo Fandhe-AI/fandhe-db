@@ -153,10 +153,10 @@ fn set_role_stays_closed_after_role_and_owner_ddl() {
     }
 }
 
-/// 他の種別・DDL との混在と、結合 DML・データ変更 CTE・カーソルは固定文言の `0A000` で閉じたまま。
-// tracked: #4345, #4346
+/// 他の種別・DDL との混在は受理し（結果はオラクルと一致: `sql4345_guarded_mixtures`）、結合 DML・データ変更 CTE・カーソルは固定文言の `0A000` で閉じたまま。
+// tracked: #4346
 #[test]
-fn mixtures_and_unlisted_forms_stay_closed() {
+fn mixtures_are_accepted_and_unlisted_forms_stay_closed() {
     let mixes: &[&[&str]] = &[
         &["CREATE ROLE rn", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
         &["ALTER TABLE t OWNER TO rc", "CREATE TABLE late (a TEXT)"],
@@ -172,7 +172,7 @@ fn mixtures_and_unlisted_forms_stay_closed() {
             step_ok(&core, "alice", &mut a, &mut txn, d);
         }
         let r = step(&core, "alice", &mut a, &mut txn, "SELECT a FROM s.t");
-        assert!(r.starts_with("0A000|"), "{ddls:?}: {r}");
+        assert!(r.starts_with("rows"), "{ddls:?}: {r}");
     }
     for stmt in [
         "UPDATE t SET a = 'x' FROM s.t u WHERE t.a = u.a",

@@ -543,7 +543,7 @@ fn rolled_back_explain_and_copy_leave_no_stale_state_for_a_same_named_table() {
 
 /// 結線していない形は `0A000` で fail-closed（Tx は `Failed`）。SCHEMA の DDL・権限の DDL の後の `COPY`・`EXPLAIN`
 /// （DROP の後の `EXPLAIN` は #3721、`COPY FROM` は #3773 で受理。DROP の後の `COPY TO` は別テスト）。
-// tracked: #4338, #4345
+// tracked: #4338
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_forms_after_ddl_are_rejected_with_0a000() {
@@ -552,14 +552,24 @@ fn unwired_forms_after_ddl_are_rejected_with_0a000() {
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
         .expect("create");
     // (ラベル, 積む DDL)。
-    let setups: [(&str, &[&str]); 2] = [
+    let setups: [(&str, &[&str]); 1] = [
         // 要素つき作成は `schema_reshaped`（空の SCHEMA を足しただけの形は Issue #3748 で受理に変わった）。
         ("schema", &["CREATE SCHEMA sx CREATE TABLE sxt (k INTEGER)"]),
-        (
-            "guarded",
-            &["CREATE ROLE rx", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
-        ),
     ];
+    // 結線済みの guarded の混在（ロールとポリシー）は受理する（Issue #4345。結果は `sql4345_guarded_mixtures` がオラクルと照合）。
+    for follow in ["EXPLAIN SELECT id FROM t", "COPY t TO STDOUT"] {
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, "CREATE ROLE rx");
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        );
+        assert_eq!(follow_code(&core, &mut session, &mut txn, follow), "ok");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
     core.execute_sql_in_session(
         &ctx("alice"),
         &mut session,

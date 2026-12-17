@@ -204,9 +204,9 @@ fn matview_forms_stay_fixed_per_form() {
     );
 }
 
-/// 未結線の guarded（権限は Issue #4151 で受理に変わった）の Tx は、受理側の形（結合形・`MERGE`・CTE・素の SELECT・述語形）の全部を、DDL の種類によらず 1 つの固定文言の
-/// `0A000` で拒否する。
-// tracked: #4345
+/// 結線済みの guarded の混在の Tx は、結合 DML・`MERGE` の EXPLAIN を DDL の種類によらず 1 つの固定文言の `0A000` で拒否する（受け皿は #4346）。
+/// それ以外の形（CTE・素の SELECT・述語形）は受理し、結果は同じ DDL を先に確定させた世界（オラクル）と一致する（Issue #4345）。
+// tracked: #4346
 #[test]
 fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
     let forms = [
@@ -244,12 +244,22 @@ fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
                     let sql = format!("{p}{body}");
                     let (c, m, st) = answer(&w, owner_alice(), ddl, &sql);
                     let what = format!("{ddl} / {name} [{p}] rows={alice_rows} others={others}");
-                    assert_eq!(
-                        (c.as_str(), m.as_str(), st.as_str()),
-                        ("0A000", GUARDED_MSG, "Failed"),
-                        "{what}"
-                    );
-                    assert_no_names(&m, &what);
+                    if matches!(name, "update-from" | "delete-using" | "merge") {
+                        assert_eq!(
+                            (c.as_str(), m.as_str(), st.as_str()),
+                            ("0A000", GUARDED_MSG, "Failed"),
+                            "{what}"
+                        );
+                        assert_no_names(&m, &what);
+                        continue;
+                    }
+                    let wo = guarded_world(alice_rows, others);
+                    let mut o = owner_alice();
+                    for d in ddl.split(" ;; ") {
+                        auto(&wo, "alice", &mut o, d);
+                    }
+                    let want = answer(&wo, owner_alice(), "SHOW statement_timeout", &sql);
+                    assert_eq!((c, m, st), want, "{what}");
                 }
             }
         }

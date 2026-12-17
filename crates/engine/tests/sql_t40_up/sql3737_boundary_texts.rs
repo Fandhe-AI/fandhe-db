@@ -355,15 +355,12 @@ fn fixed_rejection_texts_do_not_vary_with_the_target() {
     assert_ne!(truncate_texts[0], child_texts[0]);
 }
 
-/// B6: ロールの定義の変更の後（#3533 の残件。権限の DDL だけの Tx は #4152、トリガの DDL だけの Tx は #4153 で受理に変わった）と SCHEMA の DDL の後（#3700）は、UPDATE・DELETE が従来どおり
-/// 固定文言の `0A000` で閉じたまま。拒否された Tx は `ROLLBACK` の後に何も残らない。
-// tracked: #4345
+/// B6: SCHEMA の削除・改名・要素つき作成の後は、UPDATE・DELETE が従来どおり固定文言の `0A000` で閉じたまま。
+/// 結線済みの種別の混在（ロールとポリシー・ロールとトリガ。Issue #4345）は受理する。どちらも `ROLLBACK` の後に何も残らない。
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn statements_after_role_and_schema_ddl_stay_closed() {
     let schema_text = "0A000|not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
-    let security_text = "0A000|not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-    let _ = (schema_text, security_text);
     for (label, ddl, who_bound, want) in [
         // 要素つき作成は `schema_reshaped`（空の SCHEMA を足しただけの形は Issue #3748 で受理に変わった）。
         (
@@ -376,14 +373,14 @@ fn statements_after_role_and_schema_ddl_stay_closed() {
             "create-role-with-policy",
             "CREATE ROLE rz ;; ALTER TABLE s.t ENABLE ROW LEVEL SECURITY",
             true,
-            security_text,
+            "",
         ),
-        // Issue #4153・#4154: トリガとロールの混在は、どちらの許可リストも受理しない形（`ddl_trigger_only`・`ddl_acl_catalog_only` が共に偽）。
+        // Issue #4345: トリガとロールの混在も受理する。
         (
             "create-role-with-trigger",
             "CREATE ROLE rz ;; CREATE TRIGGER zz AFTER UPDATE ON s.t FOR EACH STATEMENT EXECUTE FUNCTION recs()",
             true,
-            security_text,
+            "",
         ),
     ] {
         for stmt in [
@@ -422,7 +419,11 @@ fn statements_after_role_and_schema_ddl_stay_closed() {
                     tx(&core, "alice", &mut s, &mut txn, stmt)
                 };
                 let got = verdict(&r);
-                assert_eq!(got, want, "{label} extended={extended}: {stmt}");
+                if want.is_empty() {
+                    assert!(!got.starts_with("0A000"), "{label}: {stmt}: {got}");
+                } else {
+                    assert_eq!(got, want, "{label} extended={extended}: {stmt}");
+                }
                 let _ = tx(&core, "alice", &mut s, &mut txn, "ROLLBACK");
                 assert_eq!(
                     probe_auto(&core, "alice", PROBE_SET[1]),

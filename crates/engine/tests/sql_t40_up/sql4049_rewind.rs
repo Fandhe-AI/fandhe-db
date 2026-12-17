@@ -225,7 +225,8 @@ fn rollback_to_after_ddl_keeps_the_ddl_and_undoes_later_writes() {
 }
 
 /// 拡張クエリの Execute が失敗して `Failed` になった後、`ROLLBACK TO` で `InTransaction` に戻り、同じ文の再送が基準と一致する。
-// tracked: #4345
+/// ロールの DDL の後に受理される形（CTE の結合）は、失敗せず基準と一致する（Issue #4345）。結合 DML の EXPLAIN は閉じたまま（受け皿は #4346）。
+// tracked: #4346
 #[test]
 fn failed_extended_execute_recovers_via_rollback_to() {
     for name in NAMES {
@@ -236,10 +237,11 @@ fn failed_extended_execute_recovers_via_rollback_to() {
         ok(&w.core, "alice", &mut s, &mut t, "CREATE ROLE rx");
         let p = parse(&w, &s, &t, form(name));
         let st = stages(&w, "alice", &mut s, &mut t, &p, &[]);
-        assert!(
-            st.execute.starts_with("0A000") && st.execute.ends_with("[Failed]"),
-            "{name}: {st:?}"
-        );
+        if !st.execute.starts_with("0A000") {
+            assert_eq!(st.execute, oracle(name), "{name}: {st:?}");
+            continue;
+        }
+        assert!(st.execute.ends_with("[Failed]"), "{name}: {st:?}");
         ok(&w.core, "alice", &mut s, &mut t, "ROLLBACK TO sp");
         assert_eq!(
             format!("{:?}", t.status()),

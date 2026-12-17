@@ -355,7 +355,7 @@ fn verbose_writes_nothing_and_leaves_the_ledger_unused() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #4335, #4345
+// tracked: #4335, #4346
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
@@ -390,9 +390,9 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
             "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             format!("{V}{M_DEL}"),
         ),
-        // tracked: #4345
+        // tracked: #4346
         ("guarded-join", &[], "CREATE ROLE rx", format!("{V}{jd}")),
-        // tracked: #4345
+        // tracked: #4346
         (
             "guarded-merge",
             &[],

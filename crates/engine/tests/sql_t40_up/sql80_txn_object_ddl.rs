@@ -489,7 +489,6 @@ fn statements_after_a_schema_change_are_rejected_fail_closed() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
-// tracked: #4345
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {
@@ -512,6 +511,12 @@ fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {
                 tx_ok(&core, &mut session, &mut txn, p);
             }
             tx_ok(&core, &mut session, &mut txn, "CREATE SCHEMA app");
+            // 空の SCHEMA の追加とロールの作成の混在では、`CREATE TABLE` は受理する（Issue #4345。結果は autocommit と同じ）。
+            if sql == CREATE_T {
+                tx_ok(&core, &mut session, &mut txn, sql);
+                rollback(&core, &mut session, &mut txn);
+                continue;
+            }
             assert_eq!(
                 tx_code(&core, &mut session, &mut txn, sql),
                 "0A000",
