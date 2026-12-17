@@ -360,3 +360,78 @@ fn half_missing_ledger_row_is_corrupt_not_backfilled() {
         .expect("fwd")
         .is_none());
 }
+
+fn remove(s: &Storage, scope: &str, kind: OidObjectKind, key: &str) -> Result<Option<u32>> {
+    let w = s.db().begin_write().expect("begin");
+    let r = remove_in_txn(&w, scope, kind, key);
+    w.commit().expect("commit");
+    r
+}
+
+#[test]
+fn remove_deletes_both_sides_and_does_not_create_tables() {
+    let (_d, s) = open("oid-ledger-remove");
+    // 表が無いときは何も作らない。
+    assert_eq!(
+        remove(&s, A, OidObjectKind::Table, "#1.t").expect("none"),
+        None
+    );
+    assert!(table_names(&s).is_empty());
+    put(&s, A, OidObjectKind::Table, "#1.t", OID1).expect("put");
+    assert_eq!(
+        remove(&s, A, OidObjectKind::Table, "#1.t").expect("remove"),
+        Some(OID1)
+    );
+    let r = s.db().begin_read().expect("read");
+    assert_eq!(
+        lookup_oid_in_txn(&r, A, OidObjectKind::Table, "#1.t").expect("fwd"),
+        None
+    );
+    assert_eq!(lookup_object_in_txn(&r, A, OID1).expect("rev"), None);
+}
+
+#[test]
+fn remove_rejects_a_mismatched_reverse_row_without_deleting() {
+    let (_d, s) = open("oid-ledger-remove-corrupt");
+    raw_rows(
+        &s,
+        &[(
+            (A, OidObjectKind::Table.to_code(), "#1.t"),
+            &encode_forward(OID1),
+        )],
+        &[(
+            (A, u64::from(OID1)),
+            &encode_reverse(OidObjectKind::View, "#1.t"),
+        )],
+    );
+    assert!(matches!(
+        remove(&s, A, OidObjectKind::Table, "#1.t"),
+        Err(CatalogError::CorruptSchema(_))
+    ));
+}
+
+#[test]
+fn remove_range_is_closed_and_bounded() {
+    let (_d, s) = open("oid-ledger-range");
+    for (i, key) in ["#1.a", "#1.b", "#1.c", "#10.a", "#2.a"]
+        .into_iter()
+        .enumerate()
+    {
+        put(&s, A, OidObjectKind::Table, key, OID1 + i as u32).expect("put");
+    }
+    put(&s, A, OidObjectKind::View, "#1.v", OID1 + 10).expect("view");
+    put(&s, "b", OidObjectKind::Table, "#1.a", OID1).expect("other scope");
+    let w = s.db().begin_write().expect("begin");
+    let n = remove_range_in_txn(&w, A, OidObjectKind::Table, "#1.", "#1/", 2).expect("first");
+    assert_eq!(n, 2);
+    let n = remove_range_in_txn(&w, A, OidObjectKind::Table, "#1.", "#1/", 2).expect("second");
+    assert_eq!(n, 1);
+    w.commit().expect("commit");
+    let r = s.db().begin_read().expect("read");
+    let get = |scope: &str, kind, key: &str| lookup_oid_in_txn(&r, scope, kind, key).expect("get");
+    assert_eq!(get(A, OidObjectKind::Table, "#1.a"), None);
+    assert!(get(A, OidObjectKind::Table, "#10.a").is_some());
+    assert!(get(A, OidObjectKind::Table, "#2.a").is_some());
+    assert!(get(A, OidObjectKind::View, "#1.v").is_some());
+    assert!(get("b", OidObjectKind::Table, "#1.a").is_some());
+}

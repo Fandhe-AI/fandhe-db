@@ -26,17 +26,17 @@ cascade!(C_TABLE, S_TABLE);
 
 #[test]
 fn drop_view_direct_cascade_cancel_sweep() {
-    pin(&check(&C_VIEW_DIRECT), (41, 2));
+    pin(&check(&C_VIEW_DIRECT), (43, 2));
 }
 
 #[test]
 fn drop_view_via_view_cascade_cancel_sweep() {
-    pin(&check(&C_VIEW_VIA_VIEW), (22, 2));
+    pin(&check(&C_VIEW_VIA_VIEW), (23, 2));
 }
 
 #[test]
 fn drop_table_cascade_cancel_sweep() {
-    pin(&check(&C_TABLE), (122, 2));
+    pin(&check(&C_TABLE), (128, 2));
 }
 
 macro_rules! after {

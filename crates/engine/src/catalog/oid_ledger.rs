@@ -18,9 +18,6 @@
 //! を含めない）。2 表は既存の形（`SHAPES` の `acl_init` 型と `sequence_state` 型）を再利用し、変更ログ・
 //! スナップショット・整合検査・savepoint は追加の登録なしで運ぶ。
 
-// 後続の払い出し・DDL 結線（#4375・#4376〜#4380）が使うまで、本番経路からの呼び出しが無い。
-#![cfg_attr(not(test), allow(dead_code))]
-
 use redb::{ReadableTable, TableDefinition};
 
 use crate::storage::change_log::CaptureWriteTxn as _;
@@ -49,6 +46,7 @@ pub(crate) const TENANT_OID_MAX: u32 = (1 << 31) - (1 << 24) - 1;
 /// `object_key` の最大バイト長。
 pub(crate) const MAX_OBJECT_KEY_LEN: usize = 512;
 /// [`scan_reverse_in_txn`] が返せる最大件数。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MAX_REVERSE_SCAN: usize = 10_000;
 
 /// 値の版。
@@ -212,6 +210,7 @@ pub(crate) fn lookup_oid_in_txn<R: ReadSource>(
 }
 
 /// `(scope, oid)` の種別・鍵を逆引きの 1 回の get で返す。表が無ければ `None`（表は作らない）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn lookup_object_in_txn<R: ReadSource>(
     src: &R,
     scope: &str,
@@ -237,6 +236,7 @@ pub(crate) fn lookup_object_in_txn<R: ReadSource>(
 /// `scope` の逆引きを OID の昇順で `lo..=hi` の範囲だけ返す。範囲は `(scope, lo)..=(scope, hi)` の両端を
 /// 閉じた形で、他スコープのキーを読まない。範囲内に別スコープのキーが現れたら内部エラー、件数が `limit`
 /// （上限 [`MAX_REVERSE_SCAN`]）を超えたら切り詰めずに拒否する。`lo > hi` は空。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scan_reverse_in_txn<R: ReadSource>(
     src: &R,
     scope: &str,
@@ -321,6 +321,104 @@ pub(crate) fn insert_in_txn(
     forward.insert(fwd_key, forward_value.as_slice())?;
     reverse.insert(rev_key, reverse_value.as_slice())?;
     Ok(())
+}
+
+/// `(scope, kind, key)` の正引きと逆引きを同じ txn で消し、消した OID を返す。行が無ければ `None`。
+/// 逆引きが同じ対象を指さない・片側しか無いときは何も消さず `CorruptSchema`。カウンタは戻さない。
+pub(crate) fn remove_in_txn(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    kind: OidObjectKind,
+    key: &str,
+) -> Result<Option<u32>> {
+    validate_tenant(scope)?;
+    validate_key(key)?;
+    // 行が無いときに空の表を作らないよう、先に作らない読み取りで確かめる。
+    if lookup_oid_in_txn(write_txn, scope, kind, key)?.is_none() {
+        return Ok(None);
+    }
+    let mut forward = write_txn.open_table_logged(OID_LEDGER_FORWARD_TABLE)?;
+    let fwd_key = (scope, kind.to_code(), key);
+    let oid = match forward.get(fwd_key)? {
+        Some(v) => decode_forward(v.value())?,
+        None => return Ok(None),
+    };
+    let mut reverse = write_txn.open_table_logged(OID_LEDGER_REVERSE_TABLE)?;
+    let rev_key = (scope, u64::from(oid));
+    let matches = match reverse.get(rev_key)? {
+        Some(v) => {
+            let (k, kk) = decode_reverse(v.value())?;
+            k == kind && kk == key
+        }
+        None => false,
+    };
+    if !matches {
+        return Err(corrupt());
+    }
+    forward.remove(fwd_key)?;
+    reverse.remove(rev_key)?;
+    Ok(Some(oid))
+}
+
+/// `scope` の種別 `kind` の正引きのうち、鍵が `start..end`（終端は排他）の範囲の行を、正引き・逆引きとも
+/// 最大 `limit` 件消して件数を返す。範囲は `(scope, kind, start)..(scope, kind, end)` の閉じた形で、他スコープ・
+/// 他種別のキーを読まない。範囲内に別スコープ・別種別のキーが現れたら内部エラー。`limit` に達したときは
+/// 呼び出し元が残りを再度呼ぶ。
+pub(crate) fn remove_range_in_txn(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    kind: OidObjectKind,
+    start: &str,
+    end: &str,
+    limit: usize,
+) -> Result<usize> {
+    validate_tenant(scope)?;
+    validate_key(start)?;
+    validate_key(end)?;
+    if limit == 0 || limit > MAX_REVERSE_SCAN {
+        return Err(invalid("oid ledger scan limit too large"));
+    }
+    if start >= end {
+        return Ok(0);
+    }
+    match ReadSource::open_table(write_txn, OID_LEDGER_FORWARD_TABLE) {
+        Ok(_) => {}
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+        Err(e) => return Err(e.into()),
+    }
+    let mut forward = write_txn.open_table_logged(OID_LEDGER_FORWARD_TABLE)?;
+    let code = kind.to_code();
+    let mut found: Vec<(String, u32)> = Vec::new();
+    for entry in forward.range((scope, code, start)..(scope, code, end))? {
+        let (k, v) = entry?;
+        let (s, c, key) = k.value();
+        if s != scope || c != code {
+            return Err(CatalogError::CorruptSchema(
+                "oid ledger scan left its scope".to_string(),
+            ));
+        }
+        found.push((key.to_string(), decode_forward(v.value())?));
+        if found.len() >= limit {
+            break;
+        }
+    }
+    let mut reverse = write_txn.open_table_logged(OID_LEDGER_REVERSE_TABLE)?;
+    for (key, oid) in &found {
+        let rev_key = (scope, u64::from(*oid));
+        let matches = match reverse.get(rev_key)? {
+            Some(v) => {
+                let (k, kk) = decode_reverse(v.value())?;
+                k == kind && kk == *key
+            }
+            None => false,
+        };
+        if !matches {
+            return Err(corrupt());
+        }
+        reverse.remove(rev_key)?;
+        forward.remove((scope, code, key.as_str()))?;
+    }
+    Ok(found.len())
 }
 
 #[cfg(test)]

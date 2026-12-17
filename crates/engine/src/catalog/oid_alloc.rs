@@ -14,13 +14,10 @@
 //! 先取りの commit は変更ログへ載せつつ、キャッシュの世代を進めない（`commit_cleanup`）。
 //!
 //! fail-closed: 行の復号に失敗したら払い出さず `CorruptSchema` 相当の内部エラー。レプリカ・一時 DB は拒否する（R6）。
-//! エラー文言にスコープ・OID の値を含めない。本番経路の呼び出しは後続の子（#4376）が入れるまで無い。
+//! エラー文言にスコープ・OID の値を含めない。DDL への結線は `oid_ddl`（#4376）が行う。
 //!
 //! 復元・昇格の後（#4382）: [`super::oid_floor`] の印がある間は全スコープで一様に `Suspended`。判定は
 //! スコープの読み書きより前で、表も要求量も残さない。下限は、スコープの行を初めて読むとき開始位置へ反映する。
-
-// 後続の DDL 結線（#4376）が使うまで、本番経路からの呼び出しが無い。
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -133,7 +130,8 @@ impl OidBlock {
         Some(v)
     }
 
-    /// 区間の先頭の値。
+    /// 区間の先頭の値（試験用）。
+    #[cfg(test)]
     pub(crate) fn start(&self) -> u32 {
         self.next
     }
@@ -188,6 +186,11 @@ impl OidAllocator {
         Ok(st)
     }
 
+    /// 復元・昇格後の停止中か（印の読み取りに失敗したときは `Err`）。
+    pub(crate) fn is_suspended(&self, storage: &Storage) -> Result<bool, OidAllocError> {
+        Ok(self.floor_state(storage)?.suspended)
+    }
+
     fn snapshot(&self, scope: &str) -> Option<ScopeState> {
         let map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
         map.get(scope).copied()
@@ -196,6 +199,20 @@ impl OidAllocator {
     fn store(&self, scope: &str, st: ScopeState) {
         let mut map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(scope.into(), st);
+    }
+
+    /// メモリの状態を読み込み済みとして直接設定する（試験用）。
+    #[cfg(test)]
+    pub(crate) fn set_state_for_test(&self, scope: &str, next: u32, ceiling: u32) {
+        self.store(
+            scope,
+            ScopeState {
+                next,
+                ceiling,
+                pending_demand: 0,
+                loaded: true,
+            },
+        );
     }
 
     /// メモリの状態 `(next, ceiling, pending_demand)`（試験用）。
@@ -256,10 +273,21 @@ fn check_context(storage: &Storage, scope: &str) -> Result<u32, OidAllocError> {
 /// 呼び出し元が writer を持っていない時点で呼ぶ（持っていれば `Unavailable`）。利用者の txn とは別の
 /// 短い commit で上限を進め、成功した後にだけメモリの上限を進める。残りが十分なら何も書かない。
 /// レプリカ・一時 DB は拒否する。範囲に収まらない要求は何も書かず `Exhausted`。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ensure_oid_headroom(
     storage: &Storage,
     scope: &str,
     want: u32,
+) -> Result<(), OidAllocError> {
+    ensure_oid_headroom_with(storage, scope, want, true)
+}
+
+/// [`ensure_oid_headroom`] の本体。`wait` が偽なら writer を待たず、他者が保持していれば `LockNotAvailable`。
+pub(crate) fn ensure_oid_headroom_with(
+    storage: &Storage,
+    scope: &str,
+    want: u32,
+    wait: bool,
 ) -> Result<(), OidAllocError> {
     let floor = check_context(storage, scope)?;
     if want == 0 || want > MAX_OIDS_PER_CALL {
@@ -270,7 +298,12 @@ pub(crate) fn ensure_oid_headroom(
     if alloc.snapshot(scope).is_some_and(|st| enough(&st)) {
         return Ok(());
     }
-    let mut txn = storage.begin_write_txn().map_err(|e| match e {
+    let begun = if wait {
+        storage.begin_write_txn()
+    } else {
+        storage.begin_explicit_write_txn_nowait()
+    };
+    let mut txn = begun.map_err(|e| match e {
         StorageError::WriteLockTimeout => OidAllocError::LockNotAvailable,
         StorageError::WriteTxnHeldByCurrentSession => OidAllocError::Unavailable,
         _ => OidAllocError::Storage,
@@ -323,12 +356,10 @@ pub(crate) fn ensure_oid_headroom(
     Ok(())
 }
 
-/// 書き込み txn の中で `n` 個の連続した OID を払い出す。
+/// 書き込み txn の中で `n` 個の連続した OID を払い出す（文脈の検査込み）。
 ///
-/// 書き込み txn の参照を必須にすることで、書き込み文脈の外では払い出せない（R6）。永続化済みの上限未満
-/// だけを払い出す。範囲を超える要求は `Exhausted`、上限を超える要求は `TxnHeadroomExceeded`（必要量を
-/// 記録して次の [`ensure_oid_headroom`] が確保する）。どちらも何も消費しない。メモリのカウンタは txn の
-/// ROLLBACK で戻らない。
+/// [`allocate_with_in_txn`] の前に、レプリカ・一時 DB・不正なスコープを拒否する。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn allocate_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
@@ -336,10 +367,24 @@ pub(crate) fn allocate_in_txn(
     n: u32,
 ) -> Result<OidBlock, OidAllocError> {
     check_context(storage, scope)?;
+    allocate_with_in_txn(storage.oid_allocator(), write_txn, scope, n)
+}
+
+/// 書き込み txn の中で `n` 個の連続した OID を払い出す。
+///
+/// 書き込み txn の参照を必須にすることで、書き込み文脈の外では払い出せない（R6）。永続化済みの上限未満
+/// だけを払い出す。範囲を超える要求は `Exhausted`、上限を超える要求は `TxnHeadroomExceeded`（必要量を
+/// 記録して次の [`ensure_oid_headroom`] が確保する）。どちらも何も消費しない。メモリのカウンタは txn の
+/// ROLLBACK で戻らない。レプリカ・一時 DB・スコープの検査は呼び出し元（`oid_ddl` の guard の構築）が済ませる。
+pub(crate) fn allocate_with_in_txn(
+    alloc: &OidAllocator,
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    n: u32,
+) -> Result<OidBlock, OidAllocError> {
     if n == 0 || n > MAX_OIDS_PER_CALL {
         return Err(OidAllocError::Invalid);
     }
-    let alloc = storage.oid_allocator();
     let mut st = alloc.snapshot(scope).unwrap_or_else(ScopeState::unloaded);
     let end = st.next.checked_add(n).filter(|e| *e <= RANGE_END);
     let Some(end) = end else {
@@ -363,6 +408,10 @@ pub(crate) fn allocate_in_txn(
     alloc.store(scope, st);
     Ok(block)
 }
+
+/// 利用者の Tx が writer を取る前に先取りする個数（幅 [`OID_PREFETCH_WIDTH`] の半分。1 Tx の移行が約 2000
+/// 個になる設計を、追加の先取りなしで収める）。
+pub(crate) const OID_TXN_RESERVE: u32 = OID_PREFETCH_WIDTH / 2;
 
 #[cfg(test)]
 mod tests;

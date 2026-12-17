@@ -867,7 +867,7 @@ pub struct Storage {
     /// スコープ（`sql::sequence_scope`）へ渡すため。
     sequence_allocator: std::sync::Arc<crate::catalog::sequence::SequenceAllocator>,
     /// OID の払い出し器（Issue #4375）。
-    oid_allocator: crate::catalog::oid_alloc::OidAllocator,
+    oid_allocator: std::sync::Arc<crate::catalog::oid_alloc::OidAllocator>,
     /// セッション専用の一時表 DB か（[`Storage::open_with_backend`] だけが真）。永続 DB の SEQUENCE
     /// カタログを持たないため、`nextval`／`currval` を拒否する判定（TABLE-24・TABLE-44）に使う。
     temp_scoped: bool,
@@ -1098,7 +1098,7 @@ impl Storage {
     }
 
     /// OID の払い出し器（Issue #4375）。
-    pub(crate) fn oid_allocator(&self) -> &crate::catalog::oid_alloc::OidAllocator {
+    pub(crate) fn oid_allocator(&self) -> &std::sync::Arc<crate::catalog::oid_alloc::OidAllocator> {
         &self.oid_allocator
     }
 

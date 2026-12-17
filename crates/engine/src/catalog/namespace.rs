@@ -1100,6 +1100,8 @@ impl Storage {
             &prefix,
             interruptible,
         )?;
+        // 個々の削除で消し損ねた台帳の行を、配下の閉じた範囲だけ読んで消す（安全網）。
+        super::oid_ddl::forget_schema_objects_in_txn(write_txn, id, interruptible)?;
         // (5) SCHEMA 行。
         {
             let mut table = write_txn.open_table_logged(SCHEMAS_TABLE)?;
