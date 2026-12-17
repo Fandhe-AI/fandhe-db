@@ -4092,3 +4092,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4410 持ち越したカーソルの応答の優先順位（D2 の行 1〜8）を 1 か所で結線する
 
 - 行 5〜7 を `core/cursor_precedence.rs` の 1 つの関数で表の順に適用し、SQL 文と拡張クエリ（Bind・Describe・最初の Execute・再開）がそこだけを通る。旧公開関数 `check_cursor_caller_in_txn`・`recheck_cursor_before_use_in_txn` は `check_cursor_operation_in_txn` へ置き換え（BREAKING）。最初の Execute は行 4 が個体の照合より先に効く。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4410）」。テスト: `tests/sql_named/sql_cursor_precedence.rs`・`tests/sql4410_cursor_precedence_expiry.rs`・`tests/wire_proto/wire27_cursor_precedence.rs`。対象外: 網羅試験・越境試験・PG17 の実測（#3341）。依存・CI の変更なし。
+
+## Issue #4411 持ち越したカーソルの常駐量と応答の生成時のピークを実測し、概算との係数を記録する
+
+- 手動ベンチ `held_cursor_memory_bench`（`crates/wire-server/benches/`・`--features bench-internals`）を足し、`WITH HOLD` のカーソルの定常の常駐量と `FETCH ALL` のピークを RSS で実測した。結果と係数は `docs/design/sql-cursor-with-hold.md` の「D5 の実測（#4411）」、Q2 の再判断の材料は同「Q2 の再判断の材料」
+- engine: `SessionTransaction::cursor_charged_bytes`（`bench-internals` 限定・読み取り専用）。production の挙動・上限は変更なし
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: プロセス全体の常駐量・保持時間の上限の実装と課金式の補正（オーナーの Q2 の再判断待ち）
