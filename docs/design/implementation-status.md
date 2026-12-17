@@ -4134,3 +4134,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - ACL 主体の CTAS は DDL 権限の検査（`42501`）が先に拒否する（V2 は多重防御として残した）。`tracked: #4347` は 0 行にした。テスト: `sql4347_oracle`
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: ルーチン呼び出し・`DO`（意図的な拒否）・#4350・#4339・#4338・#3533（カーソル）・#4341・#4335・#4354。セキュリティ監査（subagent）は未実施
+
+## Issue #4377 改名・SET SCHEMA・ロールバックを OID 台帳へ結線する
+
+- 改名・SET SCHEMA の移送は #4376 で結線済みのため、本番コードは変えず、経路を監査して固定テストを足した。監査の結果、改名経路は表・SEQUENCE・SET SCHEMA に随伴する索引と所有 SEQUENCE だけで、`ALTER SCHEMA ... RENAME` は台帳の鍵を変えない。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4377）」
+- テスト: `rename_interrupt_tests`（台帳の 2 表を中断前後のスナップショットへ追加）・`core/oid_ledger_rename_tests.rs`（ROLLBACK・`ROLLBACK TO`・暗黙 Tx・再起動・停止中・2 テナント・カタログ `0A000`。`tracked: #3345, #3346`）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: UDF・ロール・トリガ・ポリシー（#4378）・従属物の OID（#4379）・導入前のオブジェクト（#4380）・3 テナントの越境（#4383）・共有 `public`（#4384）。storage 直叩きの最終確認試験（`assert_last_check_is_final_after_all_writes`）への台帳の組み込みは行っていない（SQL 層の試験が同じ経路を通るため）
