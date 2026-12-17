@@ -1018,6 +1018,30 @@ Ed25519 のみです）。受理される構成で `enable` を選んだ場合�
 運用上の注意を 1 行追加で出します。実測結果・判断根拠の詳細は
 `docs/design/tls-channel-binding.md`（ADR）を参照してください。
 
+### 持ち越したカーソル（WITH HOLD）とコネクションプーラーの利用条件（Issue #4412）
+
+`DECLARE ... WITH HOLD` のカーソルは COMMIT の後もセッション（接続）に残り、`ROLLBACK` では消えません。
+プーラーが接続を別の利用者へ渡すときに前の利用者のカーソルが残っていると、同じロールの次の利用者から
+その行が返りえます。これは DB 側では防がない運用の前提です。次の手順で渡してください。
+
+`CLOSE ALL` は Tx の内外のカーソルをロールに関わらず全部閉じ、完了タグは `CLOSE CURSOR` です。
+消えるのはカーソルだけで、ロールの設定・セッション変数・準備済み文・一時表などは残ります。
+**`CLOSE ALL` をリセット文（セッションの初期化）の代わりにせず、プーラーの既存の初期化に足してください。**
+
+1. Tx の中なら `ROLLBACK` を先に完了する（失敗済みの Tx の中の `CLOSE ALL` は `25P02` で拒否されます）
+2. プーラーが既に行っているセッションの初期化（本 DB が受理するもの。例: `RESET ROLE`・`RESET search_path`）を行う
+3. `CLOSE ALL` を送り、`CLOSE CURSOR` の完了応答を確かめる
+
+- どれかが失敗した接続、または初期化を保証できない状態（初期化の手段が無い状態・成否を確かめられない状態）が
+  残りうる接続は、再利用せず破棄してください
+- `DISCARD ALL`（#3545）が入るまでは、利用者を切り替えるときに接続を破棄する運用を既定（安全側）にしてください
+- 本 DB は現時点で `RESET ALL`・`DEALLOCATE ALL` を `42601` で拒否します
+  （これらをリセット文にしている既定のプーラー設定はそのままでは通りません）
+
+手順の後に同じロールで接続し直した利用者から前のカーソルが見えないこと、および `CLOSE ALL` を欠くと見えることは
+`crates/wire-server/tests/wire_proto/wire27_with_hold_pooler_reset.rs` で固定しています。
+決定の詳細は `docs/design/sql-cursor-with-hold.md` の D3（WIRE-27）を参照してください。
+
 ### 回帰ベンチの Environment `bench-gate` variables（TASK-127）
 
 variable ↔ spec ポインタの対応表・設定手順は `docs/design/ci-gate-variables.md`
