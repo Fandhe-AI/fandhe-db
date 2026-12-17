@@ -41,16 +41,16 @@ const COMMIT_BOUNDARY_MODULE_FILE: &str = "recovery/commit_boundary.rs";
 const ALLOWLIST: &[(&str, u32)] = &[
     // `Storage::put`／`Storage::put_batch`（上の doc 参照）。別ファイルの redb `Database` へ書き出す
     // `export_snapshot` の commit は commit_boundary を通らず、本一覧の対象外。
-    ("storage.rs", 1650),
-    ("storage.rs", 1684),
+    ("storage.rs", 1651),
+    ("storage.rs", 1685),
     // Issue #3067: `Storage::enable_change_log` が DB 識別子の永続化に使う保守 commit
     // （`commit_boundary::commit_maintenance`）。書き込むのは `change_log_meta` 表だけで、`CATALOG_TABLE`・
     // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1304),
+    ("storage.rs", 1305),
     // Issue #3091: `Storage::apply_unarchived_limit` が未アーカイブ量の数え値の数え直しを書く保守 commit。
     // 書き込むのは変更ログのメタ表（数え値）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1349),
+    ("storage.rs", 1350),
     // Issue #3067: `storage/change_log.rs` のテスト内の commit 入口（`commit_result`・`commit_maint`）。
     // 変更ログの `change_log` 表・メタ表と任意の試験用 redb 表だけを書くテスト fixture で、
     // `user_rows/{table_name}` を経由しないため対象外。
@@ -64,19 +64,22 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3132: `Storage::promote_replica` の保守 commit（レプリカ昇格）。書き込むのは timeline 分岐に伴う
     // `change_log_meta`・`change_log` 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない。表データを変えず capture 対象外）。
-    ("storage/change_log/promote.rs", 124),
+    ("storage/change_log/promote.rs", 129),
     // Issue #2448（復元の世代番号。RECOVER-17）: `Storage::advance_restore_generation` の保守 commit。
     // 書き込むのは `restore_generation` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage/restore_generation.rs", 153),
+    ("storage/restore_generation.rs", 171),
+    // Issue #4382（OID の払い出しの下限）: `Storage::set_oid_floor` の保守 commit。書き込むのは
+    // `oid_floor_state` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。
+    ("storage/oid_floor_admin.rs", 63),
     // Issue #2174（レプリカの適用ループ。RECOVER-15）: `Storage::apply_replicated_records` の保守 commit。
     // 適用するのはプライマリが commit したレコード本体（表の物理的な差分）で、`CATALOG_TABLE` 内の
     // テーブル世代もプライマリ側のバンプ結果が同じレコードに含まれて複製される。レプリカ側で
     // 独自にバンプするとプライマリとの世代が食い違うため、ここでは呼ばない（`user_rows/{table}` の変更は
     // 必ず同じレコードの世代更新を伴う。伴わない場合の検出はプライマリ側の本テストが担う）。
     ("storage/change_log/replica_apply.rs", 213),
-    ("storage/change_log.rs", 1973),
-    ("storage/change_log.rs", 1981),
+    ("storage/change_log.rs", 1975),
+    ("storage/change_log.rs", 1983),
     ("recovery/panic_hook.rs", 376),
     ("txn.rs", 203),
     ("txn.rs", 340),
@@ -84,22 +87,22 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // [`ENUM_TYPES_TABLE`]（`catalog.rs`）のみを書き、`CATALOG_TABLE`／`user_rows/{table_name}` の
     // いずれにも触れない。新規型は定義時点で参照列を 1 つも持ち得ない（型が存在しない列は宣言できない）ため、
     // 影響を受けるテーブルが構造的に存在せずバンプ対象がない。
-    ("catalog.rs", 17732),
+    ("catalog.rs", 17733),
     // `Storage::drop_enum_type`（同上）: 削除前に依存列（当該型を参照する `ColumnType::Enum` 列）が
     // 1 つも無いことを `dependent_tables_in_txn` で検証済みのため、こちらも `CATALOG_TABLE`／
     // `user_rows/{table_name}` のいずれにも触れない（`alter_enum_type_add_value` の commit 呼び出しは
     // 依存テーブルの世代を明示的に進行させるため ALLOWLIST 対象外のまま）。
-    ("catalog.rs", 17884),
+    ("catalog.rs", 17885),
     // `Storage::create_view`（TABLE-18・SQL-23・TASK-205、Issue #909）: ビューは `[VIEWS_TABLE]` のみを書き、
     // `CATALOG_TABLE`／`user_rows/{table_name}` のいずれにも触れない（行を持たない非マテリアライズド定義の
     // ため対象テーブルが存在せずバンプ対象がない）。
-    ("catalog.rs", 17960),
+    ("catalog.rs", 17961),
     // `Storage::drop_view`（同上）: 削除前に依存するビューが 1 つも無いことを `views_depending_on_in_txn` で
     // 検証済みのうえで `[VIEWS_TABLE]` のみを書く。同じ理由でバンプ対象がない。
-    ("catalog.rs", 18082),
+    ("catalog.rs", 18083),
     // `Storage::create_or_replace_view_checked`（TABLE-41 (2)、Issue #1660。`create_or_replace_view` の本体）: `create_view` と同じく
     // `[VIEWS_TABLE]` のみを書く（上書き）。ビューは行ストア・世代を持たないためバンプ対象がない。
-    ("catalog.rs", 18872),
+    ("catalog.rs", 18873),
     // Issue #3858: `catalog/materialized/unique_validity/tests.rs` のテスト fixture の commit 入口。
     // 書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
@@ -112,7 +115,9 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #4375: `catalog/oid_alloc.rs` の先取りの上限の commit。書き込むのは払い出し状態の表（`oid_ledger_scope`）
     // だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
     // `commit_cleanup` で、キャッシュの世代（`cache_generation`）も進めない。
-    ("catalog/oid_alloc.rs", 293),
+    ("catalog/oid_alloc.rs", 321),
+    // Issue #4382: `catalog/oid_floor/tests.rs` の試験の commit 入口。印と台帳の表だけを書く。
+    ("catalog/oid_floor/tests.rs", 26),
     // Issue #4375: `catalog/oid_alloc/tests.rs` の試験の commit 入口（`alloc_commit`）。上と同じく払い出し状態の表だけを書く。
     ("catalog/oid_alloc/tests.rs", 28),
     // Issue #4315: `catalog/materialized/unique_validity.rs` の試験用の状態の書き戻し（`put_raw_state_for_test`）の commit 入口。
@@ -192,14 +197,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 共有 write txn と共有する入口の補助 `finish_alter_with_notes` が、最終の即時確認より前に行う（呼び出し側の
     // 直近に `bump_table_generation_in_txn` の字面が無いため許可する）。共有本体は世代更新も最終確認も DDL 印の記録も
     // 持たない。最終確認の後に世代の書き込みを残さないため。
-    ("catalog.rs", 15389),
-    ("catalog.rs", 17439),
-    ("catalog.rs", 14257),
+    ("catalog.rs", 15390),
+    ("catalog.rs", 17440),
+    ("catalog.rs", 14258),
     // `Storage::alter_table_rename`／`Storage::alter_table_set_schema`（Issue #3198）: 世代 bump は同一 write txn で
     // 先に呼ばれる共有実装 `rename_table_key_in_txn`（旧名・新名・FK 参照元表の世代を進める）が行い、
     // 本呼び出しはその結果を単一 commit で確定させるだけ。
-    ("catalog.rs", 15657),
-    ("catalog.rs", 15704),
+    ("catalog.rs", 15658),
+    ("catalog.rs", 15705),
     // `sql::transaction::SessionTransaction::commit`（SQL-31・TASK-221）:
     // ここで commit する共有 `write_txn` に対象テーブルの `user_rows/{table}`
     // 変更が含まれる場合、その変更を書いた文自身（`tenant::insert_typed_row_

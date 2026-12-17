@@ -140,6 +140,7 @@ fn storage_tables_are_classified_and_unknown_ones_fail_closed() {
         "oid_ledger_reverse",
         "oid_ledger_scope",
         "restore_generation",
+        "oid_floor_state",
     ] {
         assert!(classify_redb_table(known).is_some(), "{known}");
     }

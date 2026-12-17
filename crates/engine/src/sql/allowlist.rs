@@ -956,6 +956,9 @@ pub enum ViewNotUpdatableReason {
 ///
 /// **Issue #4404 で追加した破壊的変更（BREAKING CHANGE）**: `CursorPendingInSuspendedPortal` variant を
 /// 追加した（未送信の行を中断 portal に残した個体への別の取得を拒否する `55000`）。移行方針は同上。
+///
+/// **Issue #4382 で追加した破壊的変更（BREAKING CHANGE）**: `ObjectIdentifierAllocationSuspended` variant を
+/// 追加した（復元・昇格の後、下限が与えられるまで OID の払い出しを止める `55000`）。移行方針は同上。
 #[derive(Debug, Clone)]
 pub enum SqlSurfaceError {
     /// 許可リスト外の構文（構文解析失敗を含む）。
@@ -1156,6 +1159,9 @@ pub enum SqlSurfaceError {
     /// `FETCH`／`MOVE`）を要求した（`55000`。WIRE-27・ADR `sql-cursor-with-hold.md` D2・Issue #4404）。
     /// 位置は変えない。文言は固定で、カーソル名・件数を含めない。
     CursorPendingInSuspendedPortal,
+    /// 復元・昇格の後、管理経路で新しい下限が与えられるまで OID の払い出しを止めている（`55000`。
+    /// Issue #4382）。固定文言のみで、スコープ・値・他テナントの状態を含めない。
+    ObjectIdentifierAllocationSuspended,
     /// `currval` を、そのセッションで `nextval` を一度も呼んでいない SEQUENCE に対して呼んだ
     /// （TABLE-24・ERR-6: `55000`。Issue #1690）。名前・値・テナントを含まない固定文言。
     SequenceNotYetDefined,
@@ -2155,6 +2161,7 @@ impl ClassifiedError for SqlSurfaceError {
             | SqlSurfaceError::CursorCanOnlyScanForward
             | SqlSurfaceError::CursorNoLongerValid
             | SqlSurfaceError::CursorPendingInSuspendedPortal
+            | SqlSurfaceError::ObjectIdentifierAllocationSuspended
             | SqlSurfaceError::MaterializedViewNotRefreshableConcurrently
             | SqlSurfaceError::SequenceNotYetDefined
             | SqlSurfaceError::LastvalNotYetDefined
@@ -2407,6 +2414,9 @@ impl std::fmt::Display for SqlSurfaceError {
             }
             SqlSurfaceError::CursorPendingInSuspendedPortal => {
                 write!(f, "cursor has unsent rows in a suspended portal")
+            }
+            SqlSurfaceError::ObjectIdentifierAllocationSuspended => {
+                write!(f, "{}", crate::catalog::oid_floor::OID_ALLOC_SUSPENDED)
             }
             SqlSurfaceError::MaterializedViewNotRefreshableConcurrently => {
                 write!(f, "cannot refresh materialized view concurrently")
