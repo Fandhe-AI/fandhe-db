@@ -123,7 +123,8 @@ impl OidBlock {
         Some(v)
     }
 
-    /// 区間の先頭の値。
+    /// 区間の先頭の値（試験用）。
+    #[cfg(test)]
     pub(crate) fn start(&self) -> u32 {
         self.next
     }

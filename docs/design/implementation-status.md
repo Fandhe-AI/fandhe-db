@@ -3980,3 +3980,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `core/matview_unique_validity_pending_tests.rs`（待ち → 成功、失敗 → 再試行の成功の入れ替え、更新失敗の重複の `23505`、判定できない状態の fail-closed、待ちの間の `CREATE UNIQUE INDEX`、他テナントの待ち・失敗・初回待ちが実行者の応答に出ないこと）
 - 依存・CI の変更: なし
 - 対象外: なし
+
+**Issue #4376（feat(engine): 表・ビュー・索引・matview・SEQUENCE・ENUM 型の作成・削除を OID 台帳へ結線する。親 #3344。設計記録: [system-catalog-tenant-boundary.md](system-catalog-tenant-boundary.md) D4）**
+
+- 変更: `catalog/oid_ddl.rs` に文の入口が張るスコープ guard と作成・削除のフックを追加。SCHEMA 配下（キーが `#` で始まる）の 6 種別だけに OID を払い出して台帳へ書き、削除で行を消す（`DROP SCHEMA CASCADE` は範囲削除の安全網つき）。共有の `public` には付けない。払い出しの失敗は本来の `54000` などへ置き換える。作成系の文と Tx の writer 取得の前に先取りを確保する
+- テスト: `catalog/oid_ddl/tests.rs`・`catalog/oid_ledger/tests.rs`・`core/oid_ledger_ddl_tests.rs`（失敗 DDL で行が残らない・他テナントの OID が動かない・public に付けない・カタログ参照の `0A000` 維持）。先取りの commit が増えるため、中断の確認点の較正値・変更ログの LSN 増分・原子性テストの物理スナップショットを調整
+- 依存・CI の変更: なし
+- 対象外: なし

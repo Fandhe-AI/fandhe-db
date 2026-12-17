@@ -3264,12 +3264,6 @@ fn is_partitioned_write(parsed: &ParsedSql) -> bool {
     }
 }
 
-/// 読み取り専用トランザクション（`BEGIN READ ONLY`。SQL-38 (3)・Issue #1934）が実行してよい文か。
-/// 許可リスト方式で、明示的に読み取りと分かる文だけを許し、DML・DDL・`COPY FROM`・ロック・
-/// `USING OPERATION_ID` 付きの文と、将来追加される未知の variant（`_`）は拒否する（fail-closed）。
-/// 文の種類だけで判定し、表名・テナント・件数は参照しない（応答で存在を漏らさない）。
-/// [`EngineCore::execute_in_active_txn_inner`] の先頭が呼ぶ。`DO`・ルーチン呼び出しの外側は許し、
-/// 本体の各文は `execute_in_active_txn` を再び通って個別に判定される。
 /// OID 台帳の結線区間を張る文か（Issue #4376）。読み取りの文と、一時 DB で実行される文には張らない。
 fn oid_ddl_arms(parsed: &ParsedSql) -> bool {
     match parsed {
@@ -3296,6 +3290,12 @@ fn oid_prefetch_wanted(parsed: &ParsedSql) -> bool {
     }
 }
 
+/// 読み取り専用トランザクション（`BEGIN READ ONLY`。SQL-38 (3)・Issue #1934）が実行してよい文か。
+/// 許可リスト方式で、明示的に読み取りと分かる文だけを許し、DML・DDL・`COPY FROM`・ロック・
+/// `USING OPERATION_ID` 付きの文と、将来追加される未知の variant（`_`）は拒否する（fail-closed）。
+/// 文の種類だけで判定し、表名・テナント・件数は参照しない（応答で存在を漏らさない）。
+/// [`EngineCore::execute_in_active_txn_inner`] の先頭が呼ぶ。`DO`・ルーチン呼び出しの外側は許し、
+/// 本体の各文は `execute_in_active_txn` を再び通って個別に判定される。
 fn read_only_permits(parsed: &ParsedSql) -> bool {
     use crate::sql::allowlist::Statement;
     if parsed_operation_id(parsed).is_some() {

@@ -36,7 +36,7 @@ targets!(SERIAL_DROP, SERIAL_CREATE, SERIAL, None);
 
 #[test]
 fn dropped_table_drop_cancel_sweep() {
-    pin(&check(&TABLE_DROP), (82, 2));
+    pin(&check(&TABLE_DROP), (86, 2));
 }
 
 #[test]

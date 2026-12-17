@@ -91,6 +91,11 @@ fn snapshot(path: &std::path::Path) -> Snapshot {
         let rt = db.begin_read().expect("read");
         for h in rt.list_tables().expect("list") {
             let name = h.name().to_string();
+            // OID の払い出し状態（Tx の writer 取得時の先取り。Issue #4376）は利用者から見える状態でなく、
+            // 他テナントの Tx でも書かれるため比べない。
+            if name.starts_with("oid_ledger_scope") {
+                continue;
+            }
             let len = rt
                 .open_untyped_table(h)
                 .expect("untyped")

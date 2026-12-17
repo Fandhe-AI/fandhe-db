@@ -367,7 +367,7 @@ fn rename_cancel_sweep() {
     let a = check("rename", "ALTER TABLE s.t RENAME TO u");
     pin(
         &a,
-        (283, 20),
+        (304, 20),
         &[
             "catalog_scan_18",
             "catalog_scan_6",

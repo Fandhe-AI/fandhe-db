@@ -39,7 +39,7 @@ fn drop_view_via_view_cascade_cancel_sweep() {
 
 #[test]
 fn drop_table_cascade_cancel_sweep() {
-    pin(&check(&C_TABLE), (94, 2));
+    pin(&check(&C_TABLE), (98, 2));
 }
 
 macro_rules! after {
