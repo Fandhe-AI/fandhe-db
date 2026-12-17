@@ -38,6 +38,9 @@ const FN: &str =
 
 const CLOSED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
+/// 関数 DDL と作り直しが同居した Tx の拡張クエリは、ACL を共有 write txn で判定するため、作り直した関係に付与の無い旧 ACL のロールは
+/// 基準（同じ DDL を確定させた世界）と同じ `42501`（Issue #4343。簡易クエリは閉鎖が先）。
+const DENIED: &str = "42501: permission denied for relation";
 const ABORT: &str =
     "25P02: current transaction is aborted, commands ignored until end of transaction block";
 const MISSING_VW: &str = "42P01: undefined table: vw";
@@ -62,7 +65,7 @@ const FORMS: &[Form] = &[
             "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
         ],
         stmt: "SELECT id FROM t",
-        first: (CLOSED, CLOSED),
+        first: (CLOSED, DENIED),
         first_ddl_closed: false,
         last: (ABORT, ABORT),
     },
@@ -73,7 +76,7 @@ const FORMS: &[Form] = &[
             "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
         ],
         stmt: "INSERT INTO t (id, v) VALUES (5, 5)",
-        first: (CLOSED, CLOSED),
+        first: (CLOSED, DENIED),
         first_ddl_closed: false,
         last: (ABORT, ABORT),
     },
@@ -81,7 +84,7 @@ const FORMS: &[Form] = &[
         label: "view",
         ddl: &["DROP VIEW vw", "CREATE VIEW vw AS SELECT id FROM b"],
         stmt: "SELECT id FROM vw",
-        first: (CLOSED, CLOSED),
+        first: (CLOSED, DENIED),
         first_ddl_closed: false,
         last: (ABORT, ABORT),
     },
@@ -356,13 +359,13 @@ fn portal_and_describe_are_closed_after_function_ddl_and_recreate() {
         Err(e) => format!("{}: {e}", e.wire_code()),
     };
     assert!(shown == CLOSED || shown.starts_with("0A000"), "{shown}");
-    // DDL の後の Parse（Describe の入口）も閉じる。
+    // DDL の後の Parse（Describe の入口）は、作り直した表に付与の無い旧 ACL のロールを基準と同じ `42501` で拒否する（Issue #4343）。
     let parsed = core.parse_sql_prepared_with_declared_in_txn(&sub, &t, q, &[]);
     let shown = match &parsed {
         Ok(_) => "ok".to_string(),
         Err(e) => format!("{}: {e}", e.wire_code()),
     };
-    assert_eq!(shown, CLOSED);
+    assert_eq!(shown, DENIED);
     let _ = tx(core, "alice", &mut owner, &mut t, "ROLLBACK");
 }
 

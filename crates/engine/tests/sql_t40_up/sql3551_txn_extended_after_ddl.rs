@@ -671,13 +671,11 @@ fn owner_equivalent_bound_role_extended_statement_after_ddl_is_accepted() {
     assert!(matches!(out, SqlOutcome::Insert(_)), "{out:?}");
 }
 
-/// ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）は、DDL 済みの Tx の拡張クエリを
-/// 固定文言の 0A000 で拒否する（fail-closed。ACL の判定が確定済みカタログを引くため。#3533 の残件。Issue #3818）。
+/// ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）も、DDL 済みの Tx の拡張クエリを受理する
+/// （Issue #4343。ACL は共有 write txn の選択点で判定し、結果は簡易クエリと同じ。網羅は `sql4343_acl_subject_extended_after_ddl`）。
 /// 所有者が DDL を積み、主体が同じ `SessionTransaction` で流す形はテスト上の形で、実接続では起きない（接続ごとに Tx が別）。
-/// 実接続で ACL の対象が DDL 済みの Tx に到達する形は `sql3818_acl_subject_ddl_reachability` が固定する。
 #[test]
-// tracked: #4343
-fn acl_subject_extended_statement_after_ddl_is_rejected() {
+fn acl_subject_extended_statement_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql3551-acl-subject");
     let c = ctx("alice");
     let mut op = session_for("alice");
@@ -704,7 +702,7 @@ fn acl_subject_extended_statement_after_ddl_is_rejected() {
         &mut txn,
         "CREATE TABLE tb (n INTEGER)",
     );
-    let err = ext(
+    let out = ext(
         &core,
         "alice",
         &mut subject,
@@ -712,12 +710,8 @@ fn acl_subject_extended_statement_after_ddl_is_rejected() {
         "SELECT n FROM tc",
         &[],
     )
-    .expect_err("ACL subject extended statement after DDL");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(
-        err.to_string(),
-        "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
-    );
+    .expect("ACL subject extended statement after DDL");
+    assert!(matches!(out, SqlOutcome::Query(_)), "{out:?}");
 }
 
 /// 分割実行の `25001` は、DDL 後の判定より先に返す（拡張クエリの Execute でも）。

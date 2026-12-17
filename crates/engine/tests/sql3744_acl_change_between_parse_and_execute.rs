@@ -171,8 +171,8 @@ fn ddl_txn_holds_the_writer_so_acl_changes_wait_and_time_out() {
 }
 
 /// writer を取る前（DDL の前）に別セッションの REVOKE が確定した場合: ACL の対象の古い準備済み文は DDL の後に通らず
-/// （固定文言の `0A000`）、所有者相当の古い準備済み文は ACL を引かないので簡易クエリと同じ結果。
-// tracked: #4343
+/// （共有 write txn の ACL で判定するため、確定した REVOKE を反映して `42501`。Issue #4343）、所有者相当の古い準備済み文は
+/// ACL を引かないので簡易クエリと同じ結果。
 #[test]
 fn revoke_committed_before_ddl_does_not_let_stale_acl_subject_through() {
     let (core, _g) = world("sql3744-interrupt-revoke");
@@ -190,7 +190,7 @@ fn revoke_committed_before_ddl_does_not_let_stale_acl_subject_through() {
     );
     simple(&core, &mut own, &mut t, "CREATE TABLE tb (n INTEGER)").expect("ddl");
     let sub_ext = bind_execute(&core, &mut sub, &mut t, &subject_stmt);
-    assert_eq!(text(&sub_ext), "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet");
+    assert_eq!(text(&sub_ext), "42501: permission denied for relation");
     let own_ext = bind_execute(&core, &mut own, &mut t, &owner_stmt);
     let own_simple = simple(&core, &mut own, &mut t, "SELECT n FROM tc");
     assert_eq!(text(&own_ext), "ok SELECT 0");

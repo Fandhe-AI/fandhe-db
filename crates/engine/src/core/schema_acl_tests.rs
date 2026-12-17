@@ -1528,12 +1528,10 @@ fn static_explain_describe_reads_one_snapshot() {
     }
 }
 
-/// カーソル文の Describe(S) の入口は、DDL を積んだ Tx で Bind と同じ `0A000` を権限の判定より先に返す。
-/// DDL の無い Tx では通る（陰性対照）。
-// intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 判定の時点（Issue #3561）
+/// カーソル文の Describe(S) の入口は、DDL を積んだ Tx でも、付与のある主体を共有 write txn の ACL で判定して通す
+/// （Issue #4343。拒否は主体に依らない後続のゲートが担う）。
 #[test]
-fn cursor_describe_rejects_after_ddl_like_bind() {
+fn cursor_describe_follows_the_txn_acl_after_ddl() {
     let (core, _g, mut o, mut a) = fixture("sacl_cursor_desc_ddl");
     ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
     assert!(a.bind_resolution_tenant("t1"));
@@ -1562,23 +1560,19 @@ fn cursor_describe_rejects_after_ddl_like_bind() {
     )
     .expect("ddl");
     assert!(txn.has_ddl());
-    let e = core
-        .recheck_prepared_privileges_for_describe_in_txn(
-            &a,
-            &txn,
-            &prepared,
-            &prepared.dummy_parsed,
-        )
-        .expect_err("rejected after ddl");
-    assert_eq!(e.wire_code(), "0A000");
+    core.recheck_prepared_privileges_for_describe_in_txn(
+        &a,
+        &txn,
+        &prepared,
+        &prepared.dummy_parsed,
+    )
+    .expect("granted subject after ddl");
 }
 
-/// 権限の無い主体（USAGE も SELECT も付与されていない）でも、DDL を積んだ Tx のカーソル Describe(S) は
-/// 権限の判定（`42501`）より先に Bind と同じ `0A000` を返す。DDL の無い Tx では `42501` になる（陰性対照）。
-// intentional: docs/design/schema-tenant-namespace.md
-// 根拠の節: 判定の時点（Issue #3561）
+/// 権限の無い主体（USAGE も SELECT も付与されていない）は、DDL を積んだ Tx のカーソル Describe(S) でも DDL の無い Tx と
+/// 同じ `42501` になる（Issue #4343）。
 #[test]
-fn cursor_describe_after_ddl_rejects_before_privilege_check() {
+fn cursor_describe_after_ddl_denies_an_unprivileged_subject() {
     let (core, _g, mut o, mut a) = fixture("sacl_cursor_desc_ddl_nopriv");
     assert!(a.bind_resolution_tenant("t1"));
     let prepared = core
@@ -1615,6 +1609,6 @@ fn cursor_describe_after_ddl_rejects_before_privilege_check() {
             &prepared,
             &prepared.dummy_parsed,
         )
-        .expect_err("rejected after ddl");
-    assert_eq!(e.wire_code(), "0A000");
+        .expect_err("still denied after ddl");
+    assert_eq!(e.wire_code(), "42501");
 }

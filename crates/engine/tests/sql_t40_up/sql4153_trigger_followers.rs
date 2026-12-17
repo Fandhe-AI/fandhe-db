@@ -89,8 +89,7 @@ const SEQS: [&[&str]; 13] = [
     &[COPY_FROM, AUDIT],
 ];
 
-// tracked: #4343
-/// 全 DDL × 主体 × 文の列 × 入口で、オラクルと一致する（ACL の照会が要る主体の拡張クエリを除く）。結果が旧定義と変わる組み合わせがある。
+/// 全 DDL × 主体 × 文の列 × 入口で、オラクルと一致する（ACL の照会が要る主体の拡張クエリを含む。Issue #4343）。結果が旧定義と変わる組み合わせがある。
 #[test]
 fn every_entry_matches_the_oracle() {
     let mut changed = 0;
@@ -111,11 +110,6 @@ fn every_entry_matches_the_oracle() {
                     let got = run(&core, ddls, subject, seq, mode);
                     let before = run(&old, &[], subject, seq, mode);
                     let what = format!("{ddls:?} / {name} / {seq:?} / {mode:?}");
-                    // ACL の照会が要る主体の拡張クエリは、DDL 済みの Tx で閉じたまま（未対応。受け皿は #4343。記録は #3818）。
-                    if got.contains("not supported after DDL inside") {
-                        assert!(name == "bob" && mode == Mode::Ext, "{what}: {got}");
-                        continue;
-                    }
                     assert_eq!(got, want, "{what}");
                     assert!(!got.contains("not supported after"), "{what}: {got}");
                     if got != before {

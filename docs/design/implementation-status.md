@@ -4052,3 +4052,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `transaction.rs`・`txn_ddl.rs` の単体テストを追加（参照モデルとの総当たり）。既存テスト・結合テストは無変更。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 混在の受理は #4345、ACL 判定の write txn 対応は #4343。
+
+## Issue #4343 ACL 判定を write txn に対応させ、ACL の対象の拡張クエリを DDL 済みの Tx で受理する
+
+- 関連: SQL-80・SQL-40 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4343 の実装記録」
+- 変更: `check_extended_enforced_after_ddl` と `usage_only_extended_allows`・`GuardedUnit::extended_followers` を撤去。拡張クエリの ACL・USAGE・同一性の読み取り元を `acl_source_for_txn` に寄せ、`AclSource::WriterGuarded`（拒否専用の存在照合つき）を足した。
+- テスト: engine の `sql4343_acl_subject_extended_after_ddl` を新設し、`tracked: #4343` の対象行を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: #4344・#4352・#4353・#4354・#4345・#4341・#4338。

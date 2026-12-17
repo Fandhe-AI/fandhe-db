@@ -192,6 +192,7 @@ mod sql4231_roles;
 mod sql4231_view_subquery;
 mod sql4231_visibility;
 mod sql4280_select_sequence_from;
+mod sql4343_acl_subject_extended_after_ddl;
 
 mod sql3636_plpgsql_top_level_from_conflict;
 mod sql3643_join_on_true;
