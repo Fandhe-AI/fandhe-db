@@ -38,8 +38,8 @@ const FN: &str =
 
 const CLOSED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
-/// 関数 DDL と作り直しが同居した Tx の拡張クエリは、ACL を共有 write txn で判定するため、作り直した関係に付与の無い旧 ACL のロールは
-/// 基準（同じ DDL を確定させた世界）と同じ `42501`（Issue #4343。簡易クエリは閉鎖が先）。
+/// 関数 DDL と作り直しが同居した Tx の簡易・拡張クエリは、ACL を共有 write txn で判定するため、作り直した関係に付与の無い旧 ACL の
+/// ロールは基準（同じ DDL を確定させた世界）と同じ `42501`（Issue #4343・#4344）。
 const DENIED: &str = "42501: permission denied for relation";
 const ABORT: &str =
     "25P02: current transaction is aborted, commands ignored until end of transaction block";
@@ -65,7 +65,7 @@ const FORMS: &[Form] = &[
             "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
         ],
         stmt: "SELECT id FROM t",
-        first: (CLOSED, DENIED),
+        first: (DENIED, DENIED),
         first_ddl_closed: false,
         last: (ABORT, ABORT),
     },
@@ -76,7 +76,7 @@ const FORMS: &[Form] = &[
             "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
         ],
         stmt: "INSERT INTO t (id, v) VALUES (5, 5)",
-        first: (CLOSED, DENIED),
+        first: (DENIED, DENIED),
         first_ddl_closed: false,
         last: (ABORT, ABORT),
     },
@@ -84,7 +84,7 @@ const FORMS: &[Form] = &[
         label: "view",
         ddl: &["DROP VIEW vw", "CREATE VIEW vw AS SELECT id FROM b"],
         stmt: "SELECT id FROM vw",
-        first: (CLOSED, DENIED),
+        first: (DENIED, DENIED),
         first_ddl_closed: false,
         last: (ABORT, ABORT),
     },
@@ -233,19 +233,19 @@ fn after_fn_and_recreate(q: &str) -> String {
     r
 }
 
-/// UPDATE・DELETE・TRUNCATE・EXPLAIN・COPY（両方向）も固定文言の `0A000` で閉じる。旧 ACL は UPDATE・DELETE・TRUNCATE も
-/// 付与していた（新しい表には効かない）。
+/// UPDATE・DELETE・TRUNCATE・EXPLAIN・COPY（両方向）は新しい表に付与が無く `42501`。
+/// 旧 ACL は UPDATE・DELETE・TRUNCATE も付与していた（新しい表には効かない）。
 #[test]
 fn dml_explain_and_copy_are_closed_after_function_ddl_and_recreate() {
-    for q in [
-        "UPDATE t SET v = 1",
-        "DELETE FROM t",
-        "TRUNCATE t",
-        "EXPLAIN SELECT id FROM t",
-        "COPY t TO STDOUT",
-        "COPY t FROM STDIN\n5\t5\n",
+    for (q, want) in [
+        ("UPDATE t SET v = 1", DENIED),
+        ("DELETE FROM t", DENIED),
+        ("TRUNCATE t", DENIED),
+        ("EXPLAIN SELECT id FROM t", DENIED),
+        ("COPY t TO STDOUT", DENIED),
+        ("COPY t FROM STDIN\n5\t5\n", DENIED),
     ] {
-        assert_eq!(after_fn_and_recreate(q), CLOSED, "{q}");
+        assert_eq!(after_fn_and_recreate(q), want, "{q}");
     }
 }
 
@@ -316,9 +316,9 @@ fn rollback_to_keeps_the_function_ddl_restriction() {
     }
     let read =
         |t: &mut _, sub: &mut SessionState| tag(&tx(core, "alice", sub, t, "SELECT id FROM t"));
-    assert_eq!(read(&mut t, &mut sub), CLOSED);
+    assert_eq!(read(&mut t, &mut sub), DENIED);
     step_ok(core, &mut owner, &mut t, "ROLLBACK TO SAVEPOINT s1");
-    assert_eq!(read(&mut t, &mut sub), CLOSED);
+    assert_eq!(read(&mut t, &mut sub), DENIED);
     step_ok(core, &mut owner, &mut t, "ROLLBACK TO SAVEPOINT s0");
     assert_eq!(read(&mut t, &mut sub), "ok SELECT 1 [1]");
     for d in [
@@ -327,7 +327,7 @@ fn rollback_to_keeps_the_function_ddl_restriction() {
     ] {
         step_ok(core, &mut owner, &mut t, d);
     }
-    assert_eq!(read(&mut t, &mut sub), CLOSED);
+    assert_eq!(read(&mut t, &mut sub), DENIED);
     let _ = tx(core, "alice", &mut owner, &mut t, "ROLLBACK");
 }
 

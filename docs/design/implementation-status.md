@@ -4060,3 +4060,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4343_acl_subject_extended_after_ddl` を新設し、`tracked: #4343` の対象行を更新した。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: #4344・#4352・#4353・#4354・#4345・#4341・#4338。
+
+## Issue #4344 同じ Tx の REVOKE の後の SQLSTATE を DDL を確定させた世界にそろえる
+
+- 関連: SQL-80・SQL-40 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4344 の実装記録」
+- 変更: 簡易クエリ・`COPY` の ACL の読み取り元を `acl_source_for_txn` へそろえ、閉じる形の `COPY` は権限だけを write txn で先に判定して `42501` を返す。
+- テスト: engine の `sql4344_revoke_sqlstate_after_ddl` を新設し、`sql3784`・`sql4208`・`sql3977`・`sql4231`・`sql3782` の固定値をオラクルの `42501` へ更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: #4345・#4346・#4347・#4354・#4341・#4338。
+

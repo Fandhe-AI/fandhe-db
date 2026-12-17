@@ -6731,7 +6731,7 @@ impl EngineCore {
         }
     }
 
-    /// 拡張クエリの ACL・USAGE の判定の読み取り元。[`txn_ddl::acl_source_for_txn`] の選択（結線済みの形は簡易クエリと同じ `Writer`）を通す。
+    /// 簡易クエリ・COPY・拡張クエリの ACL・USAGE の判定の読み取り元。[`txn_ddl::acl_source_for_txn`] の選択（結線済みの形は簡易クエリと同じ `Writer`）を通す。
     /// `None` は確定済みカタログ（DDL を積んでいない Tx）。
     pub(crate) fn acl_source_in_txn<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
@@ -13031,7 +13031,7 @@ impl EngineCore {
                             Some(&resolver),
                             path_src,
                             crate::sql::txn_overlay::probe_of(txn),
-                            txn_ddl::acl_source_for_wired_txn(txn),
+                            txn_ddl::acl_source_for_txn(txn),
                         )
                     });
                 if expanded {
@@ -21769,6 +21769,13 @@ impl EngineCore {
                     !crate::sql::temp_catalog::tokens_reference_temp(&t, session.temp_tables())
                 });
                 if let Err(e) = txn_ddl::check_post_ddl_copy(txn, is_persistent) {
+                    // 閉じる形でも、権限を失った主体の拒否は基準と同じ `42501` にそろえる（成功・他のエラーは捨てて `e`）。
+                    let e = if is_persistent {
+                        self.copy_privilege_denied_before_closed_form(ctx, session, txn, sql)
+                            .unwrap_or(e)
+                    } else {
+                        e
+                    };
                     txn.fail();
                     return Err(e);
                 }
@@ -21788,7 +21795,7 @@ impl EngineCore {
                     }
                 };
                 let pin = if txn.has_ddl() { None } else { pin };
-                let result = self.begin_copy_active(ctx, session, txn, sql, pin);
+                let result = self.begin_copy_active(ctx, session, txn, sql, pin, false);
                 if let Err(e) = &result {
                     txn.fail_for(e);
                 }
@@ -21848,6 +21855,29 @@ impl EngineCore {
             .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
     }
 
+    /// 閉じる形の `COPY` の権限だけを write txn で先に判定する。
+    /// - 戻り値: 権限なし（`42501`）のときだけ `Some`。成功・他のエラー・判定不能は `None`（呼び出し元は固定文言の `0A000` を返す）
+    /// - 前提: `check_post_ddl_copy` が拒否した永続の宛先。ACL の対象の主体で write txn がある場合に限る
+    fn copy_privilege_denied_before_closed_form<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        sql: &str,
+    ) -> Option<crate::sql::allowlist::SqlSurfaceError> {
+        txn_ddl::acl_source_for_txn(txn)?;
+        let _scope = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter(
+            &self.storage,
+            txn,
+            session,
+            sql,
+        )
+        .ok()?;
+        self.begin_copy_active(ctx, session, txn, sql, None, true)
+            .err()
+            .filter(|e| e.wire_code() == "42501")
+    }
+
     fn begin_copy_active<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -21855,11 +21885,12 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         sql: &str,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
+        privilege_only: bool,
     ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
         // `COPY (...) TO STDOUT` も明示トランザクションの文として読んだ基底表を記録する
         // （SQL-38・Issue #2404。[`Self::execute_in_active_txn`] と同じ区間）。
         let read_scope = txn.read_set_scope();
-        let result = self.begin_copy_active_inner(ctx, session, txn, sql, pin);
+        let result = self.begin_copy_active_inner(ctx, session, txn, sql, pin, privilege_only);
         if let Some(scope) = read_scope {
             txn.absorb_read_set(scope.finish());
         }
@@ -21895,6 +21926,7 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         sql: &str,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
+        privilege_only: bool,
     ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
         // 明示 Tx の途中（writer 取得前）は `COPY TO` の検証・実行と同じ `BEGIN` 時点のスナップショットで
         // 安全弁を判定する（最新カタログだと BEGIN 後の DROP・RENAME で SCHEMA を飛ばし public 側へ向く）。
@@ -22017,11 +22049,17 @@ impl EngineCore {
             &stmt,
             &copy_tokens,
             // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
-            match txn_ddl::acl_source_for_wired_txn(txn) {
+            match txn_ddl::acl_source_for_txn(txn) {
                 Some(src) => src,
                 None => acl_snap.into(),
             },
         )?;
+        // 権限の事前判定はここで止める（`Ok` は呼び出し元が捨てて固定文言の拒否を返す。副作用なし）。
+        if privilege_only {
+            return Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+                detail: "privilege precheck only".to_string(),
+            });
+        }
         // Issue #1934・SQL-38 (3): 読み取り専用 Tx の `COPY FROM` は CopyInResponse の前に拒否する
         // （クライアントからデータを受け取らない。呼び出し元が `Failed` へ遷移させる）。
         if matches!(stmt, crate::sql::allowlist::CopyStatement::From(_))
