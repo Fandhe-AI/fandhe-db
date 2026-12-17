@@ -1,0 +1,253 @@
+//! SCHEMA 配下の作成・削除を OID 台帳へ結線するスコープ guard とフック（設計記録:
+//! `docs/design/system-catalog-tenant-boundary.md` D4、Issue #4376。親 #3344 の I1）。
+//!
+//! 役割: 作成本体の write txn の中で OID を払い出して台帳の正引き・逆引きを書き、削除本体で行を消す。
+//! 作成・削除の本体は `&Storage` もテナントも取らないため、スコープ（テナント）は文の入口が
+//! [`arm_oid_ddl_scope`] で現スレッドへ張る guard から受け取る（`PENDING_OWNER` と同じ RAII の形）。
+//! schema_id からテナントを引くと全テナントの行を読むことになるため、その経路は使わない。
+//!
+//! 対象: SCHEMA 配下（キーが `#` で始まる）の表・ビュー・索引・matview・SEQUENCE・ENUM 型。共有の `public`
+//! には付けない（D1。方式は #4384）。guard が無い・無効（レプリカ・一時 DB・不正なスコープ・[`suspend_oid_ddl_scope`]
+//! の区間）ならフックは何もしない。起動時の移行・復元・掃除ジョブは guard を張らないため OID を持たない。
+//!
+//! 失敗: 払い出しの失敗は guard へ記録し、カタログへは固定文言の `CorruptSchema` を返す。文の入口が
+//! [`OidDdlScopeGuard::map_result`] で本来の `54000` などへ置き換える（`CatalogError` を増やさない）。
+//! 削除は行を消すだけで墓標は置かない。値の再利用は `oid_ledger_scope` のカウンタが防ぐ（R4）。
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use crate::sql::allowlist::SqlSurfaceError;
+use crate::storage::Storage;
+
+use super::oid_alloc::{
+    allocate_with_in_txn, ensure_oid_headroom, OidAllocError, OidAllocator, MAX_OIDS_PER_CALL,
+    OID_TXN_RESERVE,
+};
+use super::oid_ledger::{self, OidObjectKind};
+use super::role::validate_tenant;
+use super::{CatalogError, Result};
+
+/// 範囲削除 1 回あたりの最大件数。
+const FORGET_BATCH: usize = 1024;
+
+/// 払い出しの失敗を `CorruptSchema` に載せる固定文言（スコープ・OID・鍵を含めない）。
+const ALLOC_FAILED: &str = "object identifier allocation failed";
+
+/// SCHEMA 配下の OID の対象種別（本 Issue が結線する 6 種別）。
+const SCHEMA_KINDS: [OidObjectKind; 6] = [
+    OidObjectKind::Table,
+    OidObjectKind::View,
+    OidObjectKind::MaterializedView,
+    OidObjectKind::Index,
+    OidObjectKind::Sequence,
+    OidObjectKind::EnumType,
+];
+
+struct Active {
+    scope: Box<str>,
+    alloc: Arc<OidAllocator>,
+}
+
+struct Frame {
+    active: Option<Active>,
+    failure: Option<OidAllocError>,
+}
+
+thread_local! {
+    static STACK: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+}
+
+/// スコープの寿命を表す guard。drop で 1 つ前の状態へ戻す（エラー・panic でも残さない）。
+#[must_use = "dropping the guard immediately disarms the oid ddl scope"]
+pub(crate) struct OidDdlScopeGuard(());
+
+impl Drop for OidDdlScopeGuard {
+    fn drop(&mut self) {
+        STACK.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+fn push(active: Option<Active>) -> OidDdlScopeGuard {
+    STACK.with(|s| {
+        s.borrow_mut().push(Frame {
+            active,
+            failure: None,
+        })
+    });
+    OidDdlScopeGuard(())
+}
+
+/// `tenant`（サーバー側で導出したスコープ）の SCHEMA 配下の作成・削除を台帳へ結線する区間を張る。
+/// レプリカ・一時 DB・不正なテナント名は無効の guard（フックは何もしない）。
+pub(crate) fn arm_oid_ddl_scope(storage: &Storage, tenant: &str) -> OidDdlScopeGuard {
+    if storage.is_read_replica() || storage.is_temp_scoped() || validate_tenant(tenant).is_err() {
+        return push(None);
+    }
+    push(Some(Active {
+        scope: tenant.into(),
+        alloc: Arc::clone(storage.oid_allocator()),
+    }))
+}
+
+/// 区間の間だけフックを無効にする（一時 DB の DDL を実行する区間用）。
+pub(crate) fn suspend_oid_ddl_scope() -> OidDdlScopeGuard {
+    push(None)
+}
+
+impl OidDdlScopeGuard {
+    /// `r` が `Err` で、この区間に払い出しの失敗が記録されていれば、その失敗の SQLSTATE へ置き換える。
+    pub(crate) fn map_result<T>(
+        &self,
+        r: std::result::Result<T, SqlSurfaceError>,
+    ) -> std::result::Result<T, SqlSurfaceError> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(e) => Err(take_failure().map_or(e, SqlSurfaceError::from)),
+        }
+    }
+}
+
+fn take_failure() -> Option<OidAllocError> {
+    STACK.with(|s| s.borrow_mut().last_mut().and_then(|f| f.failure.take()))
+}
+
+fn record_failure(e: OidAllocError) {
+    STACK.with(|s| {
+        if let Some(f) = s.borrow_mut().last_mut() {
+            f.failure = Some(e);
+        }
+    });
+}
+
+/// 現在の区間が有効ならスコープと払い出し器を返す。
+fn current() -> Option<(Box<str>, Arc<OidAllocator>)> {
+    STACK.with(|s| {
+        s.borrow()
+            .last()
+            .and_then(|f| f.active.as_ref())
+            .map(|a| (a.scope.clone(), Arc::clone(&a.alloc)))
+    })
+}
+
+fn is_schema_key(key: &str) -> bool {
+    key.starts_with('#')
+}
+
+/// SCHEMA 配下の `kind`・`key` を **新規に作った**直後に呼ぶ。OID を 1 個払い出して正引き・逆引きを書く。
+/// `public` のキー・無効な区間では何もしない。同じ対象の行が残っていれば取り残しとして消してから新しい OID で書く。
+pub(crate) fn register_created_in_txn(
+    write_txn: &redb::WriteTransaction,
+    kind: OidObjectKind,
+    key: &str,
+) -> Result<()> {
+    if !is_schema_key(key) {
+        return Ok(());
+    }
+    let Some((scope, alloc)) = current() else {
+        return Ok(());
+    };
+    oid_ledger::remove_in_txn(write_txn, &scope, kind, key)?;
+    let mut block = allocate_with_in_txn(&alloc, write_txn, &scope, 1).map_err(|e| {
+        record_failure(e);
+        CatalogError::CorruptSchema(ALLOC_FAILED.to_string())
+    })?;
+    let oid = block
+        .take()
+        .ok_or_else(|| CatalogError::CorruptSchema(ALLOC_FAILED.to_string()))?;
+    oid_ledger::insert_in_txn(write_txn, &scope, kind, key, oid)
+}
+
+/// SCHEMA 配下の `kind`・`key` を削除した直後に呼ぶ。台帳の行を消す（カウンタは戻さない）。
+/// 行が無いとき（本 Issue より前に作られた対象）・`public`・無効な区間では何もしない。
+pub(crate) fn forget_dropped_in_txn(
+    write_txn: &redb::WriteTransaction,
+    kind: OidObjectKind,
+    key: &str,
+) -> Result<()> {
+    if !is_schema_key(key) {
+        return Ok(());
+    }
+    let Some((scope, _)) = current() else {
+        return Ok(());
+    };
+    oid_ledger::remove_in_txn(write_txn, &scope, kind, key)?;
+    Ok(())
+}
+
+/// `DROP SCHEMA ... CASCADE` の安全網。`#<schema_id>.` 配下の 6 種別の残りの行を、閉じた範囲だけを読んで消す。
+/// `interruptible` なら件数ごとに文の期限の確認点を置く。
+pub(crate) fn forget_schema_objects_in_txn(
+    write_txn: &redb::WriteTransaction,
+    schema_id: u64,
+    interruptible: bool,
+) -> Result<()> {
+    let Some((scope, _)) = current() else {
+        return Ok(());
+    };
+    let start = format!("#{schema_id}.");
+    let end = format!("#{schema_id}/");
+    for kind in SCHEMA_KINDS {
+        loop {
+            if interruptible {
+                crate::interrupt::check_reason_at("oid_ledger_forget")
+                    .map_err(CatalogError::Interrupted)?;
+            }
+            let n = oid_ledger::remove_range_in_txn(
+                write_txn,
+                &scope,
+                kind,
+                &start,
+                &end,
+                FORGET_BATCH,
+            )?;
+            if n < FORGET_BATCH {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 利用者の txn が writer を取る前に、`tenant` の払い出しの先取りを確保する（[`ensure_oid_headroom`] の呼び出し側
+/// の失敗の扱いを 1 か所に集める）。
+///
+/// 読み取りレプリカ・一時 DB・不正なテナント・writer 保持中は何もしない。範囲が尽きたときは 1 個で再試行し、
+/// それでも尽きていれば払い出し側の判定に委ねる（範囲を進める DDL だけが `54000` になる）。待ち上限超過は
+/// `55P03`（期限切れなら `57014`）、保存先の失敗は固定文言の `XX000`。
+pub(crate) fn prefetch_oid_headroom(
+    storage: &Storage,
+    tenant: &str,
+    want: u32,
+) -> std::result::Result<(), SqlSurfaceError> {
+    if storage.is_read_replica() || storage.is_temp_scoped() || validate_tenant(tenant).is_err() {
+        return Ok(());
+    }
+    let want = want.clamp(1, MAX_OIDS_PER_CALL);
+    match ensure_oid_headroom(storage, tenant, want) {
+        Ok(()) => Ok(()),
+        Err(OidAllocError::Exhausted) => match ensure_oid_headroom(storage, tenant, 1) {
+            Ok(()) | Err(OidAllocError::Exhausted) => Ok(()),
+            Err(e) => prefetch_failure(e),
+        },
+        Err(e) => prefetch_failure(e),
+    }
+}
+
+fn prefetch_failure(e: OidAllocError) -> std::result::Result<(), SqlSurfaceError> {
+    match e {
+        // この文脈では先取りできない（writer を保持している等）。払い出し側の判定に委ねる。
+        OidAllocError::Unavailable | OidAllocError::ReadOnly => Ok(()),
+        // 待機中に文の期限が来ていたら `55P03` ではなく `57014`（writer 取得と同じ写像）。
+        OidAllocError::LockNotAvailable => Err(crate::interrupt::lock_wait_error()),
+        other => Err(SqlSurfaceError::from(other)),
+    }
+}
+
+/// 文の入口が先取りする標準の個数。
+pub(crate) const PREFETCH_WANT: u32 = OID_TXN_RESERVE;
+
+#[cfg(test)]
+mod tests;

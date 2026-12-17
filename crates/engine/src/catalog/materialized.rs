@@ -915,6 +915,11 @@ fn insert_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewD
     // 新規作成（同名があれば上で拒否済み）した matview の所有者として、予約された作成者を同じ txn に書く
     // （Issue #2236。作成の全経路がこの関数を通る）。
     super::privilege::owner::apply_pending_relation_owner_in_txn(write_txn, &def.name)?;
+    super::oid_ddl::register_created_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::MaterializedView,
+        &def.name,
+    )?;
     Ok(())
 }
 
@@ -1204,6 +1209,11 @@ pub(crate) fn create_matview_index_in_txn(
         let mut table = write_txn.open_table_logged(INDEX_CATALOG_TABLE)?;
         table.insert(def.name.as_str(), encoded)?;
     }
+    super::oid_ddl::register_created_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::Index,
+        &def.name,
+    )?;
     if let (true, Some(key)) = (def.unique, executor) {
         // 実行者の文脈の走査が成功した（違反なし）ので、その文脈だけでこの索引を有効にする。
         let current = matview_unique_index_defs_in_txn(write_txn, &def.table)?;
@@ -2158,6 +2168,11 @@ pub(crate) fn drop_materialized_view_with(
             return Err(CatalogError::ViewNotFound(name.to_string()));
         }
     }
+    super::oid_ddl::forget_dropped_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::MaterializedView,
+        name,
+    )?;
     super::relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
     // 一意性の有効性は値に世代を持ち、読み取りも世代を照合する。多重防御として掃除要求に任せず同じ txn でも消す
     // （Issue #3858・#3947・#4315）。件数は UNIQUE 索引を持つ文脈数で、実体の行数には依存しない。

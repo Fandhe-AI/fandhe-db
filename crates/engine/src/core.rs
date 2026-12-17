@@ -130,6 +130,8 @@ mod explain_verbose_exec;
 mod cte_join_budget_tests;
 #[cfg(test)]
 mod deferred_writer_tests;
+#[cfg(test)]
+mod oid_ledger_ddl_tests;
 // 明示トランザクションの読み取り集合（SQL-38・Issue #2404）。
 #[cfg(test)]
 mod read_set_tests;
@@ -3268,6 +3270,32 @@ fn is_partitioned_write(parsed: &ParsedSql) -> bool {
 /// 文の種類だけで判定し、表名・テナント・件数は参照しない（応答で存在を漏らさない）。
 /// [`EngineCore::execute_in_active_txn_inner`] の先頭が呼ぶ。`DO`・ルーチン呼び出しの外側は許し、
 /// 本体の各文は `execute_in_active_txn` を再び通って個別に判定される。
+/// OID 台帳の結線区間を張る文か（Issue #4376）。読み取りの文と、一時 DB で実行される文には張らない。
+fn oid_ddl_arms(parsed: &ParsedSql) -> bool {
+    match parsed {
+        ParsedSql::SessionRouted(routed) => routed.is_persistent() && oid_ddl_arms(routed.inner()),
+        other => !read_only_permits(other),
+    }
+}
+
+/// writer を取る前に払い出しの先取りを確保する文か（SCHEMA 配下の作成が起きうる文）。
+/// 個数は固定の標準量で、文ごとの見積もりはしない。
+fn oid_prefetch_wanted(parsed: &ParsedSql) -> bool {
+    match parsed {
+        ParsedSql::SessionRouted(routed) => oid_prefetch_wanted(routed.inner()),
+        ParsedSql::CreateTable(_)
+        | ParsedSql::CreateTableAs(_)
+        | ParsedSql::CreateView(_)
+        | ParsedSql::CreateMaterializedView(_)
+        | ParsedSql::CreateIndex(_)
+        | ParsedSql::CreateType(_)
+        | ParsedSql::CreateSequence(_)
+        | ParsedSql::AlterTable(_) => true,
+        ParsedSql::CreateSchema(stmt) => !stmt.elements.is_empty(),
+        _ => false,
+    }
+}
+
 fn read_only_permits(parsed: &ParsedSql) -> bool {
     use crate::sql::allowlist::Statement;
     if parsed_operation_id(parsed).is_some() {
@@ -11740,9 +11768,50 @@ impl EngineCore {
         Ok(outcome)
     }
 
+    /// 先取りが要るか。SCHEMA を持たないテナントの `public` 向け DDL では、台帳の表・追加の commit を作らない。
+    /// 要素つき `CREATE SCHEMA` は同じ文の中で SCHEMA 配下を作るため常に要る。
+    fn oid_prefetch_needed(&self, ctx: &PolicyContext, parsed: &ParsedSql) -> bool {
+        if let ParsedSql::CreateSchema(stmt) = parsed.peel_session_route() {
+            if !stmt.elements.is_empty() {
+                return true;
+            }
+        }
+        // 読み取りに失敗したときは要る側に倒す（払い出し側が判定する）。
+        self.storage
+            .schema_names_for_tenant(ctx.tenant_id())
+            .map_or(true, |names| !names.is_empty())
+    }
+
+    /// [`Self::execute_parsed_statement_body`] を OID 台帳の結線区間で包む（Issue #4376）。
+    ///
+    /// - 前提: スコープは `ctx.tenant_id()` だけから取る。読み取りの文・一時表の文には張らない
+    /// - 先取り: 作成系の文は writer を取る前に払い出しの先取りを確保する（失敗は文の失敗）
+    /// - エラー: 払い出しの失敗は本来の SQLSTATE（`54000` など）へ置き換える
+    fn execute_parsed_statement(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        parsed: &ParsedSql,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        let armed = oid_ddl_arms(parsed);
+        let guard = if armed {
+            crate::catalog::oid_ddl::arm_oid_ddl_scope(&self.storage, ctx.tenant_id())
+        } else {
+            crate::catalog::oid_ddl::suspend_oid_ddl_scope()
+        };
+        if armed && oid_prefetch_wanted(parsed) && self.oid_prefetch_needed(ctx, parsed) {
+            crate::catalog::oid_ddl::prefetch_oid_headroom(
+                &self.storage,
+                ctx.tenant_id(),
+                crate::catalog::oid_ddl::PREFETCH_WANT,
+            )?;
+        }
+        guard.map_result(self.execute_parsed_statement_body(ctx, session, parsed))
+    }
+
     /// [`Self::execute_parsed_in_session_inner`] の本体（文の種類ごとの実行。`ON COMMIT` の
     /// 適用は呼び出し元が行う）。
-    fn execute_parsed_statement(
+    fn execute_parsed_statement_body(
         &self,
         ctx: &PolicyContext,
         session: &mut crate::sql::mode::SessionState,
@@ -13248,7 +13317,14 @@ impl EngineCore {
         // Issue #2404。`sql::read_set`）。区間は writer 取得（`ensure_writer`）で確定して止まり、
         // 文の終わりに成功・失敗を問わず `ActiveTxn` の集合へ取り込む（失敗時は Tx ごと `Failed` になる）。
         let read_scope = txn.read_set_scope();
-        let result = self.execute_in_active_txn_inner(ctx, session, txn, parsed);
+        // OID 台帳の結線区間（Issue #4376）。先取りは writer の取得（`ensure_writer`）が済ませる。
+        let oid_guard = if oid_ddl_arms(parsed) {
+            crate::catalog::oid_ddl::arm_oid_ddl_scope(&self.storage, ctx.tenant_id())
+        } else {
+            crate::catalog::oid_ddl::suspend_oid_ddl_scope()
+        };
+        let result =
+            oid_guard.map_result(self.execute_in_active_txn_inner(ctx, session, txn, parsed));
         if let Some(scope) = read_scope {
             txn.absorb_read_set(scope.finish());
         }

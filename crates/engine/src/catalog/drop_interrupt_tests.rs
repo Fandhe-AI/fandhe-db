@@ -888,6 +888,7 @@ fn drop_schema_cascade_in_txn_fires_as_query_canceled_and_leaves_nothing() {
             "drop_table_revision_listing",
             "ledger_scan_1",
             "ledger_scan_2",
+            "oid_ledger_forget",
             "owner_sweep_1",
             "owner_sweep_2",
             "policy_sweep_1",

@@ -84,6 +84,7 @@ pub(crate) mod trigger;
 pub(crate) mod relation_revision;
 // OID 台帳の正引き・逆引き表（Issue #4374。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4）。
 pub(crate) mod oid_alloc;
+pub(crate) mod oid_ddl;
 pub(crate) mod oid_ledger;
 // ロール・メンバーシップ・ログイン名対応表と ACL のカタログ（SQL-39・SQL-40 のポインタ、Issue #1961。設計記録:
 // `docs/design/role-privilege-model.md`）。利用側のうち CREATE／DROP ROLE（#1962）は結線済みで、GRANT #1965・
@@ -2584,6 +2585,9 @@ fn retain_index_defs_with(
         }
         // GIN の物理テーブルは索引カタログのハンドルを閉じてから消す（Issue #2206）。
         drop(index_table);
+        for name in &to_remove {
+            oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::Index, name)?;
+        }
         for def in &removed_gin {
             if let Some(sites) = sites {
                 crate::interrupt::check_reason_at(sites.gin).map_err(CatalogError::Interrupted)?;
@@ -6766,6 +6770,7 @@ fn drop_view_in_txn(
     relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
     // ビューの権限（ACL。全テナント分。SQL-40・Issue #1961）。同名再作成へ旧付与を引き継がせない。
     drop(views_table);
+    oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::View, name)?;
     privilege::remove_relation_acl_in_txn(write_txn, name)?;
     privilege::owner::remove_relation_owners_in_txn(write_txn, name)?;
     // INSTEAD OF トリガ定義（全テナント分。TABLE-45・Issue #3193）。残置すると同名の表・ビューの再作成で
@@ -14172,6 +14177,11 @@ impl Storage {
         }
         // 予約された作成者を所有者として同じ txn に書く（Issue #2236。別 txn だと DROP・同名再作成と競合する）。
         privilege::owner::apply_pending_relation_owner_in_txn(write_txn, schema.name.as_str())?;
+        oid_ddl::register_created_in_txn(
+            write_txn,
+            oid_ledger::OidObjectKind::Table,
+            schema.name.as_str(),
+        )?;
         Ok(())
     }
 
@@ -14460,6 +14470,7 @@ impl Storage {
                     return Err(CatalogError::TableNotFound(name.to_string()));
                 }
             }
+            oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::Table, name)?;
             // `CATALOG_TABLE` のハンドルは上のブロックを抜けた時点で解放済み
             // （`TableAlreadyOpen` 回避）。
             write_txn.delete_table_logged(user_rows_table_def(&user_rows_table_name(name)))?;
@@ -17761,6 +17772,8 @@ impl Storage {
             )));
         }
         table.insert(name, encoded)?;
+        drop(table);
+        oid_ddl::register_created_in_txn(write_txn, oid_ledger::OidObjectKind::EnumType, name)?;
         Ok(())
     }
 
@@ -17891,6 +17904,8 @@ impl Storage {
         if table.remove(name)?.is_none() {
             return Err(CatalogError::TypeNotFound(name.to_string()));
         }
+        drop(table);
+        oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::EnumType, name)?;
         Ok(())
     }
 
@@ -18041,6 +18056,7 @@ impl Storage {
             crate::storage::commit_log::note_ddl(write_txn, name);
             // 予約された作成者を所有者として同じ txn に書く（Issue #2236）。
             privilege::owner::apply_pending_relation_owner_in_txn(write_txn, name)?;
+            oid_ddl::register_created_in_txn(write_txn, oid_ledger::OidObjectKind::View, name)?;
         }
         Ok(())
     }
@@ -18118,6 +18134,7 @@ impl Storage {
                 relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
                 // ビューの権限（ACL。全テナント分。SQL-40・Issue #1961）。同名再作成へ旧付与を引き継がせない。
                 drop(views_table);
+                oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::View, name)?;
                 privilege::remove_relation_acl_in_txn(write_txn, name)?;
                 privilege::owner::remove_relation_owners_in_txn(write_txn, name)?;
                 // INSTEAD OF トリガ定義（全テナント分。TABLE-45・Issue #3193）。
@@ -18553,6 +18570,11 @@ impl Storage {
                 );
             }
             index_table.insert(def.name.as_str(), encoded.as_slice())?;
+            oid_ddl::register_created_in_txn(
+                write_txn,
+                oid_ledger::OidObjectKind::Index,
+                def.name.as_str(),
+            )?;
             if let Some(updated) = &unique_schema {
                 let encoded_schema = encode_schema(updated)?;
                 let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
@@ -18656,6 +18678,7 @@ impl Storage {
             }
             return Err(CatalogError::IndexNotFound(name.to_string()));
         };
+        oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::Index, name)?;
         delete_gin_index_table_in_txn(write_txn, &def)?;
         // matview の索引に紐づく文脈ごとの一意性の有効性を、宣言の削除と同じ txn で全文脈から外す（Issue #3858）。
         if materialized_view_exists_in_txn(write_txn, &def.table)? {
@@ -18980,6 +19003,7 @@ impl Storage {
             // （置換は既存の所有者を変えない。Issue #2236）。
             if current.is_none() {
                 privilege::owner::apply_pending_relation_owner_in_txn(write_txn, name)?;
+                oid_ddl::register_created_in_txn(write_txn, oid_ledger::OidObjectKind::View, name)?;
             }
             // 置換（旧定義あり）では、未 commit の新定義を前提に依存ビューを同一 txn で
             // 再検証する。失敗は `?` で txn ごと破棄され、旧定義が残る（原子性）。
@@ -21062,6 +21086,10 @@ pub(super) fn drop_schema_enum_types_in_txn(
     let mut table = write_txn.open_table_logged(ENUM_TYPES_TABLE)?;
     for ty in types {
         table.remove(ty.as_str())?;
+    }
+    drop(table);
+    for ty in types {
+        oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::EnumType, ty)?;
     }
     Ok(())
 }

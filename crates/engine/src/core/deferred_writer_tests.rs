@@ -407,7 +407,8 @@ fn implicit_txn_acquires_writer_once_at_begin_and_not_at_first_write() {
     assert_eq!(core.storage.write_txn_creations(), before);
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, &insert(5, "exp-insert"))
         .expect("first write");
-    assert_eq!(core.storage.write_txn_creations(), before + 1);
+    // 先取りの独立した commit（OID の払い出し。プロセス内でテナントごとに 1 回）と writer の取得。
+    assert_eq!(core.storage.write_txn_creations(), before + 2);
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "ROLLBACK")
         .expect("rollback");
 }

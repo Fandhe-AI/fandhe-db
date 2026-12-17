@@ -1483,6 +1483,12 @@ pub(crate) fn create_sequence_in_txn_evicting(
         sequence_key(name),
         encode_sequence_def(id, params, params.start, None).as_slice(),
     )?;
+    drop(table);
+    super::oid_ddl::register_created_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::Sequence,
+        name,
+    )?;
     Ok(id)
 }
 
@@ -2059,6 +2065,11 @@ fn drop_sequence_with(
         let mut table = write_txn.open_table_logged(SEQUENCES_TABLE)?;
         table.remove(sequence_key(name))?;
     }
+    super::oid_ddl::forget_dropped_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::Sequence,
+        name,
+    )?;
     delete_sequence_state_with(write_txn, id, interruptible)?;
     // 定義と同じ txn で全テナント分の ACL 行も消す（Issue #2235。残った行は `DROP ROLE` を永久に拒否する）。
     if interruptible {
@@ -2131,6 +2142,11 @@ fn drop_owned_sequences_with(
             let mut table = write_txn.open_table_logged(SEQUENCES_TABLE)?;
             table.remove(sequence_key(name))?;
         }
+        super::oid_ddl::forget_dropped_in_txn(
+            write_txn,
+            super::oid_ledger::OidObjectKind::Sequence,
+            name,
+        )?;
         delete_sequence_state_with(write_txn, def.id, interruptible)?;
         if interruptible {
             super::privilege::remove_sequence_acl_interruptible_in_txn(write_txn, def.id)?;
