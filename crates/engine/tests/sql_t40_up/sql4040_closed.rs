@@ -1,4 +1,4 @@
-//! USAGE の DDL だけの Tx で、拡張クエリでも閉じたままの形（結合 DML・データ変更 CTE・CTAS・他の DDL との混在）の固定
+//! USAGE の DDL だけの Tx で、拡張クエリでも閉じたままの形（CTAS）の固定
 //! （Issue #4040。SQL-80・SQL-40 のポインタ）。
 
 use std::sync::Arc;
@@ -8,15 +8,10 @@ use crate::sql4040_common::{ctx, ext_stages, member, owner, step_ok, world};
 const USAGE: &str = "GRANT USAGE ON SCHEMA s TO rb";
 
 /// 閉じたままの形は、ACL で判定される主体も所有者相当の主体も、いずれかの段で拒否される。
-// tracked: #4346
+// tracked: #4347
 #[test]
 fn unsupported_forms_stay_closed_in_extended_queries() {
-    for sql in [
-        "UPDATE s.t SET a = x.a FROM s.t AS x",
-        "DELETE FROM s.t USING s.t AS x WHERE s.t.a = x.a",
-        "WITH d AS (DELETE FROM s.t RETURNING a) SELECT a FROM d",
-        "CREATE TABLE s.t2 AS SELECT a FROM s.t",
-    ] {
+    for sql in ["CREATE TABLE s.t2 AS SELECT a FROM s.t"] {
         for owner_like in [false, true] {
             let (core, _g) = world("sql4040-closed", false);
             let mut a = owner(0);

@@ -317,7 +317,7 @@ type RejCase<'a> = (&'a str, Vec<&'a str>, &'a str, &'a str, &'a str, &'a str);
 
 /// 残る拒否は、どの段で落ちても固定文言の `0A000` で、他テナントの行の有無・名前を含まず、書き込みも台帳の記録も残さない。
 /// 段はビュー（#3533。Parse の時点によって Parse または Describe(S)・refresh）・それ以外（Execute）。
-// tracked: #4335, #4346
+// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_at_every_stage() {
@@ -341,11 +341,11 @@ fn remaining_rejections_are_fixed_0a000_at_every_stage() {
             A_SCHEMA,
             "exec",
         ),
-        // tracked: #4346
+        // tracked: #4335
         (
             "guarded",
             vec![],
-            "CREATE ROLE rx",
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t ;; CREATE ROLE rx",
             "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE USING OPERATION_ID 'x3'",
             A_GUARD,
             "exec",

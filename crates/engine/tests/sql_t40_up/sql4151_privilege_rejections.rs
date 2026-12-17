@@ -39,14 +39,11 @@ fn writes_are_accepted() {
     }
 }
 
-/// 列挙外の形（結合 DML・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル）も閉じたまま（#3533 の残件）。
-// tracked: #4346, #4347
+/// 列挙外の形（CTAS・SEQUENCE 関数・カーソル）も閉じたまま（#3533 の残件）。
+// tracked: #3533, #4347
 #[test]
 fn unlisted_forms_stay_closed() {
     for sql in [
-        "UPDATE s.t SET a = x.a FROM s.t AS x",
-        "DELETE FROM s.t USING s.t AS x WHERE s.t.a = x.a",
-        "WITH d AS (DELETE FROM s.t RETURNING a) SELECT a FROM d",
         "CREATE TABLE s.t2 AS SELECT a FROM s.t",
         "DECLARE c CURSOR FOR SELECT a FROM t",
     ] {

@@ -6756,7 +6756,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 ## #4337 の実装記録
 
 - 関連: SQL-80・WIRE-15 のポインタ。親 #3533。DDL を積んだ Tx のカーソル（`DECLARE`・`FETCH`・`MOVE`・`CLOSE`）を受理する。
-- 「結線しない形」「未対応の形」の「カーソル」は、表・ビュー・`dropped` 系の DDL の後は受理済み。guarded の種別の後は #4346、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD`・`CLOSE ALL` は #3534 のまま閉じる。
+- 「結線しない形」「未対応の形」の「カーソル」は、表・ビュー・`dropped` 系の DDL の後は受理済み。guarded の種別の後は #3533（専用の受け皿は未起票。#4346 の記録を参照）、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD`・`CLOSE ALL` は #3534 のまま閉じる。
 
 ### 受理した形
 
@@ -6937,3 +6937,33 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - 関数の DDL との混在: #4350。`removed` の残形: #4335。SCHEMA 配下の DROP・RENAME: #4338。一時表の経路: #4341。DDL の後の `SET ROLE`: #4354
 - `CREATE POLICY ... TO <名前付きロール>`: Tx 固有でない拒否（#3534）
 - 混在での SCHEMA 配下の作成・追加後の作成（`schema_relations_created` 等）: 読み取り元を write txn にそろえる監査が済んでいないため `None` に残した（受け皿は #3533）
+
+## #4346 の実装記録（guarded の種別の Tx の結合 DML・`MERGE`・データ変更 CTE）
+
+結線済みの guarded の Tx で、結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）・`MERGE`・データ変更 CTE とそれらの `EXPLAIN` 系を受理した（SQL-80・SQL-40・RLS-13・TABLE-45）。
+
+### 受理の規則
+
+- 許可リスト `schema_usage_only_allows` が、`GuardedWiring::is_open()` のときだけ新しい形を通す。`Policy` だけの和で `is_open()` が偽の状態（関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・SCHEMA 配下の作成との同居）は、従来どおり固定文言の `0A000`
+- 形の述語は本体の腕と共有する。結合 DML・`MERGE` は `joined_dml_shape_allowed`、データ変更 CTE は `schema_added_write_form_allowed`、`EXPLAIN` は `explain_allowed_after_ddl`。許可リストが本体より広がらない
+- 一時表の経路（`temp_routed`）は許可リストの先頭で閉じたまま
+- 新しい `ParsedSql` の変種は網羅 match の既定で偽（fail-closed）
+
+### 読み取り元の監査
+
+束縛・元の走査・ポリシー・ACL・トリガは、すでに `has_ddl` 系の述語で write txn を選ぶ（#3718・#3735・#3736・#3967・#4343・#4345 で結線済み）。確定済みカタログで判定する経路は足していない。ACL の読み取り元はテストのオラクル一致（`REVOKE` の後の `42501` を含む）で確かめた。
+
+### 判定順の変化
+
+`REVOKE` の後の結合 DML は、従来の固定文言の `0A000` から、オラクルと同じ `42501` へ変わる。
+
+### テスト
+
+- `sql4346_oracle`: 結合 DML・`MERGE`・データ変更 CTE・EXPLAIN 系の 14 シナリオを、`sql4345_guarded_mixtures` の受理する混在と単位ごとの代表の状態で、同じ DDL を autocommit で先に確定させたオラクルと突き合わせる。閉じる混在（関数 DDL・`removed`・SCHEMA の改名／削除）は名前を含まない固定文言。他テナントの有無と未確定の DDL の可視性も固定する
+- 既存の「閉じたまま」のテストのうち、guarded の行は受理側（`sql4050_rejections`・wire の `sql4040`）か、まだ閉じる状態（名前を消す DDL との同居）へ付け替えた
+
+### 対象外
+
+- guarded の Tx のカーソル: #3533（専用の受け皿は未起票。#4337 は close 済みで受け皿にならない）
+- CTAS・SEQUENCE 関数・式の中の UDF 呼び出し: #4347。関数 DDL との同居: #4350。`removed` の残形: #4335。一時表の経路: #4341
+- COPY は既存の結線（#4154・#4345）のまま。ゲートの変更なし

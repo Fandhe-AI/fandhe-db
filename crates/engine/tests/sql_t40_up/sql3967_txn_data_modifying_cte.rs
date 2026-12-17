@@ -696,7 +696,7 @@ fn rolled_back_data_modifying_cte_leaves_no_trace_in_later_reads() {
 }
 
 // 残る拒否（removed・SCHEMA・guarded・ビューを読む主クエリ）は固定文言の `0A000`。
-// tracked: #4335, #4346
+// tracked: #4335
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
     // (ラベル, 自動コミットで先に作るもの, Tx 内の DDL, 文, 期待する文言。None は SQLSTATE `0A000` のみ確認)
@@ -723,7 +723,13 @@ fn forms_that_stay_rejected_after_ddl() {
             dm,
             Some(SCHEMA_MSG),
         ),
-        ("guarded", &[], "CREATE ROLE rx", dm, Some(GUARDED_MSG)),
+        (
+            "guarded-removed",
+            &[],
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t ;; CREATE ROLE rx",
+            dm,
+            Some(GUARDED_MSG),
+        ),
     ];
     for (label, setup, ddl, sql, message) in cases {
         let (core, _g) = new_core(&format!("sql3967-rej-{label}"));

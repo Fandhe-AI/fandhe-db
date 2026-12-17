@@ -24,7 +24,9 @@ use crate::policy::PolicyContext;
 use crate::sql::allowlist::{BufferedOrigin, SqlSurfaceError, Statement};
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::{require_ddl, DdlStatementKind, Principal};
-use crate::sql::transaction::{GuardedKind, GuardedMarks, SessionTransaction, ACL_CATALOG_KINDS};
+use crate::sql::transaction::{
+    GuardedKind, GuardedMarks, GuardedWiring, SessionTransaction, ACL_CATALOG_KINDS,
+};
 use crate::sql::SqlOutcome;
 
 fn internal() -> SqlSurfaceError {
@@ -841,7 +843,12 @@ fn guarded_followers_allow(
 ) -> bool {
     ddl_control_or_session_allowed(parsed)
         || (guarded_follower_forms_open(txn)
-            && schema_usage_only_allows(session, parsed, temp_routed))
+            && schema_usage_only_allows(
+                session,
+                parsed,
+                temp_routed,
+                txn.guarded_wiring().is_some_and(GuardedWiring::is_open),
+            ))
 }
 
 /// 列挙した形（[`schema_usage_only_allows`]）を開けてよい Tx か。文の形に依らない部分。
@@ -851,9 +858,16 @@ fn guarded_follower_forms_open(txn: &SessionTransaction<'_>) -> bool {
 
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
 /// 受理する形の許可リスト。解決器・`search_path`・ACL は write txn から引く（`EngineCore::schema_usage_writer`）。
-/// 列挙外（結合 DML・データ変更 CTE・CTAS・`setval`・一時表の経路・ルーチン呼び出し・カーソル等）は既定で `false`
+/// 結合 DML・`MERGE`・データ変更 CTE とそれらの `EXPLAIN` は `open`（混在の除外状態を積んでいない）のときだけ受理し、
+/// 形の述語は本体の腕と共有する（Issue #4346。SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ）。
+/// 列挙外（CTAS・`setval`・一時表の経路・ルーチン呼び出し・カーソル等）は既定で `false`
 /// （従来の guarded の許可リストで判定される）。拡張クエリも同じ許可リストで受理する（Issue #4040・#4343）。
-fn schema_usage_only_allows(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
+fn schema_usage_only_allows(
+    session: &SessionState,
+    parsed: &ParsedSql,
+    temp_routed: bool,
+    open: bool,
+) -> bool {
     if temp_routed {
         return false;
     }
@@ -870,7 +884,14 @@ fn schema_usage_only_allows(session: &SessionState, parsed: &ParsedSql, temp_rou
         | ParsedSql::ExplainVerbose(_)
         | ParsedSql::ExplainAnalyze(_)
         | ParsedSql::ExplainAnalyzeDml(_) => {
-            explain_allowed_after_ddl(session, parsed) && !is_joined_dml_or_explain(parsed)
+            explain_allowed_after_ddl(session, parsed)
+                && (open || !is_joined_dml_or_explain(parsed))
+        }
+        ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_) => {
+            open && joined_dml_shape_allowed(session, parsed)
+        }
+        ParsedSql::DataModifyingCte(_) => {
+            open && schema_added_write_form_allowed(session, parsed, false)
         }
         ParsedSql::Statement(stmt) => {
             !is_session_variable_statement(stmt) && post_ddl_top_level_read_allowed(session, stmt)
@@ -981,7 +1002,7 @@ pub(super) fn check_post_ddl_statement(
         return check_after_schema_relation_dropped(parsed);
     }
     // Issue #4039: SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx は、列挙した形を受理する（下の汎用の腕へ落とさない）。
-    if txn.ddl_schema_usage_only() && schema_usage_only_allows(session, parsed, temp_routed) {
+    if txn.ddl_schema_usage_only() && schema_usage_only_allows(session, parsed, temp_routed, true) {
         return Ok(());
     }
     if !guarded_marks_all_wired(txn) {
@@ -1096,7 +1117,7 @@ pub(super) fn check_post_ddl_statement(
         // 一時表だけの形（非永続の振り分け）は Issue #3970 で受理する（一時コアが一時 DB の上で束縛・実行し、永続カタログの
         // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は Issue #3979 で
         // 受理し、実行本体に任せる。拡張クエリも Issue #3827 で受理する（Describe は
-        // 重ね見で列を導く）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
+        // 重ね見で列を導く）。`schema_changed` の Tx は上の分岐で閉じる（guarded は #4346 で許可リストが受理）。
         ParsedSql::UpdateFrom(_) => {
             !removed && (!schema_changed || added_only) && joined_dml_shape_allowed(session, parsed)
         }
@@ -1124,7 +1145,7 @@ pub(super) fn check_post_ddl_statement(
         // [`post_ddl_read_allowed`] に通す（ビューを読む形は [`check_view_read_shape`] が閉じる。受け皿は #3533）。
         // `DmMain` は網羅的に match し、新しい形は黙って受理しない（fail-closed）。拡張クエリは Issue #3969 で受理する
         // （Describe は `describe_dm_cte_in_txn_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
-        // 副文の対象表・波及先のトリガは Issue #3968 で実行本体の発火に任せる。`guarded`・`schema_changed` は上の分岐で閉じたまま。
+        // 副文の対象表・波及先のトリガは Issue #3968 で実行本体の発火に任せる。`schema_changed` は上の分岐で閉じる。
         ParsedSql::DataModifyingCte(_) => {
             !removed
                 && (!schema_changed || added_only)
