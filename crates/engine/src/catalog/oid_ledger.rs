@@ -3,7 +3,7 @@
 //!
 //! 役割: テナント（スコープ）ごとに「種別・鍵 → OID」（[`OID_LEDGER_FORWARD_TABLE`]）と
 //! 「OID → 種別・鍵」（[`OID_LEDGER_REVERSE_TABLE`]）を 1 対 1 で持つ。払い出し（#4375）と DDL への結線
-//! （#4376〜#4380）はこの API を使う。本番経路からの呼び出しは後続の子が入れるまで無い。
+//! （#4376〜#4380）はこの API を使う。
 //!
 //! 形式: 値は版バイト 1 から始まる。墓標（削除済みの印）は削除の結線（#4376）が版を上げて足す。
 //! 本番経路が台帳を書くまでは既存データが無く、版を変えても移行は要らない。`object_key` は呼び出し元が作る
@@ -233,6 +233,49 @@ pub(crate) fn lookup_object_in_txn<R: ReadSource>(
     }
 }
 
+/// `scope`・`kind` の正引きのうち、鍵が `start..end`（終端は排他の半開区間。`remove_range_in_txn` と同じ）の行を鍵の昇順で返す。範囲内に別スコープ・
+/// 別種別のキーが現れたら内部エラー、件数が `limit`（上限 [`MAX_REVERSE_SCAN`]）を超えたら切り詰めずに拒否する。
+/// 表が無ければ空（表は作らない）。
+pub(crate) fn scan_forward_range_in_txn<R: ReadSource>(
+    src: &R,
+    scope: &str,
+    kind: OidObjectKind,
+    start: &str,
+    end: &str,
+    limit: usize,
+) -> Result<Vec<(String, u32)>> {
+    validate_tenant(scope)?;
+    validate_key(start)?;
+    validate_key(end)?;
+    if limit > MAX_REVERSE_SCAN {
+        return Err(invalid("oid ledger scan limit too large"));
+    }
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    let table = match src.open_table(OID_LEDGER_FORWARD_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let code = kind.to_code();
+    let mut out = Vec::new();
+    for entry in table.range((scope, code, start)..(scope, code, end))? {
+        let (k, v) = entry?;
+        let (s, c, key) = k.value();
+        if s != scope || c != code {
+            return Err(CatalogError::CorruptSchema(
+                "oid ledger scan left its scope".to_string(),
+            ));
+        }
+        if out.len() >= limit {
+            return Err(invalid("oid ledger scan exceeds limit"));
+        }
+        out.push((key.to_string(), decode_forward(v.value())?));
+    }
+    Ok(out)
+}
+
 /// `scope` の逆引きを OID の昇順で `lo..=hi` の範囲だけ返す。範囲は `(scope, lo)..=(scope, hi)` の両端を
 /// 閉じた形で、他スコープのキーを読まない。範囲内に別スコープのキーが現れたら内部エラー、件数が `limit`
 /// （上限 [`MAX_REVERSE_SCAN`]）を超えたら切り詰めずに拒否する。`lo > hi` は空。
@@ -372,6 +415,18 @@ pub(crate) fn remove_range_in_txn(
     end: &str,
     limit: usize,
 ) -> Result<usize> {
+    Ok(remove_range_collect_in_txn(write_txn, scope, kind, start, end, limit)?.len())
+}
+
+/// [`remove_range_in_txn`] と同じ削除をして、消した行の OID を返す（従属物の連鎖削除が親の OID を使う）。
+pub(crate) fn remove_range_collect_in_txn(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    kind: OidObjectKind,
+    start: &str,
+    end: &str,
+    limit: usize,
+) -> Result<Vec<u32>> {
     validate_tenant(scope)?;
     validate_key(start)?;
     validate_key(end)?;
@@ -379,11 +434,11 @@ pub(crate) fn remove_range_in_txn(
         return Err(invalid("oid ledger scan limit too large"));
     }
     if start >= end {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     match ReadSource::open_table(write_txn, OID_LEDGER_FORWARD_TABLE) {
         Ok(_) => {}
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     }
     let mut forward = write_txn.open_table_logged(OID_LEDGER_FORWARD_TABLE)?;
@@ -418,7 +473,7 @@ pub(crate) fn remove_range_in_txn(
         reverse.remove(rev_key)?;
         forward.remove((scope, code, key.as_str()))?;
     }
-    Ok(found.len())
+    Ok(found.into_iter().map(|(_, oid)| oid).collect())
 }
 
 #[cfg(test)]

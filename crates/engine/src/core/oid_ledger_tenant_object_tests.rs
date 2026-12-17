@@ -66,7 +66,23 @@ fn txn_run<'e>(
     }
 }
 
+/// 主たるオブジェクトの行だけ（制約・既定値・行型・配列型の従属物は除く。従属物は `oid_ledger_dependent_tests`）。
 fn ledger(core: &EngineCore, scope: &str) -> Rows {
+    ledger_all(core, scope)
+        .into_iter()
+        .filter(|(_, k, _)| {
+            !matches!(
+                k,
+                OidObjectKind::Constraint
+                    | OidObjectKind::ColumnDefault
+                    | OidObjectKind::RowType
+                    | OidObjectKind::ArrayType
+            )
+        })
+        .collect()
+}
+
+fn ledger_all(core: &EngineCore, scope: &str) -> Rows {
     let r = core.storage.db().begin_read().expect("read");
     scan_reverse_in_txn(&r, scope, TENANT_OID_MIN, TENANT_OID_MAX, MAX_REVERSE_SCAN).expect("scan")
 }
@@ -258,7 +274,7 @@ fn drops_remove_rows_and_values_are_not_reused() {
     run(&core, A, &mut s, "DROP TABLE s.t");
     assert_eq!(of_kind(&ledger(&core, A), OidObjectKind::Policy).len(), 0);
     run(&core, A, &mut s, "DROP SCHEMA s CASCADE");
-    assert!(ledger(&core, A).is_empty());
+    assert!(ledger_all(&core, A).is_empty());
     run(&core, A, &mut s, "CREATE ROLE r");
     assert!(max_oid(&ledger(&core, A)) > max_before);
 }
@@ -273,7 +289,7 @@ fn cascading_drops_clear_trigger_and_function_rows() {
     assert!(of_kind(&rows, OidObjectKind::Function).is_empty());
     assert!(of_kind(&rows, OidObjectKind::Trigger).is_empty());
     run(&core, A, &mut s, "DROP SCHEMA s CASCADE");
-    assert!(ledger(&core, A).is_empty());
+    assert!(ledger_all(&core, A).is_empty());
 }
 
 #[test]
@@ -387,7 +403,7 @@ fn suspended_rejects_creation_but_not_drop_or_rename() {
     run(&core, A, &mut s, "DROP FUNCTION f");
     run(&core, A, &mut s, "DROP ROLE r2");
     run(&core, A, &mut s, "DROP SCHEMA s CASCADE");
-    assert!(ledger(&core, A).is_empty());
+    assert!(ledger_all(&core, A).is_empty());
 }
 
 // tracked: #3345, #3346

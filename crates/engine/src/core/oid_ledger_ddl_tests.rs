@@ -70,8 +70,24 @@ fn txn_run<'e>(
     }
 }
 
-/// スコープの逆引き全件 `(oid, kind, key)`。
+/// 主たるオブジェクトの行だけ（制約・既定値・行型・配列型の従属物は除く。従属物は `oid_ledger_dependent_tests`）。
 fn ledger(core: &EngineCore, scope: &str) -> Vec<(u32, OidObjectKind, String)> {
+    ledger_all(core, scope)
+        .into_iter()
+        .filter(|(_, k, _)| {
+            !matches!(
+                k,
+                OidObjectKind::Constraint
+                    | OidObjectKind::ColumnDefault
+                    | OidObjectKind::RowType
+                    | OidObjectKind::ArrayType
+            )
+        })
+        .collect()
+}
+
+/// スコープの逆引き全件 `(oid, kind, key)`。
+fn ledger_all(core: &EngineCore, scope: &str) -> Vec<(u32, OidObjectKind, String)> {
     let r = core.storage.db().begin_read().expect("read");
     scan_reverse_in_txn(&r, scope, TENANT_OID_MIN, TENANT_OID_MAX, MAX_REVERSE_SCAN).expect("scan")
 }
@@ -149,7 +165,7 @@ fn public_objects_and_noop_ddl_do_not_touch_the_ledger() {
     ] {
         run(&core, A, &mut s, sql);
     }
-    assert!(ledger(&core, A).is_empty());
+    assert!(ledger_all(&core, A).is_empty());
     assert!(
         !scope_table_exists(&core),
         "public-only DDL must not prefetch"
@@ -171,8 +187,8 @@ fn public_objects_and_noop_ddl_do_not_touch_the_ledger() {
     run(&core, A, &mut s, "TRUNCATE TABLE s.t");
     assert_eq!(ledger(&core, A), with_view);
     // IF NOT EXISTS は払い出さない（次の作成が直前の OID の次になる）。
+    let last = ledger_all(&core, A).iter().map(|r| r.0).max().expect("max");
     run(&core, A, &mut s, "CREATE SEQUENCE s.q");
-    let last = with_view.iter().map(|r| r.0).max().expect("max");
     let q = ledger(&core, A)
         .into_iter()
         .find(|r| r.1 == OidObjectKind::Sequence)
@@ -185,7 +201,7 @@ fn drops_remove_rows_and_values_are_not_reused() {
     let (core, _g) = new_core("oid-ddl-drop");
     let mut s = session();
     create_all_kinds(&core, A, &mut s);
-    let max_before = ledger(&core, A).iter().map(|r| r.0).max().expect("max");
+    let max_before = ledger_all(&core, A).iter().map(|r| r.0).max().expect("max");
     for sql in [
         "DROP MATERIALIZED VIEW s.m",
         "DROP VIEW s.v",
@@ -198,7 +214,7 @@ fn drops_remove_rows_and_values_are_not_reused() {
     // 表と暗黙 SEQUENCE だけが残る。
     assert_eq!(ledger(&core, A).len(), 2);
     run(&core, A, &mut s, "DROP TABLE s.t");
-    assert!(ledger(&core, A).is_empty());
+    assert!(ledger_all(&core, A).is_empty());
     run(&core, A, &mut s, "CREATE TABLE s.t (a TEXT)");
     let rows = ledger(&core, A);
     assert_eq!(rows.len(), 1);
@@ -220,7 +236,7 @@ fn cascading_drops_clear_every_dependent_row() {
         ]
     );
     run(&core, A, &mut s, "DROP SCHEMA s CASCADE");
-    assert!(ledger(&core, A).is_empty());
+    assert!(ledger_all(&core, A).is_empty());
 
     // DROP COLUMN は列を含む索引と、列が所有する SEQUENCE を道連れにする。
     for sql in [
@@ -310,7 +326,8 @@ fn another_tenants_activity_never_moves_this_tenants_oids() {
     assert_eq!(ledger(&core, A), a_before);
     // A の次の作成は直前の値 + 1。
     run(&core, A, &mut s, "CREATE TABLE s.t2 (a TEXT)");
-    let last = a_before[0].0;
+    // 表の直後に行型・配列型が続くので、次の表は表の OID + 3。
+    let last = a_before[0].0 + 2;
     assert!(ledger(&core, A).iter().any(|r| r.0 == last + 1));
     // B の範囲はそれぞれ自分の開始位置から始まる。
     assert!(ledger(&core, B).iter().all(|r| r.0 >= TENANT_OID_MIN));
@@ -336,7 +353,7 @@ fn exhausted_scope_rejects_schema_ddl_only() {
         assert_eq!(e.wire_code(), "54000", "{sql}");
         assert!(e.to_string().contains(OID_RANGE_EXHAUSTED), "{sql}");
     }
-    assert!(ledger(&core, A).is_empty());
+    assert!(ledger_all(&core, A).is_empty());
     // public と他テナントは通る。
     run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
     run(&core, B, &mut s, "CREATE TABLE s.t (a TEXT)");
@@ -471,7 +488,7 @@ fn suspended_rejects_only_oid_allocating_ddl() {
     txn_run(&core, A, &mut s, &mut txn, "UPDATE p SET a = 'z'");
     txn_run(&core, A, &mut s, &mut txn, "COMMIT");
     assert_eq!(code(&core, A, &mut s, "CREATE TABLE s.t (a TEXT)"), "55000");
-    assert!(ledger(&core, A).is_empty());
+    assert!(ledger_all(&core, A).is_empty());
 }
 
 /// 待たない取得で writer を得た明示 Tx でも、先取りの枠が確保され SCHEMA 配下の作成が `54000` にならない。
@@ -545,7 +562,7 @@ fn rename_and_set_schema_keep_oids_and_drop_leaves_no_rows() {
     run(&core, A, &mut s, "DROP TABLE s2.u");
     run(&core, A, &mut s, "DROP SEQUENCE s.r");
     assert!(
-        ledger(&core, A).is_empty(),
+        ledger_all(&core, A).is_empty(),
         "renamed objects must leave no rows behind after DROP"
     );
 }

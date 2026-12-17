@@ -6,7 +6,8 @@
 //! [`arm_oid_ddl_scope`] で現スレッドへ張る guard から受け取る（`PENDING_OWNER` と同じ RAII の形）。
 //! schema_id からテナントを引くと全テナントの行を読むことになるため、その経路は使わない。
 //!
-//! 対象: SCHEMA 配下（キーが `#` で始まる）の表・ビュー・索引・matview・SEQUENCE・ENUM 型。共有の `public`
+//! 対象: SCHEMA 配下（キーが `#` で始まる）の表・ビュー・索引・matview・SEQUENCE・ENUM 型と、その従属物（制約・既定値・
+//! 行型・配列型。鍵は親の OID を含み、親の削除で消える。Issue #4379）。共有の `public`
 //! には付けない（D1。方式は #4384）。guard が無い・無効（レプリカ・一時 DB・不正なスコープ・[`suspend_oid_ddl_scope`]
 //! の区間）ならフックは何もしない。起動時の移行・復元・掃除ジョブは guard を張らないため OID を持たない。
 //!
@@ -179,15 +180,229 @@ fn allocate_and_write(
         record_failure(e);
         return Err(CatalogError::CorruptSchema(ALLOC_FAILED.to_string()));
     }
-    oid_ledger::remove_in_txn(write_txn, scope, kind, key)?;
-    let mut block = allocate_with_in_txn(alloc, write_txn, scope, 1).map_err(|e| {
+    if let Some(stale) = oid_ledger::remove_in_txn(write_txn, scope, kind, key)? {
+        forget_dependents_in_txn(write_txn, scope, kind, stale)?;
+    }
+    let extra = u32::from(has_row_type(kind)) + u32::from(has_array_type(kind));
+    let mut block = allocate_with_in_txn(alloc, write_txn, scope, 1 + extra).map_err(|e| {
         record_failure(e);
         CatalogError::CorruptSchema(ALLOC_FAILED.to_string())
     })?;
     let oid = block
         .take()
         .ok_or_else(|| CatalogError::CorruptSchema(ALLOC_FAILED.to_string()))?;
-    oid_ledger::insert_in_txn(write_txn, scope, kind, key, oid)
+    oid_ledger::insert_in_txn(write_txn, scope, kind, key, oid)?;
+    // 親の直後に行型・配列型を同じ block から続けて払い出す（順番は親 → 行型 → 配列型）。
+    let mut element = oid;
+    if has_row_type(kind) {
+        let row_type = take_oid(&mut block)?;
+        oid_ledger::insert_in_txn(
+            write_txn,
+            scope,
+            OidObjectKind::RowType,
+            &oid_key(oid),
+            row_type,
+        )?;
+        element = row_type;
+    }
+    if has_array_type(kind) {
+        let array_type = take_oid(&mut block)?;
+        oid_ledger::insert_in_txn(
+            write_txn,
+            scope,
+            OidObjectKind::ArrayType,
+            &oid_key(element),
+            array_type,
+        )?;
+    }
+    Ok(())
+}
+
+fn take_oid(block: &mut super::oid_alloc::OidBlock) -> Result<u32> {
+    block
+        .take()
+        .ok_or_else(|| CatalogError::CorruptSchema(ALLOC_FAILED.to_string()))
+}
+
+/// 表・ビュー・matview だけが行型を持つ（索引・SEQUENCE は持たない。一時表は guard が無効で来ない）。
+fn has_row_type(kind: OidObjectKind) -> bool {
+    matches!(
+        kind,
+        OidObjectKind::Table | OidObjectKind::View | OidObjectKind::MaterializedView
+    )
+}
+
+/// 配列型は行型と ENUM 型だけが持つ。
+fn has_array_type(kind: OidObjectKind) -> bool {
+    has_row_type(kind) || kind == OidObjectKind::EnumType
+}
+
+/// 親の OID を 10 桁の 10 進数にした従属物の鍵の先頭。桁数が固定なので、後ろに `/` を含む名前が続いても鍵は単射になる。
+fn oid_key(oid: u32) -> String {
+    format!("{oid:010}")
+}
+
+/// 親 `oid` の従属物（制約・既定値）の鍵の範囲 `<oid>/`..`<oid>0`（`0` は `/` の次の文字。終端は排他の半開区間）。
+fn dependent_range(oid: u32) -> (String, String) {
+    let p = oid_key(oid);
+    (format!("{p}/"), format!("{p}0"))
+}
+
+/// 親 `parent_kind`・`oid` の従属物の行を消す（カウンタは戻さない）。
+fn forget_dependents_in_txn(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    parent_kind: OidObjectKind,
+    oid: u32,
+) -> Result<()> {
+    if parent_kind == OidObjectKind::Table {
+        let (start, end) = dependent_range(oid);
+        for kind in [OidObjectKind::Constraint, OidObjectKind::ColumnDefault] {
+            loop {
+                let n = oid_ledger::remove_range_in_txn(
+                    write_txn,
+                    scope,
+                    kind,
+                    &start,
+                    &end,
+                    FORGET_BATCH,
+                )?;
+                if n < FORGET_BATCH {
+                    break;
+                }
+            }
+        }
+    }
+    let mut element = oid;
+    if has_row_type(parent_kind) {
+        let removed =
+            oid_ledger::remove_in_txn(write_txn, scope, OidObjectKind::RowType, &oid_key(oid))?;
+        match removed {
+            Some(row_type) => element = row_type,
+            None => return Ok(()),
+        }
+    }
+    if has_array_type(parent_kind) {
+        oid_ledger::remove_in_txn(
+            write_txn,
+            scope,
+            OidObjectKind::ArrayType,
+            &oid_key(element),
+        )?;
+    }
+    Ok(())
+}
+
+/// 1 つの表の従属物の走査上限（PK 1 + UNIQUE・CHECK・FK 各 32 + 既定値 256 = 353 に余裕を足す）。
+const DEPENDENT_SCAN_LIMIT: usize = 512;
+
+/// 表 `table_key` のスキーマが書かれた直後に呼ぶ。制約・既定値の従属物の台帳の行を、スキーマから導いた鍵の集合に合わせる。
+/// - 前提: 文の入口の guard があり、`table_key` が guard のスコープで OID を持つ表であること
+/// - 動作: 足りない鍵は払い出して書き、余った鍵は消し、両方にある鍵は OID を保つ（冪等）
+/// - 何もしない: guard が無い・`public`・OID の無い表（以前に作られた表）
+pub(crate) fn sync_table_dependents_in_txn(
+    write_txn: &redb::WriteTransaction,
+    table_key: &str,
+) -> Result<()> {
+    if !is_schema_key(table_key) {
+        return Ok(());
+    }
+    let Some((scope, alloc, blocked)) = current() else {
+        return Ok(());
+    };
+    let Some(table_oid) =
+        oid_ledger::lookup_oid_in_txn(write_txn, &scope, OidObjectKind::Table, table_key)?
+    else {
+        return Ok(());
+    };
+    let schema =
+        match super::require_table_schema_write_any_identity_impl(write_txn, table_key, false) {
+            Ok(schema) => schema,
+            Err(CatalogError::TableNotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+    let (constraints, defaults) = desired_dependent_keys(table_oid, &schema)?;
+    let (start, end) = dependent_range(table_oid);
+    let mut to_add: Vec<(OidObjectKind, String)> = Vec::new();
+    for (kind, desired) in [
+        (OidObjectKind::Constraint, constraints),
+        (OidObjectKind::ColumnDefault, defaults),
+    ] {
+        let existing = oid_ledger::scan_forward_range_in_txn(
+            write_txn,
+            &scope,
+            kind,
+            &start,
+            &end,
+            DEPENDENT_SCAN_LIMIT,
+        )?;
+        for (key, _) in &existing {
+            if !desired.contains(key) {
+                oid_ledger::remove_in_txn(write_txn, &scope, kind, key)?;
+            }
+        }
+        for key in desired {
+            if !existing.iter().any(|(k, _)| *k == key) {
+                to_add.push((kind, key));
+            }
+        }
+    }
+    if to_add.is_empty() {
+        return Ok(());
+    }
+    if let Some(e) = blocked {
+        record_failure(e);
+        return Err(CatalogError::CorruptSchema(ALLOC_FAILED.to_string()));
+    }
+    let n = u32::try_from(to_add.len())
+        .map_err(|_| CatalogError::CorruptSchema(ALLOC_FAILED.to_string()))?;
+    let mut block = allocate_with_in_txn(&alloc, write_txn, &scope, n).map_err(|e| {
+        record_failure(e);
+        CatalogError::CorruptSchema(ALLOC_FAILED.to_string())
+    })?;
+    for (kind, key) in to_add {
+        let oid = take_oid(&mut block)?;
+        oid_ledger::insert_in_txn(write_txn, &scope, kind, &key, oid)?;
+    }
+    Ok(())
+}
+
+/// スキーマから、あるべき従属物の鍵（制約・既定値）を決まった順序で作る。制約名が未確定なら固定文言で拒否する。
+fn desired_dependent_keys(
+    table_oid: u32,
+    schema: &super::TableSchema,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let p = oid_key(table_oid);
+    let mut constraints = Vec::new();
+    if schema.primary_key().is_some() {
+        constraints.push(checked_key(format!("{p}/p"))?);
+    }
+    let named = |tag: char, name: &str| -> Result<String> {
+        if name.is_empty() {
+            return Err(CatalogError::CorruptSchema(ALLOC_FAILED.to_string()));
+        }
+        checked_key(format!("{p}/{tag}/{name}"))
+    };
+    for u in schema.unique_constraints() {
+        constraints.push(named('u', u.name())?);
+    }
+    for c in schema.checks() {
+        constraints.push(named('c', &c.name)?);
+    }
+    for f in schema.foreign_keys() {
+        constraints.push(named('f', f.name())?);
+    }
+    let mut defaults = Vec::new();
+    for (slot, entry) in schema.physical_slots().enumerate() {
+        if let super::PhysicalSlot::Live(_, col) = entry {
+            if col.generated.is_some()
+                || matches!(&col.default_expr, Some(d) if !matches!(d, super::ColumnDefault::Identity { .. }))
+            {
+                defaults.push(checked_key(format!("{p}/{slot}"))?);
+            }
+        }
+    }
+    Ok((constraints, defaults))
 }
 
 /// UDF・ロール・トリガ・ポリシー用の台帳の鍵を作る。鍵は呼び出し元が単射を保証する不透明な文字列で、
@@ -292,9 +507,15 @@ pub(crate) fn move_renamed_in_txn(
         None
     };
     if !is_schema_key(new) {
+        // `public` へ移る対象は OID を持たなくなる。従属物の行を孤児にしない。
+        if let Some(oid) = oid {
+            forget_dependents_in_txn(write_txn, &scope, kind, oid)?;
+        }
         return Ok(());
     }
-    oid_ledger::remove_in_txn(write_txn, &scope, kind, new)?;
+    if let Some(stale) = oid_ledger::remove_in_txn(write_txn, &scope, kind, new)? {
+        forget_dependents_in_txn(write_txn, &scope, kind, stale)?;
+    }
     match oid {
         Some(oid) => oid_ledger::insert_in_txn(write_txn, &scope, kind, new, oid),
         None => Ok(()),
@@ -314,7 +535,9 @@ pub(crate) fn forget_dropped_in_txn(
     let Some((scope, _, _)) = current() else {
         return Ok(());
     };
-    oid_ledger::remove_in_txn(write_txn, &scope, kind, key)?;
+    if let Some(oid) = oid_ledger::remove_in_txn(write_txn, &scope, kind, key)? {
+        forget_dependents_in_txn(write_txn, &scope, kind, oid)?;
+    }
     Ok(())
 }
 
@@ -336,7 +559,7 @@ pub(crate) fn forget_schema_objects_in_txn(
                 crate::interrupt::check_reason_at("oid_ledger_forget")
                     .map_err(CatalogError::Interrupted)?;
             }
-            let n = oid_ledger::remove_range_in_txn(
+            let removed = oid_ledger::remove_range_collect_in_txn(
                 write_txn,
                 &scope,
                 kind,
@@ -344,7 +567,10 @@ pub(crate) fn forget_schema_objects_in_txn(
                 &end,
                 FORGET_BATCH,
             )?;
-            if n < FORGET_BATCH {
+            for oid in &removed {
+                forget_dependents_in_txn(write_txn, &scope, kind, *oid)?;
+            }
+            if removed.len() < FORGET_BATCH {
                 break;
             }
         }

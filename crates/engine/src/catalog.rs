@@ -2404,6 +2404,7 @@ fn drop_unique_index_constraint_in_txn(
         catalog_table.insert(def.table.as_str(), encoded.as_slice())?;
         relation_revision::stamp_relation_revision_in_txn(write_txn, def.table.as_str())?;
     }
+    oid_ddl::sync_table_dependents_in_txn(write_txn, def.table.as_str())?;
     write_txn.delete_table_logged(user_uniq_table_def(&user_uniq_table_name(&def.table)))?;
     let required = required_key_index_names_in_txn(write_txn, &def.table)?;
     crate::key_index::prune_unneeded_indexes_in_txn(write_txn, &def.table, &required)?;
@@ -6822,6 +6823,7 @@ fn drop_foreign_key_in_txn(
         catalog_table.insert(child_table, encoded.as_slice())?;
         relation_revision::stamp_relation_revision_in_txn(write_txn, child_table)?;
     }
+    oid_ddl::sync_table_dependents_in_txn(write_txn, child_table)?;
     let required = required_key_index_names_in_txn(write_txn, child_table)?;
     crate::key_index::prune_unneeded_indexes_in_txn(write_txn, child_table, &required)?;
     Ok(())
@@ -13801,6 +13803,16 @@ pub(crate) fn require_table_schema_write_any_identity(
     write_txn: &redb::WriteTransaction,
     table_name: &str,
 ) -> Result<TableSchema> {
+    require_table_schema_write_any_identity_impl(write_txn, table_name, true)
+}
+
+/// [`require_table_schema_write_any_identity`] の本体。`require_live = false` は複数アクション `ALTER TABLE` の
+/// 中間状態（生存列 0 本）を読み戻す OID 台帳の同期専用で、最終状態の検証は呼び出し側の ALTER が行う。
+pub(crate) fn require_table_schema_write_any_identity_impl(
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    require_live: bool,
+) -> Result<TableSchema> {
     let catalog_table = match write_txn.open_table_logged(CATALOG_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => {
@@ -13814,7 +13826,7 @@ pub(crate) fn require_table_schema_write_any_identity(
     let bytes = guard.value().to_vec();
     drop(guard);
     let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
-    decode_schema_with_resolver(table_name, &bytes, &mut resolve)
+    decode_schema_with_resolver_impl(table_name, &bytes, &mut resolve, require_live)
 }
 
 /// 検証済みのスキーマを同じ write txn で [`CATALOG_TABLE`] へ書き戻す（`validate_schema` →
@@ -13829,6 +13841,8 @@ pub(crate) fn write_schema_in_txn(
     let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
     catalog_table.insert(schema.name.as_str(), encoded.as_slice())?;
     relation_revision::stamp_relation_revision_in_txn(write_txn, schema.name.as_str())?;
+    drop(catalog_table);
+    oid_ddl::sync_table_dependents_in_txn(write_txn, schema.name.as_str())?;
     Ok(())
 }
 
@@ -14198,6 +14212,7 @@ impl Storage {
             oid_ledger::OidObjectKind::Table,
             schema.name.as_str(),
         )?;
+        oid_ddl::sync_table_dependents_in_txn(write_txn, schema.name.as_str())?;
         Ok(())
     }
 
@@ -15030,6 +15045,7 @@ impl Storage {
             }
             (old_schema, schema)
         };
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(result)
     }
 
@@ -15358,6 +15374,7 @@ impl Storage {
             table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         // 削除した列を含む索引宣言（TASK-206・INDEX-7、Issue #908）も同一 txn で
         // 削除する（[`delete_indexes_referencing_column_in_txn`] 参照）。
         delete_indexes_referencing_column_in_txn(write_txn, table_name, column_name)?;
@@ -16066,6 +16083,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         // 永続一意索引（TABLE-16・TASK-204、Issue #1070）を無効化する。索引の
         // マーカーは列宣言のシグネチャを保持しており本来は自動で不一致検出
         // されるが、`ADD UNIQUE` の直後に索引テーブルごと削除しておくことで
@@ -16212,6 +16230,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         write_txn.delete_table_logged(user_uniq_table_def(&user_uniq_table_name(table_name)))?;
         Ok(confirmed_name)
     }
@@ -16491,6 +16510,8 @@ impl Storage {
             .insert(table_name, encoded.as_slice())
             .map_err(CatalogError::from)?;
         relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
+        drop(catalog_table);
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(AlterApply::Applied)
     }
 
@@ -16629,6 +16650,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(AlterApply::Applied)
     }
 
@@ -16796,6 +16818,7 @@ impl Storage {
                 .map_err(CatalogError::from)?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(confirmed_name)
     }
 
@@ -16978,6 +17001,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(confirmed_name)
     }
 
@@ -17135,6 +17159,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         // PRIMARY KEY 削除時は永続一意索引を無効化する（PK も UNIQUE も残らない場合
         // `enforce_unique_keys_in_txn` は即 return し、古い索引が残り続けるのを防ぐ。
         // Issue #1196）。
@@ -18609,6 +18634,8 @@ impl Storage {
                 let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
                 catalog_table.insert(def.table.as_str(), encoded_schema.as_slice())?;
                 relation_revision::stamp_relation_revision_in_txn(write_txn, def.table.as_str())?;
+                drop(catalog_table);
+                oid_ddl::sync_table_dependents_in_txn(write_txn, def.table.as_str())?;
             }
             // GIN 相当索引（INDEX-8、Issue #2207）の初回構築。同じ write txn で全テナント・全可視性の
             // 既存行を 1 回だけ走査して抽出・上限検証・ポスティング書き込みを行う。上限超過は `54000`
