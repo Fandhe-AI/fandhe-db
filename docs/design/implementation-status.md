@@ -4084,4 +4084,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `catalog/oid_floor/tests.rs`・`oid_floor_opt.rs` の単体、`tests/wire_cli/oid_floor_cli.rs`
 - 依存・CI の変更: なし
 - 対象外: 論理の `dump-restore` の印付けは対応しない（理由は設計記録）。wire 経由の `55000` の固定と `Suspended` の扱いは DDL への結線（#4376）。起動時の停止中の警告は未実装
-- #4409（同じ Sync サイクルの中断 portal の保持行の破棄）: Tx の終了後の最初のメッセージの前に、未送信行を持つ `WITH HOLD` 束縛の `FETCH` portal を `Expired` へ移して個体を閉じ、後続の取得と再 Execute を `34000` にする。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4409）」。テスト: `extended_query.rs` の単体・`tests/wire_proto/wire27_with_hold_portal_release.rs`。対象外: 優先順位の結線（#4410）、網羅試験（#3341）。依存・CI の変更なし。
+
+## Issue #4409 Tx の終了後の最初のメッセージの前に、同じ Sync サイクルで中断した FETCH の portal の保持行を捨てる
+
+- Tx の終了後の最初のメッセージの前に、未送信行を持つ `WITH HOLD` 束縛の `FETCH` portal を `Expired` へ移して個体を閉じ、後続の取得と再 Execute を `34000` にする。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4409）」。テスト: `extended_query.rs` の単体・`tests/wire_proto/wire27_with_hold_portal_release.rs`。対象外: 優先順位の結線（#4410）、網羅試験（#3341）。依存・CI の変更なし。
