@@ -4088,3 +4088,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4409 Tx の終了後の最初のメッセージの前に、同じ Sync サイクルで中断した FETCH の portal の保持行を捨てる
 
 - Tx の終了後の最初のメッセージの前に、未送信行を持つ `WITH HOLD` 束縛の `FETCH` portal を `Expired` へ移して個体を閉じ、後続の取得と再 Execute を `34000` にする。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4409）」。テスト: `extended_query.rs` の単体・`tests/wire_proto/wire27_with_hold_portal_release.rs`。対象外: 優先順位の結線（#4410）、網羅試験（#3341）。依存・CI の変更なし。
+
+## Issue #4410 持ち越したカーソルの応答の優先順位（D2 の行 1〜8）を 1 か所で結線する
+
+- 行 5〜7 を `core/cursor_precedence.rs` の 1 つの関数で表の順に適用し、SQL 文と拡張クエリ（Bind・Describe・最初の Execute・再開）がそこだけを通る。旧公開関数 `check_cursor_caller_in_txn`・`recheck_cursor_before_use_in_txn` は `check_cursor_operation_in_txn` へ置き換え（BREAKING）。最初の Execute は行 4 が個体の照合より先に効く。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4410）」。テスト: `tests/sql_named/sql_cursor_precedence.rs`・`tests/sql4410_cursor_precedence_expiry.rs`・`tests/wire_proto/wire27_cursor_precedence.rs`。対象外: 網羅試験・越境試験・PG17 の実測（#3341）。依存・CI の変更なし。

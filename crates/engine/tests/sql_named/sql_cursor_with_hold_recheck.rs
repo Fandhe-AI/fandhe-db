@@ -3,6 +3,7 @@
 //!
 //! 既定の engine で受理する。
 
+use engine::core::cursor_precedence::{BoundCursor, CursorCheck, CursorTarget};
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
@@ -384,18 +385,29 @@ const NAME_A: &str = "hc_recheck_a";
 
 impl Conn<'_> {
     fn use_check(&mut self, expected_id: u64) -> Result<(), SqlSurfaceError> {
-        self.engine.recheck_cursor_before_use_in_txn(
+        self.engine.check_cursor_operation_in_txn(
             &self.caller,
             &self.session,
             &mut self.txn,
-            NAME_A,
-            expected_id,
+            CursorCheck::Resume,
+            &CursorTarget {
+                name: NAME_A,
+                bound: Some(BoundCursor {
+                    id: expected_id,
+                    generation_ok: true,
+                }),
+            },
         )
     }
 
-    fn caller_check(&self) -> Result<(), SqlSurfaceError> {
-        self.engine
-            .check_cursor_caller_in_txn(&self.caller, &self.session, &self.txn, NAME_A)
+    fn caller_check(&mut self) -> Result<(), SqlSurfaceError> {
+        self.engine.check_cursor_operation_in_txn(
+            &self.caller,
+            &self.session,
+            &mut self.txn,
+            CursorCheck::Bind,
+            &CursorTarget::named(NAME_A),
+        )
     }
 }
 

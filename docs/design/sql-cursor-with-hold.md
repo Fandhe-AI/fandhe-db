@@ -936,6 +936,20 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 試験: `extended_query.rs` の単体と構造試験、`tests/wire_proto/wire27_with_hold_portal_release.rs`。`state=may_be_committed` 経路と遅延 FK の `23503` の結合試験は未整備（#3341 で扱う）
 - 対象外: 優先順位の 1 か所での結線（#4410）、網羅試験・越境試験・PG17 の実測（#3341）
 
+### 実装記録（#4410）
+
+- 結線点: `crates/engine/src/core/cursor_precedence.rs`。行 5（個体の照合）→ 表の外の `0A000`（DDL 後の版照合）→ 行 6（D4 の再検査）→ 行 7（登録簿）を `EngineCore::apply_cursor_precedence` が表の順に適用する。SQL の `FETCH`／`MOVE`／`CLOSE <name>`／`CLOSE ALL` と wire の確認（`check_cursor_operation_in_txn`: Bind・Describe(Statement／Portal)・再開）はここだけを通る
+- 適用範囲（`CursorOperation::last_row`）: `CLOSE ALL` は行 4、`CLOSE <name>`・Bind は行 5、Describe は行 6、`FETCH`／`MOVE`・再開は行 7（再開は自分の portal なので行 7 は対象外）
+- 行 1〜4・8 の判定箇所（`PrecedenceRow` の doc にも記す）: 行 1・2 は SQL の parse 前判定・wire の先頭の `Failed` ゲート、行 3 は parse、行 4 は `execute_parsed_in_txn_inner` の `check_and_register_statement`、行 8 は wire の応答経路（`close_moved`・`set_state`）。再開は新しい文ではないので行 4 は掛けない
+- 表の外の既存ゲート: `0A000` は行 5 の後・行 6 の前（`CLOSE` には掛けない）。#1967 の読み取り権限ゲートは最初の Execute では engine の実行の前に走るが、`FETCH` の portal は表を参照せず判定が通る前提で位置を動かさない。再開では行 6 の後
+- 削除した公開関数（BREAKING）: `EngineCore::check_cursor_caller_in_txn`・`recheck_cursor_before_use_in_txn`。置き換え先は `check_cursor_operation_in_txn(ctx, session, txn, CursorCheck, &CursorTarget)`
+- 最初の Execute の順序の是正: wire の事前の照合・再検査をやめ、`BoundCursorScope` で portal の束縛の期待値を engine の `FETCH` へ渡す。行 4 の `54000` が個体の入れ替わり・`REVOKE`・ロールの不一致より先に効き、個体は閉じない。束縛が無い `FETCH` は従来どおり `34000`
+- 記録の無い held 個体: Bind は `55000` で閉じない。`CLOSE` は素通しで閉じる。それ以外は行 6 の `55000` で閉じる（`Active` の `FETCH`／`MOVE` の扱いを `Idle` と揃えた）
+- `57014`: 再検査の呼び出し先に確認点が無い（#4402）ため置かない。見つかれば行 6 と行 7 の間へ足す
+- 行 7 の `ALL` の `54000` は、SQL では `DECLARE` の時点で行集合が `max_result_rows` で切られ到達できない。`#[cfg(test)]` のフックで `FETCH` の上限だけを下げ、engine の単体で固定した（savepoint があれば復帰でき、`MOVE ALL` は対象外）
+- テスト: `core/cursor_precedence.rs`（構造・適用範囲・行 7）、`tests/sql_named/sql_cursor_precedence.rs`、`tests/sql4410_cursor_precedence_expiry.rs`、`tests/wire_proto/wire27_cursor_precedence.rs`、`extended_query.rs` の構造試験
+- 対象外: 解放の各出来事の網羅試験・越境試験・PG17 の実測（#3341）。Describe(Statement) の失敗済み Tx の扱いは未決のまま挙動を変えない
+
 ## 判断記録
 
 | 項目 | 内容 |

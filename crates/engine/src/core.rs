@@ -55,6 +55,7 @@ use redb::ReadableDatabase;
 
 // 一時表（TABLE-44・Issue #1684）の振り分けと実行。永続コアの私的な項目に触れるため子モジュールに
 // 置く（`core.rs` の肥大化を避ける目的も兼ねる）。
+pub mod cursor_precedence;
 #[cfg(test)]
 mod declare_stage_hook;
 mod temp_route;
@@ -14043,128 +14044,39 @@ impl EngineCore {
                 scroll,
                 hold,
             } => self.declare_cursor_rows(ctx, session, txn, name, query, *scroll, *hold, false),
-            CursorStatement::Fetch { name, direction } => {
-                // `ALL` の上限は結果行数 cap と同じ値で多層防御として判定する（Issue #3174・#3335）。
-                // 版照合の前に主体照合を行う（別ロール・別テナントには不在と同じ `34000`。存在を漏らさない）。
-                self.check_cursor_caller_in_txn(ctx, session, txn, name)?;
-                txn.check_cursor_catalog_view(name)?;
-                self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
-                let result =
-                    txn.fetch_cursor(name, *direction, self.result_limits.max_result_rows())?;
-                Ok(crate::sql::SqlOutcome::Fetch(result))
-            }
-            CursorStatement::Move { name, direction } => {
-                // 版照合の前に主体照合を行う（別ロール・別テナントには不在と同じ `34000`。存在を漏らさない）。
-                self.check_cursor_caller_in_txn(ctx, session, txn, name)?;
-                txn.check_cursor_catalog_view(name)?;
-                self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
-                let moved = txn.move_cursor(name, *direction)?;
-                Ok(crate::sql::SqlOutcome::Move(moved))
-            }
-            CursorStatement::Close { name } => {
-                self.check_held_cursor_caller_before_close(ctx, session, txn, name)?;
-                txn.close_cursor(name)?;
-                Ok(crate::sql::SqlOutcome::CloseCursor)
-            }
-            CursorStatement::CloseAll => {
-                txn.close_all_cursors()?;
-                Ok(crate::sql::SqlOutcome::CloseCursor)
-            }
+            CursorStatement::Fetch { name, direction } => self.apply_cursor_precedence(
+                ctx,
+                session,
+                txn,
+                cursor_precedence::CursorOperation::Fetch {
+                    direction: *direction,
+                },
+                name,
+            ),
+            CursorStatement::Move { name, direction } => self.apply_cursor_precedence(
+                ctx,
+                session,
+                txn,
+                cursor_precedence::CursorOperation::Move {
+                    direction: *direction,
+                },
+                name,
+            ),
+            CursorStatement::Close { name } => self.apply_cursor_precedence(
+                ctx,
+                session,
+                txn,
+                cursor_precedence::CursorOperation::Close,
+                name,
+            ),
+            CursorStatement::CloseAll => self.apply_cursor_precedence(
+                ctx,
+                session,
+                txn,
+                cursor_precedence::CursorOperation::CloseAll,
+                "",
+            ),
         }
-    }
-
-    /// `CLOSE <name>` の前に、held 登録簿の個体の宣言時ロール・`PolicyContext` と呼び出し元の照合だけを行う。
-    /// 不一致は不在と同じ `34000` で、個体は閉じない。不在・Tx 登録簿の個体・前提を持たない個体は素通し
-    /// （前提を持たない個体は閉じられる側に倒す）。
-    fn check_held_cursor_caller_before_close(
-        &self,
-        ctx: &PolicyContext,
-        session: &crate::sql::mode::SessionState,
-        txn: &crate::sql::transaction::SessionTransaction<'_>,
-        name: &str,
-    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-        use crate::sql::transaction::HeldLookup;
-
-        match txn.held_cursor_lookup(name)? {
-            HeldLookup::NotHeld | HeldLookup::HeldWithoutPremise => Ok(()),
-            HeldLookup::Held(premise) => {
-                crate::sql::cursor_recheck::check_caller(premise, session, ctx)
-                    .map_err(|inv| inv.into_error())
-            }
-        }
-    }
-
-    /// held 登録簿の個体への `FETCH`／`MOVE` の前に D4 の再検査を行う（Tx 登録簿の個体・不在は素通し）。
-    /// 失敗した個体は held 登録簿から閉じる（`34000` のロール不一致は閉じない）。読み取り源は操作ごとに
-    /// 開く確定済みの読み取り Tx と、writer があればその Tx（厳しい側）。
-    fn recheck_held_cursor_before_motion(
-        &self,
-        ctx: &PolicyContext,
-        session: &crate::sql::mode::SessionState,
-        txn: &mut crate::sql::transaction::SessionTransaction<'_>,
-        name: &str,
-    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-        use crate::sql::cursor_recheck::{recheck_at_operation, HeldCursorInvalidated};
-        use crate::sql::transaction::HeldLookup;
-
-        let verdict = match txn.held_cursor_lookup(name)? {
-            HeldLookup::NotHeld => return Ok(()),
-            HeldLookup::HeldWithoutPremise => Err(HeldCursorInvalidated::PremiseChanged),
-            HeldLookup::Held(premise) => {
-                recheck_at_operation(&self.storage, txn.write_txn(), premise, session, ctx)
-            }
-        };
-        match verdict {
-            Ok(()) => Ok(()),
-            Err(inv) => {
-                if inv.closes_cursor() {
-                    txn.close_held_cursor(name);
-                }
-                Err(inv.into_error())
-            }
-        }
-    }
-
-    /// held 登録簿の個体について、ロールと `ctx` の照合だけを行う（優先順位の表の行 5。読み取り専用で閉じない）。
-    /// 不在・Tx 登録簿の個体は `Ok`。ロールの不一致は不在と同じ `34000`。wire の Bind が使う。
-    pub fn check_cursor_caller_in_txn(
-        &self,
-        ctx: &PolicyContext,
-        session: &crate::sql::mode::SessionState,
-        txn: &crate::sql::transaction::SessionTransaction<'_>,
-        name: &str,
-    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-        use crate::sql::allowlist::SqlSurfaceError;
-        use crate::sql::transaction::HeldLookup;
-
-        match txn.held_cursor_lookup(name)? {
-            HeldLookup::NotHeld => Ok(()),
-            HeldLookup::HeldWithoutPremise => Err(SqlSurfaceError::CursorNoLongerValid),
-            HeldLookup::Held(premise) => {
-                crate::sql::cursor_recheck::check_caller(premise, session, ctx)
-                    .map_err(|inv| inv.into_error())
-            }
-        }
-    }
-
-    /// portal が束縛した個体 `expected_id` の使用前の判定（行 5 の個体照合 → ロール → 行 6 の D4 再検査）。
-    /// 個体が入れ替わっていれば `34000`（閉じない）。held 登録簿の個体の再検査は `FETCH` と同じ
-    /// （`42501`・`55000` で held 登録簿から閉じ、ロールの不一致は閉じない）。Tx 登録簿の個体は再検査しない。
-    pub fn recheck_cursor_before_use_in_txn(
-        &self,
-        ctx: &PolicyContext,
-        session: &crate::sql::mode::SessionState,
-        txn: &mut crate::sql::transaction::SessionTransaction<'_>,
-        name: &str,
-        expected_id: u64,
-    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-        if txn.cursor_id(name) != Some(expected_id) {
-            return Err(crate::sql::allowlist::SqlSurfaceError::invalid_cursor_name());
-        }
-        // 中断 portal の再開も `FETCH` と同じ版照合を通す（宣言の後に DDL が入った個体は `0A000`）。
-        self.check_cursor_caller_in_txn(ctx, session, txn, name)?;
-        txn.check_cursor_catalog_view(name)?;
-        self.recheck_held_cursor_before_motion(ctx, session, txn, name)
     }
 
     /// `Idle`（Tx 外）のカーソル文。`DECLARE ... WITH HOLD` は確定状態で行集合を確定して held 登録簿へ
@@ -14199,26 +14111,38 @@ impl EngineCore {
                 let _session_tz_scope = session_time_zone_scope(session);
                 self.declare_cursor_rows(ctx, session, txn, name, query, *scroll, true, true)
             }
-            CursorStatement::Fetch { name, direction } => {
-                self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
-                let result =
-                    txn.fetch_cursor(name, *direction, self.result_limits.max_result_rows())?;
-                Ok(crate::sql::SqlOutcome::Fetch(result))
-            }
-            CursorStatement::Move { name, direction } => {
-                self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
-                let moved = txn.move_cursor(name, *direction)?;
-                Ok(crate::sql::SqlOutcome::Move(moved))
-            }
-            CursorStatement::Close { name } => {
-                self.check_held_cursor_caller_before_close(ctx, session, txn, name)?;
-                txn.close_cursor(name)?;
-                Ok(crate::sql::SqlOutcome::CloseCursor)
-            }
-            CursorStatement::CloseAll => {
-                txn.close_all_cursors()?;
-                Ok(crate::sql::SqlOutcome::CloseCursor)
-            }
+            CursorStatement::Fetch { name, direction } => self.apply_cursor_precedence(
+                ctx,
+                session,
+                txn,
+                cursor_precedence::CursorOperation::Fetch {
+                    direction: *direction,
+                },
+                name,
+            ),
+            CursorStatement::Move { name, direction } => self.apply_cursor_precedence(
+                ctx,
+                session,
+                txn,
+                cursor_precedence::CursorOperation::Move {
+                    direction: *direction,
+                },
+                name,
+            ),
+            CursorStatement::Close { name } => self.apply_cursor_precedence(
+                ctx,
+                session,
+                txn,
+                cursor_precedence::CursorOperation::Close,
+                name,
+            ),
+            CursorStatement::CloseAll => self.apply_cursor_precedence(
+                ctx,
+                session,
+                txn,
+                cursor_precedence::CursorOperation::CloseAll,
+                "",
+            ),
         }
     }
 
