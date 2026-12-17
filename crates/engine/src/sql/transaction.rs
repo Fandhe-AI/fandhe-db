@@ -3111,6 +3111,18 @@ impl<'e> SessionTransaction<'e> {
         (tx, self.held_cursors.charged_bytes())
     }
 
+    /// 課金済みバイト数（Tx 登録簿, held 登録簿）の実測ベンチ向け読み取り口。
+    /// 返すのは件数のバイト合計だけで、行・テナント・カーソル名は返さず、RLS・権限・
+    /// fail-closed の経路に触れない。非既定 feature `bench-internals` 限定。
+    #[cfg(feature = "bench-internals")]
+    pub fn cursor_charged_bytes(&self) -> (usize, usize) {
+        let tx = match &self.state {
+            TxnState::Active(a) => a.cursors.charged_bytes(),
+            _ => 0,
+        };
+        (tx, self.held_cursors.charged_bytes())
+    }
+
     /// `name` を持つ登録簿（`Active` は Tx 登録簿、無ければ held 登録簿。`Idle` は held 登録簿）。
     /// 名前の有無で決めるため、後退走査の拒否など登録簿内のエラーを握りつぶさない。
     fn cursor_registry_for(

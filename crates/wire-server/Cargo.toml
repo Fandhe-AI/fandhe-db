@@ -42,6 +42,9 @@ engine = { package = "fandhe-db-engine", path = "../engine", version = "=0.2.0" 
 # test-default-build`（`make ci` に含む）・`ci.yml` の `test-default-build`
 # ジョブが検査する（Issue #715・#716）。
 fault-injection = []
+# Issue #4411: 持ち越したカーソルの課金値を読む engine の読み取り専用アクセサを有効化する
+# （実測ベンチ `held_cursor_memory_bench` 専用。default に含めない・依存追加なし）。
+bench-internals = ["engine/bench-internals"]
 
 [[bench]]
 # Issue #463: `vector_knn` 786µs（docs/design/crossdb-bench.md）の wire／SQL 表層／
@@ -70,6 +73,15 @@ test = false
 name = "ingest_wire_profile_bench"
 harness = false
 test = false
+
+[[bench]]
+# Issue #4411: 持ち越した（WITH HOLD）カーソルの保持中の常駐量と `FETCH` 応答の生成時の
+# ピーク（RSS）を実測し、課金値（概算）との係数を出す。手動実行専用（harness = false /
+# test = false・make ci 対象外・依存追加なし）。課金値の読み取りに `bench-internals` を要する。
+name = "held_cursor_memory_bench"
+harness = false
+test = false
+required-features = ["bench-internals"]
 
 # 束ね先（`tests/<束ね先>/main.rs`）の結合テストは `test = false` で `cargo test` の既定の選択から外し、
 # CI の rust-ci の test（`cargo test --workspace --all-features`）とは別の `test-bundles` ジョブで
