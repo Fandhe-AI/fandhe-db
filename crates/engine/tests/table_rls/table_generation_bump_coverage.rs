@@ -87,22 +87,22 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // [`ENUM_TYPES_TABLE`]（`catalog.rs`）のみを書き、`CATALOG_TABLE`／`user_rows/{table_name}` の
     // いずれにも触れない。新規型は定義時点で参照列を 1 つも持ち得ない（型が存在しない列は宣言できない）ため、
     // 影響を受けるテーブルが構造的に存在せずバンプ対象がない。
-    ("catalog.rs", 17744),
+    ("catalog.rs", 17757),
     // `Storage::drop_enum_type`（同上）: 削除前に依存列（当該型を参照する `ColumnType::Enum` 列）が
     // 1 つも無いことを `dependent_tables_in_txn` で検証済みのため、こちらも `CATALOG_TABLE`／
     // `user_rows/{table_name}` のいずれにも触れない（`alter_enum_type_add_value` の commit 呼び出しは
     // 依存テーブルの世代を明示的に進行させるため ALLOWLIST 対象外のまま）。
-    ("catalog.rs", 17898),
+    ("catalog.rs", 17911),
     // `Storage::create_view`（TABLE-18・SQL-23・TASK-205、Issue #909）: ビューは `[VIEWS_TABLE]` のみを書き、
     // `CATALOG_TABLE`／`user_rows/{table_name}` のいずれにも触れない（行を持たない非マテリアライズド定義の
     // ため対象テーブルが存在せずバンプ対象がない）。
-    ("catalog.rs", 17976),
+    ("catalog.rs", 17989),
     // `Storage::drop_view`（同上）: 削除前に依存するビューが 1 つも無いことを `views_depending_on_in_txn` で
     // 検証済みのうえで `[VIEWS_TABLE]` のみを書く。同じ理由でバンプ対象がない。
-    ("catalog.rs", 18099),
+    ("catalog.rs", 18112),
     // `Storage::create_or_replace_view_checked`（TABLE-41 (2)、Issue #1660。`create_or_replace_view` の本体）: `create_view` と同じく
     // `[VIEWS_TABLE]` のみを書く（上書き）。ビューは行ストア・世代を持たないためバンプ対象がない。
-    ("catalog.rs", 18896),
+    ("catalog.rs", 18909),
     // Issue #3858: `catalog/materialized/unique_validity/tests.rs` のテスト fixture の commit 入口。
     // 書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
@@ -203,14 +203,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 共有 write txn と共有する入口の補助 `finish_alter_with_notes` が、最終の即時確認より前に行う（呼び出し側の
     // 直近に `bump_table_generation_in_txn` の字面が無いため許可する）。共有本体は世代更新も最終確認も DDL 印の記録も
     // 持たない。最終確認の後に世代の書き込みを残さないため。
-    ("catalog.rs", 15401),
-    ("catalog.rs", 17451),
-    ("catalog.rs", 14268),
+    ("catalog.rs", 15408),
+    ("catalog.rs", 17464),
+    ("catalog.rs", 14275),
     // `Storage::alter_table_rename`／`Storage::alter_table_set_schema`（Issue #3198）: 世代 bump は同一 write txn で
     // 先に呼ばれる共有実装 `rename_table_key_in_txn`（旧名・新名・FK 参照元表の世代を進める）が行い、
     // 本呼び出しはその結果を単一 commit で確定させるだけ。
-    ("catalog.rs", 15669),
-    ("catalog.rs", 15716),
+    ("catalog.rs", 15676),
+    ("catalog.rs", 15723),
     // `sql::transaction::SessionTransaction::commit`（SQL-31・TASK-221）:
     // ここで commit する共有 `write_txn` に対象テーブルの `user_rows/{table}`
     // 変更が含まれる場合、その変更を書いた文自身（`tenant::insert_typed_row_
@@ -374,21 +374,21 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog/namespace.rs", 1151),
     ("catalog/namespace.rs", 1455),
     ("catalog/namespace.rs", 1571),
-    ("catalog/sequence.rs", 2417),
-    ("catalog/sequence.rs", 2435),
-    ("catalog/sequence.rs", 2481),
-    ("catalog/sequence.rs", 2516),
-    ("catalog/sequence.rs", 2537),
-    ("catalog/sequence.rs", 2557),
-    ("catalog/sequence.rs", 2587),
-    ("catalog/sequence.rs", 2725),
-    ("catalog/sequence.rs", 3273),
-    ("catalog/sequence.rs", 3363),
-    ("catalog/sequence.rs", 3403),
-    ("catalog/sequence.rs", 3456),
-    ("catalog/sequence.rs", 3724),
-    ("catalog/sequence.rs", 3770),
-    ("catalog/sequence.rs", 4037),
+    ("catalog/sequence.rs", 2429),
+    ("catalog/sequence.rs", 2447),
+    ("catalog/sequence.rs", 2493),
+    ("catalog/sequence.rs", 2528),
+    ("catalog/sequence.rs", 2549),
+    ("catalog/sequence.rs", 2569),
+    ("catalog/sequence.rs", 2599),
+    ("catalog/sequence.rs", 2737),
+    ("catalog/sequence.rs", 3285),
+    ("catalog/sequence.rs", 3375),
+    ("catalog/sequence.rs", 3415),
+    ("catalog/sequence.rs", 3468),
+    ("catalog/sequence.rs", 3736),
+    ("catalog/sequence.rs", 3782),
+    ("catalog/sequence.rs", 4049),
 ];
 
 /// `recovery/commit_boundary.rs` の `pub(crate) fn`/`pub fn` シグネチャを

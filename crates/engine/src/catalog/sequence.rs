@@ -2014,7 +2014,12 @@ fn rename_sequence_with(
         table.remove(sequence_key(old))?;
         table.insert(sequence_key(new), bytes.as_slice())?;
     }
-    Ok(())
+    super::oid_ddl::move_renamed_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::Sequence,
+        old,
+        new,
+    )
 }
 
 /// SEQUENCE `name` を write txn 内で削除する（定義と全テナント分の状態行。[`Storage::drop_sequence`] と
@@ -2372,6 +2377,13 @@ pub(crate) fn apply_sequence_moves_in_txn(
         };
         table.remove(sequence_key(old_name))?;
         table.insert(sequence_key(new_name), blob.as_slice())?;
+        drop(table);
+        super::oid_ddl::move_renamed_in_txn(
+            write_txn,
+            super::oid_ledger::OidObjectKind::Sequence,
+            old_name,
+            new_name,
+        )?;
     }
     Ok(())
 }

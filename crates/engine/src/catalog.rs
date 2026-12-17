@@ -3247,6 +3247,13 @@ fn rename_table_key_in_txn(
             column: owner.column.clone(),
         })
     })?;
+    // OID 台帳の行を OID を保ったまま新しいキーへ移す（改名・SET SCHEMA の共有本体）。
+    oid_ddl::move_renamed_in_txn(
+        write_txn,
+        oid_ledger::OidObjectKind::Table,
+        table_name,
+        new_table_name,
+    )?;
     // 最終確認も DDL の記録もここでは行わない（共有本体。呼び出し元が最後の書き込みを終えた後に
     // `confirm_ddl_records_then_note` を 1 回だけ呼ぶ。SET SCHEMA は本体の後にも書き込みが続く）。
     Ok(ddl_notes)
@@ -15838,6 +15845,12 @@ impl Storage {
                         .insert(new_index.as_str(), blob.as_slice())
                         .map_err(CatalogError::from)?;
                 }
+                oid_ddl::move_renamed_in_txn(
+                    write_txn,
+                    oid_ledger::OidObjectKind::Index,
+                    old_index,
+                    new_index,
+                )?;
                 if *is_gin {
                     let old_gin = user_gin_table_name(old_index);
                     let new_gin = user_gin_table_name(new_index);

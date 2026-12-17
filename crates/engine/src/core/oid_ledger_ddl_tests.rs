@@ -494,3 +494,58 @@ fn nowait_writer_txn_can_create_schema_objects() {
         assert_eq!(ledger(&core, A).len(), 1, "{lock}");
     }
 }
+
+/// 種別ごとの `(kind, oid)` の組（キーを除いた多重集合）。
+fn oids_by_kind(rows: &[(u32, OidObjectKind, String)]) -> Vec<(u8, u32)> {
+    let mut v: Vec<(u8, u32)> = rows.iter().map(|(o, k, _)| (k.to_code(), *o)).collect();
+    v.sort_unstable();
+    v
+}
+
+#[test]
+fn rename_and_set_schema_keep_oids_and_drop_leaves_no_rows() {
+    let (core, _g) = new_core("oid-ddl-rename");
+    let mut s = session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s.t (a TEXT, n SERIAL)",
+        "CREATE INDEX i ON s.t (a)",
+        "CREATE SEQUENCE s.q",
+    ] {
+        run(&core, A, &mut s, sql);
+    }
+    let before = ledger(&core, A);
+    assert_eq!(before.len(), 4);
+
+    // 明示 Tx の ROLLBACK では台帳も元に戻る。
+    let mut txn = core.new_session_transaction();
+    txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+    txn_run(&core, A, &mut s, &mut txn, "ALTER TABLE s.t RENAME TO u");
+    txn_run(&core, A, &mut s, &mut txn, "ROLLBACK");
+    assert_eq!(ledger(&core, A), before);
+
+    for sql in [
+        "ALTER TABLE s.t RENAME TO u",
+        "ALTER SEQUENCE s.q RENAME TO r",
+        "ALTER TABLE s.u SET SCHEMA s2",
+    ] {
+        run(&core, A, &mut s, sql);
+    }
+    let after = ledger(&core, A);
+    // 改名・移動の前後で、どの種別の OID も変わらず、キーだけが付け替わる。
+    assert_eq!(oids_by_kind(&after), oids_by_kind(&before));
+    let keys = |rows: &[(u32, OidObjectKind, String)]| {
+        let mut k: Vec<String> = rows.iter().map(|r| r.2.clone()).collect();
+        k.sort_unstable();
+        k
+    };
+    assert_ne!(keys(&after), keys(&before));
+
+    run(&core, A, &mut s, "DROP TABLE s2.u");
+    run(&core, A, &mut s, "DROP SEQUENCE s.r");
+    assert!(
+        ledger(&core, A).is_empty(),
+        "renamed objects must leave no rows behind after DROP"
+    );
+}

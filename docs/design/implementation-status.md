@@ -3991,10 +3991,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 **Issue #4376（feat(engine): 表・ビュー・索引・matview・SEQUENCE・ENUM 型の作成・削除を OID 台帳へ結線する。親 #3344。設計記録: [system-catalog-tenant-boundary.md](system-catalog-tenant-boundary.md) D4）**
 
-- 変更: `catalog/oid_ddl.rs` に文の入口が張るスコープ guard と作成・削除のフックを追加。SCHEMA 配下（キーが `#` で始まる）の 6 種別だけに OID を払い出して台帳へ書き、削除で行を消す（`DROP SCHEMA CASCADE` は範囲削除の安全網つき）。共有の `public` には付けない。払い出しの失敗は本来の `54000` などへ置き換える。作成系の文と Tx の writer 取得の前に先取りを確保する
-- テスト: `catalog/oid_ddl/tests.rs`・`catalog/oid_ledger/tests.rs`・`core/oid_ledger_ddl_tests.rs`（失敗 DDL で行が残らない・他テナントの OID が動かない・public に付けない・カタログ参照の `0A000` 維持）。先取りの commit が増えるため、中断の確認点の較正値・変更ログの LSN 増分・原子性テストの物理スナップショットを調整
+- 変更: `catalog/oid_ddl.rs` に文の入口が張るスコープ guard と作成・削除のフックを追加。SCHEMA 配下（キーが `#` で始まる）の 6 種別だけに OID を払い出して台帳へ書き、削除で行を消す（`DROP SCHEMA CASCADE` は範囲削除の安全網つき）。表の改名・`SET SCHEMA`（移る索引・所有 SEQUENCE を含む）と `ALTER SEQUENCE ... RENAME` では、同じ txn で行を OID を保ったまま新しいキーへ移す。共有の `public` には付けない。払い出しの失敗は本来の `54000` などへ置き換える。作成系の文と Tx の writer 取得の前に先取りを確保する
+- テスト: `catalog/oid_ddl/tests.rs`・`catalog/oid_ledger/tests.rs`・`core/oid_ledger_ddl_tests.rs`（失敗 DDL で行が残らない・改名・移動で OID が変わらず削除後に行が残らない・他テナントの OID が動かない・public に付けない・カタログ参照の `0A000` 維持）。先取りの commit が増えるため、中断の確認点の較正値・変更ログの LSN 増分・原子性テストの物理スナップショットを調整
 - 依存・CI の変更: なし
-- 対象外: なし
+- 対象外: 改名・移動の中断・再起動前後の OID の固定と、ROLLBACK 後の値の再利用防止の試験（#4377）
 - 補足（可視の変化）: Tx の writer 取得時の先取りは SCHEMA を持たないテナントでも行う（文経路は `public` のみのテナントを除外する）。そのため `public` だけのテナントの最初の書き込み Tx でも、台帳の表の作成と独立した commit が 1 件増え、変更ログの LSN の増分が +2 になる（`replication_write_blocked` の較正値）。条件を揃える変更は別の判断とする
 
 ## Issue #4328（docs(design): #3817・#3818 の一時表の経路と ACL の対象の拡張クエリの記録を未対応に揃える。SQL-80 のポインタ。親 #3533）

@@ -146,8 +146,6 @@ fn is_schema_key(key: &str) -> bool {
 
 /// SCHEMA 配下の `kind`・`key` を **新規に作った**直後に呼ぶ。OID を 1 個払い出して正引き・逆引きを書く。
 /// `public` のキー・無効な区間では何もしない。同じ対象の行が残っていれば取り残しとして消してから新しい OID で書く。
-/// 改名・`SET SCHEMA` で台帳の行を OID を保ったまま新しいキーへ移す結線は本 Issue の対象外（tracked: #4377）。
-/// それまでは旧キーの行が残るが、カタログ参照は既定の拒否（`0A000`）のままで外へは出ない。
 pub(crate) fn register_created_in_txn(
     write_txn: &redb::WriteTransaction,
     kind: OidObjectKind,
@@ -172,6 +170,37 @@ pub(crate) fn register_created_in_txn(
         .take()
         .ok_or_else(|| CatalogError::CorruptSchema(ALLOC_FAILED.to_string()))?;
     oid_ledger::insert_in_txn(write_txn, &scope, kind, key, oid)
+}
+
+/// 改名・`SET SCHEMA` でキーを `old` から `new` へ付け替えた直後に、同じ write txn で呼ぶ。
+/// - 旧キーの行があれば消し、新キーが SCHEMA 配下なら同じ OID で書き直す（OID は変えない）
+/// - 新キーに残る取り残しの行は消す。`public` から移った対象は OID を持たないまま（新たに払い出さない）
+/// - 無効な区間では何もしない
+pub(crate) fn move_renamed_in_txn(
+    write_txn: &redb::WriteTransaction,
+    kind: OidObjectKind,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    if !is_schema_key(old) && !is_schema_key(new) {
+        return Ok(());
+    }
+    let Some((scope, _, _)) = current() else {
+        return Ok(());
+    };
+    let oid = if is_schema_key(old) {
+        oid_ledger::remove_in_txn(write_txn, &scope, kind, old)?
+    } else {
+        None
+    };
+    if !is_schema_key(new) {
+        return Ok(());
+    }
+    oid_ledger::remove_in_txn(write_txn, &scope, kind, new)?;
+    match oid {
+        Some(oid) => oid_ledger::insert_in_txn(write_txn, &scope, kind, new, oid),
+        None => Ok(()),
+    }
 }
 
 /// SCHEMA 配下の `kind`・`key` を削除した直後に呼ぶ。台帳の行を消す（カウンタは戻さない）。
