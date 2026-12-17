@@ -354,10 +354,13 @@ fn committed_state_matches_the_oracle() {
         .chain(SINGLE.iter().filter(|c| {
             matches!(
                 c.name,
-                "single-privilege-revoke" | "single-seq-grant" | "single-policy"
+                "single-privilege-revoke" | "seq-usage-grant" | "single-policy"
             )
         }));
-    let (accepted, _) = compare("c", pick, true);
+    let pick: Vec<&'static Mix> = pick.collect();
+    // 名前の書き間違いで検証が黙って抜けないよう、拾った件数を固定する。
+    assert_eq!(pick.len(), 6, "picked cases must all exist");
+    let (accepted, _) = compare("c", pick.into_iter(), true);
     assert!(accepted > 0);
 }
 

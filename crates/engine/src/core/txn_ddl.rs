@@ -932,14 +932,6 @@ fn post_ddl_sequence_state_allowed(txn: &SessionTransaction<'_>) -> bool {
     !txn.ddl_removed() && (!txn.ddl_schema_changed() || txn.ddl_schema_added_only())
 }
 
-/// guarded の印が無い、または全種別が結線済みで読み取り元を write txn へそろえてよい混在か。
-/// 許可リストの `open` と同じ判定で、CTAS 入口の多重防御が共有する。
-pub(super) fn guarded_marks_open(txn: &SessionTransaction<'_>) -> bool {
-    !txn.has_guarded_ddl()
-        || (guarded_marks_all_wired(txn)
-            && txn.guarded_wiring().is_some_and(GuardedWiring::is_open))
-}
-
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
 ///
 /// 許可するのは、本モジュールが受理する DDL・Tx 制御・セッション変数の `SET`/`SHOW`・結線を済ませた
@@ -3254,12 +3246,10 @@ mod wired_predicate_tests {
     }
 
     /// CTAS・SEQUENCE 関数の状態述語（許可リストと本体の腕が共有）は、名前が消える DDL を積んだ Tx で閉じる。
-    /// `guarded_marks_open` は印が無ければ真、関数の印を含めば偽。
+    /// `SessionTransaction::guarded_marks_open` は印が無ければ真、関数の印を含めば偽。
     #[test]
     fn ctas_and_sequence_state_predicates_follow_the_marks() {
-        use super::{
-            guarded_marks_open, post_ddl_ctas_state_allowed, post_ddl_sequence_state_allowed,
-        };
+        use super::{post_ddl_ctas_state_allowed, post_ddl_sequence_state_allowed};
         let path = unique_db_path("wired-ctas-state");
         let _guard = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -3269,20 +3259,20 @@ mod wired_predicate_tests {
             txn
         };
         let mut clean = fresh();
-        assert!(guarded_marks_open(&clean));
+        assert!(clean.guarded_marks_open());
         assert!(post_ddl_ctas_state_allowed(&clean) && post_ddl_sequence_state_allowed(&clean));
         clean.mark_ddl_guarded(GuardedKind::Privilege);
-        assert!(guarded_marks_open(&clean));
+        assert!(clean.guarded_marks_open());
         let mut removed = fresh();
         removed.mark_ddl_started();
         removed.mark_ddl_done(true, Vec::new());
         assert!(!post_ddl_ctas_state_allowed(&removed));
         assert!(!post_ddl_sequence_state_allowed(&removed));
         removed.mark_ddl_guarded(GuardedKind::Privilege);
-        assert!(!guarded_marks_open(&removed));
+        assert!(!removed.guarded_marks_open());
         let mut function = fresh();
         function.mark_ddl_guarded(GuardedKind::Function);
-        assert!(!guarded_marks_open(&function));
+        assert!(!function.guarded_marks_open());
     }
 
     /// 全 128 集合で、述語は「印が `{SchemaUsage, Policy, Privilege, Role, Owner, Trigger}` の部分集合」と一致する。

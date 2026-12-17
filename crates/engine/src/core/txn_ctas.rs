@@ -81,7 +81,7 @@ impl EngineCore {
         // ここでも再確認する（多重防御。この入口へ別経路から届いても確定済みカタログで読まない）。
         let after_ddl = txn.has_ddl();
         if after_ddl
-            && (!super::txn_ddl::guarded_marks_open(txn)
+            && (!txn.guarded_marks_open()
                 || txn.ddl_removed()
                 || txn.ddl_recreated()
                 || (txn.ddl_schema_changed() && !txn.ddl_schema_added_only())

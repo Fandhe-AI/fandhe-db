@@ -13103,13 +13103,8 @@ impl EngineCore {
         // 権限・USAGE の DDL だけの Tx（`txn_ddl::acl_writer_for`）は、関数 EXECUTE の拒否集合も同じ write txn から引く
         // （同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
         let function_acl_src = txn_ddl::acl_source_for_wired_txn(txn)
-            .or_else(|| {
-                // 関係の DDL を積んだ混在も write txn から引く（同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
-                txn.ddl_acl_writer_wired()
-                    .then(|| txn_ddl::acl_source_for_txn(txn))
-                    .flatten()
-            })
-            // guarded の Tx は確定済みの ACL（`Latest`）へ落とさず write txn で判定する。
+            // 関係の DDL を積んだ混在・guarded の Tx は、確定済みの ACL（`Latest`）へ落とさず write txn で判定する
+            // （同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
             .or_else(|| {
                 txn.guarded_wiring()
                     .and_then(|_| txn_ddl::acl_source_for_txn(txn))
