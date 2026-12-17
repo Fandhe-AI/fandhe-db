@@ -7,15 +7,16 @@ use redb::ReadableDatabase as _;
 
 use super::{Storage, StorageError};
 use crate::catalog::oid_floor::{
-    check_floor_range, max_ceiling_in_read, max_ceiling_in_txn, read_state, read_state_in_txn,
-    write_state_in_txn, FloorState, OidFloorError, OidFloorStatus,
+    check_floor_range, max_ceiling_in_read, max_ceiling_in_txn, read_state_in_read,
+    read_state_in_txn, write_state_in_txn, FloorState, OidFloorError, OidFloorStatus,
 };
 
 impl Storage {
     /// 印・下限・与えられる下限の最小値を返す。保存された状態が壊れていれば `Err`（fail-closed）。
     pub fn oid_floor_status(&self) -> Result<OidFloorStatus, OidFloorError> {
-        let st = read_state(&self.db)?;
+        // 印・下限と全スコープの上限を同じスナップショットから読む。
         let read = self.db.begin_read().map_err(StorageError::from)?;
+        let st = read_state_in_read(&read)?;
         let ceiling = max_ceiling_in_read(&read)?;
         Ok(OidFloorStatus {
             suspended: st.suspended,

@@ -71,7 +71,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("storage/restore_generation.rs", 171),
     // Issue #4382（OID の払い出しの下限）: `Storage::set_oid_floor` の保守 commit。書き込むのは
     // `oid_floor_state` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。
-    ("storage/oid_floor_admin.rs", 62),
+    ("storage/oid_floor_admin.rs", 63),
     // Issue #2174（レプリカの適用ループ。RECOVER-15）: `Storage::apply_replicated_records` の保守 commit。
     // 適用するのはプライマリが commit したレコード本体（表の物理的な差分）で、`CATALOG_TABLE` 内の
     // テーブル世代もプライマリ側のバンプ結果が同じレコードに含まれて複製される。レプリカ側で

@@ -82,9 +82,14 @@ fn decode(bytes: &[u8]) -> Result<FloorState, StorageError> {
     Ok(FloorState { suspended, floor })
 }
 
-/// 読み取りトランザクションから状態を読む（表が無ければ既定）。
+/// 新しい読み取りトランザクションで状態を読む（表が無ければ既定）。
 pub(crate) fn read_state(db: &redb::Database) -> Result<FloorState, StorageError> {
-    let read = db.begin_read()?;
+    read_state_in_read(&db.begin_read()?)
+}
+
+/// 与えられた読み取りトランザクションから状態を読む（表が無ければ既定）。他の表と同じスナップショットで
+/// 読むときに使う。
+pub(crate) fn read_state_in_read(read: &redb::ReadTransaction) -> Result<FloorState, StorageError> {
     match read.open_table(TABLE) {
         Ok(t) => match t.get(KEY)? {
             Some(v) => decode(v.value()),
@@ -212,9 +217,13 @@ impl From<StorageError> for OidFloorError {
     }
 }
 
-/// 下限の範囲検査（`TENANT_OID_MIN..=TENANT_OID_MAX`）。
+/// 下限の範囲検査（`TENANT_OID_MIN..=RANGE_END`）。
+///
+/// 上端は保存値の検証（`decode`）・スコープの上限と同じ `RANGE_END`。いずれかのスコープが範囲の終端まで
+/// 先取りした DB では `minimum` が `RANGE_END` になるため、これを受理しないと停止を解けなくなる。
+/// `RANGE_END` を与えた後の払い出しは全スコープで `Exhausted` になる（再利用はしない）。
 pub(crate) fn check_floor_range(floor: u32) -> Result<(), OidFloorError> {
-    if (TENANT_OID_MIN..=TENANT_OID_MAX).contains(&floor) {
+    if (TENANT_OID_MIN..=RANGE_END).contains(&floor) {
         Ok(())
     } else {
         Err(OidFloorError::OutOfRange)

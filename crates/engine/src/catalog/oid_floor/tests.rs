@@ -180,6 +180,8 @@ fn the_state_table_is_outside_the_change_log() {
     }
 }
 
+// intentional: docs/design/system-catalog-tenant-boundary.md
+// D4 の実装記録（#4382）: 復元後の払い出しは 55000 で一様に拒否する（fail-closed）。0A000 でないことも確かめる
 #[test]
 fn restore_suspends_allocation_uniformly_without_leaving_traces() {
     // 払い出し前のバックアップ: スコープの表が無い。
@@ -305,7 +307,7 @@ fn set_oid_floor_validates_and_is_idempotent() {
         s.set_oid_floor(minimum - 1),
         Err(OidFloorError::BelowMinimum)
     ));
-    for bad in [0, TENANT_OID_MIN - 1, TENANT_OID_MAX + 1, u32::MAX] {
+    for bad in [0, TENANT_OID_MIN - 1, RANGE_END + 1, u32::MAX] {
         assert!(
             matches!(s.set_oid_floor(bad), Err(OidFloorError::OutOfRange)),
             "{bad}"
@@ -388,5 +390,36 @@ fn catalog_reads_stay_rejected_while_suspended() {
     ] {
         let e = core.execute_sql_in_session(&ctx, &mut st, sql).unwrap_err();
         assert_eq!(e.wire_code(), "0A000", "{sql}");
+    }
+}
+
+#[test]
+fn a_floor_at_the_range_end_resumes_and_exhausts_every_scope() {
+    // スコープ A の上限が範囲の終端まで先取りされた DB を作る（下限を終端の直前に置いて払い出す）。
+    let (_d, mut src) = open("oid-floor-range-end-src");
+    src.set_oid_floor(RANGE_END - 10).expect("near end");
+    take(&src, A, 5).expect("a");
+    let (_d2, mut dst) = restore_of(&src, "oid-floor-range-end-dst");
+    dst.advance_restore_generation_with_floor(0)
+        .expect("advance");
+    let st = dst.oid_floor_status().expect("status");
+    assert!(st.suspended);
+    assert_eq!(st.minimum, RANGE_END);
+    assert!(matches!(
+        dst.set_oid_floor(RANGE_END - 1),
+        Err(OidFloorError::BelowMinimum)
+    ));
+    assert!(dst.oid_floor_status().expect("status").suspended);
+    // minimum が RANGE_END でも停止を解ける。その後はどのスコープも枯渇し、値を再利用しない。
+    let up = dst.set_oid_floor(RANGE_END).expect("range end");
+    assert!(!up.suspended);
+    assert_eq!(up.floor, RANGE_END);
+    assert_eq!(dst.set_oid_floor(RANGE_END).expect("again"), up);
+    for scope in [A, B] {
+        assert_eq!(
+            take(&dst, scope, 1),
+            Err(OidAllocError::Exhausted),
+            "{scope}"
+        );
     }
 }
