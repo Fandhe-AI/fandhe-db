@@ -183,12 +183,11 @@ pub(crate) type Subject = fn() -> SessionState;
 pub(crate) const SUBJECTS: [(&str, Subject); 3] =
     [("operator", operator), ("alice", alice), ("bob", bob)];
 
-// tracked: #4343
-/// 全 DDL × 主体 × 文の列 × 入口で、オラクルと一致する（ACL の照会が要る主体の拡張クエリを除く）。結果が旧定義と変わる組み合わせがある。
+/// 全 DDL × 主体 × 文の列 × 入口で、オラクルと一致する（ACL の照会が要る主体の拡張クエリを含む。Issue #4343）。結果が旧定義と変わる組み合わせがある。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn every_entry_matches_the_oracle() {
     let mut changed = 0;
-    let mut acl_closed = 0;
     for (ddl, enabled) in DDLS {
         let (core, _g) = world("sql4150_follow", enabled);
         let (oracle, _og) = world("sql4150_oracle", enabled);
@@ -204,13 +203,6 @@ fn every_entry_matches_the_oracle() {
                     let got = run(&core, &[ddl], subject, seq, mode);
                     let before = run(&old, &[], subject, seq, mode);
                     let what = format!("{ddl} / {name} / {seq:?} / {mode:?}");
-                    // ACL の照会が要る主体の拡張クエリは、DDL 済みの Tx で閉じたまま（未対応。受け皿は #4343。記録は #3818）。
-                    let closed = got.contains("not supported after DDL inside");
-                    if closed {
-                        assert!(name == "bob" && mode == Mode::Ext, "{what}: {got}");
-                        acl_closed += 1;
-                        continue;
-                    }
                     assert_eq!(got, want, "{what}");
                     assert!(!got.contains("not supported after"), "{what}: {got}");
                     if got != before {
@@ -224,7 +216,6 @@ fn every_entry_matches_the_oracle() {
         changed > 0,
         "some result must differ from the old definition"
     );
-    assert!(acl_closed > 0);
 }
 
 /// 付与のある非所有者の行の可視性が、Tx 内で変えたポリシーに従う（古いポリシーの結果では通らない）。

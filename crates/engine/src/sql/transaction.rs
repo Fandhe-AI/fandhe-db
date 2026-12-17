@@ -921,11 +921,6 @@ impl GuardedUnit {
         matches!(self, Self::AclCatalog | Self::Trigger)
     }
 
-    /// 拡張クエリで列挙した形を受理する単位か。`Policy`・`Trigger` は含めない。
-    pub(crate) const fn extended_followers(self) -> bool {
-        matches!(self, Self::SchemaUsage | Self::AclCatalog)
-    }
-
     /// 簡易クエリの許可リストで、列挙した形を受理する単位か。`SchemaUsage` は別経路（`schema_usage_only`）で判定する。
     pub(crate) const fn statement_followers(self) -> bool {
         !matches!(self, Self::SchemaUsage)

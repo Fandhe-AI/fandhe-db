@@ -528,6 +528,45 @@ pub(crate) enum AclSource<'a> {
     Snapshot(&'a redb::ReadTransaction),
     /// 共有 write txn（同じ Tx の未 commit の GRANT・REVOKE・作成を含む）。
     Writer(&'a redb::WriteTransaction),
+    /// `Writer` で判定し、加えて「確定済みカタログに無い名前（同じ Tx で作った関係）を文が直接参照していれば `42P01`」を課す。
+    /// 確定済みカタログは存在の照合にだけ使い、受理には使わない（拒否を足す側にしか働かない。Issue #4343）。
+    WriterGuarded(&'a redb::WriteTransaction),
+}
+
+impl<'a> AclSource<'a> {
+    /// 共有 write txn を読む変種ならその write txn（USAGE の再検査など、writer だけが要る呼び出し元が使う）。
+    pub(crate) fn write_txn(self) -> Option<&'a redb::WriteTransaction> {
+        match self {
+            Self::Writer(w) | Self::WriterGuarded(w) => Some(w),
+            Self::Latest | Self::Snapshot(_) => None,
+        }
+    }
+}
+
+/// [`AclSource::WriterGuarded`] の存在照合。`names` のうち確定済みカタログに無く、解析が実在を確認した名前
+/// （`parsed_relations`）があれば、同じ Tx で作った関係として `42P01`（名前部だけ）で拒否する。
+fn reject_names_created_in_txn(
+    storage: &Storage,
+    tenant: &str,
+    role_id: u64,
+    names: &[String],
+    parsed_relations: &[String],
+) -> Result<(), SqlSurfaceError> {
+    use redb::ReadableDatabase;
+    let rt = storage
+        .db()
+        .begin_read()
+        .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
+    let grants = relation_grants_in_txn(&rt, tenant, names, role_id)
+        .map_err(crate::catalog::table_lookup_error)?;
+    for (name, granted) in names.iter().zip(&grants) {
+        if granted.is_none() && parsed_relations.iter().any(|p| p == name) {
+            return Err(SqlSurfaceError::undefined_table(
+                crate::catalog::namespace::relation_name_part(name),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for AclSource<'_> {
@@ -536,6 +575,7 @@ impl std::fmt::Debug for AclSource<'_> {
             Self::Latest => "Latest",
             Self::Snapshot(_) => "Snapshot",
             Self::Writer(_) => "Writer",
+            Self::WriterGuarded(_) => "WriterGuarded",
         })
     }
 }
@@ -638,6 +678,24 @@ pub(super) fn require_relations_bits(
             tokens,
             parsed_relations,
         ),
+        AclSource::WriterGuarded(w) => {
+            reject_names_created_in_txn(
+                storage,
+                tenant,
+                principal.current_role_id().unwrap_or(0),
+                &names,
+                parsed_relations,
+            )?;
+            evaluate_in_txn(
+                principal,
+                w,
+                tenant,
+                &names,
+                wants,
+                tokens,
+                parsed_relations,
+            )
+        }
         // 失敗・不在でも `Latest` へ落とさない（fail-closed）。
         AclSource::Writer(w) => evaluate_in_txn(
             principal,
@@ -839,6 +897,20 @@ pub(crate) fn relation_grant_absence(
     let grants = match acl_src {
         AclSource::Snapshot(src) => relation_grants_in_txn(src, tenant, &keys, role_id),
         AclSource::Writer(src) => relation_grants_in_txn(src, tenant, &keys, role_id),
+        AclSource::WriterGuarded(src) => {
+            // 同じ Tx で作った関係（確定済みに無い）は、`Latest` と同じく ACL 源に無いものとして扱う。
+            use redb::ReadableDatabase;
+            let rt = storage
+                .db()
+                .begin_read()
+                .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
+            let committed = relation_grants_in_txn(&rt, tenant, &keys, role_id)
+                .map_err(crate::catalog::table_lookup_error)?;
+            if committed.first().is_none_or(Option::is_none) {
+                return Ok(None);
+            }
+            relation_grants_in_txn(src, tenant, &keys, role_id)
+        }
         AclSource::Latest => {
             use redb::ReadableDatabase;
             let rt = storage

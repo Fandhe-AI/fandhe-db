@@ -855,7 +855,7 @@ fn guarded_follower_forms_open(txn: &SessionTransaction<'_>) -> bool {
 /// SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx（`ddl_schema_usage_only`。Issue #4039。SQL-80・SQL-40 のポインタ）で
 /// 受理する形の許可リスト。解決器・`search_path`・ACL は write txn から引く（`EngineCore::schema_usage_writer`）。
 /// 列挙外（結合 DML・データ変更 CTE・CTAS・`setval`・一時表の経路・ルーチン呼び出し・カーソル等）は既定で `false`
-/// （従来の guarded の許可リストで判定される）。拡張クエリも [`usage_only_extended_allows`] で同じ形だけ受理する（Issue #4040）。
+/// （従来の guarded の許可リストで判定される）。拡張クエリも同じ許可リストで受理する（Issue #4040・#4343）。
 fn schema_usage_only_allows(session: &SessionState, parsed: &ParsedSql, temp_routed: bool) -> bool {
     if temp_routed {
         return false;
@@ -1314,18 +1314,38 @@ pub(super) enum AutoNameRetake {
     Strict,
 }
 
-/// 権限ゲートの ACL の読み取り元にする共有 write txn の唯一の選択点（Issue #4039）。
-/// 改名済みの Tx（[`renamed_acl_writer`]）か、USAGE・権限・ロール・所有者の DDL だけの Tx（`ddl_acl_writer_wired`。Issue #4151）のとき `Some`。
-pub(super) fn acl_writer_for<'t>(
+/// 簡易クエリ・`COPY`・関数 EXECUTE の拒否集合の ACL の読み取り元（Issue #4039）。結線済みの改名・列の改名／DROP・作り直し
+/// （[`renamed_acl_writer`]）と、USAGE・権限・ロール・所有者の DDL だけの Tx（`ddl_acl_writer_wired`。Issue #4151）は
+/// [`AclSource::Writer`]。それ以外は `None`（確定済みカタログ。後続の閉鎖ゲートが先に効く形）。
+pub(super) fn acl_source_for_wired_txn<'t>(
     txn: &'t SessionTransaction<'_>,
-) -> Option<&'t redb::WriteTransaction> {
+) -> Option<crate::sql::privilege_gate::read::AclSource<'t>> {
+    use crate::sql::privilege_gate::read::AclSource;
     if let Some(w) = renamed_acl_writer(txn) {
-        return Some(w);
+        return Some(AclSource::Writer(w));
     }
     if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
         && txn.ddl_acl_writer_wired()
     {
-        txn.write_txn()
+        txn.write_txn().map(AclSource::Writer)
+    } else {
+        None
+    }
+}
+
+/// 拡張クエリ（Parse・Describe(S)・Bind・Execute 前の再検査・USAGE の再検査・同一性の照会）の、DDL 済みの Tx の読み取り元
+/// （Issue #4343）。[`acl_source_for_wired_txn`] が `Some` ならそれ。それ以外の DDL 済みの Tx（write txn あり）は
+/// [`AclSource::WriterGuarded`]（write txn で判定し、同じ Tx で作った関係への参照だけ従来どおり `42P01`。確定済みカタログは
+/// 存在の照合にだけ使い、受理には使わない）。DDL を積んでいない Tx・write txn 未取得・`Failed` は `None`。
+pub(super) fn acl_source_for_txn<'t>(
+    txn: &'t SessionTransaction<'_>,
+) -> Option<crate::sql::privilege_gate::read::AclSource<'t>> {
+    use crate::sql::privilege_gate::read::AclSource;
+    if let Some(src) = acl_source_for_wired_txn(txn) {
+        return Some(src);
+    }
+    if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction && txn.has_ddl() {
+        txn.write_txn().map(AclSource::WriterGuarded)
     } else {
         None
     }
@@ -1567,49 +1587,6 @@ pub(super) fn extended_after_ddl_needs_acl(session: &SessionState) -> bool {
     Principal::from_session(session).needs_acl_lookup()
 }
 
-/// DDL を積んだ Tx で、ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）の拡張クエリが
-/// 確定済みカタログの ACL を引く文を拒否する（Issue #3551・D7・#3744。ACL の対象の拒否は #3533 の残件で、`docs/design/explicit-transaction.md` の「#3818 の実装記録」。その他の受け皿は #3533）。
-/// 同じ Tx で作った表・変えたスキーマを確定済みカタログの権限判定が知らず、古い判定で通す経路を作らない
-/// （fail-closed）。DDL・Tx 制御・`SET`/`SHOW` は通す。所有者相当の主体（権限ゲートが ACL を引かない）・
-/// ACL を検査しないセッション・DDL を積んでいない Tx では何もしない。
-pub(super) fn check_extended_enforced_after_ddl(
-    session: &SessionState,
-    txn: &SessionTransaction<'_>,
-    parsed: &ParsedSql,
-) -> Result<(), SqlSurfaceError> {
-    if !txn.has_ddl() || !extended_after_ddl_needs_acl(session) {
-        return Ok(());
-    }
-    if usage_only_extended_allows(session, txn, parsed) {
-        return Ok(());
-    }
-    check_extended_execute_after_ddl(txn, parsed, false)
-}
-
-/// USAGE の DDL だけの Tx（`ddl_schema_usage_only`。Issue #4040）か権限・ロール・所有者の DDL だけの Tx（`ddl_acl_catalog_only`。Issue #4151・#4154）で、
-/// 拡張クエリが受理する形か。簡易クエリの許可リスト（[`schema_usage_only_allows`]）と `COPY` の述語を共有し、
-/// ゲートが本体より広がらないようにする。
-/// 一時表の経路の文は包みを外す前に判別して除く（fail-closed）。
-fn usage_only_extended_allows(
-    session: &SessionState,
-    txn: &SessionTransaction<'_>,
-    parsed: &ParsedSql,
-) -> bool {
-    let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
-    if temp_routed {
-        return false;
-    }
-    let inner = parsed.peel_session_route();
-    if txn
-        .guarded_wired_unit()
-        .is_some_and(GuardedUnit::extended_followers)
-    {
-        matches!(inner, ParsedSql::Copy(_)) || schema_usage_only_allows(session, inner, false)
-    } else {
-        false
-    }
-}
-
 /// 拡張クエリの Execute の入口が、Bind 時に解決した準備済み文を持つ portal を DDL 済みの Tx で実行してよいか
 /// 判定する共通ゲート（Issue #3551・#3723。SQL-80 のポインタ）。`EngineCore::execute_prepared_in_txn_unscrubbed`
 /// （通常の文）と `EngineCore::arm_copy_target`（wire-server が横取りする `COPY` の portal）が同じ判定を共有する
@@ -1618,7 +1595,6 @@ fn usage_only_extended_allows(
 /// 次のいずれかなら、`check_extended_execute_after_ddl`（DDL・Tx 制御・`SET`/`SHOW` 以外を拒否）へ通す。
 /// - 版の食い違い: Bind 時の Tx の版が現在と違う（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）。準備済み文を
 ///   持たない portal（`prepared` が `None`）は、DDL 済みの Tx では食い違いとみなす（fail-closed）。
-/// - ACL の照会が要る主体の文（[`check_extended_enforced_after_ddl`]。運用者権限つきの主体は対象外。Issue #3744）。
 /// - 版が一致する portal は、SCHEMA 配下の関係を作った Tx でも閉じない（Issue #4033。Parse・Bind・Describe が write txn と
 ///   重ね見で解決するため。受理の範囲は [`check_post_ddl_statement`]）。
 ///
@@ -1632,7 +1608,7 @@ pub(super) fn check_prepared_portal_after_ddl(
     prepared: Option<&super::PreparedSql>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
-    check_prepared_portal_after_ddl_inner(session, txn, prepared, parsed)?;
+    check_prepared_portal_after_ddl_inner(txn, prepared, parsed)?;
     check_simple_query_only_after_ddl(session, txn, parsed)
 }
 
@@ -1649,7 +1625,6 @@ fn uses_sequence_function(tokens: &[crate::sql::lexer::Token]) -> bool {
 
 /// [`check_prepared_portal_after_ddl`] の版・ACL・SCHEMA 配下の関係の判定本体。
 fn check_prepared_portal_after_ddl_inner(
-    session: &SessionState,
     txn: &SessionTransaction<'_>,
     prepared: Option<&super::PreparedSql>,
     parsed: &ParsedSql,
@@ -1674,7 +1649,6 @@ fn check_prepared_portal_after_ddl_inner(
             "the portal was bound before DDL in this transaction; bind it again",
         ));
     }
-    let enforced = check_extended_enforced_after_ddl(session, txn, parsed);
     // 版が一致する portal は、Parse・Bind・Describe が簡易クエリと同じ読み取り源（write txn と重ね見）で解決済みのため、
     // SCHEMA 配下の関係の作成だけでは閉じない（受理の範囲は `check_post_ddl_statement` が簡易クエリと共有する。Issue #4033）。
     // 未修飾の SEQUENCE 名（`nextval('q')` 等）の実行時の解決は write txn を読まないため、SCHEMA 配下の関係を作った Tx では
@@ -1682,11 +1656,7 @@ fn check_prepared_portal_after_ddl_inner(
     let sequence_call_after_creation = (txn.ddl_schema_relations_created()
         || txn.ddl_schema_added_then_populated())
         && prepared.is_some_and(|p| uses_sequence_function(&p.tokens));
-    if !(stale
-        || enforced.is_err()
-        || txn.ddl_schema_relations_dropped()
-        || sequence_call_after_creation)
-    {
+    if !(stale || txn.ddl_schema_relations_dropped() || sequence_call_after_creation) {
         return Ok(());
     }
     match check_extended_execute_after_ddl(txn, parsed, true) {
@@ -3146,8 +3116,7 @@ mod wired_predicate_tests {
     use super::{guarded_follower_forms_open, guarded_marks_all_wired, WIRED_GUARDED_KINDS};
     use crate::sql::mode::SessionState;
     use crate::sql::transaction::{
-        GuardedKind, GuardedMarks, GuardedUnit, SessionTransaction, TransactionLimits,
-        ACL_CATALOG_KINDS,
+        GuardedKind, GuardedMarks, SessionTransaction, TransactionLimits, ACL_CATALOG_KINDS,
     };
     use crate::storage::Storage;
     use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
@@ -3231,11 +3200,6 @@ mod wired_predicate_tests {
                         assert_eq!(got, old_ok, "{ctx} persistent={persistent}");
                     }
                 }
-                // 拡張クエリ。
-                let ext = txn
-                    .guarded_wired_unit()
-                    .is_some_and(GuardedUnit::extended_followers);
-                assert_eq!(ext, only_usage || (acl && only_acl), "{ctx}");
             }
         }
     }

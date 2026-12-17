@@ -184,8 +184,6 @@ const SQLS: [(&str, &str); 6] = [
     ("verbose", "EXPLAIN (VERBOSE) SELECT * FROM t"),
     ("missing-col", "EXPLAIN SELECT nosuch FROM t"),
 ];
-
-const A_DDL: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 const DENIED: &str = "42501: permission denied for relation";
 
 /// 末尾の ` [<Tx の状態>]` を除く。
@@ -235,11 +233,10 @@ fn owner_like_principals_match_committed_and_autocommit_worlds() {
     }
 }
 
-/// ACL の主体の簡易クエリは 3 世界で一致し、拡張クエリは DDL 済みの Tx で Parse の段の固定文言 `0A000`（基準より広く通らない。
-/// 権限の拒否になる形は基準と同じ `42501`）。存在しない列も、DDL 済みの Tx では権限の照会前に `0A000` で止まり列名を返さない。
-// tracked: #4343
+/// ACL の主体の簡易クエリは 3 世界で一致し、拡張クエリも DDL 済みの Tx で基準（DDL を積まない Tx）と各段・各文言が一致する
+/// （基準より広く通らない。権限の拒否になる形は基準と同じ `42501`。Issue #4343）。
 #[test]
-fn acl_principals_simple_matches_and_extended_stays_fail_closed() {
+fn acl_principals_simple_matches_and_extended_matches_the_oracle() {
     for grant in [Grant::Read, Grant::Write] {
         let who = Who::Acl(grant);
         for (n, sql) in SQLS {
@@ -266,13 +263,7 @@ fn acl_principals_simple_matches_and_extended_stays_fail_closed() {
                 assert_eq!(ea, eb, "{who:?} {n}: extended denial");
                 assert!(ea.contains(DENIED), "{ea}");
             } else {
-                assert_eq!(
-                    ea,
-                    format!(
-                        "Stages {{ parse: \"{A_DDL}\", describe_s: \"-\", refresh: \"-\", bind: \"-\", describe_p: \"-\", execute: \"-\" }}"
-                    ),
-                    "{who:?} {n}"
-                );
+                assert_eq!(ea, eb, "{who:?} {n}: extended vs oracle");
                 // 基準（DDL を積まない Tx）は簡易クエリの結果に一致する（広く通らず、狭くもない）。
                 assert!(
                     eb.contains(&format!("execute: \"{}", strip(&a)))

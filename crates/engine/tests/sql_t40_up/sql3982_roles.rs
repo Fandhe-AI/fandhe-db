@@ -177,8 +177,6 @@ const D_S: &str = "42501: permission denied for relation [Failed]";
 const D_N: &str = "42501: permission denied [Failed]";
 /// 拡張クエリの権限拒否（Bind の段で止まり、Tx は `InTransaction` のまま）。
 const D_E: &str = "42501: permission denied for relation [InTransaction]";
-/// ACL の対象の拡張クエリは DDL 済みの Tx で固定文言（基準より広く通らない）。
-const A0: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [InTransaction]";
 
 /// 受理の主体の期待。文の形ごとに受理時の件数（`INSERT n`）を絶対値で固定し、所有者の目線の `s.t`・`audit` の読みは運用者の
 /// 基準のセルを参照にして、他の主体・DROP を積んだ世界が同じ読みになることを確かめる。
@@ -209,9 +207,8 @@ fn denied(form: usize, g: Grant) -> bool {
 }
 
 /// 主体ごとの `BEGIN` → DROP（所有者）→ 文（主体）の結果表（簡易・拡張）。基準と DROP を積んだ Tx の両方を絶対値で固定し、
-/// 他テナント（bob・carol）の行の有無でも変わらない。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000` で、
-/// 基準より広く通らない（#3744・#3818・#3533 の残件）。
-// tracked: #4343
+/// 他テナント（bob・carol）の行の有無でも変わらない。ACL の対象の拡張クエリも基準と一致し、
+/// 基準より広く通らない（#3744・Issue #4343）。
 #[test]
 #[allow(clippy::needless_range_loop)]
 fn bound_role_matrix_for_insert_after_drop_is_pinned_per_principal_and_entry() {
@@ -267,17 +264,11 @@ fn bound_role_matrix_for_insert_after_drop_is_pinned_per_principal_and_entry() {
                             (true, _) => D_E,
                         };
                         assert_eq!(base, d, "{form} {who:?} ext={extended}");
-                        // ACL の対象の拡張クエリは、実行の段で拒否される形（トリガ本体）だけ DDL 済みの Tx の固定文言の `0A000`。
-                        let want = if extended && g == NoAudit { A0 } else { d };
-                        assert_eq!(ddl, want, "{form} {who:?} ext={extended}");
+                        assert_eq!(ddl, d, "{form} {who:?} ext={extended}");
                     }
                     Who::Acl(_) => {
                         assert_eq!(*base, accepted(form), "{form} {who:?} ext={extended}");
-                        if extended {
-                            assert_eq!(ddl, A0, "{form} {who:?} ext={extended}");
-                        } else {
-                            assert_eq!(*ddl, accepted(form), "{form} {who:?} ext={extended}");
-                        }
+                        assert_eq!(*ddl, accepted(form), "{form} {who:?} ext={extended}");
                     }
                     _ => {
                         assert_eq!(*base, accepted(form), "{form} {who:?} ext={extended}");
@@ -343,19 +334,16 @@ fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
                 } else {
                     run(&w.core, "alice", &mut subject, &mut t, sql)
                 };
+                // 公開表 `audit` への `REVOKE` の後は、簡易・拡張とも guarded（権限・ポリシー・ロール・トリガの DDL の後）の固定文言の
+                // `0A000`（トリガ本体の権限は実行の段で判定される。古い権限で通らない）。
                 assert_eq!(
                     code(&r),
                     "0A000",
                     "form={form} ext={extended}: {}",
                     shown(&r)
                 );
-                let want = if extended {
-                    "after DDL inside a transaction block"
-                } else {
-                    "after privilege, policy, role or trigger DDL"
-                };
                 assert!(
-                    shown(&r).contains(want),
+                    shown(&r).contains("after privilege, policy, role or trigger DDL"),
                     "form={form} ext={extended}: {}",
                     shown(&r)
                 );
@@ -434,18 +422,14 @@ fn rls_with_check_rejects_the_same_rows_after_drop() {
                 }
                 seen.push(row);
             }
-            // `dropped` の Tx は基準と一致する（ACL の対象の拡張クエリは固定文言の `0A000`。基準より広く通らない）。
+            // `dropped` の Tx は基準と一致する（ACL の対象の拡張クエリも同じ。基準より広く通らない。Issue #4343）。
             let pinned = [
                 "INSERT 1 [InTransaction]".to_string(),
                 "42501: new row violates row-level security policy for table \"s.t\" [Failed]"
                     .to_string(),
             ];
             assert_eq!(seen[0], pinned, "base {who:?} ext={extended}");
-            if who == Who::Acl(Grant::Full) && extended {
-                assert_eq!(seen[1], [A0, A0], "{who:?} ext={extended}");
-            } else {
-                assert_eq!(seen[1], pinned, "{who:?} ext={extended}");
-            }
+            assert_eq!(seen[1], pinned, "{who:?} ext={extended}");
         }
     }
 }

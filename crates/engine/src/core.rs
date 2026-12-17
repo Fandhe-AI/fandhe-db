@@ -6731,6 +6731,14 @@ impl EngineCore {
         }
     }
 
+    /// 拡張クエリの ACL・USAGE の判定の読み取り元。[`txn_ddl::acl_source_for_txn`] の選択（結線済みの形は簡易クエリと同じ `Writer`）を通す。
+    /// `None` は確定済みカタログ（DDL を積んでいない Tx）。
+    pub(crate) fn acl_source_in_txn<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Option<crate::sql::privilege_gate::read::AclSource<'t>> {
+        txn_ddl::acl_source_for_txn(txn)
+    }
+
     /// 修飾名の SCHEMA 解決に使う共有 write txn（[`Self::schema_added_writer`] か [`Self::schema_usage_writer`]。どちらも
     /// 偽なら `None`）。
     pub(crate) fn schema_resolve_writer<'t>(
@@ -7191,7 +7199,7 @@ impl EngineCore {
         resolver: Option<crate::sql::relation_name::SchemaResolver<'_>>,
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
-        acl_writer: Option<&redb::WriteTransaction>,
+        acl_writer: Option<crate::sql::privilege_gate::read::AclSource<'_>>,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         // 以降の検証・ビュー展開は確定済み側の読み取り源だけを使い、共有 write txn は未修飾名の解決（型・SCHEMA の
         // 存在判定）にだけ使う（Issue #3547）。
@@ -7250,13 +7258,10 @@ impl EngineCore {
     fn gate_acl_source<'a>(
         parsed: &ParsedSql,
         read_snap: Option<&'a redb::ReadTransaction>,
-        acl_writer: Option<&'a redb::WriteTransaction>,
+        acl_writer: Option<crate::sql::privilege_gate::read::AclSource<'a>>,
     ) -> crate::sql::privilege_gate::read::AclSource<'a> {
         match acl_writer {
-            Some(w) => Self::acl_source_for(
-                parsed,
-                crate::sql::privilege_gate::read::AclSource::Writer(w),
-            ),
+            Some(src) => Self::acl_source_for(parsed, src),
             None => Self::acl_snapshot_for(parsed, read_snap).into(),
         }
     }
@@ -8022,7 +8027,6 @@ impl EngineCore {
         prepared: &PreparedSql,
         shared: Option<&redb::ReadTransaction>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
-        txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
         // 解決し直す（読み取り元の選択を先に行い、Describe(S)・Bind の判定と揃える。Issue #3561）。
         let snap = Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
@@ -12878,7 +12882,9 @@ impl EngineCore {
         let denied = match src {
             AclSource::Latest => self.storage.denied_function_keys(ctx.tenant_id(), role),
             AclSource::Snapshot(s) => denied_in(s, ctx.tenant_id(), role),
-            AclSource::Writer(w) => denied_in(w, ctx.tenant_id(), role),
+            AclSource::Writer(w) | AclSource::WriterGuarded(w) => {
+                denied_in(w, ctx.tenant_id(), role)
+            }
         }
         .map_err(|_| crate::sql::allowlist::SqlSurfaceError::Internal {
             detail: "could not evaluate function privileges".to_string(),
@@ -13025,7 +13031,7 @@ impl EngineCore {
                             Some(&resolver),
                             path_src,
                             crate::sql::txn_overlay::probe_of(txn),
-                            txn_ddl::acl_writer_for(txn),
+                            txn_ddl::acl_source_for_wired_txn(txn),
                         )
                     });
                 if expanded {
@@ -13094,12 +13100,8 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         // 権限・USAGE の DDL だけの Tx（`txn_ddl::acl_writer_for`）は、関数 EXECUTE の拒否集合も同じ write txn から引く
         // （同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
-        let _function_acl_scope = match txn_ddl::acl_writer_for(txn) {
-            Some(w) => self.function_acl_scope_src(
-                ctx,
-                session,
-                crate::sql::privilege_gate::read::AclSource::Writer(w),
-            )?,
+        let _function_acl_scope = match txn_ddl::acl_source_for_wired_txn(txn) {
+            Some(src) => self.function_acl_scope_src(ctx, session, src)?,
             None if txn.status() == crate::sql::transaction::TransactionStatus::Idle => {
                 self.function_acl_scope_pinned(ctx, session)?
             }
@@ -14819,7 +14821,6 @@ impl EngineCore {
                 None if overlaid => None,
                 None => src.map(PathSnap::Read),
             };
-            txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
             let refreshed = self.refresh_prepared_src_view(
                 session,
                 prepared,
@@ -14859,14 +14860,14 @@ impl EngineCore {
             };
             // Issue #3532: Bind と同じ USAGE の再検査（`describe_prepared_in_session` と同じ理由）。
             // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
-            if let Some(w) = Self::schema_usage_writer(txn)? {
-                // SCHEMA の USAGE の DDL だけの Tx は、共有 write txn の判定だけで通す（Issue #4040）。
-                self.recheck_prepared_schema_usage_writer(session, prepared, w)?;
+            if let Some(acl) = Self::acl_source_in_txn(txn) {
+                // 共有 write txn の判定だけで通す（確定済みとの AND にしない。Issue #4040・#4343）。
+                self.recheck_prepared_schema_usage_acl(session, prepared, acl)?;
                 self.require_prepared_read_privileges_src(
                     session,
                     prepared,
                     &prepared.dummy_parsed,
-                    crate::sql::privilege_gate::read::AclSource::Writer(w),
+                    acl,
                 )?;
             } else {
                 // 時点ごとに生存 → USAGE → 表の権限。`BEGIN` 時点でない入口は `src`（最新）を読み取り元にする。
@@ -22016,8 +22017,8 @@ impl EngineCore {
             &stmt,
             &copy_tokens,
             // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
-            match txn_ddl::acl_writer_for(txn) {
-                Some(w) => crate::sql::privilege_gate::read::AclSource::Writer(w),
+            match txn_ddl::acl_source_for_wired_txn(txn) {
+                Some(src) => src,
                 None => acl_snap.into(),
             },
         )?;
