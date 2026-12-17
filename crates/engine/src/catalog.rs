@@ -6691,7 +6691,7 @@ fn drop_targets_with_dependents_in_txn(
 ///
 /// DDL 印（`note_ddl`。取り消せない）は記録せず候補を返す（Issue #3707）。呼び出し元が、自分の最後の書き込みの
 /// 後に [`confirm_ddl_records_then_note`]（Tx）または [`apply_ddl_records`]（自動コミット）で 1 回だけ記録する。
-/// `interruptible` が真（共有 write txn の `DROP TABLE ... CASCADE`・`DROP SCHEMA ... CASCADE`）のときだけ、
+/// `interruptible` が真（共有 write txn の `DROP TABLE`・`DROP SCHEMA`・`DROP VIEW` の `CASCADE`）のときだけ、
 /// 連鎖削除のループで文の期限・切断検出を確認する。偽は従来どおり中断しない。
 fn apply_cascaded_objects_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -6708,7 +6708,9 @@ fn apply_cascaded_objects_in_txn(
         }
         let obj = CascadedObject::from_dependent(obj)?;
         match &obj {
-            CascadedObject::View { name } => drop_view_in_txn(write_txn, name, &mut notes)?,
+            CascadedObject::View { name } => {
+                drop_view_in_txn(write_txn, name, &mut notes, interruptible)?
+            }
             // 実体・索引宣言・世代の掃除まで同一 txn で行う（Issue #1667）。
             CascadedObject::MaterializedView { name } => {
                 materialized::drop_materialized_view_with(write_txn, name, interruptible)?;
@@ -6753,25 +6755,31 @@ pub(crate) fn reject_relation_with_function_dependents_in_txn(
 /// 削除できない（`2BP01`。Issue #2219。CASCADE の連鎖削除の適用も同じ入口を通る）。
 ///
 /// commit_log のフレームへの DDL 印（`note_ddl`）は記録せず、候補として `notes` へ積む（Issue #3707）。
-/// 呼び出し元が自分の最後の書き込みの後に [`apply_ddl_records`] などで記録する。確認点は置かない。
+/// 呼び出し元が自分の最後の書き込みの後に [`apply_ddl_records`] などで記録する。
+/// `interruptible` が真のときだけ、全テナント分の掃除（版・ACL・所有者・トリガ）で文の期限・切断検出を確認する。
 fn drop_view_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
     notes: &mut Vec<String>,
+    interruptible: bool,
 ) -> Result<()> {
     reject_relation_with_function_dependents_in_txn(write_txn, name)?;
     let mut views_table = write_txn.open_table_logged(VIEWS_TABLE)?;
     if views_table.remove(name)?.is_none() {
         return Err(CatalogError::ViewNotFound(name.to_string()));
     }
-    relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
+    relation_revision::remove_relation_revisions_with(
+        write_txn,
+        [name],
+        interruptible.then_some("drop_view_revision_listing"),
+    )?;
     // ビューの権限（ACL。全テナント分。SQL-40・Issue #1961）。同名再作成へ旧付与を引き継がせない。
     drop(views_table);
-    privilege::remove_relation_acl_in_txn(write_txn, name)?;
-    privilege::owner::remove_relation_owners_in_txn(write_txn, name)?;
+    privilege::remove_relation_acl_with(write_txn, name, interruptible)?;
+    privilege::owner::remove_relation_owners_with(write_txn, name, interruptible)?;
     // INSTEAD OF トリガ定義（全テナント分。TABLE-45・Issue #3193）。残置すると同名の表・ビューの再作成で
     // 旧定義が復活する。
-    trigger::remove_triggers_for_table_in_txn(write_txn, name)?;
+    trigger::remove_triggers_for_table_with(write_txn, name, interruptible)?;
     // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する
     // （記録そのものは呼び出し元が最後にまとめる）。
     notes.push(name.to_string());
@@ -18071,17 +18079,20 @@ impl Storage {
     ) -> Result<Vec<CascadedObject>> {
         validate_relation_key(name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        let cascaded = Self::drop_view_with_behavior_in_txn(&write_txn, name, behavior)?;
+        let cascaded = Self::drop_view_with_behavior_in_txn(&write_txn, name, behavior, false)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(cascaded)
     }
 
     /// [`Self::drop_view_with_behavior`] の write txn 内本体（begin・commit を含まない。Issue #3315）。
     /// 明示・暗黙 Tx の `DROP VIEW` と共有する。`Err` の場合は呼び出し側が txn を破棄する。
+    /// `interruptible` が真（共有 write txn）のときだけ、`Cascade` の依存列挙・連鎖削除・全テナント分の掃除と
+    /// 記録直前の最終確認（`ddl_final`）で文の期限・切断検出を確認する（`Restrict` は確認点を持たない）。
     pub(crate) fn drop_view_with_behavior_in_txn(
         write_txn: &redb::WriteTransaction,
         name: &str,
         behavior: DropBehavior,
+        interruptible: bool,
     ) -> Result<Vec<CascadedObject>> {
         validate_relation_key(name)?;
         {
@@ -18128,19 +18139,23 @@ impl Storage {
                 Vec::new()
             }
             DropBehavior::Cascade => {
-                let closure = dependency::enumerate_drop_dependents_in_txn(
+                let closure = dependency::enumerate_drop_dependents_with(
                     write_txn,
                     &[dependency::DropTarget::View(name.to_string())],
+                    interruptible,
                 )?;
                 if closure.conservative {
                     return Err(CatalogError::DependentViewsExist(name.to_string()));
                 }
-                // `DROP VIEW` の連鎖削除は中断しない（対象外。確認点の追加は別途）。書き込みをすべて終えた後に
-                // DDL 印を 1 回だけ記録する。
+                // 書き込みをすべて終えた後に DDL 印を 1 回だけ記録する（中断した文はフレームを変えない）。
                 let (cascaded, mut notes) =
-                    apply_cascaded_objects_in_txn(write_txn, closure.objects, false)?;
-                drop_view_in_txn(write_txn, name, &mut notes)?;
-                apply_ddl_records(write_txn, &notes);
+                    apply_cascaded_objects_in_txn(write_txn, closure.objects, interruptible)?;
+                drop_view_in_txn(write_txn, name, &mut notes, interruptible)?;
+                if interruptible {
+                    confirm_ddl_records_then_note(write_txn, &notes)?;
+                } else {
+                    apply_ddl_records(write_txn, &notes);
+                }
                 cascaded
             }
         };

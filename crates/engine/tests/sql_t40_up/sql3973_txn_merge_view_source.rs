@@ -101,10 +101,11 @@ fn views_created_in_the_same_tx_match_the_oracle() {
 const VIEW_GATE: &str = "0A000: not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
 const SIMPLE_ONLY: &str = "0A000: feature not supported: MERGE supports only simple views without column aliases as the USING source";
 
-// tracked: #3534, #4332, #4333
+// tracked: #3534
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_stay_fixed_in_every_entry() {
-    let cases: [(&str, &str); 5] = [
+    let cases: [(&str, &str); 3] = [
         (
             "MERGE INTO t USING vv ON t.id = vv.id WHEN MATCHED THEN DELETE",
             SIMPLE_ONLY,
@@ -115,14 +116,6 @@ fn closed_forms_stay_fixed_in_every_entry() {
         ),
         (
             "MERGE INTO vw USING vw AS s ON vw.id = s.id WHEN MATCHED THEN DELETE",
-            VIEW_GATE,
-        ),
-        (
-            "MERGE INTO t USING (SELECT id FROM vw) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
-            VIEW_GATE,
-        ),
-        (
-            "EXPLAIN MERGE INTO t USING vw ON t.id = vw.id WHEN MATCHED THEN DELETE",
             VIEW_GATE,
         ),
     ];

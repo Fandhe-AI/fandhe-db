@@ -6,7 +6,6 @@ use crate::sql3743_common::operator;
 use crate::sql3769_common::built;
 use crate::sql3974_common::{read, run_pair_with, script};
 
-const FIXED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed]";
 const ADD_COLUMN: &str = "ALTER TABLE u ADD COLUMN extra TEXT";
 
 const INSTEAD_OF: [&str; 8] = [
@@ -20,19 +19,31 @@ const INSTEAD_OF: [&str; 8] = [
     "CREATE TRIGGER g_d INSTEAD OF DELETE ON s.v FOR EACH ROW EXECUTE FUNCTION f_io()",
 ];
 
-// tracked: #4333
+/// INSTEAD OF トリガを持つビューへの書き込みは、DDL を先に確定させた世界（オラクル）と結果・状態が一致する。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
-fn instead_of_triggers_are_rejected_without_side_effects() {
-    let w = built("r3974-io", &INSTEAD_OF);
-    for stmt in [
+fn instead_of_triggers_match_the_oracle() {
+    for (i, stmt) in [
         "INSERT INTO s.v (id, body) VALUES (1, 'a')",
         "UPDATE s.vx SET body = 'x' WHERE id = 1",
         "DELETE FROM s.v WHERE id = 1",
-    ] {
-        let out = script(&w, "alice", &mut operator("alice"), &[ADD_COLUMN, stmt]);
-        assert_eq!(out[2], FIXED, "{stmt}");
-        assert!(!out[2].contains("s.v") && !out[2].contains("g_"), "{stmt}");
-        assert_eq!(read(&w, "alice", "SELECT id FROM s.t"), "ROWS []", "{stmt}");
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (a, b) = run_pair_with(
+            &format!("r3974-io-{i}"),
+            &INSTEAD_OF,
+            &[ADD_COLUMN],
+            &[stmt],
+            &["SELECT id FROM s.t"],
+        );
+        assert_eq!(a, b, "{stmt}");
+        assert!(
+            !a[0].contains("0A000") && !a[0].contains("[Failed]"),
+            "{stmt}: {a:?}"
+        );
+        assert_eq!(a[1], "ROWS []", "{stmt}");
     }
 }
 
@@ -55,7 +66,8 @@ fn rejections_shared_with_autocommit_match_the_oracle() {
     }
 }
 
-// tracked: #4333
+// tracked: #4335, #4338
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_ddl_keeps_view_writes_closed() {
     for (label, ddls) in [

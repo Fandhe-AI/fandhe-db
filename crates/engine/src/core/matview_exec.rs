@@ -97,6 +97,26 @@ fn create_internal_error() -> SqlSurfaceError {
     }
 }
 
+/// 本文の束縛の読み取り源。`Writer` は同じ Tx で関係の DDL を積んだ後の経路で、確定済みカタログを読まない。
+#[derive(Clone, Copy)]
+pub(super) enum MatviewBinding<'a> {
+    Committed,
+    Writer(&'a redb::WriteTransaction),
+}
+
+/// 束縛済みの CREATE（出力列と評価計画）。[`EngineCore::prepare_create_matview`] だけが作る。
+pub(super) struct PreparedCreate {
+    columns: Vec<crate::catalog::ColumnDef>,
+    plan: EvalPlan,
+}
+
+impl PreparedCreate {
+    /// 評価に使う束縛済みの読み取り文（DDL 後の形のゲートが見る）。
+    pub(super) fn stmt(&self) -> &Statement {
+        &self.plan.stmt
+    }
+}
+
 /// `create_materialized_view_body` の戻り値。`enqueue` は autocommit の包みが commit の成功後に（Tx は COMMIT の成功後に）実行器へ
 /// 積む版（他文脈へ印を立てたときだけ `Some`。Tx の入口は COMMIT の成功後にだけ積むよう保留する）。
 pub(super) struct CreateBody {
@@ -214,14 +234,24 @@ impl EngineCore {
     /// （ハード上限の 1 つ手前へ丸める）。評価後射影形（集計・LIMIT・JOIN 等）は検証済みの文をそのまま使い、
     /// 評価上限は既定値と `cap+1` の大きい方（設定値を上げれば本文の暗黙上限も上がる）。
     pub(super) fn matview_eval_plan(&self, body_sql: &str) -> Result<EvalPlan, SqlSurfaceError> {
+        self.matview_eval_plan_with(&self.storage, body_sql)
+    }
+
+    /// [`Self::matview_eval_plan`] の本体。`lookup` が表・ビューの解決先（確定済みカタログか、共有 write txn を読む
+    /// [`crate::catalog::ViewWriteSnapshot`]）。
+    pub(super) fn matview_eval_plan_with(
+        &self,
+        lookup: &impl crate::sql::allowlist::TableLookup,
+        body_sql: &str,
+    ) -> Result<EvalPlan, SqlSurfaceError> {
         let invalid_body = || SqlSurfaceError::Internal {
             detail: "invalid materialized view definition".to_string(),
         };
         let tokens =
             crate::sql::lexer::tokenize_stored_view_body(body_sql).map_err(|_| invalid_body())?;
-        match classify_view_body(&tokens, &self.storage, ViewBodyCheck::Resolved)? {
+        match classify_view_body(&tokens, lookup, ViewBodyCheck::Resolved)? {
             ViewBodyKind::Simple(_) => {
-                if let Ok(stmt) = validate_sql_tokens(&tokens, &self.storage) {
+                if let Ok(stmt) = validate_sql_tokens(&tokens, lookup) {
                     let c = self.write_input_cap()?;
                     return Ok(EvalPlan {
                         stmt,
@@ -233,7 +263,7 @@ impl EngineCore {
                 let mut limited = tokens;
                 limited.push(Token::Keyword(Keyword::Limit));
                 limited.push(Token::Number(c.fetch.to_string()));
-                let stmt = validate_sql_tokens(&limited, &self.storage)?;
+                let stmt = validate_sql_tokens(&limited, lookup)?;
                 Ok(EvalPlan {
                     stmt,
                     limits: c.eval_limits,
@@ -291,11 +321,14 @@ impl EngineCore {
             .begin_write_txn()
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_create_matview_error)?;
+        let prepared =
+            self.prepare_create_matview(MatviewBinding::Committed, &write_txn, session, stmt)?;
         let CreateBody { outcome, enqueue } = self.create_materialized_view_body(
             &write_txn,
             creator,
             session,
             stmt,
+            prepared,
             MatviewTargets::autocommit(),
         )?;
         if outcome.skipped {
@@ -315,18 +348,55 @@ impl EngineCore {
         Ok(outcome)
     }
 
+    /// `CREATE MATERIALIZED VIEW` の本文の束縛（出力列・評価計画・照合順序の検査）。書き込みは何もしない。
+    /// 実体は列照合を運ばないため、非バイト順照合の列を持つ表を読む本文は拒否する（後続の ORDER BY・比較が
+    /// バイト順で黙って行われる意味論のずれを作らない）。`WITH NO DATA` でも同じ本文が後で `REFRESH` されるため
+    /// 定義時に弾く。`binding` が `Writer` のときは表・ビューの解決を共有 write txn から行う。
+    pub(super) fn prepare_create_matview(
+        &self,
+        binding: MatviewBinding<'_>,
+        write_txn: &redb::WriteTransaction,
+        session: &SessionState,
+        stmt: &ValidatedCreateMaterializedView,
+    ) -> Result<PreparedCreate, SqlSurfaceError> {
+        let (view_columns, plan) = match binding {
+            MatviewBinding::Committed => (
+                self.view_output_columns(session, stmt.body_sql(), stmt.column_aliases())?,
+                self.matview_eval_plan(stmt.body_sql())?,
+            ),
+            MatviewBinding::Writer(w) => {
+                let lookup = crate::catalog::ViewWriteSnapshot::over(w);
+                (
+                    self.view_output_columns_with(
+                        &lookup,
+                        session,
+                        stmt.body_sql(),
+                        stmt.column_aliases(),
+                        None,
+                        Some(w),
+                    )?,
+                    self.matview_eval_plan_with(&lookup, stmt.body_sql())?,
+                )
+            }
+        };
+        let columns = crate::sql::matview::column_defs_from_view_columns(&view_columns)?;
+        self.check_matview_body_collations(write_txn, &plan.stmt)?;
+        Ok(PreparedCreate { columns, plan })
+    }
+
     /// `CREATE MATERIALIZED VIEW` の本体。渡された write txn（自動コミットでは専用、明示・暗黙 Tx では
     /// Tx の共有 txn）へ列の確定・定義と、実行者の文脈の実体と他文脈の印（autocommit・Tx 共通）を
     /// 書く。戻り値の `enqueue` は、印を立てたときだけ `Some`（autocommit の包みが commit の成功後に実行器へ積む）。**commit はしない**（呼び出し元が 1 回だけ行う）。
     /// 失敗時は呼び出し元が txn を破棄する（自動コミット）か Tx を復帰不可にする（Tx）ため、部分書き込みが
-    /// 確定する経路は無い。本文の束縛は確定済みカタログを引くため、呼び出し元は write txn の起点と確定済み
-    /// カタログが一致する状態（writer 保持中・同じ Tx で関係の DDL を積む前）でだけ呼ぶこと（SQL-80）。
+    /// 確定する経路は無い。本文の束縛は `prepared`（[`Self::prepare_create_matview`]）が済ませており、同じ Tx で関係の DDL を
+    /// 積んだ後は呼び出し元が `MatviewBinding::Writer` で用意する（確定済みカタログを読まない。SQL-80）。
     pub(super) fn create_materialized_view_body(
         &self,
         write_txn: &redb::WriteTransaction,
         creator: &PolicyContext,
         session: &SessionState,
         stmt: &ValidatedCreateMaterializedView,
+        prepared: PreparedCreate,
         targets: MatviewTargets,
     ) -> Result<CreateBody, SqlSurfaceError> {
         let in_txn = targets.is_in_txn();
@@ -338,11 +408,7 @@ impl EngineCore {
             },
             enqueue: None,
         };
-        let columns = {
-            let view_columns =
-                self.view_output_columns(session, stmt.body_sql(), stmt.column_aliases())?;
-            crate::sql::matview::column_defs_from_view_columns(&view_columns)?
-        };
+        let PreparedCreate { columns, plan } = prepared;
         let def = MaterializedViewDef {
             name: stmt.name().to_string(),
             base_relations: stmt.base_relations().to_vec(),
@@ -352,12 +418,7 @@ impl EngineCore {
             populated: stmt.with_data(),
         };
 
-        // 本文を実行可能な文へ束縛し、実体は列照合を運ばないため非バイト順照合の列を持つ表を読む本文は
-        // 拒否する（後続の ORDER BY・比較がバイト順で黙って行われる意味論のずれを作らない）。
-        // `WITH NO DATA` でも同じ本文が後で `REFRESH` されるため、定義時に弾いておく。
-        let plan = self.matview_eval_plan(stmt.body_sql())?;
         let cap = plan.cap;
-        self.check_matview_body_collations(write_txn, &plan.stmt)?;
 
         // 定義の登録。`WITH DATA` では文脈ごとに評価した直後に同じ write txn へ保存し行値を解放する
         // （全文脈の行をメモリへ蓄積するとピークが文脈数に比例するため）。途中失敗は呼び出し元が

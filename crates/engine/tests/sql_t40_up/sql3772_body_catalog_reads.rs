@@ -252,13 +252,10 @@ fn rollback_after_body_reads_leaves_the_committed_catalog_unchanged() {
     }
 }
 
-/// 生きているビューを本体が読む形（同じ Tx で無関係な DDL を積んだ後）と、同じ Tx で作ったビューを読む形は、DDL 済みの Tx では
-/// 受理しない（ビュー経由の読み取りの重ね見が無いため。比較対象の世界は受理する）。生きているビューは固定文言の `0A000`、
-/// 同じ Tx で作ったビューは確定済みカタログに無く `42P01`。いずれも Tx は `Failed` で部分適用を残さない。
-/// 受け皿は #3533（トリガ本体・ルーチン本体の解析でのビュー読み取りの受理）。
+/// 生きているビューを本体が読む形（同じ Tx で無関係な DDL を積んだ後）と、同じ Tx で作ったビューを読む形は、DDL 済みの Tx で
+/// 受理し、比較対象の世界（DDL を先に確定させた世界）と結果・Tx 内の観測・COMMIT 後の状態が一致する（Issue #4334）。
 #[test]
-// tracked: #4334
-fn live_view_read_in_body_after_ddl_stays_rejected() {
+fn live_view_read_in_body_after_ddl_is_accepted() {
     let pre = [
         "CREATE TABLE vsrc (k INTEGER)",
         "INSERT INTO vsrc (k) VALUES (4) USING OPERATION_ID 'vs1'",
@@ -268,17 +265,11 @@ fn live_view_read_in_body_after_ddl_stays_rejected() {
         "SELECT k INTO x FROM vw; INSERT INTO audit (tg, op, o, n) VALUES (TG_NAME, TG_OP, x, 1);";
     let fresh =
         "SELECT k INTO x FROM vw2; INSERT INTO audit (tg, op, o, n) VALUES (TG_NAME, TG_OP, x, 1);";
-    // (ラベル, 本体, 積む DDL, DDL 済みの Tx の先頭)
     let cases = [
-        ("live", live, "CREATE TABLE pubx (k INTEGER)", "0A000:"),
-        (
-            "fresh",
-            fresh,
-            "CREATE VIEW vw2 AS SELECT k FROM vsrc",
-            "42P01:",
-        ),
+        ("live", live, "CREATE TABLE pubx (k INTEGER)"),
+        ("fresh", fresh, "CREATE VIEW vw2 AS SELECT k FROM vsrc"),
     ];
-    for (label, body, ddl, want) in cases {
+    for (label, body, ddl) in cases {
         let mut extra: Vec<String> = pre.iter().map(|s| s.to_string()).collect();
         extra.push(body_fn(body));
         extra.push(after_row_trigger("UPDATE"));
@@ -295,7 +286,6 @@ fn live_view_read_in_body_after_ddl_stays_rejected() {
                 &PROBE_SET,
                 "COMMIT",
             );
-            // 比較対象の世界は受理して発火する（対照として記録する）。
             assert_eq!(oracle.after[0], "g,UPDATE,4,1");
             let got = run_script_ddl(
                 label,
@@ -309,11 +299,12 @@ fn live_view_read_in_body_after_ddl_stays_rejected() {
             );
             let first = &got.stmts[0];
             assert!(
-                first.starts_with(want) && first.ends_with("[Failed]"),
-                "{label}: {first}"
+                first.ends_with("[InTransaction]"),
+                "{label} {extended}: {first}"
             );
-            assert_eq!(got.after[0], "", "{label}");
-            assert_eq!(got.after[1], "1,1,10;2,2,20;3,3,30", "{label}");
+            assert_eq!(got.after[0], "g,UPDATE,4,1", "{label} {extended}");
+            assert_eq!(got.after, oracle.after, "{label} {extended}");
+            assert_eq!(got.probes, oracle.probes, "{label} {extended}");
         }
     }
 }

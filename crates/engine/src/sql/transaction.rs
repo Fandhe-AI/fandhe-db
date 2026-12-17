@@ -852,11 +852,7 @@ impl GuardedMarks {
         GuardedMarks(self.0 | other.0)
     }
 
-    /// `self` と `other` に共通の種別があるか。
-    pub(crate) const fn intersects(self, other: GuardedMarks) -> bool {
-        self.0 & other.0 != 0
-    }
-
+    #[cfg(test)]
     pub(crate) fn contains(self, kind: GuardedKind) -> bool {
         self.0 & kind.bit() != 0
     }
@@ -870,9 +866,64 @@ impl GuardedMarks {
         self.0 & !other.0 == 0
     }
 
-    /// 集合がちょうど `{kind}` か。
-    pub(crate) fn only(self, kind: GuardedKind) -> bool {
-        self.0 == kind.bit()
+    /// 非空で、全種別が `wired` に含まれるか。未結線の種別が 1 つでも入れば偽（fail-closed）。
+    pub(crate) const fn within(self, wired: GuardedMarks) -> bool {
+        self.0 != 0 && self.is_subset_of(wired)
+    }
+}
+
+/// guarded の印を後続文の判定へ結線する単位。単位ごとの能力をここ 1 か所の表で持つ。
+/// どの単位の [`Self::kinds`] にも入れない種別は、[`SessionTransaction::guarded_wired_unit`] が `None` を返し閉じる。
+/// 単位・kinds の追加は、和を見る読み手の監査表（`docs/design/explicit-transaction.md`）の見直しを伴う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardedUnit {
+    /// SCHEMA の USAGE だけの `GRANT`／`REVOKE`。
+    SchemaUsage,
+    /// 権限・ロール・所有者（ACL・ロールの閉包・所有者を変える種別）。
+    AclCatalog,
+    /// ポリシーと行セキュリティの設定。
+    Policy,
+    /// トリガの作成・削除。
+    Trigger,
+}
+
+/// 結線済みの単位の一覧。各単位の [`GuardedUnit::kinds`] は互いに素でなければならない。
+pub(crate) const GUARDED_UNITS: [GuardedUnit; 4] = [
+    GuardedUnit::SchemaUsage,
+    GuardedUnit::AclCatalog,
+    GuardedUnit::Policy,
+    GuardedUnit::Trigger,
+];
+
+impl GuardedUnit {
+    /// この単位が受け持つ種別の集合。
+    pub(crate) const fn kinds(self) -> GuardedMarks {
+        match self {
+            Self::SchemaUsage => GuardedMarks::of(GuardedKind::SchemaUsage),
+            Self::AclCatalog => ACL_CATALOG_KINDS,
+            Self::Policy => GuardedMarks::of(GuardedKind::Policy),
+            Self::Trigger => GuardedMarks::of(GuardedKind::Trigger),
+        }
+    }
+
+    /// 他の DDL（関係・SCHEMA・改名・DROP 等）を積んでいないことを要るか。`Policy` だけ要らない（ポリシーの適用点が write txn を読むため）。
+    pub(crate) const fn requires_clean(self) -> bool {
+        !matches!(self, Self::Policy)
+    }
+
+    /// 解決器・ACL・COPY の宛先の読み取り元を共有 write txn へそろえる単位か。
+    pub(crate) const fn acl_reads_writer(self) -> bool {
+        matches!(self, Self::SchemaUsage | Self::AclCatalog)
+    }
+
+    /// `COPY` を永続の宛先だけに限る単位か。
+    pub(crate) const fn copy_persistent_only(self) -> bool {
+        matches!(self, Self::AclCatalog | Self::Trigger)
+    }
+
+    /// 簡易クエリの許可リストで、列挙した形を受理する単位か。`SchemaUsage` は別経路（`schema_usage_only`）で判定する。
+    pub(crate) const fn statement_followers(self) -> bool {
+        !matches!(self, Self::SchemaUsage)
     }
 }
 
@@ -2361,38 +2412,40 @@ impl<'e> SessionTransaction<'e> {
         !self.guarded_marks().is_empty()
     }
 
-    /// 積んだ DDL が SCHEMA の USAGE の `GRANT`／`REVOKE` だけの Tx か（Issue #4039）。
-    /// 後続文の USAGE・ACL・SCHEMA 解決を write txn 上で判定してよいのはこの形だけ。
-    /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
-    pub(crate) fn ddl_schema_usage_only(&self) -> bool {
-        self.ddl_guarded_only(GuardedKind::SchemaUsage)
+    /// 印の和がちょうど 1 つの結線単位に収まるとき、その単位を返す（それ以外は `None`）。
+    /// - 該当しない: 空・未結線の種別を含む・単位をまたぐ和・`requires_clean` なのに他の DDL を積んでいる。
+    /// - clamp: 「ちょうど 1 単位」が単位をまたぐ和を閉じる唯一の制限。混在の受理（#4345）はここだけを緩める。
+    /// - 許可リストと読み取り元の述語はこの判定を共有する。片方だけ緩めない（fail-closed）。
+    pub(crate) fn guarded_wired_unit(&self) -> Option<GuardedUnit> {
+        let marks = self.guarded_marks();
+        let unit = GUARDED_UNITS
+            .into_iter()
+            .find(|u| marks.within(u.kinds()))?;
+        (!unit.requires_clean() || self.ddl_guarded_clean()).then_some(unit)
     }
 
-    /// 積んだ DDL が ACL・ロールの閉包・所有者を変える種別（権限・ロール・所有者。[`GuardedKind::Privilege`]・
-    /// [`GuardedKind::Role`]・[`GuardedKind::Owner`]）の 1 つ以上だけの Tx か（Issue #4151・#4154）。
-    /// 後続文の読み取り・書き込みを ACL ごと write txn 上で判定してよい形（Issue #4152）。
-    /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
+    /// 積んだ DDL が SCHEMA の USAGE の `GRANT`／`REVOKE` だけの Tx か（Issue #4039）。
+    pub(crate) fn ddl_schema_usage_only(&self) -> bool {
+        self.guarded_wired_unit() == Some(GuardedUnit::SchemaUsage)
+    }
+
+    /// 積んだ DDL が権限・ロール・所有者の 1 つ以上だけの Tx か（Issue #4151・#4154）。
+    #[cfg(test)]
     pub(crate) fn ddl_acl_catalog_only(&self) -> bool {
-        let marks = self.guarded_marks();
-        !marks.is_empty() && marks.is_subset_of(ACL_CATALOG_KINDS) && self.ddl_guarded_clean()
+        self.guarded_wired_unit() == Some(GuardedUnit::AclCatalog)
     }
 
     /// 積んだ DDL がトリガ（`CREATE`／`DROP TRIGGER`）だけの Tx か（Issue #4153）。
-    /// 発火計画・NOT NULL の延期判定を write txn のトリガ定義で行ってよい形。
-    /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
+    #[cfg(test)]
     pub(crate) fn ddl_trigger_only(&self) -> bool {
-        self.ddl_guarded_only(GuardedKind::Trigger)
+        self.guarded_wired_unit() == Some(GuardedUnit::Trigger)
     }
 
-    /// 解決器・`search_path`・ACL・COPY の宛先の読み取り元を共有 write txn へそろえてよい Tx か
-    /// （USAGE の DDL だけ、または権限・ロール・所有者の DDL だけ）。読み取り元の選択点はすべてこの 1 つの述語を使う。
+    /// 解決器・`search_path`・ACL・COPY の宛先の読み取り元を共有 write txn へそろえてよい Tx か。
+    /// 読み取り元の選択点はすべてこの述語を使う。
     pub(crate) fn ddl_acl_writer_wired(&self) -> bool {
-        self.ddl_schema_usage_only() || self.ddl_acl_catalog_only()
-    }
-
-    /// 印がちょうど `{kind}` で、他の DDL（関係・SCHEMA・型・関数・改名・DROP）を積んでいない Tx か。
-    fn ddl_guarded_only(&self, kind: GuardedKind) -> bool {
-        self.guarded_marks().only(kind) && self.ddl_guarded_clean()
+        self.guarded_wired_unit()
+            .is_some_and(GuardedUnit::acl_reads_writer)
     }
 
     /// `Active` で、印の種別以外の DDL（関係・SCHEMA・型・関数・改名・DROP）を積んでいない Tx か。
@@ -3000,6 +3053,7 @@ impl<'e> SessionTransaction<'e> {
         let next = id.checked_add(1).ok_or_else(|| {
             SqlSurfaceError::payload_too_large("cursor identifier space exhausted".to_string())
         })?;
+        let name_for_stamp = name.clone();
         match &mut self.state {
             TxnState::Active(active) => {
                 active.cursors.declare_with_hold(
@@ -3020,7 +3074,31 @@ impl<'e> SessionTransaction<'e> {
             _ => return Err(internal_error()),
         }
         self.next_cursor_id = next;
+        let view = self.catalog_view();
+        if let TxnState::Active(active) = &mut self.state {
+            active.cursors.stamp_declared_view(&name_for_stamp, view);
+        }
         Ok(())
+    }
+
+    /// DDL 済みの Tx の `FETCH`／`MOVE` の前の照合。宣言の後に DDL・`ROLLBACK TO` で Tx の版が進んだ個体と、
+    /// held 登録簿の個体（再検査は確定済みの読み取り Tx を開くため）は固定文言の `0A000` で拒否する（fail-closed）。
+    /// - 前提: 不在の名前は素通し（後続が `34000` を返す）
+    pub(crate) fn check_cursor_catalog_view(&self, name: &str) -> Result<(), SqlSurfaceError> {
+        let TxnState::Active(active) = &self.state else {
+            return Ok(());
+        };
+        let reject = || {
+            SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported after DDL inside a transaction block yet",
+            )
+        };
+        match active.cursors.declared_view_of(name) {
+            Some(declared) if declared != self.catalog_view() => Err(reject()),
+            Some(_) => Ok(()),
+            None if self.has_ddl() && self.held_cursors.contains(name) => Err(reject()),
+            None => Ok(()),
+        }
     }
 
     /// 課金済みバイト数（Tx 登録簿, held 登録簿）。試験専用。
@@ -4963,6 +5041,155 @@ mod tests {
         txn.mark_ddl_started();
         assert!(!txn.ddl_trigger_only());
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
+    }
+
+    /// 立っている印と DDL の状態から、旧式（種別ごとの個別述語）で期待値を求める参照モデル。
+    /// 返り値は (usage_only, acl_only, trigger_only, writer_wired, unit)。
+    fn guarded_reference(
+        kinds: &[GuardedKind],
+        clean: bool,
+    ) -> (bool, bool, bool, bool, Option<GuardedUnit>) {
+        let non_empty = !kinds.is_empty();
+        let usage = non_empty && kinds.iter().all(|k| *k == GuardedKind::SchemaUsage) && clean;
+        let acl = non_empty
+            && kinds.iter().all(|k| {
+                matches!(
+                    k,
+                    GuardedKind::Privilege | GuardedKind::Role | GuardedKind::Owner
+                )
+            })
+            && clean;
+        let trig = non_empty && kinds.iter().all(|k| *k == GuardedKind::Trigger) && clean;
+        let policy = non_empty && kinds.iter().all(|k| *k == GuardedKind::Policy);
+        let unit = if usage {
+            Some(GuardedUnit::SchemaUsage)
+        } else if acl {
+            Some(GuardedUnit::AclCatalog)
+        } else if trig {
+            Some(GuardedUnit::Trigger)
+        } else if policy {
+            Some(GuardedUnit::Policy)
+        } else {
+            None
+        };
+        (usage, acl, trig, usage || acl, unit)
+    }
+
+    /// 全 128 の印の集合 × DDL の状態で、和を入力にした述語が旧式の参照モデルと一致する。
+    #[test]
+    fn guarded_unit_matches_reference_for_every_set() {
+        let (storage, _guard) = open_test_storage("guarded-unit-reference");
+        type Dirty = (&'static str, fn(&mut SessionTransaction<'_>));
+        let dirty: [Dirty; 6] = [
+            ("clean", |_| {}),
+            ("relations", |t| {
+                t.mark_ddl_started();
+            }),
+            ("schema_added", |t| t.mark_schema_added()),
+            ("removed", |t| {
+                t.mark_ddl_started();
+                t.mark_ddl_done(true, Vec::new());
+            }),
+            ("dropped", |t| t.mark_ddl_dropped()),
+            ("renamed", |t| t.mark_ddl_renamed()),
+        ];
+        for (name, dirty_fn) in dirty {
+            for bits in 0u8..128 {
+                let (mut txn, _ss) = explicit_txn(&storage);
+                let kinds: Vec<GuardedKind> = ALL_KINDS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| bits >> i & 1 == 1)
+                    .map(|(_, k)| *k)
+                    .collect();
+                for k in &kinds {
+                    txn.mark_ddl_guarded(*k);
+                }
+                dirty_fn(&mut txn);
+                let clean = name == "clean";
+                let (usage, acl, trig, writer, unit) = guarded_reference(&kinds, clean);
+                let ctx = format!("{name} {kinds:?}");
+                assert_eq!(txn.ddl_schema_usage_only(), usage, "{ctx}");
+                assert_eq!(txn.ddl_acl_catalog_only(), acl, "{ctx}");
+                assert_eq!(txn.ddl_trigger_only(), trig, "{ctx}");
+                assert_eq!(txn.ddl_acl_writer_wired(), writer, "{ctx}");
+                assert_eq!(txn.guarded_wired_unit(), unit, "{ctx}");
+            }
+        }
+    }
+
+    /// 名前付きの組が期待どおり閉じる（混在・未結線の `Function`・clean でない Tx）。
+    #[test]
+    fn guarded_unit_named_combinations_close_as_expected() {
+        use GuardedKind::*;
+        let (storage, _guard) = open_test_storage("guarded-unit-named");
+        let cases: [(&[GuardedKind], Option<GuardedUnit>); 17] = [
+            (&[Privilege], Some(GuardedUnit::AclCatalog)),
+            (&[Role], Some(GuardedUnit::AclCatalog)),
+            (&[Owner], Some(GuardedUnit::AclCatalog)),
+            (&[Privilege, Role, Owner], Some(GuardedUnit::AclCatalog)),
+            (&[Policy], Some(GuardedUnit::Policy)),
+            (&[Trigger], Some(GuardedUnit::Trigger)),
+            (&[SchemaUsage], Some(GuardedUnit::SchemaUsage)),
+            (&[Function], None),
+            (&[Privilege, Policy], None),
+            (&[Role, Owner, Policy], None),
+            (&[Trigger, Role], None),
+            (&[Trigger, Privilege, Role, Owner], None),
+            (&[Privilege, Function], None),
+            (&[Policy, Function], None),
+            (&[Trigger, Function], None),
+            (&[SchemaUsage, Function], None),
+            (&[SchemaUsage, Privilege], None),
+        ];
+        for (kinds, expected) in cases {
+            let (mut txn, _ss) = explicit_txn(&storage);
+            for k in kinds {
+                txn.mark_ddl_guarded(*k);
+            }
+            assert_eq!(txn.guarded_wired_unit(), expected, "{kinds:?}");
+            assert_eq!(
+                txn.ddl_acl_writer_wired(),
+                matches!(
+                    expected,
+                    Some(GuardedUnit::SchemaUsage | GuardedUnit::AclCatalog)
+                ),
+                "{kinds:?}"
+            );
+        }
+        // Policy だけは他の DDL（関係）と同居しても単位が立つ。他は閉じる。
+        for (kind, expected) in [
+            (Policy, Some(GuardedUnit::Policy)),
+            (Privilege, None),
+            (Trigger, None),
+        ] {
+            let (mut txn, _ss) = explicit_txn(&storage);
+            txn.mark_ddl_guarded(kind);
+            txn.mark_ddl_started();
+            assert_eq!(txn.guarded_wired_unit(), expected, "{kind:?}");
+        }
+        // `ROLLBACK TO` で後の印を戻すと単位も戻る。
+        let (mut txn, mut ss) = explicit_txn(&storage);
+        txn.mark_ddl_guarded(Privilege);
+        txn.savepoint("a", &ss).unwrap();
+        txn.mark_ddl_guarded(Policy);
+        assert_eq!(txn.guarded_wired_unit(), None);
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        assert_eq!(txn.guarded_wired_unit(), Some(GuardedUnit::AclCatalog));
+    }
+
+    /// 各単位の kinds は互いに素（単位が高々 1 つに定まる前提）。
+    #[test]
+    fn guarded_unit_kinds_are_disjoint() {
+        for (i, a) in GUARDED_UNITS.iter().enumerate() {
+            for b in GUARDED_UNITS.iter().skip(i + 1) {
+                assert!(!a.kinds().within(b.kinds()), "{a:?} {b:?}");
+                assert_eq!(
+                    a.kinds().union(b.kinds()).0.count_ones(),
+                    a.kinds().0.count_ones() + b.kinds().0.count_ones()
+                );
+            }
+        }
     }
 
     /// 印は `ActiveTxn` と寿命を共にし、COMMIT・ROLLBACK の後の次の Tx には持ち越されない。

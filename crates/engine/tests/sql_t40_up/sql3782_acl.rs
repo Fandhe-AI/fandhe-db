@@ -103,7 +103,7 @@ fn column_grants_follow_the_new_name() {
     assert!(got[2].starts_with("42501"), "{got:?}");
 }
 
-/// 入れ替えは `0A000` で閉じたまま: 旧名 `t` の ACL（付与あり）が、改名して `t` を名乗った別の表 `other`（付与なし）の
+/// 入れ替えの後、旧名 `t` の ACL（付与あり）が、改名して `t` を名乗った別の表 `other`（付与なし）の
 /// 行へ効く経路が無い（P0）。
 // tracked: #4335
 #[test]
@@ -128,7 +128,7 @@ fn swap_never_lets_the_old_acl_reach_another_table() {
         &mut t,
         "SELECT id FROM t",
     ));
-    assert!(r.starts_with("0A000"), "{r}");
+    assert!(r.starts_with("42501"), "{r}");
 }
 
 /// 権限の DDL と同居する Tx には write txn を渡さず、従来どおり後続文を閉じる。同じ Tx の REVOKE の後に、

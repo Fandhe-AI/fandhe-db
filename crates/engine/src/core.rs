@@ -2207,6 +2207,23 @@ pub enum CopyPlan {
     ),
 }
 
+/// COPY 開始処理を止める位置（権限の事前判定だけを行う経路用）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyStop {
+    /// 止めずに計画まで進む。
+    Never,
+    /// 権限判定の直後で止める（副作用なし）。
+    AfterPrivilegeCheck,
+}
+
+/// COPY 開始処理の到達点。
+enum CopyStep {
+    /// 計画まで到達した。
+    Plan(CopyPlan),
+    /// [`CopyStop::AfterPrivilegeCheck`] で権限判定を通過して止まった。
+    PrivilegesChecked,
+}
+
 /// [`EngineCore::parse_sql`] の結果（Issue #933・TASK-71・WIRE-11）。SQL テキストの
 /// 許可リスト検証（`sql::allowlist` の各 `validate_*`）を通過した束縛前の構文形を
 /// 一意に運ぶ。行・台帳・世代のいずれにも触れておらず、
@@ -6731,6 +6748,14 @@ impl EngineCore {
         }
     }
 
+    /// 簡易クエリ・COPY・拡張クエリの ACL・USAGE の判定の読み取り元。[`txn_ddl::acl_source_for_txn`] の選択（結線済みの形は簡易クエリと同じ `Writer`）を通す。
+    /// `None` は確定済みカタログ（DDL を積んでいない Tx）。
+    pub(crate) fn acl_source_in_txn<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Option<crate::sql::privilege_gate::read::AclSource<'t>> {
+        txn_ddl::acl_source_for_txn(txn)
+    }
+
     /// 修飾名の SCHEMA 解決に使う共有 write txn（[`Self::schema_added_writer`] か [`Self::schema_usage_writer`]。どちらも
     /// 偽なら `None`）。
     pub(crate) fn schema_resolve_writer<'t>(
@@ -7191,7 +7216,7 @@ impl EngineCore {
         resolver: Option<crate::sql::relation_name::SchemaResolver<'_>>,
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
-        acl_writer: Option<&redb::WriteTransaction>,
+        acl_writer: Option<crate::sql::privilege_gate::read::AclSource<'_>>,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         // 以降の検証・ビュー展開は確定済み側の読み取り源だけを使い、共有 write txn は未修飾名の解決（型・SCHEMA の
         // 存在判定）にだけ使う（Issue #3547）。
@@ -7250,13 +7275,10 @@ impl EngineCore {
     fn gate_acl_source<'a>(
         parsed: &ParsedSql,
         read_snap: Option<&'a redb::ReadTransaction>,
-        acl_writer: Option<&'a redb::WriteTransaction>,
+        acl_writer: Option<crate::sql::privilege_gate::read::AclSource<'a>>,
     ) -> crate::sql::privilege_gate::read::AclSource<'a> {
         match acl_writer {
-            Some(w) => Self::acl_source_for(
-                parsed,
-                crate::sql::privilege_gate::read::AclSource::Writer(w),
-            ),
+            Some(src) => Self::acl_source_for(parsed, src),
             None => Self::acl_snapshot_for(parsed, read_snap).into(),
         }
     }
@@ -8022,7 +8044,6 @@ impl EngineCore {
         prepared: &PreparedSql,
         shared: Option<&redb::ReadTransaction>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
-        txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
         // 解決し直す（読み取り元の選択を先に行い、Describe(S)・Bind の判定と揃える。Issue #3561）。
         let snap = Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
@@ -12878,7 +12899,9 @@ impl EngineCore {
         let denied = match src {
             AclSource::Latest => self.storage.denied_function_keys(ctx.tenant_id(), role),
             AclSource::Snapshot(s) => denied_in(s, ctx.tenant_id(), role),
-            AclSource::Writer(w) => denied_in(w, ctx.tenant_id(), role),
+            AclSource::Writer(w) | AclSource::WriterGuarded(w) => {
+                denied_in(w, ctx.tenant_id(), role)
+            }
         }
         .map_err(|_| crate::sql::allowlist::SqlSurfaceError::Internal {
             detail: "could not evaluate function privileges".to_string(),
@@ -13025,7 +13048,7 @@ impl EngineCore {
                             Some(&resolver),
                             path_src,
                             crate::sql::txn_overlay::probe_of(txn),
-                            txn_ddl::acl_writer_for(txn),
+                            txn_ddl::acl_source_for_txn(txn),
                         )
                     });
                 if expanded {
@@ -13094,12 +13117,8 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         // 権限・USAGE の DDL だけの Tx（`txn_ddl::acl_writer_for`）は、関数 EXECUTE の拒否集合も同じ write txn から引く
         // （同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
-        let _function_acl_scope = match txn_ddl::acl_writer_for(txn) {
-            Some(w) => self.function_acl_scope_src(
-                ctx,
-                session,
-                crate::sql::privilege_gate::read::AclSource::Writer(w),
-            )?,
+        let _function_acl_scope = match txn_ddl::acl_source_for_wired_txn(txn) {
+            Some(src) => self.function_acl_scope_src(ctx, session, src)?,
             None if txn.status() == crate::sql::transaction::TransactionStatus::Idle => {
                 self.function_acl_scope_pinned(ctx, session)?
             }
@@ -13370,9 +13389,6 @@ impl EngineCore {
                     crate::catalog::trigger::TriggerEvents::INSERT,
                     Some(write_txn),
                 )? {
-                    if txn.has_ddl() {
-                        return Err(Self::instead_of_after_ddl_rejection());
-                    }
                     // INSTEAD OF トリガ（Issue #3193）。トリガ本体が書いた表を COMMIT 時の遅延 FK 検査の対象にする
                     // （ビュー自体は行を持たないため `mark_written` はビュー名では行わない）。
                     let (outcome, tables, seq_written) = self.execute_view_instead_of(
@@ -13414,9 +13430,6 @@ impl EngineCore {
                     crate::catalog::trigger::TriggerEvents::DELETE,
                     Some(write_txn),
                 )? {
-                    if txn.has_ddl() {
-                        return Err(Self::instead_of_after_ddl_rejection());
-                    }
                     let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
@@ -13454,9 +13467,6 @@ impl EngineCore {
                     crate::catalog::trigger::TriggerEvents::UPDATE,
                     Some(write_txn),
                 )? {
-                    if txn.has_ddl() {
-                        return Err(Self::instead_of_after_ddl_rejection());
-                    }
                     let (outcome, tables, seq_written) = self.execute_view_instead_of(
                         view_instead_of::InsteadOfMode::InTxn(write_txn),
                         ctx,
@@ -14051,12 +14061,18 @@ impl EngineCore {
             } => self.declare_cursor_rows(ctx, session, txn, name, query, *scroll, *hold, false),
             CursorStatement::Fetch { name, direction } => {
                 // `ALL` の上限は結果行数 cap と同じ値で多層防御として判定する（Issue #3174・#3335）。
+                // 版照合の前に主体照合を行う（別ロール・別テナントには不在と同じ `34000`。存在を漏らさない）。
+                self.check_cursor_caller_in_txn(ctx, session, txn, name)?;
+                txn.check_cursor_catalog_view(name)?;
                 self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
                 let result =
                     txn.fetch_cursor(name, *direction, self.result_limits.max_result_rows())?;
                 Ok(crate::sql::SqlOutcome::Fetch(result))
             }
             CursorStatement::Move { name, direction } => {
+                // 版照合の前に主体照合を行う（別ロール・別テナントには不在と同じ `34000`。存在を漏らさない）。
+                self.check_cursor_caller_in_txn(ctx, session, txn, name)?;
+                txn.check_cursor_catalog_view(name)?;
                 self.recheck_held_cursor_before_motion(ctx, session, txn, name)?;
                 let moved = txn.move_cursor(name, *direction)?;
                 Ok(crate::sql::SqlOutcome::Move(moved))
@@ -14139,6 +14155,9 @@ impl EngineCore {
         if txn.cursor_id(name) != Some(expected_id) {
             return Err(crate::sql::allowlist::SqlSurfaceError::invalid_cursor_name());
         }
+        // 中断 portal の再開も `FETCH` と同じ版照合を通す（宣言の後に DDL が入った個体は `0A000`）。
+        self.check_cursor_caller_in_txn(ctx, session, txn, name)?;
+        txn.check_cursor_catalog_view(name)?;
         self.recheck_held_cursor_before_motion(ctx, session, txn, name)
     }
 
@@ -14279,6 +14298,9 @@ impl EngineCore {
         };
         #[cfg(test)]
         declare_stage_hook::fire(declare_stage_hook::DeclareStage::Validated);
+        if !outside_txn && txn.has_ddl() {
+            txn_ddl::check_post_ddl_cursor_inner(session, &inner)?;
+        }
         let parsed = hits.recorded_names();
         txn.ensure_cursor_declarable(name)?;
         // 既存カーソルの保持量を差し引いた残容量を内側 SELECT の生成予算にする。
@@ -14816,7 +14838,6 @@ impl EngineCore {
                 None if overlaid => None,
                 None => src.map(PathSnap::Read),
             };
-            txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
             let refreshed = self.refresh_prepared_src_view(
                 session,
                 prepared,
@@ -14856,14 +14877,14 @@ impl EngineCore {
             };
             // Issue #3532: Bind と同じ USAGE の再検査（`describe_prepared_in_session` と同じ理由）。
             // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
-            if let Some(w) = Self::schema_usage_writer(txn)? {
-                // SCHEMA の USAGE の DDL だけの Tx は、共有 write txn の判定だけで通す（Issue #4040）。
-                self.recheck_prepared_schema_usage_writer(session, prepared, w)?;
+            if let Some(acl) = Self::acl_source_in_txn(txn) {
+                // 共有 write txn の判定だけで通す（確定済みとの AND にしない。Issue #4040・#4343）。
+                self.recheck_prepared_schema_usage_acl(session, prepared, acl)?;
                 self.require_prepared_read_privileges_src(
                     session,
                     prepared,
                     &prepared.dummy_parsed,
-                    crate::sql::privilege_gate::read::AclSource::Writer(w),
+                    acl,
                 )?;
             } else {
                 // 時点ごとに生存 → USAGE → 表の権限。`BEGIN` 時点でない入口は `src`（最新）を読み取り元にする。
@@ -15194,8 +15215,14 @@ impl EngineCore {
                 )
             }
         };
-        let metas = self
-            .describe_parsed_in_session_src(
+        // matview の葉は、本文を導出せず解析時に束縛した定義の列を使う（`view_body_output_names` と同じ。
+        // writer ゲート `describe_parsed_in_session_src` の対象は広げない）。
+        let metas = if let (Some(_), crate::sql::allowlist::Statement::MaterializedView(v)) =
+            (writer, &statement)
+        {
+            crate::sql::matview::describe_columns(v)
+        } else {
+            self.describe_parsed_in_session_src(
                 session,
                 &ParsedSql::Statement(statement),
                 &crate::sql::parser::LiteralSkip::NONE,
@@ -15205,7 +15232,8 @@ impl EngineCore {
                 None,
                 writer,
             )?
-            .ok_or_else(invalid_body)?;
+            .ok_or_else(invalid_body)?
+        };
         let mut columns: Vec<ViewColumn> = metas
             .into_iter()
             .map(|m| match m {
@@ -15323,18 +15351,26 @@ impl EngineCore {
         Ok(match crate::sql::view::body_output(lookup, kind)? {
             crate::sql::view::BodyOutput::Names(names) => names,
             crate::sql::view::BodyOutput::Statement(body) => {
-                let metas = self
-                    .describe_parsed_in_session_src(
-                        session,
-                        &ParsedSql::Statement(*body),
-                        &crate::sql::parser::LiteralSkip::NONE,
-                        &[],
-                        &crate::result_limits::ResultLimits::default(),
-                        None,
-                        None,
-                        writer,
-                    )?
-                    .ok_or_else(invalid_body)?;
+                // matview の葉は、本文を導出せず解析時に束縛した定義の列を返す（`lookup` が write txn なら
+                // その内容）。writer ゲート（`describe_parsed_in_session_src`）の対象は広げない。
+                let metas =
+                    if let (Some(_), crate::sql::allowlist::Statement::MaterializedView(v)) =
+                        (writer, body.as_ref())
+                    {
+                        crate::sql::matview::describe_columns(v)
+                    } else {
+                        self.describe_parsed_in_session_src(
+                            session,
+                            &ParsedSql::Statement(*body),
+                            &crate::sql::parser::LiteralSkip::NONE,
+                            &[],
+                            &crate::result_limits::ResultLimits::default(),
+                            None,
+                            None,
+                            writer,
+                        )?
+                        .ok_or_else(invalid_body)?
+                    };
                 metas
                     .into_iter()
                     .map(|m| match m {
@@ -21750,6 +21786,13 @@ impl EngineCore {
                     !crate::sql::temp_catalog::tokens_reference_temp(&t, session.temp_tables())
                 });
                 if let Err(e) = txn_ddl::check_post_ddl_copy(txn, is_persistent) {
+                    // 閉じる形でも、権限を失った主体の拒否は基準と同じ `42501` にそろえる（成功・他のエラーは捨てて `e`）。
+                    let e = if is_persistent {
+                        self.copy_privilege_denied_before_closed_form(ctx, session, txn, sql)
+                            .unwrap_or(e)
+                    } else {
+                        e
+                    };
                     txn.fail();
                     return Err(e);
                 }
@@ -21829,6 +21872,30 @@ impl EngineCore {
             .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
     }
 
+    /// 閉じる形の `COPY` の権限だけを write txn で先に判定する。
+    /// - 戻り値: 権限なし（`42501`）のときだけ `Some`。成功・他のエラー・判定不能は `None`（呼び出し元は固定文言の `0A000` を返す）
+    /// - 前提: `check_post_ddl_copy` が拒否した永続の宛先。ACL の対象の主体で write txn がある場合に限る
+    fn copy_privilege_denied_before_closed_form<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        sql: &str,
+    ) -> Option<crate::sql::allowlist::SqlSurfaceError> {
+        txn_ddl::acl_source_for_txn(txn)?;
+        let _scope = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter(
+            &self.storage,
+            txn,
+            session,
+            sql,
+        )
+        .ok()?;
+        // 権限の事前判定だけを行う（`Ok` は拒否に当たらないので `None`。副作用なし）。
+        self.begin_copy_active_stepped(ctx, session, txn, sql, None, CopyStop::AfterPrivilegeCheck)
+            .err()
+            .filter(|e| e.wire_code() == "42501")
+    }
+
     fn begin_copy_active<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -21837,10 +21904,30 @@ impl EngineCore {
         sql: &str,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
     ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
+        match self.begin_copy_active_stepped(ctx, session, txn, sql, pin, CopyStop::Never)? {
+            CopyStep::Plan(plan) => Ok(plan),
+            // `CopyStop::Never` では到達しない。万一でも通さず拒否する（fail-closed）。
+            CopyStep::PrivilegesChecked => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+                detail: "copy stopped before planning".to_string(),
+            }),
+        }
+    }
+
+    /// [`Self::begin_copy_active`] の本体。`stop` が `AfterPrivilegeCheck` なら権限判定の直後で
+    /// [`CopyStep::PrivilegesChecked`] を返して止める。
+    fn begin_copy_active_stepped<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        sql: &str,
+        pin: Option<&[(usize, crate::sql::lexer::Token)]>,
+        stop: CopyStop,
+    ) -> Result<CopyStep, crate::sql::allowlist::SqlSurfaceError> {
         // `COPY (...) TO STDOUT` も明示トランザクションの文として読んだ基底表を記録する
         // （SQL-38・Issue #2404。[`Self::execute_in_active_txn`] と同じ区間）。
         let read_scope = txn.read_set_scope();
-        let result = self.begin_copy_active_inner(ctx, session, txn, sql, pin);
+        let result = self.begin_copy_active_inner(ctx, session, txn, sql, pin, stop);
         if let Some(scope) = read_scope {
             txn.absorb_read_set(scope.finish());
         }
@@ -21876,7 +21963,8 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         sql: &str,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
-    ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
+        stop: CopyStop,
+    ) -> Result<CopyStep, crate::sql::allowlist::SqlSurfaceError> {
         // 明示 Tx の途中（writer 取得前）は `COPY TO` の検証・実行と同じ `BEGIN` 時点のスナップショットで
         // 安全弁を判定する（最新カタログだと BEGIN 後の DROP・RENAME で SCHEMA を飛ばし public 側へ向く）。
         {
@@ -21891,7 +21979,7 @@ impl EngineCore {
             )?;
         }
         if let Some(plan) = self.begin_copy_temp(ctx, session, Some(&mut *txn), sql)? {
-            return Ok(plan);
+            return Ok(CopyStep::Plan(plan));
         }
         let resolver =
             self.schema_resolver_for_src(ctx, session, Self::schema_resolve_writer(txn)?);
@@ -21998,11 +22086,15 @@ impl EngineCore {
             &stmt,
             &copy_tokens,
             // 結線済みの `RENAME TO` を積んだ Tx は write txn を読む（改名後の ACL・所有者。Issue #3782）。
-            match txn_ddl::acl_writer_for(txn) {
-                Some(w) => crate::sql::privilege_gate::read::AclSource::Writer(w),
+            match txn_ddl::acl_source_for_txn(txn) {
+                Some(src) => src,
                 None => acl_snap.into(),
             },
         )?;
+        // 権限の事前判定はここで止める（副作用なし。呼び出し元は固定文言の拒否を返す）。
+        if stop == CopyStop::AfterPrivilegeCheck {
+            return Ok(CopyStep::PrivilegesChecked);
+        }
         // Issue #1934・SQL-38 (3): 読み取り専用 Tx の `COPY FROM` は CopyInResponse の前に拒否する
         // （クライアントからデータを受け取らない。呼び出し元が `Failed` へ遷移させる）。
         if matches!(stmt, crate::sql::allowlist::CopyStatement::From(_))
@@ -22023,12 +22115,20 @@ impl EngineCore {
                 crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
                     let schema = table_schema_in(snap, v.inner.table_name())?;
                     let result = self.run_copy_to_scan(snap, ctx, session, &schema, v)?;
-                    return Ok(CopyPlan::To(v.format, result, v.options.clone()));
+                    return Ok(CopyStep::Plan(CopyPlan::To(
+                        v.format,
+                        result,
+                        v.options.clone(),
+                    )));
                 }
                 crate::sql::transaction::TxnReadSource::Writer(write_txn) => {
                     let schema = table_schema_in(write_txn, v.inner.table_name())?;
                     let result = self.run_copy_to_scan(write_txn, ctx, session, &schema, v)?;
-                    return Ok(CopyPlan::To(v.format, result, v.options.clone()));
+                    return Ok(CopyStep::Plan(CopyPlan::To(
+                        v.format,
+                        result,
+                        v.options.clone(),
+                    )));
                 }
                 crate::sql::transaction::TxnReadSource::Committed => {}
             }
@@ -22059,6 +22159,7 @@ impl EngineCore {
             defer_override,
             schema_txn,
         )
+        .map(CopyStep::Plan)
     }
 
     /// 表に BEFORE ROW INSERT トリガがあるか（COPY の NOT NULL 検査の遅延判定）。読めなければ偽（fail-closed）。

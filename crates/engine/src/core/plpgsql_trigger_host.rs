@@ -645,6 +645,25 @@ impl EngineCore {
 }
 
 impl CorePlHost<'_, '_> {
+    /// 解析がビュー・matview の定義を返した本体の 1 文の形の判定（DDL 済みの Tx）。本体の実行器が受け付ける
+    /// 読み取り（`Select`・`Aggregate`・`Scan`）は最上位と同じ判定を通し、ビュー書き込みは書き込み側の判定
+    /// （`check_trigger_view_write`）に任せる。それ以外は固定文言の `0A000` で閉じる（fail-closed）。
+    fn check_body_view_read_shape(&self, parsed: &ParsedSql) -> Result<(), SqlSurfaceError> {
+        match parsed {
+            ParsedSql::ViewInsert(_) | ParsedSql::ViewUpdate(_) | ParsedSql::ViewDelete(_) => {
+                Ok(())
+            }
+            ParsedSql::Statement(
+                Statement::Select(_) | Statement::Aggregate(_) | Statement::Scan(_),
+            ) if crate::sql::txn_overlay::body_view_reads_allowed(&self.core.storage) => {
+                super::txn_ddl::check_view_read_shape(self.session, parsed, &|name| {
+                    self.core.is_view_overlaid(name)
+                })
+            }
+            _ => Err(crate::catalog::view_read_after_ddl_unsupported()),
+        }
+    }
+
     /// トリガ発火文脈（[`HostTxn::Trigger`]）の 1 文の実行。許可リスト解析（権限ゲートは派生セッションの
     /// ロールで効く）→ 共通ゲート（文種・`USING OPERATION_ID`／`PARTITIONED`・揮発性）→ 本モジュールの
     /// 許可リストの順で、許可した形以外は固定文言の `0A000`（既存の `execute_in_active_txn` へ流さない）。
@@ -672,20 +691,31 @@ impl CorePlHost<'_, '_> {
                     .schema_resolver_for_src(self.ctx, self.session, Some(handle.write_txn()));
             // 発火文脈には `BEGIN` 時点のスナップショットが無い。解析中の表の解決は、外側の文が張った重ね見（同じ Tx の
             // DDL 済みの形。Issue #3719）があればそれを、無ければ確定済みのカタログを読む。
-            self.core.parse_tokens_gated(
-                tokens,
-                self.session,
-                self.ctx.tenant_id(),
-                Some(&resolver),
-                Some(crate::core::PathSnap::Writer(handle.write_txn())),
-                // 発火元の共有 write txn への点照会（外側の文が DDL 済みの Tx の重ね見を張っている場合の名前解決用。
-                // Issue #3633）。
-                Some(handle),
-                // 発火元の write txn は外側の Tx の未確定の改名を含む。ACL・列の形も同じ源で判定する
-                // （確定済みカタログの旧列名の ACL を新しい列へ効かせない）。改名の無い Tx・自動コミットでは
-                // write txn は確定済みカタログと同じ内容を見るため挙動は変わらない。
-                Some(handle.write_txn()),
-            )?
+            // 解析の区間だけビュー・matview の定義を write txn から読む（重ね見が無い区間では開かず従来どおり）。
+            let (parsed, expanded) =
+                crate::sql::txn_overlay::with_view_reads(&self.core.storage, || {
+                    self.core.parse_tokens_gated(
+                        tokens,
+                        self.session,
+                        self.ctx.tenant_id(),
+                        Some(&resolver),
+                        Some(crate::core::PathSnap::Writer(handle.write_txn())),
+                        // 発火元の共有 write txn への点照会（外側の文が DDL 済みの Tx の重ね見を張っている場合の名前解決用。
+                        // Issue #3633）。
+                        Some(handle),
+                        // 発火元の write txn は外側の Tx の未確定の改名を含む。ACL・列の形も同じ源で判定する
+                        // （確定済みカタログの旧列名の ACL を新しい列へ効かせない）。改名の無い Tx・自動コミットでは
+                        // write txn は確定済みカタログと同じ内容を見るため挙動は変わらない。
+                        Some(crate::sql::privilege_gate::read::AclSource::Writer(
+                            handle.write_txn(),
+                        )),
+                    )
+                });
+            let parsed = parsed?;
+            if expanded {
+                self.check_body_view_read_shape(&parsed)?;
+            }
+            parsed
         };
         let writes = self.gate_parsed(&parsed)?;
         // UPDATE の WHERE 内のサブクエリは本体の UPDATE では拒否するため、束縛・実行の前に判定しておく。

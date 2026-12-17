@@ -303,7 +303,7 @@ fn rewind_around_view_creation_and_rollback_to() {
     assert!(again.contains("rows_affected: 2"), "{again}");
 }
 
-// tracked: #3534, #4332
+// tracked: #3534
 #[test]
 fn forms_that_stay_rejected_with_view_source() {
     let cases: &[(&str, &str, &str)] = &[
@@ -316,16 +316,6 @@ fn forms_that_stay_rejected_with_view_source() {
             "aliased-view",
             "CREATE VIEW v (id, body) AS SELECT id, body FROM u",
             "DELETE FROM t USING v WHERE t.id = v.id",
-        ),
-        (
-            "explain-update-from",
-            VIEW,
-            "EXPLAIN UPDATE t SET body = v.body FROM v WHERE t.id = v.id",
-        ),
-        (
-            "explain-delete-using",
-            VIEW,
-            "EXPLAIN DELETE FROM t USING v WHERE t.id = v.id",
         ),
     ];
     for (label, view, sql) in cases {

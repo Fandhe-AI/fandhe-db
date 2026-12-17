@@ -542,9 +542,11 @@ fn other_tenants_neither_change_nor_leak_into_describe_or_execute() {
     assert_eq!(before, after);
 }
 
-// tracked: #4333
+/// INSTEAD OF トリガを持つビューへの書き込みは、拡張クエリの全段でオラクルと一致する。
+/// `RETURNING` つきは、オラクルと同じ固定文言の `0A000`。
+// tracked: #3534
 #[test]
-fn instead_of_triggers_stay_rejected_in_every_extended_entry() {
+fn instead_of_triggers_match_the_oracle_in_every_extended_entry() {
     let extra = [
         "CREATE SCHEMA s",
         "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
@@ -554,23 +556,32 @@ fn instead_of_triggers_stay_rejected_in_every_extended_entry() {
         "CREATE TRIGGER g_d INSTEAD OF DELETE ON s.v FOR EACH ROW EXECUTE FUNCTION f_io()",
         "CREATE TRIGGER g_u INSTEAD OF UPDATE ON s.v FOR EACH ROW EXECUTE FUNCTION f_io()",
     ];
+    let mut both = extra.to_vec();
+    both.push(ADD_COLUMN[0]);
     let w = built("i3975", &extra);
-    for stmt in [
-        "INSERT INTO s.v (id, body) VALUES (1, 'a')",
-        "INSERT INTO s.v (id, body) VALUES (1, 'a') RETURNING id",
-        "UPDATE s.v SET body = 'x' WHERE id = 1",
-        "DELETE FROM s.v WHERE id = 1 RETURNING id",
+    let o = built("i3975-b", &both);
+    for (stmt, accepted) in [
+        ("INSERT INTO s.v (id, body) VALUES (1, 'a')", true),
+        (
+            "INSERT INTO s.v (id, body) VALUES (1, 'a') RETURNING id",
+            false,
+        ),
+        ("UPDATE s.v SET body = 'x' WHERE id = 1", true),
+        ("DELETE FROM s.v WHERE id = 1", true),
+        ("DELETE FROM s.v WHERE id = 1 RETURNING id", false),
     ] {
         let x = format!("x:{stmt}");
         let out = script_x(&w, "alice", &mut operator("alice"), &[ADD_COLUMN[0], &x]);
-        assert!(out[2].contains("describe(S) 0A000"), "{stmt}: {}", out[2]);
-        assert!(out[2].contains(FIXED), "{stmt}: {}", out[2]);
+        let base = script_x(&o, "alice", &mut operator("alice"), &[&x]);
+        assert_eq!(out[2], base[1], "{stmt}");
+        assert_eq!(accepted, !out[2].contains("0A000"), "{stmt}: {}", out[2]);
         assert!(!out[2].contains("s.v") && !out[2].contains("g_"), "{stmt}");
         assert_eq!(read(&w, "alice", "SELECT id FROM s.t"), "ROWS []", "{stmt}");
     }
 }
 
-// tracked: #4333
+// tracked: #4335, #4338
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_ddl_keeps_extended_view_writes_closed() {
     for (label, ddls) in [

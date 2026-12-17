@@ -897,12 +897,17 @@ fn acl_world(label: &str, target: Target) -> (EngineCore, crate::temp_db::Cleanu
 /// `acl_subject_stays_rejected_with_a_fixed_message` が文ごと・段ごとに集める、世界ごとの `to_string()` の記録。
 type AclDump = Vec<(usize, Stage, Vec<(Target, String)>)>;
 
-/// ACL の対象（束縛済みで所有者相当でない）は DDL 済みの Tx の拡張クエリが固定文言の `0A000`（#3533 の残件。Issue #3818）。
-/// Parse・Describe(S)・Bind・Describe(P)・Execute の各段と SELECT・INSERT・UPDATE・COPY の形を表駆動で流し、対象が付与済み・
-/// 付与なし（・Parse は存在しない）の世界の `to_string()` が完全一致すること、文言が固定であることを確かめる。
-// tracked: #4343
+/// `acl_statements` の `COPY` の添字と、その Execute の段が DDL 済みの Tx で返す固定文言。
+const COPY_STMT: usize = 3;
+const COPY_EXECUTE_AFTER_DDL: &str = "0A000|not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
+
+/// ACL の対象（束縛済みで所有者相当でない）の拡張クエリも、DDL 済みの Tx で基準（同じ DDL を確定させた世界の Tx）と同じ結果になる
+/// （Issue #4343）。Parse・Describe(S)・Bind・Describe(P)・Execute の各段と SELECT・INSERT・UPDATE・COPY の形を表駆動で流し、
+/// 対象が付与済み・付与なし（・Parse は存在しない）の世界の `to_string()` が基準と完全一致すること、固定文言の `0A000` に
+/// ならないことを確かめる。
+// intentional: docs/design/explicit-transaction.md
 #[test]
-fn acl_subject_stays_rejected_with_a_fixed_message() {
+fn acl_subject_matches_the_oracle_after_ddl() {
     let mut dump: AclDump = Vec::new();
     for (si, _) in acl_statements("tc").iter().enumerate() {
         for stage in STAGES {
@@ -923,44 +928,55 @@ fn acl_subject_stays_rejected_with_a_fixed_message() {
                 tx(&core, "alice", &mut owner, &mut t, CT).expect("ddl");
                 let r = acl_stage(&core, &mut owner, &mut subject, &mut t, &sql, stage);
                 let _ = tx(&core, "alice", &mut owner, &mut t, "ROLLBACK");
-                if matches!(stage, Stage::Parse) && !matches!(target, Target::Granted) {
-                    // 基準: DDL を積まない Tx の Parse も同じ SQLSTATE・文言（DDL 済みの Tx が判定を変えない）。
-                    let mut t2 = core.new_session_transaction();
-                    let _ = tx(&core, "alice", &mut owner, &mut t2, "BEGIN");
-                    let base = acl_stage(&core, &mut owner, &mut subject, &mut t2, &sql, stage);
-                    let _ = tx(&core, "alice", &mut owner, &mut t2, "ROLLBACK");
-                    assert_eq!(base, r, "stmt {si} {target:?} oracle");
+                // 基準: 同じ DDL を確定させた世界の Tx（DDL を積まない）。
+                let (core2, _g2, name2) = acl_world(
+                    &format!("sql3744-acl-base-{si}-{stage:?}-{target:?}"),
+                    target,
+                );
+                let sql2 = acl_statements(&name2)[si].clone();
+                let mut owner2 = principal(Who::RoleDdl, "alice");
+                let mut subject2 = SessionState::default();
+                assert!(subject2.bind_resolution_tenant("alice"));
+                subject2.bind_role_ids(2, 2);
+                auto(&core2, "alice", &mut owner2, CT);
+                let mut t2 = core2.new_session_transaction();
+                let _ = tx(&core2, "alice", &mut owner2, &mut t2, "BEGIN");
+                let base = acl_stage(&core2, &mut owner2, &mut subject2, &mut t2, &sql2, stage);
+                let _ = tx(&core2, "alice", &mut owner2, &mut t2, "ROLLBACK");
+                if si == COPY_STMT && matches!(stage, Stage::Execute) {
+                    // `COPY` を通常の Execute の入口へ流す形は、DDL 済みの Tx では主体に依らない固定文言の `0A000` で閉じ
+                    // （所有者相当も同じ）、基準では拡張クエリ未対応の `0A000`。どちらも閉じている。
+                    assert_eq!(r, COPY_EXECUTE_AFTER_DDL, "{target:?}");
+                } else {
+                    assert_eq!(base, r, "stmt {si} {stage:?} {target:?} oracle");
                 }
                 seen.push((target, r));
             }
             dump.push((si, stage, seen));
         }
     }
-    let denied = "0A000|not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
-    for (k, (stmt, stage, seen)) in dump.iter().enumerate() {
-        let want: Vec<(Target, &str)> = match stage {
-            // Parse は ACL → 解決の順で判定するため、付与なし・存在しないは DDL を積まない Tx と同じ `42501`・`42P01`。
-            // 付与済み（ACL を通る）だけが固定文言の `0A000`。
-            Stage::Parse => vec![
-                (Target::Granted, denied),
-                (Target::Ungranted, "42501|permission denied for relation"),
-                (Target::Absent, "42P01|undefined table: tc"),
-            ],
-            // Describe(Portal) は Bind が作った portal の列情報だけを返す段で、拒否の関門は Parse・Bind・Execute。
-            Stage::DescribePortal => vec![(Target::Granted, "ok"), (Target::Ungranted, "ok")],
-            _ => vec![(Target::Granted, denied), (Target::Ungranted, denied)],
-        };
-        assert_eq!(seen.len(), want.len(), "{k}");
-        for ((t, got), (wt, w)) in seen.iter().zip(want) {
-            assert_eq!(
-                (format!("{t:?}"), got.as_str()),
-                (format!("{wt:?}"), w),
-                "stmt {stmt} {stage:?}"
+    for (stmt, stage, seen) in &dump {
+        for (t, got) in seen {
+            let copy_execute = *stmt == COPY_STMT && matches!(stage, Stage::Execute);
+            assert!(
+                copy_execute || !got.starts_with("0A000"),
+                "stmt {stmt} {stage:?} {t:?}: {got}"
             );
         }
-        // 固定文言に対象の名前（`tc`）を含まない。
-        if seen.iter().any(|(_, g)| g == denied) {
-            assert!(!denied.contains("tc"));
+        // 付与なし・存在しないは DDL を積まない Tx と同じ `42501`・`42P01`（Parse）。名前を含まない `42501` の文言は固定。
+        if matches!(stage, Stage::Parse) {
+            let want = [
+                (Target::Granted, "ok"),
+                (Target::Ungranted, "42501|permission denied for relation"),
+                (Target::Absent, "42P01|undefined table: tc"),
+            ];
+            for ((t, got), (wt, w)) in seen.iter().zip(want) {
+                assert_eq!(
+                    (format!("{t:?}"), got.as_str()),
+                    (format!("{wt:?}"), w),
+                    "stmt {stmt} {stage:?}"
+                );
+            }
         }
     }
 }

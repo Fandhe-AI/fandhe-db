@@ -298,34 +298,40 @@ fn recreated_objects_start_fresh_with_absolute_values() {
     assert_eq!(stacked[8], "ok SELECT 0 []");
 }
 
-/// 作り直し（表）の後の、カタログを読む形の `CREATE VIEW`（列別名・`WITH CHECK OPTION`・`OR REPLACE`）は
-/// 固定文言の `0A000` で閉じ、対象の名前の有無・名前に依らず同じ文言（名前を含まない）。素の `CREATE VIEW` は受理する。
+/// 作り直し（表）の後の、カタログを読む形の `CREATE VIEW`（列別名・`WITH CHECK OPTION`・`OR REPLACE`）は受理し、
+/// 同じ DDL を先に確定させた世界と結果・SQLSTATE が一致する（Issue #4334）。作り直し後の本文・別名は旧定義の列を見ない。
 #[test]
-// tracked: #4334
-fn catalog_reading_create_view_after_a_recreate_is_closed_with_a_fixed_message() {
+fn catalog_reading_create_view_after_a_recreate_matches_the_oracle() {
     let ddl = [
         "DROP TABLE t",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
     ];
-    let w = Worlds::new("sql3784-cv", SETUP, &[]);
+    let w = Worlds::new("sql3784-cv", SETUP, &ddl);
     let run = |q: &str| w.stacked_run(&mut ddl_session(), &ddl, &[q]).remove(0);
-    for (existing, fresh) in [
-        (
-            "CREATE VIEW vw (k) AS SELECT id FROM b",
-            "CREATE VIEW fresh (k) AS SELECT id FROM b",
-        ),
-        (
-            "CREATE OR REPLACE VIEW vw AS SELECT id FROM b",
-            "CREATE OR REPLACE VIEW fresh AS SELECT id FROM b",
-        ),
-    ] {
-        let (e, f) = (run(existing), run(fresh));
-        assert!(e.starts_with("0A000"), "{e}");
-        assert_eq!(e, f);
-        assert!(!e.contains("vw") && !e.contains("fresh"), "{e}");
+    let oracle = |q: &str| w.oracle_run(&mut ddl_session(), &[q]).remove(0);
+    let forms = [
+        "CREATE VIEW fresh (k) AS SELECT id FROM b",
+        "CREATE OR REPLACE VIEW fresh AS SELECT id FROM b",
+        "CREATE VIEW fresh2 (k, j) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 (k) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 (k, j, z) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 (k, k) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 AS SELECT id, v FROM t WITH CHECK OPTION",
+        "CREATE OR REPLACE VIEW fresh2 (k) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 AS SELECT id FROM t WHERE v > 0 WITH CHECK OPTION",
+        "CREATE VIEW fresh2 (w) AS SELECT w FROM t",
+    ];
+    for q in forms {
+        let (got, want) = (run(q), oracle(q));
+        assert_eq!(got, want, "{q}");
+        assert!(!got.contains("after DDL"), "{q}: {got}");
     }
     assert_eq!(
-        run("CREATE VIEW fresh AS SELECT id FROM b"),
+        run("CREATE VIEW fresh (k) AS SELECT id FROM b"),
+        "ok CreateView"
+    );
+    assert_eq!(
+        run("CREATE VIEW fresh2 (k, j) AS SELECT id, v FROM t"),
         "ok CreateView"
     );
 }

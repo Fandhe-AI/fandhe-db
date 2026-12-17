@@ -197,6 +197,7 @@ struct Frame {
 
 /// `targets` の依存を推移的に列挙する。読み取りのみで何も書かない。根が存在しなければ
 /// 種類ごとの `*NotFound`（種類不一致の `42809` は既存 DROP 経路の判定に委ねる）。
+#[cfg(test)]
 pub(crate) fn enumerate_drop_dependents_in_txn(
     write_txn: &redb::WriteTransaction,
     targets: &[DropTarget],
@@ -207,7 +208,7 @@ pub(crate) fn enumerate_drop_dependents_in_txn(
 /// [`enumerate_drop_dependents_in_txn`] の本体。`interruptible` が真なら、ビューの読み込み（`drop_closure_load`）と
 /// 走査の各ノード（`drop_closure_walk`。ノードごとにカタログ全体を走査するため）で文の期限・切断検出を確認し、
 /// 中断なら `CatalogError::Interrupted` を返す（Issue #3707。共有 write txn の `DROP TABLE ... CASCADE`・
-/// `DROP SCHEMA ... CASCADE` が使う。他の入口は偽で従来どおり中断しない）。
+/// `DROP SCHEMA ... CASCADE`・`DROP VIEW ... CASCADE` が使う。他の入口は偽で従来どおり中断しない）。
 pub(crate) fn enumerate_drop_dependents_with(
     write_txn: &redb::WriteTransaction,
     targets: &[DropTarget],
