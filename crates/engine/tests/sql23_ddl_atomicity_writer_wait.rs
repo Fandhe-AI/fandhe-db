@@ -96,6 +96,12 @@ fn snapshot(path: &std::path::Path) -> Snapshot {
             if name == "oid_ledger_scope" {
                 continue;
             }
+            // 変更ログのオラクルでは、上の払い出し状態の commit も 1 件の記録を足す（再オープンした core の最初の
+            // 書き込みごとに先取りが走る）。記録の中身は各 commit ごとにオラクルが実差分と突き合わせる。
+            #[cfg(feature = "change-log-oracle")]
+            if name == "change_log" {
+                continue;
+            }
             let len = rt
                 .open_untyped_table(h)
                 .expect("untyped")
