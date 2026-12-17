@@ -1,7 +1,7 @@
 //! 持ち越したカーソル（`WITH HOLD`）の `FETCH`／`MOVE` ごとの D4 再検査の結合テスト
 //! （WIRE-27・RLS-7・SQL-40。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4402）」）。
 //!
-//! 受理は `accept_with_hold_cursors_for_tests` で開けた engine だけで通る（本番では閉じている）。
+//! 既定の engine で受理する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -96,8 +96,7 @@ impl<'e> Conn<'e> {
 fn new_core() -> (EngineCore, CleanupGuard) {
     let path = unique_db_path("sql-cursor-with-hold-recheck");
     let storage = Storage::open(&path).expect("open storage");
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .accept_with_hold_cursors_for_tests();
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
     (core, CleanupGuard(path))
 }
 
@@ -209,6 +208,23 @@ fn role_mismatch_is_34000_same_as_absent_and_keeps_cursor() {
     assert_eq!(r.code(MOVE_A), "34000");
     r.ok("RESET ROLE");
     assert_eq!(r.rows(FETCH_A), 1);
+}
+
+#[test]
+fn close_by_other_role_is_34000_and_keeps_cursor() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut op = Conn::admin(&engine, "alice");
+    op.ok("GRANT rb TO ra");
+    op.ok("GRANT SELECT ON tb TO rb");
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(&mut r, DECL_TB);
+    r.ok("SET ROLE rb");
+    assert_eq!(r.code("CLOSE hc_recheck_a"), "34000");
+    r.ok("RESET ROLE");
+    assert_eq!(r.rows(FETCH_A), 1);
+    r.ok("CLOSE hc_recheck_a");
+    assert_eq!(r.code(FETCH_A), "34000");
 }
 
 #[test]

@@ -40,10 +40,10 @@ fn world(tag: &str) -> (Arc<EngineCore>, Cleanup) {
     let _ = std::fs::remove_file(&path);
     let cleanup = Cleanup(path.clone());
     let storage = Storage::open(&path).expect("open storage");
-    let core = Arc::new(
-        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-            .accept_with_hold_cursors_for_tests(),
-    );
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
     let mut s = op_session();
     let c = ctx();
     let mut run = |sql: &str| {

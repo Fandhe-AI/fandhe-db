@@ -2903,7 +2903,6 @@ fn premise_bytes_are_charged_moved_and_released_with_the_cursor() {
 #[test]
 fn with_hold_declare_charges_premise_and_commit_does_not_recharge() {
     let (core, _cleanup) = core_with_tables("premise-declare");
-    let core = core.accept_with_hold_cursors_for_tests();
     let ctx = test_ctx();
     let mut s = SessionState::default();
     let mut txn = core.new_session_transaction();
@@ -2933,7 +2932,6 @@ fn with_hold_declare_charges_premise_and_commit_does_not_recharge() {
 #[test]
 fn with_hold_declare_over_fingerprint_limit_is_54000_and_creates_nothing() {
     let (core, _cleanup) = core_with_tables("premise-limit");
-    let core = core.accept_with_hold_cursors_for_tests();
     // 1 本の本文は 64 KiB 未満なので、50 KiB のビューを UNION ALL して定義の合計を指紋の上限（256 KiB）超へ積む。
     let lit = "x".repeat(50 * 1024);
     let count = crate::catalog::privilege::MAX_IDENTITY_BYTES / (50 * 1024) + 2;

@@ -317,8 +317,7 @@ fn duplicate_cursor_name_differs_from_pg17_by_design() {
     assert_eq!(err.wire_code(), "22000");
 }
 
-/// `WITH HOLD`（PG17 は受理）は `0A000`。`BINARY`（PG17 は受理）は意図した `0A000`。
-// tracked: #4408
+/// `BINARY`（PG17 は受理）は意図した `0A000`。
 // intentional: docs/design/sql-cursor.md
 #[test]
 fn forms_accepted_by_pg17_but_rejected_here_stay_fail_closed() {
@@ -326,26 +325,43 @@ fn forms_accepted_by_pg17_but_rejected_here_stay_fail_closed() {
     let _cleanup = CleanupGuard(path);
     let caller = ctx("tenant-a");
     seed_ids(&engine, &caller, &[1, 2, 3], "ja");
-    for (sql, code) in [
-        (
-            "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 10",
-            "0A000",
-        ),
-        (
-            "DECLARE c BINARY CURSOR FOR SELECT id FROM documents LIMIT 10",
-            "0A000",
-        ),
+    let sql = "DECLARE c BINARY CURSOR FOR SELECT id FROM documents LIMIT 10";
+    let mut session = SessionState::default();
+    let mut txn = engine.new_session_transaction();
+    engine
+        .execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    let err = engine
+        .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
+        .expect_err(sql);
+    assert_eq!(err.wire_code(), "0A000", "{sql}");
+}
+
+/// `WITH HOLD` は PG17 と同じく受理され、COMMIT の後も FETCH できる。
+#[test]
+fn with_hold_is_accepted_like_pg17() {
+    let (engine, path) = new_core();
+    let _cleanup = CleanupGuard(path);
+    let caller = ctx("tenant-a");
+    seed_ids(&engine, &caller, &[1, 2, 3], "ja");
+    let mut session = SessionState::default();
+    let mut txn = engine.new_session_transaction();
+    for sql in [
+        "BEGIN",
+        "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 10",
+        "COMMIT",
     ] {
-        let mut session = SessionState::default();
-        let mut txn = engine.new_session_transaction();
         engine
-            .execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
-            .expect("begin");
-        let err = engine
             .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
-            .expect_err(sql);
-        assert_eq!(err.wire_code(), code, "{sql}");
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
+    let outcome = engine
+        .execute_sql_in_txn(&caller, &mut session, &mut txn, "FETCH 2 FROM c")
+        .expect("fetch");
+    let SqlOutcome::Fetch(result) = outcome else {
+        panic!("expected Fetch outcome");
+    };
+    assert_eq!(result.rows.len(), 2);
 }
 
 /// 向き語・件数・カーソル名の区別（曖昧な形）の PostgreSQL 17.12（Debian 17.12-1.pgdg13+1）実測

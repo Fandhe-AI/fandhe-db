@@ -1,7 +1,7 @@
 //! `CLOSE ALL`（Tx 登録簿と held 登録簿の全閉鎖）の結合テスト（WIRE-27。設計記録:
 //! `docs/design/sql-cursor-with-hold.md` の「実装記録（#4406）」）。
 //!
-//! 受理は `accept_with_hold_cursors_for_tests` で開けた engine だけで通る（本番では閉じている）。
+//! 既定の engine で受理する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -89,15 +89,10 @@ impl<'e> Conn<'e> {
     }
 }
 
-fn new_core(open: bool) -> (EngineCore, CleanupGuard) {
+fn new_core() -> (EngineCore, CleanupGuard) {
     let path = unique_db_path("sql-cursor-close-all");
     let storage = Storage::open(&path).expect("open storage");
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
-    let core = if open {
-        core.accept_with_hold_cursors_for_tests()
-    } else {
-        core
-    };
     let mut op = Conn::operator(&core);
     op.ok("CREATE TABLE tb (n INTEGER)");
     for i in 1..=3 {
@@ -113,22 +108,22 @@ fn decl(name: &str, hold: bool) -> String {
     format!("DECLARE {name} SCROLL CURSOR{h} FOR SELECT n FROM tb LIMIT 100")
 }
 
-// tracked: #4408
 #[test]
-fn close_all_is_42601_on_the_default_engine() {
-    let (core, _g) = new_core(false);
+fn close_all_is_accepted_on_the_default_engine() {
+    let (core, _g) = new_core();
     let mut c = Conn::operator(&core);
-    assert_eq!(c.code("CLOSE ALL;"), "42601");
+    c.ok("CLOSE ALL;");
     assert_eq!(c.txn.status(), TransactionStatus::Idle);
     c.ok("BEGIN");
     c.ok(&decl("t", false));
-    assert_eq!(c.code("CLOSE ALL"), "42601");
-    assert_eq!(c.txn.status(), TransactionStatus::Failed);
+    c.ok("CLOSE ALL");
+    assert_eq!(c.txn.status(), TransactionStatus::InTransaction);
+    assert_eq!(c.code("FETCH 1 FROM t"), "34000");
 }
 
 #[test]
 fn close_all_closes_both_registries() {
-    let (core, _g) = new_core(true);
+    let (core, _g) = new_core();
     let mut c = Conn::operator(&core);
     c.ok(&decl("h1", true));
     c.ok("BEGIN");
@@ -148,7 +143,7 @@ fn close_all_closes_both_registries() {
 
 #[test]
 fn close_all_on_idle_closes_held_and_succeeds_when_empty() {
-    let (core, _g) = new_core(true);
+    let (core, _g) = new_core();
     let mut c = Conn::operator(&core);
     c.close_all();
     c.ok(&decl("h", true));
@@ -159,7 +154,7 @@ fn close_all_on_idle_closes_held_and_succeeds_when_empty() {
 
 #[test]
 fn close_all_releases_the_charge_for_new_declares() {
-    let (core, _g) = new_core(true);
+    let (core, _g) = new_core();
     let mut c = Conn::operator(&core);
     c.ok("BEGIN");
     for i in 0..8 {
@@ -179,7 +174,7 @@ fn close_all_releases_the_charge_for_new_declares() {
 
 #[test]
 fn close_all_is_not_undone_by_rollback() {
-    let (core, _g) = new_core(true);
+    let (core, _g) = new_core();
     let mut c = Conn::operator(&core);
     c.ok(&decl("h", true));
     c.ok("BEGIN");
@@ -197,7 +192,7 @@ fn close_all_is_not_undone_by_rollback() {
 
 #[test]
 fn close_all_ignores_role_of_the_held_cursor() {
-    let (core, _g) = new_core(true);
+    let (core, _g) = new_core();
     let mut op = Conn::operator(&core);
     for r in ["adm", "ra", "rb"] {
         op.ok(&format!("CREATE ROLE {r}"));
@@ -217,7 +212,7 @@ fn close_all_ignores_role_of_the_held_cursor() {
 
 #[test]
 fn close_all_in_failed_txn_is_25p02_and_keeps_held() {
-    let (core, _g) = new_core(true);
+    let (core, _g) = new_core();
     let mut c = Conn::operator(&core);
     c.ok(&decl("h", true));
     assert_eq!(c.rows("FETCH 1 FROM h"), 1);
@@ -238,7 +233,7 @@ fn close_all_in_failed_txn_is_25p02_and_keeps_held() {
 
 #[test]
 fn close_all_passes_search_path_gate_with_temp_table() {
-    let (core, _g) = new_core(true);
+    let (core, _g) = new_core();
     let mut c = Conn::operator(&core);
     c.ok("CREATE TEMP TABLE tt (a INTEGER)");
     c.ok(&decl("h", true));
@@ -250,7 +245,7 @@ fn close_all_passes_search_path_gate_with_temp_table() {
 
 #[test]
 fn quoted_all_reads_as_close_all() {
-    let (core, _g) = new_core(true);
+    let (core, _g) = new_core();
     let mut c = Conn::operator(&core);
     c.ok(&decl("h", true));
     c.ok("CLOSE \"ALL\"");
@@ -259,7 +254,7 @@ fn quoted_all_reads_as_close_all() {
 
 #[test]
 fn all_is_still_rejected_as_a_cursor_name() {
-    let (core, _g) = new_core(true);
+    let (core, _g) = new_core();
     let mut c = Conn::operator(&core);
     assert_eq!(
         c.code("DECLARE ALL CURSOR FOR SELECT n FROM tb LIMIT 1"),

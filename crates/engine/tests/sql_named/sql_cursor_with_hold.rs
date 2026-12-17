@@ -1,7 +1,7 @@
 //! `WITH HOLD` カーソルの 2 層の登録簿（Tx 登録簿・held 登録簿）と COMMIT 時の移動の結合テスト
 //! （WIRE-27・TASK-347・TASK-348。設計記録: `docs/design/sql-cursor-with-hold.md`）。
 //!
-//! 受理は `accept_with_hold_cursors_for_tests` で開けた engine だけで通る（本番では閉じている）。
+//! 既定の engine で受理する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -16,7 +16,7 @@ use temp_db::{unique_db_path, CleanupGuard};
 
 const SELECT_ALL: &str = "SELECT id FROM documents LIMIT 100";
 
-fn new_core(open: bool) -> (EngineCore, std::path::PathBuf) {
+fn new_core() -> (EngineCore, std::path::PathBuf) {
     use engine::catalog::{ColumnDef, ColumnType, TableSchema};
     let path = unique_db_path("sql-cursor-with-hold");
     let storage = Storage::open(&path).expect("open storage");
@@ -30,14 +30,7 @@ fn new_core(open: bool) -> (EngineCore, std::path::PathBuf) {
         ))
         .expect("create table");
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
-    (
-        if open {
-            core.accept_with_hold_cursors_for_tests()
-        } else {
-            core
-        },
-        path,
-    )
+    (core, path)
 }
 
 fn ctx(tenant: &str) -> PolicyContext {
@@ -101,7 +94,7 @@ impl<'e> Conn<'e> {
 
 #[test]
 fn held_cursor_survives_commit_with_position_and_scroll() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=5);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -123,7 +116,7 @@ fn held_cursor_survives_commit_with_position_and_scroll() {
 
 #[test]
 fn without_hold_and_default_cursors_vanish_at_commit() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=3);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -139,7 +132,7 @@ fn without_hold_and_default_cursors_vanish_at_commit() {
 
 #[test]
 fn declare_outside_txn_goes_to_held_registry() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=3);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -159,7 +152,7 @@ fn declare_outside_txn_goes_to_held_registry() {
 
 #[test]
 fn name_clash_with_held_cursor_inside_txn_is_22000() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=3);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -176,7 +169,7 @@ fn name_clash_with_held_cursor_inside_txn_is_22000() {
 
 #[test]
 fn held_cursor_is_usable_inside_later_txn_alongside_txn_cursors() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=4);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -199,7 +192,7 @@ fn held_cursor_is_usable_inside_later_txn_alongside_txn_cursors() {
 
 #[test]
 fn rollback_to_savepoint_closes_only_cursors_declared_after_it() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=5);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -230,7 +223,7 @@ fn rollback_to_savepoint_closes_only_cursors_declared_after_it() {
 
 #[test]
 fn rollback_keeps_held_cursors_and_drops_new_ones() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=5);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -252,7 +245,7 @@ fn rollback_keeps_held_cursors_and_drops_new_ones() {
 
 #[test]
 fn uncommitted_rows_are_carried_only_when_commit_succeeds() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=2);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -272,7 +265,7 @@ fn uncommitted_rows_are_carried_only_when_commit_succeeds() {
 
 #[test]
 fn failed_commit_does_not_carry_over_new_cursors_but_keeps_old_ones() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=3);
     let mut ddl = SessionState::default();
@@ -298,7 +291,7 @@ fn failed_commit_does_not_carry_over_new_cursors_but_keeps_old_ones() {
 
 #[test]
 fn implicit_transaction_commit_moves_held_cursors() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=2);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -315,7 +308,7 @@ fn implicit_transaction_commit_moves_held_cursors() {
 
 #[test]
 fn held_rows_stay_within_the_declaring_tenant_and_do_not_follow_later_writes() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=2);
     seed(&engine, &ctx("tenant-b"), 11..=13);
@@ -330,25 +323,53 @@ fn held_rows_stay_within_the_declaring_tenant_and_do_not_follow_later_writes() {
     assert_eq!(b.code("FETCH 1 FROM h"), "34000");
 }
 
-// tracked: #4408
 #[test]
-fn default_engine_rejects_with_hold_outside_and_inside_txn() {
-    let (engine, path) = new_core(false);
+fn default_engine_accepts_with_hold_outside_and_inside_txn() {
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=2);
     let mut c = Conn::new(&engine, "tenant-a");
-    let sql = format!("DECLARE h CURSOR WITH HOLD FOR {SELECT_ALL}");
-    assert_eq!(c.code(&sql), "0A000");
+    c.ok(&format!("DECLARE h CURSOR WITH HOLD FOR {SELECT_ALL}"));
     assert_eq!(c.txn.status(), TransactionStatus::Idle);
+    assert_eq!(c.fetch("FETCH ALL FROM h"), vec![1, 2]);
     c.ok("BEGIN");
-    assert_eq!(c.code(&sql), "0A000");
-    assert_eq!(c.txn.status(), TransactionStatus::Failed);
-    c.ok("ROLLBACK");
+    c.ok(&format!("DECLARE g CURSOR WITH HOLD FOR {SELECT_ALL}"));
+    c.ok("COMMIT");
+    assert_eq!(c.fetch("FETCH ALL FROM g"), vec![1, 2]);
+}
+
+/// 行ロック句つきの `WITH HOLD` は拒否され、カーソルを作らない（Tx の外・中とも）。
+// intentional: docs/design/sql-cursor-with-hold.md
+#[test]
+fn with_hold_with_row_lock_clause_is_rejected() {
+    let (engine, path) = new_core();
+    let _cleanup = CleanupGuard(path);
+    seed(&engine, &ctx("tenant-a"), 1..=2);
+    for lock in [
+        "FOR UPDATE",
+        "FOR SHARE",
+        "FOR NO KEY UPDATE",
+        "FOR KEY SHARE;",
+    ] {
+        let sql = format!("DECLARE h CURSOR WITH HOLD FOR {SELECT_ALL} {lock}");
+        let mut c = Conn::new(&engine, "tenant-a");
+        let outside = c.code(&sql);
+        assert!(
+            matches!(outside.as_str(), "42601" | "0A000"),
+            "{sql}: {outside}"
+        );
+        assert_eq!(c.code("FETCH ALL FROM h"), "34000", "{sql}");
+        c.ok("BEGIN");
+        let inside = c.code(&sql);
+        assert_eq!(inside, outside, "{sql}");
+        c.ok("ROLLBACK");
+        assert_eq!(c.code("FETCH ALL FROM h"), "34000", "{sql}");
+    }
 }
 
 // --- 本数・バイト数の上限は Tx 登録簿と held 登録簿の合算（#4400）-----------
 
-/// 1 行あたり約 3 MiB の `TEXT` を持つ 3 行（`LIMIT 3` で約 9 MiB）を投入した engine（受理は開ける）。
+/// 1 行あたり約 3 MiB の `TEXT` を持つ 3 行（`LIMIT 3` で約 9 MiB）を投入した engine。
 fn new_large_text_core() -> (EngineCore, std::path::PathBuf) {
     use engine::catalog::{ColumnDef, ColumnType, TableSchema};
     let path = unique_db_path("sql-cursor-with-hold-big");
@@ -379,8 +400,7 @@ fn new_large_text_core() -> (EngineCore, std::path::PathBuf) {
         )
         .expect("seed large row");
     }
-    let engine = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .accept_with_hold_cursors_for_tests();
+    let engine = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
     (engine, path)
 }
 
@@ -390,7 +410,7 @@ fn big_select(limit: u32) -> String {
 
 #[test]
 fn count_limit_is_shared_between_held_and_txn_registries() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=3);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -425,7 +445,7 @@ fn count_limit_is_shared_between_held_and_txn_registries() {
 
 #[test]
 fn commit_at_exact_count_limit_succeeds_and_does_not_recharge() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=3);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -505,7 +525,7 @@ fn commit_within_byte_budget_succeeds_without_recharge() {
 
 #[test]
 fn declare_54000_with_savepoint_recovers_and_carries_only_earlier_holds() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=3);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -540,7 +560,7 @@ fn declare_54000_with_savepoint_recovers_and_carries_only_earlier_holds() {
 
 #[test]
 fn declare_54000_without_savepoint_keeps_state_until_rollback() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=3);
     let mut c = Conn::new(&engine, "tenant-a");
@@ -566,7 +586,7 @@ fn declare_54000_without_savepoint_keeps_state_until_rollback() {
 
 #[test]
 fn psql_shaped_statements_with_trailing_semicolon() {
-    let (engine, path) = new_core(true);
+    let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     seed(&engine, &ctx("tenant-a"), 1..=5);
     let mut c = Conn::new(&engine, "tenant-a");

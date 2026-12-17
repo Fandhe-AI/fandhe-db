@@ -14,7 +14,7 @@
 
 ## 背景
 
-`DECLARE <name> CURSOR WITH HOLD FOR ...` は構文としては読めるが、固定文言の `0A000` で拒否している
+（ADR 起票時の状態。#4408 で開放済み）`DECLARE <name> CURSOR WITH HOLD FOR ...` は構文としては読めるが、固定文言の `0A000` で拒否していた
 （`sql::cursor::validate_declare_tokens`。判定順は [sql-cursor.md](sql-cursor.md) §4）。カーソルの実体
 （`sql::cursor::CursorRegistry`）は `sql::transaction::ActiveTxn` のフィールドで、トランザクションが終わると
 `ActiveTxn` ごと drop される。この構造のおかげで、次の 3 点が追加コードなしで成り立っている。
@@ -28,6 +28,8 @@
 可視性・解放の規則を決めておく必要がある。
 
 ## 現状（設計の根拠）
+
+この表は ADR 起票時の状態を示す。`WITH HOLD` の `0A000` と `CLOSE ALL` の拒否は #4408 で外した（実装記録を参照）。
 
 | 事項 | 現状 |
 | ---- | ---- |
@@ -830,7 +832,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 暗黙 Tx: 書き込みが最後の文以外にある複数文メッセージの `DECLARE` は暗黙の `Active` の中で走るため、`commit_implicit` も移動の対象にした。書き込みを含まない複数文は文ごとに `Idle` の経路を通る
 - 振り分け: `Active` の `FETCH`／`MOVE`／`CLOSE` は Tx 登録簿に名前があればそちら、無ければ held 登録簿を引く（`34000` を受けてから回さないので `55000`・`54000` を握りつぶさない）。`Idle` は held 登録簿だけ。Tx 外の `DECLARE ... WITH HOLD` は確定状態で行を確定して held 登録簿へ入れる
 - 本数・バイト数の上限の合算は #4400 で実装（次の節）
-- 受理の入口: 既定は `0A000`。開けるのは `#[doc(hidden)]` の `EngineCore::accept_with_hold_cursors_for_tests` だけで、インスタンス単位。SQL・wire・CLI・環境変数・feature からは開けない。本番での開放は #4408 で行い、この入口は取り除く
+- 受理の入口: 当時は `#[doc(hidden)]` の `EngineCore::accept_with_hold_cursors_for_tests` だけで開けた（既定は `0A000`）。#4408 で取り除いた
 - `cursor_id`・`cursor_columns`（wire の portal 束縛）は #4405 まで Tx 登録簿だけを見る。held 登録簿の個体への拡張クエリの `FETCH` は `34000` のまま（fail-closed）
 
 ## 実装記録（#4400: 本数・バイト数の上限の合算）
@@ -896,7 +898,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 ## 実装記録（#4406: `CLOSE ALL`）
 
 - 構造: `CursorStatement::CloseAll`（公開 enum への variant 追加。BREAKING CHANGE）・`validate_close_tokens(tokens, accept_close_all)`・`CursorRegistry::close_all`（本数と課金を 0 に戻す）・`SessionTransaction::close_all_cursors`（`Active` は両登録簿、`Idle` は held 登録簿。それ以外の状態は `internal_error` で閉じない）。タグは `SqlOutcome::CloseCursor` で件数は返さない
-- 受理の入口: `WITH HOLD` と同じ `with_hold_cursors_accepted`（試験用の入口 `accept_with_hold_cursors_for_tests`）で開く。既定は従来どおり `42601`。D3 が両者の同時の開放を定めているため新しいフラグは作らず、#4408 が入口を取り除けば同時に開く
+- 受理の入口: `WITH HOLD` と同じ `with_hold_cursors_accepted`（試験用の入口 `accept_with_hold_cursors_for_tests`）で開く。当時の既定は `42601`。D3 が両者の同時の開放を定めているため新しいフラグは作らず、#4408 が入口を取り除いて同時に開いた
 - ロールの照合も D4 の再検査も掛けない（ロールに関わらず全て閉じる）。`ROLLBACK`・`ROLLBACK TO` で戻らない
 - 優先順位の行 1〜4 は既存の parse 前の判定で効く（`Failed` は `25P02`・期限切れの最初の文は `54000`・文数と持続時間の上限）。カーソルは閉じない
 - Tx 文脈の無い入口（`dump_restore` の SQL 実行・HTTP の DDL）は `Close` と同じ固定の `34000`。登録簿が見えないため、成功を装わない
@@ -912,8 +914,16 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - Describe(Statement): 失敗済みの Tx の `FETCH` を、照会より前に `25P02` で拒否する（候補。直す箇所は D2 の未決事項）
 - 生きた portal が失敗済みの Tx に残る経路: Sync を挟まずに Bind した名前付き portal の後に、簡易クエリのエラーまたは期限切れで失敗した場合
 - 試験: `tests/wire_proto/wire27_with_hold_portal_binding.rs`（`failed_tx_*`・簡易クエリと拡張クエリの両方で `ROLLBACK` 後に同じ位置から再開）・`tests/wire27_with_hold_failed_describe_expiry.rs`（実時間に依存するため単独）
-- 受理は閉じたまま（試験は `accept_with_hold_cursors_for_tests`）
+- 受理は当時閉じたまま（#4408 で開放）
 - 対象外: PG17 の実測（#3341）、本番での受理の開放（#4408）、優先順位の結線（#4410）
+
+## 実装記録（#4408: 受理の開放）
+
+- 変更: 試験用の入口 `accept_with_hold_cursors_for_tests` とフラグ `with_hold_cursors_accepted` を取り除いた（BREAKING CHANGE）。`validate_declare_tokens`・`validate_close_tokens` は引数を持たず、`WITH HOLD` と `CLOSE ALL` を常に受理する。CLI・環境変数・feature で閉じ直す経路は作らない
+- 既定で受理する形: Tx の外・中の `DECLARE ... WITH HOLD`（末尾 `;` 付きの単独送信を含む）と COMMIT 後の `FETCH`、`CLOSE ALL`
+- 拒否のまま固定した形: `BINARY`（`0A000`。`WITH HOLD` との併用も）、一時表を含む宣言（`0A000`）、行ロック句つき（`42601`。`DECLARE` の内側は行ロックの解析対象外で、構造検証の段で拒否）。Tx 文脈の無い入口の `DECLARE` は `25P01`・`CLOSE ALL` は `34000` のまま
+- 試験: `tests/sql_named/sql_cursor_with_hold.rs`・`sql_cursor_close_all.rs`・`sql_cursor_pg17_parity.rs`・`sql_cursor.rs`、`sql/cursor.rs` の単体、`tests/wire_proto/wire15_cursor.rs`
+- 対象外: 応答の優先順位の結線と同じ Sync サイクルの portal の破棄（#4409・#4410）、常駐量の実測とプーラー向けの文書（#4411・#4412）、網羅試験・越境試験・PG17 の実測（#3341）、`DISCARD ALL`（#3545）
 
 ## 判断記録
 
