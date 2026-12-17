@@ -174,7 +174,8 @@ fn mixtures_are_accepted_and_unlisted_forms_stay_closed() {
         let r = step(&core, "alice", &mut a, &mut txn, "SELECT a FROM s.t");
         assert!(r.starts_with("rows"), "{ddls:?}: {r}");
     }
-    for stmt in ["DECLARE c CURSOR FOR SELECT a FROM t"] {
+    {
+        let stmt = "DECLARE c CURSOR FOR SELECT a FROM t";
         let (core, _g) = world("sql4154-unlisted", false);
         let mut a = owner(0);
         let mut txn = core.new_session_transaction();

@@ -54,6 +54,14 @@ fn serve() -> (std::net::SocketAddr, temp_db::CleanupGuard) {
             Some(owner_id),
             "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
         );
+        setup(
+            &core,
+            tenant,
+            Some(owner_id),
+            &format!(
+                "INSERT INTO s.t (id, body) VALUES (1, 'seed') USING OPERATION_ID 'seed-{tenant}'"
+            ),
+        );
     }
     // bob 側の付与は alice の応答に影響しない。
     setup(&core, "tenant-b", Some(3), "GRANT USAGE ON SCHEMA s TO rb");
@@ -158,4 +166,12 @@ fn data_modifying_cte_is_accepted_over_the_extended_protocol() {
     );
     assert_eq!(r.error, None, "{:?}", r.types);
     expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');
+    // 削除は取り消され、確定済みの行が残る。
+    let r = extended(&mut alice, "SELECT id FROM s.t");
+    assert_eq!(r.error, None, "{:?}", r.types);
+    assert!(
+        r.types.contains(&b'D'),
+        "row must survive ROLLBACK: {:?}",
+        r.types
+    );
 }

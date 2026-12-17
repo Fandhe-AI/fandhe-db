@@ -35,7 +35,8 @@ fn mixed_or_wider_ddl_is_accepted() {
 // tracked: #4347
 #[test]
 fn unsupported_forms_stay_closed() {
-    for sql in ["CREATE TABLE s.t2 AS SELECT a FROM s.t"] {
+    {
+        let sql = "CREATE TABLE s.t2 AS SELECT a FROM s.t";
         let (core, _g) = world("sql4039-unsup", false);
         let mut a = owner(0);
         let mut m = member(0);

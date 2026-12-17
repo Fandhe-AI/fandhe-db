@@ -70,7 +70,24 @@ const SINGLE: &[Mix] = &[
             "CREATE POLICY p4346 ON t USING (a <> 'p1')",
         ],
     },
+    Mix {
+        name: "single-trigger-create",
+        pre: &[TRG_FN],
+        ddls: &["CREATE TRIGGER g4346 AFTER UPDATE ON s.t FOR EACH ROW EXECUTE FUNCTION trg4346()"],
+    },
+    Mix {
+        name: "single-trigger-drop",
+        pre: &[
+            TRG_FN,
+            "CREATE TRIGGER g4346 AFTER UPDATE ON s.t FOR EACH ROW EXECUTE FUNCTION trg4346()",
+        ],
+        ddls: &["DROP TRIGGER g4346 ON s.t"],
+    },
 ];
+
+/// トリガ DDL の単位用の関数（両世界で先に確定させる）。
+const TRG_FN: &str =
+    "CREATE FUNCTION trg4346() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$";
 
 fn first_word(v: &str) -> &str {
     v.split(['|', ' ']).next().unwrap_or("")
