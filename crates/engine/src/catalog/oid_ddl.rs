@@ -146,6 +146,8 @@ fn is_schema_key(key: &str) -> bool {
 
 /// SCHEMA 配下の `kind`・`key` を **新規に作った**直後に呼ぶ。OID を 1 個払い出して正引き・逆引きを書く。
 /// `public` のキー・無効な区間では何もしない。同じ対象の行が残っていれば取り残しとして消してから新しい OID で書く。
+/// 改名・`SET SCHEMA` で台帳の行を OID を保ったまま新しいキーへ移す結線は本 Issue の対象外（tracked: #4377）。
+/// それまでは旧キーの行が残るが、カタログ参照は既定の拒否（`0A000`）のままで外へは出ない。
 pub(crate) fn register_created_in_txn(
     write_txn: &redb::WriteTransaction,
     kind: OidObjectKind,
