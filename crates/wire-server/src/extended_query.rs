@@ -2962,7 +2962,9 @@ fn execute_portal<'e, S: WireStream>(
             .portals
             .get(portal_name)
             .and_then(|portal| portal.prepared_snapshot.clone());
-        // `FETCH` の portal は、Bind で記録した個体の期待値を engine の行 5 の照合へ渡す（束縛が無ければ `34000`）。
+        // `FETCH` の portal は、Bind で記録した個体の期待値を engine の行 5 の照合へ渡す（束縛が無ければ
+        // `Some(None)` で `enter(None)` となり `34000`）。portal は上で `Failed` へ倒し済みで、Tx の失敗化は
+        // エラー応答ごとに wire 層が行う。
         let fetch_bound = matches!(
             parsed.peel_session_route(),
             ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })

@@ -121,7 +121,7 @@ fn row2_failed_tx_rejects_fetch_move_close_and_keeps_the_cursor() {
     assert_eq!(c.first_n("FETCH 1 FROM hc_prec"), 2);
 }
 
-/// 行 3 > 行 4: 失敗済みの Tx の不正な FETCH は構文でなく `25P02`。
+/// 行 2 > 行 3: 失敗済みの Tx の不正な FETCH は構文でなく `25P02`。
 #[test]
 fn row2_beats_row3_for_a_malformed_fetch() {
     let (core, _g) = new_core(1_000);

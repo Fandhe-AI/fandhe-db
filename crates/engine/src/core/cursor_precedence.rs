@@ -147,18 +147,21 @@ impl Drop for BoundCursorScope {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// 行 7 の `ALL` の上限だけを下げる試験専用フック（SQL からは `DECLARE` の時点で行数が切られ到達できない）。
-    static FETCH_MAX_ROWS: Cell<Option<usize>> = const { Cell::new(None) };
+/// 行 7 の `ALL` の上限。本番は既定値をそのまま使う。
+#[cfg(not(test))]
+fn fetch_max_rows(default: usize) -> usize {
+    default
 }
 
+/// 試験ビルドだけ、行 7 の `ALL` の上限をフックで下げられる（SQL からは `DECLARE` の時点で行数が切られ到達できない）。
+#[cfg(test)]
 fn fetch_max_rows(default: usize) -> usize {
-    #[cfg(test)]
-    if let Some(n) = FETCH_MAX_ROWS.with(Cell::get) {
-        return n;
-    }
-    default
+    FETCH_MAX_ROWS.with(Cell::get).unwrap_or(default)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FETCH_MAX_ROWS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 impl EngineCore {
@@ -435,6 +438,31 @@ mod tests {
             let _reset = HookReset;
             run(&core, &mut s, &mut txn, "MOVE ALL FROM c").expect("move all");
         }
+        drop(txn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 束縛の無い `FETCH`（`enter(None)`）は engine が `34000` で拒否し、位置を動かさない。
+    #[test]
+    fn fetch_without_binding_is_34000() {
+        let (core, path) = world("missing");
+        let mut s = SessionState::default();
+        assert!(s.bind_resolution_tenant("alice"));
+        let mut txn = core.new_session_transaction();
+        run(&core, &mut s, &mut txn, "BEGIN").expect("begin");
+        run(
+            &core,
+            &mut s,
+            &mut txn,
+            "DECLARE c CURSOR FOR SELECT n FROM tb ORDER BY n LIMIT 100",
+        )
+        .expect("declare");
+        {
+            let _scope = BoundCursorScope::enter(None);
+            let e = run(&core, &mut s, &mut txn, "FETCH 1 FROM c").expect_err("missing");
+            assert_eq!(e.wire_code(), "34000");
+        }
+        run(&core, &mut s, &mut txn, "ROLLBACK").expect("rollback");
         drop(txn);
         let _ = std::fs::remove_file(path);
     }
