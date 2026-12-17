@@ -2207,6 +2207,23 @@ pub enum CopyPlan {
     ),
 }
 
+/// COPY 開始処理を止める位置（権限の事前判定だけを行う経路用）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyStop {
+    /// 止めずに計画まで進む。
+    Never,
+    /// 権限判定の直後で止める（副作用なし）。
+    AfterPrivilegeCheck,
+}
+
+/// COPY 開始処理の到達点。
+enum CopyStep {
+    /// 計画まで到達した。
+    Plan(CopyPlan),
+    /// [`CopyStop::AfterPrivilegeCheck`] で権限判定を通過して止まった。
+    PrivilegesChecked,
+}
+
 /// [`EngineCore::parse_sql`] の結果（Issue #933・TASK-71・WIRE-11）。SQL テキストの
 /// 許可リスト検証（`sql::allowlist` の各 `validate_*`）を通過した束縛前の構文形を
 /// 一意に運ぶ。行・台帳・世代のいずれにも触れておらず、
@@ -21795,7 +21812,7 @@ impl EngineCore {
                     }
                 };
                 let pin = if txn.has_ddl() { None } else { pin };
-                let result = self.begin_copy_active(ctx, session, txn, sql, pin, false);
+                let result = self.begin_copy_active(ctx, session, txn, sql, pin);
                 if let Err(e) = &result {
                     txn.fail_for(e);
                 }
@@ -21873,7 +21890,8 @@ impl EngineCore {
             sql,
         )
         .ok()?;
-        self.begin_copy_active(ctx, session, txn, sql, None, true)
+        // 権限の事前判定だけを行う（`Ok` は拒否に当たらないので `None`。副作用なし）。
+        self.begin_copy_active_stepped(ctx, session, txn, sql, None, CopyStop::AfterPrivilegeCheck)
             .err()
             .filter(|e| e.wire_code() == "42501")
     }
@@ -21885,12 +21903,31 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         sql: &str,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
-        privilege_only: bool,
     ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
+        match self.begin_copy_active_stepped(ctx, session, txn, sql, pin, CopyStop::Never)? {
+            CopyStep::Plan(plan) => Ok(plan),
+            // `CopyStop::Never` では到達しない。万一でも通さず拒否する（fail-closed）。
+            CopyStep::PrivilegesChecked => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+                detail: "copy stopped before planning".to_string(),
+            }),
+        }
+    }
+
+    /// [`Self::begin_copy_active`] の本体。`stop` が `AfterPrivilegeCheck` なら権限判定の直後で
+    /// [`CopyStep::PrivilegesChecked`] を返して止める。
+    fn begin_copy_active_stepped<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        sql: &str,
+        pin: Option<&[(usize, crate::sql::lexer::Token)]>,
+        stop: CopyStop,
+    ) -> Result<CopyStep, crate::sql::allowlist::SqlSurfaceError> {
         // `COPY (...) TO STDOUT` も明示トランザクションの文として読んだ基底表を記録する
         // （SQL-38・Issue #2404。[`Self::execute_in_active_txn`] と同じ区間）。
         let read_scope = txn.read_set_scope();
-        let result = self.begin_copy_active_inner(ctx, session, txn, sql, pin, privilege_only);
+        let result = self.begin_copy_active_inner(ctx, session, txn, sql, pin, stop);
         if let Some(scope) = read_scope {
             txn.absorb_read_set(scope.finish());
         }
@@ -21926,8 +21963,8 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         sql: &str,
         pin: Option<&[(usize, crate::sql::lexer::Token)]>,
-        privilege_only: bool,
-    ) -> Result<CopyPlan, crate::sql::allowlist::SqlSurfaceError> {
+        stop: CopyStop,
+    ) -> Result<CopyStep, crate::sql::allowlist::SqlSurfaceError> {
         // 明示 Tx の途中（writer 取得前）は `COPY TO` の検証・実行と同じ `BEGIN` 時点のスナップショットで
         // 安全弁を判定する（最新カタログだと BEGIN 後の DROP・RENAME で SCHEMA を飛ばし public 側へ向く）。
         {
@@ -21942,7 +21979,7 @@ impl EngineCore {
             )?;
         }
         if let Some(plan) = self.begin_copy_temp(ctx, session, Some(&mut *txn), sql)? {
-            return Ok(plan);
+            return Ok(CopyStep::Plan(plan));
         }
         let resolver =
             self.schema_resolver_for_src(ctx, session, Self::schema_resolve_writer(txn)?);
@@ -22054,11 +22091,9 @@ impl EngineCore {
                 None => acl_snap.into(),
             },
         )?;
-        // 権限の事前判定はここで止める（`Ok` は呼び出し元が捨てて固定文言の拒否を返す。副作用なし）。
-        if privilege_only {
-            return Err(crate::sql::allowlist::SqlSurfaceError::Internal {
-                detail: "privilege precheck only".to_string(),
-            });
+        // 権限の事前判定はここで止める（副作用なし。呼び出し元は固定文言の拒否を返す）。
+        if stop == CopyStop::AfterPrivilegeCheck {
+            return Ok(CopyStep::PrivilegesChecked);
         }
         // Issue #1934・SQL-38 (3): 読み取り専用 Tx の `COPY FROM` は CopyInResponse の前に拒否する
         // （クライアントからデータを受け取らない。呼び出し元が `Failed` へ遷移させる）。
@@ -22080,12 +22115,20 @@ impl EngineCore {
                 crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
                     let schema = table_schema_in(snap, v.inner.table_name())?;
                     let result = self.run_copy_to_scan(snap, ctx, session, &schema, v)?;
-                    return Ok(CopyPlan::To(v.format, result, v.options.clone()));
+                    return Ok(CopyStep::Plan(CopyPlan::To(
+                        v.format,
+                        result,
+                        v.options.clone(),
+                    )));
                 }
                 crate::sql::transaction::TxnReadSource::Writer(write_txn) => {
                     let schema = table_schema_in(write_txn, v.inner.table_name())?;
                     let result = self.run_copy_to_scan(write_txn, ctx, session, &schema, v)?;
-                    return Ok(CopyPlan::To(v.format, result, v.options.clone()));
+                    return Ok(CopyStep::Plan(CopyPlan::To(
+                        v.format,
+                        result,
+                        v.options.clone(),
+                    )));
                 }
                 crate::sql::transaction::TxnReadSource::Committed => {}
             }
@@ -22116,6 +22159,7 @@ impl EngineCore {
             defer_override,
             schema_txn,
         )
+        .map(CopyStep::Plan)
     }
 
     /// 表に BEFORE ROW INSERT トリガがあるか（COPY の NOT NULL 検査の遅延判定）。読めなければ偽（fail-closed）。
