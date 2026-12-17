@@ -527,6 +527,21 @@ fn collect_table_keys<R: ReadSource>(
 /// 1 バッチの件数。
 const SWEEP_BATCH: usize = 256;
 
+/// トリガの OID 台帳の行を削除する（行の `scope` で点削除する）。
+fn forget_ledger(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    table_key: &str,
+    name: &str,
+) -> Result<()> {
+    super::oid_ddl::forget_tenant_object_in_txn(
+        write_txn,
+        scope,
+        super::oid_ledger::OidObjectKind::Trigger,
+        &super::oid_ddl::relation_child_ledger_key(table_key, name)?,
+    )
+}
+
 /// 表 `table_key` の全テナント分のトリガを削除する（`DROP TABLE`・`DROP SCHEMA ... CASCADE` の表削除
 /// から同じ write txn で呼ぶ。同名の表を再作成しても旧定義が復活しないようにする）。表が無ければ何もしない。
 pub(crate) fn remove_triggers_for_table_in_txn(
@@ -559,6 +574,7 @@ pub(crate) fn remove_triggers_for_table_with(
                     .map_err(crate::catalog::CatalogError::Interrupted)?;
             }
             table.remove((table_key, scope.as_str(), name.as_str()))?;
+            forget_ledger(write_txn, scope, table_key, name)?;
         }
     }
 }
@@ -585,6 +601,13 @@ pub(crate) fn rename_table_in_txn(
                 .map_err(crate::catalog::CatalogError::Interrupted)?;
             table.remove((old_key, scope.as_str(), name.as_str()))?;
             table.insert((new_key, scope.as_str(), name.as_str()), blob.as_slice())?;
+            super::oid_ddl::move_tenant_object_in_txn(
+                write_txn,
+                scope,
+                super::oid_ledger::OidObjectKind::Trigger,
+                &super::oid_ddl::relation_child_ledger_key(old_key, name)?,
+                &super::oid_ddl::relation_child_ledger_key(new_key, name)?,
+            )?;
         }
     }
 }
@@ -667,6 +690,7 @@ pub(crate) fn remove_triggers_with_function_prefix_with(
                     .map_err(crate::catalog::CatalogError::Interrupted)?;
             }
             table.remove((t.as_str(), scope, name.as_str()))?;
+            forget_ledger(write_txn, scope, t, name)?;
         }
     }
 }
@@ -709,6 +733,7 @@ pub(crate) fn remove_triggers_referencing_function_in_txn(
         let mut table = write_txn.open_table_logged(TRIGGERS_TABLE)?;
         for (t, name) in &targets {
             table.remove((t.as_str(), scope, name.as_str()))?;
+            forget_ledger(write_txn, scope, t, name)?;
             if !touched_tables.iter().any(|x| x == t) {
                 touched_tables.push(t.clone());
             }
@@ -906,10 +931,12 @@ impl Storage {
                 Some(_) => {}
             }
             let existing = get_in_txn(write_txn, table_key, scope, &stored.name)?;
+            let mut created = false;
             match existing {
                 Some(prev) if or_replace => stored.id = prev.id,
                 Some(_) => return Err(invalid(TRIGGER_ALREADY_EXISTS_MESSAGE)),
                 None => {
+                    created = true;
                     if list_in_txn(write_txn, table_key, scope)?.len() >= max_triggers {
                         return Err(CatalogError::ViewLimitExceeded(
                             TRIGGER_LIMIT_MESSAGE.to_string(),
@@ -922,6 +949,14 @@ impl Storage {
             {
                 let mut table = write_txn.open_table_logged(TRIGGERS_TABLE)?;
                 table.insert((table_key, scope, stored.name.as_str()), blob.as_slice())?;
+            }
+            if created {
+                super::oid_ddl::register_tenant_object_in_txn(
+                    write_txn,
+                    scope,
+                    super::oid_ledger::OidObjectKind::Trigger,
+                    &super::oid_ddl::relation_child_ledger_key(table_key, &stored.name)?,
+                )?;
             }
             // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, table_key);
@@ -992,6 +1027,7 @@ impl Storage {
                 let mut table = write_txn.open_table_logged(TRIGGERS_TABLE)?;
                 table.remove((table_key, scope, name))?;
             }
+            forget_ledger(write_txn, scope, table_key, name)?;
             // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, table_key);
             bump_table_generation_in_txn(write_txn, table_key)?;

@@ -34,15 +34,21 @@ const FORGET_BATCH: usize = 1024;
 /// 払い出しの失敗を `CorruptSchema` に載せる固定文言（スコープ・OID・鍵を含めない）。
 const ALLOC_FAILED: &str = "object identifier allocation failed";
 
-/// SCHEMA 配下の OID の対象種別（本 Issue が結線する 6 種別）。
-const SCHEMA_KINDS: [OidObjectKind; 6] = [
+/// SCHEMA 配下の鍵を持ちうる OID の対象種別（`DROP SCHEMA` の安全網が範囲で消す種別）。
+const SCHEMA_KINDS: [OidObjectKind; 9] = [
     OidObjectKind::Table,
     OidObjectKind::View,
     OidObjectKind::MaterializedView,
     OidObjectKind::Index,
     OidObjectKind::Sequence,
     OidObjectKind::EnumType,
+    OidObjectKind::Function,
+    OidObjectKind::Trigger,
+    OidObjectKind::Policy,
 ];
+
+/// スコープ不一致の拒否に載せる固定文言（スコープ・鍵を含めない）。
+const SCOPE_MISMATCH: &str = "object identifier scope mismatch";
 
 struct Active {
     scope: Box<str>,
@@ -157,19 +163,111 @@ pub(crate) fn register_created_in_txn(
     let Some((scope, alloc, blocked)) = current() else {
         return Ok(());
     };
+    allocate_and_write(write_txn, &scope, &alloc, blocked, kind, key)
+}
+
+/// 払い出して台帳へ書く共通部。停止中・払い出しの失敗は guard へ記録し、固定文言の `CorruptSchema` を返す。
+fn allocate_and_write(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    alloc: &OidAllocator,
+    blocked: Option<OidAllocError>,
+    kind: OidObjectKind,
+    key: &str,
+) -> Result<()> {
     if let Some(e) = blocked {
         record_failure(e);
         return Err(CatalogError::CorruptSchema(ALLOC_FAILED.to_string()));
     }
-    oid_ledger::remove_in_txn(write_txn, &scope, kind, key)?;
-    let mut block = allocate_with_in_txn(&alloc, write_txn, &scope, 1).map_err(|e| {
+    oid_ledger::remove_in_txn(write_txn, scope, kind, key)?;
+    let mut block = allocate_with_in_txn(alloc, write_txn, scope, 1).map_err(|e| {
         record_failure(e);
         CatalogError::CorruptSchema(ALLOC_FAILED.to_string())
     })?;
     let oid = block
         .take()
         .ok_or_else(|| CatalogError::CorruptSchema(ALLOC_FAILED.to_string()))?;
-    oid_ledger::insert_in_txn(write_txn, &scope, kind, key, oid)
+    oid_ledger::insert_in_txn(write_txn, scope, kind, key, oid)
+}
+
+/// UDF・ロール・トリガ・ポリシー用の台帳の鍵を作る。鍵は呼び出し元が単射を保証する不透明な文字列で、
+/// 長さが [`oid_ledger::MAX_OBJECT_KEY_LEN`] を超えたら固定文言で拒否する（fail-closed）。
+fn checked_key(key: String) -> Result<String> {
+    if key.is_empty() || key.len() > oid_ledger::MAX_OBJECT_KEY_LEN {
+        return Err(CatalogError::CorruptSchema(ALLOC_FAILED.to_string()));
+    }
+    Ok(key)
+}
+
+/// UDF の台帳の鍵（正規化済みの `function_key`）。同じ名前の定義は 1 件までなので単射。多重定義に
+/// 対応するときは引数シグネチャを含めて付け直す。
+pub(crate) fn function_ledger_key(function_key: &str) -> Result<String> {
+    checked_key(function_key.to_string())
+}
+
+/// ロールの台帳の鍵（ロール名のみ）。ログイン識別子・`role_id` は鍵にも値にも入れない（他テナントへ漏らさない）。
+pub(crate) fn role_ledger_key(role_name: &str) -> Result<String> {
+    checked_key(role_name.to_string())
+}
+
+/// トリガ・ポリシーの台帳の鍵 `<table_key>/<name>`。表の鍵・名前とも識別子由来で `/` を含まないため単射で、
+/// SCHEMA 配下の表なら `#<id>.` で始まり `DROP SCHEMA` の範囲削除に入る。
+pub(crate) fn relation_child_ledger_key(table_key: &str, name: &str) -> Result<String> {
+    checked_key(format!("{table_key}/{name}"))
+}
+
+/// テナントのオブジェクト（UDF・ロール・トリガ・ポリシー。鍵が `public` 形でも対象）を新規に作った直後に呼ぶ。
+/// - 前提: `scope` は文の入口が張った guard のスコープと一致すること。違えば固定文言で拒否する（fail-closed）
+/// - 無効な区間では何もしない。停止中・払い出し失敗は [`register_created_in_txn`] と同じ扱い
+pub(crate) fn register_tenant_object_in_txn(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    kind: OidObjectKind,
+    key: &str,
+) -> Result<()> {
+    let Some((guard_scope, alloc, blocked)) = current() else {
+        return Ok(());
+    };
+    if &*guard_scope != scope {
+        return Err(CatalogError::CorruptSchema(SCOPE_MISMATCH.to_string()));
+    }
+    allocate_and_write(write_txn, scope, &alloc, blocked, kind, key)
+}
+
+/// テナントのオブジェクトの鍵を `old` から `new` へ付け替えた直後に呼ぶ。払い出さず、同じ OID のまま行の
+/// `scope` で付け替える。行が無ければ何もしない（停止中でも通る）。
+/// `scope` は掃除された行が持つスコープでよい。表の改名・削除は全テナントの子オブジェクトの鍵を動かすため、
+/// guard のスコープでは他テナントの行が追随しない。点操作だけで、値・カウンタは変えない。
+pub(crate) fn move_tenant_object_in_txn(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    kind: OidObjectKind,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    if current().is_none() || validate_tenant(scope).is_err() || old == new {
+        return Ok(());
+    }
+    let Some(oid) = oid_ledger::remove_in_txn(write_txn, scope, kind, old)? else {
+        return Ok(());
+    };
+    oid_ledger::remove_in_txn(write_txn, scope, kind, new)?;
+    oid_ledger::insert_in_txn(write_txn, scope, kind, new, oid)
+}
+
+/// テナントのオブジェクトを削除した直後に呼ぶ。行の `scope` で点削除する（カウンタは戻さない）。
+/// `scope` の扱いは [`move_tenant_object_in_txn`] と同じ。行が無い・無効な区間では何もしない。
+pub(crate) fn forget_tenant_object_in_txn(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    kind: OidObjectKind,
+    key: &str,
+) -> Result<()> {
+    if current().is_none() || validate_tenant(scope).is_err() {
+        return Ok(());
+    }
+    oid_ledger::remove_in_txn(write_txn, scope, kind, key)?;
+    Ok(())
 }
 
 /// 改名・`SET SCHEMA` でキーを `old` から `new` へ付け替えた直後に、同じ write txn で呼ぶ。
@@ -220,7 +318,7 @@ pub(crate) fn forget_dropped_in_txn(
     Ok(())
 }
 
-/// `DROP SCHEMA ... CASCADE` の安全網。`#<schema_id>.` 配下の 6 種別の残りの行を、閉じた範囲だけを読んで消す。
+/// `DROP SCHEMA ... CASCADE` の安全網。`#<schema_id>.` 配下の 9 種別の残りの行を、閉じた範囲だけを読んで消す。
 /// `interruptible` なら件数ごとに文の期限の確認点を置く。
 pub(crate) fn forget_schema_objects_in_txn(
     write_txn: &redb::WriteTransaction,

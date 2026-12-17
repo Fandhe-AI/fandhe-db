@@ -135,6 +135,8 @@ mod deferred_writer_tests;
 mod oid_ledger_ddl_tests;
 #[cfg(test)]
 mod oid_ledger_rename_tests;
+#[cfg(test)]
+mod oid_ledger_tenant_object_tests;
 // 明示トランザクションの読み取り集合（SQL-38・Issue #2404）。
 #[cfg(test)]
 mod read_set_tests;
@@ -3304,8 +3306,25 @@ fn oid_prefetch_kind(parsed: &ParsedSql) -> Option<crate::sql::privilege_gate::D
         ParsedSql::CreateSequence(_) => Some(K::CreateSequence),
         ParsedSql::AlterTable(_) => Some(K::AlterTable),
         ParsedSql::CreateSchema(stmt) if !stmt.elements.is_empty() => Some(K::CreateSchema),
+        ParsedSql::Statement(crate::sql::allowlist::Statement::CreateFunction { .. }) => {
+            Some(K::CreateFunction)
+        }
+        ParsedSql::CreateRole(_) => Some(K::CreateRole),
+        ParsedSql::CreateTrigger(_) => Some(K::CreateTrigger),
+        ParsedSql::CreatePolicy(_) => Some(K::CreatePolicy),
         _ => None,
     }
+}
+
+/// SCHEMA の有無によらずテナントの OID を払い出す作成文（UDF・ロール・トリガ・ポリシー）か。
+fn creates_tenant_object(parsed: &ParsedSql) -> bool {
+    matches!(
+        parsed.peel_session_route(),
+        ParsedSql::Statement(crate::sql::allowlist::Statement::CreateFunction { .. })
+            | ParsedSql::CreateRole(_)
+            | ParsedSql::CreateTrigger(_)
+            | ParsedSql::CreatePolicy(_)
+    )
 }
 
 /// 読み取り専用トランザクション（`BEGIN READ ONLY`。SQL-38 (3)・Issue #1934）が実行してよい文か。
@@ -11784,6 +11803,9 @@ impl EngineCore {
             if !stmt.elements.is_empty() {
                 return true;
             }
+        }
+        if creates_tenant_object(parsed) {
+            return true;
         }
         // 読み取りに失敗したときは要る側に倒す（払い出し側が判定する）。
         self.storage

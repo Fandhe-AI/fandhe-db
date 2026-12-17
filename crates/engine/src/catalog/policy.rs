@@ -457,6 +457,21 @@ fn collect_table_keys<R: ReadSource>(
 /// 1 バッチの件数。
 const SWEEP_BATCH: usize = 256;
 
+/// ポリシーの OID 台帳の行を削除する（行の `scope` で点削除する）。
+fn forget_ledger(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    table_key: &str,
+    name: &str,
+) -> Result<()> {
+    super::oid_ddl::forget_tenant_object_in_txn(
+        write_txn,
+        scope,
+        super::oid_ledger::OidObjectKind::Policy,
+        &super::oid_ddl::relation_child_ledger_key(table_key, name)?,
+    )
+}
+
 /// 表 `table_key` の全テナント分のポリシーを削除する（`DROP TABLE` の表削除から同じ write txn で呼ぶ。同名の表を再作成しても
 /// 旧定義が復活しないようにする）。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を確認する（Issue #3552・#3707。
 /// 共有 write txn の改名・`DROP TABLE` が使う。自動コミットの `DROP TABLE` は偽で従来どおり中断しない）。
@@ -481,6 +496,7 @@ pub(crate) fn remove_policies_for_table_with(
                     .map_err(crate::catalog::CatalogError::Interrupted)?;
             }
             table.remove((table_key, scope.as_str(), name.as_str()))?;
+            forget_ledger(write_txn, scope, table_key, name)?;
         }
     }
 }
@@ -507,6 +523,13 @@ pub(crate) fn rename_table_in_txn(
                 .map_err(crate::catalog::CatalogError::Interrupted)?;
             table.remove((old_key, scope.as_str(), name.as_str()))?;
             table.insert((new_key, scope.as_str(), name.as_str()), blob.as_slice())?;
+            super::oid_ddl::move_tenant_object_in_txn(
+                write_txn,
+                scope,
+                super::oid_ledger::OidObjectKind::Policy,
+                &super::oid_ddl::relation_child_ledger_key(old_key, name)?,
+                &super::oid_ddl::relation_child_ledger_key(new_key, name)?,
+            )?;
         }
     }
 }
@@ -668,6 +691,12 @@ impl Storage {
                     .insert((table_key, scope, stored.name.as_str()), blob.as_slice())
                     .map_err(CatalogError::from)?;
             }
+            super::oid_ddl::register_tenant_object_in_txn(
+                write_txn,
+                scope,
+                super::oid_ledger::OidObjectKind::Policy,
+                &super::oid_ddl::relation_child_ledger_key(table_key, &stored.name)?,
+            )?;
             bump_table_generation_in_txn(write_txn, table_key)?;
             // commit 記録（SQL-38・Issue #2404）: ポリシー DDL は表世代の更新と同じ txn で DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, table_key);
@@ -777,6 +806,13 @@ impl Storage {
                 table.remove((table_key, scope, name))?;
                 table.insert((table_key, scope, new_name), blob.as_slice())?;
             }
+            super::oid_ddl::move_tenant_object_in_txn(
+                write_txn,
+                scope,
+                super::oid_ledger::OidObjectKind::Policy,
+                &super::oid_ddl::relation_child_ledger_key(table_key, name)?,
+                &super::oid_ddl::relation_child_ledger_key(table_key, new_name)?,
+            )?;
             bump_table_generation_in_txn(write_txn, table_key)?;
             // commit 記録（SQL-38・Issue #2404）: ポリシー DDL は表世代の更新と同じ txn で DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, table_key);
@@ -812,6 +848,7 @@ impl Storage {
                 let mut table = write_txn.open_table_logged(POLICIES_TABLE)?;
                 table.remove((table_key, scope, name))?;
             }
+            forget_ledger(write_txn, scope, table_key, name)?;
             bump_table_generation_in_txn(write_txn, table_key)?;
             // commit 記録（SQL-38・Issue #2404）: ポリシー DDL は表世代の更新と同じ txn で DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, table_key);
