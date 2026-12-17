@@ -872,6 +872,9 @@ enum PortalState {
     /// 重複させることを防ぐ（再 Execute は `HandlerError::PortalFailed` で拒否し、実行し直すには
     /// 新しい Bind で portal を作り直す必要がある）。
     Failed,
+    /// Tx の終了で保持行を捨てた `FETCH` の portal の終端状態（[`PortalStore::expire_unsent_rows_of_ended_txn`]）。
+    /// 保持フレームは持たない。再 Execute は `34000` で拒否し、`Failed` へ移す。
+    Expired,
 }
 
 /// カーソル `FETCH`（[`engine::sql::cursor::CursorStatement::Fetch`]）の portal が、Bind で列を求めた時点で
@@ -933,9 +936,9 @@ struct Portal {
     /// 所属トランザクションが終了したか（[`PortalStore::discard_retained_outside_generation`]）
     /// の判定に使う（WIRE-11・SQL-31・TASK-221・Issue #1174）。
     bound_txn_generation: Option<u64>,
-    /// Sync を実際に越えて保持された portal か。同一 Sync サイクル内の
-    /// `COMMIT`／`ROLLBACK` 後も `Done` portal の完了タグ再送を許す既存挙動を
-    /// 変えないため、失効パージの対象を「Sync を越えた portal」に限定する印。
+    /// Sync を実際に越えて保持された portal か。[`PortalStore::discard_retained_outside_generation`]
+    /// の削除対象を限定する印（同一サイクルの portal は
+    /// [`PortalStore::expire_unsent_rows_of_ended_txn`] が保持行だけを捨てる）。
     survived_sync: bool,
     /// Bind が束縛した値のバイト合計（`$n` を含まない文は 0）。束縛済み
     /// `ParsedSql` が値を保持するため、接続全体の合計を
@@ -996,7 +999,7 @@ fn holds_unsent_rows(portal: &Portal) -> bool {
     matches!(&portal.state, PortalState::Suspended(r) if !r.frames.is_empty())
 }
 
-/// portal の状態遷移の唯一の入口。保持行を持つ状態から `Failed`／`Ready` へ倒すときは束縛した個体を閉じ、
+/// portal の状態遷移の唯一の入口。保持行を持つ状態から `Failed`／`Ready`／`Expired` へ倒すときは束縛した個体を閉じ、
 /// `Suspended`・`Done` へ移るときは未送信行の印を付け外しする。
 fn set_state(portal: &mut Portal, next: PortalState, sink: &mut dyn RetainedCursorSink) {
     let was = holds_unsent_rows(portal);
@@ -1005,7 +1008,7 @@ fn set_state(portal: &mut Portal, next: PortalState, sink: &mut dyn RetainedCurs
         return;
     };
     match &portal.state {
-        PortalState::Failed | PortalState::Ready => {
+        PortalState::Failed | PortalState::Ready | PortalState::Expired => {
             if was {
                 sink.close_abandoned(binding.cursor_id);
             }
@@ -1149,8 +1152,7 @@ impl PortalStore {
     /// Sync を越えて保持された portal のうち、所属トランザクション（Bind 時世代）
     /// が `current`（現在の `active_generation`）と異なるものを破棄する
     /// （`COMMIT`／`ROLLBACK`／abort／期限切れ後の失効。`handshake::post_auth_loop`
-    /// が各メッセージ処理の先頭で呼ぶ）。`survived_sync == false` の portal は
-    /// 同一 Sync サイクル内の既存挙動を保つため対象外。
+    /// が各メッセージ処理の先頭で呼ぶ）。`survived_sync == false` の portal は対象外。
     fn discard_retained_outside_generation(
         &mut self,
         current: Option<u64>,
@@ -1163,6 +1165,25 @@ impl PortalStore {
             }
             !expired
         });
+    }
+
+    /// Tx が終わった（`in_txn` が束縛時の世代と異なる）のに未送信の行を残す `WITH HOLD` 束縛の
+    /// `FETCH` portal を、同じ Sync サイクルのものに限り `Expired` へ移して保持行を捨てる
+    /// （束縛した個体は [`set_state`] が閉じる）。`in_txn` は `in_transaction_generation`
+    /// （失敗状態でも世代を返す）を渡す。`Sync` を越えた portal は
+    /// [`Self::discard_retained_outside_generation`] の担当で、`Idle` で束縛した portal は対象外。
+    fn expire_unsent_rows_of_ended_txn(
+        &mut self,
+        in_txn: Option<u64>,
+        sink: &mut dyn RetainedCursorSink,
+    ) {
+        for p in self.portals.values_mut() {
+            let ended = matches!(p.bound_txn_generation, Some(g) if Some(g) != in_txn);
+            let holds = p.cursor_binding.as_ref().is_some_and(|b| b.hold);
+            if !p.survived_sync && ended && holds && holds_unsent_rows(p) {
+                set_state(p, PortalState::Expired, sink);
+            }
+        }
     }
 
     /// Close(Statement) が対象 statement から作った portal をまとめて閉じる
@@ -1201,7 +1222,10 @@ impl PortalStore {
                     .iter()
                     .map(|(_, len)| *len)
                     .fold(rows.columns_bytes, |acc, len| acc.saturating_add(len)),
-                PortalState::Ready | PortalState::Done { .. } | PortalState::Failed => 0,
+                PortalState::Ready
+                | PortalState::Done { .. }
+                | PortalState::Failed
+                | PortalState::Expired => 0,
             })
             .fold(0usize, |acc, n| acc.saturating_add(n))
     }
@@ -1272,6 +1296,8 @@ impl ExtendedQueryState {
         let generation = txn.active_generation();
         self.portals
             .discard_retained_outside_generation(generation, txn);
+        self.portals
+            .expire_unsent_rows_of_ended_txn(txn.in_transaction_generation(), txn);
     }
 }
 
@@ -3225,6 +3251,14 @@ fn execute_portal<'e, S: WireStream>(
         .get_mut(portal_name)
         .ok_or(HandlerError::UnknownPortal)?;
 
+    // Tx の終了で保持行を捨てた portal は、束縛の照合に依らず無条件に `34000` で拒否する（fail-closed）。
+    if matches!(portal.state, PortalState::Expired) {
+        set_state(portal, PortalState::Failed, &mut *txn);
+        return Err(HandlerError::Sql(
+            engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
+        ));
+    }
+
     // 完了済み portal（`Done`）の再 Execute は保持済みの完了タグを再送するだけで行を一切送出しないため、
     // カーソル束縛の検証より先に処理する（`CLOSE`／`COMMIT`／`ROLLBACK` 後に完了済み `FETCH` portal を
     // 再 Execute しても `34000` にせず、`Done` の扱いを `FETCH` 以外の portal と揃える）。
@@ -3263,7 +3297,7 @@ fn execute_portal<'e, S: WireStream>(
                 // 不変条件が将来崩れた場合に備え、それ以外（到達しないはずの `Ready`/`Done`）は panic ではなく
                 // fail-closed な内部エラーへ倒す（wire 入力経路で panic を避ける方針）。
                 PortalState::Failed => return Err(HandlerError::PortalFailed),
-                PortalState::Ready | PortalState::Done { .. } => {
+                PortalState::Ready | PortalState::Done { .. } | PortalState::Expired => {
                     return Err(internal_error(
                         "portal state machine invariant violated: expected Suspended state",
                     ))
@@ -4478,6 +4512,59 @@ mod tests {
         assert_eq!(rec.pending.last(), Some(&(2, false)));
     }
 
+    /// 終わった Tx の保持行つき `WITH HOLD` portal だけを失効させ、閉鎖を `PortalStore` の 1 か所から出すことを確かめる。
+    #[test]
+    fn expire_unsent_rows_targets_only_ended_hold_portals_with_rows() {
+        let mut rec = Recorder::default();
+        let mut store = PortalStore::new();
+        let mut ended = bound_portal(Some(1), suspended_state(2));
+        ended.bound_txn_generation = Some(1);
+        let mut same_gen = bound_portal(Some(2), suspended_state(2));
+        same_gen.bound_txn_generation = Some(3);
+        let mut no_rows = bound_portal(Some(3), suspended_state(0));
+        no_rows.bound_txn_generation = Some(1);
+        let mut idle_bound = bound_portal(Some(4), suspended_state(2));
+        idle_bound.bound_txn_generation = None;
+        let mut survived = bound_portal(Some(5), suspended_state(2));
+        survived.survived_sync = true;
+        let mut without_hold = bound_portal(Some(6), suspended_state(2));
+        if let Some(b) = without_hold.cursor_binding.as_mut() {
+            b.hold = false;
+        }
+        let no_binding = bound_portal(None, suspended_state(2));
+        for (n, p) in [
+            ("ended", ended),
+            ("same", same_gen),
+            ("norows", no_rows),
+            ("idle", idle_bound),
+            ("survived", survived),
+            ("nohold", without_hold),
+            ("nobinding", no_binding),
+        ] {
+            store.portals.insert(n.into(), p);
+        }
+        store.expire_unsent_rows_of_ended_txn(Some(3), &mut rec);
+        assert_eq!(rec.closed, vec![1]);
+        let expired = |n: &str| {
+            store
+                .portals
+                .get(n)
+                .is_some_and(|p| matches!(p.state, PortalState::Expired))
+        };
+        assert!(expired("ended"));
+        for n in ["same", "norows", "idle", "survived", "nohold", "nobinding"] {
+            assert!(!expired(n), "{n}");
+        }
+        // 新しい BEGIN の世代でも、終わった Tx の portal は失効する。
+        let mut rec2 = Recorder::default();
+        store.expire_unsent_rows_of_ended_txn(None, &mut rec2);
+        assert_eq!(rec2.closed, vec![2]);
+        // 失効済みの portal を後で捨てても二重に閉じない。
+        let mut rec3 = Recorder::default();
+        store.clear_all(&mut rec3);
+        assert!(!rec3.closed.contains(&1) && !rec3.closed.contains(&2));
+    }
+
     /// 保持行を手放す経路が入口の関数を迂回していないことを、ソースの形で固定する（書き忘れを CI で止める）。
     #[test]
     fn portal_state_and_store_mutations_go_through_entry_points() {
@@ -4508,6 +4595,17 @@ mod tests {
             if mutates {
                 assert!(
                     chunk.contains("release_portal("),
+                    "bypass: {}",
+                    &chunk[..chunk.len().min(60)]
+                );
+            }
+        }
+        for chunk in prod[start..end].split("\n    fn ") {
+            if chunk.contains("self.portals.values_mut(")
+                || chunk.contains("self.portals.iter_mut(")
+            {
+                assert!(
+                    chunk.contains("set_state(") || chunk.contains("release_portal("),
                     "bypass: {}",
                     &chunk[..chunk.len().min(60)]
                 );

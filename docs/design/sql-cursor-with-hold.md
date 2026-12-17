@@ -194,7 +194,7 @@ D6 で個体を閉じるため、後続の取得は優先順位の行 5 に入�
 
 - (a) Sync を越えた名前付きの portal: メッセージの先頭の `purge_expired_portals` が破棄する（既存の挙動）
 - (b) 同じ Sync サイクルで Bind した portal（`survived_sync == false`）: `discard_retained_outside_generation` の対象外で、今の実装は Sync まで保持行を
-  残すため、そのままでは行 7 の `55000` になる。`34000` を返すには破棄（または閉鎖）の時点を動かす必要があり、**#3340 の要件**とする
+  残すため、そのままでは行 7 の `55000` になる。`34000` を返すため、Tx の終了後の最初のメッセージの前に保持行を捨てる（実装記録（#4409））
 
 実現の形は、「Tx の終了後の最初のメッセージの前に、世代が終わった `Suspended` の portal の保持行を捨てる（または束縛した個体を閉じる）。
 その要求は D6 の 1 か所（`PortalStore` の側）から出す」という不変条件だけを定め、具体の関数は #3340 が決める。`WITHOUT HOLD` の portal の
@@ -924,6 +924,17 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 拒否のまま固定した形: `BINARY`（`0A000`。`WITH HOLD` との併用も）、一時表を含む宣言（`0A000`）、行ロック句つき（`42601`。`DECLARE` の内側は行ロックの解析対象外で、構造検証の段で拒否）。Tx 文脈の無い入口の `DECLARE` は `25P01`・`CLOSE ALL` は `34000` のまま
 - 試験: `tests/sql_named/sql_cursor_with_hold.rs`・`sql_cursor_close_all.rs`・`sql_cursor_pg17_parity.rs`・`sql_cursor.rs`、`sql/cursor.rs` の単体、`tests/wire_proto/wire15_cursor.rs`
 - 対象外: 応答の優先順位の結線と同じ Sync サイクルの portal の破棄（#4409・#4410）、常駐量の実測とプーラー向けの文書（#4411・#4412）、網羅試験・越境試験・PG17 の実測（#3341）、`DISCARD ALL`（#3545）
+
+## 実装記録（#4409: 同じ Sync サイクルの中断 portal の保持行の破棄）
+
+- 入口: `PortalStore::expire_unsent_rows_of_ended_txn`。`purge_expired_portals` が、Sync を越えた portal の既存の失効の後に `in_transaction_generation()` を渡して呼ぶ（呼び出しは `post_auth_loop` の先頭の 1 か所のまま）
+- 対象: `survived_sync == false`・`WITH HOLD` 束縛・保持行あり・束縛時の世代が現在の Tx の世代と異なる portal。`set_state` で新しい終端状態 `PortalState::Expired` へ移し、個体の閉鎖は `set_state` が行う（portal は消さない）
+- 判定に `active_generation` を使わない理由: 復帰できるエラーの間は `None` になり、`ROLLBACK TO` で再開できる portal まで捨てるため。`Idle` で束縛した portal は終わった Tx が無いので対象外
+- Execute: `Expired` の portal は束縛の照合に依らず `34000` で拒否し `Failed` へ移す（`UnknownPortal`・`PortalFailed` の `08P01` にしない）。2 回目は既存どおり `PortalFailed`
+- `WITHOUT HOLD` と `FETCH` 以外の portal: 対象外で挙動は変わらない（`wire15_cursor_portal_binding` の既存試験が無変更で通ることで確認）
+- 対応しない: 同じ `'Q'` の中の `COMMIT; FETCH ...` は `55000` のまま。パージはメッセージの先頭でしか走らず、`55000` は位置を動かさないので未受信の行を飛ばさない（fail-closed）
+- 試験: `extended_query.rs` の単体と構造試験、`tests/wire_proto/wire27_with_hold_portal_release.rs`。`state=may_be_committed` 経路と遅延 FK の `23503` の結合試験は未整備（#3341 で扱う）
+- 対象外: 優先順位の 1 か所での結線（#4410）、網羅試験・越境試験・PG17 の実測（#3341）
 
 ## 判断記録
 
