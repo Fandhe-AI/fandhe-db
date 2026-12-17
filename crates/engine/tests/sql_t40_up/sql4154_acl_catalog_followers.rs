@@ -153,8 +153,8 @@ fn set_role_stays_closed_after_role_and_owner_ddl() {
     }
 }
 
-/// 他の種別・DDL との混在は受理し（結果はオラクルと一致: `sql4345_guarded_mixtures`）、結合 DML・データ変更 CTE・カーソルは固定文言の `0A000` で閉じたまま。
-// tracked: #4346
+/// 他の種別・DDL との混在は受理し（結果はオラクルと一致: `sql4345_guarded_mixtures`）、カーソルは固定文言の `0A000` で閉じたまま。
+// tracked: #3533
 #[test]
 fn mixtures_are_accepted_and_unlisted_forms_stay_closed() {
     let mixes: &[&[&str]] = &[
@@ -174,11 +174,7 @@ fn mixtures_are_accepted_and_unlisted_forms_stay_closed() {
         let r = step(&core, "alice", &mut a, &mut txn, "SELECT a FROM s.t");
         assert!(r.starts_with("rows"), "{ddls:?}: {r}");
     }
-    for stmt in [
-        "UPDATE t SET a = 'x' FROM s.t u WHERE t.a = u.a",
-        "DECLARE c CURSOR FOR SELECT a FROM t",
-        "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d",
-    ] {
+    for stmt in ["DECLARE c CURSOR FOR SELECT a FROM t"] {
         let (core, _g) = world("sql4154-unlisted", false);
         let mut a = owner(0);
         let mut txn = core.new_session_transaction();

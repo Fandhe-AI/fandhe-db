@@ -6,18 +6,18 @@ use crate::sql4039_common::{member, observe, owner, run_world, step, step_ok, wo
 use crate::sql4151_common::READS;
 use crate::sql4152_common::WRITES;
 
-struct Mix {
-    name: &'static str,
-    pre: &'static [&'static str],
-    ddls: &'static [&'static str],
+pub(crate) struct Mix {
+    pub(crate) name: &'static str,
+    pub(crate) pre: &'static [&'static str],
+    pub(crate) ddls: &'static [&'static str],
 }
 
-const REVOKE_T: &str = "REVOKE SELECT ON t FROM rb";
+pub(crate) const REVOKE_T: &str = "REVOKE SELECT ON t FROM rb";
 const REVOKE_ALL_T: &str = "REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON t FROM rb";
-const USAGE: &str = "GRANT USAGE ON SCHEMA s TO rb";
+pub(crate) const USAGE: &str = "GRANT USAGE ON SCHEMA s TO rb";
 
 /// 受理する混在（オラクルと完全一致を要求する）。
-const ACCEPTED: &[Mix] = &[
+pub(crate) const ACCEPTED: &[Mix] = &[
     Mix {
         name: "usage-revoke-and-add-column",
         pre: &[USAGE],
@@ -89,7 +89,7 @@ const ACCEPTED: &[Mix] = &[
 ];
 
 /// 閉じたままの混在（関数の DDL・`removed`・SCHEMA の改名／削除）。
-const CLOSED: &[Mix] = &[
+pub(crate) const CLOSED: &[Mix] = &[
     Mix {
         name: "privilege-and-drop-function",
         pre: &["CREATE FUNCTION f4345() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$"],
