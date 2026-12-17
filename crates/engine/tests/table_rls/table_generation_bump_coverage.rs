@@ -118,6 +118,9 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog/oid_ddl/tests.rs", 57),
     ("catalog/oid_ddl/tests.rs", 64),
     ("catalog/oid_ddl/tests.rs", 83),
+    ("catalog/oid_ddl/tests.rs", 143),
+    ("catalog/oid_ddl/tests.rs", 148),
+    ("catalog/oid_ddl/tests.rs", 183),
     // Issue #4375: `catalog/oid_alloc.rs` の先取りの上限の commit。書き込むのは払い出し状態の表（`oid_ledger_scope`）
     // だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
     // `commit_cleanup` で、キャッシュの世代（`cache_generation`）も進めない。
@@ -266,7 +269,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // - ロール（Issue #1961〜#1963）: `Storage::create_role`／`drop_roles`／`alter_role`／`rename_role` は
     //   ロール定義の専用 redb 表（`roles` ほか）だけを書く。ACL・メンバーシップも ID 参照のみで、検査ゲートも
     //   世代ではなくカタログを直接読むため、どの表の行・スキーマ・`table_generation` にも影響しない。
-    ("catalog/role.rs", 1511),
+    ("catalog/role.rs", 1530),
     // Issue #3573（`sql/cursor_recheck/tests.rs`）: 持ち越したカーソルの再検査の単体テスト。ロール行・ACL・ビュー・
     // ポリシー等のカタログ表への種まきと確定だけを行う `#[cfg(test)]` 内の補助で、行・スキーマ定義を書かず
     // `table_generation` に影響しないため世代 bump は不要（同じ理由で対象外）。
@@ -332,19 +335,19 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // のいずれにも触れない（行を持たない定義メタデータのため、世代照合の対象テーブルが
     // 存在せずバンプ対象がない）。
     // `replace_function` も同じ表だけを書く。所有者の保存は作成と同じ txn で行う。
-    ("catalog/function.rs", 1319),
-    ("catalog/function.rs", 1360),
-    ("catalog/function.rs", 1451),
+    ("catalog/function.rs", 1340),
+    ("catalog/function.rs", 1381),
+    ("catalog/function.rs", 1472),
     // `sql/udf_load.rs` の 1 件は `#[cfg(test)]` 内で壊れた定義 blob を直接書くテスト補助
     // （関数カタログ表だけを書き、世代の対象外）。
     ("sql/udf_load.rs", 365),
     // 同上（#2798 で追加した未知バージョン blob を直接書く単体テスト補助。関数カタログ表だけを書く）。
     ("sql/udf_load.rs", 592),
     // Issue #1920: 上の `#[cfg(test)]` 内のテスト補助（多重定義・SCHEMA 接頭辞削除の状態を直接作る）。
-    ("catalog/function.rs", 2174),
-    ("catalog/function.rs", 2386),
+    ("catalog/function.rs", 2195),
+    ("catalog/function.rs", 2407),
     // Issue #2882: `_in_txn` 書き込みの abort／commit を確かめる単体テスト（関数カタログ表だけを書く）。
-    ("catalog/function.rs", 1653),
+    ("catalog/function.rs", 1674),
     // Issue #1689（ALTER SEQUENCE）: `alter_sequence`／`rename_sequence` も同じ表だけを書く
     // （定義 blob の上書き・キーの付け替え・状態行の削除）ため同じ理由で対象外。
     // Issue #1733（INSERT ... SELECT）: `core/insert_select_exec.rs` の 2 件は `#[cfg(test)]` 内の
