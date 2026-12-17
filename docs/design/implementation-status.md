@@ -4099,3 +4099,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - engine: `SessionTransaction::cursor_charged_bytes`（`bench-internals` 限定・読み取り専用）。production の挙動・上限は変更なし
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: プロセス全体の常駐量・保持時間の上限の実装と課金式の補正（オーナーの Q2 の再判断待ち）
+
+## Issue #4412 持ち越したカーソルとプーラーの利用条件を利用者向けに書き、手順の後に前のカーソルが見えないことを固定する
+
+- `README.md` に利用条件の節を追加し、`tests/wire_proto/wire27_with_hold_pooler_reset.rs` で固定した（WIRE-27・TASK-347・TASK-348）。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4412）」。エンジン・wire の挙動の変更なし
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: `DISCARD ALL`（#3545）・網羅試験・越境試験・PG17 の実測（#3341）
