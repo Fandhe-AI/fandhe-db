@@ -253,18 +253,16 @@ fn extended_copy_fail_after_ddl_aborts_the_transaction() {
     ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-/// 従来どおり拒否する形（権限の DDL。`dropped` は Issue #4046、SCHEMA 配下の表の作成は Issue #4034 で受理に変えた。`CREATE SCHEMA` だけの Tx は Issue #3748 で受理）は `0A000`。`CopyInResponse` を
+/// 従来どおり拒否する形（関数の DDL を含む guarded の混在。権限・ポリシーだけの混在は Issue #4345、`dropped` は Issue #4046、
+/// SCHEMA 配下の表の作成は Issue #4034 で受理に変えた。`CREATE SCHEMA` だけの Tx は Issue #3748 で受理）は `0A000`。`CopyInResponse` を
 /// 送らず Tx は `E` になり、行は残らない。
-// tracked: #4346
+// tracked: #4350
 #[test]
 fn extended_copy_after_unwired_ddl_is_rejected_over_the_wire() {
     let cases: [(&str, &[&str], &[&str]); 1] = [(
         "guarded",
-        &[],
-        &[
-            "CREATE ROLE rx;",
-            "ALTER TABLE t ENABLE ROW LEVEL SECURITY;",
-        ],
+        &["CREATE FUNCTION f3723() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;"],
+        &["CREATE ROLE rx;", "DROP FUNCTION f3723;"],
     )];
     for (name, setup, ddl) in cases {
         let (addr, _g) = serve(&format!("wire-sql3723-rej-{name}"));
