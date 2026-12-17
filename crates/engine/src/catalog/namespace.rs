@@ -317,7 +317,7 @@ pub(crate) fn ensure_tenant_key_schema_alive_with<R: ReadSource>(
     let table = match src.open_table(SCHEMAS_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Err(CatalogError::TableNotFound(String::new()));
+            return Err(CatalogError::TableNotFound(String::new()))
         }
         Err(e) => return Err(e.into()),
     };
@@ -351,7 +351,7 @@ pub(crate) fn ensure_key_schema_alive_in_txn<R: ReadSource>(src: &R, key: &str) 
     let table = match src.open_table(SCHEMAS_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Err(CatalogError::TableNotFound(key.to_string()));
+            return Err(CatalogError::TableNotFound(key.to_string()))
         }
         Err(e) => return Err(e.into()),
     };
@@ -907,7 +907,7 @@ impl Storage {
             DropSchemaCascade::Dropped { sequence_ids } => sequence_ids,
             // `MatviewCascade::Drop` では返らない。万一来たら何も書かずに拒否する（fail-closed）。
             DropSchemaCascade::MatviewBlocked => {
-                return Err(CatalogError::DependentObjectsStillExist(name.to_string()));
+                return Err(CatalogError::DependentObjectsStillExist(name.to_string()))
             }
         };
         let allocator = self.sequence_allocator();

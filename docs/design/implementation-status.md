@@ -3987,3 +3987,4 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `catalog/oid_ddl/tests.rs`・`catalog/oid_ledger/tests.rs`・`core/oid_ledger_ddl_tests.rs`（失敗 DDL で行が残らない・他テナントの OID が動かない・public に付けない・カタログ参照の `0A000` 維持）。先取りの commit が増えるため、中断の確認点の較正値・変更ログの LSN 増分・原子性テストの物理スナップショットを調整
 - 依存・CI の変更: なし
 - 対象外: なし
+- 補足（可視の変化）: Tx の writer 取得時の先取りは SCHEMA を持たないテナントでも行う（文経路は `public` のみのテナントを除外する）。そのため `public` だけのテナントの最初の書き込み Tx でも、台帳の表の作成と独立した commit が 1 件増え、変更ログの LSN の増分が +2 になる（`replication_write_blocked` の較正値）。条件を揃える変更は別の判断とする

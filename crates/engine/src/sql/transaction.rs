@@ -2219,7 +2219,7 @@ impl<'e> SessionTransaction<'e> {
         match &self.state {
             TxnState::Idle => return Err(SqlSurfaceError::NoActiveSqlTransaction),
             TxnState::Failed { .. } | TxnState::FailedRecoverable(_) => {
-                return Err(self.take_failed_error());
+                return Err(self.take_failed_error())
             }
             TxnState::Active(active) if active.queried => {
                 self.fail();
