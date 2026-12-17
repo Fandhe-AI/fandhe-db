@@ -355,12 +355,13 @@ fn another_tenants_activity_never_moves_this_tenants_oids() {
         .any(|r| r.0 == max_oid(&a_before) + 1 && r.2 == "rz"));
 }
 
-/// 停止中は 4 種別の作成が `55000`。削除と改名は通る。
+/// 停止中は ROLE・FUNCTION・TRIGGER・POLICY の作成が `55000`。削除と改名は通る。
 #[test]
 fn suspended_rejects_creation_but_not_drop_or_rename() {
     let (core, _g) = new_core("oid-to-suspended");
     let mut s = session();
     create_four(&core, A, &mut s);
+    create_in_schema(&core, A, &mut s);
     let mut core = core;
     core.storage
         .advance_restore_generation_with_floor(0)
@@ -371,6 +372,7 @@ fn suspended_rejects_creation_but_not_drop_or_rename() {
     let n = ledger(&core, A).len();
     for sql in [
         "CREATE ROLE r2".to_string(),
+        "CREATE TRIGGER tg2 AFTER INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION s.tf()".to_string(),
         format!("CREATE FUNCTION f2() {TRG_BODY}"),
         "CREATE POLICY pol2 ON p FOR ALL USING (lang = 'en')".to_string(),
     ] {
@@ -379,8 +381,12 @@ fn suspended_rejects_creation_but_not_drop_or_rename() {
     assert_eq!(ledger(&core, A).len(), n);
     run(&core, A, &mut s, "ALTER ROLE r RENAME TO r2");
     run(&core, A, &mut s, "DROP POLICY pol ON p");
+    run(&core, A, &mut s, "DROP TRIGGER tg ON s.t");
+    run(&core, A, &mut s, "DROP POLICY sp ON s.t");
+    run(&core, A, &mut s, "DROP FUNCTION s.tf");
     run(&core, A, &mut s, "DROP FUNCTION f");
     run(&core, A, &mut s, "DROP ROLE r2");
+    run(&core, A, &mut s, "DROP SCHEMA s CASCADE");
     assert!(ledger(&core, A).is_empty());
 }
 
