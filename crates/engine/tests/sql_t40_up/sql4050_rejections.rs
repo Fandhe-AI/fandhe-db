@@ -21,8 +21,6 @@ const MV_MERGE_MSG: &str =
 /// matview を読む `EXPLAIN` の文言（`42601`。autocommit でも同じ。DDL を積んだ Tx に固有の拒否ではない）。
 const MV_EXPLAIN_MSG: &str =
     "unsupported SQL syntax: EXPLAIN is not supported for a view with an aggregate/LIMIT body";
-/// guarded の Tx の固定文言。
-const GUARDED_MSG: &str = "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
 
 /// 列の書き方（`ANALYZE` と VERBOSE の併用は autocommit でも拒否される形のため入れない）。
 const PREFIXES: [&str; 4] = [
@@ -204,11 +202,10 @@ fn matview_forms_stay_fixed_per_form() {
     );
 }
 
-/// 未結線の guarded（権限は Issue #4151 で受理に変わった）の Tx は、受理側の形（結合形・`MERGE`・CTE・素の SELECT・述語形）の全部を、DDL の種類によらず 1 つの固定文言の
-/// `0A000` で拒否する。
-// tracked: #4345
+/// 結線済みの guarded の混在の Tx は、結合 DML・`MERGE` を含む EXPLAIN の全形を受理し、
+/// 結果は同じ DDL を先に確定させた世界（オラクル）と一致する（Issue #4345・#4346）。
 #[test]
-fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
+fn guarded_tx_explain_forms_match_the_oracle() {
     let forms = [
         ("update-from", "UPDATE t SET body = u.body FROM u WHERE t.id = u.id"),
         ("delete-using", "DELETE FROM t USING u WHERE t.id = u.id"),
@@ -244,12 +241,13 @@ fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
                     let sql = format!("{p}{body}");
                     let (c, m, st) = answer(&w, owner_alice(), ddl, &sql);
                     let what = format!("{ddl} / {name} [{p}] rows={alice_rows} others={others}");
-                    assert_eq!(
-                        (c.as_str(), m.as_str(), st.as_str()),
-                        ("0A000", GUARDED_MSG, "Failed"),
-                        "{what}"
-                    );
-                    assert_no_names(&m, &what);
+                    let wo = guarded_world(alice_rows, others);
+                    let mut o = owner_alice();
+                    for d in ddl.split(" ;; ") {
+                        auto(&wo, "alice", &mut o, d);
+                    }
+                    let want = answer(&wo, owner_alice(), "SHOW statement_timeout", &sql);
+                    assert_eq!((c, m, st), want, "{what}");
                 }
             }
         }

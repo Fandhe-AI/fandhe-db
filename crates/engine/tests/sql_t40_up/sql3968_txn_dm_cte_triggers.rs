@@ -1089,7 +1089,7 @@ fn dm_cte_triggers_do_not_cross_tenants() {
 
 // 許可リストが先に作用する形（removed・SCHEMA の変更・guarded）は、トリガ付きの表でもトリガの文言ではなく従来の固定文言
 // の `0A000` のまま。書き込みも監査行も残らない。
-// tracked: #4335, #4345
+// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl_on_a_table_with_triggers() {
@@ -1098,7 +1098,7 @@ fn forms_that_stay_rejected_after_ddl_on_a_table_with_triggers() {
     let cases: [(&str, &[&str], &str, &str); 3] = [
         ("removed", &["CREATE SEQUENCE q"], "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t", "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"),
         ("schema-changed", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet"),
-        ("guarded", &[], "CREATE ROLE rx", "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet"),
+        ("guarded-removed", &[], "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t ;; CREATE ROLE rx", "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet"),
     ];
     for (label, setup, ddl, message) in cases {
         let (core, _g) = new_core(&format!("sql3968-rej-{label}"));

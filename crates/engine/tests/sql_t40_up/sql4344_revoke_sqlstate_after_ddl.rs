@@ -55,9 +55,8 @@ fn first_word(v: &str) -> &str {
     v.split(['|', ' ']).next().unwrap_or("")
 }
 
-/// どのセルも、オラクルが `42501` なら `42501`。オラクルが受理する文は受理に化けず、固定文言の `0A000` かオラクルと同じ結果。
+/// どのセルも、オラクルが `42501` なら `42501`。オラクルが受理する文はオラクルと同じ結果。
 #[test]
-// tracked: #4345
 fn revoked_principal_gets_the_oracle_sqlstate() {
     let sc = scenarios();
     let mut denied = 0usize;
@@ -89,12 +88,7 @@ fn revoked_principal_gets_the_oracle_sqlstate() {
                     );
                     assert_eq!(vo, vt, "{} {:?}[{j}]", c.name, sc[i]);
                 } else {
-                    assert!(
-                        vo == vt || first_word(vt) == "0A000",
-                        "{} {:?}[{j}]: {vo} / {vt}",
-                        c.name,
-                        sc[i]
-                    );
+                    assert_eq!(vo, vt, "{} {:?}[{j}]: {vo} / {vt}", c.name, sc[i]);
                 }
             }
         }
@@ -163,11 +157,9 @@ fn uncommitted_revoke_is_invisible_to_other_sessions() {
     step_ok(&core, "alice", &mut a, &mut txn, "ROLLBACK");
 }
 
-/// SCHEMA の USAGE の剥奪は、結線していない表の DDL との混在では固定文言の `0A000` のまま閉じる（オラクルは `42501`）。
-/// 古い USAGE で受理には化けない。
-// tracked: #4345
+/// SCHEMA の USAGE の剥奪と表の DDL の混在は、全セルがオラクルと一致する（USAGE の `42501` も同じ）。
 #[test]
-fn usage_revoke_mixed_with_table_ddl_stays_closed() {
+fn usage_revoke_mixed_with_table_ddl_matches_the_oracle() {
     let sc = scenarios();
     let pre: &[&str] = &["GRANT USAGE ON SCHEMA s TO rb"];
     let ddls: &[&str] = &[
@@ -176,19 +168,10 @@ fn usage_revoke_mixed_with_table_ddl_stays_closed() {
     ];
     let o = run_world("o4344-usage", World::Oracle, pre, ddls, &sc);
     let t = run_world("t4344-usage", World::Target, pre, ddls, &sc);
-    let mut closed = 0usize;
+    let mut denied = 0usize;
     for (ro, rt) in o.iter().zip(&t) {
-        for (vo, vt) in ro.iter().zip(rt) {
-            if first_word(vo) == "42501" {
-                assert!(vt.contains("|") && !vt.starts_with("rows"), "{vo} / {vt}");
-                closed += usize::from(first_word(vt) == "0A000");
-            } else {
-                assert!(
-                    vo == vt || matches!(first_word(vt), "0A000" | "25P02"),
-                    "{vo} / {vt}"
-                );
-            }
-        }
+        assert_eq!(ro, rt);
+        denied += ro.iter().filter(|v| first_word(v) == "42501").count();
     }
-    assert!(closed > 0, "the closed form was not observed");
+    assert!(denied > 0, "the denied form was not observed");
 }

@@ -636,10 +636,9 @@ fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
     }
 }
 
-/// 権限の DDL（guarded）の後の `COPY TO` は拒否のまま。
-// tracked: #4346
+/// 表の DROP とロールの DDL（guarded）の混在の後の `COPY TO` は受理する（Issue #4345）。
 #[test]
-fn guarded_ddl_keeps_copy_to_rejected() {
+fn guarded_ddl_with_dropped_accepts_copy_to() {
     let (core, _g) = new_core("sql3774-guarded");
     let mut s = ddl_session();
     for q in SETUP.iter().copied().chain(DROP_PREP) {
@@ -653,6 +652,6 @@ fn guarded_ddl_keeps_copy_to_rejected() {
     let r = tx(&core, "alice", &mut s, &mut txn, "CREATE ROLE gr1");
     assert!(r.is_ok(), "{r:?}");
     let shown = copy_in(&core, "alice", &mut s, &mut txn, "COPY s.t TO STDOUT");
-    assert!(shown.starts_with("0A000"), "{shown}");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    assert!(shown.starts_with("COPY 3 "), "{shown}");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
 }

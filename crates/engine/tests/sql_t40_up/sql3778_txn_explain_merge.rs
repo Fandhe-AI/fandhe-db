@@ -339,7 +339,7 @@ fn savepoint_rollback_and_restack() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #4335, #4345
+// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
@@ -359,8 +359,13 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             format!("EXPLAIN {M_DEL}"),
         ),
-        // tracked: #4345
-        ("guarded", &[], "CREATE ROLE rx", format!("EXPLAIN {M_DEL}")),
+        // tracked: #4335
+        (
+            "guarded-removed",
+            &[],
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t ;; CREATE ROLE rx",
+            format!("EXPLAIN {M_DEL}"),
+        ),
     ];
     for (label, setup, ddl, sql) in cases {
         let run = |seed_rows: bool| {

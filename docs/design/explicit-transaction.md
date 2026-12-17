@@ -6756,7 +6756,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 ## #4337 の実装記録
 
 - 関連: SQL-80・WIRE-15 のポインタ。親 #3533。DDL を積んだ Tx のカーソル（`DECLARE`・`FETCH`・`MOVE`・`CLOSE`）を受理する。
-- 「結線しない形」「未対応の形」の「カーソル」は、表・ビュー・`dropped` 系の DDL の後は受理済み。guarded の種別の後は #4346、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD`・`CLOSE ALL` は #3534 のまま閉じる。
+- 「結線しない形」「未対応の形」の「カーソル」は、表・ビュー・`dropped` 系の DDL の後は受理済み。guarded の種別の後は #3533（専用の受け皿は未起票。#4346 の記録を参照）、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD`・`CLOSE ALL` は #3534 のまま閉じる。
 
 ### 受理した形
 
@@ -6888,3 +6888,82 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 ### 対象外
 
 対象外は #4345（種別の混在・SCHEMA の USAGE の混在・トリガ本体の権限）、#4346・#4347（列挙外の形）、#4354（`SET ROLE`）、#4341（一時表）、#4338（SCHEMA 配下の DROP・RENAME）。
+
+## #4345 の実装記録（guarded の種別の混在と、表・SCHEMA の追加・dropped・改名の DDL との混在の受理。SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ。親 #3533）
+
+「#4155 の整理記録」の未対応の形と「#3713 のまとめ」の結線しない形のうち、種別の混在と表・SCHEMA の追加・`dropped`・改名との混在を受理に改めた（#4342 の clamp は `guarded_wiring` へ一般化し、#4343・#4344 が受け皿に挙げた混在もここで受理する）。
+
+### 上限の規則
+
+混在の Tx が受理するのは、(a) guarded 部の許可リスト（`schema_usage_only_allows` の列挙）が受理する形で、かつ (b) 非 guarded の DDL だけの Tx が今日受理する形に限る。
+
+- `guarded_wiring()` は、印の和が結線単位（`SchemaUsage`・`AclCatalog`・`Policy`・`Trigger`）の和に収まり、かつ次のどれも積んでいないときだけ `Some` を返す: 関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・SCHEMA 配下の作成／DROP・追加後の作成。それ以外は `None`（fail-closed。固定文言の `0A000`）。
+- `Policy` だけの和は従来どおり、他の DDL を積んでいても結線する（回帰なし）。
+- 能力の合成: `acl_reads_writer` と `copy_persistent_only` は「どれかの単位が真」、許可リストの本体は結線の有無だけで開く。`requires_clean` は廃止した。
+- `ddl_schema_usage_only`・`ddl_acl_catalog_only`・`ddl_trigger_only` は clean な単独の単位のまま。SchemaUsage 単独の早期の受理は残した。
+
+### 選択点の監査表
+
+| 選択点 | 変更 |
+| ------ | ---- |
+| `guarded_marks_all_wired` | 「全種別が結線済み」（`SchemaUsage` を含む）。許可リストの開閉は `guarded_wiring` が決める |
+| `check_post_ddl_statement`・`check_post_ddl_copy` | 合成した能力を使う。SchemaUsage の混在も同じ判定へ進む |
+| `ddl_schema_added_only` | 「印が空、または `guarded_wiring` が `Some`」へ。空の SCHEMA の追加と guarded の混在で、解決器・`search_path`・COPY の宛先が write txn にそろう |
+| `ddl_acl_writer_wired`（`schema_usage_writer`・`schema_added_path_src`・`copy_path_src`） | 混在でも write txn にそろえる |
+| `acl_source_for_wired_txn` | clean な混在だけ `Writer`。関係の DDL を積んだ混在は `acl_source_for_txn` の `WriterGuarded`（同じ Tx で作った表への ACL の対象の `42P01` を保つ。`Writer` へ上げて消さない） |
+| 関数 EXECUTE の拒否集合 | 関係の DDL を積んだ混在も `WriterGuarded` の write txn から引く |
+| `renamed_acl_writer`・`insert_select_writer` | 述語の追従のみ（SchemaUsage の混在で確定済みへ落ちない） |
+| `txn_ctas.rs`・`txn_matview_ddl.rs`・ビュー定義の precheck | `has_guarded_ddl`（和）のまま。CTAS は #4347、ビュー定義の precheck は閉じたまま |
+
+### 検証
+
+- `sql4345_guarded_mixtures`: 混在 13 組 × 読み取り・書き込み・EXPLAIN・COPY の全セルが、同じ DDL を autocommit で先に確定させた世界（オラクル）と結果・SQLSTATE・Tx の状態まで一致する（`42501` の観測を含む）。関数 DDL・SCHEMA の削除／改名との混在は、オラクルより拒否側にしか倒れない。未確定の DDL は他セッションから見えず、他テナントの有無で応答は変わらない。
+- lib の参照モデル（印の全 128 集合 × DDL の状態）は、能力を単位の表を使わずに独立に求めて照合する。
+- 拒否は固定文言の `0A000` で名前・テナント名・件数を含まない。PG17 の実機照合は未実施。
+
+### 注記の処置
+
+`tracked: #4345` の 46 行を仕分けた。受理に変わった行はオラクル一致のアサーションへ更新して注記を外し、閉じたままの行は受け皿へ付け替えた。
+
+- 関数 DDL: #4350
+- 結合 DML・`MERGE`・データ変更 CTE: #4346
+- ビュー定義の precheck・SCHEMA 配下の作成との混在: #3533
+- `SET ROLE`: #4354
+- #4338・#4335 は従来の併記を維持
+
+### 対象外
+
+- 列挙外の形（結合 DML・`MERGE`・データ変更 CTE）: #4346。CTAS・SEQUENCE 関数・式の中の UDF 呼び出し: #4347
+- 関数の DDL との混在: #4350。`removed` の残形: #4335。SCHEMA 配下の DROP・RENAME: #4338。一時表の経路: #4341。DDL の後の `SET ROLE`: #4354
+- `CREATE POLICY ... TO <名前付きロール>`: Tx 固有でない拒否（#3534）
+- 混在での SCHEMA 配下の作成・追加後の作成（`schema_relations_created` 等）: 読み取り元を write txn にそろえる監査が済んでいないため `None` に残した（受け皿は #3533）
+
+## #4346 の実装記録（guarded の種別の Tx の結合 DML・`MERGE`・データ変更 CTE）
+
+結線済みの guarded の Tx で、結合 DML（`UPDATE ... FROM`・`DELETE ... USING`）・`MERGE`・データ変更 CTE とそれらの `EXPLAIN` 系を受理した（SQL-80・SQL-40・RLS-13・TABLE-45）。
+
+### 受理の規則
+
+- 許可リスト `schema_usage_only_allows` が、`GuardedWiring::is_open()` のときだけ新しい形を通す。`Policy` だけの和で `is_open()` が偽の状態（関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・SCHEMA 配下の作成との同居）は、従来どおり固定文言の `0A000`
+- 形の述語は本体の腕と共有する。結合 DML・`MERGE` は `joined_dml_shape_allowed`、データ変更 CTE は `schema_added_write_form_allowed`、`EXPLAIN` は `explain_allowed_after_ddl`。許可リストが本体より広がらない
+- 一時表の経路（`temp_routed`）は許可リストの先頭で閉じたまま
+- 新しい `ParsedSql` の変種は網羅 match の既定で偽（fail-closed）
+
+### 読み取り元の監査
+
+束縛・元の走査・ポリシー・ACL・トリガは、すでに `has_ddl` 系の述語で write txn を選ぶ（#3718・#3735・#3736・#3967・#4343・#4345 で結線済み）。確定済みカタログで判定する経路は足していない。ACL の読み取り元はテストのオラクル一致（`REVOKE` の後の `42501` を含む）で確かめた。
+
+### 判定順の変化
+
+`REVOKE` の後の結合 DML は、従来の固定文言の `0A000` から、オラクルと同じ `42501` へ変わる。
+
+### テスト
+
+- `sql4346_oracle`: 結合 DML・`MERGE`・データ変更 CTE・EXPLAIN 系の 14 シナリオを、`sql4345_guarded_mixtures` の受理する混在と単位ごとの代表の状態で、同じ DDL を autocommit で先に確定させたオラクルと突き合わせる。閉じる混在（関数 DDL・`removed`・SCHEMA の改名／削除）は名前を含まない固定文言。他テナントの有無と未確定の DDL の可視性も固定する
+- 既存の「閉じたまま」のテストのうち、guarded の行は受理側（`sql4050_rejections`・wire の `sql4040`）か、まだ閉じる状態（名前を消す DDL との同居）へ付け替えた
+
+### 対象外
+
+- guarded の Tx のカーソル: #3533（専用の受け皿は未起票。#4337 は close 済みで受け皿にならない）
+- CTAS・SEQUENCE 関数・式の中の UDF 呼び出し: #4347。関数 DDL との同居: #4350。`removed` の残形: #4335。一時表の経路: #4341
+- COPY は既存の結線（#4154・#4345）のまま。ゲートの変更なし

@@ -275,7 +275,7 @@ fn role_ddl_is_invisible_until_commit_and_commits_without_a_table_footprint() {
 
 /// 権限・ポリシー・ロール等を積んだ後の書き込み系の後続文は、古い判定で通さず固定文言の `0A000` にする（名前・存在を含めない）。
 /// `ROLLBACK TO` で制限が解ける。
-// tracked: #4345
+// tracked: #4354
 #[test]
 fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
     let f = fx("sql80_sec_guard");

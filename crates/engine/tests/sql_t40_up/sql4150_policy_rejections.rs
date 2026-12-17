@@ -25,17 +25,12 @@ fn begin<'a>(core: &'a EngineCore, s: &mut SessionState, ddls: &[&str]) -> Sessi
 }
 
 /// 許可リストの外の形は、固定文言の `0A000`（名前を含まない）で Tx が `Failed` になる。
-// tracked: #4346, #4347
+// tracked: #3533, #4347
 #[test]
 fn forms_outside_the_allowlist_stay_rejected() {
     let forms = [
         "CREATE TABLE ctas AS SELECT id FROM docs",
-        "UPDATE docs SET lang = 'en' FROM sink WHERE docs.id = sink.id",
-        "DELETE FROM docs USING sink WHERE docs.id = sink.id",
-        "MERGE INTO docs USING sink ON docs.id = sink.id WHEN MATCHED THEN DELETE",
-        "WITH d AS (DELETE FROM docs RETURNING id) SELECT id FROM d",
         "DECLARE c CURSOR FOR SELECT id FROM docs",
-        "EXPLAIN UPDATE docs SET lang = 'en' FROM sink WHERE docs.id = sink.id",
     ];
     let (core, _g) = world("sql4150_rej", true);
     for form in forms {
@@ -55,46 +50,43 @@ fn forms_outside_the_allowlist_stay_rejected() {
     }
 }
 
-/// `Policy` と未結線の印（ロール）が混ざった Tx は、従来どおり固定文言の `0A000`。
-// intentional: docs/design/explicit-transaction.md
+/// `Policy` と結線済みの印（ロール）が混ざった Tx は、後続の読み取り・COPY を受理する（結果はオラクルと一致: `sql4345_guarded_mixtures`）。
 #[test]
-fn mixture_with_an_unwired_kind_stays_rejected() {
+fn mixture_with_a_wired_kind_is_accepted() {
     let (core, _g) = world("sql4150_mix", true);
     for q in ["SELECT id FROM docs", "COPY docs TO STDOUT"] {
         let mut s = alice();
         let mut txn = begin(&core, &mut s, &[POLICY, "CREATE ROLE dave"]);
-        let e = if q.starts_with("COPY") {
+        let r = if q.starts_with("COPY") {
             core.begin_copy_in_txn(&ctx("t1"), &s, &mut txn, q)
                 .map(|_| ())
-                .expect_err(q)
         } else {
             core.execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, q)
                 .map(|_| ())
-                .expect_err(q)
         };
-        assert_eq!(e.wire_code(), "0A000", "{q}");
-        assert!(e.to_string().contains(FIXED), "{q}: {e}");
+        if let Err(e) = r {
+            panic!("{q} must succeed: {} {e}", e.wire_code());
+        }
     }
 }
 
-/// `Policy` と空の `CREATE SCHEMA` が混ざった Tx は、SELECT と同じく COPY も SCHEMA の文言の `0A000` で閉じる。
-// intentional: docs/design/explicit-transaction.md
+/// `Policy` と空の `CREATE SCHEMA` が混ざった Tx は、SELECT も COPY も受理する。
 #[test]
-fn mixture_with_an_empty_schema_rejects_copy_like_select() {
+fn mixture_with_an_empty_schema_accepts_copy_like_select() {
     let (core, _g) = world("sql4150_mix_schema", true);
     for q in ["SELECT id FROM docs", "COPY docs TO STDOUT"] {
         let mut s = alice();
         let mut txn = begin(&core, &mut s, &[POLICY, "CREATE SCHEMA sx"]);
-        let e = if q.starts_with("COPY") {
+        let r = if q.starts_with("COPY") {
             core.begin_copy_in_txn(&ctx("t1"), &s, &mut txn, q)
                 .map(|_| ())
-                .expect_err(q)
         } else {
             core.execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, q)
                 .map(|_| ())
-                .expect_err(q)
         };
-        assert_eq!(e.wire_code(), "0A000", "{q}");
+        if let Err(e) = r {
+            panic!("{q} must succeed: {} {e}", e.wire_code());
+        }
     }
 }
 

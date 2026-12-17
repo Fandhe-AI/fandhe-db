@@ -4113,3 +4113,17 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - `README.md` に利用条件の節を追加し、`tests/wire_proto/wire27_with_hold_pooler_reset.rs` で固定した（WIRE-27・TASK-347・TASK-348）。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4412）」。エンジン・wire の挙動の変更なし
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: `DISCARD ALL`（#3545）・網羅試験・越境試験・PG17 の実測（#3341）
+
+## Issue #4345 guarded の種別の混在と、表・SCHEMA の追加・dropped・改名の DDL との混在を受理する
+
+- `guarded_wired_unit` を単位の集合の `guarded_wiring` へ一般化し、許可リストと読み取り元（解決器・`search_path`・ACL・USAGE・COPY の宛先・関数 EXECUTE の拒否集合）を同じ判定で write txn にそろえた（SQL-80・SQL-40・RLS-13・TABLE-45）。結果は同じ DDL を先に確定させたオラクルと一致する。設計記録: `docs/design/explicit-transaction.md` の「#4345 の実装記録」
+- 関数 DDL・`removed`・SCHEMA の削除／改名／要素つき作成・SCHEMA 配下の作成との混在は固定文言の `0A000` のまま。`tracked: #4345` は 0 行にし、受け皿は #4346・#4350・#3533・#4354 へ付け替えた
+- 依存・`unsafe` の変更: なし
+- 対象外: #4346・#4347・#4350・#4335・#4338・#4341・#4354・#3534
+
+## Issue #4346 guarded の種別の Tx で結合 DML・MERGE・データ変更 CTE を受理する
+
+- 許可リスト `schema_usage_only_allows` が `GuardedWiring::is_open()` のとき、結合 DML・`MERGE`・データ変更 CTE とその `EXPLAIN` 系を、本体の腕と共有する形の述語つきで受理する（SQL-80・SQL-40・RLS-13・TABLE-45）。結果は同じ DDL を先に確定させたオラクルと一致する。設計記録: `docs/design/explicit-transaction.md` の「#4346 の実装記録」
+- `tracked: #4346` は 0 行にした。テスト: `sql4346_oracle`
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: guarded の Tx のカーソル（#3533）・#4347・#4350・#4335・#4341

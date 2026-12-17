@@ -861,6 +861,11 @@ impl GuardedMarks {
         self.0 == 0
     }
 
+    /// 2 つの集合が共通の種別を持つか。
+    pub(crate) const fn intersects(self, other: GuardedMarks) -> bool {
+        self.0 & other.0 != 0
+    }
+
     /// `self` の種別がすべて `other` に含まれるか（空集合はどの集合の部分集合でもある）。
     pub(crate) const fn is_subset_of(self, other: GuardedMarks) -> bool {
         self.0 & !other.0 == 0
@@ -873,7 +878,7 @@ impl GuardedMarks {
 }
 
 /// guarded の印を後続文の判定へ結線する単位。単位ごとの能力をここ 1 か所の表で持つ。
-/// どの単位の [`Self::kinds`] にも入れない種別は、[`SessionTransaction::guarded_wired_unit`] が `None` を返し閉じる。
+/// どの単位の [`Self::kinds`] にも入れない種別は、[`SessionTransaction::guarded_wiring`] が `None` を返し閉じる。
 /// 単位・kinds の追加は、和を見る読み手の監査表（`docs/design/explicit-transaction.md`）の見直しを伴う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GuardedUnit {
@@ -906,11 +911,6 @@ impl GuardedUnit {
         }
     }
 
-    /// 他の DDL（関係・SCHEMA・改名・DROP 等）を積んでいないことを要るか。`Policy` だけ要らない（ポリシーの適用点が write txn を読むため）。
-    pub(crate) const fn requires_clean(self) -> bool {
-        !matches!(self, Self::Policy)
-    }
-
     /// 解決器・ACL・COPY の宛先の読み取り元を共有 write txn へそろえる単位か。
     pub(crate) const fn acl_reads_writer(self) -> bool {
         matches!(self, Self::SchemaUsage | Self::AclCatalog)
@@ -920,10 +920,53 @@ impl GuardedUnit {
     pub(crate) const fn copy_persistent_only(self) -> bool {
         matches!(self, Self::AclCatalog | Self::Trigger)
     }
+}
 
-    /// 簡易クエリの許可リストで、列挙した形を受理する単位か。`SchemaUsage` は別経路（`schema_usage_only`）で判定する。
-    pub(crate) const fn statement_followers(self) -> bool {
-        !matches!(self, Self::SchemaUsage)
+/// 印の和が収まる結線単位の集合と、その状態の能力（[`SessionTransaction::guarded_wiring`] が返す）。
+/// 能力は単位ごとの表（[`GuardedUnit`]）から合成する。許可リストと読み取り元の述語はこの 1 つを共有する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuardedWiring {
+    units: u8,
+    clean: bool,
+    open: bool,
+}
+
+impl GuardedWiring {
+    fn has(self, unit: GuardedUnit) -> bool {
+        GUARDED_UNITS
+            .iter()
+            .position(|u| *u == unit)
+            .is_some_and(|i| self.units & (1 << i) != 0)
+    }
+
+    /// 和に含まれる単位が 1 つだけで、それが `unit` か。
+    pub(crate) fn is_only(self, unit: GuardedUnit) -> bool {
+        self.has(unit) && self.units.count_ones() == 1
+    }
+
+    /// 他の DDL（関係・SCHEMA・改名・DROP 等）を積んでいないか。
+    pub(crate) const fn is_clean(self) -> bool {
+        self.clean
+    }
+
+    /// 読み取り元を共有 write txn へそろえてよい混在か（除外する状態を積んでいない）。
+    /// `Policy` だけの和は従来どおり結線するが、`open` ではない状態がありうる。
+    pub(crate) const fn is_open(self) -> bool {
+        self.open
+    }
+
+    /// 解決器・ACL・COPY の宛先の読み取り元を共有 write txn へそろえる単位を含むか。
+    pub(crate) fn acl_reads_writer(self) -> bool {
+        GUARDED_UNITS
+            .iter()
+            .any(|u| self.has(*u) && u.acl_reads_writer())
+    }
+
+    /// `COPY` を永続の宛先だけに限る単位を含むか（制限の強い側に合成する）。
+    pub(crate) fn copy_persistent_only(self) -> bool {
+        GUARDED_UNITS
+            .iter()
+            .any(|u| self.has(*u) && u.copy_persistent_only())
     }
 }
 
@@ -2429,40 +2472,79 @@ impl<'e> SessionTransaction<'e> {
         !self.guarded_marks().is_empty()
     }
 
-    /// 印の和がちょうど 1 つの結線単位に収まるとき、その単位を返す（それ以外は `None`）。
-    /// - 該当しない: 空・未結線の種別を含む・単位をまたぐ和・`requires_clean` なのに他の DDL を積んでいる。
-    /// - clamp: 「ちょうど 1 単位」が単位をまたぐ和を閉じる唯一の制限。混在の受理（#4345）はここだけを緩める。
-    /// - 許可リストと読み取り元の述語はこの判定を共有する。片方だけ緩めない（fail-closed）。
-    pub(crate) fn guarded_wired_unit(&self) -> Option<GuardedUnit> {
+    /// 印の和が結線単位の和に収まるとき、その能力を返す（それ以外は `None`＝fail-closed）。
+    /// - 該当しない: 印が空・どの単位にも入らない種別（`Function` 等）を含む・混在で除外する状態
+    ///   （関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・SCHEMA 配下の作成／DROP・追加後の作成）を積んでいる。
+    /// - `Policy` だけの和は従来どおり、他の DDL を積んでいても結線する（ポリシーの適用点が write txn を読むため）。
+    /// - 許可リストと読み取り元の述語はこの判定を共有する。片方だけ緩めない。
+    pub(crate) fn guarded_wiring(&self) -> Option<GuardedWiring> {
         let marks = self.guarded_marks();
-        let unit = GUARDED_UNITS
-            .into_iter()
-            .find(|u| marks.within(u.kinds()))?;
-        (!unit.requires_clean() || self.ddl_guarded_clean()).then_some(unit)
+        if marks.is_empty() || !matches!(&self.state, TxnState::Active(_)) {
+            return None;
+        }
+        let mut units = 0u8;
+        let mut covered = GuardedMarks::default();
+        for (i, u) in GUARDED_UNITS.iter().enumerate() {
+            if marks.intersects(u.kinds()) {
+                units |= 1 << i;
+                covered = covered.union(u.kinds());
+            }
+        }
+        if !marks.is_subset_of(covered) {
+            return None;
+        }
+        let open = self.ddl_guarded_mixable();
+        let policy_only = marks.within(GuardedUnit::Policy.kinds());
+        (open || policy_only).then(|| GuardedWiring {
+            units,
+            clean: self.ddl_guarded_clean(),
+            open,
+        })
+    }
+
+    /// 印が空、または結線の混在として開いてよい Tx か（読み取り元を write txn へそろえる述語の共通部分）。
+    pub(crate) fn guarded_marks_open(&self) -> bool {
+        !self.has_guarded_ddl() || self.guarded_wiring().is_some_and(GuardedWiring::is_open)
     }
 
     /// 積んだ DDL が SCHEMA の USAGE の `GRANT`／`REVOKE` だけの Tx か（Issue #4039）。
     pub(crate) fn ddl_schema_usage_only(&self) -> bool {
-        self.guarded_wired_unit() == Some(GuardedUnit::SchemaUsage)
+        self.guarded_wiring()
+            .is_some_and(|w| w.is_clean() && w.is_only(GuardedUnit::SchemaUsage))
     }
 
     /// 積んだ DDL が権限・ロール・所有者の 1 つ以上だけの Tx か（Issue #4151・#4154）。
     #[cfg(test)]
     pub(crate) fn ddl_acl_catalog_only(&self) -> bool {
-        self.guarded_wired_unit() == Some(GuardedUnit::AclCatalog)
+        self.guarded_wiring()
+            .is_some_and(|w| w.is_clean() && w.is_only(GuardedUnit::AclCatalog))
     }
 
     /// 積んだ DDL がトリガ（`CREATE`／`DROP TRIGGER`）だけの Tx か（Issue #4153）。
     #[cfg(test)]
     pub(crate) fn ddl_trigger_only(&self) -> bool {
-        self.guarded_wired_unit() == Some(GuardedUnit::Trigger)
+        self.guarded_wiring()
+            .is_some_and(|w| w.is_clean() && w.is_only(GuardedUnit::Trigger))
     }
 
     /// 解決器・`search_path`・ACL・COPY の宛先の読み取り元を共有 write txn へそろえてよい Tx か。
     /// 読み取り元の選択点はすべてこの述語を使う。
     pub(crate) fn ddl_acl_writer_wired(&self) -> bool {
-        self.guarded_wired_unit()
-            .is_some_and(GuardedUnit::acl_reads_writer)
+        self.guarded_wiring()
+            .is_some_and(|w| w.is_open() && w.acl_reads_writer())
+    }
+
+    /// 混在で write txn へそろえられない状態（関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・
+    /// SCHEMA 配下の作成／DROP・追加後の作成）を積んでいない `Active` の Tx か。
+    fn ddl_guarded_mixable(&self) -> bool {
+        matches!(&self.state, TxnState::Active(_))
+            && !self.has_function_ddl()
+            && !self.ddl_removed()
+            && !self.ddl_schema_reshaped()
+            && !self.ddl_schema_relations_dropped()
+            && !self.ddl_schema_relations_created()
+            && !self.ddl_schema_types_created()
+            && !self.ddl_schema_added_then_populated()
     }
 
     /// `Active` で、印の種別以外の DDL（関係・SCHEMA・型・関数・改名・DROP）を積んでいない Tx か。
@@ -2616,7 +2698,7 @@ impl<'e> SessionTransaction<'e> {
     pub(crate) fn ddl_schema_added_only(&self) -> bool {
         self.ddl_schema_added()
             && !self.ddl_schema_reshaped()
-            && !self.has_guarded_ddl()
+            && self.guarded_marks_open()
             && !self.ddl_removed()
             && !self.ddl_renamed()
             && !self.ddl_column_renamed()
@@ -5088,42 +5170,29 @@ mod tests {
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
     }
 
-    /// 立っている印と DDL の状態から、旧式（種別ごとの個別述語）で期待値を求める参照モデル。
-    /// 返り値は (usage_only, acl_only, trigger_only, writer_wired, unit)。
-    fn guarded_reference(
-        kinds: &[GuardedKind],
-        clean: bool,
-    ) -> (bool, bool, bool, bool, Option<GuardedUnit>) {
-        let non_empty = !kinds.is_empty();
-        let usage = non_empty && kinds.iter().all(|k| *k == GuardedKind::SchemaUsage) && clean;
-        let acl = non_empty
-            && kinds.iter().all(|k| {
-                matches!(
-                    k,
-                    GuardedKind::Privilege | GuardedKind::Role | GuardedKind::Owner
-                )
-            })
-            && clean;
-        let trig = non_empty && kinds.iter().all(|k| *k == GuardedKind::Trigger) && clean;
-        let policy = non_empty && kinds.iter().all(|k| *k == GuardedKind::Policy);
-        let unit = if usage {
-            Some(GuardedUnit::SchemaUsage)
-        } else if acl {
-            Some(GuardedUnit::AclCatalog)
-        } else if trig {
-            Some(GuardedUnit::Trigger)
-        } else if policy {
-            Some(GuardedUnit::Policy)
-        } else {
-            None
-        };
-        (usage, acl, trig, usage || acl, unit)
+    /// 印の集合と DDL の状態から、単位の表を使わずに期待値を求める独立の参照モデル。
+    /// 返り値は `Option<(clean, open, acl_reads_writer, copy_persistent_only)>`（`None` は結線しない）。
+    fn wiring_reference(kinds: &[GuardedKind], state: &str) -> Option<(bool, bool, bool, bool)> {
+        use GuardedKind::*;
+        if kinds.is_empty() || kinds.contains(&Function) {
+            return None;
+        }
+        let open = state != "removed";
+        let policy_only = kinds.iter().all(|k| *k == Policy);
+        if !open && !policy_only {
+            return None;
+        }
+        let acl = kinds.iter().any(|k| matches!(k, Privilege | Role | Owner));
+        let usage = kinds.contains(&SchemaUsage);
+        let trig = kinds.contains(&Trigger);
+        Some((state == "clean", open, open && (acl || usage), acl || trig))
     }
 
-    /// 全 128 の印の集合 × DDL の状態で、和を入力にした述語が旧式の参照モデルと一致する。
+    /// 全 128 の印の集合 × DDL の状態で、結線の有無と能力が参照モデルと一致する。
+    /// `Policy` だけの和は従来どおり、`removed` でも結線する（回帰なし）。
     #[test]
-    fn guarded_unit_matches_reference_for_every_set() {
-        let (storage, _guard) = open_test_storage("guarded-unit-reference");
+    fn guarded_wiring_matches_reference_for_every_set() {
+        let (storage, _guard) = open_test_storage("guarded-wiring-reference");
         type Dirty = (&'static str, fn(&mut SessionTransaction<'_>));
         let dirty: [Dirty; 6] = [
             ("clean", |_| {}),
@@ -5151,76 +5220,92 @@ mod tests {
                     txn.mark_ddl_guarded(*k);
                 }
                 dirty_fn(&mut txn);
-                let clean = name == "clean";
-                let (usage, acl, trig, writer, unit) = guarded_reference(&kinds, clean);
                 let ctx = format!("{name} {kinds:?}");
-                assert_eq!(txn.ddl_schema_usage_only(), usage, "{ctx}");
-                assert_eq!(txn.ddl_acl_catalog_only(), acl, "{ctx}");
-                assert_eq!(txn.ddl_trigger_only(), trig, "{ctx}");
-                assert_eq!(txn.ddl_acl_writer_wired(), writer, "{ctx}");
-                assert_eq!(txn.guarded_wired_unit(), unit, "{ctx}");
+                let got = txn.guarded_wiring();
+                let want = wiring_reference(&kinds, name);
+                assert_eq!(got.is_some(), want.is_some(), "{ctx}");
+                if let (Some(g), Some((clean, open, reads, copy))) = (got, want) {
+                    assert_eq!(g.is_clean(), clean, "{ctx}");
+                    assert_eq!(g.is_open(), open, "{ctx}");
+                    assert_eq!(g.copy_persistent_only(), copy, "{ctx}");
+                    assert_eq!(txn.ddl_acl_writer_wired(), reads, "{ctx}");
+                }
+                if want.is_none() {
+                    assert!(!txn.ddl_acl_writer_wired(), "{ctx}");
+                }
+                let only = |k: fn(GuardedKind) -> bool| {
+                    !kinds.is_empty() && kinds.iter().all(|x| k(*x)) && name == "clean"
+                };
+                assert_eq!(
+                    txn.ddl_schema_usage_only(),
+                    only(|k| k == GuardedKind::SchemaUsage),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    txn.ddl_acl_catalog_only(),
+                    only(|k| matches!(
+                        k,
+                        GuardedKind::Privilege | GuardedKind::Role | GuardedKind::Owner
+                    )),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    txn.ddl_trigger_only(),
+                    only(|k| k == GuardedKind::Trigger),
+                    "{ctx}"
+                );
             }
         }
     }
 
-    /// 名前付きの組が期待どおり閉じる（混在・未結線の `Function`・clean でない Tx）。
+    /// 名前付きの組が期待どおり開閉する（混在は結線・未結線の `Function` は閉じる）。
     #[test]
-    fn guarded_unit_named_combinations_close_as_expected() {
+    fn guarded_wiring_named_combinations() {
         use GuardedKind::*;
-        let (storage, _guard) = open_test_storage("guarded-unit-named");
-        let cases: [(&[GuardedKind], Option<GuardedUnit>); 17] = [
-            (&[Privilege], Some(GuardedUnit::AclCatalog)),
-            (&[Role], Some(GuardedUnit::AclCatalog)),
-            (&[Owner], Some(GuardedUnit::AclCatalog)),
-            (&[Privilege, Role, Owner], Some(GuardedUnit::AclCatalog)),
-            (&[Policy], Some(GuardedUnit::Policy)),
-            (&[Trigger], Some(GuardedUnit::Trigger)),
-            (&[SchemaUsage], Some(GuardedUnit::SchemaUsage)),
-            (&[Function], None),
-            (&[Privilege, Policy], None),
-            (&[Role, Owner, Policy], None),
-            (&[Trigger, Role], None),
-            (&[Trigger, Privilege, Role, Owner], None),
-            (&[Privilege, Function], None),
-            (&[Policy, Function], None),
-            (&[Trigger, Function], None),
-            (&[SchemaUsage, Function], None),
-            (&[SchemaUsage, Privilege], None),
+        let (storage, _guard) = open_test_storage("guarded-wiring-named");
+        let cases: [(&[GuardedKind], bool, bool); 14] = [
+            (&[Privilege], true, true),
+            (&[Policy], true, false),
+            (&[Trigger], true, false),
+            (&[SchemaUsage], true, true),
+            (&[Privilege, Policy], true, true),
+            (&[Trigger, Role], true, true),
+            (&[SchemaUsage, Privilege], true, true),
+            (&[SchemaUsage, Trigger, Policy], true, true),
+            (&[Function], false, false),
+            (&[Privilege, Function], false, false),
+            (&[Policy, Function], false, false),
+            (&[Trigger, Function], false, false),
+            (&[SchemaUsage, Function], false, false),
+            (
+                &[Privilege, Role, Owner, Policy, Trigger, SchemaUsage],
+                true,
+                true,
+            ),
         ];
-        for (kinds, expected) in cases {
+        for (kinds, wired, writer) in cases {
             let (mut txn, _ss) = explicit_txn(&storage);
             for k in kinds {
                 txn.mark_ddl_guarded(*k);
             }
-            assert_eq!(txn.guarded_wired_unit(), expected, "{kinds:?}");
-            assert_eq!(
-                txn.ddl_acl_writer_wired(),
-                matches!(
-                    expected,
-                    Some(GuardedUnit::SchemaUsage | GuardedUnit::AclCatalog)
-                ),
-                "{kinds:?}"
-            );
+            assert_eq!(txn.guarded_wiring().is_some(), wired, "{kinds:?}");
+            assert_eq!(txn.ddl_acl_writer_wired(), writer, "{kinds:?}");
         }
-        // Policy だけは他の DDL（関係）と同居しても単位が立つ。他は閉じる。
-        for (kind, expected) in [
-            (Policy, Some(GuardedUnit::Policy)),
-            (Privilege, None),
-            (Trigger, None),
-        ] {
+        // 関数 DDL と同居する混在は閉じる（Policy だけは従来どおり）。
+        for (kind, wired) in [(Policy, true), (Privilege, false), (Trigger, false)] {
             let (mut txn, _ss) = explicit_txn(&storage);
             txn.mark_ddl_guarded(kind);
-            txn.mark_ddl_started();
-            assert_eq!(txn.guarded_wired_unit(), expected, "{kind:?}");
+            txn.mark_function_written("t");
+            assert_eq!(txn.guarded_wiring().is_some(), wired, "{kind:?}");
         }
-        // `ROLLBACK TO` で後の印を戻すと単位も戻る。
+        // `ROLLBACK TO` で後の印を戻すと和も戻る。
         let (mut txn, mut ss) = explicit_txn(&storage);
         txn.mark_ddl_guarded(Privilege);
         txn.savepoint("a", &ss).unwrap();
-        txn.mark_ddl_guarded(Policy);
-        assert_eq!(txn.guarded_wired_unit(), None);
+        txn.mark_ddl_guarded(Function);
+        assert!(txn.guarded_wiring().is_none());
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
-        assert_eq!(txn.guarded_wired_unit(), Some(GuardedUnit::AclCatalog));
+        assert!(txn.guarded_wiring().is_some());
     }
 
     /// 各単位の kinds は互いに素（単位が高々 1 つに定まる前提）。

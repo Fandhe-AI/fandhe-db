@@ -87,11 +87,24 @@ fn removed_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
     assert_fixed_rejection(REMOVED_CLOSED);
 }
 
-/// 未結線の `guarded`（ロール・トリガ等の DDL。権限は Issue #4151 で受理に変わった）の Tx の `USING PLAN` は従来どおり固定文言の拒否。
-// tracked: #4345
+/// 結線済みの `guarded` の混在（ロールとポリシー）の Tx の `USING PLAN` は受理され、結果は同じ DDL を先に確定させた世界（オラクル）と一致する。
 #[test]
-fn guarded_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
-    assert_fixed_rejection(GUARDED_CLOSED);
+fn guarded_mixture_tx_matches_the_committed_ddl_oracle() {
+    let (ddl, _) = GUARDED_CLOSED;
+    let ddls: Vec<&str> = ddl.split(" ;; ").collect();
+    for target in ["files", "files_b"] {
+        let q = format!("SELECT path FROM {target} USING PLAN('find alpha') LIMIT 5");
+        let w = base_world(&format!("sql3743rj-g-{target}"));
+        let got = run_in_tx(&w, &ddls, &q);
+        let wb = base_world(&format!("sql3743rj-gb-{target}"));
+        let mut s = operator("alice");
+        for d in &ddls {
+            auto(&wb, "alice", &mut s, d);
+        }
+        let want = run_in_tx(&wb, &[], &q);
+        assert_eq!(got, want, "{target}");
+        assert!(!got.contains("after privilege"), "{target}: {got}");
+    }
 }
 
 /// `INSERT ... SELECT` の内側の `USING PLAN` は、DDL の有無によらず autocommit でも同じ `0A000`（LLM・embedder の I/O を

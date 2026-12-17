@@ -318,17 +318,17 @@ fn rollback_to_after_ddl_over_declared_cursor_is_closed_and_missing_name_is_3400
     );
 }
 
-// tracked: #4335, #4346, #3534, #4339
+// tracked: #4335, #3533, #3534, #4339
 #[test]
 fn closed_forms_stay_fixed_message_0a000() {
-    // removed（改名先が確定済みの RENAME TO）・guarded・WITH HOLD。受け皿: #4335・#4346・#3534。
+    // removed（改名先が確定済みの RENAME TO）・guarded・WITH HOLD。受け皿: #4335・#3533・#3534。
     let cases: [(&[&str], &str); 4] = [
         // tracked: #4335
         (
             &["DROP TABLE u", "ALTER TABLE t RENAME TO u"],
             "DECLARE c CURSOR FOR SELECT id FROM u",
         ),
-        // tracked: #4346
+        // tracked: #3533
         (
             &["ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
             "DECLARE c CURSOR FOR SELECT id FROM t",

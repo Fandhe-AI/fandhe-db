@@ -225,21 +225,39 @@ fn rollback_to_after_ddl_keeps_the_ddl_and_undoes_later_writes() {
 }
 
 /// 拡張クエリの Execute が失敗して `Failed` になった後、`ROLLBACK TO` で `InTransaction` に戻り、同じ文の再送が基準と一致する。
-// tracked: #4345
+/// 閉じる状態（名前を消す DDL とロールの DDL の同居）の後に失敗した形は、`ROLLBACK TO` で復帰して基準と一致する。
+// tracked: #4335
 #[test]
 fn failed_extended_execute_recovers_via_rollback_to() {
+    let mut failed = 0;
     for name in NAMES {
         let (w, mut s) = ddl_world(&format!("s4049w-failed-{name}"));
         let mut t = begin_with_ddl(&w, &mut s, true);
         ok(&w.core, "alice", &mut s, &mut t, "SAVEPOINT sp");
-        // 権限・ロール系の DDL の後は、同じ Tx の `EXPLAIN` が固定文言の `0A000` で `Failed` になる。
+        // 名前を消す DDL とロール系の DDL の同居の後は、同じ Tx の `EXPLAIN` が固定文言の `0A000` で `Failed` になる。
         ok(&w.core, "alice", &mut s, &mut t, "CREATE ROLE rx");
+        ok(
+            &w.core,
+            "alice",
+            &mut s,
+            &mut t,
+            "ALTER TABLE t RENAME TO t_rn",
+        );
+        ok(
+            &w.core,
+            "alice",
+            &mut s,
+            &mut t,
+            "ALTER TABLE t_rn RENAME TO t",
+        );
         let p = parse(&w, &s, &t, form(name));
         let st = stages(&w, "alice", &mut s, &mut t, &p, &[]);
-        assert!(
-            st.execute.starts_with("0A000") && st.execute.ends_with("[Failed]"),
-            "{name}: {st:?}"
-        );
+        if !st.execute.starts_with("0A000") {
+            assert_eq!(st.execute, oracle(name), "{name}: {st:?}");
+            continue;
+        }
+        failed += 1;
+        assert!(st.execute.ends_with("[Failed]"), "{name}: {st:?}");
         ok(&w.core, "alice", &mut s, &mut t, "ROLLBACK TO sp");
         assert_eq!(
             format!("{:?}", t.status()),
@@ -249,4 +267,5 @@ fn failed_extended_execute_recovers_via_rollback_to() {
         let st = stages(&w, "alice", &mut s, &mut t, &p, &[]);
         assert_eq!(st.execute, oracle(name), "{name}: {st:?}");
     }
+    assert!(failed > 0);
 }

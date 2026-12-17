@@ -13175,7 +13175,13 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         // 権限・USAGE の DDL だけの Tx（`txn_ddl::acl_writer_for`）は、関数 EXECUTE の拒否集合も同じ write txn から引く
         // （同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
-        let _function_acl_scope = match txn_ddl::acl_source_for_wired_txn(txn) {
+        let function_acl_src = txn_ddl::acl_source_for_wired_txn(txn).or_else(|| {
+            // 関係の DDL を積んだ混在も write txn から引く（同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
+            txn.ddl_acl_writer_wired()
+                .then(|| txn_ddl::acl_source_for_txn(txn))
+                .flatten()
+        });
+        let _function_acl_scope = match function_acl_src {
             Some(src) => self.function_acl_scope_src(ctx, session, src)?,
             None if txn.status() == crate::sql::transaction::TransactionStatus::Idle => {
                 self.function_acl_scope_pinned(ctx, session)?

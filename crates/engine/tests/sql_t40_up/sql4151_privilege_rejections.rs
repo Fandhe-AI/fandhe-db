@@ -39,14 +39,11 @@ fn writes_are_accepted() {
     }
 }
 
-/// 列挙外の形（結合 DML・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル）も閉じたまま（#3533 の残件）。
-// tracked: #4346, #4347
+/// 列挙外の形（CTAS・SEQUENCE 関数・カーソル）も閉じたまま（#3533 の残件）。
+// tracked: #3533, #4347
 #[test]
 fn unlisted_forms_stay_closed() {
     for sql in [
-        "UPDATE s.t SET a = x.a FROM s.t AS x",
-        "DELETE FROM s.t USING s.t AS x WHERE s.t.a = x.a",
-        "WITH d AS (DELETE FROM s.t RETURNING a) SELECT a FROM d",
         "CREATE TABLE s.t2 AS SELECT a FROM s.t",
         "DECLARE c CURSOR FOR SELECT a FROM t",
     ] {
@@ -60,10 +57,9 @@ fn unlisted_forms_stay_closed() {
     }
 }
 
-/// 他の DDL・他種別との混在は、読み取りも固定文言で閉じる（#3533 の残件）。
-// tracked: #4345
+/// 他の DDL・他種別との混在も読み取りを受理する（結果はオラクルと一致: `sql4345_guarded_mixtures`）。
 #[test]
-fn mixtures_stay_closed() {
+fn mixtures_are_accepted() {
     let mixes: &[&[&str]] = &[
         &["GRANT USAGE ON SCHEMA s TO rc", GRANT],
         &[GRANT, "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
@@ -85,8 +81,8 @@ fn mixtures_stay_closed() {
             step_ok(&core, "alice", &mut a, &mut txn, d);
         }
         let r = step(&core, "alice", &mut a, &mut txn, "SELECT a FROM s.t");
-        assert!(r.starts_with("0A000"), "{ddls:?}: {r}");
-        assert_eq!(txn.status(), TransactionStatus::Failed, "{ddls:?}");
+        assert!(r.starts_with("rows"), "{ddls:?}: {r}");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction, "{ddls:?}");
     }
 }
 
