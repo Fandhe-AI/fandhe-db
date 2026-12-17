@@ -4148,3 +4148,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `core/oid_ledger_tenant_object_tests.rs`（作成・置換・改名・削除・失敗・巻き戻し・R1・停止中・カタログ `0A000`。`tracked: #3345, #3346`）・`catalog/oid_ddl/tests.rs`
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: 初期ロールと導入前の 4 種別（#4380）・共有 `public` 表の管理経路の改名・削除での追随（#4384）・従属物の OID（#4379）・3 テナントの越境（#4383）
+
+## Issue #4379 制約・既定値・行型・配列型の従属物に OID を割り当てる
+
+- SCHEMA 配下の表・ビュー・matview に行型・配列型、ENUM 型に配列型、表に制約（PK・UNIQUE・CHECK・FK）と既定値の OID を、親の OID を含む鍵で払い出す。親の削除で従属物の行も同じ txn で消す。鍵の形・判断・先取りの量は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4379）」
+- スキーマの書き戻し箇所の監査: 制約・既定値が変わりうる箇所（CREATE TABLE・ADD/DROP COLUMN・ADD/DROP CONSTRAINT・SET/DROP DEFAULT・DROP EXPRESSION・FK 除去・UNIQUE 索引の制約除去・移行 IDENTITY・索引作成の UNIQUE 反映）から `sync_table_dependents_in_txn` を呼ぶ。キーが変わらない箇所（NOT NULL・列改名・型変更・改名・SET SCHEMA・子表の FK 参照先書き換え）は呼ばない
+- テスト: `core/oid_ledger_dependent_tests.rs`（作成・ALTER・改名・削除・CASCADE・失敗・巻き戻し・R1・一時表・停止中・カタログ `0A000`。`tracked: #3345, #3346`）・`catalog/oid_ddl/tests.rs`・`catalog/oid_ledger/tests.rs`。既存の台帳テストは従属物の行の分だけ期待値を更新した
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 導入前のオブジェクト（#4380）・共有 `public` の従属物（#4384）・UNIQUE・PK の索引の OID と `pg_depend`（#3346）・3 テナントの越境（#4383）

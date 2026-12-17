@@ -134,6 +134,8 @@ mod deferred_writer_tests;
 #[cfg(test)]
 mod oid_ledger_ddl_tests;
 #[cfg(test)]
+mod oid_ledger_dependent_tests;
+#[cfg(test)]
 mod oid_ledger_rename_tests;
 #[cfg(test)]
 mod oid_ledger_tenant_object_tests;

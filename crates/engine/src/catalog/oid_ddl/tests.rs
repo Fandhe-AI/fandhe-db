@@ -57,7 +57,7 @@ fn register_forget_and_stale_row_replacement() {
     crate::recovery::commit_boundary::commit(w).expect("commit");
     assert_eq!(
         lookup(&s, OidObjectKind::Table, SCHEMA_KEY),
-        Some(TENANT_OID_MIN + 1)
+        Some(TENANT_OID_MIN + 3)
     );
     let w = s.begin_write_txn().expect("txn");
     forget_dropped_in_txn(&w, OidObjectKind::Table, SCHEMA_KEY).expect("drop");
@@ -185,4 +185,67 @@ fn schema_range_sweep_covers_functions_triggers_and_policies() {
     assert_eq!(lookup(&s, OidObjectKind::Trigger, "#1.t/tg"), None);
     assert_eq!(lookup(&s, OidObjectKind::Policy, "#1.t/p"), None);
     assert!(lookup(&s, OidObjectKind::Policy, "#2.t/p").is_some());
+}
+
+#[test]
+fn dependent_keys_are_fixed_width_and_injective() {
+    assert_eq!(oid_key(TENANT_OID_MIN).len(), 10);
+    assert_eq!(oid_key(oid_ledger::TENANT_OID_MAX).len(), 10);
+    assert_eq!(
+        dependent_range(TENANT_OID_MIN),
+        ("1073741824/".to_string(), "10737418240".to_string())
+    );
+    // 親の OID・種別の文字のどれかが違えば、名前が同じ（`/` を含む）でも鍵は別になる。
+    let key = |oid: u32, tag: char, name: &str| format!("{}/{tag}/{name}", oid_key(oid));
+    let (a, b) = (TENANT_OID_MIN, TENANT_OID_MIN + 1);
+    assert_ne!(key(a, 'u', "x/y"), key(b, 'u', "x/y"));
+    assert_ne!(key(a, 'u', "x/y"), key(a, 'c', "x/y"));
+    assert_ne!(key(a, 'u', "x/y"), key(a, 'u', "x/z"));
+    let long = "n".repeat(oid_ledger::MAX_OBJECT_KEY_LEN);
+    assert!(checked_key(key(a, 'c', &long)).is_err());
+}
+
+#[test]
+fn sync_is_a_noop_without_a_guard_or_without_a_table_oid() {
+    let (_d, s) = open("oid-ddl-dep-noop");
+    let w = s.begin_write_txn().expect("txn");
+    sync_table_dependents_in_txn(&w, SCHEMA_KEY).expect("no guard");
+    w.abort().expect("abort");
+    prefetch_oid_headroom(&s, A, 4).expect("prefetch");
+    let _g = arm_oid_ddl_scope(&s, A);
+    let w = s.begin_write_txn().expect("txn");
+    sync_table_dependents_in_txn(&w, SCHEMA_KEY).expect("no oid");
+    sync_table_dependents_in_txn(&w, "public_table").expect("public");
+    w.abort().expect("abort");
+}
+
+#[test]
+fn row_and_array_types_follow_their_parent() {
+    let (_d, s) = open("oid-ddl-dep-types");
+    prefetch_oid_headroom(&s, A, 16).expect("prefetch");
+    let _g = arm_oid_ddl_scope(&s, A);
+    let w = s.begin_write_txn().expect("txn");
+    register_created_in_txn(&w, OidObjectKind::Table, SCHEMA_KEY).expect("create");
+    register_created_in_txn(&w, OidObjectKind::EnumType, "#1.e").expect("enum");
+    register_created_in_txn(&w, OidObjectKind::Sequence, "#1.q").expect("seq");
+    crate::recovery::commit_boundary::commit(w).expect("commit");
+    let t = TENANT_OID_MIN;
+    assert_eq!(lookup(&s, OidObjectKind::RowType, &oid_key(t)), Some(t + 1));
+    assert_eq!(
+        lookup(&s, OidObjectKind::ArrayType, &oid_key(t + 1)),
+        Some(t + 2)
+    );
+    assert_eq!(lookup(&s, OidObjectKind::EnumType, "#1.e"), Some(t + 3));
+    assert_eq!(
+        lookup(&s, OidObjectKind::ArrayType, &oid_key(t + 3)),
+        Some(t + 4)
+    );
+    assert_eq!(lookup(&s, OidObjectKind::Sequence, "#1.q"), Some(t + 5));
+    let w = s.begin_write_txn().expect("txn");
+    forget_dropped_in_txn(&w, OidObjectKind::Table, SCHEMA_KEY).expect("drop");
+    forget_schema_objects_in_txn(&w, 1, false).expect("schema");
+    crate::recovery::commit_boundary::commit(w).expect("commit");
+    assert_eq!(lookup(&s, OidObjectKind::RowType, &oid_key(t)), None);
+    assert_eq!(lookup(&s, OidObjectKind::ArrayType, &oid_key(t + 1)), None);
+    assert_eq!(lookup(&s, OidObjectKind::ArrayType, &oid_key(t + 3)), None);
 }

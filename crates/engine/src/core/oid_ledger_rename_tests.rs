@@ -69,7 +69,6 @@ fn txn_run<'e>(
     }
 }
 
-/// 確定状態のスコープの逆引き全件 `(oid, kind, key)`。
 fn ledger(core: &EngineCore, scope: &str) -> Rows {
     let r = core.storage.db().begin_read().expect("read");
     scan_reverse_in_txn(&r, scope, TENANT_OID_MIN, TENANT_OID_MAX, MAX_REVERSE_SCAN).expect("scan")
@@ -151,15 +150,15 @@ fn full_rollback_never_reuses_an_oid_read_inside_the_txn() {
     let inside = ledger_in_txn(&txn, A);
     assert_eq!(
         inside.len(),
-        1,
-        "the uncommitted OID is readable in the txn"
+        3,
+        "the uncommitted table, row type and array type are readable in the txn"
     );
-    let x = inside[0].0;
+    let x = max_oid(&inside);
     txn_run(&core, A, &mut s, &mut txn, "ROLLBACK");
     assert!(ledger(&core, A).is_empty());
     run(&core, A, &mut s, "CREATE TABLE s.a (a TEXT)");
     let rows = ledger(&core, A);
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 3);
     assert!(
         rows[0].0 > x,
         "{} must be above the rolled back {x}",
@@ -293,8 +292,8 @@ fn oids_survive_restart_and_rename_and_rolled_back_values_stay_skipped() {
     };
     assert_eq!(
         before.len(),
-        8,
-        "two tables, serial, index, view, matview, seq, enum"
+        18,
+        "8 objects plus 4 row types, 5 array types and 1 SERIAL default"
     );
 
     let core = open_core(&path);

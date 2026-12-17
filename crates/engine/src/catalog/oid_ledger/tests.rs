@@ -435,3 +435,54 @@ fn remove_range_is_closed_and_bounded() {
     assert!(get(A, OidObjectKind::View, "#1.v").is_some());
     assert!(get("b", OidObjectKind::Table, "#1.a").is_some());
 }
+
+#[test]
+fn forward_range_scan_is_closed_scoped_and_bounded() {
+    let (_d, s) = open("oid-ledger-fwd-range");
+    for (scope, kind, key, oid) in [
+        (A, OidObjectKind::Constraint, "1/p", OID1),
+        (A, OidObjectKind::Constraint, "1/u/x", OID1 + 1),
+        (A, OidObjectKind::Constraint, "10", OID1 + 2),
+        (A, OidObjectKind::ColumnDefault, "1/0", OID1 + 3),
+        ("b", OidObjectKind::Constraint, "1/q", OID1 + 4),
+    ] {
+        put(&s, scope, kind, key, oid).expect("put");
+    }
+    let r = s.db().begin_read().expect("read");
+    let got =
+        scan_forward_range_in_txn(&r, A, OidObjectKind::Constraint, "1/", "10", 8).expect("scan");
+    assert_eq!(
+        got,
+        vec![
+            ("1/p".to_string(), OID1),
+            ("1/u/x".to_string(), OID1 + 1),
+            ("10".to_string(), OID1 + 2)
+        ]
+    );
+    assert!(scan_forward_range_in_txn(&r, A, OidObjectKind::Constraint, "1/", "10", 2).is_err());
+    assert!(
+        scan_forward_range_in_txn(&r, A, OidObjectKind::Constraint, "z", "a", 2)
+            .expect("empty")
+            .is_empty()
+    );
+    assert!(scan_forward_range_in_txn(
+        &r,
+        A,
+        OidObjectKind::Constraint,
+        "1/",
+        "10",
+        MAX_REVERSE_SCAN + 1
+    )
+    .is_err());
+}
+
+#[test]
+fn forward_range_scan_on_a_missing_table_is_empty() {
+    let (_d, s) = open("oid-ledger-fwd-missing");
+    let r = s.db().begin_read().expect("read");
+    assert!(
+        scan_forward_range_in_txn(&r, A, OidObjectKind::Constraint, "1/", "10", 8)
+            .expect("scan")
+            .is_empty()
+    );
+}
