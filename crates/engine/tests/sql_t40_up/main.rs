@@ -355,6 +355,7 @@ mod sql4337_txn_cursor_after_ddl;
 mod sql4344_revoke_sqlstate_after_ddl;
 mod sql4345_guarded_mixtures;
 mod sql4346_oracle;
+mod sql4347_oracle;
 mod sql43_from_less_select;
 mod sql44_from_alias;
 mod sql44_qualified_star;

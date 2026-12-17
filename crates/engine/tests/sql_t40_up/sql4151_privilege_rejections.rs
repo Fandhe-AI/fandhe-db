@@ -39,22 +39,18 @@ fn writes_are_accepted() {
     }
 }
 
-/// 列挙外の形（CTAS・SEQUENCE 関数・カーソル）も閉じたまま（#3533 の残件）。
-// tracked: #3533, #4347
+/// 列挙外の形（カーソル）は閉じたまま（#3533 の残件）。CTAS・SEQUENCE 関数は `sql4347_oracle` が受理を固定する。
+// tracked: #3533
 #[test]
 fn unlisted_forms_stay_closed() {
-    for sql in [
-        "CREATE TABLE s.t2 AS SELECT a FROM s.t",
-        "DECLARE c CURSOR FOR SELECT a FROM t",
-    ] {
-        let (core, _g) = world("sql4151-u", false);
-        let mut a = owner(0);
-        let mut txn = core.new_session_transaction();
-        step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
-        step_ok(&core, "alice", &mut a, &mut txn, GRANT);
-        let r = step(&core, "alice", &mut a, &mut txn, sql);
-        assert!(r.contains('|') && !r.starts_with("rows"), "{sql}: {r}");
-    }
+    let sql = "DECLARE c CURSOR FOR SELECT a FROM t";
+    let (core, _g) = world("sql4151-u", false);
+    let mut a = owner(0);
+    let mut txn = core.new_session_transaction();
+    step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
+    step_ok(&core, "alice", &mut a, &mut txn, GRANT);
+    let r = step(&core, "alice", &mut a, &mut txn, sql);
+    assert!(r.contains('|') && !r.starts_with("rows"), "{sql}: {r}");
 }
 
 /// 他の DDL・他種別との混在も読み取りを受理する（結果はオラクルと一致: `sql4345_guarded_mixtures`）。
@@ -172,8 +168,8 @@ fn responses_do_not_depend_on_other_tenants() {
 }
 
 /// 関数 EXECUTE の拒否集合も同じ write txn から引く。同じ Tx の `GRANT`／`REVOKE EXECUTE` の後は、UDF を呼ぶ読み取りが
-/// オラクルと一致し、確定済みの ACL で決まらない。
-// tracked: #4347
+/// オラクルと一致し、確定済みの ACL で決まらない。最上位の `SELECT f()` は意図的な拒否（固定文言）のまま。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn function_execute_follows_the_write_txn() {
     let revoke_public = "REVOKE EXECUTE ON FUNCTION f FROM PUBLIC";
@@ -212,11 +208,15 @@ fn function_execute_follows_the_write_txn() {
         ] {
             let oracle = run_one(false, pre, ddl, sql);
             let target = run_one(true, pre, ddl, sql);
-            // 受理する形はオラクルと一致し、閉じた形（ルーチンを呼ぶ定数 SELECT。#3533 の残件）は固定文言で拒否する。
-            assert!(
-                oracle == target || (target.starts_with("0A000") && target.contains(FIXED)),
-                "{sql} / {ddl}: {oracle} / {target}"
-            );
+            // 最上位の `SELECT f()` は固定文言で拒否し、FROM・WHERE の位置はオラクルと一致する。
+            if sql == "SELECT f()" {
+                assert!(
+                    target.starts_with("0A000") && target.contains(FIXED),
+                    "{sql} / {ddl}: {oracle} / {target}"
+                );
+            } else {
+                assert_eq!(oracle, target, "{sql} / {ddl}");
+            }
         }
     }
 }

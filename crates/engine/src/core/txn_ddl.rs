@@ -845,6 +845,7 @@ fn guarded_followers_allow(
         || (guarded_follower_forms_open(txn)
             && schema_usage_only_allows(
                 session,
+                txn,
                 parsed,
                 temp_routed,
                 txn.guarded_wiring().is_some_and(GuardedWiring::is_open),
@@ -860,10 +861,11 @@ fn guarded_follower_forms_open(txn: &SessionTransaction<'_>) -> bool {
 /// 受理する形の許可リスト。解決器・`search_path`・ACL は write txn から引く（`EngineCore::schema_usage_writer`）。
 /// 結合 DML・`MERGE`・データ変更 CTE とそれらの `EXPLAIN` は `open`（混在の除外状態を積んでいない）のときだけ受理し、
 /// 形の述語は本体の腕と共有する（Issue #4346。SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ）。
-/// 列挙外（CTAS・`setval`・一時表の経路・ルーチン呼び出し・カーソル等）は既定で `false`
+/// 列挙外（一時表の経路・ルーチン呼び出し・カーソル等）は既定で `false`
 /// （従来の guarded の許可リストで判定される）。拡張クエリも同じ許可リストで受理する（Issue #4040・#4343）。
 fn schema_usage_only_allows(
     session: &SessionState,
+    txn: &SessionTransaction<'_>,
     parsed: &ParsedSql,
     temp_routed: bool,
     open: bool,
@@ -893,11 +895,41 @@ fn schema_usage_only_allows(
         ParsedSql::DataModifyingCte(_) => {
             open && schema_added_write_form_allowed(session, parsed, false)
         }
+        ParsedSql::CreateTableAs(_) => {
+            open && post_ddl_ctas_state_allowed(txn)
+                && schema_added_write_form_allowed(session, parsed, txn.ddl_schema_added_only())
+        }
+        ParsedSql::SequenceFunction(_) => {
+            open && post_ddl_sequence_state_allowed(txn)
+                && schema_added_write_form_allowed(session, parsed, txn.ddl_schema_added_only())
+        }
+        ParsedSql::Statement(Statement::ConstSelect(v))
+            if crate::sql::const_select::calls_sequence_only(v, session.udfs()) =>
+        {
+            open && post_ddl_sequence_state_allowed(txn)
+        }
+        ParsedSql::Statement(Statement::Scan(v))
+            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) =>
+        {
+            open && post_ddl_sequence_state_allowed(txn)
+        }
         ParsedSql::Statement(stmt) => {
             !is_session_variable_statement(stmt) && post_ddl_top_level_read_allowed(session, stmt)
         }
         _ => false,
     }
+}
+
+/// CTAS を受理してよい DDL の積み方か。許可リスト（早期 `Ok` を含む）と本体の腕が共有する唯一の述語。
+fn post_ddl_ctas_state_allowed(txn: &SessionTransaction<'_>) -> bool {
+    !txn.ddl_removed()
+        && !txn.ddl_recreated()
+        && (!txn.ddl_schema_changed() || txn.ddl_schema_added_only())
+}
+
+/// `setval`・`lastval`・採番つきの読み取りを受理してよい DDL の積み方か（[`post_ddl_ctas_state_allowed`] と同じ役割）。
+fn post_ddl_sequence_state_allowed(txn: &SessionTransaction<'_>) -> bool {
+    !txn.ddl_removed() && (!txn.ddl_schema_changed() || txn.ddl_schema_added_only())
 }
 
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
@@ -1002,7 +1034,9 @@ pub(super) fn check_post_ddl_statement(
         return check_after_schema_relation_dropped(parsed);
     }
     // Issue #4039: SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx は、列挙した形を受理する（下の汎用の腕へ落とさない）。
-    if txn.ddl_schema_usage_only() && schema_usage_only_allows(session, parsed, temp_routed, true) {
+    if txn.ddl_schema_usage_only()
+        && schema_usage_only_allows(session, txn, parsed, temp_routed, true)
+    {
         return Ok(());
     }
     if !guarded_marks_all_wired(txn) {
@@ -1060,10 +1094,9 @@ pub(super) fn check_post_ddl_statement(
         // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SCHEMA 配下や改名先が
         // 確定済みの `RENAME TO`・他の `RENAME`。受け皿は #3533）だけ拒否する。`DROP SEQUENCE`・RESTART の無いオプション変更は
         // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（意図的な拒否）の間だけ拒否する。
-        // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。#3533 の残件）。
+        // guarded の Tx は許可リスト（`schema_usage_only_allows`）が `open` のときだけ通す。
         ParsedSql::SequenceFunction(_) => {
-            !removed
-                && (!schema_changed || added_only)
+            post_ddl_sequence_state_allowed(txn)
                 && schema_added_write_form_allowed(session, parsed, added_only)
         }
         // Issue #3548: `INSERT ... SELECT` は、束縛（挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON
@@ -1088,9 +1121,7 @@ pub(super) fn check_post_ddl_statement(
         // 結線済みの RENAME TO・RENAME COLUMN の後は、読み取りが write txn と重ね見で閉じるため受理する（Issue #4336）。
         // 一時表の CTAS は構文段で拒否済みだが、振り分けの包みが付いた形も多重防御として閉じる。
         ParsedSql::CreateTableAs(_) => {
-            !removed
-                && !txn.ddl_recreated()
-                && (!schema_changed || added_only)
+            post_ddl_ctas_state_allowed(txn)
                 && !temp_routed
                 && schema_added_write_form_allowed(session, parsed, added_only)
         }
@@ -1171,14 +1202,14 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::Statement(Statement::ConstSelect(v))
             if crate::sql::const_select::calls_sequence_only(v, session.udfs()) =>
         {
-            !removed && (!schema_changed || added_only) && !temp_routed
+            post_ddl_sequence_state_allowed(txn) && !temp_routed
         }
         // Issue #4280: 投影に `nextval`・`currval` を持つ単一表走査。読み取り（走査）と採番の両方の条件を満たすときだけ受理する。
         // 単一表の `Scan` は [`post_ddl_read_allowed`] が常に受理する形なので、ここは採番側の条件だけを足す。
         ParsedSql::Statement(Statement::Scan(v))
             if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) =>
         {
-            !removed && (!schema_changed || added_only) && !temp_routed
+            post_ddl_sequence_state_allowed(txn) && !temp_routed
         }
         // Issue #4337: カーソルは宣言時に行を確定し、読み取りは write txn から行う。`DECLARE` の内側の形は入口
         // （`check_post_ddl_cursor_inner`）、宣言の後に DDL が入った個体は `FETCH`／`MOVE` の入口が閉じる。
@@ -3212,6 +3243,36 @@ mod wired_predicate_tests {
                 }
             }
         }
+    }
+
+    /// CTAS・SEQUENCE 関数の状態述語（許可リストと本体の腕が共有）は、名前が消える DDL を積んだ Tx で閉じる。
+    /// `SessionTransaction::guarded_marks_open` は印が無ければ真、関数の印を含めば偽。
+    #[test]
+    fn ctas_and_sequence_state_predicates_follow_the_marks() {
+        use super::{post_ddl_ctas_state_allowed, post_ddl_sequence_state_allowed};
+        let path = unique_db_path("wired-ctas-state");
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path).expect("open storage");
+        let fresh = || {
+            let mut txn = SessionTransaction::new(TransactionLimits::default());
+            txn.begin(&storage, &SessionState::default()).unwrap();
+            txn
+        };
+        let mut clean = fresh();
+        assert!(clean.guarded_marks_open());
+        assert!(post_ddl_ctas_state_allowed(&clean) && post_ddl_sequence_state_allowed(&clean));
+        clean.mark_ddl_guarded(GuardedKind::Privilege);
+        assert!(clean.guarded_marks_open());
+        let mut removed = fresh();
+        removed.mark_ddl_started();
+        removed.mark_ddl_done(true, Vec::new());
+        assert!(!post_ddl_ctas_state_allowed(&removed));
+        assert!(!post_ddl_sequence_state_allowed(&removed));
+        removed.mark_ddl_guarded(GuardedKind::Privilege);
+        assert!(!removed.guarded_marks_open());
+        let mut function = fresh();
+        function.mark_ddl_guarded(GuardedKind::Function);
+        assert!(!function.guarded_marks_open());
     }
 
     /// 全 128 集合で、述語は「印が `{SchemaUsage, Policy, Privilege, Role, Owner, Trigger}` の部分集合」と一致する。

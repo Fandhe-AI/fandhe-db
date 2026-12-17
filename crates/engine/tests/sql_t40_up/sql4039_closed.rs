@@ -31,10 +31,9 @@ fn mixed_or_wider_ddl_is_accepted() {
     }
 }
 
-/// 閉じたままの形（CTAS）は USAGE の DDL の後も拒否される。
-// tracked: #4347
+/// CTAS は USAGE の DDL の後、所有者相当の主体なら受理し、ACL で判定される主体は DDL 権限の検査（`42501`）で拒否される。
 #[test]
-fn unsupported_forms_stay_closed() {
+fn ctas_follows_the_principal_after_usage() {
     {
         let sql = "CREATE TABLE s.t2 AS SELECT a FROM s.t";
         let (core, _g) = world("sql4039-unsup", false);
@@ -44,6 +43,13 @@ fn unsupported_forms_stay_closed() {
         step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
         step_ok(&core, "alice", &mut a, &mut txn, USAGE);
         let r = step(&core, "alice", &mut m, &mut txn, sql);
-        assert!(r.contains('|') && !r.starts_with("rows"), "{sql}: {r}");
+        assert!(r.starts_with("42501"), "{sql}: {r}");
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        let _ = step(&core, "alice", &mut a, &mut txn, "ROLLBACK");
+        let mut txn = core.new_session_transaction();
+        step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
+        step_ok(&core, "alice", &mut a, &mut txn, USAGE);
+        let r = step(&core, "alice", &mut a, &mut txn, sql);
+        assert!(r.starts_with("CreateTableAs"), "{sql}: {r}");
     }
 }
