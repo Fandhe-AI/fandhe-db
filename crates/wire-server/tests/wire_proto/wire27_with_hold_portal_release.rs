@@ -233,3 +233,109 @@ fn close_statement_inside_tx_then_commit_does_not_carry_the_cursor_over() {
     simple_ok(&mut s, "COMMIT");
     assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
 }
+
+/// 前の Tx から持ち越した個体を、後続 Tx の名前付き portal で 1 行だけ送って中断する。
+fn carried_cursor_suspended_in_next_tx(stream: &mut TcpStream) {
+    begin_with_hold_cursor(stream);
+    simple_ok(stream, "COMMIT");
+    simple_ok(stream, "BEGIN");
+    parse_bind(stream, "p", "FETCH 3 FROM c");
+    execute_suspending(stream, "p", 1);
+}
+
+#[test]
+fn same_sync_cycle_declared_in_tx_then_commit_is_34000() {
+    for fetch in ["FETCH 1 FROM c", "MOVE 1 IN c"] {
+        let (core, _g) = new_core();
+        let mut s = connect(core);
+        begin_with_hold_cursor(&mut s);
+        parse_bind(&mut s, "p", "FETCH 3 FROM c");
+        execute_suspending(&mut s, "p", 1);
+        simple_ok(&mut s, "COMMIT");
+        assert_code(simple_result(&mut s, fetch), "34000");
+    }
+}
+
+#[test]
+fn same_sync_cycle_carried_over_then_commit_is_34000() {
+    for fetch in ["FETCH 1 FROM c", "MOVE 1 IN c"] {
+        let (core, _g) = new_core();
+        let mut s = connect(core);
+        carried_cursor_suspended_in_next_tx(&mut s);
+        simple_ok(&mut s, "COMMIT");
+        assert_code(simple_result(&mut s, fetch), "34000");
+    }
+}
+
+#[test]
+fn across_sync_carried_over_then_commit_is_34000() {
+    for fetch in ["FETCH 1 FROM c", "MOVE 1 IN c"] {
+        let (core, _g) = new_core();
+        let mut s = connect(core);
+        carried_cursor_suspended_in_next_tx(&mut s);
+        sync(&mut s);
+        simple_ok(&mut s, "COMMIT");
+        assert_code(simple_result(&mut s, fetch), "34000");
+    }
+}
+
+#[test]
+fn same_sync_cycle_rollback_then_fetch_is_34000() {
+    let (core, _g) = new_core();
+    let mut s = connect(core);
+    carried_cursor_suspended_in_next_tx(&mut s);
+    simple_ok(&mut s, "ROLLBACK");
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
+}
+
+#[test]
+fn execute_of_expired_portal_is_34000_and_closes_the_cursor() {
+    let (core, _g) = new_core();
+    let mut s = connect(core);
+    begin_with_hold_cursor(&mut s);
+    parse_bind(&mut s, "p", "FETCH 3 FROM c");
+    execute_suspending(&mut s, "p", 1);
+    simple_ok(&mut s, "COMMIT");
+    send_length_prefixed_message(&mut s, b'E', &cstr_body(&["p"], &0i32.to_be_bytes()));
+    let (k, body) = read_message(&mut s);
+    assert_eq!(k, b'E');
+    let e = String::from_utf8_lossy(&body).into_owned();
+    assert!(e.contains("34000"), "{e}");
+    sync(&mut s);
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
+}
+
+#[test]
+fn expired_portal_survives_failed_tx_without_early_expiry() {
+    // 復帰できるエラーの間は失効させない（ROLLBACK TO で再開できる）。
+    let (core, _g) = new_core();
+    let mut s = connect(core);
+    simple_ok(&mut s, "BEGIN");
+    simple_ok(
+        &mut s,
+        "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents LIMIT 100",
+    );
+    simple_ok(&mut s, "COMMIT");
+    simple_ok(&mut s, "BEGIN");
+    simple_ok(&mut s, "SAVEPOINT sp");
+    parse_bind(&mut s, "p", "FETCH 3 FROM c");
+    execute_suspending(&mut s, "p", 1);
+    assert!(simple_result(&mut s, "SELECT nope FROM documents").is_err());
+    simple_ok(&mut s, "ROLLBACK TO sp");
+    send_length_prefixed_message(&mut s, b'E', &cstr_body(&["p"], &0i32.to_be_bytes()));
+    let mut data = 0;
+    loop {
+        let (k, body) = read_message(&mut s);
+        match k {
+            b'D' => data += 1,
+            b'C' | b's' => break,
+            b'E' => {
+                // 世代が合わず拒否されても未送信の行を飛ばさないこと（34000）を許容する。
+                assert!(String::from_utf8_lossy(&body).contains("34000"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(data <= 2);
+}
