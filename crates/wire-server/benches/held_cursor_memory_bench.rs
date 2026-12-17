@@ -24,7 +24,6 @@
 //! 情報提供専用で CI へは配線せず、`GITHUB_ACTIONS` 下では起動直後に拒否する。
 //! 実行: `cargo bench -p fandhe-db-wire-server --bench held_cursor_memory_bench --features bench-internals`。
 
-#[allow(dead_code)]
 #[path = "../tests/common/mod.rs"]
 mod common;
 
@@ -230,9 +229,8 @@ fn drain_until_ready(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, St
         let len = u32::from_be_bytes([l0, l1, l2, l3]);
         let mut remaining = usize::try_from(len.checked_sub(4).ok_or("bad message length")?)
             .map_err(|_| "bad message length".to_string())?;
-        match kind {
-            b'D' => data_rows = data_rows.checked_add(1).ok_or("row count overflow")?,
-            _ => {}
+        if kind == b'D' {
+            data_rows = data_rows.checked_add(1).ok_or("row count overflow")?;
         }
         let mut first_chunk = true;
         while remaining > 0 {
