@@ -6020,7 +6020,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 | 形 | 理由 |
 | -- | ---- |
-| 結線済みの種別だけの Tx での列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路・UDF 呼び出し） | 読み取り元（解決器・ACL・ポリシー・トリガ定義）を write txn にそろえる結線が無い。確定済みカタログで判定する fail-open を避けるため閉じている |
+| 結線済みの種別だけの Tx での列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路・UDF 呼び出し） | 読み取り元（解決器・ACL・ポリシー・トリガ定義）を write txn にそろえる結線が無い。確定済みカタログで判定する fail-open を避けるため閉じている。後続: 結合 DML・`MERGE`・データ変更 CTE は #4346、CTAS・SEQUENCE 関数・UDF 呼び出しは #4347 で受理済み（残るのはカーソル・一時表の経路） |
 | 種別の混在（ロール・ポリシー・権限・トリガの組）と、それらと表・SCHEMA・`dropped`・`removed`・改名の DDL の混在 | 許可リスト（`policy_marks_allow`・`acl_catalog_marks_allow_in`・`trigger_marks_allow_in`）と読み取り元の述語（`ddl_acl_writer_wired`・`ddl_trigger_only`・`ddl_acl_catalog_only`）が単一種別の前提で、和では成り立たない |
 | DDL の後の `SET ROLE`・`RESET ROLE` | 未 commit のメンバーシップから切り替える意味論が未定義。#3533 の残件（「#4154 の実装記録」「#3818 の実装記録」も同じ扱い） |
 | ACL の対象の主体の拡張クエリ | ACL 判定の write txn 対応が前提。#3533 の残件（「#3818 の実装記録」） |
@@ -6487,7 +6487,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 - **確認点の掃引**（`sql3934_sweep`。実時間に依存せず束ねる）: 暗黙 Tx（public・SCHEMA 配下の作成先）と DDL 済みの明示 Tx の CTAS を、全確認点で期限切れ（`57014`）にし、表・先行の INSERT・台帳（`operation_id` 両方）が残らないこと、総確認数ちょうどで成功すること、確認数が行数で増えることを固定した。暗黙 Tx は失敗した時点で自ら終わる（Idle）。
 - **持続時間の上限**（`tests/sql80_txn_ddl_deadline.rs`。時間計測のため束ねない）: 明示 Tx（DDL の前・後）・暗黙 Tx で上限を過ぎた後の CTAS は `54000`。行ループの途中（確認点の回数で位置を決め、そこで期限まで待つ代表点 3 つ）で `54000`・Failed になり、ROLLBACK の後に表も台帳も残らない（行数は 1 文あたりの行数上限 4096 以内）。
 - **SCHEMA 配下の積み残し**（`sql3934_schema_followups`）: 暗黙 Tx の COMMIT（修飾名・`search_path`）と abort（表・行・台帳）、終了後の次の Tx に印が持ち越されないこと、同じ `SessionTransaction` の再オープン（COMMIT・ROLLBACK の後）、`operation_id` 付きの `IF NOT EXISTS` の no-op（印を立てず台帳だけ。COMMIT 後の再送 `23505`・別の文 `22023`・ROLLBACK では残らない・存在しない SCHEMA は台帳より前に `3F000`）を固定した。
-- **T10（GRANT の後の CTAS）**: Issue 本文の T10 の定義は確認できず、#3861 の記録と PR の対象外の記述から「同じ Tx で GRANT（表権限・SCHEMA の USAGE・CREATE）を積んだ後の CTAS が閉じる」と解釈した。public・SCHEMA 配下・両入口で固定文言の `0A000`（Failed・痕跡なし・名前を含まない）。無い SCHEMA は `3F000`。対照として GRANT の後の `CREATE TABLE` は受理される。注記は `tracked: #3533`（#4155 の整理と同じ受け皿）。
+- **T10（GRANT の後の CTAS）**: Issue 本文の T10 の定義は確認できず、#3861 の記録と PR の対象外の記述から「同じ Tx で GRANT（表権限・SCHEMA の USAGE・CREATE）を積んだ後の CTAS が閉じる」と解釈した。public・SCHEMA 配下・両入口で固定文言の `0A000`（Failed・痕跡なし・名前を含まない）。無い SCHEMA は `3F000`。対照として GRANT の後の `CREATE TABLE` は受理される。注記は `tracked: #3533`（#4155 の整理と同じ受け皿）。 （後続: #4347 で受理に変えた。応答は `GRANT` を先に確定させた世界と一致する）
 - **テスト**: `sql_t40_up/sql3934_extended.rs`・`sql3934_acl_matrix.rs`・`sql3934_sweep.rs`・`sql3934_schema_followups.rs`（共通 `sql3934_common.rs`）、`sql80_txn_ddl_deadline.rs` の追記。
 - **対象外**: 権限系 DDL・SCHEMA の DDL の後の CTAS の受理は #3533。一時表の CTAS は autocommit でも未対応（`intentional:`）。Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は #3703。wire-server 越しの暗黙 Tx の応答は #3863 で固定済み。
 
@@ -6740,7 +6740,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 | 形 | 受け皿 |
 | --- | --- |
 | `removed` の後の CTAS・非 DDL 文 | #4335 |
-| guarded（権限系）の後の CTAS | 受理済み（#4347）。ACL 主体の CTAS（V2）は #3533 |
+| guarded（権限系）の後の CTAS | 受理済み（#4347） |
 | SCHEMA の DDL の後の CTAS | #4339 |
 
 ### テスト
@@ -6977,7 +6977,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - 許可リスト `schema_usage_only_allows` に 4 本の腕を足した（CTAS・`SequenceFunction`・採番だけの `ConstSelect`・採番つき `Scan`）。条件は `GuardedWiring::is_open()` と、本体の腕と共有する状態述語（`post_ddl_ctas_state_allowed`・`post_ddl_sequence_state_allowed`）。許可リストが本体より広がらず、`ddl_schema_usage_only` の早期 `Ok` でも状態条件を飛ばさない
 - ルーチンを呼ぶ `ConstSelect`（最上位の `SELECT f()` の `LANGUAGE sql|plpgsql`）は従来どおり固定文言の `0A000` で閉じる（意図的な拒否。DDL 済みの Tx でルーチン本体を評価しない決定。#3729・#3854）
 - CTAS 入口の多重防御は `has_guarded_ddl` から `guarded_marks_open`（印が無い、または全種別が結線済みで `is_open`）へ置き換えた。許可リストと同じ判定
-- ACL で判定される主体の CTAS は、DDL 済みの Tx 全般で V2（`extended_after_ddl_needs_acl`）が固定文言の `0A000` で閉じる。guarded 固有ではなく、内側の SELECT・作成先の事前検査を write txn にそろえた監査が無いため開けない。受け皿は #3533（専用の Issue は未起票）
+- ACL で判定される主体（運用者権限が無い、または `SET ROLE` 後）の CTAS は、DDL 権限の検査（`42501`）が先に拒否し、DDL 済みの Tx の V2（`extended_after_ddl_needs_acl`。固定文言の `0A000`）へは届かない（オラクルも `42501`）。V2 は多重防御として残した。内側の SELECT・作成先の事前検査を write txn にそろえた監査が無いため、V2 を外さない
 - 関数 EXECUTE の拒否集合: 結線済み（`guarded_wiring` が `Some`）の Tx は `Latest` へ落とさず `acl_source_for_txn` で引く。`Policy`・`Trigger` だけの Tx は ACL を変えないため結果は変わらず（変異で赤くならない防御）
 
 ### 読み取り元の監査
@@ -7000,12 +7000,13 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 - `sql4347_oracle`: 受理する混在 13 組と単位ごとの代表・SEQUENCE／関数の権限の DDL の状態で、CTAS・採番・UDF の形をオラクルと突き合わせる。COMMIT 後の状態、拡張クエリ、`SAVEPOINT`／`ROLLBACK TO`、閉じる混在（関数 DDL・`removed`・SCHEMA の改名／削除・`Policy` だけで `is_open` が偽の状態）の固定文言、3 テナントと他セッションからの不可視を固定する
 - 既存の固定: CTAS を受理側へ更新（`sql3934_schema_followups`・`sql4039_closed`・`sql4040_closed`・`sql4150`・`sql4151`・`sql4153`）、`sql4280` の guarded の採番つき走査を受理へ、`function_execute_follows_the_write_txn` の弱い選言を厳密化
-- 変異確認: 腕から `open` を外す（`closed_states_*` が赤）。`txn_ctas.rs` の `guarded_marks_open` と早期 `Ok` の状態述語は、前段の許可リストが先に閉じるため結合テストでは赤くならず、lib の `ctas_and_sequence_state_predicates_follow_the_marks` で述語を固定した。関数 EXECUTE の読み取り元を `Latest` へ戻しても結果は変わらない（上記）
+- 変異確認: 腕から `open` を外すと `closed_states_*`（`Policy` だけで `is_open` が偽の状態）が赤になる。`txn_ctas.rs` の `guarded_marks_open` と早期 `Ok` の経路は、前段の許可リストが先に閉じるか、`ddl_schema_usage_only` が関係の DDL を積まない状態に限られるため、結合テストでは赤くならない（変異は実行していない）。述語は lib の `ctas_and_sequence_state_predicates_follow_the_marks` で固定したが、許可リストが本体の腕より広がらないことの網羅した単体テストは無い（腕が述語を共有する構造で担保）。関数 EXECUTE の読み取り元を `Latest` へ戻しても結果は変わらない（上記）
 
 ### 対象外
 
 - 最上位のルーチン呼び出しと `DO`: 意図的な拒否（#3729・#3854）
 - 関数 DDL の後の UDF 呼び出し: #4350。SCHEMA の DDL の後の CTAS: #4339。SCHEMA 配下の作成の後の後続文: #4338
-- guarded の Tx のカーソル・ACL 主体の CTAS（V2）: #3533（専用の Issue は未起票）
+- guarded の Tx のカーソル: #3533（専用の Issue は未起票）
+- 改名の結線（`Writer`）の Tx で、同じ Tx で別ロールが作った表を読むと `42P01` でなく `42501` になる差（`CREATE TABLE` でも同じ既存の差）: 受け皿の Issue は未起票
 - 一時表の経路: #4341。`removed` の残形: #4335。DDL の後の `SET ROLE`: #4354
 - PG17 の実機照合は未実施

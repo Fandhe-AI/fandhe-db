@@ -4123,6 +4123,6 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4347 guarded の種別の Tx で CTAS・SEQUENCE 関数・式の中の UDF 呼び出しを受理する
 
 - 許可リスト `schema_usage_only_allows` に CTAS・`setval`／`lastval`・採番つきの定数 SELECT／走査の腕を足し（`is_open` と本体の腕と共有する状態述語が条件）、CTAS 入口の多重防御を `guarded_marks_open` へ置き換えた（SQL-80・SQL-40・SQL-52・SQL-63・RLS-13・TABLE-45）。結果は同じ DDL を先に確定させたオラクルと一致する。設計記録: `docs/design/explicit-transaction.md` の「#4347 の実装記録」
-- ACL 主体の CTAS（V2）は閉じたまま。`tracked: #4347` は 0 行にした。テスト: `sql4347_oracle`
+- ACL 主体の CTAS は DDL 権限の検査（`42501`）が先に拒否する（V2 は多重防御として残した）。`tracked: #4347` は 0 行にした。テスト: `sql4347_oracle`
 - 依存・`unsafe`・CI の変更: なし
-- 対象外: ルーチン呼び出し・`DO`（意図的な拒否）・#4350・#4339・#4338・#3533・#4341・#4335・#4354
+- 対象外: ルーチン呼び出し・`DO`（意図的な拒否）・#4350・#4339・#4338・#3533（カーソル）・#4341・#4335・#4354。セキュリティ監査（subagent）は未実施

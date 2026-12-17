@@ -8,7 +8,9 @@ use engine::core::EngineCore;
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 
-use crate::sql4039_common::{ctx, member, observe, owner, run, step, step_ok, world, World};
+use crate::sql4039_common::{
+    ctx, member, observe, owner, ra_id, rb_id, run, step, step_ok, world, World,
+};
 use crate::sql4040_common::ext_stages;
 use crate::sql4345_guarded_mixtures::{Mix, ACCEPTED, CLOSED, REVOKE_T, USAGE};
 
@@ -44,7 +46,7 @@ const FORMS: &[&[&str]] = &[
         "A:CREATE TABLE c5 AS SELECT a FROM t",
         "SELECT a FROM c5 ORDER BY a",
     ],
-    // ACL 主体の CTAS（DDL 権限つき・なし）。
+    // ACL で判定される主体の CTAS は、DDL 権限の検査（`42501`）で両世界とも先に拒否される（V2 の閉鎖へは届かない）。
     &["V:CREATE TABLE c6 AS SELECT a FROM t"],
     &["CREATE TABLE c7 AS SELECT a FROM t"],
     // SEQUENCE 関数。
@@ -181,10 +183,11 @@ fn step_as<'a>(
     }
 }
 
-/// `rb` の ACL 主体で DDL 権限つきのセッション。
+/// ACL で判定される `rb`（現在のロール）に、初期ロール `ra` の全権限で DDL 権限を持たせたセッション（V2 の対象）。
 fn member_ddl() -> SessionState {
-    let mut s = member(0);
-    s.allow_ddl();
+    let mut s = SessionState::default();
+    s.grant_bootstrap_all_privileges();
+    s.bind_role_ids(rb_id(0), ra_id(0));
     s
 }
 
@@ -259,11 +262,6 @@ fn first_word(v: &str) -> &str {
     v.split(['|', ' ']).next().unwrap_or("")
 }
 
-/// V2（ACL 主体の CTAS を DDL 済みの Tx で閉じる）で、オラクルと違う代わりに固定文言で閉じる文。
-fn is_acl_principal_ctas(sql: &str) -> bool {
-    sql.starts_with("V:CREATE TABLE") || sql.starts_with("CREATE TABLE")
-}
-
 fn compare(
     label: &str,
     states: impl Iterator<Item = &'static Mix>,
@@ -301,14 +299,6 @@ fn compare(
                     .filter(|v| v.starts_with("CreateTableAs") || v.starts_with("rows"))
                     .count();
                 denied += ro.iter().filter(|v| first_word(v) == "42501").count();
-                continue;
-            }
-            // V2: ACL 主体の CTAS はオラクルが受理しても、Tx では固定文言の `0A000` で閉じる。
-            let acl_ctas = FORMS[i].iter().any(|s| is_acl_principal_ctas(s))
-                && rt
-                    .iter()
-                    .any(|v| first_word(v) == "0A000" && v.contains(FIXED));
-            if acl_ctas {
                 continue;
             }
             // 改名の結線（`Writer`）では、同じ Tx で別ロールが作った表への `rb` の読み取りが `42P01` ではなく `42501` になる
@@ -451,7 +441,8 @@ fn closed_states_keep_forms_rejected_without_names() {
     assert!(rejected > 0);
 }
 
-/// 未確定の CTAS・GRANT・`setval` は他セッションから見えず、他テナントの有無で応答が変わらない。
+/// 未確定の GRANT・`setval`・CTAS は他セッションから見えず、他テナントに同名の SCHEMA 配下の SEQUENCE・表がある世界と無い世界で
+/// 応答と Tx の状態が変わらない（公開の名前は全テナントで共有のため、同名は各テナントの SCHEMA `s` の配下に置く）。
 #[test]
 fn tenants_and_sessions_do_not_observe_uncommitted_ddl() {
     let mut seen = Vec::new();
@@ -465,47 +456,51 @@ fn tenants_and_sessions_do_not_observe_uncommitted_ddl() {
             for (i, t) in ["bob", "carol"].iter().enumerate() {
                 let mut o = owner(i + 1);
                 for sql in [
-                    format!("CREATE SEQUENCE q_{t}"),
-                    format!("CREATE TABLE c_{t} (a TEXT)"),
-                    format!("INSERT INTO c_{t} (a) VALUES ('o')"),
+                    "CREATE SEQUENCE s.q2",
+                    "CREATE TABLE s.c2 (a TEXT)",
+                    "INSERT INTO s.c2 (a) VALUES ('o')",
+                    "SELECT setval('s.q2', 900)",
                 ] {
-                    run(&core, t, &mut o, &sql);
+                    run(&core, t, &mut o, sql);
                 }
             }
         }
         let mut m = member(0);
         let mut txn = core.new_session_transaction();
         step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
-        step_ok(
-            &core,
-            "alice",
-            &mut a,
-            &mut txn,
-            "REVOKE SELECT ON t FROM rb",
-        );
+        for ddl in [GRANT_Q, USAGE, "GRANT USAGE ON SEQUENCE s.q2 TO rb"] {
+            step_ok(&core, "alice", &mut a, &mut txn, ddl);
+        }
         core.load_session_udfs(&ctx("alice"), &mut m)
             .expect("load udfs");
-        let inside = [
-            step(
-                &core,
-                "alice",
-                &mut a,
-                &mut txn,
-                "CREATE TABLE c1 AS SELECT a FROM t",
-            ),
-            step(&core, "alice", &mut a, &mut txn, "SELECT setval('q', 50)"),
-            step(&core, "alice", &mut m, &mut txn, "SELECT nextval('q')"),
-            step(&core, "alice", &mut m, &mut txn, "SELECT g(1)"),
-        ];
+        let mut inside = Vec::new();
+        for (who, sql) in [
+            ("m", "SELECT nextval('q')"),
+            ("m", "SELECT nextval('s.q2')"),
+            ("m", "SELECT g(1)"),
+            ("a", "SELECT setval('s.q2', 50)"),
+            ("a", "CREATE TABLE s.c2 AS SELECT a FROM s.t"),
+        ] {
+            let s = if who == "m" { &mut m } else { &mut a };
+            inside.push(format!(
+                "{} [{:?}]",
+                step(&core, "alice", s, &mut txn, sql),
+                txn.status()
+            ));
+        }
+        assert!(inside[0].starts_with("rows"), "{inside:?}");
+        assert!(inside[1].starts_with("rows"), "{inside:?}");
+        assert!(inside[4].starts_with("CreateTableAs"), "{inside:?}");
         let outside = [
-            observe(&core, "alice", owner(0), "SELECT a FROM c1"),
-            observe(&core, "alice", member(0), "SELECT a FROM t"),
+            observe(&core, "alice", owner(0), "SELECT a FROM s.c2"),
+            observe(&core, "alice", member(0), "SELECT a FROM s.t"),
         ];
         assert!(outside[0].starts_with("42P01"), "{outside:?}");
-        assert!(outside[1].starts_with("rows"), "{outside:?}");
-        for banned in ["bob", "carol"] {
-            assert!(inside.iter().all(|s| !s.contains(banned)));
+        assert!(!outside[1].starts_with("rows"), "{outside:?}");
+        for banned in ["bob", "carol", "900"] {
+            assert!(inside.iter().all(|s| !s.contains(banned)), "{inside:?}");
         }
+        let _ = step(&core, "alice", &mut a, &mut txn, "ROLLBACK");
         seen.push((inside, outside));
     }
     assert_eq!(seen[0], seen[1]);
@@ -647,4 +642,42 @@ fn extended_forms_match_the_oracle() {
         }
     }
     assert!(rows > 0 && denied > 0, "rows={rows} denied={denied}");
+}
+
+/// 宣言的 UDF の EXECUTE は write txn で判定する。`REVOKE`・`GRANT` の後の呼び出しが、簡易・拡張の両入口でオラクルと一致し、拒否は `42501`。
+#[test]
+fn declarative_udf_execute_follows_the_write_txn() {
+    let cases: [(&str, bool); 3] = [
+        ("fn-revoke", false),
+        ("fn-revoke-then-grant", true),
+        ("fn-granted-then-revoked", true),
+    ];
+    for (name, allowed) in cases {
+        let c = SINGLE.iter().find(|c| c.name == name).expect("state");
+        let o = run_forms(
+            &format!("o4347u-{name}"),
+            World::Oracle,
+            c.pre,
+            c.ddls,
+            &[&["SELECT g(1)"]],
+            false,
+        );
+        let t = run_forms(
+            &format!("t4347u-{name}"),
+            World::Target,
+            c.pre,
+            c.ddls,
+            &[&["SELECT g(1)"]],
+            false,
+        );
+        assert_eq!(o, t, "{name}");
+        let first = &t[0][0];
+        assert_eq!(first.starts_with("rows"), allowed, "{name}: {first}");
+        assert_eq!(first.starts_with("42501"), !allowed, "{name}: {first}");
+        let oe = run_ext(&format!("o4347ue-{name}"), World::Oracle, c, "SELECT g(1)");
+        let te = run_ext(&format!("t4347ue-{name}"), World::Target, c, "SELECT g(1)");
+        assert_eq!(oe, te, "{name}");
+        assert_eq!(te.contains("=> rows"), allowed, "{name}: {te}");
+        assert_eq!(te.contains("=> 42501"), !allowed, "{name}: {te}");
+    }
 }
