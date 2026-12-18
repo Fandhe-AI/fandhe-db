@@ -423,3 +423,40 @@ fn a_floor_at_the_range_end_resumes_and_exhausts_every_scope() {
         );
     }
 }
+
+fn core_of(s: Storage) -> crate::core::EngineCore {
+    crate::core::EngineCore::from_storage(s, Box::new(crate::kernel::CpuScalarProvider))
+}
+
+#[test]
+fn allocation_suspended_reflects_the_mark_and_the_floor() {
+    let (_d, s) = open("oid-floor-susp-fresh");
+    assert!(!core_of(s).oid_allocation_suspended().expect("fresh"));
+
+    let (_d2, src) = open("oid-floor-susp-src");
+    let (_d3, mut dst) = restore_of(&src, "oid-floor-susp-dst");
+    dst.advance_restore_generation_with_floor(0)
+        .expect("advance");
+    let minimum = dst.oid_floor_status().expect("status").minimum;
+    let core = core_of(dst);
+    assert!(core.oid_allocation_suspended().expect("marked"));
+    // 読むだけで状態は変わない。
+    assert!(core.oid_allocation_suspended().expect("again"));
+
+    let (_d4, mut other) = restore_of(&src, "oid-floor-susp-resumed");
+    other
+        .advance_restore_generation_with_floor(0)
+        .expect("advance");
+    other.set_oid_floor(minimum).expect("floor");
+    assert!(!core_of(other).oid_allocation_suspended().expect("resumed"));
+}
+
+#[test]
+fn allocation_suspended_reports_a_corrupt_state_as_an_error() {
+    let (_d, s) = open("oid-floor-susp-corrupt");
+    put_state_raw(&s, b"x");
+    assert!(matches!(
+        core_of(s).oid_allocation_suspended(),
+        Err(OidFloorError::Storage(_))
+    ));
+}

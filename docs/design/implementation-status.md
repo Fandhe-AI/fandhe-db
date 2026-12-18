@@ -4179,3 +4179,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `core/oid_ledger_three_tenant_tests.rs`（R1: 他テナントの作成・削除・改名・巻き戻しの有無で A の台帳と払い出し器が一致・R2: 同じ値の OID が他テナントの鍵へ解決されない・R4: 再起動・改名・削除・巻き戻しをまたいで値が不変かつ再利用されない・R5: 走査件数が他テナントの規模に依らず、他スコープの壊れた行を読まない・カタログ `0A000`〔`tracked: #3345, #3346`〕）
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: カタログを通した越境の検証（#3348）・共有 `public` の表・ビュー等の OID（#4384）
+
+## Issue #4459 OID 払い出しが停止中のまま起動したとき標準エラーへ警告を出す
+
+- 変更: 印のある DB でサーバー（全 open 分岐・`--change-log`・`--replica-primary`）と `replica` サブコマンドを起動すると、固定文言の警告がちょうど 1 行出る。印がなければ出さない。#4380 の skip 行は廃止した。設計記録は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4459）」（自動運転下の判断を含む。オーナーの確認待ち）
+- 実装: `EngineCore::oid_allocation_suspended`（`core/oid_backfill.rs`）・`wire-server/src/oid_floor_opt.rs`（固定文言と `startup_warning`）・`main.rs`（`run_server`・`run_replica`）
+- テスト: `catalog/oid_floor/tests.rs`・`oid_floor_opt` の単体テスト・`tests/wire_cli/oid_floor_startup_cli.rs`（経路ごとの結合試験）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 印の行が壊れているときのレプリカ起動の拒否（対応しない。払い出し器が拒否し続けるため警告だけにした）・変更ログで印を運ぶこと（#4460）・PITR とレプリカ適用の再生試験（#4461）

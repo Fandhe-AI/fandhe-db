@@ -271,7 +271,8 @@
 //! 終了コードは `replica-resync` と揃える）。
 //!
 //! `oid-floor --db <path> (--show | --floor <N>)`（Issue #4382）: 復元・昇格の後に止めた OID の払い出しを、
-//! 復元元の最終の上限以上の下限を与えて再開する（停止中の DB が対象。`oid_floor_opt`）。
+//! 復元元の最終の上限以上の下限を与えて再開する（停止中の DB が対象。`oid_floor_opt`）。停止中の DB で
+//! サーバー・`replica` を起動すると、標準エラーへ固定文言の警告を 1 行出す（Issue #4459）。
 //!
 //! `--replica-primary <ip:port>`・`--replica-credentials <file>`（任意で `--replica-max-backoff-secs`・
 //! `--replica-batch-records`・`--replica-batch-bytes`）: 読み取りレプリカモード。通常のテナント向けリスナーと
@@ -3348,6 +3349,10 @@ fn run_server(args: &[String]) -> ExitCode {
             }
         };
     }
+    // Issue #4459: OID の払い出しが停止中のまま起動したことを、どの構成でも 1 行だけ警告する（起動可否は変えない）。
+    if let Some(w) = wire_server::oid_floor_opt::startup_warning(&core) {
+        engine::log_stderr!("{w}");
+    }
     if !change_log && replica_opts.is_none() && core.change_log_required() {
         engine::log_stderr!(
             "wire-server: {}",
@@ -3407,9 +3412,8 @@ fn run_server(args: &[String]) -> ExitCode {
     // 失敗したら listen せず起動を拒否する（fail-closed）。出力は件数だけで、テナント・OID を含まない。
     if replica_opts.is_none() {
         match core.assign_missing_object_identifiers() {
-            Ok(summary) if summary.suspended => engine::log_stderr!(
-                "wire-server: object identifier assignment skipped: allocation is suspended"
-            ),
+            // 停止中の警告は上の `startup_warning` で出済み（ここでは重ねて出さない）。
+            Ok(summary) if summary.suspended => {}
             Ok(summary) => {
                 if summary.assigned > 0 {
                     engine::log_stderr!(
@@ -4600,6 +4604,9 @@ fn run_replica(args: &[String]) -> ExitCode {
             return ExitCode::from(backup_opt::EXIT_FAILURE);
         }
     };
+    if let Some(w) = wire_server::oid_floor_opt::startup_warning(&core) {
+        engine::log_stderr!("{w}");
+    }
     engine::log_stderr!("wire-server: replica: started");
     let halt = replica::run(&core, &opts);
     ExitCode::from(halt.exit_code())

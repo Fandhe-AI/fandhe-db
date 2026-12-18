@@ -26,4 +26,15 @@ impl EngineCore {
     ) -> Result<OidBackfillSummary, OidBackfillError> {
         assign_missing_oids(&self.storage).map_err(|_| OidBackfillError)
     }
+
+    /// 復元・昇格の後で OID の払い出しを止めているか（起動時の警告用。読むだけで書かない）。
+    /// - 保存された 1 行だけを読む（全スコープは走査しない）。払い出し器のキャッシュには触れない
+    /// - 状態が壊れている・読めないときは `Err`（呼び出し側は「印なし」と扱わない）
+    pub fn oid_allocation_suspended(
+        &self,
+    ) -> Result<bool, crate::catalog::oid_floor::OidFloorError> {
+        crate::catalog::oid_floor::read_state(self.storage.db())
+            .map(|s| s.suspended)
+            .map_err(crate::catalog::oid_floor::OidFloorError::Storage)
+    }
 }
