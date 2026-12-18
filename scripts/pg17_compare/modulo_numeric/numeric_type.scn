@@ -1,0 +1,14 @@
+# numeric 型の列・値との組（Issue #4359）。
+Q CREATE TABLE m (id int PRIMARY KEY, n int, d numeric(10,1), dn numeric(10,2), r real)
+Q INSERT INTO m VALUES (1, 1, 1.5, 1.25, 1.5), (2, 7, 7.5, 7.25, 1.5)
+Q SELECT 7.5 % CAST(2 AS numeric)
+Q SELECT CAST(7.5 AS numeric) % 2
+Q SELECT 7.5 % CAST(2 AS numeric(5,2))
+Q SELECT d % 2 FROM m ORDER BY id
+Q SELECT 7.5 % d FROM m ORDER BY id
+Q SELECT d % 1.5 FROM m ORDER BY id
+Q SELECT dn % 0.5 FROM m ORDER BY id
+Q SELECT n % 1.5 + n FROM m ORDER BY id
+Q SELECT (n % 1.5) % 2 FROM m ORDER BY id
+Q SELECT 7.5 % r FROM m ORDER BY id
+Q SELECT d + 1 FROM m ORDER BY id

@@ -1899,6 +1899,18 @@ pub fn into_owned_vector(v: Cow<'_, [f32]>) -> Result<Vec<f32>, SqlSurfaceError>
     }
 }
 
+/// [`BuiltinFn::NumericFn`] の種類。`*1` は桁数なし、`*2` は桁数 `n` つき。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericFnKind {
+    Abs,
+    Floor,
+    Ceil,
+    Round1,
+    Round2,
+    Trunc1,
+    Trunc2,
+}
+
 /// 組み込み関数（対象ビヘイビア SQL-9・SQL-26。ポインタ:
 /// `docs/spec/05-tasks.md` TASK-210・`docs/spec/04-behavior/sql-surface.md`
 /// SQL-26）。数値スカラー関数群（`Abs`〜`Sqrt`）の値レベルの計算は
@@ -2096,6 +2108,9 @@ pub enum BuiltinFn {
     /// 小数リテラルの `%` の結果（NUMERIC）との比較（`> < >= <= =`。Issue #3559）。
     /// 引数 2 個は NUMERIC 値か 2^53 以内の整数で、`numeric::cmp_exact` で丸めなく比較する。
     NumericCompare(BinOp),
+    /// numeric 値を正確に扱う関数（rem スコープの `abs`・`round`・`trunc`・`floor`・`ceil`）。
+    /// 第 1 引数は NUMERIC、2 引数形の第 2 引数は桁数 `n`（整数の `Scalar`）。結果は NUMERIC。
+    NumericFn(NumericFnKind),
     /// `clock_timestamp() -> Timestamp`（呼び出しごとに壁時計を読む。SQL-37・Issue #1586）。
     /// 他の時刻関数と違い束縛時に定数化せず、評価のたびに `sql::time_fn::now_micros` を呼ぶ。
     /// 畳み込み・共通部分式の 1 回化の対象外（[`is_foldable_builtin`]）。
@@ -2224,6 +2239,71 @@ pub(crate) fn contains_typed_numeric(expr: &Expr) -> bool {
             .into_iter()
             .flatten()
             .any(contains_typed_numeric),
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Null
+        | Expr::Ident(_)
+        | Expr::DateLiteral(_)
+        | Expr::TimestampLiteral(_)
+        | Expr::IntervalLiteral(_)
+        | Expr::TimeLiteral(_)
+        | Expr::TimestampTzLiteral { .. }
+        | Expr::ValueFunction { .. }
+        | Expr::SqlJsonQuery(_) => false,
+    }
+}
+
+/// `%` の被演算子が numeric になる形か（小数リテラル・numeric への `CAST`・NUMERIC 列の参照）。
+fn is_numeric_rem_operand(e: &Expr, schema: Option<&TableSchema>) -> bool {
+    match e {
+        Expr::Number(_) => rem_decimal_literal(e),
+        Expr::Cast {
+            ty: crate::sql::cast::CastType::Numeric(_),
+            ..
+        } => true,
+        Expr::Ident(name) => schema.is_some_and(|s| {
+            s.columns
+                .iter()
+                .any(|c| c.name == *name && matches!(c.ty, ColumnType::Numeric { .. }))
+        }),
+        _ => false,
+    }
+}
+
+/// 式木に numeric の剰余（[`is_numeric_rem_operand`] を被演算子に持つ `%`）が含まれるか。
+/// 真の部分式だけが、numeric の結果を算術・`CASE`・関数引数で消費できる（rem スコープ。
+/// 束縛器が [`BindEnv::numeric_arith`] を一時的に立てる）。構文だけで決まり、`Expr` の全 variant を網羅する。
+pub(crate) fn contains_numeric_rem(expr: &Expr, schema: Option<&TableSchema>) -> bool {
+    let rec = |e: &Expr| contains_numeric_rem(e, schema);
+    match expr {
+        Expr::Binary { op, lhs, rhs } => {
+            (*op == BinOp::Rem
+                && (is_numeric_rem_operand(lhs, schema) || is_numeric_rem_operand(rhs, schema)))
+                || rec(lhs)
+                || rec(rhs)
+        }
+        Expr::Call { args, .. } => args.iter().any(rec),
+        Expr::NullIf(lhs, rhs)
+        | Expr::IsDistinctFrom { lhs, rhs, .. }
+        | Expr::RegexMatch {
+            lhs, pattern: rhs, ..
+        }
+        | Expr::JsonAccess { lhs, rhs, .. }
+        | Expr::VectorDistance { lhs, rhs, .. } => rec(lhs) || rec(rhs),
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+        } => {
+            operand.as_deref().is_some_and(rec)
+                || whens.iter().any(|(c, r)| rec(c) || rec(r))
+                || else_result.as_deref().is_some_and(rec)
+        }
+        Expr::Coalesce(args) => args.iter().any(rec),
+        Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => rec(expr),
+        Expr::ArrayConstructor(_) | Expr::Subscript { .. } | Expr::Quantified { .. } => {
+            expr.array_expr_children().into_iter().flatten().any(rec)
+        }
         Expr::Number(_)
         | Expr::String(_)
         | Expr::Null
@@ -2603,6 +2683,10 @@ pub(crate) fn builtin_signature(f: BuiltinFn) -> (&'static [ExprType], ExprType)
         BuiltinFn::ExactIntCompare(_) => (&[ExprType::Scalar, ExprType::Scalar], ExprType::Bool),
         BuiltinFn::NumericArith(_) => (&[ExprType::Numeric, ExprType::Numeric], ExprType::Numeric),
         BuiltinFn::NumericCompare(_) => (&[ExprType::Numeric, ExprType::Numeric], ExprType::Bool),
+        BuiltinFn::NumericFn(NumericFnKind::Round2 | NumericFnKind::Trunc2) => {
+            (&[ExprType::Numeric, ExprType::Scalar], ExprType::Numeric)
+        }
+        BuiltinFn::NumericFn(_) => (&[ExprType::Numeric], ExprType::Numeric),
         // 戻り値型は TIMESTAMP（D8 の暫定。TIMESTAMPTZ 型の実装時に切り替える）。
         BuiltinFn::ClockTimestamp => (&[], ExprType::Timestamp),
         BuiltinFn::TextCompare(_, _) => (&[ExprType::Text, ExprType::Text], ExprType::Bool),
@@ -2758,7 +2842,9 @@ pub(crate) fn is_foldable_builtin(f: BuiltinFn) -> bool {
         // Issue #2881: 運び手（`Numeric`）を返しうるため `FoldedConst`（`Scalar`／`Bool` のみ）で表せない。
         BuiltinFn::ExactIntArith(_, _) | BuiltinFn::ExactIntCompare(_) => false,
         // NUMERIC を `FoldedConst`（`Scalar`／`Bool` のみ）で表せないため畳み込まない。
-        BuiltinFn::NumericArith(_) | BuiltinFn::NumericCompare(_) => false,
+        BuiltinFn::NumericArith(_) | BuiltinFn::NumericCompare(_) | BuiltinFn::NumericFn(_) => {
+            false
+        }
     }
 }
 
@@ -7038,6 +7124,32 @@ pub(super) fn bind_expr_any(
     env: &mut BindEnv<'_>,
     node_budget: &mut usize,
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    // rem スコープ: numeric の `%` を含む式（算術・`CASE`・関数呼び出し）の部分木だけ、NUMERIC 値を
+    // 被演算子・分岐・関数引数に使える束縛モードにする。スコープ外の式の挙動は変えない。
+    if !env.numeric_arith
+        && matches!(
+            expr,
+            Expr::Binary { .. }
+                | Expr::Case { .. }
+                | Expr::Coalesce(_)
+                | Expr::NullIf(..)
+                | Expr::Call { .. }
+        )
+        && contains_numeric_rem(expr, env.schema)
+    {
+        env.numeric_arith = true;
+        let r = bind_expr_any_inner(expr, env, node_budget);
+        env.numeric_arith = false;
+        return r;
+    }
+    bind_expr_any_inner(expr, env, node_budget)
+}
+
+fn bind_expr_any_inner(
+    expr: &Expr,
+    env: &mut BindEnv<'_>,
+    node_budget: &mut usize,
+) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
     *node_budget = node_budget
         .checked_sub(1)
         .ok_or_else(|| SqlSurfaceError::payload_too_large("expression is too large"))?;
@@ -7423,7 +7535,15 @@ pub(super) fn bind_expr_any(
                 && !matches!(&**rhs, Expr::Number(_));
             // Issue #3559: 数値リテラルと `%` 式の比較では、リテラルの束縛を `%` 側の束縛後へ遅らせる
             // （`%` が numeric 剰余なら、リテラルは f64 検証を通さず正確な `Decimal` で比較する）。
-            let cmp_rem_other = |e: &Expr| matches!(e, Expr::Binary { op: BinOp::Rem, .. });
+            let rem_schema = env.schema;
+            let cmp_rem_other = |e: &Expr| {
+                matches!(e, Expr::Binary { op: BinOp::Rem, .. })
+                    || (matches!(e, Expr::Binary { .. }) && contains_numeric_rem(e, rem_schema))
+            };
+            // 束縛結果が numeric で、小数リテラル由来の剰余（または rem スコープの算術）か。
+            let rem_numeric_side = |e: &Expr, b: &BoundExpr| {
+                is_decimal_literal_rem(e, b) || contains_numeric_rem(e, rem_schema)
+            };
             let cmp_defer_lhs = is_comparison
                 && prebound_lhs.is_none()
                 && matches!(&**lhs, Expr::Number(_))
@@ -7461,7 +7581,7 @@ pub(super) fn bind_expr_any(
             } else if cmp_defer_rhs
                 && lhs_first
                     .as_ref()
-                    .is_some_and(|(b, _)| is_decimal_literal_rem(lhs, b))
+                    .is_some_and(|(b, t)| *t == ExprType::Numeric && rem_numeric_side(lhs, b))
             {
                 (BoundExpr::Number(0.5), ExprType::Scalar)
             } else if let Some(slot) = rem_literal_slot(rhs) {
@@ -7475,7 +7595,7 @@ pub(super) fn bind_expr_any(
                 Some(x) => x,
                 None => match (rt == ExprType::Numeric, literal_exact(lhs)) {
                     (true, Some(b)) if !cmp_defer_lhs => (b, ExprType::Numeric),
-                    _ if cmp_defer_lhs && is_decimal_literal_rem(rhs, &r) => {
+                    _ if cmp_defer_lhs && rt == ExprType::Numeric && rem_numeric_side(rhs, &r) => {
                         (BoundExpr::Number(0.5), ExprType::Scalar)
                     }
                     _ => bind_expr_any(lhs, env, node_budget)?,
@@ -7483,7 +7603,7 @@ pub(super) fn bind_expr_any(
             };
             if is_comparison
                 && (lt == ExprType::Numeric || rt == ExprType::Numeric)
-                && (is_decimal_literal_rem(lhs, &l) || is_decimal_literal_rem(rhs, &r))
+                && (rem_numeric_side(lhs, &l) || rem_numeric_side(rhs, &r))
             {
                 // Issue #3559: 小数リテラルの `%` の結果は、numeric 式・数値リテラル・整数式とだけ
                 // 正確に比較する。それ以外の組は従来どおり cast-only の拒否へ任せる。
@@ -7492,7 +7612,7 @@ pub(super) fn bind_expr_any(
                             t: ExprType|
                  -> Result<Option<BoundExpr>, SqlSurfaceError> {
                     if t == ExprType::Numeric {
-                        return Ok(is_decimal_literal_rem(e, b).then(|| b.clone()));
+                        return Ok(rem_numeric_side(e, b).then(|| b.clone()));
                     }
                     if let Expr::Number(raw) = e {
                         // 表現できないリテラル（38 桁超・scale 超過）は近似せず 0A000。
@@ -9173,7 +9293,8 @@ fn validate_numeric_branches(
             continue;
         }
         let integer = match expr {
-            Expr::Number(raw) => classify_projection_integer_literal(raw).is_some(),
+            // 小数リテラルも numeric の分岐として正確な `Decimal` へ寄せられる（PG と同じ）。
+            Expr::Number(raw) => crate::numeric::parse_literal_exact(raw).is_ok(),
             _ => matches!(
                 projection_kind(expr, bound, schema),
                 ProjKind::Num(NumericKind::Int2 | NumericKind::Int4 | NumericKind::Int8)
@@ -9267,6 +9388,8 @@ fn coerce_branch(
         return bound;
     }
     let is_int = matches!(expr, Expr::Number(raw) if classify_projection_integer_literal(raw).is_some())
+        || (coercion == BranchCoercion::Numeric
+            && matches!(expr, Expr::Number(raw) if crate::numeric::parse_literal_exact(raw).is_ok()))
         || matches!(
             projection_kind(expr, &bound, schema),
             ProjKind::Num(NumericKind::Int2 | NumericKind::Int4 | NumericKind::Int8)
@@ -10391,6 +10514,78 @@ fn bind_exact_typed_value(
     Ok(Some((bound, ExprType::Scalar)))
 }
 
+/// rem スコープの numeric を引数に取る `abs`・`round`・`trunc`・`floor`・`ceil`・`mod` を正確な
+/// numeric 関数へ束縛する。対象外の関数名・個数は `None`（従来の束縛へ進み、numeric 引数は
+/// cast-only の `0A000` で拒否される。f64 へは落とさない）。
+fn bind_numeric_fn(
+    lower_name: &str,
+    args: &[Expr],
+    env: &mut BindEnv<'_>,
+    node_budget: &mut usize,
+) -> Result<Option<(BoundExpr, ExprType)>, SqlSurfaceError> {
+    let kind = match (lower_name, args.len()) {
+        ("abs", 1) => Some(NumericFnKind::Abs),
+        ("floor", 1) => Some(NumericFnKind::Floor),
+        ("ceil" | "ceiling", 1) => Some(NumericFnKind::Ceil),
+        ("round", 1) => Some(NumericFnKind::Round1),
+        ("round", 2) => Some(NumericFnKind::Round2),
+        ("trunc", 1) => Some(NumericFnKind::Trunc1),
+        ("trunc", 2) => Some(NumericFnKind::Trunc2),
+        ("mod", 2) => None,
+        _ => return Ok(None),
+    };
+    let prev = std::mem::replace(&mut env.numeric_arith, true);
+    let r = bind_numeric_fn_args(lower_name, kind, args, env, node_budget);
+    env.numeric_arith = prev;
+    r.map(Some)
+}
+
+fn bind_numeric_fn_args(
+    lower_name: &str,
+    kind: Option<NumericFnKind>,
+    args: &[Expr],
+    env: &mut BindEnv<'_>,
+    node_budget: &mut usize,
+) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    let mut bound = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        let (b, t) = bind_expr_any(a, env, node_budget)?;
+        let is_digits = kind.is_some() && i == 1;
+        if is_digits {
+            // 桁数 `n` は整数と証明できる式だけを通す。
+            let integer = t == ExprType::Scalar
+                && match a {
+                    Expr::Number(raw) => classify_integer_literal(raw).is_some(),
+                    _ => rem_integer_operand(a, &b, env),
+                };
+            if !integer {
+                return Err(SqlSurfaceError::FeatureNotSupported {
+                    detail: format!("function {lower_name} requires an integer digits argument"),
+                });
+            }
+            bound.push(rem_harden_operand(Some(a), b, env));
+        } else {
+            bound.push(numeric_operand(a, b, t, env)?);
+        }
+    }
+    Ok(match kind {
+        Some(k) => (
+            BoundExpr::Builtin {
+                f: BuiltinFn::NumericFn(k),
+                args: bound,
+            },
+            ExprType::Numeric,
+        ),
+        None => (
+            BoundExpr::Builtin {
+                f: BuiltinFn::NumericArith(BinOp::Rem),
+                args: bound,
+            },
+            ExprType::Numeric,
+        ),
+    })
+}
+
 fn bind_call(
     name: &str,
     args: &[Expr],
@@ -10453,6 +10648,11 @@ fn bind_call(
     }
     check_builtin_arity(name, args.len())?;
     let lower_name = name.to_ascii_lowercase();
+    if args.iter().any(|a| contains_numeric_rem(a, env.schema)) {
+        if let Some(r) = bind_numeric_fn(&lower_name, args, env, node_budget)? {
+            return Ok(r);
+        }
+    }
     if let Some(f) = crate::sql::vector_distance::distance_fn_from_name(&lower_name) {
         return bind_vector_distance_fn(f, args, env, node_budget);
     }
@@ -13282,6 +13482,10 @@ pub(crate) fn apply_builtin<'a>(
             let b = take_decimal_arg(args, 1)?;
             numeric_arith_eval(op, &a, &b).map(ExprValue::Numeric)
         }
+        BuiltinFn::NumericFn(kind) => {
+            let x = take_decimal_arg(args, 0)?;
+            numeric_fn_eval(kind, &x, args).map(ExprValue::Numeric)
+        }
         // SQL-37（Issue #1586）: 評価のたびに壁時計を読む（束縛時に定数化しない）。
         BuiltinFn::ClockTimestamp => time_fn::now_micros().map(ExprValue::Timestamp),
         // Issue #2190: 照合付きの TEXT 比較。等値は deterministic な照合でバイト列の等値と
@@ -13483,6 +13687,28 @@ pub(crate) fn scalar_to_decimal(v: f64) -> Result<crate::numeric::Decimal, SqlSu
             }
         })
     })
+}
+
+/// [`BuiltinFn::NumericFn`] の評価本体。桁あふれ・表現できない桁数 `n` は `22003`（固定の英語文言）。
+fn numeric_fn_eval(
+    kind: NumericFnKind,
+    x: &crate::numeric::Decimal,
+    args: &mut [Option<ExprValue<'_>>],
+) -> Result<crate::numeric::Decimal, SqlSurfaceError> {
+    use crate::numeric::{abs_decimal, floor_ceil_decimal, round_trunc_decimal};
+    let digits = |args: &mut [Option<ExprValue<'_>>]| -> Result<i64, SqlSurfaceError> {
+        exact_int(take_scalar_arg(args, 1)?)
+    };
+    let r = match kind {
+        NumericFnKind::Abs => abs_decimal(x),
+        NumericFnKind::Floor => floor_ceil_decimal(x, false),
+        NumericFnKind::Ceil => floor_ceil_decimal(x, true),
+        NumericFnKind::Round1 => round_trunc_decimal(x, 0, true),
+        NumericFnKind::Trunc1 => round_trunc_decimal(x, 0, false),
+        NumericFnKind::Round2 => round_trunc_decimal(x, digits(args)?, true),
+        NumericFnKind::Trunc2 => round_trunc_decimal(x, digits(args)?, false),
+    };
+    r.map_err(|_| SqlSurfaceError::numeric_out_of_range("numeric field overflow"))
 }
 
 /// [`BuiltinFn::NumericArith`] の評価本体。桁あふれは `22003`、0 除算は `22012`（固定の英語文言）。

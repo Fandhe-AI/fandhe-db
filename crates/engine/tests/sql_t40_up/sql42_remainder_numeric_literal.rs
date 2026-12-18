@@ -1,5 +1,5 @@
 //! 小数リテラルを被演算子にした `%` を numeric の剰余として評価する結合テスト
-//! （SQL-42 のポインタのみ。Issue #3559、未対応形の受け皿 #3534）。
+//! （SQL-42 のポインタのみ。Issue #3559・#4359。未対応形の受け皿 #4359）。
 //! 値・型・scale は PostgreSQL 17 で実測した結果にそろえる。f64 の fmod は経由しない。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -244,43 +244,174 @@ fn float_operand_with_decimal_literal_is_42883() {
     }
 }
 
-/// 結果をさらに算術・関数へ渡す形、numeric 型との組、範囲外のリテラルは未対応（fail-closed）。
+/// 剰余の結果を算術・`CASE`・関数引数へ渡す形は、PG17 と同じ値・型（numeric）で受理する。
+#[test]
+fn remainder_result_composes_with_arithmetic_and_conditionals() {
+    let (core, _p, _g) = setup("sql42-remnum-compose");
+    for (sql, want) in [
+        ("SELECT (7.5 % 2) % 2", "1.5"),
+        ("SELECT 7.5 % 2 + 1", "2.5"),
+        ("SELECT 7.5 % 2 * 2", "3.0"),
+        ("SELECT 7.5 % 2 - 0.25", "1.25"),
+        ("SELECT 7.5 % 2 / 2", "0.75000000000000000000"),
+        ("SELECT 1 + 7.5 % 2", "2.5"),
+        ("SELECT COALESCE(7.5 % 2, 0)", "1.5"),
+        ("SELECT COALESCE(NULL, 7.5 % 2)", "1.5"),
+        ("SELECT CASE WHEN 1 = 1 THEN 7.5 % 2 ELSE 0 END", "1.5"),
+        ("SELECT CASE WHEN 1 = 2 THEN 7.5 % 2 ELSE 0.5 END", "0.5"),
+        ("SELECT abs(-7.5 % 2)", "1.5"),
+        ("SELECT round(7.25 % 2, 1)", "1.3"),
+        ("SELECT round(7.5 % 2)", "2"),
+        ("SELECT trunc(7.25 % 2)", "1"),
+        ("SELECT trunc(7.25 % 2, 1)", "1.2"),
+        ("SELECT floor(7.5 % 2)", "1"),
+        ("SELECT ceil(7.5 % 2)", "2"),
+        ("SELECT ceiling(7.5 % 2)", "2"),
+        ("SELECT mod(7.5 % 2, 1)", "0.5"),
+        ("SELECT 7.5 % CAST(2 AS numeric)", "1.5"),
+        ("SELECT CAST(7.5 AS numeric) % 2", "1.5"),
+        ("SELECT 7.5 % CAST(2 AS numeric(5,2))", "1.50"),
+    ] {
+        assert_eq!(scalar_text(&core, sql), want, "{sql}");
+    }
+    let r = query(
+        &core,
+        "t1",
+        "SELECT CASE WHEN 7.5 % 2 > 1 THEN 'a' ELSE 'b' END",
+    );
+    assert!(matches!(&r.rows[0].cells[0], Cell::Text(t) if t == "a"));
+    let r = query(&core, "t1", "SELECT 7.5 % 2 || 'x'");
+    assert!(matches!(&r.rows[0].cells[0], Cell::Text(t) if t == "1.5x"));
+    let r = query(&core, "t1", "SELECT CAST(7.5 % 2 AS integer)");
+    assert!(
+        matches!(r.rows[0].cells[0], Cell::SignedInteger(2)),
+        "{:?}",
+        r.rows[0].cells[0]
+    );
+}
+
+#[test]
+fn remainder_result_over_rows_and_where() {
+    let (core, _p, _g) = setup("sql42-remnum-rows");
+    let r = query(
+        &core,
+        "t1",
+        "SELECT n % 1.5 + n FROM t ORDER BY id LIMIT 10",
+    );
+    let got: Vec<String> = r.rows.iter().map(|row| num(&row.cells[0])).collect();
+    assert_eq!(got, ["2.0", "8.0", "-8.0", "5.0", "6.0"]);
+    let r = query(
+        &core,
+        "t1",
+        "SELECT (n % 1.5) % 2 FROM t ORDER BY id LIMIT 10",
+    );
+    let got: Vec<String> = r.rows.iter().map(|row| num(&row.cells[0])).collect();
+    assert_eq!(got, ["1.0", "1.0", "-1.0", "1.0", "0.0"]);
+    let r = query(
+        &core,
+        "t1",
+        "SELECT id FROM t WHERE 7.5 % 2 + 1 = 2.5 LIMIT 10",
+    );
+    assert_eq!(ids_sorted(&r), vec![1, 2, 3, 4, 5]);
+    let r = query(
+        &core,
+        "t1",
+        "SELECT id FROM t WHERE n % 1.5 + 1 > 1.5 LIMIT 10",
+    );
+    assert_eq!(ids_sorted(&r), vec![1, 2, 4]);
+    let r = query(
+        &core,
+        "t1",
+        "SELECT id FROM t WHERE CASE WHEN COALESCE(n % 1.5, 0) = 1.0 THEN 1 ELSE 0 END = 1 LIMIT 10",
+    );
+    assert_eq!(ids_sorted(&r), vec![1, 2, 4]);
+}
+
+/// numeric 列・`numeric(p,s)` 列との組は PG17 と同じ値・scale。
+#[test]
+fn remainder_with_numeric_columns() {
+    let (core, _p, _g) = setup("sql42-remnum-cols");
+    ok(
+        &core,
+        "t1",
+        "CREATE TABLE m (n INTEGER, d NUMERIC(10,1), dn NUMERIC(10,2))",
+    );
+    for (i, (n, d, dn)) in [(1, "1.5", "1.25"), (7, "7.5", "7.25")]
+        .into_iter()
+        .enumerate()
+    {
+        ok(
+            &core,
+            "t1",
+            &format!("INSERT INTO m (n, d, dn) VALUES ({n}, {d}, {dn}) USING OPERATION_ID 'm{i}'"),
+        );
+    }
+    for (sql, want) in [
+        ("SELECT d % 2 FROM m ORDER BY n", ["1.5", "1.5"]),
+        ("SELECT 7.5 % d FROM m ORDER BY n", ["0.0", "0.0"]),
+        ("SELECT d % 1.5 FROM m ORDER BY n", ["0.0", "0.0"]),
+        ("SELECT dn % 0.5 FROM m ORDER BY n", ["0.25", "0.25"]),
+        ("SELECT n % 1.5 + n FROM m ORDER BY n", ["2.0", "8.0"]),
+    ] {
+        let r = query(&core, "t1", sql);
+        let got: Vec<String> = r.rows.iter().map(|row| num(&row.cells[0])).collect();
+        assert_eq!(got, want, "{sql}");
+    }
+    // 剰余を含まない numeric 列の算術は従来どおり拒否（TABLE-13 の範囲）。
+    for (sql, want) in [
+        ("SELECT d + 1 FROM m", "22000"),
+        ("SELECT CAST(2 AS numeric) + 1", "0A000"),
+    ] {
+        assert_eq!(code(&core, "t1", sql), want, "{sql}");
+    }
+}
+
+/// 残す形（fail-closed）。numeric を f64 へ落とさず、未対応の関数・演算・桁は 0A000。
 ///
-/// tracked: #3534
+/// tracked: #4359
 #[test]
 fn unsupported_forms_are_rejected_fail_closed() {
     let (core, _p, _g) = setup("sql42-remnum-unsupported");
     for sql in [
-        "SELECT (7.5 % 2) % 2",
-        "SELECT 7.5 % 2 + 1",
-        "SELECT COALESCE(7.5 % 2, 0)",
-        "SELECT 7.5 % CAST(2 AS numeric)",
         "SELECT 1e-50 % 1",
+        "SELECT (7.5 % 2) + 1.5::float8",
+        "SELECT sqrt(7.5 % 2)",
+        "SELECT power(7.5 % 2, 2)",
     ] {
         assert_eq!(code(&core, "t1", sql), "0A000", "{sql}");
     }
+    // NULLIF の numeric 引数は未対応（型の不一致 42804。PG17 は NULL を返す）。
+    assert_eq!(code(&core, "t1", "SELECT NULLIF(7.5 % 2, 1.5)"), "42804");
 }
 
-/// 38 桁を超える中間値は近似せず 22003 で拒否する（PG は値を返す）。
-///
-/// tracked: #3534
+/// 中間値が 38 桁を超えても、結果が 38 桁に収まれば 256 bit の中間値で正確に計算する。
 #[test]
-fn out_of_range_is_22003_not_approximated() {
+fn wide_intermediate_is_computed_exactly() {
     let (core, _p, _g) = setup("sql42-remnum-range");
     assert_eq!(
-        code(
-            &core,
-            "t1",
-            "SELECT 99999999999999999999999999999999999999 % 0.5"
-        ),
-        "22003"
+        scalar_text(&core, "SELECT 99999999999999999999999999999999999999 % 0.5"),
+        "0.0"
     );
+}
+
+/// 正確に計算しても 38 桁を超える結果・演算の範囲外は近似せず 22003。
+///
+/// tracked: #4359
+#[test]
+fn result_beyond_38_digits_is_22003() {
+    let (core, _p, _g) = setup("sql42-remnum-range-result");
+    for sql in [
+        "SELECT 99999999999999999999999999999999999999 + 7.5 % 2 * 10",
+        "SELECT round(7.5 % 2, 39)",
+    ] {
+        assert_eq!(code(&core, "t1", sql), "22003", "{sql}");
+    }
 }
 
 /// int8 超の整数・2^53 超の指数表記のリテラルは f64 を経由せず正確な numeric で剰余を取る。
 /// 表現できない非有限相当（`1e309`）は近似せず 0A000（numeric の 38 桁超は未対応）。
 ///
-/// tracked: #3534
+/// tracked: #4359
 #[test]
 fn large_literals_bypass_f64_literal_guard() {
     let (core, _p, _g) = setup("sql42-remnum-large");
@@ -312,4 +443,116 @@ fn large_literals_bypass_f64_literal_guard() {
         let sql = format!("SELECT id FROM t WHERE {cond} LIMIT 10");
         assert_eq!(code(&core, "t1", &sql), "0A000", "{sql}");
     }
+}
+
+/// 0 除算は 22012。他テナントの n = 0 の行は新しい numeric 経路でも原因にも結果にもならない。
+#[test]
+fn composed_forms_keep_tenant_boundary_and_zero_division() {
+    let (core, _p, _g) = setup("sql42-remnum-tenant");
+    assert_eq!(code(&core, "t1", "SELECT (7.5 % 2) % 0"), "22012");
+    for sql in [
+        "SELECT id FROM t WHERE 7.5 % 2 + 1.5 % n > 0 LIMIT 10",
+        "SELECT id FROM t WHERE COALESCE(1.5 % n, 0) >= 0 LIMIT 10",
+        "SELECT id FROM t WHERE abs(1.5 % n) >= 0 LIMIT 10",
+    ] {
+        let r = query(&core, "t1", sql);
+        assert_eq!(ids_sorted(&r), vec![1, 2, 3, 4, 5], "{sql}");
+    }
+}
+
+/// 拒否される形は行・台帳・採番を残さない（同じ OPERATION_ID が新規として成功する）。
+#[test]
+fn rejected_forms_leave_no_side_effects() {
+    let (core, _p, _g) = setup("sql42-remnum-sideeffect");
+    let count = |c: &EngineCore| query(c, "t1", "SELECT id FROM t LIMIT 100").rows.len();
+    let before = count(&core);
+    for (i, sql) in [
+        "INSERT INTO t (id, embedding, n, b, w, r) VALUES (50, '[0.5,0.1]', (7.5 % 2) % 0, 1, 1, 1.5) USING OPERATION_ID 'rej'",
+        "INSERT INTO t (id, embedding, n, b, w, r) VALUES (51, '[0.5,0.1]', sqrt(7.5 % 2), 1, 1, 1.5) USING OPERATION_ID 'rej'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(run_opt(&core, "t1", sql).is_err(), "{i}: {sql}");
+    }
+    assert!(run_opt(
+        &core,
+        "t1",
+        "UPDATE t SET n = sqrt(7.5 % 2) WHERE id = 1 USING OPERATION_ID 'rej2'"
+    )
+    .is_err());
+    assert_eq!(count(&core), before);
+    let r = query(&core, "t1", "SELECT n FROM t WHERE id = 1 LIMIT 1");
+    assert!(
+        matches!(&r.rows[0].cells[0], Cell::SignedInteger(1)),
+        "{:?}",
+        r.rows[0].cells[0]
+    );
+    // 同じ OPERATION_ID が台帳に残っていなければ新規として成功する。
+    ok(
+        &core,
+        "t1",
+        "INSERT INTO t (id, embedding, n, b, w, r) VALUES (50, '[0.5,0.1]', 1, 1, 1, 1.5) USING OPERATION_ID 'rej'",
+    );
+    assert_eq!(count(&core), before + 1);
+}
+
+/// 新しい形も CHECK に使え、再オープン後の再解析でも同じに効く。
+#[test]
+fn check_constraint_with_composed_remainder_survives_reopen() {
+    let path = unique_db_path("sql42-remnum-check2");
+    let _g = CleanupGuard(path.clone());
+    {
+        let core = open_core(&path);
+        ok(
+            &core,
+            "t1",
+            "CREATE TABLE c (n INTEGER, CHECK ((n % 1.5) + 1 > 1))",
+        );
+        ok(
+            &core,
+            "t1",
+            "INSERT INTO c (n) VALUES (1) USING OPERATION_ID 'c1'",
+        );
+        assert_eq!(
+            code(
+                &core,
+                "t1",
+                "INSERT INTO c (n) VALUES (3) USING OPERATION_ID 'c2'"
+            ),
+            "23514"
+        );
+    }
+    let core = open_core(&path);
+    assert_eq!(
+        code(
+            &core,
+            "t1",
+            "INSERT INTO c (n) VALUES (6) USING OPERATION_ID 'c3'"
+        ),
+        "23514"
+    );
+    ok(
+        &core,
+        "t1",
+        "INSERT INTO c (n) VALUES (4) USING OPERATION_ID 'c4'",
+    );
+}
+
+/// INSERT の VALUES・DEFAULT の定数畳み込みは numeric の剰余を受理しない（`0A000`・行を残さない）。
+///
+/// tracked: #3534
+#[test]
+fn insert_values_folding_stays_rejected_without_side_effects() {
+    let (core, _p, _g) = setup("sql42-remnum-insert");
+    ok(&core, "t1", "CREATE TABLE q (n INTEGER, x NUMERIC(10,2))");
+    for sql in [
+        "INSERT INTO q (n, x) VALUES (1, 7.5 % 2 + 1) USING OPERATION_ID 'p1'",
+        "INSERT INTO q (n) VALUES (CAST(7.5 % 2 + 1 AS integer)) USING OPERATION_ID 'p1'",
+    ] {
+        assert_eq!(code(&core, "t1", sql), "0A000", "{sql}");
+    }
+    assert!(query(&core, "t1", "SELECT n FROM q LIMIT 10")
+        .rows
+        .is_empty());
 }

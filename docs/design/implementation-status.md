@@ -3682,7 +3682,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: `bind_expr_any` の `%` が、小数リテラルを含む組を `BuiltinFn::NumericArith(Rem)`（`decimal_arith`）へ束縛する。小数リテラルの剰余との比較は `BuiltinFn::NumericCompare`（`cmp_exact`）で評価する。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql42_remainder_numeric_literal.rs`（値・型・scale・`22012`・`22003`・`42883`・WHERE・CHECK・テナント境界）。期待値は PostgreSQL 17 の実測（`7.5 % 2`=`1.5`、`0.3 % 0.1`=`0.0`、`-7.5 % 2`=`-1.5`、`7.5 % -2`=`1.5`、`10 % 3.00`=`1.00`、`7.25 % 0.5`=`0.25`、`5.5 % 2.25`=`1.00`、`1e3 % 7`=`6`、ゼロ除算は `22012`、`float8 % numeric` は `42883`）。拒否固定テストは受理へ更新した。
-- 対象外: 剰余の結果の入れ子算術・`CASE`・関数引数、numeric 型との組、範囲外リテラル・38 桁超の中間値・2^53 超の整数被演算子、INSERT VALUES／DEFAULT の畳み込み（受け皿 #3534）。
+- 対象外: 剰余の結果の入れ子算術・`CASE`・関数引数、numeric 型との組、38 桁超の中間値は #4359 で受理済み。範囲外リテラルなどの残る形は #4359、INSERT VALUES／DEFAULT の畳み込みは #3534。
 
 ### Issue #3616: 同名カーソルの再宣言後も省略形の FETCH の portal がカーソルの個体に束縛されることを固定する（WIRE-15・WIRE-27 のポインタ）
 
@@ -4291,4 +4291,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: 単体 1 本追加・既存の固定を更新。結合テスト `sql25_distinct_on_contexts` を更新。PG17 照合 `from_less_const.scn` が全件一致。
 - 設計記録: `select-distinct-on.md` §8。
 - 対象外（受け皿 #4358・open）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側（`0A000` のまま `tracked: #4358`）
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4359: 小数リテラルの `%` の結果を算術・`CASE`・関数引数へ渡す形と numeric 型との組を受理する（SQL-42 のポインタ。親 #3534）
+
+- 変更: `bind_expr_any` に rem スコープ（numeric の `%` を含む部分式だけ `numeric_arith` を一時的に立てる）を足し、算術・比較・`CASE`／`COALESCE`・NUMERIC 列・numeric の `CAST` との組を受理。`BuiltinFn::NumericFn`（`abs`・`round`・`trunc`・`floor`・`ceil`）と `mod` を正確な numeric で束縛。`decimal_arith(Rem)` は 256 bit の中間値で 38 桁超の中間値を正確に計算。
+- テスト: `sql42_remainder_numeric_literal.rs`（受理・残す形・テナント境界・副作用なし・CHECK 再オープン）、`wire_sql42_remainder_numeric_types.rs`（OID 1700）、`numeric.rs` の単体。PG17 照合 `scripts/pg17_compare/modulo_numeric/` は受理した形が全件一致。
+- 設計記録: `modulo-operator.md` §3。
+- 対象外（受け皿 #4359）: scale 38 超・38 桁超のリテラル、float8 との混在、他の関数への numeric 引数、`NULLIF`、単項マイナス（`0A000`／`42804`／`42601` のまま `tracked: #4359`）。`INSERT` の `VALUES`・`DEFAULT` の畳み込みは #3534。
 - 依存・`unsafe`・CI の変更: なし

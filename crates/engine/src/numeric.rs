@@ -755,11 +755,14 @@ pub(crate) fn decimal_arith(
                 return Err(DecimalArithError::DivisionByZero);
             }
             let scale = a.scale.max(b.scale);
-            let x = rescale_up(a, scale)?;
-            let y = rescale_up(b, scale)?;
-            // 符号は被除数に従う（`i128::checked_rem`。除数 0 は上で除外済み）。
-            let v = x.checked_rem(y).ok_or(DecimalArithError::OutOfRange)?;
-            Decimal::from_parts(v, scale).map_err(oor)?
+            match (rescale_up(a, scale), rescale_up(b, scale)) {
+                // 符号は被除数に従う（`i128::checked_rem`。除数 0 は上で除外済み）。
+                (Ok(x), Ok(y)) => {
+                    let v = x.checked_rem(y).ok_or(DecimalArithError::OutOfRange)?;
+                    Decimal::from_parts(v, scale).map_err(oor)?
+                }
+                _ => rem_wide(a, b)?,
+            }
         }
         DecimalOp::Div => {
             if b.unscaled == 0 {
@@ -790,6 +793,113 @@ pub(crate) fn decimal_arith(
     } else {
         Err(DecimalArithError::OutOfRange)
     }
+}
+
+/// 桁そろえで `i128` があふれる剰余を 256 bit の中間値で正確に計算する。
+/// - 被除数側があふれる（`a.scale < b.scale`）: `|a| * 10^k mod |b|`（scale は `b.scale`）。
+/// - 除数側があふれる: `|b| * 10^k > i128::MAX >= |a|` なので結果は `a` そのもの。
+fn rem_wide(a: &Decimal, b: &Decimal) -> Result<Decimal, DecimalArithError> {
+    let oor = |_| DecimalArithError::OutOfRange;
+    if a.scale >= b.scale {
+        return Ok(*a);
+    }
+    let factor = pow10(b.scale - a.scale).ok_or(DecimalArithError::OutOfRange)?;
+    let wide = U256::mul_wide(a.unscaled.unsigned_abs(), factor.unsigned_abs());
+    let (_, r) = wide
+        .divmod_u128(b.unscaled.unsigned_abs())
+        .ok_or(DecimalArithError::DivisionByZero)?;
+    let r = i128::try_from(r).map_err(|_| DecimalArithError::OutOfRange)?;
+    let v = if a.unscaled < 0 { -r } else { r };
+    Decimal::from_parts(v, b.scale).map_err(oor)
+}
+
+/// 正確な numeric 関数の失敗（`22003` へ写像する）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NumericFnOutOfRange;
+
+/// `unscaled / 10^k` を 0 方向へ丸めた商と、四捨五入（half away from zero）で 1 進むかを返す。
+/// `k > MAX_PRECISION` は |unscaled| < 10^k / 2 なので商 0・繰り上げなし。
+fn div_pow10_parts(unscaled: i128, k: u32) -> Result<(i128, bool), NumericFnOutOfRange> {
+    let Some(p) = u8::try_from(k).ok().and_then(pow10) else {
+        return Ok((0, false));
+    };
+    let q = unscaled.checked_div(p).ok_or(NumericFnOutOfRange)?;
+    let r = unscaled
+        .checked_rem(p)
+        .ok_or(NumericFnOutOfRange)?
+        .unsigned_abs();
+    let p_abs = p.unsigned_abs();
+    Ok((q, r != 0 && r >= p_abs.saturating_sub(r)))
+}
+
+/// `round(x, n)`（`half_away = true`）／`trunc(x, n)`。結果の scale は `max(n, 0)`（PG 17 と同じ）。
+/// `n` が `MAX_PRECISION` を超える、または結果が 38 桁を超えると [`NumericFnOutOfRange`]。
+pub(crate) fn round_trunc_decimal(
+    d: &Decimal,
+    n: i64,
+    half_away: bool,
+) -> Result<Decimal, NumericFnOutOfRange> {
+    let out_scale = u8::try_from(n.max(0)).map_err(|_| NumericFnOutOfRange)?;
+    if out_scale > MAX_PRECISION {
+        return Err(NumericFnOutOfRange);
+    }
+    let finish = |v: i128| -> Result<Decimal, NumericFnOutOfRange> {
+        let r = Decimal::from_parts(v, out_scale).map_err(|_| NumericFnOutOfRange)?;
+        if r.fits_precision(MAX_PRECISION) {
+            Ok(r)
+        } else {
+            Err(NumericFnOutOfRange)
+        }
+    };
+    let ds = i64::from(d.scale);
+    if n >= ds {
+        let f = pow10(u8::try_from(n - ds).map_err(|_| NumericFnOutOfRange)?)
+            .ok_or(NumericFnOutOfRange)?;
+        return finish(d.unscaled.checked_mul(f).ok_or(NumericFnOutOfRange)?);
+    }
+    // 10^(ds - n) で割る（n < 0 の桁は商へ 10^-n を掛け戻す）。
+    let k = u32::try_from(ds - n).map_err(|_| NumericFnOutOfRange)?;
+    let (q, up) = div_pow10_parts(d.unscaled, k)?;
+    let step = if up && half_away {
+        if d.unscaled < 0 {
+            -1
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let mut v = q.checked_add(step).ok_or(NumericFnOutOfRange)?;
+    if n < 0 {
+        let m = u8::try_from(-n).ok().and_then(pow10);
+        v = match m {
+            Some(m) => v.checked_mul(m).ok_or(NumericFnOutOfRange)?,
+            // 10^-n が 38 桁を超える丸め先は、商が 0 なら 0 のまま（それ以外は表現できない）。
+            None if v == 0 => 0,
+            None => return Err(NumericFnOutOfRange),
+        };
+    }
+    finish(v)
+}
+
+/// `floor(x)`（`ceil = false`）／`ceil(x)`。結果の scale は 0。
+pub(crate) fn floor_ceil_decimal(d: &Decimal, ceil: bool) -> Result<Decimal, NumericFnOutOfRange> {
+    let (q, _) = div_pow10_parts(d.unscaled, u32::from(d.scale))?;
+    let p = pow10(d.scale).ok_or(NumericFnOutOfRange)?;
+    let has_frac = d.unscaled.checked_rem(p).ok_or(NumericFnOutOfRange)? != 0;
+    let v = match (has_frac, ceil, d.unscaled < 0) {
+        (true, true, false) => q.checked_add(1),
+        (true, false, true) => q.checked_sub(1),
+        _ => Some(q),
+    }
+    .ok_or(NumericFnOutOfRange)?;
+    Decimal::from_parts(v, 0).map_err(|_| NumericFnOutOfRange)
+}
+
+/// `abs(x)`。scale は保つ。
+pub(crate) fn abs_decimal(d: &Decimal) -> Result<Decimal, NumericFnOutOfRange> {
+    let v = d.unscaled.checked_abs().ok_or(NumericFnOutOfRange)?;
+    Decimal::from_parts(v, d.scale).map_err(|_| NumericFnOutOfRange)
 }
 
 /// `d` の unscaled を `scale`（`d.scale` 以上）へ桁上げする（checked）。
@@ -1108,6 +1218,57 @@ mod tests {
             decimal_arith(Rem, &d(7, 0), &d(0, 2)),
             Err(DecimalArithError::DivisionByZero)
         );
+    }
+
+    #[test]
+    fn decimal_rem_computes_wide_intermediates_exactly() {
+        use DecimalOp::Rem;
+        let nines = d(10i128.pow(38) - 1, 0);
+        // 被除数側の桁上げが i128 を超える: (10^38 - 1) * 10 mod 5 = 0。
+        assert_eq!(decimal_arith(Rem, &nines, &d(5, 1)), Ok(d(0, 1)));
+        // (10^38 - 1) * 100 mod 7 は 10^38 - 1 = 99..9 から計算した値と一致する。
+        let expect = ((10u128.pow(38) - 1) % 7 * 100 % 7) as i128;
+        assert_eq!(decimal_arith(Rem, &nines, &d(7, 2)), Ok(d(expect, 2)));
+        // 符号は被除数に従う。
+        let neg = d(-(10i128.pow(38) - 1), 0);
+        assert_eq!(decimal_arith(Rem, &neg, &d(7, 2)), Ok(d(-expect, 2)));
+        // 除数側の桁上げがあふれる場合、結果は被除数そのもの（scale も保つ）。
+        assert_eq!(
+            decimal_arith(Rem, &d(5, 38), &d(10i128.pow(37), 0)),
+            Ok(d(5, 38))
+        );
+        // 結果が 38 桁を超える組は 22003 のまま。
+        assert_eq!(
+            decimal_arith(Rem, &d(i128::MAX, 0), &d(16 * 10i128.pow(37), 1)),
+            Err(DecimalArithError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn exact_numeric_functions_follow_pg_scale_rules() {
+        // round: half away from zero・scale は max(n, 0)。
+        assert_eq!(round_trunc_decimal(&d(125, 2), 1, true), Ok(d(13, 1)));
+        assert_eq!(round_trunc_decimal(&d(-125, 2), 1, true), Ok(d(-13, 1)));
+        assert_eq!(round_trunc_decimal(&d(15, 1), 0, true), Ok(d(2, 0)));
+        assert_eq!(round_trunc_decimal(&d(15, 1), 4, true), Ok(d(15000, 4)));
+        assert_eq!(round_trunc_decimal(&d(1250, 0), -2, true), Ok(d(1300, 0)));
+        assert_eq!(round_trunc_decimal(&d(1, 0), -50, true), Ok(d(0, 0)));
+        assert_eq!(
+            round_trunc_decimal(&d(1, 0), 39, true),
+            Err(NumericFnOutOfRange)
+        );
+        // trunc は 0 方向。
+        assert_eq!(round_trunc_decimal(&d(-179, 2), 1, false), Ok(d(-17, 1)));
+        assert_eq!(round_trunc_decimal(&d(179, 2), 0, false), Ok(d(1, 0)));
+        // floor / ceil は scale 0。
+        assert_eq!(floor_ceil_decimal(&d(15, 1), false), Ok(d(1, 0)));
+        assert_eq!(floor_ceil_decimal(&d(15, 1), true), Ok(d(2, 0)));
+        assert_eq!(floor_ceil_decimal(&d(-15, 1), false), Ok(d(-2, 0)));
+        assert_eq!(floor_ceil_decimal(&d(-15, 1), true), Ok(d(-1, 0)));
+        assert_eq!(floor_ceil_decimal(&d(30, 1), true), Ok(d(3, 0)));
+        // abs は scale を保つ。
+        assert_eq!(abs_decimal(&d(-150, 2)), Ok(d(150, 2)));
+        assert_eq!(abs_decimal(&d(i128::MIN, 0)), Err(NumericFnOutOfRange));
     }
 
     #[test]
