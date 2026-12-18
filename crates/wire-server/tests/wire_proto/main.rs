@@ -64,6 +64,7 @@ mod wire11_idle_sync_implicit_txn;
 mod wire11_message_limits;
 mod wire11_parse_describe;
 mod wire11_portal_txn_lifetime;
+mod wire11_sync_section_ledger;
 mod wire12_param_binding;
 mod wire13_char_typmod;
 mod wire13_type_oid;
