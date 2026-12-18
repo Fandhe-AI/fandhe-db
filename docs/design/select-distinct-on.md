@@ -1,6 +1,6 @@
 # SELECT DISTINCT ON の構文解析と ORDER BY 先頭一致の検証
 
-- ステータス: 実装記録（Issue #3260・#3261・#3262・#3558。親 #3259・#3534）
+- ステータス: 実装記録（Issue #3260・#3261・#3262・#3558・#4358。親 #3259・#3534）
 - 対応ビヘイビア: SQL-25 のポインタ（`docs/spec/04-behavior/sql-surface.md`）。spec 本文は転記しない
 - 依存・unsafe の変更なし
 
@@ -21,9 +21,9 @@ Issue #3260 は構文解析・個数上限・`ORDER BY` 先頭一致の検証、
 | 5 | `0A000` | 整合しているが実行段へ運べない文脈・形（§5） |
 | 6 | `54000` | 実効ソートキー（ON キー＋`ORDER BY`）が `MAX_SCALAR_ORDER_KEYS` 超 |
 
-- 集計・`GROUP BY`・`HAVING`・ウィンドウ・距離順位付け・`USING PLAN`・投影のスカラーサブクエリとの併用は `0A000`
+- FROM ありの文では、集計・`GROUP BY`・`HAVING`・ウィンドウ・距離順位付け・`USING PLAN`・投影のスカラーサブクエリとの併用は `0A000`
 - 検出位置は共有の検証経路 `validate_select_statement`。Parse／Describe・ビュー本文・カーソル等の入口は同じ分類になる
-- WITH 主クエリは `parse_distinct_shape` 冒頭で `0A000`（#3534）。CTE 本文・JOIN・集合演算の枝・派生表・FROM なしは §7 で受理する
+- WITH 主クエリは `parse_distinct_shape` 冒頭で `0A000`（受け皿 #4358）。CTE 本文・JOIN・集合演算の枝・派生表・FROM なしは §7 で受理する
 - 列名 `on` は `DISTINCT` 直後でも、3 番目のトークンが `(` でなければ従来の経路で解釈する
 
 ## 3. 先頭一致の規則
@@ -40,10 +40,10 @@ PostgreSQL と同じ。`ORDER BY` キーを先頭から見て、`ON` 集合に�
 - 実効ソートキー数の上限: ON キーと `ORDER BY` の合計（重複除く）が `MAX_SCALAR_ORDER_KEYS`（8）を超えると `54000`。PostgreSQL にはこの上限がない（受け皿 #3259）
 - `INTERVAL` 型の ON キーは `0A000`（グループ同一性の規則が未確定。`GROUP BY`／`DISTINCT` と同じ扱い）（受け皿 #3259）
 - `ORDER BY` なしの決定性の固定・`sort-determinism-check` への登録・RLS 越境の網羅試験: §6（Issue #3262 で完了）
-- 受理していない入口（受け皿 #3534）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN（CTE・派生表を入力にする JOIN）・集合演算の FROM なし定数枝・FROM なしの文の `ORDER BY` と式の ON キー・LATERAL 内側
+- 受理していない入口（受け皿 #4358）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN（CTE・派生表を入力にする JOIN）・FROM なしの文の `ORDER BY` と式の ON キー・JOIN の式キー・`GROUP BY` との併用・LATERAL 内側。FROM なしの集計項目・`HAVING` と集合演算の FROM なし定数枝は #4358 で受理（§8）
 - 受理しない入口（挙動を変えない）: サブクエリ内側・評価後射影形ビュー・カーソル・`COPY`・`INSERT ... SELECT`・CTAS・ビュー本文・`EXPLAIN` 文脈の DISTINCT ON（#3259）
 - 集合演算の括弧付きの枝は、`DISTINCT ON` でなくても `LIMIT` が必須（`42601`）。PostgreSQL は `LIMIT` なしの括弧付き枝を受理する。先頭一致の不一致は `LIMIT` の検査より先に `42P10` で報告する
-- FROM なしの文の `DISTINCT ON` は 0 行か 1 行で重複排除は恒等。ON キーは出力位置（範囲外は `42P10`）か別名だけ（未知の名前は `42703`）で、式・集計項目との併用は `0A000`（PostgreSQL は受理する）
+- FROM なしの文の `DISTINCT ON` は 0 行か 1 行で重複排除は恒等。ON キーは出力位置（範囲外は `42P10`）か別名だけ（未知の名前は `42703`）で、式との併用は `0A000`（PostgreSQL は受理する）。集計項目との併用は受理（§8）。集合演算の定数枝の集計項目（例 `SELECT DISTINCT ON (1) count(*) UNION ...`）は `42601`（PostgreSQL は受理する。差分。§8）
 
 ## 5. 実行段（Issue #3261）
 
@@ -135,10 +135,17 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 `scripts/pg17_compare/distinct_on/` のシナリオを `postgres:17.11` と本実装に流した結果（SQLSTATE・受理か否か・行と行順）。
 
 - 一致: CTE 本文（`MATERIALIZED` 指定・本文と外側の `LIMIT`／`OFFSET`・JOIN の入力・`42P10`・`42703`）、派生表（単独・JOIN の入力・`42P10`）、JOIN（内部・左外部・修飾・別名・序数の ON キー・`NULLS FIRST`・`LIMIT`／`OFFSET`・複数キー・`42P10`・`42703`・範囲外序数の `42P10`）、集合演算（`UNION [ALL]`・`INTERSECT`・`EXCEPT`・括弧付き `ORDER BY ... LIMIT` の枝・不一致の `42P10`。括弧なしの枝は代表が一意に決まる行だけ）、FROM なし（行・0 行・`LIMIT`／`OFFSET`・`42703`・`42601`・範囲外序数の `42P10`）
-- 差（本実装が `0A000` または `42601` で拒否し、PostgreSQL は受理する形。受け皿 #3534）: FROM なしの `ORDER BY`（`42601`）・式の ON キー・集計項目・WITH 主クエリ・JOIN の式キー・`GROUP BY` との併用
+- 差（本実装が `0A000` または `42601` で拒否し、PostgreSQL は受理する形。受け皿 #4358）: FROM なしの `ORDER BY`（`42601`）・式の ON キー・WITH 主クエリ・JOIN の式キー・`GROUP BY` との併用
 - 括弧なしの枝で `ORDER BY` を持たない `DISTINCT ON` の代表は、PostgreSQL が定めない。本実装は §6 の契約（`id` 昇順）を選ぶため、グループに複数行があると PostgreSQL の実行結果と異なりうる
 
 ### 固定しているテスト
 
 - `crates/engine/tests/sql_t01_39/sql25_distinct_on_contexts.rs`: 5 入口の行と行順（独立オラクル・3 テナント・private 可否・`LIMIT`／`OFFSET` の総当たり・NULL キー・複数参照・JOIN の入力）、JOIN の決定性（再実行・挿入順）、不一致・個数超過・併用・未知列の SQLSTATE と文言が全テナントで同一、private 行を除いた対照 DB との一致、`LIMIT` 省略時の上限がグループ数に掛かること、他の入口の拒否
 - `sql::allowlist::tests`（`distinct_on_in_cte_join_set_derived_and_from_less_contexts` ほか）・`sql::distinct::tests`（先頭一致の総称版）・`sql::join::residual::dedup_tests`（NULL・NaN・`-0.0` の同一視と予算超過）
+
+## 8. 実装記録（Issue #4358）
+
+- 受理: FROM なしの集計項目・`HAVING`（最大 1 行で重複排除は恒等）、集合演算の FROM なし定数枝（括弧なしの枝。ON キーは出力序数・別名のみで `check_from_less_distinct_on_keys` を最上位の FROM なしと共有）。非最上位の入口は固定文言の `0A000`
+- 差分: 集合演算の定数枝の集計項目は枝が持てない句として `42601` のまま（PG17 は受理）。`fandhe_only_rejections.scn` に固定（受け皿 #4358）
+- PG17 照合: `scripts/pg17_compare/distinct_on/from_less_const.scn` が全件一致（集計・HAVING の 0/1 行、定数枝の UNION／UNION ALL、範囲外の序数 `42P10`、未知列 `42703`）
+- 未実装（`0A000` のまま・受け皿 #4358）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側。評価後射影形の層への重複排除の追加が前提になる

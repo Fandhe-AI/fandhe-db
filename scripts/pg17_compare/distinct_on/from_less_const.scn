@@ -1,0 +1,10 @@
+# FROM なしの集計・HAVING と集合演算の定数枝の DISTINCT ON（Issue #4358）
+Q CREATE TABLE dv (id int PRIMARY KEY, grp text, owner text)
+Q INSERT INTO dv VALUES (1, 'k', 'a'), (2, 'k', 'b'), (3, 'm', 'a')
+Q SELECT DISTINCT ON (1) count(*)
+Q SELECT DISTINCT ON (1) count(*) HAVING count(*) > 0
+Q SELECT DISTINCT ON (1) count(*) HAVING count(*) > 1
+Q SELECT DISTINCT ON (1) 1 UNION SELECT id FROM dv ORDER BY 1
+Q SELECT id FROM dv UNION ALL SELECT DISTINCT ON (x) 1 AS x ORDER BY 1
+Q SELECT DISTINCT ON (5) 1 UNION SELECT id FROM dv
+Q SELECT DISTINCT ON (nope) 1 UNION SELECT id FROM dv

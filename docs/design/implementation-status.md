@@ -4284,3 +4284,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計記録: `set-operations.md` に節を追加。
 - 対象外: `VECTOR` キー（#3534）、ビューの外側 `ORDER BY`・JOIN・再帰 CTE での `TIMESTAMPTZ` 比較（受け皿 Issue は未起票。要承認）
 - 依存・`unsafe`・CI の変更: なし
+
+## Issue #4358: DISTINCT ON の残る文脈の一部を受理する（SQL-25 のポインタ。親 #3534）
+
+- 変更: FROM なしの集計項目・`HAVING` と、集合演算の FROM なし定数枝の DISTINCT ON を受理（キー検証は共有関数 `check_from_less_distinct_on_keys`）。
+- テスト: 単体 1 本追加・既存の固定を更新。結合テスト `sql25_distinct_on_contexts` を更新。PG17 照合 `from_less_const.scn` が全件一致。
+- 設計記録: `select-distinct-on.md` §8。
+- 対象外（受け皿 #4358・open）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側（`0A000` のまま `tracked: #4358`）
+- 依存・`unsafe`・CI の変更: なし
