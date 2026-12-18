@@ -125,9 +125,9 @@ pub(crate) fn maybe_panic_after_http_insert_commit() {
 }
 
 /// `crate::extended_query::handle_sync` の区間 Tx の commit 成功直後から、登録が生きている区間の内側で呼ぶ。
-/// 区間 Tx は書き込みか行ロックでしか始まらないため、区間の commit を書き込みの commit 境界とみなす。
-/// 区間内の Execute は commit しないので消費しない（`execute_with_emergency_registration_as`）。
-/// 呼び出し側が commit の成功を知る位置からだけ呼ぶ契約（[`maybe_panic_after_http_insert_commit`] と同形）。
+/// - 前提: 書き込みを持つ区間（`implicit_has_writes()` が真）の commit 成功直後からだけ呼ぶ。行ロックのみの区間では呼ばず arm を保持する。
+/// - 区間内の Execute は commit しないので消費しない（`execute_with_emergency_registration_as`）。
+/// - 契約は [`maybe_panic_after_http_insert_commit`] と同形（呼び出し側が commit の成功を知る位置から呼ぶ）。
 pub(crate) fn maybe_panic_after_sync_section_commit() {
     if take_post_commit_panic_if(true) {
         panic!("fault-injection: injected post-commit panic (test only)");
