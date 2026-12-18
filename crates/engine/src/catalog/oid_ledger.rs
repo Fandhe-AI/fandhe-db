@@ -276,6 +276,12 @@ pub(crate) fn scan_forward_range_in_txn<R: ReadSource>(
     Ok(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 試験専用: [`scan_reverse_in_txn`] が実際に訪問したキー数（スレッドごと。R5 の走査コスト固定に使う）。
+    pub(crate) static REVERSE_SCAN_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `scope` の逆引きを OID の昇順で `lo..=hi` の範囲だけ返す。範囲は `(scope, lo)..=(scope, hi)` の両端を
 /// 閉じた形で、他スコープのキーを読まない。範囲内に別スコープのキーが現れたら内部エラー、件数が `limit`
 /// （上限 [`MAX_REVERSE_SCAN`]）を超えたら切り詰めずに拒否する。`lo > hi` は空。
@@ -302,6 +308,8 @@ pub(crate) fn scan_reverse_in_txn<R: ReadSource>(
     let mut out = Vec::new();
     for entry in table.range((scope, u64::from(lo))..=(scope, u64::from(hi)))? {
         let (k, v) = entry?;
+        #[cfg(test)]
+        REVERSE_SCAN_VISITED.with(|c| c.set(c.get() + 1));
         let (s, raw_oid) = k.value();
         if s != scope {
             return Err(CatalogError::CorruptSchema(

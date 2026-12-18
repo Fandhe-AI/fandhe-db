@@ -143,6 +143,9 @@ mod oid_ledger_rename_tests;
 mod oid_ledger_shared_public_tests;
 #[cfg(test)]
 mod oid_ledger_tenant_object_tests;
+// OID 台帳の越境を 3 テナントで固定する（Issue #4383・ADR D4 の R1・R2・R4・R5）。
+#[cfg(test)]
+mod oid_ledger_three_tenant_tests;
 // 明示トランザクションの読み取り集合（SQL-38・Issue #2404）。
 #[cfg(test)]
 mod read_set_tests;
