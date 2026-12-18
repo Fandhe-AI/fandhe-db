@@ -4195,3 +4195,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `catalog/oid_floor/tests/carry.rs`（引き継ぎ・重複しない・未適用の末尾は停止・冪等単調・破損は fail-closed・復元・対象外の区別）
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: PITR・レプリカ適用を直接再生する結合試験（#4461）・昇格後の自動再開（対応しない。理由は設計記録）
+
+## Issue #4461 OID 払い出し停止の印を PITR とレプリカ適用の結合試験で固定する
+
+- 変更: 本番コードは変えず、公開 API と実際の DDL で PITR の再生・レプリカ適用を通す結合試験を足した。PITR は完了点で印が付き下限を与えるまで 2 テナントに同一の `55000` を返すこと・公開済みの下限が印へ取り込まれること、レプリカは印・状態行を運ばず下限の値だけを運び昇格で印が付くことを固定する。設計記録は `docs/design/system-catalog-tenant-boundary.md` D4（変更なし）
+- テスト: `tests/core_misc/oid_floor_replay.rs`・`tests/wire_cli/pitr_restore_cli.rs`（`restore --until-lsn` の後に `oid-floor --show` が停止中を示し、下限で再開する）
+- 依存・`unsafe`の変更: なし
+- CI: `scripts/change_log_oracle.sh` の除外を 1 件追加（`oid_floor_replay::`。世代進行・昇格・下限の設定は変更ログを有効にしない `Storage` 専用のため強制有効化で拒否される。期待値は変えない）
+- 対象外: 増分バックアップ単独の経路の結合試験（対応しない。物理・PITR と同じ完了点を通るため）

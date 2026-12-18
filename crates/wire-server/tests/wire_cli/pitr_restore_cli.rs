@@ -566,3 +566,38 @@ fn recover17_pitr_restore_honors_the_generation_state() {
     }
     assert!(leftovers(&p.root).is_empty());
 }
+
+/// PITR の復元（`--until-lsn`）の完了点で OID 払い出しの停止の印が付き、運用者が下限を与えるまで
+/// 解けない（Issue #4461・RECOVER-14 のポインタ。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4）。
+/// この fixture は OID を払い出さないので、`minimum` は範囲の先頭になる。
+#[test]
+fn recover14_pitr_restore_suspends_oid_allocation_until_a_floor_is_set() {
+    let p = build("pitr-cli-oid-floor", usize::MAX >> 8);
+    let dest = p.root.join("restored-oid-floor.redb");
+    let lsn = (p.base_lsn + 3).to_string();
+    let o = p.restore_archive(&dest, &["--until-lsn", &lsn]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+
+    let show = || {
+        let o = run(&["oid-floor", "--db", s(&dest), "--show"]);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        assert_no_leak(&o, &[s(&p.root)]);
+        stdout(&o)
+    };
+    let suspended = "oid-floor status: suspended=true floor=1073741824 minimum=1073741824\n";
+    assert_eq!(show(), suspended);
+
+    // 範囲外の下限は専用の終了コードで拒否され、状態は変わらない。
+    let o = run(&["oid-floor", "--db", s(&dest), "--floor", "0"]);
+    assert_eq!(o.status.code(), Some(7), "{}", stderr(&o));
+    assert_no_leak(&o, &[s(&p.root)]);
+    assert_eq!(show(), suspended);
+
+    let o = run(&["oid-floor", "--db", s(&dest), "--floor", "2000000000"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_no_leak(&o, &[s(&p.root)]);
+    assert_eq!(
+        show(),
+        "oid-floor status: suspended=false floor=2000000000 minimum=2000000000\n"
+    );
+}
