@@ -4262,3 +4262,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 暫定・差: DDL などは区間 Tx を開始しない。Tx の外の `COMMIT`・`ROLLBACK` は `25P01` のまま。詳細は `wire-extended-query-bind-execute-sync.md` の「実装記録（#4321）」節
 - 対象外: 上限・期限切れ・切断の固定 #4322、commit 失敗・緊急応答の固定 #4323、台帳・crash #4324、3 テナントの越境・`55P03` の情報量 #4325、自動コミットでしか受理されない文の受理拡大 #3533
 - 依存・`unsafe`・CI の変更: なし
+
+## Issue #4323: Sync 区間の暗黙 Tx の commit 失敗と緊急応答（WIRE-11・RECOVER-5・RECOVER-6 のポインタ）
+
+- 変更: fault-injection の注入点を Sync の commit 成功直後へ移し、区間内の Execute は arm を消費しないようにした（`execute_with_emergency_registration_as`・`maybe_panic_after_sync_section_commit`）。既定ビルドは不変。
+- テスト: commit 失敗の応答形・全巻き戻し・他テナント情報の非露出（`wire11_idle_sync_implicit_txn.rs`）、commit 後 panic の緊急応答 1 回（`wire_fault_injection_cli.rs`）、単体テスト。
+- 対象外: 明示 Tx 中の `INSERT` で注入が commit 前に発火する点（テスト専用 feature の精度。受け皿 Issue は未起票。要承認）
+- 依存・`unsafe`・CI の変更: なし

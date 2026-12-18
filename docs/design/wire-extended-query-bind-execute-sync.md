@@ -433,11 +433,20 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 - Tx の外の `COMMIT`・`ROLLBACK` の `25P01`（上表。受け皿 #3672）。
 - DDL・一時表向けの文・分割実行 DML・`COPY` は区間 Tx を開始せず、単独の自動コミットで実行する（暫定。区間の原子性の外）。区間 Tx が始まった後に来た場合は Tx 内の既存の扱い（拒否は `0A000`・`25001`）で区間全体を rollback する。受理を広げるのは #3533。生きている区間 Tx の中の `COPY` は Tx に積む。
 - 区間より前に自動コミットで実行された `SET` は、区間 Tx の開始前なら失敗でも戻らない（Tx 開始後の `SET` は戻る）。
-- 上限の適用・期限切れ・切断の wire テストの固定は #4322、commit 失敗の固定と fault-injection の注入点は #4323、台帳と crash は #4324、越境と `55P03` の情報量は #4325。
+- 上限の適用・期限切れ・切断の wire テストの固定は #4322、台帳と crash は #4324（commit 失敗の固定と fault-injection の注入点は #4323 で実装済み。下の「実装記録（#4323）」）、越境と `55P03` の情報量は #4325。
 
 ### テスト
 
 `wire_proto/wire11_idle_sync_implicit_txn.rs`（巻き戻し・Flush の可視性・`BEGIN` 昇格・区間内 `COMMIT`／`ROLLBACK`・自分の書き込みの読み取り・portal の破棄・'Q' の拒否）、`tests/wire4321_sync_section_writer.rs`（writer の保持範囲・失敗での解放・期限切れの報告）、engine の `sql::transaction` の単体テスト。
+
+## 実装記録（#4323）
+
+Sync での commit の失敗と緊急応答を固定した（WIRE-11・RECOVER-5・RECOVER-6 のポインタ）。
+
+- 注入点: `execute_with_emergency_registration_as(stream, inject, f)` を足し、区間 Tx の途中の Execute（`txn.is_sync_section_active()` が真）は `inject = false` で呼ぶ。登録は常に行う。区間内の `INSERT` は commit 前なので、従来は commit 前に arm を消費して緊急応答なしに abort していた。注入は `handle_sync` の commit 成功直後（登録の内側）の `maybe_panic_after_sync_section_commit` だけで行う。簡易クエリの `ImplicitIntermediate` と同じ扱い。
+- commit 失敗の応答形: 先行する CommandComplete の後に ErrorResponse（遅延 FK 違反は `23503`・固定文言 `foreign key constraint violation`・`D` なし）、続いて `ReadyForQuery('I')`。区間の変更は全部消え、writer は解放される。他テナントの親行の存在・値は応答に出ない。
+- 範囲外: 明示 Tx 中の `INSERT` で注入が commit 前に発火する点は本 Issue では変えていない（テスト専用 feature の精度の問題）。
+- テスト: `tests/wire_fault_injection_cli.rs`（`armed_post_commit_panic_fires_once_after_the_sync_section_commit`。束ねない）、`wire_proto/wire11_idle_sync_implicit_txn.rs`（`idle_sync_commit_failure_*` の 2 本）、`fault_injection` の単体テスト。
 
 ## スコープ外・申し送り
 

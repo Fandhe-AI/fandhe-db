@@ -13,6 +13,8 @@
 //! 節参照）、この経路で検証できるのは RECOVER-5（応答境界。`crate::http::conn::build_outcome` の
 //! `ResponseBoundaryGuard`）の安全性側——commit 後 panic が通常の `500` へ縮退せずプロセス終了へ倒れること——のみである。
 //!
+//! 拡張クエリの Sync 区間は [`maybe_panic_after_sync_section_commit`]（Sync の commit 直後）だけが注入点で、区間内の Execute は消費しない。
+//!
 //! 安全性: default features に含めないため、既定ビルド・crates.io 公開の既定構成にはシンボルもフラグも存在しない。
 //! feature を有効化しても露出するのは上記の能力のみで、テナント境界・RLS・認証・fail-closed 経路を迂回する API は
 //! 一切露出しない（発火経路自体は production の RECOVER-5／RECOVER-6 経路そのもので、追加するのはトリガーだけ）。
@@ -117,6 +119,16 @@ pub(crate) fn maybe_panic_after_commit(outcome: &Result<SqlOutcome, SqlSurfaceEr
 /// 呼び出し位置からのみ呼ばれる契約とし、[`take_post_commit_panic_if`] へは
 /// 常に `true` を渡す（arm の take-once 消費ロジック自体は SQL 経路と共有）。
 pub(crate) fn maybe_panic_after_http_insert_commit() {
+    if take_post_commit_panic_if(true) {
+        panic!("fault-injection: injected post-commit panic (test only)");
+    }
+}
+
+/// `crate::extended_query::handle_sync` の区間 Tx の commit 成功直後から、登録が生きている区間の内側で呼ぶ。
+/// 区間 Tx は書き込みか行ロックでしか始まらないため、区間の commit を書き込みの commit 境界とみなす。
+/// 区間内の Execute は commit しないので消費しない（`execute_with_emergency_registration_as`）。
+/// 呼び出し側が commit の成功を知る位置からだけ呼ぶ契約（[`maybe_panic_after_http_insert_commit`] と同形）。
+pub(crate) fn maybe_panic_after_sync_section_commit() {
     if take_post_commit_panic_if(true) {
         panic!("fault-injection: injected post-commit panic (test only)");
     }
@@ -248,5 +260,19 @@ mod tests {
         assert!(!take_post_commit_panic_if(
             is_committed_insert(&ok_insert())
         ));
+    }
+
+    #[test]
+    fn sync_section_commit_fires_once_only_when_armed() {
+        let _guard = TEST_LOCK.lock().expect("lock");
+        reset_for_test();
+        // 未 arm では何も起きない。
+        maybe_panic_after_sync_section_commit();
+
+        arm(FaultKind::PostCommitPanic);
+        let fired = std::panic::catch_unwind(maybe_panic_after_sync_section_commit);
+        assert!(fired.is_err());
+        // arm は消費済みで 2 回目は発火しない。
+        maybe_panic_after_sync_section_commit();
     }
 }
