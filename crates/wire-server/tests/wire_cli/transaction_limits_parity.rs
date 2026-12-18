@@ -116,3 +116,43 @@ fn lowered_statement_limit_also_applies_to_implicit_transaction() {
         assert_ne!(ty[0], b'Z', "ReadyForQuery before ErrorResponse");
     }
 }
+
+/// 区間内の書き込み Execute を `n` 個並べて Sync で閉じる（Idle からの拡張クエリ）。
+fn send_section_inserts(stream: &mut std::net::TcpStream, ids: &[u64]) {
+    for id in ids {
+        let name = format!("s{id}");
+        let sql = format!(
+            "INSERT INTO docs (id, embedding) VALUES ({id}, '[0.1,0.2]') USING OPERATION_ID 'sec-{id}'"
+        );
+        send_length_prefixed_message(stream, b'P', &parse_body(&name, &sql, 0));
+        send_length_prefixed_message(stream, b'B', &bind_body(&name, &name));
+        send_length_prefixed_message(stream, b'E', &execute_body(&name, 0));
+    }
+    send_length_prefixed_message(stream, b'S', b"");
+}
+
+#[test]
+fn lowered_statement_limit_also_applies_to_sync_section() {
+    let (mut stream, _guard, _users) = spawn_with_limits("2");
+    send_section_inserts(&mut stream, &[1, 2, 3]);
+    for want in b"12C12C12" {
+        let (kind, body) = read_message(&mut stream);
+        assert_eq!(kind, *want, "{}", String::from_utf8_lossy(&body));
+    }
+    let (kind, body) = read_message(&mut stream);
+    assert_eq!(kind, b'E');
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert!(text.contains("54000"), "unexpected error: {text}");
+    assert!(
+        text.contains("transaction exceeded duration or statement limit"),
+        "unexpected error: {text}"
+    );
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+
+    // 区間全体が巻き戻り、1・2 件目も残らない。
+    send_simple_query(&mut stream, "SELECT id FROM docs");
+    let _ = read_row_description(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'C', "section writes must be rolled back");
+    read_ready_for_query(&mut stream);
+}
