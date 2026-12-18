@@ -425,6 +425,7 @@ fn oids_stay_stable_across_restart_and_rename_and_are_never_reused_in_three_tena
             .collect::<BTreeSet<(u32, u8)>>()
     };
     for (i, (t, x)) in tenants.iter().enumerate() {
+        let named_before = named(&core, t);
         run_all(
             &core,
             t,
@@ -436,6 +437,18 @@ fn oids_stay_stable_across_restart_and_rename_and_are_never_reused_in_three_tena
         );
         let after = ledger(&core, t);
         assert_eq!(pairs(&after), pairs(&before[i]), "{t} oids moved");
+        // 改名・移動の後の鍵で、同じ対象が同じ OID のまま引ける（同種の別対象との入れ替わりを許さない）。
+        let named_after = named(&core, t);
+        for (old, new) in [
+            ("Table:s.r1".to_string(), "Table:s2.r2".to_string()),
+            (format!("Sequence:s.q{x}"), "Sequence:s.qq".to_string()),
+        ] {
+            assert_eq!(
+                named_before.get(&old).expect("old key"),
+                named_after.get(&new).expect("new key"),
+                "{t}: {old} -> {new}"
+            );
+        }
         let old = before[i]
             .iter()
             .find(|r| r.1 == OidObjectKind::Table && r.2.ends_with(".r1"))
@@ -456,9 +469,14 @@ fn oids_stay_stable_across_restart_and_rename_and_are_never_reused_in_three_tena
         let rows = ledger(&core, t);
         let fresh: Vec<&(u32, OidObjectKind, String)> = rows
             .iter()
-            .filter(|r| !seen[t].contains(&r.0) && !old_t.iter().any(|o| o.0 == r.0))
+            .filter(|r| !old_t.iter().any(|o| o.0 == r.0))
             .collect();
         assert!(!fresh.is_empty());
+        // 作った表と従属物（行型・配列型・既定値）が全部新規の行として現れる。
+        assert!(fresh
+            .iter()
+            .any(|r| r.1 == OidObjectKind::Table && r.2.ends_with(".t")));
+        assert!(fresh.len() >= 3, "{t}: table and dependents expected");
         assert!(
             fresh.iter().all(|r| r.0 > floor),
             "{t} reused a value at or below {floor}"
