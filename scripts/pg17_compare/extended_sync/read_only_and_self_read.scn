@@ -1,0 +1,34 @@
+# Issue #4318（WIRE-11・RECOVER-12 のポインタ）: 読み取りだけの区間と、同じ区間内で後の Execute が先の書き込みを読めるか。
+# === 読み取りだけ
+Q CREATE TABLE ro (id int PRIMARY KEY, v int)
+Q INSERT INTO ro VALUES (1, 10)
+P sel SELECT id, v FROM ro ORDER BY id
+B p1 sel
+E p1
+B p2 sel
+E p2
+S
+# === INSERT の直後に同じ区間で SELECT
+Q CREATE TABLE sr (id int PRIMARY KEY, v int)
+P ins INSERT INTO sr VALUES ($1, $2)
+P sel2 SELECT id, v FROM sr ORDER BY id
+B q1 ins 1 10
+E q1
+B q2 sel2
+E q2
+S
+Q2 SELECT id, v FROM sr ORDER BY id
+# === 書き込み → 読み取り → 失敗する INSERT
+Q CREATE TABLE sr2 (id int PRIMARY KEY, v int)
+Q INSERT INTO sr2 VALUES (2, 0)
+P ins3 INSERT INTO sr2 VALUES ($1, $2)
+P sel3 SELECT id, v FROM sr2 ORDER BY id
+B r1 ins3 1 10
+E r1
+B r2 sel3
+E r2
+B r3 ins3 2 20
+E r3
+S
+Q SELECT id, v FROM sr2 ORDER BY id
+Q2 SELECT id, v FROM sr2 ORDER BY id

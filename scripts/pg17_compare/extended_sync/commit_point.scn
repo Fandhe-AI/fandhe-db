@@ -1,0 +1,15 @@
+# Issue #4318（WIRE-11・RECOVER-12 のポインタ）: Idle の区間がすべて成功したとき、いつ別接続から見えるか。
+# Flush の後（Sync の前）に別接続から読む。Flush を送らずに Sync の前を読むと順序が決まらないため測らない。
+Q CREATE TABLE cp (id int PRIMARY KEY, v int)
+P ins INSERT INTO cp VALUES ($1, $2)
+B p1 ins 1 10
+E p1
+H
+Q2 SELECT id, v FROM cp ORDER BY id
+B p2 ins 2 20
+E p2
+H
+Q2 SELECT id, v FROM cp ORDER BY id
+S
+Q2 SELECT id, v FROM cp ORDER BY id
+Q SELECT id, v FROM cp ORDER BY id

@@ -4227,3 +4227,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - `tracked:` 注記: 付けない（受理側の差で、拒否を固定するテストではない）
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: PG17 に合わせる実装（対応しない。上記判断）
+
+## Issue #4318: 拡張クエリの Sync 区間の暗黙 Tx を PG17 の実機で照合（WIRE-11・RECOVER-12 のポインタ。親 #3672）
+
+- 変更: `scripts/pg17_compare.py` に別接続の読み取り（`Q2`）と Flush の読み取り（`H`）を追加、単体テストを追加、`scripts/pg17_compare/extended_sync/*.scn` に 5 系統のシナリオを追加。結果は `docs/design/wire-extended-query-bind-execute-sync.md` の「PG17 との差（Sync 単位の暗黙 Tx）」節
+- 結果: PG17 は Idle の区間を Sync 単位の暗黙 Tx として扱い、失敗で全体が巻き戻し、Flush の後も別接続から見えない。本実装は Execute ごとの自動コミットで、いずれも差。ReadyForQuery の状態バイトと SQLSTATE は一致（受け皿は #4319・#4320・#4321）
+- 依存・`unsafe`・CI・本番コードの変更: なし

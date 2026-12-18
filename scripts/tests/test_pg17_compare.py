@@ -314,5 +314,108 @@ class StrictMessageShapeTest(unittest.TestCase):
             self._collect(b"t", struct.pack("!H", 0) + b"\0")
 
 
+class AuxAndFlushParseTest(unittest.TestCase):
+    def test_q2_does_not_change_pending(self):
+        cmds = pc.parse_scenario("P a SELECT 1\nH\nQ2 SELECT 2\nS\n", "pg")
+        self.assertEqual([c[0] for c in cmds], ["P", "H", "Q2", "S"])
+
+    def test_q2_after_unflushed_extended_is_rejected(self):
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("P a SELECT 1\nQ2 SELECT 2\n", "pg")
+
+    def test_q2_after_sync_or_flush_is_allowed(self):
+        pc.parse_scenario("P a SELECT 1\nS\nQ2 SELECT 2\n", "pg")
+        pc.parse_scenario("P a SELECT 1\nH\nQ2 SELECT 2\n", "pg")
+
+    def test_q2_after_new_extended_following_flush_is_rejected(self):
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("P a SELECT 1\nH\nB p a\nQ2 SELECT 2\n", "pg")
+
+    def test_one_sided_q2_and_h_are_rejected(self):
+        for line in ("Q2 SELECT 1", "H"):
+            for target in ("pg", "fandhe"):
+                with self.assertRaises(pc.ScenarioError):
+                    pc.parse_scenario("@pg\n%s\nQ SELECT 1\n" % line, target)
+
+    def test_h_keeps_pending(self):
+        # H の後も Q は共通バッチを Sync する（run で SYNC が出る）
+        out = io.StringIO()
+        conn = _FlushConn([[(b"1", b"")]])
+        pc.run(conn, pc.parse_scenario("P a SELECT 1\nH\nQ SELECT 2\n", "pg"), out)
+        self.assertIn("== FLUSH\nPARSE_OK\n== SYNC", out.getvalue())
+
+
+class _FlushConn:
+    """H の読み取りの検証用。collect_flushed は固定のメッセージ列を実際の Conn と同じ規則で読む。"""
+
+    def __init__(self, batches):
+        self.sent = []
+        self.msgs = [m for b in batches for m in b]
+
+    def send(self, data):
+        self.sent.append(data)
+
+    def read_msg(self):
+        return self.msgs.pop(0)
+
+    def collect_until_ready(self, quiet):
+        return ["RFQ I"]
+
+    render_msg = pc.Conn.render_msg
+    collect_flushed = pc.Conn.collect_flushed
+
+
+class FlushReadTest(unittest.TestCase):
+    def _run(self, text, msgs):
+        conn = _FlushConn([msgs])
+        out = io.StringIO()
+        pc.run(conn, pc.parse_scenario(text, "pg"), out)
+        return conn, out.getvalue()
+
+    def test_stops_after_one_completion_per_command(self):
+        done = struct.pack("!H", 0)
+        conn, out = self._run(
+            "P a SELECT 1\nB p a\nD S a\nH\n",
+            [(b"1", b""), (b"2", b""), (b"t", done), (b"n", b"")],
+        )
+        self.assertIn("PARSE_OK\nBIND_OK\nPARAMS \nNODATA\n", out)
+        self.assertEqual(conn.msgs, [])
+
+    def test_describe_t_message_is_not_a_completion(self):
+        conn, out = self._run("D S a\nH\n", [(b"t", struct.pack("!H", 0)), (b"n", b"")])
+        self.assertEqual(conn.msgs, [])
+
+    def test_portal_suspended_counts_as_completion(self):
+        _, out = self._run("E p 1\nH\n", [(b"s", b"")])
+        self.assertIn("SUSPENDED", out)
+
+    def test_error_stops_and_later_h_reads_nothing(self):
+        err = b"C23505\0\0"
+        conn, out = self._run(
+            "E p\nE q\nH\nE r\nH\n", [(b"E", err)]
+        )
+        self.assertIn("ERR 23505", out)
+        self.assertEqual(out.count("== FLUSH"), 2)
+
+    def test_unexpected_ready_for_query_is_rejected(self):
+        with self.assertRaises(pc.ProtocolError):
+            self._run("P a SELECT 1\nH\n", [(b"Z", b"I")])
+
+
+class Q2RunTest(unittest.TestCase):
+    def test_q2_goes_to_aux_without_sync_on_main(self):
+        aux = _ScriptedConn()
+        out = io.StringIO()
+        text = "P a SELECT 1\nH\nQ2 SELECT 2\n"
+        pc.run(_FlushConn([[(b"1", b"")]]), pc.parse_scenario(text, "pg"), out, None, lambda: aux)
+        self.assertIn("-- Q2 SELECT 2\n[2] TAG OK\n[2] RFQ I\n", out.getvalue())
+        self.assertEqual(aux.sent[0][:1], b"Q")
+        self.assertEqual(aux.sent[-1][:1], b"X")
+
+    def test_q2_without_factory_is_rejected(self):
+        with self.assertRaises(pc.ScenarioError):
+            pc.run(_ScriptedConn(), pc.parse_scenario("Q2 SELECT 1\n", "pg"), io.StringIO())
+
+
 if __name__ == "__main__":
     unittest.main()

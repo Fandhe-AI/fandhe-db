@@ -1,0 +1,41 @@
+# Issue #4318（WIRE-11・RECOVER-12 のポインタ）: 区間の途中で Parse・Bind が失敗したときの、先に成功した Execute の扱い。
+# === Parse の構文エラー（42601）
+Q CREATE TABLE pb_syn (id int PRIMARY KEY, v int)
+P ins INSERT INTO pb_syn VALUES ($1, $2)
+B p1 ins 1 10
+E p1
+P bad SELEC 1
+B p2 ins 2 20
+E p2
+S
+Q SELECT id, v FROM pb_syn ORDER BY id
+Q2 SELECT id, v FROM pb_syn ORDER BY id
+# === Parse の未存在の表（42P01）
+Q CREATE TABLE pb_miss (id int PRIMARY KEY, v int)
+P ins3 INSERT INTO pb_miss VALUES ($1, $2)
+B q1 ins3 1 10
+E q1
+P bad3 INSERT INTO pb_no_such_table VALUES (1)
+S
+Q SELECT id, v FROM pb_miss ORDER BY id
+Q2 SELECT id, v FROM pb_miss ORDER BY id
+# === Bind のパラメータ数の不一致
+Q CREATE TABLE pb_cnt (id int PRIMARY KEY, v int)
+P ins4 INSERT INTO pb_cnt VALUES ($1, $2)
+B r1 ins4 1 10
+E r1
+B r2 ins4 2
+E r2
+S
+Q SELECT id, v FROM pb_cnt ORDER BY id
+Q2 SELECT id, v FROM pb_cnt ORDER BY id
+# === Bind の整数への不正な文字列
+Q CREATE TABLE pb_bad (id int PRIMARY KEY, v int)
+P ins5 INSERT INTO pb_bad VALUES ($1, $2)
+B s1 ins5 1 10
+E s1
+B s2 ins5 abc 20
+E s2
+S
+Q SELECT id, v FROM pb_bad ORDER BY id
+Q2 SELECT id, v FROM pb_bad ORDER BY id
