@@ -3,7 +3,7 @@
 ## ステータス
 
 Implemented（本 Issue の範囲。`$n` パラメータ束縛・型 OID 推論は
-WIRE-12・#935、暗黙トランザクションブロックは #4321・RECOVER-12・SQL-31。
+WIRE-12・#935、暗黙トランザクションブロックは設計記録済み（#4320。「Sync 区間の暗黙トランザクション」節）・未実装で実装は #4321・RECOVER-12・SQL-31。
 ReadyForQuery の状態バイト（#943・WIRE-19）は PR #1041 レビュー指摘対応で
 Sync（`extended_query::handle_sync`）へ結線済み）。結果 format
 code のバイナリエンコード（WIRE-14・#936・PR #998）は本 Issue でマージ後に
@@ -310,11 +310,99 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | (e) Sync の後の ReadyForQuery の状態 | 成功・失敗とも `I`。区間に `BEGIN` を含むと `T` | 同じ（`I`・`T`）。ただし Execute の結果は上記の通り異なる | 差なし（状態バイトは一致） |
 
 - Tx の境界の差は、PG17 が Sync を暗黙 Tx の区切りとして扱う（区間が 1 つの Tx で、最初のエラーで全体が巻き戻る。区間内の `COMMIT` はその Tx を確定する）のに対し、本実装は Execute ごとに自動コミットすることから生じる。
-- この表の「差」の行はいずれも受け皿がある。現状の固定は #4319、設計は #4320、実装は #4321。
+- この表の「差」の行はいずれも受け皿がある。現状の固定は #4319、設計は下の「Sync 区間の暗黙トランザクション」節（#4320）、実装は #4321。
 - 現状の固定: `crates/wire-server/tests/wire_proto/wire11_idle_sync_autocommit.rs`（(a)・(c) の形。`tracked: #4321`）。#4321 が挙動を変えるときに更新する。
 - SQLSTATE は全形で一致した（`23505`・`22012`・`42601`・`42P01`・`08P01`・`22P02`）。写像の差は出ていない。
 - `COMMIT` の可否は本実装が Tx の外の `COMMIT` を `25P01` で拒むことによる（簡易クエリでも同じ）。
 - 未照合: portal の寿命（Sync を越える保持・失効）。明示 Tx の中の Sync の扱い。
+
+## Sync 区間の暗黙トランザクション（設計。Issue #4320・WIRE-11・RECOVER-5・RECOVER-6・RECOVER-12・SQL-31・SQL-46 のポインタ）
+
+### 位置づけ
+
+- 親 #3672 の推奨案 C（段階的に進める）の段階 2（設計）。オーナーが承認したのは「推奨案 C の採用」と「新しい上限を作らず、明示 Tx の既存の上限を使い回せるかを確かめ、確かめられなければ実装に入らない」という条件まで。以下の各項目は設計案で、「決定」は本記録での決定、「暫定」は照合・オーナー確認が済むまでの仮置きを指す。
+- 本記録はドキュメントのみで、コードは変えない。実装は #4321〜#4325（末尾の対応表）。
+- 前提: 段階 1 の照合（#4318。上の「PG17 との差」節）と現状の固定（#4319）。
+
+### 上限の使い回しの確認（ゲート判定: 使い回せる）
+
+起源（`TxnOrigin`）に依存しない次の部品は、暗黙の `Active` にそのまま効く。新しい上限・フラグは要らない。
+
+| 部品 | 役割 |
+| ---- | ---- |
+| `SessionTransaction::check_statement_limits` | 文数・持続時間の超過を `54000` にする |
+| `remaining_duration` | `handshake::read_next_frame_header` が受信待ちを切り詰め、`framing::FrameDeadlineGuard` がフレーム受信の期限に使う |
+| `duration_deadline` | Tx 内の DDL の走査を打ち切る |
+| `commit_implicit` 内の持続時間の検査 | commit 時の超過を拒む |
+
+- `transaction-limits-cli.md` の D7 は、暗黙 Tx（WIRE-16）にも同じ CLI 値（`--max-transaction-*`）が効くと既に決めている。
+- 塞ぐ穴が 1 つある。`release_if_expired` は暗黙の `Active` を abort して `Idle` へ戻すだけで、`54000` を後で報告する印（明示 Tx の `Failed { expired }` 相当）を残さず、`handshake::post_auth_loop` も戻り値を見ない。区間 Tx が期限切れで消えた後、同じ区間の次の Execute が自動コミットで実行され、区間の原子性が壊れる（fail-open）。明示 Tx の `fail` は wire 層が `ignore_till_sync` を立てるので後続を捨てられるが、期限切れの経路だけがこれを経ない。穴は下の「生存印」で塞ぐ。
+- 判定: 生存印を設ければ明示 Tx の上限で区間を抑えられる。よって実装に進む。覆る場合（上限で区間を抑えられない根拠が見つかった場合）は #4321 以降に着手せず、#3672 に理由を記録して段階 1 の固定の状態で止める。
+
+### 決定
+
+| 項目 | 内容 | 区分 |
+| ---- | ---- | ---- |
+| 開始点と writer | 区間 Tx は区間で最初の書き込み Execute で始める。書き込みは DML・ロック句・`COPY FROM`・Tx 内で受理される DDL・`CREATE FUNCTION` で、分類は `classify_statement` の `Write` に合わせる。既存の `TxnOrigin::Implicit`（開始時に writer を取る。#2401）をそのまま使う。読み取りだけの区間は Tx も writer も持たない。最初の書き込みより前の読み取りは今の自動コミットの読み取り（1 メッセージ 1 つの点）のまま。PG17 の READ COMMITTED も文ごとにスナップショットを取るため、見える結果は同じ | 決定 |
+| `SessionState` の写し | 最初の Execute の時点で写しを取り、区間が失敗したら戻す。書き込みより前の `SET` も PG17 と同じく巻き戻る。簡易クエリの `run_implicit_transaction` と同じ考え方 | 決定 |
+| 上限 | `TransactionLimits` の値をそのまま使う。持続時間は区間 Tx の開始（最初の書き込み）から数える。writer の保持は明示 Tx と同じく `max_duration` 以下。超過は `54000`・既存の固定英語で、区間全体を rollback する | 決定 |
+| 生存印 | wire 層（`ExtendedQueryState`）は「この区間で Tx を開始した」ことを覚える。次の要求（Execute に限らず Sync を含む）で印があるのに `is_implicit_active()` が偽なら、区間全体が rollback 済みとして ErrorResponse（期限切れは `54000`、それ以外は `XX000`）を返し `ignore_till_sync` を立てる。Sync では ErrorResponse の後に `ReadyForQuery('I')` を返し、エラーなしの `I` で rollback を隠さない。簡易クエリの「各文の後に `is_implicit_active` を確かめる」と同じ防御。印は次の時点で解除する。Sync の終了時（commit 後・失敗後とも）。区間が `BEGIN` で明示 Tx に昇格した時点。区間内の `COMMIT`・`ROLLBACK` の完了時（昇格の有無によらない）。wire 層が ErrorResponse を返して区間 Tx を rollback した時点（文のエラー・Parse／Bind の失敗・`0A000`・`25001` など、`ignore_till_sync` を立てる `fail` の経路）。報告済みの rollback では印が残らないので、続く Sync は追加の ErrorResponse を返さず `ReadyForQuery('I')` で後始末する。印が検査で効くのは、エラーを報告しないまま区間 Tx が消えた場合（期限切れの `release_if_expired` など）だけになる。印を engine 側（明示 Tx の `expired` と同形）に置くか wire 側に置くかは #4321・#4322 が選ぶ。不変条件は固定 | 決定（置き場は実装で選ぶ） |
+| 切断 | Sync を待つ間の切断は `SessionTransaction` の drop で abort し、writer を解放する | 決定 |
+| Sync の順序 | (1) `ignore_till_sync` を解除、(2) 生存印があり区間 Tx が失われていれば（報告済みの rollback では印は解除済み）「生存印」の ErrorResponse と `ReadyForQuery('I')` を返して終え、生きていれば `commit_implicit`、(3) その後の `status()` で portal の整理（`retain_named_for_generation`／`clear_all`）と状態バイトを決める。`status()` は暗黙の `Active` を `InTransaction` に写すため、commit は (3) より前でなければならない | 決定 |
+| ReadyForQuery・portal | commit 後・失敗で rollback した後とも `I`。区間 Tx の portal は Sync で全部破棄する（WIRE-11）。区間が明示 Tx に昇格した場合は `T` で、名前付き portal の保持は今の WIRE-11 の規則のまま。Flush は出力を flush するだけで commit しない | 決定 |
+| commit の失敗・緊急応答 | Sync での commit は、`ResponseBoundaryGuard` と緊急応答の登録（`execute_with_emergency_registration` と同じもの）の内側で 1 回だけ行う。fault-injection の注入点も Sync の commit に置く（RECOVER-5・RECOVER-6）。区間内の Execute は `was_active_before_execution` が真で `is_write_statement` が偽になり、各 Execute の commit 境界は消える。commit の失敗（遅延 FK・storage を含む）は、先行する CommandComplete の後に ErrorResponse と `ReadyForQuery('I')` を返す（区間全体が rollback 済み。PG17 と同じ形）。文言は既存の固定英語で他テナントの状態を含めない。commit 後の応答書き込みの失敗は「書き込みは確定したが応答はエラー」（既存の契約） | 決定案（RECOVER-5 の単位は spec 側の確認事項） |
+| 台帳・crash | `operation_id` の台帳は区間 Tx の共有 write txn に記録し、commit で一括確定、rollback と crash で一括して消える。区間の途中・Sync の commit の直前・直後のどこで kill しても全部あるか全部無いか。区間内の重複は `25000` で区間全体を rollback（明示 Tx と同じ）。commit 済みの区間の再送は、各書き込み文で台帳照合を行制約の検査より先に行う既存の規則で二重適用しない（「savepoint 巻き戻しと冪等台帳」節と同じ扱い。#4324 が実装前に整合を確かめる）。試験は既存の crash-test 系（`make crash-test-txn-kill-points` と同じ系統）に段を足し、新しい必須チェック名は作らない | 決定案 |
+| スナップショットの単位 | 区間 Tx の開始前は #4302・#4308 の「1 メッセージ内で 1 つの点」を使う。開始後は `open_autocommit_read_point` が `Idle` 以外で空の点を返すので Tx の読み取り源が使われる。区間全体を 1 つの点に揃えない（PG17 の READ COMMITTED と一致し、#4302 が DoS を理由に採らなかったメッセージをまたぐ保持になるため）。#4302・#4308 の固定は変えない見込みで、必要になれば #4321 で更新する | 決定 |
+| テナント境界 | Sync を送らないクライアントが writer を握れる範囲は明示 Tx の既存の性質と同じ。持続時間・文数の上限、受信の期限、期限での解放、切断での abort が効き、読み取りだけなら writer を取らない。他者が受ける `55P03` は writer の使用状況だけで決まり、既存の契約を超える情報を含まない。応答の文言は固定英語で他テナントの行の有無・量に依存しない。区間の rollback は他テナントの行と RLS の判定を変えない | 決定（固定は #4325） |
+
+### 段階 1 の各行の処分
+
+| 段階 1 の行 | 処分 |
+| ----------- | ---- |
+| (a) 2 つ目が `23505`・`22012` | 揃える（区間全体を rollback） |
+| (b) Flush の後に別接続から見える | 揃える（Sync で確定） |
+| (c) Parse・Bind の失敗 | 揃える。失敗に伴う `ignore_till_sync` の `fail` で区間 Tx を abort する |
+| (d) INSERT → `BEGIN` → INSERT | 揃える。区間 Tx を明示 Tx へ昇格させる（engine に昇格の操作を足し、今の `begin_with_modes` の `XX000` を置き換える。#4321）。簡易クエリの昇格は `wire-multi-statement.md` が対象外としており変えない |
+| (d) INSERT → `COMMIT` → 衝突する INSERT | 揃える。区間 Tx が生きていれば `COMMIT` で確定して `COMMIT` タグを返し、その後は Tx の無い状態から続ける |
+| (d) 書き込み → 読み取り → 衝突 | 揃える |
+
+### 自動コミットでしか受理されない文
+
+- Idle では受理されるが `Active` では `0A000` になる形がある（一時表の `DROP TABLE`・一部の `ALTER TABLE`・SCHEMA 配下の関係の DDL・DDL の後に来る特定の文）。分割実行の DML と `CANCEL PARTITIONED DML` は Tx 内で `25001`（RECOVER-12）。拡張クエリでは後続の Execute を事前に知れず、区間を無条件に Tx で包むと Execute が 1 つの通常の区間でも後退するため、`wire-multi-statement.md` の「既存経路を包み直さない」原則に反する。
+- 区間 Tx がまだ無いときは、今と同じく自動コミットで単独に実行する（区間の原子性の外。暫定）。判定は実行前の分類（engine 側の述語。無ければ #4321 で足す）。PG17 のパイプライン先頭の扱いの照合は #4321。
+- 区間 Tx が始まった後に来たときは今の `Active` の拒否（`0A000`・`25001`）を返し、区間全体を rollback して `ignore_till_sync` を立てる（fail-closed）。受理を広げる受け皿は #3533。
+
+### 照合していない形（推測で揃えない。申し送り）
+
+- 区間 Tx が始まる前の `COMMIT`・`ROLLBACK`: 今の `25P01` を維持する（暫定）。PG17 との照合は #4321。
+- 区間内の `ROLLBACK`（Tx が生きているとき）: 区間 Tx を破棄して `ROLLBACK` タグを返す（暫定）。
+- `COPY FROM STDIN`: 書き込みとして区間 Tx を始めるか生きている区間 Tx に積む（`commit_copy_in_txn` の入口）。COPY 中のエラーは区間全体を rollback する。`COPY TO` は読み取り。「拡張クエリは暗黙 Tx を持たない」前提のコメントの更新は #4321（暫定）。
+- 区間 Tx が生きている間の簡易クエリ（'Q'）: fail-closed の仮置きとして `0A000` で区間全体を rollback する。PG17 の照合は #4321（暫定）。
+- portal の Sync をまたぐ寿命: 未照合。WIRE-11 の既存の契約に従う。
+
+### 採らなかった案
+
+| 案 | 理由 |
+| -- | ---- |
+| 最初の Execute で開始し writer を遅延取得 | `BEGIN` を送らないクライアントにも登録済みスナップショットと `40001` の判定が及ぶ。PG17 の READ COMMITTED は `40001` にならない |
+| 最初の Execute で開始し writer を即時取得 | 読み取りだけの区間でも writer を握る |
+| 区間を常に Tx で包む | 自動コミットでしか受理されない文が単独の区間でも後退する |
+| 区間全体で 1 つの読み取りの点 | PG17 と不一致。メッセージをまたぐ保持になる |
+
+### spec 側の確認事項
+
+- RECOVER-5 の応答の一意性を Sync 区間へ当てはめる単位（CommandComplete の後に commit の失敗の ErrorResponse が来る形を許すか）。
+- RECOVER-12 の台帳の区間単位の扱いを Sync 区間の暗黙 Tx に広げる追記の要否。
+
+### 実装 Issue との対応
+
+| 設計の項目 | 実装 Issue |
+| ---------- | ---------- |
+| 開始点・writer・Sync の順序・portal・制御文・COPY・DDL・スナップショット・段階 1 の固定の更新と `tracked:` の除去 | #4321 |
+| 上限・期限切れの生存印・切断 | #4322 |
+| commit の失敗・緊急応答・応答の一意性 | #4323 |
+| 台帳・crash 耐性 | #4324 |
+| テナント境界・`55P03` の情報量 | #4325 |
 
 ## スコープ外・申し送り
 
@@ -324,7 +412,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
   （詳細は `docs/design/wire-extended-query-param-binding.md`）。
 - 暗黙トランザクションブロック（Sync までの複数 Execute を 1 トランザクショ
   ンにまとめる挙動。#4321・RECOVER-12・SQL-31）。PG17 の実測は「PG17 との差
-  （Sync 単位の暗黙 Tx）」節。現状の固定は #4319、設計は #4320、実装は #4321。
+  （Sync 単位の暗黙 Tx）」節。現状の固定は #4319、設計は「Sync 区間の暗黙トランザクション」節（#4320）、実装は #4321。
 - CancelRequest。
 - パラメータ付きクエリを含む実クライアント（psycopg 3／node pg／psql）での
   拡張プロトコル層 B 検証は #935 以降。パラメータなしのシナリオは本 Issue
