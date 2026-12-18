@@ -759,6 +759,17 @@ pub(crate) fn execute_with_emergency_registration<S: WireStream>(
     stream: &mut S,
     f: impl FnOnce() -> Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError>,
 ) -> Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError> {
+    execute_with_emergency_registration_as(stream, true, f)
+}
+
+/// [`execute_with_emergency_registration`] の本体。`inject` は feature `fault-injection` 限定の commit 後 panic 注入
+/// （Issue #705）を行うか。commit しない文（Sync 区間の暗黙 Tx の途中の Execute）は `false` を渡す。
+/// 緊急応答の登録は `inject` に関わらず常に行う。
+pub(crate) fn execute_with_emergency_registration_as<S: WireStream>(
+    stream: &mut S,
+    inject: bool,
+    f: impl FnOnce() -> Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError>,
+) -> Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError> {
     let _emergency_registration = register_emergency_response(stream);
     let outcome = f();
     // Issue #705（テスト専用・feature `fault-injection` 限定）: 直前行の
@@ -770,7 +781,11 @@ pub(crate) fn execute_with_emergency_registration<S: WireStream>(
     // ここより後ろへ移動してはならない。feature 無効時はこの呼び出し
     // ごとコンパイルされず、既定ビルドの挙動・コード生成は完全に不変。
     #[cfg(feature = "fault-injection")]
-    crate::fault_injection::maybe_panic_after_commit(&outcome);
+    if inject {
+        crate::fault_injection::maybe_panic_after_commit(&outcome);
+    }
+    #[cfg(not(feature = "fault-injection"))]
+    let _ = inject;
     outcome
 }
 

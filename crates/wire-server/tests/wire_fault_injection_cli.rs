@@ -573,4 +573,107 @@ mod armed {
             "both rows of the committed implicit transaction must be visible"
         );
     }
+
+    /// 行ロックだけの Sync 区間（書き込みなし）は実際の commit を行わないため arm を消費しない。
+    /// その後の書き込み区間の commit で緊急応答が 1 回送られ、プロセスが abort する。
+    #[test]
+    fn row_lock_only_sync_section_keeps_the_arm_for_a_later_write_section() {
+        let fixture = TempFixtureDir::new("armed-sync-row-lock");
+        write_user_store_with_alice(&fixture.users_path_str());
+        create_empty_docs_table(&fixture.db_path_str());
+
+        let mut child = spawn_armed(&fixture);
+        let (addr, _lines) =
+            common::wait_for_listening_addr_and_lines(&mut child, Duration::from_secs(10));
+
+        let mut stream = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        common::send_length_prefixed_message(
+            &mut stream,
+            b'P',
+            &common::parse_body("l1", "SELECT id FROM docs WHERE id = 1 FOR UPDATE", 0),
+        );
+        common::send_length_prefixed_message(&mut stream, b'B', &common::bind_body("", "l1"));
+        common::send_length_prefixed_message(&mut stream, b'E', &common::execute_body("", 0));
+        common::send_length_prefixed_message(&mut stream, b'S', &[]);
+        // 行ロックの区間は ReadyForQuery まで通常どおり応答し、プロセスは生きている。
+        loop {
+            let (kind, _) = common::read_message(&mut stream);
+            assert_ne!(kind, b'E', "row-lock section must not fail or panic");
+            if kind == b'Z' {
+                break;
+            }
+        }
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "a row-lock-only section must not consume the armed panic"
+        );
+
+        let sql = insert_sql(1, "fi-sync-row-lock-op");
+        common::send_length_prefixed_message(&mut stream, b'P', &common::parse_body("w1", &sql, 0));
+        common::send_length_prefixed_message(&mut stream, b'B', &common::bind_body("", "w1"));
+        common::send_length_prefixed_message(&mut stream, b'E', &common::execute_body("", 0));
+        common::send_length_prefixed_message(&mut stream, b'S', &[]);
+        assert_eq!(common::read_message(&mut stream).0, b'1');
+        assert_eq!(common::read_message(&mut stream).0, b'2');
+        assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+        assert_emergency_response(&mut stream);
+        assert_aborted(wait_for_exit(&mut child, Duration::from_secs(30)));
+    }
+
+    /// Sync 区間の暗黙トランザクション（WIRE-11・RECOVER-6）: 区間内の `INSERT` の Execute は
+    /// commit 前なので注入の対象外で、Sync の commit 成功の直後にだけ緊急応答（`state=may_be_committed`）が
+    /// 1 回送出されてプロセスが abort する。先行する 2 つの CommandComplete が届くことが、
+    /// 区間内の Execute が arm を消費していない証拠になる。commit は成功しているので 2 行とも可視。
+    /// 平文 TCP は書き込みをバッファしないため、Sync まで連続して送ってから読む。
+    #[test]
+    fn armed_post_commit_panic_fires_once_after_the_sync_section_commit() {
+        let fixture = TempFixtureDir::new("armed-sync-section");
+        write_user_store_with_alice(&fixture.users_path_str());
+        create_empty_docs_table(&fixture.db_path_str());
+        let db_path = fixture.db_path_str();
+
+        let mut child = spawn_armed(&fixture);
+        let (addr, _lines) =
+            common::wait_for_listening_addr_and_lines(&mut child, Duration::from_secs(10));
+
+        let mut stream = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        for (name, id) in [("s1", 1u64), ("s2", 2u64)] {
+            let sql = insert_sql(id, &format!("fi-sync-section-op-{id}"));
+            common::send_length_prefixed_message(
+                &mut stream,
+                b'P',
+                &common::parse_body(name, &sql, 0),
+            );
+            common::send_length_prefixed_message(&mut stream, b'B', &common::bind_body("", name));
+            common::send_length_prefixed_message(&mut stream, b'E', &common::execute_body("", 0));
+        }
+        common::send_length_prefixed_message(&mut stream, b'S', &[]);
+
+        for _ in 0..2 {
+            assert_eq!(common::read_message(&mut stream).0, b'1');
+            assert_eq!(common::read_message(&mut stream).0, b'2');
+            assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+        }
+        assert_emergency_response(&mut stream);
+
+        let status = wait_for_exit(&mut child, Duration::from_secs(30));
+        assert_aborted(status);
+
+        let storage = Storage::open(&db_path).expect("reopen storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let read_ctx =
+            PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
+                .expect("valid tenant");
+        let result = core
+            .execute_sql(
+                &read_ctx,
+                "SELECT id FROM docs ORDER BY embedding <=> '[0.1,0.2,0.3]' LIMIT 5",
+            )
+            .expect("select should succeed");
+        assert_eq!(
+            result.rows.len(),
+            2,
+            "both rows of the committed sync section must be visible"
+        );
+    }
 }

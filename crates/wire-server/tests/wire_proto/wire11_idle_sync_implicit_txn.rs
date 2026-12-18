@@ -6,6 +6,7 @@
 //! 明示 Tx 側の固定は `wire942_extended_transaction.rs` と `wire19_ready_for_query_status.rs`。
 
 use crate::common;
+use crate::legacy_table::LegacyExec;
 use crate::temp_db;
 
 use std::net::{SocketAddr, TcpStream};
@@ -677,5 +678,139 @@ fn idle_sync_simple_query_during_section_rolls_back_the_section() {
         &mut other,
         "SELECT id, v FROM fs_q ORDER BY id",
         &Vec::new(),
+    );
+}
+
+/// 遅延 FK の子表を作る（親 `p`・子 `c`）。違反は commit で初めて検出される。
+fn setup_deferred_fk_tables(core: &EngineCore) {
+    let mut ddl_session = engine::sql::mode::SessionState::default();
+    ddl_session.allow_ddl();
+    let sys = engine::policy::PolicyContext::new("sys").expect("valid tenant id");
+    for sql in [
+        "CREATE TABLE p (name TEXT)",
+        "CREATE TABLE c (parent_id BIGINT REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+    ] {
+        core.execute_sql_in_session_legacy(&sys, &mut ddl_session, sql)
+            .expect("ddl succeeds");
+    }
+}
+
+/// ErrorResponse の本文を `(タグ, 値)` の列へ分解する。
+fn error_fields(body: &[u8]) -> Vec<(u8, String)> {
+    let mut fields = Vec::new();
+    let mut pos = 0usize;
+    while let Some(&tag) = body.get(pos) {
+        if tag == 0 {
+            break;
+        }
+        let rest = body.get(pos + 1..).expect("field body");
+        let end = rest.iter().position(|b| *b == 0).expect("field terminator");
+        fields.push((tag, String::from_utf8_lossy(&rest[..end]).into_owned()));
+        pos += 1 + end + 1;
+    }
+    fields
+}
+
+/// Sync での commit 失敗（WIRE-11・RECOVER-5）: 先行する CommandComplete の後に ErrorResponse と
+/// `ReadyForQuery('I')` を返し、区間の変更は全部消える。writer は解放され、次の区間は普通に commit できる。
+#[test]
+fn idle_sync_commit_failure_reports_error_and_rolls_back_whole_section() {
+    let (core, _guard) = new_core();
+    setup_deferred_fk_tables(&core);
+    let (mut stream, addr) = connect(core);
+    simple_tag(
+        &mut stream,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE",
+        b'I',
+    );
+    let mut other = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    parse_bind_execute(
+        &mut stream,
+        "a",
+        "INSERT INTO c (id, parent_id) VALUES (1, 999)",
+    );
+    parse_bind_execute(&mut stream, "b", "INSERT INTO t (id) VALUES (1)");
+    send_sync(&mut stream);
+    for _ in 0..2 {
+        expect_kind(&mut stream, b'1');
+        expect_kind(&mut stream, b'2');
+        assert_eq!(expect_kind(&mut stream, b'C'), b"INSERT 0 1\0");
+    }
+    let err = expect_kind(&mut stream, b'E');
+    let fields = error_fields(&err);
+    assert!(fields.contains(&(b'C', "23503".to_string())), "{fields:?}");
+    assert!(fields.iter().all(|(tag, _)| *tag != b'D'), "{fields:?}");
+    assert!(
+        fields.contains(&(b'M', "foreign key constraint violation".to_string())),
+        "{fields:?}"
+    );
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+
+    assert_visible_from_both(&mut stream, &mut other, "SELECT id FROM c", &vec![]);
+    assert_visible_from_both(&mut stream, &mut other, "SELECT id FROM t", &vec![]);
+
+    // writer が解放されており、同じ接続の次の区間も別の接続の書き込みも通る。
+    simple_tag(
+        &mut other,
+        "INSERT INTO t (id) VALUES (2)",
+        "INSERT 0 1",
+        b'I',
+    );
+    parse_bind_execute(&mut stream, "c", "INSERT INTO t (id) VALUES (3)");
+    send_sync(&mut stream);
+    expect_kind(&mut stream, b'1');
+    expect_kind(&mut stream, b'2');
+    assert_eq!(expect_kind(&mut stream, b'C'), b"INSERT 0 1\0");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_visible_from_both(
+        &mut stream,
+        &mut other,
+        "SELECT id FROM t ORDER BY id",
+        &vec![row(&["2"]), row(&["3"])],
+    );
+}
+
+/// commit 失敗の応答は他テナントの親行の存在・値を含まない（遅延 FK の検査はテナント単位）。
+#[test]
+fn idle_sync_commit_failure_does_not_reveal_other_tenant_parent() {
+    let (core, _guard) = new_core();
+    setup_deferred_fk_tables(&core);
+    let users_path = write_user_store_file(&[
+        ("alice", "tenant-a", "correct-horse"),
+        ("bob", "tenant-b", "battery-staple"),
+    ]);
+    let addr = spawn_server_with_engine_ddl_users(&users_path, core, &["alice"]);
+    let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
+
+    simple_tag(
+        &mut bob,
+        "INSERT INTO p (id, name) VALUES (999, 'bob-secret-parent')",
+        "INSERT 0 1",
+        b'I',
+    );
+
+    parse_bind_execute(
+        &mut alice,
+        "a",
+        "INSERT INTO c (id, parent_id) VALUES (1, 999)",
+    );
+    send_sync(&mut alice);
+    expect_kind(&mut alice, b'1');
+    expect_kind(&mut alice, b'2');
+    expect_kind(&mut alice, b'C');
+    let err = expect_kind(&mut alice, b'E');
+    let fields = error_fields(&err);
+    assert!(fields.contains(&(b'C', "23503".to_string())), "{fields:?}");
+    let text = String::from_utf8_lossy(&err).into_owned();
+    for needle in ["999", "tenant-b", "bob", "secret"] {
+        assert!(!text.contains(needle), "{needle} leaked: {text:?}");
+    }
+    assert_eq!(read_ready_for_query_status(&mut alice), b'I');
+    assert_eq!(
+        select_rows(&mut alice, "SELECT id FROM c"),
+        Vec::<Vec<Option<String>>>::new()
     );
 }

@@ -165,6 +165,8 @@ drop 済みで緊急応答は送られず接続断（RECOVER-5 の abort バッ�
 なるだけのため、注入点をここより後ろへ移動してはならない。登録ブロックの
 境界自体は変更していない。
 
+**Sync 区間（Issue #4323）**: 拡張クエリの Sync 区間では、Sync の commit 成功直後（登録の内側）の `maybe_panic_after_sync_section_commit` だけが注入点で、区間内の Execute は arm を消費しない。
+
 **arm-once と発火条件**: `main.rs::run_server` が bind 成功後・`listening on`
 出力前に `fault_injection::arm` を高々 1 回呼ぶ（テストが両行の出力順に
 依存できるようにするため）。発火は `Ok(SqlOutcome::Insert(_))`（commit 成功
