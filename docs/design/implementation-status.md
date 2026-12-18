@@ -4276,3 +4276,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計記録: `wire-extended-query-bind-execute-sync.md` に「実装記録（#4324）」を追記。redb commit の内部は決定的に覆わない
 - 対象外: なし
 - 依存・`unsafe`・CI の変更: なし（既存ジョブの既存 step の中で段が増えるだけ）
+
+## Issue #4357: 集合演算の全体 `ORDER BY` で `TIMESTAMPTZ` をソートキーにする（SQL-29 のポインタ。親 #3534）
+
+- 変更: `CmpClass::TimestampTz` を追加し、`plan_set_order_by` だけで `TIMESTAMPTZ`（`Scalar`・`Computed`）を時点順で受理。共有の `cmp_class` は不変。
+- テスト: 既存の拒否テストを `VECTOR` の拒否固定（`tracked: #3534`）と `TIMESTAMPTZ` の受理確認に分割。PG17 照合シナリオ `scripts/pg17_compare/set_operation_order_by/timestamptz.scn` が全件一致。単体テスト追加。
+- 設計記録: `set-operations.md` に節を追加。
+- 対象外: `VECTOR` キー（#3534）、ビューの外側 `ORDER BY`・JOIN・再帰 CTE での `TIMESTAMPTZ` 比較（受け皿 Issue は未起票。要承認）
+- 依存・`unsafe`・CI の変更: なし
