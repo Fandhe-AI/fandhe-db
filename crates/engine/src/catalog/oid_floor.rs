@@ -164,19 +164,20 @@ fn decode_carried(bytes: &[u8]) -> Result<u32, StorageError> {
     Ok(floor)
 }
 
-/// 変更ログで運ばれた下限を読む（表・行が無ければ範囲の先頭）。壊れていれば `Err`。
+/// 変更ログで運ばれた下限を読む（表が無ければ範囲の先頭。表があって行が無いのは壊れた状態）。壊れていれば `Err`。
 pub(crate) fn read_carried_in_read(read: &redb::ReadTransaction) -> Result<u32, StorageError> {
     match read.open_table(CARRIED_TABLE) {
         Ok(t) => match t.get(CARRIED_KEY)? {
             Some(v) => decode_carried(v.value()),
-            None => Ok(TENANT_OID_MIN),
+            // 表があって行が無いのは壊れた状態（fail-closed）。
+            None => Err(corrupt()),
         },
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(TENANT_OID_MIN),
         Err(e) => Err(e.into()),
     }
 }
 
-/// 書き込み txn の中で運ばれた下限を読む（表・行が無ければ範囲の先頭）。
+/// 書き込み txn の中で運ばれた下限を読む（表が無ければ範囲の先頭。表があって行が無いのは壊れた状態）。
 pub(crate) fn read_carried_in_txn(txn: &redb::WriteTransaction) -> Result<u32, StorageError> {
     if !table_exists(txn, OID_FLOOR_CARRIED_NAME)? {
         return Ok(TENANT_OID_MIN);
@@ -186,7 +187,8 @@ pub(crate) fn read_carried_in_txn(txn: &redb::WriteTransaction) -> Result<u32, S
     let t = txn.open_table(CARRIED_TABLE)?;
     let floor = match t.get(CARRIED_KEY)? {
         Some(v) => decode_carried(v.value())?,
-        None => TENANT_OID_MIN,
+        // 表があって行が無いのは壊れた状態（fail-closed）。
+        None => return Err(corrupt()),
     };
     Ok(floor)
 }
