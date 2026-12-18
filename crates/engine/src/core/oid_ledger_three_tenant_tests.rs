@@ -9,7 +9,8 @@ use std::path::Path;
 use super::EngineCore;
 use crate::catalog::oid_ledger::{
     lookup_object_in_txn, lookup_oid_in_txn, scan_reverse_in_txn, OidObjectKind, MAX_REVERSE_SCAN,
-    OID_LEDGER_FORWARD_TABLE, OID_LEDGER_REVERSE_TABLE, TENANT_OID_MAX, TENANT_OID_MIN,
+    OID_LEDGER_FORWARD_TABLE, OID_LEDGER_REVERSE_TABLE, REVERSE_SCAN_VISITED, TENANT_OID_MAX,
+    TENANT_OID_MIN,
 };
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
@@ -513,7 +514,10 @@ fn probe(core: &EngineCore) -> (usize, Vec<Option<(OidObjectKind, String)>>) {
     let rows = ledger(core, A);
     let n = rows.len();
     let r = core.storage.db().begin_read().expect("read");
+    // 実際に訪問したキー数が A の行数と一致する（他テナントのキーを読んで捨てる実装なら増える）。
+    REVERSE_SCAN_VISITED.with(|c| c.set(0));
     assert!(scan_reverse_in_txn(&r, A, TENANT_OID_MIN, TENANT_OID_MAX, n).is_ok());
+    assert_eq!(REVERSE_SCAN_VISITED.with(|c| c.get()), n, "visited keys");
     assert!(scan_reverse_in_txn(&r, A, TENANT_OID_MIN, TENANT_OID_MAX, n - 1).is_err());
     let points = rows
         .iter()
