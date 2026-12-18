@@ -1,5 +1,5 @@
 //! 小数リテラルを被演算子にした `%` を numeric の剰余として評価する結合テスト
-//! （SQL-42 のポインタのみ。Issue #3559・#4359。未対応形の受け皿 #4359）。
+//! （SQL-42 のポインタのみ。Issue #3559・#4359。未対応形の受け皿 #3534）。
 //! 値・型・scale は PostgreSQL 17 で実測した結果にそろえる。f64 の fmod は経由しない。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -368,7 +368,7 @@ fn remainder_with_numeric_columns() {
 
 /// 残す形（fail-closed）。numeric を f64 へ落とさず、未対応の関数・演算・桁は 0A000。
 ///
-/// tracked: #4359
+/// tracked: #3534
 #[test]
 fn unsupported_forms_are_rejected_fail_closed() {
     let (core, _p, _g) = setup("sql42-remnum-unsupported");
@@ -396,7 +396,7 @@ fn wide_intermediate_is_computed_exactly() {
 
 /// 正確に計算しても 38 桁を超える結果・演算の範囲外は近似せず 22003。
 ///
-/// tracked: #4359
+/// tracked: #3534
 #[test]
 fn result_beyond_38_digits_is_22003() {
     let (core, _p, _g) = setup("sql42-remnum-range-result");
@@ -411,7 +411,7 @@ fn result_beyond_38_digits_is_22003() {
 /// int8 超の整数・2^53 超の指数表記のリテラルは f64 を経由せず正確な numeric で剰余を取る。
 /// 表現できない非有限相当（`1e309`）は近似せず 0A000（numeric の 38 桁超は未対応）。
 ///
-/// tracked: #4359
+/// tracked: #3534
 #[test]
 fn large_literals_bypass_f64_literal_guard() {
     let (core, _p, _g) = setup("sql42-remnum-large");
