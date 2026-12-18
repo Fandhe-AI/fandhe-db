@@ -324,8 +324,8 @@ fn cte_body_distinct_on_matches_oracle() {
 }
 
 /// 派生表: 単独・JOIN の入力。LATERAL（左側を参照する形）は未対応のまま fail-closed。
-// LATERAL 内側の DISTINCT ON の受理は #3534 の範囲
-// tracked: #3534
+// LATERAL 内側の DISTINCT ON の受理は #4358 の範囲
+// tracked: #4358
 #[test]
 fn derived_table_distinct_on_matches_oracle() {
     let (core, _g) = build("sql25-don-ctx-derived", &ROWS, None);
@@ -526,8 +526,6 @@ fn join_distinct_on_is_deterministic_without_full_order() {
 }
 
 /// FROM なしの文: 0 行か 1 行で、重複排除は恒等。
-// FROM なしの集計項目・範囲外の序数の受理は #3534 の範囲
-// tracked: #3534
 #[test]
 fn from_less_distinct_on_returns_the_single_row() {
     let (core, _g) = build("sql25-don-ctx-fromless", &ROWS, None);
@@ -553,15 +551,48 @@ fn from_less_distinct_on_returns_the_single_row() {
         ("SELECT DISTINCT ON (1,) 1", "42601"),
         ("SELECT DISTINCT ON (5) 1", "42P10"),
         ("SELECT DISTINCT ON (x) 1 AS x, 2 AS x", "0A000"),
-        ("SELECT DISTINCT ON (1) count(*)", "0A000"),
     ] {
         assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
     }
+    // 集計項目・HAVING は最大 1 行で恒等（PG17 と一致）。
+    assert_eq!(rows("SELECT DISTINCT ON (1) count(*)"), 1);
+    assert_eq!(
+        rows("SELECT DISTINCT ON (1) count(*) HAVING count(*) > 1"),
+        0
+    );
+    // 集合演算の定数枝（PG17 と一致）。
+    let base = rows("SELECT grp FROM dv");
+    assert_eq!(
+        rows("SELECT DISTINCT ON (1) 'z' UNION ALL SELECT grp FROM dv"),
+        base + 1
+    );
+    assert_eq!(
+        rows("SELECT grp FROM dv UNION ALL SELECT DISTINCT ON (x) 'z' AS x"),
+        base + 1
+    );
+    assert_eq!(
+        err_of(
+            &core,
+            &ctx,
+            "SELECT DISTINCT ON (5) 'z' UNION SELECT grp FROM dv"
+        )
+        .0,
+        "42P10"
+    );
+    assert_eq!(
+        err_of(
+            &core,
+            &ctx,
+            "SELECT grp FROM dv UNION SELECT DISTINCT ON (nope) 'z'"
+        )
+        .0,
+        "42703"
+    );
 }
 
 /// 不一致・個数超過・併用・未知列の SQLSTATE は全テナントで同一（文言も同一）で、値・テナントを含まない。
-// WITH 主クエリ・式の ON キーの受理は #3534 の範囲
-// tracked: #3534
+// WITH 主クエリ・JOIN の式の ON キーの受理は #4358 の範囲
+// tracked: #4358
 #[test]
 fn error_contract_is_identical_for_all_tenants() {
     let (core, _g) = build("sql25-don-ctx-errors", &ROWS, None);
@@ -588,7 +619,7 @@ fn error_contract_is_identical_for_all_tenants() {
         // 未知列（42703）。
         (format!("SELECT DISTINCT ON (a.nope) a.grp, a.id, a.owner {J_BASE}"), "42703"),
         ("SELECT DISTINCT ON (nope) 1".into(), "42703"),
-        // 受け皿 #3534 のまま拒否する形。
+        // 受け皿 #4358 のまま拒否する形。
         ("WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c".into(), "0A000"),
         // 式の ON キー（JOIN）。
         (format!("SELECT DISTINCT ON (a.id + 1) a.grp, a.id, a.owner {J_BASE}"), "0A000"),
