@@ -125,7 +125,9 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
   portal は破棄する。保持した portal は `COMMIT`／`ROLLBACK`／abort／期限切れ
   でトランザクションが終わった時点（次メッセージ処理の先頭）で失効する。
   `Idle` 中に Bind し同一サイクルで `BEGIN` した portal は保守側に倒して
-  破棄する（PostgreSQL の暗黙ブロック昇格とは異なる）。同一 Sync サイクル内
+  破棄する（PostgreSQL 17 は `Idle` の区間を 1 つの暗黙 Tx として扱い、区間内の
+  `BEGIN` で Tx を継続する〔実測は「PG17 との差」節〕。portal の寿命そのものは
+  未照合）。同一 Sync サイクル内
   での `COMMIT` 後の挙動（`Done` portal の完了タグ再送）は変えない。名前付き
   prepared statement〔`PreparedStatementStore`〕は Sync を越えて残る。
 
@@ -163,7 +165,8 @@ plan must not change result type」に相当する fail-closed ガード。本�
 
 自動コミットは Execute ごとに行う（現行の簡易クエリ 1 文と同じ）。同じ
 Sync バッチ内で後続のメッセージが失敗しても、先に commit 済みの Execute は
-巻き戻らない（暗黙トランザクション未実装〔#942〕に伴う既知の差分）。
+巻き戻らない。PostgreSQL 17 との差は「PG17 との差（Sync 単位の暗黙 Tx）」節に
+実測で記録した。
 
 ## SQLSTATE 写像
 
@@ -261,6 +264,57 @@ panic すると緊急応答〔TASK-97・RECOVER-6〕が発火しない fail-open
   `wire_extended_query.rs`（`engine: None` の WIRE-8 契約）はすべて無変更の
   まま green。
 
+## PG17 との差（Sync 単位の暗黙 Tx。Issue #4318・WIRE-11・RECOVER-12 のポインタ）
+
+`Idle`（明示 Tx の外）で 1 回の Sync の区間に Execute を複数並べたときの挙動を、使い捨ての
+`postgres:17` と本実装の両方で実測した。
+
+### 環境
+
+| 項目 | 値 |
+| ---- | -- |
+| イメージ | `postgres:17.11`（ID `sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f`） |
+| `version()` | `PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit` |
+| 本実装 | 照合時点の main `f679acd97` に本 Issue の差分（ハーネスのみ）を載せたもの |
+| docker | 29.10.2 |
+| 隔離 | 使い捨てコンテナ・使い捨て DB・実行ごとの乱数パスワード（`scripts/pg17_compare.sh` の既存の後始末） |
+| 再現性 | 2 回流し、両側の記録（5 件 × 2 側）が回をまたいで完全一致 |
+
+### 手順
+
+```bash
+scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
+```
+
+- ハーネスを拡張した。`Q2 <sql>` は別接続から読み取る。`H` は Flush を送り、その時点の応答を読む（拡張命令 1 通につき完了 1 つで止まり、ErrorResponse で止まる）。
+- 「Flush を送らない Sync の前」の別接続の読み取りは、主側の Execute の処理との順序が決まらないため測らない。Flush の後なら決定的に読めるので、(b) は Flush の後で測る。
+- 別接続は読み取りだけに使う（書き込みが主接続の行ロックと衝突すると受信タイムアウトまで待つため）。
+- シナリオ: `scripts/pg17_compare/extended_sync/*.scn`。表のテーブルはシナリオごとに作り直す。
+
+### 結果
+
+形は `P ins INSERT ... VALUES ($1, $2)` の Execute を `B`・`E` で並べた区間。「別接続」は `Q2`。
+
+| 形 | PG17（実測） | 本実装（実測） | 扱い |
+| -- | ------------ | -------------- | ---- |
+| (a) 既存行と衝突する INSERT が 2 つ目で `23505` | Sync の後、同じ接続・別接続とも 1 つ目の行は無い（区間全体が巻き戻る）。ReadyForQuery は `I` | 1 つ目の行は残る（同じ接続・別接続とも）。ReadyForQuery は `I` | 差。#4320・#4321 |
+| (a) 2 つ目が `22012`（0 除算） | 同上（行なし） | 1 つ目の行が残る | 差。#4320・#4321 |
+| (b) 全部成功。Flush の後（Sync の前）に別接続から読む | 見えない（1 つ目の後も 2 つ目の後も 0 行）。Sync の後に 2 行見える | Flush の後に即座に見える（1 行・2 行）。Sync の後も同じ | 差。#4320・#4321 |
+| (c) 先に成功した Execute の後に Parse が失敗（`42601`・`42P01`） | Sync の後、先の行は無い | 先の行が残る | 差。#4320・#4321 |
+| (c) 同じく Bind が失敗（パラメータ数の不一致 `08P01`・整数への不正な文字列 `22P02`） | Sync の後、先の行は無い | 先の行が残る | 差。#4320・#4321 |
+| (d) INSERT → `BEGIN` の Execute → INSERT | 区間の後の ReadyForQuery は `T`。2 行は同じ接続からだけ見え、別接続は 0 行。`ROLLBACK` で 2 行とも消える | ReadyForQuery は `T`（一致）。BEGIN の前の行は別接続からも見える。`ROLLBACK` で BEGIN の後の行だけ消え、前の行が残る | 差。#4320・#4321 |
+| (d) INSERT → `COMMIT` の Execute → 衝突する INSERT | `COMMIT` が成功（`COMMIT` タグ）。後の失敗の後の ReadyForQuery は `I`。1 つ目の行は確定している | `COMMIT` は Tx が無いので `25P01`、区間はそこで止まる。1 つ目の行は残る | 差（`COMMIT` の可否）。#4320・#4321 |
+| (d) 読み取りだけの区間（SELECT の Execute 2 つ） | 行・タグとも一致。ReadyForQuery は `I` | 一致 | 差なし |
+| (d) INSERT の直後に同じ区間で SELECT の Execute | 区間内で 1 つ目の書き込みが読める。別接続からは Sync の後に見える | 一致 | 差なし |
+| (d) 書き込み → 読み取り → 衝突する INSERT | 区間内の読み取りは自分の書き込みを読む。最後の失敗で全体が巻き戻る（既存の 1 行だけ残る） | 区間内の読み取りは一致。1 つ目の行が残る | 差。#4320・#4321 |
+| (e) Sync の後の ReadyForQuery の状態 | 成功・失敗とも `I`。区間に `BEGIN` を含むと `T` | 同じ（`I`・`T`）。ただし Execute の結果は上記の通り異なる | 差なし（状態バイトは一致） |
+
+- Tx の境界の差は、PG17 が Sync を暗黙 Tx の区切りとして扱う（区間が 1 つの Tx で、最初のエラーで全体が巻き戻る。区間内の `COMMIT` はその Tx を確定する）のに対し、本実装は Execute ごとに自動コミットすることから生じる。
+- この表の「差」の行はいずれも受け皿がある。現状の固定は #4319、設計は #4320、実装は #4321。
+- SQLSTATE は全形で一致した（`23505`・`22012`・`42601`・`42P01`・`08P01`・`22P02`）。写像の差は出ていない。
+- `COMMIT` の可否は本実装が Tx の外の `COMMIT` を `25P01` で拒むことによる（簡易クエリでも同じ）。
+- 未照合: portal の寿命（Sync を越える保持・失効）。明示 Tx の中の Sync の扱い。
+
 ## スコープ外・申し送り
 
 - （実装済み: Issue #1171）`$n` の束縛と `ParameterDescription` の型 OID 推論
@@ -268,7 +322,8 @@ panic すると緊急応答〔TASK-97・RECOVER-6〕が発火しない fail-open
   binary は text 系スロットのみ受理し（UTF-8 バイト恒等）、それ以外は `0A000`
   （詳細は `docs/design/wire-extended-query-param-binding.md`）。
 - 暗黙トランザクションブロック（Sync までの複数 Execute を 1 トランザクショ
-  ンにまとめる挙動。#942・RECOVER-12・SQL-31）。
+  ンにまとめる挙動。#942・RECOVER-12・SQL-31）。PG17 の実測は「PG17 との差
+  （Sync 単位の暗黙 Tx）」節。現状の固定は #4319、設計は #4320、実装は #4321。
 - CancelRequest。
 - パラメータ付きクエリを含む実クライアント（psycopg 3／node pg／psql）での
   拡張プロトコル層 B 検証は #935 以降。パラメータなしのシナリオは本 Issue

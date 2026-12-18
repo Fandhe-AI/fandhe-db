@@ -2734,7 +2734,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/txn_ddl          # ディレクト�
 PG17_KEEP_OUT=/path/to/dir scripts/pg17_compare.sh <シナリオ>   # 両側の記録を保存する場合
 ```
 
-- `scripts/pg17_compare.py`（標準ライブラリだけの pg wire ドライバ）が同じシナリオを両側へ流し、正規化した記録を `diff` する。シナリオの書式はドライバ冒頭のコメントにある（`Q`・`Q!`・`P`・`B`・`D`・`E`・`C`・`S`・`@pg`・`@fandhe`）。
+- `scripts/pg17_compare.py`（標準ライブラリだけの pg wire ドライバ）が同じシナリオを両側へ流し、正規化した記録を `diff` する。シナリオの書式はドライバ冒頭のコメントにある（`Q`・`Q!`・`P`・`B`・`D`・`E`・`C`・`S`・`H`・`Q2`・`@pg`・`@fandhe`）。
 - 比べるもの: コマンドタグ・結果行の値・ErrorResponse の SQLSTATE・ReadyForQuery の Tx 状態・Describe の引数 OID と列名・型 OID。比べないもの: エラー文言、`EXPLAIN` の計画本文（`Q!` で受理されたかと SQLSTATE だけ）。
 - 終了コード: 0 全件一致、1 差あり（調査結果であって失敗ではない）、2 実行失敗・使用法の誤り。
 - docker とイメージを要する手動専用ツールのため、Make ターゲット・CI には載せない（`scripts/check_issue_closeout.sh` と同じ位置づけ）。単体テストは `scripts/tests/test_pg17_compare.py`（`make scripts-test`）。
