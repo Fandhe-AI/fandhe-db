@@ -14,6 +14,8 @@
 #               有効にしない復元先の DB にだけ使うため、強制有効化の Storage では設計どおり拒否される
 #             - recover17_restore_generation_show::（Issue #2449）: 同じ API で世代を進めてから `SHOW` で読むため、
 #               上と同じ理由で強制有効化の Storage では前提の世代進行が拒否される
+#             - oid_floor_replay::（Issue #4461）: 復元の世代進行・昇格・下限の設定は変更ログを有効にしない
+#               復元先・レプリカの DB にだけ使う API で、強制有効化の Storage では設計どおり拒否される
 #   2 段目: FANDHE_CHANGE_LOG_ORACLE=force（強制有効化のみ）で上記の遅延 4 件だけを流す。
 #           有効時の実コストが DB サイズに依存しないことの確認になる。
 #
@@ -62,6 +64,7 @@ STAGE1_SKIP=(
     --skip persist3_on_disk_row_entry_layout_via_raw_redb
     --skip restore_generation::recover
     --skip recover17_restore_generation_show::
+    --skip oid_floor_replay::
     --skip latency_is_independent_of_row_count
 )
 # 2 段目の target（分割時は shard 1 に入っていることを確かめる）
