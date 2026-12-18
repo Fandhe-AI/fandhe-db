@@ -123,9 +123,68 @@ pub fn output_failed_message(floor: u32) -> String {
     )
 }
 
+/// 停止中の DB を起動したときの標準エラーの固定文言（数字・パス・テナントを含まない）。
+pub const SUSPENDED_STARTUP_WARNING: &str = "wire-server: object identifier allocation is suspended after a restore or promotion; stop the server and set a new floor with wire-server oid-floor";
+
+/// 停止の印を読めなかったときの標準エラーの固定文言。払い出しは拒否されたままで、起動可否は変えない。
+pub const STATE_UNREADABLE_STARTUP_WARNING: &str = "wire-server: object identifier allocation state could not be read; object identifier allocation stays refused";
+
+/// 読み取り結果から起動時の警告を決める。読み取りの失敗は「印なし」と扱わず、別の固定文言にする。
+pub fn startup_warning_for<E>(state: Result<bool, E>) -> Option<&'static str> {
+    match state {
+        Ok(true) => Some(SUSPENDED_STARTUP_WARNING),
+        Ok(false) => None,
+        Err(_) => Some(STATE_UNREADABLE_STARTUP_WARNING),
+    }
+}
+
+/// 起動時に出す警告（無ければ `None`）。DB から 1 行を読むだけで書かない。
+pub fn startup_warning(core: &engine::core::EngineCore) -> Option<&'static str> {
+    startup_warning_for(core.oid_allocation_suspended())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_warning_maps_state_to_fixed_wording() {
+        assert_eq!(startup_warning_for::<()>(Ok(false)), None);
+        assert_eq!(
+            startup_warning_for::<()>(Ok(true)),
+            Some(SUSPENDED_STARTUP_WARNING)
+        );
+        assert_eq!(
+            startup_warning_for(Err(())),
+            Some(STATE_UNREADABLE_STARTUP_WARNING)
+        );
+        for w in [SUSPENDED_STARTUP_WARNING, STATE_UNREADABLE_STARTUP_WARNING] {
+            assert!(!w.bytes().any(|b| b.is_ascii_digit() || b == b'/'));
+            assert!(!w.to_ascii_lowercase().contains("tenant"));
+        }
+    }
+
+    #[test]
+    fn startup_warning_reads_the_stored_mark() {
+        use engine::core::EngineCore;
+        use engine::kernel::CpuScalarProvider;
+        use engine::storage::Storage;
+        let (dir, f) = temp_db("oid-floor-opt-startup");
+        std::fs::remove_file(&f).expect("rm");
+        let open = || {
+            EngineCore::from_storage(
+                Storage::open(&f).expect("open"),
+                Box::new(CpuScalarProvider),
+            )
+        };
+        assert_eq!(startup_warning(&open()), None);
+        {
+            let mut st = Storage::open(&f).expect("open");
+            st.advance_restore_generation().expect("advance");
+        }
+        assert_eq!(startup_warning(&open()), Some(SUSPENDED_STARTUP_WARNING));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_string()).collect()

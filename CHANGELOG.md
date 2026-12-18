@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 復元・昇格の後で OID の払い出しが停止中のまま起動したとき、`wire-server`（サーバーの全構成・`replica` サブコマンド）が標準エラーへ固定文言の警告を 1 行出すようにした（Issue #4459。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D4 の「実装記録（#4459）」）。公開 API に `EngineCore::oid_allocation_suspended` を追加した。**挙動の変更**: プライマリの起動で出ていた「object identifier assignment skipped: allocation is suspended」の行は廃止し、上の警告に置き換えた。
 - 共有の `public` のオブジェクトの OID の払い出し方式が無い構成のため、`wire-server` は起動時（プライマリ・レプリカ）に「system catalog stays disabled」の警告を 1 回出すようにした。`EngineCore::system_catalog_availability` を追加した（Issue #4384。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D4 の「実装記録（#4384）」）。
 - 起動時に、OID 台帳の結線より前に作られたオブジェクトとその従属物へ OID を冪等に付与するようにした（Issue #4380。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D4 の「実装記録（#4380）」）。`wire-server` はプライマリの起動で、初期ロールのブートストラップの後・listen の前に 1 回だけ実行し、付与が起動の commit と標準エラーの 1 行（件数だけ）として現れる。読み取りレプリカ・停止中は何もしない。公開 API に `EngineCore::assign_missing_object_identifiers`・`OidBackfillSummary`・`OidBackfillError` を追加した。
 - `DECLARE ... WITH HOLD` と `CLOSE ALL` を既定で受理するようにした（従来は `0A000`／`42601`。Issue #4408・WIRE-27 ポインタ。判断は [sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)）。`BINARY`・一時表を含む形・行ロック句つきは拒否のまま。
