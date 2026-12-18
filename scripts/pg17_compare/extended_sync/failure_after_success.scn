@@ -1,0 +1,23 @@
+# Issue #4318（WIRE-11・RECOVER-12 のポインタ。親 #3672）: Idle で 1 回の Sync の区間に INSERT の Execute を 2 つ並べ、2 つ目が失敗したときの 1 つ目の可視性。
+# Sync の後に同じ接続（Q）と別接続（Q2）の両方から読む。形ごとに表を分ける。
+# === 一意制約違反（23505）
+Q CREATE TABLE fs_dup (id int PRIMARY KEY, v int)
+Q INSERT INTO fs_dup VALUES (2, 0)
+P ins INSERT INTO fs_dup VALUES ($1, $2)
+B p1 ins 1 10
+E p1
+B p2 ins 2 20
+E p2
+S
+Q SELECT id, v FROM fs_dup ORDER BY id
+Q2 SELECT id, v FROM fs_dup ORDER BY id
+# === 実行時エラー（22012）
+Q CREATE TABLE fs_div (id int PRIMARY KEY, v int)
+P ins2 INSERT INTO fs_div VALUES ($1, 10 / $2)
+B q1 ins2 1 1
+E q1
+B q2 ins2 2 0
+E q2
+S
+Q SELECT id, v FROM fs_div ORDER BY id
+Q2 SELECT id, v FROM fs_div ORDER BY id
