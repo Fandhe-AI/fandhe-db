@@ -3648,12 +3648,18 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
                 txn.abort_implicit();
                 *session = section.session_snapshot;
             } else if txn.is_sync_section_active() {
+                // commit 前に読む。行ロックだけの区間は実際の commit を行わないため注入の対象外にする。
+                #[cfg(feature = "fault-injection")]
+                let had_writes = txn.implicit_has_writes();
                 let committed =
                     crate::simple_query::execute_with_emergency_registration(stream, || {
                         txn.commit_implicit(session)?;
                         // commit 成功の直後・登録の内側（注入点はここだけ。区間内の Execute では消費しない）。
+                        // 書き込みのない区間（行ロックのみ）は arm を保持する。
                         #[cfg(feature = "fault-injection")]
-                        crate::fault_injection::maybe_panic_after_sync_section_commit();
+                        if had_writes {
+                            crate::fault_injection::maybe_panic_after_sync_section_commit();
+                        }
                         Ok(engine::sql::SqlOutcome::Commit)
                     });
                 match committed {

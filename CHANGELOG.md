@@ -9,6 +9,7 @@
 
 ### Changed
 
+- `SessionTransaction::implicit_has_writes` を追加した（Issue #4323。Sync 区間が書き込みを持つかを commit 前に読む。行ロックだけの区間では commit 後 panic の注入を行わない）。
 - テスト専用の fault-injection（feature `fault-injection`）の commit 後 panic の注入点を、拡張クエリの Sync 区間では Sync の commit 成功直後へ移した（Issue #4323・WIRE-11・RECOVER-6 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)）。
 - 拡張クエリの Sync 区間（Idle で最初の書き込み Execute から Sync まで）を暗黙トランザクションで実行するようにした（Issue #4321・WIRE-11 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)）。**挙動の変更**: 区間内の失敗で先に成功した書き込みも rollback され、書き込みは Sync まで他接続に見えず、Sync で commit する。区間内の `BEGIN` は明示 Tx へ昇格し `COMMIT`・`ROLLBACK` は区間を確定・破棄する。公開 API に `EngineCore::sync_section_starts_with`・`begin_sync_section_transaction`、`SessionTransaction::is_sync_section_active`・`take_implicit_expired` を追加した。
 - 復元・昇格の後で OID の払い出しが停止中のまま起動したとき、`wire-server`（サーバーの全構成・`replica` サブコマンド）が標準エラーへ固定文言の警告を 1 行出すようにした（Issue #4459。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D4 の「実装記録（#4459）」）。公開 API に `EngineCore::oid_allocation_suspended` を追加した。**挙動の変更**: プライマリの起動で出ていた「object identifier assignment skipped: allocation is suspended」の行は廃止し、上の警告に置き換えた。
