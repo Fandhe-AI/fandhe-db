@@ -566,3 +566,121 @@ fn rename_and_set_schema_keep_oids_and_drop_leaves_no_rows() {
         "renamed objects must leave no rows behind after DROP"
     );
 }
+
+/// SCHEMA を持たないテナントの DML だけの明示 Tx は、先取りの commit を作らない（Issue #4462）。
+#[test]
+fn schemaless_explicit_dml_txn_skips_prefetch_commit() {
+    for change_log in [false, true] {
+        let (core, _g) = new_core_with(&format!("oid-ddl-skip-{change_log}"), change_log);
+        let mut s = session();
+        run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
+        let before = core.storage.write_txn_creations();
+        let mut txn = core.new_session_transaction();
+        txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+        txn_run(&core, A, &mut s, &mut txn, "INSERT INTO p (a) VALUES ('x')");
+        txn_run(&core, A, &mut s, &mut txn, "UPDATE p SET a = 'y'");
+        txn_run(&core, A, &mut s, &mut txn, "COMMIT");
+        assert_eq!(
+            core.storage.write_txn_creations(),
+            before + 1,
+            "change_log={change_log}"
+        );
+        assert!(!scope_table_exists(&core), "change_log={change_log}");
+    }
+}
+
+/// 省いた Tx の後から払い出しを要する文が来たら固定文言の `54000` で拒否し、再試行は先取りして成功する。
+#[test]
+fn skipped_prefetch_then_allocating_ddl_fails_closed_and_retry_converges() {
+    let (core, _g) = new_core("oid-ddl-skip-retry");
+    let mut s = session();
+    run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
+    let attempt = |s: &mut SessionState| {
+        let mut txn = core.new_session_transaction();
+        txn_run(&core, A, s, &mut txn, "BEGIN");
+        txn_run(&core, A, s, &mut txn, "INSERT INTO p (a) VALUES ('x')");
+        txn_run(&core, A, s, &mut txn, "CREATE SCHEMA s");
+        let err = core
+            .execute_sql_in_txn(&ctx(A), s, &mut txn, "CREATE TABLE s.t (a TEXT)")
+            .err();
+        (txn, err)
+    };
+    let (mut txn, err) = attempt(&mut s);
+    let err = err.expect("allocation must be rejected");
+    assert_eq!(err.wire_code(), "54000");
+    assert!(err
+        .to_string()
+        .ends_with("too many object identifiers requested in one transaction"));
+    txn_run(&core, A, &mut s, &mut txn, "ROLLBACK");
+    assert!(ledger_all(&core, A).is_empty());
+    // 再試行: 未充足の要求があるため先取りして成功する。
+    let mut txn = core.new_session_transaction();
+    txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+    txn_run(&core, A, &mut s, &mut txn, "INSERT INTO p (a) VALUES ('x')");
+    txn_run(&core, A, &mut s, &mut txn, "CREATE SCHEMA s");
+    txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
+    txn_run(&core, A, &mut s, &mut txn, "COMMIT");
+    assert_eq!(ledger(&core, A).len(), 1);
+}
+
+/// DDL から始まる明示 Tx は、SCHEMA を持たないテナントでも初回から成功する。
+#[test]
+fn schemaless_explicit_txn_starting_with_ddl_succeeds_first_time() {
+    let (core, _g) = new_core("oid-ddl-skip-ddl-first");
+    let mut s = session();
+    let mut txn = core.new_session_transaction();
+    txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+    txn_run(&core, A, &mut s, &mut txn, "CREATE SCHEMA s");
+    txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
+    txn_run(&core, A, &mut s, &mut txn, "COMMIT");
+    assert_eq!(ledger(&core, A).len(), 1);
+}
+
+/// 判定は自テナントの状態だけで決まる。他テナントが SCHEMA を持っていても、A の省略・拒否は変わらない。
+#[test]
+fn skip_decision_ignores_other_tenants_state() {
+    let (core, _g) = new_core("oid-ddl-skip-tenants");
+    let mut s = session();
+    run(&core, B, &mut s, "CREATE SCHEMA s");
+    run(&core, B, &mut s, "CREATE TABLE s.x (a TEXT)");
+    run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
+    let before = core.storage.write_txn_creations();
+    let mut txn = core.new_session_transaction();
+    txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+    txn_run(&core, A, &mut s, &mut txn, "INSERT INTO p (a) VALUES ('x')");
+    txn_run(&core, A, &mut s, &mut txn, "COMMIT");
+    assert_eq!(core.storage.write_txn_creations(), before + 1);
+    // 逆向き: A が SCHEMA を持てば、B が持たなくても A は先取りする。
+    run(&core, A, &mut s, "CREATE SCHEMA s");
+    core.storage
+        .oid_allocator()
+        .set_state_for_test(A, TENANT_OID_MIN, TENANT_OID_MIN);
+    let mut txn = core.new_session_transaction();
+    txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+    txn_run(&core, A, &mut s, &mut txn, "INSERT INTO p (a) VALUES ('x')");
+    txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
+    txn_run(&core, A, &mut s, &mut txn, "COMMIT");
+    assert_eq!(ledger(&core, A).len(), 1);
+}
+
+/// `NOWAIT` の `LOCK TABLE` 起点でも省き、後続の DML は成功する。
+#[test]
+fn nowait_lock_in_schemaless_tenant_skips_prefetch() {
+    let (core, _g) = new_core("oid-ddl-skip-nowait");
+    let mut s = session();
+    run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
+    let before = core.storage.write_txn_creations();
+    let mut txn = core.new_session_transaction();
+    txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+    txn_run(
+        &core,
+        A,
+        &mut s,
+        &mut txn,
+        "LOCK TABLE p IN ACCESS EXCLUSIVE MODE NOWAIT",
+    );
+    txn_run(&core, A, &mut s, &mut txn, "INSERT INTO p (a) VALUES ('x')");
+    txn_run(&core, A, &mut s, &mut txn, "COMMIT");
+    assert_eq!(core.storage.write_txn_creations(), before + 1);
+    assert!(!scope_table_exists(&core));
+}

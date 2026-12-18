@@ -3340,6 +3340,30 @@ fn creates_tenant_object(parsed: &ParsedSql) -> bool {
     )
 }
 
+/// 明示 Tx で writer を取る文の先取りの分類（Issue #4462）。払い出しを起こさない DML・ロックだけを
+/// `SchemaDependent` とし、それ以外と未知の variant は `Always`（許可リスト方式の fail-closed）。
+fn oid_prefetch_class(parsed: &ParsedSql) -> crate::catalog::oid_ddl::OidPrefetchClass {
+    use crate::catalog::oid_ddl::OidPrefetchClass as C;
+    match parsed.peel_session_route() {
+        ParsedSql::Insert(_)
+        | ParsedSql::InsertSelect(_)
+        | ParsedSql::ViewInsert(_)
+        | ParsedSql::Update(_)
+        | ParsedSql::UpdateFrom(_)
+        | ParsedSql::ViewUpdate(_)
+        | ParsedSql::Delete(_)
+        | ParsedSql::DeleteUsing(_)
+        | ParsedSql::ViewDelete(_)
+        | ParsedSql::Merge(_)
+        | ParsedSql::DataModifyingCte(_)
+        | ParsedSql::Truncate(_)
+        | ParsedSql::Copy(_)
+        | ParsedSql::LockingSelect(_)
+        | ParsedSql::Lock(_) => C::SchemaDependent,
+        _ => C::Always,
+    }
+}
+
 /// 読み取り専用トランザクション（`BEGIN READ ONLY`。SQL-38 (3)・Issue #1934）が実行してよい文か。
 /// 許可リスト方式で、明示的に読み取りと分かる文だけを許し、DML・DDL・`COPY FROM`・ロック・
 /// `USING OPERATION_ID` 付きの文と、将来追加される未知の variant（`_`）は拒否する（fail-closed）。
@@ -13369,14 +13393,17 @@ impl EngineCore {
         // Issue #2404。`sql::read_set`）。区間は writer 取得（`ensure_writer`）で確定して止まり、
         // 文の終わりに成功・失敗を問わず `ActiveTxn` の集合へ取り込む（失敗時は Tx ごと `Failed` になる）。
         let read_scope = txn.read_set_scope();
-        // OID 台帳の結線区間（Issue #4376）。先取りは writer の取得（`ensure_writer`）が済ませる。
+        // OID 台帳の結線区間（Issue #4376）。先取りは writer の取得（`ensure_writer`）が、文の分類（`oid_prefetch_class`）に応じて済ませる。
         let oid_guard = if oid_ddl_arms(parsed) {
             crate::catalog::oid_ddl::arm_oid_ddl_scope(&self.storage, ctx.tenant_id())
         } else {
             crate::catalog::oid_ddl::suspend_oid_ddl_scope()
         };
+        // writer 取得時の先取りの分類（Issue #4462）。入れ子の文も通るため、戻すまでを 1 区間にする。
+        let prev_class = txn.replace_oid_prefetch_class(Some(oid_prefetch_class(parsed)));
         let result =
             oid_guard.map_result(self.execute_in_active_txn_inner(ctx, session, txn, parsed));
+        txn.restore_oid_prefetch_class(prev_class);
         if let Some(scope) = read_scope {
             txn.absorb_read_set(scope.finish());
         }

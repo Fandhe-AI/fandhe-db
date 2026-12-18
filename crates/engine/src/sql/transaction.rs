@@ -1128,6 +1128,8 @@ pub struct SessionTransaction<'e> {
     /// 直近の `FETCH`／`MOVE` が成功して動かした個体の識別子（[`Self::take_cursor_motion`] で取り出す）。
     /// 応答を届けられなかった個体を wire 層が id で閉じるための記録。
     last_cursor_motion: Option<u64>,
+    /// 実行中の文の OID 先取りの分類（`None` は文脈なしで、writer 取得時に常に先取りする）。
+    oid_prefetch_class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
 }
 
 impl<'e> SessionTransaction<'e> {
@@ -1145,7 +1147,32 @@ impl<'e> SessionTransaction<'e> {
             held_cursors: crate::sql::cursor::CursorRegistry::new(),
             next_cursor_id: 0,
             last_cursor_motion: None,
+            oid_prefetch_class: None,
         }
+    }
+
+    /// 実行中の文の先取りの分類を差し替え、直前の値を返す（呼び出し側が文の後に戻す）。
+    /// 外側が `Always` なら入れ子の文で格下げしない。
+    pub(crate) fn replace_oid_prefetch_class(
+        &mut self,
+        class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
+    ) -> Option<crate::catalog::oid_ddl::OidPrefetchClass> {
+        use crate::catalog::oid_ddl::OidPrefetchClass::Always;
+        let prev = self.oid_prefetch_class;
+        self.oid_prefetch_class = if prev == Some(Always) {
+            Some(Always)
+        } else {
+            class
+        };
+        prev
+    }
+
+    /// [`Self::replace_oid_prefetch_class`] の直前の値へ戻す。
+    pub(crate) fn restore_oid_prefetch_class(
+        &mut self,
+        prev: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
+    ) {
+        self.oid_prefetch_class = prev;
     }
 
     /// 最後にクライアントへ通知した TimeZone の表示値（未通知なら `None`）。
@@ -2954,20 +2981,15 @@ impl<'e> SessionTransaction<'e> {
                     return Err(SqlSurfaceError::ReadOnlySqlTransaction);
                 }
                 // OID の払い出しの先取り（Issue #4376）。writer を取る前の独立した commit で確保する。
-                // 待たない取得（`NOWAIT`・`SKIP LOCKED`）は待たない先取りにする。
-                if acquire.is_nowait() {
-                    crate::catalog::oid_ddl::prefetch_oid_headroom_nowait(
-                        active.storage,
-                        ctx.tenant_id(),
-                        crate::catalog::oid_ddl::PREFETCH_WANT,
-                    )?;
-                } else {
-                    crate::catalog::oid_ddl::prefetch_oid_headroom(
-                        active.storage,
-                        ctx.tenant_id(),
-                        crate::catalog::oid_ddl::PREFETCH_WANT,
-                    )?;
-                }
+                // 待たない取得（`NOWAIT`・`SKIP LOCKED`）は待たない先取りにする。DML・ロックだけの文は、
+                // SCHEMA を持たないテナントで省く（Issue #4462）。
+                crate::catalog::oid_ddl::prefetch_oid_headroom_for_writer(
+                    active.storage,
+                    ctx.tenant_id(),
+                    self.oid_prefetch_class,
+                    crate::catalog::oid_ddl::PREFETCH_WANT,
+                    !acquire.is_nowait(),
+                )?;
                 let acquired = if acquire.is_nowait() {
                     active.storage.begin_explicit_write_txn_nowait()
                 } else {

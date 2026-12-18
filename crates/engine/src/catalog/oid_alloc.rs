@@ -191,6 +191,17 @@ impl OidAllocator {
         Ok(self.floor_state(storage)?.suspended)
     }
 
+    /// `scope` に、Tx 中の超過で拒否した未充足の要求があるか（自スコープの点引きだけで決まる）。
+    pub(crate) fn has_pending_demand(&self, scope: &str) -> bool {
+        self.snapshot(scope).is_some_and(|st| st.pending_demand > 0)
+    }
+
+    /// `scope` の払い出し器が、読み込み済みで `want` 個の先取りを既に満たしているか。
+    pub(crate) fn headroom_satisfied(&self, scope: &str, want: u32) -> bool {
+        self.snapshot(scope)
+            .is_some_and(|st| st.loaded && st.headroom() >= want.max(st.pending_demand))
+    }
+
     fn snapshot(&self, scope: &str) -> Option<ScopeState> {
         let map = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
         map.get(scope).copied()
