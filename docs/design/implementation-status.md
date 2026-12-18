@@ -4218,3 +4218,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: 注記の切り替えのみ（本体は変更なし）
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: 一時表の SERIAL・IDENTITY の実装（対応しない。理由は `temp-table.md`）
+
+## Issue #3615 予約語の綴りのカーソル名を PG17 との意図的な差として記録する
+
+- 判断: オーナー判断 2026-12-13、受理を維持し意図的な差として記録（PG17 に合わせる案は採らない）。本番コードは変更なし
+- 変更: `docs/design/sql-cursor.md` の「PG17 との意図した差」の表に行を追加し、「カーソル名」節へ字句解析で Keyword になる 7 語の扱いを補った。PG17 の値は未実測（文法上の見込み）
+- テスト: `tests/sql_named/sql_cursor_pg17_parity.rs`（`INTENDED_DIFFERENCES` に `FETCH FROM group`、受理を固定する `reserved_word_cursor_names_are_accepted_by_design`）
+- `tracked:` 注記: 付けない（受理側の差で、拒否を固定するテストではない）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: PG17 に合わせる実装（対応しない。上記判断）
