@@ -9,7 +9,8 @@
 //! 対象: SCHEMA 配下（キーが `#` で始まる）の表・ビュー・索引・matview・SEQUENCE・ENUM 型と、その従属物（制約・既定値・
 //! 行型・配列型。鍵は親の OID を含み、親の削除で消える。Issue #4379）。共有の `public`
 //! には付けない（D1。方式は #4384）。guard が無い・無効（レプリカ・一時 DB・不正なスコープ・[`suspend_oid_ddl_scope`]
-//! の区間）ならフックは何もしない。起動時の移行・復元・掃除ジョブは guard を張らないため OID を持たない。
+//! の区間）ならフックは何もしない。起動時の移行・復元・掃除ジョブは guard を張らないため作成時には OID を持たず、
+//! 後から [`backfill_object_in_txn`]（起動時の後付け。Issue #4380）が払い出す。
 //!
 //! 失敗: 払い出しの失敗は guard へ記録し、カタログへは固定文言の `CorruptSchema` を返す。文の入口が
 //! [`OidDdlScopeGuard::map_result`] で本来の `54000` などへ置き換える（`CatalogError` を増やさない）。
@@ -19,6 +20,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::sql::allowlist::SqlSurfaceError;
+use crate::storage::read_source::ReadSource;
 use crate::storage::Storage;
 
 use super::oid_alloc::{
@@ -322,15 +324,52 @@ pub(crate) fn sync_table_dependents_in_txn(
             Err(e) => return Err(e),
         };
     let (constraints, defaults) = desired_dependent_keys(table_oid, &schema)?;
+    let diff = diff_dependents(write_txn, &scope, table_oid, constraints, defaults)?;
+    for (kind, key) in &diff.remove {
+        oid_ledger::remove_in_txn(write_txn, &scope, *kind, key)?;
+    }
+    if diff.add.is_empty() {
+        return Ok(());
+    }
+    if let Some(e) = blocked {
+        record_failure(e);
+        return Err(CatalogError::CorruptSchema(ALLOC_FAILED.to_string()));
+    }
+    add_dependents(write_txn, &alloc, &scope, &diff.add).map_err(|e| match e {
+        OidWriteError::Alloc(a) => {
+            record_failure(a);
+            CatalogError::CorruptSchema(ALLOC_FAILED.to_string())
+        }
+        OidWriteError::Catalog(c) => c,
+    })
+}
+
+/// 従属物の台帳の行と、あるべき鍵の集合との差分。
+struct DependentDiff {
+    remove: Vec<(OidObjectKind, String)>,
+    add: Vec<(OidObjectKind, String)>,
+}
+
+/// 親 `table_oid` の従属物について、台帳の既存の行とあるべき鍵（`constraints`・`defaults`）を突き合わせる。
+fn diff_dependents<R: ReadSource>(
+    src: &R,
+    scope: &str,
+    table_oid: u32,
+    constraints: Vec<String>,
+    defaults: Vec<String>,
+) -> Result<DependentDiff> {
     let (start, end) = dependent_range(table_oid);
-    let mut to_add: Vec<(OidObjectKind, String)> = Vec::new();
+    let mut diff = DependentDiff {
+        remove: Vec::new(),
+        add: Vec::new(),
+    };
     for (kind, desired) in [
         (OidObjectKind::Constraint, constraints),
         (OidObjectKind::ColumnDefault, defaults),
     ] {
         let existing = oid_ledger::scan_forward_range_in_txn(
-            write_txn,
-            &scope,
+            src,
+            scope,
             kind,
             &start,
             &end,
@@ -338,31 +377,33 @@ pub(crate) fn sync_table_dependents_in_txn(
         )?;
         for (key, _) in &existing {
             if !desired.contains(key) {
-                oid_ledger::remove_in_txn(write_txn, &scope, kind, key)?;
+                diff.remove.push((kind, key.clone()));
             }
         }
         for key in desired {
             if !existing.iter().any(|(k, _)| *k == key) {
-                to_add.push((kind, key));
+                diff.add.push((kind, key));
             }
         }
     }
-    if to_add.is_empty() {
-        return Ok(());
-    }
-    if let Some(e) = blocked {
-        record_failure(e);
-        return Err(CatalogError::CorruptSchema(ALLOC_FAILED.to_string()));
-    }
-    let n = u32::try_from(to_add.len())
-        .map_err(|_| CatalogError::CorruptSchema(ALLOC_FAILED.to_string()))?;
-    let mut block = allocate_with_in_txn(&alloc, write_txn, &scope, n).map_err(|e| {
-        record_failure(e);
-        CatalogError::CorruptSchema(ALLOC_FAILED.to_string())
-    })?;
-    for (kind, key) in to_add {
-        let oid = take_oid(&mut block)?;
-        oid_ledger::insert_in_txn(write_txn, &scope, kind, &key, oid)?;
+    Ok(diff)
+}
+
+/// `add` の鍵へ、まとめて払い出した OID を順に書く。
+fn add_dependents(
+    write_txn: &redb::WriteTransaction,
+    alloc: &OidAllocator,
+    scope: &str,
+    add: &[(OidObjectKind, String)],
+) -> std::result::Result<(), OidWriteError> {
+    let n = u32::try_from(add.len()).map_err(|_| OidWriteError::Alloc(OidAllocError::Invalid))?;
+    let mut block =
+        allocate_with_in_txn(alloc, write_txn, scope, n).map_err(OidWriteError::Alloc)?;
+    for (kind, key) in add {
+        let oid = block
+            .take()
+            .ok_or(OidWriteError::Alloc(OidAllocError::Invalid))?;
+        oid_ledger::insert_in_txn(write_txn, scope, *kind, key, oid)?;
     }
     Ok(())
 }
@@ -576,6 +617,177 @@ pub(crate) fn forget_schema_objects_in_txn(
         }
     }
     Ok(())
+}
+
+/// 後付けの払い出しの失敗。払い出しの失敗は、カタログの失敗と分けて呼び出し元が扱う。
+#[derive(Debug)]
+pub(crate) enum OidWriteError {
+    Catalog(CatalogError),
+    Alloc(OidAllocError),
+}
+
+impl From<CatalogError> for OidWriteError {
+    fn from(e: CatalogError) -> Self {
+        Self::Catalog(e)
+    }
+}
+
+/// 1 つのオブジェクトの台帳の現状（親・行型・配列型）。
+struct ObjectState {
+    parent: Option<u32>,
+    row_type: Option<u32>,
+    array_present: bool,
+}
+
+impl ObjectState {
+    /// 付けるべき不足分（親・行型・配列型）の個数。
+    fn missing(&self, kind: OidObjectKind) -> u32 {
+        u32::from(self.parent.is_none())
+            + u32::from(has_row_type(kind) && self.row_type.is_none())
+            + u32::from(has_array_type(kind) && !self.array_present)
+    }
+}
+
+fn object_state<R: ReadSource>(
+    src: &R,
+    scope: &str,
+    kind: OidObjectKind,
+    key: &str,
+) -> Result<ObjectState> {
+    let parent = oid_ledger::lookup_oid_in_txn(src, scope, kind, key)?;
+    let row_type = match parent {
+        Some(p) if has_row_type(kind) => {
+            oid_ledger::lookup_oid_in_txn(src, scope, OidObjectKind::RowType, &oid_key(p))?
+        }
+        _ => None,
+    };
+    let element = if has_row_type(kind) { row_type } else { parent };
+    let array_present = match element {
+        Some(e) if has_array_type(kind) => {
+            oid_ledger::lookup_oid_in_txn(src, scope, OidObjectKind::ArrayType, &oid_key(e))?
+                .is_some()
+        }
+        _ => false,
+    };
+    Ok(ObjectState {
+        parent,
+        row_type,
+        array_present,
+    })
+}
+
+/// 表 `key`（OID `table_oid`）の足りない従属物。スキーマが復号できない・鍵を作れない表は空（アクセス時に
+/// 既存の経路が拒否する）。読み取りの失敗（`Backend`）と台帳側の失敗は返す。
+fn missing_dependents<R: ReadSource>(
+    src: &R,
+    scope: &str,
+    table_oid: u32,
+    key: &str,
+) -> Result<Vec<(OidObjectKind, String)>> {
+    // スキーマの読取・復号と鍵の導出の失敗だけを吸収する。台帳側（diff_dependents）の失敗は台帳の破損を
+    // 含むため、そのまま返して呼び出し元がテナントを見送れるようにする（fail-closed）。
+    let planned = || -> Result<(Vec<_>, Vec<_>)> {
+        let schema = super::table_schema_any_identity_in_src(src, key)?;
+        desired_dependent_keys(table_oid, &schema)
+    };
+    match planned() {
+        Err(CatalogError::Backend(e)) => Err(CatalogError::Backend(e)),
+        Err(_) => Ok(Vec::new()),
+        Ok((constraints, defaults)) => {
+            Ok(diff_dependents(src, scope, table_oid, constraints, defaults)?.add)
+        }
+    }
+}
+
+/// `kind`・`key` に、後付けで払い出すべき OID（親・行型・配列型・表の従属物）があるか。何も書かない。
+pub(crate) fn backfill_needed<R: ReadSource>(
+    src: &R,
+    scope: &str,
+    kind: OidObjectKind,
+    key: &str,
+) -> Result<bool> {
+    let state = object_state(src, scope, kind, key)?;
+    if state.missing(kind) > 0 {
+        return Ok(true);
+    }
+    match (kind, state.parent) {
+        (OidObjectKind::Table, Some(oid)) => {
+            Ok(!missing_dependents(src, scope, oid, key)?.is_empty())
+        }
+        _ => Ok(false),
+    }
+}
+
+/// 起動時の後付け: 既に作られている `kind`・`key` へ、無い OID だけを払い出して台帳へ書く。guard は使わず、
+/// `scope` を明示する（`public` 形の鍵も受ける。対象の選別は呼び出し元が行う）。
+/// - 既存の行は消さず、値も変えない（冪等。[`register_created_in_txn`] と違い取り残しを払い直さない）
+/// - 順序は作成時と同じ（親 → 行型 → 配列型 → 制約・既定値）
+/// - 払い出した個数を返す
+pub(crate) fn backfill_object_in_txn(
+    write_txn: &redb::WriteTransaction,
+    alloc: &OidAllocator,
+    scope: &str,
+    kind: OidObjectKind,
+    key: &str,
+) -> std::result::Result<usize, OidWriteError> {
+    let state = object_state(write_txn, scope, kind, key)?;
+    let mut assigned = 0usize;
+    let mut parent = state.parent;
+    let n = state.missing(kind);
+    if n > 0 {
+        let mut block =
+            allocate_with_in_txn(alloc, write_txn, scope, n).map_err(OidWriteError::Alloc)?;
+        let next = |block: &mut super::oid_alloc::OidBlock| {
+            block
+                .take()
+                .ok_or(OidWriteError::Alloc(OidAllocError::Invalid))
+        };
+        let oid = match parent {
+            Some(p) => p,
+            None => {
+                let oid = next(&mut block)?;
+                oid_ledger::insert_in_txn(write_txn, scope, kind, key, oid)?;
+                parent = Some(oid);
+                oid
+            }
+        };
+        let mut element = oid;
+        if has_row_type(kind) {
+            element = match state.row_type {
+                Some(r) => r,
+                None => {
+                    let r = next(&mut block)?;
+                    oid_ledger::insert_in_txn(
+                        write_txn,
+                        scope,
+                        OidObjectKind::RowType,
+                        &oid_key(oid),
+                        r,
+                    )?;
+                    r
+                }
+            };
+        }
+        if has_array_type(kind) && !state.array_present {
+            let a = next(&mut block)?;
+            oid_ledger::insert_in_txn(
+                write_txn,
+                scope,
+                OidObjectKind::ArrayType,
+                &oid_key(element),
+                a,
+            )?;
+        }
+        assigned += n as usize;
+    }
+    if let (OidObjectKind::Table, Some(oid)) = (kind, parent) {
+        let add = missing_dependents(write_txn, scope, oid, key)?;
+        if !add.is_empty() {
+            add_dependents(write_txn, alloc, scope, &add)?;
+            assigned += add.len();
+        }
+    }
+    Ok(assigned)
 }
 
 /// 利用者の txn が writer を取る前に、`tenant` の払い出しの先取りを確保する（[`ensure_oid_headroom`] の呼び出し側
