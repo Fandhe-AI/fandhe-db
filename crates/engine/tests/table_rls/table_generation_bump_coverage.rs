@@ -137,7 +137,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #4383: `core/oid_ledger_three_tenant_tests.rs` の試験の commit 入口（他スコープへ復号できない行を
     // 植える）。書き込むのは OID 台帳の表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。
-    ("core/oid_ledger_three_tenant_tests.rs", 508),
+    ("core/oid_ledger_three_tenant_tests.rs", 509),
     // Issue #4382: `catalog/oid_floor/tests.rs` の試験の commit 入口。印と台帳の表だけを書く。
     ("catalog/oid_floor/tests.rs", 26),
     // Issue #4375: `catalog/oid_alloc/tests.rs` の試験の commit 入口（`alloc_commit`）。上と同じく払い出し状態の表だけを書く。
