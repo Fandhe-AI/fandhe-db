@@ -598,7 +598,13 @@ fn post_auth_loop<'e, S: WireStream>(
                 extended.rollback_section(session, txn);
             }
             // Sync 区間 Tx が報告なしに失われていれば（期限切れなど）ここで ErrorResponse にして同期回復へ入る。
-            extended.report_lost_section(stream, session, txn)?;
+            if extended.report_lost_section(stream, session, txn, type_byte)? {
+                // 簡易クエリ（`'Q'`）: 本文を読み捨て、同期回復に入らず `ReadyForQuery` を返す。
+                framing::read_length_prefixed_body(stream, 5, framing::MAX_MESSAGE_LEN)?;
+                write_ready_for_query_synced_io(stream, session, txn)?;
+                stream.flush()?;
+                continue;
+            }
             // WIRE-11・Issue #1174: Sync を越えて保持された名前付き portal のうち
             // 所属トランザクションが終わったものを、以降の処理に先立って破棄する。
             extended.purge_expired_portals(txn);

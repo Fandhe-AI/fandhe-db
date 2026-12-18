@@ -344,7 +344,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | 項目 | 内容 | 区分 |
 | ---- | ---- | ---- |
 | 開始点と writer | 区間 Tx は区間で最初の書き込み Execute で始める。書き込みは DML・ロック句・`COPY FROM`・Tx 内で受理される DDL・`CREATE FUNCTION` で、分類は `classify_statement` の `Write` に合わせる。既存の `TxnOrigin::Implicit`（開始時に writer を取る。#2401）をそのまま使う。読み取りだけの区間は Tx も writer も持たない。最初の書き込みより前の読み取りは今の自動コミットの読み取り（1 メッセージ 1 つの点）のまま。PG17 の READ COMMITTED も文ごとにスナップショットを取るため、見える結果は同じ | 決定 |
-| `SessionState` の写し | 最初の Execute の時点で写しを取り、区間が失敗したら戻す。書き込みより前の `SET` も PG17 と同じく巻き戻る。簡易クエリの `run_implicit_transaction` と同じ考え方 | 決定 |
+| `SessionState` の写し | 区間 Tx の開始の直前に写しを取り、区間が失敗したらそこへ戻す。Tx の開始前に自動コミットされた `SET`・DDL・`CREATE FUNCTION` は戻さない（永続側の状態と食い違わせないため。PG17 では書き込みより前の `SET` も巻き戻る意図的な差）。簡易クエリの `run_implicit_transaction` と同じ考え方 | 決定 |
 | 上限 | `TransactionLimits` の値をそのまま使う。持続時間は区間 Tx の開始（最初の書き込み）から数える。writer の保持は明示 Tx と同じく `max_duration` 以下。超過は `54000`・既存の固定英語で、区間全体を rollback する | 決定 |
 | 生存印 | wire 層（`ExtendedQueryState`）は「この区間で Tx を開始した」ことを覚える。次の要求（Execute に限らず Sync を含む）で印があるのに `is_implicit_active()` が偽なら、区間全体が rollback 済みとして ErrorResponse（期限切れは `54000`、それ以外は `XX000`）を返し `ignore_till_sync` を立てる。Sync では ErrorResponse の後に `ReadyForQuery('I')` を返し、エラーなしの `I` で rollback を隠さない。簡易クエリの「各文の後に `is_implicit_active` を確かめる」と同じ防御。印は次の時点で解除する。Sync の終了時（commit 後・失敗後とも）。区間が `BEGIN` で明示 Tx に昇格した時点。区間内の `COMMIT`・`ROLLBACK` の完了時（昇格の有無によらない）。wire 層が ErrorResponse を返して区間 Tx を rollback した時点（文のエラー・Parse／Bind の失敗・`0A000`・`25001` など、`ignore_till_sync` を立てる `fail` の経路）。報告済みの rollback では印が残らないので、続く Sync は追加の ErrorResponse を返さず `ReadyForQuery('I')` で後始末する。印が検査で効くのは、エラーを報告しないまま区間 Tx が消えた場合（期限切れの `release_if_expired` など）だけになる。印を engine 側（明示 Tx の `expired` と同形）に置くか wire 側に置くかは #4321・#4322 が選ぶ。不変条件は固定 | 決定（置き場は実装で選ぶ） |
 | 切断 | Sync を待つ間の切断は `SessionTransaction` の drop で abort し、writer を解放する | 決定 |
@@ -425,7 +425,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | -- | ---- |
 | 区間内の `ROLLBACK`（Tx が生きている） | 一致 |
 | 書き込みの後の `BEGIN READ ONLY` | 一致（昇格後の書き込みは `25006`。writer は commit まで保持） |
-| 区間内の `DECLARE` | 一致（`25P01` で区間全体を rollback） |
+| 区間内の `DECLARE`（`WITHOUT HOLD`） | 一致（`25P01` で区間全体を rollback）。`WITH HOLD` は区間 Tx 内で宣言し Sync の commit 後へ持ち越す |
 | 区間先頭の `COMMIT`・`ROLLBACK`（Tx の外） | 差。PG17 は警告つきで完了し、本実装は `25P01`（簡易クエリでも同じ既存の契約） |
 
 ### 意図的な差・暫定

@@ -1370,19 +1370,35 @@ impl ExtendedQueryState {
     }
 
     /// 要求の受信直後の生存印の検査（`handshake::post_auth_loop` が `release_if_expired` の直後に呼ぶ）。
-    /// 失われていれば ErrorResponse を返し、同期回復（`ignore_till_sync`）へ入る。
+    /// 失われていれば区間を巻き戻し、要求の種類で応答を分ける。
+    ///
+    /// - `'X'`: 巻き戻しのみ行い、ErrorResponse は送らず通常の終了へ進む（`false`）。
+    /// - `'Q'`: ErrorResponse だけを送り、`true` を返す。呼び出し側は本文を読み捨てて
+    ///   `ReadyForQuery` を返す（同期回復へは入らない。入ると Sync が来ずクライアントが待ち続ける）。
+    /// - それ以外: ErrorResponse を送り同期回復（`ignore_till_sync`）へ入る（`false`）。
     pub(crate) fn report_lost_section<S: WireStream>(
         &mut self,
         stream: &mut S,
         session: &mut SessionState,
         txn: &mut engine::sql::transaction::SessionTransaction<'_>,
-    ) -> io::Result<()> {
+        type_byte: u8,
+    ) -> io::Result<bool> {
         if self.ignore_till_sync {
-            return Ok(());
+            return Ok(false);
         }
-        match self.check_section_alive(session, txn) {
-            Some(err) => respond_error_and_await_sync(stream, &err, self),
-            None => Ok(()),
+        let Some(err) = self.check_section_alive(session, txn) else {
+            return Ok(false);
+        };
+        match type_byte {
+            b'X' => Ok(false),
+            b'Q' => {
+                let body = build_error_response_body(&err).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "failed to encode ErrorResponse")
+                })?;
+                stream.write_all(&body)?;
+                Ok(true)
+            }
+            _ => respond_error_and_await_sync(stream, &err, self).map(|()| false),
         }
     }
 
@@ -2948,6 +2964,8 @@ fn execute_portal<'e, S: WireStream>(
                 tx_started: false,
             });
             if EngineCore::sync_section_starts_with(&parsed) {
+                // 巻き戻し先は Tx 開始の直前の状態にする（Tx 開始前に自動コミットされた `SET`・DDL は戻さない）。
+                section.session_snapshot = session.clone();
                 match engine.begin_sync_section_transaction(txn, &section.session_snapshot, &parsed)
                 {
                     Ok(started) => section.tx_started = started,

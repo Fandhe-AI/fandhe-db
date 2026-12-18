@@ -656,6 +656,7 @@ fn idle_sync_section_portals_are_dropped_at_sync() {
 
 /// 区間 Tx が生きている間の簡易クエリは `0A000` で区間全体を rollback し、`I` を返す。
 #[test]
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
 fn idle_sync_simple_query_during_section_rolls_back_the_section() {
     let (core, _guard) = new_core();
     let (mut stream, addr) = connect(core);
