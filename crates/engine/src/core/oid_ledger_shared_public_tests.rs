@@ -75,7 +75,7 @@ fn ledger_all(core: &EngineCore, scope: &str) -> Rows {
 }
 
 /// 3 スコープの逆引きのうち、共有の範囲の値の行数。
-fn shared_range_or_public_rows(core: &EngineCore) -> usize {
+fn shared_range_rows(core: &EngineCore) -> usize {
     let r = core.storage.db().begin_read().expect("read");
     let mut n = 0;
     for scope in [A, B, C] {
@@ -203,7 +203,7 @@ fn public_history_of_other_tenants_is_invisible_in_a_ledger_and_counter() {
 
     // 共有の範囲の値は現れず、B・C のスコープには従属しない `public` の表・ビュー等の行が無い（ポリシーだけ）。
     for core in [&x, &y] {
-        assert_eq!(shared_range_or_public_rows(core), 0);
+        assert_eq!(shared_range_rows(core), 0);
         for scope in [B, C] {
             assert!(ledger_all(core, scope)
                 .iter()

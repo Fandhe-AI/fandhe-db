@@ -25,16 +25,15 @@ mod tests {
 
     #[test]
     fn warns_with_a_fixed_message_without_tenant_or_counts() {
-        let dir = std::env::temp_dir().join(format!("sc-warn-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = crate::test_util::unique_temp_path("sc-warn", ".redb");
         let core = EngineCore::from_storage(
-            Storage::open(dir.join("a.redb")).expect("open"),
+            Storage::open(&path).expect("open"),
             Box::new(CpuScalarProvider),
         );
         let w = system_catalog_startup_warning(&core).expect("warning");
         assert_eq!(w, DISABLED_WARNING);
         assert!(!w.chars().any(|c| c.is_ascii_digit()));
         drop(core);
-        std::fs::remove_dir_all(&dir).expect("cleanup");
+        let _ = std::fs::remove_file(&path);
     }
 }

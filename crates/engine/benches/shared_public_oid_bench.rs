@@ -109,7 +109,10 @@ fn case_d(db: &Database, m: usize) -> Vec<Duration> {
                 let pool = w.open_table(POOL).expect("pool");
                 let mut res = w.open_table(RESERVED).expect("res");
                 let mut got = 0;
+                let mut attempts = 0usize;
                 while got < m {
+                    attempts += 1;
+                    assert!(attempts <= m * 1000, "case_d: pool too dense to draw");
                     let mut chosen = None;
                     for _ in 0..K {
                         let c = draw(&mut seed);
