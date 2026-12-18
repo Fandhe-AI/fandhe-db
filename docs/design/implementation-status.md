@@ -4292,4 +4292,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計記録: `select-distinct-on.md` §8。
 - 対象外（受け皿 #4358・open）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側（`0A000` のまま `tracked: #4358`）
 - 依存・`unsafe`・CI の変更: なし
-

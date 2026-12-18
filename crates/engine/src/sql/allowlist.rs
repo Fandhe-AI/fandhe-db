@@ -43487,6 +43487,7 @@ mod tests {
     }
 
     /// 集合演算の定数枝と FROM なしの集計項目・`HAVING` の DISTINCT ON（最大 1 行で恒等）。
+    // tracked: #4358
     #[test]
     fn distinct_on_const_branch_and_from_less_aggregates_are_accepted() {
         let lookup = catalog_with(&["documents", "other"]);
