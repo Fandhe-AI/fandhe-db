@@ -433,7 +433,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 - Tx の外の `COMMIT`・`ROLLBACK` の `25P01`（上表。受け皿 #3672）。
 - DDL・一時表向けの文・分割実行 DML・`COPY` は区間 Tx を開始せず、単独の自動コミットで実行する（暫定。区間の原子性の外）。区間 Tx が始まった後に来た場合は Tx 内の既存の扱い（拒否は `0A000`・`25001`）で区間全体を rollback する。受理を広げるのは #3533。生きている区間 Tx の中の `COPY` は Tx に積む。
 - 区間より前に自動コミットで実行された `SET` は、区間 Tx の開始前なら失敗でも戻らない（Tx 開始後の `SET` は戻る）。
-- 上限の適用・期限切れ・切断の wire テストの固定は #4322、台帳と crash は #4324（commit 失敗の固定と fault-injection の注入点は #4323 で実装済み。下の「実装記録（#4323）」）、越境と `55P03` の情報量は #4325。
+- 上限の適用・期限切れ・切断の wire テストの固定は #4322、台帳と crash は #4324（下の「実装記録（#4324）」。commit 失敗の固定と fault-injection の注入点は #4323 で実装済み。下の「実装記録（#4323）」）、越境と `55P03` の情報量は #4325。
 
 ### テスト
 
@@ -447,6 +447,27 @@ Sync での commit の失敗と緊急応答を固定した（WIRE-11・RECOVER-5
 - commit 失敗の応答形: 先行する CommandComplete の後に ErrorResponse（遅延 FK 違反は `23503`・固定文言 `foreign key constraint violation`・`D` なし）、続いて `ReadyForQuery('I')`。区間の変更は全部消え、writer は解放される。他テナントの親行の存在・値は応答に出ない。
 - 範囲外: 明示 Tx 中の `INSERT` で注入が commit 前に発火する点は本 Issue では変えていない（テスト専用 feature の精度の問題）。
 - テスト: `tests/wire_fault_injection_cli.rs`（`armed_post_commit_panic_fires_once_after_the_sync_section_commit`。束ねない）、`wire_proto/wire11_idle_sync_implicit_txn.rs`（`idle_sync_commit_failure_*` の 2 本）、`fault_injection` の単体テスト。
+
+## 実装記録（#4324）
+
+### 整合の確認
+
+- `seen_operation_ids` の照合は Tx の起源・範囲によらず状態が `Active` なら効く。区間内の重複は `25000` で区間全体を rollback する。
+- 台帳照合は行制約より先に走る（書き込み経路の共有コード）。commit 済みの区間の再送は台帳由来の `23505`（`M` は固定文言）で拒否され、後続の Execute は無視される。
+
+### crash 段（`scripts/crash_test_txn_kill_points.sh` の段 D）
+
+- 実 wire-server を kill する（区間の開始・commit は wire 層にしかないため）。クライアントは `crash_test_backup_restore_client.py` の `ss-*`。
+- 点: `in-section`（1 文目の応答後）・`before-commit`（全 Execute の応答後・Sync 前）・`after-commit`（Sync の `ReadyForQuery('I')` 後）。
+- 期待: 前 2 点は区間の変更が無く、再送は 1 回だけ適用される。`after-commit` は全部あり、再送は台帳由来の `23505` で行数は不変。各 `operation_id` は単独の区間の再送でも台帳由来で拒否される。
+- 3 点を各セットで観測し再送の検査も完了していなければ失敗にする。判定関数の負の対照（`ss-self-check`）を先に実行する。
+- 覆わない点: redb の commit の内部（決定的な同期点に本番コードの変更が要る）。
+
+### テスト
+
+- `wire11_sync_section_ledger.rs`: 再送の拒否・後続文の台帳ヒットでの全 rollback・区間内の重複（`25000`）・行制約失敗後の再送・Sync 前の切断・内容違いの同一 ID（`22023`）・テナントごとの台帳。
+- `wire_fault_injection_cli.rs`: commit 直後・応答前の abort の後の再送が台帳で拒否される。
+- CI の構成・必須チェック名は変えない（既存の `crash-test-cross-table` ジョブの step 内）。
 
 ## スコープ外・申し送り
 
