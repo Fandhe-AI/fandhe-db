@@ -4211,3 +4211,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `core/oid_ledger_ddl_tests.rs`（commit を省く・`54000` と再試行・DDL 起点・他テナントの非影響・`NOWAIT`）。`deferred_writer_tests.rs` の期待値を `before + 1` へ、`table_generation_bump_coverage.rs` の行番号を更新
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: 暗黙 Tx の開始時の先取り（対応しない。開始時に文の分類が無い）・DML の後に払い出しを要する DDL が続く初回の `54000` の解消（対応しない。R4 に反するため）
+
+## Issue #3604 一時表の SERIAL・IDENTITY を意図的な拒否として記録する
+
+- 変更: docs と注記のみ。本番コードは変更なし。設計記録は `docs/design/temp-table.md` の「Issue #3604」節（オーナー判断 2026-12-13）。拒否を固定する 2 テストの注記を `intentional:` へ切り替えた
+- テスト: 注記の切り替えのみ（本体は変更なし）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 一時表の SERIAL・IDENTITY の実装（対応しない。理由は `temp-table.md`）

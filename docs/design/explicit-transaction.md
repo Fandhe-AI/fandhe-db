@@ -2046,7 +2046,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **既知の差・対象外**: 表の所有者の既定 ACL（`ALTER DEFAULT PRIVILEGES`）は暗黙 SEQUENCE へ適用しない（暗黙の採番は表の INSERT 権限だけで通り、
   ACL が効くのは明示の `nextval('<名前>')` だけ。付けない側は fail-closed）。PG17 との差と扱いは「PG17 との差」節の「後続の記録（#3711）」。上限到達の `2200H` の成否は他テナントの行数に依存する
   （利用者が `MAXVALUE`・SMALLSERIAL を選んだ場合に限り、DDL 権限を持つ運用者にだけ観測できる。生成列の評価エラーと同じ、共有資源の DDL の既知の性質）。
-  SCHEMA 配下の表の Tx 内 `ALTER` の SERIAL・IDENTITY は #4027 で受理。一時表の SERIAL・IDENTITY は #3604。
+  SCHEMA 配下の表の Tx 内 `ALTER` の SERIAL・IDENTITY は #4027 で受理。一時表の SERIAL・IDENTITY は意図的な拒否（#3604 の決定。`temp-table.md`）。
 - **テスト**: `sql80_txn_add_column_serial.rs`（列の種類、テナントごとの埋め戻しと続きの採番、同じ Tx での INSERT、ROLLBACK・
   `ROLLBACK TO`〔ADD の前後〕、`IF NOT EXISTS`、複数アクション、3 テナント、再オープン、autocommit、SCHEMA 配下の表の autocommit、
   従来方式の表の拒否、失敗の種類 × savepoint の位置 × 終わり方の matrix）と wire（`sql3610_txn_serial_identity.rs`）。
@@ -5913,7 +5913,7 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
   以後の INSERT の採番は従来どおり書き込みロールの ACL を検査する。上限到達の成否は他テナントの行数に依存し、観測できるのは DDL 権限を持つ運用者だけ（#3605 と同じ）。
 - **依存**: 列の `default_expr` が載るだけで `DROP SEQUENCE` は `2BP01`（追加の記録なし）。
 - **既知の差**: 1 文で同じ SEQUENCE を参照する ADD COLUMN を複数書くと、列ごとに全行を走査するので値は列 a の全行 → 列 b の全行の順（PostgreSQL は行ごとに a, b）。
-- **残す拒否**: 従来方式の表（`intentional:`。`sequence-namespace-and-ledger.md`）。一時表は既存の振り分けで `0A000`（#3604）。`currval` の DEFAULT・時刻関数の DEFAULT は `0A000`（#3533）。
+- **残す拒否**: 従来方式の表（`intentional:`。`sequence-namespace-and-ledger.md`）。一時表は既存の振り分けで `0A000`（意図的な拒否。#3604 の決定。`temp-table.md`）。`currval` の DEFAULT・時刻関数の DEFAULT は `0A000`（#3533）。
 - **テスト**: `sql3731_add_column_nextval_default.rs`（3 テナント・型・複数アクション・ROLLBACK・`ROLLBACK TO`・上限・範囲外・中断・`IF NOT EXISTS`・依存・存在と種別・SCHEMA・従来方式・再オープン）、
   `sql3554_txn_object_ddl_forms.rs`（RESTART の後）、`table24_sequence_nextval.rs`。
 

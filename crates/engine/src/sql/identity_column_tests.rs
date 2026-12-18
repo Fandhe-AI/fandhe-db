@@ -353,6 +353,8 @@ fn overriding_is_explicitly_unsupported() {
 }
 
 /// DDL の組み合わせ規則と未対応形。
+// intentional: docs/design/sequence-namespace-and-ledger.md, docs/design/temp-table.md
+// IDENTITY のオプションの `0A000` は ledger の §13.1、一時表の IDENTITY の `0A000` は temp-table.md が根拠。
 #[test]
 fn ddl_combination_rules_and_unsupported_forms() {
     let (_p, _g, core) = fixture("identity-ddl");
