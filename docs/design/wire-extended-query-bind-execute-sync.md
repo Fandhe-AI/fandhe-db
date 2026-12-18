@@ -3,7 +3,7 @@
 ## ステータス
 
 Implemented（本 Issue の範囲。`$n` パラメータ束縛・型 OID 推論は
-WIRE-12・#935、暗黙トランザクションブロックは #942・RECOVER-12・SQL-31。
+WIRE-12・#935、暗黙トランザクションブロックは #4321・RECOVER-12・SQL-31。
 ReadyForQuery の状態バイト（#943・WIRE-19）は PR #1041 レビュー指摘対応で
 Sync（`extended_query::handle_sync`）へ結線済み）。結果 format
 code のバイナリエンコード（WIRE-14・#936・PR #998）は本 Issue でマージ後に
@@ -311,6 +311,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 
 - Tx の境界の差は、PG17 が Sync を暗黙 Tx の区切りとして扱う（区間が 1 つの Tx で、最初のエラーで全体が巻き戻る。区間内の `COMMIT` はその Tx を確定する）のに対し、本実装は Execute ごとに自動コミットすることから生じる。
 - この表の「差」の行はいずれも受け皿がある。現状の固定は #4319、設計は #4320、実装は #4321。
+- 現状の固定: `crates/wire-server/tests/wire_proto/wire11_idle_sync_autocommit.rs`（(a)・(c) の形。`tracked: #4321`）。#4321 が挙動を変えるときに更新する。
 - SQLSTATE は全形で一致した（`23505`・`22012`・`42601`・`42P01`・`08P01`・`22P02`）。写像の差は出ていない。
 - `COMMIT` の可否は本実装が Tx の外の `COMMIT` を `25P01` で拒むことによる（簡易クエリでも同じ）。
 - 未照合: portal の寿命（Sync を越える保持・失効）。明示 Tx の中の Sync の扱い。
@@ -322,7 +323,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
   binary は text 系スロットのみ受理し（UTF-8 バイト恒等）、それ以外は `0A000`
   （詳細は `docs/design/wire-extended-query-param-binding.md`）。
 - 暗黙トランザクションブロック（Sync までの複数 Execute を 1 トランザクショ
-  ンにまとめる挙動。#942・RECOVER-12・SQL-31）。PG17 の実測は「PG17 との差
+  ンにまとめる挙動。#4321・RECOVER-12・SQL-31）。PG17 の実測は「PG17 との差
   （Sync 単位の暗黙 Tx）」節。現状の固定は #4319、設計は #4320、実装は #4321。
 - CancelRequest。
 - パラメータ付きクエリを含む実クライアント（psycopg 3／node pg／psql）での
