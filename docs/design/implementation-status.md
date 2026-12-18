@@ -4165,6 +4165,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: 共有 `public` の表・ビュー等と従属物（#4384）・SCHEMA 自体の OID（受け皿の Issue なし。オーナー判断が必要）・停止中のまま起動したときの警告の本格対応（#4459。本変更は skip の 1 行だけ）・3 テナントの越境（#4383）
 
+## Issue #4384 共有の public のオブジェクトの OID の払い出し方式を計測する
+
+- 案 a・案 d を K1〜K5 で計測して判定した。現状の構成に採れる方式は無く、`public` のオブジェクトは OID を持たない。カタログは `0A000` のままで、`wire-server` が起動時に固定文言の警告を出す。実測値・判定の式・理由・分割先は `docs/design/system-catalog-tenant-boundary.md` D4 の U1 の「実装記録（#4384）」（自動運転下の判断を含む。オーナーの確認待ち）
+- 実装: `catalog/shared_public_oid.rs`（判定と `EngineCore::system_catalog_availability`）・`wire-server/src/system_catalog_opt.rs`（警告）・`benches/shared_public_oid_bench.rs`（手動計測。`make ci` 外）。管理経路の追随は、本番に該当経路が無いためコードを変えていない
+- テスト: `core/oid_ledger_shared_public_tests.rs`（B・C の `public` の履歴の有無で A の台帳・払い出し器が完全一致・枯渇の点が同じ・カタログ `0A000`。`tracked: #3345, #3346`）・`catalog/shared_public_oid/tests.rs`・`system_catalog_opt` の単体テスト
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 払い出しの実装（受入基準 2）と共有の範囲の枯渇の扱い（同 5）は、案 d の前提（総枠 T の管理経路・復元後の非再利用の手段）が無く未達。分割先の Issue は未起票（起票はユーザー承認が要る。暫定の受け皿は親 #3344）・3 テナントの越境（#4383）
+
 ## Issue #4383 OID 台帳の越境を 3 テナントで固定する
 
 - 本番コードは変えず、`docs/design/system-catalog-tenant-boundary.md` D4 の R1・R2・R4・R5 のうちカタログを通さずに確かめられるものを、A を B・C で挟む 3 テナントの固定テストにした。設計記録は同 D4 の「実装記録（#4383）」

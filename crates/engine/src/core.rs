@@ -140,6 +140,8 @@ mod oid_ledger_dependent_tests;
 #[cfg(test)]
 mod oid_ledger_rename_tests;
 #[cfg(test)]
+mod oid_ledger_shared_public_tests;
+#[cfg(test)]
 mod oid_ledger_tenant_object_tests;
 // OID 台帳の越境を 3 テナントで固定する（Issue #4383・ADR D4 の R1・R2・R4・R5）。
 #[cfg(test)]
