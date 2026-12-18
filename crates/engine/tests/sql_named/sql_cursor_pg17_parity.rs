@@ -269,6 +269,14 @@ const INTENDED_DIFFERENCES: &[(&str, &str, &str, &str)] = &[
     ),
     // 区切り語の直後の `in` はカーソル名（既存の `FETCH FROM in` の互換維持）。カーソルが無ければ 34000。
     ("FETCH FROM IN", "42601", "34000", "区切り語後の in"),
+    // 字句解析で Keyword にならない予約語の綴りは識別子契約でカーソル名になる（PG17 の値は未実測・文法上の見込み）。
+    // 根拠は docs/design/sql-cursor.md「PG17 との意図した差」（Issue #3615）。
+    (
+        "FETCH FROM group",
+        "42601",
+        "34000",
+        "予約語の綴りのカーソル名",
+    ),
 ];
 
 /// 意図した差の表を実行して、本実装の値が表のとおりであること。
@@ -362,6 +370,52 @@ fn with_hold_is_accepted_like_pg17() {
         panic!("expected Fetch outcome");
     };
     assert_eq!(result.rows.len(), 2);
+}
+
+/// 字句解析で Keyword にならない予約語の綴り（`group`）はカーソル名として受理される（PG17 との意図した差。
+/// `docs/design/sql-cursor.md`・Issue #3615）。Keyword になる綴り（`select`・`order`）は名前位置で `42601`。
+#[test]
+fn reserved_word_cursor_names_are_accepted_by_design() {
+    let (engine, path) = new_core();
+    let _cleanup = CleanupGuard(path);
+    let caller = ctx("tenant-a");
+    seed_ids(&engine, &caller, &[1, 2, 3], "ja");
+    let mut session = SessionState::default();
+    let mut txn = engine.new_session_transaction();
+    for sql in [
+        "BEGIN",
+        "DECLARE group CURSOR FOR SELECT id FROM documents ORDER BY id LIMIT 10",
+    ] {
+        engine
+            .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let outcome = engine
+        .execute_sql_in_txn(&caller, &mut session, &mut txn, "FETCH FROM group")
+        .expect("fetch");
+    let SqlOutcome::Fetch(result) = outcome else {
+        panic!("expected Fetch outcome");
+    };
+    assert!(!result.rows.is_empty());
+    for sql in ["MOVE FROM group", "CLOSE group"] {
+        engine
+            .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in [
+        "DECLARE select CURSOR FOR SELECT id FROM documents LIMIT 10",
+        "FETCH FROM order",
+    ] {
+        let mut session = SessionState::default();
+        let mut txn = engine.new_session_transaction();
+        engine
+            .execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
+            .expect("begin");
+        let err = engine
+            .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
+            .expect_err(sql);
+        assert_eq!(err.wire_code(), "42601", "{sql}");
+    }
 }
 
 /// 向き語・件数・カーソル名の区別（曖昧な形）の PostgreSQL 17.12（Debian 17.12-1.pgdg13+1）実測
