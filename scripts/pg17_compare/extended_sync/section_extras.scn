@@ -1,0 +1,57 @@
+# Issue #4321（WIRE-11・RECOVER-12 のポインタ）: 区間 Tx の開始前後の制御文・簡易クエリ・READ ONLY・DECLARE の扱い。
+# === 区間の先頭の COMMIT（Tx が始まる前）
+Q CREATE TABLE se_c0 (id int PRIMARY KEY, v int)
+P com COMMIT
+P ins INSERT INTO se_c0 VALUES ($1, $2)
+B c1 com
+E c1
+B c2 ins 1 10
+E c2
+S
+Q SELECT id, v FROM se_c0 ORDER BY id
+# === 区間の先頭の ROLLBACK（Tx が始まる前）
+Q CREATE TABLE se_r0 (id int PRIMARY KEY, v int)
+P rbk ROLLBACK
+P ins2 INSERT INTO se_r0 VALUES ($1, $2)
+B r1 rbk
+E r1
+B r2 ins2 1 10
+E r2
+S
+Q SELECT id, v FROM se_r0 ORDER BY id
+# === 区間内の ROLLBACK（Tx が生きているとき）
+Q CREATE TABLE se_rb (id int PRIMARY KEY, v int)
+P ins3 INSERT INTO se_rb VALUES ($1, $2)
+P rbk3 ROLLBACK
+B t1 ins3 1 10
+E t1
+B t2 rbk3
+E t2
+B t3 ins3 2 20
+E t3
+S
+Q SELECT id, v FROM se_rb ORDER BY id
+# === 書き込みの後の BEGIN READ ONLY（昇格後の書き込みは PG17 と同じく 25006）
+Q CREATE TABLE se_ro (id int PRIMARY KEY, v int)
+P ins4 INSERT INTO se_ro VALUES ($1, $2)
+P bro BEGIN READ ONLY
+B u1 ins4 1 10
+E u1
+B u2 bro
+E u2
+B u3 ins4 2 20
+E u3
+S
+Q ROLLBACK
+Q SELECT id, v FROM se_ro ORDER BY id
+# === 区間内の DECLARE
+Q CREATE TABLE se_dc (id int PRIMARY KEY, v int)
+P ins5 INSERT INTO se_dc VALUES ($1, $2)
+P dcl DECLARE cur CURSOR FOR SELECT id FROM se_dc
+B w1 ins5 1 10
+E w1
+B w2 dcl
+E w2
+S
+Q ROLLBACK
+Q SELECT id, v FROM se_dc ORDER BY id

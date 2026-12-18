@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 拡張クエリの Sync 区間（Idle で最初の書き込み Execute から Sync まで）を暗黙トランザクションで実行するようにした（Issue #4321・WIRE-11 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)）。**挙動の変更**: 区間内の失敗で先に成功した書き込みも rollback され、書き込みは Sync まで他接続に見えず、Sync で commit する。区間内の `BEGIN` は明示 Tx へ昇格し `COMMIT`・`ROLLBACK` は区間を確定・破棄する。公開 API に `EngineCore::sync_section_starts_with`・`begin_sync_section_transaction`、`SessionTransaction::is_sync_section_active`・`take_implicit_expired` を追加した。
 - 復元・昇格の後で OID の払い出しが停止中のまま起動したとき、`wire-server`（サーバーの全構成・`replica` サブコマンド）が標準エラーへ固定文言の警告を 1 行出すようにした（Issue #4459。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D4 の「実装記録（#4459）」）。公開 API に `EngineCore::oid_allocation_suspended` を追加した。**挙動の変更**: プライマリの起動で出ていた「object identifier assignment skipped: allocation is suspended」の行は廃止し、上の警告に置き換えた。
 - 共有の `public` のオブジェクトの OID の払い出し方式が無い構成のため、`wire-server` は起動時（プライマリ・レプリカ）に「system catalog stays disabled」の警告を 1 回出すようにした。`EngineCore::system_catalog_availability` を追加した（Issue #4384。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D4 の「実装記録（#4384）」）。
 - 起動時に、OID 台帳の結線より前に作られたオブジェクトとその従属物へ OID を冪等に付与するようにした（Issue #4380。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D4 の「実装記録（#4380）」）。`wire-server` はプライマリの起動で、初期ロールのブートストラップの後・listen の前に 1 回だけ実行し、付与が起動の commit と標準エラーの 1 行（件数だけ）として現れる。読み取りレプリカ・停止中は何もしない。公開 API に `EngineCore::assign_missing_object_identifiers`・`OidBackfillSummary`・`OidBackfillError` を追加した。

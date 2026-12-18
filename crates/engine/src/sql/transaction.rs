@@ -14,6 +14,8 @@
 //! 暗黙トランザクション（Issue #1175・WIRE-16）: 書き込みが最後以外にある複数文メッセージは、wire 層が
 //! [`SessionTransaction::begin_implicit`] で全体を 1 つの Tx にして原子的に実行する。起源（`TxnOrigin`）が
 //! `Implicit` の `Active` は、`ROLLBACK` を発行できないためエラー・上限超過で `Failed` ではなく `Idle` へ戻る。
+//! 拡張クエリの Sync 区間（Issue #4321）は範囲 `SyncSection` の暗黙 Tx で、メッセージをまたぐ。区間内の
+//! `COMMIT`／`ROLLBACK` は区間を確定／破棄し、`BEGIN` は writer を保持したまま明示 Tx へ昇格する。
 //!
 //! 読み取り源（Issue #1179・#2403）は [`SessionTransaction::read_source`] が選ぶ。未 commit の変更が
 //! 無い間は確定状態（キャッシュ利用可）、変更を持つ間（[`SessionTransaction::dirty_tables`] が非空）は
@@ -503,15 +505,23 @@ pub enum TransactionStatus {
 
 /// `Active` なトランザクションの起源（Issue #1175）。`Explicit` はクライアントの
 /// `BEGIN` で始まり、エラーで `Failed` へ遷移して `ROLLBACK` を待つ。`Implicit` は
-/// `BEGIN` を含まない複数文メッセージを原子的に実行するために wire 層が
-/// [`SessionTransaction::begin_implicit`] で開始するもので、メッセージの中で必ず
-/// 終了する（成功なら [`SessionTransaction::commit_implicit`]、エラーなら
-/// [`SessionTransaction::fail`] 等が `Idle` へ戻す）。クライアントが発行していない
+/// `BEGIN` を含まない複数文メッセージ、または拡張クエリの Sync 区間を原子的に実行するために
+/// wire 層が開始するもの（範囲は [`ImplicitScope`]）。成功なら [`SessionTransaction::commit_implicit`]、
+/// エラーなら [`SessionTransaction::fail`] 等が `Idle` へ戻す。クライアントが発行していない
 /// `ROLLBACK` を待つ `Failed` に接続が固まることは無い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxnOrigin {
     Explicit,
     Implicit,
+}
+
+/// 暗黙 Tx の範囲。`Message` は 1 メッセージ内で閉じる複数文、`SyncSection` は拡張クエリの
+/// Sync 区間（最初の書き込み Execute から Sync まで。Issue #4321）。`SyncSection` だけが
+/// 区間内の `COMMIT`／`ROLLBACK`／`BEGIN`（明示 Tx への昇格）を受理する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImplicitScope {
+    Message,
+    SyncSection,
 }
 
 /// Tx 内で登録済みの `operation_id` の登録順ログと照合用集合（Issue #1944）。
@@ -690,6 +700,8 @@ struct PendingMatviewEnqueue<'e> {
 /// `read_snapshot` より先に置いて permit の解放を遅らせない。
 struct ActiveTxn<'e> {
     origin: TxnOrigin,
+    /// `origin == Implicit` のときの範囲（明示 Tx では `Message` 固定で意味を持たない）。
+    scope: ImplicitScope,
     /// アクセスモード（SQL-38・Issue #1932）。`ReadOnly` は writer を取らず、書き込み系の文を
     /// `25006` で拒否する判定（Issue #1934。`core.rs` の許可リスト）に使う。
     access_mode: TxnAccessMode,
@@ -998,6 +1010,14 @@ enum TxnState<'e> {
     },
 }
 
+/// Sync 区間 Tx の writer 待機方針（行ロック句に由来。`core/row_lock_exec.rs` と同じ分岐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionWriterWait {
+    Block,
+    NoWait,
+    SkipLocked,
+}
+
 /// 持続時間・文数の上限超過時のエラー文言（`54000`）。
 const LIMIT_EXCEEDED_MESSAGE: &str = "transaction exceeded duration or statement limit";
 
@@ -1130,6 +1150,8 @@ pub struct SessionTransaction<'e> {
     last_cursor_motion: Option<u64>,
     /// 実行中の文の OID 先取りの分類（`None` は文脈なしで、writer 取得時に常に先取りする）。
     oid_prefetch_class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
+    /// 暗黙 Tx が [`Self::release_if_expired`] で破棄されたことの印（[`Self::take_implicit_expired`]）。
+    implicit_expired: bool,
 }
 
 impl<'e> SessionTransaction<'e> {
@@ -1148,6 +1170,7 @@ impl<'e> SessionTransaction<'e> {
             next_cursor_id: 0,
             last_cursor_motion: None,
             oid_prefetch_class: None,
+            implicit_expired: false,
         }
     }
 
@@ -1276,9 +1299,12 @@ impl<'e> SessionTransaction<'e> {
         access_mode: TxnAccessMode,
         isolation_level: Option<RequestedIsolationLevel>,
     ) -> Result<(), SqlSurfaceError> {
-        // 暗黙トランザクションはメッセージ内で完結する。明示 `BEGIN` が届くのは
-        // 呼び出し側の不変条件違反（制御文を含むメッセージは暗黙にならない）なので、
-        // 暗黙の `Active` は abort して `Idle` へ戻し、内部エラーで拒否する。
+        // Sync 区間の暗黙 Tx は `BEGIN` で明示 Tx へ昇格する。
+        if self.is_sync_section_active() {
+            return self.promote_sync_section(isolation_level, access_mode);
+        }
+        // メッセージ内で完結する暗黙 Tx に `BEGIN` が届くのは呼び出し側の不変条件違反なので、
+        // abort して `Idle` へ戻し、内部エラーで拒否する。
         if self.abort_if_implicit() {
             return Err(internal_error());
         }
@@ -1356,6 +1382,72 @@ impl<'e> SessionTransaction<'e> {
             None,
             WriterAcquire::Try,
         )
+    }
+
+    /// Sync 区間の暗黙 Tx（Issue #4321）を開始する。`Idle` からだけ遷移し、`section_session`
+    /// （区間の最初の Execute 時点の写し）を巻き戻し先 `session_at_begin` として持つ。
+    ///
+    /// - 戻り値: `Ok(true)` は開始、`Ok(false)` は `skip_locked` で writer を取れず Tx を作らなかった。
+    /// - エラー: `Idle` 以外は `XX000`、writer の待機上限超過は `55P03`（明示 Tx と同じ契約）。
+    pub(crate) fn begin_sync_section(
+        &mut self,
+        storage: &'e crate::storage::Storage,
+        section_session: &SessionState,
+        wait: SectionWriterWait,
+    ) -> Result<bool, SqlSurfaceError> {
+        if !matches!(self.state, TxnState::Idle) {
+            return Err(internal_error());
+        }
+        let acquire = match wait {
+            SectionWriterWait::Block => WriterAcquire::Wait,
+            SectionWriterWait::NoWait => WriterAcquire::NoWait,
+            SectionWriterWait::SkipLocked => WriterAcquire::Try,
+        };
+        self.implicit_expired = false;
+        let started = self.begin_with_origin(
+            storage,
+            section_session,
+            TxnOrigin::Implicit,
+            TxnAccessMode::ReadWrite,
+            None,
+            acquire,
+        )?;
+        if started {
+            if let TxnState::Active(active) = &mut self.state {
+                active.scope = ImplicitScope::SyncSection;
+            }
+        }
+        Ok(started)
+    }
+
+    /// Sync 区間の暗黙 `Active` なら true。
+    pub fn is_sync_section_active(&self) -> bool {
+        matches!(
+            &self.state,
+            TxnState::Active(a) if a.origin == TxnOrigin::Implicit && a.scope == ImplicitScope::SyncSection
+        )
+    }
+
+    /// 区間 Tx を明示 Tx へ昇格する（`BEGIN`）。writer は保持したまま。開始時に permit を持った状態で
+    /// スナップショットを開いているため、登録簿への登録が無くても他者の commit は挟まらない。
+    /// `READ ONLY` の指定は昇格後の書き込みを `25006` にする（PG17 と同じ。writer は commit まで保持する）。
+    fn promote_sync_section(
+        &mut self,
+        isolation_level: Option<RequestedIsolationLevel>,
+        access_mode: TxnAccessMode,
+    ) -> Result<(), SqlSurfaceError> {
+        if let TxnState::Active(active) = &mut self.state {
+            active.origin = TxnOrigin::Explicit;
+            active.scope = ImplicitScope::Message;
+            active.isolation_level = isolation_level;
+            active.access_mode = access_mode;
+        }
+        Ok(())
+    }
+
+    /// [`Self::release_if_expired`] が暗黙 Tx を破棄していたら true を 1 回だけ返す。
+    pub fn take_implicit_expired(&mut self) -> bool {
+        std::mem::take(&mut self.implicit_expired)
     }
 
     /// 暗黙トランザクションの commit（Issue #1175）。最後の文の実行に成功した
@@ -1553,6 +1645,7 @@ impl<'e> SessionTransaction<'e> {
                 self.generation = next_generation;
                 self.state = TxnState::Active(Box::new(ActiveTxn {
                     origin,
+                    scope: ImplicitScope::Message,
                     access_mode,
                     isolation_level,
                     writer: write_txn,
@@ -1609,6 +1702,10 @@ impl<'e> SessionTransaction<'e> {
     /// - commit 自体が失敗した場合は、PostgreSQL と同じくロールバック扱いとし、
     ///   `session` を `BEGIN` 時点の状態へ復元してから `Idle` へ戻る。
     pub fn commit(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
+        // 区間内の `COMMIT` は区間 Tx を確定する（`Idle` へ戻る）。
+        if self.is_sync_section_active() {
+            return self.commit_implicit(session);
+        }
         if self.abort_if_implicit() {
             return Err(internal_error());
         }
@@ -1692,6 +1789,16 @@ impl<'e> SessionTransaction<'e> {
     /// `SessionState`（`SET search_mode`・`CREATE FUNCTION` 等）を復元する。
     /// `Idle` からの `ROLLBACK` は `25P01`。
     pub fn rollback(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
+        // 区間内の `ROLLBACK` は区間 Tx を破棄して区間開始時点へ戻す。
+        if let TxnState::Active(active) = &self.state {
+            if active.origin == TxnOrigin::Implicit && active.scope == ImplicitScope::SyncSection {
+                if let TxnState::Active(active) = std::mem::replace(&mut self.state, TxnState::Idle)
+                {
+                    *session = active.session_at_begin;
+                }
+                return Ok(());
+            }
+        }
         if self.abort_if_implicit() {
             return Err(internal_error());
         }
@@ -3524,9 +3631,10 @@ impl<'e> SessionTransaction<'e> {
         if !expired {
             return false;
         }
-        // 暗黙トランザクションはメッセージをまたがないため通常は到達しない。
-        // 防御として abort して `Idle` へ戻す（`Failed` にはしない）。
+        // 暗黙 Tx は `Failed` にせず abort して `Idle` へ戻す。Sync 区間の Tx はメッセージをまたぐため、
+        // 破棄したことを印に残し、wire 層が次の要求で `54000` として報告する。
         if self.abort_if_implicit() {
+            self.implicit_expired = true;
             return true;
         }
         if let TxnState::Active(active) | TxnState::FailedRecoverable(active) =
@@ -5525,5 +5633,128 @@ mod tests {
         assert!(!txn.has_guarded_ddl());
         txn.begin(&storage, &session).unwrap();
         assert!(!txn.has_guarded_ddl());
+    }
+
+    fn section_txn(
+        storage: &crate::storage::Storage,
+        limits: TransactionLimits,
+    ) -> (SessionTransaction<'_>, SessionState) {
+        let mut txn = SessionTransaction::new(limits);
+        let session = SessionState::default();
+        assert!(txn
+            .begin_sync_section(storage, &session, SectionWriterWait::Block)
+            .expect("begin section"));
+        (txn, session)
+    }
+
+    /// 区間 Tx は `Idle` からだけ始まり、writer を保持し、`Message` の範囲では受理しない制御文を受理する。
+    #[test]
+    fn sync_section_begin_commit_and_rollback() {
+        let (storage, _g) = open_test_storage("txn-4321-basic");
+        let (mut txn, mut session) = section_txn(&storage, TransactionLimits::default());
+        assert!(txn.is_sync_section_active() && txn.is_implicit_active());
+        assert!(txn.write_txn().is_some(), "writer is held from the start");
+        // 二重開始は `XX000`（状態は変えない）。
+        let again = txn.begin_sync_section(&storage, &session, SectionWriterWait::Block);
+        assert!(matches!(again, Err(SqlSurfaceError::Internal { .. })));
+        assert!(txn.is_sync_section_active());
+        txn.commit(&mut session).expect("COMMIT in section");
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+
+        // ROLLBACK は区間開始時点のセッションへ戻る。
+        let (mut txn, mut session) = section_txn(&storage, TransactionLimits::default());
+        txn.rollback(&mut session).expect("ROLLBACK in section");
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+        assert!(txn.write_txn().is_none());
+    }
+
+    /// `BEGIN` は writer を保持したまま明示 Tx へ昇格し、`READ ONLY` は昇格後の書き込みを禁じるだけで区間を保つ。
+    #[test]
+    fn sync_section_begin_promotes_keeping_the_writer() {
+        let (storage, _g) = open_test_storage("txn-4321-promote");
+        let (mut txn, session) = section_txn(&storage, TransactionLimits::default());
+        txn.begin_with_modes(&storage, &session, TxnAccessMode::ReadWrite, None)
+            .expect("promote");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
+        assert!(!txn.is_implicit_active() && !txn.is_sync_section_active());
+        assert!(txn.write_txn().is_some(), "writer survives promotion");
+        let mut session = session;
+        txn.commit(&mut session).expect("explicit commit");
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+
+        let (mut txn, session) = section_txn(&storage, TransactionLimits::default());
+        txn.begin_with_modes(&storage, &session, TxnAccessMode::ReadOnly, None)
+            .expect("promote read only");
+        assert_eq!(txn.access_mode(), Some(TxnAccessMode::ReadOnly));
+        assert!(txn.write_txn().is_some());
+    }
+
+    /// `Message` の範囲の暗黙 Tx は従来どおり `BEGIN`・`COMMIT`・`ROLLBACK` を `XX000` で拒否する。
+    #[test]
+    fn message_scope_implicit_still_rejects_control_statements() {
+        let (storage, _g) = open_test_storage("txn-4321-message");
+        let session = SessionState::default();
+        for which in 0..3 {
+            let mut txn = SessionTransaction::new(TransactionLimits::default());
+            let mut s = session.clone();
+            txn.begin_implicit(&storage, &session).expect("implicit");
+            let err = match which {
+                0 => txn
+                    .begin_with_modes(&storage, &session, TxnAccessMode::ReadWrite, None)
+                    .expect_err("begin"),
+                1 => txn.commit(&mut s).expect_err("commit"),
+                _ => txn.rollback(&mut s).expect_err("rollback"),
+            };
+            assert!(matches!(err, SqlSurfaceError::Internal { .. }), "{which}");
+            assert_eq!(txn.status(), TransactionStatus::Idle);
+        }
+    }
+
+    /// 持続時間の上限を過ぎた区間 Tx は `Idle` へ戻り、期限切れの印が 1 回だけ立つ。印は次の開始で下りる。
+    #[test]
+    fn sync_section_expiry_sets_a_one_shot_mark() {
+        let (storage, _g) = open_test_storage("txn-4321-expired");
+        let limits = TransactionLimits {
+            max_duration: Duration::from_millis(1),
+            ..TransactionLimits::default()
+        };
+        let (mut txn, session) = section_txn(&storage, limits);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(txn.release_if_expired());
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+        assert!(txn.write_txn().is_none(), "writer released");
+        assert!(txn.take_implicit_expired());
+        assert!(!txn.take_implicit_expired());
+
+        assert!(txn
+            .begin_sync_section(&storage, &session, SectionWriterWait::Block)
+            .expect("begin"));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(txn.release_if_expired());
+        txn.begin_sync_section(&storage, &session, SectionWriterWait::Block)
+            .expect("begin again");
+        assert!(!txn.take_implicit_expired(), "mark cleared on begin");
+    }
+
+    /// 区間 Tx の `SKIP LOCKED` は他者が writer を保持していれば Tx を作らず、`NOWAIT` は `55P03`。
+    #[test]
+    fn sync_section_honors_row_lock_wait_policies() {
+        let (mut storage, _g) = open_test_storage("txn-4321-wait");
+        storage.set_write_lock_wait(Duration::from_secs(5));
+        let session = SessionState::default();
+        let holder = storage.begin_write_txn().expect("holder");
+        let mut txn = SessionTransaction::new(TransactionLimits::default());
+        assert!(!txn
+            .begin_sync_section(&storage, &session, SectionWriterWait::SkipLocked)
+            .expect("skip locked"));
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+        let err = txn
+            .begin_sync_section(&storage, &session, SectionWriterWait::NoWait)
+            .expect_err("nowait");
+        assert!(matches!(err, SqlSurfaceError::LockNotAvailable));
+        drop(holder);
+        assert!(txn
+            .begin_sync_section(&storage, &session, SectionWriterWait::NoWait)
+            .expect("after release"));
     }
 }

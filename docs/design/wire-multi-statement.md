@@ -224,7 +224,7 @@ SQL-31（`BEGIN`/`COMMIT`/`ROLLBACK`）・RECOVER-12（複数文単位の
 - 暗黙トランザクション内での表・索引・VIEW・SEQUENCE・SCHEMA・型以外の DDL（表・索引は #3313、VIEW・SEQUENCE・SCHEMA・型は #3315 で対応済み。他種別は #3316・#3311 が積む。`explicit-transaction.md` D5。それまでは現行の `0A000`）（`CREATE [OR REPLACE] FUNCTION` は Issue #2882 で対応済み。`udf-catalog.md`。COPY は Issue #1773 で対応済み。ファイル形 `INSERT` と書き込み済みテーブルの読み取りは
   #1179・#1353 の成果を自動的に引き継いで受理済み）。`BEGIN` より前の書き込みを明示ブロックへ昇格させる PostgreSQL の
   意味論（`INSERT; BEGIN; ...`）、lexer でのコメント・二重引用符識別子・ドル引用・
-  E 文字列の受理、拡張クエリプロトコルでの暗黙トランザクション（Sync 単位）も対象外（設計は `wire-extended-query-bind-execute-sync.md` の「Sync 区間の暗黙トランザクション」節・#4320、受け皿 #4321。現状の固定は `crates/wire-server/tests/wire_proto/wire11_idle_sync_autocommit.rs`）。
+  E 文字列の受理、簡易クエリでの昇格は対象外のまま。拡張クエリプロトコルの Sync 単位の暗黙トランザクションは #4321 で実装済み（`wire-extended-query-bind-execute-sync.md` の「実装記録（#4321）」節。固定は `crates/wire-server/tests/wire_proto/wire11_idle_sync_implicit_txn.rs`）。
 
 ## COPY の文単位化（Issue #1175）
 

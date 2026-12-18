@@ -5322,6 +5322,66 @@ impl EngineCore {
         txn.begin_implicit(&self.storage, session)
     }
 
+    /// Sync 区間の暗黙 Tx で最初の書き込み Execute が区間 Tx を開始してよい文か（Issue #4321）。
+    ///
+    /// DML と行ロック句つき `SELECT` だけを真とする。Tx 内で受理されるか静的に決められない DDL・
+    /// 一時表向け・分割実行 DML・`COPY` などは偽（単独の自動コミットで実行し、区間の原子性の外）。
+    pub fn sync_section_starts_with(parsed: &ParsedSql) -> bool {
+        // 永続側へ振り分けた文（`public.` 修飾・一時表の存在による包み）は中身で判定する。
+        // 一時側へ振り分けた文は区間 Tx に載せない。
+        let parsed = match parsed {
+            ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            ParsedSql::SessionRouted(_) => return false,
+            other => other,
+        };
+        if is_partitioned_write(parsed) {
+            return false;
+        }
+        matches!(
+            parsed,
+            ParsedSql::Insert(_)
+                | ParsedSql::InsertSelect(_)
+                | ParsedSql::DataModifyingCte(_)
+                | ParsedSql::ViewInsert(_)
+                | ParsedSql::ViewDelete(_)
+                | ParsedSql::ViewUpdate(_)
+                | ParsedSql::Truncate(_)
+                | ParsedSql::Delete(_)
+                | ParsedSql::Update(_)
+                | ParsedSql::UpdateFrom(_)
+                | ParsedSql::DeleteUsing(_)
+                | ParsedSql::Merge(_)
+                | ParsedSql::LockingSelect(_)
+        )
+    }
+
+    /// Sync 区間の暗黙 Tx を開始する。`section_session` は区間の最初の Execute 時点の写しで、
+    /// 失敗時の巻き戻し先になる。`Ok(false)` は `SKIP LOCKED` で writer を取れず Tx を作らなかった
+    /// （呼び出し側はその文を単独の自動コミットへ回す）。
+    pub fn begin_sync_section_transaction<'e>(
+        &'e self,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        section_session: &crate::sql::mode::SessionState,
+        parsed: &ParsedSql,
+    ) -> Result<bool, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::row_lock::WriterWait;
+        use crate::sql::transaction::SectionWriterWait;
+        // 永続側の包みは外して行ロック句の待機方針を取る。
+        let parsed = match parsed {
+            ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            other => other,
+        };
+        let wait = match parsed {
+            ParsedSql::LockingSelect(l) => match l.locking().writer_wait() {
+                WriterWait::Block => SectionWriterWait::Block,
+                WriterWait::NoWait => SectionWriterWait::NoWait,
+                WriterWait::SkipLocked => SectionWriterWait::SkipLocked,
+            },
+            _ => SectionWriterWait::Block,
+        };
+        txn.begin_sync_section(&self.storage, section_session, wait)
+    }
+
     /// [`Self::begin_implicit_transaction`] の複数文版。writer を取得する前に `stmts` の行ロック句を
     /// 構文だけで走査し、行ロック句の待機方針（`RowLockingSyntax`）を暗黙 Tx の開始へ反映する
     /// （SQL-38・Issue #2230・#2231。受理範囲と規則の詳細は spec 側を参照）。
@@ -13362,6 +13422,21 @@ impl EngineCore {
             TransactionStatus::InTransaction => {
                 // Issue #1129: 分割実行（`PARTITIONED` 付き `UPDATE`／`DELETE`・`CANCEL`）は
                 // 黙って原子実行へ切り替えず `25001` で拒否する（トランザクションは `Failed`）。
+                // Sync 区間の暗黙 Tx の中の `WITHOUT HOLD` の `DECLARE` は、PG17 と同じく
+                // トランザクションブロック外として `25P01` で拒否し、区間全体を rollback する
+                // （fail-closed）。`WITH HOLD` は区間 Tx 内で宣言し、Sync の commit 後へ持ち越す。
+                if txn.is_sync_section_active()
+                    && matches!(
+                        parsed.peel_session_route(),
+                        ParsedSql::Cursor(crate::sql::cursor::CursorStatement::Declare {
+                            hold: false,
+                            ..
+                        })
+                    )
+                {
+                    txn.fail();
+                    return Err(crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction);
+                }
                 if is_partitioned_write(parsed) {
                     txn.fail();
                     return Err(

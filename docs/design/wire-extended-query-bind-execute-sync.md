@@ -3,7 +3,7 @@
 ## ステータス
 
 Implemented（本 Issue の範囲。`$n` パラメータ束縛・型 OID 推論は
-WIRE-12・#935、暗黙トランザクションブロックは設計記録済み（#4320。「Sync 区間の暗黙トランザクション」節）・未実装で実装は #4321・RECOVER-12・SQL-31。
+WIRE-12・#935、Sync 区間の暗黙トランザクションは実装済み（#4321。「実装記録（#4321）」節。設計は #4320・RECOVER-12・SQL-31）。
 ReadyForQuery の状態バイト（#943・WIRE-19）は PR #1041 レビュー指摘対応で
 Sync（`extended_query::handle_sync`）へ結線済み）。結果 format
 code のバイナリエンコード（WIRE-14・#936・PR #998）は本 Issue でマージ後に
@@ -311,7 +311,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 
 - Tx の境界の差は、PG17 が Sync を暗黙 Tx の区切りとして扱う（区間が 1 つの Tx で、最初のエラーで全体が巻き戻る。区間内の `COMMIT` はその Tx を確定する）のに対し、本実装は Execute ごとに自動コミットすることから生じる。
 - この表の「差」の行はいずれも受け皿がある。現状の固定は #4319、設計は下の「Sync 区間の暗黙トランザクション」節（#4320）、実装は #4321。
-- 現状の固定: `crates/wire-server/tests/wire_proto/wire11_idle_sync_autocommit.rs`（(a)・(c) の形。`tracked: #4321`）。#4321 が挙動を変えるときに更新する。
+- 現状の固定（#4321 の前）だった `wire11_idle_sync_autocommit.rs` は、#4321 で `wire11_idle_sync_implicit_txn.rs` へ改め、新しい挙動を固定した。上表は #4321 の前の実測で、再照合は「実装記録（#4321）」節。
 - SQLSTATE は全形で一致した（`23505`・`22012`・`42601`・`42P01`・`08P01`・`22P02`）。写像の差は出ていない。
 - `COMMIT` の可否は本実装が Tx の外の `COMMIT` を `25P01` で拒むことによる（簡易クエリでも同じ）。
 - 未照合: portal の寿命（Sync を越える保持・失効）。明示 Tx の中の Sync の扱い。
@@ -344,7 +344,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | 項目 | 内容 | 区分 |
 | ---- | ---- | ---- |
 | 開始点と writer | 区間 Tx は区間で最初の書き込み Execute で始める。書き込みは DML・ロック句・`COPY FROM`・Tx 内で受理される DDL・`CREATE FUNCTION` で、分類は `classify_statement` の `Write` に合わせる。既存の `TxnOrigin::Implicit`（開始時に writer を取る。#2401）をそのまま使う。読み取りだけの区間は Tx も writer も持たない。最初の書き込みより前の読み取りは今の自動コミットの読み取り（1 メッセージ 1 つの点）のまま。PG17 の READ COMMITTED も文ごとにスナップショットを取るため、見える結果は同じ | 決定 |
-| `SessionState` の写し | 最初の Execute の時点で写しを取り、区間が失敗したら戻す。書き込みより前の `SET` も PG17 と同じく巻き戻る。簡易クエリの `run_implicit_transaction` と同じ考え方 | 決定 |
+| `SessionState` の写し | 区間 Tx の開始の直前に写しを取り、区間が失敗したらそこへ戻す。Tx の開始前に自動コミットされた `SET`・DDL・`CREATE FUNCTION` は戻さない（永続側の状態と食い違わせないため。PG17 では書き込みより前の `SET` も巻き戻る意図的な差）。簡易クエリの `run_implicit_transaction` と同じ考え方 | 決定 |
 | 上限 | `TransactionLimits` の値をそのまま使う。持続時間は区間 Tx の開始（最初の書き込み）から数える。writer の保持は明示 Tx と同じく `max_duration` 以下。超過は `54000`・既存の固定英語で、区間全体を rollback する | 決定 |
 | 生存印 | wire 層（`ExtendedQueryState`）は「この区間で Tx を開始した」ことを覚える。次の要求（Execute に限らず Sync を含む）で印があるのに `is_implicit_active()` が偽なら、区間全体が rollback 済みとして ErrorResponse（期限切れは `54000`、それ以外は `XX000`）を返し `ignore_till_sync` を立てる。Sync では ErrorResponse の後に `ReadyForQuery('I')` を返し、エラーなしの `I` で rollback を隠さない。簡易クエリの「各文の後に `is_implicit_active` を確かめる」と同じ防御。印は次の時点で解除する。Sync の終了時（commit 後・失敗後とも）。区間が `BEGIN` で明示 Tx に昇格した時点。区間内の `COMMIT`・`ROLLBACK` の完了時（昇格の有無によらない）。wire 層が ErrorResponse を返して区間 Tx を rollback した時点（文のエラー・Parse／Bind の失敗・`0A000`・`25001` など、`ignore_till_sync` を立てる `fail` の経路）。報告済みの rollback では印が残らないので、続く Sync は追加の ErrorResponse を返さず `ReadyForQuery('I')` で後始末する。印が検査で効くのは、エラーを報告しないまま区間 Tx が消えた場合（期限切れの `release_if_expired` など）だけになる。印を engine 側（明示 Tx の `expired` と同形）に置くか wire 側に置くかは #4321・#4322 が選ぶ。不変条件は固定 | 決定（置き場は実装で選ぶ） |
 | 切断 | Sync を待つ間の切断は `SessionTransaction` の drop で abort し、writer を解放する | 決定 |
@@ -404,6 +404,41 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | 台帳・crash 耐性 | #4324 |
 | テナント境界・`55P03` の情報量 | #4325 |
 
+## 実装記録（#4321）
+
+### 実装の形
+
+| 項目 | 内容 |
+| ---- | ---- |
+| engine | `ActiveTxn` に範囲 `ImplicitScope { Message, SyncSection }` を追加。`begin_sync_section`（`EngineCore::begin_sync_section_transaction`）は区間の最初の Execute 時点の写しを `session_at_begin` に持つ。`SyncSection` だけが `COMMIT`（確定）・`ROLLBACK`（区間開始時点へ戻す）・`BEGIN`（writer を保持したまま明示 Tx へ昇格）を受理する。`Message` の範囲は従来どおり `XX000` |
+| 期限切れの印 | `release_if_expired` が暗黙 Tx を破棄したとき engine の `implicit_expired` を立て、`take_implicit_expired` が 1 回だけ真を返す。区間の印本体は wire の `ExtendedQueryState::section`（`tx_started`） |
+| 開始点 | `EngineCore::sync_section_starts_with`。DML・行ロック句つき `SELECT` だけが区間 Tx を開始する。`SKIP LOCKED` で writer を取れなければ Tx を作らず単独の自動コミット（空結果の契約） |
+| Sync | `handle_sync` は `ResponseBoundaryGuard` と `execute_with_emergency_registration` の内側で `commit_implicit` を 1 回行い、`await_sync_commit` の後に portal を整理して `ReadyForQuery` を書く（状態バイトは commit の後） |
+| 失敗 | `ignore_till_sync` を立てた失敗は区間 Tx を abort し、セッションを区間開始時点へ戻す（Tx 開始後のみ）。Tx が報告なしに失われた場合は次の要求で `54000`（期限切れ）または `XX000` を返し、同期回復へ入る |
+| 簡易クエリ | 区間 Tx が生きている間の 'Q' は `0A000` で区間全体を rollback し `ReadyForQuery('I')` |
+
+### PG17 の再照合
+
+`scripts/pg17_compare.sh scripts/pg17_compare/extended_sync`（イメージ `postgres:17.11`）。段階 1 の 5 シナリオは全て一致（`SAME`）。追加した `section_extras.scn`（区間先頭の `COMMIT`・`ROLLBACK`、区間内の `ROLLBACK`、書き込みの後の `BEGIN READ ONLY`、区間内の `DECLARE`）の結果:
+
+| 形 | 結果 |
+| -- | ---- |
+| 区間内の `ROLLBACK`（Tx が生きている） | 一致 |
+| 書き込みの後の `BEGIN READ ONLY` | 一致（昇格後の書き込みは `25006`。writer は commit まで保持） |
+| 区間内の `DECLARE`（`WITHOUT HOLD`） | 一致（`25P01` で区間全体を rollback）。`WITH HOLD` は区間 Tx 内で宣言し Sync の commit 後へ持ち越す |
+| 区間先頭の `COMMIT`・`ROLLBACK`（Tx の外） | 差。PG17 は警告つきで完了し、本実装は `25P01`（簡易クエリでも同じ既存の契約） |
+
+### 意図的な差・暫定
+
+- Tx の外の `COMMIT`・`ROLLBACK` の `25P01`（上表。受け皿 #3672）。
+- DDL・一時表向けの文・分割実行 DML・`COPY` は区間 Tx を開始せず、単独の自動コミットで実行する（暫定。区間の原子性の外）。区間 Tx が始まった後に来た場合は Tx 内の既存の扱い（拒否は `0A000`・`25001`）で区間全体を rollback する。受理を広げるのは #3533。生きている区間 Tx の中の `COPY` は Tx に積む。
+- 区間より前に自動コミットで実行された `SET` は、区間 Tx の開始前なら失敗でも戻らない（Tx 開始後の `SET` は戻る）。
+- 上限の適用・期限切れ・切断の wire テストの固定は #4322、commit 失敗の固定と fault-injection の注入点は #4323、台帳と crash は #4324、越境と `55P03` の情報量は #4325。
+
+### テスト
+
+`wire_proto/wire11_idle_sync_implicit_txn.rs`（巻き戻し・Flush の可視性・`BEGIN` 昇格・区間内 `COMMIT`／`ROLLBACK`・自分の書き込みの読み取り・portal の破棄・'Q' の拒否）、`tests/wire4321_sync_section_writer.rs`（writer の保持範囲・失敗での解放・期限切れの報告）、engine の `sql::transaction` の単体テスト。
+
 ## スコープ外・申し送り
 
 - （実装済み: Issue #1171）`$n` の束縛と `ParameterDescription` の型 OID 推論
@@ -411,8 +446,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
   binary は text 系スロットのみ受理し（UTF-8 バイト恒等）、それ以外は `0A000`
   （詳細は `docs/design/wire-extended-query-param-binding.md`）。
 - 暗黙トランザクションブロック（Sync までの複数 Execute を 1 トランザクショ
-  ンにまとめる挙動。#4321・RECOVER-12・SQL-31）。PG17 の実測は「PG17 との差
-  （Sync 単位の暗黙 Tx）」節。現状の固定は #4319、設計は「Sync 区間の暗黙トランザクション」節（#4320）、実装は #4321。
+  ンにまとめる挙動）は #4321 で実装済み（「実装記録（#4321）」節）。
 - CancelRequest。
 - パラメータ付きクエリを含む実クライアント（psycopg 3／node pg／psql）での
   拡張プロトコル層 B 検証は #935 以降。パラメータなしのシナリオは本 Issue
