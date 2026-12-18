@@ -915,9 +915,18 @@ pub(crate) fn resolve_order_keys(
     Ok(resolved)
 }
 
+/// 集合全体 `ORDER BY` のキー列型の比較クラス。`TIMESTAMPTZ` は時点で比べるためここだけで受け、
+/// 共有の [`cmp_class`]（JOIN・ビュー・再帰 CTE 等）の受理は広げない。
+fn set_order_cmp_class(ty: &ColumnType) -> Option<CmpClass> {
+    match ty {
+        ColumnType::TimestampTz => Some(CmpClass::TimestampTz),
+        other => cmp_class(Some(other)),
+    }
+}
+
 /// 集合全体 `ORDER BY` の実行計画を行を読まずに作る（Issue #3267・SQL-29 (c) ポインタ）。
 /// キーを解決（構文・束縛の誤りは先に `42703`／`42702`／`42P10`）したあと、キー列の型から比較
-/// クラスを決める。比較できない型（`TIMESTAMPTZ`・`CHAR(n)`・`JSON`・配列・`VECTOR` 等）と、
+/// クラスを決める。比較できない型（`CHAR(n)`・`JSON`・配列・`VECTOR` 等）と、
 /// 非バイト列順の照合を持つ列を含む表がある場合の `TEXT` キーは `0A000` で拒否する（照合を
 /// 運ばずにバイト列順で黙って比べる fail-open を作らない。`core.rs` の
 /// `check_buffered_view_collations` と同じ保守的な表単位の判定）。Execute（[`prepare`]）・
@@ -943,7 +952,7 @@ pub(crate) fn plan_set_order_by(
             ColumnMeta::Id => cmp_class(None),
             ColumnMeta::AliasedId { .. } => cmp_class(Some(&crate::sql::exec::ALIASED_ID_TYPE)),
             ColumnMeta::Scalar { ty, .. } | ColumnMeta::Computed { ty: Some(ty), .. } => {
-                cmp_class(Some(ty))
+                set_order_cmp_class(ty)
             }
             ColumnMeta::Computed { ty: None, .. } | ColumnMeta::Record { .. } => None,
         }
@@ -2337,6 +2346,30 @@ mod tests {
             let err = plan_set_order_by(&schemas, &tree, &[meta], &[ord_key(1, false)])
                 .expect_err("unsortable");
             assert_eq!(err.wire_code(), "0A000");
+        }
+    }
+
+    /// `TIMESTAMPTZ` のキーは時点クラスで受理される（`Scalar`・`Computed` とも）。
+    #[test]
+    fn plan_set_order_by_accepts_timestamptz_key() {
+        let schemas = HashMap::new();
+        let tree = text_branch("a");
+        for meta in [
+            ColumnMeta::Scalar {
+                name: "t".to_string(),
+                ty: ColumnType::TimestampTz,
+            },
+            ColumnMeta::Computed {
+                name: "t".to_string(),
+                ty: Some(ColumnType::TimestampTz),
+            },
+        ] {
+            let plans = plan_set_order_by(&schemas, &tree, &[meta], &[ord_key(1, false)])
+                .expect("timestamptz key");
+            assert!(matches!(
+                plans[0].class,
+                OrderClass::Scalar(CmpClass::TimestampTz)
+            ));
         }
     }
 
