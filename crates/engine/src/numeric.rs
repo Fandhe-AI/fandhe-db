@@ -807,7 +807,7 @@ fn rem_wide(a: &Decimal, b: &Decimal) -> Result<Decimal, DecimalArithError> {
     let wide = U256::mul_wide(a.unscaled.unsigned_abs(), factor.unsigned_abs());
     let (_, r) = wide
         .divmod_u128(b.unscaled.unsigned_abs())
-        .ok_or(DecimalArithError::DivisionByZero)?;
+        .ok_or(DecimalArithError::OutOfRange)?;
     let r = i128::try_from(r).map_err(|_| DecimalArithError::OutOfRange)?;
     let v = if a.unscaled < 0 { -r } else { r };
     Decimal::from_parts(v, b.scale).map_err(oor)

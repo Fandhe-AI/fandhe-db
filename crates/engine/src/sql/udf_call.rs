@@ -7566,7 +7566,7 @@ fn bind_expr_any_inner(
             let rem_schema = env.schema;
             let cmp_rem_other = |e: &Expr| {
                 matches!(e, Expr::Binary { op: BinOp::Rem, .. })
-                    || (matches!(e, Expr::Binary { .. }) && contains_numeric_rem(e, rem_schema))
+                    || contains_numeric_rem(e, rem_schema)
             };
             // 束縛結果が numeric で、小数リテラル由来の剰余（または rem スコープの算術）か。
             let rem_numeric_side = |e: &Expr, b: &BoundExpr| {
