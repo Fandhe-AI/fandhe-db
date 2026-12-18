@@ -595,7 +595,10 @@ fn post_auth_loop<'e, S: WireStream>(
                 } else {
                     txn.fail();
                 }
+                extended.rollback_section(session, txn);
             }
+            // Sync 区間 Tx が報告なしに失われていれば（期限切れなど）ここで ErrorResponse にして同期回復へ入る。
+            extended.report_lost_section(stream, session, txn)?;
             // WIRE-11・Issue #1174: Sync を越えて保持された名前付き portal のうち
             // 所属トランザクションが終わったものを、以降の処理に先立って破棄する。
             extended.purge_expired_portals(txn);
@@ -755,6 +758,21 @@ fn post_auth_loop<'e, S: WireStream>(
                 // 同じ fail-closed 分岐（`0A000`）へ倒す。
                 match (engine, txn.as_mut()) {
                     (Some(engine), Some(txn)) => {
+                        // Sync 区間 Tx が生きている間の簡易クエリは受理しない（fail-closed）。区間全体を
+                        // rollback し、`0A000` と `ReadyForQuery('I')` を返す。
+                        if txn.is_sync_section_active() {
+                            extended.rollback_section(session, txn);
+                            write_error_response(
+                                stream,
+                                ErrorClass::FeatureNotSupported,
+                                "simple query is not supported inside an implicit transaction section",
+                            )?;
+                            write_ready_for_query_synced_io(stream, session, txn)?;
+                            stream.flush()?;
+                            continue;
+                        }
+                        // 区間の写しを持ち越さない（簡易クエリが `BEGIN`／`COMMIT` で状態を変えうる）。
+                        extended.section = None;
                         // SQL-66・Issue #1921: 他セッションの CREATE／DROP FUNCTION を実行前に反映する
                         // （世代が変わっていなければ何もしない）。
                         engine.refresh_session_udfs(ctx, session);
@@ -915,36 +933,17 @@ fn post_auth_loop<'e, S: WireStream>(
                     return Ok(());
                 }
             },
-            b'S' => match engine {
-                Some(_engine) => {
-                    // `engine` が `Some` の間は `txn` も `Some`（他の拡張クエリ
-                    // 分岐と同じ不変条件）。万一片方だけの場合は fail-closed に
-                    // `Idle` を送出する（`TransactionStatus::Idle` は既存の
-                    // 固定 `'I'` 送出と同じ安全側の既定値）。
-                    let txn_status = txn
-                        .as_ref()
-                        .map(|t| t.status())
-                        .unwrap_or(engine::sql::transaction::TransactionStatus::Idle);
-                    let active_generation = txn.as_ref().and_then(|t| t.active_generation());
-                    // Sync の応答末尾 `[ParameterStatus(TimeZone)] ReadyForQuery`（TABLE-33・
-                    // Issue #1575）。`txn` が無い場合は従来どおり通知なしの RFQ のみ。
-                    let ready_frames = match txn.as_mut() {
-                        Some(t) => ready_for_query_frames(session, t),
-                        None => crate::result_encoder::encode_ready_for_query(txn_status).to_vec(),
-                    };
+            b'S' => match (engine, txn.as_mut()) {
+                // 区間 Tx の commit・portal の整理・状態バイトの決定は `handle_sync` が順序を守って行う。
+                (Some(engine), Some(txn)) => {
                     match crate::extended_query::handle_sync(
-                        stream,
-                        extended,
-                        txn_status,
-                        active_generation,
-                        &ready_frames,
-                        txn.as_mut(),
+                        stream, engine, session, extended, txn,
                     )? {
                         crate::extended_query::LoopSignal::Continue => {}
                         crate::extended_query::LoopSignal::Closed => return Ok(()),
                     }
                 }
-                None => {
+                _ => {
                     framing::validate_typed_message_length_prefix(
                         stream,
                         framing::MIN_TYPED_MESSAGE_LEN,
@@ -1037,6 +1036,8 @@ fn post_auth_loop<'e, S: WireStream>(
                 } else {
                     txn.fail();
                 }
+                // 失敗した区間 Tx は abort 済み。セッションを区間開始時点へ戻す。
+                extended.rollback_section(session, txn);
             }
         }
     }

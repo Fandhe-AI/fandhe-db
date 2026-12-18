@@ -855,31 +855,41 @@ fn wire_suspended_portal_resume_without_revoke_returns_remaining_rows() {
     }
 }
 
-/// commit 済みの書き込み文（`INSERT ... RETURNING`）の中断保持分も、USAGE の取り消しの後は `42501` で拒否し、
-/// commit 済みであることを detail（`state=may_be_committed`）で示す。
+/// Idle の `INSERT ... RETURNING` を中断した portal は Sync 区間の暗黙 Tx（writer 保持）の中にあり、別セッションの
+/// `REVOKE` は Sync の commit まで待たされる（Issue #4321）。Sync で portal は破棄され、`REVOKE` は commit の後に
+/// 反映されて以後の書き込みは `42501` になる。
 // intentional: docs/design/schema-tenant-namespace.md
 // 根拠の節: 判定の時点（Issue #3561）
 #[test]
-fn wire_suspended_write_portal_resume_is_rejected_with_may_be_committed() {
+fn wire_suspended_write_portal_holds_the_writer_until_sync() {
     let (addr, _guard, core) = serve("wire-resume-write", false);
     let sql = "INSERT INTO s.t (id, name) VALUES (10, 'a'), (11, 'b') RETURNING id";
     let mut a = suspend_portal(addr, &core, false, sql);
     let mut owner = bound_session(OWNER, true);
-    setup(
-        &core,
-        OBSERVER_TENANT,
-        &mut owner,
-        "REVOKE USAGE ON SCHEMA s FROM alice",
-    );
-    send_length_prefixed_message(&mut a, b'E', &execute_body("p", 0));
+    std::thread::scope(|scope| {
+        let revoke = scope.spawn(|| {
+            setup(
+                &core,
+                OBSERVER_TENANT,
+                &mut owner,
+                "REVOKE USAGE ON SCHEMA s FROM alice",
+            );
+        });
+        // REVOKE が writer を待っている間に Sync で commit する。
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!revoke.is_finished(), "REVOKE must wait for the section");
+        send_length_prefixed_message(&mut a, b'S', &[]);
+        let replies = read_until_ready(&mut a);
+        assert_eq!(kinds(&replies).last().copied(), Some(b'Z'));
+        revoke.join().expect("revoke completes after the commit");
+    });
+    // 以後の書き込みは USAGE の取り消しで拒否される。
+    send_length_prefixed_message(&mut a, b'P', &parse_body("st2", sql, 0));
+    send_bind_named_portal_no_sync(&mut a, "p2", "st2");
+    send_length_prefixed_message(&mut a, b'E', &execute_body("p2", 0));
     send_length_prefixed_message(&mut a, b'S', &[]);
     let replies = read_until_ready(&mut a);
-    expect_error_at("write resume", &replies, b"EZ", "42501");
-    let (_, body) = &replies[0];
-    assert!(
-        field(body, b'D').contains("may_be_committed"),
-        "detail marks committed"
-    );
+    expect_error_at("write after revoke", &replies, b"1EZ", "42501");
 }
 
 /// 行数上限で中断した portal の続きの Execute は、参照先のビューが作り直された後に権限を付け直しても

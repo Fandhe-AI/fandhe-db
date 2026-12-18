@@ -4254,3 +4254,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計記録: `lateral-derived-table.md` の「未保護の経路」を固定したテスト名と結果へ書き換え。保護の欠けは見つからず、本番コードの変更はなし
 - 対象外: 作成時の解決の保存と `ADD COLUMN` の受理・`sql62_lateral_view.rs` の注記の付け替え（#4364）。`sql62_lateral_view.rs` の「結果が不変」アサーションは空集合どうしの比較の可能性があるが本 Issue では補強しない（#4364 の受入基準の確認に合わせて扱う）
 - 依存・`unsafe`・CI・本番コードの変更: なし
+
+## Issue #4321: Idle 中の拡張クエリの Sync 区間を暗黙トランザクションで実行（WIRE-11・RECOVER-5・RECOVER-6・RECOVER-12・SQL-31・SQL-46 のポインタ。親 #3672）
+
+- 変更: engine に範囲 `ImplicitScope::SyncSection` の暗黙 Tx（開始・`COMMIT`・`ROLLBACK`・`BEGIN` での明示 Tx への昇格・期限切れの印）と `EngineCore::sync_section_starts_with`・`begin_sync_section_transaction` を追加。wire は `ExtendedQueryState::section` を持ち、Idle の最初の書き込み Execute で区間 Tx を開始、Sync で commit（`handle_sync` の順序・緊急応答の登録・同期レプリケーションの確認）、失敗・失われた区間・'Q' で rollback する
+- テスト: `wire11_idle_sync_autocommit.rs` を `wire11_idle_sync_implicit_txn.rs` へ改め新しい挙動へ更新（`tracked: #4321` を外した）。`wire4321_sync_section_writer.rs` を追加。PG17 の照合に `section_extras.scn` を追加（段階 1 の 5 シナリオは全て一致）。設計どおりの変化として、`wire11_bind_execute_sync.rs` の Execute 後処理失敗のテストと `wire_schema_usage_extended.rs` の中断した書き込み portal のテストを区間の挙動へ更新した
+- 暫定・差: DDL などは区間 Tx を開始しない。Tx の外の `COMMIT`・`ROLLBACK` は `25P01` のまま。詳細は `wire-extended-query-bind-execute-sync.md` の「実装記録（#4321）」節
+- 対象外: 上限・期限切れ・切断の固定 #4322、commit 失敗・緊急応答の固定 #4323、台帳・crash #4324、3 テナントの越境・`55P03` の情報量 #4325、自動コミットでしか受理されない文の受理拡大 #3533
+- 依存・`unsafe`・CI の変更: なし

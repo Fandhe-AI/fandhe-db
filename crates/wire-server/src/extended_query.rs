@@ -1242,6 +1242,15 @@ impl PortalStore {
     }
 }
 
+/// Idle 中の Sync 区間の状態（Issue #4321・WIRE-11）。区間の最初の Execute で作り、Sync・昇格・
+/// 区間内の `COMMIT`／`ROLLBACK`・失敗の巻き戻しで破棄する。
+pub(crate) struct SyncSection {
+    /// 区間の最初の Execute 時点の `SessionState`。区間 Tx の失敗時の巻き戻し先。
+    session_snapshot: SessionState,
+    /// 区間 Tx（暗黙 Tx）を開始済みか。真なのに Tx が無ければ、報告なしに失われたとみなす（生存印）。
+    tx_started: bool,
+}
+
 /// 接続単位の拡張クエリプロトコル状態（`handshake` の接続ループが
 /// `SessionState` と並べて所有し、接続終了で破棄——接続間・テナント間で
 /// 共有しない）。
@@ -1260,6 +1269,8 @@ pub(crate) struct ExtendedQueryState {
     /// （Issue #1761）。`handshake::post_auth_loop` が加算し、Sync で 0 へ戻す。
     pub(crate) ignored_copy_bytes: usize,
     pub(crate) ignored_copy_messages: usize,
+    /// Idle 中の Sync 区間（無ければ `None`）。
+    pub(crate) section: Option<SyncSection>,
 }
 
 impl ExtendedQueryState {
@@ -1279,6 +1290,99 @@ impl ExtendedQueryState {
             ignore_till_sync_internal: false,
             ignored_copy_bytes: 0,
             ignored_copy_messages: 0,
+            section: None,
+        }
+    }
+
+    /// 区間 Tx を開始済みの区間を破棄し、Tx の残骸を abort してセッションを区間開始時点へ戻す。
+    /// 失敗（`ignore_till_sync`）・簡易クエリの割り込み・生存印の違反で呼ぶ。Tx 未開始の区間は
+    /// 巻き戻さず破棄だけ行う（自動コミット済みの文を戻さない）。冪等。
+    pub(crate) fn rollback_section(
+        &mut self,
+        session: &mut SessionState,
+        txn: &mut engine::sql::transaction::SessionTransaction<'_>,
+    ) {
+        if let Some(section) = self.section.take() {
+            if section.tx_started {
+                txn.abort_implicit();
+                *session = section.session_snapshot;
+            }
+        }
+    }
+
+    /// 区間内の文が成功した直後の区間の更新（[`SyncSection`] の寿命表）。
+    fn finish_section_statement(
+        &mut self,
+        txn: &engine::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+    ) -> Result<(), engine::sql::allowlist::SqlSurfaceError> {
+        let Some(section) = self.section.as_ref() else {
+            return Ok(());
+        };
+        use engine::sql::transaction::{TransactionStatus, TxnControl};
+        if txn.status() == TransactionStatus::InTransaction && !txn.is_implicit_active() {
+            self.section = None;
+            return Ok(());
+        }
+        if section.tx_started && !txn.is_sync_section_active() {
+            let ends_section = matches!(
+                parsed.peel_session_route(),
+                ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
+                    control: TxnControl::Commit | TxnControl::Rollback,
+                    ..
+                })
+            );
+            if ends_section {
+                self.section = None;
+                return Ok(());
+            }
+            return Err(engine::sql::allowlist::SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// 生存印の検査。区間 Tx を開始済みなのに暗黙 Tx が無ければ（期限切れなど報告なしの abort）、
+    /// 区間を巻き戻したうえで ErrorResponse を返すべき内容（期限切れは `54000`、他は `XX000`）を返す。
+    /// 区間が健全、または未開始なら `None`。
+    fn check_section_alive(
+        &mut self,
+        session: &mut SessionState,
+        txn: &mut engine::sql::transaction::SessionTransaction<'_>,
+    ) -> Option<HandlerError> {
+        let lost = self
+            .section
+            .as_ref()
+            .is_some_and(|s| s.tx_started && !txn.is_sync_section_active());
+        if !lost {
+            return None;
+        }
+        let expired = txn.take_implicit_expired();
+        self.rollback_section(session, txn);
+        Some(if expired {
+            HandlerError::Sql(engine::sql::allowlist::SqlSurfaceError::PayloadTooLarge {
+                detail: SECTION_EXPIRED_MESSAGE.to_string(),
+            })
+        } else {
+            internal_error("implicit transaction section was lost")
+        })
+    }
+
+    /// 要求の受信直後の生存印の検査（`handshake::post_auth_loop` が `release_if_expired` の直後に呼ぶ）。
+    /// 失われていれば ErrorResponse を返し、同期回復（`ignore_till_sync`）へ入る。
+    pub(crate) fn report_lost_section<S: WireStream>(
+        &mut self,
+        stream: &mut S,
+        session: &mut SessionState,
+        txn: &mut engine::sql::transaction::SessionTransaction<'_>,
+    ) -> io::Result<()> {
+        if self.ignore_till_sync {
+            return Ok(());
+        }
+        match self.check_section_alive(session, txn) {
+            Some(err) => respond_error_and_await_sync(stream, &err, self),
+            None => Ok(()),
         }
     }
 
@@ -1311,6 +1415,9 @@ impl ExtendedQueryState {
             .expire_unsent_rows_of_ended_txn(txn.in_transaction_generation(), txn);
     }
 }
+
+/// 区間 Tx が持続時間の上限で破棄されたときの固定文言（`54000`）。
+const SECTION_EXPIRED_MESSAGE: &str = "transaction exceeded duration or statement limit";
 
 /// Parse／Describe／Bind／Execute／Close 共通の分類済みエラー。
 enum HandlerError {
@@ -2549,7 +2656,7 @@ pub(crate) fn handle_execute<'e, S: WireStream>(
         msg.max_rows,
     ) {
         Ok(PortalExecution::Responded) => Ok(LoopSignal::Continue),
-        Ok(PortalExecution::Copy { sql }) => {
+        Ok(PortalExecution::Copy { sql, in_section }) => {
             let result = run_copy_portal(
                 stream,
                 engine,
@@ -2559,6 +2666,7 @@ pub(crate) fn handle_execute<'e, S: WireStream>(
                 state,
                 &msg.portal_name,
                 &sql,
+                in_section,
             );
             // 検証済みの宛先は `COPY` 開始が取り出すが、開始まで進まなかった場合に次の文へ残さない。
             session.clear_copy_target_pin();
@@ -2579,7 +2687,7 @@ enum PortalExecution {
     /// COPY の portal。`copy.rs` の CopyIn／CopyOut は `io::Result` で I/O 失敗を扱い、
     /// 自前で ErrorResponse を書くため、`HandlerError` 経路（二重応答になる）に乗せず
     /// [`handle_execute`] が [`run_copy_portal`] で実行する。portal は `Failed` 済み。
-    Copy { sql: String },
+    Copy { sql: String, in_section: bool },
 }
 
 /// COPY の portal を簡易クエリと同じ入口（`simple_query::run_copy_statement`・
@@ -2599,8 +2707,15 @@ fn run_copy_portal<'e, S: WireStream>(
     state: &mut ExtendedQueryState,
     portal_name: &str,
     sql: &str,
+    in_section: bool,
 ) -> io::Result<LoopSignal> {
-    let step = crate::simple_query::run_copy_statement(
+    // 区間 Tx の中の COPY は中間の文として実行する（commit は Sync）。
+    let role = if in_section {
+        crate::simple_query::StatementRole::ImplicitIntermediate
+    } else {
+        crate::simple_query::StatementRole::Standalone
+    };
+    let step = crate::simple_query::run_copy_statement_as(
         stream,
         engine,
         ctx,
@@ -2608,6 +2723,7 @@ fn run_copy_portal<'e, S: WireStream>(
         txn,
         sql,
         crate::simple_query::Finish::Continue,
+        role,
     )?;
     match step {
         crate::copy::CopyStep::Completed { tag } => {
@@ -2823,6 +2939,28 @@ fn execute_portal<'e, S: WireStream>(
             )
         };
 
+        // Idle の Sync 区間（Issue #4321）。区間の最初の Execute でセッションの写しを取り、最初の書き込みで
+        // 暗黙 Tx（writer 保持）を始める。権限ゲートの読み取りが Tx の開始後の状態を見るよう、ゲートより前に行う。
+        // Tx が無い文（読み取り・自動コミットでしか受理されない文・SKIP LOCKED で取れなかった文）は単独で実行する。
+        if txn.status() == engine::sql::transaction::TransactionStatus::Idle {
+            let section = state.section.get_or_insert_with(|| SyncSection {
+                session_snapshot: session.clone(),
+                tx_started: false,
+            });
+            if EngineCore::sync_section_starts_with(&parsed) {
+                match engine.begin_sync_section_transaction(txn, &section.session_snapshot, &parsed)
+                {
+                    Ok(started) => section.tx_started = started,
+                    Err(e) => {
+                        if let Some(portal) = state.portals.get_mut(portal_name) {
+                            set_state(portal, PortalState::Failed, &mut *txn);
+                        }
+                        return Err(HandlerError::Sql(e));
+                    }
+                }
+            }
+        }
+
         // SQL-40・Issue #1967: 結果を初めて具体化する前に読み取り権限を現在の主体で再検査する（中断保持分の再送も同じゲート）
         // （Bind 後の `REVOKE` や、別 portal の `SET ROLE` を反映する。fail-closed）。準備済み文が
         // 引けない場合も拒否する。未束縛のセッションでは何もしない。
@@ -2897,7 +3035,9 @@ fn execute_portal<'e, S: WireStream>(
                 txn.fail();
                 return Err(HandlerError::Sql(e));
             }
-            return Ok(PortalExecution::Copy { sql });
+            // 区間 Tx が生きていれば COPY はその Tx に積み、commit は Sync が行う。無ければ単独で実行する。
+            let in_section = txn.is_sync_section_active();
+            return Ok(PortalExecution::Copy { sql, in_section });
         }
 
         let was_active_before_execution = txn.is_active();
@@ -3002,6 +3142,12 @@ fn execute_portal<'e, S: WireStream>(
             }
         });
         drop(bound_scope);
+        // 区間の後始末。明示 Tx へ昇格した、または区間内の `COMMIT`／`ROLLBACK` が完了したら区間は終わる。
+        // 区間 Tx が文の成功後に黙って消えていれば、成功を報告せずエラーにする（fail-closed）。
+        let outcome = match outcome {
+            Ok(o) => state.finish_section_statement(txn, &parsed).map(|()| o),
+            err => err,
+        };
         let pending_notices = notices.finish();
         let moved = txn.take_cursor_motion();
         // 同期レプリケーション（Issue #2245）: commit した LSN の確認を、応答を書く前に待つ。取れなければ
@@ -3436,22 +3582,26 @@ fn execute_portal<'e, S: WireStream>(
 
 /// Sync（'S'）を処理する。body は厳密に空（length=4）以外を fail-closed で
 /// 拒否する（フレーム違反であり回復しない。`'X'` と同じ扱い）。
-/// [`ExtendedQueryState::ignore_till_sync`] を解除し、portal を破棄したうえで
-/// （明示トランザクション中は同世代の名前付き portal のみ保持）`ReadyForQuery` を返す
-/// （モジュールドキュメント「エラー後の同期回復」節・「portal のライフサイクル」節参照。
-/// portal の寿命が Sync 境界とトランザクション世代で決まる契約は [`PortalStore::clear_all`]・
-/// [`PortalStore::retain_named_for_generation`] 参照。名前付き prepared statement
-/// 〔[`PreparedStatementStore`]〕はこの対象外のまま Sync を越えて残る）。トランザクション状態機械
-/// （`SessionTransaction`）自体は本関数の対象外で、`handshake::post_auth_loop` が接続単位で
-/// 保持したまま Sync を越えて生き続ける（SQL-31・TASK-221）。
-pub(crate) fn handle_sync<S: WireStream>(
+///
+/// 順序（Issue #4321・WIRE-11。入れ替えてはならない）:
+/// 1. [`ExtendedQueryState::ignore_till_sync`] と COPY の計数を解除する（解除前に区間の失敗の有無を読む）
+/// 2. 区間 Tx が生きていれば、`ResponseBoundaryGuard` と緊急応答の登録の内側で 1 回だけ commit する。
+///    失われていれば ErrorResponse（`54000`／`XX000`）に倒す。commit の失敗は ErrorResponse の後に `I`
+/// 3. commit の後の `status()` で portal を整理する（`status()` は暗黙の `Active` を `InTransaction` に写すため、
+///    commit より前に読んではならない）。明示 Tx 中は同世代の名前付き portal だけ保持する
+/// 4. `ReadyForQuery` を書く
+///
+/// 名前付き prepared statement は対象外で Sync を越えて残る。
+pub(crate) fn handle_sync<'e, S: WireStream>(
     stream: &mut S,
+    engine: &'e EngineCore,
+    session: &mut SessionState,
     state: &mut ExtendedQueryState,
-    txn_status: engine::sql::transaction::TransactionStatus,
-    active_generation: Option<u64>,
-    ready_frames: &[u8],
-    mut txn: Option<&mut engine::sql::transaction::SessionTransaction<'_>>,
+    txn: &mut engine::sql::transaction::SessionTransaction<'e>,
 ) -> io::Result<LoopSignal> {
+    // commit 成功から応答を書き終えるまでを覆う（RECOVER-5 (3)。区間 Tx の commit は Sync が行う）。
+    let _response_boundary = ResponseBoundaryGuard::new();
+
     let _body = match framing::read_length_prefixed_body(stream, 4, 4) {
         Ok(b) => b,
         Err(FrameError::Truncated) => return Ok(LoopSignal::Closed),
@@ -3462,26 +3612,74 @@ pub(crate) fn handle_sync<S: WireStream>(
         }
     };
 
+    let failed = state.ignore_till_sync;
     state.ignore_till_sync = false;
     state.ignore_till_sync_internal = false;
     state.ignored_copy_bytes = 0;
     state.ignored_copy_messages = 0;
+
+    let mut sync_error: Option<HandlerError> = None;
+    if let Some(section) = state.section.take() {
+        if section.tx_started {
+            if failed {
+                // 失敗の片付けは `post_auth_loop` が済ませている。残っていれば防御的に破棄する。
+                txn.abort_implicit();
+                *session = section.session_snapshot;
+            } else if txn.is_sync_section_active() {
+                let committed =
+                    crate::simple_query::execute_with_emergency_registration(stream, || {
+                        txn.commit_implicit(session)
+                            .map(|()| engine::sql::SqlOutcome::Commit)
+                    });
+                match committed {
+                    Ok(_) => {
+                        // 同期レプリケーション（Issue #2245）: commit の確認を応答の前に待つ。
+                        if crate::sync_commit_wait::await_sync_commit(engine, || false).is_err() {
+                            sync_error = Some(HandlerError::PostCommit(Box::new(internal_error(
+                                crate::sync_commit_wait::NOT_CONFIRMED_MESSAGE,
+                            ))));
+                        }
+                    }
+                    Err(e) => sync_error = Some(HandlerError::Sql(e)),
+                }
+            } else {
+                // 報告なしに失われた区間 Tx（期限切れなど）。成功に見せず ErrorResponse で知らせる。
+                state.section = Some(section);
+                sync_error = state.check_section_alive(session, txn);
+            }
+        }
+    }
+    // 区間の外に暗黙 Tx が残るのは不変条件違反。abort して fail-closed に報告する。
+    if txn.is_implicit_active() {
+        txn.abort_implicit();
+        sync_error.get_or_insert_with(|| internal_error("implicit transaction was not closed"));
+    }
+    state.section = None;
+
     // WIRE-11・SQL-31・TASK-221: 明示トランザクション中（`InTransaction` かつ世代確定）は、
     // 同世代で Bind した名前付き portal のみ Sync を越えて保持する。それ以外
     // （`Idle`／`Failed`・世代不明）は全 portal を破棄する（fail-closed）。
-    match (txn_status, active_generation) {
+    match (txn.status(), txn.active_generation()) {
         (engine::sql::transaction::TransactionStatus::InTransaction, Some(generation)) => {
+            let mut sink = Some(&mut *txn);
             state
                 .portals
-                .retain_named_for_generation(generation, &mut txn);
+                .retain_named_for_generation(generation, &mut sink);
         }
-        _ => state.portals.clear_all(&mut txn),
+        _ => {
+            let mut sink = Some(&mut *txn);
+            state.portals.clear_all(&mut sink);
+        }
     }
-    // `txn_status` は `handshake::post_auth_loop` が接続単位で保持する `SessionTransaction::status()` を
-    // そのまま渡す（WIRE-19・SQL-31・TASK-221。BEGIN 後もトランザクションが終了したように
-    // 見せない）。`ready_frames` は呼び出し元が `handshake::ready_for_query_frames` で組み立てた
-    // `[ParameterStatus(TimeZone)] ReadyForQuery`（`txn_status` と同じ `txn` の状態バイトを含む）。
-    stream.write_all(ready_frames)?;
+    if let Some(err) = &sync_error {
+        let body = build_error_response_body(err).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "failed to encode ErrorResponse")
+        })?;
+        stream.write_all(&body)?;
+    }
+    // `[ParameterStatus(TimeZone)] ReadyForQuery`。状態バイトは commit 後の `txn` から決める。
+    let ready_frames = crate::handshake::ready_for_query_frames(session, txn);
+    stream.write_all(&ready_frames)?;
     stream.flush()?;
     Ok(LoopSignal::Continue)
 }

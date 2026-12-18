@@ -1276,14 +1276,12 @@ fn failed_execute_marks_named_portal_failed_and_rejects_reexecute() {
     assert_error_then_recovers(&mut stream, "08P01");
 }
 
-/// 書き込み系文（`RETURNING`
-/// 付き `INSERT`）の commit 成功後、中断バイト上限超過により後処理が失敗した
-/// 場合、`ErrorResponse` に `state=may_be_committed` の `D`（detail）フィールドが
-/// 付き、通常の（commit 前の）失敗とは区別できる（`RECOVER-5` (3)・ERR-5 の
-/// 既存 detail 契約を、panic 経由の緊急応答だけでなく通常の Err 経路にも
-/// 拡張適用したことの確認）。
+/// Idle の `INSERT ... RETURNING` は Sync 区間の暗黙 Tx で実行される（Issue #4321）。Execute の後処理
+/// （中断バイト上限判定）が失敗すると区間全体が rollback され、まだ commit していないため
+/// `state=may_be_committed` は付かず、書き込みも残らない。commit 後の失敗の detail 契約は Sync の
+/// commit に移った（固定は別 Issue）。
 #[test]
-fn post_commit_suspended_bytes_overflow_carries_may_be_committed_detail() {
+fn suspended_bytes_overflow_in_idle_section_rolls_back_without_may_be_committed() {
     // `MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`（16 MiB）に対し、フィラー portal
     // 単体では収まるが、`INSERT ... RETURNING` の結果行を加えると上限を
     // 超える組み合わせを作る（`suspended_portal_bytes_are_accounted_across_
@@ -1349,14 +1347,13 @@ fn post_commit_suspended_bytes_overflow_carries_may_be_committed_detail() {
         "expected 54000 (suspended bytes exceeded), got {text:?}"
     );
     assert!(
-        text.contains("state=may_be_committed"),
-        "post-commit failure must carry the may_be_committed detail: {text:?}"
+        !text.contains("state=may_be_committed"),
+        "the section transaction has not committed yet: {text:?}"
     );
     send_sync(&mut stream);
     assert_ready_for_query(&mut stream);
 
-    // commit は実際に成功しているため、行は見える（後処理失敗であって書き込み
-    // 失敗ではないことの確認）。
+    // 区間全体が rollback されたため、書き込みは残らない。
     send_simple_query(
         &mut stream,
         "SELECT id FROM documents WHERE id = 99999 LIMIT 1",
@@ -1368,8 +1365,8 @@ fn post_commit_suspended_bytes_overflow_carries_may_be_committed_detail() {
         "expected RowDescription, got {kind} body={:?}",
         String::from_utf8_lossy(&dbg_body)
     );
-    let _row = read_data_row(&mut stream);
-    let _tag = read_command_complete(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'C', "no row: the section was rolled back");
     read_ready_for_query(&mut stream);
 }
 
