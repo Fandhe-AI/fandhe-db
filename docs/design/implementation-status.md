@@ -4156,3 +4156,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `core/oid_ledger_dependent_tests.rs`（作成・ALTER・改名・削除・CASCADE・失敗・巻き戻し・R1・一時表・停止中・カタログ `0A000`。`tracked: #3345, #3346`）・`catalog/oid_ddl/tests.rs`・`catalog/oid_ledger/tests.rs`。既存の台帳テストは従属物の行の分だけ期待値を更新した
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: 導入前のオブジェクト（#4380）・共有 `public` の従属物（#4384）・UNIQUE・PK の索引の OID と `pg_depend`（#3346）・3 テナントの越境（#4383）
+
+## Issue #4380 既存 DB のオブジェクトへ起動時に OID を冪等に付与する
+
+- 台帳の結線より前に作られたオブジェクト（SCHEMA 配下の 6 種別・UDF・ロール・トリガ・ポリシー・従属物）へ、`EngineCore::assign_missing_object_identifiers` が OID を後付けする。wire-server の起動手順（プライマリのみ・bootstrap の後・listen の前）から呼び、失敗したら起動を拒否する。呼び出し位置・付与順・失敗の扱いは `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4380）」
+- 本体は `catalog/oid_backfill.rs`（発見・並べ替え・batch・故障注入）と `oid_ddl::backfill_object_in_txn`（既存の行を変えない後付け。従属物の差分計算は `sync_table_dependents_in_txn` と共通化）。表のスキーマを書き込みの有無を問わず読む `table_schema_any_identity_in_src` を足した
+- テスト: `core/oid_ledger_backfill_tests.rs`（全種別・冪等と再起動・部分状態・テナントの組み合わせ・各段階の中断・レプリカ・読み取りの文・停止中と下限・枯渇・カタログ `0A000`〔`tracked: #3345, #3346`〕・付与後の DDL）・`catalog/oid_backfill/tests.rs`
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 共有 `public` の表・ビュー等と従属物（#4384）・SCHEMA 自体の OID（受け皿の Issue なし。オーナー判断が必要）・停止中のまま起動したときの警告の本格対応（#4459。本変更は skip の 1 行だけ）・3 テナントの越境（#4383）

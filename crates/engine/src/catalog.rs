@@ -84,6 +84,7 @@ pub(crate) mod trigger;
 pub(crate) mod relation_revision;
 // OID 台帳の正引き・逆引き表（Issue #4374。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4）。
 pub(crate) mod oid_alloc;
+pub(crate) mod oid_backfill;
 pub(crate) mod oid_ddl;
 pub mod oid_floor;
 pub(crate) mod oid_ledger;
@@ -13827,6 +13828,28 @@ pub(crate) fn require_table_schema_write_any_identity_impl(
     drop(guard);
     let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
     decode_schema_with_resolver_impl(table_name, &bytes, &mut resolve, require_live)
+}
+
+/// 表のスキーマを、書き込みの有無を問わない入力源から読む（複数アクション `ALTER TABLE` の中間状態も許す）。
+/// OID 台帳の後付けが従属物の鍵を導くために使う。表が無ければ `TableNotFound`。
+pub(crate) fn table_schema_any_identity_in_src(
+    src: &impl crate::storage::read_source::ReadSource,
+    table_name: &str,
+) -> Result<TableSchema> {
+    let table = match src.open_table(CATALOG_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Err(CatalogError::TableNotFound(table_name.to_string()))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let guard = table
+        .get(table_name)?
+        .ok_or_else(|| CatalogError::TableNotFound(table_name.to_string()))?;
+    let bytes = guard.value().to_vec();
+    drop(guard);
+    let mut resolve = |name: &str| get_enum_type_in_read_txn(src, name);
+    decode_schema_with_resolver_impl(table_name, &bytes, &mut resolve, false)
 }
 
 /// 検証済みのスキーマを同じ write txn で [`CATALOG_TABLE`] へ書き戻す（`validate_schema` →

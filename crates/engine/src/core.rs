@@ -132,6 +132,8 @@ mod cte_join_budget_tests;
 #[cfg(test)]
 mod deferred_writer_tests;
 #[cfg(test)]
+mod oid_ledger_backfill_tests;
+#[cfg(test)]
 mod oid_ledger_ddl_tests;
 #[cfg(test)]
 mod oid_ledger_dependent_tests;
@@ -290,6 +292,10 @@ pub use login_role::{
     BootstrapEntry, BootstrapEntryKind, BootstrapError, BootstrapPrivileges, BootstrapReport,
     BootstrapUser, LoginLookupError, LoginRoleCredentials, UsersFileRoleBinding,
 };
+// 既存 DB のオブジェクトへ起動時に OID を後付けする入口（Issue #4380）。
+mod oid_backfill;
+pub use crate::catalog::oid_backfill::OidBackfillSummary;
+pub use oid_backfill::OidBackfillError;
 // `LANGUAGE sql|plpgsql` 関数の呼び出し位置の実行（SQL-67 (5)・Issue #2218）。
 mod routine_call;
 // `CREATE FUNCTION ... LANGUAGE plpgsql` の定義時検証（Issue #2217・SQL-67 (3)）。

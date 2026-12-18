@@ -3397,6 +3397,36 @@ fn run_server(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    // Issue #4380: 台帳の結線より前に作られたオブジェクトへ OID を後付けする（冪等）。初期ロールを作る
+    // ブートストラップの後、listen の前に 1 回だけ走る。読み取りレプリカは書かない（複製で届く）。
+    // 失敗したら listen せず起動を拒否する（fail-closed）。出力は件数だけで、テナント・OID を含まない。
+    if replica_opts.is_none() {
+        match core.assign_missing_object_identifiers() {
+            Ok(summary) if summary.suspended => engine::log_stderr!(
+                "wire-server: object identifier assignment skipped: allocation is suspended"
+            ),
+            Ok(summary) => {
+                if summary.assigned > 0 {
+                    engine::log_stderr!(
+                        "wire-server: assigned {} object identifier(s) to existing objects",
+                        summary.assigned
+                    );
+                }
+                if summary.skipped_tenants > 0 {
+                    engine::log_stderr!(
+                        "wire-server: object identifier assignment skipped {} tenant(s)",
+                        summary.skipped_tenants
+                    );
+                }
+            }
+            Err(_) => {
+                engine::log_stderr!(
+                    "wire-server: failed to assign object identifiers to existing objects"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if auth_method == wire_server::auth::AuthMethod::ScramSha256 {
         match store.ensure_scram_ready(&core) {
             Ok(warnings) => {
