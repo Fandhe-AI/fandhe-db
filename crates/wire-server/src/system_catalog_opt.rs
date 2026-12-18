@@ -11,6 +11,8 @@ use engine::core::EngineCore;
 pub fn system_catalog_startup_warning(core: &EngineCore) -> Option<&'static str> {
     match core.system_catalog_availability() {
         SystemCatalogAvailability::Disabled { .. } => Some(DISABLED_WARNING),
+        // 将来の variant は、有効化の手順が整うまで警告側（fail-closed）に倒す。
+        _ => Some(DISABLED_WARNING),
     }
 }
 

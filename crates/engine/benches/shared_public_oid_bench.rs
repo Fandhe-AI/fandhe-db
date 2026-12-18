@@ -62,18 +62,18 @@ fn draw(s: &mut u64) -> u64 {
     }
 }
 
-fn case_a(db: &Database, p: usize) -> Duration {
+/// `iter` 回目の計測。鍵は反復ごとに重ならず、毎回すべて新規の付与（上書きを含まない）になる。
+fn case_a(db: &Database, p: usize, iter: usize) -> Duration {
     let start = Instant::now();
     let w = db.begin_write().expect("w");
     {
         let mut f = w.open_table(FWD).expect("f");
         let mut r = w.open_table(REV).expect("r");
-        for i in 0..p {
+        for i in iter * p..(iter + 1) * p {
             let key = format!("tenant-a\0public\0t{i}");
-            f.insert(key.as_bytes(), 2_000_000_000 + i as u64)
-                .expect("ins");
-            r.insert(2_000_000_000 + i as u64, key.as_bytes())
-                .expect("ins");
+            let oid = 2_000_000_000 + i as u64;
+            assert!(f.insert(key.as_bytes(), oid).expect("ins").is_none());
+            assert!(r.insert(oid, key.as_bytes()).expect("ins").is_none());
         }
     }
     w.commit().expect("c");
@@ -99,7 +99,16 @@ fn fill(db: &Database, state: &mut (u64, u64), target: u64) {
     }
 }
 
+/// 予約表を空にして作り直す。各計測を同じ初期状態（予約 0 行）から始めるため。
+fn reset_reserved(db: &Database) {
+    let w = db.begin_write().expect("w");
+    w.delete_table(RESERVED).expect("delete");
+    w.open_table(RESERVED).expect("create");
+    w.commit().expect("c");
+}
+
 fn case_d(db: &Database, m: usize) -> Vec<Duration> {
+    reset_reserved(db);
     let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ m as u64;
     (0..ITERS)
         .map(|_| {
@@ -116,13 +125,15 @@ fn case_d(db: &Database, m: usize) -> Vec<Duration> {
                     let mut chosen = None;
                     for _ in 0..K {
                         let c = draw(&mut seed);
-                        if pool.get(c).expect("get").is_none() {
+                        // 占有（POOL）にも既存の予約にも無い値だけを採る（上書きで新規付与に見せない）。
+                        if pool.get(c).expect("get").is_none() && res.get(c).expect("get").is_none()
+                        {
                             chosen = Some(c);
                             break;
                         }
                     }
                     if let Some(c) = chosen {
-                        res.insert(c, b"r".as_slice()).expect("ins");
+                        assert!(res.insert(c, b"r".as_slice()).expect("ins").is_none());
                         got += 1;
                     }
                 }
@@ -168,7 +179,7 @@ fn main() {
     // (A) 案 a
     for p in [0usize, 64, 1024] {
         let db = Database::create(work.join(format!("a{p}.redb"))).expect("create");
-        let mut v: Vec<Duration> = (0..10).map(|_| case_a(&db, p)).collect();
+        let mut v: Vec<Duration> = (0..10).map(|i| case_a(&db, p, i)).collect();
         report(
             &format!("(A) catch-up grant commit P={p} (writes={})", p * 2),
             &mut v,

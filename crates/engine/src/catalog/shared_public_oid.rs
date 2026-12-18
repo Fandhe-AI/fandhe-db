@@ -41,6 +41,7 @@ pub(crate) const fn system_catalog_may_enable() -> bool {
 
 /// カタログの可用性（起動時の警告・運用の照会用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SystemCatalogAvailability {
     /// 無効。`reason` は英語の固定文言で、テナント・OID・件数を含まない。
     Disabled { reason: &'static str },
