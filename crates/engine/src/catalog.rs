@@ -88,6 +88,7 @@ pub(crate) mod oid_backfill;
 pub(crate) mod oid_ddl;
 pub mod oid_floor;
 pub(crate) mod oid_ledger;
+pub mod shared_public_oid;
 // ロール・メンバーシップ・ログイン名対応表と ACL のカタログ（SQL-39・SQL-40 のポインタ、Issue #1961。設計記録:
 // `docs/design/role-privilege-model.md`）。利用側のうち CREATE／DROP ROLE（#1962）は結線済みで、GRANT #1965・
 // 検査ゲート #1966 ほかが入るまでは crate 内の呼び出し元がテストと relation のライフサイクル掃除だけのため、dead_code を許可する。

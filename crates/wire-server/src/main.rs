@@ -3397,6 +3397,11 @@ fn run_server(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    // Issue #4384: 共有の `public` の OID の払い出し方式が無い構成ではカタログを有効にしない。
+    // 判定は構成だけで決まるため、プライマリ・レプリカの両方で listen の前に 1 回だけ警告する。
+    if let Some(w) = wire_server::system_catalog_opt::system_catalog_startup_warning(&core) {
+        engine::log_stderr!("{w}");
+    }
     // Issue #4380: 台帳の結線より前に作られたオブジェクトへ OID を後付けする（冪等）。初期ロールを作る
     // ブートストラップの後、listen の前に 1 回だけ走る。読み取りレプリカは書かない（複製で届く）。
     // 失敗したら listen せず起動を拒否する（fail-closed）。出力は件数だけで、テナント・OID を含まない。
