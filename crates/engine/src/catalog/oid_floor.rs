@@ -9,6 +9,10 @@
 //! 表が無ければ「停止していない・下限は範囲の先頭」。変更ログの対象外で、増分・PITR・レプリカの適用は
 //! 印を消さない。不正な行は `Corrupt` として払い出しも管理経路も拒否する（fail-closed）。
 //!
+//! 下限の値だけは別表 `oid_floor_carried`（変更ログの対象）で運ぶ。変更ログの有効化の直後に、状態の下限が
+//! 運ぶ値を上回っていれば公開する（単調・冪等）。昇格・復元の印を付ける保守 commit が運ばれた値を
+//! 下限へ取り込む。停止の印は運ばず、再開は引き続き管理経路が行う（Issue #4460）。
+//!
 //! 管理経路は運用者専用で、`EngineCore`・SQL・NoSQL からは届かない。
 
 use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition, TableHandle as _};
@@ -26,6 +30,12 @@ const KEY: &str = "state";
 const VERSION: u8 = 1;
 const ROW_LEN: usize = 1 + 1 + 4;
 const RANGE_END: u32 = TENANT_OID_MAX + 1;
+
+/// 変更ログで運ぶ下限の表の名前。
+pub(crate) const OID_FLOOR_CARRIED_NAME: &str = "oid_floor_carried";
+const CARRIED_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new(OID_FLOOR_CARRIED_NAME);
+const CARRIED_KEY: &str = "floor";
+const CARRIED_LEN: usize = 1 + 4;
 
 /// 払い出しを止めているときの固定文言。スコープ・値・他テナントの情報を含めない。
 pub(crate) const OID_ALLOC_SUSPENDED: &str =
@@ -131,14 +141,89 @@ pub(crate) fn write_state_in_txn(
     Ok(())
 }
 
-/// 復元・昇格の保守 commit の中で印を付ける（下限は既存値を保つ）。既存の行が壊れていれば拒否する。
+fn encode_carried(floor: u32) -> [u8; CARRIED_LEN] {
+    let mut out = [0u8; CARRIED_LEN];
+    out[0] = VERSION;
+    out[1..].copy_from_slice(&floor.to_le_bytes());
+    out
+}
+
+/// 版・長さ・範囲を検証する。
+fn decode_carried(bytes: &[u8]) -> Result<u32, StorageError> {
+    if bytes.len() != CARRIED_LEN || bytes.first() != Some(&VERSION) {
+        return Err(corrupt());
+    }
+    let raw: [u8; 4] = bytes
+        .get(1..)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(corrupt)?;
+    let floor = u32::from_le_bytes(raw);
+    if !(TENANT_OID_MIN..=RANGE_END).contains(&floor) {
+        return Err(corrupt());
+    }
+    Ok(floor)
+}
+
+/// 変更ログで運ばれた下限を読む（表・行が無ければ範囲の先頭）。壊れていれば `Err`。
+pub(crate) fn read_carried_in_read(read: &redb::ReadTransaction) -> Result<u32, StorageError> {
+    match read.open_table(CARRIED_TABLE) {
+        Ok(t) => match t.get(CARRIED_KEY)? {
+            Some(v) => decode_carried(v.value()),
+            None => Ok(TENANT_OID_MIN),
+        },
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(TENANT_OID_MIN),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 書き込み txn の中で運ばれた下限を読む（表・行が無ければ範囲の先頭）。
+pub(crate) fn read_carried_in_txn(txn: &redb::WriteTransaction) -> Result<u32, StorageError> {
+    if !table_exists(txn, OID_FLOOR_CARRIED_NAME)? {
+        return Ok(TENANT_OID_MIN);
+    }
+    // 許可（clippy::disallowed_methods）: 読むだけで、存在を確かめてから開く。
+    #[allow(clippy::disallowed_methods)]
+    let t = txn.open_table(CARRIED_TABLE)?;
+    let floor = match t.get(CARRIED_KEY)? {
+        Some(v) => decode_carried(v.value())?,
+        None => TENANT_OID_MIN,
+    };
+    Ok(floor)
+}
+
+/// 状態の下限が運ばれた値を上回るとき、記録される commit で運ぶ値を引き上げる（単調・冪等）。
+/// 変更ログの有効化の直後に呼ぶ。上回らなければ何も書かない。壊れた行は `Err`（fail-closed）。
+pub(crate) fn publish_floor(storage: &crate::storage::Storage) -> Result<(), StorageError> {
+    use crate::storage::change_log::CaptureWriteTxn as _;
+    {
+        let read = storage.db().begin_read()?;
+        if read_state_in_read(&read)?.floor <= read_carried_in_read(&read)? {
+            return Ok(());
+        }
+    }
+    let txn = storage.begin_write_txn()?;
+    let local = read_state_in_txn(&txn)?.floor;
+    if local <= read_carried_in_txn(&txn)? {
+        txn.abort()?;
+        return Ok(());
+    }
+    {
+        let mut t = txn.open_table_logged(CARRIED_TABLE)?;
+        t.insert(CARRIED_KEY, encode_carried(local).as_slice())?;
+    }
+    crate::recovery::commit_boundary::commit_cleanup(storage, txn)
+}
+
+/// 復元・昇格の保守 commit の中で印を付ける。下限は既存値と運ばれた値の大きい方にする。
+/// 既存の行が壊れていれば拒否する。
 pub(crate) fn mark_suspended_in_txn(txn: &redb::WriteTransaction) -> Result<(), StorageError> {
     let cur = read_state_in_txn(txn)?;
+    let carried = read_carried_in_txn(txn)?;
     write_state_in_txn(
         txn,
         FloorState {
             suspended: true,
-            ..cur
+            floor: cur.floor.max(carried),
         },
     )
 }
@@ -180,7 +265,7 @@ pub struct OidFloorStatus {
     pub suspended: bool,
     /// 現在の下限。
     pub floor: u32,
-    /// 与えられる下限の最小値（現在の下限と全スコープの先取りの上限の大きい方）。
+    /// 与えられる下限の最小値（現在の下限・運ばれた下限・全スコープの先取りの上限の最大）。
     pub minimum: u32,
 }
 

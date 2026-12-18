@@ -296,6 +296,7 @@ const NOT_SCHEMA_TABLES: &[&str] = &[
     "change_log_meta",
     "restore_generation",
     "oid_floor_state",
+    "oid_floor_carried",
 ];
 
 /// DDL の対象ではない動的な表の名前接頭辞（行ストア・索引の物理表現）。

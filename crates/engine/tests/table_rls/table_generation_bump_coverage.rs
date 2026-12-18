@@ -41,8 +41,8 @@ const COMMIT_BOUNDARY_MODULE_FILE: &str = "recovery/commit_boundary.rs";
 const ALLOWLIST: &[(&str, u32)] = &[
     // `Storage::put`／`Storage::put_batch`（上の doc 参照）。別ファイルの redb `Database` へ書き出す
     // `export_snapshot` の commit は commit_boundary を通らず、本一覧の対象外。
-    ("storage.rs", 1651),
-    ("storage.rs", 1685),
+    ("storage.rs", 1655),
+    ("storage.rs", 1689),
     // Issue #3067: `Storage::enable_change_log` が DB 識別子の永続化に使う保守 commit
     // （`commit_boundary::commit_maintenance`）。書き込むのは `change_log_meta` 表だけで、`CATALOG_TABLE`・
     // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
@@ -50,7 +50,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3091: `Storage::apply_unarchived_limit` が未アーカイブ量の数え値の数え直しを書く保守 commit。
     // 書き込むのは変更ログのメタ表（数え値）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1350),
+    ("storage.rs", 1354),
     // Issue #3067: `storage/change_log.rs` のテスト内の commit 入口（`commit_result`・`commit_maint`）。
     // 変更ログの `change_log` 表・メタ表と任意の試験用 redb 表だけを書くテスト fixture で、
     // `user_rows/{table_name}` を経由しないため対象外。
@@ -64,22 +64,22 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3132: `Storage::promote_replica` の保守 commit（レプリカ昇格）。書き込むのは timeline 分岐に伴う
     // `change_log_meta`・`change_log` 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない。表データを変えず capture 対象外）。
-    ("storage/change_log/promote.rs", 129),
+    ("storage/change_log/promote.rs", 130),
     // Issue #2448（復元の世代番号。RECOVER-17）: `Storage::advance_restore_generation` の保守 commit。
     // 書き込むのは `restore_generation` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
     ("storage/restore_generation.rs", 171),
     // Issue #4382（OID の払い出しの下限）: `Storage::set_oid_floor` の保守 commit。書き込むのは
     // `oid_floor_state` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。
-    ("storage/oid_floor_admin.rs", 63),
+    ("storage/oid_floor_admin.rs", 67),
     // Issue #2174（レプリカの適用ループ。RECOVER-15）: `Storage::apply_replicated_records` の保守 commit。
     // 適用するのはプライマリが commit したレコード本体（表の物理的な差分）で、`CATALOG_TABLE` 内の
     // テーブル世代もプライマリ側のバンプ結果が同じレコードに含まれて複製される。レプリカ側で
     // 独自にバンプするとプライマリとの世代が食い違うため、ここでは呼ばない（`user_rows/{table}` の変更は
     // 必ず同じレコードの世代更新を伴う。伴わない場合の検出はプライマリ側の本テストが担う）。
     ("storage/change_log/replica_apply.rs", 213),
-    ("storage/change_log.rs", 1975),
-    ("storage/change_log.rs", 1983),
+    ("storage/change_log.rs", 1976),
+    ("storage/change_log.rs", 1984),
     ("recovery/panic_hook.rs", 376),
     ("txn.rs", 203),
     ("txn.rs", 340),
@@ -127,6 +127,10 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
     // `commit_cleanup` で、キャッシュの世代（`cache_generation`）も進めない。
     ("catalog/oid_alloc.rs", 354),
+    // Issue #4460: `catalog/oid_floor.rs` の `publish_floor` の commit。書き込むのは下限の運搬の表
+    // （`oid_floor_carried`）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
+    // （バンプ対象の表が構造的に存在しない）。`commit_cleanup` で、キャッシュの世代も進めない。
+    ("catalog/oid_floor.rs", 214),
     // Issue #4380: `catalog/oid_backfill/tests.rs`・`core/oid_ledger_backfill_tests.rs` の試験の commit 入口と
     // `catalog/oid_backfill.rs` の後付けの commit。書き込むのは OID 台帳と払い出し状態の表だけで、
     // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
