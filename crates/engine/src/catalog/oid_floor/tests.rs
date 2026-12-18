@@ -167,6 +167,10 @@ fn the_state_table_is_outside_the_change_log() {
     assert!(crate::storage::change_log::is_excluded_table(
         OID_FLOOR_STATE_NAME
     ));
+    // 下限の値だけは別表で運ぶ（Issue #4460）。
+    assert!(!crate::storage::change_log::is_excluded_table(
+        OID_FLOOR_CARRIED_NAME
+    ));
     // 台帳の 3 表は変更ログで運ばれる（バックアップ・PITR・レプリカで復元元と一致する）。
     for name in [
         OID_LEDGER_SCOPE_NAME,
@@ -460,3 +464,5 @@ fn allocation_suspended_reports_a_corrupt_state_as_an_error() {
         Err(OidFloorError::Storage(_))
     ));
 }
+
+mod carry;

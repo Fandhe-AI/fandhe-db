@@ -1320,6 +1320,10 @@ impl Storage {
                     .and_then(|_| {
                         crate::catalog::materialized::migration::migrate_matview_generations(self)
                     })
+                    .and_then(|_| {
+                        // 払い出しの下限を変更ログで運ぶ（レプリカ昇格・復元で引き継ぐ。Issue #4460）。
+                        crate::catalog::oid_floor::publish_floor(self)
+                    })
                 {
                     self.change_log = None;
                     return Err(e);

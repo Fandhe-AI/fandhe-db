@@ -7,8 +7,9 @@ use redb::ReadableDatabase as _;
 
 use super::{Storage, StorageError};
 use crate::catalog::oid_floor::{
-    check_floor_range, max_ceiling_in_read, max_ceiling_in_txn, read_state_in_read,
-    read_state_in_txn, write_state_in_txn, FloorState, OidFloorError, OidFloorStatus,
+    check_floor_range, max_ceiling_in_read, max_ceiling_in_txn, read_carried_in_read,
+    read_carried_in_txn, read_state_in_read, read_state_in_txn, write_state_in_txn, FloorState,
+    OidFloorError, OidFloorStatus,
 };
 
 impl Storage {
@@ -17,7 +18,7 @@ impl Storage {
         // 印・下限と全スコープの上限を同じスナップショットから読む。
         let read = self.db.begin_read().map_err(StorageError::from)?;
         let st = read_state_in_read(&read)?;
-        let ceiling = max_ceiling_in_read(&read)?;
+        let ceiling = max_ceiling_in_read(&read)?.max(read_carried_in_read(&read)?);
         Ok(OidFloorStatus {
             suspended: st.suspended,
             floor: st.floor,
@@ -30,6 +31,8 @@ impl Storage {
     /// - 下限は `minimum`（復元元の最終の上限以上）でなければ拒否し、何も書かない。下げることはできない
     /// - 停止中でない DB にも受理する。同じ値の再実行は成功する
     /// - 一時表用ストレージと、変更ログを有効にして開いた `Storage` は拒否する（復元先・昇格先の確定前の DB 専用）
+    /// - 変更ログが有効な間は下限を動かせない（上の拒否）ため、運搬表（`oid_floor_carried`）が状態の下限に遅れることはない。
+    ///   無効中に上げた下限は次の有効化の `publish_floor` が運搬表へ反映する
     /// - 1 本の保守 commit で行う。成功後はメモリの払い出し状態を捨てる
     pub fn set_oid_floor(&mut self, floor: u32) -> Result<OidFloorStatus, OidFloorError> {
         if self.temp_scoped || self.change_log.is_some() {
@@ -49,7 +52,10 @@ impl Storage {
     fn set_floor_in_txn(&self, floor: u32) -> Result<OidFloorStatus, OidFloorError> {
         let txn = self.begin_write_txn()?;
         let cur = read_state_in_txn(&txn)?;
-        let minimum = cur.floor.max(max_ceiling_in_txn(&txn)?);
+        let minimum = cur
+            .floor
+            .max(max_ceiling_in_txn(&txn)?)
+            .max(read_carried_in_txn(&txn)?);
         if floor < minimum {
             return Err(OidFloorError::BelowMinimum);
         }

@@ -4187,3 +4187,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `catalog/oid_floor/tests.rs`・`oid_floor_opt` の単体テスト・`tests/wire_cli/oid_floor_startup_cli.rs`（経路ごとの結合試験）
 - 依存・`unsafe`・CI の変更: なし
 - 対象外: 印の行が壊れているときのレプリカ起動の拒否（対応しない。払い出し器が拒否し続けるため警告だけにした）・変更ログで印を運ぶこと（#4460）・PITR とレプリカ適用の再生試験（#4461）
+
+## Issue #4460 OID 払い出しの下限を変更ログで運びレプリカ昇格後に引き継ぐ
+
+- 変更: 下限の値を変更ログの対象の別表 `oid_floor_carried` で運び、昇格・復元の印を付ける保守 commit が取り込む。`minimum` にも含める。停止の印は運ばず、自動再開は採らない（未適用の末尾の上限を確かめられないため）。設計記録は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4460）」（自動運転下の判断を含む。オーナーの確認待ち）
+- 実装: `catalog/oid_floor.rs`（表・コーデック・`publish_floor`・`mark_suspended_in_txn`）・`storage.rs`（有効化の直後に公開）・`storage/oid_floor_admin.rs`（`minimum`）
+- テスト: `catalog/oid_floor/tests/carry.rs`（引き継ぎ・重複しない・未適用の末尾は停止・冪等単調・破損は fail-closed・復元・対象外の区別）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: PITR・レプリカ適用を直接再生する結合試験（#4461）・昇格後の自動再開（対応しない。理由は設計記録）
