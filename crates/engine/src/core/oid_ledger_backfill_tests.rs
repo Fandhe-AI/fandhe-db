@@ -435,6 +435,45 @@ fn exhausted_tenant_is_skipped_alone() {
     assert_consistent(&core, B);
 }
 
+/// 台帳の行が壊れたテナントは付与を続けず見送り、ほかのテナントには影響しない（D4 の fail-closed）。
+#[test]
+fn corrupt_ledger_row_skips_the_tenant_alone() {
+    let (core, _p, _g) = new_core("backfill-corrupt");
+    let mut s = session();
+    populate_schema(&core, A, &mut s, "s");
+    populate_schema(&core, B, &mut s, "s");
+    // A は既定値と VIEW の行を欠かせ、制約の 1 行を壊す。B は全消去して付与の対象にする。
+    strip(&core, A, |k| {
+        !matches!(k, OidObjectKind::ColumnDefault | OidObjectKind::View)
+    });
+    wipe(&core, B);
+    let bad = ledger_all(&core, A)
+        .into_iter()
+        .find(|r| r.1 == OidObjectKind::Constraint)
+        .expect("constraint row")
+        .2;
+    {
+        let w = core.storage.begin_write_txn().expect("txn");
+        {
+            let mut t = w
+                .open_table(crate::catalog::oid_ledger::OID_LEDGER_FORWARD_TABLE)
+                .expect("table");
+            t.insert(
+                (A, OidObjectKind::Constraint.to_code(), bad.as_str()),
+                &[0u8][..],
+            )
+            .expect("insert");
+        }
+        crate::recovery::commit_boundary::commit(w).expect("commit");
+    }
+    let before = ledger_all(&core, A);
+    let sum = core.assign_missing_object_identifiers().expect("assign");
+    assert_eq!(sum.skipped_tenants, 1);
+    assert_eq!(ledger_all(&core, A), before);
+    assert!(!ledger_all(&core, B).is_empty());
+    assert_consistent(&core, B);
+}
+
 // tracked: #3345, #3346
 #[test]
 fn catalog_reads_stay_rejected_after_backfill() {

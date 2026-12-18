@@ -455,8 +455,8 @@ fn run_tenant(
                 Ok(true) => pending.push(c),
                 Ok(false) => {}
                 Err(CatalogError::Backend(e)) => return Err(StorageError::Backend(e)),
-                // 読めない対象だけを飛ばす（アクセス時に既存の経路が拒否する）。
-                Err(_) => {}
+                // 台帳の破損など Backend 以外の失敗は、付与を続けずテナントごと見送る（fail-closed）。
+                Err(_) => return Ok(TenantEnd::Skipped(0)),
             }
         }
         pending

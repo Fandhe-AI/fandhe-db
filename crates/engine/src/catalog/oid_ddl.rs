@@ -677,22 +677,25 @@ fn object_state<R: ReadSource>(
 }
 
 /// 表 `key`（OID `table_oid`）の足りない従属物。スキーマが復号できない・鍵を作れない表は空（アクセス時に
-/// 既存の経路が拒否する）。読み取りの失敗（`Backend`）だけを返す。
+/// 既存の経路が拒否する）。読み取りの失敗（`Backend`）と台帳側の失敗は返す。
 fn missing_dependents<R: ReadSource>(
     src: &R,
     scope: &str,
     table_oid: u32,
     key: &str,
 ) -> Result<Vec<(OidObjectKind, String)>> {
-    let planned = || -> Result<Vec<(OidObjectKind, String)>> {
+    // スキーマの読取・復号と鍵の導出の失敗だけを吸収する。台帳側（diff_dependents）の失敗は台帳の破損を
+    // 含むため、そのまま返して呼び出し元がテナントを見送れるようにする（fail-closed）。
+    let planned = || -> Result<(Vec<_>, Vec<_>)> {
         let schema = super::table_schema_any_identity_in_src(src, key)?;
-        let (constraints, defaults) = desired_dependent_keys(table_oid, &schema)?;
-        Ok(diff_dependents(src, scope, table_oid, constraints, defaults)?.add)
+        desired_dependent_keys(table_oid, &schema)
     };
     match planned() {
         Err(CatalogError::Backend(e)) => Err(CatalogError::Backend(e)),
         Err(_) => Ok(Vec::new()),
-        Ok(add) => Ok(add),
+        Ok((constraints, defaults)) => {
+            Ok(diff_dependents(src, scope, table_oid, constraints, defaults)?.add)
+        }
     }
 }
 
