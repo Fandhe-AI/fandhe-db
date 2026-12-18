@@ -589,6 +589,33 @@ fn from_less_distinct_on_returns_the_single_row() {
         .0,
         "42703"
     );
+    // 同名の別名が異なる集計を指すときは曖昧（0A000）。同じ集計なら受理する。
+    assert_eq!(
+        err_of(
+            &core,
+            &ctx,
+            "SELECT DISTINCT ON (n) count(*) AS n, sum(1) AS n"
+        )
+        .0,
+        "0A000"
+    );
+    assert_eq!(
+        rows("SELECT DISTINCT ON (n) count(*) AS n, count(*) AS n"),
+        1
+    );
+    // 定数枝の式キーは 0A000、集計項目は 42601（PG17 は受理する差。#4358）。
+    for (sql, code) in [
+        (
+            "SELECT DISTINCT ON (1 + 1) 'z' UNION SELECT grp FROM dv",
+            "0A000",
+        ),
+        (
+            "SELECT DISTINCT ON (1) count(*) UNION SELECT id FROM dv",
+            "42601",
+        ),
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, code, "{sql}");
+    }
 }
 
 /// 不一致・個数超過・併用・未知列の SQLSTATE は全テナントで同一（文言も同一）で、値・テナントを含まない。

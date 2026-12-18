@@ -25760,10 +25760,16 @@ fn parse_set_branch(
                 p.advance();
                 let on_exprs = parse_distinct_on_list(p)?;
                 let tree = parse_set_const_branch_items(p)?;
-                if let SetTree::ConstBranch(b) = &tree {
-                    check_from_less_distinct_on_keys(&on_exprs, &b.0.items)?;
-                }
-                return Ok(tree);
+                // `parse_set_const_branch_items` は常に定数枝を返す。それ以外は検証できないので fail-closed。
+                return match &tree {
+                    SetTree::ConstBranch(b) => {
+                        check_from_less_distinct_on_keys(&on_exprs, &b.0.items)?;
+                        Ok(tree)
+                    }
+                    _ => Err(SqlSurfaceError::feature_not_supported(
+                        "SELECT DISTINCT ON is not supported in this set operation branch",
+                    )),
+                };
             }
             return parse_set_const_branch(p);
         }
@@ -32216,7 +32222,7 @@ fn check_from_less_distinct_on_keys(
                     return Err(SqlSurfaceError::undefined_column(name));
                 };
                 // 同名の出力別名が異なる式を指すときは曖昧（単一表経路の `resolve_alias` と同じ）。
-                if matched.any(|it| it.expr != first.expr) {
+                if matched.any(|it| it.expr != first.expr || it.aggregate != first.aggregate) {
                     return Err(SqlSurfaceError::feature_not_supported(
                         "SELECT DISTINCT ON key is ambiguous among output column names",
                     ));

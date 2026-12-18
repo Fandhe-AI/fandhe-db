@@ -21,7 +21,7 @@ Issue #3260 は構文解析・個数上限・`ORDER BY` 先頭一致の検証、
 | 5 | `0A000` | 整合しているが実行段へ運べない文脈・形（§5） |
 | 6 | `54000` | 実効ソートキー（ON キー＋`ORDER BY`）が `MAX_SCALAR_ORDER_KEYS` 超 |
 
-- 集計・`GROUP BY`・`HAVING`・ウィンドウ・距離順位付け・`USING PLAN`・投影のスカラーサブクエリとの併用は `0A000`
+- FROM ありの文では、集計・`GROUP BY`・`HAVING`・ウィンドウ・距離順位付け・`USING PLAN`・投影のスカラーサブクエリとの併用は `0A000`
 - 検出位置は共有の検証経路 `validate_select_statement`。Parse／Describe・ビュー本文・カーソル等の入口は同じ分類になる
 - WITH 主クエリは `parse_distinct_shape` 冒頭で `0A000`（受け皿 #4358）。CTE 本文・JOIN・集合演算の枝・派生表・FROM なしは §7 で受理する
 - 列名 `on` は `DISTINCT` 直後でも、3 番目のトークンが `(` でなければ従来の経路で解釈する
@@ -43,7 +43,7 @@ PostgreSQL と同じ。`ORDER BY` キーを先頭から見て、`ON` 集合に�
 - 受理していない入口（受け皿 #4358）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN（CTE・派生表を入力にする JOIN）・FROM なしの文の `ORDER BY` と式の ON キー・JOIN の式キー・`GROUP BY` との併用・LATERAL 内側。FROM なしの集計項目・`HAVING` と集合演算の FROM なし定数枝は #4358 で受理（§8）
 - 受理しない入口（挙動を変えない）: サブクエリ内側・評価後射影形ビュー・カーソル・`COPY`・`INSERT ... SELECT`・CTAS・ビュー本文・`EXPLAIN` 文脈の DISTINCT ON（#3259）
 - 集合演算の括弧付きの枝は、`DISTINCT ON` でなくても `LIMIT` が必須（`42601`）。PostgreSQL は `LIMIT` なしの括弧付き枝を受理する。先頭一致の不一致は `LIMIT` の検査より先に `42P10` で報告する
-- FROM なしの文の `DISTINCT ON` は 0 行か 1 行で重複排除は恒等。ON キーは出力位置（範囲外は `42P10`）か別名だけ（未知の名前は `42703`）で、式との併用は `0A000`（PostgreSQL は受理する）。集計項目との併用は受理（§8）
+- FROM なしの文の `DISTINCT ON` は 0 行か 1 行で重複排除は恒等。ON キーは出力位置（範囲外は `42P10`）か別名だけ（未知の名前は `42703`）で、式との併用は `0A000`（PostgreSQL は受理する）。集計項目との併用は受理（§8）。集合演算の定数枝の集計項目（例 `SELECT DISTINCT ON (1) count(*) UNION ...`）は `42601`（PostgreSQL は受理する。差分。§8）
 
 ## 5. 実行段（Issue #3261）
 
@@ -146,5 +146,6 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 ## 8. 実装記録（Issue #4358）
 
 - 受理: FROM なしの集計項目・`HAVING`（最大 1 行で重複排除は恒等）、集合演算の FROM なし定数枝（括弧なしの枝。ON キーは出力序数・別名のみで `check_from_less_distinct_on_keys` を最上位の FROM なしと共有）。非最上位の入口は固定文言の `0A000`
+- 差分: 集合演算の定数枝の集計項目は枝が持てない句として `42601` のまま（PG17 は受理）。`fandhe_only_rejections.scn` に固定（受け皿 #4358）
 - PG17 照合: `scripts/pg17_compare/distinct_on/from_less_const.scn` が全件一致（集計・HAVING の 0/1 行、定数枝の UNION／UNION ALL、範囲外の序数 `42P10`、未知列 `42703`）
 - 未実装（`0A000` のまま・受け皿 #4358）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側。評価後射影形の層への重複排除の追加が前提になる
