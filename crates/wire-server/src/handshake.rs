@@ -600,7 +600,9 @@ fn post_auth_loop<'e, S: WireStream>(
             // Sync 区間 Tx が報告なしに失われていれば（期限切れなど）ここで ErrorResponse にして同期回復へ入る。
             if extended.report_lost_section(stream, session, txn, type_byte)? {
                 // 簡易クエリ（`'Q'`）: 本文を読み捨て、同期回復に入らず `ReadyForQuery` を返す。
-                framing::read_length_prefixed_body(stream, 5, framing::MAX_MESSAGE_LEN)?;
+                // 通常の 'Q' と同じ本文検証を通し、不正な本文は同じく拒否・切断する。
+                let body = framing::read_length_prefixed_body(stream, 5, framing::MAX_MESSAGE_LEN)?;
+                validate_query_body(&body)?;
                 write_ready_for_query_synced_io(stream, session, txn)?;
                 stream.flush()?;
                 continue;
@@ -731,25 +733,7 @@ fn post_auth_loop<'e, S: WireStream>(
             b'Q' => {
                 // 最小 5（length 4 バイト + 終端 NUL 1 バイト）。空 body は拒否する。
                 let body = framing::read_length_prefixed_body(stream, 5, framing::MAX_MESSAGE_LEN)?;
-                let end = body
-                    .len()
-                    .checked_sub(1)
-                    .ok_or(HandshakeError::Protocol("empty query body"))?;
-                if body.get(end) != Some(&0) {
-                    return Err(HandshakeError::Protocol(
-                        "query message not null-terminated",
-                    ));
-                }
-                let text = body
-                    .get(..end)
-                    .ok_or(HandshakeError::Protocol("truncated query body"))?;
-                if text.contains(&0) {
-                    return Err(HandshakeError::Protocol(
-                        "query message contains embedded NUL",
-                    ));
-                }
-                let text = std::str::from_utf8(text)
-                    .map_err(|_| HandshakeError::Protocol("query text is not valid UTF-8"))?;
+                let text = validate_query_body(&body)?;
 
                 // PostgreSQL は simple Query の処理を無名 statement／無名 portal への暗黙の
                 // Parse／Bind／Execute と同一視し、その処理時に両方を破棄する。拡張クエリプロトコルで
@@ -1057,6 +1041,29 @@ pub(crate) const MIN_BOUNDED_READ_WAIT: Duration = Duration::from_millis(1);
 /// 読み取り 1 回あたりの待機上限（この間隔で `framing::FrameDeadlineGuard` の
 /// 期限を確認する。期限超過の検出遅れの上限でもある）。
 pub(crate) const FRAME_DEADLINE_POLL: Duration = Duration::from_millis(100);
+
+/// 簡易クエリ（`'Q'`）本文の検証。終端 NUL・埋め込み NUL・UTF-8 を fail-closed に確かめ、SQL 文字列を返す。
+/// 通常分岐と期限切れ直後の読み捨て分岐で共有する。
+fn validate_query_body(body: &[u8]) -> Result<&str> {
+    let end = body
+        .len()
+        .checked_sub(1)
+        .ok_or(HandshakeError::Protocol("empty query body"))?;
+    if body.get(end) != Some(&0) {
+        return Err(HandshakeError::Protocol(
+            "query message not null-terminated",
+        ));
+    }
+    let text = body
+        .get(..end)
+        .ok_or(HandshakeError::Protocol("truncated query body"))?;
+    if text.contains(&0) {
+        return Err(HandshakeError::Protocol(
+            "query message contains embedded NUL",
+        ));
+    }
+    std::str::from_utf8(text).map_err(|_| HandshakeError::Protocol("query text is not valid UTF-8"))
+}
 
 /// [`post_auth_loop`] が次の要求の型バイトを待つ（SQL-31・TASK-221）。
 ///
@@ -2243,6 +2250,16 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// 簡易クエリ本文の検証は通常分岐と期限切れ直後の分岐で共有する。不正な本文は拒否する。
+    #[test]
+    fn validate_query_body_accepts_well_formed_and_rejects_malformed() {
+        assert_eq!(validate_query_body(b"SELECT 1\0").ok(), Some("SELECT 1"));
+        assert!(validate_query_body(b"").is_err());
+        assert!(validate_query_body(b"SELECT 1").is_err(), "missing NUL");
+        assert!(validate_query_body(b"SEL\0ECT\0").is_err(), "embedded NUL");
+        assert!(validate_query_body(b"\xff\xfe\0").is_err(), "invalid UTF-8");
+    }
 
     /// フィクスチャ一時ディレクトリ名の一意性を pid・時刻だけに委ねないための
     /// プロセス内単調カウンタ（`tests/wire_auth.rs` と同一クラスの競合対策。
