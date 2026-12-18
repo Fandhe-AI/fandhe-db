@@ -49,6 +49,9 @@ fn composed_remainder_is_advertised_as_numeric_with_pg17_values() {
     }
 }
 
+/// 残す形（fail-closed）は固定の SQLSTATE で拒否する。
+///
+/// tracked: #3534
 #[test]
 fn rejected_forms_use_fixed_sqlstates() {
     let (mut s, _g) = connect();

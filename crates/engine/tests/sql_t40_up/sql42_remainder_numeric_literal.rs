@@ -328,6 +328,9 @@ fn remainder_result_over_rows_and_where() {
 }
 
 /// numeric 列・`numeric(p,s)` 列との組は PG17 と同じ値・scale。
+/// 剰余を含まない numeric 列の算術の拒否は TABLE-13 の範囲（既存）。
+///
+/// tracked: #3534
 #[test]
 fn remainder_with_numeric_columns() {
     let (core, _p, _g) = setup("sql42-remnum-cols");
@@ -382,6 +385,48 @@ fn unsupported_forms_are_rejected_fail_closed() {
     }
     // NULLIF の numeric 引数は未対応（型の不一致 42804。PG17 は NULL を返す）。
     assert_eq!(code(&core, "t1", "SELECT NULLIF(7.5 % 2, 1.5)"), "42804");
+}
+
+/// int8 超のリテラルは、関数引数・分岐・減算・非リテラルとの剰余でも f64 を経由せず正確に扱う。
+/// 結果が numeric でない式は通常の関数束縛のまま。
+#[test]
+fn large_literal_composes_exactly() {
+    let (core, _p, _g) = setup("sql42-remnum-large-compose");
+    ok(&core, "t1", "CREATE TABLE lc (n INTEGER)");
+    ok(
+        &core,
+        "t1",
+        "INSERT INTO lc (n) VALUES (3) USING OPERATION_ID 'lc1'",
+    );
+    for (sql, want) in [
+        ("SELECT mod(10000000000000000000, 7.5 % 2) FROM lc", "1.0"),
+        (
+            "SELECT COALESCE(7.5 % 2, 10000000000000000000) FROM lc",
+            "1.5",
+        ),
+        (
+            "SELECT 10000000000000000000 - 7.5 % 2 FROM lc",
+            "9999999999999999998.5",
+        ),
+        ("SELECT 10000000000000000000 % n FROM lc", "1"),
+    ] {
+        let r = query(&core, "t1", sql);
+        assert_eq!(num(&r.rows[0].cells[0]), want, "{sql}");
+    }
+    // 結果が numeric でない式は numeric 関数へ束縛せず整数の結果のまま。
+    for (sql, want) in [
+        (
+            "SELECT abs(CAST(7.5 % 2 AS integer)) FROM lc",
+            "SignedInteger(2)",
+        ),
+        (
+            "SELECT abs(CASE WHEN 7.5 % 2 > 1 THEN -1 ELSE 1 END) FROM lc",
+            "SignedInteger(1)",
+        ),
+    ] {
+        let r = query(&core, "t1", sql);
+        assert_eq!(format!("{:?}", r.rows[0].cells[0]), want, "{sql}");
+    }
 }
 
 /// 中間値が 38 桁を超えても、結果が 38 桁に収まれば 256 bit の中間値で正確に計算する。

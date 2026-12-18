@@ -6411,7 +6411,7 @@ pub(super) fn bind_null_aware(
     // Issue #1812: 集計式項目では NUMERIC 値を分岐に使える（整数との混在は
     // [`unify_branch_type_numeric`]・[`validate_numeric_branches`] が検査する）。
     if env.numeric_arith {
-        let (bound, ty) = bind_expr_any(expr, env, node_budget)?;
+        let (bound, ty) = bind_expr_any_exact_literal(expr, env, node_budget)?;
         if ty != ExprType::Numeric {
             reject_json_operand(ty)?;
         }
@@ -6419,6 +6419,30 @@ pub(super) fn bind_null_aware(
     }
     let (bound, ty) = bind_expr_in(expr, env, node_budget)?;
     Ok((bound, Some(ty)))
+}
+
+/// [`bind_expr_any`] の数値リテラル版。f64 の検証（2^53・有限性）で束縛できないリテラルは、
+/// 正確に表現できる限り `Decimal` として束縛する（numeric 文脈の分岐・関数引数用）。
+fn bind_expr_any_exact_literal(
+    expr: &Expr,
+    env: &mut BindEnv<'_>,
+    node_budget: &mut usize,
+) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    if let Expr::Number(raw) = expr {
+        let mut probe = *node_budget;
+        if let Err(e) = bind_expr_any(expr, env, &mut probe) {
+            return match crate::numeric::parse_literal_exact(raw) {
+                Ok(d) => {
+                    *node_budget = node_budget.checked_sub(1).ok_or_else(|| {
+                        SqlSurfaceError::payload_too_large("expression is too large")
+                    })?;
+                    Ok((BoundExpr::Numeric(d), ExprType::Numeric))
+                }
+                Err(_) => Err(e),
+            };
+        }
+    }
+    bind_expr_any(expr, env, node_budget)
 }
 
 /// 兄弟枝（`CASE` の THEN/ELSE・`COALESCE` の引数）の型を単一化する。NULL 由来の
@@ -7437,7 +7461,11 @@ fn bind_expr_any_inner(
                 if is_json_expr(lhs, env) {
                     return bind_json_delete(lhs, rhs, env, node_budget);
                 }
-                let (l, lt) = bind_expr_any(lhs, env, node_budget)?;
+                let (l, lt) = if env.numeric_arith {
+                    bind_expr_any_exact_literal(lhs, env, node_budget)?
+                } else {
+                    bind_expr_any(lhs, env, node_budget)?
+                };
                 if lt == ExprType::Json {
                     return bind_json_delete_bound(l, rhs, env, node_budget);
                 }
@@ -7559,10 +7587,10 @@ fn bind_expr_any_inner(
             };
             let lhs_first = if let Some(pre) = prebound_lhs {
                 Some(pre)
-            } else if defer_lhs || cmp_defer_lhs {
-                None
             } else if let Some(slot) = rem_literal_slot(lhs) {
                 Some(slot)
+            } else if defer_lhs || cmp_defer_lhs {
+                None
             } else if is_comparison || numeric_mode {
                 Some(bind_expr_any(lhs, env, node_budget)?)
             } else {
@@ -10535,9 +10563,13 @@ fn bind_numeric_fn(
         _ => return Ok(None),
     };
     let prev = std::mem::replace(&mut env.numeric_arith, true);
+    let budget = *node_budget;
     let r = bind_numeric_fn_args(lower_name, kind, args, env, node_budget);
     env.numeric_arith = prev;
-    r.map(Some)
+    if matches!(r, Ok(None)) {
+        *node_budget = budget;
+    }
+    r
 }
 
 fn bind_numeric_fn_args(
@@ -10546,12 +10578,26 @@ fn bind_numeric_fn_args(
     args: &[Expr],
     env: &mut BindEnv<'_>,
     node_budget: &mut usize,
-) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
-    let mut bound = Vec::with_capacity(args.len());
+) -> Result<Option<(BoundExpr, ExprType)>, SqlSurfaceError> {
+    let mut typed = Vec::with_capacity(args.len());
+    let mut has_numeric = false;
     for (i, a) in args.iter().enumerate() {
-        let (b, t) = bind_expr_any(a, env, node_budget)?;
         let is_digits = kind.is_some() && i == 1;
-        if is_digits {
+        let (b, t) = if is_digits {
+            bind_expr_any(a, env, node_budget)?
+        } else {
+            bind_expr_any_exact_literal(a, env, node_budget)?
+        };
+        has_numeric |= !is_digits && t == ExprType::Numeric;
+        typed.push((b, t));
+    }
+    // 束縛後の型に numeric が無ければ通常の組み込み関数の束縛へ戻す。
+    if !has_numeric {
+        return Ok(None);
+    }
+    let mut bound = Vec::with_capacity(args.len());
+    for (i, (a, (b, t))) in args.iter().zip(typed).enumerate() {
+        if kind.is_some() && i == 1 {
             // 桁数 `n` は整数と証明できる式だけを通す。
             let integer = t == ExprType::Scalar
                 && match a {
@@ -10568,7 +10614,7 @@ fn bind_numeric_fn_args(
             bound.push(numeric_operand(a, b, t, env)?);
         }
     }
-    Ok(match kind {
+    Ok(Some(match kind {
         Some(k) => (
             BoundExpr::Builtin {
                 f: BuiltinFn::NumericFn(k),
@@ -10583,7 +10629,7 @@ fn bind_numeric_fn_args(
             },
             ExprType::Numeric,
         ),
-    })
+    }))
 }
 
 fn bind_call(

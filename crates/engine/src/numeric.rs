@@ -853,12 +853,16 @@ pub(crate) fn round_trunc_decimal(
     };
     let ds = i64::from(d.scale);
     if n >= ds {
-        let f = pow10(u8::try_from(n - ds).map_err(|_| NumericFnOutOfRange)?)
-            .ok_or(NumericFnOutOfRange)?;
+        let f = pow10(
+            u8::try_from(n.checked_sub(ds).ok_or(NumericFnOutOfRange)?)
+                .map_err(|_| NumericFnOutOfRange)?,
+        )
+        .ok_or(NumericFnOutOfRange)?;
         return finish(d.unscaled.checked_mul(f).ok_or(NumericFnOutOfRange)?);
     }
     // 10^(ds - n) で割る（n < 0 の桁は商へ 10^-n を掛け戻す）。
-    let k = u32::try_from(ds - n).map_err(|_| NumericFnOutOfRange)?;
+    let k = u32::try_from(ds.checked_sub(n).ok_or(NumericFnOutOfRange)?)
+        .map_err(|_| NumericFnOutOfRange)?;
     let (q, up) = div_pow10_parts(d.unscaled, k)?;
     let step = if up && half_away {
         if d.unscaled < 0 {
@@ -871,7 +875,10 @@ pub(crate) fn round_trunc_decimal(
     };
     let mut v = q.checked_add(step).ok_or(NumericFnOutOfRange)?;
     if n < 0 {
-        let m = u8::try_from(-n).ok().and_then(pow10);
+        let m = n
+            .checked_neg()
+            .and_then(|m| u8::try_from(m).ok())
+            .and_then(pow10);
         v = match m {
             Some(m) => v.checked_mul(m).ok_or(NumericFnOutOfRange)?,
             // 10^-n が 38 桁を超える丸め先は、商が 0 なら 0 のまま（それ以外は表現できない）。
