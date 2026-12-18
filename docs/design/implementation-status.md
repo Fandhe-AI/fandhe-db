@@ -4233,3 +4233,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `scripts/pg17_compare.py` に別接続の読み取り（`Q2`）と Flush の読み取り（`H`）を追加、単体テストを追加、`scripts/pg17_compare/extended_sync/*.scn` に 5 系統のシナリオを追加。結果は `docs/design/wire-extended-query-bind-execute-sync.md` の「PG17 との差（Sync 単位の暗黙 Tx）」節
 - 結果: PG17 は Idle の区間を Sync 単位の暗黙 Tx として扱い、失敗で全体が巻き戻し、Flush の後も別接続から見えない。本実装は Execute ごとの自動コミットで、いずれも差。ReadyForQuery の状態バイトと SQLSTATE は一致（受け皿は #4319・#4320・#4321）
 - 依存・`unsafe`・CI・本番コードの変更: なし
+
+## Issue #4319: 拡張クエリの Sync 区間で先に成功した Execute が残る現状の固定（WIRE-11・RECOVER-12 のポインタ。親 #3672）
+
+- 変更: `crates/wire-server/tests/wire_proto/wire11_idle_sync_autocommit.rs` を追加。Idle で 1 回の Sync の区間に INSERT の Execute を 2 つ並べ、2 つ目が失敗（`23505`・`22012`・Parse の `42601`）しても 1 つ目の行が同じ接続・別接続から見え、ReadyForQuery が `I` になる現状を行全体・SQLSTATE の完全一致で固定した（`tracked: #4321`）。明示 Tx の区間の失敗（`E`）と ROLLBACK での破棄の対照テストを 1 本追加（注記なし）。`22012` は Bind 段で失敗する実測の応答列を固定
+- 設計記録: 暗黙 Tx の受け皿を #942 から #4321 へ直し、固定テストへのポインタを追記
+- 対象外: 暗黙 Tx の実装とテストの更新（#4321）、設計（#4320）、Flush 後の別接続の可視性と Bind 失敗の形の固定（実装は #4321）、3 テナントの越境（#4325）
+- 依存・`unsafe`・CI・本番コードの変更: なし
