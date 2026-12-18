@@ -605,3 +605,17 @@ fn insert_values_folding_stays_rejected_without_side_effects() {
         .rows
         .is_empty());
 }
+
+/// 非 numeric 結果の関数を深く入れ子にしても束縛量は `node_budget` で頭打ちになり、
+/// 短い SQL が指数的な束縛を起こさず `54000` で拒否される。
+#[test]
+fn nested_non_numeric_function_binding_is_bounded() {
+    let (core, _p, _g) = setup("sql42-remnum-nested-bound");
+    let mut sql = "7.5 % 2".to_string();
+    for _ in 0..40 {
+        sql = format!("abs(CAST({sql} AS integer))");
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(code(&core, "t1", &format!("SELECT {sql}")), "54000");
+    assert!(start.elapsed().as_secs() < 10);
+}

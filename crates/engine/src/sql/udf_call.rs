@@ -10563,12 +10563,10 @@ fn bind_numeric_fn(
         _ => return Ok(None),
     };
     let prev = std::mem::replace(&mut env.numeric_arith, true);
-    let budget = *node_budget;
+    // 試行束縛の課金は戻さない。非 numeric 引数は通常経路で再束縛されるため二重に課金され、
+    // 入れ子の深さに対する指数的な束縛量が `node_budget` で頭打ちになる（DoS 防止）。
     let r = bind_numeric_fn_args(lower_name, kind, args, env, node_budget);
     env.numeric_arith = prev;
-    if matches!(r, Ok(None)) {
-        *node_budget = budget;
-    }
     r
 }
 
