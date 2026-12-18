@@ -4269,3 +4269,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: commit 失敗の応答形・全巻き戻し・他テナント情報の非露出（`wire11_idle_sync_implicit_txn.rs`）、commit 後 panic の緊急応答 1 回（`wire_fault_injection_cli.rs`）、単体テスト。
 - 対象外: 明示 Tx 中の `INSERT` で注入が commit 前に発火する点（テスト専用 feature の精度。受け皿 Issue は未起票。要承認）
 - 依存・`unsafe`・CI の変更: なし
+
+## Issue #4324: Sync 区間の暗黙 Tx の crash 耐性と台帳の再送検査（WIRE-11・RECOVER-12・SQL-31 のポインタ。親 #3672）
+
+- 変更: 本番コードの変更なし。`wire11_sync_section_ledger.rs`（7 本）・`wire_fault_injection_cli.rs` に再送の検査 1 本を追加。`crash_test_txn_kill_points.sh` に段 D（実 wire-server を 3 点で SIGKILL して再起動・再送）を追加し、クライアント `crash_test_backup_restore_client.py` に `ss-*` を足した（単体テスト付き）
+- 設計記録: `wire-extended-query-bind-execute-sync.md` に「実装記録（#4324）」を追記。redb commit の内部は決定的に覆わない
+- 対象外: なし
+- 依存・`unsafe`・CI の変更: なし（既存ジョブの既存 step の中で段が増えるだけ）

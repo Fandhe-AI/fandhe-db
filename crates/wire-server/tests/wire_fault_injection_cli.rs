@@ -676,4 +676,91 @@ mod armed {
             "both rows of the committed sync section must be visible"
         );
     }
+
+    /// commit 直後・応答前に abort した区間を新しいプロセスで同じ `operation_id` で再送すると、
+    /// 台帳由来の `23505` で拒否され、二重適用されない（Issue #4324）。
+    #[test]
+    fn resend_after_post_commit_abort_of_sync_section_is_rejected_by_ledger() {
+        let fixture = TempFixtureDir::new("armed-sync-resend");
+        write_user_store_with_alice(&fixture.users_path_str());
+        create_empty_docs_table(&fixture.db_path_str());
+        let db_path = fixture.db_path_str();
+        let ops = [(1u64, "fi-resend-op-1"), (2u64, "fi-resend-op-2")];
+
+        let send_section = |stream: &mut std::net::TcpStream, ops: &[(u64, &str)]| {
+            for (id, op) in ops {
+                let sql = insert_sql(*id, op);
+                common::send_length_prefixed_message(
+                    stream,
+                    b'P',
+                    &common::parse_body("", &sql, 0),
+                );
+                common::send_length_prefixed_message(stream, b'B', &common::bind_body("", ""));
+                common::send_length_prefixed_message(stream, b'E', &common::execute_body("", 0));
+            }
+            common::send_length_prefixed_message(stream, b'S', &[]);
+        };
+
+        let mut child = spawn_armed(&fixture);
+        let (addr, _lines) =
+            common::wait_for_listening_addr_and_lines(&mut child, Duration::from_secs(10));
+        let mut stream = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        send_section(&mut stream, &ops);
+        for _ in 0..2 {
+            assert_eq!(common::read_message(&mut stream).0, b'1');
+            assert_eq!(common::read_message(&mut stream).0, b'2');
+            assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+        }
+        assert_emergency_response(&mut stream);
+        assert_aborted(wait_for_exit(&mut child, Duration::from_secs(30)));
+
+        // arm していないプロセスで同じ区間を再送する。
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wire-server"))
+            .args([
+                "--users",
+                &fixture.users_path_str(),
+                "--db",
+                &db_path,
+                "--bind",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn wire-server");
+        let (addr, _lines) =
+            common::wait_for_listening_addr_and_lines(&mut child, Duration::from_secs(10));
+        let mut stream = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+        // 先頭が台帳由来で拒否され、後続は無視される。2 文目の ID は別の区間で単独に確かめる。
+        for section in [&ops[..], &ops[1..]] {
+            send_section(&mut stream, section);
+            assert_eq!(common::read_message(&mut stream).0, b'1');
+            assert_eq!(common::read_message(&mut stream).0, b'2');
+            let (kind, body) = common::read_message(&mut stream);
+            assert_eq!(kind, b'E');
+            let text = String::from_utf8_lossy(&body).into_owned();
+            assert!(text.contains("23505"), "{text}");
+            assert!(
+                text.contains("operation_id already recorded with the same content"),
+                "{text}"
+            );
+            let (kind, body) = common::read_message(&mut stream);
+            assert_eq!((kind, body.last().copied()), (b'Z', Some(b'I')));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let storage = Storage::open(&db_path).expect("reopen storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let read_ctx =
+            PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
+                .expect("valid tenant");
+        let result = core
+            .execute_sql(
+                &read_ctx,
+                "SELECT id FROM docs ORDER BY embedding <=> '[0.1,0.2,0.3]' LIMIT 5",
+            )
+            .expect("select should succeed");
+        assert_eq!(result.rows.len(), 2, "resend must not double apply");
+    }
 }

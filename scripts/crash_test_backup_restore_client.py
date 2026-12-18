@@ -27,6 +27,14 @@ Issue #2178（RECOVER-15 ポインタ）のレプリケーション障害注入�
 - `sync-append <start-id>`: synclog へ 1 行ずつ INSERT し `ACK <id>`。結果不明は `MAYBE <id>`。
 - `ids-present <table> <lo> <hi>`: lo..hi の id がすべて在るか（`PRESENT=<n>`）。
 - `churn-verify <id-base> <last-ack>`: `churn` の確認済み操作列から導いた docs・kv の期待状態と照合する。
+
+Issue #4324（WIRE-11・RECOVER-12 ポインタ）の Sync 区間の暗黙 Tx の kill 試験
+（`scripts/crash_test_txn_kill_points.sh` の段 D）向けに、拡張クエリの `ss-*` を追加している:
+- `ss-setup`: 表 `ss_rows`・`ss_log` を作る。`ss-run <k>`: 区間 k を Sync まで通す。
+- `ss-section <k> <in-section|before-commit|after-commit>`: 点まで進めて `PAUSED` を出し、接続断まで待つ。
+- `ss-resend <k> <applied|duplicate>`: 同じ `operation_id` で区間 k を再送し応答を照合する。
+- `ss-probe <k>`: 区間 k の各文を単独で再送し、台帳由来の `23505` になることを確かめる。
+- `ss-verify <n>`: 区間 0..n-1 が全部あり、それ以外が無いことを確かめる。`ss-self-check`: その判定の負の対照。
 """
 
 import calendar
@@ -366,6 +374,231 @@ def cmd_churn_verify(sock, base, last):
     return 0
 
 
+# ---------- Sync 区間の暗黙 Tx（Issue #4324） ----------
+
+SS_LEDGER_MESSAGE = "operation_id already recorded with the same content"
+SS_POINTS = ("in-section", "before-commit", "after-commit")
+
+
+def _ss_stmts(k):
+    """区間 k の 4 文（整数 k と定数だけで組む）。E1・E3・E4 が書き込み、E2 は自分の書き込みの読み取り。"""
+    k = int(k)
+    return [
+        "INSERT INTO ss_rows (id, k, part) VALUES (%d, %d, 'a') USING OPERATION_ID 'ss-%d-a'" % (2 * k, k, k),
+        "SELECT count(*) FROM ss_rows WHERE k = %d" % k,
+        "INSERT INTO ss_rows (id, k, part) VALUES (%d, %d, 'b') USING OPERATION_ID 'ss-%d-b'" % (2 * k + 1, k, k),
+        "INSERT INTO ss_log (k) VALUES (%d) USING OPERATION_ID 'ss-%d-log'" % (k, k),
+    ]
+
+
+def _msg(ty, body=b""):
+    return ty + struct.pack("!I", len(body) + 4) + body
+
+
+def _parse_msg(sql):
+    return _msg(b"P", b"\0" + sql.encode() + b"\0" + struct.pack("!H", 0))
+
+
+def _bind_msg():
+    return _msg(b"B", b"\0\0" + struct.pack("!HHH", 0, 0, 0))
+
+
+def _execute_msg():
+    return _msg(b"E", b"\0" + struct.pack("!I", 0))
+
+
+def _flush_msg():
+    return _msg(b"H")
+
+
+def _sync_msg():
+    return _msg(b"S")
+
+
+def _error_fields(payload):
+    """ErrorResponse から `(C, M)` を取り出す。無ければ空文字。"""
+    out = {"C": "", "M": ""}
+    for field in payload.split(b"\0"):
+        key = field[:1].decode(errors="replace")
+        if key in out:
+            out[key] = field[1:].decode(errors="replace")
+    return out["C"], out["M"]
+
+
+def _ss_send(sock, sqls):
+    data = b""
+    for sql in sqls:
+        data += _parse_msg(sql) + _bind_msg() + _execute_msg()
+    sock.sendall(data)
+
+
+def _ss_read(sock, until_complete=None):
+    """応答を読む。`until_complete` 個の CommandComplete で止まる。None は ReadyForQuery まで。
+
+    戻り値は `(CommandComplete の数, (C, M) または None, ReadyForQuery の状態バイトまたは None)`。
+    """
+    done, err, status = 0, None, None
+    while True:
+        ty, payload = _read_msg(sock)
+        if ty == b"C":
+            done += 1
+        elif ty == b"E":
+            err = _error_fields(payload)
+        elif ty == b"Z":
+            return done, err, payload[-1:]
+        elif ty not in (b"1", b"2", b"T", b"D", b"n"):
+            raise RuntimeError("unexpected message %r" % ty)
+        if until_complete is not None and done >= until_complete:
+            return done, err, None
+        if until_complete is not None and err is not None:
+            return done, err, None
+
+
+def cmd_ss_setup(sock):
+    query(sock, "CREATE TABLE ss_rows (id BIGINT PRIMARY KEY, k BIGINT, part TEXT)")
+    query(sock, "CREATE TABLE ss_log (k BIGINT PRIMARY KEY)")
+    print("SETUP", flush=True)
+    return 0
+
+
+def _ss_commit(sock, k):
+    _ss_send(sock, _ss_stmts(k))
+    sock.sendall(_sync_msg())
+    return _ss_read(sock)
+
+
+def cmd_ss_run(sock, k):
+    done, err, status = _ss_commit(sock, k)
+    if err is not None or done != 4 or status != b"I":
+        print("FAIL run section=%d done=%d code=%s" % (k, done, err[0] if err else "-"), file=sys.stderr)
+        return 1
+    print("COMMITTED section=%d" % k, flush=True)
+    return 0
+
+
+def cmd_ss_section(sock, k, point):
+    if point not in SS_POINTS:
+        print("unknown point", file=sys.stderr)
+        return 2
+    stmts = _ss_stmts(k)
+    if point == "in-section":
+        _ss_send(sock, stmts[:1])
+        want = 1
+    else:
+        _ss_send(sock, stmts)
+        want = 4
+    sock.sendall(_flush_msg())
+    done, err, _ = _ss_read(sock, until_complete=want)
+    if err is not None or done != want:
+        print("FAIL section=%d point=%s code=%s" % (k, point, err[0] if err else "-"), file=sys.stderr)
+        return 1
+    if point == "after-commit":
+        sock.sendall(_sync_msg())
+        _, err, status = _ss_read(sock)
+        if err is not None or status != b"I":
+            print("FAIL commit section=%d code=%s" % (k, err[0] if err else "-"), file=sys.stderr)
+            return 1
+    print("PAUSED point=%s section=%d" % (point, k), flush=True)
+    sock.settimeout(60)
+    try:
+        while True:
+            if not sock.recv(4096):
+                break
+    except socket.timeout:
+        print("FAIL connection was not closed within 60s", file=sys.stderr)
+        return 1
+    except (ConnectionError, OSError):
+        pass
+    print("CLOSED", flush=True)
+    return 0
+
+
+def _ss_check_dup(err):
+    return err is not None and err[0] == "23505" and err[1] == SS_LEDGER_MESSAGE
+
+
+def cmd_ss_resend(sock, k, mode):
+    done, err, status = _ss_commit(sock, k)
+    if mode == "applied":
+        ok = err is None and done == 4 and status == b"I"
+    elif mode == "duplicate":
+        ok = _ss_check_dup(err) and done == 0 and status == b"I"
+    else:
+        print("unknown mode", file=sys.stderr)
+        return 2
+    if not ok:
+        print("FAIL resend section=%d mode=%s done=%d code=%s" % (k, mode, done, err[0] if err else "-"), file=sys.stderr)
+        return 1
+    print("RESEND ok section=%d mode=%s" % (k, mode), flush=True)
+    return 0
+
+
+def cmd_ss_probe(sock, k):
+    stmts = _ss_stmts(k)
+    for name, sql in (("a", stmts[0]), ("b", stmts[2]), ("log", stmts[3])):
+        _ss_send(sock, [sql])
+        sock.sendall(_sync_msg())
+        done, err, status = _ss_read(sock)
+        if not (_ss_check_dup(err) and done == 0 and status == b"I"):
+            print("FAIL probe section=%d stmt=%s code=%s" % (k, name, err[0] if err else "-"), file=sys.stderr)
+            return 1
+    print("PROBE ok section=%d" % k, flush=True)
+    return 0
+
+
+def check_sections(rows, log, expect):
+    """区間 0..expect-1 が全部あり、それ以外が無いかを判定する。`(ok, reason)`。
+
+    `rows` は `(id, k, part)`、`log` は `(k,)` のタプルの列。理由には件数と section 番号だけを含める。
+    """
+    want_rows = set()
+    for k in range(expect):
+        want_rows.add((str(2 * k), str(k), "a"))
+        want_rows.add((str(2 * k + 1), str(k), "b"))
+    got_rows = [tuple(r) for r in rows]
+    want_log = set((str(k),) for k in range(expect))
+    got_log = [tuple(r) for r in log]
+    if len(got_rows) != len(set(got_rows)) or len(got_log) != len(set(got_log)):
+        return False, "duplicate rows"
+    if set(got_rows) != want_rows or set(got_log) != want_log:
+        ks = sorted(set(int(r[1]) for r in got_rows) | set(int(r[0]) for r in got_log))
+        return False, "rows=%d log=%d expect_sections=%d seen_sections=%s" % (
+            len(got_rows), len(got_log), expect, ks[:20])
+    return True, "ok"
+
+
+def cmd_ss_verify(sock, expect):
+    rows = query(sock, "SELECT id, k, part FROM ss_rows")
+    log = query(sock, "SELECT k FROM ss_log")
+    ok, reason = check_sections(rows, log, expect)
+    if not ok:
+        print("RESULT ok=false reason=%s" % reason, flush=True)
+        return 1
+    print("RESULT ok=true sections=%d" % expect, flush=True)
+    return 0
+
+
+def cmd_ss_self_check():
+    """判定が部分状態・件数の過不足・空を拒否し、正しい状態を受理することを確かめる（負の対照）。"""
+    full = [("0", "0", "a"), ("1", "0", "b"), ("2", "1", "a"), ("3", "1", "b")]
+    log = [("0",), ("1",)]
+    cases = [
+        (full, log, 2, True),
+        (full[:3], log, 2, False),
+        (full, log[:1], 2, False),
+        (full, log, 3, False),
+        (full, log, 1, False),
+        ([], [], 2, False),
+        ([], [], 0, True),
+    ]
+    for rows, lg, n, want in cases:
+        if check_sections(rows, lg, n)[0] != want:
+            print("SELF-CHECK FAIL expect=%d rows=%d log=%d" % (n, len(rows), len(lg)), file=sys.stderr)
+            return 1
+    print("SELF-CHECK ok", flush=True)
+    return 0
+
+
 def main(argv):
     if len(argv) < 5:
         print("usage: client.py <seed|append|count> <port> <user> <password> [arg]", file=sys.stderr)
@@ -412,6 +645,20 @@ def main(argv):
         return cmd_ids_present(sock, argv[5], int(argv[6]), int(argv[7]))
     elif cmd == "churn-verify":
         return cmd_churn_verify(sock, int(argv[5]), int(argv[6]))
+    elif cmd == "ss-setup":
+        return cmd_ss_setup(sock)
+    elif cmd == "ss-run":
+        return cmd_ss_run(sock, int(argv[5]))
+    elif cmd == "ss-section":
+        return cmd_ss_section(sock, int(argv[5]), argv[6])
+    elif cmd == "ss-resend":
+        return cmd_ss_resend(sock, int(argv[5]), argv[6])
+    elif cmd == "ss-probe":
+        return cmd_ss_probe(sock, int(argv[5]))
+    elif cmd == "ss-verify":
+        return cmd_ss_verify(sock, int(argv[5]))
+    elif cmd == "ss-self-check":
+        return cmd_ss_self_check()
     else:
         print("unknown subcommand", file=sys.stderr)
         return 2
