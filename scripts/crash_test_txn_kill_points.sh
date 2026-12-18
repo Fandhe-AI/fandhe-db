@@ -23,6 +23,14 @@
 #         毎回必ず検査する。アサーションの弱体化ではない）。
 # COMMIT 内部の決定的な同期点は、本番コードの変更と feature 付きの別ビルドが要るため採らない。
 #
+# Issue #4324（親 #3672。対象ビヘイビア: WIRE-11・RECOVER-12・SQL-31）で、拡張クエリの Sync 区間の暗黙 Tx の段を足した。
+#   段 D: 実 wire-server を起動し、区間（書き込み 3 文と読み取り 1 文）の「途中（in-section）」「Sync の直前
+#         （before-commit）」「Sync の commit 直後（after-commit）」の各点でクライアントを止めて wire-server を SIGKILL する。
+#         再起動後は区間の変更が全部ある（after-commit）か全部ない（それ以外）かのどちらかで、同じ `operation_id` の
+#         再送は、未 commit なら 1 回だけ適用され、commit 済みなら台帳由来の `23505` で拒否される（二重適用なし）。
+#         区間 Tx の開始・commit は wire 層（Execute・Sync）にしか無いため、engine の道具ではなく実プロセスを kill する。
+#         応答前の commit 直後は wire-server の結合テスト（wire_fault_injection_cli.rs）、redb commit の内部は決定的に覆わない。
+#
 # Makefile の crash-test-txn-kill-points ターゲット・CI の crash-test-cross-table ジョブの
 # step から呼ばれる（必須チェック名は不変）。
 #
@@ -392,4 +400,187 @@ if [ "${c_in_txn}" -lt 1 ]; then
   exit 1
 fi
 
-echo "crash_test_txn_kill_points.sh: OK (stage A: ${SETS} sets x 3 points = ${completed} SIGKILL reps; stage B (DDL txn): ${SETS} sets x 3 points = ${b_completed} SIGKILL reps; stage C (DDL txn random): ${ROUNDS} rounds, kills in-txn=${c_in_txn} commit-sent=${c_commit_sent} between=${c_between}, final txns=${prev_txns})"
+# ---------- 段 D: Sync 区間の暗黙 Tx の kill と台帳の再送（Issue #4324） ----------
+CLIENT="${REPO_ROOT}/scripts/crash_test_backup_restore_client.py"
+WIRE_BIN="${CRASH_BIN_DIR}/wire-server"
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "ERROR: python3 is required (pg wire client helper)" >&2
+  exit 1
+fi
+echo "building wire-server (release)"
+if ! crash_bin_build --release -p fandhe-db-wire-server --bin wire-server; then
+  echo "ERROR: failed to build wire-server" >&2
+  exit 1
+fi
+if [ ! -x "${WIRE_BIN}" ]; then
+  echo "ERROR: wire-server binary not found at ${WIRE_BIN}" >&2
+  exit 1
+fi
+
+server_pid=""
+client_pid=""
+SERVER_PORT=""
+SS_USER="alice"
+SS_PASS="pw-crash-test"
+
+stop_pid() {
+  if [ -n "$1" ]; then
+    kill -9 "$1" 2>/dev/null
+    wait "$1" 2>/dev/null
+  fi
+}
+
+cleanup_d() {
+  stop_pid "${client_pid}"
+  client_pid=""
+  stop_pid "${server_pid}"
+  server_pid=""
+  rm -rf "${WORKDIR:-}"
+}
+
+fail_d() {
+  echo "ERROR: $*" >&2
+  cleanup_d
+  trap - EXIT
+  exit 1
+}
+
+# サーバーを起動する。引数は DB パス。成功すると server_pid と SERVER_PORT が設定される。
+start_server() {
+  : > "${SERVER_LOG}"
+  "${WIRE_BIN}" --users "${USERS_FILE}" --db "$1" --bind 127.0.0.1:0 \
+    --ddl-allowed-users "${SS_USER}" >> "${SERVER_LOG}" 2>&1 &
+  server_pid=$!
+  local waited=0
+  SERVER_PORT=""
+  while [ "${waited}" -lt 300 ]; do
+    SERVER_PORT="$(sed -n 's/.*listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' "${SERVER_LOG}" | head -1)"
+    [ -n "${SERVER_PORT}" ] && return 0
+    if ! kill -0 "${server_pid}" 2>/dev/null; then
+      wait "${server_pid}" 2>/dev/null
+      server_pid=""
+      cat "${SERVER_LOG}" >&2
+      fail_d "server exited before listening"
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  cat "${SERVER_LOG}" >&2
+  fail_d "server did not start listening within 30s"
+}
+
+# クライアントのサブコマンドを実行する（失敗は fail_d）。
+sscli() {
+  python3 -I "${CLIENT}" "$1" "${SERVER_PORT}" "${SS_USER}" "${SS_PASS}" "${@:2}" \
+    || fail_d "client subcommand failed: $1 ${*:2} (set ${set_no:-self-check})"
+}
+
+WORKDIR="$(mktemp -d)"
+trap cleanup_d EXIT
+trap 'cleanup_d; exit 130' INT TERM
+USERS_FILE="${WORKDIR}/users.txt"
+SERVER_LOG="${WORKDIR}/server.log"
+CLIENT_LOG="${WORKDIR}/client.log"
+phc="$(printf '%s\n' "${SS_PASS}" | "${WIRE_BIN}" hash-password)" || fail_d "hash-password failed"
+printf '%s:tenant-a:%s\n' "${SS_USER}" "${phc}" > "${USERS_FILE}"
+
+# 判定の負の対照（部分状態・件数の過不足・空を拒否できること）。
+start_server "${WORKDIR}/self-check.redb"
+set_no=""
+sscli ss-self-check
+stop_pid "${server_pid}"
+server_pid=""
+
+d_in_section=0
+d_before_commit=0
+d_after_commit=0
+d_resend=0
+
+for set_no in $(seq 1 "${SETS}"); do
+  DB_PATH="${WORKDIR}/ss_${set_no}.redb"
+  start_server "${DB_PATH}"
+  sscli ss-setup
+  warmup=$((1 + RANDOM % 3))
+  for w in $(seq 0 $((warmup - 1))); do
+    sscli ss-run "${w}"
+  done
+  sscli ss-verify "${warmup}"
+  k="${warmup}"
+  expect="${warmup}"
+
+  for point in in-section before-commit after-commit; do
+    echo "=== sync-section set ${set_no}/${SETS} point ${point} section ${k} ==="
+    : > "${CLIENT_LOG}"
+    python3 -I "${CLIENT}" ss-section "${SERVER_PORT}" "${SS_USER}" "${SS_PASS}" "${k}" "${point}" \
+      >> "${CLIENT_LOG}" 2>&1 &
+    client_pid=$!
+    waited=0
+    paused=false
+    while [ "${waited}" -lt 300 ]; do
+      if grep -Eq "^PAUSED point=${point} section=${k}$" "${CLIENT_LOG}" 2>/dev/null; then
+        paused=true
+        break
+      fi
+      if ! kill -0 "${client_pid}" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if [ "${paused}" != "true" ]; then
+      cat "${CLIENT_LOG}" >&2
+      fail_d "client did not reach the pause point (set ${set_no} point ${point})"
+    fi
+
+    if ! kill -9 "${server_pid}" 2>/dev/null; then
+      fail_d "kill -9 failed for server pid ${server_pid} (set ${set_no} point ${point})"
+    fi
+    wait "${server_pid}" 2>/dev/null
+    server_status=$?
+    server_pid=""
+    if [ "${server_status}" -ne 137 ]; then
+      fail_d "server did not terminate via SIGKILL (wait exit status=${server_status}, expected 137)"
+    fi
+    wait "${client_pid}" 2>/dev/null
+    client_status=$?
+    client_pid=""
+    if [ "${client_status}" -ne 0 ] || ! grep -Eq '^CLOSED$' "${CLIENT_LOG}"; then
+      cat "${CLIENT_LOG}" >&2
+      fail_d "client did not observe the connection closing (set ${set_no} point ${point}, status ${client_status})"
+    fi
+
+    start_server "${DB_PATH}"
+    if [ "${point}" = "after-commit" ]; then
+      expect=$((k + 1))
+      sscli ss-verify "${expect}"
+      sscli ss-resend "${k}" duplicate
+    else
+      sscli ss-verify "${expect}"
+      sscli ss-resend "${k}" applied
+      expect=$((k + 1))
+    fi
+    sscli ss-probe "${k}"
+    sscli ss-verify "${expect}"
+    d_resend=$((d_resend + 1))
+    case "${point}" in
+      in-section) d_in_section=$((d_in_section + 1)) ;;
+      before-commit) d_before_commit=$((d_before_commit + 1)) ;;
+      after-commit) d_after_commit=$((d_after_commit + 1)) ;;
+    esac
+    k=$((k + 1))
+  done
+  stop_pid "${server_pid}"
+  server_pid=""
+done
+
+cleanup_d
+trap - EXIT INT TERM
+
+# 空虚な成功を拒否する: 3 点を各セットで観測し、再送の検査も完了していること。
+if [ "${d_in_section}" -ne "${SETS}" ] || [ "${d_before_commit}" -ne "${SETS}" ] \
+  || [ "${d_after_commit}" -ne "${SETS}" ] || [ "${d_resend}" -ne $((3 * SETS)) ]; then
+  echo "ERROR: stage D did not observe every point (in-section=${d_in_section} before-commit=${d_before_commit} after-commit=${d_after_commit} resend=${d_resend})" >&2
+  exit 1
+fi
+
+echo "crash_test_txn_kill_points.sh: OK (stage A: ${SETS} sets x 3 points = ${completed} SIGKILL reps; stage B (DDL txn): ${SETS} sets x 3 points = ${b_completed} SIGKILL reps; stage C (DDL txn random): ${ROUNDS} rounds, kills in-txn=${c_in_txn} commit-sent=${c_commit_sent} between=${c_between}, final txns=${prev_txns}; stage D (sync section): ${SETS} sets x 3 points, resend checks=${d_resend})"
