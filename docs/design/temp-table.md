@@ -120,6 +120,8 @@ TEMP TABLE（親 Issue #1680・ビヘイビア TABLE-44）の設計記録。仕�
 | 一時表の `FOREIGN KEY`（参照先が永続表） | `42P16` |
 | 一時表の `FOREIGN KEY`（参照先が一時表。実行段は #1684） | `0A000` |
 | 永続 `CREATE TABLE` の `FOREIGN KEY` がこのセッションの一時表名を指す | `42P16` |
+| SERIAL 系の列（SMALLSERIAL・SERIAL・BIGSERIAL。#3604 の決定。下の節） | `0A000` |
+| IDENTITY 列（`GENERATED {ALWAYS\|BY DEFAULT} AS IDENTITY`。同上） | `0A000` |
 
 判定は構造段（VECTOR・ENUM・CTAS）か自セッションの一時カタログだけで行い、永続カタログの存否を
 観測するオラクルにならない。
@@ -343,3 +345,19 @@ TABLE-44 (1)(2)(6) のポインタ。一時表は接続ごとのインメモリ�
 - 確保は件数上限・同名重複の判定の後、行ストアの生成の前に行う。範囲が尽きたら固定文言の `54000`。判定は
   自セッションのカウンタだけで決まる。
 - カタログ（`pg_catalog`・`information_schema`）の参照は `0A000` のまま。RowDescription の table OID も 0 のまま。
+
+## Issue #3604 一時表の SERIAL・IDENTITY（意図的な拒否）
+
+オーナー判断（2026-12-13、Issue #3604 のコメント）で、一時表の SERIAL・IDENTITY は受理せず、意図的な拒否として維持する。実装は対応しない。
+
+- 拒否する形: `CREATE [GLOBAL|LOCAL] TEMP TABLE` の列に SMALLSERIAL・SERIAL・BIGSERIAL、または `GENERATED {ALWAYS|BY DEFAULT} AS IDENTITY` を宣言すること。autocommit でも明示 Tx でも拒否する（明示 Tx の一時表 DDL はもともと `0A000`）。
+- SQLSTATE と固定文言: `0A000`。`serial columns are not supported for temporary tables`・`identity columns are not supported for temporary tables`。
+- 判定位置: スキーマを組み立てる前。行ストアの確保・OID の払い出し・セッションの変更より前に行い、副作用を残さない。判定は構文と自セッションの一時カタログだけで決まり、永続カタログや他テナントの存否を応答に出さない。
+- PostgreSQL 17 との差: PostgreSQL 17 は受理し、一時 SCHEMA に暗黙の SEQUENCE を作る。本リポは拒否する（PostgreSQL 17 の実機照合はしていない）。回避策は、明示値で挿入するか、永続表を使うこと。
+- 理由:
+  - fail-closed で、作成前に副作用なしで拒否できる。
+  - 一時コアは永続 DB の SEQUENCE を解決できない。そのため一時表の `DEFAULT nextval` と生成列は既に拒否している（`sequence-namespace-and-ledger.md` §8.5・`generated-column.md`）。SERIAL・IDENTITY も揃えて拒否し、規則を分けない。
+  - 永続カタログに SEQUENCE を作る案は採らない。一時表の作成は DDL 権限ゲート（SQL-23）を通らないため、ゲートを迂回して永続カタログへ書く経路ができ、2 つのストアにまたがる原子性も崩れる。
+  - 一時コアの中で採番する案は境界を緩めないが、名前解決・`SequenceScope::suspend` との関係・DROP と ON COMMIT DROP の連動・上限への算入という新しい設計論点を生む。需要が出てから再起票する。
+- 変える場合: 一時コア内で暗黙の SEQUENCE を作って採番する案で Issue を再起票する。将来、一時表の `ALTER TABLE` に対応しても、`ADD COLUMN ... SERIAL|IDENTITY` は本決定に従う。
+- 拒否を固定するテスト: `serial_expansion_tests.rs` の `unsupported_forms_are_rejected_without_side_effects` と `identity_column_tests.rs` の `ddl_combination_rules_and_unsupported_forms`（どちらも `intentional:` の注記を付ける）。
