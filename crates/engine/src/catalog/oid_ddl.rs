@@ -814,6 +814,47 @@ pub(crate) fn prefetch_oid_headroom_nowait(
     prefetch_with(storage, tenant, want, false)
 }
 
+/// 明示 Tx が writer を取る文の、先取りの分類。`None`（文脈なし）と [`Self::Always`] は常に先取りする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OidPrefetchClass {
+    /// 払い出しを起こしうる文（DDL・`DO`・ルーチン呼び出し等）。常に先取りする。
+    Always,
+    /// DML・ロックだけの文。払い出しは起こらず、SCHEMA を持たないテナントでは先取りを省ける。
+    SchemaDependent,
+}
+
+/// 明示 Tx の writer 取得前の先取り。省ける場合（`SchemaDependent` で、枠が足りず、自テナントに未充足の
+/// 要求も SCHEMA も無い）は何も書かない。省いた後に払い出しが要る文は、Tx 中の超過の契約（`54000`・要求量の
+/// 記録）で拒否され、再試行では未充足の要求があるため先取りする。判定は自テナントの状態だけで行い、
+/// 読み取りに失敗したら先取りする側へ倒す。
+pub(crate) fn prefetch_oid_headroom_for_writer(
+    storage: &Storage,
+    tenant: &str,
+    class: Option<OidPrefetchClass>,
+    want: u32,
+    wait: bool,
+) -> std::result::Result<(), SqlSurfaceError> {
+    if class == Some(OidPrefetchClass::SchemaDependent) && can_skip_prefetch(storage, tenant, want)
+    {
+        return Ok(());
+    }
+    prefetch_with(storage, tenant, want, wait)
+}
+
+fn can_skip_prefetch(storage: &Storage, tenant: &str, want: u32) -> bool {
+    if validate_tenant(tenant).is_err() {
+        return false;
+    }
+    let alloc = storage.oid_allocator();
+    let want = want.clamp(1, MAX_OIDS_PER_CALL);
+    if alloc.has_pending_demand(tenant) || alloc.headroom_satisfied(tenant, want) {
+        return false;
+    }
+    storage
+        .schema_names_for_tenant(tenant)
+        .is_ok_and(|names| names.is_empty())
+}
+
 fn prefetch_with(
     storage: &Storage,
     tenant: &str,

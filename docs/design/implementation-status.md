@@ -4203,3 +4203,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存・`unsafe`の変更: なし
 - CI: `scripts/change_log_oracle.sh` の除外を 1 件追加（`oid_floor_replay::`。世代進行・昇格・下限の設定は変更ログを有効にしない `Storage` 専用のため強制有効化で拒否される。期待値は変えない）
 - 対象外: 増分バックアップ単独の経路の結合試験（対応しない。物理・PITR と同じ完了点を通るため）
+
+## Issue #4462 スキーマを持たないテナントの明示 Tx で OID の先取りの commit を省く
+
+- 変更: 明示 Tx の writer 取得時の先取りを、DML・ロックだけの文で、自テナントに未充足の要求も SCHEMA も無いときに省く。省いた後の払い出しは既存の `54000`（再試行で収束）。設計記録は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4462）」（自動運転下の判断・オーナーの確認待ち）
+- 実装: `catalog/oid_ddl.rs`（`OidPrefetchClass`・`prefetch_oid_headroom_for_writer`）・`catalog/oid_alloc.rs`（自スコープの状態の照会）・`sql/transaction.rs`（文の分類の保持と `acquire_writer`）・`core.rs`（`oid_prefetch_class`・`execute_in_active_txn` の設定と復元）
+- テスト: `core/oid_ledger_ddl_tests.rs`（commit を省く・`54000` と再試行・DDL 起点・他テナントの非影響・`NOWAIT`）。`deferred_writer_tests.rs` の期待値を `before + 1` へ、`table_generation_bump_coverage.rs` の行番号を更新
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 暗黙 Tx の開始時の先取り（対応しない。開始時に文の分類が無い）・DML の後に払い出しを要する DDL が続く初回の `54000` の解消（対応しない。R4 に反するため）
