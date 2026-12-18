@@ -71,7 +71,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("storage/restore_generation.rs", 171),
     // Issue #4382（OID の払い出しの下限）: `Storage::set_oid_floor` の保守 commit。書き込むのは
     // `oid_floor_state` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない。
-    ("storage/oid_floor_admin.rs", 67),
+    ("storage/oid_floor_admin.rs", 69),
     // Issue #2174（レプリカの適用ループ。RECOVER-15）: `Storage::apply_replicated_records` の保守 commit。
     // 適用するのはプライマリが commit したレコード本体（表の物理的な差分）で、`CATALOG_TABLE` 内の
     // テーブル世代もプライマリ側のバンプ結果が同じレコードに含まれて複製される。レプリカ側で
@@ -130,7 +130,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #4460: `catalog/oid_floor.rs` の `publish_floor` の commit。書き込むのは下限の運搬の表
     // （`oid_floor_carried`）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）。`commit_cleanup` で、キャッシュの世代も進めない。
-    ("catalog/oid_floor.rs", 214),
+    ("catalog/oid_floor.rs", 216),
     // Issue #4380: `catalog/oid_backfill/tests.rs`・`core/oid_ledger_backfill_tests.rs` の試験の commit 入口と
     // `catalog/oid_backfill.rs` の後付けの commit。書き込むのは OID 台帳と払い出し状態の表だけで、
     // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
