@@ -550,31 +550,20 @@ fn row_compare_in_other_paths_never_drops_the_predicate() {
     }
 }
 
-/// 永続化される定義文脈（POLICY・VIEW・部分 INDEX・CHECK）は定義時に拒否され、何も残らない。
-/// POLICY は明示ゲート・部分 INDEX は索引述語の検査で `0A000`、VIEW 本文・CHECK 本体は
-/// 行値を認識せず `42601`。
+/// POLICY の式では行値比較を定義時に拒否し（明示ゲートの `0A000`）、何も残さない。
+/// VIEW 本文・部分索引・CHECK 本体は #4365 で受理した（`sql_t40_up/sql4365_row_compare_definitions.rs`）。
 /// tracked: #3534
 #[test]
-fn row_compare_is_rejected_in_definition_contexts() {
+fn row_compare_is_rejected_in_policy_definitions() {
     let (path, _g) = setup("row-cmp-defs");
     let core = core_at(&path);
-    for (sql, want) in [
-        (
-            "CREATE POLICY p ON t FOR SELECT USING ((a, b) < (3, 5))",
-            "0A000",
+    assert_eq!(
+        code(
+            &core,
+            "CREATE POLICY p ON t FOR SELECT USING ((a, b) < (3, 5))"
         ),
-        (
-            "CREATE VIEW v AS SELECT id FROM t WHERE (a, b) < (3, 5)",
-            "42601",
-        ),
-        ("CREATE INDEX i ON t (a) WHERE (a, b) < (3, 5)", "0A000"),
-        (
-            "ALTER TABLE t ADD CONSTRAINT c CHECK ((a, b) < (3, 5))",
-            "42601",
-        ),
-    ] {
-        assert_eq!(code(&core, sql), want, "{sql}");
-    }
+        "0A000"
+    );
     // 拒否された定義は残らず、平文の SELECT は従来どおり通る（RLS 述語が増えていない）。
     let r = core
         .execute_sql(&ctx("alice"), "SELECT id FROM t WHERE s = 'x' LIMIT 10")

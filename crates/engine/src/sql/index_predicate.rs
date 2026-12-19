@@ -125,6 +125,11 @@ fn map_expression_leaves(
 ) -> Result<WherePredicate, SqlSurfaceError> {
     Ok(match pred {
         WherePredicate::Expression(e) => WherePredicate::Expression(f(e)?),
+        WherePredicate::RowCompare { lhs, op, rhs } => WherePredicate::RowCompare {
+            lhs: lhs.iter().map(f).collect::<Result<_, _>>()?,
+            op: *op,
+            rhs: rhs.iter().map(f).collect::<Result<_, _>>()?,
+        },
         WherePredicate::Not(inner) => {
             WherePredicate::Not(Box::new(map_expression_leaves(inner, f)?))
         }
@@ -243,7 +248,10 @@ pub(crate) fn bind_index_predicate(
             "visible() is not allowed in an index predicate",
         ));
     }
-    for p in &folded {
+    // 行値比較は束縛段と同じ規則で展開した木に対して再判定する（展開形と同じ検査を通す）。
+    let mut lower_budget = crate::sql::udf_call::MAX_EXPR_NODES;
+    let expanded = crate::sql::row_compare::lower_all(&folded, &mut lower_budget)?;
+    for p in &expanded {
         visit_leaves(p, &mut |leaf| match leaf {
             WherePredicate::Expression(e) => {
                 crate::sql::index_expr::check_bound_index_expression_determinism(e, schema)

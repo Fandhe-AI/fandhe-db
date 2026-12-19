@@ -21,7 +21,7 @@ use crate::sql::allowlist::{SqlSurfaceError, WherePredicate};
 use crate::sql::udf_call::{ArrayCmpOp, BinOp, Expr};
 
 /// 述語木（`Or` 分岐・`Not` の内側を含む）に行値比較が残っているか。評価未対応の文脈
-/// （ポリシー式など）が、保存・描画の前に fail-closed で拒否するために使う。
+/// （ポリシー式）が、保存・描画の前に fail-closed で拒否するために使う。
 pub(crate) fn contains_row_compare(preds: &[WherePredicate]) -> bool {
     preds.iter().any(|p| match p {
         WherePredicate::RowCompare { .. } => true,
@@ -57,6 +57,38 @@ pub(crate) fn lower_top_level(
         }
     }
     Ok((out, generated))
+}
+
+/// 述語木（`Or` 分岐を含む）の行値比較をすべて既存の述語へ展開した複製を返す。束縛段が分岐ごとに
+/// 再帰して行う展開と同じ規則で、束縛を通さずに展開後の木を検査したい文脈（部分索引の型依存の
+/// 決定性の再判定）が使う。生きた予算は消費しない（[`lower_row_compare`] と同じく試算のみ）。
+/// `Not` の内側に行値比較が残っていれば `Internal`（構文段が押し下げるため届かない想定）。
+pub(crate) fn lower_all(
+    preds: &[WherePredicate],
+    budget: &mut usize,
+) -> Result<Vec<WherePredicate>, SqlSurfaceError> {
+    let mut out = Vec::with_capacity(preds.len());
+    for p in preds {
+        match p {
+            WherePredicate::RowCompare { lhs, op, rhs } => {
+                out.extend(lower_row_compare(lhs, *op, rhs, budget)?);
+            }
+            WherePredicate::Not(inner)
+                if contains_row_compare(std::slice::from_ref(inner.as_ref())) =>
+            {
+                return Err(internal("negated row comparison reached binding"));
+            }
+            WherePredicate::Or(branches) => {
+                let lowered = branches
+                    .iter()
+                    .map(|b| lower_all(b, budget))
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.push(WherePredicate::Or(lowered));
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    Ok(out)
 }
 
 fn internal(detail: &str) -> SqlSurfaceError {
@@ -285,6 +317,36 @@ mod tests {
         let mut budget = usize::MAX;
         assert!(lower_row_compare(&exprs(1), ArrayCmpOp::Eq, &exprs(1), &mut budget).is_err());
         assert!(lower_row_compare(&exprs(2), ArrayCmpOp::Eq, &exprs(3), &mut budget).is_err());
+    }
+
+    #[test]
+    fn lower_all_expands_inside_or_branches() {
+        let mut budget = 1000usize;
+        let inner = WherePredicate::RowCompare {
+            lhs: exprs(2),
+            op: ArrayCmpOp::Eq,
+            rhs: exprs(2),
+        };
+        let preds = vec![WherePredicate::Or(vec![vec![inner.clone()], vec![inner]])];
+        let out = lower_all(&preds, &mut budget).unwrap();
+        assert!(!contains_row_compare(&out));
+        let [WherePredicate::Or(branches)] = out.as_slice() else {
+            panic!("expected a single Or");
+        };
+        assert_eq!(branches.len(), 2);
+        assert!(branches.iter().all(|b| b.len() == 2));
+        assert_eq!(budget, 1000);
+    }
+
+    #[test]
+    fn lower_all_charges_the_node_budget() {
+        let mut budget = 3usize;
+        let preds = vec![WherePredicate::RowCompare {
+            lhs: exprs(8),
+            op: ArrayCmpOp::Lt,
+            rhs: exprs(8),
+        }];
+        assert!(lower_all(&preds, &mut budget).is_err());
     }
 
     #[test]

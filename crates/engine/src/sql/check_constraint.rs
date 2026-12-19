@@ -123,10 +123,25 @@ fn render_predicate(predicate: &WherePredicate, consts: bool) -> String {
         | WherePredicate::ScalarSubqueryCompare { .. }
         | WherePredicate::QuantifiedSubqueryCompare { .. }
         | WherePredicate::IdCompare { .. }
-        | WherePredicate::CorrelatedExists(_)
-        // 行値比較は CHECK 本体の構文段が認識せず `42601` にするため到達しない（#3255）。
-        | WherePredicate::RowCompare { .. } => String::new(),
+        | WherePredicate::CorrelatedExists(_) => String::new(),
+        WherePredicate::RowCompare { lhs, op, rhs } => render_row_compare(lhs, *op, rhs),
     }
+}
+
+/// 行値比較 `(l1, ...) <op> (r1, ...)` の正規化描画（CHECK・VIEW 本文・部分索引が共有）。
+/// 成分は [`render_expr`]、`!=` は `<>` へ正規化される（構文段は両方を同じ演算子へ畳む）。
+pub(crate) fn render_row_compare(lhs: &[Expr], op: udf_call::ArrayCmpOp, rhs: &[Expr]) -> String {
+    use udf_call::ArrayCmpOp;
+    let side = |items: &[Expr]| items.iter().map(render_expr).collect::<Vec<_>>().join(", ");
+    let op_str = match op {
+        ArrayCmpOp::Eq => "=",
+        ArrayCmpOp::Ne => "<>",
+        ArrayCmpOp::Lt => "<",
+        ArrayCmpOp::Le => "<=",
+        ArrayCmpOp::Gt => ">",
+        ArrayCmpOp::Ge => ">=",
+    };
+    format!("({}) {op_str} ({})", side(lhs), side(rhs))
 }
 
 /// `WherePredicate::Expression` は常に `Expr::Binary { op: <比較演算子>, lhs, rhs }`
@@ -447,6 +462,11 @@ pub(crate) fn normalize_session_local_predicates(predicates: &mut [WherePredicat
     for predicate in predicates {
         match predicate {
             WherePredicate::Expression(e) => normalize_session_local_expr(e),
+            WherePredicate::RowCompare { lhs, rhs, .. } => {
+                lhs.iter_mut()
+                    .chain(rhs.iter_mut())
+                    .for_each(normalize_session_local_expr);
+            }
             WherePredicate::Not(inner) => {
                 normalize_session_local_predicates(std::slice::from_mut(&mut **inner));
             }
@@ -471,8 +491,7 @@ pub(crate) fn normalize_session_local_predicates(predicates: &mut [WherePredicat
             | WherePredicate::ScalarSubqueryCompare { .. }
             | WherePredicate::QuantifiedSubqueryCompare { .. }
             | WherePredicate::IdCompare { .. }
-            | WherePredicate::CorrelatedExists(_)
-            | WherePredicate::RowCompare { .. } => {}
+            | WherePredicate::CorrelatedExists(_) => {}
         }
     }
 }
@@ -600,6 +619,10 @@ fn reject_forbidden_predicate(predicate: &WherePredicate) -> Result<(), SqlSurfa
             "CHECK constraint predicate must not call {name}() (RLS-dependent predicates are not allowed)"
         ))),
         WherePredicate::Expression(expr) => reject_forbidden_expr(expr),
+        // 行値比較は成分ごとに式述語と同じ検査をかける（展開形と同じ拒否）。
+        WherePredicate::RowCompare { lhs, rhs, .. } => {
+            lhs.iter().chain(rhs).try_for_each(reject_forbidden_expr)
+        }
         // SQL-24・TABLE-16（Issue #3244）: 列を左辺にとる `IN`／`BETWEEN`／`IS [NOT] NULL` は
         // 受理する（評価は三値論理。左辺が式・TEXT の `BETWEEN` 等は束縛段が拒否する）。
         WherePredicate::InList { .. }
@@ -660,10 +683,6 @@ fn reject_forbidden_predicate(predicate: &WherePredicate) -> Result<(), SqlSurfa
         | WherePredicate::IdCompare { .. }
         | WherePredicate::CorrelatedExists(_) => Err(SqlSurfaceError::unsupported(
             "CHECK constraint predicate must not contain a subquery",
-        )),
-        // 行値比較は CHECK では未対応（構文段が `42601` にするため通常は到達しない。#3255）。
-        WherePredicate::RowCompare { .. } => Err(SqlSurfaceError::unsupported(
-            "row value comparison is not supported in CHECK constraints",
         )),
     }
 }
@@ -882,6 +901,12 @@ fn referenced_column_names(
     fn collect_predicate_idents<'a>(predicate: &'a WherePredicate, acc: &mut Vec<&'a str>) {
         match predicate {
             WherePredicate::Expression(expr) => collect_idents(expr, acc),
+            // 展開後の整数比較は式フィルタになり他の情報源に入らないため、成分の列をここで集める。
+            WherePredicate::RowCompare { lhs, rhs, .. } => {
+                for e in lhs.iter().chain(rhs) {
+                    collect_idents(e, acc);
+                }
+            }
             WherePredicate::Or(branches) => {
                 for branch in branches {
                     for p in branch {
@@ -908,8 +933,7 @@ fn referenced_column_names(
             | WherePredicate::ScalarSubqueryCompare { .. }
             | WherePredicate::QuantifiedSubqueryCompare { .. }
             | WherePredicate::IdCompare { .. }
-            | WherePredicate::CorrelatedExists(_)
-            | WherePredicate::RowCompare { .. } => {}
+            | WherePredicate::CorrelatedExists(_) => {}
         }
     }
     let mut idents: Vec<&str> = Vec::new();
@@ -1505,6 +1529,44 @@ mod tests {
     use super::*;
     use crate::catalog::{ColumnDef, ColumnType};
     use crate::row_codec::Value;
+
+    /// 行値の比較（`!=`・`IN` の脱糖を含む）は、描画 → 再解析で同じ述語木へ戻る。
+    #[test]
+    fn row_compare_render_roundtrips() {
+        for sql in [
+            "(a, b) < (3, 5)",
+            "(a, b) != (3, 5)",
+            "(a + 1, s) >= (-2, 'it''s')",
+            "(a, b) IN ((1, 1), (2, 2))",
+            "(a, b) NOT IN ((1, 1))",
+            "x = 1 OR (a, b) <= (3, 5)",
+        ] {
+            let parsed = crate::sql::allowlist::parse_check_predicate_text(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            let rendered = render_predicates(&parsed);
+            let reparsed = crate::sql::allowlist::parse_check_predicate_text(&rendered)
+                .unwrap_or_else(|e| panic!("{rendered}: {e:?}"));
+            assert_eq!(parsed, reparsed, "{sql} -> {rendered}");
+        }
+    }
+
+    /// 行値の比較の成分だけで参照される列も依存列に含める。
+    #[test]
+    fn row_compare_components_are_dependent_columns() {
+        let schema = TableSchema::new(
+            "t",
+            vec![
+                ColumnDef::new("a", ColumnType::Integer, true),
+                ColumnDef::new("b", ColumnType::Integer, true),
+                ColumnDef::new("c", ColumnType::Integer, true),
+            ],
+        );
+        let parsed = crate::sql::allowlist::parse_check_predicate_text("(a, b + 1) < (3, 5)")
+            .expect("parse");
+        let cols = referenced_column_names(&schema, &parsed, &[], &[], &[]);
+        assert!(cols.iter().any(|c| c == "a") && cols.iter().any(|c| c == "b"));
+        assert!(!cols.iter().any(|c| c == "c"));
+    }
 
     /// `CREATE TABLE` 文字列から `ValidatedCreateTable`（`checks` を含む）を得る
     /// テスト用ヘルパー。構文段（`sql::allowlist`）の受理を前提にする。

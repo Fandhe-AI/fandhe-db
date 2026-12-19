@@ -5,7 +5,7 @@
 //! PostgreSQL と同じ三値論理で評価されること、形の誤りの fail-closed、DML の副作用範囲、
 //! テナント境界を `EngineCore::execute_sql_in_session` 経由で固定する。
 //! 拡張クエリの `$n`（Issue #3300）の評価・EXPLAIN の展開形一致もここで固定する。RLS 越境は
-//! `table_rls` の `rls10_row_in_paths`。サブクエリ形・定義文脈は #3254 の対象外。
+//! `table_rls` の `rls10_row_in_paths`。サブクエリ形・POLICY の定義文脈は #3254 の対象外（VIEW 本文・部分索引・CHECK は #4365 で受理）。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -407,25 +407,27 @@ fn row_in_in_other_paths_never_drops_the_predicate() {
     }
 }
 
-/// 定義文脈（POLICY・VIEW・部分索引・CHECK）では拒否のまま（受け皿は #3254）。
-/// 行値の IN の要素の成分の `$n` は #3300 で受理し、リテラル形と同じ行集合になる。
+/// POLICY の式では行値の `IN` を定義時に拒否し（明示ゲート）、何も残さない。
+/// VIEW 本文・部分索引・CHECK 本体は #4365 で受理した（`sql_t40_up/sql4365_row_compare_definitions.rs`）。
+/// tracked: #3534
 #[test]
-fn row_in_is_rejected_in_definition_contexts_and_accepts_placeholders() {
+fn row_in_is_rejected_in_policy_definitions() {
     let (path, _g) = setup("row-in-defs");
     let core = core_at(&path);
-    for sql in [
-        "CREATE POLICY p ON t FOR SELECT USING ((a, b) IN ((3, 5)))",
-        "CREATE VIEW v AS SELECT id FROM t WHERE (a, b) IN ((3, 5))",
-        "CREATE INDEX i ON t (a) WHERE (a, b) IN ((3, 5))",
-        "ALTER TABLE t ADD CONSTRAINT c CHECK ((a, b) IN ((3, 5)))",
-    ] {
-        let c = code(&core, sql);
-        assert!(["0A000", "42601"].contains(&c), "{sql}: {c}");
-    }
+    let sql = "CREATE POLICY p ON t FOR SELECT USING ((a, b) IN ((3, 5)))";
+    let c = code(&core, sql);
+    assert!(["0A000", "42601"].contains(&c), "{sql}: {c}");
     let r = core
         .execute_sql(&ctx("alice"), "SELECT id FROM t WHERE s = 'x' LIMIT 10")
         .expect("select after rejected definitions");
     assert_eq!(r.rows.len(), 3);
+}
+
+/// 行値の IN の要素の成分の `$n` は #3300 で受理し、リテラル形と同じ行集合になる。
+#[test]
+fn row_in_accepts_placeholders() {
+    let (path, _g) = setup("row-in-params");
+    let core = core_at(&path);
     let prepared = core
         .parse_sql_prepared("SELECT id FROM t WHERE (a, b) IN (($1, $2), ($3, $4)) LIMIT 10")
         .expect("placeholders in row IN elements are accepted");

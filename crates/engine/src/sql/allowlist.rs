@@ -10308,7 +10308,7 @@ impl<'a> Parser<'a> {
                     self.tokens.get(close_idx + 1),
                     Some(token) if is_where_group_operator_token(token)
                 ) || self.like_follows_group(close_idx)
-                    || self.postfix_follows_group(close_idx);
+                    || self.postfix_follows_group(open_idx, close_idx);
                 if !is_value_group {
                     let next_depth = depth
                         .checked_add(1)
@@ -10337,7 +10337,7 @@ impl<'a> Parser<'a> {
                 self.tokens.get(close_idx + 1),
                 Some(token) if is_where_group_operator_token(token)
             ) || self.like_follows_group(close_idx)
-                || self.postfix_follows_group(close_idx);
+                || self.postfix_follows_group(self.pos, close_idx);
             if !is_value_group {
                 let next_depth = depth
                     .checked_add(1)
@@ -10360,12 +10360,17 @@ impl<'a> Parser<'a> {
 
     /// 閉じ括弧 `close_idx` の直後が式左辺の後置語（`IS [NOT] NULL`・`[NOT] BETWEEN`・`[NOT] IN (`）か。
     /// 真なら括弧は論理グループではなく値式（`(a + 1) IS NULL` 等）で、式述語へ委譲する。
-    /// CHECK 本体では後置語を受理しないため常に偽（従来どおり）。
-    fn postfix_follows_group(&self, close_idx: usize) -> bool {
-        !self.in_check_body
-            && close_idx
-                .checked_add(1)
-                .is_some_and(|i| self.expr_lhs_postfix_at(i).is_some())
+    /// CHECK 本体は式左辺の後置語を受理しないため、行値の `[NOT] IN`（`open_idx` の括弧が行値）だけが真。
+    fn postfix_follows_group(&self, open_idx: usize, close_idx: usize) -> bool {
+        let postfix = close_idx
+            .checked_add(1)
+            .and_then(|i| self.expr_lhs_postfix_at(i));
+        if self.in_check_body {
+            matches!(postfix, Some(ExprPostfix::InList { .. }))
+                && self.row_paren_close_at(open_idx) == Some(close_idx)
+        } else {
+            postfix.is_some()
+        }
     }
 
     /// `(` の位置（`open_idx`）に対応する `)` のトークン位置を探す。`get()` のみを
@@ -10734,7 +10739,7 @@ impl<'a> Parser<'a> {
     /// 現在位置が行値比較の左辺 `( e1 , e2 ... ) <比較演算子>` か（消費しない。Issue #3255）。
     /// 対応する `)` を 1 回だけ線形に探し、その内側に括弧深さ 1 の `,` があり、直後が比較演算子
     /// （`= < > <= >=`・`<>`）のときだけ真。成分 1 個の括弧（`(a) < 3`）は偽で、従来の式経路へ流す。
-    /// CHECK 本体では行値を認識しない（従来どおり `42601`）。先読みは `get()` のみで後戻りしない。
+    /// 先読みは `get()` のみで後戻りしない。
     fn row_compare_ahead(&self) -> bool {
         let Some(close) = self.row_paren_close() else {
             return false;
@@ -10747,17 +10752,22 @@ impl<'a> Parser<'a> {
 
     /// 現在位置が行値の括弧 `( e1 , e2 ... )`（括弧深さ 1 に `,` を持つ）なら対応する `)` の位置を返す
     /// （消費しない）。[`Self::row_compare_ahead`] と [`Self::row_in_ahead`] が共用する。
-    /// CHECK 本体では行値を認識しない。走査は `get()` のみで 1 回の線形走査（後戻りしない）。
+    /// 走査は `get()` のみで 1 回の線形走査（後戻りしない）。
     fn row_paren_close(&self) -> Option<usize> {
-        if self.in_check_body || !matches!(self.peek(), Some(Token::Punct('('))) {
+        self.row_paren_close_at(self.pos)
+    }
+
+    /// [`Self::row_paren_close`] の位置指定版（`open_idx` の括弧が行値かを判定する）。
+    fn row_paren_close_at(&self, open_idx: usize) -> Option<usize> {
+        if !matches!(self.tokens.get(open_idx), Some(Token::Punct('('))) {
             return None;
         }
-        let close = self.find_matching_close_paren(self.pos)?;
+        let close = self.find_matching_close_paren(open_idx)?;
         let mut depth: u32 = 0;
         // 配列コンストラクタ `ARRAY[1, 2]` 内のカンマを行値の区切りと誤認しないよう角括弧の深さも追跡する
         let mut bracket_depth: u32 = 0;
         let mut has_top_level_comma = false;
-        for idx in self.pos..close {
+        for idx in open_idx..close {
             match self.tokens.get(idx) {
                 Some(Token::Punct('(')) => depth = depth.saturating_add(1),
                 Some(Token::Punct(')')) => depth = depth.saturating_sub(1),
@@ -19571,9 +19581,19 @@ fn check_view_body_pred_leaf(pred: &WherePredicate) -> Result<(), SqlSurfaceErro
         | WherePredicate::ScalarSubqueryCompare { .. }
         | WherePredicate::QuantifiedSubqueryCompare { .. }
         | WherePredicate::IdCompare { .. }
-        | WherePredicate::CorrelatedExists(_)
-        // 行値比較は VIEW 本文での評価が未対応のため拒否する（tracked: #3254）。
-        | WherePredicate::RowCompare { .. } => Err(rejected()),
+        | WherePredicate::CorrelatedExists(_) => Err(rejected()),
+        // 行値比較は束縛段が展開形へ脱糖する。成分は式述語と同じく組み込み関数だけに限る。
+        WherePredicate::RowCompare { lhs, rhs, .. } => {
+            if lhs
+                .iter()
+                .chain(rhs)
+                .all(|e| super::udf_call::first_non_builtin_call(e).is_none())
+            {
+                Ok(())
+            } else {
+                Err(rejected())
+            }
+        }
     }
 }
 
@@ -20419,6 +20439,21 @@ fn check_body_pred(
                 }
             }
         },
+        // 行値比較は展開形の式述語と同じ扱い（成分ごとに検査する）。
+        WherePredicate::RowCompare { lhs, rhs, .. } => match policy {
+            BodyExprPolicy::Reject => Err(body_form_unsupported()),
+            BodyExprPolicy::BuiltinOnly => {
+                if lhs
+                    .iter()
+                    .chain(rhs)
+                    .any(|e| super::udf_call::first_non_builtin_call(e).is_some())
+                {
+                    Err(body_form_unsupported())
+                } else {
+                    Ok(())
+                }
+            }
+        },
         WherePredicate::Not(inner) => check_body_pred(inner, lookup, policy, out),
         WherePredicate::Or(branches) => {
             for branch in branches {
@@ -20458,8 +20493,6 @@ fn check_body_pred(
         | WherePredicate::IdCompare { .. }
         | WherePredicate::CorrelatedExists(_)
         | WherePredicate::IsNull { .. } => Ok(()),
-        // 行値比較は本文の列走査が成分を辿れないため fail-closed に拒否する（tracked: #3254）。
-        WherePredicate::RowCompare { .. } => Err(body_form_unsupported()),
     }
 }
 
@@ -20579,7 +20612,8 @@ pub(crate) fn rename_column_in_view_body(
             | WherePredicate::InList { .. }
             | WherePredicate::Between { .. }
             | WherePredicate::IsNull { .. }
-            | WherePredicate::Expression(_) => Ok(()),
+            | WherePredicate::Expression(_)
+            | WherePredicate::RowCompare { .. } => Ok(()),
             WherePredicate::Prefix { lhs, .. } if lhs.as_bare_column().is_some() => Ok(()),
             WherePredicate::Not(inner) => ensure_renamable(inner),
             WherePredicate::Or(branches) => {
@@ -20592,9 +20626,7 @@ pub(crate) fn rename_column_in_view_body(
             | WherePredicate::ScalarSubqueryCompare { .. }
             | WherePredicate::QuantifiedSubqueryCompare { .. }
             | WherePredicate::IdCompare { .. }
-            | WherePredicate::CorrelatedExists(_)
-            // 行値比較は VIEW 本文では未対応（tracked: #3254）。
-            | WherePredicate::RowCompare { .. } => Err(SqlSurfaceError::unsupported(
+            | WherePredicate::CorrelatedExists(_) => Err(SqlSurfaceError::unsupported(
                 "view body WHERE predicate form is not supported",
             )),
         }
@@ -20786,9 +20818,11 @@ fn render_where_predicate(pred: &WherePredicate) -> String {
         | WherePredicate::ScalarSubqueryCompare { .. }
         | WherePredicate::QuantifiedSubqueryCompare { .. }
         | WherePredicate::IdCompare { .. }
-        | WherePredicate::CorrelatedExists(_)
-        // VIEW 本文の検査が行値比較を拒否するため到達しない（tracked: #3254）。
-        | WherePredicate::RowCompare { .. } => String::new(),
+        | WherePredicate::CorrelatedExists(_) => String::new(),
+        // 行値比較は CHECK・部分索引と共有の描画器で描く（往復は保存時のガードが検証する）。
+        WherePredicate::RowCompare { lhs, op, rhs } => {
+            crate::sql::check_constraint::render_row_compare(lhs, *op, rhs)
+        }
     }
 }
 
