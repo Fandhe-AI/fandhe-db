@@ -677,7 +677,11 @@ pub(crate) fn project_merge_row(
     } else {
         // 元の行が無い BY SOURCE の行（`None`）では元の列は NULL。
         let rows: Vec<FromRowRef<'_>> = source.into_iter().collect();
-        let payloads = source_array_payloads(bound, &rows)?;
+        let payloads = if rows.is_empty() {
+            Vec::new()
+        } else {
+            source_array_payloads(bound, &rows)?
+        };
         let extra = if source.is_some() {
             source_extra(bound, &rows, &payloads)?
         } else {
