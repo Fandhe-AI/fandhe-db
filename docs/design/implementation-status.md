@@ -2886,7 +2886,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 許可リストを素の EXPLAIN・ANALYZE 用と VERBOSE 用に分け、結合形（実表 source のみ）を前者で受理した。`run_explain_dml` は結合形を共有 write txn から計画・束縛する（`Merge` の多重防御は残す）。
 - 新設テスト: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`、`wire_proto/sql3777_txn_explain_joined_dml.rs`。設計記録は `explicit-transaction.md` の「#3777 の実装記録」。
-- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE は #3694、多表は #3534。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
+- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE は #4043、多表（2 表以上・`ON` つき）は #4360 で受理済み。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
 
 ## #3778 DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`（親 #3694）
 
@@ -4299,4 +4299,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql42_remainder_numeric_literal.rs`（受理・残す形・テナント境界・副作用なし・CHECK 再オープン）、`wire_sql42_remainder_numeric_types.rs`（OID 1700）、`numeric.rs` の単体。PG17 照合 `scripts/pg17_compare/modulo_numeric/` は受理した形が全件一致。
 - 設計記録: `modulo-operator.md` §3。
 - 対象外（受け皿 #3534）: scale 38 超・38 桁超のリテラル、float8 との混在、他の関数への numeric 引数、`NULLIF`、単項マイナス（`0A000`／`42804`／`42601` のまま `tracked: #3534`）。`INSERT` の `VALUES`・`DEFAULT` の畳み込みは #3534。
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4360: `EXPLAIN UPDATE ... FROM`／`DELETE ... USING` の畳み込み source（SQL-53 (b)・SQL-75・SQL-76・SQL-40・RLS-10）
+
+- 変更: `core/explain_dml.rs` の fold 拒否を外し、source の部分木を合成 JOIN の `prepare_join` から組む（`folded_source_explain_node`）。`sql/explain_dml.rs` の `joined_explain_tree` は source の `ExplainNode` を受け取る。設計は `update-from-delete-using.md`「Issue #4360」
+- テスト: `sql4360_explain_dml_multi_source.rs`（木が SELECT の JOIN と一致・副作用ゼロ・ANALYZE が本体と一致・拒否コードの一致・3 テナント不変・VERBOSE/JSON・DDL 済み Tx の 2 世界一致）。`sql75_explain_dml.rs` の多表行は受理側へ移した
+- PG17 照合: 設計記録に記載（17.12）
+- 対象外: サブクエリ述語の EXPLAIN UPDATE/DELETE は PG17 が受理するが未対応（受け皿 #3534）。対象と source をまたぐ非等値・`OR` の fold は #3534。ビュー・matview 元は #3533。DDL 済み Tx の `removed`・guarded は #4335・#4345
 - 依存・`unsafe`・CI の変更: なし

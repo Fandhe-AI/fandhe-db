@@ -199,7 +199,7 @@ SQL-53 (b)・SQL-75・SQL-76 のポインタ。`EXPLAIN [ANALYZE|VERBOSE|(オプ
 - **ANALYZE**: 既存の DML ANALYZE（#2055）と同じ契約で実際に実行する。autocommit は暗黙 Tx で実行して commit、明示 Tx は同じ Tx 上で実行（`ROLLBACK` で戻る）、`USING OPERATION_ID` は台帳に記録される。`actual_rows` は `RETURNING` の可視行数（無ければ 0）。`READ ONLY` Tx は `25006`
 - **VERBOSE**: `RETURNING` の列を `output:` に出す（Describe と同じ列）。`FORMAT JSON` は既存の包みで通り、`ANALYZE` との併用は `0A000`
 - **権限**: 非 EXPLAIN と同じビット（対象表 `UPDATE|SELECT`／`DELETE|SELECT`、FROM／USING 側の SELECT）。EXPLAIN は抜け道にならない
-- **まだ拒否する形**: target がビューの形・一時表が関与する形（FROM／USING 側の単純形ビューは #3292 で受理済みで、EXPLAIN も同じ計画を返す）、FROM 内の JOIN ON・多方向結合（DML 本体の多方向結合は #3294 で受理済み。EXPLAIN の木の組み立ては source 1 個前提のままで、EXPLAIN の残件の受け皿は #3534）、分割実行（`PARTITIONED`）、セッション無しの入口
+- **まだ拒否する形**: target がビューの形・一時表が関与する形（FROM／USING 側の単純形ビューは #3292 で受理済みで、EXPLAIN も同じ計画を返す）、FROM 内の JOIN ON・多方向結合（DML 本体の多方向結合は #3294 で受理済み。EXPLAIN も #4360 で受理済み。下の「Issue #4360」節）、分割実行（`PARTITIONED`）、セッション無しの入口
 
 ## `$n` と公開名重複（Issue #3297）
 
@@ -227,3 +227,14 @@ SQL-53 (b)・RLS-10・RECOVER-10・RECOVER-11・SQL-28 のポインタ。依存�
 - **権限・RLS**: 変更なし。FROM 側の SELECT 権限はトークン走査の読み取りゲート、source の走査は書き込むセッションの `PolicyContext`
 - **判定順**: 式の型検査は変換器が行うため、`RETURNING` の束縛エラーが式の `42804` より先に返ることがある（どちらも書き込み前の拒否）
 - **RETURNING の式**: FROM／USING 側の列を参照する式は Issue #3557 で受理した。まだ拒否する形は source の疑似列 `id`・写像できない型・MERGE の source 参照（`0A000`。受け皿は #3534）
+
+## Issue #4360: 畳み込み source の EXPLAIN（SQL-53 (b)・SQL-75・SQL-76・SQL-80・SQL-40・RLS-10）
+
+- **木**: 根（`update`／`delete`）の下に外側の `join`（`hash`・`inner`・対象表 `relation: 1` と source の部分木）。source の部分木は、本体が使う合成 JOIN（`FoldedSource::projected_join`）を `prepare_join` に通し、SELECT の JOIN と同じ `explain_tree_with_side_nodes` で組む（relation 番号は 2 起点）。第 2 の分類器は持たない。単一 source の出力は従来と同一
+- **fail-closed**: 派生表・CTE の側（`cte_inputs`）は固定文言の `0A000`。対象と source をまたぐ残余は計画段が従来どおり `0A000`。`ANALYZE` は本体をそのまま実行する（書き込み範囲・行数は本体と同じ）
+- **DDL 済みの Tx**: 許可ゲートが本体と同じ述語（`dml_sources_wired`）を使うため、同じ DDL を先に確定させた世界と一致する（結合テストで固定）
+- **VERBOSE・JSON**: 静的な木の経路を共有するため同時に受理（`output:` を除けば素の木と同じ）。`ANALYZE` と `FORMAT JSON` の併用は従来どおり `0A000`
+- **PG17 照合**（`postgres:17`・17.12。木の形は比べず、受理か拒否かと ANALYZE の行数だけを比べる。本実装の語彙は実行器の実経路を写す閉じた契約のため）:
+  - 受理: `UPDATE a SET v='z' FROM pt, nn WHERE a.k=pt.k AND pt.k=nn.k`／`UPDATE ... FROM pt JOIN nn ON ...`／`DELETE FROM a USING pt LEFT JOIN nn ON ...`／`EXPLAIN ANALYZE DELETE ... USING pt, nn ... RETURNING`（actual rows=1）
+  - 拒否: `DELETE FROM a USING pt JOIN nn ON a.k = nn.k WHERE ...`（`ON` から対象表は見えない。本実装は `42P01`）
+  - `EXPLAIN DELETE FROM a WHERE k IN (SELECT k FROM pt)` は PG17 が受理する。本実装は未対応（`42601` 固定のまま。受け皿は #3534）。受理にはサブクエリ段の静的な木・ANALYZE 経路のガード撤去・DDL 済み Tx のゲート見直しが要る

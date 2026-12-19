@@ -101,14 +101,14 @@ pub(crate) struct JoinedExplainShape {
 
 /// 結合形 DML（`UPDATE ... FROM`／`DELETE ... USING`）の段の木を組む（Issue #3293）。
 /// 根は `update`／`delete`、子は `join` 1 節で、その下に対象表（probe 側。`relation: 1`・全走査）と
-/// FROM／USING 側（build 側。`relation: 2`）の `scan` を並べる。結合方式が `hash` 固定なのは実行器
+/// FROM／USING 側（build 側）の部分木 `source` を並べる。結合方式が `hash` 固定なのは実行器
 /// （`sql::join::dml`）が常にハッシュ結合だからで、実行器が変わるときはここも一緒に変えること。
-/// `source_scan_lines` は FROM／USING 側の走査分類の行（`EngineCore::scan_explain_lines` の結果。
-/// 実行器と同じ `source_bound_scan` から作る）。行数・見積もり・表名・別名・値は載せない
-/// （SQL-75 (5)・RLS-10）。FROM 内の JOIN ON・多方向結合（#3294）が入るときは relation 数に合わせて拡張する。
+/// `source` は単一表なら `relation: 2` の `scan` 節、畳み込み source（Issue #4360）なら結合の部分木
+/// （relation 番号は 2 起点）で、呼び出し側が実行器と同じ束縛から作る。行数・見積もり・表名・別名・値は載せない
+/// （SQL-75 (5)・RLS-10）。
 pub(crate) fn joined_explain_tree(
     shape: &JoinedExplainShape,
-    source_scan_lines: Vec<String>,
+    source: ExplainNode,
 ) -> Result<ExplainNode, ExplainTreeError> {
     let stage = if shape.assignments.is_some() {
         "update"
@@ -141,7 +141,7 @@ pub(crate) fn joined_explain_tree(
         &[],
     );
     join.push_child(crate::sql::join::side_scan_node(0, target_lines)?)?;
-    join.push_child(crate::sql::join::side_scan_node(1, source_scan_lines)?)?;
+    join.push_child(source)?;
     root.push_child(join)?;
     Ok(root)
 }
@@ -315,10 +315,14 @@ mod tests {
                 has_operation_id: false,
                 join_keys: 2,
             },
-            vec![
-                "scalar_plan: plain_scan".to_string(),
-                "access_path: full_scan".to_string(),
-            ],
+            crate::sql::join::side_scan_node(
+                1,
+                vec![
+                    "scalar_plan: plain_scan".to_string(),
+                    "access_path: full_scan".to_string(),
+                ],
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -356,7 +360,8 @@ mod tests {
                 has_operation_id: true,
                 join_keys: 1,
             },
-            vec!["scalar_plan: plain_scan".to_string()],
+            crate::sql::join::side_scan_node(1, vec!["scalar_plan: plain_scan".to_string()])
+                .unwrap(),
         )
         .unwrap();
         let lines = node.into_lines();
