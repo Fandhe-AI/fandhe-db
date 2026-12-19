@@ -133,6 +133,7 @@ fn row_compare_round_trips_and_lists_component_columns() {
 }
 
 /// 予約列・`visible()` は成分に置いても展開形と同じ `42601`。形の不一致も固定文言で拒否される。
+/// intentional: docs/design/row-compare-definition-contexts.md
 #[test]
 fn row_compare_components_keep_scalar_rejections() {
     assert_eq!(code("(n, tenant_id) = (1, 'a')"), "42601");

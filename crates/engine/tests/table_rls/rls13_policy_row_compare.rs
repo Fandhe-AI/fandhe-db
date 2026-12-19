@@ -330,6 +330,7 @@ fn evaluation_failure_is_fail_closed_and_never_reads_other_tenants() {
 }
 
 /// 拒否のパリティ: スカラー形と同じ SQLSTATE で拒否され、定義も台帳も残さない。
+/// tracked: #3534
 #[test]
 fn rejected_forms_leave_no_side_effects() {
     let (core, _p, _g) = open_core("rls13-rowcmp-reject");
@@ -400,7 +401,8 @@ fn component_columns_are_dependency_guarded() {
     }
 }
 
-/// 論理ダンプへ出ない・上限: 長い成分列でも DDL が受理した式は読み書きの両経路で再束縛できる。
+/// 上限: 長い成分列でも DDL が受理した式は読み書きの両経路で再束縛でき、過大な式は拒否されて何も残さない。
+/// intentional: docs/design/row-compare-definition-contexts.md
 #[test]
 fn accepted_long_forms_rebind_on_read_and_write() {
     let (core, _p, _g) = open_core("rls13-rowcmp-long");
