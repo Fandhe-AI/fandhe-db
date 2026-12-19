@@ -23502,7 +23502,14 @@ pub(crate) fn validate_sequence_function_tokens(
             }
         };
         p.expect_punct(',')?;
+        // PL/pgSQL の変数は分類専用のプレースホルダで受け、置換後に数値リテラルとして再検証する。
+        let value_var = p.peek_is_scope_var_at(p.pos);
+        if value_var {
+            p.sink_mark(p.pos, super::colref_sink::Role::SequenceValue);
+            p.advance();
+        }
         match p.peek() {
+            _ if value_var => {}
             Some(Token::Number(_) | Token::Punct('-' | '+')) => {}
             Some(Token::StringLiteral(_)) => {
                 return Err(SqlSurfaceError::unsupported(
@@ -23511,13 +23518,17 @@ pub(crate) fn validate_sequence_function_tokens(
             }
             _ => return Err(not_standalone()),
         }
-        let value = p.expect_signed_i64()?;
+        let value = if value_var { 0 } else { p.expect_signed_i64()? };
         let is_called = if matches!(p.peek(), Some(Token::Punct(','))) {
             p.advance();
-            match p.advance() {
-                Some(Token::Ident(w)) if w.eq_ignore_ascii_case("TRUE") => true,
-                Some(Token::Ident(w)) if w.eq_ignore_ascii_case("FALSE") => false,
-                _ => return Err(not_standalone()),
+            if p.take_scope_var_slot() {
+                true
+            } else {
+                match p.advance() {
+                    Some(Token::Ident(w)) if w.eq_ignore_ascii_case("TRUE") => true,
+                    Some(Token::Ident(w)) if w.eq_ignore_ascii_case("FALSE") => false,
+                    _ => return Err(not_standalone()),
+                }
             }
         } else {
             true

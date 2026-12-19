@@ -552,12 +552,13 @@ fn smallint_column_out_of_range_is_22003() {
     );
 }
 
+// tracked: #3534
 #[test]
 fn unsupported_positions_are_fail_closed() {
     let (_p, _g, core, mut s) = fixture("seq-unsupported");
     ok(&core, "alice", &mut s, &insert_next(1, "op1"));
     for sql in [
-        "SELECT nextval('s') FROM t LIMIT 1",
+        "SELECT DISTINCT ON (id) nextval('s') FROM t",
         "SELECT id FROM t WHERE n = nextval('s') LIMIT 1",
         "INSERT INTO t (id, n) VALUES (7, nextval('s')) ON CONFLICT (id) DO NOTHING \
          USING OPERATION_ID 'u2'",

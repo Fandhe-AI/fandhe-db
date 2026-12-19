@@ -408,17 +408,14 @@ fn tenants_are_isolated() {
     }
 }
 
-/// 残る拒否（受け皿 #3534）。いずれも値を消費しない。
-// tracked: #3534
+/// 残る拒否（受け皿 #4363）。いずれも値を消費しない。
+// tracked: #4363
 #[test]
 fn unsupported_combinations_are_rejected_without_consuming() {
     let (core, _g, mut s) = setup("sql4280_reject", 2);
     auto(&core, &mut s, "CREATE VIEW v AS SELECT a FROM t").unwrap();
     for q in [
         "SELECT a + nextval('sq') FROM t",
-        "SELECT nextval('sq') FROM t ORDER BY a",
-        "SELECT nextval('sq') FROM t LIMIT 1",
-        "SELECT nextval('sq') FROM t LIMIT 1 OFFSET 1",
         "SELECT DISTINCT nextval('sq') FROM t",
         "SELECT max(a), nextval('sq') FROM t",
         "SELECT nextval('sq') FROM t GROUP BY a",
@@ -553,7 +550,7 @@ fn guarded_ddl_transaction_accepts_sequence_scan() {
 }
 
 /// 一時表に対する採番付き走査は Describe と Execute が同じ SQLSTATE で拒否する（残る拒否。受け皿 #3534）。
-// tracked: #3534
+// tracked: #4363
 #[test]
 fn temp_table_sequence_scan_describe_matches_execute() {
     let (core, _g, mut s) = setup("sql4280_temp", 1);
@@ -569,4 +566,30 @@ fn temp_table_sequence_scan_describe_matches_execute() {
         .expect_err("describe must reject");
     assert_eq!(desc.wire_code(), exec);
     assert_eq!(next(&core, &mut s, "sq"), 1);
+}
+
+/// 組み替え前の LIMIT・OFFSET は採番前に範囲検証され、拒否は値を消費しない。
+#[test]
+fn invalid_limit_offset_is_rejected_before_consuming() {
+    let (core, _g, mut s) = setup("sql4280_bad_limit_offset", 2);
+    for sql in [
+        "SELECT nextval('sq') FROM t LIMIT 0 OFFSET 1",
+        "SELECT nextval('sq') FROM t LIMIT 1 OFFSET 10001",
+        "SELECT nextval('sq') FROM t LIMIT 10001 OFFSET 1",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "22000", "{sql}");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+}
+
+/// 読み飛ばしを含む取得件数は利用者向けの LIMIT 範囲と分ける（`LIMIT 10000 OFFSET 1` は範囲内）。
+#[test]
+fn limit_at_the_cap_with_offset_is_accepted() {
+    let (core, _g, mut s) = setup("sql4280_cap_offset", 2);
+    let out = auto(
+        &core,
+        &mut s,
+        "SELECT nextval('sq') FROM t LIMIT 10000 OFFSET 1",
+    );
+    assert_eq!(grid(out), vec![some(&[2])]);
 }

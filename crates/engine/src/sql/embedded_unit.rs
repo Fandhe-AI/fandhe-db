@@ -138,6 +138,15 @@ pub(crate) fn parse_unit_with_target<L: TableLookup>(
                 )),
             }
         }
+        // 単独形の `setval` は専用の検証器が変数の位置（値は整数だけ）を記録する。拒否される形は
+        // 一般の経路へ回し、実行時に従来どおり拒否する。
+        _ if is_root
+            && allowlist::is_sequence_function_select(tokens)
+            && matches!(tokens.get(1), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("setval"))
+            && allowlist::validate_sequence_function_tokens(tokens).is_ok() =>
+        {
+            Ok((summary(UnitKind::Select), None))
+        }
         _ => {
             allowlist::validate_sql_tokens_with_subquery_ctx_limits(tokens, lookup, depth, limits)?;
             Ok((summary(UnitKind::Select), None))

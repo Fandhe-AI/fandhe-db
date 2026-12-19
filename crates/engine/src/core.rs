@@ -16276,7 +16276,11 @@ impl EngineCore {
                 // Issue #4280: 採番項目は抜き取って残りだけを束縛し、列メタは位置どおりに合流する（値は消費しない）。
                 let seq_plan =
                     if crate::sql::sequence_scan::scan_calls_sequence(validated, session.udfs()) {
-                        Some(crate::sql::sequence_scan::split(validated, session.udfs())?)
+                        Some(crate::sql::sequence_scan::split(
+                            validated,
+                            session.udfs(),
+                            limits,
+                        )?)
                     } else {
                         None
                     };

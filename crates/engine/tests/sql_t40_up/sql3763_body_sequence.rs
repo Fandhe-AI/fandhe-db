@@ -134,40 +134,133 @@ fn do_block_accepts_body_sequence_calls() {
     assert_eq!(auto_next(&core, "alice", "s"), 41);
 }
 
-/// 数値変数の `setval`・`STABLE` 関数は閉じたままで、採番を消費しない。
-/// 数値変数の `setval` は PG17 が受理する未実装の形（受け皿は #3534）。`STABLE` 関数の本体の採番は書き込み禁止の
-/// 関数を閉じる安全弁で、根拠は `sequence-namespace-and-ledger.md`「Issue #4211 実装記録」の既知の差。
-// tracked: #3534
+/// `STABLE` 関数の本体の採番は書き込み禁止の関数を閉じる安全弁で、採番を消費しない。
+/// 根拠は `sequence-namespace-and-ledger.md`「Issue #4211 実装記録」の既知の差。
 // intentional: docs/design/sequence-namespace-and-ledger.md
 #[test]
-fn closed_forms_stay_rejected_and_consume_nothing() {
-    let (core, _g) = new_core("sql3763-closed");
+fn stable_function_body_stays_rejected_and_consumes_nothing() {
+    let (core, _g) = new_core("sql3763-stable");
+    probe_table(&core, "alice");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
+    let mut s = bound_session();
+    let sql = "CREATE FUNCTION c() RETURNS bigint LANGUAGE plpgsql STABLE AS $$ DECLARE x BIGINT; BEGIN x := nextval('s'); RETURN x; END $$";
+    sess_run(&core, "alice", &mut s, sql).expect("create");
+    let err = sess_run(&core, "alice", &mut s, "SELECT c()").expect_err("closed form");
+    assert!(["0A000", "42883"].contains(&err.wire_code()));
+    assert_eq!(auto_next(&core, "alice", "s"), 10);
+}
+
+/// 整数型変数（smallint・integer・bigint）を値に使う `setval`（PG17 実測: 次の `nextval` は値 + 1、
+/// `false` なら値そのもの）。
+#[test]
+fn integer_variable_setval_sets_like_the_literal_form() {
+    let (core, _g) = new_core("sql3763-setval-var");
+    probe_table(&core, "alice");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
+    let mut s = bound_session();
+    let defs = [
+        ("big", "DECLARE x BIGINT := 100; BEGIN PERFORM setval('s', x); RETURN 0; END", 101),
+        ("small", "DECLARE x SMALLINT := 7; BEGIN PERFORM setval('s', x); RETURN 0; END", 8),
+        ("int_false", "DECLARE x INTEGER := 40; BEGIN PERFORM setval('s', x, false); RETURN 0; END", 40),
+        (
+            "bool_var",
+            "DECLARE x BIGINT := 60; b BOOLEAN := false; BEGIN PERFORM setval('s', x, b); RETURN 0; END",
+            60,
+        ),
+        ("assign", "DECLARE x BIGINT := 70; y BIGINT; BEGIN y := setval('s', x); RETURN y; END", 71),
+        (
+            "into",
+            "DECLARE x BIGINT := 80; y BIGINT; BEGIN SELECT setval('s', x) INTO y; RETURN y; END",
+            81,
+        ),
+    ];
+    for (name, body, expected) in defs {
+        let sql = format!(
+            "CREATE FUNCTION f_{name}() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ {body} $$"
+        );
+        sess_run(&core, "alice", &mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        sess_run(&core, "alice", &mut s, &format!("SELECT f_{name}()"))
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(auto_next(&core, "alice", "s"), expected, "{name}");
+    }
+}
+
+/// `DO` の本体でも整数変数の `setval` を受理する。
+#[test]
+fn do_block_accepts_integer_variable_setval() {
+    let (core, _g) = new_core("sql3763-do-setval");
+    probe_table(&core, "alice");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
+    auto_ok(
+        &core,
+        "alice",
+        "DO $$ DECLARE x BIGINT := 90; BEGIN PERFORM setval('s', x); END $$",
+    );
+    assert_eq!(auto_next(&core, "alice", "s"), 91);
+}
+
+/// numeric・浮動小数・text 変数の `setval` は PG17 と同じく関数が無く（`42883`）、状態は変わらない。
+// intentional: docs/design/plpgsql-subset.md
+#[test]
+fn non_integer_variable_setval_is_undefined_and_consumes_nothing() {
+    let (core, _g) = new_core("sql3763-setval-nonint");
+    probe_table(&core, "alice");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
+    let mut s = bound_session();
+    for (i, decl) in ["NUMERIC(10,2) := 5", "DOUBLE PRECISION := 5", "TEXT := '5'"]
+        .iter()
+        .enumerate()
+    {
+        let sql = format!(
+            "CREATE FUNCTION n{i}() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ DECLARE x {decl}; BEGIN PERFORM setval('s', x); RETURN 0; END $$"
+        );
+        sess_run(&core, "alice", &mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let err =
+            sess_run(&core, "alice", &mut s, &format!("SELECT n{i}()")).expect_err("undefined");
+        assert_eq!(err.wire_code(), "42883", "{decl}");
+    }
+    assert_eq!(auto_next(&core, "alice", "s"), 10);
+}
+
+/// NULL 変数・式引数の `setval` は閉じたままで、状態を変えない（PG17 は受理する未実装の形）。
+// tracked: #4363
+#[test]
+fn null_and_expression_setval_stay_rejected_and_consume_nothing() {
+    let (core, _g) = new_core("sql3763-setval-closed");
     probe_table(&core, "alice");
     auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
     let mut s = bound_session();
     let bodies = [
-        (
-            "VOLATILE",
-            "DECLARE x BIGINT := 5; BEGIN PERFORM setval('s', x); RETURN 0; END",
-        ),
-        (
-            "STABLE",
-            "DECLARE x BIGINT; BEGIN x := nextval('s'); RETURN x; END",
-        ),
+        "DECLARE x BIGINT; BEGIN PERFORM setval('s', x); RETURN 0; END",
+        "DECLARE x BIGINT := 5; BEGIN PERFORM setval('s', x + 1); RETURN 0; END",
     ];
-    for (i, (vol, body)) in bodies.iter().enumerate() {
-        let sql =
-            format!("CREATE FUNCTION c{i}() RETURNS bigint LANGUAGE plpgsql {vol} AS $$ {body} $$");
-        sess_run(&core, "alice", &mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        let err =
-            sess_run(&core, "alice", &mut s, &format!("SELECT c{i}()")).expect_err("closed form");
-        assert!(
-            ["0A000", "42883"].contains(&err.wire_code()),
-            "{body}: {}",
-            err.wire_code()
+    for (i, body) in bodies.iter().enumerate() {
+        let sql = format!(
+            "CREATE FUNCTION c{i}() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ {body} $$"
         );
+        sess_run(&core, "alice", &mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let err = sess_run(&core, "alice", &mut s, &format!("SELECT c{i}()")).expect_err("closed");
+        assert_eq!(err.wire_code(), "0A000", "{body}");
     }
     assert_eq!(auto_next(&core, "alice", "s"), 10);
+}
+
+/// 他テナントの同名 SEQUENCE の状態は、変数経由の `setval` でも変わらない。
+#[test]
+fn variable_setval_does_not_touch_other_tenants() {
+    let (core, _g) = new_core("sql3763-setval-tenants");
+    probe_table(&core, "alice");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
+    let mut s = bound_session();
+    let sql = "CREATE FUNCTION v() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ DECLARE x BIGINT := 500; BEGIN PERFORM setval('s', x); RETURN 0; END $$";
+    sess_run(&core, "alice", &mut s, sql).expect("create");
+    sess_run(&core, "alice", &mut s, "SELECT v()").expect("call");
+    assert_eq!(auto_next(&core, "alice", "s"), 501);
+    for t in ["bob", "carol"] {
+        let sql = "SELECT nextval('s')";
+        let v = returned_int(sql, auto(&core, t, sql).expect("nextval"));
+        assert_eq!(v, 10, "{t}");
+    }
 }
 
 /// 本体の式位置の `nextval` は VOLATILE 関数で受理し、1 回だけ採番する。

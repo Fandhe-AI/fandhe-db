@@ -6,7 +6,8 @@
 //! 評価順は行優先・項目の左から右。エラー文言に名前・値を含めない。
 
 use crate::sql::allowlist::{
-    ConstSelectItem, Projection, SelectItem, SqlSurfaceError, ValidatedConstSelect, ValidatedScan,
+    ConstSelectItem, Projection, ScanOrderKey, SelectItem, SqlSurfaceError, ValidatedConstSelect,
+    ValidatedScan,
 };
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult};
 use crate::sql::routine_fold::{FoldMode, Folder};
@@ -20,6 +21,11 @@ pub(crate) struct SequenceScanPlan {
     pub(crate) items: ValidatedConstSelect,
     /// 採番項目の元の SELECT リスト上の位置（昇順）。
     pub(crate) positions: Vec<usize>,
+    /// 採番したうえで結果の先頭から捨てる行数（`OFFSET`。PG は読み飛ばした行も消費する）。
+    pub(crate) skip: usize,
+    /// `LIMIT + OFFSET` が結果行数上限を超え、内部の取得件数を上限へ丸めたか。
+    /// 真のとき実行段は、走査結果が上限に達していたら採番前に `54000` で拒否する。
+    pub(crate) fetch_clamped: bool,
 }
 
 /// 式が (`nextval`／`currval` を含むか, ルーチンを含むか, `nextval` を含むか)。
@@ -55,7 +61,7 @@ pub(crate) fn scan_calls_nextval(v: &ValidatedScan, registry: &UdfRegistry) -> b
 
 pub(crate) fn unsupported() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(
-        "nextval and currval in a FROM query support only a constant select-list item on a single table without ORDER BY, LIMIT, OFFSET, windows or subqueries",
+        "nextval and currval in a FROM query support only a constant select-list item on a single table with ORDER BY keys that do not reference it, LIMIT and OFFSET, without windows, ties or subqueries",
     )
 }
 
@@ -65,12 +71,9 @@ pub(crate) fn unsupported() -> SqlSurfaceError {
 pub(crate) fn split(
     v: &ValidatedScan,
     registry: &UdfRegistry,
+    limits: &crate::result_limits::ResultLimits,
 ) -> Result<SequenceScanPlan, SqlSurfaceError> {
-    if !v.order_by.is_empty()
-        || !v.order_keys.is_empty()
-        || !v.limit_implicit
-        || v.offset != 0
-        || !v.window_items.is_empty()
+    if !v.window_items.is_empty()
         || v.distinct_on.is_some()
         || v.with_ties
         || v.has_value_subqueries()
@@ -101,6 +104,7 @@ pub(crate) fn split(
     if seq_items.is_empty() {
         return Err(unsupported());
     }
+    let new_keys = remap_order_keys(v, registry, &seq_items, &positions)?;
     let projection = if rest.iter().all(|i| matches!(i, SelectItem::Column(_))) {
         Projection::Columns(
             rest.into_iter()
@@ -115,6 +119,31 @@ pub(crate) fn split(
     };
     let mut remaining = v.clone();
     remaining.projection = projection;
+    if let Some(keys) = new_keys {
+        remaining.order_keys = keys;
+    }
+    let mut skip = 0usize;
+    let mut fetch_clamped = false;
+    // 組み替え前の LIMIT・OFFSET を通常の走査と同じ範囲検証へ通し、不正入力は採番前に拒否する。
+    let limit = if v.limit_implicit {
+        None
+    } else {
+        Some(crate::sql::parser::validate_search_limit_with(
+            v.limit, limits,
+        )?)
+    };
+    let offset = crate::sql::parser::validate_search_offset(v.offset)?;
+    if offset != 0 {
+        skip = offset;
+        remaining.offset = 0;
+        if let Some(limit) = limit {
+            // 読み飛ばしを含む内部の取得件数は利用者向けの LIMIT 範囲と分け、上限へ丸める。
+            let cap = limits.max_result_rows();
+            let fetch = limit.checked_add(offset).ok_or_else(unsupported)?;
+            fetch_clamped = fetch > cap;
+            remaining.limit = u32::try_from(fetch.min(cap)).map_err(|_| unsupported())?;
+        }
+    }
     Ok(SequenceScanPlan {
         remaining,
         items: ValidatedConstSelect {
@@ -125,7 +154,64 @@ pub(crate) fn split(
             offset: None,
         },
         positions,
+        skip,
+        fetch_clamped,
     })
+}
+
+/// 採番項目を参照する `ORDER BY` キーを拒否し、序数キーを採番項目除去後の位置へ付け替える。
+/// 序数キーを含むときだけ `Some(新しい order_keys)` を返す。
+fn remap_order_keys(
+    v: &ValidatedScan,
+    registry: &UdfRegistry,
+    seq_items: &[ConstSelectItem],
+    positions: &[usize],
+) -> Result<Option<Vec<ScanOrderKey>>, SqlSurfaceError> {
+    let refs_seq_name = |name: &str| {
+        name == "nextval"
+            || name == "currval"
+            || seq_items.iter().any(|i| i.alias.as_deref() == Some(name))
+    };
+    for k in &v.order_by {
+        if refs_seq_name(&k.column) {
+            return Err(unsupported());
+        }
+    }
+    let mut out = Vec::with_capacity(v.order_keys.len());
+    let mut changed = false;
+    for key in &v.order_keys {
+        match key {
+            ScanOrderKey::Column { key: k, .. } if refs_seq_name(&k.column) => {
+                return Err(unsupported());
+            }
+            ScanOrderKey::Expr { expr, .. } if detect(expr, registry).0 => {
+                return Err(unsupported());
+            }
+            ScanOrderKey::Ordinal {
+                position,
+                descending,
+                nulls,
+            } => {
+                let idx = usize::try_from(*position)
+                    .ok()
+                    .and_then(|p| p.checked_sub(1))
+                    .ok_or_else(unsupported)?;
+                if positions.contains(&idx) || idx >= items_of(v).len() {
+                    return Err(unsupported());
+                }
+                let before = positions.iter().filter(|&&p| p < idx).count();
+                let new_pos = i64::try_from(idx - before + 1).map_err(|_| unsupported())?;
+                changed = true;
+                out.push(ScanOrderKey::Ordinal {
+                    position: new_pos,
+                    descending: *descending,
+                    nulls: *nulls,
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    Ok(changed.then_some(out))
 }
 
 fn too_large() -> SqlSurfaceError {
