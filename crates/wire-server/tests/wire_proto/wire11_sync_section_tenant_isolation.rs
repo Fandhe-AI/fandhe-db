@@ -229,16 +229,6 @@ fn assert_no_leak(label: &str, observer: usize, observed: &[String]) {
 /// 区間を全 (観測者 × 他テナントの状態) で流し、応答列が `expected` と完全一致し、
 /// 区間の後に他テナントの行が変わらず観測者の行が基準行だけであることを確かめる。
 fn check_matrix(limits: TransactionLimits, section: &[String], expected: &[&str]) {
-    check_matrix_with(limits, section, expected, |_, _| {});
-}
-
-/// `check_matrix` に、区間の途中ではなく区間の後の追加検査（観測者の接続）を足す版。
-fn check_matrix_with(
-    limits: TransactionLimits,
-    section: &[String],
-    expected: &[&str],
-    after_hook: impl Fn(usize, &mut TcpStream),
-) {
     for observer in 0..3 {
         for others in ALL_OTHERS {
             let label = format!("observer={} others={others:?}", USERS[observer].0);
@@ -259,7 +249,6 @@ fn check_matrix_with(
 
             let mut obs = connect(env.addr, observer);
             let got = run_section(&mut obs, section);
-            after_hook(observer, &mut obs);
             assert_eq!(got, expected, "{label}");
             assert_no_leak(&label, observer, &got);
 
@@ -318,7 +307,6 @@ fn section_failure_unique_violation_is_identical_across_other_tenant_states() {
 
 /// Parse の失敗（構文エラー）は区間全体を巻き戻す。
 #[test]
-// intentional: docs/design/wire-extended-query-bind-execute-sync.md
 fn section_failure_parse_error_is_identical_across_other_tenant_states() {
     let mut expected = ok_stmts(1);
     expected.extend([
