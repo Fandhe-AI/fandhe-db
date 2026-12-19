@@ -14,9 +14,9 @@
 //! fail-closed: source の疑似列 `id`・式評価ビューへ写像できない型（VECTOR・配列等）の参照は固定文言の
 //! `0A000` で拒否する。エラー文言は固定文言と入力された名前だけで、件数・値・他テナントの存在を含めない。
 
-use crate::catalog::{ColumnType, TableSchema};
+use crate::catalog::{ColumnDef, ColumnType, TableSchema};
 use crate::sql::allowlist::{JoinWhereExpr, JoinWherePredicate, SqlSurfaceError, WherePredicate};
-use crate::sql::relation::{ColumnRef, ColumnSlot};
+use crate::sql::relation::{ColumnRef, ColumnSlot, ResolvedColumn};
 use crate::sql::udf_call::{BinOp, Expr, UdfRegistry};
 
 use super::dml::JoinedResidual;
@@ -135,6 +135,9 @@ const DML_FROM_MSGS: ResidualMsgs = ResidualMsgs {
     vector: "UPDATE ... FROM / DELETE ... USING WHERE cannot reference a VECTOR column",
 };
 
+/// source 列の解決結果（残余の合成スキーマの追記順を決める添字と、比較規則を引き継ぐ列定義）。
+type SourceColumn = (usize, ColumnDef);
+
 /// [`plan_residual`] の本体。列の解決を関数で受け取り（`MERGE` は WHEN 句ごとに狭めたスコープを使う）、
 /// 固定文言を差し替えられる。解決結果の relation は 0 = 対象、1 = source。
 pub(super) fn plan_residual_with(
@@ -145,6 +148,96 @@ pub(super) fn plan_residual_with(
     udfs: &UdfRegistry,
     msgs: &ResidualMsgs,
 ) -> Result<JoinedResidual, SqlSurfaceError> {
+    let mut source_of = |resolved: &ResolvedColumn| -> Result<SourceColumn, SqlSurfaceError> {
+        if resolved.relation() != 1 {
+            return Err(SqlSurfaceError::Internal {
+                detail: "relation index out of range in DML join WHERE".to_string(),
+            });
+        }
+        let i = match resolved.slot() {
+            ColumnSlot::Id => return Err(SqlSurfaceError::feature_not_supported(msgs.source_id)),
+            ColumnSlot::Column(i) => i,
+        };
+        let col = source_schema
+            .columns
+            .get(i)
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "source column out of range".to_string(),
+            })?;
+        if !residual_type_supported(&col.ty) {
+            return Err(SqlSurfaceError::feature_not_supported(msgs.source_type));
+        }
+        Ok((i, col.clone()))
+    };
+    plan_residual_core(
+        conjuncts,
+        resolve,
+        target_schema,
+        udfs,
+        msgs,
+        &mut source_of,
+    )
+}
+
+/// 畳み込み source 版の [`plan_residual`]（Issue #4367）。`source_columns` は畳み込みスキーマの添字で、
+/// 型・照合は実表の列定義（`other_schemas`、relation 1 起点）から引く。疑似列 `id` は relation を問わず
+/// 畳み込み列へ登録する前に拒否する。`register` は (relation, slot) の畳み込み添字を返す。
+pub(super) fn plan_folded_residual(
+    conjuncts: &[&JoinWhereExpr],
+    scope: &JoinScope<'_>,
+    target_schema: &TableSchema,
+    other_schemas: &[&TableSchema],
+    register: &mut dyn FnMut(usize, ColumnSlot) -> Result<Option<usize>, SqlSurfaceError>,
+    udfs: &UdfRegistry,
+) -> Result<JoinedResidual, SqlSurfaceError> {
+    let msgs = &DML_FROM_MSGS;
+    let mut source_of = |resolved: &ResolvedColumn| -> Result<SourceColumn, SqlSurfaceError> {
+        let schema = resolved
+            .relation()
+            .checked_sub(1)
+            .and_then(|r| other_schemas.get(r))
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "relation index out of range in DML join WHERE".to_string(),
+            })?;
+        let i = match resolved.slot() {
+            ColumnSlot::Id => return Err(SqlSurfaceError::feature_not_supported(msgs.source_id)),
+            ColumnSlot::Column(i) => i,
+        };
+        let col = schema
+            .columns
+            .get(i)
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "source column out of range".to_string(),
+            })?;
+        if !residual_type_supported(&col.ty) {
+            return Err(SqlSurfaceError::feature_not_supported(msgs.source_type));
+        }
+        let idx = register(resolved.relation(), resolved.slot())?.ok_or_else(|| {
+            SqlSurfaceError::Internal {
+                detail: "folded source column missing".to_string(),
+            }
+        })?;
+        Ok((idx, col.clone()))
+    };
+    plan_residual_core(
+        conjuncts,
+        &|r| scope.resolve(r),
+        target_schema,
+        udfs,
+        msgs,
+        &mut source_of,
+    )
+}
+
+/// 残余の束縛の共通本体。`source_of` は source 側の列を (`source_columns` の添字, 列定義) へ解決する。
+fn plan_residual_core(
+    conjuncts: &[&JoinWhereExpr],
+    resolve: &dyn Fn(&ColumnRef) -> Result<ResolvedColumn, SqlSurfaceError>,
+    target_schema: &TableSchema,
+    udfs: &UdfRegistry,
+    msgs: &ResidualMsgs,
+    source_of: &mut dyn FnMut(&ResolvedColumn) -> Result<SourceColumn, SqlSurfaceError>,
+) -> Result<JoinedResidual, SqlSurfaceError> {
     // 合成スキーマ: 対象表 ++ 参照される source 列。対象列の添字は不変で末尾へ追記する。
     let mut combined = target_schema.clone();
     let mut columns: Vec<usize> = Vec::new();
@@ -152,39 +245,24 @@ pub(super) fn plan_residual_with(
     for c in conjuncts {
         let mut name_of = |r: &ColumnRef| -> Result<String, SqlSurfaceError> {
             let resolved = resolve(r)?;
-            match resolved.relation() {
-                0 => slot_name(resolved.slot(), target_schema),
-                1 => match resolved.slot() {
-                    ColumnSlot::Id => Err(SqlSurfaceError::feature_not_supported(msgs.source_id)),
-                    ColumnSlot::Column(i) => {
-                        let col = source_schema.columns.get(i).ok_or_else(|| {
-                            SqlSurfaceError::Internal {
-                                detail: "source column out of range".to_string(),
-                            }
-                        })?;
-                        if !residual_type_supported(&col.ty) {
-                            return Err(SqlSurfaceError::feature_not_supported(msgs.source_type));
-                        }
-                        let pos = match columns.iter().position(|&x| x == i) {
-                            Some(p) => p,
-                            None => {
-                                columns.push(i);
-                                let pos = columns.len() - 1;
-                                // 照合・型を引き継ぐ（source 列の比較規則を落とさない）。
-                                let mut def = col.clone();
-                                def.name = synthetic_name(pos);
-                                def.nullable = true;
-                                combined.columns.push(def);
-                                pos
-                            }
-                        };
-                        Ok(synthetic_name(pos))
-                    }
-                },
-                _ => Err(SqlSurfaceError::Internal {
-                    detail: "relation index out of range in DML join WHERE".to_string(),
-                }),
+            if resolved.relation() == 0 {
+                return slot_name(resolved.slot(), target_schema);
             }
+            let (i, col) = source_of(&resolved)?;
+            let pos = match columns.iter().position(|&x| x == i) {
+                Some(p) => p,
+                None => {
+                    columns.push(i);
+                    let pos = columns.len() - 1;
+                    // 照合・型を引き継ぐ（source 列の比較規則を落とさない）。
+                    let mut def = col;
+                    def.name = synthetic_name(pos);
+                    def.nullable = true;
+                    combined.columns.push(def);
+                    pos
+                }
+            };
+            Ok(synthetic_name(pos))
         };
         preds.extend(convert(c, &mut name_of)?);
     }

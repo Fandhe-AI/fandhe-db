@@ -1,0 +1,63 @@
+# 畳み込む source にまたがる非等値・OR の残余（Issue #4367）。各ケースは BEGIN／ROLLBACK で独立させる。
+Q CREATE TABLE t (id int PRIMARY KEY, k text, x int, d double precision)
+Q CREATE TABLE s (id int PRIMARY KEY, k text, v int)
+Q CREATE TABLE u (id int PRIMARY KEY, k text, w int, d double precision)
+Q INSERT INTO t VALUES (1, 'a', 10, 1.5), (2, 'b', 20, 2.5), (3, 'c', 30, 3.5), (4, NULL, 40, NULL), (5, 'a', 50, 1.5)
+Q INSERT INTO s VALUES (1, 'a', 100), (2, 'b', 200), (3, 'c', 300), (4, 'a', 400), (5, NULL, 500)
+Q INSERT INTO u VALUES (1, 'a', 7, 1.5), (2, 'b', 8, 2.5), (3, 'z', 9, 9.5), (4, 'a', 45, 1.5), (5, 'c', NULL, 3.5)
+Q BEGIN
+Q DELETE FROM t USING s, u WHERE t.k = s.k AND s.k = u.k AND t.x < u.w
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s JOIN u ON s.k = u.k WHERE t.k = s.k AND t.x < u.w
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s JOIN u ON s.k = u.k WHERE t.k = s.k AND t.x > u.w
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s JOIN u ON s.k = u.k WHERE t.k = s.k OR t.k = u.k
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s JOIN u ON s.k = u.k WHERE t.k = s.k AND (t.x < s.v OR t.x > u.w)
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = 0 FROM s, u WHERE t.x < s.v AND t.x > u.w
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = 0 FROM s, u WHERE s.k = u.k AND t.x < s.v AND t.x > u.w
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s LEFT JOIN u ON s.k = u.k WHERE t.k = s.k AND t.x < u.w
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s LEFT JOIN u ON s.k = u.k WHERE t.k = s.k AND (u.w IS NULL OR t.x < u.w)
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s, u, s AS s2 WHERE t.k = s.k AND s.k = u.k AND t.x < s2.v
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s JOIN u ON s.k = u.k WHERE t.k = s.k AND (t.x < u.w OR u.w IS NULL OR t.x > 25)
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s JOIN u ON s.k = u.k WHERE t.k = s.k AND t.d = u.d
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = u.w FROM s JOIN u ON s.k = u.k WHERE t.k = s.k AND t.x > u.w AND u.k = 'b'
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING s JOIN u ON s.k = u.k WHERE t.k = s.k AND t.x > u.w AND t.x < 15 RETURNING t.id
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
