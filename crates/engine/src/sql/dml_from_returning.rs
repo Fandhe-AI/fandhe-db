@@ -669,25 +669,22 @@ pub(crate) fn project_merge_row(
         .map_err(|e| SqlSurfaceError::Internal {
             detail: format!("failed to reserve RETURNING cells: {e}"),
         })?;
+    // 投影が空なら評価するものが無い。それ以外は source 参照の有無で結合評価か通常評価かを選ぶ。
     let mut target_cells = if bound.target_projection.is_empty() {
         Vec::new()
+    } else if bound.source_inputs.is_empty() {
+        eval.project_row(target_id, target_values, budget)?.cells
     } else {
-        match source {
-            Some(side) if !bound.source_inputs.is_empty() => {
-                let rows = [side];
-                let payloads = source_array_payloads(bound, &rows)?;
-                let extra = source_extra(bound, &rows, &payloads)?;
-                eval.project_row_joined(target_id, target_values, &extra, budget)?
-                    .cells
-            }
-            None if !bound.source_inputs.is_empty() => {
-                // 元の行が無い BY SOURCE の行では元の列は NULL。
-                let extra = vec![None; bound.source_inputs.len()];
-                eval.project_row_joined(target_id, target_values, &extra, budget)?
-                    .cells
-            }
-            _ => eval.project_row(target_id, target_values, budget)?.cells,
-        }
+        // 元の行が無い BY SOURCE の行（`None`）では元の列は NULL。
+        let rows: Vec<FromRowRef<'_>> = source.into_iter().collect();
+        let payloads = source_array_payloads(bound, &rows)?;
+        let extra = if source.is_some() {
+            source_extra(bound, &rows, &payloads)?
+        } else {
+            vec![None; bound.source_inputs.len()]
+        };
+        eval.project_row_joined(target_id, target_values, &extra, budget)?
+            .cells
     };
     for col in &bound.columns {
         if col.merge_action {
@@ -1316,6 +1313,8 @@ mod tests {
         )
         .expect("merge source reference binds");
         assert_eq!(merge.source_inputs.len(), 1);
+        // source だけを読む式でも式項目は対象側の投影に載る（結合評価の経路を通る）。
+        assert!(!merge.target_projection.is_empty());
         // 型エラー（text 列への数値演算など）の文言に合成名が出ない。
         let err = bind_from_returning(
             &ret(vec![call_item(

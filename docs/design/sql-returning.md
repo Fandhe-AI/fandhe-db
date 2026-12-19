@@ -439,7 +439,7 @@ INSERT／UPDATE／DELETE の該当イベントにトリガのある表でも、`
 | -- | ---------- | ---------- |
 | データ変更 CTE | 別名・式・組み込み関数・宣言的／WASM UDF（セッションのレジストリで解決）。外側は公開名（別名・既定名・列名リストの改名後）で引く | routine `0A000`・サブクエリ `42601`・集計・`*` と他項目の併用 `0A000`（基表と同じ）。公開名の重複は `42702` |
 | ビュー経由の INSERT／UPDATE／DELETE | 同上。公開名で書き、物理名へ写す。式の既定名は公開名から導き、物理名は漏れない | 非公開列 `42703`・`id` 別名の公開名を式で参照 `0A000`・INSTEAD OF トリガのビュー（従来どおり）・採番方式／`id` 省略 INSERT と式項目の併用 `0A000` |
-| `UPDATE ... FROM`／`DELETE ... USING` | 任意の relation の列への `AS` 別名、式・関数・UDF（FROM／USING 側の列を含む形も。Issue #3557） | source の疑似列 `id`・写像できない型を式で参照する形は `0A000`。非修飾の両表共通列は `42702` |
+| `UPDATE ... FROM`／`DELETE ... USING` | 任意の relation の列への `AS` 別名、式・関数・UDF（FROM／USING 側の列を含む形も。Issue #3557） | 写像できない型を式で参照する形は `0A000`（source の疑似列 `id` は受理）。非修飾の両表共通列は `42702` |
 | NoSQL `returning` | 変更しない（対応しない） | 式・別名の文字列は `42601`。根拠は `docs/spec/04-behavior/nosql-surface.md` NOSQL-22 と `docs/spec/04-behavior/records/pg-parity-gap-holds-2026-11-13.md` の項目 2（ポインタのみ） |
 
 - **順序（fail-closed）**: ビューは公開列の範囲検査を物理名への写像より前に行う（filter oracle を避ける）。データ変更 CTE は参照されない副文を
