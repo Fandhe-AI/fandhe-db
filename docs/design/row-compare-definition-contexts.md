@@ -53,7 +53,7 @@
 - 受理: `CREATE／ALTER POLICY` の `USING`・`WITH CHECK` で行値の比較（`= <> != < <= > >=`・行値の `[NOT] IN`）。`policy_expr::bind_policy_expr` の明示ゲートを外しただけで、束縛段の展開・`render_row_compare`・往復ガード（`parse_index_predicate_text`）を既存部品のまま通る。読み取り（`row_policy`）と書き込みの検査（`policy_eval`）も同じ束縛を使う。
 - 保存形: `(a, b) < (3, 5)`（`!=` は `<>`）。`ALTER POLICY` で指定しない側は保存テキストから再束縛する。
 - 検査: 予約列（`tenant_id`・`visibility`）・`visible()` を成分に置くと展開形と同じ `42601`。成分にだけ現れる列も `referenced_columns` に入り、DROP／RENAME／ALTER TYPE の依存ガードが効く。
-- PG17 照合: `PG17_IMAGE=postgres:17 scripts/pg17_compare.sh scripts/pg17_compare/row_compare_definitions/policy.scn`（PostgreSQL 17.12）。全演算子・`IN`／`NOT IN`・算術成分・PERMISSIVE の OR・RESTRICTIVE の AND・既定拒否・`FOR INSERT／UPDATE／DELETE／ALL` と `ALTER POLICY`・成分数不一致・未知列の拒否まで、結果行・タグ・SQLSTATE が一致した。PG 側は DML だけ非 superuser のロールで流す。
+- PG17 照合: `PG17_IMAGE=postgres:17 scripts/pg17_compare.sh scripts/pg17_compare/row_compare_definitions/policy.scn`（PostgreSQL 17.12）。全演算子・`IN`／`NOT IN`・算術成分・PERMISSIVE の OR・RESTRICTIVE の AND・既定拒否・`FOR INSERT／UPDATE／DELETE／ALL` と `ALTER POLICY`・成分数不一致・未知列の拒否まで、結果行・タグ・SQLSTATE が一致した。PG 側は `SET ROLE r`（非 superuser）の区間で SELECT・DML を流し、DDL は元のロールで流す。
 - 差が残る形は §3 と同じ（`ROW(...)` 形・行とサブクエリの比較。受け皿 #3534）。POLICY 固有の差はない。
 - テナント境界: ポリシーは常にテナント境界の内側で AND され狭めるだけ。他テナントの行では評価されず（0 除算カナリアで固定）、自分の行で評価が失敗すれば行を返さず何も書かない。拒否された DDL は定義を残さない。
 - テスト: `table_rls/rls13_policy_row_compare.rs`（展開形パリティ・3 テナント・往復・列依存・拒否の副作用なし・上限）、単体 `sql::policy_expr`。

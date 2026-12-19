@@ -1,4 +1,4 @@
-# POLICY の式での行値比較（Issue #4366）。PG 側は DML だけ非 superuser のロールで流し RLS を効かせる。
+# POLICY の式での行値比較（Issue #4366）。PG 側は SELECT・DML を非 superuser のロール（SET ROLE r）で流し RLS を効かせる。
 Q CREATE TABLE t (id int PRIMARY KEY, a int, b int, s text)
 Q INSERT INTO t VALUES (1, 1, 1, 'x'), (2, 3, 5, 'x'), (3, 3, NULL, 'x'), (4, NULL, NULL, 'y'), (5, 5, 0, 'x')
 Q ALTER TABLE t ENABLE ROW LEVEL SECURITY

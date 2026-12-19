@@ -19,8 +19,18 @@ use engine::storage::{Storage, Visibility};
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
-/// `(tenant, id, visibility, lang, n, note)`。alice の id 4（n = 0）は 0 除算カナリア。
-const ROWS: [(&str, u64, Visibility, &str, i32, Option<&str>); 7] = [
+/// `(tenant, id, visibility, lang, n, note)`。
+type SeedRow = (
+    &'static str,
+    u64,
+    Visibility,
+    &'static str,
+    i32,
+    Option<&'static str>,
+);
+
+/// `ROWS` の各行は `SeedRow`。alice の id 4（n = 0）は 0 除算カナリア。
+const ROWS: [SeedRow; 7] = [
     ("alice", 1, Visibility::Public, "ja", 1, Some("x")),
     ("alice", 2, Visibility::Private, "en", 2, None),
     ("alice", 3, Visibility::Public, "ja", 3, Some("y")),
@@ -125,7 +135,7 @@ fn affected(o: SqlOutcome) -> u64 {
 }
 
 /// 行値形と、同じ意味に手で展開した形の組。
-const FORMS: [(&str, &str); 8] = [
+const FORMS: [(&str, &str); 11] = [
     (
         "(n, lang) < (3, 'ja')",
         "(n < 3 OR (n = 3 AND lang < 'ja'))",
@@ -145,6 +155,19 @@ const FORMS: [(&str, &str); 8] = [
     (
         "(n + 1, lang) <= (4, 'ja')",
         "(n + 1 < 4 OR (n + 1 = 4 AND lang <= 'ja'))",
+    ),
+    // OR・NOT の内側の行値比較（トップレベルの連言以外でも展開され、過剰に見えないこと）。
+    (
+        "NOT (n, lang) < (3, 'ja')",
+        "NOT (n < 3 OR (n = 3 AND lang < 'ja'))",
+    ),
+    (
+        "lang = 'en' OR (n, lang) = (3, 'ja')",
+        "lang = 'en' OR (n = 3 AND lang = 'ja')",
+    ),
+    (
+        "NOT ((n, note) = (1, 'x') OR (n, lang) > (3, 'ja'))",
+        "NOT ((n = 1 AND note = 'x') OR (n > 3 OR (n = 3 AND lang > 'ja')))",
     ),
 ];
 
@@ -345,19 +368,10 @@ fn rejected_forms_leave_no_side_effects() {
         ("(n, tenant_id) = (1, 'a')", vec!["42601"]),
         ("(n, visibility) = (1, 'a')", vec!["42601"]),
         ("(n, nope) = (1, 1)", vec!["42703"]),
-        ("(n, lang) = (1)", vec!["42601", "0A000"]),
-        (
-            "ROW(n, lang) = ROW(1, 'ja')",
-            vec!["42601", "0A000", "42883"],
-        ),
-        (
-            "(n, lang) < (SELECT n, lang FROM docs)",
-            vec!["0A000", "42601"],
-        ),
-        (
-            "(n, lang) IN (SELECT n, lang FROM docs)",
-            vec!["0A000", "42601"],
-        ),
+        ("(n, lang) = (1)", vec!["42601"]),
+        ("ROW(n, lang) = ROW(1, 'ja')", vec!["42883"]),
+        ("(n, lang) < (SELECT n, lang FROM docs)", vec!["0A000"]),
+        ("(n, lang) IN (SELECT n, lang FROM docs)", vec!["42601"]),
     ] {
         let sql = format!("CREATE POLICY bad ON docs FOR SELECT USING ({using})");
         let c = code_as(&core, "alice", &sql);
