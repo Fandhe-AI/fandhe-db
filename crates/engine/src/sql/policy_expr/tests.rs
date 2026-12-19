@@ -107,3 +107,40 @@ fn boolean_constants_round_trip() {
     assert_eq!(bind("TRUE").expect("bind").sql, "TRUE");
     assert_eq!(bind("FALSE").expect("bind").sql, "FALSE");
 }
+
+/// 行値の比較（`!=`・`IN` の脱糖を含む）は、描画 → 再解析で同じ式へ戻り、成分の列を参照列に含める。
+#[test]
+fn row_compare_round_trips_and_lists_component_columns() {
+    for sql in [
+        "(n, s) < (3, 'x')",
+        "(n, s) != (3, 'x')",
+        "(n, s) >= (-2, 'it''s')",
+        "(n + 1, s) = (4, 'x')",
+        "(n, s) IN ((1, 'a'), (2, 'b'))",
+        "(n, s) NOT IN ((1, 'a'))",
+        "owner = 'a' OR (n, s) <= (3, 'x')",
+        "(flag, n) = (true, 1)",
+    ] {
+        let b = bind(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(
+            bind_stored_policy_expr(&b.sql, &schema()).expect("rebind"),
+            b,
+            "{sql}"
+        );
+    }
+    let b = bind("(n, s) < (3, 'x')").expect("bind");
+    assert_eq!(b.referenced_columns, vec!["n", "s"]);
+}
+
+/// 予約列は成分に置いても展開形と同じ `42601`。`visible()` を成分に置くと `42883` で拒否される。形の不一致も固定文言で拒否される。
+/// intentional: docs/design/row-compare-definition-contexts.md
+#[test]
+fn row_compare_components_keep_scalar_rejections() {
+    assert_eq!(code("(n, tenant_id) = (1, 'a')"), "42601");
+    assert_eq!(code("(visibility, n) = ('a', 1)"), "42601");
+    assert_eq!(code("(nope, n) = (1, 1)"), "42703");
+    assert_eq!(code("(n, s) = (1)"), "42601");
+    // `visible()` は行値の成分では関数として解決されず `42883`（スカラー形は `42601`）。どちらも拒否で fail-closed。
+    assert_eq!(code("(n, visible()) = (1, true)"), "42883");
+    assert_eq!(code("n = 1 AND visible() = true"), "42601");
+}

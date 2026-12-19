@@ -9,7 +9,7 @@
 - 規則: 定義の文脈は、手で展開した形（`a < 3 OR (a = 3 AND b < 5)` 等）が受理される位置でだけ行値の比較を受理し、結果も展開形と一致させる。
   - 成分の式には、その文脈の式の葉と同じ検査を成分ごとにかける（VIEW 本文は組み込み関数だけ、部分索引は決定性・UDF・サブクエリ等、CHECK は禁止要素）。
   - 評価は束縛段の既存の展開（`sql::row_compare`）を通る。第 2 の評価器は作らない。
-- 対象外: POLICY（#4366。明示ゲートの `0A000` のまま）・CTE／派生表本文・評価後射影形ビューへの外側 `WHERE`・`ON CONFLICT ... WHERE`・トリガ `WHEN`（いずれも現状の SQLSTATE を変えない）。
+- POLICY は #4366 で受理（本書「POLICY（#4366）」節）。対象外: CTE／派生表本文・評価後射影形ビューへの外側 `WHERE`・`ON CONFLICT ... WHERE`・トリガ `WHEN`（いずれも現状の SQLSTATE を変えない）。
 
 ## 2. 実装の要点
 
@@ -44,6 +44,16 @@
 
 ## 6. テスト
 
-- 結合: `sql_t40_up/sql4365_row_compare_definitions.rs`（展開形パリティ・matview・評価後射影形・`WITH CHECK OPTION`・部分索引・CHECK・DDL の追随・成分の検査・往復・副作用なし）。`sql_named/sql_where_row_compare.rs`・`sql_where_row_in.rs` は POLICY の拒否だけを残す（`tracked: #3534`）。
+- 結合: `sql_t40_up/sql4365_row_compare_definitions.rs`（展開形パリティ・matview・評価後射影形・`WITH CHECK OPTION`・部分索引・CHECK・DDL の追随・成分の検査・往復・副作用なし）。`sql_named/sql_where_row_compare.rs`・`sql_where_row_in.rs` の POLICY の定義は #4366 で受理へ更新した。
 - 単体: `sql::row_compare`（`lower_all`）・`sql::check_constraint`（描画の往復）。
 - 部分索引のプランナ選択（EXPLAIN）は束縛済みの表現で動くため本 Issue では変更しない。
+
+## 7. POLICY（#4366）
+
+- 受理: `CREATE／ALTER POLICY` の `USING`・`WITH CHECK` で行値の比較（`= <> != < <= > >=`・行値の `[NOT] IN`）。`policy_expr::bind_policy_expr` の明示ゲートを外しただけで、束縛段の展開・`render_row_compare`・往復ガード（`parse_index_predicate_text`）を既存部品のまま通る。読み取り（`row_policy`）と書き込みの検査（`policy_eval`）も同じ束縛を使う。
+- 保存形: `(a, b) < (3, 5)`（`!=` は `<>`）。`ALTER POLICY` で指定しない側は保存テキストから再束縛する。
+- 検査: 予約列（`tenant_id`・`visibility`）を成分に置くと展開形と同じ `42601`、`visible()` を成分に置くと関数未解決の `42883`（スカラー形の `visible()` は `42601`）で、いずれも fail-closed で拒否する。成分にだけ現れる列も `referenced_columns` に入り、DROP／RENAME／ALTER TYPE の依存ガードが効く。
+- PG17 照合: `PG17_IMAGE=postgres:17 scripts/pg17_compare.sh scripts/pg17_compare/row_compare_definitions/policy.scn`（PostgreSQL 17.12）。全演算子・`IN`／`NOT IN`・算術成分・PERMISSIVE の OR・RESTRICTIVE の AND・既定拒否・`FOR INSERT／UPDATE／DELETE／ALL` と `ALTER POLICY`・成分数不一致・未知列の拒否まで、結果行・タグ・SQLSTATE が一致した。PG 側は `SET ROLE r`（非 superuser）の区間で SELECT・DML を流し、DDL は元のロールで流す。
+- 差が残る形は §3 と同じ（`ROW(...)` 形・行とサブクエリの比較。受け皿 #3534）。POLICY 固有の差はない。
+- テナント境界: ポリシーは常にテナント境界の内側で AND され狭めるだけ。他テナントの行では評価されず（0 除算カナリアで固定）、自分の行で評価が失敗すれば行を返さず何も書かない。拒否された DDL は定義を残さない。
+- テスト: `table_rls/rls13_policy_row_compare.rs`（展開形パリティ・3 テナント・往復・列依存・拒否の副作用なし・上限）、単体 `sql::policy_expr`。
