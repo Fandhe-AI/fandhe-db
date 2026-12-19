@@ -146,16 +146,16 @@ fn view_body_matches_expanded_form_and_survives_reopen() {
     }
     let mut seen = Vec::new();
     for tenant in TENANTS {
-        for i in 0..PAIRS.len() {
+        for (i, pair) in PAIRS.iter().enumerate() {
             let r = ids(&core, tenant, &format!("SELECT id FROM vr{i} LIMIT 100"));
             let e = ids(&core, tenant, &format!("SELECT id FROM ve{i} LIMIT 100"));
             let plain = ids(
                 &core,
                 tenant,
-                &format!("SELECT id FROM t WHERE {} LIMIT 100", PAIRS[i].0),
+                &format!("SELECT id FROM t WHERE {} LIMIT 100", pair.0),
             );
-            assert_eq!(r, e, "{tenant} {}", PAIRS[i].0);
-            assert_eq!(r, plain, "{tenant} {}", PAIRS[i].0);
+            assert_eq!(r, e, "{tenant} {}", pair.0);
+            assert_eq!(r, plain, "{tenant} {}", pair.0);
             seen.push((tenant, i, r));
         }
     }
@@ -446,7 +446,7 @@ fn ddl_follows_columns_referenced_only_in_row_components() {
     ok(
         &core,
         "alice",
-        "CREATE TABLE r (a INTEGER, b INTEGER, z INTEGER)",
+        "CREATE TABLE r (a INTEGER, b INTEGER, z INTEGER, w INTEGER)",
     );
     ok(
         &core,
@@ -456,7 +456,7 @@ fn ddl_follows_columns_referenced_only_in_row_components() {
     ok(
         &core,
         "alice",
-        "CREATE VIEW rv AS SELECT id FROM r WHERE (a, z) < (3, 5)",
+        "CREATE VIEW rv AS SELECT a, w FROM r WHERE (a, w) < (3, 5)",
     );
     ok(
         &core,
@@ -473,11 +473,13 @@ fn ddl_follows_columns_referenced_only_in_row_components() {
     let (exp, _) = fail(&core, "alice", "ALTER TABLE r2 DROP COLUMN b");
     let (got, _) = fail(&core, "alice", "ALTER TABLE r DROP COLUMN b");
     assert_eq!(got, exp, "check dependency on drop");
-    let (got, _) = fail(&core, "alice", "ALTER TABLE r DROP COLUMN z");
+    // w はビューの行値成分だけで参照される（索引キー z とは重ならない）。
+    let (got, _) = fail(&core, "alice", "ALTER TABLE r DROP COLUMN w");
     assert!(!got.is_empty());
     // RENAME は全定義へ追随し、改名後も同じ結果になる。
     ok(&core, "alice", "ALTER TABLE r RENAME COLUMN b TO bb");
-    ok(&core, "alice", "ALTER TABLE r RENAME COLUMN z TO zz");
+    ok(&core, "alice", "ALTER TABLE r RENAME COLUMN w TO ww");
+    ok(&core, "alice", "SELECT a, ww FROM rv LIMIT 10");
     let (c, _) = fail(
         &core,
         "alice",
@@ -486,6 +488,7 @@ fn ddl_follows_columns_referenced_only_in_row_components() {
     assert_eq!(c, "23514");
     drop(core);
     let core = open_core(&path);
+    ok(&core, "alice", "SELECT a, ww FROM rv LIMIT 10");
     let (c, _) = fail(
         &core,
         "alice",
