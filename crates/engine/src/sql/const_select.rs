@@ -918,17 +918,18 @@ fn detect_calls(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> (bo
     (f.found(), f.found_sequence(), f.found_nextval())
 }
 
-/// 集計・`HAVING`・`LIMIT`／`OFFSET` を伴う文の中のルーチン呼び出しを拒否する（PostgreSQL が評価しない
-/// 位置で副作用を起こさないための保守的な制限。`0A000`）。
+/// 集計・`HAVING` を伴う文の中の呼び出しと、`LIMIT`／`OFFSET` を伴う文の中のルーチン呼び出しを拒否する
+/// （PostgreSQL が評価しない位置で副作用を起こさないための保守的な制限。`0A000`）。
+/// `nextval`／`currval` だけなら `LIMIT`／`OFFSET` は通す（評価位置は PG と同じ 1 行・`LIMIT 0` は 0 消費）。
 fn reject_unsupported_routine_context(
     validated: &ValidatedConstSelect,
     registry: &UdfRegistry,
 ) -> Result<(), SqlSurfaceError> {
-    let has_aggregate_or_limit = validated.having().is_some()
-        || validated.limit().is_some()
-        || validated.offset().is_some()
-        || validated.items().iter().any(|i| i.aggregate().is_some());
-    if has_aggregate_or_limit && calls_routine(validated, registry) {
+    let has_aggregate =
+        validated.having().is_some() || validated.items().iter().any(|i| i.aggregate().is_some());
+    let has_limit = validated.limit().is_some() || validated.offset().is_some();
+    let (routine, sequence, _) = detect_calls(validated, registry);
+    if (has_aggregate && (routine || sequence)) || (has_limit && routine) {
         return Err(SqlSurfaceError::feature_not_supported(
             "calling a LANGUAGE sql or plpgsql function together with aggregates, HAVING, LIMIT or OFFSET is not supported",
         ));
@@ -1023,6 +1024,10 @@ fn fold_and_bind_with(
     } else if let Some(ConstSelectCondition::Bool(false) | ConstSelectCondition::Null) =
         validated.where_clause()
     {
+        folder.set_active(false);
+    }
+    // `LIMIT 0`（負値は実行段が拒否）なら出力行が無いので投影の呼び出しを起動しない。
+    if validated.limit().is_some_and(|l| l <= 0) {
         folder.set_active(false);
     }
     let mut items = Vec::with_capacity(validated.items().len());

@@ -408,17 +408,14 @@ fn tenants_are_isolated() {
     }
 }
 
-/// 残る拒否（受け皿 #3534）。いずれも値を消費しない。
-// tracked: #3534
+/// 残る拒否（受け皿 #4363）。いずれも値を消費しない。
+// tracked: #4363
 #[test]
 fn unsupported_combinations_are_rejected_without_consuming() {
     let (core, _g, mut s) = setup("sql4280_reject", 2);
     auto(&core, &mut s, "CREATE VIEW v AS SELECT a FROM t").unwrap();
     for q in [
         "SELECT a + nextval('sq') FROM t",
-        "SELECT nextval('sq') FROM t ORDER BY a",
-        "SELECT nextval('sq') FROM t LIMIT 1",
-        "SELECT nextval('sq') FROM t LIMIT 1 OFFSET 1",
         "SELECT DISTINCT nextval('sq') FROM t",
         "SELECT max(a), nextval('sq') FROM t",
         "SELECT nextval('sq') FROM t GROUP BY a",
@@ -553,7 +550,7 @@ fn guarded_ddl_transaction_accepts_sequence_scan() {
 }
 
 /// 一時表に対する採番付き走査は Describe と Execute が同じ SQLSTATE で拒否する（残る拒否。受け皿 #3534）。
-// tracked: #3534
+// tracked: #4363
 #[test]
 fn temp_table_sequence_scan_describe_matches_execute() {
     let (core, _g, mut s) = setup("sql4280_temp", 1);

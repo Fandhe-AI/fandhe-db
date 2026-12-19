@@ -335,7 +335,7 @@ impl EngineCore {
             };
             crate::sql::const_select::preflight_sequences(&plan.items, &udfs, &mut host)?.columns()
         };
-        let crate::sql::SqlOutcome::Query(result) =
+        let crate::sql::SqlOutcome::Query(mut result) =
             self.read_only_in_active_txn(ctx, session, &*txn, Statement::Scan(plan.remaining))?
         else {
             return Err(SqlSurfaceError::Internal {
@@ -365,6 +365,10 @@ impl EngineCore {
                 per_row.push(cells);
             }
         }
+        // OFFSET の読み飛ばし行は採番済みで、結果からだけ落とす。
+        let skip = plan.skip.min(result.rows.len());
+        result.rows.drain(..skip);
+        per_row.drain(..skip);
         let merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
         Ok(crate::sql::SqlOutcome::Query(merged))
     }

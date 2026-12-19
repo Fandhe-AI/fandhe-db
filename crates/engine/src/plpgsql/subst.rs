@@ -264,6 +264,20 @@ fn number_tokens(
     Ok(out)
 }
 
+/// `setval` の値の位置。整数型（smallint／integer／bigint）だけを裸の整数にする。
+/// numeric・浮動小数・文字列等は PG と同じ `42883`、NULL は `0A000`（どちらも固定文言・採番前）。
+fn sequence_value_tokens(v: &PlScalar) -> Result<Vec<Token>, SqlSurfaceError> {
+    match &v.cell {
+        Cell::SignedInteger(_) | Cell::Integer(_) => bare_number_tokens(v),
+        Cell::Null => Err(SqlSurfaceError::feature_not_supported(
+            "setval with a NULL variable value is not supported",
+        )),
+        _ => Err(SqlSurfaceError::undefined_function(
+            "function setval for the variable type does not exist",
+        )),
+    }
+}
+
 /// 値 1 個を、型を保った SQL トークン列にする。`role` は NULL・数値の表現に影響する（文字列・
 /// 真偽値は役割に依らず同一のトークン）。
 pub(crate) fn scalar_tokens(v: &PlScalar, role: VarRole) -> Result<Vec<Token>, SqlSurfaceError> {
@@ -276,6 +290,9 @@ pub(crate) fn scalar_tokens_styled(
     role: VarRole,
     style: NumStyle,
 ) -> Result<Vec<Token>, SqlSurfaceError> {
+    if role == VarRole::SequenceValue {
+        return sequence_value_tokens(v);
+    }
     Ok(match &v.cell {
         Cell::Null => null_tokens(&v.ty, role)?,
         Cell::SignedInteger(_) | Cell::Integer(_) | Cell::Float(_) | Cell::Numeric(_) => {

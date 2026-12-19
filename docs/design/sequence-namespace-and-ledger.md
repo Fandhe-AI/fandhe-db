@@ -566,7 +566,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 修飾名: `public.<名>` は search_path を介さず public の名前、組み込み SCHEMA・`pg_temp` の修飾は SEQUENCE が無いため `42P01`、テナント SCHEMA の修飾は従来どおり解決器が内部キーへ置き換える。解決は `sql::sequence_fn::normalize_sequence_name` の 1 箇所。`setval`・INSERT の `VALUES`・列 `DEFAULT` の修飾名は変えない。
 - `$n`: `SELECT` の `nextval($n)`・`currval($n)` の唯一の引数だけ受理する（`setval`・`lastval` の `$n` は従来どおり `0A000`）。公告する引数型は text（OID 25）、結果列は bigint（OID 20）。
 - DDL を積んだ Tx: 呼び出しが `nextval`・`currval` だけの `SELECT` は、`SequenceFunction` と同じ条件（`removed` でなく、SCHEMA の DDL を積んでいない〔`added_only` は可〕）で受理する。
-- 既知の差・制限（fail-closed。`FROM` つきで行に依存しない形の受理は #4280。それ以外の形の受け皿は #3534）:
+- 既知の差・制限（fail-closed。`FROM` つきで行に依存しない形の受理は #4280。`ORDER BY`・`LIMIT`・`OFFSET` と `FROM` なしの `LIMIT`・`OFFSET` は #4363 で受理。それ以外の形の受け皿は #4363）:
   - `FROM` つき・行に依存する式・投影以外の位置（`WHERE`・`ORDER BY` 等）・`CASE` の分岐や `COALESCE` の第 2 引数以降・集計・`LIMIT`／`OFFSET`・サブクエリ・`INSERT ... SELECT`・CTAS・ビュー本文は固定文言の `0A000` のまま。PL/pgSQL 本体は、VOLATILE 関数の本体の式位置だけ SELECT と同じ畳み込みで受理し、STABLE／IMMUTABLE 等の書き込み禁止の関数の本体は `0A000`。受理しない形は値を消費しない。
   - 式評価器は整数を f64 で運ぶため、2^53 を超える値は、呼び出しだけを返す項目（i32 を超える値は整数リテラルとして bigint になる）以外の演算・キャストで `22003` になる（値は消費済み）。
   - 単項マイナス（`-nextval(..)`）は既存の構文段が受理しない。
@@ -583,5 +583,40 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - READ ONLY Tx: `currval` だけの形は成功し、`nextval` を含む形は行が 1 件以上のとき `25006`。PL/pgSQL 本体は VOLATILE の関数だけ受理し、STABLE／IMMUTABLE は `0A000`。DDL を積んだ Tx は、走査の受理条件と式位置の採番の条件（`removed` でなく、SCHEMA の DDL を積んでいないか `added_only`）の論理積で受理する。
 - Describe: 採番項目を抜き取って残りだけを束縛し、列メタを位置へ合流する（値は消費しない）。結果列は bigint（OID 20）。`$n` の名前引数は #4211 と同じ（Bind 後に再解析）。
 - 既知の差（fail-closed）: PG は 0 行の結果では項目を評価しないため `42809`・`42501` を返さないが、本実装は走査前に検査するため 0 行でも返す。
-- 残る拒否（`0A000` または構文段の拒否。値は消費しない。受け皿は #3534）: 行に依存する式（`a + nextval(..)`）・`ORDER BY`・`LIMIT`・`OFFSET`・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
+- 残る拒否（`0A000` または構文段の拒否。値は消費しない。受け皿は #4363。`ORDER BY`・`LIMIT`・`OFFSET` の併用は #4363 で受理）: 行に依存する式（`a + nextval(..)`）・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
 - 未検証: PG17 との照合は未実施（docker 環境が無いため。期待値は PG の評価規則〔投影は出力行ごと・左から右、`nextval` は非トランザクション〕から導いた絶対値）。読み取りレプリカの `25006` は結合テストから構築できないため未検証（#4211 の `ConstSelect` と同じ入口を通る）。
+
+## Issue #4363 実装記録（`SELECT` の採番と `ORDER BY`・`LIMIT`・`OFFSET`、PL/pgSQL の整数変数の `setval`。SQL-40・SQL-80・TABLE-24 のポインタ）
+
+### 実測（PostgreSQL 17.12。`postgres:17` の使い捨てコンテナ・`--network none`）
+
+表 `t(a)` に 3,1,2 を入れ、`CREATE SEQUENCE s` で確かめた。評価位置は次のとおり。
+
+| 形 | 結果 |
+| ---- | ---- |
+| `SELECT nextval('s'), a FROM t ORDER BY a` | 並べ替えの後に出力順で採番（a = 1,2,3 に 1,2,3）。3 消費 |
+| `ORDER BY a DESC LIMIT 2` | 出力 2 行だけ消費 |
+| `LIMIT 1 OFFSET 1`（ORDER BY の有無によらず） | 読み飛ばした行も消費（2 消費。返る値は 2 番目） |
+| `OFFSET 2`／`ORDER BY a OFFSET 5`（3 行） | 3 消費（返る行は 1／0） |
+| `WHERE a > 1 ORDER BY a LIMIT 1` | WHERE で落ちた行は消費しない（1 消費） |
+| `ORDER BY n DESC`（n は採番項目の別名） | 並べ替えの前に走査順で採番（評価位置が異なる） |
+| `ORDER BY a FETCH FIRST 1 ROWS WITH TIES` | 2 行返るが 3 消費（先読みの行も採番） |
+| `FROM` なし `SELECT nextval('s') LIMIT 0`／`LIMIT 1`／`OFFSET 1` | 0／1／1 消費（`OFFSET 1` は 0 行） |
+| PL/pgSQL `PERFORM setval('s', x)`（bigint・smallint・integer の変数） | 受理（次の `nextval` は x + 1。第 3 引数 `false` や boolean 変数なら x） |
+| numeric・double precision・text の変数の `setval` | `42883`（状態は変わらない） |
+
+### 受理した形と評価順
+
+- 単一表走査（単純形ビューを含む）の採番項目は、残りの走査（`WHERE`・`ORDER BY`・`LIMIT`）が確定した後に出力行ごとに採番する。`ORDER BY` のキーが採番項目を参照する形（別名・序数・既定の列名・式）は `0A000`（採番前）。残り項目を指す序数は採番項目を除いた後の位置へ付け替える。
+- `OFFSET` は残りの走査を `OFFSET 0`・`LIMIT n + OFFSET` に組み替え、採番したうえで先頭の読み飛ばし分を結果から捨てる（PG と同じく消費する）。`LIMIT` の加算があふれる形は `0A000`。
+- `FROM` なしは `LIMIT 0`（負値を除く）なら起動せず、それ以外は 1 回だけ採番し、`OFFSET` は採番後に行を落とす。ルーチンを含む形の `LIMIT`・`OFFSET` と、集計・`HAVING` との併用は従来どおり `0A000`。
+- PL/pgSQL の `setval` の値の位置は、整数型の変数だけを裸の整数へ置換する。numeric・浮動小数・text は `42883`、NULL は `0A000`（状態は変えない）。`EXECUTE ... USING` の `$n`・式引数（`x + 1`）は閉じたまま。
+
+### 既知の差
+
+- `OFFSET` の組み替えで残りの走査の行数が増え、結果行数上限（`54000`）の判定に読み飛ばし行が含まれる（元より早く返りうる。採番前なので消費しない）。
+- `LIMIT 0` の `FROM` つき走査は従来どおり範囲外として拒否する（走査の `LIMIT` の範囲検証）。
+
+### 残る拒否（`tracked: #4363`）
+
+採番項目を参照する `ORDER BY` キー・`WITH TIES`・行に依存する式・`DISTINCT`・集計・`GROUP BY`・窓・サブクエリ・JOIN・集合演算・`WHERE` の中の呼び出し・行ロック句・`EXPLAIN`・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・一時表・`CASE`／`COALESCE` の枝・`max(nextval(..))`・NULL 変数と式引数の `setval`。`STABLE` 関数の本体の採番は従来どおり `intentional:`。
