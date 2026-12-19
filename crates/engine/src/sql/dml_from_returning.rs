@@ -1241,8 +1241,46 @@ mod tests {
         assert!(only_target.source_inputs.is_empty() && only_target.eval_schema.is_none());
     }
 
-    /// 解決の失敗は既存の規則（`42702`・`42703`・`42P01`）、MERGE の source 参照と source の疑似列 `id`
-    /// は `0A000`。束縛エラーの文言に合成名（NUL）を含めない。
+    /// 疑似列 `id` は `i64` に収まらない `u64` を `22003` で拒否し（NULL へ丸めない）、NULL は NULL のまま渡す。
+    #[test]
+    fn source_extra_pseudo_id_range_and_null() {
+        let t = schema("t", &["x", "k"]);
+        let s = schema("s", &["y", "k"]);
+        let scope = two_scope(&t, &s);
+        let mut bound = bind_from_returning(
+            &ret(vec![call_item(
+                "abs",
+                vec![ColumnRef::qualified("b", "id")],
+                None,
+            )]),
+            &scope,
+        )
+        .expect("bind");
+        bound
+            .assign_source_cells(|_, _| Ok(0))
+            .expect("assign cells");
+        let payloads = vec![None];
+        let run = |cell: Cell| {
+            let cells = [cell];
+            source_extra(&bound, &[FromRowRef { cells: &cells }], &payloads)
+                .map(|v| v.into_iter().map(|x| x.is_some()).collect::<Vec<_>>())
+        };
+        let over = run(Cell::Integer(u64::try_from(i64::MAX).expect("fits") + 1))
+            .expect_err("over i64::MAX");
+        assert_eq!(over.wire_code(), "22003");
+        assert_eq!(
+            run(Cell::Integer(u64::MAX)).expect_err("max").wire_code(),
+            "22003"
+        );
+        assert_eq!(run(Cell::Integer(7)).expect("in range"), vec![true]);
+        assert_eq!(run(Cell::SignedInteger(-3)).expect("signed"), vec![true]);
+        assert_eq!(run(Cell::Null).expect("null"), vec![false]);
+    }
+
+    /// 解決の失敗は既存の規則（`42702`・`42703`・`42P01`）。MERGE の source 参照と source の疑似列 `id`
+    /// は受理する（Issue #4362）。束縛エラーの文言に合成名（NUL）を含めない。
+    /// 本テストの `unsupported` は合成名の置換（エラー写像）の検証であり、拒否を固定していない。
+    // intentional: docs/design/rejection-pin-annotation.md
     #[test]
     fn sql3557_expression_errors_and_synthetic_name_scrub() {
         let t = schema("t", &["x", "k"]);

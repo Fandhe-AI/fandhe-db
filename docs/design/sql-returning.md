@@ -456,7 +456,7 @@ INSERT／UPDATE／DELETE の該当イベントにトリガのある表でも、`
 SQL-53・SQL-79・SQL-21・RLS-10 のポインタのみ。PG17（`postgres:17` の使い捨てコンテナ。VECTOR は pgvector が無く照合できない）での照合結果:
 
 | 形 | PG17 | 本実装 |
-|----|------|--------|
+| ---- | ---- | ---- |
 | MERGE の `RETURNING t.x + s.v, upper(s.k), s.v * 2, s.id + 1, array_length(s.arr, 1)`（4 腕） | 受理。BY SOURCE の行は source を含む式が NULL | 受理（値・NULL とも一致。行の並びは本実装の既存規則） |
 | `UPDATE ... FROM ... RETURNING s.id + 1`・`DELETE ... USING ... RETURNING s.id * 2` | 受理（bigint） | 受理（BIGINT。`i64` を超える値は `22003`） |
 | `RETURNING bit_length(s.b), s.b \|\| B'1'` | 受理 | `0A000`（写像できない型。受け皿 #4362） |
