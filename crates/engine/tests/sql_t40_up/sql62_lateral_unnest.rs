@@ -833,17 +833,143 @@ fn rows_from_is_rejected_with_a_fixed_0a000() {
     }
 }
 
-/// `EXPLAIN` の中の `LATERAL unnest` は従来どおり `0A000` で拒否される。
-/// tracked: #3534
+fn explain_lines(
+    core: &EngineCore,
+    tenant: &str,
+    sql: &str,
+) -> Result<Vec<String>, SqlSurfaceError> {
+    let mut session = SessionState::default();
+    match core.execute_sql_in_session(&ctx(tenant), &mut session, sql)? {
+        SqlOutcome::Explain(r) => Ok(r
+            .rows
+            .iter()
+            .map(|row| match row.cells.first() {
+                Some(Cell::Json(s) | Cell::Text(s)) => s.clone(),
+                other => panic!("expected text, got {other:?}"),
+            })
+            .collect()),
+        other => panic!("expected Explain for {sql}, got {other:?}"),
+    }
+}
+
+/// `EXPLAIN` の中の `LATERAL unnest` は実行と同じ結合方式で、`function_scan` 節を返す。
 #[test]
-fn explain_is_rejected_until_the_lateral_explain_issue() {
+fn explain_of_lateral_unnest_returns_the_same_plan_as_execution() {
     let (core, _g) = open();
-    assert_eq!(
-        code(
-            &core,
-            "alice",
-            "EXPLAIN SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.arr) AS u(v)"
+    for (sql, ord) in [
+        (
+            "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.arr) AS u(v)",
+            "none",
         ),
-        "0A000"
-    );
+        (
+            "SELECT d.name FROM docs d, LATERAL unnest(d.arr) AS u(v)",
+            "none",
+        ),
+        (
+            "SELECT d.name FROM docs d INNER JOIN LATERAL unnest(d.arr) AS u(v) ON true",
+            "none",
+        ),
+        (
+            "SELECT d.name FROM docs d LEFT JOIN LATERAL unnest(d.arr) AS u(v) ON true",
+            "none",
+        ),
+        (
+            "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.arr) WITH ORDINALITY AS u(v, n)",
+            "present",
+        ),
+    ] {
+        for prefix in [
+            "EXPLAIN",
+            "EXPLAIN (COSTS OFF)",
+            "EXPLAIN VERBOSE",
+            "EXPLAIN (VERBOSE)",
+        ] {
+            let lines = explain_lines(&core, "alice", &format!("{prefix} {sql}")).expect(sql);
+            let all = lines.join("\n");
+            assert!(all.contains("join_method: lateral"), "{sql}: {all}");
+            assert!(all.contains("reevaluation: per_outer_row"), "{sql}: {all}");
+            assert!(all.contains("function_scan"), "{sql}: {all}");
+            assert!(all.contains("function: unnest"), "{sql}: {all}");
+            assert!(all.contains(&format!("ordinality: {ord}")), "{sql}: {all}");
+            for banned in ["docs", "arr", "\u{2}", "lateral0", "?derived"] {
+                assert!(!all.contains(banned), "{sql}: leaked {banned:?} in {all}");
+            }
+        }
+        let json =
+            explain_lines(&core, "alice", &format!("EXPLAIN (FORMAT JSON) {sql}")).expect(sql);
+        assert!(json.join("\n").contains("function_scan"), "{sql}");
+    }
+}
+
+#[test]
+fn explain_analyze_of_lateral_unnest_reports_the_execution_row_count() {
+    let (core, _g) = open();
+    for tenant in ["alice", "bob", "carol"] {
+        for sql in [
+            "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.arr) AS u(v)",
+            "SELECT d.name FROM docs d LEFT JOIN LATERAL unnest(d.arr) WITH ORDINALITY AS u(v, n) ON true",
+        ] {
+            let n = rows(&core, tenant, sql).len();
+            let lines = explain_lines(&core, tenant, &format!("EXPLAIN ANALYZE {sql}")).expect(sql);
+            let all = lines.join("\n");
+            assert!(all.contains(&format!("actual_rows: {n}")), "{tenant} {sql}: {all}");
+        }
+    }
+}
+
+#[test]
+fn explain_of_lateral_unnest_binding_errors_match_execution() {
+    let (core, _g) = open();
+    for sql in [
+        "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.name) AS u(v)",
+        "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.nope) AS u(v)",
+        "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(z.arr) AS u(v)",
+        "SELECT d.name FROM docs d RIGHT JOIN LATERAL unnest(d.arr) AS u(v) ON true",
+        "SELECT d.name FROM docs d FULL JOIN LATERAL unnest(d.arr) AS u(v) ON true",
+        "SELECT d.name FROM docs d CROSS JOIN LATERAL generate_series(1, 2) AS u(v)",
+        "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.arr, d.arr) AS u(v, w)",
+        "SELECT d.name FROM docs d CROSS JOIN LATERAL ROWS FROM (unnest(d.arr)) AS u(v)",
+    ] {
+        let expected = run(&core, "alice", sql).expect_err(sql);
+        for prefix in ["EXPLAIN", "EXPLAIN ANALYZE"] {
+            for tenant in ["alice", "bob"] {
+                let got = explain_lines(&core, tenant, &format!("{prefix} {sql}")).expect_err(sql);
+                assert_eq!(got.wire_code(), expected.wire_code(), "{prefix} {sql}");
+                assert_eq!(
+                    got.client_message(),
+                    expected.client_message(),
+                    "{prefix} {sql}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn explain_of_lateral_unnest_leaves_no_side_effects() {
+    let (core, _g) = open();
+    let q = "SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.arr) AS u(v)";
+    let before: Vec<_> = ["alice", "bob", "carol"]
+        .iter()
+        .map(|t| rows(&core, t, "SELECT id, name FROM docs"))
+        .collect();
+    for prefix in ["EXPLAIN", "EXPLAIN ANALYZE"] {
+        let _ = explain_lines(&core, "alice", &format!("{prefix} {q}"));
+        let _ = explain_lines(&core, "alice", &format!("{prefix} SELECT d.name FROM docs d CROSS JOIN LATERAL generate_series(1,2) AS u(v)"));
+    }
+    let after: Vec<_> = ["alice", "bob", "carol"]
+        .iter()
+        .map(|t| rows(&core, t, "SELECT id, name FROM docs"))
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn explain_of_lateral_unnest_is_identical_for_every_tenant() {
+    let (core, _g) = open();
+    let sql = "EXPLAIN SELECT d.name FROM docs d CROSS JOIN LATERAL unnest(d.arr) AS u(v)";
+    let a = explain_lines(&core, "alice", sql).expect(sql);
+    for tenant in ["bob", "carol"] {
+        assert_eq!(a, explain_lines(&core, tenant, sql).expect(sql), "{tenant}");
+    }
 }

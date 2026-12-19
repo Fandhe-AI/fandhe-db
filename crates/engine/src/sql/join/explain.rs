@@ -8,7 +8,7 @@
 //! [`ExplainNode`] を返す純粋関数だけを置く。行・ロック・台帳・世代・キャッシュには触れない。
 //!
 //! 出力語彙は閉じている（`join_method`・`join_type`・`join_keys`・`join_filter`・`relation`・
-//! `reevaluation`（LATERAL 段のみ）・`residual_predicates`・`group_keys`・`aggregates`・`having`・`sort_keys`・`limit`・`offset`）。
+//! `reevaluation`（LATERAL 段のみ）・`function`・`ordinality`（`function_scan` 節）・`residual_predicates`・`group_keys`・`aggregates`・`having`・`sort_keys`・`limit`・`offset`）。
 //! 表名・別名・LIMIT／OFFSET の値・行数・見積もりは出さない（SQL-75 (5)。テナント存在情報と
 //! 利用者リテラルの露出を避ける）。結合方式は実行器と同じ `StepPlan::method` で決める。
 
@@ -26,6 +26,22 @@ pub(crate) fn side_scan_node(
     all.push(format!("relation: {}", side.saturating_add(1)));
     all.extend(lines);
     ExplainNode::try_stage("scan".to_string(), all)
+}
+
+/// 側 `side`（0 起点）の `LATERAL unnest` の `function_scan` 節。
+/// 関数名は固定トークンで、表名・別名・列名・要素値・配列長は出さない（SQL-75 (5)）。
+pub(crate) fn unnest_side_node(
+    side: usize,
+    ordinality: bool,
+) -> Result<ExplainNode, ExplainTreeError> {
+    ExplainNode::try_stage(
+        "function_scan".to_string(),
+        vec![
+            format!("relation: {}", side.saturating_add(1)),
+            "function: unnest".to_string(),
+            format!("ordinality: {}", present(ordinality)),
+        ],
+    )
 }
 
 /// 結合の段の木を組み立てる。外側から `limit` → `sort` → `aggregate` → `filter` → `join` 連鎖 →

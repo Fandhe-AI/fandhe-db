@@ -4308,3 +4308,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - PG17 照合: 設計記録に記載（17.12）
 - 対象外: サブクエリ述語の EXPLAIN UPDATE/DELETE は PG17 が受理するが未対応（受け皿 #3534）。対象と source をまたぐ非等値・`OR` の fold は #3534。ビュー・matview 元は #3533。DDL 済み Tx の `removed`・guarded は #4335・#4345
 - 依存・`unsafe`・CI の変更: なし
+
+## Issue #4361: EXPLAIN の中の LATERAL unnest を受理する
+
+- 変更: `core.rs` の `join_explain_node` の多重防御を外し、unnest の relation を `unnest_columns_for` で導く。側の節は `function_scan`（`sql/join/explain.rs` の `unnest_side_node`）
+- テスト: `sql62_lateral_unnest.rs`（拒否固定テストを受理へ改名・同一計画・ANALYZE の行数・束縛エラーの一致・無副作用・3 テナント同一）
+- PG17 照合: 設計記録に記載（17.12）
+- 対象外: なし
+- 依存・`unsafe`・CI の変更: なし
