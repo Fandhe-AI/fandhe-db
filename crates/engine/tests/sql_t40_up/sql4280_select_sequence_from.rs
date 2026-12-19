@@ -567,3 +567,29 @@ fn temp_table_sequence_scan_describe_matches_execute() {
     assert_eq!(desc.wire_code(), exec);
     assert_eq!(next(&core, &mut s, "sq"), 1);
 }
+
+/// 組み替え前の LIMIT・OFFSET は採番前に範囲検証され、拒否は値を消費しない。
+#[test]
+fn invalid_limit_offset_is_rejected_before_consuming() {
+    let (core, _g, mut s) = setup("sql4280_bad_limit_offset", 2);
+    for sql in [
+        "SELECT nextval('sq') FROM t LIMIT 0 OFFSET 1",
+        "SELECT nextval('sq') FROM t LIMIT 1 OFFSET 10001",
+        "SELECT nextval('sq') FROM t LIMIT 10001 OFFSET 1",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "22000", "{sql}");
+    }
+    assert_eq!(next(&core, &mut s, "sq"), 1);
+}
+
+/// 読み飛ばしを含む取得件数は利用者向けの LIMIT 範囲と分ける（`LIMIT 10000 OFFSET 1` は範囲内）。
+#[test]
+fn limit_at_the_cap_with_offset_is_accepted() {
+    let (core, _g, mut s) = setup("sql4280_cap_offset", 2);
+    let out = auto(
+        &core,
+        &mut s,
+        "SELECT nextval('sq') FROM t LIMIT 10000 OFFSET 1",
+    );
+    assert_eq!(grid(out), vec![some(&[2])]);
+}

@@ -539,3 +539,21 @@ fn privilege_denied_in_later_item_consumes_nothing() {
     }
     assert_eq!(one(&core, &mut b, "SELECT nextval('sq')", "nextval"), 1);
 }
+
+/// FROM なし SELECT の負の OFFSET は 22000 で拒否され、採番を消費しない。
+#[test]
+fn negative_offset_does_not_consume() {
+    let (core, _g) = new_core("sql4211_neg_offset");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 5").unwrap();
+    assert_eq!(
+        code(auto(
+            &core,
+            "alice",
+            &mut s,
+            "SELECT nextval('sq') OFFSET -1"
+        )),
+        "22000"
+    );
+    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 5);
+}

@@ -23,6 +23,9 @@ pub(crate) struct SequenceScanPlan {
     pub(crate) positions: Vec<usize>,
     /// 採番したうえで結果の先頭から捨てる行数（`OFFSET`。PG は読み飛ばした行も消費する）。
     pub(crate) skip: usize,
+    /// `LIMIT + OFFSET` が結果行数上限を超え、内部の取得件数を上限へ丸めたか。
+    /// 真のとき実行段は、走査結果が上限に達していたら採番前に `54000` で拒否する。
+    pub(crate) fetch_clamped: bool,
 }
 
 /// 式が (`nextval`／`currval` を含むか, ルーチンを含むか, `nextval` を含むか)。
@@ -68,6 +71,7 @@ pub(crate) fn unsupported() -> SqlSurfaceError {
 pub(crate) fn split(
     v: &ValidatedScan,
     registry: &UdfRegistry,
+    limits: &crate::result_limits::ResultLimits,
 ) -> Result<SequenceScanPlan, SqlSurfaceError> {
     if !v.window_items.is_empty()
         || v.distinct_on.is_some()
@@ -119,11 +123,25 @@ pub(crate) fn split(
         remaining.order_keys = keys;
     }
     let mut skip = 0usize;
-    if v.offset != 0 {
-        skip = usize::try_from(v.offset).map_err(|_| unsupported())?;
+    let mut fetch_clamped = false;
+    // 組み替え前の LIMIT・OFFSET を通常の走査と同じ範囲検証へ通し、不正入力は採番前に拒否する。
+    let limit = if v.limit_implicit {
+        None
+    } else {
+        Some(crate::sql::parser::validate_search_limit_with(
+            v.limit, limits,
+        )?)
+    };
+    let offset = crate::sql::parser::validate_search_offset(v.offset)?;
+    if offset != 0 {
+        skip = offset;
         remaining.offset = 0;
-        if !v.limit_implicit {
-            remaining.limit = v.limit.checked_add(v.offset).ok_or_else(unsupported)?;
+        if let Some(limit) = limit {
+            // 読み飛ばしを含む内部の取得件数は利用者向けの LIMIT 範囲と分け、上限へ丸める。
+            let cap = limits.max_result_rows();
+            let fetch = limit.checked_add(offset).ok_or_else(unsupported)?;
+            fetch_clamped = fetch > cap;
+            remaining.limit = u32::try_from(fetch.min(cap)).map_err(|_| unsupported())?;
         }
     }
     Ok(SequenceScanPlan {
@@ -137,6 +155,7 @@ pub(crate) fn split(
         },
         positions,
         skip,
+        fetch_clamped,
     })
 }
 

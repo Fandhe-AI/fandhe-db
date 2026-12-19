@@ -1030,6 +1030,10 @@ fn fold_and_bind_with(
     if validated.limit().is_some_and(|l| l <= 0) {
         folder.set_active(false);
     }
+    // 負の `OFFSET` も実行段が 22000 で拒否するため、採番を起動しない。
+    if validated.offset().is_some_and(|o| o < 0) {
+        folder.set_active(false);
+    }
     let mut items = Vec::with_capacity(validated.items().len());
     for item in validated.items() {
         items.push(if item.aggregate().is_some() {
