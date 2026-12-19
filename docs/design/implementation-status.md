@@ -4373,3 +4373,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: `sql::join::dml_residual::plan_folded_residual` が残余の source 列を畳み込み列へ登録し（型・照合は実表から引く。疑似列 `id` は登録前に拒否）、`dml_plan::split_where` が畳み込み source でも残余を計画する。実行器は変更なし。
 - テスト: `sql_t40_up/sql53_dml_from_using_folded_residual.rs`・`dml_plan_tests.rs`。照合は `scripts/pg17_compare/dml_from_folded_residual`。
 - 対象外: `NOT`・`<>`・`IS TRUE`・副問い合わせ・source の `JOIN USING`／`NATURAL` は #4368。残余での疑似列 `id`・VECTOR／配列は対応しない（`intentional:`）。
+
+## Issue #4368: `UPDATE ... FROM`／`DELETE ... USING` の WHERE の `NOT`・`<>`・`IS TRUE`（SQL-53 (b)・SQL-24 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。方式と PG 17.11 照合は `update-from-delete-using.md`「否定・`<>`・`IS TRUE` 系の WHERE」。
+- 実装: `allowlist.rs` の DML 専用の WHERE（`LeafCap::dml_ext`）が否定を葉まで押し下げ、`JoinWherePredicate::Not` を追加。計画側の網羅 `match` を追随。
+- テスト: `sql_t40_up/sql53_dml_from_using_negation.rs`・`allowlist.rs` 単体。
+- 対象外: WHERE の副問い合わせ・source の `JOIN USING`／`NATURAL`・`SET (a, b) = (SELECT ...)` は未実装のまま拒否（受け皿 #3534）。

@@ -27,7 +27,7 @@ DELETE FROM <表> [[AS] <別名>] USING <from_list> [WHERE <join_where>]
 
 `<from_list>` の JOIN 連鎖は Issue #3294 で受理した（下記「多方向結合」節）。
 
-- `WHERE` は JOIN の `WHERE` 文法（`JoinWhereExpr`）を再利用する。列同士の比較・`AND`／`OR`・括弧を受理する。DML の WHERE だけが、数値リテラルとの比較（`= < <= > >=`）・数値 `IN`・`IS [NOT] NULL` の葉を加えて受理する（Issue #3295。SELECT の JOIN の WHERE／ON は同じ入力で `42601` のまま）。`NOT`・サブクエリ・`<>`・`IS TRUE` は構造的に `42601`
+- `WHERE` は JOIN の `WHERE` 文法（`JoinWhereExpr`）を再利用する。列同士の比較・`AND`／`OR`・括弧を受理する。DML の WHERE だけが、数値リテラルとの比較（`= < <= > >=`）・数値 `IN`・`IS [NOT] NULL` の葉を加えて受理する（Issue #3295。SELECT の JOIN の WHERE／ON は同じ入力で `42601` のまま）。さらに `NOT`・`<>`／`!=`・`NOT IN`／`NOT LIKE`・`IS [NOT] TRUE/FALSE/UNKNOWN` を受理する（Issue #4368。MERGE の ON・WHEN と SELECT の JOIN は `42601` のまま）。サブクエリは構造的に `42601`
   になる。#1750 のサブクエリ形と FROM 形は当面同時に使えない
 - SET 左辺は非修飾の列名だけ（`SET t.a = ...` は `42601`）。行値の代入 `(a, b) = (...)`／`= ROW(...)` は Issue #3296 で受理（下記「SET の行値代入と FROM 側の式」節）
 - SET 右辺は 2 系統に分ける
@@ -161,7 +161,7 @@ SQL-53 (b)・RLS-10・RECOVER-10/11・SQL-28 のポインタ。等値キーが�
 - **実行**: 候補は等値キーのバケット（キー 0 本なら source の全行）。バケットを評価する前に `charge_comparisons` で比較回数を文全体の上限へ計上する（超過は `54000`）。走査位置の昇順に評価し、残余が真になった組だけを一致ペアに数える（`max_output_rows`。一意化の前の累計）。採る source 行は真になった中の最初（決定的）。DELETE も短絡せず全候補を評価し、UPDATE と `54000` の判定を同じにする。内側ループで協調的中断（`57014`）に応じる。残余が無い形は従来経路のまま
 - **列配置**: 残余が参照する source 列は走査投影の末尾（SET・キー・`RETURNING` の列の後ろ）へ追記し、SET ビューと `RETURNING` のセル位置を動かさない
 - **DML 専用の葉**: `JoinWherePredicate::NumericCompare`・`IsNull`。`IN (数値, ...)` は構文段で数値比較の `OR` へ脱糖する。葉数・`IN` の要素数は積む前に検査する（`54000`）。`IsNull` は非 strict（`is_null_rejecting` は偽）で、SELECT の JOIN の文法は生成しない。多重防御として SELECT の計画器（`build_plan`）は新 variant を含む木を `0A000` で拒否する
-- **fail-closed**: 残余での source 疑似列 `id`（u64 を式評価ビューへ載せない）・VECTOR／配列列の参照は固定文言の `0A000`。サブクエリ・`NOT`・`<>`・`IS TRUE` は従来どおり `42601`。RLS は変えない（対象側は所有∧可視の候補、source 側は `ctx` 走査結果だけが入力で、他テナントの Private 行はどちらにも現れない）。エラー文言は固定文言と入力された名前だけ
+- **fail-closed**: 残余での source 疑似列 `id`（u64 を式評価ビューへ載せない）・VECTOR／配列列の参照は固定文言の `0A000`。サブクエリは従来どおり `42601`。RLS は変えない（対象側は所有∧可視の候補、source 側は `ctx` 走査結果だけが入力で、他テナントの Private 行はどちらにも現れない）。エラー文言は固定文言と入力された名前だけ
 - **対象外**: WHERE 省略・片側だけの述語による交差結合と 3 表以上（#3294）、SET 右辺の FROM 側修飾式・行値代入（#3296）、`EXPLAIN` への残余の表示（対応しない。`EXPLAIN` が壊れないことだけを結合テストで確認）、SELECT の JOIN の WHERE／ON への数値リテラル・`IS NULL`（対応しない。外部結合の strict 簡約の見直しが要る別の判断）
 - **テスト**: `sql53_dml_from_using_residual.rs`（sql_t40_up。非等値・キー＋残余・OR・三値論理・数値リテラル・決定性・自己結合・RLS・明示 Tx・台帳・上限・fail-closed・EXPLAIN）・`dml_join_exec_tests.rs`（バケット内の偽の行の飛ばし・比較回数／ペア数上限）・`dml_plan_tests.rs`・`allowlist.rs` の単体テスト・`wire_sql53_dml_from_using.rs`（末尾 `;` のタグ）
 
@@ -174,7 +174,7 @@ SQL-53 (b)・RLS-10・RECOVER-10/11・SQL-28 のポインタ。等値キーが�
 - **キー化できない型の等値**（DOUBLE・REAL・NUMERIC・非バイト列順の照合）: 畳み込み source でもトップレベルの等値を残余として受理する（`OR` の内側は元から残余）
 - **PG 17 照合**: `scripts/pg17_compare/dml_from_folded_residual/folded_residual.scn`（`scripts/pg17_compare.sh` で実機の `postgres:17.11` と照合。14 形で全件一致）。形: カンマ 2 表・`JOIN ON`・キー無しの `OR`・`AND`／`OR` 混在・キー無し非等値の多重一致（定数 SET）・LEFT JOIN の NULL 補完（`<`・`IS NULL OR`）・3 表自己結合・数値リテラルと `IS NULL` を含む `OR`・DOUBLE の等値・SET が source を読む UPDATE・`RETURNING`。PG が拒否して本実装が受理する形・その逆は無かった
 - **テスト**: `sql53_dml_from_using_folded_residual.rs`（PG 17 一致・Tx・NULL 補完・時刻系型・決定性・台帳・上限・3 テナントの RLS・Describe／EXPLAIN・fail-closed）、`dml_plan_tests.rs`（分類の網羅・未分類の拒否・`id`／VECTOR の位置ごとの拒否）
-- **対象外**: `NOT`・`<>`・`IS TRUE`・副問い合わせ・source の `JOIN USING`／`NATURAL` は #4368。残余での source 疑似列 `id`・VECTOR／配列は対応しない（`intentional:`）
+- **対象外**: 副問い合わせ・source の `JOIN USING`／`NATURAL` は #4368 の後続（受け皿 #3534）。残余での source 疑似列 `id`・VECTOR／配列は対応しない（`intentional:`）
 
 ## テスト
 
@@ -249,3 +249,12 @@ SQL-53 (b)・RLS-10・RECOVER-10・RECOVER-11・SQL-28 のポインタ。依存�
   - 受理: `UPDATE a SET v='z' FROM pt, nn WHERE a.k=pt.k AND pt.k=nn.k`／`UPDATE ... FROM pt JOIN nn ON ...`／`DELETE FROM a USING pt LEFT JOIN nn ON ...`／`EXPLAIN ANALYZE DELETE ... USING pt, nn ... RETURNING`（actual rows=1）
   - 拒否: `DELETE FROM a USING pt JOIN nn ON a.k = nn.k WHERE ...`（`ON` から対象表は見えない。本実装は `42P01`）
   - `EXPLAIN DELETE FROM a WHERE k IN (SELECT k FROM pt)` は PG17 が受理する。本実装は未対応（`42601` 固定のまま。受け皿は #3534）。受理にはサブクエリ段の静的な木・ANALYZE 経路のガード撤去・DDL 済み Tx のゲート見直しが要る
+
+## 否定・`<>`・`IS TRUE` 系の WHERE（Issue #4368。親 #3534）
+
+- 方式: 構文段が否定を葉まで押し下げる（`NOT` は `AND`／`OR` を De Morgan で入れ替え、葉は演算子反転・`IS NULL` の `negated` 反転・宣言的な葉は `JoinWherePredicate::Not`）。木は単調のまま保ち、外部結合の簡約・残余評価の前提を変えない。`<>`／`!=` は `=` の否定（数値・列同士は `< OR >`）。
+- `IS [NOT] TRUE/FALSE/UNKNOWN` は極性を適用した後で脱糖する（`NOT (x IS TRUE)` は `x IS NOT TRUE` で、`NOT x` とは NULL の扱いが異なる）。`IS UNKNOWN` も `BoolEquality` を経由し、非 BOOLEAN 列は束縛段で拒否される。
+- 範囲: `UPDATE ... FROM`／`DELETE ... USING` の WHERE だけ（`LeafCap::dml_ext`）。ON・MERGE・SELECT の JOIN は据え置き。連続する `NOT` は括弧と同じ深さ上限、脱糖後の葉数は `54000`。
+- PG17 照合（`scripts/pg17_compare/dml_from_not_subquery_using/negation.scn`、PG 17.11）: 変わる行集合・件数は `sql53_dml_from_using_negation.rs` が同じ期待値で固定する。
+- PG17 と異なる拒否（fail-closed。`intentional:`）: 非 BOOLEAN 列への `IS TRUE` は `22000`（PG は `42804`）。BOOLEAN 列同士の `<>`・`NOT (a = b)` は順序比較が無いため `22000`（PG は受理。受け皿 #3534）。
+- 未対応（従来どおりの拒否。受け皿 #3534）: WHERE の副問い合わせ、source の `JOIN USING`／`NATURAL`・カンマ後の明示 JOIN、`SET (a, b) = (SELECT ...)`。

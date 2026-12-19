@@ -489,6 +489,7 @@ pub(super) fn leaf_colrefs(pred: &JoinWherePredicate) -> Vec<&ColumnRef> {
         | JoinWherePredicate::NumericCompare { column, .. }
         | JoinWherePredicate::IsNull { column, .. } => vec![column],
         JoinWherePredicate::ColumnCompare { lhs, rhs, .. } => vec![lhs, rhs],
+        JoinWherePredicate::Not(inner) => leaf_colrefs(inner),
     }
 }
 
@@ -510,6 +511,8 @@ pub(super) fn is_null_rejecting(pred: &JoinWherePredicate) -> bool {
         | JoinWherePredicate::NumericCompare { .. } => true,
         // `IS [NOT] NULL` は NULL（外部結合の補完行）に対して真になりうる。
         JoinWherePredicate::IsNull { .. } => false,
+        // 宣言的な葉の否定も NULL 入力で NULL（偽）になる。内側の判定に従う。
+        JoinWherePredicate::Not(inner) => is_null_rejecting(inner),
     }
 }
 
@@ -577,19 +580,38 @@ fn strict_mask(expr: &JoinWhereExpr, scope: &JoinScope<'_>) -> Result<u32, SqlSu
 
 fn has_compare(expr: &JoinWhereExpr) -> bool {
     match expr {
-        JoinWhereExpr::Leaf(p) => matches!(p, JoinWherePredicate::ColumnCompare { .. }),
+        JoinWhereExpr::Leaf(p) => match p {
+            JoinWherePredicate::ColumnCompare { .. } => true,
+            JoinWherePredicate::Equality { .. }
+            | JoinWherePredicate::Prefix { .. }
+            | JoinWherePredicate::Compare { .. }
+            | JoinWherePredicate::BoolEquality { .. }
+            | JoinWherePredicate::BoolColumn { .. }
+            | JoinWherePredicate::InList { .. }
+            | JoinWherePredicate::NumericCompare { .. }
+            | JoinWherePredicate::IsNull { .. }
+            | JoinWherePredicate::Not(_) => false,
+        },
         JoinWhereExpr::And(ch) | JoinWhereExpr::Or(ch) => ch.iter().any(has_compare),
     }
 }
 
-/// 部分木に DML 専用の葉（[`JoinWherePredicate::NumericCompare`]・[`JoinWherePredicate::IsNull`]）が
-/// 含まれるか。
+/// 部分木に DML 専用の葉（[`JoinWherePredicate::NumericCompare`]・[`JoinWherePredicate::IsNull`]・
+/// [`JoinWherePredicate::Not`]）が含まれるか。新しい葉は網羅 `match` で分類を強制する。
 pub(super) fn contains_dml_only_leaf(expr: &JoinWhereExpr) -> bool {
     match expr {
-        JoinWhereExpr::Leaf(p) => matches!(
-            p,
-            JoinWherePredicate::NumericCompare { .. } | JoinWherePredicate::IsNull { .. }
-        ),
+        JoinWhereExpr::Leaf(p) => match p {
+            JoinWherePredicate::NumericCompare { .. }
+            | JoinWherePredicate::IsNull { .. }
+            | JoinWherePredicate::Not(_) => true,
+            JoinWherePredicate::Equality { .. }
+            | JoinWherePredicate::Prefix { .. }
+            | JoinWherePredicate::Compare { .. }
+            | JoinWherePredicate::BoolEquality { .. }
+            | JoinWherePredicate::BoolColumn { .. }
+            | JoinWherePredicate::InList { .. }
+            | JoinWherePredicate::ColumnCompare { .. } => false,
+        },
         JoinWhereExpr::And(ch) | JoinWhereExpr::Or(ch) => ch.iter().any(contains_dml_only_leaf),
     }
 }
@@ -647,6 +669,9 @@ pub(super) fn leaf_to_where(
             column: name,
             negated: *negated,
         },
+        JoinWherePredicate::Not(inner) => {
+            WherePredicate::Not(Box::new(leaf_to_where(inner, name)?))
+        }
         JoinWherePredicate::ColumnCompare { .. } => {
             return Err(SqlSurfaceError::Internal {
                 detail: "column comparison cannot be converted to a scan predicate".to_string(),
