@@ -7345,6 +7345,36 @@ fn dependent_views_closure_in_txn(
     Ok(closure.into_iter().collect())
 }
 
+/// 新しい LATERAL 本文の非修飾の外側参照を作成時の解決（修飾形）へ書き換えた定義のバイト列を返す
+/// （SQL-62 (7)。`encoded` の本文だけを差し替える）。書き換える参照が無い・自己検証が合わない・本文が
+/// 上限を超える・何かが失敗する場合は `None`（呼び出し側は元の定義を保存し、`AddColumnViewGuard` が守る）。
+fn qualified_view_def_in_txn(
+    write_txn: &redb::WriteTransaction,
+    catalog_table: &redb::Table<'_, &'static str, &'static [u8]>,
+    views_table: &redb::Table<'_, &'static str, &'static [u8]>,
+    encoded: &[u8],
+) -> Option<Vec<u8>> {
+    let mut def = decode_view_def(encoded).ok()?;
+    let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql).ok()?;
+    let lookup = TxnViewLookup {
+        write_txn,
+        catalog_table,
+        views_table,
+    };
+    let out = crate::sql::view_resolution::qualify_stored_body(&tokens, &lookup)
+        .ok()
+        .flatten()?;
+    let mut sql = crate::sql::lexer::render_tokens(&out)?;
+    if crate::sql::lexer::stored_body_needs_bool_literal_marker(&out) {
+        sql.insert_str(0, crate::sql::lexer::STORED_BODY_BOOL_LITERAL_MARKER);
+    }
+    if sql.len() > MAX_VIEW_BODY_BYTES {
+        return None;
+    }
+    def.body_sql = sql;
+    encode_view_def(&def).ok()
+}
+
 /// 閉包のビューを現カタログで分類し、LATERAL の外側参照の束縛結果を返す。分類できない本文は
 /// `None`（呼び出し側が前後比較から外す）。
 fn view_binding_snapshot_in_txn(
@@ -18121,7 +18151,12 @@ impl Storage {
                     "too many views".to_string(),
                 ));
             }
-            views_table.insert(name, encoded)?;
+            let qualified = if shape.buffered {
+                qualified_view_def_in_txn(write_txn, &catalog_table, &views_table, encoded)
+            } else {
+                None
+            };
+            views_table.insert(name, qualified.as_deref().unwrap_or(encoded))?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, name)?;
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, name);
@@ -19075,7 +19110,12 @@ impl Storage {
                     ));
                 }
             }
-            views_table.insert(name, encoded)?;
+            let qualified = if shape.buffered {
+                qualified_view_def_in_txn(write_txn, &catalog_table, &views_table, encoded)
+            } else {
+                None
+            };
+            views_table.insert(name, qualified.as_deref().unwrap_or(encoded))?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, name)?;
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, name);

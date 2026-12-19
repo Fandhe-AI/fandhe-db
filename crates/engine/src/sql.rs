@@ -262,6 +262,7 @@ pub(crate) mod view_check;
 pub(crate) mod view_dml;
 pub(crate) mod view_insert;
 pub(crate) mod view_replace;
+pub(crate) mod view_resolution;
 pub(crate) mod view_updatable;
 pub(crate) mod view_write_scope;
 pub(crate) mod visible_cache;

@@ -4345,3 +4345,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: `sql::sequence_scan::split` が `ORDER BY`（採番項目を参照しないキー。序数は付け替え）・`LIMIT`・`OFFSET` を受理し、`OFFSET` は組み替えて読み飛ばし行も採番する。`sql::const_select` は `FROM` なしの `LIMIT 0` を起動しない。`SELECT setval(<名>, <整数変数>)` は `colref_sink::Role::SequenceValue` で整数だけを裸の整数へ置換する。
 - テスト: `sql_t40_up/sql4363_select_sequence_order_limit.rs`・`sql3763_body_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。
 - 対象外: 残る拒否は `tracked: #4363`。受け皿の付け替え・`intentional:` への切り替えはオーナー判断（#3534 への記録後）。一時表の `SERIAL`・`IDENTITY` は #3604。`EXECUTE ... USING` の `setval` は閉じたまま（#4363）。
+
+## Issue #4364: LATERAL を含むビューの作成時の解決と基表への `ADD COLUMN`
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG17 実機との照合結果と方式は `lateral-derived-table.md`「Issue #4364 実装メモ」。
+- 実装: `sql::lateral_bind` が非修飾の外側参照の修飾形を返し、`sql::derived_table::gate_qualified` が最上位の LATERAL の置換を集め、`sql::view_resolution::qualify_stored_body`（自己検証つき）を `catalog` の作成・置換が保存前に呼ぶ。前後比較ガードは旧形式・書き換えなかった形のため維持。
+- テスト: `sql_t40_up/sql62_lateral_view.rs`・`sql4356_lateral_view_temp_rls.rs`（受理へ更新）・`sql4364_lateral_view_resolution.rs`。
+- 対象外: 相関副問い合わせはビュー本文として作成できず（`42601`）、`count(*) FILTER (WHERE EXISTS (...))` の本文だけが作成でき参照時に `42601` になる既存の形（受け皿なし。#4364 の範囲外）。一時表の制約は `intentional: docs/design/temp-table.md`。
