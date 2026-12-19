@@ -240,6 +240,7 @@ fn analyze_matches_body_and_stays_in_tenant() {
 
 /// 拒否の `wire_code` は EXPLAIN・ANALYZE・本体で一致し、行を残さない。
 #[test]
+// intentional: docs/design/explicit-transaction.md
 fn rejections_match_body_and_leave_no_effects() {
     let (core, _g) = seeded("x4360-reject");
     let before = snapshot(&core, "alice", "t");
@@ -315,6 +316,7 @@ fn output_and_errors_are_tenant_independent() {
 
 /// `VERBOSE` は `output:` を除けば素の木と同じで、`FORMAT JSON` は通る（`ANALYZE` との併用は `0A000`）。
 #[test]
+// intentional: docs/design/explicit-transaction.md
 fn explain_verbose_and_json_share_the_tree() {
     let (core, _g) = seeded("x4360-verbose");
     let base = "DELETE FROM t USING s JOIN u ON s.k = u.k WHERE t.k = s.k RETURNING t.k";
@@ -337,6 +339,7 @@ fn explain_verbose_and_json_share_the_tree() {
 
 /// DDL 済みの明示 Tx の多表は、同じ DDL を先に確定させた世界と一致する（出力・事後の行・SQLSTATE）。
 #[test]
+// intentional: docs/design/explicit-transaction.md
 fn ddl_txn_matches_pre_committed_world() {
     let sqls = [
         "EXPLAIN DELETE FROM t USING s JOIN u ON s.k = u.k WHERE t.k = s.k",

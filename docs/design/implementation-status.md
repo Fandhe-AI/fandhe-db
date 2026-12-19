@@ -2886,7 +2886,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 許可リストを素の EXPLAIN・ANALYZE 用と VERBOSE 用に分け、結合形（実表 source のみ）を前者で受理した。`run_explain_dml` は結合形を共有 write txn から計画・束縛する（`Merge` の多重防御は残す）。
 - 新設テスト: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`、`wire_proto/sql3777_txn_explain_joined_dml.rs`。設計記録は `explicit-transaction.md` の「#3777 の実装記録」。
-- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE・多表は #4360 で受理済み。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
+- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE は #4043、多表（2 表以上・`ON` つき）は #4360 で受理済み。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
 
 ## #3778 DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`（親 #3694）
 
