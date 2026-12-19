@@ -9,6 +9,7 @@
 
 ### Changed
 
+- Sync 区間の暗黙 Tx の上限超過（`54000`）を明示 Tx と同じエラーにした（Issue #4322・WIRE-11 ポインタ）。公開 API に `sql::transaction::transaction_limit_exceeded_error` を追加した。
 - `SessionTransaction::implicit_has_writes` を追加した（Issue #4323。Sync 区間が書き込みを持つかを commit 前に読む。行ロックだけの区間では commit 後 panic の注入を行わない）。
 - テスト専用の fault-injection（feature `fault-injection`）の commit 後 panic の注入点を、拡張クエリの Sync 区間では Sync の commit 成功直後へ移した（Issue #4323・WIRE-11・RECOVER-6 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)）。
 - 拡張クエリの Sync 区間（Idle で最初の書き込み Execute から Sync まで）を暗黙トランザクションで実行するようにした（Issue #4321・WIRE-11 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)）。**挙動の変更**: 区間内の失敗で先に成功した書き込みも rollback され、書き込みは Sync まで他接続に見えず、Sync で commit する。区間内の `BEGIN` は明示 Tx へ昇格し `COMMIT`・`ROLLBACK` は区間を確定・破棄する。公開 API に `EngineCore::sync_section_starts_with`・`begin_sync_section_transaction`、`SessionTransaction::is_sync_section_active`・`take_implicit_expired` を追加した。

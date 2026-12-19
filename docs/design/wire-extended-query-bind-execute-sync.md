@@ -439,6 +439,20 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 
 `wire_proto/wire11_idle_sync_implicit_txn.rs`（巻き戻し・Flush の可視性・`BEGIN` 昇格・区間内 `COMMIT`／`ROLLBACK`・自分の書き込みの読み取り・portal の破棄・'Q' の拒否）、`tests/wire4321_sync_section_writer.rs`（writer の保持範囲・失敗での解放・期限切れの報告）、engine の `sql::transaction` の単体テスト。
 
+## 実装記録（#4322）
+
+Sync 区間の暗黙 Tx に、明示 Tx と同じ上限を掛け、切断で巻き戻すことをテストで固定した（WIRE-11・SQL-46 のポインタ）。
+
+| 項目 | 内容 |
+| ---- | ---- |
+| 上限 | 区間専用の設定は無い。`EngineCore::with_transaction_limits` の値（CLI の `--max-transaction-*` を `resolve` した値）を明示 Tx と共有する |
+| 文数 | 区間 Tx を開始した書き込みを 1 文目と数える。上限 N なら N 個目の Execute まで成功し N+1 個目で `54000`。区間全体を巻き戻して writer を解放し、Sync は `Z('I')` |
+| 持続時間 | 無通信でも受信の期限で暗黙 Tx を破棄して writer を解放する。次の要求（Sync を含む）が `54000` を 1 回返し、`Z('I')` で終わる |
+| 文言 | engine の `sql::transaction::transaction_limit_exceeded_error` を明示 Tx と区間で共有し、wire 側の二重定義は廃止した |
+| 切断 | ソケットの close・`X`（Sync なし）で `post_auth_loop` が戻り、`SessionTransaction` の drop で redb の write Tx が abort される。commit されず、別接続の書き込みが進む |
+
+テスト: `wire4322_sync_section_limits.rs`（時間依存のため単独）・`wire_cli/transaction_limits_parity.rs`（文数）・`wire4321_sync_section_writer.rs`（巻き戻しの確認を alice の新しい接続へ是正）。
+
 ## 実装記録（#4323）
 
 Sync での commit の失敗と緊急応答を固定した（WIRE-11・RECOVER-5・RECOVER-6 のポインタ）。

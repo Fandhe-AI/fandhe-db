@@ -1021,6 +1021,11 @@ pub(crate) enum SectionWriterWait {
 /// 持続時間・文数の上限超過時のエラー文言（`54000`）。
 const LIMIT_EXCEEDED_MESSAGE: &str = "transaction exceeded duration or statement limit";
 
+/// 上限超過（`54000`）のエラー。明示 Tx と暗黙の Sync 区間 Tx で文言を共有する。
+pub fn transaction_limit_exceeded_error() -> SqlSurfaceError {
+    SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE)
+}
+
 /// 明示トランザクションの最大持続時間（ミリ秒）の下限（Issue #1553・SQL-46 のポインタ）。
 pub const MIN_TRANSACTION_DURATION_MS: u64 = 100;
 /// 最大持続時間（ミリ秒）の既定値（`TransactionLimits::default()` と同値）。
@@ -3990,6 +3995,13 @@ mod tests {
     /// `ensure_writer` に渡す書き込み接続の文脈（テスト用）。
     fn test_ctx() -> crate::policy::PolicyContext {
         crate::policy::PolicyContext::new("alice").expect("ctx")
+    }
+
+    #[test]
+    fn limit_exceeded_error_is_54000_with_fixed_message() {
+        let e = transaction_limit_exceeded_error();
+        assert_eq!(e.wire_code(), "54000");
+        assert!(e.to_string().contains(LIMIT_EXCEEDED_MESSAGE));
     }
 
     #[test]

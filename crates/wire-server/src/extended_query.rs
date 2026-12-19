@@ -1361,9 +1361,7 @@ impl ExtendedQueryState {
         let expired = txn.take_implicit_expired();
         self.rollback_section(session, txn);
         Some(if expired {
-            HandlerError::Sql(engine::sql::allowlist::SqlSurfaceError::PayloadTooLarge {
-                detail: SECTION_EXPIRED_MESSAGE.to_string(),
-            })
+            HandlerError::Sql(engine::sql::transaction::transaction_limit_exceeded_error())
         } else {
             internal_error("implicit transaction section was lost")
         })
@@ -1431,9 +1429,6 @@ impl ExtendedQueryState {
             .expire_unsent_rows_of_ended_txn(txn.in_transaction_generation(), txn);
     }
 }
-
-/// 区間 Tx が持続時間の上限で破棄されたときの固定文言（`54000`）。
-const SECTION_EXPIRED_MESSAGE: &str = "transaction exceeded duration or statement limit";
 
 /// Parse／Describe／Bind／Execute／Close 共通の分類済みエラー。
 enum HandlerError {

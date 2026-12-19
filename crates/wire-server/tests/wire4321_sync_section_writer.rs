@@ -171,10 +171,16 @@ fn expired_section_reports_54000_and_rolls_back() {
     sync(&mut a);
     assert_eq!(read_ready_for_query_status(&mut a), b'I');
 
-    // 区間全体が巻き戻り、writer も解放済み。
-    send_simple_query(&mut b, "SELECT id FROM documents");
-    let _ = read_row_description(&mut b);
-    let (kind, _) = read_message(&mut b);
-    assert_eq!(kind, b'C', "no rows were committed");
+    // writer は解放済み（bob の書き込みが進む）。
+    send_simple_query(&mut b, &insert_sql(9));
+    assert_eq!(read_command_complete(&mut b), "INSERT 0 1");
     read_ready_for_query(&mut b);
+
+    // 区間全体が巻き戻っている（alice の新しい接続で確かめる）。
+    let mut a2 = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    send_simple_query(&mut a2, "SELECT id FROM documents");
+    let _ = read_row_description(&mut a2);
+    let (kind, _) = read_message(&mut a2);
+    assert_eq!(kind, b'C', "no rows were committed");
+    read_ready_for_query(&mut a2);
 }

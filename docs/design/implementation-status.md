@@ -4263,6 +4263,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象外: 上限・期限切れ・切断の固定 #4322、commit 失敗・緊急応答の固定 #4323、台帳・crash #4324、3 テナントの越境・`55P03` の情報量 #4325、自動コミットでしか受理されない文の受理拡大 #3533
 - 依存・`unsafe`・CI の変更: なし
 
+## Issue #4322: Sync 区間の暗黙 Tx への明示 Tx の上限の適用と切断での巻き戻し（WIRE-11・SQL-31・SQL-46 のポインタ。親 #3672）
+
+- 変更: engine に `sql::transaction::transaction_limit_exceeded_error` を追加し、wire の区間期限切れの `54000` の文言を明示 Tx と単一の定義にした。挙動の変更なし（#4321 で入った仕組みをテストで固定）
+- テスト: `wire4322_sync_section_limits.rs`（無通信の期限での解放・期限切れ後の Sync・明示 Tx とのエラー一致・ソケット close／`X` での巻き戻し）、`transaction_limits_parity.rs` に区間の文数上限、`wire4321_sync_section_writer.rs` の巻き戻し確認を alice の新しい接続へ是正
+- 対象外: commit 失敗・緊急応答 #4323、台帳・crash #4324、3 テナントの越境・`55P03` の情報量 #4325
+
 ## Issue #4323: Sync 区間の暗黙 Tx の commit 失敗と緊急応答（WIRE-11・RECOVER-5・RECOVER-6 のポインタ）
 
 - 変更: fault-injection の注入点を Sync の commit 成功直後へ移し、区間内の Execute は arm を消費しないようにした（`execute_with_emergency_registration_as`・`maybe_panic_after_sync_section_commit`）。既定ビルドは不変。
