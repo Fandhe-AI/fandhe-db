@@ -4316,3 +4316,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - PG17 照合: 設計記録に記載（17.12）
 - 対象外: なし
 - 依存・`unsafe`・CI の変更: なし
+
+## Issue #4362: `MERGE ... RETURNING` の source 参照と結合 DML の `RETURNING` の残形
+
+- 変更: `sql/dml_from_returning.rs`（MERGE の source 参照・source の疑似列 `id` を受理。`id` は検査つき変換）・`sql/join/merge_plan.rs`（式の入力を走査列へ積む）
+- 拒否のまま: 写像できない型（`0A000`、`tracked: #4362`）・スカラー副問い合わせ（`42601`、設計上の対象外）
+- PG17 照合: `docs/design/sql-returning.md` の Issue #4362 節
+- テスト: `sql79_merge_returning.rs`・`sql53_dml_from_using_returning_expr.rs`・`wire_sql79_merge_returning.rs`
+- 対象外: 写像できない型の受理（受け皿 #4362。close 後は受け皿の付け替えが要る）
+- 依存・`unsafe`・CI の変更: なし

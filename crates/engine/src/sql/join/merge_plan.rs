@@ -308,11 +308,13 @@ pub(crate) fn plan_merge(
     let mut returning = bound.returning().cloned();
     let mut returning_columns: Vec<usize> = Vec::new();
     if let Some(ret) = &returning {
-        for col in &ret.columns {
-            if col.relation == 0 {
-                continue;
-            }
-            match col.slot {
+        let output = ret
+            .columns
+            .iter()
+            .filter(|c| c.relation != 0)
+            .map(|c| c.slot);
+        for slot in output.chain(ret.source_input_slots().map(|(_, slot)| slot)) {
+            match slot {
                 ColumnSlot::Id => include_pseudo_id = true,
                 ColumnSlot::Column(i) => {
                     if !returning_columns.contains(&i) {

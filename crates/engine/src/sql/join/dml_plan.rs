@@ -573,7 +573,7 @@ fn returning_source_columns(
     let Some(ret) = returning else {
         return Ok(include_pseudo_id);
     };
-    // 出力列と、式が読む列（Issue #3557）。式側の疑似列 `id` は束縛段が拒否済みで来ない。
+    // 出力列と、式が読む列（Issue #3557）。式側の疑似列 `id` も来る（BIGINT の入力）。
     let output = ret
         .columns
         .iter()
