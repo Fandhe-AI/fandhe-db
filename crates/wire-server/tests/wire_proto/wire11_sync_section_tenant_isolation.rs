@@ -146,6 +146,7 @@ fn render(kind: u8, body: &[u8]) -> String {
         b'E' => error_fields(body),
         b'C' => format!("C={}", String::from_utf8_lossy(body).trim_end_matches('\0')),
         b'Z' => format!("Z={}", body.last().map(|b| *b as char).unwrap_or('?')),
+        b'D' => format!("D={}", decode_row(body)),
         other => (other as char).to_string(),
     }
 }
@@ -307,6 +308,7 @@ fn section_failure_unique_violation_is_identical_across_other_tenant_states() {
 
 /// Parse の失敗（構文エラー）は区間全体を巻き戻す。
 #[test]
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
 fn section_failure_parse_error_is_identical_across_other_tenant_states() {
     let mut expected = ok_stmts(1);
     expected.extend([
@@ -421,8 +423,11 @@ fn section_rollback_keeps_other_tenants_rows_and_visibility() {
                 &["SELECT id, note FROM ti_rows ORDER BY id".to_string()],
             );
             assert_no_leak(&label, observer, &read);
-            let data_rows = read.iter().filter(|m| m.as_str() == "D").count();
-            assert_eq!(data_rows, 3, "{label}: {read:?}");
+            let data_rows: Vec<String> = read
+                .iter()
+                .filter_map(|m| m.strip_prefix("D=").map(str::to_string))
+                .collect();
+            assert_eq!(data_rows, base_rows(observer), "{label}: {read:?}");
             let after: Vec<Vec<String>> = peers.iter_mut().map(rows).collect();
             assert_eq!(before, after, "{label}");
         }

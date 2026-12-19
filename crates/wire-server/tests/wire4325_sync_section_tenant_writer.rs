@@ -85,7 +85,7 @@ fn ins(id: u32, op: &str, note: &str) -> String {
     format!("INSERT INTO ti_rows (id, note) VALUES ({id}, '{note}') USING OPERATION_ID '{op}'")
 }
 
-/// 表を作り、全員の基準行（id 1〜3）と、`holder` 以外のテナントの確定済みの行（状態 `others`）を作る。
+/// 表を作り、`observer` の基準行（id 1〜3）と、`observer` 以外のテナントの確定済みの行（状態 `others`）を作る。
 fn populate(env: &Env, others: Others, observer: usize) {
     let mut alice = connect(env.addr, 0);
     simple_ok(
