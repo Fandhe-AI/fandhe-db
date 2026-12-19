@@ -77,10 +77,10 @@ WHERE は最上位の `AND` で conjunct に平坦化し、解決済みの relat
 | 別 relation の列同士の等値 | 結合キー（対象側・source 側へ向きを正規化。複合キー可） |
 | 対象側だけを参照（`OR` 可） | 対象側フィルタ（既存の述語形 DML と同じ束縛器） |
 | source 側だけを参照（`OR` 可） | 単一表 source は走査へ押し下げる述語。畳み込み source（Issue #3294）は合成 JOIN 文の `WHERE` |
-| 対象と source をまたぐ上記以外（非等値・`OR`・キー化できない型の等値） | 残余述語（Issue #3295。単一表 source のみ。畳み込み source は `0A000`。下記「非等値・OR をまたぐ述語」節） |
+| 対象と source をまたぐ上記以外（非等値・`OR`・キー化できない型の等値） | 残余述語（Issue #3295。畳み込み source も Issue #4367 で受理。下記「非等値・OR をまたぐ述語」節） |
 | 上記以外（参照列が無い等） | `0A000` |
 
-`0A000` で拒否する形（fail-closed の安全弁。取りこぼした述語は書き込み範囲を広げるため、未分類は必ず拒否する）: 畳み込み source（FROM／USING が 2 表以上・JOIN 段あり）での対象と source をまたぐ非等値・`OR`（未対応。受け皿は #3534 で、対応するまで `0A000` を維持する）。設計上の対象外は次のとおり: 畳み込み source での対象と source をまたぐキー化できない型の等値、embedding を参照する対象側述語・残余、SET 右辺の source 疑似列 `id`・結合ビューへ写像できない型の source 列、残余での source 疑似列 `id`・VECTOR／配列列の参照。同じ relation 内の列比較は Issue #3295 で対象側／（単一表）source 側へ押し下げて受理する。キー列の型クラスが比較できない組は `42804`。等値結合キーが無い形（WHERE 省略・source だけの述語）と FROM／USING が 2 表以上の形は Issue #3294 で受理した。
+`0A000` で拒否する形（fail-closed の安全弁。取りこぼした述語は書き込み範囲を広げるため、未分類は必ず拒否する）。畳み込み source での対象と source をまたぐ非等値・`OR`（キー化できない型の等値を含む）は Issue #4367 で受理した。設計上の対象外は次のとおり: embedding を参照する対象側述語・残余、SET 右辺の source 疑似列 `id`・結合ビューへ写像できない型の source 列、残余での source 疑似列 `id`・VECTOR／配列列の参照。同じ relation 内の列比較は Issue #3295 で対象側／（単一表）source 側へ押し下げて受理する。キー列の型クラスが比較できない組は `42804`。等値結合キーが無い形（WHERE 省略・source だけの述語）と FROM／USING が 2 表以上の形は Issue #3294 で受理した。
 
 SET は、リテラルと対象表の列だけを使う式をそのまま運び、列参照（source 列を含む）と source 列を含む式（Issue #3296）を「対象列 ++ source の取り出し列」の合成スキーマ上の式として束縛する（合成名は利用者の識別子と衝突しない綴り）。Describe 経路で変換エラーを返すかどうかは #3202 の方針の範囲。
 
@@ -91,7 +91,7 @@ SET は、リテラルと対象表の列だけを使う式をそのまま運び�
 - **畳み込み**: source が 2 表以上、または JOIN の段を持つとき、source 側のリレーション列と結合段（カンマは `Cross` 段）から合成 JOIN 文（`FoldedSource`）を作り、既存の結合実行器（`sql::join::execute_with_limits`）で評価した出力 1 つを source 行源として扱う。対象表はその行源と結合キーで突き合わせる。第 2 の結合実行器は作らず、各リレーションは書き込むセッションの `PolicyContext` で独立に走査する（RLS-10 (b)）。走査は共有 write txn 上で行い、文の開始時点のスナップショットになる
 - **畳み込みスキーマ**: SET・結合キー・`RETURNING` が読む source 列だけを疑似列 `id` なしの採番方式スキーマとして並べる（疑似列 `id` は整数クラスの `BIGINT` 列）。`JoinedDmlSource` の添字系列（`columns`・`EquiKey::source_column`・セル位置）はその添字を指す。probe は単一表 source と共通
 - **単一表 source（JOIN の段なし）**: 従来の単一表走査のまま。結合キーが 0 本でもよい
-- **WHERE の振り分け**: 畳み込み source で source だけを参照する述語は、修飾した論理木のまま合成 JOIN 文の `WHERE` へ渡す（外部結合の意味論は結合計画器の pushdown・残余が守る）。複数の source にまたがる述語・列比較も可。対象表と source をまたぐ述語は列同士の等値だけを結合キーにし、それ以外は、単一表 source でなければ `0A000`（畳み込み source での残余は未対応。#3295 の後続で、畳み込み source を使う DML で、対象表と source をまたぐ非等値・OR の拒否の受け皿は #3534）
+- **WHERE の振り分け**: 畳み込み source で source だけを参照する述語は、修飾した論理木のまま合成 JOIN 文の `WHERE` へ渡す（外部結合の意味論は結合計画器の pushdown・残余が守る）。複数の source にまたがる述語・列比較も可。対象表と source をまたぐ述語は列同士の等値だけを結合キーにし、それ以外（非等値・`OR`・キー化できない型の等値）は、畳み込み source でも残余として評価する（Issue #4367。下記「非等値・OR をまたぐ述語」節）
 - **結合キーが 0 本**: 全 source 行を空キーの 1 バケットに入れ、対象行 1 件ごとに一致ペアへ source の行数を加算する。累計が出力行数上限を超えたら `54000`
 - **ON の束縛**: `ON` は FROM 側の表だけのスコープで解決する（段 k が参照できるのは先頭から k + 1 番目まで）。対象表への参照は PG と同じく拒否（修飾参照は `42P01`、対象表にしか無い非修飾列は `42703`）。判定順は「スコープ構築 → ON → WHERE → SET → RETURNING」。ON の型検証・結合キー／残余の分類は結合実行器が担い、変換の段階で合成 JOIN 文を束縛して Describe と Execute のコードをそろえる
 - **上限**（超過はすべて `54000`・副作用ゼロ）: リレーション数（対象表 + source の数）、各リレーションの入力行数、結合段の出力、NLJ の比較回数、畳み込み出力の行数（単一表 source と同じ可視行数上限）、累計バイト予算（結合実行器の上限を共有予算の残りに絞り、返った行を共有予算へ計上）、一致ペア
@@ -164,6 +164,17 @@ SQL-53 (b)・RLS-10・RECOVER-10/11・SQL-28 のポインタ。等値キーが�
 - **fail-closed**: 残余での source 疑似列 `id`（u64 を式評価ビューへ載せない）・VECTOR／配列列の参照は固定文言の `0A000`。サブクエリ・`NOT`・`<>`・`IS TRUE` は従来どおり `42601`。RLS は変えない（対象側は所有∧可視の候補、source 側は `ctx` 走査結果だけが入力で、他テナントの Private 行はどちらにも現れない）。エラー文言は固定文言と入力された名前だけ
 - **対象外**: WHERE 省略・片側だけの述語による交差結合と 3 表以上（#3294）、SET 右辺の FROM 側修飾式・行値代入（#3296）、`EXPLAIN` への残余の表示（対応しない。`EXPLAIN` が壊れないことだけを結合テストで確認）、SELECT の JOIN の WHERE／ON への数値リテラル・`IS NULL`（対応しない。外部結合の strict 簡約の見直しが要る別の判断）
 - **テスト**: `sql53_dml_from_using_residual.rs`（sql_t40_up。非等値・キー＋残余・OR・三値論理・数値リテラル・決定性・自己結合・RLS・明示 Tx・台帳・上限・fail-closed・EXPLAIN）・`dml_join_exec_tests.rs`（バケット内の偽の行の飛ばし・比較回数／ペア数上限）・`dml_plan_tests.rs`・`allowlist.rs` の単体テスト・`wire_sql53_dml_from_using.rs`（末尾 `;` のタグ）
+
+### 畳み込み source の残余（Issue #4367。SQL-53 (b)・RLS-10・RECOVER-10/11・SQL-28 のポインタ）
+
+- **列の登録**: 残余の source 列は畳み込み列（`SourceMap::Folded`）へ登録し、`JoinedResidual.source_columns` は畳み込みスキーマの添字を指す（`dml_residual::plan_folded_residual`）。合成スキーマの列定義（型・照合）は実表（`other_schemas[relation - 1]`）から引く。同じ表の別名の列は relation が違えば別の列。実行器（`ResidualEval`）は変更なし
+- **fail-closed**: 疑似列 `id` は relation を問わず、畳み込み列へ登録する前に `0A000`（畳み込み側では `id` が通常の BIGINT 列として載るため、登録後では検出できない）。VECTOR／配列は単一表 source と同じ。新しい文言は足さない
+- **多重一致**: 畳み込み出力の行順で最初に真になった行を採る（決定的）。PG は任意の 1 行のため、PG との照合は更新・削除される行集合と件数だけ
+- **NULL 補完**: 外部結合の補完行は NULL セルとして残余を評価する（`IS NULL` は真、比較は偽）
+- **キー化できない型の等値**（DOUBLE・REAL・NUMERIC・非バイト列順の照合）: 畳み込み source でもトップレベルの等値を残余として受理する（`OR` の内側は元から残余）
+- **PG 17 照合**: `scripts/pg17_compare/dml_from_folded_residual/folded_residual.scn`（`scripts/pg17_compare.sh` で実機の `postgres:17.11` と照合。14 形で全件一致）。形: カンマ 2 表・`JOIN ON`・キー無しの `OR`・`AND`／`OR` 混在・キー無し非等値の多重一致（定数 SET）・LEFT JOIN の NULL 補完（`<`・`IS NULL OR`）・3 表自己結合・数値リテラルと `IS NULL` を含む `OR`・DOUBLE の等値・SET が source を読む UPDATE・`RETURNING`。PG が拒否して本実装が受理する形・その逆は無かった
+- **テスト**: `sql53_dml_from_using_folded_residual.rs`（PG 17 一致・Tx・NULL 補完・時刻系型・決定性・台帳・上限・3 テナントの RLS・Describe／EXPLAIN・fail-closed）、`dml_plan_tests.rs`（分類の網羅・未分類の拒否・`id`／VECTOR の位置ごとの拒否）
+- **対象外**: `NOT`・`<>`・`IS TRUE`・副問い合わせ・source の `JOIN USING`／`NATURAL` は #4368。残余での source 疑似列 `id`・VECTOR／配列は対応しない（`intentional:`）
 
 ## テスト
 

@@ -197,14 +197,9 @@ fn assert_rejected(sql: &str, code: &str) {
 }
 
 // intentional: docs/design/update-from-delete-using.md
-// tracked: #3534
 #[test]
 fn unsupported_shapes_are_rejected_with_feature_not_supported() {
     for sql in [
-        // 畳み込み source（FROM／USING が 2 表以上・JOIN 段あり）では、対象とまたぐ非等値は拒否のまま
-        "DELETE FROM docs USING langs, langs AS l2 WHERE docs.lang = langs.lang AND docs.n < l2.cnt",
-        "DELETE FROM docs USING langs JOIN langs AS l2 ON langs.lang = l2.lang \
-         WHERE docs.lang = l2.lang AND docs.n < l2.cnt",
         // source の疑似列 id・写像できない型を SET の右辺に使う
         "UPDATE docs SET n = langs.id FROM langs WHERE docs.lang = langs.lang",
         "UPDATE docs SET embedding = langs.v FROM langs WHERE docs.lang = langs.lang",
@@ -262,6 +257,127 @@ fn non_equi_and_or_shapes_are_planned_as_residual() {
     assert!(p.residual.is_none());
     assert_eq!(target_filter_count(&p), 2);
     assert_eq!(p.source.where_predicates.len(), 1);
+}
+
+/// 畳み込み source（2 表以上・`JOIN ... ON`）でも、またぐ非等値・`OR` は残余として計画する（Issue #4367）。
+/// 残余の `source_columns` は畳み込みスキーマの添字で、走査投影の末尾へ載る。
+#[test]
+fn folded_source_non_equi_and_or_are_planned_as_residual() {
+    let p = del(
+        "DELETE FROM docs USING langs, langs AS l2 WHERE docs.lang = langs.lang AND docs.n < l2.cnt",
+    )
+    .unwrap();
+    let fold = p.source.fold.as_ref().expect("folded");
+    let r = p.residual.as_ref().expect("residual");
+    // 初出順: キー langs.lang → 0、残余 l2.cnt → 1（同じ表でも relation が違えば別列）。
+    assert_eq!(fold.cols[0], (0, ColumnSlot::Column(0)));
+    assert_eq!(fold.cols[1], (1, ColumnSlot::Column(5)));
+    assert_eq!(r.source_columns, vec![1]);
+    assert_eq!(p.scan_columns(), vec![0, 1]);
+
+    let p = del(
+        "DELETE FROM docs USING langs JOIN langs AS l2 ON langs.lang = l2.lang \
+         WHERE docs.lang = l2.lang OR docs.n < langs.cnt",
+    )
+    .unwrap();
+    assert!(p.keys.is_empty());
+    let fold = p.source.fold.as_ref().expect("folded");
+    let r = p.residual.as_ref().expect("residual");
+    assert_eq!(r.source_columns.len(), 2);
+    for &i in &r.source_columns {
+        assert!(fold.cols.get(i).is_some());
+    }
+
+    // 同じ表の別 relation の同名列は別の畳み込み列になる。
+    let p = del(
+        "DELETE FROM docs USING langs, langs AS l2 WHERE docs.n < langs.cnt AND docs.n > l2.cnt",
+    )
+    .unwrap();
+    let r = p.residual.as_ref().expect("residual");
+    assert_eq!(r.source_columns.len(), 2);
+    assert_ne!(r.source_columns[0], r.source_columns[1]);
+
+    // SET の列より後ろへ追記し、SET・RETURNING の位置は動かさない。
+    let p = upd("UPDATE docs SET n = l2.cnt FROM langs, langs AS l2 \
+         WHERE docs.lang = langs.lang AND langs.lang = l2.lang AND docs.n < l2.cnt")
+    .unwrap();
+    let r = p.residual.as_ref().expect("residual");
+    let scan = p.scan_columns();
+    for c in &r.source_columns {
+        assert!(scan.contains(c));
+    }
+}
+
+/// 取りこぼし無し: キー・対象側・source 側・残余を 1 つずつ含む WHERE の各 conjunct は、ちょうど 1 か所へ
+/// 振り分けられる（畳み込み source）。
+#[test]
+fn folded_where_conjuncts_are_classified_exactly_once() {
+    let p = del(
+        "DELETE FROM docs USING langs, langs AS l2 WHERE docs.lang = langs.lang \
+         AND docs.n > 1 AND l2.label = 'x' AND docs.n < l2.cnt",
+    )
+    .unwrap();
+    assert_eq!(p.keys.len(), 1);
+    assert_eq!(target_filter_count(&p), 1);
+    let fold = p.source.fold.as_ref().expect("folded");
+    assert!(fold.join.where_clause.is_some());
+    assert!(p.residual.is_some());
+}
+
+/// 畳み込み source の残余でも、疑似列 `id`・VECTOR・配列は固定文言の `0A000`（各 source 位置）。
+// intentional: docs/design/update-from-delete-using.md
+#[test]
+fn folded_residual_rejects_pseudo_id_and_vector_in_every_position() {
+    for sql in [
+        "DELETE FROM docs USING langs, langs AS l2 WHERE docs.n < langs.id",
+        "DELETE FROM docs USING langs, langs AS l2 WHERE docs.n < l2.id",
+        "DELETE FROM docs USING langs JOIN langs AS l2 ON langs.lang = l2.lang WHERE docs.n = 1 OR l2.id = 2",
+        "DELETE FROM docs USING langs, langs AS l2 WHERE docs.embedding < l2.v",
+        "DELETE FROM docs USING langs, langs AS l2 WHERE docs.n = 1 OR l2.v IS NULL",
+    ] {
+        assert_rejected(sql, "0A000");
+    }
+}
+
+/// 列を参照しない部分木（どの relation にも属さない）は、単一表・畳み込みとも `UNSUPPORTED_WHERE` の
+/// `0A000` で拒否する（未分類を通さない）。
+// intentional: docs/design/update-from-delete-using.md
+#[test]
+fn unclassified_where_subtree_is_rejected() {
+    for folded in [false, true] {
+        let target = docs();
+        let l = langs();
+        let relations: Vec<TableRef> = if folded {
+            vec![
+                TableRef::new("docs"),
+                TableRef::new("langs"),
+                TableRef::with_alias("langs", "l2"),
+            ]
+        } else {
+            vec![TableRef::new("docs"), TableRef::new("langs")]
+        };
+        let others: Vec<&TableSchema> = if folded { vec![&l, &l] } else { vec![&l] };
+        let mut map = if folded {
+            SourceMap::Folded(Vec::new())
+        } else {
+            SourceMap::Single
+        };
+        let visible: Vec<Option<Vec<String>>> = others.iter().map(|_| None).collect();
+        let w = JoinWhereExpr::Or(vec![]);
+        let r = split_where(
+            &relations,
+            Some(&w),
+            &target,
+            &others,
+            &mut map,
+            &visible,
+            (&[], &UdfRegistry::default()),
+        );
+        match r {
+            Ok(_) => panic!("must be rejected (folded={folded})"),
+            Err(e) => assert_eq!(e.wire_code(), "0A000"),
+        }
+    }
 }
 
 /// SET を持つ UPDATE でも残余の source 列は SET／キー列の後ろへ追記される。
