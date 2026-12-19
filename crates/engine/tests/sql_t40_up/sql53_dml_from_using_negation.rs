@@ -661,3 +661,51 @@ fn rejected_forms_keep_rows_unchanged() {
         assert_eq!(rows.len(), 6, "{sql}");
     }
 }
+
+/// BOOLEAN 列名が `"not"`・`"true"`・`"false"` の裸参照は、否定演算子・予約語と誤読されず受理する。
+#[test]
+fn quoted_boolean_word_columns_are_accepted() {
+    let path = unique_db_path("dml_from_quoted_bool_words");
+    let _guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let c = |n: &str, ty: ColumnType| ColumnDef::new(n, ty, true);
+    storage
+        .create_table(&table(
+            "q",
+            vec![
+                c("k", ColumnType::Text),
+                c("not", ColumnType::Boolean),
+                c("true", ColumnType::Boolean),
+                c("false", ColumnType::Boolean),
+            ],
+        ))
+        .expect("create q");
+    storage
+        .create_table(&table("r", vec![c("k", ColumnType::Text)]))
+        .expect("create r");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let cx = ctx("tenant_a");
+    run(
+        &core,
+        &cx,
+        "INSERT INTO q (id, embedding, k, \"not\", \"true\", \"false\") VALUES (1, '[0,0]', 'a', true, true, false)",
+    )
+    .expect("insert q");
+    run(
+        &core,
+        &cx,
+        "INSERT INTO r (id, embedding, k) VALUES (1, '[0,0]', 'a')",
+    )
+    .expect("insert r");
+    for wh in [
+        "\"not\"",
+        "(\"not\")",
+        "\"not\" AND q.k = r.k",
+        "q.k = r.k AND \"not\"",
+        "\"true\" IS TRUE",
+        "\"false\" <> true",
+    ] {
+        let sql = format!("UPDATE q SET k = 'b' FROM r WHERE {wh}");
+        run(&core, &cx, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+}

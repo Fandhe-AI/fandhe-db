@@ -24941,11 +24941,14 @@ fn parse_join_where_atom(
 }
 
 /// 先頭の識別子 `NOT` が、否定演算子ではなく列名として使われているか（直後が演算子・`IS`・
-/// 句の終端）。
+/// `AND`／`OR`・`)`・句の終端）。
 fn join_not_is_column(p: &Parser<'_>) -> bool {
     match p.tokens.get(p.pos.saturating_add(1)) {
-        Some(Token::Punct('=' | '<' | '>')) | Some(Token::Le | Token::Ge) => true,
-        Some(Token::Ident(w)) => ["IS", "IN", "LIKE"]
+        Some(Token::Punct('=' | '<' | '>' | ')' | ';')) | Some(Token::Le | Token::Ge) | None => {
+            true
+        }
+        Some(Token::Keyword(Keyword::And | Keyword::Order | Keyword::Limit)) => true,
+        Some(Token::Ident(w)) => ["IS", "IN", "LIKE", "AND", "OR", "RETURNING"]
             .iter()
             .any(|k| w.eq_ignore_ascii_case(k)),
         _ => false,
@@ -25055,7 +25058,7 @@ fn parse_join_where_leaf_ext(
     let word_at = |p: &Parser<'_>, n: usize, w: &str| matches!(at(p, n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
     let is_col = matches!(
         at(p, 0),
-        Some(Token::Ident(_) | Token::QualifiedIdent { .. })
+        Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
     );
     let expr = if is_col && word_at(p, 1, "IS") && join_is_bool_test_at(p, 2) {
         // `IS [NOT] TRUE/FALSE/UNKNOWN` は否定を適用した**後**に脱糖する（`NOT (x IS TRUE)` は
