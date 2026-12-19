@@ -241,8 +241,8 @@ fn assert_view_absent(core: &EngineCore, view: &str) {
     );
 }
 
-// tracked: #4364
-// 一時表を参照するビューの作成は一時表の既知の制約として 0A000（temp-table.md）。外側に一時表を置いた形。
+// intentional: docs/design/temp-table.md
+// 一時表を参照するビューの作成は一時表の既知の制約として 0A000。外側に一時表を置いた形。
 #[test]
 fn view_with_a_temp_table_as_the_lateral_outer_is_refused_and_not_created() {
     let (core, _g) = open();
@@ -253,8 +253,8 @@ fn view_with_a_temp_table_as_the_lateral_outer_is_refused_and_not_created() {
     assert_view_absent(&core, "v_t");
 }
 
-// tracked: #4364
-// 一時表を参照するビューの作成は一時表の既知の制約として 0A000（temp-table.md）。内側に一時表を置いた形。
+// intentional: docs/design/temp-table.md
+// 一時表を参照するビューの作成は一時表の既知の制約として 0A000。内側に一時表を置いた形。
 #[test]
 fn view_with_a_temp_table_as_the_lateral_inner_is_refused_and_not_created() {
     let (core, _g) = open();
@@ -309,8 +309,8 @@ fn temp_tables_shadowing_the_base_tables_do_not_change_a_permanent_lateral_view(
     assert_all_tenants(&core, &[], "fresh sessions");
 }
 
-// tracked: #4364
-// 一時表の ALTER は一時表の既知の制約として 0A000（temp-table.md）。隠された名前への ADD COLUMN が永続側へ届かないことを固定する。
+// intentional: docs/design/temp-table.md
+// 一時表の ALTER は一時表の既知の制約として 0A000。隠された名前への ADD COLUMN が永続側へ届かないことを固定する。
 #[test]
 fn add_column_on_a_name_hidden_by_a_temp_table_never_reaches_the_permanent_table() {
     let (core, _g) = open();
@@ -324,12 +324,12 @@ fn add_column_on_a_name_hidden_by_a_temp_table_never_reaches_the_permanent_table
         assert_eq!(rows(&core, "alice", &mut s, READ_V), expected("alice", &[]));
     }
     assert_all_tenants(&core, &[], "after shadowed ADD COLUMN");
-    // 一時表を落とした後は永続側のガードが同じ 0A000 で守る。
+    // 一時表を落とした後の永続側の ADD COLUMN は、作成時の解決を保つので受理され、結果は変わらない。
     for table in ["docs2", "other"] {
         ok(&core, "alice", &mut s, &format!("DROP TABLE {table}"));
         let sql = format!("ALTER TABLE {table} ADD COLUMN j text");
-        assert_refused(exec(&core, "alice", &mut s, &sql), &sql);
-        assert!(!has_column(&core, table, "j"), "{table}");
+        ok(&core, "alice", &mut s, &sql);
+        assert!(has_column(&core, table, "j"), "{table}");
     }
     assert_all_tenants(&core, &[], "after dropping the temp tables");
 }
@@ -381,33 +381,37 @@ fn lateral_view_applies_each_tenants_own_policies_and_never_leaks_across_tenants
     );
 }
 
-// tracked: #4364
-// ポリシーのある表を経由しても、束縛が変わる ADD COLUMN は 0A000 のまま。
+// ポリシーのある表を経由しても、束縛が変わりうる ADD COLUMN は受理され、結果は変わらず越境しない。
 #[test]
-fn add_column_rebinding_through_policy_tables_is_refused_for_every_tenant() {
-    let (core, _g) = open();
-    create_view(&core);
-    apply_policies(&core);
-    ok(
-        &core,
-        "carol",
-        &mut sess(),
-        "CREATE VIEW v2 AS SELECT did, eid, tb FROM v_j LIMIT 100",
-    );
-    for tenant in TENANTS {
-        for sql in [
-            "ALTER TABLE docs2 ADD COLUMN j text",
-            "ALTER TABLE other ADD COLUMN j text",
+fn add_column_through_policy_tables_keeps_the_result_for_every_tenant() {
+    // 変種ごとに新しいフィクスチャで流す（列の重複を避ける）。テナントごとに 1 変種ずつ当てる。
+    let variants = [
+        ("alice", "ALTER TABLE docs2 ADD COLUMN j text", "docs2"),
+        ("bob", "ALTER TABLE other ADD COLUMN j text", "other"),
+        (
+            "carol",
             "ALTER TABLE docs2 ADD COLUMN j text DEFAULT 'ja'",
+            "docs2",
+        ),
+        (
+            "alice",
             "ALTER TABLE other ADD COLUMN k int, ADD COLUMN j text",
-        ] {
-            assert_refused(exec(&core, tenant, &mut sess(), sql), sql);
-            for table in ["docs2", "other"] {
-                assert!(!has_column(&core, table, "j"), "{tenant}: {sql}");
-                assert!(!has_column(&core, table, "k"), "{tenant}: {sql}");
-            }
-        }
-        assert_all_tenants(&core, &hidden(), &format!("after {tenant}'s refusals"));
+            "other",
+        ),
+    ];
+    for (tenant, sql, table) in variants {
+        let (core, _g) = open();
+        create_view(&core);
+        apply_policies(&core);
+        ok(
+            &core,
+            "carol",
+            &mut sess(),
+            "CREATE VIEW v2 AS SELECT did, eid, tb FROM v_j LIMIT 100",
+        );
+        ok(&core, tenant, &mut sess(), sql);
+        assert!(has_column(&core, table, "j"), "{tenant}: {sql}");
+        assert_all_tenants(&core, &hidden(), &format!("after {tenant}'s {sql}"));
         // R3: ビューのビューも同じ結果で、越境しない。
         for t in TENANTS {
             let got = rows(
@@ -416,6 +420,7 @@ fn add_column_rebinding_through_policy_tables_is_refused_for_every_tenant() {
                 &mut sess(),
                 "SELECT * FROM v2 ORDER BY did, eid, tb LIMIT 1000",
             );
+            assert!(!got.is_empty(), "v2 as {t}");
             assert_eq!(got, expected(t, &hidden()), "v2 as {t}");
         }
     }

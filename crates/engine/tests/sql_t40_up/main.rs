@@ -359,6 +359,7 @@ mod sql4346_oracle;
 mod sql4347_oracle;
 mod sql4356_lateral_view_temp_rls;
 mod sql4360_explain_dml_multi_source;
+mod sql4364_lateral_view_resolution;
 mod sql43_from_less_select;
 mod sql44_from_alias;
 mod sql44_qualified_star;
