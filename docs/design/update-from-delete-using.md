@@ -226,7 +226,7 @@ SQL-53 (b)・RLS-10・RECOVER-10・RECOVER-11・SQL-28 のポインタ。依存�
 - **SQLSTATE**: 列数の不一致・1 列の括弧形 `42601`、型の不整合 `42804`、部分クエリ源 `0A000`、未知の修飾子 `42P01`、曖昧な非修飾名 `42702`、未知列 `42703`
 - **権限・RLS**: 変更なし。FROM 側の SELECT 権限はトークン走査の読み取りゲート、source の走査は書き込むセッションの `PolicyContext`
 - **判定順**: 式の型検査は変換器が行うため、`RETURNING` の束縛エラーが式の `42804` より先に返ることがある（どちらも書き込み前の拒否）
-- **RETURNING の式**: FROM／USING 側の列を参照する式は Issue #3557 で受理した。まだ拒否する形は source の疑似列 `id`・写像できない型・MERGE の source 参照（`0A000`。受け皿は #3534）
+- **RETURNING の式**: FROM／USING 側の列を参照する式は Issue #3557 で受理した。source の疑似列 `id`・MERGE の source 参照は Issue #4362 で受理した。まだ拒否する形は写像できない型（`0A000`。受け皿は #4362）
 
 ## Issue #4360: 畳み込み source の EXPLAIN（SQL-53 (b)・SQL-75・SQL-76・SQL-80・SQL-40・RLS-10）
 

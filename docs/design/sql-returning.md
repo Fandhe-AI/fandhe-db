@@ -60,11 +60,11 @@ UDF の呼び出しは、セッションの UDF レジストリで解決する�
 | `... RETURNING w(lang) ...`（`LANGUAGE sql｜plpgsql` 関数。書き込みを試みうる） | `0A000`（書き込み前。行・台帳を残さない。意図的な拒否） |
 | データ変更 CTE の副文・ビュー経由の INSERT／UPDATE／DELETE の `RETURNING` に別名・式・組み込み関数・宣言的／WASM UDF（Issue #3251） | 受理（基表 DML と同じ束縛・評価。ビューは公開名で書く。routine は `0A000`） |
 | `UPDATE ... FROM`／`DELETE ... USING` の `RETURNING` に、任意の relation の列への `AS` 別名と式・関数・UDF（FROM／USING 側の列を含む形は Issue #3557） | 受理 |
-| `UPDATE ... FROM`／`DELETE ... USING` の `RETURNING` の式の中で、FROM／USING 側の疑似列 `id`・写像できない型（VECTOR 系・BIT 等）の列を参照する形（Issue #3557） | `0A000`（受け皿 #3534） |
-| `MERGE ... RETURNING` の式の中で元（source）の列を参照する形 | `0A000`（受け皿 #3534） |
+| 結合 DML（`UPDATE ... FROM`／`DELETE ... USING`／`MERGE`）の `RETURNING` の式の中で、写像できない型（VECTOR 系・BIT 等）の FROM／USING／元の列を参照する形（Issue #3557・#4362） | `0A000`（受け皿 #4362） |
+| 結合 DML の `RETURNING` の式の中で、FROM／USING／元の疑似列 `id` と写像できる型の列を参照する形 | 受理（Issue #4362。`id` は BIGINT。MERGE の BY SOURCE の行では NULL） |
 | NoSQL の `returning` に式・`AS` 別名・関数呼び出しの文字列（Issue #3251） | `42601`（対応しない。「各面への展開」節） |
 | `... RETURNING my_udf(lang) ...`（未定義の関数） | `42883` |
-| `... RETURNING (SELECT ...) ...`・式の内側のサブクエリ・集計関数 | `42601`（他表を読む経路を作らない） |
+| `... RETURNING (SELECT ...) ...`・式の内側のサブクエリ・集計関数 | `42601`（他表を読む経路を作らない。結合 DML でも同じで、PG17 は受理するが設計上の対象外。Issue #4362 節） |
 | `... RETURNING lang + 1 ...`（式の型エラー） | 書き込み前に `42883` 等（台帳は消費しない） |
 | 式の評価時エラー（`1 / 0` 等） | `22012` 等（commit 前に書き込みを中止。行・台帳は残らない。`TenantWriteError::ReturningExpressionFailed`） |
 | 採番列・`id` 省略の INSERT ＋ 式項目の `RETURNING` | `0A000`（書き込み前。仮値での評価と commit 後の失敗を避けるため fail-closed。列参照・別名だけの `RETURNING` は従来どおり受理） |
@@ -351,7 +351,7 @@ MAX_SCAN_RESULT_BYTES`・`sql::exec::MAX_CANDIDATE_SCALAR_BYTES` と同じ
   式の結果は確保前に `MAX_RETURNING_RESULT_BYTES` で検査する（`54000`）。出力列名・束縛エラーの文言に合成名を出さない
   （既定の列名は利用者が書いた名前から求め、文言に混ざれば利用者の名前へ戻す。戻せなければ固定文言）。
   束縛・変換のエラーは書き込み前、評価時のエラー（`22012` 等）は commit 前に中止するので、行・台帳を残さない。
-  拒否のまま残す形（受け皿 #3534）: MERGE の source 参照、source の疑似列 `id`、`source_type_supported` が偽の型。
+  拒否のまま残す形（受け皿 #4362）: `source_type_supported` が偽の型。MERGE の source 参照と source の疑似列 `id` は Issue #4362 で受理した。
   PG 17 の実機での照合は未実施（SQLSTATE は PG の名前解決の規則に基づく。実機検証はしていない）。
 
 ## 対象外・申し送り
@@ -449,4 +449,22 @@ INSERT／UPDATE／DELETE の該当イベントにトリガのある表でも、`
   出力位置へ配る。FROM／USING 側のセルは従来どおり一致行のセルの複製。RLS の再判定は式の評価より前。評価時エラー（`22012` 等）は
   元の SQLSTATE のまま透過し、書き込みを abort する。
 - **列権限（SQL-40）**: これらの面は列単位の付与だけでは通らず（判別できない形は全列要求の fail-closed）、表単位の権限があれば通る。
-- **受け皿**: FROM／USING 側の列を式の中で参照する形の将来対応は、SET の式の同種制限と同じ評価基盤を要する（受け皿は #3534。#3296 の残り）。
+- **受け皿**: FROM／USING 側の列を式の中で参照する形の将来対応は、SET の式の同種制限と同じ評価基盤を要する（受理済みの形は Issue #4362 節。残る写像できない型の受け皿は #4362）。
+
+## MERGE の RETURNING の source 参照と結合 DML の残形（Issue #4362）
+
+SQL-53・SQL-79・SQL-21・RLS-10 のポインタのみ。PG17（`postgres:17` の使い捨てコンテナ。VECTOR は pgvector が無く照合できない）での照合結果:
+
+| 形 | PG17 | 本実装 |
+|----|------|--------|
+| MERGE の `RETURNING t.x + s.v, upper(s.k), s.v * 2, s.id + 1, array_length(s.arr, 1)`（4 腕） | 受理。BY SOURCE の行は source を含む式が NULL | 受理（値・NULL とも一致。行の並びは本実装の既存規則） |
+| `UPDATE ... FROM ... RETURNING s.id + 1`・`DELETE ... USING ... RETURNING s.id * 2` | 受理（bigint） | 受理（BIGINT。`i64` を超える値は `22003`） |
+| `RETURNING bit_length(s.b), s.b \|\| B'1'` | 受理 | `0A000`（写像できない型。受け皿 #4362） |
+| `RETURNING (SELECT 1)`・`(SELECT max(v) FROM s)`（3 面） | 受理 | `42601`（設計上の対象外） |
+| `RETURNING 1 / s.v`（`v = 0`） | `22012` | `22012`（commit 前に abort） |
+
+- **判断**: 受理した形は評価基盤を UPDATE FROM と共有する。疑似列 `id` は `source_scalar` を通さず検査つきで変換する（`u64` が `i64` を超えれば `22003`。NULL へ丸めない）。
+  VECTOR を合成スキーマへ載せると空の埋め込みが黙って評価される（fail-open）ため、写像できない型は束縛段で `0A000` のまま拒否する。
+- **スカラー副問い合わせ**: 単一表 DML・MERGE と同じく他表を読む経路を作らない設計上の対象外。結合 DML だけ受理すると面ごとの非対称が生じる。
+- **テナント境界**: source の行は書き込むセッションの `PolicyContext` で走査済みの行で、式の評価は対象行の RLS 再判定の後。他テナントの値・存在は結果にもエラーにも出ない。
+- **テスト**: `crates/engine/tests/sql_t40_up/sql79_merge_returning.rs`・`sql53_dml_from_using_returning_expr.rs`・`crates/wire-server/tests/wire_sql/wire_sql79_merge_returning.rs`。

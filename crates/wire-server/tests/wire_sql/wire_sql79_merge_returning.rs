@@ -198,7 +198,25 @@ fn explicit_transaction_runs_returning_then_rolls_back_or_commits() {
     }
 }
 
+// 元の列を式で参照する形は受理され、RowDescription の型（int4 の和は int4）と DataRow が返る。
+#[test]
+fn source_column_expression_returns_a_row() {
+    let (addr, _g) = start();
+    let mut s = client(addr);
+    send_simple_query(
+        &mut s,
+        "MERGE INTO t USING s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v \
+         RETURNING t.v + s.v AS tot",
+    );
+    let cols = read_row_description(&mut s);
+    assert_eq!(cols, ["tot"]);
+    assert_eq!(read_data_row(&mut s), [Some("200".to_string())]);
+    assert_eq!(read_command_complete(&mut s), "MERGE 1");
+    assert_eq!(read_ready_for_query_status(&mut s), b'I');
+}
+
 // 拒否の形は ErrorResponse になり、ReadyForQuery の状態が正しい（autocommit は `I`、明示 Tx は `E`）。
+// intentional: docs/design/sql-merge.md
 #[test]
 fn rejected_forms_return_an_error_and_a_correct_ready_status() {
     let (addr, _g) = start();
@@ -207,10 +225,6 @@ fn rejected_forms_return_an_error_and_a_correct_ready_status() {
         ("SELECT merge_action() FROM t", "42601"),
         (
             "MERGE INTO t USING s ON t.k = s.k WHEN MATCHED THEN DELETE RETURNING upper(merge_action())",
-            "0A000",
-        ),
-        (
-            "MERGE INTO t USING s ON t.k = s.k WHEN MATCHED THEN DELETE RETURNING t.v + s.v",
             "0A000",
         ),
     ] {
