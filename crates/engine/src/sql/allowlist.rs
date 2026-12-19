@@ -24940,19 +24940,24 @@ fn parse_join_where_atom(
     Ok(expr)
 }
 
-/// 先頭の識別子 `NOT` が、否定演算子ではなく列名として使われているか（直後が演算子・`IS`・
-/// `AND`／`OR`・`)`・句の終端）。
+/// 先頭の識別子 `NOT` が、否定演算子ではなく列名として使われているか。
+/// 直後が「被演算子の始まり」（`(`・列参照・真偽語・リテラル）のときだけ否定演算子とみなし、
+/// それ以外（演算子・`IS`・`AND`／`OR`・`)`・句境界の `USING`／`ORDER`／`LIMIT`・`RETURNING`・終端）は列名とする。
 fn join_not_is_column(p: &Parser<'_>) -> bool {
-    match p.tokens.get(p.pos.saturating_add(1)) {
-        Some(Token::Punct('=' | '<' | '>' | ')' | ';')) | Some(Token::Le | Token::Ge) | None => {
-            true
-        }
-        Some(Token::Keyword(Keyword::And | Keyword::Order | Keyword::Limit)) => true,
-        Some(Token::Ident(w)) => ["IS", "IN", "LIKE", "AND", "OR", "RETURNING"]
+    let operand_start = match p.tokens.get(p.pos.saturating_add(1)) {
+        Some(Token::Punct('(')) => true,
+        Some(
+            Token::QualifiedIdent { .. }
+            | Token::QuotedBoolWord(_)
+            | Token::Number(_)
+            | Token::StringLiteral(_),
+        ) => true,
+        Some(Token::Ident(w)) => !["IS", "IN", "LIKE", "AND", "OR", "RETURNING", "USING"]
             .iter()
             .any(|k| w.eq_ignore_ascii_case(k)),
         _ => false,
-    }
+    };
+    !operand_start
 }
 
 /// 数値 `IN` の要素列（`IN (` の後〜`)` まで）を `=` の `OR` へ脱糖する。要素の積み増しは、積む**前**に

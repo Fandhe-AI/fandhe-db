@@ -709,3 +709,47 @@ fn quoted_boolean_word_columns_are_accepted() {
         run(&core, &cx, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
 }
+
+/// 列名 `"not"` の裸参照が各終端（AND・OR・閉じ括弧・句末・USING）の直前でも列名として受理される。
+#[test]
+fn quoted_not_column_before_each_terminator() {
+    let path = unique_db_path("dml_from_quoted_not_terminators");
+    let _guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let c = |n: &str, ty: ColumnType| ColumnDef::new(n, ty, true);
+    storage
+        .create_table(&table(
+            "q",
+            vec![c("k", ColumnType::Text), c("not", ColumnType::Boolean)],
+        ))
+        .expect("create q");
+    storage
+        .create_table(&table("r", vec![c("k", ColumnType::Text)]))
+        .expect("create r");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let cx = ctx("tenant_a");
+    run(
+        &core,
+        &cx,
+        "INSERT INTO q (id, embedding, k, \"not\") VALUES (1, '[0,0]', 'a', true)",
+    )
+    .expect("insert q");
+    run(
+        &core,
+        &cx,
+        "INSERT INTO r (id, embedding, k) VALUES (1, '[0,0]', 'a')",
+    )
+    .expect("insert r");
+    for sql in [
+        "UPDATE q SET k = 'b' FROM r WHERE \"not\" AND q.k = r.k",
+        "UPDATE q SET k = 'b' FROM r WHERE q.k = r.k AND \"not\"",
+        "UPDATE q SET k = 'b' FROM r WHERE \"not\" OR q.k = r.k",
+        "UPDATE q SET k = 'b' FROM r WHERE (\"not\")",
+        "UPDATE q SET k = 'b' FROM r WHERE \"not\"",
+        "UPDATE q SET k = 'b' FROM r WHERE \"not\" USING OPERATION_ID 'op1'",
+        "DELETE FROM q USING r WHERE \"not\" USING OPERATION_ID 'op2'",
+        "DELETE FROM q USING r WHERE q.k = r.k AND \"not\"",
+    ] {
+        run(&core, &cx, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+}
