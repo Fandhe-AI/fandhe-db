@@ -4359,3 +4359,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: VIEW 本文（成分ごとに組み込み関数だけを検査）・部分索引（成分の決定性検査と展開後の木での `42P17` の再判定）・CHECK 本体（行値の括弧と `[NOT] IN` の認識・依存列・往復）で行値の比較を受理。描画は `check_constraint::render_row_compare` に一本化。
 - テスト: `sql_t40_up/sql4365_row_compare_definitions.rs`。`sql_where_row_compare.rs`・`sql_where_row_in.rs` は POLICY の拒否だけを残した。
 - 対象外: POLICY は #4366。`ROW(...)` 形・行とサブクエリの比較は PG17 が受理し本実装は拒否のまま（平文の `WHERE` と同じ。受け皿 #3534）。
+
+## Issue #4366: POLICY の式での行値の比較（SQL-9・RLS-13 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.12 の照合は `row-compare-definition-contexts.md` §7。
+- 実装: `policy_expr::bind_policy_expr` の行値比較の明示ゲートを削除（束縛段の展開・描画・往復ガードを既存部品のまま通す）。
+- テスト: `table_rls/rls13_policy_row_compare.rs`・`sql::policy_expr` 単体。`sql_where_row_compare.rs`・`sql_where_row_in.rs` の POLICY は受理へ更新。`sql4365_row_compare_definitions.rs` の拒否リストから POLICY を除外。
+- 対象外: `ROW(...)` 形・行とサブクエリの比較は拒否のまま（受け皿 #3534）。

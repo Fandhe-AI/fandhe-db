@@ -595,7 +595,6 @@ fn unsupported_forms_leave_no_side_effects() {
     let count = |tenant: &str| ids(&core, tenant, "SELECT id FROM t LIMIT 100").len();
     let before = count("alice");
     for sql in [
-        "CREATE POLICY p ON t FOR SELECT USING ((a, b) < (3, 5))",
         "CREATE VIEW vs AS SELECT id FROM t WHERE (a, b) < (SELECT 3, 5)",
         "CREATE INDEX isb ON t (a) WHERE (a, b) < (SELECT 3, 5)",
     ] {

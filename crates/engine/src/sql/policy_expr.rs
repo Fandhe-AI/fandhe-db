@@ -39,7 +39,8 @@ pub(crate) struct BoundPolicyExpr {
 
 /// ポリシー式を `schema` に対して束縛する。判定順:
 /// 1. 予約列（`tenant_id`・`visibility`）の参照は `42601`
-/// 2. `WHERE` と同じ束縛（未知列 `42703`・型不整合等は束縛側のエラーを透過）。`visible()` が残れば `42601`
+/// 2. `WHERE` と同じ束縛（未知列 `42703`・型不整合等は束縛側のエラーを透過）。行値比較は束縛段が成分ごとの
+///    式述語へ展開して検査する。`visible()` が残れば `42601`
 /// 3. 結果が真偽値であること（`42804`）
 /// 4. 正規化テキストへ描画（長さ上限 `54000`）し、再解析して元の木と一致することを確認（不一致は `0A000`）
 /// 5. 参照列の抽出
@@ -49,13 +50,6 @@ pub(crate) fn bind_policy_expr(
     preds: &[WherePredicate],
     schema: &TableSchema,
 ) -> Result<BoundPolicyExpr, SqlSurfaceError> {
-    // 行値比較は評価できるが、ポリシーへの保存・描画・RLS との組み合わせは未対応のため明示的に拒否する
-    // （Issue #3256。ポリシー式での行値比較の受け皿は親 Issue #3254）。
-    if crate::sql::row_compare::contains_row_compare(preds) {
-        return Err(SqlSurfaceError::feature_not_supported(
-            "row value comparison is not supported in a policy expression",
-        ));
-    }
     let names = collect_column_names(preds)?;
     if names
         .iter()

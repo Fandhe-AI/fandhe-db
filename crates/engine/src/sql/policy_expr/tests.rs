@@ -107,3 +107,37 @@ fn boolean_constants_round_trip() {
     assert_eq!(bind("TRUE").expect("bind").sql, "TRUE");
     assert_eq!(bind("FALSE").expect("bind").sql, "FALSE");
 }
+
+/// 行値の比較（`!=`・`IN` の脱糖を含む）は、描画 → 再解析で同じ式へ戻り、成分の列を参照列に含める。
+#[test]
+fn row_compare_round_trips_and_lists_component_columns() {
+    for sql in [
+        "(n, s) < (3, 'x')",
+        "(n, s) != (3, 'x')",
+        "(n, s) >= (-2, 'it''s')",
+        "(n + 1, s) = (4, 'x')",
+        "(n, s) IN ((1, 'a'), (2, 'b'))",
+        "(n, s) NOT IN ((1, 'a'))",
+        "owner = 'a' OR (n, s) <= (3, 'x')",
+        "(flag, n) = (true, 1)",
+    ] {
+        let b = bind(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(
+            bind_stored_policy_expr(&b.sql, &schema()).expect("rebind"),
+            b,
+            "{sql}"
+        );
+    }
+    let b = bind("(n, s) < (3, 'x')").expect("bind");
+    assert_eq!(b.referenced_columns, vec!["n", "s"]);
+}
+
+/// 予約列・`visible()` は成分に置いても展開形と同じ `42601`。形の不一致も固定文言で拒否される。
+#[test]
+fn row_compare_components_keep_scalar_rejections() {
+    assert_eq!(code("(n, tenant_id) = (1, 'a')"), "42601");
+    assert_eq!(code("(visibility, n) = ('a', 1)"), "42601");
+    assert_eq!(code("(nope, n) = (1, 1)"), "42703");
+    let c = code("(n, s) = (1)");
+    assert!(c == "42601" || c == "0A000", "{c}");
+}

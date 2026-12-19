@@ -70,6 +70,7 @@ mod rls13_policy_ddl;
 mod rls13_policy_expr_scope;
 mod rls13_policy_read_path_coverage;
 mod rls13_policy_roles_row_security;
+mod rls13_policy_row_compare;
 mod rls13_policy_search;
 mod rls13_policy_tenant_nonleak;
 mod rls13_policy_using;

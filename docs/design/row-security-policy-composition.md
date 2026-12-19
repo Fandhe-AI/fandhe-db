@@ -332,6 +332,8 @@ Issue #2276・#2277 の担当のため、本節の導入後も行の可視性は
 | `RENAME COLUMN` の追随 | ポリシーの式を自動で書き換える | 暫定ガードで拒否（自動追随は後続の課題） |
 | `DROP COLUMN CASCADE` | 依存ポリシーを連鎖削除 | `2BP01` で拒否 |
 
+行値の比較（`(a, b) < (3, 5)` 等）はポリシー式でも受理する（PG17 照合は `row-compare-definition-contexts.md` §7）。
+
 ## USING の適用（#2276）
 
 RLS-13 のポインタ。読み取り（SELECT）と UPDATE・DELETE の対象行選択へ、利用者ポリシーの `USING` を適用する。

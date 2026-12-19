@@ -550,25 +550,23 @@ fn row_compare_in_other_paths_never_drops_the_predicate() {
     }
 }
 
-/// POLICY の式では行値比較を定義時に拒否し（明示ゲートの `0A000`）、何も残さない。
-/// VIEW 本文・部分索引・CHECK 本体は #4365 で受理した（`sql_t40_up/sql4365_row_compare_definitions.rs`）。
-/// tracked: #3534
+/// POLICY の式でも行値比較を受理し、手で展開した形のポリシーと同じ行集合になる（#4366。
+/// 網羅は `table_rls/rls13_policy_row_compare.rs`）。
 #[test]
-fn row_compare_is_rejected_in_policy_definitions() {
+fn row_compare_is_accepted_in_policy_definitions() {
     let (path, _g) = setup("row-cmp-defs");
     let core = core_at(&path);
-    assert_eq!(
-        code(
-            &core,
-            "CREATE POLICY p ON t FOR SELECT USING ((a, b) < (3, 5))"
-        ),
-        "0A000"
+    ok(&core, "alice", "ALTER TABLE t ENABLE ROW LEVEL SECURITY");
+    ok(
+        &core,
+        "alice",
+        "CREATE POLICY p ON t FOR SELECT USING ((a, b) < (3, 5))",
     );
-    // 拒否された定義は残らず、平文の SELECT は従来どおり通る（RLS 述語が増えていない）。
-    let r = core
-        .execute_sql(&ctx("alice"), "SELECT id FROM t WHERE s = 'x' LIMIT 10")
-        .expect("select after rejected definitions");
-    assert_eq!(r.rows.len(), 3);
+    // alice の行は (1,1)・(3,5)・(3,NULL) なので、通るのは id 1 だけ（NULL 成分は通さない）。
+    assert_eq!(
+        ids(&core, "alice", "SELECT id FROM t WHERE s = 'x' LIMIT 10"),
+        vec![1]
+    );
 }
 
 /// テナント境界: 同じ述語でも各テナントは自分の行だけを見る（他テナントの行は出ない）。

@@ -20,8 +20,7 @@
 use crate::sql::allowlist::{SqlSurfaceError, WherePredicate};
 use crate::sql::udf_call::{ArrayCmpOp, BinOp, Expr};
 
-/// 述語木（`Or` 分岐・`Not` の内側を含む）に行値比較が残っているか。評価未対応の文脈
-/// （ポリシー式）が、保存・描画の前に fail-closed で拒否するために使う。
+/// 述語木（`Or` 分岐・`Not` の内側を含む）に行値比較が残っているか。展開の要否判定に使う。
 pub(crate) fn contains_row_compare(preds: &[WherePredicate]) -> bool {
     preds.iter().any(|p| match p {
         WherePredicate::RowCompare { .. } => true,
