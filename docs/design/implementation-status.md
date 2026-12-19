@@ -4366,3 +4366,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: `policy_expr::bind_policy_expr` の行値比較の明示ゲートを削除（束縛段の展開・描画・往復ガードを既存部品のまま通す）。
 - テスト: `table_rls/rls13_policy_row_compare.rs`・`sql::policy_expr` 単体。`sql_where_row_compare.rs`・`sql_where_row_in.rs` の POLICY は受理へ更新。`sql4365_row_compare_definitions.rs` の拒否リストから POLICY を除外。
 - 対象外: `ROW(...)` 形・行とサブクエリの比較は拒否のまま（受け皿 #3534）。
+
+## Issue #4367: 畳み込む source にまたがる非等値・OR を DML の残余として評価（SQL-53 (b)・RLS-10・RECOVER-10/11・SQL-28 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.11 実機との照合結果と方式は `update-from-delete-using.md`「畳み込み source の残余」。
+- 実装: `sql::join::dml_residual::plan_folded_residual` が残余の source 列を畳み込み列へ登録し（型・照合は実表から引く。疑似列 `id` は登録前に拒否）、`dml_plan::split_where` が畳み込み source でも残余を計画する。実行器は変更なし。
+- テスト: `sql_t40_up/sql53_dml_from_using_folded_residual.rs`・`dml_plan_tests.rs`。照合は `scripts/pg17_compare/dml_from_folded_residual`。
+- 対象外: `NOT`・`<>`・`IS TRUE`・副問い合わせ・source の `JOIN USING`／`NATURAL` は #4368。残余での疑似列 `id`・VECTOR／配列は対応しない（`intentional:`）。
