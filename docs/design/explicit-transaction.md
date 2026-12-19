@@ -4371,7 +4371,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **付け替えた注記・テスト**: `sql3550_txn_explain_copy`（受理の確認へ）、`sql3718`・`sql3735`（`explain`・`explain-analyze` の拒否行を新設ファイルへ移した）、`sql3775`（結合形 VERBOSE に `tracked: #3694`）。
 - **テスト**: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`（DDL 4 形 × UPDATE FROM・DELETE USING × 素・ANALYZE・JSON・RETURNING の両世界一致、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態と ROLLBACK、残る拒否の固定文言と他テナント行の有無での不変、未コミットの不可視、世代の再利用、SAVEPOINT 巻き戻しと積み直し、期限切れ `57014`）と `wire_proto/sql3777_txn_explain_joined_dml.rs`（psql 形・暗黙 Tx）。
 - **未実施**: 拡張クエリ（Describe・Bind・Execute）の専用テスト、文の途中のキャンセル、トリガ発火の EXPLAIN 側の固定、PG17 実機照合ハーネスへの行の追加。これらは本記録の時点で未検証。 → トリガ発火の EXPLAIN ANALYZE 側の固定は #4050 で実施（「#4050 の実装記録」）。
-- **対象外**: `EXPLAIN MERGE` は #3778（受理済み。下の「#3778 の実装記録」）、結合形の VERBOSE は #3694、2 表以上・`ON` つきは #3534、ビュー・matview は #3769、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
+- **対象外**: `EXPLAIN MERGE` は #3778（受理済み。下の「#3778 の実装記録」）、結合形の VERBOSE と 2 表以上・`ON` つきは #4360 で受理済み（`update-from-delete-using.md`）、ビュー・matview は #3769、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
 
 ## #3778 の実装記録（DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`。SQL-80・SQL-79・SQL-75 のポインタ。親 #3694）
 
