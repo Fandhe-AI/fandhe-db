@@ -380,6 +380,7 @@ fn multi_match_is_deterministic_across_cores() {
 }
 
 /// 同じ op id の再送は `23505`。拒否された文は op id を消費しない。
+// intentional: docs/design/update-from-delete-using.md
 #[test]
 fn ledger_resend_is_rejected_and_rejection_does_not_consume_the_op_id() {
     let alice = ctx("alice");
