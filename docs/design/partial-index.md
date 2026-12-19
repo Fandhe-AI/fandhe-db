@@ -251,3 +251,7 @@ INDEX-11 (4)・INDEX-9 ポインタ。`CREATE UNIQUE INDEX ... WHERE <述語>` �
 組み合わせ。
 
 > Issue #2194 注記: 本書の索引の行参照は `SqlArenaSnapshot` のスロットで、Issue #2194 では変更していない（`id_index` を含め #2195 が扱う）。詳細は [rowid-primary-key-separation.md](rowid-primary-key-separation.md) の §8。
+
+## Issue #4365 追記: 行値の比較
+
+- 述語に行値の比較（`(a, b) < (3, 5)`・行値の `[NOT] IN`）を書ける。展開形と同じ検査・同じ結果で、保存形・往復・含意判定は既存の経路を通る。詳細は `docs/design/row-compare-definition-contexts.md`。

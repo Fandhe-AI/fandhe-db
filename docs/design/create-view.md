@@ -1086,3 +1086,7 @@ TABLE-18・TABLE-38・TABLE-41・TABLE-43・SQL-24・RLS-10 (b) のポインタ�
 
 - 依存ビューの列束縛を壊す、または LATERAL の外側参照の束縛結果を変える `ALTER TABLE ... ADD COLUMN` は、固定文言の `0A000` で拒否する（PostgreSQL は作成時の解決を保持して受理する。未照合）。
 - 参照時の LATERAL 本文の曖昧・未知の列は `XX000` ではなく `42702`／`42703`。判定規則と方式の比較は `lateral-derived-table.md`「Issue #3642 追記」。
+
+## Issue #4365 追記: 行値の比較
+
+- VIEW 本文の `WHERE` に行値の比較（`(a, b) < (3, 5)`・行値の `[NOT] IN`）を書ける。`WITH CHECK OPTION` の違反は `44000`。詳細は `docs/design/row-compare-definition-contexts.md`。

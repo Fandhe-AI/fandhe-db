@@ -569,10 +569,11 @@ fn check_one_predicate(pred: &WherePredicate, udf: &UdfHook<'_>) -> Result<(), S
         WherePredicate::IdCompare { .. } | WherePredicate::CorrelatedExists(_) => Err(
             SqlSurfaceError::unsupported("unsupported predicate in an index predicate"),
         ),
-        // 行値比較は索引述語として評価できないため `0A000` で拒否する（tracked: #3254）。
-        WherePredicate::RowCompare { .. } => Err(SqlSurfaceError::FeatureNotSupported {
-            detail: "row value comparison is not supported in an index predicate".to_string(),
-        }),
+        // 行値比較は成分ごとに式述語と同じ決定性・UDF・サブクエリ等の検査をかける。
+        WherePredicate::RowCompare { lhs, rhs, .. } => lhs
+            .iter()
+            .chain(rhs)
+            .try_for_each(|e| check_expr_with(e, site, udf)),
     }
 }
 

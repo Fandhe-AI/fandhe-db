@@ -4352,3 +4352,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: `sql::lateral_bind` が非修飾の外側参照の修飾形を返し、`sql::derived_table::gate_qualified` が最上位の LATERAL の置換を集め、`sql::view_resolution::qualify_stored_body`（自己検証つき）を `catalog` の作成・置換が保存前に呼ぶ。前後比較ガードは旧形式・書き換えなかった形のため維持。
 - テスト: `sql_t40_up/sql62_lateral_view.rs`・`sql4356_lateral_view_temp_rls.rs`（受理へ更新）・`sql4364_lateral_view_resolution.rs`。
 - 対象外: 相関副問い合わせはビュー本文として作成できず（`42601`）、`count(*) FILTER (WHERE EXISTS (...))` の本文だけが作成でき参照時に `42601` になる既存の形（受け皿なし。#4364 の範囲外）。一時表の制約は `intentional: docs/design/temp-table.md`。
+
+## Issue #4365: VIEW の本文・部分索引・CHECK での行値の比較（SQL-9 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.12 の実測と受理範囲は `row-compare-definition-contexts.md`。
+- 実装: VIEW 本文（成分ごとに組み込み関数だけを検査）・部分索引（成分の決定性検査と展開後の木での `42P17` の再判定）・CHECK 本体（行値の括弧と `[NOT] IN` の認識・依存列・往復）で行値の比較を受理。描画は `check_constraint::render_row_compare` に一本化。
+- テスト: `sql_t40_up/sql4365_row_compare_definitions.rs`。`sql_where_row_compare.rs`・`sql_where_row_in.rs` は POLICY の拒否だけを残した。
+- 対象外: POLICY は #4366。`ROW(...)` 形・行とサブクエリの比較は PG17 が受理し本実装は拒否のまま（平文の `WHERE` と同じ。受け皿 #3534）。

@@ -1060,8 +1060,8 @@ fn predicate_column(pred: &WherePredicate) -> Option<&str> {
         WherePredicate::Exists { .. } => None,
         // 解決段が生成する内部専用の葉（疑似列 `id` の比較）。列参照を持たない。
         WherePredicate::IdCompare { .. } | WherePredicate::CorrelatedExists(_) => None,
-        // 行値比較は VIEW 本文の形状検査（`check_view_body_pred_leaf` 等）が先に拒否するため
-        // 到達しない。万一到達しても単純列を持たない（None）。tracked: #3254
+        // 行値比較は単純列を 1 つに決められない。呼び出し元が先に全成分の列を
+        // `check_predicate_columns_within` で検査するため、ここでは None で足りる。
         WherePredicate::RowCompare { .. } => None,
     }
 }
