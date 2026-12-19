@@ -552,6 +552,7 @@ fn smallint_column_out_of_range_is_22003() {
     );
 }
 
+// tracked: #3534
 #[test]
 fn unsupported_positions_are_fail_closed() {
     let (_p, _g, core, mut s) = fixture("seq-unsupported");
