@@ -2,7 +2,7 @@
 
 ## ステータス・対象
 
-- ステータス: 採用。#3321 で構文受理と左側の列の束縛（L3・L4・L6・L17 の入口）、#3322 で INNER／CROSS／コンマの外側の行ごとの再評価（L1・L2・L7〜L15。「実装メモ（#3322）」参照）を実装済み。#3323 で `LEFT JOIN LATERAL` の外側保持と NULL 補完・ON 条件・RIGHT／FULL の `42P10`（L16。「実装メモ（#3323）」参照）を実装済み。#3360 で `LATERAL unnest(<左側の配列列>) [WITH ORDINALITY]`（L18〜L24。「実装メモ（#3360）」参照）を実装済み。行ごとの集計（L5 の後半）は #3322 では実装せず、固定文言の `0A000`。#3324 で `EXPLAIN`・拡張クエリの `$n`・ビュー本文の LATERAL・3 テナントの越境試験（L15・L17。「実装メモ（#3324）」参照）を実装済み
+- ステータス: 採用。#3321 で構文受理と左側の列の束縛（L3・L4・L6・L17 の入口）、#3322 で INNER／CROSS／コンマの外側の行ごとの再評価（L1・L2・L7〜L15。「実装メモ（#3322）」参照）を実装済み。#3323 で `LEFT JOIN LATERAL` の外側保持と NULL 補完・ON 条件・RIGHT／FULL の `42P10`（L16。「実装メモ（#3323）」参照）を実装済み。#3360 で `LATERAL unnest(<左側の配列列>) [WITH ORDINALITY]`（L18〜L24。「実装メモ（#3360）」参照）を実装済み。#4361 で `EXPLAIN` の中の `LATERAL unnest` を受理（「実装メモ（#4361）」）。行ごとの集計（L5 の後半）は #3322 では実装せず、固定文言の `0A000`。#3324 で `EXPLAIN`・拡張クエリの `$n`・ビュー本文の LATERAL・3 テナントの越境試験（L15・L17。「実装メモ（#3324）」参照）を実装済み
 - ポインタ: SQL-60・SQL-61・SQL-62・TASK-344（spec 本文は転記しない）
 - 対象: `FROM` の `LATERAL (SELECT ...)` の実行方式、再評価の数え方と上限、RLS の適用、対象外の形
 - 親: #3319。先行記録: [nested-loop-join.md](nested-loop-join.md)・[outer-join.md](outer-join.md)・[multi-way-join.md](multi-way-join.md)・[join-limits-cli.md](join-limits-cli.md)・[sql-subquery.md](sql-subquery.md)（#1842・#1847）・[cte.md](cte.md)（#1865〜#1867）
@@ -110,7 +110,7 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 ## 実装メモ（#3360）
 
 - 方式: `LATERAL unnest(<列>)` は本文つき LATERAL の「基底の行を外側タプルごとに絞る」供給元とは別の供給元（`LateralRuntime::Unnest`）で、`lateral_step` の前段だけが分岐する（`base_front`／`unnest_front`）。後段・`materialize_step`・最終段の停止閾値・NULL 補完行の出力上限は共有する。`JoinLateral` へ `unnest` を足し（`correlated` は空、`outer_refs` は引数の列 1 つ）、`plan::bind_lateral_steps` が引数の列を左側 relation の側投影へ登録するため、引数の列が SELECT に現れなくてもセルが側スキャンの結果に載る
-- 足場の slot: 合成 CTE は「左側 relation の列を出力列数だけ投影する本文」（`SELECT arr, arr FROM <左側>`）で、公開列名・relation の解決と既存の検証（`validate_cte_definition_at`・`derived_output_names`）を通すためだけに置く。`core.rs` の Execute・Describe は `JoinLateral::unnest` が `Some` の relation で slot を評価・Describe せず（記憶域を読まない）、左側のスキーマから列を導く。EXPLAIN は入口（`contains_lateral`。`LATERAL <名前> (`・`LATERAL ROWS FROM` も検出）で固定 `0A000`、`join_explain_node` にも LATERAL を持つ JOIN の多重防御を置いた
+- 足場の slot: 合成 CTE は「左側 relation の列を出力列数だけ投影する本文」（`SELECT arr, arr FROM <左側>`）で、公開列名・relation の解決と既存の検証（`validate_cte_definition_at`・`derived_output_names`）を通すためだけに置く。`core.rs` の Execute・Describe は `JoinLateral::unnest` が `Some` の relation で slot を評価・Describe せず（記憶域を読まない）、左側のスキーマから列を導く。`EXPLAIN` は #4361 で受理した（「実装メモ（#4361）」）。`LATERAL <名前> (`・`LATERAL ROWS FROM` は従来どおり固定 `0A000`
 - 要素のセル化: 行 codec の `ArrayValue`（`flat()`）から結果セルを直接作る（`matview::value_to_cell` と同じ対応）。`cast_value::array_to_values` は使わない（bigint の 2^53 超・ENUM・多次元を扱えないため）。ENUM 要素は配列型が持つ語彙から列型を引く
 - 受理しない形（いずれも評価前に固定文言の `0A000`）: `unnest` 以外の関数名（`LATERAL f(...)`・`generate_series` を含む）・多引数・式や定数の引数・`ROWS FROM`・相関の `USING`／`NATURAL`。`LATERAL` を付けない後続位置の関数は従来の `42601` のまま
 - 照合: PostgreSQL 17.12 の実機で、4 行（NULL 配列・空配列・NULL 要素・多次元・`text[]`・`bigint[]`）の結果と列名、LEFT／INNER の ON 条件（列どうし・文字列リテラル・行 id との比較）、連鎖した 2 つの `unnest`、`42883`（非配列・引数なし）・`42P01`・`42703`・`42P10`（RIGHT／FULL・列名リスト超過）・`42601` を確認した（`crates/engine/tests/sql_t40_up/sql62_lateral_unnest.rs`）。JOIN の述語は列どうし・文字列リテラルとの比較までが書ける範囲で、数値リテラルとの比較は既存の JOIN の制約（本 Issue の範囲外）
@@ -188,3 +188,10 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
   - 永続ビューの基表と同名の一時表（`j` を持つ）を各テナントが作っても、永続ビューの結果は変わらず一時表の行は出ない（`temp_tables_shadowing_the_base_tables_*`。受理として固定）。
   - 一時表で隠された名前への `ADD COLUMN j` は `0A000` で永続側へ届かず、一時表を落とした後は永続側のガードが同じ `0A000` で拒否する（`add_column_on_a_name_hidden_by_a_temp_table_*`）。
   - RLS のポリシーは LATERAL の内側・外側のどちらでも、ポリシーを張ったテナントにだけ適用され、他テナントの結果には影響しない（`lateral_view_applies_each_tenants_own_policies_*`）。ポリシーのある表への束縛が変わる `ADD COLUMN`（変種を含む）は、どのテナントから実行しても `0A000` で、ビューとビューのビューの結果が変わらない（`add_column_rebinding_through_policy_tables_*`）。束縛に触れない追加は受理される。
+
+## 実装メモ（#4361）
+
+- `EXPLAIN [ANALYZE]`（`VERBOSE`・`COSTS OFF`・`FORMAT JSON` を含む）の中の `LATERAL unnest(<左側の配列列>) [WITH ORDINALITY]` を受理する。`join_explain_node` は Execute・Describe と同じ `unnest_columns_for` で合成スキーマを導き、足場の slot は評価しない。拒否していた多重防御は外した
+- 側の節は `function_scan`（`relation: <N>`・`function: unnest`・`ordinality: present|none`）。結合段は `join_method: lateral`・`reevaluation: per_outer_row`。名前・列名・行数・配列長は出さず、全テナントで同一。`ANALYZE` の `actual_rows` は実行の行数と一致する
+- 拒否する形（`unnest` 以外の関数・多引数・式の引数・相関の `USING`・`ROWS FROM`）と束縛エラーは非 EXPLAIN と同じ検証本体を通り、検証段で返るので副作用を残さない
+- PG17 照合（使い捨て `postgres:17`、17.12）: `EXPLAIN (COSTS OFF) ... CROSS JOIN LATERAL unnest(d.arr) AS u(v)` は `Nested Loop` の下に `Seq Scan on docs d` と `Function Scan on unnest u`。`LEFT JOIN LATERAL ... WITH ORDINALITY ... ON true` は `Nested Loop Left Join`。`ANALYZE` の最上位は `actual rows` が実行の行数（3 行表・配列 `{1,2}`／NULL／`{}` で 2）。`ROWS FROM (unnest(...))` と `generate_series` の LATERAL も PG17 は受理する（本実装は固定 `0A000`。`ROWS FROM` は #3160）。語彙は本リポ固有の契約で PG の出力とは一致しない
