@@ -5,6 +5,8 @@
 //! 無い・少ない・多い状態のすべてで絶対値と比べる。区間の後は他テナントの行が変わらず、
 //! 観測者には自分の行だけが見える。
 
+#![allow(clippy::needless_range_loop)]
+
 use crate::common;
 use crate::temp_db;
 
@@ -76,8 +78,7 @@ fn seed_others(env: &Env, observer: usize, others: Others) {
         let tenant = USERS[who].1;
         let n = match others {
             Others::Empty => 0,
-            Others::Few => 2,
-            Others::Many => 2,
+            Others::Few | Others::Many => 2,
         };
         for k in 0..n {
             let id = 10 + k;
@@ -241,7 +242,7 @@ fn check_matrix_with(
     for observer in 0..3 {
         for others in ALL_OTHERS {
             let label = format!("observer={} others={others:?}", USERS[observer].0);
-            let env = start(limits.clone());
+            let env = start(limits);
             let mut alice = connect(env.addr, 0);
             simple_ok(
                 &mut alice,
@@ -414,7 +415,7 @@ fn section_rollback_keeps_other_tenants_rows_and_visibility() {
             let mut obs = connect(env.addr, observer);
             send_stmt(&mut obs, &mine(10, ""));
             send_length_prefixed_message(&mut obs, b'H', b"");
-            for want in [b'1', b'2', b'C'] {
+            for want in *b"12C" {
                 let (kind, body) = read_message(&mut obs);
                 assert_eq!(kind, want, "{label}: {}", String::from_utf8_lossy(&body));
             }
