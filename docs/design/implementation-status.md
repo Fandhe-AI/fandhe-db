@@ -4283,6 +4283,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象外: なし
 - 依存・`unsafe`・CI の変更: なし（既存ジョブの既存 step の中で段が増えるだけ）
 
+## Issue #4325: Sync 区間の暗黙 Tx の 3 テナントの越境・非観測の固定（WIRE-11・SQL-31・SQL-46・RLS-9 のポインタ。親 #3672）
+
+- 変更: 本番コードの変更なし。`wire_proto/wire11_sync_section_tenant_isolation.rs`（7 本）と単独の `wire4325_sync_section_tenant_writer.rs`（3 本）を追加。応答列全体を 3 観測者 × 他テナントの 3 状態で絶対値と比べる
+- 設計記録: `wire-extended-query-bind-execute-sync.md` に「実装記録（#4325）」を追記し、決定表の「テナント境界」行を固定済みに更新
+- 対象外: なし
+- 依存・`unsafe`・CI の変更: なし
+
 ## Issue #4357: 集合演算の全体 `ORDER BY` で `TIMESTAMPTZ` をソートキーにする（SQL-29 のポインタ。親 #3534）
 
 - 変更: `CmpClass::TimestampTz` を追加し、`plan_set_order_by` だけで `TIMESTAMPTZ`（`Scalar`・`Computed`）を時点順で受理。共有の `cmp_class` は不変。
