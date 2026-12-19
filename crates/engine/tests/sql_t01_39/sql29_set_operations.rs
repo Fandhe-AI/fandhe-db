@@ -2132,39 +2132,302 @@ fn set_operation_order_by_works_for_cursor_and_view() {
     assert_eq!(langs(&viewed), vec!["ja", "fr", "en"]);
 }
 
-/// 比較できないキー型（`TIMESTAMPTZ`・`VECTOR` 等）は `0A000`（未ソートの行を返さない）。Describe と Execute で一致する。
-/// 式キーの拒否と違い、`TIMESTAMPTZ` は PostgreSQL が受理する形で、`VECTOR` は本実装の未対応ケースのため、受け皿 #3534 で追跡する
-/// （`docs/design/set-operations.md` の未対応節）。拒否は結線までの暫定の fail-closed。
+/// `VECTOR` のキーは `0A000`（未ソートの行を返さない）。Describe と Execute で一致し、文言はテナントによらず同一で、
+/// 拒否は副作用（ビュー・可視行）を残さない。受け皿 #3534。
 // tracked: #3534
 #[test]
-fn set_operation_order_by_rejects_unsortable_key_types() {
-    let path = unique_db_path("set-op-order-unsortable");
+fn set_operation_order_by_rejects_vector_key() {
+    let path = unique_db_path("set-op-order-vector");
     let _guard = CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
     for name in ["u1", "u2"] {
-        storage
-            .create_table(&TableSchema::new(
-                name,
-                vec![
-                    ColumnDef::new("embedding", ColumnType::Vector(2), false),
-                    ColumnDef::new("lang", ColumnType::Text, false),
-                    ColumnDef::new("ts", ColumnType::TimestampTz, true),
-                ],
-            ))
-            .expect("create");
+        storage.create_table(&ts_schema(name)).expect("create");
     }
+    let tenant_a = ctx("tenant-a");
+    insert_ts_row(
+        &storage,
+        "u1",
+        &tenant_a,
+        1,
+        "a",
+        Some(1),
+        Visibility::Public,
+    );
     let core = new_core(storage);
+    let mut messages = Vec::new();
     for sql in [
-        "SELECT ts FROM u1 UNION ALL SELECT ts FROM u2 ORDER BY ts",
         "SELECT embedding FROM u1 UNION ALL SELECT embedding FROM u2 ORDER BY 1",
+        "SELECT embedding FROM u1 UNION ALL SELECT embedding FROM u2 ORDER BY embedding",
     ] {
-        let executed = run_err(&core, "tenant-a", sql).wire_code();
-        assert_eq!(executed, "0A000", "sql={sql}");
+        for tenant in ["tenant-a", "tenant-b"] {
+            let err = run_err(&core, tenant, sql);
+            assert_eq!(err.wire_code(), "0A000", "sql={sql}");
+            messages.push(err.to_string());
+        }
         let parsed = core.parse_sql(sql).expect("parse");
         let described = core
             .describe_parsed_in_session(&SessionState::default(), &parsed)
             .err()
             .map(|e| e.wire_code());
-        assert_eq!(described, Some(executed), "describe sql={sql}");
+        assert_eq!(described, Some("0A000"), "describe sql={sql}");
     }
+    assert!(messages.windows(2).all(|w| w[0] == w[1]), "{messages:?}");
+    assert!(
+        messages[0].contains("ORDER BY over a set operation result is not supported"),
+        "{messages:?}"
+    );
+
+    let mut ddl = SessionState::default();
+    ddl.allow_ddl();
+    let created = core.execute_sql_in_session(
+        &ctx("tenant-a"),
+        &mut ddl,
+        "CREATE VIEW vv AS SELECT embedding FROM u1 UNION ALL SELECT embedding FROM u2 ORDER BY embedding",
+    );
+    // 本文は使用時に検査される。作成が通っても、読み出しは行を返さず `0A000` で止まる。
+    let after = core.execute_sql_in_session(&ctx("tenant-a"), &mut ddl, "SELECT embedding FROM vv");
+    assert!(
+        created.is_err() || after.as_ref().err().map(|e| e.wire_code()) == Some("0A000"),
+        "{created:?} {after:?}"
+    );
+    assert_eq!(
+        run(&core, "tenant-a", "SELECT tag FROM u1").rows.len(),
+        1,
+        "visible rows must be unchanged"
+    );
+}
+
+const TS_BASE: i64 = 1_767_225_600_000_000;
+const TS_D: i64 = TS_BASE + 1_800_000_000;
+const TS_P: i64 = -304_819_200_000_000;
+const TS_Y: i64 = 946_684_799_999_999;
+
+fn ts_schema(name: &str) -> TableSchema {
+    TableSchema::new(
+        name,
+        vec![
+            ColumnDef::new("embedding", ColumnType::Vector(2), false),
+            ColumnDef::new("tag", ColumnType::Text, false),
+            ColumnDef::new("ts", ColumnType::TimestampTz, true),
+        ],
+    )
+}
+
+/// タグから時点が決まる（`a` は NULL）。結果の行順をタグ列で比べるための対応表。
+fn ts_of_tag(tag: &str) -> Option<i64> {
+    match tag {
+        "a" => None,
+        "b" | "e" => Some(TS_BASE),
+        "c" => Some(TS_P),
+        "d" => Some(TS_D),
+        "z" => Some(TS_Y),
+        other => panic!("unknown tag {other}"),
+    }
+}
+
+fn insert_ts_row(
+    storage: &Storage,
+    table: &str,
+    tenant_ctx: &PolicyContext,
+    id: u64,
+    tag: &str,
+    ts: Option<i64>,
+    visibility: Visibility,
+) {
+    let op_id = engine::recovery::required_op_id::OperationId::parse(&format!("seed-{table}-{id}"))
+        .expect("valid operation_id");
+    engine::tenant::insert_typed_row(
+        storage,
+        table,
+        tenant_ctx,
+        id,
+        visibility,
+        &[
+            Value::Vector(vec![id as f32, 0.0]),
+            Value::Text(tag.to_string()),
+            ts.map_or(Value::Null, Value::TimestampTz),
+        ],
+        &op_id,
+    )
+    .expect("insert row");
+}
+
+/// `(ts, tag)` の 2 列結果をタグ列へ畳み、時点がタグの対応表と一致することも確かめる。
+fn ts_tags(result: &QueryResult) -> String {
+    result
+        .rows
+        .iter()
+        .map(|r| {
+            let (ts, tag) = match (&r.cells[0], &r.cells[1]) {
+                (engine::sql::exec::Cell::TimestampTz(t), engine::sql::exec::Cell::Text(g)) => {
+                    (Some(*t), g.clone())
+                }
+                (engine::sql::exec::Cell::Null, engine::sql::exec::Cell::Text(g)) => {
+                    (None, g.clone())
+                }
+                other => panic!("unexpected cells {other:?}"),
+            };
+            assert_eq!(ts, ts_of_tag(&tag), "tag={tag}");
+            tag
+        })
+        .collect()
+}
+
+fn seeded_ts_tables() -> (Storage, std::path::PathBuf) {
+    let path = unique_db_path("set-op-order-ts");
+    let storage = Storage::open(&path).expect("open storage");
+    for name in ["u1", "u2"] {
+        storage.create_table(&ts_schema(name)).expect("create");
+    }
+    let a = ctx("tenant-a");
+    let b = ctx("tenant-b");
+    let pub_ = Visibility::Public;
+    let t1: [(&str, Option<i64>); 6] = [
+        ("a", None),
+        ("b", Some(TS_BASE)),
+        ("c", Some(TS_P)),
+        ("d", Some(TS_D)),
+        ("e", Some(TS_BASE)),
+        ("a", None),
+    ];
+    for (i, (tag, ts)) in t1.iter().enumerate() {
+        insert_ts_row(&storage, "u1", &a, 1 + i as u64, tag, *ts, pub_);
+    }
+    let t2: [(&str, Option<i64>); 5] = [
+        ("a", None),
+        ("e", Some(TS_BASE)),
+        ("c", Some(TS_P)),
+        ("d", Some(TS_D)),
+        ("z", Some(TS_Y)),
+    ];
+    for (i, (tag, ts)) in t2.iter().enumerate() {
+        insert_ts_row(&storage, "u2", &a, 1 + i as u64, tag, *ts, pub_);
+    }
+    // 他テナントの private 行は並びにも件数にも現れない。
+    insert_ts_row(
+        &storage,
+        "u1",
+        &b,
+        100,
+        "z",
+        Some(TS_Y),
+        Visibility::Private,
+    );
+    insert_ts_row(
+        &storage,
+        "u2",
+        &b,
+        101,
+        "b",
+        Some(TS_BASE),
+        Visibility::Private,
+    );
+    (storage, path)
+}
+
+/// 集合演算 4 種と `ALL` の全体 `ORDER BY` が `TIMESTAMPTZ` キーを時点順で並べる。期待値は PostgreSQL 17 の結果
+/// （`scripts/pg17_compare/set_operation_order_by/timestamptz.scn`）。Describe と Execute の列が一致する。
+#[test]
+fn set_operation_order_by_accepts_timestamptz_keys() {
+    let (storage, path) = seeded_ts_tables();
+    let _guard = CleanupGuard(path);
+    let core = new_core(storage);
+    let keys = [
+        "ORDER BY ts, tag",
+        "ORDER BY 1 DESC, 2",
+        "ORDER BY ts NULLS FIRST, tag",
+        "ORDER BY ts DESC NULLS LAST, tag",
+        "ORDER BY ts, tag LIMIT 3 OFFSET 1",
+    ];
+    let cases: [(&str, [&str; 5]); 6] = [
+        (
+            "UNION ALL",
+            [
+                "ccz beedd aaa",
+                "aaaddbeezcc",
+                "aaaccz beedd",
+                "ddbeezcc aaa",
+                "czb",
+            ],
+        ),
+        ("UNION", ["czbeda", "adbezc", "aczbed", "dbezca", "zbe"]),
+        ("INTERSECT", ["ceda", "adec", "aced", "deca", "eda"]),
+        ("INTERSECT ALL", ["ceda", "adec", "aced", "deca", "eda"]),
+        ("EXCEPT", ["b", "b", "b", "b", ""]),
+        ("EXCEPT ALL", ["ba", "ab", "ab", "ba", "a"]),
+    ];
+    for (op, expected) in cases {
+        for (key, want) in keys.iter().zip(expected) {
+            let want: String = want.chars().filter(|c| !c.is_whitespace()).collect();
+            let sql = format!("SELECT ts, tag FROM u1 {op} SELECT ts, tag FROM u2 {key}");
+            let result = run(&core, "tenant-a", &sql);
+            assert_eq!(ts_tags(&result), want, "sql={sql}");
+            let parsed = core.parse_sql(&sql).expect("parse");
+            core.describe_parsed_in_session(&SessionState::default(), &parsed)
+                .unwrap_or_else(|e| panic!("describe should succeed: sql={sql} err={e:?}"));
+        }
+    }
+}
+
+/// 集計枝の `TIMESTAMPTZ` 列・カーソル・ビューの入口でも時点順になる。
+#[test]
+fn set_operation_order_by_timestamptz_works_for_aggregate_cursor_and_view() {
+    let (storage, path) = seeded_ts_tables();
+    let _guard = CleanupGuard(path);
+    let core = new_core(storage);
+    let agg = run(
+        &core,
+        "tenant-a",
+        "SELECT max(ts) FROM u1 UNION ALL SELECT min(ts) FROM u2 ORDER BY 1 DESC",
+    );
+    let got: Vec<_> = agg.rows.iter().map(|r| r.cells[0].clone()).collect();
+    assert_eq!(
+        got,
+        vec![
+            engine::sql::exec::Cell::TimestampTz(TS_D),
+            engine::sql::exec::Cell::TimestampTz(TS_P)
+        ]
+    );
+
+    let c = ctx("tenant-a");
+    let mut session = SessionState::default();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&c, &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    core.execute_sql_in_txn(
+        &c,
+        &mut session,
+        &mut txn,
+        "DECLARE c CURSOR FOR SELECT ts, tag FROM u1 UNION SELECT ts, tag FROM u2 ORDER BY ts DESC NULLS LAST, tag",
+    )
+    .expect("declare cursor");
+    let fetched = match core
+        .execute_sql_in_txn(&c, &mut session, &mut txn, "FETCH ALL FROM c")
+        .expect("fetch")
+    {
+        SqlOutcome::Fetch(result) => result,
+        other => panic!("expected Fetch, got {other:?}"),
+    };
+    assert_eq!(ts_tags(&fetched), "dbezca");
+    let _ = core.execute_sql_in_txn(&c, &mut session, &mut txn, "ROLLBACK");
+
+    let mut ddl = SessionState::default();
+    ddl.allow_ddl();
+    core.execute_sql_in_session(
+        &c,
+        &mut ddl,
+        "CREATE VIEW v AS SELECT ts, tag FROM u1 UNION SELECT ts, tag FROM u2 ORDER BY ts NULLS FIRST, tag",
+    )
+    .expect("create view");
+    let viewed = expect_query(
+        core.execute_sql_in_session(&c, &mut ddl, "SELECT ts, tag FROM v")
+            .expect("select from view"),
+    );
+    assert_eq!(ts_tags(&viewed), "aczbed");
+    let explained = core.execute_sql_in_session(
+        &c,
+        &mut SessionState::default(),
+        "EXPLAIN SELECT ts FROM u1 UNION ALL SELECT ts FROM u2 ORDER BY ts",
+    );
+    assert!(explained.is_ok(), "{explained:?}");
 }

@@ -147,13 +147,20 @@ pub(crate) enum CmpClass {
     Bool,
     Date,
     Timestamp,
+    /// 時点（UTC マイクロ秒）で比べる。`cmp_class` は返さず、集合演算の全体 `ORDER BY`
+    /// だけが個別に対応付ける。
+    TimestampTz,
     Uuid,
     Bytea,
-    Enum { name: String, labels: Vec<String> },
+    Enum {
+        name: String,
+        labels: Vec<String>,
+    },
 }
 
 /// 比較に使える列型か判定する（`None` は疑似列 `id`＝整数クラス）。`VECTOR`・
-/// `JSON`・`ARRAY` は `None`（呼び出し元が文脈に応じた `wire_code` へ写像する）。
+/// `JSON`・`ARRAY`・`TIMESTAMPTZ` は `None`（呼び出し元が文脈に応じた `wire_code` へ写像する。
+/// `TIMESTAMPTZ` は集合演算の全体 `ORDER BY` だけが `plan_set_order_by` で個別に受ける）。
 pub(crate) fn cmp_class(ty: Option<&ColumnType>) -> Option<CmpClass> {
     match ty {
         None => Some(CmpClass::Integer),
@@ -209,6 +216,7 @@ pub(crate) fn cmp_val<'a>(
             (CmpClass::Bool, Cell::Bool(b)) => CmpVal::Bool(*b),
             (CmpClass::Date, Cell::Date(d)) => CmpVal::Int(i128::from(*d)),
             (CmpClass::Timestamp, Cell::Timestamp(t)) => CmpVal::Int(i128::from(*t)),
+            (CmpClass::TimestampTz, Cell::TimestampTz(t)) => CmpVal::Int(i128::from(*t)),
             (CmpClass::Uuid, Cell::Uuid(u)) => CmpVal::Uuid(*u),
             (CmpClass::Enum { labels, .. }, Cell::Text(s)) => {
                 let ordinal = labels.iter().position(|l| l == s).ok_or_else(|| {
@@ -337,6 +345,25 @@ pub(crate) fn cell_scalar<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `TIMESTAMPTZ` は共有の `cmp_class` では受けない。受けるのは集合演算の全体 `ORDER BY` だけ。
+    #[test]
+    fn timestamptz_is_not_a_shared_cmp_class() {
+        assert!(cmp_class(Some(&ColumnType::TimestampTz)).is_none());
+    }
+
+    #[test]
+    fn timestamptz_class_compares_by_instant_and_rejects_other_cells() {
+        let early = Cell::TimestampTz(-5);
+        let late = Cell::TimestampTz(3);
+        let a = cmp_val(&early, &CmpClass::TimestampTz).unwrap().unwrap();
+        let b = cmp_val(&late, &CmpClass::TimestampTz).unwrap().unwrap();
+        assert_eq!(compare_vals(&a, &b), Ordering::Less);
+        assert!(cmp_val(&Cell::Null, &CmpClass::TimestampTz)
+            .unwrap()
+            .is_none());
+        assert!(cmp_val(&Cell::Timestamp(1), &CmpClass::TimestampTz).is_err());
+    }
 
     #[test]
     fn integer_class_mixes_id_and_signed_values() {

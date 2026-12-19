@@ -2886,7 +2886,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 許可リストを素の EXPLAIN・ANALYZE 用と VERBOSE 用に分け、結合形（実表 source のみ）を前者で受理した。`run_explain_dml` は結合形を共有 write txn から計画・束縛する（`Merge` の多重防御は残す）。
 - 新設テスト: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`、`wire_proto/sql3777_txn_explain_joined_dml.rs`。設計記録は `explicit-transaction.md` の「#3777 の実装記録」。
-- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE は #3694、多表は #3534。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
+- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE は #4043、多表（2 表以上・`ON` つき）は #4360 で受理済み。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
 
 ## #3778 DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`（親 #3694）
 
@@ -3682,7 +3682,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: `bind_expr_any` の `%` が、小数リテラルを含む組を `BuiltinFn::NumericArith(Rem)`（`decimal_arith`）へ束縛する。小数リテラルの剰余との比較は `BuiltinFn::NumericCompare`（`cmp_exact`）で評価する。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql42_remainder_numeric_literal.rs`（値・型・scale・`22012`・`22003`・`42883`・WHERE・CHECK・テナント境界）。期待値は PostgreSQL 17 の実測（`7.5 % 2`=`1.5`、`0.3 % 0.1`=`0.0`、`-7.5 % 2`=`-1.5`、`7.5 % -2`=`1.5`、`10 % 3.00`=`1.00`、`7.25 % 0.5`=`0.25`、`5.5 % 2.25`=`1.00`、`1e3 % 7`=`6`、ゼロ除算は `22012`、`float8 % numeric` は `42883`）。拒否固定テストは受理へ更新した。
-- 対象外: 剰余の結果の入れ子算術・`CASE`・関数引数、numeric 型との組、範囲外リテラル・38 桁超の中間値・2^53 超の整数被演算子、INSERT VALUES／DEFAULT の畳み込み（受け皿 #3534）。
+- 対象外: 剰余の結果の入れ子算術・`CASE`・関数引数、numeric 型との組、38 桁超の中間値は #4359 で受理済み。範囲外リテラルなどの残る形は #3534、INSERT VALUES／DEFAULT の畳み込みは #3534。
 
 ### Issue #3616: 同名カーソルの再宣言後も省略形の FETCH の portal がカーソルの個体に束縛されることを固定する（WIRE-15・WIRE-27 のポインタ）
 
@@ -4268,4 +4268,66 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: engine に `sql::transaction::transaction_limit_exceeded_error` を追加し、wire の区間期限切れの `54000` の文言を明示 Tx と単一の定義にした。挙動の変更なし（#4321 で入った仕組みをテストで固定）
 - テスト: `wire4322_sync_section_limits.rs`（無通信の期限での解放・期限切れ後の Sync・明示 Tx とのエラー一致・ソケット close／`X` での巻き戻し）、`transaction_limits_parity.rs` に区間の文数上限、`wire4321_sync_section_writer.rs` の巻き戻し確認を alice の新しい接続へ是正
 - 対象外: commit 失敗・緊急応答 #4323、台帳・crash #4324、3 テナントの越境・`55P03` の情報量 #4325
+
+## Issue #4323: Sync 区間の暗黙 Tx の commit 失敗と緊急応答（WIRE-11・RECOVER-5・RECOVER-6 のポインタ）
+
+- 変更: fault-injection の注入点を Sync の commit 成功直後へ移し、区間内の Execute は arm を消費しないようにした（`execute_with_emergency_registration_as`・`maybe_panic_after_sync_section_commit`）。既定ビルドは不変。
+- テスト: commit 失敗の応答形・全巻き戻し・他テナント情報の非露出（`wire11_idle_sync_implicit_txn.rs`）、commit 後 panic の緊急応答 1 回（`wire_fault_injection_cli.rs`）、単体テスト。
+- 対象外: 明示 Tx 中の `INSERT` で注入が commit 前に発火する点（テスト専用 feature の精度。受け皿 Issue は未起票。要承認）
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4324: Sync 区間の暗黙 Tx の crash 耐性と台帳の再送検査（WIRE-11・RECOVER-12・SQL-31 のポインタ。親 #3672）
+
+- 変更: 本番コードの変更なし。`wire11_sync_section_ledger.rs`（7 本）・`wire_fault_injection_cli.rs` に再送の検査 1 本を追加。`crash_test_txn_kill_points.sh` に段 D（実 wire-server を 3 点で SIGKILL して再起動・再送）を追加し、クライアント `crash_test_backup_restore_client.py` に `ss-*` を足した（単体テスト付き）
+- 設計記録: `wire-extended-query-bind-execute-sync.md` に「実装記録（#4324）」を追記。redb commit の内部は決定的に覆わない
+- 対象外: なし
+- 依存・`unsafe`・CI の変更: なし（既存ジョブの既存 step の中で段が増えるだけ）
+
+## Issue #4357: 集合演算の全体 `ORDER BY` で `TIMESTAMPTZ` をソートキーにする（SQL-29 のポインタ。親 #3534）
+
+- 変更: `CmpClass::TimestampTz` を追加し、`plan_set_order_by` だけで `TIMESTAMPTZ`（`Scalar`・`Computed`）を時点順で受理。共有の `cmp_class` は不変。
+- テスト: 既存の拒否テストを `VECTOR` の拒否固定（`tracked: #3534`）と `TIMESTAMPTZ` の受理確認に分割。PG17 照合シナリオ `scripts/pg17_compare/set_operation_order_by/timestamptz.scn` が全件一致。単体テスト追加。
+- 設計記録: `set-operations.md` に節を追加。
+- 対象外: `VECTOR` キー（#3534）、ビューの外側 `ORDER BY`・JOIN・再帰 CTE での `TIMESTAMPTZ` 比較（受け皿 Issue は未起票。要承認）
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4358: DISTINCT ON の残る文脈の一部を受理する（SQL-25 のポインタ。親 #3534）
+
+- 変更: FROM なしの集計項目・`HAVING` と、集合演算の FROM なし定数枝の DISTINCT ON を受理（キー検証は共有関数 `check_from_less_distinct_on_keys`）。
+- テスト: 単体 1 本追加・既存の固定を更新。結合テスト `sql25_distinct_on_contexts` を更新。PG17 照合 `from_less_const.scn` が全件一致。
+- 設計記録: `select-distinct-on.md` §8。
+- 対象外（受け皿 #4358・open）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側（`0A000` のまま `tracked: #4358`）
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4359: 小数リテラルの `%` の結果を算術・`CASE`・関数引数へ渡す形と numeric 型との組を受理する（SQL-42 のポインタ。親 #3534）
+
+- 変更: `bind_expr_any` に rem スコープ（numeric の `%` を含む部分式だけ `numeric_arith` を一時的に立てる）を足し、算術・比較・`CASE`／`COALESCE`・NUMERIC 列・numeric の `CAST` との組を受理。`BuiltinFn::NumericFn`（`abs`・`round`・`trunc`・`floor`・`ceil`）と `mod` を正確な numeric で束縛。`decimal_arith(Rem)` は 256 bit の中間値で 38 桁超の中間値を正確に計算。
+- テスト: `sql42_remainder_numeric_literal.rs`（受理・残す形・テナント境界・副作用なし・CHECK 再オープン）、`wire_sql42_remainder_numeric_types.rs`（OID 1700）、`numeric.rs` の単体。PG17 照合 `scripts/pg17_compare/modulo_numeric/` は受理した形が全件一致。
+- 設計記録: `modulo-operator.md` §3。
+- 対象外（受け皿 #3534）: scale 38 超・38 桁超のリテラル、float8 との混在、他の関数への numeric 引数、`NULLIF`、単項マイナス（`0A000`／`42804`／`42601` のまま `tracked: #3534`）。`INSERT` の `VALUES`・`DEFAULT` の畳み込みは #3534。
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4360: `EXPLAIN UPDATE ... FROM`／`DELETE ... USING` の畳み込み source（SQL-53 (b)・SQL-75・SQL-76・SQL-40・RLS-10）
+
+- 変更: `core/explain_dml.rs` の fold 拒否を外し、source の部分木を合成 JOIN の `prepare_join` から組む（`folded_source_explain_node`）。`sql/explain_dml.rs` の `joined_explain_tree` は source の `ExplainNode` を受け取る。設計は `update-from-delete-using.md`「Issue #4360」
+- テスト: `sql4360_explain_dml_multi_source.rs`（木が SELECT の JOIN と一致・副作用ゼロ・ANALYZE が本体と一致・拒否コードの一致・3 テナント不変・VERBOSE/JSON・DDL 済み Tx の 2 世界一致）。`sql75_explain_dml.rs` の多表行は受理側へ移した
+- PG17 照合: 設計記録に記載（17.12）
+- 対象外: サブクエリ述語の EXPLAIN UPDATE/DELETE は PG17 が受理するが未対応（受け皿 #3534）。対象と source をまたぐ非等値・`OR` の fold は #3534。ビュー・matview 元は #3533。DDL 済み Tx の `removed`・guarded は #4335・#4345
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4361: EXPLAIN の中の LATERAL unnest を受理する
+
+- 変更: `core.rs` の `join_explain_node` の多重防御を外し、unnest の relation を `unnest_columns_for` で導く。側の節は `function_scan`（`sql/join/explain.rs` の `unnest_side_node`）
+- テスト: `sql62_lateral_unnest.rs`（拒否固定テストを受理へ改名・同一計画・ANALYZE の行数・束縛エラーの一致・無副作用・3 テナント同一）
+- PG17 照合: 設計記録に記載（17.12）
+- 対象外: なし
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4362: `MERGE ... RETURNING` の source 参照と結合 DML の `RETURNING` の残形
+
+- 変更: `sql/dml_from_returning.rs`（MERGE の source 参照・source の疑似列 `id` を受理。`id` は検査つき変換）・`sql/join/merge_plan.rs`（式の入力を走査列へ積む）
+- 拒否のまま: 写像できない型（`0A000`、`tracked: #4362`）・スカラー副問い合わせ（`42601`、設計上の対象外）
+- PG17 照合: `docs/design/sql-returning.md` の Issue #4362 節
+- テスト: `sql79_merge_returning.rs`・`sql53_dml_from_using_returning_expr.rs`・`wire_sql79_merge_returning.rs`
+- 対象外: 写像できない型の受理（受け皿 #4362。close 後は受け皿の付け替えが要る）
 - 依存・`unsafe`・CI の変更: なし

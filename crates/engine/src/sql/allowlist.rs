@@ -14569,6 +14569,11 @@ impl<'a> Parser<'a> {
     /// 末尾 `ORDER BY` を枝の句として誤って消費しない。項目数は `MAX_CONST_SELECT_ITEMS` で有界化する。
     fn parse_const_select_items(&mut self) -> Result<Vec<ConstSelectItem>, SqlSurfaceError> {
         self.expect_keyword(Keyword::Select)?;
+        self.parse_const_select_item_list()
+    }
+
+    /// `SELECT` を消費済みの位置から定数式 SELECT の項目リストを読む。
+    fn parse_const_select_item_list(&mut self) -> Result<Vec<ConstSelectItem>, SqlSurfaceError> {
         if matches!(self.peek(), Some(Token::Punct('*'))) {
             return Err(SqlSurfaceError::unsupported(
                 "SELECT * requires a FROM clause",
@@ -25666,7 +25671,13 @@ fn reject_aggregate_in_branch_items(projection: &Projection) -> Result<(), SqlSu
 /// 枝スライスへ使うと全体 `OFFSET` を枝の句として取り込み、結果が黙って変わるため使わない）。
 /// トップレベルの集計項目・`WHERE`／`HAVING` は枝が持てない句として `42601`（fail-closed）。
 fn parse_set_const_branch(p: &mut Parser<'_>) -> Result<SetTree, SqlSurfaceError> {
-    let items = p.parse_const_select_items()?;
+    p.expect_keyword(Keyword::Select)?;
+    parse_set_const_branch_items(p)
+}
+
+/// `SELECT`（と `DISTINCT ON (...)`）を消費済みの位置から定数枝の項目を読む。
+fn parse_set_const_branch_items(p: &mut Parser<'_>) -> Result<SetTree, SqlSurfaceError> {
+    let items = p.parse_const_select_item_list()?;
     if items.iter().any(|it| it.aggregate().is_some()) {
         return Err(SqlSurfaceError::unsupported(
             "aggregate items are not allowed in a FROM-less set operation branch",
@@ -25738,6 +25749,28 @@ fn parse_set_branch(
         if matches!(slice.first(), Some(Token::Keyword(Keyword::Select)))
             && is_from_less_select(slice)
         {
+            if super::distinct::is_distinct_on_head(slice, 1) {
+                if !p.allow_distinct_on {
+                    return Err(distinct_on_not_here(
+                        "SELECT DISTINCT ON is only supported as a top-level SELECT statement",
+                    ));
+                }
+                p.advance();
+                p.advance();
+                p.advance();
+                let on_exprs = parse_distinct_on_list(p)?;
+                let tree = parse_set_const_branch_items(p)?;
+                // `parse_set_const_branch_items` は常に定数枝を返す。それ以外は検証できないので fail-closed。
+                return match &tree {
+                    SetTree::ConstBranch(b) => {
+                        check_from_less_distinct_on_keys(&on_exprs, &b.0.items)?;
+                        Ok(tree)
+                    }
+                    _ => Err(SqlSurfaceError::feature_not_supported(
+                        "SELECT DISTINCT ON is not supported in this set operation branch",
+                    )),
+                };
+            }
             return parse_set_const_branch(p);
         }
         if super::distinct::is_distinct_on_head(slice, 1) {
@@ -32162,10 +32195,54 @@ fn scan_statement_from_resolved(
     Ok(Statement::Scan(scan))
 }
 
+/// FROM なしの `DISTINCT ON` キー（出力項目の序数か別名）を項目リストに照らして検証する。
+/// 範囲外の序数は `42P10`、未知の別名は `42703`、曖昧な別名・式キーは `0A000`。
+fn check_from_less_distinct_on_keys(
+    on_exprs: &[Expr],
+    items: &[ConstSelectItem],
+) -> Result<(), SqlSurfaceError> {
+    for expr in on_exprs {
+        match expr {
+            Expr::Number(n) => match n.parse::<i64>() {
+                Ok(pos) if usize::try_from(pos).is_ok_and(|p| (1..=items.len()).contains(&p)) => {}
+                Ok(position) => {
+                    return Err(SqlSurfaceError::OrderByPositionNotInSelectList { position });
+                }
+                Err(_) => {
+                    return Err(SqlSurfaceError::feature_not_supported(
+                        "SELECT DISTINCT ON position is not supported here",
+                    ));
+                }
+            },
+            Expr::Ident(name) => {
+                let mut matched = items
+                    .iter()
+                    .filter(|it| it.alias.as_deref() == Some(name.as_str()));
+                let Some(first) = matched.next() else {
+                    return Err(SqlSurfaceError::undefined_column(name));
+                };
+                // 同名の出力別名が異なる式を指すときは曖昧（単一表経路の `resolve_alias` と同じ）。
+                if matched.any(|it| it.expr != first.expr || it.aggregate != first.aggregate) {
+                    return Err(SqlSurfaceError::feature_not_supported(
+                        "SELECT DISTINCT ON key is ambiguous among output column names",
+                    ));
+                }
+            }
+            _ => {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "SELECT DISTINCT ON over a FROM-less SELECT supports only output positions or aliases",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// FROM なしの `SELECT DISTINCT ON (...) <項目>`（Issue #3558）。定数式 SELECT は 0 行か 1 行しか返さず
 /// 重複排除は恒等なので、ON リストを検証したうえで `DISTINCT ON (...)` を除いた定数式 SELECT として
 /// 受理する。ON キーは出力項目の序数（範囲内）か別名だけ（未知の名前は FROM が無いので `42703`、
-/// 範囲外の序数・式は `0A000`）。集計項目・`HAVING` との併用は `0A000`。受理は最上位の入口だけ。
+/// 範囲外の序数は `42P10`、式は `0A000`）。集計項目・`HAVING` も最大 1 行なので受理する。
+/// 受理は最上位の入口だけ。
 fn validate_from_less_distinct_on(
     tokens: &[Token],
     allow_distinct_on: bool,
@@ -32179,48 +32256,7 @@ fn validate_from_less_distinct_on(
     rest.extend(tokens.get(head.pos..).unwrap_or(&[]).iter().cloned());
     let mut p = Parser::new(&rest);
     let validated = p.parse_const_select()?;
-    for expr in &on_exprs {
-        match expr {
-            Expr::Number(n) => match n.parse::<i64>() {
-                Ok(pos)
-                    if usize::try_from(pos)
-                        .is_ok_and(|p| (1..=validated.items.len()).contains(&p)) => {}
-                Ok(position) => {
-                    return Err(SqlSurfaceError::OrderByPositionNotInSelectList { position });
-                }
-                Err(_) => {
-                    return Err(SqlSurfaceError::feature_not_supported(
-                        "SELECT DISTINCT ON position is not supported here",
-                    ));
-                }
-            },
-            Expr::Ident(name) => {
-                let mut matched = validated
-                    .items
-                    .iter()
-                    .filter(|it| it.alias.as_deref() == Some(name.as_str()));
-                let Some(first) = matched.next() else {
-                    return Err(SqlSurfaceError::undefined_column(name));
-                };
-                // 同名の出力別名が異なる式を指すときは曖昧（単一表経路の `resolve_alias` と同じ）。
-                if matched.any(|it| it.expr != first.expr) {
-                    return Err(SqlSurfaceError::feature_not_supported(
-                        "SELECT DISTINCT ON key is ambiguous among output column names",
-                    ));
-                }
-            }
-            _ => {
-                return Err(SqlSurfaceError::feature_not_supported(
-                    "SELECT DISTINCT ON over a FROM-less SELECT supports only output positions or aliases",
-                ));
-            }
-        }
-    }
-    if validated.having.is_some() || validated.items.iter().any(|it| it.aggregate().is_some()) {
-        return Err(SqlSurfaceError::feature_not_supported(
-            "SELECT DISTINCT ON cannot be combined with aggregates, GROUP BY, HAVING or window functions",
-        ));
-    }
+    check_from_less_distinct_on_keys(&on_exprs, &validated.items)?;
     if !allow_distinct_on {
         return Err(distinct_on_not_here(
             "SELECT DISTINCT ON is only supported as a top-level SELECT statement",
@@ -43404,7 +43440,7 @@ mod tests {
             code("SELECT DISTINCT ON (a.lang) a.lang, COUNT(*) FROM documents a JOIN other b ON a.id = b.id GROUP BY a.lang"),
             Some("0A000")
         );
-        assert_eq!(code("SELECT DISTINCT ON (1) COUNT(*)"), Some("0A000"));
+        assert_eq!(code("SELECT DISTINCT ON (1) COUNT(*)"), None);
     }
 
     /// Issue #3558: 受理した 5 つの入口でも、サブクエリ内側・`EXPLAIN` など他の入口は `0A000`
@@ -43423,6 +43459,7 @@ mod tests {
             "SELECT DISTINCT ON (a.lang) a.lang FROM documents a JOIN other b ON a.id = b.id ORDER BY a.lang",
             "SELECT DISTINCT ON (lang) lang FROM documents UNION SELECT lang FROM other",
             "SELECT DISTINCT ON (1) 1",
+            "SELECT lang FROM documents UNION SELECT DISTINCT ON (1) 1",
         ] {
             assert_eq!(inner(sql), Some("0A000"), "{sql}");
         }
@@ -43438,21 +43475,54 @@ mod tests {
         }
     }
 
-    /// Issue #3260・#3534: 受理していない文脈（WITH 主クエリ・主クエリの JOIN・集合演算の定数枝・
-    /// FROM なしの `ORDER BY`・式キー）の DISTINCT ON は拒否のまま（fail-closed）。
-    // これらの文脈での受理は #3534 の範囲
-    // tracked: #3534
+    /// 受理していない文脈（WITH 主クエリ・主クエリの JOIN・FROM なしの `ORDER BY`・式キー）の
+    /// DISTINCT ON は拒否のまま（fail-closed）。
+    // これらの文脈での受理は #4358 の範囲
+    // tracked: #4358
     #[test]
     fn distinct_on_remaining_contexts_stay_rejected() {
         let lookup = catalog_with(&["documents", "other"]);
         for sql in [
             "WITH c AS (SELECT lang FROM documents) SELECT DISTINCT ON (lang) lang FROM c",
             "WITH c AS (SELECT lang FROM documents) SELECT DISTINCT ON (a.lang) a.lang FROM c a JOIN other b ON a.lang = b.lang",
-            "SELECT DISTINCT ON (1) 1 UNION SELECT lang FROM documents",
             "SELECT DISTINCT ON (1) 1 ORDER BY 1",
             "SELECT DISTINCT ON (1 + 1) 1",
         ] {
             assert!(session_stmt(sql, &lookup).is_err(), "{sql}");
+        }
+    }
+
+    /// 集合演算の定数枝と FROM なしの集計項目・`HAVING` の DISTINCT ON（最大 1 行で恒等）。
+    // tracked: #4358
+    #[test]
+    fn distinct_on_const_branch_and_from_less_aggregates_are_accepted() {
+        let lookup = catalog_with(&["documents", "other"]);
+        for sql in [
+            "SELECT DISTINCT ON (1) 1 UNION SELECT lang FROM documents",
+            "SELECT lang FROM documents UNION ALL SELECT DISTINCT ON (x) 1 AS x",
+            "SELECT DISTINCT ON (1) count(*) HAVING count(*) > 0",
+        ] {
+            assert!(session_stmt(sql, &lookup).is_ok(), "{sql}");
+        }
+        for (sql, expected) in [
+            (
+                "SELECT DISTINCT ON (5) 1 UNION SELECT lang FROM documents",
+                "42P10",
+            ),
+            (
+                "SELECT DISTINCT ON (nope) 1 UNION SELECT lang FROM documents",
+                "42703",
+            ),
+            (
+                "SELECT DISTINCT ON (1 + 1) 1 UNION SELECT lang FROM documents",
+                "0A000",
+            ),
+        ] {
+            assert_eq!(
+                session_stmt(sql, &lookup).err().map(|e| e.wire_code()),
+                Some(expected),
+                "{sql}"
+            );
         }
     }
 

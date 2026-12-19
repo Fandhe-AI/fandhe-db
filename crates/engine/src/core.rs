@@ -20630,15 +20630,24 @@ impl EngineCore {
         let mut cte_ids = crate::sql::join::CteIdColumns::new();
         let cte_inputs = validated.cte_inputs.as_deref();
         if let Some(cte) = cte_inputs {
-            // LATERAL（本文つき・`unnest`）の EXPLAIN は #3324 の範囲で、入口（`contains_lateral`）が固定 `0A000` で
-            // 拒否する。ここへ来た場合の多重防御（足場の slot を実行計画として写さない）。
-            if cte.lateral.iter().flatten().any(|l| l.unnest.is_some()) {
-                return Err(SqlSurfaceError::feature_not_supported(
-                    "EXPLAIN of a LATERAL subquery is not supported yet",
-                ));
-            }
-            for (rel, slot) in validated.relations.iter().zip(cte.relation_slot.iter()) {
+            for (rel_idx, (rel, slot)) in validated
+                .relations
+                .iter()
+                .zip(cte.relation_slot.iter())
+                .enumerate()
+            {
                 let Some(k) = slot else { continue };
+                // `LATERAL unnest` は Execute・Describe と同じ導出で、足場の slot は評価しない。
+                if let Some(Some(lat)) = cte.lateral.get(rel_idx) {
+                    if lat.unnest.is_some() {
+                        let cols = crate::sql::join::unnest_columns_for(validated, &schemas, lat)?;
+                        let (schema, id_columns) =
+                            crate::sql::join::cte_schema(rel.table(), &cols)?;
+                        schemas.insert(rel.table().to_string(), schema);
+                        cte_ids.insert(rel.table().to_string(), id_columns);
+                        continue;
+                    }
+                }
                 let cols = self.describe_cte_slot(
                     session,
                     cte,
@@ -20658,6 +20667,17 @@ impl EngineCore {
             crate::sql::join::prepare_join(&schemas, &cte_ids, validated, session.udfs(), &limits)?;
         let mut side_nodes = Vec::with_capacity(prepared.side_count());
         for side in 0..prepared.side_count() {
+            if let Some(lat) = cte_inputs
+                .and_then(|c| c.lateral.get(side))
+                .and_then(|l| l.as_ref())
+                .and_then(|l| l.unnest.as_ref())
+            {
+                side_nodes.push(
+                    crate::sql::join::unnest_side_node(side, lat.ordinality)
+                        .map_err(Self::explain_tree_error)?,
+                );
+                continue;
+            }
             let cte_slot = cte_inputs
                 .and_then(|c| c.relation_slot.get(side).copied().flatten().map(|k| (c, k)));
             if let Some((cte, k)) = cte_slot {

@@ -1,0 +1,15 @@
+# 小数リテラルの % の結果を関数引数へ渡す形（Issue #4359）。
+Q SELECT abs(-7.5 % 2)
+Q SELECT round(7.25 % 2, 1)
+Q SELECT round(7.5 % 2)
+Q SELECT trunc(7.25 % 2)
+Q SELECT trunc(7.25 % 2, 1)
+Q SELECT floor(7.5 % 2)
+Q SELECT ceil(7.5 % 2)
+Q SELECT ceiling(7.5 % 2)
+Q SELECT mod(7.5 % 2, 1)
+Q SELECT sqrt(7.5 % 2)
+Q SELECT power(7.5 % 2, 2)
+Q SELECT round(7.5 % 2, 39)
+Q SELECT CAST(7.5 % 2 AS integer)
+Q SELECT (7.5 % 2)::text

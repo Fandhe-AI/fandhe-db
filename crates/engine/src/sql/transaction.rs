@@ -1425,6 +1425,15 @@ impl<'e> SessionTransaction<'e> {
         Ok(started)
     }
 
+    /// 暗黙 `Active` が書き込み（表・採番・UDF カタログ）を持つなら true。行ロックだけの区間は false。
+    /// commit 前に読む（commit 後は状態が `Idle` へ戻る）。暗黙 `Active` 以外は false。
+    pub fn implicit_has_writes(&self) -> bool {
+        matches!(
+            &self.state,
+            TxnState::Active(a) if a.origin == TxnOrigin::Implicit && a.has_writes
+        )
+    }
+
     /// Sync 区間の暗黙 `Active` なら true。
     pub fn is_sync_section_active(&self) -> bool {
         matches!(

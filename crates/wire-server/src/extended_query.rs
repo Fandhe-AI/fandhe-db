@@ -3130,30 +3130,33 @@ fn execute_portal<'e, S: WireStream>(
                 .map(|b| b.bound(txn))
         });
         let bound_scope = fetch_bound.map(engine::core::cursor_precedence::BoundCursorScope::enter);
-        let outcome = crate::simple_query::execute_with_emergency_registration(stream, || {
-            match prepared_for_exec.as_deref() {
-                // Bind 時の結果列を渡し、`RETURNING` つきの書き込みは定義が変わっていれば書く前に拒否させる。
-                Some(prepared) => engine.execute_prepared_in_txn_expecting_at(
-                    ctx,
-                    session,
-                    txn,
-                    prepared,
-                    &parsed,
-                    expected_columns.as_deref(),
-                    point,
-                ),
-                None => {
-                    drop(point);
-                    engine.execute_parsed_in_txn_expecting(
+        // 区間 Tx の途中の文は commit しない（commit は Sync）ため、commit 後 panic の注入対象外にする。
+        let inject = !txn.is_sync_section_active();
+        let outcome =
+            crate::simple_query::execute_with_emergency_registration_as(stream, inject, || {
+                match prepared_for_exec.as_deref() {
+                    // Bind 時の結果列を渡し、`RETURNING` つきの書き込みは定義が変わっていれば書く前に拒否させる。
+                    Some(prepared) => engine.execute_prepared_in_txn_expecting_at(
                         ctx,
                         session,
                         txn,
+                        prepared,
                         &parsed,
                         expected_columns.as_deref(),
-                    )
+                        point,
+                    ),
+                    None => {
+                        drop(point);
+                        engine.execute_parsed_in_txn_expecting(
+                            ctx,
+                            session,
+                            txn,
+                            &parsed,
+                            expected_columns.as_deref(),
+                        )
+                    }
                 }
-            }
-        });
+            });
         drop(bound_scope);
         // 区間の後始末。明示 Tx へ昇格した、または区間内の `COMMIT`／`ROLLBACK` が完了したら区間は終わる。
         // 区間 Tx が文の成功後に黙って消えていれば、成功を報告せずエラーにする（fail-closed）。
@@ -3599,7 +3602,8 @@ fn execute_portal<'e, S: WireStream>(
 /// 順序（Issue #4321・WIRE-11。入れ替えてはならない）:
 /// 1. [`ExtendedQueryState::ignore_till_sync`] と COPY の計数を解除する（解除前に区間の失敗の有無を読む）
 /// 2. 区間 Tx が生きていれば、`ResponseBoundaryGuard` と緊急応答の登録の内側で 1 回だけ commit する。
-///    失われていれば ErrorResponse（`54000`／`XX000`）に倒す。commit の失敗は ErrorResponse の後に `I`
+///    失われていれば ErrorResponse（`54000`／`XX000`）に倒す。commit の失敗は ErrorResponse の後に `I`。
+///    fault-injection の注入点は commit 成功の直後（登録の内側）
 /// 3. commit の後の `status()` で portal を整理する（`status()` は暗黙の `Active` を `InTransaction` に写すため、
 ///    commit より前に読んではならない）。明示 Tx 中は同世代の名前付き portal だけ保持する
 /// 4. `ReadyForQuery` を書く
@@ -3639,10 +3643,19 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
                 txn.abort_implicit();
                 *session = section.session_snapshot;
             } else if txn.is_sync_section_active() {
+                // commit 前に読む。行ロックだけの区間は実際の commit を行わないため注入の対象外にする。
+                #[cfg(feature = "fault-injection")]
+                let had_writes = txn.implicit_has_writes();
                 let committed =
                     crate::simple_query::execute_with_emergency_registration(stream, || {
-                        txn.commit_implicit(session)
-                            .map(|()| engine::sql::SqlOutcome::Commit)
+                        txn.commit_implicit(session)?;
+                        // commit 成功の直後・登録の内側（注入点はここだけ。区間内の Execute では消費しない）。
+                        // 書き込みのない区間（行ロックのみ）は arm を保持する。
+                        #[cfg(feature = "fault-injection")]
+                        if had_writes {
+                            crate::fault_injection::maybe_panic_after_sync_section_commit();
+                        }
+                        Ok(engine::sql::SqlOutcome::Commit)
                     });
                 match committed {
                     Ok(_) => {
