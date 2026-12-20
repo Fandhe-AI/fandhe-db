@@ -424,6 +424,7 @@ pub(crate) fn classify_write(parsed: &ParsedSql) -> WriteRequirement {
         | ParsedSql::DropRole(_)
         | ParsedSql::AlterRole(_)
         | ParsedSql::SetRole(_)
+        | ParsedSql::DiscardAll
         | ParsedSql::Do(_)
         | ParsedSql::CreateSchema(_)
         | ParsedSql::DropSchema(_)

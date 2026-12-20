@@ -901,7 +901,7 @@ Q2（保持時間・プロセス全体の常駐量の上限）の「決定」節
 | 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02` と推測。一次情報が無いので要実測（#3341） | `25P02`（D2。閉じない） | fail-closed に倒した決定。実測で差を確定する |
 | 上限を過ぎた Tx の最初の文 | — | `54000`（1 回だけ。D2 の行 1） | 本 DB 固有の既存契約 |
 | 後の Tx の `ROLLBACK` 後の位置・`CLOSE` | 要実測（savepoint については巻き戻さないと明記） | 巻き戻さない | 実測で一致を確認する |
-| `DISCARD ALL` の Tx 内での発行 | 実行できない（SQLSTATE は要実測） | Q5 | 実装する場合は実測の SQLSTATE に揃える |
+| `DISCARD ALL` の Tx 内での発行 | `25001`（実測。失敗済みの Tx は `25P02`） | `25001`・`25P02`（#3545 で実装。[discard-all.md](discard-all.md)） | PG17 と一致。複数文メッセージなどの差は同文書に記録 |
 | `WITH HOLD` と行ロック句 | 併用不可（SQLSTATE は要実測） | `42601`（カーソルの行ロック句は既に拒否） | 実測後に差として記録する |
 | 指定なしの逆方向・`42P11`・`42P03` | — | 既存の差のまま | [sql-cursor.md](sql-cursor.md) の表のとおり |
 
@@ -1072,6 +1072,26 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - `README.md` の「持ち越したカーソル（WITH HOLD）とコネクションプーラーの利用条件」に、D3 の利用条件（`ROLLBACK` 先行 → 既存の初期化 → `CLOSE ALL` の成功確認・失敗した接続の破棄・`DISCARD ALL`（#3545）まで接続を破棄する既定）を書いた。`CLOSE ALL` はリセット文の代わりにしない
 - 試験 `tests/wire_proto/wire27_with_hold_pooler_reset.rs`: 手順の後の `34000`、`Failed` の中の `CLOSE ALL` が `25P02`・`ROLLBACK` では持ち越しが残ること、`CLOSE ALL` を欠く対照、同じロールの新規接続からの `34000`
 - エンジン・wire の挙動の変更なし。対象外: `DISCARD ALL`（#3545）・網羅試験・PG17 の実測（#3341）
+
+## 実装記録（#3341: 解放の契機と越境の試験）
+
+- 本番コードは変えていない。解放の仕組み（#4399〜#4412）を、層 A（engine）と層 B（wire）の試験で固定した。
+- 層 A
+  - `sql_cursor_with_hold_release.rs`: D2 の `ROLLBACK`・`Failed` の後の `ROLLBACK`・復帰できる／できない文のエラー・`CLOSE` の非巻き戻し・上限超過は解放の契機でないこと・暗黙 Tx の最後の文の id による閉鎖（D6）。
+  - `sql_cursor_with_hold_recheck_sql.rs`: D4 の列単位 `REVOKE`・SCHEMA `USAGE`・`FORCE`・所有者の変更・自／他テナントのポリシー変更・行の書き込み、行 5 > 行 6・行 6 > 行 7・行 6 は `CLOSE` に掛からないこと。
+  - `sql3341_with_hold_release_expiry.rs`（単独）: 持続時間の超過の後の `COMMIT`／`ROLLBACK` で、その Tx の個体だけが解放され、持ち越し済みの個体の位置と超過前の `CLOSE` が保たれること。
+- 層 B
+  - `wire27_with_hold_tenant_boundary.rs`: 3 テナントに `Public`・`Private` を混在させ、持ち越し個体の結果が持ち越さない `SELECT` と一致すること（他テナントの `Private` は 0 件、`Public` は宣言時のまま）、他テナントの書き込みで変わらないこと、別接続・再接続は不在名と同じ `34000` であること。
+  - `wire27_cursor_precedence.rs` への追記: 行 6 は `CLOSE` に掛からない、行 5 > 行 6（`SET ROLE`）。
+  - `wire27_with_hold_disconnect_release.rs`（単独）: 切断と `READ_TIMEOUT` の後に、途中の Tx の writer と held 登録簿が解放されること。
+- SQL から到達できず固定していないもの: matview の再定義（`DECLARE` が matview を読めない。`cursor_recheck/tests.rs` の単体で固定済み）。
+- 先行 PR から #3341 へ回された試験のうち、行 8（中断 portal の保持行の上限）・名前付き portal を中断した後の `may_be_committed`・`Failed` の経路・遅延 FK・簡易クエリのエンコード失敗・版の導入前の relation・保持量の合算の観測・`drop` の観測点は、本 PR では未実装（対象外として追跡）。
+
+## 実装記録（#3545: `DISCARD ALL`）
+
+- `DISCARD ALL` でセッションの状態をまとめて初期化する（held 登録簿・名前付きの準備済み文・ロール・設定・一時表・採番状態ほか）。Tx の中・複数文・先行 Execute のある Sync 区間は `25001`、個別形は `0A000`。範囲・PG17 との差・実測は [discard-all.md](discard-all.md)
+- 上の「現状」の表と「Q5」の記述は起票時点の記録で、書き換えていない。`DISCARD ALL` が入ったため、プーラーの利用条件は `DISCARD ALL` を使う手順に更新した（`README.md`）
+- 試験: `tests/sql_named/sql_discard_all.rs`・`tests/wire_proto/wire27_discard_all.rs`。照合: `scripts/pg17_compare/discard_all`
 
 ## 判断記録
 

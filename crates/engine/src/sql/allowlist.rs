@@ -58,6 +58,9 @@ pub(crate) use trigger::{
     validate_drop_trigger_tokens, validate_when_tokens,
 };
 pub use trigger::{ValidatedCreateTrigger, ValidatedDropTrigger};
+// `DISCARD ALL` の構文検証（Issue #3545）。
+mod discard;
+pub(crate) use discard::{is_discard_statement, validate_discard_tokens};
 // POLICY DDL の構文検証（RLS-13・Issue #2274）。
 mod role;
 pub(crate) use role::{
@@ -1279,6 +1282,9 @@ pub enum SqlSurfaceError {
     /// `SET TRANSACTION` を明示トランザクションの最初の問い合わせより後に実行した（Issue #1939。
     /// `25001`）。トランザクションは `Failed` になる。再 `BEGIN` とは固定文言で区別する。
     SetTransactionAfterQuery,
+    /// `DISCARD ALL` をトランザクションブロック・複数文メッセージ・パイプラインの中で実行しようとした
+    /// （Issue #3545。`25001`）。状態は何も変えない。
+    DiscardAllInTransaction,
     /// 同じ `operation_id` の分割実行ジョブが実行中、または同時実行数の上限（テナント
     /// 単位・全体）に達した（Issue #1129。`55P03`）。上限の種別は文言に含めない。
     PartitionedJobBusy { detail: String },
@@ -2199,7 +2205,8 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::PartialCompletion { .. } => ErrorClass::PartialCompletion,
             SqlSurfaceError::PartitionedDmlCancelled { .. } => ErrorClass::PartitionedDmlCancelled,
             SqlSurfaceError::PartitionedDmlInTransaction
-            | SqlSurfaceError::SetTransactionAfterQuery => ErrorClass::ActiveSqlTransaction,
+            | SqlSurfaceError::SetTransactionAfterQuery
+            | SqlSurfaceError::DiscardAllInTransaction => ErrorClass::ActiveSqlTransaction,
             SqlSurfaceError::PartitionedJobBusy { .. } => ErrorClass::LockNotAvailable,
             SqlSurfaceError::DuplicateColumn { .. } => ErrorClass::DuplicateColumn,
             SqlSurfaceError::InvalidColumnReference
@@ -2544,6 +2551,9 @@ impl std::fmt::Display for SqlSurfaceError {
             }
             SqlSurfaceError::SetTransactionAfterQuery => {
                 write!(f, "SET TRANSACTION must be called before any query")
+            }
+            SqlSurfaceError::DiscardAllInTransaction => {
+                write!(f, "DISCARD ALL cannot run inside a transaction block")
             }
             SqlSurfaceError::PartitionedJobBusy { detail } => {
                 write!(f, "{detail}")

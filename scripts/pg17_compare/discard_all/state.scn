@@ -1,0 +1,33 @@
+# Issue #3545（WIRE-27・TASK-348 のポインタ）: `DISCARD ALL` の後のセッション状態。
+# === 設定の復元
+Q SET TIME ZONE 'Asia/Tokyo'
+Q SET search_path TO public
+Q SHOW TimeZone
+Q SHOW search_path
+Q DISCARD ALL
+Q SHOW TimeZone
+Q SHOW search_path
+# === 一時表の削除
+Q CREATE TEMP TABLE dd_tt (a int)
+Q INSERT INTO dd_tt VALUES (1)
+Q DISCARD ALL
+Q SELECT a FROM dd_tt
+Q CREATE TEMP TABLE dd_tt (a int)
+Q SELECT a FROM dd_tt
+# === 採番の currval/lastval
+Q CREATE SEQUENCE dd_seq
+Q SELECT nextval('dd_seq')
+Q SELECT currval('dd_seq')
+Q DISCARD ALL
+Q SELECT currval('dd_seq')
+Q SELECT lastval()
+Q SELECT nextval('dd_seq')
+# === 持ち越したカーソル
+Q CREATE TABLE dd_t (id int PRIMARY KEY)
+Q INSERT INTO dd_t VALUES (1), (2)
+Q BEGIN
+Q DECLARE dd_c CURSOR WITH HOLD FOR SELECT id FROM dd_t
+Q COMMIT
+Q FETCH 1 FROM dd_c
+Q DISCARD ALL
+Q FETCH 1 FROM dd_c

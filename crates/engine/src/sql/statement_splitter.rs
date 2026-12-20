@@ -66,6 +66,10 @@ pub enum MultiStatementError {
     /// トランザクションに相当し、分割実行はトランザクション内で実行できないため、黙って
     /// 原子実行や autocommit へ切り替えず全体を拒否する（何も実行しない）。
     PartitionedInMultiStatement,
+    /// 2 文以上のメッセージに `DISCARD ALL` が含まれる（`25001`。Issue #3545）。複数文メッセージは
+    /// 暗黙トランザクションに相当し、`DISCARD ALL` はトランザクションブロック内で実行できないため、
+    /// メッセージ内の位置・セッション状態によらず全体を拒否する（何も実行しない）。
+    DiscardAllInMultiStatement,
 }
 
 impl ClassifiedError for MultiStatementError {
@@ -73,7 +77,8 @@ impl ClassifiedError for MultiStatementError {
         match self {
             MultiStatementError::TooManyStatements => ErrorClass::PayloadTooLarge,
             MultiStatementError::WriteNotLast => ErrorClass::FeatureNotSupported,
-            MultiStatementError::PartitionedInMultiStatement => ErrorClass::ActiveSqlTransaction,
+            MultiStatementError::PartitionedInMultiStatement
+            | MultiStatementError::DiscardAllInMultiStatement => ErrorClass::ActiveSqlTransaction,
         }
     }
 
@@ -91,6 +96,10 @@ impl ClassifiedError for MultiStatementError {
             // 単一文での `PartitionedDmlInTransaction` と同じ固定文言。
             MultiStatementError::PartitionedInMultiStatement => {
                 "partitioned DML cannot run inside a transaction block".to_string()
+            }
+            // 単一文での `DiscardAllInTransaction` と同じ固定文言。
+            MultiStatementError::DiscardAllInMultiStatement => {
+                "DISCARD ALL cannot run inside a transaction block".to_string()
             }
         }
     }
@@ -1050,6 +1059,10 @@ pub fn plan_multi_statement(
     if stmts.len() >= 2 && stmts.iter().any(|s| is_partitioned_statement(s)) {
         return Err(MultiStatementError::PartitionedInMultiStatement);
     }
+    // Issue #3545: 同様に `DISCARD ALL` を含む複数文メッセージは全体を拒否する。
+    if stmts.len() >= 2 && stmts.iter().any(|s| is_discard_all_statement(s)) {
+        return Err(MultiStatementError::DiscardAllInMultiStatement);
+    }
     let has_control = stmts.iter().any(|s| {
         matches!(
             classify_statement(s),
@@ -1064,6 +1077,17 @@ pub fn plan_multi_statement(
         Ok(()) => Ok(MultiStatementPlan::Sequential),
         Err(MultiStatementError::WriteNotLast) => Ok(MultiStatementPlan::ImplicitTransaction),
         Err(other) => Err(other),
+    }
+}
+
+/// 1 文が `DISCARD ALL`（末尾 `;` 可）か。字句解析に失敗する文は `false`（実行されても拒否される）。
+fn is_discard_all_statement(stmt: &str) -> bool {
+    match tokenize(stmt) {
+        Ok(tokens) => {
+            crate::sql::allowlist::is_discard_statement(&tokens)
+                && matches!(tokens.get(1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("ALL"))
+        }
+        Err(_) => false,
     }
 }
 
@@ -1957,6 +1981,31 @@ mod tests {
     fn check_write_placement_rejects_drop_table_not_last() {
         assert!(check_write_placement(&["DROP TABLE docs", "SELECT 1"], false).is_err());
         assert!(check_write_placement(&["SELECT 1", "DROP TABLE docs"], false).is_ok());
+    }
+
+    // --- DISCARD ALL（Issue #3545）-----------------------------------------------
+
+    #[test]
+    fn discard_all_in_a_multi_statement_message_is_rejected_at_any_position() {
+        for stmts in [
+            vec!["SELECT 1", "DISCARD ALL"],
+            vec!["DISCARD ALL;", "SELECT 1"],
+            vec!["BEGIN", "discard all", "COMMIT"],
+        ] {
+            for in_txn in [false, true] {
+                assert_eq!(
+                    plan_multi_statement(&stmts, in_txn),
+                    Err(MultiStatementError::DiscardAllInMultiStatement),
+                    "{stmts:?}"
+                );
+            }
+        }
+        assert_eq!(
+            MultiStatementError::DiscardAllInMultiStatement.error_class(),
+            ErrorClass::ActiveSqlTransaction
+        );
+        // 単独（1 文）は分割層では拒否しない。
+        assert!(plan_multi_statement(&["DISCARD ALL"], false).is_ok());
     }
 
     // --- 分割実行 DML（Issue #1129）---------------------------------------------

@@ -1,0 +1,47 @@
+# Issue #3545（WIRE-27・TASK-348 のポインタ）: 拡張クエリの Sync サイクルの中の `DISCARD ALL`。
+# === 先頭なら成功し、続く文は初期化後の状態で実行される
+Q SET TIME ZONE 'Asia/Tokyo'
+P d DISCARD ALL
+P s SHOW TimeZone
+B p1 d
+E p1
+B p2 s
+E p2
+S
+# === 先行する Execute があれば拒否（状態は変わらない）
+Q SET TIME ZONE 'Asia/Tokyo'
+P d2 DISCARD ALL
+P s2 SHOW TimeZone
+B p3 s2
+E p3
+B p4 d2
+E p4
+S
+Q SHOW TimeZone
+# === DISCARD ALL の前に Parse した名前付きの文は DISCARD ALL で消える
+P keep SELECT 1
+P d3 DISCARD ALL
+B p5 d3
+E p5
+B p6 keep
+E p6
+S
+# === 同じサイクルで BEGIN・COMMIT の後（Tx は終わっているが先行 Execute はある）
+P bg BEGIN
+P cm COMMIT
+P d4 DISCARD ALL
+B q1 bg
+E q1
+B q2 cm
+E q2
+B q3 d4
+E q3
+S
+# === 先行 Execute が SET だけの場合
+P st SET TIME ZONE 'Asia/Tokyo'
+P d5 DISCARD ALL
+B q4 st
+E q4
+B q5 d5
+E q5
+S
