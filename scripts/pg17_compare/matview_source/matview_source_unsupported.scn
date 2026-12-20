@@ -1,0 +1,24 @@
+# PG17 は受理するが本実装が固定文言の 0A000 で拒否する matview 元の形（Issue #4372。差分は設計記録に記録済み）。
+# FROM／USING が 2 relation 以上、EXPLAIN 系、DDL 済みの Tx。
+Q CREATE TABLE t (id int PRIMARY KEY, k text, x int)
+Q CREATE TABLE u (id int PRIMARY KEY, k text, w int)
+Q INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20)
+Q INSERT INTO u VALUES (1, 'a', 100), (2, 'b', 200)
+Q CREATE MATERIALIZED VIEW mv AS SELECT id, k, w FROM u
+Q BEGIN
+Q UPDATE t SET x = mv.w FROM mv, u WHERE t.id = mv.id AND mv.id = u.id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING mv JOIN u ON mv.id = u.id WHERE t.id = mv.id
+Q ROLLBACK
+Q! EXPLAIN UPDATE t SET x = mv.w FROM mv WHERE t.id = mv.id
+Q! EXPLAIN DELETE FROM t USING mv WHERE t.id = mv.id
+Q! EXPLAIN MERGE INTO t USING mv ON t.id = mv.id WHEN MATCHED THEN DELETE
+Q BEGIN
+Q CREATE TABLE z (id int)
+Q UPDATE t SET x = mv.w FROM mv WHERE t.id = mv.id
+Q ROLLBACK
+Q BEGIN
+Q CREATE TABLE z (id int)
+Q MERGE INTO t USING mv ON t.id = mv.id WHEN MATCHED THEN DELETE
+Q ROLLBACK

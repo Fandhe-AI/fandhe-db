@@ -303,7 +303,7 @@ fn rewind_around_view_creation_and_rollback_to() {
     assert!(again.contains("rows_affected: 2"), "{again}");
 }
 
-// tracked: #3534
+// tracked: #3533, #3534
 #[test]
 fn forms_that_stay_rejected_with_view_source() {
     let cases: &[(&str, &str, &str)] = &[
@@ -338,36 +338,32 @@ fn forms_that_stay_rejected_with_view_source() {
     }
 }
 
-/// DDL も明示 Tx も無い自動コミットでも、matview 元の `UPDATE ... FROM`・列別名つきビュー元の `DELETE ... USING` は
-/// 固定文言の `0A000` で拒否される（Tx 固有ではない拒否）。
+/// DDL も明示 Tx も無い自動コミットでも、列別名つきビュー元の `DELETE ... USING` は固定文言の `0A000` で拒否される
+/// （Tx 固有ではない拒否）。matview 元は #4372 で受理した（`sql4372_matview_source_dml`）。
 // tracked: #3534
 #[test]
-fn matview_and_aliased_view_sources_are_rejected_in_autocommit_too() {
-    let cases: &[(&str, &str, &str)] = &[
-        (
-            "matview",
-            "CREATE MATERIALIZED VIEW v AS SELECT id, body FROM u",
-            UPD,
-        ),
-        (
-            "aliased-view",
-            "CREATE VIEW v (id, body) AS SELECT id, body FROM u",
-            "DELETE FROM t USING v WHERE t.id = v.id",
-        ),
-    ];
-    for (label, view, sql) in cases {
-        let (core, _g) = new_core(&format!("sql3971-auto-rej-{label}"));
-        seed(&core);
-        let mut s = ddl_session();
-        auto_ok(&core, "alice", &mut s, view);
-        let got = auto(&core, "alice", &mut s, sql);
-        assert!(got.starts_with("ERR 0A000"), "{label}: {got}");
-        for needle in ["alice", "bob", "carol"] {
-            assert!(!got.contains(needle), "{label}: {got}");
-        }
-        let dump = auto(&core, "alice", &mut s, READ_T);
-        assert!(!dump.contains("ua"), "{label}: {dump}");
+fn aliased_view_source_is_rejected_in_autocommit_too() {
+    let (core, _g) = new_core("sql3971-auto-rej-aliased-view");
+    seed(&core);
+    let mut s = ddl_session();
+    auto_ok(
+        &core,
+        "alice",
+        &mut s,
+        "CREATE VIEW v (id, body) AS SELECT id, body FROM u",
+    );
+    let got = auto(
+        &core,
+        "alice",
+        &mut s,
+        "DELETE FROM t USING v WHERE t.id = v.id",
+    );
+    assert!(got.starts_with("ERR 0A000"), "{got}");
+    for needle in ["alice", "bob", "carol"] {
+        assert!(!got.contains(needle), "{got}");
     }
+    let dump = auto(&core, "alice", &mut s, READ_T);
+    assert!(!dump.contains("ua"), "{dump}");
 }
 
 #[test]

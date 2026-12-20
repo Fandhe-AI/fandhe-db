@@ -167,6 +167,7 @@ fn plan(keys: Vec<EquiKey>, update: Option<JoinedUpdateSet>) -> JoinedDmlPlan {
             returning_columns: Vec::new(),
             include_pseudo_id: false,
             fold: None,
+            matview: None,
         },
         keys,
         residual: None,
@@ -1089,6 +1090,7 @@ fn update_from_assigns_time_timestamptz_interval_bpchar_and_array_source_columns
             returning_columns: Vec::new(),
             include_pseudo_id: false,
             fold: None,
+            matview: None,
         },
         keys: vec![EquiKey {
             target_column: Some(1),

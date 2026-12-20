@@ -250,6 +250,13 @@ pub(crate) fn value_to_cell(value: Value, ty: &ColumnType) -> Result<Cell, SqlSu
     }
 }
 
+/// matview を結合 DML・`MERGE` の元にするときの合成スキーマ（Issue #4372）。定義の列だけを持ち、疑似列 `id` を
+/// 持たない採番方式（実列 `id` があるときだけ `id` が解決する）。
+pub(crate) fn source_schema(read: &ValidatedMaterializedViewRead) -> crate::catalog::TableSchema {
+    crate::catalog::TableSchema::new(read.name.as_str(), read.columns.clone())
+        .with_row_identity(crate::catalog::RowIdentity::Allocated)
+}
+
 /// 葉の読み取り（`FROM <matview>`）の結果列メタ。実体の列定義から作るだけで、実体の有無は
 /// 判定しない（Describe は本体を実行しない契約）。
 pub(crate) fn describe_columns(read: &ValidatedMaterializedViewRead) -> Vec<ColumnMeta> {

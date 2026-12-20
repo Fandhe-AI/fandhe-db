@@ -239,7 +239,7 @@ spec 本文は転記せず、ID のポインタのみを記す（`.claude/rules/
 
 ### 実行する形と対象外（固定文言の `0A000`）
 
-- 実行する形: 対象は実表（自テナントの「所有かつ可視」の行だけ）。元は実表・単純形ビュー・部分クエリ。WHEN 句は MATCHED だけ（UPDATE・DELETE・DO NOTHING。`AND` 条件の有無を問わず複数可）。autocommit は暗黙 Tx、明示 Tx は共有 write txn の上で実行する。生成列・行トリガ・制約は既存の書き込み経路を通る
+- 実行する形: 対象は実表（自テナントの「所有かつ可視」の行だけ）。元は実表・単純形ビュー・matview（Issue #4372。autocommit と DDL なしの Tx のみ。実体を部分クエリの元と同じ経路で実体化する。DDL 済みの Tx と `EXPLAIN MERGE` は固定文言の `0A000`。方式は `update-from-delete-using.md`）・部分クエリ。WHEN 句は MATCHED だけ（UPDATE・DELETE・DO NOTHING。`AND` 条件の有無を問わず複数可）。autocommit は暗黙 Tx、明示 Tx は共有 write txn の上で実行する。生成列・行トリガ・制約は既存の書き込み経路を通る
 - 対象外の形は writer の取得・台帳・行に触れる前（または write txn 内の事前判定。行は書かない）に固定文言で文全体を拒否する。受け皿は、その形を担当する open の兄弟 Issue
 
 | 形 | 受け皿 | 判定の位置 |

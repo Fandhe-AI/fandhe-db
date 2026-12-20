@@ -101,7 +101,7 @@ fn views_created_in_the_same_tx_match_the_oracle() {
 const VIEW_GATE: &str = "0A000: not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
 const SIMPLE_ONLY: &str = "0A000: feature not supported: MERGE supports only simple views without column aliases as the USING source";
 
-// tracked: #3534
+// tracked: #3533, #3534
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_stay_fixed_in_every_entry() {
@@ -110,9 +110,10 @@ fn closed_forms_stay_fixed_in_every_entry() {
             "MERGE INTO t USING vv ON t.id = vv.id WHEN MATCHED THEN DELETE",
             SIMPLE_ONLY,
         ),
+        // matview 元は autocommit・DDL なしの Tx で受理（#4372）。DDL 済みの Tx は Tx 固有の拒否（受け皿 #3533）。
         (
             "MERGE INTO t USING mv ON t.id = mv.id WHEN MATCHED THEN DELETE",
-            SIMPLE_ONLY,
+            VIEW_GATE,
         ),
         (
             "MERGE INTO vw USING vw AS s ON vw.id = s.id WHEN MATCHED THEN DELETE",
@@ -127,11 +128,10 @@ fn closed_forms_stay_fixed_in_every_entry() {
             assert!(!a.contains("alice") && !a.contains("extra"), "{a}");
         }
     }
-    // 列別名・評価後射影形・matview の拒否はオラクルと同じ。
-    for sql in [cases[0].0, cases[1].0] {
-        let b = observe(&p.b, Entry::Simple, &[], &[], sql);
-        assert_eq!(observe(&p.a, Entry::Simple, &p.ddls, &[], sql), b);
-    }
+    // 列別名・評価後射影形の拒否はオラクルと同じ（matview 元はオラクルが受理するため比べない）。
+    let sql = cases[0].0;
+    let b = observe(&p.b, Entry::Simple, &[], &[], sql);
+    assert_eq!(observe(&p.a, Entry::Simple, &p.ddls, &[], sql), b);
 }
 
 const NV: &str = "CREATE VIEW nv AS SELECT id, body FROM u";

@@ -80,6 +80,10 @@ pub(crate) struct JoinedDmlSource {
     /// 畳み込み列から合成したスキーマ（疑似列 `id` を持たない採番方式）で、`columns`・
     /// `returning_columns`・[`EquiKey::source_column`] はその添字系列を指す。
     pub(crate) fold: Option<Box<FoldedSource>>,
+    /// source が matview の葉のとき、その読み取り入力（Issue #4372）。`Some` のとき [`Self::schema`] は
+    /// matview の定義の列から合成したスキーマ（疑似列 `id` なしの採番方式）で、行は呼び出し元が実体化して
+    /// [`JoinedProbe::new_with_rows`] へ渡す。走査経路（[`source_bound_scan`]）は `0A000` で拒否する。
+    pub(crate) matview: Option<crate::sql::allowlist::ValidatedMaterializedViewRead>,
 }
 
 /// source 側の畳み込み入力（Issue #3294）。結合実行器（`sql::join`。SQL-28 の契約・RLS-10 の独立適用）へ
@@ -414,6 +418,12 @@ pub(crate) fn source_bound_scan(
     udfs: &UdfRegistry,
     limits: &JoinLimits,
 ) -> Result<crate::sql::parser::BoundScan, SqlSurfaceError> {
+    // matview の元は実表の走査では読めない（呼び出し元が実体化する）。黙って別の表を引かないよう拒否する。
+    if plan.source.matview.is_some() {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "UPDATE ... FROM / DELETE ... USING with a materialized view source is not supported here",
+        ));
+    }
     let schema = &plan.source.schema;
     let columns = plan.scan_columns();
     let id_needed = plan.source_id_in_cells();

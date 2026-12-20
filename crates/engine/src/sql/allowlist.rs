@@ -4385,6 +4385,9 @@ pub(crate) enum DmlFromSource {
     /// 単純形ビュー（列別名なし）。読み取りは基底表をセッションの `PolicyContext` で走査し、
     /// ビュー定義の述語を source 側述語の先頭へ畳み込む。
     View(DmlFromViewSource),
+    /// matview（TABLE-42。Issue #4372）。読み取りは実行者の文脈に完全一致する実体の行を呼び出し元が
+    /// 実体化して元にする。スキーマは定義の列から合成し、疑似列 `id` を持たない。
+    Matview(ValidatedMaterializedViewRead),
 }
 
 /// [`DmlFromSource::View`] の中身（`sql::view::Resolved::View` のうち本機能が使う部分）。
@@ -24522,6 +24525,19 @@ fn resolve_dml_from_relations(
     for r in others {
         sources.push(match crate::sql::view::resolve_from(lookup, r.table())? {
             crate::sql::view::Resolved::Table => DmlFromSource::Table,
+            // matview の葉だけを元にする。他の評価後射影形ビュー（集計・LIMIT・JOIN 本文）は下で拒否する。
+            crate::sql::view::Resolved::Buffered { body, .. }
+                if matches!(*body, Statement::MaterializedView(_)) =>
+            {
+                match *body {
+                    Statement::MaterializedView(read) => DmlFromSource::Matview(read),
+                    _ => {
+                        return Err(SqlSurfaceError::Internal {
+                            detail: "internal error".to_string(),
+                        })
+                    }
+                }
+            }
             crate::sql::view::Resolved::View {
                 base_table,
                 view_predicates,
@@ -24543,7 +24559,7 @@ fn resolve_dml_from_relations(
     Ok(sources)
 }
 
-/// FROM／USING が 2 表以上（JOIN 連鎖を含む。Issue #3294 の畳み込み source）のとき、ビューの relation を
+/// FROM／USING が 2 表以上（JOIN 連鎖を含む。Issue #3294 の畳み込み source）のとき、ビュー・matview の relation を
 /// `0A000` で拒否する。畳み込み source は合成 JOIN 文を実表名で評価するため、ビュー定義の述語・公開列の
 /// 制限を適用できず、通すとビューの絞り込みを黙って外す（fail-open）ことになる。単一表 source のビューだけが
 /// Issue #3292 の対象。
@@ -24551,6 +24567,15 @@ fn reject_view_in_multi_source(sources: &[DmlFromSource]) -> Result<(), SqlSurfa
     if sources.len() > 1 && sources.iter().any(|s| matches!(s, DmlFromSource::View(_))) {
         return Err(SqlSurfaceError::feature_not_supported(
             "UPDATE ... FROM / DELETE ... USING does not support a view in a multi-relation FROM / USING",
+        ));
+    }
+    if sources.len() > 1
+        && sources
+            .iter()
+            .any(|s| matches!(s, DmlFromSource::Matview(_)))
+    {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "UPDATE ... FROM / DELETE ... USING does not support a materialized view in a multi-relation FROM / USING",
         ));
     }
     Ok(())

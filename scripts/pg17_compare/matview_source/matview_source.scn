@@ -1,0 +1,97 @@
+# matview を FROM／USING／MERGE の USING の元にする結合 DML（Issue #4372）。各ケースは BEGIN／ROLLBACK で独立させる。
+# 実体の行は REFRESH 時点で固定される（基表の後の変更は REFRESH まで元に現れない）。
+Q CREATE TABLE t (id int PRIMARY KEY, k text, x int)
+Q CREATE TABLE u (id int PRIMARY KEY, k text, w int)
+Q INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30), (4, NULL, 40)
+Q INSERT INTO u VALUES (1, 'a', 100), (2, 'b', 200), (3, 'a', 300), (4, NULL, 400), (5, 'z', 500)
+Q CREATE MATERIALIZED VIEW mv AS SELECT id, k, w FROM u
+Q CREATE MATERIALIZED VIEW mv_nodata AS SELECT id, k, w FROM u WITH NO DATA
+Q BEGIN
+Q UPDATE t SET x = mv.w FROM mv WHERE t.id = mv.id
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = m.w FROM mv AS m WHERE t.id = m.id
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = mv.w FROM mv WHERE t.id = mv.id AND mv.w > 150
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = 0 FROM mv WHERE t.x < mv.w AND t.k = mv.k
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING mv WHERE t.k = mv.k OR t.x = mv.w
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING mv WHERE t.id = mv.id AND mv.k = 'a'
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = 0 FROM mv WHERE t.k = mv.k
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = mv.w FROM mv WHERE t.id = mv.id RETURNING t.id, t.x, mv.k
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING mv WHERE t.id = mv.id AND mv.w >= 200 RETURNING t.id, mv.w
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = mv.w FROM mv_nodata AS mv WHERE t.id = mv.id
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q DELETE FROM t USING mv_nodata WHERE t.id = mv_nodata.id
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q MERGE INTO t USING mv ON t.id = mv.id WHEN MATCHED THEN UPDATE SET x = mv.w WHEN NOT MATCHED THEN INSERT (id, k, x) VALUES (mv.id, mv.k, mv.w)
+Q SELECT id, k, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q MERGE INTO t USING mv AS m ON t.id = m.id AND m.w > 150 WHEN MATCHED THEN UPDATE SET x = m.w WHEN NOT MATCHED THEN INSERT (id, k, x) VALUES (m.id, m.k, m.w)
+Q SELECT id, k, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q MERGE INTO t USING mv ON t.id = mv.id WHEN MATCHED AND mv.w > 150 THEN DELETE WHEN MATCHED THEN UPDATE SET x = -1
+Q SELECT id, k, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q MERGE INTO t USING mv ON t.id = mv.id WHEN NOT MATCHED AND mv.w < 450 THEN INSERT (id, k, x) VALUES (mv.id, mv.k, mv.w)
+Q SELECT id, k, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q MERGE INTO t USING mv ON t.id = mv.id WHEN MATCHED THEN UPDATE SET x = mv.w WHEN NOT MATCHED THEN INSERT (id, k, x) VALUES (mv.id, mv.k, mv.w) RETURNING merge_action(), t.id, t.x
+Q ROLLBACK
+Q BEGIN
+Q MERGE INTO t USING mv ON t.k = mv.k WHEN MATCHED THEN UPDATE SET x = 0
+Q SELECT id, k, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q MERGE INTO t USING mv_nodata ON t.id = mv_nodata.id WHEN MATCHED THEN DELETE
+Q SELECT id, k, x FROM t ORDER BY id
+Q ROLLBACK
+Q CREATE MATERIALIZED VIEW mvt AS SELECT id, x FROM t
+Q BEGIN
+Q UPDATE t SET x = mvt.x + 1 FROM mvt WHERE t.id = mvt.id
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q UPDATE t SET x = 999 WHERE id = 1
+Q DELETE FROM t USING mvt WHERE t.id = mvt.id AND mvt.x = 10
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q UPDATE u SET w = 111 WHERE id = 1
+Q BEGIN
+Q UPDATE t SET x = mv.w FROM mv WHERE t.id = mv.id AND t.id = 1
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK
+Q REFRESH MATERIALIZED VIEW mv
+Q BEGIN
+Q UPDATE t SET x = mv.w FROM mv WHERE t.id = mv.id AND t.id = 1
+Q SELECT id, x FROM t ORDER BY id
+Q ROLLBACK

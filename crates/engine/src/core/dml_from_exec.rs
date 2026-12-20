@@ -80,10 +80,12 @@ fn dml_from_schema_names(
             .min(crate::sql::relation::MAX_TABLE_REFS),
     );
     names.push(target.to_string());
+    // matview の元はカタログの表ではないため引き当てない（スキーマは定義の列から合成する）。
     names.extend(
         others
             .iter()
             .enumerate()
+            .filter(|(i, _)| !matches!(sources.get(*i), Some(DmlFromSource::Matview(_))))
             .map(|(i, r)| physical_source_name(sources, i, r)),
     );
     names
@@ -136,6 +138,10 @@ fn assemble_dml_from_schemas(
     let mut other_schemas =
         Vec::with_capacity(others.len().min(crate::sql::relation::MAX_TABLE_REFS));
     for (i, r) in others.iter().enumerate() {
+        if let Some(DmlFromSource::Matview(read)) = sources.get(i) {
+            other_schemas.push(crate::sql::matview::source_schema(read));
+            continue;
+        }
         other_schemas.push(
             schemas
                 .get(&physical_source_name(sources, i, r))
@@ -496,8 +502,15 @@ fn apply_view_source(
     udfs: &UdfRegistry,
     source_dummy: &[bool],
 ) -> Result<(), SqlSurfaceError> {
-    let Some(DmlFromSource::View(view)) = sources.first() else {
-        return Ok(());
+    let view = match sources.first() {
+        Some(DmlFromSource::View(view)) => view,
+        // matview の元: 読み取り入力を計画に載せる。述語は合成スキーマに対して計画段で検証済みで、実行は
+        // 実体化した行に同じ述語を適用する（黙って捨てない）。
+        Some(DmlFromSource::Matview(read)) => {
+            plan.source.matview = Some(read.clone());
+            return Ok(());
+        }
+        Some(DmlFromSource::Table) | None => return Ok(()),
     };
     // Describe では `$n` 由来のダミー値の葉の値検証を省く（実行・Bind は空で全て検証。Issue #3297）。
     let dummy =

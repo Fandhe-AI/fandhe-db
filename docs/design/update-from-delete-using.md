@@ -139,7 +139,8 @@ SQL の入口を結合実行器（`execute_joined_dml_in`）へ結線した。�
 | -- | ---- | ---- |
 | FROM／USING 側が単純形ビュー（列別名なし） | 受理 | 基底表 1 つと述語へ畳み込める（集合演算枝のビュー展開と同じ前例） |
 | FROM／USING 側が列別名つきビュー | `0A000` | 公開名から物理名への書き換えが未対応 |
-| FROM／USING 側が評価後射影形ビュー（集計・LIMIT・JOIN 本文・matview） | `0A000` | インライン展開できない |
+| FROM／USING 側が matview（単独の 1 relation） | 受理（Issue #4372。下の節） | 実体の行を呼び出し元が実体化して元にする |
+| FROM／USING 側が評価後射影形ビュー（集計・LIMIT・JOIN 本文） | `0A000` | インライン展開できない |
 | target がビュー | `0A000` | 更新可能ビューは別の穴 |
 | 一時表だけ（target・source とも一時表） | 受理 | 一時コアが自分の一時 DB の write txn で実行する |
 | 一時表だけの形に `USING OPERATION_ID` | `0A000` | 一時表の書き込みは台帳の対象外。黙って捨てず拒否する |
@@ -258,3 +259,15 @@ SQL-53 (b)・RLS-10・RECOVER-10・RECOVER-11・SQL-28 のポインタ。依存�
 - PG17 照合（`scripts/pg17_compare/dml_from_not_subquery_using/negation.scn`、PG 17.11）: 変わる行集合・件数は `sql53_dml_from_using_negation.rs` が同じ期待値で固定する。
 - PG17 と異なる拒否（fail-closed。`intentional:`）: 非 BOOLEAN 列への `IS TRUE` は `22000`（PG は `42804`）。BOOLEAN 列同士の `<>`・`NOT (a = b)` は順序比較が無いため `22000`（PG は受理。受け皿 #3534）。
 - 未対応（従来どおりの拒否。受け皿 #3534）: WHERE の副問い合わせ、source の `JOIN USING`／`NATURAL`・カンマ後の明示 JOIN、`SET (a, b) = (SELECT ...)`。
+
+## matview を元にする形（Issue #4372。SQL-53 (b)・SQL-79・SQL-80・TABLE-42・RLS-10・RECOVER-10/11・SQL-28 のポインタ。親 #3534）
+
+- **範囲**: `UPDATE ... FROM <matview>`・`DELETE ... USING <matview>`（単独の 1 relation・別名可）と `MERGE ... USING <matview>` を、autocommit と DDL なしの明示 Tx で受理する。DDL 済みの Tx は固定文言の `0A000`（受け皿 #3533）。
+- **方式**: 構文段が `DmlFromSource::Matview`（`MERGE` は `MergeBindSchemas::source_matview`）を決め、スキーマは matview の定義の列から合成する（疑似列 `id` なしの採番方式。実列 `id` があるときだけ解決する）。行は実行器が実行者の文脈（`PolicyContext`）に完全一致する実体から実体化し、`JoinedProbe::new_with_rows` へ渡す（`MERGE` の部分クエリの元と同じ経路）。実体の読み取りは `sql::matview::execute_read`。`materialization_contexts_for` と文脈の完全一致は変えない。
+- **元側だけの述語**: 走査へ押し下げず、実体化した行へ `view_buffered::apply_outer`（`SELECT ... FROM <matview> WHERE ...` と同じ評価器）で適用する。黙って捨てない。`MERGE` は ON のキーと残余で評価する。
+- **実行の順序（書き込みの前に完結）**: 台帳の事前照合 → matview 定義の列の照合（不在 `42P01`・束縛後の変更 `22023`）→ 実体の読み取り（実体が無い・実行者の文脈が実体化対象外・`WITH NO DATA` はいずれも同じ `55000`）→ 述語 → 上限（`54000`）。
+- **拒否（固定文言の `0A000`）**: FROM／USING が 2 relation 以上で matview を含む形（畳み込み source の合成 JOIN が実表のスキーマ写像しか持たない。受け皿 #3534）・`EXPLAIN`／`EXPLAIN ANALYZE`／`EXPLAIN VERBOSE` の matview 元（走査の分類を示せない。受け皿 #3534）・DDL 済みの Tx（受け皿 #3533）・列別名つきビュー・評価後射影形ビュー・ビュー経由の matview（`42P01`）・一時表を対象にする混在。
+- **権限**: トークン走査の読み取りゲートが matview 自身の SELECT を判定する（`42501`。結合テストで固定）。
+- **PG17 照合**（`postgres:17.11`。`scripts/pg17_compare/matview_source/matview_source.scn`。全件一致）: 受理形は `UPDATE`／`DELETE`（別名あり・なし・元側述語・非等値・`OR` の残余・多重一致・`RETURNING`）、`WITH NO DATA`（`55000`）、`MERGE`（MATCHED の UPDATE／DELETE・NOT MATCHED の INSERT・`RETURNING merge_action()`・多重一致の `21000`・主キー衝突の `23505`）、REFRESH 前の古い行と REFRESH 後の行、自己参照。
+- **PG17 と異なる拒否**（`matview_source_unsupported.scn`。PG17 は受理し本実装は `0A000`）: 2 relation 以上・`EXPLAIN` 系・DDL 済みの Tx。いずれも fail-closed で受け皿は上記。
+- **テスト**: `sql_t40_up/sql4372_matview_source_dml.rs`（PG17 の絶対値・autocommit と明示 Tx の一致・拡張クエリ・台帳・上限・権限・拒否）、`table_rls/table4372_matview_source_cross_tenant.rs`（alice・bob・carol の越境）。

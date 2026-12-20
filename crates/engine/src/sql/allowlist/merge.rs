@@ -579,6 +579,9 @@ pub(crate) fn validate_merge_tokens_with_limits(
                 crate::sql::view::Resolved::View {
                     column_map: None, ..
                 } => {}
+                // matview の葉は元にできる（Issue #4372）。実体化は実行段が行う。他の評価後射影形ビューは拒否する。
+                crate::sql::view::Resolved::Buffered { body, .. }
+                    if matches!(*body, Statement::MaterializedView(_)) => {}
                 crate::sql::view::Resolved::View { .. }
                 | crate::sql::view::Resolved::Buffered { .. } => {
                     return Err(SqlSurfaceError::feature_not_supported(

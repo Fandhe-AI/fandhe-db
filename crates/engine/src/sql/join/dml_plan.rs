@@ -506,6 +506,7 @@ fn build_source(
         returning_columns,
         include_pseudo_id,
         fold: None,
+        matview: None,
     })
 }
 
@@ -572,6 +573,7 @@ fn build_folded_source(
         returning_columns,
         include_pseudo_id: false,
         fold: Some(Box::new(FoldedSource { join, cols, real })),
+        matview: None,
     })
 }
 

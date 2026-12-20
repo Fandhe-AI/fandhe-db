@@ -33,6 +33,7 @@ fn plan(keys: Vec<EquiKey>) -> JoinedDmlPlan {
             returning_columns: Vec::new(),
             include_pseudo_id: false,
             fold: None,
+            matview: None,
         },
         keys,
         residual: None,

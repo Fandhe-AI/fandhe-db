@@ -144,6 +144,7 @@ mod table42_matview_recreate_pending_cleanup;
 mod table42_matview_session_settings;
 mod table42_matview_unique_cross_tenant;
 mod table42_refresh_materialized_view;
+mod table4372_matview_source_cross_tenant;
 mod table43_view_check_option;
 mod table43_view_insert;
 mod table43_view_updatability;
