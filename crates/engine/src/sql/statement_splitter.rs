@@ -1050,6 +1050,8 @@ pub enum MultiStatementPlan {
 /// トランザクション外で書き込みが最後以外にある場合だけ。未知の先頭語は
 /// [`StatementEffect::Write`] なので、この分岐へ振り分けられたうえで `Active` の
 /// 許可リストにより拒否される（autocommit で素通りする経路は生まれない）。
+///
+/// `SET CONSTRAINTS` を含む 2 文以上のメッセージは、書き込みの位置によらず `ImplicitTransaction`。
 pub fn plan_multi_statement(
     stmts: &[&str],
     session_in_txn: bool,
@@ -1074,10 +1076,22 @@ pub fn plan_multi_statement(
         return Ok(MultiStatementPlan::Sequential);
     }
     match check_write_placement(stmts, false) {
+        // `SET CONSTRAINTS` を含む複数文メッセージは、書き込みの位置によらず暗黙トランザクションにする
+        // （効果をメッセージの終わりまで保ち、トランザクション外の警告 `25P01` を出さない。TABLE-17）。
+        Ok(()) if stmts.len() >= 2 && stmts.iter().any(|s| is_set_constraints_statement(s)) => {
+            Ok(MultiStatementPlan::ImplicitTransaction)
+        }
         Ok(()) => Ok(MultiStatementPlan::Sequential),
         Err(MultiStatementError::WriteNotLast) => Ok(MultiStatementPlan::ImplicitTransaction),
         Err(other) => Err(other),
     }
+}
+
+/// 1 文が `SET CONSTRAINTS` か。字句解析に失敗する文は `false`（実行時に同じ拒否になる）。
+fn is_set_constraints_statement(stmt: &str) -> bool {
+    tokenize(stmt)
+        .map(|tokens| crate::sql::set_constraints::is_set_constraints_head(&tokens))
+        .unwrap_or(false)
 }
 
 /// 1 文が `DISCARD ALL`（末尾 `;` 可）か。字句解析に失敗する文は `false`（実行されても拒否される）。
@@ -1528,6 +1542,33 @@ mod tests {
             plan_multi_statement(&["VACUUM t", "SELECT 1"], false),
             Ok(MultiStatementPlan::ImplicitTransaction)
         );
+        // `SET CONSTRAINTS` を含む 2 文以上のメッセージは、書き込みが最後だけでも暗黙トランザクション。
+        // 1 文だけなら従来どおり（トランザクション外の警告つきで効果なし）。制御文・トランザクション中は既存の配置検査。
+        let sc = "SET CONSTRAINTS ALL DEFERRED";
+        assert_eq!(
+            plan_multi_statement(&[sc, "SELECT 1"], false),
+            Ok(MultiStatementPlan::ImplicitTransaction)
+        );
+        assert_eq!(
+            plan_multi_statement(&["SELECT 1", sc], false),
+            Ok(MultiStatementPlan::ImplicitTransaction)
+        );
+        assert_eq!(
+            plan_multi_statement(&[sc, ins], false),
+            Ok(MultiStatementPlan::ImplicitTransaction)
+        );
+        assert_eq!(
+            plan_multi_statement(&[sc], false),
+            Ok(MultiStatementPlan::Sequential)
+        );
+        assert_eq!(
+            plan_multi_statement(&[sc, "SELECT 1"], true),
+            Ok(MultiStatementPlan::Sequential)
+        );
+        assert_eq!(
+            plan_multi_statement(&["BEGIN", sc, ins, "COMMIT"], false),
+            Ok(MultiStatementPlan::Sequential)
+        );
         // セッションがトランザクション中、または制御文を含むなら既存の配置検査。
         assert_eq!(
             plan_multi_statement(&[ins, ins2], true),
@@ -1761,6 +1802,11 @@ mod tests {
         );
         assert_eq!(
             classify_statement("SET search_mode = 'recall'"),
+            StatementEffect::SessionLocal
+        );
+        // Issue #4242: `SET CONSTRAINTS` はセッション限定（Tx の指定を変えるだけで永続状態へ書かない）。
+        assert_eq!(
+            classify_statement("SET CONSTRAINTS ALL DEFERRED"),
             StatementEffect::SessionLocal
         );
         // Issue #3336: `MOVE` は位置だけを動かすため `ReadOnly`。

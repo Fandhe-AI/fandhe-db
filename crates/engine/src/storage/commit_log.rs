@@ -470,6 +470,9 @@ struct FrameState {
     /// `ALTER SEQUENCE ... RESTART` した SEQUENCE の Tx 専用カーソル（Issue #3702）。足跡の上限・競合判定とは
     /// 無関係で、`check_overflow` も捨てない。
     restarts: txn_sequence::SequenceRestarts,
+    /// `SET CONSTRAINTS` の指定の写し（文単位の FK 検査が読む。権威は `ActiveTxn`。Issue #4242）。
+    /// 足跡とは無関係で、`ROLLBACK TO` は `ActiveTxn` 側から押し直す。
+    constraint_modes: Option<crate::constraint::ConstraintModes>,
 }
 
 pub(crate) struct Frame {
@@ -790,6 +793,26 @@ pub(crate) fn rollback_footprint_to(write_txn: &redb::WriteTransaction, mark: Fo
 // （`catalog::sequence`）はすべて `&redb::WriteTransaction` を受け取るため、frame なら引数を足さずに全入口へ効き、
 // ROLLBACK・失敗・期限切れ・接続断では frame ごと消える。frame が無い write txn（一時ストレージ・テスト fixture）では
 // RESTART を記録できず、呼び出し元が固定文言で拒否する（fail-closed）。
+
+/// `SET CONSTRAINTS` の指定の写しを置く（frame が無い write txn では何もしない＝宣言どおりの検査になる）。
+pub(crate) fn set_constraint_modes(
+    write_txn: &redb::WriteTransaction,
+    modes: &crate::constraint::ConstraintModes,
+) {
+    if let Some(frame) = frame_for(write_txn) {
+        frame.lock().constraint_modes = Some(modes.clone());
+    }
+}
+
+/// 写しがあれば `f` を適用する。frame・写しが無ければ `None`（呼び出し元は宣言どおりに倒す）。
+pub(crate) fn with_constraint_modes<R>(
+    write_txn: &redb::WriteTransaction,
+    f: impl FnOnce(&crate::constraint::ConstraintModes) -> R,
+) -> Option<R> {
+    let frame = frame_for(write_txn)?;
+    let st = frame.lock();
+    st.constraint_modes.as_ref().map(f)
+}
 
 /// 進行中の write txn が Tx 専用カーソルを持てるか（frame があるか）。
 pub(crate) fn sequence_restarts_available(write_txn: &redb::WriteTransaction) -> bool {

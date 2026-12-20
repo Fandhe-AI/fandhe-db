@@ -697,8 +697,8 @@ impl<'a> WriteTarget<'a> {
     /// （`constraint::FkCheckMode`。TABLE-17・TASK-205、Issue #1077）。
     /// `Autocommit`（1 文＝1 トランザクション）は `INITIALLY DEFERRED` の
     /// 宣言でも必ず文単位で検査する（`All`）。`InTxn`（明示トランザクション。
-    /// 全書き込み経路）は
-    /// `INITIALLY DEFERRED` の FK を文単位検査から除外し
+    /// 全書き込み経路）は実効モードが遅延の FK
+    /// （宣言が `INITIALLY DEFERRED`、または `SET CONSTRAINTS` で切り替えたもの）を文単位検査から除外し
     /// （`ImmediateOnly`）、COMMIT 時
     /// （`constraint::enforce_deferred_foreign_keys_in_txn`）へ先送りする。
     fn fk_check_mode(&self) -> crate::constraint::FkCheckMode {

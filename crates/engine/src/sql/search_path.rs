@@ -101,7 +101,7 @@ fn is_plain_name(s: &str) -> bool {
 }
 
 /// 特別扱いする SCHEMA 名（`public` と組み込み）を ASCII 大小無視で照合し小文字へ正規化する。
-fn normalize_name(name: &str) -> String {
+pub(crate) fn normalize_name(name: &str) -> String {
     for special in [PUBLIC, "pg_catalog", "information_schema", "pg_temp"] {
         if name.eq_ignore_ascii_case(special) {
             return special.to_string();
@@ -1092,7 +1092,7 @@ fn resolve_creation_name(
 /// だけから展開し（D6）、未設定なら `None`（飛ばす）。[`creation_target`] と
 /// [`resolve_schema_functions`] が共有し、未修飾の作成先と `current_schema()` が別の展開規則で
 /// ずれないようにする。
-fn expand_elem(session: &SessionState, elem: &SearchPathElem) -> Option<String> {
+pub(crate) fn expand_elem(session: &SessionState, elem: &SearchPathElem) -> Option<String> {
     match elem {
         SearchPathElem::User => session.session_user().map(normalize_name),
         SearchPathElem::Name(n) => Some(n.clone()),
