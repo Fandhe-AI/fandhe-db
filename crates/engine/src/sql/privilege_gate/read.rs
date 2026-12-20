@@ -148,6 +148,7 @@ pub(crate) fn classify(parsed: &ParsedSql) -> ReadRequirement {
         | ParsedSql::DropRole(_)
         | ParsedSql::AlterRole(_)
         | ParsedSql::SetRole(_)
+        | ParsedSql::DiscardAll
         | ParsedSql::Do(_)
         | ParsedSql::CreateSchema(_)
         | ParsedSql::DropSchema(_)

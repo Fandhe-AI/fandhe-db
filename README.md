@@ -1034,9 +1034,25 @@ Ed25519 のみです）。受理される構成で `enable` を選んだ場合�
 
 - どれかが失敗した接続、または初期化を保証できない状態（初期化の手段が無い状態・成否を確かめられない状態）が
   残りうる接続は、再利用せず破棄してください
-- `DISCARD ALL`（#3545）が入るまでは、利用者を切り替えるときに接続を破棄する運用を既定（安全側）にしてください
+- 上の手順の代わりに、`DISCARD ALL` 1 文をリセット文にできます（下記）
 - 本 DB は現時点で `RESET ALL`・`DEALLOCATE ALL` を `42601` で拒否します
   （これらをリセット文にしている既定のプーラー設定はそのままでは通りません）
+
+#### `DISCARD ALL` をリセット文にする条件（Issue #3545）
+
+`DISCARD ALL` は、持ち越したカーソル・名前付きの準備済み文・`SET ROLE` で切り替えたロール・`SET` した設定
+（`search_path`・TimeZone・`row_security`・`statement_timeout`・`hnsw.*`・`search_mode`・`SET SESSION CHARACTERISTICS`）・
+一時表・`currval`／`lastval`・セッション内で作った UDF をまとめて初期化し、完了タグは `DISCARD ALL` です。
+
+- Tx の外の単一文として送ってください（Tx の中・失敗済みの Tx・複数文の簡易クエリ・同じ Sync サイクルで先行する
+  Execute がある拡張クエリは拒否されます。プーラーは先に `ROLLBACK` を完了してください）
+- 完了タグ `DISCARD ALL` を確かめてから再利用し、失敗した接続は破棄してください
+- 初期化しないもの: 認証時に束縛した値（ロール・テナント・DDL 権限・各設定の起動時の値）、無名の準備済み文
+  （実行時に再検査されます）、カタログに保存された関数（永続オブジェクト）、ホストが登録した WASM UDF
+- `DISCARD PLANS`／`SEQUENCES`／`TEMP` の個別形は `0A000` で拒否します
+
+範囲・PG17 との差は `docs/design/discard-all.md`、試験は `crates/engine/tests/sql_named/sql_discard_all.rs` と
+`crates/wire-server/tests/wire_proto/wire27_discard_all.rs` を参照してください。
 
 手順の後に同じロールで接続し直した利用者から前のカーソルが見えないこと、および `CLOSE ALL` を欠くと見えることは
 `crates/wire-server/tests/wire_proto/wire27_with_hold_pooler_reset.rs` で固定しています。

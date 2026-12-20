@@ -2572,6 +2572,10 @@ pub enum ParsedSql {
     ///
     /// **BREAKING CHANGE**（Issue #1963）: `ParsedSql` への variant 追加。
     SetRole(crate::sql::allowlist::ValidatedSetRole),
+    /// `DISCARD ALL`（Issue #3545）。接続のセッション状態をまとめて初期化する（範囲は `docs/design/discard-all.md`）。
+    ///
+    /// **BREAKING CHANGE**（Issue #3545）: `ParsedSql` への variant 追加。
+    DiscardAll,
     /// `DO [LANGUAGE plpgsql] '<本体>'`（SQL-68、Issue #2228）。
     ///
     /// `ParsedSql::Statement` には載せない（DataModifyingCte・CreateTrigger と同じ理由。wire 側が
@@ -2827,6 +2831,7 @@ fn statement_clock_scope(
         | ParsedSql::DropRole(_)
         | ParsedSql::AlterRole(_)
         | ParsedSql::SetRole(_)
+        | ParsedSql::DiscardAll
         | ParsedSql::Do(_)
         | ParsedSql::Lock(_)
         | ParsedSql::CreateSchema(_)
@@ -2925,6 +2930,7 @@ fn insert_sequence_scope(
         | ParsedSql::DropRole(_)
         | ParsedSql::AlterRole(_)
         | ParsedSql::SetRole(_)
+        | ParsedSql::DiscardAll
         | ParsedSql::Do(_)
         | ParsedSql::Lock(_)
         | ParsedSql::CreateSchema(_)
@@ -3026,6 +3032,7 @@ fn insert_default_clock_scope(
         | ParsedSql::DropRole(_)
         | ParsedSql::AlterRole(_)
         | ParsedSql::SetRole(_)
+        | ParsedSql::DiscardAll
         | ParsedSql::Do(_)
         | ParsedSql::Lock(_)
         | ParsedSql::CreateSchema(_)
@@ -3405,7 +3412,9 @@ fn read_only_permits(parsed: &ParsedSql) -> bool {
                 | Statement::ShowHnswScanSetting(_)
         ),
         // SQL-39・Issue #1963: `SET ROLE`／`RESET ROLE` はセッション変数だけを変える（READ ONLY Tx でも可）。
-        ParsedSql::Cursor(_) | ParsedSql::Do(_) | ParsedSql::SetRole(_) => true,
+        ParsedSql::Cursor(_) | ParsedSql::Do(_) | ParsedSql::SetRole(_) | ParsedSql::DiscardAll => {
+            true
+        }
         ParsedSql::Partitioned(control) => !control.writes(),
         // Issue #2051: `EXPLAIN INSERT` は束縛だけで何も書かないため READ ONLY Tx でも許可する。
         ParsedSql::ExplainInsert(_) => true,
@@ -6114,6 +6123,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::DropRole(_)
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
+                    | crate::sql::SqlOutcome::DiscardAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6194,6 +6204,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::DropRole(_)
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
+                    | crate::sql::SqlOutcome::DiscardAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6271,6 +6282,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::DropRole(_)
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
+                    | crate::sql::SqlOutcome::DiscardAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6355,6 +6367,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::DropRole(_)
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
+                    | crate::sql::SqlOutcome::DiscardAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6458,6 +6471,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::DropRole(_)
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
+                    | crate::sql::SqlOutcome::DiscardAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -8802,6 +8816,7 @@ impl EngineCore {
                     | ParsedSql::DropRole(_)
                     | ParsedSql::AlterRole(_)
                     | ParsedSql::SetRole(_)
+                    | ParsedSql::DiscardAll
             )
         {
             return Ok(());
@@ -9796,6 +9811,11 @@ impl EngineCore {
             return Ok(ParsedSql::SetRole(
                 crate::sql::allowlist::reset_role_statement(),
             ));
+        }
+        // Issue #3545: `DISCARD ALL` は構造検証だけで束縛する（個別形は `0A000`、不正な形は `42601`）。
+        if crate::sql::allowlist::is_discard_statement(&tokens) {
+            crate::sql::allowlist::validate_discard_tokens(&tokens)?;
+            return Ok(ParsedSql::DiscardAll);
         }
         // SQL-68・Issue #2228: `DO` はカタログ照会なしの構造検証だけで束縛する。
         // SQL-40・Issue #1965: `GRANT`／`REVOKE` は構造検証だけで束縛する（カタログ照会は実行段。権限の無い
@@ -12892,6 +12912,12 @@ impl EngineCore {
             ParsedSql::Lock(_) => {
                 Err(crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction)
             }
+            // Issue #3545: 接続の準備済み文・held カーソルへ届かない入口では成功を装わず固定文言で拒否する。
+            ParsedSql::DiscardAll => Err(
+                crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
+                    "DISCARD ALL requires a connection session",
+                ),
+            ),
             // WIRE-15・TASK-218: カーソルは明示トランザクション内でのみ有効
             // （`sql::cursor` モジュールドキュメント参照）。トランザクション
             // 文脈を持たない本エントリポイントでは、`DECLARE` は「トランザク
@@ -13269,6 +13295,22 @@ impl EngineCore {
             .map(|o| self.scrub_outcome_with_names(ctx, names.as_ref(), o))
     }
 
+    /// `DISCARD ALL`（Idle の単一文。Issue #3545）。セッション状態を `discard_all_reset` で差し替え、
+    /// 続けて held カーソルを閉じる。差し替えの前に失敗しうる手順を済ませるため、失敗時は何も変わらない
+    /// （固定文言の `XX000`。詳細は返さない）。
+    fn execute_discard_all<'e>(
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        let internal = |_| crate::sql::allowlist::SqlSurfaceError::Internal {
+            detail: "DISCARD ALL failed".to_string(),
+        };
+        let next = session.discard_all_reset().map_err(internal)?;
+        *session = next;
+        txn.discard_all_cursors()?;
+        Ok(crate::sql::SqlOutcome::DiscardAll)
+    }
+
     /// [`Self::execute_parsed_in_session`] のトランザクション対応版（SQL-31・
     /// TASK-221）。`parsed` が `ParsedSql::Transaction` なら `txn` の状態機械を
     /// 直接遷移させる。それ以外は `txn.status()` に応じて分岐する:
@@ -13416,6 +13458,9 @@ impl EngineCore {
             // 持ち越したカーソルの操作と Tx 外の `DECLARE ... WITH HOLD` は held 登録簿を引く。
             TransactionStatus::Idle => match parsed {
                 ParsedSql::Cursor(stmt) => self.execute_cursor_outside_txn(ctx, session, txn, stmt),
+                _ if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) => {
+                    Self::execute_discard_all(session, txn)
+                }
                 _ => self.execute_parsed_in_session_inner(ctx, session, parsed),
             },
             TransactionStatus::Failed => Err(txn.take_failed_error()),
@@ -13436,6 +13481,12 @@ impl EngineCore {
                 {
                     txn.fail();
                     return Err(crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction);
+                }
+                // Issue #3545: `DISCARD ALL` はトランザクションブロック（明示・暗黙・Sync 区間）の中では実行しない。
+                // 状態は何も変えない（`DISCARD` 前のセッションを巻き戻しで復活させる経路を作らない）。
+                if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
+                    txn.fail();
+                    return Err(crate::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction);
                 }
                 if is_partitioned_write(parsed) {
                     txn.fail();
@@ -16079,7 +16130,8 @@ impl EngineCore {
             ParsedSql::CreateRole(_)
             | ParsedSql::DropRole(_)
             | ParsedSql::AlterRole(_)
-            | ParsedSql::SetRole(_) => Ok(None),
+            | ParsedSql::SetRole(_)
+            | ParsedSql::DiscardAll => Ok(None),
             // SQL-68・Issue #2228: `DO` は行を返さない（Describe は NoData）。
             ParsedSql::Do(_) | ParsedSql::Lock(_) => Ok(None),
             ParsedSql::CreateSchema(_) => Ok(None),

@@ -300,6 +300,16 @@ impl SessionTempCatalog {
         self.tables.contains_key(table)
     }
 
+    /// 全エントリを取り除く（`DISCARD ALL`。Issue #3545）。1 件でもあれば世代を進める（尽きたら 0 にして
+    /// 陳腐化側＝fail-closed に倒す。[`Self::remove`] と同じ）。OID の払い出し器は維持する（値を再利用しない）。
+    /// 呼び出し元は先に行ストアの実体を消しておく。
+    pub(crate) fn clear_all(&mut self) {
+        if !self.tables.is_empty() {
+            self.tables.clear();
+            self.epoch = next_catalog_epoch().unwrap_or(0);
+        }
+    }
+
     /// 一時表を取り除き、その識別子を返す（無ければ `None`）。呼び出し元（#1683 の DROP）は
     /// 返った識別子で行ストアの `drop_relation` を呼び、行領域を解放する。
     pub(crate) fn remove(&mut self, name: &str) -> Option<TempRelationId> {
