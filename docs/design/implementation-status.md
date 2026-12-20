@@ -4422,4 +4422,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: `DmlFromSource::Matview`・`JoinedDmlSource::matview`・`MergeBindSchemas::source_matview`。実行者の文脈の実体を実体化して `JoinedProbe::new_with_rows` へ渡す（`dml_join_exec::materialize_matview_source`・`merge_exec` の部分クエリ経路の再利用）。元側述語は実体化後に適用。
 - テスト: `sql_t40_up/sql4372_matview_source_dml.rs`・`table_rls/table4372_matview_source_cross_tenant.rs`。既存の `sql3971`・`sql3973`・`sql4050`・`sql4332` の matview の行を更新（DDL 済みの Tx の拒否は `tracked: #3533`）。照合は `scripts/pg17_compare/matview_source`（`.scn` 2 本）。
 - 対象外: DDL 済みの Tx の matview 元は #3533。2 relation 以上・`EXPLAIN` 系は #3534。列別名つき・評価後射影形ビュー元は対応しない。
-

@@ -146,11 +146,14 @@ const UPD: &str = "UPDATE t SET body = mv.body FROM mv WHERE t.id = mv.id";
 const DEL: &str = "DELETE FROM t USING mv WHERE t.id = mv.id";
 const MERGE: &str = "MERGE INTO t USING mv ON t.id = mv.id WHEN MATCHED THEN UPDATE SET body = mv.body WHEN NOT MATCHED THEN INSERT (id, body) VALUES (mv.id, mv.body)";
 
+/// 1 文ぶんの期待。`(statement, 動詞, [(tenant, 期待する件数, 事後の `t` の行)])`。
+type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str, &'a str)]);
+
 /// 各テナントの結合 DML・`MERGE` は、自分の文脈の実体の行だけを元にする。
 #[test]
 fn each_tenant_sees_only_its_own_materialization() {
     // (statement, 期待する件数, 事後の `t` の行) を tenant ごとに。
-    let expect: &[(&str, &str, &[(&str, &str, &str)])] = &[
+    let expect: &[Case] = &[
         (
             UPD,
             "UPDATE",

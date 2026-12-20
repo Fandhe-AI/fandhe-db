@@ -644,7 +644,6 @@ fn other_view_shaped_forms_stay_rejected() {
 fn temp_target_with_matview_source_is_rejected() {
     let (core, _g) = seeded("sql4372-temp");
     let mut s = ddl_session();
-    let mut txn = core.new_session_transaction();
     for sql in [
         "CREATE TEMP TABLE tt (id INT PRIMARY KEY, x INT)",
         "INSERT INTO tt (id, x) VALUES (1, 1)",
@@ -660,9 +659,6 @@ fn temp_target_with_matview_source_is_rejected() {
         let got = verdict(&core.execute_sql_in_session(&ctx("alice"), &mut s, sql));
         assert_eq!(got, "ERR 0A000", "{sql}");
     }
-    drop(txn.status());
-    txn = core.new_session_transaction();
-    let _ = txn;
     assert_eq!(auto(&core, "alice", READ_T), UNCHANGED);
 }
 
