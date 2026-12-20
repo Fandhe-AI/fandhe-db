@@ -294,6 +294,7 @@ fn is_session_exempt(parsed: &ParsedSql) -> bool {
             | ParsedSql::CreateTable(_)
             | ParsedSql::CreateTempTable(_)
             | ParsedSql::DropTable(_)
+            | ParsedSql::DiscardAll
     )
 }
 

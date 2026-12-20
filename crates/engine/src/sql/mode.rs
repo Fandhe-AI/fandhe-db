@@ -410,7 +410,8 @@ impl SessionState {
             time_zone: time_zone_reset.clone(),
             time_zone_reset: time_zone_reset.clone(),
             temp_tables: temp_tables.clone(),
-            temp_rows: temp_rows.clone(),
+            // 旧ストアは手放して DB と枯渇状態を解放する（次の利用で作り直す）。
+            temp_rows: None,
             sequences: std::sync::Arc::default(),
             search_path: std::sync::Arc::default(),
             search_path_epoch: self.search_path_epoch,

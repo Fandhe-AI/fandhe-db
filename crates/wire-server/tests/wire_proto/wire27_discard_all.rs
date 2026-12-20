@@ -370,6 +370,32 @@ fn in_a_pipeline_after_an_execute_it_is_25001_and_first_it_succeeds() {
     assert_code(&r, "42501");
 }
 
+/// 先行文が `COMMIT` で区間を閉じても、同じ Sync サイクルの `DISCARD ALL` は `25001` のまま。
+#[test]
+fn in_a_pipeline_after_begin_commit_it_is_still_25001() {
+    let (mut s, _g) = serve_roles("wire27-discard-after-commit");
+    for (i, sql) in ["BEGIN", "COMMIT", "DISCARD ALL"].iter().enumerate() {
+        let (stmt, portal) = (format!("s{i}"), format!("p{i}"));
+        parse(&mut s, &stmt, sql);
+        bind(&mut s, &portal, &stmt);
+        execute(&mut s, &portal);
+    }
+    assert_code(&sync(&mut s), "25001");
+}
+
+/// 一時表があり `search_path` を変えた接続でも、拡張クエリの `DISCARD ALL` は成功する。
+#[test]
+fn extended_discard_all_works_with_a_temp_table_and_changed_search_path() {
+    let (mut s, _g) = serve_roles("wire27-discard-ext-temp");
+    ok(&mut s, "CREATE TEMP TABLE tt (a INTEGER)");
+    ok(&mut s, "SET search_path TO pg_temp");
+    parse(&mut s, "d", "DISCARD ALL");
+    bind(&mut s, "pd", "d");
+    execute(&mut s, "pd");
+    let r = sync(&mut s);
+    assert_eq!(r.tags.first().map(String::as_str), Some("DISCARD ALL"));
+}
+
 /// 同じ Sync サイクルで `DISCARD ALL` の後に失敗する書き込みが続いても、区間の巻き戻しで前のロールへ戻らない。
 #[test]
 fn a_failing_write_after_discard_in_the_same_cycle_does_not_restore_the_role() {

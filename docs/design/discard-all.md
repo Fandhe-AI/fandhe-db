@@ -54,7 +54,7 @@ held 登録簿の解放を本 Issue でまとめて扱うと決めている。
 | Idle の単一文 | 実行する |
 | 明示 Tx・暗黙 Tx（Sync 区間）・失敗済み Tx | `25001`・`25P02`（Tx は PG17 と同じく失敗状態へ。状態は変えない） |
 | 2 文以上の簡易クエリ | 分割の段階で `25001`。メッセージ内の文を 1 つも実行しない（`MultiStatementError::DiscardAllInMultiStatement`） |
-| 拡張クエリで同じ Sync サイクルに先行する Execute がある | `25001`（engine を呼ばない） |
+| 拡張クエリで同じ Sync サイクルに先行する Execute がある（先行文が `COMMIT`・`ROLLBACK` でも） | `25001`（engine を呼ばない） |
 | Tx 文脈の無い入口（`execute_sql_in_session`・HTTP の DDL・`dump_restore`） | `0A000`（held 登録簿と準備済み文へ届かないため成功を装わない） |
 | PL/pgSQL の本体（`DO`・関数・トリガ） | 従来どおり拒否 |
 

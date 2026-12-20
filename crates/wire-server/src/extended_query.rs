@@ -1285,6 +1285,8 @@ pub(crate) struct ExtendedQueryState {
     pub(crate) ignored_copy_messages: usize,
     /// Idle 中の Sync 区間（無ければ `None`）。
     pub(crate) section: Option<SyncSection>,
+    /// 現在の Sync サイクルで Execute を受け付けたか。区間の寿命（`COMMIT` 等で消える）とは独立に Sync まで保持する。
+    executed_in_cycle: bool,
 }
 
 impl ExtendedQueryState {
@@ -1305,6 +1307,7 @@ impl ExtendedQueryState {
             ignored_copy_bytes: 0,
             ignored_copy_messages: 0,
             section: None,
+            executed_in_cycle: false,
         }
     }
 
@@ -2986,10 +2989,9 @@ fn execute_portal<'e, S: WireStream>(
         // Tx が無い文（読み取り・自動コミットでしか受理されない文・SKIP LOCKED で取れなかった文）は単独で実行する。
         if txn.status() == engine::sql::transaction::TransactionStatus::Idle {
             // Issue #3545: 同じ Sync サイクルに先行する Execute がある `DISCARD ALL` は、PG17 のパイプライン内の
-            // 拒否と同じく `25001` にする（区間が残っている = 先行 Execute がある。engine を呼ばず状態は変えない）。
-            if state.section.is_some()
-                && matches!(parsed.peel_session_route(), ParsedSql::DiscardAll)
-            {
+            // 拒否と同じく `25001`（先行文が `COMMIT`・`ROLLBACK` でも拒否）。engine を呼ばず状態は変えない。
+            let prior_execute = std::mem::replace(&mut state.executed_in_cycle, true);
+            if prior_execute && matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
                 if let Some(portal) = state.portals.get_mut(portal_name) {
                     set_state(portal, PortalState::Failed, &mut *txn);
                 }
@@ -3726,6 +3728,7 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
         sync_error.get_or_insert_with(|| internal_error("implicit transaction was not closed"));
     }
     state.section = None;
+    state.executed_in_cycle = false;
 
     // WIRE-11・SQL-31・TASK-221: 明示トランザクション中（`InTransaction` かつ世代確定）は、
     // 同世代で Bind した名前付き portal のみ Sync を越えて保持する。それ以外

@@ -13458,7 +13458,9 @@ impl EngineCore {
             // 持ち越したカーソルの操作と Tx 外の `DECLARE ... WITH HOLD` は held 登録簿を引く。
             TransactionStatus::Idle => match parsed {
                 ParsedSql::Cursor(stmt) => self.execute_cursor_outside_txn(ctx, session, txn, stmt),
-                ParsedSql::DiscardAll => Self::execute_discard_all(session, txn),
+                _ if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) => {
+                    Self::execute_discard_all(session, txn)
+                }
                 _ => self.execute_parsed_in_session_inner(ctx, session, parsed),
             },
             TransactionStatus::Failed => Err(txn.take_failed_error()),
