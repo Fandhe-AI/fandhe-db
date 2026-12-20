@@ -9,6 +9,7 @@
 
 ### Changed
 
+- `ALTER COLUMN TYPE` を含む `ALTER TABLE` の複数アクションを受理した（autocommit・明示 Tx。Issue #4370・TABLE-39・TABLE-40 ポインタ。判断は [alter-table-multi-action.md](docs/design/alter-table-multi-action.md)）。**挙動の変更**: 従来固定文言の `0A000` だった形が、PostgreSQL 17 と値が一致するものに限り適用される。同じ列への重複と USING が同じ文の別の変更対象列を読む形は `0A000` のまま。公開 API の変更なし。
 - Sync 区間の暗黙 Tx の上限超過（`54000`）を明示 Tx と同じエラーにした（Issue #4322・WIRE-11 ポインタ）。公開 API に `sql::transaction::transaction_limit_exceeded_error` を追加した。
 - `SessionTransaction::implicit_has_writes` を追加した（Issue #4323。Sync 区間が書き込みを持つかを commit 前に読む。行ロックだけの区間では commit 後 panic の注入を行わない）。
 - テスト専用の fault-injection（feature `fault-injection`）の commit 後 panic の注入点を、拡張クエリの Sync 区間では Sync の commit 成功直後へ移した（Issue #4323・WIRE-11・RECOVER-6 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)）。

@@ -1714,7 +1714,18 @@ fn run_alter_actions_in_txn(
 ) -> Result<AlterActionsApplied, AlterCheckError> {
     let mut order: Vec<usize> = (0..actions.len()).collect();
     // 安定ソート: 同じ pass 内は記述順を保つ。
-    order.sort_by_key(|&i| actions.get(i).map_or(u8::MAX, |a| alter_action_pass(a)));
+    let type_targets: Vec<&str> = actions
+        .iter()
+        .filter_map(|a| match a {
+            ValidatedAlterTable::AlterColumnType(t) => Some(t.column_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    order.sort_by_key(|&i| {
+        actions
+            .get(i)
+            .map_or(u8::MAX, |a| alter_action_pass(a, &type_targets))
+    });
     let mut results: Vec<Option<AlterTableAction>> = vec![None; actions.len()];
     let mut changed = false;
     let mut live_checked = false;
@@ -1729,7 +1740,7 @@ fn run_alter_actions_in_txn(
         };
         // 列属性変更 pass に入る前に、DROP／ADD pass の結果として生存列が残っていることを
         // 確かめる（0 本のまま属性変更が内部エラーにならないよう、ここで 42601 にする）。
-        if !live_checked && alter_action_pass(action) >= ALTER_PASS_ATTRIBUTES {
+        if !live_checked && alter_action_pass(action, &type_targets) >= ALTER_PASS_ATTRIBUTES {
             Storage::ensure_table_has_live_column_in_txn(txn, table_name)
                 .map_err(|e| alter_in_txn_error(e, map_drop_alter_column_error))?;
             live_checked = true;
@@ -1772,14 +1783,14 @@ fn run_alter_actions_in_txn(
 }
 
 /// 共有 write txn で適用できる `ALTER TABLE` の形なら対象の表名を返す（`ADD COLUMN`・`DROP COLUMN`・
-/// `ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT`・`DROP EXPRESSION` と、それらだけの複数アクション。および単独の
+/// `ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT`・`DROP EXPRESSION` と、それらと `ALTER COLUMN TYPE` だけの複数アクション。および単独の
 /// `ADD [CONSTRAINT] UNIQUE／PRIMARY KEY／CHECK／FOREIGN KEY`・`DROP CONSTRAINT`・`RENAME TO`・
-/// `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・Issue #3313・#3552・#3715）。それ以外（制約・改名・型変更を含む複数アクション）は `None`（呼び出し元が writer を取る前に `0A000` で
+/// `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・Issue #3313・#3552・#3715）。それ以外（制約・改名を含む複数アクション）は `None`（呼び出し元が writer を取る前に `0A000` で
 /// 拒否する。fail-closed）。行セキュリティの切替の単独形は、呼び出し元（`core/txn_ddl.rs`）が本関数より前に
 /// 権限・ポリシーの DDL と同じ入口へ、`SET SCHEMA` の単独形も専用の入口（Issue #4026）へ回して受理するため、ここでは `None` のままでよい。
 pub(crate) fn alter_table_in_txn_target(validated: &ValidatedAlterTable) -> Option<&str> {
     match validated {
-        // 複数アクションの各アクションにも形式フィルタを適用する（制約・改名・型変更を
+        // 複数アクションの各アクションにも形式フィルタを適用する（制約・改名を
         // 複数アクションの中から Tx 内へ持ち込ませない。構文段の拒否と二重の防御）。入れ子の Multiple は
         // 構文段で作られないため拒否する。
         ValidatedAlterTable::Multiple(stmt) => stmt
@@ -1808,9 +1819,14 @@ pub(crate) fn alter_table_in_txn_target(validated: &ValidatedAlterTable) -> Opti
 }
 
 /// 複数アクションの子として共有 write txn で適用できる形か（`ADD COLUMN`・`DROP COLUMN`・
-/// `ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT`・`DROP EXPRESSION` だけ。Issue #3313・#3715）。制約の追加・削除・改名・型変更は
+/// `ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT`・`DROP EXPRESSION`・`ALTER COLUMN TYPE`。Issue #3313・#3715・#4370）。制約の追加・削除・改名は
 /// 単独形だけを受理し（Issue #3552）、複数アクションの中では構文段と同じく拒否する。
 fn multi_action_child_in_txn(action: &ValidatedAlterTable) -> bool {
+    matches!(action, ValidatedAlterTable::AlterColumnType(_)) || column_action_single_in_txn(action)
+}
+
+/// 単独形として列アクションの経路（[`run_alter_actions_in_txn`]）で適用する形か（型変更は含まない）。
+fn column_action_single_in_txn(action: &ValidatedAlterTable) -> bool {
     matches!(
         action,
         ValidatedAlterTable::AddColumn(_)
@@ -1825,10 +1841,10 @@ fn multi_action_child_in_txn(action: &ValidatedAlterTable) -> bool {
 
 /// `ALTER TABLE` を共有 write txn（明示・暗黙 Tx）の中で適用する（SQL-80・Issue #3313・#3552）。受理するのは
 /// `ADD COLUMN`・`DROP COLUMN`・`ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT`・`DROP EXPRESSION` と、
-/// それらだけの複数アクション、および単独の制約の追加・削除・改名・型変更（[`execute_constraint_alter_in_txn`]）。
+/// それらと `ALTER COLUMN TYPE` だけの複数アクション、および単独の制約の追加・削除・改名・型変更（[`execute_constraint_alter_in_txn`]）。
 /// 適用の本体は自動コミット側と同じ catalog の `*_in_txn` 本体で、スキーマは常に write txn 内のもの
 /// （同じ Tx で作った表・前の文の変更を含む）を読む。それ以外の形（制約や
-/// 改名や型変更を含む複数アクション）は `0A000`（何も適用しない。行セキュリティの切替・`SET SCHEMA` は呼び出し元が先に受理する）。
+/// 改名を含む複数アクション）は `0A000`（何も適用しない。行セキュリティの切替・`SET SCHEMA` は呼び出し元が先に受理する）。
 /// 戻り値の第 2 要素は DROP COLUMN が道連れに削除した所有 SEQUENCE の内部 ID（commit 成功後に採番器から捨てる）、
 /// 第 3 要素は全アクションのうちカタログを変えたものがあったか（`false` は全て冪等な no-op。呼び出し元が
 /// DDL を積んだ印を巻き戻すのに使う）、第 4 要素は暗黙 SEQUENCE（SERIAL・IDENTITY）を実際に作ったか
@@ -1845,7 +1861,7 @@ pub(crate) fn execute_alter_table_in_txn(
         ));
     };
     if !matches!(validated, ValidatedAlterTable::Multiple(_))
-        && !multi_action_child_in_txn(validated)
+        && !column_action_single_in_txn(validated)
     {
         return execute_constraint_alter_in_txn(storage, write_txn, validated, limits)
             .map(|(o, d, c)| (o, d, c, false));
@@ -2154,16 +2170,7 @@ fn execute_constraint_alter_in_txn(
             )
         }
         ValidatedAlterTable::AlterColumnType(stmt) => {
-            let schema = schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
-            reject_pseudo_id_column(&schema, &stmt.column_name)?;
-            // 別名と ENUM の衝突判定は write txn 上で行う（同じ Tx で `DROP TYPE` した型を見落とさない）。
-            let target =
-                resolve_alter_target_type(storage, &stmt.column_type, limits, Some(write_txn))?;
-            check_column_collation(&target, stmt.collation)?;
-            // 目標型の解決は共有 write txn から行うため、同じ Tx で作った型は解決され（text からの変換は
-            // 未対応のため `42804`）、同じ Tx で DROP した型は `42704` になる。念のため解決後にも存在を確かめる。
-            ensure_enum_types_alive_in_txn(write_txn, &target)?;
-            precheck_alter_type_conversion_with_schema(&schema, stmt, &target)?;
+            let target = prepare_alter_type_in_txn(storage, write_txn, stmt, limits, true)?;
             Storage::alter_table_in_shared_txn_with_notes(write_txn, &stmt.table_name, |txn| {
                 let notes = Storage::alter_table_alter_column_type_collated_in_txn(
                     txn,
@@ -2217,6 +2224,33 @@ fn execute_constraint_alter_in_txn(
     ))
 }
 
+/// `ALTER COLUMN TYPE` の事前処理（疑似 `id` の拒否・目標型の解決・照合・変換可否）を write txn 上のスキーマで行い、
+/// 解決した目標型を返す。単独形の Tx 経路と複数アクションの TYPE が共有する。
+/// - 前提: DDL 権限ゲートと表の存在確認の後。スキーマは前のアクションの結果を含む
+/// - `enum_in_txn`: 真なら ENUM 型名を write txn 上で解決し、解決後に生存も確かめる
+fn prepare_alter_type_in_txn(
+    storage: &Storage,
+    write_txn: &redb::WriteTransaction,
+    stmt: &ValidatedAlterTableAlterColumnType,
+    limits: &SchemaLimits,
+    enum_in_txn: bool,
+) -> Result<ColumnType, SqlSurfaceError> {
+    let schema = schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
+    reject_pseudo_id_column(&schema, &stmt.column_name)?;
+    let target = resolve_alter_target_type(
+        storage,
+        &stmt.column_type,
+        limits,
+        enum_in_txn.then_some(write_txn),
+    )?;
+    check_column_collation(&target, stmt.collation)?;
+    if enum_in_txn {
+        ensure_enum_types_alive_in_txn(write_txn, &target)?;
+    }
+    precheck_alter_type_conversion_with_schema(&schema, stmt, &target)?;
+    Ok(target)
+}
+
 /// 型変更の目標型が ENUM（配列の要素を含む）なら、その型が write txn 上にも存在することを確かめる
 /// （同じ Tx で `DROP TYPE` した型への変更を `42704` で拒否する。SQL-80・Issue #3552）。
 fn ensure_enum_types_alive_in_txn(
@@ -2240,16 +2274,33 @@ fn ensure_enum_types_alive_in_txn(
     }
 }
 
-/// 複数アクションの列属性変更 pass の番号（[`alter_action_pass`] 参照）。
-const ALTER_PASS_ATTRIBUTES: u8 = 2;
+/// 複数アクションの型変更 pass の番号（[`alter_action_pass`] 参照）。
+const ALTER_PASS_TYPE: u8 = 1;
+/// 複数アクションの ADD COLUMN pass の番号。
+const ALTER_PASS_ADD: u8 = 2;
+/// 複数アクションの列属性変更 pass の番号。
+const ALTER_PASS_ATTRIBUTES: u8 = 3;
 
 /// 複数アクションの適用順（PostgreSQL の `AlterTablePass` 相当）。数値が小さいほど先に適用する。
 /// 複数アクションに含められない種別は構文段で拒否済みのため最後尾（到達しない）に置く。
-fn alter_action_pass(action: &ValidatedAlterTable) -> u8 {
+/// `type_targets` は同じ文の `ALTER COLUMN TYPE` の対象列名。その列への `DROP DEFAULT`・`DROP NOT NULL` は
+/// PostgreSQL と同じく型変更より先に効かせるため DROP pass へ前倒しする（型変更を含まない文の順は不変）。
+fn alter_action_pass(action: &ValidatedAlterTable, type_targets: &[&str]) -> u8 {
     match action {
         // `DROP EXPRESSION` も PostgreSQL の `AT_PASS_DROP` と同じ pass（同じ pass 内は記述順）。
         ValidatedAlterTable::DropColumn(_) | ValidatedAlterTable::AlterColumnDropExpression(_) => 0,
-        ValidatedAlterTable::AddColumn(_) => 1,
+        ValidatedAlterTable::AlterColumnDropDefault(d)
+            if type_targets.contains(&d.column_name.as_str()) =>
+        {
+            0
+        }
+        ValidatedAlterTable::AlterColumnDropNotNull(d)
+            if type_targets.contains(&d.column_name.as_str()) =>
+        {
+            0
+        }
+        ValidatedAlterTable::AlterColumnType(_) => ALTER_PASS_TYPE,
+        ValidatedAlterTable::AddColumn(_) => ALTER_PASS_ADD,
         // 列属性変更（SET／DROP NOT NULL・SET／DROP DEFAULT）は ADD COLUMN の後に記述順で適用する
         // （同一 pass 内は安定ソートで記述順を保つ）。
         ValidatedAlterTable::AlterColumnSetNotNull(_)
@@ -2484,6 +2535,48 @@ fn apply_alter_action_in_txn(
                 apply,
             ))
         }
+        ValidatedAlterTable::AlterColumnType(stmt) => {
+            // 同じ文の DROP COLUMN（連鎖削除を含む）の列を USING が読む形は、元の表で評価する
+            // PostgreSQL と値が変わりうるため拒否する（構文段で直接の参照は拒否済み）。
+            if let Some(using) = &stmt.using {
+                let referenced = std::cell::RefCell::new(Vec::<String>::new());
+                let _ = crate::sql::check_constraint::map_expr_idents(using, &|name| {
+                    referenced.borrow_mut().push(name.to_string());
+                    name.to_string()
+                });
+                if referenced
+                    .into_inner()
+                    .iter()
+                    .any(|r| dropped_columns.contains(r))
+                {
+                    return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
+                        detail: "ALTER COLUMN TYPE USING cannot reference a column changed by another action of the same ALTER TABLE".to_string(),
+                    }));
+                }
+            }
+            let target = prepare_alter_type_in_txn(storage, txn, stmt, limits, enum_in_txn)
+                .map_err(AlterCheckError::Sql)?;
+            let notes = Storage::alter_table_alter_column_type_collated_in_txn(
+                txn,
+                table_name,
+                &stmt.column_name,
+                &target,
+                stmt.collation,
+                stmt.using.as_ref(),
+            )?;
+            // 型変更の DDL 印は現在常に空。返すようになったら、ラッパーを notes 付きへ広げるまで fail-closed。
+            if !notes.is_empty() {
+                return Err(AlterCheckError::Sql(SqlSurfaceError::Internal {
+                    detail: "internal error".to_string(),
+                }));
+            }
+            Ok((
+                AlterTableAction::AlterColumnType {
+                    column_name: stmt.column_name.clone(),
+                },
+                AlterApply::Applied,
+            ))
+        }
         // 構文段（`into_validated_alter_table`）が複数アクションから除外済みの種別。到達した場合は
         // fail-closed で拒否する（何も適用しない）。
         ValidatedAlterTable::Multiple(_)
@@ -2492,7 +2585,6 @@ fn apply_alter_action_in_txn(
         | ValidatedAlterTable::DropConstraint(_)
         | ValidatedAlterTable::AddForeignKey(_)
         | ValidatedAlterTable::AddPrimaryKey(_)
-        | ValidatedAlterTable::AlterColumnType(_)
         | ValidatedAlterTable::RenameColumn(_)
         | ValidatedAlterTable::RenameTable(_)
         | ValidatedAlterTable::SetSchema(_)
@@ -6374,6 +6466,42 @@ mod tests {
             .expect("multi success");
         assert_eq!(generation(), g0 + 1);
         assert_eq!(schema().columns.len(), 3);
+
+        // 型変更を含む文も世代は 1 だけ進み、途中失敗（型変更の後の DROP 失敗）は何も変えない（Issue #4370）。
+        let (g1, s1) = (generation(), schema());
+        run("ALTER TABLE docs ALTER COLUMN c TYPE BIGINT, DROP COLUMN zz").expect_err("must fail");
+        assert_eq!((generation(), schema()), (g1, s1));
+        run("ALTER TABLE docs ALTER COLUMN c TYPE BIGINT, ADD COLUMN d TEXT").expect("type + add");
+        assert_eq!(generation(), g1 + 1);
+        assert_eq!(schema().columns.len(), 4);
+    }
+
+    /// 複数アクション内の型変更は DROP の後・ADD の前に適用し、対象列への DROP DEFAULT・DROP NOT NULL だけを
+    /// DROP pass へ前倒しする（Issue #4370）。
+    #[test]
+    fn multi_action_type_pass_order() {
+        use crate::sql::allowlist::validate_alter_table;
+        let sql = "ALTER TABLE t ADD COLUMN x INT, ALTER COLUMN a SET DEFAULT 1, ALTER COLUMN a TYPE BIGINT, ALTER COLUMN a DROP DEFAULT, ALTER COLUMN b DROP DEFAULT, ALTER COLUMN a DROP NOT NULL, DROP COLUMN z";
+        let ValidatedAlterTable::Multiple(m) = validate_alter_table(sql).expect("valid") else {
+            panic!("multiple");
+        };
+        let passes: Vec<u8> = m
+            .actions
+            .iter()
+            .map(|a| alter_action_pass(a, &["a"]))
+            .collect();
+        assert_eq!(
+            passes,
+            [
+                ALTER_PASS_ADD,
+                ALTER_PASS_ATTRIBUTES,
+                ALTER_PASS_TYPE,
+                0,
+                ALTER_PASS_ATTRIBUTES,
+                0,
+                0
+            ]
+        );
     }
 
     /// ADD COLUMN の依存ビュー検査の上限超過（Issue #3642）は、他のビュー DDL と同じ `54000` になる。
