@@ -266,7 +266,6 @@ fn qualify_expr(
     relations: &[TableRef],
     schemas: &[&TableSchema],
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
-    let q = |c: &ColumnRef| qualify_ref(c, scope, relations, schemas);
     Ok(match expr {
         JoinWhereExpr::And(ch) => JoinWhereExpr::And(
             ch.iter()
@@ -278,52 +277,62 @@ fn qualify_expr(
                 .map(|e| qualify_expr(e, scope, relations, schemas))
                 .collect::<Result<_, _>>()?,
         ),
-        JoinWhereExpr::Leaf(p) => JoinWhereExpr::Leaf(match p {
-            JoinWherePredicate::Equality { column, value } => JoinWherePredicate::Equality {
-                column: q(column)?,
-                value: value.clone(),
-            },
-            JoinWherePredicate::Prefix { column, pattern } => JoinWherePredicate::Prefix {
-                column: q(column)?,
-                pattern: pattern.clone(),
-            },
-            JoinWherePredicate::Compare { column, op, value } => JoinWherePredicate::Compare {
+        JoinWhereExpr::Leaf(p) => JoinWhereExpr::Leaf(qualify_leaf(p, scope, relations, schemas)?),
+    })
+}
+
+/// 葉 1 個の列参照を [`qualify_ref`] で書き換える。
+fn qualify_leaf(
+    pred: &JoinWherePredicate,
+    scope: &JoinScope<'_>,
+    relations: &[TableRef],
+    schemas: &[&TableSchema],
+) -> Result<JoinWherePredicate, SqlSurfaceError> {
+    let q = |c: &ColumnRef| qualify_ref(c, scope, relations, schemas);
+    Ok(match pred {
+        JoinWherePredicate::Equality { column, value } => JoinWherePredicate::Equality {
+            column: q(column)?,
+            value: value.clone(),
+        },
+        JoinWherePredicate::Prefix { column, pattern } => JoinWherePredicate::Prefix {
+            column: q(column)?,
+            pattern: pattern.clone(),
+        },
+        JoinWherePredicate::Compare { column, op, value } => JoinWherePredicate::Compare {
+            column: q(column)?,
+            op: *op,
+            value: value.clone(),
+        },
+        JoinWherePredicate::BoolEquality { column, value } => JoinWherePredicate::BoolEquality {
+            column: q(column)?,
+            value: *value,
+        },
+        JoinWherePredicate::BoolColumn { column } => {
+            JoinWherePredicate::BoolColumn { column: q(column)? }
+        }
+        JoinWherePredicate::InList { column, values } => JoinWherePredicate::InList {
+            column: q(column)?,
+            values: values.clone(),
+        },
+        JoinWherePredicate::ColumnCompare { lhs, op, rhs } => JoinWherePredicate::ColumnCompare {
+            lhs: q(lhs)?,
+            op: *op,
+            rhs: q(rhs)?,
+        },
+        JoinWherePredicate::NumericCompare { column, op, value } => {
+            JoinWherePredicate::NumericCompare {
                 column: q(column)?,
                 op: *op,
                 value: value.clone(),
-            },
-            JoinWherePredicate::BoolEquality { column, value } => {
-                JoinWherePredicate::BoolEquality {
-                    column: q(column)?,
-                    value: *value,
-                }
             }
-            JoinWherePredicate::BoolColumn { column } => {
-                JoinWherePredicate::BoolColumn { column: q(column)? }
-            }
-            JoinWherePredicate::InList { column, values } => JoinWherePredicate::InList {
-                column: q(column)?,
-                values: values.clone(),
-            },
-            JoinWherePredicate::ColumnCompare { lhs, op, rhs } => {
-                JoinWherePredicate::ColumnCompare {
-                    lhs: q(lhs)?,
-                    op: *op,
-                    rhs: q(rhs)?,
-                }
-            }
-            JoinWherePredicate::NumericCompare { column, op, value } => {
-                JoinWherePredicate::NumericCompare {
-                    column: q(column)?,
-                    op: *op,
-                    value: value.clone(),
-                }
-            }
-            JoinWherePredicate::IsNull { column, negated } => JoinWherePredicate::IsNull {
-                column: q(column)?,
-                negated: *negated,
-            },
-        }),
+        }
+        JoinWherePredicate::IsNull { column, negated } => JoinWherePredicate::IsNull {
+            column: q(column)?,
+            negated: *negated,
+        },
+        JoinWherePredicate::Not(inner) => {
+            JoinWherePredicate::Not(Box::new(qualify_leaf(inner, scope, relations, schemas)?))
+        }
     })
 }
 

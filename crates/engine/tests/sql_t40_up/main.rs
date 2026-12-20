@@ -386,6 +386,7 @@ mod sql53_dml_from_using_bind;
 mod sql53_dml_from_using_exec;
 mod sql53_dml_from_using_folded_residual;
 mod sql53_dml_from_using_multi_join;
+mod sql53_dml_from_using_negation;
 mod sql53_dml_from_using_params;
 mod sql53_dml_from_using_residual;
 mod sql53_dml_from_using_returning_expr;

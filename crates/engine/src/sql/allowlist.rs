@@ -4035,7 +4035,7 @@ pub enum JoinProjection {
 }
 
 /// JOIN の `WHERE` 句が受理する 1 述語の葉（Issue #925 §2.1・Issue #1190）。
-/// `BETWEEN`・`IS NULL`・`NOT`・式は構文段で拒否するため対象に含めない
+/// SELECT の JOIN は `BETWEEN`・`IS NULL`・`NOT`・式を構文段で拒否するため対象に含めない
 /// （いずれも strict＝NULL 入力で偽になる葉だけを受理することが、
 /// `sql::join` の外部結合簡約・残余評価の前提。`sql::join::plan` 参照）。
 /// `sql::allowlist::WherePredicate` と同じ判定基準を列参照だけ [`ColumnRef`]
@@ -4093,11 +4093,16 @@ pub(crate) enum JoinWherePredicate {
         column: ColumnRef,
         negated: bool,
     },
+    /// 宣言的な葉（`Equality`・`Prefix`・`Compare`・`BoolEquality`・`BoolColumn`・`InList`）の否定。
+    /// `UPDATE ... FROM`／`DELETE ... USING` の WHERE だけが生成する。通常の WHERE の
+    /// [`WherePredicate::Not`] と同じ三値評価で、内側が NULL なら偽（strict のまま）。
+    /// 内側がこれ以外の葉になることはない（構文段が演算子反転・`negated` 反転で表す）。
+    Not(Box<JoinWherePredicate>),
 }
 
-/// JOIN の `WHERE` 句の論理木（Issue #1190）。`OR`・括弧を含む。`NOT` は
-/// 受理しないため木は単調（AND／OR のみ）で、これが `sql::join` の残余評価を
-/// 「NULL → 偽」の 2 値評価で済ませられる根拠になる。
+/// JOIN の `WHERE` 句の論理木（Issue #1190）。`OR`・括弧を含む。木は単調（AND／OR のみ）で、
+/// これが `sql::join` の残余評価を「NULL → 偽」の 2 値評価で済ませられる根拠になる。
+/// `NOT` は構文段が葉まで押し下げる（[`JoinWherePredicate::Not`] は宣言的な葉の上にだけ置く）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JoinWhereExpr {
     And(Vec<JoinWhereExpr>),
@@ -24307,7 +24312,7 @@ impl<'a> Parser<'a> {
     fn parse_dml_from_where(&mut self) -> Result<Option<Box<JoinWhereExpr>>, SqlSurfaceError> {
         if matches!(self.peek(), Some(Token::Keyword(Keyword::Where))) {
             self.advance();
-            Ok(Some(Box::new(parse_join_where_dml(self)?)))
+            Ok(Some(Box::new(parse_join_where_dml_from(self)?)))
         } else {
             Ok(None)
         }
@@ -24761,9 +24766,10 @@ fn parse_join_on_conditions(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurf
         max: MAX_JOIN_CONDITIONS,
         msg: "too many JOIN ON conditions",
         dml_leaves: false,
+        dml_ext: false,
     };
     let mut leaves = 0usize;
-    parse_join_where_or(p, 0, &mut leaves, &cap)
+    parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
 
 /// `USING (<ident> {, <ident>})` の列名列（Issue #1826・SQL-60 (1)。`USING` は消費済みで
@@ -24805,48 +24811,73 @@ fn parse_join_where(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceError
         max: MAX_JOIN_WHERE_CONJUNCTS,
         msg: "too many JOIN WHERE predicates",
         dml_leaves: false,
+        dml_ext: false,
     };
-    parse_join_where_or(p, 0, &mut leaves, &cap)
+    parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
 
-/// `UPDATE ... FROM`／`DELETE ... USING` の WHERE（Issue #3295）。[`parse_join_where`] と同じ論理木
-/// 文法で、葉に数値リテラルとの比較・数値 `IN`・`IS [NOT] NULL` を加える。SELECT の JOIN の
-/// WHERE／ON には広げない（外部結合の strict 簡約の前提を保つため）。上限は [`parse_join_where`] と同じ。
+/// `MERGE` の ON・WHEN 条件（Issue #3295）。[`parse_join_where`] と同じ論理木文法で、葉に数値リテラルとの
+/// 比較・数値 `IN`・`IS [NOT] NULL` を加える。SELECT の JOIN の WHERE／ON には広げない（外部結合の
+/// strict 簡約の前提を保つため）。`NOT`・`<>`・`IS TRUE` は受理しない（[`parse_join_where_dml_from`] だけ）。
 fn parse_join_where_dml(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceError> {
     let mut leaves = 0usize;
     let cap = LeafCap {
         max: MAX_JOIN_WHERE_CONJUNCTS,
         msg: "too many JOIN WHERE predicates",
         dml_leaves: true,
+        dml_ext: false,
     };
-    parse_join_where_or(p, 0, &mut leaves, &cap)
+    parse_join_where_or(p, 0, &mut leaves, &cap, false)
+}
+
+/// `UPDATE ... FROM`／`DELETE ... USING` の WHERE（Issue #4368）。[`parse_join_where_dml`] に加えて
+/// `NOT`・`<>`／`!=`・`NOT IN`／`NOT LIKE`・`IS [NOT] TRUE/FALSE/UNKNOWN` を受理する。否定は構文段で
+/// 葉まで押し下げ（De Morgan）、木は単調（AND／OR のみ）のまま保つ。
+fn parse_join_where_dml_from(p: &mut Parser<'_>) -> Result<JoinWhereExpr, SqlSurfaceError> {
+    let mut leaves = 0usize;
+    let cap = LeafCap {
+        max: MAX_JOIN_WHERE_CONJUNCTS,
+        msg: "too many JOIN WHERE predicates",
+        dml_leaves: true,
+        dml_ext: true,
+    };
+    parse_join_where_or(p, 0, &mut leaves, &cap, false)
 }
 
 /// 共有パーサ（WHERE／ON）の葉数上限と超過時の文言。呼び出し元（`parse_join_where`・
-/// `parse_join_on_conditions`・`parse_join_where_dml`）が句ごとに渡す。
+/// `parse_join_on_conditions`・`parse_join_where_dml`・`parse_join_where_dml_from`）が句ごとに渡す。
 struct LeafCap {
     max: usize,
     msg: &'static str,
     /// DML 専用の葉（数値リテラル比較・数値 `IN`・`IS [NOT] NULL`）を受理するか。
     dml_leaves: bool,
+    /// `UPDATE ... FROM`／`DELETE ... USING` 専用の文法（否定・`<>`・`IS TRUE` 系）を受理するか。
+    dml_ext: bool,
 }
 
+/// `negated` は直上に奇数個の `NOT` があること。真のとき `OR` は `AND` に、`AND` は `OR` に読み替える
+/// （De Morgan。Kleene の三値論理でも厳密に同値）。
 fn parse_join_where_or(
     p: &mut Parser<'_>,
     depth: usize,
     leaves: &mut usize,
     cap: &LeafCap,
+    negated: bool,
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
-    let first = parse_join_where_and(p, depth, leaves, cap)?;
+    let first = parse_join_where_and(p, depth, leaves, cap, negated)?;
     if !p.peek_ident_matches("OR") {
         return Ok(first);
     }
     let mut branches = vec![first];
     while p.peek_ident_matches("OR") {
         p.advance();
-        branches.push(parse_join_where_and(p, depth, leaves, cap)?);
+        branches.push(parse_join_where_and(p, depth, leaves, cap, negated)?);
     }
-    Ok(JoinWhereExpr::Or(branches))
+    Ok(if negated {
+        JoinWhereExpr::And(branches)
+    } else {
+        JoinWhereExpr::Or(branches)
+    })
 }
 
 fn parse_join_where_and(
@@ -24854,17 +24885,22 @@ fn parse_join_where_and(
     depth: usize,
     leaves: &mut usize,
     cap: &LeafCap,
+    negated: bool,
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
-    let first = parse_join_where_atom(p, depth, leaves, cap)?;
+    let first = parse_join_where_atom(p, depth, leaves, cap, negated)?;
     if !matches!(p.peek(), Some(Token::Keyword(Keyword::And))) {
         return Ok(first);
     }
     let mut children = vec![first];
     while matches!(p.peek(), Some(Token::Keyword(Keyword::And))) {
         p.advance();
-        children.push(parse_join_where_atom(p, depth, leaves, cap)?);
+        children.push(parse_join_where_atom(p, depth, leaves, cap, negated)?);
     }
-    Ok(JoinWhereExpr::And(children))
+    Ok(if negated {
+        JoinWhereExpr::Or(children)
+    } else {
+        JoinWhereExpr::And(children)
+    })
 }
 
 fn parse_join_where_atom(
@@ -24872,8 +24908,13 @@ fn parse_join_where_atom(
     depth: usize,
     leaves: &mut usize,
     cap: &LeafCap,
+    negated: bool,
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
-    if matches!(p.peek(), Some(Token::Punct('('))) {
+    let is_paren = matches!(p.peek(), Some(Token::Punct('(')));
+    // `NOT <atom>`。連続する `NOT` も括弧と同じ深さ上限で再帰を有界にする。ただし `NOT` の直後が
+    // `IN`・`LIKE` などの演算子なら列名 `not` として従来の葉の経路へ回す。
+    let is_not = cap.dml_ext && p.peek_ident_matches("NOT") && !join_not_is_column(p);
+    if is_paren || is_not {
         let next_depth = depth
             .checked_add(1)
             .filter(|d| *d <= MAX_WHERE_GROUP_DEPTH)
@@ -24882,17 +24923,75 @@ fn parse_join_where_atom(
                     "JOIN WHERE grouping nesting exceeds limit {MAX_WHERE_GROUP_DEPTH}"
                 ))
             })?;
+        if is_not {
+            p.advance();
+            return parse_join_where_atom(p, next_depth, leaves, cap, !negated);
+        }
         p.advance();
-        let inner = parse_join_where_or(p, next_depth, leaves, cap)?;
+        let inner = parse_join_where_or(p, next_depth, leaves, cap, negated)?;
         p.expect_punct(')')?;
         return Ok(inner);
     }
     if *leaves >= cap.max {
         return Err(SqlSurfaceError::payload_too_large(cap.msg));
     }
-    let expr = parse_join_where_leaf_expr(p, leaves, cap)?;
+    let expr = parse_join_where_leaf_expr(p, leaves, cap, negated)?;
     *leaves += 1;
     Ok(expr)
+}
+
+/// 先頭の識別子 `NOT` が、否定演算子ではなく列名として使われているか。
+/// 直後が「被演算子の始まり」（`(`・列参照・真偽語・リテラル）のときだけ否定演算子とみなし、
+/// それ以外（演算子・`IS`・`AND`／`OR`・`)`・句境界の `USING`／`ORDER`／`LIMIT`・`RETURNING`・終端）は列名とする。
+fn join_not_is_column(p: &Parser<'_>) -> bool {
+    let operand_start = match p.tokens.get(p.pos.saturating_add(1)) {
+        Some(Token::Punct('(')) => true,
+        Some(
+            Token::QualifiedIdent { .. }
+            | Token::QuotedBoolWord(_)
+            | Token::Number(_)
+            | Token::StringLiteral(_),
+        ) => true,
+        Some(Token::Ident(w)) => !["IS", "IN", "LIKE", "AND", "OR", "RETURNING", "USING"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+        _ => false,
+    };
+    !operand_start
+}
+
+/// 数値 `IN` の要素列（`IN (` の後〜`)` まで）を `=` の `OR` へ脱糖する。要素の積み増しは、積む**前**に
+/// [`LeafCap::max`] で検査する（超過は `54000`）。`*leaves` は変更しない（先頭 1 個分は呼び出し元が数える）。
+fn parse_numeric_in_branches(
+    p: &mut Parser<'_>,
+    leaves: usize,
+    cap: &LeafCap,
+    column: &ColumnRef,
+) -> Result<Vec<JoinWhereExpr>, SqlSurfaceError> {
+    let mut branches: Vec<JoinWhereExpr> = Vec::new();
+    loop {
+        if branches.len() >= MAX_IN_LIST_ITEMS {
+            return Err(SqlSurfaceError::payload_too_large(
+                "too many items in JOIN WHERE IN list",
+            ));
+        }
+        if !branches.is_empty() && leaves.saturating_add(branches.len()) >= cap.max {
+            return Err(SqlSurfaceError::payload_too_large(cap.msg));
+        }
+        let value = p.expect_signed_number("IN list elements")?;
+        branches.push(JoinWhereExpr::Leaf(JoinWherePredicate::NumericCompare {
+            column: column.clone(),
+            op: BinOp::Eq,
+            value,
+        }));
+        if matches!(p.peek(), Some(Token::Punct(','))) {
+            p.advance();
+            continue;
+        }
+        break;
+    }
+    p.expect_punct(')')?;
+    Ok(branches)
 }
 
 /// 葉 1 個を論理木として読む。DML 専用の数値 `IN` は等価の `OR` へ脱糖する（新しい variant を
@@ -24902,7 +25001,11 @@ fn parse_join_where_leaf_expr(
     p: &mut Parser<'_>,
     leaves: &mut usize,
     cap: &LeafCap,
+    negated: bool,
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
+    if cap.dml_ext {
+        return parse_join_where_leaf_ext(p, leaves, cap, negated);
+    }
     if cap.dml_leaves
         && matches!(
             p.tokens.get(p.pos),
@@ -24921,29 +25024,7 @@ fn parse_join_where_leaf_expr(
         let column = p.parse_join_colref()?;
         p.advance(); // IN
         p.expect_punct('(')?;
-        let mut branches: Vec<JoinWhereExpr> = Vec::new();
-        loop {
-            if branches.len() >= MAX_IN_LIST_ITEMS {
-                return Err(SqlSurfaceError::payload_too_large(
-                    "too many items in JOIN WHERE IN list",
-                ));
-            }
-            if !branches.is_empty() && leaves.saturating_add(branches.len()) >= cap.max {
-                return Err(SqlSurfaceError::payload_too_large(cap.msg));
-            }
-            let value = p.expect_signed_number("IN list elements")?;
-            branches.push(JoinWhereExpr::Leaf(JoinWherePredicate::NumericCompare {
-                column: column.clone(),
-                op: BinOp::Eq,
-                value,
-            }));
-            if matches!(p.peek(), Some(Token::Punct(','))) {
-                p.advance();
-                continue;
-            }
-            break;
-        }
-        p.expect_punct(')')?;
+        let mut branches = parse_numeric_in_branches(p, *leaves, cap, &column)?;
         // 2 個目以降の葉を加算する（先頭 1 個は呼び出し元が加算する）。
         *leaves = leaves.saturating_add(branches.len().saturating_sub(1));
         return Ok(if branches.len() == 1 {
@@ -24956,6 +25037,270 @@ fn parse_join_where_leaf_expr(
         p,
         cap.dml_leaves,
     )?))
+}
+
+/// 葉の個数（脱糖・否定の押し下げで増えた分を数える）。
+fn join_leaf_count(expr: &JoinWhereExpr) -> usize {
+    match expr {
+        JoinWhereExpr::Leaf(_) => 1,
+        JoinWhereExpr::And(ch) | JoinWhereExpr::Or(ch) => ch
+            .iter()
+            .fold(0usize, |n, c| n.saturating_add(join_leaf_count(c))),
+    }
+}
+
+/// `UPDATE ... FROM`／`DELETE ... USING` の葉。後置の `NOT IN`／`NOT LIKE`・`<>`・`IS [NOT] TRUE/FALSE/
+/// UNKNOWN` を読み、`negated`（外側の `NOT` の奇偶）を葉まで押し下げて返す。脱糖・否定で増えた葉は
+/// 積んだ**後**ではなく結果の個数で [`LeafCap::max`] を検査する（脱糖前の木は上限内なので増加は有界。
+/// 超過は `54000`）。`*leaves` へは 2 個目以降だけ加算する（先頭 1 個は呼び出し元が加算する）。
+fn parse_join_where_leaf_ext(
+    p: &mut Parser<'_>,
+    leaves: &mut usize,
+    cap: &LeafCap,
+    negated: bool,
+) -> Result<JoinWhereExpr, SqlSurfaceError> {
+    let at = |p: &Parser<'_>, n: usize| p.tokens.get(p.pos.saturating_add(n)).cloned();
+    let word_at = |p: &Parser<'_>, n: usize, w: &str| matches!(at(p, n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
+    let is_col = matches!(
+        at(p, 0),
+        Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
+    );
+    let expr = if is_col && word_at(p, 1, "IS") && join_is_bool_test_at(p, 2) {
+        // `IS [NOT] TRUE/FALSE/UNKNOWN` は否定を適用した**後**に脱糖する（`NOT (x IS TRUE)` は
+        // `x IS NOT TRUE` であり、`NOT x` とは NULL の扱いが異なる）。
+        let column = p.parse_join_colref()?;
+        p.advance(); // IS
+        let mut not = negated;
+        if p.peek_ident_matches("NOT") {
+            p.advance();
+            not = !not;
+        }
+        let kind = p.expect_ident()?;
+        desugar_bool_test(column, &kind, not)
+    } else if is_col
+        && word_at(p, 1, "NOT")
+        && word_at(p, 2, "IN")
+        && matches!(at(p, 3), Some(Token::Punct('(')))
+        && p.signed_number_at(p.pos.saturating_add(4))
+    {
+        let column = p.parse_join_colref()?;
+        p.advance(); // NOT
+        p.advance(); // IN
+        p.expect_punct('(')?;
+        let branches = parse_numeric_in_branches(p, *leaves, cap, &column)?;
+        // `NOT IN` は各要素の否定の連言。肯定側（`negated` の奇偶）はここで反転する。
+        join_or_of(branches, !negated)?
+    } else if is_col
+        && word_at(p, 1, "IN")
+        && matches!(at(p, 2), Some(Token::Punct('(')))
+        && p.signed_number_at(p.pos.saturating_add(3))
+    {
+        let column = p.parse_join_colref()?;
+        p.advance(); // IN
+        p.expect_punct('(')?;
+        let branches = parse_numeric_in_branches(p, *leaves, cap, &column)?;
+        join_or_of(branches, negated)?
+    } else if is_col && word_at(p, 1, "NOT") && (word_at(p, 2, "IN") || word_at(p, 2, "LIKE")) {
+        // 文字列リストの `IN`・`LIKE` の後置否定。
+        let column = p.parse_join_colref()?;
+        p.advance(); // NOT
+        let leaf = parse_join_where_leaf_after_column(p, true, column)?;
+        negate_join_expr(JoinWhereExpr::Leaf(leaf), !negated)?
+    } else if is_col
+        && matches!(at(p, 1), Some(Token::Punct('<')))
+        && matches!(at(p, 2), Some(Token::Punct('>')))
+    {
+        // `<>`（`!=` も字句段が同じ 2 トークンへ写す）。`=` の否定として読む。
+        let column = p.parse_join_colref()?;
+        p.advance(); // <
+        p.advance(); // >
+        let leaf = parse_join_eq_rhs(p, true, column)?;
+        negate_join_expr(JoinWhereExpr::Leaf(leaf), !negated)?
+    } else {
+        let leaf = parse_join_where_leaf(p, true)?;
+        negate_join_expr(JoinWhereExpr::Leaf(leaf), negated)?
+    };
+    let n = join_leaf_count(&expr);
+    if n > 1 {
+        if leaves.saturating_add(n) > cap.max {
+            return Err(SqlSurfaceError::payload_too_large(cap.msg));
+        }
+        *leaves = leaves.saturating_add(n - 1);
+    }
+    Ok(expr)
+}
+
+/// `pos + off` から `[NOT] TRUE|FALSE|UNKNOWN` が続くか。
+fn join_is_bool_test_at(p: &Parser<'_>, off: usize) -> bool {
+    let kw = |n: usize| match p.tokens.get(p.pos.saturating_add(n)) {
+        Some(Token::Ident(w)) => ["TRUE", "FALSE", "UNKNOWN"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+        _ => false,
+    };
+    let is_not = matches!(
+        p.tokens.get(p.pos.saturating_add(off)),
+        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NOT")
+    );
+    kw(if is_not { off.saturating_add(1) } else { off })
+}
+
+/// `IS [NOT] TRUE/FALSE/UNKNOWN` の脱糖（`not` は `IS NOT` かつ外側の否定の奇偶を畳んだ値）。
+/// 単調な木の中で NULL を偽として扱ってよいよう、NULL を真にする形は `IsNull` との `OR` で表す。
+/// `UNKNOWN` も `BoolEquality` を経由させ、非 BOOLEAN 列を束縛段の型検査で拒否させる。
+fn desugar_bool_test(column: ColumnRef, kind: &str, not: bool) -> JoinWhereExpr {
+    let eq = |value: bool| {
+        JoinWhereExpr::Leaf(JoinWherePredicate::BoolEquality {
+            column: column.clone(),
+            value,
+        })
+    };
+    let null = || {
+        JoinWhereExpr::Leaf(JoinWherePredicate::IsNull {
+            column: column.clone(),
+            negated: false,
+        })
+    };
+    if kind.eq_ignore_ascii_case("TRUE") || kind.eq_ignore_ascii_case("FALSE") {
+        let v = kind.eq_ignore_ascii_case("TRUE");
+        if not {
+            JoinWhereExpr::Or(vec![eq(!v), null()])
+        } else {
+            eq(v)
+        }
+    } else if not {
+        // IS NOT UNKNOWN: TRUE または FALSE。
+        JoinWhereExpr::Or(vec![eq(true), eq(false)])
+    } else {
+        // IS UNKNOWN: TRUE でも FALSE でもない（NULL）。
+        JoinWhereExpr::And(vec![
+            JoinWhereExpr::Or(vec![eq(false), null()]),
+            JoinWhereExpr::Or(vec![eq(true), null()]),
+        ])
+    }
+}
+
+/// 分岐の `OR`（`negated` のときは各分岐を否定した `AND`）。分岐が 1 個なら畳む。
+fn join_or_of(
+    branches: Vec<JoinWhereExpr>,
+    negated: bool,
+) -> Result<JoinWhereExpr, SqlSurfaceError> {
+    let mut out: Vec<JoinWhereExpr> = Vec::with_capacity(branches.len());
+    for b in branches {
+        out.push(negate_join_expr(b, negated)?);
+    }
+    if out.len() == 1 {
+        return out.pop().ok_or_else(|| SqlSurfaceError::Internal {
+            detail: "JOIN WHERE IN list vanished".to_string(),
+        });
+    }
+    Ok(if negated {
+        JoinWhereExpr::And(out)
+    } else {
+        JoinWhereExpr::Or(out)
+    })
+}
+
+/// 論理木を否定する（`negated` が偽なら何もしない）。`AND`／`OR` を入れ替え、葉は
+/// [`negate_join_leaf`] で押し下げる。結果は `AND`／`OR`／葉だけの単調な木のまま。
+fn negate_join_expr(expr: JoinWhereExpr, negated: bool) -> Result<JoinWhereExpr, SqlSurfaceError> {
+    if !negated {
+        return Ok(expr);
+    }
+    Ok(match expr {
+        JoinWhereExpr::And(ch) => JoinWhereExpr::Or(
+            ch.into_iter()
+                .map(|c| negate_join_expr(c, true))
+                .collect::<Result<_, _>>()?,
+        ),
+        JoinWhereExpr::Or(ch) => JoinWhereExpr::And(
+            ch.into_iter()
+                .map(|c| negate_join_expr(c, true))
+                .collect::<Result<_, _>>()?,
+        ),
+        JoinWhereExpr::Leaf(pred) => negate_join_leaf(pred)?,
+    })
+}
+
+/// 比較演算子の否定（`< <= > >=`。`=` は呼び出し元が `< OR >` へ展開する）。
+fn negate_bin_op(op: BinOp) -> Result<BinOp, SqlSurfaceError> {
+    match op {
+        BinOp::Lt => Ok(BinOp::Ge),
+        BinOp::Le => Ok(BinOp::Gt),
+        BinOp::Gt => Ok(BinOp::Le),
+        BinOp::Ge => Ok(BinOp::Lt),
+        _ => Err(SqlSurfaceError::Internal {
+            detail: "JOIN WHERE comparison operator cannot be negated".to_string(),
+        }),
+    }
+}
+
+/// 葉の否定を葉まで押し下げる（`sql::where_negation` と同じ規則。NULL を含む比較は反転前後とも
+/// UNKNOWN なので三値論理でも同値）。`=` の否定は `< OR >`、`IS NULL` は `negated` の反転、
+/// 宣言的な葉は [`JoinWherePredicate::Not`] で包む。
+fn negate_join_leaf(pred: JoinWherePredicate) -> Result<JoinWhereExpr, SqlSurfaceError> {
+    let leaf = JoinWhereExpr::Leaf;
+    Ok(match pred {
+        JoinWherePredicate::IsNull { column, negated } => leaf(JoinWherePredicate::IsNull {
+            column,
+            negated: !negated,
+        }),
+        JoinWherePredicate::NumericCompare {
+            column,
+            op: BinOp::Eq,
+            value,
+        } => JoinWhereExpr::Or(vec![
+            leaf(JoinWherePredicate::NumericCompare {
+                column: column.clone(),
+                op: BinOp::Lt,
+                value: value.clone(),
+            }),
+            leaf(JoinWherePredicate::NumericCompare {
+                column,
+                op: BinOp::Gt,
+                value,
+            }),
+        ]),
+        JoinWherePredicate::NumericCompare { column, op, value } => {
+            leaf(JoinWherePredicate::NumericCompare {
+                column,
+                op: negate_bin_op(op)?,
+                value,
+            })
+        }
+        JoinWherePredicate::ColumnCompare {
+            lhs,
+            op: BinOp::Eq,
+            rhs,
+        } => JoinWhereExpr::Or(vec![
+            leaf(JoinWherePredicate::ColumnCompare {
+                lhs: lhs.clone(),
+                op: BinOp::Lt,
+                rhs: rhs.clone(),
+            }),
+            leaf(JoinWherePredicate::ColumnCompare {
+                lhs,
+                op: BinOp::Gt,
+                rhs,
+            }),
+        ]),
+        JoinWherePredicate::ColumnCompare { lhs, op, rhs } => {
+            leaf(JoinWherePredicate::ColumnCompare {
+                lhs,
+                op: negate_bin_op(op)?,
+                rhs,
+            })
+        }
+        JoinWherePredicate::Not(inner) => leaf(*inner),
+        declarative @ (JoinWherePredicate::Equality { .. }
+        | JoinWherePredicate::Prefix { .. }
+        | JoinWherePredicate::Compare { .. }
+        | JoinWherePredicate::BoolEquality { .. }
+        | JoinWherePredicate::BoolColumn { .. }
+        | JoinWherePredicate::InList { .. }) => {
+            leaf(JoinWherePredicate::Not(Box::new(declarative)))
+        }
+    })
 }
 
 /// 比較演算子の右辺が列参照（`Ident`／`QualifiedIdent`。`true`／`false` を除く）か。
@@ -24974,6 +25319,57 @@ fn parse_join_where_leaf(
     dml: bool,
 ) -> Result<JoinWherePredicate, SqlSurfaceError> {
     let column = p.parse_join_colref()?;
+    parse_join_where_leaf_after_column(p, dml, column)
+}
+
+/// `=` の右辺（`=` は消費済み）。`<>` の右辺にも使う。
+fn parse_join_eq_rhs(
+    p: &mut Parser<'_>,
+    dml: bool,
+    column: ColumnRef,
+) -> Result<JoinWherePredicate, SqlSurfaceError> {
+    if dml && p.signed_number_at(p.pos) {
+        let value = p.expect_signed_number("JOIN WHERE comparison")?;
+        return Ok(JoinWherePredicate::NumericCompare {
+            column,
+            op: BinOp::Eq,
+            value,
+        });
+    }
+    if join_rhs_is_colref(p.peek()) {
+        let rhs = p.parse_join_colref()?;
+        return Ok(JoinWherePredicate::ColumnCompare {
+            lhs: column,
+            op: BinOp::Eq,
+            rhs,
+        });
+    }
+    match p.peek().cloned() {
+        Some(Token::StringLiteral(_)) => {
+            let value = p.expect_string_literal()?;
+            Ok(JoinWherePredicate::Equality { column, value })
+        }
+        Some(Token::Ident(w))
+            if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false") =>
+        {
+            p.advance();
+            Ok(JoinWherePredicate::BoolEquality {
+                column,
+                value: w.eq_ignore_ascii_case("true"),
+            })
+        }
+        other => Err(SqlSurfaceError::unsupported(format!(
+            "unsupported JOIN WHERE literal, got {other:?}"
+        ))),
+    }
+}
+
+/// 列参照を読んだ後の葉の残り（比較・`LIKE`・`IN`・`IS NULL`・bool 列の裸参照）。
+fn parse_join_where_leaf_after_column(
+    p: &mut Parser<'_>,
+    dml: bool,
+    column: ColumnRef,
+) -> Result<JoinWherePredicate, SqlSurfaceError> {
     let pred = match p.peek() {
         // DML 専用: `<colref> IS [NOT] NULL`（Issue #3295）。`IS` に続く形がこれ以外
         // （`IS TRUE`・`IS [NOT] DISTINCT FROM` 等）は従来どおり `42601`。
@@ -24993,42 +25389,7 @@ fn parse_join_where_leaf(
         }
         Some(Token::Punct('=')) => {
             p.advance();
-            if dml && p.signed_number_at(p.pos) {
-                let value = p.expect_signed_number("JOIN WHERE comparison")?;
-                return Ok(JoinWherePredicate::NumericCompare {
-                    column,
-                    op: BinOp::Eq,
-                    value,
-                });
-            }
-            if join_rhs_is_colref(p.peek()) {
-                let rhs = p.parse_join_colref()?;
-                return Ok(JoinWherePredicate::ColumnCompare {
-                    lhs: column,
-                    op: BinOp::Eq,
-                    rhs,
-                });
-            }
-            match p.peek().cloned() {
-                Some(Token::StringLiteral(_)) => {
-                    let value = p.expect_string_literal()?;
-                    JoinWherePredicate::Equality { column, value }
-                }
-                Some(Token::Ident(w))
-                    if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false") =>
-                {
-                    p.advance();
-                    JoinWherePredicate::BoolEquality {
-                        column,
-                        value: w.eq_ignore_ascii_case("true"),
-                    }
-                }
-                other => {
-                    return Err(SqlSurfaceError::unsupported(format!(
-                        "unsupported JOIN WHERE literal, got {other:?}"
-                    )))
-                }
-            }
+            return parse_join_eq_rhs(p, dml, column);
         }
         Some(Token::Ident(w)) if w.eq_ignore_ascii_case("LIKE") => {
             p.advance();
@@ -34897,15 +35258,24 @@ mod tests {
             "DELETE FROM a USING b WHERE a.id = b.id AND b.m IS NULL AND a.n IS NOT NULL",
             "DELETE FROM a USING b WHERE a.id = b.id AND a.n IN (1, 2, -3)",
             "UPDATE a SET x = b.y FROM b WHERE a.id = b.id OR (a.n < 5 AND b.y IS NULL)",
+            // Issue #4368: 否定・`<>`・`IS TRUE` 系は UPDATE ... FROM／DELETE ... USING の WHERE だけが受理する。
+            "DELETE FROM a USING b WHERE a.id = b.id AND NOT a.n = 1",
+            "DELETE FROM a USING b WHERE a.id = b.id AND a.n IS TRUE",
+            "DELETE FROM a USING b WHERE a.id = b.id AND a.n <> 1",
+            "DELETE FROM a USING b WHERE a.id = b.id AND a.n != 1",
+            "DELETE FROM a USING b WHERE a.id = b.id AND a.k NOT LIKE 'x%'",
+            "DELETE FROM a USING b WHERE a.id = b.id AND a.n NOT IN (1, 2)",
+            "DELETE FROM a USING b WHERE a.id = b.id AND a.k NOT IN ('x', 'y')",
+            "DELETE FROM a USING b WHERE a.id = b.id AND NOT (a.f IS NOT UNKNOWN OR b.f IS FALSE)",
+            "DELETE FROM a USING b WHERE a.id <> b.id",
         ] {
             dml(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         }
         for sql in [
-            "DELETE FROM a USING b WHERE a.id = b.id AND NOT a.n = 1",
-            "DELETE FROM a USING b WHERE a.id = b.id AND a.n IS TRUE",
             "DELETE FROM a USING b WHERE a.id = b.id AND a.n IS DISTINCT FROM 1",
-            "DELETE FROM a USING b WHERE a.id = b.id AND a.n <> 1",
             "DELETE FROM a USING b WHERE a.id = b.id AND a.n IN (SELECT 1)",
+            "DELETE FROM a USING b WHERE a.id = b.id AND NOT a.n IS DISTINCT FROM 1",
+            "DELETE FROM a USING b WHERE a.id = b.id AND a.n IS NOT",
         ] {
             assert_eq!(dml(sql).expect_err(sql).wire_code(), "42601", "{sql}");
         }
@@ -34926,6 +35296,125 @@ mod tests {
         ] {
             assert_eq!(
                 validate_sql(sql, &lookup).expect_err(sql).wire_code(),
+                "42601",
+                "{sql}"
+            );
+        }
+    }
+
+    /// Issue #4368: DML の WHERE は否定を葉まで押し下げる。木は `AND`／`OR`／葉だけで、`Not` は宣言的な葉の
+    /// 上にだけ置く。MERGE の ON・WHEN と SELECT の JOIN は同じ入力を `42601` で拒否し続ける。
+    #[test]
+    fn dml_where_pushes_negation_down_to_leaves() {
+        use super::*;
+        let parse = |sql: &str, ext: bool| {
+            let toks = crate::sql::lexer::tokenize(sql).expect("lex");
+            let mut p = Parser::new(&toks);
+            let r = if ext {
+                parse_join_where_dml_from(&mut p)
+            } else {
+                parse_join_where_dml(&mut p)
+            };
+            r.and_then(|e| p.expect_end_of_statement().map(|()| e))
+        };
+        fn assert_monotone(e: &JoinWhereExpr) {
+            match e {
+                JoinWhereExpr::And(ch) | JoinWhereExpr::Or(ch) => {
+                    ch.iter().for_each(assert_monotone)
+                }
+                JoinWhereExpr::Leaf(JoinWherePredicate::Not(inner)) => assert!(
+                    matches!(
+                        **inner,
+                        JoinWherePredicate::Equality { .. }
+                            | JoinWherePredicate::Prefix { .. }
+                            | JoinWherePredicate::Compare { .. }
+                            | JoinWherePredicate::BoolEquality { .. }
+                            | JoinWherePredicate::BoolColumn { .. }
+                            | JoinWherePredicate::InList { .. }
+                    ),
+                    "{inner:?}"
+                ),
+                JoinWhereExpr::Leaf(_) => {}
+            }
+        }
+        let leaf = JoinWhereExpr::Leaf;
+        let col = |n: &str| ColumnRef::unqualified(n);
+        // `NOT (A AND B)` は `NOT A OR NOT B`、`NOT (A OR B)` は `NOT A AND NOT B`。
+        let e = parse("NOT (a = 'x' AND b = 'y')", true).expect("not and");
+        assert_eq!(
+            e,
+            JoinWhereExpr::Or(vec![
+                leaf(JoinWherePredicate::Not(Box::new(
+                    JoinWherePredicate::Equality {
+                        column: col("a"),
+                        value: "x".to_string()
+                    }
+                ))),
+                leaf(JoinWherePredicate::Not(Box::new(
+                    JoinWherePredicate::Equality {
+                        column: col("b"),
+                        value: "y".to_string()
+                    }
+                ))),
+            ])
+        );
+        let e = parse("NOT (a = 'x' OR b IS NULL)", true).expect("not or");
+        assert!(matches!(&e, JoinWhereExpr::And(ch) if ch.len() == 2));
+        // 二重否定は元に戻る。
+        assert_eq!(
+            parse("NOT NOT a = 'x'", true).expect("double"),
+            parse("a = 'x'", true).expect("plain")
+        );
+        // `<>` は数値で `< OR >`、文字列で `NOT =`。`!=` も同じ。
+        assert_eq!(
+            parse("n <> 1", true).expect("ne"),
+            parse("n != 1", true).expect("bang")
+        );
+        assert!(
+            matches!(parse("n <> 1", true).expect("ne"), JoinWhereExpr::Or(ch) if ch.len() == 2)
+        );
+        // `IS [NOT] TRUE` は極性の適用後に脱糖する: `NOT (f IS TRUE)` は `f IS NOT TRUE`。
+        assert_eq!(
+            parse("NOT (f IS TRUE)", true).expect("not is true"),
+            parse("f IS NOT TRUE", true).expect("is not true")
+        );
+        assert_ne!(
+            parse("NOT (f IS TRUE)", true).expect("not is true"),
+            parse("NOT f", true).expect("not f")
+        );
+        for sql in [
+            "NOT (a = 'x' AND (b <> 2 OR NOT c LIKE 'p%'))",
+            "a NOT IN (1, 2, 3) AND NOT (b IN ('x') OR c IS UNKNOWN)",
+            "x <> y OR NOT (x = y)",
+        ] {
+            assert_monotone(&parse(sql, true).unwrap_or_else(|e| panic!("{sql}: {e:?}")));
+        }
+        // 脱糖後の葉数の上限（`NOT IN` は要素ごとの `< OR >` で葉が 2 倍になる）。
+        let many = (0..200)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            parse(&format!("a NOT IN ({many})"), true)
+                .expect_err("expanded leaves")
+                .wire_code(),
+            "54000"
+        );
+        // 連続する `NOT` は括弧と同じ深さ上限で有界。
+        let deep = format!("{}a = 'x'", "NOT ".repeat(MAX_WHERE_GROUP_DEPTH + 8));
+        assert_eq!(parse(&deep, true).expect_err("deep").wire_code(), "54000");
+        // MERGE の ON・WHEN（`parse_join_where_dml`）は広げない。
+        for sql in [
+            "NOT a = 'x'",
+            "NOT (a = 1)",
+            "a <> 1",
+            "a != 'x'",
+            "f IS TRUE",
+            "a NOT IN (1, 2)",
+            "a NOT LIKE 'x%'",
+        ] {
+            assert_eq!(
+                parse(sql, false).expect_err(sql).wire_code(),
                 "42601",
                 "{sql}"
             );

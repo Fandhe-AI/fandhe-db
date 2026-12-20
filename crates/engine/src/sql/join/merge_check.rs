@@ -141,6 +141,17 @@ pub(crate) fn map_refs(
                 column: f(column)?,
                 negated: *negated,
             },
+            // MERGE の文法は生成しない。到達しても列参照だけを書き換えて形を保つ。
+            JoinWherePredicate::Not(inner) => {
+                match map_refs(&JoinWhereExpr::Leaf((**inner).clone()), f)? {
+                    JoinWhereExpr::Leaf(l) => JoinWherePredicate::Not(Box::new(l)),
+                    _ => {
+                        return Err(SqlSurfaceError::Internal {
+                            detail: "negated leaf mapped to a non-leaf".to_string(),
+                        })
+                    }
+                }
+            }
         }),
     })
 }

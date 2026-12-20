@@ -417,8 +417,7 @@ fn pair_limit_is_enforced_without_side_effects() {
     );
 }
 
-/// fail-closed: VECTOR 列・FROM 側の疑似列 id を使う残余は `0A000`、サブクエリ・`NOT`・`IS TRUE` は
-/// `42601`。Describe と Execute のコードが一致し、行は変わらない。
+/// fail-closed: VECTOR 列・FROM 側の疑似列 id を使う残余は `0A000`、サブクエリは `42601`・非 BOOLEAN 列の `IS TRUE` は `22000`。Describe と Execute のコードが一致し、行は変わらない。
 // intentional: docs/design/update-from-delete-using.md
 #[test]
 fn unsupported_residual_forms_fail_closed() {
@@ -445,16 +444,12 @@ fn unsupported_residual_forms_fail_closed() {
             "22000",
         ),
         (
-            "DELETE FROM t USING s WHERE t.x < s.v AND NOT t.k = s.k",
-            "42601",
-        ),
-        (
             "DELETE FROM t USING s WHERE t.x < s.v AND t.x IN (SELECT 1)",
             "42601",
         ),
         (
             "DELETE FROM t USING s WHERE t.x < s.v AND t.x IS TRUE",
-            "42601",
+            "22000",
         ),
     ] {
         assert_eq!(code(run(&core, &alice, sql)), want, "{sql}");

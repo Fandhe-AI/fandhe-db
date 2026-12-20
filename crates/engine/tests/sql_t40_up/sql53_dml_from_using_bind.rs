@@ -528,17 +528,9 @@ fn rejected_forms_fail_closed_with_expected_codes() {
              USING OPERATION_ID 'p2' PARTITIONED",
             "42601",
         ),
-        // WHERE の対象外構文（サブクエリ・NOT・IS TRUE）
+        // WHERE の対象外構文（サブクエリ）
         (
             "UPDATE docs SET lang = 'x' FROM langs WHERE docs.lang IN (SELECT lang FROM langs LIMIT 1)",
-            "42601",
-        ),
-        (
-            "UPDATE docs SET lang = 'x' FROM langs WHERE docs.lang = langs.lang AND langs.flag IS TRUE",
-            "42601",
-        ),
-        (
-            "DELETE FROM docs USING langs WHERE NOT docs.lang = langs.lang",
             "42601",
         ),
         // SET 左辺の修飾
