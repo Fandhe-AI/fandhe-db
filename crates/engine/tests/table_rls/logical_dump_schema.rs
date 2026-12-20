@@ -173,6 +173,7 @@ fn populate(core: &EngineCore, t: &str) {
         "ALTER TABLE parent FORCE ROW LEVEL SECURITY",
         "CREATE ROLE reporter LOGIN PASSWORD 'pw' CONNECTION LIMIT 3 VALID UNTIL '2031-02-03 04:05:06.25+09'",
         "CREATE ROLE batch NOLOGIN NOINHERIT CREATEDB",
+        "CREATE POLICY pol_role ON parent FOR UPDATE TO reporter, batch USING (id > 0)",
     ] {
         ok(core, t, sql);
     }
@@ -188,6 +189,14 @@ fn schema_ddl_round_trips_to_an_identical_dump() {
     populate(&src, "tenant-a");
     let scope = SchemaDdlScope::shared_and_tenant("tenant-a");
     let first = dump(&src, &scope).expect("dump");
+    // `TO` の名前付きロールは ID ではなく名前で書き出す（#4371）。
+    assert!(
+        first
+            .iter()
+            .any(|(_, sql)| sql.contains("CREATE POLICY \"pol_role\"")
+                && sql.contains(" TO \"reporter\", \"batch\" USING (")),
+        "{first:?}"
+    );
     let dst = open_core(&p2);
     replay(&dst, "tenant-a", &first);
     let second = dump(&dst, &scope).expect("dump again");

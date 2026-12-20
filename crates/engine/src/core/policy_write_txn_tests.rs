@@ -438,17 +438,26 @@ fn force_is_visible_only_inside_the_write_txn() {
     assert!(!confirmed().forced);
 }
 
-/// `TO` に名前付きロールを書く形は DDL の段で拒否される（autocommit・Tx 内とも同じ SQLSTATE）。
-// tracked: #3534
+/// `TO` の名前付きロールは autocommit・Tx 内とも同じ結果になる。実在すれば受理し、不在は同じ SQLSTATE で拒否する。
 #[test]
-fn named_role_target_is_rejected_at_ddl_in_both_paths() {
+fn named_role_target_resolves_identically_in_both_paths() {
     let (core, _g) = fixture(true);
-    let sql = "CREATE POLICY pr ON docs FOR ALL TO alice USING (lang = 'en')";
     let mut a = alice();
-    let want = auto(&core, &mut a, sql);
-    assert!(want.starts_with("err "), "{want}");
-    let mut txn = core.new_session_transaction();
-    tx_ok(&core, &mut a, &mut txn, "BEGIN");
-    let got = norm(core.execute_sql_in_txn(&ctx(), &mut a, &mut txn, sql));
-    assert_eq!(got, want);
+    for target in ["alice", "ghost", "CURRENT_USER"] {
+        let sql = format!("CREATE POLICY px ON docs FOR ALL TO {target} USING (lang = 'en')");
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut a, &mut txn, "BEGIN");
+        let got = norm(core.execute_sql_in_txn(&ctx(), &mut a, &mut txn, &sql));
+        tx_ok(&core, &mut a, &mut txn, "ROLLBACK");
+        let want = auto(&core, &mut a, &sql);
+        assert_eq!(got, want, "{target}");
+        assert_eq!(
+            want.starts_with("ok "),
+            target != "ghost",
+            "{target}: {want}"
+        );
+        if target != "ghost" {
+            auto(&core, &mut a, "DROP POLICY px ON docs");
+        }
+    }
 }

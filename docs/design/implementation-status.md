@@ -4415,3 +4415,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `DISCARD ALL` を `ParsedSql::DiscardAll` として束縛し、Idle の単一文だけで `SessionState::discard_all_reset`（全フィールドを分解）の戻り値へ差し替え、held 登録簿を閉じる。Tx の中は `25001`（Tx は失敗状態）、複数文メッセージは分割の段階で全体を `25001`、Tx 文脈の無い入口は `0A000`。wire 層は `take_discard_all` の印を各要求の前に消費し、名前付きの準備済み文・portal の破棄と Sync 区間の巻き戻し先の差し替えを行う。拡張クエリで先行 Execute のある `DISCARD ALL` は `25001`。
 - テスト: `sql_named/sql_discard_all.rs`・`wire_proto/wire27_discard_all.rs`・`mode.rs`／`statement_splitter.rs`／`allowlist/discard.rs` の単体。照合は `scripts/pg17_compare/discard_all`（実測は `discard-all.md`）。
 - 対象外: `RESET ALL`・`DEALLOCATE ALL`（`42601` のまま。受け皿の open Issue なし）、`DISCARD PLANS`／`SEQUENCES`／`TEMP` の受理、実行中の portal を残す PG17 の細部。
+
+## Issue #4371 `CREATE POLICY ... TO <名前付きロール>` を受理する
+
+- 変更: `TO` の名前付きロール・`CURRENT_USER`／`CURRENT_ROLE`・`SESSION_USER` を受理した。構文段は未解決の `PolicyRoleSpec` を返し（`sql/allowlist/policy.rs`）、実行段が同じ write txn でロール ID へ解決する（`sql/policy_ddl.rs`。不在・他テナントは同じ `42704`、`TO NONE` は `42939`、17 件目以降は `54000`）。blob はタグ 1 + ロール ID を足した（版は 1 のまま。`catalog/policy.rs`）。
+- 適用: `policy_applicability::retain_applicable` を読み取り・書き込み・カーソルの指紋の 3 点へ結線した（継承込み。ロール未束縛で名前付きの定義が該当する文は固定文言の `0A000`、保存 ID の不在・探索の失敗は `XX000`）。現在ロールは `RowSecurityScope` が運び、COPY はバッチが引き継ぐ。
+- 依存・出力: `DROP ROLE` は `policies_reference_role_in_txn` で `2BP01`。DDL 出力は `TO "<名前>"` を出し、引けなければダンプ全体を失敗させる。
+- 照合: `postgres:17` で受理・SQLSTATE・保存結果・継承・RESTRICTIVE・`DROP ROLE`・改名を照合した。結果と差は `row-security-policy-composition.md` の「`TO` の名前付きロール（#4371）」節。
+- 拒否（残る形）: `BYPASSRLS`・所有者による除外は false 固定（tracked: #3534）。DDL の後の `SET ROLE`・ロールとポリシーの印が混ざった Tx の後続文は固定文言の `0A000`（tracked: #3533）。`DROP OWNED`／`REASSIGN OWNED` はポリシーの `TO` を扱わず `0A000`（tracked: #3534）。
+- 依存・`unsafe`・CI の変更なし。

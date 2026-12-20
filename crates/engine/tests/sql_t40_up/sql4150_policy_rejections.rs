@@ -87,23 +87,30 @@ fn mixture_with_an_empty_schema_accepts_copy_like_select() {
     }
 }
 
-/// `TO` に名前付きロールを書いた DDL は、autocommit と同じ拒否（後続文には届かない）。
-// tracked: #3534
+/// `TO` に名前付きロールを書いた DDL は、autocommit と同じ結果（実在は受理・不在は同じ拒否）になる。
 #[test]
-fn named_role_target_is_rejected_like_autocommit() {
+fn named_role_target_resolves_like_autocommit() {
     let (core, _g) = world("sql4150_to", true);
-    let ddl = "CREATE POLICY pr ON docs FOR ALL TO bob USING (true)";
-    let mut a = alice();
-    let want = core
-        .execute_sql_in_session(&ctx("t1"), &mut a, ddl)
-        .expect_err("autocommit");
-    let mut s = alice();
-    let mut txn = begin(&core, &mut s, &[]);
-    let got = core
-        .execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, ddl)
-        .expect_err("txn");
-    assert_eq!(got.wire_code(), want.wire_code());
-    assert_eq!(got.to_string(), want.to_string());
+    for target in ["bob", "ghost"] {
+        let ddl = format!("CREATE POLICY pr ON docs FOR ALL TO {target} USING (true)");
+        let mut s = alice();
+        let mut txn = begin(&core, &mut s, &[]);
+        let got = core.execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, &ddl);
+        core.execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, "ROLLBACK")
+            .expect("rollback");
+        let mut a = alice();
+        let want = core.execute_sql_in_session(&ctx("t1"), &mut a, &ddl);
+        assert_eq!(got.is_ok(), target == "bob", "{target}");
+        assert_eq!(got.is_ok(), want.is_ok(), "{target}");
+        if let (Err(g), Err(w)) = (&got, &want) {
+            assert_eq!(g.wire_code(), w.wire_code());
+            assert_eq!(g.to_string(), w.to_string());
+        }
+        if want.is_ok() {
+            core.execute_sql_in_session(&ctx("t1"), &mut a, "DROP POLICY pr ON docs")
+                .expect("cleanup");
+        }
+    }
 }
 
 /// ポリシー DDL の前に Parse した文は、DDL の後の Execute で再照合・再 Bind され、新しいポリシーに従う

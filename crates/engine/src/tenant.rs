@@ -401,6 +401,10 @@ pub enum TenantWriteError {
     /// `query would be affected by row-level security policy for table "..."` で、保持するのは
     /// 自テナントの表名だけ（`WITH CHECK` 違反とは別 variant）。
     RowSecurityOffRejected { table: String },
+    /// 名前付きロール宛のポリシーがある表への書き込みを、ロール未束縛のセッションが行おうとした拒否
+    /// （RLS-13・Issue #4371）。どのポリシーが適用されるか決められないため、行を書く前に固定文言の
+    /// `0A000` で拒否する（表名・ポリシー名・ロール名を含めない。fail-closed）。
+    PolicyRoleUnbound,
     /// 上記と同じ commit 前 abort 契約だが、原因が `RETURNING` 結果セットの
     /// バイト量上限超過（`sql::returning::MAX_RETURNING_RESULT_BYTES`）である
     /// 場合の専用 variant。`54000`（`PayloadTooLarge`）へ写像し、クライアントが
@@ -825,7 +829,8 @@ impl crate::error_format::ClassifiedError for TenantWriteError {
             TenantWriteError::TruncateReferencedByForeignKey { .. } => {
                 ErrorClass::FeatureNotSupported
             }
-            TenantWriteError::GeneratedColumnWriteUnsupported => ErrorClass::FeatureNotSupported,
+            TenantWriteError::GeneratedColumnWriteUnsupported
+            | TenantWriteError::PolicyRoleUnbound => ErrorClass::FeatureNotSupported,
             TenantWriteError::UniqueViolation => ErrorClass::UniqueViolation,
             TenantWriteError::CheckViolation { .. } => ErrorClass::CheckViolation,
             TenantWriteError::WithCheckOptionViolation => ErrorClass::WithCheckOptionViolation,
@@ -954,6 +959,9 @@ impl std::fmt::Display for TenantWriteError {
                 f,
                 "writes to tables with generated columns are not supported yet"
             ),
+            TenantWriteError::PolicyRoleUnbound => {
+                write!(f, "{}", crate::sql::policy_applicability::MSG_ROLE_UNBOUND)
+            }
             TenantWriteError::UniqueViolation => write!(f, "unique constraint violation"),
             // 制約名のみを含む固定文言（行の値・id・テナントは含めない。
             // security.md P0）。
@@ -1047,6 +1055,7 @@ impl std::fmt::Debug for TenantWriteError {
             TenantWriteError::GeneratedColumnWriteUnsupported => {
                 f.write_str("GeneratedColumnWriteUnsupported")
             }
+            TenantWriteError::PolicyRoleUnbound => f.write_str("PolicyRoleUnbound"),
             TenantWriteError::UniqueViolation => f.write_str("UniqueViolation"),
             TenantWriteError::CheckViolation { .. } => f.write_str("CheckViolation(<redacted>)"),
             TenantWriteError::WithCheckOptionViolation => f.write_str("WithCheckOptionViolation"),

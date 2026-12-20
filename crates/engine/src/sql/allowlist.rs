@@ -78,7 +78,7 @@ mod policy;
 pub(crate) use policy::{
     is_alter_policy_statement, is_create_policy_statement, is_drop_policy_statement,
     validate_alter_policy_tokens, validate_create_policy_tokens, validate_drop_policy_tokens,
-    AlterPolicyAction,
+    AlterPolicyAction, PolicyRoleSpec,
 };
 pub use policy::{ValidatedAlterPolicy, ValidatedCreatePolicy, ValidatedDropPolicy};
 

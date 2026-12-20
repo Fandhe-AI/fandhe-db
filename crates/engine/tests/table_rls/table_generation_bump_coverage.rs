@@ -271,7 +271,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 全書き込み経路（INSERT・UPSERT・UPDATE・DELETE）は `with_txn` に集約され、`f` のクロージャ内で
     // `bump_table_generation_in_txn` を呼んでから `TxnEffect::Wrote` を返す。`with_txn` は commit 成功後
     // フックを持つ `with_txn_post_commit`（`commit_and_finish` を呼ぶ）の薄いラッパーである。
-    ("tenant.rs", 664),
+    ("tenant.rs", 668),
     // 以下は専用のカタログ表だけを書く保守 commit で、行ストア（`user_rows/{table}`）も表の世代も変えないため
     // `bump_table_generation_in_txn` を伴わない（`catalog/sequence.rs`・`catalog/namespace.rs` のエントリは
     // 末尾にまとめてある）。
@@ -286,7 +286,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // - ロール（Issue #1961〜#1963）: `Storage::create_role`／`drop_roles`／`alter_role`／`rename_role` は
     //   ロール定義の専用 redb 表（`roles` ほか）だけを書く。ACL・メンバーシップも ID 参照のみで、検査ゲートも
     //   世代ではなくカタログを直接読むため、どの表の行・スキーマ・`table_generation` にも影響しない。
-    ("catalog/role.rs", 1530),
+    ("catalog/role.rs", 1533),
     // Issue #3573（`sql/cursor_recheck/tests.rs`）: 持ち越したカーソルの再検査の単体テスト。ロール行・ACL・ビュー・
     // ポリシー等のカタログ表への種まきと確定だけを行う `#[cfg(test)]` 内の補助で、行・スキーマ定義を書かず
     // `table_generation` に影響しないため世代 bump は不要（同じ理由で対象外）。

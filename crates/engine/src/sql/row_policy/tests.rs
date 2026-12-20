@@ -3,7 +3,7 @@
 //! 行ごとの評価（合成規則の全行列）は `tests/table_rls/rls13_policy_using.rs` が独立オラクルで固定する。
 
 use super::*;
-use crate::catalog::policy::{PolicyDef, PolicyExprs};
+use crate::catalog::policy::{PolicyDef, PolicyExprs, PolicyRole};
 use crate::catalog::row_security::RowSecurityAction;
 use crate::catalog::{ColumnDef, ColumnType};
 use crate::sql::allowlist::SqlSurfaceError;
@@ -39,7 +39,7 @@ fn add_policy(storage: &Storage, tenant: &str, name: &str, permissive: bool, usi
         name: name.to_string(),
         permissive,
         command: PolicyCommand::All,
-        roles: Vec::new(),
+        roles: vec![PolicyRole::Public],
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),

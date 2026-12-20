@@ -5699,6 +5699,9 @@ pub(crate) fn map_write_error(
                 "writes to tables with generated columns are not supported yet",
             )
         }
+        TenantWriteError::PolicyRoleUnbound => SqlSurfaceError::feature_not_supported(
+            crate::sql::policy_applicability::MSG_ROLE_UNBOUND,
+        ),
         // `FOREIGN KEY` の参照アクション（`CASCADE`・`SET NULL`・`SET DEFAULT`。
         // Issue #1076）の連鎖が深さ・行数の上限を超えた。`_` 節（`XX000`）へ丸めると
         // クライアントが上限超過をサーバー内部事象と取り違える。

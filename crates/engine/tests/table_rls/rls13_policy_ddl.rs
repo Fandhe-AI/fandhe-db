@@ -180,6 +180,8 @@ fn create_alter_drop_succeed_and_alter_keeps_unspecified_clauses() {
     );
 }
 
+// 拒否の SQLSTATE が PostgreSQL と一致することを確かめるテスト（拒否固定ではない）。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn sqlstates_follow_postgresql() {
     let (_g, core) = open_fixture("pol-sqlstate");
@@ -227,10 +229,10 @@ fn sqlstates_follow_postgresql() {
             "42601",
         ),
         ("CREATE POLICY r ON t FOR INSERT USING (n > 1)", "42601"),
-        // 未対応の形（ロール機構は後続）。
-        ("CREATE POLICY r ON t TO alice", "0A000"),
-        ("CREATE POLICY r ON t TO CURRENT_USER", "0A000"),
-        ("ALTER POLICY p ON t TO alice", "0A000"),
+        // `TO` の不在のロール・予約名（受理側は `rls13_policy_named_roles`）。
+        ("CREATE POLICY r ON t TO ghost", "42704"),
+        ("ALTER POLICY p ON t TO ghost", "42704"),
+        ("CREATE POLICY r ON t TO none", "42939"),
     ] {
         assert_eq!(code_as(&core, "alice", &mut s, sql), want, "{sql}");
     }

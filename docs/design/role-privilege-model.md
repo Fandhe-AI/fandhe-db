@@ -382,7 +382,7 @@ Issue #1962 は決定 D1・D2 のうち、`CREATE ROLE`／`CREATE USER`／`DROP 
 
 ### DROP ROLE の依存検査
 
-1 件ごとに、解決（無ければ `42704`、`IF EXISTS` は skip）→ 依存検査（`2BP01`）→ メンバーシップの掃除（member 側・granted 側の両方。PostgreSQL と同じく依存扱いにしない）→ 削除の順で行う。依存検査は `role_has_dependents_in_txn` に集約し、現在は ACL の付与先・付与者だけを見る。所有者（#2236）・ポリシーの `TO <ロール>`（#2278 段 2）の検査はこの関数へ足す。
+1 件ごとに、解決（無ければ `42704`、`IF EXISTS` は skip）→ 依存検査（`2BP01`）→ メンバーシップの掃除（member 側・granted 側の両方。PostgreSQL と同じく依存扱いにしない）→ 削除の順で行う。依存検査は `role_has_dependents_in_txn` に集約し、ACL の付与先・付与者・既定権限・所有者（#2236）・ポリシーの `TO <ロール>`（#4371）を見る。
 
 ### 判断の記録
 

@@ -11,7 +11,9 @@ use super::super::function::{
     list_functions_in_source, FunctionDef, FunctionLanguage, Parallel, ReturnShape, Security,
     Volatility,
 };
-use super::super::policy::{list_policies_in_source, PolicyCommand, PolicyDef, PolicyRole};
+use super::super::policy::{
+    list_policies_in_source, names_roles, PolicyCommand, PolicyDef, PolicyRole,
+};
 use super::super::role::list_roles_in_txn;
 use super::super::row_security::row_security_state_in_txn;
 use super::super::trigger::{
@@ -365,6 +367,7 @@ pub(super) fn export_triggers<E>(
 
 fn render_policy<E>(
     ctx: &Ctx<'_>,
+    tenant: &str,
     table_key: &str,
     def: &PolicyDef,
 ) -> Result<String, SchemaDdlError<E>> {
@@ -384,10 +387,28 @@ fn render_policy<E>(
         PolicyCommand::Update => " FOR UPDATE",
         PolicyCommand::Delete => " FOR DELETE",
     });
-    // `TO` 句の対象は PUBLIC のみ（名前付きロールは持てない）。省略時も PUBLIC。
-    for r in &def.roles {
-        match r {
-            PolicyRole::Public => {}
+    // `TO` は名前付きロールだけ出す（PUBLIC は省略時と同じ）。ID を名前へ引けなければ、復元時に対象が広がる
+    // PUBLIC への置き換えはせずダンプ全体を失敗させる（fail-closed）。
+    if names_roles(&def.roles) {
+        let roles = list_roles_in_txn(ctx.rt, tenant)?;
+        s.push_str(" TO ");
+        for (i, r) in def.roles.iter().enumerate() {
+            let PolicyRole::Role(id) = r else {
+                return Err(CatalogError::CorruptSchema(
+                    "invalid policy catalog entry".to_string(),
+                )
+                .into());
+            };
+            let Some(role) = roles.iter().find(|d| d.id == *id) else {
+                return Err(CatalogError::CorruptSchema(
+                    "invalid policy catalog entry".to_string(),
+                )
+                .into());
+            };
+            if i > 0 {
+                s.push_str(", ");
+            }
+            push_ident(&mut s, &role.name)?;
         }
     }
     if let Some(u) = &def.using_sql {
@@ -413,7 +434,7 @@ pub(super) fn export_row_security_and_policies<E>(
     };
     for key in tenant_table_keys::<E>(ctx)? {
         for def in list_policies_in_source(ctx.rt, tenant, &key)? {
-            let sql = render_policy(ctx, &key, &def)?;
+            let sql = render_policy(ctx, tenant, &key, &def)?;
             out.emit(DdlSection::PostData, DdlObjectKind::Policy, &sql)?;
         }
         let state = row_security_state_in_txn(ctx.rt, tenant, &key)?;
