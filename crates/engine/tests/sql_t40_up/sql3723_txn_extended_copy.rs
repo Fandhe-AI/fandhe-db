@@ -376,14 +376,14 @@ fn assert_rejected(label: &str, setup: &[&str], ddl: &[&str], sql: &str) {
 
 const COPY_T: &str = "COPY t (id, body) FROM STDIN USING OPERATION_ID 'c3723-rej'";
 
-/// 権限・ポリシー等の DDL（`guarded`）の後は拒否のまま（確定済みカタログから権限を読むため）。
-// tracked: #3533
+/// 関数の DDL を含む `guarded` の後は拒否のまま（確定済みカタログから権限を読むため）。
+// tracked: #4350
 #[test]
 fn extended_copy_after_guarded_ddl_is_still_rejected() {
     assert_rejected(
         "guarded",
-        &[],
-        &["CREATE ROLE rx", "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
+        &["CREATE FUNCTION f3723() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$"],
+        &["CREATE ROLE rx", "DROP FUNCTION f3723"],
         COPY_T,
     );
 }
@@ -506,12 +506,11 @@ fn extended_copy_with_an_owner_equivalent_bound_role_after_ddl_is_accepted() {
     }
 }
 
-/// ACL の照会が要る主体の拡張クエリの `COPY` は、DDL 済みの Tx では拒否のまま（#3533 の残件。Issue #3818）。
+/// ACL の照会が要る主体の拡張クエリの `COPY` も、DDL 済みの Tx で受理する（Issue #4343。付与のある宛先だけ）。
 /// 所有者が DDL を積み、主体が同じ `SessionTransaction` で流す形はテスト上の形で、実接続では起きない。
 /// 実接続で ACL の対象が DDL 済みの Tx に到達する形は `sql3818_acl_subject_ddl_reachability` が固定する。
-// tracked: #3533
 #[test]
-fn extended_copy_with_an_acl_subject_after_ddl_is_still_rejected() {
+fn extended_copy_with_an_acl_subject_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql3723-acl-subject");
     let c = ctx("alice");
     let mut op = session_for("alice");
@@ -532,12 +531,10 @@ fn extended_copy_with_an_acl_subject_after_ddl_is_still_rejected() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut owner, &mut txn);
     tx_ok(&core, &mut owner, &mut txn, "CREATE TABLE tb (n INTEGER)");
-    let e = ext_from(&core, &mut subject, &mut txn, COPY_T, b"1\ta\n").expect_err("ACL subject");
-    assert_eq!(e.wire_code(), "0A000");
-    assert_eq!(
-        e.to_string(),
-        "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
-    );
+    let n = ext_from(&core, &mut subject, &mut txn, COPY_T, b"1\ta\n").expect("ACL subject");
+    assert_eq!(n, 1);
+    tx_ok(&core, &mut owner, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(1));
 }
 
 /// 準備済み文を持たない portal は、DDL 済みの Tx では拒否する（fail-closed）。

@@ -394,7 +394,7 @@ impl RowCheck {
 /// 即時に評価する。`CHECK_STRIDE` 間引きの [`check`] は直前の書き込み中に生じた期限切れ・切断を見逃しうるため、
 /// 明示・暗黙 Tx 内の `CREATE MATERIALIZED VIEW`（`core/txn_matview_ddl.rs` と、認可済みの文脈で呼ばれる
 /// `core/matview_exec.rs` の共有の本体）が、最後のカタログ変更の後・`IF NOT EXISTS` の no-op の成功の直前に
-/// 呼ぶ。autocommit の matview 本体は main のまま呼ばない（#3632）。抑止区間・再入の扱いは [`check`] と同一。
+/// 呼ぶ。autocommit の matview 本体は呼ばない（分離した実行境界。#3632 で決定）。抑止区間・再入の扱いは [`check`] と同一。
 pub(crate) fn check_now() -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
     check_due()
 }

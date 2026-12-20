@@ -194,10 +194,10 @@
 | UPSERT（SQL 表層の `INSERT ... ON CONFLICT`。`INSERT ... SELECT ... ON CONFLICT` の 0 行も含む） | 結線（#3191）。`RETURNING` 付きは `0A000`（#3192） |
 | `TRUNCATE` | 文トリガだけ（#1726）。行トリガは定義時に `0A000`、DELETE トリガは発火しない（PG と同じ）。複数表・`CASCADE` では対象表ごとに発火 |
 | 分割実行 DML（SQL-32 ポインタ） | 行トリガ（BEFORE／AFTER ROW）はチャンクごとに発火し、文トリガ・子表のトリガ・NoSQL は `0A000`（Issue #3283。[trigger-partitioned-dml.md](trigger-partitioned-dml.md)）。文の途中で commit するため文トリガは原子性を保てない |
-| FK の参照アクションが、該当イベントのトリガを持つ子表に及ぶ形 | 子表の ROW トリガは子行ごとに発火（Issue #3284。親にトリガが無くても。NoSQL の単一行／述語形 `update`・`delete` も同じ経路で発火する。`constraint/referential_triggers.rs`）。結線の無い経路（結合形の RETURNING 付き・分割実行・UPSERT の `DO UPDATE`・NoSQL の `RETURNING`／分割実行／UPSERT・生の行 API）と、子表の FOR EACH STATEMENT トリガは `0A000` |
+| FK の参照アクションが、該当イベントのトリガを持つ子表に及ぶ形 | 子表の ROW トリガは子行ごとに発火（Issue #3284。親にトリガが無くても。NoSQL の単一行／述語形 `update`・`delete` も同じ経路で発火する。`constraint/referential_triggers.rs`）。結線の無い経路（結合形の RETURNING 付き・分割実行・UPSERT の `DO UPDATE`・NoSQL の `RETURNING`（意図的な拒否。「拒否の根拠（Issue #4369）」節）／分割実行／UPSERT・生の行 API）と、子表の FOR EACH STATEMENT トリガは `0A000` |
 | `COPY ... FROM STDIN`（永続表） | 結線（#3281）。セッション入口 `commit_copy_in_txn_in_session` だけが主体の写しと通過証を渡す。セッションなしの公開入口（`commit_copy_in`・ダンプ復元）は `0A000` のまま |
-| NoSQL（HTTP）表層の `insert`・単一行／述語形の `update`・`delete`（Issue #3282） | 結線済み。入口が `Some(&runtime.bind(self))` と発火元の主体の写し（`TriggerSubjectScope`）を渡す。`RETURNING` 付き・分割実行・UPSERT は未結線で `0A000`（SQL 表層の `RETURNING` 付きは Issue #3192 で結線済み） |
-| ビュー経由の書き込み | 初版はガードにより `0A000`。結線は追跡候補（データ変更 CTE の副文は共有のフォーム関数を通って発火する。#3968 の実測） |
+| NoSQL（HTTP）表層の `insert`・単一行／述語形の `update`・`delete`（Issue #3282） | 結線済み。入口が `Some(&runtime.bind(self))` と発火元の主体の写し（`TriggerSubjectScope`）を渡す。`RETURNING` 付きは意図的な拒否で `0A000`（「拒否の根拠（Issue #4369）」節）。分割実行・UPSERT は未結線で `0A000`（SQL 表層の `RETURNING` 付きは Issue #3192 で結線済み） |
+| ビュー経由の書き込み | 初版はガードにより `0A000`。トリガ本体からのビュー書き込みは Issue #4228 で結線済み（`plpgsql-subset.md`）。それ以外は追跡候補（データ変更 CTE の副文は共有のフォーム関数を通って発火する。#3968 の実測） |
 | `ALTER TABLE` による行の書き換え・CTAS・マテリアライズドビューの更新 | 発火しない（PG と同じ。ガード対象外と明示） |
 
 - UPSERT の順序（PG と同じ）: INSERT の BEFORE ROW を呼んでから衝突を判定し、衝突すれば
@@ -312,7 +312,8 @@
 | 参照アクションが及ぶ子表の FOR EACH STATEMENT トリガは `0A000` | PG は RI の内部クエリごとに文トリガを発火させ、親の行数に比例して回数が変わる。この回数を再現できないため ROW だけを対象にする（Issue #3284）。拒否は明示 Tx の DDL の有無によらず、書き込みの前（起点の対象が 0 行でも）に固定文言で行い、部分適用を残さない（Issue #3772。固定テスト: `sql3737_fk_ddl_misc`・`sql3737_boundary_texts`・`sql80_txn_table_ddl`） |
 | 子表の AFTER ROW は、参照アクションの連鎖と事後検証がすべて済んだ後に適用順で発火する（子の AFTER が親の AFTER より先） | 単一検査点の維持（#3284） |
 | 子表の BEFORE ROW が `NULL` を返して子行が残ると、事後検証が `23503` で文全体を取り消す | 孤児を黙って残さない fail-closed。専用の `wire_code` は足さない。PG 17 の実測は未実施で、差分の有無は未確認（#3284） |
-| ビュー経由の経路と、NoSQL の `RETURNING`・結合形の `RETURNING`・UPSERT・生の行 API は `0A000` | 黙って発火しない経路を作らない（D8）。追跡候補 |
+| ビュー経由の経路と、結合形の `RETURNING`・UPSERT・生の行 API は `0A000` | 黙って発火しない経路を作らない（D8）。追跡候補 |
+| NoSQL（HTTP）表層の `RETURNING` 付きの書き込みがトリガ付き表に及ぶ形は `0A000` | 意図的な拒否。fail-closed の安全弁で、PG17 に対応する面が無い（「拒否の根拠（Issue #4369）」節） |
 | 分割実行 DML では文トリガは `0A000`（行トリガは発火。Issue #3283） | 文の途中 commit で原子性を保てない |
 | 0 行の COPY では文トリガが発火しない（`finish()` が `22000` で拒否するため。PG は 0 行でも発火） | 既存の空 COPY 拒否を変えない（#3281）。追跡候補 |
 | ビューの文トリガ・一時表へのトリガは `0A000` | 初版の範囲外。追跡候補 |
@@ -372,3 +373,17 @@ D8 の中核の不変条件「トリガが黙って発火しない経路を作�
 - テストが固定する範囲を超える条件（他のイベントのトリガだけの表での挙動など）は本節では断定しない
 - エラー文言は固定の英語で、値・行・他テナントの存在・件数を含めない
 - 経路ごとの未結線（結合形の `RETURNING` 付きなど）は D8 の表に別に記録しており、本節の対象外とする
+
+## 拒否の根拠（Issue #4369）: NoSQL の `RETURNING` 付きの書き込みとトリガ
+
+D8 の中核の不変条件「トリガが黙って発火しない経路を作らない」に基づく意図的な拒否として記録する（親 #3534 のオーナー判断 2026-12-13）。
+注記書式は [rejection-pin-annotation.md](rejection-pin-annotation.md)。
+
+| 拒否する形 | SQLSTATE | 固定するテスト | 維持する理由 | PostgreSQL 17 との差 |
+| ---------- | -------- | -------------- | ------------ | -------------------- |
+| NoSQL（HTTP）表層の `RETURNING` 付きの書き込み入口（NOSQL-22 のポインタ）で、該当イベントの行トリガを持つ表へ書き込む。固定する代表形は BEFORE ROW UPDATE トリガを持つ表への単一行 `update` の `RETURNING` 付き | `0A000` | `nosql_returning_with_triggers_stays_unsupported`（`core/trigger_nosql_tests.rs`） | (1) fail-closed の安全弁: この入口はトリガの通過証（実行体）を渡さない。通すとトリガが黙って発火しないため、カタログだけを見る `guard_unwired_dml` が書き込みの前に拒否し、トリガは呼ばれない。(2) 設計上の対象外: NoSQL 表層は本実装に固有の面で、PG17 に対応する面が無く、結線して揃える対象が無い | PG17 に NoSQL（HTTP）表層は無い。SQL 表層の `INSERT`／`UPDATE`／`DELETE ... RETURNING` は PG17 と同じくトリガが発火する（Issue #3192 で結線済み）。差は本実装に固有の面だけにある |
+
+- テストが固定する範囲を超える条件は断定しない。他の入口（insert・単一行 `delete`・述語形 `update`／`delete` の `RETURNING` 付き）や AFTER ROW・文トリガは同じ不変条件の対象だが、本節のテストでは固定しない
+- 参照アクションが及ぶ子表のトリガの拒否（D8 の FK の行）も同じ不変条件に基づくが、本節のテストは固定しない
+- NoSQL の分割実行・UPSERT とトリガの組み合わせは対応しない（#3534 の範囲の外）。D8 の表の記録のままとし、本節の対象外とする
+- エラー文言は固定の英語で、値・行・他テナントの存在・件数を含めない。拒否はカタログだけで決まり、テナントのデータに依存しない

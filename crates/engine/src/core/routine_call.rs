@@ -17,9 +17,9 @@ use std::cell::Cell as StdCell;
 use super::EngineCore;
 use crate::plpgsql::host::PlScalar;
 use crate::policy::PolicyContext;
-use crate::sql::allowlist::{SqlSurfaceError, ValidatedConstSelect};
+use crate::sql::allowlist::{SequenceFunc, SqlSurfaceError, ValidatedConstSelect};
 use crate::sql::mode::SessionState;
-use crate::sql::routine_fold::RoutineInvoker;
+use crate::sql::routine_fold::{RoutineInvoker, SequenceArgName, SequenceInvoker};
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::udf_call::RoutineDefinition;
 
@@ -65,6 +65,134 @@ struct RoutineCallHost<'a, 'e> {
     txn: &'a mut SessionTransaction<'e>,
 }
 
+impl RoutineCallHost<'_, '_> {
+    /// 名前引数を relation キーへ解決する。文字列リテラルは、簡易クエリの Parse と同じ規則（テナント SCHEMA の
+    /// 修飾 → `search_path`）を実行セッションで適用する（Bind 後の文字列は Parse の書き換えを通らないため）。
+    fn resolve_sequence_key(&self, name: &SequenceArgName) -> Result<String, SqlSurfaceError> {
+        use crate::sql::lexer::{Keyword, Token};
+        let SequenceArgName::Literal(lit) = name else {
+            return crate::sql::sequence_fn::resolve_arg_name(name);
+        };
+        let mut tokens = vec![
+            Token::Keyword(Keyword::Select),
+            Token::Ident("nextval".to_string()),
+            Token::Punct('('),
+            Token::StringLiteral(lit.clone()),
+            Token::Punct(')'),
+        ];
+        let tenant = self.ctx.tenant_id();
+        let writer = EngineCore::schema_resolve_writer(self.txn)?;
+        let resolver = self
+            .core
+            .schema_resolver_for_src(self.ctx, self.session, writer);
+        crate::sql::relation_name::rewrite_relation_names_full(&mut tokens, Some(&resolver))?;
+        let gate = self.core.resolve_search_path_for_statement(
+            &mut tokens,
+            self.session,
+            tenant,
+            writer.map(super::PathSnap::Writer),
+            None,
+        )?;
+        if let Some(e) = gate.deferred {
+            return Err(e);
+        }
+        match tokens.get(3) {
+            Some(Token::Ident(key)) => {
+                crate::sql::sequence_fn::resolve_arg_name(&SequenceArgName::Key(key.clone()))
+            }
+            Some(Token::StringLiteral(s)) => crate::sql::sequence_fn::normalize_sequence_name(s),
+            _ => Err(SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            }),
+        }
+    }
+}
+
+impl SequenceInvoker for RoutineCallHost<'_, '_> {
+    /// 事前検証: 名前の解決と権限を確認する（採番・現在値の参照はしない）。
+    fn sequence_check(
+        &mut self,
+        func: SequenceFunc,
+        name: &SequenceArgName,
+    ) -> Result<(), SqlSurfaceError> {
+        let key = self.resolve_sequence_key(name)?;
+        let tenant = self.ctx.tenant_id();
+        if let Some(write_txn) = self.txn.write_txn() {
+            return crate::sql::sequence_fn::check_sequence_access(
+                write_txn,
+                self.session,
+                tenant,
+                func,
+                &key,
+            );
+        }
+        let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) = self.txn.read_source()?
+        else {
+            return Err(SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            });
+        };
+        crate::sql::sequence_fn::check_sequence_access(snap, self.session, tenant, func, &key)
+    }
+
+    /// 式位置の `nextval`／`currval`（Issue #4211）。名前の解決・権限・採番は standalone の `nextval` と
+    /// 同じ順で行う。`nextval` は書き込み不可の関数の中では拒否し、READ ONLY Tx では `25006`。
+    /// `currval` は値を消費しないため writer を取らず、writer 取得済みのときだけ同じ txn へ現在値を永続化する。
+    fn sequence_call(
+        &mut self,
+        func: SequenceFunc,
+        name: &SequenceArgName,
+    ) -> Result<i64, SqlSurfaceError> {
+        let key = self.resolve_sequence_key(name)?;
+        let tenant = self.ctx.tenant_id();
+        let storage = &self.core.storage;
+        if func == SequenceFunc::Currval {
+            let Some(write_txn) = self.txn.write_txn() else {
+                let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) =
+                    self.txn.read_source()?
+                else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    });
+                };
+                return crate::sql::sequence_fn::currval_value(
+                    storage,
+                    snap,
+                    self.session,
+                    tenant,
+                    &key,
+                )
+                .map(|(v, _)| v);
+            };
+            let value = crate::sql::sequence_fn::currval_value_persisting(
+                storage,
+                write_txn,
+                self.session,
+                tenant,
+                &key,
+            )?;
+            self.txn.mark_sequence_written();
+            return Ok(value);
+        }
+        if in_non_writing_call() {
+            return Err(SqlSurfaceError::unsupported(
+                "a non-volatile function cannot modify data",
+            ));
+        }
+        self.txn.ensure_writer(self.ctx)?;
+        let write_txn = self
+            .txn
+            .write_txn()
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            })?;
+        let value =
+            crate::sql::sequence_fn::nextval_value(storage, write_txn, self.session, tenant, &key)?;
+        self.txn.mark_sequence_written();
+        Ok(value)
+    }
+}
+
 impl RoutineInvoker for RoutineCallHost<'_, '_> {
     fn invoke(
         &mut self,
@@ -90,6 +218,10 @@ impl EngineCore {
             // 関数は実行段で `42883` にする。他の入口の `Internal` にしない）。
             super::ParsedSql::Statement(Statement::BufferedView(v)) => {
                 Self::is_function_scan_view(v)
+            }
+            // Issue #4280: 投影に `nextval`／`currval` を持つ単一表走査も暗黙 Tx で実行する。
+            super::ParsedSql::Statement(Statement::Scan(v)) => {
+                crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs())
             }
             _ => false,
         }
@@ -176,5 +308,74 @@ impl EngineCore {
         };
         let result = crate::sql::const_select::run_with_routines(validated, &udfs, &mut host)?;
         Ok(crate::sql::SqlOutcome::Query(result))
+    }
+
+    /// 投影に `nextval`／`currval` を持つ単一表走査（Issue #4280）を、開いている Tx の上で実行する。呼び出し元は
+    /// `execute_in_active_txn` の専用の腕だけ。
+    /// - 順序: 形の検査（`0A000`）→ 採番項目の名前解決・権限（`42P01`／`42809`→`42501`。行の有無によらない）→
+    ///   残りの走査（`54000` はここで返り消費ゼロ）→ 出力行ごと・項目の左から右に採番 → 位置へ合流。
+    /// - 行が 0 件なら writer を取らず採番しない。途中の失敗は払い出し済みの値を戻さない。
+    /// - 走査は呼び出し元の `PolicyContext`（RLS）だけで行う。
+    pub(super) fn execute_scan_with_sequences<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        validated: &crate::sql::allowlist::ValidatedScan,
+    ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        use crate::sql::allowlist::Statement;
+        let udfs = session.udfs().clone();
+        let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
+        let metas = {
+            let mut host = RoutineCallHost {
+                core: self,
+                ctx,
+                session,
+                txn,
+            };
+            crate::sql::const_select::preflight_sequences(&plan.items, &udfs, &mut host)?.columns()
+        };
+        let crate::sql::SqlOutcome::Query(mut result) =
+            self.read_only_in_active_txn(ctx, session, &*txn, Statement::Scan(plan.remaining))?
+        else {
+            return Err(SqlSurfaceError::Internal {
+                detail: "sequence scan did not return a query result".to_string(),
+            });
+        };
+        // LIMIT + OFFSET が上限を超える形は、走査が上限で打ち切られた可能性があるため採番前に拒否する。
+        if plan.fetch_clamped && result.rows.len() >= self.result_limits.max_result_rows() {
+            return Err(SqlSurfaceError::payload_too_large(
+                "LIMIT plus OFFSET exceeds the result row limit",
+            ));
+        }
+        let mut per_row: Vec<Vec<crate::sql::exec::Cell>> = Vec::new();
+        per_row
+            .try_reserve(result.rows.len())
+            .map_err(|_| SqlSurfaceError::Internal {
+                detail: "sequence select result is too large".to_string(),
+            })?;
+        {
+            let mut host = RoutineCallHost {
+                core: self,
+                ctx,
+                session,
+                txn,
+            };
+            // 走査結果の分を先に計上し、採番結果は 1 行ごとに保持前へ累計して上限（1 GiB）で打ち切る。
+            let mut total = crate::sql::cursor::estimate_result_bytes(&result);
+            for _ in &result.rows {
+                crate::interrupt::check()?;
+                let cells =
+                    crate::sql::const_select::run_sequence_row(&plan.items, &udfs, &mut host)?;
+                total = crate::sql::sequence_scan::charge_row(total, &cells)?;
+                per_row.push(cells);
+            }
+        }
+        // OFFSET の読み飛ばし行は採番済みで、結果からだけ落とす。
+        let skip = plan.skip.min(result.rows.len());
+        result.rows.drain(..skip);
+        per_row.drain(..skip);
+        let merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
+        Ok(crate::sql::SqlOutcome::Query(merged))
     }
 }

@@ -304,7 +304,7 @@ Issue #1637 の担当で、本 Issue では型検査に通った USING 付きの
 
 - **構文**: `SET DATA TYPE` を `TYPE` と同義で受理する。`USING` は `COLLATE` の後ろにだけ置け、
   式は `UPDATE ... SET` 右辺と同じ構文木・ノード予算で解析する。`ALTER <c>`（`COLUMN` 省略）は
-  従来どおり `42601`。複数アクション内の `TYPE ... USING` は従来どおり `0A000`
+  従来どおり `42601`。複数アクション内の `TYPE ... USING` は Issue #4370 で受理（[alter-table-multi-action.md](alter-table-multi-action.md)）
 - **実行段の順序**: DDL 権限ゲート → 表の存在確認 → 目標型の解決 → 照合の検査 →
   事前判定（`sql::ddl::precheck_alter_type_conversion`）→ カタログ。束縛エラーが権限の無い主体への
   存在オラクルにならない
@@ -349,9 +349,9 @@ Issue #1637 の担当で、本 Issue では型検査に通った USING 付きの
   食い違う fail-open を避けるため。**Issue #1637 で解除した**（下の「Issue #1637 追記」）。既存の受理経路
   （INTEGER→BIGINT 等）は依存があっても不変
 - **`USING <対象列>`**: 省略と同じ扱い（既存の拡大経路を通る）
-- **従来どおりの拒否**: 複数アクション内の `TYPE`（`0A000`）・
+- **従来どおりの拒否**:
   VECTOR（`42804`）・ENUM が変換元／先になる組（USING あり `0A000`／省略 `42804`）
-- **明示トランザクション内の `ALTER COLUMN TYPE`**: Issue #3552 で単独形のみ受理に変更した（複数アクション内の `TYPE` は上記のとおり拒否のまま）
+- **明示トランザクション内の `ALTER COLUMN TYPE`**: Issue #3552 で単独形のみ受理に変更した（複数アクション内の `TYPE` は Issue #4370 で受理）
 - **PG との差分**: 2^53 を超える BIGINT への変換は式評価が f64 で運ぶため `22003`。PG は受理する。
   ENUM→TEXT などの代入変換は未対応
 - **セッション TZ**: TIMESTAMP↔TIMESTAMPTZ の変換は評価時にセッション TimeZone を読む。ALTER TABLE の
@@ -388,7 +388,7 @@ Issue #1636 の暫定ゲート（依存を持つ列を一律 `0A000`）を外し
 - **対象外・PG との差分**: 拡大経路（INTEGER→BIGINT 等）はビュー依存があっても従来どおり受理する
   （変更すると破壊的になるため別途）。BOOLEAN・JSONB など PG では索引・キーにできる型への変換は `0A000`。
   時刻 DEFAULT の非互換型への変換は `42804`（PG は受理）。式索引・部分索引（INDEX-10）・マテリアライズド
-  ビュー（TABLE-42）は未実装のため対象外。複数アクション内の `TYPE` は `0A000` のまま。`VECTOR(N)` の次元変更は
+  ビュー（TABLE-42）は未実装のため対象外。複数アクション内の `TYPE` は Issue #4370 で受理。`VECTOR(N)` の次元変更は
   TABLE-19 の `42804` のまま
 - テスト: `crates/engine/tests/sql_alter_column_type_dependents.rs`（新規）・既存の `*_rewrite`／`*_check_columns`／
   `*_key_columns`／`sql_ddl_drop_alter_column`・wire は `wire_ddl_drop_alter_column.rs`

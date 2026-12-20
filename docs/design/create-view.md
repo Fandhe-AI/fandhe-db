@@ -613,7 +613,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
   Issue #3555 で受理。Tx 内の判定順は、先行する DDL を積んだ Tx では `check_post_ddl_statement` が実行入口より先に `0A000`（同じ Tx で DDL を積んだ後の CREATE）→ 作成先の検査 → 本文の依存検査〔SCHEMA 配下への依存は `42501`〕→
   SCHEMA 配下の名前は `0A000` → 同じ Tx で DDL を積んだ後は `0A000` → 注入された全文脈を実行者が包含しない
   構成は固定の `42501`〔`WITH NO DATA`・`IF NOT EXISTS` を含み、名前の存在判定より前。明示 Tx では writer の取得より前、暗黙 Tx は開始時に writer を取る既存の契約のため競合時は `55P03` が先。#3629〕
-  → writer の取得（明示 Tx）→ 作成先の再判定 → 名前の存在確認（writer 取得後の確定済みスナップショットの点引き。既存名は `42P07`、`IF NOT EXISTS` は何も変えずに成功して skip し DDL の印を立てない）。autocommit の扱いは #3632）→ 列型の確定（型なし・ENUM・ICU 照合の列を読む本文は `0A000`、不正な列名 `42601`、重複 `42701`）
+  → writer の取得（明示 Tx）→ 作成先の再判定 → 名前の存在確認（writer 取得後の確定済みスナップショットの点引き。既存名は `42P07`、`IF NOT EXISTS` は何も変えずに成功して skip し DDL の印を立てない）。autocommit は分離した実行境界のまま。実行境界の設計記録の 3.1・3.7）→ 列型の確定（型なし・ENUM・ICU 照合の列を読む本文は `0A000`、不正な列名 `42601`、重複 `42701`）
   → 文脈ごとの評価（行数が `--max-result-rows` 超過で `54000`）。
 - `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <名前> [WITH [NO] DATA]`（#1665）: 構文 → 明示
   トランザクション内 `0A000`（Issue #3555 の後も `REFRESH` は Tx 内で未受理。受け皿 #3555）→ `42501` → 書き込みゲート（待機超過 `55P03`）→ 定義のロード
@@ -682,7 +682,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
   （有効／無効）を永続状態として持つ（#3730 案 A。実行境界との整合は [matview-materialization-boundary.md](matview-materialization-boundary.md) の 8 節）。
   本 Issue は状態の保持・読み書き・消去の部品まで。本番で「有効」を書く経路は #3862 が結線済み（上の「有効性の記録」）で、読む経路は #3864 が結線済み（`REFRESH ... CONCURRENTLY` の適格判定。「REFRESH CONCURRENTLY の方式」）。
 - 保存方式: 別表 `matview_unique_validity`（`catalog/materialized/unique_validity.rs`）。キーは実体メタ表と同じ
-  （matview 名, 文脈キー）、値は v1 の `[版][件数][索引名・列リスト]*`。載せるのは有効なエントリだけで、欠落が無効。
+  （matview 名, 文脈キー）、値は v2 の `[版][世代 u64][件数][索引名・列リスト]*`（#4315）。載せるのは有効なエントリだけで、欠落が無効。
   - 別表を選んだ理由: (1) 実体メタの形式（長さ 9・v1 固定）と、その読み手・既存テストを変えずに済む。
     (2) 印の破損が実体の読み取りを `CorruptSchema` にせず、印だけを無効として隔離できる。
     (3) 型の組が実体メタ表と同じなので、変更ログ・savepoint の差分・バックアップ・レプリカ・整合検査の型の組の一覧がそのまま通る。
@@ -690,8 +690,8 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
   - 不採用: メタ値の拡張。上の 1・2 が崩れ、DROP INDEX が全文脈のメタを書き換えることになる。
   - 代償: メタの消去・索引宣言の削除の各点に、状態の消去を明示的に結線する（下記）。
 - 読み取り（`read_unique_validity`。`ReadSource` を取るので write txn からも読める）は二値で fail-closed。有効と読むのは、
-  宣言が適格（UNIQUE・スカラー・述語なし・式なし）で、同じ文脈の実体メタがあり、状態が完全に decode でき（件数・長さを確保前に検査）、
-  同名エントリの列リストが宣言と完全一致するときだけ。表なし・印なし・既存 DB・decode 不能・不一致はすべて無効。`Err` は redb の I/O エラーだけ。
+  宣言が適格（UNIQUE・スカラー・述語なし・式なし）で、同じ文脈の現行の世代の実体メタがあり、状態が完全に decode でき（件数・長さを確保前に検査）、
+  値の世代が現行の世代と一致し、同名エントリの列リストが宣言と完全一致するときだけ（世代 0〔未帰属〕の定義・v1 の値は無効）。表なし・印なし・既存 DB・decode 不能・不一致はすべて無効。`Err` は redb の I/O エラーだけ。
 - 書き込みと消去はすべて呼び出し元の write txn の中で行う（commit と世代の bump は呼び出し元）。ROLLBACK・失敗した txn には残らない。
   - 書き込み（`mark_unique_valid_in_txn`）: 索引宣言・UNIQUE・同じ matview・同じ文脈の実体メタの前提を検査し、満たさなければ何も書かない。
   - 消去の結線: `delete_all_meta_with`（CREATE〔populated〕・REFRESH・`WITH NO DATA`・全置換・DROP・連鎖削除・`DROP SCHEMA ... CASCADE`）、
@@ -701,9 +701,15 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 - 各経路の確認: 稼働中バックアップ・変更ログ（PITR）・レプリケーション・savepoint の `ROLLBACK TO`・整合検査は、既存の型の組の一覧で
   通る（変更ログ有効の Storage での commit と整合検査をテストで固定）。論理ダンプは状態を書き出さない（`NOT_SCHEMA_TABLES`。
   他文脈の情報を出さない）。ダンプから復元した DB は状態なしで全文脈が無効になり fail-closed。ダンプ末尾の REFRESH が状態を作り直す（#3862）。
-- 世代導入時の申し送り: 実行境界の設計記録 3.8 節の世代は、更新でメタを消さない方式になる。その際は、状態のキーまたは値に世代を含めるか、
-  世代の更新と同じ txn で消す（受け皿は #3632 の実装 Issue。設計記録 11 節の項目 10。未起票）。REFRESH ... WITH DATA（#3943）は他文脈の旧実体と状態を消さず、他文脈の状態はジョブの入れ替えの txn で新しい実体とともに置き換わる
-  （`WITH NO DATA`〔#3948〕も状態を消さず、世代を進めて関門で無効にする。旧世代の状態は物理的に残り、次に実体を書く経路が上書きする）。
+- 世代との結び付き（#4315）: 状態の値に世代を含める。関門（現行の世代のメタの存在）と値の世代の照合の二重で、旧世代の「有効」は新しい世代の
+  `ON CONFLICT`・`REFRESH ... CONCURRENTLY` の適格に使われない。世代の更新と同じ txn で消す方式は、`WITH NO DATA` の実行者の txn が
+  文脈数に比例するため採らない。キーに世代を含める方式は、同じ表で形式を判別できず世代ごとにキーが溜まるため採らない（理由は実行境界の設計記録 8 節）。
+  旧世代の状態は物理的に残ってよく、次に実体を書く経路が上書きする。REFRESH ... WITH DATA（#3943）は他文脈の旧実体と状態を消さず、他文脈の状態は
+  ジョブの入れ替えの txn で新しい実体とともに新しい世代で置き換わる（`WITH NO DATA`〔#3948〕も状態を消さず、世代を進める）。
+  既存形式（v1）の値は世代を確かめられないので無効と読み、`REFRESH ... CONCURRENTLY` は plain の `REFRESH` が v2 で書き直すまで `55000`（回復手順）。
+  テストは `core/matview_unique_validity_generation_tests.rs`（`WITH NO DATA` の後の `WITH DATA`・同名の再作成・掃除の未完了・v1 の値）と
+  `catalog/materialized/unique_validity/tests.rs`・`catalog/materialized/tests.rs`。
+  更新待ち・更新失敗の文脈（旧実体あり）は旧実体の有効性のまま適格に使い、印は読まない（#4316。実行境界の設計記録 8 節）。
 - 残る観測経路: DROP INDEX の掃除は状態を持つ文脈の数（認証構成で決まり、実体の量には依存しない）に比例する。確認点は持たず、走査は文脈数の上限で頭打ちにする。
   実行境界の設計記録 4 節の「索引宣言の削除」と同じ扱いで受容する。
 - 観測経路の解消（#3865）: `CREATE UNIQUE INDEX` の走査と記録は実行者の文脈のキー範囲・点アクセスだけで、他テナントの実体の内容・量・破損・文脈数は
@@ -719,7 +725,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 
 ### REFRESH CONCURRENTLY の方式（#1666・#3864）
 
-- 判定順: 定義のロード（`42P01`・`42809`）→ 未実体化 `0A000` → 適格な UNIQUE 索引なし `55000`（固定文言）
+- 判定順: 定義のロード（`42P01`・`42809`）→ 実行者の文脈が未実体化なら `0A000`（`populated` かつ現行世代の実行者のメタが読めること。他文脈は読まない。#4314）→ 適格な UNIQUE 索引なし `55000`（固定文言）
   → 旧実体の消去 → 以降は非 CONCURRENTLY と同一経路。
 - 適格の規則（#3864。#3730 案 A）: 素の列だけの UNIQUE 宣言のうち、**実行者の文脈**で一意性の有効性
   （上の「一意性の有効性の状態（#3858）」）が有効なものが 1 件以上あること。判定は
@@ -733,11 +739,11 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 - 前提検査は旧実体の消去より前に行う（消去は全文脈の状態も消すため、後ろだと常に無効を読む）。副次効果として、
   `55000`・`0A000` の経路は文脈数に比例する消去を通らず、他文脈の量が所要時間に出ない。
 - 制約: 実行者の文脈が実体化対象に含まれない構成（engine 組み込みで注入集合に実行者の文脈キーが無い場合）では
-  実行者の実体が作られないため、`CONCURRENTLY` は常に `55000` で plain REFRESH でも回復しない（fail-closed）。
+  実行者の実体が作られないため、`CONCURRENTLY` は常に `0A000`（未実体化。#4314）で plain REFRESH でも回復しない（fail-closed）。
   wire-server はセッションの文脈と実体化対象を同じ導出点から作るので該当しない。
 - matview の UNIQUE 宣言を `ON CONFLICT` の裁定など他の一意性判断に読む経路は無い（matview への書き込みは `42809`。
   `ON CONFLICT` の 4 形を `table42_create_materialized_view.rs` で固定）。将来読むなら同じ関数を通す。
-- 3 テナントでの固定（#3866）: carol の `CONCURRENTLY` は alice の索引の直後に `55000`（文言・確認点の数が bob の状態によらず一致）、carol の plain REFRESH の後に通る。
+- 3 テナントでの固定（#3866。実行者が実体化済みの場合）: carol の `CONCURRENTLY` は alice の索引の直後に `55000`（文言・確認点の数が bob の状態によらず一致）、carol の plain REFRESH の後に通る。
   bob が一意でない世界では、他者の plain REFRESH の後も bob 自身の plain REFRESH（`23505`）の後も、bob の `CONCURRENTLY` は `55000` のまま。
   認証構成から外した文脈の旧実体が残っても、実行者の成否・応答・確認点の数に現れない。他文脈だけが行数の上限を超えても実行者へ現れず、その文脈は旧実体を返し続ける（#3943）。
   文脈数の上限は認証構成だけで決まる（`54000`・固定文言）。`ON CONFLICT` は有効・無効が混在しても 3 テナントとも `42809`。
@@ -1066,3 +1072,21 @@ TABLE-18・TABLE-38・TABLE-41・TABLE-43・SQL-24・RLS-10 (b) のポインタ�
 - 本文の条件: 組み込み関数だけの式（UDF・サブクエリ・`COLLATE` は `42601`）、ウィンドウなし、`LIMIT` 省略時は `ORDER BY`／`OFFSET` なし（明示 `LIMIT` つきは `ORDER BY`・`OFFSET` を本文で適用して受理）、`SELECT *` との併用なし。`CREATE MATERIALIZED VIEW`・CTAS は従来どおり `42601`。
 - `LIMIT` のない本文は参照のたびに結果行数上限で評価し、超えたら `54000`（黙って切り詰めない）。表が上限より大きいと外側の WHERE・LIMIT によらず `54000`。
 - 対象外（`intentional:` 注記済み）: 式つき列のビュー経由の書き込み（`55000`）。ビュー経由の更新は #3691。
+
+## Issue #3645 追記: 集計の FILTER 内の表を依存に含める（TABLE-18 のポインタ）
+
+- 原因: 構造検証の `check_body_aggregate` が主表と外側の `WHERE` だけを辿り、集計項目の `FILTER (WHERE ...)` 内の副問い合わせ（`IN`／`EXISTS`／スカラー比較／量化比較）が読む表を relation 一覧（SSOT）に入れていなかった。`DROP TABLE` が `2BP01` で止まらなかった
+- 修正: `check_body_aggregate` が `aggregate_filter_relations` で内側の表を一覧の末尾へ足す（先頭は主表のまま）。最上位の集計・集合演算の集計枝・評価後射影形ビュー上の外側集計・スカラー副問い合わせ内の集計のすべてに効く。`WITH HOLD` カーソルの閉包（`stored_view_body_relations`）も同じ関数を使い、列挙できない形の検出に使う
+- 挙動の変化: `DROP TABLE`／`DROP VIEW` は `FILTER` 内だけで読む表・ビューでも `2BP01`（CASCADE は連鎖削除）。`RENAME`・`DROP COLUMN`・`ALTER TYPE` は評価後射影形ビューが読む表と同じ保守的な拒否。作成時に `FILTER` 内の表が無ければ `42P01`。`OR REPLACE` の循環検査・エクスポートの並び・`DROP SCHEMA` の依存検査にも入る
+- 列挙できない `FILTER` 副問い合わせ（派生表・JOIN など）: 作成を拒否せず、集められた分だけを依存とする。実行は常に `42601` で失敗し、表を DROP してもビューがさらに壊れることはない。保存済み本文の導出を `Err`（`Unverifiable`）にすると無関係な DDL や自身の DROP が止まるため避けた。`WITH HOLD` 宣言の `0A000` 拒否は `sql-cursor-with-hold.md` のとおり不変
+- 既存ビュー: 依存は保存せず DDL ごとに本文から導出するため、移行なしで効く。修正前に `FILTER` 内の表が DROP 済みの宙づりビューは、`DROP VIEW` と無関係な表の DROP は通り、その基底ビューへの `OR REPLACE` は依存ビューの再検証で `0A000`（fail-closed）になる。作り直すか DROP する
+- 試験: `sql3645_view_filter_dependency.rs`
+
+### Issue #3642 追記（ADD COLUMN と依存ビューの束縛）
+
+- 依存ビューの列束縛を壊す、または LATERAL の外側参照の束縛結果を変える `ALTER TABLE ... ADD COLUMN` は、固定文言の `0A000` で拒否する（PostgreSQL は作成時の解決を保持して受理する。未照合）。
+- 参照時の LATERAL 本文の曖昧・未知の列は `XX000` ではなく `42702`／`42703`。判定規則と方式の比較は `lateral-derived-table.md`「Issue #3642 追記」。
+
+## Issue #4365 追記: 行値の比較
+
+- VIEW 本文の `WHERE` に行値の比較（`(a, b) < (3, 5)`・行値の `[NOT] IN`）を書ける。`WITH CHECK OPTION` の違反は `44000`。詳細は `docs/design/row-compare-definition-contexts.md`。

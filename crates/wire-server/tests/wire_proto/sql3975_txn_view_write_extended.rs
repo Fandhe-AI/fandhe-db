@@ -185,9 +185,10 @@ fn extended_view_created_in_the_same_tx_is_accepted() {
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-// tracked: #3533
+// INSTEAD OF つきビューへの `RETURNING` は autocommit と同じ固定文言の `0A000`（INSTEAD OF の本体は受理する）。
+// tracked: #3534
 #[test]
-fn extended_instead_of_view_stays_rejected_after_ddl() {
+fn extended_instead_of_view_returning_is_rejected_like_autocommit() {
     let (mut stream, _guard) = connect();
     for sql in [
         "CREATE SCHEMA s;",
@@ -215,11 +216,40 @@ fn extended_instead_of_view_stays_rejected_after_ddl() {
     );
     send_describe(&mut stream, b'S', "");
     send_sync(&mut stream);
-    expect_error_response_with_sqlstate_and_message(
-        &mut stream,
-        "0A000",
-        "not supported after DDL inside a transaction block yet",
-    );
+    expect_error_response_with_sqlstate_and_message(&mut stream, "0A000", "INSTEAD OF triggers");
     assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+}
+
+#[test]
+fn extended_instead_of_view_is_accepted_after_ddl() {
+    let (mut stream, _guard) = connect();
+    for sql in [
+        "CREATE SCHEMA s;",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE FUNCTION f_io() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;",
+        "CREATE VIEW s.v AS SELECT id, body FROM s.t;",
+        "CREATE TRIGGER g_i INSTEAD OF INSERT ON s.v FOR EACH ROW EXECUTE FUNCTION f_io();",
+        "CREATE TABLE u (id BIGINT PRIMARY KEY);",
+    ] {
+        send_simple_query(&mut stream, sql);
+        let (kind, body) = read_message(&mut stream);
+        assert_eq!(kind, b'C', "{sql}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE u ADD COLUMN extra TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    run_extended(
+        &mut stream,
+        "INSERT INTO s.v (id, body) VALUES (1, 'a')",
+        None,
+        0,
+        "INSERT 0 0",
+    );
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
 }

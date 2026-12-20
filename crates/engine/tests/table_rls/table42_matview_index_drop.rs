@@ -459,7 +459,7 @@ fn drop_contract_errors_multi_and_if_exists() {
 }
 
 #[test]
-fn drop_permission_gate_comes_first_and_transactions_are_rejected() {
+fn drop_permission_gate_comes_first_and_transactions_are_gated_by_inclusion() {
     let (core, _p, _g) = open_core("t42d-gate");
     ok(&core, MV_BODY);
     for sql in [
@@ -487,7 +487,8 @@ fn drop_permission_gate_comes_first_and_transactions_are_rejected() {
             "DROP MATERIALIZED VIEW mv_b",
         )
         .expect_err("ddl in txn");
-    assert_eq!(e.wire_code(), "0A000");
+    // 注入された文脈を実行者が包含しない構成では、Tx 内の DROP は固定の `42501`（Issue #3703）。
+    assert_eq!(e.wire_code(), "42501");
 }
 
 // --- 依存（RESTRICT／CASCADE）---------------------------------------------------------

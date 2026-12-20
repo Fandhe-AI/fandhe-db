@@ -410,12 +410,13 @@ fn failed_extended_copy_leaves_nothing_and_recovers() {
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
 }
 
-/// `dropped` と重なっても、`removed`・SCHEMA の削除の DDL・guarded の DDL の Tx の拡張クエリの `COPY` は固定文言の `0A000` のまま。
-// tracked: #3533
+/// `dropped` と重なっても、`removed`・SCHEMA の削除の DDL の Tx の拡張クエリの `COPY` は固定文言の `0A000` のまま。
+/// guarded の DDL との混在は受理する（Issue #4345）。
+// tracked: #4335, #4338
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
-    let cases: [(&str, &[&str]); 3] = [
+    let cases: [(&str, &[&str]); 2] = [
         (
             "removed",
             &[
@@ -427,7 +428,6 @@ fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
             "schema",
             &["DROP TABLE dx", "CREATE SCHEMA sx", "DROP SCHEMA sx"],
         ),
-        ("guarded", &["DROP TABLE dx", "CREATE ROLE rx"]),
     ];
     for (label, ddls) in cases {
         for stmt in [FROM_SQL, "COPY s.t TO STDOUT"] {
@@ -546,4 +546,27 @@ fn tenants_stay_isolated_with_extended_copy_after_drop() {
     );
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     assert!(gone.starts_with("42P01"), "{gone}");
+}
+
+/// `dropped` と guarded の DDL の混在の Tx の拡張クエリの `COPY` は受理し、`ROLLBACK` の後に行は残らない。
+#[test]
+fn dropped_with_guarded_ddl_accepts_extended_copy() {
+    let extra = ["CREATE TABLE sq (id SERIAL PRIMARY KEY, w INTEGER)"];
+    let ddls: &[&str] = &["DROP TABLE dx", "CREATE ROLE rx"];
+    for stmt in [FROM_SQL, "COPY s.t TO STDOUT"] {
+        for mode in [Mode::Ext, Mode::ExtParseFirst] {
+            let got = observe(
+                "guarded",
+                mode,
+                Ddl::InTx,
+                &extra,
+                ddls,
+                &[stmt],
+                "ROLLBACK",
+            );
+            assert!(got[0].starts_with("COPY"), "{stmt}: {got:?}");
+            assert!(got[0].ends_with("[InTransaction]"), "{stmt}: {got:?}");
+            assert_eq!(got[5], "1,1,10;2,2,20;3,3,30", "{stmt}: no row may remain");
+        }
+    }
 }

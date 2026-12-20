@@ -2655,13 +2655,13 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 
 - 追加: 別表 `matview_unique_validity`（`catalog/materialized/unique_validity.rs`。実体メタ表と同じ型の組で、変更ログ・バックアップ・レプリカ・整合検査の型の組の一覧は変更なし）。読み取りは二値で fail-closed（欠落・破損・不一致はすべて無効）
 - 消去の結線: `delete_all_meta_with`・`write_context_entity_in_txn`・`drop_index_body`。論理ダンプの分類（`NOT_SCHEMA_TABLES`）に追加
-- 対象外: 本番で有効を記録する経路は #3862、適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+- 対象外: 本番で有効を記録する経路は #3862、適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #4315（旧: #3632 の実装 Issue）。
 
 **Issue #3862（feat(engine): matview の実体化・REFRESH で文脈ごとの一意性を判定し有効性を記録する。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「索引（#1667）」と「一意性の有効性の状態（#3858）」）**: 依存・`unsafe`・公開 API・CI 構成は無変更。SQL から見える挙動は不変（読む経路は #3864）。
 
 - 追加: 実体の書き込み（実体化・REFRESH・全置換）で文脈ごとに有効性を記録し、`CREATE UNIQUE INDEX` の全文脈の走査の成功時に実体メタを持つ全文脈で当該索引を有効にする。検査した集合と記録する集合は同じ 1 回の索引カタログ走査から導く。判定できない場合・違反した文脈は無効
 - 挙動差 1 点: 宣言を行数によらず読むため、索引カタログの破損が 0・1 件の文脈でも `CorruptSchema` になる
-- 対象外: 適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限り他文脈を無効にする変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+- 対象外: 適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限り他文脈を無効にする変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #4315（旧: #3632 の実装 Issue）。
 
 **Issue #3864（feat(engine): REFRESH ... CONCURRENTLY の適格判定を実行者の文脈の一意性の有効性で行う。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「REFRESH CONCURRENTLY の方式（#1666・#3864）」）**: 依存・`unsafe`・公開 API・CI 構成は無変更。
 
@@ -2669,14 +2669,14 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 挙動差: 実行者の文脈が無効・印なしのとき `CONCURRENTLY` は `55000`（既存 DB・ダンプ復元後は plain の `REFRESH` を 1 回行う必要がある）。回復は plain REFRESH
 - 前提検査の位置: 旧実体の消去（`clear_entities_for_refresh_in_txn`）より前へ移した（消去が状態を消すため）。`55000`・`0A000` の経路は文脈数に比例する消去を通らない
 - テスト: `catalog/materialized/unique_validity/tests.rs`・`core/matview_unique_validity_tests.rs`・`table_rls/table42_create_materialized_view.rs`（matview への `ON CONFLICT` 4 形が `42809` のままであることの固定）。既存の CONCURRENTLY テストは無変更で通る
-- 対象外: `CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+- 対象外: `CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #4315（旧: #3632 の実装 Issue）。
 
 **Issue #3865（fix(engine): matview への CREATE UNIQUE INDEX の既存実体の走査を実行者の文脈だけに限る。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「索引（#1667）」）**: 依存・`unsafe`・公開 API（`Storage::create_index` のシグネチャ）・CI 構成は無変更。
 
 - 変更: `create_matview_index_in_txn` が実行者の `ContextKey` を受け取り、行表を実行者のキー範囲だけで走査し、有効性も実行者の文脈だけに記録する（`mark_index_valid_for_context_in_txn`）。他文脈の行・状態・文脈数には触れず、欠落を無効と読む。実行者の文脈が無い呼び出し（公開 API）は宣言だけを保存し全文脈が無効のまま。`execute_create_index`・`execute_create_index_in_txn` に `ctx` を足した
 - 挙動差: 他テナントに重複があっても実行者の `CREATE UNIQUE INDEX` は成功し、そのテナントは無効のまま（`CONCURRENTLY` は plain REFRESH まで `55000`）。実行者の文脈に重複があれば従来どおり `23505`。Tx 内の 2 経路は受理のまま（設計記録 6.1 は決定 (a)）
 - テスト: `table_rls/table42_matview_index_drop.rs`（他文脈の重複の非影響・実行者の違反の固定文言と他テナント非依存・作り直しの非継承）・`catalog/materialized/tests.rs`（他文脈の破損行・実行者なし）・`unique_validity/tests.rs`・`core/matview_unique_validity_tests.rs`（期待を実行者のみ有効へ更新）
-- 対象外: 3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+- 対象外: 3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #4315（旧: #3632 の実装 Issue）。
 
 ## Issue #3857（UPDATE・DELETE の WHERE のルーチン呼び出しの拒否を意図的な拒否として記録する。SQL-80 のポインタ。親 #3729）
 
@@ -2693,7 +2693,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 追加: `sql80_txn_matview_ddl.rs`（`table_rls/`）の `drop_base_table_cascade_in_a_transaction_removes_a_committed_matview`。Tx の前に確定した matview がある状態で Tx 内の `DROP TABLE ... CASCADE` は受理し、COMMIT 後は alice・bob・carol とも読み取りが `42P01`、ROLLBACK 後は各テナントの実体と自分の行が残る。
 - アサーションは利用者から見える結果（SQLSTATE・読み取った行）に限り、実体の物理的な有無・掃除要求の有無には依存させない（#3947 の後も変えずに通る）。Tx 内の読み取りは DROP 後に Tx が制限されるため Tx の外で行う。
 - 実測は設計記録の表の想定（受理）と一致したため、表の応答は変えず根拠のテスト名だけを更新した（`matview-materialization-boundary.md` の 6 節・`explicit-transaction.md` の調査記録）。拒否の固定ではないため `tracked:`・`intentional:` の注記は付けていない。
-- 対象外: 連鎖削除を掃除要求の書き込みに置き換える件は #3947、境界の実装と Tx 内の受理の拡張は #3632・#3703。PG17 照合は未実施。
+- 対象外: 連鎖削除を掃除要求の書き込みに置き換える件は #3947、境界の実装は #3936〜#3955 で実装済み、Tx 内の受理の拡張は #3703（旧: #3632・#3703）。PG17 照合は未実施。
 
 ## Issue #3936（matview の定義へ世代と版を持たせ、専用の単調カウンタから世代を払い出す。TABLE-42 のポインタ。親 #3632）
 
@@ -2768,7 +2768,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - テスト: `table_rls/table42_matview_unique_cross_tenant.rs`（既存の `table42_matview_index_drop.rs`・`core/matview_unique_validity_tests.rs` の固定は重複させない）。
 - 設計記録: `create-view.md`（索引・REFRESH CONCURRENTLY の方式・テスト）・`explicit-transaction.md`（VIEW の行）・`matview-materialization-boundary.md` の「#3866 の整合の確認結果」。#3850 の実行境界との整合を同節に記録した。
 - セキュリティ監査: テナント境界・漏えい・fail-closed・DoS・spec の転記の観点の確認結果は PR 本文に記録する。
-- 対象外: REFRESH 本体の全文脈の評価・旧実体の消去による所要時間と `57014` の出方（`refresh_body_still_evaluates_other_contexts_in_the_executors_statement` が現状を固定。`tracked: #3632`）、世代導入時の状態の世代化は #3632。
+- 対象外: REFRESH 本体の全文脈の評価・旧実体の消去による所要時間と `57014` の出方（`refresh_body_still_evaluates_other_contexts_in_the_executors_statement` が現状を固定していた。#3943 で解消済みで、固定テストは現存しない）、世代導入時の状態の世代化は #4315（旧: #3632）。
 
 ## Issue #3968（DDL 済みの Tx のデータ変更 CTE の副文のトリガ発火。簡易クエリ。SQL-63・SQL-80・TABLE-45 のポインタ。親 #3691）
 
@@ -2886,7 +2886,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 許可リストを素の EXPLAIN・ANALYZE 用と VERBOSE 用に分け、結合形（実表 source のみ）を前者で受理した。`run_explain_dml` は結合形を共有 write txn から計画・束縛する（`Merge` の多重防御は残す）。
 - 新設テスト: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`、`wire_proto/sql3777_txn_explain_joined_dml.rs`。設計記録は `explicit-transaction.md` の「#3777 の実装記録」。
-- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE は #3694、多表は #3534。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
+- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE は #4043、多表（2 表以上・`ON` つき）は #4360 で受理済み。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
 
 ## #3778 DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`（親 #3694）
 
@@ -3026,7 +3026,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。Tx 内の `CREATE MATERIALIZED VIEW ... WITH DATA` が autocommit と同じ本体・同じ境界になった（実行者の文脈の評価・書き込み、他文脈の印だけを Tx の write txn に書く）。本体の `enqueue` は `SessionTransaction` が保留し（`PostCommitMaterialization`）、`commit_active` が永続 commit の成功の直後にだけ `enqueue_materialization` へ渡す。`ROLLBACK TO` は `WriteMarks.ddl_matview_enqueue_len` の水位で保留を切り詰める。
 - 既存の固定テストの更新: Tx の期限・切断の確認は実行者の文脈の評価だけに掛かる形へ（1 行あたりの確認数は 5 から 4。`CHECKS_PER_ROW`・`total > 4 * 1100`）。COMMIT 直後の Public のみの文脈は `55000`（`intentional:` 注記）、ジョブを流しきった後は従来の内容へ。`sql80_txn_matview_dml_midstate` の COMMIT のテストは、他文脈がジョブ時点（COMMIT 後）の基底表の内容を持つ期待値へ更新した（設計記録 3.2 の帰結。spec 側の実体化の時点の項の改訂の要否は設計記録 9 節の既存項目）。
 - 新設テスト: `core/txn_matview_create_boundary_tests.rs`、`table_rls/sql80_txn_matview_ddl.rs` の 3 テナント・包含構成・確認点の比較の 3 件、wire-server `wire_proto/sql80_txn_matview_ddl.rs` の明示・暗黙 Tx の 2 件。`table_generation_bump_coverage` の許可リストの行番号を追従した。
-- 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は #3632、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。
+- 対象外: 包含の認可を緩めるか（複数テナント構成で Tx 内の CREATE を受理するか）は `42501` に据え置くと決定（#3632。matview-materialization-boundary.md 3.7）、Tx 内の REFRESH・DROP の受理は #3703、`REFRESH ... WITH NO DATA` は #3948、起動時の外れた文脈の回収は #3950。
 
 **Issue #4023（feat(engine): Tx 内の SCHEMA 配下の DROP TYPE（ENUM）を受理する。親 #3699。SQL-80・TABLE-27 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#4023 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`DropType` の腕が、SCHEMA の生存・USAGE を write txn 上で判定し直して（#3725 の共通関数）受理する。印は public と同じ（なし）。削除後の後続文は比較対象の世界と一致することを実測で確認した。テストは `sql4023_schema_drop_type.rs`（engine・wire-server）を新設。
 
@@ -3080,7 +3080,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。`WITH NO DATA` の txn が書く物を、新しい世代・初期の版・`populated = false` の定義と、旧世代の掃除要求 1 件に限った（`retire_generation_for_no_data_in_txn`・`lineage::advance_generation_in_txn`）。全文脈の旧実体・印・一意性の状態は同期で消さず、実体量・文脈数が実行者の所要時間に乗らない。commit の後は全文脈が固定文言の `55000`、旧世代は掃除ジョブ（#3949）が消す。
 - 帰属待ちの旧レイアウトは世代を進める前に旧世代へ結び付ける（後の `WITH DATA` での復活を防ぐ）。世代 0（移行前）だけ従来の同期削除。一意性の有効性は鍵に世代を組み込まず、現行の世代のメタを関門にする方式を採った。`clear_materialized_view_entities` は同じ方式にしてテスト専用にした。決定の詳細は設計記録 3.8 の実装の記録（Issue #3948）。
 - 新設テスト: `core/matview_refresh_no_data_tests.rs`（3 テナント）。既存の固定テストは、旧実体の物理的な残存・関門による無効へ更新した（強さは保つ）。`table_generation_bump_coverage` の許可リストの行番号を追従した。
-- 対象外: 起動時の回収は #3950、Tx 内の REFRESH の受理は #3703・#3632。
+- 対象外: 起動時の回収は #3950、Tx 内の REFRESH の受理は #3703（旧: #3703・#3632）。
 
 ## Issue #3952: 同名の再作成と掃除の未完了の間に、古い世代を読まず削除済みの世代へ書かないことを固定する（TABLE-42。親 #3632）
 
@@ -3127,7 +3127,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし。結合テスト `tests/table_rls/table42_matview_cross_tenant_nonobservation.rs` を追加した（束ね先 `table_rls` に 1 行）。
 - 固定した性質: 他テナントの状態（実体量・ジョブの失敗・停止・掃除の滞留）を変えても、alice の CREATE・REFRESH・DROP・連鎖削除・`DROP SCHEMA ... CASCADE` の応答と確認点の数が一致する。Tx 内の CREATE は全世界で同じ `42501`。読み手の応答は自分の文脈の状態だけで決まり、初回の待ち・失敗・未実体化の `55000` は同一文言。
 - 発見: 基表の走査の確認点は他テナントの行数に比例する（`SELECT` でも同じ）。matview 固有ではないため、設計記録 4 節の残る観測経路へ記録した。
-- 対象外: security-auditor の監査の実施と結果の記録は PR 側で扱う（#3955）。基表の走査の行数依存の解消は #3632 で判断する。
+- 対象外: security-auditor の監査の実施と結果の記録は PR 側で扱う（#3955）。基表の走査の行数依存の解消は受容と決定（#3632。matview-materialization-boundary.md 4 節）。
 
 ## Issue #4029: Tx 内の SCHEMA 配下の索引・DROP TABLE・ALTER TABLE の入口別と束縛ロールの主体別を固定する（SQL-80・TABLE-27。親 #3699）
 
@@ -3408,7 +3408,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - テスト: `table42_matview_session_settings`（`row_security`・文の期限・`TimeZone` を、実行者と注入集合の並びを入れ替えて固定）。
 - 観測: 他テナントの行・評価の成否は実行者の応答に現れない。`TimeZone` だけが実行者の文脈と他文脈で束縛が食い違う。
-- 記録: `docs/design/matview-materialization-boundary.md`「#3753」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: 修正と実行境界の設計・他テナントの負荷は #3632。
+- 記録: `docs/design/matview-materialization-boundary.md`「#3753」。依存・`unsafe`・公開 API・CI 構成の変更なし。対象外: TimeZone・thread-local の修正は #4313、`row_security = off`・文の期限は修正不要と決定（#3632）。実行境界は #3936〜#3955 で実装済み。
 
 ### #3755 PL/pgSQL 本体の FROM が search_path で SCHEMA の表へ解決されるときの 42702 を検出する（SQL-80 のポインタ。親 #3533）
 
@@ -3523,6 +3523,18 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 各入口で、作り直した名前（表・ビュー・SEQUENCE・消したビュー名の索引）への参照が、DDL を先に確定させた比較対象の世界と一致することを固定した。fail-open は見つからず、src の変更なし。
 - テスト: engine の `sql4196_entries`・`sql4196_portal`・`sql4196_scope`、wire の `sql4196_txn_recreate_entries`。記録: `explicit-transaction.md`「#4196 の実装記録」。依存・`unsafe`・公開 API・CI 構成の変更なし。
 - 対象外: 中断（`57014`）と世代キャッシュは #4197。PG17 の実機照合は未実施。
+
+### #4211 SELECT 内の `nextval`・`currval` の式位置・`$n`・`currval` 単独形・修飾名を受理する（SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 内容: `FROM` なし `SELECT` の式位置・複数項目・`currval` 単独形・`nextval(NULL)` を畳み込み（`sql::routine_fold`）で評価し、`nextval($n)`・`currval($n)` の `$n`、`public.`・組み込み SCHEMA・`pg_temp` の修飾名を受理した。autocommit は暗黙 Tx、明示 Tx は共有 write txn。DDL を積んだ Tx は `SequenceFunction` と同じ条件で受理。
+- 記録: `sequence-namespace-and-ledger.md`「Issue #4211」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合ハーネスでの再照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
+- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式・投影以外の位置などの拒否（受け皿は #4363）、PL/pgSQL 本体の数値変数の `setval`（#4363 で整数変数を受理）、`$n` の引数 OID の regclass 化（#3344）。
+
+### #4280 `SELECT ... FROM` の投影位置の `nextval`・`currval` を行ごとに払い出す（SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 内容: 最上位の単一表走査の実行時に、投影の採番項目を抜き取って残りを走査し、出力行ごと・項目の左から右に採番して位置へ合流する（`sql::sequence_scan`。共有の束縛器の拒否は緩めない）。解決・権限は走査より前に全項目で検査し、行が 0 件なら採番しない。
+- 記録: `sequence-namespace-and-ledger.md`「Issue #4280」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
+- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #4363。`ORDER BY`・`LIMIT`・`OFFSET` は #4363 で受理）。
 
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
@@ -3670,7 +3682,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: `bind_expr_any` の `%` が、小数リテラルを含む組を `BuiltinFn::NumericArith(Rem)`（`decimal_arith`）へ束縛する。小数リテラルの剰余との比較は `BuiltinFn::NumericCompare`（`cmp_exact`）で評価する。依存・`unsafe`・CI 構成の変更なし。
 - 検証: `sql42_remainder_numeric_literal.rs`（値・型・scale・`22012`・`22003`・`42883`・WHERE・CHECK・テナント境界）。期待値は PostgreSQL 17 の実測（`7.5 % 2`=`1.5`、`0.3 % 0.1`=`0.0`、`-7.5 % 2`=`-1.5`、`7.5 % -2`=`1.5`、`10 % 3.00`=`1.00`、`7.25 % 0.5`=`0.25`、`5.5 % 2.25`=`1.00`、`1e3 % 7`=`6`、ゼロ除算は `22012`、`float8 % numeric` は `42883`）。拒否固定テストは受理へ更新した。
-- 対象外: 剰余の結果の入れ子算術・`CASE`・関数引数、numeric 型との組、範囲外リテラル・38 桁超の中間値・2^53 超の整数被演算子、INSERT VALUES／DEFAULT の畳み込み（受け皿 #3534）。
+- 対象外: 剰余の結果の入れ子算術・`CASE`・関数引数、numeric 型との組、38 桁超の中間値は #4359 で受理済み。範囲外リテラルなどの残る形は #3534、INSERT VALUES／DEFAULT の畳み込みは #3534。
 
 ### Issue #3616: 同名カーソルの再宣言後も省略形の FETCH の portal がカーソルの個体に束縛されることを固定する（WIRE-15・WIRE-27 のポインタ）
 
@@ -3696,3 +3708,702 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: engine の `sql4242_*`（束ね先 `sql_t40_up`。切り替え・名前・savepoint・MERGE・データ変更 CTE・3 テナント・簡易/拡張）、`constraint`・`set_constraints`・`statement_splitter` の単体、wire の `sql4242_set_constraints`（タグ・警告 `25P01`・`23503` と ReadyForQuery・NoData・暗黙 Tx）。`sql4232`・`table17` の `42601` の固定は受理側へ更新。変異確認: 実効モードの参照・COMMIT の拡張・切り替え時検査・savepoint 復元の各無効化でテストが落ちる。
 - 依存・`unsafe`・CI 構成の変更なし。公開 API は `SqlOutcome`・`ParsedSql` の variant 追加（BREAKING 注記）と `SqlSurfaceError` の 2 variant。
 - 対象外: PL/pgSQL 本体・`DO` の中の `SET CONSTRAINTS`（現状 `0A000`。受け皿の Issue は未起票・承認待ち）。`RESTRICT`・一時表の制約名の PG との差は `foreign-key.md` に記録。spec 側 TABLE-21 の改訂は spec リポの課題。
+
+### Issue #4228: トリガ関数の本体からビューへの INSERT・UPDATE・DELETE を受理する（TABLE-43・TABLE-45・SQL-68・SQL-80・RLS-10 のポインタ）
+
+- 内容: `core/plpgsql_trigger_host.rs` に `ViewInsert`／`ViewUpdate`／`ViewDelete` の腕と `execute_trigger_view_*` を足し、`run_view_write` の枠で基表形へ書き換えて既存の `execute_trigger_*` へ流す。DDL を積んだ Tx は重ね見の `body_view_writes`（`sql/txn_overlay.rs`）で、セッション経路より狭い条件のときだけ受理する。`core.rs` に `prepare_view_insert` を切り出した（挙動不変）。設計は `plpgsql-subset.md` の「Issue #4228 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql4228_trigger_body_view_write`（autocommit・明示 Tx の DDL 前後・COMMIT／ROLLBACK のオラクル一致、閉じる形、`WITH CHECK OPTION`、`EXCEPTION`）、`sql4228_tenants`（3 テナント・束縛ロール）、`sql3974_rejections` の受理側への書き換え。
+- 対象外: 本体の `nextval`・`setval`（#3763）。INSTEAD OF つきビューへの本体からの書き込み（対応しない。理由は設計記録）。
+
+### Issue #3614: FETCH／MOVE の引用付き識別子を区切り語なしでも受理する（WIRE-27・WIRE-15 のポインタ）
+
+- 内容: `sql::cursor::insert_omitted_delimiter` を、字句解析が返す引用付きトークンの位置（#3617。再解析なし）で末尾の引用付きトークンを常にカーソル名として扱って判定し、`FROM` を補った列が区切り語必須の解析で受理されるときだけ補う形に変えた（区切り語必須の解析は不変）。テストは `sql::cursor::motion_parity`（`testdata/fetch_move_main_parity.tsv` は結果の列と手書き行だけ更新。main の列は既存行で不変）、`sql_cursor_pg17_parity`・`sql_cursor`・`wire15_cursor`。引用付きの向き語・文頭語の形の PG17 実測は未実施。対象外: 予約語の綴りのカーソル名（#3615）、main 列の採取手順の固定（#3618）、引用なしの大文字カーソル名の畳み込み（既存の識別子契約により対応しない）。
+
+### Issue #4209: 採番方式の表の id 列への DROP・RENAME・ALTER COLUMN TYPE を受理する（TABLE-23・TABLE-24 のポインタ）
+
+- 内容: 構文段が `id` を予約名から外し（`ALTER COLUMN id` は `TYPE`／`SET DATA TYPE` のみ）、実行段が `has_pseudo_id()` で判定する。カタログの 3 本体に最下層ガードを置いた。従来方式・移行済みの表は今の拒否のまま。設計: `docs/design/rowid-primary-key-separation.md`。
+- 検証: `sql4209_alter_id_column`（RENAME・TYPE・DROP の値・型・PK・SERIAL・明示 Tx の COMMIT／ROLLBACK／ROLLBACK TO、従来方式の拒否保持、判定順、3 テナント）、`table23_no_implicit_id` の受理側への書き換え。PG17 の実機照合は未実施（期待値は文書化された挙動に基づく。未検証）。
+- 対象外: `ALTER COLUMN id` の他の副操作の受理（PG17 との差）、`ADD PRIMARY KEY (id)` の構文段拒否、`id` に限らない DROP COLUMN の依存契約・RENAME／TYPE の暫定ガード。受け皿の open Issue は未確定（要オーナー判断）。
+
+### Issue #3763: PL/pgSQL の本体で nextval・setval を受理する（SQL-68・TABLE-24 のポインタ）
+
+- 内容: 関数・`DO` は `classify` が単独形の採番関数を受理し、トリガ関数は窓口の専用メソッドで外側の write txn へ書く。採番状態の書き込み印で、表を書かない本体でも write txn を確定する。設計: `docs/design/plpgsql-subset.md`「Issue #3763 追記」。
+- 検証: `sql3763_body_sequence`（関数・`DO`・明示 Tx・閉じた形・開き直し後の永続・3 テナント）、`sql3742_txn_restart_numbering_entries` の受理側への書き換え。PG17 の実機照合は未実施（未検証）。
+- 対象外: 式位置・`currval` の受理は #4211 で完了。数値変数の `setval` の受理は #4363（整数変数）。
+
+### Issue #3762: DEFAULT nextval の列を省いた COPY FROM STDIN で採番する（TABLE-24・SQL-80 のポインタ）
+
+- 内容: 束縛段の拒否を外し、確定時の書き込み段が行の順に採番する。セッションなしの確定入口は `begin_copy` 時の ACL 主体で SEQUENCE の権限を検査する。受信時のバイト計上を確定時に揃えた。設計: `sequence-namespace-and-ledger.md`「Issue #3762 実装記録」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3762_copy_default_nextval`（全形・RESTART・setval・台帳・失敗・権限・3 テナント）、wire の `wire_sql3762_copy_default_nextval`、`crash-test-sequence` の `*-copy` モード。PG17.11 の絶対値は手動の psql 実測。
+- 対象外: 失敗時の払い出し個数と、トリガ本体が同じ SEQUENCE を採番する場合の順序の PG17 との差（対応しない。設計記録の既知の差の表）。`pg17_compare.py` の COPY 指示子は未実装。
+
+### Issue #3643: 普通の JOIN の `ON true` を定数の真として束縛する（SQL-60・SQL-62・TABLE-18 のポインタ）
+
+- 内容: 非修飾の `true` 1 葉の ON が列として解決できないときは、直積の段として束縛する（`sql::join::on_split::is_constant_true_on`）。これにより、`CREATE VIEW` が通るのに参照が `42703` になる形（`JOIN ... ON true JOIN LATERAL unnest(...) ON true` を含む）の作成と参照の判定が揃う。設計: `multi-way-join.md`「Issue #3643 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3643_join_on_true`（直接の SELECT・外部結合・3 relation・ビューとマテリアライズドビュー・列 `"true"` が見える場合・3 テナント）。PG17 の実機照合は未実施（未検証）。
+- 対象外: `ON false`・`ON true AND ...` 等の定数を含む ON、`UPDATE ... FROM`・`MERGE` の `ON true`、列 `true` が見えるときの裸の `ON true` のリテラル扱い（受け皿 Issue 未確定）。
+
+### Issue #3645: 集計の FILTER 内でだけ読む表をビューの依存に含める（TABLE-18 のポインタ）
+
+- 内容: `check_body_aggregate` が `FILTER` 内の副問い合わせの表を共有の relation 一覧へ足す。`DROP TABLE`／`DROP VIEW` の RESTRICT・CASCADE、作成時の存在検査（`42P01`）、循環検査、`RENAME` 等の保守ゲートに波及する。設計: `create-view.md`「Issue #3645 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql3645_view_filter_dependency`（各述語形・GROUP BY・複数項目・CASCADE・ビュー・無関係な DROP・不在の表・列挙できない形）、`select_privilege_tests` の不在の表の形を作成時拒否へ移した。
+- 対象外: 参照されない CTE 定義の中の `FILTER` 副問い合わせの表（受け皿の open Issue は未確定）。
+
+### Issue #3638: マテビューが参照する表の RENAME TO の拒否コードを固定する（TABLE-38 のポインタ）
+
+- 内容: `XX000` への落ち込みは #3597 で解消済み。本 Issue で拒否の文言に依存オブジェクトの名前を含めないことをテストで固定し、`DependentViewsExist` の経路を棚卸しした（production コードの変更なし）。設計: `alter-table-rename-table.md`「Issue #3638 追記」。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 検証: `sql3552_txn_matview_interplay::matview_dependent_alter_refusal_does_not_name_the_dependent`（自動コミット・明示 Tx）、`alter_error_mappings_pin_user_reachable_variants_and_keep_internal_ones_xx000`。
+- 対象外: マテビュー定義の改名への追随（受け皿の open Issue は未確定）。
+
+### Issue #3558: DISTINCT ON を CTE の本文・JOIN・集合演算・派生表・FROM なしの文で受理する（#3534 の追跡。SQL-25 のポインタ）
+
+- 変更: セッション最上位の 5 つの入口で `SELECT DISTINCT ON` を受理し、重複排除を実行段まで運ぶ。検証は最上位と共有の `parse_distinct_on_shape`・`check_distinct_on_prefix`・`finalize_distinct_on` に分け、先頭一致の規則本体を `distinct::check_prefix_keys`・`effective_order_plan` へ総称化した。CTE 本文・派生表は `CteBodyTail::distinct_on` を持つ tail 付き本文（具体化経路）、集合演算の枝は通常の広域取得の構築経路、JOIN は構文段の ON キーと束縛段の共有解決器と実行段の `dedup_sorted_prefix`、FROM なしは定数式 SELECT。`EXPLAIN` と評価後射影形の層・LATERAL の再評価は `0A000`。依存・unsafe・公開 API の変更なし。設計記録は `select-distinct-on.md` §7。
+- テスト: `sql_t01_39/sql25_distinct_on_contexts.rs`（5 入口・3 テナント・独立オラクル・対照 DB・上限・SQLSTATE の同一性）、`sql::allowlist::tests`・`sql::distinct::tests`・`sql::join::residual::dedup_tests`。`distinct_on_in_unsupported_contexts_stays_rejected` は受理側の固定へ更新し、残る拒否は `distinct_on_remaining_contexts_stay_rejected`（`tracked: #3534`）に分けた。
+- PG17 照合: `scripts/pg17_compare/distinct_on/`（`postgres:17.11`）。受理形・`42P10`・`42703` は一致し、差は本実装が拒否する形だけ（`select-distinct-on.md` §7）。
+- 対象外（受け皿 #3534）: WITH 主クエリ（派生表の外側を含む）・WITH 主クエリの JOIN・集合演算の FROM なし定数枝・FROM なしの `ORDER BY` と式の ON キー・CTE 本文のビュー越しの未知列の先行判定・他の入口（ビュー本文・CTAS・カーソル・`INSERT ... SELECT`・`COPY`・サブクエリ内側・`EXPLAIN`）。
+
+**Issue #3564（fix(engine): 書き込み文の RETURNING の列を権限の判定と同じ時点の表定義から導く。親 #3563。SQL-40 のポインタ。詳細は [schema-tenant-namespace.md](schema-tenant-namespace.md) の「判定の時点（Issue #3561）」）**: 依存・`unsafe`・公開 API の破壊的変更なし。書き込み文の Describe(S)・Bind は `RETURNING` の列を、重ね見または最新のスナップショット（`describe_write_target_schema`）から導き、`BEGIN` 時点の表定義を引かない。`bind_insert_select` は束縛に使った表定義も返し、列の型の導出に同じ定義を使う。Bind 時の結果列は `execute_prepared_in_txn_expecting`・`execute_parsed_in_txn_expecting`（`core/returning_expect.rs`）で Execute へ渡し、実行時の列と食い違えば書き込みの前に `0A000` で拒否する。テストは engine の `core/schema_acl_tests.rs`（`explicit_txn_returning_columns_use_latest_acl_snapshot`・`explicit_txn_insert_select_returning_type_follows_one_definition` ほか）・`sql_t01_39/sql31_returning_expect.rs`、wire-server の `wire_sql/wire_returning_definition_change.rs`。
+
+### Issue #3642: LATERAL ビューの左側への同名列の ADD COLUMN（TABLE-18・SQL-62 のポインタ）
+
+- 内容: `ADD COLUMN` の共通本体が、依存ビューの分類の失敗・LATERAL の外側参照の束縛結果の変化を `0A000` で拒否する。参照時の LATERAL 本文の曖昧・未知の列は `42702`／`42703`。設計: `lateral-derived-table.md`「Issue #3642 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `sql62_lateral_view`（形 1・形 2・内側の表への追加・変種・明示 Tx・偽陽性なし）、`sql::view` の単体テスト。PostgreSQL 17 実機との照合は未実施。
+- 対象外（受け皿 #3534）: 作成時の解決を保存して受理する方式。LATERAL を含まない相関副問い合わせの同種の束縛変化・一時表と RLS のある表を経由する経路の未固定分（いずれも受け皿 #3534）。
+
+### Issue #3566: 準備済み文の判定順を時点ごとの生存 → USAGE → 表の権限に揃える（SQL-40・RLS-12 のポインタ）
+
+- 内容: Bind・Describe(S)・Execute 直前の再検査の 3 入口を共通の `check_prepared_acl_by_point`（`core/temp_route.rs`）へ集約し、`BEGIN` 時点の判定を終えてから最新の判定へ進む。判定の集合は変えない。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」。依存・`unsafe` の変更なし。
+- 検証: `schema_acl_tests` の 3 件、wire の `wire_begin_point_table_privilege_precedes_latest_liveness`（修正前に `42P01` で失敗することを確認）。
+- 対象外: 残る差 (1)(3) は受け皿 #3563。簡易クエリの明示トランザクションの判定は変えない。
+
+### Issue #3567: 行数上限で中断した portal の続きの Execute でも権限を再検査する（SQL-40 のポインタ）
+
+- 内容: 続きの Execute は、保持行を送る前に最初の Execute と同じゲート（`recheck_portal_read_gate`: 同一性 → 生存 → USAGE → 表の権限）を通す。拒否のときは portal を `Failed` にして保持行を手放す。production の変更は wire-server のみ。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」の続きの Execute。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `wire_schema_usage_extended` の `wire_suspended_*` 3 件（修正前は取り消し後も行を返して失敗することを確認）。
+- 対象外: 残る差 (1)(3) は受け皿 #3563。持ち越したカーソルの中断 portal の再開時の再検査の結線は受け皿 #3340。
+
+### Issue #3568: DECLARE ... CURSOR FOR SELECT の Describe(S) を Bind と同じ表の権限の判定に揃える（SQL-40・RLS-12 のポインタ）
+
+- 内容: Describe(S) の解決結果を使い回す分岐（束縛ロールではカーソル文）が USAGE だけを再検査していたのを、新設の `recheck_prepared_privileges_for_describe_in_txn`（`core/temp_route.rs`）へ差し替え、Bind と同じ `check_prepared_acl_by_point` で生存 → USAGE → 表の権限を判定する。Execute 直前の再検査と本体を共有し、出口は Bind と同じ Tx 対応の scrub。列の導出は従来のまま。設計: `schema-tenant-namespace.md`「判定の時点（Issue #3561）」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `schema_acl_tests` の `cursor_describe_rechecks_table_select_like_bind`、wire の `wire_cursor_describe_rechecks_table_select_like_bind`（修正前は Describe(S) が `tnZ` のまま失敗することを確認）。
+- 対象外（受け皿 #3563）: DDL を積んだ Tx で Bind が先に通す判定との差、Execute 直前の再検査の出口の scrub の差。
+
+### Issue #3630: PL/pgSQL の %TYPE・%ROWTYPE の権限の契約を固定する（SQL-68・SQL-40・RLS-12 のポインタ）
+
+- 内容: production コードの変更なし。SELECT 権限を要求せず修飾名だけ USAGE を要求する契約と PG17 の根拠、裸の名前の既知の差を設計記録へ追記。設計: `plpgsql-subset.md`「Issue #3630 追記」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: `plpgsql_type_privilege_tests` の 4 件（`percent_type_and_rowtype_do_not_require_table_select` ほか）。
+
+### Issue #3636: PL/pgSQL の式の最上位の FROM で変数と列の衝突を検出する（SQL-80 のポインタ）
+
+- 内容: 式の `42702` 検査を `SELECT` 前置の形で走査し、最上位の `FROM` の表を拾う。新しく拾う参照は衝突列への SELECT を持つ主体にだけ `42702` を返し、持たない主体は従来どおり文の権限ゲートの `42501`（応答は衝突の有無で変わらない）。設計: `plpgsql-subset.md`「Issue #3636 追記」。
+- 検証: `sql_t40_up` の `sql3636_plpgsql_top_level_from_conflict`（修正前は所有者相当で成功して失敗することを確認）。DO・ルーチン・トリガの 3 経路。PG17 との比較は未検証。
+- 対象外: 括弧付き副問い合わせ・埋め込み SQL の順序は受け皿 #4293（#4293 で実装済み。設計は `plpgsql-subset.md`「Issue #3637 追記」）。
+- 追補: 前置なしで拾える参照の位置を書き換え後のトークン列と同じ座標で求める。列単位の厳格側への倒し（`ColumnSpec::NamesStrict`）は #4293 で付与ゼロの規則に置き換えた。BEGIN 後に追加した列は付与のある主体で `42702` になることを `column_added_after_begin_conflicts_for_grant_holder` で固定。
+
+### Issue #3637: PL/pgSQL の変数と列の衝突（42702）と権限ゲートの順序の再現と設計記録（SQL-68・RLS-10 のポインタ）
+
+- 内容: 再現テスト（`sql_t40_up/sql3637_plpgsql_conflict_privilege_order.rs`）で、付与なしのロールでは衝突の有無が `42702` と `42501` の差になる main の現状を固定し、`plpgsql-subset.md`「Issue #3637 追記」に候補比較と推奨案（付与ゼロでは判定しない）を記録した（推奨案 (B) と付与ゼロへの統一はオーナー承認済み 2026-12-13）。production・依存・`unsafe`・CI の変更なし。
+- 検証: `DO`・ルーチン・トリガの 3 経路と最上位 SQL の基線を実行。列単位・表単位付与下のトリガ経路、PG17 実機照合は未検証。
+- 対象外: 実装は #4293（実装済み。推奨案 (B) と #3636 の規則の付与ゼロへの統一はオーナー承認済み 2026-12-13）。式の最上位 `FROM` は #3636、`%TYPE`・`%ROWTYPE` の権限は #3630。
+
+### Issue #3675: rls13_policy_search の HNSW 経由の試験の揺れの原因を記録し、失敗時の診断を残す（RLS-13 のポインタ）
+
+- 原因: 並列構築の形状の揺れ → 可視マスクの分断 → `mask_splits_graph` による全件走査への縮退 → ANN 経路の通過判定（`subset_searches >= 1`）の失敗。結果は正しく、落ちるのは通過判定だけ。重なりの閾値は関与しない。逐次構築になる行数への変更と前提検査は PR #4079 で入っている。
+- CI の証拠: run 47485585451・47466209618（いずれも `change-log-oracle (shard 2)`）で `ANN 経路を通っていない（空振り）` かつ `mask_splits_graph:3`。11-27 の手元失敗の assert は記録が無く復元できないため、上記は推論。
+- 変更: 2 試験の assert メッセージに round・返った ID・`hnsw_index_cache_stats()` を含める。判定条件は不変（`builds` と `subset_searches` の検査は 2 本に分割）。production・依存・CI 構成の変更なし。
+- 検証: `table_rls` バイナリで `rls13_policy_search::` を 30 回・全体を 20 回、失敗 0 件。#4079 の前も手元では落ちなかったため、退行が無いことの確認であり直ったことの証拠ではない。#4079 以降に失敗した ci.yml の 39 run に該当の失敗は 0 件。負荷下（`change-log-oracle` feature）の繰り返しは未検証。
+- 対象外: `core_misc/hnsw_cache.rs`・`hnsw_subset_mask_scan.rs`・`hnsw_acorn_recall.rs` の同種の揺れは対応しない。理由: 揺れが観測されておらず、#3675 の対象外（見つかった時点で別途起票する）。
+
+### Issue #4160: bench-c1 の診断 A/B の b 側を <=> と同じコサイン距離にそろえる（SQL-1・SQL-33・TASK-83 のポインタ）
+
+- 変更: `sql_c1_bench.rs` の診断 A/B の b 側を `EngineCore::search`（内積）から `SearchProvider::search_cosine`（既定エンジン・ノルム² 事前計算）へ替え、ラベルを `diagnostic_ab(sql_surface_vs_cosine_kernel)` に改名。計測前に両側の Top-20 の一致を確かめ、不一致なら `unavailable` を出して計測を省く。a 側は従来どおり SQL 表層の `<=>`。`#4158` の節の対象外（A/B の距離の不一致）への対応。
+- `VectorCore::search` は変えない: CORE-1 の公開窓口で `core_api.snapshot` の対象であり、合否に含めない診断のために本番 API の距離の意味を変えない。
+- 合否（p95・Top-20 一致率）の入力は不変。本番コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 検証: `c1_bench_accept` で b 側のヘルパが SQL 表層（コールド・ウォーム）と順序込みで一致し、内積の順とは一致しないことを `CpuScalarProvider`・既定エンジンの両方で確認。`make bench-c1` の実走は未検証（`workflow_dispatch` 限定・10 万行 × 768 次元）。
+- 対象外: なし。
+
+### Issue #4109: fandhe-db-engine の公開パッケージを crates.io の上限未満にし、サイズ検査を足す
+
+- 原因: `include` が無く、`tests/`（約 22.0MB）・`benches/`・`examples/` を含む git 管理ファイルすべてが入っていた。`cargo publish --dry-run` はサーバー側の上限を検査しない。
+- 変更前: `Packaged 1808 files, 52.0MiB (11.5MiB compressed)`、`.crate` は 12,051,745 バイト（上限 10,485,760）。
+- 変更: `crates/engine/Cargo.toml` に `include = ["/src/**", "/Cargo.toml", "/tests/support/wasm_encoder.rs", "/tests/fixtures/table23_legacy_pre_rowid.redb"]`（後ろ 2 件は src 内の単体テストが参照する）。変更後は `Packaged 639 files, 29.2MiB (6.8MiB compressed)`、`.crate` は約 7.1MB（7,103,159 バイト）。外れたもの: 上記 2 件を除く `tests/`（1092 件）・`benches/`（57 件）・`examples/`（19 件）・`api/core_api.snapshot`・`docs/ann-future-work.md`。ライブラリのビルドに要らない（`build.rs` は無く、src から src の外を参照するのは上記 2 件だけ）。
+- 再発の検知: `make package-size-check`（`scripts/check_package_size.sh`）が `.crate` を 8 MiB（上限の 80%）と比べる。CI は必須ジョブ `test-default-build` の step に置き、新しいジョブ名は足さない（必須チェック名は不変）。
+- 観察: `src/` の圧縮後サイズは 30 日前 6.07MB → 15 日前 6.86MB → 現在 7.11MB と伸びており、数か月で再び閾値に届きうる。
+- 対象外: `src/` 内のテスト専用ファイル（圧縮後約 0.7MB）は外さない。理由: 名前での除外は `#[cfg(test)]` 以外の経路を誤って外す恐れがあり、検証ビルドが既定 feature しか見ないため検出できない。crates.io への上限引き上げの申請・クレートの分割はオーナー判断で、受け皿の Issue は未起票（起票は承認を待つ）。
+
+**Issue #3565（fix(engine): USING PLAN・静的な EXPLAIN の Describe(S) で最新のスナップショットを 1 回だけ開く。親 #3563）**: 依存の追加・更新・`unsafe`・公開 API の破壊的変更なし。追加した公開 API は `EngineCore::prepared_reads_latest_catalog`（`acl_snapshot_for` が `None` を返す文の判定。内部の述語 `runs_on_latest_catalog` へ一本化）。`refresh_prepared_src_view` の互換性確認は、最新クラスの文では渡された読み取り元を列の導出（`latest_snap`）にも使う。`describe_prepared_in_txn_observed` は最新のスナップショットを注入できる `describe_prepared_in_txn_at` へ分けた。wire-server の `handle_describe_body` は、これらの文では `refresh_prepared_in_txn` を別に呼ばず `describe_prepared_in_txn` だけを呼ぶ。テストは engine の `core/schema_acl_tests.rs`（`refresh_compat_check_uses_passed_snapshot`・`describe_shares_one_snapshot_from_refresh_to_columns`・`static_explain_describe_reads_one_snapshot`）と wire-server の `wire_latest_catalog_statements_describe_after_reresolution`。残る差は [schema-tenant-namespace.md](schema-tenant-namespace.md) の「判定の時点（Issue #3561）」の「残る差」（#3563）。
+
+### Issue #3576: 同じ名前で作り直された表を別の表として識別する（SQL-40 のポインタ）
+
+- 内容: 準備済み文の Bind の内側（自動コミット）と、明示 Tx の `BEGIN` 時点と最新の比較で、#3581 の定義の版を使って作り直しを検知し、固定文言の `0A000` で公開前に拒否する（`check_prepared_relation_identity_at_bind`・`check_prepared_acl_by_point` の末尾）。portal の同一性の等価（Execute の照合）は変えない。設計: `schema-tenant-namespace.md`「同じ名前の作り直し（Issue #3576）」。依存・`unsafe`・CI 構成の変更なし。
+- 検証: engine の `recreated_table_identity_tests`（窓 2 の判定を外すと明示 Tx の 3 件が失敗することを確認）、wire の `wire_recreated_table_identity`。
+- 追補（レビュー対応）: 行ロック句つき SELECT（`SelectForUpdate`）も作り直しの検査の対象に含めた。Bind の同一性の照合は結果形式の検証より前に置く。`classify` の他の読み取りの種類（`ExplainAnalyze`・カーソルの宣言を含む）は `Select` に分類され既に対象。
+- 対象外: 作成のときだけ進む識別子の新設（`ALTER` の拒否を無くせるが新しい保存表が要る。オーナー判断の事項。受け皿 #3563）。Bind の後・Execute の前の作り直しでの portal の列と実行時の列の食い違い、本文が同一のまま作り直したビューの portal の照合は従来のまま（受け皿は #3563 の残る差）。
+
+### Issue #4273: `execute_parsed_in_*` の権限検査の記録（RLS-12・SQL-40 のポインタ）
+
+- 変更: 主体なしの parse・bind の結果を束縛済みセッションの実行入口へ渡すと、単発の SELECT・DML の表・列 ACL が現状は検査されないことを、観測された挙動として doc コメントと `privilege-check-paths.md` 「実行入口の責務」へ記録した。契約ではなく、将来変わりうる。挙動は不変。
+- 未決: 未検査の `ParsedSql` を拒否するか、検査済みを型で保証するかは別途判断する。SQL-40 との整合は spec 側の課題として追跡する。
+- 検証: `table_rls` の `rls12_unchecked_parsed_execute::` で、テナント境界・TRUNCATE／分割実行／`nextval` の `42501`・検査つき入口の `42501` を固定。付与の無いロールの SELECT・DML の成否は固定しない。
+
+### Issue #4293: PL/pgSQL の変数と列の衝突判定を付与ゼロの主体で省く（SQL-68・RLS-10 のポインタ）
+
+- 変更: `check_conflicts_uncached` が、付与ゼロの主体（表単位・列単位とも付与なし。PUBLIC・INHERIT 閉包込み、所有者は付与あり）と ACL 源に無い表では衝突を判定しない（`privilege_gate::read::relation_grant_absence`）。#3636 の列単位の規則（`has_select_on_columns`・`ColumnSpec::NamesStrict`・`plain_relation_positions`）は撤去し、すべての関係位置（括弧付き副問い合わせ・埋め込み SQL の読み書き）へ同じ規則を適用する。判定を省いた結果は ACL 源が Latest のとき `conflict_checked` に記録しない。設計: `plpgsql-subset.md`「Issue #3637 追記」。
+- 検証: `sql_t40_up` の `sql3637_*`（付与ゼロの一致・トリガ・短絡・PUBLIC／継承／所有者・書き込みだけの主体の `42702` と行数不変・明示 Tx のスナップショット）と `sql3636_*`。キャッシュ規則は結合テストで未固定（未検証）。
+- 対象外: `%TYPE`・`%ROWTYPE` の権限は #3630。SELECT を含まない付与だけの主体（DELETE・TRUNCATE・INSERT・UPDATE・REFERENCES など）に列の有無が分かる点は既知の差で対応しない（設計記録）。依存の変更なし。
+
+### Issue #4299: 準備済み文の判定の時点の残る差の整理（SQL-40・RLS-12 のポインタ）
+
+- 変更: Tx を持つ拡張クエリの入口の出口を Tx 対応の scrub に統一。カーソル文の Describe(S) の再検査入口に DDL 済み Tx の拒否を追加。Execute の同一性の照合でビュー・matview の定義の版も比べる（表は比べない）。設計記録の「残る差」を整理。
+- 検証: `recreated_table_identity_tests`（本文が同一のビューの作り直し。ビューの `ids` は定義のバイト列なので作り直しで変わらず、版の比較だけが拒否する）・`temp_route` の単体テスト（`matches_for_execute` は版だけの差でビュー・matview を拒否し、表は通す）・`schema_acl_tests`（カーソルの Describe(S) の DDL 後の拒否）。
+- 未検証: Tx を持つ入口の出口の scrub 統一（`scrub_error_in_txn`）は固定するテストが無い。`schema_added` のみの Tx には表が無く、3 入口（同一性の取得・Execute 直前の再検査・USAGE の再検査）が内部キーつきの文言を返す状態を作れないため。
+- 対象外: 自動コミットの Bind・Execute を 1 スナップショットにする統合、続きの Execute の `0A000` の wire テスト、portal の列の食い違いの特性テストは未実装（#4299 に残る）。依存の変更なし。
+
+### Issue #4303: 続きの Execute の 0A000・portal の列の食い違いの固定（SQL-40・RLS-12 のポインタ）
+
+- 変更: テストと設計記録だけ（本番コードは不変）。`bind_then_flush` を `pub(crate)` にした。
+- 検証: wire の `wire_suspended_portal_resume_rejects_recreated_view`（ビューの作り直し 2 形 × 自動コミット・明示 Tx）と `wire_autocommit_column_type_change_after_bind_is_rejected_at_execute`（wire の列の比較の `0A000`・列が同一なら行を返す陰性対照）。`matches_for_execute` の版の比較と wire の列の比較を外すと、それぞれ失敗することを確認した。
+- 未検証: Tx 対応の scrub 統一（`scrub_error_in_txn`）。3 入口が内部キーつきの文言を返す状態を作れず固定できない。理由は `schema-tenant-namespace.md` の「残る差」の出口の項。依存の変更なし。
+
+### Issue #4302: 自動コミットの Bind・Execute を 1 メッセージ内で 1 つのスナップショットにする（SQL-40・RLS-12 のポインタ）
+
+- 変更: `EngineCore::open_autocommit_read_point`（`Idle` のときだけ最新の確定済みスナップショットを 1 回開く `AutocommitReadPoint`。`Clone` なし・portal 非保存）と、Bind の各段・Execute の同一性の照合・権限の再検査の `_at` 版を追加。wire の `handle_bind_body`・`execute_portal` が 1 つ開いて全段へ渡す。Execute は `execute_prepared_in_txn_expecting_at` が、`USING PLAN` を除く永続側の読み取り文の実際の読み取りにも同じスナップショットを使う（文単位のスレッドローカルを最初の読み取り腕が 1 回だけ取り出す）。Bind の終わりの照合は新しい最新のまま。既存の入口は空のハンドルへ委譲し挙動を変えない。設計: `schema-tenant-namespace.md`「自動コミットの Bind・Execute」。依存・`unsafe` の変更なし。
+- 解釈: 本 PR は #4302 の部分実装（`Refs`）。受入基準の「Bind から Execute まで同じスナップショット」の読み替え（portal への保持は DoS のため採らず、Bind の内側と Execute の内側をそれぞれ 1 つにする）は確定ではなく、#4302 で扱う。Bind と Execute の間は Execute の照合・列の比較・ACL の再検査が守る。
+- 検証: engine の `recreated_table_identity_tests`（`autocommit_bind_stages_share_the_opened_snapshot`・`autocommit_execute_reads_the_snapshot_the_gate_checked`・`autocommit_gate_and_read_share_one_point_across_revoke`（REVOKE を挟んでもゲートと読み取りが同じ点）・`autocommit_outer_statement_takes_the_pinned_point_with_rls_udf_view`。ハンドルを空にすると失敗することを確認。一時表の対照を含む）。競合の挟み込みは wire 越しに決定的に起こせないため engine で固定。
+- 対象外（#4302 に残る）: Bind から Execute を跨ぐ保持（DoS のため採らない方針だが受入基準の読み替えは未確定）。`USING PLAN`・静的な `EXPLAIN`・書き込み文・`COPY`・一時表の読み取りの共有。権限を強制しないセッションは点を開かない。wire 越しのテスト。
+
+### Issue #4308: 自動コミットの共有スナップショットを残りの経路へ広げるかの決定（SQL-40・RLS-12 のポインタ）
+
+- 変更: 静的な `EXPLAIN`（JSON の包みを含む）の Execute が、ゲートと同じ点で読む（`pinnable_read` の拡張と、`Committed` の 7 腕が固定点を取り出す）。`calls_session_routine` の文は暗黙の write Tx で読むため、`PinnedReadScope::enter` が点を張らず入口で手放す（commit を跨いで握らない）。関数 EXECUTE の拒否集合は、点が固定された自動コミットの文で「点の時点」と「最新」の和集合にした（通る集合を広げない）。
+- 使わない経路（理由は `schema-tenant-namespace.md`「共有点を使わない経路（Issue #4308）」）: `USING PLAN`・`EXPLAIN (VERBOSE)`・`EXPLAIN ANALYZE`・書き込み文・`COPY`・一時表。
+- 検証: engine の `autocommit_read_point_tests`（5 本）。静的 `EXPLAIN` の点と関数 ACL の和集合の判定を戻すと失敗することを確認した。依存・`unsafe` の変更なし。
+- 未検証: `USING PLAN` は LLM を伴うため分類の固定のみで、実行は固定していない。関数スキャンのビューは Issue #4310 の `autocommit_read_point_tests::autocommit_function_scan_view_skips_the_pin_and_reads_the_implicit_writer` で固定した。
+
+### Issue #4310: 関数スキャンのビューが共有点を使わないことの固定（SQL-40・RLS-12 のポインタ）
+
+- 変更: engine の `autocommit_read_point_tests` に 1 本追加した。`SELECT * FROM f()`（関数スキャンのビュー）が `pinnable_read` で真・`calls_session_routine` でも真になり、`PinnedReadScope::enter` が点を張らない（`with_pinned_snapshot` が `None`）ことを直接確かめる。対照の通常の読み取りは固定される。実行は点より新しい writer の時点を読む。本番コードは変更していない。
+- 検証: `enter` の `calls_session_routine` 条件を外すと新テストが失敗することを確認し、元に戻した。依存・`unsafe` の変更なし。
+- 対象外: なし。
+
+### Issue #4307: crash-test-ddl の生成列の段で kill が当たらない不定期失敗の解消（TABLE-50・PERSIST-1 のポインタ）
+
+- 原因: 1 文の実行は 0.1ms 前後で、ランダム待機の kill が生成列の段（stage 5）の実行中に当たるのは 60 反復で 2〜6 件程度だった。0 件の run が数 % の確率で起き、run 全体の観測 0 件の失敗判定に掛かっていた。
+- 変更: `scripts/crash_test_ddl.sh` の各セットの通常の 60 反復の後に、狙い撃ちの反復を 3 回足した。writer を SIGSTOP で止めて write.log の最後の進行行を覗き、`STMT ... stage=5` なら止めたまま SIGKILL、そうでなければ SIGCONT で再開して覗き直す（上限 500 回。上限なら通常どおり SIGKILL）。kill 後の分類・判定は通常の反復と同じで、stage 5 の実行中の観測が 0 件なら従来どおり失敗する。通常の反復の待機・判定は変えていない。
+- 対象外: なし。
+
+### Issue #4315: matview の一意性の有効性の状態を世代に結び付ける（TABLE-42 のポインタ）
+
+- 変更: `matview_unique_validity` の値を v2（`[版][世代 u64 LE][件数][エントリ*]`）にした。キー・型の組（`SHAPES`）は不変。`read_unique_validity` は、現行の世代の実体メタ（関門）に加えて値の世代の一致を要求し、v1・世代 0・世代違い・decode 不能・未帰属の定義を無効と読む。`encode_eligible_entries` は世代を受け取り（世代 0 は有効にしない）、`mark_*`・`mark_index_valid_for_context_in_txn` は現行の世代で書き、別の世代・v1 の既存値は引き継がない。`remove_index_unique_validity_in_txn` は保存された世代のまま書き戻し、v1 は消す。DROP・CREATE の同期消去と起動時の文脈の掃除は変えない。方式の理由は `matview-materialization-boundary.md` の 8 節「状態の世代化（#4315）」。
+- 挙動差: 既存 DB の v1 状態は全文脈で無効と読むため、`REFRESH ... CONCURRENTLY` は plain の `REFRESH`（または実体化ジョブの入れ替え・`CREATE UNIQUE INDEX`）で v2 に書き直されるまで `55000` になる（ダンプ復元後と同じ回復手順）。
+- 検証: `core/matview_unique_validity_generation_tests.rs`（`WITH NO DATA` → `WITH DATA`・同名の再作成・掃除の未完了・v1。関門を通る形で旧世代の値を書き戻し、`read_unique_validity` の無効・bob の `CONCURRENTLY` の `55000`・`ON CONFLICT` の `42809`・alice の成功を確認）、`catalog/materialized/tests.rs`・`unique_validity/tests.rs` の世代・v1・世代 0 のケース。`read_unique_validity` の世代の比較を外すと新テストが失敗することを確認し、元に戻した。`table_generation_bump_coverage` の行番号を更新した。依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 更新待ち・更新失敗の文脈の有効性と適格は #4316。
+
+### Issue #4314: REFRESH ... CONCURRENTLY の未実体化の判定を実行者の文脈の状態で行う（TABLE-42 のポインタ）
+
+- 変更: `catalog/materialized.rs` に `context_materialized_in` を足し、`matview_exec.rs` の前提検査を共有フラグ `populated` の直接判定から置き換えた。実行者が初回待ち・初回失敗のときは `55000` ではなく `0A000`。メタ不明・I/O エラーも固定文言の `0A000`（fail-closed）
+- 設計記録: `docs/design/matview-materialization-boundary.md` の 4 節と末尾の記録。PG17 照合シナリオ `scripts/pg17_compare/matview_concurrently/`（SAME）
+- 依存・CI の変更: なし
+- 対象外: Tx 内の REFRESH の受理（#3703）。
+
+## Issue #4317（docs(design): #3632 の決定を設計記録へ反映し、受け皿の参照を付け替える。TABLE-42・SQL-80 のポインタ）
+
+- 変更: 2026-12-13 の #3632 の決定を `matview-materialization-boundary.md` に書いた（3.7 に包含しない構成の Tx 内の CREATE の小節、4 節の受容の 4 行、8 節、#3753 の記録）。#3632 を受け皿として指していた記述を、移した先の Issue か決定の記述へ付け替えた（docs・コード・テストのコメント。挙動・アサーションの変更なし）。wire の拒否固定テストの注記は `tracked: #3703` と `intentional:`（設計記録）へ替えた
+- 付け替え先: TimeZone・thread-local は #4313、`populated` と `CONCURRENTLY` の SQLSTATE は #4314、有効性の状態の世代化は #4315、更新待ち・更新失敗の文脈の有効性と適格は #4316、Tx 内の REFRESH・DROP と `DROP TABLE/VIEW ... CASCADE` が matview に及ぶ形は #3703
+- 依存・`unsafe`・公開 API・CI 構成の変更なし
+- 対象外: #3632 の close は突合の後に行う。Tx 内の REFRESH・DROP・`DROP SCHEMA ... CASCADE` は #3703。spec（TABLE-42）の改訂の要否は spec リポ側で扱う。
+
+### Issue #4327: `tracked: #3533` の注記を子 Issue へ仕分け、Tx 固有でない拒否を #3534 へ移す
+
+- 変更: `crates/` の `tracked: #3533` の注記 214 行を、拒否する形に対応する open の子 Issue（#3703・#4329・#4332〜#4341・#4343〜#4347・#4350・#4354）へ付け替えた。受け皿が複数ある行は 1 行に併記する（書式は `docs/design/rejection-pin-annotation.md` の D2）。行別注記は行ごとに付け替え、fn 直前の注記は関数内の行の和にした。挙動・アサーションは変えていない
+- #3534 へ移した形（autocommit でも同じ拒否であることをテストで確認済み）: `ALTER COLUMN TYPE` を含む複数アクション、matview・列別名つきビューを元にする `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`、`CREATE POLICY ... TO <名前付きロール>`、ビューを使う部分クエリの結合 DML の行列。新規テスト `sql3971_txn_joined_dml_view_source::matview_and_aliased_view_sources_are_rejected_in_autocommit_too` を足した
+- 設計記録: `docs/design/row-security-policy-composition.md` の `TO` 句の記述と実装の差は PR 本文に記録した（記録の更新は別 Issue）
+- 依存・CI の変更: なし
+- 対象外: 各形の受理（付け替え先の各子 Issue）。#3534 本文への追記（オーナー承認を経て行う）。
+
+## Issue #4330（DDL 済みの Tx の結合 DML・`MERGE`・ビュー書き込みと DROP・RENAME・作り直しの後の参照の PG17 実機照合。SQL-80・SQL-53・SQL-79・TABLE-43 のポインタ。親 #3533）
+
+- 変更: 照合シナリオ 5 ファイル（`scripts/pg17_compare/txn_ddl/` の `joined_dml_view_source`・`merge_after_ddl`・`view_write_after_ddl`・`drop_rename_recreate_refs`・`add_column_backfill`）と、`docs/design/explicit-transaction.md` の「PG17 との差」節（環境表・系統 5 の 2 行の解消・F5 の SQLSTATE の項目の解消・「後続の記録（#4330）」）
+- 結果: 照合した 161 形のうち、一致 105・差 56（受け皿の内訳は #4333・#4355・#4335・#4336 と、既存の意図的な差 #3978・#3822）。系統 5 の未照合の 2 行は一致。本実装が PG17 より寛容な形は無かった
+- 実測: 同じ `postgres:17.11` と main の `0563765b`。PG17 と本実装の記録を 2 回流して完全に一致した
+- 依存・`unsafe`・公開 API・CI 構成・本番コード・ドライバの変更: なし
+- 対象外: 差を揃える実装（#4333〜#4336・#4355）。テナント境界・束縛ロールの主体別の照合（単一テナントのユーザーでは作れないため対応しない）。
+
+## Issue #4399（WITH HOLD カーソルの 2 層の登録簿と COMMIT 時の移動。受理は閉じたまま。WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 変更: `SessionTransaction` に held 登録簿と接続単位のカーソル id を追加、`commit`・`commit_implicit` の成功後に `WITH HOLD` を移動、`Idle` と `Active` のカーソル文の振り分け、Tx 外の `DECLARE ... WITH HOLD`。`CursorStatement::Declare` に `hold` を追加（BREAKING CHANGE）。受理は `#[doc(hidden)]` のテスト用の入口だけで開く
+- 設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4399）」
+- テスト: `sql_cursor_with_hold`（engine）・`wire15_cursor` の wire27 の 2 本。拒否固定の注記は `tracked: #4408` へ付け替えた
+- 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
+- 対象外: 合算上限・`ROLLBACK TO` からの復帰（#4400）、D4 の記録と課金（#4401）、再検査と閉鎖（#4402）、宣言の読み取り Tx 化（#4403）、D6 の閉鎖（#4404）、拡張クエリの束縛（#4405）、`CLOSE ALL`（#4406）、失敗済み Tx の Describe（#4407）、本番での受理の開放（#4408）、網羅試験（#3341）、`DISCARD ALL`（#3545）。
+
+## Issue #4400（WITH HOLD カーソルの本数・バイト数の上限を Tx 登録簿と held 登録簿の合算にする。受理は閉じたまま。WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 変更: `CursorRegistry` の本数・残容量・登録時の検査が相手側の登録簿の使用量を受け取り、`SessionTransaction` が `Active` では Tx 登録簿と held 登録簿の合計、`Idle` では held 登録簿で判定する。定数・文言・判定点は変えない。COMMIT は課金を移すだけ
+- 設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4400）」
+- テスト: `cursor.rs` の単体、`sql_cursor_with_hold`（engine）、`wire15_cursor` の wire27 の 2 本（合算上限・`54000` からの savepoint 復帰）
+- 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
+- 対象外: D4 の記録の課金（#4401）、拡張クエリの束縛（#4405）、`CLOSE ALL`（#4406）、本番での受理の開放（#4408）、網羅試験（#3341）。
+
+## Issue #4401（WITH HOLD の宣言時に D4 の再検査の記録を取り、その保持量を課金する。受理は閉じたまま。WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 変更: `declare_cursor_rows` が `WITH HOLD` のとき、記録つきゲートと `capture_premise_in_txn` を行の生成と同じ読み取り源で呼び、記録を `OpenCursor` へ保持する。課金を「行の概算 + 記録の保持量」にし、記録の分を行の生成より前に差し引く
+- 設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4401）」
+- テスト: `cursor_recheck/tests.rs` の単体（課金・移動・予算の境界・指紋上限の `54000`）
+- 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
+- 対象外: 操作ごとの再検査の結線と閉鎖（#4402）、宣言の読み取り Tx 化（#4403）、作成のときだけ進む識別子（#4300）、本番での受理の開放（#4408）、網羅試験（#3341）。
+
+- #4402（WITH HOLD の再検査・閉鎖）: held 登録簿の個体への `FETCH`／`MOVE` のたびに D4 の再検査を行い、`42501`／`55000` で閉じる（Tx 登録簿の個体は対象外）。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4402）」。テスト: `tests/sql_named/sql_cursor_with_hold_recheck.rs`・`cursor_recheck/tests.rs`。対象外: `CLOSE` の照合・優先順位表（#4410）、Describe・portal の再開（#4405）、宣言の読み取り Tx 化（#4403）、`CLOSE ALL`（#4406）、受理の開放（#4408）。依存・CI の変更なし。
+
+- #4403（WITH HOLD の宣言の単一の読み取り Tx・一時表の拒否）: 確定状態を読む経路の `DECLARE` が、入口で開いた 1 本の読み取り Tx を検証・ゲート・記録・生成へ渡す。一時表を含む宣言は `0A000` で拒否することを試験で固定。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4403）」。テスト: `core/with_hold_declare_snapshot_tests.rs`・`tests/sql_named/sql_cursor_with_hold_temp.rs`。対象外: Describe・portal の再開（#4405）、`CLOSE ALL`（#4406）、受理の開放（#4408）、網羅試験（#3341）。依存・CI の変更なし。
+
+- #4404（中断 portal の保持行を手放す経路での WITH HOLD の個体の閉鎖）: portal の状態遷移・破棄の入口（`set_state`・`release_portal`）から、束縛した個体を id で閉じる。未送信行の印の間の別の取得は `55000`、応答を届けられなかった取得の個体も閉じる。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4404）」。テスト: `tests/wire_proto/wire27_with_hold_portal_release.rs`・`tests/sql_named/sql_cursor_with_hold_abandon.rs`。対象外: 同じ Sync サイクルの失効（#4409）、held の個体の束縛・Describe・再開時の再検査（#4405）、優先順位表の結線（#4410）、`CLOSE ALL`（#4406）、受理の開放（#4408）、網羅試験（#3341）
+- #4405（WITH HOLD の FETCH portal の束縛・Describe・最初の Execute・再開での照合と再検査）: held 登録簿の個体を `cursor_id` で束縛し（`Idle` を含む）、Describe(Statement／Portal)・最初の Execute・再開のたびに個体・ロール・D4 の順で照合する。`42501`／`55000` は個体を閉じ、ロールの不一致は閉じない。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4405）」。テスト: `tests/wire_proto/wire27_with_hold_portal_binding.rs`・`tests/sql_named/sql_cursor_with_hold_recheck.rs`。対象外: 失敗済み Tx の Describe（#4407）、受理の開放（#4408）、網羅試験（#3341）。依存・CI の変更なし。
+
+- #4406（`CLOSE ALL`）: `CursorStatement::CloseAll` を足し、Tx 登録簿と held 登録簿の全カーソルをロールに関わらず閉じる。受理は `WITH HOLD` と同じ試験用の入口で開き、既定は `42601` のまま。Tx 文脈の無い入口は `34000`。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4406）」。テスト: `tests/sql_named/sql_cursor_close_all.rs`・`tests/sql4406_close_all_txn_expiry.rs`・`tests/wire_proto/wire15_cursor.rs`。対象外: 受理の開放（#4408）、優先順位の結線（#4410）、プーラー向けの文書（#4412）、`DISCARD ALL`（#3545）、網羅試験・PG17 の実測（#3341）。依存・CI の変更なし
+
+- #4374（OID 台帳の正引き・逆引きの redb 表）: `oid_ledger_forward`・`oid_ledger_reverse` の 2 表を遅延作成で足し、符号化・点引き・範囲走査・同一 txn での 2 表書き込み（`catalog/oid_ledger.rs`、`pub(crate)`）を用意した。`SHAPES` の既存の形を再利用し、`ddl_export` の `NOT_SCHEMA_TABLES` へ分類を足した。本番経路からの書き込みは後続の子が結線するまで無い。設計記録: `docs/design/system-catalog-tenant-boundary.md` の D4「実装記録（#4374）」。テスト: `catalog/oid_ledger/tests.rs`（往復・入力検証・復号の fail-closed・隣接テナントの閉じ込め・遅延作成・savepoint・変更ログとレプリカ・整合検査）・`tests/core_misc/oid_ledger_tables.rs`。対象外: 払い出し（#4375）、作成・削除・改名の結線と墓標（#4376〜#4380）、復元・昇格後の停止（#4382）、3 テナントの越境試験（#4383）、共有 `public` のスコープ（#4384）、整合検査での正引き・逆引きの突き合わせ。依存・CI の変更なし。
+- #4375（OID の非トランザクションの払い出しと先取りの上限の永続化）: スコープごとの払い出し器（`catalog/oid_alloc.rs`、`pub(crate)`）と、先取りの上限を持つ主 DB の表 `oid_ledger_scope` を足した。上限は writer を取る前の独立した短い commit（`commit_cleanup`）で進め、Tx の中はその上限未満だけを払い出す。ROLLBACK・異常終了・再起動で値を戻さず、範囲が尽きたら固定文言の `54000`、レプリカ・一時 DB は拒否。媒体（主 DB の表）と幅 B = 4096 は `benches/oid_prefetch_medium_bench.rs` の計測で決めた。設計記録: `docs/design/system-catalog-tenant-boundary.md` の D4「実装記録（#4375）」。テスト: `catalog/oid_alloc/tests.rs`。対象外: DDL への結線と先取りの呼び出し点（#4376）、共有 `public`（#4384）、復元・昇格後の再利用の防止（#4382）、3 テナントの越境試験（#4383）、既存オブジェクトへの付与（#4380）、カタログの提供（#3345・#3346）。依存・CI の変更なし。
+
+- #4407（失敗済みの Tx の Describe）: 失敗済みの Tx で、held 登録簿の個体へ束縛した `FETCH` の Describe(Portal) と `FETCH` の Describe(Statement)（候補）を `25P02` で拒否する。照会・再検査・閉鎖をせず `54000` も消費しない。判別は Bind 時の登録簿の記録。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4407）」。テスト: `tests/wire_proto/wire27_with_hold_portal_binding.rs`・`tests/wire27_with_hold_failed_describe_expiry.rs`。対象外: PG17 の実測（#3341）、受理の開放（#4408）、優先順位の結線（#4410）。依存・CI の変更なし。
+
+## Issue #4381（一時表にセッション内の OID を割り当てる。TABLE-44・TABLE-51 のポインタ）
+
+- 変更: `sql/temp_oid.rs` に範囲 `2^31−2^24`〜`2^31−1` の払い出し器を新設し、`CREATE TEMP TABLE` と一時表の `CREATE INDEX` で表・従属物の OID を払い出す。ROLLBACK・DROP で戻さず、枯渇は固定文言の `54000`。行型は作らない
+- 設計記録: `docs/design/temp-table.md` の「Issue #4381 セッション内の OID」
+- テスト: `sql/temp_oid_tests.rs` の単体（割り当て・再利用の禁止・セッション間の独立・枯渇・カタログ拒否の維持）
+- 依存・CI の変更: なし。`scripts/check_core_api.sh` のスナップショットは変えない
+- 対象外: 永続表の DDL の台帳結線（#4376）で一時 DB に台帳の行を書かないことの確認、一時スキーマの OID（#3346）、カタログが一時表の OID を出す結線（#3345・#3346）。
+
+## Issue #4408（WITH HOLD の宣言の受理を開放する。WIRE-27・WIRE-15、TASK-347・TASK-348 のポインタ）
+
+- 変更: 試験用の入口 `EngineCore::accept_with_hold_cursors_for_tests` とフラグを取り除き、`DECLARE ... WITH HOLD` と `CLOSE ALL` を既定で受理する。`BINARY`・一時表・行ロック句つきは拒否のまま
+- 設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4408）」・`docs/design/sql-cursor.md`
+- テスト: 拒否を固定していたテストを受理の固定へ更新（engine の `sql_named`・`sql/cursor.rs`、wire の `wire15_cursor.rs`）。未対応の形の fail-closed の固定を追加
+- 依存・CI の変更: なし
+- 対象外: #4409・#4410・#4411・#4412・#3341・#3545
+
+**Issue #3703（feat(engine): Tx 内の REFRESH MATERIALIZED VIEW・DROP MATERIALIZED VIEW・matview を含む DROP SCHEMA CASCADE を受理する。親 #3533。SQL-80・TABLE-42 のポインタ。設計記録: [explicit-transaction.md](explicit-transaction.md) の「#3703 の実装記録」）**
+
+- 変更: `refresh_materialized_view_body`・`drop_materialized_views_in_txn` を autocommit と Tx で共有。Tx の入口を `core/txn_matview_ddl.rs` に結線。事前の `0A000` を外し、`MatviewCascade::Reject` と 2 つの到達判定は残して包含の認可（`42501`）へ流用。`replace_context_entity_in_txn` に中断確認の引数を追加
+- 認可: 直接の REFRESH・DROP は包含しない構成で固定の `42501`（writer 取得・存在判定より前）。matview を道連れにする SCHEMA 配下の `DROP TABLE/VIEW ... CASCADE` と `DROP SCHEMA ... CASCADE` も包含しない構成では何も書かずに `42501`（`DROP SCHEMA` は全文脈、他は同じテナントの文脈で判定）。public の CASCADE は従来どおり既存ゲートだけ
+- テスト: engine の `sql80_txn_matview_ddl`・`sql80_txn_matview_generation_reuse`（T8）・`sql3554`・`sql3746_matrix`・`sql4235_entries`、wire の `sql80_txn_matview_ddl`。拒否固定の注記から `tracked: #3703` を除去
+- 対象外: DDL 後・SCHEMA 配下の REFRESH と DDL 後の DROP は #3533、DDL を積んだ Tx の CREATE は #4340。PG17 照合は未実施
+
+**Issue #4316（feat(engine): 更新待ち・更新失敗の matview の文脈の一意性の有効性と適格を決める。TABLE-42 のポインタ。設計記録: [matview-materialization-boundary.md](matview-materialization-boundary.md) の 8 節「更新待ち・更新失敗の文脈の適格（#4316）」）**
+
+- 変更: 本番ロジックは変えない（main の挙動が決定と一致していた）。`concurrent_refresh_eligible_in_txn` の doc に規則を追記。旧実体の有効性を適格に使い、印を読まないことを設計記録へ決定として記録
+- テスト: `core/matview_unique_validity_pending_tests.rs`（待ち → 成功、失敗 → 再試行の成功の入れ替え、更新失敗の重複の `23505`、判定できない状態の fail-closed、待ちの間の `CREATE UNIQUE INDEX`、他テナントの待ち・失敗・初回待ちが実行者の応答に出ないこと）
+- 依存・CI の変更: なし
+- 対象外: なし
+
+**Issue #4376（feat(engine): 表・ビュー・索引・matview・SEQUENCE・ENUM 型の作成・削除を OID 台帳へ結線する。親 #3344。設計記録: [system-catalog-tenant-boundary.md](system-catalog-tenant-boundary.md) D4）**
+
+- 変更: `catalog/oid_ddl.rs` に文の入口が張るスコープ guard と作成・削除のフックを追加。SCHEMA 配下（キーが `#` で始まる）の 6 種別だけに OID を払い出して台帳へ書き、削除で行を消す（`DROP SCHEMA CASCADE` は範囲削除の安全網つき）。表の改名・`SET SCHEMA`（移る索引・所有 SEQUENCE を含む）と `ALTER SEQUENCE ... RENAME` では、同じ txn で行を OID を保ったまま新しいキーへ移す。共有の `public` には付けない。払い出しの失敗は本来の `54000` などへ置き換える。作成系の文と Tx の writer 取得の前に先取りを確保する
+- テスト: `catalog/oid_ddl/tests.rs`・`catalog/oid_ledger/tests.rs`・`core/oid_ledger_ddl_tests.rs`（失敗 DDL で行が残らない・改名・移動で OID が変わらず削除後に行が残らない・他テナントの OID が動かない・public に付けない・カタログ参照の `0A000` 維持）。先取りの commit が増えるため、中断の確認点の較正値・変更ログの LSN 増分・原子性テストの物理スナップショットを調整
+- 依存・CI の変更: なし
+- 対象外: 改名・移動の中断・再起動前後の OID の固定と、ROLLBACK 後の値の再利用防止の試験（#4377）
+- 補足（可視の変化）: Tx の writer 取得時の先取りは SCHEMA を持たないテナントでも行う（文経路は `public` のみのテナントを除外する）。そのため `public` だけのテナントの最初の書き込み Tx でも、台帳の表の作成と独立した commit が 1 件増え、変更ログの LSN の増分が +2 になる（`replication_write_blocked` の較正値）。条件を揃える変更は別の判断とする
+
+## Issue #4328（docs(design): #3817・#3818 の一時表の経路と ACL の対象の拡張クエリの記録を未対応に揃える。SQL-80 のポインタ。親 #3533）
+
+- 変更: `explicit-transaction.md` の「#3817 の実装記録」「#3818 の実装記録」に「現状（#4328 で改めた）」の注記を足し、節の外で一時表の経路・ACL の対象を意図的な拒否と書いていた記述を未対応（受け皿は一時表の経路が #4341、ACL の対象が #4343）へ書き換えた。分類の語だけを改め、経緯の記述・実測は残した
+- 付け替えた注記: 一時表の経路の `sql3551_txn_extended_after_ddl.rs`（`temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message`）を `tracked: #4341` へ。ACL の対象の `sql4150_policy_followers.rs`・`sql4153_trigger_followers.rs` を `tracked: #4343` へ。`tracked` と `intentional:` が併記されていた `sql3970_txn_temp_joined_dml.rs`・`sql3821_roles.rs` は `intentional:` の行を外した。`temp_route.rs`・`txn_ddl.rs` のコメントも未対応に改めた（挙動・アサーションの変更なし）
+- 意図的な拒否のまま残すもの: 準備済み文を持たない portal の `COPY`（(2)）と解決テナント未束縛の Parse（(3)）。wire から到達せず engine の公開 API を直接呼ぶ経路でだけ起き、照合の根拠が無い文を通さない V7 の安全弁と同じ fail-closed のため
+- 依存・`unsafe`・公開 API・CI 構成の変更なし
+- 対象外: 一時表の経路の受理は #4341、ACL の対象の受理は #4343。(2)(3) の受理は対応しない（理由は上記）。
+
+## #4329 Tx 内の `DROP VIEW ... CASCADE` の連鎖に中断の確認点を足す
+
+- 関連: SQL-80 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4329 の実装記録」
+- 変更: 共有 write txn の `DROP VIEW ... CASCADE` の依存列挙・連鎖削除・全テナント分の掃除・最終確認を中断可能にした（`catalog.rs`・`sql/ddl.rs`）。autocommit・一時表は不変。
+- テスト: `drop_interrupt_tests.rs`（反転・比例性・autocommit の不変）、`sql4235_cancel.rs`（較正 (41, 2)・(22, 2)・DROP TABLE は (122, 2)。他テナントの観測を含む専用 Shape）。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: なし。
+
+## Issue #4332 DDL 済みの Tx の `EXPLAIN` でビュー・部分クエリを元・対象にする結合 DML・`MERGE` とビューを入力にする具体化 CTE・再帰 CTE を受理する
+
+- 関連: SQL-80・SQL-76・SQL-79 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4332 の実装記録」
+- 変更: `post_ddl_explain_dml_allowed` を本体と同じ述語に寄せ、形ゲート `view_read_shape_allowed` に `EXPLAIN` 系の腕を足し、ビューを入力にする再帰 CTE の本体の判定を開いた。`merge_explain_outcome`・`verbose_lines` の多重防御を撤去（束縛が閉じる）。
+- テスト: engine の `sql4332_txn_explain_view_forms` を新設し、既存の拒否固定テストの注記を付け替えた。wire の `sql3778_txn_explain_merge` を更新。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 部分クエリ元の内側がビューの形は #4333、matview 元は #3534、`removed`・SCHEMA・guarded の Tx の `EXPLAIN` は #4335・#4338・#4345。
+
+## Issue #4333 DDL 済みの Tx のビューを使う DML の残形（部分クエリ元の内側のビュー・データ変更 CTE の主クエリ・INSTEAD OF）を受理する
+
+- 関連: SQL-80・SQL-63・TABLE-43 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4333 の実装記録」
+- 変更: 形ゲート `view_read_shape_allowed` に `MERGE` の部分クエリ元とデータ変更 CTE の腕を足し、INSTEAD OF の Tx の拒否を外して行型の合成を write txn から導くようにした（`core/view_instead_of.rs`）。
+- テスト: engine の `sql4333_view_dml_forms` を新設し、既存の拒否固定テストの注記を付け替えた。wire の `sql3975_txn_view_write_extended` を更新。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 空の SCHEMA の後のビュー書き込み・`sql3769` の部分クエリ／集合演算／FOR UPDATE のビュー読み取りは受け皿が #4338・#3534 に近似（専用の受け皿なし）。`removed`・guarded は #4335・#4346。
+
+## Issue #4334 DDL 済みの Tx のビュー定義・本体側の残形（トリガ本体のビュー読み取り・matview 本文・作り直し後の列別名つき `CREATE VIEW`）を受理する
+
+- 関連: SQL-80・TABLE-41・TABLE-43・TABLE-45 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4334 の実装記録」
+- 変更: matview の一律の門を外し、`view_precheck_blocked` を `recreated` を含まない述語と含む述語に分け、トリガ本体の解析をビュー読み取りの区間で包んで本体専用の形ゲートを通す（`plpgsql_trigger_host.rs`・`sql::txn_overlay` の `body_view_reads`）。
+- テスト: engine の `sql4334_matview_body`・`sql4334_recreate_view`・`sql4334_trigger_body_view_read`・`sql4334_insert_select_routine_srf` を新設し、`sql3772`・`sql3784`・`sql3826` の対象行を受理へ更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: `INSERT ... SELECT` の内側のルーチン集合返却関数は Tx 固有でない拒否のため #3534、`CREATE FUNCTION` の後の `CREATE VIEW` は #4350、要素つき `CREATE SCHEMA` の作り直し後は従来どおり閉じたまま（#4350）。
+
+## Issue #4336 DDL 済みの Tx で RENAME の後の CTAS と DROP CONSTRAINT の後のビュー読み取りを受理する
+
+- 関連: SQL-52・SQL-80 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4336 の実装記録」
+- 変更: `check_post_ddl_statement` の `CreateTableAs` の腕と `txn_ctas.rs` の多重防御から `ddl_renamed`・`ddl_column_renamed` を外した。
+- テスト: engine の `sql4336_ctas_after_rename`・`sql4336_drop_constraint_view_reads` を新設し、`sql3860`・`sql3782`・`sql3783`・`sql3740` の対象行を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: `removed`・作り直しの後は #4335、SCHEMA の DDL の後の CTAS は #4339、権限系 DDL の後の CTAS は #4347。
+
+## Issue #4337 DDL を積んだ Tx のカーソルの FETCH を受理する
+
+- 関連: SQL-80・WIRE-15 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4337 の実装記録」
+- 変更: `check_post_ddl_statement` に `Cursor` の腕を足し、`DECLARE` の内側の形ゲート（`check_post_ddl_cursor_inner`）と、`FETCH`／`MOVE` の宣言時の版の照合（`check_cursor_catalog_view`）を足した。
+- テスト: engine の `sql4337_txn_cursor_after_ddl` を新設し、`sql3720`・`sql3740` の対象行を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: guarded の Tx のカーソルは #4346、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD` は #3534、DDL 側の `55006` は対応しない（設計記録）。
+
+## Issue #4340 表の DDL を積んだ Tx の CREATE MATERIALIZED VIEW を受理する
+
+- 関連: SQL-80・TABLE-42・SQL-31 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4340 の実装記録」
+- 変更: `check_post_ddl_statement` に `CreateMaterializedView` の腕を足し、`txn_matview_ddl.rs` の一律拒否を多重防御・write txn での名前確認・取り直しの拒否へ置き換えた。本文の束縛を `prepare_create_matview`（`MatviewBinding::Writer`）に切り出し、共有 write txn から読む。
+- テスト: engine の `sql4340_txn_matview_after_table_ddl` を新設し、`sql80_txn_matview_ddl`・`sql3552_txn_matview_interplay`・wire の `sql80_txn_matview_ddl` の対象行を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 権限・関数・`removed`・SCHEMA の DDL の後の CREATE、名前の取り直し、DDL 後の REFRESH・DROP は #3533。PG17 の実機照合は未実施。
+
+## Issue #4342 guarded の許可リストと読み取り元の述語を種別の和を入力にした形へ整理する
+
+- 関連: SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4342 の実装記録」
+- 変更: `GuardedUnit`・`guarded_wired_unit` を新設し、許可リスト 3 本を `guarded_followers_allow` へ統合。COPY・拡張クエリの判定も単位の述語へ寄せた。受理する形・SQLSTATE・文言は不変。
+- テスト: `transaction.rs`・`txn_ddl.rs` の単体テストを追加（参照モデルとの総当たり）。既存テスト・結合テストは無変更。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: 混在の受理は #4345、ACL 判定の write txn 対応は #4343。
+
+## Issue #4343 ACL 判定を write txn に対応させ、ACL の対象の拡張クエリを DDL 済みの Tx で受理する
+
+- 関連: SQL-80・SQL-40 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4343 の実装記録」
+- 変更: `check_extended_enforced_after_ddl` と `usage_only_extended_allows`・`GuardedUnit::extended_followers` を撤去。拡張クエリの ACL・USAGE・同一性の読み取り元を `acl_source_for_txn` に寄せ、`AclSource::WriterGuarded`（拒否専用の存在照合つき）を足した。
+- テスト: engine の `sql4343_acl_subject_extended_after_ddl` を新設し、`tracked: #4343` の対象行を更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: #4344・#4352・#4353・#4354・#4345・#4341・#4338。
+
+## Issue #4344 同じ Tx の REVOKE の後の SQLSTATE を DDL を確定させた世界にそろえる
+
+- 関連: SQL-80・SQL-40 のポインタ。親 #3533。設計記録: [explicit-transaction.md](explicit-transaction.md)「#4344 の実装記録」
+- 変更: 簡易クエリ・`COPY` の ACL の読み取り元を `acl_source_for_txn` へそろえ、閉じる形の `COPY` は権限だけを write txn で先に判定して `42501` を返す。
+- テスト: engine の `sql4344_revoke_sqlstate_after_ddl` を新設し、`sql3784`・`sql4208`・`sql3977`・`sql4231`・`sql3782` の固定値をオラクルの `42501` へ更新した。
+- 依存・`unsafe`・公開 API・CI 構成の変更なし。
+- 対象外: #4345・#4346・#4347・#4354・#4341・#4338。
+
+## Issue #4382（復元・昇格の後は下限が与えられるまで OID の払い出しを止める。親 #3344）
+
+- 変更: 表 `oid_floor_state`（印と下限。変更ログの対象外）と `catalog/oid_floor.rs`・`storage/oid_floor_admin.rs`・`oid_floor_opt.rs` を足した。物理・増分・PITR の復元の完了点と昇格の保守 commit で印を付け、払い出し器は全スコープ一様に `55000`（`SqlSurfaceError::ObjectIdentifierAllocationSuspended`。BREAKING CHANGE）で拒否する。再開は運用者専用の `wire-server oid-floor --db <path> (--show | --floor <N>)`
+- 設計記録: `docs/design/system-catalog-tenant-boundary.md` の D4「実装記録（#4382）」。運用手順は README と `docs/design/replication-operations.md` §5.1
+- テスト: `catalog/oid_floor/tests.rs`・`oid_floor_opt.rs` の単体、`tests/wire_cli/oid_floor_cli.rs`
+- 依存・CI の変更: なし
+- 対象外: 論理の `dump-restore` の印付けは対応しない（理由は設計記録）。wire 経由の `55000` の固定と `Suspended` の扱いは DDL への結線（#4376）。起動時の停止中の警告は未実装
+
+## Issue #4409 Tx の終了後の最初のメッセージの前に、同じ Sync サイクルで中断した FETCH の portal の保持行を捨てる
+
+- Tx の終了後の最初のメッセージの前に、未送信行を持つ `WITH HOLD` 束縛の `FETCH` portal を `Expired` へ移して個体を閉じ、後続の取得と再 Execute を `34000` にする。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4409）」。テスト: `extended_query.rs` の単体・`tests/wire_proto/wire27_with_hold_portal_release.rs`。対象外: 優先順位の結線（#4410）、網羅試験（#3341）。依存・CI の変更なし。
+
+## Issue #4410 持ち越したカーソルの応答の優先順位（D2 の行 1〜8）を 1 か所で結線する
+
+- 行 5〜7 を `core/cursor_precedence.rs` の 1 つの関数で表の順に適用し、SQL 文と拡張クエリ（Bind・Describe・最初の Execute・再開）がそこだけを通る。旧公開関数 `check_cursor_caller_in_txn`・`recheck_cursor_before_use_in_txn` は `check_cursor_operation_in_txn` へ置き換え（BREAKING）。最初の Execute は行 4 が個体の照合より先に効く。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4410）」。テスト: `tests/sql_named/sql_cursor_precedence.rs`・`tests/sql4410_cursor_precedence_expiry.rs`・`tests/wire_proto/wire27_cursor_precedence.rs`。対象外: 網羅試験・越境試験・PG17 の実測（#3341）。依存・CI の変更なし。
+
+## Issue #4411 持ち越したカーソルの常駐量と応答の生成時のピークを実測し、概算との係数を記録する
+
+- 手動ベンチ `held_cursor_memory_bench`（`crates/wire-server/benches/`・`--features bench-internals`）を足し、`WITH HOLD` のカーソルの定常の常駐量と `FETCH ALL` のピークを RSS で実測した。結果と係数は `docs/design/sql-cursor-with-hold.md` の「D5 の実測（#4411）」、Q2 の再判断の材料は同「Q2 の再判断の材料」
+- engine: `SessionTransaction::cursor_charged_bytes`（`bench-internals` 限定・読み取り専用）。production の挙動・上限は変更なし
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: プロセス全体の常駐量・保持時間の上限の実装と課金式の補正（オーナーの Q2 の再判断待ち）
+
+## Issue #4412 持ち越したカーソルとプーラーの利用条件を利用者向けに書き、手順の後に前のカーソルが見えないことを固定する
+
+- `README.md` に利用条件の節を追加し、`tests/wire_proto/wire27_with_hold_pooler_reset.rs` で固定した（WIRE-27・TASK-347・TASK-348）。設計記録: `docs/design/sql-cursor-with-hold.md` の「実装記録（#4412）」。エンジン・wire の挙動の変更なし
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: `DISCARD ALL`（#3545）・網羅試験・越境試験・PG17 の実測（#3341）
+
+## Issue #4345 guarded の種別の混在と、表・SCHEMA の追加・dropped・改名の DDL との混在を受理する
+
+- `guarded_wired_unit` を単位の集合の `guarded_wiring` へ一般化し、許可リストと読み取り元（解決器・`search_path`・ACL・USAGE・COPY の宛先・関数 EXECUTE の拒否集合）を同じ判定で write txn にそろえた（SQL-80・SQL-40・RLS-13・TABLE-45）。結果は同じ DDL を先に確定させたオラクルと一致する。設計記録: `docs/design/explicit-transaction.md` の「#4345 の実装記録」
+- 関数 DDL・`removed`・SCHEMA の削除／改名／要素つき作成・SCHEMA 配下の作成との混在は固定文言の `0A000` のまま。`tracked: #4345` は 0 行にし、受け皿は #4346・#4350・#3533・#4354 へ付け替えた
+- 依存・`unsafe` の変更: なし
+- 対象外: #4346・#4347・#4350・#4335・#4338・#4341・#4354・#3534
+
+## Issue #4346 guarded の種別の Tx で結合 DML・MERGE・データ変更 CTE を受理する
+
+- 許可リスト `schema_usage_only_allows` が `GuardedWiring::is_open()` のとき、結合 DML・`MERGE`・データ変更 CTE とその `EXPLAIN` 系を、本体の腕と共有する形の述語つきで受理する（SQL-80・SQL-40・RLS-13・TABLE-45）。結果は同じ DDL を先に確定させたオラクルと一致する。設計記録: `docs/design/explicit-transaction.md` の「#4346 の実装記録」
+- `tracked: #4346` は 0 行にした。テスト: `sql4346_oracle`
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: guarded の Tx のカーソル（#3533）・#4347・#4350・#4335・#4341
+
+## Issue #4347 guarded の種別の Tx で CTAS・SEQUENCE 関数・式の中の UDF 呼び出しを受理する
+
+- 許可リスト `schema_usage_only_allows` に CTAS・`setval`／`lastval`・採番つきの定数 SELECT／走査の腕を足し（`is_open` と本体の腕と共有する状態述語が条件）、CTAS 入口の多重防御を `guarded_marks_open` へ置き換えた（SQL-80・SQL-40・SQL-52・SQL-63・RLS-13・TABLE-45）。結果は同じ DDL を先に確定させたオラクルと一致する。設計記録: `docs/design/explicit-transaction.md` の「#4347 の実装記録」
+- ACL 主体の CTAS は DDL 権限の検査（`42501`）が先に拒否する（V2 は多重防御として残した）。`tracked: #4347` は 0 行にした。テスト: `sql4347_oracle`
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: ルーチン呼び出し・`DO`（意図的な拒否）・#4350・#4339・#4338・#3533（カーソル）・#4341・#4335・#4354。セキュリティ監査（subagent）は未実施
+
+## Issue #4377 改名・SET SCHEMA・ロールバックを OID 台帳へ結線する
+
+- 改名・SET SCHEMA の移送は #4376 で結線済みのため、本番コードは変えず、経路を監査して固定テストを足した。監査の結果、改名経路は表・SEQUENCE・SET SCHEMA に随伴する索引と所有 SEQUENCE だけで、`ALTER SCHEMA ... RENAME` は台帳の鍵を変えない。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4377）」
+- テスト: `rename_interrupt_tests`（台帳の 2 表を中断前後のスナップショットへ追加）・`core/oid_ledger_rename_tests.rs`（ROLLBACK・`ROLLBACK TO`・暗黙 Tx・再起動・停止中・2 テナント・カタログ `0A000`。`tracked: #3345, #3346`）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: UDF・ロール・トリガ・ポリシー（#4378）・従属物の OID（#4379）・導入前のオブジェクト（#4380）・3 テナントの越境（#4383）・共有 `public`（#4384）。storage 直叩きの最終確認試験（`assert_last_check_is_final_after_all_writes`）への台帳の組み込みは行っていない（SQL 層の試験が同じ経路を通るため）
+
+## Issue #4378 UDF・ロール・トリガ・ポリシーの DDL を OID 台帳へ結線する
+
+- 4 種別の作成・削除・改名を、同じ write txn の中で台帳の正引き・逆引きへ結線した。鍵の形・`public` の扱い・他テナントの行の追随は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4378）」。SCHEMA を持たないテナントの初回の作成でも先取りが走る
+- テスト: `core/oid_ledger_tenant_object_tests.rs`（作成・置換・改名・削除・失敗・巻き戻し・R1・停止中・カタログ `0A000`。`tracked: #3345, #3346`）・`catalog/oid_ddl/tests.rs`
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 初期ロールと導入前の 4 種別（#4380）・共有 `public` 表の管理経路の改名・削除での追随（#4384）・従属物の OID（#4379）・3 テナントの越境（#4383）
+
+## Issue #4379 制約・既定値・行型・配列型の従属物に OID を割り当てる
+
+- SCHEMA 配下の表・ビュー・matview に行型・配列型、ENUM 型に配列型、表に制約（PK・UNIQUE・CHECK・FK）と既定値の OID を、親の OID を含む鍵で払い出す。親の削除で従属物の行も同じ txn で消す。鍵の形・判断・先取りの量は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4379）」
+- スキーマの書き戻し箇所の監査: 制約・既定値が変わりうる箇所（CREATE TABLE・ADD/DROP COLUMN・ADD/DROP CONSTRAINT・SET/DROP DEFAULT・DROP EXPRESSION・FK 除去・UNIQUE 索引の制約除去・移行 IDENTITY・索引作成の UNIQUE 反映）から `sync_table_dependents_in_txn` を呼ぶ。キーが変わらない箇所（NOT NULL・列改名・型変更・改名・SET SCHEMA・子表の FK 参照先書き換え）は呼ばない
+- テスト: `core/oid_ledger_dependent_tests.rs`（作成・ALTER・改名・削除・CASCADE・失敗・巻き戻し・R1・一時表・停止中・カタログ `0A000`。`tracked: #3345, #3346`）・`catalog/oid_ddl/tests.rs`・`catalog/oid_ledger/tests.rs`。既存の台帳テストは従属物の行の分だけ期待値を更新した
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 導入前のオブジェクト（#4380）・共有 `public` の従属物（#4384）・UNIQUE・PK の索引の OID と `pg_depend`（#3346）・3 テナントの越境（#4383）
+
+## Issue #4380 既存 DB のオブジェクトへ起動時に OID を冪等に付与する
+
+- 台帳の結線より前に作られたオブジェクト（SCHEMA 配下の 6 種別・UDF・ロール・トリガ・ポリシー・従属物）へ、`EngineCore::assign_missing_object_identifiers` が OID を後付けする。wire-server の起動手順（プライマリのみ・bootstrap の後・listen の前）から呼び、失敗したら起動を拒否する。呼び出し位置・付与順・失敗の扱いは `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4380）」
+- 本体は `catalog/oid_backfill.rs`（発見・並べ替え・batch・故障注入）と `oid_ddl::backfill_object_in_txn`（既存の行を変えない後付け。従属物の差分計算は `sync_table_dependents_in_txn` と共通化）。表のスキーマを書き込みの有無を問わず読む `table_schema_any_identity_in_src` を足した
+- テスト: `core/oid_ledger_backfill_tests.rs`（全種別・冪等と再起動・部分状態・テナントの組み合わせ・各段階の中断・レプリカ・読み取りの文・停止中と下限・枯渇・カタログ `0A000`〔`tracked: #3345, #3346`〕・付与後の DDL）・`catalog/oid_backfill/tests.rs`
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 共有 `public` の表・ビュー等と従属物（#4384）・SCHEMA 自体の OID（受け皿の Issue なし。オーナー判断が必要）・停止中のまま起動したときの警告の本格対応（#4459。本変更は skip の 1 行だけ）・3 テナントの越境（#4383）
+
+## Issue #4384 共有の public のオブジェクトの OID の払い出し方式を計測する
+
+- 案 a・案 d を K1〜K5 で計測して判定した。現状の構成に採れる方式は無く、`public` のオブジェクトは OID を持たない。カタログは `0A000` のままで、`wire-server` が起動時に固定文言の警告を出す。実測値・判定の式・理由・分割先は `docs/design/system-catalog-tenant-boundary.md` D4 の U1 の「実装記録（#4384）」（自動運転下の判断を含む。オーナーの確認待ち）
+- 実装: `catalog/shared_public_oid.rs`（判定と `EngineCore::system_catalog_availability`）・`wire-server/src/system_catalog_opt.rs`（警告）・`benches/shared_public_oid_bench.rs`（手動計測。`make ci` 外）。管理経路の追随は、本番に該当経路が無いためコードを変えていない
+- テスト: `core/oid_ledger_shared_public_tests.rs`（B・C の `public` の履歴の有無で A の台帳・払い出し器が完全一致・枯渇の点が同じ・カタログ `0A000`。`tracked: #3345, #3346`）・`catalog/shared_public_oid/tests.rs`・`system_catalog_opt` の単体テスト
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 払い出しの実装（受入基準 2）と共有の範囲の枯渇の扱い（同 5）は、案 d の前提（総枠 T の管理経路・復元後の非再利用の手段）が無く未達。分割先の Issue は未起票（起票はユーザー承認が要る。暫定の受け皿は親 #3344）・3 テナントの越境（#4383）
+
+## Issue #4383 OID 台帳の越境を 3 テナントで固定する
+
+- 本番コードは変えず、`docs/design/system-catalog-tenant-boundary.md` D4 の R1・R2・R4・R5 のうちカタログを通さずに確かめられるものを、A を B・C で挟む 3 テナントの固定テストにした。設計記録は同 D4 の「実装記録（#4383）」
+- テスト: `core/oid_ledger_three_tenant_tests.rs`（R1: 他テナントの作成・削除・改名・巻き戻しの有無で A の台帳と払い出し器が一致・R2: 同じ値の OID が他テナントの鍵へ解決されない・R4: 再起動・改名・削除・巻き戻しをまたいで値が不変かつ再利用されない・R5: 走査件数が他テナントの規模に依らず、他スコープの壊れた行を読まない・カタログ `0A000`〔`tracked: #3345, #3346`〕）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: カタログを通した越境の検証（#3348）・共有 `public` の表・ビュー等の OID（#4384）
+
+## Issue #4459 OID 払い出しが停止中のまま起動したとき標準エラーへ警告を出す
+
+- 変更: 印のある DB でサーバー（全 open 分岐・`--change-log`・`--replica-primary`）と `replica` サブコマンドを起動すると、固定文言の警告がちょうど 1 行出る。印がなければ出さない。#4380 の skip 行は廃止した。設計記録は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4459）」（自動運転下の判断を含む。オーナーの確認待ち）
+- 実装: `EngineCore::oid_allocation_suspended`（`core/oid_backfill.rs`）・`wire-server/src/oid_floor_opt.rs`（固定文言と `startup_warning`）・`main.rs`（`run_server`・`run_replica`）
+- テスト: `catalog/oid_floor/tests.rs`・`oid_floor_opt` の単体テスト・`tests/wire_cli/oid_floor_startup_cli.rs`（経路ごとの結合試験）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 印の行が壊れているときのレプリカ起動の拒否（対応しない。払い出し器が拒否し続けるため警告だけにした）・変更ログで印を運ぶこと（#4460）・PITR とレプリカ適用の再生試験（#4461）
+
+## Issue #4460 OID 払い出しの下限を変更ログで運びレプリカ昇格後に引き継ぐ
+
+- 変更: 下限の値を変更ログの対象の別表 `oid_floor_carried` で運び、昇格・復元の印を付ける保守 commit が取り込む。`minimum` にも含める。停止の印は運ばず、自動再開は採らない（未適用の末尾の上限を確かめられないため）。設計記録は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4460）」（自動運転下の判断を含む。オーナーの確認待ち）
+- 実装: `catalog/oid_floor.rs`（表・コーデック・`publish_floor`・`mark_suspended_in_txn`）・`storage.rs`（有効化の直後に公開）・`storage/oid_floor_admin.rs`（`minimum`）
+- テスト: `catalog/oid_floor/tests/carry.rs`（引き継ぎ・重複しない・未適用の末尾は停止・冪等単調・破損は fail-closed・復元・対象外の区別）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: PITR・レプリカ適用を直接再生する結合試験（#4461）・昇格後の自動再開（対応しない。理由は設計記録）
+
+## Issue #4461 OID 払い出し停止の印を PITR とレプリカ適用の結合試験で固定する
+
+- 変更: 本番コードは変えず、公開 API と実際の DDL で PITR の再生・レプリカ適用を通す結合試験を足した。PITR は完了点で印が付き下限を与えるまで 2 テナントに同一の `55000` を返すこと・公開済みの下限が印へ取り込まれること、レプリカは印・状態行を運ばず下限の値だけを運び昇格で印が付くことを固定する。設計記録は `docs/design/system-catalog-tenant-boundary.md` D4（変更なし）
+- テスト: `tests/core_misc/oid_floor_replay.rs`・`tests/wire_cli/pitr_restore_cli.rs`（`restore --until-lsn` の後に `oid-floor --show` が停止中を示し、下限で再開する）
+- 依存・`unsafe`の変更: なし
+- CI: `scripts/change_log_oracle.sh` の除外を 1 件追加（`oid_floor_replay::`。世代進行・昇格・下限の設定は変更ログを有効にしない `Storage` 専用のため強制有効化で拒否される。期待値は変えない）
+- 対象外: 増分バックアップ単独の経路の結合試験（対応しない。物理・PITR と同じ完了点を通るため）
+
+## Issue #4462 スキーマを持たないテナントの明示 Tx で OID の先取りの commit を省く
+
+- 変更: 明示 Tx の writer 取得時の先取りを、DML・ロックだけの文で、自テナントに未充足の要求も SCHEMA も無いときに省く。省いた後の払い出しは既存の `54000`（再試行で収束）。設計記録は `docs/design/system-catalog-tenant-boundary.md` D4 の「実装記録（#4462）」（自動運転下の判断・オーナーの確認待ち）
+- 実装: `catalog/oid_ddl.rs`（`OidPrefetchClass`・`prefetch_oid_headroom_for_writer`）・`catalog/oid_alloc.rs`（自スコープの状態の照会）・`sql/transaction.rs`（文の分類の保持と `acquire_writer`）・`core.rs`（`oid_prefetch_class`・`execute_in_active_txn` の設定と復元）
+- テスト: `core/oid_ledger_ddl_tests.rs`（commit を省く・`54000` と再試行・DDL 起点・他テナントの非影響・`NOWAIT`）。`deferred_writer_tests.rs` の期待値を `before + 1` へ、`table_generation_bump_coverage.rs` の行番号を更新
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 暗黙 Tx の開始時の先取り（対応しない。開始時に文の分類が無い）・DML の後に払い出しを要する DDL が続く初回の `54000` の解消（対応しない。R4 に反するため）
+
+## Issue #3604 一時表の SERIAL・IDENTITY を意図的な拒否として記録する
+
+- 変更: docs と注記のみ。本番コードは変更なし。設計記録は `docs/design/temp-table.md` の「Issue #3604」節（オーナー判断 2026-12-13）。拒否を固定する 2 テストの注記を `intentional:` へ切り替えた
+- テスト: 注記の切り替えのみ（本体は変更なし）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: 一時表の SERIAL・IDENTITY の実装（対応しない。理由は `temp-table.md`）
+
+## Issue #3615 予約語の綴りのカーソル名を PG17 との意図的な差として記録する
+
+- 判断: オーナー判断 2026-12-13、受理を維持し意図的な差として記録（PG17 に合わせる案は採らない）。本番コードは変更なし
+- 変更: `docs/design/sql-cursor.md` の「PG17 との意図した差」の表に行を追加し、「カーソル名」節へ字句解析で Keyword になる 7 語の扱いを補った。PG17 の値は未実測（文法上の見込み）
+- テスト: `tests/sql_named/sql_cursor_pg17_parity.rs`（`INTENDED_DIFFERENCES` に `FETCH FROM group`、受理を固定する `reserved_word_cursor_names_are_accepted_by_design`）
+- `tracked:` 注記: 付けない（受理側の差で、拒否を固定するテストではない）
+- 依存・`unsafe`・CI の変更: なし
+- 対象外: PG17 に合わせる実装（対応しない。上記判断）
+
+## Issue #4318: 拡張クエリの Sync 区間の暗黙 Tx を PG17 の実機で照合（WIRE-11・RECOVER-12 のポインタ。親 #3672）
+
+- 変更: `scripts/pg17_compare.py` に別接続の読み取り（`Q2`）と Flush の読み取り（`H`）を追加、単体テストを追加、`scripts/pg17_compare/extended_sync/*.scn` に 5 系統のシナリオを追加。結果は `docs/design/wire-extended-query-bind-execute-sync.md` の「PG17 との差（Sync 単位の暗黙 Tx）」節
+- 結果: PG17 は Idle の区間を Sync 単位の暗黙 Tx として扱い、失敗で全体が巻き戻し、Flush の後も別接続から見えない。本実装は Execute ごとの自動コミットで、いずれも差。ReadyForQuery の状態バイトと SQLSTATE は一致（受け皿は #4319・#4320・#4321）
+- 依存・`unsafe`・CI・本番コードの変更: なし
+
+## Issue #4319: 拡張クエリの Sync 区間で先に成功した Execute が残る現状の固定（WIRE-11・RECOVER-12 のポインタ。親 #3672）
+
+- 変更: `crates/wire-server/tests/wire_proto/wire11_idle_sync_autocommit.rs` を追加。Idle で 1 回の Sync の区間に INSERT の Execute を 2 つ並べ、2 つ目が失敗（`23505`・`22012`・Parse の `42601`）しても 1 つ目の行が同じ接続・別接続から見え、ReadyForQuery が `I` になる現状を行全体・SQLSTATE の完全一致で固定した（`tracked: #4321`）。明示 Tx の区間の失敗（`E`）と ROLLBACK での破棄の対照テストを 1 本追加（注記なし）。`22012` は Bind 段で失敗する実測の応答列を固定
+- 設計記録: 暗黙 Tx の受け皿を #942 から #4321 へ直し、固定テストへのポインタを追記
+- 対象外: 暗黙 Tx の実装とテストの更新（#4321）、設計（#4320）、Flush 後の別接続の可視性と Bind 失敗の形の固定（実装は #4321）、3 テナントの越境（#4325）
+- 依存・`unsafe`・CI・本番コードの変更: なし
+
+## Issue #4320: 拡張クエリの Sync 区間の暗黙 Tx の設計を記録（WIRE-11・RECOVER-12 のポインタ。親 #3672）
+
+- 変更: `wire-extended-query-bind-execute-sync.md` に「Sync 区間の暗黙トランザクション」節を追加（開始点・writer・上限・生存印・Sync の順序・commit の失敗・台帳・スナップショット・テナント境界・段階 1 の各行の処分・実装 Issue との対応）。`wire-multi-statement.md`・`explicit-transaction.md`・`transaction-limits-cli.md` へポインタを追記
+- 判断: 明示 Tx の既存の上限をそのまま使い回せる（新しい上限は作らない）。ただし期限切れで区間 Tx が消えた後に次の Execute が自動コミットで走る穴があり、生存印で塞ぐ。区間 Tx は最初の書き込み Execute で開始する（読み取りだけの区間は Tx を持たない）。「暫定」と書いた項目は PG17 との照合・オーナー確認が済むまで仮置き
+- 対象外: 実装（#4321〜#4325）、区間内の 'Q'・Tx 開始前の `COMMIT`／`ROLLBACK`・portal の寿命・DDL のパイプライン先頭の扱いの PG17 照合（#4321）、Tx 内で受理する DDL の拡大（#3533）
+- 依存・`unsafe`・CI・本番コードの変更: なし
+
+## Issue #4356: LATERAL ビューの束縛の変化を一時表と RLS のある表を経由する経路で固定（SQL-62・TABLE-44・RLS-13・RLS-10 のポインタ。親 #3534）
+
+- 変更: `crates/engine/tests/sql_t40_up/sql4356_lateral_view_temp_rls.rs` を追加（8 本）。一時表を外側・内側に置くビュー作成の `0A000`・同名の一時表が永続ビューへ影響しないこと・隠された名前への `ADD COLUMN` の `0A000`・RLS のポリシーを張った表を経由するビューとビューのビューの 3 テナントの結果を、手で計算した期待集合と比べて固定した。拒否は固定文言の確認つきで `tracked: #4364`。結果が空でないことも確かめる
+- 設計記録: `lateral-derived-table.md` の「未保護の経路」を固定したテスト名と結果へ書き換え。保護の欠けは見つからず、本番コードの変更はなし
+- 対象外: 作成時の解決の保存と `ADD COLUMN` の受理・`sql62_lateral_view.rs` の注記の付け替え（#4364）。`sql62_lateral_view.rs` の「結果が不変」アサーションは空集合どうしの比較の可能性があるが本 Issue では補強しない（#4364 の受入基準の確認に合わせて扱う）
+- 依存・`unsafe`・CI・本番コードの変更: なし
+
+## Issue #4321: Idle 中の拡張クエリの Sync 区間を暗黙トランザクションで実行（WIRE-11・RECOVER-5・RECOVER-6・RECOVER-12・SQL-31・SQL-46 のポインタ。親 #3672）
+
+- 変更: engine に範囲 `ImplicitScope::SyncSection` の暗黙 Tx（開始・`COMMIT`・`ROLLBACK`・`BEGIN` での明示 Tx への昇格・期限切れの印）と `EngineCore::sync_section_starts_with`・`begin_sync_section_transaction` を追加。wire は `ExtendedQueryState::section` を持ち、Idle の最初の書き込み Execute で区間 Tx を開始、Sync で commit（`handle_sync` の順序・緊急応答の登録・同期レプリケーションの確認）、失敗・失われた区間・'Q' で rollback する
+- テスト: `wire11_idle_sync_autocommit.rs` を `wire11_idle_sync_implicit_txn.rs` へ改め新しい挙動へ更新（`tracked: #4321` を外した）。`wire4321_sync_section_writer.rs` を追加。PG17 の照合に `section_extras.scn` を追加（段階 1 の 5 シナリオは全て一致）。設計どおりの変化として、`wire11_bind_execute_sync.rs` の Execute 後処理失敗のテストと `wire_schema_usage_extended.rs` の中断した書き込み portal のテストを区間の挙動へ更新した
+- 暫定・差: DDL などは区間 Tx を開始しない。Tx の外の `COMMIT`・`ROLLBACK` は `25P01` のまま。詳細は `wire-extended-query-bind-execute-sync.md` の「実装記録（#4321）」節
+- 対象外: 上限・期限切れ・切断の固定 #4322、commit 失敗・緊急応答の固定 #4323、台帳・crash #4324、3 テナントの越境・`55P03` の情報量 #4325、自動コミットでしか受理されない文の受理拡大 #3533
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4322: Sync 区間の暗黙 Tx への明示 Tx の上限の適用と切断での巻き戻し（WIRE-11・SQL-31・SQL-46 のポインタ。親 #3672）
+
+- 変更: engine に `sql::transaction::transaction_limit_exceeded_error` を追加し、wire の区間期限切れの `54000` の文言を明示 Tx と単一の定義にした。挙動の変更なし（#4321 で入った仕組みをテストで固定）
+- テスト: `wire4322_sync_section_limits.rs`（無通信の期限での解放・期限切れ後の Sync・明示 Tx とのエラー一致・ソケット close／`X` での巻き戻し）、`transaction_limits_parity.rs` に区間の文数上限、`wire4321_sync_section_writer.rs` の巻き戻し確認を alice の新しい接続へ是正
+- 対象外: commit 失敗・緊急応答 #4323、台帳・crash #4324、3 テナントの越境・`55P03` の情報量 #4325
+
+## Issue #4323: Sync 区間の暗黙 Tx の commit 失敗と緊急応答（WIRE-11・RECOVER-5・RECOVER-6 のポインタ）
+
+- 変更: fault-injection の注入点を Sync の commit 成功直後へ移し、区間内の Execute は arm を消費しないようにした（`execute_with_emergency_registration_as`・`maybe_panic_after_sync_section_commit`）。既定ビルドは不変。
+- テスト: commit 失敗の応答形・全巻き戻し・他テナント情報の非露出（`wire11_idle_sync_implicit_txn.rs`）、commit 後 panic の緊急応答 1 回（`wire_fault_injection_cli.rs`）、単体テスト。
+- 対象外: 明示 Tx 中の `INSERT` で注入が commit 前に発火する点（テスト専用 feature の精度。受け皿 Issue は未起票。要承認）
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4324: Sync 区間の暗黙 Tx の crash 耐性と台帳の再送検査（WIRE-11・RECOVER-12・SQL-31 のポインタ。親 #3672）
+
+- 変更: 本番コードの変更なし。`wire11_sync_section_ledger.rs`（7 本）・`wire_fault_injection_cli.rs` に再送の検査 1 本を追加。`crash_test_txn_kill_points.sh` に段 D（実 wire-server を 3 点で SIGKILL して再起動・再送）を追加し、クライアント `crash_test_backup_restore_client.py` に `ss-*` を足した（単体テスト付き）
+- 設計記録: `wire-extended-query-bind-execute-sync.md` に「実装記録（#4324）」を追記。redb commit の内部は決定的に覆わない
+- 対象外: なし
+- 依存・`unsafe`・CI の変更: なし（既存ジョブの既存 step の中で段が増えるだけ）
+
+## Issue #4325: Sync 区間の暗黙 Tx の 3 テナントの越境・非観測の固定（WIRE-11・SQL-31・SQL-46・RLS-9 のポインタ。親 #3672）
+
+- 変更: 本番コードの変更なし。`wire_proto/wire11_sync_section_tenant_isolation.rs`（7 本）と単独の `wire4325_sync_section_tenant_writer.rs`（3 本）を追加。応答列全体を 3 観測者 × 他テナントの 3 状態で絶対値と比べる
+- 設計記録: `wire-extended-query-bind-execute-sync.md` に「実装記録（#4325）」を追記し、決定表の「テナント境界」行を固定済みに更新
+- 対象外: なし
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4357: 集合演算の全体 `ORDER BY` で `TIMESTAMPTZ` をソートキーにする（SQL-29 のポインタ。親 #3534）
+
+- 変更: `CmpClass::TimestampTz` を追加し、`plan_set_order_by` だけで `TIMESTAMPTZ`（`Scalar`・`Computed`）を時点順で受理。共有の `cmp_class` は不変。
+- テスト: 既存の拒否テストを `VECTOR` の拒否固定（`tracked: #3534`）と `TIMESTAMPTZ` の受理確認に分割。PG17 照合シナリオ `scripts/pg17_compare/set_operation_order_by/timestamptz.scn` が全件一致。単体テスト追加。
+- 設計記録: `set-operations.md` に節を追加。
+- 対象外: `VECTOR` キー（#3534）、ビューの外側 `ORDER BY`・JOIN・再帰 CTE での `TIMESTAMPTZ` 比較（受け皿 Issue は未起票。要承認）
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4358: DISTINCT ON の残る文脈の一部を受理する（SQL-25 のポインタ。親 #3534）
+
+- 変更: FROM なしの集計項目・`HAVING` と、集合演算の FROM なし定数枝の DISTINCT ON を受理（キー検証は共有関数 `check_from_less_distinct_on_keys`）。
+- テスト: 単体 1 本追加・既存の固定を更新。結合テスト `sql25_distinct_on_contexts` を更新。PG17 照合 `from_less_const.scn` が全件一致。
+- 設計記録: `select-distinct-on.md` §8。
+- 対象外（受け皿 #4358・open）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側（`0A000` のまま `tracked: #4358`）
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4359: 小数リテラルの `%` の結果を算術・`CASE`・関数引数へ渡す形と numeric 型との組を受理する（SQL-42 のポインタ。親 #3534）
+
+- 変更: `bind_expr_any` に rem スコープ（numeric の `%` を含む部分式だけ `numeric_arith` を一時的に立てる）を足し、算術・比較・`CASE`／`COALESCE`・NUMERIC 列・numeric の `CAST` との組を受理。`BuiltinFn::NumericFn`（`abs`・`round`・`trunc`・`floor`・`ceil`）と `mod` を正確な numeric で束縛。`decimal_arith(Rem)` は 256 bit の中間値で 38 桁超の中間値を正確に計算。
+- テスト: `sql42_remainder_numeric_literal.rs`（受理・残す形・テナント境界・副作用なし・CHECK 再オープン）、`wire_sql42_remainder_numeric_types.rs`（OID 1700）、`numeric.rs` の単体。PG17 照合 `scripts/pg17_compare/modulo_numeric/` は受理した形が全件一致。
+- 設計記録: `modulo-operator.md` §3。
+- 対象外（受け皿 #3534）: scale 38 超・38 桁超のリテラル、float8 との混在、他の関数への numeric 引数、`NULLIF`、単項マイナス（`0A000`／`42804`／`42601` のまま `tracked: #3534`）。`INSERT` の `VALUES`・`DEFAULT` の畳み込みは #3534。
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4360: `EXPLAIN UPDATE ... FROM`／`DELETE ... USING` の畳み込み source（SQL-53 (b)・SQL-75・SQL-76・SQL-40・RLS-10）
+
+- 変更: `core/explain_dml.rs` の fold 拒否を外し、source の部分木を合成 JOIN の `prepare_join` から組む（`folded_source_explain_node`）。`sql/explain_dml.rs` の `joined_explain_tree` は source の `ExplainNode` を受け取る。設計は `update-from-delete-using.md`「Issue #4360」
+- テスト: `sql4360_explain_dml_multi_source.rs`（木が SELECT の JOIN と一致・副作用ゼロ・ANALYZE が本体と一致・拒否コードの一致・3 テナント不変・VERBOSE/JSON・DDL 済み Tx の 2 世界一致）。`sql75_explain_dml.rs` の多表行は受理側へ移した
+- PG17 照合: 設計記録に記載（17.12）
+- 対象外: サブクエリ述語の EXPLAIN UPDATE/DELETE は PG17 が受理するが未対応（受け皿 #3534）。対象と source をまたぐ非等値・`OR` の fold は #3534。ビュー・matview 元は #3533。DDL 済み Tx の `removed`・guarded は #4335・#4345
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4361: EXPLAIN の中の LATERAL unnest を受理する
+
+- 変更: `core.rs` の `join_explain_node` の多重防御を外し、unnest の relation を `unnest_columns_for` で導く。側の節は `function_scan`（`sql/join/explain.rs` の `unnest_side_node`）
+- テスト: `sql62_lateral_unnest.rs`（拒否固定テストを受理へ改名・同一計画・ANALYZE の行数・束縛エラーの一致・無副作用・3 テナント同一）
+- PG17 照合: 設計記録に記載（17.12）
+- 対象外: なし
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4362: `MERGE ... RETURNING` の source 参照と結合 DML の `RETURNING` の残形
+
+- 変更: `sql/dml_from_returning.rs`（MERGE の source 参照・source の疑似列 `id` を受理。`id` は検査つき変換）・`sql/join/merge_plan.rs`（式の入力を走査列へ積む）
+- 拒否のまま: 写像できない型（`0A000`、`tracked: #4362`）・スカラー副問い合わせ（`42601`、設計上の対象外）
+- PG17 照合: `docs/design/sql-returning.md` の Issue #4362 節
+- テスト: `sql79_merge_returning.rs`・`sql53_dml_from_using_returning_expr.rs`・`wire_sql79_merge_returning.rs`
+- 対象外: 写像できない型の受理（受け皿 #4362。close 後は受け皿の付け替えが要る）
+- 依存・`unsafe`・CI の変更: なし
+
+## Issue #4363: SELECT の採番と ORDER BY・LIMIT・OFFSET、PL/pgSQL の整数変数の setval（SQL-40・SQL-80・TABLE-24 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.12 の実測で評価位置を確定し、記録は `sequence-namespace-and-ledger.md`「Issue #4363 実装記録」。
+- 実装: `sql::sequence_scan::split` が `ORDER BY`（採番項目を参照しないキー。序数は付け替え）・`LIMIT`・`OFFSET` を受理し、`OFFSET` は組み替えて読み飛ばし行も採番する。`sql::const_select` は `FROM` なしの `LIMIT 0` を起動しない。`SELECT setval(<名>, <整数変数>)` は `colref_sink::Role::SequenceValue` で整数だけを裸の整数へ置換する。
+- テスト: `sql_t40_up/sql4363_select_sequence_order_limit.rs`・`sql3763_body_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。
+- 対象外: 残る拒否は `tracked: #4363`。受け皿の付け替え・`intentional:` への切り替えはオーナー判断（#3534 への記録後）。一時表の `SERIAL`・`IDENTITY` は #3604。`EXECUTE ... USING` の `setval` は閉じたまま（#4363）。
+
+## Issue #4364: LATERAL を含むビューの作成時の解決と基表への `ADD COLUMN`
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG17 実機との照合結果と方式は `lateral-derived-table.md`「Issue #4364 実装メモ」。
+- 実装: `sql::lateral_bind` が非修飾の外側参照の修飾形を返し、`sql::derived_table::gate_qualified` が最上位の LATERAL の置換を集め、`sql::view_resolution::qualify_stored_body`（自己検証つき）を `catalog` の作成・置換が保存前に呼ぶ。前後比較ガードは旧形式・書き換えなかった形のため維持。
+- テスト: `sql_t40_up/sql62_lateral_view.rs`・`sql4356_lateral_view_temp_rls.rs`（受理へ更新）・`sql4364_lateral_view_resolution.rs`。
+- 対象外: 相関副問い合わせはビュー本文として作成できず（`42601`）、`count(*) FILTER (WHERE EXISTS (...))` の本文だけが作成でき参照時に `42601` になる既存の形（受け皿なし。#4364 の範囲外）。一時表の制約は `intentional: docs/design/temp-table.md`。
+
+## Issue #4365: VIEW の本文・部分索引・CHECK での行値の比較（SQL-9 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.12 の実測と受理範囲は `row-compare-definition-contexts.md`。
+- 実装: VIEW 本文（成分ごとに組み込み関数だけを検査）・部分索引（成分の決定性検査と展開後の木での `42P17` の再判定）・CHECK 本体（行値の括弧と `[NOT] IN` の認識・依存列・往復）で行値の比較を受理。描画は `check_constraint::render_row_compare` に一本化。
+- テスト: `sql_t40_up/sql4365_row_compare_definitions.rs`。`sql_where_row_compare.rs`・`sql_where_row_in.rs` は POLICY の拒否だけを残した。
+- 対象外: POLICY は #4366。`ROW(...)` 形・行とサブクエリの比較は PG17 が受理し本実装は拒否のまま（平文の `WHERE` と同じ。受け皿 #3534）。
+
+## Issue #4366: POLICY の式での行値の比較（SQL-9・RLS-13 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.12 の照合は `row-compare-definition-contexts.md` §7。
+- 実装: `policy_expr::bind_policy_expr` の行値比較の明示ゲートを削除（束縛段の展開・描画・往復ガードを既存部品のまま通す）。
+- テスト: `table_rls/rls13_policy_row_compare.rs`・`sql::policy_expr` 単体。`sql_where_row_compare.rs`・`sql_where_row_in.rs` の POLICY は受理へ更新。`sql4365_row_compare_definitions.rs` の拒否リストから POLICY を除外。
+- 対象外: `ROW(...)` 形・行とサブクエリの比較は拒否のまま（受け皿 #3534）。
+
+## Issue #4367: 畳み込む source にまたがる非等値・OR を DML の残余として評価（SQL-53 (b)・RLS-10・RECOVER-10/11・SQL-28 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.11 実機との照合結果と方式は `update-from-delete-using.md`「畳み込み source の残余」。
+- 実装: `sql::join::dml_residual::plan_folded_residual` が残余の source 列を畳み込み列へ登録し（型・照合は実表から引く。疑似列 `id` は登録前に拒否）、`dml_plan::split_where` が畳み込み source でも残余を計画する。実行器は変更なし。
+- テスト: `sql_t40_up/sql53_dml_from_using_folded_residual.rs`・`dml_plan_tests.rs`。照合は `scripts/pg17_compare/dml_from_folded_residual`。
+- 対象外: `NOT`・`<>`・`IS TRUE`・副問い合わせ・source の `JOIN USING`／`NATURAL` は #4368。残余での疑似列 `id`・VECTOR／配列は対応しない（`intentional:`）。
+
+## Issue #4368: `UPDATE ... FROM`／`DELETE ... USING` の WHERE の `NOT`・`<>`・`IS TRUE`（SQL-53 (b)・SQL-24 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。方式と PG 17.11 照合は `update-from-delete-using.md`「否定・`<>`・`IS TRUE` 系の WHERE」。
+- 実装: `allowlist.rs` の DML 専用の WHERE（`LeafCap::dml_ext`）が否定を葉まで押し下げ、`JoinWherePredicate::Not` を追加。計画側の網羅 `match` を追随。
+- テスト: `sql_t40_up/sql53_dml_from_using_negation.rs`・`allowlist.rs` 単体。
+- 対象外: WHERE の副問い合わせ・source の `JOIN USING`／`NATURAL`・`SET (a, b) = (SELECT ...)` は未実装のまま拒否（受け皿 #3534）。
+
+## Issue #4369: NoSQL の `RETURNING` とトリガ・集合演算 `ORDER BY` の `VECTOR` キーを意図的な拒否として記録（親 #3534）
+
+- 変更: 設計記録 `trigger-execution-model.md`（「拒否の根拠（Issue #4369）」節）と `set-operations.md`（`VECTOR` キーの節）に、拒否する形・`0A000`・理由・PG17 との差を書いた。2 テストの注記を `tracked: #3534` から `intentional:` へ切り替えた。
+- 挙動・アサーションは変えていない。依存・`unsafe`・CI の変更なし。
+- 対象外: `TIMESTAMPTZ` のキーは #4357 で対応済み。NoSQL の分割実行・UPSERT とトリガは対応しない（`trigger-execution-model.md` の D8）。
+
+## Issue #4370: `ALTER COLUMN TYPE` を含む `ALTER TABLE` の複数アクションを受理（親 #3534）
+
+- 変更: 複数アクションの子に `ALTER COLUMN TYPE` を通した（`sql/allowlist.rs`・`sql/ddl.rs`）。単独形と同じ `*_in_txn` 本体と事前処理（`prepare_alter_type_in_txn`）を共有し、pass 順は DROP → TYPE → ADD → 属性（対象列への `DROP DEFAULT`・`DROP NOT NULL` は DROP pass へ前倒し）。autocommit と明示 Tx で 1 つの write txn。
+- 照合: `scripts/pg17_compare/alter_table_multi_type/forms.scn`。受理形の値・SQLSTATE は PG17 と一致。結果は `alter-table-multi-action.md` の「Issue #4370」節。
+- 拒否: 同じ列への TYPE の重複（intentional）・USING が同じ文の別の TYPE 対象・DROP 対象の列を読む形（tracked: #3534）・SCHEMA 配下の表の Tx 内の複数アクション（tracked: #3533）は固定文言の `0A000`。
+- 対象外: 複数アクションへの `ADD`／`DROP CONSTRAINT`・`ADD PRIMARY KEY` の参加は対応しない（`alter-table-multi-action.md`）。依存・`unsafe`・CI の変更なし。
+
+## Issue #3341 WITH HOLD カーソルの解放の契機と越境の試験（WIRE-27）
+
+- 変更: 試験のみ。層 A は `sql_cursor_with_hold_release`・`sql_cursor_with_hold_recheck_sql`（束ね先 `sql_named`）と単独の `sql3341_with_hold_release_expiry`。層 B は `wire27_with_hold_tenant_boundary`（束ね先 `wire_proto`）・`wire27_cursor_precedence` への追記・単独の `wire27_with_hold_disconnect_release`。
+- 固定した内容: D2 の解放の契機、D4 の SQL 経由の再検査、D6 の id による閉鎖、3 テナントの越境、切断・`READ_TIMEOUT` の解放。本番コード・依存・`unsafe`・CI の変更なし。
+- 記録: `sql-cursor-with-hold.md` の「実装記録（#3341）」。
+- 対象外: 行 8・`may_be_committed`・`Failed` の経路・遅延 FK の portal・エンコード失敗・版の導入前の relation・保持量の合算・`drop` の観測点の試験は、#3341 に残る。PG17 の実測は未実施。

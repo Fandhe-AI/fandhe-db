@@ -794,7 +794,7 @@ fn triggers_for_events_in_when_clauses_match_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3533
+// tracked: #3534, #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -816,13 +816,6 @@ fn forms_that_stay_rejected_after_ddl() {
             ],
             ADD_EXTRA,
             "MERGE INTO v USING w ON v.id = w.id WHEN MATCHED THEN DELETE",
-            None,
-        ),
-        (
-            "subquery-reading-view",
-            &["CREATE VIEW v AS SELECT id, body FROM u"],
-            ADD_EXTRA,
-            "MERGE INTO t USING (SELECT id, body FROM v) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
             None,
         ),
         (
@@ -853,7 +846,7 @@ fn forms_that_stay_rejected_after_ddl() {
             mg,
             Some(SCHEMA_MSG),
         ),
-        ("guarded", &[], "CREATE ROLE rx", mg, Some(GUARDED_MSG)),
+        ("guarded-removed", &[], "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t ;; CREATE ROLE rx", mg, Some(GUARDED_MSG)),
         (
             "plpgsql-block",
             &[],
@@ -1047,7 +1040,7 @@ fn extended_merge_binds_parameters_for_added_columns() {
 }
 
 // Issue #3829: 拡張クエリでも残る拒否の形は固定文言の `0A000` で、書き込みは起きない（Parse が先に拒否してもよい）。
-// tracked: #3533
+// tracked: #3534, #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn extended_forms_that_stay_rejected_after_ddl() {
@@ -1062,12 +1055,6 @@ fn extended_forms_that_stay_rejected_after_ddl() {
             ],
             ADD_EXTRA,
             "MERGE INTO v USING w ON v.id = w.id WHEN MATCHED THEN DELETE",
-        ),
-        (
-            "subquery-reading-view",
-            &["CREATE VIEW v AS SELECT id, body FROM u"],
-            ADD_EXTRA,
-            "MERGE INTO t USING (SELECT id, body FROM v) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
         ),
         (
             "subquery-reading-matview",
@@ -1088,7 +1075,7 @@ fn extended_forms_that_stay_rejected_after_ddl() {
             mg,
         ),
         ("schema-changed", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", mg),
-        ("guarded", &[], "CREATE ROLE rx", mg),
+        ("guarded-removed", &[], "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t ;; CREATE ROLE rx", mg),
     ];
     for (label, setup, ddl, sql) in cases {
         for parse_before_ddl in [false, true] {

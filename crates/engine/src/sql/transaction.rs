@@ -14,6 +14,8 @@
 //! 暗黙トランザクション（Issue #1175・WIRE-16）: 書き込みが最後以外にある複数文メッセージは、wire 層が
 //! [`SessionTransaction::begin_implicit`] で全体を 1 つの Tx にして原子的に実行する。起源（`TxnOrigin`）が
 //! `Implicit` の `Active` は、`ROLLBACK` を発行できないためエラー・上限超過で `Failed` ではなく `Idle` へ戻る。
+//! 拡張クエリの Sync 区間（Issue #4321）は範囲 `SyncSection` の暗黙 Tx で、メッセージをまたぐ。区間内の
+//! `COMMIT`／`ROLLBACK` は区間を確定／破棄し、`BEGIN` は writer を保持したまま明示 Tx へ昇格する。
 //!
 //! 読み取り源（Issue #1179・#2403）は [`SessionTransaction::read_source`] が選ぶ。未 commit の変更が
 //! 無い間は確定状態（キャッシュ利用可）、変更を持つ間（[`SessionTransaction::dirty_tables`] が非空）は
@@ -503,15 +505,23 @@ pub enum TransactionStatus {
 
 /// `Active` なトランザクションの起源（Issue #1175）。`Explicit` はクライアントの
 /// `BEGIN` で始まり、エラーで `Failed` へ遷移して `ROLLBACK` を待つ。`Implicit` は
-/// `BEGIN` を含まない複数文メッセージを原子的に実行するために wire 層が
-/// [`SessionTransaction::begin_implicit`] で開始するもので、メッセージの中で必ず
-/// 終了する（成功なら [`SessionTransaction::commit_implicit`]、エラーなら
-/// [`SessionTransaction::fail`] 等が `Idle` へ戻す）。クライアントが発行していない
+/// `BEGIN` を含まない複数文メッセージ、または拡張クエリの Sync 区間を原子的に実行するために
+/// wire 層が開始するもの（範囲は [`ImplicitScope`]）。成功なら [`SessionTransaction::commit_implicit`]、
+/// エラーなら [`SessionTransaction::fail`] 等が `Idle` へ戻す。クライアントが発行していない
 /// `ROLLBACK` を待つ `Failed` に接続が固まることは無い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxnOrigin {
     Explicit,
     Implicit,
+}
+
+/// 暗黙 Tx の範囲。`Message` は 1 メッセージ内で閉じる複数文、`SyncSection` は拡張クエリの
+/// Sync 区間（最初の書き込み Execute から Sync まで。Issue #4321）。`SyncSection` だけが
+/// 区間内の `COMMIT`／`ROLLBACK`／`BEGIN`（明示 Tx への昇格）を受理する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImplicitScope {
+    Message,
+    SyncSection,
 }
 
 /// Tx 内で登録済みの `operation_id` の登録順ログと照合用集合（Issue #1944）。
@@ -690,6 +700,8 @@ struct PendingMatviewEnqueue<'e> {
 /// `read_snapshot` より先に置いて permit の解放を遅らせない。
 struct ActiveTxn<'e> {
     origin: TxnOrigin,
+    /// `origin == Implicit` のときの範囲（明示 Tx では `Message` 固定で意味を持たない）。
+    scope: ImplicitScope,
     /// アクセスモード（SQL-38・Issue #1932）。`ReadOnly` は writer を取らず、書き込み系の文を
     /// `25006` で拒否する判定（Issue #1934。`core.rs` の許可リスト）に使う。
     access_mode: TxnAccessMode,
@@ -855,11 +867,7 @@ impl GuardedMarks {
         GuardedMarks(self.0 | other.0)
     }
 
-    /// `self` と `other` に共通の種別があるか。
-    pub(crate) const fn intersects(self, other: GuardedMarks) -> bool {
-        self.0 & other.0 != 0
-    }
-
+    #[cfg(test)]
     pub(crate) fn contains(self, kind: GuardedKind) -> bool {
         self.0 & kind.bit() != 0
     }
@@ -868,14 +876,112 @@ impl GuardedMarks {
         self.0 == 0
     }
 
+    /// 2 つの集合が共通の種別を持つか。
+    pub(crate) const fn intersects(self, other: GuardedMarks) -> bool {
+        self.0 & other.0 != 0
+    }
+
     /// `self` の種別がすべて `other` に含まれるか（空集合はどの集合の部分集合でもある）。
     pub(crate) const fn is_subset_of(self, other: GuardedMarks) -> bool {
         self.0 & !other.0 == 0
     }
 
-    /// 集合がちょうど `{kind}` か。
-    pub(crate) fn only(self, kind: GuardedKind) -> bool {
-        self.0 == kind.bit()
+    /// 非空で、全種別が `wired` に含まれるか。未結線の種別が 1 つでも入れば偽（fail-closed）。
+    pub(crate) const fn within(self, wired: GuardedMarks) -> bool {
+        self.0 != 0 && self.is_subset_of(wired)
+    }
+}
+
+/// guarded の印を後続文の判定へ結線する単位。単位ごとの能力をここ 1 か所の表で持つ。
+/// どの単位の [`Self::kinds`] にも入れない種別は、[`SessionTransaction::guarded_wiring`] が `None` を返し閉じる。
+/// 単位・kinds の追加は、和を見る読み手の監査表（`docs/design/explicit-transaction.md`）の見直しを伴う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardedUnit {
+    /// SCHEMA の USAGE だけの `GRANT`／`REVOKE`。
+    SchemaUsage,
+    /// 権限・ロール・所有者（ACL・ロールの閉包・所有者を変える種別）。
+    AclCatalog,
+    /// ポリシーと行セキュリティの設定。
+    Policy,
+    /// トリガの作成・削除。
+    Trigger,
+}
+
+/// 結線済みの単位の一覧。各単位の [`GuardedUnit::kinds`] は互いに素でなければならない。
+pub(crate) const GUARDED_UNITS: [GuardedUnit; 4] = [
+    GuardedUnit::SchemaUsage,
+    GuardedUnit::AclCatalog,
+    GuardedUnit::Policy,
+    GuardedUnit::Trigger,
+];
+
+impl GuardedUnit {
+    /// この単位が受け持つ種別の集合。
+    pub(crate) const fn kinds(self) -> GuardedMarks {
+        match self {
+            Self::SchemaUsage => GuardedMarks::of(GuardedKind::SchemaUsage),
+            Self::AclCatalog => ACL_CATALOG_KINDS,
+            Self::Policy => GuardedMarks::of(GuardedKind::Policy),
+            Self::Trigger => GuardedMarks::of(GuardedKind::Trigger),
+        }
+    }
+
+    /// 解決器・ACL・COPY の宛先の読み取り元を共有 write txn へそろえる単位か。
+    pub(crate) const fn acl_reads_writer(self) -> bool {
+        matches!(self, Self::SchemaUsage | Self::AclCatalog)
+    }
+
+    /// `COPY` を永続の宛先だけに限る単位か。
+    pub(crate) const fn copy_persistent_only(self) -> bool {
+        matches!(self, Self::AclCatalog | Self::Trigger)
+    }
+}
+
+/// 印の和が収まる結線単位の集合と、その状態の能力（[`SessionTransaction::guarded_wiring`] が返す）。
+/// 能力は単位ごとの表（[`GuardedUnit`]）から合成する。許可リストと読み取り元の述語はこの 1 つを共有する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuardedWiring {
+    units: u8,
+    clean: bool,
+    open: bool,
+}
+
+impl GuardedWiring {
+    fn has(self, unit: GuardedUnit) -> bool {
+        GUARDED_UNITS
+            .iter()
+            .position(|u| *u == unit)
+            .is_some_and(|i| self.units & (1 << i) != 0)
+    }
+
+    /// 和に含まれる単位が 1 つだけで、それが `unit` か。
+    pub(crate) fn is_only(self, unit: GuardedUnit) -> bool {
+        self.has(unit) && self.units.count_ones() == 1
+    }
+
+    /// 他の DDL（関係・SCHEMA・改名・DROP 等）を積んでいないか。
+    pub(crate) const fn is_clean(self) -> bool {
+        self.clean
+    }
+
+    /// 読み取り元を共有 write txn へそろえてよい混在か（除外する状態を積んでいない）。
+    /// `Policy` だけの和は従来どおり結線するが、`open` ではない状態がありうる。
+    pub(crate) const fn is_open(self) -> bool {
+        self.open
+    }
+
+    /// 解決器・ACL・COPY の宛先の読み取り元を共有 write txn へそろえる単位を含むか。
+    pub(crate) fn acl_reads_writer(self) -> bool {
+        GUARDED_UNITS
+            .iter()
+            .any(|u| self.has(*u) && u.acl_reads_writer())
+    }
+
+    /// `COPY` を永続の宛先だけに限る単位を含むか（制限の強い側に合成する）。
+    pub(crate) fn copy_persistent_only(self) -> bool {
+        GUARDED_UNITS
+            .iter()
+            .any(|u| self.has(*u) && u.copy_persistent_only())
     }
 }
 
@@ -907,8 +1013,21 @@ enum TxnState<'e> {
     },
 }
 
+/// Sync 区間 Tx の writer 待機方針（行ロック句に由来。`core/row_lock_exec.rs` と同じ分岐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionWriterWait {
+    Block,
+    NoWait,
+    SkipLocked,
+}
+
 /// 持続時間・文数の上限超過時のエラー文言（`54000`）。
 const LIMIT_EXCEEDED_MESSAGE: &str = "transaction exceeded duration or statement limit";
+
+/// 上限超過（`54000`）のエラー。明示 Tx と暗黙の Sync 区間 Tx で文言を共有する。
+pub fn transaction_limit_exceeded_error() -> SqlSurfaceError {
+    SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE)
+}
 
 /// 明示トランザクションの最大持続時間（ミリ秒）の下限（Issue #1553・SQL-46 のポインタ）。
 pub const MIN_TRANSACTION_DURATION_MS: u64 = 100;
@@ -1000,6 +1119,16 @@ impl Default for TransactionLimits {
     }
 }
 
+/// [`SessionTransaction::held_cursor_lookup`] の結果。
+pub(crate) enum HeldLookup<'a> {
+    /// held 登録簿に無い（Tx 登録簿の個体、または不在）。
+    NotHeld,
+    /// held 登録簿の個体と、その再検査の記録。
+    Held(&'a crate::sql::cursor_recheck::HeldCursorPremise),
+    /// held 登録簿の個体だが記録が無い（fail-closed で閉じる）。
+    HeldWithoutPremise,
+}
+
 /// 接続（セッション）ごとに 1 つ保持する明示トランザクションの状態機械。
 pub struct SessionTransaction<'e> {
     state: TxnState<'e>,
@@ -1019,6 +1148,18 @@ pub struct SessionTransaction<'e> {
     /// 取り消しで戻った値が通知されなくなる）ため。トランザクション状態機械とは無関係な、
     /// 接続単位の記録を `txn`（全応答経路が既に受け取る接続単位の値）に相乗りさせている。
     reported_time_zone: Option<String>,
+    /// COMMIT を越えて持ち越した `WITH HOLD` カーソルの登録簿（接続単位。ADR `sql-cursor-with-hold.md` D1）。
+    /// Tx 登録簿（`ActiveTxn::cursors`）と合わせて 2 層になる。`ROLLBACK`・失敗・期限切れでは残る。
+    held_cursors: crate::sql::cursor::CursorRegistry,
+    /// 次に払い出すカーソル識別子（接続単位・単調増加。2 層の登録簿で共有し、再利用しない）。
+    next_cursor_id: u64,
+    /// 直近の `FETCH`／`MOVE` が成功して動かした個体の識別子（[`Self::take_cursor_motion`] で取り出す）。
+    /// 応答を届けられなかった個体を wire 層が id で閉じるための記録。
+    last_cursor_motion: Option<u64>,
+    /// 実行中の文の OID 先取りの分類（`None` は文脈なしで、writer 取得時に常に先取りする）。
+    oid_prefetch_class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
+    /// 暗黙 Tx が [`Self::release_if_expired`] で破棄されたことの印（[`Self::take_implicit_expired`]）。
+    implicit_expired: bool,
 }
 
 impl<'e> SessionTransaction<'e> {
@@ -1033,7 +1174,36 @@ impl<'e> SessionTransaction<'e> {
             generation: 0,
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             reported_time_zone: None,
+            held_cursors: crate::sql::cursor::CursorRegistry::new(),
+            next_cursor_id: 0,
+            last_cursor_motion: None,
+            oid_prefetch_class: None,
+            implicit_expired: false,
         }
+    }
+
+    /// 実行中の文の先取りの分類を差し替え、直前の値を返す（呼び出し側が文の後に戻す）。
+    /// 外側が `Always` なら入れ子の文で格下げしない。
+    pub(crate) fn replace_oid_prefetch_class(
+        &mut self,
+        class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
+    ) -> Option<crate::catalog::oid_ddl::OidPrefetchClass> {
+        use crate::catalog::oid_ddl::OidPrefetchClass::Always;
+        let prev = self.oid_prefetch_class;
+        self.oid_prefetch_class = if prev == Some(Always) {
+            Some(Always)
+        } else {
+            class
+        };
+        prev
+    }
+
+    /// [`Self::replace_oid_prefetch_class`] の直前の値へ戻す。
+    pub(crate) fn restore_oid_prefetch_class(
+        &mut self,
+        prev: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
+    ) {
+        self.oid_prefetch_class = prev;
     }
 
     /// 最後にクライアントへ通知した TimeZone の表示値（未通知なら `None`）。
@@ -1077,6 +1247,14 @@ impl<'e> SessionTransaction<'e> {
     /// 既に終了しており、束縛が生きていた世代とは一致し得ないことを表す。
     pub fn active_generation(&self) -> Option<u64> {
         self.is_active().then_some(self.generation)
+    }
+
+    /// 明示トランザクションの中（`Active` または失敗状態）にいる間だけ、そのトランザクションの世代番号を返す。
+    /// [`Self::active_generation`] は失敗状態で `None` を返すため、失敗済みの Tx で portal の束縛が同じ
+    /// Tx のものかを突き合わせる用途（Describe(Portal) の `25P02` 判定）にはこちらを使う。
+    /// `Idle` は `None`。
+    pub fn in_transaction_generation(&self) -> Option<u64> {
+        (!matches!(self.state, TxnState::Idle)).then_some(self.generation)
     }
 
     /// 開始中のトランザクションのアクセスモード（SQL-38・Issue #1932）。`Active` のときだけ
@@ -1129,9 +1307,12 @@ impl<'e> SessionTransaction<'e> {
         access_mode: TxnAccessMode,
         isolation_level: Option<RequestedIsolationLevel>,
     ) -> Result<(), SqlSurfaceError> {
-        // 暗黙トランザクションはメッセージ内で完結する。明示 `BEGIN` が届くのは
-        // 呼び出し側の不変条件違反（制御文を含むメッセージは暗黙にならない）なので、
-        // 暗黙の `Active` は abort して `Idle` へ戻し、内部エラーで拒否する。
+        // Sync 区間の暗黙 Tx は `BEGIN` で明示 Tx へ昇格する。
+        if self.is_sync_section_active() {
+            return self.promote_sync_section(isolation_level, access_mode);
+        }
+        // メッセージ内で完結する暗黙 Tx に `BEGIN` が届くのは呼び出し側の不変条件違反なので、
+        // abort して `Idle` へ戻し、内部エラーで拒否する。
         if self.abort_if_implicit() {
             return Err(internal_error());
         }
@@ -1211,6 +1392,81 @@ impl<'e> SessionTransaction<'e> {
         )
     }
 
+    /// Sync 区間の暗黙 Tx（Issue #4321）を開始する。`Idle` からだけ遷移し、`section_session`
+    /// （区間の最初の Execute 時点の写し）を巻き戻し先 `session_at_begin` として持つ。
+    ///
+    /// - 戻り値: `Ok(true)` は開始、`Ok(false)` は `skip_locked` で writer を取れず Tx を作らなかった。
+    /// - エラー: `Idle` 以外は `XX000`、writer の待機上限超過は `55P03`（明示 Tx と同じ契約）。
+    pub(crate) fn begin_sync_section(
+        &mut self,
+        storage: &'e crate::storage::Storage,
+        section_session: &SessionState,
+        wait: SectionWriterWait,
+    ) -> Result<bool, SqlSurfaceError> {
+        if !matches!(self.state, TxnState::Idle) {
+            return Err(internal_error());
+        }
+        let acquire = match wait {
+            SectionWriterWait::Block => WriterAcquire::Wait,
+            SectionWriterWait::NoWait => WriterAcquire::NoWait,
+            SectionWriterWait::SkipLocked => WriterAcquire::Try,
+        };
+        self.implicit_expired = false;
+        let started = self.begin_with_origin(
+            storage,
+            section_session,
+            TxnOrigin::Implicit,
+            TxnAccessMode::ReadWrite,
+            None,
+            acquire,
+        )?;
+        if started {
+            if let TxnState::Active(active) = &mut self.state {
+                active.scope = ImplicitScope::SyncSection;
+            }
+        }
+        Ok(started)
+    }
+
+    /// 暗黙 `Active` が書き込み（表・採番・UDF カタログ）を持つなら true。行ロックだけの区間は false。
+    /// commit 前に読む（commit 後は状態が `Idle` へ戻る）。暗黙 `Active` 以外は false。
+    pub fn implicit_has_writes(&self) -> bool {
+        matches!(
+            &self.state,
+            TxnState::Active(a) if a.origin == TxnOrigin::Implicit && a.has_writes
+        )
+    }
+
+    /// Sync 区間の暗黙 `Active` なら true。
+    pub fn is_sync_section_active(&self) -> bool {
+        matches!(
+            &self.state,
+            TxnState::Active(a) if a.origin == TxnOrigin::Implicit && a.scope == ImplicitScope::SyncSection
+        )
+    }
+
+    /// 区間 Tx を明示 Tx へ昇格する（`BEGIN`）。writer は保持したまま。開始時に permit を持った状態で
+    /// スナップショットを開いているため、登録簿への登録が無くても他者の commit は挟まらない。
+    /// `READ ONLY` の指定は昇格後の書き込みを `25006` にする（PG17 と同じ。writer は commit まで保持する）。
+    fn promote_sync_section(
+        &mut self,
+        isolation_level: Option<RequestedIsolationLevel>,
+        access_mode: TxnAccessMode,
+    ) -> Result<(), SqlSurfaceError> {
+        if let TxnState::Active(active) = &mut self.state {
+            active.origin = TxnOrigin::Explicit;
+            active.scope = ImplicitScope::Message;
+            active.isolation_level = isolation_level;
+            active.access_mode = access_mode;
+        }
+        Ok(())
+    }
+
+    /// [`Self::release_if_expired`] が暗黙 Tx を破棄していたら true を 1 回だけ返す。
+    pub fn take_implicit_expired(&mut self) -> bool {
+        std::mem::take(&mut self.implicit_expired)
+    }
+
     /// 暗黙トランザクションの commit（Issue #1175）。最後の文の実行に成功した
     /// 直後に wire 層が呼ぶ。書き込みがあれば遅延 `FOREIGN KEY` の検査と
     /// [`crate::recovery::commit_boundary::commit`]（point of no return）を行い、
@@ -1237,6 +1493,7 @@ impl<'e> SessionTransaction<'e> {
                     written_by_tenant,
                     written_tables,
                     storage,
+                    mut cursors,
                     ..
                 } = *active;
                 if started_at.elapsed() > self.limits.max_duration {
@@ -1244,7 +1501,7 @@ impl<'e> SessionTransaction<'e> {
                     *session = session_at_begin;
                     return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
                 }
-                commit_active(
+                let committed = commit_active(
                     storage,
                     writer,
                     temp,
@@ -1257,7 +1514,12 @@ impl<'e> SessionTransaction<'e> {
                     &ddl,
                     session_at_begin,
                     session,
-                )
+                );
+                // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
+                if committed.is_ok() {
+                    cursors.move_held_into(&mut self.held_cursors);
+                }
+                committed
             }
             other => {
                 self.state = other;
@@ -1354,6 +1616,23 @@ impl<'e> SessionTransaction<'e> {
                     // `begin_read_txn()` と同じ確定状態になる（writer の前に開くとゲート待ちの間の
                     // 他者の commit を跨ぎうる）。失敗時は writer を解放して固定文言の `XX000`。
                     TxnOrigin::Implicit => {
+                        // OID の払い出しの先取り（Issue #4376）。束縛済みのテナントだけが対象。
+                        // 待たない取得は待たない先取りにする。
+                        if let Some(tenant) = session.resolution_tenant() {
+                            if acquire.is_nowait() {
+                                crate::catalog::oid_ddl::prefetch_oid_headroom_nowait(
+                                    storage,
+                                    tenant,
+                                    crate::catalog::oid_ddl::PREFETCH_WANT,
+                                )?;
+                            } else {
+                                crate::catalog::oid_ddl::prefetch_oid_headroom(
+                                    storage,
+                                    tenant,
+                                    crate::catalog::oid_ddl::PREFETCH_WANT,
+                                )?;
+                            }
+                        }
                         let acquired = if acquire.is_nowait() {
                             storage.begin_explicit_write_txn_nowait()
                         } else {
@@ -1385,6 +1664,7 @@ impl<'e> SessionTransaction<'e> {
                 self.generation = next_generation;
                 self.state = TxnState::Active(Box::new(ActiveTxn {
                     origin,
+                    scope: ImplicitScope::Message,
                     access_mode,
                     isolation_level,
                     writer: write_txn,
@@ -1442,6 +1722,10 @@ impl<'e> SessionTransaction<'e> {
     /// - commit 自体が失敗した場合は、PostgreSQL と同じくロールバック扱いとし、
     ///   `session` を `BEGIN` 時点の状態へ復元してから `Idle` へ戻る。
     pub fn commit(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
+        // 区間内の `COMMIT` は区間 Tx を確定する（`Idle` へ戻る）。
+        if self.is_sync_section_active() {
+            return self.commit_implicit(session);
+        }
         if self.abort_if_implicit() {
             return Err(internal_error());
         }
@@ -1465,6 +1749,7 @@ impl<'e> SessionTransaction<'e> {
                     written_tables,
                     storage,
                     savepoint_base,
+                    mut cursors,
                     ..
                 } = *active;
                 // COMMIT が始まった後は巻き戻さない。commit 中の redb のページ解放を
@@ -1480,7 +1765,7 @@ impl<'e> SessionTransaction<'e> {
                     return Err(SqlSurfaceError::payload_too_large(LIMIT_EXCEEDED_MESSAGE));
                 }
                 // 状態は冒頭の `mem::replace` で既に `Idle`。成否によらず `Idle`。
-                commit_active(
+                let committed = commit_active(
                     storage,
                     writer,
                     temp,
@@ -1493,7 +1778,12 @@ impl<'e> SessionTransaction<'e> {
                     &ddl,
                     session_at_begin,
                     session,
-                )
+                );
+                // 移すのは commit の成功後だけ（失敗時は `cursors` ごと破棄。`WITHOUT HOLD` も同じ）。
+                if committed.is_ok() {
+                    cursors.move_held_into(&mut self.held_cursors);
+                }
+                committed
             }
             TxnState::Failed {
                 session_at_begin,
@@ -1521,6 +1811,16 @@ impl<'e> SessionTransaction<'e> {
     /// `SessionState`（`SET search_mode`・`CREATE FUNCTION` 等）を復元する。
     /// `Idle` からの `ROLLBACK` は `25P01`。
     pub fn rollback(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
+        // 区間内の `ROLLBACK` は区間 Tx を破棄して区間開始時点へ戻す。
+        if let TxnState::Active(active) = &self.state {
+            if active.origin == TxnOrigin::Implicit && active.scope == ImplicitScope::SyncSection {
+                if let TxnState::Active(active) = std::mem::replace(&mut self.state, TxnState::Idle)
+                {
+                    *session = active.session_at_begin;
+                }
+                return Ok(());
+            }
+        }
         if self.abort_if_implicit() {
             return Err(internal_error());
         }
@@ -1572,9 +1872,9 @@ impl<'e> SessionTransaction<'e> {
         };
         match plan {
             Ok(plan) => {
+                let wm = self.next_cursor_id;
                 if let TxnState::Active(active) = &mut self.state {
                     use crate::sql::savepoint::SavepointKind;
-                    let wm = active.cursors.next_id();
                     let op_wm = active.seen_operation_ids.len();
                     // 巻き戻せる savepoint だけ書き込み記録を複製する（ROLLBACK TO で復元。Issue #1945）。
                     let marks = Self::capture_write_marks(active);
@@ -2019,6 +2319,7 @@ impl<'e> SessionTransaction<'e> {
         &mut self,
         session: &SessionState,
     ) -> Result<usize, SqlSurfaceError> {
+        let next_cursor_id = self.next_cursor_id;
         let TxnState::Active(active) = &mut self.state else {
             return Err(internal_error());
         };
@@ -2032,7 +2333,7 @@ impl<'e> SessionTransaction<'e> {
         let TxnState::Active(active) = &mut self.state else {
             return Err(internal_error());
         };
-        let wm = active.cursors.next_id();
+        let wm = next_cursor_id;
         let marks = (kind == crate::sql::savepoint::SavepointKind::Restorable)
             .then(|| Self::capture_write_marks(active));
         let op_wm = active.seen_operation_ids.len();
@@ -2389,38 +2690,79 @@ impl<'e> SessionTransaction<'e> {
         !self.guarded_marks().is_empty()
     }
 
-    /// 積んだ DDL が SCHEMA の USAGE の `GRANT`／`REVOKE` だけの Tx か（Issue #4039）。
-    /// 後続文の USAGE・ACL・SCHEMA 解決を write txn 上で判定してよいのはこの形だけ。
-    /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
-    pub(crate) fn ddl_schema_usage_only(&self) -> bool {
-        self.ddl_guarded_only(GuardedKind::SchemaUsage)
+    /// 印の和が結線単位の和に収まるとき、その能力を返す（それ以外は `None`＝fail-closed）。
+    /// - 該当しない: 印が空・どの単位にも入らない種別（`Function` 等）を含む・混在で除外する状態
+    ///   （関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・SCHEMA 配下の作成／DROP・追加後の作成）を積んでいる。
+    /// - `Policy` だけの和は従来どおり、他の DDL を積んでいても結線する（ポリシーの適用点が write txn を読むため）。
+    /// - 許可リストと読み取り元の述語はこの判定を共有する。片方だけ緩めない。
+    pub(crate) fn guarded_wiring(&self) -> Option<GuardedWiring> {
+        let marks = self.guarded_marks();
+        if marks.is_empty() || !matches!(&self.state, TxnState::Active(_)) {
+            return None;
+        }
+        let mut units = 0u8;
+        let mut covered = GuardedMarks::default();
+        for (i, u) in GUARDED_UNITS.iter().enumerate() {
+            if marks.intersects(u.kinds()) {
+                units |= 1 << i;
+                covered = covered.union(u.kinds());
+            }
+        }
+        if !marks.is_subset_of(covered) {
+            return None;
+        }
+        let open = self.ddl_guarded_mixable();
+        let policy_only = marks.within(GuardedUnit::Policy.kinds());
+        (open || policy_only).then(|| GuardedWiring {
+            units,
+            clean: self.ddl_guarded_clean(),
+            open,
+        })
     }
 
-    /// 積んだ DDL が ACL・ロールの閉包・所有者を変える種別（権限・ロール・所有者。[`GuardedKind::Privilege`]・
-    /// [`GuardedKind::Role`]・[`GuardedKind::Owner`]）の 1 つ以上だけの Tx か（Issue #4151・#4154）。
-    /// 後続文の読み取り・書き込みを ACL ごと write txn 上で判定してよい形（Issue #4152）。
-    /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
+    /// 印が空、または結線の混在として開いてよい Tx か（読み取り元を write txn へそろえる述語の共通部分）。
+    pub(crate) fn guarded_marks_open(&self) -> bool {
+        !self.has_guarded_ddl() || self.guarded_wiring().is_some_and(GuardedWiring::is_open)
+    }
+
+    /// 積んだ DDL が SCHEMA の USAGE の `GRANT`／`REVOKE` だけの Tx か（Issue #4039）。
+    pub(crate) fn ddl_schema_usage_only(&self) -> bool {
+        self.guarded_wiring()
+            .is_some_and(|w| w.is_clean() && w.is_only(GuardedUnit::SchemaUsage))
+    }
+
+    /// 積んだ DDL が権限・ロール・所有者の 1 つ以上だけの Tx か（Issue #4151・#4154）。
+    #[cfg(test)]
     pub(crate) fn ddl_acl_catalog_only(&self) -> bool {
-        let marks = self.guarded_marks();
-        !marks.is_empty() && marks.is_subset_of(ACL_CATALOG_KINDS) && self.ddl_guarded_clean()
+        self.guarded_wiring()
+            .is_some_and(|w| w.is_clean() && w.is_only(GuardedUnit::AclCatalog))
     }
 
     /// 積んだ DDL がトリガ（`CREATE`／`DROP TRIGGER`）だけの Tx か（Issue #4153）。
-    /// 発火計画・NOT NULL の延期判定を write txn のトリガ定義で行ってよい形。
-    /// 新しい DDL の印を足すときは、ここへ否定を足すこと（既定は偽側。fail-closed）。
+    #[cfg(test)]
     pub(crate) fn ddl_trigger_only(&self) -> bool {
-        self.ddl_guarded_only(GuardedKind::Trigger)
+        self.guarded_wiring()
+            .is_some_and(|w| w.is_clean() && w.is_only(GuardedUnit::Trigger))
     }
 
-    /// 解決器・`search_path`・ACL・COPY の宛先の読み取り元を共有 write txn へそろえてよい Tx か
-    /// （USAGE の DDL だけ、または権限・ロール・所有者の DDL だけ）。読み取り元の選択点はすべてこの 1 つの述語を使う。
+    /// 解決器・`search_path`・ACL・COPY の宛先の読み取り元を共有 write txn へそろえてよい Tx か。
+    /// 読み取り元の選択点はすべてこの述語を使う。
     pub(crate) fn ddl_acl_writer_wired(&self) -> bool {
-        self.ddl_schema_usage_only() || self.ddl_acl_catalog_only()
+        self.guarded_wiring()
+            .is_some_and(|w| w.is_open() && w.acl_reads_writer())
     }
 
-    /// 印がちょうど `{kind}` で、他の DDL（関係・SCHEMA・型・関数・改名・DROP）を積んでいない Tx か。
-    fn ddl_guarded_only(&self, kind: GuardedKind) -> bool {
-        self.guarded_marks().only(kind) && self.ddl_guarded_clean()
+    /// 混在で write txn へそろえられない状態（関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・
+    /// SCHEMA 配下の作成／DROP・追加後の作成）を積んでいない `Active` の Tx か。
+    fn ddl_guarded_mixable(&self) -> bool {
+        matches!(&self.state, TxnState::Active(_))
+            && !self.has_function_ddl()
+            && !self.ddl_removed()
+            && !self.ddl_schema_reshaped()
+            && !self.ddl_schema_relations_dropped()
+            && !self.ddl_schema_relations_created()
+            && !self.ddl_schema_types_created()
+            && !self.ddl_schema_added_then_populated()
     }
 
     /// `Active` で、印の種別以外の DDL（関係・SCHEMA・型・関数・改名・DROP）を積んでいない Tx か。
@@ -2574,7 +2916,7 @@ impl<'e> SessionTransaction<'e> {
     pub(crate) fn ddl_schema_added_only(&self) -> bool {
         self.ddl_schema_added()
             && !self.ddl_schema_reshaped()
-            && !self.has_guarded_ddl()
+            && self.guarded_marks_open()
             && !self.ddl_removed()
             && !self.ddl_renamed()
             && !self.ddl_column_renamed()
@@ -2829,6 +3171,16 @@ impl<'e> SessionTransaction<'e> {
                 if active.access_mode == TxnAccessMode::ReadOnly {
                     return Err(SqlSurfaceError::ReadOnlySqlTransaction);
                 }
+                // OID の払い出しの先取り（Issue #4376）。writer を取る前の独立した commit で確保する。
+                // 待たない取得（`NOWAIT`・`SKIP LOCKED`）は待たない先取りにする。DML・ロックだけの文は、
+                // SCHEMA を持たないテナントで省く（Issue #4462）。
+                crate::catalog::oid_ddl::prefetch_oid_headroom_for_writer(
+                    active.storage,
+                    ctx.tenant_id(),
+                    self.oid_prefetch_class,
+                    crate::catalog::oid_ddl::PREFETCH_WANT,
+                    !acquire.is_nowait(),
+                )?;
                 let acquired = if acquire.is_nowait() {
                     active.storage.begin_explicit_write_txn_nowait()
                 } else {
@@ -2993,39 +3345,272 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
-    /// `Active` のときのみ、カーソル集合への可変参照を返す（`DECLARE`/
-    /// `FETCH`/`CLOSE` の実行本体〔`core.rs::EngineCore::
-    /// execute_cursor_in_active_txn`〕が使う）。
-    pub(crate) fn cursors_mut(&mut self) -> Option<&mut crate::sql::cursor::CursorRegistry> {
+    /// `DECLARE` の事前検査（内側 SELECT の実行前）。同名は `22000`、本数の上限は `54000`。
+    /// `Active` は Tx 登録簿と held 登録簿の合計、`Idle` は held 登録簿で判定する。
+    /// `Active`・`Idle` 以外は `XX000`。
+    pub(crate) fn ensure_cursor_declarable(&self, name: &str) -> Result<(), SqlSurfaceError> {
+        match &self.state {
+            TxnState::Active(active) => active
+                .cursors
+                .ensure_capacity_for_declare(name, Some(&self.held_cursors)),
+            TxnState::Idle => self.held_cursors.ensure_capacity_for_declare(name, None),
+            _ => Err(internal_error()),
+        }
+    }
+
+    /// 接続の残バイト数（`DECLARE` の内側 SELECT の生成予算）。`Active` は Tx 登録簿と
+    /// held 登録簿の合計を差し引く。
+    pub(crate) fn cursor_remaining_bytes(&self) -> Result<usize, SqlSurfaceError> {
+        match &self.state {
+            TxnState::Active(active) => {
+                Ok(active.cursors.remaining_bytes(Some(&self.held_cursors)))
+            }
+            TxnState::Idle => Ok(self.held_cursors.remaining_bytes(None)),
+            _ => Err(internal_error()),
+        }
+    }
+
+    /// 確定した行集合をカーソルとして登録する。`Active` は Tx 登録簿、`Idle` の `WITH HOLD` は
+    /// held 登録簿へ直接入れる（`Idle` の `WITHOUT HOLD` は `25P01`）。id は登録に成功したときだけ進める。
+    pub(crate) fn declare_cursor(
+        &mut self,
+        name: String,
+        result: crate::sql::exec::QueryResult,
+        scroll: crate::sql::cursor::CursorScroll,
+        hold: bool,
+        premise: Option<crate::sql::cursor_recheck::HeldCursorPremise>,
+    ) -> Result<(), SqlSurfaceError> {
+        let id = self.next_cursor_id;
+        let next = id.checked_add(1).ok_or_else(|| {
+            SqlSurfaceError::payload_too_large("cursor identifier space exhausted".to_string())
+        })?;
+        let name_for_stamp = name.clone();
         match &mut self.state {
-            TxnState::Active(active) => Some(&mut active.cursors),
-            _ => None,
+            TxnState::Active(active) => {
+                active.cursors.declare_with_hold(
+                    name,
+                    result,
+                    scroll,
+                    hold,
+                    id,
+                    Some(&self.held_cursors),
+                    premise,
+                )?;
+            }
+            TxnState::Idle if hold => {
+                self.held_cursors
+                    .declare_with_hold(name, result, scroll, true, id, None, premise)?;
+            }
+            TxnState::Idle => return Err(SqlSurfaceError::NoActiveSqlTransaction),
+            _ => return Err(internal_error()),
+        }
+        self.next_cursor_id = next;
+        let view = self.catalog_view();
+        if let TxnState::Active(active) = &mut self.state {
+            active.cursors.stamp_declared_view(&name_for_stamp, view);
+        }
+        Ok(())
+    }
+
+    /// DDL 済みの Tx の `FETCH`／`MOVE` の前の照合。宣言の後に DDL・`ROLLBACK TO` で Tx の版が進んだ個体と、
+    /// held 登録簿の個体（再検査は確定済みの読み取り Tx を開くため）は固定文言の `0A000` で拒否する（fail-closed）。
+    /// - 前提: 不在の名前は素通し（後続が `34000` を返す）
+    pub(crate) fn check_cursor_catalog_view(&self, name: &str) -> Result<(), SqlSurfaceError> {
+        let TxnState::Active(active) = &self.state else {
+            return Ok(());
+        };
+        let reject = || {
+            SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported after DDL inside a transaction block yet",
+            )
+        };
+        match active.cursors.declared_view_of(name) {
+            Some(declared) if declared != self.catalog_view() => Err(reject()),
+            Some(_) => Ok(()),
+            None if self.has_ddl() && self.held_cursors.contains(name) => Err(reject()),
+            None => Ok(()),
         }
     }
 
-    /// `name` のカーソルが `Active` なトランザクション内に存在すれば、その
-    /// 結果列メタデータを返す（Describe 専用の読み取り専用アクセサ。
-    /// `core.rs::EngineCore::describe_parsed_in_txn` が使う。検索本体・
-    /// カーソルの取得位置には一切触れない）。
-    pub(crate) fn cursor_columns(&self, name: &str) -> Option<Vec<crate::sql::exec::ColumnMeta>> {
+    /// 課金済みバイト数（Tx 登録簿, held 登録簿）。試験専用。
+    #[cfg(test)]
+    pub(crate) fn cursor_charged_bytes_for_test(&self) -> (usize, usize) {
+        let tx = match &self.state {
+            TxnState::Active(a) => a.cursors.charged_bytes(),
+            _ => 0,
+        };
+        (tx, self.held_cursors.charged_bytes())
+    }
+
+    /// 課金済みバイト数（Tx 登録簿, held 登録簿）の実測ベンチ向け読み取り口。
+    /// 返すのは件数のバイト合計だけで、行・テナント・カーソル名は返さず、RLS・権限・
+    /// fail-closed の経路に触れない。非既定 feature `bench-internals` 限定。
+    #[cfg(feature = "bench-internals")]
+    pub fn cursor_charged_bytes(&self) -> (usize, usize) {
+        let tx = match &self.state {
+            TxnState::Active(a) => a.cursors.charged_bytes(),
+            _ => 0,
+        };
+        (tx, self.held_cursors.charged_bytes())
+    }
+
+    /// `name` を持つ登録簿（`Active` は Tx 登録簿、無ければ held 登録簿。`Idle` は held 登録簿）。
+    /// 名前の有無で決めるため、後退走査の拒否など登録簿内のエラーを握りつぶさない。
+    fn cursor_registry_for(
+        &mut self,
+        name: &str,
+    ) -> Result<&mut crate::sql::cursor::CursorRegistry, SqlSurfaceError> {
+        match &mut self.state {
+            TxnState::Active(active) if active.cursors.contains(name) => Ok(&mut active.cursors),
+            TxnState::Active(_) | TxnState::Idle => Ok(&mut self.held_cursors),
+            _ => Err(internal_error()),
+        }
+    }
+
+    /// held 登録簿の個体の有無と再検査の記録（D4。`FETCH`／`MOVE` の再検査の入口）。
+    /// 登録簿の選び方は [`Self::cursor_registry_for`] と同じで、Tx 登録簿の個体は `NotHeld`。
+    pub(crate) fn held_cursor_lookup(&self, name: &str) -> Result<HeldLookup<'_>, SqlSurfaceError> {
         match &self.state {
-            TxnState::Active(active) => active.cursors.columns(name),
+            TxnState::Active(active) if active.cursors.contains(name) => Ok(HeldLookup::NotHeld),
+            TxnState::Active(_) | TxnState::Idle => Ok(match self.held_cursors.premise_of(name) {
+                None => HeldLookup::NotHeld,
+                Some(None) => HeldLookup::HeldWithoutPremise,
+                Some(Some(p)) => HeldLookup::Held(p),
+            }),
+            _ => Err(internal_error()),
+        }
+    }
+
+    /// 再検査に失敗した held 個体を閉じる（held 登録簿だけ。`ROLLBACK` でも戻らない）。不在なら何もしない。
+    pub(crate) fn close_held_cursor(&mut self, name: &str) {
+        let _ = self.held_cursors.close(name);
+    }
+
+    /// `FETCH`（`34000`・`55000`・`54000` は登録簿の契約どおり）。
+    pub(crate) fn fetch_cursor(
+        &mut self,
+        name: &str,
+        direction: crate::sql::cursor::FetchDirection,
+        max_rows: usize,
+    ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
+        let registry = self.cursor_registry_for(name)?;
+        let id = registry.cursor_id(name);
+        let result = registry.fetch(name, direction, max_rows)?;
+        self.last_cursor_motion = id;
+        Ok(result)
+    }
+
+    /// `MOVE`。
+    pub(crate) fn move_cursor(
+        &mut self,
+        name: &str,
+        direction: crate::sql::cursor::FetchDirection,
+    ) -> Result<u64, SqlSurfaceError> {
+        let registry = self.cursor_registry_for(name)?;
+        let id = registry.cursor_id(name);
+        let moved = registry.move_cursor(name, direction)?;
+        self.last_cursor_motion = id;
+        Ok(moved)
+    }
+
+    /// 直近の成功した `FETCH`／`MOVE` が動かした個体の識別子を取り出して消す（失敗した操作では記録されない）。
+    /// wire 層は文の実行の直前に 1 回呼んで古い値を捨て、直後にもう 1 回呼んで使う。
+    pub fn take_cursor_motion(&mut self) -> Option<u64> {
+        self.last_cursor_motion.take()
+    }
+
+    /// 識別子 `id` の `WITH HOLD` の個体を、Tx 登録簿と held 登録簿の両方から閉じる（ADR D2・D6）。
+    /// どの状態でも held 登録簿に効き、`ROLLBACK` でも戻らない。`WITHOUT HOLD`・不在の `id` は何もしない。
+    pub fn close_abandoned_cursor(&mut self, id: u64) -> bool {
+        let txn_registry = match &mut self.state {
+            TxnState::Active(a) | TxnState::FailedRecoverable(a) => Some(&mut a.cursors),
+            _ => None,
+        };
+        crate::sql::cursor::close_abandoned_cursor(txn_registry, &mut self.held_cursors, id)
+    }
+
+    /// 識別子 `id` の `WITH HOLD` の個体に、中断 portal の未送信行の印を付け外しする（`true` の間、
+    /// 別の取得は `55000`）。両登録簿を引き、`WITHOUT HOLD`・不在の `id` は何もしない。
+    pub fn set_cursor_rows_pending(&mut self, id: u64, pending: bool) {
+        if let TxnState::Active(a) | TxnState::FailedRecoverable(a) = &mut self.state {
+            a.cursors.set_pending_by_id(id, pending);
+        }
+        self.held_cursors.set_pending_by_id(id, pending);
+    }
+
+    /// `CLOSE`。登録簿から外すだけで、`ROLLBACK` でも戻らない。
+    pub(crate) fn close_cursor(&mut self, name: &str) -> Result<(), SqlSurfaceError> {
+        self.cursor_registry_for(name)?.close(name)
+    }
+
+    /// `CLOSE ALL`。`Active` は Tx 登録簿と held 登録簿、`Idle` は held 登録簿を空にする。
+    /// ロールの照合・D4 の再検査はしない。`ROLLBACK`／`ROLLBACK TO` でも戻らない。
+    pub(crate) fn close_all_cursors(&mut self) -> Result<(), SqlSurfaceError> {
+        match &mut self.state {
+            TxnState::Active(active) => {
+                active.cursors.close_all();
+                self.held_cursors.close_all();
+                Ok(())
+            }
+            TxnState::Idle => {
+                self.held_cursors.close_all();
+                Ok(())
+            }
+            _ => Err(internal_error()),
+        }
+    }
+
+    /// `name` の登録簿（`Active` は Tx 登録簿 → held 登録簿、`Idle` は held 登録簿。他の状態は `None`）。
+    /// 戻り値の `bool` は held 登録簿か。
+    fn cursor_registry_ref(
+        &self,
+        name: &str,
+    ) -> Option<(&crate::sql::cursor::CursorRegistry, bool)> {
+        match &self.state {
+            TxnState::Active(active) if active.cursors.contains(name) => {
+                Some((&active.cursors, false))
+            }
+            TxnState::Active(_) | TxnState::Idle => Some((&self.held_cursors, true)),
             _ => None,
         }
     }
 
-    /// `name` のカーソルが `Active` なトランザクション内に存在すれば、その
-    /// `DECLARE` インスタンス固有の識別子を返す。
-    /// `pub` — `wire-server::extended_query` が拡張クエリの portal 束縛検証
-    /// から直接呼ぶ。`Idle`／`Failed`、またはカーソルが `CLOSE` 済み・
-    /// 再 `DECLARE` された別インスタンスであれば `None`／不一致となり、
-    /// 呼び出し元はその中断保持分の再送出を拒否する契約。`docs/design/
-    /// sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節参照）。
+    /// `name` のカーソルの結果列メタデータ（Describe 専用の読み取り専用アクセサ。取得位置に触れない）。
+    /// held 登録簿の個体は、宣言時のロールと `session` が一致しなければ `None`（他ロールの列を返さない）。
+    pub(crate) fn cursor_columns(
+        &self,
+        name: &str,
+        session: &crate::sql::mode::SessionState,
+    ) -> Option<Vec<crate::sql::exec::ColumnMeta>> {
+        let (registry, held) = self.cursor_registry_ref(name)?;
+        if held {
+            match registry.premise_of(name)? {
+                Some(p) if crate::sql::cursor_recheck::role_matches(p, session) => {}
+                _ => return None,
+            }
+        }
+        registry.columns(name)
+    }
+
+    /// `name` のカーソルの `DECLARE` インスタンス固有の識別子（`Active` は Tx 登録簿 → held 登録簿、`Idle` は
+    /// held 登録簿）。`pub` — `wire-server::extended_query` が portal 束縛の照合に使う。
+    /// `Failed`・不在・`CLOSE` 済み・再 `DECLARE` された別インスタンスは `None`／不一致で、
+    /// 呼び出し元は中断保持分の再送出を拒否する契約（`docs/design/sql-cursor.md`「portal 束縛」節）。
     pub fn cursor_id(&self, name: &str) -> Option<u64> {
-        match &self.state {
-            TxnState::Active(active) => active.cursors.cursor_id(name),
-            _ => None,
-        }
+        self.cursor_registry_ref(name)?.0.cursor_id(name)
+    }
+
+    /// [`Self::cursor_id`] と、その個体が `WITH HOLD` か。wire の Bind が束縛の記録に使う。
+    pub fn cursor_identity(&self, name: &str) -> Option<(u64, bool)> {
+        let (registry, _) = self.cursor_registry_ref(name)?;
+        let id = registry.cursor_id(name)?;
+        Some((id, registry.is_hold(name)?))
+    }
+
+    /// `name` が held 登録簿（`Idle`・`Active` で Tx 登録簿に無い名前）に在るか。`Failed`・不在は `false`。
+    /// wire の Bind が束縛の記録に使い、失敗済みの Tx では登録簿を引かずにこの記録で判別する。
+    pub fn cursor_in_held_registry(&self, name: &str) -> bool {
+        matches!(self.cursor_registry_ref(name), Some((reg, true)) if reg.contains(name))
     }
 
     /// writer の取得時に直列化の失敗（`40001`）を検出したとき、`Active` を `Failed` へ
@@ -3134,9 +3719,10 @@ impl<'e> SessionTransaction<'e> {
         if !expired {
             return false;
         }
-        // 暗黙トランザクションはメッセージをまたがないため通常は到達しない。
-        // 防御として abort して `Idle` へ戻す（`Failed` にはしない）。
+        // 暗黙 Tx は `Failed` にせず abort して `Idle` へ戻す。Sync 区間の Tx はメッセージをまたぐため、
+        // 破棄したことを印に残し、wire 層が次の要求で `54000` として報告する。
         if self.abort_if_implicit() {
+            self.implicit_expired = true;
             return true;
         }
         if let TxnState::Active(active) | TxnState::FailedRecoverable(active) =
@@ -3500,6 +4086,13 @@ mod tests {
     /// `ensure_writer` に渡す書き込み接続の文脈（テスト用）。
     fn test_ctx() -> crate::policy::PolicyContext {
         crate::policy::PolicyContext::new("alice").expect("ctx")
+    }
+
+    #[test]
+    fn limit_exceeded_error_is_54000_with_fixed_message() {
+        let e = transaction_limit_exceeded_error();
+        assert_eq!(e.wire_code(), "54000");
+        assert!(e.to_string().contains(LIMIT_EXCEEDED_MESSAGE));
     }
 
     #[test]
@@ -4336,7 +4929,8 @@ mod tests {
         let before = storage.write_txn_creations();
         txn.ensure_writer(&test_ctx()).expect("first");
         txn.ensure_writer(&test_ctx()).expect("second");
-        assert_eq!(storage.write_txn_creations(), before + 1);
+        // 先取りの独立した commit（OID の払い出し）と writer の取得。
+        assert_eq!(storage.write_txn_creations(), before + 2);
         // 書き込みなしの COMMIT は成功する。
         txn.commit(&mut session).expect("commit");
         txn.begin(&storage, &session).expect("begin");
@@ -4818,6 +5412,158 @@ mod tests {
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
     }
 
+    /// 印の集合と DDL の状態から、単位の表を使わずに期待値を求める独立の参照モデル。
+    /// 返り値は `Option<(clean, open, acl_reads_writer, copy_persistent_only)>`（`None` は結線しない）。
+    fn wiring_reference(kinds: &[GuardedKind], state: &str) -> Option<(bool, bool, bool, bool)> {
+        use GuardedKind::*;
+        if kinds.is_empty() || kinds.contains(&Function) {
+            return None;
+        }
+        let open = state != "removed";
+        let policy_only = kinds.iter().all(|k| *k == Policy);
+        if !open && !policy_only {
+            return None;
+        }
+        let acl = kinds.iter().any(|k| matches!(k, Privilege | Role | Owner));
+        let usage = kinds.contains(&SchemaUsage);
+        let trig = kinds.contains(&Trigger);
+        Some((state == "clean", open, open && (acl || usage), acl || trig))
+    }
+
+    /// 全 128 の印の集合 × DDL の状態で、結線の有無と能力が参照モデルと一致する。
+    /// `Policy` だけの和は従来どおり、`removed` でも結線する（回帰なし）。
+    #[test]
+    fn guarded_wiring_matches_reference_for_every_set() {
+        let (storage, _guard) = open_test_storage("guarded-wiring-reference");
+        type Dirty = (&'static str, fn(&mut SessionTransaction<'_>));
+        let dirty: [Dirty; 6] = [
+            ("clean", |_| {}),
+            ("relations", |t| {
+                t.mark_ddl_started();
+            }),
+            ("schema_added", |t| t.mark_schema_added()),
+            ("removed", |t| {
+                t.mark_ddl_started();
+                t.mark_ddl_done(true, Vec::new());
+            }),
+            ("dropped", |t| t.mark_ddl_dropped()),
+            ("renamed", |t| t.mark_ddl_renamed()),
+        ];
+        for (name, dirty_fn) in dirty {
+            for bits in 0u8..128 {
+                let (mut txn, _ss) = explicit_txn(&storage);
+                let kinds: Vec<GuardedKind> = ALL_KINDS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| bits >> i & 1 == 1)
+                    .map(|(_, k)| *k)
+                    .collect();
+                for k in &kinds {
+                    txn.mark_ddl_guarded(*k);
+                }
+                dirty_fn(&mut txn);
+                let ctx = format!("{name} {kinds:?}");
+                let got = txn.guarded_wiring();
+                let want = wiring_reference(&kinds, name);
+                assert_eq!(got.is_some(), want.is_some(), "{ctx}");
+                if let (Some(g), Some((clean, open, reads, copy))) = (got, want) {
+                    assert_eq!(g.is_clean(), clean, "{ctx}");
+                    assert_eq!(g.is_open(), open, "{ctx}");
+                    assert_eq!(g.copy_persistent_only(), copy, "{ctx}");
+                    assert_eq!(txn.ddl_acl_writer_wired(), reads, "{ctx}");
+                }
+                if want.is_none() {
+                    assert!(!txn.ddl_acl_writer_wired(), "{ctx}");
+                }
+                let only = |k: fn(GuardedKind) -> bool| {
+                    !kinds.is_empty() && kinds.iter().all(|x| k(*x)) && name == "clean"
+                };
+                assert_eq!(
+                    txn.ddl_schema_usage_only(),
+                    only(|k| k == GuardedKind::SchemaUsage),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    txn.ddl_acl_catalog_only(),
+                    only(|k| matches!(
+                        k,
+                        GuardedKind::Privilege | GuardedKind::Role | GuardedKind::Owner
+                    )),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    txn.ddl_trigger_only(),
+                    only(|k| k == GuardedKind::Trigger),
+                    "{ctx}"
+                );
+            }
+        }
+    }
+
+    /// 名前付きの組が期待どおり開閉する（混在は結線・未結線の `Function` は閉じる）。
+    #[test]
+    fn guarded_wiring_named_combinations() {
+        use GuardedKind::*;
+        let (storage, _guard) = open_test_storage("guarded-wiring-named");
+        let cases: [(&[GuardedKind], bool, bool); 14] = [
+            (&[Privilege], true, true),
+            (&[Policy], true, false),
+            (&[Trigger], true, false),
+            (&[SchemaUsage], true, true),
+            (&[Privilege, Policy], true, true),
+            (&[Trigger, Role], true, true),
+            (&[SchemaUsage, Privilege], true, true),
+            (&[SchemaUsage, Trigger, Policy], true, true),
+            (&[Function], false, false),
+            (&[Privilege, Function], false, false),
+            (&[Policy, Function], false, false),
+            (&[Trigger, Function], false, false),
+            (&[SchemaUsage, Function], false, false),
+            (
+                &[Privilege, Role, Owner, Policy, Trigger, SchemaUsage],
+                true,
+                true,
+            ),
+        ];
+        for (kinds, wired, writer) in cases {
+            let (mut txn, _ss) = explicit_txn(&storage);
+            for k in kinds {
+                txn.mark_ddl_guarded(*k);
+            }
+            assert_eq!(txn.guarded_wiring().is_some(), wired, "{kinds:?}");
+            assert_eq!(txn.ddl_acl_writer_wired(), writer, "{kinds:?}");
+        }
+        // 関数 DDL と同居する混在は閉じる（Policy だけは従来どおり）。
+        for (kind, wired) in [(Policy, true), (Privilege, false), (Trigger, false)] {
+            let (mut txn, _ss) = explicit_txn(&storage);
+            txn.mark_ddl_guarded(kind);
+            txn.mark_function_written("t");
+            assert_eq!(txn.guarded_wiring().is_some(), wired, "{kind:?}");
+        }
+        // `ROLLBACK TO` で後の印を戻すと和も戻る。
+        let (mut txn, mut ss) = explicit_txn(&storage);
+        txn.mark_ddl_guarded(Privilege);
+        txn.savepoint("a", &ss).unwrap();
+        txn.mark_ddl_guarded(Function);
+        assert!(txn.guarded_wiring().is_none());
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        assert!(txn.guarded_wiring().is_some());
+    }
+
+    /// 各単位の kinds は互いに素（単位が高々 1 つに定まる前提）。
+    #[test]
+    fn guarded_unit_kinds_are_disjoint() {
+        for (i, a) in GUARDED_UNITS.iter().enumerate() {
+            for b in GUARDED_UNITS.iter().skip(i + 1) {
+                assert!(!a.kinds().within(b.kinds()), "{a:?} {b:?}");
+                assert_eq!(
+                    a.kinds().union(b.kinds()).0.count_ones(),
+                    a.kinds().0.count_ones() + b.kinds().0.count_ones()
+                );
+            }
+        }
+    }
+
     /// 印は `ActiveTxn` と寿命を共にし、COMMIT・ROLLBACK の後の次の Tx には持ち越されない。
     #[test]
     fn schema_marks_clear_with_the_transaction() {
@@ -4999,5 +5745,128 @@ mod tests {
         assert!(!txn.has_guarded_ddl());
         txn.begin(&storage, &session).unwrap();
         assert!(!txn.has_guarded_ddl());
+    }
+
+    fn section_txn(
+        storage: &crate::storage::Storage,
+        limits: TransactionLimits,
+    ) -> (SessionTransaction<'_>, SessionState) {
+        let mut txn = SessionTransaction::new(limits);
+        let session = SessionState::default();
+        assert!(txn
+            .begin_sync_section(storage, &session, SectionWriterWait::Block)
+            .expect("begin section"));
+        (txn, session)
+    }
+
+    /// 区間 Tx は `Idle` からだけ始まり、writer を保持し、`Message` の範囲では受理しない制御文を受理する。
+    #[test]
+    fn sync_section_begin_commit_and_rollback() {
+        let (storage, _g) = open_test_storage("txn-4321-basic");
+        let (mut txn, mut session) = section_txn(&storage, TransactionLimits::default());
+        assert!(txn.is_sync_section_active() && txn.is_implicit_active());
+        assert!(txn.write_txn().is_some(), "writer is held from the start");
+        // 二重開始は `XX000`（状態は変えない）。
+        let again = txn.begin_sync_section(&storage, &session, SectionWriterWait::Block);
+        assert!(matches!(again, Err(SqlSurfaceError::Internal { .. })));
+        assert!(txn.is_sync_section_active());
+        txn.commit(&mut session).expect("COMMIT in section");
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+
+        // ROLLBACK は区間開始時点のセッションへ戻る。
+        let (mut txn, mut session) = section_txn(&storage, TransactionLimits::default());
+        txn.rollback(&mut session).expect("ROLLBACK in section");
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+        assert!(txn.write_txn().is_none());
+    }
+
+    /// `BEGIN` は writer を保持したまま明示 Tx へ昇格し、`READ ONLY` は昇格後の書き込みを禁じるだけで区間を保つ。
+    #[test]
+    fn sync_section_begin_promotes_keeping_the_writer() {
+        let (storage, _g) = open_test_storage("txn-4321-promote");
+        let (mut txn, session) = section_txn(&storage, TransactionLimits::default());
+        txn.begin_with_modes(&storage, &session, TxnAccessMode::ReadWrite, None)
+            .expect("promote");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
+        assert!(!txn.is_implicit_active() && !txn.is_sync_section_active());
+        assert!(txn.write_txn().is_some(), "writer survives promotion");
+        let mut session = session;
+        txn.commit(&mut session).expect("explicit commit");
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+
+        let (mut txn, session) = section_txn(&storage, TransactionLimits::default());
+        txn.begin_with_modes(&storage, &session, TxnAccessMode::ReadOnly, None)
+            .expect("promote read only");
+        assert_eq!(txn.access_mode(), Some(TxnAccessMode::ReadOnly));
+        assert!(txn.write_txn().is_some());
+    }
+
+    /// `Message` の範囲の暗黙 Tx は従来どおり `BEGIN`・`COMMIT`・`ROLLBACK` を `XX000` で拒否する。
+    #[test]
+    fn message_scope_implicit_still_rejects_control_statements() {
+        let (storage, _g) = open_test_storage("txn-4321-message");
+        let session = SessionState::default();
+        for which in 0..3 {
+            let mut txn = SessionTransaction::new(TransactionLimits::default());
+            let mut s = session.clone();
+            txn.begin_implicit(&storage, &session).expect("implicit");
+            let err = match which {
+                0 => txn
+                    .begin_with_modes(&storage, &session, TxnAccessMode::ReadWrite, None)
+                    .expect_err("begin"),
+                1 => txn.commit(&mut s).expect_err("commit"),
+                _ => txn.rollback(&mut s).expect_err("rollback"),
+            };
+            assert!(matches!(err, SqlSurfaceError::Internal { .. }), "{which}");
+            assert_eq!(txn.status(), TransactionStatus::Idle);
+        }
+    }
+
+    /// 持続時間の上限を過ぎた区間 Tx は `Idle` へ戻り、期限切れの印が 1 回だけ立つ。印は次の開始で下りる。
+    #[test]
+    fn sync_section_expiry_sets_a_one_shot_mark() {
+        let (storage, _g) = open_test_storage("txn-4321-expired");
+        let limits = TransactionLimits {
+            max_duration: Duration::from_millis(1),
+            ..TransactionLimits::default()
+        };
+        let (mut txn, session) = section_txn(&storage, limits);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(txn.release_if_expired());
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+        assert!(txn.write_txn().is_none(), "writer released");
+        assert!(txn.take_implicit_expired());
+        assert!(!txn.take_implicit_expired());
+
+        assert!(txn
+            .begin_sync_section(&storage, &session, SectionWriterWait::Block)
+            .expect("begin"));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(txn.release_if_expired());
+        txn.begin_sync_section(&storage, &session, SectionWriterWait::Block)
+            .expect("begin again");
+        assert!(!txn.take_implicit_expired(), "mark cleared on begin");
+    }
+
+    /// 区間 Tx の `SKIP LOCKED` は他者が writer を保持していれば Tx を作らず、`NOWAIT` は `55P03`。
+    #[test]
+    fn sync_section_honors_row_lock_wait_policies() {
+        let (mut storage, _g) = open_test_storage("txn-4321-wait");
+        storage.set_write_lock_wait(Duration::from_secs(5));
+        let session = SessionState::default();
+        let holder = storage.begin_write_txn().expect("holder");
+        let mut txn = SessionTransaction::new(TransactionLimits::default());
+        assert!(!txn
+            .begin_sync_section(&storage, &session, SectionWriterWait::SkipLocked)
+            .expect("skip locked"));
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+        let err = txn
+            .begin_sync_section(&storage, &session, SectionWriterWait::NoWait)
+            .expect_err("nowait");
+        assert!(matches!(err, SqlSurfaceError::LockNotAvailable));
+        drop(holder);
+        assert!(txn
+            .begin_sync_section(&storage, &session, SectionWriterWait::NoWait)
+            .expect("after release"));
     }
 }

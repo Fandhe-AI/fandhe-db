@@ -231,7 +231,7 @@ fn old_trigger_policy_and_rls_do_not_apply_to_the_recreated_table() {
 
 /// 型には ACL が無い（`GRANT ... ON TYPE` は未対応で `0A000`）。同じ Tx で `DROP TYPE` → `CREATE TYPE` しても、
 /// 引き継ぐ旧 USAGE が存在せず、新しい型は基準の世界と同じ応答で使える。
-// tracked: #3533
+// tracked: #4335
 #[test]
 fn type_has_no_acl_to_inherit_and_recreated_type_matches_the_oracle() {
     let setup = [
@@ -298,34 +298,40 @@ fn recreated_objects_start_fresh_with_absolute_values() {
     assert_eq!(stacked[8], "ok SELECT 0 []");
 }
 
-/// 作り直し（表）の後の、カタログを読む形の `CREATE VIEW`（列別名・`WITH CHECK OPTION`・`OR REPLACE`）は
-/// 固定文言の `0A000` で閉じ、対象の名前の有無・名前に依らず同じ文言（名前を含まない）。素の `CREATE VIEW` は受理する。
+/// 作り直し（表）の後の、カタログを読む形の `CREATE VIEW`（列別名・`WITH CHECK OPTION`・`OR REPLACE`）は受理し、
+/// 同じ DDL を先に確定させた世界と結果・SQLSTATE が一致する（Issue #4334）。作り直し後の本文・別名は旧定義の列を見ない。
 #[test]
-// tracked: #3533
-fn catalog_reading_create_view_after_a_recreate_is_closed_with_a_fixed_message() {
+fn catalog_reading_create_view_after_a_recreate_matches_the_oracle() {
     let ddl = [
         "DROP TABLE t",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
     ];
-    let w = Worlds::new("sql3784-cv", SETUP, &[]);
+    let w = Worlds::new("sql3784-cv", SETUP, &ddl);
     let run = |q: &str| w.stacked_run(&mut ddl_session(), &ddl, &[q]).remove(0);
-    for (existing, fresh) in [
-        (
-            "CREATE VIEW vw (k) AS SELECT id FROM b",
-            "CREATE VIEW fresh (k) AS SELECT id FROM b",
-        ),
-        (
-            "CREATE OR REPLACE VIEW vw AS SELECT id FROM b",
-            "CREATE OR REPLACE VIEW fresh AS SELECT id FROM b",
-        ),
-    ] {
-        let (e, f) = (run(existing), run(fresh));
-        assert!(e.starts_with("0A000"), "{e}");
-        assert_eq!(e, f);
-        assert!(!e.contains("vw") && !e.contains("fresh"), "{e}");
+    let oracle = |q: &str| w.oracle_run(&mut ddl_session(), &[q]).remove(0);
+    let forms = [
+        "CREATE VIEW fresh (k) AS SELECT id FROM b",
+        "CREATE OR REPLACE VIEW fresh AS SELECT id FROM b",
+        "CREATE VIEW fresh2 (k, j) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 (k) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 (k, j, z) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 (k, k) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 AS SELECT id, v FROM t WITH CHECK OPTION",
+        "CREATE OR REPLACE VIEW fresh2 (k) AS SELECT id, v FROM t",
+        "CREATE VIEW fresh2 AS SELECT id FROM t WHERE v > 0 WITH CHECK OPTION",
+        "CREATE VIEW fresh2 (w) AS SELECT w FROM t",
+    ];
+    for q in forms {
+        let (got, want) = (run(q), oracle(q));
+        assert_eq!(got, want, "{q}");
+        assert!(!got.contains("after DDL"), "{q}: {got}");
     }
     assert_eq!(
-        run("CREATE VIEW fresh AS SELECT id FROM b"),
+        run("CREATE VIEW fresh (k) AS SELECT id FROM b"),
+        "ok CreateView"
+    );
+    assert_eq!(
+        run("CREATE VIEW fresh2 (k, j) AS SELECT id, v FROM t"),
         "ok CreateView"
     );
 }
@@ -333,7 +339,7 @@ fn catalog_reading_create_view_after_a_recreate_is_closed_with_a_fixed_message()
 /// `public` の表にはトリガを付けられない（旧トリガが作り直した表で発火する経路が無い）。SCHEMA 配下の表の
 /// 作り直しは従来どおり閉じたまま（固定文言の `0A000`）。
 #[test]
-// tracked: #3533
+// tracked: #4335
 fn triggers_cannot_survive_a_public_recreate() {
     let setup = [
         "CREATE TABLE audit (tg TEXT)",
@@ -362,7 +368,7 @@ fn triggers_cannot_survive_a_public_recreate() {
 }
 
 /// 種類の違う取り直し（残る拒否）の文言は、対象の種類・名前に依らず同じで、名前を含まない。
-// tracked: #3533
+// tracked: #4335
 #[test]
 fn rejected_retake_message_does_not_depend_on_the_target() {
     let w = Worlds::new("sql3784-rej", SETUP, &[]);

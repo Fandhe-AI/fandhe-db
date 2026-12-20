@@ -322,7 +322,7 @@ fn extended_temp_joined_dml_after_ddl_reports_exact_tags_and_rows() {
 
 /// 拒否のまま残る形（永続表との混在・`USING OPERATION_ID`）は `0A000` で Tx を `E` にし、ROLLBACK で `I` に戻る。
 /// 拒否の後も一時表・他テナントの行は変わらない。
-// tracked: #3533
+// tracked: #4341
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn mixed_and_operation_id_forms_stay_rejected_after_ddl() {

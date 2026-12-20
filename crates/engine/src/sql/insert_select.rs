@@ -398,7 +398,7 @@ impl ConversionPlan {
     }
 }
 /// 内側 SELECT の結果行を `BoundInsert` 列へ変換する。省略列は `DEFAULT` を補完し、
-/// `DEFAULT nextval` 系の印は束縛直後に `0A000` で拒否する（COPY と同じ fail-closed）。
+/// `DEFAULT nextval` 系の印は束縛直後に `0A000` で拒否する（fail-closed）。
 /// `rows` の行数は呼び出し元が上限検査済みであることを前提に、確保は `try_reserve_exact` で行う。
 pub(crate) fn rows_to_bound_inserts(
     table_name: &str,

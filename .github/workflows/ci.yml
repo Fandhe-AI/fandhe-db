@@ -98,7 +98,7 @@ jobs:
       # cache の保存は main への push だけにし、PR は restore のみにする
       # （Fandhe-AI/actions#165 の入力）。PR ごとに main と同内容の blob が
       # `refs/pull/<N>/merge` に重複保存され上限 10 GB を圧迫するのを防ぐ
-      # （.claude/rules/github-actions.md「キャッシュ方針」）。本 workflow は push（main）でも走る
+      # （.claude/rules/github-actions-cache.md「キャッシュ方針」）。本 workflow は push（main）でも走る
       cache-save: ${{ github.ref == 'refs/heads/main' }}
       # docs だけ・.claude だけの PR で fmt / clippy / test の step を省く（deny は省かれない）。一覧は上の
       # workflow の env の CHANGED_PATHS_SKIP_GLOBS・CHANGED_PATHS_ALWAYS_RUN_GLOBS と同じにする（with: では env を
@@ -154,6 +154,10 @@ jobs:
       - name: Run test-default-build
         if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
         run: make test-default-build
+      # 公開パッケージ（engine の .crate）が crates.io の上限に近づいていないか（Issue #4109）。新しいジョブ名を足さず本ジョブに置く
+      - name: Run package-size-check
+        if: github.base_ref != 'main' || steps.paths.outputs.run != 'false'
+        run: make package-size-check
 
   # --------------------------------------------------
   # crash-test 系の共有ビルド
@@ -748,7 +752,7 @@ jobs:
   # 増えない）。キーは共有側（Fandhe-AI/actions の rust-base-ci.yml の test ジョブの Restore cargo cache）の形式
   # `<cache-key-prefix>-<OS>-test-v5-<rustc の release>-<commit-hash 先頭 12 桁>-<hashFiles('Cargo.lock')>` を
   # 写したもの。共有側が形式（`v5` の bump など）を変えると cache miss になり、従来どおり cold ビルドするだけで
-  # 検査の中身は変わらない（miss は警告で知らせる。.claude/rules/github-actions.md「キャッシュ方針」）。
+  # 検査の中身は変わらない（miss は警告で知らせる。.claude/rules/github-actions-cache.md「キャッシュ方針」）。
   #
   # 分割: 1 段目のテストの実行が約 11 分あり、CI のクリティカルパスだったため、engine の結合テストの target 単位で
   # 2 つの shard（matrix）に分けて並列に流す（`make change-log-oracle-shard SHARD=<n>`。和は `make change-log-oracle`
@@ -866,7 +870,7 @@ jobs:
   # cargo キャッシュ: `change-log-oracle-shard` と同じく、rust-ci が main の push で保存したキャッシュを restore だけする
   # （test の shard は test のキー、clippy の shard は clippy のキー。保存しない）。キーの形式は共有側
   # （Fandhe-AI/actions の rust-base-ci.yml の Restore cargo cache）を写したもので、形式が変わると cache miss で
-  # cold ビルドになるだけで検査は変わらない（miss は警告で知らせる。.claude/rules/github-actions.md「キャッシュ方針」）。
+  # cold ビルドになるだけで検査は変わらない（miss は警告で知らせる。.claude/rules/github-actions-cache.md「キャッシュ方針」）。
   test-bundles-shard:
     name: test-bundles (${{ matrix.shard }})
     runs-on: ubuntu-latest

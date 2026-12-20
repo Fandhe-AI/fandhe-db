@@ -448,7 +448,7 @@ fn returning_with_operation_id_commits_ledger_and_rejects_resend() {
 
 /// 未対応の形は fail-closed（副作用ゼロ）: サブクエリ・項目なし・曖昧な列・不正な修飾・句順の誤り。
 // 受理しない RETURNING の形の拒否
-// tracked: #3534
+// intentional: docs/design/sql-returning.md
 #[test]
 fn unsupported_returning_forms_fail_closed_without_side_effects() {
     let (core, _g) = new_core("sql53-ret-reject");

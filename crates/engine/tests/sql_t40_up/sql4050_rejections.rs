@@ -13,9 +13,6 @@ use crate::sql3743_common::{auto, operator, owner, run, shown, world, World};
 use crate::sql4048_common::DDL;
 
 /// ビューを読む形の固定文言（DDL を積んだ Tx）。
-const VIEW_MSG: &str = "not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
-/// 部分クエリを元にする `MERGE` の固定文言（DDL を積んだ Tx）。
-const SUBQUERY_MSG: &str = "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 /// `UPDATE ... FROM`・`DELETE ... USING` の元が matview のときの固定文言（autocommit でも同じ）。
 const MV_JOIN_MSG: &str = "feature not supported: UPDATE ... FROM / DELETE ... USING supports only simple views without column aliases as the FROM / USING relation";
 /// `MERGE` の元が matview のときの固定文言（autocommit でも同じ）。
@@ -24,8 +21,6 @@ const MV_MERGE_MSG: &str =
 /// matview を読む `EXPLAIN` の文言（`42601`。autocommit でも同じ。DDL を積んだ Tx に固有の拒否ではない）。
 const MV_EXPLAIN_MSG: &str =
     "unsupported SQL syntax: EXPLAIN is not supported for a view with an aggregate/LIMIT body";
-/// guarded の Tx の固定文言。
-const GUARDED_MSG: &str = "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
 
 /// 列の書き方（`ANALYZE` と VERBOSE の併用は autocommit でも拒否される形のため入れない）。
 const PREFIXES: [&str; 4] = [
@@ -156,25 +151,11 @@ fn owner_alice() -> SessionState {
     owner("alice")
 }
 
-/// ビューを入力にする形（具体化 CTE・再帰 CTE・`UPDATE ... FROM`・`DELETE ... USING`）は、形ごとに固定文言の `0A000`
-/// （具体化 CTE・再帰 CTE は #3533、`UPDATE ... FROM`・`DELETE ... USING` も #3533）。CTE を入力にする JOIN の
-/// ビュー入力は autocommit と同じ `42601`。素の SELECT は受理する（受理表は `sql4050_acceptance`）。
-// tracked: #3533
+/// CTE を入力にする JOIN のビュー入力は autocommit と同じ `42601`（DDL を積んだ Tx に固有の拒否ではない）。ビューを入力にする
+/// 具体化 CTE・再帰 CTE・`UPDATE ... FROM`・`DELETE ... USING` は Issue #4332 で受理に変えた（`sql4332_txn_explain_view_forms`）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
-fn view_forms_stay_fixed_0a000_per_form() {
-    let forms = [
-        ("cte-materialized", "WITH c AS (SELECT id FROM vw) SELECT id FROM c"),
-        (
-            "cte-recursive",
-            "WITH RECURSIVE r(x) AS (SELECT id FROM vt UNION ALL SELECT x + 10 FROM r WHERE x < 30) SELECT x FROM r",
-        ),
-        (
-            "update-from",
-            "UPDATE t SET body = vw.body FROM vw WHERE t.id = vw.id",
-        ),
-        ("delete-using", "DELETE FROM t USING vw WHERE t.id = vw.id"),
-    ];
-    assert_fixed(&forms, DDL, operator_alice, "0A000", VIEW_MSG);
+fn view_join_input_stays_42601() {
     assert_fixed(
         &[(
             "cte-join",
@@ -221,47 +202,10 @@ fn matview_forms_stay_fixed_per_form() {
     );
 }
 
-/// `MERGE` の対象・元がビュー・部分クエリの形は、固定文言の `0A000`（部分クエリの元・ビューとも #3533）。
-// tracked: #3533
+/// 結線済みの guarded の混在の Tx は、結合 DML・`MERGE` を含む EXPLAIN の全形を受理し、
+/// 結果は同じ DDL を先に確定させた世界（オラクル）と一致する（Issue #4345・#4346）。
 #[test]
-fn merge_with_view_target_or_source_stays_fixed_0a000() {
-    assert_fixed(
-        &[
-            (
-                "merge-view-target",
-                "MERGE INTO vw USING u ON vw.id = u.id WHEN MATCHED THEN DELETE",
-            ),
-            (
-                "merge-view-source",
-                "MERGE INTO t USING vw ON t.id = vw.id WHEN MATCHED THEN DELETE",
-            ),
-            (
-                "merge-subquery-over-view",
-                "MERGE INTO t USING (SELECT id, body FROM vw) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
-            ),
-        ],
-        DDL,
-        operator_alice,
-        "0A000",
-        VIEW_MSG,
-    );
-    assert_fixed(
-        &[(
-            "merge-subquery-source",
-            "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
-        )],
-        DDL,
-        operator_alice,
-        "0A000",
-        SUBQUERY_MSG,
-    );
-}
-
-/// 未結線の guarded（権限は Issue #4151 で受理に変わった）の Tx は、受理側の形（結合形・`MERGE`・CTE・素の SELECT・述語形）の全部を、DDL の種類によらず 1 つの固定文言の
-/// `0A000` で拒否する。
-// tracked: #3533
-#[test]
-fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
+fn guarded_tx_explain_forms_match_the_oracle() {
     let forms = [
         ("update-from", "UPDATE t SET body = u.body FROM u WHERE t.id = u.id"),
         ("delete-using", "DELETE FROM t USING u WHERE t.id = u.id"),
@@ -297,12 +241,13 @@ fn guarded_tx_rejects_every_explain_form_with_one_fixed_text() {
                     let sql = format!("{p}{body}");
                     let (c, m, st) = answer(&w, owner_alice(), ddl, &sql);
                     let what = format!("{ddl} / {name} [{p}] rows={alice_rows} others={others}");
-                    assert_eq!(
-                        (c.as_str(), m.as_str(), st.as_str()),
-                        ("0A000", GUARDED_MSG, "Failed"),
-                        "{what}"
-                    );
-                    assert_no_names(&m, &what);
+                    let wo = guarded_world(alice_rows, others);
+                    let mut o = owner_alice();
+                    for d in ddl.split(" ;; ") {
+                        auto(&wo, "alice", &mut o, d);
+                    }
+                    let want = answer(&wo, owner_alice(), "SHOW statement_timeout", &sql);
+                    assert_eq!((c, m, st), want, "{what}");
                 }
             }
         }

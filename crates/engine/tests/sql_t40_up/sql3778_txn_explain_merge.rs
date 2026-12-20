@@ -339,35 +339,13 @@ fn savepoint_rollback_and_restack() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3533
+// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
     let cases: Vec<Row> = vec![
-        // tracked: #3533
-        (
-            "view-target",
-            &["CREATE VIEW vw AS SELECT id, body FROM t"],
-            ADD_EXTRA,
-            "EXPLAIN MERGE INTO vw USING u ON vw.id = u.id WHEN MATCHED THEN DELETE".to_string(),
-        ),
-        // tracked: #3533
-        (
-            "view-source",
-            &["CREATE VIEW vw AS SELECT id, body FROM u"],
-            ADD_EXTRA,
-            "EXPLAIN MERGE INTO t USING vw ON t.id = vw.id WHEN MATCHED THEN DELETE".to_string(),
-        ),
-        // tracked: #3533
-        (
-            "subquery-source",
-            &[],
-            ADD_EXTRA,
-            "EXPLAIN MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE"
-                .to_string(),
-        ),
-        // tracked: #3533
+        // tracked: #4335
         (
             "removed",
             &["CREATE SEQUENCE q"],
@@ -375,9 +353,19 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             format!("EXPLAIN {M_DEL}"),
         ),
         // intentional: docs/design/explicit-transaction.md
-        ("schema-changed", &[], "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)", format!("EXPLAIN {M_DEL}")),
-        // tracked: #3533
-        ("guarded", &[], "CREATE ROLE rx", format!("EXPLAIN {M_DEL}")),
+        (
+            "schema-changed",
+            &[],
+            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
+            format!("EXPLAIN {M_DEL}"),
+        ),
+        // tracked: #4335
+        (
+            "guarded-removed",
+            &[],
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t ;; CREATE ROLE rx",
+            format!("EXPLAIN {M_DEL}"),
+        ),
     ];
     for (label, setup, ddl, sql) in cases {
         let run = |seed_rows: bool| {

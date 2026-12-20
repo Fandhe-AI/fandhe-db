@@ -105,7 +105,8 @@
   値の表現は既存の型付きセル（`sql::exec::Cell`＋`catalog::ColumnType`）の再利用を推奨し、
   最終判断は #2225
 - `%TYPE`・`%ROWTYPE`・`RECORD` は呼び出し時に表のカタログから解決する。対応は既存
-  `ColumnType` の集合に限り、それ以外（多相型など）は `0A000`
+  `ColumnType` の集合に限り、それ以外（多相型など）は `0A000`。参照先の表の SELECT 権限は要求せず（PG17 と同じ）、
+  修飾名のときだけ SCHEMA の USAGE を要求する（`42501`。「Issue #3630 追記」）
 
 ### D5. 実行モデル: 同一 Tx・同一 RLS・書き込み経路の事前決定
 
@@ -541,8 +542,23 @@ SQL 構文解析器は列の存在を束縛段（実行時）まで確かめな�
 他テナントの SCHEMA の同名の表は使わない）。読み取りの失敗・中断は伝播する。
 検査結果は文・式・`search_path` の世代ごとにキャッシュし、ループで繰り返さない。
 
+#### Issue #3636 追記: 式の最上位の `FROM`
+
+- 式（代入の右辺・`RAISE` の引数・`DECLARE` の既定値・条件式）は実行時に `SELECT <式>` として評価される。
+  検査は式のトークン列へ `SELECT` を前置した形で走査し、`v := 1 FROM t WHERE n >= m` の最上位の `FROM` の表も
+  関係位置として拾う（`relation_positions` 本体は変えない。`EXTRACT(.. FROM ..)`・`IS DISTINCT FROM` は拾わない）
+- 修正前は、この形で衝突があっても `42702` にならず、変数の値で置換して成功していた（所有者相当のセッションで再現）
+- 権限の順序: 付与ゼロの主体（表単位・列単位とも付与なし）には衝突を判定せず、変数を値で置換して実行し、
+  文の権限ゲートが `42501` を返す。付与を 1 つでも持つ主体は `42702`（#4293 で列単位の規則から付与ゼロの閾値へ統一。
+  「Issue #3637 追記」参照）。衝突の有無で SQLSTATE・文言・行数が変わらず、列名の存在を付与ゼロの主体へ漏らさない（security.md P0）。
+  評価の前に判定するので、短絡で評価されない枝や `LIMIT`・`ORDER BY` の値に依存する解析エラーを新しく誘発しない
+- PostgreSQL 17 は名前解決の段で権限に関わらず `42702` を返す見込みで、権限のない主体への挙動が意図的に異なる
+  （PG17 との直接比較は未検証）。権限が後で付与されると、スキップしていた式は `42702` になる
+- 括弧付きの副問い合わせ・埋め込み SQL も同じ付与ゼロの規則（#4293）
+
 ### 既知の差（security.md P0 の優先。後続で縮められる）
 
+- `42702` と権限ゲートの順序は「Issue #3637 追記」参照
 - 条件式の `AND`／`OR`／`NOT`／`BETWEEN`／`IN (リスト)` は Issue #2880 で受理した（末尾の「Issue #2880 追記」節）。
   複合条件の中の `IN (SELECT ..)`・`BETWEEN SYMMETRIC`・`LIKE`・`IS DISTINCT FROM` は `0A000`
 - `42702` の検査は永続の表だけが対象。CTE・導出表・ビュー・一時表の列と変数名の衝突は検出しない
@@ -550,7 +566,7 @@ SQL 構文解析器は列の存在を束縛段（実行時）まで確かめな�
   （文が `42P01`）も、public の同名の表の列では判定しない
 - `x%TYPE`（変数の型を引く形）は `0A000`。`表.列%TYPE`・`スキーマ.表.列%TYPE`・`表%ROWTYPE` は呼び出し
   テナントの SCHEMA 解決器で解く。表が無い場合も他テナントの SCHEMA の表の場合も、区別のない同じ
-  `42P01`（列が無ければ `42703`）
+  `42P01`（列が無ければ `42703`）。USAGE の無い自テナントの修飾名は表の有無より先に `42501`
 - 真偽値・NULL・文字列の変数が、リテラルを受理しない位置（例: 真偽値を `SELECT` の項目の算術式の中）に
   来る場合は、許可リストの拒否（`42703`／`42601`）がそのまま返る。日付・時刻の変数は `CAST` が受理される
   位置でだけ使える。テキスト変数は文字列リテラルとして置換するため、PostgreSQL が型付きパラメータとして
@@ -1024,7 +1040,8 @@ Issue #2228 の内部 API（`invoke_trigger_function_in_txn`）は両方を要�
 | `INSERT ... VALUES`（単一行・複数行） | 実行。SQL `INSERT` と同じ束縛・実行関数を通す。行数・バッチの上限は通常と同じ。入れ子の発火には束縛済みの通過証を引き継ぐ（深さ上限 `54001`） |
 | `UPDATE`（単一行 `id` 指定形・述語形） | 実行（Issue #3186。下の「Issue #3186 追記」） |
 | `DELETE`・表を読む `SELECT`（`SELECT INTO`・`PERFORM`・`FOR` を含む） | 実行（「Issue #3187 追記」） |
-| `INSERT` の `ON CONFLICT`・`RETURNING`・`INSERT ... SELECT`・ビュー・データ変更 CTE・SCHEMA 修飾の書き込み先・一時表への振り分け | `0A000`（許可リストに無い形。既知の差） |
+| 自動更新可能なビューへの `INSERT`・`UPDATE`・`DELETE` | 実行（Issue #4228。「Issue #4228 追記」） |
+| `INSERT` の `ON CONFLICT`・`RETURNING`・`INSERT ... SELECT`・データ変更 CTE・SCHEMA 修飾の書き込み先・一時表への振り分け | `0A000`（許可リストに無い形。既知の差） |
 
 ### 台帳（D10）
 
@@ -1041,7 +1058,7 @@ Issue #2228 の内部 API（`invoke_trigger_function_in_txn`）は両方を要�
 ### 既知の差・対象外
 
 - `UPDATE` は #3186、`DELETE`・表を読む `SELECT` は #3187 で対応済み
-- 一時表・SCHEMA 修飾の書き込み先・`ON CONFLICT`・`RETURNING`・`INSERT ... SELECT`・ビュー:
+- 一時表・SCHEMA 修飾の書き込み先・`ON CONFLICT`・`RETURNING`・`INSERT ... SELECT`（ビューは #4228 で対応済み）:
   本 Issue では `0A000`（本体からのルーチン呼び出しは上記のとおり `42883`）（受け皿の Issue は無い。要対応事項）
 - 書き込み後の `EXCEPTION` 捕捉は `0A000`（上記）
 - 構文解析は確定済みのカタログで行う。同じ Tx 内で作ったばかりの表を本体が参照すると、解析段で不在になる（fail-closed）
@@ -1078,7 +1095,7 @@ Issue #3184 節の「#3185 の担当」はこれで解消した。
 - 入れ子の発火には束縛済みの通過証を引き継ぐ（深さ上限 `54001`）。書き込み前に `write_attempts` を数え、
   書き込み後の `EXCEPTION` 捕捉は `0A000` のまま
 - 固定の `0A000` で拒否する形: `RETURNING`・WHERE 内のサブクエリ（#3187 は DELETE のみ対応。UPDATE への拡張は受け皿の Issue なし。要対応事項）・`UPDATE ... FROM`・
-  ビュー・一時表・データ変更 CTE・SCHEMA 修飾の書き込み先（内部キー）・`USING OPERATION_ID`／`PARTITIONED`
+  一時表・データ変更 CTE・SCHEMA 修飾の書き込み先（内部キー）・`USING OPERATION_ID`／`PARTITIONED`
 
 ### 自己変更の衝突（D6）の安全弁
 
@@ -1093,7 +1110,7 @@ AFTER STATEMENT からの同表 `UPDATE` は許す。入れ子（BEFORE UPDATE O
 
 ### 既知の差・対象外（#3186）
 
-- 本体の `UPDATE ... RETURNING`・`UPDATE ... FROM`・ビュー・一時表・SCHEMA 修飾の書き込み先は `0A000`（受け皿の Issue は無い）
+- 本体の `UPDATE ... RETURNING`・`UPDATE ... FROM`・一時表・SCHEMA 修飾の書き込み先は `0A000`（受け皿の Issue は無い）
 - SCHEMA 修飾の書き込み先は、関数定義時の埋め込み SQL の検証で拒否される場合がある（実行時の拒否は多重防御）
 - 一時表を持つ発火元セッションからの本体 `UPDATE` の `0A000` 固定テストは未整備（解析段で一時表の経路に振り分けられ、許可リストに無い）
 - wire・psql 経由の E2E は #3185、RLS・台帳・crash の網羅的な再検証は #3188 で実施済み（[trigger-ledger-consistency.md](trigger-ledger-consistency.md)）
@@ -1107,7 +1124,7 @@ AFTER STATEMENT からの同表 `UPDATE` は許す。入れ子（BEFORE UPDATE O
 | -- | ---- |
 | `DELETE`（単一行 `WHERE id = n`・述語形。`WHERE` のサブクエリを含む） | 実行。SQL `DELETE` と同じ束縛・実行関数を通す。台帳は記録せず（D10）、影響行数・走査行数の上限は通常と同じ。対象表の DELETE トリガは入れ子で発火し、深さ上限 `54001`。実行前に書き込みの試行を数える（`EXCEPTION` の fail-open 防止） |
 | 表を読む `SELECT`（`Select`〔`USING PLAN` なし〕・集計・広域取得・JOIN・集合演算。単純なビューは解析段で基表へ展開される） | 実行。外側の write txn が読み取り源なので、同じ文の先の行・同じ Tx の先の文の未 commit の変更が見える。RLS・束縛・上限は通常の読み取りと同じ実行本体を共有する（キャッシュは使わない） |
-| `DELETE ... RETURNING`・`DELETE ... USING`・データ変更 CTE・ビューへの `DELETE`・一時表・SCHEMA 修飾の対象・`USING PLAN` 付き `SELECT`・評価後射影形ビュー・`EXPLAIN` 等 | `0A000`（許可リストに無い形。`FOR UPDATE`・`USING PLAN` 付きの `SELECT` は `CREATE FUNCTION` の時点でも拒否される） |
+| `DELETE ... RETURNING`・`DELETE ... USING`・データ変更 CTE・一時表・SCHEMA 修飾の対象・`USING PLAN` 付き `SELECT`・評価後射影形ビュー・`EXPLAIN` 等 | `0A000`（許可リストに無い形。`FOR UPDATE`・`USING PLAN` 付きの `SELECT` は `CREATE FUNCTION` の時点でも拒否される） |
 
 テナント境界: `DELETE` の行キーは常に呼び出しテナントの `PolicyContext` から作られ、`SELECT` も `ctx` 付きの共通実行本体を通るため、
 他テナントの行は読めず消せない。権限は派生セッション（発火元の主体の写し）のロールで判定され（`42501`）、広がらない。
@@ -1124,7 +1141,7 @@ BEFORE STATEMENT・ループ後の AFTER ROW・AFTER STATEMENT・別表への `D
 ### 既知の差・対象外（Issue #3187）
 
 - 同じ表の行ループ中の本体 `DELETE` は `0A000`（BEFORE INSERT で同じ表の既存行を消す「置換」パターンを含む）
-- `DELETE ... RETURNING`・`USING`・ビュー・データ変更 CTE・一時表・SCHEMA 修飾の対象のトリガ本体での対応（受け皿の Issue は無い。要対応事項）
+- `DELETE ... RETURNING`・`USING`・データ変更 CTE・一時表・SCHEMA 修飾の対象のトリガ本体での対応（受け皿の Issue は無い。要対応事項）
 - 本体 `UPDATE` は #3186、wire 経由の E2E は #3185、RLS・台帳・crash の網羅的な再検証は #3188 で実施済み（[trigger-ledger-consistency.md](trigger-ledger-consistency.md)）
 
 ## Issue #3190 追記（行トリガの `WHEN` の評価経路）
@@ -1135,3 +1152,175 @@ TABLE-45・SQL-68 ポインタ。`CREATE TRIGGER ... WHEN (<条件>)` の評価�
 `run_trigger_with_handle` を `may_write: false` で呼ぶ。`TriggerOutcome::Proceed` が TRUE、`Skip` が
 FALSE・NULL。三値論理・数値の規則・NEW／OLD の束縛は通常のトリガ本体と同一。条件の形は条件式の節
 （`IF`・`WHILE` と同じ）に従い、`IS DISTINCT FROM` など評価できない形は発火時に `0A000`。
+
+## Issue #4228 追記（トリガ本体のビュー書き込み。TABLE-43・TABLE-45・SQL-68・SQL-80・RLS-10 ポインタ）
+
+自動更新可能なビューへの `INSERT`・`UPDATE`・`DELETE` を本体で受理する。影響行数・基表の行・外側の文のコマンドタグは
+ビューへの直接の文と同じ。autocommit と明示 Tx（DDL の前後・COMMIT・ROLLBACK）で同じ結果になる。
+
+### 経路（D1）
+
+- `run_tokens_trigger` に `ViewInsert`／`ViewUpdate`／`ViewDelete` の腕を足し、書き込みの試行を数えてから
+  `execute_trigger_view_*` へ流す。
+- 書き換えと指紋は `run_view_write`（セッション経路と同じ枠。writer 指定で試行 1 回）が担い、書き換え後の基表形を
+  既存の `execute_trigger_insert`／`update`／`delete` へ渡す。窓口の記録（遅延 FK）・台帳 D10・`#` の拒否・
+  `RETURNING`／`ON CONFLICT` の拒否・D6 の行ループガード・入れ子の発火は、基表名に対して既存の関数がそのまま担う。
+- `WITH CHECK OPTION` の述語と指紋照合は `run_view_write` が張る `ViewWriteScope` が窓口の書き込みへ運ぶ。
+- 採らなかった案: (a) セッション用の `execute_view_*` を直接呼ぶ（窓口の記録・D10・本体ガードを迂回する）、
+  (b) `ViewWriteScope` を張らずに基表の関数へ渡す（`WITH CHECK OPTION` を黙って外す fail-open）。
+
+### 閉じる形（D2）
+
+| 形 | 扱い |
+| -- | ---- |
+| 自動更新できないビュー・`WITH CHECK OPTION` 違反・述語のサブクエリ・`id` 以外の NOT NULL 違反 | ビューへの直接の文と同じコード（`55000`・`44000`・`42601`・`23502`）。外側の文ごと取り消される |
+| INSTEAD OF トリガを持つビュー | 固定文言の `0A000`（入れ子の INSTEAD OF の発火は未対応。受け皿の Issue は起票せず、対応しない。理由: 本体が参照できるビューは `public` のものだけで、`public` の表・ビューへはトリガを作れないため実際には到達しない。多重防御として判定を残す） |
+| SCHEMA 修飾のビュー・SCHEMA 配下の基表 | `0A000`（本体の既存規則。定義時の検証で拒否される場合がある） |
+| `RETURNING`・`ON CONFLICT`・疑似列 `id` の省略・`USING OPERATION_ID`・`PARTITIONED` | `0A000` |
+| 基表の BEFORE／AFTER トリガ | 発火する（通過証を引き継ぐ。深さ上限 `54001`） |
+
+### DDL を積んだ Tx（D3）
+
+- 本体の解析は重ね見の区間を開かず確定済みカタログを読むため、セッション経路の検査済みの印を持てない。代わりに、重ね見の
+  `Overlay.body_view_writes` に「この Tx の状態で本体のビュー書き込みを受理してよいか」を文の入口で記録する。
+- 規則は、名前を消す DDL（`removed`）・SCHEMA の DDL・SCHEMA 配下の関係の DROP・保護対象 DDL の印のどれも無い
+  ときだけ真。セッション経路が受理する状態より狭い側に固定する（fail-closed）。偽のとき本体のビュー書き込みは
+  `this statement is not supported after DDL inside a transaction block yet` の `0A000`。
+- 重ね見を張る入口は簡易クエリの通常の文だけが真にしうる。拡張クエリ・COPY の確定などの入口は偽（閉じる側）。
+  重ね見が無い（autocommit・DDL なしの Tx）ときは制約なし。
+- 本体の基表書き込み（`PathSnap::Writer`）も同じ重ね見に立つ。
+
+### 権限・テナント（D4）
+
+- 権限は派生セッションのロール（発火元の写し）で、解析段のゲートがビューに対するビットを判定する（セッション経路と
+  同じ主体・同じビット）。`SECURITY DEFINER` は従来どおり `0A000`。
+- INSTEAD OF の判定・ビュー定義・基表スキーマは呼び出しテナントの scope と同じ write txn から引く。新しい固定文言は
+  ビュー名・基表名・他テナントの情報を含めない。
+
+### 既知の差
+
+- 同じ Tx で作ったビューは、本体の解析が確定済みカタログを見るため `42P01` になる（閉じる側）。
+- 本体の単独形の `nextval`・`setval`・`lastval` は受理済み（#3763。下の追記）。
+
+### Issue #3763 追記: 本体の nextval・setval
+
+- 経路: `x := nextval(..)`・`SELECT nextval(..) INTO x`・`PERFORM nextval/setval(..)` はトップレベルと同じ `sql::sequence_fn::execute_in_txn` を通る。関数・`DO` は `classify` が書き込みとして受理し、トリガ関数は `TriggerWriteHandle::run_sequence_write` 経由で外側の write txn へ書く。
+- 永続化: 窓口が「採番状態を書いた」印を持ち、外側の文の write txn の確定判定は「表を書いた、または採番状態を書いた」で決める（遅延 FK の対象は表名の集合のまま）。INSTEAD OF の本体も同じ印を返す。
+- 受理済み（#4211）: VOLATILE 関数の本体の式位置（`x := nextval('s') + 1` 等）と `currval` は SELECT と同じ畳み込みで受理する（`sequence-namespace-and-ledger.md`「Issue #4211 実装記録」）。
+- 受理済み（#4363）: 整数型（smallint・integer・bigint）の変数を値に使う `setval`（第 3 引数の boolean 変数を含む）。numeric・浮動小数・text の変数は PG と同じ `42883`、NULL 変数と式引数は `0A000`（`tracked: #4363`）。
+- 閉じたまま: `IMMUTABLE`／`STABLE` 関数（書き込み扱い。PG は STABLE でも許す既知の差）、`Ledgered` 構成（`23502`。式位置の `nextval` も単独形と同じく書き込みとして実行前に拒否し、`currval` は対象外。トップレベルの `SELECT` は operation_id を付けられず従来から単独形・式位置とも受理）、トリガ本体の `EXCEPTION` による捕捉（`0A000`）、DDL 済みで閉じる状態の Tx のトリガ本体（`0A000`）。
+- PG17 の実機照合: 未実施（未検証）。
+
+## Issue #3630 追記（`%TYPE`・`%ROWTYPE` の権限。SQL-68・SQL-40・RLS-12 ポインタ）
+
+### 契約
+
+- 参照先の表・列の SELECT 権限は検査しない。型（列名・列型）だけを引き、行は読まない。
+- 修飾名（`スキーマ.表.列%TYPE`・`スキーマ.表%ROWTYPE`）は SCHEMA の USAGE を検査し、無ければ `42501`。表の有無（`42P01`）より先に判定する。
+- 宣言が通っても、本体で表を読む文は通常どおり SELECT 権限で拒否される。
+- 他テナントの実在する SCHEMA の表・存在しない SCHEMA・存在しない表は、束縛ロールでも未束縛でも同じ `42P01`・同じ固定文言。束縛ロールの USAGE の拒否は自テナントの SCHEMA にだけ起き、他テナントの SCHEMA の存在を `42501` で漏らさない。素の `SELECT` は `3F000` だが、この経路は `42P01` に寄せる。
+
+### 根拠（PG17）
+
+- `pl_comp.c` の `plpgsql_parse_cwordtype`・`plpgsql_parse_cwordrowtype` は `RangeVarGetRelid` で関係を解決し、表の ACL 検査（`pg_class_aclcheck` 等）を呼ばない。
+- `namespace.c` の `RangeVarGetRelidExtended` は修飾名のとき `LookupExplicitNamespace`（`object_aclcheck` の `ACL_USAGE`）を呼ぶ。
+- 単語 1 つの `%ROWTYPE` は `plpgsql_parse_wordrowtype` → `RelnameGetRelid`（search_path）。
+- SQL 水準の `%TYPE` の `parse_type.c` の `LookupTypeNameExtended` も表の権限を見ない（補足）。
+- 実機照合: 未実施（未検証）。
+
+実装位置は `core::plpgsql_host` の `typed_relation_schema`・`resolve_type`。`42501` 以外はすべて `42P01` へ写す（fail-closed）。
+
+### 既知の差
+
+- 裸の `表%ROWTYPE`・`表.列%TYPE` は `search_path` 上の自テナントの SCHEMA を引かない（`public` の表だけを引く）。PG17 は USAGE のある SCHEMA の表を引く。USAGE の有無によらず `42P01` で、権限の緩みではない。固定は下のテスト。本 Issue の対象外（挙動の変更をしない）で、fail-closed 側の差のため現状は対応しない。広げる場合は別 Issue で扱う（Issue 起票はオーナー承認後）。
+
+### テスト
+
+`crates/engine/src/core/plpgsql_type_privilege_tests.rs`（束縛・非 DDL のロールで実行）。
+
+| テスト | 固定する性質 |
+| ------ | ------------ |
+| `percent_type_and_rowtype_do_not_require_table_select` | SELECT 権限が無くても宣言が通り、本体の読み取りは `42501` |
+| `qualified_percent_type_requires_schema_usage` | 修飾名は USAGE が無ければ表の有無より先に `42501`。付与・取り消しで切り替わる |
+| `bare_percent_rowtype_does_not_resolve_through_tenant_schema_on_search_path` | 裸の名前の既知の差 |
+| `percent_type_on_other_tenant_schema_is_indistinguishable_from_missing` | 他テナント・不在の区別が `42P01`・同文言 |
+
+- 対象外: 挙動の変更。明示 Tx は範囲外で、autocommit の `DO` のみ固定。
+
+## Issue #3637 追記（変数と列の衝突 `42702` と権限ゲートの順序。SQL-68・RLS-10 のポインタ）
+
+ステータス: **承認済み（Accepted。オーナー判断 2026-12-13）**。推奨案 (B) を採り、#3636 の列単位の規則は付与ゼロの閾値へ統一する。production 実装済み（#4293）。再現結果の表は実装後の期待値。
+
+### 現状と再現結果
+
+変数と列の衝突検査（`CorePlHost::check_conflicts`）は、式・条件・埋め込み SQL の評価で、文の権限ゲートより先に走る。
+参照先の表に付与を持たないロールでも、変数名が実在列と一致するかが SQLSTATE の差（`42702` と `42501`）で分かる。
+最上位の SQL は、付与が 1 つも無ければ列の解決によらず `42501`（`column-level-privilege.md` の C5）で、PL/pgSQL の経路だけが食い違う。
+再現テストは `crates/engine/tests/sql_t40_up/sql3637_plpgsql_conflict_privilege_order.rs`（実装後の期待値の固定）。
+
+| 経路・形 | 付与なし | 列単位 `SELECT (n)` | 表単位 `SELECT`（陽性対照） |
+| -------- | -------- | ------------------- | --------------------------- |
+| `DO`・埋め込み SQL、変数 = 実在列 `m` | `42501` | `42702` | `42702` |
+| 同、変数 = 別名 `zz` | `42501`（`m` と同一） | 成功 | 成功 |
+| ルーチン呼び出し（`SELECT s.f()`）の本体 | `DO` と同じ | 同じ | 同じ |
+| トリガ本体（`m`／`zz`） | `42501`／`42501`（同一） | `42702`／成功 | `42702`／成功 |
+| 評価されない枝（`true OR (SELECT ..)`） | `m`・`zz` とも成功 | 未検証 | 未検証 |
+| 最上位 `SELECT m／zz FROM docs`（基線） | どちらも同一の `42501` | `m` は `42501`、`zz` は `42703`（C5(c)） | 未検証 |
+
+- 式の括弧付き副問い合わせ（`x := (SELECT ..)`）は、この表層では埋め込み SQL の構文として受理されず `42601`、条件内の副問い合わせは評価すると条件形の制限で拒否される。そのため再現は埋め込み SQL と、評価されない枝の副問い合わせで固定した。
+- 付与なしの列は修正前は `m` が `42702`・`zz` が `42501`（短絡の形は `m` だけ `42702`）で、これが #3637 の再現だった。
+
+### 候補の比較
+
+Issue #3594 の試行で分かった制約: (1) 評価時の葉ごとのゲートに任せると、短絡で評価されない副問い合わせの衝突がゲートより先に出る、(2) 式全体を先にゲートへ通すと、評価されない枝の値に依存する解析エラーで成功していたコードが失敗する、(3) 値依存のエラーを先行ゲートで無視すると、式全体の衝突の印が別のオペランドの評価時に `42702` として出る。
+
+| 候補 | 制約 1〜3 | C5 との整合 | 規模 |
+| ---- | --------- | ----------- | ---- |
+| (A) 衝突を参照先ごとに持ち、その参照の評価時にゲートの後で返す | すべて避けられる | 整合 | 葉の評価・条件の分割・埋め込み SQL の実行へ印を運ぶ改修が広く、2h 粒度に収まらない |
+| (B) 権限の無い参照では衝突を判定しない（**推奨**） | すべて避けられる（事前ゲートを持たない） | 整合（付与ゼロは `42501`） | `check_conflicts_uncached` の判定の追加が中心 |
+| (C) PG17 と同じ差として受容 | 該当なし | 付与ゼロの開示を確定させ、C5 と食い違う | 実装なし |
+
+(C) は、`%TYPE` の解決が SELECT 権限を要求しない経路（#3630）で同じ情報が得られることを根拠にしうるが、承認なしでは確定しない。
+
+### 推奨案 (B) の判定規則
+
+- 参照先の表 R について、主体が R への付与を 1 つも持たない（表単位・列単位とも。PUBLIC と INHERIT の閉包を含む）とき、R の列では衝突を判定しない。変数は値で置換する。現在ロール未束縛・運用者権限の主体は従来どおり判定する。
+- 所有者は ACL の付与行を持たないが、権限ゲートが読む表権限（`catalog/privilege.rs` の `relation_grants_in_txn`）は、現在ロールの閉包内に所有者がいれば表単位の全権限を加える。そのため所有者は「付与を持つ」側に入り、衝突は従来どおり判定する（付与ゼロとは数えない）。
+- 付与を 1 つでも持つ主体は従来どおり `42702`。
+- 性質: 付与ゼロの主体は、R を参照するどの文も権限ゲートで `42501` になる。置換した文が成功に化けることは無い（fail-closed）。短絡で評価されない場合は衝突の有無によらず応答が同じ。事前ゲートを持たず、値依存の解析エラーを新しく誘発しない。付与ゼロの表では式全体の印を作らない。
+- 付与を持つ主体に開示されるのは、C5(c) で最上位からも分かる範囲に限る。例外はSELECT を含まない付与だけの主体（DELETE・TRUNCATE・INSERT・UPDATE・REFERENCES など）で、「既知の差」に記す。
+
+### #3636 の規則との統一（付与ゼロへ統一。オーナー判断 2026-12-13）
+
+Issue #3636（PR #4287）は式の最上位の `FROM` に限り、衝突列への SELECT を持たない主体には衝突を判定しない。部分的な付与の主体で `42702` が成功（変数の解釈）に変わる。これを書き込む文へ広げると、書き込み権限だけの主体で `WHERE` が定数化し、書き込む行が変わりうる（fail-open）。推奨は付与ゼロの閾値への統一。列単位の規則を残すなら、読み取りだけの文（式・`SELECT`・`PERFORM`・`FOR` の問い合わせ）に限る。
+
+### 実装上の不変条件
+
+- 付与は、その文の権限ゲートと同じ読み取り源から引く（トリガは write txn、明示 Tx は `BEGIN` 時点のスナップショット、改名を積んだ Tx は write txn。#3636 の `conflict_acl_source` と同じ）。
+- 読み取り源が固定されない経路（autocommit の Latest）では、判定を省いた表を含む結果を `conflict_checked` に残さない。途中の GRANT の後の実行で衝突を落とさないため。
+- ACL の読み取りの失敗・中断は伝播する。表の不在は従来どおり飛ばす。
+
+### 既知の差
+
+- PG17 は名前解決の段で、権限によらず `42702` を返す。(B) では付与ゼロの主体は `42501`（評価された場合）または成功（短絡）になる。PG17 の実機照合は未実施（未検証）。
+- SELECT を含まない付与だけの主体（DELETE・TRUNCATE・INSERT・UPDATE・REFERENCES など）には、(B) でも `42702` で列の有無が分かる。最上位からは分からないが、`%TYPE`（#3630）からは分かる。
+- `%TYPE`・`%ROWTYPE` の経路は #3630 の範囲。
+- BEGIN 後に別セッションが追加した列は、付与を持つ主体には `42702` になる（スキーマは最新、ACL はスナップショット）。開示は C5(c) の範囲。
+- キャッシュ規則（Latest では判定を省いた結果を記録しない）は結合テストで固定していない（未検証。コードの規則のみ）。
+
+### 実装 Issue（#4293。#3306 の子。実装済み）
+
+実装位置は `privilege_gate::read::relation_grant_absence` と `CorePlHost::check_conflicts_uncached`。
+ACL 源に無い表（BEGIN 後に作られた表）も判定しない。Latest 源で判定を省いたときは `conflict_checked` に記録しない。
+次の 2 段を 1 本の Issue で行った。
+
+1. `check_conflicts_uncached` に付与ゼロの判定を入れる（ACL 源の共有とキャッシュの規則を含む）。再現テストの付与なしの期待値を「衝突の有無で応答が同じ」へ更新し、トリガ経路を固定する。
+2. #3636 の列単位の規則を付与ゼロの閾値へ置き換える。
+
+### OWASP 観点
+
+| 観点 | 考慮 |
+| ---- | ---- |
+| アクセス制御の不備 | (B) は付与ゼロの主体に C5 の不変条件を PL/pgSQL にも及ぼし、権限を緩めない |
+| 情報漏えい（存在オラクル） | 現状の開示（同一テナント内・付与ゼロのロール）をテストで記録した |
+| 不安全な設計 | 書き込む文での列単位の判定省略は fail-open になるため採らない |

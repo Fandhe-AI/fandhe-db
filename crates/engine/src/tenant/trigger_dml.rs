@@ -441,7 +441,7 @@ pub(super) fn update_rows_with_triggers(
     Ok(TriggeredDml {
         applied: written.len(),
         consumed,
-        trigger_wrote: !writes.written_tables().is_empty(),
+        trigger_wrote: writes.wrote_any(),
     })
 }
 
@@ -629,7 +629,7 @@ pub(super) fn delete_rows_with_triggers(
     Ok(TriggeredDml {
         applied: removed.len(),
         consumed,
-        trigger_wrote: !writes.written_tables().is_empty(),
+        trigger_wrote: writes.wrote_any(),
     })
 }
 

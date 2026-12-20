@@ -560,7 +560,7 @@ fn explicit_txn_prepared_explain_checks_usage_at_latest_like_select() {
 
 /// `USING PLAN` の SELECT は実行が最新の確定済みカタログを読むため、writer 取得前の明示トランザクションでも
 /// Describe(S) の再解決・USAGE・表の権限・列の導出を同じ最新のスナップショットで行う（Issue #3561）。`BEGIN` の後に
-/// 表が別の列の型で作り直されると、`USING PLAN` は新しい定義の列を返し、通常の SELECT は `BEGIN` 時点の列を返す。
+/// 表が別の列の型で作り直されると、`USING PLAN` は新しい定義の列を返し、通常の SELECT は `0A000`（Issue #3576）で拒否する。
 /// 作り直した表に SELECT が無ければ `42501`、`BEGIN` の後に USAGE を取り消せば `42501`。
 // intentional: docs/design/schema-tenant-namespace.md
 // 根拠の節: 拒否の根拠（Issue #3532）
@@ -608,11 +608,11 @@ fn explicit_txn_prepared_using_plan_describes_on_latest_catalog() {
         .unwrap_or_else(|e| panic!("describe plan {} {e}", e.wire_code()))
         .expect("columns"));
     assert!(latest.contains("Text"), "{latest}");
-    let at_begin = ty(core
+    // 通常の SELECT は `BEGIN` 時点の表を読むため、作り直された表では 0A000 で拒否する（Issue #3576）。
+    let err = core
         .describe_prepared_in_txn(&a, &txn, &plain)
-        .unwrap_or_else(|e| panic!("describe plain {} {e}", e.wire_code()))
-        .expect("columns"));
-    assert!(at_begin.contains("BigInt"), "{at_begin}");
+        .expect_err("recreated table must not be read as the begin-time table");
+    assert_eq!(err.wire_code(), "0A000");
     ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
     let err = core
         .describe_prepared_in_txn(&a, &txn, &plan)
@@ -832,13 +832,74 @@ fn explicit_txn_refresh_resolves_using_plan_on_latest_catalog() {
         .expect("rollback");
 }
 
-/// 書き込み文の `RETURNING` の列は、writer 取得前の明示トランザクションでも最新の確定済みの表定義から導く
-/// （書き込みは writer 取得後の最新の定義で行うため、実行時の結果列と揃える）。権限判定の時点（`BEGIN` 時点と
-/// 最新）との差は設計記録 `docs/design/schema-tenant-namespace.md` の「判定の時点（Issue #3561）」の残る差で、
-/// #3563 で扱う。`BEGIN` の後に別の接続が表を別の列の型で作り直すと、Describe(S) は新しい定義の型を返す。
+/// 書き込み文の `RETURNING` の列は、writer 取得前の明示トランザクションでも、最新の権限判定に使うスナップショットと
+/// 同じ最新の表定義から導く（書き込みは writer 取得後の最新の定義で行うため、実行時の結果列と揃える。
+/// 設計記録 `docs/design/schema-tenant-namespace.md` の「判定の時点（Issue #3561）」）。`BEGIN` の後に別の接続が
+/// 表を別の列の型で作り直すと、Describe(S) は新しい定義の型を返す。
 #[test]
-fn explicit_txn_returning_columns_use_latest_table_definition() {
-    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_returning");
+fn explicit_txn_returning_columns_use_latest_acl_snapshot() {
+    for (i, sql) in [
+        "DELETE FROM s.w WHERE id = $1 RETURNING n",
+        "INSERT INTO s.w (id, n) VALUES ($1, $2) RETURNING n",
+        "UPDATE s.w SET n = $1 WHERE id = $2 RETURNING n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g, mut o, mut a) = fixture(&format!("sacl_prep_txn_returning{i}"));
+        ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "CREATE TABLE s.w (id BIGINT PRIMARY KEY, n BIGINT)",
+        );
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON s.w TO alice",
+        );
+        assert!(a.bind_resolution_tenant("t1"));
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+            .unwrap_or_else(|e| panic!("parse {sql} {} {e}", e.wire_code()));
+        let mut txn = core.new_session_transaction();
+        core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+            .expect("begin");
+        ok(&core, "t1", &mut o, "DROP TABLE s.w");
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "CREATE TABLE s.w (id BIGINT PRIMARY KEY, n TEXT)",
+        );
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON s.w TO alice",
+        );
+        let columns = core
+            .describe_prepared_in_txn(&a, &txn, &prepared)
+            .unwrap_or_else(|e| panic!("describe {sql} {} {e}", e.wire_code()))
+            .expect("columns");
+        let shown = format!("{columns:?}");
+        assert!(
+            shown.contains("Text") && !shown.contains("BigInt"),
+            "{sql}: {shown}"
+        );
+        core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+            .expect("rollback");
+    }
+}
+
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）。最新の判定を通らない定義から列を返さない
+/// 作り直しの後に最新の権限が無ければ、`BEGIN` 時点で通る文でも `42501` で、列を返さない。
+#[test]
+fn explicit_txn_returning_columns_not_returned_without_latest_privilege() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_returning_denied");
     ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
     ok(
         &core,
@@ -865,18 +926,95 @@ fn explicit_txn_returning_columns_use_latest_table_definition() {
         &mut o,
         "CREATE TABLE s.w (id BIGINT PRIMARY KEY, n TEXT)",
     );
-    ok(&core, "t1", &mut o, "GRANT SELECT, DELETE ON s.w TO alice");
-    let columns = core
+    let err = core
         .describe_prepared_in_txn(&a, &txn, &prepared)
-        .unwrap_or_else(|e| panic!("describe {} {e}", e.wire_code()))
-        .expect("columns");
-    let shown = format!("{columns:?}");
-    assert!(
-        shown.contains("Text") && !shown.contains("BigInt"),
-        "{shown}"
+        .expect_err("denied");
+    assert_eq!(err.wire_code(), "42501", "{err}");
+}
+
+/// `INSERT ... SELECT` の `RETURNING` の型は、束縛に使った挿入先の定義から導く（`BEGIN` の後に列の順が変わる
+/// 作り直しでも、別の列の型も `XX000` も返さない）。
+#[test]
+fn explicit_txn_insert_select_returning_type_follows_one_definition() {
+    for (i, order) in [
+        "a BIGINT, b TEXT",
+        "b TEXT, a BIGINT",
+        "c BOOLEAN, b TEXT, a BIGINT",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g, mut o, mut a) = fixture(&format!("sacl_prep_txn_ins_sel{i}"));
+        ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "CREATE TABLE s.w (id BIGINT PRIMARY KEY, a BIGINT, b TEXT)",
+        );
+        ok(&core, "t1", &mut o, "GRANT SELECT, INSERT ON s.w TO alice");
+        assert!(a.bind_resolution_tenant("t1"));
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_session(
+                &a,
+                "INSERT INTO s.w (id, a, b) SELECT id, id, name FROM s.t RETURNING a",
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code()));
+        let mut txn = core.new_session_transaction();
+        core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+            .expect("begin");
+        ok(&core, "t1", &mut o, "DROP TABLE s.w");
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            &format!("CREATE TABLE s.w (id BIGINT PRIMARY KEY, {order})"),
+        );
+        ok(&core, "t1", &mut o, "GRANT SELECT, INSERT ON s.w TO alice");
+        let columns = core
+            .describe_prepared_in_txn(&a, &txn, &prepared)
+            .unwrap_or_else(|e| panic!("describe {order}: {} {e}", e.wire_code()))
+            .expect("columns");
+        let shown = format!("{columns:?}");
+        assert!(
+            shown.contains("BigInt") && !shown.contains("Text") && !shown.contains("Bool"),
+            "{order}: {shown}"
+        );
+    }
+}
+
+/// Describe(S) は `BEGIN` 時点の表定義を引かない。権限を判定しない主体では、`BEGIN` の後に作られた表への
+/// 書き込み文も、`RETURNING` の有無によらず列を導ける（最新の確定済みスナップショットから導く）。
+#[test]
+fn explicit_txn_write_describe_works_for_table_created_after_begin() {
+    let (core, _g, mut o, _a) = fixture("sacl_prep_txn_new_table");
+    let mut u = SessionState::default();
+    assert!(u.bind_resolution_tenant("t1"));
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut u, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(
+        &core,
+        "t1",
+        &mut o,
+        "CREATE TABLE s.late (id BIGINT PRIMARY KEY, n BIGINT)",
     );
-    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
-        .expect("rollback");
+    for (sql, has_columns) in [
+        (
+            "INSERT INTO s.late (id, n) VALUES ($1, $2) RETURNING n",
+            true,
+        ),
+        ("INSERT INTO s.late (id, n) VALUES ($1, $2)", false),
+    ] {
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_session(&u, sql, &[])
+            .unwrap_or_else(|e| panic!("parse {sql} {} {e}", e.wire_code()));
+        let columns = core
+            .describe_prepared_in_txn(&u, &txn, &prepared)
+            .unwrap_or_else(|e| panic!("describe {sql} {} {e}", e.wire_code()));
+        assert_eq!(columns.is_some(), has_columns, "{sql}: {columns:?}");
+    }
 }
 
 #[test]
@@ -995,4 +1133,482 @@ fn explicit_txn_describe_resolves_enum_type_on_the_same_source_as_bind() {
     assert_eq!(bind_stmt.tokens, captured.tokens);
     core.execute_sql_in_txn(&ctx("t1"), &mut o, &mut txn, "ROLLBACK")
         .expect("rollback");
+}
+
+/// 時点ごとの判定順（生存 → USAGE → 表の権限）の試験用に、USAGE の拒否と表の権限の拒否の文言を取る。
+fn denial_messages(
+    core: &EngineCore,
+    o: &mut SessionState,
+    a: &mut SessionState,
+) -> (String, String) {
+    ok(core, "t1", o, "REVOKE SELECT ON s.t FROM alice");
+    let usage = message(core, "t1", a, "SELECT id, name FROM s.t");
+    ok(core, "t1", o, "GRANT USAGE ON SCHEMA s TO alice");
+    let table = message(core, "t1", a, "SELECT id, name FROM s.t");
+    assert_ne!(usage, table, "denial messages must be distinguishable");
+    (usage, table)
+}
+
+/// `BEGIN` 時点では USAGE があり SELECT が無いロールに、`BEGIN` の後に SELECT を付与して Parse し SCHEMA を削除しても、
+/// Describe(S)・Bind は最新の `42P01` ではなく `BEGIN` 時点の表の権限の `42501` を返す（時点ごとに判定を終えてから
+/// 次の時点へ進む。Issue #3566）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn explicit_txn_prepared_checks_begin_point_acl_before_latest_liveness() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_by_point");
+    assert!(a.bind_resolution_tenant("t1"));
+    let (_usage, table) = denial_messages(&core, &mut o, &mut a);
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
+    let sqls = [
+        "SELECT id, name FROM s.t",
+        "SELECT id, name FROM s.t WHERE id = $1",
+    ];
+    let prepared: Vec<_> = sqls
+        .iter()
+        .map(|sql| {
+            core.parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+                .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+        })
+        .collect();
+    ok(&core, "t1", &mut o, "DROP SCHEMA s CASCADE");
+    for (sql, p) in sqls.iter().zip(&prepared) {
+        let err = core
+            .describe_prepared_in_txn(&a, &txn, p)
+            .expect_err("describe");
+        assert_eq!(
+            (err.wire_code(), err.to_string()),
+            ("42501", table.clone()),
+            "{sql}"
+        );
+        let err = core
+            .bind_prepared_in_txn(&a, &txn, p, &bind_values(sql))
+            .expect_err("bind");
+        assert_eq!(
+            (err.wire_code(), err.to_string()),
+            ("42501", table.clone()),
+            "{sql}"
+        );
+    }
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
+
+/// Execute 直前の再検査も同じ順にする。`BEGIN` 時点で USAGE だけを持つ主体は、`BEGIN` の後に SELECT を付与され
+/// SCHEMA が削除されても、表の権限の `42501` で拒否する（Issue #3566）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn portal_execute_checks_begin_point_acl_before_latest_liveness() {
+    let (core, _g, mut o, mut a) = fixture("sacl_portal_by_point");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    assert!(a.bind_resolution_tenant("t1"));
+    let bob_id = mk_role(&core, "t1", "bob");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO bob");
+    let mut b = bound(bob_id, false);
+    assert!(b.bind_resolution_tenant("t1"));
+    let table = message(&core, "t1", &mut b, "SELECT id, name FROM s.t");
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&a, "SELECT id, name FROM s.t", &[])
+        .expect("parse");
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    let bound_stmt = core
+        .bind_prepared_in_txn(&a, &txn, &prepared, &[])
+        .expect("bind");
+    ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO bob");
+    ok(&core, "t1", &mut o, "DROP SCHEMA s CASCADE");
+    let err = core
+        .recheck_prepared_read_privileges_in_txn(&b, &txn, &prepared, &bound_stmt)
+        .expect_err("execute");
+    assert_eq!((err.wire_code(), err.to_string()), ("42501", table));
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
+
+/// 各時点の中の順序（生存 → USAGE → 表の権限）。`BEGIN` 時点で USAGE も SELECT も無ければ USAGE の拒否、最新で両方
+/// 取り消されても USAGE の拒否、さらに SCHEMA が削除されていれば `42P01`。`BEGIN` 時点の表の権限の欠落は、最新の時点の
+/// USAGE の取り消しより先に返す（Issue #3566）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn explicit_txn_prepared_orders_checks_within_each_point() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_within_point");
+    assert!(a.bind_resolution_tenant("t1"));
+    let (usage, table) = denial_messages(&core, &mut o, &mut a);
+    let sql = "SELECT id, name FROM s.t";
+    let prepared = {
+        ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
+        core.parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+            .expect("parse")
+    };
+    let mut txn = core.new_session_transaction();
+    let expect = |txn: &_, a: &SessionState, want: (&str, &str), what: &str| {
+        for r in [
+            core.describe_prepared_in_txn(a, txn, &prepared).map(|_| ()),
+            core.bind_prepared_in_txn(a, txn, &prepared, &[])
+                .map(|_| ()),
+        ] {
+            let err = r.expect_err(what);
+            assert_eq!((err.wire_code(), err.to_string().as_str()), want, "{what}");
+        }
+    };
+    // BEGIN 時点: USAGE も SELECT も無い。
+    ok(&core, "t1", &mut o, "REVOKE SELECT ON s.t FROM alice");
+    ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    expect(&txn, &a, ("42501", &usage), "begin: no usage no select");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    // BEGIN 時点は USAGE だけ。BEGIN の後に USAGE を取り消し SELECT を付与する。
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
+    ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
+    expect(
+        &txn,
+        &a,
+        ("42501", &table),
+        "begin table before latest usage",
+    );
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    // BEGIN 時点は両方あり、BEGIN の後に両方取り消す。
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
+    ok(&core, "t1", &mut o, "REVOKE SELECT ON s.t FROM alice");
+    expect(&txn, &a, ("42501", &usage), "latest: usage before select");
+    ok(&core, "t1", &mut o, "DROP SCHEMA s CASCADE");
+    for r in [
+        core.describe_prepared_in_txn(&a, &txn, &prepared)
+            .map(|_| ()),
+        core.bind_prepared_in_txn(&a, &txn, &prepared, &[])
+            .map(|_| ()),
+    ] {
+        assert_eq!(r.expect_err("dropped").wire_code(), "42P01");
+    }
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
+
+/// カーソル文の Describe(S)（wire が解決結果を使い回す分岐で呼ぶ入口）は、Parse の後の表の SELECT の
+/// 取り消しも Bind と同じ `42501`・同じ文言で拒否する（Issue #3568）。取り消し前は通り、列は返さない。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn cursor_describe_rechecks_table_select_like_bind() {
+    let (core, _g, mut o, mut a) = fixture("sacl_cursor_desc");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &a,
+            "DECLARE c CURSOR FOR SELECT id, name FROM s.t",
+            &[],
+        )
+        .expect("parse");
+    for in_txn in [false, true] {
+        let mut txn = core.new_session_transaction();
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+                .expect("begin");
+        }
+        core.recheck_prepared_privileges_for_describe_in_txn(
+            &a,
+            &txn,
+            &prepared,
+            &prepared.dummy_parsed,
+        )
+        .unwrap_or_else(|e| panic!("in_txn={in_txn}: {} {e}", e.wire_code()));
+        assert!(core
+            .describe_parsed_in_txn(&a, &txn, &prepared.dummy_parsed)
+            .expect("columns")
+            .is_none());
+        ok(&core, "t1", &mut o, "REVOKE SELECT ON s.t FROM alice");
+        // USAGE だけを見る入口は通る（表の権限を見ない）。
+        assert!(core
+            .recheck_prepared_schema_usage_in_txn(&a, &txn, &prepared)
+            .is_ok());
+        let described = core
+            .recheck_prepared_privileges_for_describe_in_txn(
+                &a,
+                &txn,
+                &prepared,
+                &prepared.dummy_parsed,
+            )
+            .expect_err("select revoked");
+        let bound = core
+            .bind_prepared_in_txn(&a, &txn, &prepared, &[])
+            .expect_err("select revoked");
+        assert_eq!(described.wire_code(), "42501", "in_txn={in_txn}");
+        assert_eq!(bound.wire_code(), "42501", "in_txn={in_txn}");
+        assert_eq!(described.to_string(), bound.to_string(), "in_txn={in_txn}");
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+                .expect("rollback");
+        }
+        ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
+    }
+}
+
+/// `USING PLAN` の準備済み文を Parse した後に `s.v`（`public.v` の前に見える）が現れる形の下準備。
+/// Parse 時は `public.v`（`n BIGINT`）に解決し、公告列は BIGINT。alice の `search_path` は `s, public`。
+fn plan_describe_fixture(
+    tag: &str,
+    sql: &str,
+) -> (
+    EngineCore,
+    CleanupGuard,
+    SessionState,
+    SessionState,
+    super::PreparedSql,
+) {
+    let (core, g, mut o, mut a) = fixture(tag);
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    ok(
+        &core,
+        "t1",
+        &mut o,
+        "CREATE TABLE public.v (embedding VECTOR(2), n BIGINT)",
+    );
+    ok(&core, "t1", &mut o, "GRANT SELECT ON public.v TO alice");
+    ok(&core, "t1", &mut a, "SET search_path = s, public");
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code()));
+    (core, g, o, a, prepared)
+}
+
+/// `s.v` を指定の列の型で作り直し、alice へ SELECT を付与する。
+fn recreate_sv(core: &EngineCore, o: &mut SessionState, ty: &str) {
+    ok(core, "t1", o, "DROP TABLE IF EXISTS s.v");
+    ok(
+        core,
+        "t1",
+        o,
+        &format!("CREATE TABLE s.v (embedding VECTOR(2), n {ty})"),
+    );
+    ok(core, "t1", o, "GRANT SELECT ON s.v TO alice");
+}
+
+const USING_PLAN_V: &str = "SELECT n FROM v USING PLAN('q') LIMIT 5";
+
+/// 互換性確認（`refresh_prepared_snap`）は、渡されたスナップショットの列と公告列を比べる（Issue #3565）。
+/// 渡した後に表が作り直されても、渡したスナップショットで互換なら通り、非互換なら `0A000`（互換性を確かめていない
+/// 列を通さない）。最新の定義と比べると両方向とも逆になる。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn refresh_compat_check_uses_passed_snapshot() {
+    let (core, _g, mut o, a, prepared) = plan_describe_fixture("sacl_refresh_snap", USING_PLAN_V);
+    // (i) 渡したスナップショットでは互換（BIGINT）、最新では非互換（TEXT）。
+    recreate_sv(&core, &mut o, "BIGINT");
+    let snap = core.begin_read_txn().expect("snapshot");
+    recreate_sv(&core, &mut o, "TEXT");
+    let refreshed = core
+        .refresh_prepared_snap(&a, &prepared, Some(&snap))
+        .unwrap_or_else(|e| panic!("compatible at the passed snapshot {} {e}", e.wire_code()));
+    assert!(refreshed.is_some(), "re-resolved to s.v");
+    // (ii) 渡したスナップショットでは非互換（TEXT）、最新では互換（BIGINT）。
+    recreate_sv(&core, &mut o, "TEXT");
+    let snap = core.begin_read_txn().expect("snapshot");
+    recreate_sv(&core, &mut o, "BIGINT");
+    let err = core
+        .refresh_prepared_snap(&a, &prepared, Some(&snap))
+        .expect_err("incompatible at the passed snapshot");
+    assert_eq!(err.wire_code(), "0A000");
+}
+
+/// Describe(S) は、再解決・互換性確認・列の導出を入口が開く 1 つの最新スナップショットで行う（Issue #3565）。
+/// 再解決の後に表定義が変わる形で、(i) スナップショットで互換なら、その列（BIGINT）を返す。(ii) スナップショットで
+/// 非互換なら、互換性を確かめていない列（TEXT）を返さず `0A000`。陰性対照として、自前で最新を開く公開入口は
+/// 最新の定義に従う。`Idle` と writer 取得前の明示 Tx の両方で固定する。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn describe_shares_one_snapshot_from_refresh_to_columns() {
+    let (core, _g, mut o, mut a, prepared) =
+        plan_describe_fixture("sacl_describe_one_snap", USING_PLAN_V);
+    for in_txn in [false, true] {
+        let mut txn = core.new_session_transaction();
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+                .expect("begin");
+        }
+        let at = |snap: &redb::ReadTransaction| {
+            core.describe_prepared_in_txn_at(&a, &txn, &prepared, Some(snap), &mut |_| {})
+        };
+        // (i) スナップショットでは互換、最新では非互換。
+        recreate_sv(&core, &mut o, "BIGINT");
+        let snap = core.begin_read_txn().expect("snapshot");
+        recreate_sv(&core, &mut o, "TEXT");
+        let shown = format!(
+            "{:?}",
+            at(&snap)
+                .unwrap_or_else(|e| panic!("in_txn={in_txn}: (i) {} {e}", e.wire_code()))
+                .expect("columns")
+        );
+        assert!(
+            shown.contains("BigInt") && !shown.contains("Text"),
+            "in_txn={in_txn}: {shown}"
+        );
+        let err = core
+            .describe_prepared_in_txn(&a, &txn, &prepared)
+            .expect_err("latest is incompatible");
+        assert_eq!(err.wire_code(), "0A000", "in_txn={in_txn}: (i) latest");
+        // (ii) スナップショットでは非互換、最新では互換。
+        recreate_sv(&core, &mut o, "TEXT");
+        let snap = core.begin_read_txn().expect("snapshot");
+        recreate_sv(&core, &mut o, "BIGINT");
+        let err = at(&snap).expect_err("incompatible at the snapshot");
+        assert_eq!(err.wire_code(), "0A000", "in_txn={in_txn}: (ii)");
+        let shown = format!(
+            "{:?}",
+            core.describe_prepared_in_txn(&a, &txn, &prepared)
+                .unwrap_or_else(|e| panic!("in_txn={in_txn}: (ii) latest {} {e}", e.wire_code()))
+                .expect("columns")
+        );
+        assert!(shown.contains("BigInt"), "in_txn={in_txn}: {shown}");
+        ok(&core, "t1", &mut o, "DROP TABLE s.v");
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+                .expect("rollback");
+        }
+    }
+}
+
+/// 静的な `EXPLAIN` の Describe(S) も、再解決と権限の判定を入口が開く 1 つの最新スナップショットで行う
+/// （Issue #3565）。スナップショットに `s.v` が無ければ `public.v`（SELECT あり）に解決して通り、最新で作られた
+/// SELECT の無い `s.v` には解決しない。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 判定の時点（Issue #3561）
+#[test]
+fn static_explain_describe_reads_one_snapshot() {
+    let (core, _g, mut o, mut a, prepared) =
+        plan_describe_fixture("sacl_explain_one_snap", "EXPLAIN SELECT n FROM v");
+    for in_txn in [false, true] {
+        let mut txn = core.new_session_transaction();
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+                .expect("begin");
+        }
+        let snap = core.begin_read_txn().expect("snapshot");
+        // 最新では alice に SELECT の無い `s.v` が `public.v` の前に現れる。
+        ok(
+            &core,
+            "t1",
+            &mut o,
+            "CREATE TABLE s.v (embedding VECTOR(2), n BIGINT)",
+        );
+        let shown = format!(
+            "{:?}",
+            core.describe_prepared_in_txn_at(&a, &txn, &prepared, Some(&snap), &mut |_| {})
+                .unwrap_or_else(|e| panic!("in_txn={in_txn}: at snapshot {} {e}", e.wire_code()))
+                .expect("columns")
+        );
+        assert!(shown.contains("QUERY PLAN"), "in_txn={in_txn}: {shown}");
+        let err = core
+            .describe_prepared_in_txn(&a, &txn, &prepared)
+            .expect_err("no select on s.v at latest");
+        assert_eq!(err.wire_code(), "42501", "in_txn={in_txn}: latest");
+        ok(&core, "t1", &mut o, "DROP TABLE s.v");
+        if in_txn {
+            core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+                .expect("rollback");
+        }
+    }
+}
+
+/// カーソル文の Describe(S) の入口は、DDL を積んだ Tx でも、付与のある主体を共有 write txn の ACL で判定して通す
+/// （Issue #4343。拒否は主体に依らない後続のゲートが担う）。
+#[test]
+fn cursor_describe_follows_the_txn_acl_after_ddl() {
+    let (core, _g, mut o, mut a) = fixture("sacl_cursor_desc_ddl");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &a,
+            "DECLARE c CURSOR FOR SELECT id, name FROM s.t",
+            &[],
+        )
+        .expect("parse");
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut o, &mut txn, "BEGIN")
+        .expect("begin");
+    core.recheck_prepared_privileges_for_describe_in_txn(
+        &a,
+        &txn,
+        &prepared,
+        &prepared.dummy_parsed,
+    )
+    .expect("no ddl yet");
+    core.execute_sql_in_txn(
+        &ctx("t1"),
+        &mut o,
+        &mut txn,
+        "CREATE TABLE s.x1 (id BIGINT)",
+    )
+    .expect("ddl");
+    assert!(txn.has_ddl());
+    core.recheck_prepared_privileges_for_describe_in_txn(
+        &a,
+        &txn,
+        &prepared,
+        &prepared.dummy_parsed,
+    )
+    .expect("granted subject after ddl");
+}
+
+/// 権限の無い主体（USAGE も SELECT も付与されていない）は、DDL を積んだ Tx のカーソル Describe(S) でも DDL の無い Tx と
+/// 同じ `42501` になる（Issue #4343）。
+#[test]
+fn cursor_describe_after_ddl_denies_an_unprivileged_subject() {
+    let (core, _g, mut o, mut a) = fixture("sacl_cursor_desc_ddl_nopriv");
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &a,
+            "DECLARE c CURSOR FOR SELECT id, name FROM s.t",
+            &[],
+        )
+        .expect("parse");
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut o, &mut txn, "BEGIN")
+        .expect("begin");
+    let e = core
+        .recheck_prepared_privileges_for_describe_in_txn(
+            &a,
+            &txn,
+            &prepared,
+            &prepared.dummy_parsed,
+        )
+        .expect_err("no privilege without ddl");
+    assert_eq!(e.wire_code(), "42501", "control: no ddl");
+    core.execute_sql_in_txn(
+        &ctx("t1"),
+        &mut o,
+        &mut txn,
+        "CREATE TABLE s.x1 (id BIGINT)",
+    )
+    .expect("ddl");
+    assert!(txn.has_ddl());
+    let e = core
+        .recheck_prepared_privileges_for_describe_in_txn(
+            &a,
+            &txn,
+            &prepared,
+            &prepared.dummy_parsed,
+        )
+        .expect_err("still denied after ddl");
+    assert_eq!(e.wire_code(), "42501");
 }

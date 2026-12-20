@@ -1,0 +1,11 @@
+# 小数リテラルの % の結果を算術へ渡す形（Issue #4359）。
+Q SELECT (7.5 % 2) % 2
+Q SELECT 7.5 % 2 + 1
+Q SELECT 7.5 % 2 * 2
+Q SELECT 7.5 % 2 - 0.25
+Q SELECT 7.5 % 2 / 2
+Q SELECT 1 + 7.5 % 2
+Q SELECT -(7.5 % 2)
+Q SELECT (7.5 % 2) % 0
+Q SELECT (7.5 % 2) + 1.5::float8
+Q SELECT 7.5 % 2 || 'x'

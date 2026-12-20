@@ -12,7 +12,7 @@
 //!   `Arc` を共有する。BEGIN 時の `SessionState` のコピーは `Arc` を共有するので、ROLLBACK で
 //!   `SessionState` を巻き戻しても `currval` は消えない（PostgreSQL と同じ）。
 //!
-//! スコープが無い経路（COPY・ファイル形 INSERT・分割実行・NoSQL 等）では `Autocommit` の
+//! スコープが無い経路（ファイル形 INSERT・分割実行・NoSQL 等。COPY の確定入口は自前でスコープを張る）では `Autocommit` の
 //! `Storage` のアロケータだけを使い、セッション状態は無い（`currval` は `0A000`）。
 
 use std::cell::RefCell;
@@ -215,10 +215,19 @@ impl SequenceScope {
     /// セッション状態を持たない文脈を張る（公開入口 `execute_insert_returning` を直接呼ぶ経路用。
     /// 払い出し値の受け渡し（`RETURNING` 用）だけを有効にし、`currval` は `0A000` になる）。
     pub(crate) fn enter_sessionless(allocator: Arc<SequenceAllocator>) -> Self {
+        Self::enter_sessionless_with_acl(allocator, None)
+    }
+
+    /// [`Self::enter_sessionless`] に ACL 主体を持たせる版（セッションなしの COPY 確定入口用。
+    /// `begin_copy` 時の束縛ロールで SEQUENCE の権限を検査し、`None` へ落として素通しにしない）。
+    pub(crate) fn enter_sessionless_with_acl(
+        allocator: Arc<SequenceAllocator>,
+        acl_role: Option<u64>,
+    ) -> Self {
         let ctx = SequenceContext {
             allocator,
             session: None,
-            acl_role: None,
+            acl_role,
         };
         let prev = CURRENT.with(|c| c.replace(Some(ctx)));
         ASSIGNED.with(|a| a.borrow_mut().clear());

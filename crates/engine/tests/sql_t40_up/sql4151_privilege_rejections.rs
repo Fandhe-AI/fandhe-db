@@ -39,31 +39,23 @@ fn writes_are_accepted() {
     }
 }
 
-/// 列挙外の形（結合 DML・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル）も閉じたまま（#3533 の残件）。
+/// 列挙外の形（カーソル）は閉じたまま（#3533 の残件）。CTAS・SEQUENCE 関数は `sql4347_oracle` が受理を固定する。
 // tracked: #3533
 #[test]
 fn unlisted_forms_stay_closed() {
-    for sql in [
-        "UPDATE s.t SET a = x.a FROM s.t AS x",
-        "DELETE FROM s.t USING s.t AS x WHERE s.t.a = x.a",
-        "WITH d AS (DELETE FROM s.t RETURNING a) SELECT a FROM d",
-        "CREATE TABLE s.t2 AS SELECT a FROM s.t",
-        "DECLARE c CURSOR FOR SELECT a FROM t",
-    ] {
-        let (core, _g) = world("sql4151-u", false);
-        let mut a = owner(0);
-        let mut txn = core.new_session_transaction();
-        step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
-        step_ok(&core, "alice", &mut a, &mut txn, GRANT);
-        let r = step(&core, "alice", &mut a, &mut txn, sql);
-        assert!(r.contains('|') && !r.starts_with("rows"), "{sql}: {r}");
-    }
+    let sql = "DECLARE c CURSOR FOR SELECT a FROM t";
+    let (core, _g) = world("sql4151-u", false);
+    let mut a = owner(0);
+    let mut txn = core.new_session_transaction();
+    step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
+    step_ok(&core, "alice", &mut a, &mut txn, GRANT);
+    let r = step(&core, "alice", &mut a, &mut txn, sql);
+    assert!(r.contains('|') && !r.starts_with("rows"), "{sql}: {r}");
 }
 
-/// 他の DDL・他種別との混在は、読み取りも固定文言で閉じる（#3533 の残件）。
-// tracked: #3533
+/// 他の DDL・他種別との混在も読み取りを受理する（結果はオラクルと一致: `sql4345_guarded_mixtures`）。
 #[test]
-fn mixtures_stay_closed() {
+fn mixtures_are_accepted() {
     let mixes: &[&[&str]] = &[
         &["GRANT USAGE ON SCHEMA s TO rc", GRANT],
         &[GRANT, "ALTER TABLE t ENABLE ROW LEVEL SECURITY"],
@@ -85,8 +77,8 @@ fn mixtures_stay_closed() {
             step_ok(&core, "alice", &mut a, &mut txn, d);
         }
         let r = step(&core, "alice", &mut a, &mut txn, "SELECT a FROM s.t");
-        assert!(r.starts_with("0A000"), "{ddls:?}: {r}");
-        assert_eq!(txn.status(), TransactionStatus::Failed, "{ddls:?}");
+        assert!(r.starts_with("rows"), "{ddls:?}: {r}");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction, "{ddls:?}");
     }
 }
 
@@ -176,8 +168,8 @@ fn responses_do_not_depend_on_other_tenants() {
 }
 
 /// 関数 EXECUTE の拒否集合も同じ write txn から引く。同じ Tx の `GRANT`／`REVOKE EXECUTE` の後は、UDF を呼ぶ読み取りが
-/// オラクルと一致し、確定済みの ACL で決まらない。
-// tracked: #3533
+/// オラクルと一致し、確定済みの ACL で決まらない。最上位の `SELECT f()` は意図的な拒否（固定文言）のまま。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn function_execute_follows_the_write_txn() {
     let revoke_public = "REVOKE EXECUTE ON FUNCTION f FROM PUBLIC";
@@ -216,17 +208,21 @@ fn function_execute_follows_the_write_txn() {
         ] {
             let oracle = run_one(false, pre, ddl, sql);
             let target = run_one(true, pre, ddl, sql);
-            // 受理する形はオラクルと一致し、閉じた形（ルーチンを呼ぶ定数 SELECT。#3533 の残件）は固定文言で拒否する。
-            assert!(
-                oracle == target || (target.starts_with("0A000") && target.contains(FIXED)),
-                "{sql} / {ddl}: {oracle} / {target}"
-            );
+            // 最上位の `SELECT f()` は固定文言で拒否し、FROM・WHERE の位置はオラクルと一致する。
+            if sql == "SELECT f()" {
+                assert!(
+                    target.starts_with("0A000") && target.contains(FIXED),
+                    "{sql} / {ddl}: {oracle} / {target}"
+                );
+            } else {
+                assert_eq!(oracle, target, "{sql} / {ddl}");
+            }
         }
     }
 }
 
 /// 一時表を参照する `COPY` は、権限の DDL の後は受理しない（#3533 の残件）。
-// tracked: #3533
+// tracked: #4341
 #[test]
 fn temp_table_copy_stays_closed() {
     let (core, _g) = world("sql4151-temp", false);

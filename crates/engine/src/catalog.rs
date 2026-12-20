@@ -82,6 +82,13 @@ pub(crate) mod trigger;
 // 読み取り側（持ち越しカーソルの再検査）は #3340 が結線するまで crate 内の呼び出し元がテストだけになる。
 #[allow(dead_code)]
 pub(crate) mod relation_revision;
+// OID 台帳の正引き・逆引き表（Issue #4374。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4）。
+pub(crate) mod oid_alloc;
+pub(crate) mod oid_backfill;
+pub(crate) mod oid_ddl;
+pub mod oid_floor;
+pub(crate) mod oid_ledger;
+pub mod shared_public_oid;
 // ロール・メンバーシップ・ログイン名対応表と ACL のカタログ（SQL-39・SQL-40 のポインタ、Issue #1961。設計記録:
 // `docs/design/role-privilege-model.md`）。利用側のうち CREATE／DROP ROLE（#1962）は結線済みで、GRANT #1965・
 // 検査ゲート #1966 ほかが入るまでは crate 内の呼び出し元がテストと relation のライフサイクル掃除だけのため、dead_code を許可する。
@@ -2399,6 +2406,7 @@ fn drop_unique_index_constraint_in_txn(
         catalog_table.insert(def.table.as_str(), encoded.as_slice())?;
         relation_revision::stamp_relation_revision_in_txn(write_txn, def.table.as_str())?;
     }
+    oid_ddl::sync_table_dependents_in_txn(write_txn, def.table.as_str())?;
     write_txn.delete_table_logged(user_uniq_table_def(&user_uniq_table_name(&def.table)))?;
     let required = required_key_index_names_in_txn(write_txn, &def.table)?;
     crate::key_index::prune_unneeded_indexes_in_txn(write_txn, &def.table, &required)?;
@@ -2581,6 +2589,9 @@ fn retain_index_defs_with(
         }
         // GIN の物理テーブルは索引カタログのハンドルを閉じてから消す（Issue #2206）。
         drop(index_table);
+        for name in &to_remove {
+            oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::Index, name)?;
+        }
         for def in &removed_gin {
             if let Some(sites) = sites {
                 crate::interrupt::check_reason_at(sites.gin).map_err(CatalogError::Interrupted)?;
@@ -3239,6 +3250,13 @@ fn rename_table_key_in_txn(
             column: owner.column.clone(),
         })
     })?;
+    // OID 台帳の行を OID を保ったまま新しいキーへ移す（改名・SET SCHEMA の共有本体）。
+    oid_ddl::move_renamed_in_txn(
+        write_txn,
+        oid_ledger::OidObjectKind::Table,
+        table_name,
+        new_table_name,
+    )?;
     // 最終確認も DDL の記録もここでは行わない（共有本体。呼び出し元が最後の書き込みを終えた後に
     // `confirm_ddl_records_then_note` を 1 回だけ呼ぶ。SET SCHEMA は本体の後にも書き込みが続く）。
     Ok(ddl_notes)
@@ -6687,7 +6705,7 @@ fn drop_targets_with_dependents_in_txn(
 ///
 /// DDL 印（`note_ddl`。取り消せない）は記録せず候補を返す（Issue #3707）。呼び出し元が、自分の最後の書き込みの
 /// 後に [`confirm_ddl_records_then_note`]（Tx）または [`apply_ddl_records`]（自動コミット）で 1 回だけ記録する。
-/// `interruptible` が真（共有 write txn の `DROP TABLE ... CASCADE`・`DROP SCHEMA ... CASCADE`）のときだけ、
+/// `interruptible` が真（共有 write txn の `DROP TABLE`・`DROP SCHEMA`・`DROP VIEW` の `CASCADE`）のときだけ、
 /// 連鎖削除のループで文の期限・切断検出を確認する。偽は従来どおり中断しない。
 fn apply_cascaded_objects_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -6704,7 +6722,9 @@ fn apply_cascaded_objects_in_txn(
         }
         let obj = CascadedObject::from_dependent(obj)?;
         match &obj {
-            CascadedObject::View { name } => drop_view_in_txn(write_txn, name, &mut notes)?,
+            CascadedObject::View { name } => {
+                drop_view_in_txn(write_txn, name, &mut notes, interruptible)?
+            }
             // 実体・索引宣言・世代の掃除まで同一 txn で行う（Issue #1667）。
             CascadedObject::MaterializedView { name } => {
                 materialized::drop_materialized_view_with(write_txn, name, interruptible)?;
@@ -6749,25 +6769,32 @@ pub(crate) fn reject_relation_with_function_dependents_in_txn(
 /// 削除できない（`2BP01`。Issue #2219。CASCADE の連鎖削除の適用も同じ入口を通る）。
 ///
 /// commit_log のフレームへの DDL 印（`note_ddl`）は記録せず、候補として `notes` へ積む（Issue #3707）。
-/// 呼び出し元が自分の最後の書き込みの後に [`apply_ddl_records`] などで記録する。確認点は置かない。
+/// 呼び出し元が自分の最後の書き込みの後に [`apply_ddl_records`] などで記録する。
+/// `interruptible` が真のときだけ、全テナント分の掃除（版・ACL・所有者・トリガ）で文の期限・切断検出を確認する。
 fn drop_view_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
     notes: &mut Vec<String>,
+    interruptible: bool,
 ) -> Result<()> {
     reject_relation_with_function_dependents_in_txn(write_txn, name)?;
     let mut views_table = write_txn.open_table_logged(VIEWS_TABLE)?;
     if views_table.remove(name)?.is_none() {
         return Err(CatalogError::ViewNotFound(name.to_string()));
     }
-    relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
+    relation_revision::remove_relation_revisions_with(
+        write_txn,
+        [name],
+        interruptible.then_some("drop_view_revision_listing"),
+    )?;
     // ビューの権限（ACL。全テナント分。SQL-40・Issue #1961）。同名再作成へ旧付与を引き継がせない。
     drop(views_table);
-    privilege::remove_relation_acl_in_txn(write_txn, name)?;
-    privilege::owner::remove_relation_owners_in_txn(write_txn, name)?;
+    oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::View, name)?;
+    privilege::remove_relation_acl_with(write_txn, name, interruptible)?;
+    privilege::owner::remove_relation_owners_with(write_txn, name, interruptible)?;
     // INSTEAD OF トリガ定義（全テナント分。TABLE-45・Issue #3193）。残置すると同名の表・ビューの再作成で
     // 旧定義が復活する。
-    trigger::remove_triggers_for_table_in_txn(write_txn, name)?;
+    trigger::remove_triggers_for_table_with(write_txn, name, interruptible)?;
     // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する
     // （記録そのものは呼び出し元が最後にまとめる）。
     notes.push(name.to_string());
@@ -6798,6 +6825,7 @@ fn drop_foreign_key_in_txn(
         catalog_table.insert(child_table, encoded.as_slice())?;
         relation_revision::stamp_relation_revision_in_txn(write_txn, child_table)?;
     }
+    oid_ddl::sync_table_dependents_in_txn(write_txn, child_table)?;
     let required = required_key_index_names_in_txn(write_txn, child_table)?;
     crate::key_index::prune_unneeded_indexes_in_txn(write_txn, child_table, &required)?;
     Ok(())
@@ -7226,10 +7254,12 @@ fn view_def_dependence_on(def: &ViewDef, target: &str) -> ViewDependence {
 /// [`revalidate_dependent_views_in_txn`] が呼ぶ。全定義を [`MAX_VIEWS`] 上限付きで 1 回走査し、
 /// `view_def_dependence_on` の逆辺を再帰なしの BFS で辿る（打ち切りは [`MAX_VIEW_CHAIN_WALK`]）。
 /// 本文を再検証できないビュー（`Unverifiable`）と上限超過は fail-closed で拒否する
-/// （`DependentViewsExist(target)`／`ViewLimitExceeded`）。
+/// （`DependentViewsExist(target)`／`ViewLimitExceeded`）。`skip_unverifiable` が真なら
+/// 再検証できないビューは拒否せず閉包へ含め、束縛の分類を呼び出し側（ADD COLUMN の前後比較）に委ねる。
 fn dependent_views_closure_in_txn(
     views_table: &redb::Table<'_, &str, &[u8]>,
     target: &str,
+    skip_unverifiable: bool,
 ) -> Result<Vec<(String, ViewDef)>> {
     let mut all: Vec<(String, ViewDef)> = Vec::new();
     for entry in views_table.iter()? {
@@ -7270,10 +7300,29 @@ fn dependent_views_closure_in_txn(
             Err(_) => unverifiable.push(idx),
         }
     }
+    // `skip_unverifiable` では、依存先を列挙できないビューを拒否せず閉包へ入れる（Issue #3642）。
+    // 本文の形（`view_body_shape`）が失敗しても束縛の分類（`classify_view_body`）は成功し得て、
+    // 逆辺に載らない表へ黙って束縛し直される経路を残さないため。追加前に分類できないものは
+    // 呼び出し側が対象外にし、分類できるものは追加後に束縛結果を比べる。
+    if skip_unverifiable {
+        for &i in &unverifiable {
+            let (name, def) = &all[i];
+            if visited.insert(name.clone()) {
+                if visited.len() > MAX_VIEW_CHAIN_WALK {
+                    return Err(CatalogError::ViewLimitExceeded(
+                        "view reference chain too long".to_string(),
+                    ));
+                }
+                closure.insert(name.clone(), def.clone());
+                queue.push_back(name.clone());
+            }
+        }
+    }
     while let Some(current) = queue.pop_front() {
-        if unverifiable
-            .iter()
-            .any(|&i| all[i].1.base_relation != current)
+        if !skip_unverifiable
+            && unverifiable
+                .iter()
+                .any(|&i| all[i].1.base_relation != current)
         {
             return Err(CatalogError::DependentViewsExist(target.to_string()));
         }
@@ -7296,6 +7345,127 @@ fn dependent_views_closure_in_txn(
     Ok(closure.into_iter().collect())
 }
 
+/// 新しい LATERAL 本文の非修飾の外側参照を作成時の解決（修飾形）へ書き換えた定義のバイト列を返す
+/// （SQL-62 (7)。`encoded` の本文だけを差し替える）。書き換える参照が無い・自己検証が合わない・本文が
+/// 上限を超える・何かが失敗する場合は `None`（呼び出し側は元の定義を保存し、`AddColumnViewGuard` が守る）。
+fn qualified_view_def_in_txn(
+    write_txn: &redb::WriteTransaction,
+    catalog_table: &redb::Table<'_, &'static str, &'static [u8]>,
+    views_table: &redb::Table<'_, &'static str, &'static [u8]>,
+    encoded: &[u8],
+) -> Option<Vec<u8>> {
+    let mut def = decode_view_def(encoded).ok()?;
+    let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql).ok()?;
+    let lookup = TxnViewLookup {
+        write_txn,
+        catalog_table,
+        views_table,
+    };
+    let out = crate::sql::view_resolution::qualify_stored_body(&tokens, &lookup)
+        .ok()
+        .flatten()?;
+    let mut sql = crate::sql::lexer::render_tokens(&out)?;
+    if crate::sql::lexer::stored_body_needs_bool_literal_marker(&out) {
+        sql.insert_str(0, crate::sql::lexer::STORED_BODY_BOOL_LITERAL_MARKER);
+    }
+    if sql.len() > MAX_VIEW_BODY_BYTES {
+        return None;
+    }
+    def.body_sql = sql;
+    encode_view_def(&def).ok()
+}
+
+/// 閉包のビューを現カタログで分類し、LATERAL の外側参照の束縛結果を返す。分類できない本文は
+/// `None`（呼び出し側が前後比較から外す）。
+fn view_binding_snapshot_in_txn(
+    write_txn: &redb::WriteTransaction,
+    catalog_table: &redb::Table<'_, &'static str, &'static [u8]>,
+    views_table: &redb::Table<'_, &'static str, &'static [u8]>,
+    def: &ViewDef,
+) -> std::result::Result<
+    Option<Option<crate::sql::allowlist::LateralBindingSignature>>,
+    SqlSurfaceError,
+> {
+    let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql)
+        .map_err(|_| SqlSurfaceError::payload_too_large("view body"))?;
+    let lookup = TxnViewLookup {
+        write_txn,
+        catalog_table,
+        views_table,
+    };
+    match crate::sql::allowlist::classify_view_body(
+        &tokens,
+        &lookup,
+        crate::sql::allowlist::ViewBodyCheck::Resolved,
+    )? {
+        crate::sql::allowlist::ViewBodyKind::Buffered { stmt, .. } => Ok(Some(
+            crate::sql::allowlist::lateral_binding_signature(&stmt),
+        )),
+        _ => Ok(Some(None)),
+    }
+}
+
+/// `ADD COLUMN` が依存ビューの列束縛を壊す・変えるかを検査する（Issue #3642）。
+/// `before` で追加前の束縛結果を取り、`after` で追加後に同じ分類をして比べる。
+struct AddColumnViewGuard {
+    before: Vec<(
+        String,
+        ViewDef,
+        Option<crate::sql::allowlist::LateralBindingSignature>,
+    )>,
+}
+
+impl AddColumnViewGuard {
+    /// 追加前の束縛結果を記録する。依存ビューが無ければ `None`。
+    fn before(
+        write_txn: &redb::WriteTransaction,
+        catalog_table: &redb::Table<'_, &'static str, &'static [u8]>,
+        views_table: &redb::Table<'_, &'static str, &'static [u8]>,
+        target: &str,
+    ) -> Result<Option<Self>> {
+        let closure = dependent_views_closure_in_txn(views_table, target, true)?;
+        if closure.is_empty() {
+            return Ok(None);
+        }
+        let mut before = Vec::new();
+        for (name, def) in closure {
+            crate::interrupt::check_reason_at("catalog_scan_29")
+                .map_err(CatalogError::Interrupted)?;
+            // 追加前から分類できない本文は、追加前の参照時にもともと失敗するため比較の対象外。
+            // 追加後に分類が成功へ変わる場合も、エラーが結果を返す側へ変わるだけで、
+            // 以前に返った結果が黙って変わることはないため受理してよい。
+            if let Ok(Some(sig)) =
+                view_binding_snapshot_in_txn(write_txn, catalog_table, views_table, &def)
+            {
+                before.push((name, def, sig));
+            }
+        }
+        Ok(Some(Self { before }))
+    }
+
+    /// 追加後の分類が失敗する、または束縛結果が変わるなら `DependentViewsExist(target)`。
+    fn after(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        catalog_table: &redb::Table<'_, &'static str, &'static [u8]>,
+        views_table: &redb::Table<'_, &'static str, &'static [u8]>,
+        target: &str,
+    ) -> Result<()> {
+        for (_, def, sig) in &self.before {
+            crate::interrupt::check_reason_at("catalog_scan_29")
+                .map_err(CatalogError::Interrupted)?;
+            match view_binding_snapshot_in_txn(write_txn, catalog_table, views_table, def) {
+                Ok(Some(now)) if &now == sig => {}
+                Err(SqlSurfaceError::PayloadTooLarge { detail }) if detail != "view body" => {
+                    return Err(CatalogError::ViewLimitExceeded(detail));
+                }
+                _ => return Err(CatalogError::DependentViewsExist(target.to_string())),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `CREATE OR REPLACE VIEW` の置換 txn 内で、未 commit の新定義を前提に `target` の依存ビュー
 /// （推移閉包）を再検証する（TABLE-41 (3)・Issue #1661。[`Storage::create_or_replace_view_checked`]
 /// が insert 後に呼ぶ）。依存ビューごとに (1) 作成時と同じ [`validate_new_view_body_in_txn`]
@@ -7313,7 +7483,7 @@ fn revalidate_dependent_views_in_txn(
     appends_columns: bool,
 ) -> Result<()> {
     let broken = || CatalogError::DependentViewsExist(target.to_string());
-    for (dep_name, def) in dependent_views_closure_in_txn(views_table, target)? {
+    for (dep_name, def) in dependent_views_closure_in_txn(views_table, target, false)? {
         let shape = view_body_shape(&def.body_sql).map_err(|_| broken())?;
         if appends_columns {
             let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql)
@@ -13665,6 +13835,16 @@ pub(crate) fn require_table_schema_write_any_identity(
     write_txn: &redb::WriteTransaction,
     table_name: &str,
 ) -> Result<TableSchema> {
+    require_table_schema_write_any_identity_impl(write_txn, table_name, true)
+}
+
+/// [`require_table_schema_write_any_identity`] の本体。`require_live = false` は複数アクション `ALTER TABLE` の
+/// 中間状態（生存列 0 本）を読み戻す OID 台帳の同期専用で、最終状態の検証は呼び出し側の ALTER が行う。
+pub(crate) fn require_table_schema_write_any_identity_impl(
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    require_live: bool,
+) -> Result<TableSchema> {
     let catalog_table = match write_txn.open_table_logged(CATALOG_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => {
@@ -13678,7 +13858,29 @@ pub(crate) fn require_table_schema_write_any_identity(
     let bytes = guard.value().to_vec();
     drop(guard);
     let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
-    decode_schema_with_resolver(table_name, &bytes, &mut resolve)
+    decode_schema_with_resolver_impl(table_name, &bytes, &mut resolve, require_live)
+}
+
+/// 表のスキーマを、書き込みの有無を問わない入力源から読む（複数アクション `ALTER TABLE` の中間状態も許す）。
+/// OID 台帳の後付けが従属物の鍵を導くために使う。表が無ければ `TableNotFound`。
+pub(crate) fn table_schema_any_identity_in_src(
+    src: &impl crate::storage::read_source::ReadSource,
+    table_name: &str,
+) -> Result<TableSchema> {
+    let table = match src.open_table(CATALOG_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Err(CatalogError::TableNotFound(table_name.to_string()))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let guard = table
+        .get(table_name)?
+        .ok_or_else(|| CatalogError::TableNotFound(table_name.to_string()))?;
+    let bytes = guard.value().to_vec();
+    drop(guard);
+    let mut resolve = |name: &str| get_enum_type_in_read_txn(src, name);
+    decode_schema_with_resolver_impl(table_name, &bytes, &mut resolve, false)
 }
 
 /// 検証済みのスキーマを同じ write txn で [`CATALOG_TABLE`] へ書き戻す（`validate_schema` →
@@ -13693,6 +13895,8 @@ pub(crate) fn write_schema_in_txn(
     let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
     catalog_table.insert(schema.name.as_str(), encoded.as_slice())?;
     relation_revision::stamp_relation_revision_in_txn(write_txn, schema.name.as_str())?;
+    drop(catalog_table);
+    oid_ddl::sync_table_dependents_in_txn(write_txn, schema.name.as_str())?;
     Ok(())
 }
 
@@ -14057,6 +14261,12 @@ impl Storage {
         }
         // 予約された作成者を所有者として同じ txn に書く（Issue #2236。別 txn だと DROP・同名再作成と競合する）。
         privilege::owner::apply_pending_relation_owner_in_txn(write_txn, schema.name.as_str())?;
+        oid_ddl::register_created_in_txn(
+            write_txn,
+            oid_ledger::OidObjectKind::Table,
+            schema.name.as_str(),
+        )?;
+        oid_ddl::sync_table_dependents_in_txn(write_txn, schema.name.as_str())?;
         Ok(())
     }
 
@@ -14345,6 +14555,7 @@ impl Storage {
                     return Err(CatalogError::TableNotFound(name.to_string()));
                 }
             }
+            oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::Table, name)?;
             // `CATALOG_TABLE` のハンドルは上のブロックを抜けた時点で解放済み
             // （`TableAlreadyOpen` 回避）。
             write_txn.delete_table_logged(user_rows_table_def(&user_rows_table_name(name)))?;
@@ -14539,6 +14750,28 @@ impl Storage {
         validate_relation_key(table_name)?;
         validate_identifier(column_name)?;
         if column_name == "id" || column_name == "tenant_id" || column_name == "visibility" {
+            return Err(CatalogError::ProtectedColumn(column_name.to_string()));
+        }
+        Ok(())
+    }
+
+    /// [`Self::validate_alter_column_target`] から `id` を除いた版（DROP COLUMN・ALTER COLUMN TYPE・
+    /// RENAME COLUMN 用）。`id` が疑似列の表への操作は、スキーマを読んだ後の本体が `ProtectedColumn` で拒否する。
+    pub(crate) fn validate_alter_column_target_except_id(
+        table_name: &str,
+        column_name: &str,
+    ) -> Result<()> {
+        validate_relation_key(table_name)?;
+        validate_identifier(column_name)?;
+        if column_name == "tenant_id" || column_name == "visibility" {
+            return Err(CatalogError::ProtectedColumn(column_name.to_string()));
+        }
+        Ok(())
+    }
+
+    /// 疑似列 `id` を持つ表（従来方式・移行済み）で、`id`（ASCII 大文字小文字無視）への操作を拒否する最下層ガード。
+    fn reject_pseudo_id_target(schema: &TableSchema, column_name: &str) -> Result<()> {
+        if schema.has_pseudo_id() && column_name.eq_ignore_ascii_case("id") {
             return Err(CatalogError::ProtectedColumn(column_name.to_string()));
         }
         Ok(())
@@ -14773,6 +15006,7 @@ impl Storage {
     }
 
     /// 列をカタログへ足す共通本体（行は読まない）。列を足す前と後のスキーマを返す。
+    /// 依存ビューの列束縛が壊れる・変わる追加は `DependentViewsExist`（`0A000`）で拒否する。
     /// 生成列の可否の判定は呼び出し元（[`Self::alter_table_add_column_in_txn`] のガードと
     /// [`Self::alter_table_add_generated_column_in_txn`]）の責務。
     fn add_column_to_catalog_in_txn(
@@ -14854,12 +15088,18 @@ impl Storage {
                 });
             }
             let old_schema = schema.clone();
+            let views_table = write_txn.open_table_logged(VIEWS_TABLE)?;
+            let guard = AddColumnViewGuard::before(write_txn, &table, &views_table, table_name)?;
             schema.columns.push(column);
             let encoded = encode_schema(&schema)?;
             table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
+            if let Some(guard) = guard {
+                guard.after(write_txn, &table, &views_table, table_name)?;
+            }
             (old_schema, schema)
         };
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(result)
     }
 
@@ -14899,11 +15139,7 @@ impl Storage {
         column_name: &str,
         behavior: DropBehavior,
     ) -> Result<Vec<String>> {
-        validate_relation_key(table_name)?;
-        validate_identifier(column_name)?;
-        if column_name == "id" || column_name == "tenant_id" || column_name == "visibility" {
-            return Err(CatalogError::ProtectedColumn(column_name.to_string()));
-        }
+        Self::validate_alter_column_target_except_id(table_name, column_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         let (dropped_sequence_ids, cascaded) = Self::alter_table_drop_column_with_behavior_in_txn(
             &write_txn,
@@ -15066,6 +15302,7 @@ impl Storage {
                     }
                     _ => None,
                 });
+            Self::reject_pseudo_id_target(&schema, column_name)?;
             let (logical_index, physical_index, ty) =
                 target.ok_or_else(|| CatalogError::ColumnNotFound(column_name.to_string()))?;
             if ty.is_vector_family() {
@@ -15191,6 +15428,7 @@ impl Storage {
             table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         // 削除した列を含む索引宣言（TASK-206・INDEX-7、Issue #908）も同一 txn で
         // 削除する（[`delete_indexes_referencing_column_in_txn`] 参照）。
         delete_indexes_referencing_column_in_txn(write_txn, table_name, column_name)?;
@@ -15252,10 +15490,7 @@ impl Storage {
         // ASCII の大文字小文字を無視して判定し、RLS 内部列を隠蔽する列を作らせない
         // （SQL 表層は構文段でも拒否する多層防御）。
         for name in [old_name, new_name] {
-            if name.eq_ignore_ascii_case("id")
-                || name.eq_ignore_ascii_case("tenant_id")
-                || name.eq_ignore_ascii_case("visibility")
-            {
+            if name.eq_ignore_ascii_case("tenant_id") || name.eq_ignore_ascii_case("visibility") {
                 return Err(CatalogError::ProtectedColumn(name.to_string()));
             }
         }
@@ -15312,6 +15547,8 @@ impl Storage {
             let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
             decode_schema_with_resolver(table_name, &existing, &mut resolve)?
         };
+        Self::reject_pseudo_id_target(&schema, old_name)?;
+        Self::reject_pseudo_id_target(&schema, new_name)?;
         if !schema.columns.iter().any(|c| c.name == old_name) {
             return Err(CatalogError::ColumnNotFound(old_name.to_string()).into());
         }
@@ -15679,6 +15916,12 @@ impl Storage {
                         .insert(new_index.as_str(), blob.as_slice())
                         .map_err(CatalogError::from)?;
                 }
+                oid_ddl::move_renamed_in_txn(
+                    write_txn,
+                    oid_ledger::OidObjectKind::Index,
+                    old_index,
+                    new_index,
+                )?;
                 if *is_gin {
                     let old_gin = user_gin_table_name(old_index);
                     let new_gin = user_gin_table_name(new_index);
@@ -15894,6 +16137,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         // 永続一意索引（TABLE-16・TASK-204、Issue #1070）を無効化する。索引の
         // マーカーは列宣言のシグネチャを保持しており本来は自動で不一致検出
         // されるが、`ADD UNIQUE` の直後に索引テーブルごと削除しておくことで
@@ -16040,6 +16284,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         write_txn.delete_table_logged(user_uniq_table_def(&user_uniq_table_name(table_name)))?;
         Ok(confirmed_name)
     }
@@ -16319,6 +16564,8 @@ impl Storage {
             .insert(table_name, encoded.as_slice())
             .map_err(CatalogError::from)?;
         relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
+        drop(catalog_table);
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(AlterApply::Applied)
     }
 
@@ -16457,6 +16704,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(AlterApply::Applied)
     }
 
@@ -16624,6 +16872,7 @@ impl Storage {
                 .map_err(CatalogError::from)?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(confirmed_name)
     }
 
@@ -16806,6 +17055,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         Ok(confirmed_name)
     }
 
@@ -16963,6 +17213,7 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
+        oid_ddl::sync_table_dependents_in_txn(write_txn, table_name)?;
         // PRIMARY KEY 削除時は永続一意索引を無効化する（PK も UNIQUE も残らない場合
         // `enforce_unique_keys_in_txn` は即 return し、古い索引が残り続けるのを防ぐ。
         // Issue #1196）。
@@ -17283,7 +17534,7 @@ impl Storage {
         )
             -> Result<(ColumnType, Option<crate::collation::Collation>, AlterPlan)>,
     ) -> std::result::Result<(), AlterCheckError> {
-        Self::validate_alter_column_target(table_name, column_name)?;
+        Self::validate_alter_column_target_except_id(table_name, column_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         // 本体の最後の書き込みの後に、対象表の世代更新 → 最終確認 → DDL 印の一括適用を入口で 1 回だけ行う。
         let notes =
@@ -17307,7 +17558,7 @@ impl Storage {
         )
             -> Result<(ColumnType, Option<crate::collation::Collation>, AlterPlan)>,
     ) -> std::result::Result<Vec<String>, AlterCheckError> {
-        Self::validate_alter_column_target(table_name, column_name)?;
+        Self::validate_alter_column_target_except_id(table_name, column_name)?;
         // 直接参照する matview があれば列単位の追随が入るまで（別 Issue で追跡）拒否する（TABLE-42・
         // Issue #1664 の暫定ガード。文言はビューの既存拒否と揃える）。
         if !materialized::materialized_views_referencing_with(write_txn, table_name, true)?
@@ -17357,6 +17608,7 @@ impl Storage {
             };
             let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
             let old_schema = decode_schema_with_resolver(table_name, &existing, &mut resolve)?;
+            Self::reject_pseudo_id_target(&old_schema, column_name)?;
             let mut schema = old_schema.clone();
             let logical_index = schema
                 .columns
@@ -17621,6 +17873,8 @@ impl Storage {
             )));
         }
         table.insert(name, encoded)?;
+        drop(table);
+        oid_ddl::register_created_in_txn(write_txn, oid_ledger::OidObjectKind::EnumType, name)?;
         Ok(())
     }
 
@@ -17751,6 +18005,8 @@ impl Storage {
         if table.remove(name)?.is_none() {
             return Err(CatalogError::TypeNotFound(name.to_string()));
         }
+        drop(table);
+        oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::EnumType, name)?;
         Ok(())
     }
 
@@ -17895,12 +18151,18 @@ impl Storage {
                     "too many views".to_string(),
                 ));
             }
-            views_table.insert(name, encoded)?;
+            let qualified = if shape.buffered {
+                qualified_view_def_in_txn(write_txn, &catalog_table, &views_table, encoded)
+            } else {
+                None
+            };
+            views_table.insert(name, qualified.as_deref().unwrap_or(encoded))?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, name)?;
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, name);
             // 予約された作成者を所有者として同じ txn に書く（Issue #2236）。
             privilege::owner::apply_pending_relation_owner_in_txn(write_txn, name)?;
+            oid_ddl::register_created_in_txn(write_txn, oid_ledger::OidObjectKind::View, name)?;
         }
         Ok(())
     }
@@ -17930,17 +18192,20 @@ impl Storage {
     ) -> Result<Vec<CascadedObject>> {
         validate_relation_key(name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        let cascaded = Self::drop_view_with_behavior_in_txn(&write_txn, name, behavior)?;
+        let cascaded = Self::drop_view_with_behavior_in_txn(&write_txn, name, behavior, false)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(cascaded)
     }
 
     /// [`Self::drop_view_with_behavior`] の write txn 内本体（begin・commit を含まない。Issue #3315）。
     /// 明示・暗黙 Tx の `DROP VIEW` と共有する。`Err` の場合は呼び出し側が txn を破棄する。
+    /// `interruptible` が真（共有 write txn）のときだけ、`Cascade` の依存列挙・連鎖削除・全テナント分の掃除と
+    /// 記録直前の最終確認（`ddl_final`）で文の期限・切断検出を確認する（`Restrict` は確認点を持たない）。
     pub(crate) fn drop_view_with_behavior_in_txn(
         write_txn: &redb::WriteTransaction,
         name: &str,
         behavior: DropBehavior,
+        interruptible: bool,
     ) -> Result<Vec<CascadedObject>> {
         validate_relation_key(name)?;
         {
@@ -17978,6 +18243,7 @@ impl Storage {
                 relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
                 // ビューの権限（ACL。全テナント分。SQL-40・Issue #1961）。同名再作成へ旧付与を引き継がせない。
                 drop(views_table);
+                oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::View, name)?;
                 privilege::remove_relation_acl_in_txn(write_txn, name)?;
                 privilege::owner::remove_relation_owners_in_txn(write_txn, name)?;
                 // INSTEAD OF トリガ定義（全テナント分。TABLE-45・Issue #3193）。
@@ -17987,19 +18253,23 @@ impl Storage {
                 Vec::new()
             }
             DropBehavior::Cascade => {
-                let closure = dependency::enumerate_drop_dependents_in_txn(
+                let closure = dependency::enumerate_drop_dependents_with(
                     write_txn,
                     &[dependency::DropTarget::View(name.to_string())],
+                    interruptible,
                 )?;
                 if closure.conservative {
                     return Err(CatalogError::DependentViewsExist(name.to_string()));
                 }
-                // `DROP VIEW` の連鎖削除は中断しない（対象外。確認点の追加は別途）。書き込みをすべて終えた後に
-                // DDL 印を 1 回だけ記録する。
+                // 書き込みをすべて終えた後に DDL 印を 1 回だけ記録する（中断した文はフレームを変えない）。
                 let (cascaded, mut notes) =
-                    apply_cascaded_objects_in_txn(write_txn, closure.objects, false)?;
-                drop_view_in_txn(write_txn, name, &mut notes)?;
-                apply_ddl_records(write_txn, &notes);
+                    apply_cascaded_objects_in_txn(write_txn, closure.objects, interruptible)?;
+                drop_view_in_txn(write_txn, name, &mut notes, interruptible)?;
+                if interruptible {
+                    confirm_ddl_records_then_note(write_txn, &notes)?;
+                } else {
+                    apply_ddl_records(write_txn, &notes);
+                }
                 cascaded
             }
         };
@@ -18413,11 +18683,18 @@ impl Storage {
                 );
             }
             index_table.insert(def.name.as_str(), encoded.as_slice())?;
+            oid_ddl::register_created_in_txn(
+                write_txn,
+                oid_ledger::OidObjectKind::Index,
+                def.name.as_str(),
+            )?;
             if let Some(updated) = &unique_schema {
                 let encoded_schema = encode_schema(updated)?;
                 let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
                 catalog_table.insert(def.table.as_str(), encoded_schema.as_slice())?;
                 relation_revision::stamp_relation_revision_in_txn(write_txn, def.table.as_str())?;
+                drop(catalog_table);
+                oid_ddl::sync_table_dependents_in_txn(write_txn, def.table.as_str())?;
             }
             // GIN 相当索引（INDEX-8、Issue #2207）の初回構築。同じ write txn で全テナント・全可視性の
             // 既存行を 1 回だけ走査して抽出・上限検証・ポスティング書き込みを行う。上限超過は `54000`
@@ -18516,6 +18793,7 @@ impl Storage {
             }
             return Err(CatalogError::IndexNotFound(name.to_string()));
         };
+        oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::Index, name)?;
         delete_gin_index_table_in_txn(write_txn, &def)?;
         // matview の索引に紐づく文脈ごとの一意性の有効性を、宣言の削除と同じ txn で全文脈から外す（Issue #3858）。
         if materialized_view_exists_in_txn(write_txn, &def.table)? {
@@ -18832,7 +19110,12 @@ impl Storage {
                     ));
                 }
             }
-            views_table.insert(name, encoded)?;
+            let qualified = if shape.buffered {
+                qualified_view_def_in_txn(write_txn, &catalog_table, &views_table, encoded)
+            } else {
+                None
+            };
+            views_table.insert(name, qualified.as_deref().unwrap_or(encoded))?;
             relation_revision::stamp_relation_revision_in_txn(write_txn, name)?;
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, name);
@@ -18840,6 +19123,7 @@ impl Storage {
             // （置換は既存の所有者を変えない。Issue #2236）。
             if current.is_none() {
                 privilege::owner::apply_pending_relation_owner_in_txn(write_txn, name)?;
+                oid_ddl::register_created_in_txn(write_txn, oid_ledger::OidObjectKind::View, name)?;
             }
             // 置換（旧定義あり）では、未 commit の新定義を前提に依存ビューを同一 txn で
             // 再検証する。失敗は `?` で txn ごと破棄され、旧定義が残る（原子性）。
@@ -19697,7 +19981,7 @@ pub(crate) fn relation_or_sequence_exists_in<R: crate::storage::read_source::Rea
 impl Storage {
     /// `DROP TABLE ... CASCADE` の依存の閉包に matview が入るかを共有 write txn 上で読み取る（Issue #3746）。
     /// Tx 内の SCHEMA 配下の `DROP TABLE` が、matview を道連れにする形を何も書く前に拒否するための読み取り専用の窓口
-    /// （`txn_ddl.rs` の `DropTable` の腕が呼ぶ。matview の道連れは #3632・#3703 が未決のため先取りしない）。
+    /// （`txn_ddl.rs` の `DropTable` の腕が呼ぶ。matview の道連れが包含の認可（`42501`）の対象かを判定する）。
     /// 対象の解決は本体（`drop_tables_collecting_sequences` の Phase 1）と同じ順序・同じ誤りで行い、
     /// 種別違いは `WrongObjectKind`（`42809`）、`IF EXISTS` なしの不在は `TableNotFound`（`42P01`）で返す
     /// （matview の事前拒否の `0A000` が autocommit と同じ SQLSTATE を隠さないため）。`IF EXISTS` の不在だけを読み飛ばす。
@@ -19754,7 +20038,7 @@ impl Storage {
 
     /// `DROP VIEW ... CASCADE` の依存の閉包に matview が入るかを共有 write txn 上で読み取る（Issue #4020）。
     /// Tx 内の SCHEMA 配下の `DROP VIEW` が、matview を道連れにする形を何も書く前に拒否するための読み取り専用の窓口
-    /// （`txn_ddl.rs` の `recheck_drop_view_schema_in_write_txn` が呼ぶ。matview の道連れは #3703 が未決のため先取りしない）。
+    /// （`txn_ddl.rs` の `recheck_drop_view_schema_in_write_txn` が呼ぶ。matview の道連れが包含の認可（`42501`）の対象かを判定する）。
     /// 対象の解決は本体（`drop_view_with_behavior_in_txn`）と同じ順序・同じ誤りで行い、種別違いは `WrongObjectKind`
     /// （`42809`）、`IF EXISTS` なしの不在は `ViewNotFound`（`42P01`）、標準形の関数の依存は `2BP01` を先に返す
     /// （事前拒否の `0A000` が autocommit と同じ SQLSTATE を隠さないため）。`IF EXISTS` の不在は偽。依存を正確に検証
@@ -21019,6 +21303,10 @@ pub(super) fn drop_schema_enum_types_in_txn(
     let mut table = write_txn.open_table_logged(ENUM_TYPES_TABLE)?;
     for ty in types {
         table.remove(ty.as_str())?;
+    }
+    drop(table);
+    for ty in types {
+        oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::EnumType, ty)?;
     }
     Ok(())
 }

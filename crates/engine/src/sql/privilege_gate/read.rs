@@ -79,7 +79,8 @@ pub(crate) fn classify(parsed: &ParsedSql) -> ReadRequirement {
             // FETCH／CLOSE は DECLARE の時点で確定した結果を読むだけで、再検査しない（`sql-cursor.md` §1）。
             CursorStatement::Fetch { .. }
             | CursorStatement::Move { .. }
-            | CursorStatement::Close { .. } => NotApplicable,
+            | CursorStatement::Close { .. }
+            | CursorStatement::CloseAll => NotApplicable,
         },
         // 永続側の文はセッション経由で包まれていても同じ検査を受ける。一時表だけを読む文はセッションの
         // 所有物なので検査しない（混在は振り分けの段で `0A000`）。
@@ -314,8 +315,23 @@ fn schema_ids_of_names(names: &[String]) -> Vec<u64> {
     out
 }
 
-// 結線は #3340（`DECLARE` が権限ゲートの記録つき入口を呼んで記録を受け取る）。それまでは単体テストだけが呼ぶ。
-#[cfg_attr(not(test), allow(dead_code))]
+/// 解決済みトークン列の `Ident` が持つ内部キー（`#<id>.<名>`）の SCHEMA ID（重複なし。出現順）。
+fn schema_ids_of_tokens(tokens: &[Token]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for t in tokens {
+        let Token::Ident(name) = t else { continue };
+        if let Ok(crate::catalog::namespace::RelationKey::InSchema { schema_id, .. }) =
+            crate::catalog::namespace::RelationKey::parse(name.as_str())
+        {
+            if !out.contains(&schema_id) {
+                out.push(schema_id);
+            }
+        }
+    }
+    out
+}
+
+// `DECLARE ... WITH HOLD` が記録つき入口を呼んで記録を受け取る（#4401）。
 impl<'s, R: crate::storage::read_source::ReadSource> GateRecord<'s, R> {
     /// 3 点から記録を作る（単体テスト専用。名前と SCHEMA は、ゲートと同じ関数（`gate_relation_names`）で導く。本番の入口は
     /// ゲートの評価点 [`require_read_privileges_declared_in_txn`] が返す記録だけで、評価した値をそのまま入れる）。
@@ -388,7 +404,6 @@ impl<'s, R: crate::storage::read_source::ReadSource> GateRecord<'s, R> {
 ///
 /// 判定は既存のゲートと同じ（`evaluate_in_txn`・`check`）。記録を使わない既存の入口（`require_read_privileges*`）は変えず、この入口だけが
 /// 保持用のデータ（トークン列の複製など）を所有する。
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn require_read_privileges_declared_in_txn<
     's,
     R: crate::storage::read_source::ReadSource,
@@ -410,6 +425,14 @@ pub(crate) fn require_read_privileges_declared_in_txn<
     let eval_names = checked_recorded_names(&wants)?;
     // 記録する SCHEMA: 解決器が確かめた SCHEMA（全位置）と、評価した名前から導いた SCHEMA の和（多めに要求する側）。
     let mut schema_ids = resolved.verified_schemas().to_vec();
+    // `DECLARE` の `tokens` は構文解析段で解決済み（修飾名は内部キー `#<id>.<名>` の `Ident`）のため、解決器は呼ばれず
+    // `verified_schemas` が空になりうる。関数・型・シーケンスなど表の位置ではない参照の SCHEMA も落とさないよう、
+    // 解決済みトークンの内部キーからも SCHEMA を導く。
+    for id in schema_ids_of_tokens(resolved_tokens) {
+        if !schema_ids.contains(&id) {
+            schema_ids.push(id);
+        }
+    }
     for id in schema_ids_of_names(&names) {
         if !schema_ids.contains(&id) {
             schema_ids.push(id);
@@ -505,6 +528,45 @@ pub(crate) enum AclSource<'a> {
     Snapshot(&'a redb::ReadTransaction),
     /// 共有 write txn（同じ Tx の未 commit の GRANT・REVOKE・作成を含む）。
     Writer(&'a redb::WriteTransaction),
+    /// `Writer` で判定し、加えて「確定済みカタログに無い名前（同じ Tx で作った関係）を文が直接参照していれば `42P01`」を課す。
+    /// 確定済みカタログは存在の照合にだけ使い、受理には使わない（拒否を足す側にしか働かない。Issue #4343）。
+    WriterGuarded(&'a redb::WriteTransaction),
+}
+
+impl<'a> AclSource<'a> {
+    /// 共有 write txn を読む変種ならその write txn（USAGE の再検査など、writer だけが要る呼び出し元が使う）。
+    pub(crate) fn write_txn(self) -> Option<&'a redb::WriteTransaction> {
+        match self {
+            Self::Writer(w) | Self::WriterGuarded(w) => Some(w),
+            Self::Latest | Self::Snapshot(_) => None,
+        }
+    }
+}
+
+/// [`AclSource::WriterGuarded`] の存在照合。`names` のうち確定済みカタログに無く、解析が実在を確認した名前
+/// （`parsed_relations`）があれば、同じ Tx で作った関係として `42P01`（名前部だけ）で拒否する。
+fn reject_names_created_in_txn(
+    storage: &Storage,
+    tenant: &str,
+    role_id: u64,
+    names: &[String],
+    parsed_relations: &[String],
+) -> Result<(), SqlSurfaceError> {
+    use redb::ReadableDatabase;
+    let rt = storage
+        .db()
+        .begin_read()
+        .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
+    let grants = relation_grants_in_txn(&rt, tenant, names, role_id)
+        .map_err(crate::catalog::table_lookup_error)?;
+    for (name, granted) in names.iter().zip(&grants) {
+        if granted.is_none() && parsed_relations.iter().any(|p| p == name) {
+            return Err(SqlSurfaceError::undefined_table(
+                crate::catalog::namespace::relation_name_part(name),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for AclSource<'_> {
@@ -513,6 +575,7 @@ impl std::fmt::Debug for AclSource<'_> {
             Self::Latest => "Latest",
             Self::Snapshot(_) => "Snapshot",
             Self::Writer(_) => "Writer",
+            Self::WriterGuarded(_) => "WriterGuarded",
         })
     }
 }
@@ -615,6 +678,24 @@ pub(super) fn require_relations_bits(
             tokens,
             parsed_relations,
         ),
+        AclSource::WriterGuarded(w) => {
+            reject_names_created_in_txn(
+                storage,
+                tenant,
+                principal.current_role_id().unwrap_or(0),
+                &names,
+                parsed_relations,
+            )?;
+            evaluate_in_txn(
+                principal,
+                w,
+                tenant,
+                &names,
+                wants,
+                tokens,
+                parsed_relations,
+            )
+        }
         // 失敗・不在でも `Latest` へ落とさない（fail-closed）。
         AclSource::Writer(w) => evaluate_in_txn(
             principal,
@@ -793,6 +874,58 @@ pub(crate) fn require_table_select(
         AclSource::Latest,
         &[],
     )
+}
+
+/// 呼び出し主体が `relation` に付与を 1 つも持たないか（表単位・列単位とも。INHERIT 閉包・PUBLIC を含み、
+/// 所有者は付与ありと数える）。
+/// - 戻り値: `Some(true)` は付与ゼロ、`Some(false)` は付与あり、`None` は ACL 源に `relation` が無い。
+/// - 現在ロール未束縛・運用者権限は `Some(false)`（呼び出し側は従来どおり判定する）。
+/// - エラー: 読み取りの失敗・中断は伝播する（fail-closed）。
+pub(crate) fn relation_grant_absence(
+    storage: &Storage,
+    tenant: &str,
+    session: &SessionState,
+    relation: &str,
+    acl_src: AclSource<'_>,
+) -> Result<Option<bool>, SqlSurfaceError> {
+    let principal = Principal::from_session(session);
+    if !principal.needs_acl_lookup() {
+        return Ok(Some(false));
+    }
+    let role_id = principal.current_role_id().unwrap_or(0);
+    let keys = [relation.to_string()];
+    let grants = match acl_src {
+        AclSource::Snapshot(src) => relation_grants_in_txn(src, tenant, &keys, role_id),
+        AclSource::Writer(src) => relation_grants_in_txn(src, tenant, &keys, role_id),
+        AclSource::WriterGuarded(src) => {
+            // 同じ Tx で作った関係（確定済みに無い）は、`Latest` と同じく ACL 源に無いものとして扱う。
+            use redb::ReadableDatabase;
+            let rt = storage
+                .db()
+                .begin_read()
+                .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
+            let committed = relation_grants_in_txn(&rt, tenant, &keys, role_id)
+                .map_err(crate::catalog::table_lookup_error)?;
+            if committed.first().is_none_or(Option::is_none) {
+                return Ok(None);
+            }
+            relation_grants_in_txn(src, tenant, &keys, role_id)
+        }
+        AclSource::Latest => {
+            use redb::ReadableDatabase;
+            let rt = storage
+                .db()
+                .begin_read()
+                .map_err(|e| crate::catalog::table_lookup_error(e.into()))?;
+            relation_grants_in_txn(&rt, tenant, &keys, role_id)
+        }
+    }
+    .map_err(crate::catalog::table_lookup_error)?;
+    Ok(grants
+        .into_iter()
+        .next()
+        .flatten()
+        .map(|g| g.table_bits == 0 && g.column_bits.is_empty()))
 }
 
 #[cfg(test)]

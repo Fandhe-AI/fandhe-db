@@ -199,12 +199,39 @@ Describe は検証していなかったため範囲外の値が Describe だけ�
 - `INTERSECT ALL`／`EXCEPT ALL` の右辺の出現数表も文全体の累計バイト予算に計上する（超過は `54000`）。
 - 全体の `LIMIT n` は、この順序の先頭から n 件。
 
+## 全体 `ORDER BY` の `TIMESTAMPTZ` キー（Issue #4357・SQL-29 のポインタ）
+
+- 比較クラス `CmpClass::TimestampTz`（UTC マイクロ秒の i64 で時点を比べる。表示用のセッション TimeZone に依存しない）を
+  `plan_set_order_by` の中だけで対応付ける。共有の `cmp_class` は `TIMESTAMPTZ` に `None` を返したままで、JOIN・ビューの外側
+  `ORDER BY`・再帰 CTE・マテリアライズドビューの判定の受理は広げない。
+- 受けるのは `Scalar` 列と、型が `TIMESTAMPTZ` の `Computed` 列（集計枝の `min`／`max` 等。セルは `Cell::TimestampTz` か `NULL`）。
+  クラスとセルが食い違えば黙って比べず `Internal` で止める。
+- ビューを外側から `ORDER BY ts` する形（`view_buffered`）、`TIMESTAMP` と `TIMESTAMPTZ` が混在する枝（`42804`）は変えない。
+- PG17 照合: `scripts/pg17_compare.sh scripts/pg17_compare/set_operation_order_by/`（`postgres:17.11`）。`UNION`／`INTERSECT`／
+  `EXCEPT`（各 `ALL` 含む）× `ORDER BY ts, tag`・`1 DESC, 2`・`NULLS FIRST`・`DESC NULLS LAST`・`LIMIT/OFFSET` の 30 件を、
+  NULL・枝をまたぐ同値・1970 年より前・入力オフセット違い（`09:00+09` と `00:30+00` の順が文字列順と食い違う値）で流し、全件一致
+  （`same=1 diff=0`）。PG17 が拒否する形は見つからなかった。`infinity` は本実装で未確認のため入れていない。
+  なお時刻リテラルは本実装で `HH:MM:SS` の秒付きが必要（秒なしは `22007`）で、シナリオは秒付きで書く。
+- 受理の確認は `set_operation_order_by_accepts_timestamptz_keys`。`CREATE VIEW` は本文を使用時に検査するため、`VECTOR` キーのビューは
+  作成後の読み出しが `0A000` になる（次節）。
+
+## 全体 `ORDER BY` の `VECTOR` キー（意図的な拒否・Issue #4369）
+
+親 #3534 のオーナー判断（2026-12-13）で意図的な拒否として記録する。注記書式は [rejection-pin-annotation.md](rejection-pin-annotation.md)。
+
+- 拒否する形: 集合演算の結果全体への `ORDER BY` で、ソートキーが `VECTOR` 列のもの。結果列名（`ORDER BY embedding`）でも序数（`ORDER BY 1`）でも拒否する。
+  そのキーを本文に持つビューは、作成時か読み出し時に拒否する
+- SQLSTATE: `0A000`。Describe と Execute で一致し、文言はテナントによらず同じで値を含まない。拒否はビュー・可視行に副作用を残さない
+- 理由（設計上の対象外）: `VECTOR` には全順序の比較クラス（`CmpClass`）を定めておらず、ソートキーに使えない。黙って比べずに並べたり未ソートの行を返したりせず、拒否する（fail-closed）
+- PostgreSQL 17 との差: PG17 本体には `VECTOR` 型が無く、比べる相手になる挙動が無い。拡張の挙動は照合の基準にしない
+- 固定するテスト: `set_operation_order_by_rejects_vector_key`（`sql_t01_39/sql29_set_operations.rs`）
+
 ## スコープ外（Issue #929・#3270・#3271 の対象外事項）
 
 - `DISTINCT`・ベクトル順位付けを含む枝（集合演算の結果全体に対する `ORDER BY` は構文・束縛を
   Issue #3266、実行を Issue #3267 で対応済み。集計の枝・括弧付き枝の `ORDER BY`／`LIMIT`／`OFFSET` は Issue #1191 で対応済み）。
   全体 `ORDER BY` の未対応は、比較できない型・ICU 照合のキー、`FETCH ... WITH TIES`（いずれも
-  `0A000`／`42601`。経緯は親 Issue #3265 の配下。現在の受け皿は、`TIMESTAMPTZ`・`VECTOR` のソートキー型の未対応が Issue #3534。それ以外の比較できない型・ICU 照合・`FETCH ... WITH TIES` は受け皿の Issue が未定）
+  `0A000`／`42601`。経緯は親 Issue #3265 の配下。`TIMESTAMPTZ` のソートキーは Issue #4357 で対応済み。`VECTOR` のソートキーは意図的な拒否（前節。Issue #4369）。それ以外の比較できない型・ICU 照合・`FETCH ... WITH TIES` は受け皿の Issue が未定）
 - 式射影の枝・定数枝（Issue #3270・#3271 で結果と `EXPLAIN` を対応済み）の残る未対応（受け皿の Issue は未定）:
   全枝が定数の集合演算とその `EXPLAIN`（`0A000`）、定数枝の集計・`WHERE`／`HAVING`・括弧付き定数枝の
   `LIMIT`／`OFFSET`（`42601`）、型の決まらない `NULL`・文字列リテラルの型解決（`42703`／`42804`）、

@@ -330,27 +330,51 @@ fn runtime_error_leaves_no_side_effects_and_no_ledger_entry() {
     assert_eq!(r.rows_affected, 2);
 }
 
-/// 写像できない形（source の疑似列 `id`・VECTOR 列）は束縛段で `0A000`。台帳を消費しない。
-// source の疑似列 id・VECTOR 列を式で参照する RETURNING の拒否
-// tracked: #3534
+/// source の疑似列 `id` は式から参照できる（Issue #4362）。UPDATE FROM・DELETE USING とも BIGINT。
 #[test]
-fn source_pseudo_id_and_vector_inputs_fail_closed() {
+fn source_pseudo_id_is_accepted_in_expressions() {
+    let alice = ctx("alice");
+    let (core, _g) = new_core("sql53-retx-sid");
+    seed(&core, &alice);
+    let r = returning(
+        &core,
+        &alice,
+        "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING s.id + 1 AS n",
+    )
+    .expect("update from");
+    assert_eq!(names(&r), vec!["n".to_string()]);
+    let mut got = rows(&r);
+    got.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(got, vec![vec![int(2)], vec![int(3)]]);
+    let r = returning(
+        &core,
+        &alice,
+        "DELETE FROM t USING s WHERE t.k = s.k RETURNING s.id * 2",
+    )
+    .expect("delete using");
+    let mut got = rows(&r);
+    got.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(got, vec![vec![int(2)], vec![int(4)]]);
+}
+
+/// 写像できない型（VECTOR 列）の式参照は束縛段で `0A000`。台帳を消費しない。
+// VECTOR 列を式で参照する RETURNING の拒否
+// tracked: #4362
+#[test]
+fn source_vector_inputs_fail_closed() {
     let alice = ctx("alice");
     let (core, _g) = new_core("sql53-retx-rej");
     seed(&core, &alice);
-    for (i, expr) in ["s.id + 1", "vector_dims(s.embedding)"].iter().enumerate() {
-        let before = xs(&core, &alice);
-        let sql = format!(
-            "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING {expr} USING OPERATION_ID 'rej-{i}'"
-        );
-        let err = run(&core, &alice, &sql).expect_err(&sql);
-        assert_eq!(err.wire_code(), "0A000", "{sql}");
-        assert_eq!(before, xs(&core, &alice));
-        let ok = format!(
-            "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING s.v USING OPERATION_ID 'rej-{i}'"
-        );
-        returning(&core, &alice, &ok).expect("op id was not consumed");
-    }
+    let expr = "vector_dims(s.embedding)";
+    let before = xs(&core, &alice);
+    let sql = format!(
+        "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING {expr} USING OPERATION_ID 'rej-0'"
+    );
+    let err = run(&core, &alice, &sql).expect_err(&sql);
+    assert_eq!(err.wire_code(), "0A000", "{sql}");
+    assert_eq!(before, xs(&core, &alice));
+    let ok = "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING s.v USING OPERATION_ID 'rej-0'";
+    returning(&core, &alice, ok).expect("op id was not consumed");
 }
 
 /// RLS-10: 3 テナントで、他テナントの Private な source 行は式の結果にも件数にも現れず、

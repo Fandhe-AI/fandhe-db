@@ -483,8 +483,6 @@ fn rejections_keep_their_sqlstate_and_leave_no_side_effects() {
         (format!("{head} RETURNING count(*)"), "42601"),
         (format!("{head} RETURNING (SELECT 1)"), "42601"),
         (format!("{head} RETURNING $1"), "42601"),
-        // 元の列を式の中で参照する形（既存の結合 DML と同じ境界）。
-        (format!("{head} RETURNING t.x + s.v"), "0A000"),
         // `merge_action()` は最上位項目だけ。
         (format!("{head} RETURNING merge_action() || 'x'"), "0A000"),
         (format!("{head} RETURNING upper(merge_action())"), "0A000"),
@@ -645,4 +643,91 @@ fn rows_hidden_by_a_select_policy_are_not_returned() {
     );
     assert_eq!(r.affected, 1);
     assert_eq!(r.rows, ["Text(\"a\"):SignedInteger(100)"]);
+}
+
+// 元の列を式の中で参照できる（Issue #4362）。UPDATE・DELETE・INSERT・BY SOURCE の各腕で値が決まり、
+// BY SOURCE の行では元の列を含む式が NULL。`;` の有無・明示 Tx の中でも同じで、ROLLBACK で戻る。
+#[test]
+fn source_columns_are_usable_in_expressions() {
+    let sql = format!(
+        "{ALL_CLAUSES} RETURNING merge_action(), t.x + s.v AS tot, s.id + 1 AS nid, s.v * 2 AS dbl"
+    );
+    let mut seen: Vec<Returned> = Vec::new();
+    for text in with_semicolon(&sql) {
+        let (core, _g) = new_core("sql79r-srcexpr");
+        seed(&core);
+        let r = returned(&core, &text);
+        assert_eq!(r.columns, ["merge_action", "tot", "nid", "dbl"], "{text}");
+        assert_eq!(r.rows.len(), 4, "{text}");
+        let n = |v: i64| format!("SignedInteger({v})");
+        let expect = [
+            format!("Text(\"UPDATE\"):{}:{}:{}", n(200), n(2), n(200)),
+            "Text(\"UPDATE\"):Null:Null:Null".to_string(),
+            format!("Text(\"DELETE\"):{}:{}:{}", n(330), n(4), n(600)),
+            format!("Text(\"INSERT\"):{}:{}:{}", n(800), n(5), n(800)),
+        ];
+        assert_eq!(r.rows, expect, "{text}");
+        seen.push(r);
+    }
+    assert_eq!(seen[0].rows, seen[1].rows);
+}
+
+// 写像できない型（VECTOR 列）の元の列を式で参照する形は `0A000`。行・台帳を残さない。
+// tracked: #4362
+#[test]
+fn vector_source_column_in_an_expression_is_rejected() {
+    let (core, _g) = new_core("sql79r-srcvec");
+    seed(&core);
+    let before = snapshot(&core);
+    let head = "MERGE INTO t USING s ON t.k = s.k WHEN MATCHED THEN DELETE";
+    for text in with_semicolon(&format!(
+        "{head} RETURNING vector_dims(s.embedding) USING OPERATION_ID 'vec-1'"
+    )) {
+        let (got, _) = run(&core, &text).expect_err(&text);
+        assert_eq!(got, "0A000", "{text}");
+        assert_eq!(before, snapshot(&core), "{text}");
+    }
+    let ok = format!("{head} RETURNING s.v USING OPERATION_ID 'vec-1'");
+    assert_eq!(returned(&core, &ok).affected, 2);
+}
+
+// RLS-10: 他テナントの元の行は式の入力に入らず、`1 / s.v` の評価エラーの経路にもならない。
+#[test]
+fn other_tenants_source_rows_never_reach_expressions() {
+    let (core, _g) = new_core("sql79r-srcrls");
+    put(&core, "alice", "t", "x", &[(1, "a", 10)]);
+    put(&core, "alice", "s", "v", &[(1, "a", 5)]);
+    put(&core, "bob", "t", "x", &[(1, "a", 20)]);
+    put(&core, "bob", "s", "v", &[(1, "a", 0)]);
+    put(&core, "carol", "t", "x", &[(1, "a", 30)]);
+    let bob_before = rows_of(&core, "bob", "SELECT id, k, x FROM t ORDER BY id LIMIT 100");
+    let carol_before = rows_of(
+        &core,
+        "carol",
+        "SELECT id, k, x FROM t ORDER BY id LIMIT 100",
+    );
+    let r = returned_as(
+        &core,
+        "alice",
+        "MERGE INTO t USING s ON t.k = s.k WHEN MATCHED THEN UPDATE SET x = 0 RETURNING 100 / s.v AS q",
+    );
+    assert_eq!(r.rows, ["SignedInteger(20)"]);
+    let r = returned_as(
+        &core,
+        "carol",
+        "MERGE INTO t USING s ON t.k = s.k WHEN MATCHED THEN DELETE RETURNING 100 / s.v AS q",
+    );
+    assert!(r.rows.is_empty());
+    assert_eq!(
+        bob_before,
+        rows_of(&core, "bob", "SELECT id, k, x FROM t ORDER BY id LIMIT 100")
+    );
+    assert_eq!(
+        carol_before,
+        rows_of(
+            &core,
+            "carol",
+            "SELECT id, k, x FROM t ORDER BY id LIMIT 100"
+        )
+    );
 }

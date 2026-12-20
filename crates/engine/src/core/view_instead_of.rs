@@ -145,7 +145,7 @@ impl EngineCore {
 
     /// Describe 用: セッション自身のテナントの scope に該当イベントの INSTEAD OF トリガがあるビューか判定する。
     /// - 戻り値: `true` は `RETURNING` なしの文として列メタ無しで受理。トリガ無し・テナント未束縛は `false`（自動書き換えの判定へ）
-    /// - エラー: `RETURNING` 付きは `0A000`。`in_txn` が `Some`（DDL 済みの Tx）は共有 write txn から読み、該当すれば有無を問わず `0A000`
+    /// - エラー: `RETURNING` 付きは `0A000`。`in_txn` が `Some`（DDL 済みの Tx）は共有 write txn から読み、テナント未束縛なら `0A000`（fail-closed）
     /// - 他テナントの定義には依存しない
     pub(super) fn describe_view_instead_of(
         &self,
@@ -170,23 +170,20 @@ impl EngineCore {
                 && t.events.contains(stmt.event())
         });
         if hit {
-            if in_txn.is_some() {
-                return Err(Self::instead_of_after_ddl_rejection());
-            }
             Self::reject_unsupported_instead_of_form(stmt)?;
         }
         Ok(hit)
     }
 
     /// 振り分け先の入口。`stmt` が `stmt.event()` の INSTEAD OF トリガを持つビューへの書き込みであることは
-    /// 呼び出し元が確認済み。戻り値の第 2 要素はトリガ本体が書いた表（明示 Tx の `mark_written` 用）。
+    /// 呼び出し元が確認済み。戻り値の第 2 要素はトリガ本体が書いた表（明示 Tx の `mark_written` 用）、第 3 要素は採番状態を書いたか。
     pub(super) fn execute_view_instead_of(
         &self,
         mode: InsteadOfMode<'_>,
         ctx: &PolicyContext,
         session: &mut SessionState,
         stmt: InsteadOfStmt<'_>,
-    ) -> Result<(SqlOutcome, Vec<String>), SqlSurfaceError> {
+    ) -> Result<(SqlOutcome, Vec<String>, bool), SqlSurfaceError> {
         Self::reject_unsupported_instead_of_form(&stmt)?;
         let view_key = stmt.view_name().to_string();
         let recheck = crate::sql::privilege_gate::write::RelationPrivilegeRecheck::for_session(
@@ -210,10 +207,10 @@ impl EngineCore {
                 // Parse 後・書き込みゲート取得前の REVOKE を書き込みの直前に検出する（他の DML 経路と同じ。
                 // 照会失敗も拒否側。fail-closed）。要求ビットは書き込み権限のみ（OLD 行の内部取得は SELECT を要求しない）。
                 Self::recheck_view_write_privilege(recheck.as_ref(), &write_txn, &view_key)?;
-                let schema = self.instead_of_view_schema(session, &view_key)?;
-                let (outcome, tables) = self
+                let schema = self.instead_of_view_schema(session, &view_key, None)?;
+                let (outcome, tables, seq_written) = self
                     .run_instead_of(&write_txn, false, ctx, session, &stmt, &view_key, &schema)?;
-                if tables.is_empty() {
+                if tables.is_empty() && !seq_written {
                     // 何も書いていない（全行が `NULL` 返却・0 行）。commit せず abort で閉じる。
                     drop(write_txn);
                 } else {
@@ -222,11 +219,11 @@ impl EngineCore {
                         .map_err(crate::catalog::convert_storage_error)
                         .map_err(instead_of_catalog_error)?;
                 }
-                Ok((outcome, tables))
+                Ok((outcome, tables, seq_written))
             }
             InsteadOfMode::InTxn(write_txn) => {
                 Self::recheck_view_write_privilege(recheck.as_ref(), write_txn, &view_key)?;
-                let schema = self.instead_of_view_schema(session, &view_key)?;
+                let schema = self.instead_of_view_schema(session, &view_key, Some(write_txn))?;
                 self.run_instead_of(write_txn, true, ctx, session, &stmt, &view_key, &schema)
             }
         }
@@ -288,16 +285,36 @@ impl EngineCore {
         &self,
         session: &SessionState,
         view_key: &str,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<TableSchema, SqlSurfaceError> {
-        let def = self
-            .storage
-            .view_definition(view_key)
-            .map_err(crate::catalog::table_lookup_error)?
-            .ok_or_else(|| SqlSurfaceError::UndefinedTable {
-                name: view_key.to_string(),
-            })?;
-        let columns = self
-            .view_output_columns(session, &def.body_sql, &def.column_aliases)
+        let def = match writer {
+            Some(w) => crate::catalog::view_definition_in(w, view_key)
+                .map_err(crate::catalog::table_lookup_error)?,
+            None => self
+                .storage
+                .view_definition(view_key)
+                .map_err(crate::catalog::table_lookup_error)?,
+        }
+        .ok_or_else(|| SqlSurfaceError::UndefinedTable {
+            name: view_key.to_string(),
+        })?;
+        let cols = match writer {
+            Some(w) => {
+                let lookup = crate::catalog::ViewWriteSnapshot::over(w);
+                // 同じ Tx の DDL を読むため、ビュー読み取りの区間を開いて write txn の定義から導く。
+                let _open = crate::sql::txn_overlay::ViewReadsOpen::enter(&self.storage);
+                self.view_output_columns_with(
+                    &lookup,
+                    session,
+                    &def.body_sql,
+                    &def.column_aliases,
+                    None,
+                    Some(w),
+                )
+            }
+            None => self.view_output_columns(session, &def.body_sql, &def.column_aliases),
+        };
+        let columns = cols
             .and_then(|cols| crate::sql::matview::column_defs_from_view_columns(&cols))
             .map_err(|_| {
                 unsupported("INSTEAD OF triggers are not supported for this view's columns")
@@ -317,7 +334,7 @@ impl EngineCore {
         stmt: &InsteadOfStmt<'_>,
         view_key: &str,
         schema: &TableSchema,
-    ) -> Result<(SqlOutcome, Vec<String>), SqlSurfaceError> {
+    ) -> Result<(SqlOutcome, Vec<String>, bool), SqlSurfaceError> {
         let runtime = self.trigger_runtime.bind(self);
         // 計画は書き込み txn の中で 1 回だけ読む（文の開始時に同じ txn から決める。D5）。ここで空なら、
         // 振り分けの判定後にトリガが DROP された競合なので、再試行を促す（`55P03`）。
@@ -464,7 +481,7 @@ impl EngineCore {
                 .map_err(crate::sql::exec::map_insert_write_error)?;
             }
         }
-        Ok((outcome, written))
+        Ok((outcome, written, writes.wrote_sequence()))
     }
 
     /// INSERT の `VALUES` を合成スキーマへ束縛し、行値（`schema.columns` と同じ幅・順）の列にする。行数は
@@ -524,6 +541,8 @@ impl EngineCore {
         // SELECT ゲート（ビューへの SELECT 権限・全列要求）を通すと、DELETE／UPDATE 権限だけの主体や列単位付与が
         // 元の文が読まない列まで要求されて `42501` になるため、ゲートなしの解析入口を使う。SCHEMA 解決器・一時カタログ
         // の扱いは通常入口と同じ。ビュー本文は呼び出しセッション自身の `PolicyContext` で評価する（RLS-10 (b)）。
+        // 同じ Tx で作った・変えたビューも読めるよう、重ね見があるときは解析と読み取りをビュー読み取りの区間で行う。
+        let _open = crate::sql::txn_overlay::ViewReadsOpen::enter(&self.storage);
         let parsed = {
             let resolver = self.schema_resolver_for(ctx, session);
             let hits = crate::sql::temp_catalog::RelationHits::default();

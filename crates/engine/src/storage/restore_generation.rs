@@ -99,7 +99,7 @@ impl Storage {
     /// 上限を超える・上限ちょうどのときは `Err`（丸めない）。他の条件は [`Self::advance_restore_generation`]
     /// と同じ（変更ログ有効・一時表用ストレージは拒否・失敗時は何も書かない）。
     pub fn advance_restore_generation_from_source(&mut self, source: u64) -> Result<u64> {
-        self.advance_restore_generation_with_floor_and_source(clock_floor()?, source)
+        self.advance_restore_generation_inner(clock_floor()?, source, false)
     }
 
     /// [`Self::advance_restore_generation`] の下限指定版（時計に依存しないテストが使う）。
@@ -113,6 +113,17 @@ impl Storage {
         floor: u64,
         source: u64,
     ) -> Result<u64> {
+        self.advance_restore_generation_inner(floor, source, true)
+    }
+
+    /// 共通経路。`mark_oid_suspended` が真なら、同じ保守 commit で OID の払い出しを止める印を付け、
+    /// 払い出し器の状態を捨てる（Issue #4382）。論理の復元は OID を運ばず新しい OID 空間を使うため付けない。
+    fn advance_restore_generation_inner(
+        &mut self,
+        floor: u64,
+        source: u64,
+        mark_oid_suspended: bool,
+    ) -> Result<u64> {
         if self.temp_scoped || self.change_log.is_some() {
             return Err(StorageError::Codec(
                 "restore generation can only be advanced on a closed restore target".to_string(),
@@ -122,12 +133,16 @@ impl Storage {
         // 拒否される。この保守 commit は記録対象を持たないので、`enable_change_log` と同じく
         // 検査を一時的に外し、結果にかかわらず戻す。
         let guard = std::mem::replace(&mut self.change_log_on_disk, false);
-        let result = self.advance_in_txn(floor, source);
+        let result = self.advance_in_txn(floor, source, mark_oid_suspended);
         self.change_log_on_disk = guard;
-        result
+        let next = result?;
+        if mark_oid_suspended {
+            self.oid_allocator = Default::default();
+        }
+        Ok(next)
     }
 
-    fn advance_in_txn(&self, floor: u64, source: u64) -> Result<u64> {
+    fn advance_in_txn(&self, floor: u64, source: u64, mark_oid_suspended: bool) -> Result<u64> {
         let txn = self.begin_write_txn()?;
         // `open_table` は未存在の表を作成してしまうため、作成前に存在を確かめる。0 を許すのは表が
         // 無かった場合（新規作成した DB）だけで、既存の表からキーが欠けた状態は拒否する（fail-closed）。
@@ -150,6 +165,9 @@ impl Storage {
         // 適用は「ベースと同じ timeline」を要求するため、必ず適用と整合検査の後（本関数の呼び出し位置）に
         // 行う。失敗したら `?` で txn を破棄し、世代も timeline も書かない。
         super::change_log::fork::fork_timeline_in_txn(&txn, next)?;
+        if mark_oid_suspended {
+            crate::catalog::oid_floor::mark_suspended_in_txn(&txn)?;
+        }
         crate::recovery::commit_boundary::commit_maintenance(txn)?;
         Ok(next)
     }

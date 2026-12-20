@@ -1217,13 +1217,11 @@ fn update_forms_outside_the_write_handle_are_rejected() {
     let (core, _g) = core_with("trginv-upd-forms", LedgerMode::Optional);
     base_tables(&core);
     ok(&core, "t1", "INSERT INTO audit (n) VALUES (1)");
-    ok(&core, "t1", "CREATE VIEW va AS SELECT id, n FROM audit");
     ok(&core, "t1", "CREATE TABLE src (n INTEGER)");
     let forms = [
         "UPDATE audit SET n = 9 WHERE n >= 0 RETURNING n",
         "UPDATE audit SET n = 9 WHERE n IN (SELECT n FROM src)",
         "UPDATE audit SET n = 9 FROM src WHERE audit.n = src.n",
-        "UPDATE va SET n = 9 WHERE n >= 0",
     ];
     for (i, stmt) in forms.iter().enumerate() {
         let f = format!("uform{i}");

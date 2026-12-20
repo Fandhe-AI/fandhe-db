@@ -14,7 +14,7 @@
 
 ## 背景
 
-`DECLARE <name> CURSOR WITH HOLD FOR ...` は構文としては読めるが、固定文言の `0A000` で拒否している
+（ADR 起票時の状態。#4408 で開放済み）`DECLARE <name> CURSOR WITH HOLD FOR ...` は構文としては読めるが、固定文言の `0A000` で拒否していた
 （`sql::cursor::validate_declare_tokens`。判定順は [sql-cursor.md](sql-cursor.md) §4）。カーソルの実体
 （`sql::cursor::CursorRegistry`）は `sql::transaction::ActiveTxn` のフィールドで、トランザクションが終わると
 `ActiveTxn` ごと drop される。この構造のおかげで、次の 3 点が追加コードなしで成り立っている。
@@ -28,6 +28,8 @@
 可視性・解放の規則を決めておく必要がある。
 
 ## 現状（設計の根拠）
+
+この表は ADR 起票時の状態を示す。`WITH HOLD` の `0A000` と `CLOSE ALL` の拒否は #4408 で外した（実装記録を参照）。
 
 | 事項 | 現状 |
 | ---- | ---- |
@@ -115,24 +117,89 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ。例外は下の節・D6） | 残る（例外は同じ節・D6）。暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる |
 | `COMMIT` 成功の後、応答の書き込みに失敗して接続が終わる場合 | 接続の終了の行と同じく `SessionTransaction` の drop で消える | 同左 |
 | `COMMIT` 失敗（遅延 `FOREIGN KEY` の `23503`・commit 自体の失敗・持続時間の上限超過の `54000`） | 移さず `ActiveTxn` と一緒に破棄 | 残る（例外は下の節・D6） |
-| `Failed` の中の `COMMIT` | 現行どおりエラーを返して状態を変えない（`Failed`／`FailedRecoverable` のまま）。後の `ROLLBACK` で破棄。`FailedRecoverable` から `ROLLBACK TO` で `Active` に戻り commit に成功すれば、その時点で残っているものを持ち越す（PG17 との差。下の表） | 残る |
-| `ROLLBACK`（`Active`／`Failed`） | 破棄（PG17 と同じ） | 残る。位置の移動と `CLOSE` は巻き戻さない |
-| `ROLLBACK TO SAVEPOINT` | savepoint より後に宣言したものは閉じる（既存の `close_declared_since`） | 残る。位置は巻き戻さない |
-| 持続時間の上限超過（`release_if_expired`） | その場で `ActiveTxn` ごと破棄（`Failed` へ遷移し、`FailedRecoverable` からの遷移でも破棄） | 残る |
-| 復帰できない文のエラー（`fail` で `Failed`。巻き戻せる savepoint が無い・内部エラー・直列化失敗） | その場で `ActiveTxn` ごと破棄 | 残る |
-| 復帰できる文のエラー（`fail` で `FailedRecoverable`） | 保持する。以後は `ROLLBACK`（破棄）・`ROLLBACK TO`（savepoint より後のものだけ閉じる）の行に従う | 残る |
-| 暗黙 Tx の失敗（`abort_if_implicit`） | その場で破棄 | 残る（取得結果を返せなかったものは D6 で閉じる） |
+| `Failed` の中の `COMMIT` | 現行どおりエラーを返して状態を変えない（`Failed`／`FailedRecoverable` のまま）。後の `ROLLBACK` で破棄。応答は `25P02`（期限切れを未通知なら優先順位の行 1 の `54000`）で、`COMMIT` 自体は portal を破棄しない（保持行を残した portal は、後の Sync の `clear_all` や `ROLLBACK` の後の失効など D6 の経路で破棄され、そのとき束縛した個体を閉じる）。`FailedRecoverable` から `ROLLBACK TO` で `Active` に戻り commit に成功すれば、その時点で残っているものを持ち越す（PG17 との差。下の表） | 残る |
+| `ROLLBACK`（`Active`／`Failed`） | 破棄（PG17 と同じ） | 残る。位置の移動と `CLOSE` は巻き戻さない（中断 portal が保持行を手放した個体は D6 で閉じる） |
+| `ROLLBACK TO SAVEPOINT` | savepoint より後に宣言したものは閉じる（既存の `close_declared_since`） | 残る。位置は巻き戻さない（中断 portal が保持行を手放した個体は D6 で閉じる） |
+| 持続時間の上限超過（`release_if_expired`） | その場で `ActiveTxn` ごと破棄（`Failed` へ遷移し、`FailedRecoverable` からの遷移でも破棄） | 残る（中断 portal が保持行を手放した個体は、`COMMIT` の行と同じく D6 で閉じる） |
+| 復帰できない文のエラー（`fail` で `Failed`。巻き戻せる savepoint が無い・内部エラー・直列化失敗） | その場で `ActiveTxn` ごと破棄 | 残る（中断 portal が保持行を手放した個体は、`COMMIT` の行と同じく D6 で閉じる） |
+| 復帰できる文のエラー（`fail` で `FailedRecoverable`） | 保持する。以後は `ROLLBACK`（破棄）・`ROLLBACK TO`（savepoint より後のものだけ閉じる）の行に従う | 残る（中断 portal が保持行を手放した個体は、`COMMIT` の行と同じく D6 で閉じる） |
+| 暗黙 Tx の失敗（`abort_if_implicit`） | その場で破棄 | 残る（取得結果を返せなかったもの、中断 portal が保持行を手放したものは D6 で閉じる） |
 | `CLOSE <name>` | 閉じる | 閉じる（その場で held 登録簿から外す。後の `ROLLBACK` で戻らない） |
 | `CLOSE ALL` | 閉じる | 閉じる（D3。#3340 で `WITH HOLD` と同時に入れる） |
 | `DISCARD ALL`（Tx の外だけ） | — | 閉じる（Q5・#3545。実装されるまでは、カーソルに限って `CLOSE ALL` で閉じられる。カーソル以外の状態は消えない） |
 | 接続の終了（切断・`READ_TIMEOUT`・サーバーの終了） | `SessionTransaction` の drop で消える（D5） | 同左 |
 
+#### FETCH／MOVE／CLOSE の応答の優先順位
+
+持ち越したカーソルへの `FETCH`／`MOVE`／`CLOSE`（と Describe・Execute による再開）の応答は、次の 1 つの表だけで決める。
+複数の条件が同時に成立する場合は、表の上の行を先に適用する。D3・D4・D6・D7・D8 の SQLSTATE は、この順序の中での結果であり、
+別の順序を定めない。2026-11-23 にオーナーが優先順位を 1 か所で定める方針を承認し、2026-12-13 にオーナーが Issue #3631 のコメントで
+次の 3 点を決定した（失敗済みの Tx の Describe(Portal) は `25P02`・`COMMIT` の直後で Sync の前の `FETCH`／`MOVE` は `34000`・
+D4 と D7 は Tx 登録簿の個体を再検査しない側に揃える）。状態の検査（行 1・2）を構文の判定（行 3）より先に置くのは、
+[explicit-transaction.md](explicit-transaction.md) の parse 前判定の契約に従う本 DB の順序である。メッセージ本体の構造検証（`08P01`）は
+表の外で、どの行より先に行う。エラーの文言にカーソル名・件数・他の状態を含めない方針は、全ての行で変えない。
+
+| 順 | 条件 | 応答 | 失敗の種類・カーソルの扱い |
+| -- | ---- | ---- | -------------------------- |
+| 1 | `release_if_expired` が Tx を `Failed` にした後の、期限切れをまだ通知していない最初の文（`ROLLBACK` 以外。`COMMIT` と、復帰できない `Failed` での `ROLLBACK TO` を含む） | `54000`（1 回だけ。通知した後は行 2） | 位置を動かさない。その Tx の Tx 登録簿は破棄済みで、持ち越したカーソルは残る |
+| 2 | 失敗済みの Tx（`Failed`／`FailedRecoverable`）の文。対象外は `ROLLBACK` と、`FailedRecoverable` での `ROLLBACK TO` | `25P02` | 拒否された文は個体に触れない。portal の後始末による閉鎖はこの表の外（D6） |
+| 3 | 構文・件数の拒否（parse 時の判定） | `42601`／`22000` | 位置を動かさず、閉じない |
+| 4 | 文数・持続時間の上限（`check_and_register_statement`）。Tx の中の文だけが対象で、Tx の外の文は数えない（D3） | `54000` | 復帰できない `Failed`（`fail_unrecoverable`）。行 1 とは別の行。持ち越したカーソルは残り、その Tx の `WITH HOLD` は破棄される（D2 の「復帰できない文のエラー」の行） |
+| 5 | 個体が無い（名前の不在・ロールの不一致・閉鎖の後・#3628 の `PolicyContext` や主体の不一致） | `34000`（区別しない固定文言） | 閉じない。ただし中断 portal の再開で保持行を捨てる場合は、束縛した個体を閉じる（D4・D7） |
+| 6 | D4 の再検査（定義の照合の `55000` → 権限の `42501` → 可視性の `55000`）。held 登録簿の個体だけが対象で、`FETCH`／`MOVE`・Describe・再開に限る | `55000`／`42501` | 閉じる。明示 Tx では文の失敗として `fail_for` に従う |
+| 7 | 個体はあるが受け付けられない状態（`FETCH`／`MOVE`）。行の中の順は、保持行を残した portal がある間の別の取得の `55000` → 後退走査の `55000` → `ALL` の行数上限の `54000`。最後の `54000` は `FETCH` だけで、`MOVE` は対象外（`CursorRegistry::move_cursor`） | `55000`・`54000` | 閉じない（D6）。`ALL` の `54000` は `fail_for` に従い、savepoint があれば `FailedRecoverable` になる |
+| 8 | 位置を進めた後に応答を生成できない・届けられない（中断 portal のバイト上限の `54000`・送出の失敗。D6 の経路） | `54000` など | wire 層の `txn.fail()`（explicit-transaction.md の網羅表の「応答のエンコード失敗」）。応答を作った個体だけを `cursor_id` で閉じる（D6） |
+
+- `57014`（取り消し）は表に置かない。`sql::cursor`・`sql::cursor_recheck` に中断の直接の確認点が無いためである。D4 の再検査が
+  呼ぶ関数の中の確認点の有無は #3340 で確かめ、見つかれば行 6 と行 7 の間に置く
+- 行 6 は行 7 より先に適用する（`REVOKE` と保持行が重なった `FETCH` は、`42501` で個体を閉じる）。保持行の `55000` は、行 1〜6 を
+  通った後の判定である
+- 行 2 は文の応答と位置の変更の有無を決める。失敗済みの Tx での Execute に伴う portal の `Failed` 化と保持行の破棄、およびそれに
+  伴う束縛した個体の閉鎖（D6・D7）は portal の後始末であり、この表に依らず行う。閉じるのは保持行を捨てる `Suspended` の portal に
+  限り、`Ready`・`Done` の portal の拒否では閉じない
+- 3〜7 のエラーは、明示 Tx では文の失敗として D2 の `fail` の行に従う
+- 適用範囲（SQL 文）: `CLOSE <name>` は行 1〜5 を適用し、成功すれば閉じる（保持行があっても拒否しない。D6）。`CLOSE ALL` は行 1〜4 を
+  適用し、通れば両登録簿の全件を閉じる。行 6 以降は `FETCH`／`MOVE` と再開だけに掛かる（行 6 は Describe にも掛かる）
+- 適用範囲（拡張クエリのメッセージ）: 失敗済みの Tx での応答は次のとおり
+
+  | メッセージ | 失敗済みの Tx での応答 |
+  | ---------- | ---------------------- |
+  | （共通） | 先行するメッセージがエラーになった場合、Sync までの後続は読み捨てる。portal の後始末は Sync などの別経路で行う（D6）。`08P01` はメッセージ層の検査で、この表の SQLSTATE ではない |
+  | Parse・Bind | `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）・空文字列以外は、構造検証の後、解析・個体の照会より前に行 1・2 |
+  | Describe(Portal) | 持ち越したカーソルの `FETCH` の portal（Bind 時に held 登録簿の個体を記録したもの）は `25P02` で拒否する。再検査・照会をせず、個体を閉じず、列情報を返さない。期限切れの未通知の `54000` は消費せず `25P02` 固定にする（Describe の副作用なしの契約を保つ）。それ以外の portal（Tx 登録簿の個体・`FETCH` 以外）は従来どおり受理する |
+  | Describe(Statement) | `FETCH` の文は `25P02` で拒否する（候補。オーナーの決定は未。下の「未決事項」）。登録簿を引かず、指す個体に依らない。再検査・照会をせず、`54000` は消費しない |
+  | Execute | 未実行の `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）の portal と空 portal 以外は行 1・2 で、portal を `Failed` にする。保持行を捨てる `Suspended` の portal だけは、束縛した個体も閉じる（後始末） |
+  | Close・Sync・Flush | 受理する。破棄に伴う閉鎖は D6 に従う |
+
+  Describe(Portal) を `25P02` で拒否する根拠は 2 つある。再検査をせずに Bind 時の列を返すと、`REVOKE` の後に列情報を返す fail-open になる。
+  再検査をすると、副作用なしの契約と D4 の閉鎖がぶつかる。拒否ならどちらも起きない。
+
+**未決事項（Describe(Statement)）**: 失敗済みの Tx で、`FETCH` の文が held 登録簿の個体を指す場合の Describe(Statement) には、
+Portal と同じ衝突がある（D7 は D4 の再検査を掛けるが、explicit-transaction.md は副作用なしで受理すると定める）。オーナーの決定は
+Portal だけを名指ししている。候補は Portal と同じ `25P02`（fail-closed・副作用なし）で、オーナーの承認は得ていない。#3340 は決定を
+待つか、候補の側で実装して決定が変われば直す。失敗済みの Tx の `FETCH` の Describe(Statement) を `25P02` にする挙動は engine に #4407 以前からあり（Execute と同じ扱い）、#4407 は wire の早期ゲートで照会・再検査より前に同じ結果へ固定した。失敗済みの Tx では held 登録簿と Tx 登録簿を判別できないため、held の個体だけへの限定はできない。決定が変わったときに直す箇所は 3 つ:
+wire の `describe_statement_rejected_while_failed`（Statement の腕の早期ゲート）、engine の `describe_parsed_in_txn_unscrubbed_at` の
+`Failed` の判定（多層防御）、試験（`wire27_with_hold_portal_binding.rs` の `failed_tx_describe_statement_*`・
+`wire27_with_hold_failed_describe_expiry.rs`）。
+
 #### 未送信の行を残した portal と COMMIT
 
 表の `COMMIT` の行には例外がある。保持行を残して中断（`Suspended`）した `FETCH` の portal が保持行を未送信のまま捨てた時に、
 束縛した個体は D6 の不変条件で閉じる。再開して全行を送信し終えた正常完了は含まず、その後は上の表の寿命規則に従う。閉鎖の条件は D6 の不変条件（保持行を未送信のまま捨てる遷移）だけで、`COMMIT` の結果そのものは条件にしない。
-したがって、Tx が続く拒否（`Failed` の中の `COMMIT`）は、それだけでは閉じない。破棄の時点は実装（`crates/wire-server/src/extended_query.rs` の `PortalStore`・`handle_sync`）に従う。
-`FETCH`／`MOVE`／`CLOSE` の応答の優先順位は #3631 で定める。
+したがって、Tx が続く拒否（`Failed` の中の `COMMIT`）は、それだけでは閉じない。
+
+**`COMMIT` の直後で Sync の前の `FETCH`／`MOVE` は `34000`**（オーナーの決定、2026-12-13）。対象は、保持行を残した中断 portal に束縛した
+`WITH HOLD` の個体で、その Tx で宣言したものも前の Tx から持ち越したものも含む。Tx が終わった後の最初のメッセージの前に保持行を捨て、
+D6 で個体を閉じるため、後続の取得は優先順位の行 5 に入る。portal は 2 種類に分けて扱う。
+
+- (a) Sync を越えた名前付きの portal: メッセージの先頭の `purge_expired_portals` が破棄する（既存の挙動）
+- (b) 同じ Sync サイクルで Bind した portal（`survived_sync == false`）: `discard_retained_outside_generation` の対象外で、今の実装は Sync まで保持行を
+  残すため、そのままでは行 7 の `55000` になる。`34000` を返すため、Tx の終了後の最初のメッセージの前に保持行を捨てる（実装記録（#4409））
+
+実現の形は、「Tx の終了後の最初のメッセージの前に、世代が終わった `Suspended` の portal の保持行を捨てる（または束縛した個体を閉じる）。
+その要求は D6 の 1 か所（`PortalStore` の側）から出す」という不変条件だけを定め、具体の関数は #3340 が決める。`WITHOUT HOLD` の portal の
+同一 Sync サイクル内の既存挙動への影響の確認も #3340 の観点とする。未受信の行を飛ばさない点で `34000` と `55000` に fail-closed としての差は無く、
+テストでは `34000` に固定する。
 
 - 閉鎖は `cursor_id` で個体を引き、Tx 登録簿と held 登録簿の両方に効く（D6「閉鎖の対象は `WITH HOLD` の個体全体」）。したがって、
   結果は portal の破棄と登録簿の移動の順序に依らない
@@ -148,7 +215,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - `Idle`（明示 Tx の外）の `FETCH`／`MOVE`／`CLOSE` は held 登録簿を引く。現行の「Tx 文脈の無い入口では一律 `34000`」は、
   held 登録簿に名前が無い場合の応答として残す。読み取り源には触れないので、スナップショットや writer は要らない
 - 明示 Tx の `Active` の中（暗黙 Tx の中でカーソルの文が実行される経路があればそこも）では、Tx 登録簿の次に held 登録簿を引く
-- `Failed` の中では、持ち越したカーソルへの文も既存の parse 前判定で `25P02` にする（PG17 と同じ）
+- `Failed` の中では、持ち越したカーソルへの文も既存の parse 前判定で `25P02` にする（PG17 と同じ。期限切れを未通知の最初の文は `54000`。優先順位の行 1・2）
 - `CLOSE ALL` を受理し、Tx 登録簿と held 登録簿の全カーソルを閉じる。D4 のロールの束縛に関わらず全て閉じ、タグは
   `CLOSE CURSOR` で件数を返さない。`ALL` はカーソル名として既に拒否済み（`validate_cursor_name`）なので曖昧さは生じない。
   **#3340 の受け入れ条件に含め、`WITH HOLD` の受理と同時に出す**。`DISCARD ALL` が無い間、持ち越したカーソルを 1 文で
@@ -170,7 +237,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   暗黙の読み取りとして確定状態（`TxnReadSource::Committed` に相当）を 1 つの読み取りスナップショットで読み（D4「宣言時の
   スナップショット」）、その場で held 登録簿へ入れる。
   課金（D5）・RLS と読み手の束縛（D4）・権限検査（SQL-40）は Tx 内と同じ判定点を通す
-- 文数・持続時間の上限（`check_and_register_statement`）は、Tx の中で発行した文だけに掛かる（Tx 外の `FETCH` は数えない）
+- 文数・持続時間の上限（`check_and_register_statement`）は、Tx の中で発行した文だけに掛かる（Tx 外の `FETCH` は数えない）。超過は優先順位の行 4
 
 ### D4. 行集合の確定と読み手の束縛
 
@@ -254,7 +321,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
       （`REFRESH`・実体の書き込み・`WITH NO DATA` は定義の格納バイト列の `populated` のバイトだけを差し替え、再符号化しない。旧形式の列定義〔NOT NULL の VECTOR 列の旧フラグ〕を持つ matview でも指紋は変わらない）。権限の付与・剥奪・所有者・RLS と、別のカタログだけを更新する索引操作（`CREATE INDEX`・条件つき `CREATE UNIQUE INDEX`・matview の索引）は定義の格納バイト列と別の表にあり、指紋を変えない。条件の無い `CREATE UNIQUE INDEX` は表の定義（`CATALOG_TABLE`）を更新して版を進めるため、指紋が変わる（表の定義の変更として失効にする）
       （行の内容の変化であり定義の変化ではない）、他テナントの書き込み。他テナントの SCHEMA の DDL は別のキーなので、自テナントの
       relation の値は変わらない
-    - 兼用: #3340 はこの版を作成ごとの識別子として兼用してよい（第 2 のカウンタを作らない）。最終的な可否は #3340 の実装で確定する
+    - 兼用: #3340 はこの版を作成ごとの識別子として兼用してよい（第 2 のカウンタを作らない）。最終的な可否は #3340 の実装で確定する。準備済み文の Bind の内側と、明示 Tx の `BEGIN` 時点と最新の比較も、この版を同じ形で使う（Issue #3576。`schema-tenant-namespace.md`「同じ名前の作り直し」）。いずれも portal の同一性の等価には版を加えない方針は変えない
     - 導入前の relation・読み取り失敗: 作成ごとの識別子と同じ規則にする。値なしは 0、読み取りの失敗は「変化なし」に倒さず
       前提の崩れとして閉じる
     - テナント境界: 値は利用者へ一切返さない（エラー文言・`EXPLAIN`・カタログ照会のいずれにも出さない）。カウンタは他テナントの
@@ -348,9 +415,11 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - **判定順**: 名前とロールの照合（`34000`。閉じない）→ 記録した relation の解決と定義の照合（`55000`。閉じる）→ 切替先ロールと
   権限の再検査（`42501`。閉じる）→ 可視性の再検査（`55000`。閉じる）→ 既存の判定（未送信行の残る個体への操作の `55000`、
   後退走査の `55000`、`ALL` の `54000` など。閉じない）。定義が変わっていれば、記録した権限の要求（宣言時の展開から作った
-  relation と列）自体が古いため、権限の判定より先に閉じる
-- Tx 登録簿のカーソル（宣言した Tx の中）には掛けない（既存の契約。寿命が Tx の持続時間の上限以下のため）。COMMIT の時点では
-  検査せず、持ち越した後の操作のたびに検査する
+  relation と列）自体が古いため、権限の判定より先に閉じる。他の拒否との順序は、優先順位の表（D2）の行に従う
+- Tx 登録簿のカーソル（`WITH HOLD` の個体を含む。宣言した Tx の中）には掛けない（既存の契約。寿命が Tx の持続時間の上限以下のため）。
+  COMMIT の時点では検査せず、持ち越した後の操作のたびに検査する。受け入れる残りの隙は、宣言した Tx の中で、別のセッションの
+  `REVOKE` の後、その Tx の終わり（最長で持続時間の上限）まで読めることで、`WITHOUT HOLD` の既存の契約と同じであり、ロールの照合が
+  held 登録簿だけに掛かることとも揃う（オーナーの決定、2026-12-13）
 - 権限の変化が広げる方向（`GRANT` の追加など）なら、権限の再検査は通る。可視性の指紋はポリシーの追加・削除のどちらでも変わり、
   向きを区別せずに閉じる（fail-closed）
 
@@ -400,6 +469,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   パック済みの常駐量より概算が大きい。概算と実メモリの大小は列型と値で変わり、概算は常駐量の上限にも下限にもならない。
   **#3340 の受け入れ条件で、代表的な列型の組み合わせについて、保持中の常駐量と応答の生成時のピークを分けて実測し、概算との
   係数を記録する**
+  （実測と係数は下の「実測（#4411）」）
 - 課金値の合計の上限は、接続あたり 16 MiB × 同時接続数（既定 64・ハード上限 256）で最大 4 GiB。これは課金値の上限であって
   常駐量の上限ではなく、常駐量とピークの見積りは上の実測の係数で行う。中断 portal の上限
   （`MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`）とは別枠のまま。一時表（[temp-table.md](temp-table.md) の総バイト数の上限）と
@@ -415,17 +485,124 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   （同所のコメントは、未 commit の write txn の abort もこの drop に依ると明記している）。held 登録簿を `SessionTransaction` に
   置けば同じ drop で消える。コードを読んでの確認であり、#3340 の層 B テストで切断・タイムアウト後の解放を固定する
 
+### D5 の実測（#4411）: 持ち越したカーソルの常駐量と応答の生成時のピーク
+
+#### 測り方
+
+- 手段: 手動ベンチ `crates/wire-server/benches/held_cursor_memory_bench.rs`（`--features bench-internals`・`harness = false`・CI へは配線しない）。
+  Linux の `/proc/self/status` の `VmRSS`・`VmHWM` を読む。`FETCH` の前に `/proc/self/clear_refs` へ `5` を書いて `VmHWM` を現在の RSS へ戻す
+  （戻ったと確認できなければ `unavailable` とし、数値を出さない）。依存の追加も `unsafe` も無い
+- 経路: in-process のループバックサーバーへ生 TCP で接続し、簡易クエリで `BEGIN; DECLARE ... WITH HOLD ...; COMMIT` と
+  `FETCH ALL FROM <name>` を流す（実運用と同じ wire の入口。応答は `ResponseBuffer` の 1 MiB ごとの flush を経る）。
+  計測区間のクライアントは 64 KiB の再利用バッファで読み捨て、行ごとの確保をしない
+- 1 データ点 = 新しいプロセス 1 つ。表の作成とデータの投入は別の投入プロセスで行って終了させ、投入の確保が計測プロセスの allocator へ残らないようにした
+- 2 つを分けて測る
+  - **保持中の常駐量**: 同じ宣言を 2 本持ち越し、1 本目の後の RSS を R1a、2 本目の後を R1b、`DECLARE` の前（小さな読み取りの後）を R0 とする。
+    1 本目の増分 = R1a − R0、**定常の 1 本あたり = R1b − R1a**。1 本目は allocator の成長・一時領域の残り・redb のページキャッシュを含むので、
+    係数は定常の値で読む
+  - **応答の生成時のピーク**: R1b で `VmHWM` を戻し、`FETCH ALL FROM` の 1 本目を受信し終えた時点の `VmHWM` − R1b
+- 課金値: 測定の後に、同じ宣言を in-process の txn 経路（wire と同じ `execute_sql_in_txn`）で 2 本行い、
+  `SessionTransaction::cursor_charged_bytes`（`bench-internals` 限定・バイト合計だけを返す）の held 側を 2 で割る
+- 子には `MALLOC_MMAP_THRESHOLD_=1048576` を渡す。渡さないと、認証の Argon2id の大きな確保が解放後に heap へ残り（約 20 MiB）、
+  カーソルの確保がそこへ収まって定常の常駐量が過小に出た（`P1` で 1 MiB 未満）。この設定は本番の既定ではない
+- 回数: 各プロファイル 5 回（`BENCH_HELD_CURSOR_ROUNDS`）の中央値。5 回の最小〜最大の幅は 1 MiB 未満（定常の常駐量は全プロファイルで 5 回とも同値）
+- 環境: 12th Gen Intel Core i5-12400・Linux 7.0.0-48-generic・glibc 2.43 の malloc（システムの allocator）・rustc 1.100.0・release・2026-12-17。
+  専有環境ではない（他の作業と同居）
+
+#### プロファイルと選んだ理由
+
+課金値の式（`estimate_cell_bytes`）は値の長さの概算で、`Cell` 1 個の大きさ（64 バイト）・`ResultRow`（40 バイト）・確保単位を含まない。
+このため、係数が大きく振れると見込まれる軸（セル数が多く 1 セルが小さい／1 セルが大きい／パック済みの型）を代表させた。
+
+| プロファイル | 内容 | 見込み |
+| ------------ | ---- | ------ |
+| P1 | `BIGINT`・`INTEGER`・`DOUBLE PRECISION`・`TIMESTAMP` 各 4 列（`id` と合わせて 17 列） | セルが小さく、係数は大きい |
+| P2 | 短い `TEXT`（13 文字）8 列 | 同上（`String` の確保が加わる） |
+| P3 | 1 KiB の `TEXT` 1 列 | 中身が支配的で 1 に近い（対照） |
+| P4 | `BIT(4096)` 1 列 | 概算はビット数、実体はパック済みで 1 未満 |
+| P5 | `NULL` ばかり（201 列のうち 1 列だけ値を持つ） | セルが `Cell` 1 個分を占め、概算は 1 バイト。**最悪の係数の候補** |
+| P6 | `VECTOR(128)` | 本 DB の主用途。1 に近い |
+
+行数は「宣言が `54000` にならない範囲」で選んだ。`DECLARE` の内側の `SELECT` は、課金値とは別に行ごとの構造体の大きさ
+（列数 × 64 バイト + 40 バイト）と中身を 16 MiB の残りに対して数えるため（`sql/scan.rs` の `per_row_struct_bytes`）、
+セルが小さく列の多いプロファイルは課金値が 16 MiB に届く前に拒否される。結果の行数の上限は `ResultLimits::new(100_000)` に引き上げて測った（既定は 10,000）。
+
+#### 結果
+
+係数 = 実測 ÷ 課金値（1 本あたり）。MiB は 2^20 バイト。
+
+| プロファイル | 行数 | 列数 | 課金値 | 構造体の下限 | 定常の常駐量 | 係数 | 1 本目の増分 | 係数 | ピーク増分 | 係数 |
+| ------------ | ---: | ---: | -----: | -----------: | -----------: | ---: | -----------: | ---: | ---------: | ---: |
+| P1 固定長の数値 | 6,500 | 17 | 0.95 | 6.99 | 7.11 | 7.52 | 9.18 | 9.71 | 8.58 | 9.08 |
+| P2 短い文字列 | 10,000 | 9 | 1.83 | 5.87 | 8.48 | 4.62 | 11.39 | 6.21 | 9.82 | 5.36 |
+| P3 長い文字列 | 6,000 | 2 | 6.04 | 0.96 | 7.01 | 1.16 | 16.12 | 2.67 | 8.57 | 1.42 |
+| P4 `BIT(4096)` | 1,750 | 2 | 6.89 | 0.28 | 1.20 | 0.17 | 3.15 | 0.46 | 2.84 | 0.41 |
+| P5 `NULL` 主体 | 600 | 201 | 0.16 | 7.38 | 7.46 | 47.75 | 8.60 | 55.00 | 7.64 | 48.85 |
+| P6 `VECTOR(128)` | 11,000 | 2 | 5.71 | 1.76 | 7.47 | 1.31 | 14.77 | 2.59 | 8.95 | 1.57 |
+
+- 構造体の下限 = 行数 ×（`size_of::<ResultRow>()` + 列数 × `size_of::<Cell>()`）。中身（文字列・ベクトル・パック済みのビット）は含まない。
+  定常の常駐量は「構造体の下限 + 中身」と P1・P3・P5・P6 で 0.1〜0.2 MiB 以内に合う（P3 は 0.96 + 課金値の中身 ≒ 7.0）。実測が構造から読めることの確認に使った
+- ピーク増分は、定常の常駐量の 1.0〜1.2 倍（`FETCH` が行を複製するため）。P4 だけは 2.4 倍で、パック済みのビットを `FETCH` がテキストへ展開するため。wire のエンコードの上乗せは 1 MiB の応答バッファの範囲に収まる
+- 同じ表の最悪側を 16 本まで広げた点（P5 の 900 行 × 16 本、5 回）: 課金値は 1 本 0.22 MiB（合計 3.6 MiB。接続の上限 16 MiB の 22%）、
+  持ち越した後の増分は 179 MiB（R0 → 16 本目の後）、定常の 1 本あたり 11.15 MiB（係数 50.1）、`FETCH ALL` のピーク増分は 11.5 MiB
+
+#### 読み取れること
+
+- 課金値の係数は列型で 0.17〜50 に振れる。1 未満はパック済みの型（`BIT`）だけで、セルが小さく列の多い行は 5〜50 倍になる。
+  中身が支配的な行（長い文字列・ベクトル）は 1.2〜1.3 倍
+- 上限の側が課金値でなく生成予算で決まる: 係数が大きい行でも、1 本の `DECLARE` の構造体は生成予算（16 MiB から保持中の課金値を引いた残り）で止まる。
+  ただし生成予算は**保持中の課金値**しか引かないので、課金値が小さい行（P5）は 16 本とも 16 MiB 近くを使える。**接続あたりの常駐量は
+  課金値の 16 MiB でなく、最悪で 16 本 × 約 16 MiB ≒ 250 MiB 前後**になりうる（上の 179 MiB は 1 本 11 MiB の点の実測で、250 MiB は 16 MiB 近くまで寄せた場合の外挿。未実測）
+- 1 本目の増分は定常より大きい（P3 で 16.1 対 7.0）。allocator が一時領域を保持するため。他の接続の確保に再利用される余地があるが、RSS としては見える
+
+#### 限界
+
+- RSS はページ粒度（4 KiB）で、allocator の保持・断片化を含む。確保バイトの厳密な計測ではない。カウンティング allocator は `unsafe` が要るため採らなかった（要承認）
+- 定常の常駐量は 1 接続・1 スレッドの値。複数接続の arena の断片化は測っていない
+- 1 本目の増分には redb のページキャッシュが混ざる。`BENCH_HELD_CURSOR_WARMUP=count`（表全体を走査する集計を先に流す）は、走査の一時領域が残って
+  後の確保に再利用され、常駐量が過小に出たので既定にしなかった
+- 中断 portal の保持行（`MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`）は別枠の予算なので測っていない
+- 課金値を 16 MiB 近くまで寄せた点は P3・P4・P6 の 2 本合計だけ（12〜14 MiB）。P1・P2・P5 は生成予算が先に効くため 16 MiB に届かない（上の読み取り）
+- 手元の 1 環境の値で、`MALLOC_MMAP_THRESHOLD_` を渡した設定。本番の allocator の状態（認証後の保持など）では、常駐量はこれより小さく出うる
+
+### Q2 の再判断の材料（#4411。判断はオーナー待ち）
+
+Q2（保持時間・プロセス全体の常駐量の上限）の「決定」節の文言は変えない。再判断の材料だけをここに置く。
+
+| 項目 | 値 |
+| ---- | -- |
+| 課金値の上限（全接続） | 16 MiB × 64 = 1 GiB（既定）、16 MiB × 256 = 4 GiB（ハード上限） |
+| 課金値の係数（定常） | 0.17（`BIT`）〜 1.2（長い文字列）〜 7.5（固定長の数値）〜 50（`NULL` 主体） |
+| 接続あたりの常駐量（実測） | 代表的な行（係数 1.2〜1.3）で 20 MiB 前後、`NULL` 主体の 16 本で 179 MiB |
+| 接続あたりの常駐量（最悪の外挿） | 16 本 × 約 16 MiB ≒ 250 MiB 前後（課金値は 4 MiB 未満のまま） |
+| プロセス全体の常駐量（外挿） | 250 MiB × 64 ≒ 16 GiB（既定の同時接続）、× 256 ≒ 64 GiB（ハード上限）。接続数 × 接続あたりの掛け算で、同時に最悪の行を持つ接続がそろった場合 |
+| 応答の生成時のピーク | 1 本の `FETCH ALL` で定常の常駐量の 1.0〜1.2 倍（`BIT` は 2.4 倍。最大で約 12 MiB）。同時に `FETCH ALL` する接続数に比例 |
+
+- 課金値の上限（1〜4 GiB）は、常駐量の上限として使えない。係数が最大で約 50 倍になりうるうえ、生成予算が保持中の課金値しか引かないため、
+  課金値が小さい行は 16 本とも大きく持てる
+- 選択肢（Q2 の「決定」節の候補に加えて、実測から出た 1 件を足す）
+  1. 上限を設けない（現状）。接続数の上限だけで抑える。最悪の外挿が数十 GiB になるため、メモリの小さい環境では OOM になりうる
+  2. 持ち越したカーソルの無操作の時間の上限。保持時間は抑えるが、要求を送り続ける接続の常駐量は抑えられず、上の最悪値は変わらない
+  3. プロセス全体の合計の上限（超過は `DECLARE` の `54000`）。常駐量の見積り（課金値でなく構造体を含む値）で数える必要がある
+  4. 課金式の補正（実測から出た候補）。`estimate_cell_bytes` が 1 セルあたり `size_of::<Cell>()` 以上を課金するようにすれば、
+     接続あたり 16 MiB が常駐量の上限にほぼ一致し（係数が 1 前後になる）、3 の合計の上限も課金値のままで足りる。
+     既存の課金値の上限（16 MiB）の意味が変わり、`DECLARE` が拒否される行数が減る点は互換性の判断が要る
+- 実測から見た推奨（案）: 1 だけでは足りない。4 を先に入れて課金値を常駐量に近づけ、そのうえで 3 を課金値の合計で設けるのが、
+  追加の見積りの式を持たずに済む。2 は 3 の代わりにならない。**採否はオーナーが決める**。要と判断された場合は、承認を経て Issue を起票する
+  （「新規の候補」節の「プロセス全体の常駐量の上限・保持時間の上限」と同じ受け皿）
+
 ### D6. 失敗した取得の扱い
 
 持ち越したカーソルの `FETCH`／`MOVE` の失敗と、応答を届けられない場合を次のように扱う。
 
-- **位置を動かす前の拒否**（`34000`・未送信行の残る個体への操作の `55000`・後退走査の `55000`・`ALL` の `54000`・構文と件数の
+- 以下の応答の順序は D2 の「FETCH／MOVE／CLOSE の応答の優先順位」に従う（行番号で参照する）
+- **位置を動かす前の拒否**（優先順位の行 3・5・7。`34000`・未送信行の残る個体への操作の `55000`・後退走査の `55000`・`ALL` の `54000`・構文と件数の
   `42601`／`22000`）: 位置は変わらないので、
   カーソルは使える状態で残す。Tx 内カーソルの `ROLLBACK TO` 後の扱い（[sql-cursor.md](sql-cursor.md) 「PG17 との意図した差」の
   最終行）と同じ既存の契約に揃えたもので、PG17 との差として扱う（要実測）
-- **再検査による閉鎖**（D4 の `42501` と、定義・可視性の前提の崩れの `55000`）: 位置を動かす前に判定するが、カーソルを閉じる。同じ `55000` でも
+- **再検査による閉鎖**（行 6。D4 の `42501` と、定義・可視性の前提の崩れの `55000`）: 位置を動かす前に判定するが、カーソルを閉じる。同じ `55000` でも
   後退走査の拒否とは文言と扱いが違う
-- **応答を届けられない場合は、その応答を作った個体を閉じる**: 現行の `CursorRegistry::fetch` は送出の確定を待たずに位置を進め、
+- **応答を届けられない場合は、その応答を作った個体を閉じる**（行 8）: 現行の `CursorRegistry::fetch` は送出の確定を待たずに位置を進め、
   応答が届かなければ Tx が `Failed` になるか接続が切れて登録簿ごと消えることを前提にしている。持ち越したカーソルは Tx と一緒に
   消えないため、位置だけ進んで応答（行・`MOVE n`）が届かないと、次の `FETCH` が未受信の行を飛ばす。そこで、位置を進めた操作の
   応答を送らずに捨てる経路では、**束縛した `cursor_id` の個体だけ**を閉じる（以後 `34000`。名前ではなく id で閉じ、同名の別個体に
@@ -457,7 +634,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   文ごとに応答を返してから `COMMIT` を受けるため、`COMMIT` の失敗では閉じない
 - **閉鎖の対象は `WITH HOLD` の個体全体**: 上の閉鎖は held 登録簿の個体に加え、Tx 登録簿にある `WITH HOLD` の個体にも掛ける。
   宣言した Tx の中で中断した `FETCH` portal を捨ててから `COMMIT` すると、未送信行の分まで進んだ位置が D2 で持ち越されるため。
-  `WITHOUT HOLD` の個体は Tx と一緒に消えるので、従来どおり扱う
+  `WITHOUT HOLD` の個体は Tx と一緒に消えるので、従来どおり扱う。この閉鎖の対象（`WITH HOLD` の個体全体）は、D4 の再検査の対象（held 登録簿の個体だけ）とは別の規則である
 - **未送信行の残る個体への別の操作は拒否する（採用。オーナーが 2026-11-21 に承認）**: `WITH HOLD` の個体に束縛した中断 portal が
   保持行を残している間は、同じ個体への別の `FETCH`／`MOVE`（別 portal・簡易クエリを含む）を、後退走査の拒否とは別の固定文言の
   `55000` で拒否し、位置を変えない。中断 portal を捨てた後の個体は上の規則で閉じるため、後続の取得が未送信の範囲を飛ばした
@@ -491,7 +668,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - **応答の失敗**: D6 の「応答を届けられない場合」の各経路で、wire 層は束縛した `cursor_id` のカーソルを閉じるよう engine へ求める
   （名前ではなく id で閉じ、同名の別個体を閉じない）。簡易クエリ・拡張クエリの両方の経路が対象
 - **Describe(Statement)**: `describe_parsed_in_txn` の `FETCH` の結果列は、Tx 登録簿の次に held 登録簿を引く。`Idle` でも返す
-  （D4 の照合を通す）
+  （D4 の照合を通す）。失敗済みの Tx での扱いは未決（D2 の「未決事項」）
 - **Describe(Portal)**: 現行の `handle_describe_body` は、Portal を指定されるとエンジンへ問い合わせずに Bind 時の
   `portal.columns` を返す。このままでは `SET ROLE`・`REVOKE`・ビューの置換の後も列情報が返り、失効したカーソルも閉じない。
   #3340 では次のようにする
@@ -501,7 +678,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     ロールの照合（`34000`。閉じない）と権限・定義・可視性の再検査（`42501`／`55000`。閉じる）を、`FETCH` と同じ判定順で行う。
     通ったときだけ `portal.columns` を返す
   - Describe は行を送らず位置も動かさないため、保持行は捨てない（ロールの不一致で閉じない点は `FETCH`／`MOVE` と同じ。
-    中断 portal の再開の拒否とは違う）。Tx 登録簿の `WITHOUT HOLD` の個体は従来どおり再検査の対象外
+    中断 portal の再開の拒否とは違う）。Tx 登録簿の個体（`WITH HOLD` を含む）は再検査の対象外（D4）。失敗済みの Tx では、持ち越したカーソルの `FETCH` の portal の Describe は再検査も照会もせず `25P02` で拒否する（D2 の優先順位。オーナーの決定、2026-12-13）
 - **状態バイト**: 持ち越したカーソルがあっても、Tx の外の `ReadyForQuery` は `I`（PG17 と同じ）
 
 ### D8. エラー契約（追加・変更分）
@@ -520,13 +697,18 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | Describe(Portal) で記録した個体が無い・ロールが不一致 | `34000` | `FETCH` と同じ固定文言。閉じない（D7） |
 | 最初の Execute で、記録した個体と名前の指す個体が違う | `34000` | 固定文言。位置を変えない（D7） |
 | 一時表を含む `DECLARE ... WITH HOLD` | `0A000` | 現行の一時表を含む `DECLARE` の拒否のまま（D4） |
-| `Failed` の中の持ち越しカーソルへの文 | `25P02` | 既存の parse 前判定 |
+| `Failed` の中の持ち越しカーソルへの文 | `25P02` | 既存の parse 前判定。期限切れを未通知の最初の文は `54000`（行 1） |
+| 文数・持続時間の上限（Tx の中の文） | `54000` | 復帰できない `Failed`。行 4（D2） |
+| 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02` | 閉じない。再検査・照会をしない（D2・D7） |
+| 失敗済みの Tx の Describe(Statement)（`FETCH`） | `25P02` | 候補。オーナーの承認は未（D2 の未決事項） |
+| `COMMIT` の直後で Sync の前の `FETCH`／`MOVE` | `34000` | 保持行を残した中断 portal の個体は D6 で閉じた後の不在（D2） |
 | `WITHOUT HOLD` の Tx 外の `DECLARE` | `25P01` | 変更なし |
 | `WITH HOLD` の Tx 外の `DECLARE` | 成功（Q1） | 1 文だけの暗黙の読み取りで確定する（D3） |
 | `WITH HOLD` と行ロック句 | `42601` | カーソルの行ロック句は既に `42601`（`sql38_row_lock_clause.rs`）。PG17 の SQLSTATE は要実測 |
 | `DISCARD ALL`（未実装の間） | 現行どおり拒否 | Q5。実装は #3545 |
 
 - 文言は英語の固定文言で、カーソル名・件数・他の状態を含めない（既存の方針）
+- 同時に複数の条件が成立する場合の応答は、D2 の優先順位の表に従う
 
 ## 代替案（却下）
 
@@ -584,7 +766,18 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   スナップショット、利用者向けの文書のプーラーの利用条件（D3）
 - 提供開始の条件: D4 の再検査（定義の照合を含む）と閉鎖、D6 の閉鎖が入るまで `WITH HOLD` を受理しない（ロールの照合だけで
   先に出さない）
-- 受け入れ条件に足すもの: `CLOSE ALL` が持ち越したカーソルを含めて全て閉じること。保持中の常駐量と応答の生成時のピークの実測値と、概算との係数の記録（D5）
+- 受け入れ条件に足すもの: `CLOSE ALL` が持ち越したカーソルを含めて全て閉じること。保持中の常駐量と応答の生成時のピークの実測値と、概算との係数の記録（D5）。
+  応答の優先順位（D2 の表の行 1〜8）を 1 か所で結線すること。同じ Sync サイクルで Bind した中断 portal を `COMMIT` の後の最初のメッセージの前に捨て、
+  `FETCH`／`MOVE` が `34000` になること（D2。破棄の時点の変更を伴う）。失敗済みの Tx の Describe(Portal) を `25P02` にすること。
+  Describe(Statement) の失敗済みの Tx での扱いはオーナーの決定を待つ（D2 の「未決事項」）。D4 の再検査が呼ぶ関数の中の中断の確認点の有無を確かめ、見つかれば行 6 と 7 の間に `57014` を置く
+- テスト観点（優先順位。簡易クエリと拡張クエリの両方）
+  - 表の各行の固定テスト。同時に成立する隣り合う行の組ごとに、上の行が勝つことを確かめる
+  - 行 4（文数の上限）と行 1（期限切れ）の区別。行 4 の後は `ROLLBACK TO` で復帰できない
+  - 行 7 の `ALL` の `54000` が savepoint の下で `FailedRecoverable` になり、`MOVE ALL` には掛からない
+  - 復帰できない `Failed` での `ROLLBACK TO` が `54000`（期限切れを未通知の場合）／`25P02` で、持ち越したカーソルが残る
+  - 失敗済みの Tx での Describe(Portal) が `25P02` で、個体が閉じず、`ROLLBACK` の後に同じ位置から `FETCH` できる
+  - 層 B: 同じ Sync サイクルで失効した portal を `Execute` で再開した応答が `34000` で、束縛した個体が D6 で閉じる。`COMMIT` の直後で Sync の前の `FETCH`／`MOVE` が `34000`（Sync を越えた名前付きの portal と、同じ Sync サイクルの portal の両方）
+  - #3628 の `PolicyContext` の不一致が行 5 に入ること
 - テスト観点（層 A: engine）
   - COMMIT 後に `FETCH`・`MOVE`（`SCROLL` の逆方向を含む）が宣言時と同じ行・位置で動く
   - `WITHOUT HOLD` と指定なしは COMMIT で消える（以後 `34000`）
@@ -700,11 +893,13 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | ロールを変えた後の持ち越しカーソル | 見え方は変わらない（実体化した行を返す） | 不在と同じ `34000`（案 A） | Q3 の決定による意図した差 |
 | 参照先の権限・ポリシーの変更の後の持ち越しカーソル | 実体化した行を返し続ける | 権限なら `42501`、可視性の前提なら `55000` で閉じる（D4） | 意図した差（寿命に上限が無いため） |
 | 参照先のビューの置換・基底表の定義の変更の後の持ち越しカーソル | COMMIT 時に実体化した行を返し続ける | `55000` で閉じる（D4 の定義の再検査） | 意図した差（fail-closed。オーナーの決定 2026-11-21） |
-| 中断した `FETCH` portal の保持行を残したまま `COMMIT` した後 | 要実測 | portal が保持行を未送信のまま捨てて個体を閉じた後の新規 `FETCH` は `34000`（D2・D6）。捨てる前の応答は D6 と #3631 | 未受信の行を飛ばさないための差 |
+| 中断した `FETCH` portal の保持行を残したまま `COMMIT` した後 | 要実測 | portal が保持行を未送信のまま捨てて個体を閉じた後の新規 `FETCH` は `34000`（D2・D6）。`COMMIT` の直後で Sync の前の `FETCH`／`MOVE` も `34000`（優先順位の小節。同じ Sync サイクルの portal は #3340 での破棄の時点の変更を要する） | 未受信の行を飛ばさないための差 |
 | 中断した `FETCH` portal の保持行を捨てた後 | 要実測 | 束縛した個体を閉じる（D6。宣言した Tx の中でも） | 未受信の行を飛ばさないための差 |
 | 中断した `FETCH` portal の保持行が残る個体への別の取得 | 要実測 | `55000` で拒否する（D6） | 未受信の行を飛ばさないための差 |
 | `Failed` の中の `COMMIT` | Tx を `ROLLBACK` として終わらせる（その Tx の `WITH HOLD` は破棄。要実測で確認） | エラーを返して `Failed` のまま。`ROLLBACK TO` で復帰すれば持ち越せる | 既存の Tx の状態機械（[explicit-transaction.md](explicit-transaction.md)）の契約を維持した結果の差 |
 | 持ち越したカーソルの `FETCH` が失敗した後 | 要実測（abort させたカーソルは以後使えない、という savepoint の記述がある） | 後退走査の `55000` など位置を動かす前の拒否なら残す。再検査の `42501`／`55000` と、応答を届けられない場合は閉じる | 既存の契約に揃える（D6）。実測で差を確定する |
+| 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02` と推測。一次情報が無いので要実測（#3341） | `25P02`（D2。閉じない） | fail-closed に倒した決定。実測で差を確定する |
+| 上限を過ぎた Tx の最初の文 | — | `54000`（1 回だけ。D2 の行 1） | 本 DB 固有の既存契約 |
 | 後の Tx の `ROLLBACK` 後の位置・`CLOSE` | 要実測（savepoint については巻き戻さないと明記） | 巻き戻さない | 実測で一致を確認する |
 | `DISCARD ALL` の Tx 内での発行 | 実行できない（SQLSTATE は要実測） | Q5 | 実装する場合は実測の SQLSTATE に揃える |
 | `WITH HOLD` と行ロック句 | 併用不可（SQLSTATE は要実測） | `42601`（カーソルの行ロック句は既に拒否） | 実測後に差として記録する |
@@ -737,6 +932,161 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
   拒否する（fail-closed）。D4 の定義の再検査で `55000` を返してカーソルを閉じる。PG17 は COMMIT の時点で行を固めて古い行を
   返し続けるため、PG17 との差として記録する
 
+## 実装記録（#4399: 2 層の登録簿と COMMIT 時の移動。受理は閉じたまま）
+
+- 構造: `SessionTransaction` が held 登録簿（`held_cursors`）と接続単位の id（`next_cursor_id`）を持つ。id は `checked_add` で払い出し、Tx 登録簿と held 登録簿で共有して再利用しない。`CursorRegistry` は id を持たず、呼び出し元が渡す
+- 移動: `commit`・`commit_implicit` が `commit_active` の `Ok` の後だけ `move_held_into` を呼ぶ。`commit_active` が永続側の commit の後に `Err`（一時表の確定・`ON COMMIT`）を返す場合は移さない。カーソルは失われるが外へ漏れず、fail-closed になる
+- 暗黙 Tx: 書き込みが最後の文以外にある複数文メッセージの `DECLARE` は暗黙の `Active` の中で走るため、`commit_implicit` も移動の対象にした。書き込みを含まない複数文は文ごとに `Idle` の経路を通る
+- 振り分け: `Active` の `FETCH`／`MOVE`／`CLOSE` は Tx 登録簿に名前があればそちら、無ければ held 登録簿を引く（`34000` を受けてから回さないので `55000`・`54000` を握りつぶさない）。`Idle` は held 登録簿だけ。Tx 外の `DECLARE ... WITH HOLD` は確定状態で行を確定して held 登録簿へ入れる
+- 本数・バイト数の上限の合算は #4400 で実装（次の節）
+- 受理の入口: 当時は `#[doc(hidden)]` の `EngineCore::accept_with_hold_cursors_for_tests` だけで開けた（既定は `0A000`）。#4408 で取り除いた
+- `cursor_id`・`cursor_columns`（wire の portal 束縛）は #4405 まで Tx 登録簿だけを見る。held 登録簿の個体への拡張クエリの `FETCH` は `34000` のまま（fail-closed）
+
+## 実装記録（#4400: 本数・バイト数の上限の合算）
+
+- 判定: `CursorRegistry` の本数（`ensure_capacity_for_declare`）・残容量（`remaining_bytes`）・登録時の検査（`declare_with_hold`）が、相手側の登録簿を `Option<&CursorRegistry>` で受け取り、自登録簿との合計で判定する。同名の `22000` も相手側を見る。`Active` は Tx 登録簿に held 登録簿を、`Idle` は held 登録簿だけ（相手なし）を渡す
+- 定数・文言・判定点は変えない（`MAX_CURSORS_PER_SESSION`・`MAX_CURSOR_BYTES_PER_SESSION`。`DECLARE` の時点で `54000`）。足し算は `saturating_add`
+- COMMIT: `move_held_into` は課金を移すだけで新しく課金しない。上限ちょうどまで宣言できた Tx は `COMMIT` が成功し、カーソルを黙って閉じない
+- `54000` の後: `SAVEPOINT` があれば `ROLLBACK TO SAVEPOINT` で戻れ、続く `COMMIT` は savepoint より前の `WITH HOLD` だけを持ち越す。無ければ `COMMIT` は `25P02` で状態を変えず、`ROLLBACK` で Tx 内の `WITH HOLD` は破棄され、前の Tx から持ち越した個体は残る
+- テスト: `cursor.rs` の単体、`sql_cursor_with_hold`（engine。簡易形の末尾 `;` を含む）、`wire15_cursor` の wire27（簡易クエリ）。受理は閉じたまま（試験用の入口で開ける）
+
+## 実装記録（#4401: 宣言時の記録と課金）
+
+- 宣言: `WITH HOLD` の `DECLARE` は、行を生成するのと同じ読み取り源 1 つで「記録つきの権限ゲート → `capture_premise_in_txn` → 行の生成」を順に行い、記録を `OpenCursor` へ持たせる（`WITHOUT HOLD` は従来どおり記録を取らない）。起点は解析が実在を確認した直接参照名
+- 課金（D5）: カーソル 1 本の課金は「行の概算 + 記録の保持量」。記録の保持量は行の生成より前に残容量から差し引く（`rows_budget_after_premise`）。記録だけで残容量を超えれば行を生成せず `54000`。課金は `bytes` に含めるので、合算上限・COMMIT の移動（再課金なし）・`CLOSE`・savepoint の巻き戻しは変更なしで記録の分も扱う
+- 指紋の件数・バイトの上限超過は `54000` で `DECLARE` が失敗し、カーソルを作らない。起点の消失は `55000`
+- 残る隙: `Committed` 枝の検証（`validate_declare_inner`）は読み取り Tx を開く前の照会のまま。参照先が消えれば `55000`／`42501` で拒否する側に倒れる。#4403 で塞いだ
+- 受理は閉じたまま（試験用の入口で開ける）。照合側の結線は #4402
+
+## 実装記録（#4402: FETCH・MOVE ごとの再検査と閉鎖）
+
+- 結線点: `EngineCore::recheck_held_cursor_before_motion` を、Tx 外・明示 Tx 内の `FETCH`／`MOVE` の 4 アームが登録簿の操作の直前に呼ぶ。`CLOSE`・`DECLARE` には掛けない
+- 登録簿の判別: `cursor_registry_for` と同じ規則（Tx 登録簿に名前があればそちら）。Tx 登録簿の個体（`WITH HOLD` を含む）と不在は素通しで、後段の登録簿が `34000` を返す。記録の有無では判別しない
+- 順序: 不在の `34000` → `check_caller`（`34000`・閉じない）→ 定義 `55000` → 権限 `42501` → 可視性 `55000`（閉じる）→ 登録簿の `fetch`／`move_cursor`（後退走査 `55000`・`ALL` の `54000`・閉じない）。失敗時は登録簿に入らず位置は動かない
+- 読み取り源: `recheck_at_operation` が操作ごとに確定済みの読み取り Tx を 1 本開く（`BEGIN` スナップショットは使わない）。writer があれば `write_txn()` も渡し、両方が通るときだけ通す。ただし同じ Tx で DDL を積んだ後の `FETCH`／`MOVE` は従来どおり `0A000`（再検査より前）
+- 閉鎖: held 登録簿からだけ外し、課金も差し引く。`ROLLBACK`／`ROLLBACK TO` で戻らない。記録の無い held 個体は fail-closed で `55000` で閉じる
+- `57014`: 再検査の呼び出し先に名前付きの確認点は無い（単体テストで通過した確認点の一覧が空であることを固定）。`*_sweep_*` 系は削除・改名側の走査で、読み取り経路にはない。名前なしの確認点は記録に出ないため、呼び出しグラフでも読み取り経路に無いことを確かめた。万一 `Interrupted` が返れば各段の写像で `55000` の閉鎖に倒れる（fail-closed）。優先順位表への配置は #4410
+- `BYPASSRLS` の剥奪: `ALTER ROLE ... BYPASSRLS` は `42501` で拒否され、`PolicyActor::from_session` の `bypass_rls` は常に `false`。宣言時と操作時が同じ値になるため、SQL から剥奪による `55000` は作れない（結合テストで前提を固定）。属性を付与できるようにするときは、`visibility_actor` が読み取り判定と同じ読み取り源から実属性を取り、可視性の指紋（`VisibilityPrint` が `bypass_rls` を比較に含む）で照合させること。受け皿の Issue は無く、オーナーの判断事項
+- 受理は閉じたまま（試験用の入口で開ける）
+- 対象外: `CLOSE` の照合・優先順位表の 1 か所化・`ALL` の `54000` との隣接（#4410）、Describe・portal の再開（#4405）、宣言の読み取り Tx 化（#4403）、`CLOSE ALL`（#4406）、網羅試験（#3341）
+
+## 実装記録（#4403: 宣言の単一の読み取り Tx と一時表の拒否）
+
+- 変更点: `declare_cursor_rows` は、確定状態を読む経路（Tx 外・writer 取得済みで dirty も DDL も無い明示 Tx）で入口に読み取り Tx を 1 本だけ開き、検証（`validate_declare_inner`・ビューの展開を含む）・権限ゲート・前提の記録・行の生成へ同じ Tx を渡す。`BeginSnapshot`・`Writer` 枝は従来どおり 1 つの読み取り源を使う
+- 試験フック: `#[cfg(test)]` のスレッドローカル（`core/declare_stage_hook.rs`）で、`Entered`・`ReadSourceOpened`・`Validated`・`PremiseCaptured` の各段に別セッションのビュー置換を差し込む。結果の組は「置換前の行と指紋」か「置換後の行と指紋」だけになる（単体試験 `core/with_hold_declare_snapshot_tests.rs`）。Tx 内の `Committed` 枝は writer の permit を持つ宣言側と DDL が衝突するため差し込み試験を置かず、Tx 外と同じ実装を共有する
+- parse 段の名前解決（search_path・修飾名から内部キー `#<schema_id>.<name>` への変換）は単一の読み取り Tx の外に残す。キーは再利用されず、参照先が消えれば同じ読み取り Tx の中で `42P01`／`55000` で拒否され、作り直されれば行と指紋（定義の版を含む）が新しい側で揃う
+- 一時表: 一時表を含む `DECLARE ... WITH HOLD` は `route_temp_statement` 経由で `0A000`（`feature not supported: this statement is not supported on temporary tables`）。`pg_temp.` 修飾は `0A000`（`feature not supported: relations in this schema are not supported`）。カーソルは作られない。持ち越した後に同名の一時表を作っても、再検査は永続の relation の定義で照合するため、行・位置・閉鎖は変わらない。試験: `tests/sql_named/sql_cursor_with_hold_temp.rs`
+- 受理は閉じたまま（試験用の入口で開ける）
+- 対象外: Describe・portal の再開（#4405）、`CLOSE ALL`（#4406）、網羅試験（#3341）、本番での受理の開放（#4408）。一時表を含む WITH HOLD の受理は D4 の一時表の項で範囲外
+
+## 実装記録（#4404: 中断 portal の保持行を手放す経路での個体の閉鎖）
+
+- 入口: wire の `extended_query.rs` に portal の状態遷移の唯一の入口 `set_state` と、捨てる経路の入口 `release_portal` を置く。保持行（空でない `Suspended` の frames）を持つ portal を `Failed`・削除・置換・失効で手放すとき、束縛した `cursor_id` の閉鎖を `RetainedCursorSink`（`SessionTransaction` が実装）へ要求する。`max_rows` ちょうどで frames が空の `Suspended` は未送信の行が無いので閉じない
+- 対象経路: `Failed` の Tx の Execute・Sync（`clear_all`・`retain_named_for_generation`）・Tx 終了後の失効・Close(Portal／Statement)・無名 portal の置換と簡易クエリ前の破棄・再開時の照合の失敗・再開の送出ループの失敗。`Done` への遷移は閉じない
+- 構造の試験: `.state` の代入が `set_state` だけであること、`PortalStore` の変更系が `release_portal` を通ることをソースの形で固定する
+- 印: `SessionTransaction::set_cursor_rows_pending` が `WITH HOLD` の個体に未送信行の印を付け外しする。印のある間の別の取得は `55000`（`CursorPendingInSuspendedPortal`。固定文言）。判定は不在の `34000` の後・後退走査の判定の前。`CLOSE` は印を見ない。印は COMMIT の移動を越えて残る
+- 応答を届けられなかった取得: `take_cursor_motion` が直近の成功した `FETCH`／`MOVE` の個体 id を返し、拡張クエリの最初の Execute と簡易クエリ `run_statement_as` が、応答の失敗・暗黙 Tx の commit 失敗・`may_be_committed` への差し替えで、その個体だけを id で閉じる
+- `55000` の後は明示 Tx が失敗し、次のメッセージ先頭の失効（purge）が名前付き portal を捨てて個体を閉じる（既存の失効規則のまま）
+- 受理は閉じたまま（試験用の入口で開ける）。試験: `tests/wire_proto/wire27_with_hold_portal_release.rs`・`tests/sql_named/sql_cursor_with_hold_abandon.rs`・`extended_query.rs` の単体試験
+- 対象外: 同じ Sync サイクルの portal の失効（#4409）、held の個体の portal への束縛・Describe・再開時の再検査（#4405）、優先順位表の 1 か所での結線（#4410）、`CLOSE ALL`（#4406）、受理の開放（#4408）、網羅試験（#3341）。簡易クエリの暗黙 Tx の commit 失敗・差し替えの閉鎖は engine 実装の経路を単体では固定しておらず、結合試験は未整備（#3341 で扱う）
+
+## 実装記録（#4405: FETCH の portal の束縛・Describe・最初の Execute・再開での個体の照合と再検査）
+
+- engine: `cursor_id`・`cursor_columns` は held 登録簿も引く（`Active` は Tx 登録簿 → held、`Idle` は held。`Failed` は `None`）。held の列の照会は宣言時のロールと一致しなければ `None`（`ctx` を取らない多層防御）。`cursor_identity` が id と `hold` を返す
+- engine の公開入口: `check_cursor_caller_in_txn`（行 5 のみ。読み取り専用で閉じない）、`recheck_cursor_before_use_in_txn`（個体の照合 `34000` → ロール → D4 の再検査。`42501`／`55000` で held 登録簿から閉じ、ロールの不一致は閉じない。Tx 登録簿の個体は再検査しない）
+- wire の `CursorBinding` は `Idle` の束縛を表すため世代を `Option` にし、Bind 時の `hold` を持つ。Bind は存在を漏らさないよう行 5（ロールと `ctx`）だけを照合する（D4 の再検査は掛けない）
+- Describe(Statement) は held の個体に行 5 → 6 を掛ける。Describe(Portal) は、Bind 時に `WITH HOLD` の個体へ束縛した `FETCH` portal だけ、個体の照合と再検査の後に列を返す。`WITHOUT HOLD` の portal の Describe は従来のまま（PG17 との整合を変えない）。Describe の失敗は従来の Describe のエラーと同じく Tx の状態を変えない
+- 同じ Sync サイクルで Tx 登録簿の `WITH HOLD` の個体へ束縛して `COMMIT` した後の Describe(Portal) は、世代が一致せず `34000`（fail-closed）
+- 再開は、世代と id の照合 → engine の公開入口 → 既存の読み取り権限ゲートの順。どれで拒否しても portal を `Failed` へ倒し、保持行を持つ portal は束縛した個体を閉じる（ロールの不一致でも閉じる）
+- 失敗済みの Tx は新しい照合・再検査・閉鎖を行わない（Describe の `25P02` は #4407）
+- 受理は閉じたまま。試験: `tests/wire_proto/wire27_with_hold_portal_binding.rs`・`wire15_cursor_portal_binding.rs`（`WITH HOLD` の節）・`tests/sql_named/sql_cursor_with_hold_recheck.rs`
+- 対象外: 失敗済み Tx の Describe（#4407）、受理の開放（#4408）、網羅試験・3 テナントの越境試験・PG17 の実測（#3341）
+
+## 実装記録（#4406: `CLOSE ALL`）
+
+- 構造: `CursorStatement::CloseAll`（公開 enum への variant 追加。BREAKING CHANGE）・`validate_close_tokens(tokens, accept_close_all)`・`CursorRegistry::close_all`（本数と課金を 0 に戻す）・`SessionTransaction::close_all_cursors`（`Active` は両登録簿、`Idle` は held 登録簿。それ以外の状態は `internal_error` で閉じない）。タグは `SqlOutcome::CloseCursor` で件数は返さない
+- 受理の入口: `WITH HOLD` と同じ `with_hold_cursors_accepted`（試験用の入口 `accept_with_hold_cursors_for_tests`）で開く。当時の既定は `42601`。D3 が両者の同時の開放を定めているため新しいフラグは作らず、#4408 が入口を取り除いて同時に開いた
+- ロールの照合も D4 の再検査も掛けない（ロールに関わらず全て閉じる）。`ROLLBACK`・`ROLLBACK TO` で戻らない
+- 優先順位の行 1〜4 は既存の parse 前の判定で効く（`Failed` は `25P02`・期限切れの最初の文は `54000`・文数と持続時間の上限）。カーソルは閉じない
+- Tx 文脈の無い入口（`dump_restore` の SQL 実行・HTTP の DDL）は `Close` と同じ固定の `34000`。登録簿が見えないため、成功を装わない
+- `search_path` の除外（`temp_route.rs`）と権限ゲート（`NotApplicable`）は `Close` と同じ
+- 引用付きの `CLOSE "ALL"`: 字句解析後は `Ident` で区別できず、`CLOSE ALL` と同じに読む（意図した差。PG17 は `ALL` という名前のカーソルが無いエラー）。区別するには lexer の変更が要り、他の文種へ波及するため行わない。試験で固定（実測は #3341）
+- 試験: `tests/sql_named/sql_cursor_close_all.rs`・`tests/sql4406_close_all_txn_expiry.rs`（実時間に依存するため単独）・`tests/wire_proto/wire15_cursor.rs`（タグ）・`sql/cursor.rs` の単体試験
+- 対象外: 本番での受理の開放（#4408）、`CLOSE <name>` のロールの照合・優先順位の 1 か所での結線（#4410）、プーラー向けの文書（#4412）、`DISCARD ALL`（#3545）、網羅試験・PG17 の実測（#3341）
+
+## 実装記録（#4407: 失敗済みの Tx の Describe）
+
+- 判別: Bind 時に held 登録簿の個体へ束縛したかを `CursorBinding.in_held_registry` に記録する（`SessionTransaction::cursor_in_held_registry`）。失敗済みの Tx では登録簿を引けず、`hold` は Tx 登録簿の `WITH HOLD` も含むため、これらでは判別できない
+- Describe(Portal): 失敗済みの Tx で、held 登録簿の束縛の `FETCH` と、束縛を欠く `FETCH`（fail-closed）を `25P02` で拒否する。照会・再検査・閉鎖・portal の状態変更をせず、`take_failed_error` を呼ばない（`54000` を消費しない）。Tx 登録簿の束縛・`FETCH` 以外は従来どおり受理する
+- Describe(Statement): 失敗済みの Tx の `FETCH` を、照会より前に `25P02` で拒否する（候補。直す箇所は D2 の未決事項）
+- 生きた portal が失敗済みの Tx に残る経路: Sync を挟まずに Bind した名前付き portal の後に、簡易クエリのエラーまたは期限切れで失敗した場合
+- 試験: `tests/wire_proto/wire27_with_hold_portal_binding.rs`（`failed_tx_*`・簡易クエリと拡張クエリの両方で `ROLLBACK` 後に同じ位置から再開）・`tests/wire27_with_hold_failed_describe_expiry.rs`（実時間に依存するため単独）
+- 受理は当時閉じたまま（#4408 で開放）
+- 対象外: PG17 の実測（#3341）、本番での受理の開放（#4408）、優先順位の結線（#4410）
+
+## 実装記録（#4408: 受理の開放）
+
+- 変更: 試験用の入口 `accept_with_hold_cursors_for_tests` とフラグ `with_hold_cursors_accepted` を取り除いた（BREAKING CHANGE）。`validate_declare_tokens`・`validate_close_tokens` は引数を持たず、`WITH HOLD` と `CLOSE ALL` を常に受理する。CLI・環境変数・feature で閉じ直す経路は作らない
+- 既定で受理する形: Tx の外・中の `DECLARE ... WITH HOLD`（末尾 `;` 付きの単独送信を含む）と COMMIT 後の `FETCH`、`CLOSE ALL`
+- 拒否のまま固定した形: `BINARY`（`0A000`。`WITH HOLD` との併用も）、一時表を含む宣言（`0A000`）、行ロック句つき（`42601`。`DECLARE` の内側は行ロックの解析対象外で、構造検証の段で拒否）。Tx 文脈の無い入口の `DECLARE` は `25P01`・`CLOSE ALL` は `34000` のまま
+- 試験: `tests/sql_named/sql_cursor_with_hold.rs`・`sql_cursor_close_all.rs`・`sql_cursor_pg17_parity.rs`・`sql_cursor.rs`、`sql/cursor.rs` の単体、`tests/wire_proto/wire15_cursor.rs`
+- 対象外: 応答の優先順位の結線と同じ Sync サイクルの portal の破棄（#4409・#4410）、常駐量の実測とプーラー向けの文書（#4411・#4412）、網羅試験・越境試験・PG17 の実測（#3341）、`DISCARD ALL`（#3545）
+
+## 実装記録（#4409: 同じ Sync サイクルの中断 portal の保持行の破棄）
+
+- 入口: `PortalStore::expire_unsent_rows_of_ended_txn`。`purge_expired_portals` が、Sync を越えた portal の既存の失効の後に `in_transaction_generation()` を渡して呼ぶ（呼び出しは `post_auth_loop` の先頭の 1 か所のまま）
+- 対象: `survived_sync == false`・`WITH HOLD` 束縛・保持行あり・束縛時の世代が現在の Tx の世代と異なる portal。`set_state` で新しい終端状態 `PortalState::Expired` へ移し、個体の閉鎖は `set_state` が行う（portal は消さない）
+- 判定に `active_generation` を使わない理由: 復帰できるエラーの間は `None` になり、`ROLLBACK TO` で再開できる portal まで捨てるため。`Idle` で束縛した portal は終わった Tx が無いので対象外
+- Execute: `Expired` の portal は束縛の照合に依らず `34000` で拒否し `Failed` へ移す（`UnknownPortal`・`PortalFailed` の `08P01` にしない）。2 回目は既存どおり `PortalFailed`
+- `WITHOUT HOLD` と `FETCH` 以外の portal: 対象外で挙動は変わらない（`wire15_cursor_portal_binding` の既存試験が無変更で通ることで確認）
+- 対応しない: 同じ `'Q'` の中の `COMMIT; FETCH ...` は `55000` のまま。パージはメッセージの先頭でしか走らず、`55000` は位置を動かさないので未受信の行を飛ばさない（fail-closed）
+- 試験: `extended_query.rs` の単体と構造試験、`tests/wire_proto/wire27_with_hold_portal_release.rs`。`state=may_be_committed` 経路と遅延 FK の `23503` の結合試験は未整備（#3341 で扱う）
+- 対象外: 優先順位の 1 か所での結線（#4410）、網羅試験・越境試験・PG17 の実測（#3341）
+
+### 実装記録（#4410）
+
+- 結線点: `crates/engine/src/core/cursor_precedence.rs`。行 5（個体の照合）→ 表の外の `0A000`（DDL 後の版照合）→ 行 6（D4 の再検査）→ 行 7（登録簿）を `EngineCore::apply_cursor_precedence` が表の順に適用する。SQL の `FETCH`／`MOVE`／`CLOSE <name>`／`CLOSE ALL` と wire の確認（`check_cursor_operation_in_txn`: Bind・Describe(Statement／Portal)・再開）はここだけを通る
+- 適用範囲（`CursorOperation::last_row`）: `CLOSE ALL` は行 4、`CLOSE <name>`・Bind は行 5、Describe は行 6、`FETCH`／`MOVE`・再開は行 7（再開は自分の portal なので行 7 は対象外）
+- 行 1〜4・8 の判定箇所（`PrecedenceRow` の doc にも記す）: 行 1・2 は SQL の parse 前判定・wire の先頭の `Failed` ゲート、行 3 は parse、行 4 は `execute_parsed_in_txn_inner` の `check_and_register_statement`、行 8 は wire の応答経路（`close_moved`・`set_state`）。再開は新しい文ではないので行 4 は掛けない
+- 表の外の既存ゲート: `0A000` は行 5 の後・行 6 の前（`CLOSE` には掛けない）。#1967 の読み取り権限ゲートは最初の Execute では engine の実行の前に走るが、`FETCH` の portal は表を参照せず判定が通る前提で位置を動かさない。再開では行 6 の後
+- 削除した公開関数（BREAKING）: `EngineCore::check_cursor_caller_in_txn`・`recheck_cursor_before_use_in_txn`。置き換え先は `check_cursor_operation_in_txn(ctx, session, txn, CursorCheck, &CursorTarget)`
+- 最初の Execute の順序の是正: wire の事前の照合・再検査をやめ、`BoundCursorScope` で portal の束縛の期待値を engine の `FETCH` へ渡す。行 4 の `54000` が個体の入れ替わり・`REVOKE`・ロールの不一致より先に効き、個体は閉じない。束縛が無い `FETCH` は従来どおり `34000`
+- 記録の無い held 個体: Bind は `55000` で閉じない。`CLOSE` は素通しで閉じる。それ以外は行 6 の `55000` で閉じる（`Active` の `FETCH`／`MOVE` の扱いを `Idle` と揃えた）
+- `57014`: 再検査の呼び出し先に確認点が無い（#4402）ため置かない。見つかれば行 6 と行 7 の間へ足す
+- 行 7 の `ALL` の `54000` は、SQL では `DECLARE` の時点で行集合が `max_result_rows` で切られ到達できない。`#[cfg(test)]` のフックで `FETCH` の上限だけを下げ、engine の単体で固定した（savepoint があれば復帰でき、`MOVE ALL` は対象外）
+- テスト: `core/cursor_precedence.rs`（構造・適用範囲・行 7）、`tests/sql_named/sql_cursor_precedence.rs`、`tests/sql4410_cursor_precedence_expiry.rs`、`tests/wire_proto/wire27_cursor_precedence.rs`、`extended_query.rs` の構造試験
+- 対象外: 解放の各出来事の網羅試験・越境試験・PG17 の実測（#3341）。Describe(Statement) の失敗済み Tx の扱いは未決のまま挙動を変えない
+
+## 実装記録（#4411: 持ち越したカーソルの常駐量と応答の生成時のピークの実測）
+
+- 追加: 手動ベンチ `held_cursor_memory_bench`（`crates/wire-server/benches/`。`harness = false`・`test = false`・`required-features = ["bench-internals"]`）。
+  wire-server の `[features]` に `bench-internals = ["engine/bench-internals"]` を足した（転送だけで依存は増えない）。既定ビルドではベンチもアクセサも現れない
+- engine: `SessionTransaction::cursor_charged_bytes`（`bench-internals` 限定・読み取り専用）。返すのは Tx 登録簿と held 登録簿の課金済みバイト数の合計だけで、
+  行・テナント・カーソル名は返さない。RLS・権限・fail-closed の経路には触れない
+- production の挙動・上限（16 本・16 MiB・結果行数・応答バッファ 1 MiB）は変えていない
+- 結果: 上の「D5 の実測（#4411）」と「Q2 の再判断の材料」。Q2 の決定は変えず、プロセス全体の上限の要否はオーナーへ報告する
+- 対象外: プロセス全体の常駐量・保持時間の上限の実装と課金式の補正（オーナーの Q2 の再判断待ち。要と判断されたら承認を経て起票する。「新規の候補」節）
+
+## 実装記録（#4412: プーラーの利用条件の利用者向け文書）
+
+- `README.md` の「持ち越したカーソル（WITH HOLD）とコネクションプーラーの利用条件」に、D3 の利用条件（`ROLLBACK` 先行 → 既存の初期化 → `CLOSE ALL` の成功確認・失敗した接続の破棄・`DISCARD ALL`（#3545）まで接続を破棄する既定）を書いた。`CLOSE ALL` はリセット文の代わりにしない
+- 試験 `tests/wire_proto/wire27_with_hold_pooler_reset.rs`: 手順の後の `34000`、`Failed` の中の `CLOSE ALL` が `25P02`・`ROLLBACK` では持ち越しが残ること、`CLOSE ALL` を欠く対照、同じロールの新規接続からの `34000`
+- エンジン・wire の挙動の変更なし。対象外: `DISCARD ALL`（#3545）・網羅試験・PG17 の実測（#3341）
+
+## 実装記録（#3341: 解放の契機と越境の試験）
+
+- 本番コードは変えていない。解放の仕組み（#4399〜#4412）を、層 A（engine）と層 B（wire）の試験で固定した。
+- 層 A
+  - `sql_cursor_with_hold_release.rs`: D2 の `ROLLBACK`・`Failed` の後の `ROLLBACK`・復帰できる／できない文のエラー・`CLOSE` の非巻き戻し・上限超過は解放の契機でないこと・暗黙 Tx の最後の文の id による閉鎖（D6）。
+  - `sql_cursor_with_hold_recheck_sql.rs`: D4 の列単位 `REVOKE`・SCHEMA `USAGE`・`FORCE`・所有者の変更・自／他テナントのポリシー変更・行の書き込み、行 5 > 行 6・行 6 > 行 7・行 6 は `CLOSE` に掛からないこと。
+  - `sql3341_with_hold_release_expiry.rs`（単独）: 持続時間の超過の後の `COMMIT`／`ROLLBACK` で、その Tx の個体だけが解放され、持ち越し済みの個体の位置と超過前の `CLOSE` が保たれること。
+- 層 B
+  - `wire27_with_hold_tenant_boundary.rs`: 3 テナントに `Public`・`Private` を混在させ、持ち越し個体の結果が持ち越さない `SELECT` と一致すること（他テナントの `Private` は 0 件、`Public` は宣言時のまま）、他テナントの書き込みで変わらないこと、別接続・再接続は不在名と同じ `34000` であること。
+  - `wire27_cursor_precedence.rs` への追記: 行 6 は `CLOSE` に掛からない、行 5 > 行 6（`SET ROLE`）。
+  - `wire27_with_hold_disconnect_release.rs`（単独）: 切断と `READ_TIMEOUT` の後に、途中の Tx の writer と held 登録簿が解放されること。
+- SQL から到達できず固定していないもの: matview の再定義（`DECLARE` が matview を読めない。`cursor_recheck/tests.rs` の単体で固定済み）。
+- 先行 PR から #3341 へ回された試験のうち、行 8（中断 portal の保持行の上限）・名前付き portal を中断した後の `may_be_committed`・`Failed` の経路・遅延 FK・簡易クエリのエンコード失敗・版の導入前の relation・保持量の合算の観測・`drop` の観測点は、本 PR では未実装（対象外として追跡）。
+
 ## 判断記録
 
 | 項目 | 内容 |
@@ -746,6 +1096,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 | PR レビューでの追加 | PR #3544 のレビュー指摘で、D4「権限と可視性の再検査」（参照先の権限・ポリシーの変更で持ち越しカーソルを閉じる）、D3「プーラーの利用条件」、D6 の「応答を届けられない場合は閉じる」規則と未送信行の残る個体への操作の拒否、D2 の表の細分化を加えた。その後の巡で、D4 の定義の再検査（ビューの置換で持ち越した行を読み続けられる P0 への対応）、D6 の保持行を手放す全経路の不変条件と簡易クエリの順序を加えた。続く巡で、relation の作成ごとの識別子の新設、宣言時の単一スナップショット、Describe(Portal) の照会、プーラーの利用条件の書き直し（`CLOSE ALL` を初期化の代わりにしない）、一時表の扱い、指紋の課金を加えた。D4 の再検査・D6 の拒否・定義の照合は、オーナーが採用を決定した |
 | #3573 での追記 | PR #3544 のレビュー指摘（P0）への対応として、D4「照合の基準」へ、操作ごとに入口で開いた 1 つの読み取り源を全段へ渡すことを追記した。代替案へ「段ごとに別の読み取り」を追加 |
 | 受容した差（#3591） | 権限を失ったロールが `42501`／`55000` の差から、同じテナント内で参照先の定義が変わった事実を知れることを、D4 の判定順を保つ代わりに受容した。オーナーの決定は 2026-11-25（D4 の「受容した観測の差」） |
+| #3631 での追記（2026-12-13） | オーナーが Issue #3631 のコメントで推奨案を採用した。意見が分かれた 3 点は、失敗済みの Tx の Describe(Portal) は `25P02`、`COMMIT` の直後で Sync の前の `FETCH`／`MOVE` は `34000`、D4 と D7 は Tx 登録簿の個体を再検査しない側に揃える。同じ Sync サイクルの portal の `34000` は #3340 での破棄の時点の変更を要する。Describe(Statement) は未決（オーナーの承認なし） |
 | 判断日 | 2026-11-21（Q1〜Q6、PR レビューで加わった規則） |
 | 閉包の範囲（Issue #3574） | 共有の関数を広げず `IdentityScope` 引数で範囲を分けた。portal は matview の保存済みの行を読み Bind 時に基底表の本文を展開しないため、基底表まで辿っても誤失効と Bind 時の新たな `54000` が増えるだけで得るものが無い。#1967 の挙動は変えない（既存の失効テストが通ることで確認） |
 | 承認 | 本 ADR を含む PR のマージをもって Accepted とする |

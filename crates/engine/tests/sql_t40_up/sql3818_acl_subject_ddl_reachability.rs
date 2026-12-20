@@ -260,8 +260,13 @@ fn rb_after_ddl(label: &str, setup: &[&str], ddl: &str) -> (String, Option<(Stri
     let r = tx(&core, "alice", &mut rb, &mut t, ddl);
     let ddl_shown = show(&r, &t);
     let after = r.is_ok().then(|| {
+        // 拡張クエリが Execute の段で `Failed` にしても、簡易クエリの応答を同じ Tx の状態で見るため戻す。
+        let _ = tx(&core, "alice", &mut rb, &mut t, "SAVEPOINT rb_after");
         let e = wire_ext(&core, "alice", &mut rb, &mut t, SELECT_TC, 1);
         let ext = show(&e, &t);
+        if t.status() == engine::sql::transaction::TransactionStatus::Failed {
+            let _ = tx(&core, "alice", &mut rb, &mut t, "ROLLBACK TO rb_after");
+        }
         let s = tx(&core, "alice", &mut rb, &mut t, SELECT_TC);
         (ext, show(&s, &t))
     });
@@ -296,7 +301,9 @@ fn acl_subject_cannot_stack_server_privilege_ddl_kinds_in_a_transaction() {
         "enable_rls",
         "create_view",
         "create_matview",
+        "refresh_matview",
         "drop_view",
+        "drop_matview",
         "create_index",
         "drop_index",
         "create_type",
@@ -400,19 +407,18 @@ fn acl_subject_name_resolution_after_the_gate_stays_in_tenant() {
 /// （拒否は ACL の対象に固有でない）。
 #[test]
 fn ddl_kinds_rejected_before_the_gate_do_not_depend_on_the_principal() {
-    for name in ["refresh_matview", "drop_matview", "create_temp_table"] {
-        let (setup, ddl) = row(name);
-        let (rb_got, after) = rb_after_ddl(&format!("sql3818-pre-rb-{name}"), setup, ddl);
-        assert!(after.is_none(), "{name}");
-        let (core, _g) = world(&format!("sql3818-pre-ra-{name}"), setup);
-        let mut ra = bound(1, true);
-        let mut t = core.new_session_transaction();
-        let _ = tx(&core, "alice", &mut ra, &mut t, "BEGIN");
-        let r = tx(&core, "alice", &mut ra, &mut t, ddl);
-        assert!(r.is_err(), "{name}");
-        assert_eq!(rb_got, show(&r, &t), "{name}");
-        assert!(rb_got.ends_with("[Failed]"), "{name}: {rb_got}");
-    }
+    let name = "create_temp_table";
+    let (setup, ddl) = row(name);
+    let (rb_got, after) = rb_after_ddl(&format!("sql3818-pre-rb-{name}"), setup, ddl);
+    assert!(after.is_none(), "{name}");
+    let (core, _g) = world(&format!("sql3818-pre-ra-{name}"), setup);
+    let mut ra = bound(1, true);
+    let mut t = core.new_session_transaction();
+    let _ = tx(&core, "alice", &mut ra, &mut t, "BEGIN");
+    let r = tx(&core, "alice", &mut ra, &mut t, ddl);
+    assert!(r.is_err(), "{name}");
+    assert_eq!(rb_got, show(&r, &t), "{name}");
+    assert!(rb_got.ends_with("[Failed]"), "{name}: {rb_got}");
 }
 
 /// 結果が変わらない成功（権限の変更が起きない `GRANT`・`REVOKE`）は印を巻き戻すため、DDL 済みの Tx にならず、
@@ -446,28 +452,27 @@ fn acl_subject_failed_ddl_rolled_back_to_a_savepoint_keeps_extended_statements_a
     let _ = tx(&core, "alice", &mut rb, &mut t, "ROLLBACK");
 }
 
-const AFTER_SCHEMA_DDL: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [InTransaction]";
 const AFTER_SCHEMA_DDL_SIMPLE: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [Failed]";
 
 /// 所有者なら通る種別（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME`）は、ACL の対象でも DDL 済みの Tx に到達する。到達した後の
-/// 拡張クエリは固定文言の `0A000`（未対応。受け皿は #3533。根拠は設計記録）。この Tx は `schema_changed` で閉じており、所有者相当の対照も
-/// 同じ文言になり、簡易クエリは別の固定文言で拒否される（Tx は `Failed`）。付与の無い世界でも後段の判定は基準と同じ
+/// 拡張クエリは、主体に依らないゲートで固定文言の `0A000`（Execute の段で止まり Tx は `Failed`。Issue #4343。受け皿は #4338。根拠は設計記録）。
+/// この Tx は `schema_changed` で閉じており、所有者相当の対照も同じ文言になる。付与の無い世界でも後段の判定は基準と同じ
 /// （Parse の段の `42501`）。権限の変更（所有する表への `GRANT`・`ALTER DEFAULT PRIVILEGES`）は Issue #4151 で受理に変わった
 /// （下の `acl_subject_reaches_privilege_ddl_and_reads_are_accepted`）。
-// tracked: #3533
+// tracked: #4338
 #[test]
 fn acl_subject_reaches_ddl_through_owner_kinds_and_stays_rejected() {
     // (行, 拡張クエリの固定文言, 簡易クエリの固定文言, 所有者相当の対照の固定文言（状態を除く。無ければ対照を取らない）)
     let cases: [(&str, &str, &str, Option<&str>); 2] = [
         (
             "drop_schema_owned",
-            AFTER_SCHEMA_DDL,
+            AFTER_SCHEMA_DDL_SIMPLE,
             AFTER_SCHEMA_DDL_SIMPLE,
             Some(AFTER_SCHEMA_DDL_SIMPLE),
         ),
         (
             "alter_schema_owned",
-            AFTER_SCHEMA_DDL,
+            AFTER_SCHEMA_DDL_SIMPLE,
             AFTER_SCHEMA_DDL_SIMPLE,
             Some(AFTER_SCHEMA_DDL_SIMPLE),
         ),

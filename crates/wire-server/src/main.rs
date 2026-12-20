@@ -270,6 +270,10 @@
 //! 標準出力へ出す。昇格した DB は `--change-log` 付きの通常起動でプライマリになる（`replica_promote_opt`。
 //! 終了コードは `replica-resync` と揃える）。
 //!
+//! `oid-floor --db <path> (--show | --floor <N>)`（Issue #4382）: 復元・昇格の後に止めた OID の払い出しを、
+//! 復元元の最終の上限以上の下限を与えて再開する（停止中の DB が対象。`oid_floor_opt`）。停止中の DB で
+//! サーバー・`replica` を起動すると、標準エラーへ固定文言の警告を 1 行出す（Issue #4459）。
+//!
 //! `--replica-primary <ip:port>`・`--replica-credentials <file>`（任意で `--replica-max-backoff-secs`・
 //! `--replica-batch-records`・`--replica-batch-bytes`）: 読み取りレプリカモード。通常のテナント向けリスナーと
 //! `replica` サブコマンドの適用ループを同じプロセスで動かし、書き込み・DDL・`COPY FROM` は `25006` で拒否する。
@@ -428,6 +432,9 @@ fn main() -> ExitCode {
     }
     if args.get(1).map(String::as_str) == Some("replica-promote") {
         return run_replica_promote(&args[2..]);
+    }
+    if args.get(1).map(String::as_str) == Some("oid-floor") {
+        return run_oid_floor(&args[2..]);
     }
 
     run_server(&args)
@@ -3342,6 +3349,10 @@ fn run_server(args: &[String]) -> ExitCode {
             }
         };
     }
+    // Issue #4459: OID の払い出しが停止中のまま起動したことを、どの構成でも 1 行だけ警告する（起動可否は変えない）。
+    if let Some(w) = wire_server::oid_floor_opt::startup_warning(&core) {
+        engine::log_stderr!("{w}");
+    }
     if !change_log && replica_opts.is_none() && core.change_log_required() {
         engine::log_stderr!(
             "wire-server: {}",
@@ -3389,6 +3400,40 @@ fn run_server(args: &[String]) -> ExitCode {
         Err(e) => {
             engine::log_stderr!("wire-server: users file bootstrap failed: {e}");
             return ExitCode::FAILURE;
+        }
+    }
+    // Issue #4384: 共有の `public` の OID の払い出し方式が無い構成ではカタログを有効にしない。
+    // 判定は構成だけで決まるため、プライマリ・レプリカの両方で listen の前に 1 回だけ警告する。
+    if let Some(w) = wire_server::system_catalog_opt::system_catalog_startup_warning(&core) {
+        engine::log_stderr!("{w}");
+    }
+    // Issue #4380: 台帳の結線より前に作られたオブジェクトへ OID を後付けする（冪等）。初期ロールを作る
+    // ブートストラップの後、listen の前に 1 回だけ走る。読み取りレプリカは書かない（複製で届く）。
+    // 失敗したら listen せず起動を拒否する（fail-closed）。出力は件数だけで、テナント・OID を含まない。
+    if replica_opts.is_none() {
+        match core.assign_missing_object_identifiers() {
+            // 停止中の警告は上の `startup_warning` で出済み（ここでは重ねて出さない）。
+            Ok(summary) if summary.suspended => {}
+            Ok(summary) => {
+                if summary.assigned > 0 {
+                    engine::log_stderr!(
+                        "wire-server: assigned {} object identifier(s) to existing objects",
+                        summary.assigned
+                    );
+                }
+                if summary.skipped_tenants > 0 {
+                    engine::log_stderr!(
+                        "wire-server: object identifier assignment skipped {} tenant(s)",
+                        summary.skipped_tenants
+                    );
+                }
+            }
+            Err(_) => {
+                engine::log_stderr!(
+                    "wire-server: failed to assign object identifiers to existing objects"
+                );
+                return ExitCode::FAILURE;
+            }
         }
     }
     if auth_method == wire_server::auth::AuthMethod::ScramSha256 {
@@ -4559,6 +4604,9 @@ fn run_replica(args: &[String]) -> ExitCode {
             return ExitCode::from(backup_opt::EXIT_FAILURE);
         }
     };
+    if let Some(w) = wire_server::oid_floor_opt::startup_warning(&core) {
+        engine::log_stderr!("{w}");
+    }
     engine::log_stderr!("wire-server: replica: started");
     let halt = replica::run(&core, &opts);
     ExitCode::from(halt.exit_code())
@@ -4712,6 +4760,70 @@ fn run_replica_promote(args: &[String]) -> ExitCode {
             })
         }
     }
+}
+
+/// `oid-floor --db <path> (--show | --floor <N>)` サブコマンド（Issue #4382）。排他で開いた停止中の DB に対し、
+/// 状態を標準出力へ 1 行出す、または下限を与えて払い出しの停止を解く。引数・出力・終了コードは
+/// `wire_server::oid_floor_opt`。エラー文にパスを含めない。
+#[cfg(unix)]
+fn run_oid_floor(args: &[String]) -> ExitCode {
+    use engine::catalog::oid_floor::OidFloorError;
+    use engine::storage::Storage;
+    use wire_server::oid_floor_opt::{self as opt, OidFloorAction};
+
+    let parsed = match opt::parse(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            engine::log_stderr!("wire-server: oid-floor: {msg}");
+            return ExitCode::from(opt::EXIT_USAGE);
+        }
+    };
+    let mut storage = match Storage::open(&parsed.db) {
+        Ok(s) => s,
+        Err(e) => {
+            if wire_server::backup_opt::is_already_open(&e) {
+                engine::log_stderr!(
+                    "wire-server: oid-floor: database is in use by another process (stop the server first)"
+                );
+            } else {
+                engine::log_stderr!("wire-server: oid-floor: failed to open database");
+            }
+            return ExitCode::from(opt::EXIT_FAILURE);
+        }
+    };
+    let result = match parsed.action {
+        OidFloorAction::Show => storage.oid_floor_status(),
+        OidFloorAction::SetFloor(n) => storage.set_oid_floor(n),
+    };
+    match result {
+        Ok(st) => {
+            let text = match parsed.action {
+                OidFloorAction::Show => opt::status_report(st.suspended, st.floor, st.minimum),
+                OidFloorAction::SetFloor(_) => opt::done_report(st.floor),
+            };
+            if write_stdout(&text).is_err() {
+                if matches!(parsed.action, OidFloorAction::SetFloor(_)) {
+                    engine::log_stderr!("{}", opt::output_failed_message(st.floor));
+                    return ExitCode::from(opt::EXIT_SET_OUTPUT_FAILED);
+                }
+                return ExitCode::from(opt::EXIT_FAILURE);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            engine::log_stderr!("wire-server: oid-floor: {e}");
+            ExitCode::from(match e {
+                OidFloorError::OutOfRange | OidFloorError::BelowMinimum => opt::EXIT_FLOOR_REJECTED,
+                _ => opt::EXIT_FAILURE,
+            })
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_oid_floor(_args: &[String]) -> ExitCode {
+    engine::log_stderr!("wire-server: oid-floor is supported only on unix platforms");
+    ExitCode::from(wire_server::backup_opt::EXIT_USAGE)
 }
 
 #[cfg(not(unix))]

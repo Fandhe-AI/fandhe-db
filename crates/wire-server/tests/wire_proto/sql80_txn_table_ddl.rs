@@ -660,9 +660,8 @@ fn connection_drop_after_ddl_and_savepoint_leaves_nothing_and_frees_the_writer()
     expect_error(&mut second, "SELECT id FROM u LIMIT 1;", "42P01", b'I');
 }
 /// SQL-80・Issue #3316: 関数・ポリシー・行セキュリティ・ロールの DDL も、psql 形（末尾 `;` 付きを 1 文ずつ単独送信）の
-/// 明示 Tx で通り、COMMIT で原子的に確定する。積んだ後の読み取りは固定の `0A000`（古い判定で通さない）で、
-/// `ROLLBACK` の後に通常へ戻る。
-// tracked: #3533
+/// 明示 Tx で通り、COMMIT で原子的に確定する。積んだ後の読み取りは write txn の判定で受理され（Issue #4345）、
+/// `ROLLBACK` の後に何も残らない。
 #[test]
 fn psql_style_security_ddl_commits_and_guards_followers() {
     let (core, _guard) = new_core();
@@ -682,8 +681,8 @@ fn psql_style_security_ddl_commits_and_guards_followers() {
         "ALTER TABLE",
         b'T',
     );
-    // 積んだ後の読み取りは固定の `0A000`（失敗した Tx は `E`）。
-    expect_error(&mut stream, "SELECT id FROM t LIMIT 1;", "0A000", b'E');
+    // 積んだ後の読み取りは受理される（Tx は `T` のまま）。
+    assert_eq!(count_rows(&mut stream, "t"), 0);
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     // ROLLBACK では何も残らない（同名の再作成が通る）。
     expect_tag(&mut stream, "CREATE ROLE reader;", "CREATE ROLE", b'I');
@@ -1227,7 +1226,7 @@ fn prepare_schema_and_public_t(stream: &mut std::net::TcpStream) {
 /// psql 形（簡易クエリ）: `search_path = s, public` で `s.t` を消した後の未修飾の文は `0A000`（`E`）で、ROLLBACK で戻る。
 /// COMMIT の後は `s.t` が無く、未修飾の `t` は public の表になる。
 #[test]
-// tracked: #3533
+// tracked: #4338
 fn psql_style_schema_drop_table_closes_later_statements_and_commits_or_rolls_back() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -1250,7 +1249,7 @@ fn psql_style_schema_drop_table_closes_later_statements_and_commits_or_rolls_bac
 
 /// 暗黙 Tx（複数文メッセージ）: `DROP TABLE s.t` の後の文は `0A000` で全体が戻り、DROP だけのメッセージは確定する。
 #[test]
-// tracked: #3533
+// tracked: #4338
 fn implicit_transaction_message_with_schema_drop_table_commits_or_rolls_back_as_a_whole() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -1279,7 +1278,7 @@ fn implicit_transaction_message_with_schema_drop_table_commits_or_rolls_back_as_
 
 /// 拡張クエリ: DROP の前に Parse した未修飾の `SELECT` は、DROP の後の Bind で `0A000`（`public.t` を読まない）。
 #[test]
-// tracked: #3533
+// tracked: #4338
 fn extended_statement_parsed_before_schema_drop_is_rejected_after_it() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);

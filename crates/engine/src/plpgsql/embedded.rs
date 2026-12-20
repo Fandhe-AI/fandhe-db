@@ -497,7 +497,7 @@ fn classify_prepared(cx: &Cx<'_>, view: &ScopeView, prep: &Prepared) -> Result<C
             }
             // リテラル専用位置は、スコープ内の名前だけが記録される。変数に解決できない名前（ラベル名等）は
             // 受理しない。
-            None if rec.role == Role::LiteralSlot => {
+            None if matches!(rec.role, Role::LiteralSlot | Role::SequenceValue) => {
                 return Err(verdict(
                     "a name cannot be used at this position in a PL/pgSQL embedded SQL fragment",
                 ));

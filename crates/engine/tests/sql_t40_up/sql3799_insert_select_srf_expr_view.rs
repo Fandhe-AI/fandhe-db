@@ -295,7 +295,7 @@ fn insert_select_from_generate_series_savepoints() {
 
 /// 外側の式項目は `FROM` の関数の外側だけ。ルーチン集合返却関数は `INSERT ... SELECT` の内側で従来どおり拒否し、
 /// 数値引数・ビュー等の外側の式項目も固定の拒否のまま。
-// tracked: #3533
+// tracked: #3534
 #[test]
 fn unsupported_forms_stay_rejected() {
     let (core, _g, mut s) = setup("sql3799_rejects");
@@ -339,7 +339,7 @@ fn unsupported_forms_stay_rejected() {
 }
 
 /// テナント境界: 他テナントの同名ルーチン・行の有無で、alice の件数・タグ・文言は変わらない。
-// tracked: #3533
+// tracked: #3534
 #[test]
 fn other_tenants_routines_do_not_change_the_response() {
     let (core, _g, mut s) = setup("sql3799_tenants");

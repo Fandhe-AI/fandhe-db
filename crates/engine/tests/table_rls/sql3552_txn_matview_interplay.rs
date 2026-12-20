@@ -1,7 +1,6 @@
 //! 明示 Tx 内の `ALTER TABLE`（改名・型変更・制約削除。Issue #3552）と `CREATE MATERIALIZED VIEW`
 //! （Issue #3555）の組み合わせ（SQL-80・TABLE-42・TABLE-38 のポインタ）の結合テスト。fail-closed を固定する:
-//! - 改名・型変更・制約削除の後の `CREATE MATERIALIZED VIEW` は、同じ Tx の後続文の拒否（古い判定で読まない）として
-//!   `0A000` になる（受け皿 #3533）。
+//! - 改名・型変更の後の `CREATE MATERIALIZED VIEW` は受理し、DDL を autocommit で先に確定させた世界と一致する（Issue #4340）。
 //! - `CREATE MATERIALIZED VIEW` の後に同じ Tx で、そのマテビューの基底表を改名・型変更するのは、マテビューが
 //!   基底表を参照している間は依存オブジェクトとして拒否され（応答コードは自動コミットと同じ写像・同じ依存判定）、
 //!   何も変えない。COMMIT 後もマテビューは壊れず元の基底表から読める。
@@ -126,30 +125,76 @@ fn autocommit_code(ddl: &str) -> &'static str {
 
 const MV: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
 
-// tracked: #3533
+/// 改名・型変更の後の `CREATE MATERIALIZED VIEW`（Issue #4340）は受理し、同じ DDL を autocommit で先に確定させた世界と
+/// 応答（SQLSTATE）・COMMIT 後の行が一致する。旧名を参照する本文はオラクルと同じ `42P01`・`42703` になる。
 #[test]
-fn create_matview_after_rename_or_alter_type_is_rejected_with_0a000() {
-    for ddl in [
-        "ALTER TABLE docs RENAME TO docs2",
-        "ALTER TABLE docs RENAME COLUMN body TO body2",
-        "ALTER TABLE docs ALTER COLUMN n TYPE BIGINT",
-    ] {
-        let (core, _g) = new_core("s3552-mv-after");
-        let mut session = ddl_session();
-        let mut txn = core.new_session_transaction();
-        tx_ok(&core, &mut session, &mut txn, "BEGIN");
-        tx_ok(&core, &mut session, &mut txn, ddl);
-        let code = tx_code(&core, &mut session, &mut txn, MV);
-        // 改名は古い ACL を読まない契約（#3533）で、型変更は同じ Tx の DDL の後の CREATE として、どちらも固定の `0A000`。
-        assert_eq!(code, "0A000", "{ddl}");
-        assert_eq!(txn.status(), TransactionStatus::Failed);
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-        // 何も残らない。
-        assert_eq!(
-            read_rows(&core, "SELECT body FROM mv"),
-            Err("42P01"),
-            "{ddl}"
-        );
+fn create_matview_after_rename_or_alter_type_matches_the_autocommit_oracle() {
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "ALTER TABLE docs RENAME TO docs2",
+            &[
+                "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
+                "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs2",
+            ],
+        ),
+        (
+            "ALTER TABLE docs RENAME COLUMN body TO body2",
+            &[
+                "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
+                "CREATE MATERIALIZED VIEW mv AS SELECT body2 FROM docs",
+            ],
+        ),
+        (
+            "ALTER TABLE docs ALTER COLUMN n TYPE BIGINT",
+            &["CREATE MATERIALIZED VIEW mv AS SELECT body, n FROM docs"],
+        ),
+    ];
+    for (ddl, creates) in cases {
+        for create in creates {
+            // オラクル: DDL を autocommit で確定させた世界の Tx で CREATE。
+            let (oracle_core, _og) = new_core("s3552-mv-oracle");
+            auto_ok(&oracle_core, ddl);
+            let mut session = ddl_session();
+            let mut txn = oracle_core.new_session_transaction();
+            tx_ok(&oracle_core, &mut session, &mut txn, "BEGIN");
+            let oracle = tx(&oracle_core, &mut session, &mut txn, create)
+                .map(|_| "ok")
+                .unwrap_or_else(|e| e.wire_code());
+            let oracle_commit = if txn.status() == TransactionStatus::Failed {
+                tx_ok(&oracle_core, &mut session, &mut txn, "ROLLBACK");
+                None
+            } else {
+                tx_ok(&oracle_core, &mut session, &mut txn, "COMMIT");
+                Some(read_rows(&oracle_core, "SELECT * FROM mv"))
+            };
+
+            let (core, _g) = new_core("s3552-mv-after");
+            let mut session = ddl_session();
+            let mut txn = core.new_session_transaction();
+            tx_ok(&core, &mut session, &mut txn, "BEGIN");
+            tx_ok(&core, &mut session, &mut txn, ddl);
+            let got = tx(&core, &mut session, &mut txn, create)
+                .map(|_| "ok")
+                .unwrap_or_else(|e| e.wire_code());
+            assert_eq!(got, oracle, "{ddl} / {create}");
+            if got == "ok" {
+                tx_ok(&core, &mut session, &mut txn, "COMMIT");
+                assert_eq!(
+                    Some(read_rows(&core, "SELECT * FROM mv")),
+                    oracle_commit,
+                    "{ddl} / {create}"
+                );
+                assert_eq!(oracle_commit, Some(Ok(1)), "{ddl} / {create}");
+            } else {
+                assert_eq!(txn.status(), TransactionStatus::Failed);
+                tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+                assert_eq!(
+                    read_rows(&core, "SELECT * FROM mv"),
+                    Err("42P01"),
+                    "{ddl} / {create}"
+                );
+            }
+        }
     }
 }
 
@@ -211,4 +256,51 @@ fn committed_matview_survives_refused_alter_of_its_base_table() {
         assert_eq!(read_rows(&core, "SELECT body FROM docs"), Ok(1), "{ddl}");
     }
     auto_ok(&core, "SELECT body FROM mv");
+}
+
+/// 依存するマテビューの名前（固定文言にも基底表名にも部分一致しない）。
+const SECRET_MV: &str = "secret_dep_mv";
+
+/// 依存による暫定拒否の応答は、依存するオブジェクトの名前を含まない（存在の漏えいを避ける固定文言）。
+#[test]
+// intentional: docs/design/alter-table-rename-table.md, docs/design/alter-table-rename-column.md
+fn matview_dependent_alter_refusal_does_not_name_the_dependent() {
+    let mv_sql = format!("CREATE MATERIALIZED VIEW {SECRET_MV} AS SELECT body FROM docs");
+    for ddl in [
+        "ALTER TABLE docs RENAME TO docs2",
+        "ALTER TABLE docs RENAME COLUMN body TO body2",
+        "ALTER TABLE docs ALTER COLUMN n TYPE BIGINT",
+    ] {
+        let (core, _g) = new_core("s3638-mv-auto");
+        auto_ok(&core, &mv_sql);
+        let auto_err = core
+            .execute_sql_in_session(&ctx(), &mut ddl_session(), ddl)
+            .expect_err(ddl);
+
+        let (core2, _g2) = new_core("s3638-mv-tx");
+        let mut session = ddl_session();
+        let mut txn = core2.new_session_transaction();
+        tx_ok(&core2, &mut session, &mut txn, "BEGIN");
+        tx_ok(&core2, &mut session, &mut txn, &mv_sql);
+        let tx_err = tx(&core2, &mut session, &mut txn, ddl).expect_err(ddl);
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{ddl}");
+
+        for (path, err) in [("autocommit", &auto_err), ("tx", &tx_err)] {
+            assert_eq!(
+                err.wire_code(),
+                MATVIEW_DEPENDENT_ALTER_CODE,
+                "{path}: {ddl}"
+            );
+            for shown in [err.to_string(), format!("{err:?}")] {
+                assert!(!shown.contains(SECRET_MV), "{path}: {ddl}: {shown}");
+            }
+        }
+        tx_ok(&core2, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(
+            read_rows(&core, &format!("SELECT body FROM {SECRET_MV}")),
+            Ok(1),
+            "{ddl}"
+        );
+        assert_eq!(read_rows(&core, "SELECT body FROM docs"), Ok(1), "{ddl}");
+    }
 }

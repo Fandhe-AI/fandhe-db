@@ -87,6 +87,13 @@ pub(crate) struct CteBodyTail {
     /// 本文のウィンドウ項目（SQL-62・Issue #1863。無ければ空）。窓つき本文は `ORDER BY`／`LIMIT`
     /// の語が無くても `tail` を持ち、本文の広域取得へそのまま載る。
     pub(crate) window_items: Vec<WindowSelectItem>,
+    /// `SELECT DISTINCT ON` のグループ前置長（Issue #3558）。立つ本文は `order_keys` に実効キー
+    /// （ON キー＋`ORDER BY`）を持ち、`order_by` は空。tail を常に持つので必ず具体化経路で評価される。
+    pub(crate) distinct_on: Option<usize>,
+    /// `DISTINCT ON` の `ORDER BY` 先頭一致（42P10）が不一致だった本文。FROM の名前解決（42P01）と
+    /// 列の解決（42703）の後に報告するため、解析時は拒否せず、定義の検証
+    /// （`validate_cte_definition_at`）と本文の組み立て（`tail_cte_body_scan`）が拒否する。
+    pub(crate) distinct_on_prefix_mismatch: bool,
 }
 
 /// 集計・`GROUP BY`／`HAVING`・`SELECT DISTINCT`（脱糖後の集計形）の CTE 本文（SQL-62・Issue #1863）。

@@ -3,7 +3,8 @@
 - ステータス: 承認待ち（判断事項 O1〜O10 はオーナーが 2026-11-21 に決定済み。§7）。security-auditor の監査指摘は反映済み。
   本書を追加する PR のマージをもって承認（Accepted）とする。本書で確定するのは §4 の確定範囲だけで、確定範囲の外の事項は
   本書に載せず、§9 の未決として #3562 で比較・決定する（オーナー判断、2026-11-21、#3342 のコメント）。
-  実装 Issue（§5）の起票と、起票済みのツリー #3343 との対応付けはオーナーの判断を待つ（§9 の U8）
+  #3562 の U1・U3・U4・U5・U8・U9 は 2026-12-13 にオーナーが決定した（[判断材料](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676062855)・[採用](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676299204)。記録先は §9）。
+  実装 Issue（§5）の起票はオーナーの判断を待つ。起票済みのツリー #3343 との対応付けは U8 の決定（§5）
 - 対応 Issue: #3342（親 #3306）
 - 関連ポインタ: `docs/spec/04-behavior/data-model.md`（TABLE-51・TABLE-27・TABLE-44）・
   `docs/spec/04-behavior/wire-protocol.md`（WIRE-13・WIRE-14）・`docs/spec/04-behavior/sql-surface.md`
@@ -30,8 +31,9 @@
 3. 提供する `information_schema`・`pg_catalog` の表・ビューと列の部分集合（道具の問い合わせの棚卸しから、必須度順に 4 段に分ける）と、受け入れ条件の骨格
 4. OID の 4 つの範囲の割り当て
 
-OID の払い出し方式・OID の別名の型・未修飾の名前の解決・ロール権限による絞り込みなどは本書では決めず、§9 の未決として
-受け皿の Issue（#3562）で決める。
+OID の別名の型・ロール権限による絞り込みなどは本書では決めず、§9 の未決として受け皿の Issue（#3562）で決める。
+なお、#3562 で決めた事項（払い出し方式 U4・復元後の扱い U3・共有の `public` U1・未修飾の名前の解決 U5・ツリーとの対応 U8・P 群の前後関係 U9）は
+D3・D4・§5・§7 に記録した。
 
 本書の決定は、公開 Issue の記述・PostgreSQL 17 の公開挙動（出典を付ける）・公開コードの現状だけで構成する。
 spec との対応は ID のポインタに留める。
@@ -100,18 +102,20 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
   実装 Issue で原文と突き合わせる（各段の Issue の受け入れ条件に含める）。読めなかった箇所は「未確認」と書く。
 - 棚卸し表の出典の列の末尾に、行ごとの確認の度合いを付けた（〔要約経由〕は WebFetch の要約だけに基づく行、〔原文確認〕は
   該当行を直接確かめた部分）。
-- 次の 3 点は原文の該当行を直接確認した（段の境界を決めるため）。
+- 次の 5 点は原文の該当行を直接確認した（段の境界を決めるため）。
   - psql の `\d` は、引数が無いとき `listTables("tvmsE", ...)`、あるときに `describeTableDetails` を呼ぶ（`command.c` の `exec_command_d`）
   - psql のパターン句は `<列> OPERATOR(pg_catalog.~) '^(...)$' COLLATE pg_catalog.default` で、SCHEMA を指定しないと
     `pg_catalog.pg_table_is_visible(<oid>)` を足す（`fe_utils/string_utils.c` の `processSQLNamePattern`。`COLLATE` はサーバー版 12 以上のとき）
+  - libpq の `target_session_attrs` の判定（Issue #3578。2026-12-12 に §3.2 の固定コミットの原文を直接読んだ）。`fe-connect.c` の `PQconnectPoll`（`CONNECTION_CHECK_TARGET`）は、`read-write`・`read-only` を `default_transaction_read_only` と `in_hot_standby` の ParameterStatus（どちらも報告されていれば OR）で判定し、どちらかが未報告なら `SHOW transaction_read_only` を送る。`primary`・`standby` は `in_hot_standby` で判定し、未報告なら `SELECT pg_catalog.pg_is_in_recovery()` を送る（`sversion < 90000` は非リカバリー扱い）。応答は 1 行だけを受け付け、失敗・行数違いはその接続先を拒否する（`CONNECTION_CHECK_WRITABLE`・`CONNECTION_CHECK_STANDBY`）
   - Rails の `load_additional_types` の呼び出し元は `get_oid_type` だけで、型マップに無い OID を初めて見たときに遅延で `pg_type` を引く
+  - Rails の `db:schema:dump` は、`relkind IN ('r','p')` の表（通常の表を含む）ごとに `pg_get_partkeydef` を呼ぶ。main は `read_schema_metadata` が全表へ `table_options` を呼び、`fetch_table_options` の 1 文が `pg_catalog.pg_get_partkeydef(t.oid)` を引く。v8.0.0 は継承の親が無く `supports_native_partitioning?`（サーバー版 10 以上）のとき、`table_options` が `table_partition_definition` を呼ぶ。v7.2.0 は呼ばない。公告する版（14.0）では通常の表ごとに呼ばれるため、この関数は段 3 に置く（D3）
 
 ### 3.2 棚卸し表
 
 必須度の区分:
 
-- **接続**: 接続確立（またはドライバの初期化）に必須。応答しないと接続できない
-- **通常**: アプリの通常動作（モデルのスキーマ読み込み・未知 OID の解決）またはマイグレーションの実行に必須
+- **接続**: 物理接続の確立（ドライバ・dialect の初期化を含む。物理接続ごと、またはデータソース・Engine ごとに 1 回）に必須。応答しないと接続できない。マイグレーションの道具が行う初期化は含まない
+- **通常**: アプリの通常動作（モデルのスキーマ読み込み・未知 OID の解決）またはマイグレーションの実行に必須。マイグレーションの道具が接続の直後に行う初期化（SCHEMA・履歴表の存在確認、ロックの取得、版数の照会）を含む
 - **反映**: reflection・introspection・メタデータ API の呼び出し時だけ
 - **psql**: psql のメタコマンドの実行時だけ
 
@@ -124,7 +128,7 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 | psql 17 `\df` | メタコマンド時 | `pg_proc`・`pg_namespace`・`pg_type`・`pg_language`（`+`）。`pg_get_function_result`・`pg_get_function_arguments`・`pg_function_is_visible`・`pg_type_is_visible`。`prokind` で絞る | `'pg_catalog.trigger'::regtype` | psql | 同上（`describeFunctions`） 〔要約経由〕 |
 | psql 17 `\l` | メタコマンド時（`psql -l` は起動直後） | `pg_database`（`datname`・`datdba`・`encoding`・`datcollate`・`datctype`・版数で `datlocprovider` など）・`pg_encoding_to_char`・`pg_get_userbyid`。`+` で `pg_database_size`・`has_database_privilege`・`pg_tablespace` | — | psql | 同上（`listAllDbs`） 〔要約経由〕 |
 | psql 17 `\du` | メタコマンド時 | `pg_roles`（`rolname`・`rolsuper`・`rolinherit`・`rolcreaterole`・`rolcreatedb`・`rolcanlogin`・`rolconnlimit`・`rolvaliduntil`・`rolreplication`・`rolbypassrls`）。既定で `^pg_` を除外 | — | psql | 同上（`describeRoles`） 〔要約経由〕 |
-| libpq 17 | 接続時 | 発行しない。`target_session_attrs` 指定時だけ `SHOW transaction_read_only` か `pg_is_in_recovery()` | — | 接続（指定時のみ） | [fe-connect.c](https://raw.githubusercontent.com/postgres/postgres/df9e6d7c7be5b178bf2c04f74d2f5dd1f7ec77d0/src/interfaces/libpq/fe-connect.c)・[fe-exec.c](https://raw.githubusercontent.com/postgres/postgres/d88c7be156bbde61ccff337152bf640387b2c629/src/interfaces/libpq/fe-exec.c) 〔要約経由〕 |
+| libpq 17 | 接続時 | 発行しない。`target_session_attrs` 指定時だけ判定の問い合わせを送る。`read-only`・`read-write` は ParameterStatus の `default_transaction_read_only`・`in_hot_standby` が両方報告されていればそれで判定し、どちらか未報告なら `SHOW transaction_read_only`。`primary`・`standby`（`prefer-standby` を含む）は `in_hot_standby` が報告されていればそれで判定し、未報告なら `SELECT pg_catalog.pg_is_in_recovery()`。応答は 1 行だけを受け付け、失敗したらその接続先を拒否する | — | 接続（指定時のみ） | [fe-connect.c](https://raw.githubusercontent.com/postgres/postgres/df9e6d7c7be5b178bf2c04f74d2f5dd1f7ec77d0/src/interfaces/libpq/fe-connect.c)・[fe-exec.c](https://raw.githubusercontent.com/postgres/postgres/d88c7be156bbde61ccff337152bf640387b2c629/src/interfaces/libpq/fe-exec.c)（`PQconnectPoll` の `CONNECTION_CHECK_TARGET`・`CONNECTION_CHECK_WRITABLE`・`CONNECTION_CHECK_STANDBY`、`pqSaveParameterStatus`） 〔`target_session_attrs` の判定は原文確認。他は要約経由〕 |
 | pgjdbc 42.7.8 | 接続時 | カタログは引かない。サーバー版 12 未満で `SET extra_float_digits`、条件付きで `SET application_name`、`targetServerType` 指定時に `show transaction_read_only` | — | 接続（条件付き） | [ConnectionFactoryImpl.java](https://raw.githubusercontent.com/pgjdbc/pgjdbc/REL42.7.8/pgjdbc/src/main/java/org/postgresql/core/v3/ConnectionFactoryImpl.java) 〔要約経由〕 |
 | pgjdbc `TypeInfoCache` | 未知 OID・型名の初回解決時（遅延） | `pg_type`（`oid`・`typname`・`typnamespace`・`typtype`・`typinput`・`typelem`・`typarray`・`typdelim`）・`pg_namespace`・`current_schemas(true/false)`・`generate_series`・`array_upper` | `'pg_catalog.array_in'::regproc` | 通常 | [TypeInfoCache.java](https://raw.githubusercontent.com/pgjdbc/pgjdbc/REL42.7.8/pgjdbc/src/main/java/org/postgresql/jdbc/TypeInfoCache.java) 〔要約経由〕 |
 | pgjdbc `ResultSetMetaData` | `isNullable` 等の初回呼び出し時 | `pg_class`・`pg_namespace`・`pg_attribute`・`pg_type`・`pg_attrdef`・`pg_get_expr`。RowDescription の table OID と attnum で引く | — | 反映 | [PgResultSetMetaData.java](https://raw.githubusercontent.com/pgjdbc/pgjdbc/REL42.7.8/pgjdbc/src/main/java/org/postgresql/jdbc/PgResultSetMetaData.java) 〔要約経由〕 |
@@ -138,24 +142,43 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 | pgx（参考） | 接続時は発行しない。`LoadType` の明示呼び出し時 | `pg_type`（`typtype`・`typbasetype`・`typelem`・`typdelim`・`typrelid`）・`pg_attribute`・`pg_range` | `$1::text::regtype::oid` | 反映 | [conn.go](https://raw.githubusercontent.com/jackc/pgx/fa2327dde4ca94ab956f3f7025d92543012f5d0b/conn.go) 〔要約経由〕 |
 | SQLAlchemy 2.x | 接続時（dialect の初期化） | `pg_catalog.version()`・`current_schema()`・`show standard_conforming_strings` | — | 接続 | [base.py](https://raw.githubusercontent.com/sqlalchemy/sqlalchemy/4b13b4a246f3c53b8ed717648194f8893e70ff30/lib/sqlalchemy/dialects/postgresql/base.py) 〔要約経由〕 |
 | SQLAlchemy 2.x | reflection（`has_table`・`get_columns`・`get_pk_constraint`・`get_foreign_keys`・`get_indexes`・`get_check_constraints`・`get_enums` ほか） | `pg_class`（`relpersistence`・`relkind`）・`pg_namespace`・`pg_attribute`（`attgenerated`・`attidentity`）・`pg_attrdef`・`pg_description`・`pg_collation`・`pg_type`・`pg_enum`・`pg_sequence`・`pg_constraint`・`pg_index`（`indkey`・`indclass`・`indoption`・`indnkeyatts`・`indnullsnotdistinct`）・`pg_am`・`pg_opclass`・`pg_inherits`・`pg_tablespace`。関数 `pg_table_is_visible`・`pg_type_is_visible`・`format_type`・`pg_get_expr`・`pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_viewdef`・`pg_get_serial_sequence`・`unnest`・`generate_subscripts` | `attrelid::regclass::text`・`'pg_catalog.pg_class'::regclass` | 反映（`has_table` は Alembic 経由で通常） | 同上・[pg_catalog.py](https://raw.githubusercontent.com/sqlalchemy/sqlalchemy/b435816d5463eeb30e869a0d70a385eb2e4f5930/lib/sqlalchemy/dialects/postgresql/pg_catalog.py) 〔要約経由〕 |
-| Alembic | migrate 時・autogenerate 時 | `alembic_version` の存在確認は SQLAlchemy の `has_table`。autogenerate の serial 判定で `pg_class`・`pg_depend`・`pg_attribute` | `'pg_class'::regclass`・`cast(:seqname as regclass)` | 通常（存在確認）・反映 | [ddl/postgresql.py](https://raw.githubusercontent.com/sqlalchemy/alembic/66ba1a0d2b1547ecc676f6314996cf7a6b576406/alembic/ddl/postgresql.py)・[runtime/migration.py](https://raw.githubusercontent.com/sqlalchemy/alembic/d4f380b7244f82d51df55d89ad33aa87d52a593c/alembic/runtime/migration.py) 〔要約経由〕 |
-| Prisma（prisma-engines） | migrate の接続直後 | `pg_namespace` の存在確認・`version()`・`current_setting('server_version_num')`・`pg_advisory_lock(...)`。`_prisma_migrations` の存在は `pg_class`・`pg_namespace`（`relkind='r'`・`nspname = ANY($1)`） | — | 通常 | [flavour/postgres.rs](https://raw.githubusercontent.com/prisma/prisma-engines/0edf323efd1d98336f3f0a68684b56f689b900d3/schema-engine/connectors/sql-schema-connector/src/flavour/postgres.rs) 〔要約経由〕 |
+| Alembic | migrate 時・autogenerate 時 | `alembic_version` の存在確認は SQLAlchemy の `has_table`。autogenerate の serial 判定で `pg_class`・`pg_depend`・`pg_attribute` | `'pg_class'::regclass`・`cast(:seqname as regclass)` | 通常（履歴表の初期化の存在確認）・反映 | [ddl/postgresql.py](https://raw.githubusercontent.com/sqlalchemy/alembic/66ba1a0d2b1547ecc676f6314996cf7a6b576406/alembic/ddl/postgresql.py)・[runtime/migration.py](https://raw.githubusercontent.com/sqlalchemy/alembic/d4f380b7244f82d51df55d89ad33aa87d52a593c/alembic/runtime/migration.py) 〔要約経由〕 |
+| Prisma（prisma-engines） | migrate の初期化（schema engine が接続した直後。物理接続の確立ではない） | `pg_namespace` の存在確認・`version()`・`current_setting('server_version_num')`・`pg_advisory_lock(...)`。`_prisma_migrations` の存在は `pg_class`・`pg_namespace`（`relkind='r'`・`nspname = ANY($1)`） | — | 通常 | [flavour/postgres.rs](https://raw.githubusercontent.com/prisma/prisma-engines/0edf323efd1d98336f3f0a68684b56f689b900d3/schema-engine/connectors/sql-schema-connector/src/flavour/postgres.rs) 〔要約経由〕 |
 | Prisma | `db pull`・`migrate dev` の差分計算 | `pg_class`（`relispartition`・`relhassubclass`・`relrowsecurity`・`reloptions`・`reltype > 0`）・`pg_namespace`・`pg_constraint`・`pg_views`・`pg_type`・`pg_enum`・`information_schema.columns`（`data_type`・`udt_name`・`numeric_precision` ほか）・`pg_attribute`・`pg_attrdef`・`pg_index`・`pg_am`・`pg_opclass`・`pg_proc`・`pg_language`・`pg_extension`・`information_schema.sequences`。関数 `obj_description`・`col_description`・`format_type`・`pg_get_expr`・`pg_get_constraintdef`・`pg_get_functiondef` | `typinput::regproc::text` | 反映 | [postgres.rs](https://raw.githubusercontent.com/prisma/prisma-engines/2997580c8cb38878f73e100453e7b27119e8faeb/schema-engine/sql-schema-describer/src/postgres.rs)（`load_migrations_table` の SQL は未確認） 〔要約経由〕 |
 | Rails（ActiveRecord main） | 接続確立直後 | `SET SESSION`（`standard_conforming_strings`・`intervalstyle`・`client_min_messages`・`timezone`。値が ParameterStatus と違うときだけ）・`SET search_path`。型マップは既知 OID の固定表で、問い合わせしない | — | 接続 | [postgresql_adapter.rb](https://raw.githubusercontent.com/rails/rails/408e6a3e29d6a7ebc212c352eeac094c053598d6/activerecord/lib/active_record/connection_adapters/postgresql_adapter.rb) 〔要約経由〕 |
 | Rails | 型マップに無い OID を初めて見たとき | `pg_type`（`oid`・`typname`・`typelem`・`typdelim`・`typinput`・`typtype`・`typbasetype`）LEFT JOIN `pg_range`（`rngsubtype`）。初回は `typtype IN ('r','e','d')` の一括も | 旧版のみ `'pg_catalog'::regnamespace` | 通常 | 同上 〔呼び出し元は原文確認。SQL の列は要約経由〕 |
 | Rails | モデルのスキーマ読み込み・`table_exists?`・マイグレーション | `pg_class`・`pg_namespace`（`relkind IN ('r','v','m','p','f')`・`ANY (current_schemas(false))`）・`pg_attribute`・`pg_attrdef`・`pg_type`・`pg_collation`・`format_type`・`pg_get_expr`・`col_description`・`pg_constraint`（PK）・`pg_depend`・`pg_get_serial_sequence` | `<表名>::regclass`・`'pg_class'::regclass`・`oid::regclass::text` | 通常 | 同上・[schema_statements.rb](https://raw.githubusercontent.com/rails/rails/350cf02795c538718683e42853c820e6bbdcfeae/activerecord/lib/active_record/connection_adapters/postgresql/schema_statements.rb) 〔要約経由〕 |
-| Rails | `db:schema:dump`・reflection | `pg_index`・`pg_am`・`pg_constraint`（`f`・`c`・`u`・`x`）・`pg_get_indexdef`・`pg_get_constraintdef`・`obj_description`・`pg_inherits`・`pg_get_partkeydef`・`pg_depend`（拡張のメンバー） | `c.confrelid::regclass::text`・`'pg_extension'::regclass` ほか | 反映 | 同上 〔要約経由〕 |
+| Rails | `db:schema:dump`・reflection | `pg_index`・`pg_am`・`pg_constraint`（`f`・`c`・`u`・`x`）・`pg_get_indexdef`・`pg_get_constraintdef`・`obj_description`・`pg_inherits`・`pg_get_partkeydef`（`relkind IN ('r','p')` の表ごと。8.0 以降）・`pg_depend`（拡張のメンバー） | `c.confrelid::regclass::text`・`'pg_extension'::regclass` ほか | 反映 | 同上。`pg_get_partkeydef` の呼び出し条件の出典は表の直下の注 〔`pg_get_partkeydef` の呼び出し条件は原文確認。他は要約経由〕 |
 | Django（main） | 接続時 | `set_config('TimeZone', ...)`（ずれているときだけ）。版数は `server_version`（問い合わせなし） | — | 接続 | [base.py](https://raw.githubusercontent.com/django/django/816ea69cb8d24df97611935384d380a752c14e0f/django/db/backends/postgresql/base.py)・[operations.py](https://raw.githubusercontent.com/django/django/da19b3897dc7c2e99b120d40322b36b4f1a09fe8/django/db/backends/postgresql/operations.py) 〔要約経由〕 |
 | Django | `migrate`（`django_migrations` の存在確認は `get_table_list`） | `pg_class`・`pg_namespace`（`relkind IN ('f','m','p','r','v')`・`relispartition`・`pg_table_is_visible`）・`obj_description` | — | 通常 | [introspection.py](https://raw.githubusercontent.com/django/django/6cff02078799b7c683a0d39630d49ab4fe532e7c/django/db/backends/postgresql/introspection.py)・[recorder.py](https://raw.githubusercontent.com/django/django/9ea5f4facca9931519109ae5d3646d3077da3e5f/django/db/migrations/recorder.py) 〔要約経由〕 |
 | Django | `inspectdb`・`get_constraints` ほか | `pg_attribute`・`pg_attrdef`・`pg_collation`・`pg_type`・`pg_constraint`・`pg_index`・`pg_am`・`pg_depend`・`pg_get_expr`・`pg_get_indexdef`・`col_description`・`unnest ... WITH ORDINALITY` | `'pg_class'::regclass` | 反映 | 同上 〔要約経由〕 |
 
+Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `https://raw.githubusercontent.com/rails/rails/<コミット>/activerecord/lib/active_record/` 以下）。
+
+- main `350cf02795c538718683e42853c820e6bbdcfeae`: `schema_dumper.rb`（`read_schema_metadata`）・`connection_adapters/abstract/schema_statements.rb`（`table_options`）・`connection_adapters/postgresql/schema_statements.rb`（`fetch_table_options`）
+- v8.0.0 `dd8f7185faeca6ee968a6e9367f6d8601a83b8db`: `connection_adapters/postgresql/schema_statements.rb`（`table_options`・`table_partition_definition`）・`connection_adapters/postgresql_adapter.rb`（`supports_native_partitioning?`）
+- v7.2.0 `fb6c4305939da06efdf2893d99130e7829c53e8b`: `table_options` はコメントだけを読み、呼ばない
+
 ### 3.3 棚卸しから読み取れること
 
-- **接続時にカタログを必ず引くのは Npgsql だけ**だった（型ロード）。psql・libpq・pgjdbc・psycopg・node-postgres・pgx は
-  接続時にカタログを引かない。SQLAlchemy・Prisma・Rails・Django は接続時に**カタログ以外**の文（`version()`・`SHOW`・
-  `SET`・`set_config`・`current_setting`・`pg_advisory_lock`）を送る。
-- **通常動作で必須**なのは、未知 OID の型照会（pgjdbc・Rails）と、表の存在確認・列定義の読み込み（Rails・Alembic・Django・
-  Prisma）。本サーバーが公告する型 OID はすべて組み込み型（WIRE-13 のポインタ）なので、未知 OID の照会は現状では起きにくい。
+- **物理接続の確立でカタログを引くのは Npgsql だけ**だった（型ロード。D3 の段 1）。psql・libpq・pgjdbc・psycopg・
+  node-postgres・pgx は接続時にカタログを引かない。
+- **物理接続の確立・ドライバ／dialect の初期化でカタログ以外の文を送る**のは SQLAlchemy（`version()`・`current_schema()`・
+  `SHOW`）・Rails（`SET`）・Django（`set_config`）で、条件付きで libpq・pgjdbc も送る。これらはカタログの段ではなく
+  §3.4 の P4・P5（ほか）で満たす。
+- **マイグレーションの初期化（接続の直後。区分は「通常」）**で引く道具がある。Prisma の migrate は SCHEMA の存在確認に
+  `pg_namespace`、履歴表の存在確認に `pg_class`・`pg_namespace` を引き、あわせて `version()`・`current_setting`・
+  `pg_advisory_lock` を送る。Alembic・Django・Rails も履歴表の存在確認でカタログを引く。
+  - Prisma の `pg_namespace` 参照は、物理接続の確立ではなくマイグレーションの初期化の条件に当たる。表そのものは段 1 で
+    提供される（Npgsql の型ロードのため）が、Prisma の初期化全体が通るのは段 2（`pg_class` の全列）と P4・P7 がそろった
+    ときで、検証は §5 の I4 の (g) に当たる。段 1 の受け入れ（I3 の接続の検証）に Prisma は含めない。
+  - `pg_namespace` の行は D1 の可視集合（組み込み＋自テナントの SCHEMA）に限られるため、存在確認の応答は他テナントの
+    SCHEMA の存在を映さない。
+  - Prisma の物理接続の確立（実行時のクライアント）の問い合わせは棚卸ししていない（未確認）。出典は schema engine の
+    migrate 経路だけである。
+- **通常動作で必須**なのは、未知 OID の型照会（pgjdbc・Rails）と、アプリの表の存在確認・列定義の読み込み（Rails・Django・
+  Alembic・Prisma のマイグレーション本体）。本サーバーが公告する型 OID はすべて組み込み型（WIRE-13 のポインタ）なので、
+  未知 OID の照会は現状では起きにくい。
 - 権限関数（`has_table_privilege` 等）で絞るのは pgjdbc の設定時と psql `\l+` だけで、他は `pg_table_is_visible` と
   名前の除外（`pg_catalog`・`pg_toast`・`information_schema`）で絞る。
 - `information_schema` を使うのは Prisma（`columns`・`sequences`）と pgjdbc の `_pg_expandarray` だけだった。
@@ -165,7 +188,7 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 ### 3.4 カタログ以外の前提（カタログを提供しても解消しない差分）
 
 次の構文・関数は現状の engine に無いか、FROM の無い SELECT に限られる（コード検索で確認）。カタログの段の前提として
-別 Issue で扱う必要がある（起票はオーナー承認の後。分け方は §5 の P 群と §7 の O7）。
+別 Issue で扱う必要がある（起票はオーナー承認の後。分け方は §5 の P 群と §7 の O7）。各段が前提にする P は §5 の前提の列で決まる。段との前後関係（O7 との関係と U9 の決定）は §5 の「P 群と段の前後関係」に従う。
 
 | ID | 前提 | 使う道具 | 現状 |
 | -- | ---- | -------- | ---- |
@@ -175,21 +198,31 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 | P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | 無い（`set_config('fandhe_db.tenant', ...)` は `42601` で固定）。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
 | P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | `SHOW` は `timezone`・`search_path` ほか限られた形だけ |
 | P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | FROM の無い SELECT だけ（schema ADR §11） |
-| P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない） | Prisma | 無い |
+| P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | 無い |
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | 無い |
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
-| P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | engine に実装があるが、棚卸しの呼び出し形（カタログの配列列を引数にする等）で通るかは確かめていない。I5 の前に実 SQL で確かめ、不足分を足す |
+| P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | engine に実装があるが、棚卸しの呼び出し形（カタログの配列列を引数にする等）で通るかは確かめていない。実 SQL で確かめ、不足分を足す。§5 では I5 の前提。確かめる時期は §5 の「P 群と段の前後関係」に従う（U9 の決定により I5 の前） |
 
 ## 4. 決定
 
 確定範囲（オーナー判断、2026-11-21。#3342 のコメント）: 本書で確定するのは次だけとする。
 
 - D1: カタログの可視性（TABLE-51 (1) に従う）と、行・定義の出し方の fail-closed の規則
-- D2: 既定は拒否（カタログへの書き込み・DDL は `42501`、永続的な定義からの参照は `0A000`、書き込みを含む文からの参照は `0A000`）
+- D2: 既定は拒否（カタログへの書き込み・DDL は `42501`、永続的な定義からの参照は `0A000`、書き込みを含む文からの参照は `0A000`）。この確定範囲の記述は元のままとし、下の「未決の決定」の整理は含めない
 - D3: 4 段の段階分けと各段の提供範囲（組み込み SCHEMA で修飾した未提供の参照は `0A000`）。受け入れ条件の骨格は §5
 - D4 の「要件」と「範囲の分割」: OID の 4 つの範囲の割り当て
 
-確定範囲の外の事項は §9 に挙げ、#3562 で扱う。決まるまでは既定の拒否（O1・D2）のままにする。
+未決の決定（確定範囲に含めない。オーナーの承認を未取得）: D2 の整理（Issue #3577）。規則 W（提供済み一覧との照合による `42501`）と D3 の `0A000` を両立させるため、確定範囲の D2 の応答を次のとおり変える。承認はマージ前にオーナーが判断し、結果を #3577 に記録する。承認されるまで本書の D2 の規則 W・C は提案であり、確定ではない。
+
+- 未提供のカタログへの書き込み・DDL: `42501` から `0A000`（D3）へ分ける
+- 組み込み SCHEMA を作成先にする作成系 DDL: `42501` に揃える（現状は `0A000`）
+- 外部契約の変更（`wire_code` の振り分け）なので、spec 側の対応が要る。対応する TASK-nn・ビヘイビア ID は現時点で見つかっておらず、関連する既存のポインタは TABLE-51 だけである。fandhe-db-spec 側での対応（TABLE-51 への追記。§9 参照）が必要で、本書は spec 本文を転記しない
+
+確定範囲の外の残りの未決事項は §9 に挙げ、#3562 で扱う。決まるまでは既定の拒否（O1・D2）のままにする。
+
+### 追加の決定（オーナー判断、2026-12-13。#3562）
+
+Issue #3562 の U1・U3・U4（D4）、U5（D3）、U8・U9（§5・§7）をオーナーが決めた。判断材料は [#3562 のコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676062855)、採用は [オーナーのコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676299204) にある。決定の中身は上の記録先に書く。U2・U6・U7・U10 は未決のままで、推奨を既定とし着手時に確認する（§9）。決まるまで・前提がそろうまでカタログは既定の拒否（O1・D2）のままにし、テナント境界（RLS 相当）は緩めない。
 
 ### D1. 見える行の規則（fail-closed）
 
@@ -226,14 +259,31 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 
 ### D2. 読み取り専用の強制
 
-- 提供するカタログの表・ビュー（D3）への `INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`COPY ... FROM`・`MERGE`・`LOCK`、
-  およびそれらを対象にする DDL（`ALTER`・`DROP`・`CREATE INDEX`・`CREATE TRIGGER`・`CREATE POLICY`・`GRANT`・`REVOKE`・`COMMENT`）は
-  `42501`（`permission denied for table <名前>`。PostgreSQL 17 で一般の利用者がカタログへ書いたときの応答に合わせる。SQLSTATE と文言の
-  実機での確認は実装 Issue I2 で行う）。
-- 判定は束縛段で、名前が組み込み SCHEMA に解決した時点で行う（副作用ゼロ。利用者のオブジェクトの存否を見ない）。
-  テナントに依存しない固定の応答になる。
-- `pg_catalog`・`information_schema` を作成先にする作成系 DDL（`CREATE TABLE pg_catalog.x` 等）も `42501` に揃える（PostgreSQL 17 の応答の実機確認は I2）
-  （現状の `0A000` から変わる。拒否の固定テストは [rejection-pin-annotation.md](rejection-pin-annotation.md) の手順で付け替える）。
+- 書き込み・既存のカタログを対象にする DDL（規則 W）。対象の文は `INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`COPY ... FROM`・`MERGE`・`LOCK`、
+  および `ALTER`・`DROP`・`CREATE INDEX`・`CREATE TRIGGER`・`CREATE POLICY`・`GRANT`・`REVOKE`・`COMMENT`
+  （`CREATE INDEX`・`TRIGGER`・`POLICY` は既存のカタログの relation を対象にする DDL なのでここに含める）。判定は束縛段で 3 段に行う。
+  1. 対象の名前が組み込み SCHEMA（`pg_catalog`・`information_schema`）に解決するかを見る。
+  2. 解決したら、提供済み一覧と SCHEMA 名・relation 名の組で照合する。
+  3. 一覧にあれば `42501`（`permission denied for table <名前>`。PostgreSQL 17 で一般の利用者がカタログへ書いたときの応答に合わせる。SQLSTATE と文言の
+     実機での確認は実装 Issue I2 で行う）。一覧に無ければ、D3「提供しないもの」と同じ固定文言の `0A000`。結果はこの 2 値だけで、
+     組み込み SCHEMA への解決だけでは `42501` にしない。
+- 提供済み一覧: 生成元は D3 の段 1〜4 の提供範囲の記述だけとする（一覧を別に手で持たない。D3 の「提供しないもの」からも本項を参照する）。サーバーのビルドごとに固定し、テナント・ロール・`search_path`・可視集合・セッションの状態に依らない。
+  中身は D3 の段 1〜4 のうち、そのビルドが実際に提供している表・ビューの名前で、段を実装するたびに増える。
+  このため同じビルドの中で、名前ごとの書き込みの応答と読み取りの応答は食い違わない（読み取りで `0A000` になる名前は書き込みでも `0A000`）。
+  例えば U7 の規則が決まるまで提供しない `information_schema` のビュー（D3 の段 3 の行）は、書き込みでも `0A000` の側に入る。
+- 組み込み SCHEMA を作成先にする作成系 DDL（規則 C）。対象は組み込み SCHEMA の中に新しいオブジェクトを作る DDL
+  （`CREATE TABLE`・`VIEW`・`MATERIALIZED VIEW`・`SEQUENCE`・`TYPE`・`FUNCTION`・CTAS 等。作成先が修飾名でも `search_path` から選ばれた場合でも同じ）と、
+  利用者のオブジェクトを組み込み SCHEMA へ移す `ALTER ... SET SCHEMA`（移動先として扱う）。判定は作成先（移動先）の SCHEMA だけで行い、
+  作成名は一覧と照合しない（作成名が提供済みか未提供か、同名のオブジェクトがあるかを見ない）。一律に `42501` とする
+  （PostgreSQL 17 の応答の実機確認は I2。食い違えば I2 で確かめて本書を改める）。現状の `0A000` から変わる。
+  拒否の固定テストは [rejection-pin-annotation.md](rejection-pin-annotation.md) の手順で付け替える。
+  `pg_temp` は本規則の対象外で、一時表の ADR のままとする。
+- 組み込み SCHEMA 自体を対象にする DDL は規則 W・C の対象外で、現状の応答を維持する（本書では変えない）。現状の応答と固定している箇所: `CREATE SCHEMA pg_catalog`（`pg_` 接頭辞の予約名）は `42939`、`CREATE SCHEMA information_schema` は `42P06`、`DROP SCHEMA pg_catalog`・`DROP SCHEMA information_schema` は `42501`（拒否の実装は engine の SCHEMA DDL の実行経路。固定テストは `crates/engine/tests/table_rls/table27_schema_ddl.rs` の `reserved_and_builtin_names`）、`GRANT ... ON SCHEMA pg_catalog` は `0A000`（固定テストは `crates/engine/tests/table_rls/sql40_schema_grant.rs`）。`ALTER SCHEMA` の応答は I2 で実機に当てて確かめ、本表に足す。
+- 規則 W・C とも束縛段で判定し、副作用はゼロ。利用者のオブジェクトの存否も他テナントの状態も見ない固定の応答になる。
+  未修飾の名前がどこまで組み込み SCHEMA に解決するかは #3562 の U5 に委ね（U5 の決定は D3）、解決の結果が組み込み SCHEMA になった場合に規則 W を適用する。
+- 優先順位: 1 つの文が規則 W・C の対象（書き込み先・作成先）と、後続の項の読み側の `0A000`（CTAS・`INSERT ... SELECT` の元など）の両方に当たる場合は、
+  対象の判定を先に行う。例えば提供済みのカタログへの `INSERT ... SELECT` は、元もカタログを読む場合でも `42501`。組み込み SCHEMA への CTAS は `42501`。
+  どちらも名前と文の形だけで決まる固定の応答である。
 - **永続して保存される式・本文のすべて**からカタログを参照することは `0A000` で拒否する。少なくとも次を含む。
   - ビュー・matview の本文
   - CHECK・DEFAULT・生成列の式、式索引の式、部分索引の `WHERE`
@@ -279,6 +329,9 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
     `SELECT *` の形を PostgreSQL に近づけるため
 - `xid`・`aclitem`・`pg_lsn` など未提供の型の列（`relfrozenxid`・`relminmxid`・`datfrozenxid` 等）は持たない（参照は `42703`）。
   PostgreSQL との既知の差として記録する。ACL の列（`relacl`・`nspacl`）は `aclitem[]` を提供する段（段 4）までは持たない。
+- 棚卸しの外で含める表・ビュー（段 3 の `information_schema.schemata`・`tables`・`views`）は、棚卸しではなく PostgreSQL 17 のビュー定義を基準にし、その全列を持つ。
+  定義が行ごとに値を導く列は実値列、定義が定数（NULL など）を返す列は固定値列とする。
+  この 3 つに件数・統計の列は無い。他テナントの状態を映す列を含めない原則は、この 3 つにも掛かる
 - 件数・ページ数など、`public` の物理表を通じて他テナントの行を映す列は、他テナントに依らない固定値にする（値は #3562 の U7）。
   統計・サイズ・他セッションの状態を映す表・関数は提供しない（下の「提供しないもの」）。
 
@@ -323,12 +376,16 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 | `pg_roles` | `oid`・`rolname`・`rolsuper`・`rolinherit`・`rolcreaterole`・`rolcreatedb`・`rolcanlogin`・`rolreplication`・`rolconnlimit`・`rolvaliduntil`・`rolbypassrls`・`rolpassword`（常に `********`） | 自テナントのロール＋共有定義の仮想所有者（D4）。ログイン識別子（テナント修飾子つき）は出さない |
 | `pg_inherits`・`pg_extension` | 全列 | 継承・拡張が無いため常に 0 行 |
 | `pg_tablespace` | `oid`・`spcname`・`spcowner` | `pg_default` の固定行（SQLAlchemy の reflection の表オプションと psql の `\d`・`\l+` が引く） |
-| `information_schema.schemata`・`tables`・`columns`・`views`・`sequences` | PostgreSQL 17 の列のうち棚卸しで参照されるもの（`columns` は `data_type`・`udt_schema`・`udt_name`・`is_nullable`・`column_default`・`character_maximum_length`・`numeric_precision`・`numeric_precision_radix`・`numeric_scale`・`datetime_precision`・`is_identity`・`is_generated` ほか） | `schemata`・`tables`・`views` は棚卸しの外だが利用が多いため含める。行の絞り込みは D9 |
-| 関数 | `pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_viewdef`・`pg_get_functiondef`・`pg_get_userbyid`・`has_table_privilege`・`has_schema_privilege`・`information_schema._pg_expandarray`（`current_database()` は P4 で提供する） | |
+| `information_schema.schemata`・`tables`・`columns`・`views`・`sequences` | `columns`・`sequences`: PostgreSQL 17 の列のうち棚卸しで参照されるもの（`columns` は `data_type`・`udt_schema`・`udt_name`・`is_nullable`・`column_default`・`character_maximum_length`・`numeric_precision`・`numeric_precision_radix`・`numeric_scale`・`datetime_precision`・`is_identity`・`is_generated` ほか）。`schemata`・`tables`・`views`: PostgreSQL 17 の全列（列の扱いの原則）。型は PostgreSQL 17 の定義の domain（`sql_identifier`・`character_data`・`yes_or_no`）に合わせる。`schemata` の実値は `catalog_name`・`schema_name`・`schema_owner`、固定（NULL）は `default_character_set_catalog`・`default_character_set_schema`・`default_character_set_name`・`sql_path`。`tables` の実値は `table_catalog`・`table_schema`・`table_name`・`table_type`・`user_defined_type_catalog`・`user_defined_type_schema`・`user_defined_type_name`・`is_insertable_into`・`is_typed`、固定（NULL）は `self_referencing_column_name`・`reference_generation`・`commit_action`。`views` の実値は `table_catalog`・`table_schema`・`table_name`・`view_definition`・`check_option`・`is_updatable`・`is_insertable_into`・`is_trigger_updatable`・`is_trigger_deletable`・`is_trigger_insertable_into`（固定値列は無い） | `schemata`・`tables`・`views` は棚卸しの外だが利用が多いため含める。`*_catalog` の値は P4 の `current_database()`（決め方は #3562 の U7）。`schema_owner` は `pg_roles` と同じ規則（自テナントのロールか O6 の共有定義の仮想所有者の名前。ログイン識別子は出さない）。`table_type` は `BASE TABLE`・`VIEW`・`LOCAL TEMPORARY` の 3 値（matview・索引・SEQUENCE は行に出ない。一時表は自セッションの分だけ）。`user_defined_type_*`・`is_typed` は `pg_class.reloftype` と同じ源。`view_definition` は D1 の定義を返す経路に当たり、所有ロールの USAGE を持たなければ NULL（PostgreSQL 17 の `pg_has_role(relowner, 'USAGE')` と同じ。O6 の仮想所有者のビューも NULL）、見えない参照を含めば NULL。`check_option` は `pg_class.reloptions` と同じ源。`is_updatable`・`is_insertable_into`・`is_trigger_*` は自テナントのトリガだけで計算する（D1 の `relhastriggers` と同じ）。domain 型の提供と RowDescription で公告する型 OID は #3562 の U7（型 OID と WIRE-13 の整合）で決める（`columns`・`sequences` にも掛かる）。行は D1 の可視集合に限ったうえで、ロール権限でさらに絞る（絞るだけで広げない）。権限の規則は #3562 の U7 で決める。U7 のこの規則が決まるまで、これらのビューは提供しない（組み込み SCHEMA で修飾した参照は、既定の拒否（O1・D2）のまま `0A000` を返す） |
+| 関数 | `pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_viewdef`・`pg_get_functiondef`・`pg_get_userbyid`・`pg_get_partkeydef`（常に NULL。Rails の `db:schema:dump` が通常の表ごとに呼ぶ）・`has_table_privilege`・`has_schema_privilege`・`information_schema._pg_expandarray`（`current_database()` は P4 で提供する） | |
 | OID 別名の型 | `regrole`・`regprocedure` | 規則は #3562 の U6 |
 | wire | RowDescription の table OID と attnum を D4 の OID と列番号で埋める。例外: 一時表の列は table OID・attnum とも 0 のままにする（一時表の OID はセッション限定で、別セッションでは別の一時表を指しうるため） | pgjdbc `ResultSetMetaData` 用。現状の 0 は「不明」として扱われる |
 
+`information_schema` の 3 つのビューの列の出典: `https://raw.githubusercontent.com/postgres/postgres/df9e6d7c7be5b178bf2c04f74d2f5dd1f7ec77d0/src/backend/catalog/information_schema.sql`（`REL_17_STABLE` 系譜のコミット）の `schemata`・`tables`・`views` の `CREATE VIEW` を、2026-12-12 に原文で直接確認した（計 29 列。7・12・10）。
+
 #### 段 4: psql のメタコマンド
+
+段 3 に依存する。psql の `\d` が使う `pg_get_partkeydef` は段 3 の提供分を使う。
 
 | 表・関数 | 備考 |
 | -------- | ---- |
@@ -336,15 +393,21 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 | `pg_trigger`（`oid`・`tgrelid`・`tgname`・`tgfoid`・`tgtype`・`tgenabled`・`tgisinternal`）・`pg_policy`（`oid`・`polname`・`polrelid`・`polcmd`・`polpermissive`・`polroles`・`polqual`・`polwithcheck`） | 自テナントの分だけ。`polqual`・`polwithcheck` は D1 の定義を返す経路に当たる |
 | `pg_rewrite`（ビューの `_RETURN`） | 見えるビューだけ |
 | `pg_statistic_ext`・`pg_publication`・`pg_publication_rel`・`pg_publication_namespace` | 常に 0 行 |
-| 関数 | `pg_get_triggerdef`・`pg_get_ruledef`・`pg_get_function_result`・`pg_get_function_arguments`・`pg_function_is_visible`・`pg_encoding_to_char`・`pg_get_partkeydef`（常に NULL）・`pg_relation_is_publishable`（常に false）・`pg_partition_ancestors`・`pg_get_partition_constraintdef`（常に NULL）・`quote_ident`・`array_to_string` |
+| 関数 | `pg_get_triggerdef`・`pg_get_ruledef`・`pg_get_function_result`・`pg_get_function_arguments`・`pg_function_is_visible`・`pg_encoding_to_char`・`pg_relation_is_publishable`（常に false）・`pg_partition_ancestors`・`pg_get_partition_constraintdef`（常に NULL）・`quote_ident`・`array_to_string` |
 | ACL の列（`relacl`・`nspacl`・`datacl`）と `aclitem` 型 | ACL（role ADR D5）から自テナントの付与だけを出す。PUBLIC は「同じテナントのロール全体」 |
 
 #### 提供しないもの
 
 他テナントの行・他セッションの状態を映すため出さないもの（`pg_stat_*`・`pg_statio_*`・`pg_stat_activity`・`pg_locks`・`pg_prepared_xacts`・
 サイズ系関数・`pg_authid`・`pg_shadow`・`pg_statistic`・`pg_settings`）と、上の表に無いカタログの表・ビュー・関数は、組み込み
-SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同じ）とする。未修飾の名前でどこまでをカタログとして扱うか
-（暗黙の `pg_catalog` の探索で打ち切る名前と、利用者の表へのフォールスルー）は #3562 の U5 で決める。
+SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同じ）とする。書き込み・DDL の対象にした場合も同じ `0A000` になる（D2 の規則 W。提供済み一覧の生成元は本節 D3 の提供範囲だけ）。未修飾の名前の扱いは U5 の決定（オーナー判断 2026-12-13。案 (ii)）に従う。
+
+- PostgreSQL 17 の `pg_catalog` のカタログ名（表・ビュー）をすべて予約する
+- 未修飾の名前は、暗黙の `pg_catalog` の探索で解決を打ち切る。PostgreSQL と同じく `search_path` に `pg_catalog` が明示されていなければ、一時表の次・`search_path` の要素より前に探索する
+- 予約名のうち未提供の名前は、利用者の表へフォールスルーせず `0A000`（固定文言。修飾した場合と同じ）にする。応答は利用者のオブジェクトの存否にも他テナントの状態にも依らない
+- 段を足しても、未修飾の名前の意味は一度しか変わらない
+- 既存 DB の互換性（O10）: 予約名と同名の利用者の表は、修飾しないと引けなくなる。起動時の検出・警告と CHANGELOG（破壊的変更）への記載は I2 の成果物とする
+- 予約名の一覧の生成元と、提供済み一覧との関係の細部は I2 で決める
 未提供の名前を `42P01` にしない理由: 実在する PostgreSQL のカタログについて「無い」と答えると
 道具が誤った分岐をとるため、「未対応」と区別して返す。
 
@@ -366,32 +429,236 @@ SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同�
 | 範囲 | 用途 | 払い出し |
 | ---- | ---- | -------- |
 | 1〜16383 | 組み込み（`pg_catalog`=11・`public`=2200・組み込み型・組み込みカタログの relation・入出力関数・アクセス方式・照合・言語・共有定義の仮想所有者） | PostgreSQL 17 の固定値に合わせる（`pg_catalog`=11・`public`=2200 は [pg_namespace.dat](https://raw.githubusercontent.com/postgres/postgres/29275b1d177096597675b5c6e7e7c9db2df8f4df/src/include/catalog/pg_namespace.dat)。`information_schema` は PostgreSQL では initdb ごとに変わるため、16384 未満の未使用値を 1 つ固定で選ぶ） |
-| 16384〜2^30−1 | 共有の `public` のオブジェクトとその従属物に予約する（使うかどうかは払い出し方式による。使わない方式では、`public` のオブジェクトもテナントの範囲で払い出す） | #3562 の U1 で決める |
-| 2^30〜2^31−2^24−1 | テナントのオブジェクト（SCHEMA・その配下・UDF・ロール・トリガ・ポリシー）とその従属物。共有の範囲を使わない方式では、そのテナントから見た `public` のオブジェクトも含む | テナントのスコープごとに独立に払い出す（方式は #3562 の U4） |
+| 16384〜2^30−1 | 共有の `public` のオブジェクトとその従属物に予約する（使うかどうかは払い出し方式による） | 採れる方式が無いため現状は使わない。`public` のオブジェクトは OID を持たない（U1 の「実装記録（#4384）」） |
+| 2^30〜2^31−2^24−1 | テナントのオブジェクト（SCHEMA・その配下・UDF・ロール・トリガ・ポリシー）とその従属物。共有の範囲を使わない方式では、そのテナントから見た `public` のオブジェクトも含む | テナントのスコープごとに独立に払い出す（方式は U4 の決定。下） |
 | 2^31−2^24〜2^31−1 | 当該セッションの一時表とその従属物 | セッションごとに独立に払い出す（永続化しない） |
 
 - 2^31 以上を使わない。OID を符号付き 32 bit で扱うクライアントで負の値にならないようにする。
 - 範囲から公開範囲かテナント範囲かが分かるが、これは `relnamespace` から既に分かる情報で、他テナントの情報を含まない。
 - 範囲を使い切ったら、その範囲を進める DDL を固定文言の `54000` で拒否する。判定はそのスコープ（自テナント・自セッション）の状態
-  だけで決まる。共有の範囲の枯渇の扱いは #3562 の U1 で決める。
+  だけで決まる。共有の範囲は現状使わないため枯渇しない（U1 の「実装記録（#4384）」）。
 - 共有の `public` のオブジェクトの OID は、共有のカウンタ 1 本で払い出すと他テナントの `public` の DDL の有無・回数・従属物の
-  数が欠番と進み幅から観測できるため、既定で塞ぐ（O1）。払い出し方式の比較と採否は #3562 の U1〜U3 で決める。
+  数が欠番と進み幅から観測できるため、既定で塞ぐ（O1）。払い出し方式の決定は下の各小節（U4・U3・U1）に従う。案 a・d の採否は U1 の「実装記録（#4384）」に記録した（現状はどちらも採らない）。
+
+#### テナント・セッションの範囲の払い出し方式（U4 の決定。オーナー判断 2026-12-13）
+
+案 B を採る。要約（検討材料の全文は [#3562 の最初のコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7068360472) の「検討材料: スコープ別の単調カウンタと OID 台帳」）。
+
+- 正引き `(スコープ, 種別, オブジェクトの鍵)` → OID と、逆引き `(スコープ, OID)` → `(種別, 鍵)` の 2 表を持つ。スコープ（テナント）をキーの先頭に置き、他テナントの行を構造上引かない
+- カウンタはスコープごとに 1 行で、値を再利用しない。追随は DDL と同じ write txn で行い、改名・`SET SCHEMA` では正引きと逆引きを同じ txn で書き換える
+- 払い出しは非トランザクションで、ロールバックでもカウンタを戻さない（txn の中で未 commit の OID を読めることは SQL-80 のポインタ）。払い出してよいのは、永続化済みの先取りの上限より下の値だけで、上限は利用者の txn と独立に永続化する
+- 一時表はセッション内の OID を使い、台帳を使わず、行型を作らない（実装は #4381。`temp-table.md`）
+- 既存 DB にはプライマリの起動時に冪等に付与する。付与順は自スコープだけで決める。レプリカと読み取りの文では書かない（R6）
+- バックアップ・PITR・レプリケーションの各経路の扱いは、`SHAPES` への登録として #4374 の受け入れ条件にする
+- 先取りの媒体と幅 B は #4375 の計測で決めた（下の「実装記録（#4375）」）。依存（Cargo.toml）は追加しない
+
+退けた代替案（理由は [同コメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7068360472) の「比較で退けた代替案」の要約）:
+
+| 案 | 内容 | 退けた理由（違反する要件） |
+| -- | ---- | -------------------------- |
+| A | 内部 ID をそのまま OID にする | R1（内部 ID は全テナント共有のカウンタで、値と空きから他テナントの作成回数が分かる） |
+| A' | 全体で 1 本のカウンタ | R1（他テナントの DDL で空きができる） |
+| C | テナント鍵つきの写像（HMAC） | R4（改名で OID が変わり、同名で作り直すと同じ OID が戻る。範囲内の衝突も無視できない） |
+| D | 問い合わせ時の順位を OID にする | R4（作成・削除のたびに他の OID が変わる） |
+| E | セッション単位の仮想 OID | R4（同じテナントの別接続で OID が食い違う） |
+| F | 照会時の遅延書き込み | R6（読み取りの文が書き込みになる） |
+
+**実装記録（#4459）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 対象の経路: `run_server` の全分岐（open の 4 分岐・`--change-log`・`--replica-primary`）と `replica` サブコマンド。印を付ける・解く単発サブコマンド（restore・replica-promote・oid-floor など）は常駐しない運用操作なので対象にしない
+- 判定: `EngineCore::oid_allocation_suspended`（保存された 1 行だけを読む。書かず、払い出し器のキャッシュにも触れない）。文言は `wire_server::oid_floor_opt` の固定文言で、数字・パス・テナントを含まない
+- 出力位置: `run_server` は読み取りレプリカの構成の直後・`change_log_required` による起動拒否の前の 1 か所（拒否される起動でも出す）。`replica` は DB を開いた後・`started` 行の前。ちょうど 1 行で、#4380 の「allocation is suspended」の skip 行は廃止した
+- 読み取りの失敗: 「印なし」とは扱わず、別の固定文言で警告する。起動可否は変えない（プライマリは従来どおり付与の失敗で拒否し、レプリカは払い出さず、払い出し器も拒否し続ける）。起動の拒否までは広げない
+
+値・欠番・枯渇・応答時間は自スコープの状態だけで決まる。決まるまで・前提がそろうまでカタログは既定の拒否（O1・D2）のままにし、テナント境界（RLS 相当）は緩めない。
+
+**実装記録（#4374）**: 2 表は `oid_ledger_forward`（`(スコープ, 種別 u8, 鍵)` → 版 1・OID u32）と `oid_ledger_reverse`（`(スコープ, OID u64)` → 版 1・種別・鍵）で、遅延作成する。型は `SHAPES` の既存の形（`acl_init` 型・`sequence_state` 型）の再利用で足りるため `SHAPES` は変えず、変更ログ・スナップショット・整合検査・savepoint は追加の登録なしで運ぶ。論理ダンプでは `ddl_export` の `NOT_SCHEMA_TABLES` に分類する（OID は運ばない）。OID はテナントの範囲だけ書ける。逆引きの範囲走査は両端を閉じた範囲で、範囲内に別スコープのキーが出たら拒否する。墓標の表現（版を上げる）と従属物の鍵の組み立ては #4376〜#4379 で決める。実装は `crates/engine/src/catalog/oid_ledger.rs`。
+
+**実装記録（#4375）**: 払い出しは `catalog/oid_alloc.rs`（`pub(crate)`。本番経路の呼び出しは #4376 が入れるまで無い）。
+
+- 媒体: 主 DB の表 `oid_ledger_scope`（`スコープ` → 版 1・`next` u32・`ceiling` u32。`SHAPES` の既存の形）。別 redb ファイル・追記ファイルは、U3 (i) と衝突する（スナップショット・変更ログ・レプリカ適用は主 DB だけを運ぶ）うえ、計測でも利点が無いため退けた。
+- 計測（`benches/oid_prefetch_medium_bench.rs`。ext4・SSD、各 300 回）: CREATE TABLE の autocommit は p50 0.85 ms / p95 1.8 ms、主 DB の 1 行更新の commit は p50 0.83 ms / p95 1.1 ms（既存データ 0 件と 20 万行で差なし）、別 redb ファイルは p50 0.85 ms、追記 + fdatasync は p50 1.6 ms。主 DB の commit は DDL 1 件と同程度で、別媒体に利点が無い。
+- 幅 B = 4096: DDL 1 件が 5〜10 個を使うとして、償却コストは約 0.2%（5% 以下の最小は 256 だが、1 つの Tx の移行が数百表で約 2000 個を使うため、追加の先取りなしで収まる 4096 を採る）。再起動 1 回で失う値は最大 B で、範囲の寿命は約 25 万回の再起動。
+- 上限の進め方: 先取り（`ensure_oid_headroom`）は writer を取る前の独立した短い commit で、`commit_cleanup` を使う（変更ログへ載せ、キャッシュの世代を進めない）。Tx の中（`allocate_in_txn`）は永続化済みの上限未満だけを払い出し、行へは値からの blind write、メモリのカウンタは ROLLBACK で戻さない。再起動後の開始位置は永続化済みの上限。
+- Tx 中の超過（自動運転下の判断。オーナーの確認待ち）: 先取り済みの量を超える要求は、何も払い出さず別の固定文言の `54000` で拒否し、必要量を記録して次の先取りが確保する。writer を持つ Tx からは上限を別 commit で進められないため。
+- メモリの状態は追い出さず、件数による拒否も置かない（他テナントの数・活動で結果が変わるため。R1）。
+- 結線の契約（#4376）: autocommit の DDL は `begin_write_txn` の前に、明示 Tx は writer の遅延取得の直前（最初の書き込み文）に `ensure_oid_headroom` を呼ぶ（DML・ロックだけの文では、条件を満たすと省く。下の「実装記録（#4462）」）。読み取りだけの Tx は呼ばない（R6）。`OidAllocError::Suspended`（`55000`）を握りつぶさず、DDL をそのまま拒否する（U3 (iii)・#4382）。
+
+#### 復元・昇格の後の非再利用（U3 の決定。オーナー判断 2026-12-13）
+
+案 (iii)（(i) を含む）を採る。
+
+- (i) 先取りの上限と台帳（墓標を含む）を、既存のバックアップ・PITR・レプリケーションで一緒に運ぶ
+- (iii) 復元（バックアップ・PITR）・昇格をした DB には、起動時に印を付ける。運用者が管理経路で新しい下限（復元元の最終の上限以上）を与えるまで、OID を払い出す DDL を固定文言で拒否する。拒否は全スコープに一様に掛かり、他テナントの状態に依らない。読み取りとカタログの参照の挙動は変えない
+- (ii)（固定の幅で進める）は、復元点の後に払い出した数が分からず保証にならないため採らない
+- SQLSTATE・文言・管理経路の具体は #4382 で決めた（下の実装記録）
+
+値・欠番・枯渇・応答時間は自スコープの状態だけで決まる。決まるまで・前提がそろうまでカタログは既定の拒否（O1・D2）のままにし、テナント境界（RLS 相当）は緩めない。
+
+**実装記録（#4382）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 印と下限: 主 DB の表 `oid_floor_state`（キー `state` の 1 行。版 1・停止中フラグ・下限 u32 LE の 6 バイト。DB 全体で 1 つでテナント情報を含まない）。表が無ければ「停止していない・下限は範囲の先頭」。版・長さ・フラグ・範囲が不正なら払い出しも管理経路も拒否する。変更ログの対象外（`is_excluded_table`）で、増分・PITR・レプリカの適用は印を消さない。論理ダンプでは `NOT_SCHEMA_TABLES` に分類する
+- 印を付ける経路: 物理・増分・PITR の復元の完了点（`advance_in_txn`）と、レプリカの昇格（`promote_in_txn`）が、世代・timeline の分岐と同じ保守 commit で付ける。論理の `dump-restore` は付けない（論理ダンプは OID を運ばず、復元先は新しい OID 空間で、DDL の再生は完了点より前に払い出しを終えるため、完了点の印は保証にならない。対応しない）。(i) の運搬は構造上満たされ、結合試験で固定する。本機能の導入前に復元した DB は印を持たないが、導入前は本番の払い出しが無く再利用の恐れも無い
+- 拒否: `55000`（`SqlSurfaceError::ObjectIdentifierAllocationSuspended`。固定文言 `object identifier allocation is suspended until an administrator sets a new floor`）。`check_context` の中でレプリカ・一時 DB の次、スコープの検証・読み書きより前に判定するので、全スコープで一様で、表も要求量も残さない。判定値は払い出し器にキャッシュする（変えるのは復元・昇格・管理経路だけで、いずれも払い出し器を作り直す）
+- 下限: スコープの行を初めて読むとき `max(行の上限, 下限)` を開始位置にする。行の無いスコープにも適用し、復元点の後に復元元で初めて払い出したスコープが範囲の先頭から再開しない
+- 管理経路: 運用者専用の `Storage::oid_floor_status`・`Storage::set_oid_floor` と、停止中の DB に対する `wire-server oid-floor --db <path> (--show | --floor <N>)`。`minimum` は現在の下限・全スコープの上限・運ばれた下限（#4460 以降）の最大値で、未満・範囲外は何も書かずに拒否する（終了コード 7）。停止中でなくても受理し、同じ値は冪等、下げられない。`EngineCore`・SQL・NoSQL からは届かない
+- 復元元の最終の上限の調べ方: 復元元が残っていれば、復元元を止めた上で `oid-floor --show` の `minimum` 以上を与える（稼働中の値や過去のバックアップの値は、その後の払い出しを含まない）。昇格では止めた旧プライマリの `minimum` を使う（#4460 以降は、適用済みの範囲の下限はレプリカの `minimum` にも入るが、未適用の末尾は分からない）。復元元が失われた場合は、変更ログのアーカイブを末尾まで適用した DB の `minimum` を、アーカイブされていない末尾が無い（復元元の最後の commit までアーカイブ済み）と確かめられたときだけ使う。未観測の区間の払い出し量には上限が無く、固定の余裕を足しても再利用を防げない（(ii) を採らないのと同じ理由）。確かな上限を確かめられなければ下限を与えず、停止（DDL の `55000`）を維持する（fail-closed）
+- R1: 一様な下限は全テナントの欠番を運用者が決めることになる。値は他テナントの活動ではなく運用者の操作で決まるため、R1 は保たれる
+- 起動時の警告（停止中であることを標準エラーへ出す）は #4459 で入れた（下の「実装記録（#4459）」）
+
+**実装記録（#4460）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 運ぶもの: 下限の値だけを、変更ログの対象の別表 `oid_floor_carried`（キー `floor` の 1 行。版 1・下限 u32 LE の 5 バイト。テナント情報を含まない）で運ぶ。表が無ければ範囲の先頭（表があって行が無いのは破損として拒否）。版・長さ・範囲が不正なら状態の取得・下限の設定・昇格・復元・変更ログの有効化を拒否し何も書かない。`oid_floor_state`（印と下限）は対象外のまま変えない。適用が印を消すと fail-open になるため
+- 運ばないもの・採らないもの: 停止の印と自動再開。非同期のレプリケーションでは、適用済みの LSN より後の旧プライマリの先取りの上限を昇格の時点で確かめられない。下限の値を運んでも塞げるのは「値が届かない」ギャップだけで、「未適用の末尾」は残る。よって昇格・復元は従来どおり印を付け、管理経路が `minimum` 以上を与えるまで `55000` を返す（U3 (iii) は変えない）
+- 公開: `enable_change_log` の直後（移行と同じ位置）に、状態の下限が運ばれた値を上回るときだけ、記録される commit で運ぶ値を引き上げる（単調・冪等）。読み取りで判定してから書くので、通常の起動では commit が増えない。`set_oid_floor` は変更ログ無効の保守 commit のため、ここには書かせない。失敗すれば有効化を取り消す。レプリカは変更ログを有効にせず開くので書かない（R6）
+- 運搬表の更新条件: 状態の下限を引き上げる入口は `set_oid_floor` だけで、変更ログを有効にした `Storage` では拒否される（`NotAllowed`）。よって変更ログが有効な間は状態の下限が動かず、運搬表が追随し損なう経路は無い。変更ログの無効中に引き上げた下限は、次の有効化の `publish_floor`（記録される commit）で運搬表へ反映される。有効化前の下限は運ばれないため、運ばれる値の確かさは「有効化後」の範囲に限る
+- 引き継ぎ: 印を付ける保守 commit（昇格・物理/増分/PITR の復元の完了点）が `floor = max(状態の下限, 運ばれた値)` にする。`minimum` の算出にも運ばれた値を含める
+- 効果: 昇格・復元をした DB の `minimum` と `BelowMinimum` の検査が、適用済みの範囲で旧プライマリの下限を含む。アーカイブを末尾まで適用した DB の `minimum` を使う規則も、下限の変更を含めて正しくなる
+- 互換: 表を足すだけでレコード形式・ストレージ形式の版は変えない。論理ダンプは OID を運ばないので `NOT_SCHEMA_TABLES` に分類する
+
+**実装記録（#4462）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 省く条件（すべて満たすときだけ。それ以外と不明な場合は先取りする）: (1) writer を取る文が DML・ロック（INSERT・UPDATE・DELETE・MERGE・データ更新 CTE・TRUNCATE・COPY FROM・行ロック・`LOCK TABLE`。ビュー経由を含む）の許可リストに載る、(2) 自テナントの払い出し器に未充足の要求が無い、(3) 自テナントが SCHEMA を持たない。DDL・`DO`・ルーチン呼び出し・未知の文・文脈なしの取得は常に先取りする。入れ子の文は、外側が常に先取りなら格下げしない
+- 理由: 払い出しは SCHEMA 配下の作成と、テナント単位のオブジェクト（関数・ロール・トリガ・ポリシー）の作成だけで起こる。DML・ロックの文自体は払い出さないため、SCHEMA を持たないテナントでは先取りの commit（Immediate durability の fsync 1 回と変更ログ 1 件）が無駄になる。autocommit の `oid_prefetch_needed` と同じ考え方を明示 Tx へ揃えた
+- 省いた後に払い出しが要るとき: 既存の Tx 中の超過の契約で fail-closed に拒否する（固定文言の `54000`・必要量を記録）。条件 (2) により再試行は先取りするため成功し、収束する。writer を持つ Tx の中で上限を進める案は、ROLLBACK で永続化済みの上限が戻り再起動後に値を再利用しうる（R4 違反）ため採らない
+- 受け入れる劣化: 「明示 Tx の最初の書き込みが DML で、その後に払い出しを要する DDL が続く」形は、プロセス内でテナントごとの初回だけ `54000` になる（再試行で成功）
+- 判定は自テナントの状態だけ（払い出し器のスコープ点引きと、テナント先頭の SCHEMA 範囲走査）。読み取りの失敗は先取りする側へ倒す。他テナントの状態では結果が変わらない
+- 追加コスト: 先取りが要る未読み込みのテナントで、1 Tx あたり SCHEMA 表の読み取り txn 1 回と範囲走査の先頭だけ。省ける commit（fsync 1 回と変更ログ 1 件）より十分小さい。枠が足りていれば読み取りも行わない
+- 対象外: 暗黙 Tx の開始時の先取りは変えない（開始時に文の分類が無く、対象が明示 Tx のため）
+
+**実装記録（#4377）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 改名・移動は払い出さず、同じ write txn の中で `move_renamed_in_txn` が正引きの鍵と逆引きの行を同じ OID で付け替える。停止中でも通る（払い出しを伴う作成だけが `55000`）。経路は表の `RENAME`・`SET SCHEMA`（随伴する索引と所有 SEQUENCE を含む）と SEQUENCE の `RENAME` だけで、ビュー・matview・ENUM 型・索引の単独の改名・移動の経路は無い。`ALTER SCHEMA ... RENAME` は関係の鍵（schema_id 基準）を書き換えないため台帳の行は動かない
+- 巻き戻しの非再利用: カウンタはメモリと永続化済みの上限で保たれ、ROLLBACK・失敗した文・`ROLLBACK TO`（書き込み前の方式・書き込み後の差分方式の両方）・再起動の後も払い出し済みの値を再利用しない。Tx 内で読んだ未 commit の OID も同じ
+- 固定したテスト: 既存の中断テストのスナップショットに台帳の正引き・逆引きを加え（`oid_ledger_scope` はカウンタ表のため除く）、改名・SET SCHEMA の各中断位置で台帳が中断前と一致することを確かめる。`core/oid_ledger_rename_tests.rs` に巻き戻し・再起動・停止中・2 テナントの独立・カタログの `0A000` を置いた
+
+**実装記録（#4378）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 鍵: UDF は正規化済みの `function_key`、ロールはロール名だけ、トリガ・ポリシーは `<表の鍵>/<名前>`（`catalog/oid_ddl.rs` の `*_ledger_key`）。いずれも識別子由来で `/` を含まず単射。長さが `MAX_OBJECT_KEY_LEN` を超えたら固定文言で拒否する。ログイン識別子・`role_id`・内部 ID は鍵にも値にも入れない
+- `public`: 4 種別は鍵の形によらず、テナントのオブジェクトとして払い出す（`register_tenant_object_in_txn`）。引数のスコープが guard のスコープと違えば固定文言で拒否する。SCHEMA を持たないテナントでも先取りが走るよう、`oid_prefetch_kind`・`oid_prefetch_needed` に 4 種別の作成を足した
+- 削除・移動は、掃除された行が持つスコープの点操作で行う（`forget_tenant_object_in_txn`・`move_tenant_object_in_txn`）。表の削除・改名は全テナントのトリガ・ポリシーの鍵を動かすため、guard のスコープだけでは他テナントの台帳が追随しない。他テナントの行を読んでから捨てることはせず、値・カウンタは変えない。`DROP SCHEMA` の安全網の範囲削除に Function・Trigger・Policy を足した
+- UDF の多重定義は未対応のため、鍵に引数シグネチャを含めない。対応するときは鍵の付け直しが要る
+- 起動時の `bootstrap_tenant` が作る初期ロールと、本変更より前に作られた 4 種別は OID を持たない（#4380）。管理経路（guard なし）による共有 `public` 表の改名・削除は、本番に該当経路が無いことを確かめた（U1 の「実装記録（#4384）」）
+
+**実装記録（#4379）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 鍵は親の OID を先頭に置く。親の OID は 10 桁の 10 進数（テナントの範囲はすべて 10 桁）で、固定長なので名前に `/` が入っても単射になる。表の改名・`SET SCHEMA` で従属物の鍵は動かない（R4）
+  - 制約: PK は `<表OID>/p`（導出名が表名に依存するため名前を使わない）、UNIQUE・CHECK・FK は `<表OID>/{u,c,f}/<名前>`
+  - 既定値: `<表OID>/<物理スロット位置>`。`default_expr` を持つ列と生成列が対象。位置は列の寿命の間は変わらない
+  - 行型: `<relation OID>`（表・ビュー・matview）。配列型: `<要素型 OID>`（行型と ENUM 型）
+- 対象にしないもの: NOT NULL・IDENTITY（PostgreSQL でも `pg_constraint`・`pg_attrdef` に入らない）、索引・SEQUENCE の行型、UNIQUE・PK が使う索引の OID（#3346）、一時表（guard が無効）
+- 行型・配列型は親の払い出しと同じ block から続けて払い出す（親 → 行型 → 配列型）。制約・既定値は、スキーマを書き戻す各箇所の直後に `sync_table_dependents_in_txn` を呼び、スキーマから導いた鍵の集合と台帳の閉じた範囲の差を取る（足りない鍵は払い出し、余った鍵は消し、両方にある鍵は OID を保つ。`SET DEFAULT` の置き換えでも OID は変わらない）。親の OID がなければ何もしない
+- 親の削除（`CASCADE`・`DROP SCHEMA` の安全網・`public` への移動・取り残しの置き換えを含む）で、従属物を同じ txn で消す。カウンタは戻さない。新しい中断の確認点は足さない（1 つの表の従属物は 353 件以下で有界）
+- 先取り: 1 文の最悪値は 356（表・行型・配列型 3 + PK 1 + 各制約 32×3 + 既定値 256）で `PREFETCH_WANT` に収まる。明示 Tx の合計が超える場合は #4375 の挙動（`54000`・必要量を記録して再試行）のまま。従属物の分だけ到達しやすくなるが定数は変えない
+- 本変更より前に作られた表・ビュー・matview・ENUM 型への付与は #4380、共有 `public` の従属物は #4384
+
+**実装記録（#4380）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 呼び出し位置: `Storage::open` の中には入れず、`EngineCore::assign_missing_object_identifiers` を wire-server の起動手順（プライマリのみ・`bootstrap_users_file` の後・listen の前）から 1 回呼ぶ。理由は 4 つ
+  - 復元の staging の open は停止の印を付ける前に走り、そこで払い出すと復元元が復元点の後に払い出した値を再利用しうる（U3）
+  - open の時点では `is_read_replica()` がまだ偽で、R6 の検査が意味を持たない
+  - 初期ロールは open の後の bootstrap が作るため、bootstrap の後なら同じ起動で付く
+  - 変更ログは構築の後に有効化されるため、付与の commit が記録される
+- 何もしない条件（engine 側の多層防御）: レプリカ・一時 DB・変更ログが要るのに無効・停止中（停止中は `suspended` を返し、DB を開けるまま `oid-floor` の運用を妨げない）。SQL・読み取りの文・遅延付与（案 F）の経路は作らない
+- 付与順: `(SCHEMA 名, 種別の順位, 名前部)`。全テナント共有の `#<id>.` の数値は並びに使わず、そのテナントの SCHEMA 名へ置き換える。テナントに無い ID の鍵（取り残し）は付与しない。1 オブジェクトの中は作成時と同じ順（親 → 行型 → 配列型 → 制約・既定値）。テナントごとに独立に処理し、台帳はそのテナントのスコープの点操作だけで触る
+- 冪等: `oid_ddl::backfill_object_in_txn` は既存の行を消さず値も変えない（取り残しを払い直す作成時の結線とは別）。読み取りの段階（`backfill_needed`）で不足が無ければ write txn も先取りの commit も開かない。batch は 256 件かつ最悪値（表 360・ビュー 3・ENUM 型 2・他 1）の合計が `OID_TXN_RESERVE` 以下で、batch ごとに先取り → write txn（対象を読み直す）→ commit する。途中の異常終了は再実行で重複・欠落なく完了する（欠番は残りうる）
+- 失敗の扱い: 範囲の枯渇・台帳の破損・上限超過はそのテナントだけを見送る（`skipped_tenants`。他テナントは続ける）。読み書き（redb）の失敗は `Err` で起動を拒否する。エラー・標準エラーは固定文言と件数だけ
+- 対象外にした判断: `OidObjectKind::Schema`（SCHEMA 自体の OID）は作成時の結線が無いため後付けだけを入れない。`public` の表・ビュー等と従属物は #4384。`public` から SCHEMA へ移したオブジェクト（移動時は OID を持たない）は、この付与で OID が付く
+
+**実装記録（#4383）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- テストの置き場: 台帳 API と払い出し器の試験用アクセサが `pub(crate)` のため、`core/oid_ledger_three_tenant_tests.rs`（crate 内の単体テスト）に置く。本番コードは変えない
+- R5 の確かめ方: 壁時計は使わず、`scan_reverse_in_txn` の `limit` を件数ちょうど・1 件少ない値で成否を分けて走査キー数を固定し、B・C を大きくしても A の結果が同一であることを見る。さらに他スコープ（A の両隣と擬似スコープ）へ復号できない行を植えても A の DDL・走査・点引きが成功することで、他スコープの行を読んでから捨てていないことを固定する。共有 `public` の表の DDL と起動時の付与は他スコープを読むため、このテストでは使わない
+
+#### 共有の `public` の払い出し（U1 の決定。オーナー判断 2026-12-13）
+
+- 比較の基準 K1〜K5 を確定する
+  - K1: 他テナントの `public` の DDL が、欠番・進み幅・順序に現れない
+  - K2: R4
+  - K3: R6
+  - K4: 可用性（既存の接続・読み取り専用の接続・レプリカでも出る）
+  - K5: 作成の成否と所要時間が、他テナントの履歴に依存しない
+- 採れる案が無い構成では、カタログ（段 1 以降）を有効にしない。組み込み SCHEMA の relation は `0A000` のままにし、起動時に構成から判定して警告を出す
+- 案 a と案 d の比較・採否・枯渇の扱い・比較の検証方法は、下の「実装記録（#4384）」に記録した
+- 案 c は、オーナーが `public` の DDL を管理経路に限る方針（role ADR D6 は DROP・ALTER を既に限っている）を作成にも広げる場合だけ候補にする
+- U2（案 d の時間差）は未決で、推奨（案 (i)）を既定とし着手時に確認する（§9）
+
+**実装記録（#4384）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 結論: 現状の構成に採れる払い出し方式は無い。`public` のオブジェクトは OID を持たず、カタログ（段 1 以降）は有効にしない（`0A000` のまま）。判定は `catalog/shared_public_oid.rs`（`shared_public_oid_scheme`・`system_catalog_may_enable`・`EngineCore::system_catalog_availability`）で、構成だけで決まりテナントに依存しない。`wire-server` は listen の前に 1 回、固定文言の警告を出す（プライマリ・レプリカ共通。`system_catalog_opt.rs`）
+- 計測: `crates/engine/benches/shared_public_oid_bench.rs`（手動。`BENCH_OID_DIR` にディスク上のディレクトリ。ext4・release・3 回。判定の式は計測の前に固定した。案 a は反復ごとに鍵が重ならない新規の付与だけを測り、案 d は計測ごとに予約表を空にして同じ初期状態から始め、占有・既存の予約と重なる値は採らない。指摘を受けて 2026-12-18 にこの方法で再計測した）
+
+  | 項目 | 実測（3 回の範囲） |
+  | ---- | ------------------ |
+  | 基準: `CREATE TABLE` の autocommit の p50 | 833〜927 us |
+  | 案 a: 追いつきの付与の commit の p50（P = 0・64・1024。書き込みは 0・128・2048 行） | 0.81〜0.82 ms・1.63〜3.05 ms・4.19〜9.95 ms（disk の fsync で揺れる） |
+  | 案 d: m = 10 の p50 の増分（占有 T/2・T。T = 2^20・2^24） | −25〜+47 us（許容 41.7〜46.4 us）。許容超は 4 条件中、1 回目の T = 2^24・占有 T（+47 us）と 2 回目の T = 2^20・占有 T/2 と T = 2^24・占有 T（+17・+27 us。p95 の増分が +425 us で超過）。3 回目は全条件が許容内 |
+  | 案 d: m = 10 の p95 の増分 | −2003〜+425 us（占有 0 の p95 が高く揺らぐため。符号が回ごとに変わる） |
+
+- 案 a は採らない。K4: 他テナントの `public` の表は、自テナントが払い出すまで OID を持たず、読み取り専用の接続・レプリカでは出ない。K1・K5: 追いつきの付与の書き込み件数と commit 時間が、他テナントの `public` のオブジェクト数 P に比例して増える（上表）
+- 案 d は U2 の条件（案 (i)。m = 10 で占有 T の p50 の増分と p95 の増分が、基準の p50 の 5% 以下。3 回とも）を満たさない（3 回のうち 2 回で、いずれかの条件が許容を超える。増分は小さく、揺れが許容と同程度のため、上界を示せたとは言えない）。満たしたとしても、採るには総枠 T をテナントの追加・廃止・枠の変更を通じて保つ管理経路と、復元・昇格の後に乱数の値を再利用しない手段（U3 (iii)。下限はカウンタにしか効かない）が要り、どちらも未整備。ε = m_max × (T ÷ N)^k（N = 2^30 − 16384、k = 8、m_max = 356）は T = 2^20 で約 3×10^-22、T = 2^24 で約 1×10^-12
+- 比較の方法: 方式が無い構成では `public` のオブジェクトは台帳を消費しないので、B・C の `public` の履歴（作成・削除・`ROLLBACK`・`SAVEPOINT`・従属物）を挟む DB と挟まない DB で、A の台帳の全行と払い出し器の状態が完全一致することを固定した（`core/oid_ledger_shared_public_tests.rs`）。統計的な検定・壁時計は使わない。案 d を採るときは、値の置き換えと分布・失敗率の検定を別途定義する
+- 枯渇: 共有の範囲を使わないので起きない。A の枯渇の点は B・C の履歴に依存せず、同じ固定文言の `54000` になる（同テスト）。案 d を採るときは、テナントごとの枠 M の超過を自テナントの履歴だけで決まる固定文言の `54000` にする（方針のみ。実装は分割先）
+- 管理経路の追随: `Storage::drop_table`・`rename_table` を呼ぶ本番経路は SQL の文の実行だけで、`arm_oid_ddl_scope` の中で動く。guard の外から他テナントのトリガ・ポリシーの行へ届く本番経路は無いため、コードは変えない（組み込む側が公開 API を直接呼ぶ場合は、台帳が追随しない）
+- 分割先に回す事項（受入基準 2・5 は未達）: 共有の台帳と墓標、M・T の値と管理経路の形、U3 の解き方（候補: 乱数の範囲を復元の世代で区切る）、DDL と従属物への結線、起動時の付与、案 d の統計の検証。起票はユーザー承認が要る。U2 は推奨 (i) を既定として適用した（オーナーの確認待ち）
+
+値・欠番・枯渇・応答時間は自スコープの状態だけで決まる。決まるまで・前提がそろうまでカタログは既定の拒否（O1・D2）のままにし、テナント境界（RLS 相当）は緩めない。
 
 ## 5. 実装 Issue の分け方と受け入れ条件の骨格（案。起票はオーナー承認の後）
 
 | Issue | 内容 | 前提 | テスト観点 |
 | ----- | ---- | ---- | ---------- |
-| I1 OID 台帳 | D4 の範囲と要件 R1〜R6 を満たす払い出し（方式は #3562 の U1〜U4 で決める）、全 DDL 経路（作成・削除・改名・`SET SCHEMA`・`CASCADE`・ロールバック）への結線、既存のオブジェクトへの付与、一時表のセッション内 OID | なし | (a) テナント B の作成・削除・ロールバックの前後で、テナント A の次の OID と既存の OID が変わらない（R1） (b) A と B のオブジェクトの OID が同じ値でも、どちらからも他方のオブジェクトが観測できない（R2） (c) 再起動・改名で OID が変わらず、削除・巻き戻しの後に再利用しない。トランザクションの中で読んだ未 commit の OID も含む（R4。復旧・昇格の後の条件は #3562 の U3） (d) レプリカ・読み取り専用トランザクションで書かない（R6） (e) バックアップ・PITR・レプリケーション後に OID が一致 (f) 既存のオブジェクトへの付与が冪等で、付与順が他テナントに依存しない (g) 範囲の枯渇が `54000` で、他テナントの状態に依存しない (h) 逆引きのコストが自テナントの可視集合だけで決まる（R5） (i) `public` の DDL の作成・削除・従属物の増減が、他テナントの OID の欠番・進み幅・順序に現れないことを 3 テナントで確かめる（O1。方式と検証の方法は #3562 の U1） (j) 一時表を作った 2 つのセッションで `pg_type` と型ロードの結果が食い違わない |
-| P1〜P10 カタログ外の前提 | §3.4 の表（修飾した関数名・型名、`OPERATOR(...)`・`COLLATE pg_catalog.default`、`oid`・`name`・`"char"` 型、`version()`・`current_database()`・`current_setting`・`set_config`、一般の `SHOW`／`SET SESSION`、FROM のある文での `current_schemas`、`pg_advisory_lock`、`pg_is_in_recovery()`、`generate_series`・`array_upper`、`unnest`・`generate_subscripts`・`row_number() OVER`） | なし | 各関数・構文の PostgreSQL 17 との突き合わせ。テナント依存の値を返さないこと。`version()` はテナントに依らない固定値。`current_setting(k)`・`SHOW k` は、すべての k で同じ値を返す（同じ状態を読む）。公開する GUC を 2 つに分け、一覧を P4・P5 の Issue で決める。サーバーで固定のキー（`server_version`・`server_version_num` 等）は固定値を返し、セッションの状態のキー（`transaction_read_only`・`default_transaction_read_only`・`TimeZone`・`search_path`、`set_config`・`SET SESSION` で変えられるキー）は自セッションの現在値を返す。一覧に無いキーは固定文言で拒否する。P5・P8: `transaction_read_only` は現在のトランザクションが書き込みを拒否する状態か（レプリカでの接続、読み取り専用のトランザクション）を返し、`default_transaction_read_only` はセッションの既定（レプリカでは on）を返し、`pg_is_in_recovery()` はレプリカで true・プライマリで false を返す。固定値にしない。libpq の `target_session_attrs=read-write`・`primary` がプライマリを選び、`read-only`・`standby` がレプリカを選ぶことを両側で確かめる。P7: (a) 同じテナントの 2 セッションが同じキーを取り合うと後者が待つ (b) 別テナントの 2 セッションは同じキーでも待たない (c) 他テナントがロックを保持しているかどうかで、自テナントの取得の成否・待ち時間・`pg_try_advisory_lock` の結果が変わらない (d) ロックの寿命: セッション単位のロックは `pg_advisory_unlock`・`pg_advisory_unlock_all`、セッションの終了、異常切断のいずれでも解放され、保持者が切断した後に同じテナントの待機セッションが取得できる。トランザクション単位のロックを提供する場合は txn の終わりで解放される (e) 待機中のセッションが切断した場合、待ちは取り消され、ロックを取得しないまま残らない（後続の待機セッションの取得を妨げない） |
-| I2 仮想カタログの基盤 | 組み込み SCHEMA の relation を読み取り専用の仮想表として解決する層、D2 の `42501`・`0A000`、未修飾の名前の解決（#3562 の U5 の決定に従う）、結果の上限、キャッシュの規則（可視行はキャッシュせず実行のたびに導く。束縛の結果を再利用するなら、再利用の条件にテナント・`search_path`・実効ロール・ACL の世代・カタログ世代・セッションの一時カタログの状態を含めるか、可視性に依存する部分を実行時に再評価する） | I1 | (a) カタログを対象にする書き込み・DDL（D2 の 1 つ目の項）がすべて `42501` で副作用ゼロ。カタログを読み元にする禁止された文（CTAS・`INSERT ... SELECT`・`COPY (SELECT ...) TO` の元、`UPDATE`・`DELETE`・`MERGE` の読み側。可視集合を読む関数・キャストを含む）は `0A000` で副作用ゼロ。両者を別のテストで固定する。`INSERT ... VALUES`・`UPDATE ... SET` の式にカタログの関数・キャストを置いた場合、`EXPLAIN ANALYZE` で DML を実行する場合、拡張クエリで DML を準備する場合も `0A000` になる。書き込みを含む CTE と、カタログを読む兄弟の CTE・副問い合わせ・外側の SELECT を組み合わせた文も `0A000` になる。カタログの参照と `nextval`・`setval`・`set_config`・書き込みを行いうる UDF の呼び出しを同じ文に置いた場合も、更新の前に `0A000` になり、SEQUENCE の状態・GUC が変わらない (b) 永続定義からの参照（可視集合を読む関数・キャストを含む）が `0A000` (c) NoSQL が `0A000` (d) 準備済み文の再利用がテナント・ロール・セッションをまたがない（同じテナントで `SET ROLE` の前後、`GRANT`／`REVOKE` の前後、一時表の作成・削除の前後、別セッションで結果が正しく変わる） (e) 組み込み SCHEMA で修飾した未提供の表が `0A000` のまま |
+| I1 OID 台帳 | D4 の範囲と要件 R1〜R6 を満たす払い出し（方式は D4 の U3・U4・U1 の決定。案 a・d の採否は #4384）、全 DDL 経路（作成・削除・改名・`SET SCHEMA`・`CASCADE`・ロールバック）への結線、既存のオブジェクトへの付与、一時表のセッション内 OID | なし | (a) テナント B の作成・削除・ロールバックの前後で、テナント A の次の OID と既存の OID が変わらない（R1） (b) A と B のオブジェクトの OID が同じ値でも、どちらからも他方のオブジェクトが観測できない（R2） (c) 再起動・改名で OID が変わらず、削除・巻き戻しの後に再利用しない。トランザクションの中で読んだ未 commit の OID も含む（R4。復旧・昇格の後の条件は D4 の U3 の決定） (d) レプリカ・読み取り専用トランザクションで書かない（R6） (e) バックアップ・PITR・レプリケーション後に OID が一致 (f) 既存のオブジェクトへの付与が冪等で、付与順が他テナントに依存しない (g) 範囲の枯渇が `54000` で、他テナントの状態に依存しない (h) 逆引きのコストが自テナントの可視集合だけで決まる（R5） (i) `public` の DDL の作成・削除・従属物の増減が、他テナントの OID の欠番・進み幅・順序に現れないことを 3 テナントで確かめる（O1。方式が無い構成では完全一致で固定した。U1 の「実装記録（#4384）」） (j) 一時表を作った 2 つのセッションで `pg_type` と型ロードの結果が食い違わない |
+| P1〜P10 カタログ外の前提 | §3.4 の表（修飾した関数名・型名、`OPERATOR(...)`・`COLLATE pg_catalog.default`、`oid`・`name`・`"char"` 型、`version()`・`current_database()`・`current_setting`・`set_config`、一般の `SHOW`／`SET SESSION`、FROM のある文での `current_schemas`、`pg_advisory_lock`、`pg_is_in_recovery()`、`generate_series`・`array_upper`、`unnest`・`generate_subscripts`・`row_number() OVER`） | なし | 各関数・構文の PostgreSQL 17 との突き合わせ。テナント依存の値を返さないこと。`version()` はテナントに依らない固定値。`current_setting(k)`・`SHOW k` は、すべての k で同じ値を返す（同じ状態を読む）。公開する GUC を 2 つに分け、一覧を P4・P5 の Issue で決める。サーバーで固定のキー（`server_version`・`server_version_num` 等）は固定値を返し、セッションの状態のキー（`transaction_read_only`・`default_transaction_read_only`・`TimeZone`・`search_path`、`set_config`・`SET SESSION` で変えられるキー）は自セッションの現在値を返す。一覧に無いキーは固定文言で拒否する。P5・P8: `transaction_read_only` は現在のトランザクションが書き込みを拒否する状態か（レプリカでの接続、読み取り専用のトランザクション）を返し、`default_transaction_read_only` はセッションの既定（設定どおりの値。PostgreSQL 17 はレプリカでも強制しない）を返し、`pg_is_in_recovery()` はレプリカで true・プライマリで false を返す。固定値にしない。libpq の `target_session_attrs` は、`read-only`・`read-write` を読み取り専用の状態（P5）だけで、`primary`・`standby` をリカバリーの状態（P8）だけで判定する。3 つの接続先と 4 つの値の受理・拒否を、下の「P5・P8 の `target_session_attrs` の期待」の表のとおり PostgreSQL 17 と突き合わせて固定する（Issue #3578）。P7: (a) 同じテナントの 2 セッションが同じキーを取り合うと後者が待つ (b) 別テナントの 2 セッションは同じキーでも待たない (c) 他テナントがロックを保持しているかどうかで、自テナントの取得の成否・待ち時間・`pg_try_advisory_lock` の結果が変わらない (d) ロックの寿命: セッション単位のロックは `pg_advisory_unlock`・`pg_advisory_unlock_all`、セッションの終了、異常切断のいずれでも解放され、保持者が切断した後に同じテナントの待機セッションが取得できる。トランザクション単位のロックを提供する場合は txn の終わりで解放される (e) 待機中のセッションが切断した場合、待ちは取り消され、ロックを取得しないまま残らない（後続の待機セッションの取得を妨げない） |
+| I2 仮想カタログの基盤 | 組み込み SCHEMA の relation を読み取り専用の仮想表として解決する層、D2 の規則 W（ビルド固定の定数である提供済み一覧との照合）・規則 C の `42501` と `0A000`、未修飾の名前の解決（U5 の決定に従う。D3。同名の利用者の表の起動時の検出・警告と CHANGELOG への記載を成果物に含む）、結果の上限、キャッシュの規則（可視行はキャッシュせず実行のたびに導く。束縛の結果を再利用するなら、再利用の条件にテナント・`search_path`・実効ロール・ACL の世代・カタログ世代・セッションの一時カタログの状態を含めるか、可視性に依存する部分を実行時に再評価する） | I1 | (a) 次の 3 つを別々のテストで固定し、どれも副作用ゼロ。(a1) 提供済み一覧にあるカタログへの書き込み・DDL が `42501` (a2) 一覧に無いカタログへの書き込み・DDL が `0A000`（提供しない `pg_stat_activity` と、D3 にあってもそのビルドで未提供の名前） (a3) 組み込み SCHEMA を作成先・移動先にする作成系 DDL が `42501`（作成名が提供済みの名前と同じ場合・修飾名・`search_path` の場合を含む）。(a1)〜(a3) の応答が、利用者のオブジェクトの存否にも他テナントの状態にも依らないこと（B が同名の表を持つ場合と持たない場合で一致）も確かめる。優先順位（対象の判定が先）の例として、提供済みのカタログへの `INSERT ... SELECT` で元もカタログを読む場合が `42501` になることも固定する。カタログを読み元にする禁止された文（CTAS・`INSERT ... SELECT`・`COPY (SELECT ...) TO` の元、`UPDATE`・`DELETE`・`MERGE` の読み側。可視集合を読む関数・キャストを含む）は `0A000` で副作用ゼロ。両者を別のテストで固定する。`INSERT ... VALUES`・`UPDATE ... SET` の式にカタログの関数・キャストを置いた場合、`EXPLAIN ANALYZE` で DML を実行する場合、拡張クエリで DML を準備する場合も `0A000` になる。書き込みを含む CTE と、カタログを読む兄弟の CTE・副問い合わせ・外側の SELECT を組み合わせた文も `0A000` になる。カタログの参照と `nextval`・`setval`・`set_config`・書き込みを行いうる UDF の呼び出しを同じ文に置いた場合も、更新の前に `0A000` になり、SEQUENCE の状態・GUC が変わらない (b) 永続定義からの参照（可視集合を読む関数・キャストを含む）が `0A000` (c) NoSQL が `0A000` (d) 準備済み文の再利用がテナント・ロール・セッションをまたがない（同じテナントで `SET ROLE` の前後、`GRANT`／`REVOKE` の前後、一時表の作成・削除の前後、別セッションで結果が正しく変わる） (e) 組み込み SCHEMA で修飾した未提供の表が、参照・書き込み・DDL のいずれでも `0A000` のまま（(a2) と同じ固定文言） |
 | I3 段 1 | D3 段 1 の表・関数・型、組み込み型の行と RowDescription の型 OID の一致（方式は #3562 の U7） | I2・P1〜P4（Npgsql は `version()` を送る）・P6・P9（pgjdbc の `TypeInfoCache` が `current_schemas` を FROM のある文で使い、`generate_series`・`array_upper` を使う） | (a) 3 テナントで互いの ENUM 型が `pg_type`・`pg_enum` に出ない (b) B の ENUM の作成・削除で A の行・件数・OID・並びが変わらない（A の出力をバイト単位で比較） (c) `pg_type` の組み込み行と `WireType` の一致 (d) 層 B: Npgsql の接続、pgjdbc の未知 OID 照会、psycopg の `TypeInfo.fetch`、Rails の型の遅延読み込み |
-| I4 段 2 | D3 段 2 と `regclass` | I3・P4〜P7 | (a) B の SCHEMA・表の名前で `'b.t'::regclass`・`'t'::regclass`・`to_regclass` が不在と同じ応答・同じ文言 (b) B のオブジェクトの OID 値 v を A の `regclass` 出力に渡すと、v が A の可視集合に無ければ数のまま、A の可視集合に同じ値のオブジェクトがあれば A のオブジェクトの名前になる（B の名前は出ない。R2）。両方の場合をテストで固定する (c) `adbin` の `text` へのキャストと `pg_get_expr` の出力に内部の鍵・テナント ID・見えない参照先の名前が出ず、見えない参照を含む定義は NULL になる（D1） (c') `public` の表の `reltuples` 等が固定値で、B の行数に依存しない (d) `relowner`・`relhastriggers` が自テナントの分だけで決まる (e) 明示トランザクションの中の DDL が commit 前に他セッションへ出ない (f) 一時表が同じテナントの別セッションに出ない (g) 層 B: Rails のスキーマ読み込みと、索引のメタデータを要しない `db:migrate`（表の作成・列の追加など。`dump_schema_after_migration = false` で実行し、索引の存在確認など Rails が `pg_index`・`pg_am`・`pg_get_indexdef` を引く操作を含まない）、Django の `migrate`、Alembic の `upgrade`、Prisma の `migrate deploy` (h) SQLAlchemy の dialect 初期化（`pg_catalog.version()`〔P1・P4〕・`current_schema()`・`SHOW standard_conforming_strings`〔P5〕）を通って Alembic が接続できる |
-| I5 段 3 | D3 段 3、`information_schema`、RowDescription の table OID・attnum | I4・P10 | (a) `information_schema` の行がロール権限で PostgreSQL 17 と同じく絞られ、他テナントの ACL を見ない (b) `pg_roles` にログイン識別子・他テナントのロールが出ない (b') `pg_views.definition`・`pg_index.indexprs`・`indpred`・`pg_proc.prosrc`（列の直接の読み出しと `text` へのキャスト）と `pg_get_viewdef`・`pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_functiondef` の出力が D1 の定義を返す経路の契約に従う（内部の鍵・テナント ID・見えない参照先の名前が出ず、該当する定義は NULL） (c) B のロールの OID 値を A の `pg_get_userbyid` に渡すと、A に無ければ `unknown (OID=<n>)`、A に同じ値のロールがあれば A のロール名（R2） (d) 層 B: Rails の索引のメタデータを引くマイグレーション（索引の存在確認や列で指定する `remove_index` など。該当する操作は原文で確かめる）と `db:schema:dump`、SQLAlchemy の reflection、Alembic の autogenerate、Prisma の `db pull`、Django の `inspectdb`、pgjdbc の `getTables`・`getColumns`・`getPrimaryKeys` |
+| I4 段 2 | D3 段 2 と `regclass` | I3・P4〜P7 | (a) B の SCHEMA・表の名前で `'b.t'::regclass`・`'t'::regclass`・`to_regclass` が不在と同じ応答・同じ文言 (b) B のオブジェクトの OID 値 v を A の `regclass` 出力に渡すと、v が A の可視集合に無ければ数のまま、A の可視集合に同じ値のオブジェクトがあれば A のオブジェクトの名前になる（B の名前は出ない。R2）。両方の場合をテストで固定する (c) `adbin` の `text` へのキャストと `pg_get_expr` の出力に内部の鍵・テナント ID・見えない参照先の名前が出ず、見えない参照を含む定義は NULL になる（D1） (c') `public` の表の `reltuples` 等が固定値で、B の行数に依存しない (d) `relowner`・`relhastriggers` が自テナントの分だけで決まる (e) 明示トランザクションの中の DDL が commit 前に他セッションへ出ない (f) 一時表が同じテナントの別セッションに出ない (g) 層 B: Rails のスキーマ読み込みと、索引のメタデータを要しない `db:migrate`（表の作成・列の追加など。`dump_schema_after_migration = false` で実行し、索引の存在確認など Rails が `pg_index`・`pg_am`・`pg_get_indexdef` を引く操作を含まない）、Django の `migrate`、Alembic の `upgrade`、Prisma の `migrate deploy`（対象はテナント固有の SCHEMA に限る。テスト用に事前に作った自テナントの SCHEMA を Prisma の接続設定で指定し、マイグレーション履歴の表と、マイグレーションが作る・変えるオブジェクトをその SCHEMA の中に閉じる。共有の `public` を対象にする実行は I4 の受け入れ条件に含めない。P7 のロックの名前空間はテナントで閉じるため、別テナントから同じ共有の `public` へ当てるマイグレーションを直列化しないことによる。テナント固有の SCHEMA は自テナントからしか届かないので、同じテナントのセッション間の競合（P7 の (a)）で直列化が足りる。SCHEMA 配下と `public` の間の依存は schema ADR の D7 で `42501` になるため、マイグレーションは `public` のオブジェクトを参照しない） (h) SQLAlchemy の dialect 初期化（`pg_catalog.version()`〔P1・P4〕・`current_schema()`・`SHOW standard_conforming_strings`〔P5〕）を通って Alembic が接続できる |
+| I5 段 3 | D3 段 3、`information_schema`、RowDescription の table OID・attnum | I4・P10・#3562 の U7 のうちロール権限による絞り込みの規則の確定と、`information_schema` の domain 型（`sql_identifier`・`character_data`・`yes_or_no`）の型 OID の扱い（`information_schema` の行の絞り込みに要る。決まるまで段 3 の `information_schema` のビューは提供しない） | (a) `information_schema` の行がロール権限で PostgreSQL 17 と同じく絞られ、他テナントの ACL を見ない (b) `pg_roles` にログイン識別子・他テナントのロールが出ない (b') `pg_views.definition`・`pg_index.indexprs`・`indpred`・`pg_proc.prosrc`（列の直接の読み出しと `text` へのキャスト）と `pg_get_viewdef`・`pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_functiondef` の出力が D1 の定義を返す経路の契約に従う（内部の鍵・テナント ID・見えない参照先の名前が出ず、該当する定義は NULL） (b'') `pg_get_partkeydef` は引数によらず NULL を返す（見える表・他テナントの表の OID・存在しない OID のいずれも。存在の手がかりにならない。D1） (c) B のロールの OID 値を A の `pg_get_userbyid` に渡すと、A に無ければ `unknown (OID=<n>)`、A に同じ値のロールがあれば A のロール名（R2） (d) 層 B: Rails の索引のメタデータを引くマイグレーション（索引の存在確認や列で指定する `remove_index` など。該当する操作は原文で確かめる）と `db:schema:dump`（通常の表（`r`）で `pg_get_partkeydef` が NULL を返し、出力に `PARTITION BY` のオプションが出ない）、SQLAlchemy の reflection、Alembic の autogenerate、Prisma の `db pull`、Django の `inspectdb`、pgjdbc の `getTables`・`getColumns`・`getPrimaryKeys` |
 | I6 段 4 | D3 段 4、`aclitem` | I5 | (a) 公告する `server_version`（O3）のもとで psql 17 の `\d <名前>` が表の種別ごと（表・ビュー・matview・索引・SEQUENCE）に発行する SQL を原文で確かめ、使う関数・表がすべて提供範囲にあることを確認する。範囲外のものが見つかったら本書の段 4 に足してから実装する (b) 層 B: psql 17 の `\d`・`\d <表>`（上の種別ごと）・`\dt`・`\dn`・`\df`・`\du`・`\l` の出力を PostgreSQL 17 と突き合わせる (c) `pg_policy.polqual`・`polwithcheck`（列の直接の読み出しと `text` へのキャスト）と `pg_get_triggerdef`・`pg_get_ruledef` の出力が D1 の定義を返す経路の契約に従う |
 
-- 確定するのは段の分け方と受け入れ条件の骨格である。#3562 の未決の決定（払い出し方式など）に合わせて、各 Issue の受け入れ条件を
-  具体化する。起票済みのツリー #3343 との対応付けは §9 の U8。
+- 確定するのは段の分け方と受け入れ条件の骨格である。未決の決定（#3562 の残り。§9）に合わせて、各 Issue の受け入れ条件を
+  具体化する。起票済みのツリー #3343 との対応付けは U8 の決定（下）。
+- U8 の決定（オーナー判断 2026-12-13。案 Y）: #3343 のツリーを残し、#3344 を I1（台帳）と OID 別名の型の親にする。対応は次のとおり。#3347・#3348 はオーナーが割り当てを決めていないため、既存の Issue のまま扱う
+
+  | ADR | #3343 のツリー |
+  | --- | -------------- |
+  | I1（台帳） | #3344 の子 #4374〜#4383（10 件。ラベルは 1-1〜1-9 で、#4378 と #4379 が 1-5 を共有する）と #4384（2-1。共有の `public`） |
+  | D3 の各段の「OID 別名の型」の行 | #3344 の子 #4385〜#4388（3-1〜3-4。前提は I2・P1・P3） |
+  | I2 | #3343 の子として新設する（未起票。起票は #3562） |
+  | I3〜I6 | #3345（`information_schema`）・#3346（`pg_catalog`）の配下に段ごとに置く（未起票。起票は #3562） |
+  | P1〜P10 | U9 のとおり（未起票。起票は #3562） |
+
 - 各段の Issue は、棚卸しの該当行の SQL を原文で確かめ直すことを受け入れ条件に含める（§3.1）。
+- 各段の Issue（I3〜I6）は、提供済み一覧に足した名前について、書き込み・DDL が `42501` になること（I2 の (a1) の形）と、その段で提供しない名前が `0A000` のままであること（(a2) の形）をテストに加える。I2 の時点で一覧が空でもテストを skip させない（一覧から生成するテストと、未提供の例の固定テストを分ける）。
+- P 群と段の前後関係（Issue #3580）。確定済みの依存は上の表の前提の列である。
+  - 各段は、その段の前提がそろうまで提供しない（必要条件）。前提は前の段から引き継ぐ（D3 の「各段は前の段に依存する」）。D3 の段 2 の関数の行の「前提 P1〜P6」は、引き継ぎを含めた集合（P1〜P7）に収まる
+  - O7 の「P 群は段 1 の前に置く」は、前提の列より厳しい。差分は次の 4 つである
+
+    | 差分 | 前提の列での位置 |
+    | ---- | ---------------- |
+    | P5・P7 | 段 2（I4）の前提 |
+    | P10 | 段 3（I5）の前提 |
+    | P8 | どの段の前提でもない（P 群の行にだけ出る） |
+    | P3 の段 2〜4 の分の型 | 各段がその段の分を前提にすることまでは確定。後段の型を段 1 の前に置くかは未確定 |
+
+  - U9 の決定（案 (i)。オーナー判断 2026-12-13。[判断材料](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676062855)・[採用](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676299204)）: O7 の「段 1 の前」を、前提の列まで緩める。各 P は、それを前提にする最初の段の前にそろえればよい。P8 は P5 と同じ Issue にする（したがって段 2 の前）。P3 は段ごとに分け、各段がその段の分の型を前提にする。P1〜P10 の Issue 化は #3562 で行う
+  - 各段は、その段の前提がそろうまで提供しない（既定の拒否（O1・D2）のまま）。緩めるのは Issue を置く順序だけで、テナント境界は緩まない
+  - P10 の実 SQL での確認は、§5 では I5 の前提である。確かめる時期は I5 の前
+- P5・P8 の `target_session_attrs` の期待（PostgreSQL 17・libpq 17。Issue #3578）。受理・拒否の結果を PostgreSQL 17 と突き合わせる。
+
+  | 接続先 | `read-write` | `read-only` | `primary` | `standby` |
+  | ------ | ------------ | ----------- | --------- | --------- |
+  | プライマリ（書き込み可） | 受理 | 拒否 | 受理 | 拒否 |
+  | 読み取り専用に設定したプライマリ（`default_transaction_read_only=on` が接続の開始時点で有効） | 拒否 | 受理 | 受理 | 拒否 |
+  | レプリカ（ホットスタンバイ／本サーバーの読み取りレプリカ） | 拒否 | 受理 | 拒否 | 受理 |
+
+  - 判定の対応: 左 2 列は読み取り専用の状態（P5）、右 2 列はリカバリーの状態（P8）だけで決まる。読み取り専用のプライマリは 2 つの状態が分かれる唯一の組み合わせなので、必ず含める
+  - 判定の経路: 本サーバーは現在 `default_transaction_read_only`・`in_hot_standby` を ParameterStatus で報告しないため、libpq は問い合わせの経路（§3.2 の libpq の行）で判定する。PostgreSQL 17 は両方を報告する（`GUC_REPORT`）ので ParameterStatus の経路で判定する。突き合わせるのは経路ではなく受理・拒否の結果である。報告するかどうかは P5・P8 の Issue で決める。報告する場合は、報告値と `SHOW`・`pg_is_in_recovery()` の値が一致することもテストする
+  - 問い合わせの経路の条件: `SHOW transaction_read_only` は接続直後（トランザクションの外）に 1 行・text の `on`／`off` を返す。`SELECT pg_catalog.pg_is_in_recovery()` は 1 行・`t`／`f` を返す（修飾名のため P1 にも依存する）。失敗・行数違いは libpq がその接続先を拒否するため、P5・P8 の未実装は `any` 以外の接続をすべて拒否する方向（fail-closed）に倒れる
+  - レプリカの読み取り専用: PostgreSQL 17 はホットスタンバイでトランザクションの読み取り専用（`transaction_read_only`）を強制し、`default_transaction_read_only` は設定どおりに保つ（`xact.c` の `StartTransaction`。`REL_17_STABLE` を 2026-12-12 に確認）。固定コミット `df9e6d7c` は `REL_17_STABLE` の系譜にある
+  - 読み取り専用のプライマリの作り方: PostgreSQL 17 側はサーバー設定・DB やロールの既定・起動パラメータで `default_transaction_read_only=on` にする。本サーバー側の手段は P5 の Issue で決める（オーナー未承認の未決。手段を設けない場合はその旨を P5 の Issue に記録し、この行の検証の扱いをオーナーに確認する）。条件は、接続の最初の問い合わせより前に有効であること（libpq はクライアントの `SET` より前に判定する）
+  - 対象外の値: `prefer-standby` は `standby` と同じ判定を 2 巡で使い、`any` は判定しない。この表の対象外とする
+  - テナント境界: 2 つの状態はサーバーとセッションの状態でテナントに依存しない。他テナントの存在・状態を映さず、RLS 相当の境界を緩める記述は加えない
 - 共通の検証: 3 テナント A・B・C で、オラクル比較を 2 つに分けて固定する。
   - テナント固有の操作: B と C が自テナントのオブジェクト（SCHEMA 配下・UDF・ロール・トリガ・ポリシー・一時表）の作成・削除・
     改名・ロールバックを繰り返す場合と何もしない場合とで、A が引くすべての提供カタログの出力（行・件数・OID・並び・エラーの
@@ -399,7 +666,7 @@ SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同�
   - 共有の `public` の DDL: `public` の定義は全テナントに見えるため（D1）、比較は同じ `public` の定義の集合が見える
     スナップショット同士で行う。B と C が `public` のオブジェクトを作って消す・ロールバックする履歴を挟んだ場合と挟まない場合
     とで、終わりの `public` の定義の集合が同じなら A の出力が一致する（O1）。払い出し方式によって新しい `public` の OID が
-    履歴に依存しうる場合の比較の方法（値の置き換え・分布と失敗率の検定の定義）は #3562 の U1 で決める
+    履歴に依存しうる方式を採るときの比較の方法（値の置き換え・分布と失敗率の検定の定義）は U1 の「実装記録（#4384）」に従う。現状は方式が無く、完全一致で比べる
 
 ## 6. OWASP Top 10 の観点
 
@@ -419,16 +686,18 @@ SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同�
 
 | ID | 事項 | 決定 |
 | -- | ---- | ---- |
-| O1 | 共有の `public` のオブジェクトの OID の払い出し方（D4。共有カウンタのままでは、他テナントの `public` の DDL の有無・回数・従属物の数が欠番と進み幅から観測できる） | 既定で塞ぐ。払い出し方式（案 a: テナントのカウンタで払い出す、案 d: 作成時に乱数で引く）を I1 で比較して決める。案 c（共有のカウンタのまま許容）は `public` の DDL をサーバー管理経路に限る場合だけ。比較と採否は #3562 の U1〜U3 |
+| O1 | 共有の `public` のオブジェクトの OID の払い出し方（D4。共有カウンタのままでは、他テナントの `public` の DDL の有無・回数・従属物の数が欠番と進み幅から観測できる） | 既定で塞ぐ。払い出し方式（案 a: テナントのカウンタで払い出す、案 d: 作成時に乱数で引く）を I1 で比較して決める。案 c（共有のカウンタのまま許容）は `public` の DDL をサーバー管理経路に限る場合だけ。比較と採否は #3562 の U1〜U3（2026-12-13 の U1 の決定で K1〜K5 と採れる案が無い構成の扱いを確定。D4） |
 | O2 | ENUM・VECTOR 系の列の型を、現状の公告（`text`）に合わせるか、WIRE-13 を変えるか | 本書では確定しない。#3562 の U7 で決める |
 | O3 | `server_version=14.0` の公告を維持するか、17 系へ上げるか | 本書の範囲では維持し、層 B は公告する版数で確かめる。17 系への変更は全クライアントに影響するため別 Issue |
 | O4 | サイズ系関数を提供しない（psql の `\dt+`・`\l+` が動かない）ままでよいか | 当面は提供しない。テナントの行だけを数える測り方を設計できたら再検討する |
 | O5 | `pg_database` の 1 行の `datname` | 本書では確定しない。#3562 の U7 で決める |
 | O6 | 共有の定義の仮想所有者（自テナントの所有者行が無い `public` のオブジェクトの `relowner`）の OID と名前 | 組み込みの範囲の固定 OID と固定の予約名の NOLOGIN ロールを全テナントで同じに出す。その名前での作成は他テナントの状態に依らない固定の応答で拒否する |
-| O7 | 実装 Issue の分け方と、P 群（カタログ外の前提）を本ツリーに含めるか | §5 の表（I1〜I6・P1〜P8。決定の後の PR レビューで P9・P10 を加えた）のとおり。P 群は段 1 の前に置く。起票の時期はオーナーが判断する（起票済みのツリー #3343 との対応付けは #3562 の U8） |
+| O7 | 実装 Issue の分け方と、P 群（カタログ外の前提）を本ツリーに含めるか | §5 の表（I1〜I6・P1〜P8。決定の後の PR レビューで P9・P10 を加えた）のとおり。P 群は段 1 の前に置く。起票の時期はオーナーが判断する（起票済みのツリー #3343 との対応付けは #3562 の U8）（「P 群は段 1 の前に置く」は 2026-12-13 に U9 で §5 の前提の列まで緩めた。下の注記。U8 の決定は §5） |
 | O8 | 書き込みの文の元としてカタログを使うこと（CTAS・`INSERT ... SELECT`・`COPY (SELECT ...) TO`、`UPDATE`・`DELETE`・`MERGE` の読み側）を許すか | 初期はすべて `0A000`（D2）。需要が出たら、書き込み先が自テナントの行に限られ、カタログの内容で書き込みの成否が他テナントに依らないことを確かめてから文ごとに解禁する |
 | O9 | 層 B の対象に Npgsql・pgjdbc・Rails・Django・Prisma・SQLAlchemy を加えるか | 段ごとに必要なものだけ opt-in で加える。既存の 3 クライアントの基盤（[three-client-e2e-harness.md](three-client-e2e-harness.md)）を広げる |
-| O10 | 既存 DB にカタログと同名の利用者の表がある場合の扱い | 本書では確定しない。#3562 の U5 で決める |
+| O10 | 既存 DB にカタログと同名の利用者の表がある場合の扱い | 本書では確定しない。#3562 の U5 で決める（U5 で決定。D3） |
+
+O7 の「P 群は段 1 の前に置く」は、2026-12-13 の U9 の決定で §5 の前提の列まで緩めた（オーナーの承認の記録は [#3562 のコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676299204)。判断材料は [こちら](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676062855)）。前後関係は §5 の「P 群と段の前後関係」に書く。O7 の元の文言は履歴として残す。
 
 ## 8. 対象外
 
@@ -438,21 +707,28 @@ SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同�
 - NoSQL（HTTP）表層へのカタログの追加
 - §9 の未決事項（#3562 で扱う）
 
-## 9. 未決（I1 で比較・決定する）
+## 9. 未決と決定済みの事項
 
-本書では決めず、受け皿の #3562 で比較・決定する（オーナー判断、2026-11-21、#3342 のコメント）。決めたら本書に決定を追記するか、
-実装 Issue の受け入れ条件に移す。決まるまでは既定の拒否（O1・D2）のままにする。比較・決定の検討材料（本書の以前の版の
-D4 の払い出し方式の案・退けた代替案、D5〜D10、O2・O5・O10 の内容）は [#3562 のコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7068360472) にある。
+なお #3562 の U1・U3・U4・U5・U8・U9 は 2026-12-13 にオーナーが決定した（[判断材料](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676062855)・[採用](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7676299204)）。U2・U6・U7・U10 は未決で、推奨を既定とし着手時に確認する。
+比較・決定の検討材料（本書の以前の版の D4 の払い出し方式の案・退けた代替案、D5〜D10、O2・O5・O10 の内容）は [#3562 のコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7068360472) にある。
+未決の間は既定の拒否（O1・D2）のままにする。決めたら本書に決定を追記するか、実装 Issue の受け入れ条件に移す。
+
+### 未決
 
 | ID | 未決事項 |
 | -- | -------- |
-| U1 | 共有の `public` のオブジェクトの OID の払い出し方。案 a と案 d の比較と採否、比較の基準の確定、共有の範囲の枯渇の扱い、採れる案が無い構成の扱い、比較の検証の方法（O1） |
 | U2 | 案 d の、共有の台帳の履歴（生存行・墓標の蓄積量）による応答時間の差。時間差を制限する条件を採用条件に入れるか、満たせない構成で案 d をどう扱うかを #3562 で決める |
-| U3 | 復旧・昇格の後に払い出し済みの OID を再利用しない条件（R4）。払い出しの記録の、バックアップ・PITR・レプリカ昇格での引き継ぎと、保証できないときの扱い |
-| U4 | テナント・セッションの範囲の払い出し方式（台帳・鍵・先取り・既存 DB の移行・バックアップ等の経路での扱い） |
-| U5 | 未修飾の名前の解決（暗黙の `pg_catalog` の探索で打ち切る名前、利用者の表へのフォールスルー、未提供のカタログの未修飾参照の応答、カタログと同名の利用者の表がある既存 DB の扱い）。組み込み SCHEMA で修飾した未提供の参照が `0A000` になることは確定（D3） |
 | U6 | OID 別名の型の入出力・キャストと、種別ごとの名前解決・曖昧性・不在応答。自テナントの可視集合に閉じ、他テナントの名前を不在と同じ応答にすることは確定（D1） |
 | U7 | 列挙・逆引きのコスト、型 OID と WIRE-13 の整合と ENUM・VECTOR 系の列の型、件数の固定値、ロール権限による絞り込み、`pg_database.datname` と `current_database()` の値 |
-| U8 | 実装 Issue I1〜I6（§5）と、起票済みのツリー #3343（子 #3344〜#3348）の対応付け（分け方が違う） |
-| U9 | カタログ外の前提 P1〜P10（§3.4）の Issue 化と、段との前後関係（O7） |
 | U10 | [schema-tenant-namespace.md](schema-tenant-namespace.md) の D9 と D4 の手順 3 を本書へのポインタに改める（本書の承認後）。spec 側の追記は spec リポで扱う |
+
+### 決定済み（2026-12-13、#3562 のオーナー判断）
+
+| ID | 決定の要旨 | 記録先 |
+| -- | ---------- | ------ |
+| U1 | 比較の基準 K1〜K5 を確定。採れる案が無い構成ではカタログを有効にせず、起動時に警告する。案 a・d はどちらも採らず現状は採れる方式が無い（#4384。自動運転下の判断で、オーナーの確認待ち）。U2 は推奨 (i) を既定として適用 | D4 |
+| U3 | 復元・昇格をした DB は、運用者が新しい下限を与えるまで OID を払い出す DDL を拒否する（案 (iii)） | D4 |
+| U4 | 案 B（テナント先頭のキーの台帳・非トランザクションの払い出し）。先取りの媒体と幅は #4375 で決める | D4 |
+| U5 | 案 (ii)（カタログ名を予約し、暗黙の `pg_catalog` で打ち切り、未提供は `0A000`） | D3・§5 の I2 |
+| U8 | 案 Y（#3343 を残し、#3344 を I1 と OID 別名の型の親にする） | §5 |
+| U9 | 案 (i)（O7 の「段 1 の前」を前提の列まで緩める） | §5・§7 の O7 |

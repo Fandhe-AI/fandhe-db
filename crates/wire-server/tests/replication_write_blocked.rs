@@ -248,8 +248,10 @@ impl Primary {
         alice.exec("COMMIT");
         assert_eq!(
             self.current_lsn(),
+            // 起動時の OID の後付け（Issue #4380）が初期ロールへ払い出した時点で、テナントの先取りは済んでいる。
+            // そのため Tx の最初の writer 取得では先取りが走らず、COMMIT の 1 レコードだけが増える。
             before + 1,
-            "the fill is one change-log record"
+            "the fill is one commit record (the prefetch was done at startup)"
         );
         std::thread::sleep(Duration::from_millis(500));
         committed_at

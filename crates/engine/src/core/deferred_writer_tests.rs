@@ -407,6 +407,7 @@ fn implicit_txn_acquires_writer_once_at_begin_and_not_at_first_write() {
     assert_eq!(core.storage.write_txn_creations(), before);
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, &insert(5, "exp-insert"))
         .expect("first write");
+    // SCHEMA を持たないテナントの DML は OID の先取りの独立した commit を省くため、writer の取得 1 回だけ（Issue #4462）。
     assert_eq!(core.storage.write_txn_creations(), before + 1);
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "ROLLBACK")
         .expect("rollback");

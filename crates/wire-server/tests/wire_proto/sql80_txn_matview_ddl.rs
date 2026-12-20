@@ -1,7 +1,6 @@
 //! 明示・暗黙トランザクション内の `CREATE MATERIALIZED VIEW`（SQL-80・SQL-31・WIRE-16・TABLE-42 のポインタ、
 //! Issue #3555。設計記録: `docs/design/explicit-transaction.md`）を、生バイトの wire クライアント越しに検証する
-//! 結合テスト。コマンドタグ（`SELECT n`・`CREATE MATERIALIZED VIEW`）と、Tx 内の `REFRESH`・`DROP` の `0A000`
-//! （受け皿 #3703）、暗黙トランザクションの原子性（後続の文の失敗でメッセージ全体がロールバックされる）、
+//! 結合テスト。コマンドタグ（`SELECT n`・`CREATE MATERIALIZED VIEW`・`REFRESH MATERIALIZED VIEW`・`DROP MATERIALIZED VIEW`）、暗黙トランザクションの原子性（後続の文の失敗でメッセージ全体がロールバックされる）、
 //! 未対応の形の `0A000`（受け皿は #3533）を固定する。`sql80_txn_table_ddl.rs` と同じ流儀。
 
 use crate::common;
@@ -82,7 +81,6 @@ fn seed(stream: &mut std::net::TcpStream) {
 }
 
 /// psql 形（文末 `;`）の明示 Tx で、各文のコマンドタグが autocommit と同じで、COMMIT で確定する。
-// tracked: #3533, #3703
 #[test]
 fn psql_style_transaction_tags_and_commit() {
     let (core, _guard) = new_core();
@@ -98,7 +96,7 @@ fn psql_style_transaction_tags_and_commit() {
     expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
     assert_eq!(count_rows(&mut stream, "mv"), 1);
 
-    // 同じ Tx で 2 つ目の CREATE は未対応（DDL を積んだ後。受け皿 #3533）のため、別の Tx で作る。
+    // 別の Tx で `WITH NO DATA` を作る。
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(
         &mut stream,
@@ -108,22 +106,104 @@ fn psql_style_transaction_tags_and_commit() {
     );
     expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
 
-    // `REFRESH`・`DROP MATERIALIZED VIEW` は Tx 内では受理しない（`0A000` のまま。受け皿 #3703）。
-    for sql in [
+    // `REFRESH`・`DROP MATERIALIZED VIEW` も Tx 内で受理される（Issue #3703）。REFRESH は同じ Tx の INSERT を読み、
+    // COMMIT で内容が入れ替わる。
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (2, 'b') USING OPERATION_ID 'mv-psql-2';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
         "REFRESH MATERIALIZED VIEW mv;",
+        "REFRESH MATERIALIZED VIEW",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "mv"), 2);
+
+    // DROP は ROLLBACK で戻り（再度作成すると重複）、COMMIT で消える。
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
         "DROP MATERIALIZED VIEW mv_nd;",
-    ] {
-        expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
-        expect_error(&mut stream, sql, "0A000", b'E');
-        expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
-    }
-    // ROLLBACK では何も変わらない（再度作成すると重複）。
+        "DROP MATERIALIZED VIEW",
+        b'T',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     expect_error(
         &mut stream,
         "CREATE MATERIALIZED VIEW mv_nd AS SELECT body FROM t;",
         "42P07",
         b'I',
     );
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "DROP MATERIALIZED VIEW mv_nd;",
+        "DROP MATERIALIZED VIEW",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    expect_error(
+        &mut stream,
+        "SELECT body FROM mv_nd LIMIT 1;",
+        "42P01",
+        b'I',
+    );
+}
+
+/// 暗黙 Tx: `INSERT; REFRESH` は 1 メッセージで反映され、後続の文の失敗では REFRESH の内容も DROP した定義も戻る。
+#[test]
+fn implicit_transaction_refresh_and_drop_are_atomic() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    seed(&mut stream);
+    expect_tag(
+        &mut stream,
+        "CREATE MATERIALIZED VIEW mv AS SELECT body FROM t;",
+        "SELECT 1",
+        b'I',
+    );
+    send_simple_query(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (2, 'b') USING OPERATION_ID 'mv-imp-r1'; \
+         REFRESH MATERIALIZED VIEW mv; \
+         SELECT body FROM no_such_table LIMIT 1",
+    );
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(
+        read_command_complete(&mut stream),
+        "REFRESH MATERIALIZED VIEW"
+    );
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(count_rows(&mut stream, "mv"), 1);
+    assert_eq!(count_rows(&mut stream, "t"), 1);
+
+    send_simple_query(
+        &mut stream,
+        "DROP MATERIALIZED VIEW mv; SELECT body FROM no_such_table LIMIT 1",
+    );
+    assert_eq!(read_command_complete(&mut stream), "DROP MATERIALIZED VIEW");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(count_rows(&mut stream, "mv"), 1);
+
+    send_simple_query(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (2, 'b') USING OPERATION_ID 'mv-imp-r2'; \
+         REFRESH MATERIALIZED VIEW mv",
+    );
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(
+        read_command_complete(&mut stream),
+        "REFRESH MATERIALIZED VIEW"
+    );
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(count_rows(&mut stream, "mv"), 2);
 }
 
 /// ROLLBACK では作成した matview が残らない。
@@ -175,10 +255,11 @@ fn implicit_transaction_is_atomic() {
     assert_eq!(count_rows(&mut stream, "t"), 2);
 }
 
-/// 未対応の形（同じ Tx で表の DDL を積んだ後の CREATE）は `0A000` で、Tx は失敗状態になり ROLLBACK で戻る。
+/// 表の DDL を積んだ後の CREATE は受理され（Issue #4340）、COMMIT で確定し、ROLLBACK では何も残らない。
+/// 閉じたままの形（ポリシーの DDL の後。受け皿 #3533）は `0A000` で、Tx は失敗状態になり ROLLBACK で戻る。
 // tracked: #3533
 #[test]
-fn create_after_table_ddl_is_rejected_with_0a000() {
+fn create_after_table_ddl_is_accepted_and_policy_ddl_stays_closed() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
     seed(&mut stream);
@@ -189,15 +270,84 @@ fn create_after_table_ddl_is_rejected_with_0a000() {
         "CREATE TABLE",
         b'T',
     );
-    expect_error(
+    expect_tag(
         &mut stream,
         "CREATE MATERIALIZED VIEW mv AS SELECT body FROM t;",
+        "SELECT 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "mv"), 1);
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE side2 (note TEXT);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE MATERIALIZED VIEW mv2 AS SELECT body FROM t;",
+        "SELECT 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_error(&mut stream, "SELECT body FROM mv2 LIMIT 1;", "42P01", b'I');
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE POLICY p_all ON t USING (true);",
+        "CREATE POLICY",
+        b'T',
+    );
+    expect_error(
+        &mut stream,
+        "CREATE MATERIALIZED VIEW mv3 AS SELECT body FROM t;",
         "0A000",
         b'E',
     );
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
-    expect_error(&mut stream, "SELECT body FROM mv LIMIT 1;", "42P01", b'I');
+    expect_error(&mut stream, "SELECT body FROM mv3 LIMIT 1;", "42P01", b'I');
 }
+
+/// 暗黙 Tx: `CREATE TABLE; CREATE MATERIALIZED VIEW` は 1 メッセージで受理され（Issue #4340）、後続の文の失敗では
+/// 両方ロールバックされる。
+#[test]
+fn implicit_transaction_after_table_ddl_is_accepted_and_atomic() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    seed(&mut stream);
+    send_simple_query(
+        &mut stream,
+        "CREATE TABLE side (note TEXT); \
+         CREATE MATERIALIZED VIEW mv AS SELECT body FROM t;",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(count_rows(&mut stream, "mv"), 1);
+
+    send_simple_query(
+        &mut stream,
+        "CREATE TABLE side2 (note TEXT); \
+         CREATE MATERIALIZED VIEW mv2 AS SELECT body FROM t; \
+         SELECT body FROM no_such_table LIMIT 1",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_error(&mut stream, "SELECT body FROM mv2 LIMIT 1;", "42P01", b'I');
+    expect_error(
+        &mut stream,
+        "SELECT note FROM side2 LIMIT 1;",
+        "42P01",
+        b'I',
+    );
+}
+
 /// 実体化対象を tenant-a の 2 文脈（Public+Private・Public のみ）にした core（実行者が他文脈を包含する構成。
 /// 単一テナントの導出だけでは他文脈が無く、他文脈の印が立たない。Issue #3945）。
 fn new_core_with_public_context() -> (Arc<EngineCore>, temp_db::CleanupGuard) {

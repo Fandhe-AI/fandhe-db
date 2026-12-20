@@ -160,8 +160,6 @@ const OK_D: &str = "DML 2 [InTransaction] SELECT 1 [3,c,NULL]";
 const D_S: &str = "42501: permission denied for relation [Failed]";
 /// 拡張クエリの権限拒否（Bind の段で止まり、Tx は `InTransaction` のまま）。
 const D_E: &str = "42501: permission denied for relation [InTransaction]";
-/// ACL の対象の拡張クエリは DDL 済みの Tx で固定文言（基準より広く通らない）。
-const A0: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [InTransaction]";
 
 /// 期待表。`(主体, 拡張か, 基準, DDL を積んだ Tx)`。
 fn table(form: usize) -> Vec<(Who, bool, &'static str, &'static str)> {
@@ -180,7 +178,7 @@ fn table(form: usize) -> Vec<(Who, bool, &'static str, &'static str)> {
     }
     v.extend([
         (Who::Acl(Full), false, ok, ok),
-        (Who::Acl(Full), true, ok, A0),
+        (Who::Acl(Full), true, ok, ok),
     ]);
     // 権限が足りない主体は DDL の有無によらず同じ `42501`。別の動詞だけの付与は文に広がらず、確定済みの `REVOKE`
     // （一部・全部）の後に古い権限で通る経路も無い。
@@ -192,9 +190,8 @@ fn table(form: usize) -> Vec<(Who, bool, &'static str, &'static str)> {
 }
 
 /// 主体ごとの `BEGIN` → DDL（所有者）→ 結合 DML（主体）の結果表（2 形 × 簡易・拡張）。基準と DDL を積んだ Tx の両方を絶対値で
-/// 固定し、他テナント（bob・carol）の行の有無でも変わらない。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000` で、
-/// 基準より広く通らない（#3818・#3533 の残件）。
-// tracked: #3533
+/// 固定し、他テナント（bob・carol）の行の有無でも変わらない。ACL の対象の拡張クエリも基準と一致し、
+/// 基準より広く通らない（Issue #4343）。
 #[test]
 fn bound_role_matrix_for_joined_dml_after_ddl_is_pinned_per_principal_and_entry() {
     let mut diffs = Vec::new();
@@ -268,9 +265,8 @@ fn exact_verb_grant_suffices_for_the_joined_form() {
     }
 }
 
-/// 同じ Tx の中の `REVOKE`（DDL の後）は、主体の結合 DML に古い権限で通る経路を残さない。DDL 済みの Tx は guarded で固定文言の
-/// `0A000`、`REVOKE` を確定させた基準の世界は `42501`。どちらも拒否（SQLSTATE だけの過剰拒否。#3533 の残件）。
-// tracked: #3533
+/// 同じ Tx の中の `REVOKE`（DDL の後）は、主体の結合 DML に古い権限で通る経路を残さない。簡易・拡張とも
+/// `REVOKE` を確定させた基準の世界と同じ `42501`。
 #[test]
 fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
     for (form, (_, stmt)) in FORMS.iter().enumerate() {
@@ -317,17 +313,8 @@ fn revoke_in_the_same_tx_never_leaves_the_stale_privilege_usable() {
                 } else {
                     run(&w.core, "alice", &mut subject, &mut t, stmt)
                 };
-                assert_eq!(code(&r), "0A000", "f={form} ext={extended}: {}", shown(&r));
-                let want = if extended {
-                    "after DDL inside a transaction block"
-                } else {
-                    "after privilege, policy, role or trigger DDL"
-                };
-                assert!(
-                    shown(&r).contains(want),
-                    "f={form} ext={extended}: {}",
-                    shown(&r)
-                );
+                // ACL を共有 write txn で判定するため、`REVOKE` を反映して基準と同じ `42501`（Issue #4343・#4344）。
+                assert_eq!(code(&r), "42501", "f={form} ext={extended}: {}", shown(&r));
                 let _ = run(&w.core, "alice", &mut owner, &mut t, "ROLLBACK");
             }
         }

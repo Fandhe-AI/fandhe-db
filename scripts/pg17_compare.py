@@ -14,8 +14,11 @@ Describe の引数 OID と列名・型 OID だけで、エラー文言は出さ�
 - `P <stmt> <sql>` / `B <portal> <stmt> [params...]` / `D S|P <name>` / `E <portal> [maxrows]` /
   `C S|P <name>`: 拡張クエリのメッセージ。`S`（Sync）まで送らず溜め、応答は Sync で読んで出す。
   param の `\\N` は NULL。ファイル末尾に溜まりが残れば Sync を自動で足す。
+- `Q2 <sql>`: 2 本目の接続（別接続）で簡易クエリを流す。主接続の拡張命令は Sync しない。読み取り専用で使う
+  （書き込みが主接続の行ロックと衝突すると受信タイムアウトまで待つ）。直前の拡張命令の後に `H` が要る。
+  応答の行頭は `[2] `。`H`: Flush を送り、その時点で返る応答（送った拡張命令 1 通につき完了 1 つ）を読む。
 - `@pg` / `@fandhe`: 次の 1 行をそのターゲットだけで実行する（他方では飛ばす）。対象にできるのは `Q`・`Q!` だけ
-  （`S` と P/B/D/E/C は両側のシナリオ解析で拒否する）。片側だけの準備なので、その SQL・応答は比較用の記録
+  （`S`・`H`・`Q2` と P/B/D/E/C は両側のシナリオ解析で拒否する）。片側だけの準備なので、その SQL・応答は比較用の記録
   （標準出力）に出さず、`--diag` で指定した診断用ファイルにだけ書く。共通の拡張命令が Sync 待ちで溜まっている間は、
   Sync の位置がずれるため片側の `Q`・`Q!` も拒否する（`S` の後に置く）。
 
@@ -34,6 +37,8 @@ import sys
 
 MAX_MSG_LEN = 64 * 1024 * 1024
 RECV_TIMEOUT_SECS = 30
+# Flush の応答で拡張命令 1 通ごとに 1 つ返る完了メッセージ（P→1・B→2・C→3・E→C/I/s・D→T/n）
+FLUSH_DONE = frozenset((b"1", b"2", b"3", b"C", b"I", b"s", b"T", b"n"))
 
 
 class ProtocolError(Exception):
@@ -56,6 +61,7 @@ def parse_scenario(text, target):
     cmds = []
     only = None
     pending = False
+    unflushed = False
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -66,19 +72,26 @@ def parse_scenario(text, target):
             only = line[1:]
             continue
         head, _, rest = line.partition(" ")
-        if head not in ("Q", "Q!", "P", "B", "D", "E", "C", "S"):
+        if head not in ("Q", "Q!", "P", "B", "D", "E", "C", "S", "H", "Q2"):
             raise ScenarioError("line %d: unknown directive %r" % (lineno, head))
-        if head not in ("S", "E") and not rest.strip():
+        if head not in ("S", "E", "H") and not rest.strip():
             raise ScenarioError("line %d: directive %s needs arguments" % (lineno, head))
         if only is not None and head not in ("Q", "Q!"):
             raise ScenarioError("line %d: target directive applies to Q or Q! only, not %s" % (lineno, head))
         if only is not None and pending:
             # 片側の Q が溜まった共通バッチを Sync すると両側で Sync の位置がずれる。両ターゲットで同じく拒否する
             raise ScenarioError("line %d: one-sided %s while a common extended batch is pending" % (lineno, head))
-        if head in ("Q", "Q!", "S"):
+        if head == "Q2":
+            if unflushed:
+                raise ScenarioError("line %d: Q2 needs H after the last extended command" % lineno)
+        elif head in ("Q", "Q!", "S"):
             pending = False
+            unflushed = False
+        elif head == "H":
+            unflushed = False
         else:
             pending = True
+            unflushed = True
         keep = only is None or only == target
         one_sided = only is not None
         only = None
@@ -278,6 +291,52 @@ class Conn:
     def send(self, data):
         self.sock.sendall(data)
 
+    def render_msg(self, ty, p, quiet):
+        """Z 以外の 1 メッセージを検証して記録行（0 または 1 行）へ。未知の種別は ProtocolError（fail-closed）。
+
+        N・S・K は記録しないが形は検証する。quiet は行・列を出さないだけで、解析・検証は常に行う。"""
+        if ty == b"N":
+            parse_error_fields(p, "NoticeResponse")
+        elif ty == b"S":
+            check_parameter_status(p)
+        elif ty == b"K":
+            check_backend_key_data(p)
+        elif ty == b"T":
+            cols = parse_row_description(p)
+            if not quiet:
+                return ["COLS " + ",".join(cols)]
+        elif ty == b"D":
+            row = parse_data_row(p)
+            if not quiet:
+                return ["ROW " + "\t".join(escape_value(v) for v in row)]
+        elif ty == b"C":
+            return ["TAG " + parse_command_complete(p)]
+        elif ty == b"I":
+            expect_empty(p, "EmptyQueryResponse")
+            return ["TAG (empty)"]
+        elif ty == b"E":
+            return ["ERR " + error_sqlstate(p)]
+        elif ty == b"1":
+            expect_empty(p, "ParseComplete")
+            return ["PARSE_OK"]
+        elif ty == b"2":
+            expect_empty(p, "BindComplete")
+            return ["BIND_OK"]
+        elif ty == b"3":
+            expect_empty(p, "CloseComplete")
+            return ["CLOSE_OK"]
+        elif ty == b"n":
+            expect_empty(p, "NoData")
+            return ["NODATA"]
+        elif ty == b"s":
+            expect_empty(p, "PortalSuspended")
+            return ["SUSPENDED"]
+        elif ty == b"t":
+            return ["PARAMS " + ",".join(parse_param_description(p))]
+        else:
+            raise ProtocolError("unknown message type %r" % ty)
+        return []
+
     def collect_until_ready(self, quiet):
         """ReadyForQuery まで読み、記録行を返す。`quiet` は行・列を出さない（Q! 用）。"""
         lines = []
@@ -286,52 +345,24 @@ class Conn:
             if ty == b"Z":
                 lines.append("RFQ %s" % parse_ready_for_query(p))
                 return lines
-            # 受信した全メッセージ種別について、宣言された形と完全に一致しなければ ProtocolError（fail-closed）。
-            # NoticeResponse・ParameterStatus・BackendKeyData は記録しないが形は検証する
-            if ty == b"N":
-                parse_error_fields(p, "NoticeResponse")
-                continue
-            if ty == b"S":
-                check_parameter_status(p)
-                continue
-            if ty == b"K":
-                check_backend_key_data(p)
-                continue
-            # quiet でも解析・検証は常に行い（不正な応答で照合を通過させない）、記録への出力だけを省く
-            if ty == b"T":
-                cols = parse_row_description(p)
-                if not quiet:
-                    lines.append("COLS " + ",".join(cols))
-            elif ty == b"D":
-                row = parse_data_row(p)
-                if not quiet:
-                    lines.append("ROW " + "\t".join(escape_value(v) for v in row))
-            elif ty == b"C":
-                lines.append("TAG " + parse_command_complete(p))
-            elif ty == b"I":
-                expect_empty(p, "EmptyQueryResponse")
-                lines.append("TAG (empty)")
-            elif ty == b"E":
-                lines.append("ERR " + error_sqlstate(p))
-            elif ty == b"1":
-                expect_empty(p, "ParseComplete")
-                lines.append("PARSE_OK")
-            elif ty == b"2":
-                expect_empty(p, "BindComplete")
-                lines.append("BIND_OK")
-            elif ty == b"3":
-                expect_empty(p, "CloseComplete")
-                lines.append("CLOSE_OK")
-            elif ty == b"n":
-                expect_empty(p, "NoData")
-                lines.append("NODATA")
-            elif ty == b"s":
-                expect_empty(p, "PortalSuspended")
-                lines.append("SUSPENDED")
-            elif ty == b"t":
-                lines.append("PARAMS " + ",".join(parse_param_description(p)))
-            else:
-                raise ProtocolError("unknown message type %r" % ty)
+            lines.extend(self.render_msg(ty, p, quiet))
+
+    def collect_flushed(self, expected):
+        """Flush の応答を読む。拡張命令 1 通につき完了メッセージ 1 つ（`FLUSH_DONE`）を数え、`expected` 個で止まる。
+
+        戻り値は `(記録行, エラーで止まったか)`。ErrorResponse を受けたらサーバーは Sync まで読み捨てるため即停止する。
+        Z が来るのは想定外で ProtocolError。"""
+        lines = []
+        while expected > 0:
+            ty, p = self.read_msg()
+            if ty == b"Z":
+                raise ProtocolError("unexpected ReadyForQuery after Flush")
+            lines.extend(self.render_msg(ty, p, False))
+            if ty == b"E":
+                return lines, True
+            if ty in FLUSH_DONE:
+                expected -= 1
+        return lines, False
 
 
 def cstr(s):
@@ -373,18 +404,25 @@ def build_ext(cmd, args):
     raise ScenarioError("unsupported extended command %s" % cmd)
 
 
-def run(conn, cmds, out, diag=None):
-    """命令列を流して比較用の記録を out へ書く。片側のみの命令の記録は diag（None なら捨てる）へ書く。"""
+def run(conn, cmds, out, diag=None, aux_factory=None):
+    """命令列を流して比較用の記録を out へ書く。片側のみの命令の記録は diag（None なら捨てる）へ書く。
+
+    `aux_factory` は `Q2` 用の別接続を張る関数（最初の `Q2` で 1 回だけ呼ぶ）。"""
     pending = False
+    unread = 0  # 前回の読み取り後に送った、まだ応答を読んでいない拡張命令の数
+    errored = False  # 区間が ErrorResponse で止まった（Sync まで後続は読み捨てられる）
+    aux = None
     sink = diag if diag is not None else io.StringIO()
 
     def sync():
-        nonlocal pending
+        nonlocal pending, unread, errored
         conn.send(frame(b"S", b""))
         out.write("== SYNC\n")
         for ln in conn.collect_until_ready(False):
             out.write(ln + "\n")
         pending = False
+        unread = 0
+        errored = False
 
     for cmd, args, one_sided in cmds:
         dst = sink if one_sided else out
@@ -395,15 +433,36 @@ def run(conn, cmds, out, diag=None):
             conn.send(frame(b"Q", cstr(args)))
             for ln in conn.collect_until_ready(cmd == "Q!"):
                 dst.write(ln + "\n")
+        elif cmd == "Q2":
+            if aux is None:
+                if aux_factory is None:
+                    raise ScenarioError("Q2 needs a second connection")
+                aux = aux_factory()
+            out.write("-- Q2 %s\n" % args)
+            aux.send(frame(b"Q", cstr(args)))
+            for ln in aux.collect_until_ready(False):
+                out.write("[2] " + ln + "\n")
+        elif cmd == "H":
+            conn.send(frame(b"H", b""))
+            out.write("== FLUSH\n")
+            if not errored:
+                lines, errored = conn.collect_flushed(unread)
+                unread = 0
+                for ln in lines:
+                    out.write(ln + "\n")
         elif cmd == "S":
             sync()
         else:
             out.write("-- %s %s\n" % (cmd, args))
             conn.send(build_ext(cmd, args))
             pending = True
+            if not errored:
+                unread += 1
     if pending:
         sync()
     conn.send(frame(b"X", b""))
+    if aux is not None:
+        aux.send(frame(b"X", b""))
 
 
 def main(argv):
@@ -429,12 +488,15 @@ def main(argv):
     except (OSError, ProtocolError) as e:
         print("ERROR: connect: %s" % e, file=sys.stderr)
         return 2
+    def aux_factory():
+        return Conn(a.host, a.port, a.user, a.dbname, password)
+
     try:
         if a.diag:
             with open(a.diag, "w", encoding="utf-8") as diag:
-                run(conn, cmds, sys.stdout, diag)
+                run(conn, cmds, sys.stdout, diag, aux_factory)
         else:
-            run(conn, cmds, sys.stdout)
+            run(conn, cmds, sys.stdout, None, aux_factory)
     except ScenarioError as e:
         print("ERROR: scenario: %s" % e, file=sys.stderr)
         return 2

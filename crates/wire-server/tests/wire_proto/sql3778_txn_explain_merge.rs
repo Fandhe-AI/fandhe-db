@@ -228,10 +228,10 @@ fn three_tenants_do_not_leak_into_explain_merge() {
 const SUBQUERY_SOURCE: &str =
     "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE";
 
-// tracked: #3533
+// tracked: #4335
 #[test]
 fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
-    for form in ["subquery-source", "removed"] {
+    for form in ["removed"] {
         let mut observed = Vec::new();
         for with_others in [false, true] {
             let (core, _guard) = new_core(&format!("sql3778-rej-wire-{form}-{with_others}"));
@@ -245,14 +245,8 @@ fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
                     b'I',
                 );
             }
-            let (ddl, sql) = if form == "removed" {
-                (
-                    "ALTER TABLE t RENAME TO t_rn;ALTER TABLE t_rn RENAME TO t;",
-                    format!("EXPLAIN {M_DEL}"),
-                )
-            } else {
-                (ADD_EXTRA, format!("EXPLAIN {SUBQUERY_SOURCE}"))
-            };
+            let ddl = "ALTER TABLE t RENAME TO t_rn;ALTER TABLE t_rn RENAME TO t;";
+            let sql = format!("EXPLAIN {M_DEL}");
             let before = simple(&mut alice, READ_T);
             let mut seen = Vec::new();
             for extended_form in [false, true] {
@@ -283,30 +277,60 @@ fn remaining_merge_rejections_are_0a000_and_fail_the_tx() {
     }
 }
 
-// tracked: #3533
+/// 部分クエリ元の `EXPLAIN MERGE` は暗黙 Tx でも受理され、先行の DDL と一緒に確定する。
 #[test]
-fn implicit_transaction_rejected_merge_rolls_back_the_ddl() {
-    let (core, _guard) = new_core("sql3778-implicit-rej-wire");
+fn implicit_transaction_explain_merge_subquery_source_commits_with_the_ddl() {
+    let (core, _guard) = new_core("sql3778-implicit-sub-wire");
     let (mut alice, _bob, _carol) = connect_three(core);
     seed(&mut alice);
     send_simple_query(
         &mut alice,
         &format!("{ADD_EXTRA} EXPLAIN {SUBQUERY_SOURCE};"),
     );
-    // 0A000 の ErrorResponse で閉じる。
-    let mut kinds = String::new();
-    loop {
-        let (kind, body) = read_message(&mut alice);
-        kinds.push(kind as char);
-        if kind == b'E' {
-            assert_eq!(error_fields(&body).0, "0A000");
-        }
-        if kind == b'Z' {
-            assert_eq!(body.first().copied(), Some(b'I'));
-            break;
+    assert_eq!(read_command_complete(&mut alice), "ALTER TABLE");
+    let r = read_reply_from_row_description(&mut alice);
+    assert_eq!((r.tag.as_str(), r.status), ("EXPLAIN", b'I'));
+    assert!(r.has("source_kind: subquery"), "{:?}", r.rows);
+    assert_eq!(count_rows(&mut alice, "SELECT id, extra FROM t;"), 3);
+}
+
+/// psql の形（簡易クエリ）と拡張クエリで、ビュー元・ビュー対象・部分クエリ元の `EXPLAIN [ANALYZE] MERGE` が同じ応答になる。
+#[test]
+fn view_and_subquery_merge_forms_match_in_simple_and_extended() {
+    let (core, _guard) = new_core("sql3778-view-forms-wire");
+    let (mut alice, _bob, _carol) = connect_three(core);
+    seed(&mut alice);
+    expect_tag(
+        &mut alice,
+        "CREATE VIEW vw AS SELECT id, body FROM u;",
+        "CREATE VIEW",
+        b'I',
+    );
+    expect_tag(
+        &mut alice,
+        "CREATE VIEW vt AS SELECT id, n, body FROM t;",
+        "CREATE VIEW",
+        b'I',
+    );
+    let before = simple(&mut alice, READ_T);
+    expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut alice, ADD_EXTRA, "ALTER TABLE", b'T');
+    for body in [
+        "MERGE INTO t USING vw ON t.id = vw.id WHEN MATCHED THEN DELETE",
+        "MERGE INTO vt USING u ON vt.id = u.id WHEN MATCHED THEN DELETE",
+        SUBQUERY_SOURCE,
+    ] {
+        for prefix in ["EXPLAIN ", ANALYZE] {
+            let sql = format!("{prefix}{body}");
+            expect_tag(&mut alice, "SAVEPOINT s1;", "SAVEPOINT", b'T');
+            let s = simple(&mut alice, &sql);
+            expect_tag(&mut alice, "ROLLBACK TO s1;", "ROLLBACK", b'T');
+            let e = extended(&mut alice, &sql);
+            assert_eq!(s, e, "{sql}");
+            assert_eq!((e.tag.as_str(), e.status), ("EXPLAIN", b'T'), "{sql}");
+            expect_tag(&mut alice, "ROLLBACK TO s1;", "ROLLBACK", b'T');
         }
     }
-    // 先行の ALTER TABLE の CommandComplete は出るが、拒否で暗黙 Tx 全体が巻き戻る。
-    assert_eq!(kinds, "CEZ");
-    expect_error(&mut alice, "SELECT extra FROM t;", "42703", b'I');
+    expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(simple(&mut alice, READ_T), before);
 }

@@ -30,7 +30,7 @@ fn closed(text: &str) -> String {
 }
 
 /// `CREATE SCHEMA s` の後に閉じたままの形（SCHEMA 以外の DDL・権限系 DDL）。
-// tracked: #3533
+// tracked: #4339
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
@@ -92,7 +92,7 @@ fn the_rejection_text_does_not_depend_on_the_target() {
 }
 
 /// 閉じた形は拡張クエリでも同じ。Parse の段で拒否される形は Parse の失敗、通る形は Execute で固定文言になる。
-// tracked: #3533
+// tracked: #4339
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_stay_closed_for_the_extended_protocol() {
@@ -137,21 +137,26 @@ fn reshaped_in_either_order_stays_closed() {
     }
 }
 
-/// 保護対象 DDL（`guarded`）・名前を消す DDL（`removed`）との組み合わせは閉じたまま（SCHEMA の文言）。
-// tracked: #3533
+/// 名前を消す DDL（`removed`）との組み合わせは閉じたまま（SCHEMA の文言）。保護対象 DDL（`guarded`）との組み合わせは受理する（Issue #4345）。
+// tracked: #4335
 #[test]
-fn guarded_and_removed_combinations_stay_closed() {
-    let cases: &[(&str, &[&str])] = &[
-        ("guarded-before", &["CREATE ROLE rg", "CREATE SCHEMA s"]),
-        (
-            "removed-before",
-            &[
-                "CREATE TABLE u (id BIGINT PRIMARY KEY, w INTEGER)",
-                "ALTER TABLE u RENAME COLUMN w TO w2",
-                "CREATE SCHEMA s",
-            ],
-        ),
-    ];
+fn removed_combinations_stay_closed_and_guarded_ones_are_accepted() {
+    let got = run(
+        "sql3748-combo-g",
+        &["CREATE ROLE rg", "CREATE SCHEMA s"],
+        "SELECT id FROM t",
+        false,
+    );
+    assert!(got.starts_with("rows"), "{got}");
+    assert!(got.ends_with("[InTransaction]"), "{got}");
+    let cases: &[(&str, &[&str])] = &[(
+        "removed-before",
+        &[
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, w INTEGER)",
+            "ALTER TABLE u RENAME COLUMN w TO w2",
+            "CREATE SCHEMA s",
+        ],
+    )];
     for (name, prelude) in cases {
         let got = run("sql3748-combo", prelude, "SELECT id FROM t", false);
         assert_eq!(got, closed(SCHEMA_TEXT), "{name}");
@@ -186,22 +191,27 @@ fn schema_functions_inside_insert_select_match_the_autocommit_world() {
     }
 }
 
-/// `guarded`・`removed` と組み合わさった Tx では、新しい SCHEMA 配下の修飾名の解決に共有 write txn を使わない
+/// `removed` と組み合わさった Tx では、新しい SCHEMA 配下の修飾名の解決に共有 write txn を使わない
 /// （`42501` 等が出ない。固定文言の `0A000` か、確定済みカタログの `3F000` のどちらか）。
-// tracked: #3533
+/// `guarded` との組み合わせは write txn で解決し、空の SCHEMA の表は autocommit と同じ `42P01` になる（Issue #4345）。
+// tracked: #4335
 #[test]
-fn guarded_and_removed_do_not_expose_the_writer_to_qualified_names() {
-    let cases: &[(&str, &[&str])] = &[
-        ("guarded", &["CREATE ROLE rg", "CREATE SCHEMA s"]),
-        (
-            "removed",
-            &[
-                "CREATE TABLE u (id BIGINT PRIMARY KEY, w INTEGER)",
-                "ALTER TABLE u RENAME COLUMN w TO w2",
-                "CREATE SCHEMA s",
-            ],
-        ),
-    ];
+fn removed_does_not_expose_the_writer_to_qualified_names() {
+    let got = run(
+        "sql3748-qual-g",
+        &["CREATE ROLE rg", "CREATE SCHEMA s"],
+        "SELECT id FROM s.t",
+        false,
+    );
+    assert!(got.starts_with("42P01|undefined table: s.t"), "{got}");
+    let cases: &[(&str, &[&str])] = &[(
+        "removed",
+        &[
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, w INTEGER)",
+            "ALTER TABLE u RENAME COLUMN w TO w2",
+            "CREATE SCHEMA s",
+        ],
+    )];
     for (name, prelude) in cases {
         let got = run("sql3748-qual", prelude, "SELECT id FROM s.t", false);
         assert!(

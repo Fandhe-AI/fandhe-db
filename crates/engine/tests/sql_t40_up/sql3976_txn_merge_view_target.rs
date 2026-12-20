@@ -432,8 +432,8 @@ fn view_target_merge_does_not_cross_tenants() {
     assert_eq!(results[1], results[3]);
 }
 
-// 残す拒否: ビュー元・ビューや matview を読む部分クエリの元・EXPLAIN・DO ブロックは固定文言の `0A000` で、Tx は Failed になる。
-// tracked: #3533
+// 残す拒否: 両方ともビューの組・ビューや matview を読む部分クエリの元・それらの EXPLAIN・DO ブロックは固定文言の `0A000` で、Tx は Failed になる。
+// tracked: #3534
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_with_a_view_target() {
@@ -442,10 +442,9 @@ fn forms_that_stay_rejected_with_a_view_target() {
         "MERGE INTO mv USING u ON mv.id = u.id WHEN MATCHED THEN DELETE",
         "MERGE INTO v USING (SELECT id FROM w) AS q ON v.id = q.id WHEN MATCHED THEN DELETE",
         "MERGE INTO v USING (SELECT id FROM mv) AS q ON v.id = q.id WHEN MATCHED THEN DELETE",
-        "EXPLAIN MERGE INTO v USING u ON v.id = u.id WHEN MATCHED THEN DELETE",
-        "EXPLAIN ANALYZE MERGE INTO v USING u ON v.id = u.id WHEN MATCHED THEN DELETE",
-        "EXPLAIN (VERBOSE) MERGE INTO v USING u ON v.id = u.id WHEN MATCHED THEN DELETE",
-        "EXPLAIN (FORMAT JSON) MERGE INTO v USING u ON v.id = u.id WHEN MATCHED THEN DELETE",
+        "EXPLAIN MERGE INTO v USING w ON v.id = w.id WHEN MATCHED THEN DELETE",
+        "EXPLAIN ANALYZE MERGE INTO mv USING u ON mv.id = u.id WHEN MATCHED THEN DELETE",
+        "EXPLAIN (VERBOSE) MERGE INTO v USING w ON v.id = w.id WHEN MATCHED THEN DELETE",
         "DO $$ BEGIN MERGE INTO v USING u ON v.id = u.id WHEN MATCHED THEN DELETE; END $$",
     ];
     for sql in forms {

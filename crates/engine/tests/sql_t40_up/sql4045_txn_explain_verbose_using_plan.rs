@@ -320,8 +320,8 @@ fn verbose_writes_nothing() {
     assert_eq!(autocommit(&w, q), before);
 }
 
-/// `removed`・`schema_changed`・未結線の guarded（権限は Issue #4151 で受理に変わった）の Tx の VERBOSE は従来どおり固定文言の `0A000`（表名・列名を含まない）。
-// tracked: #3533
+/// `removed`・`schema_changed` の Tx の VERBOSE は従来どおり固定文言の `0A000`（表名・列名を含まない）。
+// tracked: #4335, #4338
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_stay_fixed_and_do_not_leak() {
@@ -334,13 +334,30 @@ fn remaining_rejections_stay_fixed_and_do_not_leak() {
     for ddl in [
         "ALTER TABLE other RENAME TO other_rn ;; ALTER TABLE other_rn RENAME TO other",
         "CREATE SCHEMA ss CREATE TABLE sst (k INTEGER)",
-        "CREATE ROLE rx ;; ALTER TABLE files ENABLE ROW LEVEL SECURITY",
     ] {
         let o = observe_one(&w, "alice", Entry::Simple, &mut s, &[ddl], &[], VERBOSE);
         assert!(o.starts_with("0A000"), "{ddl}: {o}");
         assert!(o.contains("[Failed]"), "{ddl}: {o}");
         assert!(!o.contains("files") && !o.contains("path"), "{ddl}: {o}");
     }
+}
+
+/// 結線済みの guarded の混在（ロールとポリシー）の Tx の VERBOSE は、同じ DDL を先に確定させた世界（オラクル）と一致する。
+#[test]
+fn guarded_mixture_matches_the_committed_ddl_oracle() {
+    let ddl = "CREATE ROLE rx ;; ALTER TABLE files ENABLE ROW LEVEL SECURITY";
+    let w = base("sql4045-gm");
+    let mut s = owner("alice");
+    let got = observe_one(&w, "alice", Entry::Simple, &mut s, &[ddl], &[], VERBOSE);
+    let wb = base("sql4045-gm-oracle");
+    let mut op = operator("alice");
+    for d in ddl.split(" ;; ") {
+        auto(&wb, "alice", &mut op, d);
+    }
+    let mut s = owner("alice");
+    let want = observe_one(&wb, "alice", Entry::Simple, &mut s, &[], &[], VERBOSE);
+    assert_eq!(got, want);
+    assert!(!got.contains("after privilege"), "{got}");
 }
 
 /// `(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` の `USING PLAN` は DDL の有無によらず構文の段で `0A000`。

@@ -601,7 +601,7 @@ fn delete_triggers_fire_like_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3533
+// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -629,7 +629,13 @@ fn forms_that_stay_rejected_after_ddl() {
             del,
             Some(SCHEMA_MSG),
         ),
-        ("guarded", &[], "CREATE ROLE rx", del, Some(GUARDED_MSG)),
+        (
+            "guarded-removed",
+            &[],
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t ;; CREATE ROLE rx",
+            del,
+            Some(GUARDED_MSG),
+        ),
         (
             "plpgsql-block",
             &[],

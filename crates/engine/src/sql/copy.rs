@@ -750,17 +750,6 @@ fn bind_copy_record(
             .into_iter()
             .map(crate::sql::parser::VolatileColumn::DeferredNull),
     );
-    // `DEFAULT nextval` の列は COPY では採番しない（TABLE-24・Issue #1690。fail-closed）。
-    if volatile_default_columns.iter().any(|c| {
-        matches!(
-            c,
-            crate::sql::parser::VolatileColumn::DefaultSequence(_)
-                | crate::sql::parser::VolatileColumn::Sequence(..)
-        )
-    }) {
-        return Err(crate::sql::parser::reject_sequence_call_literal());
-    }
-
     Ok(BoundInsert {
         table: table_name.to_string(),
         id,
@@ -849,7 +838,27 @@ fn bound_insert_byte_len(bound: &BoundInsert) -> Result<usize, SqlSurfaceError> 
             .checked_add(value_len)
             .ok_or_else(|| SqlSurfaceError::payload_too_large("COPY row byte size overflow"))?;
     }
+    // 採番の印の列は仮値 `Null` で運ばれるが、確定時は整数 1 値が入る。確定時の計上
+    // （`validate_insert_batch_byte_and_chunk_limits`）と同じく 8 バイトを上限側で加える。
+    for _ in bound
+        .volatile_default_columns
+        .iter()
+        .filter(|c| is_sequence_mark(c))
+    {
+        total = total
+            .checked_add(std::mem::size_of::<i64>())
+            .ok_or_else(|| SqlSurfaceError::payload_too_large("COPY row byte size overflow"))?;
+    }
     Ok(total)
+}
+
+/// 採番の印（`DEFAULT nextval`・`nextval` 呼び出し）か。
+fn is_sequence_mark(c: &crate::sql::parser::VolatileColumn) -> bool {
+    matches!(
+        c,
+        crate::sql::parser::VolatileColumn::DefaultSequence(_)
+            | crate::sql::parser::VolatileColumn::Sequence(..)
+    )
 }
 
 /// ヘッダ行（最初のレコード）を処理する。`HEADER true` は内容を見ずに破棄し、`HEADER MATCH` は
@@ -906,6 +915,9 @@ pub struct CopyInSession {
     /// commit の間が長い（wire I/O 待ち）ため、その間の REVOKE を commit で検出する。束縛済みかつ運用者
     /// 権限なしの主体だけ `Some`（それ以外は従来と同一）。
     privilege_recheck: Option<crate::sql::privilege_gate::write::RelationPrivilegeRecheck>,
+    /// 採番の ACL 主体（束縛ロール ID。`begin_copy` 時のセッションの `acl_checked_principal`。
+    /// セッションなしの確定入口が SEQUENCE の権限検査を `None` へ落とさないために [`CopyInBatch`] へ運ぶ）。
+    sequence_acl_role: Option<u64>,
 }
 
 /// COPY の 1 列分の種別（binary 形式の型変換を wire-server が選ぶための公開情報。
@@ -1168,7 +1180,15 @@ impl CopyInSession {
             // 呼び出し元（`EngineCore::begin_copy*`）が `RowSecurityScope` を束縛した区間で作る。
             row_security: crate::sql::policy_applicability::current_row_security(),
             privilege_recheck: None,
+            sequence_acl_role: None,
         })
+    }
+
+    /// 採番の ACL 主体を持たせる（`begin_copy_validated` が呼ぶ）。
+    #[must_use]
+    pub(crate) fn with_sequence_acl_role(mut self, role: Option<u64>) -> Self {
+        self.sequence_acl_role = role;
+        self
     }
 
     /// 1 回の COPY が受理できる行数の実効上限（`--max-insert-rows` と ④ の小さい方。1 以上）。
@@ -1297,6 +1317,7 @@ impl CopyInSession {
             temp,
             row_security,
             privilege_recheck,
+            sequence_acl_role,
             ..
         } = self;
         sink.deadline.check()?;
@@ -1323,6 +1344,7 @@ impl CopyInSession {
             row_security,
             privilege_recheck,
             deadline: sink.deadline,
+            sequence_acl_role,
         })
     }
 }
@@ -1350,9 +1372,18 @@ pub struct CopyInBatch {
     /// COPY 開始時点の文の期限（[`CopyInSession`] から引き継ぐ。Issue #1953）。commit 経路は
     /// これを `DeadlineScope` に入れて INSERT 行ループと書き込みロック待ちへ効かせる。
     pub(crate) deadline: crate::interrupt::StatementDeadline,
+    /// 採番の ACL 主体（[`CopyInSession`] から引き継ぐ）。
+    pub(crate) sequence_acl_role: Option<u64>,
 }
 
 impl CopyInBatch {
+    /// 確定時に採番が要る行を持つか（`id` 省略の移行済み表、または `DEFAULT nextval` の列の省略）。
+    pub(crate) fn has_sequence_marks(&self) -> bool {
+        self.bounds
+            .iter()
+            .any(|b| b.id_omitted || b.volatile_default_columns.iter().any(is_sequence_mark))
+    }
+
     pub fn table(&self) -> &str {
         &self.table
     }

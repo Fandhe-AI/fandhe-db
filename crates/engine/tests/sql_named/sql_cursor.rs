@@ -1665,35 +1665,42 @@ fn scroll_cursor_respects_tenant_boundary() {
     assert_eq!(seen[0].len(), 3);
 }
 
-/// `WITH HOLD` は `0A000` で拒否され、Tx は `Failed`（`ROLLBACK` 以外は `25P02`）。
-// tracked: #3340
+/// 既定の engine でも `WITH HOLD`（末尾 `;` 付き）は受理され、COMMIT の後も宣言時の行を FETCH できる。
 #[test]
-fn declare_with_hold_is_0a000_and_fails_transaction() {
+fn declare_with_hold_survives_commit_on_default_engine() {
     let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let caller = ctx("tenant-a");
+    seed_rows(&engine, &caller, 3);
     let mut session = SessionState::default();
     let mut txn = engine.new_session_transaction();
-    engine
-        .execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
-        .expect("begin");
-    let err = engine
-        .execute_sql_in_txn(
-            &caller,
-            &mut session,
-            &mut txn,
-            &format!("DECLARE c SCROLL CURSOR WITH HOLD FOR SELECT id FROM {TABLE} LIMIT 10;"),
-        )
-        .expect_err("WITH HOLD is unsupported");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
-    let err = engine
-        .execute_sql_in_txn(&caller, &mut session, &mut txn, "FETCH 1 FROM c")
-        .expect_err("failed txn");
-    assert_eq!(err.wire_code(), "25P02");
-    engine
-        .execute_sql_in_txn(&caller, &mut session, &mut txn, "ROLLBACK")
-        .expect("rollback");
+    macro_rules! go {
+        ($sql:expr) => {{
+            let sql: &str = $sql;
+            engine
+                .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        }};
+    }
+    go!("BEGIN");
+    go!(&format!(
+        "DECLARE c SCROLL CURSOR WITH HOLD FOR SELECT id FROM {TABLE} LIMIT 10;"
+    ));
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    go!("COMMIT");
+    assert_eq!(txn.status(), TransactionStatus::Idle);
+    let SqlOutcome::Fetch(result) = go!("FETCH ALL FROM c") else {
+        panic!("expected Fetch outcome");
+    };
+    assert_eq!(row_ids(&result), vec![1, 2, 3]);
+    go!(&format!(
+        "DECLARE d CURSOR WITH HOLD FOR SELECT id FROM {TABLE} LIMIT 10;"
+    ));
+    let SqlOutcome::Fetch(result) = go!("FETCH 1 FROM d") else {
+        panic!("expected Fetch outcome");
+    };
+    assert_eq!(row_ids(&result).len(), 1);
+    assert_eq!(txn.status(), TransactionStatus::Idle);
 }
 
 /// `BINARY` カーソルは `0A000`（意図した拒否。理由は設計記録）。
@@ -2425,7 +2432,7 @@ fn omitted_delimiter_matches_explicit_form_through_search_path_and_temp_routes()
 }
 
 /// 区切り語必須の拒否のエラー文言は main と同じ（Issue #3556）。簡易クエリ・拡張クエリ（Parse）の両方で、
-/// 区切り語を省いても受理されない形（引用付き識別子・余剰トークン）の文言が従来のまま。
+/// 区切り語を省いても受理されない形（`ALL` の名前・余剰トークン）の文言が従来のまま。
 #[test]
 fn rejected_forms_keep_main_error_messages_on_simple_and_extended_paths() {
     let (engine, path) = new_core();
@@ -2433,10 +2440,9 @@ fn rejected_forms_keep_main_error_messages_on_simple_and_extended_paths() {
     let caller = ctx("tenant-a");
     seed_rows(&engine, &caller, 2);
     let cases = [
-        (r#"FETCH "next" c"#, "expected FROM or IN"),
+        (r#"FETCH NEXT "all""#, "expected FROM or IN"),
         ("FETCH NEXT c d", "expected FROM or IN"),
-        (r#"FETCH FORWARD "c""#, "malformed FETCH statement"),
-        (r#"MOVE FORWARD "c""#, "malformed MOVE statement"),
+        (r#"MOVE FORWARD "all""#, "expected FROM or IN"),
     ];
     for (sql, want) in cases {
         let mut session = SessionState::default();

@@ -668,32 +668,48 @@ fn create_then_drop_schema_cascade_in_one_txn_leaves_nothing() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
-// tracked: #3703
+/// matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（Issue #3703）。COMMIT で SCHEMA・matview が消え、ROLLBACK では
+/// 元のまま。他テナントの同名 SCHEMA・matview には影響しない。
 #[test]
-fn drop_schema_cascade_with_a_materialized_view_is_rejected_and_drops_nothing() {
-    let (core, _g) = new_core("sql3554-drop-cascade-matview");
-    let mut session = ddl_session();
-    auto_ok(
-        &core,
-        "alice",
-        "CREATE SCHEMA app CREATE TABLE t1 (id BIGINT PRIMARY KEY)",
-    );
-    auto_ok(
-        &core,
-        "alice",
-        "CREATE MATERIALIZED VIEW app.mv AS SELECT id FROM app.t1",
-    );
-    let mut txn = core.new_session_transaction();
-    begin(&core, &mut session, &mut txn);
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "DROP SCHEMA app CASCADE"),
-        "0A000"
-    );
-    rollback(&core, &mut session, &mut txn);
-    auto_ok(&core, "alice", "SELECT id FROM app.t1");
-    auto_ok(&core, "alice", "SELECT id FROM app.mv");
-    // autocommit は従来どおり消せる。
-    auto_ok(&core, "alice", "DROP SCHEMA app CASCADE");
+fn drop_schema_cascade_with_a_materialized_view_commits_and_rolls_back() {
+    for finish_commit in [false, true] {
+        let (core, _g) = new_core("sql3554-drop-cascade-matview");
+        let mut session = ddl_session();
+        for t in ["alice", "bob"] {
+            auto_ok(
+                &core,
+                t,
+                "CREATE SCHEMA app CREATE TABLE t1 (id BIGINT PRIMARY KEY)",
+            );
+            auto_ok(
+                &core,
+                t,
+                &format!("INSERT INTO app.t1 (id) VALUES (1) USING OPERATION_ID 'op-mv-{t}'"),
+            );
+            auto_ok(
+                &core,
+                t,
+                "CREATE MATERIALIZED VIEW app.mv AS SELECT id FROM app.t1",
+            );
+        }
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, "DROP SCHEMA app CASCADE");
+        if finish_commit {
+            commit(&core, &mut session, &mut txn);
+            assert_eq!(auto_code(&core, "alice", "SELECT id FROM app.mv"), "3F000");
+            assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
+        } else {
+            rollback(&core, &mut session, &mut txn);
+            auto_ok(&core, "alice", "SELECT id FROM app.t1");
+            auto_ok(&core, "alice", "SELECT id FROM app.mv");
+        }
+        // 他テナントの SCHEMA・matview は常に元のまま。
+        auto_ok(&core, "bob", "SELECT id FROM app.t1");
+        auto_ok(&core, "bob", "SELECT id FROM app.mv");
+        // 後始末（掃除要求を含めて autocommit で消せる）。
+        auto_ok(&core, "bob", "DROP SCHEMA app CASCADE");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -916,7 +932,7 @@ fn set_default_nextval_after_restart_draws_from_the_restarted_position() {
     assert_eq!(column_n(&core), vec![1, 2, 1]);
 }
 
-// tracked: #3533
+// tracked: #4350
 #[test]
 fn view_replace_and_schema_with_elements_are_rejected_after_create_function_in_the_txn() {
     let (core, _g) = new_core("sql3554-after-function");

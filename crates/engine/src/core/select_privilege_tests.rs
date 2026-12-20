@@ -1484,7 +1484,7 @@ fn held_cursor_identity_handles_keyword_named_tables_outside_lateral_bodies() {
 /// 集計項目の `FILTER (WHERE ...)` 内の副問い合わせだけが読む表も、`WITH HOLD` カーソルの定義の指紋の依存先に入り、その表の
 /// 変更で指紋が変わる（ビュー直接。FILTER つきの集計ビューの上の matview は作成時に拒否される `42601`。直接書いた保存済みの
 /// matview 本文は privilege のテストで固定）。実行時（`resolve_aggregate_item_filters`）は FILTER 内の表を読むが、
-/// 作成・依存記録が使う構造検証の relations は辿らない（共有の経路は変えない）。
+/// 作成・依存記録が使う構造検証の relations にも同じ表が入る（Issue #3645。不在の表は作成時に `42P01`）。
 #[test]
 fn held_cursor_identity_follows_tables_read_only_inside_an_aggregate_filter() {
     let f = fx("selpriv-held-agg-filter");
@@ -1562,11 +1562,11 @@ fn held_cursor_identity_follows_an_unconditional_unique_index() {
 /// 集計項目の `FILTER` 内の副問い合わせは作成時に検証されないため、作成できても実行時（`execute_inner_query`）が
 /// `42601` で失敗する形がある。`WITH HOLD` カーソルの定義の指紋は、実行側と共有する純粋な判定
 /// （`sql::subquery::inner_statement_shape_accepted`。用途ごとに単一表の走査と、スカラー用途の集計だけを受理）が
-/// 受理した形だけを依存先（内側の表・ビュー・不在の名前を含む）まで列挙し、受理しない形は内部エラー（`CorruptSchema`）
+/// 受理した形だけを依存先（内側の表・ビュー）まで列挙し、受理しない形は内部エラー（`CorruptSchema`）
 /// にせず固定のエラー（`0A000`）で拒否する。形で決まる形では「実行時の SELECT が成功する ⇔ 指紋を作れる」が成り立つ。
 /// 内側の表の実在・相関参照・列の束縛と式の型・`SELECT *` の列数はカタログ依存で純粋な判定に含まれないため、その形
-/// （相関 `EXISTS`・不在の表・`SELECT *`・式の型の不一致。表の第 3 項が `true`）は SELECT が失敗しても指紋は作れる（依存先を多めに集めるだけで漏れにならない。SELECT のときは実行時のエラー
-/// 〔相関 `EXISTS` は `42601`、不在の表は `42P01`〕になる）。
+/// （相関 `EXISTS`・`SELECT *`・式の型の不一致。表の第 3 項が `true`）は SELECT が失敗しても指紋は作れる（依存先を多めに集めるだけで漏れにならない。SELECT のときは実行時のエラー
+/// 〔相関 `EXISTS` は `42601`〕になる）。
 // intentional: docs/design/sql-cursor-with-hold.md
 #[test]
 fn held_cursor_identity_handles_every_aggregate_filter_subquery_the_creation_path_accepts() {
@@ -1597,7 +1597,6 @@ fn held_cursor_identity_handles_every_aggregate_filter_subquery_the_creation_pat
             false,
         ),
         ("n IN (SELECT n FROM v_in)", Some(&["v_in"]), false),
-        ("n IN (SELECT n FROM nosuch)", Some(&["nosuch"]), true),
         ("n IN (SELECT count(*) FROM cz)", None, false),
         (
             "EXISTS (SELECT 1 FROM cz JOIN cy ON cz.n = cy.n)",

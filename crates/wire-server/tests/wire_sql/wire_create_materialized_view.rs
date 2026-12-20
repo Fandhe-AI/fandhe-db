@@ -257,9 +257,9 @@ const TX_CREATE_STATEMENTS: [&str; 6] = [
 
 /// 認証構成に別テナントが含まれる（3 テナント）場合、autocommit は従来どおり成功し、明示 Tx 内の CREATE は全形
 /// （`WITH NO DATA`・`IF NOT EXISTS`・存在する名前を含む）が固定の `42501` で拒否される（#3629 の判断。
-/// autocommit の扱いは #3632 で決める）。Tx 内の `REFRESH`・`DROP` は main と同じ `0A000`（受け皿 #3703）。
+/// autocommit は分離した実行境界のまま成功し、Tx 内の包含しない構成は `42501` に据え置く。実行境界の設計記録の 3.7 の決定）。Tx 内の `REFRESH`・`DROP` も同じ認可で固定の `42501`（#3703）。
 /// 拒否後は ROLLBACK でき、何も変わらない。
-// tracked: #3632, #3703
+// intentional: docs/design/matview-materialization-boundary.md
 #[test]
 fn wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transaction() {
     let (addr, _guard) = spawn("wire-mv-tx-cross");
@@ -281,7 +281,7 @@ fn wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transactio
         "DROP MATERIALIZED VIEW mv",
         "DROP MATERIALIZED VIEW IF EXISTS ghost",
     ] {
-        in_tx_expect(&mut alice, sql, Some("0A000"));
+        in_tx_expect(&mut alice, sql, Some("42501"));
     }
     // 何も変わっていない: `mv` は読め、`mv_new` は作られていない。
     let (ids, _) = read_ids(&mut alice, "SELECT id FROM mv LIMIT 10");
@@ -306,7 +306,7 @@ fn wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transactio
 /// 保持している間は、包含しない構成の CREATE でも `55P03` が先に返る（対象が存在してもしなくても同じ応答。
 /// `55P03` は writer の使用状況だけに依存する）。保持者がいなければ、同じ文が（対象の有無によらず）固定の
 /// `42501` になる。明示 Tx と違い、認可より先に writer を取る。時間は計測しない。
-// tracked: #3632
+// intentional: docs/design/matview-materialization-boundary.md
 #[test]
 fn wire_implicit_transaction_takes_the_writer_before_the_inclusion_rejection() {
     let (addr, _guard) = spawn("wire-mv-implicit-writer");

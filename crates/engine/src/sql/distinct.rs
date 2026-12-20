@@ -444,10 +444,24 @@ pub(crate) fn check_distinct_on_order_prefix(
         .map(|e| canonical_key(e, projection))
         .collect::<Result<Vec<_>, _>>()?;
     let sort_keys = canonical_sort_keys(projection, order_by, order_keys)?;
+    check_prefix_keys(&on_keys, &sort_keys)
+}
+
+/// 先頭一致の規則本体（キー型に依らない。式版 [`check_distinct_on_order_prefix`] と JOIN の束縛段が
+/// 共有し、第 2 の規則を持たない）。`sort_keys` の重複は先頭だけを数える（PostgreSQL と同じ）。
+pub(crate) fn check_prefix_keys<K: PartialEq>(
+    on_keys: &[K],
+    sort_keys: &[K],
+) -> Result<(), SqlSurfaceError> {
     let mismatch = SqlSurfaceError::DistinctOnOrderByMismatch;
-    let mut covered: Vec<&Expr> = Vec::new();
+    let mut covered: Vec<&K> = Vec::new();
+    let mut seen: Vec<&K> = Vec::new();
     let mut skipped = false;
-    for k in &sort_keys {
+    for k in sort_keys {
+        if seen.contains(&k) {
+            continue;
+        }
+        seen.push(k);
         if on_keys.contains(k) {
             if skipped {
                 return Err(mismatch);
@@ -457,7 +471,7 @@ pub(crate) fn check_distinct_on_order_prefix(
             skipped = true;
         }
     }
-    for k in &on_keys {
+    for k in on_keys {
         if !covered.contains(&k) {
             if skipped {
                 return Err(mismatch);
@@ -466,6 +480,43 @@ pub(crate) fn check_distinct_on_order_prefix(
         }
     }
     Ok(())
+}
+
+/// 実効ソートキー列の 1 要素（[`effective_order_plan`] の戻り）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectiveKey {
+    /// `ORDER BY` の `i` 番目のキー。
+    Sort(usize),
+    /// `ORDER BY` に無い `ON` の `j` 番目のキー（末尾へ `ASC` で足す）。
+    On(usize),
+}
+
+/// 実効ソートキー列と前置長（異なり ON キー数）を返す。`ORDER BY` の異なりキーを出現順に並べ、
+/// 無い ON キーを末尾へ足す。先頭一致の検証（[`check_prefix_keys`]）を通過済みの文が対象。
+pub(crate) fn effective_order_plan<K: PartialEq>(
+    on_keys: &[K],
+    sort_keys: &[K],
+) -> (Vec<EffectiveKey>, usize) {
+    let mut plan: Vec<EffectiveKey> = Vec::new();
+    let mut seen: Vec<&K> = Vec::new();
+    for (i, k) in sort_keys.iter().enumerate() {
+        if !seen.contains(&k) {
+            seen.push(k);
+            plan.push(EffectiveKey::Sort(i));
+        }
+    }
+    let mut on_unique: Vec<&K> = Vec::new();
+    for (j, k) in on_keys.iter().enumerate() {
+        if on_unique.contains(&k) {
+            continue;
+        }
+        on_unique.push(k);
+        if !seen.contains(&k) {
+            seen.push(k);
+            plan.push(EffectiveKey::On(j));
+        }
+    }
+    (plan, on_unique.len())
 }
 
 #[cfg(test)]
@@ -704,6 +755,33 @@ mod tests {
             first_unknown_column(&[id("nope")], &proj, &[sk("lang")], &[], &cols),
             Some("nope".to_string())
         );
+    }
+
+    #[test]
+    fn prefix_rule_is_key_type_agnostic() {
+        assert!(check_prefix_keys(&[1, 2], &[2, 1, 3]).is_ok());
+        assert!(check_prefix_keys(&[1], &[]).is_ok());
+        assert!(check_prefix_keys(&[1], &[1, 2, 1]).is_ok());
+        assert!(check_prefix_keys(&[1], &[2, 1]).is_err());
+        assert!(check_prefix_keys(&[1, 2], &[3, 1]).is_err());
+        assert!(check_prefix_keys(&[1, 2], &[1]).is_ok());
+        assert!(check_prefix_keys(&[1, 2], &[1, 3]).is_err());
+    }
+
+    #[test]
+    fn effective_order_appends_missing_on_keys() {
+        let (plan, k) = effective_order_plan(&[1, 2, 2], &[1, 9, 1]);
+        assert_eq!(k, 2);
+        assert_eq!(
+            plan,
+            vec![
+                EffectiveKey::Sort(0),
+                EffectiveKey::Sort(1),
+                EffectiveKey::On(1)
+            ]
+        );
+        let (plan, k) = effective_order_plan(&[7], &[]);
+        assert_eq!((plan, k), (vec![EffectiveKey::On(0)], 1));
     }
 
     #[test]

@@ -5,7 +5,8 @@
 # ファイル（scripts/pg17_compare/**/*.scn）を scripts/pg17_compare.py で流し、正規化した記録を
 # `diff` する。docker とイメージを要する手動専用ツールで、Make ターゲット・CI には載せない
 # （scripts/check_issue_closeout.sh と同じ位置づけ）。手順と結果は docs/design/explicit-transaction.md
-# の「PG17 との差」節に記録する。
+# の「PG17 との差」節に記録する（拡張クエリの Sync 区間は
+# docs/design/wire-extended-query-bind-execute-sync.md）。
 #
 # 使い方: scripts/pg17_compare.sh <シナリオファイルまたはディレクトリ>...
 # 環境変数: PG17_IMAGE（既定 postgres:17.11）、PG17_KEEP_OUT（記録の保存先ディレクトリ。任意）

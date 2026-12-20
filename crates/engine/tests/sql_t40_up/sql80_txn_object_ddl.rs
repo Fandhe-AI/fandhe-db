@@ -489,7 +489,6 @@ fn statements_after_a_schema_change_are_rejected_fail_closed() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
-// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {
@@ -512,6 +511,12 @@ fn security_and_table_ddl_after_a_schema_change_are_rejected_fail_closed() {
                 tx_ok(&core, &mut session, &mut txn, p);
             }
             tx_ok(&core, &mut session, &mut txn, "CREATE SCHEMA app");
+            // 空の SCHEMA の追加とロールの作成の混在では、`CREATE TABLE` は受理する（Issue #4345。結果は autocommit と同じ）。
+            if sql == CREATE_T {
+                tx_ok(&core, &mut session, &mut txn, sql);
+                rollback(&core, &mut session, &mut txn);
+                continue;
+            }
             assert_eq!(
                 tx_code(&core, &mut session, &mut txn, sql),
                 "0A000",
@@ -1814,10 +1819,9 @@ fn add_column_resolves_the_enum_created_in_the_same_txn_before_a_later_schema() 
     );
 }
 
-/// 組み込み型名の `ALTER COLUMN TYPE` と混在する文は、`ALTER COLUMN TYPE` を含む複数アクションが未対応なので
-/// `0A000`（autocommit と同じ）。`ADD COLUMN` の `mood` が確定済みの `s.mood` へ書き換わって `42501` になる
-/// ことはない（解決源を文単位でなく型名の位置ごとに選ぶ。Issue #3621）。
-// tracked: #3533
+/// 組み込み型名の `ALTER COLUMN TYPE` と混在する文も受理され、`ADD COLUMN` の `mood` は同じ Tx で作った
+/// `public.mood` へ解決される（確定済みの `s.mood` へ書き換わらない。解決源を文単位でなく型名の位置ごとに選ぶ。
+/// Issue #3621・#4370）。
 #[test]
 fn add_column_mixed_with_builtin_alter_type_is_not_rewritten_to_a_later_schema_type() {
     let (core, _g) = new_core("sql3621-mixed");
@@ -1839,14 +1843,73 @@ fn add_column_mixed_with_builtin_alter_type_is_not_rewritten_to_a_later_schema_t
         &mut txn,
         "CREATE TYPE public.mood AS ENUM ('b')",
     );
-    let e = tx(
+    tx_ok(
         &core,
         &mut session,
         &mut txn,
         "ALTER TABLE ta ADD COLUMN m mood, ALTER COLUMN v TYPE BIGINT",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO ta (id, m, v) VALUES (1, 'b', 5000000000) USING OPERATION_ID 'op-4370-p1'",
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO ta (id, m) VALUES (2, 'a') USING OPERATION_ID 'op-4370-p2'"
+        ),
+        "22P02"
+    );
+}
+
+/// 複数アクションの `ALTER COLUMN c TYPE <ENUM>` も、同じ Tx で作った型で解決される（単独形と同じ
+/// `42804`）。同じ Tx で `DROP` した型は `42704`（Issue #4370）。
+#[test]
+fn multi_action_alter_type_resolves_enum_from_the_same_txn() {
+    let (core, _g) = new_core("sql4370-enum");
+    let mut session = ddl_session();
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TABLE ta (id BIGINT PRIMARY KEY, c TEXT)",
     )
-    .expect_err("mixed");
-    assert_eq!(e.wire_code(), "0A000", "{e}");
+    .expect("create");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    let e = tx(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN x INT, ALTER COLUMN c TYPE mood",
+    )
+    .expect_err("text to enum");
+    assert_eq!(e.wire_code(), "42804", "{e}");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood2 AS ENUM ('b')",
+    );
+    tx_ok(&core, &mut session, &mut txn, "DROP TYPE public.mood2");
+    let e = tx(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN x INT, ALTER COLUMN c TYPE mood2",
+    )
+    .expect_err("dropped type");
+    assert_eq!(e.wire_code(), "42704", "{e}");
 }
 
 /// 拡張クエリ（Describe と Bind 前の再解決）でも ADD COLUMN は同じ Tx で作った `public.mood` を使う。

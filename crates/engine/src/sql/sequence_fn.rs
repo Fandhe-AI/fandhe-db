@@ -341,3 +341,171 @@ fn lastval(
     )?;
     Ok(result(f, value))
 }
+
+/// `nextval`／`currval` の文字列引数を relation キーへ正規化する（Issue #4211。TABLE-24・TABLE-27）。
+///
+/// - 未修飾: そのまま（search_path の解決は Parse 時のトークン書き換えが済ませている）
+/// - `public.<名>`: search_path を介さず public の `<名>`
+/// - 組み込み SCHEMA・`pg_temp` の修飾: SEQUENCE は存在しないため `42P01`（名前は書かれたとおり）
+/// - それ以外の修飾（解決器を通らなかったテナント SCHEMA 等）・引用付き: `0A000`（fail-closed）
+/// - 識別子規則違反: `42601`
+pub(crate) fn normalize_sequence_name(raw: &str) -> Result<String, SqlSurfaceError> {
+    if raw.contains('"') {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "schema-qualified or quoted sequence names are not supported",
+        ));
+    }
+    let invalid = || SqlSurfaceError::unsupported("invalid sequence name");
+    let Some((schema, rest)) = raw.split_once('.') else {
+        crate::catalog::validate_identifier(raw).map_err(|_| invalid())?;
+        return Ok(raw.to_string());
+    };
+    crate::catalog::validate_identifier(schema).map_err(|_| invalid())?;
+    crate::catalog::validate_identifier(rest).map_err(|_| invalid())?;
+    if schema.eq_ignore_ascii_case("public") {
+        return Ok(rest.to_string());
+    }
+    if schema.eq_ignore_ascii_case("pg_temp")
+        || crate::catalog::namespace::is_builtin_schema_name(schema)
+    {
+        return Err(SqlSurfaceError::undefined_table(raw));
+    }
+    Err(SqlSurfaceError::feature_not_supported(
+        "schema-qualified or quoted sequence names are not supported",
+    ))
+}
+
+/// 文字列引数の名前の形だけを検証する（解決・存在確認はしない。式位置の事前検証用）。引用付きは `0A000`、
+/// `.` で分けた各部が識別子規則に反するものは `42601`。SCHEMA の解決は実行セッションが行うため、
+/// 修飾の種別による拒否（`42P01`・`0A000`）は含めない。
+pub(crate) fn check_sequence_name_shape(raw: &str) -> Result<(), SqlSurfaceError> {
+    if raw.contains('"') {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "schema-qualified or quoted sequence names are not supported",
+        ));
+    }
+    let invalid = || SqlSurfaceError::unsupported("invalid sequence name");
+    match raw.split_once('.') {
+        None => crate::catalog::validate_identifier(raw).map_err(|_| invalid()),
+        Some((schema, rest)) => {
+            crate::catalog::validate_identifier(schema).map_err(|_| invalid())?;
+            crate::catalog::validate_identifier(rest).map_err(|_| invalid())
+        }
+    }
+}
+
+/// 名前引数を relation キーへ（内部キーは再検証だけ、文字列は [`normalize_sequence_name`]）。
+pub(crate) fn resolve_arg_name(
+    arg: &crate::sql::routine_fold::SequenceArgName,
+) -> Result<String, SqlSurfaceError> {
+    use crate::sql::routine_fold::SequenceArgName;
+    match arg {
+        SequenceArgName::Literal(s) => normalize_sequence_name(s),
+        SequenceArgName::Key(k) => {
+            crate::catalog::validate_relation_key(k)
+                .map_err(|_| SqlSurfaceError::unsupported("invalid sequence name"))?;
+            Ok(k.clone())
+        }
+    }
+}
+
+/// 事前検証: 名前の解決（不在 `42P01`・他種別 `42809`）→ 権限（`nextval` は USAGE か UPDATE、`currval` は
+/// USAGE か SELECT。`42501`）だけを確認する。値の消費・現在値の参照はしない（後続項目の拒否で先行項目の採番を進めない）。
+pub(crate) fn check_sequence_access<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    session: &SessionState,
+    tenant_id: &str,
+    func: crate::sql::allowlist::SequenceFunc,
+    name: &str,
+) -> Result<(), SqlSurfaceError> {
+    let map = |c| crate::sql::ddl::map_sequence_error(c, "sequence lookup failed");
+    let def = crate::catalog::sequence::resolve_sequence_in_src(src, name).map_err(map)?;
+    let needed = match func {
+        crate::sql::allowlist::SequenceFunc::Currval => {
+            crate::catalog::privilege::PRIV_USAGE | crate::catalog::privilege::PRIV_SELECT
+        }
+        _ => crate::catalog::privilege::PRIV_USAGE | crate::catalog::privilege::PRIV_UPDATE,
+    };
+    crate::sql::object_privilege::check_any_of(
+        crate::sql::schema_privilege::acl_checked_principal(session),
+        needed,
+        &|role| {
+            crate::catalog::privilege::sequence_privileges_in_txn(src, tenant_id, def.id, &[role])
+                .map_err(|e| crate::sql::ddl::map_sequence_error(e, "sequence lookup failed"))
+        },
+    )
+}
+
+/// 式位置の `nextval`（共有 write txn 上）。名前の解決・権限・採番・`currval` 記録は standalone と同じ。
+pub(crate) fn nextval_value(
+    storage: &Storage,
+    write_txn: &redb::WriteTransaction,
+    session: &SessionState,
+    tenant_id: &str,
+    name: &str,
+) -> Result<i64, SqlSurfaceError> {
+    let poisoned = std::cell::Cell::new(false);
+    let (id, value) = crate::catalog::sequence::nextval_in_txn(
+        storage.sequence_allocator(),
+        write_txn,
+        tenant_id,
+        name,
+        crate::sql::schema_privilege::acl_checked_principal(session),
+        admit_fn(session, tenant_id, true, &poisoned),
+    )
+    .map_err(|e| map_nextval_error(e, poisoned.get()))?;
+    record_nextval(session, storage, tenant_id, id, value)?;
+    Ok(value)
+}
+
+/// 式位置の `currval`（読み取り源 `src` 上。書き込みを要求しない）。解決（不在 `42P01`・他種別 `42809`）→
+/// 権限（USAGE か SELECT。`42501`）→ このセッションの現在値（未定義 `55000`）の順。戻りは (値, SEQUENCE の ID)。
+pub(crate) fn currval_value<R: crate::storage::read_source::ReadSource>(
+    storage: &Storage,
+    src: &R,
+    session: &SessionState,
+    tenant_id: &str,
+    name: &str,
+) -> Result<(i64, u64), SqlSurfaceError> {
+    let map = |c| crate::sql::ddl::map_sequence_error(c, "currval failed");
+    let def = crate::catalog::sequence::resolve_sequence_in_src(src, name).map_err(map)?;
+    crate::sql::object_privilege::check_any_of(
+        crate::sql::schema_privilege::acl_checked_principal(session),
+        crate::catalog::privilege::PRIV_USAGE | crate::catalog::privilege::PRIV_SELECT,
+        &|role| {
+            crate::catalog::privilege::sequence_privileges_in_txn(src, tenant_id, def.id, &[role])
+                .map_err(|e| crate::sql::ddl::map_sequence_error(e, "currval failed"))
+        },
+    )?;
+    let value = session
+        .sequences_handle()
+        .lock()
+        .map_err(|_| internal("sequence session state unavailable"))?
+        .currval(
+            tenant_id,
+            def.id,
+            storage.sequence_allocator().generation(def.id),
+        )
+        .ok_or(SqlSurfaceError::SequenceNotYetDefined)?;
+    Ok((value, def.id))
+}
+
+/// 書き込み済みの共有 write txn 上の `currval`。値の参照は [`currval_value`] と同じで、メモリ上の現在値を
+/// 同じ txn へ永続化する（INSERT の `currval` と同じ。値は戻さない）。
+pub(crate) fn currval_value_persisting(
+    storage: &Storage,
+    write_txn: &redb::WriteTransaction,
+    session: &SessionState,
+    tenant_id: &str,
+    name: &str,
+) -> Result<i64, SqlSurfaceError> {
+    let (value, id) = currval_value(storage, write_txn, session, tenant_id, name)?;
+    storage
+        .sequence_allocator()
+        .persist_current_in_txn(write_txn, tenant_id, id)
+        .map_err(|e| match e {
+            AllocError::Catalog(c) => crate::sql::ddl::map_sequence_error(c, "currval failed"),
+            _ => internal("sequence allocator unavailable"),
+        })?;
+    Ok(value)
+}

@@ -671,13 +671,11 @@ fn owner_equivalent_bound_role_extended_statement_after_ddl_is_accepted() {
     assert!(matches!(out, SqlOutcome::Insert(_)), "{out:?}");
 }
 
-/// ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）は、DDL 済みの Tx の拡張クエリを
-/// 固定文言の 0A000 で拒否する（fail-closed。ACL の判定が確定済みカタログを引くため。#3533 の残件。Issue #3818）。
+/// ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）も、DDL 済みの Tx の拡張クエリを受理する
+/// （Issue #4343。ACL は共有 write txn の選択点で判定し、結果は簡易クエリと同じ。網羅は `sql4343_acl_subject_extended_after_ddl`）。
 /// 所有者が DDL を積み、主体が同じ `SessionTransaction` で流す形はテスト上の形で、実接続では起きない（接続ごとに Tx が別）。
-/// 実接続で ACL の対象が DDL 済みの Tx に到達する形は `sql3818_acl_subject_ddl_reachability` が固定する。
 #[test]
-// tracked: #3533
-fn acl_subject_extended_statement_after_ddl_is_rejected() {
+fn acl_subject_extended_statement_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql3551-acl-subject");
     let c = ctx("alice");
     let mut op = session_for("alice");
@@ -704,7 +702,7 @@ fn acl_subject_extended_statement_after_ddl_is_rejected() {
         &mut txn,
         "CREATE TABLE tb (n INTEGER)",
     );
-    let err = ext(
+    let out = ext(
         &core,
         "alice",
         &mut subject,
@@ -712,12 +710,8 @@ fn acl_subject_extended_statement_after_ddl_is_rejected() {
         "SELECT n FROM tc",
         &[],
     )
-    .expect_err("ACL subject extended statement after DDL");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(
-        err.to_string(),
-        "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
-    );
+    .expect("ACL subject extended statement after DDL");
+    assert!(matches!(out, SqlOutcome::Query(_)), "{out:?}");
 }
 
 /// 分割実行の `25001` は、DDL 後の判定より先に返す（拡張クエリの Execute でも）。
@@ -986,10 +980,10 @@ fn extended_statements_reading_a_dropped_table_fail_with_42p01() {
 
 /// 一時表の経路の準備済み文は版を刻まないため、DDL 済みの Tx の Execute は再 Bind しても拒否される。
 /// 一時表の文が永続表も参照しうるので受理せず拒否したまま（fail-closed）。文言は実態（再 Bind では直らない）に合わせる。
-/// 意図的な拒否（Issue #3817。wire から到達する）。代替は簡易クエリで、同じ文が DDL 済みの Tx でも通ることを末尾で固定する。
+/// 未対応（受け皿 #4341。記録は Issue #3817。wire から到達する）。代替は簡易クエリで、同じ文が DDL 済みの Tx でも通ることを末尾で固定する。
 #[test]
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#3817 の実装記録」の (1)
+// tracked: #4341
+// 経緯: 「#3817 の実装記録」の (1)（#4328 で未対応へ改めた）
 fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
     let (core, _guard) = new_core("sql3551-temp-route");
     let mut session = session_for("alice");
@@ -1256,7 +1250,7 @@ fn parse_time_baseline_columns_do_not_outlive_a_rolled_back_definition() {
 /// DROP の後に同名の表を作り直した Tx（`recreated`。Issue #3784）の拡張クエリは、簡易クエリと同じく新しい表を読む。
 /// 種類の違う取り直し（表 → ビュー。`removed`）は両経路とも `0A000` で拒否する。
 #[test]
-// tracked: #3533
+// tracked: #4335
 fn extended_statement_after_drop_and_recreate_of_the_same_name_follows_simple_query() {
     let (core, _guard) = new_core("sql3551-recreate");
     let mut session = session_for("alice");
@@ -1874,7 +1868,7 @@ fn describe_of_join_and_union_mixes_altered_and_unchanged_tables() {
 /// 送ったときの受理・拒否（`wire_code`）が一致する（拡張クエリ経路が `EXPLAIN` の許可判定を緩めも締めもしない）。
 /// DROP の後（`dropped`。#3721 で受理）・`removed` の後も同じ。
 #[test]
-// tracked: #3533
+// tracked: #4335
 fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
     let setups: [&[&str]; 3] = [
         &["ALTER TABLE t ADD COLUMN extra TEXT"],

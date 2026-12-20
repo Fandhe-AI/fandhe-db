@@ -85,37 +85,3 @@ fn implicit_transaction_matches_oracle() {
         }
     }
 }
-
-/// 本文がマテリアライズドビューを指す形は、write txn の Describe に未結線のため固定文言の `0A000`（名前を含まない）。
-// tracked: #3533
-#[test]
-fn matview_body_is_rejected_with_fixed_message() {
-    let forms = [
-        "CREATE VIEW x (a, b) AS SELECT id, n FROM secretmv",
-        "CREATE VIEW x AS SELECT id, n FROM secretmv WHERE n > 0 WITH CHECK OPTION",
-        "CREATE OR REPLACE VIEW fresh AS SELECT id, n FROM secretmv",
-        // 列別名の過多・重複より matview の拒否が先に効き、`CREATE VIEW` と同じ `0A000` になる。
-        // 過多・重複は列を明示した本文だと構文段で拒否されるため、カタログから列を導出する `*` で作る。
-        "CREATE OR REPLACE VIEW fresh (a, b, c) AS SELECT * FROM secretmv",
-        "CREATE OR REPLACE VIEW fresh (n) AS SELECT * FROM secretmv",
-        "CREATE VIEW x (a, b, c) AS SELECT * FROM secretmv",
-        "CREATE VIEW x (n) AS SELECT * FROM secretmv",
-    ];
-    for form in forms {
-        for entry in [Entry::Simple, Entry::Ext] {
-            let (core, _g) = world("sql3826-mv", false);
-            auto_ok_as(
-                &core,
-                "alice",
-                "CREATE MATERIALIZED VIEW secretmv AS SELECT id, n FROM t",
-            );
-            let (mut session, mut txn) = begin_alice(&core);
-            crate::sql3746_common::tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
-            let r = run_stmt(&core, &mut session, &mut txn, entry, form, None);
-            let text = shown_tx(&r, &txn);
-            assert!(text.starts_with("0A000: "), "{entry:?} {form}: {text}");
-            assert!(text.contains("not supported"), "{text}");
-            assert!(!text.contains("secretmv"), "{text}");
-        }
-    }
-}

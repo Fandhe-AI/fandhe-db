@@ -101,29 +101,6 @@ fn chains_swaps_and_re_adds_match_the_committed_world() {
     assert_eq!(got, "ok SELECT 1 [7]");
 }
 
-/// 結線しない形は固定文言の `0A000` のまま（CTAS）。CTAS の文言は対象の有無で変わらない。
-/// tracked: #3533
-#[test]
-fn forms_that_stay_closed_after_rename_column() {
-    let w = Worlds::new("sql3783-closed", SETUP, &[]);
-    let core = &w.stacked;
-    let mut seen = Vec::new();
-    for q in [
-        "CREATE TABLE c AS SELECT id FROM t",
-        "CREATE TABLE c AS SELECT id FROM nosuch",
-    ] {
-        let mut who = owner_session();
-        let mut t = core.new_session_transaction();
-        step_ok(core, &mut who, &mut t, "BEGIN");
-        step_ok(core, &mut who, &mut t, RENAME);
-        let r = tag(&tx(core, "alice", &mut who, &mut t, q));
-        assert!(r.starts_with("0A000"), "{q}: {r}");
-        seen.push(r);
-        let _ = tx(core, "alice", &mut who, &mut t, "ROLLBACK");
-    }
-    assert_eq!(seen[0], seen[1]);
-}
-
 /// 巻き戻し: DDL 前の `SAVEPOINT` への `ROLLBACK TO` で旧列名へ戻り、`ROLLBACK` の後も残らない。
 #[test]
 fn rollback_restores_the_old_column_name() {

@@ -81,7 +81,7 @@ fn accepted_view_reads_match_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3533
+// tracked: #3534
 #[test]
 fn closed_view_forms_stay_fixed_in_every_entry() {
     for (i, ddl) in DDLS.iter().enumerate() {

@@ -340,7 +340,7 @@ fn pin(a: &Sweep, calibration: (u32, u32)) {
 #[test]
 fn public_table_rename_cancel_sweep() {
     let a = check(&TABLE);
-    pin(&a, (160, 15));
+    pin(&a, (167, 15));
 }
 
 #[test]

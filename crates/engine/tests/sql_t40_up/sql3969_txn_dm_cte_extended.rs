@@ -653,7 +653,7 @@ fn portal_direct_execute_after_ddl() {
 }
 
 // 拡張クエリでも残る拒否の形は固定文言の `0A000` で、列を公告せず、書き込みも起きない（Parse が先に拒否してもよい）。
-// tracked: #3533
+// tracked: #4335
 #[test]
 fn extended_forms_that_stay_rejected_after_ddl() {
     let dm = "WITH d AS (DELETE FROM t WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d LIMIT 10";
@@ -680,13 +680,12 @@ fn extended_forms_that_stay_rejected_after_ddl() {
             dm,
             Some(SCHEMA_MSG),
         ),
-        ("guarded", &[], "CREATE ROLE rx", dm, Some(GUARDED_MSG)),
         (
-            "view-main",
-            &["CREATE VIEW v AS SELECT id, body FROM u"],
-            ADD_EXTRA,
-            "WITH d AS (DELETE FROM t WHERE id >= 1 AND id <= 1) SELECT id, body FROM v LIMIT 10",
-            None,
+            "guarded-removed",
+            &[],
+            "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t ;; CREATE ROLE rx",
+            dm,
+            Some(GUARDED_MSG),
         ),
     ];
     for (label, setup, ddl, sql, message) in cases {

@@ -105,6 +105,9 @@ pub(crate) fn is_excluded_table(name: &str) -> bool {
         // 復元の世代番号の表は復元の完了点の保守 commit だけが書く。記録・再生の対象にせず、
         // 増分・PITR のレコードから書き換え・削除させない（RECOVER-17・Issue #2448）。
         || name == super::restore_generation::RESTORE_GENERATION_TABLE_NAME
+        // OID の払い出しの印と下限の表も同じ。適用が印を消すと fail-open になる（Issue #4382）。
+        // 下限の値だけは別表 `oid_floor_carried` で運ぶ（Issue #4460）。
+        || name == crate::catalog::oid_floor::OID_FLOOR_STATE_NAME
 }
 
 // ---------------------------------------------------------------------------

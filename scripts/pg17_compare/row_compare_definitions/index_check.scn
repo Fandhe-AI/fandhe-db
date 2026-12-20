@@ -1,0 +1,28 @@
+# 部分索引・CHECK の行値比較（Issue #4365）。
+Q CREATE TABLE t (id int PRIMARY KEY, a int, b int, s text)
+Q INSERT INTO t VALUES (1, 1, 1, 'x'), (2, 3, 5, 'x'), (3, 3, NULL, 'x')
+Q CREATE INDEX i1 ON t (a) WHERE (a, b) < (3, 5)
+Q CREATE UNIQUE INDEX u1 ON t (s) WHERE (a, b) = (9, 9)
+Q SELECT id FROM t WHERE (a, b) < (3, 5) ORDER BY id
+Q INSERT INTO t VALUES (4, 9, 9, 'u')
+Q INSERT INTO t VALUES (5, 9, 9, 'u')
+Q INSERT INTO t VALUES (6, 1, 1, 'u')
+Q CREATE INDEX i2 ON t (a) WHERE (a, b) < (SELECT 3, 5)
+# CHECK（CREATE TABLE の列・表制約と ADD CONSTRAINT）。
+Q CREATE TABLE c (id int PRIMARY KEY, a int, b int, CHECK ((a, b) < (3, 5)))
+Q INSERT INTO c VALUES (1, 1, 1)
+Q INSERT INTO c VALUES (2, 2, NULL)
+Q INSERT INTO c VALUES (3, NULL, NULL)
+Q INSERT INTO c VALUES (4, 3, 5)
+Q INSERT INTO c VALUES (5, 4, 0)
+Q CREATE TABLE d (id int PRIMARY KEY, a int, b int)
+Q INSERT INTO d VALUES (1, 3, 5)
+Q ALTER TABLE d ADD CONSTRAINT k CHECK ((a, b) < (3, 5))
+Q ALTER TABLE d ADD CONSTRAINT k2 CHECK ((a, b) <> (3, 5))
+Q CREATE TABLE e (id int PRIMARY KEY, a int, b int, CHECK ((a, b) IN ((1, 1), (2, 2))))
+Q INSERT INTO e VALUES (1, 1, 1)
+Q INSERT INTO e VALUES (2, 1, 2)
+Q ALTER TABLE e ADD CONSTRAINT k3 CHECK ((a, b) < (a + 1, b))
+# 受理されない形。
+Q ALTER TABLE e ADD CONSTRAINT k4 CHECK (ROW(a, b) < ROW(3, 5))
+Q ALTER TABLE e ADD CONSTRAINT k5 CHECK ((a, b) < (3, 5, 6))

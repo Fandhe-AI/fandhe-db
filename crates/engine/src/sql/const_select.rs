@@ -24,7 +24,7 @@ use crate::sql::allowlist::{
     SqlSurfaceError, ValidatedConstSelect,
 };
 use crate::sql::exec::{scalar_cell_for, Cell, ColumnMeta, QueryResult, ResultRow};
-use crate::sql::routine_fold::{FoldMode, Folder, RoutineInvoker};
+use crate::sql::routine_fold::{FoldMode, Folder, RoutineInvoker, SequenceInvoker};
 use crate::sql::udf_call::{
     bind_const_expr, bind_const_projection_expr, bind_projection_expr, classify_integer_literal,
     eval, eval_with_scalars, into_owned_vector, BoundExpr, Expr, ExprType, ExprValue, NumericKind,
@@ -111,7 +111,7 @@ impl BoundConstSelect {
 
 /// 列参照・集計関数を含む式を拒否する（`Expr` の全 variant を網羅し、将来 variant が
 /// 増えたらコンパイルエラーで検査漏れに気付けるようにする）。
-fn reject_non_constant(expr: &Expr) -> Result<(), SqlSurfaceError> {
+pub(crate) fn reject_non_constant(expr: &Expr) -> Result<(), SqlSurfaceError> {
     reject_non_constant_with(expr, false)
 }
 
@@ -171,7 +171,16 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
             // `current_schemas(true|false)` の真偽リテラル（`Ident` として解析される）は列参照ではない
             // （TABLE-27 (7)・Issue #1718）。束縛段（`udf_call::schema_fn_bool_arg`）が定数として読む。
             let is_schema_fn = name.eq_ignore_ascii_case("current_schemas");
+            // `nextval`／`currval` の名前引数は、解決器が置いた内部キー（`#` 始まりの識別子）を通す（Issue #4211）。
+            // `#` 始まりの識別子は保存済み本文の再読込以外で字句解析器が生成しないため、利用者入力は到達しない。
+            let is_sequence_fn =
+                name.eq_ignore_ascii_case("nextval") || name.eq_ignore_ascii_case("currval");
             args.iter().try_for_each(|a| match a {
+                Expr::Ident(n)
+                    if is_sequence_fn && (n.starts_with('#') || n.eq_ignore_ascii_case("null")) =>
+                {
+                    Ok(())
+                }
                 Expr::Ident(n)
                     if is_schema_fn
                         && (n.eq_ignore_ascii_case("true")
@@ -857,9 +866,27 @@ pub fn run(
 /// 検証済みの文がセッションのルーチン（`LANGUAGE sql|plpgsql`）を呼ぶか（Issue #2218）。core の実行経路
 /// （暗黙 Tx への振り分け・Tx 上の実行）が使う判定で、ルーチンが 1 件も無ければ式木を走査しない。
 pub(crate) fn calls_routine(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> bool {
-    if !registry.has_routines() {
-        return false;
-    }
+    let (routine, sequence, _) = detect_calls(validated, registry);
+    routine || sequence
+}
+
+/// 呼び出しが `nextval`／`currval` だけ（ルーチンを含まない）か（Issue #4211。DDL を積んだ Tx の受理判定用）。
+pub(crate) fn calls_sequence_only(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
+) -> bool {
+    let (routine, sequence, _) = detect_calls(validated, registry);
+    sequence && !routine
+}
+
+/// 呼び出しに `nextval`（採番する側）を含むか。`currval` だけの文は偽（Issue #4211）。PL/pgSQL 本体が
+/// 式位置の採番を書き込みとして台帳必須のゲートへ通す判定に使う（`core::plpgsql_host`）。
+pub(crate) fn calls_nextval(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> bool {
+    detect_calls(validated, registry).2
+}
+
+/// 式木を走査して（ルーチンの呼び出しがあるか, `nextval`／`currval` の呼び出しがあるか, `nextval` の呼び出しがあるか）を返す。
+fn detect_calls(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> (bool, bool, bool) {
     let mut f = Folder::new(registry, FoldMode::Detect);
     let mut scan = |e: &Expr| {
         // `Detect` は式木を変えず、拒否もしない。
@@ -888,20 +915,21 @@ pub(crate) fn calls_routine(validated: &ValidatedConstSelect, registry: &UdfRegi
             }
         }
     }
-    f.found()
+    (f.found(), f.found_sequence(), f.found_nextval())
 }
 
-/// 集計・`HAVING`・`LIMIT`／`OFFSET` を伴う文の中のルーチン呼び出しを拒否する（PostgreSQL が評価しない
-/// 位置で副作用を起こさないための保守的な制限。`0A000`）。
+/// 集計・`HAVING` を伴う文の中の呼び出しと、`LIMIT`／`OFFSET` を伴う文の中のルーチン呼び出しを拒否する
+/// （PostgreSQL が評価しない位置で副作用を起こさないための保守的な制限。`0A000`）。
+/// `nextval`／`currval` だけなら `LIMIT`／`OFFSET` は通す（評価位置は PG と同じ 1 行・`LIMIT 0` は 0 消費）。
 fn reject_unsupported_routine_context(
     validated: &ValidatedConstSelect,
     registry: &UdfRegistry,
 ) -> Result<(), SqlSurfaceError> {
-    let has_aggregate_or_limit = validated.having().is_some()
-        || validated.limit().is_some()
-        || validated.offset().is_some()
-        || validated.items().iter().any(|i| i.aggregate().is_some());
-    if has_aggregate_or_limit && calls_routine(validated, registry) {
+    let has_aggregate =
+        validated.having().is_some() || validated.items().iter().any(|i| i.aggregate().is_some());
+    let has_limit = validated.limit().is_some() || validated.offset().is_some();
+    let (routine, sequence, _) = detect_calls(validated, registry);
+    if (has_aggregate && (routine || sequence)) || (has_limit && routine) {
         return Err(SqlSurfaceError::feature_not_supported(
             "calling a LANGUAGE sql or plpgsql function together with aggregates, HAVING, LIMIT or OFFSET is not supported",
         ));
@@ -916,7 +944,28 @@ fn fold_and_bind(
     registry: &UdfRegistry,
     mode: FoldMode<'_>,
 ) -> Result<BoundConstSelect, SqlSurfaceError> {
+    fold_and_bind_with(validated, registry, mode, false)
+}
+
+/// [`fold_and_bind`] の本体。`preflighted` が真なら `Run` の事前検証を省く（呼び出し側が
+/// [`preflight_sequences`] を済ませている行ごとの実行用）。
+fn fold_and_bind_with(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
+    mut mode: FoldMode<'_>,
+    preflighted: bool,
+) -> Result<BoundConstSelect, SqlSurfaceError> {
     reject_unsupported_routine_context(validated, registry)?;
+    // `WHERE` の中の `nextval`／`currval` は受理しない（投影以外の位置は `0A000`。採番前に全段で拒否する）。
+    if let Some(ConstSelectCondition::Expr(e)) = validated.where_clause() {
+        let mut f = Folder::new(registry, FoldMode::Detect);
+        let _ = f.fold(e, false);
+        if f.found_sequence() {
+            return Err(SqlSurfaceError::unsupported(
+                "nextval and currval are supported only in the select list",
+            ));
+        }
+    }
     // 列参照・集計の禁止検査は畳み込み（評価）より前に済ませる（引数の列参照を評価前に `42703` にする）。
     validated
         .items()
@@ -930,6 +979,14 @@ fn fold_and_bind(
         })?;
     if let Some(ConstSelectCondition::Expr(e)) = validated.where_clause() {
         reject_non_constant(e)?;
+    }
+    // 実行（`Run`）の前に式全体の受理可否を畳み込みだけで検証し、拒否する形が 1 つでもあれば
+    // 何も採番・起動せずに拒否する（非トランザクションの採番を拒否された文で進めない）。
+    if let (FoldMode::Run(invoker), false) = (&mut mode, preflighted) {
+        // 呼び出しを型付き NULL に置換した式全体を束縛まで済ませ、未定義関数・型不一致も採番前に拒否する。
+        // SEQUENCE の名前の解決（不在・種別・修飾 SCHEMA）も同じ段で確認し、後続項目の拒否で先行項目の
+        // 採番だけが進まないようにする。
+        fold_and_bind(validated, registry, FoldMode::Preflight(&mut **invoker))?;
     }
     let mut folder = Folder::new(registry, mode);
     let where_expr = match validated.where_clause() {
@@ -967,6 +1024,14 @@ fn fold_and_bind(
     } else if let Some(ConstSelectCondition::Bool(false) | ConstSelectCondition::Null) =
         validated.where_clause()
     {
+        folder.set_active(false);
+    }
+    // `LIMIT 0`（負値は実行段が拒否）なら出力行が無いので投影の呼び出しを起動しない。
+    if validated.limit().is_some_and(|l| l <= 0) {
+        folder.set_active(false);
+    }
+    // 負の `OFFSET` も実行段が 22000 で拒否するため、採番を起動しない。
+    if validated.offset().is_some_and(|o| o < 0) {
         folder.set_active(false);
     }
     let mut items = Vec::with_capacity(validated.items().len());
@@ -1008,4 +1073,33 @@ pub(crate) fn run_with_routines(
     }
     let bound = fold_and_bind(validated, registry, FoldMode::Run(invoker))?;
     execute(&bound)
+}
+
+/// `FROM` つき `SELECT` から抜き出した採番項目の事前検証（`sql::sequence_scan`）。名前の形・解決・権限を
+/// 全項目で 1 回だけ確認し、値は消費しない。戻り値の列メタは採番項目の結果列。
+pub(crate) fn preflight_sequences(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
+    invoker: &mut dyn SequenceInvoker,
+) -> Result<BoundConstSelect, SqlSurfaceError> {
+    fold_and_bind(validated, registry, FoldMode::Preflight(invoker))
+}
+
+/// 採番項目 1 行分を起動して評価し、セルを返す。
+/// - 前提: 同じ `validated` で [`preflight_sequences`] が成功済み（解決・権限の再検証を省く）
+/// - エラー: 採番の失敗（`2200H` 等）。払い出し済みの値は戻らない
+pub(crate) fn run_sequence_row(
+    validated: &ValidatedConstSelect,
+    registry: &UdfRegistry,
+    invoker: &mut dyn RoutineInvoker,
+) -> Result<Vec<Cell>, SqlSurfaceError> {
+    let bound = fold_and_bind_with(validated, registry, FoldMode::Run(invoker), true)?;
+    let mut result = execute(&bound)?;
+    result
+        .rows
+        .pop()
+        .map(|r| r.cells)
+        .ok_or_else(|| SqlSurfaceError::Internal {
+            detail: "sequence row produced no result".to_string(),
+        })
 }

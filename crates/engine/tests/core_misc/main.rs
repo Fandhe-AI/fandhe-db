@@ -83,6 +83,8 @@ mod mode_estimation;
 mod nesting_limits;
 mod numeric_column;
 mod numeric_column_predicates;
+mod oid_floor_replay;
+mod oid_ledger_tables;
 mod parallel_search;
 mod partial_index_planner;
 mod plan_rls_boost;

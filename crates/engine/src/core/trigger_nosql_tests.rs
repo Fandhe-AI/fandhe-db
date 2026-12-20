@@ -509,8 +509,8 @@ fn nosql_insert_defers_not_null_so_before_row_can_fill() {
     assert!(read_rows(&core, &a, "trg").contains(&(3, "x".to_string(), 77)));
 }
 
-// 未結線の形（NoSQL の RETURNING）は従来どおり 0A000 のまま。トリガは呼ばれない。
-// tracked: #3534
+// NoSQL の RETURNING 付き入口はトリガを結線しない意図的な拒否（0A000）。トリガは呼ばれない。
+// intentional: docs/design/trigger-execution-model.md
 #[test]
 fn nosql_returning_with_triggers_stays_unsupported() {
     let dir = tempdir();

@@ -324,7 +324,7 @@ CACHE は引き続き `0A000` で、内部の値は 1 固定のまま。永続�
 
 ### 10.3 対象外・申し送り
 
-- SELECT 位置の `nextval` の単独形は #3798 で受理した（`SequenceFnKind::Nextval`。式位置・`$n` は `0A000`）。`currval` の単独形は未対応のまま。追記先（既存 Issue か新規起票か）はユーザー確認が要る
+- SELECT 位置の `nextval` の単独形は #3798 で受理した（`SequenceFnKind::Nextval`）。式位置・`$n`・`currval` の単独形は #4211 で受理した。追記先（既存 Issue か新規起票か）はユーザー確認が要る
 - ROLLBACK の後にクラッシュした場合の `setval` の消失（PostgreSQL は即時に永続化する）。補強 txn と同じ系統として扱い、#1692 で不採用と確定した（[§11.2](#112-補強-txn-の不採用)）
 - `INSERT VALUES (lastval())`・`setval` の `$n`・`NULL` 引数（PostgreSQL は strict で `NULL` を返す）・キャスト付き引数は `0A000`／`42601`
 - 修飾名（#1717）、CACHE（後続）
@@ -531,8 +531,92 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 ### 拒否を残す形（fail-closed。`intentional:` 注記の根拠）
 
-- 単独形（`SELECT nextval('<名>') [AS <別名>]`）以外は受理しない。`FROM`・追加の選択項目・演算子・式位置（`INSERT ... VALUES (nextval(..))` の外の `SELECT` 内の式）は固定文言の `0A000`。値の消費を伴う式を読み取り文の途中で評価する経路を作らないための安全側の拒否で、PostgreSQL 17 は受理する既知の差。
-- `$n`（バインドパラメータ）・引用付き識別子は `0A000`。拡張クエリは Parse の段で閉じ、値を消費する前に返る。
+- 単独形（`SELECT nextval('<名>') [AS <別名>]`）以外は受理しない。`FROM`・追加の選択項目・演算子・式位置（`INSERT ... VALUES (nextval(..))` の外の `SELECT` 内の式）は固定文言の `0A000`。値の消費を伴う式を読み取り文の途中で評価する経路を作らないための安全側の拒否で、PostgreSQL 17 は受理する既知の差（`FROM` なしの式位置は Issue #4211 で受理した。下記）。
+- 引用付き識別子は `0A000`。`$n` は #3798 の時点では `0A000`（Parse の段で閉じ、値を消費する前に返る）だったが、`nextval`・`currval` の引数は Issue #4211 で受理した。
 - 数値引数（`nextval(1)`）・引数の過不足・識別子規則違反は `42601`。
-- 未実装の形（`SELECT` の中の `nextval`・`currval` の式位置、`$n`、`currval` の単独形、`public.`・組み込み SCHEMA・`pg_temp` の修飾名。テナントの SCHEMA の修飾名は解決器を通して受理する）の拒否は意図的ではなく暫定で、受理は #4211 で扱う（テストは `tracked: #4211`）。
-- PL/pgSQL 本体での `nextval` は従来と同じ固定文言の `0A000`（受け皿は #3763）。
+- 式位置・`$n`・`currval`・`public.` 等の修飾名の受理は Issue #4211（下記）で扱った。`FROM` つきは Issue #4280（下記）で受理した。
+- PL/pgSQL 本体の単独形の `nextval`・`setval` は受理済み（#3763）。本体の式位置（VOLATILE 関数）も SELECT と同じ畳み込みで受理する。
+
+## Issue #3762 実装記録（COPY の `DEFAULT nextval` の省略。TABLE-24・SQL-80 のポインタ）
+
+§8.5・§8.6・§13.1・§13.3・「補足（Issue #1700）」の「COPY の `DEFAULT nextval` 省略は `0A000`」は #3762 で受理に変わった（履歴として残す）。
+
+- **採番の位置**: 束縛段（`bind_copy_record`）は拒否せず、`DefaultSequence` の印と仮値 `Null` を運ぶ。採番は確定時の書き込み段（`assign_sequence_values`。台帳照合の後）が行の順・列の順に行う。再送の `23505` は値を消費せず、受信中は writer を持たない（#2400）。
+- **文脈と ACL**: セッション入口（`commit_copy_in_txn_in_session`）は印があれば `SequenceScope::enter`（`currval`・`lastval` を更新）。セッションなしの入口（`commit_copy_in`・`commit_copy_in_txn`）はスコープが無いときだけ、`begin_copy` 時の束縛ロール（`CopyInBatch::sequence_acl_role`）を主体にしたセッションなしスコープを張る。主体を `None` に落とすと所有されない SEQUENCE の USAGE/UPDATE 検査を素通しするため。
+- **バイト計上**: 受信時（`bound_insert_byte_len`）も確定時と同じく採番の印 1 つにつき 8 バイトを加える。
+- **失敗時の払い出し（PG17.11 実測との既知の差）**: 払い出した値は戻さない点は PG と同じで、行は残らない。個数はエンジンが「受信段の失敗は 0 個、採番後の失敗は全行分」、PG は「読み取った行ごとに評価」のため次の差が出る。
+
+| 失敗 | PG17 の消費 | エンジンの消費 |
+| ---- | ---- | ---- |
+| k 行目のデータ不正・フィールド数の違い（受信段） | 失敗行より前の行数 | 0 |
+| 4 行中 3 行目の CHECK 違反 | 3 | 4 |
+| UNIQUE 違反・MAXVALUE 超過・ROLLBACK | 行数分（MAXVALUE は上限まで） | 同じ |
+
+対応しない理由: 再送で消費しない不変条件と、受信中に writer を持たない方針（§11.2。失敗経路で値を書く補強 txn は不採用）に反するため。
+
+- **行トリガ**: 複数行 INSERT と同じく全行を採番してから行トリガを発火する。トリガ本体が同じ SEQUENCE を採番する場合、PG の行ごとの交互の順とずれうる（共通の性質。今回は直さない）。
+- **一時表**: `DEFAULT nextval` は定義時に拒否され、COPY の確定入口も印があれば固定文言の `0A000` で拒否する（多層防御。`intentional:` の根拠はこの項）。
+- **crash**: `make crash-test-sequence` の `*-copy` モード（1 文 3 行の全か無か・`n` の単調増加・再送 `23505`・内容違い `22023`・`max + 1`）。
+- **未検証**: PG17 との照合は手動の psql 実測（上表）で、`scripts/pg17_compare.py` の COPY 指示子は未対応。
+
+## Issue #4211 実装記録（SELECT 内の `nextval`・`currval` の式位置・`$n`・`currval` 単独形・修飾名。SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 経路: 単独形の `nextval`（`SELECT nextval(<引数>) [AS <別名>]`）は従来の `ParsedSql::SequenceFunction`。それ以外の `FROM` なし `SELECT` の中の `nextval`・`currval`（演算・キャスト・複数項目・`currval` の単独形・`nextval(NULL)`）は、ルーチン呼び出し（Issue #2218）と同じ畳み込み（`sql::routine_fold`）で評価する。呼び出しを `bigint` の型付きリテラルへ置き換え、以降の束縛・評価は既存のまま（`BoundExpr` は変えない）。呼び出しを含む文は暗黙 Tx（autocommit）または明示 Tx の共有 write txn で実行する。
+- 評価順: 引数を先に・左から右、行の中は項目の左から右。解決（不在 `42P01`・他種別 `42809`）→ 権限（`nextval` は USAGE か UPDATE、`currval` は USAGE か SELECT。`42501`。解決と権限は `Run` の前に全項目で検証し、拒否時は先行項目も採番しない）→ 採番／現在値（未定義 `55000`）。`NULL` 引数は `NULL` を返し値を消費しない。上限到達 `2200H` などの途中失敗は、それまでに払い出した値を消費済みとして残す（PG と同じ非トランザクション）。ROLLBACK・`ROLLBACK TO` でも値と `currval` は戻らない。
+- 修飾名: `public.<名>` は search_path を介さず public の名前、組み込み SCHEMA・`pg_temp` の修飾は SEQUENCE が無いため `42P01`、テナント SCHEMA の修飾は従来どおり解決器が内部キーへ置き換える。解決は `sql::sequence_fn::normalize_sequence_name` の 1 箇所。`setval`・INSERT の `VALUES`・列 `DEFAULT` の修飾名は変えない。
+- `$n`: `SELECT` の `nextval($n)`・`currval($n)` の唯一の引数だけ受理する（`setval`・`lastval` の `$n` は従来どおり `0A000`）。公告する引数型は text（OID 25）、結果列は bigint（OID 20）。
+- DDL を積んだ Tx: 呼び出しが `nextval`・`currval` だけの `SELECT` は、`SequenceFunction` と同じ条件（`removed` でなく、SCHEMA の DDL を積んでいない〔`added_only` は可〕）で受理する。
+- 既知の差・制限（fail-closed。`FROM` つきで行に依存しない形の受理は #4280。`ORDER BY`・`LIMIT`・`OFFSET` と `FROM` なしの `LIMIT`・`OFFSET` は #4363 で受理。それ以外の形の受け皿は #4363）:
+  - `FROM` つき・行に依存する式・投影以外の位置（`WHERE`・`ORDER BY` 等）・`CASE` の分岐や `COALESCE` の第 2 引数以降・集計・`LIMIT`／`OFFSET`・サブクエリ・`INSERT ... SELECT`・CTAS・ビュー本文は固定文言の `0A000` のまま。PL/pgSQL 本体は、VOLATILE 関数の本体の式位置だけ SELECT と同じ畳み込みで受理し、STABLE／IMMUTABLE 等の書き込み禁止の関数の本体は `0A000`。受理しない形は値を消費しない。
+  - 式評価器は整数を f64 で運ぶため、2^53 を超える値は、呼び出しだけを返す項目（i32 を超える値は整数リテラルとして bigint になる）以外の演算・キャストで `22003` になる（値は消費済み）。
+  - 単項マイナス（`-nextval(..)`）は既存の構文段が受理しない。
+  - Bind した `$n` の名前は、実行セッションの名前解決（SCHEMA 修飾・search_path）を通してから評価する。
+  - `currval` は読み取り経路で writer を取らず評価する。READ ONLY の Tx でも定義・権限・セッション値の確認だけで成功する。
+  - PG17 照合ハーネスでの再照合は未実施（docker 環境が無いため。値は SEQUENCE の定義から決まる絶対値で固定）。
+- 対象外: PL/pgSQL 本体の式位置の STABLE/IMMUTABLE 関数での採番。`$n` の引数 OID を regclass（2205）にすることと数値（OID）引数（#3344 の範囲）。
+
+## Issue #4280 実装記録（`SELECT ... FROM` の投影位置の `nextval`・`currval`。SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
+
+- 経路: 共有の束縛器の拒否は緩めず、最上位の単一表走査（単純形ビューを畳み込んだ形を含む）の実行時だけで受理する（`sql::sequence_scan`）。投影から `nextval`・`currval` の項目を抜き取り、残りの走査と、採番項目だけの定数式に分ける。走査の結果行ごとに定数式を評価し（`routine_fold` の畳み込み。第 2 の評価器は作らない）、元の SELECT リスト上の位置へ合流する。暗黙 Tx（autocommit）または明示 Tx の上で実行する。
+- 評価順: 形の検査（`0A000`）→ 全採番項目の解決・権限（`42P01`／`42809` → `42501`。走査より前。行の有無によらない）→ 残りの走査（`--max-result-rows` 超過の `54000` はここで返り消費ゼロ）→ 出力行ごと・項目の左から右に採番。`WHERE` を通った行だけが採番される。行が 0 件なら writer を取らず採番しない（`currval` は未定義でも評価されず成功）。途中の失敗（`2200H` 等）は払い出し済みの値を消費済みとして残す。ROLLBACK・`ROLLBACK TO` でも戻らない。
+- 読み取り源: 走査は呼び出し元の `PolicyContext`（RLS）だけで行い、writer 未取得なら BEGIN 時点、取得済みなら write txn を読む。採番の件数は自テナントの可視行だけで決まる。
+- READ ONLY Tx: `currval` だけの形は成功し、`nextval` を含む形は行が 1 件以上のとき `25006`。PL/pgSQL 本体は VOLATILE の関数だけ受理し、STABLE／IMMUTABLE は `0A000`。DDL を積んだ Tx は、走査の受理条件と式位置の採番の条件（`removed` でなく、SCHEMA の DDL を積んでいないか `added_only`）の論理積で受理する。
+- Describe: 採番項目を抜き取って残りだけを束縛し、列メタを位置へ合流する（値は消費しない）。結果列は bigint（OID 20）。`$n` の名前引数は #4211 と同じ（Bind 後に再解析）。
+- 既知の差（fail-closed）: PG は 0 行の結果では項目を評価しないため `42809`・`42501` を返さないが、本実装は走査前に検査するため 0 行でも返す。
+- 残る拒否（`0A000` または構文段の拒否。値は消費しない。受け皿は #4363。`ORDER BY`・`LIMIT`・`OFFSET` の併用は #4363 で受理）: 行に依存する式（`a + nextval(..)`）・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
+- 未検証: PG17 との照合は未実施（docker 環境が無いため。期待値は PG の評価規則〔投影は出力行ごと・左から右、`nextval` は非トランザクション〕から導いた絶対値）。読み取りレプリカの `25006` は結合テストから構築できないため未検証（#4211 の `ConstSelect` と同じ入口を通る）。
+
+## Issue #4363 実装記録（`SELECT` の採番と `ORDER BY`・`LIMIT`・`OFFSET`、PL/pgSQL の整数変数の `setval`。SQL-40・SQL-80・TABLE-24 のポインタ）
+
+### 実測（PostgreSQL 17.12。`postgres:17` の使い捨てコンテナ・`--network none`）
+
+表 `t(a)` に 3,1,2 を入れ、`CREATE SEQUENCE s` で確かめた。評価位置は次のとおり。
+
+| 形 | 結果 |
+| ---- | ---- |
+| `SELECT nextval('s'), a FROM t ORDER BY a` | 並べ替えの後に出力順で採番（a = 1,2,3 に 1,2,3）。3 消費 |
+| `ORDER BY a DESC LIMIT 2` | 出力 2 行だけ消費 |
+| `LIMIT 1 OFFSET 1`（ORDER BY の有無によらず） | 読み飛ばした行も消費（2 消費。返る値は 2 番目） |
+| `OFFSET 2`／`ORDER BY a OFFSET 5`（3 行） | 3 消費（返る行は 1／0） |
+| `WHERE a > 1 ORDER BY a LIMIT 1` | WHERE で落ちた行は消費しない（1 消費） |
+| `ORDER BY n DESC`（n は採番項目の別名） | 並べ替えの前に走査順で採番（評価位置が異なる） |
+| `ORDER BY a FETCH FIRST 1 ROWS WITH TIES` | 2 行返るが 3 消費（先読みの行も採番） |
+| `FROM` なし `SELECT nextval('s') LIMIT 0`／`LIMIT 1`／`OFFSET 1` | 0／1／1 消費（`OFFSET 1` は 0 行） |
+| PL/pgSQL `PERFORM setval('s', x)`（bigint・smallint・integer の変数） | 受理（次の `nextval` は x + 1。第 3 引数 `false` や boolean 変数なら x） |
+| numeric・double precision・text の変数の `setval` | `42883`（状態は変わらない） |
+
+### 受理した形と評価順
+
+- 単一表走査（単純形ビューを含む）の採番項目は、残りの走査（`WHERE`・`ORDER BY`・`LIMIT`）が確定した後に出力行ごとに採番する。`ORDER BY` のキーが採番項目を参照する形（別名・序数・既定の列名・式）は `0A000`（採番前）。残り項目を指す序数は採番項目を除いた後の位置へ付け替える。
+- `OFFSET` は残りの走査を `OFFSET 0`・`LIMIT n + OFFSET` に組み替え、採番したうえで先頭の読み飛ばし分を結果から捨てる（PG と同じく消費する）。`LIMIT` の加算があふれる形は `0A000`。
+- `FROM` なしは `LIMIT 0`（負値を除く）なら起動せず、それ以外は 1 回だけ採番し、`OFFSET` は採番後に行を落とす。ルーチンを含む形の `LIMIT`・`OFFSET` と、集計・`HAVING` との併用は従来どおり `0A000`。
+- PL/pgSQL の `setval` の値の位置は、整数型の変数だけを裸の整数へ置換する。numeric・浮動小数・text は `42883`、NULL は `0A000`（状態は変えない）。`EXECUTE ... USING` の `$n`・式引数（`x + 1`）は閉じたまま。
+
+### 既知の差
+
+- `OFFSET` の組み替えで残りの走査の行数が増え、結果行数上限（`54000`）の判定に読み飛ばし行が含まれる（元より早く返りうる。採番前なので消費しない）。
+- `LIMIT 0` の `FROM` つき走査は従来どおり範囲外として拒否する（走査の `LIMIT` の範囲検証）。
+
+### 残る拒否（`tracked: #4363`）
+
+採番項目を参照する `ORDER BY` キー・`WITH TIES`・行に依存する式・`DISTINCT`・集計・`GROUP BY`・窓・サブクエリ・JOIN・集合演算・`WHERE` の中の呼び出し・行ロック句・`EXPLAIN`・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・一時表・`CASE`／`COALESCE` の枝・`max(nextval(..))`・NULL 変数と式引数の `setval`。`STABLE` 関数の本体の採番は従来どおり `intentional:`。

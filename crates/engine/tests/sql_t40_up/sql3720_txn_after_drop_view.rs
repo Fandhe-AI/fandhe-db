@@ -830,7 +830,7 @@ fn truncate_parsed_before_drop_view_is_decided_by_the_catalog_at_execute() {
 /// Issue #3754 の追補: 同じ Tx で `DROP VIEW v` → `CREATE TABLE v` した後の `TRUNCATE v` は、名前が消える DDL の後の
 /// TRUNCATE として従来どおり固定文言の `0A000` で拒否される。古いビューの定義を見た `42809` には
 /// ならない。簡易・拡張（Parse が DROP の前後）のどれでも同じ。
-// tracked: #3533
+// tracked: #4335
 #[test]
 fn truncate_after_drop_view_and_create_table_is_rejected_with_0a000_not_42809() {
     let (core, _g) = path_world("sql3754-recreate");
@@ -1047,7 +1047,7 @@ fn bound_role_extended_queries_never_return_rows_of_a_dropped_view() {
 /// 固定文言の `0A000` で閉じる（受け皿は #3693）。ROLLBACK 後は元のビュー・権限・トリガのまま、COMMIT 後は
 /// 自動コミットで DROP した世界と一致する（ロール別の応答）。
 #[test]
-// tracked: #3533
+// tracked: #4338
 fn schema_scoped_views_with_acl_policy_or_trigger_can_be_dropped_in_a_transaction() {
     for variant in ["granted", "rls", "trigger"] {
         let mut worlds = Vec::new();
@@ -1124,7 +1124,7 @@ fn schema_scoped_views_with_acl_policy_or_trigger_can_be_dropped_in_a_transactio
 /// （論理ダンプ・ロール別の応答）が自動コミットで同じ順に実行した世界と一致する。旧ビューの GRANT・所有者が
 /// 新しいオブジェクトへ付いていない（GRANT 済みのロール `r` の応答が自動コミットの世界と同じ）。
 #[test]
-// tracked: #3533
+// tracked: #4335
 fn retaking_a_dropped_view_name_is_strict_and_leaves_no_old_acl_after_commit() {
     for (label, create) in [
         ("table", "CREATE TABLE v (id BIGINT PRIMARY KEY, body TEXT)"),
@@ -1418,7 +1418,6 @@ fn responses_are_identical_across_tenants_and_blind_to_foreign_schema_objects() 
 /// Tx の既存の許可リストの規則（ルーチン呼び出し・FETCH は `0A000`）。トリガ付き表の UPDATE／DELETE は自動コミットと一致する（#3737）。
 /// FROM 付きの SELECT の選択リスト・WHERE の関数呼び出しは、自動コミットでも同じ拒否で応答が一致する。
 #[test]
-// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 fn trigger_bodies_routines_and_cursors_never_read_the_dropped_view() {
     let (base, _g1) = acl_world("sql3720-rt-b", "granted", true);
@@ -1489,6 +1488,26 @@ fn trigger_bodies_routines_and_cursors_never_read_the_dropped_view() {
     let cur = ["DECLARE c CURSOR FOR SELECT id FROM v", "DROP VIEW v"];
     let (r, _) = run_obs(&core, &obs(OPERATOR, &cur, "FETCH ALL FROM c"));
     assert!(matches!(r, Resp::Err("0A000", _)), "{r:?}");
+    // DROP の後に生きている表で宣言したカーソルは受理し、オラクルと一致する。
+    let live_pre = ["DROP VIEW v", "DECLARE c CURSOR FOR SELECT id FROM u"];
+    let live_base = ["DECLARE c CURSOR FOR SELECT id FROM u"];
+    let (t, b) = (
+        run_obs(&core, &obs(OPERATOR, &live_pre, "FETCH ALL FROM c")),
+        run_obs(&base, &obs(OPERATOR, &live_base, "FETCH ALL FROM c")),
+    );
+    assert!(
+        matches!(&t.0, Resp::Done(d) if d.contains("Fetch(")),
+        "{:?}",
+        t.0
+    );
+    assert_eq!(t, b);
+    // 消えたビューの宣言は両世界で 42P01。
+    let gone_pre = ["DROP VIEW v"];
+    let decl = "DECLARE c CURSOR FOR SELECT id FROM v";
+    assert_eq!(
+        run_obs(&core, &obs(OPERATOR, &gone_pre, decl)),
+        run_obs(&base, &obs(OPERATOR, &[], decl))
+    );
 }
 
 /// CASCADE: 依存ビューの連鎖は全部「無い」になり、matview が連鎖に入る形（直接・ビュー越し）も受理側。

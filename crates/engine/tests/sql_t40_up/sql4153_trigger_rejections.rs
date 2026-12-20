@@ -38,14 +38,7 @@ fn assert_closed(e: &SqlSurfaceError, what: &str) {
 // tracked: #3533
 #[test]
 fn forms_outside_the_allowlist_stay_rejected() {
-    let forms = [
-        "CREATE TABLE ctas AS SELECT id FROM s.docs",
-        "UPDATE s.docs d SET x = 1 FROM sink WHERE d.id = sink.id",
-        "DELETE FROM s.docs d USING sink WHERE d.id = sink.id",
-        "MERGE INTO s.docs d USING sink ON d.id = sink.id WHEN MATCHED THEN DELETE",
-        "WITH d AS (DELETE FROM s.docs RETURNING id) SELECT id FROM d",
-        "DECLARE c CURSOR FOR SELECT id FROM s.docs",
-    ];
+    let forms = ["DECLARE c CURSOR FOR SELECT id FROM s.docs"];
     let (core, _g) = world("sql4153_rej");
     for form in forms {
         let mut s = alice();
@@ -59,10 +52,10 @@ fn forms_outside_the_allowlist_stay_rejected() {
     }
 }
 
-/// `Trigger` と他の印（ロール・RLS・権限・関数の DROP）が混ざった Tx は、SELECT も COPY も固定文言の `0A000`。
-// tracked: #3533
+/// `Trigger` と他の結線済みの印（ロール・RLS・権限）が混ざった Tx は SELECT も COPY も受理し、関数の DROP との混在は固定文言の `0A000`。
+// tracked: #4350
 #[test]
-fn mixture_with_another_kind_stays_rejected() {
+fn mixture_with_another_kind_is_accepted_or_closed_for_functions() {
     let (core, _g) = world("sql4153_mix");
     for other in [
         "CREATE ROLE dave",
@@ -73,16 +66,19 @@ fn mixture_with_another_kind_stays_rejected() {
         for q in ["SELECT id FROM s.docs", "COPY s.docs TO STDOUT"] {
             let mut s = alice();
             let mut txn = begin(&core, &mut s, &[TRG, other]);
-            let e = if q.starts_with("COPY") {
+            let r = if q.starts_with("COPY") {
                 core.begin_copy_in_txn(&ctx("t1"), &s, &mut txn, q)
                     .map(|_| ())
-                    .expect_err(&format!("{other} / {q}"))
             } else {
                 core.execute_sql_in_txn(&ctx("t1"), &mut s, &mut txn, q)
                     .map(|_| ())
-                    .expect_err(&format!("{other} / {q}"))
             };
-            assert_closed(&e, &format!("{other} / {q}"));
+            let what = format!("{other} / {q}");
+            if other.starts_with("DROP FUNCTION") {
+                assert_closed(&r.expect_err(&what), &what);
+            } else if let Err(e) = r {
+                panic!("{what} must succeed: {} {e}", e.wire_code());
+            }
         }
     }
 }

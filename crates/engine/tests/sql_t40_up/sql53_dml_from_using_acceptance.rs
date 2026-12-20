@@ -668,7 +668,6 @@ fn trailing_semicolon_behaves_like_the_bare_statement() {
 
 /// 未対応の形は `0A000`／`42601`／束縛系で拒否され、行も台帳も不変。拒否のあとも同じ op id が使え、
 /// 他テナントの行へ影響しない（RLS を緩める経路にならない）。
-// tracked: #3534
 // intentional: docs/design/update-from-delete-using.md
 #[test]
 fn unsupported_forms_fail_closed_without_side_effects() {
@@ -688,10 +687,6 @@ fn unsupported_forms_fail_closed_without_side_effects() {
         ),
         (
             "DELETE FROM t USING s WHERE t.k = s.k OR s.embedding = t.x",
-            "0A000",
-        ),
-        (
-            "DELETE FROM t USING s, s AS s2 WHERE t.k = s.k AND t.x < s2.v",
             "0A000",
         ),
         ("DELETE FROM t USING nope WHERE t.k = nope.k", "42P01"),

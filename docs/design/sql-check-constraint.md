@@ -408,3 +408,7 @@ CHECK が違反になるのは述語が FALSE のときだけで、UNKNOWN（NUL
   `ON CONFLICT DO UPDATE` の各経路で通常の式評価と同じ SQLSTATE。オーナー
   判断 2026-09-28・Issue #1075。0 除算は Issue #1163 で `22012` へ是正）・`DROP COLUMN` 依存拒否・`WHERE` 側の
   既存拒否の非回帰を固定）。
+
+## Issue #4365 追記: 行値の比較
+
+- CHECK 本体に行値の比較（`CHECK ((a, b) < (3, 5))`・行値の `[NOT] IN`）を書ける。違反は `23514`、UNKNOWN は合格。成分の列は依存列に含まれる。詳細は `docs/design/row-compare-definition-contexts.md`。

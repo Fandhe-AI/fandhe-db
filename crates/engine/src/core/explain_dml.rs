@@ -97,8 +97,7 @@ impl EngineCore {
         schema_txn: Option<&redb::WriteTransaction>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let udfs = session.udfs();
-        // 結合形（Issue #3777）・`MERGE`（Issue #3778）は write txn から束縛・計画する。`MERGE` の元が部分クエリの形は
-        // `merge_explain_outcome` が多重防御として固定文言で拒否する（入口の許可リストが先に拒否する）。
+        // 結合形・`MERGE` は write txn から束縛・計画する（ビュー・部分クエリの形も本体と同じ束縛規則で閉じる）。
         let load_schema = |table: &str| match schema_txn {
             Some(w) => self.dml_table_schema(&crate::tenant::WriteTarget::InTxn(w), table),
             None => self.load_table_schema_for_dml(table),
@@ -204,19 +203,18 @@ impl EngineCore {
         has_operation_id: bool,
         udfs: &crate::sql::udf_call::UdfRegistry,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
-        // FROM／USING の JOIN 連鎖・多表（Issue #3294）の計画木は未対応。単一表 source 前提の木を
-        // 誤って返さないよう fail-closed で拒否する（実行側は受理済み）。
-        if plan.source.fold.is_some() {
-            return Err(SqlSurfaceError::feature_not_supported(
-                "EXPLAIN of multi-relation FROM/USING is not supported yet",
-            ));
-        }
         let limits = self.joined_dml_limits();
         plan.validate(&limits)?;
         plan.key_classes()?;
-        let bound = crate::sql::join::dml::source_bound_scan(plan, udfs, &limits)?;
-        let gins = Self::gin_decls_for_explain(read_txn, &bound)?;
-        let source_lines = Self::scan_explain_lines(&plan.source.schema, &bound, &gins);
+        let source_node = match &plan.source.fold {
+            None => {
+                let bound = crate::sql::join::dml::source_bound_scan(plan, udfs, &limits)?;
+                let gins = Self::gin_decls_for_explain(read_txn, &bound)?;
+                let lines = Self::scan_explain_lines(&plan.source.schema, &bound, &gins);
+                crate::sql::join::side_scan_node(1, lines).map_err(Self::explain_tree_error)?
+            }
+            Some(fold) => Self::folded_source_explain_node(read_txn, plan, fold, udfs, &limits)?,
+        };
         let shape = JoinedExplainShape {
             assignments,
             has_filter: !plan.target.metadata_filters.is_empty()
@@ -226,7 +224,51 @@ impl EngineCore {
             has_operation_id,
             join_keys: plan.keys.len(),
         };
-        let node = joined_explain_tree(&shape, source_lines).map_err(|e| e.into_surface_error())?;
+        let node = joined_explain_tree(&shape, source_node).map_err(|e| e.into_surface_error())?;
         Ok(crate::sql::SqlOutcome::Explain(node.into_query_result()))
+    }
+
+    /// 畳み込み source（2 表以上・`ON` つき・JOIN 段。Issue #4360）の部分木。実行器が使う合成 JOIN と
+    /// 同じ `prepare_join` で束縛し、SELECT の JOIN と同じ木に組む。対象表が relation 1 なので側の番号は 1 つずらす。
+    /// 派生表・CTE の側（`cte_inputs`）は実表として引けないため固定文言の `0A000` で拒否する（fail-closed）。
+    fn folded_source_explain_node<R: crate::storage::read_source::ReadSource>(
+        read_txn: &R,
+        plan: &crate::sql::join::dml::JoinedDmlPlan,
+        fold: &crate::sql::join::dml::FoldedSource,
+        udfs: &crate::sql::udf_call::UdfRegistry,
+        limits: &crate::sql::join::JoinLimits,
+    ) -> Result<crate::sql::explain_tree::ExplainNode, SqlSurfaceError> {
+        if fold.join.cte_inputs.is_some() {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "EXPLAIN of multi-relation FROM/USING is not supported yet",
+            ));
+        }
+        let join = fold.projected_join(&plan.scan_columns())?;
+        let schemas = fold.schema_map();
+        let join_limits = limits.with_max_result_rows(limits.max_input_rows);
+        let prepared = crate::sql::join::prepare_join(
+            &schemas,
+            &crate::sql::join::CteIdColumns::new(),
+            &join,
+            udfs,
+            &join_limits,
+        )?;
+        let mut side_nodes = Vec::with_capacity(prepared.side_count());
+        for side in 0..prepared.side_count() {
+            let (schema, bound) =
+                prepared
+                    .side_scan(side)
+                    .ok_or_else(|| SqlSurfaceError::Internal {
+                        detail: "JOIN side index out of range".to_string(),
+                    })?;
+            let gins = Self::gin_decls_for_explain(read_txn, bound)?;
+            let lines = Self::scan_explain_lines(schema, bound, &gins);
+            side_nodes.push(
+                crate::sql::join::side_scan_node(side.saturating_add(1), lines)
+                    .map_err(Self::explain_tree_error)?,
+            );
+        }
+        crate::sql::join::explain_tree_with_side_nodes(&prepared, side_nodes)
+            .map_err(Self::explain_tree_error)
     }
 }

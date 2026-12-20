@@ -36,6 +36,10 @@ pub(crate) struct LateralOuterRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LateralBinding {
     pub(crate) outer_refs: Vec<LateralOuterRef>,
+    /// 外側参照の出現ごとの束縛先（本文中の出現順・重複を除かない）。列追加の前後で、
+    /// 参照箇所ごとの束縛変化（同じ列を指す別の箇所が残って `outer_refs` が変わらない場合）を比べる
+    /// ための署名に使う（Issue #3642）。
+    pub(crate) sites: Vec<LateralOuterRef>,
 }
 
 impl LateralBinding {
@@ -57,6 +61,23 @@ pub(crate) struct BoundBody {
     pub(crate) correlated_body: Option<Vec<Token>>,
     /// 内側 relation の列名（カタログの綴り。疑似列 `id` を含みうる。列集合を返せなければ `None`）。
     pub(crate) inner_columns: Option<Vec<String>>,
+    /// 非修飾で左側へ束縛した参照を `<左側の別名>.<列>` の修飾形へ置き換えた元の本文（同じ長さ）。
+    /// 非修飾の参照が無い、または安全な修飾子を決められない場合は `None`。
+    pub(crate) qualified: Option<Vec<Token>>,
+}
+
+/// 左側 relation `left[ridx]` を本文の修飾子として書き直せる名前（別名、無ければ素の表名）。
+/// 左側で一意に当たり、内側の relation の修飾子と衝突しない場合だけ返す。
+fn safe_qualifier(left: &[TableRef], ridx: usize, inner: &TableRef) -> Option<String> {
+    let rel = left.get(ridx)?;
+    let q = rel.exposed_name();
+    if q.is_empty() || !q.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    if inner.matches_qualifier(q) || left.iter().filter(|r| r.matches_qualifier(q)).count() != 1 {
+        return None;
+    }
+    Some(q.to_string())
 }
 
 fn outer_position_unsupported() -> SqlSurfaceError {
@@ -234,6 +255,7 @@ where
         binding: LateralBinding::default(),
         correlated_body: None,
         inner_columns: None,
+        qualified: None,
     };
     let Some(from_idx) = find_top_from(body) else {
         return Ok(unchanged());
@@ -258,6 +280,8 @@ where
 
     let mut out: Vec<Token> = body.to_vec();
     let mut reserved: Vec<usize> = Vec::new();
+    // 非修飾で束縛した出現の（位置, 左側の添字, 列）。修飾形への書き換えに使う。
+    let mut bare: Vec<(usize, usize, String)> = Vec::new();
     let mut refs: Vec<LateralOuterRef> = Vec::new();
     // 入れ子として数えるのはサブクエリの括弧（`( SELECT`）だけ。式の括弧は深さに数えない
     // （`WHERE a AND (x = d.k OR ...)` の外側参照は最上位 WHERE の中）。
@@ -432,6 +456,7 @@ where
                         *slot = Token::Ident(lateral_ref_placeholder(ridx, &col));
                     }
                     reserved.push(i);
+                    bare.push((i, ridx, col.clone()));
                     refs.push(LateralOuterRef {
                         rel_index: ridx,
                         column: col,
@@ -447,8 +472,11 @@ where
             binding: LateralBinding::default(),
             correlated_body: None,
             inner_columns: None,
+            qualified: None,
         });
     }
+    let qualified = qualify_bare(body, &bare, left, &inner_ref);
+    let sites = refs.clone();
     refs.sort();
     refs.dedup();
 
@@ -501,10 +529,58 @@ where
     }
     Ok(BoundBody {
         tokens,
-        binding: LateralBinding { outer_refs: refs },
+        binding: LateralBinding {
+            outer_refs: refs,
+            sites,
+        },
         correlated_body: Some(correlated_body),
         inner_columns: inner_cols,
+        qualified,
     })
+}
+
+/// 非修飾の外側参照 `bare` を修飾形へ置き換えた本文。1 つでも安全な修飾子が決まらなければ `None`。
+fn qualify_bare(
+    body: &[Token],
+    bare: &[(usize, usize, String)],
+    left: &[TableRef],
+    inner: &TableRef,
+) -> Option<Vec<Token>> {
+    if bare.is_empty() {
+        return None;
+    }
+    let mut out = body.to_vec();
+    for (i, ridx, col) in bare {
+        let qualifier = safe_qualifier(left, *ridx, inner)?;
+        *out.get_mut(*i)? = Token::QualifiedIdent {
+            qualifier,
+            name: col.clone(),
+        };
+    }
+    Some(out)
+}
+
+/// 非修飾の `unnest` 引数 `arg`（裸の列 1 個）の修飾形。修飾済み・決められない場合は `None`。
+pub(crate) fn qualify_unnest_arg(
+    arg: &[Token],
+    bound: &LateralOuterRef,
+    left: &[TableRef],
+) -> Option<Vec<Token>> {
+    let [Token::Ident(_)] = arg else {
+        return None;
+    };
+    let rel = left.get(bound.rel_index)?;
+    let q = rel.exposed_name();
+    if q.is_empty()
+        || !q.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || left.iter().filter(|r| r.matches_qualifier(q)).count() != 1
+    {
+        return None;
+    }
+    Some(vec![Token::QualifiedIdent {
+        qualifier: q.to_string(),
+        name: bound.column.clone(),
+    }])
 }
 
 /// `LATERAL unnest(<引数>)` の引数トークン列 `arg` を左側 relation の列 1 つへ束縛する（Issue #3360。設計記録
@@ -794,6 +870,43 @@ mod tests {
 
     fn d() -> TableRef {
         TableRef::with_alias("docs", "d")
+    }
+
+    #[test]
+    fn bare_outer_refs_are_qualified_with_the_left_alias() {
+        let b = bind(
+            "SELECT lang FROM other x WHERE x.k = title ORDER BY lang",
+            &[d()],
+        )
+        .expect("bind");
+        let q = b.qualified.expect("qualified");
+        assert!(q.contains(&Token::QualifiedIdent {
+            qualifier: "d".into(),
+            name: "title".into()
+        }));
+        // 内側の別名と衝突する修飾子では書き換えない。
+        let x = TableRef::with_alias("docs", "x");
+        let b = bind("SELECT lang FROM other x WHERE x.k = title", &[x]).expect("bind");
+        assert!(b.qualified.is_none());
+        // 非修飾の外側参照が無ければ書き換えない。
+        let b = bind("SELECT lang FROM other x WHERE x.k = d.id", &[d()]).expect("bind");
+        assert!(b.qualified.is_none());
+    }
+
+    #[test]
+    fn unnest_bare_arg_is_qualified() {
+        let toks = tokenize("title").expect("tokenize");
+        let r = bind_arg("title", &[d()], false).expect("bind");
+        let q = qualify_unnest_arg(&toks, &r, &[d()]).expect("qualified");
+        assert_eq!(
+            q,
+            vec![Token::QualifiedIdent {
+                qualifier: "d".into(),
+                name: "title".into()
+            }]
+        );
+        let toks = tokenize("d.title").expect("tokenize");
+        assert!(qualify_unnest_arg(&toks, &r, &[d()]).is_none());
     }
 
     fn bind_arg(

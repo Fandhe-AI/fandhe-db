@@ -381,7 +381,7 @@ type Summary = Result<String, (&'static str, String, String, String)>;
 
 /// alice の索引の直後、carol の CONCURRENTLY は有効性の記録が無く `55000`（固定文言）。文言・確認点の数は全世界で一致する。
 /// carol の plain REFRESH の後は、他テナントの状態・件数によらず carol の CONCURRENTLY が通る（成功経路の確認点は REFRESH 本体の
-/// 全文脈の評価を含み #3632 の範囲のため比べない）。
+/// 基表の走査の確認点を含み、設計記録の 4 節で受容したため比べない）。
 #[test]
 fn bob_and_carol_concurrently_depend_only_on_their_own_validity() {
     let mut base_55000: Option<Observed> = None;

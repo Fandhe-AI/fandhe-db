@@ -1,0 +1,32 @@
+# Issue #4318（WIRE-11・RECOVER-12 のポインタ）: 区間の途中の BEGIN・COMMIT の Execute と、Sync 後の ReadyForQuery の状態。
+# === INSERT → BEGIN → INSERT
+Q CREATE TABLE tc_b (id int PRIMARY KEY, v int)
+P ins INSERT INTO tc_b VALUES ($1, $2)
+P beg BEGIN
+B p1 ins 1 10
+E p1
+B pb beg
+E pb
+B p2 ins 2 20
+E p2
+S
+Q SELECT id, v FROM tc_b ORDER BY id
+Q2 SELECT id, v FROM tc_b ORDER BY id
+Q ROLLBACK
+Q SELECT id, v FROM tc_b ORDER BY id
+Q2 SELECT id, v FROM tc_b ORDER BY id
+# === INSERT → COMMIT → 失敗する INSERT
+Q CREATE TABLE tc_c (id int PRIMARY KEY, v int)
+Q INSERT INTO tc_c VALUES (2, 0)
+P ins2 INSERT INTO tc_c VALUES ($1, $2)
+P com COMMIT
+B q1 ins2 1 10
+E q1
+B qc com
+E qc
+B q2 ins2 2 20
+E q2
+S
+Q ROLLBACK
+Q SELECT id, v FROM tc_c ORDER BY id
+Q2 SELECT id, v FROM tc_c ORDER BY id

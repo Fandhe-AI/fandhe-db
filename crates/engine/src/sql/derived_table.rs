@@ -114,6 +114,8 @@ struct RawDerived {
     /// 文全体で一意な番号（プレースホルダ `?derived<番号>` になる。入れ子でも重ならない）。
     number: usize,
     body: Vec<Token>,
+    /// `body` の先頭トークンが、抽出に渡したトークン列の何番目か。
+    body_start: usize,
     alias: Option<String>,
     column_aliases: Vec<String>,
     position: DerivedPosition,
@@ -143,6 +145,8 @@ struct ExtractState {
     count: usize,
     max_tables: usize,
     max_depth: usize,
+    /// 最上位の LATERAL ごとの修飾形の本文（`(抽出に渡した列での開始位置, 同じ長さのトークン列)`）。
+    qualified: Vec<(usize, Vec<Token>)>,
 }
 
 impl ExtractState {
@@ -152,6 +156,7 @@ impl ExtractState {
             count: 0,
             max_tables: crate::sql::relation::MAX_TABLE_REFS,
             max_depth: limits.max_subquery_depth(),
+            qualified: Vec::new(),
         }
     }
 }
@@ -300,6 +305,7 @@ fn extract(tokens: &[Token], max_tables: usize) -> Result<Option<Extracted>, Sql
         count: 0,
         max_tables,
         max_depth: crate::sql::allowlist::MAX_SUBQUERY_DEPTH,
+        qualified: Vec::new(),
     };
     extract_at(tokens, &mut st, 1, true)
 }
@@ -553,6 +559,7 @@ fn extract_at(
                         found.push(RawDerived {
                             number,
                             body: inner.to_vec(),
+                            body_start: paren_at.saturating_add(1),
                             alias,
                             column_aliases,
                             position,
@@ -715,12 +722,14 @@ fn resolve_level(
     let mut tables: Vec<DerivedTable> = Vec::new();
     for r in raw {
         // 入れ子の派生表は本文の解析より前に切り出す（深さ超過 `54000` が本文の構文 `42601` に先行）。
+        let mut has_nested = false;
         let body_tokens = match if r.func.is_some() {
             None
         } else {
             extract_at(&r.body, st, depth_level.saturating_add(1), false)?
         } {
             Some((inner, replaced)) => {
+                has_nested = true;
                 resolve_level(
                     inner,
                     ctes,
@@ -771,6 +780,13 @@ fn resolve_level(
                     // `sql::join::lateral` が配列セルから作る）。
                     let arg =
                         bind_lateral_unnest_arg(&r.body, left, &mut columns, reject_left, mode)?;
+                    if depth_level == 1 {
+                        if let Some(q) =
+                            crate::sql::lateral_bind::qualify_unnest_arg(&r.body, &arg, left)
+                        {
+                            st.qualified.push((r.body_start, q));
+                        }
+                    }
                     let width = if f.ordinality { 2 } else { 1 };
                     if r.column_aliases.len() > width {
                         return Err(SqlSurfaceError::DerivedTableColumnListTooLong {
@@ -817,12 +833,18 @@ fn resolve_level(
                     (
                         scaffold,
                         Some(LateralBinding {
-                            outer_refs: vec![arg],
+                            outer_refs: vec![arg.clone()],
+                            sites: vec![arg],
                         }),
                     )
                 } else {
-                    let bound =
+                    let mut bound =
                         bind_lateral_body(&body_tokens, left, &mut columns, reject_left, mode)?;
+                    if depth_level == 1 && !has_nested {
+                        if let Some(q) = bound.qualified.take() {
+                            st.qualified.push((r.body_start, q));
+                        }
+                    }
                     // 内側の別名による修飾（`t.col`）は本文の検証の前に非修飾へ正規化する。
                     let normalized = normalize_single_table_qualifiers(&bound.tokens)?.into_owned();
                     // 取り除いた相関連言の本文も、同じ正規化・別名除去を通す（Issue #3322）。
@@ -879,7 +901,8 @@ fn resolve_level(
                 );
             } else if let Some((u, arg)) = unnest_spec.take() {
                 lateral_exec = Some(JoinLateral {
-                    outer_refs: vec![(arg.rel_index, arg.column)],
+                    outer_refs: vec![(arg.rel_index, arg.column.clone())],
+                    sites: vec![(arg.rel_index, arg.column)],
                     correlated: Vec::new(),
                     unnest: Some(u),
                 });
@@ -998,7 +1021,7 @@ fn plan_correlated_execution(
         || def
             .tail
             .as_ref()
-            .is_some_and(|t| !t.window_items.is_empty())
+            .is_some_and(|t| !t.window_items.is_empty() || t.distinct_on.is_some())
     {
         return Err(shape_unsupported());
     }
@@ -1053,6 +1076,11 @@ fn plan_correlated_execution(
             .iter()
             .map(|r| (r.rel_index, r.column.clone()))
             .collect(),
+        sites: binding
+            .sites
+            .iter()
+            .map(|r| (r.rel_index, r.column.clone()))
+            .collect(),
         correlated: corr_select.where_predicates,
         unnest: None,
     };
@@ -1066,6 +1094,7 @@ pub(crate) fn contains_derived_table(tokens: &[Token]) -> bool {
         count: 0,
         max_tables: crate::sql::relation::MAX_TABLE_REFS,
         max_depth: crate::sql::allowlist::MAX_SUBQUERY_DEPTH,
+        qualified: Vec::new(),
     };
     !matches!(extract_at(tokens, &mut st, 1, true), Ok(None))
 }
@@ -1209,6 +1238,33 @@ pub(crate) fn gate(
         LateralBindMode::Resolve,
     )?;
     build_statement(clause, &[], lookup, limits).map(Some)
+}
+
+/// [`gate`] と同じ解決に加え、最上位の LATERAL 本文の非修飾の外側参照を修飾形へ置き換えた
+/// 置換の一覧（`(tokens 上の開始位置, 同じ長さの置換トークン列)`）を返す。実行形は返さない。
+pub(crate) fn gate_qualified(
+    tokens: &[Token],
+    lookup: &impl TableLookup,
+    limits: NestingLimits,
+) -> Result<Vec<(usize, Vec<Token>)>, SqlSurfaceError> {
+    if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select))) {
+        return Ok(Vec::new());
+    }
+    let mut st = ExtractState::for_limits(limits);
+    let Some((raw, outer)) = extract_at(tokens, &mut st, 1, true)? else {
+        return Ok(Vec::new());
+    };
+    let clause = resolve(
+        raw,
+        outer,
+        &[],
+        &mut st,
+        lookup,
+        limits,
+        LateralBindMode::Resolve,
+    )?;
+    drop(clause);
+    Ok(st.qualified)
 }
 
 /// 保存済み本文の依存先列挙専用の [`gate`]。左側の列の束縛を [`LateralBindMode::DependenciesOnly`] で切り離し、
@@ -1543,6 +1599,7 @@ mod tests {
             count: 0,
             max_tables: 8,
             max_depth: 4,
+            qualified: Vec::new(),
         };
         let err = extract_at(&body, &mut st, 2, false).expect_err("nested lateral");
         assert_eq!(err.wire_code(), "0A000");
@@ -1583,6 +1640,7 @@ mod tests {
             count: 0,
             max_tables: 8,
             max_depth: 4,
+            qualified: Vec::new(),
         };
         let (raws, _) = extract_at(&tokens, &mut st, 1, true)
             .expect("extract")
@@ -1611,6 +1669,7 @@ mod tests {
             count: 0,
             max_tables: 8,
             max_depth: 1,
+            qualified: Vec::new(),
         };
         assert!(extract_at(&tokens, &mut st, 1, true).is_ok());
         let err = extract_at(&tokens, &mut st, 2, true).expect_err("depth 2 > 1");

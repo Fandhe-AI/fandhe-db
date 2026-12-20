@@ -71,6 +71,8 @@ pub(crate) mod liveness;
 pub mod matview_cleanup;
 pub mod matview_executor;
 pub mod nesting_limits_opt;
+#[cfg(unix)]
+pub mod oid_floor_opt;
 pub mod plpgsql_limits_opt;
 pub mod protocol_dispatch;
 pub mod recursive_cte_limits_opt;
@@ -108,6 +110,7 @@ pub mod sparsevec_limits_opt;
 pub mod statement_timeout_opt;
 pub mod surface;
 pub mod sync_commit_wait;
+pub mod system_catalog_opt;
 pub mod temp_table_limits_opt;
 #[cfg(test)]
 mod test_util; // src 配下の単体テスト用の一時パス払い出し（Issue #2254）

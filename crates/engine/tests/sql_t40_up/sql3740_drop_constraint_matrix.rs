@@ -1029,43 +1029,52 @@ fn portal_bound_under_dropped_state_is_rejected_after_rollback_to() {
     }
 }
 
-/// DECLARE 済みカーソルの FETCH は、DROP の前に宣言しても後に宣言しても、DDL を積んだ Tx に共通の固定文言で拒否され、
-/// DROP を積まない世界では受理される。拒否は fail-closed 側で、行は何も返らない。
-// tracked: #3533
+const FETCH_ALL_T: &str = "Fetch(QueryResult { columns: [Scalar { name: \"id\", ty: BigInt }], rows: [ResultRow { id: 0, score: 0.0, cells: [SignedInteger(1)] }, ResultRow { id: 0, score: 0.0, cells: [SignedInteger(2)] }] })";
+
+/// DROP の後に宣言したカーソルの FETCH は受理し、DROP を積まない世界（オラクル）と結果・COMMIT 後の状態が一致する。
 #[test]
-fn cursor_fetch_after_drop_constraint_is_rejected_by_the_ddl_gate() {
+fn cursor_declared_after_drop_constraint_fetches_like_the_oracle() {
+    use Step::*;
+    let sc = Script::new(
+        D_CODE,
+        vec![
+            Drop,
+            Sql("DECLARE c CURSOR FOR SELECT id FROM t"),
+            Sql("FETCH ALL FROM c"),
+        ],
+    );
+    let got = play("sql3740-cur-after-tx", &sc, true);
+    let orc = play("sql3740-cur-after-or", &sc, false);
+    assert_eq!(got.steps.last(), Some(&Ok(FETCH_ALL_T.to_string())));
+    // オラクルは DROP を先に確定させるため、DROP の step の分だけ短い。
+    assert_eq!(got.steps[1..], orc.steps[..]);
+    assert_eq!(got.dumps, orc.dumps);
+}
+
+/// DROP の前に宣言したカーソルの FETCH は、DDL を積んだ Tx に共通の固定文言で拒否する（宣言時点の版と食い違う個体は
+/// 閉じる意図的な差。fail-closed で行は何も返らない）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn cursor_declared_before_drop_constraint_is_rejected_by_the_ddl_gate() {
     use Step::*;
     let gate = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
-    for (i, steps) in [
+    let sc = Script::new(
+        D_CODE,
         vec![
             Sql("DECLARE c CURSOR FOR SELECT id FROM t"),
             Drop,
             Sql("FETCH ALL FROM c"),
         ],
-        vec![
-            Drop,
-            Sql("DECLARE c CURSOR FOR SELECT id FROM t"),
-            Sql("FETCH ALL FROM c"),
-        ],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let sc = Script::new(D_CODE, steps);
-        let got = play(&format!("sql3740-cur-{i}-tx"), &sc, true);
-        let orc = play(&format!("sql3740-cur-{i}-or"), &sc, false);
-        assert!(
-            got.steps.contains(&Err(gate.to_string())),
-            "{i}: {:?}",
-            got.steps
-        );
-        assert_eq!(
-            orc.steps.last(),
-            Some(&Ok("Fetch(QueryResult { columns: [Scalar { name: \"id\", ty: BigInt }], rows: [ResultRow { id: 0, score: 0.0, cells: [SignedInteger(1)] }, ResultRow { id: 0, score: 0.0, cells: [SignedInteger(2)] }] })".to_string())),
-            "{i}"
-        );
-        assert_eq!(got.dumps, seed_dumps(), "{i}");
-    }
+    );
+    let got = play("sql3740-cur-before-tx", &sc, true);
+    let orc = play("sql3740-cur-before-or", &sc, false);
+    assert!(
+        got.steps.contains(&Err(gate.to_string())),
+        "{:?}",
+        got.steps
+    );
+    assert_eq!(orc.steps.last(), Some(&Ok(FETCH_ALL_T.to_string())));
+    assert_eq!(got.dumps, seed_dumps());
 }
 
 /// `PREPARE`・`EXECUTE` は DROP の有無と関係なく構文が受理されない（`42601`）。DROP の前後で文言も同じ。

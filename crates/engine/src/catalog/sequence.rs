@@ -1289,6 +1289,24 @@ pub(crate) fn nextval_in_txn(
     Ok((def.id, value))
 }
 
+/// 名前（relation キー）から SEQUENCE の定義を読み取り源で引く（`currval` の解決用）。解決は
+/// `nextval_in_txn` と同じ判定（他種別 `WrongObjectKind`・不在 `TableNotFound`）で、名前表はテナント非依存。
+pub(crate) fn resolve_sequence_in_src<R: ReadSource>(src: &R, name: &str) -> Result<SequenceDef> {
+    validate_relation_key(name)?;
+    let found = match src.open_table(SEQUENCES_TABLE) {
+        Ok(t) => t.get(sequence_key(name))?.map(|g| g.value().to_vec()),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    match found {
+        Some(bytes) => decode_sequence_def(&bytes),
+        None if super::relation_name_exists_in(src, name)? => {
+            Err(CatalogError::WrongObjectKind(name.to_string()))
+        }
+        None => Err(CatalogError::TableNotFound(name.to_string())),
+    }
+}
+
 /// 内部 ID `id` の SEQUENCE が定義として存在するか（`lastval` の存在確認用。TABLE-24・Issue #1691）。
 /// 名前ではなく ID で引くため、RENAME 後も真で、DROP 後に同名で作り直しても偽になる。走査は
 /// [`MAX_SEQUENCES`] 件で打ち切り、定義 blob の復号失敗は `CorruptSchema`（fail-closed）。
@@ -1464,6 +1482,12 @@ pub(crate) fn create_sequence_in_txn_evicting(
     table.insert(
         sequence_key(name),
         encode_sequence_def(id, params, params.start, None).as_slice(),
+    )?;
+    drop(table);
+    super::oid_ddl::register_created_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::Sequence,
+        name,
     )?;
     Ok(id)
 }
@@ -1990,7 +2014,12 @@ fn rename_sequence_with(
         table.remove(sequence_key(old))?;
         table.insert(sequence_key(new), bytes.as_slice())?;
     }
-    Ok(())
+    super::oid_ddl::move_renamed_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::Sequence,
+        old,
+        new,
+    )
 }
 
 /// SEQUENCE `name` を write txn 内で削除する（定義と全テナント分の状態行。[`Storage::drop_sequence`] と
@@ -2041,6 +2070,11 @@ fn drop_sequence_with(
         let mut table = write_txn.open_table_logged(SEQUENCES_TABLE)?;
         table.remove(sequence_key(name))?;
     }
+    super::oid_ddl::forget_dropped_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::Sequence,
+        name,
+    )?;
     delete_sequence_state_with(write_txn, id, interruptible)?;
     // 定義と同じ txn で全テナント分の ACL 行も消す（Issue #2235。残った行は `DROP ROLE` を永久に拒否する）。
     if interruptible {
@@ -2113,6 +2147,11 @@ fn drop_owned_sequences_with(
             let mut table = write_txn.open_table_logged(SEQUENCES_TABLE)?;
             table.remove(sequence_key(name))?;
         }
+        super::oid_ddl::forget_dropped_in_txn(
+            write_txn,
+            super::oid_ledger::OidObjectKind::Sequence,
+            name,
+        )?;
         delete_sequence_state_with(write_txn, def.id, interruptible)?;
         if interruptible {
             super::privilege::remove_sequence_acl_interruptible_in_txn(write_txn, def.id)?;
@@ -2338,6 +2377,13 @@ pub(crate) fn apply_sequence_moves_in_txn(
         };
         table.remove(sequence_key(old_name))?;
         table.insert(sequence_key(new_name), blob.as_slice())?;
+        drop(table);
+        super::oid_ddl::move_renamed_in_txn(
+            write_txn,
+            super::oid_ledger::OidObjectKind::Sequence,
+            old_name,
+            new_name,
+        )?;
     }
     Ok(())
 }

@@ -1042,7 +1042,7 @@ impl Storage {
                 crate::interrupt::check_reason_at("schema_drop_views")
                     .map_err(CatalogError::Interrupted)?;
             }
-            super::drop_view_in_txn(write_txn, view, &mut ddl_notes)?;
+            super::drop_view_in_txn(write_txn, view, &mut ddl_notes, interruptible)?;
         }
         // (3) 配下の表（所有 SEQUENCE も道連れ）。
         let mut dropped_sequence_ids: Vec<u64> = Vec::new();
@@ -1100,6 +1100,8 @@ impl Storage {
             &prefix,
             interruptible,
         )?;
+        // 個々の削除で消し損ねた台帳の行を、配下の閉じた範囲だけ読んで消す（安全網）。
+        super::oid_ddl::forget_schema_objects_in_txn(write_txn, id, interruptible)?;
         // (5) SCHEMA 行。
         {
             let mut table = write_txn.open_table_logged(SCHEMAS_TABLE)?;

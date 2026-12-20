@@ -248,7 +248,7 @@ fn name_checks_follow_the_write_txn() {
 
 /// 同じ Tx で DROP した名前の再作成は成功し、`removed` の印で以降の非 DDL 文は閉じる。
 #[test]
-// tracked: #3533
+// tracked: #4335
 fn recreating_a_dropped_name_marks_removed() {
     let (core, _g) = world("sql3860-recreate");
     auto_ok(&core, "alice", "CREATE TABLE gone_t (n INTEGER)");
@@ -269,9 +269,35 @@ fn recreating_a_dropped_name_marks_removed() {
     tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
 }
 
-/// 名前が消える DDL の後は従来どおり固定文言の `0A000`（表も行も残らない）。
+/// 結線済みの RENAME TO の後の CTAS は受理し、新名を読む（旧名は `42P01`）。
 #[test]
-// tracked: #3533
+fn ctas_after_rename_is_accepted_and_reads_the_new_name() {
+    let (core, _g) = world("sql3860-renamed");
+    let mut s = ddl_session();
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
+    tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "ALTER TABLE src RENAME TO src2",
+    );
+    let out = tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "CREATE TABLE dst AS SELECT id FROM src2",
+    );
+    assert_eq!(rows_of(&out), Some(2));
+    tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
+    assert_eq!(count(&core, "alice", "dst"), Err("42P01".to_string()));
+}
+
+/// 改名先が確定済みの名前（`removed`）の後は従来どおり固定文言の `0A000`（表も行も残らない）。
+#[test]
+// tracked: #4335
 fn ctas_after_removed_ddl_is_rejected_with_the_fixed_message() {
     let (core, _g) = world("sql3860-removed");
     let mut s = ddl_session();
@@ -284,12 +310,19 @@ fn ctas_after_removed_ddl_is_rejected_with_the_fixed_message() {
         &mut t,
         "ALTER TABLE src RENAME TO src2",
     );
+    tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "ALTER TABLE src2 RENAME TO src",
+    );
     let err = tx(
         &core,
         "alice",
         &mut s,
         &mut t,
-        "CREATE TABLE dst AS SELECT id FROM src2",
+        "CREATE TABLE dst AS SELECT id FROM src",
     )
     .unwrap_err();
     assert_eq!(err.wire_code(), "0A000");

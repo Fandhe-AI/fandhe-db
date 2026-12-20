@@ -915,6 +915,11 @@ fn insert_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewD
     // 新規作成（同名があれば上で拒否済み）した matview の所有者として、予約された作成者を同じ txn に書く
     // （Issue #2236。作成の全経路がこの関数を通る）。
     super::privilege::owner::apply_pending_relation_owner_in_txn(write_txn, &def.name)?;
+    super::oid_ddl::register_created_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::MaterializedView,
+        &def.name,
+    )?;
     Ok(())
 }
 
@@ -968,7 +973,7 @@ fn matview_unique_index_defs_in_txn(
 /// 読むのは実行者のキーへの点 `get`（[`unique_validity::read_unique_validity`]）と索引カタログの走査
 /// （全体状態でテナントのデータに依存しない）だけで、他文脈の状態・有無・実体量は読まない（読むと成否や
 /// 所要時間が別の観測経路になる）。無効・印なし・判定不能は `false`（fail-closed）。走査上限・宣言の
-/// decode 失敗は `Err`。
+/// decode 失敗は `Err`。更新待ち・更新失敗の文脈も旧実体の時点の有効性で判定し、印は読まない（#4316）。
 ///
 /// matview の UNIQUE 宣言を `ON CONFLICT` の裁定など他の一意性判断に読む変更を将来入れる場合は、
 /// この関数（または同じ規則）を通すこと。現状そのような経路は無く、matview への書き込みは `42809` で拒否される。
@@ -1204,6 +1209,11 @@ pub(crate) fn create_matview_index_in_txn(
         let mut table = write_txn.open_table_logged(INDEX_CATALOG_TABLE)?;
         table.insert(def.name.as_str(), encoded)?;
     }
+    super::oid_ddl::register_created_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::Index,
+        &def.name,
+    )?;
     if let (true, Some(key)) = (def.unique, executor) {
         // 実行者の文脈の走査が成功した（違反なし）ので、その文脈だけでこの索引を有効にする。
         let current = matview_unique_index_defs_in_txn(write_txn, &def.table)?;
@@ -1276,7 +1286,7 @@ fn write_entities_in_txn(
                 enforce_unique_rows(&sets, rows, false)?;
             }
         }
-        validity = unique_validity::encode_eligible_entries(&defs)?;
+        validity = unique_validity::encode_eligible_entries(&defs, generation)?;
     }
     delete_all_meta_in_txn(write_txn, name, generation)?;
     delete_rows_table_in_txn(write_txn, name, generation)?;
@@ -1503,7 +1513,7 @@ pub(crate) fn write_context_entity_in_txn(
         enforce_unique_rows(&sets, rows, interruptible)?;
     }
     // 書き込み後に論理エラーを返す余地を残さないよう、記録する値は書き込み前に符号化しておく。
-    let validity = unique_validity::encode_eligible_entries(&defs)?;
+    let validity = unique_validity::encode_eligible_entries(&defs, loc.generation())?;
     // 符号化前提（テナント ID の非空・長さ上限）は行数に関係なく先に検査する。行ループ内だけで
     // 検査すると行 0 件の文脈で素通りし、行ありの文脈と成否が分かれる（空・非空の parity 崩れ）。
     if ctx.tenant_id().is_empty() || u8::try_from(ctx.tenant_id().len()).is_err() {
@@ -1671,6 +1681,8 @@ fn delete_context_entity_in_txn(
 /// 旧レイアウトが「帰属待ちの状態」のとき（[`legacy_layout_pending_in`]）は、書かずに固定文言の `CorruptSchema`
 /// （他の全文脈の旧実体を読めなくしない）。世代 0・定義なしも `CorruptSchema`（書く前に判定する）。
 ///
+/// `interruptible` は Tx 内の REFRESH だけが真（行ループで期限・切断を確認する）。
+///
 /// 注意: `Err` を返した時点で、旧実体の削除が txn に残っていることがある（削除の後の検査・符号化・一意性の
 /// 失敗）。呼び出し元は `Err` では必ず txn を破棄する。REFRESH の他文脈のように
 /// [`is_context_local_failure`] を「飛ばしてよい」と扱って commit に進むと、旧実体の削除だけが確定する。
@@ -1680,6 +1692,7 @@ pub(crate) fn replace_context_entity_in_txn(
     ctx: &PolicyContext,
     rows: &[Vec<Value>],
     max_rows_per_context: usize,
+    interruptible: bool,
 ) -> Result<()> {
     let (loc, _) = resolve_for_write(write_txn, &def.name)?;
     if entity_location::legacy_pending_in(write_txn, &def.name, loc.generation())? {
@@ -1696,7 +1709,7 @@ pub(crate) fn replace_context_entity_in_txn(
         rows,
         &mut Vec::new(),
         max_rows_per_context,
-        false,
+        interruptible,
     )
 }
 
@@ -1711,6 +1724,69 @@ pub(crate) fn finish_streamed_create_in_txn(
     Ok(())
 }
 
+/// 定義を 1 回だけ点 `get` し、同じ blob から定義の復号と世代・版を読む（世代の判定と定義が食い違わない）。
+fn load_def_and_lineage_in<R: ReadSource>(
+    read_txn: &R,
+    name: &str,
+) -> Result<(MaterializedViewDef, MatviewLineage)> {
+    let table = match read_txn.open_table(MATERIALIZED_VIEWS_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Err(CatalogError::ViewNotFound(name.to_string()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let guard = table
+        .get(name)?
+        .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
+    let lineage = lineage::lineage_of_bytes(guard.value())?;
+    Ok((decode_materialized_view_def(name, guard.value())?, lineage))
+}
+
+/// 文脈 `key` の現行世代のメタを点読みする（世代つきを先に、無ければ帰属済みの旧レイアウト #3938。
+/// 世代 0 は旧レイアウトのみ）。戻り値は（件数, 行表名）。他文脈のキーは読まない（旧レイアウトの
+/// 帰属判定の先頭点検を除く）。
+fn read_context_meta_in<R: ReadSource>(
+    read_txn: &R,
+    name: &str,
+    lineage: MatviewLineage,
+    key: &ContextKey,
+) -> Result<Option<(u64, String)>> {
+    match resolved_of(name, lineage) {
+        Resolved::At(loc, definition_version) => {
+            entity_location::read_meta_in(read_txn, name, loc, definition_version, key)
+        }
+        Resolved::Unattributed => entity_location::read_unattributed_meta_in(read_txn, name, key),
+        Resolved::NoDefinition => Ok(None),
+    }
+}
+
+/// 実行者の文脈 `ctx` が「実体化済み」か（`populated` 真かつ現行世代の自分のメタが読めて decode できる）。
+/// `read_materialized_view_in` が `Some` を返す条件のうち行の読み出しを除いたものと同じ述語。
+/// - 他文脈の状態は読まない。
+/// - 破損・形式違反は `Ok(false)`（fail-closed）。`Err` は定義の欠如（`ViewNotFound`）と I/O エラーだけ。
+pub(crate) fn context_materialized_in<R: ReadSource>(
+    read_txn: &R,
+    name: &str,
+    ctx: &PolicyContext,
+) -> Result<bool> {
+    validate_relation_key(name)?;
+    let (def, lineage) = match load_def_and_lineage_in(read_txn, name) {
+        Ok(v) => v,
+        Err(CatalogError::CorruptSchema(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !def.populated {
+        return Ok(false);
+    }
+    let key = ContextKey::from_context(ctx);
+    match read_context_meta_in(read_txn, name, lineage, &key) {
+        Ok(found) => Ok(found.is_some()),
+        Err(CatalogError::CorruptSchema(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// `ctx` に対応する実体を、呼び出し元の読み取り源 `read_txn` から読む。定義が無ければ
 /// `Err(ViewNotFound)`、その文脈の実体が無ければ `Ok(None)`（未実体化）。確定済みスナップ
 /// ショットでも明示トランザクション／実体化中の write txn でも同じコードで読めるよう
@@ -1722,37 +1798,14 @@ pub(crate) fn read_materialized_view_in<R: ReadSource>(
     ctx: &PolicyContext,
 ) -> Result<Option<MaterializedViewEntity>> {
     validate_relation_key(name)?;
-    // 定義を 1 回だけ点 `get` し、同じ blob から定義の復号と世代・版を読む（世代の判定と定義が食い違わない）。
-    let (def, resolved) = {
-        let table = match read_txn.open_table(MATERIALIZED_VIEWS_TABLE) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => {
-                return Err(CatalogError::ViewNotFound(name.to_string()));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let guard = table
-            .get(name)?
-            .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
-        let lineage = lineage::lineage_of_bytes(guard.value())?;
-        (decode_materialized_view_def(name, guard.value())?, lineage)
-    };
+    let (def, resolved) = load_def_and_lineage_in(read_txn, name)?;
     // 未実体化（`populated` 偽）は、実体を見る前に全文脈で `Ok(None)`（`55000`）。世代が違う実体・
     // 世代 0（未帰属の v1）は旧レイアウトだけを読み取り専用で読む（Issue #3938）。世代が違う実体は読まない（Issue #3937）。
     if !def.populated {
         return Ok(None);
     }
     let key = ContextKey::from_context(ctx);
-    let resolved = resolved_of(name, resolved);
-    // 世代つきのメタを先に見て、無いときだけ帰属済みの旧レイアウト（#3938）を読む。行表名もメタの出所で決まる。
-    let found = match resolved {
-        Resolved::At(loc, definition_version) => {
-            entity_location::read_meta_in(read_txn, name, loc, definition_version, &key)?
-        }
-        // 世代 0（移行前の v1）は旧レイアウトを読み取り専用で読む。書き込みは移行後に限る（Issue #3938）。
-        Resolved::Unattributed => entity_location::read_unattributed_meta_in(read_txn, name, &key)?,
-        Resolved::NoDefinition => None,
-    };
+    let found = read_context_meta_in(read_txn, name, resolved, &key)?;
     let Some((row_count, rows_table_name)) = found else {
         return Ok(None);
     };
@@ -1796,8 +1849,8 @@ impl Storage {
     /// `name` が relation の名前空間（表・ビュー・索引・matview・SEQUENCE）で使用済みかを、**確定済みの
     /// スナップショット（read txn）の点引きだけ**で返す（何も作らず、書き込み用の表を開かない）。Tx 内の
     /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS]` が、writer を取得した**後**に呼ぶ早期の存在確認専用
-    /// （Issue #3555）。writer を保持している間は他の commit が無く、先行する DDL を積んだ Tx の CREATE は
-    /// `core/txn_matview_ddl.rs` が `0A000` で拒否済みなので、スナップショットは write txn の起点と一致する。
+    /// （Issue #3555）。writer を保持している間は他の commit が無く、DDL を積む前の Tx ではスナップショットが write txn の起点と
+    /// 一致する。DDL を積んだ後の CREATE は `core/txn_matview_ddl.rs` が write txn 上で確認する（Issue #4340）。
     /// 最終的な衝突判定（`42P07`・`IF NOT EXISTS` の skip）は `begin_streamed_create_in_txn` が write txn 上で行う。
     pub(crate) fn relation_name_taken_snapshot(&self, name: &str) -> Result<bool> {
         if self.relation_name_exists(name)? {
@@ -1944,87 +1997,125 @@ impl Storage {
         if_exists: bool,
         behavior: DropBehavior,
     ) -> Result<DropMaterializedViewsReport> {
-        let mut targets: Vec<&str> = Vec::new();
         for name in names {
             validate_relation_key(name)?;
-            if !targets.contains(&name.as_str()) {
-                targets.push(name.as_str());
-            }
         }
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        let mut existing: Vec<&str> = Vec::new();
-        let mut skipped: Vec<String> = Vec::new();
-        for &name in &targets {
-            if super::materialized_view_exists_in_txn(&write_txn, name)? {
-                existing.push(name);
-            } else if super::table_exists_in_txn(&write_txn, name)?
-                || super::view_exists_in_txn(&write_txn, name)?
-                || super::index_name_exists_in_txn(&write_txn, name)?
-                || super::sequence::sequence_exists_in_txn(&write_txn, name)?
-            {
-                return Err(CatalogError::WrongObjectKind(name.to_string()));
-            } else if if_exists {
-                skipped.push(name.to_string());
-            } else {
-                return Err(CatalogError::ViewNotFound(name.to_string()));
-            }
-        }
-        if existing.is_empty() {
+        let report = drop_materialized_views_in_txn(&write_txn, names, if_exists, behavior, false)?;
+        if report.dropped == 0 {
             // 副作用ゼロ。txn は commit せず破棄する。
-            return Ok(DropMaterializedViewsReport {
-                dropped: 0,
-                skipped,
-                cascaded: Vec::new(),
-            });
+            return Ok(report);
         }
-        let mut cascaded: Vec<CascadedObject> = Vec::new();
-        // DDL 印の候補（Issue #3707）。連鎖削除分と対象の matview を、最後にまとめて記録する。
-        let mut notes: Vec<String> = Vec::new();
-        match behavior {
-            DropBehavior::Restrict => {
-                for &name in &existing {
-                    let referencing = materialized_views_referencing_in_txn(&write_txn, name)?;
-                    if referencing.iter().any(|r| !existing.contains(&r.as_str())) {
-                        return Err(CatalogError::DependentViewsExist(name.to_string()));
-                    }
-                }
-            }
-            DropBehavior::Cascade => {
-                let roots: Vec<super::dependency::DropTarget> = existing
-                    .iter()
-                    .map(|n| super::dependency::DropTarget::MaterializedView((*n).to_string()))
-                    .collect();
-                let closure =
-                    super::dependency::enumerate_drop_dependents_in_txn(&write_txn, &roots)?;
-                if closure.conservative {
-                    let first = existing.first().copied().unwrap_or_default();
-                    return Err(CatalogError::DependentViewsExist(first.to_string()));
-                }
-                let (applied, cascade_notes) =
-                    super::apply_cascaded_objects_in_txn(&write_txn, closure.objects, false)?;
-                cascaded = applied;
-                notes.extend(cascade_notes);
-            }
-        }
-        for &name in &existing {
-            drop_materialized_view_in_txn(&write_txn, name)?;
-            notes.push(name.to_string());
-            bump_table_generation_in_txn(&write_txn, name)?;
-        }
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
-        // 書き込みをすべて終えた後に 1 回だけ記録する（Issue #3707。自動コミットは従来どおり中断しない）。
-        super::apply_ddl_records(&write_txn, &notes);
-        let dropped = existing.len();
+        // 表単位の世代の bump は `drop_materialized_views_in_txn` が `bump_table_generation_in_txn` で済ませている。
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(super::convert_storage_error)?;
-        Ok(DropMaterializedViewsReport {
-            dropped,
-            skipped,
-            cascaded,
-        })
+        Ok(report)
     }
+}
+
+/// [`Storage::drop_materialized_views`] の本体（commit はしない）。autocommit は専用 txn、Tx は共有 write txn で呼ぶ。
+/// `interruptible` が真（Tx のみ）なら、解決・依存列挙・連鎖削除・実体の削除に間引き付きの確認点を置き、
+/// DDL 印は最後の確認の後に 1 回だけ記録する（Issue #3707）。偽は従来どおり中断しない。
+/// 全件 skip のときは何も書かず `dropped == 0` を返す。
+pub(crate) fn drop_materialized_views_in_txn(
+    write_txn: &redb::WriteTransaction,
+    names: &[String],
+    if_exists: bool,
+    behavior: DropBehavior,
+    interruptible: bool,
+) -> Result<DropMaterializedViewsReport> {
+    let mut targets: Vec<&str> = Vec::new();
+    for name in names {
+        validate_relation_key(name)?;
+        if !targets.contains(&name.as_str()) {
+            targets.push(name.as_str());
+        }
+    }
+    let check = |site: &'static str| -> Result<()> {
+        if interruptible {
+            crate::interrupt::check_reason_at(site).map_err(CatalogError::Interrupted)?;
+        }
+        Ok(())
+    };
+    let mut existing: Vec<&str> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for &name in &targets {
+        check("matview_drop_resolve")?;
+        if super::materialized_view_exists_in_txn(write_txn, name)? {
+            existing.push(name);
+        } else if super::table_exists_in_txn(write_txn, name)?
+            || super::view_exists_in_txn(write_txn, name)?
+            || super::index_name_exists_in_txn(write_txn, name)?
+            || super::sequence::sequence_exists_in_txn(write_txn, name)?
+        {
+            return Err(CatalogError::WrongObjectKind(name.to_string()));
+        } else if if_exists {
+            skipped.push(name.to_string());
+        } else {
+            return Err(CatalogError::ViewNotFound(name.to_string()));
+        }
+    }
+    if existing.is_empty() {
+        return Ok(DropMaterializedViewsReport {
+            dropped: 0,
+            skipped,
+            cascaded: Vec::new(),
+        });
+    }
+    let mut cascaded: Vec<CascadedObject> = Vec::new();
+    // DDL 印の候補（Issue #3707）。連鎖削除分と対象の matview を、最後にまとめて記録する。
+    let mut notes: Vec<String> = Vec::new();
+    match behavior {
+        DropBehavior::Restrict => {
+            for &name in &existing {
+                check("matview_drop_restrict")?;
+                let referencing =
+                    materialized_views_referencing_with(write_txn, name, interruptible)?;
+                if referencing.iter().any(|r| !existing.contains(&r.as_str())) {
+                    return Err(CatalogError::DependentViewsExist(name.to_string()));
+                }
+            }
+        }
+        DropBehavior::Cascade => {
+            check("matview_drop_enumerate")?;
+            let roots: Vec<super::dependency::DropTarget> = existing
+                .iter()
+                .map(|n| super::dependency::DropTarget::MaterializedView((*n).to_string()))
+                .collect();
+            let closure = super::dependency::enumerate_drop_dependents_with(
+                write_txn,
+                &roots,
+                interruptible,
+            )?;
+            if closure.conservative {
+                let first = existing.first().copied().unwrap_or_default();
+                return Err(CatalogError::DependentViewsExist(first.to_string()));
+            }
+            let (applied, cascade_notes) =
+                super::apply_cascaded_objects_in_txn(write_txn, closure.objects, interruptible)?;
+            cascaded = applied;
+            notes.extend(cascade_notes);
+        }
+    }
+    for &name in &existing {
+        check("matview_drop_apply")?;
+        drop_materialized_view_with(write_txn, name, interruptible)?;
+        notes.push(name.to_string());
+        bump_table_generation_in_txn(write_txn, name)?;
+    }
+    // commit 記録（SQL-38・Issue #2404）: 書き込みをすべて終えた後に 1 回だけ記録する（Issue #3707）。
+    if interruptible {
+        super::confirm_ddl_records_then_note(write_txn, &notes)?;
+    } else {
+        super::apply_ddl_records(write_txn, &notes);
+    }
+    Ok(DropMaterializedViewsReport {
+        dropped: existing.len(),
+        skipped,
+        cascaded,
+    })
 }
 
 /// [`Storage::drop_materialized_views`] の結果。名前以外のテナント固有の情報は持たない。
@@ -2077,9 +2168,14 @@ pub(crate) fn drop_materialized_view_with(
             return Err(CatalogError::ViewNotFound(name.to_string()));
         }
     }
+    super::oid_ddl::forget_dropped_in_txn(
+        write_txn,
+        super::oid_ledger::OidObjectKind::MaterializedView,
+        name,
+    )?;
     super::relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
-    // 一意性の有効性は鍵に世代を持たないので、掃除要求に任せず同じ txn で消す（作り直しが古い「有効」を
-    // 引き継がない。Issue #3858・#3947）。件数は UNIQUE 索引を持つ文脈数で、実体の行数には依存しない。
+    // 一意性の有効性は値に世代を持ち、読み取りも世代を照合する。多重防御として掃除要求に任せず同じ txn でも消す
+    // （Issue #3858・#3947・#4315）。件数は UNIQUE 索引を持つ文脈数で、実体の行数には依存しない。
     unique_validity::remove_all_unique_validity_with(write_txn, name, interruptible)?;
     // 実体（世代つきのメタ・行表・印）は消さず、（名前・世代）の掃除要求を書く（TABLE-42。Issue #3947）。
     // 要求を起点にした削除は掃除ジョブ（#3949）が行う。読み取りは定義が無いので `42P01`、作り直しは新しい世代。

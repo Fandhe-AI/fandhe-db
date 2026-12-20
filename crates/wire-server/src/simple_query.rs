@@ -655,6 +655,8 @@ fn run_statement_as<'e, S: WireStream>(
     // PL/pgSQL の `RAISE NOTICE` 等の通知を、この 1 文の実行区間だけ溜める（Issue #2227・SQL-70）。
     // 区間は実行の外側（緊急応答の登録区間の外）に張り、応答の最初のフレームより前に書き出す。
     let notices = engine::notice::StatementNotices::enter();
+    // 古い記録を捨ててから実行し、この文が動かした個体を取る（応答を届けられないときに id で閉じる）。
+    let _ = txn.take_cursor_motion();
     let outcome = match role {
         StatementRole::Standalone => execute_with_emergency_registration(stream, || {
             engine.execute_sql_in_txn(ctx, session, txn, stmt_sql)
@@ -669,10 +671,12 @@ fn run_statement_as<'e, S: WireStream>(
         }),
     };
     let pending_notices = notices.finish();
+    let moved = txn.take_cursor_motion();
     // 同期レプリケーション（Issue #2245）: この文が commit した LSN の確認を、応答を 1 バイトも書く前に待つ
     // （書き込みゲートの permit は engine から戻った時点で解放済み）。確認が取れなければ、commit 済みの成功
     // 応答を `state=may_be_committed` のエラーへ差し替える。
     if crate::sync_commit_wait::await_sync_commit(engine, || false).is_err() {
+        close_moved_cursor(txn, moved);
         crate::sync_commit_wait::write_not_confirmed(stream)?;
         // commit が成功した暗黙トランザクションの最後の文は、セッションを巻き戻さない。
         return Ok(if role == StatementRole::ImplicitFinal && outcome.is_ok() {
@@ -684,17 +688,24 @@ fn run_statement_as<'e, S: WireStream>(
     crate::error_response::write_notices(stream, &pending_notices)?;
 
     match outcome {
-        Ok(outcome) => match map_outcome(outcome) {
-            OutcomeResponse::Rows { result, shape } => {
-                let sent = result.rows.len();
-                let tag = shape.render(sent);
-                respond_rows_with_tag(stream, &result, &tag, finish, session, txn)
+        Ok(outcome) => {
+            let status = match map_outcome(outcome) {
+                OutcomeResponse::Rows { result, shape } => {
+                    let sent = result.rows.len();
+                    let tag = shape.render(sent);
+                    respond_rows_with_tag(stream, &result, &tag, finish, session, txn)
+                }
+                OutcomeResponse::Command { tag } => {
+                    respond_command_complete(stream, &tag, finish, session, txn)
+                }
+            }?;
+            if status != StatementStatus::Completed {
+                close_moved_cursor(txn, moved);
             }
-            OutcomeResponse::Command { tag } => {
-                respond_command_complete(stream, &tag, finish, session, txn)
-            }
-        },
+            Ok(status)
+        }
         Err(e) => {
+            close_moved_cursor(txn, moved);
             // `engine::core::EngineCore::execute_sql_in_txn`／
             // `execute_parsed_in_txn` はエラー時に必ず `txn` の状態を確定させて
             // から返す（`Active` 中は `fail()` 済み・`Failed` 中の再エラーは
@@ -703,6 +714,14 @@ fn run_statement_as<'e, S: WireStream>(
             respond_sql_error(stream, &e)?;
             Ok(StatementStatus::Failed)
         }
+    }
+}
+
+/// 応答を届けられなかった（または暗黙 Tx の commit が失敗した）取得が動かした個体を id で閉じる。
+/// `WITHOUT HOLD`・不在の id は何もしない。
+fn close_moved_cursor(txn: &mut SessionTransaction<'_>, moved: Option<u64>) {
+    if let Some(id) = moved {
+        let _ = txn.close_abandoned_cursor(id);
     }
 }
 
@@ -740,6 +759,17 @@ pub(crate) fn execute_with_emergency_registration<S: WireStream>(
     stream: &mut S,
     f: impl FnOnce() -> Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError>,
 ) -> Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError> {
+    execute_with_emergency_registration_as(stream, true, f)
+}
+
+/// [`execute_with_emergency_registration`] の本体。`inject` は feature `fault-injection` 限定の commit 後 panic 注入
+/// （Issue #705）を行うか。commit しない文（Sync 区間の暗黙 Tx の途中の Execute）は `false` を渡す。
+/// 緊急応答の登録は `inject` に関わらず常に行う。
+pub(crate) fn execute_with_emergency_registration_as<S: WireStream>(
+    stream: &mut S,
+    inject: bool,
+    f: impl FnOnce() -> Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError>,
+) -> Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError> {
     let _emergency_registration = register_emergency_response(stream);
     let outcome = f();
     // Issue #705（テスト専用・feature `fault-injection` 限定）: 直前行の
@@ -751,7 +781,11 @@ pub(crate) fn execute_with_emergency_registration<S: WireStream>(
     // ここより後ろへ移動してはならない。feature 無効時はこの呼び出し
     // ごとコンパイルされず、既定ビルドの挙動・コード生成は完全に不変。
     #[cfg(feature = "fault-injection")]
-    crate::fault_injection::maybe_panic_after_commit(&outcome);
+    if inject {
+        crate::fault_injection::maybe_panic_after_commit(&outcome);
+    }
+    #[cfg(not(feature = "fault-injection"))]
+    let _ = inject;
     outcome
 }
 

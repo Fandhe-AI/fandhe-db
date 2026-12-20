@@ -1,7 +1,7 @@
 //! SCHEMA の USAGE の `GRANT` だけを積んだ明示 Tx（`BEGIN; GRANT USAGE ON SCHEMA s TO rb; ...`）の後の拡張クエリが
 //! wire 越しに受理されること（SQL-80・SQL-40 のポインタ、Issue #4040。親 #3700）を、生バイトの wire クライアントで検証する。
 //! 接続は users ファイルのユーザーと同名の LOGIN ロールへ束縛される（ACL を引く主体）。本番の呼び出し順
-//! （Parse → Describe(S) → Bind → Describe(P) → Execute → Sync）で受理され、閉じたままの形は `0A000` になり、
+//! （Parse → Describe(S) → Bind → Describe(P) → Execute → Sync）で受理され、
 //! 他テナントの同名 SCHEMA の付与は応答に影響しない。REVOKE の後の `42501` は engine の `sql4040_*` が固定する。
 
 use crate::common;
@@ -53,6 +53,14 @@ fn serve() -> (std::net::SocketAddr, temp_db::CleanupGuard) {
             tenant,
             Some(owner_id),
             "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+        );
+        setup(
+            &core,
+            tenant,
+            Some(owner_id),
+            &format!(
+                "INSERT INTO s.t (id, body) VALUES (1, 'seed') USING OPERATION_ID 'seed-{tenant}'"
+            ),
         );
     }
     // bob 側の付与は alice の応答に影響しない。
@@ -145,10 +153,9 @@ fn usage_grant_tx_accepts_the_extended_protocol() {
     expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-/// 閉じたままの形（結合 DML）は、拡張クエリでも `0A000` で拒否される。
-// tracked: #3533
+/// データ変更 CTE は、拡張クエリでも受理され、ROLLBACK の後に残らない。
 #[test]
-fn unsupported_forms_stay_closed_over_the_extended_protocol() {
+fn data_modifying_cte_is_accepted_over_the_extended_protocol() {
     let (addr, _g) = serve();
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
     expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
@@ -157,6 +164,14 @@ fn unsupported_forms_stay_closed_over_the_extended_protocol() {
         &mut alice,
         "WITH d AS (DELETE FROM s.t RETURNING id) SELECT id FROM d",
     );
-    assert_eq!(r.error.as_deref(), Some("0A000"), "{:?}", r.types);
+    assert_eq!(r.error, None, "{:?}", r.types);
     expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');
+    // 削除は取り消され、確定済みの行が残る。
+    let r = extended(&mut alice, "SELECT id FROM s.t");
+    assert_eq!(r.error, None, "{:?}", r.types);
+    assert!(
+        r.types.contains(&b'D'),
+        "row must survive ROLLBACK: {:?}",
+        r.types
+    );
 }

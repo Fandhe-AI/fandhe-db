@@ -116,8 +116,6 @@ fn cell(who: Who, extended: bool, in_tx: bool, sql: &str) -> String {
 const Q: &str = "SELECT path, tag FROM files USING PLAN('find alpha') LIMIT 10";
 
 const OK: &str = "SELECT 1 [c.md,NULL] [InTransaction]";
-/// 拡張クエリの束縛ロールは DDL 済みの Tx で固定文言（名前・存在・件数を含まない）。基準より広く通らない。
-const A0: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [InTransaction]";
 /// 簡易クエリの権限拒否（文が `Failed` にする）。
 const D_S: &str = "42501: permission denied for relation [Failed]";
 /// 拡張クエリの権限拒否（Bind の段で止まり、Tx は `InTransaction` のまま）。
@@ -139,7 +137,7 @@ fn table() -> Vec<(Who, bool, &'static str, &'static str)> {
     use Grant::*;
     v.extend([
         (Who::Acl(Select), false, OK, OK),
-        (Who::Acl(Select), true, OK, A0),
+        (Who::Acl(Select), true, OK, OK),
         (Who::Acl(Nothing), false, D_S, D_S),
         (Who::Acl(Nothing), true, D_E, D_E),
         (Who::Acl(Revoked), false, D_S, D_S),
@@ -150,9 +148,8 @@ fn table() -> Vec<(Who, bool, &'static str, &'static str)> {
 
 /// 主体ごとの `BEGIN` → DDL（所有者）→ `SELECT ... USING PLAN`（主体）の結果表（簡易・拡張）。基準（同じ DDL を確定させた
 /// 世界の Tx）と DDL を積んだ Tx の両方を絶対値で固定する。権限は確定済みの `REVOKE` の後に古い権限で通らず、権限の無い主体は
-/// DDL の有無によらず同じ `42501`。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000` で、どの権限でも
-/// 基準より広く通らない（#3533 の残件）。
-// tracked: #3533
+/// DDL の有無によらず同じ `42501`。ACL の対象の拡張クエリも基準と一致し、どの権限でも
+/// 基準より広く通らない（Issue #4343）。
 #[test]
 fn bound_role_matrix_after_ddl_is_pinned_per_principal_and_entry() {
     for (who, extended, base, ddl) in table() {

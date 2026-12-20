@@ -86,10 +86,10 @@ fn view_writes_and_do_stay_closed() {
     }
 }
 
-/// 混在と一時表の COPY は書き込みでも閉じたまま。
-// tracked: #3533
+/// 一時表の COPY は書き込みでも閉じたまま。RLS との混在は受理し、行セキュリティで `42501`（オラクルと同じ）。
+// tracked: #4341
 #[test]
-fn mixtures_and_temp_copy_stay_closed() {
+fn mixtures_are_accepted_and_temp_copy_stays_closed() {
     let (core, _g) = world("sql4152-mix", false);
     let mut a = owner(0);
     run(&core, "alice", &mut a, "CREATE TEMP TABLE tmp (a TEXT)");
@@ -109,7 +109,12 @@ fn mixtures_and_temp_copy_stay_closed() {
             step_ok(&core, "alice", &mut a, &mut txn, d);
         }
         let r = step(&core, "alice", &mut a, &mut txn, sql);
-        assert!(r.starts_with("0A000|"), "{sql}: {r}");
+        let want = if sql.starts_with("COPY") {
+            "0A000|"
+        } else {
+            "42501|new row violates row-level security policy"
+        };
+        assert!(r.starts_with(want), "{sql}: {r}");
         let _ = step(&core, "alice", &mut a, &mut txn, "ROLLBACK");
     }
 }

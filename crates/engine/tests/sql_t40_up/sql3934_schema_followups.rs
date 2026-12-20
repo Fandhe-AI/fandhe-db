@@ -10,8 +10,6 @@ use engine::sql::SqlOutcome;
 use crate::sql3744_owner_equivalent_extended_after_ddl::wire_ext;
 use crate::sql3934_common::*;
 
-const AFTER_PRIVILEGE_DDL: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-
 fn bound_session() -> SessionState {
     let mut s = ddl_session();
     assert!(s.bind_resolution_tenant("alice"));
@@ -293,21 +291,42 @@ fn ctas_after_grant(core: &EngineCore, grant: &str, target: &str, ext: bool) -> 
     out
 }
 
+/// オラクル: `GRANT` を autocommit で先に確定させた世界の、DDL を積んでいない Tx の CTAS。
+fn ctas_after_committed_grant(label: &str, grant: &str, target: &str, ext: bool) -> String {
+    let (core, _g) = grant_world(label, false);
+    let mut s = ra_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut s, grant)
+        .unwrap_or_else(|e| panic!("{grant}: {e:?}"));
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
+    let sql = format!("CREATE TABLE {target} AS SELECT n FROM tc USING OPERATION_ID 'g-1'");
+    let r = if ext {
+        wire_ext(&core, "alice", &mut s, &mut t, &sql, 1)
+    } else {
+        tx(&core, "alice", &mut s, &mut t, &sql)
+    };
+    let out = show(&r, &t);
+    tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
+    out
+}
+
 /// 同じ Tx の `GRANT`（表権限・SCHEMA の USAGE・CREATE）の後の CTAS は、作成先（public・SCHEMA 配下）と入口を問わず
-/// 固定文言で閉じ、Tx は Failed になり、表・台帳が残らない。文言に名前・内部キーを含まない。
-// tracked: #3533
+/// `GRANT` を先に確定させた世界（オラクル）と同じ応答になり、ROLLBACK の後に表・台帳が残らない（Issue #4347）。
 #[test]
-fn ctas_after_grant_is_closed_with_the_fixed_message() {
+fn ctas_after_grant_matches_the_oracle() {
     let (core, _g) = grant_world("sql3934-grant", false);
-    for grant in GRANTS {
+    for (n, grant) in GRANTS.iter().enumerate() {
         for target in ["dst", "sr.dst"] {
             for ext in [false, true] {
                 let got = ctas_after_grant(&core, grant, target, ext);
-                assert_eq!(
-                    got,
-                    format!("{AFTER_PRIVILEGE_DDL} [Failed]"),
-                    "{grant} / {target} / ext={ext}"
+                let oracle = ctas_after_committed_grant(
+                    &format!("sql3934-grant-o{n}-{}-{ext}", target.len()),
+                    grant,
+                    target,
+                    ext,
                 );
+                assert_eq!(got, oracle, "{grant} / {target} / ext={ext}");
+                assert!(got.starts_with("ok CTAS"), "{grant} / {target}: {got}");
                 for leak in ["tc", "sr", "rb", "#"] {
                     assert!(!got.contains(&format!(" {leak}")), "{got}");
                 }

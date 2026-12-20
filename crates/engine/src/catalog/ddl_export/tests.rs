@@ -136,7 +136,12 @@ fn storage_tables_are_classified_and_unknown_ones_fail_closed() {
         "matview_materialization_marks",
         "matview_cleanup_requests",
         "op_ledger",
+        "oid_ledger_forward",
+        "oid_ledger_reverse",
+        "oid_ledger_scope",
         "restore_generation",
+        "oid_floor_state",
+        "oid_floor_carried",
     ] {
         assert!(classify_redb_table(known).is_some(), "{known}");
     }

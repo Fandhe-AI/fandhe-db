@@ -97,11 +97,21 @@ impl TableRef {
 /// SELECT リスト・WHERE 句などが参照する列（修飾子は任意）。字句層の
 /// `Token::QualifiedIdent`（`sql::lexer`）が返す `(qualifier, name)` をそのまま
 /// 保持できる形にしている。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ColumnRef {
     qualifier: Option<String>,
     name: String,
+    /// 字句段が引用付き `"true"`／`"false"` として残した非修飾名か（等価比較には含めない）。
+    quoted_bool_word: bool,
 }
+
+impl PartialEq for ColumnRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.qualifier == other.qualifier && self.name == other.name
+    }
+}
+
+impl Eq for ColumnRef {}
 
 impl ColumnRef {
     /// 非修飾の列参照（`<col>`）。
@@ -109,7 +119,22 @@ impl ColumnRef {
         Self {
             qualifier: None,
             name: name.into(),
+            quoted_bool_word: false,
         }
+    }
+
+    /// 引用付き `"true"`／`"false"` の非修飾列参照（裸のリテラルと区別するための印を持つ）。
+    pub fn unqualified_quoted_bool_word(name: impl Into<String>) -> Self {
+        Self {
+            qualifier: None,
+            name: name.into(),
+            quoted_bool_word: true,
+        }
+    }
+
+    /// 引用付き `"true"`／`"false"` として読んだ列参照か。
+    pub fn is_quoted_bool_word(&self) -> bool {
+        self.quoted_bool_word
     }
 
     /// 修飾付きの列参照（`<qualifier>.<col>`）。
@@ -117,6 +142,7 @@ impl ColumnRef {
         Self {
             qualifier: Some(qualifier.into()),
             name: name.into(),
+            quoted_bool_word: false,
         }
     }
 

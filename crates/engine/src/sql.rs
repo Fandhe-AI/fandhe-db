@@ -127,9 +127,12 @@ mod serial_expansion_tests;
 pub(crate) mod set_expr;
 pub(crate) mod string_agg;
 pub(crate) mod temp_catalog;
+pub(crate) mod temp_oid;
 // DDL を積んだ Tx の文の区間だけ張る、write txn 上の表スキーマの重ね見（SQL-80・Issue #3313）。
 #[cfg(test)]
 mod temp_catalog_tests;
+#[cfg(test)]
+mod temp_oid_tests;
 #[cfg(test)]
 mod temp_on_commit_tests;
 pub(crate) mod temp_rows;
@@ -151,6 +154,7 @@ pub mod policy_ddl;
 pub(crate) mod privilege_gate;
 pub mod role_ddl;
 pub(crate) mod routine_fold;
+pub(crate) mod sequence_scan;
 pub mod trigger_ddl;
 pub(crate) mod udf_load;
 pub(crate) mod upsert_add;
@@ -259,6 +263,7 @@ pub(crate) mod view_check;
 pub(crate) mod view_dml;
 pub(crate) mod view_insert;
 pub(crate) mod view_replace;
+pub(crate) mod view_resolution;
 pub(crate) mod view_updatable;
 pub(crate) mod view_write_scope;
 pub(crate) mod visible_cache;

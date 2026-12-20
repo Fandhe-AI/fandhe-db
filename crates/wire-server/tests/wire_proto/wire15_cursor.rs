@@ -900,8 +900,7 @@ fn wire15_declare_set_operation_and_cte_join_over_simple_query_isolates_tenants(
 // --- DECLARE の SCROLL／NO SCROLL・末尾 `;` の単独送信（Issue #3334・WIRE-27） ----
 
 /// psql と同じく末尾 `;` 付きで 1 文ずつ送る `DECLARE c SCROLL CURSOR ...;` → `FETCH`
-/// → `CLOSE` が通る。`WITH HOLD` は ErrorResponse `0A000` で Tx が `Failed`（`'E'`）になる。
-// tracked: #3340, #3341
+/// → `CLOSE` が通り、同じ形の `WITH HOLD` も受理されて COMMIT の後に `FETCH` できる。
 #[test]
 fn wire15_declare_scroll_cursor_with_trailing_semicolon_over_simple_query() {
     let (core, _guard) = new_core_with_rows();
@@ -921,13 +920,14 @@ fn wire15_declare_scroll_cursor_with_trailing_semicolon_over_simple_query() {
     assert_eq!(tag, "FETCH 2");
     simple_ok(&mut stream, "CLOSE c;", "CLOSE CURSOR");
 
-    send_simple_query(
+    simple_ok(
         &mut stream,
         "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
     );
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
-    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
-    simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
+    simple_ok(&mut stream, "COMMIT;", "COMMIT");
+    send_simple_query(&mut stream, "FETCH 2 FROM h;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 2);
 }
 
 // --- FETCH の向き（Issue #3335・WIRE-27） ----------------------------------------------
@@ -1367,7 +1367,7 @@ fn wire27_rollback_to_keeps_older_scroll_cursor_and_closes_newer_one() {
 }
 
 /// 区切り語必須の拒否の ErrorResponse のメッセージは main と同じ（Issue #3556）。区切り語を省いても
-/// 受理されない形（引用付き識別子・余剰トークン）の文言が main と同じ。
+/// 受理されない形（`ALL` の名前・余剰トークン）の文言が main と同じ。
 #[test]
 fn wire27_rejected_delimiter_forms_keep_main_error_messages() {
     let (core, _guard) = new_core_with_rows();
@@ -1375,9 +1375,9 @@ fn wire27_rejected_delimiter_forms_keep_main_error_messages() {
     let addr = spawn_server_with_engine(&users_path, core);
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     for (sql, message) in [
-        ("FETCH \"next\" c;", "expected FROM or IN"),
-        ("FETCH FORWARD \"c\";", "malformed FETCH statement"),
-        ("MOVE FORWARD \"c\";", "malformed MOVE statement"),
+        ("FETCH NEXT \"all\";", "expected FROM or IN"),
+        ("MOVE FORWARD \"all\";", "expected FROM or IN"),
+        ("FETCH NEXT c d;", "expected FROM or IN"),
     ] {
         simple_ok(&mut stream, "BEGIN;", "BEGIN");
         send_simple_query(&mut stream, sql);
@@ -1385,4 +1385,240 @@ fn wire27_rejected_delimiter_forms_keep_main_error_messages() {
         assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{sql}");
         simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
     }
+}
+
+/// 二重引用符付きの語を含む区切り語なしの形が受理される（`FROM` を補った形と同じ結果）。
+/// 存在しないカーソル名は `34000` で、他のカーソルの存在情報を漏らさない。
+#[test]
+fn wire27_quoted_omitted_delimiter_forms_are_accepted() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE c SCROLL CURSOR FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "MOVE FORWARD \"c\";", "MOVE 1");
+    send_simple_query(&mut stream, "FETCH \"next\" c;");
+    read_row_description(&mut stream);
+    assert_eq!(peek_message_type(&mut stream), b'D');
+    read_data_row(&mut stream);
+    assert_eq!(read_command_complete(&mut stream), "FETCH 1");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "FETCH NEXT \"nope\";");
+    expect_error_response_with_sqlstate(&mut stream, "34000");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+}
+
+// --- WITH HOLD の受理（Issue #4399・WIRE-27） ---------------------------------------------
+
+/// 既定のサーバーは、Tx 外の `DECLARE ... WITH HOLD` を受理し、`FETCH` が行を返して状態は `I` のまま。
+#[test]
+fn wire27_declare_with_hold_outside_txn_on_default_server() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(
+        &mut stream,
+        "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    send_simple_query(&mut stream, "FETCH 2 FROM h;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 2);
+}
+
+/// 既定のサーバーでは、psql と同じ形（末尾 `;` の単独送信）の
+/// `BEGIN` → `DECLARE ... WITH HOLD` → `COMMIT` の後も `FETCH` が通り、状態は `I`。
+#[test]
+fn wire27_with_hold_cursor_survives_commit_on_default_server() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE h SCROLL CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "COMMIT;", "COMMIT");
+    send_simple_query(&mut stream, "FETCH 2 FROM h;");
+    let _ = read_row_description(&mut stream);
+    let mut rows = 0;
+    while peek_message_type(&mut stream) == b'D' {
+        let _ = read_data_row(&mut stream);
+        rows += 1;
+    }
+    assert_eq!(rows, 2);
+    assert_eq!(read_command_complete(&mut stream), "FETCH 2");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+}
+
+// --- CLOSE ALL（Issue #4406・WIRE-27） ----------------------------------------------------
+
+/// 既定のサーバーでは `CLOSE ALL;` がタグ `CLOSE CURSOR` で通り、状態は `I` のまま。
+#[test]
+fn wire27_close_all_on_default_server() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    send_simple_query(&mut stream, "CLOSE ALL;");
+    assert_eq!(read_command_complete(&mut stream), "CLOSE CURSOR");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+}
+
+/// psql と同じ形の `CLOSE ALL;` が Tx の外・中の両方でタグ `CLOSE CURSOR` を返し、
+/// 持ち越したカーソルは以後 `34000` になる。
+#[test]
+fn wire27_close_all_returns_close_cursor_tag_and_closes_held_cursors() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "COMMIT;", "COMMIT");
+    simple_ok(&mut stream, "CLOSE ALL;", "CLOSE CURSOR");
+    expect_simple_error(&mut stream, "FETCH 1 FROM h;", "34000", b'I');
+
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE t CURSOR FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "CLOSE ALL;", "CLOSE CURSOR");
+    expect_simple_error(&mut stream, "FETCH 1 FROM t;", "34000", b'E');
+}
+
+/// 未対応の形（`BINARY`・行ロック句）の `WITH HOLD` は既定のサーバーでも fail-closed で、カーソルを作らない。
+// intentional: docs/design/sql-cursor.md, docs/design/sql-cursor-with-hold.md
+#[test]
+fn wire27_unsupported_with_hold_forms_stay_fail_closed_on_default_server() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    for (sql, sqlstate) in [
+        (
+            "DECLARE h BINARY CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+            "0A000",
+        ),
+        (
+            "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100 FOR UPDATE;",
+            "42601",
+        ),
+    ] {
+        expect_simple_error(&mut stream, sql, sqlstate, b'I');
+        expect_simple_error(&mut stream, "FETCH 1 FROM h;", "34000", b'I');
+    }
+}
+
+/// Tx の外の `FETCH` 応答（RowDescription・DataRow・CommandComplete・状態 `I`）を読み、行数を返す。
+fn read_idle_fetch_rows(stream: &mut std::net::TcpStream) -> usize {
+    let _ = read_row_description(stream);
+    let mut rows = 0;
+    while peek_message_type(stream) == b'D' {
+        let _ = read_data_row(stream);
+        rows += 1;
+    }
+    let _ = read_command_complete(stream);
+    assert_eq!(read_ready_for_query_status(stream), b'I');
+    rows
+}
+
+/// 送った文が ErrorResponse（`sqlstate`）になり、ReadyForQuery の状態が `status` であること。
+fn expect_simple_error(stream: &mut std::net::TcpStream, sql: &str, sqlstate: &str, status: u8) {
+    send_simple_query(stream, sql);
+    expect_error_response_with_sqlstate(stream, sqlstate);
+    assert_eq!(read_ready_for_query_status(stream), status);
+}
+
+/// 簡易クエリ・末尾 `;` で、Tx 登録簿と held 登録簿の合算の本数上限（`54000`）が
+/// Tx の外・Tx の中の両方で効き、COMMIT が上限ちょうどで成功すること。
+#[test]
+fn wire27_with_hold_combined_cursor_count_limit_over_simple_query() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    for i in 0..16 {
+        simple_ok(
+            &mut stream,
+            &format!("DECLARE h{i} CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;"),
+            "DECLARE CURSOR",
+        );
+    }
+    send_simple_query(&mut stream, "COMMIT;");
+    assert_eq!(read_command_complete(&mut stream), "COMMIT");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+
+    expect_simple_error(
+        &mut stream,
+        "DECLARE x CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;",
+        "54000",
+        b'I',
+    );
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    expect_simple_error(
+        &mut stream,
+        "DECLARE t CURSOR FOR SELECT id FROM docs LIMIT 100;",
+        "54000",
+        b'E',
+    );
+    simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
+    send_simple_query(&mut stream, "FETCH 1 FROM h0;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 1);
+}
+
+/// `54000` で Failed になった Tx は、前に `SAVEPOINT` があれば `ROLLBACK TO` で `T` へ戻り、
+/// `COMMIT` では savepoint より前の `WITH HOLD` だけが持ち越される。
+#[test]
+fn wire27_with_hold_savepoint_recovery_after_54000_over_simple_query() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let decl =
+        |name: &str| format!("DECLARE {name} CURSOR WITH HOLD FOR SELECT id FROM docs LIMIT 100;");
+
+    for i in 0..8 {
+        simple_ok(&mut stream, &decl(&format!("o{i}")), "DECLARE CURSOR");
+    }
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(&mut stream, &decl("a"), "DECLARE CURSOR");
+    simple_ok(&mut stream, "SAVEPOINT s;", "SAVEPOINT");
+    for i in 0..7 {
+        simple_ok(&mut stream, &decl(&format!("b{i}")), "DECLARE CURSOR");
+    }
+    expect_simple_error(&mut stream, &decl("z"), "54000", b'E');
+    expect_simple_error(&mut stream, "COMMIT;", "25P02", b'E');
+    send_simple_query(&mut stream, "ROLLBACK TO SAVEPOINT s;");
+    assert_eq!(read_command_complete(&mut stream), "ROLLBACK");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    send_simple_query(&mut stream, "COMMIT;");
+    assert_eq!(read_command_complete(&mut stream), "COMMIT");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+
+    send_simple_query(&mut stream, "FETCH 1 FROM a;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 1);
+    send_simple_query(&mut stream, "FETCH 1 FROM o0;");
+    assert_eq!(read_idle_fetch_rows(&mut stream), 1);
+    expect_simple_error(&mut stream, "FETCH 1 FROM b0;", "34000", b'I');
 }

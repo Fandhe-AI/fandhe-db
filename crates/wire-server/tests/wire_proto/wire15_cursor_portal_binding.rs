@@ -9,8 +9,9 @@
 //! （生バイトの wire クライアント＋in-process サーバー）を使う。
 //!
 //! 末尾の「最初の Execute の照合」節（Issue #3575）は、Bind 時に記録した個体との照合を
-//! `WITHOUT HOLD` のカーソルで固定する。持ち越したカーソル（`WITH HOLD`）の場合は、
-//! #3340 で `WITH HOLD` の受理が入った後に同じ照合で固定する。
+//! `WITHOUT HOLD` のカーソルで固定し、その後の `WITH HOLD` の節（#4405）で持ち越した個体でも同じ照合を
+//! 固定する（Describe・再開の照合は
+//! `wire27_with_hold_portal_binding.rs`）。
 
 use crate::common;
 
@@ -1205,4 +1206,87 @@ fn first_execute_of_fetch_without_from_returns_row_from_bound_cursor() {
     let (kind, _) = read_message(&mut stream);
     assert_eq!(kind, b'Z');
     simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+}
+
+// --- 持ち越したカーソル（`WITH HOLD`）の最初の Execute の照合（Issue #4405・WIRE-27） ---
+
+fn new_hold_core() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
+    new_core_with_documents_table()
+}
+
+/// `Idle`（Tx 外）で宣言した個体は、`CLOSE` と同名・同列の再宣言を挟むと最初の Execute が `34000` になり、
+/// 新しい個体の位置を動かさない。
+#[test]
+fn held_first_execute_rejected_after_close_and_redeclare_while_idle() {
+    let (core, _guard) = new_hold_core();
+    seed_rows(&core, 5);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    let declare = "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents ORDER BY id LIMIT 5";
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+    parse_and_bind(&mut stream, "sf", "pf", "FETCH 5 FROM c");
+    simple_ok(&mut stream, "CLOSE c", "CLOSE CURSOR");
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+
+    assert_first_execute_rejected_idle(&mut stream);
+    assert_eq!(simple_fetch_one_id(&mut stream), "1");
+}
+
+/// Tx の中で宣言して `COMMIT` で持ち越した個体も同じ。
+#[test]
+fn held_first_execute_rejected_after_redeclare_of_a_carried_over_cursor() {
+    let (core, _guard) = new_hold_core();
+    seed_rows(&core, 5);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    let declare = "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents ORDER BY id LIMIT 5";
+    simple_ok(&mut stream, "BEGIN", "BEGIN");
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+    simple_ok(&mut stream, "COMMIT", "COMMIT");
+    parse_and_bind(&mut stream, "sf", "pf", "FETCH 5 FROM c");
+    simple_ok(&mut stream, "CLOSE c", "CLOSE CURSOR");
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+
+    assert_first_execute_rejected_idle(&mut stream);
+    assert_eq!(simple_fetch_one_id(&mut stream), "1");
+}
+
+/// 対照: 入れ替えが無ければ、`Idle` の最初の Execute は束縛した個体の行を返す。
+#[test]
+fn held_first_execute_without_swap_returns_rows_while_idle() {
+    let (core, _guard) = new_hold_core();
+    seed_rows(&core, 3);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(
+        &mut stream,
+        "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM documents ORDER BY id LIMIT 3",
+        "DECLARE CURSOR",
+    );
+    parse_and_bind(&mut stream, "sf", "pf", "FETCH 3 FROM c");
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("pf", 0));
+    let mut ids = Vec::new();
+    loop {
+        let (kind, body) = read_message(&mut stream);
+        match kind {
+            b'D' => ids.push(data_row_first_column(&body)),
+            b'C' => break,
+            other => panic!("unexpected message {}", other as char),
+        }
+    }
+    assert_eq!(ids, ["1", "2", "3"]);
+    sync_and_expect_status(&mut stream, b'I');
+}
+
+/// `Idle` では最初の Execute の拒否の後も状態は `I` のまま戻る。
+fn assert_first_execute_rejected_idle(stream: &mut std::net::TcpStream) {
+    send_length_prefixed_message(stream, b'E', &execute_body("pf", 0));
+    assert_eq!(read_error_sqlstate(stream), "34000");
+    sync_and_expect_status(stream, b'I');
 }

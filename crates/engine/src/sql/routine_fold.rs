@@ -28,12 +28,51 @@ use crate::sql::udf_call::{
 
 /// ルーチン 1 回の起動を担う側（core が実装する。`sql` モジュールはストレージ・Tx に触れない）。
 /// `args` は宣言された引数型へ変換済みで、戻り値は戻り値型へ代入変換済み。
-pub(crate) trait RoutineInvoker {
+pub(crate) trait RoutineInvoker: SequenceInvoker {
     fn invoke(
         &mut self,
         def: &RoutineDefinition,
         args: Vec<PlScalar>,
     ) -> Result<PlScalar, SqlSurfaceError>;
+}
+
+/// 式位置の `nextval`／`currval` を実行する側（core が実装する。Issue #4211）。`name` は検証済みの
+/// 引数（利用者の文字列リテラルまたは解決器の内部キー）で、解決・権限・採番は実装側が担う。
+pub(crate) trait SequenceInvoker {
+    fn sequence_call(
+        &mut self,
+        func: crate::sql::allowlist::SequenceFunc,
+        name: &SequenceArgName,
+    ) -> Result<i64, SqlSurfaceError>;
+
+    /// 採番・参照の前に名前の解決だけを確認する（不在 `42P01`・他種別 `42809`・組み込み／`pg_temp` 修飾 `42P01`・
+    /// 非対応の修飾 `0A000`）。値を消費せず、現在値も変えない。
+    fn sequence_check(
+        &mut self,
+        func: crate::sql::allowlist::SequenceFunc,
+        name: &SequenceArgName,
+    ) -> Result<(), SqlSurfaceError>;
+}
+
+/// `nextval`／`currval` の名前引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SequenceArgName {
+    /// 利用者の文字列リテラル（修飾名を含みうる）。
+    Literal(String),
+    /// 解決器が作った内部キー（`#` 始まり）。
+    Key(String),
+}
+
+/// 関数名が `nextval`／`currval` ならその種別。
+fn sequence_func_of(name: &str) -> Option<crate::sql::allowlist::SequenceFunc> {
+    use crate::sql::allowlist::SequenceFunc;
+    if name.eq_ignore_ascii_case("nextval") {
+        Some(SequenceFunc::Nextval)
+    } else if name.eq_ignore_ascii_case("currval") {
+        Some(SequenceFunc::Currval)
+    } else {
+        None
+    }
 }
 
 /// 畳み込みの動作。
@@ -42,6 +81,9 @@ pub(crate) enum FoldMode<'a> {
     Detect,
     /// 束縛だけを行い、呼び出しを戻り値型の型付き NULL にする（本体は実行しない）。
     Describe,
+    /// `Describe` に加えて、`nextval`／`currval` の名前の解決（存在・種別・修飾 SCHEMA）だけを確認する。
+    /// `Run` の前の事前検証用で、値は消費しない。
+    Preflight(&'a mut dyn SequenceInvoker),
     /// 引数を評価して起動し、結果を型付きリテラルにする。
     Run(&'a mut dyn RoutineInvoker),
 }
@@ -52,8 +94,12 @@ pub(crate) struct Folder<'a, 'b> {
     mode: FoldMode<'b>,
     /// 偽の間は `Run` でも起動せず型付き NULL にする（`WHERE` が偽で出力行が無い投影項目）。
     active: bool,
-    /// `Detect` で呼び出しを見つけたか。
+    /// `Detect` でルーチンの呼び出しを見つけたか。
     found: bool,
+    /// `Detect` で `nextval`／`currval` の呼び出しを見つけたか（Issue #4211）。
+    found_sequence: bool,
+    /// `Detect` で `nextval` の呼び出し（採番する側）を見つけたか。`currval` だけでは立たない。
+    found_nextval: bool,
 }
 
 fn unsupported(detail: &'static str) -> SqlSurfaceError {
@@ -74,6 +120,8 @@ impl<'a, 'b> Folder<'a, 'b> {
             mode,
             active: true,
             found: false,
+            found_sequence: false,
+            found_nextval: false,
         }
     }
 
@@ -90,6 +138,16 @@ impl<'a, 'b> Folder<'a, 'b> {
     /// `Detect` でルーチンの呼び出しを見つけたか。
     pub(crate) fn found(&self) -> bool {
         self.found
+    }
+
+    /// `Detect` で `nextval`／`currval` の呼び出しを見つけたか。
+    pub(crate) fn found_sequence(&self) -> bool {
+        self.found_sequence
+    }
+
+    /// `Detect` で `nextval` の呼び出しを見つけたか（`currval` は数えない）。
+    pub(crate) fn found_nextval(&self) -> bool {
+        self.found_nextval
     }
 
     /// 式木 `e` を畳み込んだ式を返す。`conditional` は評価が条件付きになる位置か。
@@ -110,6 +168,9 @@ impl<'a, 'b> Folder<'a, 'b> {
                     .iter()
                     .map(|a| self.fold(a, conditional))
                     .collect::<Result<Vec<_>, _>>()?;
+                if let Some(func) = sequence_func_of(name) {
+                    return self.sequence_call(func, &folded, conditional, e);
+                }
                 match self.registry.get_routine(name).cloned() {
                     Some(def) => self.call(&def, folded, conditional, e),
                     None => Ok(Expr::Call {
@@ -205,6 +266,72 @@ impl<'a, 'b> Folder<'a, 'b> {
                 q.try_map_children(&mut |c| self.fold(c, true))?,
             ))),
         }
+    }
+
+    /// 畳み込み済みの引数 `args` で `nextval`／`currval` を 1 回呼ぶ（Issue #4211）。引数は文字列リテラル・
+    /// 内部キー・`NULL` だけ（それ以外は `0A000`）。`NULL` は値を消費せず `NULL`（STRICT）。結果は
+    /// `bigint` の型付きリテラルにする。`Describe` と `WHERE` が偽の間は採番せず型付き NULL。
+    fn sequence_call(
+        &mut self,
+        func: crate::sql::allowlist::SequenceFunc,
+        args: &[Expr],
+        conditional: bool,
+        original: &Expr,
+    ) -> Result<Expr, SqlSurfaceError> {
+        if matches!(self.mode, FoldMode::Detect) {
+            self.found_sequence = true;
+            self.found_nextval |= func == crate::sql::allowlist::SequenceFunc::Nextval;
+            return Ok(original.clone());
+        }
+        let [arg] = args else {
+            return Err(SqlSurfaceError::undefined_function(
+                "function does not exist or its argument count does not match",
+            ));
+        };
+        let name = match arg {
+            Expr::Null => None,
+            Expr::Ident(n) if n.eq_ignore_ascii_case("null") => None,
+            Expr::String(s) => Some(SequenceArgName::Literal(s.clone())),
+            Expr::Ident(k) if k.starts_with('#') => Some(SequenceArgName::Key(k.clone())),
+            _ => {
+                return Err(unsupported(
+                    "nextval and currval require a string literal sequence name",
+                ))
+            }
+        };
+        if conditional {
+            return Err(unsupported(
+                "calling nextval or currval in a conditionally evaluated expression is not supported",
+            ));
+        }
+        // 名前の形の不正（引用付き・識別子規則違反）は採番の前に、`Describe` を含む全段で拒否する。
+        if let Some(SequenceArgName::Literal(raw)) = &name {
+            crate::sql::sequence_fn::check_sequence_name_shape(raw)?;
+        }
+        if let (FoldMode::Preflight(invoker), Some(name)) = (&mut self.mode, &name) {
+            invoker.sequence_check(func, name)?;
+        }
+        let run = self.active && matches!(self.mode, FoldMode::Run(_));
+        let Some(name) = name.filter(|_| run) else {
+            return Ok(typed_null(&CastType::Int8));
+        };
+        let FoldMode::Run(invoker) = &mut self.mode else {
+            return Err(SqlSurfaceError::Internal {
+                detail: "routine fold mode mismatch".to_string(),
+            });
+        };
+        let value = invoker.sequence_call(func, &name)?;
+        // int4 の範囲を超える値は、整数リテラルとして書いたときに bigint になる（式評価器の整数モード。
+        // `CAST` は 2^53 超を評価できず拒否する）。範囲内の値は `CAST` で bigint に固定する。
+        let literal = Expr::Number(value.to_string());
+        Ok(if i32::try_from(value).is_ok() {
+            Expr::Cast {
+                expr: Box::new(literal),
+                ty: CastType::Int8,
+            }
+        } else {
+            literal
+        })
     }
 
     /// 畳み込み済みの引数 `args` でルーチンを 1 回呼ぶ。`original` は `Detect` が式を変えずに返す用。

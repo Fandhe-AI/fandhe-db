@@ -33,6 +33,7 @@ const REPLICA_FUNCTION_EPOCH_KEY: &str = "\u{0}replica-epoch";
 pub(crate) mod change_log;
 pub(crate) mod commit_log;
 pub mod integrity;
+mod oid_floor_admin;
 mod panic_boundary;
 /// 電源断シミュレーション用 `redb::StorageBackend` の共通モデル（TASK-145）。
 /// 本クレートのユニットテスト（本モジュール下部の `tests::power_loss`）と
@@ -865,6 +866,8 @@ pub struct Storage {
     /// プロセス内状態という点で [`Self::writer_gate`] と同形。`Arc` なのは明示トランザクション用の
     /// スコープ（`sql::sequence_scope`）へ渡すため。
     sequence_allocator: std::sync::Arc<crate::catalog::sequence::SequenceAllocator>,
+    /// OID の払い出し器（Issue #4375）。
+    oid_allocator: std::sync::Arc<crate::catalog::oid_alloc::OidAllocator>,
     /// セッション専用の一時表 DB か（[`Storage::open_with_backend`] だけが真）。永続 DB の SEQUENCE
     /// カタログを持たないため、`nextval`／`currval` を拒否する判定（TABLE-24・TABLE-44）に使う。
     temp_scoped: bool,
@@ -980,6 +983,7 @@ impl Storage {
             writer_gate: writer_gate::WriterGate::new(),
             partitioned_jobs: Default::default(),
             sequence_allocator: Default::default(),
+            oid_allocator: Default::default(),
             temp_scoped: false,
             function_generations: Default::default(),
             cache_neutral_generations: Default::default(),
@@ -1091,6 +1095,11 @@ impl Storage {
         &self,
     ) -> &std::sync::Arc<crate::catalog::sequence::SequenceAllocator> {
         &self.sequence_allocator
+    }
+
+    /// OID の払い出し器（Issue #4375）。
+    pub(crate) fn oid_allocator(&self) -> &std::sync::Arc<crate::catalog::oid_alloc::OidAllocator> {
+        &self.oid_allocator
     }
 
     /// 書き込みロック待ちの上限（[`Self::writer_gate`]）を明示指定する（短くしたテスト用。
@@ -1310,6 +1319,10 @@ impl Storage {
                 if let Err(e) = crate::catalog::legacy_id_migration::migrate_legacy_ids(self)
                     .and_then(|_| {
                         crate::catalog::materialized::migration::migrate_matview_generations(self)
+                    })
+                    .and_then(|_| {
+                        // 払い出しの下限を変更ログで運ぶ（レプリカ昇格・復元で引き継ぐ。Issue #4460）。
+                        crate::catalog::oid_floor::publish_floor(self)
                     })
                 {
                     self.change_log = None;
@@ -4003,6 +4016,7 @@ mod tests {
                 writer_gate: writer_gate::WriterGate::new(),
                 partitioned_jobs: Default::default(),
                 sequence_allocator: Default::default(),
+                oid_allocator: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4077,6 +4091,7 @@ mod tests {
                 writer_gate: writer_gate::WriterGate::new(),
                 partitioned_jobs: Default::default(),
                 sequence_allocator: Default::default(),
+                oid_allocator: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4147,6 +4162,7 @@ mod tests {
                 writer_gate: writer_gate::WriterGate::new(),
                 partitioned_jobs: Default::default(),
                 sequence_allocator: Default::default(),
+                oid_allocator: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),
@@ -4197,6 +4213,7 @@ mod tests {
                 writer_gate: writer_gate::WriterGate::new(),
                 partitioned_jobs: Default::default(),
                 sequence_allocator: Default::default(),
+                oid_allocator: Default::default(),
                 temp_scoped: false,
                 function_generations: Default::default(),
                 cache_neutral_generations: Default::default(),

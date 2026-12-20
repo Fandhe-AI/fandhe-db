@@ -958,6 +958,15 @@ fn remove_function_in_txn(
     )?;
     let mut table = write_txn.open_table_logged(FUNCTIONS_TABLE)?;
     let removed = table.remove((scope, function_key, signature))?.is_some();
+    drop(table);
+    if removed {
+        super::oid_ddl::forget_tenant_object_in_txn(
+            write_txn,
+            scope,
+            super::oid_ledger::OidObjectKind::Function,
+            &super::oid_ddl::function_ledger_key(function_key)?,
+        )?;
+    }
     Ok(removed)
 }
 
@@ -1155,6 +1164,12 @@ pub(crate) fn create_function_in_txn(
     verify_dependencies_in_txn(write_txn, scope, &stored.function_key, deps)?;
     stored.id = allocate_function_id_in_txn(write_txn)?;
     insert_function_in_txn(write_txn, scope, &stored, &signature)?;
+    super::oid_ddl::register_tenant_object_in_txn(
+        write_txn,
+        scope,
+        super::oid_ledger::OidObjectKind::Function,
+        &super::oid_ddl::function_ledger_key(&stored.function_key)?,
+    )?;
     // 予約された作成者を所有者として同じ txn に書く（Issue #2236。別 txn だと DROP・同名再作成と競合する）。
     super::privilege::owner::apply_pending_function_owner_in_txn(
         write_txn,
@@ -1241,6 +1256,12 @@ pub(crate) fn replace_function_in_txn(
     // 新規に作った（既存定義なし）ときだけ、予約された作成者を所有者として同じ txn に書く
     // （置換は既存の所有者を変えない。Issue #2236）。
     if outcome == ReplaceOutcome::Created {
+        super::oid_ddl::register_tenant_object_in_txn(
+            write_txn,
+            scope,
+            super::oid_ledger::OidObjectKind::Function,
+            &super::oid_ddl::function_ledger_key(&stored.function_key)?,
+        )?;
         super::privilege::owner::apply_pending_function_owner_in_txn(
             write_txn,
             scope,

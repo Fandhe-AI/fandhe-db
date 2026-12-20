@@ -180,7 +180,7 @@ Issue #1697 の起票時の文言には「台帳へ採番値を保存する形�
 | SQL 複数行 INSERT | `id` 省略を受理（#1700 で着地。全行一様。混在は `0A000`） | #1700 |
 | `RETURNING id` | 採番値で投影し直す（#1699 で着地。sequence ADR §8.4） | #1699 |
 | UPSERT（`ON CONFLICT`） | `id` 省略・`DEFAULT nextval` とも `0A000`（#1700 の結論: 受理しない。衝突時の欠番と `DO UPDATE` の意味が未設計） | #1700 |
-| COPY FROM | 移行済み表は `id` 列を省略可（#1700 で着地。`\N` の `id` は `22000`）。`DEFAULT nextval` は `0A000` | #1700 |
+| COPY FROM | 移行済み表は `id` 列を省略可（#1700 で着地。`\N` の `id` は `22000`）。`DEFAULT nextval` は `0A000`（#3762 で受理） | #1700 |
 | NoSQL HTTP insert | 移行済み表は `id` キーを省略可（#1700 で着地。`"id": null` は `22000`）。`returning` は NOSQL-22 で対象外 | #1700 |
 | ファイル形 INSERT（path/body） | `0A000` | 対象外のまま |
 | 更新可能ビュー経由の INSERT | [create-view.md](create-view.md) | #1699 の結論: 基表の `id` を省略する形は `0A000` のまま（`WITH CHECK OPTION` の検査時点と採番値の関係を検証し切れていないため）。受理は後続 Issue |

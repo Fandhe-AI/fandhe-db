@@ -618,6 +618,13 @@ fn explicit_transaction_is_applied_or_skipped_as_a_whole() {
     // 1 つの明示 Tx（複数文）は 1 commit = 1 レコード。直前の LSN では全く見えず、その LSN では全部見える。
     let mut fx = Fixture::new("pitr-tx");
     fx.round_1();
+    // OID の払い出しの先取り（最初の書き込みの前の独立した commit）をベースの前に済ませ、Tx を 1 commit にする。
+    crate::catalog::oid_ddl::prefetch_oid_headroom(
+        fx.storage(),
+        TENANT,
+        crate::catalog::oid_ddl::PREFETCH_WANT,
+    )
+    .expect("prefetch");
     let (base, base_point) = fx.full_backup("base.redb");
     let ctx = PolicyContext::with_visibilities(TENANT, [Visibility::Public, Visibility::Private])
         .expect("tenant");

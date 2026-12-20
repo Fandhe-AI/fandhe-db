@@ -246,12 +246,8 @@ fn unsupported_forms_are_rejected_without_effects() {
     exec_as(&core, "tenant-a", "CREATE VIEW va AS SELECT k, v FROM a");
     let before = snapshot(&core, "a");
     for (sql, expected) in [
-        // UPDATE ... FROM／DELETE ... USING は Issue #3293 で受理する（`sql53_explain_dml_from_using.rs`）。
-        // 結合形のうち拒否のままの形（FROM に 2 表以上・ON 付き結合）はここで固定する。
-        (
-            "EXPLAIN UPDATE a SET v = 'z' FROM pt, nn WHERE a.k = pt.k AND pt.k = nn.k",
-            "0A000",
-        ),
+        // UPDATE ... FROM／DELETE ... USING は受理する（単一 source は `sql53_explain_dml_from_using.rs`、
+        // 2 表以上・ON 付きは `sql4360_explain_dml_multi_source.rs`）。ここにはサブクエリ形・ビュー対象を固定する。
         ("EXPLAIN DELETE FROM va WHERE k = 1", "42601"),
         (
             "EXPLAIN DELETE FROM a WHERE k IN (SELECT k FROM pt)",

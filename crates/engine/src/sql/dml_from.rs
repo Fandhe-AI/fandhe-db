@@ -292,20 +292,28 @@ pub(crate) fn resolve_where_columns(
                     walk(c, out);
                 }
             }
-            JoinWhereExpr::Leaf(pred) => match pred {
-                JoinWherePredicate::Equality { column, .. }
-                | JoinWherePredicate::Prefix { column, .. }
-                | JoinWherePredicate::Compare { column, .. }
-                | JoinWherePredicate::BoolEquality { column, .. }
-                | JoinWherePredicate::BoolColumn { column }
-                | JoinWherePredicate::InList { column, .. }
-                | JoinWherePredicate::NumericCompare { column, .. }
-                | JoinWherePredicate::IsNull { column, .. } => out.push(column),
-                JoinWherePredicate::ColumnCompare { lhs, rhs, .. } => {
-                    out.push(lhs);
-                    out.push(rhs);
+            JoinWhereExpr::Leaf(pred) => {
+                let mut pred = pred;
+                while let JoinWherePredicate::Not(inner) = pred {
+                    pred = inner;
                 }
-            },
+                match pred {
+                    JoinWherePredicate::Equality { column, .. }
+                    | JoinWherePredicate::Prefix { column, .. }
+                    | JoinWherePredicate::Compare { column, .. }
+                    | JoinWherePredicate::BoolEquality { column, .. }
+                    | JoinWherePredicate::BoolColumn { column }
+                    | JoinWherePredicate::InList { column, .. }
+                    | JoinWherePredicate::NumericCompare { column, .. }
+                    | JoinWherePredicate::IsNull { column, .. } => out.push(column),
+                    JoinWherePredicate::ColumnCompare { lhs, rhs, .. } => {
+                        out.push(lhs);
+                        out.push(rhs);
+                    }
+                    // 上の `while` で剥がし済み。
+                    JoinWherePredicate::Not(_) => {}
+                }
+            }
         }
     }
     let mut refs: Vec<&ColumnRef> = Vec::new();

@@ -538,7 +538,7 @@ fn variant_label(a: &crate::sql::allowlist::ValidatedAlterTable) -> &'static str
 
 /// `schema_alter_shape_allowed` の真偽表（SQL-80・TABLE-27 のポインタ）。全 variant と、列型の種類ごとの値を固定する。
 /// `SetSchema`（真）・`RowSecurity`（偽）は呼び出し元で先に分岐し到達しないが、現状の値を固定する。
-// tracked: #3533
+// tracked: #4338
 #[test]
 fn schema_alter_shape_allowed_truth_table() {
     use std::collections::BTreeSet;

@@ -218,7 +218,7 @@ pub(super) fn write_rows_with_triggers(
     )
     .map_err(TenantWriteError::TriggerFailed)?;
     settle_trigger_written_tables(write_txn, target, ctx, writes)?;
-    let trigger_wrote = !writes.written_tables().is_empty();
+    let trigger_wrote = writes.wrote_any();
     Ok((written, trigger_wrote))
 }
 

@@ -596,7 +596,7 @@ const REJECT: &str =
 
 /// `removed`（`ALTER TABLE ... RENAME TO`）・SCHEMA 配下の DROP・SCHEMA の DDL の後の `COPY TO` は固定文言の `0A000` で
 /// `Failed`。文言は対象の表が有る場合と無い場合で一致する（名前・存在を含めない）。
-// tracked: #3533
+// tracked: #4335, #4338
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
@@ -636,10 +636,9 @@ fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
     }
 }
 
-/// 権限の DDL（guarded）の後の `COPY TO` は拒否のまま。
-// tracked: #3533
+/// 表の DROP とロールの DDL（guarded）の混在の後の `COPY TO` は受理する（Issue #4345）。
 #[test]
-fn guarded_ddl_keeps_copy_to_rejected() {
+fn guarded_ddl_with_dropped_accepts_copy_to() {
     let (core, _g) = new_core("sql3774-guarded");
     let mut s = ddl_session();
     for q in SETUP.iter().copied().chain(DROP_PREP) {
@@ -653,6 +652,6 @@ fn guarded_ddl_keeps_copy_to_rejected() {
     let r = tx(&core, "alice", &mut s, &mut txn, "CREATE ROLE gr1");
     assert!(r.is_ok(), "{r:?}");
     let shown = copy_in(&core, "alice", &mut s, &mut txn, "COPY s.t TO STDOUT");
-    assert!(shown.starts_with("0A000"), "{shown}");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    assert!(shown.starts_with("COPY 3 "), "{shown}");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
 }

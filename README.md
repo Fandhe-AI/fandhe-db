@@ -548,6 +548,9 @@ redb トランザクションで DB 内の `change_log` 表へ追記されます
   昇格した DB は `--change-log`（新しい `--change-log-archive-dir`）付きの通常起動でプライマリになります。
 - 終了コード: 0 成功、1 実行時の失敗（使用中など）、2 引数の拒否、4・5 整合検査の矛盾・検査不能、6 昇格は確定したが報告を標準出力へ書けなかった（再実行しない）、
   10 レプリカのベースでない・変更ログが連続しない。6 以外の失敗では DB を変えません。旧系統のレプリカ・旧プライマリは別の timeline として拒否され、新しいプライマリからの再同期が要ります。
+- 復元（バックアップ・増分・PITR）と昇格の後は、復元元が払い出した OID を知らないため、OID を払い出す DDL は `55000` で拒否されます（読み取りは変わりません）。停止中の DB で `wire-server oid-floor --db <DB> --show` を実行すると
+  `oid-floor status: suspended=<true|false> floor=<N> minimum=<M>` を出します。止めた復元元（昇格では止めた旧プライマリ）の `minimum` 以上を `wire-server oid-floor --db <DB> --floor <N>` で与えると再開します
+  （終了コード: 0 成功、1 失敗、2 引数の拒否、7 下限が範囲外または `minimum` 未満で DB は変わらない、8 確定したが報告を書けなかった）。停止中の DB でサーバーまたは `replica` を起動すると、標準エラーへ固定文言の警告が 1 行出ます。稼働中の値やバックアップの値はその後の払い出しを含まないため使えません。下限の値は変更ログで運ばれ、昇格・復元をした DB の `minimum` は適用済みの範囲で旧プライマリの下限を引き継ぎますが、未適用の末尾は分からないため、再開には引き続き復元元の `minimum` 以上が要ります。復元元が失われた場合は、変更ログのアーカイブを末尾まで適用した DB の `minimum` を、アーカイブされていない末尾が無いと確かめられたときだけ使います。確かめられなければ下限を与えず、停止を維持します（固定の余裕を足しても再利用は防げません）。論理の `dump-restore` は対象外です。
 
 **読み取りレプリカモード**（Issue #2175。RECOVER-15 ポインタ。判断は [docs/design/replication-streaming.md](docs/design/replication-streaming.md) の「実装判断（Issue #2175）」）:
 
@@ -1015,6 +1018,30 @@ Ed25519 のみです）。受理される構成で `enable` を選んだ場合�
 運用上の注意を 1 行追加で出します。実測結果・判断根拠の詳細は
 `docs/design/tls-channel-binding.md`（ADR）を参照してください。
 
+### 持ち越したカーソル（WITH HOLD）とコネクションプーラーの利用条件（Issue #4412）
+
+`DECLARE ... WITH HOLD` のカーソルは COMMIT の後もセッション（接続）に残り、`ROLLBACK` では消えません。
+プーラーが接続を別の利用者へ渡すときに前の利用者のカーソルが残っていると、同じロールの次の利用者から
+その行が返りえます。これは DB 側では防がない運用の前提です。次の手順で渡してください。
+
+`CLOSE ALL` は Tx の内外のカーソルをロールに関わらず全部閉じ、完了タグは `CLOSE CURSOR` です。
+消えるのはカーソルだけで、ロールの設定・セッション変数・準備済み文・一時表などは残ります。
+**`CLOSE ALL` をリセット文（セッションの初期化）の代わりにせず、プーラーの既存の初期化に足してください。**
+
+1. Tx の中なら `ROLLBACK` を先に完了する（失敗済みの Tx の中の `CLOSE ALL` は `25P02` で拒否されます）
+2. プーラーが既に行っているセッションの初期化（本 DB が受理するもの。例: `RESET ROLE`・`RESET search_path`）を行う
+3. `CLOSE ALL` を送り、`CLOSE CURSOR` の完了応答を確かめる
+
+- どれかが失敗した接続、または初期化を保証できない状態（初期化の手段が無い状態・成否を確かめられない状態）が
+  残りうる接続は、再利用せず破棄してください
+- `DISCARD ALL`（#3545）が入るまでは、利用者を切り替えるときに接続を破棄する運用を既定（安全側）にしてください
+- 本 DB は現時点で `RESET ALL`・`DEALLOCATE ALL` を `42601` で拒否します
+  （これらをリセット文にしている既定のプーラー設定はそのままでは通りません）
+
+手順の後に同じロールで接続し直した利用者から前のカーソルが見えないこと、および `CLOSE ALL` を欠くと見えることは
+`crates/wire-server/tests/wire_proto/wire27_with_hold_pooler_reset.rs` で固定しています。
+決定の詳細は `docs/design/sql-cursor-with-hold.md` の D3（WIRE-27）を参照してください。
+
 ### 回帰ベンチの Environment `bench-gate` variables（TASK-127）
 
 variable ↔ spec ポインタの対応表・設定手順は `docs/design/ci-gate-variables.md`
@@ -1074,7 +1101,7 @@ gh variable set BENCH_MAX_CONTRAST_RATIO --env bench-gate --body "<値>"
 
 未設定のまま実行すると `crates/engine/benches/simd_bench.rs`／`batch_bench.rs`／`contrast_bench.rs` が fail-closed で判定不能として非ゼロ終了します（デフォルト値は持ちません）。
 
-`simd_bench.rs` の標準出力は各判定（p95_latency・topk_consistency・diagnostic_ab）の pass/fail と非数値の状態のみで、median・p95・recall_min・診断 A/B の a_median/b_median/median_ratio 等の実測値は出力しません（AGENTS.md P0。`contrast_bench.rs`〔CORE-5〕と同方針。Issue #277）。実測値がローカルで必要な場合は `cargo bench --bench simd_bench -p fandhe-db-engine -- --verbose` で出力できますが、`GITHUB_ACTIONS` が設定された環境（CI）では `--verbose` は fail-closed で拒否されます（public ログへの実測値混入防止）。実測値は非公開の記録先へ保存し、public 資産（コード・PR・Issue 等）へ転記しないでください。
+`simd_bench.rs` の標準出力は各判定（p95_latency・topk_consistency・diagnostic_ab）の pass/fail と非数値の状態のみで、median・p95・recall_min・診断 A/B の a_median/b_median/median_ratio 等の実測値は出力しません（導入時は AGENTS.md P0 を理由とした。`contrast_bench.rs`〔CORE-5〕と同方針。Issue #277。2026-08-29 の公開方針変更後も挙動は据え置き）。実測値がローカルで必要な場合は `cargo bench --bench simd_bench -p fandhe-db-engine -- --verbose` で出力できますが、`GITHUB_ACTIONS` が設定された環境（CI）では `--verbose` は fail-closed で拒否されます（導入時の理由は public ログへの実測値混入防止。公開方針変更後も挙動は据え置き）。得られた実測値そのものは public な docs・Issue・PR へ記録できます（オーナー判断 2026-08-29・[spec-confidentiality](.claude/rules/spec-confidentiality.md)。spec 本文の転記は引き続き禁止）。
 
 CORE-5（対照エンジンとの p95 レイテンシ比較。ポインタ: `docs/spec/04-behavior/core-engine.md` CORE-5）は usearch の総当たり `exact_search`（`contrast-bench` feature 限定の optional 依存。`crates/engine/Cargo.toml`）を対照エンジンとして接続済みです（TASK-127・Issue #176。クレート採用と公開境界はオーナー承認済み〔2026-08-26〕）。`contrast_bench.rs` が被検（`ParallelSearchProvider`）と対照エンジンを同一データ・同一クエリで interleaved A/B 実行し、両者の p95 レイテンシ比率（被検/対照）が `BENCH_MAX_CONTRAST_RATIO` 以下であることを判定します。CORE-3/CORE-4（`simd_bench.rs`）とは独立した bench-contrast ジョブとして既定ゲート実行され、`BENCH_MAX_CONTRAST_RATIO` 未設定・不正値は fail-closed で非ゼロ終了します（旧 `BENCH_CORE5` repo variable による opt-in 方式は撤去済み）。閾値の具体値は spec が SSOT のため本リポジトリには記載せず（正は Environment `bench-gate` の variables）、bench の標準出力にも出しません。`contrast-bench` feature は `make lint`／`make test`・CI が `--all-features` で実行するため、`make bench-contrast` に限らずこれらのローカル実行・CI でも usearch の C++ ビルドが走ります。C++17 コンパイラが必要です（GitHub ホステッド `ubuntu-latest` には同梱済み。ローカルに C++17 コンパイラがない環境では `make lint`／`make test`／`make ci` が失敗します）。
 
@@ -1082,7 +1109,7 @@ CORE-7（動的窓集約を経由する単発クエリ経路の p95 劣化上限
 
 同様に CORE-6（GPU vs CPU-SIMD）・CORE-16（f16 常駐 vs f32 常駐）は実 GPU バックエンド（`gpu_batch.rs`）へ接続済みです（Issue #178・#234）。`benches/batch_bench.rs` の A/B 実測ゲートへどちらも配線済みで、CORE-6 は GPU 経路 vs CPU-SIMD 経路、CORE-16 は GPU 側の f16 パック常駐 vs f32 常駐対照経路（`GpuF32ContrastBackend`）を比較します。GitHub ホステッド runner に GPU が無いこと・閾値が spec SSOT であることから `BENCH_CORE6`/`BENCH_CORE16` repo variable による opt-in 方式を維持します（未設定＝既定で対象外。opt-in 時は短縮率下限の Environment `bench-gate` variables `BENCH_CORE6_MIN_IMPROVEMENT_PCT`/`BENCH_CORE16_MIN_IMPROVEMENT_PCT` も必要で、未設定なら fail-closed）。GPU が初期化できない環境で opt-in された場合はそれぞれ理由とともに `pass=false` を報告します。`schedule` トリガ（週次）は #168 で再追加済みです。閾値の variables 未設定のまま週次 run が実行された場合は fail-closed で red になります（false green にはなりません）。GitHub ホステッド runner には GPU が無いため、CORE-6/16 の実測には GPU 搭載ホストでの手動実行が必要です。
 
-`batch_bench.rs` の標準出力は既定で pass/fail と非数値状態のみを書き、実測値・注入した閾値のどちらも出しません（`contrast_bench.rs` の CORE-5 で採用済みの方針を横展開したもの。Issue #279）。実測値（p95・median）が必要な場合は、ローカルまたは承認済み計測環境で `BENCH_VERBOSE=1 make bench-batch` を実行してください。`BENCH_VERBOSE` は `.github/workflows/bench.yml` の `bench-batch` ジョブへは注入しておらず、`GITHUB_ACTIONS` が設定された実行環境では opt-in 自体を bench 側が fail-closed で拒否します（public な Actions ログへ実測値が漏れないための二重化）。
+`batch_bench.rs` の標準出力は既定で pass/fail と非数値状態のみを書き、実測値・注入した閾値のどちらも出しません（`contrast_bench.rs` の CORE-5 で採用済みの方針を横展開したもの。Issue #279）。実測値（p95・median）が必要な場合は、ローカルまたは承認済み計測環境で `BENCH_VERBOSE=1 make bench-batch` を実行してください。`BENCH_VERBOSE` は `.github/workflows/bench.yml` の `bench-batch` ジョブへは注入しておらず、`GITHUB_ACTIONS` が設定された実行環境では opt-in 自体を bench 側が fail-closed で拒否します（導入時は public な Actions ログへ実測値が漏れないための二重化を理由とした。2026-08-29 の公開方針変更後も挙動は据え置き）。
 
 Apple GPU（Metal）環境での CORE-16 fail 報告（Issue #313）を切り分けるための規模点診断は `BENCH_CORE16_DIAG=1 BENCH_CORE16_DIAG_SCALE_INDEX=<0..5> BENCH_VERBOSE=1 make bench-batch` で実行できます（`BENCH_CORE16_DIAG` 単独では `BENCH_VERBOSE` の設定を促す 1 行のみ出力し、合否には数えません。`BENCH_CORE16_DIAG` opt-in 時は `main` が CORE-7/CORE-6/CORE-16 ゲートを一切測定せず選択規模点の診断のみを直ちに実行するため（PR #326 codex-review 指摘対応: 先行ゲートの GPU バックエンド構築・破棄が同一プロセス内で診断計測へ持ち越されるのを防ぐ）、CORE-7 用の `BENCH_BATCH_MAX_DEGRADATION_PCT` はこの経路では不要です。複数規模点を同一プロセス内で連続測定すると比較不能なノイズが乗ることを ADR で確認済みのため、`BENCH_CORE16_DIAG_SCALE_INDEX` で 1 回の実行につき 1 規模点のみを選び、規模点間の比較はプロセスを分けて複数回実行してください）。切り分け結果・環境別 pass/fail は `docs/design/core16-f16-resident-gate.md` を参照してください。
 
@@ -1103,7 +1130,7 @@ gh variable set BENCH_SQL_C1_MIN_RECALL --env bench-gate --body "<値>"
 BENCH_SQL_C1_MAX_P95_MS=<spec 値> BENCH_SQL_C1_MIN_RECALL=<spec 値> BENCH_DEDICATED_ENV=1 make bench-c1
 ```
 
-`sql_c1_bench.rs` の既定の標準出力は、公開済み定数（`rows`/`dim`/`k`/`queries`）と各判定の pass/fail・非数値状態（A/B 診断の可否・条件7 の評価有無）のみです。p95・中央値・Recall・A/B 比率の実測値は出力しません（`contrast_bench.rs`・CORE-5 対応（PR #224）と同一方針。pass/fail と実測値を並べて公開すると spec 由来閾値が逆算可能になるため）。
+`sql_c1_bench.rs` の既定の標準出力は、公開済み定数（`rows`/`dim`/`k`/`queries`）と各判定の pass/fail・非数値状態（A/B 診断の可否・条件7 の評価有無）のみです。p95・中央値・Recall・A/B 比率の実測値は出力しません（`contrast_bench.rs`・CORE-5 対応（PR #224）と同一方針。導入時は pass/fail と実測値を並べて公開すると spec 由来閾値が逆算可能になるためとした理由で、2026-08-29 の公開方針変更後は当たらないが出力の挙動は据え置き）。
 
 実測値が必要な場合（ADR の再実行・切り分け）は `BENCH_SQL_C1_VERBOSE=1` を付けて **GitHub Actions 外の環境で** 実行してください。GitHub Actions 下（`GITHUB_ACTIONS` 環境変数が設定されている場合）では verbose 要求を fail-closed で拒否し、データ投入前に非ゼロ終了します。
 
@@ -1111,7 +1138,7 @@ BENCH_SQL_C1_MAX_P95_MS=<spec 値> BENCH_SQL_C1_MIN_RECALL=<spec 値> BENCH_DEDI
 BENCH_SQL_C1_MAX_P95_MS=<spec 値> BENCH_SQL_C1_MIN_RECALL=<spec 値> BENCH_DEDICATED_ENV=1 BENCH_SQL_C1_VERBOSE=1 make bench-c1
 ```
 
-出力された実測値は非公開記録先へ保存し、public な資産（ADR・PR・Issue・コミットメッセージ）へは転記しないでください。
+出力された実測値は ADR（`docs/design/c1-p95-dedicated-env-reverification.md` 等）・PR・Issue へ記録できます（オーナー判断 2026-08-29・[spec-confidentiality](.claude/rules/spec-confidentiality.md)）。spec 本文の転記は引き続き禁止です。
 
 ### 性能判定の計測規約（Issue #462）
 
@@ -1138,7 +1165,7 @@ perf 系 ADR・Issue が個別に定めてきた計測規約（交互実行・�
 
 常駐 Ollama の応答形式は非決定的で、`PlanError::InvalidResponse`（LLM 不正応答）が試行中に発生することがあります（Issue #316）。本ベンチはこれを除外対象として扱い、規定の有効サンプル数に達するまで追加試行で埋め合わせます（`Timeout`／`Unavailable` 等は従来どおり致命エラーとして即座に非ゼロ終了します）。段ごとの除外数上限は任意 env `BENCH_TIER_MAX_INVALID_RESPONSE_TRIALS`（未設定時は本リポ既定値、固定上限値 1000 を超える値は fail-closed で拒否）で調整でき、上限を超えた場合は該当段名を含む非ゼロ終了メッセージとともに判定未到達のまま終了します。標準出力には各段の試行回数・除外回数（`attempts=… invalid_responses=…`）を記録します（p95 上限は引き続き非出力）。詳細は `docs/design/tier-latency-acceptance.md`「不正応答試行の扱い」節を参照してください。
 
-実測値（p95 の数値）そのものは public な `docs/design/tier-latency-acceptance.md` へ転記せず、非公開記録先へ保存してください。同ドキュメントの「実測状態」節には各判定の「実施済み/未実施」「pass/fail」「routing 一致/不一致」という非数値の状態のみを更新してください。判定ロジック層（時間非依存の純関数）のみ `crates/engine/tests/tier_latency_accept.rs` として `make ci` 対象です。設計判断の記録は `docs/design/tier-latency-acceptance.md` を参照してください。
+実測値（p95 の数値）そのものは `docs/design/tier-latency-acceptance.md` の「実測状態」節へ記録できます（オーナー判断 2026-08-29・[spec-confidentiality](.claude/rules/spec-confidentiality.md)）。あわせて各判定の「実施済み/未実施」「pass/fail」「routing 一致/不一致」も更新してください。公開可否に迷う情報は転記しません。判定ロジック層（時間非依存の純関数）のみ `crates/engine/tests/tier_latency_accept.rs` として `make ci` 対象です。設計判断の記録は `docs/design/tier-latency-acceptance.md` を参照してください。
 
 ### `USING PLAN` wire 経由受け入れ基準の実測準備（TASK-117）
 
@@ -1463,8 +1490,9 @@ variable ↔ spec ポインタの対応表・設定手順は `docs/design/ci-gat
 `RECALL_VERBOSE=1 make recall-regression` のように実行してください。
 `RECALL_VERBOSE` は `.github/workflows/recall.yml` へは注入しておらず、
 `GITHUB_ACTIONS` が設定された実行環境では opt-in 自体をテスト側が fail-closed で
-拒否します（public な Actions ログへ実測値が漏れないための二重化）。取得した
-実測値は Issue・PR・docs 等の public 資産へ転記しないでください。
+拒否します（導入時は public な Actions ログへ実測値が漏れないための二重化を理由とした。
+2026-08-29 の公開方針変更後も挙動は据え置き）。取得した実測値は Issue・PR・docs 等へ
+記録できます（オーナー判断 2026-08-29・[spec-confidentiality](.claude/rules/spec-confidentiality.md)）。
 
 閾値は Environment `recall-gate` の **variables**（`vars.*`）から注入します
 （2026-12-08 に secrets から戻した経緯は上記「回帰ベンチの Environment `bench-gate`
@@ -1643,7 +1671,7 @@ SEARCH-10 の評価指標を、決定的合成コーパス（正解不在クエ�
 `-p`/`--package` に渡す名前だけが公開名になる（例: `cargo test -p fandhe-db-engine`）。
 
 公開は `release` workflow の `workflow_dispatch` からのみ行う（タグ push 起点は不採用）。
-処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（40 桁 SHA で固定。
+処理の本体は Fandhe-AI/actions の再利用ワークフロー `crates-release.yml`（`@latest` で参照。
 設計は同リポジトリの `docs/crates-release.md`、使い方は `crates-release/README.md`）で、
 `release.yml` は入力・権限・直列化・リポジトリ固有の値だけを持つ。
 
@@ -1683,6 +1711,14 @@ crates.io の登録はオーナー作業。`wire-server` 単体の公開・dry-r
   トークンの失効を行う（Fandhe-AI/actions#422）
 - 最初の OIDC での公開が通ったら、2 クレートとも crates.io の Settings で「Require trusted publishing for all new
   versions」を有効にし、API トークンでの公開を拒否させる（新しいクレートの初回公開には影響しない）
+
+#### 公開パッケージの範囲とサイズ
+
+`fandhe-db-engine` の `.crate` に入るのは `src/` と `Cargo.toml`、および `src/` の単体テストが参照する support・fixture 2 ファイルだけ（`crates/engine/Cargo.toml` の `include`）。
+それ以外の `tests/`・`benches/`・`examples/`・`api/`・`docs/` は入らない。crates.io の既定の上限（10 MiB）は
+`cargo publish --dry-run` では検査されないため、`make package-size-check` が `cargo package` の圧縮後サイズを
+8 MiB（上限の 80%）と比べる。CI では `test-default-build` ジョブの step で流れる。閾値を超えたら、`include` の見直し、
+`src/` 内のテスト専用ファイルの扱いの再検討、crates.io への上限引き上げの申請・クレートの分割（後ろ 2 つはオーナー判断）で対処する。
 
 #### 新しいクレートの初回公開
 

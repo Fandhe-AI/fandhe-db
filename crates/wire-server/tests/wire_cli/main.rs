@@ -22,6 +22,8 @@ mod dump_roundtrip_cli;
 mod dump_users_cli;
 mod incremental_backup_cli;
 mod incremental_backup_socket_cli;
+mod oid_floor_cli;
+mod oid_floor_startup_cli;
 mod persist4_second_server_same_db;
 mod pitr_restore_cli;
 mod recover12_explicit_txn_resend;

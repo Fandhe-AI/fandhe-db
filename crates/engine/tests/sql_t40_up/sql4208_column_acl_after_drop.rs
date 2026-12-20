@@ -39,14 +39,15 @@ const ROUTES: [Route; 5] = [
     Route::Copy,
 ];
 
-/// ACL の対象の拡張クエリ（Parse・Describe を含む）が DDL の後に返す固定文言の `0A000`。
+/// DDL を積んだ Tx の後続文が、主体に依らないゲートで返す固定文言の `0A000`。
 const CLOSED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 /// 権限・ポリシー・ロール・トリガの DDL と同居した Tx の後続文が返す固定文言の `0A000`（Issue #3316 の閉じ方）。
 const CLOSED_GUARDED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
 /// SCHEMA の DDL と同居した Tx の後続文が返す固定文言の `0A000`（Issue #3315 の閉じ方）。
 const CLOSED_SCHEMA: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const DENIED: &str = "42501: permission denied for relation";
-
+/// DDL の前に Parse した文を、列の型が変わった後に再利用したときの固定文言（名前・存在を含まない）。
+const CACHED_PLAN: &str = "0A000: feature not supported: cached plan must not change result type or parameter types; re-prepare the statement";
 const DROP: &str = "ALTER TABLE @T@ DROP COLUMN a";
 const ADD: &str = "ALTER TABLE @T@ ADD COLUMN a INTEGER DEFAULT 7";
 const RENAME: &str = "ALTER TABLE @T@ RENAME COLUMN a TO b";
@@ -322,16 +323,21 @@ fn ext_tag<'a>(
 
 /// 基準と一致するか、固定文言の `0A000` で閉じていること。基準が成功でないのに成功を返す形（旧列の ACL が新しい列に効く fail-open）は
 /// どちらにも当たらず失敗する。
+///
+/// DDL の前に Parse した文（`ExtBefore`）だけは、Bind の再解決が ACL の再検査より先に走る。旧付与で通った Parse の結果は使われず、
+/// 列の型が変わると固定文言の `0A000`（`CACHED_PLAN`）、列が無くなると文自身が書いた列名の `42703` で拒否される（成功は返さない）。
 fn assert_matches_or_closed(ctx: &str, oracle: &str, stacked: &str) {
+    let before_ddl = ctx.contains("ExtBefore")
+        && (stacked == CACHED_PLAN || stacked.starts_with("42703: column does not exist: "));
     assert!(
-        stacked == oracle || [CLOSED, CLOSED_GUARDED, CLOSED_SCHEMA].contains(&stacked),
+        stacked == oracle
+            || [CLOSED, CLOSED_GUARDED, CLOSED_SCHEMA].contains(&stacked)
+            || before_ddl,
         "{ctx}: oracle={oracle} stacked={stacked}"
     );
 }
 
 /// 全入口・全 DDL 列・全 probe で、DDL を積んだ Tx の `rb` の応答が基準の世界と一致するか固定文言の `0A000` になる。
-// tracked: #3533
-// ACL の対象の拡張クエリ・Describe は DDL の後に一律 `0A000` で閉じている（受け皿は #3533）。
 #[test]
 fn every_route_matches_the_committed_world_or_is_closed() {
     for (name, ddl) in SCENARIOS {
@@ -349,9 +355,7 @@ fn every_route_matches_the_committed_world_or_is_closed() {
 }
 
 /// 絶対値の固定（P0）。旧列 `a` の付与は、DROP した後に同名で取り直した列にも改名後の列にも効かない。
-/// 簡易クエリと `COPY` は基準と同じ `42501`、拡張クエリ・Describe は固定文言の `0A000`。
-// tracked: #3533
-// ACL の対象の拡張クエリは DDL の後に一律 `0A000` で閉じている（受け皿は #3533）。
+/// 簡易クエリ・`COPY`・拡張クエリ・Describe は基準と同じ `42501`。DDL の前に Parse した文も同じ。
 #[test]
 fn old_column_grant_never_reaches_a_re_added_column() {
     for (name, ddl) in [
@@ -366,9 +370,9 @@ fn old_column_grant_never_reaches_a_re_added_column() {
         for (route, want) in [
             (Route::Simple, DENIED),
             (Route::Copy, DENIED),
-            (Route::ExtAfter, CLOSED),
-            (Route::ExtBefore, CLOSED),
-            (Route::Describe, CLOSED),
+            (Route::ExtAfter, DENIED),
+            (Route::ExtBefore, DENIED),
+            (Route::Describe, DENIED),
         ] {
             let got = observe(&w.stacked, "alice", route, &ddl, Probe::Col("a")).expect("col");
             assert_eq!(got, want, "{name} {route:?}");
@@ -386,8 +390,6 @@ fn old_column_grant_never_reaches_a_re_added_column() {
 }
 
 /// 同じ Tx の所有者による `GRANT`・`REVOKE` と同居しても、旧付与は新しい列に効かず、新しい付与は効く。基準は同じ列を autocommit で流した世界。
-// tracked: #3533
-// ACL の対象の拡張クエリ・Describe は DDL の後に一律 `0A000` で閉じている（受け皿は #3533）。
 #[test]
 fn grants_in_the_same_txn_follow_the_new_column() {
     let cases: &[(&str, &[&str])] = &[
@@ -551,8 +553,7 @@ fn other_tenants_neither_change_the_response_nor_are_changed() {
 
 /// SCHEMA 配下の表（`s.t`）。全入口・全 DDL 列で、DROP した列の旧付与が同名で取り直した列にも効かない
 /// （基準と一致するか、固定文言の `0A000` で閉じる）。
-// tracked: #3533
-// ACL の対象の拡張クエリ・Describe は DDL の後に一律 `0A000` で閉じている（受け皿は #3533）。
+// tracked: #4338
 #[test]
 fn schema_scoped_table_matches_the_committed_world_or_is_closed() {
     let setup = [
@@ -597,8 +598,7 @@ fn schema_scoped_table_matches_the_committed_world_or_is_closed() {
 /// 単一セッションの経路。DDL を流せる主体が `SET ROLE rb`（`BEGIN` の前）の後に、同じ Tx で DDL と後続文を流す
 /// （明示 Tx・拡張クエリ・暗黙 Tx）。基準は、DDL を autocommit で確定させた世界の同じ主体の応答。この主体は ACL を引かない
 /// ため（基準が成功を返すことを固定する）、旧付与が効く形は作れず、積む世界との一致（または `0A000`）だけを見る。
-// tracked: #3533
-// 拡張クエリの ACL の対象の主体は DDL の後に一律 `0A000` で閉じている（受け皿は #3533）。
+// tracked: #4354
 #[test]
 fn single_session_after_set_role_matches_the_committed_world_or_is_closed() {
     #[derive(Clone, Copy, Debug)]
@@ -677,7 +677,7 @@ fn single_session_after_set_role_matches_the_committed_world_or_is_closed() {
 
 /// 関数 DDL と同居した `DROP COLUMN` の後は、同名の列を `ADD COLUMN` し直す DDL も後続文も固定文言の `0A000` で閉じる
 /// （ACL の読み取り元を write txn へ切り替えられないため。旧付与が新しい列に効く形を作らせない）。
-// tracked: #3533
+// tracked: #4350
 // 閉じた Tx の後続文の受理は #3533 で扱う。
 #[test]
 fn function_ddl_with_drop_column_closes_the_re_add_and_the_reads() {
@@ -702,7 +702,22 @@ fn function_ddl_with_drop_column_closes_the_re_add_and_the_reads() {
             &mut owner
         };
         let got = tag(&tx(core, "alice", who, &mut t, &follow));
-        assert!(got.starts_with("0A000"), "{follow}: {got}");
+        if follow.starts_with("SELECT") {
+            // 読み取りは write txn の ACL で判定し、DDL を確定させた世界と同じ SQLSTATE（#4344）。
+            let mut oowner = owner_for("alice");
+            let mut ot = w.oracle.new_session_transaction();
+            step(&w.oracle, "alice", &mut oowner, &mut ot, "BEGIN");
+            for d in ddl {
+                step(&w.oracle, "alice", &mut oowner, &mut ot, d);
+            }
+            step(&w.oracle, "alice", &mut oowner, &mut ot, "COMMIT");
+            let mut ot = w.oracle.new_session_transaction();
+            let want = tag(&tx(&w.oracle, "alice", &mut subject, &mut ot, &follow));
+            assert!(got.starts_with("42501"), "{follow}: {got}");
+            assert_eq!(got, want, "{follow}");
+        } else {
+            assert!(got.starts_with("0A000"), "{follow}: {got}");
+        }
         let _ = tx(core, "alice", &mut owner, &mut t, "ROLLBACK");
     }
 }

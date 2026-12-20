@@ -282,6 +282,8 @@ fn run_message(
     s: &mut SessionState,
     stmts: &[&str],
 ) -> Result<Vec<SqlOutcome>, String> {
+    // wire の handshake と同じく、暗黙 Tx の開始前にテナントを束縛する（OID の先取りの前提）。
+    s.bind_resolution_tenant(tenant);
     let before = s.clone();
     let mut txn = core.new_session_transaction();
     core.begin_implicit_transaction(&mut txn, s)
@@ -389,6 +391,7 @@ fn other_session_does_not_observe_uncommitted_create_function() {
     let core = open(&path);
     let mut s = ddl_session();
     setup_table(&core, "alice", &mut s);
+    s.bind_resolution_tenant("alice");
     let mut txn = core.new_session_transaction();
     core.begin_implicit_transaction(&mut txn, &s)
         .expect("begin");

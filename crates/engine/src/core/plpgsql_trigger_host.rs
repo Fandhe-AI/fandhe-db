@@ -15,7 +15,8 @@
 //!
 //! fail-closed: 受け付ける文は明示的な許可リストだけで、それ以外は固定文言の `0A000`。許可は `FROM` なしの
 //! `SELECT`・`INSERT ... VALUES`・`UPDATE`／`DELETE`（単一行と述語形）・表を読む `SELECT`（外側の write txn を読み取り源に
-//! し、自 txn の未 commit の変更が見える）。ビュー・一時表・SCHEMA 修飾・`RETURNING`・`ON CONFLICT`・`UPDATE ... FROM`・
+//! し、自 txn の未 commit の変更が見える）・自動更新可能なビューへの `INSERT`／`UPDATE`／`DELETE`（Issue #4228。
+//! 基表形へ書き換えて上の基表 DML へ流す）。一時表・SCHEMA 修飾・`RETURNING`・`ON CONFLICT`・`UPDATE ... FROM`・
 //! `DELETE ... USING`・`USING PLAN`・`FOR UPDATE`・WHERE 内サブクエリは不可。本体の書き込みは台帳に記録しない（外側の文の 1 エントリだけが
 //! 載る。D10）。外側の行ループが進行中の表への本体の `DELETE` は `trigger::row_loop` の暫定ガード（D6）で `0A000`。
 
@@ -469,6 +470,150 @@ impl EngineCore {
     }
 }
 
+/// トリガ本体のビュー書き込みが INSTEAD OF トリガを持つビューへ向かう形の固定文言（名前・値を含めない）。
+const BODY_VIEW_INSTEAD_OF_UNSUPPORTED: &str =
+    "writing to a view with INSTEAD OF triggers is not supported inside a trigger function body";
+
+impl EngineCore {
+    /// ビュー書き込みの共通の前段。SCHEMA 修飾のビュー・DDL 済みの Tx で閉じる状態・INSTEAD OF つきビューを
+    /// 固定文言の `0A000` で拒否する（Issue #4228）。判定は呼び出しテナントの scope と同じ write txn から読む。
+    fn check_trigger_view_write(
+        &self,
+        handle: &TriggerWriteHandle<'_>,
+        ctx: &PolicyContext,
+        view: &str,
+        event: u8,
+    ) -> Result<(), SqlSurfaceError> {
+        if view.starts_with('#') {
+            return Err(unsupported(BODY_UNSUPPORTED));
+        }
+        if crate::sql::txn_overlay::overlay_active(&self.storage)
+            && !crate::sql::txn_overlay::body_view_writes_allowed(&self.storage)
+        {
+            return Err(Self::instead_of_after_ddl_rejection());
+        }
+        if self.view_has_instead_of(ctx, view, event, Some(handle.write_txn()))? {
+            return Err(unsupported(BODY_VIEW_INSTEAD_OF_UNSUPPORTED));
+        }
+        Ok(())
+    }
+
+    /// トリガ本体の `INSERT INTO <view> ...` の実行。基表形へ書き換えた文を [`Self::execute_trigger_insert`] へ流す
+    /// （`WITH CHECK OPTION` と指紋照合は `run_view_write` の区間が運び、窓口の記録・台帳 D10・本体ガードは基表名で効く）。
+    fn execute_trigger_view_insert(
+        &self,
+        handle: &TriggerWriteHandle<'_>,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedViewInsert,
+    ) -> Result<CoreOutcome, SqlSurfaceError> {
+        use crate::catalog::trigger::TriggerEvents;
+        if stmt.operation_id().is_some() {
+            return Err(unsupported(BODY_UNSUPPORTED));
+        }
+        self.check_trigger_view_write(handle, ctx, stmt.view_name(), TriggerEvents::INSERT)?;
+        self.run_view_write(
+            stmt.view_name(),
+            Some(handle.write_txn()),
+            |snap| Self::prepare_view_insert(snap, stmt),
+            |(rewritten, _)| rewritten.insert.table_name.clone(),
+            |(rewritten, _)| rewritten.check_predicates.clone(),
+            |(rewritten, schema)| {
+                // 基表の疑似列 `id` を省略するビュー経由の INSERT は、通常の文と同じく受理しない。
+                if crate::sql::parser::insert_omits_pseudo_id(&rewritten.insert, &schema) {
+                    return Err(SqlSurfaceError::FeatureNotSupported {
+                        detail: "omitting the id pseudo-column is not supported through a view"
+                            .to_string(),
+                    });
+                }
+                self.execute_trigger_insert(handle, ctx, session, &rewritten.insert)
+                    .map(CoreOutcome::Insert)
+            },
+            Some(crate::sql::view_write_scope::InsteadOfGuard::new(
+                ctx.tenant_id(),
+                TriggerEvents::INSERT,
+            )),
+        )
+        .map(|(outcome, _base)| outcome)
+    }
+
+    /// トリガ本体の `UPDATE <view> ...` の実行（[`Self::execute_trigger_view_insert`] と同じ構成）。
+    fn execute_trigger_view_update(
+        &self,
+        handle: &TriggerWriteHandle<'_>,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedViewUpdate,
+    ) -> Result<CoreOutcome, SqlSurfaceError> {
+        use crate::catalog::trigger::TriggerEvents;
+        if stmt.operation_id().is_some() {
+            return Err(unsupported(BODY_UNSUPPORTED));
+        }
+        self.check_trigger_view_write(handle, ctx, stmt.view_name(), TriggerEvents::UPDATE)?;
+        self.run_view_write(
+            stmt.view_name(),
+            Some(handle.write_txn()),
+            |snap| crate::sql::view_dml::rewrite_view_update(snap, stmt),
+            |rewritten| match &rewritten.update {
+                ValidatedUpdateForm::Single(v) => v.table_name.clone(),
+                ValidatedUpdateForm::Predicate(v) => v.table_name().to_string(),
+            },
+            |rewritten| rewritten.check_predicates.clone(),
+            |rewritten| {
+                // ビューの述語を AND 合成した後の WHERE で、サブクエリの有無を求め直す。
+                let has_subquery = match &rewritten.update {
+                    ValidatedUpdateForm::Single(_) => false,
+                    ValidatedUpdateForm::Predicate(v) => {
+                        super::dml_subquery_exec::where_has_subquery(v.where_predicates())
+                    }
+                };
+                self.execute_trigger_update(handle, ctx, session, &rewritten.update, has_subquery)
+                    .map(CoreOutcome::Update)
+            },
+            Some(crate::sql::view_write_scope::InsteadOfGuard::new(
+                ctx.tenant_id(),
+                TriggerEvents::UPDATE,
+            )),
+        )
+        .map(|(outcome, _base)| outcome)
+    }
+
+    /// トリガ本体の `DELETE FROM <view> ...` の実行（[`Self::execute_trigger_view_insert`] と同じ構成）。
+    fn execute_trigger_view_delete(
+        &self,
+        handle: &TriggerWriteHandle<'_>,
+        ctx: &PolicyContext,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedViewDelete,
+    ) -> Result<CoreOutcome, SqlSurfaceError> {
+        use crate::catalog::trigger::TriggerEvents;
+        if stmt.operation_id().is_some() {
+            return Err(unsupported(BODY_UNSUPPORTED));
+        }
+        self.check_trigger_view_write(handle, ctx, stmt.view_name(), TriggerEvents::DELETE)?;
+        self.run_view_write(
+            stmt.view_name(),
+            Some(handle.write_txn()),
+            |snap| crate::sql::view_dml::rewrite_view_delete(snap, stmt),
+            |rewritten| match &rewritten.delete {
+                DeleteStatement::SingleRow(v) => v.table_name.clone(),
+                DeleteStatement::Predicate(v) => v.table_name().to_string(),
+            },
+            // DELETE は `WITH CHECK OPTION` の検査対象外。
+            |_| Vec::new(),
+            |rewritten| {
+                self.execute_trigger_delete(handle, ctx, session, &rewritten.delete)
+                    .map(CoreOutcome::Delete)
+            },
+            Some(crate::sql::view_write_scope::InsteadOfGuard::new(
+                ctx.tenant_id(),
+                TriggerEvents::DELETE,
+            )),
+        )
+        .map(|(outcome, _base)| outcome)
+    }
+}
+
 /// トリガ本体の文が使う時刻の文脈。外側の文が張った時刻（`INSERT` の既定時刻・式スコープの時刻）が
 /// あれば引き継ぎ、無ければ（`UPDATE`／`DELETE` 等）ここで確定する。
 fn trigger_fallback_clock() -> Result<crate::sql::time_fn::StatementClock, SqlSurfaceError> {
@@ -500,6 +645,25 @@ impl EngineCore {
 }
 
 impl CorePlHost<'_, '_> {
+    /// 解析がビュー・matview の定義を返した本体の 1 文の形の判定（DDL 済みの Tx）。本体の実行器が受け付ける
+    /// 読み取り（`Select`・`Aggregate`・`Scan`）は最上位と同じ判定を通し、ビュー書き込みは書き込み側の判定
+    /// （`check_trigger_view_write`）に任せる。それ以外は固定文言の `0A000` で閉じる（fail-closed）。
+    fn check_body_view_read_shape(&self, parsed: &ParsedSql) -> Result<(), SqlSurfaceError> {
+        match parsed {
+            ParsedSql::ViewInsert(_) | ParsedSql::ViewUpdate(_) | ParsedSql::ViewDelete(_) => {
+                Ok(())
+            }
+            ParsedSql::Statement(
+                Statement::Select(_) | Statement::Aggregate(_) | Statement::Scan(_),
+            ) if crate::sql::txn_overlay::body_view_reads_allowed(&self.core.storage) => {
+                super::txn_ddl::check_view_read_shape(self.session, parsed, &|name| {
+                    self.core.is_view_overlaid(name)
+                })
+            }
+            _ => Err(crate::catalog::view_read_after_ddl_unsupported()),
+        }
+    }
+
     /// トリガ発火文脈（[`HostTxn::Trigger`]）の 1 文の実行。許可リスト解析（権限ゲートは派生セッションの
     /// ロールで効く）→ 共通ゲート（文種・`USING OPERATION_ID`／`PARTITIONED`・揮発性）→ 本モジュールの
     /// 許可リストの順で、許可した形以外は固定文言の `0A000`（既存の `execute_in_active_txn` へ流さない）。
@@ -527,20 +691,31 @@ impl CorePlHost<'_, '_> {
                     .schema_resolver_for_src(self.ctx, self.session, Some(handle.write_txn()));
             // 発火文脈には `BEGIN` 時点のスナップショットが無い。解析中の表の解決は、外側の文が張った重ね見（同じ Tx の
             // DDL 済みの形。Issue #3719）があればそれを、無ければ確定済みのカタログを読む。
-            self.core.parse_tokens_gated(
-                tokens,
-                self.session,
-                self.ctx.tenant_id(),
-                Some(&resolver),
-                Some(crate::core::PathSnap::Writer(handle.write_txn())),
-                // 発火元の共有 write txn への点照会（外側の文が DDL 済みの Tx の重ね見を張っている場合の名前解決用。
-                // Issue #3633）。
-                Some(handle),
-                // 発火元の write txn は外側の Tx の未確定の改名を含む。ACL・列の形も同じ源で判定する
-                // （確定済みカタログの旧列名の ACL を新しい列へ効かせない）。改名の無い Tx・自動コミットでは
-                // write txn は確定済みカタログと同じ内容を見るため挙動は変わらない。
-                Some(handle.write_txn()),
-            )?
+            // 解析の区間だけビュー・matview の定義を write txn から読む（重ね見が無い区間では開かず従来どおり）。
+            let (parsed, expanded) =
+                crate::sql::txn_overlay::with_view_reads(&self.core.storage, || {
+                    self.core.parse_tokens_gated(
+                        tokens,
+                        self.session,
+                        self.ctx.tenant_id(),
+                        Some(&resolver),
+                        Some(crate::core::PathSnap::Writer(handle.write_txn())),
+                        // 発火元の共有 write txn への点照会（外側の文が DDL 済みの Tx の重ね見を張っている場合の名前解決用。
+                        // Issue #3633）。
+                        Some(handle),
+                        // 発火元の write txn は外側の Tx の未確定の改名を含む。ACL・列の形も同じ源で判定する
+                        // （確定済みカタログの旧列名の ACL を新しい列へ効かせない）。改名の無い Tx・自動コミットでは
+                        // write txn は確定済みカタログと同じ内容を見るため挙動は変わらない。
+                        Some(crate::sql::privilege_gate::read::AclSource::Writer(
+                            handle.write_txn(),
+                        )),
+                    )
+                });
+            let parsed = parsed?;
+            if expanded {
+                self.check_body_view_read_shape(&parsed)?;
+            }
+            parsed
         };
         let writes = self.gate_parsed(&parsed)?;
         // UPDATE の WHERE 内のサブクエリは本体の UPDATE では拒否するため、束縛・実行の前に判定しておく。
@@ -602,7 +777,50 @@ impl CorePlHost<'_, '_> {
                 self.core
                     .execute_trigger_select(handle, self.ctx, self.session, stmt)
             }
-            // `INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... RETURNING`／`USING`・ビュー・データ変更 CTE・
+            ParsedSql::ViewInsert(stmt) if writes => {
+                // 書き込みの試行を数える（成功・失敗を問わず、実行の前に数える）。
+                if let HostTxn::Trigger(b) = &mut self.txn {
+                    b.write_attempts = b.write_attempts.saturating_add(1);
+                }
+                self.core
+                    .execute_trigger_view_insert(handle, self.ctx, self.session, &stmt)
+            }
+            ParsedSql::ViewUpdate(stmt) if writes => {
+                if let HostTxn::Trigger(b) = &mut self.txn {
+                    b.write_attempts = b.write_attempts.saturating_add(1);
+                }
+                self.core
+                    .execute_trigger_view_update(handle, self.ctx, self.session, &stmt)
+            }
+            ParsedSql::ViewDelete(stmt) if writes => {
+                if let HostTxn::Trigger(b) = &mut self.txn {
+                    b.write_attempts = b.write_attempts.saturating_add(1);
+                }
+                self.core
+                    .execute_trigger_view_delete(handle, self.ctx, self.session, &stmt)
+            }
+            // 単独形の採番関数（Issue #3763）。書き込みは試行を数え、DDL 済みの Tx の閉じる状態では拒否する。
+            ParsedSql::SequenceFunction(f) => {
+                if f.writes() {
+                    if crate::sql::txn_overlay::overlay_active(&self.core.storage)
+                        && !crate::sql::txn_overlay::body_view_writes_allowed(&self.core.storage)
+                    {
+                        return Err(unsupported(BODY_UNSUPPORTED));
+                    }
+                    if let HostTxn::Trigger(b) = &mut self.txn {
+                        b.write_attempts = b.write_attempts.saturating_add(1);
+                    }
+                }
+                let storage = &self.core.storage;
+                let session = &*self.session;
+                let tenant = self.ctx.tenant_id();
+                handle
+                    .run_sequence_write(|wtx| {
+                        crate::sql::sequence_fn::execute_in_txn(storage, wtx, session, tenant, &f)
+                    })
+                    .map(CoreOutcome::Query)
+            }
+            // `INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... RETURNING`／`USING`・データ変更 CTE・
             // 一時表への振り分け等はすべて拒否する（許可リスト）。
             _ => Err(unsupported(BODY_UNSUPPORTED)),
         }

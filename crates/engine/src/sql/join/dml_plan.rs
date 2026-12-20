@@ -13,8 +13,9 @@
 //! - 対象表と source の列同士の等値 → [`EquiKey`]（0 本でもよく、その場合は純粋な交差結合で一致ペア数の
 //!   上限〔`54000`〕が実行時に効く）
 //! - 対象側だけを参照 → 対象側フィルタ。source 側だけを参照 → 単一表は走査へ押し下げ、畳み込みは合成 JOIN の `WHERE`
-//! - それ以外（対象と source をまたぐ非等値・`OR`、対象側の列比較）は `0A000` で拒否する。取りこぼすと
-//!   書き込み範囲が広がる（fail-open）ため、分類は全域にして未分類を必ず拒否する。
+//! - 対象と source をまたぐ非等値・`OR` → 残余（単一表・畳み込みとも対象行 × source 行の組で評価）
+//! - それ以外（どの relation も参照しない部分木）は `0A000` で拒否する。取りこぼすと書き込み範囲が
+//!   広がる（fail-open）ため、分類は全域にして未分類を必ず拒否する。
 //!
 //! SET: source 列を含む式は「対象列 ++ source の取り出し列」の合成スキーマ上の式として束縛する。エラー文言は
 //! 固定文言と入力された名前だけで、他テナントの存在・件数・行 id を含めない。
@@ -33,7 +34,7 @@ use super::dml::{
     EquiKey, FoldedSource, JoinedCopyItem, JoinedDmlPlan, JoinedDmlSource, JoinedDmlTarget,
     JoinedResidual, JoinedSetItem, JoinedUpdateSet,
 };
-use super::dml_residual::{convert, plan_residual};
+use super::dml_residual::{convert, plan_folded_residual, plan_residual};
 use super::plan::{collect_leaf_colrefs, flatten_conjuncts, slot_name};
 use super::using::JoinScope;
 use super::values::{cell_scalar_supports, cmp_class, key_class};
@@ -61,7 +62,7 @@ struct Split {
     /// 束縛の等価序数（`Equality`・`Compare`・`Between` の葉ごとに 1 つ進む）に揃えた並び。
     target_dummy: Vec<bool>,
     source_dummy: Vec<bool>,
-    /// 対象と単一表 source をまたぐ残余（Issue #3295。畳み込み source では拒否する）。
+    /// 対象と source をまたぐ残余（Issue #3295・#4367。畳み込み source では畳み込み添字を指す）。
     residual: Option<JoinedResidual>,
 }
 
@@ -265,7 +266,6 @@ fn qualify_expr(
     relations: &[TableRef],
     schemas: &[&TableSchema],
 ) -> Result<JoinWhereExpr, SqlSurfaceError> {
-    let q = |c: &ColumnRef| qualify_ref(c, scope, relations, schemas);
     Ok(match expr {
         JoinWhereExpr::And(ch) => JoinWhereExpr::And(
             ch.iter()
@@ -277,52 +277,62 @@ fn qualify_expr(
                 .map(|e| qualify_expr(e, scope, relations, schemas))
                 .collect::<Result<_, _>>()?,
         ),
-        JoinWhereExpr::Leaf(p) => JoinWhereExpr::Leaf(match p {
-            JoinWherePredicate::Equality { column, value } => JoinWherePredicate::Equality {
-                column: q(column)?,
-                value: value.clone(),
-            },
-            JoinWherePredicate::Prefix { column, pattern } => JoinWherePredicate::Prefix {
-                column: q(column)?,
-                pattern: pattern.clone(),
-            },
-            JoinWherePredicate::Compare { column, op, value } => JoinWherePredicate::Compare {
+        JoinWhereExpr::Leaf(p) => JoinWhereExpr::Leaf(qualify_leaf(p, scope, relations, schemas)?),
+    })
+}
+
+/// 葉 1 個の列参照を [`qualify_ref`] で書き換える。
+fn qualify_leaf(
+    pred: &JoinWherePredicate,
+    scope: &JoinScope<'_>,
+    relations: &[TableRef],
+    schemas: &[&TableSchema],
+) -> Result<JoinWherePredicate, SqlSurfaceError> {
+    let q = |c: &ColumnRef| qualify_ref(c, scope, relations, schemas);
+    Ok(match pred {
+        JoinWherePredicate::Equality { column, value } => JoinWherePredicate::Equality {
+            column: q(column)?,
+            value: value.clone(),
+        },
+        JoinWherePredicate::Prefix { column, pattern } => JoinWherePredicate::Prefix {
+            column: q(column)?,
+            pattern: pattern.clone(),
+        },
+        JoinWherePredicate::Compare { column, op, value } => JoinWherePredicate::Compare {
+            column: q(column)?,
+            op: *op,
+            value: value.clone(),
+        },
+        JoinWherePredicate::BoolEquality { column, value } => JoinWherePredicate::BoolEquality {
+            column: q(column)?,
+            value: *value,
+        },
+        JoinWherePredicate::BoolColumn { column } => {
+            JoinWherePredicate::BoolColumn { column: q(column)? }
+        }
+        JoinWherePredicate::InList { column, values } => JoinWherePredicate::InList {
+            column: q(column)?,
+            values: values.clone(),
+        },
+        JoinWherePredicate::ColumnCompare { lhs, op, rhs } => JoinWherePredicate::ColumnCompare {
+            lhs: q(lhs)?,
+            op: *op,
+            rhs: q(rhs)?,
+        },
+        JoinWherePredicate::NumericCompare { column, op, value } => {
+            JoinWherePredicate::NumericCompare {
                 column: q(column)?,
                 op: *op,
                 value: value.clone(),
-            },
-            JoinWherePredicate::BoolEquality { column, value } => {
-                JoinWherePredicate::BoolEquality {
-                    column: q(column)?,
-                    value: *value,
-                }
             }
-            JoinWherePredicate::BoolColumn { column } => {
-                JoinWherePredicate::BoolColumn { column: q(column)? }
-            }
-            JoinWherePredicate::InList { column, values } => JoinWherePredicate::InList {
-                column: q(column)?,
-                values: values.clone(),
-            },
-            JoinWherePredicate::ColumnCompare { lhs, op, rhs } => {
-                JoinWherePredicate::ColumnCompare {
-                    lhs: q(lhs)?,
-                    op: *op,
-                    rhs: q(rhs)?,
-                }
-            }
-            JoinWherePredicate::NumericCompare { column, op, value } => {
-                JoinWherePredicate::NumericCompare {
-                    column: q(column)?,
-                    op: *op,
-                    value: value.clone(),
-                }
-            }
-            JoinWherePredicate::IsNull { column, negated } => JoinWherePredicate::IsNull {
-                column: q(column)?,
-                negated: *negated,
-            },
-        }),
+        }
+        JoinWherePredicate::IsNull { column, negated } => JoinWherePredicate::IsNull {
+            column: q(column)?,
+            negated: *negated,
+        },
+        JoinWherePredicate::Not(inner) => {
+            JoinWherePredicate::Not(Box::new(qualify_leaf(inner, scope, relations, schemas)?))
+        }
     })
 }
 
@@ -420,17 +430,22 @@ fn split_where(
         }
     }
     if !residual.is_empty() {
-        // 残余は単一表 source 専用（畳み込み source は対象行 × 畳み込み行の評価ビューを持たない）。
-        let ([source_schema], false) = (other_schemas, map.is_folded()) else {
-            return Err(unsupported());
-        };
-        split.residual = Some(plan_residual(
-            &residual,
-            &scope,
-            target_schema,
-            source_schema,
-            udfs,
-        )?);
+        split.residual = Some(if map.is_folded() {
+            let mut register = |rel: usize, slot: ColumnSlot| map.column(rel, slot);
+            plan_folded_residual(
+                &residual,
+                &scope,
+                target_schema,
+                other_schemas,
+                &mut register,
+                udfs,
+            )?
+        } else {
+            let [source_schema] = other_schemas else {
+                return Err(unsupported());
+            };
+            plan_residual(&residual, &scope, target_schema, source_schema, udfs)?
+        });
     }
     Ok(split)
 }
@@ -542,6 +557,7 @@ fn build_folded_source(
         limit: None,
         offset: 0,
         cte_inputs: None,
+        distinct_on: None,
     };
     let real = others
         .iter()
@@ -572,7 +588,7 @@ fn returning_source_columns(
     let Some(ret) = returning else {
         return Ok(include_pseudo_id);
     };
-    // 出力列と、式が読む列（Issue #3557）。式側の疑似列 `id` は束縛段が拒否済みで来ない。
+    // 出力列と、式が読む列（Issue #3557）。式側の疑似列 `id` も来る（BIGINT の入力）。
     let output = ret
         .columns
         .iter()

@@ -2,7 +2,7 @@
 
 ## ステータス・対象
 
-- ステータス: 採用。#3321 で構文受理と左側の列の束縛（L3・L4・L6・L17 の入口）、#3322 で INNER／CROSS／コンマの外側の行ごとの再評価（L1・L2・L7〜L15。「実装メモ（#3322）」参照）を実装済み。#3323 で `LEFT JOIN LATERAL` の外側保持と NULL 補完・ON 条件・RIGHT／FULL の `42P10`（L16。「実装メモ（#3323）」参照）を実装済み。#3360 で `LATERAL unnest(<左側の配列列>) [WITH ORDINALITY]`（L18〜L24。「実装メモ（#3360）」参照）を実装済み。行ごとの集計（L5 の後半）は #3322 では実装せず、固定文言の `0A000`。#3324 で `EXPLAIN`・拡張クエリの `$n`・ビュー本文の LATERAL・3 テナントの越境試験（L15・L17。「実装メモ（#3324）」参照）を実装済み
+- ステータス: 採用。#3321 で構文受理と左側の列の束縛（L3・L4・L6・L17 の入口）、#3322 で INNER／CROSS／コンマの外側の行ごとの再評価（L1・L2・L7〜L15。「実装メモ（#3322）」参照）を実装済み。#3323 で `LEFT JOIN LATERAL` の外側保持と NULL 補完・ON 条件・RIGHT／FULL の `42P10`（L16。「実装メモ（#3323）」参照）を実装済み。#3360 で `LATERAL unnest(<左側の配列列>) [WITH ORDINALITY]`（L18〜L24。「実装メモ（#3360）」参照）を実装済み。#4361 で `EXPLAIN` の中の `LATERAL unnest` を受理（「実装メモ（#4361）」）。行ごとの集計（L5 の後半）は #3322 では実装せず、固定文言の `0A000`。#3324 で `EXPLAIN`・拡張クエリの `$n`・ビュー本文の LATERAL・3 テナントの越境試験（L15・L17。「実装メモ（#3324）」参照）を実装済み
 - ポインタ: SQL-60・SQL-61・SQL-62・TASK-344（spec 本文は転記しない）
 - 対象: `FROM` の `LATERAL (SELECT ...)` の実行方式、再評価の数え方と上限、RLS の適用、対象外の形
 - 親: #3319。先行記録: [nested-loop-join.md](nested-loop-join.md)・[outer-join.md](outer-join.md)・[multi-way-join.md](multi-way-join.md)・[join-limits-cli.md](join-limits-cli.md)・[sql-subquery.md](sql-subquery.md)（#1842・#1847）・[cte.md](cte.md)（#1865〜#1867）
@@ -110,7 +110,7 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 ## 実装メモ（#3360）
 
 - 方式: `LATERAL unnest(<列>)` は本文つき LATERAL の「基底の行を外側タプルごとに絞る」供給元とは別の供給元（`LateralRuntime::Unnest`）で、`lateral_step` の前段だけが分岐する（`base_front`／`unnest_front`）。後段・`materialize_step`・最終段の停止閾値・NULL 補完行の出力上限は共有する。`JoinLateral` へ `unnest` を足し（`correlated` は空、`outer_refs` は引数の列 1 つ）、`plan::bind_lateral_steps` が引数の列を左側 relation の側投影へ登録するため、引数の列が SELECT に現れなくてもセルが側スキャンの結果に載る
-- 足場の slot: 合成 CTE は「左側 relation の列を出力列数だけ投影する本文」（`SELECT arr, arr FROM <左側>`）で、公開列名・relation の解決と既存の検証（`validate_cte_definition_at`・`derived_output_names`）を通すためだけに置く。`core.rs` の Execute・Describe は `JoinLateral::unnest` が `Some` の relation で slot を評価・Describe せず（記憶域を読まない）、左側のスキーマから列を導く。EXPLAIN は入口（`contains_lateral`。`LATERAL <名前> (`・`LATERAL ROWS FROM` も検出）で固定 `0A000`、`join_explain_node` にも LATERAL を持つ JOIN の多重防御を置いた
+- 足場の slot: 合成 CTE は「左側 relation の列を出力列数だけ投影する本文」（`SELECT arr, arr FROM <左側>`）で、公開列名・relation の解決と既存の検証（`validate_cte_definition_at`・`derived_output_names`）を通すためだけに置く。`core.rs` の Execute・Describe は `JoinLateral::unnest` が `Some` の relation で slot を評価・Describe せず（記憶域を読まない）、左側のスキーマから列を導く。`EXPLAIN` は #4361 で受理した（「実装メモ（#4361）」）。`LATERAL <名前> (`・`LATERAL ROWS FROM` は従来どおり固定 `0A000`
 - 要素のセル化: 行 codec の `ArrayValue`（`flat()`）から結果セルを直接作る（`matview::value_to_cell` と同じ対応）。`cast_value::array_to_values` は使わない（bigint の 2^53 超・ENUM・多次元を扱えないため）。ENUM 要素は配列型が持つ語彙から列型を引く
 - 受理しない形（いずれも評価前に固定文言の `0A000`）: `unnest` 以外の関数名（`LATERAL f(...)`・`generate_series` を含む）・多引数・式や定数の引数・`ROWS FROM`・相関の `USING`／`NATURAL`。`LATERAL` を付けない後続位置の関数は従来の `42601` のまま
 - 照合: PostgreSQL 17.12 の実機で、4 行（NULL 配列・空配列・NULL 要素・多次元・`text[]`・`bigint[]`）の結果と列名、LEFT／INNER の ON 条件（列どうし・文字列リテラル・行 id との比較）、連鎖した 2 つの `unnest`、`42883`（非配列・引数なし）・`42P01`・`42703`・`42P10`（RIGHT／FULL・列名リスト超過）・`42601` を確認した（`crates/engine/tests/sql_t40_up/sql62_lateral_unnest.rs`）。JOIN の述語は列どうし・文字列リテラルとの比較までが書ける範囲で、数値リテラルとの比較は既存の JOIN の制約（本 Issue の範囲外）
@@ -165,3 +165,42 @@ L15 のとおり、すべての再評価は呼び出したセッションの `Po
 
 - 単独の `FROM generate_series(整数, 整数 [, 整数])` と、`INSERT ... SELECT` の内側の同形を受理する。`LATERAL generate_series` は従来どおり `0A000`。
 - 対象外（未対応。固定の拒否。受け皿は #3160（数値・時刻型の引数）・#3533（`INSERT ... SELECT` の内側の形の拡張））: 数値・時刻型の引数（`0A000`）、`INSERT ... SELECT` の内側のルーチン集合返却関数（`42601`）、ビュー・CTE の外側の式項目（`42601`）。理由: 整数以外は型の決定・精度規則が別設計で要り、外側の式評価は FROM の関数に限って開けたため。
+
+## Issue #3642 追記（左側への同名列の ADD COLUMN）
+
+- 事象: 非修飾の外側参照（`LATERAL unnest(arr)`・内側 `WHERE` の `j`）を持つビューで、左側の別の表へ同名列を足すと参照時の束縛が曖昧になり、固定文言の `XX000` になっていた。内側の表へ同名列を足すと、外側参照が内側の列へ黙って束縛し直され、結果が変わる。
+- 方式の比較:
+
+| 案 | 内容 | 判定 |
+| -- | ---- | ---- |
+| A | 作成時に外側参照を修飾形へ解決して保存する（PostgreSQL に近い） | 採用（#4364。「Issue #4364 実装メモ」）。#3642 の時点では見送っていた |
+| B | 追加の前後で依存ビューを同じカタログ照会で分類し、分類が失敗する・外側参照の束縛結果が変わる追加を拒否する | 採用。#4364 以後は、旧形式の格納本文と書き換えなかった形の安全弁として維持 |
+| C | 参照時に LATERAL 本文の曖昧・未知の列を `42702`／`42703` で返す | 採用（B の補完。作成時の写像と対称） |
+
+- 判定規則: `ADD COLUMN`（全変種の共通本体 `add_column_to_catalog_in_txn`）が、対象の表を直接・連鎖で読むビューの閉包を追加前に分類して束縛結果（`JoinLateral::sites`）を記録し、追加後に同じ write txn で再分類して比べる。違えば `DependentViewsExist` を返し、呼び出し元が txn を破棄する（部分適用なし）。追加前から分類できない本文は対象外（参照時にもともと失敗する）。
+- SQLSTATE: ADD COLUMN の拒否は固定文言の `0A000`（表名・ビュー名を含めない）。参照時の LATERAL 本文の曖昧列は `42702`、未知列は `42703`。LATERAL を含まない破損は従来どおり `XX000`。
+- PostgreSQL との差: PostgreSQL は作成時に列を解決して保持するため同名列の追加を受理する。#4364 で本実装も受理へ移した（下の「Issue #4364 実装メモ」）。
+- 対象外: LATERAL を含まない相関副問い合わせは、ビュー本文として作成できる形がなく（`42601`）、束縛し直しは起きない（`sql4364_lateral_view_resolution.rs` で固定）。
+- 固定した経路: ビューのビュー（下位の LATERAL ビューの束縛が変わる追加を拒否し、上位の結果も変わらない）・SCHEMA 修飾名。`view_body_shape` が失敗して逆辺に載らないビューは、追加の閉包へ含めて束縛の分類を前後で比べる（逆辺に頼らず fail-closed）。追加前に分類できないビューは追加前の参照時にもともと失敗するので対象外で、追加後に分類が成功へ変わるのはエラーが結果へ変わるだけなので受理する。
+- 比較する署名は、外側参照の出現ごとの束縛先（本文中の出現順・重複を除かない `sites`）。`outer_refs` は重複を除くため、同じ列を指す別の出現が残ると、一部の出現だけが内側へ束縛し直されても変わらない。外側参照は最上位 `WHERE` の中だけ（L4）なので、SELECT リスト・`ORDER BY` に外側参照が出る形はそもそも受理されず、出現ごとの比較で全ての出現を覆う。
+- 一時表・RLS のある表を経由する経路（Issue #4356。`sql4356_lateral_view_temp_rls.rs`。受け皿 #4364）: 保護の欠けは見つからず、実装の変更は不要だった。いずれも 3 テナントで、手で計算した期待集合との一致・結果が空でないこと・他テナントの private 行が出ないことを確かめる。
+  - 一時表を外側・内側に置く LATERAL ビューの作成は `0A000` で、ビューは残らない（`view_with_a_temp_table_as_the_lateral_*_is_refused_and_not_created`）。
+  - 永続ビューの基表と同名の一時表（`j` を持つ）を各テナントが作っても、永続ビューの結果は変わらず一時表の行は出ない（`temp_tables_shadowing_the_base_tables_*`。受理として固定）。
+  - 一時表で隠された名前への `ADD COLUMN j` は `0A000` で永続側へ届かず、一時表を落とした後は永続側のガードが同じ `0A000` で拒否する（`add_column_on_a_name_hidden_by_a_temp_table_*`）。
+  - RLS のポリシーは LATERAL の内側・外側のどちらでも、ポリシーを張ったテナントにだけ適用され、他テナントの結果には影響しない（`lateral_view_applies_each_tenants_own_policies_*`）。ポリシーのある表への束縛が変わる `ADD COLUMN`（変種を含む）は、どのテナントから実行しても `0A000` で、ビューとビューのビューの結果が変わらない（`add_column_rebinding_through_policy_tables_*`）。束縛に触れない追加は受理される。
+
+## 実装メモ（#4361）
+
+- `EXPLAIN [ANALYZE]`（`VERBOSE`・`COSTS OFF`・`FORMAT JSON` を含む）の中の `LATERAL unnest(<左側の配列列>) [WITH ORDINALITY]` を受理する。`join_explain_node` は Execute・Describe と同じ `unnest_columns_for` で合成スキーマを導き、足場の slot は評価しない。拒否していた多重防御は外した
+- 側の節は `function_scan`（`relation: <N>`・`function: unnest`・`ordinality: present|none`）。結合段は `join_method: lateral`・`reevaluation: per_outer_row`。名前・列名・行数・配列長は出さず、全テナントで同一。`ANALYZE` の `actual_rows` は実行の行数と一致する
+- 拒否する形（`unnest` 以外の関数・多引数・式の引数・相関の `USING`・`ROWS FROM`）と束縛エラーは非 EXPLAIN と同じ検証本体を通り、検証段で返るので副作用を残さない
+- PG17 照合（使い捨て `postgres:17`、17.12）: `EXPLAIN (COSTS OFF) ... CROSS JOIN LATERAL unnest(d.arr) AS u(v)` は `Nested Loop` の下に `Seq Scan on docs d` と `Function Scan on unnest u`。`LEFT JOIN LATERAL ... WITH ORDINALITY ... ON true` は `Nested Loop Left Join`。`ANALYZE` の最上位は `actual rows` が実行の行数（3 行表・配列 `{1,2}`／NULL／`{}` で 2）。`ROWS FROM (unnest(...))` と `generate_series` の LATERAL も PG17 は受理する（本実装は固定 `0A000`。`ROWS FROM` は #3160）。語彙は本リポ固有の契約で PG の出力とは一致しない
+
+## Issue #4364 実装メモ（作成時の解決の保存）
+
+- PG17 実機との照合（使い捨ての `postgres:17`。`vector` 列を除いた同形の表）: LATERAL 本文の非修飾の外側参照 `j` は、作成時に `d.j` へ解決されて保持される（`pg_get_viewdef` が `x.body = d.j` を返す）。左側の別の表へ `j` を足しても、内側の表へ `j` を足しても `ADD COLUMN` は受理され、ビューの結果は変わらない。`LATERAL unnest(arr)` も `unnest(d.arr)` に解決され、左側への同名列の追加は受理される。明示 Tx の中の `CREATE VIEW` → `ADD COLUMN` → `COMMIT` も成功する。
+- 方式: 実カタログで検証する段（write txn の中。`Storage::create_view_in_txn`・`create_or_replace_view_in_txn`）が、`sql::view_resolution::qualify_stored_body` で最上位の LATERAL 本文の非修飾の外側参照（`unnest` の引数を含む）を `<左側の別名>.<列>` の修飾形へ書き換え、書き換えた本文を保存する。書き換えは本文のテキストそのものに入るので、本文を読み直す経路（ビューのビュー・SCHEMA 修飾・カーソル・論理ダンプ）はすべて同じ解決を見る。
+- 自己検証（fail-closed）: 書き換えた本文を同じ lookup で分類し直し、元の本文と文（`Statement`）・読む relation・束縛の署名がすべて等しいときだけ採用する。一致しない・分類に失敗する・本文が上限を超える場合は元の本文を保存する。
+- 書き換えない形（安全弁。拒否は従来の `AddColumnViewGuard`）: 修飾子が内側の relation の修飾子と衝突する・左側の複数の relation に当たる・別名なしの SCHEMA 修飾表のように素の識別子の修飾子にできない・ネストした派生表を含む本文・`WITH` 付きの本文。旧形式（#4364 より前に作られた）の格納本文も同じで、前後比較ガードが `0A000` で守る。
+- 最上位（`WHERE`・投影・`ON`）の非修飾名は書き換えない。曖昧になる追加は前後比較で分類が失敗し、従来どおり `0A000`。
+- 一時表を参照するビューの作成・一時表の `ALTER` は一時表の既知の制約（`docs/design/temp-table.md`）で、`intentional:` として固定した。

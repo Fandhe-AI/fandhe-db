@@ -8,7 +8,6 @@ use crate::sql3746_common::*;
 
 const SQL_AFTER: &str = "0A000";
 const MSG_AFTER: &str = "not supported inside an explicit transaction: this statement is not supported after dropping a table inside a schema in a transaction block yet";
-const MSG_MATVIEW: &str = "not supported inside an explicit transaction: DROP TABLE ... CASCADE that drops a materialized view is not supported for tables inside a schema in a transaction block yet";
 
 /// SCHEMA `s`（`t`・`u`）と public（`p`・`t`）。行は `s.t`=[1,2]・`s.u`=[1]・`public.p`=[7]・`public.t`=[100]。
 fn prepare(core: &engine::core::EngineCore) {
@@ -182,11 +181,10 @@ fn restrict_and_cascade_match_autocommit() {
     }
 }
 
-/// matview を道連れにする CASCADE は固定文言の `0A000`（名前を含まない）。何も書かず、`ROLLBACK TO` で復帰できる。
-/// RESTRICT は autocommit と同じ `2BP01`。受け皿は #3632・#3703。
-// tracked: #3703
+/// matview を道連れにする CASCADE は受理される（Issue #3703）。RESTRICT は autocommit と同じ `2BP01`。
+/// `ROLLBACK TO`・ROLLBACK で表も matview も戻り、COMMIT で両方が消える。
 #[test]
-fn cascade_reaching_a_matview_is_rejected_without_writes() {
+fn cascade_reaching_a_matview_commits_and_rolls_back() {
     let (core, _g) = new_core("sql3746-matview");
     prepare(&core);
     auto_ok(&core, "CREATE MATERIALIZED VIEW s.mv AS SELECT id FROM s.t");
@@ -194,27 +192,31 @@ fn cascade_reaching_a_matview_is_rejected_without_writes() {
     assert!(restrict_base.starts_with("2BP01"), "{restrict_base}");
 
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));
-    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
-    let r = tx(&core, &mut session, &mut txn, "DROP TABLE s.t CASCADE");
-    assert_eq!(shown(&r), format!("0A000: {MSG_MATVIEW}"));
-    assert_eq!(
-        txn.status(),
-        engine::sql::transaction::TransactionStatus::Failed
-    );
-    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
-    // 印を立てる前に返ったため、後続文は閉じていない（表は残り読める）。
-    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM t");
     let r = tx(&core, &mut session, &mut txn, "DROP TABLE s.t");
     assert_eq!(shown(&r), restrict_base);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.t CASCADE");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM t");
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.t CASCADE");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
+    assert_eq!(ids_of(&core, "alice", "s.mv"), Ok(vec![1, 2]));
+
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.t CASCADE");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "alice", "s.t"), Err("42P01".to_string()));
+    assert_eq!(ids_of(&core, "alice", "s.mv"), Err("42P01".to_string()));
 }
 
-/// matview の事前拒否が対象解決の誤りを隠さない: 不在（`IF EXISTS` なし）は `42P01`、種別違い（ビュー）は `42809` を
-/// autocommit と同じ SQLSTATE で返す。`IF EXISTS` の不在は読み飛ばし、matview の道連れだけが `0A000` になる。
-// tracked: #3703
+/// matview を含む CASCADE でも対象解決の誤りは autocommit と同じ SQLSTATE（不在 `42P01`・種別違い `42809`）。
+/// `IF EXISTS` の不在は読み飛ばし、matview の道連れも含めて受理される。
 #[test]
-fn cascade_precheck_keeps_name_resolution_errors() {
+fn cascade_keeps_name_resolution_errors_with_a_matview() {
     let (core, _g) = new_core("sql3746-matview-resolve");
     prepare(&core);
     auto_ok(&core, "CREATE MATERIALIZED VIEW s.mv AS SELECT id FROM s.t");
@@ -235,18 +237,17 @@ fn cascade_precheck_keeps_name_resolution_errors() {
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));
-    let r = tx(
+    tx_ok(
         &core,
         &mut session,
         &mut txn,
         "DROP TABLE IF EXISTS s.nosuch, s.t CASCADE",
     );
-    assert_eq!(shown(&r), format!("0A000: {MSG_MATVIEW}"));
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
-/// matview の事前拒否が標準形の関数依存の `2BP01` を隠さない（本体は閉包の列挙前に関数依存を検査する）。
+/// 標準形の関数依存の `2BP01` は、matview を含む CASCADE でも autocommit と同じ（本体は閉包の列挙前に関数依存を検査する）。
 /// `s.t` に matview、`public.p` に標準形の関数が依存するとき、Tx 内も autocommit と同じ `2BP01` を返す。
-// tracked: #3703
 #[test]
 fn cascade_precheck_reports_function_dependents_before_matview() {
     let (core, _g) = new_core("sql3746-matview-fn");

@@ -211,10 +211,8 @@ fn wire_psql_shape_copy_after_restart_numbers_from_the_start() {
     assert_eq!(next_val(&mut s), 12);
 }
 
-/// `CopyFail`・COPY データの不正・`DEFAULT nextval` の列の省略（`0A000`）は、Tx を失敗状態（`E`）にし、`COMMIT` は何も
-/// 確定せず `25P02` で、ROLLBACK の後の共有の現在値は不変（次は 13）。`DEFAULT nextval` の列の省略は autocommit でも `0A000`
-/// の機能未対応で、受理は #3762。
-// tracked: #3762
+/// `CopyFail`・COPY データの不正は、Tx を失敗状態（`E`）にし、`COMMIT` は何も確定せず `25P02` で、ROLLBACK の後の共有の
+/// 現在値は不変。`DEFAULT nextval` の列の省略は受理される（#3762）。
 #[test]
 fn wire_failed_copy_after_restart_aborts_the_txn_and_keeps_the_position() {
     let (addr, _g) = serve();
@@ -263,20 +261,11 @@ fn wire_failed_copy_after_restart_aborts_the_txn_and_keeps_the_position() {
     assert_eq!(audit_ns(&mut s), Vec::<i64>::new());
     assert_eq!(next_val(&mut s), 14);
 
-    // DEFAULT nextval の列の省略（0A000）
+    // DEFAULT nextval の列の省略は受理され、ROLLBACK で行が消える（RESTART ごと巻き戻るので現在値は不変。Issue #3762）。
     exec(&mut s, "BEGIN;");
     exec(&mut s, "ALTER SEQUENCE s RESTART;");
     let (m, st) = copy_simple(&mut s, "COPY cd (id) FROM STDIN;", b"1\n");
-    assert_eq!(
-        error_of(&m),
-        Some((
-            "0A000".to_string(),
-            "feature not supported: nextval and currval are not supported in this context"
-                .to_string()
-        )),
-        "{m:?}"
-    );
-    assert_eq!(st, b'E');
+    assert_eq!((tag_of(&m).as_deref(), st), (Some("COPY 1"), b'T'));
     exec(&mut s, "ROLLBACK;");
     assert_eq!(next_val(&mut s), 15);
 }

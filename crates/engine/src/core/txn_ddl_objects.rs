@@ -11,11 +11,11 @@
 //! 本体が失敗した Tx は `Failed` になる。
 //!
 //! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の
-//! `CREATE OR REPLACE VIEW`（#3701）、matview を道連れにする SCHEMA 配下の `DROP VIEW ... CASCADE`（#3703）。
+//! `CREATE OR REPLACE VIEW`（#3701）。
 //! SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`（#4020）、`CREATE SEQUENCE`・`DROP SEQUENCE`（#4021）、`ALTER SEQUENCE`（#4022）・SCHEMA 配下の `DROP TYPE`（#4023）は受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
-//! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`、
-//! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`
-//! （関数・guarded・削除・SCHEMA の DDL の後。`view_precheck_blocked`）。マテリアライズドビューは `core.rs` の入口が `0A000` で拒否する。
+//! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、
+//! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`（関数・guarded・削除・SCHEMA の DDL の後。
+//! `view_definition_precheck_blocked`）・要素つき `CREATE SCHEMA`（加えて作り直しの後。`view_precheck_blocked`）。マテリアライズドビューの DDL は `txn_matview_ddl.rs`。
 //!
 //! SEQUENCE の採番状態は非トランザクション性を保つ（ROLLBACK しても採番済みの値は戻らない）。`RESTART` の後の
 //! 同じ Tx の採番は共有メモリでなく Tx カーソル（`storage::txn_sequence`）で行い、COMMIT でだけ状態行へ書き戻す。
@@ -38,52 +38,28 @@ fn internal() -> SqlSurfaceError {
     }
 }
 
-/// 本文 `body_sql` と基表 `base_relation` のどれかが、write txn 上でマテリアライズドビューか。
-/// 真なら DDL 後の事前検査は固定文言の `0A000` で拒否する（matview の読みは write txn の Describe に未結線）。
-/// 判定はカタログの有無だけで決まり、行・ACL・テナント別の状態を読まない。本文を検証できないときは拒否側に倒す。
-fn relations_read_a_matview_in_txn(
-    w: &redb::WriteTransaction,
-    body_sql: &str,
-    base_relation: &str,
-) -> Result<bool, SqlSurfaceError> {
-    let mut relations =
-        crate::catalog::view_body_relations(body_sql).map_err(|_| SqlSurfaceError::Internal {
-            detail: "invalid view definition".to_string(),
-        })?;
-    relations.push(base_relation.to_string());
-    for rel in &relations {
-        let is_matview = crate::storage::Storage::materialized_view_definition_in(w, rel)
-            .map_err(|_| internal())?
-            .is_some();
-        if is_matview {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// write txn の Describe から見えない・名前の結線が未対応の状態を積んだ Tx か。
-/// 真なら、DDL 後の事前検査（VIEW・要素つき `CREATE SCHEMA`）は writer を取る前に固定文言の `0A000` で拒否する。
-pub(super) fn view_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
+/// write txn の Describe から見えない・名前の結線が未対応の状態を積んだ Tx か（`recreated` を除く）。
+/// 真なら、DDL 後の `CREATE VIEW`（列別名・CHECK OPTION）・`CREATE OR REPLACE VIEW` は writer を取る前に
+/// 固定文言の `0A000` で拒否する。作り直し（`recreated`）の後でも、これらの検査は旧定義・確定済みの ACL を
+/// 読まず write txn だけを読むため閉じない。
+pub(super) fn view_definition_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
     txn.has_function_ddl()
         || txn.has_guarded_ddl()
         || txn.ddl_removed()
         || txn.ddl_renamed()
         || txn.ddl_column_renamed()
-        || txn.ddl_recreated()
         || txn.ddl_schema_changed()
+}
+
+/// [`view_definition_precheck_blocked`] に加えて作り直し（`recreated`）の後も閉じる、要素つき
+/// `CREATE SCHEMA` 向けの述語。
+pub(super) fn view_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
+    view_definition_precheck_blocked(txn) || txn.ddl_recreated()
 }
 
 /// 内部キー（`#<id>.<name>`）で表す SCHEMA 配下の関係か（`txn_ddl.rs` の同名の判定と同じ規則）。
 fn is_schema_key(name: &str) -> bool {
     name.starts_with('#')
-}
-
-/// 文言は対象名を含まない。
-fn matview_body_unsupported(form: &str) -> SqlSurfaceError {
-    SqlSurfaceError::transaction_feature_not_supported(format!(
-        "{form} over a materialized view is not supported after DDL inside a transaction block yet"
-    ))
 }
 
 fn schema_scoped_unsupported() -> SqlSurfaceError {
@@ -128,7 +104,7 @@ impl EngineCore {
                 // 確定済みカタログで行い、積んだ後は共有 write txn の上で行う（下の `precheck_writer`）。
                 // write txn の Describe から見えない・名前の結線が未対応の状態（関数・権限等の guarded・`removed`・
                 // SCHEMA の DDL）を積んだ Tx は、確定済みの古い内容で通さず writer を取る前に固定文言で拒否する。
-                if needs_catalog_precheck && view_precheck_blocked(txn) {
+                if needs_catalog_precheck && view_definition_precheck_blocked(txn) {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(
                         "CREATE VIEW with column aliases or CHECK OPTION is not supported after DDL inside a transaction block yet",
                     ));
@@ -148,17 +124,6 @@ impl EngineCore {
                     } else {
                         None
                     };
-                    if let Some(w) = precheck_writer {
-                        if relations_read_a_matview_in_txn(
-                            w,
-                            stmt.body_sql(),
-                            stmt.base_relation(),
-                        )? {
-                            return Err(matview_body_unsupported(
-                                "CREATE VIEW with column aliases or CHECK OPTION",
-                            ));
-                        }
-                    }
                     self.check_create_view_column_aliases_src(session, stmt, precheck_writer)?;
                     crate::sql::view_check::check_declaration_src(
                         &self.storage,
@@ -412,12 +377,20 @@ impl EngineCore {
                 txn.ensure_writer(ctx)?;
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
+                // matview に届く CASCADE は直接の DROP と同じ包含の認可（`42501`）を掛ける。包含しない構成では
+                // matview に届く時点で何も書かずに拒否する（P0。名前の空の判定で全文脈を対象にする）。
+                let matviews = if self.require_matview_targets_covered(ctx, "").is_ok() {
+                    crate::catalog::namespace::MatviewCascade::Drop
+                } else {
+                    crate::catalog::namespace::MatviewCascade::Reject
+                };
                 let result = crate::sql::ddl::execute_drop_schema_in_txn(
                     &self.storage,
                     write_txn,
                     ctx.tenant_id(),
                     stmt,
                     decision.owner_gate(),
+                    matviews,
                 )?;
                 match result {
                     TxnDropSchema::Dropped {
@@ -436,13 +409,6 @@ impl EngineCore {
                         // `IF EXISTS` で不在の no-op は印を巻き戻す。
                         txn.restore_ddl_started(snap);
                         txn.mark_ddl_done(false, Vec::new());
-                    }
-                    TxnDropSchema::MatviewBlocked => {
-                        // 何も書いていない。Tx は `Failed` になる（他の `0A000` と同じ）。
-                        txn.restore_ddl_started(snap);
-                        return Err(SqlSurfaceError::transaction_feature_not_supported(
-                            "DROP SCHEMA CASCADE of a schema with materialized views is not supported inside a transaction block yet",
-                        ));
                     }
                 }
                 Ok(SqlOutcome::DropSchema(
@@ -559,7 +525,7 @@ impl EngineCore {
         txn: &mut SessionTransaction<'e>,
         stmt: &crate::sql::allowlist::ValidatedCreateView,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        if view_precheck_blocked(txn) {
+        if view_definition_precheck_blocked(txn) {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "CREATE OR REPLACE VIEW is not supported after DDL inside a transaction block yet",
             ));
@@ -630,17 +596,6 @@ impl EngineCore {
             let w = txn.write_txn().ok_or_else(internal)?;
             let old = crate::catalog::view_definition_in(w, stmt.name())
                 .map_err(crate::sql::ddl::map_replace_view_error)?;
-            let reads_matview =
-                relations_read_a_matview_in_txn(w, stmt.body_sql(), stmt.base_relation())?
-                    || match &old {
-                        Some(o) => {
-                            relations_read_a_matview_in_txn(w, &o.body_sql, &o.base_relation)?
-                        }
-                        None => false,
-                    };
-            if reads_matview {
-                return Err(matview_body_unsupported("CREATE OR REPLACE VIEW"));
-            }
             self.check_create_view_column_aliases_src(session, stmt, Some(w))?;
             if old.is_some()
                 && crate::catalog::view_body_reaches_self_in(w, stmt.name(), stmt.body_sql())

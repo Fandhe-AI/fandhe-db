@@ -16,7 +16,7 @@
 //! `--max-plpgsql-statements` が抑える。operation_id も持たず、台帳は外側の文の単位で 1 つ）。
 //!
 //! fail-closed: 解析・実行のエラーは固定文言のまま返し、明示 Tx は `Failed`（後続は `25P02`）にする。本体で許す文は
-//! DML と `SELECT` 系だけで、DDL・Tx 制御・`SET`・`COPY`・`USING OPERATION_ID`・`PARTITIONED` は `0A000`。
+//! DML・`SELECT` 系・単独形の `nextval`／`setval`／`lastval`（Issue #3763）だけで、DDL・Tx 制御・`SET`・`COPY`・`USING OPERATION_ID`・`PARTITIONED` は `0A000`。
 //! `Ledgered` 構成では本体の書き込みを `23502` で拒否する。
 
 use std::collections::HashSet;
@@ -93,8 +93,8 @@ fn unsupported(detail: &str) -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(detail)
 }
 
-/// 本体・動的 SQL で許す文か（書き込みなら `Some(true)`）。許可リスト解析を通った文のうち、DML と
-/// `SELECT` 系以外（DDL・Tx 制御・`SET`・`COPY`・カーソル等）は `0A000`。
+/// 本体・動的 SQL で許す文か（書き込みなら `Ok(true)`）。許可リスト解析を通った文のうち、DML・`SELECT` 系・
+/// 単独形の採番関数以外（DDL・Tx 制御・`SET`・`COPY`・カーソル等）は `0A000`。
 fn classify(parsed: &ParsedSql) -> Result<bool, SqlSurfaceError> {
     match parsed {
         ParsedSql::Insert(_)
@@ -115,10 +115,8 @@ fn classify(parsed: &ParsedSql) -> Result<bool, SqlSurfaceError> {
             | Statement::SetOperation(_),
         ) => Ok(false),
         ParsedSql::SessionRouted(routed) => classify(routed.inner()),
-        // 本体での `nextval` の受理は #3763。従来と同じ固定文言の拒否を保つ。
-        ParsedSql::SequenceFunction(f) if f.is_nextval() => {
-            Err(crate::sql::parser::reject_sequence_call_literal())
-        }
+        // 単独形の `nextval`・`setval` は書き込み、`lastval` は読み取り（トップレベルと同じ実行本体）。
+        ParsedSql::SequenceFunction(f) => Ok(f.writes()),
         _ => Err(unsupported(
             "this statement is not supported inside a PL/pgSQL body",
         )),
@@ -465,10 +463,31 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 crate::sql::txn_overlay::probe_of(txn),
                 // 結線済みの改名を積んだ Tx は ACL を write txn で読む（確定済みカタログの旧列・旧名の ACL を使わない）。
                 // それ以外は従来どおり確定済みカタログ（意図的な拒否）。
-                super::txn_ddl::renamed_acl_writer(txn),
+                super::txn_ddl::renamed_acl_writer(txn)
+                    .map(crate::sql::privilege_gate::read::AclSource::Writer),
             )?
         };
-        let writes = self.gate_parsed(&parsed)?;
+        let mut writes = self.gate_parsed(&parsed)?;
+        // 式位置の `nextval`（`PERFORM nextval('s') + 0` 等。Issue #4211）は `ConstSelect` として読み取りに
+        // 分類されるが、採番は書き込みなので単独形と同じゲート（揮発性・台帳必須）へ通す。`currval` は対象外。
+        let calls_nextval = match &parsed {
+            ParsedSql::Statement(Statement::ConstSelect(v)) => {
+                crate::sql::const_select::calls_nextval(v, self.session.udfs())
+            }
+            // Issue #4280: `FROM` つき `SELECT` の投影の `nextval` も同じゲートへ通す。
+            ParsedSql::Statement(Statement::Scan(v)) => {
+                crate::sql::sequence_scan::scan_calls_nextval(v, self.session.udfs())
+            }
+            _ => false,
+        };
+        if calls_nextval {
+            if !self.opts.may_write {
+                return Err(unsupported(
+                    "a non-volatile PL/pgSQL function cannot modify data",
+                ));
+            }
+            writes = true;
+        }
         if writes {
             // 本体の文は operation_id を持たない。台帳必須の構成では書き込みを実行前に拒否する
             // （副作用ゼロ。D8）。
@@ -510,23 +529,30 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         key: (u8, usize),
         tokens: &[Token],
         sites: &[VarSite],
+        as_expr: bool,
     ) -> Result<(), SqlSurfaceError> {
         let cache_key = (key.0, key.1, self.session.search_path_epoch());
         if self.conflict_checked.contains(&cache_key) {
             return Ok(());
         }
         // 検査済みの記録は検査が衝突なしで完了したときだけ残す（Err 後の再実行で素通りさせない。fail-closed）。
-        self.check_conflicts_uncached(tokens, sites)?;
-        self.conflict_checked.insert(cache_key);
+        if self.check_conflicts_uncached(tokens, sites, as_expr)? {
+            self.conflict_checked.insert(cache_key);
+        }
         Ok(())
     }
 
     /// [`Self::check_conflicts`] の本体（キャッシュを持たない）。
+    /// - 付与ゼロの主体の表、または ACL 源に無い表では判定しない（置換した文は権限ゲートが拒否する）。
+    ///   衝突の有無を応答の差にしないため。
+    /// - 戻り値: 結果を記録してよいか。判定を省いた表があり ACL 源が `Latest` なら偽
+    ///   （後の GRANT で衝突を落とさない）。
     fn check_conflicts_uncached(
         &mut self,
         tokens: &[Token],
         sites: &[VarSite],
-    ) -> Result<(), SqlSurfaceError> {
+        as_expr: bool,
+    ) -> Result<bool, SqlSurfaceError> {
         let names: Vec<&str> = sites
             .iter()
             .filter(|s| is_column_capable(s.role))
@@ -536,10 +562,19 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             })
             .collect();
         if names.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let mut work: Vec<Token> = tokens.to_vec();
-        let site_positions: Vec<usize> = sites.iter().map(|s| s.pos).collect();
+        let mut site_positions: Vec<usize> = sites.iter().map(|s| s.pos).collect();
+        // 式は実行時に `SELECT <式>` として評価されるため、同じ形で走査する（最上位の `FROM` の表を拾う）。
+        if as_expr {
+            work.insert(0, Token::Keyword(Keyword::Select));
+            for p in &mut site_positions {
+                *p = p
+                    .checked_add(1)
+                    .ok_or_else(|| internal("PL/pgSQL expression too long"))?;
+            }
+        }
         // 本体の文（`run_tokens`・`run_tokens_trigger`）と同じ読み取り源・重ね見で未修飾名を解決する。
         // 読み取りの失敗・中断は握りつぶさず伝播する（fail-closed）。
         let (trig_resolver, sess_resolver);
@@ -611,10 +646,12 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         if crate::sql::relation_name::rewrite_relation_names_full(&mut work, Some(resolver))
             .is_err()
         {
-            return Ok(());
+            return Ok(true);
         }
         let hides_public = self.session.search_path_hides_public();
         let walk = crate::sql::relation_name::relation_positions(&work);
+        let acl_src = self.conflict_acl_source()?;
+        let mut skipped = false;
         for p in walk.positions {
             if site_positions.contains(&p.index) {
                 continue;
@@ -634,20 +671,32 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             let Some(schema) = self.relation_schema(rel)? else {
                 continue;
             };
-            let clash = names.iter().any(|n| {
+            let has_clash = names.iter().any(|n| {
                 (n.eq_ignore_ascii_case("id") && schema.has_pseudo_id())
                     || schema
                         .columns
                         .iter()
                         .any(|c| c.name.eq_ignore_ascii_case(n))
             });
-            if clash {
+            if has_clash {
+                // 付与ゼロの主体と ACL 源に無い表は判定しない（変数として置換し、文の権限ゲートが拒否する）。
+                let absent = crate::sql::privilege_gate::read::relation_grant_absence(
+                    &self.core.storage,
+                    self.ctx.tenant_id(),
+                    self.session,
+                    rel,
+                    acl_src,
+                )?;
+                if absent != Some(false) {
+                    skipped = true;
+                    continue;
+                }
                 return Err(SqlSurfaceError::ambiguous_column(
                     "(a PL/pgSQL variable conflicts with a column)",
                 ));
             }
         }
-        Ok(())
+        Ok(!skipped || !matches!(acl_src, crate::sql::privilege_gate::read::AclSource::Latest))
     }
 
     /// `SELECT 1 WHERE <条件>` を実行して行の有無を返す。FROM の無い `SELECT` の `WHERE` は比較 1 個
@@ -940,6 +989,28 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         self.relation_schema(key)?.ok_or_else(not_found)
     }
 
+    /// `42702` の検査が衝突列の SELECT 権限を引く ACL の読み取り元（本体の文のゲートと同じ源）。
+    fn conflict_acl_source(
+        &self,
+    ) -> Result<crate::sql::privilege_gate::read::AclSource<'_>, SqlSurfaceError> {
+        use crate::sql::privilege_gate::read::AclSource;
+        Ok(match &self.txn {
+            HostTxn::Trigger(b) => AclSource::Writer(b.handle.write_txn()),
+            HostTxn::Session(txn) => {
+                if let Some(w) = super::txn_ddl::renamed_acl_writer(txn) {
+                    AclSource::Writer(w)
+                } else if txn.status() == TransactionStatus::InTransaction {
+                    match txn.read_source()? {
+                        TxnReadSource::BeginSnapshot(s) => AclSource::Snapshot(s),
+                        _ => AclSource::Latest,
+                    }
+                } else {
+                    AclSource::Latest
+                }
+            }
+        })
+    }
+
     /// 解決済みの関係キーのスキーマを引く（`42702` 検査・`%TYPE`・`%ROWTYPE` の共通の読み口。Issue #3719）。
     /// トリガ発火文脈は外側の write txn（同じ Tx の DDL 済みの形）から読み、それ以外（関数・`DO`）は従来どおり
     /// 確定済みカタログを読む（DDL 後の `DO`・ルーチンは別途拒否される。読み取り元は変えない）。
@@ -1032,7 +1103,7 @@ impl PlHost for CorePlHost<'_, '_> {
             return Ok(v);
         }
         let key = (0u8, std::ptr::from_ref(expr) as usize);
-        self.check_conflicts(key, &expr.tokens, &expr.var_refs)?;
+        self.check_conflicts(key, &expr.tokens, &expr.var_refs, true)?;
         if expr.cond {
             let c = self.eval_cond(expr, env, _budget)?;
             return Ok(match c {
@@ -1082,7 +1153,7 @@ impl PlHost for CorePlHost<'_, '_> {
             };
         }
         let key = (0u8, std::ptr::from_ref(expr) as usize);
-        self.check_conflicts(key, &expr.tokens, &expr.var_refs)?;
+        self.check_conflicts(key, &expr.tokens, &expr.var_refs, true)?;
         // 以降のオペランドは置換前のトークン列の範囲で扱う。変数 1 個だけのオペランドは値を環境から直接
         // 取り、SQL を経由しない（経由すると大きな整数・浮動小数が整数精度の検査で `22003` になる）。
         let orig = expr.tokens.as_slice();
@@ -1172,7 +1243,7 @@ impl PlHost for CorePlHost<'_, '_> {
         _budget: &mut ExecBudget,
     ) -> Result<HostOutcome, SqlSurfaceError> {
         let key = (1u8, std::ptr::from_ref(sql) as usize);
-        self.check_conflicts(key, &sql.tokens, &sql.var_refs)?;
+        self.check_conflicts(key, &sql.tokens, &sql.var_refs, false)?;
         let toks = subst::substitute(
             &sql.tokens,
             &sql.var_refs,

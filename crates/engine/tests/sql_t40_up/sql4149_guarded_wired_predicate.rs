@@ -114,47 +114,17 @@ const FOLLOWERS: &[&str] = &[
     "COPY docs FROM STDIN",
 ];
 
-/// 種別ごと・2 種の混在のどれでも、後続文は従来と同じ固定文言の `0A000`。DDL・`SET`/`SHOW` は通る。
-// tracked: #3533
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4149 の実装記録」
+/// 未結線の種別（関数）を含む和は、後続文が従来と同じ固定文言の `0A000`。DDL・`SET`/`SHOW` は通る。
+// tracked: #4350
 #[test]
 fn every_kind_and_mixture_keeps_the_fixed_rejection() {
     let (core, _g) = world("sql4149_kinds", false);
     let mut sets: Vec<Vec<&str>> = KIND_DDLS.iter().map(|d| vec![*d]).collect();
     sets.push(vec![
-        "CREATE ROLE dave",
-        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
-    ]);
-    sets.push(vec!["CREATE ROLE dave", "DROP TRIGGER g ON sa.t"]);
-    sets.push(vec![
         "ALTER TABLE docs OWNER TO carol",
         "DROP FUNCTION trg2",
     ]);
-    sets.push(vec![
-        "GRANT USAGE ON SCHEMA sa TO carol",
-        "GRANT SELECT ON docs TO carol",
-    ]);
     sets.push(vec!["DROP FUNCTION trg2", "DROP TRIGGER g ON sa.t"]);
-    // 結線済みの `Trigger` と他の種別の混在は閉じる（Issue #4153。#3533 の残件）。
-    sets.push(vec![
-        "DROP TRIGGER g ON sa.t",
-        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
-    ]);
-    sets.push(vec![
-        "DROP TRIGGER g ON sa.t",
-        "GRANT SELECT ON docs TO carol",
-    ]);
-    sets.push(vec!["DROP TRIGGER g ON sa.t", "CREATE ROLE dave"]);
-    // 結線済みの 2 種別の混在・結線済みと未結線の混在は、権限を含んでも閉じる（Issue #4151）。
-    sets.push(vec![
-        "GRANT SELECT ON docs TO carol",
-        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
-    ]);
-    sets.push(vec![
-        "GRANT SELECT ON docs TO carol",
-        "DROP TRIGGER g ON sa.t",
-    ]);
     for ddls in &sets {
         for f in FOLLOWERS {
             let mut s = bound(1, true);
@@ -183,10 +153,53 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
     }
 }
 
-/// SCHEMA の USAGE だけの Tx は従来どおり受理し、他の印が混ざると拒否へ倒れる。
-// tracked: #3533
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4149 の実装記録」
+/// 結線済みの種別どうしの混在は後続文を受理する（固定文言の `0A000` にならない。結果はオラクルと一致する: `sql4345_guarded_mixtures`）。
+#[test]
+fn wired_kind_mixtures_are_accepted() {
+    let (core, _g) = world("sql4149_mixed", false);
+    let sets: Vec<Vec<&str>> = vec![
+        vec![
+            "CREATE ROLE dave",
+            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        ],
+        vec!["CREATE ROLE dave", "DROP TRIGGER g ON sa.t"],
+        vec![
+            "GRANT USAGE ON SCHEMA sa TO carol",
+            "GRANT SELECT ON docs TO carol",
+        ],
+        vec![
+            "DROP TRIGGER g ON sa.t",
+            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        ],
+        vec!["DROP TRIGGER g ON sa.t", "GRANT SELECT ON docs TO carol"],
+        vec!["DROP TRIGGER g ON sa.t", "CREATE ROLE dave"],
+        vec![
+            "GRANT SELECT ON docs TO carol",
+            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        ],
+        vec!["GRANT SELECT ON docs TO carol", "DROP TRIGGER g ON sa.t"],
+    ];
+    for ddls in &sets {
+        for f in ["SELECT a FROM docs", "EXPLAIN SELECT a FROM docs"] {
+            let mut s = bound(1, true);
+            let mut t = core.new_session_transaction();
+            ok(&core, &mut s, &mut t, "BEGIN");
+            for d in ddls {
+                ok(&core, &mut s, &mut t, d);
+            }
+            if let Err(e) = run(&core, &mut s, &mut t, f) {
+                assert!(
+                    !e.to_string().contains(FIXED),
+                    "{ddls:?} / {f}: {} {e}",
+                    e.wire_code()
+                );
+            }
+            let _ = run(&core, &mut s, &mut t, "ROLLBACK");
+        }
+    }
+}
+
+/// SCHEMA の USAGE だけの Tx は従来どおり受理し、他の結線済みの印が混ざっても受理する。
 #[test]
 fn schema_usage_only_keeps_its_own_acceptance() {
     let (core, _g) = world("sql4149_usage", false);
@@ -197,13 +210,10 @@ fn schema_usage_only_keeps_its_own_acceptance() {
     ok(&core, &mut s, &mut t, "SELECT a FROM docs");
     ok(&core, &mut s, &mut t, "COPY docs TO STDOUT");
     ok(&core, &mut s, &mut t, "GRANT SELECT ON docs TO carol");
-    assert_fixed(run(&core, &mut s, &mut t, "SELECT a FROM docs"), "mixed");
+    ok(&core, &mut s, &mut t, "SELECT a FROM docs");
 }
 
 /// `ROLLBACK TO` は印の集合ごと戻る。前に立てた印は残り、後の印だけが消える。
-// tracked: #3533
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4149 の実装記録」
 #[test]
 fn rollback_to_restores_the_set() {
     let (core, _g) = world("sql4149_rollback_to", false);
@@ -229,10 +239,7 @@ fn rollback_to_restores_the_set() {
     ok(&core, &mut s, &mut t, "GRANT USAGE ON SCHEMA sa TO carol");
     ok(&core, &mut s, &mut t, "SAVEPOINT sp");
     ok(&core, &mut s, &mut t, "GRANT SELECT ON docs TO carol");
-    assert_fixed(
-        run(&core, &mut s, &mut t, "SELECT a FROM docs"),
-        "(c) before",
-    );
+    ok(&core, &mut s, &mut t, "SELECT a FROM docs");
     ok(&core, &mut s, &mut t, "ROLLBACK TO sp");
     ok(&core, &mut s, &mut t, "SELECT a FROM docs");
     let _ = run(&core, &mut s, &mut t, "ROLLBACK");
@@ -286,9 +293,6 @@ fn acl_gate_decides_reads_after_privilege_ddl() {
 }
 
 /// 他テナントに同名のロール・表・SCHEMA があっても、応答（SQLSTATE・全文・Tx の状態）は変わらない。
-// tracked: #3533
-// intentional: docs/design/explicit-transaction.md
-// 根拠の節: 「#4149 の実装記録」
 #[test]
 fn responses_do_not_depend_on_other_tenants() {
     let (solo, _g1) = world("sql4149_solo", false);
