@@ -51,6 +51,8 @@ pub(super) struct MergeBindSchemas {
     pub(super) source_schema: TableSchema,
     /// 元が単純形ビューのときの、基底表の名前とビュー定義の述語。
     pub(super) source_view: Option<(String, Vec<crate::sql::allowlist::WherePredicate>)>,
+    /// 元が matview のときの読み取り入力（Issue #4372。`source_schema` は定義の列から合成）。
+    pub(super) source_matview: Option<crate::sql::allowlist::ValidatedMaterializedViewRead>,
     /// 対象がビューのときの、書き込み先の基底表・述語・`WITH CHECK OPTION` の検査述語・束縛時の指紋
     /// （Issue #3355。実行は基底表の経路へ流し、指紋は writer 取得後に write txn で照合する）。
     pub(super) target_view: Option<MergeTargetViewBinding>,
@@ -96,6 +98,12 @@ const INSTEAD_OF_TARGET_UNSUPPORTED: &str =
 /// （実行段と `EXPLAIN MERGE` が共有する。第 2 の変換を持たない）。
 fn merge_source_input(stmt: &ValidatedMerge, schemas: &MergeBindSchemas) -> MergeSourceInput {
     match (&stmt.source, &schemas.source_view) {
+        // matview の元は部分クエリの元と同じく実体化した行を使う（表名なし・ビュー述語なし）。
+        (MergeSource::Table(_), _) if schemas.source_matview.is_some() => MergeSourceInput {
+            table: String::new(),
+            schema: schemas.source_schema.clone(),
+            view_predicates: Vec::new(),
+        },
         (MergeSource::Table(_), Some((base, preds))) => MergeSourceInput {
             table: base.clone(),
             schema: schemas.source_schema.clone(),
@@ -115,7 +123,8 @@ fn merge_source_input(stmt: &ValidatedMerge, schemas: &MergeBindSchemas) -> Merg
 }
 
 /// 元が `MergeSource::Table` のときの解決（autocommit と DDL 済みの Tx が共有）。戻り値は
-/// （元スキーマ, 公開列, ビュー元なら（基表名, ビュー述語））。列別名つき・評価後射影形・matview は固定文言の `0A000`。
+/// （元スキーマ, 公開列, ビュー元なら（基表名, ビュー述語）, matview 元なら読み取り入力）。列別名つき・評価後射影形は
+/// 固定文言の `0A000`。matview の元（Issue #4372）は定義の列から合成したスキーマ。
 #[allow(clippy::type_complexity)]
 fn resolve_merge_table_source<R: crate::storage::read_source::ReadSource>(
     snap: &crate::catalog::ViewWriteSnapshot<'_, R>,
@@ -125,6 +134,7 @@ fn resolve_merge_table_source<R: crate::storage::read_source::ReadSource>(
         TableSchema,
         Option<Vec<String>>,
         Option<(String, Vec<crate::sql::allowlist::WherePredicate>)>,
+        Option<crate::sql::allowlist::ValidatedMaterializedViewRead>,
     ),
     SqlSurfaceError,
 > {
@@ -133,7 +143,7 @@ fn resolve_merge_table_source<R: crate::storage::read_source::ReadSource>(
             .map_err(crate::catalog::table_lookup_error)
     };
     match resolve_from(snap, name)? {
-        Resolved::Table => Ok((schema_of(name)?, None, None)),
+        Resolved::Table => Ok((schema_of(name)?, None, None, None)),
         Resolved::View {
             base_table,
             view_columns,
@@ -142,7 +152,25 @@ fn resolve_merge_table_source<R: crate::storage::read_source::ReadSource>(
             ..
         } => {
             let schema = schema_of(&base_table)?;
-            Ok((schema, view_columns, Some((base_table, view_predicates))))
+            Ok((
+                schema,
+                view_columns,
+                Some((base_table, view_predicates)),
+                None,
+            ))
+        }
+        Resolved::Buffered { body, .. } if matches!(*body, Statement::MaterializedView(_)) => {
+            match *body {
+                Statement::MaterializedView(read) => Ok((
+                    crate::sql::matview::source_schema(&read),
+                    None,
+                    None,
+                    Some(read),
+                )),
+                _ => Err(SqlSurfaceError::Internal {
+                    detail: "internal error".to_string(),
+                }),
+            }
         }
         Resolved::View { .. } | Resolved::Buffered { .. } => {
             Err(SqlSurfaceError::feature_not_supported(
@@ -209,6 +237,12 @@ impl EngineCore {
         plan.joined.validate(&limits)?;
         plan.joined.key_classes()?;
         let source_lines = match &stmt.source {
+            // Issue #4372: matview の元は実体化した行を読むため、走査の分類を示せない。固定文言で拒否する。
+            MergeSource::Table(_) if schemas.source_matview.is_some() => {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "EXPLAIN MERGE with a materialized view source is not supported",
+                ));
+            }
             MergeSource::Table(_) => {
                 let scan = crate::sql::join::dml::source_bound_scan(&plan.joined, udfs, &limits)?;
                 let gins = Self::gin_decls_for_explain(read_src, &scan)?;
@@ -285,10 +319,13 @@ impl EngineCore {
 
         // 元: 実表・単純形ビューは基底表のスキーマ（ビューは公開列だけを見せる）、部分クエリは Describe から合成。
         let mut source_view = None;
+        let mut source_matview = None;
         let (source_schema, source_visible) = match &stmt.source {
             MergeSource::Table(rel) => {
-                let (schema, visible, view) = resolve_merge_table_source(&snap, rel.table())?;
+                let (schema, visible, view, matview) =
+                    resolve_merge_table_source(&snap, rel.table())?;
                 source_view = view;
+                source_matview = matview;
                 (schema, visible)
             }
             MergeSource::Subquery {
@@ -325,6 +362,7 @@ impl EngineCore {
                 target_schema,
                 source_schema,
                 source_view,
+                source_matview,
                 target_view: target_binding,
             },
         ))
@@ -482,7 +520,12 @@ impl EngineCore {
         let mut source_visible = None;
         let source_schema = match &stmt.source {
             MergeSource::Table(rel) => {
-                let (schema, visible, view) = resolve_merge_table_source(&snap, rel.table())?;
+                let (schema, visible, view, matview) =
+                    resolve_merge_table_source(&snap, rel.table())?;
+                // Issue #4372: matview の元は DDL 済みの Tx では未結線（受け皿は #3533）。固定文言の `0A000`。
+                if matview.is_some() {
+                    return Err(unsupported());
+                }
                 source_visible = visible;
                 source_view = view;
                 schema
@@ -529,6 +572,7 @@ impl EngineCore {
                 target_schema,
                 source_schema,
                 source_view,
+                source_matview: None,
                 target_view: target_binding,
             },
         ))
@@ -652,7 +696,10 @@ impl EngineCore {
             .any(|c| matches!(c.action(), BoundMergeAction::Insert(_)));
         crate::tenant::merge_target_preflight(write_txn, ctx, target_table, target_schema)
             .map_err(|e| crate::sql::exec::map_write_error(e, "update"))?;
-        if matches!(stmt.source, MergeSource::Table(_)) {
+        if let Some(read) = &schemas.source_matview {
+            // matview の元は表ではない。定義の列を write txn の最新の定義で照合する（Issue #4372）。
+            super::dml_join_exec::check_matview_definition(write_txn, read)?;
+        } else if matches!(stmt.source, MergeSource::Table(_)) {
             let live = crate::catalog::require_table_schema_write_any_identity(
                 write_txn,
                 &plan.joined.source.table,
@@ -720,9 +767,21 @@ impl EngineCore {
                 )?;
                 JoinedProbe::new_with_rows(&plan.joined, &limits, rows)?
             }
-            MergeSource::Table(_) => {
-                JoinedProbe::new(write_txn, ctx, &plan.joined, session.udfs(), &limits)?
-            }
+            MergeSource::Table(_) => match &schemas.source_matview {
+                // Issue #4372: 実行者の文脈に完全一致する実体の行を部分クエリの元と同じ経路で実体化する。
+                Some(read) => {
+                    let rows = self.materialize_merge_subquery(
+                        ctx,
+                        session,
+                        write_txn,
+                        &Statement::MaterializedView(read.clone()),
+                        &plan.joined,
+                        &limits,
+                    )?;
+                    JoinedProbe::new_with_rows(&plan.joined, &limits, rows)?
+                }
+                None => JoinedProbe::new(write_txn, ctx, &plan.joined, session.udfs(), &limits)?,
+            },
         };
 
         // 7. 第 1 段: 全組の操作を決める（行は書かない）。1 つの対象行について UPDATE か DELETE を選んだ組が

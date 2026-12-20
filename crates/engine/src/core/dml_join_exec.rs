@@ -37,6 +37,27 @@ fn not_supported(detail: &str) -> SqlSurfaceError {
     }
 }
 
+/// matview の定義の列が束縛時と同じか、write txn の最新の定義で照合する（Issue #4372）。不在は `42P01`、
+/// 束縛後に作り直されて列が変わっていれば `22023`。`MERGE` の元（`core::merge_exec`）と共有する。
+pub(super) fn check_matview_definition(
+    write_txn: &redb::WriteTransaction,
+    read: &crate::sql::allowlist::ValidatedMaterializedViewRead,
+) -> Result<(), SqlSurfaceError> {
+    let live = crate::storage::Storage::materialized_view_definition_in(write_txn, &read.name)
+        .map_err(|_| SqlSurfaceError::Internal {
+            detail: "failed to load materialized view definition".to_string(),
+        })?;
+    match live {
+        None => Err(SqlSurfaceError::UndefinedTable {
+            name: read.name.clone(),
+        }),
+        Some(def) if def.columns != read.columns => Err(SqlSurfaceError::invalid_input(
+            "table schema changed after the statement was bound",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 /// 結合形 DML の実行結果。`matches` は一致した対象行 id と採った source の走査位置。
 /// `returning_rows` は計画が `RETURNING` を持つときの返却行（持たなければ `None`）。
 pub(crate) struct JoinedDmlOutcome {
@@ -49,6 +70,92 @@ pub(crate) struct JoinedDmlOutcome {
 }
 
 impl EngineCore {
+    /// matview の元の行を、実行者の文脈に完全一致する実体から実体化し、走査投影
+    /// （[`JoinedDmlPlan::scan_columns`]）の並びへ射影する（Issue #4372。SQL-53 (b)・TABLE-42・RLS-10）。
+    ///
+    /// 手順: 定義の列を束縛時と照合（`42P01`／束縛後の変更は `22023`）→ 実体の読み取り（実体が無ければ `55000`。
+    /// 他文脈の実体の有無は区別できない）→ source 側だけの述語を実体化した行へ適用 → 行数上限（`54000`）→ 射影。
+    /// 述語を黙って捨てない。書き込みより前に完結する。
+    fn materialize_matview_source(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        read: &crate::sql::allowlist::ValidatedMaterializedViewRead,
+        plan: &JoinedDmlPlan,
+        limits: &JoinLimits,
+    ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
+        check_matview_definition(write_txn, read)?;
+        let cap = self.write_input_cap()?;
+        let too_many = || {
+            SqlSurfaceError::payload_too_large(
+                "UPDATE ... FROM / DELETE ... USING source exceeds the row limit",
+            )
+        };
+        let mut result = crate::sql::matview::execute_read(write_txn, ctx, read)?;
+        if !plan.source.where_predicates.is_empty() {
+            let view = crate::sql::allowlist::ValidatedBufferedView {
+                view_name: read.name.clone(),
+                body: Box::new(crate::sql::allowlist::Statement::MaterializedView(
+                    read.clone(),
+                )),
+                outer: crate::sql::allowlist::BufferedOuter::Rows(Box::new(
+                    crate::sql::allowlist::BufferedRows {
+                        projection: crate::sql::allowlist::Projection::All,
+                        where_predicates: plan.source.where_predicates.clone(),
+                        order_by: Vec::new(),
+                        order_keys: Vec::new(),
+                        window_items: Vec::new(),
+                        limit: u32::MAX,
+                        limit_explicit: false,
+                        limit_implicit: false,
+                        offset: 0,
+                    },
+                )),
+                column_aliases: Vec::new(),
+                origin: crate::sql::allowlist::BufferedOrigin::View,
+            };
+            let outer =
+                crate::sql::view_buffered::plan_outer(&result.columns, &view, session.udfs())?;
+            result = crate::sql::view_buffered::apply_outer(result, &outer, self.group_by_limits)?;
+        }
+        if result.columns.len() != plan.source.schema.columns.len() {
+            return Err(SqlSurfaceError::invalid_input(
+                "table schema changed after the statement was bound",
+            ));
+        }
+        if result.rows.len() > cap.cap || result.rows.len() > limits.max_input_rows {
+            return Err(too_many());
+        }
+        let wanted = plan.scan_columns();
+        let mut projected: Vec<ResultRow> = Vec::new();
+        projected
+            .try_reserve_exact(result.rows.len())
+            .map_err(|_| too_many())?;
+        for row in result.rows {
+            let mut cells = Vec::with_capacity(wanted.len());
+            for &c in &wanted {
+                cells.push(
+                    row.cells
+                        .get(c)
+                        .cloned()
+                        .ok_or_else(|| SqlSurfaceError::Internal {
+                            detail: "source column out of range".to_string(),
+                        })?,
+                );
+            }
+            projected.push(ResultRow { cells, ..row });
+        }
+        let columns = wanted
+            .iter()
+            .filter_map(|&c| result.columns.get(c).cloned())
+            .collect();
+        Ok(crate::sql::exec::QueryResult {
+            columns,
+            rows: projected,
+        })
+    }
+
     /// 結合形 DML の結合上限（起動時設定）。実行と `EXPLAIN`（Issue #3293）が同じ値で走査前検証を行う。
     pub(super) fn joined_dml_limits(&self) -> JoinLimits {
         JoinLimits {
@@ -130,8 +237,10 @@ impl EngineCore {
 
         // source のスキーマが束縛後に変わっていないこと（対象表は書き込み側が照合する）。畳み込み
         // source（Issue #3294）は JOIN の全実表を照合する。畳み込みスキーマは合成で実表ではない。
+        // matview の元は表ではないため、定義の列の照合を実体化の入口（`materialize_matview_source`）が行う。
         let single_source;
         let source_tables: &[(String, crate::catalog::TableSchema)] = match &plan.source.fold {
+            _ if plan.source.matview.is_some() => &[],
             Some(fold) => &fold.real,
             None => {
                 single_source = [(plan.source.table.clone(), plan.source.schema.clone())];
@@ -159,7 +268,14 @@ impl EngineCore {
 
         // FROM／USING 側を `ctx`（RLS 暗黙適用）で走査してハッシュ表にする。以降の書き込み側の
         // 候補列挙より前に完結させる（自己結合でも適用前に全部の一致を確定する）。
-        let mut probe = JoinedProbe::new(write_txn, ctx, plan, session.udfs(), limits)?;
+        let mut probe = match &plan.source.matview {
+            Some(read) => {
+                let rows =
+                    self.materialize_matview_source(ctx, session, write_txn, read, plan, limits)?;
+                JoinedProbe::new_with_rows(plan, limits, rows)?
+            }
+            None => JoinedProbe::new(write_txn, ctx, plan, session.udfs(), limits)?,
+        };
 
         let hash = content_hash;
         let schema = &plan.target.schema;

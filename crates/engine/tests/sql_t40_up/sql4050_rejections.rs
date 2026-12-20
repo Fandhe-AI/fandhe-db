@@ -12,12 +12,11 @@ use crate::sql3743_common::ok;
 use crate::sql3743_common::{auto, operator, owner, run, shown, world, World};
 use crate::sql4048_common::DDL;
 
-/// ビューを読む形の固定文言（DDL を積んだ Tx）。
-/// `UPDATE ... FROM`・`DELETE ... USING` の元が matview のときの固定文言（autocommit でも同じ）。
-const MV_JOIN_MSG: &str = "feature not supported: UPDATE ... FROM / DELETE ... USING supports only simple views without column aliases as the FROM / USING relation";
-/// `MERGE` の元が matview のときの固定文言（autocommit でも同じ）。
-const MV_MERGE_MSG: &str =
-    "feature not supported: MERGE supports only simple views without column aliases as the USING source";
+/// `UPDATE ... FROM`・`DELETE ... USING` の元が matview のときの、DDL を積んだ Tx の固定文言。autocommit・DDL なしの
+/// Tx は #4372 で受理に変えたため、Tx に固有の拒否（受け皿 #3533）。
+const MV_JOIN_MSG: &str = "not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
+/// `MERGE` の元が matview のときの、DDL を積んだ Tx の固定文言（同上）。
+const MV_MERGE_MSG: &str = MV_JOIN_MSG;
 /// matview を読む `EXPLAIN` の文言（`42601`。autocommit でも同じ。DDL を積んだ Tx に固有の拒否ではない）。
 const MV_EXPLAIN_MSG: &str =
     "unsupported SQL syntax: EXPLAIN is not supported for a view with an aggregate/LIMIT body";
@@ -169,7 +168,8 @@ fn view_join_input_stays_42601() {
 }
 
 /// matview を入力にする形。`EXPLAIN` の matview の読みは autocommit でも `42601`（DDL を積んだ Tx に固有ではない）、
-/// `UPDATE ... FROM`・`MERGE` の元が matview の形は autocommit と同じ固定文言の `0A000`。
+/// `UPDATE ... FROM`・`MERGE` の元が matview の形は DDL を積んだ Tx では固定文言の `0A000`（autocommit は #4372 で受理）。
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn matview_forms_stay_fixed_per_form() {

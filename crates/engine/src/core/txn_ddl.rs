@@ -671,6 +671,8 @@ fn dml_sources_wired(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
     let each = |s: &DmlFromSource| match s {
         DmlFromSource::Table => true,
         DmlFromSource::View(_) => sources.len() == 1,
+        // matview の元は DDL 済みの Tx では未結線（受け皿は #3533）。固定文言の `0A000` で拒否する。
+        DmlFromSource::Matview(_) => false,
     };
     sources.iter().all(each)
 }

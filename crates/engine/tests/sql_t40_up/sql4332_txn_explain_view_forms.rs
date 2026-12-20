@@ -434,7 +434,7 @@ fn remaining_rejections_are_fixed_and_do_not_leak() {
         (
             "update-from-matview",
             "CREATE MATERIALIZED VIEW mv AS SELECT id, n FROM t",
-            "UPDATE t SET body = m.id FROM mv AS m WHERE t.id = m.id",
+            "UPDATE t SET n = m.n FROM mv AS m WHERE t.id = m.id",
             "0A000",
         ),
         (

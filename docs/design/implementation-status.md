@@ -4424,3 +4424,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 照合: `postgres:17` で受理・SQLSTATE・保存結果・継承・RESTRICTIVE・`DROP ROLE`・改名を照合した。結果と差は `row-security-policy-composition.md` の「`TO` の名前付きロール（#4371）」節。
 - 拒否（残る形）: `BYPASSRLS`・所有者による除外は false 固定（tracked: #3534）。DDL の後の `SET ROLE`・ロールとポリシーの印が混ざった Tx の後続文は固定文言の `0A000`（tracked: #3533）。`DROP OWNED`／`REASSIGN OWNED` はポリシーの `TO` を扱わず `0A000`（tracked: #3534）。
 - 依存・`unsafe`・CI の変更なし。
+
+## Issue #4372: matview を元にする結合 DML と `MERGE` を受理（SQL-53 (b)・SQL-79・SQL-80・TABLE-42・RLS-10・RECOVER-10/11 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。方式・PG17 照合・拒否は `update-from-delete-using.md`「matview を元にする形」。
+- 実装: `DmlFromSource::Matview`・`JoinedDmlSource::matview`・`MergeBindSchemas::source_matview`。実行者の文脈の実体を実体化して `JoinedProbe::new_with_rows` へ渡す（`dml_join_exec::materialize_matview_source`・`merge_exec` の部分クエリ経路の再利用）。元側述語は実体化後に適用。
+- テスト: `sql_t40_up/sql4372_matview_source_dml.rs`・`table_rls/table4372_matview_source_cross_tenant.rs`。既存の `sql3971`・`sql3973`・`sql4050`・`sql4332` の matview の行を更新（DDL 済みの Tx の拒否は `tracked: #3533`）。照合は `scripts/pg17_compare/matview_source`（`.scn` 2 本）。
+- 対象外: DDL 済みの Tx の matview 元は #3533。2 relation 以上・`EXPLAIN` 系は #3534。列別名つき・評価後射影形ビュー元は対応しない。

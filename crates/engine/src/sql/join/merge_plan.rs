@@ -341,6 +341,7 @@ pub(crate) fn plan_merge(
             returning_columns,
             include_pseudo_id,
             fold: None,
+            matview: None,
         },
         keys,
         residual: bound.on().residual().cloned(),

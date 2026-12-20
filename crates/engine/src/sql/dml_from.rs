@@ -246,7 +246,8 @@ pub(crate) fn visible_of(sources: &[DmlFromSource]) -> Vec<Option<Vec<String>>> 
         .iter()
         .map(|s| match s {
             DmlFromSource::View(v) => v.view_columns.clone(),
-            DmlFromSource::Table => None,
+            // matview の合成スキーマは疑似列 `id` を持たず、公開列は定義の列だけ（全列）。
+            DmlFromSource::Table | DmlFromSource::Matview(_) => None,
         })
         .collect()
 }
