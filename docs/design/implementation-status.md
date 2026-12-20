@@ -3706,8 +3706,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 変更: `SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }` を受理する（`sql::set_constraints`・`ParsedSql::SetConstraints`・`SqlOutcome::SetConstraints`。タグ `SET CONSTRAINTS`）。モードは `ActiveTxn.constraint_modes` に持ち、write トランザクションの frame の写しを `FkCheckMode::includes`・MERGE の補完走査が引く。IMMEDIATE への切り替えは溜まった違反をその文が `23503` で拒否し、COMMIT は `deferred_ever` で検査対象を広げる。savepoint は `WriteMarks` で復元。名前は自テナントと `public` だけをカタログ 1 走査で解決する。設計: `foreign-key.md`「SET CONSTRAINTS」節。
 - テスト: engine の `sql4242_*`（束ね先 `sql_t40_up`。切り替え・名前・savepoint・MERGE・データ変更 CTE・3 テナント・簡易/拡張）、`constraint`・`set_constraints`・`statement_splitter` の単体、wire の `sql4242_set_constraints`（タグ・警告 `25P01`・`23503` と ReadyForQuery・NoData・暗黙 Tx）。`sql4232`・`table17` の `42601` の固定は受理側へ更新。変異確認: 実効モードの参照・COMMIT の拡張・切り替え時検査・savepoint 復元の各無効化でテストが落ちる。
+- 追補（PG17 との差の縮小）: (1) `RESTRICT` と `DEFERRABLE` の併用を宣言時に `42601` で拒否（従来は `INITIALLY DEFERRED` だけ。`RESTRICT` を区別して保存しないため、受理する `RESTRICT` の FK は `NOT DEFERRABLE` に限る）。試験 `sql4242_restrict`（`restrict_cannot_be_declared_deferrable`・`restrict_stays_immediate_under_deferred_all_and_rejects_by_name`）と `table17` の拒否の固定。(2) 一時表の PK・UNIQUE・CHECK の名前を解決（未修飾は一時表が先、修飾は `pg_temp`）。試験 `sql4242_temp`。(3) `SET CONSTRAINTS` を含む 2 文以上の簡易クエリのメッセージを暗黙 Tx で実行（`plan_multi_statement`）。試験は wire の `sql4242_set_constraints` の `implicit_*`・`explicit_block_in_one_message_*` と `statement_splitter` の単体。(4) 権限ゲートの `NotApplicable` は PG17 と同じ（権限・所有者を見ない）として D14 に明記。
 - 依存・`unsafe`・CI 構成の変更なし。公開 API は `SqlOutcome`・`ParsedSql` の variant 追加（BREAKING 注記）と `SqlSurfaceError` の 2 variant。
-- 対象外: PL/pgSQL 本体・`DO` の中の `SET CONSTRAINTS`（現状 `0A000`。受け皿の Issue は未起票・承認待ち）。`RESTRICT`・一時表の制約名の PG との差は `foreign-key.md` に記録。spec 側 TABLE-21 の改訂は spec リポの課題。
+- 対象外: PL/pgSQL 本体・`DO` の中の `SET CONSTRAINTS`（現状 `0A000`。受け皿: #4507）。`RESTRICT` の宣言の受理範囲（PG は併用を受理）と、本変更より前に作った `RESTRICT DEFERRABLE INITIALLY IMMEDIATE` の FK が遅延することは `foreign-key.md` に記録。spec 側 TABLE-21 の改訂は spec リポの課題。
 
 ### Issue #4228: トリガ関数の本体からビューへの INSERT・UPDATE・DELETE を受理する（TABLE-43・TABLE-45・SQL-68・SQL-80・RLS-10 のポインタ）
 
