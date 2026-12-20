@@ -272,6 +272,24 @@ fn named_statements_are_dropped_and_the_unnamed_statement_survives() {
     assert_eq!(r.tags, vec!["DISCARD ALL".to_string()]);
 }
 
+/// 残した無名の文は、初期化後のロールで再検査される（`SET ROLE` 中に解析した文が権限を持ち越さない）。
+#[test]
+fn retained_unnamed_statement_is_rechecked_with_the_reset_role() {
+    let (mut s, _g) = serve_roles("wire27-discard-unnamed");
+    ok(&mut s, "SET ROLE other_r");
+    parse(&mut s, "", "SELECT id FROM t");
+    parse(&mut s, "d", "DISCARD ALL");
+    bind(&mut s, "pd", "d");
+    execute(&mut s, "pd");
+    let r = sync(&mut s);
+    assert_eq!(r.tags, vec!["DISCARD ALL".to_string()]);
+    bind(&mut s, "", "");
+    execute(&mut s, "");
+    let r = sync(&mut s);
+    assert_code(&r, "42501");
+    assert_eq!(r.rows, 0);
+}
+
 /// プーラーの手順: 前の利用者の持ち越しカーソル・一時表・`SET ROLE`・名前付きの文が `ROLLBACK` と `DISCARD ALL`
 /// だけで次の利用者から見えなくなる（`CLOSE ALL` などの個別の初期化は要らない）。
 #[test]
@@ -302,6 +320,7 @@ fn pooler_reset_removes_everything_the_previous_user_left() {
     assert_code(&sync(&mut s), UNKNOWN_STATEMENT);
 }
 
+// intentional: docs/design/discard-all.md
 #[test]
 fn inside_a_transaction_and_in_a_multi_statement_message_it_is_25001() {
     let (mut s, _g) = serve_roles("wire27-discard-reject");

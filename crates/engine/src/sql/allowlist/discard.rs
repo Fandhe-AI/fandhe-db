@@ -48,6 +48,7 @@ mod tests {
         assert!(validate_discard_tokens(&t("discard all;")).is_ok());
     }
 
+    // intentional: docs/design/discard-all.md
     #[test]
     fn individual_forms_are_unsupported() {
         for sql in [
@@ -64,6 +65,7 @@ mod tests {
         }
     }
 
+    // intentional: docs/design/discard-all.md
     #[test]
     fn malformed_forms_are_syntax_errors() {
         for sql in ["DISCARD", "DISCARD FOO", "DISCARD ALL x", "DISCARD ALL ALL"] {

@@ -1220,7 +1220,24 @@ mod tests {
         assert!(next.search_path_epoch() > epoch, "世代は進む（戻さない）");
     }
 
-    /// 一時カタログの世代と OID の払い出し器は巻き戻さない（古い準備済み文の陳腐化の検出を保つ）。
+    /// 一時カタログは空になり、世代は進む（準備済み文の陳腐化の検出を保つ）。
+    #[test]
+    fn discard_all_reset_clears_the_temp_catalog_and_advances_its_epoch() {
+        use crate::catalog::{ColumnDef, ColumnType, TableSchema};
+        let mut s = SessionState::default();
+        let schema = TableSchema::new("tt", vec![ColumnDef::new("a", ColumnType::Text, false)]);
+        s.temp_tables_mut()
+            .register(schema, crate::sql::allowlist::TempOnCommit::PreserveRows, 8)
+            .unwrap();
+        assert!(s.has_temp_tables());
+        let epoch = s.temp_tables().epoch();
+        let next = s.discard_all_reset().unwrap();
+        assert!(!next.has_temp_tables());
+        assert!(next.temp_tables().epoch() > epoch);
+        assert!(s.has_temp_tables(), "元のセッションは変わらない");
+    }
+
+    /// `search_path` の世代は単調に進み、巻き戻らない（古い準備済み文の陳腐化の検出を保つ）。
     #[test]
     fn discard_all_reset_advances_the_search_path_epoch_monotonically() {
         let s = SessionState::default();

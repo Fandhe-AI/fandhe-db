@@ -268,6 +268,7 @@ fn explicit_transaction_is_rejected_with_25001_and_state_is_kept() {
     r.ok("ROLLBACK");
 }
 
+// intentional: docs/design/discard-all.md
 #[test]
 fn unsupported_forms_are_0a000_and_malformed_are_42601() {
     let (core, _g) = new_core();
@@ -289,6 +290,7 @@ fn unsupported_forms_are_0a000_and_malformed_are_42601() {
     assert!(!r.txn.take_discard_all());
 }
 
+// intentional: docs/design/discard-all.md
 #[test]
 fn entry_without_a_connection_context_is_rejected_without_changes() {
     let (core, _g) = new_core();
@@ -302,6 +304,7 @@ fn entry_without_a_connection_context_is_rejected_without_changes() {
     assert_eq!(r.session.current_role_id(), Some(3));
 }
 
+// intentional: docs/design/discard-all.md
 #[test]
 fn discard_inside_a_do_body_stays_rejected() {
     let (core, _g) = new_core();
@@ -345,4 +348,45 @@ fn session_only_udfs_are_dropped_and_catalog_udfs_are_kept() {
     c.discard();
     assert!(c.session.udfs().get("session_only").is_none());
     assert!(c.session.udfs().get("persisted").is_some());
+}
+
+/// 入れ子の実行（`EXECUTE`・関数の本体）では `DISCARD ALL` を実行しない。定義時か呼び出し時のどちらかで拒否され、
+/// セッションは変わらず、wire 層への合図も立たない。
+#[test]
+fn nested_execution_never_runs_discard_all() {
+    let (core, _g) = new_core();
+    world(&core);
+    let mut a = Conn::admin(&core, "alice", 1);
+    a.ok("SET search_mode = 'precision'");
+    let bodies = [
+        (
+            "DO $$ BEGIN EXECUTE 'DISCARD ALL'; END $$".to_string(),
+            None,
+        ),
+        (
+            "CREATE FUNCTION f_pl() RETURNS INTEGER LANGUAGE plpgsql AS $$ BEGIN DISCARD ALL; RETURN 1; END $$"
+                .to_string(),
+            Some("SELECT f_pl()"),
+        ),
+        (
+            "CREATE FUNCTION f_ex() RETURNS INTEGER LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'DISCARD ALL'; RETURN 1; END $$"
+                .to_string(),
+            Some("SELECT f_ex()"),
+        ),
+        (
+            "CREATE FUNCTION f_sql() RETURNS INTEGER LANGUAGE sql AS $$ DISCARD ALL $$".to_string(),
+            Some("SELECT f_sql()"),
+        ),
+    ];
+    for (def, call) in bodies {
+        let defined = a.run(&def);
+        if let (Ok(_), Some(call)) = (&defined, call) {
+            assert!(a.run(call).is_err(), "{call} must not run DISCARD ALL");
+        } else if call.is_none() {
+            assert!(defined.is_err(), "{def}");
+        }
+        assert!(a.session.search_mode().is_some(), "{def}");
+        assert!(!a.txn.take_discard_all(), "{def}");
+        assert_eq!(a.txn.status(), TransactionStatus::Idle, "{def}");
+    }
 }

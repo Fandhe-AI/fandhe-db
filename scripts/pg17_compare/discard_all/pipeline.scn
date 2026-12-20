@@ -26,3 +26,22 @@ E p5
 B p6 keep
 E p6
 S
+# === 同じサイクルで BEGIN・COMMIT の後（Tx は終わっているが先行 Execute はある）
+P bg BEGIN
+P cm COMMIT
+P d4 DISCARD ALL
+B q1 bg
+E q1
+B q2 cm
+E q2
+B q3 d4
+E q3
+S
+# === 先行 Execute が SET だけの場合
+P st SET TIME ZONE 'Asia/Tokyo'
+P d5 DISCARD ALL
+B q4 st
+E q4
+B q5 d5
+E q5
+S

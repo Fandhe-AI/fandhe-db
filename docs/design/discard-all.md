@@ -17,6 +17,10 @@ held 登録簿の解放を本 Issue でまとめて扱うと決めている。
 - 文書: [DISCARD](https://www.postgresql.org/docs/17/sql-discard.html)。`DISCARD ALL` は `CLOSE ALL`・`SET SESSION AUTHORIZATION DEFAULT`・
   `RESET ALL`・`DEALLOCATE ALL`・`UNLISTEN *`・`SELECT pg_advisory_unlock_all()`・`DISCARD PLANS`／`TEMP`／`SEQUENCES` と同等。
   トランザクションブロックの中では実行できない（`PreventInTransactionBlock`）
+- ソース: REL_17_STABLE の `src/backend/commands/discard.c`（`DiscardAll` は先頭で `PreventInTransactionBlock(isTopLevel, "DISCARD ALL")`、
+  続けて portal の全破棄・`session_authorization` の既定化・`ResetAllOptions`・`DropAllPreparedStatements`（名前付きの準備済み文）・
+  `Async_UnlistenAll`・advisory lock の全解放・プランキャッシュ・一時表・採番キャッシュの初期化）。判定の本体は `access/transam/xact.c` の
+  `PreventInTransactionBlock`（Tx ブロック・複数文・パイプライン内を拒否）
 - 実測（postgres:17.11、`scripts/pg17_compare/discard_all/`）
 
 | 文脈 | PG17 |
@@ -99,7 +103,7 @@ PG17 の同等文の並びと、本 DB の状態の対応は次のとおり。
 ## PG17 との差と実測
 
 実測は `scripts/pg17_compare.sh scripts/pg17_compare/discard_all`（postgres:17.11）。Tx 内・失敗済み Tx・READ ONLY・拡張クエリの
-パイプライン（先行 Execute あり・なし）・初期化後の `SHOW`／一時表／`currval` は PG17 と一致した。差は次のとおり。
+パイプライン（先行 Execute あり・なし。同じサイクルで `BEGIN`・`COMMIT` の後・`SET` の後も含む）・初期化後の `SHOW`／一時表／`currval` は PG17 と一致した。差は次のとおり。
 
 | 形 | PG17 | 本 DB | 扱い |
 | -- | ---- | ----- | ---- |
