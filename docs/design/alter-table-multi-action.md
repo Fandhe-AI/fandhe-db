@@ -49,6 +49,7 @@ PostgreSQL 17 は準備（列の存在確認・USING の束縛）を元の表に
 | TYPE と ADD／DROP COLUMN・別列への TYPE の複数・自列だけを読む USING・ADD する生成列が新しい型の列を読む・COLLATE・キー列の TYPE | 受理 | 受理（値・列型が一致） |
 | 同じ列への TYPE の重複 | `0A000` | `0A000`（構文段。intentional） |
 | USING が同じ文の別の TYPE 対象列・DROP 対象列を読む | 受理（元の表で評価） | `0A000`（構文段。DROP の連鎖削除の分は実行段。tracked: #3534） |
+| 2 本以上の TYPE 対象列を同時に参照する CHECK を持つ表 | 受理（最終状態を検証） | `0A000`（実行段・txn 破棄。型変更が列ごとに再検証するため途中状態で `23514` になるのを避ける。tracked: #3534） |
 | ADD した列への TYPE・USING が ADD した列を読む・DROP した列への TYPE（記述順は問わない） | `42703` | `42703` |
 | `DROP DEFAULT`・`DROP NOT NULL` と同じ列の TYPE | DROP が先に効く | 対象列への両者を DROP pass へ前倒し（TYPE を含まない文の順は不変） |
 | `SET DEFAULT`・`SET NOT NULL` と同じ列の TYPE | TYPE の後に効く | 属性 pass のまま（`SET NOT NULL` と `USING NULL` は `23502`） |

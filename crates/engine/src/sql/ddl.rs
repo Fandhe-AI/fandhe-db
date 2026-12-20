@@ -1726,6 +1726,7 @@ fn run_alter_actions_in_txn(
             .get(i)
             .map_or(u8::MAX, |a| alter_action_pass(a, &type_targets))
     });
+    reject_multi_type_with_shared_check_in_txn(txn, table_name, &type_targets)?;
     let mut results: Vec<Option<AlterTableAction>> = vec![None; actions.len()];
     let mut changed = false;
     let mut live_checked = false;
@@ -1780,6 +1781,43 @@ fn run_alter_actions_in_txn(
         changed,
         dropped_sequence_ids,
     ))
+}
+
+/// 複数の `ALTER COLUMN TYPE` を含む文で、2 本以上の型変更対象列を同時に参照する CHECK を持つ表を
+/// 固定文言の `0A000` で拒否する（fail-closed）。型変更は列ごとに CHECK を再検証するため、
+/// `CHECK (a = b)` の表で両列を同じ文で変えると、最終状態では満たすのに途中の状態で `23514` になり
+/// PostgreSQL（最終状態を検証する）と挙動が割れる。txn ごと破棄されるため副作用は残らない。
+/// CHECK の列の再計算に失敗した場合も拒否側に倒す。
+fn reject_multi_type_with_shared_check_in_txn(
+    txn: &redb::WriteTransaction,
+    table_name: &str,
+    type_targets: &[&str],
+) -> Result<(), AlterCheckError> {
+    if type_targets.len() < 2 {
+        return Ok(());
+    }
+    let schema = crate::catalog::get_table_schema_in_txn_impl(txn, table_name, false)
+        .map_err(|e| alter_in_txn_error(e, map_drop_alter_column_error))?;
+    let shared = schema.checks().iter().any(|c| {
+        match crate::sql::check_constraint::recompute_referenced_columns(&schema, c) {
+            Ok(columns) => {
+                type_targets
+                    .iter()
+                    .filter(|t| {
+                        columns.iter().any(|col| col == *t) || c.columns.iter().any(|col| col == *t)
+                    })
+                    .count()
+                    >= 2
+            }
+            Err(_) => true,
+        }
+    });
+    if shared {
+        return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
+            detail: "ALTER COLUMN TYPE of several columns referenced by the same CHECK constraint in one ALTER TABLE is not supported".to_string(),
+        }));
+    }
+    Ok(())
 }
 
 /// 共有 write txn で適用できる `ALTER TABLE` の形なら対象の表名を返す（`ADD COLUMN`・`DROP COLUMN`・

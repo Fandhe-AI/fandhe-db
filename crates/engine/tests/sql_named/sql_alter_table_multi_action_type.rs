@@ -280,3 +280,29 @@ fn type_change_of_added_or_dropped_columns_is_42703() {
     }
     assert_eq!(column_type(&core, "t", "a"), ColumnType::Integer);
 }
+
+/// 2 本以上の型変更対象列を同時に参照する CHECK を持つ表は、列ごとの再検証が途中の状態で `23514` に
+/// なるため固定文言の `0A000` で拒否する。行・列型は変わらない（PostgreSQL は最終状態を検証して受理する。
+/// 同じ文の別の列の CHECK だけを参照する型変更は従来どおり受理する）。
+// tracked: #3534
+#[test]
+fn type_changes_of_columns_sharing_a_check_are_rejected_without_side_effects() {
+    let (_g, core) = open("mt-shared-check");
+    ok(
+        &core,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, CHECK (a = b), CHECK (c > 0))",
+    );
+    insert_as(&core, "alice", "t", 1, "a, b, c", "1, 1, 1");
+    let err = fail(
+        &core,
+        "ALTER TABLE t ALTER COLUMN a TYPE BIGINT USING a + 1, ALTER COLUMN b TYPE BIGINT USING b + 1",
+    );
+    assert_eq!(err.wire_code(), "0A000");
+    assert_eq!(column_type(&core, "t", "a"), ColumnType::Integer);
+    assert_eq!(column_type(&core, "t", "b"), ColumnType::Integer);
+    // 別々の CHECK にしか現れない列の同時変更は受理する。
+    ok(
+        &core,
+        "ALTER TABLE t ALTER COLUMN a TYPE BIGINT, ALTER COLUMN c TYPE BIGINT",
+    );
+}
