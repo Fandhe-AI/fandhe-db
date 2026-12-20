@@ -95,6 +95,7 @@ mod wire27_cursor_precedence;
 mod wire27_with_hold_pooler_reset;
 mod wire27_with_hold_portal_binding;
 mod wire27_with_hold_portal_release;
+mod wire27_with_hold_tenant_boundary;
 mod wire_copy_to_aggregate;
 mod wire_policy_copy;
 mod wire_policy_nonleak;

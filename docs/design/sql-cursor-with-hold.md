@@ -1073,6 +1073,20 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 試験 `tests/wire_proto/wire27_with_hold_pooler_reset.rs`: 手順の後の `34000`、`Failed` の中の `CLOSE ALL` が `25P02`・`ROLLBACK` では持ち越しが残ること、`CLOSE ALL` を欠く対照、同じロールの新規接続からの `34000`
 - エンジン・wire の挙動の変更なし。対象外: `DISCARD ALL`（#3545）・網羅試験・PG17 の実測（#3341）
 
+## 実装記録（#3341: 解放の契機と越境の試験）
+
+- 本番コードは変えていない。解放の仕組み（#4399〜#4412）を、層 A（engine）と層 B（wire）の試験で固定した。
+- 層 A
+  - `sql_cursor_with_hold_release.rs`: D2 の `ROLLBACK`・`Failed` の後の `ROLLBACK`・復帰できる／できない文のエラー・`CLOSE` の非巻き戻し・上限超過は解放の契機でないこと・暗黙 Tx の最後の文の id による閉鎖（D6）。
+  - `sql_cursor_with_hold_recheck_sql.rs`: D4 の列単位 `REVOKE`・SCHEMA `USAGE`・`FORCE`・所有者の変更・自／他テナントのポリシー変更・行の書き込み、行 5 > 行 6・行 6 > 行 7・行 6 は `CLOSE` に掛からないこと。
+  - `sql3341_with_hold_release_expiry.rs`（単独）: 持続時間の超過の後の `COMMIT`／`ROLLBACK` で、その Tx の個体だけが解放され、持ち越し済みの個体の位置と超過前の `CLOSE` が保たれること。
+- 層 B
+  - `wire27_with_hold_tenant_boundary.rs`: 3 テナントに `Public`・`Private` を混在させ、持ち越し個体の結果が持ち越さない `SELECT` と一致すること（他テナントの `Private` は 0 件、`Public` は宣言時のまま）、他テナントの書き込みで変わらないこと、別接続・再接続は不在名と同じ `34000` であること。
+  - `wire27_cursor_precedence.rs` への追記: 行 6 は `CLOSE` に掛からない、行 5 > 行 6（`SET ROLE`）。
+  - `wire27_with_hold_disconnect_release.rs`（単独）: 切断と `READ_TIMEOUT` の後に、途中の Tx の writer と held 登録簿が解放されること。
+- SQL から到達できず固定していないもの: matview の再定義（`DECLARE` が matview を読めない。`cursor_recheck/tests.rs` の単体で固定済み）。
+- 先行 PR から #3341 へ回された試験のうち、行 8（中断 portal の保持行の上限）・名前付き portal を中断した後の `may_be_committed`・`Failed` の経路・遅延 FK・簡易クエリのエンコード失敗・版の導入前の relation・保持量の合算の観測・`drop` の観測点は、本 PR では未実装（対象外として追跡）。
+
 ## 判断記録
 
 | 項目 | 内容 |

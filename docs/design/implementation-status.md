@@ -4393,3 +4393,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 照合: `scripts/pg17_compare/alter_table_multi_type/forms.scn`。受理形の値・SQLSTATE は PG17 と一致。結果は `alter-table-multi-action.md` の「Issue #4370」節。
 - 拒否: 同じ列への TYPE の重複（intentional）・USING が同じ文の別の TYPE 対象・DROP 対象の列を読む形（tracked: #3534）・SCHEMA 配下の表の Tx 内の複数アクション（tracked: #3533）は固定文言の `0A000`。
 - 対象外: 複数アクションへの `ADD`／`DROP CONSTRAINT`・`ADD PRIMARY KEY` の参加は対応しない（`alter-table-multi-action.md`）。依存・`unsafe`・CI の変更なし。
+
+## Issue #3341 WITH HOLD カーソルの解放の契機と越境の試験（WIRE-27）
+
+- 変更: 試験のみ。層 A は `sql_cursor_with_hold_release`・`sql_cursor_with_hold_recheck_sql`（束ね先 `sql_named`）と単独の `sql3341_with_hold_release_expiry`。層 B は `wire27_with_hold_tenant_boundary`（束ね先 `wire_proto`）・`wire27_cursor_precedence` への追記・単独の `wire27_with_hold_disconnect_release`。
+- 固定した内容: D2 の解放の契機、D4 の SQL 経由の再検査、D6 の id による閉鎖、3 テナントの越境、切断・`READ_TIMEOUT` の解放。本番コード・依存・`unsafe`・CI の変更なし。
+- 記録: `sql-cursor-with-hold.md` の「実装記録（#3341）」。
+- 対象外: 行 8・`may_be_committed`・`Failed` の経路・遅延 FK の portal・エンコード失敗・版の導入前の relation・保持量の合算・`drop` の観測点の試験は、#3341 に残る。PG17 の実測は未実施。
