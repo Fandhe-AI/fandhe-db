@@ -238,8 +238,23 @@ pub(super) fn settle_trigger_written_tables(
     if matches!(target, WriteTarget::InTxn(_)) && super::trigger_writes::record(&tables) {
         return Ok(());
     }
+    // `SET CONSTRAINTS ... DEFERRED` を受理した Tx では、宣言が即時の FK も遅延されうる。記録区間が無い
+    // この経路は COMMIT 時検査へ載せられないため、`NOT DEFERRABLE` 以外をすべてここで検査する（fail-closed）。
+    let deferred_ever =
+        crate::storage::commit_log::with_constraint_modes(write_txn, |m| m.deferred_ever())
+            .unwrap_or(false);
+    let scope = if deferred_ever {
+        crate::constraint::DeferredScope::AllDeferrable
+    } else {
+        crate::constraint::DeferredScope::Declared
+    };
     for t in &tables {
-        crate::constraint::enforce_deferred_foreign_keys_in_txn(write_txn, ctx.tenant_id(), t)?;
+        crate::constraint::enforce_deferred_foreign_keys_in_txn(
+            write_txn,
+            ctx.tenant_id(),
+            t,
+            &scope,
+        )?;
     }
     Ok(())
 }

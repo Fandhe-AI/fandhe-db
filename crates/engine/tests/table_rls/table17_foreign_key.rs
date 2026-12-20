@@ -229,6 +229,7 @@ fn create_table_rejects_missing_view_and_index_targets() {
 }
 
 #[test]
+// intentional: docs/design/foreign-key.md
 fn create_table_rejects_unsupported_foreign_key_shapes_with_42601() {
     let (core, path) = new_core("fk-ddl-42601");
     let _guard = CleanupGuard(path);
@@ -251,8 +252,11 @@ fn create_table_rejects_unsupported_foreign_key_shapes_with_42601() {
         "CREATE TABLE c (v BIGINT REFERENCES p DEFERRABLE DEFERRABLE)",
         "CREATE TABLE c (v BIGINT REFERENCES p DEFERRABLE NOT DEFERRABLE)",
         "CREATE TABLE c (v BIGINT REFERENCES p INITIALLY LATER)",
-        // `RESTRICT`（即時検査が契約）と `INITIALLY DEFERRED`（COMMIT まで
-        // 検査を遅延）の併用は fail-closed に拒否する（PR #1137 レビュー指摘）。
+        // `RESTRICT`（即時検査が契約）と `DEFERRABLE`（`INITIALLY DEFERRED` の宣言、または
+        // `SET CONSTRAINTS ... DEFERRED` で COMMIT まで検査を遅延できる）の併用は fail-closed に拒否する
+        // （PR #1137 レビュー指摘。`DEFERRABLE INITIALLY IMMEDIATE` への拡張は Issue #4242）。
+        "CREATE TABLE c (v BIGINT REFERENCES p ON DELETE RESTRICT DEFERRABLE)",
+        "CREATE TABLE c (v BIGINT REFERENCES p ON UPDATE RESTRICT DEFERRABLE INITIALLY IMMEDIATE)",
         "CREATE TABLE c (v BIGINT REFERENCES p ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
         "CREATE TABLE c (v BIGINT REFERENCES p ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
         "CREATE TABLE c (v BIGINT REFERENCES p ON DELETE NO ACTION ON UPDATE RESTRICT \
@@ -276,12 +280,9 @@ fn create_table_rejects_unsupported_foreign_key_shapes_with_42601() {
         ),
         "42601"
     );
-    // `SET CONSTRAINTS` 自体が非対応（TABLE-17・TASK-205、Issue #1077。
-    // `docs/design/foreign-key.md` D5 参照）。
-    assert_eq!(
-        err_code(&core, &sys, "SET CONSTRAINTS ALL DEFERRED"),
-        "42601"
-    );
+    // `SET CONSTRAINTS` は Issue #4242 で受理する（トランザクション外は警告つきで成功する。
+    // `docs/design/foreign-key.md` D14）。
+    ok(&core, &sys, "SET CONSTRAINTS ALL DEFERRED");
 }
 
 /// `CREATE TABLE ... CONSTRAINT <name> FOREIGN KEY (...) REFERENCES ...`
@@ -1299,9 +1300,8 @@ fn autocommit_still_checks_deferred_foreign_key_per_statement() {
     );
 }
 
-/// `DEFERRABLE INITIALLY IMMEDIATE`（`DEFERRABLE` 単独）は文単位で検査される
-/// （`SET CONSTRAINTS` 非対応のため実行時に遅延へ切り替える経路がない。
-/// TABLE-17・TASK-205、Issue #1077）。
+/// `DEFERRABLE INITIALLY IMMEDIATE`（`DEFERRABLE` 単独）は、`SET CONSTRAINTS ... DEFERRED` で切り替えない限り
+/// 文単位で検査される（TABLE-17・TASK-205、Issue #1077。切り替えは Issue #4242）。
 #[test]
 fn deferrable_initially_immediate_is_checked_per_statement_inside_explicit_transaction() {
     let (core, path) = new_core("fk-deferrable-immediate");

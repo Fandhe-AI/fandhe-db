@@ -476,6 +476,7 @@ impl EngineCore {
                     write_txn,
                     ctx.tenant_id(),
                     table,
+                    &crate::constraint::DeferredScope::Declared,
                 )
                 .map_err(crate::sql::exec::map_insert_write_error)?;
             }

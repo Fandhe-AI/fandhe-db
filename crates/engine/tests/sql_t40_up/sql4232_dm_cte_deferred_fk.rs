@@ -9,7 +9,7 @@
 //! - `NOT DEFERRABLE`・`DEFERRABLE INITIALLY IMMEDIATE`: どの経路でも文末に `23503`（明示 Tx は `Failed`）。
 //! - `SAVEPOINT` との組み合わせ: `ROLLBACK TO` で巻き戻した副文の書き込みは COMMIT の検査から外れ、残した
 //!   違反は巻き戻しで見逃されない。副文の失敗は Tx を `Failed` にし、何も残さない。
-//! - `SET CONSTRAINTS` は非対応のため `42601` のまま（fail-closed。`docs/design/foreign-key.md` の D14）。
+//! - `SET CONSTRAINTS` の受理と、切り替えが副文のトリガの書き込みへ効くことは `sql4242_*` が固定する（Issue #4242）。
 //! - 3 テナント（alice・bob・carol）で、他テナントの表・親行・制約が検査にも応答にも現れない。
 //!
 //! 簡易クエリ（`execute_sql_in_session`・`execute_sql_in_txn`）と拡張クエリ（`execute_prepared_in_txn`）を、
@@ -337,11 +337,9 @@ fn immediate_fk_written_by_a_dm_cte_trigger_is_still_checked_at_the_end_of_the_s
     }
 }
 
-/// `SET CONSTRAINTS` は非対応（`42601`）のままで、即時検査への切り替えも遅延への切り替えも黙って受理しない。
-/// autocommit・明示 Tx のどちらでも同じ。
-/// tracked: #4242
+/// `SET CONSTRAINTS` は autocommit・明示 Tx のどちらでも受理する（Issue #4242。切り替えの効果は `sql4242_*`）。
 #[test]
-fn set_constraints_stays_unsupported() {
+fn set_constraints_is_accepted() {
     let (core, _g) = single("setc", "AFTER", Kind::Deferred);
     let mut s = ddl_session_for("alice");
     for q in [
@@ -349,11 +347,11 @@ fn set_constraints_stays_unsupported() {
         "SET CONSTRAINTS ALL DEFERRED",
     ] {
         let r = core.execute_sql_in_session(&ctx("alice"), &mut s, q);
-        assert!(show(&r).starts_with("42601"), "{q}: {}", show(&r));
+        assert!(r.is_ok(), "{q}: {}", show(&r));
         let mut txn = core.new_session_transaction();
         tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
         let r = tx(&core, "alice", &mut s, &mut txn, q);
-        assert!(show(&r).starts_with("42601"), "{q}: {}", show(&r));
+        assert!(r.is_ok(), "{q}: {}", show(&r));
         tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     }
 }

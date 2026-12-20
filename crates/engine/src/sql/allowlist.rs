@@ -1466,6 +1466,12 @@ pub enum SqlSurfaceError {
     /// `OVER <名前>`／`OVER (<名前> ...)` が `WINDOW` 句に無い名前（前方参照を含む）を参照した
     /// （SQL-64 (3)・Issue #1892。ERR-6: `42704`）。`name` はクライアントが書いた綴りのみ。
     UndefinedWindow { name: String },
+    /// `SET CONSTRAINTS` が指した制約名が、呼び出し元テナントの解決範囲に無い（Issue #4242。ERR-6: `42704`）。
+    /// 他テナントにしか無い名前も同じ経路・同じ文言（存在を秘匿する）。`name` は利用者が書いた綴りのみ。
+    UndefinedConstraint { name: String },
+    /// `SET CONSTRAINTS ... DEFERRED` が `NOT DEFERRABLE` の制約を指した（Issue #4242。ERR-6: `42809`）。
+    /// `name` は利用者が書いた綴りのみ。
+    ConstraintNotDeferrable { name: String },
     /// 索引 DDL が参照した列が対象テーブルに存在しない、または FROM ありの SELECT／DML が
     /// 参照した列がスキーマに存在しない（TASK-206・INDEX-7、Issue #908、Issue #2332。
     /// DDL 側は [`crate::catalog::CatalogError::ColumnNotFound`] の写像。ERR-6: `42703`）。
@@ -1601,6 +1607,10 @@ impl SqlSurfaceError {
             Self::UndefinedObject { name } => Self::UndefinedObject { name: f(&name) },
             Self::UndefinedType { name } => Self::UndefinedType { name: f(&name) },
             Self::UndefinedWindow { name } => Self::UndefinedWindow { name: f(&name) },
+            Self::UndefinedConstraint { name } => Self::UndefinedConstraint { name: f(&name) },
+            Self::ConstraintNotDeferrable { name } => {
+                Self::ConstraintNotDeferrable { name: f(&name) }
+            }
             Self::UndefinedColumn { name } => Self::UndefinedColumn { name: f(&name) },
             Self::AmbiguousColumn { name } => Self::AmbiguousColumn { name: f(&name) },
             Self::DuplicateAlias { name } => Self::DuplicateAlias { name: f(&name) },
@@ -2246,6 +2256,8 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::UndefinedType { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedCollation { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedWindow { .. } => ErrorClass::UndefinedObject,
+            SqlSurfaceError::UndefinedConstraint { .. } => ErrorClass::UndefinedObject,
+            SqlSurfaceError::ConstraintNotDeferrable { .. } => ErrorClass::WrongObjectType,
             SqlSurfaceError::UndefinedColumn { .. }
             | SqlSurfaceError::ColumnReferenceWithoutFrom
             | SqlSurfaceError::PreparedColumnVanished => ErrorClass::UndefinedColumn,
@@ -2700,6 +2712,12 @@ impl std::fmt::Display for SqlSurfaceError {
             }
             SqlSurfaceError::UndefinedWindow { name } => {
                 write!(f, "window does not exist: {name}")
+            }
+            SqlSurfaceError::UndefinedConstraint { name } => {
+                write!(f, "constraint \"{name}\" does not exist")
+            }
+            SqlSurfaceError::ConstraintNotDeferrable { name } => {
+                write!(f, "constraint \"{name}\" is not deferrable")
             }
             SqlSurfaceError::UndefinedColumn { name } => {
                 write!(f, "column does not exist: {name}")
@@ -17944,7 +17962,7 @@ impl<'a> Parser<'a> {
     ///   のみ置ける。`NOT DEFERRABLE INITIALLY DEFERRED`（矛盾）・各グループの重複は `42601`。`NOT` を消費するのは
     ///   次が `DEFERRABLE` のときだけで、それ以外の `NOT ...` は呼び出し元の余剰トークン判定に委ねる。
     ///
-    /// `SET CONSTRAINTS`・PK/UNIQUE への `DEFERRABLE`・後続の `CONSTRAINT <name>` 等は本メソッドが消費せず、
+    /// PK/UNIQUE への `DEFERRABLE`・後続の `CONSTRAINT <name>` 等は本メソッドが消費せず、
     /// 呼び出し元の後続判定（カンマ・閉じ括弧）が余剰トークンとして `42601` で拒否する（前置の
     /// `CONSTRAINT <name> REFERENCES` は呼び出し元 `parse_create_table_column` が名前を読んでから呼ぶ）。
     fn parse_references_clause(&mut self) -> Result<ParsedReferences, SqlSurfaceError> {
@@ -17979,8 +17997,9 @@ impl<'a> Parser<'a> {
         let mut seen_delete = false;
         let mut seen_update = false;
         // `ON DELETE`／`ON UPDATE` に `RESTRICT` が指定されたか。`RESTRICT` は SQL 標準上つねに
-        // 即時検査（非遅延）の参照動作で、`INITIALLY DEFERRED` と併用すると「RESTRICT なのに COMMIT
-        // まで検査を遅延する」契約違反になる（`constraint::FkCheckMode::includes` は `deferrability` のみで
+        // 即時検査（非遅延）の参照動作で、`DEFERRABLE` と併用すると「RESTRICT なのに COMMIT
+        // まで検査を遅延する」契約違反になりうる（`INITIALLY DEFERRED` の宣言、または `SET CONSTRAINTS ...
+        // DEFERRED` による切り替え〔Issue #4242〕。`constraint::FkCheckMode::includes` は `deferrability` のみで
         // 文単位検査の対象可否を決め、参照動作〔`NO ACTION`／`RESTRICT`〕を保持しない）。参照動作を保持して
         // 個別に即時検査する経路は持たず、下の検査で宣言そのものを fail-closed に拒否する。
         let mut on_delete_restrict = false;
@@ -18111,14 +18130,14 @@ impl<'a> Parser<'a> {
         } else {
             crate::catalog::ForeignKeyDeferrability::NotDeferrable
         };
-        // `RESTRICT`（即時検査が契約）と `INITIALLY DEFERRED`（COMMIT まで
-        // 検査を遅延）の併用を fail-closed に拒否する（Issue #1077 レビュー
-        // 指摘・PR #1137。上の `on_delete_restrict`／`on_update_restrict` 参照）。
-        if deferrability == crate::catalog::ForeignKeyDeferrability::DeferrableInitiallyDeferred
+        // `RESTRICT`（即時検査が契約）と `DEFERRABLE`（`INITIALLY DEFERRED` の宣言、または
+        // `SET CONSTRAINTS ... DEFERRED` で COMMIT まで検査を遅延できる）の併用を fail-closed に拒否する
+        // （`docs/design/foreign-key.md` D17。上の `on_delete_restrict`／`on_update_restrict` 参照）。
+        if deferrability != crate::catalog::ForeignKeyDeferrability::NotDeferrable
             && (on_delete_restrict || on_update_restrict)
         {
             return Err(SqlSurfaceError::unsupported(
-                "ON DELETE RESTRICT / ON UPDATE RESTRICT cannot be combined with INITIALLY DEFERRED",
+                "ON DELETE RESTRICT / ON UPDATE RESTRICT cannot be combined with DEFERRABLE",
             ));
         }
 
