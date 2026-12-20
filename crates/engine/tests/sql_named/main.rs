@@ -74,6 +74,8 @@ mod sql_cursor_precedence;
 mod sql_cursor_with_hold;
 mod sql_cursor_with_hold_abandon;
 mod sql_cursor_with_hold_recheck;
+mod sql_cursor_with_hold_recheck_sql;
+mod sql_cursor_with_hold_release;
 mod sql_cursor_with_hold_temp;
 mod sql_ddl_add_column;
 mod sql_ddl_drop_alter_column;
