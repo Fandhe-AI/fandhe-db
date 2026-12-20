@@ -445,6 +445,25 @@ pub(crate) fn list_policies_in_source<R: ReadSource>(
     list_in_txn(src, table_key, scope)
 }
 
+/// 読み取りの可視性に効くポリシー（`SELECT`／`ALL`）の作成・削除・可視性に効く変更で、同じ write txn の中で
+/// 可視性の版を進める。書き込み専用ポリシーでは進めない（Issue #4503）。
+fn stamp_policy_visibility_in_txn(
+    write_txn: &redb::WriteTransaction,
+    table_key: &str,
+    scope: &str,
+    command: PolicyCommand,
+) -> Result<()> {
+    if matches!(command, PolicyCommand::Select | PolicyCommand::All) {
+        super::visibility_revision::stamp_visibility_revision_in_txn(
+            write_txn,
+            table_key,
+            scope,
+            super::visibility_revision::KIND_POLICY,
+        )?;
+    }
+    Ok(())
+}
+
 /// 内部 ID を 1 つ払い出す（1 始まり・`checked_add`・再利用しない）。
 fn allocate_id_in_txn(write_txn: &redb::WriteTransaction) -> Result<u64> {
     let mut counter = write_txn.open_table_logged(POLICY_ID_COUNTER_TABLE)?;
@@ -772,6 +791,7 @@ impl Storage {
                 super::oid_ledger::OidObjectKind::Policy,
                 &super::oid_ddl::relation_child_ledger_key(table_key, &stored.name)?,
             )?;
+            stamp_policy_visibility_in_txn(write_txn, table_key, scope, stored.command)?;
             bump_table_generation_in_txn(write_txn, table_key)?;
             // commit 記録（SQL-38・Issue #2404）: ポリシー DDL は表世代の更新と同じ txn で DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, table_key);
@@ -838,6 +858,13 @@ impl Storage {
                 table
                     .insert((table_key, scope, name), blob.as_slice())
                     .map_err(CatalogError::from)?;
+            }
+            // 読み取りの可視性（PERMISSIVE／RESTRICTIVE・USING・TO）が変わるときだけ版を進める（WITH CHECK のみは進めない）。
+            if next.permissive != current.permissive
+                || next.using_sql != current.using_sql
+                || next.roles != current.roles
+            {
+                stamp_policy_visibility_in_txn(write_txn, table_key, scope, current.command)?;
             }
             bump_table_generation_in_txn(write_txn, table_key)?;
             // commit 記録（SQL-38・Issue #2404）: ポリシー DDL は表世代の更新と同じ txn で DDL として記録する。
@@ -923,14 +950,15 @@ impl Storage {
         self.run_catalog_write(target, |write_txn| {
             // CREATE／ALTER と同じ対象検査（ビュー・索引・SEQUENCE 等は `WrongObjectKind`、無ければ `TableNotFound`）。
             require_policy_target_in_txn(write_txn, scope, table_key)?;
-            if get_in_txn(write_txn, table_key, scope, name)?.is_none() {
+            let Some(dropped) = get_in_txn(write_txn, table_key, scope, name)? else {
                 return Ok((false, false));
-            }
+            };
             {
                 let mut table = write_txn.open_table_logged(POLICIES_TABLE)?;
                 table.remove((table_key, scope, name))?;
             }
             forget_ledger(write_txn, scope, table_key, name)?;
+            stamp_policy_visibility_in_txn(write_txn, table_key, scope, dropped.command)?;
             bump_table_generation_in_txn(write_txn, table_key)?;
             // commit 記録（SQL-38・Issue #2404）: ポリシー DDL は表世代の更新と同じ txn で DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, table_key);

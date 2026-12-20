@@ -291,3 +291,107 @@ fn row6_beats_row7_revoke_and_backward_on_no_scroll() {
     op.ok("REVOKE SELECT ON tb FROM ra");
     assert_closes_with(&mut r, "FETCH BACKWARD 1 FROM hc_sql", "42501");
 }
+
+/// 元に戻す変更（ABA）も、宣言時と最終状態が同じだけでは通さず `55000` で閉じる（Issue #4503）。
+#[test]
+fn reverted_changes_close_with_55000() {
+    let cases: [&[&str]; 4] = [
+        &[
+            "ALTER TABLE tb DISABLE ROW LEVEL SECURITY",
+            "ALTER TABLE tb ENABLE ROW LEVEL SECURITY",
+        ],
+        &[
+            "ALTER TABLE tb FORCE ROW LEVEL SECURITY",
+            "ALTER TABLE tb NO FORCE ROW LEVEL SECURITY",
+        ],
+        &[
+            "DROP POLICY p1 ON tb",
+            "CREATE POLICY p1 ON tb FOR SELECT USING (true)",
+        ],
+        &[
+            "ALTER POLICY p1 ON tb USING (n > 1)",
+            "ALTER POLICY p1 ON tb USING (true)",
+        ],
+    ];
+    for changes in cases {
+        let (engine, _g) = new_core();
+        world(&engine);
+        let mut op = Conn::admin(&engine, "alice");
+        op.ok("ALTER TABLE tb ENABLE ROW LEVEL SECURITY");
+        op.ok("CREATE POLICY p1 ON tb FOR SELECT USING (true)");
+        let mut r = Conn::role(&engine, "alice", 2);
+        declare_and_commit(&mut r, DECL_TB);
+        assert_eq!(r.rows(FETCH_A), 1, "{changes:?}");
+        for change in changes {
+            op.ok(change);
+        }
+        assert_closes_with(&mut r, FETCH_A, "55000");
+    }
+}
+
+/// 冪等な `ENABLE`・`WITH CHECK` だけの変更・書き込み専用ポリシー・他テナントの変更では閉じない。
+#[test]
+fn idempotent_and_write_only_changes_keep_cursor() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut op = Conn::admin(&engine, "alice");
+    op.ok("ALTER TABLE tb ENABLE ROW LEVEL SECURITY");
+    op.ok("CREATE POLICY p1 ON tb FOR ALL USING (true) WITH CHECK (true)");
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(&mut r, DECL_TB);
+    op.ok("ALTER TABLE tb ENABLE ROW LEVEL SECURITY");
+    op.ok("ALTER POLICY p1 ON tb WITH CHECK (n > 0)");
+    op.ok("CREATE POLICY pw ON tb FOR INSERT WITH CHECK (true)");
+    op.ok("DROP POLICY pw ON tb");
+    assert_eq!(r.rows(FETCH_A), 1);
+}
+
+#[test]
+fn other_tenant_reverted_changes_do_not_close() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut op = Conn::admin(&engine, "alice");
+    op.ok("ALTER TABLE tb ENABLE ROW LEVEL SECURITY");
+    op.ok("CREATE POLICY p1 ON tb FOR SELECT USING (true)");
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(&mut r, DECL_TB);
+    roles(&engine, "bob");
+    let mut other = Conn::admin_with_id(&engine, "bob", 4);
+    other.ok("CREATE TABLE tb_bob (n INTEGER)");
+    other.ok("ALTER TABLE tb_bob ENABLE ROW LEVEL SECURITY");
+    other.ok("ALTER TABLE tb_bob DISABLE ROW LEVEL SECURITY");
+    other.ok("ALTER TABLE tb_bob ENABLE ROW LEVEL SECURITY");
+    other.ok("CREATE POLICY pb ON tb_bob FOR SELECT USING (true)");
+    other.ok("DROP POLICY pb ON tb_bob");
+    other.ok("CREATE POLICY pb ON tb_bob FOR SELECT USING (true)");
+    assert_eq!(r.rows(FETCH_A), 1);
+}
+
+/// 所有者ロールを INHERIT で継承するメンバーが、直接の `SELECT` を持ったままメンバーシップを外されると、
+/// 権限の段は通っても可視性の段で `55000` で閉じる。INHERIT FALSE の辺は所有者に届かないので閉じない。
+#[test]
+fn inherited_owner_membership_revoke_closes_with_55000() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut op = Conn::admin(&engine, "alice");
+    op.ok("ALTER TABLE tb OWNER TO rb");
+    op.ok("GRANT rb TO ra");
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(&mut r, DECL_TB);
+    assert_eq!(r.rows(FETCH_A), 1);
+    op.ok("REVOKE rb FROM ra");
+    assert_closes_with(&mut r, FETCH_A, "55000");
+}
+
+#[test]
+fn noinherit_owner_membership_revoke_keeps_cursor() {
+    let (engine, _g) = new_core();
+    world(&engine);
+    let mut op = Conn::admin(&engine, "alice");
+    op.ok("ALTER TABLE tb OWNER TO rb");
+    op.ok("GRANT rb TO ra WITH INHERIT FALSE");
+    let mut r = Conn::role(&engine, "alice", 2);
+    declare_and_commit(&mut r, DECL_TB);
+    op.ok("REVOKE rb FROM ra");
+    assert_eq!(r.rows(FETCH_A), 1);
+}

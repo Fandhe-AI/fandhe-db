@@ -4431,3 +4431,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: `DmlFromSource::Matview`・`JoinedDmlSource::matview`・`MergeBindSchemas::source_matview`。実行者の文脈の実体を実体化して `JoinedProbe::new_with_rows` へ渡す（`dml_join_exec::materialize_matview_source`・`merge_exec` の部分クエリ経路の再利用）。元側述語は実体化後に適用。
 - テスト: `sql_t40_up/sql4372_matview_source_dml.rs`・`table_rls/table4372_matview_source_cross_tenant.rs`。既存の `sql3971`・`sql3973`・`sql4050`・`sql4332` の matview の行を更新（DDL 済みの Tx の拒否は `tracked: #3533`）。照合は `scripts/pg17_compare/matview_source`（`.scn` 2 本）。
 - 対象外: DDL 済みの Tx の matview 元は #3533。2 relation 以上・`EXPLAIN` 系は #3534。列別名つき・評価後射影形ビュー元は対応しない。
+
+## Issue #4503: 持ち越したカーソルの可視性の再検査で、元に戻す変更と所有者の INHERIT を扱う（WIRE-27・RLS-7・SQL-40・TASK-347・TASK-348 のポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。方式と判断は `sql-cursor-with-hold.md` D4 と「実装記録（#4503）」。
+- 変更: `(表, テナント)` ごとの可視性の版（状態・ポリシー）を新設し、指紋へ含めた（`ENABLE`／`DISABLE` の往復・同じ定義の `DROP`／`CREATE POLICY`・`USING` を変えて戻す操作が `55000`）。所有者の INHERIT 閉包を `inherits_owner` として指紋へ足した（ロールを外すと `55000`）。`decide` へは所有者を渡さないまま。
+- テスト: `sql/cursor_recheck/tests.rs`・`catalog/visibility_revision/tests.rs`・`tests/sql_named/sql_cursor_with_hold_recheck_sql.rs`。
+- 対象外: `BYPASSRLS` の読み取り判定への結線（付与不可。#4402 の注記に従う）、`relation_grants_in_txn` を新しい型へ寄せる整理。

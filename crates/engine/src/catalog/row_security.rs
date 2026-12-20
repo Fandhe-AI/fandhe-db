@@ -200,7 +200,10 @@ pub(crate) fn remove_row_security_for_table_with(
         }
         let batch = collect_table_keys(write_txn, table_key, SWEEP_BATCH)?;
         if batch.is_empty() {
-            return Ok(());
+            // 可視性の版も同じ表キー単位で掃除する（同名再作成で旧テナントの版を引き継がない）。
+            return super::visibility_revision::remove_visibility_revisions_for_table(
+                write_txn, table_key,
+            );
         }
         let mut table = write_txn.open_table_logged(ROW_SECURITY_TABLE)?;
         for (scope, _) in &batch {
@@ -228,7 +231,9 @@ pub(crate) fn rename_row_security_table_in_txn(
             .map_err(crate::catalog::CatalogError::Interrupted)?;
         let batch = collect_table_keys(write_txn, old_key, SWEEP_BATCH)?;
         if batch.is_empty() {
-            return Ok(());
+            return super::visibility_revision::rename_visibility_revisions_in_txn(
+                write_txn, old_key, new_key,
+            );
         }
         let mut table = write_txn.open_table_logged(ROW_SECURITY_TABLE)?;
         for (scope, blob) in &batch {
@@ -305,6 +310,13 @@ impl Storage {
                     table.insert((table_key, scope), next.encode().as_slice())?;
                 }
             }
+            // 状態が実際に変わったときだけ可視性の版を進める（`Unchanged` では進めない）。
+            super::visibility_revision::stamp_visibility_revision_in_txn(
+                write_txn,
+                table_key,
+                scope,
+                super::visibility_revision::KIND_STATE,
+            )?;
             // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, table_key);
             bump_table_generation_in_txn(write_txn, table_key)?;
