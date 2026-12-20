@@ -1126,6 +1126,10 @@ pub(crate) fn map_outcome(outcome: SqlOutcome) -> OutcomeResponse {
         SqlOutcome::SetRole { reset } => OutcomeResponse::Command {
             tag: if reset { "RESET" } else { "SET" }.to_string(),
         },
+        // Issue #3545: `DISCARD ALL` も件数を持たない固定タグ。
+        SqlOutcome::DiscardAll => OutcomeResponse::Command {
+            tag: "DISCARD ALL".to_string(),
+        },
         // SQL-68（Issue #2228）: `DO` ブロックも件数を持たない固定タグ。
         SqlOutcome::Do => OutcomeResponse::Command {
             tag: "DO".to_string(),

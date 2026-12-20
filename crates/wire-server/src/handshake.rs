@@ -607,6 +607,11 @@ fn post_auth_loop<'e, S: WireStream>(
                 stream.flush()?;
                 continue;
             }
+            // Issue #3545: 直前の `DISCARD ALL` が接続の外側の状態（準備済み文・portal）の初期化を求めていれば、
+            // 次の要求の処理より先に行う（簡易・拡張クエリのどちらから実行されても同じ入口）。
+            if txn.take_discard_all() {
+                extended.discard_all(session, txn);
+            }
             // WIRE-11・Issue #1174: Sync を越えて保持された名前付き portal のうち
             // 所属トランザクションが終わったものを、以降の処理に先立って破棄する。
             extended.purge_expired_portals(txn);

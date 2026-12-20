@@ -423,6 +423,10 @@ pub enum SqlOutcome {
     SetRole {
         reset: bool,
     },
+    /// `DISCARD ALL` の成功（CommandComplete タグ `DISCARD ALL`。Issue #3545）。
+    ///
+    /// **BREAKING CHANGE**（Issue #3545）: `SqlOutcome` への variant 追加。
+    DiscardAll,
     /// `DO` ブロックの実行完了（CommandComplete タグ `DO`。SQL-68・Issue #2228）。
     ///
     /// **BREAKING CHANGE**（Issue #2228）: `SqlOutcome` への variant 追加。

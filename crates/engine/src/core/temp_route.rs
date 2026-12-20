@@ -210,6 +210,7 @@ pub(crate) fn is_search_path_exempt(parsed: &ParsedSql) -> bool {
             | ParsedSql::DropRole(_)
             | ParsedSql::AlterRole(_)
             | ParsedSql::SetRole(_)
+            | ParsedSql::DiscardAll
             | ParsedSql::Cursor(
                 CursorStatement::Fetch { .. }
                     | CursorStatement::Move { .. }
@@ -294,6 +295,7 @@ fn is_session_exempt(parsed: &ParsedSql) -> bool {
             | ParsedSql::CreateTable(_)
             | ParsedSql::CreateTempTable(_)
             | ParsedSql::DropTable(_)
+            | ParsedSql::DiscardAll
     )
 }
 

@@ -4408,3 +4408,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 固定した内容: D2 の解放の契機、D4 の SQL 経由の再検査、D6 の id による閉鎖、3 テナントの越境、切断・`READ_TIMEOUT` の解放。本番コード・依存・`unsafe`・CI の変更なし。
 - 記録: `sql-cursor-with-hold.md` の「実装記録（#3341）」。
 - 対象外: 行 8・`may_be_committed`・`Failed` の経路・遅延 FK の portal・エンコード失敗・版の導入前の relation・保持量の合算・`drop` の観測点の試験は、#3341 に残る。PG17 の実測は未実施。
+
+## Issue #3545: `DISCARD ALL` でセッションの状態をまとめて初期化する（WIRE-27・TASK-348 のポインタ。親 #3338 の Q5）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。範囲・PG17 との差・実測は `discard-all.md`。
+- 変更: `DISCARD ALL` を `ParsedSql::DiscardAll` として束縛し、Idle の単一文だけで `SessionState::discard_all_reset`（全フィールドを分解）の戻り値へ差し替え、held 登録簿を閉じる。Tx の中は `25001`（Tx は失敗状態）、複数文メッセージは分割の段階で全体を `25001`、Tx 文脈の無い入口は `0A000`。wire 層は `take_discard_all` の印を各要求の前に消費し、名前付きの準備済み文・portal の破棄と Sync 区間の巻き戻し先の差し替えを行う。拡張クエリで先行 Execute のある `DISCARD ALL` は `25001`。
+- テスト: `sql_named/sql_discard_all.rs`・`wire_proto/wire27_discard_all.rs`・`mode.rs`／`statement_splitter.rs`／`allowlist/discard.rs` の単体。照合は `scripts/pg17_compare/discard_all`（実測は `discard-all.md`）。
+- 対象外: `RESET ALL`・`DEALLOCATE ALL`（`42601` のまま。受け皿の open Issue なし）、`DISCARD PLANS`／`SEQUENCES`／`TEMP` の受理、実行中の portal を残す PG17 の細部。
