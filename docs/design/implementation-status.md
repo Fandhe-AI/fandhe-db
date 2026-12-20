@@ -4386,3 +4386,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: 設計記録 `trigger-execution-model.md`（「拒否の根拠（Issue #4369）」節）と `set-operations.md`（`VECTOR` キーの節）に、拒否する形・`0A000`・理由・PG17 との差を書いた。2 テストの注記を `tracked: #3534` から `intentional:` へ切り替えた。
 - 挙動・アサーションは変えていない。依存・`unsafe`・CI の変更なし。
 - 対象外: `TIMESTAMPTZ` のキーは #4357 で対応済み。NoSQL の分割実行・UPSERT とトリガは対応しない（`trigger-execution-model.md` の D8）。
+
+## Issue #4370: `ALTER COLUMN TYPE` を含む `ALTER TABLE` の複数アクションを受理（親 #3534）
+
+- 変更: 複数アクションの子に `ALTER COLUMN TYPE` を通した（`sql/allowlist.rs`・`sql/ddl.rs`）。単独形と同じ `*_in_txn` 本体と事前処理（`prepare_alter_type_in_txn`）を共有し、pass 順は DROP → TYPE → ADD → 属性（対象列への `DROP DEFAULT`・`DROP NOT NULL` は DROP pass へ前倒し）。autocommit と明示 Tx で 1 つの write txn。
+- 照合: `scripts/pg17_compare/alter_table_multi_type/forms.scn`。受理形の値・SQLSTATE は PG17 と一致。結果は `alter-table-multi-action.md` の「Issue #4370」節。
+- 拒否: 同じ列への TYPE の重複（intentional）・USING が同じ文の別の TYPE 対象・DROP 対象の列を読む形（tracked: #3534）・SCHEMA 配下の表の Tx 内の複数アクション（tracked: #3533）は固定文言の `0A000`。
+- 対象外: 複数アクションへの `ADD`／`DROP CONSTRAINT`・`ADD PRIMARY KEY` の参加は対応しない（`alter-table-multi-action.md`）。依存・`unsafe`・CI の変更なし。

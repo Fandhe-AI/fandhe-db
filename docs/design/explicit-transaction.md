@@ -772,7 +772,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   巻き戻し不能として登録していた。改訂 #3317: 下の「#3317 の実装記録」で巻き戻せるようにした
 - `ALTER TABLE` のうち Tx 内で今も拒否する形（何も適用しない。改訂 #3552: 制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE` の単独形は受理に変えた。行セキュリティの切替の単独形は #3316 で受理している。下記の #3552 の実装記録）。根拠は `alter_table_in_txn_target`（`sql/ddl.rs`）が `None` を返す形と、`into_validated_alter_table`（`sql/allowlist.rs`）の拒否で、`mixed_forms_still_rejected_in_a_transaction`・`multi_action_alter_with_unsupported_members_is_rejected_by_kind` が固定する:
   - 単独形（`0A000`）: なし（`SET SCHEMA` は #4026、`ALTER COLUMN ... DROP EXPRESSION` は #3715 で受理）
-  - 複数アクション（`0A000`）: 制約の追加・削除・型変更・行セキュリティの切替を含む形（自動コミットの複数アクションも、制約・型変更・行セキュリティの混在は `0A000`）
+  - 複数アクション（`0A000`）: 制約の追加・削除・行セキュリティの切替を含む形（Issue #4370 で型変更を含む形は受理に変えた。ただし SCHEMA 配下の表の Tx 内の複数アクションは型変更を広げず `0A000`。受け皿 #3533）
   - 複数アクション（`42601`。構文検証が拒否。自動コミットと同じ）: `RENAME TO`・`RENAME COLUMN`・`SET SCHEMA` と他のアクションの混在（`SET SCHEMA` の単独形は受理）
   - `ALTER TABLE` 以外の形（`CREATE TABLE ... AS`・SCHEMA 配下の対象・一時表の DDL など）の受理状況は、「明示トランザクション内の DDL の方式」節の表を正とする（本節では重ねて列挙しない。既存行を処理する DDL の期限の検査点は #3314 で結線した）
 - 変更ログのオラクル試験: `FANDHE_CHANGE_LOG_ORACLE=1`（`--all-features`）で `sql_t40_up`・`sql_named`・`table_rls`・

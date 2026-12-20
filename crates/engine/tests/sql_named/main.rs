@@ -42,6 +42,7 @@ mod sql_alter_table_check_constraint;
 mod sql_alter_table_drop_not_null;
 mod sql_alter_table_foreign_key;
 mod sql_alter_table_multi_action;
+mod sql_alter_table_multi_action_type;
 mod sql_alter_table_primary_key;
 mod sql_alter_table_set_drop_default;
 mod sql_alter_table_set_not_null;

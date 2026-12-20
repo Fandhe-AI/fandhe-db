@@ -314,6 +314,7 @@ fn multi_action_all_noop_succeeds_unchanged() {
 }
 
 /// RENAME との混在は `42601`（TABLE-38 (6)）、未対応の種別との混在は `0A000`（fail-closed）。
+// intentional: docs/design/alter-table-multi-action.md
 #[test]
 fn multi_action_unsupported_mixes_are_rejected() {
     let (core, path, mut session) = setup("multi-mix");
@@ -327,7 +328,6 @@ fn multi_action_unsupported_mixes_are_rejected() {
         assert_eq!(code(&core, &mut session, sql), "42601", "{sql}");
     }
     for sql in [
-        "ALTER TABLE docs ADD COLUMN x TEXT, ALTER COLUMN a TYPE VARCHAR(10)",
         "ALTER TABLE docs ADD COLUMN x TEXT, ADD UNIQUE (a)",
         "ALTER TABLE docs ADD COLUMN x TEXT, ADD CONSTRAINT c CHECK (n > 0)",
         "ALTER TABLE docs ADD COLUMN x TEXT, DROP CONSTRAINT c",

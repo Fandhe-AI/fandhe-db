@@ -3,7 +3,7 @@
 //!
 //! `EngineCore::execute_sql_in_session` を production 経路として検証する。型検査に成功した
 //! USING 付きの文は、全行の書き換え（Issue #1636。結合テストは `sql_alter_column_type_rewrite.rs`）
-//! で受理される。本ファイルは構文・束縛エラーと、従来どおりの拒否（複数アクション内・
+//! で受理される。本ファイルは構文・束縛エラーと、従来どおりの拒否（
 //! 明示トランザクション内・権限ゲート先行）を固定する。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -207,7 +207,22 @@ fn omitted_using_requires_assignment_cast() {
 }
 
 #[test]
-fn multiple_actions_with_using_are_not_supported() {
+fn multiple_actions_with_using_are_accepted() {
+    let (core, path) = new_core();
+    let _guard = CleanupGuard(path);
+    let mut s = ddl_session();
+    run(
+        &core,
+        &mut s,
+        "ALTER TABLE docs ALTER COLUMN qty TYPE BIGINT USING qty, DROP COLUMN note",
+    )
+    .expect("multiple actions with USING");
+}
+
+/// USING が同じ文で DROP する列を読む形は、PostgreSQL 17 と値が変わりうるため固定文言で拒否する。
+// tracked: #3534
+#[test]
+fn multiple_actions_using_a_dropped_column_is_rejected() {
     let (core, path) = new_core();
     let _guard = CleanupGuard(path);
     let mut s = ddl_session();
@@ -215,7 +230,7 @@ fn multiple_actions_with_using_are_not_supported() {
         code_of(
             &core,
             &mut s,
-            "ALTER TABLE docs ALTER COLUMN qty TYPE BIGINT USING qty, DROP COLUMN note"
+            "ALTER TABLE docs ALTER COLUMN big TYPE BIGINT USING flag::int, DROP COLUMN flag"
         ),
         "0A000"
     );

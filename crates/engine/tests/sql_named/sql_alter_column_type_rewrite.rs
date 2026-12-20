@@ -506,7 +506,8 @@ fn timestamp_to_timestamptz_uses_session_time_zone() {
     assert_ne!(utc, tokyo, "session time zone must affect the conversion");
 }
 
-/// 従来どおりの拒否: 複数アクション内・VECTOR・ENUM。
+/// 従来どおりの拒否: VECTOR・ENUM。
+// intentional: docs/design/alter-table-drop-modify-column.md
 #[test]
 fn unchanged_rejections() {
     let (_path, _g, core) = open("rw-rejections");
@@ -515,14 +516,6 @@ fn unchanged_rejections() {
         "CREATE TABLE t (id BIGINT PRIMARY KEY, embedding VECTOR(2), qty INTEGER, note TEXT)",
     );
     ok(&core, "CREATE TYPE mood AS ENUM ('a', 'b')");
-    assert_eq!(
-        fail(
-            &core,
-            "ALTER TABLE t ALTER COLUMN qty TYPE BIGINT USING qty + 1, DROP COLUMN note"
-        )
-        .wire_code(),
-        "0A000"
-    );
     assert_eq!(
         fail(
             &core,

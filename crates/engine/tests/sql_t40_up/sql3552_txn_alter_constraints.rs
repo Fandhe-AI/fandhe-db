@@ -793,7 +793,7 @@ fn update_delete_truncate_are_validated_by_constraints_added_in_the_same_txn() {
 }
 
 /// 複数アクションの `ALTER TABLE` は、許可リスト（ADD/DROP COLUMN・SET/DROP NOT NULL・SET/DROP DEFAULT）の外の
-/// 形を含むと拒否される。RENAME と他のアクションの混在は構文検証で、制約の追加・削除・型変更との混在は Tx 内の
+/// 形を含むと拒否される。RENAME と他のアクションの混在は構文検証で、制約の追加・削除との混在は Tx 内の
 /// 許可リストで、それぞれ別の SQLSTATE になる（設計記録「複数アクション」の記述の根拠）。
 // intentional: docs/design/explicit-transaction.md
 #[test]
@@ -807,10 +807,6 @@ fn multi_action_alter_with_unsupported_members_is_rejected_by_kind() {
         ),
         (
             "ALTER TABLE t ADD COLUMN x TEXT, ADD CONSTRAINT c1 CHECK (id > 0)",
-            "0A000",
-        ),
-        (
-            "ALTER TABLE t ADD COLUMN x TEXT, ALTER COLUMN body TYPE VARCHAR(20)",
             "0A000",
         ),
     ] {
@@ -827,6 +823,83 @@ fn multi_action_alter_with_unsupported_members_is_rejected_by_kind() {
             .wire_code();
         assert_eq!(auto, code, "autocommit: {sql}");
     }
+}
+
+/// `ALTER COLUMN TYPE` を含む複数アクションは共有 write txn で受理され、COMMIT 後の状態が自動コミットと一致する。
+/// 途中で失敗する形は `25P02` の後 ROLLBACK で何も残らない（Issue #4370）。
+#[test]
+fn multi_action_with_alter_type_matches_autocommit_and_rolls_back() {
+    let sql = "ALTER TABLE t ADD COLUMN x TEXT DEFAULT 'd', ALTER COLUMN id TYPE BIGINT USING id + 1, ALTER COLUMN body TYPE VARCHAR(20)";
+    let (core, _g) = setup("sql4370-multi-type");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(&core, &mut session, &mut txn, sql);
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    let (oracle, _g2) = setup("sql4370-multi-type-oracle");
+    auto(&oracle, "alice", sql);
+    for c in [&core, &oracle] {
+        assert_eq!(
+            rows(c, "alice", "SELECT id, body, x FROM t LIMIT 10"),
+            Ok(2)
+        );
+        auto(
+            c,
+            "alice",
+            "INSERT INTO t (id, body, x) VALUES (9, 'b', 'c') USING OPERATION_ID 'op-4370'",
+        );
+        assert_eq!(rows(c, "alice", "SELECT id FROM t LIMIT 10"), Ok(3));
+    }
+    // 途中の型変更が失敗する形は、25P02 の後 ROLLBACK で列も型も残らない。
+    let (core, _g3) = setup("sql4370-multi-type-fail");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE t ADD COLUMN y TEXT, ALTER COLUMN body TYPE INTEGER"
+        ),
+        "42804"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t LIMIT 1"),
+        "25P02"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(
+        rows(&core, "alice", "SELECT y FROM t LIMIT 1"),
+        Err("42703")
+    );
+}
+
+/// SCHEMA 配下の表の複数アクションへは `ALTER COLUMN TYPE` を広げず、Tx 内では固定の `0A000`（何も適用しない）。
+/// 自動コミットは受理する。
+// tracked: #3533
+#[test]
+fn multi_action_with_alter_type_stays_closed_for_schema_tables_in_a_transaction() {
+    let (core, _g) = new_core("sql4370-schema");
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+    ] {
+        auto(&core, "alice", sql);
+    }
+    let sql = "ALTER TABLE s.t ADD COLUMN x TEXT, ALTER COLUMN body TYPE VARCHAR(20)";
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    assert_eq!(tx_code(&core, &mut session, &mut txn, sql), "0A000");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(
+        rows(&core, "alice", "SELECT x FROM s.t LIMIT 1"),
+        Err("42703")
+    );
+    auto(&core, "alice", sql);
+    assert_eq!(rows(&core, "alice", "SELECT x FROM s.t LIMIT 1"), Ok(0));
 }
 
 /// `DROP EXPRESSION` を含む複数アクションは、共有 write txn でも受理され、COMMIT 後の状態が自動コミットと一致する（Issue #3715）。

@@ -319,6 +319,7 @@ fn map_set_schema_target_missing(e: crate::catalog::CatalogError) -> SqlSurfaceE
 /// 正の許可リストで、列単位のアクション（`DROP EXPRESSION`・ENUM 型の列の追加を含む。SERIAL・IDENTITY は Issue #4027）・
 /// 単独の制約の追加・単独の `RENAME COLUMN`・`ALTER COLUMN TYPE`（ENUM 型名を含む）・単独の `RENAME TO`・
 /// `DROP CONSTRAINT` だけを受理する。`SET SCHEMA` は専用の入口が先に受理するためここでは到達しない。
+/// 複数アクションの子には `ALTER COLUMN TYPE` を含めない（`0A000`。受け皿 #3533）。
 /// `alter_table_in_txn_target` の `Some` を流用しない。
 fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
     use crate::sql::allowlist::ValidatedAlterTable as A;

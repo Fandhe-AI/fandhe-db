@@ -33832,7 +33832,6 @@ fn into_validated_alter_table(
                     | ParsedAlterTableShape::DropConstraint { .. }
                     | ParsedAlterTableShape::AddForeignKey { .. }
                     | ParsedAlterTableShape::AddPrimaryKey { .. }
-                    | ParsedAlterTableShape::AlterColumnType { .. }
                     | ParsedAlterTableShape::RowSecurity { .. }
                     | ParsedAlterTableShape::Multiple { .. } => {
                         return Err(SqlSurfaceError::FeatureNotSupported {
@@ -33843,6 +33842,7 @@ fn into_validated_alter_table(
                     other => validated.push(into_validated_alter_table(other)?),
                 }
             }
+            check_multi_alter_type_actions(&validated)?;
             ValidatedAlterTable::Multiple(ValidatedAlterTableMultiple {
                 table_name,
                 actions: validated,
@@ -33995,6 +33995,54 @@ fn into_validated_alter_table(
             using,
         }),
     })
+}
+
+/// 複数アクション内の `ALTER COLUMN TYPE` が、PostgreSQL と同じ値になる形かを構文だけで検査する
+/// （カタログを参照しないため存在オラクルにならない。拒否は固定文言の `0A000`）。
+/// - 同じ列への TYPE の重複
+/// - USING が、同じ文の別の TYPE 対象列・DROP COLUMN 対象列を参照する形
+///   （PostgreSQL は USING を元の表で評価するが、本実装は pass 順の逐次適用のため値が変わる）
+fn check_multi_alter_type_actions(actions: &[ValidatedAlterTable]) -> Result<(), SqlSurfaceError> {
+    let mut type_targets: Vec<&str> = Vec::new();
+    let mut dropped: Vec<&str> = Vec::new();
+    for action in actions {
+        match action {
+            ValidatedAlterTable::AlterColumnType(t) => {
+                if type_targets.contains(&t.column_name.as_str()) {
+                    return Err(SqlSurfaceError::FeatureNotSupported {
+                        detail: format!("cannot alter type of column \"{}\" twice", t.column_name),
+                    });
+                }
+                type_targets.push(t.column_name.as_str());
+            }
+            ValidatedAlterTable::DropColumn(d) => dropped.push(d.column_name.as_str()),
+            _ => {}
+        }
+    }
+    for action in actions {
+        let ValidatedAlterTable::AlterColumnType(t) = action else {
+            continue;
+        };
+        let Some(using) = &t.using else {
+            continue;
+        };
+        let referenced = std::cell::RefCell::new(Vec::<String>::new());
+        let _ = crate::sql::check_constraint::map_expr_idents(using, &|name| {
+            referenced.borrow_mut().push(name.to_string());
+            name.to_string()
+        });
+        let conflict = referenced.into_inner().iter().any(|r| {
+            (r != &t.column_name && type_targets.contains(&r.as_str()))
+                || dropped.contains(&r.as_str())
+        });
+        if conflict {
+            return Err(SqlSurfaceError::FeatureNotSupported {
+                detail: "ALTER COLUMN TYPE USING cannot reference a column changed by another action of the same ALTER TABLE"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `DROP TABLE` 文をトークン化し、許可リスト形式で構造検証する（SQL-23、
