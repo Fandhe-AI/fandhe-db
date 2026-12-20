@@ -383,6 +383,25 @@ fn in_a_pipeline_after_begin_commit_it_is_still_25001() {
     assert_code(&sync(&mut s), "25001");
 }
 
+/// 前の Sync から続く明示 Tx を `COMMIT`・`ROLLBACK` で終えた直後でも、同じサイクルの `DISCARD ALL` は `25001`。
+#[test]
+fn in_a_pipeline_after_ending_a_carried_over_tx_it_is_25001() {
+    for (label, end) in [("commit", "COMMIT"), ("rollback", "ROLLBACK")] {
+        let (mut s, _g) = serve_roles(&format!("wire27-discard-carried-{label}"));
+        ok(&mut s, "SET ROLE other_r");
+        ok(&mut s, "BEGIN");
+        for (i, sql) in [end, "DISCARD ALL"].iter().enumerate() {
+            let (stmt, portal) = (format!("s{i}"), format!("p{i}"));
+            parse(&mut s, &stmt, sql);
+            bind(&mut s, &portal, &stmt);
+            execute(&mut s, &portal);
+        }
+        assert_code(&sync(&mut s), "25001");
+        // 拒否は状態を変えない（ロールは戻らない）。
+        assert_eq!(ok(&mut s, "SELECT id FROM t").rows, 3);
+    }
+}
+
 /// 一時表があり `search_path` を変えた接続でも、拡張クエリの `DISCARD ALL` は成功する。
 #[test]
 fn extended_discard_all_works_with_a_temp_table_and_changed_search_path() {

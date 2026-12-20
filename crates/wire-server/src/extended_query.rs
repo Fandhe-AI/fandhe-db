@@ -2984,21 +2984,23 @@ fn execute_portal<'e, S: WireStream>(
             )
         };
 
+        // Issue #3545: 同じ Sync サイクルに先行する Execute がある `DISCARD ALL` は、PG17 のパイプライン内の
+        // 拒否と同じく `25001`（先行文が `COMMIT`・`ROLLBACK` でも拒否）。先行 Execute は Tx 状態によらず記録する
+        // （前の Sync から続く明示 Tx を終えた直後でも拒否する）。engine を呼ばず状態は変えない。
+        let prior_execute = std::mem::replace(&mut state.executed_in_cycle, true);
+        if prior_execute && matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
+            if let Some(portal) = state.portals.get_mut(portal_name) {
+                set_state(portal, PortalState::Failed, &mut *txn);
+            }
+            return Err(HandlerError::Sql(
+                engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction,
+            ));
+        }
+
         // Idle の Sync 区間（Issue #4321）。区間の最初の Execute でセッションの写しを取り、最初の書き込みで
         // 暗黙 Tx（writer 保持）を始める。権限ゲートの読み取りが Tx の開始後の状態を見るよう、ゲートより前に行う。
         // Tx が無い文（読み取り・自動コミットでしか受理されない文・SKIP LOCKED で取れなかった文）は単独で実行する。
         if txn.status() == engine::sql::transaction::TransactionStatus::Idle {
-            // Issue #3545: 同じ Sync サイクルに先行する Execute がある `DISCARD ALL` は、PG17 のパイプライン内の
-            // 拒否と同じく `25001`（先行文が `COMMIT`・`ROLLBACK` でも拒否）。engine を呼ばず状態は変えない。
-            let prior_execute = std::mem::replace(&mut state.executed_in_cycle, true);
-            if prior_execute && matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
-                if let Some(portal) = state.portals.get_mut(portal_name) {
-                    set_state(portal, PortalState::Failed, &mut *txn);
-                }
-                return Err(HandlerError::Sql(
-                    engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction,
-                ));
-            }
             let section = state.section.get_or_insert_with(|| SyncSection {
                 session_snapshot: session.clone(),
                 tx_started: false,
