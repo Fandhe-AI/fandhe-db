@@ -4380,3 +4380,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 実装: `allowlist.rs` の DML 専用の WHERE（`LeafCap::dml_ext`）が否定を葉まで押し下げ、`JoinWherePredicate::Not` を追加。計画側の網羅 `match` を追随。
 - テスト: `sql_t40_up/sql53_dml_from_using_negation.rs`・`allowlist.rs` 単体。
 - 対象外: WHERE の副問い合わせ・source の `JOIN USING`／`NATURAL`・`SET (a, b) = (SELECT ...)` は未実装のまま拒否（受け皿 #3534）。
+
+## Issue #4369: NoSQL の `RETURNING` とトリガ・集合演算 `ORDER BY` の `VECTOR` キーを意図的な拒否として記録（親 #3534）
+
+- 変更: 設計記録 `trigger-execution-model.md`（「拒否の根拠（Issue #4369）」節）と `set-operations.md`（`VECTOR` キーの節）に、拒否する形・`0A000`・理由・PG17 との差を書いた。2 テストの注記を `tracked: #3534` から `intentional:` へ切り替えた。
+- 挙動・アサーションは変えていない。依存・`unsafe`・CI の変更なし。
+- 対象外: `TIMESTAMPTZ` のキーは #4357 で対応済み。NoSQL の分割実行・UPSERT とトリガは対応しない（`trigger-execution-model.md` の D8）。

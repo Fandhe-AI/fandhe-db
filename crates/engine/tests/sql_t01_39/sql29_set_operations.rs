@@ -2133,8 +2133,8 @@ fn set_operation_order_by_works_for_cursor_and_view() {
 }
 
 /// `VECTOR` のキーは `0A000`（未ソートの行を返さない）。Describe と Execute で一致し、文言はテナントによらず同一で、
-/// 拒否は副作用（ビュー・可視行）を残さない。受け皿 #3534。
-// tracked: #3534
+/// 拒否は副作用（ビュー・可視行）を残さない。意図的な拒否（`set-operations.md` の `VECTOR` キーの節）。
+// intentional: docs/design/set-operations.md
 #[test]
 fn set_operation_order_by_rejects_vector_key() {
     let path = unique_db_path("set-op-order-vector");
