@@ -37,7 +37,7 @@ const CREDS: [(&str, &str); 3] = [
 ];
 
 fn visibility_of(id: u64) -> Visibility {
-    if id % 2 == 0 {
+    if id.is_multiple_of(2) {
         Visibility::Public
     } else {
         Visibility::Private
