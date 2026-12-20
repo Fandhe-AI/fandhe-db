@@ -17987,8 +17987,9 @@ impl<'a> Parser<'a> {
         let mut seen_delete = false;
         let mut seen_update = false;
         // `ON DELETE`／`ON UPDATE` に `RESTRICT` が指定されたか。`RESTRICT` は SQL 標準上つねに
-        // 即時検査（非遅延）の参照動作で、`INITIALLY DEFERRED` と併用すると「RESTRICT なのに COMMIT
-        // まで検査を遅延する」契約違反になる（`constraint::FkCheckMode::includes` は `deferrability` のみで
+        // 即時検査（非遅延）の参照動作で、`DEFERRABLE` と併用すると「RESTRICT なのに COMMIT
+        // まで検査を遅延する」契約違反になりうる（`INITIALLY DEFERRED` の宣言、または `SET CONSTRAINTS ...
+        // DEFERRED` による切り替え〔Issue #4242〕。`constraint::FkCheckMode::includes` は `deferrability` のみで
         // 文単位検査の対象可否を決め、参照動作〔`NO ACTION`／`RESTRICT`〕を保持しない）。参照動作を保持して
         // 個別に即時検査する経路は持たず、下の検査で宣言そのものを fail-closed に拒否する。
         let mut on_delete_restrict = false;
@@ -18119,14 +18120,14 @@ impl<'a> Parser<'a> {
         } else {
             crate::catalog::ForeignKeyDeferrability::NotDeferrable
         };
-        // `RESTRICT`（即時検査が契約）と `INITIALLY DEFERRED`（COMMIT まで
-        // 検査を遅延）の併用を fail-closed に拒否する（Issue #1077 レビュー
-        // 指摘・PR #1137。上の `on_delete_restrict`／`on_update_restrict` 参照）。
-        if deferrability == crate::catalog::ForeignKeyDeferrability::DeferrableInitiallyDeferred
+        // `RESTRICT`（即時検査が契約）と `DEFERRABLE`（`INITIALLY DEFERRED` の宣言、または
+        // `SET CONSTRAINTS ... DEFERRED` で COMMIT まで検査を遅延できる）の併用を fail-closed に拒否する
+        // （`docs/design/foreign-key.md` D17。上の `on_delete_restrict`／`on_update_restrict` 参照）。
+        if deferrability != crate::catalog::ForeignKeyDeferrability::NotDeferrable
             && (on_delete_restrict || on_update_restrict)
         {
             return Err(SqlSurfaceError::unsupported(
-                "ON DELETE RESTRICT / ON UPDATE RESTRICT cannot be combined with INITIALLY DEFERRED",
+                "ON DELETE RESTRICT / ON UPDATE RESTRICT cannot be combined with DEFERRABLE",
             ));
         }
 
