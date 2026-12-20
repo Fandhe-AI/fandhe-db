@@ -203,3 +203,99 @@ fn extended_protocol_returns_no_data_and_the_set_constraints_tag() {
         assert_eq!(kinds, kinds_expected, "{sql}");
     }
 }
+
+/// 簡易クエリ 1 通の応答を ReadyForQuery まで集める（`(種別, 本文)` の列。最後は `Z`）。
+fn collect(s: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+    send_simple_query(s, sql);
+    let mut out = Vec::new();
+    loop {
+        let (t, body) = read_message(s);
+        out.push((t, body.clone()));
+        if t == b'Z' {
+            return out;
+        }
+    }
+}
+
+/// エラー応答の SQLSTATE（無ければ `None`）。
+fn error_code(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
+    msgs.iter()
+        .find(|(t, _)| *t == b'E')
+        .map(|(_, b)| fields(b)[&b'C'].clone())
+}
+
+/// 行の有無（`SELECT id FROM <table>` の DataRow 件数）。
+fn count_rows(s: &mut TcpStream, table: &str) -> usize {
+    collect(s, &format!("SELECT id FROM {table} ORDER BY id LIMIT 10"))
+        .iter()
+        .filter(|(t, _)| *t == b'D')
+        .count()
+}
+
+/// 暗黙トランザクションの複数文メッセージ（PostgreSQL と同じくメッセージ全体が 1 つのブロック）では、
+/// 先頭の `SET CONSTRAINTS ... DEFERRED` が後続の書き込みに効く。効かなければ `23503` で失敗する形で固定する。
+#[test]
+fn implicit_transaction_applies_the_switch_to_following_statements() {
+    let (mut s, _g) = connect();
+    // 対照: SET が無ければ、孤児の子行が文末の検査で失敗し、親も残らない（全体が取り消される）。
+    let msgs = collect(
+        &mut s,
+        "INSERT INTO ci (id, pid) VALUES (1, 99); INSERT INTO p (id) VALUES (99)",
+    );
+    assert_eq!(error_code(&msgs).as_deref(), Some("23503"), "control");
+    assert_eq!(count_rows(&mut s, "ci"), 0);
+    assert_eq!(count_rows(&mut s, "p"), 0);
+
+    // 切り替えが効けば、後から親が入って COMMIT で成功する。警告（`N`）は出ない。
+    let msgs = collect(
+        &mut s,
+        "SET CONSTRAINTS ci_fk DEFERRED; INSERT INTO ci (id, pid) VALUES (1, 99); INSERT INTO p (id) VALUES (99)",
+    );
+    assert_eq!(error_code(&msgs), None, "{msgs:?}");
+    assert!(
+        msgs.iter().all(|(t, _)| *t != b'N'),
+        "no warning in an implicit block"
+    );
+    assert_eq!(count_rows(&mut s, "ci"), 1);
+    assert_eq!(count_rows(&mut s, "p"), 1);
+
+    // 効果はメッセージの終わりまで。次のメッセージ（autocommit）では宣言どおり即時に検査する。
+    let msgs = collect(&mut s, "INSERT INTO ci (id, pid) VALUES (2, 77)");
+    assert_eq!(error_code(&msgs).as_deref(), Some("23503"));
+    assert_eq!(count_rows(&mut s, "ci"), 1);
+}
+
+/// 書き込みが最後だけ・読み取りだけの複数文メッセージでも、`SET CONSTRAINTS` は暗黙ブロックの中で警告なく効く。
+/// 切り替えた孤児の書き込みは COMMIT の検査で `23503` になり、何も残らない。
+#[test]
+fn implicit_block_without_a_leading_write_still_applies_the_switch() {
+    let (mut s, _g) = connect();
+    let msgs = collect(&mut s, "SET CONSTRAINTS ALL DEFERRED; SELECT 1");
+    assert_eq!(error_code(&msgs), None);
+    assert!(msgs.iter().all(|(t, _)| *t != b'N'), "{msgs:?}");
+    let tags: Vec<String> = msgs
+        .iter()
+        .filter(|(t, _)| *t == b'C')
+        .map(|(_, b)| String::from_utf8_lossy(&b[..b.len().saturating_sub(1)]).to_string())
+        .collect();
+    assert_eq!(tags, ["SET CONSTRAINTS", "SELECT 1"]);
+
+    let msgs = collect(
+        &mut s,
+        "SET CONSTRAINTS ci_fk DEFERRED; INSERT INTO ci (id, pid) VALUES (1, 99)",
+    );
+    assert_eq!(error_code(&msgs).as_deref(), Some("23503"), "{msgs:?}");
+    assert_eq!(count_rows(&mut s, "ci"), 0);
+}
+
+/// `BEGIN` を含むメッセージは従来どおり逐次実行で、`SET CONSTRAINTS` はそのブロックの中で効く。
+#[test]
+fn explicit_block_in_one_message_applies_the_switch() {
+    let (mut s, _g) = connect();
+    let msgs = collect(
+        &mut s,
+        "BEGIN; SET CONSTRAINTS ci_fk DEFERRED; INSERT INTO ci (id, pid) VALUES (1, 99); INSERT INTO p (id) VALUES (99); COMMIT",
+    );
+    assert_eq!(error_code(&msgs), None, "{msgs:?}");
+    assert_eq!(count_rows(&mut s, "ci"), 1);
+}
