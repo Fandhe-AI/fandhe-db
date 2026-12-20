@@ -337,6 +337,7 @@ mod sql4242_common;
 mod sql4242_dm_cte;
 mod sql4242_restrict;
 mod sql4242_switch;
+mod sql4242_temp;
 mod sql4242_tenants;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;

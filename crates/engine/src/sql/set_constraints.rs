@@ -7,6 +7,7 @@
 //!
 //! - 名前解決は `public` と呼び出し元テナント自身の SCHEMA だけを見る（`catalog::find_constraints_by_name_in_txn`
 //!   が他テナントの SCHEMA 配下の関係を復号前に捨てる）。存在しない SCHEMA・他テナントの SCHEMA は同じ `3F000`。
+//! - 一時表の制約は自セッションの一時カタログだけから引く（未修飾名は最優先、修飾名は `pg_temp`）。
 //! - 応答の文言に載せるのは利用者が書いた名前だけ（内部キー・他テナントの情報を含めない）。
 //! - 制約名は字句解析済みの識別子としてカタログの値と比較するだけで、SQL 文字列へ連結しない。
 
@@ -109,6 +110,41 @@ pub(crate) fn validate_set_constraints_tokens(
     })
 }
 
+/// 自セッションの一時表が持つ制約のうち `wanted` に当たるもの（`relation_key` は一時表名、`schema_id` は `None`）。
+/// 一時表は `FOREIGN KEY` を持てないので、`fk_deferrable` は常に `None`（`DEFERRED` は `42809`、`IMMEDIATE` は受理）。
+fn temp_constraint_hits(
+    session: &SessionState,
+    wanted: &BTreeSet<String>,
+) -> Vec<crate::catalog::NamedConstraintHit> {
+    let mut hits = Vec::new();
+    for table in session.temp_tables().names() {
+        let Some(entry) = session.temp_tables().get(table) else {
+            continue;
+        };
+        let schema = &entry.schema;
+        let mut push = |name: &str| {
+            if wanted.contains(name) {
+                hits.push(crate::catalog::NamedConstraintHit {
+                    schema_id: None,
+                    name: name.to_string(),
+                    relation_key: table.to_string(),
+                    fk_deferrable: None,
+                });
+            }
+        };
+        if let Some(pk) = schema.primary_key_constraint_name_effective() {
+            push(&pk);
+        }
+        for u in schema.unique_constraints() {
+            push(u.name());
+        }
+        for c in schema.checks() {
+            push(&c.name);
+        }
+    }
+    hits
+}
+
 /// 名前を `tenant_id` の範囲で解決して適用対象にする。`ALL` はカタログを読まない。名前は入力順に判定し、
 /// 最初の問題で止める（`42704`・`DEFERRED` が `NOT DEFERRABLE` を指すと `42809`・存在しない SCHEMA は `3F000`）。
 /// `IMMEDIATE` が `NOT DEFERRABLE` に当たった分は何も変えない。結果は DEFERRABLE な外部キーだけ。
@@ -165,6 +201,7 @@ pub(crate) fn resolve_target(
             }
         }
     }
+    let temp_hits = temp_constraint_hits(session, &wanted);
     let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
     for n in names {
         let matches_in = |schema: Option<u64>| -> Vec<&crate::catalog::NamedConstraintHit> {
@@ -172,7 +209,11 @@ pub(crate) fn resolve_target(
                 .filter(|h| h.name == n.name && h.schema_id == schema)
                 .collect()
         };
+        let temp_matches = || -> Vec<&crate::catalog::NamedConstraintHit> {
+            temp_hits.iter().filter(|h| h.name == n.name).collect()
+        };
         let chosen: Vec<&crate::catalog::NamedConstraintHit> = match &n.schema {
+            Some(q) if crate::sql::search_path::normalize_name(q) == "pg_temp" => temp_matches(),
             Some(q) => match lookup_schema(q)? {
                 Some(id) => matches_in(id),
                 None if crate::catalog::namespace::is_builtin_schema_name(
@@ -183,11 +224,18 @@ pub(crate) fn resolve_target(
                 }
                 None => return Err(SqlSurfaceError::invalid_schema_name(q.clone())),
             },
-            None => path
-                .iter()
-                .map(|id| matches_in(*id))
-                .find(|m| !m.is_empty())
-                .unwrap_or_default(),
+            // 一時表は暗黙の `pg_temp` として `search_path` より先に見る。
+            None => {
+                let temp = temp_matches();
+                if temp.is_empty() {
+                    path.iter()
+                        .map(|id| matches_in(*id))
+                        .find(|m| !m.is_empty())
+                        .unwrap_or_default()
+                } else {
+                    temp
+                }
+            }
         };
         if chosen.is_empty() {
             return Err(SqlSurfaceError::UndefinedConstraint {
