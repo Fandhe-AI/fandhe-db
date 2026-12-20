@@ -9,13 +9,26 @@
 //! 入れ子の深さ・ノード予算は既存の Parser の上限に従う。
 //!
 //! 構文段で拒否する形: `FOR SELECT`／`FOR DELETE` の `WITH CHECK`、`FOR INSERT` の `USING`（`42601`）、
-//! 句の順序違い・重複・未知語・修飾付きのポリシー名・`ON` の欠落（`42601`）、`TO` の `PUBLIC` 以外
-//! （名前付きロール・`CURRENT_USER`・`SESSION_USER`。ロール機構が入るまで `0A000`。存在を確かめられない名前を
-//! 保存すると fail-open になるため）。`FOR` と句の矛盾のうち既存ポリシーの `FOR` を読まないと判定できない
-//! `ALTER POLICY` の形は実行段（`sql::policy_ddl`）で同じ `42601` にする。
+//! 句の順序違い・重複・未知語・修飾付きのポリシー名・`ON` の欠落・修飾付きのロール名（`42601`）、`TO NONE`
+//! （`42939`）、`TO` の 17 件以上（`54000`）。`TO` の名前は未解決の [`PolicyRoleSpec`] のまま返し、存在の確認と
+//! ID への解決は実行段（`sql::policy_ddl`）が同じ write txn で行う（存在を確かめずに保存しない）。`FOR` と
+//! 句の矛盾のうち既存ポリシーの `FOR` を読まないと判定できない `ALTER POLICY` の形も実行段で同じ `42601`
+//! にする。
 
 use super::*;
-use crate::catalog::policy::{PolicyCommand, PolicyRole};
+use crate::catalog::policy::{PolicyCommand, MAX_POLICY_ROLES};
+
+/// `TO` 句の 1 要素（未解決）。解決（存在の確認）は実行段が行う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PolicyRoleSpec {
+    Public,
+    /// ロール名（識別子検証済み）。
+    Name(String),
+    /// `CURRENT_USER`／`CURRENT_ROLE`（実行時の現在ロール）。
+    CurrentRole,
+    /// `SESSION_USER`（セッションのロール）。
+    SessionUser,
+}
 
 /// 構造検証済みの `CREATE POLICY`（RLS-13、Issue #2274）。
 ///
@@ -28,7 +41,7 @@ pub struct ValidatedCreatePolicy {
     pub(crate) table: String,
     pub(crate) permissive: bool,
     pub(crate) command: PolicyCommand,
-    pub(crate) roles: Vec<PolicyRole>,
+    pub(crate) roles: Vec<PolicyRoleSpec>,
     pub(crate) using: Option<Vec<WherePredicate>>,
     pub(crate) check: Option<Vec<WherePredicate>>,
 }
@@ -40,7 +53,7 @@ pub(crate) enum AlterPolicyAction {
     Rename(String),
     /// `[TO ...] [USING (...)] [WITH CHECK (...)]`。指定しなかった句は保持する。
     Modify {
-        roles: Option<Vec<PolicyRole>>,
+        roles: Option<Vec<PolicyRoleSpec>>,
         using: Option<Vec<WherePredicate>>,
         check: Option<Vec<WherePredicate>>,
     },
@@ -108,32 +121,70 @@ fn parse_on_table(p: &mut Parser<'_>) -> Result<String, SqlSurfaceError> {
     Ok(table)
 }
 
-/// `TO <ロール>[, ...]` の `TO` の後を読む。受理するのは `PUBLIC` だけで、名前付きロール・
-/// `CURRENT_USER`・`SESSION_USER` は `0A000`（ロール機構が入るまで。無検証で保存しない）。
-fn parse_roles(p: &mut Parser<'_>) -> Result<Vec<PolicyRole>, SqlSurfaceError> {
-    let mut roles: Vec<PolicyRole> = Vec::new();
+/// `TO <ロール>[, ...]` の `TO` の後を読む。名前・`CURRENT_USER`・`CURRENT_ROLE`・`SESSION_USER`・`PUBLIC` を
+/// 未解決のまま返す。件数が [`MAX_POLICY_ROLES`] を超えたら読み進めずに `54000`（無制限に集めない）。
+fn parse_roles(p: &mut Parser<'_>) -> Result<Vec<PolicyRoleSpec>, SqlSurfaceError> {
+    let mut roles: Vec<PolicyRoleSpec> = Vec::new();
+    let mut seen = 0usize;
     loop {
-        if p.peek_ident_matches("USING") || p.peek_ident_matches("WITH") {
+        // 字句段は引用付き識別子を区別しないため、句の開始は直後のトークンで判定する
+        // （`USING (` / `WITH CHECK`）。引用付きの `"using"`・`"with"` は後続が `(`・`CHECK` にならないので
+        // ロール名として名前解決へ渡る。
+        let clause_start = (p.peek_ident_matches("USING")
+            && matches!(
+                p.tokens.get(p.pos.saturating_add(1)),
+                Some(Token::Punct('('))
+            ))
+            || (p.peek_ident_matches("WITH") && p.peek_ident_matches_at(1, "CHECK"));
+        if clause_start {
             return Err(SqlSurfaceError::unsupported(
                 "expected a role name after TO",
             ));
         }
-        match p.advance() {
+        if seen >= MAX_POLICY_ROLES {
+            return Err(SqlSurfaceError::payload_too_large("too many policy roles"));
+        }
+        seen += 1;
+        let spec = match p.peek() {
+            Some(Token::QualifiedIdent { .. }) => {
+                return Err(SqlSurfaceError::unsupported(
+                    "role names cannot be schema-qualified",
+                ));
+            }
             Some(Token::Ident(w)) if w.eq_ignore_ascii_case("PUBLIC") => {
-                if !roles.contains(&PolicyRole::Public) {
-                    roles.push(PolicyRole::Public);
-                }
+                p.advance();
+                PolicyRoleSpec::Public
+            }
+            Some(Token::Ident(w))
+                if w.eq_ignore_ascii_case("CURRENT_USER")
+                    || w.eq_ignore_ascii_case("CURRENT_ROLE") =>
+            {
+                p.advance();
+                PolicyRoleSpec::CurrentRole
+            }
+            Some(Token::Ident(w)) if w.eq_ignore_ascii_case("SESSION_USER") => {
+                p.advance();
+                PolicyRoleSpec::SessionUser
+            }
+            Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NONE") => {
+                return Err(SqlSurfaceError::ReservedRoleName {
+                    name: "none".to_string(),
+                });
             }
             Some(Token::Ident(_)) => {
-                return Err(SqlSurfaceError::feature_not_supported(
-                    "policy roles other than PUBLIC are not supported yet",
-                ));
+                let name = p.expect_ident()?;
+                crate::catalog::validate_identifier(&name)
+                    .map_err(|_| SqlSurfaceError::unsupported("invalid role name"))?;
+                PolicyRoleSpec::Name(name)
             }
             _ => {
                 return Err(SqlSurfaceError::unsupported(
                     "expected a role name after TO",
                 ));
             }
+        };
+        if !roles.contains(&spec) {
+            roles.push(spec);
         }
         if matches!(p.peek(), Some(Token::Punct(','))) {
             p.advance();
@@ -228,7 +279,7 @@ pub(crate) fn validate_create_policy_tokens(
             ));
         };
     }
-    let mut roles = vec![PolicyRole::Public];
+    let mut roles = vec![PolicyRoleSpec::Public];
     if p.eat_word("TO") {
         roles = parse_roles(&mut p)?;
     }
@@ -356,7 +407,7 @@ mod tests {
         assert_eq!((v.name.as_str(), v.table.as_str()), ("p", "t"));
         assert!(!v.permissive);
         assert_eq!(v.command, PolicyCommand::Update);
-        assert_eq!(v.roles, vec![PolicyRole::Public]);
+        assert_eq!(v.roles, vec![PolicyRoleSpec::Public]);
         assert!(v.using.is_some() && v.check.is_some());
     }
 
@@ -365,7 +416,7 @@ mod tests {
         let v = create("CREATE POLICY p ON t").expect("parse");
         assert!(v.permissive);
         assert_eq!(v.command, PolicyCommand::All);
-        assert_eq!(v.roles, vec![PolicyRole::Public]);
+        assert_eq!(v.roles, vec![PolicyRoleSpec::Public]);
         assert!(v.using.is_none() && v.check.is_none());
     }
 
@@ -416,16 +467,62 @@ mod tests {
     }
 
     #[test]
-    fn named_roles_are_0a000() {
-        for sql in [
-            "CREATE POLICY p ON t TO alice",
-            "CREATE POLICY p ON t TO PUBLIC, alice",
-            "CREATE POLICY p ON t TO CURRENT_USER",
-            "CREATE POLICY p ON t TO SESSION_USER",
-        ] {
-            assert_eq!(code(create(sql)), "0A000", "{sql}");
-        }
-        assert!(create("CREATE POLICY p ON t TO public, PUBLIC").is_ok());
+    fn quoted_using_and_with_are_role_names() {
+        let roles = |sql: &str| create(sql).expect(sql).roles;
+        assert_eq!(
+            roles("CREATE POLICY p ON t TO \"using\", \"with\" USING (n > 1)"),
+            vec![
+                PolicyRoleSpec::Name("using".to_string()),
+                PolicyRoleSpec::Name("with".to_string())
+            ]
+        );
+        assert_eq!(
+            roles("CREATE POLICY p ON t TO \"with\" WITH CHECK (n > 1)"),
+            vec![PolicyRoleSpec::Name("with".to_string())]
+        );
+        assert!(alter("ALTER POLICY p ON t TO \"using\" USING (n > 1)").is_ok());
+        assert_eq!(
+            code(create("CREATE POLICY p ON t TO WITH CHECK (n > 1)")),
+            "42601"
+        );
+    }
+
+    #[test]
+    fn role_targets_are_parsed_unresolved() {
+        let roles = |sql: &str| create(sql).expect(sql).roles;
+        assert_eq!(
+            roles("CREATE POLICY p ON t TO alice, \"Bob\", alice"),
+            vec![
+                PolicyRoleSpec::Name("alice".to_string()),
+                PolicyRoleSpec::Name("Bob".to_string())
+            ]
+        );
+        assert_eq!(
+            roles("CREATE POLICY p ON t TO public, PUBLIC"),
+            vec![PolicyRoleSpec::Public]
+        );
+        assert_eq!(
+            roles("CREATE POLICY p ON t TO CURRENT_ROLE, current_user, SESSION_USER, PUBLIC"),
+            vec![
+                PolicyRoleSpec::CurrentRole,
+                PolicyRoleSpec::SessionUser,
+                PolicyRoleSpec::Public
+            ]
+        );
+    }
+
+    #[test]
+    fn role_target_boundaries() {
+        assert_eq!(code(create("CREATE POLICY p ON t TO none")), "42939");
+        assert_eq!(code(create("CREATE POLICY p ON t TO s.alice")), "42601");
+        assert_eq!(code(create("CREATE POLICY p ON t TO alice,")), "42601");
+        assert_eq!(code(create("CREATE POLICY p ON t TO 1")), "42601");
+        let many = |n: usize| {
+            let list: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+            format!("CREATE POLICY p ON t TO {}", list.join(", "))
+        };
+        assert!(create(&many(MAX_POLICY_ROLES)).is_ok());
+        assert_eq!(code(create(&many(MAX_POLICY_ROLES + 1))), "54000");
     }
 
     #[test]
@@ -472,7 +569,12 @@ mod tests {
         ] {
             assert_eq!(code(alter(sql)), "42601", "{sql}");
         }
-        assert_eq!(code(alter("ALTER POLICY p ON t TO alice")), "0A000");
+        assert!(matches!(
+            alter("ALTER POLICY p ON t TO alice").expect("named").action,
+            AlterPolicyAction::Modify { roles: Some(r), .. }
+                if r == vec![PolicyRoleSpec::Name("alice".to_string())]
+        ));
+        assert_eq!(code(alter("ALTER POLICY p ON t TO none")), "42939");
     }
 
     #[test]

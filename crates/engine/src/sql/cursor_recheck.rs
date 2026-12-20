@@ -370,8 +370,28 @@ fn visibility_in_txn<R: ReadSource>(
         let mut policies = Vec::new();
         // 利用者ポリシーを適用しない表（Skip・拒否）は読み取りの可視性に定義が効かないので記録しない。
         let defs = if decision == 1 {
-            crate::catalog::policy::list_policies_in_source(src, tenant, name)
-                .map_err(lookup_error)?
+            let listed = crate::catalog::policy::list_policies_in_source(src, tenant, name)
+                .map_err(lookup_error)?;
+            // 読み取りと同じ判定点で、現在ロールに効かない定義を除く。メンバーシップの変更は指紋に現れる。
+            crate::sql::policy_applicability::retain_applicable_for(
+                src,
+                tenant,
+                actor.current_role_id,
+                listed,
+                &[PolicyCommand::Select],
+            )
+            .map_err(|e| match e {
+                crate::sql::policy_applicability::NotApplicable::RoleUnbound => {
+                    SqlSurfaceError::feature_not_supported(
+                        crate::sql::policy_applicability::MSG_ROLE_UNBOUND,
+                    )
+                }
+                crate::sql::policy_applicability::NotApplicable::Unresolvable => {
+                    SqlSurfaceError::Internal {
+                        detail: "row-level security policy could not be applied".to_string(),
+                    }
+                }
+            })?
         } else {
             Vec::new()
         };

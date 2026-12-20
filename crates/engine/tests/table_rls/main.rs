@@ -68,6 +68,7 @@ mod rls12_unchecked_parsed_execute;
 mod rls13_policy_constraint_scope;
 mod rls13_policy_ddl;
 mod rls13_policy_expr_scope;
+mod rls13_policy_named_roles;
 mod rls13_policy_read_path_coverage;
 mod rls13_policy_roles_row_security;
 mod rls13_policy_row_compare;

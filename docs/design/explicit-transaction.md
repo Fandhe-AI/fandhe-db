@@ -5175,7 +5175,7 @@ production コードは変えない。#3750 の事前検査（「#3750 の実装
 
 - 所有者: 判定点はすべて所有者を常に非所有者として扱う（fail-closed）。所有者を読むのは `cursor_recheck` の指紋だけで、判定には使わない。
 - `FORCE`: 所有者が常に非所有者のため、行の結果を変えない。
-- `TO role`: `PolicyRole` は `Public` だけで、名前付きロールは DDL の段で拒否する。BYPASSRLS は常に false。`row_security` はセッション値でカタログを読まない。
+- `TO role`: 当時は `PolicyRole` が `Public` だけで名前付きロールを DDL の段で拒否していた（#4371 で受理。`row-security-policy-composition.md`）。BYPASSRLS は常に false。`row_security` はセッション値でカタログを読まない。
 - `TRUNCATE` はポリシー・`row_security` の検査を通らない。
 
 ### 固定したテスト
@@ -5704,7 +5704,7 @@ Tx は失敗状態になり、部分適用しない。
 
 ### 主体・入口の結果
 
-- 判定点は所有者を常に非所有者として扱い、`FORCE` は行の結果を変えず、`TO` は `PUBLIC` だけ。名前付きロールの `TO` は DDL の段で autocommit と同じ拒否（後続文には届かない）。
+- 判定点は所有者を常に非所有者として扱い、`FORCE` は行の結果を変えず、`TO` の名前付きロールは #4371 で受理し、autocommit と同じ解決をする。
 - 簡易・拡張（Parse・Bind・Execute）・COPY（TO・FROM。簡易・拡張）の全入口で、運用者・所有者・付与のある非所有者の結果が、同じ DDL を確定済みにした別 DB の結果と一致する。結果が旧定義と変わる組み合わせがある（古いポリシーで通らない）。
 - ACL の照会が要る主体の拡張クエリは「after DDL」の `0A000` のまま（#4343 で受理へ変えた（「#4343 の実装記録」）。経緯は #3818）。
 - ポリシー DDL の前に Parse した文は、Execute の再照合・再 Bind で新しいポリシーに従う。
@@ -6027,7 +6027,6 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | 種別の混在（ロール・ポリシー・権限・トリガの組）と、それらと表・SCHEMA・`dropped`・`removed`・改名の DDL の混在 | 許可リスト（`policy_marks_allow`・`acl_catalog_marks_allow_in`・`trigger_marks_allow_in`）と読み取り元の述語（`ddl_acl_writer_wired`・`ddl_trigger_only`・`ddl_acl_catalog_only`）が単一種別の前提で、和では成り立たない |
 | DDL の後の `SET ROLE`・`RESET ROLE` | 未 commit のメンバーシップから切り替える意味論が未定義。#3533 の残件（「#4154 の実装記録」「#3818 の実装記録」も同じ扱い） |
 | ACL の対象の主体の拡張クエリ | ACL 判定の write txn 対応が前提。#3533 の残件（「#3818 の実装記録」） |
-| `CREATE POLICY ... TO <名前付きロール>` | 暫定の制限（`docs/design/row-security-policy-composition.md` の `TO` 句。#2278 が入るまで）。Tx は autocommit と一致させている。受け皿は #3533 |
 
 ### 意図的な拒否
 
@@ -6092,7 +6091,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | 種別の混在（ロール・ポリシー・権限・トリガの組。ACL 系 3 種別の部分集合を除く）と、表・SCHEMA・`dropped`・`removed`・改名の DDL との混在 | 未対応 | 許可リストと読み取り元の述語が単一種別（ACL 系は 3 種別の部分集合）の前提 |
 | DDL の後の `SET ROLE`・`RESET ROLE` | 未対応 | 未 commit のメンバーシップから切り替える意味論が未定義 |
 | ACL の対象の主体の拡張クエリ | 未対応 | ACL 判定の write txn 対応が前提 |
-| `CREATE POLICY ... TO <名前付きロール>` | 未対応 | 暫定の制限（autocommit と一致させている） |
+| `CREATE POLICY ... TO <名前付きロール>` | 対応済み（#4371） | autocommit と同じ解決・適用。ロールの印と混ざった Tx の後続文は従来どおり固定文言の `0A000` |
 | ビュー経由の書き込み・INSTEAD OF・DO・ルーチン本体 | 意図的な拒否 | 「#4152 の実装記録」 |
 | ACL の対象から、同じ Tx で所有者が作った表が `42P01` になる形 | 意図的な拒否 | 存在を見せない安全側の差 |
 
@@ -6938,7 +6937,6 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 - 列挙外の形（結合 DML・`MERGE`・データ変更 CTE）: #4346。CTAS・SEQUENCE 関数・式の中の UDF 呼び出し: #4347
 - 関数の DDL との混在: #4350。`removed` の残形: #4335。SCHEMA 配下の DROP・RENAME: #4338。一時表の経路: #4341。DDL の後の `SET ROLE`: #4354
-- `CREATE POLICY ... TO <名前付きロール>`: Tx 固有でない拒否（#3534）
 - 混在での SCHEMA 配下の作成・追加後の作成（`schema_relations_created` 等）: 読み取り元を write txn にそろえる監査が済んでいないため `None` に残した（受け皿は #3533）
 
 ## #4346 の実装記録（guarded の種別の Tx の結合 DML・`MERGE`・データ変更 CTE）

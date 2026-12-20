@@ -162,8 +162,10 @@ impl EngineCore {
         if !needs {
             return Ok(None);
         }
-        let _row_security =
-            crate::sql::policy_applicability::RowSecurityScope::enter(session.row_security());
+        let _row_security = crate::sql::policy_applicability::RowSecurityScope::enter(
+            session.row_security(),
+            session.current_role_id(),
+        );
         if let Some(txn) = txn {
             match txn.read_source()? {
                 TxnReadSource::BeginSnapshot(snap) => {
@@ -353,8 +355,10 @@ impl EngineCore {
     ) -> Result<(), SqlSurfaceError> {
         use crate::sql::transaction::TxnReadSource;
         // `row_security` は文の実行区間に束縛された値を判定点が読むため、空結果の経路でも束縛する。
-        let _row_security =
-            crate::sql::policy_applicability::RowSecurityScope::enter(session.row_security());
+        let _row_security = crate::sql::policy_applicability::RowSecurityScope::enter(
+            session.row_security(),
+            session.current_role_id(),
+        );
         let mut tables = Vec::new();
         super::buffered_body_tables(locking.statement(), &mut tables);
         // 外側の FROM に現れない表（サブクエリ内側など）はトークン列の識別子候補で補う。

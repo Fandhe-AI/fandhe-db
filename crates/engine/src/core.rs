@@ -2740,7 +2740,10 @@ fn session_time_zone_scope(
         crate::datetime::SessionTimeZoneScope::enter(session.time_zone().clone()),
         // RLS-13・Issue #2278: 書き込みの検査点が `SessionState` を持たないため、`row_security` も
         // 同じ区間へ束縛する（off かつ RLS 有効な表への書き込みは行を書く前に `42501`）。
-        crate::sql::policy_applicability::RowSecurityScope::enter(session.row_security()),
+        crate::sql::policy_applicability::RowSecurityScope::enter(
+            session.row_security(),
+            session.current_role_id(),
+        ),
         // Issue #3184: トリガ発火点もセッションを持たないため、発火元の主体の写しを同じ区間へ束縛する
         // （トリガ関数の本体を発火元と同じロール・`search_path` で解析・権限判定する）。
         crate::trigger::subject::TriggerSubjectScope::enter(session),
@@ -12687,6 +12690,7 @@ impl EngineCore {
                 let outcome = crate::sql::policy_ddl::execute_create_policy(
                     &self.storage,
                     ctx.tenant_id(),
+                    session,
                     stmt,
                 )?;
                 Ok(crate::sql::SqlOutcome::CreatePolicy(outcome))
@@ -12699,6 +12703,7 @@ impl EngineCore {
                 let outcome = crate::sql::policy_ddl::execute_alter_policy(
                     &self.storage,
                     ctx.tenant_id(),
+                    session,
                     stmt,
                 )?;
                 Ok(crate::sql::SqlOutcome::AlterPolicy(outcome))
@@ -21988,8 +21993,10 @@ impl EngineCore {
         // RLS-13・Issue #2278: `COPY ... TO` の走査（`run_copy_to_scan`）が読む利用者ポリシーの適用判定は
         // スレッドローカルの `row_security` を参照する。入口にセッション値を束縛し、`row_security = off`
         // の後でも既定の on として絞った結果を黙って返さない（RLS 有効な表は走査前に `42501`）。
-        let _row_security_scope =
-            crate::sql::policy_applicability::RowSecurityScope::enter(session.row_security());
+        let _row_security_scope = crate::sql::policy_applicability::RowSecurityScope::enter(
+            session.row_security(),
+            session.current_role_id(),
+        );
         self.begin_copy_unscrubbed(ctx, session, sql, None)
             .map_err(|e| self.scrub_error(ctx, e))
     }
@@ -22195,8 +22202,10 @@ impl EngineCore {
         Self::check_resolution_tenant(session, ctx)?;
         // 自動コミット（`Idle`）・明示トランザクションのどちらの `COPY ... TO` 走査にも束縛する
         // （[`Self::begin_copy`] と同じ理由）。
-        let _row_security_scope =
-            crate::sql::policy_applicability::RowSecurityScope::enter(session.row_security());
+        let _row_security_scope = crate::sql::policy_applicability::RowSecurityScope::enter(
+            session.row_security(),
+            session.current_role_id(),
+        );
         let names = self.txn_display_names(ctx.tenant_id(), txn);
         self.begin_copy_in_txn_unscrubbed(ctx, session, txn, sql, pin)
             .map_err(|e| self.scrub_error_with_names(ctx.tenant_id(), names.as_ref(), e))
@@ -22696,6 +22705,7 @@ impl EngineCore {
             // 一時表向けの印は呼び出し元（`commit_copy_in*` の各入口）が振り分け済み。ここでは使わない。
             temp: _,
             row_security,
+            policy_role,
             privilege_recheck,
             // 期限は公開入口が `DeadlineScope` へ入れ済み。
             deadline: _,
@@ -22706,7 +22716,7 @@ impl EngineCore {
         // （`commit_copy_in`／`commit_copy_in_txn`）は呼び出し側のスコープ外で呼ばれうるため、
         // バッチが持つ値で束縛する（wire-server の `commit_copy_in_txn_in_session` の束縛と同じ値）。
         let _row_security_scope =
-            crate::sql::policy_applicability::RowSecurityScope::enter(row_security);
+            crate::sql::policy_applicability::RowSecurityScope::enter(row_security, policy_role);
         // COPY の束縛は wire メッセージをまたいで完了済みのため、台帳 v3 の評価時刻を
         // 書き込み区間へ明示的に渡す（Issue #2188。None は v2 の権威値）。
         let _ledger_clock_scope = crate::sql::time_fn::LedgerClockScope::enter(evaluated_at);

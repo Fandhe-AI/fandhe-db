@@ -838,9 +838,8 @@ pub(crate) fn remove_memberships_of_role_in_txn(
     Ok(doomed.len())
 }
 
-/// ロール `role_id` に依存するオブジェクトがあるか（`DROP ROLE` の `2BP01` 判定。Issue #1962）。現在カタログに
-/// あるのは ACL（付与先・付与者）と所有者（#2236）。ポリシーの `TO <ロール>`（#2278 段 2）の検査は、この関数へ
-/// 足す拡張点とする。
+/// ロール `role_id` に依存するオブジェクトがあるか（`DROP ROLE` の `2BP01` 判定。Issue #1962）。依存は ACL
+/// （付与先・付与者）・既定権限・所有者（#2236）・ポリシーの `TO`（#4371）。
 pub(crate) fn role_has_dependents_in_txn<R: ReadSource>(
     src: &R,
     tenant: &str,
@@ -855,7 +854,11 @@ pub(crate) fn role_has_dependents_in_txn<R: ReadSource>(
     }
     // 所有者（表・ビュー・matview・SCHEMA・関数。Issue #2236）。所有者のまま消すと所有者の無い
     // オブジェクトが残るため `2BP01`（所有権を移してから消す）。
-    super::privilege::owner::owner_references_role_in_txn(src, tenant, role_id)
+    if super::privilege::owner::owner_references_role_in_txn(src, tenant, role_id)? {
+        return Ok(true);
+    }
+    // ポリシーの `TO` が指すロール。消すと `TO` が不在の ID を指して適用の判定が壊れるため `2BP01`。
+    super::policy::policies_reference_role_in_txn(src, tenant, role_id)
 }
 
 /// `DROP ROLE` の 1 件分: 解決 → 依存検査 → メンバーシップ掃除 → 削除（呼び出し側が単一 write txn で束ねる）。
