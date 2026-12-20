@@ -22,7 +22,9 @@ use crate::catalog::policy::{PolicyCommand, PolicyDef};
 use crate::catalog::row_security::RowSecurityState;
 use crate::catalog::{CatalogError, TableSchema};
 use crate::sql::index_predicate::map_predicate_eval_error;
-use crate::sql::policy_applicability::{current_row_security, decide, PolicyActor, PolicyDecision};
+use crate::sql::policy_applicability::{
+    current_row_security, decide, retain_applicable, NotApplicable, PolicyActor, PolicyDecision,
+};
 use crate::sql::view_check::CompiledLayer;
 use crate::tenant::TenantWriteError;
 
@@ -235,6 +237,21 @@ pub(crate) fn compile_in_txn(
         }
     }
     let policies = crate::catalog::policy::list_policies_in_txn(write_txn, tenant_id, table)?;
+    // `TO <ロール>` が現在ロールに効かない定義を除く（#4371）。未束縛で該当すれば行を書く前に拒否する。
+    let commands: Vec<PolicyCommand> = [
+        PolicyCommand::Select,
+        PolicyCommand::Insert,
+        PolicyCommand::Update,
+        PolicyCommand::Delete,
+    ]
+    .into_iter()
+    .filter(|c| kind.command_applies(*c))
+    .collect();
+    let policies =
+        retain_applicable(write_txn, tenant_id, policies, &commands).map_err(|e| match e {
+            NotApplicable::RoleUnbound => TenantWriteError::PolicyRoleUnbound,
+            NotApplicable::Unresolvable => corrupt_policy(),
+        })?;
     CompiledPolicyChecks::compile(table, schema, &policies, kind).map(Some)
 }
 

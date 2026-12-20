@@ -591,8 +591,10 @@ impl EngineCore {
         use crate::sql::transaction::TransactionStatus;
         // RLS-13・Issue #2278: COPY の書き込み検査点にもセッションの `row_security` を張る
         // （RLS 有効かつ off の表へは行を書く前に `42501`）。
-        let _row_security_scope =
-            crate::sql::policy_applicability::RowSecurityScope::enter(session.row_security());
+        let _row_security_scope = crate::sql::policy_applicability::RowSecurityScope::enter(
+            session.row_security(),
+            session.current_role_id(),
+        );
         let Some(target) = batch.temp.clone() else {
             let was_idle = txn.status() == TransactionStatus::Idle;
             // `id` 省略の COPY（TABLE-24・Issue #1700）と `DEFAULT nextval` の列の省略（Issue #3762）は

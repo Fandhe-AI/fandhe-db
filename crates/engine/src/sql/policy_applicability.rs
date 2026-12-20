@@ -10,14 +10,27 @@
 //!
 //! fail-closed: ロール未紐付け・所有者表（#2236）未実装の間は「BYPASSRLS なし・非所有者」とみなし、
 //! 利用者ポリシーを適用する側（狭める側）へ倒す。
+//!
+//! `TO <ロール>` の適用（#4371）は [`retain_applicable`] だけが行う。現在ロール（メンバーシップの継承を含む）に
+//! 効かない定義を除き、ロール未束縛で名前付きロール宛の定義が該当するときは文を拒否する。
 
+use crate::catalog::policy::{names_roles, PolicyCommand, PolicyDef, PolicyRole};
+use crate::catalog::role::graph::{effective_roles_in_txn, Mode};
+use crate::catalog::role::roles_exist_by_ids_in_txn;
 use crate::catalog::row_security::RowSecurityState;
 use crate::sql::mode::SessionState;
+use crate::storage::read_source::ReadSource;
+
+/// 名前付きロール宛のポリシーがあるのにロールが未束縛のときの固定文言（`0A000`。名前を含めない）。
+pub(crate) const MSG_ROLE_UNBOUND: &str =
+    "row-level security policies for named roles require a bound role";
 
 thread_local! {
     /// 現在の文の実行区間に束縛された `row_security`（`true` = on）。スコープが無い経路（NoSQL・内部
     /// 書き込み等）は既定の on（利用者ポリシーを適用する側。fail-closed）。
     static ROW_SECURITY_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// 現在の文の実行区間に束縛された現在ロール ID（未束縛・スコープ外は `None`）。
+    static POLICY_ROLE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// セッションの `row_security` を文の実行区間へ束縛する RAII（`core.rs` のセッション入口が
@@ -25,19 +38,101 @@ thread_local! {
 /// `SessionState` を持たないため、この束縛経由で [`decide`] へ実行時の値を渡す。
 pub(crate) struct RowSecurityScope {
     prev: bool,
+    prev_role: Option<u64>,
 }
 
 impl RowSecurityScope {
-    pub(crate) fn enter(on: bool) -> Self {
+    /// `role` はセッションの現在ロール ID（`TO <ロール>` の適用判定に使う。未束縛は `None`）。
+    pub(crate) fn enter(on: bool, role: Option<u64>) -> Self {
         let prev = ROW_SECURITY_ON.with(|c| c.replace(on));
-        Self { prev }
+        let prev_role = POLICY_ROLE.with(|c| c.replace(role));
+        Self { prev, prev_role }
     }
 }
 
 impl Drop for RowSecurityScope {
     fn drop(&mut self) {
         ROW_SECURITY_ON.with(|c| c.set(self.prev));
+        POLICY_ROLE.with(|c| c.set(self.prev_role));
     }
+}
+
+/// 現在スレッドに束縛された現在ロール ID（スコープが無ければ `None`）。
+pub(crate) fn current_policy_role() -> Option<u64> {
+    POLICY_ROLE.with(std::cell::Cell::get)
+}
+
+/// [`retain_applicable`] の拒否理由。呼び出し元が各経路のエラー型へ写す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotApplicable {
+    /// ロール未束縛で、該当するコマンドに名前付きロール宛の定義がある（`0A000`）。
+    RoleUnbound,
+    /// ロールの解決・探索に失敗した（保存 ID の不在・探索の上限・破損。`XX000`）。
+    Unresolvable,
+}
+
+/// `defs` から、ロール `role` に効く定義だけを残す（単一の判定点。読み取り・書き込み・カーソルの指紋が共有する）。
+///
+/// - 前提: `commands` は文が評価する層。該当しない定義（`FOR` が別）は判定せずそのまま残す（後段が除く）。
+/// - 適用: `PUBLIC` 宛は常に、名前付きは `role` から `INHERIT` の辺で到達できるロールに含まれるとき。
+/// - エラー: 該当定義に名前付きがあり `role` が未束縛なら `RoleUnbound`。それ以外の失敗は `Unresolvable`。
+///   どちらも文を拒否し、ロールを黙って落として適用範囲を変えない。
+pub(crate) fn retain_applicable_for<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    role: Option<u64>,
+    defs: Vec<PolicyDef>,
+    commands: &[PolicyCommand],
+) -> Result<Vec<PolicyDef>, NotApplicable> {
+    let relevant = |d: &PolicyDef| d.command == PolicyCommand::All || commands.contains(&d.command);
+    if !defs.iter().any(|d| relevant(d) && names_roles(&d.roles)) {
+        return Ok(defs);
+    }
+    let Some(role) = role.filter(|r| *r != 0) else {
+        return Err(NotApplicable::RoleUnbound);
+    };
+    let mut named: Vec<u64> = defs
+        .iter()
+        .filter(|d| relevant(d))
+        .flat_map(|d| d.roles.iter())
+        .filter_map(|r| match r {
+            PolicyRole::Role(id) => Some(*id),
+            PolicyRole::Public => None,
+        })
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    // 保存 ID が実在しない定義は黙って落とさない（RESTRICTIVE が消えて広がるのを防ぐ）。
+    let exists =
+        roles_exist_by_ids_in_txn(src, tenant, &named).map_err(|_| NotApplicable::Unresolvable)?;
+    if exists.iter().any(|e| !e) {
+        return Err(NotApplicable::Unresolvable);
+    }
+    let reach: Vec<u64> = effective_roles_in_txn(src, tenant, role, Mode::Inherit)
+        .map_err(|_| NotApplicable::Unresolvable)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    Ok(defs
+        .into_iter()
+        .filter(|d| {
+            !relevant(d)
+                || d.roles.iter().any(|r| match r {
+                    PolicyRole::Public => true,
+                    PolicyRole::Role(id) => reach.contains(id),
+                })
+        })
+        .collect())
+}
+
+/// [`retain_applicable_for`] を文の実行区間に束縛された現在ロールで呼ぶ（スコープ外は未束縛）。
+pub(crate) fn retain_applicable<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    defs: Vec<PolicyDef>,
+    commands: &[PolicyCommand],
+) -> Result<Vec<PolicyDef>, NotApplicable> {
+    retain_applicable_for(src, tenant, current_policy_role(), defs, commands)
 }
 
 /// 現在スレッドに束縛された `row_security`（スコープが無ければ on）。
@@ -178,14 +273,68 @@ mod scope_tests {
     fn scope_nests_and_restores() {
         assert!(current_row_security());
         {
-            let _a = RowSecurityScope::enter(false);
+            let _a = RowSecurityScope::enter(false, Some(7));
             assert!(!current_row_security());
+            assert_eq!(current_policy_role(), Some(7));
             {
-                let _b = RowSecurityScope::enter(true);
+                let _b = RowSecurityScope::enter(true, None);
                 assert!(current_row_security());
+                assert_eq!(current_policy_role(), None);
             }
             assert!(!current_row_security());
+            assert_eq!(current_policy_role(), Some(7));
         }
         assert!(current_row_security());
+        assert_eq!(current_policy_role(), None);
+    }
+}
+
+#[cfg(test)]
+mod retain_tests {
+    use super::*;
+    use redb::ReadableDatabase;
+
+    fn def(roles: Vec<PolicyRole>, command: PolicyCommand) -> PolicyDef {
+        PolicyDef {
+            id: 1,
+            name: "p".to_string(),
+            permissive: true,
+            command,
+            roles,
+            using_sql: None,
+            check_sql: None,
+            referenced_columns: Vec::new(),
+        }
+    }
+
+    /// 未束縛・保存 ID の不在は拒否し、`PUBLIC` だけ・別コマンドの名前付きは判定せずに通す（fail-closed）。
+    #[test]
+    fn unbound_and_dangling_ids_are_rejected() {
+        let path = crate::test_util::temp_db::unique_db_path("pol_retain");
+        let _g = crate::test_util::temp_db::CleanupGuard(path.clone());
+        let s = crate::storage::Storage::open(&path).expect("open");
+        let rt = s.db().begin_read().expect("read");
+        let named = vec![def(vec![PolicyRole::Role(99)], PolicyCommand::All)];
+        let sel = [PolicyCommand::Select];
+        let run = |role, defs: Vec<PolicyDef>| retain_applicable_for(&rt, "t1", role, defs, &sel);
+        assert_eq!(
+            run(None, named.clone()).unwrap_err(),
+            NotApplicable::RoleUnbound
+        );
+        assert_eq!(
+            run(Some(0), named.clone()).unwrap_err(),
+            NotApplicable::RoleUnbound
+        );
+        assert_eq!(
+            run(Some(1), named).unwrap_err(),
+            NotApplicable::Unresolvable
+        );
+        let public = vec![def(vec![PolicyRole::Public], PolicyCommand::All)];
+        assert_eq!(run(None, public.clone()).expect("public"), public);
+        let other_cmd = vec![def(vec![PolicyRole::Role(99)], PolicyCommand::Insert)];
+        assert_eq!(
+            run(None, other_cmd.clone()).expect("insert only"),
+            other_cmd
+        );
     }
 }

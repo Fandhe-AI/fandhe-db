@@ -242,11 +242,12 @@ fn per_table_limit_is_enforced_and_ids_are_not_reused() {
     let s = Storage::open(&path).expect("open");
     setup(&s, "docs");
     let mk = |name: &str| {
-        s.create_policy_inner::<CatalogError, _>(
+        s.create_policy_inner::<CatalogError, _, _>(
             None,
             "t1",
             "docs",
             &pdef(name),
+            |_| Ok(vec![PolicyRole::Public]),
             |_| Ok(exprs()),
             2,
         )
@@ -256,7 +257,15 @@ fn per_table_limit_is_enforced_and_ids_are_not_reused() {
     assert!(matches!(mk("a3"), Err(CatalogError::ViewLimitExceeded(_))));
     // 他テナントは別枠。
     assert!(s
-        .create_policy_inner::<CatalogError, _>(None, "t2", "docs", &pdef("a1"), |_| Ok(exprs()), 2)
+        .create_policy_inner::<CatalogError, _, _>(
+            None,
+            "t2",
+            "docs",
+            &pdef("a1"),
+            |_| Ok(vec![PolicyRole::Public]),
+            |_| Ok(exprs()),
+            2
+        )
         .is_ok());
     assert!(s.drop_policy("t1", "docs", "a1").expect("drop"));
     // 削除しても ID は再利用されない。
@@ -351,4 +360,101 @@ fn lazy_table_creation_leaves_existing_layout_untouched() {
         .expect("list")
         .any(|h| h.name() == "policies" || h.name() == "policy_id_counter");
     assert!(!has_policy_table);
+}
+
+#[test]
+fn named_role_blob_roundtrips_and_stays_compatible() {
+    let mut d = full_def("pol", 3);
+    d.roles = vec![PolicyRole::Role(5), PolicyRole::Role(9)];
+    let bytes = encode_policy_def(&d).expect("encode");
+    assert_eq!(decode_policy_def("pol", &bytes).expect("decode"), d);
+    // 件数 + (タグ 1 + u64 ID) x 2。PUBLIC だけの既存 blob の形（タグ 0）は変わらない。
+    let tail = [
+        2u8, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert!(bytes.windows(tail.len()).any(|w| w == tail));
+}
+
+#[test]
+fn invalid_role_lists_are_rejected_on_encode_and_decode() {
+    let bad: [Vec<PolicyRole>; 4] = [
+        vec![PolicyRole::Role(0)],
+        vec![PolicyRole::Role(2), PolicyRole::Role(2)],
+        vec![PolicyRole::Public, PolicyRole::Role(2)],
+        (1..=17).map(PolicyRole::Role).collect(),
+    ];
+    for roles in bad {
+        let mut d = pdef("p");
+        d.id = 1;
+        d.roles = roles;
+        assert!(encode_policy_def(&d).is_err(), "{:?}", d.roles);
+    }
+    // 復号側: 未知タグ・ID 切断・ID 0・重複・件数超過は固定文言の CorruptSchema。
+    let mut ok = pdef("p");
+    ok.id = 1;
+    ok.roles = vec![PolicyRole::Role(2)];
+    let good = encode_policy_def(&ok).expect("encode");
+    let pos = good
+        .windows(5)
+        .position(|w| w == [1, 0, 0, 0, 1])
+        .expect("roles header");
+    let tag_at = pos + 4;
+    let with = |f: &dyn Fn(&mut Vec<u8>)| {
+        let mut b = good.clone();
+        f(&mut b);
+        decode_policy_def("p", &b)
+    };
+    let corrupt = |r: Result<PolicyDef>| matches!(r, Err(CatalogError::CorruptSchema(m)) if m == "invalid policy catalog entry");
+    assert!(corrupt(with(&|b| b[tag_at] = 2)));
+    assert!(corrupt(with(&|b| b[tag_at + 1] = 0)));
+    assert!(corrupt(with(&|b| b.truncate(tag_at + 4))));
+    assert!(corrupt(with(&|b| {
+        b[pos..pos + 4].copy_from_slice(&17u32.to_le_bytes());
+    })));
+    // 同じ ID の重複（件数 2・同じ 9 バイトを 2 回）。
+    assert!(corrupt(with(&|b| {
+        b[pos..pos + 4].copy_from_slice(&2u32.to_le_bytes());
+        let elem = b[tag_at..tag_at + 9].to_vec();
+        for (i, byte) in elem.iter().enumerate() {
+            b.insert(tag_at + 9 + i, *byte);
+        }
+    })));
+    // PUBLIC と名前付きの混在。
+    assert!(corrupt(with(&|b| {
+        b[pos..pos + 4].copy_from_slice(&2u32.to_le_bytes());
+        b.insert(tag_at, 0);
+    })));
+}
+
+#[test]
+fn role_resolution_runs_before_any_side_effect() {
+    let (path, _g) = tmp_path("pol_role_resolve");
+    let s = Storage::open(&path).expect("open");
+    setup(&s, "docs");
+    let failing = s.create_policy_in::<CatalogError, _, _>(
+        None,
+        "t1",
+        "docs",
+        &pdef("p"),
+        |_| Err(CatalogError::Invalid("role does not exist".to_string())),
+        |_| Ok(exprs()),
+    );
+    assert!(failing.is_err());
+    assert!(s.list_policies("t1", "docs").expect("list").is_empty());
+    // 失敗した作成は ID を消費しない。
+    assert_eq!(create(&s, "t1", "docs", &pdef("q")).expect("create"), 1);
+}
+
+#[test]
+fn role_dependency_scan_is_tenant_scoped() {
+    let (path, _g) = tmp_path("pol_role_dep");
+    let s = Storage::open(&path).expect("open");
+    setup(&s, "docs");
+    let mut d = pdef("p");
+    d.roles = vec![PolicyRole::Role(7)];
+    create(&s, "t1", "docs", &d).expect("create");
+    let rt = s.db().begin_read().expect("read");
+    assert!(policies_reference_role_in_txn(&rt, "t1", 7).expect("t1"));
+    assert!(!policies_reference_role_in_txn(&rt, "t1", 8).expect("other id"));
+    assert!(!policies_reference_role_in_txn(&rt, "t2", 7).expect("other tenant"));
 }

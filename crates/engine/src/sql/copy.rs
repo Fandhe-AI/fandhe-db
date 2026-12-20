@@ -911,6 +911,8 @@ pub struct CopyInSession {
     /// [`CopyInBatch`] へ引き継いで検査点の直前に復元する（失われると既定の on になり、
     /// `off` のセッションが拒否されるはずの書き込みを通してしまう）。
     row_security: bool,
+    /// COPY 開始時点の現在ロール ID（`TO <ロール>` の適用判定。`row_security` と同じ理由で引き継ぐ）。
+    policy_role: Option<u64>,
     /// CopyDone 後の commit 時に INSERT 権限を再判定するための値（SQL-40・Issue #1969）。COPY は begin と
     /// commit の間が長い（wire I/O 待ち）ため、その間の REVOKE を commit で検出する。束縛済みかつ運用者
     /// 権限なしの主体だけ `Some`（それ以外は従来と同一）。
@@ -1179,6 +1181,7 @@ impl CopyInSession {
             temp: None,
             // 呼び出し元（`EngineCore::begin_copy*`）が `RowSecurityScope` を束縛した区間で作る。
             row_security: crate::sql::policy_applicability::current_row_security(),
+            policy_role: crate::sql::policy_applicability::current_policy_role(),
             privilege_recheck: None,
             sequence_acl_role: None,
         })
@@ -1316,6 +1319,7 @@ impl CopyInSession {
             mut sink,
             temp,
             row_security,
+            policy_role,
             privilege_recheck,
             sequence_acl_role,
             ..
@@ -1342,6 +1346,7 @@ impl CopyInSession {
             clock: sink.clock,
             temp,
             row_security,
+            policy_role,
             privilege_recheck,
             deadline: sink.deadline,
             sequence_acl_role,
@@ -1366,6 +1371,8 @@ pub struct CopyInBatch {
     pub(crate) temp: Option<crate::sql::temp_rows::TempCopyTarget>,
     /// COPY 開始時のセッションの `row_security`（[`CopyInSession`] から引き継ぐ。RLS-13・Issue #2278）。
     pub(crate) row_security: bool,
+    /// COPY 開始時の現在ロール ID（[`CopyInSession`] から引き継ぐ。Issue #4371）。
+    pub(crate) policy_role: Option<u64>,
     /// commit 時の権限再判定値（[`CopyInSession`] から引き継ぐ。Issue #1969）。
     pub(crate) privilege_recheck:
         Option<crate::sql::privilege_gate::write::RelationPrivilegeRecheck>,

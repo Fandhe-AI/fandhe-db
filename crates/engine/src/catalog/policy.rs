@@ -50,8 +50,8 @@ pub(crate) const MAX_POLICIES_PER_TABLE: usize = 64;
 /// USING／WITH CHECK の正規化テキストの最大バイト数。
 pub(crate) const MAX_POLICY_EXPR_BYTES: usize = 4096;
 
-/// `TO` に書けるロールの最大件数（現状は `PUBLIC` のみ受理。保存形式の上限）。
-const MAX_POLICY_ROLES: usize = 16;
+/// `TO` に書けるロールの最大件数（構文段と保存形式で共通の上限）。
+pub(crate) const MAX_POLICY_ROLES: usize = 16;
 
 /// 識別子 1 つの最大バイト数（列名）。
 const MAX_NAME_FIELD_BYTES: usize = 128;
@@ -111,26 +111,37 @@ impl PolicyCommand {
     }
 }
 
-/// `TO` 句の対象。名前付きロールはロール機構（後続 Issue）が入るまで受理しない（存在を確かめられない名前を
-/// 保存すると fail-open になるため）。
+/// `TO` 句の対象（解決済み）。名前付きロールは内部 ID で持ち、改名に追随する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PolicyRole {
     Public,
+    /// 同じテナントの実在するロールの内部 ID（0 は不正）。
+    Role(u64),
 }
 
 impl PolicyRole {
-    fn tag(self) -> u8 {
+    fn push(self, out: &mut Vec<u8>) {
         match self {
-            Self::Public => 0,
+            Self::Public => out.push(0),
+            Self::Role(id) => {
+                out.push(1);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
         }
     }
 
-    fn from_tag(tag: u8) -> Result<Self> {
-        match tag {
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        match r.u8()? {
             0 => Ok(Self::Public),
+            1 => Ok(Self::Role(r.u64()?)),
             _ => Err(corrupt()),
         }
     }
+}
+
+/// 定義の `TO` が名前付きロールを 1 つでも含むか。
+pub(crate) fn names_roles(roles: &[PolicyRole]) -> bool {
+    roles.iter().any(|r| matches!(r, PolicyRole::Role(_)))
 }
 
 /// ポリシー定義 1 件（対象表は格納キーの成分で、本構造体には持たない）。
@@ -176,12 +187,26 @@ fn validate_scope(scope: &str) -> Result<()> {
     Ok(())
 }
 
+/// `TO` の形状（件数上限・ID 0・重複・`PUBLIC` と名前付きの混在を拒否する）。
+fn validate_roles(roles: &[PolicyRole]) -> Result<()> {
+    if roles.len() > MAX_POLICY_ROLES {
+        return Err(invalid("too many policy roles"));
+    }
+    for (i, r) in roles.iter().enumerate() {
+        if matches!(r, PolicyRole::Role(0)) || roles.iter().take(i).any(|p| p == r) {
+            return Err(invalid("invalid policy roles"));
+        }
+    }
+    if roles.contains(&PolicyRole::Public) && roles.len() != 1 {
+        return Err(invalid("invalid policy roles"));
+    }
+    Ok(())
+}
+
 /// 形状の検証（encode の前段と decode の後段で共有する。ID 以外のすべて）。
 fn validate_shape(def: &PolicyDef) -> Result<()> {
     validate_identifier(&def.name)?;
-    if def.roles.len() > MAX_POLICY_ROLES {
-        return Err(invalid("too many policy roles"));
-    }
+    validate_roles(&def.roles)?;
     for (expr, allowed) in [
         (&def.using_sql, def.command.allows_using()),
         (&def.check_sql, def.command.allows_check()),
@@ -228,7 +253,7 @@ fn push_opt(out: &mut Vec<u8>, s: &Option<String>) -> Result<()> {
 }
 
 /// 定義を blob へ符号化する（版 1。整数はリトルエンディアン、文字列は `u32` 長 + UTF-8）。
-/// 並び: `version / id / owner(予約) / permissive / command / roles(件数+タグ) / using / check / columns`。
+/// 並び: `version / id / owner(予約) / permissive / command / roles(件数+要素。`PUBLIC` はタグ 0、ロールはタグ 1 + `u64` ID) / using / check / columns`。
 pub(crate) fn encode_policy_def(def: &PolicyDef) -> Result<Vec<u8>> {
     validate_shape(def)?;
     let mut out = vec![POLICY_DEF_VERSION];
@@ -239,7 +264,7 @@ pub(crate) fn encode_policy_def(def: &PolicyDef) -> Result<Vec<u8>> {
     let nroles = u32::try_from(def.roles.len()).map_err(|_| invalid("too many policy roles"))?;
     out.extend_from_slice(&nroles.to_le_bytes());
     for r in &def.roles {
-        out.push(r.tag());
+        r.push(&mut out);
     }
     push_opt(&mut out, &def.using_sql)?;
     push_opt(&mut out, &def.check_sql)?;
@@ -328,7 +353,7 @@ pub(crate) fn decode_policy_def(name: &str, bytes: &[u8]) -> Result<PolicyDef> {
     let nroles = r.count(MAX_POLICY_ROLES)?;
     let mut roles = Vec::with_capacity(nroles);
     for _ in 0..nroles {
-        roles.push(PolicyRole::from_tag(r.u8()?)?);
+        roles.push(PolicyRole::read(&mut r)?);
     }
     let using_sql = r.opt_string(MAX_POLICY_EXPR_BYTES)?;
     let check_sql = r.opt_string(MAX_POLICY_EXPR_BYTES)?;
@@ -570,6 +595,35 @@ pub(crate) fn policies_referencing_column_in_txn<R: ReadSource>(
     Ok(false)
 }
 
+/// `scope` のいずれかのポリシーが `TO` でロール `role_id` を指しているか（`DROP ROLE` の依存検査）。全件を走査し、
+/// 他テナントの行は復号しない。自テナントの破損行は `Err`（fail-closed）。
+pub(crate) fn policies_reference_role_in_txn<R: ReadSource>(
+    src: &R,
+    scope: &str,
+    role_id: u64,
+) -> Result<bool> {
+    validate_scope(scope)?;
+    let table = match src.open_table(POLICIES_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in table.iter()? {
+        let (k, v) = entry?;
+        let (_, s, name) = k.value();
+        if s != scope {
+            continue;
+        }
+        if decode_policy_def(name, v.value())?
+            .roles
+            .contains(&PolicyRole::Role(role_id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// 対象表の前提検査（SCHEMA の現存 → 種別 → 表の存在）。ビュー・索引・SEQUENCE・マテリアライズドビューは
 /// `WrongObjectKind`、表が無ければ `TableNotFound`。すべて commit 前に返るため副作用ゼロ。
 fn require_policy_target_in_txn(
@@ -623,38 +677,52 @@ impl Storage {
         E: From<CatalogError>,
         B: FnOnce(&TableSchema) -> std::result::Result<PolicyExprs, E>,
     {
-        self.create_policy_in(None, scope, table_key, def, bind)
+        let roles = def.roles.clone();
+        self.create_policy_in(None, scope, table_key, def, |_| Ok(roles), bind)
     }
 
     /// [`Self::create_policy`] の書き込み先を選べる版。`target` が `Some` なら Tx の共有 write txn の上で実行し、
     /// commit しない（明示 Tx の DDL。SQL-80・Issue #3316）。
-    pub(crate) fn create_policy_in<E, B>(
+    pub(crate) fn create_policy_in<E, R, B>(
         &self,
         target: Option<&redb::WriteTransaction>,
         scope: &str,
         table_key: &str,
         def: &PolicyDef,
+        resolve_roles: R,
         bind: B,
     ) -> std::result::Result<u64, E>
     where
         E: From<CatalogError>,
+        R: FnOnce(&redb::WriteTransaction) -> std::result::Result<Vec<PolicyRole>, E>,
         B: FnOnce(&TableSchema) -> std::result::Result<PolicyExprs, E>,
     {
-        self.create_policy_inner(target, scope, table_key, def, bind, MAX_POLICIES_PER_TABLE)
+        self.create_policy_inner(
+            target,
+            scope,
+            table_key,
+            def,
+            resolve_roles,
+            bind,
+            MAX_POLICIES_PER_TABLE,
+        )
     }
 
     /// [`Self::create_policy`] の本体。件数上限を引数にし、テストが小さい上限を注入できるようにする。
-    fn create_policy_inner<E, B>(
+    #[allow(clippy::too_many_arguments)] // 件数上限の注入（テスト用）が引数を 1 つ増やす。
+    fn create_policy_inner<E, R, B>(
         &self,
         target: Option<&redb::WriteTransaction>,
         scope: &str,
         table_key: &str,
         def: &PolicyDef,
+        resolve_roles: R,
         bind: B,
         max_policies: usize,
     ) -> std::result::Result<u64, E>
     where
         E: From<CatalogError>,
+        R: FnOnce(&redb::WriteTransaction) -> std::result::Result<Vec<PolicyRole>, E>,
         B: FnOnce(&TableSchema) -> std::result::Result<PolicyExprs, E>,
     {
         validate_scope(scope)?;
@@ -664,8 +732,12 @@ impl Storage {
         stored.using_sql = None;
         stored.check_sql = None;
         stored.referenced_columns = Vec::new();
+        stored.roles = vec![PolicyRole::Public];
         validate_shape(&stored)?;
         self.run_catalog_write(target, |write_txn| {
+            // `TO` の解決は表・式より前（PostgreSQL と同じ判定順）。同じ write txn で行い TOCTOU を作らない。
+            stored.roles = resolve_roles(write_txn)?;
+            validate_roles(&stored.roles)?;
             require_policy_target_in_txn(write_txn, scope, table_key)?;
             let schema = require_table_schema_write_any_identity(write_txn, table_key)?;
             let exprs = bind(&schema)?;
@@ -720,26 +792,30 @@ impl Storage {
         E: From<CatalogError>,
         M: FnOnce(&TableSchema, &PolicyDef) -> std::result::Result<PolicyDef, E>,
     {
-        self.alter_policy_in(None, scope, table_key, name, modify)
+        self.alter_policy_in(None, scope, table_key, name, |_| Ok(None), modify)
     }
 
     /// [`Self::alter_policy`] の書き込み先を選べる版（`target` の扱いは [`Self::create_policy_in`] と同じ）。
-    pub(crate) fn alter_policy_in<E, M>(
+    pub(crate) fn alter_policy_in<E, R, M>(
         &self,
         target: Option<&redb::WriteTransaction>,
         scope: &str,
         table_key: &str,
         name: &str,
+        resolve_roles: R,
         modify: M,
     ) -> std::result::Result<(), E>
     where
         E: From<CatalogError>,
+        R: FnOnce(&redb::WriteTransaction) -> std::result::Result<Option<Vec<PolicyRole>>, E>,
         M: FnOnce(&TableSchema, &PolicyDef) -> std::result::Result<PolicyDef, E>,
     {
         validate_scope(scope)?;
         validate_relation_key(table_key)?;
         validate_identifier(name)?;
         self.run_catalog_write(target, |write_txn| {
+            // `TO` を指定したときだけ解決する（表・既存の取得より前。`create_policy_in` と同じ順）。
+            let new_roles = resolve_roles(write_txn)?;
             require_policy_target_in_txn(write_txn, scope, table_key)?;
             let Some(current) = get_in_txn(write_txn, table_key, scope, name)? else {
                 return Err(invalid(POLICY_NOT_FOUND_MESSAGE).into());
@@ -748,6 +824,9 @@ impl Storage {
             let mut next = modify(&schema, &current)?;
             next.id = current.id;
             next.name = current.name.clone();
+            if let Some(roles) = new_roles {
+                next.roles = roles;
+            }
             let blob = encode_policy_def(&next)?;
             {
                 let mut table = write_txn

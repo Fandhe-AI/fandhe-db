@@ -206,6 +206,7 @@ impl EngineCore {
                     &self.storage,
                     Some(write_txn),
                     tenant,
+                    session,
                     stmt,
                 )?;
                 Ok(SqlOutcome::CreatePolicy(outcome))
@@ -225,6 +226,7 @@ impl EngineCore {
                     &self.storage,
                     Some(write_txn),
                     tenant,
+                    session,
                     stmt,
                 )?;
                 Ok(SqlOutcome::AlterPolicy(outcome))

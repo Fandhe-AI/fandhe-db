@@ -220,8 +220,9 @@
 
 ## 対象ロール・BYPASSRLS・row_security（#2278）
 
-実装は段階を分けた。本節は **段 1（ロール DDL・ロールカタログに依存しない機構）** の確定事項で、段 2（`TO` の名前付きロール、
-メンバーシップの継承、ロール属性 `BYPASSRLS`）は #1961（ロールのカタログ）と #2277（WITH CHECK の判定点）のマージ後に行う。
+実装は段階を分けた。本節は **段 1（ロール DDL・ロールカタログに依存しない機構）** の確定事項。段 2 のうち `TO` の名前付きロール・
+メンバーシップの継承・`DROP ROLE` の依存は #4371 で実装した（次の「`TO` の名前付きロール（#4371）」節）。ロール属性 `BYPASSRLS` と所有者による除外は
+未実装で、判定点では引き続き false 固定（所有者表 #2236 の結線は別 Issue）。
 
 ### 判定点（段 1）
 
@@ -269,6 +270,66 @@
 - 段 2: ロール属性 `BYPASSRLS`、実効ロール集合（INHERIT 真の付与のみ・循環と上限）、`PolicyRole` へのロール ID 保存（再利用されない ID）、
   `TO` 句の名前解決（不在と他テナントは同一の `42704`）、ポリシー選択への反映、`BYPASSRLS` 付与規則
 
+
+## `TO` の名前付きロール（#4371）
+
+#2278 は段 1（判定点 `decide`・`row_security`）だけで close された。名前解決・ポリシー選択への反映・`DROP ROLE` の依存は #4371 が担う。
+
+### 仕様
+
+- **構文段**（`sql/allowlist/policy.rs`）: `TO` は未解決の `PolicyRoleSpec`（`PUBLIC`・名前・`CURRENT_USER`／`CURRENT_ROLE`・`SESSION_USER`）で返す。
+  カタログは読まない。`TO NONE` は `42939`、修飾名は `42601`、17 件目以降は読み進めずに `54000`。重複は除く
+- **解決**（`sql/policy_ddl.rs`）: ポリシーの書き込みと同じ write txn の中で、表・式の検査より前に解決する（PG 17 と同じ順）。
+  不在の名前と他テナントにだけ在る名前は同じ `42704`（文言は利用者が書いた名前だけ）。`CURRENT_USER` 系は束縛中のロール ID で、
+  未束縛は `42501`。`PUBLIC` を含む指定は `PUBLIC` だけを保存する。拒否は採番・行・世代・台帳より前に返る（明示 Tx の共有 txn でも痕跡なし）
+- **保存**（`catalog/policy.rs`）: blob の `roles` はタグ 0（`PUBLIC`）かタグ 1 + `u64` のロール ID。版は 1 のまま（既存の blob はそのまま読める）。
+  ID 0・重複・`PUBLIC` との混在・未知タグ・切断・件数超過は固定文言の `CorruptSchema`。改名は ID を指すので追随する
+- **適用**（`sql/policy_applicability.rs`）: `retain_applicable` が、読み取り（`row_policy`）・書き込み（`policy_eval`）・カーソルの指紋
+  （`cursor_recheck`）の 3 点で定義の選択前に呼ばれる単一の判定。現在ロールから `INHERIT` の辺で到達できるロール
+  （`catalog::role::graph::effective_roles_in_txn`）に含まれる名前付き定義だけを残す。現在ロールは `RowSecurityScope` が文の区間へ束縛する
+  （COPY は開始時の値をバッチが運ぶ）。未束縛のセッションで、その文の層に名前付きロール宛の定義があれば固定文言の `0A000`
+  （読み取りは `SqlSurfaceError`、書き込みは `TenantWriteError::PolicyRoleUnbound`）。「どれにも一致しない」とすると RESTRICTIVE が外れ、
+  「全部に一致する」とすると PERMISSIVE が広がるため、どちらも採らない。保存 ID の不在・探索の上限・破損は `XX000` で文を拒否する
+- **`DROP ROLE`**: `role_has_dependents_in_txn` が `policies_reference_role_in_txn`（全件走査・他テナントは復号しない）を見て `2BP01`。
+  応答にポリシー名・表名を含めない。
+- **DDL 出力**: `TO "<名前>"` を ID から引いて出す。引けなければ `PUBLIC` へ置き換えずダンプ全体を失敗させる
+
+### PG 17 との照合
+
+`postgres:17` の使い捨てコンテナ（非所有者・`NOBYPASSRLS` のロール、`SET ROLE` で主体を切り替え）で次を実行し、結果を照合した。
+
+| 形 | PG 17 の結果 | 本実装 |
+| -- | ------------ | ------ |
+| `CREATE POLICY p ON t TO r` ／ `TO r1, r2` | 受理。`pg_policy.polroles` はロール ID の配列 | 同じ（ID で保存） |
+| `TO r, r`（重複） | 受理し 2 件保存 | 受理し 1 件に畳む（適用結果は同じ。意図的な差） |
+| `TO PUBLIC, r` | WARNING（`22023`）を出し `PUBLIC` だけ保存 | `PUBLIC` だけ保存（WARNING は出さない。差） |
+| `TO CURRENT_USER` ／ `CURRENT_ROLE` ／ `SESSION_USER` | 作成時のロール ID で保存。後の `SET ROLE` で変わらない（所有者でないと `42501`） | 同じ（束縛中の現在ロール／セッションのロール。未束縛は `42501`） |
+| `TO none` | `42939` | `42939` |
+| `TO pg_monitor`（`pg_` 接頭辞） | 実在すれば受理 | 実在しなければ `42704`（`pg_` ロールは作れない） |
+| 不在のロール ／ 修飾名 | `42704` ／ `42601` | 同じ |
+| 不在のロールと不在の表 | ロールの `42704` が先 | 同じ（解決を表より前に行う） |
+| `ALTER POLICY p ON t TO r` ／ 不在 | 受理 ／ `42704` | 同じ |
+| `DROP ROLE r`（ポリシーが `TO r`） | `2BP01`。`DROP POLICY` の後は成功 | 同じ |
+| `ALTER ROLE r RENAME TO r2` | `pg_policy` は新しい名前を指す | 同じ（ID 保存） |
+| 本人・`INHERIT` 付与の継承・2 段の継承 | ポリシーが効く | 同じ |
+| `NOINHERIT` の付与（`INHERIT FALSE`） | `SET ROLE` の前は効かず、後は効く（`SET TRUE` の付与でも同じ） | 同じ |
+| RESTRICTIVE だけの対象ロール | 0 行（PERMISSIVE が無い） | 同じ。PERMISSIVE を足すと合成される |
+| `FOR INSERT` の `WITH CHECK` | 対象ロールは違反で `42501`、対象外のロールは PERMISSIVE が無く `42501` | 同じ |
+
+実行した SQL（要点）: `CREATE ROLE g1; CREATE ROLE m1 IN ROLE g1; CREATE ROLE n1; GRANT g1 TO n1 WITH INHERIT FALSE;`、
+`CREATE POLICY pp ON t TO g1 USING (id <= 2); CREATE POLICY pr ON t AS RESTRICTIVE TO ot USING (id >= 2);`、
+`ALTER TABLE t ENABLE ROW LEVEL SECURITY;`、各ロールで `SET ROLE x; SELECT ...`。結果は上の表のとおり。結合テストは
+`crates/engine/tests/table_rls/rls13_policy_named_roles.rs`。
+
+### 意図的な差・対象外
+
+- `TO` の上限は 16 件（`54000`）。PG 17 にこの上限は無い（保存形式と untrusted 入力の確保量を縛るため）
+- 重複の畳み込み・`PUBLIC` 混在時の WARNING を出さないこと・`pg_` 接頭辞のロールが作れないこと（上の表）
+- `BYPASSRLS` と所有者（`is_owner`）による除外は従来どおり false 固定。非所有者・`NOBYPASSRLS` のロールでだけ PG 17 と一致する
+- 名前付きロール宛のポリシーがある表を、ロール未束縛のセッションが読み書きすると `0A000`（PG 17 に未束縛の概念が無い）
+- 未結線: DDL の後の `SET ROLE`、ロールとポリシーの印が混ざった Tx の後続文（`explicit-transaction.md`）、`DROP OWNED`／`REASSIGN OWNED`
+  によるポリシーの `TO` の掃除（固定文言の `0A000`）
+
 ## sub-issue への申し送りと未決事項
 
 | Issue | 本書で担当する節・判断 |
@@ -308,7 +369,7 @@ Issue #2276・#2277 の担当のため、本節の導入後も行の可視性は
 | 項目 | 内容 |
 | ---- | ---- |
 | 所有者の判定 | ロール・所有者は未実装のため、既存の DDL 権限ゲート `require_ddl_permission`（`42501`）で代替する。権限ゲートはカタログ照会より前に置き、対象の有無を問わず同じ応答にする（[privilege-check-paths.md](privilege-check-paths.md)）。blob には予約バイトだけを置き、判定は持たない |
-| `TO` 句 | `PUBLIC`（既定）だけを受理する。名前付きロール・`CURRENT_USER`・`SESSION_USER` は #2278 が入るまで `0A000`（存在を確かめられない名前を保存すると fail-open になるため） |
+| `TO` 句 | `PUBLIC`（既定）・名前付きロール・`CURRENT_USER`／`CURRENT_ROLE`・`SESSION_USER`（#4371。解決と適用は次の節）。存在を確かめられない名前は保存しない（fail-open になるため） |
 | 式の受理範囲 | `CHECK` 本体と同じ文法・`WHERE` と同じ束縛。存在しない列は `42703`、真偽値でない式（非真偽値列・リテラル・算術）は `42804`、`tenant_id`・`visibility`・`visible()` は `42601`。決定性（`42P17`）は要求しない |
 | `FOR` と句 | `SELECT`／`DELETE` の `WITH CHECK` と `INSERT` の `USING` は `42601`。`ALTER POLICY` で既存の `FOR` と矛盾する句を足す形は実行段で同じ `42601` |
 | `ALTER POLICY` | `RENAME TO` は他の句と併用できない（`42601`）。句が 1 つも無い形は PG 17 と同じく受理する（対象の存在だけ確かめる）。指定しない句は保持し、式は同じ txn のスキーマで再束縛して参照列を求め直す |
@@ -345,7 +406,7 @@ RLS-13 のポインタ。読み取り（SELECT）と UPDATE・DELETE の対象�
 1. **所有者の扱い（暫定）**: `RowSecurityState::user_policies_apply(is_owner)` に常に `is_owner = false` を渡す。ENABLE 済みの
    表はすべてのセッションにポリシーが適用され、現時点では FORCE の有無で結果は変わらない。`allow_ddl()` 済みのセッションを
    所有者とみなさない（照合できる範囲が狭まり、PG 17 との比較が成り立たなくなる）。狭める側の判断なので fail-closed。
-   ロールは `TO PUBLIC` だけが受理されるため、ロールによる選別は「全ポリシーが対象」と同じ。#2278 がこの前段へ
+   ロールによる選別（`TO`）は #4371 が `policy_applicability::retain_applicable` で定義の選択前に足した。#2278 がこの前段へ
    `BYPASSRLS`・所有者除外・`row_security` を足す
 2. **ポリシーは文の `WHERE` の AST へ混ぜず、独立した評価段として持つ**: `BoundConjunction` は
    `metadata_filters → expr_filters → or_groups` の順で評価し宣言順の保証がないため、混ぜると利用者の式（CAST・UDF・0 除算）が

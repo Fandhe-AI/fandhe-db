@@ -47,7 +47,9 @@ fn expected_class(e: &TenantWriteError) -> ErrorClass {
         TenantWriteError::TooManyRowsScanned { .. } => ErrorClass::PayloadTooLarge,
         TenantWriteError::TruncateReferencedByForeignKey { .. } => ErrorClass::FeatureNotSupported,
         // Issue #3327（TABLE-50）: 生成列を持つ表への書き込みの暫定拒否は `0A000`。
-        TenantWriteError::GeneratedColumnWriteUnsupported => ErrorClass::FeatureNotSupported,
+        TenantWriteError::GeneratedColumnWriteUnsupported | TenantWriteError::PolicyRoleUnbound => {
+            ErrorClass::FeatureNotSupported
+        }
         TenantWriteError::UniqueViolation => ErrorClass::UniqueViolation,
         TenantWriteError::CheckViolation { .. } => ErrorClass::CheckViolation,
         TenantWriteError::WithCheckOptionViolation => ErrorClass::WithCheckOptionViolation,
@@ -97,6 +99,7 @@ fn tenant_write_error_class_matches_expected_for_constructible_variants() {
             referencing_table: "c".to_string(),
         },
         TenantWriteError::GeneratedColumnWriteUnsupported,
+        TenantWriteError::PolicyRoleUnbound,
         TenantWriteError::UniqueViolation,
         TenantWriteError::ForeignKeyViolation,
         TenantWriteError::ReferentialActionLimitExceeded,

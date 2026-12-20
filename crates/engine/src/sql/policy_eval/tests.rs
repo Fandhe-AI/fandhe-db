@@ -193,7 +193,7 @@ fn user_policies_apply_only_when_enabled() {
         PolicyDecision::Apply
     );
     // row_security = off: 有効な表は拒否、無効な表は影響なし。
-    let _off = RowSecurityScope::enter(false);
+    let _off = RowSecurityScope::enter(false, None);
     assert_eq!(
         user_policies_decision_for_write(enabled),
         PolicyDecision::RejectRowSecurityOff

@@ -11,6 +11,7 @@
 //!   式の評価は `sql::where_tree` の既存評価器を再利用する。
 //! - 合成規則は PostgreSQL 17 と同じ。`(PERMISSIVE の OR) AND RESTRICTIVE の AND`、適用される PERMISSIVE が
 //!   1 件も無ければ全行拒否、式の NULL は偽。式を省略した PERMISSIVE は TRUE の分岐として OR に加わる。
+//! - `TO <ロール>` は `policy_applicability::retain_applicable` が定義の選択前に適用する（現在ロールの継承込み）。
 //! - 所有者の扱いは暫定で、常に「所有者ではない」として適用する（狭める側＝fail-closed）。初期ロールの
 //!   `BYPASSRLS`・所有者除外・`row_security` は #2278 がこの前段へ足す。
 //! - ランキング付き検索（距離順・ハイブリッド）は `sql::exec` の行フック（`on_visible_row`）が RLS 段の
@@ -24,6 +25,7 @@ use crate::policy::PolicyContext;
 use crate::row_codec::ScalarRef;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::expr_program::StackValue;
+use crate::sql::policy_applicability::{retain_applicable, NotApplicable, MSG_ROLE_UNBOUND};
 use crate::sql::where_tree::{BoundConjunction, BoundOrGroup};
 use crate::storage::read_source::ReadSource;
 
@@ -239,6 +241,12 @@ pub(crate) fn resolve_row_policy<R: ReadSource>(
     }
     let defs =
         list_policies_in_source(src, ctx.tenant_id(), table_key).map_err(|_| unresolvable())?;
+    // `TO <ロール>` が現在ロールに効かない定義を除く（#4371）。未束縛で該当すれば文を拒否する。
+    let defs =
+        retain_applicable(src, ctx.tenant_id(), defs, &cmd.layers()).map_err(|e| match e {
+            NotApplicable::RoleUnbound => SqlSurfaceError::feature_not_supported(MSG_ROLE_UNBOUND),
+            NotApplicable::Unresolvable => unresolvable(),
+        })?;
     let mut layers = Vec::new();
     let mut deny_all = false;
     for command in cmd.layers() {

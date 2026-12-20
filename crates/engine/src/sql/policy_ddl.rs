@@ -9,20 +9,21 @@
 //! 同じ本体を実行する。Issue #3316）。表の所有者の判定はロール機構が入るまでこの権限ゲートで代替する。
 //!
 //! 判定順（決定的・fail-closed）: 構文（`allowlist`）→ 権限 → 明示 Tx → カタログの単一 write txn 内で
-//! 対象の種別（ビュー等は `42809`）→ 表の存在（`42P01`）→ 式の束縛（未知列 `42703`・非真偽値 `42804`）→
+//! `TO` の解決（不在のロールは `42704`）→ 対象の種別（ビュー等は `42809`）→ 表の存在（`42P01`）→ 式の束縛（未知列 `42703`・非真偽値 `42804`）→
 //! 同名の既存（`42710`）→ 件数上限（`54000`）。`ALTER`/`DROP` はポリシーの不在を `42704` とする。
 //!
 //! テナント境界（P0）: scope は呼び出し元が渡す検証済みの `tenant_id` だけ。他テナントのポリシーは不在と
 //! 同じ経路・同じ `42704` になる。エラー文言は固定で、内部キー・tenant_id・他テナントの定義を含めない。
 
 use crate::catalog::policy::{
-    PolicyDef, PolicyExprs, POLICY_ALREADY_EXISTS_MESSAGE, POLICY_NOT_FOUND_MESSAGE,
+    PolicyDef, PolicyExprs, PolicyRole, POLICY_ALREADY_EXISTS_MESSAGE, POLICY_NOT_FOUND_MESSAGE,
 };
 use crate::catalog::{CatalogError, TableSchema};
 use crate::sql::allowlist::{
-    AlterPolicyAction, SqlSurfaceError, ValidatedAlterPolicy, ValidatedCreatePolicy,
-    ValidatedDropPolicy, WherePredicate,
+    AlterPolicyAction, PolicyRoleSpec, SqlSurfaceError, ValidatedAlterPolicy,
+    ValidatedCreatePolicy, ValidatedDropPolicy, WherePredicate,
 };
+use crate::sql::mode::SessionState;
 use crate::sql::policy_expr::{
     bind_policy_expr, bind_stored_policy_expr, merge_referenced_columns, BoundPolicyExpr,
 };
@@ -78,14 +79,74 @@ fn bind_opt(
     preds.map(|p| bind_policy_expr(p, schema)).transpose()
 }
 
+/// `TO` の未解決の指定を、同じ write txn のロールカタログで実在するロールの ID へ解決する。
+///
+/// - 前提: `w` は書き込み先の txn。名前は自テナントのカタログだけから引く（他テナントのロールは不在と同じ
+///   `42704`）。`CURRENT_USER` 系はセッションの束縛から取り、未束縛は `42501`。
+/// - 戻り値: `PUBLIC` を含むなら `[Public]` だけ（PostgreSQL と同じ）、そうでなければ重複を除いた ID。
+/// - エラー: 不在は利用者が書いた名前だけを含む `42704`。束縛済み ID の不在は ID を含めない `XX000`。
+fn resolve_roles(
+    w: &redb::WriteTransaction,
+    tenant_id: &str,
+    session: &SessionState,
+    specs: &[PolicyRoleSpec],
+) -> Result<Vec<PolicyRole>, PolicyDdlError> {
+    let mut ids: Vec<u64> = Vec::new();
+    let mut bound: Vec<u64> = Vec::new();
+    let mut public = false;
+    for spec in specs {
+        let id = match spec {
+            PolicyRoleSpec::Public => {
+                public = true;
+                continue;
+            }
+            PolicyRoleSpec::Name(name) => {
+                match crate::catalog::role::get_role_in_txn(w, tenant_id, name)? {
+                    Some(def) => def.id,
+                    None => return Err(SqlSurfaceError::undefined_role(name.clone()).into()),
+                }
+            }
+            PolicyRoleSpec::CurrentRole => {
+                let id = crate::sql::privilege_gate::bound_principal(session)?;
+                bound.push(id);
+                id
+            }
+            PolicyRoleSpec::SessionUser => match session.session_role_id() {
+                Some(id) if id != 0 => {
+                    bound.push(id);
+                    id
+                }
+                _ => return Err(SqlSurfaceError::InsufficientPrivilege.into()),
+            },
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if !bound.is_empty() {
+        let exists = crate::catalog::role::roles_exist_by_ids_in_txn(w, tenant_id, &bound)?;
+        if exists.iter().any(|e| !e) {
+            return Err(SqlSurfaceError::Internal {
+                detail: "policy role could not be resolved".to_string(),
+            }
+            .into());
+        }
+    }
+    if public {
+        return Ok(vec![PolicyRole::Public]);
+    }
+    Ok(ids.into_iter().map(PolicyRole::Role).collect())
+}
+
 /// `CREATE POLICY` を実行する（権限・明示 Tx のゲートは呼び出し元で通過済み）。式の束縛は対象表の
 /// スキーマを読んだ同じ write txn の中で行う。
 pub(crate) fn execute_create_policy(
     storage: &Storage,
     tenant_id: &str,
+    session: &SessionState,
     stmt: &ValidatedCreatePolicy,
 ) -> Result<CreatePolicyOutcome, SqlSurfaceError> {
-    execute_create_policy_in(storage, None, tenant_id, stmt)
+    execute_create_policy_in(storage, None, tenant_id, session, stmt)
 }
 
 /// [`execute_create_policy`] の書き込み先を選べる版（`target` が `Some` なら明示 Tx の共有 write txn。
@@ -94,6 +155,7 @@ pub(crate) fn execute_create_policy_in(
     storage: &Storage,
     target: Option<&redb::WriteTransaction>,
     tenant_id: &str,
+    session: &SessionState,
     stmt: &ValidatedCreatePolicy,
 ) -> Result<CreatePolicyOutcome, SqlSurfaceError> {
     let def = PolicyDef {
@@ -101,26 +163,33 @@ pub(crate) fn execute_create_policy_in(
         name: stmt.name.clone(),
         permissive: stmt.permissive,
         command: stmt.command,
-        roles: stmt.roles.clone(),
+        roles: vec![PolicyRole::Public],
         using_sql: None,
         check_sql: None,
         referenced_columns: Vec::new(),
     };
     storage
-        .create_policy_in(target, tenant_id, &stmt.table, &def, |schema| {
-            let using = bind_opt(stmt.using.as_ref(), schema)?;
-            let check = bind_opt(stmt.check.as_ref(), schema)?;
-            let referenced_columns = merge_referenced_columns(
-                schema,
-                using.as_ref().map_or(&[][..], |b| &b.referenced_columns),
-                check.as_ref().map_or(&[][..], |b| &b.referenced_columns),
-            );
-            Ok::<_, PolicyDdlError>(PolicyExprs {
-                using_sql: using.map(|b| b.sql),
-                check_sql: check.map(|b| b.sql),
-                referenced_columns,
-            })
-        })
+        .create_policy_in(
+            target,
+            tenant_id,
+            &stmt.table,
+            &def,
+            |w| resolve_roles(w, tenant_id, session, &stmt.roles),
+            |schema| {
+                let using = bind_opt(stmt.using.as_ref(), schema)?;
+                let check = bind_opt(stmt.check.as_ref(), schema)?;
+                let referenced_columns = merge_referenced_columns(
+                    schema,
+                    using.as_ref().map_or(&[][..], |b| &b.referenced_columns),
+                    check.as_ref().map_or(&[][..], |b| &b.referenced_columns),
+                );
+                Ok::<_, PolicyDdlError>(PolicyExprs {
+                    using_sql: using.map(|b| b.sql),
+                    check_sql: check.map(|b| b.sql),
+                    referenced_columns,
+                })
+            },
+        )
         .map_err(|e| map_policy_error(e, &stmt.name))?;
     Ok(CreatePolicyOutcome {})
 }
@@ -131,9 +200,10 @@ pub(crate) fn execute_create_policy_in(
 pub(crate) fn execute_alter_policy(
     storage: &Storage,
     tenant_id: &str,
+    session: &SessionState,
     stmt: &ValidatedAlterPolicy,
 ) -> Result<AlterPolicyOutcome, SqlSurfaceError> {
-    execute_alter_policy_in(storage, None, tenant_id, stmt)
+    execute_alter_policy_in(storage, None, tenant_id, session, stmt)
 }
 
 /// [`execute_alter_policy`] の書き込み先を選べる版（`target` の扱いは [`execute_create_policy_in`] と同じ）。
@@ -141,6 +211,7 @@ pub(crate) fn execute_alter_policy_in(
     storage: &Storage,
     target: Option<&redb::WriteTransaction>,
     tenant_id: &str,
+    session: &SessionState,
     stmt: &ValidatedAlterPolicy,
 ) -> Result<AlterPolicyOutcome, SqlSurfaceError> {
     match &stmt.action {
@@ -172,6 +243,12 @@ pub(crate) fn execute_alter_policy_in(
                     tenant_id,
                     &stmt.table,
                     &stmt.name,
+                    |w| {
+                        roles
+                            .as_deref()
+                            .map(|r| resolve_roles(w, tenant_id, session, r))
+                            .transpose()
+                    },
                     |schema, current| {
                         if using.is_some() && !current.command.allows_using() {
                             return Err(PolicyDdlError::Sql(SqlSurfaceError::unsupported(
@@ -209,7 +286,6 @@ pub(crate) fn execute_alter_policy_in(
                                 .map_or(&[][..], |b| &b.referenced_columns),
                         );
                         Ok::<_, PolicyDdlError>(PolicyDef {
-                            roles: roles.clone().unwrap_or_else(|| current.roles.clone()),
                             using_sql: new_using.map(|b| b.sql),
                             check_sql: new_check.map(|b| b.sql),
                             referenced_columns,
@@ -391,7 +467,7 @@ mod tests {
             table: "docs".to_string(),
             action: AlterPolicyAction::Rename("dst_pol".to_string()),
         };
-        let err = match execute_alter_policy(&s, "t1", &stmt) {
+        let err = match execute_alter_policy(&s, "t1", &SessionState::default(), &stmt) {
             Err(e) => e,
             Ok(_) => panic!("rename onto an existing name must fail"),
         };

@@ -4,7 +4,7 @@
 //! 役割: メンバーシップ表（`super::ROLE_MEMBERSHIPS_TABLE`）を辿る**唯一の探索関数**
 //! [`effective_roles_in_txn`] と、その上の薄い判定（[`is_member_of`]・[`has_privs_of`]・[`can_set_role`]・
 //! [`is_admin_of`]・[`best_admin_grantor`]・[`would_create_cycle`]）を提供する。判定系を 2 つ作らないため、
-//! `SET ROLE` の認可（#1963）・権限検査の共通ゲート（#1966〜#1969）・ポリシーの `TO` ロール（#2278 段 2）・
+//! `SET ROLE` の認可（#1963）・権限検査の共通ゲート（#1966〜#1969）・ポリシーの `TO` ロール（#4371）・
 //! ACL の付与権限（`catalog::privilege::apply`）は、いずれもここだけを呼ぶ契約にする。
 //!
 //! 意味論は PostgreSQL 17 の公開挙動に揃える。権限の継承は `INHERIT` が真の辺だけ、`SET ROLE` の可否は `SET`
