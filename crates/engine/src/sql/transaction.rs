@@ -1153,6 +1153,9 @@ pub struct SessionTransaction<'e> {
     /// 直近の `FETCH`／`MOVE` が成功して動かした個体の識別子（[`Self::take_cursor_motion`] で取り出す）。
     /// 応答を届けられなかった個体を wire 層が id で閉じるための記録。
     last_cursor_motion: Option<u64>,
+    /// `DISCARD ALL` が成功した印（[`Self::take_discard_all`] で取り出す）。接続の外側の状態
+    /// （wire 層の準備済み文・portal）を初期化させる合図。
+    discard_all_requested: bool,
     /// 実行中の文の OID 先取りの分類（`None` は文脈なしで、writer 取得時に常に先取りする）。
     oid_prefetch_class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
     /// 暗黙 Tx が [`Self::release_if_expired`] で破棄されたことの印（[`Self::take_implicit_expired`]）。
@@ -1174,6 +1177,7 @@ impl<'e> SessionTransaction<'e> {
             held_cursors: crate::sql::cursor::CursorRegistry::new(),
             next_cursor_id: 0,
             last_cursor_motion: None,
+            discard_all_requested: false,
             oid_prefetch_class: None,
             implicit_expired: false,
         }
@@ -3443,6 +3447,24 @@ impl<'e> SessionTransaction<'e> {
     /// wire 層は文の実行の直前に 1 回呼んで古い値を捨て、直後にもう 1 回呼んで使う。
     pub fn take_cursor_motion(&mut self) -> Option<u64> {
         self.last_cursor_motion.take()
+    }
+
+    /// `DISCARD ALL` のカーソル側の初期化（`Idle` のときだけ。held 登録簿を空にし、直近の動きの記録を消し、
+    /// 呼び出し元の wire 層へ向けた合図を立てる）。`Idle` 以外は何も変えず内部エラー（呼び出し元が先に拒否する）。
+    pub(crate) fn discard_all_cursors(&mut self) -> Result<(), SqlSurfaceError> {
+        if !matches!(self.state, TxnState::Idle) {
+            return Err(internal_error());
+        }
+        self.held_cursors.close_all();
+        self.last_cursor_motion = None;
+        self.discard_all_requested = true;
+        Ok(())
+    }
+
+    /// `DISCARD ALL` が成功していれば真を返して印を下ろす。wire 層が接続ループの各メッセージの処理の前に
+    /// 1 回呼び、真なら準備済み文・portal を初期化する。
+    pub fn take_discard_all(&mut self) -> bool {
+        std::mem::take(&mut self.discard_all_requested)
     }
 
     /// 識別子 `id` の `WITH HOLD` の個体を、Tx 登録簿と held 登録簿の両方から閉じる（ADR D2・D6）。

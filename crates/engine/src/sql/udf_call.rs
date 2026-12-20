@@ -3127,6 +3127,14 @@ impl UdfRegistry {
         }
     }
 
+    /// セッション内で作った宣言的 UDF・ルーチンを消す（`DISCARD ALL`。Issue #3545）。カタログ由来
+    /// （永続オブジェクトで `refresh` が入れ直す）とホストが登録した WASM UDF は残す。
+    pub(crate) fn discard_session_defined(&mut self) {
+        let keep = &self.catalog_names;
+        self.defs.retain(|name, _| keep.contains(name));
+        self.routines.retain(|name, _| keep.contains(name));
+    }
+
     /// カタログ由来の登録を束縛した scope（未ロードなら `None`）。
     pub(crate) fn catalog_scope(&self) -> Option<&str> {
         self.catalog_scope.as_deref()

@@ -84,6 +84,7 @@ mod sql_ddl_tokens_public_api;
 mod sql_deferred_projection;
 mod sql_delete_predicate_bind;
 mod sql_delete_single_row;
+mod sql_discard_all;
 mod sql_drop_if_exists;
 mod sql_drop_table;
 mod sql_drop_table_cascade;

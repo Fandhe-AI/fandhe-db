@@ -364,6 +364,83 @@ impl SessionState {
         }
     }
 
+    /// `DISCARD ALL` 後のセッションを返す（範囲は `docs/design/discard-all.md`）。`self` は変えない。
+    ///
+    /// 認証時に束縛した値と各 reset 値は残し、他を初期値へ戻す。一時カタログと `search_path` は世代を進める
+    /// （巻き戻すと準備済み文の陳腐化の検出が通らない）。失敗しうる手順は戻る前に済ませる。全フィールドを分解
+    /// しているため、フィールドを足すとここがコンパイルエラーになり初期化の要否を決める必要がある。
+    pub(crate) fn discard_all_reset(&self) -> Result<SessionState, SqlSurfaceError> {
+        let Self {
+            search_mode: _,
+            ddl_allowed,
+            bootstrap_all_privileges,
+            udfs,
+            time_zone: _,
+            time_zone_reset,
+            temp_tables,
+            temp_rows,
+            sequences: _,
+            search_path: _,
+            search_path_epoch: _,
+            session_user,
+            resolution_tenant,
+            row_security_off: _,
+            row_security_reset_off,
+            statement_timeout_ms: _,
+            statement_timeout_reset_ms,
+            hnsw_ef_search: _,
+            hnsw_iterative_scan: _,
+            hnsw_max_scan_tuples: _,
+            in_txn_block,
+            hnsw_iterative_scan_local_restore: _,
+            hnsw_max_scan_tuples_local_restore: _,
+            current_role_id: _,
+            session_role_id,
+            default_access_mode: _,
+            default_isolation_level: _,
+            copy_target_pin: _,
+        } = self;
+        let mut udfs = udfs.clone();
+        udfs.discard_session_defined();
+        let mut next = SessionState {
+            search_mode: None,
+            ddl_allowed: *ddl_allowed,
+            bootstrap_all_privileges: *bootstrap_all_privileges,
+            udfs,
+            time_zone: time_zone_reset.clone(),
+            time_zone_reset: time_zone_reset.clone(),
+            temp_tables: temp_tables.clone(),
+            temp_rows: temp_rows.clone(),
+            sequences: std::sync::Arc::default(),
+            search_path: std::sync::Arc::default(),
+            search_path_epoch: self.search_path_epoch,
+            session_user: session_user.clone(),
+            resolution_tenant: resolution_tenant.clone(),
+            row_security_off: *row_security_reset_off,
+            row_security_reset_off: *row_security_reset_off,
+            statement_timeout_ms: *statement_timeout_reset_ms,
+            statement_timeout_reset_ms: *statement_timeout_reset_ms,
+            hnsw_ef_search: None,
+            hnsw_iterative_scan: None,
+            hnsw_max_scan_tuples: None,
+            in_txn_block: *in_txn_block,
+            hnsw_iterative_scan_local_restore: None,
+            hnsw_max_scan_tuples_local_restore: None,
+            current_role_id: *session_role_id,
+            session_role_id: *session_role_id,
+            default_access_mode: None,
+            default_isolation_level: None,
+            copy_target_pin: None,
+        };
+        next.reset_search_path()?;
+        if let Some(store) = temp_rows {
+            let names: Vec<String> = temp_tables.names().map(str::to_string).collect();
+            store.drop_tables(&names)?;
+        }
+        next.temp_tables.clear_all();
+        Ok(next)
+    }
+
     /// 検証済みの `COPY` 宛先を次の `COPY` 開始のために置く（Issue #3197。engine 内部用）。
     pub(crate) fn arm_copy_target_pin(&mut self, pin: CopyTargetPin) {
         self.copy_target_pin = Some(Box::new(pin));
@@ -1104,5 +1181,52 @@ mod tests {
         session_a.set_search_mode(SearchMode::Precision);
         assert_eq!(session_a.search_mode(), Some(SearchMode::Precision));
         assert_eq!(session_b.search_mode(), None);
+    }
+
+    /// `DISCARD ALL`（Issue #3545）: 認証時に束縛した値は残り、それ以外は起動時の値・既定へ戻る。
+    #[test]
+    fn discard_all_reset_keeps_bound_values_and_restores_startup_values() {
+        use crate::datetime::SessionTimeZone;
+        let mut s = SessionState::default();
+        s.allow_ddl();
+        s.set_session_user("alice");
+        assert!(s.bind_resolution_tenant("alice"));
+        s.bind_role_ids(7, 7);
+        s.apply_startup_time_zone(SessionTimeZone::parse_setting("Asia/Tokyo").unwrap());
+        s.apply_startup_row_security(false);
+        s.apply_default_statement_timeout(std::time::Duration::from_millis(900));
+        s.set_current_role_id(9);
+        s.set_search_mode(SearchMode::Precision);
+        s.set_time_zone(SessionTimeZone::utc());
+        s.set_row_security(true);
+        s.set_statement_timeout_ms(1);
+        s.set_hnsw_ef_search(10);
+        s.apply_transaction_defaults(Some(crate::sql::transaction::TxnAccessMode::ReadOnly), None);
+        let epoch = s.search_path_epoch();
+        let next = s.discard_all_reset().unwrap();
+        assert!(s.ddl_allowed(), "元のセッションは変わらない");
+        assert_eq!(s.current_role_id(), Some(9));
+        assert!(next.ddl_allowed());
+        assert_eq!(next.resolution_tenant(), Some("alice"));
+        assert_eq!(next.session_user(), Some("alice"));
+        assert_eq!(next.session_role_id(), Some(7));
+        assert_eq!(next.current_role_id(), Some(7));
+        assert_eq!(next.search_mode(), None);
+        assert_eq!(next.time_zone().display(), "Asia/Tokyo");
+        assert!(!next.row_security());
+        assert_eq!(next.statement_timeout().as_millis(), 900);
+        assert_eq!(next.hnsw_ef_search(), None);
+        assert_eq!(next.default_access_mode(), None);
+        assert!(next.search_path_epoch() > epoch, "世代は進む（戻さない）");
+    }
+
+    /// 一時カタログの世代と OID の払い出し器は巻き戻さない（古い準備済み文の陳腐化の検出を保つ）。
+    #[test]
+    fn discard_all_reset_advances_the_search_path_epoch_monotonically() {
+        let s = SessionState::default();
+        let a = s.discard_all_reset().unwrap();
+        let b = a.discard_all_reset().unwrap();
+        assert!(a.search_path_epoch() > s.search_path_epoch());
+        assert!(b.search_path_epoch() > a.search_path_epoch());
     }
 }

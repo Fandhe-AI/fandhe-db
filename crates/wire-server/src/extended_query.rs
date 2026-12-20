@@ -723,6 +723,20 @@ impl PreparedStatementStore {
         }
     }
 
+    /// 名前付きの準備済み文をすべて外す（無名は残す。`DISCARD ALL`。Issue #3545）。portal が保持中の文は
+    /// [`Self::remove`] と同じく孤児として算入し続ける。
+    fn remove_all_named(&mut self) {
+        let names: Vec<String> = self
+            .statements
+            .keys()
+            .filter(|k| !k.is_empty())
+            .cloned()
+            .collect();
+        for name in names {
+            self.remove(&name);
+        }
+    }
+
     /// 最後の参照が消えた孤児を台帳から外す。
     fn sweep_orphans(&mut self) {
         self.orphans.retain(|(w, _)| w.strong_count() > 0);
@@ -1412,6 +1426,23 @@ impl ExtendedQueryState {
     ) {
         self.statements.remove("");
         self.portals.remove_anonymous(&mut txn);
+    }
+
+    /// `DISCARD ALL` の成功後に接続の準備済み文・portal を初期化する（Issue #3545。`handshake::post_auth_loop` が
+    /// 次の要求の処理の前に、[`engine::sql::transaction::SessionTransaction::take_discard_all`] が真のときだけ呼ぶ）。
+    ///
+    /// 名前付きの準備済み文と全 portal（名前付き・無名）を破棄し、無名の準備済み文は残す。Sync 区間の巻き戻し先は
+    /// 初期化後のセッションへ差し替え、前のロール・設定へ戻る経路を残さない。
+    pub(crate) fn discard_all(
+        &mut self,
+        session: &SessionState,
+        txn: &mut engine::sql::transaction::SessionTransaction<'_>,
+    ) {
+        self.statements.remove_all_named();
+        self.portals.clear_all(txn);
+        if let Some(section) = self.section.as_mut() {
+            section.session_snapshot = session.clone();
+        }
     }
 
     /// Sync を越えて保持した名前付き portal のうち、所属トランザクションが
@@ -2954,6 +2985,18 @@ fn execute_portal<'e, S: WireStream>(
         // 暗黙 Tx（writer 保持）を始める。権限ゲートの読み取りが Tx の開始後の状態を見るよう、ゲートより前に行う。
         // Tx が無い文（読み取り・自動コミットでしか受理されない文・SKIP LOCKED で取れなかった文）は単独で実行する。
         if txn.status() == engine::sql::transaction::TransactionStatus::Idle {
+            // Issue #3545: 同じ Sync サイクルに先行する Execute がある `DISCARD ALL` は、PG17 のパイプライン内の
+            // 拒否と同じく `25001` にする（区間が残っている = 先行 Execute がある。engine を呼ばず状態は変えない）。
+            if state.section.is_some()
+                && matches!(parsed.peel_session_route(), ParsedSql::DiscardAll)
+            {
+                if let Some(portal) = state.portals.get_mut(portal_name) {
+                    set_state(portal, PortalState::Failed, &mut *txn);
+                }
+                return Err(HandlerError::Sql(
+                    engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction,
+                ));
+            }
             let section = state.section.get_or_insert_with(|| SyncSection {
                 session_snapshot: session.clone(),
                 tx_started: false,
@@ -3058,6 +3101,8 @@ fn execute_portal<'e, S: WireStream>(
         // 実行は包んだ形のまま `execute_parsed_in_txn` に渡す）。
         let is_write_statement = match parsed.peel_session_route() {
             ParsedSql::Statement(_) => false,
+            // Issue #3545: `DISCARD ALL` は永続状態へ書かず commit も伴わない。
+            ParsedSql::DiscardAll => false,
             // `lastval()` は読み取りのみ。`setval`・`nextval` は永続状態を書くため下の既定（autocommit なら
             // commit 成功境界を越える）へ落とす（TABLE-24・Issue #1691）。
             ParsedSql::SequenceFunction(f) if !f.writes() => false,
