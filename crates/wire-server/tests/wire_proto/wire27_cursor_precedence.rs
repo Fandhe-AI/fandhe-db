@@ -213,3 +213,26 @@ fn first_execute_statement_limit_beats_a_swapped_cursor() {
     simple_ok(&mut s, "ROLLBACK");
     assert_eq!(simple_result(&mut s, "FETCH 1 FROM c"), Ok(1));
 }
+
+/// 行 6 は `CLOSE` に掛からない: `REVOKE` の commit の後でも `CLOSE` は成功し、以後 `34000`（Issue #3341）。
+#[test]
+fn close_after_revoke_succeeds_row6_not_applied() {
+    let (mut s, core, _g) = serve("wire27-precedence-row6-close");
+    declare_hold(&mut s, "c");
+    revoke(&core, "t");
+    simple_ok(&mut s, "CLOSE c");
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
+}
+
+/// 行 5 > 行 6: `SET ROLE` 中は `34000` で個体は閉じず、`RESET ROLE` の後で初めて `42501`（Issue #3341）。
+#[test]
+fn set_role_beats_revoke_on_fetch_then_reset_role_is_42501() {
+    let (mut s, core, _g) = serve("wire27-precedence-row5-row6");
+    declare_hold(&mut s, "c");
+    revoke(&core, "t");
+    simple_ok(&mut s, "SET ROLE other_r");
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
+    simple_ok(&mut s, "RESET ROLE");
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "42501");
+    assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
+}
