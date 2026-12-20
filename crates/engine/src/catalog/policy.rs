@@ -189,6 +189,9 @@ fn validate_scope(scope: &str) -> Result<()> {
 
 /// `TO` の形状（件数上限・ID 0・重複・`PUBLIC` と名前付きの混在を拒否する）。
 fn validate_roles(roles: &[PolicyRole]) -> Result<()> {
+    if roles.is_empty() {
+        return Err(invalid("invalid policy roles"));
+    }
     if roles.len() > MAX_POLICY_ROLES {
         return Err(invalid("too many policy roles"));
     }

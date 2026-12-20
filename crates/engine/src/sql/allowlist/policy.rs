@@ -127,7 +127,16 @@ fn parse_roles(p: &mut Parser<'_>) -> Result<Vec<PolicyRoleSpec>, SqlSurfaceErro
     let mut roles: Vec<PolicyRoleSpec> = Vec::new();
     let mut seen = 0usize;
     loop {
-        if p.peek_ident_matches("USING") || p.peek_ident_matches("WITH") {
+        // 字句段は引用付き識別子を区別しないため、句の開始は直後のトークンで判定する
+        // （`USING (` / `WITH CHECK`）。引用付きの `"using"`・`"with"` は後続が `(`・`CHECK` にならないので
+        // ロール名として名前解決へ渡る。
+        let clause_start = (p.peek_ident_matches("USING")
+            && matches!(
+                p.tokens.get(p.pos.saturating_add(1)),
+                Some(Token::Punct('('))
+            ))
+            || (p.peek_ident_matches("WITH") && p.peek_ident_matches_at(1, "CHECK"));
+        if clause_start {
             return Err(SqlSurfaceError::unsupported(
                 "expected a role name after TO",
             ));
@@ -455,6 +464,27 @@ mod tests {
         ] {
             assert_eq!(code(create(sql)), "42601", "{sql}");
         }
+    }
+
+    #[test]
+    fn quoted_using_and_with_are_role_names() {
+        let roles = |sql: &str| create(sql).expect(sql).roles;
+        assert_eq!(
+            roles("CREATE POLICY p ON t TO \"using\", \"with\" USING (n > 1)"),
+            vec![
+                PolicyRoleSpec::Name("using".to_string()),
+                PolicyRoleSpec::Name("with".to_string())
+            ]
+        );
+        assert_eq!(
+            roles("CREATE POLICY p ON t TO \"with\" WITH CHECK (n > 1)"),
+            vec![PolicyRoleSpec::Name("with".to_string())]
+        );
+        assert!(alter("ALTER POLICY p ON t TO \"using\" USING (n > 1)").is_ok());
+        assert_eq!(
+            code(create("CREATE POLICY p ON t TO WITH CHECK (n > 1)")),
+            "42601"
+        );
     }
 
     #[test]

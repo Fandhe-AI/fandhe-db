@@ -377,7 +377,8 @@ fn named_role_blob_roundtrips_and_stays_compatible() {
 
 #[test]
 fn invalid_role_lists_are_rejected_on_encode_and_decode() {
-    let bad: [Vec<PolicyRole>; 4] = [
+    let bad: [Vec<PolicyRole>; 5] = [
+        vec![],
         vec![PolicyRole::Role(0)],
         vec![PolicyRole::Role(2), PolicyRole::Role(2)],
         vec![PolicyRole::Public, PolicyRole::Role(2)],
@@ -410,6 +411,10 @@ fn invalid_role_lists_are_rejected_on_encode_and_decode() {
     assert!(corrupt(with(&|b| b.truncate(tag_at + 4))));
     assert!(corrupt(with(&|b| {
         b[pos..pos + 4].copy_from_slice(&17u32.to_le_bytes());
+    })));
+    // 件数 0（空のロール配列）。
+    assert!(corrupt(with(&|b| {
+        b[pos..pos + 4].copy_from_slice(&0u32.to_le_bytes());
     })));
     // 同じ ID の重複（件数 2・同じ 9 バイトを 2 回）。
     assert!(corrupt(with(&|b| {

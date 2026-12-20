@@ -202,6 +202,7 @@ fn policies_apply_to_the_current_role_with_inheritance() {
 }
 
 /// ロール未束縛で名前付きロール宛のポリシーが該当する文は、固定文言の `0A000` で拒否する（名前を含めない）。
+// intentional: docs/design/row-security-policy-composition.md
 #[test]
 fn unbound_session_is_rejected_with_a_fixed_message() {
     let (core, _g) = new_core("rls13-named-unbound");

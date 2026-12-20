@@ -180,6 +180,8 @@ fn create_alter_drop_succeed_and_alter_keeps_unspecified_clauses() {
     );
 }
 
+// 拒否の SQLSTATE が PostgreSQL と一致することを確かめるテスト（拒否固定ではない）。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn sqlstates_follow_postgresql() {
     let (_g, core) = open_fixture("pol-sqlstate");
