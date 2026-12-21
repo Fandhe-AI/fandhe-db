@@ -81,6 +81,14 @@ branch protection（classic）は未設定。主なジョブ名:
     `coveredChecks` を持たない版の implement-issue-tree でも止まる（スキルは `update-external.yml` の「エージェントスキルを最新に更新」PR で入る）
   - 除外の根拠は人の判断: gate は codex・antigravity を `needs` で集約し、local LLM は `needs` に入れず、gate のステップが同じ run の結果（総括レビュー末尾の隠しマーカー）を最大 30 分ポーリングで読む。local LLM が完走して P0/P1 を出したときだけ gate を落とし、時間切れ・接続不可・失敗・skipped・`local-llm: false`・結果が読めない・30 分以内に結果が出ない場合は未実施として gate を通す（Fandhe-AI/actions#512）。
     gate の `needs` の中身は呼び出し先（`ai-review-multi.yml@latest`）の版で変わり G0 は検出できない。その変更は Fandhe-AI/actions 側のレビューと `multi-gate.test.mjs` で扱う
+- **ai-review-gate を一時的な例外でマージする暫定手順**（#4326。#3590 のオーナー判断 2026-12-13。恒久策までの暫定）。常態の bypass は 0 件で、例外を置いてよいのは次の手順の間だけ
+  - 対象: gate が P1 だけで落ち、P1 の指摘をすべて open の Issue へ移した PR（PR 本文の対象外節に移管先の番号がある。基準は [out-of-scope-tracking](./out-of-scope-tracking.md) と `scripts/check_issue_closeout.sh` に揃える）。P0 が 1 件でもあれば対象外で、直す。P0 が無いことは、例外を足す前にオーナーが PR で確かめる
+  - 前提: gate 以外の必須チェックがすべて pass
+  - 実施者: 例外の追加・削除はオーナー（人）だけ。Claude・ワークフロー・エージェントのトークンは ruleset を変更しない（上の規定のまま）。例外がある間は autoMerge の G0 が辞退する（fail-closed）
+  - 例外の形: 管理者ロールの `bypass_mode: pull_request` に限る。`always` は使わない
+  - 戻し方と確認: 追加の前に ruleset を GET して保存する。マージの直後に外し、GET し直して bypass が 0 件で、保存した版とほかの差分が無いことを確かめる
+  - 記録: 移管先の Issue 番号と、例外を追加・削除したことを PR（または親 Issue）に残す
+  - 終わり: 恒久策（`Fandhe-AI/actions` の共通ワークフローのラベル入力）が入ったら、この暫定手順を消して恒久の運用に置き換える（受け皿 #3590）
 - 条件付きジョブが `skipped` になる場合、GitHub は必須チェックを満たしたものとして扱う。逆に **reusable workflow を呼ぶジョブ自体を `if:` で skipped にすると、内部ジョブの必須チェック名が報告されず pending になる**ため、`rust-ci`・`lint-docs` の呼び出しには `if:` を付けない
 
 ### rust-ci の cargo test から外す結合テスト（束ね先）
@@ -186,24 +194,7 @@ PR の変更がすべて下の skip 対象に一致したときだけ、重い�
 
 ## 計測方法
 
-```bash
-gh run list --workflow ci.yml --limit 30 --json databaseId,conclusion,createdAt,updatedAt,event
-gh run view <run-id> --json jobs --jq '.jobs[] | "\(.name)\t\((.completedAt|fromdate)-(.startedAt|fromdate))s\t\(.conclusion)"'
-```
-
-### 棚卸し結果（2026-10-11・直近 30 件程度）
-
-| ワークフロー | トリガー | 中央値 / 最大（秒） | 備考 |
-| ------------ | -------- | ------------------- | ---- |
-| `ci.yml` | pull_request / push(main) | 895 / 1089（PR）・877 / 1108（main） | クリティカルパスは `rust-ci / cargo test`（約 740 秒）。clippy 約 290 秒、独立ジョブは 5〜230 秒 |
-| `ai-review.yml` | pull_request | 97 / 264 | |
-| `detect-features.yml` | pull_request | 8 / 39 | 対象外 PR は `detect-changes` のみ |
-| `bench.yml` | schedule | 239 / 256 | |
-| `recall.yml` | schedule | 266 / 374 | |
-| `update-external.yml` | schedule | 99 / 124 | |
-| `sync-issue-behavior-ids.yml` | push(main)・手動 | 73（push）・1118（手動） | |
-| `release.yml` | 手動 | 139 / 279 | |
-| `toolchain-canary.yml` | schedule | 未計測（実行履歴なし） | |
+ワークフローの所要時間の計測コマンド（`gh run list`・`gh run view`）と棚卸し結果（2026-10-11）は `.claude/docs/rules/github-actions/ci-timing.md` にある。計測し直したら同ファイルを更新する。
 
 ## キャッシュ方針
 
