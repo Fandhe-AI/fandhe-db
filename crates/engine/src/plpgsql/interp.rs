@@ -1272,6 +1272,11 @@ impl<'a> Interp<'a> {
             Stmt::Execute { query, into, using } => self.exec_execute(query, into.as_ref(), using),
             Stmt::GetDiagnostics { items } => self.exec_diag(items),
             Stmt::Raise(r) => self.exec_raise(r),
+            Stmt::SetConstraints(v) => {
+                self.host.exec_set_constraints(v, self.budget)?;
+                self.row_count = 0;
+                Ok(Flow::Normal)
+            }
         }
     }
 

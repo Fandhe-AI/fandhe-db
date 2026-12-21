@@ -261,7 +261,7 @@ Issue #2227 で受理した（末尾の「Issue #2227 追記」節）。
 | 条件 | `IF`／`ELSIF`／`ELSE`、`CASE`（単純形・検索形） | — |
 | ループ | `LOOP`・`WHILE`・`FOR`（整数範囲〔`REVERSE`・`BY`〕・問い合わせ結果の行）、`EXIT`／`CONTINUE`（ラベル・`WHEN`） | `FOREACH`、カーソルの `FOR`（`FOR ... IN EXECUTE` は #2224 で確定） |
 | 戻り値 | `RETURN`、`RETURN NEXT`／`RETURN QUERY`（集合返却は #2220 の基盤が前提。未整備なら `0A000`） | `OUT`／`INOUT` 引数（引数モードは PR #2773 で拒否済み） |
-| SQL | `SELECT ... INTO [STRICT]`、`PERFORM`、`INSERT`／`UPDATE`／`DELETE`（`RETURNING ... INTO`）、`EXECUTE ... [INTO] [USING]`、`FOUND`、`GET DIAGNOSTICS ... = ROW_COUNT` | DDL・トランザクション制御（`COMMIT`／`ROLLBACK`）・`SET`／`RESET`・`CALL`・`COPY`、`ROW_COUNT` 以外の診断項目・`GET STACKED DIAGNOSTICS` |
+| SQL | `SELECT ... INTO [STRICT]`、`PERFORM`、`INSERT`／`UPDATE`／`DELETE`（`RETURNING ... INTO`）、`EXECUTE ... [INTO] [USING]`、`FOUND`、`GET DIAGNOSTICS ... = ROW_COUNT` | DDL・トランザクション制御（`COMMIT`／`ROLLBACK`）・`SET`／`RESET`（`SET CONSTRAINTS` は受理。Issue #4507）・`CALL`・`COPY`、`ROW_COUNT` 以外の診断項目・`GET STACKED DIAGNOSTICS` |
 | 通知・例外 | `RAISE`（全水準・書式・`USING` の `MESSAGE`／`DETAIL`／`HINT`／`ERRCODE`・条件名・`SQLSTATE`・引数なしの再送出。#2227。SQL-70 ポインタ） | `ASSERT`・`GET STACKED DIAGNOSTICS`・`USING` の `COLUMN`／`TABLE` 等（`0A000`） |
 | カーソル | — | `OPEN`／`FETCH`／`MOVE`／`CLOSE` |
 

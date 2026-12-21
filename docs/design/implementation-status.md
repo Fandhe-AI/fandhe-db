@@ -4445,3 +4445,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `SessionTransaction::close_cursor_by_id`（hold を問わない閉鎖）を新設。wire の `close_moved`・`Failed` の Tx の保持行の破棄・再開の失敗（`abandon_resumed_portal`）が使う。
 - テスト: `wire15_cursor_portal_binding.rs`（2 件）・`sql_cursor_with_hold_abandon.rs`・`cursor.rs`・`extended_query.rs` の単体。
 - 対象外: 簡易クエリ `close_moved_cursor` の同じ形、PG17 の実測（受け皿は #3339）。
+
+## Issue #4507: PL/pgSQL の本体と `DO` の中の `SET CONSTRAINTS` を受理（TABLE-21・TABLE-17・SQL-68・SQL-70 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。方式と既知の差分は `foreign-key.md`「PL/pgSQL・`DO`（Issue #4507）」。
+- 変更: `Stmt::SetConstraints`（定義時に構文検証）・`PlHost::exec_set_constraints`（既定は `0A000`）・`CorePlHost::run_set_constraints`（`EXECUTE` 経由も同じ経路）。
+- テスト: `plpgsql/tests.rs`・`plpgsql/interp_tests.rs`・`tests/sql_t40_up/sql4507_*.rs`。`sql4242_switch.rs` の `0A000` の固定は受理側へ書き換え。
+- 対象外: トリガ関数・`LANGUAGE sql` 本体・書き込み後の例外ブロックでの捕捉は #3534。プロシージャは `CREATE PROCEDURE`・`CALL` が未実装のため適用外。

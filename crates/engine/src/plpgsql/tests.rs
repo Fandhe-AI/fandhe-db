@@ -467,6 +467,27 @@ fn rejects_out_of_scope_with_0a000() {
     );
 }
 
+// ---- SET CONSTRAINTS（Issue #4507） ----
+
+#[test]
+fn set_constraints_is_accepted_and_validated_at_definition() {
+    for s in [
+        "BEGIN SET CONSTRAINTS ALL DEFERRED; END",
+        "BEGIN set constraints a.b, c IMMEDIATE; END",
+        "DECLARE constraints int; BEGIN constraints := 1; SET CONSTRAINTS c DEFERRED; END",
+    ] {
+        ok(s);
+    }
+    for s in [
+        "BEGIN SET CONSTRAINTS ALL; END",
+        "BEGIN SET CONSTRAINTS DEFERRED; END",
+        "BEGIN SET CONSTRAINTS ALL, a DEFERRED; END",
+        "BEGIN SET CONSTRAINTS a DEFERRED b; END",
+    ] {
+        assert_eq!(code(s), "42601", "for {s:?}");
+    }
+}
+
 // ---- 構文誤り（42601） ----
 
 #[test]

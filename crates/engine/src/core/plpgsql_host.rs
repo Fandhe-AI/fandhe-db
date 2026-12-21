@@ -16,7 +16,7 @@
 //! `--max-plpgsql-statements` が抑える。operation_id も持たず、台帳は外側の文の単位で 1 つ）。
 //!
 //! fail-closed: 解析・実行のエラーは固定文言のまま返し、明示 Tx は `Failed`（後続は `25P02`）にする。本体で許す文は
-//! DML・`SELECT` 系・単独形の `nextval`／`setval`／`lastval`（Issue #3763）だけで、DDL・Tx 制御・`SET`・`COPY`・`USING OPERATION_ID`・`PARTITIONED` は `0A000`。
+//! DML・`SELECT` 系・単独形の `nextval`／`setval`／`lastval`（Issue #3763）だけで、DDL・Tx 制御・`SET`（`SET CONSTRAINTS` を除く。Issue #4507）・`COPY`・`USING OPERATION_ID`・`PARTITIONED` は `0A000`。
 //! `Ledgered` 構成では本体の書き込みを `23502` で拒否する。
 
 use std::collections::HashSet;
@@ -175,6 +175,12 @@ fn map_outcome(out: CoreOutcome, demand: RowDemand) -> Result<HostOutcome, SqlSu
         CoreOutcome::Insert(o) => Ok(dml_only(o.rows_affected)),
         CoreOutcome::Update(o) => Ok(dml_only(o.rows_affected)),
         CoreOutcome::Delete(o) => Ok(dml_only(o.rows_affected)),
+        CoreOutcome::SetConstraints => Ok(HostOutcome {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            row_count: 0,
+            dml: false,
+        }),
         CoreOutcome::Returning(r) => from_query(r.result, true, Some(r.rows_affected), demand),
         _ => Err(unsupported(
             "this statement result is not supported inside a PL/pgSQL body",
@@ -467,6 +473,10 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                     .map(crate::sql::privilege_gate::read::AclSource::Writer),
             )?
         };
+        if let ParsedSql::SetConstraints(v) = &parsed {
+            self.run_set_constraints(v)?;
+            return Ok(CoreOutcome::SetConstraints);
+        }
         let mut writes = self.gate_parsed(&parsed)?;
         // 式位置の `nextval`（`PERFORM nextval('s') + 0` 等。Issue #4211）は `ConstSelect` として読み取りに
         // 分類されるが、採番は書き込みなので単独形と同じゲート（揮発性・台帳必須）へ通す。`currval` は対象外。
@@ -500,6 +510,32 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         };
         self.core
             .execute_in_active_txn(self.ctx, self.session, txn, &parsed)
+    }
+
+    /// 本体・`DO`・`EXECUTE` の `SET CONSTRAINTS`（Issue #4507）をトップレベルと同じ解決・切り替えの経路で
+    /// 実行する。揮発でない関数とトリガ発火文脈は `0A000`。失敗時の Tx の遷移は入口と例外ブロックに任せる。
+    fn run_set_constraints(
+        &mut self,
+        v: &crate::sql::set_constraints::ValidatedSetConstraints,
+    ) -> Result<(), SqlSurfaceError> {
+        if !self.opts.may_write {
+            return Err(unsupported(
+                "SET CONSTRAINTS is not allowed in a non-volatile PL/pgSQL function",
+            ));
+        }
+        let HostTxn::Session(txn) = &mut self.txn else {
+            return Err(unsupported(
+                "SET CONSTRAINTS is not supported inside a trigger function",
+            ));
+        };
+        if txn.status() != TransactionStatus::InTransaction {
+            return Err(internal(
+                "SET CONSTRAINTS ran outside an active transaction",
+            ));
+        }
+        self.core
+            .execute_set_constraints_in_active_txn(self.ctx, self.session, txn, v)
+            .map(|_| ())
     }
 
     /// 解析済みの文が本体で許す形か（文種・`USING OPERATION_ID`／`PARTITIONED`・揮発性）を検査し、
@@ -1272,6 +1308,14 @@ impl PlHost for CorePlHost<'_, '_> {
         let toks = subst::substitute_params(&toks, using, subst::NumStyle::Typed)?;
         let out = self.run_tokens(toks)?;
         map_outcome(out, demand)
+    }
+
+    fn exec_set_constraints(
+        &mut self,
+        v: &crate::sql::set_constraints::ValidatedSetConstraints,
+        _budget: &mut ExecBudget,
+    ) -> Result<(), SqlSurfaceError> {
+        self.run_set_constraints(v)
     }
 
     // ---- `EXCEPTION` 節（Issue #2227・SQL-70）。Tx の内部 savepoint API へ委ねる ----
