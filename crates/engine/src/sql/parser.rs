@@ -7084,11 +7084,11 @@ fn bind_upsert_assignments(
                         )))
                     }
                     (ColumnType::Oid, _) => {
-                return Err(SqlSurfaceError::FeatureNotSupported {
-                    detail: "column type oid is not supported".to_string(),
-                })
-            }
-            (ColumnType::Bit(bit_len), InsertLiteral::String(s)) => {
+                        return Err(SqlSurfaceError::FeatureNotSupported {
+                            detail: "column type oid is not supported".to_string(),
+                        })
+                    }
+                    (ColumnType::Bit(bit_len), InsertLiteral::String(s)) => {
                         bind_bit_literal(name, *bit_len, s)?
                     }
                     (ColumnType::Time, InsertLiteral::Number(_) | InsertLiteral::Bool(_) | InsertLiteral::Vector(_)) => {
@@ -8622,10 +8622,10 @@ fn resolve_aggregate_input(
                     (ColumnType::Bpchar(_), _) => Err(SqlSurfaceError::undefined_function(
                         format!("column {name:?} is CHAR and cannot be used with SUM/AVG/MIN/MAX"),
                     )),
-                    // BIT(n) 列は集計の対象外（TABLE-48 (1) のビット列関数は 42883。Issue #2021）。
                     (ColumnType::Oid, _) => Err(SqlSurfaceError::undefined_function(format!(
                         "column {name:?} is OID and cannot be used with aggregate functions"
                     ))),
+                    // BIT(n) 列は集計の対象外（TABLE-48 (1) のビット列関数は 42883。Issue #2021）。
                     (ColumnType::Bit(_), _) => Err(SqlSurfaceError::undefined_function(format!(
                         "column {name:?} is BIT and cannot be used with aggregate functions"
                     ))),
