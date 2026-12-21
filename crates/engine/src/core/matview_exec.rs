@@ -337,6 +337,9 @@ impl EngineCore {
         }
         // 表単位の世代の bump は `create_materialized_view_in_txn` が同じ txn 内で
         // `bump_table_generation_in_txn` により済ませている（commit は唯一のこの 1 回）。
+        #[cfg(feature = "test-sync-points")]
+        self.storage
+            .sync_point(crate::test_sync::SyncPoint::CreateMaterializedViewBeforeCommit);
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_create_matview_error)?;
