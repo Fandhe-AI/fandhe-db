@@ -43,8 +43,7 @@ fn internal() -> SqlSurfaceError {
 /// 固定文言の `0A000` で拒否する。作り直し（`recreated`）の後でも、これらの検査は旧定義・確定済みの ACL を
 /// 読まず write txn だけを読むため閉じない。
 pub(super) fn view_definition_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
-    txn.has_function_ddl()
-        || txn.has_guarded_ddl()
+    txn.has_guarded_ddl()
         || txn.ddl_removed()
         || txn.ddl_renamed()
         || txn.ddl_column_renamed()
@@ -401,6 +400,7 @@ impl EngineCore {
                         if functions_touched {
                             // CASCADE が配下の関数行を消すため、COMMIT 成功後に UDF カタログの世代を進める。
                             txn.mark_function_written(ctx.tenant_id());
+                            self.reload_udfs_after_function_written(ctx, session, txn)?;
                         }
                         // 配下 SEQUENCE のメモリ上の現在値は COMMIT 成功後にだけ捨てる（`evict_dropped`）。
                         txn.mark_ddl_done(false, sequence_ids);

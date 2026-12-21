@@ -2994,7 +2994,7 @@ pub struct UdfRegistry {
     /// 何もロードせずカタログ由来を全部消す（他テナントの定義を見せない。P0）。
     catalog_scope: Option<Box<str>>,
     /// ロード時に読んだ UDF カタログの世代（`Storage` のテナント単位の世代）。
-    catalog_generation: u64,
+    catalog_binding: CatalogBinding,
     /// `LANGUAGE sql|plpgsql` の関数（Issue #2218・SQL-67）。宣言的 UDF（`defs`）・WASM UDF と同じ
     /// 名前空間を共有し、出所管理（`catalog_names`）も共通。式のインライン展開はせず、呼び出し時に
     /// `core::routine_call` が本体を実行する。
@@ -3028,6 +3028,19 @@ pub(crate) struct RoutineDefinition {
     pub(crate) body_source: String,
 }
 
+/// カタログ由来の登録の出所。`Txn` は write txn から読んだ状態で、確定済みカタログの世代を持たない
+/// （確定済みの refresh は `Txn` の間は何も読まない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CatalogBinding {
+    /// 確定済みカタログの世代 `generation` で読んだ。
+    Committed { generation: u64 },
+    /// write txn から読んだ（未確定の関数 DDL を含みうる）。
+    Txn,
+    /// 未完了。次の確定済みカタログの refresh が必ず読み直す。
+    #[default]
+    Stale,
+}
+
 impl PartialEq for UdfRegistry {
     fn eq(&self, other: &Self) -> bool {
         if self.defs != other.defs
@@ -3035,7 +3048,7 @@ impl PartialEq for UdfRegistry {
             || self.routines != other.routines
             || self.catalog_names != other.catalog_names
             || self.catalog_scope != other.catalog_scope
-            || self.catalog_generation != other.catalog_generation
+            || self.catalog_binding != other.catalog_binding
         {
             return false;
         }
@@ -3140,15 +3153,25 @@ impl UdfRegistry {
         self.catalog_scope.as_deref()
     }
 
-    /// ロード時に読んだ UDF カタログの世代。
-    pub(crate) fn catalog_generation(&self) -> u64 {
-        self.catalog_generation
+    /// カタログ由来の登録の出所（確定済みの世代・write txn・未完了）。
+    pub(crate) fn catalog_binding(&self) -> CatalogBinding {
+        self.catalog_binding
     }
 
-    /// カタログ由来の登録を束縛する scope と世代を記録する。
-    pub(crate) fn set_catalog_binding(&mut self, scope: Option<&str>, generation: u64) {
+    /// カタログ由来の登録を束縛する scope と出所を記録する。
+    pub(crate) fn set_catalog_binding(&mut self, scope: Option<&str>, binding: CatalogBinding) {
         self.catalog_scope = scope.map(Into::into);
-        self.catalog_generation = generation;
+        self.catalog_binding = binding;
+    }
+
+    /// 出所を「未完了」にする（次の確定済みカタログの refresh が必ず読み直す）。
+    pub(crate) fn mark_catalog_stale(&mut self) {
+        self.catalog_binding = CatalogBinding::Stale;
+    }
+
+    /// 登録が write txn（未確定の変更を含む）から読まれたものか。
+    pub(crate) fn catalog_is_txn_bound(&self) -> bool {
+        self.catalog_binding == CatalogBinding::Txn
     }
 
     /// 名前空間（組み込み・宣言的 UDF・WASM UDF を横断した名前）が既に使われて

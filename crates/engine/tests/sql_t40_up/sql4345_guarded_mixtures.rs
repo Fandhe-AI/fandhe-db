@@ -1,6 +1,6 @@
 //! guarded の種別の混在と、表・SCHEMA・`dropped`・改名の DDL との混在を受理した Tx の後続文が、同じ DDL を autocommit で
 //! 先に確定させた世界（オラクル）と結果・SQLSTATE・状態まで一致することの固定（Issue #4345。SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ）。
-//! 関数の DDL・`removed` を含む混在は固定文言の `0A000` のまま。他テナントの有無で応答は変わらない。
+//! `removed`・SCHEMA の改名／削除を含む混在は固定文言の `0A000` のまま。他テナントの有無で応答は変わらない。
 
 use crate::sql4039_common::{member, observe, owner, run_world, step, step_ok, world, World};
 use crate::sql4151_common::READS;
@@ -86,10 +86,6 @@ pub(crate) const ACCEPTED: &[Mix] = &[
         pre: &[],
         ddls: &[REVOKE_ALL_T, "ALTER TABLE t RENAME COLUMN a TO b"],
     },
-];
-
-/// 閉じたままの混在（関数の DDL・`removed`・SCHEMA の改名／削除）。
-pub(crate) const CLOSED: &[Mix] = &[
     Mix {
         name: "privilege-and-drop-function",
         pre: &["CREATE FUNCTION f4345() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$"],
@@ -103,6 +99,10 @@ pub(crate) const CLOSED: &[Mix] = &[
             REVOKE_T,
         ],
     },
+];
+
+/// 閉じたままの混在（`removed`・SCHEMA の改名／削除）。
+pub(crate) const CLOSED: &[Mix] = &[
     Mix {
         name: "privilege-and-drop-schema",
         pre: &["CREATE SCHEMA gone"],
@@ -155,7 +155,7 @@ fn accepted_mixtures_match_the_oracle() {
     assert!(observed_denied > 0, "no denied cell observed");
 }
 
-// tracked: #4335, #4338, #4350
+// tracked: #4335, #4338
 #[test]
 fn closed_mixtures_keep_the_fixed_rejection_without_names() {
     let sc = scenarios();
@@ -201,7 +201,7 @@ fn closed_mixtures_keep_the_fixed_rejection_without_names() {
                 }
             }
         }
-        // 権限のある後続の書き込みは必ず閉じる（関数 DDL・removed を含む混在は受理を増やさない）。
+        // 権限のある後続の書き込みは必ず閉じる（removed を含む混在は受理を増やさない）。
         let write = &t[READS.len()][0];
         assert_eq!(first_word(write), "0A000", "{}: {write}", c.name);
     }

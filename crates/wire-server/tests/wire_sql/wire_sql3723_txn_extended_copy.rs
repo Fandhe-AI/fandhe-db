@@ -253,37 +253,36 @@ fn extended_copy_fail_after_ddl_aborts_the_transaction() {
     ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-/// 従来どおり拒否する形（関数の DDL を含む guarded の混在。権限・ポリシーだけの混在は Issue #4345、`dropped` は Issue #4046、
-/// SCHEMA 配下の表の作成は Issue #4034 で受理に変えた。`CREATE SCHEMA` だけの Tx は Issue #3748 で受理）は `0A000`。`CopyInResponse` を
-/// 送らず Tx は `E` になり、行は残らない。
-// tracked: #4350
+/// 関数の DDL を含む guarded の混在の後の拡張 `COPY FROM` は受理する（Issue #4350）。`CopyInResponse` を受け、Tx は `T` のまま。
+/// ROLLBACK で行は残らず、COMMIT で確定する。
 #[test]
-fn extended_copy_after_unwired_ddl_is_rejected_over_the_wire() {
-    let cases: [(&str, &[&str], &[&str]); 1] = [(
-        "guarded",
-        &["CREATE FUNCTION f3723() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;"],
-        &["CREATE ROLE rx;", "DROP FUNCTION f3723;"],
-    )];
-    for (name, setup, ddl) in cases {
-        let (addr, _g) = serve(&format!("wire-sql3723-rej-{name}"));
+fn extended_copy_after_function_ddl_is_accepted_over_the_wire() {
+    for commit in [false, true] {
+        let (addr, _g) = serve(&format!("wire-sql3723-fn-{commit}"));
         let mut a = connect(addr, "alice");
         ok(&mut a, CREATE_T, "CREATE TABLE", b'I');
-        for s in setup {
-            let r = simple(&mut a, s, None);
-            assert_eq!(r.err, None, "{name}: {s}");
-        }
+        let r = simple(
+            &mut a,
+            "CREATE FUNCTION f3723() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;",
+            None,
+        );
+        assert_eq!(r.err, None);
         ok(&mut a, "BEGIN;", "BEGIN", b'T');
-        for d in ddl {
+        for d in ["CREATE ROLE rx;", "DROP FUNCTION f3723;"] {
             let r = simple(&mut a, d, None);
-            assert_eq!(r.err, None, "{name}: {d}");
+            assert_eq!(r.err, None, "{d}");
         }
-        // `CopyInResponse` を受けると panic する（`data` が `None`）。
-        let r = extended(&mut a, COPY_FROM, None);
-        assert_eq!(r.err.map(|e| e.0), Some("0A000".to_string()), "{name}");
-        assert!(!r.copy_in, "{name}");
-        assert_eq!(r.status, b'E', "{name}");
-        ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
-        assert_eq!(count_rows(&mut a, "t"), Ok(0), "{name}");
+        let r = extended(&mut a, COPY_FROM, Some(DATA));
+        assert_eq!(r.err, None, "commit={commit}");
+        assert!(r.copy_in, "commit={commit}");
+        assert_eq!(r.status, b'T', "commit={commit}");
+        if commit {
+            ok(&mut a, "COMMIT;", "COMMIT", b'I');
+            assert!(count_rows(&mut a, "t").is_ok_and(|n| n > 0));
+        } else {
+            ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
+            assert_eq!(count_rows(&mut a, "t"), Ok(0));
+        }
     }
 }
 

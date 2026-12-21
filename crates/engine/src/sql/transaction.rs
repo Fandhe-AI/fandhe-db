@@ -905,14 +905,17 @@ pub(crate) enum GuardedUnit {
     Policy,
     /// トリガの作成・削除。
     Trigger,
+    /// 関数の削除（`DROP FUNCTION`）。レジストリと関数 EXECUTE の拒否集合は write txn から引く。
+    Function,
 }
 
 /// 結線済みの単位の一覧。各単位の [`GuardedUnit::kinds`] は互いに素でなければならない。
-pub(crate) const GUARDED_UNITS: [GuardedUnit; 4] = [
+pub(crate) const GUARDED_UNITS: [GuardedUnit; 5] = [
     GuardedUnit::SchemaUsage,
     GuardedUnit::AclCatalog,
     GuardedUnit::Policy,
     GuardedUnit::Trigger,
+    GuardedUnit::Function,
 ];
 
 impl GuardedUnit {
@@ -923,6 +926,7 @@ impl GuardedUnit {
             Self::AclCatalog => ACL_CATALOG_KINDS,
             Self::Policy => GuardedMarks::of(GuardedKind::Policy),
             Self::Trigger => GuardedMarks::of(GuardedKind::Trigger),
+            Self::Function => GuardedMarks::of(GuardedKind::Function),
         }
     }
 
@@ -933,7 +937,7 @@ impl GuardedUnit {
 
     /// `COPY` を永続の宛先だけに限る単位か。
     pub(crate) const fn copy_persistent_only(self) -> bool {
-        matches!(self, Self::AclCatalog | Self::Trigger)
+        matches!(self, Self::AclCatalog | Self::Trigger | Self::Function)
     }
 }
 
@@ -2605,14 +2609,17 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
-    /// 暗黙トランザクションの共有 write txn へ UDF カタログを書いたこと（`CREATE [OR REPLACE]
-    /// FUNCTION`。Issue #2882）を記録する。`has_writes` を立て（立てないと COMMIT が書き込み txn を
+    /// 共有 write txn へ UDF カタログを書いたこと（`CREATE [OR REPLACE] FUNCTION`・`DROP FUNCTION`・
+    /// `DROP SCHEMA ... CASCADE`。Issue #2882）を記録する。関数行を書く経路は、この直後に
+    /// `EngineCore::reload_udfs_after_function_written` でレジストリを入れ直すこと。`has_writes` を立て（立てないと COMMIT が書き込み txn を
     /// 破棄してカタログの書き込みが落ちる）、commit 成功後に世代を進める scope を覚える。表は書かない
     /// ため `written_tables`・`written_by_tenant` には入れない（遅延 FK 検査の対象は増えない）。
     pub(crate) fn mark_function_written(&mut self, tenant_id: &str) {
         if let TxnState::Active(active) = &mut self.state {
             active.has_writes = true;
             active.function_scopes.insert(tenant_id.to_string());
+            // 関数の版: 見え方の版を進める（`ddl.started` が立つ Tx の準備済み文は版の食い違いで再 Parse へ乗る）。
+            active.ddl.view_epoch = active.ddl.view_epoch.saturating_add(1);
         }
     }
 
@@ -2695,8 +2702,8 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// 印の和が結線単位の和に収まるとき、その能力を返す（それ以外は `None`＝fail-closed）。
-    /// - 該当しない: 印が空・どの単位にも入らない種別（`Function` 等）を含む・混在で除外する状態
-    ///   （関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・SCHEMA 配下の作成／DROP・追加後の作成）を積んでいる。
+    /// - 該当しない: 印が空・どの単位にも入らない種別を含む・混在で除外する状態
+    ///   （`removed`・SCHEMA の改名／削除／要素つき作成・SCHEMA 配下の作成／DROP・追加後の作成）を積んでいる。
     /// - `Policy` だけの和は従来どおり、他の DDL を積んでいても結線する（ポリシーの適用点が write txn を読むため）。
     /// - 許可リストと読み取り元の述語はこの判定を共有する。片方だけ緩めない。
     pub(crate) fn guarded_wiring(&self) -> Option<GuardedWiring> {
@@ -2756,11 +2763,10 @@ impl<'e> SessionTransaction<'e> {
             .is_some_and(|w| w.is_open() && w.acl_reads_writer())
     }
 
-    /// 混在で write txn へそろえられない状態（関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・
+    /// 混在で write txn へそろえられない状態（`removed`・SCHEMA の改名／削除／要素つき作成・
     /// SCHEMA 配下の作成／DROP・追加後の作成）を積んでいない `Active` の Tx か。
     fn ddl_guarded_mixable(&self) -> bool {
         matches!(&self.state, TxnState::Active(_))
-            && !self.has_function_ddl()
             && !self.ddl_removed()
             && !self.ddl_schema_reshaped()
             && !self.ddl_schema_relations_dropped()
@@ -2995,7 +3001,6 @@ impl<'e> SessionTransaction<'e> {
     /// 戻らず、印と関数 DDL のどちらが先でも真になる（安全側）。
     pub(crate) fn ddl_removed(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.removed)
-            || (self.has_function_ddl() && self.ddl_acl_writer_marks())
     }
 
     /// ACL を write txn で引く結線済みの印（`RENAME TO`・`RENAME COLUMN`・`DROP COLUMN`・作り直し）のどれかが立っているか。
@@ -4042,6 +4047,11 @@ fn commit_active(
     // 確定済みの定義を読み直す。ここへ来るのは commit 成功時だけで、失敗・ROLLBACK では bump しない）。
     for scope in function_scopes {
         storage.bump_function_generation(scope);
+    }
+    // write txn から読んだ登録（未確定の定義を含みうる）は、確定済みカタログと突き合わせ直すまで
+    // 世代の fast path に乗せない（次の refresh が必ず読み直す）。
+    if session.udfs_mut().catalog_is_txn_bound() {
+        session.udfs_mut().mark_catalog_stale();
     }
     // DROP TABLE・DROP COLUMN が道連れに削除した所有 SEQUENCE のメモリ上の現在値を、commit 成功後にだけ
     // 捨てる（SQL-80・Issue #3313。失敗・ROLLBACK では何も変えない。内部 ID は再利用しないため、
@@ -5450,7 +5460,7 @@ mod tests {
     /// 返り値は `Option<(clean, open, acl_reads_writer, copy_persistent_only)>`（`None` は結線しない）。
     fn wiring_reference(kinds: &[GuardedKind], state: &str) -> Option<(bool, bool, bool, bool)> {
         use GuardedKind::*;
-        if kinds.is_empty() || kinds.contains(&Function) {
+        if kinds.is_empty() {
             return None;
         }
         let open = state != "removed";
@@ -5461,7 +5471,13 @@ mod tests {
         let acl = kinds.iter().any(|k| matches!(k, Privilege | Role | Owner));
         let usage = kinds.contains(&SchemaUsage);
         let trig = kinds.contains(&Trigger);
-        Some((state == "clean", open, open && (acl || usage), acl || trig))
+        let func = kinds.contains(&Function);
+        Some((
+            state == "clean",
+            open,
+            open && (acl || usage),
+            acl || trig || func,
+        ))
     }
 
     /// 全 128 の印の集合 × DDL の状態で、結線の有無と能力が参照モデルと一致する。
@@ -5548,11 +5564,11 @@ mod tests {
             (&[Trigger, Role], true, true),
             (&[SchemaUsage, Privilege], true, true),
             (&[SchemaUsage, Trigger, Policy], true, true),
-            (&[Function], false, false),
-            (&[Privilege, Function], false, false),
-            (&[Policy, Function], false, false),
-            (&[Trigger, Function], false, false),
-            (&[SchemaUsage, Function], false, false),
+            (&[Function], true, false),
+            (&[Privilege, Function], true, true),
+            (&[Policy, Function], true, false),
+            (&[Trigger, Function], true, false),
+            (&[SchemaUsage, Function], true, true),
             (
                 &[Privilege, Role, Owner, Policy, Trigger, SchemaUsage],
                 true,
@@ -5567,8 +5583,8 @@ mod tests {
             assert_eq!(txn.guarded_wiring().is_some(), wired, "{kinds:?}");
             assert_eq!(txn.ddl_acl_writer_wired(), writer, "{kinds:?}");
         }
-        // 関数 DDL と同居する混在は閉じる（Policy だけは従来どおり）。
-        for (kind, wired) in [(Policy, true), (Privilege, false), (Trigger, false)] {
+        // 関数 DDL と同居する混在も結線する（レジストリと関数 EXECUTE の拒否集合は write txn から引く）。
+        for (kind, wired) in [(Policy, true), (Privilege, true), (Trigger, true)] {
             let (mut txn, _ss) = explicit_txn(&storage);
             txn.mark_ddl_guarded(kind);
             txn.mark_function_written("t");
@@ -5579,9 +5595,13 @@ mod tests {
         txn.mark_ddl_guarded(Privilege);
         txn.savepoint("a", &ss).unwrap();
         txn.mark_ddl_guarded(Function);
-        assert!(txn.guarded_wiring().is_none());
+        assert!(txn
+            .guarded_wiring()
+            .is_some_and(|w| w.copy_persistent_only()));
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
-        assert!(txn.guarded_wiring().is_some());
+        assert!(txn
+            .guarded_wiring()
+            .is_some_and(|w| w.copy_persistent_only()));
     }
 
     /// 各単位の kinds は互いに素（単位が高々 1 つに定まる前提）。

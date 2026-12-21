@@ -363,6 +363,7 @@ mod sql4344_revoke_sqlstate_after_ddl;
 mod sql4345_guarded_mixtures;
 mod sql4346_oracle;
 mod sql4347_oracle;
+mod sql4350_udf_txn_refresh;
 mod sql4356_lateral_view_temp_rls;
 mod sql4360_explain_dml_multi_source;
 mod sql4364_lateral_view_resolution;

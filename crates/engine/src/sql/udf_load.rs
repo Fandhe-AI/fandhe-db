@@ -21,12 +21,9 @@ use crate::catalog::function::{FunctionDef, FunctionLanguage, ReturnShape, MAX_F
 use crate::sql::allowlist::{parse_stored_function_body, SqlSurfaceError};
 use crate::sql::cast::CastType;
 use crate::sql::udf_call::{commit_function_definition, prepare_function_for_catalog_load};
-use crate::sql::udf_call::{Expr, RoutineDefinition, RoutineReturn, UdfRegistry};
+use crate::sql::udf_call::{CatalogBinding, Expr, RoutineDefinition, RoutineReturn, UdfRegistry};
 use crate::sql::udf_ddl::udf_cast_from_function_type;
 use crate::storage::Storage;
-
-/// refresh に失敗したセッションが次回必ず再試行するための世代（実在の世代と一致しない値）。
-const STALE_GENERATION: u64 = u64::MAX;
 
 /// ロード失敗の固定エラー（tenant_id・内部キー・blob の断片を含めない）。
 fn load_failed() -> SqlSurfaceError {
@@ -152,6 +149,7 @@ pub(crate) fn load(
 
 /// 世代が変わっていれば再ロードする（Query／Parse の前）。未ロードのセッションは何もしない。
 /// 失敗したらカタログ由来を全部消し、次回再試行する（stale な定義で実行し続けない）。
+/// 出所が `Txn` の間は何も読まない（確定済みカタログで未確定の定義を上書きしない）。
 pub(crate) fn refresh(storage: &Storage, tenant_id: &str, registry: &mut UdfRegistry) {
     let Some(bound) = registry.catalog_scope() else {
         return;
@@ -160,12 +158,18 @@ pub(crate) fn refresh(storage: &Storage, tenant_id: &str, registry: &mut UdfRegi
         registry.remove_catalog_entries();
         return;
     }
-    if storage.function_generation(tenant_id) == registry.catalog_generation() {
-        return;
+    match registry.catalog_binding() {
+        CatalogBinding::Txn => return,
+        CatalogBinding::Committed { generation }
+            if storage.function_generation(tenant_id) == generation =>
+        {
+            return;
+        }
+        _ => {}
     }
     if load_into(storage, tenant_id, registry).is_err() {
         registry.remove_catalog_entries();
-        registry.set_catalog_binding(Some(tenant_id), STALE_GENERATION);
+        registry.set_catalog_binding(Some(tenant_id), CatalogBinding::Stale);
     }
 }
 
@@ -179,7 +183,40 @@ fn load_into(
     let defs = storage
         .list_functions(tenant_id)
         .map_err(|_| load_failed())?;
-    load_defs_into(defs, generation, tenant_id, registry)
+    load_defs_into(
+        defs,
+        CatalogBinding::Committed { generation },
+        tenant_id,
+        registry,
+    )
+}
+
+/// write txn の関数定義（未確定の DDL を含む）から `registry` を入れ直し、出所を `Txn` にする。
+/// - 前提: 認証済みの `tenant_id` を渡す。未ロード（scope 未束縛）のセッションは何もしない。
+/// - エラー: scope 不一致または読み取り失敗はカタログ由来を全部消して固定文言の `XX000`。
+///   確定済みカタログへは落ちない（fail-closed）。
+pub(crate) fn reload_from_txn(
+    write_txn: &redb::WriteTransaction,
+    tenant_id: &str,
+    registry: &mut UdfRegistry,
+) -> Result<(), SqlSurfaceError> {
+    // 未ロードのセッションは `refresh` と同じく何もしない（束縛しない）。
+    let Some(bound) = registry.catalog_scope() else {
+        return Ok(());
+    };
+    if bound != tenant_id {
+        registry.remove_catalog_entries();
+        return Err(load_failed());
+    }
+    let defs = match crate::catalog::function::list_functions_in_source(write_txn, tenant_id) {
+        Ok(d) => d,
+        Err(_) => {
+            registry.remove_catalog_entries();
+            registry.set_catalog_binding(Some(tenant_id), CatalogBinding::Txn);
+            return Err(load_failed());
+        }
+    };
+    load_defs_into(defs, CatalogBinding::Txn, tenant_id, registry)
 }
 
 /// 与えた読み取りスナップショットの関数定義だけからテナント `tenant_id` の UDF カタログを `registry`
@@ -201,14 +238,14 @@ pub(crate) fn load_from_snapshot(
     }
     let defs = crate::catalog::function::list_functions_in_source(read_txn, tenant_id)
         .map_err(|_| load_failed())?;
-    load_defs_into(defs, STALE_GENERATION, tenant_id, registry)
+    load_defs_into(defs, CatalogBinding::Stale, tenant_id, registry)
 }
 
 /// [`load_into`]・[`load_from_snapshot`] が共有する登録本体。`generation` を束縛世代として記録する
-/// （登録を阻む非カタログ登録があれば `STALE_GENERATION` に置き換える）。
+/// （登録を阻む非カタログ登録があれば、`Committed` を `Stale` に置き換える）。
 fn load_defs_into(
     mut defs: Vec<FunctionDef>,
-    generation: u64,
+    binding: CatalogBinding,
     tenant_id: &str,
     registry: &mut UdfRegistry,
 ) -> Result<(), SqlSurfaceError> {
@@ -305,10 +342,9 @@ fn load_defs_into(
             let lower = p.key.to_ascii_lowercase();
             registry.is_name_taken(&lower) && !registry.is_catalog_origin(&lower)
         });
-    let recorded = if blocked_by_local {
-        STALE_GENERATION
-    } else {
-        generation
+    let recorded = match binding {
+        CatalogBinding::Committed { .. } if blocked_by_local => CatalogBinding::Stale,
+        other => other,
     };
     registry.set_catalog_binding(Some(tenant_id), recorded);
     Ok(())
@@ -426,7 +462,12 @@ mod tests {
         assert!(reg.get("a").is_some() && reg.get("b").is_some());
         assert!(reg.get("orphan").is_none());
         // 恒久的にロード不能な定義が残っても世代は完了扱いで記録され、refresh が再ロードし続けない。
-        assert_eq!(reg.catalog_generation(), s.function_generation("t"));
+        assert_eq!(
+            reg.catalog_binding(),
+            CatalogBinding::Committed {
+                generation: s.function_generation("t")
+            }
+        );
     }
 
     /// 他テナントの定義はロードされず、束縛と異なるテナントでの load／refresh はカタログ由来を消す。
@@ -487,7 +528,12 @@ mod tests {
             .expect("f");
         load(&s, "t", &mut reg).expect("load");
         assert!(reg.is_catalog_origin("f"));
-        assert_eq!(reg.catalog_generation(), s.function_generation("t"));
+        assert_eq!(
+            reg.catalog_binding(),
+            CatalogBinding::Committed {
+                generation: s.function_generation("t")
+            }
+        );
     }
 
     /// カタログが満杯（MAX_FUNCTIONS 件）でロードされても、セッション限定の登録は MAX_SESSION_UDFS 件まで通り、
@@ -536,7 +582,12 @@ mod tests {
             .expect("orphan");
         load(&s, "t", &mut reg).expect("load");
         assert!(reg.get("orphan").is_none());
-        assert_eq!(reg.catalog_generation(), s.function_generation("t"));
+        assert_eq!(
+            reg.catalog_binding(),
+            CatalogBinding::Committed {
+                generation: s.function_generation("t")
+            }
+        );
     }
 
     /// 世代が進んだら refresh が再ロードし、カタログに無くなった定義は消える。

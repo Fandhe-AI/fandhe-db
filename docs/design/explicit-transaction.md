@@ -7015,7 +7015,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 ## #4348 の設計記録（Tx 対応の UDF refresh。SQL-80・SQL-66・SQL-40・TASK-349 のポインタ。親 #3533 の F3）
 
-設計だけを記録する。コード・テストは変えない。実装は engine が #4350、wire-server が #4351。`Function` の印は #4350 まで未結線のまま（固定文言の `0A000`）。
+設計だけを記録する。コード・テストは変えない。実装は engine が #4350、wire-server が #4351。`Function` の印は #4350 まで未結線のまま（固定文言の `0A000`）。（改訂: engine は #4350 で実装済み。「#4350 の実装記録」参照）
 
 ### 現状と fail-open の経路
 
@@ -7108,3 +7108,35 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - autocommit の既存の窓: commit から bump までの間に、他セッションが古いレジストリで直前に消えた関数を呼べる。Tx の設計とは独立した既存の挙動で、受け皿の Issue は未起票（要承認）。
 - 他セッションの DROP の後に準備済み文が陳腐化する件: `udf-catalog.md` の申し送りに記録済みの既存の未対応。
 - 複製適用の世代（`REPLICA_FUNCTION_EPOCH_KEY`）: 複製側では明示 Tx の DDL が無いので変更しない。
+
+## #4350 の実装記録（Tx 対応の UDF refresh と Function の結線。SQL-80・SQL-66・SQL-40 のポインタ。#4348 の設計の engine 側）
+
+「#4348 の設計記録」の D1〜D7 を engine に実装した。wire-server の呼び出しの切り替えは #4351。
+
+### 実装
+
+- 出所: `UdfRegistry` の束縛を `CatalogBinding { Committed { generation }, Txn, Stale }` にした（`STALE_GENERATION` は `Stale` に吸収）。確定済み側の `udf_load::refresh` は `Txn` の間は何も読まない。
+- 入れ直し: `udf_load::reload_from_txn(write_txn, tenant, registry)`。scope 不一致・読み取り失敗はカタログ由来を全部消して固定文言の `XX000`。未ロード（scope 未束縛）のセッションは何もしない。登録を阻む非カタログ登録（`blocked_by_local`）があっても出所は `Txn` のまま（`Txn` の間は世代を見ないため再試行の印は不要で、次の関数 DDL か COMMIT の後の `Stale` で読み直す）。
+- 選択点: `EngineCore::refresh_session_udfs_in_txn`（D1 の表）。関数行を書く 4 経路（`CREATE [OR REPLACE] FUNCTION`・`DROP FUNCTION`・`DROP SCHEMA ... CASCADE`・暗黙 Tx の同じ入口）は `mark_function_written` の直後に `reload_udfs_after_function_written` を呼ぶ。
+- 終了: `commit_active` が commit・世代の bump の後に、出所が `Txn` なら `Stale` にする。`ROLLBACK`・commit 失敗・暗黙 Tx の abort・`ROLLBACK TO` は既存の複製の復元（出所 `Txn` を含まない）で足りる。
+- 結線: `GuardedUnit::Function`（`acl_reads_writer = false`・`copy_persistent_only = true`）。`DROP FUNCTION ... CASCADE` は `Trigger` の印も立てる（巻き戻しは最初の印の snapshot 1 つ）。関数 EXECUTE の拒否集合は、関数 DDL を積んだ Tx では write txn から引く（`Latest` へ落とさない）。
+- 外したゲート: `ddl_guarded_mixable` と `ddl_removed` の関数 DDL の条件、`acl_writer_marks_with_function_ddl`（#4208 系の 3 か所）、`renamed_acl_writer` の関数 DDL の除外、`view_definition_precheck_blocked` の関数 DDL。#4208 系は関数 DDL × `DROP COLUMN`・`RENAME`・作り直しの組をオラクル（DDL を先に確定させた世界）と照合して一致を確認した（`sql3784_fnmix`・`sql4208`・`sql4345`〜`sql4347`）。
+
+### 設計からの差分
+
+- ロード失敗の Tx は復帰不可の失敗状態（`ROLLBACK` のみ）にした（`XX000` は既存の `fail_for` が復帰不可に倒す。設計の「`ROLLBACK TO` で復帰」より厳しい側）。
+- 準備済み文の版は `mark_function_written` が `view_epoch` を進めるだけにした。`catalog_view()` は `ddl.started` のままで、関数 DDL だけの Tx の準備済み文・カーソルの扱いは変えない（`is_some()` を `has_ddl()` の代わりに使う読み手があり、関数 DDL だけの Tx で受理している形を閉じないため）。関数 DDL だけの Tx で Parse の後に関数が変わる形は従来どおり。
+
+### 残る拒否と分類
+
+- 表・索引などの DDL の後の `CREATE [OR REPLACE] FUNCTION`: 意図的な拒否（`0A000`）。理由: 定義時の検証が確定済みカタログを読む（標準形の本体の関係の名前解決と件数の事前検査）ため、fail-closed に閉じる。受け皿は無い。
+- SCHEMA 配下の関数キーの未修飾名の解決（`reject_schema_keys_after_shape_change`）: #4031 の整理記録の意図的な拒否のまま。
+- 実体化ビュー（`txn_matview_ddl.rs`）の `has_function_ddl` の拒否: 本体の束縛の監査が済んでいないため閉じたまま（fail-closed）。受け皿: #3533。
+- 置換済みのビューの 2 回目の置換: 未対応。受け皿: #3533。
+- 和を見る読み手の監査: `Function` 単位を足したため、`GUARDED_UNITS`・`WIRED_GUARDED_KINDS`・参照モデル（`transaction.rs`・`txn_ddl.rs` の単体テスト）を同じ変更で見直した。`Function` 単位の COPY は永続の宛先に限る（`Trigger` と同じ）。
+- 拡張クエリの Bind・Execute の入口の一部は `function_acl_scope`（確定済みの ACL）を使う。関数 DDL を積んだ Tx がこの入口を通る形は #4351 の wire の経路の確認に回す。
+
+### テスト
+
+- lib: `core/udf_txn_refresh_tests.rs`（遅れた bump・ROLLBACK・COMMIT・読み取り失敗の `XX000`・scope 不一致）、`transaction.rs`・`txn_ddl.rs` の結線の参照モデル。
+- 結合: `sql4350_udf_txn_refresh.rs`（オラクルとの一致・ROLLBACK／COMMIT・3 テナント・CASCADE のトリガ）。固定テストの注記は `tracked: #4350` を 0 件にした。

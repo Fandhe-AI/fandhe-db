@@ -1,10 +1,10 @@
 //! 関数の DDL と作り直しが同じ Tx に入ったときの後続文（`RENAME TO` との混在も「旧 ACL が通らない」ことを確かめる）
 //! （SQL-80 のポインタ、Issue #3784。PR レビューの P0 指摘）。`renamed_acl_writer` は関数 DDL と同居すると
 //! 確定済みカタログの ACL を読むため、旧オブジェクトへの GRANT が新しいオブジェクトへ効かないよう、
-//! 後続文は固定文言の `0A000` で閉じる。どの順序・入口でも `ok` にならない（fail-closed）。
+//! 後続文は共有 write txn の ACL で判定する（Issue #4350）。旧 ACL のロールは、どの順序・入口でも作り直した関係を読めない。
 
 use crate::sql3737_common::copy_in;
-use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session, ddl_session_for, ext, tx};
+use crate::sql3737_txn_update_delete_triggers::{auto, ctx, ddl_session, ddl_session_for, ext, tx};
 use crate::sql3782_common::{step_ok, tag, Worlds};
 use engine::sql::mode::SessionState;
 
@@ -41,6 +41,7 @@ const CLOSED: &str = "0A000: not supported inside an explicit transaction: this 
 /// 関数 DDL と作り直しが同居した Tx の簡易・拡張クエリは、ACL を共有 write txn で判定するため、作り直した関係に付与の無い旧 ACL の
 /// ロールは基準（同じ DDL を確定させた世界）と同じ `42501`（Issue #4343・#4344）。
 const DENIED: &str = "42501: permission denied for relation";
+const DENIED_SEQ: &str = "42501: permission denied";
 const ABORT: &str =
     "25P02: current transaction is aborted, commands ignored until end of transaction block";
 const MISSING_VW: &str = "42P01: undefined table: vw";
@@ -92,7 +93,7 @@ const FORMS: &[Form] = &[
         label: "sequence",
         ddl: &["DROP SEQUENCE sq", "CREATE SEQUENCE sq START 100"],
         stmt: "INSERT INTO p (id, n) VALUES (1, nextval('sq'))",
-        first: (CLOSED, CLOSED),
+        first: (DENIED_SEQ, DENIED_SEQ),
         first_ddl_closed: false,
         last: (ABORT, ABORT),
     },
@@ -111,15 +112,15 @@ const FORMS: &[Form] = &[
             "ALTER TABLE ct ADD COLUMN a INTEGER",
         ],
         stmt: "SELECT a FROM ct",
-        first: (ABORT, ABORT),
-        first_ddl_closed: true,
+        first: (DENIED, DENIED),
+        first_ddl_closed: false,
         last: (ABORT, ABORT),
     },
     Form {
         label: "rename-new-name",
         ddl: &["ALTER TABLE t RENAME TO u"],
         stmt: "SELECT id FROM u",
-        first: ("42P01: undefined table: u", "42P01: undefined table: u"),
+        first: ("ok SELECT 1 [1]", "ok SELECT 1 [1]"),
         first_ddl_closed: false,
         last: (ABORT, "42P01: undefined table: u"),
     },
@@ -171,6 +172,17 @@ fn function_ddl_mixed_with_recreate_or_rename_never_lets_old_acl_through() {
             let (ddl, got) = observe(&w, f, true, use_ext);
             let want = if use_ext { f.first.1 } else { f.first.0 };
             assert_eq!(got, want, "{} fn-first ext={use_ext}", f.label);
+            // 関数 DDL が先の順は、同じ DDL を確定させた世界（基準）の応答と一致する。
+            let mut committed: Vec<&str> = vec![FN];
+            committed.extend(f.ddl);
+            let ow = Worlds::new(&format!("sql3784-fnmix-o-{}", f.label), SETUP, &committed);
+            let oracle = ow.oracle_run(&mut role(2), &[f.stmt]);
+            assert_eq!(
+                oracle.first().map(String::as_str),
+                Some(got.as_str()),
+                "{} oracle",
+                f.label
+            );
             if f.first_ddl_closed {
                 assert_eq!(ddl.last().map(String::as_str), Some(CLOSED), "{}", f.label);
             } else {
@@ -331,10 +343,9 @@ fn rollback_to_keeps_the_function_ddl_restriction() {
     let _ = tx(core, "alice", &mut owner, &mut t, "ROLLBACK");
 }
 
-/// DDL の前に Parse した文を DDL の後に Execute する形、Parse・Describe の段も、旧 ACL の列・型を見せず閉じる。
+/// DDL の前に Parse した文を DDL の後に Execute する形、Parse・Describe の段も、旧 ACL の列・型を見せない。
 #[test]
-// intentional: docs/design/explicit-transaction.md
-fn portal_and_describe_are_closed_after_function_ddl_and_recreate() {
+fn portal_and_describe_never_show_the_old_acl_after_function_ddl_and_recreate() {
     let w = Worlds::new("sql3784-fnmix-portal", SETUP, &[]);
     let core = &w.stacked;
     let mut owner = ddl_session();
@@ -352,13 +363,23 @@ fn portal_and_describe_are_closed_after_function_ddl_and_recreate() {
     ] {
         step_ok(core, &mut owner, &mut t, d);
     }
-    // DDL の前の Parse の結果を DDL の後に再利用する形（Bind・Execute）。
+    // DDL の前の Parse の結果を DDL の後に再利用する形（Bind・Execute）。再 Parse か実行の段で `42501`。
     let refreshed = core.refresh_prepared_in_txn(&sub, &t, &std::sync::Arc::new(before));
     let shown = match &refreshed {
-        Ok(_) => "ok".to_string(),
         Err(e) => format!("{}: {e}", e.wire_code()),
+        Ok(r) => {
+            let mut sub = role(2);
+            match core.bind_refreshed_in_txn(&sub, &t, r, &[]) {
+                Err(e) => format!("{}: {e}", e.wire_code()),
+                Ok(p) => match core.execute_prepared_in_txn(&ctx("alice"), &mut sub, &mut t, r, &p)
+                {
+                    Ok(_) => "ok".to_string(),
+                    Err(e) => format!("{}: {e}", e.wire_code()),
+                },
+            }
+        }
     };
-    assert!(shown == CLOSED || shown.starts_with("0A000"), "{shown}");
+    assert!(shown.starts_with("42501"), "{shown}");
     // DDL の後の Parse（Describe の入口）は、作り直した表に付与の無い旧 ACL のロールを基準と同じ `42501` で拒否する（Issue #4343）。
     let parsed = core.parse_sql_prepared_with_declared_in_txn(&sub, &t, q, &[]);
     let shown = match &parsed {
@@ -369,9 +390,9 @@ fn portal_and_describe_are_closed_after_function_ddl_and_recreate() {
     let _ = tx(core, "alice", &mut owner, &mut t, "ROLLBACK");
 }
 
-/// 暗黙 Tx（複数文の簡易クエリ）でも、関数 DDL・作り直し・参照が同じメッセージに入ると参照は閉じて全体が戻る。
+/// 暗黙 Tx（複数文の簡易クエリ）でも、関数 DDL・作り直し・参照が同じメッセージに入ると新しい表を読み、全体が戻る。
 #[test]
-fn implicit_transaction_message_is_closed_and_rolled_back() {
+fn implicit_transaction_message_reads_the_recreated_table_and_rolls_back() {
     let w = Worlds::new("sql3784-fnmix-implicit", SETUP, &[]);
     let core = &w.stacked;
     let mut session = ddl_session();
@@ -388,7 +409,11 @@ fn implicit_transaction_message_is_closed_and_rolled_back() {
         got.push(tag(&tx(core, "alice", &mut session, &mut t, q)));
     }
     t.abort_implicit();
-    assert_eq!(got.last().map(String::as_str), Some(CLOSED), "{got:?}");
+    assert_eq!(
+        got.last().map(String::as_str),
+        Some("ok SELECT 0 []"),
+        "{got:?}"
+    );
     // 全体が戻る: 旧表の行が残る。
     assert_eq!(
         w.stacked_run(&mut ddl_session(), &[], &["SELECT id FROM t"]),

@@ -932,9 +932,9 @@ fn set_default_nextval_after_restart_draws_from_the_restarted_position() {
     assert_eq!(column_n(&core), vec![1, 2, 1]);
 }
 
-// tracked: #4350
+/// `CREATE FUNCTION` の後の `CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA` は受理し、COMMIT で確定する（Issue #4350）。
 #[test]
-fn view_replace_and_schema_with_elements_are_rejected_after_create_function_in_the_txn() {
+fn view_replace_and_schema_with_elements_are_accepted_after_create_function_in_the_txn() {
     let (core, _g) = new_core("sql3554-after-function");
     auto_ok(&core, "alice", CREATE_T);
     auto_ok(&core, "alice", "CREATE VIEW v AS SELECT id FROM t");
@@ -951,11 +951,7 @@ fn view_replace_and_schema_with_elements_are_rejected_after_create_function_in_t
             &mut txn,
             "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
         );
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, sql),
-            "0A000",
-            "{sql}"
-        );
+        tx_ok(&core, &mut session, &mut txn, sql);
         rollback(&core, &mut session, &mut txn);
     }
 }

@@ -213,6 +213,8 @@ mod matview_no_data_expiry_tests;
 mod matview_mark_cas_recheck_tests;
 // VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
+mod udf_txn_refresh_tests;
+#[cfg(test)]
 mod view_precheck_source_tests;
 // commit 記録（SQL-38・Issue #2404）。
 #[cfg(test)]
@@ -13165,6 +13167,46 @@ impl EngineCore {
         crate::sql::udf_load::refresh(&self.storage, ctx.tenant_id(), session.udfs_mut());
     }
 
+    /// Tx 対応の refresh（単一の選択点）。関数 DDL を積んだ `Active` の Tx は write txn から読み直し
+    /// （出所が `Txn` なら何もしない）、それ以外は従来の確定済みカタログの refresh に従う。
+    /// `Failed`・`FailedRecoverable` では何も読まない。
+    /// - エラー: write txn の読み取り失敗は固定文言の `XX000`。Tx は復帰不可の失敗状態へ遷移する。
+    pub fn refresh_session_udfs_in_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::transaction::TransactionStatus as TxnStatus;
+        match txn.status() {
+            TxnStatus::InTransaction if txn.has_function_ddl() => {
+                if session.udfs_mut().catalog_is_txn_bound() {
+                    return Ok(());
+                }
+                let Some(write_txn) = txn.write_txn() else {
+                    txn.fail_unrecoverable();
+                    return Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+                        detail: "could not load function catalog".to_string(),
+                    });
+                };
+                if let Err(e) = crate::sql::udf_load::reload_from_txn(
+                    write_txn,
+                    ctx.tenant_id(),
+                    session.udfs_mut(),
+                ) {
+                    txn.fail_unrecoverable();
+                    return Err(e);
+                }
+                Ok(())
+            }
+            TxnStatus::Idle | TxnStatus::InTransaction => {
+                crate::sql::udf_load::refresh(&self.storage, ctx.tenant_id(), session.udfs_mut());
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `execute_sql_in_session_unscrubbed` の公開入口。判定順序・エラー契約・実行結果は同関数と同一で、
     /// 出口でだけ SCHEMA 配下の relation の内部キー（`#<id>.<name>`）を利用者向けの
     /// `<schema>.<name>` へ戻す（TABLE-27・Issue #1717、ADR D2。内部 ID を文言へ出さない）。
@@ -13381,6 +13423,15 @@ impl EngineCore {
             .or_else(|| {
                 txn.guarded_wiring()
                     .and_then(|_| txn_ddl::acl_source_for_txn(txn))
+            })
+            // 関数 DDL を積んだ Tx は、DROP で消えた ACL 行・新しい関数の既定権限を write txn から引く
+            // （確定済みの ACL へ落とさない）。
+            .or_else(|| {
+                (txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
+                    && txn.has_function_ddl())
+                .then(|| txn.write_txn())
+                .flatten()
+                .map(crate::sql::privilege_gate::read::AclSource::Writer)
             });
         let _function_acl_scope = match function_acl_src {
             Some(src) => self.function_acl_scope_src(ctx, session, src)?,

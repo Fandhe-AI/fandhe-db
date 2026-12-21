@@ -122,8 +122,8 @@ fn joined_forms_match_the_oracle_for_every_accepted_state() {
     assert!(denied > 0, "no denied cell observed");
 }
 
-/// 関数 DDL・`removed`・SCHEMA の改名／削除との混在は、結合形も固定文言の `0A000`（名前なし）のまま。
-// tracked: #4335, #4338, #4350
+/// `removed`・SCHEMA の改名／削除との混在は、結合形も固定文言の `0A000`（名前なし）のまま。
+// tracked: #4335, #4338
 #[test]
 fn closed_mixtures_keep_joined_forms_rejected_without_names() {
     let removed = Mix {

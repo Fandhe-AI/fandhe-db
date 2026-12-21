@@ -4465,3 +4465,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計だけの変更。コード・テスト・依存・`unsafe`・公開 API・CI の変更なし。
 - 記録先: `explicit-transaction.md`「#4348 の設計記録」（Tx 中は write txn から読み直し、確定済みカタログも世代も読まない。出所の型・`ROLLBACK`／`ROLLBACK TO` の扱い・`DROP FUNCTION ... CASCADE` の Trigger の印・テストの観点）。`udf-catalog.md` の世代の項に改訂注記を足した。
 - 実装の受け皿: engine は #4350、wire-server は #4351。
+
+## Issue #4350: Tx 対応の UDF refresh と関数 DDL の後の後続文の受理（SQL-80・SQL-66・SQL-40 のポインタ。親 #3533。#4348 の engine 側）
+
+- 変更: `UdfRegistry` の束縛を出所（`Committed`・`Txn`・`Stale`）にし、関数 DDL の直後に write txn から入れ直す。`EngineCore::refresh_session_udfs_in_txn` を新設した。`GuardedUnit::Function` を結線し、`DROP FUNCTION ... CASCADE` は `Trigger` の印も立てる。COMMIT の後は `Stale`。
+- 記録先: `explicit-transaction.md`「#4350 の実装記録」。`tracked: #4350` の注記は 0 件にした。
+- 対象外: wire-server の呼び出しの切り替えと並行シナリオの wire 結合テスト（#4351）、表の DDL の後の `CREATE FUNCTION`（意図的な拒否）、実体化ビューの関数 DDL の拒否・置換済みビューの再置換（#3533）。セキュリティ監査（subagent）は未実施。
