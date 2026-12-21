@@ -23,7 +23,7 @@ pub(crate) mod integrity_audit;
 mod unique_index;
 
 use crate::catalog::{
-    CatalogError, ColumnType, ForeignKeyDef, ForeignKeyDeferrability, ForeignKeyMatch,
+    CatalogError, ColumnType, ForeignKeyDef, ForeignKeyDeferrability, ForeignKeyMatch, ParentEvent,
     ReferentialAction, TableSchema,
 };
 use crate::row_codec::ScalarRef;
@@ -548,6 +548,24 @@ impl FkCheckMode {
         match self {
             FkCheckMode::All => true,
             FkCheckMode::ImmediateOnly => !fk_is_deferred_now(write_txn, child_table, fk),
+            FkCheckMode::Skip => false,
+        }
+    }
+
+    /// 親側（参照先の変更）の検査に `fk` を含めるか。`ev` の側が `RESTRICT` の FK は、
+    /// 遅延属性・`SET CONSTRAINTS` に関わらず常に含める（`Skip` は親側では使われない）。
+    fn includes_parent_side(
+        self,
+        write_txn: &redb::WriteTransaction,
+        child_table: &str,
+        fk: &ForeignKeyDef,
+        ev: ParentEvent,
+    ) -> bool {
+        match self {
+            FkCheckMode::All => true,
+            FkCheckMode::ImmediateOnly => {
+                fk.restricts(ev) || !fk_is_deferred_now(write_txn, child_table, fk)
+            }
             FkCheckMode::Skip => false,
         }
     }
@@ -3801,7 +3819,8 @@ pub(crate) fn prepare_referenced_key_indexes_in_txn(
 ///   読み書きしない（RLS-9・RLS-10 (c)。テナント所有の不可視行は対象に含む）。
 /// - 上限: 連鎖の深さ・総行数が [`MAX_REFERENTIAL_ACTION_DEPTH`]・[`MAX_REFERENTIAL_ACTION_ROWS`] を超えたら
 ///   [`TenantWriteError::ReferentialActionLimitExceeded`]（副作用ゼロ。適用前に判定）。
-/// - `fk_mode` が `ImmediateOnly` のとき `INITIALLY DEFERRED` の FK は除き、COMMIT 時の [`enforce_deferred_foreign_keys_in_txn`] へ先送りする。
+/// - `fk_mode` が `ImmediateOnly` のとき、実効モードが遅延の FK は除き、COMMIT 時の [`enforce_deferred_foreign_keys_in_txn`] へ先送りする。
+///   ただし親側でそのイベントの側が `RESTRICT` の FK は除かない（常に文単位）。
 /// - 先に `table_name` の行を物理削除する呼び出し元は、その前に [`prepare_referenced_key_indexes_in_txn`] を呼ぶ。
 pub(crate) fn enforce_referencing_rows_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -3909,7 +3928,14 @@ pub(crate) fn enforce_referencing_rows_with_triggers_in_txn(
                 continue;
             }
         }
-        if !fk_mode.includes(write_txn, &child_schema.name, fk) {
+        let parent_event = match change {
+            ReferencedRowsChange::Removed { .. } | ReferencedRowsChange::Truncated => {
+                ParentEvent::Delete
+            }
+            ReferencedRowsChange::ColumnsUpdated { .. }
+            | ReferencedRowsChange::AllColumnsReplaced { .. } => ParentEvent::Update,
+        };
+        if !fk_mode.includes_parent_side(write_txn, &child_schema.name, fk, parent_event) {
             continue;
         }
         let child_columns = fk.columns().to_vec();
@@ -4069,7 +4095,8 @@ fn verify_no_action_backstop_by_scan(
 ) -> Result<(), TenantWriteError> {
     let referencing = crate::catalog::referencing_foreign_keys_in_txn(write_txn, table_name)?;
     for (child_schema, fk) in &referencing {
-        if !fk_mode.includes(write_txn, &child_schema.name, fk) {
+        // 連鎖で変わった表は変更の種別を追跡しないため、どちらかが RESTRICT なら即時側に倒す。
+        if !fk_mode.includes_parent_side(write_txn, &child_schema.name, fk, ParentEvent::Either) {
             continue;
         }
         enforce_referencing_rows_by_scan_for_fk(
@@ -4238,7 +4265,7 @@ fn propagate_referential_actions(
                 fk.on_update()
             }
         };
-        if matches!(action, ReferentialAction::NoAction) {
+        if !action.modifies_rows() {
             continue;
         }
 
@@ -4999,8 +5026,8 @@ fn build_action_assignments(
                 .map(|(&idx, value)| (idx, value.clone()))
                 .collect())
         }
-        ReferentialAction::NoAction => Err(internal(
-            "NO ACTION must not reach apply_referential_action",
+        ReferentialAction::NoAction | ReferentialAction::Restrict => Err(internal(
+            "NO ACTION and RESTRICT must not reach apply_referential_action",
         )),
     }
 }

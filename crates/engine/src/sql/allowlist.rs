@@ -6603,7 +6603,7 @@ pub(crate) fn reject_generated_fk_referential_actions(
         if !fk.columns().iter().any(|c| generated.contains(&c.as_str())) {
             continue;
         }
-        let bad_update = fk.on_update() != ReferentialAction::NoAction;
+        let bad_update = fk.on_update().modifies_rows();
         let bad_delete = matches!(
             fk.on_delete(),
             ReferentialAction::SetNull | ReferentialAction::SetDefault
@@ -17956,8 +17956,8 @@ impl<'a> Parser<'a> {
     /// （`catalog::Storage::create_table` の write トランザクション内で判定する）。参照先列を省略した場合は
     /// 空リストを返す（参照先の主キー、未宣言なら `id` へ解決される）。
     ///
-    /// - `ON DELETE`／`ON UPDATE`: それぞれ `NO ACTION`・`RESTRICT`（いずれも [`ReferentialAction::NoAction`]
-    ///   へ正規化）・`CASCADE`・`SET NULL`・`SET DEFAULT` を各 1 回まで受理する。列リスト形の
+    /// - `ON DELETE`／`ON UPDATE`: それぞれ `NO ACTION`・`RESTRICT`（[`ReferentialAction::Restrict`]。
+    ///   `DEFERRABLE` と併用できる）・`CASCADE`・`SET NULL`・`SET DEFAULT` を各 1 回まで受理する。列リスト形の
     ///   `SET NULL (col, ...)`・`SET DEFAULT (col, ...)` は未実装、重複指定とともに `42601`。
     /// - `MATCH {SIMPLE|FULL}`: 列リストの直後・`ON` 句の前にのみ置ける。`MATCH PARTIAL`・重複・`ON` 句より後ろの
     ///   `MATCH` はここで消費されず、呼び出し元の後続判定が余剰トークンとして `42601` で拒否する。
@@ -17999,20 +17999,12 @@ impl<'a> Parser<'a> {
         };
         let mut seen_delete = false;
         let mut seen_update = false;
-        // `ON DELETE`／`ON UPDATE` に `RESTRICT` が指定されたか。`RESTRICT` は SQL 標準上つねに
-        // 即時検査（非遅延）の参照動作で、`DEFERRABLE` と併用すると「RESTRICT なのに COMMIT
-        // まで検査を遅延する」契約違反になりうる（`INITIALLY DEFERRED` の宣言、または `SET CONSTRAINTS ...
-        // DEFERRED` による切り替え〔Issue #4242〕。`constraint::FkCheckMode::includes` は `deferrability` のみで
-        // 文単位検査の対象可否を決め、参照動作〔`NO ACTION`／`RESTRICT`〕を保持しない）。参照動作を保持して
-        // 個別に即時検査する経路は持たず、下の検査で宣言そのものを fail-closed に拒否する。
-        let mut on_delete_restrict = false;
-        let mut on_update_restrict = false;
         while self.peek_ident_matches("ON") {
             self.advance();
-            let (seen, slot, restrict_flag) = if self.peek_ident_matches("DELETE") {
-                (&mut seen_delete, &mut on_delete, &mut on_delete_restrict)
+            let (seen, slot) = if self.peek_ident_matches("DELETE") {
+                (&mut seen_delete, &mut on_delete)
             } else if self.peek_ident_matches("UPDATE") {
-                (&mut seen_update, &mut on_update, &mut on_update_restrict)
+                (&mut seen_update, &mut on_update)
             } else {
                 return Err(SqlSurfaceError::unsupported(
                     "expected DELETE or UPDATE after ON in FOREIGN KEY",
@@ -18031,8 +18023,7 @@ impl<'a> Parser<'a> {
                 crate::catalog::ReferentialAction::NoAction
             } else if self.peek_ident_matches("RESTRICT") {
                 self.advance();
-                *restrict_flag = true;
-                crate::catalog::ReferentialAction::NoAction
+                crate::catalog::ReferentialAction::Restrict
             } else if self.peek_ident_matches("CASCADE") {
                 self.advance();
                 crate::catalog::ReferentialAction::Cascade
@@ -18133,17 +18124,6 @@ impl<'a> Parser<'a> {
         } else {
             crate::catalog::ForeignKeyDeferrability::NotDeferrable
         };
-        // `RESTRICT`（即時検査が契約）と `DEFERRABLE`（`INITIALLY DEFERRED` の宣言、または
-        // `SET CONSTRAINTS ... DEFERRED` で COMMIT まで検査を遅延できる）の併用を fail-closed に拒否する
-        // （`docs/design/foreign-key.md` D17。上の `on_delete_restrict`／`on_update_restrict` 参照）。
-        if deferrability != crate::catalog::ForeignKeyDeferrability::NotDeferrable
-            && (on_delete_restrict || on_update_restrict)
-        {
-            return Err(SqlSurfaceError::unsupported(
-                "ON DELETE RESTRICT / ON UPDATE RESTRICT cannot be combined with DEFERRABLE",
-            ));
-        }
-
         Ok(ParsedReferences {
             parent_table,
             parent_columns,

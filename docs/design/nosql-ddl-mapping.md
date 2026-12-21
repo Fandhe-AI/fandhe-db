@@ -72,7 +72,8 @@ validate_drop_table_tokens}`（`pub(crate)` → `pub` へ Issue #910 で公開�
   の固定トークン列への `match` だけで写像する（`ddl.rs::
   referential_action_tokens`）。JSON 文字列値を `Token::Ident` へ直接転用
   しない点は識別子と同じ注入防止方針。省略時はトークンを生成せず engine
-  既定の `NO ACTION` に委ねる（現行挙動と完全互換）。語彙外・非文字列値は
+  既定の `NO ACTION` に委ねる（現行挙動と完全互換）。`restrict` は `RESTRICT` として
+  保存される（SQL 表層と同じ。Issue #4509）。語彙外・非文字列値は
   `42601`。
 
 ## 配列の JSON 表現（Issue #1409・NOSQL-13。spec に規定がないため本リポで決定）

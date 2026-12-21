@@ -473,7 +473,7 @@ fn walk_referential_children(
                 fk.on_update()
             };
             let child_delete = match action {
-                ReferentialAction::NoAction => continue,
+                ReferentialAction::NoAction | ReferentialAction::Restrict => continue,
                 ReferentialAction::Cascade => delete,
                 ReferentialAction::SetNull | ReferentialAction::SetDefault => false,
             };

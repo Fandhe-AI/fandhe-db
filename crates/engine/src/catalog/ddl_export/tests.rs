@@ -246,6 +246,25 @@ fn foreign_key_statement_lists_every_option_and_never_concatenates_raw_names() {
          REFERENCES \"parents\" (\"pk\") MATCH FULL ON DELETE CASCADE ON UPDATE SET NULL \
          DEFERRABLE INITIALLY DEFERRED"
     );
+    // `RESTRICT` は必ず描画する（落とすと復元後に遅延できる `NO ACTION` へ化ける）。
+    let restrict = ForeignKeyDef::new(
+        vec!["pid".to_string()],
+        "parents".to_string(),
+        vec!["pk".to_string()],
+        ReferentialAction::Restrict,
+        ReferentialAction::Restrict,
+    )
+    .with_name("fk_r".to_string())
+    .with_options(
+        ForeignKeyMatch::Simple,
+        ForeignKeyDeferrability::DeferrableInitiallyImmediate,
+    );
+    let sql =
+        table::render_foreign_key::<Infallible>(&ctx, "child", &restrict, false).expect("render");
+    assert!(
+        sql.ends_with("ON DELETE RESTRICT ON UPDATE RESTRICT DEFERRABLE INITIALLY IMMEDIATE"),
+        "{sql}"
+    );
     // 参照先が暗黙 id（旧方式の表）の外部キーは戻せない。
     let to_id = ForeignKeyDef::new(
         vec!["pid".to_string()],

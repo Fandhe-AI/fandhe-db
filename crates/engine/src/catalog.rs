@@ -60,6 +60,8 @@ mod generated_column_catalog_tests;
 pub(crate) mod legacy_id_migration;
 #[cfg(test)]
 mod rename_interrupt_tests;
+#[cfg(test)]
+mod restrict_catalog_tests;
 pub(crate) mod rowid_alloc;
 #[cfg(test)]
 mod rowid_gate_tests;
@@ -3995,6 +3997,17 @@ const CATALOG_FORMAT_VERSION_V15: &str = "v15";
 /// として fail-closed に拒否する（前方互換は持たない）。
 const CATALOG_FORMAT_VERSION_V16: &str = "v16";
 
+/// カタログ v17（TABLE-17・Issue #4509）。`FOREIGN KEY` の `RESTRICT` を区別して持つ版。
+/// - 形: v16 と同じ本体（7 フィールド列行・`pkname:`・`rowmode:`・名前付き `fk:` 行）で、
+///   `rowmode:` は `legacy` も許し、`gens:` は 0 件を許す。`fk:` 行の参照アクションに
+///   `restrict` を許す（v16 以前では語彙外で `CorruptSchema`）。
+/// - 選択: いずれかの FK が `RESTRICT` を持つ、または遅延属性が `DEFERRABLE INITIALLY IMMEDIATE`
+///   のスキーマだけが書く。旧版の `noaction…:deferrable` は `RESTRICT` と区別できないため、
+///   旧版の読み込み時は `RESTRICT` として扱う（fail-closed。`docs/design/foreign-key.md` D28）。
+///   該当 FK が 0 件の v17 は decode で拒否する（正規形の一意性）。
+/// - 前方互換: 旧バイナリは未知の版として拒否する。
+const CATALOG_FORMAT_VERSION_V17: &str = "v17";
+
 /// 生成列 1 件あたりの正規描画の式のバイト長上限（[`MAX_CHECK_PREDICATE_SQL_LEN`] と同値。
 /// TABLE-50・Issue #3327）。decode 時はアロケーション前に検査する。
 pub(crate) const MAX_GENERATED_EXPRESSION_SQL_LEN: usize = MAX_CHECK_PREDICATE_SQL_LEN;
@@ -4008,7 +4021,7 @@ pub(crate) const MAX_GENERATED_REFERENCED_COLUMNS: usize = MAX_CHECK_REFERENCED_
 /// 必ずここへ追記すること——見落とすと参照先側の書き込み検査
 /// （`constraint::enforce_referencing_rows_in_txn`）と `DROP TABLE` の依存検査
 /// （`2BP01`）の双方が fail-open になる。
-const FK_BEARING_FORMAT_VERSIONS: [&str; 9] = [
+const FK_BEARING_FORMAT_VERSIONS: [&str; 10] = [
     CATALOG_FORMAT_VERSION_V8,
     CATALOG_FORMAT_VERSION_V9,
     CATALOG_FORMAT_VERSION_V10,
@@ -4018,6 +4031,7 @@ const FK_BEARING_FORMAT_VERSIONS: [&str; 9] = [
     CATALOG_FORMAT_VERSION_V14,
     CATALOG_FORMAT_VERSION_V15,
     CATALOG_FORMAT_VERSION_V16,
+    CATALOG_FORMAT_VERSION_V17,
 ];
 
 /// 1 テーブルが持てる `CHECK` 制約数の上限（TABLE-16・TASK-204、Issue #906。
@@ -8980,15 +8994,34 @@ pub(crate) struct CheckConstraint {
 /// 参照（連鎖の適用 → 変更対象テーブル全体の事後検証、の 2 段構え）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferentialAction {
-    /// 既定。参照先の変更は、文の最後に行う事後検証（`23503`）でのみ扱う
-    /// （`RESTRICT` 宣言もここへ正規化し、区別して永続化しない）。
+    /// 既定。参照先の変更は、文の最後に行う事後検証（`23503`）でのみ扱う。
+    /// 遅延属性が許せば、親側の検査も `SET CONSTRAINTS` で COMMIT まで遅延できる。
     NoAction,
+    /// `RESTRICT`。行へは何も適用せず（`NoAction` と同じ）、親側の検査だけが
+    /// 遅延属性・`SET CONSTRAINTS` に関わらず常に文単位で行われる。子側の検査は遅延属性に従う。
+    Restrict,
     /// 参照元の行を連鎖的に削除・更新する。
     Cascade,
     /// 参照元の FK 列をすべて `NULL` にする。
     SetNull,
     /// 参照元の FK 列をそれぞれの列 `DEFAULT`（無ければ `NULL`）にする。
     SetDefault,
+}
+
+impl ReferentialAction {
+    /// 参照元の行を書き換えるアクションか（`NoAction`・`Restrict` は書き換えない）。
+    pub(crate) fn modifies_rows(self) -> bool {
+        !matches!(self, Self::NoAction | Self::Restrict)
+    }
+}
+
+/// 親側の変更の種別（どちらの参照アクションが検査の時点を決めるか）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentEvent {
+    Delete,
+    Update,
+    /// 種別を追跡していない事後検証。どちらかが `Restrict` なら即時側に倒す。
+    Either,
 }
 
 /// `FOREIGN KEY` 制約 1 件分の宣言（TABLE-17・TASK-205、Issue #907。参照
@@ -9108,6 +9141,16 @@ impl ForeignKeyDef {
         self.match_type = match_type;
         self.deferrability = deferrability;
         self
+    }
+
+    /// 親側の `ev` に対応する参照アクションが `RESTRICT` か（検査を遅延させない側）。
+    pub(crate) fn restricts(&self, ev: ParentEvent) -> bool {
+        let r = |a: ReferentialAction| a == ReferentialAction::Restrict;
+        match ev {
+            ParentEvent::Delete => r(self.on_delete),
+            ParentEvent::Update => r(self.on_update),
+            ParentEvent::Either => r(self.on_delete) || r(self.on_update),
+        }
     }
 
     /// `ON DELETE`／`ON UPDATE` のいずれかが `SET DEFAULT` か（時刻 DEFAULT 列との
@@ -11685,13 +11728,14 @@ fn encode_generated_section(out: &mut String, schema: &TableSchema) -> Result<()
 /// 件数の上限（生存列数）。
 ///
 /// 検証順序（CHECK の D2 と同じ。確保より前に上限を検査する）: `gens:` 行の存在・件数の数値形式・
-/// `1..=live_columns`（0 件は正規形の一意性違反）→ 各行の `gen:` 接頭辞・フィールド数 →
+/// `1..=live_columns`（0 件は正規形の一意性違反。`allow_empty` は v17 のみ）→ 各行の `gen:` 接頭辞・フィールド数 →
 /// 識別子形状 → 参照列数上限（`Vec` へ積む前）→ hex 長 → hex → UTF-8。生成列名の重複と、
 /// 参照列の実在・生成列どうしの参照の不在は呼び出し元の [`validate_schema`] が判定する。
 /// 返す値は `(生成列名, GeneratedColumnDef)` の列。
 fn parse_generated_section<'a>(
     lines: &mut impl Iterator<Item = &'a str>,
     live_columns: usize,
+    allow_empty: bool,
 ) -> std::result::Result<Vec<(String, GeneratedColumnDef)>, String> {
     let gens_line = lines
         .next()
@@ -11702,7 +11746,7 @@ fn parse_generated_section<'a>(
     let count: usize = count_str
         .parse()
         .map_err(|_| format!("malformed generated column count: {count_str:?}"))?;
-    if count == 0 {
+    if count == 0 && !allow_empty {
         return Err("v16 catalog format requires at least one generated column".to_string());
     }
     if count > live_columns {
@@ -11887,6 +11931,14 @@ fn encode_foreign_key_section(
 ) -> Result<()> {
     out.push_str(&format!("fks:{}\n", foreign_keys.len()));
     for fk in foreign_keys {
+        // `RESTRICT` は v17 専用。旧版へ書くと `NO ACTION` に化けるため内部エラーで拒否する。
+        if fk.on_delete == ReferentialAction::Restrict
+            || fk.on_update == ReferentialAction::Restrict
+        {
+            return Err(CatalogError::Invalid(
+                "RESTRICT requires catalog format v17".to_string(),
+            ));
+        }
         validate_relation_key(&fk.parent_table)?;
         for name in fk.columns.iter().chain(&fk.parent_columns) {
             validate_identifier(name)?;
@@ -11932,6 +11984,7 @@ fn encode_foreign_key_section(
 fn referential_action_token(action: ReferentialAction) -> &'static str {
     match action {
         ReferentialAction::NoAction => "noaction",
+        ReferentialAction::Restrict => "restrict",
         ReferentialAction::Cascade => "cascade",
         ReferentialAction::SetNull => "setnull",
         ReferentialAction::SetDefault => "setdefault",
@@ -11940,9 +11993,14 @@ fn referential_action_token(action: ReferentialAction) -> &'static str {
 
 /// [`referential_action_token`] の逆変換。語彙外のトークンは fail-closed に
 /// `Err` とする（decode 経路・軽量パーサーの双方が使う共有パーサー）。
-fn parse_referential_action_token(token: &str) -> std::result::Result<ReferentialAction, String> {
+/// `restrict` は v17 でのみ受理する（`allow_restrict`）。
+fn parse_referential_action_token(
+    token: &str,
+    allow_restrict: bool,
+) -> std::result::Result<ReferentialAction, String> {
     match token {
         "noaction" => Ok(ReferentialAction::NoAction),
+        "restrict" if allow_restrict => Ok(ReferentialAction::Restrict),
         "cascade" => Ok(ReferentialAction::Cascade),
         "setnull" => Ok(ReferentialAction::SetNull),
         "setdefault" => Ok(ReferentialAction::SetDefault),
@@ -12059,8 +12117,8 @@ fn parse_foreign_key_section<'a>(
                         return Err(format!("malformed foreign key line: {line:?}"));
                     }
                     (
-                        parse_referential_action_token(field1)?,
-                        parse_referential_action_token(field2)?,
+                        parse_referential_action_token(field1, false)?,
+                        parse_referential_action_token(field2, false)?,
                         field3,
                         field4,
                     )
@@ -12177,9 +12235,21 @@ fn parse_foreign_key_section<'a>(
 /// するために新設する書き込み専用の実装で、v8〜v11 の 5/7 フィールド後方互換
 /// 判別を持つ [`encode_foreign_key_section`] とは独立させる（名前フィールドの
 /// 追加だけが差分のため、既存の後方互換ロジックを複雑化させない）。
-fn encode_foreign_key_section_v12(out: &mut String, foreign_keys: &[ForeignKeyDef]) -> Result<()> {
+fn encode_foreign_key_section_v12(
+    out: &mut String,
+    foreign_keys: &[ForeignKeyDef],
+    allow_restrict: bool,
+) -> Result<()> {
     out.push_str(&format!("fks:{}\n", foreign_keys.len()));
     for fk in foreign_keys {
+        if !allow_restrict
+            && (fk.on_delete == ReferentialAction::Restrict
+                || fk.on_update == ReferentialAction::Restrict)
+        {
+            return Err(CatalogError::Invalid(
+                "RESTRICT requires catalog format v17".to_string(),
+            ));
+        }
         validate_identifier(&fk.name)?;
         validate_relation_key(&fk.parent_table)?;
         for name in fk.columns.iter().chain(&fk.parent_columns) {
@@ -12221,6 +12291,7 @@ fn encode_foreign_key_section_v12(out: &mut String, foreign_keys: &[ForeignKeyDe
 fn parse_foreign_key_section_v12<'a>(
     lines: &mut impl Iterator<Item = &'a str>,
     allow_empty: bool,
+    allow_restrict: bool,
 ) -> std::result::Result<Vec<ForeignKeyDef>, String> {
     let fks_line = lines
         .next()
@@ -12295,8 +12366,8 @@ fn parse_foreign_key_section_v12<'a>(
         if columns.len() != parent_columns.len() {
             return Err(format!("foreign key column count mismatch: {line:?}"));
         }
-        let on_delete = parse_referential_action_token(on_delete_field)?;
-        let on_update = parse_referential_action_token(on_update_field)?;
+        let on_delete = parse_referential_action_token(on_delete_field, allow_restrict)?;
+        let on_update = parse_referential_action_token(on_update_field, allow_restrict)?;
         let match_type = match match_field {
             "simple" => ForeignKeyMatch::Simple,
             "full" => ForeignKeyMatch::Full,
@@ -12394,7 +12465,13 @@ fn encode_schema_impl(schema: &TableSchema, require_live: bool) -> Result<Vec<u8
     let has_row_identity = schema.row_identity != RowIdentity::LegacyId;
     // v16 選択条件（TABLE-50・Issue #3327）: 生存列のどれかが生成列（最優先）。
     let has_generated = schema.columns.iter().any(|c| c.generated.is_some());
-    let v14_shape = has_fill_divergence || has_row_identity || has_generated;
+    // v17 選択条件（TABLE-17・Issue #4509）: `RESTRICT` を持つ、または遅延属性が
+    // `DEFERRABLE INITIALLY IMMEDIATE` の FK を持つ（最優先）。
+    let needs_v17 = schema.foreign_keys.iter().any(|fk| {
+        fk.restricts(ParentEvent::Either)
+            || fk.deferrability() == ForeignKeyDeferrability::DeferrableInitiallyImmediate
+    });
+    let v14_shape = has_fill_divergence || has_row_identity || has_generated || needs_v17;
     let has_unique = !schema.unique_constraints.is_empty();
     let has_check = !schema.checks.is_empty();
     let has_fk = !schema.foreign_keys.is_empty();
@@ -12471,7 +12548,9 @@ fn encode_schema_impl(schema: &TableSchema, require_live: bool) -> Result<Vec<u8
         // v13（Issue #1364）は v12 と同じ本体に `pk:` 行の直後の `pkname:` 行を
         // 足しただけの上位集合で、同じ出力経路を共有する（UNIQUE・FK の名前は
         // 常に明示形で書く）。
-        out.push_str(if has_generated {
+        out.push_str(if needs_v17 {
+            CATALOG_FORMAT_VERSION_V17
+        } else if has_generated {
             CATALOG_FORMAT_VERSION_V16
         } else if has_row_identity {
             CATALOG_FORMAT_VERSION_V15
@@ -12497,13 +12576,12 @@ fn encode_schema_impl(schema: &TableSchema, require_live: bool) -> Result<Vec<u8
             // 区別できなくなるため任意行にしない）。
             out.push_str("pkname:\n");
         }
-        if has_row_identity {
-            // v15 の `rowmode:` 行（TABLE-23）。非従来方式は採番方式と移行済みの 2 種。
+        if has_row_identity || needs_v17 {
+            // `rowmode:` 行（TABLE-23）。`legacy` は v17 だけが持つ。
             let mode = match schema.row_identity {
                 RowIdentity::Allocated => "allocated",
                 RowIdentity::MigratedId => "migrated",
-                // `has_row_identity` が偽のため到達しない。到達しても従来方式の印は書かない。
-                RowIdentity::LegacyId => "allocated",
+                RowIdentity::LegacyId => "legacy",
             };
             out.push_str(&format!("rowmode:{mode}\n"));
         }
@@ -12566,8 +12644,8 @@ fn encode_schema_impl(schema: &TableSchema, require_live: bool) -> Result<Vec<u8
             out.push('\n');
         }
         encode_check_section(&mut out, &schema.checks)?;
-        encode_foreign_key_section_v12(&mut out, &schema.foreign_keys)?;
-        if has_generated {
+        encode_foreign_key_section_v12(&mut out, &schema.foreign_keys, needs_v17)?;
+        if has_generated || needs_v17 {
             encode_generated_section(&mut out, schema)?;
         }
     } else if has_named_unique {
@@ -12935,6 +13013,7 @@ fn decode_schema_body(
         V14,
         V15,
         V16,
+        V17,
     }
     let format_version = match version_line {
         CATALOG_FORMAT_VERSION_LINE => FormatVersion::V2,
@@ -12952,6 +13031,7 @@ fn decode_schema_body(
         CATALOG_FORMAT_VERSION_V14 => FormatVersion::V14,
         CATALOG_FORMAT_VERSION_V15 => FormatVersion::V15,
         CATALOG_FORMAT_VERSION_V16 => FormatVersion::V16,
+        CATALOG_FORMAT_VERSION_V17 => FormatVersion::V17,
         other => {
             return Err(CatalogError::Invalid(format!(
                 "unknown catalog format version: {other:?}"
@@ -12981,6 +13061,7 @@ fn decode_schema_body(
             | FormatVersion::V14
             | FormatVersion::V15
             | FormatVersion::V16
+            | FormatVersion::V17
     );
     // `pk:` 行を持つのは v4〜v13（v4 は非空必須、v5〜v12 は空を「主キー
     // なし」として許容する）。
@@ -12999,6 +13080,7 @@ fn decode_schema_body(
             | FormatVersion::V14
             | FormatVersion::V15
             | FormatVersion::V16
+            | FormatVersion::V17
     );
 
     let cols_line = lines.next().ok_or_else(|| {
@@ -13061,7 +13143,11 @@ fn decode_schema_body(
     // v14（Issue #1627）は `pkname:` を常に持ち、空本体を許す。
     let primary_key_name: Option<String> = if matches!(
         format_version,
-        FormatVersion::V13 | FormatVersion::V14 | FormatVersion::V15 | FormatVersion::V16
+        FormatVersion::V13
+            | FormatVersion::V14
+            | FormatVersion::V15
+            | FormatVersion::V16
+            | FormatVersion::V17
     ) {
         parse_primary_key_name_line(
             &mut lines,
@@ -13069,7 +13155,7 @@ fn decode_schema_body(
             Some(table_name),
             matches!(
                 format_version,
-                FormatVersion::V14 | FormatVersion::V15 | FormatVersion::V16
+                FormatVersion::V14 | FormatVersion::V15 | FormatVersion::V16 | FormatVersion::V17
             ),
         )
         .map_err(CatalogError::Invalid)?
@@ -13077,8 +13163,12 @@ fn decode_schema_body(
         None
     };
     // v15 専用: `pkname:` 行の直後の `rowmode:` 行（TABLE-23・Issue #2193）。
-    let row_identity = if matches!(format_version, FormatVersion::V15 | FormatVersion::V16) {
-        parse_row_mode_line(&mut lines).map_err(CatalogError::Invalid)?
+    let row_identity = if matches!(
+        format_version,
+        FormatVersion::V15 | FormatVersion::V16 | FormatVersion::V17
+    ) {
+        parse_row_mode_line(&mut lines, format_version == FormatVersion::V17)
+            .map_err(CatalogError::Invalid)?
     } else {
         RowIdentity::LegacyId
     };
@@ -13138,7 +13228,7 @@ fn decode_schema_body(
         let fill_field =
             if matches!(
                 format_version,
-                FormatVersion::V14 | FormatVersion::V15 | FormatVersion::V16
+                FormatVersion::V14 | FormatVersion::V15 | FormatVersion::V16 | FormatVersion::V17
             ) {
                 Some(fields.next().ok_or_else(|| {
                     CatalogError::Invalid(format!("malformed column line: {line:?}"))
@@ -13306,7 +13396,8 @@ fn decode_schema_body(
         | FormatVersion::V13
         | FormatVersion::V14
         | FormatVersion::V15
-        | FormatVersion::V16 => parse_unique_section(&mut lines, true, true)
+        | FormatVersion::V16
+        | FormatVersion::V17 => parse_unique_section(&mut lines, true, true)
             .map_err(CatalogError::Invalid)?
             .into_iter()
             .map(|(name, cols)| UniqueConstraint::with_name(name.unwrap_or_default(), cols))
@@ -13326,7 +13417,8 @@ fn decode_schema_body(
         | FormatVersion::V13
         | FormatVersion::V14
         | FormatVersion::V15
-        | FormatVersion::V16 => {
+        | FormatVersion::V16
+        | FormatVersion::V17 => {
             parse_check_section(&mut lines, format_version != FormatVersion::V7)
                 .map_err(CatalogError::Invalid)?
         }
@@ -13353,22 +13445,48 @@ fn decode_schema_body(
         FormatVersion::V11 => {
             parse_foreign_key_section(&mut lines, false, true).map_err(CatalogError::Invalid)?
         }
-        FormatVersion::V12 => {
-            parse_foreign_key_section_v12(&mut lines, false).map_err(CatalogError::Invalid)?
-        }
+        FormatVersion::V12 => parse_foreign_key_section_v12(&mut lines, false, false)
+            .map_err(CatalogError::Invalid)?,
         FormatVersion::V13 | FormatVersion::V14 | FormatVersion::V15 | FormatVersion::V16 => {
-            parse_foreign_key_section_v12(&mut lines, true).map_err(CatalogError::Invalid)?
+            parse_foreign_key_section_v12(&mut lines, true, false).map_err(CatalogError::Invalid)?
+        }
+        FormatVersion::V17 => {
+            parse_foreign_key_section_v12(&mut lines, false, true).map_err(CatalogError::Invalid)?
         }
         _ => Vec::new(),
     };
+    // v17 は FK の有無・遅延属性で選ばれる版。該当 FK が無い値は正規形違反（Issue #4509）。
+    if format_version == FormatVersion::V17
+        && !foreign_keys.iter().any(|fk| {
+            fk.restricts(ParentEvent::Either)
+                || fk.deferrability() == ForeignKeyDeferrability::DeferrableInitiallyImmediate
+        })
+    {
+        return Err(CatalogError::Invalid(
+            "v17 catalog format requires a RESTRICT or DEFERRABLE INITIALLY IMMEDIATE foreign key"
+                .to_string(),
+        ));
+    }
+    // v9 以降 v16 までは `RESTRICT` を区別せず、`DEFERRABLE INITIALLY IMMEDIATE` の
+    // `NO ACTION` 側に旧 `RESTRICT` 宣言を含む。親側の検査を遅延させない側（fail-closed）へ倒す。
+    let mut foreign_keys = foreign_keys;
+    if !matches!(format_version, FormatVersion::V17) {
+        upgrade_legacy_deferrable_restrict(&mut foreign_keys);
+    }
     // v16 専用の `gens:` セクション（TABLE-50・Issue #3327）。構造は共有パーサー
     // [`parse_generated_section`] が検証し、参照列の実在・生成列どうしの参照の不在・
     // DEFAULT／IDENTITY／ベクトル系との併存は後続の `validate_schema` が担う。
-    let generated: Vec<(String, GeneratedColumnDef)> = if format_version == FormatVersion::V16 {
-        parse_generated_section(&mut lines, columns.len()).map_err(CatalogError::Invalid)?
-    } else {
-        Vec::new()
-    };
+    let generated: Vec<(String, GeneratedColumnDef)> =
+        if matches!(format_version, FormatVersion::V16 | FormatVersion::V17) {
+            parse_generated_section(
+                &mut lines,
+                columns.len(),
+                format_version == FormatVersion::V17,
+            )
+            .map_err(CatalogError::Invalid)?
+        } else {
+            Vec::new()
+        };
 
     // 宣言スロット数（v6 は `uniq:` セクションも）を超える残り行は、「末尾の
     // 空行（トレーリング改行）1 行のみ」を許容し、それ以外は余剰行として
@@ -13421,6 +13539,7 @@ fn decode_schema_body(
             | FormatVersion::V14
             | FormatVersion::V15
             | FormatVersion::V16
+            | FormatVersion::V17
     ) {
         schema
     } else {
@@ -13437,6 +13556,7 @@ fn decode_schema_body(
             | FormatVersion::V14
             | FormatVersion::V15
             | FormatVersion::V16
+            | FormatVersion::V17
     ) {
         schema
     } else {
@@ -13455,11 +13575,12 @@ fn decode_schema_body(
 type ParsedUniqueConstraints = Vec<(Option<String>, Vec<String>)>;
 
 /// カタログ v15 の `rowmode:<mode>` 行（`pkname:` 行の直後。TABLE-23・Issue #2193）を
-/// 読み取る共有パーサー。[`decode_schema_body`] と軽量パーサーが共有する。v15 は従来方式
-/// 以外の表だけが書く版のため、受理する `<mode>` は `allocated`・`migrated` のみ。行の欠落・接頭辞違い・
-/// 未知の値（`legacy` を含む）はすべて拒否する（黙って従来方式へ丸めない）。
+/// 読み取る共有パーサー。[`decode_schema_body`] と軽量パーサーが共有する。v15・v16 は従来方式
+/// 以外の表だけが書く版のため、受理する `<mode>` は `allocated`・`migrated` のみ（`allow_legacy` は v17 のみ）。
+/// 行の欠落・接頭辞違い・未知の値はすべて拒否する（黙って従来方式へ丸めない）。
 fn parse_row_mode_line<'a>(
     lines: &mut impl Iterator<Item = &'a str>,
+    allow_legacy: bool,
 ) -> std::result::Result<RowIdentity, String> {
     let line = lines
         .next()
@@ -13467,7 +13588,23 @@ fn parse_row_mode_line<'a>(
     match line.strip_prefix("rowmode:") {
         Some("allocated") => Ok(RowIdentity::Allocated),
         Some("migrated") => Ok(RowIdentity::MigratedId),
+        Some("legacy") if allow_legacy => Ok(RowIdentity::LegacyId),
         _ => Err("malformed rowmode line".to_string()),
+    }
+}
+
+/// v17 より前の `DEFERRABLE INITIALLY IMMEDIATE` な FK の `NO ACTION` 側を `Restrict` として読む
+/// （旧 `RESTRICT` 宣言と区別できないため。親側の検査を遅延させない fail-closed 側。Issue #4509）。
+fn upgrade_legacy_deferrable_restrict(foreign_keys: &mut [ForeignKeyDef]) {
+    for fk in foreign_keys {
+        if fk.deferrability != ForeignKeyDeferrability::DeferrableInitiallyImmediate {
+            continue;
+        }
+        for action in [&mut fk.on_delete, &mut fk.on_update] {
+            if *action == ReferentialAction::NoAction {
+                *action = ReferentialAction::Restrict;
+            }
+        }
     }
 }
 
@@ -13977,6 +14114,13 @@ fn row_mode_is_migrated(value: &[u8]) -> bool {
     value.split(|b| *b == b'\n').nth(4) == Some(b"rowmode:migrated".as_slice())
 }
 
+/// v17 の `rowmode:` 行（v15 と同じ 5 行目）が従来方式・移行済みのどちらかか。採番方式と
+/// 未知の値は偽（行 API を通さない fail-closed）。
+fn row_mode_is_legacy_or_migrated(value: &[u8]) -> bool {
+    let line = value.split(|b| *b == b'\n').nth(4);
+    line == Some(b"rowmode:migrated".as_slice()) || line == Some(b"rowmode:legacy".as_slice())
+}
+
 fn require_row_identity_read(
     read_txn: &impl crate::storage::read_source::ReadSource,
     table_name: &str,
@@ -13998,12 +14142,14 @@ fn require_row_identity_read(
         .position(|b| *b == b'\n')
         .unwrap_or(value.len());
     // v16（生成列を持つ表。TABLE-50・Issue #3327）も v15 と同じく従来方式以外の表だけが書く版。
-    // 版の追随漏れは採番方式の表を行 API・走査へ通す fail-open になる（P0）。
+    // v17 は従来方式の表も書くため `rowmode:` の値で判定する。版の追随漏れは採番方式の表を行 API・走査へ通す fail-open になる（P0）。
     let first_line = value.get(..first_line_len);
     if !allow_allocated
-        && (first_line == Some(CATALOG_FORMAT_VERSION_V15.as_bytes())
+        && (((first_line == Some(CATALOG_FORMAT_VERSION_V15.as_bytes())
             || first_line == Some(CATALOG_FORMAT_VERSION_V16.as_bytes()))
-        && !row_mode_is_migrated(value)
+            && !row_mode_is_migrated(value))
+            || (first_line == Some(CATALOG_FORMAT_VERSION_V17.as_bytes())
+                && !row_mode_is_legacy_or_migrated(value)))
     {
         return Err(row_identity_unsupported_error());
     }
@@ -20678,6 +20824,9 @@ fn catalog_value_references_any_enum_type(
         // v16（TABLE-50・Issue #3327）は v15 の上位集合で、`fks:` セクションの後ろに
         // `gens:` セクションを持つ（下記で `decode_schema_body` と同じ共有パーサーで検証する）。
         CATALOG_FORMAT_VERSION_V16 => (true, true),
+        // v17（TABLE-17・Issue #4509）は v16 の上位集合で、`rowmode:` が `legacy` を許し、
+        // `gens:` が 0 件を許し、`fk:` 行が `restrict` を許す。
+        CATALOG_FORMAT_VERSION_V17 => (true, true),
         other => {
             return Err(CatalogError::CorruptSchema(format!(
                 "unknown catalog format version: {other:?}"
@@ -20697,8 +20846,9 @@ fn catalog_value_references_any_enum_type(
     let is_v14 = version_line == CATALOG_FORMAT_VERSION_V14;
     let is_v15 = version_line == CATALOG_FORMAT_VERSION_V15;
     let is_v16 = version_line == CATALOG_FORMAT_VERSION_V16;
-    // v14 と同じ列行・`pkname:` 行の形（v15・v16 は v14 の上位集合）。
-    let v14_shape = is_v14 || is_v15 || is_v16;
+    let is_v17 = version_line == CATALOG_FORMAT_VERSION_V17;
+    // v14 と同じ列行・`pkname:` 行の形（v15 以降は v14 の上位集合）。
+    let v14_shape = is_v14 || is_v15 || is_v16 || is_v17;
     let has_pk_line = is_v4
         || is_v5
         || is_v6
@@ -20711,7 +20861,8 @@ fn catalog_value_references_any_enum_type(
         || is_v13
         || is_v14
         || is_v15
-        || is_v16;
+        || is_v16
+        || is_v17;
 
     let cols_line = lines.next().ok_or_else(|| {
         CatalogError::CorruptSchema("catalog value truncated: missing cols line".to_string())
@@ -20783,8 +20934,8 @@ fn catalog_value_references_any_enum_type(
     } else {
         None
     };
-    if is_v15 || is_v16 {
-        parse_row_mode_line(&mut lines).map_err(CatalogError::CorruptSchema)?;
+    if is_v15 || is_v16 || is_v17 {
+        parse_row_mode_line(&mut lines, is_v17).map_err(CatalogError::CorruptSchema)?;
     }
 
     let mut found = false;
@@ -20995,17 +21146,22 @@ fn catalog_value_references_any_enum_type(
     } else if is_v11 {
         parse_foreign_key_section(&mut lines, false, true).map_err(CatalogError::CorruptSchema)?
     } else if is_v12 {
-        parse_foreign_key_section_v12(&mut lines, false).map_err(CatalogError::CorruptSchema)?
+        parse_foreign_key_section_v12(&mut lines, false, false)
+            .map_err(CatalogError::CorruptSchema)?
+    } else if is_v17 {
+        parse_foreign_key_section_v12(&mut lines, false, true)
+            .map_err(CatalogError::CorruptSchema)?
     } else if is_v13 || v14_shape {
-        parse_foreign_key_section_v12(&mut lines, true).map_err(CatalogError::CorruptSchema)?
+        parse_foreign_key_section_v12(&mut lines, true, false)
+            .map_err(CatalogError::CorruptSchema)?
     } else {
         Vec::new()
     };
     // v16 の `gens:` セクション（TABLE-50・Issue #3327）。生成列は ENUM 型への新たな依存を
     // 作らないが、壊れたセクションを本関数だけが「依存なし」に丸めないよう
     // `decode_schema_body` と同じ共有パーサーで構造を検証し、対象列の実在も検査する。
-    let generated: Vec<(String, GeneratedColumnDef)> = if is_v16 {
-        parse_generated_section(&mut lines, seen_names.len())
+    let generated: Vec<(String, GeneratedColumnDef)> = if is_v16 || is_v17 {
+        parse_generated_section(&mut lines, seen_names.len(), is_v17)
             .map_err(CatalogError::CorruptSchema)?
     } else {
         Vec::new()
@@ -28753,8 +28909,8 @@ mod tests {
                 ForeignKeyDeferrability::DeferrableInitiallyDeferred,
             ),
             fk(&["code"], "countries", &["code"]).with_options(
-                ForeignKeyMatch::Simple,
-                ForeignKeyDeferrability::DeferrableInitiallyImmediate,
+                ForeignKeyMatch::Full,
+                ForeignKeyDeferrability::NotDeferrable,
             ),
         ]);
         let encoded = encode_schema(&with_options).expect("encode");
@@ -28763,7 +28919,7 @@ mod tests {
             text,
             "v9\ncols:2\npk:\nparent_id:bigint:-:1:L:-\ncode:text:-:1:L:-\nuniq:0\nchecks:0\n\
              fks:2\nfk:parent_id:parents:id:noaction:noaction:full:deferred\n\
-             fk:code:countries:code:noaction:noaction:simple:deferrable\n"
+             fk:code:countries:code:noaction:noaction:full:immediate\n"
         );
         assert_eq!(
             decode_schema("children", &encoded).expect("decode"),
@@ -30016,7 +30172,9 @@ mod tests {
         assert!(FK_BEARING_FORMAT_VERSIONS.contains(&CATALOG_FORMAT_VERSION_V15));
         // v16（生成列。TABLE-50・Issue #3327）も FK を持ちうる版として登録されている。
         assert!(FK_BEARING_FORMAT_VERSIONS.contains(&CATALOG_FORMAT_VERSION_V16));
-        assert_eq!(FK_BEARING_FORMAT_VERSIONS.len(), 9);
+        // v17（RESTRICT・Issue #4509）も FK を持ちうる版として登録されている。
+        assert!(FK_BEARING_FORMAT_VERSIONS.contains(&CATALOG_FORMAT_VERSION_V17));
+        assert_eq!(FK_BEARING_FORMAT_VERSIONS.len(), 10);
     }
 
     fn allocated_schema() -> TableSchema {

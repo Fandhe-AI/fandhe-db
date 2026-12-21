@@ -4452,3 +4452,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `Stmt::SetConstraints`（定義時に構文検証）・`PlHost::exec_set_constraints`（既定は `0A000`）・`CorePlHost::run_set_constraints`（`EXECUTE` 経由も同じ経路）。
 - テスト: `plpgsql/tests.rs`・`plpgsql/interp_tests.rs`・`tests/sql_t40_up/sql4507_*.rs`。`sql4242_switch.rs` の `0A000` の固定は受理側へ書き換え。
 - 対象外: トリガ関数・`LANGUAGE sql` 本体・書き込み後の例外ブロックでの捕捉は #3534。プロシージャは `CREATE PROCEDURE`・`CALL` が未実装のため適用外。
+
+## Issue #4509: 外部キーの RESTRICT を区別して保存し、DEFERRABLE との併用を受理（TABLE-17・TABLE-20・TABLE-21 のポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。方式と判断は `foreign-key.md` D25〜D29。
+- 変更（BREAKING）: `catalog::ReferentialAction::Restrict` を追加（`modifies_rows`・`ForeignKeyDef::restricts`）。カタログ v17 を新設（RESTRICT または `DEFERRABLE INITIALLY IMMEDIATE` の FK を持つ表。`rowmode:legacy`・`gens:0` を許す）。親側の検査は `FkCheckMode::includes_parent_side` で RESTRICT の側を常に文単位にした。旧版（v9・v11・v12〜v16）の `deferrable` の `noaction` は `Restrict` として読む（fail-closed）。論理ダンプは `RESTRICT` を描画する。
+- テスト: `catalog/restrict_catalog_tests.rs`・`catalog/rowid_gate_tests.rs`（v17 の読み取りゲート）・`ddl_export/tests.rs`・`tests/sql_t40_up/sql4242_restrict.rs`（`42601` の固定を受理側へ書き換え、簡易・拡張の両方で動作を固定）・`tests/table_rls/table17_foreign_key.rs`・`table50_generated_column_create.rs`。
+- 対象外: `RESTRICT` を行の操作の時点で検査すること（文末の事後検証のまま。D17）、`pg_constraint.confdeltype`／`confupdtype`（未実装）、NoSQL での遅延属性の露出。spec 側（TABLE-20・TABLE-21・TASK-354）の期待欄の改訂は spec リポの課題。

@@ -1746,8 +1746,7 @@ mod tests {
         // NoSQL の `references.on_delete`／`on_update` から生成したトークン列を
         // `validate_create_table_tokens` に通した結果が、同じ宣言を表す SQL
         // テキストの結果と構造的に一致することを固定する（Issue #1148 の
-        // パリティ要件）。`restrict` は SQL 表層と同じく `no_action` と同一の
-        // 正規化結果になることも併せて確認する。
+        // パリティ要件）。`restrict` も SQL の `RESTRICT` と同じ構造になる。
         let vocab: &[(&str, &str)] = &[
             ("no_action", "NO ACTION"),
             ("restrict", "RESTRICT"),

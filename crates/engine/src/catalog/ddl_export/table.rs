@@ -406,6 +406,8 @@ fn render_check<E>(ck: &CheckConstraint) -> Result<String, SchemaDdlError<E>> {
 fn render_action(a: ReferentialAction) -> Option<&'static str> {
     match a {
         ReferentialAction::NoAction => None,
+        // 描画を落とすと復元後に遅延できる `NO ACTION` へ化ける（fail-open）ため必ず出す。
+        ReferentialAction::Restrict => Some("RESTRICT"),
         ReferentialAction::Cascade => Some("CASCADE"),
         ReferentialAction::SetNull => Some("SET NULL"),
         ReferentialAction::SetDefault => Some("SET DEFAULT"),
