@@ -11747,7 +11747,7 @@ fn parse_generated_section<'a>(
         .parse()
         .map_err(|_| format!("malformed generated column count: {count_str:?}"))?;
     if count == 0 && !allow_empty {
-        return Err("v16 catalog format requires at least one generated column".to_string());
+        return Err("catalog format requires at least one generated column".to_string());
     }
     if count > live_columns {
         return Err(format!("too many generated columns: {count}"));

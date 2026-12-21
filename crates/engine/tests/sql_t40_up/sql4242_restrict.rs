@@ -331,6 +331,80 @@ fn update_cascade_does_not_make_delete_restrict_grandchild_immediate() {
     });
 }
 
+/// 連鎖（`ON DELETE CASCADE`）の事後検証は、連鎖で失われたキーだけを即時検証する。孫（`RESTRICT DEFERRABLE`）に
+/// 連鎖と無関係な未解決の行（親キー 99）があっても、後続の文で直せるトランザクションを拒否しない。
+#[test]
+fn cascade_delete_does_not_reject_unrelated_deferred_orphan_grandchild() {
+    both(|e| {
+        let (core, _guard) = new_core("sql4242-restrict-cascade-orphan");
+        let mut s = ddl_session_for("alice");
+        for q in [
+            "CREATE TABLE gp (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE c1 (id BIGINT PRIMARY KEY, pid BIGINT UNIQUE REFERENCES gp ON DELETE CASCADE)",
+            "CREATE TABLE g (id BIGINT PRIMARY KEY, cid BIGINT REFERENCES c1 (pid) ON DELETE RESTRICT ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
+            "INSERT INTO gp (id) VALUES (1) USING OPERATION_ID 'gp1'",
+            "INSERT INTO c1 (id, pid) VALUES (1, 1) USING OPERATION_ID 'c11'",
+        ] {
+            auto(&core, "alice", &mut s, q);
+        }
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        for (q, want) in [
+            (
+                "INSERT INTO g (id, cid) VALUES (1, 99) USING OPERATION_ID 'g1'",
+                "OK",
+            ),
+            ("DELETE FROM gp WHERE id = 1", "OK"),
+            ("UPDATE g SET cid = NULL WHERE id = 1", "OK"),
+            ("COMMIT", "OK"),
+        ] {
+            assert_eq!(run(&core, e, "alice", &mut s, &mut txn, q), want, "{q}");
+        }
+        assert!(!rows(&core, "alice", "SELECT id FROM c1").contains("SignedInteger(1)"));
+    });
+}
+
+/// 連鎖で失われたキーを参照する RESTRICT の孫は、遅延属性があっても即時に拒否する。
+#[test]
+fn cascade_delete_still_rejects_restrict_grandchild_of_lost_key() {
+    both(|e| {
+        let (core, _guard) = new_core("sql4242-restrict-cascade-lost");
+        let mut s = ddl_session_for("alice");
+        for q in [
+            "CREATE TABLE gp (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE c1 (id BIGINT PRIMARY KEY, pid BIGINT UNIQUE REFERENCES gp ON DELETE CASCADE)",
+            "CREATE TABLE g (id BIGINT PRIMARY KEY, cid BIGINT REFERENCES c1 (pid) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
+            "INSERT INTO gp (id) VALUES (1) USING OPERATION_ID 'gp1'",
+            "INSERT INTO c1 (id, pid) VALUES (1, 1) USING OPERATION_ID 'c11'",
+            "INSERT INTO g (id, cid) VALUES (1, 1) USING OPERATION_ID 'g1'",
+        ] {
+            auto(&core, "alice", &mut s, q);
+        }
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        let _ = run(
+            &core,
+            e,
+            "alice",
+            &mut s,
+            &mut txn,
+            "SET CONSTRAINTS ALL DEFERRED",
+        );
+        let out = run(
+            &core,
+            e,
+            "alice",
+            &mut s,
+            &mut txn,
+            "DELETE FROM gp WHERE id = 1",
+        );
+        assert_ne!(
+            out, "OK",
+            "lost key referenced by RESTRICT must be rejected immediately"
+        );
+    });
+}
+
 /// 他テナントの子行は RESTRICT の親の削除を阻止せず、違反の文言は他テナントの存在を漏らさない。
 #[test]
 fn restrict_is_scoped_to_the_tenant() {
