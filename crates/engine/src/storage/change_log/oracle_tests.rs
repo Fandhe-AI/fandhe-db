@@ -218,6 +218,104 @@ fn views_and_materialized_views() {
     );
 }
 
+/// 文脈ごとの実体の台帳（`matview_generation_entities`）の件数。
+fn matview_entities(storage: &Storage) -> usize {
+    let rt = storage.db.begin_read().expect("read");
+    let def: redb::TableDefinition<(&str, &[u8]), &[u8]> =
+        redb::TableDefinition::new("matview_generation_entities");
+    match rt.open_table(def) {
+        Ok(t) => t.iter().expect("iter").count(),
+        Err(_) => 0,
+    }
+}
+
+/// 掃除要求の件数。
+fn cleanup_request_count(storage: &Storage) -> usize {
+    let rt = storage.db.begin_read().expect("read");
+    crate::catalog::materialized::cleanup_requests::list_cleanup_requests_page_in(&rt, None, 256)
+        .expect("list")
+        .entries
+        .len()
+}
+
+/// 掃除ジョブ（掃除要求の消化）と起動時の掃除の後に、変更ログの欠落が無い（TABLE-42。Issue #4413）。
+/// 世代 1 つにつきレコード 1 件の連鎖と、再生結果と実表の一致を `finish` が検査する。
+#[test]
+fn matview_cleanup_and_startup_sweep_leave_no_gap_in_the_change_log() {
+    const MV: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
+    fn run1(core: &EngineCore, tenant: &str, sql: &str) {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        core.execute_sql_in_session(&ctx(tenant), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {:?}", e.wire_code()));
+    }
+    let (s, storage) = begin("oracle-mv-cleanup");
+
+    // 1 回目の起動: 3 テナントを注入し、旧世代の掃除要求を作って掃除ジョブで消化する。
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(["alice", "bob", "carol"].map(ctx).to_vec());
+    run1(
+        &core,
+        "alice",
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    for (i, t) in ["alice", "bob", "carol"].iter().enumerate() {
+        run1(
+            &core,
+            t,
+            &format!("INSERT INTO docs (id, body) VALUES ({}, '{t}-old')", i + 1),
+        );
+    }
+    run1(&core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
+    run1(&core, "alice", "DROP MATERIALIZED VIEW mv");
+    run1(
+        &core,
+        "alice",
+        "UPDATE docs SET body = 'alice-new' WHERE id = 1",
+    );
+    run1(&core, "alice", MV);
+    core.drain_materialization_jobs_for_test(10_000);
+    let storage = core.storage_for_test();
+    assert_eq!(
+        cleanup_request_count(storage),
+        1,
+        "an old generation is pending"
+    );
+    let before = records(storage).len();
+    core.set_matview_cleanup_limit_for_test(2);
+    core.drain_matview_cleanup_for_test(1000);
+    let storage = core.storage_for_test();
+    assert_eq!(cleanup_request_count(storage), 0);
+    assert!(records(storage).len() > before, "cleanup must be recorded");
+    let replayed = oracle::replay(s.start.clone(), s.start_gen, &records(storage)).expect("replay");
+    if let Some(diff) = oracle::diff_models(&dump(storage), &replayed) {
+        panic!("replay differs after the cleanup job: {diff}");
+    }
+    let rows_before = matview_entities(storage);
+    drop(core);
+
+    // 2 回目の起動: carol を認証構成から外し、起動時の掃除で carol の実体を回収する。
+    let mut storage = Storage::open(&s.path).expect("reopen");
+    storage.enable_change_log().expect("enable");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(["alice", "bob"].map(ctx).to_vec());
+    let before = records(core.storage_for_test()).len();
+    core.request_matview_startup_sweep();
+    core.request_materialization_resume();
+    core.drain_materialization_jobs_for_test(10_000);
+    core.drain_matview_cleanup_for_test(1000);
+    let storage = core.storage_for_test();
+    assert!(
+        matview_entities(storage) < rows_before,
+        "carol is reclaimed"
+    );
+    assert!(records(storage).len() > before, "sweep must be recorded");
+    drop(core);
+
+    finish(s);
+}
+
 #[test]
 fn sequences_and_identity() {
     scenario(
