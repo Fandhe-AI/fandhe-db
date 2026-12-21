@@ -115,6 +115,7 @@ mod sql_json_query_functions;
 mod sql_like_quantified;
 mod sql_multidim_array;
 mod sql_not_null_default;
+mod sql_oid_type;
 mod sql_operation_id;
 mod sql_partial_index;
 mod sql_partial_index_dml;

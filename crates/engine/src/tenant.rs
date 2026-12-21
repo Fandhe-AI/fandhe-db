@@ -5324,6 +5324,7 @@ fn validate_set_assignments(
             | (crate::catalog::ColumnType::TimestampTz, _)
             | (crate::catalog::ColumnType::Interval, _)
             | (crate::catalog::ColumnType::Bit(_), _)
+            | (crate::catalog::ColumnType::Oid, _)
             | (crate::catalog::ColumnType::HalfVec(_), _)
             | (crate::catalog::ColumnType::Int8Vec(_), _)
             | (crate::catalog::ColumnType::SparseVec(_), _)

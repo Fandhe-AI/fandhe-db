@@ -1601,6 +1601,7 @@ impl ScalarIndex {
                 // `VECTOR` 列も従来どおり索引対象外。
                 ColumnType::Vector(_)
                 | ColumnType::Bit(_)
+                | ColumnType::Oid
                 | ColumnType::HalfVec(_)
                 | ColumnType::Int8Vec(_)
                 | ColumnType::SparseVec(_)

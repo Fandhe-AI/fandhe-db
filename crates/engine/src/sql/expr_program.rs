@@ -188,6 +188,8 @@ impl PartialEq for ExprStep {
 /// （Issue #353: 行ごとの `Vec::new()` 確保・解放を排除する）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum StackValue {
+    /// `oid` 値（Issue #4385）。
+    Oid(u32),
     Scalar(f64),
     Bool(bool),
     /// SQL `NULL`（Issue #919・SQL-26 の nullable TEXT 列・strict 関数の NULL
@@ -355,6 +357,7 @@ fn stack_to_expr_value<'a>(
         StackValue::Bytes(b) => Ok(ExprValue::Bytes(Cow::Owned(b))),
         StackValue::Array(a) => Ok(ExprValue::Array(a)),
         StackValue::Bit(b) => Ok(ExprValue::Bit(b)),
+        StackValue::Oid(v) => Ok(ExprValue::Oid(v)),
         StackValue::NumericColumnRef(index) => match row_scalars.get(index) {
             None => Err(SqlSurfaceError::Internal {
                 detail: "NUMERIC column reference is outside the decoded row scalar view"
@@ -400,6 +403,7 @@ fn expr_value_to_stack(v: ExprValue<'_>) -> StackValue {
         ExprValue::Bytes(b) => StackValue::Bytes(b.into_owned()),
         ExprValue::Array(a) => StackValue::Array(a),
         ExprValue::Bit(b) => StackValue::Bit(b),
+        ExprValue::Oid(v) => StackValue::Oid(v),
     }
 }
 
@@ -472,6 +476,7 @@ fn try_fold_scalar(expr: &BoundExpr) -> Option<FoldedConst> {
                 | ExprValue::Bytes(_)
                 | ExprValue::Array(_)
                 | ExprValue::Bit(_)
+                | ExprValue::Oid(_)
                 | ExprValue::Null => None,
             }
         }
@@ -1175,6 +1180,7 @@ impl ExprProgram {
                             | ExprValue::Bytes(_)
                             | ExprValue::Array(_)
                             | ExprValue::Bit(_)
+                            | ExprValue::Oid(_)
                             | ExprValue::Timestamp(_) => return Err(type_mismatch()),
                         };
                         let s = match scalar_ev {
@@ -1194,6 +1200,7 @@ impl ExprProgram {
                             | ExprValue::Bytes(_)
                             | ExprValue::Array(_)
                             | ExprValue::Bit(_)
+                            | ExprValue::Oid(_)
                             | ExprValue::Timestamp(_) => return Err(type_mismatch()),
                         };
                         // バックエンドの失敗は `map_wasm_call_error` で写像する

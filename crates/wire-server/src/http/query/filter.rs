@@ -653,6 +653,7 @@ fn declare_between(
         | ColumnType::Vector(_)
         // BIT(n) は filter の対象外（Issue #2021）。engine の非対応列判定へ委譲して拒否する。
         | ColumnType::Bit(_)
+        | ColumnType::Oid
         // HALFVEC も filter の対象外（Issue #2014）。engine の非対応列判定へ委譲して拒否する。
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
@@ -822,6 +823,7 @@ fn declare_eq(
         // BIT(n) も同様に engine 側の非対応列判定へ委譲して拒否する（Issue #2021）。
         ColumnType::Vector(_)
         | ColumnType::Bit(_)
+        | ColumnType::Oid
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_) => Ok(DeclarativePredicate::Leaf(
@@ -944,6 +946,7 @@ fn declare_range(
         | ColumnType::Boolean
         | ColumnType::Vector(_)
         | ColumnType::Bit(_)
+        | ColumnType::Oid
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)
@@ -1148,6 +1151,7 @@ fn declare_in(
         ColumnType::Boolean
         | ColumnType::Vector(_)
         | ColumnType::Bit(_)
+        | ColumnType::Oid
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_) => Ok(

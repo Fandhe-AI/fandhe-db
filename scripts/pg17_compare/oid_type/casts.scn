@@ -1,0 +1,29 @@
+# oid のキャスト（Issue #4385）。
+Q CREATE TABLE oc (id int PRIMARY KEY, s2 smallint, i4 int, i8 bigint, t text, v varchar(20), f float8, n numeric(10,3), b boolean)
+Q INSERT INTO oc VALUES (1, 7, -1, 4294967295, '123', '0x10', 1, 1.5, true)
+Q SELECT (-1)::oid
+Q SELECT (-1)::int4::oid
+Q SELECT 4294967295::oid
+Q SELECT 4294967296::oid
+Q SELECT (-1)::int8::oid
+Q SELECT (-1)::bigint::oid
+Q SELECT 4294967295::oid::int4
+Q SELECT 4294967295::oid::int8
+Q SELECT 123::oid::text
+Q SELECT 4294967295::oid::varchar
+Q SELECT 4294967295::oid::int2
+Q SELECT 1::oid::bool
+Q SELECT 1::oid::float8
+Q SELECT 1::oid::numeric
+Q SELECT 1::float8::oid
+Q SELECT 1.5::numeric::oid
+Q SELECT s2::oid FROM oc
+Q SELECT i4::oid FROM oc
+Q SELECT i8::oid FROM oc
+Q SELECT t::oid FROM oc
+Q SELECT v::oid FROM oc
+Q SELECT f::oid FROM oc
+Q SELECT n::oid FROM oc
+Q SELECT b::oid FROM oc
+Q SELECT i4::oid::int4 FROM oc
+Q SELECT i8::oid::int8 FROM oc

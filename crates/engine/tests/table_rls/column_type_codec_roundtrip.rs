@@ -76,6 +76,7 @@ fn type_label(ty: &ColumnType) -> &'static str {
         ColumnType::Enum(_) => "enum",
         ColumnType::Numeric { .. } => "numeric",
         ColumnType::Uuid => "uuid",
+        ColumnType::Oid => "oid",
     }
 }
 
@@ -134,6 +135,7 @@ fn all_type_labels() -> BTreeSet<&'static str> {
         "enum",
         "numeric",
         "uuid",
+        "oid",
     ])
 }
 
@@ -294,6 +296,8 @@ fn all_column_type_variants_are_covered_by_case_table() {
     covered.insert(type_label(&ColumnType::Int8Vec(4)));
     // SPARSEVEC も同じ制約（Issue #2025）で、`sparsevec_roundtrips_and_rejects_malformed_layouts` が担う。
     covered.insert(type_label(&ColumnType::SparseVec(4)));
+    // oid は式・結果列専用で行に保存しない（デコードは拒否。`sql_oid_type` が担う）。
+    covered.insert(type_label(&ColumnType::Oid));
     assert_eq!(
         covered,
         all_type_labels(),

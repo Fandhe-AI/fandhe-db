@@ -79,6 +79,11 @@ pub(crate) fn to_static_column_type_with_array_default(
         SqlColumnTypeName::TimestampTz => ColumnType::TimestampTz,
         SqlColumnTypeName::Interval => ColumnType::Interval,
         SqlColumnTypeName::Bit(n) => ColumnType::Bit(*n),
+        SqlColumnTypeName::Oid => {
+            return Err(SqlSurfaceError::FeatureNotSupported {
+                detail: "column type oid is not supported".to_string(),
+            })
+        }
         SqlColumnTypeName::Bytea => ColumnType::Bytea,
         SqlColumnTypeName::Json => ColumnType::Json,
         SqlColumnTypeName::Jsonb => ColumnType::Jsonb,
@@ -153,6 +158,11 @@ pub(crate) fn to_static_column_type_with_array_default(
                 // 丸めると型の区別が失われる。長さなしの `BIT[]` は `BIT(1)[]`。`VARBIT[]`・
                 // `BIT VARYING[]` はスカラーの VARBIT が構文段で `0A000` のため未対応のまま）。
                 ColumnType::Bit(n) => ArrayElemType::Bit(n),
+                ColumnType::Oid => {
+                    return Err(SqlSurfaceError::unsupported(
+                        "OID cannot be an array element type",
+                    ))
+                }
                 ColumnType::Uuid => ArrayElemType::Uuid,
                 ColumnType::Numeric { precision, scale } => {
                     ArrayElemType::Numeric { precision, scale }
@@ -306,6 +316,8 @@ pub enum SqlColumnTypeName {
     /// `BIT(n)`（TABLE-48・Issue #2021）。長さ省略の `BIT` は `BIT(1)`（構文段で確定）。
     /// `BIT VARYING`・`VARBIT` は構文段で `0A000`、配列は要素型の段で `0A000`。
     Bit(u32),
+    /// `oid`（Issue #4385）。式の型としてだけ受理し、列型・UDF の型への変換は `0A000`。
+    Oid,
     Bytea,
     Json,
     Jsonb,
@@ -521,6 +533,7 @@ const TYPE_NAME_TABLE: &[(&str, TypeNameKind)] = &[
     ("TIMESTAMPTZ", TypeNameKind::TimestampTz),
     ("INTERVAL", TypeNameKind::Interval),
     ("BIT", TypeNameKind::Bit),
+    ("OID", TypeNameKind::Direct(|| SqlColumnTypeName::Oid)),
     // `VARBIT`（`BIT VARYING` の別綴り）は列型として未対応（Issue #2021）。
     (
         "VARBIT",

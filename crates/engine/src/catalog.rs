@@ -4363,6 +4363,8 @@ const CREATE_ONLY_RESERVED_TYPE_NAMES: &[&str] = &[
     "interval",
     // Issue #2021（TABLE-48）。`BIT`・`VARBIT` は型名解決表の語。
     "bit",
+    // Issue #4385。組み込みの `oid` 型の綴り。
+    "oid",
     "varbit",
     // Issue #2014（TABLE-46）。`HALFVEC` は型名解決表の語（括弧付きでのみ列型になる）。
     "halfvec",
@@ -5025,6 +5027,9 @@ pub enum ColumnType {
     /// カタログタグは `bit`・param は `n` の 10 進。VECTOR 列の本数には数えない。PK・UNIQUE・索引・
     /// 述語・並べ替え・集計・式・CAST・型変更は後続 Issue まで fail-closed（ワイルドカード腕を置かない）。
     Bit(u32),
+    /// `oid`（符号なし 32 ビット。Issue #4385）。式・結果列の型としてだけ使い、表の列としては
+    /// 永続化しない（DDL・`validate_column` が拒否し、行 codec は encode／decode ともエラー）。
+    Oid,
     /// 可変長の同型スカラー配列列（`<スカラー型>[]`、TABLE-14・TASK-198、Issue #888）。
     /// 要素型・要素数上限は [`ArrayType`] が保持する。検索経路（KNN・hybrid・ANN・
     /// 二次索引・`EXPLAIN`）からは一貫して非対象として除外する（`VECTOR` 列との
@@ -5252,6 +5257,7 @@ impl ColumnType {
             ColumnType::Interval => 0,
             // `Bit` も PK／UNIQUE 非許可（Issue #2021。fail-closed）。
             ColumnType::Bit(_) => 0,
+            ColumnType::Oid => 0,
             // `HalfVec` も PK／UNIQUE 非許可（Issue #2014。fail-closed）。
             ColumnType::HalfVec(_) => 0,
             // `Int8Vec` も PK／UNIQUE 非許可（Issue #2018。fail-closed）。
@@ -5302,6 +5308,8 @@ impl ColumnType {
             ColumnType::TimestampTz => ("timestamptz", "-".to_string()),
             ColumnType::Interval => ("interval", "-".to_string()),
             ColumnType::Bit(n) => ("bit", n.to_string()),
+            // 永続化しない型（`validate_column` が拒否し、decode はこのタグを受理しない）。
+            ColumnType::Oid => ("oid", "-".to_string()),
             ColumnType::Array(array_ty) => ("array", array_ty.catalog_param()),
             ColumnType::Bytea => ("bytea", "-".to_string()),
             ColumnType::Json => ("json", "-".to_string()),
@@ -9909,6 +9917,7 @@ impl TableSchema {
             | ColumnType::TimestampTz
             | ColumnType::Interval
             | ColumnType::Bit(_)
+            | ColumnType::Oid
             | ColumnType::HalfVec(_)
             | ColumnType::Int8Vec(_)
             | ColumnType::SparseVec(_)
@@ -10174,6 +10183,13 @@ fn parse_numeric_param(param: &str) -> Result<(u8, u8)> {
 
 fn validate_column(column: &ColumnDef) -> Result<()> {
     validate_identifier(&column.name)?;
+    // `oid` は式・結果列専用で、表の列としては永続化しない（Issue #4385）。
+    if matches!(column.ty, ColumnType::Oid) {
+        return Err(CatalogError::Invalid(format!(
+            "column {:?} has an unsupported type oid",
+            column.name
+        )));
+    }
     if let ColumnType::Vector(dim) | ColumnType::HalfVec(dim) | ColumnType::Int8Vec(dim) =
         &column.ty
     {

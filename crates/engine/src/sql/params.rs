@@ -3556,6 +3556,7 @@ pub(crate) fn row_compare_dummy_token(
         | T::Int8Vec(_)
         | T::SparseVec(_)
         | T::Bit(_)
+        | T::Oid
         | T::Array(_)
         | T::Json
         | T::Jsonb => Err(row_compare_param_type_unsupported()),

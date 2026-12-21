@@ -75,6 +75,7 @@ pub(crate) mod key_index;
 pub mod nesting_limits;
 pub mod notice;
 pub mod numeric;
+pub mod oid_value;
 pub mod parallel_search;
 // PL/pgSQL の構文解析器（Issue #2224・SQL-68）。結線（`LANGUAGE plpgsql` の受理・実行器）は
 // #2217／#2225 が行うため、呼び出し元は当面テストだけ（`catalog::function` と同じ扱い）。

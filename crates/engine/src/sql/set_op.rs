@@ -137,6 +137,7 @@ fn cell_payload_bytes(cell: &Cell) -> usize {
         Cell::Text(s) => s.len(),
         Cell::Bytes(b) => b.len(),
         // wire／HTTP 応答のテキスト展開（ビット数と同じ文字数）後の大きさで課金する。
+        Cell::Oid(_) => 10,
         Cell::Bit(v) => usize::try_from(v.bit_len()).unwrap_or(usize::MAX),
         // SPARSEVEC はテキスト整形後のおおよその大きさ（非ゼロ 1 要素あたり 32 バイト）で課金する。
         Cell::SparseVec(v) => v.nnz().saturating_mul(32),
@@ -524,6 +525,11 @@ pub(crate) fn row_key(row: &ResultRow) -> Result<Vec<u8>, SqlSurfaceError> {
             }
             // `BIT(n)` は集合演算の型検証で事前に拒否される想定のため到達しない。破損状態を
             // 防御的に拒否する（fail-closed。Issue #2021）。
+            Cell::Oid(_) => {
+                return Err(SqlSurfaceError::Internal {
+                    detail: "OID value reached set operation row key encoding".to_string(),
+                });
+            }
             Cell::Bit(_) => {
                 return Err(SqlSurfaceError::Internal {
                     detail: "BIT column reached set operation row key encoding".to_string(),
@@ -611,7 +617,7 @@ pub(crate) fn row_key_len(row: &ResultRow) -> Result<usize, SqlSurfaceError> {
             // 型タグ 1 byte ＋ `i64` の 8 byte（`row_key` の `Cell::TimestampTz`。Issue #1576）。
             Cell::TimestampTz(_) => 1 + 8,
             // `row_key` が拒否する（到達しない）ため寸法は 0。
-            Cell::Interval(_) | Cell::Bit(_) | Cell::SparseVec(_) => 0,
+            Cell::Interval(_) | Cell::Bit(_) | Cell::Oid(_) | Cell::SparseVec(_) => 0,
             // §2.2 の型検証で本来到達しない（`row_key` と同じ防御的拒否）。
             Cell::Vector(_) => {
                 return Err(SqlSurfaceError::Internal {

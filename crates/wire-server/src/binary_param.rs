@@ -96,6 +96,8 @@ pub(crate) fn binary_param_for_wire_type(t: crate::result_encoder::WireType) -> 
         WireType::Interval => BinaryParam::Interval,
         // `bit` のバイナリ形式（`bit_send`／`bit_recv`）は対象外（Issue #2021）。
         WireType::Bit
+        // `oid` のバイナリ形式（`oidrecv`）は対象外（Issue #4385）。
+        | WireType::Oid
         | WireType::Date
         | WireType::Timestamp
         | WireType::Json

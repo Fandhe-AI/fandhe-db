@@ -1,0 +1,7 @@
+# oid の RowDescription（Issue #4385）。型 OID 26 を記録する。
+P s1 SELECT '0x10'::oid
+D S s1
+B p1 s1
+D P p1
+E p1
+S

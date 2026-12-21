@@ -43,6 +43,7 @@ float／日付／バイナリ／UUID／JSON 列をネイティブ型へ復元で
 | `Time` | `Time` | 1083 | 8 | `time` |
 | `TimestampTz` | `TimestampTz` | 1184 | 8 | `timestamptz` |
 | `Interval` | `Interval` | 1186 | 16 | `interval` |
+| `Oid`（式・結果列専用。Issue #4385） | `Oid` | 26 | 4 | `oid` |
 | `Bytea` | `Bytea` | 17 | -1 | `bytea` |
 | `Uuid` | `Uuid` | 2950 | 16 | `uuid` |
 | `Json` | `Json` | 114 | -1 | `json` |
@@ -187,3 +188,10 @@ NoSQL（HTTP）表層の `columns[].type` は NOSQL-11 の契約に従い `Compu
 PG17 との差は意図的ではなく判断待ち。受け皿は #3562。U7 で公告すると決まった後に、別 Issue で BREAKING（`feat(wire)!`）として変える。そのとき固定テストの `tracked: #3562` を外し新しい挙動へ更新する。
 
 固定テスト: `crates/wire-server/tests/wire_proto/sql3797_enum_result_oid.rs`。
+
+## Issue #4385 追記（`oid` の型 OID）
+
+- `oid` は式・結果列の型で、表の列としては持たない。`ColumnType::Oid` は `WireType::Oid`（OID 26・typlen 4・typmod -1）へ写り、`DataRow` の text は符号なし 10 進
+- 結果のバイナリ形式（`oidsend`）と、Parse での OID 26 の宣言（`oidrecv`・宣言型なし）は `0A000`（fail-closed）。受け皿は #3562（P3）。固定テストは `tracked: #3562` つき
+- HTTP 面の `columns[].type` は `oid`、セルは JSON number（符号なし 32 ビットは安全整数に収まる）
+- 固定テスト: `crates/wire-server/tests/wire_proto/wire_oid_type.rs`。PG17 との照合は `scripts/pg17_compare/oid_type/describe.scn`（一致）

@@ -4493,3 +4493,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: `matview-materialization-boundary.md`「実装の記録（Issue #4413）」。`explicit-transaction.md` の matview の受け皿を #3555 から #3703 へ付け替えた。
 - テスト: `table42_refresh_concurrently_reads.rs`（2 件）、`oracle_tests.rs`（1 件）、`table42_matview_cross_tenant_nonobservation.rs`（期待表・非対称な世界）、`matview_job_tests.rs`（置き換え 1・追加 1）、`test_pg17_compare.py`、PG17 照合シナリオ 1 本。
 - 対象外: Tx 内の受理（#3703）。CASCADE の NOTICE を送る件と、ジョブの TimeZone の意味論（#4313 の選択肢）は受け皿の open Issue が無く、起票は承認が要るため要対応。
+
+## Issue #4385: `oid` 型の text 入出力と int4・int8・text とのキャスト（SQL-47 のポインタ。親 #3344 の 3-1。ADR は `system-catalog-tenant-boundary.md` §3.4 の P3）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: `ColumnType::Oid`・`ExprType::Oid`・`ExprValue::Oid`・`Cell::Oid`・`CastType::Oid`・`SqlColumnTypeName::Oid`・`WireType::Oid` を追加（式・結果列専用で、表の列には永続化しない。`validate_column`・DDL・行 codec が拒否）。値の変換は `oid_value.rs`（`strtoul` 基数 0 相当の text 入力・10 進出力・整数との変換）。規則表を 21 型へ拡張。`oid` どうしの比較（`BuiltinFn::OidCompare`）と、整数・型なし文字列リテラルの暗黙変換。`oid` を ENUM 名の作成予約語・型名予約語に追加。
+- U6 は推奨の既定（旧 D7 表: 入出力とも 10 進、int4・int8 から oid へのキャスト）を採った。#3562 への確認コメントは投稿していない（public への書き込みは承認制のため）。
+- 受入基準の「負の値を拒否」は PG17 の実測と食い違う。PG17 は `-2147483648..-1` を受理して 2^32 で巻き戻し（`'-1'::oid` は 4294967295）、それより小さい値だけ `22003` にする。PG17 に合わせた。
+- 記録先: `cast-conversion-rules.md`「Issue #4385 で確定した差分」・`wire-type-oid-mapping.md`「Issue #4385 追記」。PG17 との照合は `scripts/pg17_compare/oid_type/`（`fandhe_only_rejections.scn` 以外は一致）。
+- テスト: `sql_oid_type.rs`（engine）、`wire_oid_type.rs`（wire-server）、`oid_value` の単体テスト、規則表の 441 セル照合。拒否の固定は `tracked: #3562`。
+- 対象外: binary 形式・Parse での OID 26 の宣言・`oid` の列型・並べ替え・集計・集合演算・代入・`pg_catalog.oid` の修飾（#3562 の P1・P3）、OID 別名の型（#4386・#4387・#4388）、カタログの提供（#3562 の I2）。

@@ -61,6 +61,7 @@ pub(super) fn render_column_type_in<E>(
         ColumnType::TimestampTz => "TIMESTAMPTZ".to_string(),
         ColumnType::Interval => "INTERVAL".to_string(),
         ColumnType::Bit(n) => format!("BIT({n})"),
+        ColumnType::Oid => return Err(unsupported("column type", "oid")),
         ColumnType::Bytea => "BYTEA".to_string(),
         ColumnType::Json => "JSON".to_string(),
         ColumnType::Jsonb => "JSONB".to_string(),
