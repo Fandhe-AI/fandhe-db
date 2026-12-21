@@ -820,10 +820,10 @@ fn rows_of(body: &[&str]) -> String {
     )
 }
 
-/// 現状の観測（Issue #4313 の判断で変わる）: 印が Tokyo でも、スコープの無いスレッドで流すジョブは
-/// 時刻リテラルを UTC で束縛する。スコープを張ったスレッドで流すと、その値が他文脈の束縛へ届く。
+/// ジョブの評価区間は専用スレッドの既定値（UTC）で束縛し、呼び出し元スレッドの TimeZone を持ち込まない
+/// （印が Tokyo でも同じ。印で束縛するかは未決。Issue #4413）。
 #[test]
-fn job_binds_literals_by_the_thread_local_not_by_the_mark() {
+fn job_binds_literals_by_utc_regardless_of_the_callers_thread_local() {
     let (core, _g) = new_core("job-tz-observe");
     seed_tsdocs(&core);
     run_ok(&core, "alice", TS_MV);
@@ -837,10 +837,68 @@ fn job_binds_literals_by_the_thread_local_not_by_the_mark() {
         let _tz = crate::datetime::SessionTimeZoneScope::enter(tokyo());
         run_tsmv(&core, "bob", &tokyo())
     };
-    assert_eq!(scoped, rows_of(&["bob-0", "bob-1"]));
-    // 張ったスコープは区間を出ると戻る。
+    assert_eq!(scoped, rows_of(&["bob-1"]));
+    // 呼び出し元のスコープは区間を出ても Tokyo のまま戻る。
+    let _tz = crate::datetime::SessionTimeZoneScope::enter(tokyo());
+    assert_eq!(run_tsmv(&core, "bob", &tokyo()), rows_of(&["bob-1"]));
     assert_eq!(
         format!("{:?}", crate::datetime::current_session_time_zone()),
-        format!("{:?}", tz())
+        format!("{:?}", tokyo())
     );
+}
+
+/// bob の基表に 2 行（b1・b2）と（`policy` なら）`body = 'b1'` のポリシーを置き、`limit` 行を上限にした core。
+fn rls_world(label: &str, limit: usize, policy: bool) -> (EngineCore, CleanupGuard) {
+    let (core, g) = new_core(label);
+    let limits = super::matview_executor::MaterializationJobLimits::new(
+        limit,
+        std::time::Duration::from_secs(60),
+        0,
+        std::time::Duration::ZERO,
+    )
+    .expect("limits");
+    let core = core.with_materialization_job_limits(limits);
+    seed(&core.storage, "bob", 20, "b2");
+    if policy {
+        for sql in [
+            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON docs AS PERMISSIVE FOR ALL USING (body = 'b1')",
+        ] {
+            run_ok(&core, "bob", sql);
+        }
+    }
+    (core, g)
+}
+
+/// 呼び出し元スレッドの row_security・ロール・TimeZone の束縛はジョブへ届かず、区間を出ると元に戻る
+/// （成功・失敗のどちらでも。Issue #4413）。
+#[test]
+fn caller_row_security_and_role_scope_do_not_reach_the_job() {
+    use crate::sql::policy_applicability::{current_policy_role, current_row_security};
+    let run_dirty = |core: &EngineCore| {
+        stamp(core, "mv", "bob");
+        let lineage = lineage_of(&core.storage, "mv");
+        let _rs = crate::sql::policy_applicability::RowSecurityScope::enter(false, Some(77));
+        let _tz = crate::datetime::SessionTimeZoneScope::enter(tokyo());
+        let out = core.run_materialization_job(&job("mv", lineage, "bob"));
+        // 呼び出しの後も汚したスコープのまま。
+        assert!(!current_row_security());
+        assert_eq!(current_policy_role(), Some(77));
+        assert_eq!(
+            format!("{:?}", crate::datetime::current_session_time_zone()),
+            format!("{:?}", tokyo())
+        );
+        out
+    };
+
+    // 成功: bob の実体は自分のポリシーで絞られた行だけ。
+    let (core, _g) = rls_world("job-scope-ok", usize::MAX, true);
+    run_ok(&core, "alice", MV);
+    assert_eq!(run_dirty(&core), Ok(Outcome::Materialized));
+    assert_eq!(run(&core, "bob", "SELECT body FROM mv"), rows_of(&["b1"]));
+
+    // 失敗（行数上限の超過）でも、スコープは戻る。
+    let (core, _g) = rls_world("job-scope-fail", 1, false);
+    run_ok(&core, "alice", MV);
+    assert!(run_dirty(&core).is_err());
 }

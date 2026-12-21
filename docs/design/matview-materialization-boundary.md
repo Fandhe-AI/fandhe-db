@@ -597,8 +597,8 @@ Issue #3703 の手順へ次の順で接続する。
 | ---- | ---- | -------------- | ---------- |
 | `row_security = off` | 実行者の文脈だけに効く。RLS 有効の表を自分で実体化する実行者は `42501` で、定義・印・他テナントの実体は残らない。他テナントの実体は off でも on でも同じで、各自のポリシーで絞られた行になる | `row_security_off_of_the_executor_*`・`other_tenants_rls_*` | 不要の見立て（オーナー判断: #3632） |
 | 文の期限 | 実行者の評価だけが `57014` で、定義・印は残らず、REFRESH は旧実体のまま。期限切れのスレッドでジョブを流しても他テナントの実体は期限なしと一致する | `statement_deadline_of_the_executor_*` | 不要の見立て（オーナー判断: #3632） |
-| `TimeZone`（TZ 無しの時刻リテラルの束縛） | 実行者の文脈だけが実行者の TimeZone で評価され、他文脈は UTC のまま評価される。同じ本文でも実行者と他テナントで束縛が食い違う（CREATE・REFRESH とも） | `time_zone_of_the_executor_*` | PG17 照合で差あり（下の #4313 の記録）。TimeZone の意味論はオーナー判断待ち（#4313） |
-| 実行者の thread-local を持つスレッドでジョブが走る場合 | 公開 API から作れず未観測。本番は無スコープの専用スレッドで回す。コードの読み取りのみ | なし | 原因は実測で確定（下の #4313 の記録）。スコープを張る修正は TimeZone の意味論の判断後（#4313） |
+| `TimeZone`（TZ 無しの時刻リテラルの束縛） | 実行者の文脈だけが実行者の TimeZone で評価され、他文脈は UTC のまま評価される。同じ本文でも実行者と他テナントで束縛が食い違う（CREATE・REFRESH とも） | `time_zone_of_the_executor_*` | PG17 照合で差あり（下の #4313 の記録）。TimeZone の意味論はオーナー判断待ち（#4313 の選択肢。受け皿は未起票） |
+| 実行者の thread-local を持つスレッドでジョブが走る場合 | 公開 API から作れず未観測。本番は無スコープの専用スレッドで回す。コードの読み取りのみ | なし | #4413 で評価区間に既定値（row_security on・ロール未束縛・UTC）のスコープを張った。テストは `job_binds_literals_by_utc_regardless_of_the_callers_thread_local`・`caller_row_security_and_role_scope_do_not_reach_the_job`。印の TimeZone で束縛するかは未決（#4313 の選択肢） |
 
 - 受け皿: TimeZone・thread-local の 2 行は #4313。`row_security = off`・文の期限の 2 行は修正不要と決めた（#3632）。修正と実行境界の設計は本 Issue の対象外
 
@@ -627,3 +627,13 @@ Issue #3703 の手順へ次の順で接続する。
 - 7 節の順（REFRESH → `DROP MATERIALIZED VIEW` → `DROP SCHEMA ... CASCADE` → SCHEMA 配下の `DROP TABLE/VIEW ... CASCADE`）で実装した。6 節の表の該当行は「受理」になった
 - 直接の REFRESH・DROP と、matview を道連れにする SCHEMA 配下の CASCADE は包含の認可（`42501`）を掛ける。public の CASCADE は従来どおり既存ゲートだけで、緩めるかはオーナー確認事項
 - 詳細は [explicit-transaction.md](explicit-transaction.md) の「#3703 の実装記録」
+
+## 実装の記録（Issue #4413: 実体化の境界のテスト補強）
+
+TABLE-42・RLS-10 のポインタ。依存・`unsafe`・CI 構成の変更なし。
+
+- 同期点: `SyncPoint::CreateMaterializedViewBeforeCommit`（feature `test-sync-points`）。`table42_refresh_concurrently_reads.rs` の `create_is_not_observed_before_commit_with_data`・`..._with_no_data` が、commit 直前で止めた間に 3 テナントの読み手が定義を見ない（`42P01`・他テナント名なし）・基表の読み取りが止まらないこと、再開後は WITH DATA が自分の行（他文脈はジョブの後）、WITH NO DATA が `55000` であることを固定する
+- 掃除後の変更ログ: `oracle_tests.rs` の `matview_cleanup_and_startup_sweep_leave_no_gap_in_the_change_log`。掃除ジョブと起動時の掃除（carol を外して開き直し）の後に、世代 1 つにつきレコード 1 件の連鎖と再生結果の一致を確かめる
+- 非観測テスト: `table42_matview_cross_tenant_nonobservation.rs` に、掃除・実体化の後の各テナントの行の絶対値（期待表）と、bob だけ失敗し carol が成功する世界（基表の総行数は Heavy と同じ）を足した。確認点の数も世界の間で一致した
+- ジョブのスコープ: `run_materialization_job_inner` の評価区間で `RowSecurityScope::enter(true, None)` と UTC の `SessionTimeZoneScope` を RAII で張る。修正前は、呼び出し元の `row_security = off` がジョブへ届き bob の実体がポリシーで絞られないことを実測した（TimeZone と同様に、この 2 テストは修正前に落ちる）。印の TimeZone を束縛に使う意味論は変えていない（未決。受け皿は未起票）
+- PG17 照合: `scripts/pg17_compare/matview_drop_cascade/autocommit_drop_table_cascade.scn`（`postgres:17.11`。指示子 `QN` で NOTICE を記録）。SQLSTATE（RESTRICT は `2BP01`）・連鎖後の `42P01`・コマンドタグは一致。差は NOTICE のみで、PG17 は `drop cascades to materialized view ...`（複数なら `N other objects` と DETAIL）を送り、本リポは送らない。受け皿の Issue は未起票
