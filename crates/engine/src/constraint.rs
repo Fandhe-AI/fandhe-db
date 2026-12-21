@@ -3581,7 +3581,8 @@ impl PropagatedChange {
 struct ActionState<'r, 'w> {
     rows_budget_used: u32,
     /// 連鎖で変更した (テーブル名, スキーマ) の一覧（事後検証対象。重複しうる）。
-    touched: Vec<(String, TableSchema)>,
+    /// 連鎖で変更した (テーブル名, スキーマ, 変更の種別)。種別は親側 RESTRICT の即時検査の判定に使う。
+    touched: Vec<(String, TableSchema, ParentEvent)>,
     /// 子表のトリガの発火文脈（トリガ経路だけ `Some`。Issue #3284）。
     child: Option<&'w ChildTriggers<'r, 'w>>,
     /// 子表の AFTER ROW の待ち行列（連鎖・事後検証の後に適用順で発火する）。
@@ -4065,13 +4066,14 @@ pub(crate) fn enforce_referencing_rows_with_triggers_in_txn(
     // (3) 連鎖で変更した各テーブルの事後検証（索引を使わない全行走査。重複する
     // テーブルへの再検証は無駄だが安全側であり、連鎖の総行数は上限で有界なため
     // 許容する）。
-    for (touched_table, touched_schema) in &state.touched {
+    for (touched_table, touched_schema, touched_event) in &state.touched {
         verify_no_action_backstop_by_scan(
             write_txn,
             touched_table,
             touched_schema,
             tenant_id,
             fk_mode,
+            *touched_event,
         )?;
     }
     // 子表の AFTER ROW（Issue #3284）。連鎖・事後検証がすべて済んだ後に適用順で発火する。
@@ -4092,11 +4094,12 @@ fn verify_no_action_backstop_by_scan(
     schema: &TableSchema,
     tenant_id: &str,
     fk_mode: FkCheckMode,
+    event: ParentEvent,
 ) -> Result<(), TenantWriteError> {
     let referencing = crate::catalog::referencing_foreign_keys_in_txn(write_txn, table_name)?;
     for (child_schema, fk) in &referencing {
-        // 連鎖で変わった表は変更の種別を追跡しないため、どちらかが RESTRICT なら即時側に倒す。
-        if !fk_mode.includes_parent_side(write_txn, &child_schema.name, fk, ParentEvent::Either) {
+        // 連鎖で変わった表の変更の種別（削除か更新）に対応する RESTRICT だけを即時側にする。
+        if !fk_mode.includes_parent_side(write_txn, &child_schema.name, fk, event) {
             continue;
         }
         enforce_referencing_rows_by_scan_for_fk(
@@ -4418,9 +4421,16 @@ fn propagate_referential_actions(
                 .and_modify(|(_, ids)| ids.extend(child_ids.iter().copied()))
                 .or_insert_with(|| ((*child_schema).clone(), child_ids));
         }
-        state
-            .touched
-            .push((child_schema.name.clone(), child_schema.clone()));
+        // 子表自身の変更の種別（CASCADE の削除は Delete、SET NULL／SET DEFAULT／CASCADE の更新は Update）。
+        let touched_event = match &child_change {
+            PropagatedChange::Removed => ParentEvent::Delete,
+            PropagatedChange::ColumnsUpdated(_) => ParentEvent::Update,
+        };
+        state.touched.push((
+            child_schema.name.clone(),
+            child_schema.clone(),
+            touched_event,
+        ));
 
         pending_recursions.push((
             (*child_schema).clone(),

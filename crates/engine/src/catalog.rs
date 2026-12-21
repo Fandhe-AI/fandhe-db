@@ -21157,6 +21157,18 @@ fn catalog_value_references_any_enum_type(
     } else {
         Vec::new()
     };
+    // v17 は FK の有無・遅延属性で選ばれる版。該当 FK が無い値は `decode_schema_body` と同じく正規形違反（Issue #4509）。
+    if is_v17
+        && !foreign_keys.iter().any(|fk| {
+            fk.restricts(ParentEvent::Either)
+                || fk.deferrability() == ForeignKeyDeferrability::DeferrableInitiallyImmediate
+        })
+    {
+        return Err(CatalogError::CorruptSchema(
+            "v17 catalog format requires a RESTRICT or DEFERRABLE INITIALLY IMMEDIATE foreign key"
+                .to_string(),
+        ));
+    }
     // v16 の `gens:` セクション（TABLE-50・Issue #3327）。生成列は ENUM 型への新たな依存を
     // 作らないが、壊れたセクションを本関数だけが「依存なし」に丸めないよう
     // `decode_schema_body` と同じ共有パーサーで構造を検証し、対象列の実在も検査する。

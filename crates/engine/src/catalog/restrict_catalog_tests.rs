@@ -101,7 +101,7 @@ fn v17_without_qualifying_foreign_key_is_rejected() {
                 fks:1\nfk:kids_pid_fkey:pid:parents:id:noaction:cascade:simple:immediate\ngens:0\n";
     assert!(decode_schema("kids", text.as_bytes()).is_err());
     assert!(
-        catalog_value_references_enum_type_in_table(text.as_bytes(), "t", Some("kids")).is_ok()
+        catalog_value_references_enum_type_in_table(text.as_bytes(), "t", Some("kids")).is_err()
     );
 }
 

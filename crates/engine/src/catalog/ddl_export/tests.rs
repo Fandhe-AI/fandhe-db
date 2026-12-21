@@ -212,6 +212,7 @@ fn an_invalid_tenant_is_rejected_before_reading_the_catalog() {
 }
 
 #[test]
+// intentional: docs/design/foreign-key.md
 fn foreign_key_statement_lists_every_option_and_never_concatenates_raw_names() {
     use crate::catalog::{
         ForeignKeyDef, ForeignKeyDeferrability, ForeignKeyMatch, ReferentialAction,

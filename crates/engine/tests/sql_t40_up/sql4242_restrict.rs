@@ -300,6 +300,37 @@ fn restrict_grandchild_of_cascade_is_immediate() {
     });
 }
 
+/// 連鎖（`ON UPDATE CASCADE`）でキーが変わった子を、孫が `ON DELETE RESTRICT`・`ON UPDATE NO ACTION DEFERRABLE
+/// INITIALLY DEFERRED` で参照していても、変更の種別は更新なので遅延でき、後続の文で孫を直せば COMMIT できる。
+#[test]
+fn update_cascade_does_not_make_delete_restrict_grandchild_immediate() {
+    both(|e| {
+        let (core, _guard) = new_core("sql4242-restrict-cascade-upd");
+        let mut s = ddl_session_for("alice");
+        for q in [
+            "CREATE TABLE gp (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE c1 (id BIGINT PRIMARY KEY, pid BIGINT UNIQUE REFERENCES gp ON UPDATE CASCADE)",
+            "CREATE TABLE g (id BIGINT PRIMARY KEY, cid BIGINT REFERENCES c1 (pid) ON DELETE RESTRICT ON UPDATE NO ACTION DEFERRABLE INITIALLY DEFERRED)",
+            "INSERT INTO gp (id) VALUES (1) USING OPERATION_ID 'gp1'",
+            "INSERT INTO c1 (id, pid) VALUES (1, 1) USING OPERATION_ID 'c11'",
+            "INSERT INTO g (id, cid) VALUES (1, 1) USING OPERATION_ID 'g1'",
+        ] {
+            auto(&core, "alice", &mut s, q);
+        }
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        for (q, want) in [
+            ("SET CONSTRAINTS ALL DEFERRED", "OK"),
+            ("UPDATE gp SET id = 2 WHERE id = 1", "OK"),
+            ("UPDATE g SET cid = 2 WHERE id = 1", "OK"),
+            ("COMMIT", "OK"),
+        ] {
+            assert_eq!(run(&core, e, "alice", &mut s, &mut txn, q), want, "{q}");
+        }
+        assert!(rows(&core, "alice", "SELECT cid FROM g").contains("SignedInteger(2)"));
+    });
+}
+
 /// 他テナントの子行は RESTRICT の親の削除を阻止せず、違反の文言は他テナントの存在を漏らさない。
 #[test]
 fn restrict_is_scoped_to_the_tenant() {

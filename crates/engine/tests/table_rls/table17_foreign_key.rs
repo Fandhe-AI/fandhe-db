@@ -298,6 +298,7 @@ fn create_table_accepts_restrict_combined_with_deferrable() {
 
 /// v17（`RESTRICT`。Issue #4509）の子表も、参照先側の書き込み検査・TRUNCATE・DROP の逆引きに載る。
 #[test]
+// intentional: docs/design/foreign-key.md
 fn v17_catalog_children_are_covered_by_reverse_lookup_checks() {
     let (core, path) = new_core("fk-v17-reverse-lookup");
     let _guard = CleanupGuard(path.clone());
