@@ -366,7 +366,8 @@ fn columns_have_interval(columns: &[ColumnMeta]) -> bool {
             | ColumnType::Bit(_)
             | ColumnType::HalfVec(_)
             | ColumnType::Int8Vec(_)
-            | ColumnType::SparseVec(_) => true,
+            | ColumnType::SparseVec(_)
+            | ColumnType::Oid => true,
             ColumnType::Array(a) => a.elem() == crate::catalog::ArrayElemType::Interval,
             _ => false,
         }

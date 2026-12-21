@@ -19,7 +19,7 @@ const fn is_c_space(b: u8) -> bool {
 }
 
 /// `strtoul` 基数 0 の本体。符号つきの大きさを `u64` で返し、溢れは `Range`。
-fn strtoul_base0(s: &str) -> Result<u64, OidTextError> {
+fn strtoul_base0(s: &str) -> Result<(bool, u64), OidTextError> {
     let bytes = s.as_bytes();
     let start = bytes
         .iter()
@@ -49,7 +49,7 @@ fn strtoul_base0(s: &str) -> Result<u64, OidTextError> {
     if digits.is_empty() {
         // 空・`+`／`-` のみ・`0x` だけ（`0` の後ろに `x` が残る）は構文不正。
         return if body == b"0" {
-            Ok(0)
+            Ok((negative, 0))
         } else {
             Err(OidTextError::Syntax)
         };
@@ -69,18 +69,18 @@ fn strtoul_base0(s: &str) -> Result<u64, OidTextError> {
     if overflow {
         return Err(OidTextError::Range);
     }
-    Ok(if negative { acc.wrapping_neg() } else { acc })
+    Ok((negative, acc))
 }
 
 /// text から `oid` を読む（`'123'::oid`・`CAST(.. AS oid)`）。
 pub fn parse_oid_text(s: &str) -> Result<u32, OidTextError> {
-    let v = strtoul_base0(s)?;
-    if let Ok(u) = u32::try_from(v) {
-        return Ok(u);
+    let (negative, acc) = strtoul_base0(s)?;
+    if !negative {
+        return u32::try_from(acc).map_err(|_| OidTextError::Range);
     }
-    // 負の入力（2^64 で巻き戻った値）のうち int32 の範囲に当たるものだけ受理する。
-    if v >= i32::MIN as i64 as u64 {
-        return Ok(v as u32);
+    // 負の入力は int32 の範囲（大きさ 2^31 以下）だけ受理し、2^32 で巻き戻す。
+    if acc <= i32::MIN.unsigned_abs() as u64 {
+        return Ok((acc as u32).wrapping_neg());
     }
     Err(OidTextError::Range)
 }
@@ -130,6 +130,7 @@ mod tests {
             ("-1", 4_294_967_295),
             ("-0x1", 4_294_967_295),
             ("-2147483648", 2_147_483_648),
+            ("-2147483647", 2_147_483_649),
         ];
         for (s, v) in ok {
             assert_eq!(parse_oid_text(s), Ok(v), "{s:?}");
