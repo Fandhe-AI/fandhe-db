@@ -5,7 +5,8 @@
 //! 比べ方: bob・carol の状態だけを変えた複数の世界で、alice が同じ文を実行し、応答の全文（成否・SQLSTATE・
 //! 文言・内容）と確認点の通過回数（`install_fire_after_checks_counting_immediate`・`checks_seen`。壁時計の
 //! 代替）が一致することを assert する。変える状態は、実体量・ジョブの失敗（行数上限超過）・ジョブの停止
-//! （サイクルを呼ばない）・掃除の滞留（要求を積んだまま掃除しない）。
+//! （サイクルを呼ばない）・掃除の滞留（要求を積んだまま掃除しない）・bob だけ失敗し carol は成功する非対称な状態。
+//! あわせて、掃除・実体化の後に各テナントの読み手が自分の行を期待どおり（絶対値）返すことを確かめる。
 //!
 //! 個別の機構は別ファイルが受け持つ（#3866: `table42_matview_unique_cross_tenant`、#3948:
 //! `table42_matview_no_data_expiry`、クレート内: `matview_*_tests`）。本ファイルは文の種類 × 他テナントの状態の
@@ -23,8 +24,10 @@ use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::recovery::required_op_id::OperationId;
 use engine::row_codec::Value;
+use engine::sql::exec::Cell;
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::TransactionStatus;
+use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
 use crate::matview_jobs::drain_materialization_jobs;
@@ -52,14 +55,28 @@ enum Other {
     JobStalled,
     /// 別の matview の削除で積まれた掃除要求が、掃除されずに残る。
     CleanupBacklog,
+    /// bob だけ行数上限を超えて失敗し、carol は成功する（基表の総行数は Heavy と同じ）。
+    BobFailsCarolSucceeds,
 }
 
-const ALL: [Other; 5] = [
+/// 文の後に実体化・掃除を流しきった状態の種類（読み手の期待表の軸）。
+#[derive(Clone, Copy, Debug)]
+enum After {
+    /// 実体化済み（`WITH DATA` の create・refresh の後）。
+    Populated,
+    /// 未実体化（`WITH NO DATA` の後）。
+    Unpopulated,
+    /// 削除済み。
+    Dropped,
+}
+
+const ALL: [Other; 6] = [
     Other::Light,
     Other::Heavy,
     Other::JobFailed,
     Other::JobStalled,
     Other::CleanupBacklog,
+    Other::BobFailsCarolSucceeds,
 ];
 
 fn ctx(tenant: &str) -> PolicyContext {
@@ -113,13 +130,63 @@ fn build(label: &str, bob: u64, carol: u64, limit: usize) -> (EngineCore, Cleanu
 }
 
 fn new_core(label: &str, other: Other) -> (EngineCore, CleanupGuard) {
-    let rows = if other == Other::Light { 1 } else { HEAVY };
-    let limit = if other == Other::JobFailed {
-        FAIL_LIMIT
-    } else {
-        usize::MAX
+    // 基表の総行数は Light 以外で 1 + 2 * HEAVY に保ち、確認点の数を世界の間で比べられるようにする。
+    let (bob, carol, limit) = match other {
+        Other::Light => (1, 1, usize::MAX),
+        Other::Heavy | Other::JobStalled | Other::CleanupBacklog => (HEAVY, HEAVY, usize::MAX),
+        Other::JobFailed => (HEAVY, HEAVY, FAIL_LIMIT),
+        Other::BobFailsCarolSucceeds => (2 * HEAVY - 1, 1, FAIL_LIMIT),
     };
-    build(label, rows, rows, limit)
+    build(label, bob, carol, limit)
+}
+
+/// `SELECT body FROM {name}` の行（昇順）か、失敗時の `wire_code`。
+fn rows_of(core: &EngineCore, tenant: &str, name: &str) -> Result<Vec<String>, String> {
+    let mut s = session();
+    match core.execute_sql_in_session(&ctx(tenant), &mut s, &format!("SELECT body FROM {name}")) {
+        Ok(SqlOutcome::Query(q)) => {
+            let mut v: Vec<String> = q
+                .rows
+                .iter()
+                .map(|r| match &r.cells[0] {
+                    Cell::Text(t) => t.clone(),
+                    other => panic!("unexpected cell {other:?}"),
+                })
+                .collect();
+            v.sort();
+            Ok(v)
+        }
+        Ok(other) => panic!("expected Query, got {other:?}"),
+        Err(e) => Err(e.wire_code().to_string()),
+    }
+}
+
+fn ids(tenant: &str, from: u64, count: u64) -> Vec<String> {
+    let mut v: Vec<String> = (from..from + count)
+        .map(|i| format!("{tenant}-{i}"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// 文の後に実体化・掃除を流しきったときの、各テナントの読み取りの期待値。
+fn expected_after(after: After, other: Other, tenant: &str) -> Result<Vec<String>, &'static str> {
+    match after {
+        After::Unpopulated => Err("55000"),
+        After::Dropped => Err("42P01"),
+        After::Populated => match (tenant, other) {
+            ("alice", _) => Ok(ids("alice", 1, 1)),
+            ("bob", Other::Light) => Ok(ids("bob", 100, 1)),
+            ("carol", Other::Light) => Ok(ids("carol", 1000, 1)),
+            ("bob" | "carol", Other::JobFailed) | ("bob", Other::BobFailsCarolSucceeds) => {
+                Err("55000")
+            }
+            ("carol", Other::BobFailsCarolSucceeds) => Ok(ids("carol", 1000, 1)),
+            ("bob", _) => Ok(ids("bob", 100, HEAVY)),
+            ("carol", _) => Ok(ids("carol", 1000, HEAVY)),
+            _ => unreachable!("unknown tenant"),
+        },
+    }
 }
 
 fn session() -> SessionState {
@@ -211,6 +278,15 @@ fn assert_world_reached(core: &EngineCore, other: Other, name: &str) {
         Other::JobFailed => assert!(bob.starts_with("err 55000"), "{other:?}: {bob}"),
         // サイクルを回していないので、alice の分も含めて実体は無い。
         Other::JobStalled => assert!(bob.starts_with("err 55000"), "{other:?}: {bob}"),
+        // bob だけ失敗し、carol は実体化されている。
+        Other::BobFailsCarolSucceeds => {
+            assert!(bob.starts_with("err 55000"), "{other:?}: {bob}");
+            let carol = read("carol");
+            assert!(
+                carol.starts_with("ok") && carol.contains("carol-1000"),
+                "{other:?}: {carol}"
+            );
+        }
     }
 }
 
@@ -227,7 +303,7 @@ fn assert_readers_see_only_their_own(core: &EngineCore) {
 
 /// 全ての世界で alice の文の観測値が Light の世界と一致することを確かめる。`exists` は対象の
 /// matview を先に作る文か。文の後、ジョブ・掃除を流す前後で、各テナントの読み取りが自分の行だけを返すことも確かめる。
-fn assert_statement_is_nonobservable(label: &str, exists: bool, sql: &str) {
+fn assert_statement_is_nonobservable(label: &str, exists: bool, sql: &str, after: After) {
     // 基表の走査は他テナントの行も確認点として数える（matview 固有ではない基表の読みの性質）ので、
     // 確認点の数は基表の行数が同じ世界（Light 以外）の間で比べる。応答の全文は全世界で比べる。
     let mut base: Option<String> = None;
@@ -243,6 +319,11 @@ fn assert_statement_is_nonobservable(label: &str, exists: bool, sql: &str) {
         assert_readers_see_only_their_own(&core);
         drain_cleanup(&core);
         assert_readers_see_only_their_own(&core);
+        // 流しきった後、各読み手は自分の行だけを期待どおり返す（部分一致で緩めない）。
+        for t in TENANTS {
+            let want = expected_after(after, other, t).map_err(str::to_string);
+            assert_eq!(rows_of(&core, t, "mv"), want, "{label}/{other:?}/{t}");
+        }
         match &base {
             None => base = Some(out),
             Some(b) => assert_eq!(&out, b, "{label}/{other:?} differs from Light"),
@@ -261,31 +342,37 @@ fn assert_statement_is_nonobservable(label: &str, exists: bool, sql: &str) {
 /// autocommit の `CREATE MATERIALIZED VIEW`（`WITH DATA`・`WITH NO DATA`）。
 #[test]
 fn autocommit_create_does_not_observe_other_tenants_state() {
-    assert_statement_is_nonobservable("create", false, MV);
-    assert_statement_is_nonobservable("create-nd", false, MV_NO_DATA);
+    assert_statement_is_nonobservable("create", false, MV, After::Populated);
+    assert_statement_is_nonobservable("create-nd", false, MV_NO_DATA, After::Unpopulated);
 }
 
 /// `REFRESH MATERIALIZED VIEW`（`WITH DATA`・`WITH NO DATA`）。
 #[test]
 fn refresh_does_not_observe_other_tenants_state() {
-    assert_statement_is_nonobservable("refresh", true, REFRESH);
+    assert_statement_is_nonobservable("refresh", true, REFRESH, After::Populated);
     assert_statement_is_nonobservable(
         "refresh-nd",
         true,
         "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
+        After::Unpopulated,
     );
 }
 
 /// `DROP MATERIALIZED VIEW` は他テナントの実体の削除を実行者の文の中で行わない（削除は掃除ジョブが担う）。
 #[test]
 fn drop_does_not_observe_other_tenants_state() {
-    assert_statement_is_nonobservable("drop", true, "DROP MATERIALIZED VIEW mv");
+    assert_statement_is_nonobservable("drop", true, "DROP MATERIALIZED VIEW mv", After::Dropped);
 }
 
 /// 基表の `DROP TABLE ... CASCADE` による連鎖削除。
 #[test]
 fn drop_table_cascade_does_not_observe_other_tenants_state() {
-    assert_statement_is_nonobservable("drop-cascade", true, "DROP TABLE docs CASCADE");
+    assert_statement_is_nonobservable(
+        "drop-cascade",
+        true,
+        "DROP TABLE docs CASCADE",
+        After::Dropped,
+    );
 }
 
 /// `DROP SCHEMA ... CASCADE`。schema 配下の matview の文脈は作成者と同じテナントに絞られるので、
