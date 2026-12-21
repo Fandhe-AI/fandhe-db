@@ -15,6 +15,9 @@ pub enum SyncPoint {
     /// `REFRESH MATERIALIZED VIEW ... WITH DATA` の write txn で、実行者の文脈の入れ替えと他文脈の印の打ち直しを
     /// 終え、commit する直前（Issue #1666・#3943。更新中も読み取りが止まらないことの検証用）。
     RefreshMaterializedViewBeforeCommit,
+    /// autocommit の `CREATE MATERIALIZED VIEW`（`WITH DATA`・`WITH NO DATA` の両方）の write txn で、定義・実行者の
+    /// 文脈の実体・他文脈の印を書き終え、commit する直前（Issue #4413。未確定の定義が読み手に見えないことの検証用）。
+    CreateMaterializedViewBeforeCommit,
     /// 読み取り文の実行開始時点（読み取りスナップショット確定後・スキーマ解決前）。
     ReadStatementSnapshotAcquired,
 }

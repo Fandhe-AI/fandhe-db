@@ -1,0 +1,19 @@
+# Issue #4413（TABLE-42 のポインタ）: autocommit の DROP TABLE ... CASCADE が確定済みの matview に及ぶ連鎖と NOTICE の照合。
+# ケース 1: 依存が 1 つ。RESTRICT は拒否され、CASCADE で matview も消える。
+Q CREATE TABLE docs (id int PRIMARY KEY, body text)
+Q INSERT INTO docs VALUES (1, 'a'), (2, 'b')
+Q CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs
+Q SELECT body FROM mv ORDER BY body
+QN DROP TABLE docs
+QN DROP TABLE docs CASCADE
+Q SELECT body FROM mv
+Q SELECT body FROM docs
+# ケース 2: 依存が複数（WITH NO DATA を含む）。PG は件数つきの通知と DETAIL を出す。
+Q CREATE TABLE docs2 (id int PRIMARY KEY, body text)
+Q INSERT INTO docs2 VALUES (1, 'x')
+Q CREATE MATERIALIZED VIEW mv_a AS SELECT body FROM docs2
+Q CREATE MATERIALIZED VIEW mv_b AS SELECT body FROM docs2 WITH NO DATA
+QN DROP TABLE docs2 CASCADE
+Q SELECT body FROM mv_a
+Q SELECT body FROM mv_b
+Q SELECT body FROM docs2

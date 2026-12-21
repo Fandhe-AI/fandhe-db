@@ -306,6 +306,11 @@ impl EngineCore {
             return Err(JobFailure::LegacyLayoutPending);
         }
 
+        // 評価区間のスレッドローカルを専用スレッドの既定値（row_security on・ロール未束縛・UTC）に固定し、
+        // 呼び出し元のスレッドの束縛を持ち込まない（RAII で戻る）。印の TimeZone で束縛するかは未決で、現状の意味論は変えない。
+        let _row_security = crate::sql::policy_applicability::RowSecurityScope::enter(true, None);
+        let _time_zone =
+            crate::datetime::SessionTimeZoneScope::enter(crate::datetime::SessionTimeZone::utc());
         // 評価。呼び出し元のセッションは使わず、既定値に印の TimeZone だけを写す。
         let mut session = SessionState::default();
         session.set_time_zone(mark.time_zone);

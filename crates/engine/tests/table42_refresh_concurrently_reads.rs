@@ -1,5 +1,6 @@
-//! `REFRESH MATERIALIZED VIEW`（CONCURRENTLY 有無）の実行中も読み取りが止まらないことの結合テスト
-//! （TABLE-42 (4)・Issue #1666）。ポインタ: `docs/spec/04-behavior/data-model.md` の TABLE-42。
+//! `REFRESH MATERIALIZED VIEW`（CONCURRENTLY 有無）の実行中も読み取りが止まらないことと、
+//! `CREATE MATERIALIZED VIEW` の commit 前に未確定の定義・実体が読み手に見えないことの結合テスト
+//! （TABLE-42 (4)・Issue #1666・#4413）。ポインタ: `docs/spec/04-behavior/data-model.md` の TABLE-42。
 //!
 //! feature `test-sync-points` 限定。REFRESH の commit 直前の同期点で更新スレッドを停止させ、
 //! その間に別テナントの読み取りが即座に旧実体を返す（ブロックも 55000 もない）ことを、
@@ -177,4 +178,116 @@ fn reads_are_not_blocked_during_refresh_concurrently() {
 #[test]
 fn reads_are_not_blocked_during_plain_refresh() {
     reads_during_refresh("REFRESH MATERIALIZED VIEW mv", "t42rc-plain");
+}
+
+/// `CREATE MATERIALIZED VIEW` の commit 直前で止め、並行する読み手が未確定の定義・実体を観測しないことを検証する。
+fn reads_during_create(create_sql: &str, populated: bool, label: &str) {
+    let path = unique_db_path(label);
+    let _guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open");
+    storage
+        .create_table(&TableSchema::new(
+            "docs",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                ColumnDef::new("body", ColumnType::Text, false),
+            ],
+        ))
+        .expect("create table");
+    insert(&storage, "alice", 1, "alice-1");
+    insert(&storage, "bob", 2, "bob-2");
+    insert(&storage, "carol", 3, "carol-3");
+
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let resume_rx = Mutex::new(resume_rx);
+    let reached_tx = Mutex::new(reached_tx);
+    storage.set_sync_hook(Some(Arc::new(move |p| {
+        if p == SyncPoint::CreateMaterializedViewBeforeCommit {
+            let _ = reached_tx.lock().expect("lock").send(());
+            let _ = resume_rx.lock().expect("lock").recv_timeout(WAIT);
+        }
+    })));
+    let core = Arc::new(
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(vec![ctx("alice"), ctx("bob"), ctx("carol")]),
+    );
+
+    let worker = {
+        let core = Arc::clone(&core);
+        let create_sql = create_sql.to_string();
+        std::thread::spawn(move || {
+            let mut s = session();
+            core.execute_sql_in_session(&ctx("alice"), &mut s, &create_sql)
+                .map(|_| ())
+                .map_err(|e| e.wire_code().to_string())
+        })
+    };
+    reached_rx
+        .recv_timeout(WAIT)
+        .expect("create must reach the pre-commit sync point");
+
+    // commit 前: どのテナントにも定義は見えず、基表の読み取りはブロックされない。
+    for (tenant, own) in [("alice", "alice-1"), ("bob", "bob-2"), ("carol", "carol-3")] {
+        let err = read_err(&core, tenant, "SELECT body FROM mv");
+        assert_eq!(err.0, "42P01", "{tenant}: {err:?}");
+        for other in ["alice", "bob", "carol"] {
+            if other != tenant {
+                assert!(!err.1.contains(other), "{tenant}: {err:?}");
+            }
+        }
+        match sql(&core, tenant, "SELECT body FROM docs") {
+            SqlOutcome::Query(q) => {
+                let got: Vec<&Cell> = q.rows.iter().map(|r| &r.cells[0]).collect();
+                assert_eq!(got, vec![&Cell::Text(own.to_string())], "{tenant}");
+            }
+            other => panic!("expected Query, got {other:?}"),
+        }
+    }
+
+    resume_tx.send(()).expect("resume");
+    worker.join().expect("join").expect("create ok");
+
+    if populated {
+        assert_eq!(bodies(&core, "alice"), vec!["alice-1".to_string()]);
+        // 他文脈の実体は commit 後のジョブが書く（Issue #3944）。流れるまでは未実体化。
+        for t in ["bob", "carol"] {
+            assert_eq!(read_err(&core, t, "SELECT body FROM mv").0, "55000", "{t}");
+        }
+        matview_jobs::drain_materialization_jobs(&core);
+        assert_eq!(bodies(&core, "bob"), vec!["bob-2".to_string()]);
+        assert_eq!(bodies(&core, "carol"), vec!["carol-3".to_string()]);
+    } else {
+        matview_jobs::drain_materialization_jobs(&core);
+        for t in ["alice", "bob", "carol"] {
+            assert_eq!(read_err(&core, t, "SELECT body FROM mv").0, "55000", "{t}");
+        }
+    }
+}
+
+/// 失敗する読み取りの `(wire_code, メッセージ)`。
+fn read_err(core: &EngineCore, tenant: &str, text: &str) -> (String, String) {
+    let mut s = session();
+    match core.execute_sql_in_session(&ctx(tenant), &mut s, text) {
+        Err(e) => (e.wire_code().to_string(), format!("{e:?} {e}")),
+        Ok(o) => panic!("{text}: expected an error, got {o:?}"),
+    }
+}
+
+#[test]
+fn create_is_not_observed_before_commit_with_data() {
+    reads_during_create(
+        "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
+        true,
+        "t42rc-create-data",
+    );
+}
+
+#[test]
+fn create_is_not_observed_before_commit_with_no_data() {
+    reads_during_create(
+        "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs WITH NO DATA",
+        false,
+        "t42rc-create-nodata",
+    );
 }

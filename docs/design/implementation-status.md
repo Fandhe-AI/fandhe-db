@@ -4485,3 +4485,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 設計だけの変更。コード・テスト・依存・`unsafe`・CI の変更なし。
 - 記録先: `explicit-transaction.md`「#4352 の設計案」（`postgres:17.11` の実測表、受理案・意図的な拒否案の両論併記、テナント境界）。既存の 3 か所の「意味論が未定義」の行に改訂ポインタを足した。どちらの案にも決めていない。
 - 受け皿: 決定は #4353、結線または拒否の固定は #4354。
+
+## Issue #4413: matview の実体化の境界のテスト補強（TABLE-42・RLS-10 のポインタ。親 #3306）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: `SyncPoint::CreateMaterializedViewBeforeCommit` の追加。ジョブの評価区間で行セキュリティ（on・ロール未束縛）と TimeZone（UTC）のスコープを明示的に張る。`pg17_compare.py` に NOTICE を記録する opt-in の指示子 `QN`。
+- 記録先: `matview-materialization-boundary.md`「実装の記録（Issue #4413）」。`explicit-transaction.md` の matview の受け皿を #3555 から #3703 へ付け替えた。
+- テスト: `table42_refresh_concurrently_reads.rs`（2 件）、`oracle_tests.rs`（1 件）、`table42_matview_cross_tenant_nonobservation.rs`（期待表・非対称な世界）、`matview_job_tests.rs`（置き換え 1・追加 1）、`test_pg17_compare.py`、PG17 照合シナリオ 1 本。
+- 対象外: Tx 内の受理（#3703）。CASCADE の NOTICE を送る件と、ジョブの TimeZone の意味論（#4313 の選択肢）は受け皿の open Issue が無く、起票は承認が要るため要対応。
