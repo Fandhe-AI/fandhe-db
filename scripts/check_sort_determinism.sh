@@ -416,55 +416,55 @@ EOF
     rm -rf "${tmp}"
     exit 1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_me.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_me.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect sort_unstable_by in detect_me.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_select_nth.rs.*select_nth_unstable_by_key"; then
+  if ! grep -q "detect_select_nth.rs.*select_nth_unstable_by_key" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect select_nth_unstable_by_key in detect_select_nth.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_multiline.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_multiline.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect sort_unstable_by split across lines in detect_multiline.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_whitespace.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_whitespace.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect sort_unstable_by with whitespace before '(' in detect_whitespace.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_block_comment_split.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_block_comment_split.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect sort_unstable_by split by a block comment in detect_block_comment_split.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_after_string_continuation.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_after_string_continuation.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect sort_unstable_by after a string literal with a line-continuation escape in detect_after_string_continuation.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_turbofish.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_turbofish.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect turbofish-qualified sort_unstable_by::<_>(...) in detect_turbofish.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_turbofish_multiline.rs.*select_nth_unstable_by_key"; then
+  if ! grep -q "detect_turbofish_multiline.rs.*select_nth_unstable_by_key" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect multiline turbofish-qualified select_nth_unstable_by_key::<_, _>(...) in detect_turbofish_multiline.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_turbofish_nested.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_turbofish_nested.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect nested-turbofish-qualified sort_unstable_by::<fn(&Vec<i32>, &Vec<i32>) -> Ordering>(...) in detect_turbofish_nested.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_function_item_reference.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_function_item_reference.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect a call-less function item reference to sort_unstable_by in detect_function_item_reference.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_string_marker_bypass.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_string_marker_bypass.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect sort_unstable_by guarded by a fake allow marker inside a string literal in detect_string_marker_bypass.rs" >&2
     failed=1
   fi
-  if ! printf '%s\n' "${local_detected}" | grep -q "detect_string_marker_bypass_next_line.rs.*sort_unstable_by"; then
+  if ! grep -q "detect_string_marker_bypass_next_line.rs.*sort_unstable_by" <<< "${local_detected}"; then
     echo "FAIL: self-test did not detect sort_unstable_by guarded by a fake allow marker inside a string literal on the next line in detect_string_marker_bypass_next_line.rs" >&2
     failed=1
   fi
-  if printf '%s\n' "${local_detected}" | grep -q "allowed.rs\|allowed_multiline.rs\|allowed_string_literal.rs\|allowed_block_comment.rs\|allowed_c_string_literal.rs\|allowed_raw_c_string_literal.rs"; then
+  if grep -q "allowed.rs\|allowed_multiline.rs\|allowed_string_literal.rs\|allowed_block_comment.rs\|allowed_c_string_literal.rs\|allowed_raw_c_string_literal.rs" <<< "${local_detected}"; then
     echo "FAIL: self-test false-positive on allowed*.rs (comment / allow-marker / string literal / sort_unstable without comparator should not match)" >&2
     echo "--- detected ---" >&2
     printf '%s\n' "${local_detected}" >&2
