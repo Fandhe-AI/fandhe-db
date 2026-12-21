@@ -242,10 +242,9 @@ impl EngineCore {
                     .map_err(|_| SqlSurfaceError::Internal {
                         detail: "internal error".to_string(),
                     })?;
-            let has_action = referencing.iter().any(|(_, fk)| {
-                fk.on_delete() != crate::catalog::ReferentialAction::NoAction
-                    || fk.on_update() != crate::catalog::ReferentialAction::NoAction
-            });
+            let has_action = referencing
+                .iter()
+                .any(|(_, fk)| fk.on_delete().modifies_rows() || fk.on_update().modifies_rows());
             if has_action {
                 return Err(SqlSurfaceError::feature_not_supported(
                     "several data-modifying CTEs on a table with FOREIGN KEY referential actions are not supported yet",

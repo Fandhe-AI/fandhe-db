@@ -252,15 +252,6 @@ fn create_table_rejects_unsupported_foreign_key_shapes_with_42601() {
         "CREATE TABLE c (v BIGINT REFERENCES p DEFERRABLE DEFERRABLE)",
         "CREATE TABLE c (v BIGINT REFERENCES p DEFERRABLE NOT DEFERRABLE)",
         "CREATE TABLE c (v BIGINT REFERENCES p INITIALLY LATER)",
-        // `RESTRICT`（即時検査が契約）と `DEFERRABLE`（`INITIALLY DEFERRED` の宣言、または
-        // `SET CONSTRAINTS ... DEFERRED` で COMMIT まで検査を遅延できる）の併用は fail-closed に拒否する
-        // （PR #1137 レビュー指摘。`DEFERRABLE INITIALLY IMMEDIATE` への拡張は Issue #4242）。
-        "CREATE TABLE c (v BIGINT REFERENCES p ON DELETE RESTRICT DEFERRABLE)",
-        "CREATE TABLE c (v BIGINT REFERENCES p ON UPDATE RESTRICT DEFERRABLE INITIALLY IMMEDIATE)",
-        "CREATE TABLE c (v BIGINT REFERENCES p ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
-        "CREATE TABLE c (v BIGINT REFERENCES p ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
-        "CREATE TABLE c (v BIGINT REFERENCES p ON DELETE NO ACTION ON UPDATE RESTRICT \
-         DEFERRABLE INITIALLY DEFERRED)",
         "CREATE TABLE c (v BIGINT UNIQUE DEFERRABLE)",
         "CREATE TABLE c (v BIGINT REFERENCES p NOT NULL)",
         "CREATE TABLE c (v BIGINT, FOREIGN KEY (missing) REFERENCES p)",
@@ -283,6 +274,73 @@ fn create_table_rejects_unsupported_foreign_key_shapes_with_42601() {
     // `SET CONSTRAINTS` は Issue #4242 で受理する（トランザクション外は警告つきで成功する。
     // `docs/design/foreign-key.md` D14）。
     ok(&core, &sys, "SET CONSTRAINTS ALL DEFERRED");
+}
+
+/// `RESTRICT` と `DEFERRABLE` の併用は受理する（Issue #4509。設計記録: `docs/design/foreign-key.md` D25）。
+/// 簡易クエリの宣言で、列制約・表制約とも `42601` にならない。
+#[test]
+fn create_table_accepts_restrict_combined_with_deferrable() {
+    let (core, path) = new_core("fk-ddl-restrict-deferrable");
+    let _guard = CleanupGuard(path);
+    let sys = ctx("sys");
+    ok(&core, &sys, "CREATE TABLE p (name TEXT)");
+    for sql in [
+        "CREATE TABLE c1 (v BIGINT REFERENCES p ON DELETE RESTRICT DEFERRABLE)",
+        "CREATE TABLE c2 (v BIGINT REFERENCES p ON UPDATE RESTRICT DEFERRABLE INITIALLY IMMEDIATE)",
+        "CREATE TABLE c3 (v BIGINT REFERENCES p ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE c4 (v BIGINT REFERENCES p ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE c5 (v BIGINT REFERENCES p ON DELETE NO ACTION ON UPDATE RESTRICT \
+         DEFERRABLE INITIALLY DEFERRED)",
+    ] {
+        ok(&core, &sys, sql);
+    }
+}
+
+/// v17（`RESTRICT`。Issue #4509）の子表も、参照先側の書き込み検査・TRUNCATE・DROP の逆引きに載る。
+#[test]
+// intentional: docs/design/foreign-key.md
+fn v17_catalog_children_are_covered_by_reverse_lookup_checks() {
+    let (core, path) = new_core("fk-v17-reverse-lookup");
+    let _guard = CleanupGuard(path.clone());
+    let sys = ctx("sys");
+    ok(&core, &sys, "CREATE TABLE p (name TEXT)");
+    ok(
+        &core,
+        &sys,
+        "CREATE TABLE c (parent_id BIGINT REFERENCES p ON DELETE RESTRICT DEFERRABLE)",
+    );
+    let alice = ctx("alice");
+    ok(
+        &core,
+        &alice,
+        "INSERT INTO p (id, name) VALUES (1, 'p') USING OPERATION_ID 'op-p'",
+    );
+    ok(
+        &core,
+        &alice,
+        "INSERT INTO c (id, parent_id) VALUES (1, 1) USING OPERATION_ID 'op-c'",
+    );
+    assert_eq!(
+        err_code(
+            &core,
+            &alice,
+            "DELETE FROM p WHERE id = 1 USING OPERATION_ID 'op-d'"
+        ),
+        "23503"
+    );
+    assert_eq!(
+        err_code(&core, &alice, "TRUNCATE TABLE p USING OPERATION_ID 'op-t'"),
+        "0A000"
+    );
+    assert_eq!(err_code(&core, &sys, "DROP TABLE p"), "2BP01");
+    drop(core);
+
+    // 再オープン後の `Storage` 経由でも、v17 の FK 列は DROP COLUMN できない。
+    let storage = Storage::open(&path).expect("reopen storage");
+    let err = storage
+        .alter_table_drop_column("c", "parent_id")
+        .expect_err("dropping a v17 foreign key column must be rejected");
+    assert!(matches!(err, CatalogError::DependentObjectsStillExist(_)));
 }
 
 /// `CREATE TABLE ... CONSTRAINT <name> FOREIGN KEY (...) REFERENCES ...`

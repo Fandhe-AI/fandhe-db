@@ -277,7 +277,7 @@ impl<'a> TriggerWriteHandle<'a> {
                     }
                 };
                 let child_change = match action {
-                    Ra::NoAction => continue,
+                    Ra::NoAction | Ra::Restrict => continue,
                     Ra::Cascade => child_change,
                     // SET NULL・SET DEFAULT は、どちらの経路でも子の FK 列の更新になる。
                     _ => Some(fk.columns().to_vec()),

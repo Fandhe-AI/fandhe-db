@@ -23,7 +23,7 @@ pub(crate) mod integrity_audit;
 mod unique_index;
 
 use crate::catalog::{
-    CatalogError, ColumnType, ForeignKeyDef, ForeignKeyDeferrability, ForeignKeyMatch,
+    CatalogError, ColumnType, ForeignKeyDef, ForeignKeyDeferrability, ForeignKeyMatch, ParentEvent,
     ReferentialAction, TableSchema,
 };
 use crate::row_codec::ScalarRef;
@@ -549,6 +549,25 @@ impl FkCheckMode {
             FkCheckMode::All => true,
             FkCheckMode::ImmediateOnly => !fk_is_deferred_now(write_txn, child_table, fk),
             FkCheckMode::Skip => false,
+        }
+    }
+
+    /// 親側（参照先の変更）の検査に `fk` を含めるか。`ev` の側が `RESTRICT` の FK は、
+    /// 遅延属性・`SET CONSTRAINTS` に関わらず常に含める。`Skip` は親側では使われないが、
+    /// 万一到達しても検査を外さない（fail-closed）ため含める。
+    fn includes_parent_side(
+        self,
+        write_txn: &redb::WriteTransaction,
+        child_table: &str,
+        fk: &ForeignKeyDef,
+        ev: ParentEvent,
+    ) -> bool {
+        match self {
+            FkCheckMode::All => true,
+            FkCheckMode::ImmediateOnly => {
+                fk.restricts(ev) || !fk_is_deferred_now(write_txn, child_table, fk)
+            }
+            FkCheckMode::Skip => true,
         }
     }
 }
@@ -3557,13 +3576,23 @@ impl PropagatedChange {
     }
 }
 
+/// 連鎖で変更した表 1 件分の記録（事後検証の入力）。
+struct TouchedTable {
+    name: String,
+    schema: TableSchema,
+    /// 変更の種別。親側 `RESTRICT` の即時検査の判定に使う。
+    event: ParentEvent,
+    /// 変更前の行（物理 id と全列値）。`RESTRICT` で即時検査へ倒す FK を、失われ得たキーだけに絞る。
+    old_rows: Vec<(RowId, Vec<crate::row_codec::Value>)>,
+}
+
 /// 連鎖の適用中に積み上げる状態（Issue #1076）。深さ・行数の上限判定と、
 /// 事後検証（連鎖で変更した各テーブルの [`verify_no_action_backstop_by_scan`]）を
 /// 後で行う対象テーブルの記録を兼ねる。
 struct ActionState<'r, 'w> {
     rows_budget_used: u32,
-    /// 連鎖で変更した (テーブル名, スキーマ) の一覧（事後検証対象。重複しうる）。
-    touched: Vec<(String, TableSchema)>,
+    /// 連鎖で変更した表の一覧（事後検証対象。重複しうる）。
+    touched: Vec<TouchedTable>,
     /// 子表のトリガの発火文脈（トリガ経路だけ `Some`。Issue #3284）。
     child: Option<&'w ChildTriggers<'r, 'w>>,
     /// 子表の AFTER ROW の待ち行列（連鎖・事後検証の後に適用順で発火する）。
@@ -3624,6 +3653,44 @@ fn enforce_referencing_rows_by_scan_for_fk(
     tenant_id: &str,
     interruptible: bool,
 ) -> Result<(), TenantWriteError> {
+    enforce_referencing_rows_by_scan_scoped(
+        write_txn,
+        table_name,
+        schema,
+        child_schema,
+        fk,
+        tenant_id,
+        interruptible,
+        None,
+    )
+}
+
+/// 連鎖で参照先の表から失われ得たキー（旧値）。`RESTRICT` で即時検査へ倒す FK の事後検証を、
+/// 連鎖と無関係な（遅延中の）未解決の子行へ広げないための絞り込みに使う。
+enum LostParentKeys {
+    /// 疑似列 `id` 参照 FK。変更された親行の物理 id。
+    Ids(BTreeSet<u64>),
+    /// 列参照 FK。変更された親行の参照先列の旧値（親の型の正準キーバイト列）。
+    Keys(BTreeSet<Vec<u8>>),
+}
+
+/// [`enforce_referencing_rows_by_scan_for_fk`] の本体。`scope` が `Some` のときは、
+/// 子行のうち参照キーが `scope`（連鎖で失われ得たキー）に一致するものだけを検証対象にする。
+#[allow(clippy::too_many_arguments)]
+fn enforce_referencing_rows_by_scan_scoped(
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    schema: &TableSchema,
+    child_schema: &TableSchema,
+    fk: &ForeignKeyDef,
+    tenant_id: &str,
+    interruptible: bool,
+    scope: Option<&LostParentKeys>,
+) -> Result<(), TenantWriteError> {
+    let recoder = match scope {
+        Some(LostParentKeys::Keys(_)) => Some(FkKeyRecoder::new(child_schema, schema, fk)?),
+        _ => None,
+    };
     let (specs, mask) = foreign_key_specs(child_schema)?;
     let Some(spec) = specs.iter().find(|s| s.fk == fk) else {
         return Err(internal(
@@ -3663,7 +3730,42 @@ fn enforce_referencing_rows_by_scan_for_fk(
                 break;
             }
             let values = decode_key_columns(child_schema, &mask, v.value())?;
-            push_required_key(spec, &values, &mut required)?;
+            let Some(lost) = scope else {
+                push_required_key(spec, &values, &mut required)?;
+                continue;
+            };
+            // 絞り込み: 連鎖で失われ得たキーを参照する子行だけを検証する。MATCH FULL の部分 NULL など
+            // 連鎖と無関係な行の違反は、その行自身の遅延検査（COMMIT 時）に委ねる。
+            let mut one = RequiredParentKeys::new(fk, schema);
+            match push_required_key(spec, &values, &mut one) {
+                Ok(()) => {}
+                Err(TenantWriteError::ForeignKeyViolation) => continue,
+                Err(e) => return Err(e),
+            }
+            match (one, lost, &mut required) {
+                (
+                    RequiredParentKeys::Ids(ids),
+                    LostParentKeys::Ids(lost_ids),
+                    RequiredParentKeys::Ids(req),
+                ) => req.extend(ids.into_iter().filter(|i| lost_ids.contains(i))),
+                (
+                    RequiredParentKeys::Keys(keys),
+                    LostParentKeys::Keys(lost_keys),
+                    RequiredParentKeys::Keys(req),
+                ) => {
+                    let Some(recoder) = recoder.as_ref() else {
+                        return Err(internal("key recoder missing for scoped foreign key scan"));
+                    };
+                    for key in keys {
+                        if let Some(parent_key) = recoder.child_to_parent(key.clone())? {
+                            if lost_keys.contains(&parent_key) {
+                                req.insert(key);
+                            }
+                        }
+                    }
+                }
+                _ => return Err(internal("scoped foreign key scan kind mismatch")),
+            }
         }
     }
     verify_required_parent_keys(
@@ -3801,7 +3903,8 @@ pub(crate) fn prepare_referenced_key_indexes_in_txn(
 ///   読み書きしない（RLS-9・RLS-10 (c)。テナント所有の不可視行は対象に含む）。
 /// - 上限: 連鎖の深さ・総行数が [`MAX_REFERENTIAL_ACTION_DEPTH`]・[`MAX_REFERENTIAL_ACTION_ROWS`] を超えたら
 ///   [`TenantWriteError::ReferentialActionLimitExceeded`]（副作用ゼロ。適用前に判定）。
-/// - `fk_mode` が `ImmediateOnly` のとき `INITIALLY DEFERRED` の FK は除き、COMMIT 時の [`enforce_deferred_foreign_keys_in_txn`] へ先送りする。
+/// - `fk_mode` が `ImmediateOnly` のとき、実効モードが遅延の FK は除き、COMMIT 時の [`enforce_deferred_foreign_keys_in_txn`] へ先送りする。
+///   ただし親側でそのイベントの側が `RESTRICT` の FK は除かない（常に文単位）。
 /// - 先に `table_name` の行を物理削除する呼び出し元は、その前に [`prepare_referenced_key_indexes_in_txn`] を呼ぶ。
 pub(crate) fn enforce_referencing_rows_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -3909,7 +4012,14 @@ pub(crate) fn enforce_referencing_rows_with_triggers_in_txn(
                 continue;
             }
         }
-        if !fk_mode.includes(write_txn, &child_schema.name, fk) {
+        let parent_event = match change {
+            ReferencedRowsChange::Removed { .. } | ReferencedRowsChange::Truncated => {
+                ParentEvent::Delete
+            }
+            ReferencedRowsChange::ColumnsUpdated { .. }
+            | ReferencedRowsChange::AllColumnsReplaced { .. } => ParentEvent::Update,
+        };
+        if !fk_mode.includes_parent_side(write_txn, &child_schema.name, fk, parent_event) {
             continue;
         }
         let child_columns = fk.columns().to_vec();
@@ -4039,14 +4149,8 @@ pub(crate) fn enforce_referencing_rows_with_triggers_in_txn(
     // (3) 連鎖で変更した各テーブルの事後検証（索引を使わない全行走査。重複する
     // テーブルへの再検証は無駄だが安全側であり、連鎖の総行数は上限で有界なため
     // 許容する）。
-    for (touched_table, touched_schema) in &state.touched {
-        verify_no_action_backstop_by_scan(
-            write_txn,
-            touched_table,
-            touched_schema,
-            tenant_id,
-            fk_mode,
-        )?;
+    for touched in &state.touched {
+        verify_no_action_backstop_by_scan(write_txn, touched, tenant_id, fk_mode)?;
     }
     // 子表の AFTER ROW（Issue #3284）。連鎖・事後検証がすべて済んだ後に適用順で発火する。
     referential_triggers::flush_after(&mut state)?;
@@ -4062,27 +4166,74 @@ pub(crate) fn enforce_referencing_rows_with_triggers_in_txn(
 /// `ImmediateOnly` のとき `INITIALLY DEFERRED` の FK は検査対象から除く。
 fn verify_no_action_backstop_by_scan(
     write_txn: &redb::WriteTransaction,
-    table_name: &str,
-    schema: &TableSchema,
+    touched: &TouchedTable,
     tenant_id: &str,
     fk_mode: FkCheckMode,
 ) -> Result<(), TenantWriteError> {
+    let table_name = touched.name.as_str();
+    let schema = &touched.schema;
     let referencing = crate::catalog::referencing_foreign_keys_in_txn(write_txn, table_name)?;
     for (child_schema, fk) in &referencing {
-        if !fk_mode.includes(write_txn, &child_schema.name, fk) {
-            continue;
+        if fk_mode.includes(write_txn, &child_schema.name, fk) {
+            // 実効モードで即時の FK（`All` を含む）は、従来どおり子行を全件検証する。
+            enforce_referencing_rows_by_scan_for_fk(
+                write_txn,
+                table_name,
+                schema,
+                child_schema,
+                fk,
+                tenant_id,
+                false,
+            )?;
+        } else if matches!(fk_mode, FkCheckMode::ImmediateOnly) && fk.restricts(touched.event) {
+            // 遅延中でも、変更の種別に対応する RESTRICT は即時。ただし検証するのは連鎖で失われ得たキーを
+            // 参照する子行だけで、無関係な遅延中の未解決行は実効遅延モード（COMMIT 時）に従わせる。
+            let lost = lost_parent_keys(schema, fk, &touched.old_rows)?;
+            enforce_referencing_rows_by_scan_scoped(
+                write_txn,
+                table_name,
+                schema,
+                child_schema,
+                fk,
+                tenant_id,
+                false,
+                Some(&lost),
+            )?;
         }
-        enforce_referencing_rows_by_scan_for_fk(
-            write_txn,
-            table_name,
-            schema,
-            child_schema,
-            fk,
-            tenant_id,
-            false,
-        )?;
     }
     Ok(())
+}
+
+/// 連鎖で変更した親表の変更前の行から、`fk` が参照するキー（旧値）を集める。
+fn lost_parent_keys(
+    schema: &TableSchema,
+    fk: &ForeignKeyDef,
+    old_rows: &[(RowId, Vec<crate::row_codec::Value>)],
+) -> Result<LostParentKeys, TenantWriteError> {
+    if fk.references_parent_pseudo_id(schema) {
+        let mut ids = BTreeSet::new();
+        for (id, _) in old_rows {
+            ids.insert(referenced_id_value_of_removed_row(schema, *id)?);
+        }
+        return Ok(LostParentKeys::Ids(ids));
+    }
+    let mut indices = Vec::with_capacity(fk.parent_columns().len());
+    for name in fk.parent_columns() {
+        indices.push(
+            schema
+                .columns
+                .iter()
+                .position(|c| &c.name == name)
+                .ok_or_else(|| internal("referenced column not found in parent schema"))?,
+        );
+    }
+    let mut keys = BTreeSet::new();
+    for (_, values) in old_rows {
+        if let Some(ChildKey::Bytes(b)) = build_owned_key(values, &indices, fk)? {
+            keys.insert(b);
+        }
+    }
+    Ok(LostParentKeys::Keys(keys))
 }
 
 /// 明示トランザクション（SQL-31・TASK-221）の COMMIT 時に、文単位検査から先送りしていた `INITIALLY DEFERRED` の
@@ -4238,7 +4389,7 @@ fn propagate_referential_actions(
                 fk.on_update()
             }
         };
-        if matches!(action, ReferentialAction::NoAction) {
+        if !action.modifies_rows() {
             continue;
         }
 
@@ -4391,9 +4542,20 @@ fn propagate_referential_actions(
                 .and_modify(|(_, ids)| ids.extend(child_ids.iter().copied()))
                 .or_insert_with(|| ((*child_schema).clone(), child_ids));
         }
-        state
-            .touched
-            .push((child_schema.name.clone(), child_schema.clone()));
+        // 子表自身の変更の種別（CASCADE の削除は Delete、SET NULL／SET DEFAULT／CASCADE の更新は Update）。
+        let touched_event = match &child_change {
+            PropagatedChange::Removed => ParentEvent::Delete,
+            PropagatedChange::ColumnsUpdated(_) => ParentEvent::Update,
+        };
+        state.touched.push(TouchedTable {
+            name: child_schema.name.clone(),
+            schema: child_schema.clone(),
+            event: touched_event,
+            old_rows: original_snapshot
+                .iter()
+                .map(|(id, values)| (*id, values.clone()))
+                .collect(),
+        });
 
         pending_recursions.push((
             (*child_schema).clone(),
@@ -4999,8 +5161,8 @@ fn build_action_assignments(
                 .map(|(&idx, value)| (idx, value.clone()))
                 .collect())
         }
-        ReferentialAction::NoAction => Err(internal(
-            "NO ACTION must not reach apply_referential_action",
+        ReferentialAction::NoAction | ReferentialAction::Restrict => Err(internal(
+            "NO ACTION and RESTRICT must not reach apply_referential_action",
         )),
     }
 }

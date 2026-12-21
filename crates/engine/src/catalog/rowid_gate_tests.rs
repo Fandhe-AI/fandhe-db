@@ -253,10 +253,10 @@ fn table23_allocator_state_survives_reopen() {
     assert_eq!(r.start().raw_for_state(), 4);
 }
 
-/// `rowmode:` を持てる版は v15 と v16（生成列を持つ表。TABLE-50・Issue #3327）だけで、どちらも
-/// `require_legacy_row_identity_read` の判定（先頭行の一致）に掛かる。後続の版が `rowmode:` を持つ場合は
-/// 判定の更新が要る（漏れると採番方式の表を行 API・走査へ通す fail-open になる）。v16 の読み取りゲートの
-/// 検査は `generated_column_catalog_tests` が担う。
+/// `rowmode:` を持てる版は v15・v16（生成列を持つ表。TABLE-50）・v17（`RESTRICT`。Issue #4509）で、
+/// いずれも `require_legacy_row_identity_read` の判定に掛かる。後続の版が `rowmode:` を持つ場合は
+/// 判定の更新が要る（漏れると採番方式の表を行 API・走査へ通す fail-open になる）。v16 は
+/// `generated_column_catalog_tests`、v17 は `restrict_catalog_tests` と下の v17 の検査が担う。
 #[test]
 fn table23_only_v15_and_v16_carry_rowmode_and_are_caught_by_read_gate() {
     let schema = TableSchema::new(
@@ -461,4 +461,43 @@ fn table23_allocated_table_partitioned_dml_runs() {
     ] {
         run_ddl(&core, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
+}
+
+/// v17 の表は `rowmode:` が `legacy`・`migrated` なら行 API・走査を通し、採番方式は拒否する（P0）。
+#[test]
+fn table23_v17_read_gate_follows_the_rowmode_line() {
+    use crate::catalog::{ForeignKeyDef, ReferentialAction};
+    let path = crate::test_util::temp_db::unique_db_path("rowid-v17-gate");
+    let _g = crate::test_util::temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open");
+    let w = storage.db().begin_write().expect("begin");
+    {
+        #[allow(clippy::disallowed_methods)]
+        let mut t = w.open_table(super::CATALOG_TABLE).expect("open");
+        for (name, identity) in [
+            ("t_legacy", RowIdentity::LegacyId),
+            ("t_migrated", RowIdentity::MigratedId),
+            ("t_alloc", RowIdentity::Allocated),
+        ] {
+            let schema =
+                TableSchema::new(name, vec![ColumnDef::new("k", ColumnType::BigInt, false)])
+                    .with_primary_key(vec!["k".to_string()])
+                    .with_foreign_keys(vec![ForeignKeyDef::new(
+                        vec!["k".to_string()],
+                        name.to_string(),
+                        vec!["k".to_string()],
+                        ReferentialAction::Restrict,
+                        ReferentialAction::NoAction,
+                    )])
+                    .with_row_identity(identity);
+            let bytes = crate::catalog::encode_schema(&schema).expect("encode");
+            assert!(bytes.starts_with(b"v17\n"));
+            t.insert(name, bytes.as_slice()).expect("insert");
+        }
+    }
+    w.commit().expect("commit");
+    let read = storage.db().begin_read().expect("read");
+    assert!(super::require_legacy_row_identity_read(&read, "t_legacy").is_ok());
+    assert!(super::require_legacy_row_identity_read(&read, "t_migrated").is_ok());
+    assert!(super::require_legacy_row_identity_read(&read, "t_alloc").is_err());
 }

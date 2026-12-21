@@ -32,7 +32,7 @@ spec 本文は転記しない（`.claude/rules/spec-confidentiality.md` 準拠�
 | D11 | 参照元列の `DROP COLUMN` は `DependentObjectsStillExist` で拒否。参照先側の列は主キー・UNIQUE 構成列（既存の検査で拒否済み）か `id`（予約列）に限られる | 制約を黙って消す暗黙 cascade を作らない（`DROP COLUMN` の話。UNIQUE 制約自体の明示 `DROP CONSTRAINT` は Issue #1067 で追加済みで、参照されている UNIQUE の DROP は `2BP01` で拒否する。詳細は [alter-table-unique-constraint.md](./alter-table-unique-constraint.md) D7 参照） |
 | D12 | 宣言面は SQL 表層の `CREATE TABLE` に加え、Issue #1069 で `ALTER TABLE ... ADD [CONSTRAINT <name>] FOREIGN KEY` を追加した（既存行の全テナント検証を伴う。詳細は [alter-table-foreign-key-constraint.md](./alter-table-foreign-key-constraint.md) F7 参照）。`ALTER TABLE ... ADD COLUMN ... REFERENCES` は引き続き `42601`。Rust API の `TableSchema::with_foreign_keys` は `pub(crate)`。新設 `Storage::alter_table_add_foreign_key` も `pub(crate)`（宣言面は SQL 表層のみ） | 後付けの宣言は既存の全テナント行の検証を要するため、別途 Issue #1069 で設計した |
 | D13 | `MATCH {SIMPLE\|FULL}`（既定 `SIMPLE`）を受理する。`MATCH FULL` は複合 FK で NULL と非 NULL が混在する組を違反にする（単一列は `SIMPLE` と同じ挙動）。`MATCH PARTIAL` は非対応のまま `42601` | PostgreSQL の 3 値のうち実装コストに見合う 2 値のみを対象にする |
-| D14 | `[NOT] DEFERRABLE`／`INITIALLY {DEFERRED\|IMMEDIATE}`（任意順・各グループ高々 1 回）を受理する。明示トランザクション中の文単位検査を COMMIT まで遅延できるのは、`INITIALLY DEFERRED` の宣言と、`SET CONSTRAINTS { ALL \| name [, ...] } DEFERRED` で遅延に切り替えた `DEFERRABLE` の FK（Issue #4242。下記「SET CONSTRAINTS」節）。`NOT DEFERRABLE` は常に文単位。`ON DELETE`／`ON UPDATE RESTRICT` と `DEFERRABLE` の併用は宣言時に `42601`（D17）。`SET CONSTRAINTS` は PostgreSQL 17 と同じく制約・表の権限や所有者を検査しない（SCHEMA 修飾名の `USAGE` は検査する）。他テナントの制約は名前解決で見えない（`42704`） | 宣言（初期値）と実行時の切り替えを分け、`NOT DEFERRABLE` を切り替えの対象外に保つ。切り替えは自 Tx の検査時点を変えるだけで、他者のデータも権限も変えない |
+| D14 | `[NOT] DEFERRABLE`／`INITIALLY {DEFERRED\|IMMEDIATE}`（任意順・各グループ高々 1 回）を受理する。明示トランザクション中の文単位検査を COMMIT まで遅延できるのは、`INITIALLY DEFERRED` の宣言と、`SET CONSTRAINTS { ALL \| name [, ...] } DEFERRED` で遅延に切り替えた `DEFERRABLE` の FK（Issue #4242。下記「SET CONSTRAINTS」節）。`NOT DEFERRABLE` は常に文単位。`ON DELETE`／`ON UPDATE RESTRICT` と `DEFERRABLE` の併用は受理し、親側の検査だけを常に即時にする（D25・D26。Issue #4509 で改訂。従来は宣言時に `42601`）。`SET CONSTRAINTS` は PostgreSQL 17 と同じく制約・表の権限や所有者を検査しない（SCHEMA 修飾名の `USAGE` は検査する）。他テナントの制約は名前解決で見えない（`42704`） | 宣言（初期値）と実行時の切り替えを分け、`NOT DEFERRABLE` を切り替えの対象外に保つ。切り替えは自 Tx の検査時点を変えるだけで、他者のデータも権限も変えない |
 | D15 | 遅延は「検査しない」ことを意味しない。autocommit（1 文＝1 トランザクション）は宣言・`SET CONSTRAINTS` に関わらず必ず文単位で検査する。省略できるのは明示トランザクション中の、実効モード（宣言を `SET CONSTRAINTS` で上書きしたもの）が遅延の FK の文単位検査だけで、COMMIT 時にまとめて検査する（下記「COMMIT 時の遅延検査」節） | 「遅延」を「検査省略」と混同すると、autocommit や切り替えの経路で fail-open になる |
 
 ### 参照アクション（Issue #1076・TASK-205 拡張・対応ビヘイビア TABLE-20）
@@ -44,8 +44,8 @@ TABLE-20（2026-09-28 新設。spec 側判断記録は
 
 | # | 決定 | 理由 |
 | --- | ---- | ---- |
-| D16 | `ON DELETE`／`ON UPDATE` は `NO ACTION`・`RESTRICT`（`NoAction` へ正規化）・`CASCADE`・`SET NULL`・`SET DEFAULT` を受理する。列リスト形の `SET NULL (col, ...)`／`SET DEFAULT (col, ...)`・`CONSTRAINT <name>` は引き続き `42601` | PostgreSQL の基本形に揃えつつ、対応しない形は fail-closed に拒否する |
-| D17 | 実行順序: (1) 参照アクションを再帰的にすべて適用する → (2) 元の文の対象テーブルと連鎖で変更した各テーブルについて、それを参照する全 FK（アクションを問わない）の事後状態検証（既存の `NO ACTION` 検証）を行う。`RESTRICT` は `NO ACTION` と区別して永続化せず、両方とも (2) の文末検証に統一する（PG は `RESTRICT` を即時検査するため、本実装は PG が拒否する一部の文を受理しうる既知の差分がある）。区別を持たないので、遅延できる宣言になる `RESTRICT` と `DEFERRABLE` の併用は宣言時に拒否する（`INITIALLY DEFERRED` は Issue #1077、`DEFERRABLE INITIALLY IMMEDIATE` は `SET CONSTRAINTS` の切り替えに備え Issue #4242 で広げた。いずれも `42601`） | PG の `NO ACTION` が文末に検査される意味論に合わせつつ、アクション実装の不具合があっても最終状態の参照整合性を fail-closed な最終防御として保証する |
+| D16 | `ON DELETE`／`ON UPDATE` は `NO ACTION`・`RESTRICT`（Issue #4509 で `NoAction` と区別して保存。D25）・`CASCADE`・`SET NULL`・`SET DEFAULT` を受理する。列リスト形の `SET NULL (col, ...)`／`SET DEFAULT (col, ...)`・`CONSTRAINT <name>` は引き続き `42601` | PostgreSQL の基本形に揃えつつ、対応しない形は fail-closed に拒否する |
+| D17 | 実行順序: (1) 参照アクションを再帰的にすべて適用する → (2) 元の文の対象テーブルと連鎖で変更した各テーブルについて、それを参照する全 FK（アクションを問わない）の事後状態検証（既存の `NO ACTION` 検証）を行う。`RESTRICT` も (2) の文末検証で扱う（PG は行の操作の時点で検査するため、同じ文の中でキーを付け替える UPDATE など、PG が拒否する一部の文を受理しうる既知の差分は残る）。~~`RESTRICT` を区別して永続化せず `DEFERRABLE` との併用を `42601` で拒否する~~（Issue #4509 で改訂。区別して保存し併用を受理する。D25〜D28） | PG の `NO ACTION` が文末に検査される意味論に合わせつつ、アクション実装の不具合があっても最終状態の参照整合性を fail-closed な最終防御として保証する |
 | D18 | `TRUNCATE` は参照アクションを発火させない（`ReferencedRowsChange::Truncated`。事後検証のみ行う） | PostgreSQL の `TRUNCATE` も `ON DELETE` アクションを発火させない（`TRUNCATE ... CASCADE` も参照元の表を空にするだけで発火させない。Issue #1644。RESTRICT の拒否はカタログ宣言による `0A000` が先に働く） |
 | D19 | 宣言時検査（`42830`）: (a) `SET NULL` で参照元列に `NOT NULL` の列がある、(b) `SET DEFAULT` で参照元列に「`DEFAULT` 無し・`NOT NULL`」の列がある、(c) `ON UPDATE CASCADE` で参照元列が `NOT NULL` なのに参照先列が nullable、のいずれも拒否する | `ALTER` で FK 列の nullability・`DEFAULT` を変える経路が無いため、宣言時検査が恒久的に有効であり続ける |
 | D20 | 連鎖の深さ・1 文あたりの対象行数に実装既定の上限（`constraint::MAX_REFERENTIAL_ACTION_DEPTH`＝16・`MAX_REFERENTIAL_ACTION_ROWS`＝10,000。spec 由来ではない）を設け、超過は `TenantWriteError::ReferentialActionLimitExceeded`（`54000`）で副作用ゼロに拒否する | 永続索引を持たないテナント範囲走査の再帰であり、無制限だと DoS になり得る（coding-rust.md「不安全な設計」） |
@@ -53,6 +53,11 @@ TABLE-20（2026-09-28 新設。spec 側判断記録は
 | D22 | カタログ v8 の `fk:` 行は、参照アクション・`MATCH`・遅延属性のすべてが既定値の場合は従来の 3 フィールド形のままバイト列を変えず、いずれか 1 つでも既定値以外の場合のみ 7 フィールド形（D13・D14 の `MATCH`・遅延属性を含む。「永続化」節参照）でカタログ v9 として永続化する | 既存 v8 ゴールデンテスト・カタログ後方互換を保ちつつ、アクション・`MATCH`・遅延属性を単一のフォーマット拡張として素直に表現できる |
 | D23 | 同じ親の変更（`ON DELETE`／`ON UPDATE` 1 回分）に対する全 `FOREIGN KEY` の対象特定は、いずれの FK もまだアクションを適用していない子テーブルの状態から先にまとめて行う（Pass 1）。適用（Pass 2）は `referencing`（カタログ走査順＝概ね宣言順）ではなく、子テーブル名・参照元列・参照先テーブル・参照先列で決まる正準キーの昇順で行い、`CREATE TABLE` での FK 宣言順に一切依存しない。`CASCADE`（削除）は行そのものを消すため他アクションとどちらの順で交差しても最終状態は削除に収束するが（`SET NULL`／`SET DEFAULT` は削除済み行を素通りし、`CASCADE` は `id` で読み直すため既に書き換えられた行も削除できる）、同じ列に `SET NULL` と `SET DEFAULT` が競合する退化ケース（同じ子列を異なる `UNIQUE` 経由で参照する複数 FK）だけは適用順で最終値が変わり得るため、この正準キーで固定する——正準順で**後**に適用される FK（キーが辞書順で大きい方。`parent_columns` が異なる同一子テーブル・同一参照先列数の FK では概ね `parent_columns` の辞書順が支配的）の SET 結果が最終値として残る。キーの大小関係自体に PostgreSQL 由来の意味はない。PostgreSQL は参照整合性トリガーを行キューの順で逐次発火し、後続のトリガーは先行トリガーの効果を可視のまま参照するため、本実装（対象を確定してから適用する 2 パス方式）は PG よりこの種の交差に厳格という既知の差分がある | codex-review 指摘（PR #1138）: FK ごとに対象を収集し即座に適用すると、先に適用した FK の書き込みが後続 FK の対象特定に影響し、宣言順で最終結果が変わってしまう |
 | D24 | 永続化した参照先列名 `["id"]` の意味は**親の行識別方式**で決まり、永続形式は増やさない。従来方式（LegacyId／MigratedId）の親では物理キーの別名（`id` 疑似列）、採番方式（Allocated）の親では宣言した普通の列。採番方式の親への `REFERENCES parent (id)`・列省略の `REFERENCES parent`（主キーが `id`）・自己参照・`ALTER TABLE ... ADD CONSTRAINT` は列参照として D1・D3・D19 の検査へ流し、DDL 束縛で受理する（Issue #3178）。参照元列は整数型に限る（整数でない `id` や、`UNIQUE (id, x)` への複合 FK は `42830` のまま）。子の INSERT／UPDATE の親存在検査は列参照経路（永続キー索引 `k:id`。テナント単位）で行い、存在しない親・他テナントだけが持つ値は `23503`、NULL は通る（Issue #3179）。親側の UPDATE・DELETE も列参照経路で検査し、ON DELETE／ON UPDATE の連鎖（CASCADE・SET NULL・SET DEFAULT・RESTRICT・NO ACTION・自己参照）と `INITIALLY DEFERRED` の COMMIT 時検査も同じ経路で動く（子の走査キーは疑似列を持つ親のときだけ物理キー、それ以外は正準キーバイト列。深さ 16・行数 10,000 の上限は D20 のまま。疑似列用の集約点は採番方式の親に到達したら `0A000` を返す多層防御として残す。Issue #3180）。#3181 の ALTER 系の追随は実装済み（`ADD CONSTRAINT` の既存行再検証・索引衛生〔親側索引は疑似列参照だけ除外〕・`ALTER COLUMN TYPE` の型の組の照合は採番方式の親の `id` を列参照として扱う。`id` 列の型変更・改名は SQL 構文段が予約名として拒否したまま〔`42601`／`42703`〕で、採番方式の `id` への緩和は未対応）。越境（RLS）・再送冪等・crash 耐性・論理ダンプのデータ入り往復の試験は #3182 で固定した（[rowid-primary-key-separation.md](rowid-primary-key-separation.md) §15） | 行識別方式が変わる経路は LegacyId から MigratedId への移行だけで、どちらも疑似列を持つため、永続値の解釈は一意に決まる。DDL だけを先に通しても fail-closed（子に NULL 以外の値が入らなければ孤児は生まれない）で、`DROP CONSTRAINT`（主キー）は `2BP01` で依存として拒否する |
+| D25 | `catalog::ReferentialAction::Restrict` を新設し、`RESTRICT` を `NoAction` と区別して保存する（公開 enum への variant 追加。BREAKING CHANGE）。行へは何も適用しない（`NoAction` と同じ。`ReferentialAction::modifies_rows` が連鎖・生成列・DM CTE の「アクションを持つか」の判定を担う）。違いは親側の文単位検査が遅延しないことだけ（`ForeignKeyDef::restricts`）。判定の時点は従来どおり文末の事後検証（行の操作の時点の検査との差分は D17 のまま） | PG 17 は `RESTRICT` と `DEFERRABLE` の併用を受理し、親側だけを即時に固定する。区別して持てば宣言を拒否せずに済む |
+| D26 | 検査の時点: **親側**（参照先の DELETE・キー UPDATE・TRUNCATE・置換）は、そのイベントの側（DELETE 系は `on_delete`、UPDATE 系は `on_update`）が `Restrict` の FK を、遅延属性・`SET CONSTRAINTS` に関わらず文単位で検査する（`FkCheckMode::includes_parent_side`）。連鎖で変わった表の事後検証は、変更の種別（削除・更新）と変更前の行を `ActionState::touched` に保持し、実効モードで即時の FK は子行を全件検証する。遅延中の FK は、種別に対応する側が `Restrict` のものだけを、連鎖で失われ得たキーを参照する子行に絞って即時検証し、無関係な遅延中の未解決行は実効遅延モード（COMMIT 時）に従わせる。**子側**（参照元の INSERT／UPDATE）は実効モードに従い、`INITIALLY DEFERRED` の RESTRICT 子は COMMIT まで遅延する（PG と一致）。COMMIT 時の検査と `IMMEDIATE` への切り替えは変えない。`DEFERRABLE` の RESTRICT への名前指定の `DEFERRED` は受理し、`NOT DEFERRABLE` は従来どおり `42809` | 検査を増やす向きだけに変え、外す経路を作らない（fail-closed） |
+| D27 | カタログ v17: 次のいずれかの FK を持つスキーマだけが書く（最優先）。(a) どちらかの側が `Restrict`、(b) 遅延属性が `DEFERRABLE INITIALLY IMMEDIATE`。形は v16 と同じ本体（7 フィールド列行・`pkname:`・`rowmode:`・名前付き `fk:` 行）で、`rowmode:` は `legacy` も許し、`gens:` は 0 件を許し、`fk:` 行の参照アクションに `restrict` を許す。該当 FK が 0 件の v17 は decode で拒否する。v16 以前の `restrict` は語彙外で、decode 経路は `CorruptSchema`、軽量パーサー経路は `Invalid` で拒否する。`FK_BEARING_FORMAT_VERSIONS`・読み取りゲート（`rowmode:` が `allocated` の v17 は行 API を通さない）・軽量パーサーも v17 を認識する。旧バイナリは v17 を未知の版として拒否する（前方互換なし） | (b) を含めるので、新バイナリは `noaction…:deferrable` を旧版へ書かなくなり、旧版にその形があれば必ず旧バイナリが書いたものと言える（D28） |
+| D28 | 区別できない既存データ: v9・v11・v12〜v16 で遅延属性が `deferrable`（`DEFERRABLE INITIALLY IMMEDIATE`）の FK は、`noaction` の側を `Restrict` として読む（`upgrade_legacy_deferrable_restrict`）。旧バイナリが併用の拒否を広げる前に作られた `RESTRICT DEFERRABLE INITIALLY IMMEDIATE` と、本物の `NO ACTION DEFERRABLE INITIALLY IMMEDIATE` を区別できないため、親側の検査を遅延させない側に倒す（fail-closed）。`INITIALLY DEFERRED` の RESTRICT は従来から拒否していたので曖昧なのはこの形だけ。`deferred`・`immediate` と `cascade`／`setnull`／`setdefault` の側は変えない。子側の遅延と名前指定の `SET CONSTRAINTS DEFERRED` は保つ。その表の次のスキーマ書き込みで v17 に `restrict` が明示され、論理ダンプにも `ON ... RESTRICT` が出る。本物の `NO ACTION` へ戻すには `ALTER TABLE ... DROP CONSTRAINT` で外し `ADD CONSTRAINT ... NO ACTION DEFERRABLE` で付け直す。却下した案: 旧版の形を `NotDeferrable` として読む（子側の遅延と名前指定の `DEFERRED`〔`42809` に変わる〕まで壊す）、曖昧なまま遅延を許す（fail-open） | 親側の検査が遅延する fail-open を作らない。厳しくなる側（本物の `NO ACTION DEFERRABLE INITIALLY IMMEDIATE` の親側が即時になる）は PG との差分として許容する |
+| D29 | 論理ダンプ（`ddl_export`）は `Restrict` を必ず `RESTRICT` と描画する（落とすと復元後に遅延できる `NO ACTION` へ化ける）。NoSQL の `"restrict"` は既に `RESTRICT` トークンへ写像しており、`Restrict` として保存される（遅延属性の NoSQL での露出は対象外のまま）。`pg_constraint.confdeltype`／`confupdtype` は未実装で、実装時は `'r'` を返す | ダンプ → 復元で意味が変わらないこと |
 
 ## 構文
 
@@ -90,6 +95,8 @@ CREATE TABLE <table> (
   含めない文脈的キーワード。
 
 ## 永続化: カタログ v8／v9（`TableSchema` の拡張）
+
+`RESTRICT` を持つ FK と `DEFERRABLE INITIALLY IMMEDIATE` の FK を持つスキーマは v17 で書く（D27）。以下の v8／v9 の記述は v17 より前の形で、v9・v11・v12〜v16 の `deferrable` の `noaction` は読み込み時に `Restrict` として扱う（D28）。
 
 `TableSchema` に `foreign_keys: Vec<ForeignKeyDef>` を追加し、`FOREIGN KEY` を
 1 件以上持つスキーマはカタログ v8 で永続化する。v8 は v7 の上位集合で、`pk:` 行・
@@ -372,12 +379,11 @@ v9 対応が前提）の両方について、COMMIT 直前の事後状態を全�
   本実装も `SET CONSTRAINTS` を含む 2 文以上のメッセージ（`BEGIN` 等の制御文・明示 Tx 中を除く）は書き込みの位置に
   よらず暗黙 Tx で実行する（`statement_splitter::plan_multi_statement`）。効果はメッセージの終わりまで、警告 `25P01` は出ない。
   1 文だけのメッセージは Tx の外として警告つきで成功する。
-- **RESTRICT**: `RESTRICT` と `DEFERRABLE` の併用は宣言時に `42601`（D17）。受理する `RESTRICT` の FK は `NOT DEFERRABLE` なので、
-  `ALL DEFERRED` でも文の実行時点で検査し、名前指定の `DEFERRED` は `42809`。PostgreSQL 17 は併用の宣言を受理し、
-  親側の検査だけを即時にする（子側の検査は遅延する）ため、宣言の受理範囲は PG と一致しない（fail-closed 側の差分。
-  PG の挙動は文書による理解で実機未照合）。この変更より前に `RESTRICT DEFERRABLE INITIALLY IMMEDIATE` で作った FK は
-  `NO ACTION` と区別できず、`SET CONSTRAINTS` で遅延する。
-- **既知の差分**: (1) 上記 RESTRICT の宣言の受理範囲と既存の宣言。 (2) PL/pgSQL 本体・`DO`・`EXECUTE` の中の
+- **RESTRICT**（Issue #4509）: `RESTRICT` と `DEFERRABLE` の併用は受理する（D25・D26）。親側の検査（DELETE・キー UPDATE）は
+  `ALL DEFERRED`・名前指定の `DEFERRED` でも文の実行時点で行い、子側の検査は遅延属性に従う。`NOT DEFERRABLE` の名前指定の
+  `DEFERRED` は `42809`、`DEFERRABLE` なら受理する。以前に `RESTRICT DEFERRABLE INITIALLY IMMEDIATE` で作った FK は
+  `NO ACTION` と区別できないため、読み込み時に `RESTRICT` として扱う（D28。PG の挙動は文書による理解で実機未照合）。
+- **既知の差分**: (1) RESTRICT の検査を行の操作の時点でなく文末の事後検証で行うこと（D17）と、D28 の読み替えで `NO ACTION DEFERRABLE INITIALLY IMMEDIATE` の親側が即時になること。 (2) PL/pgSQL 本体・`DO`・`EXECUTE` の中の
   `SET CONSTRAINTS` は受理する（下記「PL/pgSQL・`DO`（Issue #4507）」）。 (3) 個別指定の鍵は `(子表の内部キー, FK 名)`
   （COMMIT の規則で fail-closed）。
 
@@ -439,6 +445,9 @@ PK／UNIQUE で参照される場合は親テーブル自体が制約付きと�
   `ON UPDATE` に `CASCADE`／`SET NULL`／`SET DEFAULT` を宣言できるようになったこと
   （従来 `42601` だった宣言が受理される）、カタログ v9 `fk:` 行の 7 フィールド形は
   旧バイナリでは読めない（decode 時に `CorruptSchema` として拒否される）
+
+- **Issue #4509 の破壊的変更**: `catalog::ReferentialAction::Restrict`（公開 enum への variant 追加）、カタログ v17（旧バイナリでは読めず、
+  decode 時に未知の版として拒否される）
 
 いずれの enum も `#[non_exhaustive]` ではない
 （`docs/design/error-enum-non-exhaustive-policy.md`）ため、外部クレートの網羅
@@ -503,8 +512,8 @@ nosql13_ddl.rs`・`crates/wire-server/tests/err4_http_projection.rs` の
   参照）
 - `SET NULL (col, ...)`／`SET DEFAULT (col, ...)`（列リスト形。Issue #1076）
 - `TRUNCATE ... CASCADE` による参照アクションの発火（`TRUNCATE ... CASCADE` 自体は Issue #1644 で実装済みで、参照元の表を空にするだけ。D18）
-- `RESTRICT` を `NO ACTION` と区別して永続化し即時検査すること（現状は両方とも
-  文末の事後検証に統一。`DEFERRABLE` との併用は宣言時に拒否。D17）
+- ~~`RESTRICT` を `NO ACTION` と区別して永続化すること~~（Issue #4509 で実装済み。D25〜D28）。
+  残る差分: `RESTRICT` を行の操作の時点で検査すること（現状は文末の事後検証。D17）
 - ~~`SET CONSTRAINTS { ALL | name } { DEFERRED | IMMEDIATE }`~~（Issue #4242 で実装済み。
   下記「SET CONSTRAINTS」節）
 - `MATCH PARTIAL`（Issue #1077 のスコープ外。D13）
