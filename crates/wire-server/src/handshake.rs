@@ -768,9 +768,14 @@ fn post_auth_loop<'e, S: WireStream>(
                         }
                         // 区間の写しを持ち越さない（簡易クエリが `BEGIN`／`COMMIT` で状態を変えうる）。
                         extended.section = None;
-                        // SQL-66・Issue #1921: 他セッションの CREATE／DROP FUNCTION を実行前に反映する
-                        // （世代が変わっていなければ何もしない）。
-                        engine.refresh_session_udfs(ctx, session);
+                        // SQL-66・Issue #1921・#4351: 他セッションの CREATE／DROP FUNCTION を実行前に反映する。
+                        // Tx 対応の入口を使い、関数 DDL を積んだ Tx では確定済みカタログへ戻さない。
+                        // 失敗したら本文を実行せず、`XX000` と失敗状態の `ReadyForQuery` を返す。
+                        if let Err(e) = engine.refresh_session_udfs_in_txn(ctx, session, txn) {
+                            crate::simple_query::respond_refresh_failure(stream, session, txn, &e)?;
+                            stream.flush()?;
+                            continue;
+                        }
                         // Issue #1798: この Query（COPY のサブプロトコルを含む）の実行中だけ
                         // 切断検出の中断スコープを有効にする。
                         let _interrupt = crate::liveness::install(probe_sock.as_ref());
@@ -814,10 +819,9 @@ fn post_auth_loop<'e, S: WireStream>(
                 // 適用していた契約をそのまま維持）。
                 match (engine, txn.as_mut()) {
                     (Some(engine), Some(txn)) => {
-                        // SQL-66・Issue #1921: Parse 時の関数解決の前に UDF カタログの変更を反映する。
-                        engine.refresh_session_udfs(ctx, session);
+                        // refresh（SQL-66・#4351）は本文を読んだ後に `handle_parse` が行う。
                         match crate::extended_query::handle_parse(
-                            stream, engine, session, txn, extended,
+                            stream, engine, ctx, session, txn, extended,
                         )? {
                             crate::extended_query::LoopSignal::Continue => {}
                             crate::extended_query::LoopSignal::Closed => return Ok(()),

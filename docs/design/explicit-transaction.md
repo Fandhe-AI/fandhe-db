@@ -7140,3 +7140,28 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 - lib: `core/udf_txn_refresh_tests.rs`（遅れた bump・ROLLBACK・COMMIT・読み取り失敗の `XX000`・scope 不一致）、`transaction.rs`・`txn_ddl.rs` の結線の参照モデル。
 - 結合: `sql4350_udf_txn_refresh.rs`（オラクルとの一致・ROLLBACK／COMMIT・3 テナント・CASCADE のトリガ）。固定テストの注記は `tracked: #4350` を 0 件にした。
+
+## #4351 の実装記録（wire-server の Tx 対応の UDF refresh。SQL-80・SQL-66・SQL-40・TASK-349 のポインタ。#4348 の設計の wire 側）
+
+「#4348 の設計記録」D3 の wire 側を実装した。engine は「#4350 の実装記録」。
+
+### 変更
+
+- Query: 実行前の refresh を `refresh_session_udfs_in_txn` に替えた。失敗したら本文を実行せず、固定文言の `XX000` と、復帰不可の失敗状態（`'E'`）の `ReadyForQuery` を返す（`simple_query::respond_refresh_failure`）。
+- Parse: refresh を `handle_parse` の中へ移し、フレームを読み切った後に行う。失敗は既存の `respond_error_and_await_sync` で同期回復へ入る（`XX000` は内部エラー印も立つため、`post_auth_loop` が Tx を復帰不可の `Failed` へ倒す）。
+- 従来の入口 `refresh_session_udfs` は `dump_restore.rs` の 2 か所だけに残る（Tx を持たないため）。
+- 選択点は engine の 1 か所に揃った。D3 により、従来の入口でも出所が `Txn` の間は何もしないため、本変更だけでは挙動の差は出ない。差が出るのは、将来 engine の分岐が変わったときで、固定テストがそれを検出する。
+
+### 拡張クエリの関数 ACL の確認（#4350 から引き継ぎ）
+
+- 確定済みの `function_acl_scope`（Latest）を呼ぶのは、自動コミットのセッション入口（`execute_parsed_in_session_inner`）と HTTP 用の `execute_bound_*_in_session`・`explain_bound_plan_in_session` だけ。
+- `temp_route.rs` の `describe_*`・`bind_refreshed_in_txn_at`・`recheck_prepared_read_privileges_in_txn_at` は呼ばない。wire の Tx の経路は Latest に落ちない。engine の修正が要る経路は見つからなかった。
+
+### テスト
+
+- 結合: `wire_sql4351_txn_udf_refresh.rs`（他セッションの commit が Tx の途中に入る並行・複数文・拡張クエリ・`ROLLBACK`／`ROLLBACK TO`／`COMMIT` の後・3 テナントの応答の一致）。
+- 変異の確認: engine の Tx 対応の分岐を外して確定済みカタログを読ませると、5 件中 4 件が赤になる（残る 1 件は同一 Query 内の DROP で、確定済みの読み直しの影響を受けない）。
+
+### 対象外
+
+- なし。
