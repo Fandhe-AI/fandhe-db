@@ -29,13 +29,12 @@ pub(crate) enum RegSrc<'a> {
 }
 
 impl EngineCore {
-    /// 自テナントの可視集合を `src` から作る。`visible` は SCHEMA の USAGE 判定（不可視は載せない）。
+    /// 自テナントの可視集合を `src` から作る。SCHEMA の列挙と USAGE 判定は同じ `src` で行う（不可視は載せない）。
     fn build_reg_snapshot<R: ReadSource>(
         &self,
         src: &R,
         tenant: &str,
         session: &SessionState,
-        visible: &dyn Fn(&str) -> Result<bool, SqlSurfaceError>,
     ) -> Result<RegSnapshot, SqlSurfaceError> {
         let to_surface = crate::catalog::table_lookup_error;
         let mut snap = RegSnapshot::default();
@@ -86,8 +85,13 @@ impl EngineCore {
         push_enums("public", None)?;
         let mut names = Vec::new();
         for (id, name) in &schemas {
-            if crate::catalog::namespace::is_builtin_schema_name(name) || !visible(name)? {
+            if crate::catalog::namespace::is_builtin_schema_name(name) {
                 continue;
+            }
+            match self.check_schema_usage_for_in_txn(src, tenant, session, *id) {
+                Ok(()) => {}
+                Err(SqlSurfaceError::InsufficientPrivilege) => continue,
+                Err(e) => return Err(e),
             }
             push_enums(name, Some(*id))?;
             names.push(name.clone());
@@ -115,14 +119,9 @@ impl EngineCore {
             ));
         }
         let tenant = ctx.tenant_id();
-        let writer = match src {
-            RegSrc::Writer(w) => Some(w),
-            _ => None,
-        };
-        let visible = |name: &str| self.schema_visible_for_src(ctx, session, name, writer);
         let snap = match src {
-            RegSrc::Writer(w) => self.build_reg_snapshot(w, tenant, session, &visible)?,
-            RegSrc::Snapshot(r) => self.build_reg_snapshot(r, tenant, session, &visible)?,
+            RegSrc::Writer(w) => self.build_reg_snapshot(w, tenant, session)?,
+            RegSrc::Snapshot(r) => self.build_reg_snapshot(r, tenant, session)?,
             RegSrc::Committed => {
                 let rt = self
                     .storage
@@ -130,7 +129,7 @@ impl EngineCore {
                     .map_err(|_| SqlSurfaceError::Internal {
                         detail: "internal error".to_string(),
                     })?;
-                self.build_reg_snapshot(rt.raw_txn(), tenant, session, &visible)?
+                self.build_reg_snapshot(rt.raw_txn(), tenant, session)?
             }
         };
         Ok(Some(RegScope::enter(RegMode::Values(std::sync::Arc::new(

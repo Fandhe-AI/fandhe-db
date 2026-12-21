@@ -375,6 +375,24 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
         }
         prev = Some(p);
     }
+    // 修飾子は 1 回まで。後ろに語が続けられるのは `timestamp(3) with time zone` 形（直前が `timestamp`/`time` の 1 語）だけ。
+    let typmods = pieces
+        .iter()
+        .filter(|p| matches!(p, Piece::Typmod(_)))
+        .count();
+    if typmods > 1 {
+        return Err(syntax());
+    }
+    if let Some(i) = pieces.iter().position(|p| matches!(p, Piece::Typmod(_))) {
+        if matches!(pieces.get(i + 1), Some(Piece::Word(_))) {
+            let head_ok = i == 1
+                && matches!(&pieces[0], Piece::Word(w)
+                    if !w.quoted && matches!(w.text.to_ascii_lowercase().as_str(), "timestamp" | "time"));
+            if !head_ok {
+                return Err(syntax());
+            }
+        }
+    }
     let typmod_args = pieces.iter().find_map(|p| match p {
         Piece::Typmod(n) => Some(n.clone()),
         _ => None,
@@ -424,16 +442,15 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
             echo(typname_for_mod)
         )));
     }
-    // 引数の個数と範囲（numeric は精度 1..=1000・位取り -1000..=1000 かつ精度以下、
-    // 時刻系は精度 0 以上、長さ指定の型は 1 以上）。
+    // 引数の個数と範囲（numeric は精度 1..=1000・位取り -1000..=1000、
+    // 時刻系は精度 0 以上、長さ指定の型は 1 以上かつ型ごとの上限以下）。
     if let (Some(args), TypeHit::Builtin(t)) = (&typmod_args, &hit) {
         let ok = match (t.typname, args.as_slice()) {
             ("numeric", [p]) => (1..=1000).contains(p),
-            ("numeric", [p, sc]) => {
-                (1..=1000).contains(p) && (-1000..=1000).contains(sc) && sc <= p
-            }
+            ("numeric", [p, sc]) => (1..=1000).contains(p) && (-1000..=1000).contains(sc),
             ("timestamp" | "timestamptz" | "time" | "interval", [p]) => *p >= 0,
-            ("varchar" | "bpchar" | "bit", [n]) => *n >= 1,
+            ("varchar" | "bpchar", [n]) => (1..=10_485_760).contains(n),
+            ("bit", [n]) => (1..=83_886_080).contains(n),
             _ => false,
         };
         if !ok {
@@ -762,10 +779,19 @@ mod tests {
                 "varchar(1,)",
                 "numeric(1,2,3)",
                 "pg_catalog(10).varchar",
+                "varchar(10485761)",
+                "character(10485761)",
+                "timestamp(3) with time(-1) zone",
+                "timestamp(3) with time(4) zone",
+                "character(10) varying",
+                "numeric(5)(6)",
             ] {
                 assert!(parse_reg(RegKind::Type, input).is_err(), "{input}");
             }
             assert_eq!(parse_reg(RegKind::Type, "numeric(10, 2)").unwrap(), 1700);
+            assert_eq!(parse_reg(RegKind::Type, "numeric(5,6)").unwrap(), 1700);
+            assert_eq!(parse_reg(RegKind::Type, "varchar(10485760)").unwrap(), 1043);
+            assert!(parse_reg(RegKind::Type, "timestamp(3) with time zone").is_ok());
         });
     }
 

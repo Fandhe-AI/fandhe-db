@@ -88,6 +88,7 @@ fn builtin_input_and_output_match_pg17() {
         ("SELECT 'pg_catalog.int4'::regtype", "integer"),
         ("SELECT 'int4[]'::regtype", "integer[]"),
         ("SELECT 'varchar(10)'::regtype::text", "character varying"),
+        ("SELECT 'numeric(5,6)'::regtype::text", "numeric"),
         (
             "SELECT 'double precision'::regtype::text",
             "double precision",
@@ -137,7 +138,9 @@ fn builtin_errors_use_pg17_sqlstates() {
         ("SELECT 'varchar(--1)'::regtype", "42601"),
         ("SELECT 'varchar(0)'::regtype", "42601"),
         ("SELECT 'numeric(0)'::regtype", "42601"),
-        ("SELECT 'numeric(5,6)'::regtype", "42601"),
+        ("SELECT 'varchar(10485761)'::regtype", "42601"),
+        ("SELECT 'character(10) varying'::regtype", "42601"),
+        ("SELECT 'timestamp(3) with time(4) zone'::regtype", "42601"),
         ("SELECT 'timestamp(-1)'::regtype", "42601"),
         ("SELECT '4294967296'::regtype", "22003"),
         ("SELECT 'nosuch'::regproc", "42883"),
