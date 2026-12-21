@@ -142,8 +142,8 @@ struct Word {
 enum Piece {
     Word(Word),
     Dot,
-    /// 修飾子の引数の個数。
-    Typmod(usize),
+    /// 修飾子の引数（整数）。
+    Typmod(Vec<i64>),
     Array,
 }
 
@@ -205,38 +205,50 @@ fn lex(s: &str, allow_decor: bool) -> Result<Vec<Piece>, ()> {
                 quoted: false,
             }));
         } else if allow_decor && c == '(' {
-            // 引数は符号つき整数のカンマ区切り（空・空の要素は構文エラー）。
+            // 引数は符号つき整数のカンマ区切り（空・空の要素・数字間の空白・重複符号は構文エラー）。
             i += 1;
-            let mut count = 0usize;
-            let mut digits = 0usize;
+            let mut args: Vec<i64> = Vec::new();
             loop {
-                match chars.get(i) {
-                    Some(')') => {
-                        if digits == 0 {
-                            return Err(());
+                while chars.get(i) == Some(&' ') {
+                    i += 1;
+                }
+                let mut neg = false;
+                if let Some(&sg) = chars.get(i) {
+                    if sg == '+' || sg == '-' {
+                        neg = sg == '-';
+                        i += 1;
+                        while chars.get(i) == Some(&' ') {
+                            i += 1;
                         }
-                        count += 1;
+                    }
+                }
+                let mut val: i64 = 0;
+                let mut digits = 0usize;
+                while let Some(d) = chars.get(i).and_then(|ch| ch.to_digit(10)) {
+                    val = val
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(i64::from(d)))
+                        .ok_or(())?;
+                    digits += 1;
+                    i += 1;
+                }
+                if digits == 0 {
+                    return Err(());
+                }
+                args.push(if neg { -val } else { val });
+                while chars.get(i) == Some(&' ') {
+                    i += 1;
+                }
+                match chars.get(i) {
+                    Some(',') => i += 1,
+                    Some(')') => {
                         i += 1;
                         break;
                     }
-                    Some(',') => {
-                        if digits == 0 {
-                            return Err(());
-                        }
-                        count += 1;
-                        digits = 0;
-                        i += 1;
-                    }
-                    Some(ch) if ch.is_ascii_digit() => {
-                        digits += 1;
-                        i += 1;
-                    }
-                    Some(' ') => i += 1,
-                    Some('+' | '-') if digits == 0 => i += 1,
                     _ => return Err(()),
                 }
             }
-            out.push(Piece::Typmod(count));
+            out.push(Piece::Typmod(args));
         } else if allow_decor && c == '[' {
             i += 1;
             while chars.get(i).is_some_and(char::is_ascii_digit) {
@@ -364,7 +376,7 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
         prev = Some(p);
     }
     let typmod_args = pieces.iter().find_map(|p| match p {
-        Piece::Typmod(n) => Some(*n),
+        Piece::Typmod(n) => Some(n.clone()),
         _ => None,
     });
     let has_typmod = typmod_args.is_some();
@@ -412,10 +424,19 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
             echo(typname_for_mod)
         )));
     }
-    // 引数の個数は `numeric` が 1〜2、それ以外は 1 つ。
-    if let (Some(n), TypeHit::Builtin(t)) = (typmod_args, &hit) {
-        let max = if t.typname == "numeric" { 2 } else { 1 };
-        if n == 0 || n > max {
+    // 引数の個数と範囲（numeric は精度 1..=1000・位取り -1000..=1000 かつ精度以下、
+    // 時刻系は精度 0 以上、長さ指定の型は 1 以上）。
+    if let (Some(args), TypeHit::Builtin(t)) = (&typmod_args, &hit) {
+        let ok = match (t.typname, args.as_slice()) {
+            ("numeric", [p]) => (1..=1000).contains(p),
+            ("numeric", [p, sc]) => {
+                (1..=1000).contains(p) && (-1000..=1000).contains(sc) && sc <= p
+            }
+            ("timestamp" | "timestamptz" | "time" | "interval", [p]) => *p >= 0,
+            ("varchar" | "bpchar" | "bit", [n]) => *n >= 1,
+            _ => false,
+        };
+        if !ok {
             return Err(syntax());
         }
     }
