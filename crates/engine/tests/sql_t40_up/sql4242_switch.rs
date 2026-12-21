@@ -1075,10 +1075,9 @@ fn works_with_temp_tables_and_a_search_path_that_hides_public() {
     });
 }
 
-/// PL/pgSQL 本体・`DO` の中の `SET CONSTRAINTS` は黙って成功しない（受理するなら Tx の指定として効く）。
+/// `DO` の中の `SET CONSTRAINTS`（Issue #4507）は Tx の指定として効く（黙って成功するだけにならない）。
 #[test]
-// intentional: docs/design/foreign-key.md
-fn inside_a_do_block_it_is_not_a_silent_no_op() {
+fn inside_a_do_block_it_switches_the_tx_modes() {
     both(|e| {
         fixture!("do", core, s, txn);
         tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
@@ -1090,9 +1089,13 @@ fn inside_a_do_block_it_is_not_a_silent_no_op() {
             &mut txn,
             "DO $$ BEGIN SET CONSTRAINTS ALL DEFERRED; END $$",
         );
-        // `DO` の本体は Tx の指定を変えられない（黙って成功させない）。
-        assert_eq!(r, "0A000");
-        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        assert_eq!(r, "OK");
+        assert_eq!(
+            run(&core, e, "alice", &mut s, &mut txn, &child("ci", 1)),
+            "OK"
+        );
+        assert_eq!(run(&core, e, "alice", &mut s, &mut txn, "COMMIT"), "23503");
+        assert_eq!(rows(&core, "alice", "SELECT id FROM ci"), "[]");
     });
 }
 

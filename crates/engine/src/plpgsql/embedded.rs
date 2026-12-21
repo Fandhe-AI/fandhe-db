@@ -834,7 +834,7 @@ fn walk_stmts(
                     classify_expr(cx, e)?;
                 }
             }
-            Stmt::GetDiagnostics { .. } | Stmt::Null => {}
+            Stmt::GetDiagnostics { .. } | Stmt::SetConstraints(_) | Stmt::Null => {}
         }
     }
     Ok(())

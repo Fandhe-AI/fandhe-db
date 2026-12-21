@@ -453,6 +453,8 @@ pub(crate) enum Stmt {
     },
     /// `RAISE`（Issue #2227・SQL-70）。
     Raise(RaiseStmt),
+    /// `SET CONSTRAINTS`（Issue #4507）。名前は実行時に呼び出し側テナントの範囲で解決する。
+    SetConstraints(crate::sql::set_constraints::ValidatedSetConstraints),
     Null,
 }
 
@@ -557,6 +559,7 @@ impl Body {
                 | Stmt::ReturnNext(_)
                 | Stmt::GetDiagnostics { .. }
                 | Stmt::Raise(_)
+                | Stmt::SetConstraints(_)
                 | Stmt::Null => false,
             })
         }

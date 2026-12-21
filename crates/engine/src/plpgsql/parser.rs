@@ -1291,6 +1291,8 @@ impl<'a> Parser<'a> {
             _ => {
                 if self.assignment_ahead() {
                     self.parse_assign()
+                } else if w == "SET" && self.is_kw(1, "CONSTRAINTS") {
+                    self.parse_set_constraints()
                 } else if OUT_OF_SCOPE_STARTS.contains(&w.as_str()) {
                     Err(oos_err("this statement is not supported in PL/pgSQL"))
                 } else {
@@ -1663,6 +1665,17 @@ impl<'a> Parser<'a> {
         let e = self.expr_to_semicolon(false)?;
         self.expect_punct(';')?;
         Ok(Stmt::Return(Some(e)))
+    }
+
+    /// `SET CONSTRAINTS ...;` を定義時に構文検証して専用の文にする（名前は実行時に解決する）。
+    fn parse_set_constraints(&mut self) -> Result<Stmt, SqlSurfaceError> {
+        let a = self.pos;
+        let e = self.find_end(a, &|_| false)?;
+        let (tokens, _) = sql_tokens(self.span_text(a, e)?)?;
+        let v = crate::sql::set_constraints::validate_set_constraints_tokens(&tokens)?;
+        self.pos = e;
+        self.expect_punct(';')?;
+        Ok(Stmt::SetConstraints(v))
     }
 
     fn parse_perform(&mut self) -> Result<Stmt, SqlSurfaceError> {

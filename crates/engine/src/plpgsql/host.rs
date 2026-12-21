@@ -128,6 +128,17 @@ pub(crate) trait PlHost {
     /// `%TYPE`・`%ROWTYPE`・`RECORD` の呼び出し時の解決（D4）。`Named` はインタプリタ自身が解く。
     fn resolve_type(&mut self, ty: &DeclType) -> Result<ResolvedType, SqlSurfaceError>;
 
+    /// `SET CONSTRAINTS` を実行する（Issue #4507）。既定は fail-closed の `0A000`。
+    fn exec_set_constraints(
+        &mut self,
+        _v: &crate::sql::set_constraints::ValidatedSetConstraints,
+        _budget: &mut ExecBudget,
+    ) -> Result<(), SqlSurfaceError> {
+        Err(SqlSurfaceError::feature_not_supported(
+            "SET CONSTRAINTS is not supported in this context",
+        ))
+    }
+
     // ---- `EXCEPTION` 節（Issue #2227・SQL-70）。既定実装は「巻き戻す対象が無いホスト」用 ----
 
     /// `EXCEPTION` 節つきブロックの本体に入る前に、暗黙の savepoint を積む。利用者の `SAVEPOINT`

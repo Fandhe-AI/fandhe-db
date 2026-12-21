@@ -377,9 +377,23 @@ v9 対応が前提）の両方について、COMMIT 直前の事後状態を全�
   親側の検査だけを即時にする（子側の検査は遅延する）ため、宣言の受理範囲は PG と一致しない（fail-closed 側の差分。
   PG の挙動は文書による理解で実機未照合）。この変更より前に `RESTRICT DEFERRABLE INITIALLY IMMEDIATE` で作った FK は
   `NO ACTION` と区別できず、`SET CONSTRAINTS` で遅延する。
-- **既知の差分**: (1) 上記 RESTRICT の宣言の受理範囲と既存の宣言。 (2) PL/pgSQL 本体・`DO` の中の `SET CONSTRAINTS` は
-  受理せず `0A000`（黙って成功しない。受け皿は #4507）。 (3) 個別指定の鍵は `(子表の内部キー, FK 名)`
+- **既知の差分**: (1) 上記 RESTRICT の宣言の受理範囲と既存の宣言。 (2) PL/pgSQL 本体・`DO`・`EXECUTE` の中の
+  `SET CONSTRAINTS` は受理する（下記「PL/pgSQL・`DO`（Issue #4507）」）。 (3) 個別指定の鍵は `(子表の内部キー, FK 名)`
   （COMMIT の規則で fail-closed）。
+
+### PL/pgSQL・`DO`（Issue #4507）
+
+- 構文は定義時に検証し（不正な形は `42601`）、名前は実行時に解決する。実行は `CorePlHost::run_set_constraints` が
+  トップレベルと同じ `execute_set_constraints_in_active_txn`（名前解決・`SessionTransaction::set_constraints`）へ渡す。
+  名前は本体を呼んだ側のテナントの範囲だけで解決する（新しい解決経路は無い）。`EXECUTE '...'` も同じ経路。
+- 効果は Tx の終わりまで続く（ブロックを抜けても戻らない）。autocommit の `DO`・`SELECT f()` では暗黙 Tx の COMMIT まで。
+  `ROLLBACK TO` と、ブロックに入る時点で未書き込みの例外ブロックは `constraint_modes` を入った時点へ戻す。
+- `IMMEDIATE` で溜まった違反はその文自身が `23503`（モードは変えない）。Tx は入口で `Failed` になる。
+- `GET DIAGNOSTICS ROW_COUNT` は 0、`FOUND` は変えない。文は Tx の文数・持続時間の上限へ 1 文として数える（トップレベルと同じ検査）。
+- 揮発でない関数は `0A000`（PG17 と一致）。トリガ関数・`LANGUAGE sql` 関数の本体は `0A000` のまま（受け皿は #3534）。
+- 既知の差分: 書き込み済みの Tx で入った例外ブロックの中の `IMMEDIATE` 切り替えの `23503` は、既存の制限（巻き戻せないブロックは
+  捕捉しない）により `0A000` で Tx が失敗する（PG は捕捉する。fail-closed 側の差。受け皿は #3534）。
+- 本リポには `CREATE PROCEDURE`・`CALL` が無いため、プロシージャ内の `SET CONSTRAINTS` は適用対象外。
 
 ## 書き込み経路への結線
 

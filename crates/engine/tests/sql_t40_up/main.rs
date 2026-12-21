@@ -371,6 +371,8 @@ mod sql4372_matview_source_dml;
 mod sql43_from_less_select;
 mod sql44_from_alias;
 mod sql44_qualified_star;
+mod sql4507_plpgsql_set_constraints;
+mod sql4507_tenants;
 mod sql45_insert_const_expr;
 mod sql45_update_set_expr;
 mod sql45_update_set_expr_resend;
