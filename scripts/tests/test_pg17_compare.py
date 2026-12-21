@@ -52,7 +52,8 @@ class _ScriptedConn:
     def send(self, data):
         self.sent.append(data)
 
-    def collect_until_ready(self, quiet):
+    def collect_until_ready(self, quiet, notices=False):
+        self.notices = notices
         return ["TAG OK", "RFQ I"]
 
 
@@ -358,7 +359,7 @@ class _FlushConn:
     def read_msg(self):
         return self.msgs.pop(0)
 
-    def collect_until_ready(self, quiet):
+    def collect_until_ready(self, quiet, notices=False):
         return ["RFQ I"]
 
     render_msg = pc.Conn.render_msg
@@ -415,6 +416,41 @@ class Q2RunTest(unittest.TestCase):
     def test_q2_without_factory_is_rejected(self):
         with self.assertRaises(pc.ScenarioError):
             pc.run(_ScriptedConn(), pc.parse_scenario("Q2 SELECT 1\n", "pg"), io.StringIO())
+
+class NoticeDirectiveTest(unittest.TestCase):
+    """`QN`（Issue #4413）は NOTICE も記録する。`Q` は従来どおり記録しない。"""
+
+    NOTICE = _msg(
+        b"N",
+        b"SNOTICE\0VNOTICE\0C00000\0Mdrop cascades to materialized view mv\0Dline1\nline2\0\0",
+    )
+    READY = _msg(b"Z", b"I")
+
+    def test_parse_accepts_qn_and_one_sided_qn(self):
+        self.assertEqual(pc.parse_scenario("QN DROP TABLE t\n", "pg"), [("QN", "DROP TABLE t", False)])
+        text = "@pg\nQN SELECT 1\n"
+        self.assertEqual(pc.parse_scenario(text, "pg"), [("QN", "SELECT 1", True)])
+        self.assertEqual(pc.parse_scenario(text, "fandhe"), [])
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("QN\n", "pg")
+
+    def test_qn_records_notice_and_q_does_not(self):
+        data = self.NOTICE + self.READY
+        self.assertEqual(
+            _conn_with(data).collect_until_ready(False, True),
+            ["NOTICE NOTICE 00000 drop cascades to materialized view mv DETAIL line1\\nline2", "RFQ I"],
+        )
+        self.assertEqual(_conn_with(data).collect_until_ready(False), ["RFQ I"])
+
+    def test_qn_still_rejects_a_malformed_notice(self):
+        with self.assertRaises(pc.ProtocolError):
+            _conn_with(_msg(b"N", b"SNOTICE\0") + self.READY).collect_until_ready(False, True)
+
+    def test_run_passes_notices_flag_only_for_qn(self):
+        for line, want in (("QN SELECT 1", True), ("Q SELECT 1", False)):
+            conn = _ScriptedConn()
+            pc.run(conn, pc.parse_scenario(line + "\n", "pg"), io.StringIO(), io.StringIO())
+            self.assertEqual(conn.notices, want)
 
 
 if __name__ == "__main__":
