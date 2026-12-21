@@ -326,6 +326,23 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
     }
     let syntax = || SqlSurfaceError::unsupported(format!("invalid type name \"{}\"", echo(s)));
     let pieces = lex(trimmed, true).map_err(|()| syntax())?;
+    // 修飾子 `(..)` は語の直後にだけ、配列記号 `[]` は語・修飾子・配列記号の直後にだけ置ける。
+    // 配列記号の後ろには配列記号しか続けられない（`[]int4`・`(3)int4`・`varchar(10)(5)`・`int4[](3)` は構文エラー）。
+    let mut prev: Option<&Piece> = None;
+    for p in &pieces {
+        let ok = match (prev, p) {
+            (Some(Piece::Array), Piece::Array) => true,
+            (Some(Piece::Array), _) => false,
+            (Some(Piece::Word(_)), Piece::Typmod) => true,
+            (Some(Piece::Word(_) | Piece::Typmod), Piece::Array) => true,
+            (_, Piece::Typmod | Piece::Array) => false,
+            _ => true,
+        };
+        if !ok {
+            return Err(syntax());
+        }
+        prev = Some(p);
+    }
     let has_typmod = pieces.contains(&Piece::Typmod);
     let is_array = pieces.contains(&Piece::Array);
     // 修飾子・配列記号は語の並びの後ろにだけ置ける（途中の `(..)` は複数語型の `timestamp(3) with ...`）。
@@ -336,9 +353,9 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
     let has_dot = core.contains(&Piece::Dot);
     let hit = if has_dot {
         let words = qualified_words(&core).map_err(|()| syntax())?;
-        match words.len() {
-            2 => resolve_qualified_type(snap, &words[0], &words[1])?,
-            3 => {
+        match words.as_slice() {
+            [schema, name] => resolve_qualified_type(snap, schema, name)?,
+            [_, _, _] => {
                 return Err(SqlSurfaceError::feature_not_supported(format!(
                     "cross-database references are not implemented: {}",
                     echo(trimmed)
@@ -723,6 +740,11 @@ mod tests {
                 ("", "42601"),
                 ("int4 int4", "42601"),
                 ("int4(3)", "42601"),
+                ("[]int4", "42601"),
+                ("(3)int4", "42601"),
+                ("varchar(10)(5)", "42601"),
+                ("int4[](3)", "42601"),
+                ("int4[]int4", "42601"),
                 ("a.b.c.int4", "42601"),
                 ("x.y.z", "0A000"),
                 ("4294967296", "22003"),

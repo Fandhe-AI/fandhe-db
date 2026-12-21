@@ -3111,8 +3111,6 @@ impl UdfRegistry {
         self.defs.is_empty() && self.wasm.is_empty() && self.routines.is_empty()
     }
 
-    /// `LANGUAGE sql|plpgsql` の関数を名前で引く（Issue #2218。`core::routine_call` と
-    /// `sql::const_select` の呼び出し位置の畳み込みが使う）。
     /// 登録済みの関数名（小文字）。OID 別名型の解決が「UDF 名は未対応」と「不在」を分けるために使う。
     pub(crate) fn lowercase_names(&self) -> Vec<String> {
         self.defs
@@ -3123,6 +3121,8 @@ impl UdfRegistry {
             .collect()
     }
 
+    /// `LANGUAGE sql|plpgsql` の関数を名前で引く（Issue #2218。`core::routine_call` と
+    /// `sql::const_select` の呼び出し位置の畳み込みが使う）。
     pub(crate) fn get_routine(&self, name: &str) -> Option<&Arc<RoutineDefinition>> {
         self.routines.get(&name.to_ascii_lowercase())
     }
