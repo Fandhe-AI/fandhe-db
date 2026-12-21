@@ -4,7 +4,8 @@
 //! 役割: `catalog::function` に永続化された宣言的 UDF を、認証済みテナントの scope に限って読み、
 //! 本体を許可リストパーサーで再パースし、作成時と同じ検証（予約名・閉じた式・上限）を通して
 //! セッションのレジストリへ登録する。呼び出し元は `core.rs` の `load_session_udfs`（wire-server の
-//! ハンドシェイクが認証後に 1 回）と `refresh_session_udfs`（Query／Parse の前）。
+//! ハンドシェイクが認証後に 1 回）と `refresh_session_udfs`（dump／restore）・
+//! `refresh_session_udfs_in_txn`（wire の Query／Parse）。
 //!
 //! fail-closed の方針は 2 層に分ける。
 //! - カタログ全体が読めない（blob 破損・I/O）: [`load`] が `Err`（`XX000`・固定文言）を返し、

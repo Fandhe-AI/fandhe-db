@@ -13156,10 +13156,11 @@ impl EngineCore {
         Ok(Some(FunctionAclScope::enter(denied)))
     }
 
-    /// 他セッションの `CREATE`／`DROP FUNCTION` を反映する（SQL-66・Issue #1921）。wire-server が
-    /// Query／Parse の実行前に呼ぶ。UDF カタログの世代が変わっていなければ何もしない。失敗したら
-    /// カタログ由来の登録を全部消して次回再試行する（stale な定義で実行し続けない）。未ロードの
-    /// セッションと、ロード時と異なるテナントの ctx では何もロードしない。
+    /// 他セッションの `CREATE`／`DROP FUNCTION` を反映する（SQL-66・Issue #1921）。Tx を持たない
+    /// 呼び出し元（dump／restore）向け。wire の Query／Parse は
+    /// [`Self::refresh_session_udfs_in_txn`]。UDF カタログの世代が変わっていなければ何もしない。
+    /// 失敗したらカタログ由来の登録を全部消して次回再試行する（stale な定義で実行し続けない）。
+    /// 未ロードのセッションと、ロード時と異なるテナントの ctx では何もロードしない。
     pub fn refresh_session_udfs(
         &self,
         ctx: &PolicyContext,

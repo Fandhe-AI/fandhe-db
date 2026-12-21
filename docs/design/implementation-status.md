@@ -4471,3 +4471,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `UdfRegistry` の束縛を出所（`Committed`・`Txn`・`Stale`）にし、関数 DDL の直後に write txn から入れ直す。`EngineCore::refresh_session_udfs_in_txn` を新設した。`GuardedUnit::Function` を結線し、`DROP FUNCTION ... CASCADE` は `Trigger` の印も立てる。COMMIT の後は `Stale`。
 - 記録先: `explicit-transaction.md`「#4350 の実装記録」。`tracked: #4350` の注記は 0 件にした。
 - 対象外: wire-server の呼び出しの切り替えと並行シナリオの wire 結合テスト（#4351）、表の DDL の後の `CREATE FUNCTION`（意図的な拒否）、実体化ビューの関数 DDL の拒否・置換済みビューの再置換（#3533）。セキュリティ監査（subagent）は未実施。
+
+## Issue #4351: wire-server の UDF レジストリの再ロードを Tx 対応の refresh に合わせる（SQL-80・SQL-66・SQL-40・TASK-349 のポインタ。親 #3533。#4348 の wire 側）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: Query・Parse の前の refresh を `EngineCore::refresh_session_udfs_in_txn` に替えた。失敗は Query が `XX000`＋失敗状態の `ReadyForQuery`、Parse が同期回復。Parse は本文を読んだ後に refresh する。dump／restore は従来の入口のまま。
+- 記録先: `explicit-transaction.md`「#4351 の実装記録」（拡張クエリの関数 ACL の静的確認・変異の確認を含む）。
+- テスト: `wire_sql4351_txn_udf_refresh.rs`（5 件）。
+- 対象外: なし。セキュリティ監査（subagent）は未実施。

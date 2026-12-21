@@ -1800,7 +1800,8 @@ fn io_error_from_frame(e: FrameError) -> io::Error {
 pub(crate) fn handle_parse<S: WireStream>(
     stream: &mut S,
     engine: &EngineCore,
-    session: &SessionState,
+    ctx: &engine::policy::PolicyContext,
+    session: &mut SessionState,
     txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     state: &mut ExtendedQueryState,
 ) -> io::Result<LoopSignal> {
@@ -1818,7 +1819,14 @@ pub(crate) fn handle_parse<S: WireStream>(
         }
     };
 
-    match handle_parse_body(engine, session, txn, &mut state.statements, &body) {
+    // SQL-66・#4351: 関数解決の前に UDF レジストリを Tx 対応で反映する。フレームを読み切った後に
+    // 行うので、失敗しても同期回復（Sync まで読み捨て）へ安全に入れる。
+    if let Err(e) = engine.refresh_session_udfs_in_txn(ctx, session, txn) {
+        respond_error_and_await_sync(stream, &HandlerError::Sql(e), state)?;
+        return Ok(LoopSignal::Continue);
+    }
+
+    match handle_parse_body(engine, &*session, txn, &mut state.statements, &body) {
         Ok(()) => {
             stream.write_all(&result_encoder::encode_parse_complete())?;
             stream.flush()?;

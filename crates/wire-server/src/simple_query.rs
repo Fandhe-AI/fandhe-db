@@ -89,6 +89,18 @@ fn finish_failed<S: WireStream>(
     crate::handshake::write_ready_for_query_synced_io(stream, session, txn)
 }
 
+/// UDF レジストリの refresh 失敗（`XX000`・固定文言）を ErrorResponse と `ReadyForQuery` で返す。
+/// 本文は実行されない。Tx は engine が復帰不可の失敗状態にしており、状態バイトに反映される。
+pub(crate) fn respond_refresh_failure<S: WireStream>(
+    stream: &mut S,
+    session: &SessionState,
+    txn: &mut SessionTransaction<'_>,
+    e: &engine::sql::allowlist::SqlSurfaceError,
+) -> io::Result<()> {
+    respond_sql_error(stream, e)?;
+    finish_failed(stream, session, txn)
+}
+
 /// [`execute_and_respond`]・[`run_statement`] が使う「この応答の後に
 /// `ReadyForQuery` を送出するか」の指定（WIRE-16）。複数文メッセージでは
 /// 最後の文の応答にのみ [`Finish::ReadyForQuery`] を渡し、途中の文は
