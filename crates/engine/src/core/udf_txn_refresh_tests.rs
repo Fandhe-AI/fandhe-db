@@ -217,3 +217,33 @@ fn other_tenant_ctx_clears_catalog_entries() {
     assert_eq!(e.wire_code(), "XX000");
     assert!(s.udfs().get("f").is_none() && s.udfs().get("g").is_none());
 }
+
+/// Txn 束縛済みでも、別テナントの ctx では登録を消して固定文言の `XX000`、Tx は失敗状態になる。
+#[test]
+fn other_tenant_ctx_clears_txn_bound_entries() {
+    let (core, _g) = new_core("udf-txn-refresh-scope-bound");
+    setup(&core);
+    let mut s = loaded_session(&core, "alice");
+    let mut txn = core.new_session_transaction();
+    tx(&core, "alice", &mut s, &mut txn, "BEGIN").unwrap();
+    tx(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "CREATE FUNCTION g(x) AS x + 2",
+    )
+    .unwrap();
+    core.refresh_session_udfs_in_txn(&ctx("alice"), &mut s, &mut txn)
+        .unwrap();
+    assert!(s.udfs().catalog_is_txn_bound());
+    let e = core
+        .refresh_session_udfs_in_txn(&ctx("bob"), &mut s, &mut txn)
+        .expect_err("scope mismatch");
+    assert_eq!(e.wire_code(), "XX000");
+    assert!(s.udfs().get("f").is_none() && s.udfs().get("g").is_none());
+    assert_eq!(
+        txn.status(),
+        crate::sql::transaction::TransactionStatus::Failed
+    );
+}

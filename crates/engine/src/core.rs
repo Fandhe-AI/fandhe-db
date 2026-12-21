@@ -211,9 +211,10 @@ mod matview_no_data_expiry_tests;
 // 印の比較つき削除と注入集合の再確認の固定（TABLE-42・Issue #3954）。
 #[cfg(test)]
 mod matview_mark_cas_recheck_tests;
-// VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
+// Tx 対応の UDF refresh（Issue #4350）。
 #[cfg(test)]
 mod udf_txn_refresh_tests;
+// VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
 mod view_precheck_source_tests;
 // commit 記録（SQL-38・Issue #2404）。
@@ -13180,7 +13181,12 @@ impl EngineCore {
         use crate::sql::transaction::TransactionStatus as TxnStatus;
         match txn.status() {
             TxnStatus::InTransaction if txn.has_function_ddl() => {
-                if session.udfs_mut().catalog_is_txn_bound() {
+                // 束縛済みでも scope が違うテナントの ctx は fail-closed 経路（`reload_from_txn`）へ流す。
+                let scope_mismatch = session
+                    .udfs()
+                    .catalog_scope()
+                    .is_some_and(|bound| bound != ctx.tenant_id());
+                if session.udfs_mut().catalog_is_txn_bound() && !scope_mismatch {
                     return Ok(());
                 }
                 let Some(write_txn) = txn.write_txn() else {
