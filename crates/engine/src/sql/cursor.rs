@@ -783,6 +783,7 @@ pub(crate) fn estimate_cell_bytes(cell: &Cell) -> usize {
         // packed バイト数ではなくビット数で課金する。このため packed で 16 MiB 保持上限に
         // 収まる最大長付近の BIT(n) でも、展開後が上限を超える行は意図どおり 54000 で拒否する
         // （保持時にテキスト展開して返すメモリ量を上限で縛るための一貫した基準）。
+        Cell::Oid(_) => 16,
         Cell::Bit(v) => usize::try_from(v.bit_len())
             .unwrap_or(usize::MAX)
             .saturating_add(8),

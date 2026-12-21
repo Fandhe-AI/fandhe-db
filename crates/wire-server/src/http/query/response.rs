@@ -124,6 +124,11 @@ fn write_cell(out: &mut String, cell: &Cell) -> Result<(), ResponseEncodeError> 
             out.push('"');
             Ok(())
         }
+        // `oid` は符号なし 32 ビットで JSON number の安全整数に収まる（Issue #4385）。
+        Cell::Oid(v) => {
+            let _ = write!(out, "{v}");
+            Ok(())
+        }
         // BIT(n) は `0`／`1` の JSON 文字列（型の公告は `"bit"`。TABLE-48・Issue #2021）。
         Cell::Bit(v) => {
             out.push('"');
@@ -454,6 +459,7 @@ fn nosql_type_name(meta: &ColumnMeta) -> &'static str {
             ColumnType::TimestampTz => "timestamptz",
             ColumnType::Interval => "interval",
             ColumnType::Bit(_) => "bit",
+            ColumnType::Oid => "oid",
             ColumnType::HalfVec(_) => "halfvec",
             ColumnType::Int8Vec(_) => "int8vec",
             ColumnType::SparseVec(_) => "sparsevec",

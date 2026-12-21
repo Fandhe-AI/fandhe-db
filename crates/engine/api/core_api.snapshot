@@ -35,6 +35,7 @@ pub mod kernel;
 pub mod nesting_limits;
 pub mod notice;
 pub mod numeric;
+pub mod oid_value;
 pub mod parallel_search;
 pub mod headline_limits;
 pub mod plpgsql_limits;

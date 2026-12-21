@@ -1,0 +1,18 @@
+# PG17 は受理（または別の SQLSTATE）で、本実装が 0A000 などで拒否する形（受け皿 #3562。差として記録する）。
+Q CREATE TABLE of1 (c oid)
+Q CREATE TABLE of2 (id int PRIMARY KEY, i4 int)
+Q INSERT INTO of2 VALUES (1, 5), (2, 3)
+Q ALTER TABLE of2 ADD COLUMN o oid
+Q SELECT id FROM of2 ORDER BY i4::oid
+Q SELECT max(i4::oid) FROM of2
+Q SELECT coalesce(i4::oid, 1::oid) FROM of2 ORDER BY id
+Q SELECT 1::oid UNION SELECT 2::oid
+Q UPDATE of2 SET i4 = 7::oid WHERE id = 1
+Q SELECT 1::pg_catalog.oid
+Q SELECT abs(1::oid)
+Q SELECT 1::oid + 1
+Q SELECT - 1::oid
+Q CREATE TABLE of3 (id int PRIMARY KEY, s text, n numeric(10,3))
+Q INSERT INTO of3 VALUES (1, 'abc', 1.5)
+Q SELECT id FROM of3 WHERE s::oid = n
+Q SELECT id, s::oid FROM of3 WHERE id = 1

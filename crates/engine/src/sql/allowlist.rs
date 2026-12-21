@@ -144,6 +144,7 @@ const CREATE_TABLE_COLUMN_TYPE_KEYWORDS: &[&str] = &[
     "TIMESTAMPTZ",
     "INTERVAL",
     "BIT",
+    "OID",
     "VARBIT",
     "BYTEA",
     "JSON",
@@ -36194,7 +36195,7 @@ mod tests {
             assert!(is_column_type_keyword(kw), "{kw}");
             assert!(is_column_type_keyword(&kw.to_ascii_lowercase()), "{kw}");
         }
-        assert_eq!(CREATE_TABLE_COLUMN_TYPE_KEYWORDS.len(), 42);
+        assert_eq!(CREATE_TABLE_COLUMN_TYPE_KEYWORDS.len(), 43);
         for ok in ["Int4", "iNt8", "float4", "FLOAT8", "int", "int2", "varchar"] {
             assert!(is_column_type_keyword(ok), "{ok}");
         }

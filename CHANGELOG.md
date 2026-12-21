@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `oid` 型（符号なし 32 ビット。式・結果列専用）を追加した。text 入出力（`'123'::oid`・`CAST(.. AS oid)`）、int2・int4・int8・text・varchar とのキャスト、`oid` どうしと整数・型なし文字列リテラルとの比較（`= <> < <= > >=`）を受理する。RowDescription の型 OID は 26（Issue #4385・SQL-47 ポインタ。判断は [cast-conversion-rules.md](docs/design/cast-conversion-rules.md)「Issue #4385 で確定した差分」）。binary 形式・列型・並べ替えなどは `0A000`（#3562）。
+  BREAKING CHANGE: 公開 enum `catalog::ColumnType`・`sql::exec::Cell`・`sql::cast::CastType`・`sql::cast::CastKind`・`sql::cast_value::CastSrc`・`CastDst`・`sql::ddl_column_type::SqlColumnTypeName`・`sql::udf_call::ExprType`・`ExprValue` に variant `Oid` を追加した（網羅 `match` の下流はコンパイルできなくなる。移行は腕の追加）。
 - `DISCARD ALL` を受理し、セッションの状態（持ち越したカーソル・名前付きの準備済み文・ロール・設定・一時表・採番状態ほか）をまとめて初期化するようにした（Issue #3545・WIRE-27 ポインタ。範囲と PG17 との差は [discard-all.md](docs/design/discard-all.md)）。Tx の中・複数文・先行 Execute のある Sync 区間は `25001`、個別形（`PLANS`・`SEQUENCES`・`TEMP`）は `0A000`。
   BREAKING CHANGE: 公開 enum `core::ParsedSql`・`sql::SqlOutcome`・`sql::allowlist::SqlSurfaceError`・`sql::statement_splitter::MultiStatementError` に variant `DiscardAll`・`DiscardAll`・`DiscardAllInTransaction`・`DiscardAllInMultiStatement` を追加した（網羅 `match` の下流はコンパイルできなくなる。移行は腕の追加。`25001`）。`sql::transaction::SessionTransaction::take_discard_all` を追加した。
 - `ALTER COLUMN TYPE` を含む `ALTER TABLE` の複数アクションを受理した（autocommit・明示 Tx。Issue #4370・TABLE-39・TABLE-40 ポインタ。判断は [alter-table-multi-action.md](docs/design/alter-table-multi-action.md)）。**挙動の変更**: 従来固定文言の `0A000` だった形が、PostgreSQL 17 と値が一致するものに限り適用される。同じ列への重複と USING が同じ文の別の変更対象列を読む形は `0A000` のまま。公開 API の変更なし。

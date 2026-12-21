@@ -48,6 +48,7 @@ fn sql_type_name_of(ty: &CastType) -> Result<SqlColumnTypeName, SqlSurfaceError>
         CastType::Jsonb => SqlColumnTypeName::Jsonb,
         CastType::Uuid => SqlColumnTypeName::Uuid,
         CastType::Bytea => SqlColumnTypeName::Bytea,
+        CastType::Oid => SqlColumnTypeName::Oid,
         CastType::Array(_) => {
             let mut ndims: u8 = 0;
             let mut cur = ty;

@@ -302,6 +302,9 @@ pub enum Cell {
     /// `BIT(n)` 列の投影結果（TABLE-48・Issue #2021）。テキスト整形は
     /// [`crate::bit_string::BitString::format_text`]（`0`／`1` の並び）に委譲する。
     Bit(crate::bit_string::BitString),
+    /// `oid` 式の投影結果（Issue #4385）。10 進の符号なし整数で出力する。`SignedInteger` を
+    /// 流用しない（集合演算・サブクエリの値族判定で int8 と混ざるのを防ぐ）。
+    Oid(u32),
     /// `SPARSEVEC(N)` 列の値（TABLE-47・Issue #2025）。テキスト出力は
     /// [`crate::sparse_vector::SparseVector::format_text`]（`{1:1,3:2}/5`）。`Text` や `Vector` を
     /// 流用しない（式・集合演算・サブクエリの値族判定で比較を通してしまうのを防ぐ fail-closed）。
@@ -4676,6 +4679,11 @@ fn project_rows(
                                 })
                             }
                         },
+                        ColumnType::Oid => {
+                            return Err(SqlSurfaceError::Internal {
+                                detail: "oid is not a stored column type".to_string(),
+                            })
+                        }
                         ColumnType::Bit(_) => match decoded.get(*index) {
                             Some(Value::Bit(v)) => cells.push(Cell::Bit(v.clone())),
                             Some(Value::Null) | None => cells.push(Cell::Null),
@@ -4918,6 +4926,7 @@ fn project_rows(
                         // `binary_quantize` の結果（Issue #2023）。バイト予算は上の
                         // `estimated_cell_bytes` が計上済み。
                         udf_call::ExprValue::Bit(b) => cells.push(Cell::Bit(b)),
+                        udf_call::ExprValue::Oid(v) => cells.push(Cell::Oid(v)),
                     }
                 }
             }

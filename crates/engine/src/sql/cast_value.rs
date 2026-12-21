@@ -57,6 +57,8 @@ pub enum CastSrc {
     /// 配列。要素型を `Copy` な `ArrayElemType` で運び、要素の変換記述子は
     /// （変換元の要素型, 変換先の要素型）から導く（`CastFn` を再帰させない）。
     Array(ArrayElemType),
+    /// `oid`（Issue #4385）。
+    Oid,
 }
 
 /// 変換先の型。型修飾子は値の変換（丸め・切り詰め・空白埋め）を伴うため記述子へ含める。
@@ -87,6 +89,8 @@ pub enum CastDst {
     /// 変換先は束縛段が `0A000` にするため、ここへは来ない。`varchar(n)[]`・`char(n)[]` は
     /// Issue #3231 で対応済み）。
     Array(ArrayElemType),
+    /// `oid`（Issue #4385）。
+    Oid,
 }
 
 impl CastSrc {
@@ -209,6 +213,7 @@ impl CastFn {
                 | (S::Json, D::Json)
                 | (S::Jsonb, D::Jsonb)
                 | (S::Uuid, D::Uuid)
+                | (S::Oid, D::Oid)
                 | (S::Bytea, D::Bytea)
         ) || matches!((self.from, self.to), (S::Array(a), D::Array(b)) if a == b)
     }
@@ -913,6 +918,7 @@ fn render_to_text<'a>(from: CastSrc, v: ExprValue<'a>) -> Result<Cow<'a, str>, S
         }
         (CastSrc::Json, ExprValue::JsonText(t)) | (CastSrc::Jsonb, ExprValue::Json(t)) => Ok(t),
         (CastSrc::Uuid, ExprValue::Uuid(u)) => Ok(Cow::Owned(u.to_string())),
+        (CastSrc::Oid, ExprValue::Oid(v)) => Ok(Cow::Owned(crate::oid_value::format_oid(v))),
         (CastSrc::Bytea, ExprValue::Bytes(b)) => {
             // `\x` ＋ 2 桁/バイト。確保前に長さを計算する。
             let hex_len = b.len().checked_mul(2).and_then(|n| n.checked_add(2));
@@ -970,6 +976,9 @@ fn parse_from_text(s: &str, to: CastDst) -> Result<ExprValue<'static>, SqlSurfac
         CastDst::Jsonb => crate::json::canonicalize_jsonb_text(s)
             .map(|t| ExprValue::Json(Cow::Owned(t)))
             .map_err(|e| json_column_error(e, "jsonb")),
+        CastDst::Oid => crate::oid_value::parse_oid_text(s)
+            .map(ExprValue::Oid)
+            .map_err(|e| oid_text_error(e, s)),
         CastDst::Uuid => crate::uuid::parse_uuid_text(s)
             .map(ExprValue::Uuid)
             .map_err(|_| syntax_error("uuid", s)),
@@ -1093,6 +1102,32 @@ fn jsonb_to_scalar<'a>(text: &str, to: CastDst) -> Result<ExprValue<'a>, SqlSurf
     }
 }
 
+/// 整数の運び手（`Scalar` または scale 0 の `Numeric`）を `i64` へ読む。
+fn exact_int_value(v: ExprValue<'_>) -> Result<i64, SqlSurfaceError> {
+    match v {
+        ExprValue::Scalar(x)
+            if x.is_finite() && x.fract() == 0.0 && x.abs() <= EXACT_INT_MAX as f64 =>
+        {
+            Ok(x as i64)
+        }
+        ExprValue::Numeric(d) if d.scale() == 0 => numeric::round_to_integer(&d)
+            .and_then(|r| i64::try_from(r).ok())
+            .ok_or_else(|| out_of_range("bigint out of range")),
+        _ => Err(mismatch()),
+    }
+}
+
+/// `oid` の text 入力の失敗を PostgreSQL 17 と同じ SQLSTATE（`22P02`／`22003`）へ写す。
+fn oid_text_error(e: crate::oid_value::OidTextError, s: &str) -> SqlSurfaceError {
+    match e {
+        crate::oid_value::OidTextError::Syntax => syntax_error("oid", s),
+        crate::oid_value::OidTextError::Range => out_of_range(format!(
+            "value \"{}\" is out of range for type oid",
+            echo(s)
+        )),
+    }
+}
+
 /// 型どうしの個別の変換（文字列型が絡まないもの）。
 fn convert_between<'a>(f: CastFn, v: ExprValue<'a>) -> Result<ExprValue<'a>, SqlSurfaceError> {
     use crate::datetime::MICROS_PER_DAY;
@@ -1150,6 +1185,21 @@ fn convert_between<'a>(f: CastFn, v: ExprValue<'a>) -> Result<ExprValue<'a>, Sql
         (CastSrc::Interval, CastDst::Time, ExprValue::Interval(iv)) => {
             // 月・日は捨て、時刻部分を 1 日の剰余にする（`interval_time`）。
             Ok(ExprValue::Time(iv.micros.rem_euclid(MICROS_PER_DAY)))
+        }
+        (CastSrc::Int2 | CastSrc::Int4, CastDst::Oid, v) => {
+            let i = exact_int_value(v)?;
+            i32::try_from(i)
+                .map(|n| ExprValue::Oid(crate::oid_value::oid_from_int4(n)))
+                .map_err(|_| internal("integer cast argument is out of range for its type"))
+        }
+        (CastSrc::Int8, CastDst::Oid, v) => crate::oid_value::oid_from_int8(exact_int_value(v)?)
+            .map(ExprValue::Oid)
+            .ok_or_else(|| out_of_range("OID out of range")),
+        (CastSrc::Oid, CastDst::Int4, ExprValue::Oid(v)) => Ok(ExprValue::Scalar(f64::from(
+            crate::oid_value::oid_to_int4(v),
+        ))),
+        (CastSrc::Oid, CastDst::Int8, ExprValue::Oid(v)) => {
+            Ok(ExprValue::Scalar(crate::oid_value::oid_to_int8(v) as f64))
         }
         (CastSrc::Json, CastDst::Jsonb, ExprValue::JsonText(t)) => {
             json_text_to_jsonb(&t).map(|s| ExprValue::Json(Cow::Owned(s)))

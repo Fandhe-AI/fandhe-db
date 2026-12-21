@@ -241,6 +241,7 @@ pub fn is_collatable(ty: &ColumnType) -> bool {
         | ColumnType::TimestampTz
         | ColumnType::Interval
         | ColumnType::Bit(_)
+        | ColumnType::Oid
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)

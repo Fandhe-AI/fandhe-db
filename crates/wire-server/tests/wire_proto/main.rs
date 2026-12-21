@@ -99,6 +99,7 @@ mod wire27_with_hold_portal_binding;
 mod wire27_with_hold_portal_release;
 mod wire27_with_hold_tenant_boundary;
 mod wire_copy_to_aggregate;
+mod wire_oid_type;
 mod wire_policy_copy;
 mod wire_policy_nonleak;
 mod wire_require_operation_id_matrix;

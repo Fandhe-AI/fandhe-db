@@ -595,6 +595,7 @@ pub(crate) fn expr_value_to_cell(
         ExprValue::Bytes(b) => Cell::Bytes(b.into_owned()),
         ExprValue::Array(a) => Cell::Array(a),
         ExprValue::Bit(b) => Cell::Bit(b),
+        ExprValue::Oid(v) => Cell::Oid(v),
     })
 }
 

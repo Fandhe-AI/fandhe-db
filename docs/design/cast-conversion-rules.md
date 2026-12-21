@@ -45,35 +45,36 @@
   になるが、束縛の経路が異なる（#1590 の束縛設計の前提）
 - 対応のある組で入力が NULL のときの結果は NULL
 
-## 規則表（20 型 × 20 型）
+## 規則表（21 型 × 21 型）
 
 行が変換元、列が変換先。型名は内部表記で、`int2`＝SMALLINT・`int4`＝INTEGER・
 `int8`＝BIGINT・`float4`＝REAL・`float8`＝DOUBLE PRECISION・`bool`＝BOOLEAN・
 `bpchar`＝CHAR・`array`＝配列（要素型は任意）。`varchar`・`bpchar` と `numeric` の
 `=` は型修飾子の適用で、規則は後述する。
 
-| 変換元＼変換先 | int4 | int8 | int2 | float4 | float8 | numeric | bool | text | varchar | bpchar | date | time | timestamp | timestamptz | interval | json | jsonb | uuid | bytea | array |
-| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| int4 | = | i | a | i | i | i | e | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × |
-| int8 | a | = | a | i | i | i | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × |
-| int2 | i | i | = | i | i | i | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × |
-| float4 | a | a | a | = | i | a | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × |
-| float8 | a | a | a | a | = | a | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × |
-| numeric | a | a | a | i | i | = | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × |
-| bool | e | × | × | × | × | × | = | a | a | a | × | × | × | × | × | × | × | × | × | × |
-| text | io/e | io/e | io/e | io/e | io/e | io/e | io/e | = | i | i | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e |
-| varchar | io/e | io/e | io/e | io/e | io/e | io/e | io/e | i | = | i | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e |
-| bpchar | io/e | io/e | io/e | io/e | io/e | io/e | io/e | i | i | = | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e |
-| date | × | × | × | × | × | × | × | io/a | io/a | io/a | = | × | i | i | × | × | × | × | × | × |
-| time | × | × | × | × | × | × | × | io/a | io/a | io/a | × | = | × | × | i | × | × | × | × | × |
-| timestamp | × | × | × | × | × | × | × | io/a | io/a | io/a | a | a | = | i | × | × | × | × | × | × |
-| timestamptz | × | × | × | × | × | × | × | io/a | io/a | io/a | a | a | a | = | × | × | × | × | × | × |
-| interval | × | × | × | × | × | × | × | io/a | io/a | io/a | × | a | × | × | = | × | × | × | × | × |
-| json | × | × | × | × | × | × | × | io/a | io/a | io/a | × | × | × | × | × | = | a | × | × | × |
-| jsonb | e | e | e | e | e | e | e | io/a | io/a | io/a | × | × | × | × | × | a | = | × | × | × |
-| uuid | × | × | × | × | × | × | × | io/a | io/a | io/a | × | × | × | × | × | × | × | = | × | × |
-| bytea | × | × | × | × | × | × | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | = | × |
-| array | × | × | × | × | × | × | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | elem |
+| 変換元＼変換先 | int4 | int8 | int2 | float4 | float8 | numeric | bool | text | varchar | bpchar | date | time | timestamp | timestamptz | interval | json | jsonb | uuid | bytea | array | oid |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| int4 | = | i | a | i | i | i | e | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × | i |
+| int8 | a | = | a | i | i | i | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × | i |
+| int2 | i | i | = | i | i | i | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × | i |
+| float4 | a | a | a | = | i | a | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × | × |
+| float8 | a | a | a | a | = | a | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × | × |
+| numeric | a | a | a | i | i | = | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × | × |
+| bool | e | × | × | × | × | × | = | a | a | a | × | × | × | × | × | × | × | × | × | × | × |
+| text | io/e | io/e | io/e | io/e | io/e | io/e | io/e | = | i | i | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e |
+| varchar | io/e | io/e | io/e | io/e | io/e | io/e | io/e | i | = | i | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e |
+| bpchar | io/e | io/e | io/e | io/e | io/e | io/e | io/e | i | i | = | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e | io/e |
+| date | × | × | × | × | × | × | × | io/a | io/a | io/a | = | × | i | i | × | × | × | × | × | × | × |
+| time | × | × | × | × | × | × | × | io/a | io/a | io/a | × | = | × | × | i | × | × | × | × | × | × |
+| timestamp | × | × | × | × | × | × | × | io/a | io/a | io/a | a | a | = | i | × | × | × | × | × | × | × |
+| timestamptz | × | × | × | × | × | × | × | io/a | io/a | io/a | a | a | a | = | × | × | × | × | × | × | × |
+| interval | × | × | × | × | × | × | × | io/a | io/a | io/a | × | a | × | × | = | × | × | × | × | × | × |
+| json | × | × | × | × | × | × | × | io/a | io/a | io/a | × | × | × | × | × | = | a | × | × | × | × |
+| jsonb | e | e | e | e | e | e | e | io/a | io/a | io/a | × | × | × | × | × | a | = | × | × | × | × |
+| uuid | × | × | × | × | × | × | × | io/a | io/a | io/a | × | × | × | × | × | × | × | = | × | × | × |
+| bytea | × | × | × | × | × | × | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | = | × | × |
+| array | × | × | × | × | × | × | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | elem | × |
+| oid | a | a | × | × | × | × | × | io/a | io/a | io/a | × | × | × | × | × | × | × | × | × | × | = |
 
 ### 配列行・列の読み方
 
@@ -390,3 +391,20 @@ PostgreSQL 17 との照合は実機を使えなかったため、本書の「系
 - 多次元配列、`ArrayElemType` に無い要素型の配列への変換
 - INSERT のリテラル束縛での bytea escape 形式
 - PostgreSQL の配列エラー文言（`malformed array literal` 等）との完全一致
+
+### Issue #4385 で確定した差分（`oid`）
+
+規則表は 21 型 × 21 型へ広げた（`oid` の行・列を追加）。型の組の出所は PostgreSQL 17 の `pg_cast` と実測（`postgres:17.11`）。
+
+| 組 | 規則 | 備考 |
+| -- | ---- | ---- |
+| int2・int4・int8 → oid | `i` | int2・int4 は 2^32 で巻き戻す（`(-1)::oid` は 4294967295）。int8 は `0..=4294967295` の外を `22003`（`OID out of range`） |
+| oid → int4 | `a` | ビット列を保つ（`4294967295::oid::int4` は -1） |
+| oid → int8 | `a` | ゼロ拡張 |
+| oid ⇄ text・varchar・bpchar | `io/a`・`io/e` | text 入力は `strtoul` の基数自動判定（前後の空白・符号・`0x`・先頭 `0` の 8 進）。`-2147483648..-1` は受理して 2^32 で巻き戻し、それより小さい負値・2^32 以上は `22003`、構文不正は `22P02` |
+| oid → int2・float4・float8・numeric・bool、float4・float8・numeric・bool → oid | `×` | `42846` |
+
+- 比較は `oid` どうしの `= <> < <= > >=` だけ。相手が int2・int4・int8・整数リテラル・型なし文字列リテラルなら `oid` へ暗黙に変換する（int4 は巻き戻し、int8 は範囲検査）。他の型との組は `42883`
+- 本実装の差（受け皿 #3562）: 算術・並べ替え・集計・集合演算・COALESCE・関数引数・代入・列型は `0A000`（PG17 は受理、算術は `42883`）。2^53 を超える整数リテラルとの比較は `42883`（PG17 は int8 として `22003`）。表を引く文で行ごとの評価エラー（`22P02`）が出るとき、PG17 は `RowDescription` を先に送るが本実装は送らない（全型共通の既存挙動）
+- 照合: `scripts/pg17_compare/oid_type/`（`input`・`casts`・`compare`・`describe` は一致。`fandhe_only_rejections` は上の差を記録）
+- 固定テスト: `crates/engine/tests/sql_named/sql_oid_type.rs`

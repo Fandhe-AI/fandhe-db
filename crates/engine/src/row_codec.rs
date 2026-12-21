@@ -3266,6 +3266,7 @@ pub fn encode_row(
                     | ColumnType::TimestampTz
                     | ColumnType::Interval
                     | ColumnType::Bit(_)
+                    | ColumnType::Oid
                     | ColumnType::HalfVec(_)
                     | ColumnType::Int8Vec(_)
                     | ColumnType::SparseVec(_)
@@ -3317,6 +3318,7 @@ pub fn encode_row(
                     | ColumnType::TimestampTz
                     | ColumnType::Interval
                     | ColumnType::Bit(_)
+                    | ColumnType::Oid
                     | ColumnType::HalfVec(_)
                     | ColumnType::Int8Vec(_)
                     | ColumnType::SparseVec(_)
@@ -3502,6 +3504,7 @@ pub fn encode_row(
                     | ColumnType::TimestampTz
                     | ColumnType::Interval
                     | ColumnType::Bit(_)
+                    | ColumnType::Oid
                     | ColumnType::HalfVec(_)
                     | ColumnType::Int8Vec(_)
                     | ColumnType::SparseVec(_)
@@ -3570,6 +3573,7 @@ pub fn encode_row(
                     | ColumnType::TimestampTz
                     | ColumnType::Interval
                     | ColumnType::Bit(_)
+                    | ColumnType::Oid
                     | ColumnType::HalfVec(_)
                     | ColumnType::Int8Vec(_)
                     | ColumnType::SparseVec(_)
@@ -4136,6 +4140,11 @@ pub fn decode_row(schema: &TableSchema, buf: &[u8]) -> Result<DecodedRow> {
                     offset = new_offset;
                     values.push(Value::Interval(v));
                 }
+                ColumnType::Oid => {
+                    return Err(RowCodecError::Invalid(
+                        "oid column type cannot be stored in a row".to_string(),
+                    ))
+                }
                 ColumnType::Bit(declared) => {
                     let (r, new_offset) = read_bit_payload(buf, offset, *declared)?;
                     offset = new_offset;
@@ -4492,6 +4501,7 @@ pub fn encode_scalar_columns(schema: &TableSchema, values: &[Value]) -> Result<V
                     | ColumnType::TimestampTz
                     | ColumnType::Interval
                     | ColumnType::Bit(_)
+                    | ColumnType::Oid
                     | ColumnType::HalfVec(_)
                     | ColumnType::Int8Vec(_)
                     | ColumnType::SparseVec(_)
@@ -4694,6 +4704,7 @@ pub fn encode_scalar_columns(schema: &TableSchema, values: &[Value]) -> Result<V
                     | ColumnType::TimestampTz
                     | ColumnType::Interval
                     | ColumnType::Bit(_)
+                    | ColumnType::Oid
                     | ColumnType::HalfVec(_)
                     | ColumnType::Int8Vec(_)
                     | ColumnType::SparseVec(_)
@@ -4779,6 +4790,7 @@ pub fn encode_scalar_columns(schema: &TableSchema, values: &[Value]) -> Result<V
                     | ColumnType::TimestampTz
                     | ColumnType::Interval
                     | ColumnType::Bit(_)
+                    | ColumnType::Oid
                     | ColumnType::HalfVec(_)
                     | ColumnType::Int8Vec(_)
                     | ColumnType::SparseVec(_)
@@ -5110,6 +5122,7 @@ fn validate_json_column_value(column: &crate::catalog::ColumnDef, text: &str) ->
         | ColumnType::TimestampTz
         | ColumnType::Interval
         | ColumnType::Bit(_)
+        | ColumnType::Oid
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)
@@ -5345,6 +5358,7 @@ pub(crate) fn merge_encode_scalar_columns(
                         | ColumnType::TimestampTz
                         | ColumnType::Interval
                         | ColumnType::Bit(_)
+                        | ColumnType::Oid
                         | ColumnType::HalfVec(_)
                         | ColumnType::Int8Vec(_)
                         | ColumnType::SparseVec(_)
@@ -5536,6 +5550,7 @@ pub(crate) fn merge_encode_scalar_columns(
                         | ColumnType::TimestampTz
                         | ColumnType::Interval
                         | ColumnType::Bit(_)
+                        | ColumnType::Oid
                         | ColumnType::HalfVec(_)
                         | ColumnType::Int8Vec(_)
                         | ColumnType::SparseVec(_)
@@ -5584,6 +5599,7 @@ pub(crate) fn merge_encode_scalar_columns(
                         | ColumnType::TimestampTz
                         | ColumnType::Interval
                         | ColumnType::Bit(_)
+                        | ColumnType::Oid
                         | ColumnType::HalfVec(_)
                         | ColumnType::Int8Vec(_)
                         | ColumnType::SparseVec(_)
@@ -6858,6 +6874,11 @@ fn scan_scalar_columns_validated<'a>(
                     } else {
                         sink(col_index, None)?;
                     }
+                }
+                ColumnType::Oid => {
+                    return Err(RowCodecError::Invalid(
+                        "oid column type cannot be stored in a row".to_string(),
+                    ))
                 }
                 ColumnType::Bit(declared) => {
                     // 宣言長との一致・バッファ長・詰め物ビットを確保前に検証する（Issue #2021）。

@@ -1793,6 +1793,9 @@ pub enum ExprType {
     /// が引数の `VECTOR` 列の次元から決める。消費できるのは投影と BIT 列への `UPDATE ... SET`
     /// 代入だけで、比較・算術・関数引数・`CASE` 等・集計・並べ替え・`CAST` は `0A000` で拒否する。
     Bit,
+    /// `oid` 値（符号なし 32 ビット。Issue #4385）。`CAST` の結果・整数／文字列リテラルとの比較・
+    /// 投影だけを受け付け、算術・集計・並べ替え・関数引数・`CASE` 等・代入は拒否する（fail-closed）。
+    Oid,
 }
 
 /// 評価結果の値。
@@ -1839,6 +1842,8 @@ pub enum ExprValue<'a> {
     Array(crate::row_codec::ArrayValue),
     /// `BIT(n)` 値（Issue #2023。[`ExprType::Bit`] 参照）。
     Bit(crate::bit_string::BitString),
+    /// `oid` 値（[`ExprType::Oid`] 参照）。
+    Oid(u32),
     /// SQL の NULL（Issue #919・SQL-26、AC2 と Issue #921・SQL-26 の共有
     /// variant）。nullable TEXT 列参照・strict な関数への NULL 入力、および
     /// `CASE`／`COALESCE`／`NULLIF` の評価結果から生じる。呼び出し元
@@ -1863,7 +1868,8 @@ impl ExprValue<'_> {
             // 出力テキスト（`0`/`1` の並び）の長さ。`cursor::estimate_cell_bytes` と同じ規約。
             ExprValue::Bit(b) => usize::try_from(b.bit_len()).unwrap_or(usize::MAX),
             ExprValue::Numeric(_) => 32,
-            ExprValue::Scalar(_)
+            ExprValue::Oid(_)
+            | ExprValue::Scalar(_)
             | ExprValue::Bool(_)
             | ExprValue::Date(_)
             | ExprValue::Timestamp(_)
@@ -2108,6 +2114,8 @@ pub enum BuiltinFn {
     /// 小数リテラルの `%` の結果（NUMERIC）との比較（`> < >= <= =`。Issue #3559）。
     /// 引数 2 個は NUMERIC 値か 2^53 以内の整数で、`numeric::cmp_exact` で丸めなく比較する。
     NumericCompare(BinOp),
+    /// `oid` どうしの比較（`= < <= > >=`。Issue #4385）。引数 2 個はどちらも `oid` で、符号なし 32 ビットで比較する。
+    OidCompare(BinOp),
     /// numeric 値を正確に扱う関数（rem スコープの `abs`・`round`・`trunc`・`floor`・`ceil`）。
     /// 第 1 引数は NUMERIC、2 引数形の第 2 引数は桁数 `n`（整数の `Scalar`）。結果は NUMERIC。
     NumericFn(NumericFnKind),
@@ -2683,6 +2691,7 @@ pub(crate) fn builtin_signature(f: BuiltinFn) -> (&'static [ExprType], ExprType)
         BuiltinFn::ExactIntCompare(_) => (&[ExprType::Scalar, ExprType::Scalar], ExprType::Bool),
         BuiltinFn::NumericArith(_) => (&[ExprType::Numeric, ExprType::Numeric], ExprType::Numeric),
         BuiltinFn::NumericCompare(_) => (&[ExprType::Numeric, ExprType::Numeric], ExprType::Bool),
+        BuiltinFn::OidCompare(_) => (&[ExprType::Oid, ExprType::Oid], ExprType::Bool),
         BuiltinFn::NumericFn(NumericFnKind::Round2 | NumericFnKind::Trunc2) => {
             (&[ExprType::Numeric, ExprType::Scalar], ExprType::Numeric)
         }
@@ -2710,6 +2719,7 @@ pub(crate) fn builtin_signature(f: BuiltinFn) -> (&'static [ExprType], ExprType)
                 CastSrc::Jsonb => &[ExprType::Json],
                 CastSrc::Uuid => &[ExprType::Uuid],
                 CastSrc::Bytea => &[ExprType::Bytea],
+                CastSrc::Oid => &[ExprType::Oid],
                 CastSrc::Array(_) => &[ExprType::Array],
             };
             let ret = match c.to {
@@ -2730,6 +2740,7 @@ pub(crate) fn builtin_signature(f: BuiltinFn) -> (&'static [ExprType], ExprType)
                 CastDst::Jsonb => ExprType::Json,
                 CastDst::Uuid => ExprType::Uuid,
                 CastDst::Bytea => ExprType::Bytea,
+                CastDst::Oid => ExprType::Oid,
                 CastDst::Array(_) => ExprType::Array,
             };
             (args, ret)
@@ -2845,6 +2856,8 @@ pub(crate) fn is_foldable_builtin(f: BuiltinFn) -> bool {
         BuiltinFn::NumericArith(_) | BuiltinFn::NumericCompare(_) | BuiltinFn::NumericFn(_) => {
             false
         }
+        // `FoldedConst` に `oid` が無いため畳み込まない。
+        BuiltinFn::OidCompare(_) => false,
     }
 }
 
@@ -6224,6 +6237,7 @@ pub(crate) fn column_type_for_expr_type(ty: ExprType) -> Option<ColumnType> {
         ExprType::Array => None,
         // 長さ `n` は引数の `VECTOR` 列の次元から `expr_result_column_type` が決める。
         ExprType::Bit => None,
+        ExprType::Oid => Some(ColumnType::Oid),
         ExprType::Vector => None,
     }
 }
@@ -7043,6 +7057,7 @@ fn bind_is_distinct_from(
                     | ExprType::TimestampTz
                     | ExprType::Interval
                     | ExprType::Bool
+                    | ExprType::Oid
                     | ExprType::Json
             ) {
                 return Err(unsupported_operand());
@@ -7124,7 +7139,12 @@ pub(super) fn in_check_binding() -> bool {
 pub(super) fn is_cast_only_type(ty: ExprType) -> bool {
     matches!(
         ty,
-        ExprType::Numeric | ExprType::Uuid | ExprType::Bytea | ExprType::Array | ExprType::Bit
+        ExprType::Numeric
+            | ExprType::Uuid
+            | ExprType::Bytea
+            | ExprType::Array
+            | ExprType::Bit
+            | ExprType::Oid
     )
 }
 
@@ -7435,6 +7455,9 @@ fn bind_expr_any_inner(
                     // SPARSEVEC 列も式内参照を持たない（距離計算は兄弟 Issue #2026。Issue #2025）。
                     ColumnType::SparseVec(_) => Err(SqlSurfaceError::invalid_input(format!(
                         "column {name:?} cannot be used in an expression (SPARSEVEC columns are not supported)"
+                    ))),
+                    ColumnType::Oid => Err(SqlSurfaceError::invalid_input(format!(
+                        "column {name:?} cannot be used in an expression (OID columns are not supported)"
                     ))),
                     ColumnType::Bit(_) => Err(SqlSurfaceError::invalid_input(format!(
                         "column {name:?} cannot be used in an expression (BIT columns are not supported)"
@@ -7794,6 +7817,11 @@ fn bind_expr_any_inner(
                         ExprType::Scalar,
                     ));
                 }
+            }
+            if lt == ExprType::Oid || rt == ExprType::Oid {
+                let l = coerce_to_oid(lhs, l, lt, env)?;
+                let r = coerce_to_oid(rhs, r, rt, env)?;
+                return bind_oid_binary(*op, l.0, l.1, r.0, r.1);
             }
             bind_binary(*op, l, lt, r, rt)
         }
@@ -8374,6 +8402,7 @@ fn concat_class(ty: ExprType) -> ConcatClass {
         | ExprType::TimestampTz
         | ExprType::Interval
         | ExprType::Numeric
+        | ExprType::Oid
         | ExprType::Uuid => ConcatClass::Other,
     }
 }
@@ -9533,6 +9562,7 @@ fn column_type_label(ty: &ColumnType) -> &'static str {
         ColumnType::TimestampTz => "timestamp with time zone",
         ColumnType::Interval => "interval",
         ColumnType::Bit(_) => "bit",
+        ColumnType::Oid => "oid",
         ColumnType::HalfVec(_) => "halfvec",
         ColumnType::Int8Vec(_) => "int8vec",
         ColumnType::SparseVec(_) => "sparsevec",
@@ -9689,6 +9719,9 @@ fn bind_unknown_literal_against(
     *node_budget = node_budget
         .checked_sub(1)
         .ok_or_else(|| SqlSurfaceError::payload_too_large("expression is too large"))?;
+    if other_ty == ExprType::Oid {
+        return bind_oid_text_literal(s);
+    }
     if is_cast_only_type(other_ty) {
         return Err(cast_only_unsupported(other_ty));
     }
@@ -9992,6 +10025,82 @@ fn bind_json_any_arg(
     }
     Ok(bound)
 }
+/// 型なし文字列リテラルを `oid` として束縛する（束縛時に `parse_oid_text` を通し、形式不正・範囲外を早期に報告する）。
+fn bind_oid_text_literal(s: &str) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    use crate::sql::cast_value::{apply_cast, CastDst, CastFn, CastSrc};
+    if s.len() > crate::row_codec::MAX_TEXT_FIELD_LEN as usize {
+        return Err(SqlSurfaceError::payload_too_large(
+            "string literal exceeds the maximum TEXT field length",
+        ));
+    }
+    let f = CastFn {
+        from: CastSrc::Text,
+        to: CastDst::Oid,
+    };
+    apply_cast(f, ExprValue::Text(Cow::Borrowed(s)))?;
+    Ok((
+        crate::sql::cast::cast_node(f, BoundExpr::Text(s.to_string())),
+        ExprType::Oid,
+    ))
+}
+
+/// `oid` との比較の相手を `oid` へ暗黙に変換する（PostgreSQL 17 は `int2`・`int4`・`int8` と
+/// 型なし文字列リテラルだけを暗黙変換する）。他の型は演算子が無い（`42883`）。
+fn coerce_to_oid(
+    expr: &Expr,
+    bound: BoundExpr,
+    ty: ExprType,
+    env: &BindEnv<'_>,
+) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    use crate::sql::cast_value::{CastDst, CastFn, CastSrc};
+    match ty {
+        ExprType::Oid => Ok((bound, ty)),
+        ExprType::Scalar => {
+            let from = match numeric_kind(expr, &bound, env) {
+                Some(NumericKind::Int2 | NumericKind::Int4) => CastSrc::Int4,
+                Some(NumericKind::Int8) => CastSrc::Int8,
+                _ => return Err(oid_operator_missing()),
+            };
+            let f = CastFn {
+                from,
+                to: CastDst::Oid,
+            };
+            Ok((crate::sql::cast::cast_node(f, bound), ExprType::Oid))
+        }
+        _ => Err(oid_operator_missing()),
+    }
+}
+
+fn oid_operator_missing() -> SqlSurfaceError {
+    SqlSurfaceError::undefined_function(
+        "operator does not exist: the operand types do not match an oid operator",
+    )
+}
+
+/// `oid` を含む二項演算の束縛。比較は `oid` どうしだけ（`OidCompare`）、算術は演算子が無い（`42883`）。
+fn bind_oid_binary(
+    op: BinOp,
+    l: BoundExpr,
+    lt: ExprType,
+    r: BoundExpr,
+    rt: ExprType,
+) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    let is_comparison = matches!(
+        op,
+        BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le | BinOp::Eq
+    );
+    if is_comparison && lt == ExprType::Oid && rt == ExprType::Oid {
+        return Ok((
+            BoundExpr::Builtin {
+                f: BuiltinFn::OidCompare(op),
+                args: vec![l, r],
+            },
+            ExprType::Bool,
+        ));
+    }
+    Err(oid_operator_missing())
+}
+
 fn bind_binary(
     op: BinOp,
     l: BoundExpr,
@@ -10001,6 +10110,9 @@ fn bind_binary(
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
     // numeric 式（CAST の結果。Issue #1591）は比較・算術の演算子を持たない。型の取り違え
     // （42804）ではなく、未対応であることを `0A000` で fail-closed に示す。
+    if lt == ExprType::Oid || rt == ExprType::Oid {
+        return bind_oid_binary(op, l, lt, r, rt);
+    }
     if is_cast_only_type(lt) || is_cast_only_type(rt) {
         return Err(cast_only_unsupported(if is_cast_only_type(lt) {
             lt
@@ -12151,6 +12263,7 @@ pub(crate) fn json_value_from_expr_value(
         | ExprValue::Uuid(_)
         | ExprValue::Bytes(_)
         | ExprValue::Array(_)
+        | ExprValue::Oid(_)
         | ExprValue::Bit(_) => {
             return Err(SqlSurfaceError::FeatureNotSupported {
                 detail: "a value produced by CAST cannot be converted to json yet".to_string(),
@@ -12182,6 +12295,7 @@ fn json_object_key(v: &ExprValue<'_>) -> Result<String, SqlSurfaceError> {
         | ExprValue::Uuid(_)
         | ExprValue::Bytes(_)
         | ExprValue::Array(_)
+        | ExprValue::Oid(_)
         | ExprValue::Bit(_) => Err(SqlSurfaceError::FeatureNotSupported {
             detail: "a value produced by CAST cannot be converted to json yet".to_string(),
         }),
@@ -13547,6 +13661,29 @@ pub(crate) fn apply_builtin<'a>(
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                     return Err(SqlSurfaceError::Internal {
                         detail: "arithmetic operator in numeric comparison".to_string(),
+                    });
+                }
+            };
+            Ok(ExprValue::Bool(result))
+        }
+        BuiltinFn::OidCompare(op) => {
+            let (Some(Some(ExprValue::Oid(a))), Some(Some(ExprValue::Oid(b)))) =
+                (args.first(), args.get(1))
+            else {
+                return Err(SqlSurfaceError::Internal {
+                    detail: "oid comparison argument type mismatch".to_string(),
+                });
+            };
+            let ord = a.cmp(b);
+            let result = match op {
+                BinOp::Gt => ord.is_gt(),
+                BinOp::Lt => ord.is_lt(),
+                BinOp::Ge => ord.is_ge(),
+                BinOp::Le => ord.is_le(),
+                BinOp::Eq => ord.is_eq(),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "arithmetic operator in oid comparison".to_string(),
                     });
                 }
             };

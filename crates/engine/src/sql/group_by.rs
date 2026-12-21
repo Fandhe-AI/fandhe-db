@@ -1214,6 +1214,7 @@ pub(crate) fn having_matches(cell: &Cell, op: BinOp, literal: f64) -> bool {
         | Cell::TimestampTz(_)
         | Cell::Interval(_)
         | Cell::Bit(_)
+        | Cell::Oid(_)
         | Cell::SparseVec(_)
         | Cell::Array(_)
         | Cell::Bytes(_)
@@ -2694,6 +2695,7 @@ fn expr_value_to_cell(
         ExprValue::Bytes(b) => Cell::Bytes(b.into_owned()),
         ExprValue::Array(a) => Cell::Array(a),
         ExprValue::Bit(b) => Cell::Bit(b),
+        ExprValue::Oid(v) => Cell::Oid(v),
         ExprValue::Vector(_) => {
             return Err(accumulator_bug(
                 "aggregate projection expression produced a vector",
@@ -3205,6 +3207,7 @@ pub(crate) fn cell_to_scalar_ref(
         Cell::Interval(v) => Some(row_codec::ScalarRef::Interval(*v)),
         Cell::Vector(_)
         | Cell::Bit(_)
+        | Cell::Oid(_)
         | Cell::SparseVec(_)
         | Cell::Array(_)
         | Cell::Bytes(_)

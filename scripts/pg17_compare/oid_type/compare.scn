@@ -1,0 +1,31 @@
+# oid の比較（Issue #4385）。
+Q CREATE TABLE op (id int PRIMARY KEY, s2 smallint, i4 int, i8 bigint, t text, f float8, n numeric(10,3))
+Q INSERT INTO op VALUES (1, 7, -1, 4294967295, '123', 1, 1.5), (2, NULL, NULL, NULL, NULL, NULL, NULL)
+Q SELECT id FROM op WHERE i4::oid = 4294967295 ORDER BY id
+Q SELECT id FROM op WHERE i4::oid = -1 ORDER BY id
+Q SELECT id FROM op WHERE i4::oid <> 4294967295 ORDER BY id
+Q SELECT id FROM op WHERE i4::oid < 5 ORDER BY id
+Q SELECT id FROM op WHERE i4::oid >= 5 ORDER BY id
+Q SELECT id FROM op WHERE i4::oid > 5 ORDER BY id
+Q SELECT id FROM op WHERE i4::oid <= 5 ORDER BY id
+Q SELECT id FROM op WHERE i4::oid = '4294967295' ORDER BY id
+Q SELECT id FROM op WHERE '4294967295' = i4::oid ORDER BY id
+Q SELECT id FROM op WHERE i8::oid = i4::oid ORDER BY id
+Q SELECT id FROM op WHERE t::oid = 123 ORDER BY id
+Q SELECT id FROM op WHERE i4::oid = i8 ORDER BY id
+Q SELECT id FROM op WHERE i4 = i8::oid ORDER BY id
+Q SELECT id FROM op WHERE s2::oid = s2 ORDER BY id
+Q SELECT id FROM op WHERE 4294967295::oid = -1 ORDER BY id
+Q SELECT id FROM op WHERE t::oid IS NOT NULL ORDER BY id
+Q SELECT id FROM op WHERE t::oid IS NULL ORDER BY id
+Q SELECT id FROM op WHERE t::oid = '0x7b' ORDER BY id
+Q SELECT id FROM op WHERE t::oid = t ORDER BY id
+Q SELECT id FROM op WHERE t::oid = 1.0 ORDER BY id
+Q SELECT id FROM op WHERE t::oid = 1::float8 ORDER BY id
+Q SELECT id FROM op WHERE t::oid = f ORDER BY id
+Q SELECT id FROM op WHERE t::oid = 'x' ORDER BY id
+Q SELECT id FROM op WHERE t::oid = '4294967296' ORDER BY id
+Q SELECT id FROM op WHERE 1::oid = 4294967296 ORDER BY id
+Q SELECT id FROM op WHERE 1::oid = (-1)::int8 ORDER BY id
+Q SELECT id FROM op WHERE t::oid IN (123, 1) ORDER BY id
+Q SELECT id FROM op WHERE t::oid BETWEEN 1 AND 200 ORDER BY id
