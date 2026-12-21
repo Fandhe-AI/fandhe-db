@@ -542,8 +542,9 @@ fn ddl_inside_do_blocks_stays_unsupported() {
 }
 
 /// 関数・トリガ: 同じ Tx で作ったトリガ関数にトリガを張れ、ROLLBACK では何も残らず、COMMIT で確定する。
-/// 積んだ後の INSERT は古いトリガで発火させず `0A000`。表の DDL の後の `CREATE FUNCTION` は `0A000`。
-/// tracked: #4350
+/// 積んだ後の INSERT は同じ Tx の新しいトリガ関数で発火し、受理される。表の DDL の後の `CREATE FUNCTION` は `0A000`。
+/// intentional: docs/design/explicit-transaction.md
+/// 根拠の節: 「#4350 の実装記録」
 #[test]
 fn trigger_and_function_ddl_commit_and_rollback() {
     let f = fx("sql80_sec_trigger");
@@ -557,13 +558,12 @@ fn trigger_and_function_ddl_commit_and_rollback() {
     let mut txn = f.begin("t1", &mut alice);
     f.tx_ok("t1", &mut alice, &mut txn, func);
     f.tx_ok("t1", &mut alice, &mut txn, create);
-    let e = f.tx_code(
+    f.tx_ok(
         "t1",
         &mut alice,
         &mut txn,
         "INSERT INTO sa.t (a) VALUES ('x')",
     );
-    assert_eq!(e.wire_code(), "0A000");
     f.tx_ok("t1", &mut alice, &mut txn, "ROLLBACK");
     assert_eq!(
         f.status("t1", &mut alice, "DROP TRIGGER g ON sa.t"),

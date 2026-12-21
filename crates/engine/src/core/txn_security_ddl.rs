@@ -13,7 +13,8 @@
 //! 後続文の扱い（P0）: 権限・ポリシー・ロール・トリガ・関数削除の DDL を積んだ Tx は `SessionTransaction::mark_ddl_guarded`
 //! の種別つきの印（`GuardedKind`。権限・ロール・所有者・ポリシー・トリガ・関数削除。ロールのメンバーシップはロール）を持ち、`core/txn_ddl.rs::check_post_ddl_statement` が DDL・Tx 制御・セッション変数以外の文を `0A000` にする。
 //! 権限判定・ポリシー適用・トリガの発火・関数の解決は確定済みのカタログを読むため、同じ Tx の変更を見ずに古い判定で
-//! 通す fail-open を作らない。`CREATE [OR REPLACE] FUNCTION` だけは印を立てず、レジストリ経由で後続の呼び出しが新定義を見る。
+//! 通す fail-open を作らない。関数の解決は、関数 DDL の直後にレジストリを write txn から入れ直して揃える
+//! （`reload_udfs_after_function_written`。`CREATE [OR REPLACE] FUNCTION` は印を立てない）。
 //!
 //! 受理しない形（`0A000`）: PL/pgSQL 本体・`DO`・動的 `EXECUTE` の中の本種別、共有 public 表への `CREATE TRIGGER`、
 //! 一時表への `OWNER TO`。SCHEMA 配下の関数（`DROP FUNCTION`・関数への `GRANT`・トリガ関数）と `OWNER TO` の対象は、
@@ -111,6 +112,19 @@ pub(super) fn security_ddl_relation_keys(parsed: &ParsedSql) -> Vec<&str> {
 }
 
 impl EngineCore {
+    /// 関数行を共有 write txn へ書いた直後（`mark_function_written` の直後）に、セッションの
+    /// レジストリを write txn から入れ直す。関数行を書く経路は必ずこれを呼ぶこと。
+    /// - エラー: 読み取り失敗は固定文言の `XX000`（確定済みカタログへは落ちない）。
+    pub(crate) fn reload_udfs_after_function_written(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &SessionTransaction<'_>,
+    ) -> Result<(), SqlSurfaceError> {
+        let write_txn = txn.write_txn().ok_or_else(internal)?;
+        crate::sql::udf_load::reload_from_txn(write_txn, ctx.tenant_id(), session.udfs_mut())
+    }
+
     /// 明示・暗黙 Tx の関数・ポリシー・権限・ロール・トリガの DDL を、Tx の共有 write txn へ積む。
     /// 判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。呼び出し元が `Err` で Tx を `Failed` にする。
     ///
@@ -162,6 +176,7 @@ impl EngineCore {
                 )?;
                 // 全 scope に印を付ける（漏れると commit 後の世代 bump が落ち、他セッションが新定義を読めない）。
                 txn.mark_function_written(tenant);
+                self.reload_udfs_after_function_written(ctx, session, txn)?;
                 Ok(outcome)
             }
             ParsedSql::DropFunction(stmt) => {
@@ -176,6 +191,11 @@ impl EngineCore {
                 )?;
                 txn.ensure_writer(ctx)?;
                 let snap = txn.mark_ddl_guarded(GuardedKind::Function);
+                // CASCADE は依存するトリガも消すため、消えたかを問わずトリガの印も立てる
+                // （巻き戻しは最初の印の snap 1 つで両方戻る）。
+                if stmt.behavior == crate::sql::allowlist::DropFunctionBehavior::Cascade {
+                    txn.mark_ddl_guarded(GuardedKind::Trigger);
+                }
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::udf_ddl::execute_drop_function_in(
                     &self.storage,
@@ -188,6 +208,7 @@ impl EngineCore {
                     txn.restore_ddl_started(snap);
                 } else {
                     txn.mark_function_written(tenant);
+                    self.reload_udfs_after_function_written(ctx, session, txn)?;
                 }
                 Ok(SqlOutcome::DropFunction(outcome))
             }

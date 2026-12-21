@@ -90,7 +90,8 @@ fn replace_then_ddl_fires_only_the_new_body() {
 
 /// 2: DDL → 置換は固定文言の `0A000` で、Tx は `Failed`。続く文は `25P02`。簡易・拡張クエリで同じ。DDL の前の置換と
 /// 後の置換を挟んだ形（置換 → DDL → 置換）も同じ拒否。
-// tracked: #4350
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#4350 の実装記録」
 #[test]
 fn replace_after_ddl_is_rejected_with_a_fixed_text_and_fails_the_tx() {
     let mut texts = Vec::new();
@@ -422,32 +423,33 @@ fn replace_privileges_match_a_tx_without_ddl() {
     }
 }
 
-/// 7: DROP FUNCTION の後の UPDATE・DELETE は、置換の有無にかかわらず固定文言の `0A000`（権限・ポリシー・ロール・トリガの
-/// DDL と同じ。`sql3737_boundary_texts.rs` の `statements_after_trigger_privilege_role_and_schema_ddl_stay_closed` は
-/// CREATE TRIGGER・GRANT・CREATE ROLE・CREATE SCHEMA を固定する）。
-// tracked: #4350
+/// 7: DROP FUNCTION の後の UPDATE・DELETE は、置換の有無にかかわらず受理し、置換と DDL を先に確定させた世界の Tx と
+/// 結果・Tx の状態が一致する（Issue #4350。簡易・拡張クエリ）。
 #[test]
-fn drop_function_keeps_following_dml_closed() {
-    let want = "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-    for pre in [&[][..], &[NEW_REC][..]] {
-        for stmt in [
-            "UPDATE s.t SET v = 9 WHERE id = 1",
-            "DELETE FROM s.t WHERE id = 2",
+fn drop_function_then_dml_matches_the_committed_oracle() {
+    const SPARE: &str =
+        "CREATE FUNCTION spare() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$";
+    let mut extra = triggers();
+    extra.push(SPARE.to_string());
+    for replace in [false, true] {
+        let ddls: Vec<&str> = if replace {
+            vec![NEW_REC, PUBLIC_DDL[0], "DROP FUNCTION spare()"]
+        } else {
+            vec![PUBLIC_DDL[0], "DROP FUNCTION spare()"]
+        };
+        for (label, stmt) in [
+            ("update", "UPDATE s.t SET v = 9 WHERE id = 1"),
+            ("delete", "DELETE FROM s.t WHERE id = 2"),
         ] {
-            let (core, _g) = seeded("sql3737-fr-drop");
-            let mut s = ddl_session();
-            auto(&core, "alice", &mut s, "CREATE FUNCTION spare() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$");
-            let mut txn = core.new_session_transaction();
-            tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-            for q in pre {
-                tx_ok(&core, "alice", &mut s, &mut txn, q);
-            }
-            tx_ok(&core, "alice", &mut s, &mut txn, PUBLIC_DDL[0]);
-            tx_ok(&core, "alice", &mut s, &mut txn, "DROP FUNCTION spare()");
-            let r = tx(&core, "alice", &mut s, &mut txn, stmt);
-            assert_eq!(r.expect_err("closed").to_string(), want);
-            let _ = tx(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-            assert_eq!(probe_auto(&core, "alice", PROBE_SET[0]), "");
+            let got = assert_oracle_ddl(
+                &format!("drop-fn-{label}-{replace}"),
+                &ddls,
+                &refs(&extra),
+                &[stmt],
+                &[PROBE_SET[0], PROBE_SET[1]],
+                "ROLLBACK",
+            );
+            assert!(got.stmts[0].ends_with("[InTransaction]"), "{:?}", got.stmts);
         }
     }
 }

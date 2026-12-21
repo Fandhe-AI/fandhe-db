@@ -52,10 +52,9 @@ fn forms_outside_the_allowlist_stay_rejected() {
     }
 }
 
-/// `Trigger` と他の結線済みの印（ロール・RLS・権限）が混ざった Tx は SELECT も COPY も受理し、関数の DROP との混在は固定文言の `0A000`。
-// tracked: #4350
+/// `Trigger` と他の結線済みの印（ロール・RLS・権限・関数の DROP）が混ざった Tx は SELECT も COPY も受理する。
 #[test]
-fn mixture_with_another_kind_is_accepted_or_closed_for_functions() {
+fn mixture_with_another_kind_is_accepted() {
     let (core, _g) = world("sql4153_mix");
     for other in [
         "CREATE ROLE dave",
@@ -74,9 +73,7 @@ fn mixture_with_another_kind_is_accepted_or_closed_for_functions() {
                     .map(|_| ())
             };
             let what = format!("{other} / {q}");
-            if other.starts_with("DROP FUNCTION") {
-                assert_closed(&r.expect_err(&what), &what);
-            } else if let Err(e) = r {
+            if let Err(e) = r {
                 panic!("{what} must succeed: {} {e}", e.wire_code());
             }
         }

@@ -376,16 +376,39 @@ fn assert_rejected(label: &str, setup: &[&str], ddl: &[&str], sql: &str) {
 
 const COPY_T: &str = "COPY t (id, body) FROM STDIN USING OPERATION_ID 'c3723-rej'";
 
-/// 関数の DDL を含む `guarded` の後は拒否のまま（確定済みカタログから権限を読むため）。
-// tracked: #4350
+/// 関数の DDL を含む `guarded` の後の拡張 `COPY FROM`（永続の宛先）は受理する（Issue #4350。関数の解決・EXECUTE の拒否集合を
+/// write txn から引く）。ROLLBACK で行は残らず、COMMIT で確定する。
 #[test]
-fn extended_copy_after_guarded_ddl_is_still_rejected() {
-    assert_rejected(
-        "guarded",
-        &["CREATE FUNCTION f3723() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$"],
-        &["CREATE ROLE rx", "DROP FUNCTION f3723"],
-        COPY_T,
-    );
+fn extended_copy_after_guarded_function_ddl_is_accepted() {
+    for commit in [false, true] {
+        let (core, _guard) = new_core(&format!("sql3723-fn-{commit}"));
+        let mut session = session_for("alice");
+        auto(&core, "alice", &mut session, CREATE_T);
+        auto(
+            &core,
+            "alice",
+            &mut session,
+            "CREATE FUNCTION f3723() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$",
+        );
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        for d in ["CREATE ROLE rx", "DROP FUNCTION f3723"] {
+            tx_ok(&core, &mut session, &mut txn, d);
+        }
+        ext_from(&core, &mut session, &mut txn, COPY_T, b"1\ta\n").expect("accepted");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            if commit { "COMMIT" } else { "ROLLBACK" },
+        );
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT id FROM t"),
+            Ok(usize::from(commit)),
+            "commit={commit}"
+        );
+    }
 }
 
 /// SCHEMA の削除・改名（`schema_reshaped`）の後は拒否のまま。空の SCHEMA を足しただけの Tx は Issue #3748 で受理に変わった

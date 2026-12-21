@@ -379,7 +379,6 @@ fn statements_after_creation_stay_closed() {
 fn blocked_prerequisites_keep_a_fixed_message() {
     const STMT: &str = "CREATE SCHEMA s CREATE TABLE c (id BIGINT PRIMARY KEY)";
     let blocked: &[&[&str]] = &[
-        &["CREATE FUNCTION f() RETURNS BIGINT LANGUAGE SQL AS 'SELECT 1'"],
         &["CREATE ROLE r"],
         &[CREATE_T, "ALTER TABLE t RENAME TO t2"],
         &["CREATE SCHEMA first"],
@@ -403,6 +402,28 @@ fn blocked_prerequisites_keep_a_fixed_message() {
         messages.iter().all(|m| m == &messages[0]),
         "fixed message: {messages:?}"
     );
+}
+
+/// `CREATE FUNCTION` の後の要素つき `CREATE SCHEMA` は受理する（Issue #4350）。
+#[test]
+fn schema_with_elements_is_accepted_after_create_function() {
+    let (core, _g) = new_core("sql3825-fn");
+    let mut s = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE FUNCTION f() RETURNS BIGINT LANGUAGE SQL AS 'SELECT 1'",
+    );
+    tx_ok(
+        &core,
+        &mut s,
+        &mut txn,
+        "CREATE SCHEMA s CREATE TABLE c (id BIGINT PRIMARY KEY)",
+    );
+    let _ = tx_as(&core, "alice", &mut s, &mut txn, "ROLLBACK");
 }
 
 #[test]

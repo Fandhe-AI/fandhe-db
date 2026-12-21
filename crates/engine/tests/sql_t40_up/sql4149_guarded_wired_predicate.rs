@@ -1,6 +1,6 @@
 //! guarded の後続文ゲートを「立っている印がすべて結線済み」の述語へ替えた後も、挙動が従来と同一であることの結合テスト
 //! （Issue #4149。SQL-80・SQL-40 のポインタ。設計記録: `docs/design/explicit-transaction.md`「#4149 の実装記録」）。
-//! 未結線の種別（結線済みの `Policy`・`Privilege`・`Role`・`Owner`・`Trigger` を除く）・混在・各入口で従来の固定文言の `0A000` になる。評価順
+//! 結線済みの種別（`Policy`・`Privilege`・`Role`・`Owner`・`Trigger`・`Function`）の混在・各入口で後続文を受理する。評価順
 //! （`42501` と `0A000`）・`ROLLBACK TO`・他テナントの有無での一致も固定する。権限だけの Tx の読み取りは Issue #4151 で受理に変わった。
 
 use engine::core::EngineCore;
@@ -89,18 +89,6 @@ fn ok<'a>(core: &'a EngineCore, s: &mut SessionState, t: &mut SessionTransaction
     }
 }
 
-/// `0A000` と固定文言（名前を含まない）を確かめ、全文を返す。
-fn assert_fixed(r: Result<(), SqlSurfaceError>, what: &str) -> String {
-    let e = r.expect_err(&format!("{what} must be rejected"));
-    assert_eq!(e.wire_code(), "0A000", "{what}");
-    let msg = e.to_string();
-    assert!(msg.contains(FIXED), "{what}: {msg}");
-    for banned in ["docs", "carol", "dave", "trg", "sa."] {
-        assert!(!msg.contains(banned), "{what}: {msg}");
-    }
-    msg
-}
-
 /// 種別ごとの代表の DDL（SCHEMA の USAGE だけの形と、結線済みの `Policy`・`Privilege`・`Role`・`Owner`・`Trigger` は受理側のため含めない）。
 const KIND_DDLS: &[&str] = &["DROP FUNCTION trg2"];
 
@@ -114,10 +102,9 @@ const FOLLOWERS: &[&str] = &[
     "COPY docs FROM STDIN",
 ];
 
-/// 未結線の種別（関数）を含む和は、後続文が従来と同じ固定文言の `0A000`。DDL・`SET`/`SHOW` は通る。
-// tracked: #4350
+/// 関数の削除を含む和は、後続文を受理する（Issue #4350）。DDL・`SET`/`SHOW` も通る。
 #[test]
-fn every_kind_and_mixture_keeps_the_fixed_rejection() {
+fn function_drop_and_mixtures_are_accepted() {
     let (core, _g) = world("sql4149_kinds", false);
     let mut sets: Vec<Vec<&str>> = KIND_DDLS.iter().map(|d| vec![*d]).collect();
     sets.push(vec![
@@ -133,10 +120,12 @@ fn every_kind_and_mixture_keeps_the_fixed_rejection() {
             for d in ddls {
                 ok(&core, &mut s, &mut t, d);
             }
-            assert_fixed(run(&core, &mut s, &mut t, f), &format!("{ddls:?} / {f}"));
-            if !f.starts_with("COPY") {
-                assert_eq!(t.status(), TransactionStatus::Failed, "{ddls:?} / {f}");
-            }
+            ok(&core, &mut s, &mut t, f);
+            assert_eq!(
+                t.status(),
+                TransactionStatus::InTransaction,
+                "{ddls:?} / {f}"
+            );
             let _ = run(&core, &mut s, &mut t, "ROLLBACK");
         }
         // 許可リストの形は従来どおり通る。
@@ -217,7 +206,7 @@ fn schema_usage_only_keeps_its_own_acceptance() {
 #[test]
 fn rollback_to_restores_the_set() {
     let (core, _g) = world("sql4149_rollback_to", false);
-    // (b) 前: Function（未結線）、後: Policy → 戻しても Function が残り拒否のまま。
+    // (b) 前: Function、後: Policy → 戻しても Function が残り、結線済みの和のまま通る。
     let mut s = bound(1, true);
     let mut t = core.new_session_transaction();
     ok(&core, &mut s, &mut t, "BEGIN");
@@ -230,7 +219,7 @@ fn rollback_to_restores_the_set() {
         "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
     );
     ok(&core, &mut s, &mut t, "ROLLBACK TO sp");
-    assert_fixed(run(&core, &mut s, &mut t, "SELECT a FROM docs"), "(b)");
+    ok(&core, &mut s, &mut t, "SELECT a FROM docs");
     let _ = run(&core, &mut s, &mut t, "ROLLBACK");
     // (c) 前: SchemaUsage、後: Privilege → 戻すと usage-only の受理形が再び通る。
     let mut s = bound(1, true);
@@ -305,7 +294,10 @@ fn responses_do_not_depend_on_other_tenants() {
                 let mut t = core.new_session_transaction();
                 ok(core, &mut s, &mut t, "BEGIN");
                 ok(core, &mut s, &mut t, d);
-                let m = assert_fixed(run(core, &mut s, &mut t, f), f);
+                let m = match run(core, &mut s, &mut t, f) {
+                    Ok(()) => "ok".to_string(),
+                    Err(e) => format!("{}: {e}", e.wire_code()),
+                };
                 out.push(format!("{m} [{:?}]", t.status()));
                 let _ = run(core, &mut s, &mut t, "ROLLBACK");
             }

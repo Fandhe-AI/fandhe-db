@@ -384,26 +384,16 @@ fn failed_precheck_returns_before_the_ddl_mark_and_rolls_back_to_savepoint() {
     ));
 }
 
-/// 残る拒否は固定文言の `0A000` で、名前を含まない。
-// tracked: #4350
+/// `CREATE FUNCTION` の後の列別名つき `CREATE VIEW` は受理する（Issue #4350）。
 #[test]
-fn remaining_rejections_are_fixed_messages() {
-    let forms = [
-        // 関数の後（#4350）
-        (
-            "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
-            "CREATE VIEW v (a, b) AS SELECT id, n FROM t",
-        ),
-    ];
-    for (i, (setup, form)) in forms.iter().enumerate() {
-        let (_c, _g, obs) = target(&format!("sql3750-rej{i}"), &[setup], form, false);
-        let Obs::Err(code, msg) = obs else {
-            panic!("{form} must be rejected")
-        };
-        assert_eq!(code, "0A000", "{form}");
-        assert!(msg.contains("not supported"), "{msg}");
-        assert!(!msg.contains("f1"), "{msg}");
-    }
+fn column_aliases_are_accepted_after_create_function() {
+    let (_c, _g, obs) = target(
+        "sql3750-fn",
+        &["CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$"],
+        "CREATE VIEW v (a, b) AS SELECT id, n FROM t",
+        false,
+    );
+    assert!(matches!(obs, Obs::Ok(_)), "must be accepted");
 }
 
 /// 3 テナント: 他テナントの行・同名の表の有無で alice の検査・作成の成否と文言が変わらない。未コミットの定義は

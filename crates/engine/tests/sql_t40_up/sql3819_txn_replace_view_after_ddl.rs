@@ -457,22 +457,26 @@ fn drop_then_replace_same_name() {
     ));
 }
 
-/// 残る拒否は固定文言の `0A000` で、名前を含まない。
-// tracked: #4350
+/// `CREATE FUNCTION` の後の `CREATE OR REPLACE VIEW` は受理する（Issue #4350）。
+#[test]
+fn replace_view_is_accepted_after_create_function() {
+    let (_c, _g, obs) = target(
+        "sql3819-fn",
+        &["CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$"],
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
+        false,
+    );
+    assert!(matches!(obs, Obs::Ok(_)), "must be accepted");
+}
+
+/// 置換済みのビューの 2 回目の置換は固定文言の `0A000` で、名前を含まない。
+// tracked: #3533
 #[test]
 fn remaining_rejections_are_fixed_messages() {
-    let forms: [(&[&str], &str); 2] = [
-        // 関数の後（#3533）
-        (
-            &["CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$"],
-            "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
-        ),
-        // 置換済みのビューの 2 回目（#3693）
-        (
-            &["CREATE OR REPLACE VIEW v AS SELECT id, n FROM t"],
-            "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
-        ),
-    ];
+    let forms: [(&[&str], &str); 1] = [(
+        &["CREATE OR REPLACE VIEW v AS SELECT id, n FROM t"],
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
+    )];
     for (i, (setups, form)) in forms.iter().enumerate() {
         let (_c, _g, obs) = target(&format!("sql3819-rej{i}"), setups, form, false);
         let Obs::Err(code, msg) = obs else {
@@ -480,7 +484,6 @@ fn remaining_rejections_are_fixed_messages() {
         };
         assert_eq!(code, "0A000", "{form}");
         assert!(msg.contains("not supported"), "{msg}");
-        assert!(!msg.contains("f1"), "{msg}");
     }
 }
 

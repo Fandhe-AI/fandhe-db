@@ -675,49 +675,46 @@ fn single_session_after_set_role_matches_the_committed_world_or_is_closed() {
     }
 }
 
-/// 関数 DDL と同居した `DROP COLUMN` の後は、同名の列を `ADD COLUMN` し直す DDL も後続文も固定文言の `0A000` で閉じる
-/// （ACL の読み取り元を write txn へ切り替えられないため。旧付与が新しい列に効く形を作らせない）。
-// tracked: #4350
-// 閉じた Tx の後続文の受理は #3533 で扱う。
+/// 関数 DDL と同居した `DROP COLUMN` の後は、同名の列の `ADD COLUMN` も `rb` の読み取りも、DDL を先に確定させた世界と
+/// 結果が一致する（ACL は write txn を読むため、旧付与が新しい列に効かない。Issue #4350）。
 #[test]
-fn function_ddl_with_drop_column_closes_the_re_add_and_the_reads() {
-    let w = World::new("fn-drop-add", &[], false);
-    let mut owner = owner_for("alice");
-    let mut subject = subject_for("alice");
-    let core = &w.stacked;
+fn function_ddl_with_drop_column_matches_the_committed_world() {
     let ddl = [
         "CREATE FUNCTION one() RETURNS BIGINT LANGUAGE sql AS $$ SELECT 1 $$",
         "ALTER TABLE t DROP COLUMN a",
     ];
-    // 1 本目の Tx: 同名の列の再追加（DDL）が閉じる。2 本目の Tx: `rb` の読み取りが閉じる（失敗で Tx が中断するため分ける）。
-    for follow in [fill(ADD, "t"), "SELECT a FROM t".to_string()] {
+    // 1 本目の Tx: 同名の列の再追加（DDL）。2 本目の Tx: `rb` の読み取り（失敗で Tx が中断するため分ける）。
+    for (n, follow) in [fill(ADD, "t"), "SELECT a FROM t".to_string()]
+        .into_iter()
+        .enumerate()
+    {
+        let w = World::new(&format!("fn-drop-add-{n}"), &[], false);
+        let mut owner = owner_for("alice");
+        let mut subject = subject_for("alice");
+        let core = &w.stacked;
         let mut t = core.new_session_transaction();
         step(core, "alice", &mut owner, &mut t, "BEGIN");
         for d in ddl {
             step(core, "alice", &mut owner, &mut t, d);
         }
-        let who = if follow.starts_with("SELECT") {
-            &mut subject
-        } else {
-            &mut owner
-        };
+        let reads = follow.starts_with("SELECT");
+        let who = if reads { &mut subject } else { &mut owner };
         let got = tag(&tx(core, "alice", who, &mut t, &follow));
-        if follow.starts_with("SELECT") {
-            // 読み取りは write txn の ACL で判定し、DDL を確定させた世界と同じ SQLSTATE（#4344）。
-            let mut oowner = owner_for("alice");
-            let mut ot = w.oracle.new_session_transaction();
-            step(&w.oracle, "alice", &mut oowner, &mut ot, "BEGIN");
-            for d in ddl {
-                step(&w.oracle, "alice", &mut oowner, &mut ot, d);
-            }
-            step(&w.oracle, "alice", &mut oowner, &mut ot, "COMMIT");
-            let mut ot = w.oracle.new_session_transaction();
-            let want = tag(&tx(&w.oracle, "alice", &mut subject, &mut ot, &follow));
-            assert!(got.starts_with("42501"), "{follow}: {got}");
-            assert_eq!(got, want, "{follow}");
-        } else {
-            assert!(got.starts_with("0A000"), "{follow}: {got}");
+        // DDL を確定させた世界（オラクル）で同じ後続文を流す。
+        let mut oowner = owner_for("alice");
+        let mut ot = w.oracle.new_session_transaction();
+        step(&w.oracle, "alice", &mut oowner, &mut ot, "BEGIN");
+        for d in ddl {
+            step(&w.oracle, "alice", &mut oowner, &mut ot, d);
         }
+        step(&w.oracle, "alice", &mut oowner, &mut ot, "COMMIT");
+        let mut ot = w.oracle.new_session_transaction();
+        let owho = if reads { &mut subject } else { &mut oowner };
+        let want = tag(&tx(&w.oracle, "alice", owho, &mut ot, &follow));
+        if reads {
+            assert!(got.starts_with("42501"), "{follow}: {got}");
+        }
+        assert_eq!(got, want, "{follow}");
         let _ = tx(core, "alice", &mut owner, &mut t, "ROLLBACK");
     }
 }

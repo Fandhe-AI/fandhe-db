@@ -56,17 +56,6 @@ fn tx_ok<'e>(
         .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
 }
 
-fn tx_err<'e>(
-    core: &'e EngineCore,
-    tenant: &str,
-    s: &mut SessionState,
-    txn: &mut SessionTransaction<'e>,
-    sql: &str,
-) -> SqlSurfaceError {
-    core.execute_sql_in_txn(&ctx(tenant), s, txn, sql)
-        .expect_err(sql)
-}
-
 /// 本番と同じ解析経路で `CREATE [OR REPLACE] VIEW` を `ValidatedCreateView` にする。
 fn view_stmt(core: &EngineCore, sql: &str) -> ValidatedCreateView {
     match core
@@ -367,12 +356,11 @@ fn both_sources_agree_when_no_ddl_was_stacked() {
     }
 }
 
-/// DDL の後の列別名つき・CHECK OPTION つき `CREATE VIEW` と `CREATE OR REPLACE VIEW` は、`CREATE SEQUENCE` の後なら
-/// 共有 write txn の上の事前検査で受理する（Issue #3750・#3819）。`CREATE FUNCTION`（`has_function_ddl`）の後は
-/// 固定文言の `0A000`（名前を含まない）。拒否した Tx は ROLLBACK で痕跡を残さない。
-// tracked: #4350
+/// DDL の後の列別名つき・CHECK OPTION つき `CREATE VIEW` と `CREATE OR REPLACE VIEW` は、`CREATE SEQUENCE` の後でも
+/// `CREATE FUNCTION` の後でも共有 write txn の上の事前検査で受理する（Issue #3750・#3819・#4350）。
+/// ROLLBACK で痕跡を残さない。
 #[test]
-fn forms_after_ddl_are_accepted_or_rejected_with_a_fixed_message() {
+fn forms_after_ddl_are_accepted() {
     let (core, _g) = new_core("view-src-rejection-pin");
     auto(&core, "alice", CREATE_T);
     auto(&core, "alice", "CREATE VIEW v AS SELECT id, n FROM t");
@@ -381,42 +369,19 @@ fn forms_after_ddl_are_accepted_or_rejected_with_a_fixed_message() {
         "CREATE VIEW v2 AS SELECT id, n FROM t WHERE n > 0 WITH CHECK OPTION",
         "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
     ];
-    for form in accepted {
-        let mut s = ddl_session();
-        let mut txn = core.new_session_transaction();
-        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-        tx_ok(&core, "alice", &mut s, &mut txn, "CREATE SEQUENCE zz");
-        tx_ok(&core, "alice", &mut s, &mut txn, form);
-        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-    }
-    let rejected = [
-        (
-            "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
-            "CREATE VIEW v2 (a, b) AS SELECT id, n FROM t",
-        ),
-        (
-            "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
-            "CREATE VIEW v2 AS SELECT id, n FROM t WHERE n > 0 WITH CHECK OPTION",
-        ),
-        (
-            "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
-            "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
-        ),
+    let setups = [
+        "CREATE SEQUENCE zz",
+        "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
     ];
-    for (setup, form) in rejected {
-        let mut s = ddl_session();
-        let mut txn = core.new_session_transaction();
-        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-        tx_ok(&core, "alice", &mut s, &mut txn, setup);
-        let e = tx_err(&core, "alice", &mut s, &mut txn, form);
-        assert_eq!(e.wire_code(), "0A000", "{setup} / {form}");
-        // 対象の名前を文言に含めない。
-        let m = e.to_string();
-        assert!(
-            !m.contains("v2") && !m.contains("zz") && !m.contains("f1"),
-            "{m}"
-        );
-        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    for setup in setups {
+        for form in accepted {
+            let mut s = ddl_session();
+            let mut txn = core.new_session_transaction();
+            tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+            tx_ok(&core, "alice", &mut s, &mut txn, setup);
+            tx_ok(&core, "alice", &mut s, &mut txn, form);
+            tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        }
     }
     // ROLLBACK で何も残らない。
     let mut s = ddl_session();

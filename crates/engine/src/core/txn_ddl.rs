@@ -616,11 +616,8 @@ pub(super) fn check_post_ddl_describe(
     let is_copy = matches!(parsed.peel_session_route(), ParsedSql::Copy(_));
     // SCHEMA 配下の表を DROP した Tx、または SCHEMA 配下へ表・型を作った Tx の Describe は、Execute と同じ判定を通す
     // （拒否する形の列を公告しない）。
-    // 関数 DDL と ACL の印（作り直し・改名）が同居する Tx は、Describe も旧 ACL で列を公告しないよう同じ判定で閉じる。
     if txn.has_ddl()
-        && (txn.ddl_schema_relations_dropped()
-            || txn.ddl_schema_added_then_populated()
-            || acl_writer_marks_with_function_ddl(txn))
+        && (txn.ddl_schema_relations_dropped() || txn.ddl_schema_added_then_populated())
     {
         if is_copy {
             check_post_ddl_copy(txn, copy_is_persistent(parsed))?;
@@ -801,6 +798,7 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
 /// ACL 系の 3 種別は [`ACL_CATALOG_KINDS`] から導く（受理と読み取り元をずらさないため）。
 const WIRED_GUARDED_KINDS: GuardedMarks = GuardedMarks::of(GuardedKind::Policy)
     .with(GuardedKind::Trigger)
+    .with(GuardedKind::Function)
     .with(GuardedKind::SchemaUsage)
     .union(ACL_CATALOG_KINDS);
 
@@ -979,24 +977,6 @@ pub(super) fn check_post_ddl_statement(
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
     // 一時カタログ・`search_path` の振り分けの包みは中身で判定する（包んだままだと許可対象の文も拒否される）。
     let parsed = parsed.peel_session_route();
-    // 関数の DDL と作り直しが同居する Tx は、後続文を固定文言の `0A000` で閉じる
-    // （`renamed_acl_writer` は関数 DDL と同居すると `None` を返し、確定済みカタログの旧 ACL・旧所有者が新しい
-    // オブジェクトへ効くため。P0・fail-closed）。Tx 制御とセッション変数の `SET`/`SHOW` だけ許す。
-    if acl_writer_marks_with_function_ddl(txn) {
-        let allowed = match parsed {
-            ParsedSql::Transaction(_)
-            | ParsedSql::SetTransaction(_)
-            | ParsedSql::SetConstraints(_) => true,
-            ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
-            _ => false,
-        };
-        if !allowed {
-            return Err(SqlSurfaceError::transaction_feature_not_supported(
-                POST_DDL_COPY_UNSUPPORTED,
-            ));
-        }
-        return Ok(());
-    }
     // SQL-80・Issue #3316: 権限・ポリシー・ロール・トリガ・関数削除の DDL を積んだ Tx は、権限ゲート・ポリシー
     // 適用・トリガの発火・関数の解決が確定済みカタログを読むため、古い判定で後続文を通さない（fail-closed）。
     // DDL・Tx 制御・セッション変数の `SET`/`SHOW` だけを許す。文言は文の種類だけで、名前・存在を含めない。
@@ -1285,11 +1265,6 @@ pub(super) fn check_post_ddl_copy(
     if !txn.has_ddl() {
         return Ok(());
     }
-    if acl_writer_marks_with_function_ddl(txn) {
-        return Err(SqlSurfaceError::transaction_feature_not_supported(
-            POST_DDL_COPY_UNSUPPORTED,
-        ));
-    }
     if !guarded_marks_all_wired(txn) {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -1325,14 +1300,6 @@ fn acl_writer_marks(txn: &SessionTransaction<'_>) -> bool {
     txn.ddl_acl_writer_marks()
 }
 
-/// 関数の DDL と [`acl_writer_marks`] が同居する Tx か。`renamed_acl_writer` はこの組を `None`（確定済みカタログの
-/// ACL）にし、旧オブジェクト・旧列の ACL・所有者が同名の新オブジェクト・新列へ効くため、後続文・Describe はここで閉じる
-/// （[`check_post_ddl_statement`]・[`check_post_ddl_copy`]・[`check_post_ddl_describe`]）。`has_function_ddl` は
-/// `ROLLBACK TO` で戻らないため、取り消した関数 DDL の後も閉じたまま（安全側）。
-fn acl_writer_marks_with_function_ddl(txn: &SessionTransaction<'_>) -> bool {
-    txn.has_function_ddl() && acl_writer_marks(txn)
-}
-
 /// 結線済みの `RENAME TO` を積んだ Tx で、権限ゲートの ACL の読み取り元にする共有 write txn（Issue #3782）。
 /// ACL は名前がキーで、改名は write txn 上で ACL・所有者を新名へ付け替える。確定済みカタログを引くと新名の ACL が無く、
 /// 古い名前の ACL が別の表へ残るため、判定は write txn で行う。権限・ポリシー・関数の DDL（`guarded`・関数 DDL）、
@@ -1344,7 +1311,6 @@ pub(super) fn renamed_acl_writer<'t>(
         && acl_writer_marks(txn)
         && !txn.ddl_removed()
         && guarded_marks_all_wired(txn)
-        && !txn.has_function_ddl()
         && !txn.ddl_schema_changed()
         && !txn.ddl_schema_relations_dropped();
     if wired {
@@ -3204,7 +3170,7 @@ mod wired_predicate_tests {
         GuardedKind::Function,
     ];
 
-    /// 結線済みの集合は `{SchemaUsage, Policy, Privilege, Role, Owner, Trigger}`。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
+    /// 結線済みの集合は `{SchemaUsage, Policy, Privilege, Role, Owner, Trigger, Function}`。種別を足す変更は、この固定と和を見る読み手の監査表を意図して見直す。
     #[test]
     fn wired_set_is_usage_policy_acl_catalog_and_trigger() {
         assert_eq!(
@@ -3215,6 +3181,7 @@ mod wired_predicate_tests {
                 .with(GuardedKind::Role)
                 .with(GuardedKind::Owner)
                 .with(GuardedKind::Trigger)
+                .with(GuardedKind::Function)
         );
     }
 
@@ -3253,11 +3220,13 @@ mod wired_predicate_tests {
                 let acl = kinds.iter().any(|k| ACL_CATALOG_KINDS.contains(*k));
                 let wired = kinds.iter().all(|k| WIRED_GUARDED_KINDS.contains(*k));
                 let ctx = format!("dirty={dirty} {kinds:?}");
-                // 関数の印を含まず、関係の DDL との同居（`dirty`）を許す混在はすべて開く。
+                // 結線済みの種別だけで、関係の DDL との同居（`dirty`）を許す混在はすべて開く。
                 assert_eq!(guarded_follower_forms_open(&txn), wired, "{ctx}");
                 for persistent in [false, true] {
                     if wired {
-                        let want = !(acl || has(GuardedKind::Trigger)) || persistent;
+                        let want =
+                            !(acl || has(GuardedKind::Trigger) || has(GuardedKind::Function))
+                                || persistent;
                         let got = txn
                             .guarded_wiring()
                             .is_some_and(|w| !w.copy_persistent_only() || persistent);
@@ -3295,10 +3264,10 @@ mod wired_predicate_tests {
         assert!(!removed.guarded_marks_open());
         let mut function = fresh();
         function.mark_ddl_guarded(GuardedKind::Function);
-        assert!(!function.guarded_marks_open());
+        assert!(function.guarded_marks_open());
     }
 
-    /// 全 128 集合で、述語は「印が `{SchemaUsage, Policy, Privilege, Role, Owner, Trigger}` の部分集合」と一致する。
+    /// 全 128 集合で、述語は「印が `{SchemaUsage, Policy, Privilege, Role, Owner, Trigger, Function}` の部分集合」と一致する。
     #[test]
     fn predicate_is_subset_of_wired_kinds_for_every_set() {
         let path = unique_db_path("wired-predicate");
@@ -3317,6 +3286,7 @@ mod wired_predicate_tests {
             GuardedKind::Role,
             GuardedKind::Owner,
             GuardedKind::Trigger,
+            GuardedKind::Function,
         ]
         .into_iter()
         .fold(0u8, |acc, k| acc | (1u8 << bit_of(k)));

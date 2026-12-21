@@ -176,7 +176,7 @@ blob の断片・tenant_id・本体の原文はエラー文言へ出さない。
   全セッションが開始時にロードするため）。`CREATE`／`DROP FUNCTION`・`DROP SCHEMA ... CASCADE` の commit 成功後に
   進める。読み取り側は世代を先に読んでから一覧するため、競合しても次の確認で必ずリロードされる。
   `BEGIN` 時のセッション複製が `ROLLBACK` で古い世代へ戻っても、次のメッセージで再びリロードされるだけで害はない。
-  （改訂: 明示 Tx の関数 DDL の後の refresh は `explicit-transaction.md`「#4348 の設計記録」に従い、Tx 中は確定済みカタログも世代も読まない。複製は Tx の前に取った実在の世代しか持たず、害がない点は変わらない）
+  （改訂: 明示 Tx の関数 DDL の後の refresh は `explicit-transaction.md`「#4348 の設計記録」に従い、Tx 中は確定済みカタログも世代も読まない。engine は #4350 で実装済みで、束縛は出所 `Committed { generation }`・`Txn`・`Stale` の型になった。複製は Tx の前に取った実在の世代しか持たず、害がない点は変わらない）
 - 適用範囲: ロードを結線するのは pg wire のハンドシェイクだけ。HTTP（NoSQL）表層はリクエストごとに
   `SessionState::default()` を作るため変えない。
 
