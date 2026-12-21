@@ -367,9 +367,9 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog/function.rs", 1472),
     // `sql/udf_load.rs` の 1 件は `#[cfg(test)]` 内で壊れた定義 blob を直接書くテスト補助
     // （関数カタログ表だけを書き、世代の対象外）。
-    ("sql/udf_load.rs", 401),
+    ("sql/udf_load.rs", 402),
     // 同上（#2798 で追加した未知バージョン blob を直接書く単体テスト補助。関数カタログ表だけを書く）。
-    ("sql/udf_load.rs", 643),
+    ("sql/udf_load.rs", 644),
     // Issue #1920: 上の `#[cfg(test)]` 内のテスト補助（多重定義・SCHEMA 接頭辞削除の状態を直接作る）。
     ("catalog/function.rs", 2195),
     ("catalog/function.rs", 2407),

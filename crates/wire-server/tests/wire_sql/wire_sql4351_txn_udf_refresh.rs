@@ -270,14 +270,15 @@ fn uncommitted_functions_are_invisible_and_responses_do_not_depend_on_other_tena
         }
         let mut a = connect(addr, "alice");
         let mut a2 = connect(addr, "alice2");
-        let mut trace = Vec::new();
-        trace.push(q(&mut a, "BEGIN"));
-        trace.push(q(&mut a, "CREATE FUNCTION u(x) AS x + 7"));
-        trace.push(q(&mut a, "DROP FUNCTION f"));
-        trace.push(q(&mut a, "SAVEPOINT p"));
-        trace.push(q(&mut a, CALL_F));
-        trace.push(q(&mut a, "ROLLBACK TO p"));
-        trace.push(q(&mut a, CALL_U));
+        let mut trace = vec![
+            q(&mut a, "BEGIN"),
+            q(&mut a, "CREATE FUNCTION u(x) AS x + 7"),
+            q(&mut a, "DROP FUNCTION f"),
+            q(&mut a, "SAVEPOINT p"),
+            q(&mut a, CALL_F),
+            q(&mut a, "ROLLBACK TO p"),
+            q(&mut a, CALL_U),
+        ];
         // 他セッション・他テナントから未確定の u は見えない（自分の u か 42883）。
         let a2_u = q(&mut a2, CALL_U);
         assert_eq!(a2_u.err.as_deref(), Some("42883"));
