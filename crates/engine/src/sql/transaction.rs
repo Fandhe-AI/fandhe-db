@@ -3551,6 +3551,18 @@ impl<'e> SessionTransaction<'e> {
         crate::sql::cursor::close_abandoned_cursor(txn_registry, &mut self.held_cursors, id)
     }
 
+    /// 識別子 `id` の個体を hold を問わず、Tx 登録簿と held 登録簿の両方から閉じる。
+    /// 応答を届けられなかった取得、または失敗中の Tx で保持行を未送信のまま捨てた portal の個体に使う
+    /// （`ROLLBACK TO` で Tx が続いても、位置だけが進んだ個体を残さない）。`ROLLBACK`／`ROLLBACK TO` でも戻らない。
+    /// 不在の `id` は何もしない。
+    pub fn close_cursor_by_id(&mut self, id: u64) -> bool {
+        let txn_registry = match &mut self.state {
+            TxnState::Active(a) | TxnState::FailedRecoverable(a) => Some(&mut a.cursors),
+            _ => None,
+        };
+        crate::sql::cursor::close_cursor_by_id(txn_registry, &mut self.held_cursors, id)
+    }
+
     /// 識別子 `id` の `WITH HOLD` の個体に、中断 portal の未送信行の印を付け外しする（`true` の間、
     /// 別の取得は `55000`）。両登録簿を引き、`WITHOUT HOLD`・不在の `id` は何もしない。
     pub fn set_cursor_rows_pending(&mut self, id: u64, pending: bool) {

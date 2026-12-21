@@ -1406,6 +1406,22 @@ impl CursorRegistry {
         }
         true
     }
+
+    /// 識別子 `id` の個体を hold を問わず閉じる。閉じたら `true`、不在は `false`（同名の別個体は巻き込まない）。
+    pub(crate) fn close_by_id(&mut self, id: u64) -> bool {
+        let Some(name) = self
+            .cursors
+            .iter()
+            .find(|(_, c)| c.id == id)
+            .map(|(n, _)| n.clone())
+        else {
+            return false;
+        };
+        if let Some(removed) = self.cursors.remove(&name) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+        true
+    }
 }
 
 /// 送出されずに捨てられた中断 portal が束縛していた `WITH HOLD` の個体を閉じる（ADR D2・D6）。
@@ -1419,6 +1435,17 @@ pub(crate) fn close_abandoned_cursor(
 ) -> bool {
     let in_txn = txn.is_some_and(|t| t.close_held_by_id(id));
     let in_held = held.close_held_by_id(id);
+    in_txn || in_held
+}
+
+/// 識別子 `id` の個体を hold を問わず、Tx 登録簿と held 登録簿の両方から閉じる。どちらかで閉じれば `true`。
+pub(crate) fn close_cursor_by_id(
+    txn: Option<&mut CursorRegistry>,
+    held: &mut CursorRegistry,
+    id: u64,
+) -> bool {
+    let in_txn = txn.is_some_and(|t| t.close_by_id(id));
+    let in_held = held.close_by_id(id);
     in_txn || in_held
 }
 
@@ -2319,6 +2346,32 @@ mod tests {
         assert!(tx.cursor_id("w").is_some());
         assert!(held.cursor_id("w").is_none());
         assert!(!tx.close_held_by_id(u64::MAX));
+    }
+
+    #[test]
+    fn close_by_id_closes_without_hold_and_releases_bytes() {
+        let mut tx = CursorRegistry::new();
+        tx.declare("w".into(), rows_result(2), CursorScroll::NoScroll)
+            .unwrap();
+        let id = tx.cursor_id("w").unwrap();
+        assert!(tx.total_bytes > 0);
+        assert!(tx.close_by_id(id));
+        assert_eq!(tx.fwd("w", 1).unwrap_err().wire_code(), "34000");
+        assert_eq!(tx.total_bytes, 0);
+        assert!(!tx.close_by_id(id));
+    }
+
+    #[test]
+    fn close_by_id_does_not_touch_same_name_other_instance() {
+        let mut tx = CursorRegistry::new();
+        tx.declare("w".into(), rows_result(2), CursorScroll::NoScroll)
+            .unwrap();
+        let old_id = tx.cursor_id("w").unwrap();
+        tx.close("w").unwrap();
+        tx.declare("w".into(), rows_result(2), CursorScroll::NoScroll)
+            .unwrap();
+        assert!(!tx.close_by_id(old_id));
+        assert_eq!(tx.fwd("w", 1).unwrap().rows.len(), 1);
     }
 
     #[test]

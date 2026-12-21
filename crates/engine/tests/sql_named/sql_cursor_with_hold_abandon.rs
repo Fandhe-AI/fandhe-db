@@ -138,6 +138,24 @@ fn without_hold_is_not_closed_by_id() {
 }
 
 #[test]
+fn close_cursor_by_id_closes_without_hold_and_survives_rollback_to() {
+    let (engine, path) = new_core();
+    let _cleanup = CleanupGuard(path);
+    let mut c = held_conn(&engine);
+    c.ok("BEGIN");
+    c.ok(&format!("DECLARE w CURSOR WITHOUT HOLD FOR {SELECT_ALL}"));
+    c.ok("SAVEPOINT s");
+    let id = c.txn.cursor_id("w").unwrap();
+    c.txn.fail();
+    assert_eq!(c.txn.status(), TransactionStatus::Failed);
+    assert!(c.txn.close_cursor_by_id(id));
+    c.ok("ROLLBACK TO s");
+    assert_eq!(c.code("FETCH 1 FROM w"), "34000");
+    assert!(!c.txn.close_cursor_by_id(id));
+    c.ok("ROLLBACK");
+}
+
+#[test]
 fn close_in_failed_txn_reaches_held_registry_and_survives_rollback() {
     let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);

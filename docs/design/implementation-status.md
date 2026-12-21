@@ -4438,3 +4438,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `(表, テナント)` ごとの可視性の版（状態・ポリシー）を新設し、指紋へ含めた（`ENABLE`／`DISABLE` の往復・同じ定義の `DROP`／`CREATE POLICY`・`USING` を変えて戻す操作が `55000`）。所有者の INHERIT 閉包を `inherits_owner` として指紋へ足した（ロールを外すと `55000`）。`decide` へは所有者を渡さないまま。
 - テスト: `sql/cursor_recheck/tests.rs`・`catalog/visibility_revision/tests.rs`・`tests/sql_named/sql_cursor_with_hold_recheck_sql.rs`。
 - 対象外: `BYPASSRLS` の読み取り判定への結線（付与不可。#4402 の注記に従う）、`relation_grants_in_txn` を新しい型へ寄せる整理。
+
+## Issue #4504: 中断 portal の再開・失敗からの復帰で行を飛ばさない（WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。方式は `sql-cursor-with-hold.md` D6 と「実装記録（#4504）」。
+- 変更: `SessionTransaction::close_cursor_by_id`（hold を問わない閉鎖）を新設。wire の `close_moved`・`Failed` の Tx の保持行の破棄・再開の失敗（`abandon_resumed_portal`）が使う。
+- テスト: `wire15_cursor_portal_binding.rs`（2 件）・`sql_cursor_with_hold_abandon.rs`・`cursor.rs`・`extended_query.rs` の単体。
+- 対象外: 簡易クエリ `close_moved_cursor` の同じ形、PG17 の実測（受け皿は #3339）。

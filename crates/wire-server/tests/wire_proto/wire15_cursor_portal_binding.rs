@@ -595,6 +595,108 @@ fn fetch_response_overflow_fails_transaction_instead_of_skipping_rows() {
     read_ready_for_query(&mut stream);
 }
 
+/// `FETCH` の応答が上限超過で失敗した後、savepoint へ戻っても飛ばした位置からは返さない（Issue #4504）。
+/// 位置を進めた個体は `WITHOUT HOLD` でも閉じ、以後は `34000`。
+#[test]
+fn fetch_response_overflow_then_rollback_to_does_not_skip_rows() {
+    const ROW_BODY_LEN: usize = 1_000_000;
+    const ROW_COUNT: u64 = 11;
+
+    let (core, _guard) = new_core_with_documents_table();
+    let big_body = "x".repeat(ROW_BODY_LEN);
+    for id in 1..=ROW_COUNT {
+        let sql = format!(
+            "INSERT INTO documents (id, embedding, body) VALUES ({id}, '[0.1,0.2,0.3]', '{big_body}') USING OPERATION_ID 'seed-big-{id}'"
+        );
+        let mut session = engine::sql::mode::SessionState::default();
+        core.execute_sql_in_session(&owner_ctx(), &mut session, &sql)
+            .expect("seed big-body insert succeeds");
+    }
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE c CURSOR FOR SELECT id, body FROM documents LIMIT 11",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "SAVEPOINT s", "SAVEPOINT");
+
+    parse_and_bind(
+        &mut stream,
+        "sfill",
+        "pfill",
+        "SELECT id, body FROM documents LIMIT 11",
+    );
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("pfill", 1));
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'D', "expected DataRow for the filler portal");
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b's', "expected PortalSuspended for the filler portal");
+
+    // 残り 8 行（約 8 MB）を保持すると合計が上限を超え、1 行も送らずに失敗する。位置は 9 まで進む。
+    parse_and_bind(&mut stream, "sf", "pf", "FETCH 9 FROM c");
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("pf", 1));
+    assert_eq!(read_error_sqlstate(&mut stream), "54000");
+    sync_and_expect_status(&mut stream, b'E');
+
+    simple_ok(&mut stream, "ROLLBACK TO s", "ROLLBACK");
+    send_simple_query(&mut stream, "FETCH 1 FROM c");
+    assert_eq!(
+        read_error_sqlstate(&mut stream),
+        "34000",
+        "the cursor moved by the failed FETCH must not be reused"
+    );
+    read_ready_for_query(&mut stream);
+    simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+}
+
+/// 中断した `FETCH` portal の保持行を、別メッセージの失敗（`ROLLBACK TO` で続く Tx）で未送信のまま
+/// 捨てた後は、`ROLLBACK TO` しても飛ばした位置から返さない（Issue #4504）。
+#[test]
+fn suspended_fetch_portal_dropped_by_recoverable_failure_does_not_skip_rows() {
+    let (core, _guard) = new_core_with_documents_table();
+    seed_rows(&core, 6);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE c CURSOR FOR SELECT id FROM documents ORDER BY id LIMIT 6",
+        "DECLARE CURSOR",
+    );
+    simple_ok(&mut stream, "SAVEPOINT s", "SAVEPOINT");
+
+    parse_and_bind(&mut stream, "sf", "pf", "FETCH 4 FROM c");
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("pf", 2));
+    for _ in 0..2 {
+        let (kind, _) = read_message(&mut stream);
+        assert_eq!(kind, b'D', "expected DataRow");
+    }
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b's', "expected PortalSuspended");
+    sync_and_expect_status(&mut stream, b'T');
+
+    // 別メッセージの失敗（構文エラーの Parse）で Tx は復帰可能な失敗になり、Sync が portal を捨てる。
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("sx", "SELEC 1", 0));
+    assert_eq!(read_error_sqlstate(&mut stream), "42601");
+    sync_and_expect_status(&mut stream, b'E');
+
+    simple_ok(&mut stream, "ROLLBACK TO s", "ROLLBACK");
+    send_simple_query(&mut stream, "FETCH 1 FROM c");
+    assert_eq!(
+        read_error_sqlstate(&mut stream),
+        "34000",
+        "rows dropped unsent must not be skipped silently"
+    );
+    read_ready_for_query(&mut stream);
+    simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+}
+
 // --- Sync を越えて保持された FETCH portal（WIRE-11・Issue #1174） ---
 
 /// 明示トランザクション中は、中断保持中の `FETCH` portal が Sync を越えて
