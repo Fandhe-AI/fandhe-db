@@ -4459,3 +4459,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更（BREAKING）: `catalog::ReferentialAction::Restrict` を追加（`modifies_rows`・`ForeignKeyDef::restricts`）。カタログ v17 を新設（RESTRICT または `DEFERRABLE INITIALLY IMMEDIATE` の FK を持つ表。`rowmode:legacy`・`gens:0` を許す）。親側の検査は `FkCheckMode::includes_parent_side` で RESTRICT の側を常に文単位にした。旧版（v9・v11・v12〜v16）の `deferrable` の `noaction` は `Restrict` として読む（fail-closed）。論理ダンプは `RESTRICT` を描画する。
 - テスト: `catalog/restrict_catalog_tests.rs`・`catalog/rowid_gate_tests.rs`（v17 の読み取りゲート）・`ddl_export/tests.rs`・`tests/sql_t40_up/sql4242_restrict.rs`（`42601` の固定を受理側へ書き換え、簡易・拡張の両方で動作を固定）・`tests/table_rls/table17_foreign_key.rs`・`table50_generated_column_create.rs`。
 - 対象外: `RESTRICT` を行の操作の時点で検査すること（文末の事後検証のまま。D17）、`pg_constraint.confdeltype`／`confupdtype`（未実装）、NoSQL での遅延属性の露出。spec 側（TABLE-20・TABLE-21・TASK-354）の期待欄の改訂は spec リポの課題。
+
+## Issue #4348: Tx 対応の UDF refresh の設計を記録（SQL-80・SQL-66・SQL-40 のポインタ。親 #3533）
+
+- 設計だけの変更。コード・テスト・依存・`unsafe`・公開 API・CI の変更なし。
+- 記録先: `explicit-transaction.md`「#4348 の設計記録」（Tx 中は write txn から読み直し、確定済みカタログも世代も読まない。出所の型・`ROLLBACK`／`ROLLBACK TO` の扱い・`DROP FUNCTION ... CASCADE` の Trigger の印・テストの観点）。`udf-catalog.md` の世代の項に改訂注記を足した。
+- 実装の受け皿: engine は #4350、wire-server は #4351。
