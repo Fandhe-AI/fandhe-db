@@ -5871,7 +5871,7 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 
 | 形 | 扱い | 理由 |
 | -- | ---- | ---- |
-| `SET ROLE`・`RESET ROLE` | 未対応（#3533 の残件。#4155 で意図的な拒否から改めた） | 解決・認可が確定済みカタログを自前で読む。未 commit のメンバーシップから切り替える意味論を定義せず、剥奪の後に古いメンバーシップで切り替える fail-open を避ける |
+| `SET ROLE`・`RESET ROLE` | 未対応（#3533 の残件。#4155 で意図的な拒否から改めた） | 解決・認可が確定済みカタログを自前で読む。未 commit のメンバーシップから切り替える意味論を定義せず、剥奪の後に古いメンバーシップで切り替える fail-open を避ける（改訂: #4352 で両案と PG17 の実測を記録した。決定は #4353、実装は #4354。「#4352 の設計案」参照） |
 | ビュー経由の書き込み・INSTEAD OF・DO・ルーチン本体 | 意図的な拒否 | #4152 と同じ理由（独自の read txn・確定済みの解決器を読む） |
 | 結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路と、範囲外の混在 | `tracked: #4155` | 兄弟 #4150〜#4152 と同じ受け皿 |
 | `DROP FUNCTION` の後の全後続文（Function） | 閉じたまま（`tracked: #3713`） | 下記 |
@@ -6026,7 +6026,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | -- | ---- |
 | 結線済みの種別だけの Tx での列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路・UDF 呼び出し） | 読み取り元（解決器・ACL・ポリシー・トリガ定義）を write txn にそろえる結線が無い。確定済みカタログで判定する fail-open を避けるため閉じている。後続: 結合 DML・`MERGE`・データ変更 CTE は #4346、CTAS・SEQUENCE 関数・UDF 呼び出しは #4347 で受理済み（残るのはカーソル・一時表の経路） |
 | 種別の混在（ロール・ポリシー・権限・トリガの組）と、それらと表・SCHEMA・`dropped`・`removed`・改名の DDL の混在 | 許可リスト（`policy_marks_allow`・`acl_catalog_marks_allow_in`・`trigger_marks_allow_in`）と読み取り元の述語（`ddl_acl_writer_wired`・`ddl_trigger_only`・`ddl_acl_catalog_only`）が単一種別の前提で、和では成り立たない |
-| DDL の後の `SET ROLE`・`RESET ROLE` | 未 commit のメンバーシップから切り替える意味論が未定義。#3533 の残件（「#4154 の実装記録」「#3818 の実装記録」も同じ扱い） |
+| DDL の後の `SET ROLE`・`RESET ROLE` | 未 commit のメンバーシップから切り替える意味論が未定義。#3533 の残件（「#4154 の実装記録」「#3818 の実装記録」も同じ扱い）（改訂: #4352 で両案と PG17 の実測を記録した。決定は #4353、実装は #4354。「#4352 の設計案」参照） |
 | ACL の対象の主体の拡張クエリ | ACL 判定の write txn 対応が前提。#3533 の残件（「#3818 の実装記録」） |
 
 ### 意図的な拒否
@@ -6090,7 +6090,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 | 関数の DDL の後（`DROP FUNCTION`・`CREATE FUNCTION`）の全後続文 | 未対応（#3533 の F3） | 下の「関数の DDL の後」 |
 | 結線済みの種別だけの Tx での列挙外の形（結合 DML・`MERGE`・データ変更 CTE・CTAS・SEQUENCE 関数・カーソル・一時表の経路・UDF 呼び出し） | 未対応 | 読み取り元を write txn にそろえる結線が無い |
 | 種別の混在（ロール・ポリシー・権限・トリガの組。ACL 系 3 種別の部分集合を除く）と、表・SCHEMA・`dropped`・`removed`・改名の DDL との混在 | 未対応 | 許可リストと読み取り元の述語が単一種別（ACL 系は 3 種別の部分集合）の前提 |
-| DDL の後の `SET ROLE`・`RESET ROLE` | 未対応 | 未 commit のメンバーシップから切り替える意味論が未定義 |
+| DDL の後の `SET ROLE`・`RESET ROLE` | 未対応 | 未 commit のメンバーシップから切り替える意味論が未定義（改訂: #4352 で両案と PG17 の実測を記録した。決定は #4353、実装は #4354。「#4352 の設計案」参照） |
 | ACL の対象の主体の拡張クエリ | 未対応 | ACL 判定の write txn 対応が前提 |
 | `CREATE POLICY ... TO <名前付きロール>` | 対応済み（#4371） | autocommit と同じ解決・適用。ロールの印と混ざった Tx の後続文は従来どおり固定文言の `0A000` |
 | ビュー経由の書き込み・INSTEAD OF・DO・ルーチン本体 | 意図的な拒否 | 「#4152 の実装記録」 |
@@ -7165,3 +7165,92 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 ### 対象外
 
 - なし。
+
+## #4352 の設計案（DDL の後の `SET ROLE`・`RESET ROLE`。SQL-80・SQL-39・SQL-40 のポインタ。親 #3533 の F3）
+
+設計案と PostgreSQL 17 の実測だけを記録する。コード・テスト・`tracked:` の注記は変えない。受理か意図的な拒否かの決定は #4353、結線または拒否の固定は #4354。本節はどちらにも決めない。
+
+### 現状と閉じている箇所
+
+- 明示 Tx で DDL（表・ロール・メンバーシップの `GRANT`/`REVOKE` など）を積んだ後の `SET ROLE`・`RESET ROLE` は、簡易クエリで固定文言の `0A000` になり Tx は `Failed`（後続は `25P02`）。表だけの DDL の後も、guarded の DDL の後も同じ。`sql4154_acl_catalog_followers` の `set_role_stays_closed_after_role_and_owner_ddl` が `REVOKE`・`ALTER TABLE ... OWNER TO`・`CREATE ROLE` の後で `SET ROLE grp`・`RESET ROLE` の両方を固定し、応答にロール名を含まないことも確かめている。
+- 閉じる分岐は `core/txn_ddl.rs` の `check_post_ddl_statement`。`ParsedSql::SetRole` の専用の腕は無く、許可リスト（`schema_changed`・未結線の guarded・`guarded_followers_allow`・`ddl_control_or_session_allowed`）のどれにも入らず、最後の `_ => false` に落ちる。拡張クエリの入口（`check_post_ddl_describe`・`check_extended_execute_after_ddl`）も同じ許可を通る。
+- DDL の前に流した `SET ROLE` は `has_ddl` が偽なので通る（`sql3724` の自分で積む形の前提）。
+- 閉じている理由は、`execute_set_role`（`sql/role_ddl.rs`）が名前の解決と認可を `storage.resolve_settable_role` で行い、これが**確定済みカタログ**を読むこと。同じ Tx の `GRANT`/`REVOKE`/`CREATE ROLE`/`DROP ROLE` が見えない。剥奪の後に古いメンバーシップで切り替える fail-open と、付与したのに切り替えられない過剰拒否の両方がありうる。`RESET ROLE` は `reset_current_role()` だけでカタログを読まない。
+- 既に在る部品: `catalog/role.rs` の `resolve_settable_role_in_txn<R: ReadSource>`・`role_can_set_in_txn`、`graph.rs` の `can_set_role` は `ReadSource` に汎用で、write txn をそのまま渡せる。
+- 巻き戻し: `ROLLBACK TO` は `savepoints.session_at(pos)` の複製へ `SessionState` を戻すので `current_role_id` も戻る（`sql/transaction.rs`）。`ROLLBACK` は `session_at_begin` の複製へ戻す。
+- 主体の分類: `SET ROLE` の後は現在ロールで判定し、初期ロールの全権限は所有者相当から外れて ACL の照会の対象（`needs_acl_lookup`）になる。後続文の ACL の読み取り元は #4343・#4344 で write txn にそろっている（`acl_source_for_txn`）。
+- `DROP ROLE` は現在ロール・セッションロールを保護しない（`drop_roles_in` は保護 ID を取らない。保護するのは改名だけ）。PG17 の `55006` は `role-privilege-model.md` が未実装として挙げている。
+- 拒否を固定しているテスト（いずれも `tracked: #4354`）: `sql3724_bound_role_same_txn_table.rs`・`sql4154_acl_catalog_followers.rs`・`sql4208_column_acl_after_drop.rs`・`table_rls/sql39_role_ddl.rs`・`table_rls/sql40_default_privileges.rs`・`table_rls/sql80_txn_security_ddl.rs` の 6 か所。ほかに `sql3727_txn_guarded_kinds.rs` の `FOLLOWERS` が `SET ROLE bob` を含む。
+
+### PG17 の実測
+
+- 環境: `postgres:17.11`（イメージ ID `sha256:ff87138949ad…`、`PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2) on x86_64-pc-linux-gnu`）、Docker 29.10.2。使い捨てコンテナ（ネットワークなし）で `psql -a` に SQL を流した。同じ入力を 2 回流して出力が完全に一致することを確かめた（#3711 と同じ扱い）。ローカルの `postgres:17` タグは別のイメージなので使っていない。
+- `scripts/pg17_compare.sh` は PG 側が superuser の `postgres` で接続する。superuser はメンバーシップに関係なく `SET ROLE` でき、fandhe 側のハーネスのユーザーはロールに束縛されないので、このハーネスでは比べられない。そこで PG 側だけを別に測った。
+- セッションの作り方: 準備で `owner`（`LOGIN CREATEROLE`、非 superuser）を作り、`owner` が `g`・`g2`・`kept`・`h` を作る（作成者への自動付与は ADMIN のみ。`INHERIT`・`SET` は偽）。`kept` は `SET TRUE` を、`g2` は `SET FALSE, INHERIT FALSE` を `owner` が付与済みにして確定させる。各ケースは `SET SESSION AUTHORIZATION owner` の後に `BEGIN` する。superuser の現在ロールを使う行は、superuser のロール `su3` を用意し `owner` に `SET TRUE` で付与した。
+- 結果（SQLSTATE。`ok` は成功。1 つの文の失敗の後は Tx が失敗状態になり、`ROLLBACK TO` で戻る）:
+
+| # | 形（`owner` が同じ Tx で） | PG17 の結果 | 現状（本実装） |
+| - | -------------------------- | ----------- | -------------- |
+| 1a | `GRANT g TO owner WITH SET TRUE` → `SET ROLE g` → `RESET ROLE` | 3 文とも `ok`。`current_user` は g → owner、`session_user` は owner のまま | 全て `0A000` |
+| 1b | `GRANT g TO owner WITH SET FALSE` → `SET ROLE g` | `42501` | `0A000` |
+| 1c | `GRANT g TO owner WITH INHERIT FALSE, SET TRUE` → `SET ROLE g` | `ok` | `0A000` |
+| 1d | 確定済みの `SET FALSE` の `g2` へ `GRANT ... WITH SET TRUE` → `SET ROLE g2`（付与の前は `42501`） | `ok` | `0A000` |
+| 2 | 確定済みの `kept` を `REVOKE kept FROM owner` → `SET ROLE kept` | `42501`（`owner` が付与した行だけが消え、作成時の ADMIN のみの行が残る） | `0A000` |
+| 2b | `SET ROLE kept` → `RESET ROLE` → `REVOKE` → `SET ROLE kept` | 1 回目 `ok`、2 回目 `42501` | `0A000` |
+| 3a | `CREATE ROLE n` → `SET ROLE n`（`createrole_self_grant` が既定の空） | `42501`（自動付与は ADMIN のみ） | `0A000` |
+| 3b | `createrole_self_grant = 'set'` で `CREATE ROLE n2` → `SET ROLE n2` → `RESET ROLE` | `ok`（自動付与に SET が付く） | `0A000` |
+| 3c | `CREATE ROLE n4` → `GRANT n4 TO owner WITH SET TRUE` → `SET ROLE n4` | `ok` | `0A000` |
+| 3d | superuser が `CREATE ROLE n3` → `SET ROLE n3` → `RESET ROLE` | `ok` | `0A000`（束縛ロールは superuser ではない） |
+| 4 | `SAVEPOINT sa` → `GRANT g` → `SAVEPOINT sb` → `CREATE ROLE n5` と `GRANT n5` → `SAVEPOINT sc` → `SET ROLE n5` | `ok`。`ROLLBACK TO sc` で `current_user` は owner に戻り、`SET ROLE n5` は再び `ok` | `0A000` |
+| 4b | 4 の続き: `ROLLBACK TO sb` | `current_user` は owner。`SET ROLE n5` は `22023`（ロールが無い）、`SET ROLE g` は `ok` | `0A000` |
+| 4c | 4 の続き: `ROLLBACK TO sa` → `SET ROLE g` | `current_user` は owner。`SET ROLE g` は `42501`（付与が戻った） | `0A000` |
+| 5 | Tx の先頭で `SET ROLE kept` → `SAVEPOINT s1` → `RESET ROLE` → `ROLLBACK TO s1` | `current_user` は kept に戻る | DDL を挟まなければ通る形。戻し方は上記の `session_at` |
+| 6 | `BEGIN` → `SET ROLE kept` → `ROLLBACK` / `COMMIT` | `ROLLBACK` の後は owner、`COMMIT` の後は kept が残る | 同上（DDL を挟まない形） |
+| 7 | `SET ROLE su3`（superuser）→ `SAVEPOINT` → `REVOKE su3 FROM owner GRANTED BY postgres` | 剥奪は `ok`、`current_user` は su3 のまま、後続文も実行できる（再検査しない）。`RESET ROLE` の後の `SET ROLE su3` は `42501`。`ROLLBACK TO` で付与が戻り、`current_user` は su3 のまま | `0A000` |
+| 8a | `SET ROLE h` → `DROP ROLE h`（現在ロール自身は `CREATEROLE` を持たない） | `42501` | `0A000` |
+| 8b | `SET ROLE su3` → `DROP ROLE su3` | `55006` | `0A000` |
+| 8c | `SET ROLE su3` → `ALTER ROLE su3 RENAME TO su3_new` | `0A000` | `0A000` |
+| 8d | `CREATE ROLE n6` → `GRANT` → `DROP ROLE n6` → `SET ROLE n6` | `22023` | `0A000` |
+| 9 | autocommit（Tx なし）: `GRANT g ... WITH SET TRUE` → `SET ROLE g` / `REVOKE` → `SET ROLE g` / `CREATE ROLE n9` → `SET ROLE n9` | `ok` / `42501` / `42501` | 確定済みカタログで判定する（付与・剥奪の直後の文は別文で通る） |
+
+- 読み取れること: (1) 到達判定は**セッションロール**（`session_user`）から `SET` オプションを許した付与だけで行い、現在ロールの付与は使わない（1b・1c・2・3a）。(2) 同じ Tx の付与・剥奪・作成・削除が次の文から見える（1a・2・3c・8d）。(3) `SET ROLE` は Tx 内の設定として `ROLLBACK TO`・`ROLLBACK` で戻り、`COMMIT` で残る（4・6）。付与や作成も同時に戻るので、現在ロールが実在しない ID を指す状態は巻き戻しでは作られない。(4) 現在ロールの切り替えの後にメンバーシップを剥奪しても、現在ロールは再検査されずそのまま残る（7）。(5) 現在ロール・セッションロールの `DROP ROLE` は `55006`、現在ロールの改名は `0A000`（8b・8c）。(6) 不在のロールは `22023`。本実装は不在と他テナントにしか無い場合を同じ `42704` にする既存の契約で、PG との既知の差であり本件で変えない。
+- 現状の列の `0A000` は `sql4154_acl_catalog_followers` ほかの固定（上記 6 か所）。1a〜4 の各形を個別に固定したテストがあるわけではなく、同じ分岐に落ちることをコードで確かめた。
+
+### 案 A: 受理する場合の意味論
+
+- **判定元**: DDL 済みの Tx では `resolve_settable_role_in_txn(write_txn, tenant, session_role_id, name)` を使い、同じ Tx の付与・剥奪・作成・削除を反映する。確定済みカタログへ落ちない（フォールバックを持たない）。これで、剥奪の後に古いメンバーシップで切り替える fail-open と、付与したのに切り替えられない過剰拒否が同時になくなる。選択点は `execute_set_role` の読み取り元の 1 か所に寄せ、Tx の有無で呼び分ける。
+- **到達判定**: セッションロール（`session_role_id`）から `SET` オプションを許した付与だけで判定する。現在ロールからは判定しない。実測 1b・1c・2・3a と一致する。
+- **`RESET ROLE`**: カタログを読まないので判定元の問題はない。受理の範囲を `RESET ROLE` だけに分ける部分案も取れる（`current_role_id` をセッションロールへ戻すだけ）。
+- **戻す範囲**: `ROLLBACK TO` は `session_at` の複製で `current_role_id` を戻し、write txn も同じ時点へ戻る。`ROLLBACK` は `session_at_begin` へ戻し、`COMMIT` は保持する。実測 4・5・6 と一致し、揃え方の差はない。
+- **現在ロールが消える形**: 巻き戻しでは作られない（実測 4b。`SET ROLE` と作成が同時に戻る）。作られるのは `DROP ROLE` が現在ロールを指す形だけ。PG17 は `55006` で拒否するが、本実装は保護しない（`role-privilege-model.md` の未実装）。受理する場合の要件: `current_role_id` が実在しない ID を指したとき、後続文の判定は権限なしへ倒し（fail-closed）、固定文言で拒否する。権限が付いたまま残る経路を作らない。`55006` の実装を案 A の前提にするか別 Issue にするかは決定の対象。
+- **メンバーシップの剥奪の後の現在ロール**: PG17 は再検査しない（実測 7）。本実装も現在ロールの再検査は不要とする案を第一候補にする。ただし再検査する案（現在ロールへ到達できなくなったら次の文を拒否）も fail-closed 側として許される。決定の対象。
+- **束縛ロールとの関係**: 束縛（`session_role_id`）は変わらず、変わるのは `current_role_id` だけ。`SET ROLE` の後は主体の分類が変わる（所有者相当から ACL の照会の対象へ）。後続文の ACL・所有者・ロールの閉包は `acl_source_for_txn` で write txn から読む。準備済み文・portal・WITH HOLD カーソルは、主体が変わったときに再判定する既存の規則に従う。
+- **#4354 向けの申し送り**: `check_post_ddl_statement` で `SET ROLE`・`RESET ROLE` を許可する腕の追加、`execute_set_role` の読み取り元の選択、拡張クエリの入口の同じ許可、上記 6 か所と `sql3727` の `FOLLOWERS` の固定が受理側へ移ること、`tracked: #4354` の注記を外すこと。
+- **fail-open が起きない根拠**: writer は単一で write txn の見え方は固定されている。確定済みカタログへ落ちない。DDL を積んでいない Tx は従来どおり確定済みカタログを読む。
+
+### 案 B: 意図的な拒否にする場合
+
+- **理由**: DDL を積んだ Tx の中で主体を切り替える需要は小さい。受理すると、現在ロールが `DROP` で消える形・メンバーシップが変わった後の現在ロールの扱い・準備済み文と portal の再判定の組み合わせを、すべて固定する必要がある。拒否は fail-closed で、判定元の誤りによる fail-open を持たない。
+- **折衷案**: `RESET ROLE` だけは受理する。名前の解決が要らず、カタログの読み取りは増えない。ただしセッションロールへ戻すと有効権限が増える場合があり、初期ロールへ戻ると `owner_equivalent()` が再び真になって ACL の照会を省略する。権限が増える場合も、後続文の主体の再判定が必要（受理するなら #4354 が結線する）。
+- **PG17 との差**: 実測の 1a・1c・1d・3b・3c・3d・4・7 は PG17 が受理する形で、過剰拒否側の既知の差になる。拒否は `0A000` の固定文言のまま。
+- **注記**: `rejection-pin-annotation.md` の D9 が求める「拒否する形・SQLSTATE・意図的である理由」を示す根拠として本節を使える。6 か所を `intentional: docs/design/explicit-transaction.md` へ付け替えるのは #4354。
+
+### テナント境界（両案共通）
+
+- 名前の解決は `get_role_in_txn(src, tenant, name)` で、認証済みの自テナントのキーだけを引く。write txn を読んでも scope は変わらず、他テナントのロールへは切り替えられない。
+- 不在と他テナントにしか無い場合は同じ `42704`、認可の拒否は `42501`、閉鎖は固定文言の `0A000`。いずれも他テナントの名前・存在・件数を含まない。
+- PG17 は単一テナントなのでテナント境界は実測できない。両案とも、3 テナント（alice・bob・carol。他テナントが同名のロールを持つ世界と持たない世界）で応答と Tx の状態が変わらないことを #4354 が固定する。
+
+### 両案の比較
+
+| 観点 | 案 A（受理） | 案 B（意図的な拒否） |
+| ---- | ------------ | -------------------- |
+| 受理する形 | 実測 1〜7 のうち PG17 が受理する形 | どちらも受理しない（折衷案では `RESET ROLE` だけ） |
+| PG17 との差 | 不在のロールの SQLSTATE（`42704`）と、現在ロールの `DROP` の保護（未実装）が残る | 受理する形がすべて差になる |
+| 変わるテスト | 6 か所と `sql3727` が受理側へ。3 テナントの観点を追加 | 6 か所を `intentional:` へ付け替え |
+| fail-closed の根拠 | write txn だけを読む。実在しない現在ロールは権限なしへ倒す | 固定文言で閉じる |
+
+### 対象外
+
+- 受理か拒否かの決定: #4353。結線または拒否の固定とテスト・注記の更新: #4354。
+- 現在ロール・セッションロールの `DROP ROLE` の保護（`55006`）: `role-privilege-model.md` に記録済みの既存の未実装。本件では起票しない（案 A を選ぶ場合に #4353 で扱いを決める）。
