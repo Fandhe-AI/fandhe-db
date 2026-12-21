@@ -5891,7 +5891,7 @@ SQL-80・SQL-40・RLS-12・RLS-13 のポインタ。親 #3713。ロール・所�
 ### 対象外
 
 - 混在・列挙外の形の残る拒否と `tracked: #3713` の全体の仕分け: #4155。最終の監査・突合: #4156。
-- Function（`DROP FUNCTION`）の受理: Tx 対応の UDF refresh の修正が前提。受け皿の Issue は未起票（要承認）。
+- Function（`DROP FUNCTION`）の受理: Tx 対応の UDF refresh の修正が前提。受け皿の Issue は未起票（要承認）。（改訂: #4348 で設計を記録した。実装は #4350・#4351。「#4348 の設計記録」参照）
 
 ### #3715 の実装記録（Tx 内の ALTER COLUMN ... DROP EXPRESSION。SQL-80・TABLE-50 (3) のポインタ）
 
@@ -6042,7 +6042,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 `Function` の印（`DROP FUNCTION`）と `has_function_ddl`（`CREATE FUNCTION`）の後は受理しない。Tx 対応の UDF refresh が前提で、理由は「#4154 の実装記録」の Function を結線しない理由を参照する。受け皿は #3533 の F3。
 
-本節の対象外: 新しい形の受理（#3713 の他の子）、Function の受理に要る Tx 対応の UDF refresh の Issue（未起票。起票は承認制）、最終の監査と突合は #4156。
+本節の対象外: 新しい形の受理（#3713 の他の子）、Function の受理に要る Tx 対応の UDF refresh の Issue（未起票。起票は承認制）（改訂: #4348 で設計を記録した。実装は #4350・#4351。「#4348 の設計記録」参照）、最終の監査と突合は #4156。
 
 ## #3713 のまとめ（Tx 内のセキュリティ系 DDL の後続文。SQL-80・SQL-40・RLS-13・TABLE-45 のポインタ。#4156）
 
@@ -6103,7 +6103,7 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 - 関数の解決はセッションの UDF レジストリを読み、wire-server が文ごとに世代を見て確定済みカタログから再ロードする。他セッションの関数 DDL の commit が Tx の writer 取得より前で世代の更新が後になると、次の再ロードで削除した関数がレジストリへ復活しうる（fail-open）。受理には、write txn から読み直す Tx 対応の refresh（engine と wire-server の両方）が前提になる。
 - `DROP FUNCTION ... CASCADE` は依存トリガを消すが `Trigger` の印が立たない。受理するなら Trigger の印も立てる必要がある。
-- よって `Function` の印は未結線のままで、受け皿は #3533 の F3。Tx 対応の UDF refresh の専用 Issue は未起票（起票は承認制）。
+- よって `Function` の印は未結線のままで、受け皿は #3533 の F3。Tx 対応の UDF refresh の専用 Issue は未起票（起票は承認制）。（改訂: #4348 で設計を記録した。実装は #4350・#4351。「#4348 の設計記録」参照）
 
 ### 判定順
 
@@ -7012,3 +7012,99 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - 改名の結線（`Writer`）の Tx で、同じ Tx で別ロールが作った表を読むと `42P01` でなく `42501` になる差（`CREATE TABLE` でも同じ既存の差）: 受け皿の Issue は未起票
 - 一時表の経路: #4341。`removed` の残形: #4335。DDL の後の `SET ROLE`: #4354
 - PG17 の実機照合は未実施
+
+## #4348 の設計記録（Tx 対応の UDF refresh。SQL-80・SQL-66・SQL-40・TASK-349 のポインタ。親 #3533 の F3）
+
+設計だけを記録する。コード・テストは変えない。実装は engine が #4350、wire-server が #4351。`Function` の印は #4350 まで未結線のまま（固定文言の `0A000`）。
+
+### 現状と fail-open の経路
+
+- 関数の解決はセッションの `UdfRegistry` を読む。wire-server は Query・Parse の前に `EngineCore::refresh_session_udfs` を呼び、`udf_load::refresh` が `storage.function_generation(tenant)` と `registry.catalog_generation()` の差を見て、**確定済みカタログ**から読み直す。
+- Tx 内の `CREATE`／`DROP FUNCTION` は共有 write txn へ書き、`session.udfs_mut()` を直接変える。このときレジストリは実在の世代 g0 を持ったまま残る。世代は COMMIT 成功の後に `function_scopes` の分だけ進む。
+- fail-open の経路:
+  1. 他セッションの関数 DDL が commit して permit を解放する。
+  2. 本 Tx が writer を取得し、`DROP FUNCTION f` を実行する。
+  3. 他セッションの世代の更新（bump）が遅れて入る。
+  4. 本 Tx の次のメッセージの refresh が世代の差を見て確定済みカタログから読み直し、f が復活して同じ Tx で作った関数が消える。
+- 根本原因は 2 点。(1) Tx 中の再ロード元が確定済みカタログであること。(2) write txn の内容を反映したレジストリが実在の世代を持ち続けること（世代キャッシュに未確定の定義を載せない V4 の趣旨に反する）。
+- 付随する欠落: Tx 内の `DROP SCHEMA ... CASCADE` は配下の関数行を消す（`functions_touched`）がレジストリを更新しない。`DROP FUNCTION ... CASCADE` は依存トリガを消すが `Trigger` の印が立たない。`CREATE FUNCTION` は `mark_ddl_started` を呼ばず `view_epoch` が進まないため、準備済み文の版の照合（`TxnCatalogView`）にかからない。
+
+### D1: Tx 対応モードと読み取り元
+
+- モードに入る条件は `SessionTransaction::has_function_ddl()`（`function_scopes` が非空）。関数行を共有 write txn へ書く経路はすべて `mark_function_written` を通る。監査対象は `txn_security_ddl.rs` の `CREATE [OR REPLACE] FUNCTION` と `DROP FUNCTION`、`txn_ddl_objects.rs` の `DROP SCHEMA ... CASCADE`、暗黙 Tx（#2882）の同じ入口。新しい書き込み経路は必ず `mark_function_written` を通す（規則）。
+- `function_scopes` は `ROLLBACK TO` で戻らない。取り消した後もモードは残るが安全側である。writer を保持している間、write txn の関数行は確定済みカタログと同一になるため。
+
+| Tx の状態 | 再ロード元 |
+| --- | --- |
+| `Active` かつ `has_function_ddl` | write txn（`catalog::function::list_functions_in_source(write_txn, tenant)`） |
+| `Active`（関数 DDL なし） | 従来の確定済みカタログ |
+| `Failed`・`FailedRecoverable` | 何も読まない（後続文は `25P02`。`ROLLBACK`／`ROLLBACK TO` が複製で戻す） |
+| `Idle` | 従来の確定済みカタログ |
+
+- 関数 DDL の本体の直後に、engine が write txn からカタログ由来の登録を入れ直す（4 つの経路すべて。`DROP SCHEMA ... CASCADE` の欠落もこれで解消する）。セッション内由来・WASM UDF は従来どおり残す（`remove_catalog_entries` の規則）。毎文の再ロードはしない。件数は `MAX_FUNCTIONS` で抑えられる。
+- 関数本体は既存の許可リストパーサーで再パースする規則を変えない（write txn から読む場合も同じ検証）。
+
+### D2: 世代の扱い（束縛の出所）
+
+- `UdfRegistry` の束縛を「scope ＋ 出所」にする。出所は `Committed { generation }`・`Txn`・`Stale` の 3 つ。`Txn` は実在の世代を持たない。
+- 確定済み側の refresh（従来の `udf_load::refresh`）は、出所が `Txn` の間は何もしない（確定済みカタログも世代も読まない）。
+- 再ロードを省く fast path は `Committed` のときだけ成り立つ。前例は `load_from_snapshot` の `STALE_GENERATION`。`PartialEq` は出所を含めて比較する。
+- 世代は「読み直す合図」にすぎず、読み直す元を決めるのは Tx の状態である。
+
+### D3: engine と wire-server の分担
+
+- #4350（engine）: 出所の型、関数 DDL の後の write txn からの入れ直し、単一の選択点の新しい公開入口 `EngineCore::refresh_session_udfs_in_txn(ctx, session, txn)`（D1 の表をここ 1 か所に置く）、既存の `refresh_session_udfs` を出所が `Txn` の間は何もしないようにすること、COMMIT の後の出所の切り替え（D4）、`Function` の結線（D6・D7）。
+- #4351（wire-server）: `handshake.rs` の Query・Parse の前の呼び出しを `_in_txn` に替える（`dump_restore.rs` は Tx を持たないので従来の入口のまま）。並行シナリオの wire の結合テスト。
+- 中間状態の安全性: #4350 だけがマージされた時点でも、wire の従来の呼び出しは出所が `Txn` なら何もしない。確定済みカタログを読む窓は開かない。
+
+### D4: Tx の終了と巻き戻し
+
+- COMMIT の成功（`commit`・`commit_implicit`）: commit の後に出所を `Stale` にする。次の refresh は確定済みカタログ（自分の変更を含む）から読み直す。bump との前後に依存しない。
+- COMMIT の失敗・`ROLLBACK`・暗黙 Tx の abort: 既存の `session_at_begin` の複製へ戻す。この複製は Tx に入る前に取ったもので、出所が `Txn` になることはない。世代が動いていれば次の refresh が読み直す。
+- `ROLLBACK TO`: savepoint 時点の `SessionState` の複製（`savepoints.session_at`）へ戻す。write txn も同じ時点へ戻るので、レジストリと write txn の見え方は一致し、この復元に再ロードは要らない。
+- 接続断: セッションごと捨てる。
+
+### D5: Tx 内のロード失敗
+
+- write txn からの入れ直しに失敗した文は、固定文言の `XX000`（`could not load function catalog`）にする。Tx は失敗状態にする（`ROLLBACK TO` で復帰できる）。レジストリはカタログ由来を全部消し、出所は `Txn` のままにする。確定済みカタログへは落ちない。
+- `function_acl_scope_union` は `catalog_entry_count() == 0` で判定を省く。失敗状態では後続文が `25P02` で拒否されるので、この省略は効かない。
+
+### D6: 読み手の棚卸し
+
+| 読み手 | 方針 |
+| --- | --- |
+| 簡易・拡張の関数解決（レジストリ） | write txn から入れ直したレジストリを読む |
+| 準備済み文・portal（Parse の後の関数 DDL） | `TxnCatalogView` に関数の版を足し、`CREATE [OR REPLACE] FUNCTION`・`DROP FUNCTION`・関数行を消す CASCADE・`ROLLBACK TO` で進める。食い違いは既存の再 Parse、照合できなければ固定文言の `0A000`。古い本体で実行しない |
+| トリガの発火 | #3737 のとおり、発火元の write txn から `get_function_in_txn` で引く（変更なし） |
+| 関数 EXECUTE の拒否集合 | `Function` 単位は ACL の読み取り元を write txn にする（DROP で消えた ACL 行・新しい関数の既定権限を読む） |
+| 最上位のルーチン呼び出し（`LANGUAGE sql`・`plpgsql`） | 既存の意図的な拒否（#3729・#3854）を保つ |
+| 世代を鍵にするキャッシュ | write txn から読んだ定義を載せない（V4）。出所 `Txn` のレジストリもこの規則に入る |
+
+### D7: `DROP FUNCTION ... CASCADE` と Trigger の印
+
+- CASCADE が指定され削除が起きた（`skipped` でない）とき、`Function` と同時に `Trigger` の印も立てる。実際にトリガが消えたかは問わない。過剰側に倒しても、トリガの読み手が write txn に寄るだけで受理は広がらない。
+- no-op（`IF EXISTS` の skip）: 両方の印を立てる前に取った 1 つの `DdlMarkSnapshot` でまとめて巻き戻す。`ROLLBACK TO` は `ddl_guarded` の水位で両方が一緒に戻る。
+- 結線（#4350 の範囲）: `GuardedUnit` に `Function` を足し、`guarded_wiring` から「関数 DDL」を除外条件として外して、`{Function, Trigger}` の和が結線単位の和に収まるようにする。`DROP SCHEMA` の除外は残す（#4345 の規則を保つ）。
+
+### fail-open が起きない根拠
+
+1. Tx 対応モードの間、再ロード元は write txn だけで、確定済みカタログも世代も読まない（D1・D2）。他セッションの commit と世代の bump の順序がどうであっても再ロードの結果は変わらない。
+2. writer は単一で、write txn の見え方は「取得時点の確定済み状態 ＋ 自分の変更」で固定される。取得前に commit された他セッションの関数は見え、取得後は誰も commit できない。
+3. 出所 `Txn` は実在の世代を持たないので、Tx の後の fast path が未確定の定義を保持し続けることはない（D2・D4）。
+4. テナント境界: 再ロードの scope は認証済みの `tenant_id` だけで（`udf_load` の束縛検査は既存のまま）、write txn の読み取りも同じ scope キーに限る。`XX000`・`0A000`・`42883` は固定文言で、テナント名・関数名・存在・件数を含めない。
+5. ロード失敗は確定済みカタログへ落ちず、失敗状態になる（D5。fail-closed）。
+
+### テストの観点（#4350・#4351 が書く）
+
+- lib（順序を決定的に作る層）: `BEGIN` → `DROP FUNCTION f` → `Storage::bump_function_generation(tenant)` を直接呼んで遅れた bump を再現 → 従来の入口と `_in_txn` の両方で refresh → f がレジストリに無く、呼び出しは `42883`。`CREATE` した g が残る。変異: Tx 対応モードの再ロード元を確定済みカタログへ戻すと赤になることを確認する。
+- engine 結合（`tests/sql_t40_up` に束ねる）: autocommit で先に確定させた世界との一致（結果・SQLSTATE・COMMIT 後の状態）。`ROLLBACK`・`ROLLBACK TO` で、消した関数が戻り作った関数が消える。`DROP SCHEMA ... CASCADE` の後の解決。準備済み文が関数 DDL をまたぐ場合。CASCADE で消えたトリガが発火しない。
+- 3 テナント（alice・bob・carol。他テナントが同名の関数を持つ世界と持たない世界）: 応答・Tx の状態が他テナントの有無で変わらない。未確定の関数が他テナント・同じテナントの他セッションから見えない。
+- wire（#4351。ポート 0・一意な一時ディレクトリ）: 他セッションの関数 DDL の commit が Tx の途中（writer 取得の前）に入るシナリオで、削除した関数が復活しない。簡易・拡張の両方で確かめる。
+- 既存の固定テスト（`sql3737_function_replace.rs`・`sql3737_boundary_texts.rs`）の拒否の固定は、#4350 で受理側へ移すか付け替える（書式は `rejection-pin-annotation.md` の D2）。
+
+### 対象外
+
+- 実装: #4350（engine）、#4351（wire-server）。
+- autocommit の既存の窓: commit から bump までの間に、他セッションが古いレジストリで直前に消えた関数を呼べる。Tx の設計とは独立した既存の挙動で、受け皿の Issue は未起票（要承認）。
+- 他セッションの DROP の後に準備済み文が陳腐化する件: `udf-catalog.md` の申し送りに記録済みの既存の未対応。
+- 複製適用の世代（`REPLICA_FUNCTION_EPOCH_KEY`）: 複製側では明示 Tx の DDL が無いので変更しない。
