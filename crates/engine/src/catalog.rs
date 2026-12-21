@@ -82,6 +82,7 @@ pub(crate) mod trigger;
 // 読み取り側（持ち越しカーソルの再検査）は #3340 が結線するまで crate 内の呼び出し元がテストだけになる。
 #[allow(dead_code)]
 pub(crate) mod relation_revision;
+pub(crate) mod visibility_revision;
 // OID 台帳の正引き・逆引き表（Issue #4374。設計記録: `docs/design/system-catalog-tenant-boundary.md` D4）。
 pub(crate) mod oid_alloc;
 pub(crate) mod oid_backfill;

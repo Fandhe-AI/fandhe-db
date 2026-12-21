@@ -87,22 +87,22 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // [`ENUM_TYPES_TABLE`]（`catalog.rs`）のみを書き、`CATALOG_TABLE`／`user_rows/{table_name}` の
     // いずれにも触れない。新規型は定義時点で参照列を 1 つも持ち得ない（型が存在しない列は宣言できない）ため、
     // 影響を受けるテーブルが構造的に存在せずバンプ対象がない。
-    ("catalog.rs", 17836),
+    ("catalog.rs", 17837),
     // `Storage::drop_enum_type`（同上）: 削除前に依存列（当該型を参照する `ColumnType::Enum` 列）が
     // 1 つも無いことを `dependent_tables_in_txn` で検証済みのため、こちらも `CATALOG_TABLE`／
     // `user_rows/{table_name}` のいずれにも触れない（`alter_enum_type_add_value` の commit 呼び出しは
     // 依存テーブルの世代を明示的に進行させるため ALLOWLIST 対象外のまま）。
-    ("catalog.rs", 17990),
+    ("catalog.rs", 17991),
     // `Storage::create_view`（TABLE-18・SQL-23・TASK-205、Issue #909）: ビューは `[VIEWS_TABLE]` のみを書き、
     // `CATALOG_TABLE`／`user_rows/{table_name}` のいずれにも触れない（行を持たない非マテリアライズド定義の
     // ため対象テーブルが存在せずバンプ対象がない）。
-    ("catalog.rs", 18068),
+    ("catalog.rs", 18069),
     // `Storage::drop_view`（同上）: 削除前に依存するビューが 1 つも無いことを `views_depending_on_in_txn` で
     // 検証済みのうえで `[VIEWS_TABLE]` のみを書く。同じ理由でバンプ対象がない。
-    ("catalog.rs", 18196),
+    ("catalog.rs", 18197),
     // `Storage::create_or_replace_view_checked`（TABLE-41 (2)、Issue #1660。`create_or_replace_view` の本体）: `create_view` と同じく
     // `[VIEWS_TABLE]` のみを書く（上書き）。ビューは行ストア・世代を持たないためバンプ対象がない。
-    ("catalog.rs", 18995),
+    ("catalog.rs", 18996),
     // Issue #3858: `catalog/materialized/unique_validity/tests.rs` のテスト fixture の commit 入口。
     // 書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
@@ -223,14 +223,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 共有 write txn と共有する入口の補助 `finish_alter_with_notes` が、最終の即時確認より前に行う（呼び出し側の
     // 直近に `bump_table_generation_in_txn` の字面が無いため許可する）。共有本体は世代更新も最終確認も DDL 印の記録も
     // 持たない。最終確認の後に世代の書き込みを残さないため。
-    ("catalog.rs", 15479),
-    ("catalog.rs", 17543),
-    ("catalog.rs", 14344),
+    ("catalog.rs", 15480),
+    ("catalog.rs", 17544),
+    ("catalog.rs", 14345),
     // `Storage::alter_table_rename`／`Storage::alter_table_set_schema`（Issue #3198）: 世代 bump は同一 write txn で
     // 先に呼ばれる共有実装 `rename_table_key_in_txn`（旧名・新名・FK 参照元表の世代を進める）が行い、
     // 本呼び出しはその結果を単一 commit で確定させるだけ。
-    ("catalog.rs", 15747),
-    ("catalog.rs", 15794),
+    ("catalog.rs", 15748),
+    ("catalog.rs", 15795),
     // `sql::transaction::SessionTransaction::commit`（SQL-31・TASK-221）:
     // ここで commit する共有 `write_txn` に対象テーブルの `user_rows/{table}`
     // 変更が含まれる場合、その変更を書いた文自身（`tenant::insert_typed_row_
@@ -305,6 +305,10 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("sql/cursor_recheck/tests.rs", 2482),
     ("sql/cursor_recheck/tests.rs", 2614),
     ("sql/cursor_recheck/tests.rs", 2737),
+    ("sql/cursor_recheck/tests.rs", 3138),
+    ("sql/cursor_recheck/tests.rs", 3156),
+    ("sql/cursor_recheck/tests.rs", 3168),
+    ("sql/cursor_recheck/tests.rs", 3174),
     // Issue #3316（SQL-80）: ロール・メンバーシップ・既定権限・関数削除の書き込み本体を `Storage::run_catalog_write`
     // （単独 commit と明示 Tx の共有 write txn への相乗りの共通入口）へ移した。commit するのは本体が `target` なしで
     // 呼ばれた autocommit のときだけで、本体がロール・メンバーシップ・既定権限・関数カタログの専用表だけを書く
@@ -322,6 +326,12 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog/relation_revision/tests.rs", 141),
     ("catalog/relation_revision/tests.rs", 257),
     ("catalog/relation_revision/tests.rs", 271),
+    // Issue #4503: `catalog/visibility_revision/tests.rs` の補助（32・79・94 行）は `#[cfg(test)]` 内で、可視性の版の
+    // 専用表だけを直接書いて版の挙動を検証する。`user_rows/{table}` の行は書かず、表世代にも影響しないため、
+    // 表世代の bump は不要（本体の経路は各 DDL 側の呼び出しが担う）。
+    ("catalog/visibility_revision/tests.rs", 32),
+    ("catalog/visibility_revision/tests.rs", 79),
+    ("catalog/visibility_revision/tests.rs", 94),
     // Issue #3096: 論理ダンプの復元指示（`Storage::apply_restore_directive`）。ロール・権限・既定権限・
     // 初期権限・マーカーの専用表だけを書き、表の行・スキーマ・世代に影響しない（同じ理由で対象外）。
     ("catalog/ddl_export/restore_apply.rs", 320),

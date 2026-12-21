@@ -174,6 +174,52 @@ pub(crate) fn is_owner_in_txn<R: ReadSource>(
     Ok(owner_of_in_txn(src, tenant, object)? == Some(role_id))
 }
 
+/// ロールが INHERIT の閉包を通じて relation の所有者になれるか（`relation_grants_in_txn` の所有者の暗黙権限と
+/// 同じ規則）を、同じ読み取り源から引くための閉包。
+///
+/// 不変条件: 所有者による利用者ポリシーの免除を `policy_applicability::decide` へ結線するときは、読み取り側と
+/// 持ち越したカーソルの再検査の両方が、この型を同じ読み取り源で使うこと（片側だけの結線は再検査を緩める）。
+/// 閉包の上限超過・破損は `Err`（偽に倒さない）。
+pub(crate) struct InheritedOwnership {
+    roles: Vec<u64>,
+}
+
+impl InheritedOwnership {
+    /// `role_id`（未束縛・PUBLIC の 0 は空の閉包＝常に偽）から INHERIT が真の辺で到達できるロールを求める。
+    pub(crate) fn for_role_in_txn<R: ReadSource>(
+        src: &R,
+        tenant: &str,
+        role_id: Option<u64>,
+    ) -> Result<Self> {
+        let roles = match role_id {
+            Some(role) if role != 0 => super::super::role::graph::effective_roles_in_txn(
+                src,
+                tenant,
+                role,
+                super::super::role::graph::Mode::Inherit,
+            )?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect(),
+            _ => Vec::new(),
+        };
+        Ok(Self { roles })
+    }
+
+    /// 閉包内のいずれかのロールが `object` の所有者か。
+    pub(crate) fn owns_in_txn<R: ReadSource>(
+        &self,
+        src: &R,
+        tenant: &str,
+        object: &PrivilegeObject,
+    ) -> Result<bool> {
+        if self.roles.is_empty() || matches!(object, PrivilegeObject::Sequence(_)) {
+            return Ok(false);
+        }
+        Ok(owner_of_in_txn(src, tenant, object)?.is_some_and(|o| self.roles.contains(&o)))
+    }
+}
+
 /// 所有者を書く（置き換え）。`owner_id` 0 と、同じ write txn 内で自テナントに現存しないロールは拒否する
 /// （所有者の保存と並行する `DROP ROLE` で、存在しないロールを所有者にする孤児行を作らない）。
 pub(crate) fn set_owner_in_txn(

@@ -21,7 +21,7 @@
 //!   （他テナントの書き込みの有無を観測させない）。
 
 use crate::catalog::policy::PolicyCommand;
-use crate::catalog::privilege::owner::is_owner_in_txn;
+use crate::catalog::privilege::owner::{is_owner_in_txn, InheritedOwnership};
 use crate::catalog::privilege::PrivilegeObject;
 use crate::catalog::privilege::{
     relation_definition_fingerprint_in_txn, relation_exists_in_txn, schema_privileges_in_txn,
@@ -32,6 +32,9 @@ use crate::catalog::role::{
     role_set_reachability_in_txn, roles_exist_by_ids_in_txn, SetReachability,
 };
 use crate::catalog::row_security::row_security_state_in_txn;
+use crate::catalog::visibility_revision::{
+    visibility_revisions_in_txn, VISIBILITY_REVISIONS_RETAINED_BYTES,
+};
 use crate::catalog::CatalogError;
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::SqlSurfaceError;
@@ -84,6 +87,13 @@ struct VisibilityPrint {
     /// 現在のロールが表の所有者か（所有者表を `src` から引く。旧所有者に明示 `SELECT` が残る所有者変更で
     /// ACL・可視性が同じでも失効させる）。
     is_owner: bool,
+    /// 現在のロールが INHERIT の閉包で表の所有者に届くか（権限側の所有者の暗黙権限と同じ規則。メンバーシップの
+    /// 剥奪を検知する。判定 `decide` へは渡さない: 読み取り側も所有者を常に偽とするため）。
+    inherits_owner: bool,
+    /// RLS の状態（`ENABLE`／`FORCE`）が実際に変わるたびに進む版（元に戻す変更を検知する。#4503）。
+    state_revision: u64,
+    /// 読み取りに効くポリシーの変更で進む版。判定が `Apply` でない表は 0 に固定する。
+    policy_revision: u64,
     /// 判定入力の `actor.bypass_rls`。
     bypass_rls: bool,
     /// 判定入力の `actor.row_security`（宣言時と再検査時の値を比較に含める。行セキュリティが無効な表でも切替を見逃さない）。
@@ -350,10 +360,18 @@ fn visibility_in_txn<R: ReadSource>(
 ) -> Result<Vec<VisibilityPrint>, SqlSurfaceError> {
     let mut out = Vec::new();
     let mut total_bytes = used_bytes;
+    // INHERIT の閉包は 1 回の照合につき 1 回だけ、同じ読み取り源から作る（表が無ければ引かない）。
+    let mut ownership: Option<InheritedOwnership> = None;
     for RelationFingerprintEntry { name, identity, .. } in entries {
         // ポリシーが付くのは表だけ。ビュー・matview は基底表の指紋が覆う。
         if !matches!(identity, RelationIdentity::Table) {
             continue;
+        }
+        total_bytes = total_bytes.saturating_add(VISIBILITY_REVISIONS_RETAINED_BYTES);
+        if total_bytes > MAX_IDENTITY_BYTES {
+            return Err(SqlSurfaceError::payload_too_large(
+                "referenced relation definitions exceed the limit",
+            ));
         }
         let state = row_security_state_in_txn(src, tenant, name).map_err(lookup_error)?;
         // 所有者判定は宣言時・再検査時とも同じ読み取り源から引く。ロール未束縛は所有者でない（fail-closed 側）。
@@ -362,6 +380,22 @@ fn visibility_in_txn<R: ReadSource>(
                 .map_err(lookup_error)?,
             None => false,
         };
+        if ownership.is_none() {
+            ownership = Some(
+                InheritedOwnership::for_role_in_txn(src, tenant, actor.current_role_id)
+                    .map_err(lookup_error)?,
+            );
+        }
+        let inherits_owner = match &ownership {
+            Some(o) => o
+                .owns_in_txn(src, tenant, &PrivilegeObject::Table(name.clone()))
+                .map_err(lookup_error)?,
+            None => false,
+        };
+        let (state_revision, policy_revision_raw) =
+            visibility_revisions_in_txn(src, name, tenant).map_err(lookup_error)?;
+        // 読み取り側 `row_policy::policies_apply` も所有者を常に偽にする。所有者の免除を結線するなら、両側が
+        // `InheritedOwnership` を同じ読み取り源で使うこと（再検査だけ真を渡すとゲートが読み取りより緩む）。
         let decision = match decide(state, actor, false) {
             PolicyDecision::Skip => 0u8,
             PolicyDecision::Apply => 1,
@@ -409,6 +443,11 @@ fn visibility_in_txn<R: ReadSource>(
             }
             policies.push(bytes);
         }
+        let policy_revision = if decision == 1 {
+            policy_revision_raw
+        } else {
+            0
+        };
         // 名前順の並びは改名で入れ替わる。適用ポリシーは集合として比較するため符号化済みの定義で整列する。
         policies.sort();
         out.push(VisibilityPrint {
@@ -416,6 +455,9 @@ fn visibility_in_txn<R: ReadSource>(
             enabled: state.enabled,
             forced: state.forced,
             is_owner,
+            inherits_owner,
+            state_revision,
+            policy_revision,
             bypass_rls: actor.bypass_rls,
             row_security: actor.row_security,
             decision,

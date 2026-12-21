@@ -2973,3 +2973,254 @@ fn with_hold_declare_over_fingerprint_limit_is_54000_and_creates_nothing() {
     )
     .expect("without hold needs no premise");
 }
+
+// ---- Issue #4503: 元に戻す変更と所有者の INHERIT ----
+
+fn rls_action(f: &Fixture, action: crate::catalog::row_security::RowSecurityAction) {
+    f.storage
+        .alter_table_row_security(TENANT, "t", action)
+        .expect("alter rls");
+}
+
+fn select_policy(
+    f: &Fixture,
+    name: &str,
+    using: &str,
+    command: crate::catalog::policy::PolicyCommand,
+) {
+    use crate::catalog::policy::{PolicyDef, PolicyExprs, PolicyRole};
+    let def = PolicyDef {
+        id: 0,
+        name: name.to_string(),
+        permissive: true,
+        command,
+        roles: vec![PolicyRole::Public],
+        using_sql: None,
+        check_sql: None,
+        referenced_columns: Vec::new(),
+    };
+    let using = using.to_string();
+    f.storage
+        .create_policy::<CatalogError, _>(TENANT, "t", &def, move |_| {
+            let insert = command == crate::catalog::policy::PolicyCommand::Insert;
+            Ok(PolicyExprs {
+                using_sql: (!insert).then(|| using.clone()),
+                check_sql: insert.then_some(using),
+                referenced_columns: Vec::new(),
+            })
+        })
+        .expect("create policy");
+}
+
+fn recheck_code(f: &Fixture, premise: &HeldCursorPremise, s: &SessionState) -> &'static str {
+    code(recheck_at_operation(
+        &f.storage,
+        None,
+        premise,
+        s,
+        &test_ctx(),
+    ))
+}
+
+#[test]
+fn reverted_row_security_state_is_premise_changed() {
+    use crate::catalog::row_security::RowSecurityAction as A;
+    for (first, second) in [(A::Disable, A::Enable), (A::NoForce, A::Force)] {
+        let f = fixture("rev-state");
+        let s = session();
+        grant(&f.storage, TENANT, "v", PRIV_SELECT);
+        rls_action(&f, A::Enable);
+        rls_action(&f, A::Force);
+        let premise = capture_on(&begin_read(&f.storage), "v", &s);
+        assert_eq!(recheck_code(&f, &premise, &s), "ok");
+        rls_action(&f, first);
+        rls_action(&f, second);
+        assert_eq!(recheck_code(&f, &premise, &s), "55000");
+    }
+}
+
+#[test]
+fn reverted_toggle_on_table_declared_without_rls_is_premise_changed() {
+    use crate::catalog::row_security::RowSecurityAction as A;
+    let f = fixture("rev-state-off");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    rls_action(&f, A::Enable);
+    rls_action(&f, A::Disable);
+    assert_eq!(recheck_code(&f, &premise, &s), "55000");
+}
+
+#[test]
+fn idempotent_enable_keeps_cursor() {
+    use crate::catalog::row_security::RowSecurityAction as A;
+    let f = fixture("rev-idem");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    rls_action(&f, A::Enable);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    rls_action(&f, A::Enable);
+    assert_eq!(recheck_code(&f, &premise, &s), "ok");
+}
+
+#[test]
+fn recreated_and_reverted_policies_are_premise_changed() {
+    use crate::catalog::policy::PolicyCommand;
+    use crate::catalog::row_security::RowSecurityAction as A;
+    let f = fixture("rev-policy");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    rls_action(&f, A::Enable);
+    select_policy(&f, "p", "true", PolicyCommand::Select);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    f.storage.drop_policy(TENANT, "t", "p").expect("drop");
+    select_policy(&f, "p", "true", PolicyCommand::Select);
+    assert_eq!(recheck_code(&f, &premise, &s), "55000");
+
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    for using in ["false", "true"] {
+        f.storage
+            .alter_policy::<CatalogError, _>(TENANT, "t", "p", |_, cur| {
+                let mut next = cur.clone();
+                next.using_sql = Some(using.to_string());
+                Ok(next)
+            })
+            .expect("alter");
+    }
+    assert_eq!(recheck_code(&f, &premise, &s), "55000");
+}
+
+#[test]
+fn write_only_and_renamed_policies_and_skipped_tables_keep_cursor() {
+    use crate::catalog::policy::PolicyCommand;
+    use crate::catalog::row_security::RowSecurityAction as A;
+    let f = fixture("rev-keep");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    rls_action(&f, A::Enable);
+    select_policy(&f, "p", "true", PolicyCommand::Select);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    select_policy(&f, "w", "true", PolicyCommand::Insert);
+    f.storage.drop_policy(TENANT, "t", "w").expect("drop");
+    f.storage
+        .rename_policy(TENANT, "t", "p", "p2")
+        .expect("rename");
+    assert_eq!(recheck_code(&f, &premise, &s), "ok");
+
+    // RLS が無効（判定 Skip）の表のポリシー変更では閉じない。
+    let g = fixture("rev-skip");
+    grant(&g.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&g.storage), "v", &s);
+    select_policy(&g, "p", "true", PolicyCommand::Select);
+    assert_eq!(recheck_code(&g, &premise, &s), "ok");
+}
+
+#[test]
+fn other_tenant_changes_do_not_close_the_cursor() {
+    use crate::catalog::policy::PolicyCommand;
+    use crate::catalog::row_security::RowSecurityAction as A;
+    let f = fixture("rev-tenant");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    rls_action(&f, A::Enable);
+    select_policy(&f, "p", "true", PolicyCommand::Select);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    let txn = f.storage.begin_write_txn().expect("begin");
+    for kind in [
+        crate::catalog::visibility_revision::KIND_STATE,
+        crate::catalog::visibility_revision::KIND_POLICY,
+    ] {
+        crate::catalog::visibility_revision::stamp_visibility_revision_in_txn(
+            &txn, "t", "other", kind,
+        )
+        .expect("stamp");
+    }
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    assert_eq!(recheck_code(&f, &premise, &s), "ok");
+}
+
+fn put_inherit_membership(f: &Fixture, member: u64, granted: u64, inherit: bool) {
+    let txn = f.storage.begin_write_txn().expect("begin");
+    crate::catalog::role::put_membership_in_txn(
+        &txn,
+        TENANT,
+        member,
+        granted,
+        crate::catalog::role::MembershipOptions {
+            inherit,
+            set: true,
+            ..Default::default()
+        },
+    )
+    .expect("membership");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+fn set_table_owner(f: &Fixture, owner: u64) {
+    let txn = f.storage.begin_write_txn().expect("begin");
+    crate::catalog::privilege::owner::set_owner_unchecked_in_txn(
+        &txn,
+        TENANT,
+        &PrivilegeObject::Table("t".to_string()),
+        owner,
+    )
+    .expect("set owner");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+fn remove_membership(f: &Fixture, member: u64, granted: u64) {
+    let txn = f.storage.begin_write_txn().expect("begin");
+    crate::catalog::role::remove_membership_in_txn(&txn, TENANT, member, granted).expect("remove");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+#[test]
+fn inherited_owner_membership_revoke_is_premise_changed() {
+    use crate::catalog::row_security::RowSecurityAction as A;
+    let f = fixture("inh-owner");
+    let s = session();
+    put_role(&f.storage, 55, "r_owner");
+    set_table_owner(&f, 55);
+    put_inherit_membership(&f, ROLE, 55, true);
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    rls_action(&f, A::Enable);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    // 直接の所有者ではないが、INHERIT の閉包で所有者に届く。判定は所有者を渡さないので Apply のまま。
+    assert!(premise.visibility.iter().all(|v| !v.is_owner));
+    assert!(premise.visibility.iter().any(|v| v.inherits_owner));
+    assert!(premise.visibility.iter().all(|v| v.decision == 1));
+    assert_eq!(recheck_code(&f, &premise, &s), "ok");
+    remove_membership(&f, ROLE, 55);
+    assert_eq!(recheck_code(&f, &premise, &s), "55000");
+}
+
+#[test]
+fn noinherit_edge_does_not_reach_the_owner() {
+    let f = fixture("noinh-owner");
+    let s = session();
+    put_role(&f.storage, 55, "r_owner");
+    set_table_owner(&f, 55);
+    put_inherit_membership(&f, ROLE, 55, false);
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    assert!(premise.visibility.iter().all(|v| !v.inherits_owner));
+    remove_membership(&f, ROLE, 55);
+    assert_eq!(recheck_code(&f, &premise, &s), "ok");
+}
+
+#[test]
+fn unbound_role_has_no_inherited_ownership() {
+    let f = fixture("unbound-owner");
+    let s = SessionState::default();
+    set_table_owner(&f, ROLE);
+    let src = begin_read(&f.storage);
+    let o =
+        InheritedOwnership::for_role_in_txn(&src, TENANT, s.current_role_id()).expect("closure");
+    assert!(!o
+        .owns_in_txn(&src, TENANT, &PrivilegeObject::Table("t".to_string()))
+        .expect("owns"));
+    let zero = InheritedOwnership::for_role_in_txn(&src, TENANT, Some(0)).expect("closure");
+    assert!(!zero
+        .owns_in_txn(&src, TENANT, &PrivilegeObject::Table("t".to_string()))
+        .expect("owns"));
+}
