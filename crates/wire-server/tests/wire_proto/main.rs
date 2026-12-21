@@ -102,4 +102,5 @@ mod wire_copy_to_aggregate;
 mod wire_oid_type;
 mod wire_policy_copy;
 mod wire_policy_nonleak;
+mod wire_reg_types;
 mod wire_require_operation_id_matrix;

@@ -4,6 +4,37 @@
 //! `oidin`（`strtoul` の基数自動判定）に合わせる: 前後の空白・符号・`0x`／先頭 `0`（8 進）を許し、
 //! `-2147483648..=-1` は 2^32 で巻き戻して受理する。入力は `get`／イテレータと checked 演算だけで読む。
 
+/// OID 別名型の種別（Issue #4386。`regclass` 等は後続で足す）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegKind {
+    /// `regtype`（型 OID 2206）。
+    Type,
+    /// `regproc`（型 OID 24）。
+    Proc,
+    /// `regnamespace`（型 OID 4089）。
+    Namespace,
+}
+
+impl RegKind {
+    /// 型名（`pg_type.typname`）。
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            RegKind::Type => "regtype",
+            RegKind::Proc => "regproc",
+            RegKind::Namespace => "regnamespace",
+        }
+    }
+
+    /// この型自身の型 OID（RowDescription が公告する値）。
+    pub const fn type_oid(self) -> u32 {
+        match self {
+            RegKind::Type => 2206,
+            RegKind::Proc => 24,
+            RegKind::Namespace => 4089,
+        }
+    }
+}
+
 /// text 入力の失敗種別（呼び出し元が `22P02`／`22003` へ写す）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OidTextError {

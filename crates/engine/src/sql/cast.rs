@@ -6,7 +6,7 @@
 //! （`sql::ddl_column_type::parse_column_type_name`）で読み、[`CastType::from_sql_type_name`]
 //! で CAST 用の閉じた型集合へ写す（カタログは参照しない静的な判定）。
 //!
-//! 規則表（21 型 × 21 型）は `docs/design/cast-conversion-rules.md` の表をデータとして
+//! 規則表（22 型 × 22 型）は `docs/design/cast-conversion-rules.md` の表をデータとして
 //! 持つ（[`cast_rule`]）。型の組だけで決まる `×`（`42846`）は束縛時に判定する。値の変換は
 //! `BuiltinFn::Cast`（評価は `sql::cast_value`）として束縛する。数値 6 型・BOOLEAN・文字列 3 型
 //! どうし（Issue #1591）に加え、日時・JSON・UUID・BYTEA・配列（Issue #1592）も同じ経路で扱う。
@@ -62,6 +62,8 @@ pub enum CastType {
     Array(Box<CastType>),
     /// `oid`（符号なし 32 ビット。Issue #4385）。
     Oid,
+    /// OID 別名型（Issue #4386）。
+    Reg(crate::oid_value::RegKind),
 }
 
 /// 規則表の行・列の見出し（20 種。配列は要素型によらず 1 種）。
@@ -88,6 +90,8 @@ pub enum CastKind {
     Bytea,
     Array,
     Oid,
+    /// `regtype`・`regproc`・`regnamespace`（種別が違う組の変換は規則表の前に `42846`）。
+    Reg,
 }
 
 /// 規則表の 1 セル（凡例は設計書「規則表」参照）。
@@ -141,6 +145,7 @@ impl CastKind {
             CastKind::Bytea => "bytea",
             CastKind::Array => "anyarray",
             CastKind::Oid => "oid",
+            CastKind::Reg => "regtype",
         }
     }
 }
@@ -155,51 +160,53 @@ const EL: CastRule = CastRule::Element;
 const NO: CastRule = CastRule::None;
 
 /// 規則表（行が変換元、列が変換先。並びは [`CastKind`] の宣言順）。
-/// `docs/design/cast-conversion-rules.md` の表と一致することを単体テストで 441 セル照合する。
+/// `docs/design/cast-conversion-rules.md` の表と一致することを単体テストで 484 セル照合する。
 #[rustfmt::skip]
-const RULES: [[CastRule; 21]; 21] = [
+const RULES: [[CastRule; 22]; 22] = [
     // int4
-    [EQ, IM, AS, IM, IM, IM, EX, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, IM],
+    [EQ, IM, AS, IM, IM, IM, EX, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, IM, IM],
     // int8
-    [AS, EQ, AS, IM, IM, IM, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, IM],
+    [AS, EQ, AS, IM, IM, IM, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, IM, IM],
     // int2
-    [IM, IM, EQ, IM, IM, IM, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, IM],
+    [IM, IM, EQ, IM, IM, IM, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, IM, IM],
     // float4
-    [AS, AS, AS, EQ, IM, AS, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+    [AS, AS, AS, EQ, IM, AS, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
     // float8
-    [AS, AS, AS, AS, EQ, AS, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+    [AS, AS, AS, AS, EQ, AS, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
     // numeric
-    [AS, AS, AS, IM, IM, EQ, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+    [AS, AS, AS, IM, IM, EQ, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
     // bool
-    [EX, NO, NO, NO, NO, NO, EQ, AS, AS, AS, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
+    [EX, NO, NO, NO, NO, NO, EQ, AS, AS, AS, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO],
     // text
-    [IE, IE, IE, IE, IE, IE, IE, EQ, IM, IM, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE],
+    [IE, IE, IE, IE, IE, IE, IE, EQ, IM, IM, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE],
     // varchar
-    [IE, IE, IE, IE, IE, IE, IE, IM, EQ, IM, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE],
+    [IE, IE, IE, IE, IE, IE, IE, IM, EQ, IM, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE],
     // bpchar
-    [IE, IE, IE, IE, IE, IE, IE, IM, IM, EQ, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE],
+    [IE, IE, IE, IE, IE, IE, IE, IM, IM, EQ, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE, IE],
     // date
-    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, EQ, NO, IM, IM, NO, NO, NO, NO, NO, NO, NO],
+    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, EQ, NO, IM, IM, NO, NO, NO, NO, NO, NO, NO, NO],
     // time
-    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, EQ, NO, NO, IM, NO, NO, NO, NO, NO, NO],
+    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, EQ, NO, NO, IM, NO, NO, NO, NO, NO, NO, NO],
     // timestamp
-    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, AS, AS, EQ, IM, NO, NO, NO, NO, NO, NO, NO],
+    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, AS, AS, EQ, IM, NO, NO, NO, NO, NO, NO, NO, NO],
     // timestamptz
-    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, AS, AS, AS, EQ, NO, NO, NO, NO, NO, NO, NO],
+    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, AS, AS, AS, EQ, NO, NO, NO, NO, NO, NO, NO, NO],
     // interval
-    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, AS, NO, NO, EQ, NO, NO, NO, NO, NO, NO],
+    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, AS, NO, NO, EQ, NO, NO, NO, NO, NO, NO, NO],
     // json
-    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, EQ, AS, NO, NO, NO, NO],
+    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, EQ, AS, NO, NO, NO, NO, NO],
     // jsonb
-    [EX, EX, EX, EX, EX, EX, EX, IA, IA, IA, NO, NO, NO, NO, NO, AS, EQ, NO, NO, NO, NO],
+    [EX, EX, EX, EX, EX, EX, EX, IA, IA, IA, NO, NO, NO, NO, NO, AS, EQ, NO, NO, NO, NO, NO],
     // uuid
-    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, EQ, NO, NO, NO],
+    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, EQ, NO, NO, NO, NO],
     // bytea
-    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, EQ, NO, NO],
+    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, EQ, NO, NO, NO],
     // array
-    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, EL, NO],
+    [NO, NO, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, EL, NO, NO],
     // oid
-    [AS, AS, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, EQ],
+    [AS, AS, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, EQ, IM],
+    // reg
+    [AS, AS, NO, NO, NO, NO, NO, IA, IA, IA, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, IM, EQ],
 ];
 
 /// 型の種別（要素型を問わない）の組から規則表のセルを引く。
@@ -252,6 +259,7 @@ impl CastType {
             CastType::Bytea => CastKind::Bytea,
             CastType::Array(_) => CastKind::Array,
             CastType::Oid => CastKind::Oid,
+            CastType::Reg(_) => CastKind::Reg,
         }
     }
 
@@ -311,6 +319,7 @@ impl CastType {
                 })
             }
             SqlColumnTypeName::Oid => CastType::Oid,
+            SqlColumnTypeName::Reg(k) => CastType::Reg(*k),
             // BIT(n) の CAST は後続 Issue まで未対応（fail-closed。Issue #2021）。
             SqlColumnTypeName::Bit(_) => {
                 return Err(SqlSurfaceError::FeatureNotSupported {
@@ -359,6 +368,7 @@ impl CastType {
             CastType::Uuid => "uuid".to_string(),
             CastType::Bytea => "bytea".to_string(),
             CastType::Oid => "oid".to_string(),
+            CastType::Reg(k) => k.type_name().to_string(),
             CastType::Array(elem) => format!("{}[]", elem.to_sql()),
         }
     }
@@ -395,6 +405,7 @@ impl CastType {
             CastType::Uuid => "uuid",
             CastType::Bytea => "bytea",
             CastType::Oid => "oid",
+            CastType::Reg(k) => k.type_name(),
             CastType::Array(elem) => elem.catalog_name(),
         }
     }
@@ -442,7 +453,9 @@ impl CastType {
             CastType::Bpchar(n) => ArrayElemType::Bpchar(*n),
             // 対応する要素型が無い CAST 型（束縛段が `0A000` にする）。CastType の追加時・
             // 要素型の追加時にここで対応判断を強制する（Issue #3229）。
-            CastType::Numeric(None) | CastType::Array(_) | CastType::Oid => return None,
+            CastType::Numeric(None) | CastType::Array(_) | CastType::Oid | CastType::Reg(_) => {
+                return None
+            }
         })
     }
 
@@ -467,6 +480,7 @@ impl CastType {
             CastType::Uuid => Some(ExprType::Uuid),
             CastType::Bytea => Some(ExprType::Bytea),
             CastType::Oid => Some(ExprType::Oid),
+            CastType::Reg(k) => Some(ExprType::Reg(*k)),
             CastType::Array(_) => self.array_elem_type().map(|_| ExprType::Array),
         }
     }
@@ -499,6 +513,7 @@ impl CastType {
             CastType::Uuid => Some(ColumnType::Uuid),
             CastType::Bytea => Some(ColumnType::Bytea),
             CastType::Oid => Some(ColumnType::Oid),
+            CastType::Reg(k) => Some(ColumnType::Reg(*k)),
             CastType::Array(_) => {
                 let elem = self.array_elem_type()?;
                 ArrayType::new(elem, MAX_ARRAY_ELEMENTS)
@@ -669,6 +684,7 @@ pub(crate) fn kind_of_column(ty: &ColumnType) -> Option<CastKind> {
         | ColumnType::SparseVec(_)
         | ColumnType::Enum(_)
         | ColumnType::Oid
+        | ColumnType::Reg(_)
         | ColumnType::Bit(_) => None,
     }
 }
@@ -712,6 +728,7 @@ pub(crate) fn cast_type_of_column(ty: &ColumnType) -> Option<CastType> {
         | ColumnType::SparseVec(_)
         | ColumnType::Enum(_)
         | ColumnType::Oid
+        | ColumnType::Reg(_)
         | ColumnType::Bit(_) => return None,
     })
 }
@@ -848,6 +865,7 @@ pub(super) fn source_cast_kind(
         // bit 値は CAST の被演算子にできない（Issue #2023）。
         ExprType::Bit => SourceKind::Bit,
         ExprType::Oid => SourceKind::Known(CastKind::Oid),
+        ExprType::Reg(_) => SourceKind::Known(CastKind::Reg),
     }
 }
 
@@ -1088,6 +1106,7 @@ fn cast_src(kind: CastKind, ty: ExprType, array_elem: Option<ArrayElemType>) -> 
         (CastKind::Uuid, ExprType::Uuid) => Some(CastSrc::Uuid),
         (CastKind::Bytea, ExprType::Bytea) => Some(CastSrc::Bytea),
         (CastKind::Oid, ExprType::Oid) => Some(CastSrc::Oid),
+        (CastKind::Reg, ExprType::Reg(k)) => Some(CastSrc::Reg(k)),
         (CastKind::Array, ExprType::Array) => array_elem.map(CastSrc::Array),
         (CastKind::Int2, ExprType::Scalar) => Some(CastSrc::Int2),
         (CastKind::Int4, ExprType::Scalar) => Some(CastSrc::Int4),
@@ -1126,6 +1145,7 @@ fn cast_dst(target: &CastType) -> Option<CastDst> {
         CastType::Uuid => Some(CastDst::Uuid),
         CastType::Bytea => Some(CastDst::Bytea),
         CastType::Oid => Some(CastDst::Oid),
+        CastType::Reg(k) => Some(CastDst::Reg(*k)),
         CastType::Array(_) => target.array_elem_type().map(CastDst::Array),
     }
 }
@@ -1184,12 +1204,16 @@ fn bind_string_literal_as(
         | CastType::Uuid
         | CastType::Bytea
         | CastType::Oid
+        | CastType::Reg(_)
         | CastType::Array(_) => {
             let (Some(dst), Some(ty)) = (cast_dst(target), target.expr_type()) else {
                 return Err(not_implemented("unknown", target));
             };
             if crate::sql::udf_call::in_check_binding() {
                 return Err(not_implemented("unknown", target));
+            }
+            if matches!(target, CastType::Reg(_)) {
+                crate::sql::reg_resolve::require_scope()?;
             }
             if s.len() > crate::row_codec::MAX_TEXT_FIELD_LEN as usize {
                 return Err(SqlSurfaceError::payload_too_large(
@@ -1579,14 +1603,23 @@ pub(super) fn cast_bound_from(
         }
         _ => cast_rule(from_kind, target.kind()),
     };
-    if rule == CastRule::None {
+    // OID 別名型どうしの変換は種別が同じときだけ恒等（規則表は種別を区別しない）。
+    let reg_kind_mismatch = matches!((ty, target), (ExprType::Reg(a), CastType::Reg(b)) if a != *b);
+    if rule == CastRule::None || reg_kind_mismatch {
         return Err(SqlSurfaceError::CannotCoerce {
             from: match &source_array_ty {
                 Some(from_ty) => from_ty.pg_label(),
-                None => from_kind.label().to_string(),
+                None => match ty {
+                    ExprType::Reg(k) => k.type_name().to_string(),
+                    _ => from_kind.label().to_string(),
+                },
             },
             to: target.pg_label(),
         });
+    }
+    // 解決・整形は文のスコープの中だけで行う（スコープ外は `0A000`。fail-closed）。
+    if matches!(ty, ExprType::Reg(_)) || matches!(target, CastType::Reg(_)) {
+        crate::sql::reg_resolve::require_scope()?;
     }
     // 同じ要素型の配列どうしは値を変えない（修飾子つきの要素型は `array_elem_type` が拒否済み）。
     let same_array = source_array_ty.as_ref() == Some(target);
@@ -1640,31 +1673,32 @@ mod tests {
 
     /// 設計書の表（`docs/design/cast-conversion-rules.md`）を 21 行の記号列として持つ。
     /// 行・列の並びは `CastKind` の宣言順。
-    const DOC_TABLE: [(&str, &str); 21] = [
-        ("int4", "= i a i i i e io/a io/a io/a x x x x x x x x x x i"),
-        ("int8", "a = a i i i x io/a io/a io/a x x x x x x x x x x i"),
-        ("int2", "i i = i i i x io/a io/a io/a x x x x x x x x x x i"),
-        ("float4", "a a a = i a x io/a io/a io/a x x x x x x x x x x x"),
-        ("float8", "a a a a = a x io/a io/a io/a x x x x x x x x x x x"),
-        ("numeric", "a a a i i = x io/a io/a io/a x x x x x x x x x x x"),
-        ("bool", "e x x x x x = a a a x x x x x x x x x x x"),
-        ("text", "io/e io/e io/e io/e io/e io/e io/e = i i io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e"),
-        ("varchar", "io/e io/e io/e io/e io/e io/e io/e i = i io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e"),
-        ("bpchar", "io/e io/e io/e io/e io/e io/e io/e i i = io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e"),
-        ("date", "x x x x x x x io/a io/a io/a = x i i x x x x x x x"),
-        ("time", "x x x x x x x io/a io/a io/a x = x x i x x x x x x"),
-        ("timestamp", "x x x x x x x io/a io/a io/a a a = i x x x x x x x"),
-        ("timestamptz", "x x x x x x x io/a io/a io/a a a a = x x x x x x x"),
-        ("interval", "x x x x x x x io/a io/a io/a x a x x = x x x x x x"),
-        ("json", "x x x x x x x io/a io/a io/a x x x x x = a x x x x"),
-        ("jsonb", "e e e e e e e io/a io/a io/a x x x x x a = x x x x"),
-        ("uuid", "x x x x x x x io/a io/a io/a x x x x x x x = x x x"),
-        ("bytea", "x x x x x x x io/a io/a io/a x x x x x x x x = x x"),
-        ("array", "x x x x x x x io/a io/a io/a x x x x x x x x x elem x"),
-        ("oid", "a a x x x x x io/a io/a io/a x x x x x x x x x x ="),
+    const DOC_TABLE: [(&str, &str); 22] = [
+        ("int4", "= i a i i i e io/a io/a io/a x x x x x x x x x x i i"),
+        ("int8", "a = a i i i x io/a io/a io/a x x x x x x x x x x i i"),
+        ("int2", "i i = i i i x io/a io/a io/a x x x x x x x x x x i i"),
+        ("float4", "a a a = i a x io/a io/a io/a x x x x x x x x x x x x"),
+        ("float8", "a a a a = a x io/a io/a io/a x x x x x x x x x x x x"),
+        ("numeric", "a a a i i = x io/a io/a io/a x x x x x x x x x x x x"),
+        ("bool", "e x x x x x = a a a x x x x x x x x x x x x"),
+        ("text", "io/e io/e io/e io/e io/e io/e io/e = i i io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e"),
+        ("varchar", "io/e io/e io/e io/e io/e io/e io/e i = i io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e"),
+        ("bpchar", "io/e io/e io/e io/e io/e io/e io/e i i = io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e io/e"),
+        ("date", "x x x x x x x io/a io/a io/a = x i i x x x x x x x x"),
+        ("time", "x x x x x x x io/a io/a io/a x = x x i x x x x x x x"),
+        ("timestamp", "x x x x x x x io/a io/a io/a a a = i x x x x x x x x"),
+        ("timestamptz", "x x x x x x x io/a io/a io/a a a a = x x x x x x x x"),
+        ("interval", "x x x x x x x io/a io/a io/a x a x x = x x x x x x x"),
+        ("json", "x x x x x x x io/a io/a io/a x x x x x = a x x x x x"),
+        ("jsonb", "e e e e e e e io/a io/a io/a x x x x x a = x x x x x"),
+        ("uuid", "x x x x x x x io/a io/a io/a x x x x x x x = x x x x"),
+        ("bytea", "x x x x x x x io/a io/a io/a x x x x x x x x = x x x"),
+        ("array", "x x x x x x x io/a io/a io/a x x x x x x x x x elem x x"),
+        ("oid", "a a x x x x x io/a io/a io/a x x x x x x x x x x = i"),
+        ("reg", "a a x x x x x io/a io/a io/a x x x x x x x x x x i ="),
     ];
 
-    const KINDS: [(&str, CastKind); 21] = [
+    const KINDS: [(&str, CastKind); 22] = [
         ("int4", CastKind::Int4),
         ("int8", CastKind::Int8),
         ("int2", CastKind::Int2),
@@ -1686,6 +1720,7 @@ mod tests {
         ("bytea", CastKind::Bytea),
         ("array", CastKind::Array),
         ("oid", CastKind::Oid),
+        ("reg", CastKind::Reg),
     ];
 
     fn symbol(rule: CastRule) -> &'static str {
@@ -1703,7 +1738,7 @@ mod tests {
 
     /// 全 441 セルを設計書の表と照合する。失敗時はセルキー `<変換元>-><変換先>` を出す。
     #[test]
-    fn rule_table_matches_design_doc_for_all_441_cells() {
+    fn rule_table_matches_design_doc_for_all_484_cells() {
         let mut checked = 0;
         for (row_name, cells) in DOC_TABLE {
             let from = KINDS
@@ -1712,7 +1747,7 @@ mod tests {
                 .map(|(_, k)| *k)
                 .expect("row kind");
             let symbols: Vec<&str> = cells.split(' ').collect();
-            assert_eq!(symbols.len(), 21, "row {row_name}");
+            assert_eq!(symbols.len(), 22, "row {row_name}");
             for (col, sym) in symbols.iter().enumerate() {
                 let (col_name, to) = KINDS[col];
                 assert_eq!(
@@ -1723,7 +1758,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 441);
+        assert_eq!(checked, 484);
     }
 
     #[test]

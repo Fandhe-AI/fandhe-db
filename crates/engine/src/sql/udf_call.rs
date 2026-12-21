@@ -1796,6 +1796,9 @@ pub enum ExprType {
     /// `oid` 値（符号なし 32 ビット。Issue #4385）。`CAST` の結果・整数／文字列リテラルとの比較・
     /// 投影だけを受け付け、算術・集計・並べ替え・関数引数・`CASE` 等・代入は拒否する（fail-closed）。
     Oid,
+    /// `regtype`・`regproc`・`regnamespace` 値（Issue #4386）。`Oid` と同じ制限に加え、
+    /// 解決・整形は文のスコープ（`sql::reg_resolve`）の中だけで行う。
+    Reg(crate::oid_value::RegKind),
 }
 
 /// 評価結果の値。
@@ -1844,6 +1847,8 @@ pub enum ExprValue<'a> {
     Bit(crate::bit_string::BitString),
     /// `oid` 値（[`ExprType::Oid`] 参照）。
     Oid(u32),
+    /// OID 別名型の値（[`ExprType::Reg`] 参照）。
+    Reg(crate::oid_value::RegKind, u32),
     /// SQL の NULL（Issue #919・SQL-26、AC2 と Issue #921・SQL-26 の共有
     /// variant）。nullable TEXT 列参照・strict な関数への NULL 入力、および
     /// `CASE`／`COALESCE`／`NULLIF` の評価結果から生じる。呼び出し元
@@ -1869,6 +1874,7 @@ impl ExprValue<'_> {
             ExprValue::Bit(b) => usize::try_from(b.bit_len()).unwrap_or(usize::MAX),
             ExprValue::Numeric(_) => 32,
             ExprValue::Oid(_)
+            | ExprValue::Reg(..)
             | ExprValue::Scalar(_)
             | ExprValue::Bool(_)
             | ExprValue::Date(_)
@@ -2720,6 +2726,17 @@ pub(crate) fn builtin_signature(f: BuiltinFn) -> (&'static [ExprType], ExprType)
                 CastSrc::Uuid => &[ExprType::Uuid],
                 CastSrc::Bytea => &[ExprType::Bytea],
                 CastSrc::Oid => &[ExprType::Oid],
+                CastSrc::Reg(k) => match k {
+                    crate::oid_value::RegKind::Type => {
+                        &[ExprType::Reg(crate::oid_value::RegKind::Type)]
+                    }
+                    crate::oid_value::RegKind::Proc => {
+                        &[ExprType::Reg(crate::oid_value::RegKind::Proc)]
+                    }
+                    crate::oid_value::RegKind::Namespace => {
+                        &[ExprType::Reg(crate::oid_value::RegKind::Namespace)]
+                    }
+                },
                 CastSrc::Array(_) => &[ExprType::Array],
             };
             let ret = match c.to {
@@ -2741,6 +2758,7 @@ pub(crate) fn builtin_signature(f: BuiltinFn) -> (&'static [ExprType], ExprType)
                 CastDst::Uuid => ExprType::Uuid,
                 CastDst::Bytea => ExprType::Bytea,
                 CastDst::Oid => ExprType::Oid,
+                CastDst::Reg(k) => ExprType::Reg(k),
                 CastDst::Array(_) => ExprType::Array,
             };
             (args, ret)
@@ -3095,6 +3113,16 @@ impl UdfRegistry {
 
     /// `LANGUAGE sql|plpgsql` の関数を名前で引く（Issue #2218。`core::routine_call` と
     /// `sql::const_select` の呼び出し位置の畳み込みが使う）。
+    /// 登録済みの関数名（小文字）。OID 別名型の解決が「UDF 名は未対応」と「不在」を分けるために使う。
+    pub(crate) fn lowercase_names(&self) -> Vec<String> {
+        self.defs
+            .keys()
+            .chain(self.wasm.keys())
+            .chain(self.routines.keys())
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn get_routine(&self, name: &str) -> Option<&Arc<RoutineDefinition>> {
         self.routines.get(&name.to_ascii_lowercase())
     }
@@ -6238,6 +6266,7 @@ pub(crate) fn column_type_for_expr_type(ty: ExprType) -> Option<ColumnType> {
         // 長さ `n` は引数の `VECTOR` 列の次元から `expr_result_column_type` が決める。
         ExprType::Bit => None,
         ExprType::Oid => Some(ColumnType::Oid),
+        ExprType::Reg(k) => Some(ColumnType::Reg(k)),
         ExprType::Vector => None,
     }
 }
@@ -7058,6 +7087,7 @@ fn bind_is_distinct_from(
                     | ExprType::Interval
                     | ExprType::Bool
                     | ExprType::Oid
+                    | ExprType::Reg(_)
                     | ExprType::Json
             ) {
                 return Err(unsupported_operand());
@@ -7145,6 +7175,7 @@ pub(super) fn is_cast_only_type(ty: ExprType) -> bool {
             | ExprType::Array
             | ExprType::Bit
             | ExprType::Oid
+            | ExprType::Reg(_)
     )
 }
 
@@ -7456,7 +7487,7 @@ fn bind_expr_any_inner(
                     ColumnType::SparseVec(_) => Err(SqlSurfaceError::invalid_input(format!(
                         "column {name:?} cannot be used in an expression (SPARSEVEC columns are not supported)"
                     ))),
-                    ColumnType::Oid => Err(SqlSurfaceError::invalid_input(format!(
+                    ColumnType::Oid | ColumnType::Reg(_) => Err(SqlSurfaceError::invalid_input(format!(
                         "column {name:?} cannot be used in an expression (OID columns are not supported)"
                     ))),
                     ColumnType::Bit(_) => Err(SqlSurfaceError::invalid_input(format!(
@@ -7818,7 +7849,12 @@ fn bind_expr_any_inner(
                     ));
                 }
             }
-            if lt == ExprType::Oid || rt == ExprType::Oid {
+            if is_oid_like(lt) || is_oid_like(rt) {
+                if let (ExprType::Reg(a), ExprType::Reg(b)) = (lt, rt) {
+                    if a != b {
+                        return Err(oid_operator_missing());
+                    }
+                }
                 let l = coerce_to_oid(lhs, l, lt, env)?;
                 let r = coerce_to_oid(rhs, r, rt, env)?;
                 return bind_oid_binary(*op, l.0, l.1, r.0, r.1);
@@ -8403,6 +8439,7 @@ fn concat_class(ty: ExprType) -> ConcatClass {
         | ExprType::Interval
         | ExprType::Numeric
         | ExprType::Oid
+        | ExprType::Reg(_)
         | ExprType::Uuid => ConcatClass::Other,
     }
 }
@@ -9563,6 +9600,7 @@ fn column_type_label(ty: &ColumnType) -> &'static str {
         ColumnType::Interval => "interval",
         ColumnType::Bit(_) => "bit",
         ColumnType::Oid => "oid",
+        ColumnType::Reg(k) => k.type_name(),
         ColumnType::HalfVec(_) => "halfvec",
         ColumnType::Int8Vec(_) => "int8vec",
         ColumnType::SparseVec(_) => "sparsevec",
@@ -9721,6 +9759,9 @@ fn bind_unknown_literal_against(
         .ok_or_else(|| SqlSurfaceError::payload_too_large("expression is too large"))?;
     if other_ty == ExprType::Oid {
         return bind_oid_text_literal(s);
+    }
+    if let ExprType::Reg(k) = other_ty {
+        return bind_reg_text_literal(k, s);
     }
     if is_cast_only_type(other_ty) {
         return Err(cast_only_unsupported(other_ty));
@@ -10044,6 +10085,34 @@ fn bind_oid_text_literal(s: &str) -> Result<(BoundExpr, ExprType), SqlSurfaceErr
     ))
 }
 
+/// `oid` と OID 別名型の式型か（比較は `oid` へ落として行う）。
+fn is_oid_like(ty: ExprType) -> bool {
+    matches!(ty, ExprType::Oid | ExprType::Reg(_))
+}
+
+/// 型なし文字列リテラルを OID 別名型として束縛する（文のスコープで解決し、不在・構文不正を早期に報告する）。
+fn bind_reg_text_literal(
+    kind: crate::oid_value::RegKind,
+    s: &str,
+) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    use crate::sql::cast_value::{apply_cast, CastDst, CastFn, CastSrc};
+    crate::sql::reg_resolve::require_scope()?;
+    if s.len() > crate::row_codec::MAX_TEXT_FIELD_LEN as usize {
+        return Err(SqlSurfaceError::payload_too_large(
+            "string literal exceeds the maximum TEXT field length",
+        ));
+    }
+    let f = CastFn {
+        from: CastSrc::Text,
+        to: CastDst::Reg(kind),
+    };
+    apply_cast(f, ExprValue::Text(Cow::Borrowed(s)))?;
+    Ok((
+        crate::sql::cast::cast_node(f, BoundExpr::Text(s.to_string())),
+        ExprType::Reg(kind),
+    ))
+}
+
 /// `oid` との比較の相手を `oid` へ暗黙に変換する（PostgreSQL 17 は `int2`・`int4`・`int8` と
 /// 型なし文字列リテラルだけを暗黙変換する）。他の型は演算子が無い（`42883`）。
 fn coerce_to_oid(
@@ -10055,6 +10124,14 @@ fn coerce_to_oid(
     use crate::sql::cast_value::{CastDst, CastFn, CastSrc};
     match ty {
         ExprType::Oid => Ok((bound, ty)),
+        ExprType::Reg(k) => {
+            crate::sql::reg_resolve::require_scope()?;
+            let f = CastFn {
+                from: CastSrc::Reg(k),
+                to: CastDst::Oid,
+            };
+            Ok((crate::sql::cast::cast_node(f, bound), ExprType::Oid))
+        }
         ExprType::Scalar => {
             let from = match numeric_kind(expr, &bound, env) {
                 Some(NumericKind::Int2 | NumericKind::Int4) => CastSrc::Int4,
@@ -10085,6 +10162,31 @@ fn bind_oid_binary(
     r: BoundExpr,
     rt: ExprType,
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
+    use crate::sql::cast_value::{CastDst, CastFn, CastSrc};
+    if let (ExprType::Reg(a), ExprType::Reg(b)) = (lt, rt) {
+        if a != b {
+            return Err(oid_operator_missing());
+        }
+    }
+    // OID 別名型は `oid` へ落として比較する（`oid` との比較・同種どうしの比較）。
+    let to_oid = |bound: BoundExpr, ty: ExprType| match ty {
+        ExprType::Reg(k) => crate::sql::cast::cast_node(
+            CastFn {
+                from: CastSrc::Reg(k),
+                to: CastDst::Oid,
+            },
+            bound,
+        ),
+        _ => bound,
+    };
+    let (l, lt) = (
+        to_oid(l, lt),
+        if is_oid_like(lt) { ExprType::Oid } else { lt },
+    );
+    let (r, rt) = (
+        to_oid(r, rt),
+        if is_oid_like(rt) { ExprType::Oid } else { rt },
+    );
     let is_comparison = matches!(
         op,
         BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le | BinOp::Eq
@@ -10110,7 +10212,7 @@ fn bind_binary(
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
     // numeric 式（CAST の結果。Issue #1591）は比較・算術の演算子を持たない。型の取り違え
     // （42804）ではなく、未対応であることを `0A000` で fail-closed に示す。
-    if lt == ExprType::Oid || rt == ExprType::Oid {
+    if is_oid_like(lt) || is_oid_like(rt) {
         return bind_oid_binary(op, l, lt, r, rt);
     }
     if is_cast_only_type(lt) || is_cast_only_type(rt) {
@@ -12264,6 +12366,7 @@ pub(crate) fn json_value_from_expr_value(
         | ExprValue::Bytes(_)
         | ExprValue::Array(_)
         | ExprValue::Oid(_)
+        | ExprValue::Reg(..)
         | ExprValue::Bit(_) => {
             return Err(SqlSurfaceError::FeatureNotSupported {
                 detail: "a value produced by CAST cannot be converted to json yet".to_string(),
@@ -12296,6 +12399,7 @@ fn json_object_key(v: &ExprValue<'_>) -> Result<String, SqlSurfaceError> {
         | ExprValue::Bytes(_)
         | ExprValue::Array(_)
         | ExprValue::Oid(_)
+        | ExprValue::Reg(..)
         | ExprValue::Bit(_) => Err(SqlSurfaceError::FeatureNotSupported {
             detail: "a value produced by CAST cannot be converted to json yet".to_string(),
         }),

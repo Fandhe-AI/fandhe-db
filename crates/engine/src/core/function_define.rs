@@ -49,6 +49,7 @@ fn sql_type_name_of(ty: &CastType) -> Result<SqlColumnTypeName, SqlSurfaceError>
         CastType::Uuid => SqlColumnTypeName::Uuid,
         CastType::Bytea => SqlColumnTypeName::Bytea,
         CastType::Oid => SqlColumnTypeName::Oid,
+        CastType::Reg(k) => SqlColumnTypeName::Reg(*k),
         CastType::Array(_) => {
             let mut ndims: u8 = 0;
             let mut cur = ty;

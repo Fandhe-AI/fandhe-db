@@ -124,6 +124,13 @@ fn write_cell(out: &mut String, cell: &Cell) -> Result<(), ResponseEncodeError> 
             out.push('"');
             Ok(())
         }
+        // OID 別名型は解決済みの表示文字列を JSON 文字列で返す（Issue #4386）。
+        Cell::Reg { text, .. } => {
+            out.push('"');
+            escape_json_string_into(out, text);
+            out.push('"');
+            Ok(())
+        }
         // `oid` は符号なし 32 ビットで JSON number の安全整数に収まる（Issue #4385）。
         Cell::Oid(v) => {
             let _ = write!(out, "{v}");
@@ -460,6 +467,7 @@ fn nosql_type_name(meta: &ColumnMeta) -> &'static str {
             ColumnType::Interval => "interval",
             ColumnType::Bit(_) => "bit",
             ColumnType::Oid => "oid",
+            ColumnType::Reg(k) => k.type_name(),
             ColumnType::HalfVec(_) => "halfvec",
             ColumnType::Int8Vec(_) => "int8vec",
             ColumnType::SparseVec(_) => "sparsevec",

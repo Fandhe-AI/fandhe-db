@@ -259,6 +259,7 @@ fn decode_tier_for(schema: &TableSchema, bound: &BoundScan) -> (DecodeTier, Vec<
                         | ColumnType::Interval
                         | ColumnType::Bit(_)
                         | ColumnType::Oid
+                        | ColumnType::Reg(_)
                         | ColumnType::HalfVec(_)
                         | ColumnType::Int8Vec(_)
                         | ColumnType::SparseVec(_)
@@ -942,7 +943,9 @@ pub(crate) fn push_scalar_column_cell(
             }
             Some(None) | None => cells.push(Cell::Null),
         },
-        ColumnType::Oid => return Err(scan_bug("oid is not a stored column type")),
+        ColumnType::Oid | ColumnType::Reg(_) => {
+            return Err(scan_bug("oid is not a stored column type"))
+        }
         ColumnType::Bit(_) => match scanned.get(*index) {
             Some(Some(row_codec::ScalarRef::Bit(r))) => {
                 cells.push(Cell::Bit(try_alloc_bit_for_budget(
@@ -1105,6 +1108,7 @@ pub(crate) fn computed_value_to_cell(
             *byte_budget = try_accumulate_budget(*byte_budget, 10, max_result_bytes)?;
             Cell::Oid(v)
         }
+        ExprValue::Reg(k, v) => crate::sql::reg_resolve::reg_cell(k, v)?,
         ExprValue::Bit(b) => {
             let n = usize::try_from(b.bit_len()).unwrap_or(usize::MAX);
             *byte_budget = try_accumulate_budget(*byte_budget, n, max_result_bytes)?;

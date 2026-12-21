@@ -233,7 +233,10 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
 /// （TABLE-27 (7)・Issue #1718）。`Expr` の全 variant を網羅し `_ =>` を置かない。
 /// 呼び出し元は `core.rs` の FROM なし SELECT の実行腕で、含まない文では SCHEMA の照会
 /// （probe）を一切行わないための判定に使う。
-fn expr_uses_schema_fn(expr: &Expr) -> bool {
+fn expr_any(expr: &Expr, hit: &dyn Fn(&Expr) -> bool) -> bool {
+    if hit(expr) {
+        return true;
+    }
     match expr {
         Expr::Number(_)
         | Expr::String(_)
@@ -244,64 +247,81 @@ fn expr_uses_schema_fn(expr: &Expr) -> bool {
         | Expr::TimeLiteral(_)
         | Expr::TimestampTzLiteral { .. }
         | Expr::ValueFunction { .. } => false,
-        Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => expr_uses_schema_fn(expr),
+        Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => expr_any(expr, hit),
         Expr::ArrayConstructor(_) | Expr::Subscript { .. } | Expr::Quantified { .. } => expr
             .array_expr_children()
             .into_iter()
             .flatten()
-            .any(expr_uses_schema_fn),
+            .any(|e| expr_any(e, hit)),
         Expr::SqlJsonQuery(q) => {
-            expr_uses_schema_fn(&q.context)
-                || expr_uses_schema_fn(&q.path)
-                || q.passing.iter().any(|(_, e)| expr_uses_schema_fn(e))
+            expr_any(&q.context, hit)
+                || expr_any(&q.path, hit)
+                || q.passing.iter().any(|(_, e)| expr_any(e, hit))
                 || [&q.on_empty, &q.on_error].into_iter().flatten().any(|b| {
                     matches!(
                         b,
-                        crate::sql::udf_call::SqlJsonBehavior::Default(e) if expr_uses_schema_fn(e)
+                        crate::sql::udf_call::SqlJsonBehavior::Default(e) if expr_any(e, hit)
                     )
                 })
         }
-        Expr::Ident(n) => n.eq_ignore_ascii_case("current_schema"),
-        Expr::Call { name, args } => {
-            crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase())
-                || args.iter().any(expr_uses_schema_fn)
-        }
+        Expr::Ident(_) => false,
+        Expr::Call { args, .. } => args.iter().any(|e| expr_any(e, hit)),
         Expr::Binary { lhs, rhs, .. }
         | Expr::JsonAccess { lhs, rhs, .. }
-        | Expr::VectorDistance { lhs, rhs, .. } => {
-            expr_uses_schema_fn(lhs) || expr_uses_schema_fn(rhs)
-        }
+        | Expr::VectorDistance { lhs, rhs, .. } => expr_any(lhs, hit) || expr_any(rhs, hit),
         Expr::Case {
             operand,
             whens,
             else_result,
         } => {
-            operand.as_deref().is_some_and(expr_uses_schema_fn)
+            operand.as_deref().is_some_and(|e| expr_any(e, hit))
                 || whens
                     .iter()
-                    .any(|(c, r)| expr_uses_schema_fn(c) || expr_uses_schema_fn(r))
-                || else_result.as_deref().is_some_and(expr_uses_schema_fn)
+                    .any(|(c, r)| expr_any(c, hit) || expr_any(r, hit))
+                || else_result.as_deref().is_some_and(|e| expr_any(e, hit))
         }
-        Expr::Coalesce(args) => args.iter().any(expr_uses_schema_fn),
+        Expr::Coalesce(args) => args.iter().any(|e| expr_any(e, hit)),
         Expr::NullIf(lhs, rhs)
         | Expr::IsDistinctFrom { lhs, rhs, .. }
         | Expr::RegexMatch {
             lhs, pattern: rhs, ..
-        } => expr_uses_schema_fn(lhs) || expr_uses_schema_fn(rhs),
+        } => expr_any(lhs, hit) || expr_any(rhs, hit),
     }
 }
 
+/// `current_schema` 系の葉か。
+fn is_schema_fn_leaf(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(n) => n.eq_ignore_ascii_case("current_schema"),
+        Expr::Call { name, .. } => {
+            crate::sql::udf_call::is_schema_fn_name(&name.to_ascii_lowercase())
+        }
+        _ => false,
+    }
+}
+
+/// OID 別名型への `CAST` の葉か。
+fn is_reg_cast_leaf(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Cast {
+            ty: crate::sql::cast::CastType::Reg(_),
+            ..
+        }
+    )
+}
+
 /// 検証済みの FROM なし SELECT が `current_schema` 系を含むか（投影・集計引数・`WHERE`・`HAVING`）。
-pub(crate) fn uses_schema_fn(validated: &ValidatedConstSelect) -> bool {
+fn uses_leaf(validated: &ValidatedConstSelect, hit: &dyn Fn(&Expr) -> bool) -> bool {
     let item_uses = validated.items().iter().any(|i| match i.aggregate() {
         Some(agg) => match &agg.arg {
             AggregateArg::Star => false,
-            AggregateArg::Expr(e) => expr_uses_schema_fn(e),
+            AggregateArg::Expr(e) => expr_any(e, hit),
         },
-        None => expr_uses_schema_fn(i.expr()),
+        None => expr_any(i.expr(), hit),
     });
     let cond_uses = |c: &ConstSelectCondition| match c {
-        ConstSelectCondition::Expr(e) => expr_uses_schema_fn(e),
+        ConstSelectCondition::Expr(e) => expr_any(e, hit),
         ConstSelectCondition::Bool(_) | ConstSelectCondition::Null => false,
     };
     item_uses
@@ -310,9 +330,19 @@ pub(crate) fn uses_schema_fn(validated: &ValidatedConstSelect) -> bool {
             cond_uses(h.condition())
                 || h.aggregates().iter().any(|a| match &a.arg {
                     AggregateArg::Star => false,
-                    AggregateArg::Expr(e) => expr_uses_schema_fn(e),
+                    AggregateArg::Expr(e) => expr_any(e, hit),
                 })
         })
+}
+
+/// 検証済みの FROM なし SELECT が `current_schema` 系を含むか。
+pub(crate) fn uses_schema_fn(validated: &ValidatedConstSelect) -> bool {
+    uses_leaf(validated, &is_schema_fn_leaf)
+}
+
+/// 検証済みの FROM なし SELECT が OID 別名型への `CAST` を含むか（含まない文では可視集合を読まない）。
+pub(crate) fn uses_reg_types(validated: &ValidatedConstSelect) -> bool {
+    uses_leaf(validated, &is_reg_cast_leaf)
 }
 
 /// 数値リテラルを PostgreSQL 同様の型（`integer` → `bigint` → `numeric`）で定数化する。
@@ -596,6 +626,7 @@ pub(crate) fn expr_value_to_cell(
         ExprValue::Array(a) => Cell::Array(a),
         ExprValue::Bit(b) => Cell::Bit(b),
         ExprValue::Oid(v) => Cell::Oid(v),
+        ExprValue::Reg(k, v) => crate::sql::reg_resolve::reg_cell(k, v)?,
     })
 }
 

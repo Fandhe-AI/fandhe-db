@@ -1118,6 +1118,7 @@ pub(crate) fn bind_integer_literal(
         | ColumnType::Interval
         | ColumnType::Bit(_)
         | ColumnType::Oid
+        | ColumnType::Reg(_)
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)
@@ -1303,6 +1304,7 @@ pub(crate) fn bind_datetime_literal(
         | ColumnType::Boolean
         | ColumnType::Bit(_)
         | ColumnType::Oid
+        | ColumnType::Reg(_)
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)
@@ -1871,6 +1873,7 @@ pub(crate) fn vector_column(schema: &TableSchema) -> Result<(usize, u32), SqlSur
             | ColumnType::Interval
             | ColumnType::Bit(_)
             | ColumnType::Oid
+            | ColumnType::Reg(_)
             | ColumnType::HalfVec(_)
             | ColumnType::Int8Vec(_)
             | ColumnType::SparseVec(_)
@@ -1974,6 +1977,7 @@ pub(crate) fn text_column_index(
                 | ColumnType::Interval
                 | ColumnType::Bit(_)
                 | ColumnType::Oid
+                | ColumnType::Reg(_)
                 | ColumnType::HalfVec(_)
                 | ColumnType::Int8Vec(_)
                 | ColumnType::SparseVec(_)
@@ -4792,7 +4796,7 @@ fn bind_insert_row(
                     "column {name:?} expects an int8vec literal, got a non-vector literal"
                 )))
             }
-            (ColumnType::Oid, _) => {
+            (ColumnType::Oid | ColumnType::Reg(_), _) => {
                 return Err(SqlSurfaceError::FeatureNotSupported {
                     detail: "column type oid is not supported".to_string(),
                 })
@@ -4986,6 +4990,7 @@ pub(crate) fn bind_json_literal(
         | ColumnType::Interval
         | ColumnType::Bit(_)
         | ColumnType::Oid
+        | ColumnType::Reg(_)
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)
@@ -5375,7 +5380,7 @@ pub(crate) fn bind_set_assignments(
                     "column {name:?} expects an int8vec literal, got a non-vector literal"
                 )))
             }
-            (ColumnType::Oid, _) => {
+            (ColumnType::Oid | ColumnType::Reg(_), _) => {
                 return Err(SqlSurfaceError::FeatureNotSupported {
                     detail: "column type oid is not supported".to_string(),
                 })
@@ -7083,7 +7088,7 @@ fn bind_upsert_assignments(
                             "column {name:?} expects an int8vec literal, got a non-vector literal"
                         )))
                     }
-                    (ColumnType::Oid, _) => {
+                    (ColumnType::Oid | ColumnType::Reg(_), _) => {
                         return Err(SqlSurfaceError::FeatureNotSupported {
                             detail: "column type oid is not supported".to_string(),
                         })
@@ -7338,7 +7343,7 @@ fn bind_file_insert(
                     "column {name:?}: INTERVAL column is not supported for file-form INSERT"
                 )))
             }
-            (ColumnType::Oid, _) => {
+            (ColumnType::Oid | ColumnType::Reg(_), _) => {
                 return Err(SqlSurfaceError::FeatureNotSupported {
                     detail: "column type oid is not supported".to_string(),
                 })
@@ -8622,9 +8627,11 @@ fn resolve_aggregate_input(
                     (ColumnType::Bpchar(_), _) => Err(SqlSurfaceError::undefined_function(
                         format!("column {name:?} is CHAR and cannot be used with SUM/AVG/MIN/MAX"),
                     )),
-                    (ColumnType::Oid, _) => Err(SqlSurfaceError::undefined_function(format!(
-                        "column {name:?} is OID and cannot be used with aggregate functions"
-                    ))),
+                    (ColumnType::Oid | ColumnType::Reg(_), _) => {
+                        Err(SqlSurfaceError::undefined_function(format!(
+                            "column {name:?} is OID and cannot be used with aggregate functions"
+                        )))
+                    }
                     // BIT(n) 列は集計の対象外（TABLE-48 (1) のビット列関数は 42883。Issue #2021）。
                     (ColumnType::Bit(_), _) => Err(SqlSurfaceError::undefined_function(format!(
                         "column {name:?} is BIT and cannot be used with aggregate functions"
@@ -8797,7 +8804,7 @@ fn resolve_aggregate_input(
                 | ExprType::Uuid
                 | ExprType::Bytea
                 | ExprType::Bit
-                | ExprType::Oid
+                | ExprType::Oid | ExprType::Reg(_)
                 | ExprType::Array
                     if func.is_variance_family() =>
                 {
@@ -8871,7 +8878,7 @@ fn resolve_aggregate_input(
                 | ExprType::Bytea
                 | ExprType::Array
                 | ExprType::Bit
-                | ExprType::Oid => {
+                | ExprType::Oid | ExprType::Reg(_) => {
                     Err(SqlSurfaceError::FeatureNotSupported {
                         detail: "aggregates over CAST result expressions are not supported yet"
                             .to_string(),
@@ -9276,6 +9283,7 @@ fn bind_array_agg_value(
             ColumnType::Bpchar(_)
             | ColumnType::Bit(_)
             | ColumnType::Oid
+            | ColumnType::Reg(_)
             | ColumnType::HalfVec(_)
             | ColumnType::Int8Vec(_)
             | ColumnType::SparseVec(_)
@@ -9579,9 +9587,11 @@ fn resolve_count_distinct_input(
                     ColumnType::Vector(_) => Err(SqlSurfaceError::invalid_input(format!(
                         "column {name:?} is VECTOR and cannot be used with COUNT(DISTINCT ...)"
                     ))),
-                    ColumnType::Oid => Err(SqlSurfaceError::invalid_input(format!(
-                        "column {name:?} is OID and cannot be used with COUNT(DISTINCT ...)"
-                    ))),
+                    ColumnType::Oid | ColumnType::Reg(_) => {
+                        Err(SqlSurfaceError::invalid_input(format!(
+                            "column {name:?} is OID and cannot be used with COUNT(DISTINCT ...)"
+                        )))
+                    }
                     ColumnType::Bit(_) => Err(SqlSurfaceError::invalid_input(format!(
                         "column {name:?} is BIT and cannot be used with COUNT(DISTINCT ...)"
                     ))),
@@ -9675,7 +9685,8 @@ fn resolve_count_distinct_input(
                 | ExprType::Bytea
                 | ExprType::Array
                 | ExprType::Bit
-                | ExprType::Oid => Err(SqlSurfaceError::FeatureNotSupported {
+                | ExprType::Oid
+                | ExprType::Reg(_) => Err(SqlSurfaceError::FeatureNotSupported {
                     detail: "aggregates over CAST result expressions are not supported yet"
                         .to_string(),
                 }),
@@ -10394,6 +10405,7 @@ fn resolve_order_kind(ty: &ColumnType) -> Option<OrderKind> {
         ColumnType::Vector(_)
         | ColumnType::Bit(_)
         | ColumnType::Oid
+        | ColumnType::Reg(_)
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)
@@ -10543,7 +10555,8 @@ fn order_kind_for_expr_type(
         | ExprType::Bytea
         | ExprType::Array
         | ExprType::Bit
-        | ExprType::Oid => Err(SqlSurfaceError::FeatureNotSupported {
+        | ExprType::Oid
+        | ExprType::Reg(_) => Err(SqlSurfaceError::FeatureNotSupported {
             detail: "ORDER BY a CAST result expression is not supported yet".to_string(),
         }),
     }
@@ -10578,6 +10591,7 @@ fn group_key_kind_for_expr_type(
         | ExprType::Bytea
         | ExprType::Bit
         | ExprType::Oid
+        | ExprType::Reg(_)
         | ExprType::Array => Err(SqlSurfaceError::FeatureNotSupported {
             detail: "GROUP BY on an expression of this type is not supported yet".to_string(),
         }),
@@ -11924,6 +11938,7 @@ fn resolve_window_key(name: &str, schema: &TableSchema) -> Result<WindowKeyRef, 
             | ColumnType::Interval
             | ColumnType::Bit(_)
             | ColumnType::Oid
+            | ColumnType::Reg(_)
             | ColumnType::HalfVec(_)
             | ColumnType::Int8Vec(_)
             | ColumnType::SparseVec(_)

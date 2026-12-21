@@ -4503,3 +4503,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: `cast-conversion-rules.md`「Issue #4385 で確定した差分」・`wire-type-oid-mapping.md`「Issue #4385 追記」。PG17 との照合は `scripts/pg17_compare/oid_type/`（`fandhe_only_rejections.scn` 以外は一致）。
 - テスト: `sql_oid_type.rs`（engine）、`wire_oid_type.rs`（wire-server）、`oid_value` の単体テスト、規則表の 441 セル照合。拒否の固定は `tracked: #3562`。
 - 対象外: binary 形式・Parse での OID 26 の宣言・`oid` の列型・並べ替え・集計・集合演算・代入・`pg_catalog.oid` の修飾（#3562 の P1・P3）、OID 別名の型（#4386・#4387・#4388）、カタログの提供（#3562 の I2）。
+
+## Issue #4386: `regtype`・`regproc`・`regnamespace` の入出力（SQL-47 のポインタ。親 #3344 の 3-2）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: `RegKind`・各 enum の `Reg` variant・`builtin_catalog`（PG17 実測の固定行）・`sql/reg_resolve.rs`・`core/reg_scope.rs`（最上位の FROM なし SELECT だけでスコープを張る）・規則表の 22×22 化・`WireType` の 3 型。
+- 判断: I2・P1 の前提が未達のまま #4385 の方式で進めた。U6・U7 は推奨の既定でオーナー未承認。PG17 との差は `cast-conversion-rules.md`「Issue #4386 で確定した差分」に記録。
+- テスト: `sql_reg_types.rs`・`wire_reg_types.rs`・`builtin_catalog` と `reg_resolve` の単体テスト。拒否の固定は `tracked: #3562`（一時スキーマは #3346）。
+- 対象外: 修飾型名（`pg_catalog.regtype`）・カタログ relation・`to_regtype`・`format_type`・FROM つき・UDF 名の regproc・binary 形式・宣言 OID（#3562）、一時スキーマ OID（#3346）、regclass（#4387）、regrole・regprocedure（#4388）。スキーマ自身の OID 払い出しは受け皿なし（要オーナー判断）。

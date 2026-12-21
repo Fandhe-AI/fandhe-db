@@ -300,7 +300,7 @@ pub(crate) fn cell_payload_bytes(cell: &Cell) -> usize {
         Cell::Text(s) => s.len(),
         Cell::Bytes(b) => b.len(),
         // wire／HTTP 応答のテキスト展開（ビット数と同じ文字数）後の大きさで課金する。
-        Cell::Oid(_) => 10,
+        Cell::Oid(_) | Cell::Reg { .. } => 10,
         Cell::Bit(v) => usize::try_from(v.bit_len()).unwrap_or(usize::MAX),
         // SPARSEVEC はテキスト整形後のおおよその大きさ（非ゼロ 1 要素あたり 32 バイト）で課金する。
         Cell::SparseVec(v) => v.nnz().saturating_mul(32),
