@@ -1108,7 +1108,13 @@ pub(crate) fn computed_value_to_cell(
             *byte_budget = try_accumulate_budget(*byte_budget, 10, max_result_bytes)?;
             Cell::Oid(v)
         }
-        ExprValue::Reg(k, v) => crate::sql::reg_resolve::reg_cell(k, v)?,
+        ExprValue::Reg(k, v) => {
+            let cell = crate::sql::reg_resolve::reg_cell(k, v)?;
+            if let Cell::Reg { text, .. } = &cell {
+                *byte_budget = try_accumulate_budget(*byte_budget, text.len(), max_result_bytes)?;
+            }
+            cell
+        }
         ExprValue::Bit(b) => {
             let n = usize::try_from(b.bit_len()).unwrap_or(usize::MAX);
             *byte_budget = try_accumulate_budget(*byte_budget, n, max_result_bytes)?;

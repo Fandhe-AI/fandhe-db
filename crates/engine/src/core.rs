@@ -14823,7 +14823,13 @@ impl EngineCore {
         // テーブルの有無に関わらず autocommit と同じ実行本体へ直接委譲する。
         if let Statement::ConstSelect(validated) = &stmt {
             let writer = Self::schema_resolve_writer(txn)?;
-            return self.execute_const_select_top(ctx, session, validated, writer);
+            // reg 型の可視集合は文の読み取り元に合わせる（同じ Tx の DROP・CREATE を見る）。
+            let reg_src = match txn.read_source()? {
+                TxnReadSource::Writer(w) => reg_scope::RegSrc::Writer(w),
+                TxnReadSource::BeginSnapshot(r) => reg_scope::RegSrc::Snapshot(r),
+                TxnReadSource::Committed => reg_scope::RegSrc::Committed,
+            };
+            return self.execute_const_select_top(ctx, session, validated, writer, reg_src);
         }
         let write_txn = match txn.read_source()? {
             // writer 取得前は `BEGIN` 時点のスナップショットで読む（SQL-19・SQL-31・Issue #2403）。
@@ -17553,9 +17559,14 @@ impl EngineCore {
             // SQL-43（Issue #1531）: `FROM` なし定数式 SELECT。テーブル・スナップ
             // ショットに触れず、`PolicyContext` を要する本入口からのみ到達する。
             // `execute_read_statement` には渡さない（読み取り源を持たない）。
-            crate::sql::allowlist::Statement::ConstSelect(validated) => {
-                self.execute_const_select_top(ctx, session, &validated, None)
-            }
+            crate::sql::allowlist::Statement::ConstSelect(validated) => self
+                .execute_const_select_top(
+                    ctx,
+                    session,
+                    &validated,
+                    None,
+                    reg_scope::RegSrc::Committed,
+                ),
             // TABLE-42・Issue #1664: matview の葉は `BufferedView` の本文としてのみ現れ、単独の
             // 文としては生成されない（防御的に fail-closed）。
             crate::sql::allowlist::Statement::MaterializedView(_) => {

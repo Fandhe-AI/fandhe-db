@@ -142,7 +142,8 @@ struct Word {
 enum Piece {
     Word(Word),
     Dot,
-    Typmod,
+    /// 修飾子の引数の個数。
+    Typmod(usize),
     Array,
 }
 
@@ -204,20 +205,38 @@ fn lex(s: &str, allow_decor: bool) -> Result<Vec<Piece>, ()> {
                 quoted: false,
             }));
         } else if allow_decor && c == '(' {
+            // 引数は符号つき整数のカンマ区切り（空・空の要素は構文エラー）。
             i += 1;
+            let mut count = 0usize;
+            let mut digits = 0usize;
             loop {
                 match chars.get(i) {
                     Some(')') => {
+                        if digits == 0 {
+                            return Err(());
+                        }
+                        count += 1;
                         i += 1;
                         break;
                     }
-                    Some(ch) if ch.is_ascii_digit() || matches!(ch, ',' | ' ' | '+' | '-') => {
+                    Some(',') => {
+                        if digits == 0 {
+                            return Err(());
+                        }
+                        count += 1;
+                        digits = 0;
                         i += 1;
                     }
+                    Some(ch) if ch.is_ascii_digit() => {
+                        digits += 1;
+                        i += 1;
+                    }
+                    Some(' ') => i += 1,
+                    Some('+' | '-') if digits == 0 => i += 1,
                     _ => return Err(()),
                 }
             }
-            out.push(Piece::Typmod);
+            out.push(Piece::Typmod(count));
         } else if allow_decor && c == '[' {
             i += 1;
             while chars.get(i).is_some_and(char::is_ascii_digit) {
@@ -333,9 +352,10 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
         let ok = match (prev, p) {
             (Some(Piece::Array), Piece::Array) => true,
             (Some(Piece::Array), _) => false,
-            (Some(Piece::Word(_)), Piece::Typmod) => true,
-            (Some(Piece::Word(_) | Piece::Typmod), Piece::Array) => true,
-            (_, Piece::Typmod | Piece::Array) => false,
+            (Some(Piece::Typmod(_)), Piece::Dot) => false,
+            (Some(Piece::Word(_)), Piece::Typmod(_)) => true,
+            (Some(Piece::Word(_) | Piece::Typmod(_)), Piece::Array) => true,
+            (_, Piece::Typmod(_) | Piece::Array) => false,
             _ => true,
         };
         if !ok {
@@ -343,12 +363,16 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
         }
         prev = Some(p);
     }
-    let has_typmod = pieces.contains(&Piece::Typmod);
+    let typmod_args = pieces.iter().find_map(|p| match p {
+        Piece::Typmod(n) => Some(*n),
+        _ => None,
+    });
+    let has_typmod = typmod_args.is_some();
     let is_array = pieces.contains(&Piece::Array);
     // 修飾子・配列記号は語の並びの後ろにだけ置ける（途中の `(..)` は複数語型の `timestamp(3) with ...`）。
     let core: Vec<Piece> = pieces
         .into_iter()
-        .filter(|p| !matches!(p, Piece::Typmod | Piece::Array))
+        .filter(|p| !matches!(p, Piece::Typmod(_) | Piece::Array))
         .collect();
     let has_dot = core.contains(&Piece::Dot);
     let hit = if has_dot {
@@ -387,6 +411,13 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
             "type modifier is not allowed for type \"{}\"",
             echo(typname_for_mod)
         )));
+    }
+    // 引数の個数は `numeric` が 1〜2、それ以外は 1 つ。
+    if let (Some(n), TypeHit::Builtin(t)) = (typmod_args, &hit) {
+        let max = if t.typname == "numeric" { 2 } else { 1 };
+        if n == 0 || n > max {
+            return Err(syntax());
+        }
     }
     match (hit, is_array) {
         (TypeHit::Builtin(t), false) => Ok(t.oid),
@@ -701,6 +732,23 @@ mod tests {
     }
 
     #[test]
+    fn regtype_rejects_malformed_modifiers() {
+        with(|| {
+            for input in [
+                "varchar()",
+                "varchar(,)",
+                "varchar(1,2)",
+                "varchar(1,)",
+                "numeric(1,2,3)",
+                "pg_catalog(10).varchar",
+            ] {
+                assert!(parse_reg(RegKind::Type, input).is_err(), "{input}");
+            }
+            assert_eq!(parse_reg(RegKind::Type, "numeric(10, 2)").unwrap(), 1700);
+        });
+    }
+
+    #[test]
     fn regtype_builtin_forms() {
         with(|| {
             for (input, want) in [
@@ -728,6 +776,7 @@ mod tests {
     }
 
     #[test]
+    // intentional: docs/design/system-catalog-tenant-boundary.md
     fn regtype_errors_match_pg_codes() {
         with(|| {
             for (input, c) in [
@@ -760,6 +809,7 @@ mod tests {
     }
 
     #[test]
+    // intentional: docs/design/system-catalog-tenant-boundary.md
     fn regtype_enum_resolution_follows_search_path_and_qualification() {
         with(|| {
             assert_eq!(parse_reg(RegKind::Type, "mood").unwrap(), 16500);
@@ -809,6 +859,7 @@ mod tests {
     }
 
     #[test]
+    // intentional: docs/design/system-catalog-tenant-boundary.md
     fn regproc_and_regnamespace() {
         with(|| {
             assert_eq!(parse_reg(RegKind::Proc, "array_in").unwrap(), 750);
@@ -850,6 +901,7 @@ mod tests {
     }
 
     #[test]
+    // intentional: docs/design/system-catalog-tenant-boundary.md
     fn outside_scope_is_rejected_and_types_only_skips_the_catalog() {
         assert_eq!(
             code(&parse_reg(RegKind::Type, "int4").unwrap_err()),

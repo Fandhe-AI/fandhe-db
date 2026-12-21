@@ -377,6 +377,7 @@ impl CastType {
     pub fn pg_label(&self) -> String {
         match self {
             CastType::Array(elem) => format!("{}[]", elem.pg_label()),
+            CastType::Reg(k) => k.type_name().to_string(),
             other => other.kind().label().to_string(),
         }
     }

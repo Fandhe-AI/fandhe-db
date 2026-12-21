@@ -123,6 +123,7 @@ fn builtin_input_and_output_match_pg17() {
 }
 
 #[test]
+// intentional: docs/design/system-catalog-tenant-boundary.md
 fn builtin_errors_use_pg17_sqlstates() {
     let (core, _g) = world("reg-errors");
     for (sql, want) in [
@@ -371,6 +372,7 @@ fn foreign_oid_values_never_resolve_to_other_tenants_names() {
 
 /// 明示 Tx の中で足した SCHEMA は、文と同じ読み取り元（共有 write txn）から同じ Tx の中でだけ見える。
 #[test]
+// intentional: docs/design/system-catalog-tenant-boundary.md
 fn schema_added_in_the_transaction_is_visible_only_inside_it() {
     let (core, _g) = world("reg-txn");
     let mut s = session();

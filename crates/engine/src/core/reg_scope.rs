@@ -17,6 +17,17 @@ fn limit_exceeded() -> SqlSurfaceError {
     SqlSurfaceError::payload_too_large("too many visible objects for reg type resolution")
 }
 
+/// 可視集合の読み取り元。明示 Tx では文の読み取り元（`TxnReadSource`）に合わせる。
+#[derive(Clone, Copy)]
+pub(crate) enum RegSrc<'a> {
+    /// 文ごとの確定済みスナップショット。
+    Committed,
+    /// `BEGIN` 時点のスナップショット。
+    Snapshot(&'a redb::ReadTransaction),
+    /// 共有 write txn（未 commit の変更が見える）。
+    Writer(&'a redb::WriteTransaction),
+}
+
 impl EngineCore {
     /// 自テナントの可視集合を `src` から作る。`visible` は SCHEMA の USAGE 判定（不可視は載せない）。
     fn build_reg_snapshot<R: ReadSource>(
@@ -93,7 +104,7 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &SessionState,
         validated: &ValidatedConstSelect,
-        writer: Option<&redb::WriteTransaction>,
+        src: RegSrc<'_>,
     ) -> Result<Option<RegScope>, SqlSurfaceError> {
         if !crate::sql::const_select::uses_reg_types(validated) {
             return Ok(None);
@@ -104,10 +115,15 @@ impl EngineCore {
             ));
         }
         let tenant = ctx.tenant_id();
+        let writer = match src {
+            RegSrc::Writer(w) => Some(w),
+            _ => None,
+        };
         let visible = |name: &str| self.schema_visible_for_src(ctx, session, name, writer);
-        let snap = match writer {
-            Some(w) => self.build_reg_snapshot(w, tenant, session, &visible)?,
-            None => {
+        let snap = match src {
+            RegSrc::Writer(w) => self.build_reg_snapshot(w, tenant, session, &visible)?,
+            RegSrc::Snapshot(r) => self.build_reg_snapshot(r, tenant, session, &visible)?,
+            RegSrc::Committed => {
                 let rt = self
                     .storage
                     .begin_read()
@@ -129,8 +145,9 @@ impl EngineCore {
         session: &mut SessionState,
         validated: &ValidatedConstSelect,
         writer: Option<&redb::WriteTransaction>,
+        reg_src: RegSrc<'_>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
-        let _reg = self.enter_reg_scope(ctx, session, validated, writer)?;
+        let _reg = self.enter_reg_scope(ctx, session, validated, reg_src)?;
         self.execute_const_select_src(ctx, session, validated, writer)
     }
 }
