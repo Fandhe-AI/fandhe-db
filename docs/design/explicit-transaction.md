@@ -7041,14 +7041,14 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | `Failed`・`FailedRecoverable` | 何も読まない（後続文は `25P02`。`ROLLBACK`／`ROLLBACK TO` が複製で戻す） |
 | `Idle` | 従来の確定済みカタログ |
 
-- 関数 DDL の本体の直後に、engine が write txn からカタログ由来の登録を入れ直す（4 つの経路すべて。`DROP SCHEMA ... CASCADE` の欠落もこれで解消する）。セッション内由来・WASM UDF は従来どおり残す（`remove_catalog_entries` の規則）。毎文の再ロードはしない。件数は `MAX_FUNCTIONS` で抑えられる。
+- 関数 DDL の本体の直後に、engine が write txn からカタログ由来の登録を入れ直す（4 つの経路すべて。`DROP SCHEMA ... CASCADE` の欠落もこれで解消する）。セッション内由来・WASM UDF は従来どおり残す（`remove_catalog_entries` の規則）。毎文の再ロードはしない（Tx 対応モードの毎文の `refresh_session_udfs_in_txn` は、出所が `Txn` なら何もせず、`Committed`・`Stale` のときだけ write txn から 1 回再ロードして出所を `Txn` にする。世代は見ない）。件数は `MAX_FUNCTIONS` で抑えられる。
 - 関数本体は既存の許可リストパーサーで再パースする規則を変えない（write txn から読む場合も同じ検証）。
 
 ### D2: 世代の扱い（束縛の出所）
 
 - `UdfRegistry` の束縛を「scope ＋ 出所」にする。出所は `Committed { generation }`・`Txn`・`Stale` の 3 つ。`Txn` は実在の世代を持たない。
 - 確定済み側の refresh（従来の `udf_load::refresh`）は、出所が `Txn` の間は何もしない（確定済みカタログも世代も読まない）。
-- 再ロードを省く fast path は `Committed` のときだけ成り立つ。前例は `load_from_snapshot` の `STALE_GENERATION`。`PartialEq` は出所を含めて比較する。
+- 再ロードを省く世代照合の fast path は確定済み側の refresh で `Committed` のときだけ成り立つ。Tx 対応モード（`_in_txn`）では世代を見ず、出所が `Txn` なら skip、`Committed`・`Stale` なら write txn から再ロードする。`ROLLBACK TO` で出所が `Committed` へ戻った後も、モードが残る間は次の `_in_txn` が write txn から再ロードする（write txn も同じ時点へ戻っているので結果は確定済みと一致し、安全側）。前例は `load_from_snapshot` の `STALE_GENERATION`。`PartialEq` は出所を含めて比較する。
 - 世代は「読み直す合図」にすぎず、読み直す元を決めるのは Tx の状態である。
 
 ### D3: engine と wire-server の分担
