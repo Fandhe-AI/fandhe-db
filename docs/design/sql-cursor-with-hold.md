@@ -644,6 +644,10 @@ Q2（保持時間・プロセス全体の常駐量の上限）の「決定」節
 - **閉鎖の対象は `WITH HOLD` の個体全体**: 上の閉鎖は held 登録簿の個体に加え、Tx 登録簿にある `WITH HOLD` の個体にも掛ける。
   宣言した Tx の中で中断した `FETCH` portal を捨ててから `COMMIT` すると、未送信行の分まで進んだ位置が D2 で持ち越されるため。
   `WITHOUT HOLD` の個体は Tx と一緒に消えるので、従来どおり扱う。この閉鎖の対象（`WITH HOLD` の個体全体）は、D4 の再検査の対象（held 登録簿の個体だけ）とは別の規則である
+- **`ROLLBACK TO` で Tx が続く場合は `WITHOUT HOLD` も閉じる（Issue #4504）**: 応答を届けられなかった取得（位置を進めた後の失敗）が動かした個体と、
+  失敗中の Tx（`FailedRecoverable` を含む）で保持行を未送信のまま捨てた portal が束縛した個体は、hold を問わず閉じる。`ROLLBACK TO` で Tx が続くと
+  `WITHOUT HOLD` の個体も残り、位置だけが進んだまま再利用されて行を飛ばすため。以後は `34000`。`Active` の間にクライアントが自分から捨てる経路
+  （Close(Portal)・無名 portal の置換・簡易クエリの前の破棄）は従来どおり `WITHOUT HOLD` を閉じない。位置を動かす前の拒否は個体を使い続けられる
 - **未送信行の残る個体への別の操作は拒否する（採用。オーナーが 2026-11-21 に承認）**: `WITH HOLD` の個体に束縛した中断 portal が
   保持行を残している間は、同じ個体への別の `FETCH`／`MOVE`（別 portal・簡易クエリを含む）を、後退走査の拒否とは別の固定文言の
   `55000` で拒否し、位置を変えない。中断 portal を捨てた後の個体は上の規則で閉じるため、後続の取得が未送信の範囲を飛ばした
@@ -1108,6 +1112,14 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 所有者の継承は `catalog/privilege/owner.rs` の `InheritedOwnership`。`is_owner_in_txn`（DDL の所有者検査）は変えていない
 - 試験: `cursor_recheck/tests.rs`・`visibility_revision/tests.rs`（単体）、`tests/sql_named/sql_cursor_with_hold_recheck_sql.rs`（SQL 経由。他テナントは `tb_bob` で確認）
 - 対象外: `BYPASSRLS` を読み取りの判定へ効かせること（付与できないため宣言時と操作時が同じ値。結線時は #4402 の注記に従う）。権限側（`relation_grants_in_txn`）を同じ型へ寄せる整理（挙動を変えないため本 Issue では行わない）
+
+## 実装記録（#4504: 中断 portal の再開・失敗からの復帰で行を飛ばさない）
+
+- 入口: engine に `SessionTransaction::close_cursor_by_id`（hold を問わず id で閉じる。`close_abandoned_cursor` の意味は変えない）。wire は `close_moved`（応答を届けられなかった取得）と、`Failed` の Tx の `RetainedCursorSink::close_abandoned` がこれを使う。再開の失敗は `abandon_resumed_portal`（個体を閉じて portal を `Failed` へ倒す）に束ねた
+- 再現した形: 最初の Execute の応答の失敗（保持バイト上限の `54000`）の後の `ROLLBACK TO`、中断が成功した後に別メッセージの失敗で Tx が `FailedRecoverable` になり Sync が portal を捨てた後の `ROLLBACK TO`。どちらも修正前は飛ばした位置から行を返した
+- 再開の送出ループの失敗は wire からは届かない（失敗後は `ignore_till_sync` で Sync まで読み捨て、Sync で Tx が `Failed`／`Idle` のため `clear_all` が portal を捨てる）。関数単位では欠けた行から再開しうるため、多層防御として `FETCH` 以外の portal も `Failed` へ倒す
+- 試験: `tests/wire_proto/wire15_cursor_portal_binding.rs`・`tests/sql_named/sql_cursor_with_hold_abandon.rs`・`cursor.rs` と `extended_query.rs` の単体試験
+- 対象外: 簡易クエリ `close_moved_cursor` の同じ形（明示 Tx の `FETCH` の応答のエンコード失敗の後の `ROLLBACK TO`）、PG17 の実測。受け皿は #3339
 
 ## 判断記録
 

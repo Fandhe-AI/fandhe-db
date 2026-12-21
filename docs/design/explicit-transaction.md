@@ -1499,6 +1499,7 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   閉じたカーソルを指す中断 portal は再 Execute 時の照合で `34000` になる（`ROLLBACK TO` は
   Tx 世代を変えないので、照合の決め手はカーソル識別子）。
 - 上限: 閉鎖後に保持バイト合計を計算し直すので、本数・バイトの枠は回復する。
+- 応答を届けられなかった取得、または失敗中の Tx で保持行を未送信のまま捨てた portal の個体は、`WITHOUT HOLD` でも id で閉じる（`ROLLBACK TO` で Tx が続くため。Issue #4504。[sql-cursor-with-hold.md](sql-cursor-with-hold.md) D6）。
 - 読み取り集合（SQL-38）: 閉じたカーソルの内側 SELECT の読み取りは縮めない（安全側。偽陰性を生まない）。
 - 対象外: カーソルに束縛しない portal の扱い（PostgreSQL は savepoint より後の portal を破棄する）は
   本 Issue の範囲外。公開 API の変更なし。

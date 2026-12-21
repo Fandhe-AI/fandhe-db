@@ -982,8 +982,9 @@ struct Portal {
 }
 
 /// 中断 portal が束縛した `WITH HOLD` の個体への要求の受け口（ADR `sql-cursor-with-hold.md` D6）。
-/// portal の保持行を手放す全経路が [`set_state`]・[`release_portal`]・[`close_binding`] 経由で呼ぶ。
-/// 閉鎖は id 指定で、`WITHOUT HOLD`・不在の個体には何もしない。
+/// portal の保持行を手放す全経路が [`set_state`]・[`release_portal`]・[`abandon_resumed_portal`] 経由で呼ぶ。
+/// 閉鎖は id 指定。Tx が `Failed`（`ROLLBACK TO` で続く場合を含む）のときは hold を問わず閉じ、
+/// それ以外は `WITH HOLD` だけを閉じる（`Active` でクライアントが自分で捨てる経路は従来どおり）。
 trait RetainedCursorSink {
     fn close_abandoned(&mut self, id: u64);
     fn set_pending(&mut self, id: u64, pending: bool);
@@ -991,7 +992,13 @@ trait RetainedCursorSink {
 
 impl RetainedCursorSink for engine::sql::transaction::SessionTransaction<'_> {
     fn close_abandoned(&mut self, id: u64) {
-        let _ = engine::sql::transaction::SessionTransaction::close_abandoned_cursor(self, id);
+        // `FailedRecoverable` は `ROLLBACK TO` で Tx が続く。未送信のまま捨てた `WITHOUT HOLD` の個体を
+        // 残すと位置だけが進んだまま再利用されるため、hold を問わず閉じる。
+        if self.status() == engine::sql::transaction::TransactionStatus::Failed {
+            let _ = self.close_cursor_by_id(id);
+        } else {
+            let _ = self.close_abandoned_cursor(id);
+        }
     }
     fn set_pending(&mut self, id: u64, pending: bool) {
         self.set_cursor_rows_pending(id, pending);
@@ -1012,10 +1019,11 @@ impl RetainedCursorSink for Option<&mut engine::sql::transaction::SessionTransac
     }
 }
 
-/// 応答を届けられなかった取得が動かした個体を id で閉じる（`moved` は実行直後の `take_cursor_motion`）。
+/// 応答を届けられなかった取得が動かした個体を、hold を問わず id で閉じる
+/// （`moved` は実行直後の `take_cursor_motion`。位置だけが進んだ個体を `ROLLBACK TO` の後に残さない）。
 fn close_moved(txn: &mut engine::sql::transaction::SessionTransaction<'_>, moved: Option<u64>) {
     if let Some(id) = moved {
-        RetainedCursorSink::close_abandoned(txn, id);
+        let _ = txn.close_cursor_by_id(id);
     }
 }
 
@@ -1053,18 +1061,25 @@ fn set_state(portal: &mut Portal, next: PortalState, sink: &mut dyn RetainedCurs
     }
 }
 
-/// 再開の送出ループが途中で失敗した portal の束縛個体を閉じる（保持行を一部だけ送出した状態で残さない）。
-fn close_binding(portal: &Portal, sink: &mut dyn RetainedCursorSink) {
-    if let Some(binding) = &portal.cursor_binding {
-        sink.close_abandoned(binding.cursor_id);
-    }
-}
-
 /// portal を捨てる（削除・置換・失効）経路の入口。保持行があれば束縛した個体を閉じる。
 fn release_portal(portal: &Portal, sink: &mut dyn RetainedCursorSink) {
     if holds_unsent_rows(portal) {
-        close_binding(portal, sink);
+        if let Some(binding) = &portal.cursor_binding {
+            sink.close_abandoned(binding.cursor_id);
+        }
     }
+}
+
+/// 再開が失敗した portal を `Failed` へ倒す。次の Execute は `PortalFailed` になり、欠けた行から再開しない。
+/// `FETCH` の portal は束縛した個体も hold を問わず閉じる（取り出し済みの失敗は `set_state` から未送信が見えない）。
+fn abandon_resumed_portal(
+    portal: &mut Portal,
+    txn: &mut engine::sql::transaction::SessionTransaction<'_>,
+) {
+    if let Some(binding) = &portal.cursor_binding {
+        let _ = txn.close_cursor_by_id(binding.cursor_id);
+    }
+    set_state(portal, PortalState::Failed, txn);
 }
 
 /// 接続単位で portal を保持する（[`PreparedStatementStore`] と同型の設計）。
@@ -3464,7 +3479,7 @@ fn execute_portal<'e, S: WireStream>(
     if let Some((Err(e), committed)) = resume_gate {
         // 保持行は 1 行も送らずに手放す（fail-closed）。
         if let Some(portal) = state.portals.get_mut(portal_name) {
-            set_state(portal, PortalState::Failed, &mut *txn);
+            abandon_resumed_portal(portal, &mut *txn);
         }
         txn.fail();
         let err = HandlerError::Sql(e);
@@ -3633,7 +3648,7 @@ fn execute_portal<'e, S: WireStream>(
         }
         Err(e) => {
             if was_suspended {
-                close_binding(portal, &mut *txn);
+                abandon_resumed_portal(portal, &mut *txn);
             }
             return Err(e);
         }
@@ -5378,5 +5393,144 @@ mod tests {
             assert!(!is_utf8(binary_param_kind(&sl, 1042, 1042)));
             assert!(is_utf8(binary_param_kind(&sl, 1043, 1043)));
         }
+    }
+
+    /// 書き込みが常に失敗する `WireStream`。
+    struct FailingStream;
+
+    impl std::io::Read for FailingStream {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl std::io::Write for FailingStream {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("write failed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("flush failed"))
+        }
+    }
+
+    impl WireStream for FailingStream {
+        fn read_timeout(&self) -> std::io::Result<Option<std::time::Duration>> {
+            Ok(None)
+        }
+        fn set_read_timeout(&mut self, _: Option<std::time::Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn set_write_timeout(&mut self, _: Option<std::time::Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn shutdown_both(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn shutdown_write(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn emergency_channel(&self) -> Option<std::net::TcpStream> {
+            None
+        }
+        fn graceful_close(&mut self) {}
+    }
+
+    /// 再開の送出ループが失敗した portal は `Failed` になり、次の Execute は欠けた行から再開しない（Issue #4504）。
+    #[test]
+    fn failed_resume_does_not_continue_from_missing_rows() {
+        use engine::kernel::CpuScalarProvider;
+        use engine::storage::Storage;
+        let path = std::env::temp_dir().join(format!(
+            "portal-resume-fail-{}-{:?}.redb",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let storage = Storage::open(&path).expect("open storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let mut session = engine::sql::mode::SessionState::default();
+        let mut txn = engine::sql::transaction::SessionTransaction::new(
+            engine::sql::transaction::TransactionLimits::default(),
+        );
+        let mut state = ExtendedQueryState::new();
+        let mut portal = portal_with_bound_bytes(0);
+        portal.body = PortalBody::Parsed(Box::new(core.parse_sql("SELECT 1").expect("parse")));
+        portal.state = suspended_state(3);
+        let mut sink = Recorder::default();
+        state
+            .portals
+            .insert("p".to_string(), portal, &mut sink)
+            .map_err(|_| ())
+            .expect("insert");
+
+        let first = execute_portal(
+            &mut FailingStream,
+            &core,
+            &test_ctx(),
+            &mut session,
+            &mut txn,
+            &mut state,
+            "p",
+            2,
+        );
+        assert!(first.is_err(), "the write failure must surface");
+
+        let mut out: Vec<u8> = Vec::new();
+        let second = execute_portal(
+            &mut VecStream(&mut out),
+            &core,
+            &test_ctx(),
+            &mut session,
+            &mut txn,
+            &mut state,
+            "p",
+            0,
+        );
+        assert!(matches!(second, Err(HandlerError::PortalFailed)));
+        assert!(
+            out.is_empty(),
+            "no rows may be written after a failed resume"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 書き込みに成功する `WireStream`（出力を `Vec` へ溜める）。
+    struct VecStream<'a>(&'a mut Vec<u8>);
+
+    impl std::io::Read for VecStream<'_> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl std::io::Write for VecStream<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl WireStream for VecStream<'_> {
+        fn read_timeout(&self) -> std::io::Result<Option<std::time::Duration>> {
+            Ok(None)
+        }
+        fn set_read_timeout(&mut self, _: Option<std::time::Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn set_write_timeout(&mut self, _: Option<std::time::Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn shutdown_both(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn shutdown_write(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn emergency_channel(&self) -> Option<std::net::TcpStream> {
+            None
+        }
+        fn graceful_close(&mut self) {}
     }
 }
