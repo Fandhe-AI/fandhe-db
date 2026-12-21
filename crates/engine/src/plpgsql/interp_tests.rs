@@ -350,6 +350,7 @@ fn small_limits(stmts: usize, iters: usize, depth: usize) -> PlpgsqlLimits {
 // ---- SET CONSTRAINTS（Issue #4507） ----
 
 /// `SET CONSTRAINTS` を実装しないホストでは fail-closed の `0A000`（黙って成功しない）。
+// intentional: docs/design/plpgsql-subset.md
 #[test]
 fn set_constraints_defaults_to_unsupported_on_a_host_without_support() {
     let src = "BEGIN SET CONSTRAINTS ALL DEFERRED; RETURN 1; END";
