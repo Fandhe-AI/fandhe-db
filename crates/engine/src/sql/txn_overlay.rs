@@ -578,6 +578,16 @@ pub(crate) fn overlay_view_absent(storage: &Storage, name: &str) -> bool {
     })
 }
 
+/// Tx が作成・置き換え・削除したキー `name` が、write txn に matview として無いか。重ね見が無い・差分を読んで
+/// いないキーは偽（呼び出し元は確定済みカタログを読む）。
+pub(crate) fn overlay_matview_absent(storage: &Storage, name: &str) -> bool {
+    OVERLAY.with(|cell| {
+        cell.borrow().as_ref().is_some_and(|o| {
+            o.storage_addr == addr_of(storage) && matches!(o.matviews.get(name), Some(None))
+        })
+    })
+}
+
 /// `storage` に対して重ね見が張られているか（DDL を積んだ Tx の文の区間か）。ビュー本体は確定済み
 /// カタログからしか読めず Tx 内の表の形と食い違いうるため、張られている間はビュー展開を拒否する判定に使う。
 pub(crate) fn overlay_active(storage: &Storage) -> bool {

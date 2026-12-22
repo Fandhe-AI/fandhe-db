@@ -4020,13 +4020,15 @@ impl EngineCore {
 }
 
 impl EngineCore {
-    /// matview の定義を、同じ Tx で消えた名前は「無い」として引く（`view_definition_overlaid` の matview 版）。
-    /// 判定できない区間（非表のキーを未走査）は確定済みカタログのまま（fail-closed）。
+    /// matview の定義を、同じ Tx で消えた名前・matview でなくなった名前は「無い」として引く
+    /// （`view_definition_overlaid` の matview 版）。判定できない区間は確定済みカタログのまま（fail-closed）。
     fn matview_definition_overlaid(
         &self,
         name: &str,
     ) -> crate::catalog::Result<Option<crate::catalog::materialized::MaterializedViewDef>> {
-        if crate::sql::txn_overlay::overlay_view_absent(&self.storage, name) {
+        if crate::sql::txn_overlay::overlay_view_absent(&self.storage, name)
+            || crate::sql::txn_overlay::overlay_matview_absent(&self.storage, name)
+        {
             return Ok(None);
         }
         self.storage.materialized_view_definition(name)
