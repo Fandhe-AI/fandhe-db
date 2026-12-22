@@ -1430,7 +1430,7 @@ pub(super) fn renamed_acl_writer<'t>(
     }
 }
 
-/// 関係の作成が、同じ Tx で消した（改名で空けた）確定済みの名前の取り直しか、その受理の区分（Issue #3784・#3785・#4335）。
+/// 関係の作成が、同じ Tx で消した（改名で空けた）確定済みの名前の取り直しか、その受理の区分（Issue #4335）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NameRetake {
     /// 取り直さない。
