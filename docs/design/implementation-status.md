@@ -4556,3 +4556,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 決定（オーナー、2026-12-22）: I2・P1 を待たずに提供する。U6 と、U7 のうち型 OID の整合は推奨どおり確定（`system-catalog-tenant-boundary.md` §9）。カタログの参照は既定の拒否のまま。PG17 との差は `cast-conversion-rules.md`「Issue #4386 で確定した差分」に記録。
 - テスト: `sql_reg_types.rs`・`wire_reg_types.rs`・`builtin_catalog` と `reg_resolve` の単体テスト。拒否の固定は `tracked: #3562`（一時スキーマは #3346）。
 - 対象外: 修飾型名（`pg_catalog.regtype`）・カタログ relation・`to_regtype`・`format_type`・FROM つき・UDF 名の regproc・binary 形式・宣言 OID（#3562）、一時スキーマ OID（#3346）、regclass（#4387）、regrole・regprocedure（#4388）。スキーマ自身の OID 払い出しは受け皿なし（要オーナー判断）。
+
+## Issue #4537（現在ロール・セッションロールの DROP ROLE を 55006 で拒否。SQL-39・RLS-12 のポインタ。親 #3534）
+
+- 実行中のセッションの現在ロール・セッションロールの `DROP ROLE`／`DROP USER` を `55006` で拒否し、何も削除しない。
+- 依存のある名前と不在の名前が混ざる `DROP ROLE` は `42704` になる（従来は `2BP01`）。
+- `ErrorClass::ObjectInUse`・`SqlSurfaceError::RoleInUse` を追加（BREAKING CHANGE）。依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 詳細と PostgreSQL 17 の実測: `role-privilege-model.md` §22。

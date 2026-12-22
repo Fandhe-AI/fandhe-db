@@ -84,7 +84,7 @@ macro_rules! define_error_classes {
 pub(crate) const SHARED_WIRE_CODES: &[&str] = &["23502", "23505", "22023", "P0002"];
 
 define_error_classes! {
-    count = 105;
+    count = 106;
 
     /// 構文上受理された SQL の値・引数が不正（`22000`）。
     /// [`crate::sql::allowlist::SqlSurfaceError::InvalidInput`] の写像。
@@ -259,6 +259,10 @@ define_error_classes! {
     /// [`crate::sql::allowlist::SqlSurfaceError::MaterializedViewNotRefreshableConcurrently`]・
     /// [`crate::sql::allowlist::SqlSurfaceError::ViewNotAutoUpdatable`] の写像。
     ObjectNotInPrerequisiteState => ("55000", "OBJECT_NOT_IN_PREREQUISITE_STATE"),
+    /// 利用中の対象への操作（`55006`）。実行中のセッションの現在ロール・セッションロールの
+    /// `DROP ROLE`（SQL-39）。文言は固定で、名前・テナントを含めない。
+    /// [`crate::sql::allowlist::SqlSurfaceError::RoleInUse`] の写像。
+    ObjectInUse => ("55006", "OBJECT_IN_USE"),
     /// SEQUENCE の上限・下限に達した（NO CYCLE。`2200H`。TABLE-24・ERR-6、Issue #1690）。
     /// 値・SEQUENCE 名・テナントは含めない固定文言。
     /// [`crate::sql::allowlist::SqlSurfaceError::SequenceGeneratorLimitExceeded`] の写像。

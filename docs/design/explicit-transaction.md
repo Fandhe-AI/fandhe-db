@@ -7201,7 +7201,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - 既に在る部品: `catalog/role.rs` の `resolve_settable_role_in_txn<R: ReadSource>`・`role_can_set_in_txn`、`graph.rs` の `can_set_role` は `ReadSource` に汎用で、write txn をそのまま渡せる。
 - 巻き戻し: `ROLLBACK TO` は `savepoints.session_at(pos)` の複製へ `SessionState` を戻すので `current_role_id` も戻る（`sql/transaction.rs`）。`ROLLBACK` は `session_at_begin` の複製へ戻す。
 - 主体の分類: `SET ROLE` の後は現在ロールで判定し、初期ロールの全権限は所有者相当から外れて ACL の照会の対象（`needs_acl_lookup`）になる。後続文の ACL の読み取り元は #4343・#4344 で write txn にそろっている（`acl_source_for_txn`）。
-- `DROP ROLE` は現在ロール・セッションロールを保護しない（`drop_roles_in` は保護 ID を取らない。保護するのは改名だけ）。PG17 の `55006` は `role-privilege-model.md` が未実装として挙げている。
+- `DROP ROLE` は現在ロール・セッションロールを保護しない（`drop_roles_in` は保護 ID を取らない。保護するのは改名だけ）。PG17 の `55006` は `role-privilege-model.md` が未実装として挙げている。（改訂: Issue #4537 で `55006` の保護を実装した。`role-privilege-model.md` §22。）
 - 拒否を固定しているテスト（いずれも `tracked: #4354`）: `sql3724_bound_role_same_txn_table.rs`・`sql4154_acl_catalog_followers.rs`・`sql4208_column_acl_after_drop.rs`・`table_rls/sql39_role_ddl.rs`・`table_rls/sql40_default_privileges.rs`・`table_rls/sql80_txn_security_ddl.rs` の 6 か所。ほかに `sql3727_txn_guarded_kinds.rs` の `FOLLOWERS` が `SET ROLE bob` を含む。
 
 ### PG17 の実測
@@ -7230,7 +7230,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | 6 | `BEGIN` → `SET ROLE kept` → `ROLLBACK` / `COMMIT` | `ROLLBACK` の後は owner、`COMMIT` の後は kept が残る | 同上（DDL を挟まない形） |
 | 7 | `SET ROLE su3`（superuser）→ `SAVEPOINT` → `REVOKE su3 FROM owner GRANTED BY postgres` | 剥奪は `ok`、`current_user` は su3 のまま、後続文も実行できる（再検査しない）。`RESET ROLE` の後の `SET ROLE su3` は `42501`。`ROLLBACK TO` で付与が戻り、`current_user` は su3 のまま | `0A000` |
 | 8a | `SET ROLE h` → `DROP ROLE h`（現在ロール自身は `CREATEROLE` を持たない） | `42501` | `0A000` |
-| 8b | `SET ROLE su3` → `DROP ROLE su3` | `55006` | `0A000` |
+| 8b | `SET ROLE su3` → `DROP ROLE su3` | `55006` | `0A000`（改訂: Issue #4537 で `DROP ROLE` の `55006` の保護を実装した） |
 | 8c | `SET ROLE su3` → `ALTER ROLE su3 RENAME TO su3_new` | `0A000` | `0A000` |
 | 8d | `CREATE ROLE n6` → `GRANT` → `DROP ROLE n6` → `SET ROLE n6` | `22023` | `0A000` |
 | 9 | autocommit（Tx なし）: `GRANT g ... WITH SET TRUE` → `SET ROLE g` / `REVOKE` → `SET ROLE g` / `CREATE ROLE n9` → `SET ROLE n9` | `ok` / `42501` / `42501` | 確定済みカタログで判定する（付与・剥奪の直後の文は別文で通る） |
@@ -7244,7 +7244,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - **到達判定**: セッションロール（`session_role_id`）から `SET` オプションを許した付与だけで判定する。現在ロールからは判定しない。実測 1b・1c・2・3a と一致する。
 - **`RESET ROLE`**: カタログを読まないので判定元の問題はない。受理の範囲を `RESET ROLE` だけに分ける部分案も取れる（`current_role_id` をセッションロールへ戻すだけ）。
 - **戻す範囲**: `ROLLBACK TO` は `session_at` の複製で `current_role_id` を戻し、write txn も同じ時点へ戻る。`ROLLBACK` は `session_at_begin` へ戻し、`COMMIT` は保持する。実測 4・5・6 と一致し、揃え方の差はない。
-- **現在ロールが消える形**: 巻き戻しでは作られない（実測 4b。`SET ROLE` と作成が同時に戻る）。作られるのは `DROP ROLE` が現在ロールを指す形だけ。PG17 は `55006` で拒否するが、本実装は保護しない（`role-privilege-model.md` の未実装）。受理する場合の要件: `current_role_id` が実在しない ID を指したとき、後続文の判定は権限なしへ倒し（fail-closed）、固定文言で拒否する。権限が付いたまま残る経路を作らない。`55006` の実装を案 A の前提にするか別 Issue にするかは決定の対象。
+- **現在ロールが消える形**: 巻き戻しでは作られない（実測 4b。`SET ROLE` と作成が同時に戻る）。作られるのは `DROP ROLE` が現在ロールを指す形だけ。PG17 は `55006` で拒否するが、本実装は保護しない（`role-privilege-model.md` の未実装）。受理する場合の要件: `current_role_id` が実在しない ID を指したとき、後続文の判定は権限なしへ倒し（fail-closed）、固定文言で拒否する。権限が付いたまま残る経路を作らない。`55006` の実装を案 A の前提にするか別 Issue にするかは決定の対象。（改訂: Issue #4537 で `55006` を実装し、同じセッション自身の `DROP ROLE` ではこの形は作られない。別セッションの `DROP ROLE` では残る。）
 - **メンバーシップの剥奪の後の現在ロール**: PG17 は再検査しない（実測 7）。本実装も現在ロールの再検査は不要とする案を第一候補にする。ただし再検査する案（現在ロールへ到達できなくなったら次の文を拒否）も fail-closed 側として許される。決定の対象。
 - **束縛ロールとの関係**: 束縛（`session_role_id`）は変わらず、変わるのは `current_role_id` だけ。`SET ROLE` の後は主体の分類が変わる（所有者相当から ACL の照会の対象へ）。後続文の ACL・所有者・ロールの閉包は `acl_source_for_txn` で write txn から読む。準備済み文・portal・WITH HOLD カーソルは、主体が変わったときに再判定する既存の規則に従う。
 - **#4354 向けの申し送り**: `check_post_ddl_statement` で `SET ROLE`・`RESET ROLE` を許可する腕の追加、`execute_set_role` の読み取り元の選択、拡張クエリの入口の同じ許可、上記 6 か所と `sql3727` の `FOLLOWERS` の固定が受理側へ移ること、`tracked: #4354` の注記を外すこと。
@@ -7268,14 +7268,14 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | 観点 | 案 A（受理） | 案 B（意図的な拒否） |
 | ---- | ------------ | -------------------- |
 | 受理する形 | 実測 1〜7 のうち PG17 が受理する形 | どちらも受理しない（折衷案では `RESET ROLE` だけ） |
-| PG17 との差 | 不在のロールの SQLSTATE（`42704`）と、現在ロールの `DROP` の保護（未実装）が残る | 受理する形がすべて差になる |
+| PG17 との差 | 不在のロールの SQLSTATE（`42704`）と、現在ロールの `DROP` の保護（未実装）が残る（改訂: Issue #4537 で `DROP` の保護を実装した） | 受理する形がすべて差になる |
 | 変わるテスト | 6 か所と `sql3727` が受理側へ。3 テナントの観点を追加 | 6 か所を `intentional:` へ付け替え |
 | fail-closed の根拠 | write txn だけを読む。実在しない現在ロールは権限なしへ倒す | 固定文言で閉じる |
 
 ### 対象外
 
 - 受理か拒否かの決定: #4353。結線または拒否の固定とテスト・注記の更新: #4354。
-- 現在ロール・セッションロールの `DROP ROLE` の保護（`55006`）: `role-privilege-model.md` に記録済みの既存の未実装。本件では起票しない（案 A を選ぶ場合に #4353 で扱いを決める）。
+- 現在ロール・セッションロールの `DROP ROLE` の保護（`55006`）: `role-privilege-model.md` に記録済みの既存の未実装。本件では起票しない（案 A を選ぶ場合に #4353 で扱いを決める）。（改訂: Issue #4537 で実装した。）
 
 ## #4338 の実装記録（Tx 内の SCHEMA 配下の DROP・改名・SET SCHEMA と空の DROP SCHEMA の後の後続文。SQL-80・TABLE-27 のポインタ。親 #3533）
 

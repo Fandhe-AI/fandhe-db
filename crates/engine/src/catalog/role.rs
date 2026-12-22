@@ -735,13 +735,17 @@ fn create_role_limited(
     Ok(stored.id)
 }
 
-/// [`Storage::drop_roles`] の失敗。`sql::role_ddl` が SQLSTATE（`42704`／`2BP01`／その他）へ写す。
+/// [`Storage::drop_roles`] の失敗。`sql::role_ddl` が SQLSTATE（`42704`／`55006`／`2BP01`／その他）へ写す。
 #[derive(Debug)]
 pub(crate) enum DropRolesError {
     /// 対象が無い（他テナントにしか無い場合を含む）。値は利用者が書いた名前。
     NotFound(String),
     /// 対象に依存オブジェクトがある。値は利用者が書いた名前（依存元は運ばない）。
     HasDependents(String),
+    /// 対象が実行中のセッションの現在ロール。
+    CurrentRole,
+    /// 対象が実行中のセッションのセッションロール。
+    SessionRole,
     Catalog(CatalogError),
 }
 
@@ -1399,19 +1403,39 @@ impl Storage {
         names: &[String],
         if_exists: bool,
     ) -> std::result::Result<usize, DropRolesError> {
-        self.drop_roles_in(None, tenant, names, if_exists)
+        self.drop_roles_in(None, tenant, names, if_exists, None, None)
     }
 
     /// [`Self::drop_roles`] の書き込み先を選べる版（`target` の扱いは [`Self::create_role_in`] と同じ）。
+    ///
+    /// `current_role`／`session_role` は実行中のセッションのロール ID（未束縛は `None`）。削除の前に
+    /// 全名を書いた順に調べ、いずれかに当たれば何も消さず [`DropRolesError::CurrentRole`]／
+    /// [`DropRolesError::SessionRole`]（不在名が先なら `NotFound`。依存検査より先）。
     pub(crate) fn drop_roles_in(
         &self,
         target: Option<&redb::WriteTransaction>,
         tenant: &str,
         names: &[String],
         if_exists: bool,
+        current_role: Option<u64>,
+        session_role: Option<u64>,
     ) -> std::result::Result<usize, DropRolesError> {
         validate_tenant(tenant)?;
         self.run_catalog_write(target, |write_txn| {
+            for name in names {
+                let Some(role) = get_role_in_txn(write_txn, tenant, name)? else {
+                    if if_exists {
+                        continue;
+                    }
+                    return Err(DropRolesError::NotFound(name.clone()));
+                };
+                if current_role == Some(role.id) {
+                    return Err(DropRolesError::CurrentRole);
+                }
+                if session_role == Some(role.id) {
+                    return Err(DropRolesError::SessionRole);
+                }
+            }
             let mut removed = 0usize;
             for name in names {
                 match drop_role_in_txn(write_txn, tenant, name) {

@@ -286,7 +286,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // - ロール（Issue #1961〜#1963）: `Storage::create_role`／`drop_roles`／`alter_role`／`rename_role` は
     //   ロール定義の専用 redb 表（`roles` ほか）だけを書く。ACL・メンバーシップも ID 参照のみで、検査ゲートも
     //   世代ではなくカタログを直接読むため、どの表の行・スキーマ・`table_generation` にも影響しない。
-    ("catalog/role.rs", 1533),
+    ("catalog/role.rs", 1557),
     // Issue #3573（`sql/cursor_recheck/tests.rs`）: 持ち越したカーソルの再検査の単体テスト。ロール行・ACL・ビュー・
     // ポリシー等のカタログ表への種まきと確定だけを行う `#[cfg(test)]` 内の補助で、行・スキーマ定義を書かず
     // `table_generation` に影響しないため世代 bump は不要（同じ理由で対象外）。

@@ -780,7 +780,8 @@ fn drop_role_detaches_grantor_references() {
     let stmt =
         crate::sql::allowlist::validate_drop_role_tokens(&tokenize("DROP ROLE x").expect("lex"))
             .expect("parse");
-    crate::sql::role_ddl::execute_drop_role(&f.s, T, &stmt).expect("drop");
+    crate::sql::role_ddl::execute_drop_role(&f.s, T, &SessionState::default(), &stmt)
+        .expect("drop");
     let row = mem(&f, m, r).expect("row kept");
     assert_eq!(row.grantor_id, None);
     // 付与者なしの行は所有者相当だけが取り消せる。

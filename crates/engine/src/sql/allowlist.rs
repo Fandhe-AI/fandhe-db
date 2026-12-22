@@ -1239,6 +1239,9 @@ pub enum SqlSurfaceError {
     /// `DROP ROLE` の対象に依存オブジェクト（ACL 等）が残っている（SQL-39・ERR-6、Issue #1962）。
     /// `2BP01`。依存元は文言に含めない（security.md P0）。
     RoleHasDependents { name: String },
+    /// `DROP ROLE` の対象が実行中のセッションの現在ロール・セッションロール（SQL-39）。`55006`。
+    /// `detail` は固定文言で、名前を運ばない。
+    RoleInUse { detail: &'static str },
     /// 予約名（`pg_` 接頭辞・`public`・`none`）のロール名の指定（SQL-39、Issue #1962）。`42939`。
     ReservedRoleName { name: String },
     /// `GENERATED ALWAYS AS IDENTITY` 列への明示値の書き込み（INSERT／UPDATE。TABLE-24・ERR-6、
@@ -2210,6 +2213,7 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::DuplicateRole { .. } => ErrorClass::DuplicateObject,
             SqlSurfaceError::UndefinedRole { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::RoleHasDependents { .. } => ErrorClass::DependentObjectsStillExist,
+            SqlSurfaceError::RoleInUse { .. } => ErrorClass::ObjectInUse,
             SqlSurfaceError::GeneratedAlways { .. } => ErrorClass::GeneratedAlways,
             SqlSurfaceError::DuplicateObject { .. } => ErrorClass::DuplicateObject,
             SqlSurfaceError::DuplicateType { .. } => ErrorClass::DuplicateObject,
@@ -2506,6 +2510,7 @@ impl std::fmt::Display for SqlSurfaceError {
             SqlSurfaceError::UndefinedRole { name } => {
                 write!(f, "role \"{name}\" does not exist")
             }
+            SqlSurfaceError::RoleInUse { detail } => f.write_str(detail),
             SqlSurfaceError::RoleHasDependents { name } => {
                 write!(
                     f,

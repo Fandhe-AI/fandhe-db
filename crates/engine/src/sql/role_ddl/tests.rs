@@ -27,7 +27,7 @@ fn create(s: &Storage, tenant: &str, sql: &str) -> Result<CreateRoleOutcome, Sql
 
 fn drop_(s: &Storage, tenant: &str, sql: &str) -> Result<DropRoleOutcome, SqlSurfaceError> {
     let stmt = validate_drop_role_tokens(&tokenize(sql).expect("lex"))?;
-    execute_drop_role(s, tenant, &stmt)
+    execute_drop_role(s, tenant, &SessionState::default(), &stmt)
 }
 
 fn code<T: std::fmt::Debug>(r: Result<T, SqlSurfaceError>) -> &'static str {

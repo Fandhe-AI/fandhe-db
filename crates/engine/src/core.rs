@@ -12836,8 +12836,12 @@ impl EngineCore {
                     session,
                     crate::sql::privilege_gate::DdlStatementKind::DropRole,
                 )?;
-                let outcome =
-                    crate::sql::role_ddl::execute_drop_role(&self.storage, ctx.tenant_id(), stmt)?;
+                let outcome = crate::sql::role_ddl::execute_drop_role(
+                    &self.storage,
+                    ctx.tenant_id(),
+                    session,
+                    stmt,
+                )?;
                 Ok(crate::sql::SqlOutcome::DropRole(outcome))
             }
             // SQL-39（Issue #1963）: `ALTER ROLE` も `CREATE ROLE` と同じ DDL 権限ゲート（対象の有無を問わず
