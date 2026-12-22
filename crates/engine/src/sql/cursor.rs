@@ -759,16 +759,16 @@ pub(crate) fn validate_close_tokens(tokens: &[Token]) -> Result<CursorStatement,
 /// メモリ使用量ではない。`sql/group_by.rs` のグループキー累計バイト数判定と
 /// 同じ「概算で頭打ちにする」設計方針）。整数演算はすべて `saturating_*` で行い
 /// オーバーフローで未定義動作にしない（`.claude/rules/coding-rust.md`）。
-fn estimate_row_bytes(row: &crate::sql::exec::ResultRow) -> usize {
+fn estimate_row_value_bytes(row: &crate::sql::exec::ResultRow) -> usize {
     // `id`（u64）・`score`（f64）の固定オーバーヘッド。
     let mut total = 16usize;
     for cell in &row.cells {
-        total = total.saturating_add(estimate_cell_bytes(cell));
+        total = total.saturating_add(estimate_cell_value_bytes(cell));
     }
     total
 }
 
-pub(crate) fn estimate_cell_bytes(cell: &Cell) -> usize {
+pub(crate) fn estimate_cell_value_bytes(cell: &Cell) -> usize {
     match cell {
         Cell::Null | Cell::Bool(_) => 1,
         Cell::Integer(_)
@@ -793,30 +793,30 @@ pub(crate) fn estimate_cell_bytes(cell: &Cell) -> usize {
         Cell::Bytes(b) => b.len().saturating_add(8),
         Cell::Json(s) => s.len().saturating_add(8),
         Cell::Vector(v) => v.len().saturating_mul(4).saturating_add(8),
-        Cell::Array(arr) => estimate_array_bytes(arr),
+        Cell::Array(arr) => estimate_array_value_bytes(arr),
         // `Numeric`／`Uuid` は内部表現の詳細を問わず一律の概算を用いる
         // （厳密なメモリ使用量ではなく DoS 対策の上限判定用途のため）。
         Cell::Numeric(_) => 32,
         Cell::Uuid(_) => 16,
         // SEARCH 順序列（SQL-35・Issue #2213）。経路長に比例して増えるため要素ごとに積み上げる。
-        Cell::Record(fields) => fields
-            .iter()
-            .fold(8usize, |acc, c| acc.saturating_add(estimate_cell_bytes(c))),
+        Cell::Record(fields) => fields.iter().fold(8usize, |acc, c| {
+            acc.saturating_add(estimate_cell_value_bytes(c))
+        }),
         Cell::RecordArray(items) => items.iter().fold(8usize, |acc, rec| {
             rec.iter().fold(acc.saturating_add(8), |a, c| {
-                a.saturating_add(estimate_cell_bytes(c))
+                a.saturating_add(estimate_cell_value_bytes(c))
             })
         }),
     }
 }
 
-fn estimate_array_bytes(arr: &crate::row_codec::ArrayValue) -> usize {
+fn estimate_array_value_bytes(arr: &crate::row_codec::ArrayValue) -> usize {
     arr.approx_heap_bytes().saturating_add(8)
 }
 
-pub(crate) fn estimate_result_bytes(result: &QueryResult) -> usize {
+pub(crate) fn estimate_result_value_bytes(result: &QueryResult) -> usize {
     result.rows.iter().fold(0usize, |acc, row| {
-        acc.saturating_add(estimate_row_bytes(row))
+        acc.saturating_add(estimate_row_value_bytes(row))
     })
 }
 
@@ -1022,7 +1022,7 @@ struct OpenCursor {
     position: CursorPosition,
     /// `SCROLL` 指定（逆方向の取得の可否。バイト課金には影響しない。WIRE-27 (5)）。
     scroll: CursorScroll,
-    /// [`estimate_result_bytes`] によるこのカーソルの概算バイト数
+    /// [`estimate_result_value_bytes`] によるこのカーソルの概算バイト数
     /// （`CursorRegistry::total_bytes` から差し引くために保持する）。
     bytes: usize,
     /// この `DECLARE` インスタンス固有の識別子（接続単位の単調増加値。
@@ -1183,7 +1183,7 @@ impl CursorRegistry {
         }
         self.check_can_declare(&name, other)?;
         let premise_bytes = premise.as_ref().map_or(0, premise_charge_bytes);
-        let bytes = estimate_result_bytes(&result).saturating_add(premise_bytes);
+        let bytes = estimate_result_value_bytes(&result).saturating_add(premise_bytes);
         let total = self.total_bytes.saturating_add(bytes);
         let combined = total.saturating_add(other.map_or(0, Self::charged_bytes));
         if combined > MAX_CURSOR_BYTES_PER_SESSION {
@@ -1509,7 +1509,7 @@ mod tests {
     #[test]
     fn estimate_cell_bytes_charges_bit_by_text_length() {
         let v = crate::bit_string::BitString::parse_text(&"1".repeat(64), 64).expect("parse");
-        assert_eq!(estimate_cell_bytes(&Cell::Bit(v)), 72);
+        assert_eq!(estimate_cell_value_bytes(&Cell::Bit(v)), 72);
         let big = vec![
             0u8;
             crate::bit_string::byte_len_for_bits(crate::bit_string::MAX_BIT_LENGTH)
@@ -1517,7 +1517,7 @@ mod tests {
         ];
         let v = crate::bit_string::BitString::from_parts(crate::bit_string::MAX_BIT_LENGTH, big)
             .expect("max bit");
-        assert!(estimate_cell_bytes(&Cell::Bit(v)) > MAX_CURSOR_BYTES_PER_SESSION);
+        assert!(estimate_cell_value_bytes(&Cell::Bit(v)) > MAX_CURSOR_BYTES_PER_SESSION);
     }
 
     /// 本番の入口と同じく、字句解析の直後に区切り語の省略を補ってから構文検証へ渡す。
@@ -2264,8 +2264,8 @@ mod tests {
         declare_with_other(&mut tx, "b", rows_result(4), false, Some(&held)).unwrap();
         let before_total = held.charged_bytes() + tx.charged_bytes();
         let held_before = held.charged_bytes();
-        let a_bytes = estimate_result_bytes(&rows_result(3));
-        let b_bytes = estimate_result_bytes(&rows_result(4));
+        let a_bytes = estimate_result_value_bytes(&rows_result(3));
+        let b_bytes = estimate_result_value_bytes(&rows_result(4));
         tx.move_held_into(&mut held);
         assert_eq!(held.charged_bytes(), held_before + a_bytes);
         assert_eq!(tx.charged_bytes(), b_bytes);

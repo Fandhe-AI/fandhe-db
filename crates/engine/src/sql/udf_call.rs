@@ -1858,14 +1858,14 @@ impl ExprValue<'_> {
     /// 式の評価結果が出力セルとして保持するバイト数の見積り（ヒープを持つ variant はその長さ、
     /// それ以外は固定の 8 バイト）。投影段（`sql::exec`・`sql::group_by`・単一行集計）が、生成した
     /// 全セルを型ごとの例外なく結果バイト予算へ計上するために共有する（Issue #1592。
-    /// `sql::cursor::estimate_cell_bytes` と同じ規約）。セルへ変換・複製する前に呼ぶ。
+    /// `sql::cursor::estimate_cell_value_bytes` と同じ規約）。セルへ変換・複製する前に呼ぶ。
     pub(crate) fn estimated_cell_bytes(&self) -> usize {
         let heap = match self {
             ExprValue::Text(t) | ExprValue::Json(t) | ExprValue::JsonText(t) => t.len(),
             ExprValue::Bytes(b) => b.len(),
             ExprValue::Vector(v) => v.len().saturating_mul(4),
             ExprValue::Array(a) => a.approx_heap_bytes(),
-            // 出力テキスト（`0`/`1` の並び）の長さ。`cursor::estimate_cell_bytes` と同じ規約。
+            // 出力テキスト（`0`/`1` の並び）の長さ。`cursor::estimate_cell_value_bytes` と同じ規約。
             ExprValue::Bit(b) => usize::try_from(b.bit_len()).unwrap_or(usize::MAX),
             ExprValue::Numeric(_) => 32,
             ExprValue::Oid(_)
