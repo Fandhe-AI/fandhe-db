@@ -8,6 +8,7 @@ use crate::sql3737_common::copy_in;
 use crate::sql3737_txn_update_delete_triggers::{auto, ctx, ddl_session, new_core, tx};
 use crate::sql3746_common::{ext, ext_execute, ext_parse};
 use crate::sql3782_common::{acl_session, owner_session, step_ok, tag, Worlds};
+use crate::sql4046_txn_dropped_extended_copy::{run_copy, Mode};
 use crate::sql4338_common::{assert_matrix, run_in_txn, SETUP};
 
 fn prepared_core(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) {
@@ -179,7 +180,7 @@ fn grant_after_name_changes_lands_on_the_same_table() {
     }
 }
 
-/// `COPY`（両方向）は、消した・改名した・移した後も autocommit で先に確定させた世界と同じになる。
+/// `COPY`（両方向。簡易クエリと拡張クエリ）は、消した・改名した・移した後も autocommit で先に確定させた世界と同じになる。
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn copy_matches_the_committed_world() {
@@ -195,7 +196,7 @@ fn copy_matches_the_committed_world() {
             format!("COPY {table} (id, body) FROM STDIN\n50\tn50\n"),
             format!("COPY {table} (id, body) TO STDOUT\n"),
         ] {
-            let run = |in_txn: bool| {
+            let run = |in_txn: bool, extended: bool| {
                 let (core, _g) = prepared_core("sql4338-copy");
                 auto(&core, "alice", &mut ddl_session(), "CREATE SCHEMA e");
                 if !in_txn {
@@ -205,11 +206,20 @@ fn copy_matches_the_committed_world() {
                 if in_txn {
                     step_ok(&core, &mut s, &mut t, ddl);
                 }
-                copy_in(&core, "alice", &mut s, &mut t, &stmt)
+                if extended {
+                    run_copy(&core, &mut s, &mut t, Mode::Ext, None, &stmt)
+                } else {
+                    copy_in(&core, "alice", &mut s, &mut t, &stmt)
+                }
             };
-            let got = run(true);
-            assert_eq!(got, run(false), "{ddl}: {stmt}");
-            assert!(!got.starts_with("0A000"), "{ddl}: {stmt}: {got}");
+            for extended in [false, true] {
+                let got = run(true, extended);
+                assert_eq!(got, run(false, extended), "{ddl}: {stmt} ext={extended}");
+                assert!(
+                    got.starts_with("COPY "),
+                    "{ddl}: {stmt} ext={extended}: {got}"
+                );
+            }
         }
     }
 }
@@ -468,4 +478,143 @@ fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     // 比べた組の数を固定する（autocommit で DDL が成立しない順は対象外）。
     assert_eq!((accepted, closed), (564, 72));
+}
+
+/// 名前を再利用する改名（入れ替え・元への戻し・消した名前への改名）の後も、後続の DDL と権限系の文は受理し、
+/// autocommit で先に確定させた世界と同じ対象に効く（閉じるのは DML・読み取り）。
+#[test]
+fn ddl_after_name_reusing_renames_hits_the_same_object() {
+    let setup = [
+        "CREATE ROLE ra",
+        "CREATE ROLE rb",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO t (id, body) VALUES (1, 'pub')",
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO s.t (id, body) VALUES (2, 't')",
+        "CREATE TABLE s.w (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO s.w (id, body) VALUES (3, 'w')",
+        "GRANT USAGE ON SCHEMA s TO rb",
+        "GRANT SELECT ON s.t TO rb",
+    ];
+    let reuses: [&[&str]; 3] = [
+        &[
+            "ALTER TABLE s.t RENAME TO tmp",
+            "ALTER TABLE s.w RENAME TO t",
+            "ALTER TABLE s.tmp RENAME TO w",
+        ],
+        &[
+            "ALTER TABLE s.t RENAME TO t2",
+            "ALTER TABLE s.t2 RENAME TO t",
+        ],
+        &["DROP TABLE s.t", "ALTER TABLE s.w RENAME TO t"],
+    ];
+    let follows: [&[&str]; 7] = [
+        &["GRANT SELECT ON t TO rb"],
+        &[
+            "GRANT SELECT ON t TO rb",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        ],
+        &[
+            "GRANT SELECT ON t TO rb",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON t FOR SELECT USING (id > 2)",
+        ],
+        &["CREATE VIEW nv AS SELECT id FROM t"],
+        &["ALTER TABLE t ADD COLUMN c TEXT"],
+        &["CREATE INDEX z ON t (body)"],
+        &["DROP TABLE t"],
+    ];
+    for ddl in reuses {
+        for follow in follows {
+            let w = Worlds::new("sql4338-reuse", &setup, ddl);
+            let observe = |core: &EngineCore, stacked: &[&str]| {
+                let mut own = owner_session();
+                auto(core, "alice", &mut own, "SET search_path TO s, public");
+                let mut t = core.new_session_transaction();
+                step_ok(core, &mut own, &mut t, "BEGIN");
+                for q in stacked.iter().chain(follow) {
+                    step_ok(core, &mut own, &mut t, q);
+                }
+                step_ok(core, &mut own, &mut t, "COMMIT");
+                let as_subject = [
+                    "SELECT id FROM public.t LIMIT 10",
+                    "SELECT id FROM s.t LIMIT 10",
+                    "SELECT id FROM s.w LIMIT 10",
+                    "SELECT id FROM s.nv LIMIT 10",
+                    "SELECT id FROM public.nv LIMIT 10",
+                ]
+                .map(|q| tag(&core.execute_sql_in_session(&ctx("alice"), &mut acl_session(), q)));
+                // `DROP INDEX` は状態を変えるため末尾に置く。
+                let as_owner = [
+                    "SELECT c FROM public.t LIMIT 1",
+                    "SELECT c FROM s.t LIMIT 1",
+                    "SELECT id FROM s.t LIMIT 10",
+                    "DROP INDEX public.z",
+                    "DROP INDEX s.z",
+                ]
+                .map(|q| tag(&core.execute_sql_in_session(&ctx("alice"), &mut ddl_session(), q)));
+                (as_subject, as_owner)
+            };
+            let want = observe(&w.oracle, &[]);
+            assert_eq!(observe(&w.stacked, ddl), want, "{ddl:?} -> {follow:?}");
+        }
+    }
+}
+
+/// `SET SCHEMA` の移動先が `search_path` で `public` より前にある場合、未修飾の表名と所有 SEQUENCE 名は
+/// 移動先へ解決する（採番は移動前の続き。`public` の同名は進まない）。
+#[test]
+fn set_schema_target_on_the_path_shadows_public() {
+    let setup = [
+        "CREATE SCHEMA s",
+        "CREATE SCHEMA s2",
+        "CREATE TABLE o (id SERIAL PRIMARY KEY, body TEXT)",
+        "INSERT INTO o (body) VALUES ('p1')",
+        "CREATE TABLE s.o (id SERIAL PRIMARY KEY, body TEXT)",
+        "INSERT INTO s.o (body) VALUES ('s1')",
+        "INSERT INTO s.o (body) VALUES ('s2')",
+        "INSERT INTO s.o (body) VALUES ('s3')",
+    ];
+    let ddl: &[&str] = &["ALTER TABLE s.o SET SCHEMA s2"];
+    let probes = [
+        "SELECT id, body FROM o LIMIT 10",
+        "INSERT INTO o (body) VALUES ('n') RETURNING id",
+        "SELECT nextval('o_id_seq')",
+        "SELECT setval('o_id_seq', 50)",
+    ];
+    for probe in probes {
+        for entry in crate::sql4338_common::ENTRIES {
+            let diff = crate::sql4338_common::diff(&setup, "s2, public", ddl, probe, entry);
+            assert_eq!(diff, None);
+        }
+        // `COMMIT` 後の状態は、この構成の表と SEQUENCE を直接見る。
+        let w = Worlds::new("sql4338-shadow", &setup, ddl);
+        let observe = |core: &EngineCore, stacked: &[&str]| {
+            let mut own = ddl_session();
+            auto(core, "alice", &mut own, "SET search_path TO s2, public");
+            let mut t = core.new_session_transaction();
+            step_ok(core, &mut own, &mut t, "BEGIN");
+            for q in stacked {
+                step_ok(core, &mut own, &mut t, q);
+            }
+            let first = tag(&tx(core, "alice", &mut own, &mut t, probe));
+            step_ok(core, &mut own, &mut t, "COMMIT");
+            let after = [
+                "SELECT id, body FROM public.o LIMIT 10",
+                "SELECT id, body FROM s2.o LIMIT 10",
+                "SELECT nextval('public.o_id_seq')",
+                "SELECT nextval('s2.o_id_seq')",
+            ]
+            .map(|q| tag(&core.execute_sql_in_session(&ctx("alice"), &mut ddl_session(), q)));
+            (first, after)
+        };
+        let want = observe(&w.oracle, &[]);
+        assert!(want.0.starts_with("ok"), "{probe}: {want:?}");
+        assert!(
+            want.1.iter().all(|r| r.starts_with("ok")),
+            "{probe}: {want:?}"
+        );
+        assert_eq!(observe(&w.stacked, ddl), want, "{probe}");
+    }
 }
