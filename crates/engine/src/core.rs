@@ -7205,20 +7205,14 @@ impl EngineCore {
         e: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
         if let crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name } = &e {
-            // 消した表の名前をビューが取り直した形は、ビューが確定済みカタログに無いため重ね見で `42809` にする
-            // （文種別の無い `TRUNCATE` 用。同じ Tx で新しい名前に作ったビューは対象外）。
+            // 同じ Tx で作ったビューは確定済みカタログに無いため、重ね見で `42809` にする
+            // （文種別の無い `TRUNCATE` 用）。
             if op.is_none()
                 && crate::sql::txn_overlay::overlay_view_exists(&self.storage, name) == Some(true)
             {
-                match self.storage.relation_name_exists(name) {
-                    Ok(true) => {
-                        return crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
-                            name: name.clone(),
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(lookup_err) => return crate::catalog::table_lookup_error(lookup_err),
-                }
+                return crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
+                    name: name.clone(),
+                };
             }
             // 索引名（TASK-206・INDEX-7、Issue #908）もビューと同じくテーブルと
             // relation 名前空間を共有する行を持たないオブジェクトのため、書き込み

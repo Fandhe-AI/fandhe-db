@@ -867,7 +867,7 @@ fn truncate_prefers_a_temp_table_over_a_same_named_view() {
 
 /// Issue #3754 の追補: 別の DDL を積んだ Tx での `TRUNCATE <確定済みのビュー>` は、簡易・拡張（DDL の前後に Parse）の
 /// どれでも `42809`（#3754 の前と同じ。繰り延べがビューの展開の印を立てて `0A000` にしない）。同じ Tx で作ったビューへの
-/// `TRUNCATE` は、どの経路も書き込みへ届かず `42P01`。いずれも基表の行は残る。
+/// `TRUNCATE` は、どの経路も書き込みへ届かず `42809`（DDL の後に Parse した拡張クエリは `42P01`）。いずれも基表の行は残る。
 #[test]
 fn truncate_a_view_in_a_tx_with_other_ddl_never_reaches_the_write() {
     let (core, _g) = path_world("sql3754-otherddl");
@@ -883,7 +883,13 @@ fn truncate_a_view_in_a_tx_with_other_ddl_never_reaches_the_write() {
     for ext in [None, Some(false), Some(true)] {
         let mut o = obs(OPERATOR, &pre_b, "TRUNCATE nv");
         o.ext = ext;
-        let expect = Resp::Err("42P01", "undefined table: nv".to_string());
+        // DDL の後に Parse した拡張クエリだけは、確定させた世界の `42809` と違い `42P01` のまま。
+        // tracked: #3533
+        let expect = if ext == Some(true) {
+            Resp::Err("42P01", "undefined table: nv".to_string())
+        } else {
+            Resp::Err("42809", "wrong object type: nv".to_string())
+        };
         assert_eq!(run_obs(&core, &o).0, expect, "b ext={ext:?}");
     }
     assert_eq!(auto_resp(&core, OPERATOR, "SELECT id FROM t"), rows);

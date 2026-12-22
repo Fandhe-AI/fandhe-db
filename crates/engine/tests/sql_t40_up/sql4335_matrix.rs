@@ -101,6 +101,7 @@ const SEQUENCE_TO_VIEW: Form = Form {
     stmts: &[
         "SELECT id, x FROM n ORDER BY id",
         "INSERT INTO n (id, x) VALUES (2, 6)",
+        "TRUNCATE TABLE n",
         "SELECT nextval('n')",
     ],
     probes: &[PROBE_B],
@@ -315,7 +316,23 @@ const TRIGGER_BODY_REPLACED_VIEW: Form = Form {
     probes: &["SELECT id FROM c", PROBE_B],
 };
 
+const MATVIEW_TO_VIEW: Form = Form {
+    name: "matview-to-view",
+    setup: &[
+        BASE,
+        BASE_ROW,
+        "CREATE MATERIALIZED VIEW n AS SELECT id, x FROM b",
+    ],
+    ddl: &[
+        "DROP MATERIALIZED VIEW n",
+        "CREATE VIEW n AS SELECT id, x FROM b",
+    ],
+    stmts: VIEW_STMTS,
+    probes: &[PROBE_B],
+};
+
 const FORMS: &[&Form] = &[
+    &MATVIEW_TO_VIEW,
     &TRIGGER_BODY_TABLE,
     &TRIGGER_BODY_REPLACED_VIEW,
     &VIEW_TO_TABLE,
