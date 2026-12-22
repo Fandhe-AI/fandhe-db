@@ -1792,7 +1792,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | SCHEMA 配下の `DROP TABLE`・`DROP VIEW`・`DROP SEQUENCE`・`DROP INDEX`、`SET SCHEMA` | `removed`（SCHEMA 配下の DROP（`DROP INDEX` を除く）と `SET SCHEMA` は `schema_relations_dropped` も立つ。受け皿 #3533） |
 | 同じ Tx で消した名前を再利用する CTAS、既存のビューを置換するか消した名前を再利用する `CREATE OR REPLACE VIEW`、消した SEQUENCE/ビューの名前での `CREATE INDEX` | `removed`（新しい名前への作成は `removed` を立てない。受け皿 #3533） |
 
-注: SCHEMA 配下の `DROP`・`SET SCHEMA` の行は当時の印。現在の印と閉じ方は「#4338 の実装記録」を参照（`removed` は立てず、`schema_relations_dropped` は `schema_relation_names_changed` に改名した）。
+注: SCHEMA 配下の `DROP`・`SET SCHEMA` の行は当時の印。現在の印と閉じ方は「#4338 の実装記録」を参照（`schema_relations_dropped` は `schema_relation_names_changed` に改名した。`removed` を立てるのは結線していない形だけ）。
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
 - **`search_path`**: 同じ Tx で DROP 済みの表（重ね見が `Some(None)`）は `OverlayRelation::DroppedInWriteTxn` とし、存在判定は偽にする。後順位の SCHEMA の同名の表へ解決する（PG と同じ）。
@@ -7298,7 +7298,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` | 意図的な拒否 | 「#4042 の整理記録」のまま。空の SCHEMA への `CASCADE` も同じ |
 | 空の SCHEMA の `DROP SCHEMA` の後の、同名の SCHEMA の作り直し | 意図的な拒否 | 消した SCHEMA と作り直した SCHEMA の取り違えを避ける |
 | SCHEMA 配下で消した名前の取り直し・SCHEMA 配下の `RENAME COLUMN` | 未対応（#3533 で追跡） | ACL の読み取り元を含めた照合が未了 |
-| matview に届く SCHEMA 配下の `DROP`・`DROP MATERIALIZED VIEW` | 未対応（#3533 で追跡） | matview の後の結線は本件の範囲外 |
+| matview に届く SCHEMA 配下の `DROP`・`DROP MATERIALIZED VIEW` | 未対応（#3533 で追跡） | matview の後の結線は本件の範囲外。SCHEMA 配下の `DROP MATERIALIZED VIEW` は `removed` と `schema_relation_names_changed` を立てる |
 | 空の SCHEMA の `DROP SCHEMA` の後のビュー書き込み・`CREATE MATERIALIZED VIEW` | 未対応（#3533 で追跡） | 空の SCHEMA を足した後と同じく結線が無い |
 | 空の SCHEMA の `DROP SCHEMA` の後の `ALTER TABLE`（行セキュリティの切り替えを含む）・`DROP TABLE`・`CREATE INDEX`・`DROP INDEX`・`CREATE VIEW`・`DROP VIEW`・SEQUENCE の DDL・`GRANT`／`REVOKE`・ロールとポリシーの DDL・`currval`・`DECLARE CURSOR` | 未対応（#3533 で追跡） | 空の SCHEMA を足した後と同じ範囲の文だけを通す。作成先・採番の解決などが write txn を読まない。PostgreSQL 17 との差は過剰拒否側（実機照合は未実施） |
 
