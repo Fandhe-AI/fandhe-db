@@ -581,8 +581,8 @@ struct TxnDdlState {
     /// `docs/design/explicit-transaction.md`「#4335 の実装記録」。この間は DDL 以外の文を `0A000` にする。
     removed: bool,
     /// 表・索引・ビュー・SEQUENCE（Issue #3779）・所有 SEQUENCE を道連れにした `DROP TABLE`（Issue #3780）を DROP し、後続の参照を結線済みの形（Issue #3549・#3720）で積んだか。`removed` と違い許可リストは
-    /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。同名の再作成・INSERT トリガは
-    /// 本印の間だけ厳格側（`removed`・`0A000`）へ倒す。
+    /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。本印の間の同名の作成は作り直し
+    /// （`recreated`。`classify_retake`。SCHEMA 配下だけ `removed`）。INSERT トリガは実行本体の発火に任せる（Issue #3771）。
     dropped: bool,
     /// 結線済みの形（public の表・SEQUENCE の単独 `RENAME TO`。改名先が確定済みカタログに無い）で改名したか（Issue #3782）。
     /// 常に `dropped` と同時に立てる（旧名の再作成の検出を `dropped` に任せるため）。立っている間は ACL の判定を write txn で行い、
