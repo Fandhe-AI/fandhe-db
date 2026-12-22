@@ -1448,7 +1448,8 @@ pub(super) enum AutoNameRetake {
     Strict,
 }
 
-/// 結線済みの形の ACL の読み取り元（Issue #4039）。関数 EXECUTE の拒否集合が使う（簡易クエリ・`COPY` は [`acl_source_for_txn`]）。結線済みの改名・列の改名／DROP・作り直し
+/// 結線済みの形の ACL の読み取り元（Issue #4039）。[`acl_source_for_txn`] が先に引く（関数 EXECUTE の拒否集合は
+/// [`function_acl_source_for_txn`]）。結線済みの改名・列の改名／DROP・作り直し
 /// （[`renamed_acl_writer`]）と、USAGE・権限・ロール・所有者の DDL だけの Tx（`ddl_acl_writer_wired`。Issue #4151）は
 /// [`AclSource::Writer`]。それ以外は `None`（確定済みカタログ。後続の閉鎖ゲートが先に効く形）。
 pub(super) fn acl_source_for_wired_txn<'t>(

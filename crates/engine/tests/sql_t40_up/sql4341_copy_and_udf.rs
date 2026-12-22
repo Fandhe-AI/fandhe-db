@@ -4,11 +4,13 @@
 //! 権限・ロール・ポリシー・トリガ・関数の DDL の後は、一時表の `COPY` がオラクルと一致する。`removed`・SCHEMA の後と、
 //! UDF を呼ぶ形・判別できない形は閉じたまま。
 
+use std::sync::Arc;
+
 use engine::sql::mode::SessionState;
 
 use crate::sql3737_common::copy_in;
 use crate::sql4341_common::{
-    auto_ok, ctx, new_core, owner, read_auto, run, run_ok, seed, state, State, READ1,
+    auto_ok, ctx, new_core, owner, read_auto, run, run_ok, seed, show, state, Entry, State, READ1,
 };
 
 const GUARDED_STATES: &[&str] = &["privilege", "role", "policy", "trigger", "function"];
@@ -166,6 +168,97 @@ fn udf_calls_over_temp_tables_never_use_stale_privileges() {
                     "removed={removed} {ddl} / {stmt}: {got}"
                 );
             }
+        }
+    }
+}
+
+/// 引用なしの名前と、引用付きのときだけ関数名にできる語（字句段が識別子とは別のトークンにするため、呼び出しの検出が
+/// 落ちやすい）。
+const CALL_NAMES: &[&str] = &[
+    "d",
+    "\"default\"",
+    "\"null\"",
+    "\"array\"",
+    "\"current_date\"",
+];
+
+// UDF を呼ぶ一時表の文は、同じ Tx の `REVOKE EXECUTE`・関数の削除の後に、拡張クエリ（DDL の前に Bind した portal・
+// DDL の後に Parse した文）でも通らない。引用付きの語の名前は簡易クエリと `COPY` も固定する。
+// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn udf_calls_over_temp_tables_stay_closed_on_every_entry_after_ddl() {
+    for name in CALL_NAMES {
+        let select = format!("SELECT {name}(x) FROM mt");
+        let copy = format!("COPY (SELECT {name}(x) FROM mt) TO STDOUT");
+        for (stmt, entry, ddl) in [
+            (&select, Entry::Simple),
+            (&copy, Entry::Simple),
+            (&select, Entry::BoundBeforeDdl),
+            (&select, Entry::ParsedAfterDdl),
+        ]
+        .into_iter()
+        .flat_map(|(stmt, entry)| {
+            [
+                format!("REVOKE EXECUTE ON FUNCTION {name} FROM PUBLIC"),
+                format!("DROP FUNCTION {name}"),
+            ]
+            .map(|ddl| (stmt, entry, ddl))
+        }) {
+            let (core, _g) = new_core("sql4341-udf-entries");
+            let mut s = owner("alice");
+            seed(&core, "alice", &mut s);
+            auto_ok(
+                &core,
+                "alice",
+                &mut s,
+                &format!("CREATE FUNCTION {name}(a int) AS a + 1"),
+            );
+            let mut m = member(&core);
+            let mut txn = core.new_session_transaction();
+            run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+            let bound = (entry == Entry::BoundBeforeDdl).then(|| {
+                let p = Arc::new(
+                    core.parse_sql_prepared_with_declared_in_txn(&m, &txn, stmt, &[])
+                        .expect("parse before DDL"),
+                );
+                let parsed = core
+                    .bind_refreshed_in_txn(&m, &txn, &p, &[])
+                    .expect("bind before DDL");
+                (p, parsed)
+            });
+            run_ok(&core, "alice", &mut s, &mut txn, &ddl);
+            core.refresh_session_udfs_in_txn(&ctx("alice"), &mut m, &mut txn)
+                .expect("refresh udfs");
+            let got = match entry {
+                Entry::Simple if stmt.starts_with("COPY") => {
+                    copy_in(&core, "alice", &mut m, &mut txn, stmt)
+                }
+                Entry::Simple => show(run(&core, "alice", &mut m, &mut txn, stmt)),
+                Entry::BoundBeforeDdl => {
+                    let (p, parsed) = bound.expect("bound");
+                    show(core.execute_prepared_in_txn(&ctx("alice"), &mut m, &mut txn, &p, &parsed))
+                }
+                Entry::ParsedAfterDdl => show(
+                    core.parse_sql_prepared_with_declared_in_txn(&m, &txn, stmt, &[])
+                        .map(Arc::new)
+                        .and_then(|p| {
+                            let parsed = core.bind_refreshed_in_txn(&m, &txn, &p, &[])?;
+                            core.execute_prepared_in_txn(
+                                &ctx("alice"),
+                                &mut m,
+                                &mut txn,
+                                &p,
+                                &parsed,
+                            )
+                        }),
+                ),
+            };
+            // 削除の後は、関数が無いことの `42883` も閉じた結果。権限の剥奪は `0A000`。
+            assert!(
+                got.contains("0A000") || (ddl.starts_with("DROP") && got.contains("42883")),
+                "{entry:?} {ddl} / {stmt}: {got}"
+            );
         }
     }
 }

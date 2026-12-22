@@ -210,7 +210,8 @@ impl CalledNames {
         let mut out = Self::default();
         for w in tokens.windows(2) {
             match w {
-                [Token::Ident(n) | Token::QuotedBoolWord(n), Token::Punct('(')] => {
+                // 引用付きの `"default"` 等は `QuotedNull` で来る。式の構文段は識別子として呼び出しに解析する。
+                [Token::Ident(n) | Token::QuotedBoolWord(n) | Token::QuotedNull(n), Token::Punct('(')] => {
                     out.names.push(n.to_ascii_lowercase())
                 }
                 [Token::QualifiedIdent { .. }, Token::Punct('(')] => out.qualified = true,

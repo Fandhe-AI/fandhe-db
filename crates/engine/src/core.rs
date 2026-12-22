@@ -13147,7 +13147,7 @@ impl EngineCore {
     }
 
     /// [`Self::function_acl_scope`] の、拒否集合を引く読み取り元を選べる版。`Writer` は同じ Tx の未 commit の
-    /// GRANT・REVOKE を含み、失敗しても `Latest` へ落ちない。明示 Tx の入口は `acl_writer_for` が `Some` のとき `Writer` を渡す。
+    /// GRANT・REVOKE を含み、失敗しても `Latest` へ落ちない。明示 Tx の入口は `txn_ddl::function_acl_source_for_txn` が `Some` のときその読み取り元を渡す。
     pub(crate) fn function_acl_scope_src(
         &self,
         ctx: &PolicyContext,
@@ -13470,8 +13470,8 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        // 権限・USAGE の DDL だけの Tx（`txn_ddl::acl_writer_for`）は、関数 EXECUTE の拒否集合も同じ write txn から引く
-        // （同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
+        // DDL 済みの Tx は、関数 EXECUTE の拒否集合も同じ write txn から引く（`txn_ddl::function_acl_source_for_txn`。
+        // 同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
         let function_acl_src = txn_ddl::function_acl_source_for_txn(txn);
         let _function_acl_scope = match function_acl_src {
             Some(src) => self.function_acl_scope_src(ctx, session, src)?,
