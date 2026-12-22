@@ -2,6 +2,8 @@
 //! ピークを RSS で実測し、課金値（`estimate_result_bytes` の概算）との係数を出す
 //! （Issue #4411。方式・手順の詳細は `docs/design/sql-cursor-with-hold.md` の D5「実測（#4411）」）。
 //!
+//! `BENCH_HELD_CURSOR_CONNECTIONS`（既定 1）で、複数の接続が順に持ち越したときの全体と
+//! 接続あたりの RSS 増分も出す。
 //! 親プロセスが自身を再実行し、子プロセス 1 つで 1 データ点を測る。投入は別プロセスで行う。
 //! `unsafe` とカウンティング allocator は使わない。`/proc` が読めない・`clear_refs` が効かない
 //! 点は `unavailable` として数値を出さない（fail-closed）。
@@ -44,6 +46,8 @@ const WARMUP_ENV: &str = "BENCH_HELD_CURSOR_WARMUP";
 const MMAP_THRESHOLD_BYTES: &str = "1048576";
 const CURSORS_ENV: &str = "BENCH_HELD_CURSOR_CURSORS";
 const MAX_CURSORS: usize = 16;
+const CONNECTIONS_ENV: &str = "BENCH_HELD_CURSOR_CONNECTIONS";
+const MAX_CONNECTIONS: usize = 16;
 const PROFILES_ENV: &str = "BENCH_HELD_CURSOR_PROFILES";
 const DEFAULT_ROUNDS: usize = 5;
 const MAX_ROUNDS: usize = 50;
@@ -256,6 +260,17 @@ fn cursors_per_run() -> usize {
     }
 }
 
+/// 持ち越しを行う接続の数（1〜`MAX_CONNECTIONS`。既定 1）。範囲外は失敗にする。
+fn connections_per_run() -> usize {
+    match std::env::var(CONNECTIONS_ENV) {
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(n) if (1..=MAX_CONNECTIONS).contains(&n) => n,
+            _ => fail_closed(format!("{CONNECTIONS_ENV} must be 1..={MAX_CONNECTIONS}")),
+        },
+        Err(_) => 1,
+    }
+}
+
 fn kb(v: Option<u64>, what: &str) -> u64 {
     v.unwrap_or_else(|| fail_closed(format!("unavailable: {what}")))
 }
@@ -341,17 +356,24 @@ fn child(profile_name: &str, run: usize) {
     );
 
     let users_path = common::write_user_store_file(&[("bench", TENANT, "bench")]);
+    let conns = connections_per_run();
     let (addr, _limiter) = common::spawn_server_with_engine_and_limits(
         &users_path,
         Arc::clone(&core),
-        4,
+        conns.max(4),
         IO_TIMEOUT,
         wire_server::limits::SessionLimits::default(),
     );
-    let mut stream = common::authenticate_to_ready_for_query(addr, "bench", "bench");
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .unwrap_or_else(|e| fail_closed(format!("timeout: {e}")));
+    let connect = || {
+        let stream = common::authenticate_to_ready_for_query(addr, "bench", "bench");
+        stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .unwrap_or_else(|e| fail_closed(format!("timeout: {e}")));
+        stream
+    };
+    let mut stream = connect();
+    // 追加の接続も R0 より前に確立し、接続そのものの確保を増分へ混ぜない。
+    let mut others: Vec<TcpStream> = (1..conns).map(|_| connect()).collect();
     let mut buf = vec![0u8; READ_BUF_BYTES];
     let select = format!("SELECT {} FROM {TABLE}", p.select_list());
 
@@ -369,16 +391,18 @@ fn child(profile_name: &str, run: usize) {
     // 同じ宣言を n 本持ち越す（既定 2）。1 本目は allocator が成長する分（一時領域の残りを含む）を
     // 含み、2 本目以降の 1 本あたりの増分が定常の常駐量に近い。
     let n = cursors_per_run();
-    let mut rss_after = Vec::with_capacity(n);
-    for i in 1..=n {
-        for sql in [
-            "BEGIN".to_string(),
-            format!("DECLARE c{i} CURSOR WITH HOLD FOR {select}"),
-            "COMMIT".to_string(),
-        ] {
-            run_query(&mut stream, &mut buf, &sql).unwrap_or_else(|e| fail_closed(e));
+    let mut rss_after = Vec::with_capacity(n.saturating_mul(conns));
+    for conn in std::iter::once(&mut stream).chain(others.iter_mut()) {
+        for i in 1..=n {
+            for sql in [
+                "BEGIN".to_string(),
+                format!("DECLARE c{i} CURSOR WITH HOLD FOR {select}"),
+                "COMMIT".to_string(),
+            ] {
+                run_query(conn, &mut buf, &sql).unwrap_or_else(|e| fail_closed(e));
+            }
+            rss_after.push(kb(proc_stats::read_vm_rss_kb(), "VmRSS (after DECLARE)"));
         }
-        rss_after.push(kb(proc_stats::read_vm_rss_kb(), "VmRSS (after DECLARE)"));
     }
     let (Some(&r1a), Some(&r1b)) = (rss_after.first(), rss_after.last()) else {
         fail_closed("no cursor declared");
@@ -431,10 +455,15 @@ fn child(profile_name: &str, run: usize) {
     let struct_bytes = p
         .rows
         .saturating_mul(row_size.saturating_add(cols.saturating_mul(cell_size)));
+    let connections = if conns > 1 {
+        format!(" connections={conns}")
+    } else {
+        String::new()
+    };
     println!(
         "RESULT profile={} run={run} rows={} cols={cols} charge={held_charge} \
          cursors={n} r0_kb={r0} r1a_kb={r1a} r1b_kb={r1b} hwm_reset_kb={hwm0} peak_kb={peak} \
-         cell_size={cell_size} row_size={row_size} struct_bytes={struct_bytes}",
+         cell_size={cell_size} row_size={row_size} struct_bytes={struct_bytes}{connections}",
         p.name, p.rows
     );
 }
@@ -497,6 +526,7 @@ fn parent() {
         let mut peak_delta = Vec::new();
         let mut first = Vec::new();
         let mut charges = Vec::new();
+        let mut total = Vec::new();
         let mut last = String::new();
         for run in 1..=rounds {
             let out = std::process::Command::new(&exe)
@@ -531,7 +561,11 @@ fn parent() {
                 fail_closed(format!("malformed RESULT line for {name}"));
             };
             first.push(r1a.saturating_sub(r0) as f64 * 1024.0);
-            let gaps = field(line, "cursors").unwrap_or(2).saturating_sub(1).max(1);
+            let declared = field(line, "cursors")
+                .unwrap_or(2)
+                .saturating_mul(field(line, "connections").unwrap_or(1));
+            let gaps = declared.saturating_sub(1).max(1);
+            total.push(r1b.saturating_sub(r0) as f64 * 1024.0);
             resident.push(r1b.saturating_sub(r1a) as f64 * 1024.0 / gaps as f64);
             peak_delta.push(peak.saturating_sub(r1b) as f64 * 1024.0);
             charges.push(charge as f64);
@@ -570,6 +604,19 @@ fn parent() {
             field(&last, "cell_size").unwrap_or(0),
             field(&last, "row_size").unwrap_or(0),
         );
+        if let Some(conns) = field(&last, "connections") {
+            let (total_lo, total_hi) = min_max(&total);
+            let total_med = median(&mut total);
+            let per_conn = total_med / conns as f64;
+            let charge_per_conn = charge * field(&last, "cursors").unwrap_or(0) as f64;
+            println!(
+                "SUMMARY_CONNECTIONS profile={name} connections={conns} \
+                 total_median_bytes={total_med:.0} total_min={total_lo:.0} \
+                 total_max={total_hi:.0} per_connection_median_bytes={per_conn:.0} \
+                 charge_per_connection_bytes={charge_per_conn:.0} per_connection_factor={:.2}",
+                per_conn / charge_per_conn
+            );
+        }
     }
 }
 
