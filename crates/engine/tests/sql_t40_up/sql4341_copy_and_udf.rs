@@ -122,6 +122,7 @@ fn member(core: &engine::core::EngineCore) -> SessionState {
 }
 
 // 同じ Tx の `REVOKE EXECUTE`・関数の削除の後に、UDF を呼ぶ一時表の文は古い権限で通らない（`removed` を積んだ混在を含む）。
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn udf_calls_over_temp_tables_never_use_stale_privileges() {
@@ -170,6 +171,7 @@ fn udf_calls_over_temp_tables_never_use_stale_privileges() {
 }
 
 // 関数の削除を積んだ後: UDF を呼ばない一時表の文は通り、呼ぶ文は固定文言の `0A000` で閉じる。
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn function_drop_keeps_udf_calling_temp_statements_closed() {

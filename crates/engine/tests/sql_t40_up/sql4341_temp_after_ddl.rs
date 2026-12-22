@@ -28,6 +28,10 @@ const FORMS: &[&str] = &[
     "TRUNCATE TABLE tmp1",
     "UPDATE tmp1 SET body = tmp2.body FROM tmp2 WHERE tmp1.id = tmp2.id RETURNING tmp1.id",
     "DELETE FROM tmp1 USING tmp2 WHERE tmp1.id = tmp2.id",
+    "INSERT INTO tmp1 (id, body) VALUES (1, 'd') ON CONFLICT (id) DO NOTHING",
+    "INSERT INTO tmp1 (id, body) VALUES (1, 'd') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body",
+    "UPDATE tmp1 SET body = 'z' WHERE id > 1",
+    "DELETE FROM tmp1 WHERE id > 1",
 ];
 
 // DDL の状態 × 文の形 × 入口 × 終端が、オラクルと一致する。
@@ -53,6 +57,7 @@ fn temp_only_statements_after_ddl_match_the_committed_ddl_oracle() {
 }
 
 // 変えない拒否: 混在・`OPERATION_ID`・行ロック句・`MERGE`・CTAS・一時表の DDL は `0A000`。
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn unsupported_temp_forms_stay_rejected_after_ddl() {
