@@ -1379,7 +1379,7 @@ impl EngineCore {
     /// Bind・Execute が現在の版と照合する（食い違えば再 Parse して公告済みの内容と照合する）。
     /// DDL を積んでいない Tx・自動コミットでは従来の入口と同じ（版は `None`）。一時表の経路の文は版を刻まない
     /// （版は常に `None`）。そのため DDL 済みの Tx の Execute は版の不一致として閉じる。例外は一時コアだけで完結する文
-    /// （[`is_self_contained_temp`]）で、版を照合せず受理する。
+    /// （[`is_self_contained_temp`]）と一時表の結合 DML で、版を照合せず受理する。
     pub fn parse_sql_prepared_with_declared_in_txn(
         &self,
         session: &SessionState,

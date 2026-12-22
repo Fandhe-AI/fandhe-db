@@ -4175,8 +4175,9 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **受理しても古いカタログを読まない根拠**: 一時表だけの形は `temp_dispatch` が一時コアの `execute_update_from_on`／`execute_delete_using_on` へ渡し、束縛・走査・書き込みとも一時 DB（別の `Storage`）だけを読む。重ね見（`overlay_schema`）は張った `Storage` の番地が違えば `None` を返すため、永続側の write txn のスキーマは一時コアへ漏れない。トリガ判定は一時表の経路を対象外にしている（一時表はトリガ・永続表からの外部キーを持てない）。
 - **到達不能の組み合わせ**: 明示 Tx の中の一時表の DDL（`CREATE TEMP TABLE`・一時表の `CREATE INDEX`／`DROP INDEX`／`DROP TABLE`）は `0A000` で Tx を `Failed` にする。よって Tx の間は一時カタログが変わらず、一時表の DDL の後の結合 DML は到達しない。
 - **簡易クエリ**: `UpdateFrom`・`DeleteUsing` の腕から `!temp_routed` を外した（`!removed && !schema_changed && dml_sources_are_tables` は維持。`guarded` は手前の分岐）。`MERGE`・CTAS の `!temp_routed` は残す。
-- **拡張クエリ**: 一時表の経路の準備済み文は版を刻まないため、DDL 済みの Tx では常に版の食い違い扱いとなり Execute が #3817 (1) の `0A000` になっていた。`PreparedRoute::Temp` かつ非永続の `SessionRouted` の中身が `UpdateFrom`／`DeleteUsing` の場合に限り版の食い違いとみなさない（`is_temp_joined_dml`）。ACL 照会が要る主体・SCHEMA 配下の関係の作成／削除・許可リストの判定（Execute 本体）は従来どおり。一時表の `SELECT`・素の `UPDATE` は #3817 (1) の拒否のまま（改訂 #4341: 受理した。`is_temp_joined_dml` は `is_self_contained_temp` に置き換えた）。
-- **残る拒否**（固定文言の `0A000`）: 一時表と永続表・ビューの混在・`USING OPERATION_ID` つき（振り分けの段。DDL の有無に依らない。`update-from-delete-using.md`）、`removed`（#3782）・`schema_changed`（#3700）・`guarded`（#3713）の Tx（この 3 状態は #4341 で受理した）、一時表の `MERGE`。
+- **拡張クエリ**: 一時表の経路の準備済み文は版を刻まないため、DDL 済みの Tx では常に版の食い違い扱いとなり Execute が #3817 (1) の `0A000` になっていた。`PreparedRoute::Temp` かつ非永続の `SessionRouted` の中身が `UpdateFrom`／`DeleteUsing` の場合に限り版の食い違いとみなさない（`is_temp_joined_dml`）。ACL 照会が要る主体・SCHEMA 配下の関係の作成／削除・許可リストの判定（Execute 本体）は従来どおり。一時表の `SELECT`・素の `UPDATE` は #3817 (1) の拒否のまま（改訂 #4341: 一時コアだけで完結する文として受理した。`is_temp_joined_dml` の除外は、UDF を呼ぶ結合 DML のために残る）。
+- **残る拒否**（固定文言の `0A000`）: 一時表と永続表・ビューの混在・`USING OPERATION_ID` つき（振り分けの段。DDL の有無に依らない。`update-from-delete-using.md`）、一時表の `MERGE`。
+- **受理に変えた状態（改訂 #4341）**: `removed`・`schema_changed`・`guarded` の Tx。UDF を呼ばない形の条件は「#4341 の実装記録」。
 - **テスト**: `sql_t40_up/sql3970_txn_temp_joined_dml.rs`（DDL × 文の行列でオラクルと簡易・拡張クエリ〔DDL の前後の Parse〕が一致、件数・行の絶対値、同名の永続表、混在の拒否、閉じた Tx、一時表の DDL の `0A000`、COMMIT・ROLLBACK・SAVEPOINT、版ゲートの範囲、3 テナント）。`sql3718`・`sql3735` の `temp-table-only` の拒否行は受理側（新設テスト）へ移した。
 - **未実施**: PG17 実機照合（`scripts/pg17_compare/txn_ddl/`。docker 前提の手動ツール）・wire-server の実ソケットテスト。依存・`unsafe`・公開 API・CI 構成の変更なし。
 
@@ -7389,6 +7390,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 - 一時表の文は一時コアが一時 DB（別の `Storage`）だけを読み書きする。明示 Tx の中の一時表の DDL は拒否するため、一時カタログは Tx の間変わらない。
 - 判定は `temp_route::is_self_contained_temp` の 1 か所。後続文ゲート（`check_post_ddl_statement`）と portal の版の照合が共有する。形は許可リストで、列挙外の新しい形は閉じる。
+- portal の版の照合は、一時表の `UPDATE ... FROM`・`DELETE ... USING` を UDF の有無に依らず除外する（#3970 の扱いを保つ）。可否は後続文ゲートが判定し、関数 EXECUTE は write txn の ACL で判定する。
 - UDF を呼ぶ文は EXECUTE 権限と名前の解決が永続側の状態に依るため、この受理に含めない。字句列の「`(` の直前の名前」を登録簿と突き合わせ、修飾名の呼び出し形は一律に UDF とみなす。一時表名と同名の関数がある場合も閉じる（拒否側の過大判定）。
 - 一時表の定義（`CHECK`・`DEFAULT`・生成列・索引式）は UDF を書けないため、文の字句列の照合で足りる。
 - 関数 EXECUTE の拒否集合は、DDL を積んだ Tx では必ず共有 write txn から引く（`function_acl_source_for_txn`）。`removed` と guarded の混在で確定済みの ACL へ落ちる経路を閉じた。
@@ -7409,7 +7411,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 ### テスト
 
-- `sql_t40_up` の `sql4341_temp_after_ddl`: DDL の状態 × 文の形 × 入口（簡易・DDL の前に Bind・DDL の後に Parse）の行列がオラクルと一致。残る拒否、同じ Tx で作った・消した表との混在、3 テナントと同テナントの別セッション。
+- `sql_t40_up` の `sql4341_temp_after_ddl`: DDL の状態 × 文の形 × 入口（簡易・DDL の前に Bind・DDL の後に Parse）の行列がオラクルと一致。残る拒否、同じ Tx で作った・消した表との混在、UDF を呼ぶ結合 DML の版の照合の除外、3 テナント（他テナントが同名の一時表と行を持つ世界と持たない世界の一致、未確定の改名・`DROP SCHEMA`・`REVOKE` が他から見えないこと）。
 - `sql_t40_up` の `sql4341_copy_and_udf`: 権限系の DDL の後の `COPY` のオラクル一致、閉じる `COPY`、同じ Tx の `REVOKE EXECUTE`・`DROP FUNCTION` の後の UDF 呼び出し。
 - `txn_ddl` の lib テスト: `removed` と guarded の混在でも関数 ACL の読み取り元が write txn であること。
 - wire の `sql4341_txn_temp_after_ddl`: 簡易・拡張・簡易 `COPY`・複数文の暗黙 Tx を 3 接続で固定。

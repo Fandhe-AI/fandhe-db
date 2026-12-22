@@ -297,3 +297,67 @@ fn function_drop_keeps_udf_calling_temp_statements_closed() {
         run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     }
 }
+
+// 版の照合から除外する一時表の結合 DML も、同じ Tx の `REVOKE EXECUTE`・関数の削除の後は通らない。
+// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn udf_calling_temp_joined_dml_never_uses_stale_privileges() {
+    for stmt in [
+        "UPDATE mt SET x = 3 FROM mt2 WHERE mt.x = mt2.x RETURNING d(mt.x)",
+        "DELETE FROM mt USING mt2 WHERE mt.x = mt2.x RETURNING d(mt.x)",
+    ] {
+        for ddl in [
+            "REVOKE EXECUTE ON FUNCTION d FROM PUBLIC",
+            "DROP FUNCTION d",
+        ] {
+            for entry in [Entry::Simple, Entry::BoundBeforeDdl, Entry::ParsedAfterDdl] {
+                let (core, _g) = new_core("sql4341-udf-joined");
+                let mut s = owner("alice");
+                seed(&core, "alice", &mut s);
+                auto_ok(&core, "alice", &mut s, "CREATE FUNCTION d(a int) AS a + 1");
+                let mut m = member(&core);
+                auto_ok(&core, "alice", &mut m, "CREATE TEMP TABLE mt2 (x INTEGER)");
+                auto_ok(&core, "alice", &mut m, "INSERT INTO mt2 (x) VALUES (1)");
+                let mut txn = core.new_session_transaction();
+                run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+                let parse = |m: &SessionState, txn: &_| {
+                    let p = Arc::new(core.parse_sql_prepared_with_declared_in_txn(
+                        m,
+                        txn,
+                        stmt,
+                        &[],
+                    )?);
+                    let parsed = core.bind_refreshed_in_txn(m, txn, &p, &[])?;
+                    Ok::<_, engine::sql::allowlist::SqlSurfaceError>((p, parsed))
+                };
+                let bound = (entry == Entry::BoundBeforeDdl)
+                    .then(|| parse(&m, &txn).expect("bind before DDL"));
+                run_ok(&core, "alice", &mut s, &mut txn, ddl);
+                core.refresh_session_udfs_in_txn(&ctx("alice"), &mut m, &mut txn)
+                    .expect("refresh udfs");
+                let got =
+                    match entry {
+                        Entry::Simple => show(run(&core, "alice", &mut m, &mut txn, stmt)),
+                        _ => show(bound.map_or_else(|| parse(&m, &txn), Ok).and_then(
+                            |(p, parsed)| {
+                                core.execute_prepared_in_txn(
+                                    &ctx("alice"),
+                                    &mut m,
+                                    &mut txn,
+                                    &p,
+                                    &parsed,
+                                )
+                            },
+                        )),
+                    };
+                assert!(
+                    ["ERR 0A000", "ERR 42501", "ERR 42883"]
+                        .iter()
+                        .any(|c| got.starts_with(c)),
+                    "{entry:?} {ddl} / {stmt}: {got}"
+                );
+            }
+        }
+    }
+}

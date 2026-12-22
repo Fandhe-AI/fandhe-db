@@ -1353,7 +1353,7 @@ pub(super) fn check_post_ddl_copy(
     if txn.has_guarded_ddl()
         && !txn
             .guarded_wiring()
-            .is_some_and(|w| !w.copy_persistent_only() || target != CopyTarget::Unknown)
+            .is_some_and(|w| !w.copy_needs_classified_target() || target != CopyTarget::Unknown)
     {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -1786,13 +1786,15 @@ fn check_prepared_portal_after_ddl_inner(
     prepared: Option<&super::PreparedSql>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
-    // 一時コアだけで完結する文は、版の食い違い（一時表の経路は版を刻まない）とはみなさない。
+    // 一時コアだけで完結する文と一時表の結合 DML は、版の食い違い（一時表の経路は版を刻まない）とはみなさない。
+    // 結合 DML は UDF を呼んでも除外する（EXECUTE 権限は `function_acl_source_for_txn` が write txn から引く）。
     // 後続文ゲートの判定は Execute 本体にも残る。
     let stale = match prepared {
         Some(p) => {
             p.catalog_view != txn.catalog_view()
                 && !(matches!(p.route, super::temp_route::PreparedRoute::Temp(_))
-                    && super::temp_route::is_self_contained_temp(parsed, session))
+                    && (super::temp_route::is_self_contained_temp(parsed, session)
+                        || is_temp_joined_dml(parsed)))
         }
         None => txn.has_ddl(),
     };
@@ -1839,6 +1841,15 @@ fn check_prepared_portal_after_ddl_inner(
             },
         ),
     }
+}
+
+/// 非永続の振り分けで包まれた `UPDATE ... FROM`・`DELETE ... USING` か（版の照合の除外対象）。
+fn is_temp_joined_dml(parsed: &ParsedSql) -> bool {
+    matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent())
+        && matches!(
+            parsed.peel_session_route(),
+            ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_)
+        )
 }
 
 /// `ALTER TABLE` が列を DROP するアクションを含むか（単独・複数アクション。Issue #4208）。

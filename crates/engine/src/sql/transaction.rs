@@ -937,8 +937,8 @@ impl GuardedUnit {
         matches!(self, Self::SchemaUsage | Self::AclCatalog)
     }
 
-    /// `COPY` を永続の宛先だけに限る単位か。
-    pub(crate) const fn copy_persistent_only(self) -> bool {
+    /// 宛先を判別できない `COPY` を閉じる単位か。
+    pub(crate) const fn copy_needs_classified_target(self) -> bool {
         matches!(self, Self::AclCatalog | Self::Trigger | Self::Function)
     }
 }
@@ -983,11 +983,11 @@ impl GuardedWiring {
             .any(|u| self.has(*u) && u.acl_reads_writer())
     }
 
-    /// `COPY` を永続の宛先だけに限る単位を含むか（制限の強い側に合成する）。
-    pub(crate) fn copy_persistent_only(self) -> bool {
+    /// 宛先を判別できない `COPY` を閉じる単位を含むか（制限の強い側に合成する）。
+    pub(crate) fn copy_needs_classified_target(self) -> bool {
         GUARDED_UNITS
             .iter()
-            .any(|u| self.has(*u) && u.copy_persistent_only())
+            .any(|u| self.has(*u) && u.copy_needs_classified_target())
     }
 }
 
@@ -5511,7 +5511,7 @@ mod tests {
     }
 
     /// 印の集合と DDL の状態から、単位の表を使わずに期待値を求める独立の参照モデル。
-    /// 返り値は `Option<(clean, open, acl_reads_writer, copy_persistent_only)>`（`None` は結線しない）。
+    /// 返り値は `Option<(clean, open, acl_reads_writer, copy_needs_classified_target)>`（`None` は結線しない）。
     fn wiring_reference(kinds: &[GuardedKind], state: &str) -> Option<(bool, bool, bool, bool)> {
         use GuardedKind::*;
         if kinds.is_empty() {
@@ -5573,7 +5573,7 @@ mod tests {
                 if let (Some(g), Some((clean, open, reads, copy))) = (got, want) {
                     assert_eq!(g.is_clean(), clean, "{ctx}");
                     assert_eq!(g.is_open(), open, "{ctx}");
-                    assert_eq!(g.copy_persistent_only(), copy, "{ctx}");
+                    assert_eq!(g.copy_needs_classified_target(), copy, "{ctx}");
                     assert_eq!(txn.ddl_acl_writer_wired(), reads, "{ctx}");
                 }
                 if want.is_none() {
@@ -5651,11 +5651,11 @@ mod tests {
         txn.mark_ddl_guarded(Function);
         assert!(txn
             .guarded_wiring()
-            .is_some_and(|w| w.copy_persistent_only()));
+            .is_some_and(|w| w.copy_needs_classified_target()));
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
         assert!(txn
             .guarded_wiring()
-            .is_some_and(|w| w.copy_persistent_only()));
+            .is_some_and(|w| w.copy_needs_classified_target()));
     }
 
     /// 各単位の kinds は互いに素（単位が高々 1 つに定まる前提）。
