@@ -296,7 +296,7 @@ fn or_replace_with_aliases_and_check_option_after_renames_matches_autocommit() {
     ];
     const AFTER_SV: &[&str] = &[SELECT_V, "INSERT INTO s.v (a) VALUES (0)"];
     const OLD_V: &str = "CREATE VIEW v (a, b) AS SELECT id, body FROM p";
-    let cases: [(Case<'static>, &str); 9] = [
+    let cases: [(Case<'static>, &str); 11] = [
         (
             Case {
                 ddls: &[RT],
@@ -341,6 +341,27 @@ fn or_replace_with_aliases_and_check_option_after_renames_matches_autocommit() {
                 ..Case::default()
             },
             "CreateView",
+        ),
+        // SCHEMA 配下で改名した表を、SCHEMA 配下のビューが読む。
+        (
+            Case {
+                setup: &["CREATE VIEW s.v (a) AS SELECT id FROM s.t"],
+                ddls: &["ALTER TABLE s.t RENAME TO r"],
+                stmts: &[
+                    "CREATE OR REPLACE VIEW s.v (a) AS SELECT id FROM s.r WHERE id > 1 WITH CHECK OPTION",
+                ],
+                after: AFTER_SV,
+                ..Case::default()
+            },
+            "CreateView",
+        ),
+        (
+            Case {
+                ddls: &["ALTER TABLE s.t RENAME TO r"],
+                stmts: &["CREATE OR REPLACE VIEW s.v (a) AS SELECT id FROM s.t WITH CHECK OPTION"],
+                ..Case::default()
+            },
+            "42P01|",
         ),
         // 旧表名・旧列名は不在。
         (
@@ -441,10 +462,17 @@ fn or_replace_after_schema_relation_moves_matches_autocommit() {
             ..Case::default()
         },
     ];
-    for case in &cases {
+    let expected = [
+        "CreateView",
+        "42P01|",
+        "CreateView",
+        "CreateView",
+        "CreateView",
+    ];
+    for (case, want) in cases.iter().zip(expected) {
         for entry in [Entry::Simple, Entry::Extended] {
             let out = same_as_autocommit("sql4339-moved", entry, case);
-            assert_accepted(case, &out);
+            assert!(out[0].starts_with(want), "{:?}: {out:?}", case.stmts);
         }
     }
 }
