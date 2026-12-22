@@ -53,6 +53,55 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
+/// 本体に OID 別名型へのキャスト（`::regX`・`CAST(.. AS regX)`。`pg_catalog.` 修飾を含む）があるか。
+/// 文字列リテラルの中は見ない。`CAST` の外の `AS regX`（列の別名）は数えない。
+pub(crate) fn contains_reg_cast(src: &str) -> Result<bool, SqlSurfaceError> {
+    let toks = scan(src)?;
+    let word = |k: usize| match toks.get(k).map(|t| &t.kind) {
+        Some(TokKind::Word(w)) => Some(w.to_ascii_lowercase()),
+        Some(TokKind::Quoted(w)) => Some(w.clone()),
+        _ => None,
+    };
+    let is_punct = |k: usize, c: char| toks.get(k).is_some_and(|t| t.kind == TokKind::Punct(c));
+    // `from` から始まる型名が OID 別名型か。
+    let reg_type_at = |from: usize| {
+        let mut k = from;
+        if word(k).as_deref() == Some("pg_catalog") && is_punct(k.saturating_add(1), '.') {
+            k = k.saturating_add(2);
+        }
+        matches!(
+            word(k).as_deref(),
+            Some("regtype" | "regproc" | "regnamespace")
+        )
+    };
+    // 開いている括弧ごとに、`CAST` の括弧かを持つ。
+    let mut parens: Vec<bool> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let next = i.saturating_add(1);
+        match &t.kind {
+            TokKind::Punct('(') => {
+                let cast = i.checked_sub(1).and_then(word).as_deref() == Some("cast");
+                parens.push(cast);
+            }
+            TokKind::Punct(')') => {
+                parens.pop();
+            }
+            TokKind::Punct(':') if is_punct(next, ':') && reg_type_at(i.saturating_add(2)) => {
+                return Ok(true);
+            }
+            TokKind::Word(w)
+                if w.eq_ignore_ascii_case("as")
+                    && parens.last() == Some(&true)
+                    && reg_type_at(next) =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 /// `src` を走査してトークン列にする。トークン数は空白・コメントを読み飛ばした後で判定する。
 pub(super) fn scan(src: &str) -> Result<Vec<Tok>, SqlSurfaceError> {
     let bytes = src.as_bytes();

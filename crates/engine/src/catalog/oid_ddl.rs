@@ -240,7 +240,7 @@ fn has_array_type(kind: OidObjectKind) -> bool {
 }
 
 /// 親の OID を 10 桁の 10 進数にした従属物の鍵の先頭。桁数が固定なので、後ろに `/` を含む名前が続いても鍵は単射になる。
-fn oid_key(oid: u32) -> String {
+pub(crate) fn oid_key(oid: u32) -> String {
     format!("{oid:010}")
 }
 

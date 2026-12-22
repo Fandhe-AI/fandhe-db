@@ -1,0 +1,16 @@
+# 型どうしのキャストと比較（Issue #4386）。
+Q SELECT 'int4'::regtype::oid
+Q SELECT 'int4'::regtype::int4
+Q SELECT 'int4'::regtype::int8
+Q SELECT 'int4'::regtype::int2
+Q SELECT 'int4'::regtype::regproc
+Q SELECT 'int4'::regtype::regnamespace
+Q SELECT 'int4'::regtype::bool
+Q SELECT 'array_in'::regproc::regtype
+Q SELECT 1.5::regtype
+Q SELECT 'x'::text::regtype
+Q SELECT 5000000000::regtype
+Q SELECT 1 WHERE 'int4'::regtype = 'integer'::regtype
+Q SELECT 1 WHERE 'int4'::regtype = 23
+Q SELECT 1 WHERE 'int4'::regtype = '23'
+Q SELECT 1 WHERE 'int4'::regtype < 'text'::regtype

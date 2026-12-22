@@ -1,0 +1,11 @@
+# regtype・regproc・regnamespace の RowDescription（Issue #4386）。型 OID 2206・24・4089 を記録する。
+P s1 SELECT 'int4'::regtype
+D S s1
+B p1 s1
+D P p1
+E p1
+P s2 SELECT 'array_in'::regproc
+D S s2
+P s3 SELECT 'pg_catalog'::regnamespace
+D S s3
+S

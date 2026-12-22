@@ -501,6 +501,13 @@ wire_type_enum! {
         /// `ColumnMeta::Scalar{ty: Oid}`（`oid`。Issue #4385）。OID 26・typlen 4。テキスト表現は
         /// 符号なし 10 進。バイナリ形式と Parse の宣言 OID は対象外で `0A000`（fail-closed）。
         Oid,
+        /// `ColumnType::Reg(Type)`（`regtype`。Issue #4386）。OID 2206・typlen 4。テキスト表現は engine が
+        /// 解決した名前。バイナリ形式と Parse の宣言 OID は対象外で `0A000`（fail-closed）。
+        RegType,
+        /// `ColumnType::Reg(Proc)`（`regproc`。OID 24。他は `RegType` と同じ）。
+        RegProc,
+        /// `ColumnType::Reg(Namespace)`（`regnamespace`。OID 4089。他は `RegType` と同じ）。
+        RegNamespace,
         /// `ColumnMeta::Scalar{ty: Bytea}`（TABLE-13・TASK-197・Issue #886・
         /// WIRE-13・TASK-200・Issue #895）。テキスト表現は `\x` + 小文字 16 進
         /// （`engine::bytea::format_hex_text`。PostgreSQL 既定の `bytea_output=hex`
@@ -599,6 +606,9 @@ impl WireType {
             WireType::Int2 => 21,
             WireType::Int4 => 23,
             WireType::Oid => 26,
+            WireType::RegType => 2206,
+            WireType::RegProc => 24,
+            WireType::RegNamespace => 4089,
             WireType::Int8 => 20,
             WireType::Bool => 16,
             WireType::Float4 => 700,
@@ -672,7 +682,13 @@ impl WireType {
             | WireType::Record
             | WireType::RecordArray => -1,
             WireType::Int2 => 2,
-            WireType::Int4 | WireType::Oid | WireType::Float4 | WireType::Date => 4,
+            WireType::Int4
+            | WireType::Oid
+            | WireType::RegType
+            | WireType::RegProc
+            | WireType::RegNamespace
+            | WireType::Float4
+            | WireType::Date => 4,
             WireType::Int8
             | WireType::Float8
             | WireType::Timestamp
@@ -704,6 +720,9 @@ impl WireType {
             WireType::Interval => "interval",
             WireType::Bit => "bit",
             WireType::Oid => "oid",
+            WireType::RegType => "regtype",
+            WireType::RegProc => "regproc",
+            WireType::RegNamespace => "regnamespace",
             WireType::Bytea => "bytea",
             WireType::Uuid => "uuid",
             WireType::Json => "json",
@@ -773,6 +792,9 @@ impl WireType {
             // 配列型の宣言は engine に宣言型が無く、従来どおり `0A000`（WIRE-24・Issue #1606）。
             WireType::Bit
             | WireType::Oid
+            | WireType::RegType
+            | WireType::RegProc
+            | WireType::RegNamespace
             | WireType::TextArray
             | WireType::BoolArray
             | WireType::Int2Array
@@ -838,7 +860,7 @@ impl WireType {
             // `bit` のバイナリ形式（`bit_send`／`bit_recv`）は対象外（Issue #2021）。fail-closed で `0A000`。
             WireType::Bit => false,
             // `oid` のバイナリ形式（`oidsend`／`oidrecv`）は対象外（Issue #4385）。fail-closed で `0A000`。
-            WireType::Oid => false,
+            WireType::Oid | WireType::RegType | WireType::RegProc | WireType::RegNamespace => false,
             // 配列のバイナリ形式は対象外（TABLE-35 (4)・WIRE-14）。fail-closed で `0A000`。
             WireType::TextArray
             | WireType::BoolArray
@@ -928,7 +950,7 @@ fn scalar_type_binary_support(ty: &engine::catalog::ColumnType) -> bool {
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)
         // `oid` のバイナリ形式は対象外（Issue #4385）。
-        | ColumnType::Oid
+        | ColumnType::Oid | ColumnType::Reg(_)
         // `bit` のバイナリ形式は対象外（Issue #2021）。
         | ColumnType::Bit(_) => false,
     }
@@ -962,7 +984,7 @@ fn scalar_type_modifier(ty: &engine::catalog::ColumnType) -> Result<i32, EncodeE
             .ok_or(EncodeError),
         // `BIT(n)` の typmod は PostgreSQL と同じく `n` そのもの（VARHDRSZ を加えない。Issue #2021）。
         ColumnType::Bit(n) => i32::try_from(*n).map_err(|_| EncodeError),
-        ColumnType::Oid => Ok(-1),
+        ColumnType::Oid | ColumnType::Reg(_) => Ok(-1),
         // `VARCHAR(n)[]`／`CHAR(n)[]` は要素の長さを typmod（`n + 4`）で公告する（PostgreSQL の
         // `atttypmod` と同じ。Issue #3231）。それ以外の配列は -1。
         ColumnType::Array(array_ty) => {
@@ -1095,6 +1117,12 @@ fn scalar_wire_type(ty: &engine::catalog::ColumnType) -> WireType {
         // BIT(n) は bit（OID 1560・typlen -1・typmod n。TABLE-48・Issue #2021）。
         engine::catalog::ColumnType::Bit(_) => WireType::Bit,
         engine::catalog::ColumnType::Oid => WireType::Oid,
+        // OID 別名型は種別ごとの型 OID を公告する（Issue #4386）。
+        engine::catalog::ColumnType::Reg(engine::oid_value::RegKind::Type) => WireType::RegType,
+        engine::catalog::ColumnType::Reg(engine::oid_value::RegKind::Proc) => WireType::RegProc,
+        engine::catalog::ColumnType::Reg(engine::oid_value::RegKind::Namespace) => {
+            WireType::RegNamespace
+        }
         engine::catalog::ColumnType::Bytea => WireType::Bytea,
         engine::catalog::ColumnType::Uuid => WireType::Uuid,
         engine::catalog::ColumnType::Json => WireType::Json,
@@ -1346,6 +1374,8 @@ fn cell_to_text(
         // BIT(n) は `0`／`1` の文字列（OID 1560。TABLE-48・Issue #2021）。
         Cell::Bit(v) => Ok(Some(v.format_text())),
         Cell::Oid(v) => Ok(Some(engine::oid_value::format_oid(*v))),
+        // OID 別名型は engine が文のスコープで解決した表示文字列（Issue #4386）。
+        Cell::Reg { text, .. } => Ok(Some(text.clone())),
         // SPARSEVEC(N) は `{idx:val,...}/N`（位置は 1 始まり。OID 25。TABLE-47・Issue #2025）。
         Cell::SparseVec(v) => Ok(Some(v.format_text())),
         // 配列の描画は engine の `ArrayValue::to_pg_text` に集約（`CAST(.. AS text)` と共有。
@@ -2941,7 +2971,30 @@ mod tests {
     /// このテストは「14 個」という想定数が変わったことを検知する）。
     #[test]
     fn wire_type_all_is_exhaustive() {
-        assert_eq!(WireType::ALL.len(), 43);
+        assert_eq!(WireType::ALL.len(), 46);
+    }
+
+    /// 組み込み型の情報源は engine の固定表の 1 つだけ（Issue #4386）。公告する型の双方向一致を固定する。
+    #[test]
+    fn wire_types_match_engine_builtin_catalog_in_both_directions() {
+        for t in WireType::ALL {
+            let row = engine::builtin_catalog::builtin_type_by_oid(u32::try_from(t.oid()).unwrap())
+                .unwrap_or_else(|| panic!("{t:?} has no engine builtin row"));
+            assert_eq!(row.typname, t.pg_type_name(), "{t:?}");
+            assert_eq!(row.typlen, t.typlen(), "{t:?}");
+        }
+        // 逆向き: 表のうち、公告する型（配列を除く基底型の一部）に対応する WireType がある。
+        for oid in [
+            16, 17, 20, 21, 23, 24, 25, 26, 114, 700, 701, 1042, 1043, 1082, 1083, 1114, 1184,
+            1186, 1560, 1700, 2206, 2249, 2950, 3802, 4089,
+        ] {
+            let row = engine::builtin_catalog::builtin_type_by_oid(oid).expect("row");
+            assert!(
+                WireType::from_oid(i32::try_from(row.oid).unwrap()).is_some(),
+                "{}",
+                row.typname
+            );
+        }
     }
 
     /// Parse の宣言 OID 写像（Issue #2436・WIRE-24 ポインタ）: 全 variant が OID から
@@ -2956,7 +3009,11 @@ mod tests {
             let is_array = t.pg_type_name().starts_with('_')
                 || t == WireType::Record
                 || t == WireType::Bit
-                || t == WireType::Oid;
+                || t == WireType::Oid
+                || matches!(
+                    t,
+                    WireType::RegType | WireType::RegProc | WireType::RegNamespace
+                );
             assert_eq!(t.declared_param_type().is_none(), is_array, "{t:?}");
         }
         assert_eq!(WireType::from_oid(0), None);
@@ -2969,7 +3026,7 @@ mod tests {
     /// そのものを外部オラクルで検証する（WIRE-13・TASK-200・Issue #895）。
     #[test]
     fn wire_type_table_matches_postgres_builtin_catalog() {
-        let expected: [(WireType, i32, i16, &str); 43] = [
+        let expected: [(WireType, i32, i16, &str); 46] = [
             (WireType::Numeric, 1700, -1, "numeric"),
             (WireType::Text, 25, -1, "text"),
             (WireType::Varchar, 1043, -1, "varchar"),
@@ -2987,6 +3044,9 @@ mod tests {
             (WireType::Interval, 1186, 16, "interval"),
             (WireType::Bit, 1560, -1, "bit"),
             (WireType::Oid, 26, 4, "oid"),
+            (WireType::RegType, 2206, 4, "regtype"),
+            (WireType::RegProc, 24, 4, "regproc"),
+            (WireType::RegNamespace, 4089, 4, "regnamespace"),
             (WireType::Bytea, 17, -1, "bytea"),
             (WireType::Uuid, 2950, 16, "uuid"),
             (WireType::Json, 114, -1, "json"),

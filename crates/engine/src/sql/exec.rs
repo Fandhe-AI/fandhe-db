@@ -305,6 +305,12 @@ pub enum Cell {
     /// `oid` 式の投影結果（Issue #4385）。10 進の符号なし整数で出力する。`SignedInteger` を
     /// 流用しない（集合演算・サブクエリの値族判定で int8 と混ざるのを防ぐ）。
     Oid(u32),
+    /// OID 別名型の投影結果（Issue #4386）。`text` は文のスコープで解決した表示文字列。
+    Reg {
+        kind: crate::oid_value::RegKind,
+        oid: u32,
+        text: String,
+    },
     /// `SPARSEVEC(N)` 列の値（TABLE-47・Issue #2025）。テキスト出力は
     /// [`crate::sparse_vector::SparseVector::format_text`]（`{1:1,3:2}/5`）。`Text` や `Vector` を
     /// 流用しない（式・集合演算・サブクエリの値族判定で比較を通してしまうのを防ぐ fail-closed）。
@@ -4679,7 +4685,7 @@ fn project_rows(
                                 })
                             }
                         },
-                        ColumnType::Oid => {
+                        ColumnType::Oid | ColumnType::Reg(_) => {
                             return Err(SqlSurfaceError::Internal {
                                 detail: "oid is not a stored column type".to_string(),
                             })
@@ -4927,6 +4933,9 @@ fn project_rows(
                         // `estimated_cell_bytes` が計上済み。
                         udf_call::ExprValue::Bit(b) => cells.push(Cell::Bit(b)),
                         udf_call::ExprValue::Oid(v) => cells.push(Cell::Oid(v)),
+                        udf_call::ExprValue::Reg(k, v) => {
+                            cells.push(crate::sql::reg_resolve::reg_cell(k, v)?)
+                        }
                     }
                 }
             }

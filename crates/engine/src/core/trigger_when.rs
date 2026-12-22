@@ -91,6 +91,7 @@ impl EngineCore {
             .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
         let mut body = parse_body(&source, &opts)?;
         validate_embedded(&mut body, self)?;
+        super::function_define::reject_reg_casts(&source)?;
         // 列の存在。表が無い・読めない場合は後続の `create_trigger` が固定の応答を返すため何もしない。
         if let Ok(schema) = self.storage.get_table_schema(&stmt.table) {
             if let Ok(tokens) = crate::sql::lexer::tokenize(when_sql) {

@@ -1,0 +1,14 @@
+# 不在・構文不正・範囲外の SQLSTATE（Issue #4386）。文言は記録に出さない。
+Q SELECT 'nosuch'::regtype
+Q SELECT '"INT4"'::regtype
+Q SELECT 'nosuch.int4'::regtype
+Q SELECT 'pg_catalog.nosuch'::regtype
+Q SELECT 'public.int4'::regtype
+Q SELECT 'int4 int4'::regtype
+Q SELECT 'int4 junk'::regtype
+Q SELECT '4294967296'::regtype
+Q SELECT 'nosuch'::regproc
+Q SELECT 'public.array_in'::regproc
+Q SELECT 'nosuch.array_in'::regproc
+Q SELECT 'nosuch'::regnamespace
+Q SELECT 'a.b'::regnamespace

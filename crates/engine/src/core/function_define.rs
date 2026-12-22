@@ -49,6 +49,7 @@ fn sql_type_name_of(ty: &CastType) -> Result<SqlColumnTypeName, SqlSurfaceError>
         CastType::Uuid => SqlColumnTypeName::Uuid,
         CastType::Bytea => SqlColumnTypeName::Bytea,
         CastType::Oid => SqlColumnTypeName::Oid,
+        CastType::Reg(k) => SqlColumnTypeName::Reg(*k),
         CastType::Array(_) => {
             let mut ndims: u8 = 0;
             let mut cur = ty;
@@ -102,7 +103,8 @@ impl EngineCore {
             .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
         let mut body = parse_sql_function_body(body_source, &opts)?;
         validate_embedded(&mut body, self)?;
-        check_result_shape(&body)
+        check_result_shape(&body)?;
+        reject_reg_casts(body_source)
     }
 
     /// `LANGUAGE plpgsql` の本体を定義時に検証する（保存はしない）。`params` は正規化前の名前、
@@ -125,8 +127,18 @@ impl EngineCore {
         let opts = ParseOptions::new(decls, shape)
             .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
         let mut body = parse_body(body_source, &opts)?;
-        validate_embedded(&mut body, self)
+        validate_embedded(&mut body, self)?;
+        reject_reg_casts(body_source)
     }
+}
+
+/// 保存する本体に OID 別名型へのキャストがあれば `0A000`（D2）。`EXECUTE` の文字列内は見ないので、
+/// 実行時の `RegBlock` が最後の防壁になる。
+pub(super) fn reject_reg_casts(body_source: &str) -> Result<(), SqlSurfaceError> {
+    if crate::plpgsql::contains_reg_cast(body_source)? {
+        return Err(crate::sql::reg_resolve::not_supported_here());
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

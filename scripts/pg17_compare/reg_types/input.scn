@@ -1,0 +1,34 @@
+# regtype・regproc・regnamespace の入力と出力（Issue #4386）。組み込みの固定行だけを使う形。
+Q SELECT 'int4'::regtype
+Q SELECT 'integer'::regtype::text
+Q SELECT 'pg_catalog.int4'::regtype
+Q SELECT 'int4[]'::regtype
+Q SELECT 'varchar(10)'::regtype::text
+Q SELECT 'double precision'::regtype::text
+Q SELECT 'timestamp with time zone'::regtype::text
+Q SELECT '"int4"'::regtype::text
+Q SELECT 'INT4'::regtype::text
+Q SELECT ' int4 '::regtype::text
+Q SELECT '0'::regtype::text
+Q SELECT '-'::regtype::text
+Q SELECT '23'::regtype::text
+Q SELECT '99999'::regtype::text
+Q SELECT '4294967295'::regtype::text
+Q SELECT 'regtype'::regtype::text
+Q SELECT 23::regtype::text
+Q SELECT 0::regtype::text
+Q SELECT 3000000000::regtype::text
+Q SELECT 'array_in'::regproc
+Q SELECT 'pg_catalog.array_in'::regproc
+Q SELECT '-'::regproc
+Q SELECT 750::regproc::text
+Q SELECT 0::regproc::text
+Q SELECT 'pg_catalog'::regnamespace::oid
+Q SELECT 'public'::regnamespace::oid
+Q SELECT 'information_schema'::regnamespace::oid
+Q SELECT 'PG_CATALOG'::regnamespace::oid
+Q SELECT '"pg_catalog"'::regnamespace::oid
+Q SELECT '-'::regnamespace::text
+Q SELECT 11::regnamespace::text
+Q SELECT 2200::regnamespace::text
+Q SELECT 12345::regnamespace::text

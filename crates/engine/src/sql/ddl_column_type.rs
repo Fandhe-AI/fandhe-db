@@ -79,7 +79,7 @@ pub(crate) fn to_static_column_type_with_array_default(
         SqlColumnTypeName::TimestampTz => ColumnType::TimestampTz,
         SqlColumnTypeName::Interval => ColumnType::Interval,
         SqlColumnTypeName::Bit(n) => ColumnType::Bit(*n),
-        SqlColumnTypeName::Oid => {
+        SqlColumnTypeName::Oid | SqlColumnTypeName::Reg(_) => {
             return Err(SqlSurfaceError::FeatureNotSupported {
                 detail: "column type oid is not supported".to_string(),
             })
@@ -158,7 +158,7 @@ pub(crate) fn to_static_column_type_with_array_default(
                 // 丸めると型の区別が失われる。長さなしの `BIT[]` は `BIT(1)[]`。`VARBIT[]`・
                 // `BIT VARYING[]` はスカラーの VARBIT が構文段で `0A000` のため未対応のまま）。
                 ColumnType::Bit(n) => ArrayElemType::Bit(n),
-                ColumnType::Oid => {
+                ColumnType::Oid | ColumnType::Reg(_) => {
                     return Err(SqlSurfaceError::unsupported(
                         "OID cannot be an array element type",
                     ))
@@ -318,6 +318,8 @@ pub enum SqlColumnTypeName {
     Bit(u32),
     /// `oid`（Issue #4385）。式の型としてだけ受理し、列型・UDF の型への変換は `0A000`。
     Oid,
+    /// `regtype`・`regproc`・`regnamespace`（Issue #4386）。式の型としてだけ受理する。
+    Reg(crate::oid_value::RegKind),
     Bytea,
     Json,
     Jsonb,
@@ -534,6 +536,18 @@ const TYPE_NAME_TABLE: &[(&str, TypeNameKind)] = &[
     ("INTERVAL", TypeNameKind::Interval),
     ("BIT", TypeNameKind::Bit),
     ("OID", TypeNameKind::Direct(|| SqlColumnTypeName::Oid)),
+    (
+        "REGTYPE",
+        TypeNameKind::Direct(|| SqlColumnTypeName::Reg(crate::oid_value::RegKind::Type)),
+    ),
+    (
+        "REGPROC",
+        TypeNameKind::Direct(|| SqlColumnTypeName::Reg(crate::oid_value::RegKind::Proc)),
+    ),
+    (
+        "REGNAMESPACE",
+        TypeNameKind::Direct(|| SqlColumnTypeName::Reg(crate::oid_value::RegKind::Namespace)),
+    ),
     // `VARBIT`（`BIT VARYING` の別綴り）は列型として未対応（Issue #2021）。
     (
         "VARBIT",
