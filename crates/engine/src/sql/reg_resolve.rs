@@ -5,6 +5,7 @@
 //! - スコープは最上位の FROM なし定数 SELECT の実行だけが張る。スコープの外では束縛が `0A000`。
 //! - エラー文に出すのは利用者の入力だけ（内部キー・テナント ID・SCHEMA ID は出さない）。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::builtin_catalog::{
@@ -17,10 +18,14 @@ use crate::sql::allowlist::SqlSurfaceError;
 /// 入力文字列の長さの上限（バイト。確保前に検査する）。
 pub(crate) const MAX_REG_INPUT_BYTES: usize = 1024;
 
-/// スナップショットに載せる ENUM 型の件数の上限（超えたら切り詰めず拒否する）。
+/// スナップショットに載せる自テナントの ENUM 型の件数の上限（超えたら切り詰めず拒否する）。
 pub(crate) const MAX_REG_SNAPSHOT_ENUMS: usize = 4096;
 
-/// 自テナントの SCHEMA 配下（または共有の `public`）にある ENUM 型 1 件。
+/// 共有の `public` の名前を点引きして評価し直す回数の上限（超えたら `54000`）。
+/// 点引きが要る名前の解決は必ずエラーで終わるため、通常は 1 回で足りる。
+pub(crate) const MAX_REG_PUBLIC_PROBES: usize = 8;
+
+/// ENUM 型 1 件（自テナントの SCHEMA 配下。共有の `public` は解決結果の表現にだけ使う）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EnumEntry {
     pub(crate) schema: String,
@@ -38,7 +43,10 @@ pub(crate) struct RegSnapshot {
     pub(crate) search_path: Vec<String>,
     /// 自テナントの可視な SCHEMA 名（組み込みを含まない）。
     pub(crate) schemas: Vec<String>,
+    /// 自テナントの ENUM 型だけ。共有の `public` は他テナントの件数に左右されないよう列挙しない。
     pub(crate) enums: Vec<EnumEntry>,
+    /// 点引きで調べた `public` の名前と有無。
+    pub(crate) public_types: BTreeMap<String, bool>,
     /// セッションに登録された関数名（小文字）。
     pub(crate) udf_names: Vec<String>,
 }
@@ -54,17 +62,26 @@ pub(crate) enum RegMode {
 
 thread_local! {
     static REG_SCOPE: std::cell::RefCell<Option<RegMode>> = const { std::cell::RefCell::new(None) };
+    /// 解決が必要とした未調査の `public` の名前。[`RegScope`] ごとに退避・復元する。
+    static PUBLIC_MISS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// スナップショットを現スレッドへ渡す RAII ガード。drop で直前の値へ戻す。
 pub(crate) struct RegScope {
     prev: Option<RegMode>,
+    prev_miss: Option<String>,
 }
 
 impl RegScope {
     pub(crate) fn enter(mode: RegMode) -> Self {
         let prev = REG_SCOPE.with(|c| c.replace(Some(mode)));
-        RegScope { prev }
+        let prev_miss = PUBLIC_MISS.with(|c| c.take());
+        RegScope { prev, prev_miss }
+    }
+
+    /// このスコープの評価が必要とした未調査の `public` の名前を取り出す。
+    pub(crate) fn take_public_miss(&self) -> Option<String> {
+        PUBLIC_MISS.with(|c| c.take())
     }
 }
 
@@ -72,6 +89,8 @@ impl Drop for RegScope {
     fn drop(&mut self) {
         let prev = self.prev.take();
         REG_SCOPE.with(|c| c.replace(prev));
+        let prev_miss = self.prev_miss.take();
+        PUBLIC_MISS.with(|c| c.replace(prev_miss));
     }
 }
 
@@ -386,7 +405,7 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
     if let Some(i) = pieces.iter().position(|p| matches!(p, Piece::Typmod(_))) {
         if matches!(pieces.get(i + 1), Some(Piece::Word(_))) {
             let head_ok = i == 1
-                && matches!(&pieces[0], Piece::Word(w)
+                && matches!(pieces.first(), Some(Piece::Word(w))
                     if !w.quoted && matches!(w.text.to_ascii_lowercase().as_str(), "timestamp" | "time"));
             if !head_ok {
                 return Err(syntax());
@@ -475,6 +494,32 @@ fn parse_regtype(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceError> {
     }
 }
 
+/// 共有の `public` に `name` の ENUM 型があるか。未調査なら名前を記録して内部エラーを返す
+/// （呼び出し元の `execute_with_reg_scope` が点引きして評価し直すので、利用者へは出ない）。
+fn public_type_exists(snap: &RegSnapshot, name: &str) -> Result<bool, SqlSurfaceError> {
+    // `#` 始まりは SCHEMA 配下の内部キー。裸キーとして引くと他テナントの行に当たる。
+    if name.starts_with('#') {
+        return Ok(false);
+    }
+    if let Some(found) = snap.public_types.get(name) {
+        return Ok(*found);
+    }
+    PUBLIC_MISS.with(|c| c.replace(Some(name.to_string())));
+    Err(SqlSurfaceError::Internal {
+        detail: "internal error".to_string(),
+    })
+}
+
+/// 共有の `public` の型（OID を持たない）。
+fn shared_enum(name: &str) -> TypeHit {
+    TypeHit::Enum(EnumEntry {
+        schema: "public".to_string(),
+        name: name.to_string(),
+        oid: None,
+        array_oid: None,
+    })
+}
+
 fn resolve_unqualified_type(
     snap: &RegSnapshot,
     words: &[Word],
@@ -519,6 +564,12 @@ fn resolve_unqualified_type(
         if schema == "pg_catalog" {
             continue;
         }
+        if schema == "public" {
+            if public_type_exists(snap, typname)? {
+                return Ok(shared_enum(typname));
+            }
+            continue;
+        }
         if let Some(e) = snap
             .enums
             .iter()
@@ -554,6 +605,13 @@ fn resolve_qualified_type(
             return Err(unsupported_name("regtype of this type"));
         }
         return Err(type_not_found(&display));
+    }
+    if schema.text == "public" {
+        return if public_type_exists(snap, &name.text)? {
+            Ok(shared_enum(&name.text))
+        } else {
+            Err(type_not_found(&display))
+        };
     }
     snap.enums
         .iter()
@@ -659,6 +717,10 @@ fn visible_unqualified(snap: &RegSnapshot, e: &EnumEntry) -> bool {
         if schema == "pg_catalog" {
             continue;
         }
+        // 表示する型の名前は、スナップショット作成時に全て点引き済み。
+        if schema == "public" && snap.public_types.get(&e.name) == Some(&true) {
+            return false;
+        }
         if snap
             .enums
             .iter()
@@ -749,13 +811,12 @@ mod tests {
                     oid: Some(16610),
                     array_oid: None,
                 },
-                EnumEntry {
-                    schema: "public".into(),
-                    name: "shared".into(),
-                    oid: None,
-                    array_oid: None,
-                },
             ],
+            // 実行時は点引きで埋まる。ここではテストが引く `public` の名前を先に与える。
+            public_types: ["mood", "solo", "nosuch", "INT4", "int4", "shared"]
+                .into_iter()
+                .map(|n| (n.to_string(), n == "shared"))
+                .collect(),
             udf_names: vec!["my_fn".into()],
         }
     }

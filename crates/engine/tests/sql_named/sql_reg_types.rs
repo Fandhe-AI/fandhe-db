@@ -338,6 +338,17 @@ fn other_tenants_do_not_change_the_resolution_for_alice() {
     let observe =
         |core: &EngineCore| -> Vec<String> { probes.iter().map(|p| show(core, p)).collect() };
     let before = observe(&core);
+    // regproc が引くのはセッションに登録した関数だけ。bob のセッションに実在することを確かめてから観測する。
+    let mut bob = session();
+    exec_in(
+        &core,
+        "bob",
+        &mut bob,
+        "CREATE FUNCTION tb_fn(x DOUBLE PRECISION) RETURNS DOUBLE PRECISION AS x",
+    )
+    .expect("create function");
+    let own = exec_in(&core, "bob", &mut bob, "SELECT 'tb_fn'::regproc").expect_err("udf name");
+    assert_eq!(own.wire_code(), "0A000");
     ok_as(&core, "bob", "CREATE SCHEMA tb");
     ok_as(&core, "bob", "CREATE TYPE tb.secret AS ENUM ('x')");
     ok_as(&core, "carol", "CREATE SCHEMA tb");
@@ -404,4 +415,141 @@ fn schema_added_in_the_transaction_is_visible_only_inside_it() {
     core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "ROLLBACK")
         .expect("rollback");
     assert_eq!(code(&core, "SELECT 'fresh'::regnamespace"), "3F000");
+}
+
+/// 共有の `public` で他テナントが無関係な名前の型を作成・削除しても、A の観測は変わらない。
+#[test]
+fn unrelated_public_enums_of_other_tenants_change_nothing() {
+    let (core, _g) = world("reg-public-unrelated");
+    ok_as(&core, "alice", "CREATE SCHEMA app");
+    ok_as(&core, "alice", "CREATE TYPE app.mood AS ENUM ('a')");
+    let oid = show(&core, "SELECT 'app.mood'::regtype::oid");
+    let observe = |core: &EngineCore| -> Vec<String> {
+        [
+            "SELECT 'int4'::regtype".to_string(),
+            "SELECT 'mood'::regtype::oid".to_string(),
+            "SELECT 'nosuch'::regtype".to_string(),
+            "SELECT 'public.nosuch'::regtype".to_string(),
+            format!("SELECT {oid}::regtype::text"),
+        ]
+        .iter()
+        .map(|p| show_with(core, "alice", Some("public, app"), p))
+        .collect()
+    };
+    let before = observe(&core);
+    ok_as(&core, "bob", "CREATE TYPE bob_only AS ENUM ('x')");
+    assert_eq!(observe(&core), before);
+    ok_as(&core, "bob", "DROP TYPE bob_only");
+    assert_eq!(observe(&core), before);
+}
+
+/// `public` の同名の型は search_path の順で解決と表示の修飾を変える。名前は実行時に組み立てても同じ。
+#[test]
+// intentional: docs/design/system-catalog-tenant-boundary.md
+fn public_enum_of_the_same_name_follows_search_path_order() {
+    let (core, _g) = world("reg-public-same");
+    ok_as(&core, "alice", "CREATE SCHEMA app");
+    ok_as(&core, "alice", "CREATE TYPE app.mood AS ENUM ('a')");
+    let oid = show(&core, "SELECT 'app.mood'::regtype::oid");
+    let output = format!("SELECT {oid}::regtype::text");
+    let by_name = "SELECT ('mo' || 'od')::regtype::oid";
+    let on = |path: &str, sql: &str| show_with(&core, "alice", Some(path), sql);
+    assert_eq!(on("public, app", by_name), oid);
+    assert_eq!(on("public, app", &output), "mood");
+
+    ok_as(&core, "bob", "CREATE TYPE mood AS ENUM ('x')");
+    assert!(on("public, app", by_name).starts_with("0A000"));
+    assert_eq!(on("public, app", &output), "app.mood");
+    assert_eq!(on("app, public", by_name), oid);
+    assert_eq!(on("app, public", &output), "mood");
+    // 複数の異なる名前（自分の型・組み込み・public の型）を 1 文で解決する。
+    for (sql, want) in [
+        (
+            "SELECT 'mood'::regtype, ('pub' || 'lic.mood')::regtype",
+            "0A000",
+        ),
+        (
+            "SELECT 'int4'::regtype, 'app.mood'::regtype, ('mo' || 'od')::regtype",
+            "integer",
+        ),
+    ] {
+        let got = on("app, public", sql);
+        assert!(got.starts_with(want), "{sql}: {got}");
+    }
+    assert!(on(
+        "app, public",
+        "SELECT 'mood'::regtype, ('no' || 'such')::regtype"
+    )
+    .starts_with("42704"));
+}
+
+/// 明示 Tx の未 commit の `public` の型は、同じ Tx の中でだけ解決と表示の修飾に効く。
+#[test]
+// intentional: docs/design/system-catalog-tenant-boundary.md
+fn uncommitted_public_enum_is_visible_only_inside_the_transaction() {
+    let (core, _g) = world("reg-public-txn");
+    ok_as(&core, "alice", "CREATE SCHEMA app");
+    ok_as(&core, "alice", "CREATE TYPE app.mood AS ENUM ('a')");
+    let oid = show(&core, "SELECT 'app.mood'::regtype::oid");
+    let output = format!("SELECT {oid}::regtype::text");
+    let mut s = session();
+    exec_in(&core, "alice", &mut s, "SET search_path TO public, app").expect("set path");
+    let mut txn = core.new_session_transaction();
+    for sql in ["BEGIN", "CREATE TYPE mood AS ENUM ('x')"] {
+        core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut inside = |sql: &str| core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql);
+    // 未 commit の型は、別のセッションの表示には効かない。
+    assert_eq!(
+        show_with(&core, "alice", Some("public, app"), &output),
+        "mood"
+    );
+    let SqlOutcome::Query(q) = inside(&output).expect("output") else {
+        panic!("query expected");
+    };
+    assert!(matches!(
+        q.rows.first().and_then(|r| r.cells.first()),
+        Some(Cell::Text(t)) if t == "app.mood"
+    ));
+    let err = inside("SELECT 'mood'::regtype").expect_err("shared type");
+    assert_eq!(err.wire_code(), "0A000");
+    inside("ROLLBACK").expect("rollback");
+}
+
+/// 自テナントでも USAGE の無い SCHEMA の型は、不在と同じ応答になる。
+#[test]
+fn types_in_a_schema_without_usage_look_absent() {
+    let (core, _g) = world("reg-usage");
+    let bound = |id: u64, ddl: bool| {
+        let mut s = SessionState::default();
+        if ddl {
+            s.allow_ddl();
+        }
+        s.bind_role_ids(id, id);
+        s
+    };
+    for role in ["owner", "member"] {
+        ok_as(&core, "alice", &format!("CREATE ROLE {role}"));
+    }
+    for sql in ["CREATE SCHEMA app", "CREATE TYPE app.mood AS ENUM ('a')"] {
+        exec_in(&core, "alice", &mut bound(1, true), sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let oid = show(&core, "SELECT 'app.mood'::regtype::oid");
+    let mut member = bound(2, false);
+    let mut run = |sql: &str| match exec_in(&core, "alice", &mut member, sql) {
+        Ok(SqlOutcome::Query(q)) => match q.rows.first().and_then(|r| r.cells.first()) {
+            Some(Cell::Reg { text, .. }) => text.clone(),
+            Some(Cell::Text(t)) => t.clone(),
+            other => format!("cell {other:?}"),
+        },
+        Ok(_) => "ok".to_string(),
+        Err(e) => format!("{}: {e}", e.wire_code()),
+    };
+    assert_eq!(
+        run("SELECT 'app.mood'::regtype").replace("app", "X"),
+        run("SELECT 'nosuch.mood'::regtype").replace("nosuch", "X")
+    );
+    assert_eq!(run(&format!("SELECT {oid}::regtype::text")), oid);
 }

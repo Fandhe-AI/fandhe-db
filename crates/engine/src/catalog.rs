@@ -21512,12 +21512,12 @@ pub(super) fn drop_schema_enum_types_in_txn(
     Ok(())
 }
 
-/// SCHEMA（`Some(id)`）または共有の `public`（`None`）に属する ENUM 型の内部キーを列挙する（読み取り専用）。
-/// 範囲は `#<id>.` の接頭辞、または `#` より前・後ろの裸の名前だけ（テナント越境の行は範囲外）。
+/// SCHEMA `schema_id` に属する ENUM 型の内部キーを列挙する（読み取り専用）。
+/// 範囲は `#<id>.` の接頭辞だけ（テナント越境の行は範囲外）。
 /// 件数が `limit` を超えたら切り詰めず `None`（呼び出し元が拒否する）。
 pub(crate) fn list_enum_type_keys_in<R: crate::storage::read_source::ReadSource>(
     src: &R,
-    schema_id: Option<u64>,
+    schema_id: u64,
     limit: usize,
 ) -> Result<Option<Vec<String>>> {
     use redb::ReadableTable;
@@ -21526,39 +21526,15 @@ pub(crate) fn list_enum_type_keys_in<R: crate::storage::read_source::ReadSource>
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Some(Vec::new())),
         Err(e) => return Err(e.into()),
     };
+    let lo = format!("#{schema_id}.");
+    let hi = format!("#{schema_id}/");
     let mut out = Vec::new();
-    let mut push = |k: &str| -> bool {
+    for entry in table.range(lo.as_str()..hi.as_str())? {
+        let (k, _) = entry?;
         if out.len() >= limit {
-            return false;
+            return Ok(None);
         }
-        out.push(k.to_string());
-        true
-    };
-    match schema_id {
-        Some(id) => {
-            let lo = format!("#{id}.");
-            let hi = format!("#{id}/");
-            for entry in table.range(lo.as_str()..hi.as_str())? {
-                let (k, _) = entry?;
-                if !push(k.value()) {
-                    return Ok(None);
-                }
-            }
-        }
-        None => {
-            for entry in table.range(.."#")? {
-                let (k, _) = entry?;
-                if !push(k.value()) {
-                    return Ok(None);
-                }
-            }
-            for entry in table.range("$"..)? {
-                let (k, _) = entry?;
-                if !push(k.value()) {
-                    return Ok(None);
-                }
-            }
-        }
+        out.push(k.value().to_string());
     }
     Ok(Some(out))
 }

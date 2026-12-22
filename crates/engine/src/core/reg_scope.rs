@@ -2,15 +2,19 @@
 //!
 //! - 対象は最上位の FROM なし定数 SELECT の実行だけ。DML・FROM つき SELECT・EXPLAIN・入れ子の実行では
 //!   張らず、束縛が `0A000` で拒否する。
-//! - 可視集合は文と同じ読み取り元（明示 Tx では共有 write txn）から、自テナントのキーだけを引いて作る。
-//!   キャッシュ・準備済み文への保存はしない。
+//! - 可視集合は文と同じ読み取り元（明示 Tx では共有 write txn）から作る。列挙は自テナントのキーだけで、
+//!   共有の `public` は必要な名前の点引きだけ。キャッシュ・準備済み文への保存はしない。
+
+use std::sync::Arc;
 
 use super::EngineCore;
 use crate::catalog::oid_ledger::{lookup_oid_in_txn, OidObjectKind};
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::{SqlSurfaceError, ValidatedConstSelect};
 use crate::sql::mode::SessionState;
-use crate::sql::reg_resolve::{EnumEntry, RegMode, RegScope, RegSnapshot, MAX_REG_SNAPSHOT_ENUMS};
+use crate::sql::reg_resolve::{
+    EnumEntry, RegMode, RegScope, RegSnapshot, MAX_REG_PUBLIC_PROBES, MAX_REG_SNAPSHOT_ENUMS,
+};
 use crate::storage::read_source::ReadSource;
 
 fn limit_exceeded() -> SqlSurfaceError {
@@ -48,41 +52,6 @@ impl EngineCore {
         snap.udf_names = session.udfs().lowercase_names();
         let schemas = crate::catalog::namespace::schema_names_for_tenant_in_txn(src, tenant)
             .map_err(to_surface)?;
-        let mut push_enums =
-            |schema: &str, schema_id: Option<u64>| -> Result<(), SqlSurfaceError> {
-                let remaining = MAX_REG_SNAPSHOT_ENUMS.saturating_sub(snap.enums.len());
-                let keys = crate::catalog::list_enum_type_keys_in(src, schema_id, remaining)
-                    .map_err(to_surface)?
-                    .ok_or_else(limit_exceeded)?;
-                for key in keys {
-                    let name = crate::catalog::namespace::relation_name_part(&key).to_string();
-                    let (oid, array_oid) = if schema_id.is_some() {
-                        let oid = lookup_oid_in_txn(src, tenant, OidObjectKind::EnumType, &key)
-                            .map_err(to_surface)?;
-                        let array = match oid {
-                            Some(o) => lookup_oid_in_txn(
-                                src,
-                                tenant,
-                                OidObjectKind::ArrayType,
-                                &crate::catalog::oid_ddl::oid_key(o),
-                            )
-                            .map_err(to_surface)?,
-                            None => None,
-                        };
-                        (oid, array)
-                    } else {
-                        (None, None)
-                    };
-                    snap.enums.push(EnumEntry {
-                        schema: schema.to_string(),
-                        name,
-                        oid,
-                        array_oid,
-                    });
-                }
-                Ok(())
-            };
-        push_enums("public", None)?;
         let mut names = Vec::new();
         for (id, name) in &schemas {
             if crate::catalog::namespace::is_builtin_schema_name(name) {
@@ -93,51 +62,72 @@ impl EngineCore {
                 Err(SqlSurfaceError::InsufficientPrivilege) => continue,
                 Err(e) => return Err(e),
             }
-            push_enums(name, Some(*id))?;
+            let remaining = MAX_REG_SNAPSHOT_ENUMS.saturating_sub(snap.enums.len());
+            let keys = crate::catalog::list_enum_type_keys_in(src, *id, remaining)
+                .map_err(to_surface)?
+                .ok_or_else(limit_exceeded)?;
+            for key in keys {
+                let oid = lookup_oid_in_txn(src, tenant, OidObjectKind::EnumType, &key)
+                    .map_err(to_surface)?;
+                let array_oid = match oid {
+                    Some(o) => lookup_oid_in_txn(
+                        src,
+                        tenant,
+                        OidObjectKind::ArrayType,
+                        &crate::catalog::oid_ddl::oid_key(o),
+                    )
+                    .map_err(to_surface)?,
+                    None => None,
+                };
+                snap.enums.push(EnumEntry {
+                    schema: name.clone(),
+                    name: crate::catalog::namespace::relation_name_part(&key).to_string(),
+                    oid,
+                    array_oid,
+                });
+            }
             names.push(name.clone());
         }
         snap.schemas = names;
+        // 出力の修飾の要否に使うので、自分の型と同名の `public` の型を先に点引きする。
+        if snap.search_path.iter().any(|s| s == "public") {
+            for e in &snap.enums {
+                let found =
+                    crate::catalog::enum_type_exists_in(src, &e.name).map_err(to_surface)?;
+                snap.public_types.insert(e.name.clone(), found);
+            }
+        }
         Ok(snap)
     }
 
-    /// OID 別名型を含む最上位の FROM なし定数 SELECT のスコープを張る（含まない文は何もしない）。
-    /// - 前提: `writer` があれば文と同じ共有 write txn（未 commit の型も見える）
-    /// - エラー: 副作用がありうる呼び出し（採番・ルーチン）と同居する文は `0A000`（状態を変える前に拒否）
-    pub(crate) fn enter_reg_scope(
+    /// `src` の可視集合でスコープを張って評価する。未調査の `public` の名前に当たったら同じ `src` から
+    /// 点引きして評価し直す（呼び出し元が副作用のある呼び出しを拒否済みなので、再評価は安全）。
+    fn execute_with_reg_scope<R: ReadSource>(
         &self,
+        src: &R,
         ctx: &PolicyContext,
-        session: &SessionState,
+        session: &mut SessionState,
         validated: &ValidatedConstSelect,
-        src: RegSrc<'_>,
-    ) -> Result<Option<RegScope>, SqlSurfaceError> {
-        if !crate::sql::const_select::uses_reg_types(validated) {
-            return Ok(None);
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        let mut snap = Arc::new(self.build_reg_snapshot(src, ctx.tenant_id(), session)?);
+        for _ in 0..=MAX_REG_PUBLIC_PROBES {
+            let scope = RegScope::enter(RegMode::Values(Arc::clone(&snap)));
+            let result = self.execute_const_select_src(ctx, session, validated, writer);
+            let Some(name) = scope.take_public_miss() else {
+                return result;
+            };
+            drop(scope);
+            let found = crate::catalog::enum_type_exists_in(src, &name)
+                .map_err(crate::catalog::table_lookup_error)?;
+            Arc::make_mut(&mut snap).public_types.insert(name, found);
         }
-        if crate::sql::const_select::calls_routine(validated, session.udfs()) {
-            return Err(SqlSurfaceError::feature_not_supported(
-                "reg type input and output cannot be combined with function calls that may write",
-            ));
-        }
-        let tenant = ctx.tenant_id();
-        let snap = match src {
-            RegSrc::Writer(w) => self.build_reg_snapshot(w, tenant, session)?,
-            RegSrc::Snapshot(r) => self.build_reg_snapshot(r, tenant, session)?,
-            RegSrc::Committed => {
-                let rt = self
-                    .storage
-                    .begin_read()
-                    .map_err(|_| SqlSurfaceError::Internal {
-                        detail: "internal error".to_string(),
-                    })?;
-                self.build_reg_snapshot(rt.raw_txn(), tenant, session)?
-            }
-        };
-        Ok(Some(RegScope::enter(RegMode::Values(std::sync::Arc::new(
-            snap,
-        )))))
+        Err(limit_exceeded())
     }
 
-    /// 最上位の FROM なし定数 SELECT の実行（OID 別名型のスコープを張ってから本体へ渡す）。
+    /// 最上位の FROM なし定数 SELECT の実行。OID 別名型を含む文だけスコープを張る。
+    /// - 前提: `writer` があれば `reg_src` は同じ共有 write txn（未 commit の型も見える）
+    /// - エラー: 副作用がありうる呼び出し（採番・ルーチン）と同居する文は `0A000`（状態を変える前に拒否）
     pub(crate) fn execute_const_select_top(
         &self,
         ctx: &PolicyContext,
@@ -146,7 +136,30 @@ impl EngineCore {
         writer: Option<&redb::WriteTransaction>,
         reg_src: RegSrc<'_>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
-        let _reg = self.enter_reg_scope(ctx, session, validated, reg_src)?;
-        self.execute_const_select_src(ctx, session, validated, writer)
+        if !crate::sql::const_select::uses_reg_types(validated) {
+            return self.execute_const_select_src(ctx, session, validated, writer);
+        }
+        if crate::sql::const_select::calls_routine(validated, session.udfs()) {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "reg type input and output cannot be combined with function calls that may write",
+            ));
+        }
+        match reg_src {
+            RegSrc::Writer(w) => self.execute_with_reg_scope(w, ctx, session, validated, writer),
+            RegSrc::Snapshot(r) => self.execute_with_reg_scope(r, ctx, session, validated, writer),
+            RegSrc::Committed => {
+                let rt = self
+                    .storage
+                    .begin_read()
+                    .map_err(|_| SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    })?;
+                self.execute_with_reg_scope(rt.raw_txn(), ctx, session, validated, writer)
+            }
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "reg_scope_tests.rs"]
+mod tests;
