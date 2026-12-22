@@ -200,23 +200,17 @@ fn statements_after_drop_are_closed_and_never_resolve_to_public() {
     assert_eq!(ids_of(&core, "alice", "public.v"), Ok(vec![]));
 }
 
-/// 残す拒否: SCHEMA 配下の `CREATE OR REPLACE VIEW`（#3533）は固定文言の `0A000`、Tx は Failed、
-/// ROLLBACK 後に何も残らない。
+/// SCHEMA 配下の `CREATE OR REPLACE VIEW` は受理し、`ROLLBACK` で何も残らない。
 #[test]
-// tracked: #4339
-fn or_replace_in_schema_stays_closed() {
+fn or_replace_in_schema_is_accepted_and_rolls_back() {
     let (core, _g) = world("sql4020-or-replace");
     let (mut session, mut txn) = begin_session(&core, None);
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "CREATE OR REPLACE VIEW s.v AS SELECT id FROM s.t"
-        ),
-        "0A000"
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE OR REPLACE VIEW s.v AS SELECT id FROM s.t",
     );
-    assert_eq!(tx_code(&core, &mut session, &mut txn, "SELECT 1"), "25P02");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(ids_of(&core, "alice", "s.v"), Err("42P01".to_string()));
 }

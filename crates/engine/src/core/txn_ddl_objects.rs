@@ -10,12 +10,10 @@
 //! （`0A000`。writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→ 作成先の再判定 → DDL 本体。
 //! 本体が失敗した Tx は `Failed` になる。
 //!
-//! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の
-//! `CREATE OR REPLACE VIEW`（#3701）。
-//! SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`（#4020）、`CREATE SEQUENCE`・`DROP SEQUENCE`（#4021）、`ALTER SEQUENCE`（#4022）・SCHEMA 配下の `DROP TYPE`（#4023）は受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
-//! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、
-//! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`（関数・guarded・削除・SCHEMA の DDL の後。
-//! `view_definition_precheck_blocked`）・要素つき `CREATE SCHEMA`（加えて作り直しの後。`view_precheck_blocked`）。マテリアライズドビューの DDL は `txn_matview_ddl.rs`。
+//! SCHEMA 配下（内部キー `#<id>.<name>`）の `CREATE [OR REPLACE] VIEW`・`DROP VIEW`（#4020）、`CREATE SEQUENCE`・`DROP SEQUENCE`（#4021）、`ALTER SEQUENCE`（#4022）・SCHEMA 配下の `DROP TYPE`（#4023）は受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
+//! 未対応の形（fail-closed の `0A000`）: `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、
+//! DDL を積んだ後の一部の `CREATE VIEW`（`view_definition_precheck_blocked`）・`CREATE OR REPLACE VIEW`
+//! （`replace_view_blocked`）・要素つき `CREATE SCHEMA`（加えて作り直しの後。`view_precheck_blocked`）。マテリアライズドビューの DDL は `txn_matview_ddl.rs`。
 //!
 //! SEQUENCE の採番状態は非トランザクション性を保つ（ROLLBACK しても採番済みの値は戻らない）。`RESTART` の後の
 //! 同じ Tx の採番は共有メモリでなく Tx カーソル（`storage::txn_sequence`）で行い、COMMIT でだけ状態行へ書き戻す。
@@ -39,7 +37,7 @@ fn internal() -> SqlSurfaceError {
 }
 
 /// write txn の Describe から見えない・名前の結線が未対応の状態を積んだ Tx か（`recreated` を除く）。
-/// 真なら、DDL 後の `CREATE VIEW`（列別名・CHECK OPTION）・`CREATE OR REPLACE VIEW` は writer を取る前に
+/// 真なら、DDL 後の `CREATE VIEW`（列別名・CHECK OPTION）は writer を取る前に
 /// 固定文言の `0A000` で拒否する。作り直し（`recreated`）の後でも、これらの検査は旧定義・確定済みの ACL を
 /// 読まず write txn だけを読むため閉じない。
 pub(super) fn view_definition_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
@@ -48,6 +46,12 @@ pub(super) fn view_definition_precheck_blocked(txn: &SessionTransaction<'_>) -> 
         || txn.ddl_renamed()
         || txn.ddl_column_renamed()
         || txn.ddl_schema_changed()
+}
+
+/// `CREATE OR REPLACE VIEW` を閉じる Tx か。結線済みの改名（`renamed`・`column_renamed`）は開く。置換の検査は
+/// write txn だけを読み、名前を取り直す改名は `removed` として閉じる。
+fn replace_view_blocked(txn: &SessionTransaction<'_>) -> bool {
+    txn.has_guarded_ddl() || txn.ddl_removed() || txn.ddl_schema_changed()
 }
 
 /// [`view_definition_precheck_blocked`] に加えて作り直し（`recreated`）の後も閉じる、要素つき
@@ -59,12 +63,6 @@ pub(super) fn view_precheck_blocked(txn: &SessionTransaction<'_>) -> bool {
 /// 内部キー（`#<id>.<name>`）で表す SCHEMA 配下の関係か（`txn_ddl.rs` の同名の判定と同じ規則）。
 fn is_schema_key(name: &str) -> bool {
     name.starts_with('#')
-}
-
-fn schema_scoped_unsupported() -> SqlSurfaceError {
-    SqlSurfaceError::transaction_feature_not_supported(
-        "DDL on relations inside a schema is not supported inside a transaction block yet",
-    )
 }
 
 impl EngineCore {
@@ -82,14 +80,9 @@ impl EngineCore {
                 require_ddl(session, DdlStatementKind::CreateView)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
                 crate::sql::schema_dependency::check_view_body(stmt.name(), stmt.body_sql())?;
-                // Issue #4020: SCHEMA 配下の `CREATE VIEW` は受理する（writer 取得後に write txn 上で SCHEMA を判定し直す）。
-                // `OR REPLACE` は旧定義の比較・依存ビューの再検証が確定済みカタログを読むため固定文言の `0A000` のまま
-                // （受け皿は #3701）。名前が public でも参照先が SCHEMA のキーになる形は `check_view_body` が
-                // `42501` で拒否済みで、ここへ来たら不変条件の違反として拒否する（fail-closed）。
+                // SCHEMA 配下は writer 取得後に write txn 上で SCHEMA を判定し直す。名前が public でも参照先が
+                // SCHEMA のキーになる形は `check_view_body` が `42501` で拒否済みで、ここへ来たら不変条件の違反。
                 let in_schema = is_schema_key(stmt.name());
-                if in_schema && stmt.or_replace() {
-                    return Err(schema_scoped_unsupported());
-                }
                 if !in_schema && is_schema_key(stmt.base_relation()) {
                     return Err(internal());
                 }
@@ -109,12 +102,7 @@ impl EngineCore {
                     ));
                 }
                 txn.ensure_writer(ctx)?;
-                if in_schema {
-                    let write_txn = txn.write_txn().ok_or_else(internal)?;
-                    self.recheck_create_view_schemas_in_write_txn(ctx, session, write_txn, stmt)?;
-                } else {
-                    self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
-                }
+                self.recheck_view_target_in_txn(ctx, session, txn, stmt)?;
                 if needs_catalog_precheck {
                     let after_ddl = txn.has_ddl();
                     // 借用はこのブロックで閉じ、検査の失敗は印を立てる前に返す（`ROLLBACK TO` で復帰できる）。
@@ -148,14 +136,7 @@ impl EngineCore {
                 if recreated {
                     reused = false;
                 }
-                if in_schema {
-                    // 拡張クエリの Bind が write txn を見ない穴を塞ぐ印（#3607・#3725 と同じ）。
-                    txn.mark_schema_relation_created();
-                    // Issue #3749: 追加した SCHEMA が空でなくなった印（通常は `check_post_ddl_statement` が先に閉じる）。
-                    if txn.ddl_schema_added() && self.schema_key_added_in_txn(stmt.name())? {
-                        txn.mark_schema_added_then_populated();
-                    }
-                }
+                self.mark_schema_view_created(txn, stmt.name())?;
                 txn.mark_ddl_done(reused, Vec::new());
                 if recreated {
                     txn.mark_ddl_recreated();
@@ -514,10 +495,43 @@ impl EngineCore {
         }
     }
 
+    /// ビューの作成先を writer 取得後に判定し直す。SCHEMA 配下は write txn 上の生存・USAGE・CREATE
+    /// （本文が読む別 SCHEMA は生存・USAGE）、public は作成先の判定。
+    fn recheck_view_target_in_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        txn: &SessionTransaction<'_>,
+        stmt: &crate::sql::allowlist::ValidatedCreateView,
+    ) -> Result<(), SqlSurfaceError> {
+        if is_schema_key(stmt.name()) {
+            let write_txn = txn.write_txn().ok_or_else(internal)?;
+            self.recheck_create_view_schemas_in_write_txn(ctx, session, write_txn, stmt)
+        } else {
+            self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())
+        }
+    }
+
+    /// SCHEMA 配下のビューを書いた印。拡張クエリの Bind が write txn を見ない穴を塞ぎ、同じ Tx で足した
+    /// SCHEMA が空でなくなった印も立てる。public のビューでは何もしない。
+    fn mark_schema_view_created(
+        &self,
+        txn: &mut SessionTransaction<'_>,
+        name: &str,
+    ) -> Result<(), SqlSurfaceError> {
+        if is_schema_key(name) {
+            txn.mark_schema_relation_created();
+            if txn.ddl_schema_added() && self.schema_key_added_in_txn(name)? {
+                txn.mark_schema_added_then_populated();
+            }
+        }
+        Ok(())
+    }
+
     /// `CREATE OR REPLACE VIEW` を共有 write txn へ積む（`CreateView` の腕から呼ばれる。SQL-80）。
-    /// - DDL を積んでいない Tx: 確定済みカタログで検査する（writer 保持中は write txn の起点と一致）。
-    /// - DDL を積んだ Tx: writer 取得後に write txn 上で検査し、失敗は `mark_ddl_started` の前に返す。
-    /// - 関数・guarded・`removed`・SCHEMA の DDL の後は固定文言の `0A000`（受け皿は #3533）。
+    /// - DDL を積んでいない Tx の public のビュー: 確定済みカタログで検査する（writer 保持中は write txn の起点と一致）。
+    /// - DDL を積んだ Tx と SCHEMA 配下のビュー: writer 取得後に write txn 上で検査し、失敗は `mark_ddl_started` の前に返す。
+    /// - 関数・guarded・`removed`・SCHEMA の DDL の後は固定文言の `0A000`（[`replace_view_blocked`]）。
     fn execute_create_or_replace_view_in_txn<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -525,13 +539,13 @@ impl EngineCore {
         txn: &mut SessionTransaction<'e>,
         stmt: &crate::sql::allowlist::ValidatedCreateView,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        if view_definition_precheck_blocked(txn) {
+        if replace_view_blocked(txn) {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "CREATE OR REPLACE VIEW is not supported after DDL inside a transaction block yet",
             ));
         }
-        if txn.has_ddl() {
-            return self.replace_view_after_ddl(ctx, session, txn, stmt);
+        if txn.has_ddl() || is_schema_key(stmt.name()) {
+            return self.replace_view_in_write_txn(ctx, session, txn, stmt);
         }
         txn.ensure_writer(ctx)?;
         self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
@@ -579,10 +593,10 @@ impl EngineCore {
         Ok(SqlOutcome::CreateView(outcome))
     }
 
-    /// DDL を積んだ Tx の `CREATE OR REPLACE VIEW`。検査は共有 write txn 上で行い、失敗は印の前に返す。
+    /// 共有 write txn 上で検査する `CREATE OR REPLACE VIEW`（DDL を積んだ Tx と SCHEMA 配下）。失敗は印の前に返す。
     /// 判定の順序は `CreateView` 腕にそろえ、matview の拒否（`0A000`）を列別名の検査より先に行う。
     /// 以降は列別名 → 循環 → 宣言 → 計画で、DDL を積んでいない Tx の腕と同じ。
-    fn replace_view_after_ddl<'e>(
+    fn replace_view_in_write_txn<'e>(
         &'e self,
         ctx: &PolicyContext,
         session: &mut SessionState,
@@ -590,7 +604,7 @@ impl EngineCore {
         stmt: &crate::sql::allowlist::ValidatedCreateView,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
         txn.ensure_writer(ctx)?;
-        self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
+        self.recheck_view_target_in_txn(ctx, session, txn, stmt)?;
         // 借用はこのブロックで閉じる。計画は所有値として外へ出す。
         let plan = {
             let w = txn.write_txn().ok_or_else(internal)?;
@@ -630,6 +644,7 @@ impl EngineCore {
         )?;
         // 置換と、同じ Tx で消した名前の再作成は、後続の読み取りを拒否する側（`removed`）に倒す。
         let reused = self.reuses_dropped_name(txn, stmt.name())?;
+        self.mark_schema_view_created(txn, stmt.name())?;
         txn.mark_ddl_done(replaced || reused, Vec::new());
         Ok(SqlOutcome::CreateView(outcome))
     }
