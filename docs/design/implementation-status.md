@@ -4548,3 +4548,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - DDL 済みの Tx の関数 EXECUTE の拒否集合は、必ず共有 write txn から引く。
 - 残る拒否は固定文言の `0A000`（#3533 と意図的な拒否）。PostgreSQL 17 の実機照合は未実施。
 - 詳細: `explicit-transaction.md`「#4341 の実装記録」。
+
+## Issue #4537（現在ロール・セッションロールの DROP ROLE を 55006 で拒否。SQL-39・RLS-12 のポインタ。親 #3534）
+
+- 実行中のセッションの現在ロール・セッションロールの `DROP ROLE`／`DROP USER` を `55006` で拒否し、何も削除しない。
+- 依存のある名前と不在の名前が混ざる `DROP ROLE` は `42704` になる（従来は `2BP01`）。
+- `ErrorClass::ObjectInUse`・`SqlSurfaceError::RoleInUse` を追加（BREAKING CHANGE）。依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 詳細と PostgreSQL 17 の実測: `role-privilege-model.md` §22。
