@@ -230,7 +230,7 @@ RLS-7 の暗黙適用がそのまま効く。カーソルは接続ごとの `Ses
 | `DECLARE` 内側 SELECT の結果行数上限超過（`LIMIT` 省略・`ALL` の受理後） | `54000` | `DECLARE` を拒否しカーソルは登録しない。設計は [limit-omitted-result-cap.md](limit-omitted-result-cap.md) |
 | `FETCH ALL` の残り行数が結果行数上限を超える場合 | `54000` | 部分払い出しをせず位置も進めない多層防御（`DECLARE` で cap 済みのため SQL 経路からは通常到達しない） |
 | 同時カーソル数の上限超過（`MAX_CURSORS_PER_SESSION`＝16 本目の次） | `54000` | 内側の `SELECT` を実行する**前**に判定する |
-| セッション内でカーソルが保持する確定行の合計バイト数の上限超過（`MAX_CURSOR_BYTES_PER_SESSION`＝16 MiB） | `54000` | `wire-server::limits::MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION` と同じ根拠 |
+| セッション内でカーソルが保持する確定行の合計バイト数の上限超過（`MAX_CURSOR_BYTES_PER_SESSION`＝16 MiB。行とセルの構造体を含む概算。#4535） | `54000` | `wire-server::limits::MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION` と同じ根拠 |
 | カーソル名の重複 | `22000` | PostgreSQL は `42P03` を返すが、本リポは既存の `22000`（`InvalidInput`）へ写像した（実装既定値。ERR-6 ポインタ） |
 | ベクトル順位付けの `SELECT`・規範形以外の構文 | `42601` | |
 | 同じトランザクションで書き込み済みのテーブルに対する `DECLARE` | 成功（未 commit 変更を反映） | Issue #1179 で `0A000` から変更 |
@@ -336,7 +336,7 @@ handle_bind`。Issue #3575 で実行成功時点から移した）で以下の 2
 - 逆方向 `backward(n)`: 位置は `p.saturating_sub(n)`。p-1 行目から max(新位置,1) 行目までを降順で返す
   （N+1 からは N 行目から）。p が 0／1 なら 0 行。
 - `55000`（非 SCROLL への逆方向）・`54000`（`ALL` の行数上限超過）では位置を変えない。
-- メモリ課金は SCROLL／NO SCROLL で同じ（`estimate_result_bytes`）で、16 MiB・16 本の上限に数える。
+- メモリ課金は SCROLL／NO SCROLL で同じ（`estimate_result_bytes`。行とセルの構造体を含む。#4535）で、16 MiB・16 本の上限に数える。
 - 取得口は `CursorRegistry::fetch(name, FetchDirection, max_rows)` の 1 本（Issue #3335 で前方向・全件・逆方向を
   統合し、`#[allow(dead_code)]` を外した）。`MOVE`（#3336）は `CursorPosition::plan`／`apply` を行の切り出しなしで再利用する（後述）。
 
