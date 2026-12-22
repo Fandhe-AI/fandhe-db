@@ -305,6 +305,14 @@ mod tests {
         }
     }
 
+    /// 採番結果の上限の数え方は、カーソルの課金式とは別の値の長さ基準。
+    #[test]
+    fn charge_row_counts_cell_struct_and_value_length() {
+        let cells = [Cell::Null, Cell::SignedInteger(1), Cell::Text("abc".into())];
+        let expected = 5 + 3 * std::mem::size_of::<Cell>() + 1 + 8 + 11;
+        assert_eq!(charge_row(5, &cells).expect("within limit"), expected);
+    }
+
     #[test]
     fn merge_inserts_at_positions() {
         let r = result(&["a", "b"], &[&[1, 2], &[3, 4]]);
