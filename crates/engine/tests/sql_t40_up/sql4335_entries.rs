@@ -4,7 +4,7 @@
 use engine::core::CopyPlan;
 
 use crate::sql3723_txn_extended_copy::{begin_extended, bind_copy, finish_from, rebind};
-use crate::sql3737_common::{brief, probe_auto, rows_text};
+use crate::sql3737_common::{brief, copy_in, probe_auto, rows_text};
 use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session, tx};
 use crate::sql4196_common::{bind, execute, observe, parse, world, Kind};
 
@@ -182,7 +182,7 @@ fn extended_copy(
 }
 
 /// 拡張クエリの `COPY`（両方向。DDL の前・後の Parse）が、取り直し・改名後の取り直し・置換の後もオラクルと一致する。
-/// 置換後のビューは `COPY` の対象にできないため、拒否の一致を固定する。
+/// 置換後のビューを直接対象にする `COPY` は DDL の有無に依らず拒否されるため、ここでは拒否の一致だけを見る。
 #[test]
 fn extended_copy_matches_the_oracle_wherever_parse_happens() {
     let mut unparsable = Vec::new();
@@ -218,6 +218,32 @@ fn extended_copy_matches_the_oracle_wherever_parse_happens() {
     // DDL の前の名前がビューの形は、Parse の段で `COPY` が失敗するため、DDL の後の Parse だけを比べる。
     let views = [VIEW_TO_TABLE.name, REPLACED.name];
     assert_eq!(unparsable, views.map(|n| [n, n]).concat());
+}
+
+/// 置換後のビューを読む `COPY (SELECT ...) TO STDOUT` は、簡易クエリは新しい定義を返し、拡張クエリは DDL 後の
+/// ビュー読み取りの閉鎖で拒否する（置換に限らない従来の範囲）。
+// tracked: #3533
+#[test]
+fn copy_query_over_the_replaced_view_is_unsupported_in_extended_query_only() {
+    let input = "COPY (SELECT id, x FROM n) TO STDOUT";
+    let simple = |stacked: bool| {
+        let (core, _g) = world(&format!("sql4335-cq-{stacked}"), &REPLACED, !stacked, false);
+        let mut s = ddl_session();
+        let mut t = core.new_session_transaction();
+        tx(&core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
+        if stacked {
+            for q in REPLACED.ddl {
+                tx(&core, "alice", &mut s, &mut t, q).expect(q);
+            }
+        }
+        copy_in(&core, "alice", &mut s, &mut t, input)
+    };
+    assert_eq!(simple(true), simple(false));
+    let (got, _) = extended_copy(&REPLACED, input, true, false).expect("parse after ddl");
+    assert_eq!(
+        got,
+        "0A000: not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet"
+    );
 }
 
 /// 未確定の作り直しは別セッション・他テナントから見えず、`ROLLBACK`・`ROLLBACK TO` で旧定義へ戻る。
