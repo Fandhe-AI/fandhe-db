@@ -279,7 +279,45 @@ const DROP_THEN_REPLACE: Form = Form {
     probes: &[PROBE_B],
 };
 
+/// トリガ関数の本体が取り直した名前へ書く・置換したビューを通して書く形（トリガは SCHEMA 配下の表に張る）。
+const TRIGGER_SETUP_FN: &str = "CREATE FUNCTION rec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO n (id) VALUES (NEW.id); RETURN NEW; END $$";
+const TRIGGER_DDL: &str =
+    "CREATE TRIGGER tg AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION rec()";
+
+const TRIGGER_BODY_TABLE: Form = Form {
+    name: "trigger-body-view-to-table",
+    setup: &[
+        BASE,
+        "CREATE VIEW n AS SELECT id FROM b",
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.tt (id INTEGER PRIMARY KEY)",
+        TRIGGER_SETUP_FN,
+        TRIGGER_DDL,
+    ],
+    ddl: &["DROP VIEW n", "CREATE TABLE n (id INTEGER PRIMARY KEY)"],
+    stmts: &["INSERT INTO s.tt (id) VALUES (3)"],
+    probes: &["SELECT id FROM n", PROBE_B],
+};
+
+const TRIGGER_BODY_REPLACED_VIEW: Form = Form {
+    name: "trigger-body-replaced-view",
+    setup: &[
+        BASE,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE VIEW n AS SELECT id, x FROM b",
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.tt (id INTEGER PRIMARY KEY)",
+        TRIGGER_SETUP_FN,
+        TRIGGER_DDL,
+    ],
+    ddl: &["CREATE OR REPLACE VIEW n AS SELECT id, x FROM c"],
+    stmts: &["INSERT INTO s.tt (id) VALUES (3)"],
+    probes: &["SELECT id FROM c", PROBE_B],
+};
+
 const FORMS: &[&Form] = &[
+    &TRIGGER_BODY_TABLE,
+    &TRIGGER_BODY_REPLACED_VIEW,
     &VIEW_TO_TABLE,
     &TABLE_TO_VIEW,
     &TABLE_TO_AGGREGATE_VIEW,
