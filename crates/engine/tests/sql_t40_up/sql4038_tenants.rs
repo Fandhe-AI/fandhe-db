@@ -40,6 +40,7 @@ fn rejection_text_is_the_same_with_or_without_other_tenants_schemas() {
 }
 
 /// 空の SCHEMA の `DROP SCHEMA` の後は受理し、応答は他テナントの同名 SCHEMA の有無で変わらない。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn empty_drop_responses_do_not_depend_on_other_tenants() {
     for stmt in REPR {

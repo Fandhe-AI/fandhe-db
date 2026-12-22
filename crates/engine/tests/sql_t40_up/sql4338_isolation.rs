@@ -28,6 +28,7 @@ fn begin<'a>(core: &'a EngineCore, path: &str) -> (SessionState, SessionTransact
 }
 
 /// DDL の前に Bind した `public` 向けの portal は、SCHEMA 配下の名前が変わった後は実行しない。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn portal_parsed_before_the_rename_does_not_run_on_the_public_table() {
     for ddl in [
@@ -121,6 +122,7 @@ fn acl_subject_matches_the_committed_world() {
 }
 
 /// `COPY`（両方向）は、消した・改名した・移した後も autocommit で先に確定させた世界と同じになる。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn copy_matches_the_committed_world() {
     let cases: [(&str, &str); 5] = [

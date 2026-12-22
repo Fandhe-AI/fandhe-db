@@ -173,6 +173,7 @@ fn copy_entries_reject_with_the_same_fixed_text_for_every_tenant_layout() {
 }
 
 /// SCHEMA 配下の `DROP TABLE` の後は受理し、応答は bob・carol の同名オブジェクトの有無で変わらない。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn schema_table_drop_follow_ups_are_accepted_for_every_tenant_layout() {
     let ddl = "DROP TABLE rjo_sch.rjo_st";

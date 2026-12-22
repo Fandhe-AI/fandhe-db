@@ -152,6 +152,7 @@ fn cascade_and_rename_follow_ups_are_rejected_with_the_fixed_text() {
 }
 
 /// 空の SCHEMA の `DROP SCHEMA`（RESTRICT）の後は受理し、無関係な表への文は DDL を積まない Tx と同じ結果になる。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn empty_drop_follow_ups_match_a_transaction_without_ddl() {
     // 解決に影響しない文を「DDL なし」の対照に使う（`observe` は `ddl` を必ず流す）。

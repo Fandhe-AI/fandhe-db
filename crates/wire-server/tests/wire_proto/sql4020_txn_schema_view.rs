@@ -80,6 +80,7 @@ fn prepare(stream: &mut std::net::TcpStream) {
 
 /// 簡易クエリの明示 Tx: `CREATE VIEW s.v` は COMMIT で確定し、`DROP VIEW s.v` の後も後続文を受理し、
 /// ROLLBACK で戻る。COMMIT 後は `s.v` が無い。`OR REPLACE` は受理を広げない（#3701・#3819）。
+// tracked: #4339
 #[test]
 fn psql_style_schema_view_create_and_drop_commit_or_roll_back() {
     let (core, _guard) = new_core();
