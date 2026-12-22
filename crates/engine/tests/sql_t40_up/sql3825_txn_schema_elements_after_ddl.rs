@@ -373,7 +373,6 @@ fn statements_after_creation_stay_closed() {
     let _ = tx_as(&core, "alice", &mut s, &mut txn, "ROLLBACK");
 }
 
-// tracked: #4339
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn blocked_prerequisites_keep_a_fixed_message() {

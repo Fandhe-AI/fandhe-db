@@ -303,7 +303,7 @@ fn ddl_and_session_reads_after_empty_schema_drop_stay_rejected() {
     let mut setup = SETUP.to_vec();
     setup.push("CREATE SCHEMA e");
     for probe in [
-        "ALTER TABLE t ADD COLUMN c TEXT",
+        "ALTER TABLE t DROP COLUMN body",
         "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
         "DROP TABLE t",
         "CREATE INDEX z ON t (body)",

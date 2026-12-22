@@ -21,8 +21,9 @@
 //! だけ通し、成功応答の行数は実行者自身の文脈の行数だけ。台帳の鍵はテナント単位で、他テナントの `operation_id`・
 //! 台帳の有無は結果に影響しない。write txn の内容を世代を鍵にするキャッシュへ載せない（本体の読み取りは `snapshot()` が無い）。
 //!
-//! 未対応の形（fail-closed の `0A000`）: 結線していない guarded の混在（関数 DDL 等）・名前が消える DDL・作り直し・
-//! SCHEMA の削除や改名の後と、結線していない内側の形。ACL で判定される主体の CTAS も DDL 済みの Tx では閉じる（V2）。一時表の CTAS は構文段で、PL/pgSQL・`DO` の中は `plpgsql_host` で、それぞれ拒否済み。
+//! SCHEMA の削除・改名・要素つき作成の後は、本文と作成先を write txn で解決して受理する（`EngineCore::reshaped_writer`）。
+//! 未対応の形（fail-closed の `0A000`）: 結線していない guarded の混在（関数 DDL 等）・名前が消える DDL・作り直しの後と、
+//! 結線していない内側の形。ACL で判定される主体の CTAS も DDL 済みの Tx では閉じる（V2）。一時表の CTAS は構文段で、PL/pgSQL・`DO` の中は `plpgsql_host` で、それぞれ拒否済み。
 
 use super::ctas_exec::CtasTxnEffect;
 use super::{EngineCore, ParsedSql};
@@ -74,17 +75,15 @@ impl EngineCore {
             session,
             stmt.public_qualified,
             stmt.table_name(),
-            Self::schema_added_writer(txn)?,
+            Self::reshaped_writer(txn)?,
         )?;
         let in_schema = is_schema_key(stmt.table_name());
-        // DDL を積んだ Tx。許可リスト（`check_post_ddl_statement`）が先に閉じる形（権限・SCHEMA・名前が消える DDL）を、
+        // DDL を積んだ Tx。許可リスト（`check_post_ddl_statement`）が先に閉じる形（権限・名前が消える DDL）を、
         // ここでも再確認する（多重防御。この入口へ別経路から届いても確定済みカタログで読まない）。
         let after_ddl = txn.has_ddl();
         if after_ddl
             && (!txn.guarded_marks_open()
-                || txn.ddl_removed()
-                || txn.ddl_recreated()
-                || (txn.ddl_schema_changed() && !txn.ddl_schema_empty_changes_only())
+                || !super::txn_ddl::post_ddl_ctas_state_allowed(txn)
                 // V2: DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。引く主体がここへ届いたら閉じる。
                 || super::txn_ddl::extended_after_ddl_needs_acl(session))
         {
@@ -135,11 +134,7 @@ impl EngineCore {
         // `42P01`・`42703` をオラクルと同じく先に返すため、形のゲートは検証の後。DDL の印の前なので
         // `ROLLBACK TO` で戻せる状態のまま拒否できる。
         if after_ddl {
-            super::txn_ddl::check_post_ddl_ctas_inner(
-                session,
-                &query,
-                txn.ddl_schema_empty_changes_only(),
-            )?;
+            super::txn_ddl::check_post_ddl_ctas_inner(session, &query, txn.ddl_schema_changed())?;
         }
         // 内側の `now()` を同じ Tx の他の文と揃える（CTAS は入口の時刻の束縛対象外のため、ここで Tx 開始時刻を張る）。
         let _clock_scope = if crate::sql::time_fn::current_clock().is_none() {

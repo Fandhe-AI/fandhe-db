@@ -2946,6 +2946,19 @@ impl<'e> SessionTransaction<'e> {
             && !self.ddl_recreated()
     }
 
+    /// SCHEMA を削除・改名・要素つきで作った Tx のうち、CTAS・`ALTER TABLE`・SCHEMA 配下の `CREATE OR REPLACE VIEW` を
+    /// 共有 write txn で解決してよい状態か（Issue #4339）。
+    /// 名前を消す DDL（`removed`）・改名・列の削除・作り直し・guarded を伴う Tx は `false`。
+    pub(crate) fn ddl_reshaped_resolution_open(&self) -> bool {
+        self.ddl_schema_reshaped()
+            && !self.has_guarded_ddl()
+            && !self.ddl_removed()
+            && !self.ddl_renamed()
+            && !self.ddl_column_renamed()
+            && !self.ddl_column_dropped()
+            && !self.ddl_recreated()
+    }
+
     /// SCHEMA を削除・改名したか、要素つきで作ったか（[`TxnDdlState::schema_reshaped`]）。`Active` 以外では `false`。
     pub(crate) fn ddl_schema_reshaped(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_reshaped)
@@ -5425,6 +5438,35 @@ mod tests {
         assert!(txn.ddl_schema_added());
         assert!(txn.ddl_schema_reshaped());
         assert!(txn.ddl_schema_changed());
+    }
+
+    /// Issue #4339: SCHEMA を作り変えた Tx の文を write txn で解決する状態は、SCHEMA の作り変えだけを積んだ Tx に限る。
+    #[test]
+    fn reshaped_resolution_state_closes_on_name_removing_and_guarded_marks() {
+        type Mark = fn(&mut SessionTransaction<'_>);
+        let (storage, _guard) = open_test_storage("reshaped-resolution-none");
+        let (mut txn, _s) = explicit_txn(&storage);
+        txn.mark_schema_added();
+        assert!(!txn.ddl_reshaped_resolution_open(), "added only");
+        txn.mark_schema_reshaped();
+        assert!(txn.ddl_reshaped_resolution_open());
+        let closing: [(&str, Mark); 6] = [
+            ("renamed", |t| t.mark_ddl_renamed()),
+            ("column_renamed", |t| t.mark_ddl_column_renamed()),
+            ("column_dropped", |t| t.mark_ddl_column_dropped()),
+            ("recreated", |t| t.mark_ddl_recreated()),
+            ("removed", |t| t.mark_ddl_done(true, Vec::new())),
+            ("guarded", |t| {
+                t.mark_ddl_guarded(GuardedKind::Trigger);
+            }),
+        ];
+        for (name, mark) in closing {
+            let (storage, _guard) = open_test_storage("reshaped-resolution-closed");
+            let (mut txn, _s) = explicit_txn(&storage);
+            txn.mark_schema_reshaped();
+            mark(&mut txn);
+            assert!(!txn.ddl_reshaped_resolution_open(), "{name}");
+        }
     }
 
     /// Issue #3749: 「追加した SCHEMA の配下へ作成した」印は単調で、`ROLLBACK TO` でも no-op の巻き戻しでも戻らず、
