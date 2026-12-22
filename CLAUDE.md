@@ -67,12 +67,7 @@ main セッションはオーケストレーションに徹し、調査・実装
 
 ## Current Skills
 
-`npx skills add`（Fandhe-AI/agent-cli-skills ほか）で導入済み。ロックは `skills-lock.json`。
-
-- **ワークフロー系**: create-commit / create-pr / create-issue / create-issue-tree / create-plan / implement-issue / implement-issue-tree / implement-review / implement-review-pr / update-issue-tree / update-docs / comment-code
-- **メンテ系**: init-claude / update-claude / contribute-skill / sync-skills-lock / setup-repo-guards
-- **Makefile 系**: make（Makefile を薄い入口にし scripts/ へ処理を置く方針。詳細は [makefile.md](.claude/rules/makefile.md)）
-- **リファレンス系**: rust / github-docs / commitlint / lefthook / editorconfig / nvidia-cuda / amd-rocm / apple-silicon
+導入済みスキルの一覧は [docs/claude-md-details.md](docs/claude-md-details.md) を参照。ロックは `skills-lock.json`。
 
 ## Conventions
 
@@ -82,6 +77,8 @@ main セッションはオーケストレーションに徹し、調査・実装
 - **セキュリティレビュー**: PR 作成前に OWASP Top 10＋AGENTS.md P0 観点（spec 漏えい・テナント境界・wire 入力検証）を確認
 - **ユーザー承認フロー**: 依存の追加・更新 / Issue 起票 / 既存ファイル上書き / implement-issue の実装開始（計画承認後）は必ずユーザー承認を経る
 - **spec ポインタ運用**: `docs/spec` の内容は TASK-nn・ビヘイビア ID・パスのポインタ表記でのみ参照する
+- **[worktree.md](.claude/rules/worktree.md)**: worktree を作成・削除・棚卸しする前に必ず読む（`paths:` 付き。置き場は `_/worktrees/`、操作は `manage-worktrees`）
+- **開発原則**: 設計・実装・レビュー・デバッグで判断に迷ったら、`dev-principles` の索引から場面に合う原則を選び、`references/<群>.md` の該当節だけを読む（本書と rules の規約が優先）
 
 ## hooks（settings.json）
 
