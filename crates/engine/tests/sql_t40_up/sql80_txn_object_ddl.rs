@@ -1333,8 +1333,7 @@ fn bind_prepared_in_txn_resolves_ctas_from_the_write_txn_after_schema_rename() {
         .unwrap_or_else(|e| panic!("parse {}: {e}", e.wire_code()));
     let err = core
         .bind_prepared_in_txn(&session, &txn, &prepared, &[])
-        .err()
-        .expect("bind after schema rename");
+        .expect_err("bind after schema rename");
     assert_eq!(err.wire_code(), "42P01");
 }
 

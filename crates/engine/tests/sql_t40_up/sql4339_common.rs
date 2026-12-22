@@ -19,25 +19,13 @@ pub(crate) const BASE: &[&str] = &[
 ];
 
 /// 比較 1 件分の入力。`path` は Tx と autocommit の DDL の `search_path`。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Case<'a> {
     pub(crate) setup: &'a [&'a str],
     pub(crate) path: Option<&'a str>,
     pub(crate) ddls: &'a [&'a str],
     pub(crate) stmts: &'a [&'a str],
     pub(crate) after: &'a [&'a str],
-}
-
-impl Default for Case<'static> {
-    fn default() -> Self {
-        Case {
-            setup: &[],
-            path: None,
-            ddls: &[],
-            stmts: &[],
-            after: &[],
-        }
-    }
 }
 
 pub(crate) fn run(label: &str, world: World, entry: Entry, case: &Case<'_>) -> Vec<String> {
