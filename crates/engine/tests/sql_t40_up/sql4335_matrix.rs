@@ -440,3 +440,72 @@ fn write_to_an_index_created_in_the_same_transaction_is_undefined_table() {
         .stmt
         .starts_with("42809"));
 }
+
+/// SCHEMA 配下の改名・`SET SCHEMA` と、同じ Tx の public の名前の取り直し。
+const SCHEMA_MOVE_FORMS: &[Form] = &[
+    Form {
+        name: "set-schema-then-public-retake",
+        setup: &[
+            "CREATE SCHEMA s",
+            "CREATE SCHEMA s2",
+            "CREATE TABLE s.a (id INTEGER PRIMARY KEY)",
+            BASE,
+            BASE_ROW,
+            NEW_N,
+            NEW_N_ROW,
+        ],
+        ddl: &[
+            "ALTER TABLE s.a SET SCHEMA s2",
+            "DROP TABLE n",
+            "CREATE VIEW n AS SELECT id, x FROM b",
+        ],
+        stmts: VIEW_STMTS,
+        probes: &[PROBE_B],
+    },
+    Form {
+        name: "schema-rename-then-public-retake",
+        setup: &[
+            "CREATE SCHEMA s",
+            "CREATE TABLE s.a (id INTEGER PRIMARY KEY)",
+            BASE,
+            BASE_ROW,
+            NEW_N,
+            NEW_N_ROW,
+        ],
+        ddl: &[
+            "ALTER TABLE s.a RENAME TO c",
+            "DROP TABLE n",
+            "CREATE VIEW n AS SELECT id, x FROM b",
+        ],
+        stmts: VIEW_STMTS,
+        probes: &[PROBE_B],
+    },
+    Form {
+        name: "schema-sequence-rename-then-public-retake",
+        setup: &[
+            "CREATE SCHEMA s",
+            "CREATE SEQUENCE s.q",
+            "CREATE SEQUENCE n START 40",
+        ],
+        ddl: &[
+            "ALTER SEQUENCE s.q RENAME TO r",
+            "DROP SEQUENCE n",
+            NEW_N,
+            NEW_N_ROW,
+        ],
+        stmts: &[
+            "SELECT id, y FROM n ORDER BY id",
+            "SELECT nextval('n')",
+            "SELECT nextval('s.r')",
+            "SELECT nextval('s.q')",
+        ],
+        probes: &[PROBE_N],
+    },
+];
+
+#[test]
+fn retakes_after_schema_moves_match_autocommit() {
+    for form in SCHEMA_MOVE_FORMS {
+        assert_matches_oracle(form);
+    }
+}
