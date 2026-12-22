@@ -91,7 +91,8 @@ impl RoutineCallHost<'_, '_> {
             self.session,
             tenant,
             writer.map(super::PathSnap::Writer),
-            None,
+            // 簡易クエリの Parse と同じ照会先。DDL 済みの Tx で消えた・改名した名前を確定済みカタログの在りで解決しない。
+            crate::sql::txn_overlay::probe_of(self.txn),
         )?;
         if let Some(e) = gate.deferred {
             return Err(e);

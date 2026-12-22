@@ -135,7 +135,7 @@ impl NonTableProbe for SessionTransaction<'_> {
     }
 
     fn qualified_schema_writer(&self) -> Option<&redb::WriteTransaction> {
-        if self.ddl_schema_added_only() {
+        if self.ddl_schema_empty_changes_only() {
             self.write_txn()
         } else {
             None
@@ -423,10 +423,7 @@ fn changed_view_definitions(
 /// ビュー書き込み（`core/txn_ddl.rs` の `check_post_ddl_statement`）が受理する Tx の状態より狭い側に固定する
 /// （名前を消す DDL・SCHEMA の DDL・保護対象 DDL の印のどれかがあれば偽。fail-closed）。
 fn view_write_after_ddl_allowed(txn: &SessionTransaction<'_>) -> bool {
-    !txn.ddl_removed()
-        && !txn.ddl_schema_changed()
-        && !txn.ddl_schema_relations_dropped()
-        && txn.guarded_marks().is_empty()
+    !txn.ddl_removed() && !txn.ddl_schema_changed() && txn.guarded_marks().is_empty()
 }
 
 /// 重ね見の区間（DDL を積んだ Tx の文）で、トリガ関数の本体からのビュー書き込みを受理してよいか。

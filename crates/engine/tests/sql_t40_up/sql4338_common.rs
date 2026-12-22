@@ -1,0 +1,115 @@
+//! `sql4338_*` の共有部品（Issue #4338。SQL-80・TABLE-27 のポインタ。設計記録: `docs/design/explicit-transaction.md`
+//! 「#4338 の実装記録」）。
+//!
+//! 基準は「同じ DDL を autocommit で先に確定させた世界」。文ごとに 2 つの世界を作り直し（採番は巻き戻らないため）、
+//! 文の結果と `COMMIT` 後の状態を突き合わせる。
+
+use engine::core::EngineCore;
+use engine::sql::mode::SessionState;
+
+use crate::sql3737_txn_update_delete_triggers::{auto, ctx, ddl_session, new_core, tx};
+use crate::sql3782_common::{step_ok, tag};
+
+/// `public` と SCHEMA `s`・`s2` に同名の関係を持つ既定の構成。
+pub(crate) const SETUP: &[&str] = &[
+    "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
+    "INSERT INTO t (id, body) VALUES (1, 'pub')",
+    "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    "INSERT INTO u (id, body) VALUES (5, 'pubu')",
+    "CREATE SEQUENCE q START 10",
+    "CREATE SEQUENCE q2 START 20",
+    "CREATE SCHEMA s",
+    "CREATE SCHEMA s2",
+    "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+    "CREATE INDEX i ON s.t (body)",
+    "INSERT INTO s.t (id, body) VALUES (2, 'sch')",
+    "CREATE TABLE s.w (id BIGINT PRIMARY KEY, body TEXT)",
+    "CREATE VIEW s.v AS SELECT id FROM s.w",
+    "CREATE VIEW v AS SELECT id FROM u",
+    "CREATE SEQUENCE s.q START 100",
+];
+
+/// `COMMIT` の後に比べる状態（不在の失敗も SQLSTATE として比べる）。
+const STATE: &[&str] = &[
+    "SELECT id, body FROM public.t LIMIT 100",
+    "SELECT id, body FROM public.u LIMIT 100",
+    "SELECT id, body FROM s.t LIMIT 100",
+    "SELECT id, body FROM s.u LIMIT 100",
+    "SELECT id, body FROM s2.t LIMIT 100",
+    "SELECT nextval('public.q')",
+    "SELECT nextval('public.q2')",
+    "SELECT nextval('s.q')",
+    "SELECT nextval('s.q2')",
+];
+
+/// 1 つの世界で `ddl`・`probe` を流し、`probe` の結果と `COMMIT` 後の状態を返す。`in_txn` が偽なら `ddl` を
+/// 先に autocommit で確定させる（基準）。
+fn world(setup: &[&str], path: &str, ddl: &[&str], probe: &str, in_txn: bool) -> Vec<String> {
+    let (core, _guard) = new_core("sql4338");
+    let mut s = ddl_session();
+    for q in setup {
+        auto(&core, "alice", &mut s, q);
+    }
+    let mut who = ddl_session();
+    auto(
+        &core,
+        "alice",
+        &mut who,
+        &format!("SET search_path TO {path}"),
+    );
+    if !in_txn {
+        for q in ddl {
+            auto(&core, "alice", &mut who, q);
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut t = core.new_session_transaction();
+        step_ok(&core, &mut who, &mut t, "BEGIN");
+        if in_txn {
+            for q in ddl {
+                step_ok(&core, &mut who, &mut t, q);
+            }
+        }
+        out.push(tag(&tx(&core, "alice", &mut who, &mut t, probe)));
+        let _ = tx(&core, "alice", &mut who, &mut t, "COMMIT");
+    }
+    out.extend(state(&core));
+    out
+}
+
+fn state(core: &EngineCore) -> Vec<String> {
+    let mut s = SessionState::default();
+    assert!(s.bind_resolution_tenant("alice"));
+    STATE
+        .iter()
+        .map(|q| tag(&core.execute_sql_in_session(&ctx("alice"), &mut s, q)))
+        .collect()
+}
+
+/// `ddl` の後の `probe` が基準と一致し、`0A000` で閉じていないことを確かめる。違いは `label` つきで返す。
+pub(crate) fn diff(setup: &[&str], path: &str, ddl: &[&str], probe: &str) -> Option<String> {
+    let base = world(setup, path, ddl, probe, false);
+    let got = world(setup, path, ddl, probe, true);
+    // 文が失敗した Tx は `COMMIT` が巻き戻し（積んだ DDL も消える）になるため、状態は成功した組だけ比べる。
+    let same = base[0] == got[0] && (!got[0].starts_with("ok") || base == got);
+    if same && !got[0].starts_with("0A000") {
+        return None;
+    }
+    Some(format!(
+        "[{path}] {ddl:?} -> {probe}\n  base {base:?}\n  got  {got:?}"
+    ))
+}
+
+/// 行列の全組を流し、基準と違う組をまとめて失敗にする。
+pub(crate) fn assert_matrix(setup: &[&str], cases: &[(&[&str], &[&str])]) {
+    let mut failures = Vec::new();
+    for path in ["s, public", "public, s"] {
+        for (ddl, probes) in cases {
+            for probe in *probes {
+                failures.extend(diff(setup, path, ddl, probe));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

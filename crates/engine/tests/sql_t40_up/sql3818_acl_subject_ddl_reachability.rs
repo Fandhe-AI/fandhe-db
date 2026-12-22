@@ -454,22 +454,17 @@ fn acl_subject_failed_ddl_rolled_back_to_a_savepoint_keeps_extended_statements_a
 
 const AFTER_SCHEMA_DDL_SIMPLE: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [Failed]";
 
-/// 所有者なら通る種別（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME`）は、ACL の対象でも DDL 済みの Tx に到達する。到達した後の
-/// 拡張クエリは、主体に依らないゲートで固定文言の `0A000`（Execute の段で止まり Tx は `Failed`。Issue #4343。受け皿は #4338。根拠は設計記録）。
-/// この Tx は `schema_changed` で閉じており、所有者相当の対照も同じ文言になる。付与の無い世界でも後段の判定は基準と同じ
+/// 所有者なら通る種別（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME`）は、ACL の対象でも DDL 済みの Tx に到達する。空の
+/// SCHEMA の `DROP SCHEMA` の後は DDL を積まない Tx と同じく受理し、改名の後は主体に依らない固定文言の `0A000`
+/// （Issue #4343。根拠は設計記録）。改名の Tx は所有者相当の対照も同じ文言になる。付与の無い世界でも後段の判定は基準と同じ
 /// （Parse の段の `42501`）。権限の変更（所有する表への `GRANT`・`ALTER DEFAULT PRIVILEGES`）は Issue #4151 で受理に変わった
 /// （下の `acl_subject_reaches_privilege_ddl_and_reads_are_accepted`）。
-// tracked: #4338
+// intentional: docs/design/explicit-transaction.md
 #[test]
-fn acl_subject_reaches_ddl_through_owner_kinds_and_stays_rejected() {
+fn acl_subject_reaches_ddl_through_owner_kinds() {
     // (行, 拡張クエリの固定文言, 簡易クエリの固定文言, 所有者相当の対照の固定文言（状態を除く。無ければ対照を取らない）)
     let cases: [(&str, &str, &str, Option<&str>); 2] = [
-        (
-            "drop_schema_owned",
-            AFTER_SCHEMA_DDL_SIMPLE,
-            AFTER_SCHEMA_DDL_SIMPLE,
-            Some(AFTER_SCHEMA_DDL_SIMPLE),
-        ),
+        ("drop_schema_owned", BASE_EXT, BASE_EXT, None),
         (
             "alter_schema_owned",
             AFTER_SCHEMA_DDL_SIMPLE,

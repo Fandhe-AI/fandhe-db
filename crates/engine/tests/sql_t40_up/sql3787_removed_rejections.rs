@@ -48,11 +48,7 @@ const FORMS: &[(&str, &str)] = &[
         "sequence-rename-to-dropped-name",
         "DROP SEQUENCE rjo_s2 ;; ALTER SEQUENCE rjo_s1 RENAME TO rjo_s2",
     ),
-    ("schema-drop", "DROP TABLE rjo_sch.rjo_st"),
 ];
-
-/// `schema_relations_dropped` を伴う形の門の固定文言。
-const SCHEMA_DROPPED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after dropping a table inside a schema in a transaction block yet [Failed]";
 
 const NAMES: &[&str] = &[
     "rjo_t", "rjo_t2", "rjo_u", "rjo_v", "rjo_w", "rjo_s1", "rjo_s2", "rjo_sch", "rjo_st",
@@ -94,12 +90,7 @@ fn remaining_removed_forms_reject_with_the_fixed_text_for_every_tenant_layout() 
             let alone = alice_after(&world_with(&format!("sql3787-a-{name}"), false), ddl, sql);
             let shared = alice_after(&world_with(&format!("sql3787-s-{name}"), true), ddl, sql);
             assert_eq!(alone, shared, "{name} {sql}");
-            let want = if name.starts_with("schema-") {
-                SCHEMA_DROPPED
-            } else {
-                FIXED
-            };
-            assert_eq!(alone, want, "{name} {sql}");
+            assert_eq!(alone, FIXED, "{name} {sql}");
             for n in NAMES {
                 assert!(!alone.contains(n), "{name}: the text names {n}");
             }
@@ -116,15 +107,6 @@ fn committed_oracle_accepts_the_same_follow_up() {
     auto(&w, "alice", &mut s, "ALTER TABLE rjo_t RENAME TO rjo_t2");
     auto(&w, "alice", &mut s, "ALTER TABLE rjo_t2 RENAME TO rjo_t");
     auto(&w, "alice", &mut s, "SELECT k FROM rjo_u");
-}
-
-/// 形ごとの期待文言（`schema-` で始まる形は SCHEMA の門の文言）。
-fn want_for(name: &str) -> &'static str {
-    if name.starts_with("schema-") {
-        SCHEMA_DROPPED
-    } else {
-        FIXED
-    }
 }
 
 /// 拡張クエリ（Parse → Bind → Execute）・暗黙 Tx（複数文の簡易クエリ）の入口でも、簡易クエリと同じ固定文言で、
@@ -144,13 +126,10 @@ fn extended_and_implicit_entries_reject_with_the_same_fixed_text_for_every_tenan
             let shared = observe(true, "s");
             assert_eq!(alone, shared, "{name} {entry:?}");
             // 暗黙 Tx は失敗で中止され、観測時点の状態は `Idle`（明示 Tx は `Failed`）。
-            // SCHEMA の門は拡張クエリの Parse の段で拒否され、Tx は `InTransaction` のまま。
             let want = if entry == Entry::Implicit {
-                want_for(name).replace("[Failed]", "[Idle]")
-            } else if entry == Entry::Ext && name.starts_with("schema-") {
-                want_for(name).replace("[Failed]", "[InTransaction]")
+                FIXED.replace("[Failed]", "[Idle]")
             } else {
-                want_for(name).to_string()
+                FIXED.to_string()
             };
             assert_eq!(alone, want, "{name} {entry:?}");
             for n in NAMES {
@@ -184,11 +163,24 @@ fn copy_entries_reject_with_the_same_fixed_text_for_every_tenant_layout() {
             let alone = observe(false, "a");
             let shared = observe(true, "s");
             assert_eq!(alone, shared, "{name} {stmt}");
-            // `COPY` の入口の門は SCHEMA の形でも同じ固定文言（名前・存在・件数を含まない）。
+            // 名前・存在・件数を含まない固定文言。
             assert_eq!(alone, FIXED, "{name} {stmt}");
             for n in NAMES {
                 assert!(!alone.contains(n), "{name}: the text names {n}");
             }
         }
+    }
+}
+
+/// SCHEMA 配下の `DROP TABLE` の後は受理し、応答は bob・carol の同名オブジェクトの有無で変わらない。
+#[test]
+fn schema_table_drop_follow_ups_are_accepted_for_every_tenant_layout() {
+    let ddl = "DROP TABLE rjo_sch.rjo_st";
+    for sql in ["SELECT k FROM rjo_u", "EXPLAIN SELECT k FROM rjo_u"] {
+        let alone = alice_after(&world_with("sql3787-d-a", false), ddl, sql);
+        let shared = alice_after(&world_with("sql3787-d-s", true), ddl, sql);
+        assert_eq!(alone, shared, "{sql}");
+        assert!(alone.ends_with("[InTransaction]"), "{sql}: {alone}");
+        assert!(!alone.starts_with("0A000"), "{sql}: {alone}");
     }
 }

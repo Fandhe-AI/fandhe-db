@@ -151,11 +151,19 @@ fn cascade_and_rename_follow_ups_are_rejected_with_the_fixed_text() {
     }
 }
 
-/// 空の SCHEMA の `DROP SCHEMA`（RESTRICT）の後も現状は閉じている。受理候補（オーナー確認待ち）。
-// intentional: docs/design/explicit-transaction.md
+/// 空の SCHEMA の `DROP SCHEMA`（RESTRICT）の後は受理し、無関係な表への文は DDL を積まない Tx と同じ結果になる。
 #[test]
-fn empty_drop_follow_ups_stay_rejected_pending_owner_review() {
-    assert_matrix("DROP SCHEMA se");
+fn empty_drop_follow_ups_match_a_transaction_without_ddl() {
+    // 解決に影響しない文を「DDL なし」の対照に使う（`observe` は `ddl` を必ず流す）。
+    const NO_DDL: &str = "SET search_path TO public";
+    for e in ENTRIES {
+        for stmt in STMTS.iter().chain(COPY_STMTS) {
+            let got = observe("sql4038-e", true, "DROP SCHEMA se", stmt, e);
+            let want = observe("sql4038-eo", true, NO_DDL, stmt, e);
+            assert_eq!(got, want, "{stmt}: {e:?}");
+            assert!(!got.starts_with("0A000"), "{stmt}: {e:?}: {got}");
+        }
+    }
 }
 
 /// 旧名・新名・消えた SCHEMA の修飾名の実測値。名前を解決できない形は PG17 と同じ SQLSTATE（Tx の状態は入口で違う）。

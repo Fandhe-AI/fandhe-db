@@ -232,16 +232,13 @@ fn drop_type_after_create_schema_in_the_txn_stays_rejected() {
     );
 }
 
-/// 残す拒否: SCHEMA 配下の `DROP TABLE` の後は固定文言の `0A000`。
-// tracked: #4338
+/// SCHEMA 配下の `DROP TABLE` の後の `DROP TYPE` を受理する。
 #[test]
-fn drop_type_after_dropping_a_schema_table_stays_rejected() {
+fn drop_type_after_dropping_a_schema_table_is_accepted() {
     let (core, _g) = world("sql4023-keep-b");
     auto_ok(&core, "CREATE TABLE s.t (id BIGINT PRIMARY KEY)");
     let (mut session, mut txn) = begin_session(&core, None);
     tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.t");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "DROP TYPE s.mood"),
-        "0A000"
-    );
+    tx_ok(&core, &mut session, &mut txn, "DROP TYPE s.mood");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
 }

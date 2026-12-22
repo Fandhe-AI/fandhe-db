@@ -69,8 +69,7 @@ fn accepted_shapes_match_autocommit() {
     }
 }
 
-/// 改名の後は後続の DDL 以外が閉じ、`ROLLBACK TO` で戻る。COMMIT・ROLLBACK の後の状態も確かめる。
-// tracked: #4338
+/// 改名の後の後続文は改名先を読み、`ROLLBACK TO` で戻る。COMMIT・ROLLBACK の後の状態も確かめる。
 #[test]
 fn rename_state_and_savepoints() {
     let (core, _g) = new_core("sql4025-rename");
@@ -79,20 +78,15 @@ fn rename_state_and_savepoints() {
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT before");
     tx_ok(&core, &mut session, &mut txn, "ALTER TABLE s.t RENAME TO u");
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT after");
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM s.u");
     assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM s.u"),
-        "0A000"
+        tx_code(&core, &mut session, &mut txn, "SELECT id FROM s.t"),
+        "42P01"
     );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "DROP TABLE s.u"),
-        "0A000"
-    );
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.u");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM s.u"),
-        "0A000"
-    );
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM s.u");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO before");
     tx_ok(&core, &mut session, &mut txn, "SELECT id FROM s.t");
     tx_ok(&core, &mut session, &mut txn, "ALTER TABLE s.t RENAME TO u");
@@ -107,10 +101,9 @@ fn rename_state_and_savepoints() {
     assert_eq!(ids_of(&core, "alice", "s.w"), Err("42P01".to_string()));
 }
 
-/// 改名の後、未修飾名が `search_path` 上の `public` の同名へ取り違えられず、`public` は無傷。
-// tracked: #4338
+/// 改名で消えた名前は、autocommit で先に改名した世界と同じく `search_path` 上の `public` の同名へ解決される。
 #[test]
-fn statements_after_rename_never_resolve_to_public() {
+fn statements_after_rename_resolve_like_autocommit() {
     let (core, _g) = new_core("sql4025-public");
     world(&core, "alice");
     auto_ok(&core, "CREATE TABLE u (id BIGINT PRIMARY KEY)");
@@ -118,22 +111,20 @@ fn statements_after_rename_never_resolve_to_public() {
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));
     tx_ok(&core, &mut session, &mut txn, "ALTER TABLE t RENAME TO u2");
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    // `t` は `public.t`（`s.t` は `u2` へ改名済み）、`u` は `public.u`。
     for sql in [
         "DROP TABLE u",
         "DROP TABLE t",
         "SELECT id FROM u",
         "SELECT id FROM t",
     ] {
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, sql),
-            "0A000",
-            "{sql}"
-        );
+        tx_ok(&core, &mut session, &mut txn, sql);
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
     }
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(ids_of(&core, "alice", "u"), Ok(vec![]));
     assert_eq!(ids_of(&core, "alice", "t"), Ok(vec![]));
+    assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2, 3]));
 }
 
 /// `DROP CONSTRAINT` の後は Tx が開いたままで、外した制約に縛られない。`ROLLBACK TO` で戻る。

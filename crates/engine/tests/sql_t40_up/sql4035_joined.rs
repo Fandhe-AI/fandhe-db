@@ -318,8 +318,8 @@ const JOINED: &[&str] = &[
 #[test]
 fn reshaped_stays_closed_for_joined_dml() {
     let preludes: &[&[&str]] = &[
-        &["CREATE SCHEMA s", "DROP SCHEMA se"],
-        &["DROP SCHEMA se", "CREATE SCHEMA s"],
+        &["CREATE SCHEMA s", "DROP SCHEMA se CASCADE"],
+        &["DROP SCHEMA se CASCADE", "CREATE SCHEMA s"],
         &["CREATE SCHEMA s", "ALTER SCHEMA se RENAME TO s9"],
         &["CREATE SCHEMA s CREATE TABLE zq (k INTEGER)"],
     ];

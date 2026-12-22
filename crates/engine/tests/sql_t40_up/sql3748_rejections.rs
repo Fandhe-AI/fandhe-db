@@ -108,8 +108,11 @@ fn closed_forms_stay_closed_for_the_extended_protocol() {
 #[test]
 fn reshaped_in_either_order_stays_closed() {
     let cases: &[(&str, &[&str])] = &[
-        ("drop-after", &["CREATE SCHEMA s", "DROP SCHEMA se"]),
-        ("drop-before", &["DROP SCHEMA se", "CREATE SCHEMA s"]),
+        ("drop-after", &["CREATE SCHEMA s", "DROP SCHEMA se CASCADE"]),
+        (
+            "drop-before",
+            &["DROP SCHEMA se CASCADE", "CREATE SCHEMA s"],
+        ),
         (
             "alter-after",
             &["CREATE SCHEMA s", "ALTER SCHEMA se RENAME TO s9"],

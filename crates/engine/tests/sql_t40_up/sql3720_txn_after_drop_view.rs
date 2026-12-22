@@ -1043,11 +1043,9 @@ fn bound_role_extended_queries_never_return_rows_of_a_dropped_view() {
 }
 
 /// 権限・行ポリシー・INSTEAD OF トリガを持てるのは SCHEMA 配下のビューだけで、その `DROP VIEW` は Tx 内でも受理する
-/// （Issue #4020）。SCHEMA 配下の DROP は厳格側の印（`schema_relations_dropped`）を立てるため、後続の `SELECT` は
-/// 固定文言の `0A000` で閉じる（受け皿は #3693）。ROLLBACK 後は元のビュー・権限・トリガのまま、COMMIT 後は
+/// （Issue #4020）。後続の `SELECT` は消したビューを `42P01` とする（Issue #4338）。ROLLBACK 後は元のビュー・権限・トリガのまま、COMMIT 後は
 /// 自動コミットで DROP した世界と一致する（ロール別の応答）。
 #[test]
-// tracked: #4338
 fn schema_scoped_views_with_acl_policy_or_trigger_can_be_dropped_in_a_transaction() {
     for variant in ["granted", "rls", "trigger"] {
         let mut worlds = Vec::new();
@@ -1093,7 +1091,7 @@ fn schema_scoped_views_with_acl_policy_or_trigger_can_be_dropped_in_a_transactio
                     );
                     assert!(matches!(r[1], Resp::Done(_)), "{variant}: {:?}", r[1]);
                     assert!(
-                        matches!(r[2], Resp::Err("0A000", _)),
+                        matches!(r[2], Resp::Err("42P01", _)),
                         "{variant}: {:?}",
                         r[2]
                     );

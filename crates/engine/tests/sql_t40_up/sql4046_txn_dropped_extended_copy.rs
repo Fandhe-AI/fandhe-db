@@ -412,7 +412,7 @@ fn failed_extended_copy_leaves_nothing_and_recovers() {
 
 /// `dropped` と重なっても、`removed`・SCHEMA の削除の DDL の Tx の拡張クエリの `COPY` は固定文言の `0A000` のまま。
 /// guarded の DDL との混在は受理する（Issue #4345）。
-// tracked: #4335, #4338
+// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
@@ -426,7 +426,11 @@ fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
         ),
         (
             "schema",
-            &["DROP TABLE dx", "CREATE SCHEMA sx", "DROP SCHEMA sx"],
+            &[
+                "DROP TABLE dx",
+                "CREATE SCHEMA sx",
+                "DROP SCHEMA sx CASCADE",
+            ],
         ),
     ];
     for (label, ddls) in cases {

@@ -2967,14 +2967,14 @@ pub(crate) fn execute_alter_table_set_schema(
 
 /// [`execute_alter_table_set_schema`] の書き込み先を選べる版（判定順は 1 つ）。`target` が `Some` のときは
 /// 存在確認・移動先の解決・本体をすべてその共有 write txn から行う（明示・暗黙 Tx。SQL-80・Issue #4026）。
-/// 第 2 要素は移動先のキー（実際に移したときだけ `Some`。no-op は `None`。呼び出し元は DDL の印を巻き戻す）。
+/// 第 2 要素は移動先のキーの一覧（先頭が表。実際に移したときだけ `Some`。no-op は `None`）。
 pub(crate) fn execute_alter_table_set_schema_in(
     storage: &Storage,
     target: Option<&redb::WriteTransaction>,
     tenant_id: &str,
     stmt: &ValidatedAlterTableSetSchema,
     check_create: &dyn Fn(u64) -> Result<(), SqlSurfaceError>,
-) -> Result<(AlterTableOutcome, Option<String>), SqlSurfaceError> {
+) -> Result<(AlterTableOutcome, Option<Vec<String>>), SqlSurfaceError> {
     match target {
         Some(w) => {
             schema_in_txn(w, &stmt.table_name, map_drop_alter_column_error)?;
@@ -3045,9 +3045,12 @@ pub(crate) fn execute_alter_table_set_schema_in(
                 Some(w) => {
                     Storage::alter_table_set_schema_in_txn(w, tenant_id, &stmt.table_name, &new_key)
                 }
-                None => storage.alter_table_set_schema(tenant_id, &stmt.table_name, &new_key),
+                // 自動コミット側は移動先の一覧を使わない（表のキーだけを返す）。
+                None => storage
+                    .alter_table_set_schema(tenant_id, &stmt.table_name, &new_key)
+                    .map(|()| vec![new_key.clone()]),
             };
-            moved.map_err(|e| match e {
+            let moved = moved.map_err(|e| match e {
                 AlterCheckError::Catalog(CatalogError::TableNotFound(_)) => match target {
                     Some(w) => undefined_table_or_view_in_txn(w, &stmt.table_name),
                     None => undefined_table_or_view(storage, &stmt.table_name),
@@ -3066,7 +3069,7 @@ pub(crate) fn execute_alter_table_set_schema_in(
                 AlterCheckError::Catalog(other) => map_drop_alter_column_error(other),
                 AlterCheckError::Sql(sql_err) => sql_err,
             })?;
-            Ok((outcome(), Some(new_key)))
+            Ok((outcome(), Some(moved)))
         }
     }
 }

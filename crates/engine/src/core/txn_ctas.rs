@@ -84,8 +84,7 @@ impl EngineCore {
             && (!txn.guarded_marks_open()
                 || txn.ddl_removed()
                 || txn.ddl_recreated()
-                || (txn.ddl_schema_changed() && !txn.ddl_schema_added_only())
-                || txn.ddl_schema_relations_dropped()
+                || (txn.ddl_schema_changed() && !txn.ddl_schema_empty_changes_only())
                 // V2: DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。引く主体がここへ届いたら閉じる。
                 || super::txn_ddl::extended_after_ddl_needs_acl(session))
         {
@@ -139,7 +138,7 @@ impl EngineCore {
             super::txn_ddl::check_post_ddl_ctas_inner(
                 session,
                 &query,
-                txn.ddl_schema_added_only(),
+                txn.ddl_schema_empty_changes_only(),
             )?;
         }
         // 内側の `now()` を同じ Tx の他の文と揃える（CTAS は入口の時刻の束縛対象外のため、ここで Tx 開始時刻を張る）。
