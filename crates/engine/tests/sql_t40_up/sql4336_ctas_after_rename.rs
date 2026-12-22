@@ -10,7 +10,6 @@ const SETUP: &[&str] = &[
 ];
 const RENAME_TO: &str = "ALTER TABLE t RENAME TO u";
 const RENAME_COL: &str = "ALTER TABLE t RENAME COLUMN a TO b";
-const CLOSED: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
 /// オラクルと一致し、先頭が `want` であること（CTAS の後に `follow` の読み取りも比べる）。
 fn check(w: &Worlds, ddl: &[&str], stmts: &[(&str, &str)]) {
