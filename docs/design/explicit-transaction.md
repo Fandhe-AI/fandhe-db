@@ -6924,7 +6924,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 - `guarded_wiring()` は、印の和が結線単位（`SchemaUsage`・`AclCatalog`・`Policy`・`Trigger`）の和に収まり、かつ次のどれも積んでいないときだけ `Some` を返す: 関数 DDL・`removed`・SCHEMA の改名／削除／要素つき作成・SCHEMA 配下の作成／DROP・追加後の作成。それ以外は `None`（fail-closed。固定文言の `0A000`）。
 - `Policy` だけの和は従来どおり、他の DDL を積んでいても結線する（回帰なし）。
-- 能力の合成: `acl_reads_writer` と `copy_persistent_only` は「どれかの単位が真」、許可リストの本体は結線の有無だけで開く。`requires_clean` は廃止した。
+- 能力の合成: `acl_reads_writer` と `copy_needs_classified_target` は「どれかの単位が真」、許可リストの本体は結線の有無だけで開く。`requires_clean` は廃止した。
 - `ddl_schema_usage_only`・`ddl_acl_catalog_only`・`ddl_trigger_only` は clean な単独の単位のまま。SchemaUsage 単独の早期の受理は残した。
 
 ### 選択点の監査表
@@ -7141,7 +7141,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - 入れ直し: `udf_load::reload_from_txn(write_txn, tenant, registry)`。scope 不一致・読み取り失敗はカタログ由来を全部消して固定文言の `XX000`。未ロード（scope 未束縛）のセッションは何もしない。登録を阻む非カタログ登録（`blocked_by_local`）があっても出所は `Txn` のまま（`Txn` の間は世代を見ないため再試行の印は不要で、次の関数 DDL か COMMIT の後の `Stale` で読み直す）。
 - 選択点: `EngineCore::refresh_session_udfs_in_txn`（D1 の表）。関数行を書く 4 経路（`CREATE [OR REPLACE] FUNCTION`・`DROP FUNCTION`・`DROP SCHEMA ... CASCADE`・暗黙 Tx の同じ入口）は `mark_function_written` の直後に `reload_udfs_after_function_written` を呼ぶ。
 - 終了: `commit_active` が commit・世代の bump の後に、出所が `Txn` なら `Stale` にする。`ROLLBACK`・commit 失敗・暗黙 Tx の abort・`ROLLBACK TO` は既存の複製の復元（出所 `Txn` を含まない）で足りる。
-- 結線: `GuardedUnit::Function`（`acl_reads_writer = false`・`copy_persistent_only = true`）。`DROP FUNCTION ... CASCADE` は `Trigger` の印も立てる（巻き戻しは最初の印の snapshot 1 つ）。関数 EXECUTE の拒否集合は、関数 DDL を積んだ Tx では write txn から引く（`Latest` へ落とさない）。
+- 結線: `GuardedUnit::Function`（`acl_reads_writer = false`・`copy_needs_classified_target = true`）。`DROP FUNCTION ... CASCADE` は `Trigger` の印も立てる（巻き戻しは最初の印の snapshot 1 つ）。関数 EXECUTE の拒否集合は、関数 DDL を積んだ Tx では write txn から引く（`Latest` へ落とさない）。
 - 外したゲート: `ddl_guarded_mixable` と `ddl_removed` の関数 DDL の条件、`acl_writer_marks_with_function_ddl`（#4208 系の 3 か所）、`renamed_acl_writer` の関数 DDL の除外、`view_definition_precheck_blocked` の関数 DDL。#4208 系は関数 DDL × `DROP COLUMN`・`RENAME`・作り直しの組をオラクル（DDL を先に確定させた世界）と照合して一致を確認した（`sql3784_fnmix`・`sql4208`・`sql4345`〜`sql4347`）。
 
 ### 設計からの差分
