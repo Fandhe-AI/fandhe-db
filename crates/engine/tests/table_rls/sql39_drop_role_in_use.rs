@@ -180,6 +180,7 @@ fn names_are_checked_in_written_order_before_dependencies() {
         ("DROP ROLE dep, me", CURRENT),
         ("DROP ROLE me, dep", CURRENT),
         ("DROP ROLE dep, nosuch", nosuch),
+        ("DROP ROLE a, a", "42704 role \"a\" does not exist"),
         (
             "DROP ROLE dep",
             "2BP01 role \"dep\" cannot be dropped because some objects depend on it",
@@ -187,6 +188,16 @@ fn names_are_checked_in_written_order_before_dependencies() {
     ] {
         assert_rejected(&core, &|| bound(ME), sql, want);
     }
+    // `IF EXISTS` の同名 2 回指定は成功する（ロール束縛の有無で変わらない）。
+    let (got, _) = run(
+        &core,
+        "alice",
+        &mut bound(ME),
+        Entry::Auto,
+        "DROP ROLE IF EXISTS a, a",
+    );
+    assert_eq!(got, "OK");
+    ok(&core, "alice", &mut operator(), "CREATE ROLE a");
     // 依存を持つロール自身の DROP は依存検査より先に拒否する。
     create_table_owned_by(&core, "alice", ME, "me_t");
     assert_rejected(&core, &|| bound(ME), "DROP ROLE me", CURRENT);

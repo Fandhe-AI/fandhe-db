@@ -7230,7 +7230,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | 6 | `BEGIN` → `SET ROLE kept` → `ROLLBACK` / `COMMIT` | `ROLLBACK` の後は owner、`COMMIT` の後は kept が残る | 同上（DDL を挟まない形） |
 | 7 | `SET ROLE su3`（superuser）→ `SAVEPOINT` → `REVOKE su3 FROM owner GRANTED BY postgres` | 剥奪は `ok`、`current_user` は su3 のまま、後続文も実行できる（再検査しない）。`RESET ROLE` の後の `SET ROLE su3` は `42501`。`ROLLBACK TO` で付与が戻り、`current_user` は su3 のまま | `0A000` |
 | 8a | `SET ROLE h` → `DROP ROLE h`（現在ロール自身は `CREATEROLE` を持たない） | `42501` | `0A000` |
-| 8b | `SET ROLE su3` → `DROP ROLE su3` | `55006` | `0A000`（改訂 #4537: `DROP ROLE` の保護は実装済み。この形は `SET ROLE` の段の `0A000` が先） |
+| 8b | `SET ROLE su3` → `DROP ROLE su3` | `55006` | `0A000`（改訂: Issue #4537 で `DROP ROLE` の `55006` の保護を実装した） |
 | 8c | `SET ROLE su3` → `ALTER ROLE su3 RENAME TO su3_new` | `0A000` | `0A000` |
 | 8d | `CREATE ROLE n6` → `GRANT` → `DROP ROLE n6` → `SET ROLE n6` | `22023` | `0A000` |
 | 9 | autocommit（Tx なし）: `GRANT g ... WITH SET TRUE` → `SET ROLE g` / `REVOKE` → `SET ROLE g` / `CREATE ROLE n9` → `SET ROLE n9` | `ok` / `42501` / `42501` | 確定済みカタログで判定する（付与・剥奪の直後の文は別文で通る） |

@@ -12,8 +12,6 @@
 //!   `SessionState::current_role_id` だけ。ロール未束縛のセッションは、カタログ照会・名前解決より前に
 //!   `42501`（ロールの有無を示さない。fail-closed）。`RESET ROLE`・`SET ROLE NONE` は現在のロールを
 //!   セッションのロールへ戻す。
-//! - `DROP ROLE`: 実行中のセッションの現在ロール・セッションロールは削除しない（`55006`。
-//!   PostgreSQL と同じ。判定は `catalog::role` の `drop_roles_in`）。
 //! - パスワード: SCRAM-SHA-256 検証子（`engine::crypto::scram_verifier`）にして保存し、平文は保存も
 //!   エラー応答への反映もしない。salt は CSPRNG で作り、乱数源が読めなければロールを作らない。
 //! - ログイン名対応表: ロールの作成・削除・改名は `catalog::role` が同じ txn で更新する。`VALID UNTIL`
