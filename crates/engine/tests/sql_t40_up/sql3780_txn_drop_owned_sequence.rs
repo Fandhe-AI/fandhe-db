@@ -556,6 +556,6 @@ fn drops_and_retakes_of_owned_sequences_stay_open() {
         let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
     }
     for (d, r) in &shown {
-        assert!(!r.starts_with("0A000"), "{d}: {r}");
+        assert!(r.starts_with("rows:"), "{d}: {r}");
     }
 }
