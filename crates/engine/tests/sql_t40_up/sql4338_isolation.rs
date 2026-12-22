@@ -107,17 +107,75 @@ fn acl_subject_matches_the_committed_world() {
         "ALTER TABLE s.t SET SCHEMA s2",
     ] {
         let w = Worlds::new("sql4338-acl", &setup, &[ddl]);
+        // 未修飾名は `search_path` で解決させる。
+        let session = |mut who: SessionState| {
+            auto(&w.oracle, "alice", &mut who, "SET search_path TO s, public");
+            who
+        };
         for probe in [
             "SELECT id FROM s.r LIMIT 10",
             "SELECT id FROM s2.t LIMIT 10",
             "SELECT id FROM s.t LIMIT 10",
             "SELECT id FROM public.t LIMIT 10",
             "DELETE FROM public.t",
+            "SELECT id FROM t LIMIT 10",
+            "SELECT id FROM r LIMIT 10",
+            "DELETE FROM t",
         ] {
-            let want = w.oracle_run(&mut acl_session(), &[probe]);
-            let got = w.stacked_split(&mut owner_session(), &mut acl_session(), &[ddl], &[probe]);
+            let want = w.oracle_run(&mut session(acl_session()), &[probe]);
+            let got = w.stacked_split(
+                &mut session(owner_session()),
+                &mut session(acl_session()),
+                &[ddl],
+                &[probe],
+            );
             assert_eq!(got, want, "{ddl}: {probe}");
         }
+    }
+}
+
+/// DDL の後の未修飾名の `GRANT` は、autocommit で先に確定させた世界と同じ表へ付く。
+#[test]
+fn grant_after_name_changes_lands_on_the_same_table() {
+    let setup = [
+        "CREATE ROLE ra",
+        "CREATE ROLE rb",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t (id) VALUES (1)",
+        "CREATE SCHEMA s",
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO s.t (id) VALUES (2)",
+        "GRANT USAGE ON SCHEMA s TO rb",
+        "GRANT USAGE ON SCHEMA s2 TO rb",
+    ];
+    for ddl in [
+        "DROP TABLE s.t",
+        "ALTER TABLE s.t RENAME TO r",
+        "ALTER TABLE s.t SET SCHEMA s2",
+    ] {
+        let w = Worlds::new("sql4338-grant", &setup, &[ddl]);
+        let observe = |core: &EngineCore, stacked: &[&str]| {
+            let mut own = owner_session();
+            auto(core, "alice", &mut own, "SET search_path TO s, public");
+            let mut t = core.new_session_transaction();
+            step_ok(core, &mut own, &mut t, "BEGIN");
+            for q in stacked {
+                step_ok(core, &mut own, &mut t, q);
+            }
+            step_ok(core, &mut own, &mut t, "GRANT SELECT ON t TO rb");
+            step_ok(core, &mut own, &mut t, "COMMIT");
+            [
+                "SELECT id FROM public.t LIMIT 10",
+                "SELECT id FROM s.t LIMIT 10",
+                "SELECT id FROM s.r LIMIT 10",
+                "SELECT id FROM s2.t LIMIT 10",
+            ]
+            .map(|q| tag(&core.execute_sql_in_session(&ctx("alice"), &mut acl_session(), q)))
+        };
+        let want = observe(&w.oracle, &[]);
+        assert!(want[0].starts_with("ok"), "{ddl}: {want:?}");
+        assert_eq!(observe(&w.stacked, &[ddl]), want, "{ddl}");
     }
 }
 
@@ -296,11 +354,11 @@ fn rollback_to_restores_names_and_ddl_stays_private_to_the_session() {
     assert_eq!(rows, "ok SELECT 1 [100]");
 }
 
-/// 権限・ロール・ポリシーの DDL と SCHEMA 配下の DDL の混在は、ACL の対象の後続文が autocommit の世界と一致するか
-/// 固定文言の `0A000` で閉じる。
-// intentional: docs/design/explicit-transaction.md
+/// 権限・ロール・ポリシーの DDL と SCHEMA 配下の DDL の混在は、ACL の対象の後続文が autocommit の世界と一致する。
+/// 閉じるのは、空の SCHEMA の `DROP SCHEMA` の後に権限・ロール・ポリシーの DDL を積む順だけ（固定文言の `0A000`）。
+// tracked: #3533
 #[test]
-fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world_or_is_closed() {
+fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world() {
     let setup = [
         "CREATE ROLE ra",
         "CREATE ROLE rb",
@@ -341,7 +399,7 @@ fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world_or_is_closed() 
         "SELECT id FROM public.t LIMIT 10",
     ];
     let mut failures = Vec::new();
-    let mut accepted = 0;
+    let (mut accepted, mut closed) = (0, 0);
     for g in guarded {
         for d in schema {
             for ddl in [[g, d], [d, g]] {
@@ -385,9 +443,16 @@ fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world_or_is_closed() 
                             continue;
                         };
                         let got = run(true, probe, extended).expect("stacked");
-                        if got == want {
+                        if ddl[0] == "DROP SCHEMA e" {
+                            closed += 1;
+                            assert_eq!(
+                                got,
+                                "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet",
+                                "{ddl:?} {probe} ext={extended}"
+                            );
+                        } else if got == want {
                             accepted += 1;
-                        } else if !got.starts_with("0A000: ") {
+                        } else {
                             failures.push(format!(
                                 "{ddl:?} {probe} ext={extended}\n  want {want}\n  got  {got}"
                             ));
@@ -397,6 +462,7 @@ fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world_or_is_closed() 
             }
         }
     }
-    assert!(accepted > 0);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // 比べた組の数を固定する（autocommit で DDL が成立しない順は対象外）。
+    assert_eq!((accepted, closed), (470, 60));
 }

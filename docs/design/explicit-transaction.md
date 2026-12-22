@@ -1792,6 +1792,8 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | SCHEMA 配下の `DROP TABLE`・`DROP VIEW`・`DROP SEQUENCE`・`DROP INDEX`、`SET SCHEMA` | `removed`（SCHEMA 配下の DROP（`DROP INDEX` を除く）と `SET SCHEMA` は `schema_relations_dropped` も立つ。受け皿 #3533） |
 | 同じ Tx で消した名前を再利用する CTAS、既存のビューを置換するか消した名前を再利用する `CREATE OR REPLACE VIEW`、消した SEQUENCE/ビューの名前での `CREATE INDEX` | `removed`（新しい名前への作成は `removed` を立てない。受け皿 #3533） |
 
+注: SCHEMA 配下の `DROP`・`SET SCHEMA` の行は当時の印。現在の印と閉じ方は「#4338 の実装記録」を参照（`removed` は立てず、`schema_relations_dropped` は `schema_relation_names_changed` に改名した）。
+
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
 - **`search_path`**: 同じ Tx で DROP 済みの表（重ね見が `Some(None)`）は `OverlayRelation::DroppedInWriteTxn` とし、存在判定は偽にする。後順位の SCHEMA の同名の表へ解決する（PG と同じ）。
 - **トリガ**: `dropped` の Tx の `INSERT`・`INSERT ... SELECT`（#3548 と同じ規則。`ON CONFLICT DO UPDATE` は UPDATE も数える）は、対象表に該当イベントのトリガがあれば書き込みの前に `0A000`（`check_post_ddl_triggers`。判定は write txn のカタログだけで、データに依存しない。受け皿 #3533）。
@@ -5633,7 +5635,7 @@ Tx は失敗状態になり、部分適用しない。
 | 形 | 固定文言 | 理由 |
 | -- | -------- | ---- |
 | `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` の後の後続文 | `...after SCHEMA DDL inside a transaction block yet`（`COPY` は `...after DDL inside a transaction block yet`） | 旧名・新名の解決が確定済みカタログと食い違い、他の SCHEMA・`public` の同名へ落ちる fail-open を防ぐ |
-| 空の SCHEMA の `DROP SCHEMA`（RESTRICT）の後の後続文 | 受理（#4338） | 「#4338 の実装記録」 |
+| 空の SCHEMA の `DROP SCHEMA`（RESTRICT）の後の後続文 | 空の SCHEMA を足した後と同じ範囲を受理（#4338）。ほかは `0A000` のまま | 「#4338 の実装記録」の残る拒否 |
 | 要素つき `CREATE SCHEMA` の後の後続文、および SCHEMA の DDL の後の要素つき `CREATE SCHEMA` | `...after creating a relation inside a schema in a transaction block yet` ほか | 前提の照合（`view_precheck_blocked`）が結線されていない |
 | `CREATE SCHEMA` 直後の表・型以外の DDL（`CREATE VIEW`・`CREATE SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・索引・GRANT 等） | SCHEMA の DDL の文言 | 作成先・採番の解決が write txn を読まない |
 | SCHEMA 配下に表・型を作った後の結合 DML とその EXPLAIN | 同上 | 未修飾名の点照会が確定済みカタログで `public` の同名へ落ちる |
@@ -6510,6 +6512,8 @@ Tx は `Failed`。拡張クエリの Parse の段で拒否される形は `InTra
 
 ### #3787 の整理記録（DDL 済みの Tx の `removed` 印の残る形と注記の整理。SQL-80 のポインタ）
 
+注: この節の SCHEMA 配下の形（`SET SCHEMA`・`DROP`・改名の行と `schema_relations_dropped` の記述）は当時のもの。「#4338 の実装記録」で受理に改め、印は `schema_relation_names_changed` に改名した。
+
 - **印の意味**: `removed` は「後続の参照をまだ結線していない形」の DDL を積んだ印。確定済みカタログを名前で読む後続文が旧名・旧定義を見るため、許可リストを閉じて固定文言の `0A000` にする（fail-closed）。印・門・許可リストは変更しない。
 - **棚卸し**（`mark_ddl_done(true, …)` の生成箇所。受け皿は全て #3533。SCHEMA 配下の CASCADE が matview に届く形は #3703）:
 
@@ -7277,8 +7281,8 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 | DDL | 印 |
 | -- | -- |
-| SCHEMA 配下の `DROP TABLE`・`DROP INDEX`・`DROP VIEW`・`DROP SEQUENCE` | `public` と同じ `dropped`（表は加えて `schema_relation_names_changed`） |
-| SCHEMA 配下の `ALTER TABLE ... RENAME TO`・`SET SCHEMA`・`ALTER SEQUENCE ... RENAME TO` | 移したキーがすべて確定済みカタログに無いときだけ `renamed` |
+| SCHEMA 配下の `DROP TABLE`・`DROP INDEX`・`DROP VIEW`・`DROP SEQUENCE` | `public` と同じ `dropped`（`DROP INDEX` を除き、加えて `schema_relation_names_changed`） |
+| SCHEMA 配下の `ALTER TABLE ... RENAME TO`・`SET SCHEMA`・`ALTER SEQUENCE ... RENAME TO` | 移したキーがすべて確定済みカタログに無いときだけ `renamed`。加えて `schema_relation_names_changed` |
 | 中身の無い SCHEMA の `DROP SCHEMA`（RESTRICT） | `schema_dropped_empty` |
 
 - `schema_relation_names_changed`（旧 `schema_relations_dropped`）は、DDL の前に Bind した portal を閉じる門だけが読む。文言は `this statement is not supported after changing relation names inside a schema in a transaction block yet`。
@@ -7293,9 +7297,10 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | 改名の入れ替え・元の名前への戻し・消した名前への改名（`SET SCHEMA` の移動先が確定済みの名前の場合を含む） | 意図的な拒否 | 旧名の ACL・ポリシーが別の表に効く経路を断つ安全弁（#4331 の決定）。PostgreSQL 17 は受理する（#4330 の実測） |
 | `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` | 意図的な拒否 | 「#4042 の整理記録」のまま。空の SCHEMA への `CASCADE` も同じ |
 | 空の SCHEMA の `DROP SCHEMA` の後の、同名の SCHEMA の作り直し | 意図的な拒否 | 消した SCHEMA と作り直した SCHEMA の取り違えを避ける |
-| SCHEMA 配下で消した名前の取り直し・SCHEMA 配下の `RENAME COLUMN` | 未対応（#4355 で追跡） | ACL の読み取り元を含めた照合が未了 |
-| matview に届く SCHEMA 配下の `DROP`・`DROP MATERIALIZED VIEW` | 未対応（#4355 で追跡） | matview の後の結線は本件の範囲外 |
-| 空の SCHEMA の `DROP SCHEMA` の後のビュー書き込み・`CREATE MATERIALIZED VIEW` | 未対応（#4355 で追跡） | 空の SCHEMA を足した後と同じく結線が無い |
+| SCHEMA 配下で消した名前の取り直し・SCHEMA 配下の `RENAME COLUMN` | 未対応（#3533 で追跡） | ACL の読み取り元を含めた照合が未了 |
+| matview に届く SCHEMA 配下の `DROP`・`DROP MATERIALIZED VIEW` | 未対応（#3533 で追跡） | matview の後の結線は本件の範囲外 |
+| 空の SCHEMA の `DROP SCHEMA` の後のビュー書き込み・`CREATE MATERIALIZED VIEW` | 未対応（#3533 で追跡） | 空の SCHEMA を足した後と同じく結線が無い |
+| 空の SCHEMA の `DROP SCHEMA` の後の `ALTER TABLE`（行セキュリティの切り替えを含む）・`DROP TABLE`・`CREATE INDEX`・`DROP INDEX`・`CREATE VIEW`・`DROP VIEW`・SEQUENCE の DDL・`GRANT`／`REVOKE`・ロールとポリシーの DDL・`currval`・`DECLARE CURSOR` | 未対応（#3533 で追跡） | 空の SCHEMA を足した後と同じ範囲の文だけを通す。作成先・採番の解決などが write txn を読まない。PostgreSQL 17 との差は過剰拒否側（実機照合は未実施） |
 
 文言は固定で、名前・存在・件数・テナントを含まない。
 
@@ -7303,6 +7308,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 ### テスト
 
-- `sql4338_matrix`: 簡易クエリ・拡張クエリ・暗黙 Tx での autocommit の世界との一致（結果と `COMMIT` 後の状態）と、残る拒否。
-- `sql4338_isolation`: DDL の前に Bind した portal、ACL の対象、`COPY`、3 テナント、空の `DROP SCHEMA`、遅延制約、`ROLLBACK TO`、権限 DDL との混在。
+- `sql4338_matrix`: 簡易クエリ・拡張クエリ・暗黙 Tx での autocommit の世界との一致（結果と `COMMIT` 後の状態。`TRUNCATE`・`MERGE`・後続の DDL を含む）と、残る拒否。
+- wire の `sql4338_txn_schema_ddl_followup`: `SET SCHEMA` と空の `DROP SCHEMA` の後の簡易クエリ・拡張クエリ・暗黙 Tx・`COPY`。
+- `sql4338_isolation`: DDL の前に Bind した portal、ACL の対象、後続の `GRANT`、`COPY`、3 テナント、空の `DROP SCHEMA`、遅延制約、`ROLLBACK TO`、権限 DDL との混在。
 - PostgreSQL 17 との照合は本件では実行していない（改名の再利用の形は #4330 の実測を参照）。

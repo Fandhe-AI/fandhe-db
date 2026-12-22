@@ -4530,5 +4530,5 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。
 - SCHEMA 配下の `DROP`・改名・`SET SCHEMA` と、中身の無い SCHEMA の `DROP SCHEMA` の後の後続文を受理する。
-- 消した名前の取り直し・`RENAME COLUMN` の SCHEMA 配下の形は `0A000` のまま（#4355）。
+- 消した名前の取り直し・`RENAME COLUMN` の SCHEMA 配下の形と、空の `DROP SCHEMA` の後の一部の文は `0A000` のまま（#3533）。
 - 詳細: `explicit-transaction.md`「#4338 の実装記録」。

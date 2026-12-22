@@ -5,7 +5,6 @@
 //! 文の結果と `COMMIT` 後の状態を突き合わせる。
 
 use engine::core::EngineCore;
-use engine::sql::mode::SessionState;
 
 use crate::sql3737_txn_update_delete_triggers::{auto, ctx, ddl_session, new_core, tx};
 use crate::sql3746_common::ext;
@@ -41,6 +40,17 @@ const STATE: &[&str] = &[
     "SELECT nextval('public.q2')",
     "SELECT nextval('s.q')",
     "SELECT nextval('s.q2')",
+    // 後続の DDL がどの表を変えたかを見る（列の追加と索引の作成先。索引の `DROP` は状態を変えるため末尾に置く）。
+    "SELECT c FROM public.t LIMIT 1",
+    "SELECT c FROM public.u LIMIT 1",
+    "SELECT c FROM s.t LIMIT 1",
+    "SELECT c FROM s.u LIMIT 1",
+    "SELECT c FROM s2.t LIMIT 1",
+    "SELECT id FROM public.v LIMIT 10",
+    "SELECT id FROM s.v LIMIT 10",
+    "DROP INDEX public.z",
+    "DROP INDEX s.z",
+    "DROP INDEX s2.z",
 ];
 
 /// 後続文の入口。`Ext` は Parse・Bind・Describe・Execute、`Implicit` は複数文メッセージの暗黙 Tx。
@@ -115,8 +125,7 @@ fn world(
 }
 
 fn state(core: &EngineCore) -> Vec<String> {
-    let mut s = SessionState::default();
-    assert!(s.bind_resolution_tenant("alice"));
+    let mut s = ddl_session();
     STATE
         .iter()
         .map(|q| tag(&core.execute_sql_in_session(&ctx("alice"), &mut s, q)))

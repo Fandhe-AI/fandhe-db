@@ -125,7 +125,7 @@ fn drop_empty_schema() {
 }
 
 /// SCHEMA 配下の消した名前の取り直しと `RENAME COLUMN` は対象外で、後続文は固定文言の `0A000` のまま。
-// tracked: #4355
+// tracked: #3533
 #[test]
 fn retake_and_rename_column_in_schema_stay_rejected() {
     const RETAKE: &[&str] = &[
@@ -251,7 +251,7 @@ fn joined_dml_ctas_and_explain_after_schema_ddl() {
 }
 
 /// 空の SCHEMA の `DROP SCHEMA` の後のビュー書き込みと matview の作成は、空の SCHEMA を足した後と同じく閉じる。
-// tracked: #4355
+// tracked: #3533
 #[test]
 fn view_write_and_matview_after_empty_schema_drop_stay_rejected() {
     let mut setup = SETUP.to_vec();
@@ -262,5 +262,68 @@ fn view_write_and_matview_after_empty_schema_drop_stay_rejected() {
     ] {
         let got = run_in_txn(&setup, "public, s", &["DROP SCHEMA e"], probe);
         assert!(got.starts_with("0A000: "), "{probe}: {got}");
+    }
+}
+
+/// 名前の変わる DDL の後の `TRUNCATE`・`MERGE`・後続の DDL の未修飾名は、autocommit の世界と同じ表を変える。
+#[test]
+fn destructive_statements_and_ddl_after_name_changes_hit_the_same_table() {
+    const ON_T: &[&str] = &[
+        "TRUNCATE t",
+        "MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (u.id, u.body)",
+        "DROP TABLE t",
+        "ALTER TABLE t ADD COLUMN c TEXT",
+        "CREATE INDEX z ON t (body)",
+    ];
+    const ON_U: &[&str] = &[
+        "TRUNCATE u",
+        "MERGE INTO u USING t ON u.id = t.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (t.id, t.body)",
+        "DROP TABLE u CASCADE",
+        "ALTER TABLE u ADD COLUMN c TEXT",
+        "CREATE INDEX z ON u (body)",
+    ];
+    let mut setup = SETUP.to_vec();
+    setup.push("CREATE SCHEMA e");
+    assert_matrix(
+        &setup,
+        &[
+            (&["DROP TABLE s.t"], ON_T),
+            (&["ALTER TABLE s.t RENAME TO r"], ON_T),
+            (&["ALTER TABLE s.t SET SCHEMA s2"], ON_T),
+            (&["ALTER TABLE s.w RENAME TO u"], ON_U),
+        ],
+    );
+}
+
+/// 空の SCHEMA の `DROP SCHEMA` の後は、空の SCHEMA を足した後と同じ範囲の文だけを受理する。残る形は固定文言の
+/// `0A000`（文言は対象の名前を含まない。設計記録「#4338 の実装記録」）。
+// tracked: #3533
+#[test]
+fn ddl_and_session_reads_after_empty_schema_drop_stay_rejected() {
+    let mut setup = SETUP.to_vec();
+    setup.push("CREATE SCHEMA e");
+    for probe in [
+        "ALTER TABLE t ADD COLUMN c TEXT",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "DROP TABLE t",
+        "CREATE INDEX z ON t (body)",
+        "DROP INDEX s.i",
+        "CREATE VIEW nv AS SELECT id FROM t",
+        "DROP VIEW v",
+        "CREATE SEQUENCE nq",
+        "ALTER SEQUENCE q RESTART",
+        "DROP SEQUENCE q",
+        "GRANT SELECT ON t TO ra",
+        "CREATE ROLE zz",
+        "CREATE POLICY p ON t USING (id > 0)",
+        "SELECT currval('q')",
+        "DECLARE c CURSOR FOR SELECT id FROM t",
+    ] {
+        let got = run_in_txn(&setup, "s, public", &["DROP SCHEMA e"], probe);
+        assert_eq!(
+            got,
+            "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet",
+            "{probe}"
+        );
     }
 }
