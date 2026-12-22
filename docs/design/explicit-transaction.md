@@ -7296,11 +7296,11 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | -- | ---- | ---- |
 | 改名の入れ替え・元の名前への戻し・消した名前への改名（`SET SCHEMA` の移動先が確定済みの名前の場合を含む） | 意図的な拒否 | 旧名の ACL・ポリシーが別の表に効く経路を断つ安全弁（#4331 の決定）。PostgreSQL 17 は受理する（#4330 の実測）。閉じるのは後続の DML・読み取りなどで、DDL・`GRANT`・ポリシー・行セキュリティ・`CREATE VIEW` は受理し、autocommit の世界と同じ対象に効く |
 | `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` | 意図的な拒否 | 「#4042 の整理記録」のまま。空の SCHEMA への `CASCADE` も同じ |
-| 空の SCHEMA の `DROP SCHEMA` の後の、同名の SCHEMA の作り直し | 意図的な拒否 | 消した SCHEMA と作り直した SCHEMA の取り違えを避ける |
+| 空の SCHEMA の `DROP SCHEMA` の後の、同名の SCHEMA の作り直し（CTAS を除く。#4339 で受理） | 意図的な拒否 | 消した SCHEMA と作り直した SCHEMA の取り違えを避ける |
 | SCHEMA 配下で消した名前の取り直し・SCHEMA 配下の `RENAME COLUMN` | 未対応（#3533 で追跡） | ACL の読み取り元を含めた照合が未了 |
 | matview に届く SCHEMA 配下の `DROP`・`DROP MATERIALIZED VIEW` | 未対応（#3533 で追跡） | matview の後の結線は本件の範囲外。SCHEMA 配下の `DROP MATERIALIZED VIEW` は `removed` と `schema_relation_names_changed` を立てる |
 | 空の SCHEMA の `DROP SCHEMA` の後のビュー書き込み・`CREATE MATERIALIZED VIEW` | 未対応（#3533 で追跡） | 空の SCHEMA を足した後と同じく結線が無い |
-| 空の SCHEMA の `DROP SCHEMA` の後の `ALTER TABLE`（行セキュリティの切り替えを含む）・`DROP TABLE`・`CREATE INDEX`・`DROP INDEX`・`CREATE VIEW`・`DROP VIEW`・SEQUENCE の DDL・`GRANT`／`REVOKE`・ロールとポリシーの DDL・`currval`・`DECLARE CURSOR` | 未対応（#3533 で追跡） | 空の SCHEMA を足した後と同じ範囲の文だけを通す。作成先・採番の解決などが write txn を読まない。PostgreSQL 17 との差は過剰拒否側（実機照合は未実施） |
+| 空の SCHEMA の `DROP SCHEMA` の後の `ALTER TABLE`（`ADD COLUMN`・`ALTER COLUMN TYPE` は #4339 で受理。行セキュリティの切り替えを含むほかの形）・`DROP TABLE`・`CREATE INDEX`・`DROP INDEX`・`CREATE VIEW`・`DROP VIEW`・SEQUENCE の DDL・`GRANT`／`REVOKE`・ロールとポリシーの DDL・`currval`・`DECLARE CURSOR` | 未対応（#3533 で追跡） | 空の SCHEMA を足した後と同じ範囲の文だけを通す。作成先・採番の解決などが write txn を読まない。PostgreSQL 17 との差は過剰拒否側（実機照合は未実施） |
 
 文言は固定で、名前・存在・件数・テナントを含まない。
 

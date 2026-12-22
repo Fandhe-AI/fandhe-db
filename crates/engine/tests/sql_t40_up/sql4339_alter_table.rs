@@ -61,6 +61,64 @@ fn alter_table_after_create_schema_matches_autocommit() {
     }
 }
 
+/// `USING`・生成列の式に書いた SEQUENCE の関数・`current_schema()` は基準と同じく拒否し、どちらの SEQUENCE も進めない。
+#[test]
+fn calls_inside_alter_table_expressions_match_autocommit() {
+    let after: &[&str] = &[
+        "SELECT nextval('public.p_id_seq')",
+        "SELECT nextval('n.p_id_seq')",
+    ];
+    for stmt in [
+        "ALTER TABLE p ALTER COLUMN body TYPE BIGINT USING nextval('p_id_seq')",
+        "ALTER TABLE p ALTER COLUMN body TYPE TEXT USING current_schema()",
+        "ALTER TABLE p ADD COLUMN g BIGINT GENERATED ALWAYS AS (nextval('p_id_seq')) STORED",
+        "ALTER TABLE p ADD COLUMN g TEXT GENERATED ALWAYS AS (current_schema()) STORED",
+    ] {
+        for entry in [Entry::Simple, Entry::Extended] {
+            let case = Case {
+                setup: &["CREATE SEQUENCE p_id_seq"],
+                path: Some("n, public"),
+                ddls: &[
+                    "CREATE SCHEMA n",
+                    "CREATE TABLE n.p (id SERIAL PRIMARY KEY, body INT)",
+                    "INSERT INTO n.p (body) VALUES (1)",
+                ],
+                stmts: &[stmt],
+                after,
+            };
+            // SCHEMA 配下へ作った Tx の拡張クエリは、SEQUENCE の関数を持つ文を固定文言で閉じる（意図的な拒否）。
+            if entry == Entry::Extended && stmt.contains("USING nextval") {
+                let out = run("sql4339-alter-expr", World::Target, entry, &case);
+                assert_fixed_text(&out[0]);
+                continue;
+            }
+            let out = same_as_oracle("sql4339-alter-expr", entry, &case);
+            assert!(!out[0].starts_with("AlterTable"), "{stmt}: {out:?}");
+        }
+    }
+}
+
+/// 空の SCHEMA の `DROP SCHEMA` の後も、空の SCHEMA を足した後と同じ形を受理する。
+#[test]
+fn alter_table_after_dropping_an_empty_schema_matches_autocommit() {
+    for stmt in [
+        "ALTER TABLE t ADD COLUMN c INTEGER",
+        "ALTER TABLE t ALTER COLUMN id TYPE TEXT",
+    ] {
+        for entry in [Entry::Simple, Entry::Extended] {
+            let case = Case {
+                setup: &["CREATE SCHEMA e"],
+                ddls: &["DROP SCHEMA e"],
+                stmts: &[stmt, SEL_T],
+                after: &[SEL_T],
+                ..Case::default()
+            };
+            let out = same_as_oracle("sql4339-alter-empty-drop", entry, &case);
+            assert_accepted(&case, &out);
+        }
+    }
+}
+
 /// `ROLLBACK TO` は足した列を戻し、失敗した文の後も復帰できる。
 #[test]
 fn alter_table_after_create_schema_rewinds() {

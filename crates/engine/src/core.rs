@@ -8576,7 +8576,7 @@ impl EngineCore {
     }
 
     /// 共有 write txn を未修飾の型名の解決に使う文か（`CREATE TABLE` の列型・`DROP TYPE`・`ALTER TABLE`。
-    /// `CREATE TABLE AS` は除く）。同じ未修飾名を文ごとに別の型へ解決しないよう、同じ読み取り元にそろえる。
+    /// CTAS は下の本体の条件）。同じ未修飾名を文ごとに別の型へ解決しないよう、同じ読み取り元にそろえる。
     fn uses_writer_type_resolution(tokens: &[crate::sql::lexer::Token]) -> bool {
         (crate::sql::allowlist::is_create_table_statement(tokens)
             && !crate::sql::allowlist::is_create_table_as_statement(tokens))
@@ -8631,12 +8631,12 @@ impl EngineCore {
         prepared: &PreparedSql,
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
         // `schema_added` のみの Tx（Issue #3749・#4033）と SCHEMA の USAGE の DDL だけの Tx（Issue #4040）は、
-        // SCHEMA DDL 後でも未修飾名を共有 write txn で解決する（CTAS・一時表の作成は除く）。
+        // SCHEMA DDL 後でも未修飾名を共有 write txn で解決する（一時表の作成は除く。CTAS は [`Self::schema_added_path_src`] の条件）。
         if let Some(src) = Self::schema_added_path_src(txn, &prepared.tokens)? {
             return Ok(Some(src));
         }
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
+            // ここまでで引かなかった `CREATE TABLE AS` は、内側の SELECT の解決を確定済みカタログに保つ。
             || !(Self::uses_writer_type_resolution(&prepared.tokens)
                 || Self::uses_writer_security_resolution(&prepared.tokens))
             // SCHEMA DDL 後は確定済みカタログで解決し、既存の実行ゲート（`0A000`）に到達させる（Issue #3547）。
@@ -13322,10 +13322,15 @@ impl EngineCore {
                     match Self::schema_resolve_writer(txn)? {
                         Some(w) => Some(w),
                         // SCHEMA を削除・改名・要素つきで作った後の CTAS は、修飾名も write txn で解決する。
-                        None if crate::sql::allowlist::is_create_table_as_statement(&tokens) => {
-                            Self::ctas_writer(txn)?
+                        None => {
+                            let ctas =
+                                if crate::sql::allowlist::is_create_table_as_statement(&tokens) {
+                                    Self::ctas_writer(txn)?
+                                } else {
+                                    None
+                                };
+                            ctas.or_else(|| txn_ddl::renamed_acl_writer(txn))
                         }
-                        None => txn_ddl::renamed_acl_writer(txn),
                     },
                 );
                 // 明示トランザクションの writer 取得前は、読み取り文の検証・ビュー展開を
@@ -13348,7 +13353,7 @@ impl EngineCore {
                             crate::sql::transaction::TxnReadSource::Writer(w)
                                 if (Self::uses_writer_type_resolution(&tokens)
                                     || Self::uses_writer_security_resolution(&tokens))
-                                    // `CREATE TABLE AS` の内側 SELECT は確定済みカタログで解決する（`writer_path_src` と同条件）。
+                                    // 上の腕で引かなかった `CREATE TABLE AS` は確定済みカタログで解決する（`writer_path_src` と同条件）。
                                     // SCHEMA DDL 後は共有 write txn に旧名が無く解決が回帰するため、確定済みカタログで解決して
                                     // 既存の実行ゲート（`0A000`）に到達させる（`writer_path_src` と同条件）。
                                     && !txn.ddl_schema_changed() =>

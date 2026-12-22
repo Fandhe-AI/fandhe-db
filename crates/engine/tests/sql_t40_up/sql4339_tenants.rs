@@ -104,3 +104,34 @@ fn responses_do_not_depend_on_other_tenants_and_uncommitted_ddl_is_invisible() {
         }
     }
 }
+
+/// SCHEMA の DDL の前に Bind した portal は、後の Execute で固定文言の `0A000` に閉じる。
+#[test]
+// tracked: #3533
+fn portals_bound_before_schema_ddl_stay_closed() {
+    for sql in [
+        "CREATE TABLE c AS SELECT id FROM s.t",
+        "ALTER TABLE s.t ADD COLUMN c INTEGER",
+    ] {
+        let (core, _g) = world("sql4339-stale-portal", false);
+        let mut session = session_for("alice");
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut session, &mut txn, "BEGIN");
+        let prepared = std::sync::Arc::new(
+            core.parse_sql_prepared_with_declared_in_txn(&session, &txn, sql, &[])
+                .expect("parse"),
+        );
+        let parsed = core
+            .bind_refreshed_in_txn(&session, &txn, &prepared, &[])
+            .expect("bind");
+        tx_ok(&core, &mut session, &mut txn, "ALTER SCHEMA s RENAME TO s2");
+        let r = core.execute_prepared_in_txn(
+            &crate::sql3748_common::ctx("alice"),
+            &mut session,
+            &mut txn,
+            &prepared,
+            &parsed,
+        );
+        assert_fixed_text(&verdict(&r));
+    }
+}

@@ -259,6 +259,53 @@ fn or_replace_after_wired_renames_matches_autocommit() {
     }
 }
 
+/// SCHEMA 配下の表の改名・`SET SCHEMA` の後は、移動先の名前を本文から読める。改名した表に依存するビューも置換できる。
+#[test]
+fn or_replace_after_schema_relation_moves_matches_autocommit() {
+    const RENAME_ST: &str = "ALTER TABLE s.t RENAME TO r";
+    const MOVE_ST: &str = "ALTER TABLE s.t SET SCHEMA s3";
+    let cases: [Case<'static>; 5] = [
+        Case {
+            ddls: &[RENAME_ST],
+            stmts: &["CREATE OR REPLACE VIEW s.v AS SELECT id, body FROM s.r"],
+            after: &[SELECT_V],
+            ..Case::default()
+        },
+        Case {
+            ddls: &[RENAME_ST],
+            stmts: &["CREATE OR REPLACE VIEW s.v AS SELECT id FROM s.t"],
+            ..Case::default()
+        },
+        Case {
+            setup: &[V],
+            ddls: &[RENAME_ST],
+            stmts: &["CREATE OR REPLACE VIEW s.v AS SELECT id, body FROM s.r"],
+            after: &[SELECT_V],
+            ..Case::default()
+        },
+        Case {
+            setup: &["CREATE SCHEMA s3"],
+            ddls: &[MOVE_ST],
+            stmts: &["CREATE OR REPLACE VIEW s.v AS SELECT id, body FROM s3.t"],
+            after: &[SELECT_V],
+            ..Case::default()
+        },
+        Case {
+            setup: &["CREATE SCHEMA s3", V],
+            ddls: &[MOVE_ST],
+            stmts: &["CREATE OR REPLACE VIEW s.v AS SELECT id, body FROM s3.t"],
+            after: &[SELECT_V],
+            ..Case::default()
+        },
+    ];
+    for case in &cases {
+        for entry in [Entry::Simple, Entry::Extended] {
+            let out = same_as_oracle("sql4339-moved", entry, case);
+            assert_accepted(case, &out);
+        }
+    }
+}
+
 /// 改名の入れ替え・元の名前への戻し・消した名前への改名が絡む形は意図的な拒否。
 #[test]
 // intentional: docs/design/explicit-transaction.md

@@ -232,7 +232,7 @@ fn after_owned_schema_ddl_the_result_matches_autocommit_per_subject() {
                 let oracle = run(&core, who, Stage::Before, target, ext);
                 let (core, _g) = acl_world("sql3934-acl-owned");
                 let got = run(&core, who, Stage::AfterOwnedSchemaDdl, target, ext);
-                assert_eq!(msg(&got), msg(&oracle), "{who:?} {target} ext={ext}");
+                assert_eq!(got, oracle, "{who:?} {target} ext={ext}");
                 let privileged = matches!(who, Who::Operator | Who::RoleDdl);
                 let expected = match (target, privileged) {
                     ("nos.dst", _) => NO_SCHEMA,

@@ -90,15 +90,33 @@ pub(crate) fn same_as_oracle(label: &str, entry: Entry, case: &Case<'_>) -> Vec<
     target
 }
 
+/// 本件で残る拒否の固定文言（対象の名前・テナント・件数を含まない）。
+const FIXED_TEXTS: &[&str] = &[
+    "this statement is not supported after SCHEMA DDL inside a transaction block yet",
+    "this statement is not supported after DDL inside a transaction block yet",
+    "CREATE OR REPLACE VIEW is not supported after DDL inside a transaction block yet",
+    "this statement is not supported after changing relation names inside a schema in a transaction block yet",
+    "this statement is not supported after creating a relation inside a schema in a transaction block yet",
+    "this statement is not supported after security DDL inside a transaction block yet",
+    "the portal was bound before DDL in this transaction; bind it again",
+    "this ALTER TABLE action is not supported inside a transaction block yet",
+    "DDL on relations inside a schema is not supported inside a transaction block yet",
+];
+
+/// 表示が `0A000` で、文言が [`FIXED_TEXTS`] のいずれかであることを確かめる。
+pub(crate) fn assert_fixed_text(shown: &str) {
+    assert!(shown.starts_with("0A000|"), "{shown}");
+    assert!(
+        FIXED_TEXTS.iter().any(|t| shown.contains(t)) && !shown.contains('#'),
+        "{shown}"
+    );
+}
+
 /// 対象の世界だけを流し、先頭の文が固定文言の `0A000` で Tx を失敗させることを確かめる。
 pub(crate) fn assert_closed(label: &str, entry: Entry, case: &Case<'_>) {
     let target = run(label, World::Target, entry, case);
-    assert!(
-        target[0].starts_with("0A000|") && target[0].ends_with("[Failed]"),
-        "{:?} / {:?}: {target:?}",
-        case.ddls,
-        case.stmts
-    );
+    assert_fixed_text(&target[0]);
+    assert!(target[0].ends_with("[Failed]"), "{target:?}");
 }
 
 /// 先頭の文が受理されている（固定文言の拒否でない）ことを確かめる。
