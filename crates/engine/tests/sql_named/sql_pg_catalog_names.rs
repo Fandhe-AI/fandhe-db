@@ -218,10 +218,11 @@ fn listed_builtins_cannot_be_redefined() {
     }
 }
 
+// intentional: docs/design/schema-tenant-namespace.md
+// tracked: #4532, #4533
 #[test]
 fn other_qualified_positions_stay_rejected() {
     let mut w = World::new("pgc-rejected");
-    // intentional: docs/design/schema-tenant-namespace.md
     for sql in [
         "SELECT * FROM pg_catalog.t LIMIT 1",
         "CREATE TYPE pg_catalog.x AS ENUM ('a')",
@@ -234,7 +235,6 @@ fn other_qualified_positions_stay_rejected() {
     ] {
         assert_eq!(w.code(sql), "0A000", "{sql}");
     }
-    // intentional: docs/design/schema-tenant-namespace.md
     for sql in [
         "SELECT pg_temp.lower('A')",
         "SELECT information_schema.lower('A')",
@@ -244,7 +244,6 @@ fn other_qualified_positions_stay_rejected() {
     ] {
         assert_eq!(w.code(sql), "42601", "{sql}");
     }
-    // tracked: #4532, #4533
     let got = w.run("SELECT * FROM pg_catalog.generate_series(1, 3) LIMIT 3");
     assert!(
         got.starts_with("0A000|") || got.starts_with("42601|"),
