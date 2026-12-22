@@ -166,7 +166,7 @@ pub(crate) fn simple(stream: &mut TcpStream, sql: &str) -> Reply {
     read_reply_from_row_description(stream)
 }
 
-fn send_extended(stream: &mut TcpStream, sql: &str) {
+pub(crate) fn send_extended(stream: &mut TcpStream, sql: &str) {
     send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
     send_length_prefixed_message(stream, b'D', b"S\0");
     send_length_prefixed_message(stream, b'B', &bind_body("", ""));

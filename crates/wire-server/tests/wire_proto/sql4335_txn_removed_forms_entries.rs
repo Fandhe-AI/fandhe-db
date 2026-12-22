@@ -6,7 +6,7 @@
 
 use crate::common::*;
 use crate::explain_ddl_wire::{
-    connect_three, expect_error, expect_tag, extended, new_core, simple,
+    connect_three, expect_error, expect_tag, extended, new_core, send_extended, simple,
 };
 
 use std::net::TcpStream;
@@ -61,6 +61,19 @@ fn psql_style_and_extended_references_after_a_view_name_becomes_a_table() {
     );
     let r = extended(&mut a, "SELECT id, w FROM n");
     assert_eq!(r.rows, ["2|zz9"]);
+    assert!(!extended(&mut a, "EXPLAIN SELECT id FROM n").rows.is_empty());
+    send_extended(&mut a, "UPDATE n SET w = 'zz9' WHERE id = 2");
+    loop {
+        match read_message(&mut a) {
+            (b'E', _) => panic!("unexpected error"),
+            (b'C', body) => assert_eq!(body, b"UPDATE 1\0"),
+            (b'Z', body) => {
+                assert_eq!(body, b"T");
+                break;
+            }
+            _ => {}
+        }
+    }
     others_see_the_old_view(&mut b, &mut c);
     expect_tag(&mut a, "COMMIT;", "COMMIT", b'I');
     assert_eq!(simple(&mut a, "SELECT id, w FROM n;").rows, ["2|zz9"]);
