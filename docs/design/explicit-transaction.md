@@ -1793,7 +1793,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | 同じ Tx で消した名前を再利用する CTAS、既存のビューを置換するか消した名前を再利用する `CREATE OR REPLACE VIEW`、消した SEQUENCE/ビューの名前での `CREATE INDEX` | `removed`（新しい名前への作成は `removed` を立てない。受け皿 #3533） |
 
 注: SCHEMA 配下の `DROP`・`SET SCHEMA` の行は当時の印。現在の印と閉じ方は「#4338 の実装記録」を参照（`schema_relations_dropped` は `schema_relation_names_changed` に改名した。`removed` を立てるのは結線していない形だけ）。
->
+
 > **現状（#4335 で改めた）**: 取り直し（種類違い・改名済み・自動名・CTAS・`CREATE INDEX`）と `CREATE OR REPLACE VIEW` の置換・再作成は、SCHEMA 配下を除き `recreated`（「#4335 の実装記録」）。
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
@@ -6705,7 +6705,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 - ビュー対象と部分クエリ元の組は、`expanded` の印が文全体で 1 つのため区別できず、閉じたまま（`intentional:`）。
 - `UPDATE ... FROM (SELECT ...)`・`DELETE ... USING (SELECT ...)` と列別名つき・matview の元は autocommit も拒否する（Tx 固有でないため #3534）。
 - DROP VIEW の後、BEGIN の前に Parse した文の Describe(S) は `42P01`。古い計画で答えると BEGIN 前の確定済みカタログで答えることになるため受理しない。
-- `removed` は #4335、`guarded` は #4346、SCHEMA 配下は #4338（受理済み）。空の SCHEMA の後のビュー書き込みは未着手。
+- `removed` は #4335（受理済み。改名の 3 形は意図的な拒否）、`guarded` は #4346、SCHEMA 配下は #4338（受理済み）。空の SCHEMA の後のビュー書き込みは未着手。
 
 ### テスト
 
@@ -6780,7 +6780,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 
 | 形 | 受け皿 |
 | --- | --- |
-| `removed` の後の CTAS・非 DDL 文 | #4335 |
+| `removed` の後の CTAS・非 DDL 文 | #4335 で受理（改名の 3 形は意図的な拒否） |
 | guarded（権限系）の後の CTAS | 受理済み（#4347） |
 | SCHEMA の DDL の後の CTAS | 受理済み（#4339） |
 
@@ -6799,7 +6799,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 > **現状（#4335 で改めた）**: `removed` のカーソルが閉じるのは改名の 3 形と SCHEMA 配下の形だけ（「#4335 の実装記録」）。
 
 - 関連: SQL-80・WIRE-15 のポインタ。親 #3533。DDL を積んだ Tx のカーソル（`DECLARE`・`FETCH`・`MOVE`・`CLOSE`）を受理する。
-- 「結線しない形」「未対応の形」の「カーソル」は、表・ビュー・`dropped` 系の DDL の後は受理済み。guarded の種別の後は #3533（専用の受け皿は未起票。#4346 の記録を参照）、`removed` の後は #4335、SCHEMA の DDL の後は #3533、`WITH HOLD`・`CLOSE ALL` は #3534 のまま閉じる。
+- 「結線しない形」「未対応の形」の「カーソル」は、表・ビュー・`dropped` 系の DDL の後は受理済み。guarded の種別の後は #3533（専用の受け皿は未起票。#4346 の記録を参照）、`removed` の後は改名の 3 形（意図的な拒否）と SCHEMA 配下の結線していない形（#3533）、SCHEMA の DDL の後は #3533、`WITH HOLD`・`CLOSE ALL` は #3534 のまま閉じる。
 
 ### 受理した形
 
