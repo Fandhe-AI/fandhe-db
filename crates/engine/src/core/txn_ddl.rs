@@ -728,11 +728,6 @@ fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
     }
 }
 
-/// 空の SCHEMA を足しただけの Tx（`schema_added` のみ。削除・改名・要素つき作成・保護対象 DDL・名前を消す DDL を
-/// 伴わない）で受理する形の許可ゲート（Issue #3748。SQL-80・TABLE-27 のポインタ。親 #3700）。
-///
-/// 新しい SCHEMA は空で、この Tx が writer を持つ間は他セッションが commit できないため、既存の関係の名前解決は
-/// 確定済みカタログのままで変わらない。受理するのは SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・
 /// 空の SCHEMA の変更だけを積んだ Tx（配下へ表・型を作った後を含む）で受理する `ALTER TABLE` の形（Issue #4339）。
 /// `ADD COLUMN`（複数アクションは全部が `ADD COLUMN`）と単独の `ALTER COLUMN TYPE` に限る。採番の解決は
 /// 結線していないため `SERIAL`・`IDENTITY`・`DEFAULT` の SEQUENCE 呼び出しは除く。列挙外は `false`。
@@ -750,6 +745,11 @@ fn schema_added_alter_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable)
     }
 }
 
+/// 空の SCHEMA を足しただけの Tx（`schema_added` のみ。削除・改名・要素つき作成・保護対象 DDL・名前を消す DDL を
+/// 伴わない）で受理する形の許可ゲート（Issue #3748。SQL-80・TABLE-27 のポインタ。親 #3700）。
+///
+/// 新しい SCHEMA は空で、この Tx が writer を持つ間は他セッションが commit できないため、既存の関係の名前解決は
+/// 確定済みカタログのままで変わらない。受理するのは SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS（Issue #4036）も受理する。`CREATE TABLE`・`CREATE TYPE`・列挙した形の `ALTER TABLE`（[`schema_added_alter_allowed`]）以外の DDL は閉じたまま

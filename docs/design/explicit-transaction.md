@@ -7344,7 +7344,8 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | 形 | 分類 |
 | -- | ---- |
 | 改名の入れ替え・元の名前への戻し・消した名前への改名の後の `CREATE OR REPLACE VIEW` | 意図的な拒否（旧名の ACL・ポリシーが別の表に効く経路を断つ安全弁。#4331 の決定） |
-| SCHEMA の DDL の後の `CREATE VIEW`・`CREATE OR REPLACE VIEW`、作り変え（`schema_reshaped`）の後の `ALTER TABLE` | 意図的な拒否（「#4042 の整理記録」のまま） |
+| SCHEMA の DDL の後の `CREATE VIEW` | 意図的な拒否（「#4042 の整理記録」のまま） |
+| SCHEMA の DDL（空の `CREATE SCHEMA` を含む）の後の `CREATE OR REPLACE VIEW`、作り変え（`schema_reshaped`）の後の `ALTER TABLE` | 未対応（#3533）。受入基準の受理範囲に含まれうるが本件では結線していない |
 | guarded の DDL の後の `CREATE OR REPLACE VIEW`、guarded と SCHEMA の作り変えを併せた CTAS | 未対応（#3533） |
 | CTAS の本文の `current_schema()` 系・SEQUENCE の関数、`SERIAL` などを足す `ALTER TABLE` とその他のアクション | 未対応（#3533） |
 | `CREATE SCHEMA` の後の `DECLARE CURSOR` | 未対応（#3533） |
@@ -7354,10 +7355,11 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 ### 注記の処置
 
 - `#4339` を指していた `tracked:` 注記は、受理した固定は外し、閉じたままの固定は #3533 へ付け替えるか `intentional:` だけを残した。
+- 本件で足した固定のうち `intentional:` は、名前を取り直す改名の後の `OR REPLACE VIEW` だけ。SCHEMA の DDL の後の `OR REPLACE VIEW` と `ALTER TABLE` は `tracked: #3533`。
 
 ### テスト
 
-- `sql4339_replace_view`・`sql4339_alter_table`・`sql4339_ctas`: 簡易クエリと拡張クエリで autocommit の世界との一致（結果・SQLSTATE・Tx の状態・`COMMIT` 後の状態）と残る拒否。
+- `sql4339_replace_view`・`sql4339_alter_table`・`sql4339_ctas`: 簡易クエリと拡張クエリで autocommit の世界との一致（結果・SQLSTATE・Tx の状態・`COMMIT` 後の状態）と残る拒否。`OR REPLACE VIEW` は `BEGIN` を使わない autocommit の世界と比べる（列別名・`CHECK OPTION` つきを含む）。
 - `sql4339_tenants`: bob・carol が同名の SCHEMA・表・型・ビューを持つ世界と持たない世界で alice の応答が一致すること、未確定の DDL が別セッションから見えないこと。
 - wire の `sql4020_txn_schema_view`: psql 形の `COMMIT` と `ROLLBACK`。
 - CTAS の解決源を確定済みカタログへ戻すと `sql4339_ctas` が失敗することを、手元の一時的な変更で確かめた。
@@ -7365,4 +7367,4 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 ### 対象外
 
-- `CREATE SCHEMA` の後のカーソル・guarded の後の `OR REPLACE VIEW`: #3533。置換の後の後続文: #4335。残る拒否の突合: #4355。
+- `CREATE SCHEMA` の後のカーソル・guarded の後の `OR REPLACE VIEW`・SCHEMA の DDL の後の `OR REPLACE VIEW`・作り変えの後の `ALTER TABLE`: #3533。置換の後の後続文: #4335。残る拒否の突合: #4355。
