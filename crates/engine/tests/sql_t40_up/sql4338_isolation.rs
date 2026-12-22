@@ -397,6 +397,8 @@ fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world() {
         "SELECT id FROM s.t LIMIT 10",
         "SELECT id FROM s.w LIMIT 10",
         "SELECT id FROM public.t LIMIT 10",
+        // 未修飾名は `search_path`（`s, public`）で解決させる。
+        "SELECT id FROM t LIMIT 10",
     ];
     let mut failures = Vec::new();
     let (mut accepted, mut closed) = (0, 0);
@@ -431,6 +433,7 @@ fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world() {
                         }
                     }
                     let mut who = acl_session();
+                    auto(&core, "alice", &mut who, "SET search_path TO s, public");
                     Some(if extended {
                         tag(&ext(&core, "alice", &mut who, &mut t, probe))
                     } else {
@@ -464,5 +467,5 @@ fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     // 比べた組の数を固定する（autocommit で DDL が成立しない順は対象外）。
-    assert_eq!((accepted, closed), (470, 60));
+    assert_eq!((accepted, closed), (564, 72));
 }
