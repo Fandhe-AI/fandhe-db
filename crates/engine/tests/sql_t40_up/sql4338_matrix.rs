@@ -175,7 +175,7 @@ fn name_reusing_renames_in_schema_stay_rejected() {
 }
 
 /// `SET SCHEMA` の移動先で、同じ Tx で消した索引名を取り直す形は閉じる。
-// tracked: #4355
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn set_schema_onto_a_dropped_index_name_stays_rejected() {
     let mut setup = SETUP.to_vec();

@@ -1677,8 +1677,8 @@ fn check_prepared_portal_after_ddl_inner(
     }
     // 版が一致する portal は、Parse・Bind・Describe が簡易クエリと同じ読み取り源（write txn と重ね見）で解決済みのため、
     // SCHEMA 配下の関係の作成だけでは閉じない（受理の範囲は `check_post_ddl_statement` が簡易クエリと共有する。Issue #4033）。
-    // 未修飾の SEQUENCE 名（`nextval('q')` 等）の実行時の解決は write txn を読まないため、SCHEMA 配下の関係を作った Tx では
-    // 閉じたままにする（`public` の同名の SEQUENCE を進める fail-open を防ぐ。意図的な拒否）。
+    // SCHEMA 配下の関係を作った Tx では、SEQUENCE の関数を持つ文を閉じたままにする
+    // （`public` の同名の SEQUENCE を進める fail-open を防ぐ。意図的な拒否）。
     let sequence_call_after_creation = (txn.ddl_schema_relations_created()
         || txn.ddl_schema_added_then_populated())
         && prepared.is_some_and(|p| uses_sequence_function(&p.tokens));
