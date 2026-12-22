@@ -1660,6 +1660,7 @@ Date: <IMF-fixdate>
 | `42P06` | `DUPLICATE_SCHEMA` | 409 | Conflict | SCHEMA 名が同一テナント内の既存 SCHEMA または組み込み SCHEMA と衝突した（TABLE-27・Issue #1713。NoSQL 表層からは到達しない） |
 | `42P07` | `DUPLICATE_TABLE` | 409 | Conflict | NoSQL 表層の実要求からは到達不能（`CREATE TABLE`／`CREATE VIEW`／`CREATE INDEX` は op 許可リスト外。後述） |
 | `55000` | `OBJECT_NOT_IN_PREREQUISITE_STATE` | 409 | Conflict | NoSQL 表層の実要求からは到達不能（未実体化の MATERIALIZED VIEW〔TABLE-42〕の読み取りは SQL 表層のみ。後述） |
+| `55006` | `OBJECT_IN_USE` | 409 | Conflict | NoSQL 表層の実要求からは到達不能（実行中のロールの `DROP ROLE` は SQL 表層専用。SQL-39） |
 | `VD001` | `PARTIAL_COMPLETION` | 409 | Conflict | 分割実行 DML（`update`／`delete` の `mode: "partitioned"`。SQL 表層は `... PARTITIONED`）が 1 チャンク以上 commit した後に止まった（Issue #1130。本文に `data` が付く。後述） |
 | `VD002` | `PARTITIONED_DML_CANCELLED` | 409 | Conflict | `cancel_partitioned_dml`（SQL 表層は `CANCEL PARTITIONED DML`）で取り消された分割実行 DML、または取り消し済みジョブへの再送（Issue #1130。本文に `data` が付く。後述） |
 | `54000` | `PAYLOAD_TOO_LARGE` | 413 | Content Too Large | 要求本文サイズ超過、`filter` 件数超過、INDEX-4 バッチ上限超過、`FOREIGN KEY` 参照アクション連鎖（`ON DELETE CASCADE` 等。宣言が SQL／NoSQL いずれでも。Issue #1148）の深さ・行数上限超過（副作用ゼロ） |
@@ -1669,8 +1670,8 @@ Date: <IMF-fixdate>
 | `55P03` | `LOCK_NOT_AVAILABLE` | 503 | Service Unavailable | SQL 表層の明示トランザクション（SQL-31・TASK-221）が単一ライタを保持している間に、書き込み op（`insert`／`upsert`／`update`／`delete`）が書き込みゲートの待機上限を超えた |
 | `57014` | `QUERY_CANCELED` | 503 | Service Unavailable | 実行中の文を協調的に打ち切った（クライアント切断の検出。Issue #1798）。SQL 表層の接続スレッドが起点で、現状 NoSQL の `op` からは到達しない |
 
-到達不能な 25 分類（`40001`・`25006`・`20000`・`2F005`・`P0003`・`21000`・`34000`・`P0002`（`ROW_NOT_FOUND`・`NO_DATA_FOUND`）・`42701`・`42P07`・`2BP01`・
-`42809`・`42703`・`42804`・`42710`・`42723`・`42P13`・`25000`・`25001`・`25P01`・`25P02`・`55000`・`44000`・`3B001`）の理由: NoSQL 表層はテナントをセッション
+到達不能な 26 分類（`40001`・`25006`・`20000`・`2F005`・`P0003`・`21000`・`34000`・`P0002`（`ROW_NOT_FOUND`・`NO_DATA_FOUND`）・`42701`・`42P07`・`2BP01`・
+`42809`・`42703`・`42804`・`42710`・`42723`・`42P13`・`25000`・`25001`・`25P01`・`25P02`・`55000`・`55006`・`44000`・`3B001`）の理由: NoSQL 表層はテナントをセッション
 （`SessionPrincipal::policy_context()`）からのみ導出し、クライアント自己申告の
 `tenant_id` 相当値は JSON／ヘッダ／パスいずれの位置でも `42601` で先に拒否する
 ため、`ForbiddenTenantMismatch` を実要求から誘発する経路が構造的に存在しない。
@@ -1700,6 +1701,8 @@ SQL-28・RLS-10）は複数テーブル参照スコープの束縛基盤（`sql:
 `CONSTRAINT <name> PRIMARY KEY` と同じカタログ表現・同じ `wire_code`）。
 `ObjectNotInPrerequisiteState`（`55000`。TABLE-42、Issue #1664）は未実体化の MATERIALIZED VIEW を
 読んだときの分類で、NoSQL 表層は matview を表として解決しない（実要求は表の不在として拒否される）ため到達しない。
+`ObjectInUse`（`55006`。SQL-39）は実行中のロールの `DROP ROLE` を拒否する分類で、NoSQL 表層の `op` 許可リストに
+ロール DDL が無いため到達しない。
 `WithCheckOptionViolation`（`44000`。TABLE-43、Issue #1673）はビュー経由の書き込みが `WITH CHECK OPTION` の
 条件を満たさないときの分類で、NoSQL 表層はビューを表として解決しない（実要求は表の不在として拒否される）ため到達しない。
 `CardinalityViolation`（`21000`。SQL-29、Issue #1404）はスカラーサブクエリの

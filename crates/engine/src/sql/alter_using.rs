@@ -406,6 +406,7 @@ pub(crate) fn redact_row_conversion_error(e: SqlSurfaceError) -> SqlSurfaceError
         | E::DuplicateRole { .. }
         | E::UndefinedRole { .. }
         | E::RoleHasDependents { .. }
+        | E::RoleInUse { .. }
         | E::ReservedRoleName { .. }
         | E::NoSchemaSelected
         | E::GeneratedAlways { .. }

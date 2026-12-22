@@ -284,7 +284,7 @@ fn query_as_alice(addr: SocketAddr, body: &[u8]) -> HttpResponse {
 /// `status.rs::EXPECTED`（`#[cfg(test)]` 内で外部から参照不可）と同値の
 /// 期待表。両者の乖離は [`err4_projection_table_is_closed_over_all_error_classes`]
 /// が `http_status` 経由で検出する。
-const EXPECTED_STATUS: [(&str, u16); 101] = [
+const EXPECTED_STATUS: [(&str, u16); 102] = [
     ("22000", 400),
     ("22001", 400),
     ("22012", 400),
@@ -313,6 +313,7 @@ const EXPECTED_STATUS: [(&str, u16); 101] = [
     ("22P02", 400),
     ("55P03", 503),
     ("55000", 409),
+    ("55006", 409),
     // `SequenceGeneratorLimitExceeded`（`2200H`。TABLE-24・Issue #1690）。
     ("2200H", 400),
     // `DuplicateSchema`／`InvalidSchemaName`／`ReservedName`（TABLE-27・Issue #1713）。
@@ -537,7 +538,7 @@ fn assert_projected_as(resp: &HttpResponse, expected_class: ErrorClass) {
 
 // --- R7: 射影表が ErrorClass::ALL 全体を閉じて覆うことの機械検証 -----------
 
-const _: () = assert!(ErrorClass::ALL.len() == 105);
+const _: () = assert!(ErrorClass::ALL.len() == 106);
 
 /// `wire_code` を共有する分類と、逆引き（`from_wire_code`）が返す分類の組
 /// （ERR-6。`23502`: TABLE-16・TASK-204・Issue #904、`23505`: Issue #1180）。
@@ -1002,6 +1003,8 @@ fn err4_f_unreachable_classes_project_via_production_encoder() {
         // `RAISE EXCEPTION`（Issue #2227・SQL-70）: 同様に NoSQL 表層から到達しない。
         ErrorClass::RaisedException,
         ErrorClass::DependentObjectsStillExist,
+        // 実行中のロールの `DROP ROLE`（SQL-39）: ロール DDL は NoSQL 表層に無く到達不能。
+        ErrorClass::ObjectInUse,
         ErrorClass::WrongObjectType,
         // SQL-40（Issue #1965）: `GRANT`／`REVOKE` の不正な操作（`0LP01`）。GRANT 相当の op は NoSQL 表層に無く到達不能。
         ErrorClass::InvalidGrantOperation,
