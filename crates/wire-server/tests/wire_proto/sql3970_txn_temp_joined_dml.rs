@@ -24,7 +24,7 @@ const DEL_RET: &str =
 const READ1: &str = "SELECT id, body FROM tmp1 ORDER BY id;";
 const DDL: &str = "ALTER TABLE t ADD COLUMN extra TEXT;";
 
-fn new_core() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
+pub(crate) fn new_core() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path("sql4231-txn-temp-joined-wire");
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -37,7 +37,7 @@ fn new_core() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
     )
 }
 
-fn connect_three(core: Arc<EngineCore>) -> (TcpStream, TcpStream, TcpStream) {
+pub(crate) fn connect_three(core: Arc<EngineCore>) -> (TcpStream, TcpStream, TcpStream) {
     let users_path = write_user_store_file(&[
         ("alice", "tenant-a", "correct-horse"),
         ("bob", "tenant-b", "battery-staple"),
@@ -51,20 +51,20 @@ fn connect_three(core: Arc<EngineCore>) -> (TcpStream, TcpStream, TcpStream) {
     )
 }
 
-fn expect_tag(stream: &mut TcpStream, sql: &str, tag: &str, status: u8) {
+pub(crate) fn expect_tag(stream: &mut TcpStream, sql: &str, tag: &str, status: u8) {
     send_simple_query(stream, sql);
     assert_eq!(read_command_complete(stream), tag, "{sql}");
     assert_eq!(read_ready_for_query_status(stream), status, "{sql}");
 }
 
-fn expect_error(stream: &mut TcpStream, sql: &str, sqlstate: &str, status: u8) {
+pub(crate) fn expect_error(stream: &mut TcpStream, sql: &str, sqlstate: &str, status: u8) {
     send_simple_query(stream, sql);
     expect_error_response_with_sqlstate(stream, sqlstate);
     assert_eq!(read_ready_for_query_status(stream), status, "{sql}");
 }
 
 /// 簡易クエリの結果行（`id,body` の連結）とコマンドタグを読む。
-fn read_rows(stream: &mut TcpStream, sql: &str, status: u8) -> (Vec<String>, String) {
+pub(crate) fn read_rows(stream: &mut TcpStream, sql: &str, status: u8) -> (Vec<String>, String) {
     send_simple_query(stream, sql);
     let _ = read_row_description(stream);
     let mut rows = Vec::new();
@@ -103,12 +103,12 @@ fn decode_row(body: &[u8]) -> String {
     cells.join(",")
 }
 
-fn rows_of(stream: &mut TcpStream, status: u8) -> Vec<String> {
+pub(crate) fn rows_of(stream: &mut TcpStream, status: u8) -> Vec<String> {
     read_rows(stream, READ1, status).0
 }
 
 /// 世界: alice の永続表 `t`（bob・carol も同名の行を持つ）と、各接続の一時表 `tmp1`・`tmp2`（接続ごとに別の行）。
-fn seed(alice: &mut TcpStream, bob: &mut TcpStream, carol: &mut TcpStream) {
+pub(crate) fn seed(alice: &mut TcpStream, bob: &mut TcpStream, carol: &mut TcpStream) {
     expect_tag(
         alice,
         "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
@@ -160,7 +160,7 @@ fn seed(alice: &mut TcpStream, bob: &mut TcpStream, carol: &mut TcpStream) {
     }
 }
 
-fn assert_others_untouched(bob: &mut TcpStream, carol: &mut TcpStream) {
+pub(crate) fn assert_others_untouched(bob: &mut TcpStream, carol: &mut TcpStream) {
     for (stream, name) in [(bob, "bob"), (carol, "carol")] {
         assert_eq!(
             rows_of(stream, b'I'),
@@ -222,7 +222,7 @@ fn simple_temp_joined_dml_after_ddl_reports_exact_tags_and_rows() {
     assert_others_untouched(&mut bob, &mut carol);
 }
 
-fn send_sync(stream: &mut TcpStream) {
+pub(crate) fn send_sync(stream: &mut TcpStream) {
     send_length_prefixed_message(stream, b'S', b"");
 }
 
@@ -239,7 +239,7 @@ fn send_execute_portal(stream: &mut TcpStream) {
     send_length_prefixed_message(stream, b'E', &body);
 }
 
-fn ext_parse(stream: &mut TcpStream, name: &str, sql: &str) {
+pub(crate) fn ext_parse(stream: &mut TcpStream, name: &str, sql: &str) {
     send_length_prefixed_message(stream, b'P', &parse_body(name, sql, 0));
     let (kind, body) = read_message(stream);
     assert_eq!(
@@ -251,7 +251,7 @@ fn ext_parse(stream: &mut TcpStream, name: &str, sql: &str) {
 }
 
 /// Bind・Describe(P)・Execute・Sync を送り、DataRow の件数・コマンドタグ・`ReadyForQuery`（`T`）を確かめる。
-fn bind_execute(
+pub(crate) fn bind_execute(
     stream: &mut TcpStream,
     statement: &str,
     returning: bool,
@@ -322,7 +322,6 @@ fn extended_temp_joined_dml_after_ddl_reports_exact_tags_and_rows() {
 
 /// 拒否のまま残る形（永続表との混在・`USING OPERATION_ID`）は `0A000` で Tx を `E` にし、ROLLBACK で `I` に戻る。
 /// 拒否の後も一時表・他テナントの行は変わらない。
-// tracked: #4341
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn mixed_and_operation_id_forms_stay_rejected_after_ddl() {

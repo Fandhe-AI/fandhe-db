@@ -330,7 +330,7 @@ fn same_named_persistent_table_is_never_used_for_binding() {
 }
 
 // 変えない拒否: 一時表と永続表・ビューの混在、`USING OPERATION_ID` つきは autocommit と同じ `0A000`。
-// intentional: docs/design/update-from-delete-using.md docs/design/explicit-transaction.md
+// intentional: docs/design/update-from-delete-using.md, docs/design/explicit-transaction.md
 #[test]
 fn mixed_and_operation_id_forms_stay_rejected_like_autocommit() {
     for stmt in [

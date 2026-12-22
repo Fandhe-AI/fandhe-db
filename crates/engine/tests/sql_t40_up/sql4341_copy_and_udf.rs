@@ -98,11 +98,8 @@ fn unclassifiable_and_mixed_copy_forms_stay_closed() {
         "COPY tmp1 (id, body) FROM STDIN USING OPERATION_ID 'op-1'",
     ] {
         let got = observe_copy(state("privilege"), stmt, false, "COMMIT");
-        assert!(
-            got[0].starts_with("0A000") || got[0].starts_with("42601"),
-            "{stmt}: {}",
-            got[0]
-        );
+        // 判別できない文は字句の誤り（`42601`）へ進めず、DDL 後の固定文言で閉じる。
+        assert!(got[0].starts_with("0A000"), "{stmt}: {}", got[0]);
         assert!(got[0].ends_with("[Failed]"), "{stmt}: {}", got[0]);
         assert!(got[1].contains("\"a\""), "{stmt}: {}", got[1]);
     }
