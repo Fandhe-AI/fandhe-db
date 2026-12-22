@@ -62,6 +62,7 @@ fn alter_table_after_create_schema_matches_autocommit() {
 }
 
 /// `USING`・生成列の式に書いた SEQUENCE の関数・`current_schema()` は基準と同じく拒否し、どちらの SEQUENCE も進めない。
+/// 失敗した文は `ROLLBACK TO` で取り消して DDL を確定させ、`COMMIT` 後の次の値を両世界で固定する。
 #[test]
 fn calls_inside_alter_table_expressions_match_autocommit() {
     let after: &[&str] = &[
@@ -75,27 +76,69 @@ fn calls_inside_alter_table_expressions_match_autocommit() {
         "ALTER TABLE p ADD COLUMN g TEXT GENERATED ALWAYS AS (current_schema()) STORED",
     ] {
         for entry in [Entry::Simple, Entry::Extended] {
-            let case = Case {
-                setup: &["CREATE SEQUENCE p_id_seq"],
-                path: Some("n, public"),
-                ddls: &[
-                    "CREATE SCHEMA n",
-                    "CREATE TABLE n.p (id SERIAL PRIMARY KEY, body INT)",
-                    "INSERT INTO n.p (body) VALUES (1)",
-                ],
-                stmts: &[stmt],
-                after,
-            };
+            let oracle = run_then_discard(World::Oracle, entry, stmt, after);
+            let target = run_then_discard(World::Target, entry, stmt, after);
             // SCHEMA 配下へ作った Tx の拡張クエリは、SEQUENCE の関数を持つ文を固定文言で閉じる（意図的な拒否）。
             if entry == Entry::Extended && stmt.contains("USING nextval") {
-                let out = run("sql4339-alter-expr", World::Target, entry, &case);
-                assert_fixed_text(&out[0]);
-                continue;
+                assert_fixed_text(&target[0]);
+            } else {
+                assert_eq!(target[0], oracle[0], "{entry:?}: {stmt}");
             }
-            let out = same_as_oracle("sql4339-alter-expr", entry, &case);
-            assert!(!out[0].starts_with("AlterTable"), "{stmt}: {out:?}");
+            for out in [&oracle, &target] {
+                assert!(!out[0].starts_with("AlterTable"), "{stmt}: {out:?}");
+                // `public` は未採番、`n` は `INSERT` の 1 回だけ。
+                assert_eq!(
+                    out[1..],
+                    ["rows [[SignedInteger(1)]]", "rows [[SignedInteger(2)]]"],
+                    "{entry:?}: {stmt}: {out:?}"
+                );
+            }
         }
     }
+}
+
+/// SCHEMA 配下の表を持つ DDL を積んで（オラクルは先に確定して）`stmt` を流し、`ROLLBACK TO` で失敗だけを取り消して
+/// `COMMIT` する。`SAVEPOINT`・`ROLLBACK TO`・`COMMIT` は簡易クエリで流す。`stmt` の表示と確定後の `after` を返す。
+fn run_then_discard(world: World, entry: Entry, stmt: &str, after: &[&str]) -> Vec<String> {
+    let (core, _g) = new_core(&format!("sql4339-alter-expr-{world:?}-{entry:?}"));
+    for q in BASE.iter().copied().chain(["CREATE SEQUENCE p_id_seq"]) {
+        auto(&core, "alice", q);
+    }
+    let ddls = [
+        "CREATE SCHEMA n",
+        "CREATE TABLE n.p (id SERIAL PRIMARY KEY, body INT)",
+        "INSERT INTO n.p (body) VALUES (1)",
+    ];
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "SET search_path TO n, public",
+    );
+    if world == World::Oracle {
+        for d in ddls {
+            tx_ok(&core, &mut session, &mut txn, d);
+        }
+    }
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    if world == World::Target {
+        for d in ddls {
+            tx_ok(&core, &mut session, &mut txn, d);
+        }
+    }
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
+    let r = match entry {
+        Entry::Simple => tx_as(&core, "alice", &mut session, &mut txn, stmt),
+        Entry::Extended => wire_ext(&core, "alice", &mut session, &mut txn, stmt),
+    };
+    let mut out = vec![format!("{} [{:?}]", verdict(&r), txn.status())];
+    for q in ["ROLLBACK TO a", "COMMIT"] {
+        tx_ok(&core, &mut session, &mut txn, q);
+    }
+    out.extend(after.iter().map(|q| read(&core, "alice", q)));
+    out
 }
 
 /// 空の SCHEMA の `DROP SCHEMA` の後も、空の SCHEMA を足した後と同じ形を受理する。
@@ -191,9 +234,9 @@ fn other_alter_table_forms_stay_closed_after_create_schema() {
     assert!(verdict(&r).starts_with("0A000|"), "{}", verdict(&r));
 }
 
-/// SCHEMA の削除・改名・要素つき作成の後は閉じたまま。
+/// SCHEMA の削除・改名・要素つき作成の後は閉じたまま（未対応）。
 #[test]
-// intentional: docs/design/explicit-transaction.md
+// tracked: #3533
 fn alter_table_after_reshaping_schema_ddl_stays_closed() {
     for ddl in [
         "ALTER SCHEMA s RENAME TO s2",

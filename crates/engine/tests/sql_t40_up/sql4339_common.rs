@@ -4,7 +4,7 @@
 //! 同じ文列を流し、応答・Tx の状態・COMMIT 後の観測を比べる。
 
 pub(crate) use crate::sql3748_common::{
-    auto, new_core, read, session_for, tx_as, tx_ok, verdict, wire_ext, Entry, World,
+    auto, ctx, new_core, read, session_for, tx_as, tx_ok, verdict, wire_ext, Entry, World,
 };
 
 /// 全世界に先に確定させる表・ビュー。`public` と SCHEMA `s` に同名の表を置き、取り違えを観測できるようにする。
@@ -87,6 +87,72 @@ pub(crate) fn same_as_oracle(label: &str, entry: Entry, case: &Case<'_>) -> Vec<
         case.ddls,
         case.stmts
     );
+    target
+}
+
+/// 明示 Tx を使わない autocommit の世界と比べる（`same_as_oracle` はオラクル側も `BEGIN` 内で流すため、DDL の無い
+/// 文列では同じ経路どうしの比較になる）。文の表示は最初の失敗まで一致し、`COMMIT` 後の観測は、失敗が無いか DDL を
+/// 積んでいない（巻き戻しで差が出ない）場合に一致する。Tx が失敗しなければ積んだ DDL は確定するため、その場合も比べる。対象の世界の結果を返す。
+pub(crate) fn same_as_autocommit(label: &str, entry: Entry, case: &Case<'_>) -> Vec<String> {
+    let (core, _g) = new_core(&format!("{label}-autocommit-{entry:?}"));
+    for q in BASE.iter().chain(case.setup) {
+        auto(&core, "alice", q);
+    }
+    let mut session = session_for("alice");
+    if let Some(p) = case.path {
+        let mut t = core.new_session_transaction();
+        tx_ok(
+            &core,
+            &mut session,
+            &mut t,
+            &format!("SET search_path TO {p}"),
+        );
+    }
+    for d in case.ddls {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, d)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+    }
+    let target = run(label, World::Target, entry, case);
+    let mut failed = false;
+    for (i, sql) in case.stmts.iter().enumerate() {
+        let r = verdict(&core.execute_sql_in_session(&ctx("alice"), &mut session, sql));
+        assert!(
+            target[i].starts_with(&format!("{r} [")),
+            "{entry:?}: {sql}: autocommit={r} tx={}",
+            target[i]
+        );
+        // 失敗の表示は `<SQLSTATE 5 文字>|<文言>`。
+        if r.as_bytes().get(5) == Some(&b'|') {
+            failed = true;
+            break;
+        }
+    }
+    // 拡張クエリの Parse 段の失敗は、この入口では Tx を `Failed` にしない（積んだ DDL は `COMMIT` で確定する）。
+    let aborted = target[..case.stmts.len()]
+        .iter()
+        .any(|v| v.ends_with("[Failed]"));
+    assert!(
+        entry == Entry::Extended || aborted == failed,
+        "{:?}: {target:?}",
+        case.stmts
+    );
+    let commit = &target[case.stmts.len()];
+    assert_eq!(
+        commit.starts_with("COMMIT 25P02"),
+        aborted,
+        "{entry:?}: {:?}: {commit}",
+        case.stmts
+    );
+    if !aborted || case.ddls.is_empty() {
+        let after: Vec<String> = case.after.iter().map(|q| read(&core, "alice", q)).collect();
+        assert_eq!(
+            target[case.stmts.len() + 1..],
+            after[..],
+            "{entry:?}: {:?} / {:?}",
+            case.ddls,
+            case.stmts
+        );
+    }
     target
 }
 
