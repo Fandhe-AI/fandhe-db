@@ -210,7 +210,7 @@ impl EngineCore {
                     txn.restore_ddl_started(snap);
                     txn.mark_ddl_done(false, Vec::new());
                 } else if in_schema {
-                    // SCHEMA 配下の DROP は厳格側（`removed`）に倒す（`DROP VIEW` と同じ）。
+                    // SCHEMA 配下の matview の DROP は未結線のため厳格側（`removed`）に倒す。
                     txn.mark_ddl_done(true, Vec::new());
                     txn.mark_schema_relation_names_changed();
                 } else {

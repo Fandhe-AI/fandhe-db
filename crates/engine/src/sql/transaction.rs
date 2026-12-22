@@ -576,8 +576,8 @@ struct TxnDdlState {
     /// （差分は redb の実内容から取るので部分的な書き込みも時点へ戻る。印も `WriteMarks` の水位で戻る。
     /// Issue #3317）。
     started: bool,
-    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（SCHEMA 配下の DROP・`SET SCHEMA`、
-    /// 改名先が確定済みの `RENAME TO`、未結線の再作成・取り直し、`CREATE OR REPLACE VIEW` の置換等。列挙は
+    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（SCHEMA 配下の `DROP MATERIALIZED VIEW`、
+    /// 改名先が確定済みの `RENAME TO`・`SET SCHEMA`、未結線の再作成・取り直し、`CREATE OR REPLACE VIEW` の置換等。列挙は
     /// `docs/design/explicit-transaction.md` の「#3787 の整理記録」）を積んだか。確定済みカタログで行う後続文の
     /// 解析・ビュー展開・`nextval` が古い名前・定義を見るため、この間は DDL 以外の文を `0A000` にする
     /// （暫定。受け皿は #3533）。
@@ -649,11 +649,9 @@ struct TxnDdlState {
     /// 固定文言の `0A000` で閉じる（確定済みカタログで書き換えた型名が同名の別の型を指しうるため。fail-closed）。
     /// 簡易クエリと刻印つきの準備済み文は型名を共有 write txn で解決するため対象外。`ROLLBACK TO` でも戻さない。
     schema_types_created: bool,
-    /// この Tx で SCHEMA 配下の表を `DROP TABLE` したか（Issue #3746。SQL-80・TABLE-27 のポインタ。受け皿は #3533）。
-    /// `search_path = s, public` で `s.t` を消すと、後続文の未修飾の `t` は `public.t` へ解決されうる（別の表を読み書きする
-    /// fail-open）。SCHEMA 配下の対象を含む DROP が成功したら常に立て、Tx 制御・セッション変数の `SET`/`SHOW` 以外を
-    /// 固定文言の `0A000` にする。`schema_relations_created` と違い `ROLLBACK TO` で戻す
-    /// （write txn の内容も同じ時点へ戻るため、戻しても解決は食い違わない。`WriteMarks` に入れる）。
+    /// この Tx で SCHEMA 配下の関係の名前を消した・変えたか（DROP・`RENAME TO`・`SET SCHEMA`。`DROP INDEX` は除く）。
+    /// DDL の前に Bind した portal は古い解決（`public` の同名など）を指しうるため、この印がある Tx では Tx 制御と
+    /// `SET`/`SHOW` 以外を固定文言の `0A000` にする。`ROLLBACK TO` で戻す（`WriteMarks` に入れる）。
     schema_relation_names_changed: bool,
     /// `schema_added` の後に、この Tx で作った SCHEMA の配下（内部キー `#<id>.<name>`）へ表・ENUM 型を作ったか
     /// （Issue #3749・#4032。SQL-80・TABLE-27 のポインタ）。簡易クエリの解決は `schema_added` のみの Tx なら共有
@@ -2984,14 +2982,14 @@ impl<'e> SessionTransaction<'e> {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_relations_created)
     }
 
-    /// SCHEMA 配下の表を DROP した印を立てる（[`TxnDdlState::schema_relation_names_changed`]。Issue #3746）。
+    /// SCHEMA 配下の関係の名前を消した・変えた印を立てる（[`TxnDdlState::schema_relation_names_changed`]）。
     pub(crate) fn mark_schema_relation_names_changed(&mut self) {
         if let TxnState::Active(active) = &mut self.state {
             active.ddl.schema_relation_names_changed = true;
         }
     }
 
-    /// この Tx が SCHEMA 配下の表を DROP したか（[`TxnDdlState::schema_relation_names_changed`]）。`Active` 以外では `false`。
+    /// この Tx が SCHEMA 配下の関係の名前を消した・変えたか（[`TxnDdlState::schema_relation_names_changed`]）。`Active` 以外では `false`。
     pub(crate) fn ddl_schema_relation_names_changed(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_relation_names_changed)
     }
