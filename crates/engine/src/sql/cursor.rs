@@ -802,8 +802,8 @@ pub(crate) fn estimate_cell_value_bytes(cell: &Cell) -> usize {
         | Cell::TimestampTz(_) => 8,
         Cell::Date(_) => 4,
         Cell::Interval(_) => 16,
-        // packed バイト数ではなく、テキスト展開後のビット数で数える。
         Cell::Oid(_) => 16,
+        // packed バイト数ではなく、テキスト展開後のビット数で数える。
         Cell::Bit(v) => usize::try_from(v.bit_len())
             .unwrap_or(usize::MAX)
             .saturating_add(8),
