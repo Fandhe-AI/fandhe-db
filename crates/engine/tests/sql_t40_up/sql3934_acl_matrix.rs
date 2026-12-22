@@ -12,7 +12,6 @@ use engine::sql::transaction::SessionTransaction;
 use crate::sql3744_owner_equivalent_extended_after_ddl::wire_ext;
 use crate::sql3934_common::*;
 
-const AFTER_SCHEMA_DDL: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const DENIED: &str = "42501: permission denied";
 const NO_SCHEMA: &str = "3F000: schema does not exist: nos";
 
@@ -211,45 +210,38 @@ fn subjects_without_ddl_privilege_cannot_stack_a_table_before_ctas() {
     }
 }
 
-/// 所有者で通る DDL（`ALTER SCHEMA so RENAME`）を積んだ後は、判定順が主体で変わらない。
-/// SCHEMA の DDL の後の CTAS は固定文言（意図でなく未対応）で閉じ、`rb` の簡易クエリの SCHEMA 配下だけは権限検査が先に走る。
-// tracked: #4339
+/// 所有者で通る DDL（`ALTER SCHEMA so RENAME`）を積んだ後の CTAS は、同じ改名を autocommit で先に確定させた世界と
+/// 主体ごとに同じ結果になる（所有者相当は受理、権限の無い主体は `42501`、無い SCHEMA は `3F000`）。
 #[test]
-fn after_owned_schema_ddl_the_closure_precedes_the_privilege_gate() {
-    for who in [Who::Operator, Who::RoleDdl, Who::BootstrapOnly] {
-        let (core, _g) = acl_world("sql3934-acl-owned");
+fn after_owned_schema_ddl_the_result_matches_autocommit_per_subject() {
+    for who in [
+        Who::Operator,
+        Who::RoleDdl,
+        Who::BootstrapOnly,
+        Who::RoleNoDdl,
+    ] {
         for ext in [false, true] {
-            for target in ["dst", "s.dst"] {
+            for target in ["dst", "s.dst", "nos.dst"] {
+                let (core, _g) = acl_world("sql3934-acl-owned-oracle");
+                core.execute_sql_in_session(
+                    &ctx("alice"),
+                    &mut bound(2, false),
+                    "ALTER SCHEMA so RENAME TO so2",
+                )
+                .expect("rename as owner");
+                let oracle = run(&core, who, Stage::Before, target, ext);
+                let (core, _g) = acl_world("sql3934-acl-owned");
                 let got = run(&core, who, Stage::AfterOwnedSchemaDdl, target, ext);
-                assert_eq!(
-                    got,
-                    format!("{AFTER_SCHEMA_DDL} [Failed]"),
-                    "{who:?} {target} ext={ext}"
-                );
+                assert_eq!(msg(&got), msg(&oracle), "{who:?} {target} ext={ext}");
+                let privileged = matches!(who, Who::Operator | Who::RoleDdl);
+                let expected = match (target, privileged) {
+                    ("nos.dst", _) => NO_SCHEMA,
+                    (_, true) => "ok CTAS Some(1)",
+                    (_, false) => DENIED,
+                };
+                assert_eq!(msg(&got), expected, "{who:?} {target} ext={ext}");
             }
         }
-    }
-    let (core, _g) = acl_world("sql3934-acl-owned-rb");
-    let who = Who::RoleNoDdl;
-    let stage = Stage::AfterOwnedSchemaDdl;
-    assert_eq!(
-        run(&core, who, stage, "dst", false),
-        format!("{AFTER_SCHEMA_DDL} [Failed]")
-    );
-    assert_eq!(msg(&run(&core, who, stage, "dst", true)), AFTER_SCHEMA_DDL);
-    // SCHEMA 配下は簡易・拡張とも権限検査が先（`42501`。Issue #4343 で拡張クエリも ACL を共有 write txn で判定する）。
-    // どちらも名前を含まない。
-    assert_eq!(
-        run(&core, who, stage, "s.dst", false),
-        format!("{DENIED} [Failed]")
-    );
-    assert_eq!(msg(&run(&core, who, stage, "s.dst", true)), DENIED);
-    for ext in [false, true] {
-        assert_eq!(
-            msg(&run(&core, who, stage, "nos.dst", ext)),
-            NO_SCHEMA,
-            "ext={ext}"
-        );
     }
 }
 

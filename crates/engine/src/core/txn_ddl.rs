@@ -944,10 +944,12 @@ fn schema_usage_only_allows(
 }
 
 /// CTAS を受理してよい DDL の積み方か。許可リスト（早期 `Ok` を含む）と本体の腕が共有する唯一の述語。
-fn post_ddl_ctas_state_allowed(txn: &SessionTransaction<'_>) -> bool {
+pub(super) fn post_ddl_ctas_state_allowed(txn: &SessionTransaction<'_>) -> bool {
     !txn.ddl_removed()
         && !txn.ddl_recreated()
-        && (!txn.ddl_schema_changed() || txn.ddl_schema_added_only())
+        && (!txn.ddl_schema_changed()
+            || txn.ddl_schema_added_only()
+            || txn.ddl_reshaped_ctas_open())
 }
 
 /// `setval`・`lastval`・採番つきの読み取りを受理してよい DDL の積み方か（[`post_ddl_ctas_state_allowed`] と同じ役割）。
@@ -1018,16 +1020,18 @@ pub(super) fn check_post_ddl_statement(
                 | ParsedSql::SetTransaction(_)
                 | ParsedSql::SetConstraints(_) => true,
                 ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+                // Issue #4339: CTAS は本文・作成先を write txn で解決する（後段の状態と形の判定へ進める）。
+                ParsedSql::CreateTableAs(_) => txn.ddl_reshaped_ctas_open() && !temp_routed,
                 _ => false,
             }
         };
-        // 許可ゲートを通った `added_only` の文は、後続の判定（`dropped`・形ごとの判定）へ進む。
+        // 許可ゲートを通った `added_only` の文と CTAS は、後続の判定（`dropped`・形ごとの判定）へ進む。
         if !allowed {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "this statement is not supported after SCHEMA DDL inside a transaction block yet",
             ));
         }
-        if !added_only {
+        if !added_only && !matches!(parsed, ParsedSql::CreateTableAs(_)) {
             return Ok(());
         }
         // Issue #4035: 結合 DML とその EXPLAIN は、表・型を作った後（populated）は無条件に閉じる（意図的な拒否）。
@@ -1463,16 +1467,16 @@ fn post_ddl_view_body_allowed(session: &SessionState, body: &Statement) -> bool 
 /// （[`post_ddl_insert_select_inner_allowed`]）と判定を共有し、2 か所に持たない。違いは 1 つだけで、ルーチンを呼ぶ
 /// `ConstSelect` は拒否する（CTAS の投入は `INSERT ... SELECT` の本体段と別の経路で評価するため、本体段の拒否に
 /// 頼れない。DDL を積んだ Tx ではルーチンを呼ばない決定〔#3854〕に沿う）。文言は固定で、対象の名前・存在を含めない。
-/// 入口（`core/txn_ctas.rs`）が内側の検証の後・DDL の印の前に呼ぶ。`added_only` は `schema_added` のみの Tx か。
+/// 入口（`core/txn_ctas.rs`）が内側の検証の後・DDL の印の前に呼ぶ。`schema_changed` は SCHEMA の DDL を積んだ Tx か。
 pub(super) fn check_post_ddl_ctas_inner(
     session: &SessionState,
     stmt: &Statement,
-    added_only: bool,
+    schema_changed: bool,
 ) -> Result<(), SqlSurfaceError> {
     let allowed = match stmt {
-        // `schema_added` のみの Tx は、`current_schema()`・`current_schemas()` を含む定数 SELECT も拒否する（`INSERT ... SELECT` と同じ）。
+        // SCHEMA の DDL を積んだ Tx は、`current_schema()`・`current_schemas()` を含む定数 SELECT も拒否する（`INSERT ... SELECT` と同じ）。
         Statement::ConstSelect(v) => {
-            !(added_only && crate::sql::const_select::uses_schema_fn(v))
+            !(schema_changed && crate::sql::const_select::uses_schema_fn(v))
                 && !crate::sql::const_select::calls_routine(v, session.udfs())
                 && post_ddl_insert_select_inner_allowed(session, stmt)
         }
