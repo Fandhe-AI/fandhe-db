@@ -142,9 +142,9 @@ fn schema_or_replace_rewinds() {
     );
 }
 
-/// 置換の後の後続文は閉じたまま（`removed`。受け皿 #4335）。
+/// SCHEMA 配下のビューの置換の後の後続文は閉じたまま（`removed`。受け皿 #3533）。
 #[test]
-// tracked: #4335
+// tracked: #3533
 fn followers_after_replacing_a_schema_view_stay_closed() {
     let case = Case {
         setup: &[V],
