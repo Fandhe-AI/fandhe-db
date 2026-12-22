@@ -523,7 +523,7 @@ D6 で個体を閉じるため、後続の取得は優先順位の行 5 に入�
 
 #### プロファイルと選んだ理由
 
-課金値の式（`estimate_cell_bytes`）は値の長さの概算で、`Cell` 1 個の大きさ（64 バイト）・`ResultRow`（40 バイト）・確保単位を含まない。
+補正前の課金値の式（現 `estimate_cell_value_bytes`）は値の長さの概算で、`Cell` 1 個の大きさ（64 バイト）・`ResultRow`（40 バイト）・確保単位を含まない。
 このため、係数が大きく振れると見込まれる軸（セル数が多く 1 セルが小さい／1 セルが大きい／パック済みの型）を代表させた。
 
 | プロファイル | 内容 | 見込み |
@@ -1203,7 +1203,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 ## 実装記録（#4535: 課金式の補正）
 
 - 式（`crates/engine/src/sql/cursor.rs`）: 行は `size_of::<ResultRow>()` + セルの合計、セルは `size_of::<Cell>()` + 中身
-  （scan・JOIN の生成予算と同じ `join::cell_payload_bytes`。`BIT` は展開後のビット数）。`id`・`score` は `ResultRow` に含むので、
+  （`join::cell_payload_bytes` で数える。JOIN の生成予算と同じで、scan とは一部の型で差がある。`BIT` は展開後のビット数）。`id`・`score` は `ResultRow` に含むので、
   従来の固定 16 は足さない。どの型でも従来の値を下回らない
 - 上限（16 本・16 MiB）・SQLSTATE・文言・判定点は変えていない。互換性の差は、値が小さく列の多い行で `DECLARE` の `54000` が早まること
 - 従来の式は `estimate_cell_value_bytes`・`estimate_result_value_bytes` に改名して残し、カーソル以外の数値は変えていない

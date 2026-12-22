@@ -587,13 +587,16 @@ fn parent() {
         let res_med = median(&mut resident);
         let pk_med = median(&mut peak_delta);
         let first_med = median(&mut first);
+        // `marginal_*` は 2 本目以降の平均。`connections` が 2 以上では各接続の 1 本目の
+        // allocator 成長が混ざるので、1 接続の定常の 1 本あたりとは比べられない。
         println!(
-            "SUMMARY profile={name} runs={} rows={} cols={} charge_bytes={charge:.0} \
+            "SUMMARY profile={name} connections={} runs={} rows={} cols={} charge_bytes={charge:.0} \
              struct_bytes={} first_median_bytes={first_med:.0} first_min={first_lo:.0} \
              first_max={first_hi:.0} first_factor={:.2} marginal_median_bytes={res_med:.0} \
              marginal_min={res_lo:.0} marginal_max={res_hi:.0} marginal_factor={:.2} \
              peak_delta_median_bytes={pk_med:.0} peak_delta_min={pk_lo:.0} peak_delta_max={pk_hi:.0} \
              peak_factor={:.2} cell_size={} row_size={}",
+            field(&last, "connections").unwrap_or(1),
             resident.len(),
             field(&last, "rows").unwrap_or(0),
             field(&last, "cols").unwrap_or(0),

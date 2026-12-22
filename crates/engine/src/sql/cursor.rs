@@ -772,8 +772,8 @@ fn estimate_row_bytes(row: &crate::sql::exec::ResultRow) -> usize {
     )
 }
 
-/// 1 セルの課金値。中身の数え方は scan・JOIN の生成予算と同じ [`cell_payload_bytes`]
-/// （`BIT` はテキスト展開後のビット数。展開して返すメモリ量を上限で縛るため）。
+/// 1 セルの課金値。中身は JOIN の生成予算と同じ [`cell_payload_bytes`] で数える（scan とは一部の型で差がある）。
+/// `BIT` はテキスト展開後のビット数（展開して返すメモリ量を上限で縛るため）。
 ///
 /// [`cell_payload_bytes`]: crate::sql::join::cell_payload_bytes
 fn estimate_cell_bytes(cell: &Cell) -> usize {
