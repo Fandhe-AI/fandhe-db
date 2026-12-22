@@ -53,6 +53,7 @@ mod sql4040_txn_schema_usage_extended;
 mod sql4196_txn_recreate_entries;
 mod sql4235_txn_matview_cascade_entries;
 mod sql4242_set_constraints;
+mod sql4335_txn_removed_forms_entries;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;
 mod sql70_raise_notice;
