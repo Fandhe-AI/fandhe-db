@@ -7,7 +7,8 @@
 //!
 //! 解決規則（fail-closed）:
 //! - `public`（ASCII 大小無視）: 裸の名前へ。`CREATE TEMP TABLE public.t` は `42P16`
-//! - `pg_catalog`／`information_schema`／`pg_temp`: `0A000`
+//! - `pg_catalog`／`information_schema`／`pg_temp`: `0A000`。ただし `pg_catalog.` の関数名と
+//!   キャストの型名は字句解析の出口で解決済みで、ここへは来ない（`sql::pg_catalog_name`）
 //! - それ以外: テナント不明の入口は `3F000`。[`SchemaResolver`] がある入口は `(tenant, schema)` を
 //!   照会し、無ければ `3F000`（他テナントの SCHEMA も同じ応答）、あれば内部キー
 //!   `#<schema_id>.<name>`（[`RelationKey`]）へ置き換える。対象は表・ビュー・MATERIALIZED VIEW・
@@ -1661,7 +1662,7 @@ mod tests {
         for (sql, want) in [
             ("CREATE TABLE t (m z.mood)", "3F000"),
             ("SELECT 'a'::z.mood", "3F000"),
-            ("SELECT 'a'::pg_catalog.int4", "0A000"),
+            ("CREATE TABLE t (m pg_catalog.int4)", "0A000"),
             ("ALTER TABLE t ADD COLUMN c pg_temp.mood", "0A000"),
         ] {
             assert_eq!(
@@ -1670,6 +1671,8 @@ mod tests {
                 "{sql}"
             );
         }
+        // `pg_catalog.` のキャストの型名は字句解析の出口で未修飾になる。
+        same("SELECT 1::pg_catalog.int4", "SELECT 1::int4");
         // `public.` の型名は一時表との衝突検査用の名前（relation の名前空間）に含めない。
         let mut t = tokenize("CREATE TABLE t (m public.mood)").expect("lex");
         let info = rewrite_relation_names_full(&mut t, Some(&probe)).expect("ok");
@@ -1991,7 +1994,6 @@ mod tests {
         for sql in [
             "SELECT z.f(x) FROM t LIMIT 1",
             "SELECT public.f(x) FROM t LIMIT 1",
-            "SELECT pg_catalog.f(x) FROM t LIMIT 1",
         ] {
             let after = rewrite_in_tenant(sql).expect(sql);
             assert_eq!(after, tokenize(sql).expect("lex"), "{sql}");

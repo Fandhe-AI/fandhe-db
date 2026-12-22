@@ -1,0 +1,13 @@
+# PG17 と本実装の応答が違う形（受け皿 #3562。差として記録する）。
+Q CREATE TABLE pr (m pg_catalog.int4)
+Q SELECT 'abc'::pg_catalog.char
+Q SELECT 'abc'::pg_catalog.bpchar
+Q SELECT '101'::pg_catalog.bit
+Q SELECT '{1}'::pg_catalog._int4
+Q SELECT pg_catalog.int4 '1'
+Q SELECT pg_catalog.int4(1)
+Q SELECT pg_catalog.position('a', 'b')
+Q SELECT pg_catalog.row_number()
+Q SELECT "pg_catalog".lower('A')
+Q SELECT pg_catalog."lower"('A')
+Q SELECT pg_catalog . lower('A')

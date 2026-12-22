@@ -117,6 +117,7 @@ pub(crate) mod interval_arith;
 pub(crate) mod json_agg;
 pub(crate) mod lateral_bind;
 pub(crate) mod matview;
+pub(crate) mod pg_catalog_name;
 // MERGE の束縛（SQL-79・Issue #3352）。
 pub mod merge_bind;
 pub mod record_text;

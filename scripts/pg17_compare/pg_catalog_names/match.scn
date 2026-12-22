@@ -1,0 +1,39 @@
+# pg_catalog. で修飾した組み込みの関数名・型名（Issue #4526）。両側が一致する想定の形。
+Q CREATE TABLE pn (id int PRIMARY KEY, name text, n int)
+Q INSERT INTO pn VALUES (1, 'Ab', 2), (2, 'cD', 3)
+Q SELECT pg_catalog.lower('A')
+Q SELECT PG_CATALOG.UPPER('a')
+Q SELECT pg_catalog.substring('abc', 2)
+Q SELECT pg_catalog.current_schema()
+Q SELECT pg_catalog.lower(name), pg_catalog.abs(n) FROM pn ORDER BY id
+Q SELECT id FROM pn WHERE pg_catalog.lower(name) = 'ab'
+Q SELECT id FROM pn ORDER BY pg_catalog.lower(name) DESC
+Q SELECT pg_catalog.count(DISTINCT n), pg_catalog.sum(n) FILTER (WHERE id > 1) FROM pn
+Q SELECT pg_catalog.row_number() OVER (ORDER BY id) FROM pn ORDER BY id
+Q SELECT 1::pg_catalog.oid
+Q SELECT 'int4'::pg_catalog.regtype
+Q SELECT 'public'::pg_catalog.regnamespace
+Q SELECT 'int4in'::pg_catalog.regproc
+Q SELECT '1'::pg_catalog.int4
+Q SELECT CAST('1' AS pg_catalog.int8)
+Q SELECT 'abc'::pg_catalog.varchar(2)
+Q SELECT '1.25'::pg_catalog.numeric(10, 1)
+Q SELECT '{1,2}'::pg_catalog.int4[]
+Q SELECT '2020-01-01 00:00:00'::pg_catalog.timestamp
+Q SELECT 'a'::pg_catalog.int4
+# 組み込みに無い名前
+Q SELECT pg_catalog.nosuch(1)
+Q SELECT pg_catalog.coalesce(1)
+Q SELECT pg_catalog.greatest(1, 2)
+Q SELECT 'a'::pg_catalog.nosuch
+Q SELECT 1::pg_catalog.integer
+Q SELECT 1::pg_catalog.bigint
+Q SELECT 1::pg_catalog.boolean
+Q SELECT 1::pg_catalog.float
+Q SELECT 1::pg_catalog.decimal
+Q SELECT 1::pg_catalog.serial
+# 専用構文は修飾形では書けない
+Q SELECT pg_catalog.substring('abc' FROM 2)
+# 同名の利用者オブジェクトがあっても変わらない
+Q CREATE TYPE pnmood AS ENUM ('a')
+Q SELECT 'a'::pg_catalog.pnmood

@@ -877,9 +877,9 @@ fn cast_type_names_resolve_like_public() {
         rows(&core, &mut s, "SELECT 1::public.integer"),
         rows(&core, &mut s, "SELECT 1::integer")
     );
-    // 存在しない SCHEMA は `3F000`、組み込み SCHEMA・`pg_temp` は `0A000`。
+    // 存在しない SCHEMA は `3F000`、`pg_temp` は `0A000`。`pg_catalog.int4` は組み込み型で、値の変換の失敗。
     assert_eq!(code(&core, &mut s, "SELECT 'a'::z.mood"), "3F000");
-    assert_eq!(code(&core, &mut s, "SELECT 'a'::pg_catalog.int4"), "0A000");
+    assert_eq!(code(&core, &mut s, "SELECT 'a'::pg_catalog.int4"), "22P02");
     assert_eq!(code(&core, &mut s, "SELECT 'a'::pg_temp.mood"), "0A000");
     // DEFAULT・CHECK 内のキャストは public の型と同じ分類。
     for (sch, pubc) in [
