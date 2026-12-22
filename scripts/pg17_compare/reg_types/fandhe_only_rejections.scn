@@ -1,0 +1,21 @@
+# PG17 は受理（または別の SQLSTATE）で、本実装が 0A000 などで拒否する形（受け皿 #3562。差として記録する）。
+Q SELECT 'int4'::regtype + 1
+Q SELECT 'pg_temp'::regnamespace
+Q SELECT 'vector'::regtype
+Q SELECT 'int4'::pg_catalog.regtype
+Q SELECT to_regtype('int4')
+Q SELECT format_type(23, NULL)
+Q CREATE TABLE rg1 (id int PRIMARY KEY, c regtype)
+Q CREATE TABLE rg2 (id int PRIMARY KEY, i int)
+Q INSERT INTO rg2 VALUES (1, 23)
+Q SELECT i::regtype FROM rg2
+Q SELECT id FROM rg2 WHERE i::regtype = 'int4'::regtype
+Q SELECT 'abs'::regproc
+Q SELECT 'bit varying'::regtype::text
+Q SELECT 'int4'::regtype ORDER BY 1
+Q SELECT 'int4'::regtype UNION SELECT 'text'::regtype
+Q SELECT 'public'::regnamespace
+Q CREATE SCHEMA rgs
+Q SELECT 'rgs'::regnamespace
+Q CREATE TYPE rgmood AS ENUM ('a')
+Q SELECT 'rgmood'::regtype

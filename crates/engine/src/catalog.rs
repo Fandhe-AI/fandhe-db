@@ -4365,6 +4365,10 @@ const CREATE_ONLY_RESERVED_TYPE_NAMES: &[&str] = &[
     "bit",
     // Issue #4385。組み込みの `oid` 型の綴り。
     "oid",
+    // Issue #4386。OID 別名型の綴り。
+    "regtype",
+    "regproc",
+    "regnamespace",
     "varbit",
     // Issue #2014（TABLE-46）。`HALFVEC` は型名解決表の語（括弧付きでのみ列型になる）。
     "halfvec",
@@ -5030,6 +5034,8 @@ pub enum ColumnType {
     /// `oid`（符号なし 32 ビット。Issue #4385）。式・結果列の型としてだけ使い、表の列としては
     /// 永続化しない（DDL・`validate_column` が拒否し、行 codec は encode／decode ともエラー）。
     Oid,
+    /// `regtype`・`regproc`・`regnamespace`（Issue #4386）。`Oid` と同じく式・結果列専用で永続化しない。
+    Reg(crate::oid_value::RegKind),
     /// 可変長の同型スカラー配列列（`<スカラー型>[]`、TABLE-14・TASK-198、Issue #888）。
     /// 要素型・要素数上限は [`ArrayType`] が保持する。検索経路（KNN・hybrid・ANN・
     /// 二次索引・`EXPLAIN`）からは一貫して非対象として除外する（`VECTOR` 列との
@@ -5257,7 +5263,7 @@ impl ColumnType {
             ColumnType::Interval => 0,
             // `Bit` も PK／UNIQUE 非許可（Issue #2021。fail-closed）。
             ColumnType::Bit(_) => 0,
-            ColumnType::Oid => 0,
+            ColumnType::Oid | ColumnType::Reg(_) => 0,
             // `HalfVec` も PK／UNIQUE 非許可（Issue #2014。fail-closed）。
             ColumnType::HalfVec(_) => 0,
             // `Int8Vec` も PK／UNIQUE 非許可（Issue #2018。fail-closed）。
@@ -5309,7 +5315,7 @@ impl ColumnType {
             ColumnType::Interval => ("interval", "-".to_string()),
             ColumnType::Bit(n) => ("bit", n.to_string()),
             // 永続化しない型（`validate_column` が拒否し、decode はこのタグを受理しない）。
-            ColumnType::Oid => ("oid", "-".to_string()),
+            ColumnType::Oid | ColumnType::Reg(_) => ("oid", "-".to_string()),
             ColumnType::Array(array_ty) => ("array", array_ty.catalog_param()),
             ColumnType::Bytea => ("bytea", "-".to_string()),
             ColumnType::Json => ("json", "-".to_string()),
@@ -9918,6 +9924,7 @@ impl TableSchema {
             | ColumnType::Interval
             | ColumnType::Bit(_)
             | ColumnType::Oid
+            | ColumnType::Reg(_)
             | ColumnType::HalfVec(_)
             | ColumnType::Int8Vec(_)
             | ColumnType::SparseVec(_)
@@ -10184,7 +10191,7 @@ fn parse_numeric_param(param: &str) -> Result<(u8, u8)> {
 fn validate_column(column: &ColumnDef) -> Result<()> {
     validate_identifier(&column.name)?;
     // `oid` は式・結果列専用で、表の列としては永続化しない（Issue #4385）。
-    if matches!(column.ty, ColumnType::Oid) {
+    if matches!(column.ty, ColumnType::Oid | ColumnType::Reg(_)) {
         return Err(CatalogError::Invalid(format!(
             "column {:?} has an unsupported type oid",
             column.name
@@ -21503,6 +21510,33 @@ pub(super) fn drop_schema_enum_types_in_txn(
         oid_ddl::forget_dropped_in_txn(write_txn, oid_ledger::OidObjectKind::EnumType, ty)?;
     }
     Ok(())
+}
+
+/// SCHEMA `schema_id` に属する ENUM 型の内部キーを列挙する（読み取り専用）。
+/// 範囲は `#<id>.` の接頭辞だけ（テナント越境の行は範囲外）。
+/// 件数が `limit` を超えたら切り詰めず `None`（呼び出し元が拒否する）。
+pub(crate) fn list_enum_type_keys_in<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    schema_id: u64,
+    limit: usize,
+) -> Result<Option<Vec<String>>> {
+    use redb::ReadableTable;
+    let table = match src.open_table(ENUM_TYPES_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Some(Vec::new())),
+        Err(e) => return Err(e.into()),
+    };
+    let lo = format!("#{schema_id}.");
+    let hi = format!("#{schema_id}/");
+    let mut out = Vec::new();
+    for entry in table.range(lo.as_str()..hi.as_str())? {
+        let (k, _) = entry?;
+        if out.len() >= limit {
+            return Ok(None);
+        }
+        out.push(k.value().to_string());
+    }
+    Ok(Some(out))
 }
 
 /// ENUM 型 `key`（裸の名前または内部キー）が定義済みか（Issue #3288。search_path の未修飾 `DROP TYPE`

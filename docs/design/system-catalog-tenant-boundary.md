@@ -736,6 +736,14 @@ O7 の「P 群は段 1 の前に置く」は、2026-12-13 の U9 の決定で §
 
 | ID | 決定の要旨 | 記録先 |
 | -- | ---------- | ------ |
-| U6 | PostgreSQL 17 に合わせ、名前の解決は自テナントの可視集合に閉じる。binary 形式は初期は `0A000` | 本表（PG17 との差は #4386 の PR で [cast-conversion-rules.md](cast-conversion-rules.md) に書く） |
-| U7 のうち型 OID の整合 | 組み込み型の情報源を 1 つにし、`WireType` との一致を単体テストで固定する。ENUM・VECTOR 系の列の型と、`information_schema` の domain 型の型 OID は含まない（未決のまま） | 本表（型 OID の表は #4386 の PR で [wire-type-oid-mapping.md](wire-type-oid-mapping.md) に書く） |
+| U6 | PostgreSQL 17 に合わせ、名前の解決は自テナントの可視集合に閉じる。binary 形式は初期は `0A000` | [cast-conversion-rules.md](cast-conversion-rules.md)「Issue #4386 で確定した差分」 |
+| U7 のうち型 OID の整合 | 組み込み型の情報源を 1 つにし、`WireType` との一致を単体テストで固定する。ENUM・VECTOR 系の列の型と、`information_schema` の domain 型の型 OID は含まない（未決のまま） | [wire-type-oid-mapping.md](wire-type-oid-mapping.md)「Issue #4386 追記」 |
 | #4386 の前提 | `regtype`・`regproc`・`regnamespace` の入出力は、I2 と P1 の成立を待たずに提供する。カタログの relation の参照は I2 まで既定の拒否（`0A000`）のままで、テナント境界は緩めない。D2 のうち別名の型に関わる制約は I2 を待たず #4386 で満たす（永続して保存される式・本文と、書き込みを含む文での入出力は `0A000`。可視集合と解決の結果を保存せず、準備済み文は実行のたびに解決し直す）。#4387・#4388 の前提は変えない | D2・§5 |
+
+**実装記録（#4386）**:
+
+- 組み込みの固定行は PG17 実測で生成した（`information_schema` は 13283）。解決の読み取り元は文と同じ（明示 Tx の書き込み Tx または新しい読み取り Tx）。
+- 共有の `public` のオブジェクトとスキーマは OID を持たないため `0A000`。スキーマ自身の OID 払い出しの受け皿 Issue は無く、オーナー判断が要る。
+- Tx 内で未コミットの ENUM は、解決の読み取り元が書き込み Tx（`TxnReadSource::Writer`）のため、同一 Tx 内では見える。
+- 共有の `public` の ENUM は列挙せず、必要な名前だけを点引きする。件数の上限は自テナント分にだけかける（D1）。
+- D2 の実装: ルーチンの本体・`DO`・トリガの `WHEN`・CTAS の実行中は解決を無効にする（`RegBlock`）。関数と `WHEN` は定義時にも本体の字句で拒否する（`EXECUTE` の文字列と `DO` は実行時だけ）。

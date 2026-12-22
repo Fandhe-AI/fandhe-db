@@ -829,6 +829,7 @@ fn bind_filter_op(
                 | ColumnType::Interval
                 | ColumnType::Bit(_)
                 | ColumnType::Oid
+                | ColumnType::Reg(_)
                 | ColumnType::HalfVec(_)
                 | ColumnType::Int8Vec(_)
                 | ColumnType::SparseVec(_)

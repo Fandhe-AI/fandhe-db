@@ -41,6 +41,7 @@ pub mod batch_limits;
 pub mod batch_search;
 pub mod bit_string;
 pub mod buffer_pool;
+pub mod builtin_catalog;
 pub mod bytea;
 pub mod catalog;
 pub mod chunking;

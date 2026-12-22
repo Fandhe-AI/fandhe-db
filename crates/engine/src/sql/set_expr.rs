@@ -415,7 +415,7 @@ pub(crate) fn expr_value_to_column_value(
         },
         // `binary_quantize` の結果（Issue #2023）。列の宣言長との一致を行ごとに再検証する
         // （PostgreSQL の代入時の長さ不一致と同じ `22026`）。
-        ExprValue::Oid(_) => Err(internal()),
+        ExprValue::Oid(_) | ExprValue::Reg(..) => Err(internal()),
         ExprValue::Bit(b) => match target_ty {
             ColumnType::Bit(n) if b.bit_len() == *n => Ok(Value::Bit(b)),
             ColumnType::Bit(_) => Err(SqlSurfaceError::string_data_length_mismatch(

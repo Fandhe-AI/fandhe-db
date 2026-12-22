@@ -272,6 +272,7 @@ impl EngineCore {
         }
         validated?;
         check_result_shape(&body)?;
+        super::function_define::reject_reg_casts(body_source)?;
 
         let mut relations = checker.lookup.seen.borrow().clone();
         let mut functions: BTreeSet<String> = BTreeSet::new();

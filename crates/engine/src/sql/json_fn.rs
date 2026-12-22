@@ -171,7 +171,8 @@ fn bind_value_arg(
         | ExprType::Bytea
         | ExprType::Array
         | ExprType::Bit
-        | ExprType::Oid => {
+        | ExprType::Oid
+        | ExprType::Reg(_) => {
             return Err(SqlSurfaceError::FeatureNotSupported {
                 detail: "a value produced by CAST cannot be converted to json yet".to_string(),
             })

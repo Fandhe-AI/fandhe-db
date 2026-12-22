@@ -217,7 +217,7 @@ impl SearchPath {
 }
 
 /// 識別子の表示用引用。`^[a-z_][a-z0-9_]*$` に合い、かつ予約語でない名前だけ素のまま出す。
-fn quote_identifier(name: &str) -> String {
+pub(crate) fn quote_identifier(name: &str) -> String {
     let safe_chars = {
         let mut it = name.chars();
         it.next()

@@ -227,6 +227,7 @@ pub(crate) mod policy_eval;
 pub(crate) mod policy_expr;
 pub(crate) mod qualified_column;
 pub(crate) mod read_set;
+pub(crate) mod reg_resolve;
 pub(crate) mod regex_op;
 pub mod relation;
 pub(crate) mod relation_name;

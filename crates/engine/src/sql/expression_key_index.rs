@@ -406,6 +406,7 @@ impl ExpressionKeyIndex {
             | ExprType::Bytea
             | ExprType::Bit
             | ExprType::Oid
+            | ExprType::Reg(_)
             | ExprType::Array => return Err(ScalarIndexBuildError::Unbuildable),
         };
         let mut null_slots: Vec<u32> = Vec::new();

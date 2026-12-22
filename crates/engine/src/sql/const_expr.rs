@@ -649,7 +649,8 @@ fn typed_null(ty: ExprType) -> Result<Expr, SqlSurfaceError> {
         | ExprType::Bytea
         | ExprType::Array
         | ExprType::Bit
-        | ExprType::Oid => {
+        | ExprType::Oid
+        | ExprType::Reg(_) => {
             return Err(SqlSurfaceError::unsupported(
                 "a value produced by CAST is not allowed in a constant expression",
             ))
@@ -1070,11 +1071,13 @@ pub(crate) fn fold_const_literal(expr: &Expr) -> Result<InsertLiteral, SqlSurfac
             }
             numeric_literal_text(&d).map(InsertLiteral::Number)
         }
-        ExprValue::Uuid(_) | ExprValue::Bytes(_) | ExprValue::Bit(_) | ExprValue::Oid(_) => {
-            Err(SqlSurfaceError::unsupported(
-                "a value produced by CAST is not allowed in a constant expression",
-            ))
-        }
+        ExprValue::Uuid(_)
+        | ExprValue::Bytes(_)
+        | ExprValue::Bit(_)
+        | ExprValue::Oid(_)
+        | ExprValue::Reg(..) => Err(SqlSurfaceError::unsupported(
+            "a value produced by CAST is not allowed in a constant expression",
+        )),
     }
 }
 

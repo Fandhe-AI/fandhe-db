@@ -98,6 +98,9 @@ pub(crate) fn binary_param_for_wire_type(t: crate::result_encoder::WireType) -> 
         WireType::Bit
         // `oid` のバイナリ形式（`oidrecv`）は対象外（Issue #4385）。
         | WireType::Oid
+        | WireType::RegType
+        | WireType::RegProc
+        | WireType::RegNamespace
         | WireType::Date
         | WireType::Timestamp
         | WireType::Json

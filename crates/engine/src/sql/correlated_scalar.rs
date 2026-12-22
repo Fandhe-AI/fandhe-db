@@ -136,6 +136,7 @@ pub(crate) fn expr_type_for(ty: &ColumnType) -> Result<ExprType, SqlSurfaceError
         ColumnType::Bpchar(_)
         | ColumnType::Bit(_)
         | ColumnType::Oid
+        | ColumnType::Reg(_)
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)
