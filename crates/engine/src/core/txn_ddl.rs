@@ -616,7 +616,7 @@ pub(super) fn check_post_ddl_describe(
     // SCHEMA 配下へ表・型を作った Tx の Describe は、Execute と同じ判定を通す（拒否する形の列を公告しない）。
     if txn.has_ddl() && txn.ddl_schema_added_then_populated() {
         if is_copy {
-            check_post_ddl_copy(txn, copy_is_persistent(parsed))?;
+            check_post_ddl_copy(txn, CopyTarget::of_parsed(parsed))?;
         } else {
             check_post_ddl_statement(session, txn, parsed)?;
         }
@@ -1028,8 +1028,12 @@ pub(super) fn check_post_ddl_statement(
     // 組み合わせは早期拒否（SCHEMA の文言）へ倒す。
     // 名前解決側（`schema_added_path_src`・`renamed_acl_writer`）と同じ判定にそろえる（`RENAME TO` も除く）。
     let added_only = txn.ddl_schema_empty_changes_only();
-    // 一時表の経路（非永続の振り分け）は、`MERGE`・CTAS では受理しない（`UPDATE ... FROM`・`DELETE ... USING` の
-    // 一時表だけの形は Issue #3970 で受理）。包みを外す前に判別する（外した後は永続表の文と区別できない）。
+    // 一時コアだけで完結する文は DDL の状態に依らず受理する。以降の腕へ来る一時表の経路は UDF を呼ぶ文などで、
+    // 従来の条件で閉じる。
+    if super::temp_route::is_self_contained_temp(parsed, session) {
+        return Ok(());
+    }
+    // 包みを外す前に一時表の経路かを判別する（外した後は永続表の文と区別できない）。
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
     // 一時カタログ・`search_path` の振り分けの包みは中身で判定する（包んだままだと許可対象の文も拒否される）。
     let parsed = parsed.peel_session_route();
@@ -1337,7 +1341,7 @@ pub(super) fn check_post_ddl_statement(
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
 pub(super) fn check_post_ddl_copy(
     txn: &SessionTransaction<'_>,
-    is_persistent: bool,
+    target: CopyTarget,
 ) -> Result<(), SqlSurfaceError> {
     if !txn.has_ddl() {
         return Ok(());
@@ -1345,11 +1349,11 @@ pub(super) fn check_post_ddl_copy(
     if !guarded_marks_all_wired(txn) {
         return Err(after_guarded_ddl_unsupported());
     }
-    // 印が結線単位の和に収まるときだけ受理する。権限系・トリガを含む和は永続の `COPY`（両方向）に限る。
+    // 印が結線単位の和に収まるときだけ受理する。権限系・トリガを含む和は、宛先を判別できない `COPY` を閉じる。
     if txn.has_guarded_ddl()
         && !txn
             .guarded_wiring()
-            .is_some_and(|w| !w.copy_persistent_only() || is_persistent)
+            .is_some_and(|w| !w.copy_persistent_only() || target != CopyTarget::Unknown)
     {
         return Err(after_guarded_ddl_unsupported());
     }
@@ -1362,10 +1366,42 @@ pub(super) fn check_post_ddl_copy(
     Ok(())
 }
 
-/// `parsed` が一時表の経路でない `COPY`（方向は問わない）か。`COPY` 以外と一時表の経路の包みは偽。
-pub(super) fn copy_is_persistent(parsed: &ParsedSql) -> bool {
-    !matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent())
-        && matches!(parsed.peel_session_route(), ParsedSql::Copy(_))
+/// DDL 済みの Tx の `COPY` の宛先の分類（[`check_post_ddl_copy`] の入力）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopyTarget {
+    /// 一時表を参照しない。
+    Persistent,
+    /// 一時表を参照し、UDF を呼ばない（混在は `begin_copy_temp` が `0A000` にする）。
+    Temp,
+    /// 判別できない（字句解析に失敗、または一時表の `COPY` が UDF を呼びうる）。
+    Unknown,
+}
+
+impl CopyTarget {
+    /// 簡易クエリの SQL を字句列だけで分類する（カタログは読まない）。
+    pub(super) fn of_sql(sql: &str, session: &SessionState) -> Self {
+        let Ok(tokens) = crate::sql::lexer::tokenize_marked(sql) else {
+            return Self::Unknown;
+        };
+        if !crate::sql::temp_catalog::tokens_reference_temp(&tokens, session.temp_tables()) {
+            Self::Persistent
+        } else if super::temp_route::CalledNames::of(&tokens).may_call_udf(session.udfs()) {
+            Self::Unknown
+        } else {
+            Self::Temp
+        }
+    }
+
+    /// 拡張クエリの portal の文の分類。一時表の `COPY` は Parse が拒否するため、永続でない形は閉じる側に置く。
+    pub(super) fn of_parsed(parsed: &ParsedSql) -> Self {
+        let persistent = !matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent())
+            && matches!(parsed.peel_session_route(), ParsedSql::Copy(_));
+        if persistent {
+            Self::Persistent
+        } else {
+            Self::Unknown
+        }
+    }
 }
 
 /// ACL を write txn で引く結線済みの印（`RENAME TO`・`RENAME COLUMN`・`DROP COLUMN`・作り直し）のどれかが立っているか。
@@ -1430,6 +1466,21 @@ pub(super) fn acl_source_for_wired_txn<'t>(
     } else {
         None
     }
+}
+
+/// 関数 EXECUTE の拒否集合の読み取り元。DDL 済みの Tx では必ず write txn から引き、確定済みの ACL へ落とさない
+/// （同じ Tx の `REVOKE EXECUTE`・`DROP FUNCTION` の後に古い ACL で通さない）。`None` は DDL を積んでいない Tx。
+pub(super) fn function_acl_source_for_txn<'t>(
+    txn: &'t SessionTransaction<'_>,
+) -> Option<crate::sql::privilege_gate::read::AclSource<'t>> {
+    acl_source_for_txn(txn).or_else(|| {
+        // 関数 DDL だけの Tx は関係の DDL の印を持たないため、別に引く。
+        (txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
+            && txn.has_function_ddl())
+        .then(|| txn.write_txn())
+        .flatten()
+        .map(crate::sql::privilege_gate::read::AclSource::Writer)
+    })
 }
 
 /// 簡易クエリ・`COPY`・拡張クエリ（Parse・Describe(S)・Bind・Execute 前の再検査・USAGE の再検査・同一性の照会）の、DDL 済みの Tx の
@@ -1711,7 +1762,7 @@ pub(super) fn check_prepared_portal_after_ddl(
     prepared: Option<&super::PreparedSql>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
-    check_prepared_portal_after_ddl_inner(txn, prepared, parsed)?;
+    check_prepared_portal_after_ddl_inner(session, txn, prepared, parsed)?;
     check_simple_query_only_after_ddl(session, txn, parsed)
 }
 
@@ -1728,17 +1779,18 @@ fn uses_sequence_function(tokens: &[crate::sql::lexer::Token]) -> bool {
 
 /// [`check_prepared_portal_after_ddl`] の版・ACL・SCHEMA 配下の関係の判定本体。
 fn check_prepared_portal_after_ddl_inner(
+    session: &SessionState,
     txn: &SessionTransaction<'_>,
     prepared: Option<&super::PreparedSql>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
-    // Issue #3970: 一時表だけの `UPDATE ... FROM`・`DELETE ... USING` は一時コアが一時 DB だけを読むため、
-    // 版の食い違い（一時表の経路は版を刻まない）とはみなさない。許可リストの判定は Execute 本体にも残る。
+    // 一時コアだけで完結する文は、版の食い違い（一時表の経路は版を刻まない）とはみなさない。
+    // 後続文ゲートの判定は Execute 本体にも残る。
     let stale = match prepared {
         Some(p) => {
             p.catalog_view != txn.catalog_view()
                 && !(matches!(p.route, super::temp_route::PreparedRoute::Temp(_))
-                    && is_temp_joined_dml(parsed))
+                    && super::temp_route::is_self_contained_temp(parsed, session))
         }
         None => txn.has_ddl(),
     };
@@ -1770,7 +1822,8 @@ fn check_prepared_portal_after_ddl_inner(
                     .is_some_and(|p| !matches!(p.route, super::temp_route::PreparedRoute::Plain))
             {
                 // 一時表の経路の文は版を刻まない（版は常に `None`）ため、DDL 済みの Tx では再 Bind しても
-                // 版が一致しない。一時表の文が永続表も参照しうるので受理せず拒否する（fail-closed。未対応で受け皿は #4341。経緯は `docs/design/explicit-transaction.md` の「#3817 の実装記録」）。
+                // 版が一致しない。一時コアだけで完結しない文（UDF を呼ぶ形など）は受理せず拒否する
+                // （fail-closed。受け皿は #3533）。
                 SqlSurfaceError::transaction_feature_not_supported(
                     "statements using temporary tables are not supported after DDL inside a transaction block yet",
                 )
@@ -1784,15 +1837,6 @@ fn check_prepared_portal_after_ddl_inner(
             },
         ),
     }
-}
-
-/// 非永続の振り分けで包まれた `UPDATE ... FROM`・`DELETE ... USING` か（Issue #3970。版ゲートの除外対象）。
-fn is_temp_joined_dml(parsed: &ParsedSql) -> bool {
-    matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent())
-        && matches!(
-            parsed.peel_session_route(),
-            ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_)
-        )
 }
 
 /// `ALTER TABLE` が列を DROP するアクションを含むか（単独・複数アクション。Issue #4208）。
@@ -3295,19 +3339,46 @@ mod wired_predicate_tests {
                 let ctx = format!("dirty={dirty} {kinds:?}");
                 // 結線済みの種別だけで、関係の DDL との同居（`dirty`）を許す混在はすべて開く。
                 assert_eq!(guarded_follower_forms_open(&txn), wired, "{ctx}");
-                for persistent in [false, true] {
+                use super::CopyTarget;
+                for target in [
+                    CopyTarget::Persistent,
+                    CopyTarget::Temp,
+                    CopyTarget::Unknown,
+                ] {
                     if wired {
-                        let want =
-                            !(acl || has(GuardedKind::Trigger) || has(GuardedKind::Function))
-                                || persistent;
-                        let got = txn
-                            .guarded_wiring()
-                            .is_some_and(|w| !w.copy_persistent_only() || persistent);
-                        assert_eq!(got, want, "{ctx} persistent={persistent}");
+                        let restricted =
+                            acl || has(GuardedKind::Trigger) || has(GuardedKind::Function);
+                        // 名前が消える DDL（`dirty` は該当しない）を伴わないので、guarded の条件だけで決まる。
+                        let want = !(restricted && target == CopyTarget::Unknown);
+                        let got = super::check_post_ddl_copy(&txn, target).is_ok();
+                        assert_eq!(got, want, "{ctx} {target:?}");
                     }
                 }
             }
         }
+    }
+
+    /// 名前が消える DDL と guarded を混ぜた Tx（結線の無い状態）でも、関数 EXECUTE の拒否集合は write txn から引く。
+    #[test]
+    fn function_acl_source_stays_on_the_write_txn_for_mixed_ddl() {
+        use super::function_acl_source_for_txn;
+        let path = unique_db_path("wired-fn-acl");
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path).expect("open storage");
+        let mut txn = SessionTransaction::new(TransactionLimits::default());
+        txn.begin(&storage, &SessionState::default()).unwrap();
+        assert!(function_acl_source_for_txn(&txn).is_none());
+        let ctx = crate::policy::PolicyContext::with_visibilities(
+            "alice",
+            [crate::storage::Visibility::Public],
+        )
+        .unwrap();
+        txn.ensure_writer(&ctx).unwrap();
+        txn.mark_ddl_started();
+        txn.mark_ddl_done(true, Vec::new());
+        txn.mark_ddl_guarded(GuardedKind::Privilege);
+        assert!(txn.guarded_wiring().is_none());
+        assert!(function_acl_source_for_txn(&txn).is_some());
     }
 
     /// CTAS・SEQUENCE 関数の状態述語（許可リストと本体の腕が共有）は、名前が消える DDL を積んだ Tx で閉じる。

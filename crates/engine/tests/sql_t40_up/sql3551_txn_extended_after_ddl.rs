@@ -978,13 +978,10 @@ fn extended_statements_reading_a_dropped_table_fail_with_42p01() {
     }
 }
 
-/// 一時表の経路の準備済み文は版を刻まないため、DDL 済みの Tx の Execute は再 Bind しても拒否される。
-/// 一時表の文が永続表も参照しうるので受理せず拒否したまま（fail-closed）。文言は実態（再 Bind では直らない）に合わせる。
-/// 未対応（受け皿 #4341。記録は Issue #3817。wire から到達する）。代替は簡易クエリで、同じ文が DDL 済みの Tx でも通ることを末尾で固定する。
+/// 一時表の経路の準備済み文は版を刻まないが、一時コアだけで完結する文は DDL 済みの Tx の Execute でも受理する
+/// （Issue #4341）。簡易クエリと同じ結果になる。
 #[test]
-// tracked: #4341
-// 経緯: 「#3817 の実装記録」の (1)（#4328 で未対応へ改めた）
-fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
+fn temp_table_route_statement_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql3551-temp-route");
     let mut session = session_for("alice");
     core.execute_sql_in_session(
@@ -998,17 +995,8 @@ fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
     simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
     let prepared = parse(&core, &session, &txn, "SELECT k FROM tt").expect("parse");
     let portal = bind(&core, &session, &txn, &prepared, &[]).expect("bind");
-    let err = execute(&core, "alice", &mut session, &mut txn, &portal).expect_err("rejected");
-    assert_eq!(err.wire_code(), "0A000");
-    let message = err.to_string();
-    assert!(message.contains("temporary tables"), "{message}");
-    assert!(!message.contains("bind it again"), "{message}");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
-    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
-    // 代替: 簡易クエリなら同じ文が DDL 済みの Tx でも通る。
-    let mut txn = core.new_session_transaction();
-    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
-    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    let out = execute(&core, "alice", &mut session, &mut txn, &portal).expect("accepted");
+    assert_eq!(rows(out), 0);
     assert_eq!(
         rows(simple_ok(
             &core,
