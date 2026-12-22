@@ -9,11 +9,6 @@ const FIXED: &str = "this statement is not supported after privilege, policy, ro
 const GRANT: &str = "GRANT SELECT ON t TO rc";
 const REVOKE: &str = "REVOKE SELECT ON t FROM rb";
 
-fn assert_fixed(r: &str, what: &str) {
-    assert!(r.starts_with("0A000") && r.contains(FIXED), "{what}: {r}");
-    assert!(!r.contains("s.t") && !r.contains("rb"), "{what}: {r}");
-}
-
 /// 書き込み系は受理する（Issue #4152）。所有者相当の主体で、許可リストだけを観測する。
 // intentional: docs/design/rejection-pin-annotation.md
 #[test]
@@ -221,18 +216,15 @@ fn function_execute_follows_the_write_txn() {
     }
 }
 
-/// 一時表を参照する `COPY` は、権限の DDL の後は受理しない（#3533 の残件）。
-// tracked: #4341
+/// 一時表を参照する `COPY` は、権限の DDL の後も受理する（Issue #4341）。
 #[test]
-fn temp_table_copy_stays_closed() {
+fn temp_table_copy_is_accepted() {
     let (core, _g) = world("sql4151-temp", false);
     let mut a = owner(0);
     run(&core, "alice", &mut a, "CREATE TEMP TABLE tmp (a TEXT)");
     let mut txn = core.new_session_transaction();
     step_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
     step_ok(&core, "alice", &mut a, &mut txn, GRANT);
-    assert_fixed(
-        &step(&core, "alice", &mut a, &mut txn, "COPY tmp TO STDOUT"),
-        "temp copy",
-    );
+    let r = step(&core, "alice", &mut a, &mut txn, "COPY tmp TO STDOUT");
+    assert_eq!(r, "copy-to ok");
 }

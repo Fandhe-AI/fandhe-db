@@ -195,3 +195,10 @@ PG17 との差は意図的ではなく判断待ち。受け皿は #3562。U7 で
 - 結果のバイナリ形式（`oidsend`）と、Parse での OID 26 の宣言（`oidrecv`・宣言型なし）は `0A000`（fail-closed）。受け皿は #3562（P3）。固定テストは `tracked: #3562` つき
 - HTTP 面の `columns[].type` は `oid`、セルは JSON number（符号なし 32 ビットは安全整数に収まる）
 - 固定テスト: `crates/wire-server/tests/wire_proto/wire_oid_type.rs`。PG17 との照合は `scripts/pg17_compare/oid_type/describe.scn`（一致）
+
+## Issue #4386 追記（`regtype`・`regproc`・`regnamespace` の型 OID）
+
+- 型 OID は 2206・24・4089、typlen 4、typmod -1。text は解決後の名前、HTTP 面の `columns[].type` は型名・セルは JSON 文字列。
+- 結果のバイナリ形式と Parse での宣言 OID は `0A000`（受け皿 #3562）。Describe は型だけを公告し、カタログを読まない。
+- 組み込み型の情報源は `engine::builtin_catalog` の 1 つで、`WireType` との双方向一致を単体テストで固定した。
+- 固定テスト: `crates/wire-server/tests/wire_proto/wire_reg_types.rs`

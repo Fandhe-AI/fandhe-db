@@ -458,7 +458,11 @@ pub(super) fn own(v: ExprValue<'_>) -> Result<ExprValue<'static>, SqlSurfaceErro
         ExprValue::Uuid(u) => ExprValue::Uuid(u),
         ExprValue::Bytes(b) => ExprValue::Bytes(Cow::Owned(b.into_owned())),
         ExprValue::Null => ExprValue::Null,
-        ExprValue::Vector(_) | ExprValue::Bit(_) | ExprValue::Oid(_) | ExprValue::Array(_) => {
+        ExprValue::Vector(_)
+        | ExprValue::Bit(_)
+        | ExprValue::Oid(_)
+        | ExprValue::Reg(..)
+        | ExprValue::Array(_) => {
             return Err(SqlSurfaceError::Internal {
                 detail: "array element evaluated to a type that cannot be stored".to_string(),
             })

@@ -364,7 +364,7 @@ fn triggers_cannot_survive_a_public_recreate() {
         &["DROP TABLE s.st"],
         &["CREATE TABLE s.st (id INTEGER PRIMARY KEY)"],
     );
-    assert!(r[0].starts_with("0A000"), "{r:?}");
+    assert_eq!(r, ["ok CreateTable"]);
 }
 
 /// 種類の違う取り直しの後も読み取りを受理する（Issue #4335）。

@@ -145,6 +145,9 @@ const CREATE_TABLE_COLUMN_TYPE_KEYWORDS: &[&str] = &[
     "INTERVAL",
     "BIT",
     "OID",
+    "REGTYPE",
+    "REGPROC",
+    "REGNAMESPACE",
     "VARBIT",
     "BYTEA",
     "JSON",
@@ -1236,6 +1239,9 @@ pub enum SqlSurfaceError {
     /// `DROP ROLE` の対象に依存オブジェクト（ACL 等）が残っている（SQL-39・ERR-6、Issue #1962）。
     /// `2BP01`。依存元は文言に含めない（security.md P0）。
     RoleHasDependents { name: String },
+    /// `DROP ROLE` の対象が実行中のセッションの現在ロール・セッションロール（SQL-39）。`55006`。
+    /// `detail` は固定文言で、名前を運ばない。
+    RoleInUse { detail: &'static str },
     /// 予約名（`pg_` 接頭辞・`public`・`none`）のロール名の指定（SQL-39、Issue #1962）。`42939`。
     ReservedRoleName { name: String },
     /// `GENERATED ALWAYS AS IDENTITY` 列への明示値の書き込み（INSERT／UPDATE。TABLE-24・ERR-6、
@@ -2207,6 +2213,7 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::DuplicateRole { .. } => ErrorClass::DuplicateObject,
             SqlSurfaceError::UndefinedRole { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::RoleHasDependents { .. } => ErrorClass::DependentObjectsStillExist,
+            SqlSurfaceError::RoleInUse { .. } => ErrorClass::ObjectInUse,
             SqlSurfaceError::GeneratedAlways { .. } => ErrorClass::GeneratedAlways,
             SqlSurfaceError::DuplicateObject { .. } => ErrorClass::DuplicateObject,
             SqlSurfaceError::DuplicateType { .. } => ErrorClass::DuplicateObject,
@@ -2503,6 +2510,7 @@ impl std::fmt::Display for SqlSurfaceError {
             SqlSurfaceError::UndefinedRole { name } => {
                 write!(f, "role \"{name}\" does not exist")
             }
+            SqlSurfaceError::RoleInUse { detail } => f.write_str(detail),
             SqlSurfaceError::RoleHasDependents { name } => {
                 write!(
                     f,
@@ -21144,6 +21152,12 @@ pub(crate) fn is_create_materialized_view_statement(tokens: &[Token]) -> bool {
     ident_at(0, "CREATE") && ident_at(1, "MATERIALIZED")
 }
 
+/// 先頭 4 トークンが `CREATE OR REPLACE VIEW` か（[`is_create_materialized_view_statement`] と同じ流儀）。
+pub(crate) fn is_create_or_replace_view_statement(tokens: &[Token]) -> bool {
+    let ident_at = |i: usize, word: &str| matches!(tokens.get(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(word));
+    ident_at(0, "CREATE") && ident_at(1, "OR") && ident_at(2, "REPLACE") && ident_at(3, "VIEW")
+}
+
 /// 末尾の `WITH [NO] DATA` を剥がし、残りの本文トークン列と `WITH DATA` の有無を返す
 /// （末尾の `;` は先に取り除く）。`WITH` を伴わない `DATA`／`NO DATA` は剥がさない
 /// （本文側が `42601` で拒否する）。
@@ -36195,7 +36209,7 @@ mod tests {
             assert!(is_column_type_keyword(kw), "{kw}");
             assert!(is_column_type_keyword(&kw.to_ascii_lowercase()), "{kw}");
         }
-        assert_eq!(CREATE_TABLE_COLUMN_TYPE_KEYWORDS.len(), 43);
+        assert_eq!(CREATE_TABLE_COLUMN_TYPE_KEYWORDS.len(), 46);
         for ok in ["Int4", "iNt8", "float4", "FLOAT8", "int", "int2", "varchar"] {
             assert!(is_column_type_keyword(ok), "{ok}");
         }

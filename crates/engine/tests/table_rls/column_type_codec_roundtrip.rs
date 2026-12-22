@@ -77,6 +77,7 @@ fn type_label(ty: &ColumnType) -> &'static str {
         ColumnType::Numeric { .. } => "numeric",
         ColumnType::Uuid => "uuid",
         ColumnType::Oid => "oid",
+        ColumnType::Reg(_) => "reg",
     }
 }
 
@@ -136,6 +137,7 @@ fn all_type_labels() -> BTreeSet<&'static str> {
         "numeric",
         "uuid",
         "oid",
+        "reg",
     ])
 }
 
@@ -298,6 +300,10 @@ fn all_column_type_variants_are_covered_by_case_table() {
     covered.insert(type_label(&ColumnType::SparseVec(4)));
     // oid は式・結果列専用で行に保存しない（デコードは拒否。`sql_oid_type` が担う）。
     covered.insert(type_label(&ColumnType::Oid));
+    // OID 別名型も同じ（`sql_reg_types` が担う）。
+    covered.insert(type_label(&ColumnType::Reg(
+        engine::oid_value::RegKind::Type,
+    )));
     assert_eq!(
         covered,
         all_type_labels(),

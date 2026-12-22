@@ -106,12 +106,12 @@ pub(crate) const CLOSED: &[Mix] = &[
     Mix {
         name: "privilege-and-drop-schema",
         pre: &["CREATE SCHEMA gone"],
-        ddls: &[REVOKE_T, "DROP SCHEMA gone"],
+        ddls: &[REVOKE_T, "DROP SCHEMA gone CASCADE"],
     },
     Mix {
         name: "usage-and-drop-schema",
         pre: &["CREATE SCHEMA gone"],
-        ddls: &[USAGE, "DROP SCHEMA gone"],
+        ddls: &[USAGE, "DROP SCHEMA gone CASCADE"],
     },
     Mix {
         name: "privilege-and-rename-schema",
@@ -155,7 +155,7 @@ fn accepted_mixtures_match_the_oracle() {
     assert!(observed_denied > 0, "no denied cell observed");
 }
 
-// tracked: #4338
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_mixtures_keep_the_fixed_rejection_without_names() {

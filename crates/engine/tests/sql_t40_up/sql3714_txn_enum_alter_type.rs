@@ -764,11 +764,10 @@ fn revoke_usage_then_add_column_with_the_schema_type_matches_autocommit() {
     }
 }
 
-/// 同じ Tx で SCHEMA を作ってから型・表を作った後の、未修飾の型名の `ALTER TABLE` は固定文言の `0A000` で閉じる
-/// （SCHEMA を足した Tx の後続文の範囲。確定済みの `public` の同名の型へは解決されず、列も足されない）。
-// tracked: #4339
+/// 同じ Tx で SCHEMA を作ってから型・表を作った後の、未修飾の型名の `ALTER TABLE` は同じ Tx の型を引く
+/// （確定済みの `public` の同名の型へは解決されない）。
 #[test]
-fn unqualified_type_name_after_creating_the_schema_in_the_txn_is_closed() {
+fn unqualified_type_name_after_creating_the_schema_in_the_txn_resolves_to_it() {
     let pre = [
         "CREATE TYPE public.mood AS ENUM ('p')",
         "SET search_path TO s, public",
@@ -778,13 +777,20 @@ fn unqualified_type_name_after_creating_the_schema_in_the_txn_is_closed() {
         "CREATE TYPE s.mood AS ENUM ('a')",
         "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body INT)",
     ];
-    for stmt in [
+    check(
+        "unq-created-add",
+        &pre,
+        &ddls,
         "ALTER TABLE s.t ADD COLUMN m mood",
+        "ok",
+    );
+    check(
+        "unq-created-alter",
+        &pre,
+        &ddls,
         "ALTER TABLE s.t ALTER COLUMN body TYPE mood",
-    ] {
-        let (got, _oracle) = tx_vs_oracle("unq-closed", &pre, &ddls, stmt);
-        assert_eq!(got, "0A000", "{stmt}");
-    }
+        "42804",
+    );
 }
 
 /// 確定済みの SCHEMA に同じ Tx で型を作った場合、`search_path` で解決する未修飾の型名は同じ Tx の型を引く。

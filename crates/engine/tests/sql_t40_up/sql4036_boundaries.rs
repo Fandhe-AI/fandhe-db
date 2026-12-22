@@ -123,8 +123,8 @@ fn forms_that_stay_closed_are_rejected_with_the_fixed_message() {
         assert!(o[0].ends_with("[Failed]"), "{stmt}: {o:?}");
         assert!(o[2].starts_with("42P01"), "{stmt}: {o:?}");
     }
-    // SCHEMA を削除・改名した Tx は従来どおり固定文言で閉じる。
-    for stmt in [CTE, "SELECT setval('q', 42)", CTAS] {
+    // SCHEMA を削除・改名した Tx のデータ変更 CTE と SEQUENCE の関数は固定文言で閉じる（CTAS は受理する）。
+    for stmt in [CTE, "SELECT setval('q', 42)"] {
         let (core, _g) = base_world("sql4036-reshaped", true);
         auto(&core, "alice", "CREATE SEQUENCE q");
         let mut session = session_for("alice");

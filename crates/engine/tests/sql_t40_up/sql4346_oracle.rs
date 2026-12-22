@@ -123,7 +123,7 @@ fn joined_forms_match_the_oracle_for_every_accepted_state() {
 }
 
 /// `removed`・SCHEMA の改名／削除との混在は、結合形も固定文言の `0A000`（名前なし）のまま。
-// tracked: #4338
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_mixtures_keep_joined_forms_rejected_without_names() {

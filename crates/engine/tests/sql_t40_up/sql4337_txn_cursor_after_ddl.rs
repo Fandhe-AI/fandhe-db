@@ -318,7 +318,7 @@ fn rollback_to_after_ddl_over_declared_cursor_is_closed_and_missing_name_is_3400
     );
 }
 
-// tracked: #3533, #3534, #4339
+// tracked: #3533, #3534
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_stay_fixed_message_0a000() {
@@ -339,7 +339,7 @@ fn closed_forms_stay_fixed_message_0a000() {
             &["ALTER TABLE t DROP CONSTRAINT t_ck"],
             "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t",
         ),
-        // tracked: #4339
+        // tracked: #3533
         (
             &["CREATE SCHEMA s1"],
             "DECLARE c CURSOR FOR SELECT id FROM t",

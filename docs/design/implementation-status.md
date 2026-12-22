@@ -4526,6 +4526,44 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 決定（オーナー、2026-12-22）: #4502 で採るとしたプロセス全体の合計の上限は、#4535 の実測を受けて入れない。定常の合計の概算は既定の 64 接続で約 1.25 GiB、ハード上限の 256 接続で約 5 GiB。接続単位の上限か `--max-connections` のハード上限を引き上げるときに再び検討する。
 - 記録先: `sql-cursor-with-hold.md`（D5・「決定」節の「合計の上限の再判断」・「実装記録（#4536）」）。
 
+## Issue #4338: Tx 内の SCHEMA 配下の DROP・改名・SET SCHEMA の後の後続文を受理（SQL-80・TABLE-27 のポインタ。親 #3533）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- SCHEMA 配下の `DROP`・改名・`SET SCHEMA` と、中身の無い SCHEMA の `DROP SCHEMA` の後の後続文を受理する。
+- 消した名前の取り直し・`RENAME COLUMN` の SCHEMA 配下の形と、空の `DROP SCHEMA` の後の一部の文は `0A000` のまま（#3533）。
+- 詳細: `explicit-transaction.md`「#4338 の実装記録」。
+
+## Issue #4339（Tx 内の SCHEMA 配下の OR REPLACE VIEW と、SCHEMA の DDL の後の CTAS・ALTER TABLE）
+
+- SCHEMA 配下の `CREATE OR REPLACE VIEW` と、結線済みの改名の後の `OR REPLACE VIEW` を受理する。
+- SCHEMA の DDL（追加・削除・改名・要素つき作成）の後の `ALTER TABLE ... ADD COLUMN`・`ALTER COLUMN TYPE` と、SCHEMA 配下の `OR REPLACE VIEW` を受理する。
+- SCHEMA の改名・要素つき作成・`CASCADE` 削除の後の CTAS を、共有 write txn で解決して受理する。
+- 残る拒否は固定文言の `0A000`（#3533・#4335 と意図的な拒否）。PostgreSQL 17 の実機照合は未実施。
+- 詳細: `explicit-transaction.md`「#4339 の実装記録」。
+
+## Issue #4341: DDL 済みの Tx の一時表だけの文と、権限 DDL の後の一時表の COPY を受理（SQL-80・SQL-53・SQL-40 のポインタ。親 #3533）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- `removed`・SCHEMA・guarded の Tx で、UDF を呼ばない一時表だけの文を受理する。権限系の DDL の後の一時表の `COPY` も受理する。
+- DDL 済みの Tx の関数 EXECUTE の拒否集合は、必ず共有 write txn から引く。
+- 残る拒否は固定文言の `0A000`（#3533 と意図的な拒否）。PostgreSQL 17 の実機照合は未実施。
+- 詳細: `explicit-transaction.md`「#4341 の実装記録」。
+
+## Issue #4386: `regtype`・`regproc`・`regnamespace` の入出力（SQL-47 のポインタ。親 #3344 の 3-2）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: `RegKind`・各 enum の `Reg` variant・`builtin_catalog`（PG17 実測の固定行）・`sql/reg_resolve.rs`・`core/reg_scope.rs`（最上位の FROM なし SELECT だけでスコープを張る）・規則表の 22×22 化・`WireType` の 3 型。
+- 決定（オーナー、2026-12-22）: I2・P1 を待たずに提供する。U6 と、U7 のうち型 OID の整合は推奨どおり確定（`system-catalog-tenant-boundary.md` §9）。カタログの参照は既定の拒否のまま。PG17 との差は `cast-conversion-rules.md`「Issue #4386 で確定した差分」に記録。
+- テスト: `sql_reg_types.rs`・`wire_reg_types.rs`・`builtin_catalog` と `reg_resolve` の単体テスト。拒否の固定は `tracked: #3562`（一時スキーマは #3346）。
+- 対象外: 修飾型名（`pg_catalog.regtype`）・カタログ relation・`to_regtype`・`format_type`・FROM つき・UDF 名の regproc・binary 形式・宣言 OID（#3562）、一時スキーマ OID（#3346）、regclass（#4387）、regrole・regprocedure（#4388）。スキーマ自身の OID 払い出しは受け皿なし（要オーナー判断）。
+
+## Issue #4537（現在ロール・セッションロールの DROP ROLE を 55006 で拒否。SQL-39・RLS-12 のポインタ。親 #3534）
+
+- 実行中のセッションの現在ロール・セッションロールの `DROP ROLE`／`DROP USER` を `55006` で拒否し、何も削除しない。
+- 依存のある名前と不在の名前が混ざる `DROP ROLE` は `42704` になる（従来は `2BP01`）。
+- `ErrorClass::ObjectInUse`・`SqlSurfaceError::RoleInUse` を追加（BREAKING CHANGE）。依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 詳細と PostgreSQL 17 の実測: `role-privilege-model.md` §22。
+
 ## Issue #4335: DDL 済みの Tx の `removed` の残形の後の参照を受理（SQL-80・SQL-52・TABLE-41 のポインタ。親 #3533）
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。

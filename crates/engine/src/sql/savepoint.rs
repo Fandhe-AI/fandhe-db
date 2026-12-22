@@ -55,8 +55,8 @@ pub(crate) struct WriteMarks {
     pub(crate) ddl_guarded: crate::sql::transaction::GuardedMarks,
     /// 表・索引の DDL を積んだ印（Issue #3316）。
     pub(crate) ddl_relations: bool,
-    /// SCHEMA 配下の表を DROP した印（Issue #3746。`ROLLBACK TO` で戻す）。
-    pub(crate) ddl_schema_relations_dropped: bool,
+    /// SCHEMA 配下の関係の名前を消した・変えた印（`ROLLBACK TO` で戻す）。
+    pub(crate) ddl_schema_relation_names_changed: bool,
     /// commit 後に採番器から捨てる SEQUENCE の列の長さ（追記専用の列なので長さが水位になる）。
     pub(crate) ddl_evict_len: usize,
     /// COMMIT 後に実体化ジョブへ積む matview の保留列の長さ（同上。Issue #3945）。

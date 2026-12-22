@@ -59,6 +59,8 @@ pub enum CastSrc {
     Array(ArrayElemType),
     /// `oid`（Issue #4385）。
     Oid,
+    /// OID 別名型（Issue #4386）。
+    Reg(crate::oid_value::RegKind),
 }
 
 /// 変換先の型。型修飾子は値の変換（丸め・切り詰め・空白埋め）を伴うため記述子へ含める。
@@ -91,6 +93,8 @@ pub enum CastDst {
     Array(ArrayElemType),
     /// `oid`（Issue #4385）。
     Oid,
+    /// OID 別名型（Issue #4386）。
+    Reg(crate::oid_value::RegKind),
 }
 
 impl CastSrc {
@@ -216,6 +220,7 @@ impl CastFn {
                 | (S::Oid, D::Oid)
                 | (S::Bytea, D::Bytea)
         ) || matches!((self.from, self.to), (S::Array(a), D::Array(b)) if a == b)
+            || matches!((self.from, self.to), (S::Reg(a), D::Reg(b)) if a == b)
     }
 }
 
@@ -919,6 +924,9 @@ fn render_to_text<'a>(from: CastSrc, v: ExprValue<'a>) -> Result<Cow<'a, str>, S
         (CastSrc::Json, ExprValue::JsonText(t)) | (CastSrc::Jsonb, ExprValue::Json(t)) => Ok(t),
         (CastSrc::Uuid, ExprValue::Uuid(u)) => Ok(Cow::Owned(u.to_string())),
         (CastSrc::Oid, ExprValue::Oid(v)) => Ok(Cow::Owned(crate::oid_value::format_oid(v))),
+        (CastSrc::Reg(_), ExprValue::Reg(k, v)) => {
+            crate::sql::reg_resolve::format_reg(k, v).map(Cow::Owned)
+        }
         (CastSrc::Bytea, ExprValue::Bytes(b)) => {
             // `\x` ＋ 2 桁/バイト。確保前に長さを計算する。
             let hex_len = b.len().checked_mul(2).and_then(|n| n.checked_add(2));
@@ -976,6 +984,7 @@ fn parse_from_text(s: &str, to: CastDst) -> Result<ExprValue<'static>, SqlSurfac
         CastDst::Jsonb => crate::json::canonicalize_jsonb_text(s)
             .map(|t| ExprValue::Json(Cow::Owned(t)))
             .map_err(|e| json_column_error(e, "jsonb")),
+        CastDst::Reg(k) => crate::sql::reg_resolve::parse_reg(k, s).map(|v| ExprValue::Reg(k, v)),
         CastDst::Oid => crate::oid_value::parse_oid_text(s)
             .map(ExprValue::Oid)
             .map_err(|e| oid_text_error(e, s)),
@@ -1185,6 +1194,23 @@ fn convert_between<'a>(f: CastFn, v: ExprValue<'a>) -> Result<ExprValue<'a>, Sql
         (CastSrc::Interval, CastDst::Time, ExprValue::Interval(iv)) => {
             // 月・日は捨て、時刻部分を 1 日の剰余にする（`interval_time`）。
             Ok(ExprValue::Time(iv.micros.rem_euclid(MICROS_PER_DAY)))
+        }
+        (CastSrc::Int2 | CastSrc::Int4, CastDst::Reg(k), v) => {
+            let i = exact_int_value(v)?;
+            i32::try_from(i)
+                .map(|n| ExprValue::Reg(k, crate::oid_value::oid_from_int4(n)))
+                .map_err(|_| internal("integer cast argument is out of range for its type"))
+        }
+        (CastSrc::Int8, CastDst::Reg(k), v) => crate::oid_value::oid_from_int8(exact_int_value(v)?)
+            .map(|o| ExprValue::Reg(k, o))
+            .ok_or_else(|| out_of_range("OID out of range")),
+        (CastSrc::Oid, CastDst::Reg(k), ExprValue::Oid(v)) => Ok(ExprValue::Reg(k, v)),
+        (CastSrc::Reg(_), CastDst::Oid, ExprValue::Reg(_, v)) => Ok(ExprValue::Oid(v)),
+        (CastSrc::Reg(_), CastDst::Int4, ExprValue::Reg(_, v)) => Ok(ExprValue::Scalar(f64::from(
+            crate::oid_value::oid_to_int4(v),
+        ))),
+        (CastSrc::Reg(_), CastDst::Int8, ExprValue::Reg(_, v)) => {
+            Ok(ExprValue::Scalar(crate::oid_value::oid_to_int8(v) as f64))
         }
         (CastSrc::Int2 | CastSrc::Int4, CastDst::Oid, v) => {
             let i = exact_int_value(v)?;

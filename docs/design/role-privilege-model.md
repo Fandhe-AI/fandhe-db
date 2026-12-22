@@ -392,7 +392,7 @@ Issue #1962 は決定 D1・D2 のうち、`CREATE ROLE`／`CREATE USER`／`DROP 
 
 ### 対象外
 
-`CREATEROLE`／`ADMIN OPTION` による判定（#1966・#1971）、ログイン名対応表への登録（#2233）、`VALID UNTIL`・`CONNECTION LIMIT`（#2233）、`IN ROLE`・`ROLE`・`ADMIN`（#2232）、`ALTER ROLE`・`SET ROLE`（#1963）、`BYPASSRLS` の属性ビット（#2278 段 2）、所有者による依存検査（#2236）、自分のセッションのロールを DROP したときの `55006`（#1971 の後）、`CREATE GROUP`／`DROP GROUP`。
+`CREATEROLE`／`ADMIN OPTION` による判定（#1966・#1971）、ログイン名対応表への登録（#2233）、`VALID UNTIL`・`CONNECTION LIMIT`（#2233）、`IN ROLE`・`ROLE`・`ADMIN`（#2232）、`ALTER ROLE`・`SET ROLE`（#1963）、`BYPASSRLS` の属性ビット（#2278 段 2）、所有者による依存検査（#2236）、`CREATE GROUP`／`DROP GROUP`。自分のセッションのロールを DROP したときの `55006` は Issue #4537 で実装した（§22）。
 
 ## 11. Issue #2232 実装記録（ロールのメンバーシップと継承）
 
@@ -956,3 +956,74 @@ D11 の「マーカー導入前の DB でロール 0 件のテナントは投入
   満たせる要求は列を見ない（高速経路）。
 - **応答**: 拒否は固定文言の `42501`（列名・列数・表名を含まない）。付与が 1 つも無いロールは列の解決より前に `42501`、
   付与を持つロールの存在しない列は `42703`。上限は `MAX_COLUMN_DEMANDS`＝2048（`54000`）。
+
+## 22. Issue #4537 実装記録（現在ロール・セッションロールの DROP ROLE を拒否する）
+
+SQL-39・RLS-12 のポインタ。親 #3534。
+
+### 契約
+
+- 拒否する形: 実行中のセッションの現在ロールかセッションロールを含む `DROP ROLE`／`DROP USER`（`IF EXISTS`・複数指定を含む）。
+- SQLSTATE: `55006`。文言は `current user cannot be dropped`／`session user cannot be dropped` の固定 2 種（両方に当たるときは前者）。名前・ID・テナント・件数を含めない。
+- 拒否した文は何も削除しない。autocommit・明示トランザクション・簡易／拡張クエリで同じ。
+- 理由（意図的な拒否）: PostgreSQL 17 と同じ挙動。削除すると、セッションが存在しないロール ID を指したまま残る。
+
+### 判定順と実装
+
+1. DDL 権限ゲート（`42501`）。
+2. `Storage::drop_roles_in` が削除の前に全名を書いた順に調べる。不在は `42704`（`IF EXISTS` は skip）、次に現在ロール、セッションロールの順で `55006`。
+3. 全名を通過した後に、1 件ずつ依存検査（`2BP01`）と削除を行う。
+
+- 比較はロール ID で行う。別セッションが削除して同名で作り直したロールは別 ID なので保護しない。
+- ロール未束縛のセッションは保護対象を持たない。
+- 改名の `0A000`（§10）は変えていない。
+- **挙動の変更**: 依存のある名前と不在の名前が混ざる文（`DROP ROLE dep, nosuch`）は、`2BP01` ではなく `42704` になる（PG17 と同じ順）。
+
+### PostgreSQL 17 の実測
+
+`postgres:17.11`（`PostgreSQL 17.11 (Debian 17.11-1.pgdg13+2)`）。ネットワークなしの使い捨てコンテナで 2 回流し、行を並べ替えた出力が一致した。
+
+準備:
+
+```sql
+CREATE ROLE su LOGIN SUPERUSER; CREATE ROLE su2 SUPERUSER; CREATE ROLE op LOGIN CREATEROLE;
+CREATE ROLE a; CREATE ROLE dep; CREATE ROLE notmine; CREATE ROLE cr2 CREATEROLE; CREATE ROLE plain;
+CREATE TABLE t (id int); GRANT SELECT ON t TO dep;
+CREATE TABLE su_t (id int); ALTER TABLE su_t OWNER TO su;
+GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
+```
+
+| 主体 | 文 | PG17 |
+| ---- | -- | ---- |
+| su | `DROP ROLE su`・`DROP ROLE IF EXISTS su`・`DROP USER su`・拡張クエリ（`\bind \g`） | `55006`（current） |
+| su | `DROP ROLE a, su`・`su, nosuch`・`dep, su`・`su, dep`・`IF EXISTS nosuch, su` | `55006` |
+| su | `DROP ROLE nosuch, su`・`dep, nosuch` | `42704` |
+| su → `SET ROLE su2` | `DROP ROLE su2` / `su` / `su, su2` / `su2, su` / `dep` | `55006` current / session / session / current / `2BP01` |
+| su | `SET ROLE su2` → `RESET ROLE` → `DROP ROLE su2` | 成功 |
+| su | Tx: `SAVEPOINT s` → `DROP ROLE a` → `DROP ROLE su` → `SELECT 1` → `ROLLBACK TO s` | 成功・`55006`・`25P02`・a が戻る |
+| su | `DROP ROLE a, a` | 成功 |
+| su | `DROP ROLE CURRENT_USER`・`SESSION_USER` | `22023` |
+| op → `SET ROLE plain` | `DROP ROLE plain`・`su`・`nosuch`・`IF EXISTS nosuch` | `42501` |
+| op | `DROP ROLE op`・`op, notmine`・`a, op`・`dep, op` | `55006` |
+| op | `DROP ROLE notmine, op`・`dep, notmine` | `42501` |
+| 別セッション | 接続中のロール `busy` を superuser が `DROP ROLE` | 成功。相手は `SELECT 1` は成功し、`current_user` は `invalid role OID`、`CREATE TABLE` は権限エラー |
+
+### PostgreSQL 17 との差（本件では変えない）
+
+| 形 | PG17 | 本実装 |
+| -- | ---- | ------ |
+| `CREATEROLE` のないロールへ `SET ROLE` した後の `DROP ROLE` | `42501` | 権限ゲートはセッションの DDL 権限で判定するため、使用中のロールは `55006`、他は削除できる |
+| 対象ごとの ADMIN 検査（`notmine, op`） | `42501` | 検査を持たない |
+| `DROP ROLE a, a` | 成功 | `42704`（`IF EXISTS` なら成功） |
+| `DROP ROLE CURRENT_USER`／`SESSION_USER` | `22023` | `42601` |
+| 他セッションが使用中のロール | 削除でき、相手は一部の文がエラー | 削除できる。所有者相当でない相手は PUBLIC の権限で読める表の `SELECT` などを続けて実行でき、所有者相当の相手は権限を保つ（下記） |
+
+- `DROP ROLE a, a` の `42704` を残す理由: 1 件ずつ削除して 2 回目が不在になる従来の挙動で、本件の範囲（使用中ロールの保護）の外のため変えない。
+- 削除で消えるのは永続行だけで、認証時にセッションへ立てた権限は残る。該当する相手は、ロールの削除後もそのセッションが有効な間は次を保つ（本件より前からの挙動で、本件では変えない）。
+  - DDL 権限を持つセッション: DDL 権限と、オブジェクト権限（ACL）の検査の省略。
+  - 初期ロールの全権限を持ち、現在ロールがセッションロール本人のセッション: ACL の検査の省略。
+- 現在ロールが実在しない ID を指す場合を権限なしにする扱いは、#4354 の受入基準に含まれる。
+
+### 対象外
+
+- DDL の後の `SET ROLE`・`RESET ROLE` と、現在ロールが実在しない ID を指す場合の扱い: #4354。

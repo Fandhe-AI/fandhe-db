@@ -695,7 +695,7 @@ fn bind_copy_record(
                 }
                 // BIT(n) は INSERT／UPDATE／UPSERT／DEFAULT と同じ束縛を共有する（Issue #2021）。
                 ColumnType::Bit(n) => crate::sql::parser::bind_bit_literal(name, *n, s)?,
-                ColumnType::Oid => {
+                ColumnType::Oid | ColumnType::Reg(_) => {
                     return Err(SqlSurfaceError::FeatureNotSupported {
                         detail: "column type oid is not supported".to_string(),
                     })

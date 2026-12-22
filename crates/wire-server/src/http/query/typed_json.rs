@@ -474,7 +474,7 @@ pub fn map_json_to_literal(
                 "INTERVAL column value must be a JSON string",
             )),
         },
-        ColumnType::Oid => Err(TypedJsonError::TypeMismatch(
+        ColumnType::Oid | ColumnType::Reg(_) => Err(TypedJsonError::TypeMismatch(
             "oid is not supported as a column type",
         )),
         // BIT(n) は JSON 文字列を文字列リテラルとして束縛し、文字種（`22P02`）・ビット数

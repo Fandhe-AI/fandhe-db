@@ -1,13 +1,12 @@
 //! 明示トランザクション内の SCHEMA 配下の `DROP TABLE`（SQL-80・TABLE-27 のポインタ、Issue #3746。設計記録:
 //! `docs/design/explicit-transaction.md`「#3746 の実装記録」）の結合テスト（形・解決・巻き戻し・所有 SEQUENCE）。
 //!
-//! 基準は autocommit の同じ文（結果の表示と、COMMIT 後の各表の状態）。後続文の解決（P0: `search_path = s, public` で
-//! `s.t` を消した後に未修飾の `t` が `public.t` へ流れない）は全入口（簡易・拡張・Parse 済みの再利用）で固定する。
+//! 基準は autocommit の同じ文（結果の表示と、COMMIT 後の各表の状態）。後続文の解決（`search_path = s, public` で `s.t` を消した後の
+//! 未修飾の `t` は、autocommit で先に消した世界と同じ `public.t`）は簡易・拡張で固定し、DROP の前に Parse した文は閉じる。
 
 use crate::sql3746_common::*;
 
 const SQL_AFTER: &str = "0A000";
-const MSG_AFTER: &str = "not supported inside an explicit transaction: this statement is not supported after dropping a table inside a schema in a transaction block yet";
 
 /// SCHEMA `s`（`t`・`u`）と public（`p`・`t`）。行は `s.t`=[1,2]・`s.u`=[1]・`public.p`=[7]・`public.t`=[100]。
 fn prepare(core: &engine::core::EngineCore) {
@@ -289,7 +288,7 @@ fn table_created_in_the_same_transaction_can_be_dropped() {
     assert_eq!(ids_of(&core, "alice", "s.n"), Err("42P01".to_string()));
 }
 
-/// 後続文の入口: DROP の後の未修飾の文は `public.t` に触れず、固定文言の `0A000`。
+/// 後続文の入口: DROP の後の Tx。
 fn dropped_txn(
     core: &engine::core::EngineCore,
 ) -> (
@@ -318,33 +317,44 @@ const AFTER_STATEMENTS: [&str; 14] = [
     "CREATE SCHEMA s2",
 ];
 
-/// P0: `search_path = s, public` で `s.t` を消した後の未修飾の `t` は `public.t` へ解決されず、後続の文は
-/// 簡易クエリ・拡張クエリの全入口で同じ固定文言の `0A000`。`public.t` は変わらない。
+/// `search_path = s, public` で `s.t` を消した後の文は、簡易・拡張とも autocommit で先に消した世界と同じ結果になる
+/// （未修飾の `t` はどちらも `public.t`）。
 #[test]
-fn later_statements_are_closed_and_never_touch_the_public_table() {
-    let (core, _g) = new_core("sql3746-resolve");
-    prepare(&core);
+fn later_statements_match_the_autocommit_drop() {
     for sql in AFTER_STATEMENTS {
         for extended in [false, true] {
-            let (mut session, mut txn) = dropped_txn(&core);
-            let r = if extended {
-                ext(&core, "alice", &mut session, &mut txn, sql)
-            } else {
-                tx(&core, &mut session, &mut txn, sql)
+            let run = |core: &engine::core::EngineCore, in_txn: bool| {
+                if !in_txn {
+                    auto_ok(core, "DROP TABLE s.t");
+                }
+                let (mut session, mut txn) = begin_session(core, Some("s, public"));
+                assert!(session.bind_resolution_tenant("alice"));
+                if in_txn {
+                    tx_ok(core, &mut session, &mut txn, "DROP TABLE t");
+                }
+                let r = if extended {
+                    ext(core, "alice", &mut session, &mut txn, sql)
+                } else {
+                    tx(core, &mut session, &mut txn, sql)
+                };
+                let out = format!("{:?}", r.map_err(|e| format!("{}: {e}", e.wire_code())));
+                tx_ok(core, &mut session, &mut txn, "ROLLBACK");
+                out
             };
-            let e = r.expect_err(sql);
-            assert_eq!(e.wire_code(), SQL_AFTER, "{sql} ext={extended}");
-            assert_eq!(
-                format!("{}: {e}", e.wire_code()),
-                format!("{SQL_AFTER}: {MSG_AFTER}"),
-                "{sql} ext={extended}"
+            let (base, _g1) = new_core("sql3746-resolve-base");
+            prepare(&base);
+            let (core, _g2) = new_core("sql3746-resolve-tx");
+            prepare(&core);
+            let got = run(&core, true);
+            assert_eq!(got, run(&base, false), "{sql} ext={extended}");
+            assert!(
+                !got.contains("in a transaction block yet"),
+                "{sql} ext={extended}: {got}"
             );
-            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            assert_eq!(ids_of(&core, "alice", "public.t"), Ok(vec![100]));
+            assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
         }
     }
-    // どの拒否も `public.t`・`s.t` を変えない（ROLLBACK 済み）。
-    assert_eq!(ids_of(&core, "alice", "public.t"), Ok(vec![100]));
-    assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
 }
 
 /// Tx 制御・セッション変数の `SET`/`SHOW` は DROP の後も通る。
@@ -385,18 +395,14 @@ fn statements_parsed_before_the_drop_do_not_resolve_to_the_public_table() {
     assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
 }
 
-/// 逆順の `search_path = public, s` では未修飾名は `public.t` で、`DROP TABLE s.t` の後も `public.t` を読める
-/// ...が、DROP の後は全文が閉じる（印は経路によらず厳格側）。`public.t` は変わらない。
+/// 逆順の `search_path = public, s` では未修飾名は `public.t` で、`DROP TABLE s.t` の後もそのまま読める。
 #[test]
-fn public_first_path_is_closed_as_well_after_a_schema_drop() {
+fn public_first_path_stays_open_after_a_schema_drop() {
     let (core, _g) = new_core("sql3746-rev");
     prepare(&core);
     let (mut session, mut txn) = begin_session(&core, Some("public, s"));
     tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.t");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
-        SQL_AFTER
-    );
+    assert_eq!(rows(&core, &mut session, &mut txn), [100]);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(ids_of(&core, "alice", "public.t"), Ok(vec![100]));
 }
@@ -417,13 +423,9 @@ fn rewind_matrix() {
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
     tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
-        SQL_AFTER
-    );
-    // 失敗した文で Tx は `Failed`。`ROLLBACK TO` で復帰する。
+    assert_eq!(rows(&core, &mut session, &mut txn), [100]);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
-    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM t");
+    assert_eq!(rows(&core, &mut session, &mut txn), [1, 2]);
     tx_ok(
         &core,
         &mut session,
@@ -436,9 +438,9 @@ fn rewind_matrix() {
     assert_eq!(ids_of(&core, "alice", "public.t"), Ok(vec![100]));
 }
 
-/// DROP の後の savepoint へ戻しても閉じたまま（印は DROP の後の時点を復元）。DROP の前の savepoint へ戻すと開く。
+/// DROP の後の savepoint へ戻すと消えた状態のまま、DROP の前へ戻すと `t` は再び `s.t`。
 #[test]
-fn rollback_to_after_the_drop_stays_closed() {
+fn rollback_to_restores_the_resolution_of_that_point() {
     let (core, _g) = new_core("sql3746-rewind-after");
     prepare(&core);
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));
@@ -446,13 +448,31 @@ fn rollback_to_after_the_drop_stays_closed() {
     tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT b");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO b");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
-        SQL_AFTER
-    );
+    assert_eq!(rows(&core, &mut session, &mut txn), [100]);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
-    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM t");
+    assert_eq!(rows(&core, &mut session, &mut txn), [1, 2]);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
+/// Tx 内の未修飾の `t` の `id` 列（昇順）。
+fn rows<'a>(
+    core: &'a engine::core::EngineCore,
+    session: &mut engine::sql::mode::SessionState,
+    txn: &mut engine::sql::transaction::SessionTransaction<'a>,
+) -> Vec<i64> {
+    let engine::sql::SqlOutcome::Query(q) = tx_ok(core, session, txn, "SELECT id FROM t") else {
+        panic!("query expected");
+    };
+    let mut v: Vec<i64> = q
+        .rows
+        .iter()
+        .map(|r| match r.cells.first() {
+            Some(engine::sql::exec::Cell::SignedInteger(v)) => *v,
+            other => panic!("integer cell expected: {other:?}"),
+        })
+        .collect();
+    v.sort_unstable();
+    v
 }
 
 /// 失敗した文は部分適用を残さない（複数対象の途中の不在で全体が失敗）。

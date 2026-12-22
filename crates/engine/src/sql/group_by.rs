@@ -1215,6 +1215,7 @@ pub(crate) fn having_matches(cell: &Cell, op: BinOp, literal: f64) -> bool {
         | Cell::Interval(_)
         | Cell::Bit(_)
         | Cell::Oid(_)
+        | Cell::Reg { .. }
         | Cell::SparseVec(_)
         | Cell::Array(_)
         | Cell::Bytes(_)
@@ -2696,6 +2697,7 @@ fn expr_value_to_cell(
         ExprValue::Array(a) => Cell::Array(a),
         ExprValue::Bit(b) => Cell::Bit(b),
         ExprValue::Oid(v) => Cell::Oid(v),
+        ExprValue::Reg(k, v) => crate::sql::reg_resolve::reg_cell(k, v)?,
         ExprValue::Vector(_) => {
             return Err(accumulator_bug(
                 "aggregate projection expression produced a vector",
@@ -3208,6 +3210,7 @@ pub(crate) fn cell_to_scalar_ref(
         Cell::Vector(_)
         | Cell::Bit(_)
         | Cell::Oid(_)
+        | Cell::Reg { .. }
         | Cell::SparseVec(_)
         | Cell::Array(_)
         | Cell::Bytes(_)

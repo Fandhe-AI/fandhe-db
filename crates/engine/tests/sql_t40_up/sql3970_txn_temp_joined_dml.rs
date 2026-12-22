@@ -3,7 +3,8 @@
 //!
 //! 一時表だけの形は一時コアが一時 DB の上で束縛・走査・書き込みをするため、永続カタログの DDL の影響を受けない。
 //! オラクルは「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・件数・タグ・SQLSTATE・
-//! 事後の状態の一致と絶対値を固定する。永続表との混在・`USING OPERATION_ID`・`removed`・SCHEMA・guarded は拒否のまま。
+//! 事後の状態の一致と絶対値を固定する。`removed`・SCHEMA・guarded の後も受理する（Issue #4341）。永続表との混在・
+//! `USING OPERATION_ID` は拒否のまま。
 
 use std::sync::Arc;
 
@@ -18,14 +19,6 @@ use engine::storage::{Storage, Visibility};
 
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
-
-const GENERIC: &str = "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
-const SCHEMA_MSG: &str =
-    "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
-const GUARDED_MSG: &str =
-    "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-const TEMP_STALE_MSG: &str =
-    "not supported inside an explicit transaction: statements using temporary tables are not supported after DDL inside a transaction block yet";
 
 const UPD: &str = "UPDATE tmp1 SET body = tmp2.body FROM tmp2 WHERE tmp1.id = tmp2.id";
 const UPD_RET: &str = "UPDATE tmp1 SET body = tmp2.body FROM tmp2 WHERE tmp1.id = tmp2.id RETURNING tmp1.id, tmp1.body";
@@ -205,7 +198,9 @@ fn observe(
     assert!(s.bind_resolution_tenant("alice"));
     seed(&core, "alice", &mut s);
     if committed {
-        auto_ok(&core, "alice", &mut s, ddl);
+        for sql in ddl.split(" ;; ") {
+            auto_ok(&core, "alice", &mut s, sql);
+        }
     }
     let mut txn = core.new_session_transaction();
     run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
@@ -335,7 +330,7 @@ fn same_named_persistent_table_is_never_used_for_binding() {
 }
 
 // 変えない拒否: 一時表と永続表・ビューの混在、`USING OPERATION_ID` つきは autocommit と同じ `0A000`。
-// intentional: docs/design/update-from-delete-using.md
+// intentional: docs/design/update-from-delete-using.md, docs/design/explicit-transaction.md
 #[test]
 fn mixed_and_operation_id_forms_stay_rejected_like_autocommit() {
     for stmt in [
@@ -365,48 +360,25 @@ fn mixed_and_operation_id_forms_stay_rejected_like_autocommit() {
     }
 }
 
-// 閉じたままの Tx: removed・schema_changed・guarded の後は、一時表だけの形も固定文言の `0A000`。
-// tracked: #4341
+// `removed`・SCHEMA・guarded の後も、一時表だけの形はオラクルと一致する（Issue #4341）。
 #[test]
-fn closed_transactions_keep_rejecting_temp_only_forms() {
-    for (label, ddl, msg) in [
+fn temp_only_forms_after_closing_ddl_match_the_committed_ddl_oracle() {
+    for (label, ddl) in [
         (
             "removed",
             "ALTER TABLE t RENAME TO t_rn ;; ALTER TABLE t_rn RENAME TO t",
-            GENERIC,
         ),
-        (
-            "schema",
-            "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
-            SCHEMA_MSG,
-        ),
-        ("guarded", "CREATE ROLE rx", GUARDED_MSG),
+        ("schema", "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)"),
+        ("guarded", "CREATE ROLE rx"),
     ] {
         for stmt in [UPD, DEL] {
-            for extended in [false, true] {
-                let (core, _g) = new_core(&format!("sql3970-closed-{label}"));
-                let mut s = ddl_session();
-                assert!(s.bind_resolution_tenant("alice"));
-                seed(&core, "alice", &mut s);
-                let mut txn = core.new_session_transaction();
-                run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-                run_ok(&core, "alice", &mut s, &mut txn, ddl);
-                let r = if extended {
-                    parse(&core, &s, &txn, stmt)
-                        .and_then(|p| ext_exec(&core, "alice", &mut s, &mut txn, &p))
-                } else {
-                    run(&core, "alice", &mut s, &mut txn, stmt)
-                };
-                let e = r.expect_err(label);
-                assert_eq!(e.wire_code(), "0A000", "{label}: {e}");
-                if !extended {
-                    assert_eq!(e.to_string(), msg, "{label}");
-                }
-                let _ = run(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+            let oracle = observe(label, ddl, stmt, true, None);
+            assert!(!oracle[0].starts_with("ERR"), "{label}: {}", oracle[0]);
+            for extended in [None, Some(false), Some(true)] {
                 assert_eq!(
-                    rows_of(&auto(&core, "alice", &mut s, READ1)),
-                    ORIGINAL,
-                    "{label}"
+                    observe(label, ddl, stmt, false, extended),
+                    oracle,
+                    "{label} {stmt} {extended:?}"
                 );
             }
         }
@@ -510,10 +482,10 @@ fn commit_rollback_and_savepoints_keep_temp_rows_and_ddl_consistent() {
     assert!(!has_extra(&core, &mut s));
 }
 
-// 拡張クエリの版ゲートの除外はこの 2 形だけ。同じ状況の一時表の SELECT・素の UPDATE は #3817 の文言の `0A000` のまま。
-// tracked: #4341
+// 拡張クエリの版ゲートの除外は一時コアだけで完結する文の全体に及ぶ。DDL の前に Parse した SELECT・素の UPDATE も
+// 受理する（Issue #4341）。
 #[test]
-fn version_gate_exemption_is_limited_to_the_two_joined_forms() {
+fn version_gate_accepts_temp_only_select_and_update() {
     for stmt in [
         "SELECT id, body FROM tmp1",
         "UPDATE tmp1 SET body = 'z' WHERE id = 1",
@@ -539,7 +511,7 @@ fn version_gate_exemption_is_limited_to_the_two_joined_forms() {
             &p,
             p.parsed_if_unparameterized().expect("no params"),
         );
-        assert_eq!(show(r), format!("ERR 0A000: {TEMP_STALE_MSG}"), "{stmt}");
+        assert!(!show(r).starts_with("ERR"), "{stmt}");
     }
 }
 
@@ -594,7 +566,7 @@ fn three_tenants_do_not_cross_through_temp_joined_dml() {
         auto_ok(&core, "alice", &mut a, "ALTER TABLE t DROP COLUMN extra");
         seed_temp(&core, "alice", &mut a);
     }
-    // 閉じる Tx のエラー文言に他テナントの名前が出ない（拡張クエリも）。
+    // SCHEMA の DDL の後も受理し、他テナントの一時表は変わらない。
     let mut txn = core.new_session_transaction();
     run_ok(&core, "alice", &mut a, &mut txn, "BEGIN");
     run_ok(
@@ -604,9 +576,9 @@ fn three_tenants_do_not_cross_through_temp_joined_dml() {
         &mut txn,
         "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
     );
-    let e = run(&core, "alice", &mut a, &mut txn, UPD).expect_err("closed");
-    for needle in ["bob", "carol"] {
-        assert!(!e.to_string().contains(needle), "{e}");
-    }
+    assert_eq!(affected(run_ok(&core, "alice", &mut a, &mut txn, UPD)), 2);
     let _ = run(&core, "alice", &mut a, &mut txn, "ROLLBACK");
+    for (t, s) in sessions.iter_mut() {
+        assert_eq!(rows_of(&auto(&core, t, s, READ1)), ORIGINAL, "{t}");
+    }
 }

@@ -553,7 +553,7 @@ fn other_tenants_neither_change_the_response_nor_are_changed() {
 
 /// SCHEMA 配下の表（`s.t`）。全入口・全 DDL 列で、DROP した列の旧付与が同名で取り直した列にも効かない
 /// （基準と一致するか、固定文言の `0A000` で閉じる）。
-// tracked: #4338
+// tracked: #4355
 #[test]
 fn schema_scoped_table_matches_the_committed_world_or_is_closed() {
     let setup = [

@@ -580,7 +580,7 @@ fn instead_of_triggers_match_the_oracle_in_every_extended_entry() {
     }
 }
 
-// tracked: #4338
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_ddl_keeps_extended_view_writes_closed() {

@@ -520,11 +520,9 @@ fn generation_reuse_does_not_leak_after_rollback() {
     }
 }
 
-/// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。
-// tracked: #4338
-// intentional: docs/design/explicit-transaction.md
+/// 所有 SEQUENCE を道連れにする DROP と、その名前の取り直しの後の参照は受理する。
 #[test]
-fn only_this_form_changes_the_mark() {
+fn drops_and_retakes_of_owned_sequences_stay_open() {
     let (core, _g) = world("sql3780-keep");
     auto_ok(&core, "alice", "CREATE SCHEMA s");
     auto_ok(&core, "alice", "CREATE TABLE s.t (id BIGINT PRIMARY KEY)");
@@ -558,11 +556,6 @@ fn only_this_form_changes_the_mark() {
         let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
     }
     for (d, r) in &shown {
-        // SCHEMA 配下を含む DROP だけが閉じる側。
-        if !d.contains("s.t") {
-            assert!(!r.starts_with("0A000"), "{d}: {r}");
-        } else {
-            assert!(r.starts_with("0A000"), "{d}: {r}");
-        }
+        assert!(!r.starts_with("0A000"), "{d}: {r}");
     }
 }

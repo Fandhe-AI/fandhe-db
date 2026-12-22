@@ -576,9 +576,10 @@ struct TxnDdlState {
     /// （差分は redb の実内容から取るので部分的な書き込みも時点へ戻る。印も `WriteMarks` の水位で戻る。
     /// Issue #3317）。
     started: bool,
-    /// 後続の参照を受理しない形（SCHEMA 配下の DROP・改名・`SET SCHEMA`・取り直しと、改名先が確定済みの `RENAME TO`）の
-    /// DDL を積んだか。改名の 3 形は旧名の ACL・ポリシーが別の表へ効く経路を断つ意図的な拒否で、列挙は
-    /// `docs/design/explicit-transaction.md`「#4335 の実装記録」。この間は DDL 以外の文を `0A000` にする。
+    /// 後続の参照を受理しない形（SCHEMA 配下の `DROP MATERIALIZED VIEW`・`RENAME COLUMN`・取り直し・ビューの置換、
+    /// 改名先が確定済みの `RENAME TO`・`SET SCHEMA`）の DDL を積んだか。改名の 3 形は旧名の ACL・ポリシーが
+    /// 別の表へ効く経路を断つ意図的な拒否で、列挙は `docs/design/explicit-transaction.md`「#4335 の実装記録」。
+    /// この間は DDL 以外の文を `0A000` にする。
     removed: bool,
     /// 表・索引・ビュー・SEQUENCE（Issue #3779）・所有 SEQUENCE を道連れにした `DROP TABLE`（Issue #3780）を DROP し、後続の参照を結線済みの形（Issue #3549・#3720）で積んだか。`removed` と違い許可リストは
     /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。本印の間の同名の作成は作り直し
@@ -629,6 +630,10 @@ struct TxnDdlState {
     /// こちらへ分類する。立てた後の拒否の範囲は `schema_added` と同じ（和で判定）。`schema_added` とは独立に
     /// 単調に立ち、`ROLLBACK TO` でも戻さない。
     schema_reshaped: bool,
+    /// この Tx で空の SCHEMA を `DROP SCHEMA`（`RESTRICT`）で消したか（Issue #4338）。既存の関係の解決を変えないため、
+    /// `schema_added` と同じ範囲の後続文を受理する（[`SessionTransaction::ddl_schema_empty_changes_only`]）。
+    /// `schema_added` と同じく `ROLLBACK TO` でも戻さない。
+    schema_dropped_empty: bool,
     /// Tx 内の表・索引の見え方（カタログの版）を表す単調増加の番号（Issue #3551）。DDL を積み始めるたびと
     /// `ROLLBACK TO` のたびに進める。`WriteMarks` には含めず、`ROLLBACK TO` で値を戻さない（戻すと、取り消した
     /// DDL の後に Parse した準備済み文が「現在の版」と一致してしまう）。進める回数は Tx の文数の上限で抑えられ
@@ -643,12 +648,10 @@ struct TxnDdlState {
     /// 固定文言の `0A000` で閉じる（確定済みカタログで書き換えた型名が同名の別の型を指しうるため。fail-closed）。
     /// 簡易クエリと刻印つきの準備済み文は型名を共有 write txn で解決するため対象外。`ROLLBACK TO` でも戻さない。
     schema_types_created: bool,
-    /// この Tx で SCHEMA 配下の表を `DROP TABLE` したか（Issue #3746。SQL-80・TABLE-27 のポインタ。受け皿は #3533）。
-    /// `search_path = s, public` で `s.t` を消すと、後続文の未修飾の `t` は `public.t` へ解決されうる（別の表を読み書きする
-    /// fail-open）。SCHEMA 配下の対象を含む DROP が成功したら常に立て、Tx 制御・セッション変数の `SET`/`SHOW` 以外を
-    /// 固定文言の `0A000` にする。`schema_relations_created` と違い `ROLLBACK TO` で戻す
-    /// （write txn の内容も同じ時点へ戻るため、戻しても解決は食い違わない。`WriteMarks` に入れる）。
-    schema_relations_dropped: bool,
+    /// この Tx で SCHEMA 配下の関係の名前を消した・変えたか（DROP・`RENAME TO`・`SET SCHEMA`。`DROP INDEX` は除く）。
+    /// DDL の前に Bind した portal は古い解決（`public` の同名など）を指しうるため、この印がある Tx では Tx 制御と
+    /// `SET`/`SHOW` 以外を固定文言の `0A000` にする。`ROLLBACK TO` で戻す（`WriteMarks` に入れる）。
+    schema_relation_names_changed: bool,
     /// `schema_added` の後に、この Tx で作った SCHEMA の配下（内部キー `#<id>.<name>`）へ表・ENUM 型を作ったか
     /// （Issue #3749・#4032。SQL-80・TABLE-27 のポインタ）。簡易クエリの解決は `schema_added` のみの Tx なら共有
     /// write txn から引くため、この印には依らない。拡張クエリの Parse・Bind・Describe も同じ読み取り源（Issue #4033）。
@@ -933,8 +936,8 @@ impl GuardedUnit {
         matches!(self, Self::SchemaUsage | Self::AclCatalog)
     }
 
-    /// `COPY` を永続の宛先だけに限る単位か。
-    pub(crate) const fn copy_persistent_only(self) -> bool {
+    /// 宛先を判別できない `COPY` を閉じる単位か。
+    pub(crate) const fn copy_needs_classified_target(self) -> bool {
         matches!(self, Self::AclCatalog | Self::Trigger | Self::Function)
     }
 }
@@ -979,11 +982,11 @@ impl GuardedWiring {
             .any(|u| self.has(*u) && u.acl_reads_writer())
     }
 
-    /// `COPY` を永続の宛先だけに限る単位を含むか（制限の強い側に合成する）。
-    pub(crate) fn copy_persistent_only(self) -> bool {
+    /// 宛先を判別できない `COPY` を閉じる単位を含むか（制限の強い側に合成する）。
+    pub(crate) fn copy_needs_classified_target(self) -> bool {
         GUARDED_UNITS
             .iter()
-            .any(|u| self.has(*u) && u.copy_persistent_only())
+            .any(|u| self.has(*u) && u.copy_needs_classified_target())
     }
 }
 
@@ -1933,7 +1936,7 @@ impl<'e> SessionTransaction<'e> {
             ddl_recreated: active.ddl.recreated,
             ddl_guarded: active.ddl.guarded,
             ddl_relations: active.ddl.relations_changed,
-            ddl_schema_relations_dropped: active.ddl.schema_relations_dropped,
+            ddl_schema_relation_names_changed: active.ddl.schema_relation_names_changed,
             ddl_evict_len: active.ddl.evict_sequences.len(),
             ddl_matview_enqueue_len: active.matview_enqueues.len(),
             // RESTART した SEQUENCE の Tx カーソルは write txn の frame が持つ（Issue #3702）。writer が無ければ
@@ -2282,7 +2285,7 @@ impl<'e> SessionTransaction<'e> {
         active.ddl.recreated = marks.ddl_recreated;
         active.ddl.guarded = marks.ddl_guarded;
         active.ddl.relations_changed = marks.ddl_relations;
-        active.ddl.schema_relations_dropped = marks.ddl_schema_relations_dropped;
+        active.ddl.schema_relation_names_changed = marks.ddl_schema_relation_names_changed;
         // 版は戻さず進める（取り消した DDL の後に Parse した準備済み文を現在の版と一致させない。Issue #3551）。
         active.ddl.view_epoch = active.ddl.view_epoch.saturating_add(1);
         active.ddl.evict_sequences.truncate(marks.ddl_evict_len);
@@ -2767,7 +2770,6 @@ impl<'e> SessionTransaction<'e> {
         matches!(&self.state, TxnState::Active(_))
             && !self.ddl_removed()
             && !self.ddl_schema_reshaped()
-            && !self.ddl_schema_relations_dropped()
             && !self.ddl_schema_relations_created()
             && !self.ddl_schema_types_created()
             && !self.ddl_schema_added_then_populated()
@@ -2785,7 +2787,6 @@ impl<'e> SessionTransaction<'e> {
             && !self.ddl_column_dropped()
             && !self.ddl_recreated()
             && !self.ddl_schema_relations_created()
-            && !self.ddl_schema_relations_dropped()
             && !self.ddl_schema_types_created()
             && !self.ddl_schema_added_then_populated()
             && !self.has_function_ddl()
@@ -2918,13 +2919,38 @@ impl<'e> SessionTransaction<'e> {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_added)
     }
 
-    /// 空の SCHEMA の追加だけを積んだ Tx か（`schema_added` のみ。`schema_reshaped`・`guarded`・`removed` を伴わない。Issue #3748）。
+    /// 空の SCHEMA を `RESTRICT` で消した印を立てる（[`TxnDdlState::schema_dropped_empty`]）。
+    pub(crate) fn mark_schema_dropped_empty(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.schema_dropped_empty = true;
+        }
+    }
+
+    /// 空の SCHEMA を消したか。`Active` 以外では `false`。
+    pub(crate) fn ddl_schema_dropped_empty(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_dropped_empty)
+    }
+
+    /// SCHEMA の集合が、空の SCHEMA の追加・削除だけで変わった Tx か（`schema_reshaped`・名前を消す DDL を伴わない）。
     /// 共有 write txn を修飾名の解決へ公開してよいのはこの形だけ（それ以外は許可ゲートが固定の `0A000` で閉じる文脈のため、
     /// 解決で別の SQLSTATE を返さない）。
-    pub(crate) fn ddl_schema_added_only(&self) -> bool {
-        self.ddl_schema_added()
+    pub(crate) fn ddl_schema_empty_changes_only(&self) -> bool {
+        self.ddl_schema_changed()
             && !self.ddl_schema_reshaped()
             && self.guarded_marks_open()
+            && !self.ddl_removed()
+            && !self.ddl_renamed()
+            && !self.ddl_column_renamed()
+            && !self.ddl_column_dropped()
+            && !self.ddl_recreated()
+    }
+
+    /// SCHEMA を削除・改名・要素つきで作った Tx のうち、CTAS・`ALTER TABLE`・SCHEMA 配下の `CREATE OR REPLACE VIEW` を
+    /// 共有 write txn で解決してよい状態か（Issue #4339）。
+    /// 名前を消す DDL（`removed`）・改名・列の削除・作り直し・guarded を伴う Tx は `false`。
+    pub(crate) fn ddl_reshaped_resolution_open(&self) -> bool {
+        self.ddl_schema_reshaped()
+            && !self.has_guarded_ddl()
             && !self.ddl_removed()
             && !self.ddl_renamed()
             && !self.ddl_column_renamed()
@@ -2941,7 +2967,7 @@ impl<'e> SessionTransaction<'e> {
     /// 読み手がどちらを見るかは `docs/design/explicit-transaction.md` の「#3726 の実装記録」の表に従い、
     /// 現状はすべて和を見る。
     pub(crate) fn ddl_schema_changed(&self) -> bool {
-        self.ddl_schema_added() || self.ddl_schema_reshaped()
+        self.ddl_schema_added() || self.ddl_schema_reshaped() || self.ddl_schema_dropped_empty()
     }
 
     /// 追加した SCHEMA の配下へ作成した印を立てる（[`TxnDdlState::schema_added_then_populated`]。Issue #3749）。
@@ -2968,16 +2994,16 @@ impl<'e> SessionTransaction<'e> {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_relations_created)
     }
 
-    /// SCHEMA 配下の表を DROP した印を立てる（[`TxnDdlState::schema_relations_dropped`]。Issue #3746）。
-    pub(crate) fn mark_schema_relation_dropped(&mut self) {
+    /// SCHEMA 配下の関係の名前を消した・変えた印を立てる（[`TxnDdlState::schema_relation_names_changed`]）。
+    pub(crate) fn mark_schema_relation_names_changed(&mut self) {
         if let TxnState::Active(active) = &mut self.state {
-            active.ddl.schema_relations_dropped = true;
+            active.ddl.schema_relation_names_changed = true;
         }
     }
 
-    /// この Tx が SCHEMA 配下の表を DROP したか（[`TxnDdlState::schema_relations_dropped`]）。`Active` 以外では `false`。
-    pub(crate) fn ddl_schema_relations_dropped(&self) -> bool {
-        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_relations_dropped)
+    /// この Tx が SCHEMA 配下の関係の名前を消した・変えたか（[`TxnDdlState::schema_relation_names_changed`]）。`Active` 以外では `false`。
+    pub(crate) fn ddl_schema_relation_names_changed(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_relation_names_changed)
     }
 
     /// SCHEMA 配下の ENUM 型を作った印を立てる（[`TxnDdlState::schema_types_created`]。Issue #3609）。
@@ -5413,6 +5439,35 @@ mod tests {
         assert!(txn.ddl_schema_changed());
     }
 
+    /// Issue #4339: SCHEMA を作り変えた Tx の文を write txn で解決する状態は、SCHEMA の作り変えだけを積んだ Tx に限る。
+    #[test]
+    fn reshaped_resolution_state_closes_on_name_removing_and_guarded_marks() {
+        type Mark = fn(&mut SessionTransaction<'_>);
+        let (storage, _guard) = open_test_storage("reshaped-resolution-none");
+        let (mut txn, _s) = explicit_txn(&storage);
+        txn.mark_schema_added();
+        assert!(!txn.ddl_reshaped_resolution_open(), "added only");
+        txn.mark_schema_reshaped();
+        assert!(txn.ddl_reshaped_resolution_open());
+        let closing: [(&str, Mark); 6] = [
+            ("renamed", |t| t.mark_ddl_renamed()),
+            ("column_renamed", |t| t.mark_ddl_column_renamed()),
+            ("column_dropped", |t| t.mark_ddl_column_dropped()),
+            ("recreated", |t| t.mark_ddl_recreated()),
+            ("removed", |t| t.mark_ddl_done(true, Vec::new())),
+            ("guarded", |t| {
+                t.mark_ddl_guarded(GuardedKind::Trigger);
+            }),
+        ];
+        for (name, mark) in closing {
+            let (storage, _guard) = open_test_storage("reshaped-resolution-closed");
+            let (mut txn, _s) = explicit_txn(&storage);
+            txn.mark_schema_reshaped();
+            mark(&mut txn);
+            assert!(!txn.ddl_reshaped_resolution_open(), "{name}");
+        }
+    }
+
     /// Issue #3749: 「追加した SCHEMA の配下へ作成した」印は単調で、`ROLLBACK TO` でも no-op の巻き戻しでも戻らず、
     /// 他の SCHEMA の印を立てない。
     #[test]
@@ -5455,7 +5510,7 @@ mod tests {
     }
 
     /// 印の集合と DDL の状態から、単位の表を使わずに期待値を求める独立の参照モデル。
-    /// 返り値は `Option<(clean, open, acl_reads_writer, copy_persistent_only)>`（`None` は結線しない）。
+    /// 返り値は `Option<(clean, open, acl_reads_writer, copy_needs_classified_target)>`（`None` は結線しない）。
     fn wiring_reference(kinds: &[GuardedKind], state: &str) -> Option<(bool, bool, bool, bool)> {
         use GuardedKind::*;
         if kinds.is_empty() {
@@ -5517,7 +5572,7 @@ mod tests {
                 if let (Some(g), Some((clean, open, reads, copy))) = (got, want) {
                     assert_eq!(g.is_clean(), clean, "{ctx}");
                     assert_eq!(g.is_open(), open, "{ctx}");
-                    assert_eq!(g.copy_persistent_only(), copy, "{ctx}");
+                    assert_eq!(g.copy_needs_classified_target(), copy, "{ctx}");
                     assert_eq!(txn.ddl_acl_writer_wired(), reads, "{ctx}");
                 }
                 if want.is_none() {
@@ -5595,11 +5650,11 @@ mod tests {
         txn.mark_ddl_guarded(Function);
         assert!(txn
             .guarded_wiring()
-            .is_some_and(|w| w.copy_persistent_only()));
+            .is_some_and(|w| w.copy_needs_classified_target()));
         txn.rollback_to_savepoint("a", &mut ss).unwrap();
         assert!(txn
             .guarded_wiring()
-            .is_some_and(|w| w.copy_persistent_only()));
+            .is_some_and(|w| w.copy_needs_classified_target()));
     }
 
     /// 各単位の kinds は互いに素（単位が高々 1 つに定まる前提）。

@@ -99,6 +99,7 @@ pub(crate) fn body_column_index(schema: &TableSchema) -> Result<usize, SqlSurfac
         | ColumnType::Interval
         | ColumnType::Bit(_)
         | ColumnType::Oid
+        | ColumnType::Reg(_)
         | ColumnType::HalfVec(_)
         | ColumnType::Int8Vec(_)
         | ColumnType::SparseVec(_)
