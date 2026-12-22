@@ -26,7 +26,7 @@ fn check(cases: &[Case<'_>]) {
     for c in cases {
         for entry in [Entry::Simple, Entry::Extended] {
             let out = same_as_oracle("sql4339-ctas", entry, c);
-            assert!(!out[0].starts_with("0A000"), "{:?}: {out:?}", c.stmts);
+            assert_accepted(c, &out);
         }
     }
 }

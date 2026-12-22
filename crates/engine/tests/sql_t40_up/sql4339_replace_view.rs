@@ -82,7 +82,7 @@ fn schema_or_replace_matches_autocommit() {
     for case in cases.iter().chain([&after_drop]) {
         for entry in [Entry::Simple, Entry::Extended] {
             let out = same_as_oracle("sql4339-replace", entry, case);
-            assert!(!out[0].starts_with("0A000"), "{:?}: {out:?}", case.stmts);
+            assert_accepted(case, &out);
         }
     }
 }
@@ -254,7 +254,7 @@ fn or_replace_after_wired_renames_matches_autocommit() {
     for case in &cases {
         for entry in [Entry::Simple, Entry::Extended] {
             let out = same_as_oracle("sql4339-renamed", entry, case);
-            assert!(!out[0].starts_with("0A000"), "{:?}: {out:?}", case.stmts);
+            assert_accepted(case, &out);
         }
     }
 }

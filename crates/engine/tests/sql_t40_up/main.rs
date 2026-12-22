@@ -366,6 +366,7 @@ mod sql4339_alter_table;
 mod sql4339_common;
 mod sql4339_ctas;
 mod sql4339_replace_view;
+mod sql4339_tenants;
 mod sql4344_revoke_sqlstate_after_ddl;
 mod sql4345_guarded_mixtures;
 mod sql4346_oracle;

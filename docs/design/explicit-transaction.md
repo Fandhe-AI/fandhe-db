@@ -656,7 +656,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | 表 | 一時表の `CREATE TEMP TABLE`・`DROP TABLE` | 一時ストア＋`SessionTempCatalog`。現状は Tx 内で `0A000`（temp-table.md） | 積む | #3313 | 一時 write txn（`ensure_temp_txn`）と `session_at_begin` の復元で巻き戻す。永続表と一時表を混ぜた DROP は従来どおり `0A000` |
 | 索引 | `CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX` | 自前（`create_index_bound`・`drop_index`）。`_in_txn` 本体なし | 積む（本体を分離する） | #3313 | redb 内の索引カタログ世代を鍵にするキャッシュへ載せない（V4） |
 | 索引 | 一時表の索引 DDL | `temp_route` で `0A000` | 積む | #3313 | 一時側の write txn に積む |
-| VIEW | `CREATE VIEW`・`DROP VIEW [CASCADE]` | 自前。`drop_view_in_txn` あり | 積む（実装済み。「#3315 の実装記録」） | #3315 | `CREATE OR REPLACE VIEW` は DDL を積む前なら受理（#3554。「#3554 の実装記録」）。DDL を積んだ後の `OR REPLACE`・列別名／`WITH CHECK OPTION` つきは `0A000`（受け皿は #3533） |
+| VIEW | `CREATE VIEW`・`DROP VIEW [CASCADE]` | 自前。`drop_view_in_txn` あり | 積む（実装済み。「#3315 の実装記録」） | #3315 | `CREATE OR REPLACE VIEW` は DDL を積む前なら受理（#3554。「#3554 の実装記録」）。DDL を積んだ後と SCHEMA 配下の受理範囲は「#4339 の実装記録」。列別名／`WITH CHECK OPTION` つきの残る拒否は #3533 |
 | VIEW | マテビューの作成・`REFRESH [CONCURRENTLY]`・`DROP`・マテビューの索引 | 自前。`create_materialized_view_in_txn` などあり | `CREATE MATERIALIZED VIEW`（Issue #3555 の一部。「#3555 の実装記録」）と `REFRESH [CONCURRENTLY]`・`DROP`（Issue #3703。「#3703 の実装記録」）を受理。実行境界は autocommit と同じで、実行者の文脈だけを Tx 内で評価し、他文脈は印を立てて COMMIT の成功後にジョブを起こす（Issue #3945。`matview-materialization-boundary.md` の 3.7）。マテビューへの `CREATE [UNIQUE] INDEX`・`DROP INDEX` は確定済み・同じ Tx で作ったマテビューのどちらにも通る（`create_matview_index_in_txn` が write txn 上で解決する）。包含の保証（走査する実体が包含される文脈のものだけ）が成り立つのは、この PR の認可を経て同じ Tx で作ったマテビューに限る。UNIQUE 索引の走査は、どちらも実行者の文脈の実体だけに限る（#3865。他文脈の実体は読まない。3 テナントの越境は #3866 の `table_rls/table42_matview_unique_cross_tenant.rs` で固定）。DDL を積んだ後の CREATE・REFRESH・DROP と SCHEMA 配下の CREATE・REFRESH は `0A000`（受け皿 #3533） | #3555 | 実体化の実行境界の設計記録（Proposed）: [matview-materialization-boundary.md](matview-materialization-boundary.md)。本体を共有 write txn 版と autocommit の包みに分けた（第 2 の実装を作らない）。REFRESH・DROP の Tx 内の受理は #3703 で実装した（他文脈の実体に触れない境界。「#3703 の実装記録」） |
 | SEQUENCE | `CREATE`／`ALTER`（`RESTART` を含む。#3554）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は #3554 で受理し、メモリ上の現在値は COMMIT 成功の直後に permit を保持して捨てる。RESTART の後の `nextval`・`setval`・`DEFAULT nextval` は #3702 で受理した（write txn 単位の Tx カーソル。「#3702 の実装記録」）。RESTART の無い `ALTER SEQUENCE` のオプション変更・`DROP SEQUENCE` の後は #3779 で受理した（「#3779 の実装記録」）。`RENAME TO` の後は `0A000`（受け皿は #3782） |
 | SCHEMA | `CREATE`（要素つきは DDL を積む前。#3554）／`DROP`（`CASCADE` を含む。#3554）／`ALTER SCHEMA ... RENAME TO` | 自前（`namespace.rs` の `*_gated`）。`*_gated_in_txn` 本体を分離 | 積む（実装済み） | #3315 | DDL を積んだ後の要素つき `CREATE SCHEMA`・SCHEMA 配下の関係の DDL は `0A000`（受け皿は #3533。`ALTER TABLE ... SET SCHEMA` は #4026 で受理）。matview を含む SCHEMA の `DROP SCHEMA ... CASCADE` は #3703 で受理した |
@@ -5634,10 +5634,10 @@ Tx は失敗状態になり、部分適用しない。
 
 | 形 | 固定文言 | 理由 |
 | -- | -------- | ---- |
-| `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` の後の後続文 | `...after SCHEMA DDL inside a transaction block yet`（`COPY` は `...after DDL inside a transaction block yet`） | 旧名・新名の解決が確定済みカタログと食い違い、他の SCHEMA・`public` の同名へ落ちる fail-open を防ぐ |
+| `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` の後の後続文（CTAS を除く。CTAS は「#4339 の実装記録」で受理） | `...after SCHEMA DDL inside a transaction block yet`（`COPY` は `...after DDL inside a transaction block yet`） | 旧名・新名の解決が確定済みカタログと食い違い、他の SCHEMA・`public` の同名へ落ちる fail-open を防ぐ |
 | 空の SCHEMA の `DROP SCHEMA`（RESTRICT）の後の後続文 | 空の SCHEMA を足した後と同じ範囲を受理（#4338）。ほかは `0A000` のまま | 「#4338 の実装記録」の残る拒否 |
-| 要素つき `CREATE SCHEMA` の後の後続文、および SCHEMA の DDL の後の要素つき `CREATE SCHEMA` | `...after creating a relation inside a schema in a transaction block yet` ほか | 前提の照合（`view_precheck_blocked`）が結線されていない |
-| `CREATE SCHEMA` 直後の表・型以外の DDL（`CREATE VIEW`・`CREATE SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・索引・GRANT 等） | SCHEMA の DDL の文言 | 作成先・採番の解決が write txn を読まない |
+| 要素つき `CREATE SCHEMA` の後の後続文（CTAS を除く。#4339 で受理）、および SCHEMA の DDL の後の要素つき `CREATE SCHEMA` | `...after creating a relation inside a schema in a transaction block yet` ほか | 前提の照合（`view_precheck_blocked`）が結線されていない |
+| `CREATE SCHEMA` 直後の表・型以外の DDL（`CREATE VIEW`・`CREATE SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・索引・GRANT 等。`ALTER TABLE` の `ADD COLUMN`・`ALTER COLUMN TYPE` は #4339 で受理） | SCHEMA の DDL の文言 | 作成先・採番の解決が write txn を読まない |
 | SCHEMA 配下に表・型を作った後の結合 DML とその EXPLAIN | 同上 | 未修飾名の点照会が確定済みカタログで `public` の同名へ落ちる |
 | 同上の後の SEQUENCE の関数を呼ぶ拡張 Execute・拡張 `COPY`、`COPY (SELECT current_schema()) TO`、`current_schema()` を内側に持つ CTAS・データ変更 CTE | 同上 | 未修飾の SEQUENCE 名・現在の SCHEMA の実行時の解決が write txn を読まない |
 | SCHEMA 配下の関係を作った後の生の `ParsedSql`、DDL の前に Bind した portal | `the portal was bound before DDL in this transaction; bind it again` ほか | 照合の根拠が無い |
@@ -6762,7 +6762,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 | --- | --- |
 | `removed` の後の CTAS・非 DDL 文 | #4335 |
 | guarded（権限系）の後の CTAS | 受理済み（#4347） |
-| SCHEMA の DDL の後の CTAS | #4339 |
+| SCHEMA の DDL の後の CTAS | 受理済み（#4339） |
 
 ### テスト
 
@@ -6777,7 +6777,7 @@ SQL-80・SQL-63・TABLE-43 のポインタ。基準（オラクル）は「同�
 ## #4337 の実装記録
 
 - 関連: SQL-80・WIRE-15 のポインタ。親 #3533。DDL を積んだ Tx のカーソル（`DECLARE`・`FETCH`・`MOVE`・`CLOSE`）を受理する。
-- 「結線しない形」「未対応の形」の「カーソル」は、表・ビュー・`dropped` 系の DDL の後は受理済み。guarded の種別の後は #3533（専用の受け皿は未起票。#4346 の記録を参照）、`removed` の後は #4335、SCHEMA の DDL の後は #4339、`WITH HOLD`・`CLOSE ALL` は #3534 のまま閉じる。
+- 「結線しない形」「未対応の形」の「カーソル」は、表・ビュー・`dropped` 系の DDL の後は受理済み。guarded の種別の後は #3533（専用の受け皿は未起票。#4346 の記録を参照）、`removed` の後は #4335、SCHEMA の DDL の後は #3533、`WITH HOLD`・`CLOSE ALL` は #3534 のまま閉じる。
 
 ### 受理した形
 
@@ -7025,7 +7025,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 ### 対象外
 
 - 最上位のルーチン呼び出しと `DO`: 意図的な拒否（#3729・#3854）
-- 関数 DDL の後の UDF 呼び出し: #4350。SCHEMA の DDL の後の CTAS: #4339。SCHEMA 配下の作成の後の後続文: #4355
+- 関数 DDL の後の UDF 呼び出し: #4350。SCHEMA の DDL の後の CTAS: #4339 で受理（guarded との併用は対象外）。SCHEMA 配下の作成の後の後続文: #4355
 - guarded の Tx のカーソル: #3533（専用の Issue は未起票）
 - 改名の結線（`Writer`）の Tx で、同じ Tx で別ロールが作った表を読むと `42P01` でなく `42501` になる差（`CREATE TABLE` でも同じ既存の差）: 受け皿の Issue は未起票
 - 一時表の経路: #4341。`removed` の残形: #4335。DDL の後の `SET ROLE`: #4354
@@ -7312,3 +7312,57 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - wire の `sql4338_txn_schema_ddl_followup`: `SET SCHEMA` と空の `DROP SCHEMA` の後の簡易クエリ・拡張クエリ・暗黙 Tx・`COPY`。
 - `sql4338_isolation`: DDL の前に Bind した portal、ACL の対象、後続の `GRANT`、`COPY`、3 テナント、空の `DROP SCHEMA`、遅延制約、`ROLLBACK TO`、権限 DDL との混在、名前を再利用する改名の後の DDL・権限系の文、`search_path` 上の移動先が `public` の同名を隠す形。
 - PostgreSQL 17 との照合は本件では実行していない（改名の再利用の形は #4330 の実測を参照）。
+
+## #4339 の実装記録（Tx 内の SCHEMA 配下の OR REPLACE VIEW と、SCHEMA の DDL の後の CTAS・ALTER TABLE。SQL-52・SQL-80・TABLE-27・TABLE-41 のポインタ。親 #3533）
+
+### 受理した形
+
+基準は同じ DDL を autocommit で先に確定させた世界。受理の根拠は本 Issue の受入基準と #4331 の決定。
+
+| 形 | 条件 |
+| -- | ---- |
+| SCHEMA 配下の `CREATE OR REPLACE VIEW` | DDL を積む前と、表の DDL・`dropped`・作り直し・結線済みの改名の後。置換の後の後続文は閉じたまま（#4335） |
+| 結線済みの `RENAME TO`・`RENAME COLUMN` の後の `CREATE OR REPLACE VIEW`（public も同じ） | 名前を取り直す改名（`removed`）は除く |
+| 空の SCHEMA の変更の後（配下へ表・型を作った後を含む）の `ALTER TABLE` | `ADD COLUMN`（複数アクションは全部が `ADD COLUMN`）と単独の `ALTER COLUMN TYPE`。`SERIAL`・`IDENTITY`・`DEFAULT` の SEQUENCE 呼び出し・一時表を除く |
+| `ALTER SCHEMA ... RENAME TO`・要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`・同名 SCHEMA の作り直しの後の CTAS | 本文と作成先を共有 write txn で解決する。名前を消す DDL・改名・列の削除・作り直し・guarded を伴わないこと |
+
+- SCHEMA の改名の後は、旧名のままの `search_path` では未修飾名が解決できず `42P01`（autocommit の世界と同じ）。`#3547` が固定していた「確定済みカタログで解決して `0A000`」は本節で置き換えた。
+- エラー文言の SCHEMA 名は、改名の後は新名、削除した SCHEMA は確定済みの名前を使う。
+
+### 読み取り元の監査
+
+| 箇所 | 読み取り元 | 根拠 |
+| ---- | ---------- | ---- |
+| `replace_view_in_write_txn`（SCHEMA 配下と DDL 済みの Tx） | 作成先・旧定義・循環・宣言・計画とも write txn | DDL を積む前の SCHEMA 配下も同じ経路にし、確定済みカタログの判定を増やさない |
+| `EngineCore::ctas_writer` | SCHEMA を作り変えた Tx は write txn | CTAS の作成先の判定と修飾名の解決が使う |
+| `schema_added_path_src`（簡易・拡張の Parse・Bind・Describe の未修飾名） | 同上（CTAS だけ） | CTAS 以外の文の解決源は変えない |
+| `txn_display_names` | 確定済みの名前に write txn の名前を重ねる | 自テナントの名前だけを引く |
+| `ALTER TABLE` の型名・表名 | 既存の `uses_writer_type_resolution`・`recheck_alter_table_schemas_in_write_txn` | 門（`schema_added_alter_allowed`）を開けただけ |
+
+### 残る拒否（SQLSTATE `0A000`）
+
+| 形 | 分類 |
+| -- | ---- |
+| 改名の入れ替え・元の名前への戻し・消した名前への改名の後の `CREATE OR REPLACE VIEW` | 意図的な拒否（旧名の ACL・ポリシーが別の表に効く経路を断つ安全弁。#4331 の決定） |
+| SCHEMA の DDL の後の `CREATE VIEW`・`CREATE OR REPLACE VIEW`、作り変え（`schema_reshaped`）の後の `ALTER TABLE` | 意図的な拒否（「#4042 の整理記録」のまま） |
+| guarded の DDL の後の `CREATE OR REPLACE VIEW`、guarded と SCHEMA の作り変えを併せた CTAS | 未対応（#3533） |
+| CTAS の本文の `current_schema()` 系・SEQUENCE の関数、`SERIAL` などを足す `ALTER TABLE` とその他のアクション | 未対応（#3533） |
+| `CREATE SCHEMA` の後の `DECLARE CURSOR` | 未対応（#3533） |
+
+文言は固定で、対象の名前・存在・件数・テナントを含まない。
+
+### 注記の処置
+
+- `#4339` を指していた `tracked:` 注記は、受理した固定は外し、閉じたままの固定は #3533 へ付け替えるか `intentional:` だけを残した。
+
+### テスト
+
+- `sql4339_replace_view`・`sql4339_alter_table`・`sql4339_ctas`: 簡易クエリと拡張クエリで autocommit の世界との一致（結果・SQLSTATE・Tx の状態・`COMMIT` 後の状態）と残る拒否。
+- `sql4339_tenants`: bob・carol が同名の SCHEMA・表・型・ビューを持つ世界と持たない世界で alice の応答が一致すること、未確定の DDL が別セッションから見えないこと。
+- wire の `sql4020_txn_schema_view`: psql 形の `COMMIT` と `ROLLBACK`。
+- CTAS の解決源を確定済みカタログへ戻すと `sql4339_ctas` が失敗することを、手元の一時的な変更で確かめた。
+- PostgreSQL 17 との実機照合は未実施。
+
+### 対象外
+
+- `CREATE SCHEMA` の後のカーソル・guarded の後の `OR REPLACE VIEW`: #3533。置換の後の後続文: #4335。残る拒否の突合: #4355。

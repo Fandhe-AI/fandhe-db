@@ -112,3 +112,8 @@ pub(crate) fn assert_closed(label: &str, entry: Entry, case: &Case<'_>) {
         case.stmts
     );
 }
+
+/// 先頭の文が受理されている（固定文言の拒否でない）ことを確かめる。
+pub(crate) fn assert_accepted(case: &Case<'_>, out: &[String]) {
+    assert!(!out[0].starts_with("0A000"), "{:?}: {out:?}", case.stmts);
+}
