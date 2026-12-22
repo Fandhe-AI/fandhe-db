@@ -96,6 +96,8 @@ fn run(
     sql: &str,
 ) -> (String, Option<String>) {
     let c = ctx(tenant);
+    // 拡張クエリの入口は解決テナントの束縛を要する。
+    assert!(s.bind_resolution_tenant(tenant));
     let fmt = |r: Result<(), SqlSurfaceError>| match r {
         Ok(()) => "OK".to_string(),
         Err(e) => show(&e),
@@ -218,7 +220,8 @@ fn rejection_inside_a_transaction_rolls_back_with_the_savepoint_and_commit() {
     let (_g, core) = open_core("sql39-drop-self-txn");
     setup(&core, "alice", 1);
     let c = ctx("alice");
-    for finish in [&["ROLLBACK TO s", "COMMIT"][..], &["COMMIT"][..]] {
+    // `Failed` の Tx の `COMMIT` は `25P02` で確定せず、`ROLLBACK` で閉じる。
+    for rewind in [true, false] {
         let mut s = bound(ME);
         let mut txn = core.new_session_transaction();
         let mut step = |sql: &str| {
@@ -232,8 +235,13 @@ fn rejection_inside_a_transaction_rolls_back_with_the_savepoint_and_commit() {
         assert_eq!(step("DROP ROLE me"), Err(CURRENT.to_string()));
         let after = step("CREATE ROLE after_probe").expect_err("failed tx");
         assert!(after.starts_with("25P02 "), "{after}");
-        for sql in finish {
-            step(sql).expect("finish");
+        if rewind {
+            step("ROLLBACK TO s").expect("rollback to savepoint");
+            step("COMMIT").expect("commit");
+        } else {
+            let commit = step("COMMIT").expect_err("failed tx cannot commit");
+            assert!(commit.starts_with("25P02 "), "{commit}");
+            step("ROLLBACK").expect("rollback");
         }
         assert_roles_exist(&core, "alice", &["me", "a"]);
     }

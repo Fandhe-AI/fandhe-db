@@ -12,6 +12,8 @@
 //!   `SessionState::current_role_id` だけ。ロール未束縛のセッションは、カタログ照会・名前解決より前に
 //!   `42501`（ロールの有無を示さない。fail-closed）。`RESET ROLE`・`SET ROLE NONE` は現在のロールを
 //!   セッションのロールへ戻す。
+//! - `DROP ROLE`: 実行中のセッションの現在ロール・セッションロールは削除しない（`55006`。
+//!   PostgreSQL と同じ。判定は `catalog::role` の `drop_roles_in`）。
 //! - パスワード: SCRAM-SHA-256 検証子（`engine::crypto::scram_verifier`）にして保存し、平文は保存も
 //!   エラー応答への反映もしない。salt は CSPRNG で作り、乱数源が読めなければロールを作らない。
 //! - ログイン名対応表: ロールの作成・削除・改名は `catalog::role` が同じ txn で更新する。`VALID UNTIL`
@@ -216,12 +218,14 @@ pub(crate) fn execute_create_role_in(
 }
 
 /// `DROP ROLE` を実行する。全件を 1 つの write txn で処理し、途中で失敗したら全件取り消す。
+/// `session` の現在ロール・セッションロールが対象に含まれれば `55006` で何も削除しない。
 pub(crate) fn execute_drop_role(
     storage: &Storage,
     tenant_id: &str,
+    session: &SessionState,
     stmt: &ValidatedDropRole,
 ) -> Result<DropRoleOutcome, SqlSurfaceError> {
-    execute_drop_role_in(storage, None, tenant_id, stmt).map(|(outcome, _)| outcome)
+    execute_drop_role_in(storage, None, tenant_id, session, stmt).map(|(outcome, _)| outcome)
 }
 
 /// [`execute_drop_role`] の書き込み先を選べる版（`target` の扱いは [`execute_create_role_in`] と同じ）。
@@ -229,9 +233,18 @@ pub(crate) fn execute_drop_role_in(
     storage: &Storage,
     target: Option<&redb::WriteTransaction>,
     tenant_id: &str,
+    session: &SessionState,
     stmt: &ValidatedDropRole,
 ) -> Result<(DropRoleOutcome, bool), SqlSurfaceError> {
-    match storage.drop_roles_in(target, tenant_id, &stmt.names, stmt.if_exists) {
+    let dropped = storage.drop_roles_in(
+        target,
+        tenant_id,
+        &stmt.names,
+        stmt.if_exists,
+        session.current_role_id(),
+        session.session_role_id(),
+    );
+    match dropped {
         // 第 2 要素は 1 件以上を実際に削除したか（明示 Tx が no-op の guard 印を巻き戻す判定に使う）。
         Ok(removed) => Ok((
             DropRoleOutcome {
@@ -243,6 +256,12 @@ pub(crate) fn execute_drop_role_in(
         Err(DropRolesError::HasDependents(name)) => {
             Err(SqlSurfaceError::RoleHasDependents { name })
         }
+        Err(DropRolesError::CurrentRole) => Err(SqlSurfaceError::RoleInUse {
+            detail: "current user cannot be dropped",
+        }),
+        Err(DropRolesError::SessionRole) => Err(SqlSurfaceError::RoleInUse {
+            detail: "session user cannot be dropped",
+        }),
         Err(DropRolesError::Catalog(e)) => Err(map_role_error(
             e,
             stmt.names.first().map(String::as_str).unwrap_or_default(),

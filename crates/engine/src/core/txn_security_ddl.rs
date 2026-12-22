@@ -377,6 +377,7 @@ impl EngineCore {
                     &self.storage,
                     Some(write_txn),
                     tenant,
+                    session,
                     stmt,
                 )?;
                 if !removed {
