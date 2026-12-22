@@ -86,10 +86,10 @@ fn view_writes_and_do_stay_closed() {
     }
 }
 
-/// 一時表の COPY は書き込みでも閉じたまま。RLS との混在は受理し、行セキュリティで `42501`（オラクルと同じ）。
-// tracked: #4341
+/// 一時表の `COPY FROM` は権限の DDL の後も開始できる（Issue #4341）。RLS との混在は受理し、行セキュリティで
+/// `42501`（オラクルと同じ）。
 #[test]
-fn mixtures_are_accepted_and_temp_copy_stays_closed() {
+fn mixtures_and_temp_copy_are_accepted() {
     let (core, _g) = world("sql4152-mix", false);
     let mut a = owner(0);
     run(&core, "alice", &mut a, "CREATE TEMP TABLE tmp (a TEXT)");
@@ -110,7 +110,7 @@ fn mixtures_are_accepted_and_temp_copy_stays_closed() {
         }
         let r = step(&core, "alice", &mut a, &mut txn, sql);
         let want = if sql.starts_with("COPY") {
-            "0A000|"
+            "copy-from ok"
         } else {
             "42501|new row violates row-level security policy"
         };

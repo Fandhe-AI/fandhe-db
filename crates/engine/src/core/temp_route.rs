@@ -68,6 +68,9 @@ pub struct SessionRoutedSql {
     /// 参照する一時表の識別子（同名の再作成との区別。`Temp` 経路のみ）。
     relations: Vec<TempRelationId>,
     route: Route,
+    /// 一時表の経路の文が `(` の直前に書いた名前（UDF 呼び出しかの照合に使う。Parse の後の関数の増減へ追随するため、
+    /// 判定のたびにセッションの登録簿と突き合わせる）。
+    calls: CalledNames,
     /// 振り分け時に一時カタログが未変更（世代 0）だったか。`public.` 修飾つきの準備済み文が、
     /// 一時表を持たないセッションでも世代の検査を受けるための印（世代 0 は通常「未設定」の
     /// 予約値で拒否されるが、この印がある文だけは世代 0 の一致を現行とみなす）。
@@ -90,11 +93,13 @@ impl SessionRoutedSql {
         inner: ParsedSql,
         catalog: &SessionTempCatalog,
         relations: Vec<TempRelationId>,
+        calls: CalledNames,
     ) -> Self {
         Self {
             inner,
             epoch: catalog.epoch(),
             relations,
+            calls,
             route: Route::Temp,
             fresh: false,
             path_epoch: None,
@@ -109,6 +114,7 @@ impl SessionRoutedSql {
             inner,
             epoch: catalog.epoch(),
             relations: Vec::new(),
+            calls: CalledNames::default(),
             route: Route::Persistent,
             fresh: false,
             path_epoch: None,
@@ -186,6 +192,77 @@ impl SessionRoutedSql {
             return Err(search_path_stale());
         }
         Ok(())
+    }
+}
+
+/// 字句列の「`(` の直前の名前」。UDF 呼び出しを含みうる文かを、登録簿と突き合わせて判定する。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct CalledNames {
+    /// 小文字化した非修飾の名前。
+    names: Vec<String>,
+    /// 修飾名の呼び出し形があるか。名前の解決先を照合しないため、UDF 呼び出しとみなす。
+    qualified: bool,
+}
+
+impl CalledNames {
+    pub(super) fn of(tokens: &[crate::sql::lexer::Token]) -> Self {
+        use crate::sql::lexer::Token;
+        let mut out = Self::default();
+        for w in tokens.windows(2) {
+            match w {
+                // 引用付きの `"default"` 等は `QuotedNull` で来る。式の構文段は識別子として呼び出しに解析する。
+                [Token::Ident(n) | Token::QuotedBoolWord(n) | Token::QuotedNull(n), Token::Punct('(')] => {
+                    out.names.push(n.to_ascii_lowercase())
+                }
+                [Token::QualifiedIdent { .. }, Token::Punct('(')] => out.qualified = true,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// 登録済み UDF を呼びうるか（表名と同名の関数があれば真になる。拒否側の過大判定）。
+    pub(super) fn may_call_udf(&self, udfs: &crate::sql::udf_call::UdfRegistry) -> bool {
+        self.qualified || self.names.iter().any(|n| udfs.is_name_taken(n))
+    }
+}
+
+/// 一時コアだけで完結し、DDL の状態に依らず受理できる文か（一時コアは一時 DB だけを読み書きし、
+/// Tx 中は一時表の DDL を拒否するため、永続側の未確定の DDL の影響を受けない）。
+///
+/// UDF を呼ぶ文は、EXECUTE 権限と関数名の解決が永続側の状態に依るため偽。DDL 済みの Tx の後続文ゲートと
+/// portal の版の照合が、この述語を共有する。
+pub(super) fn is_self_contained_temp(parsed: &ParsedSql, session: &SessionState) -> bool {
+    let ParsedSql::SessionRouted(routed) = parsed else {
+        return false;
+    };
+    routed.route == Route::Temp
+        && !routed.calls.may_call_udf(session.udfs())
+        && is_self_contained_form(&routed.inner)
+}
+
+/// [`is_self_contained_temp`] の文の形。許可リスト（列挙外の新しい形は偽）。
+fn is_self_contained_form(parsed: &ParsedSql) -> bool {
+    match parsed {
+        ParsedSql::ExplainJson(inner) => {
+            matches!(inner.as_ref(), ParsedSql::Statement(Statement::Explain(_)))
+        }
+        ParsedSql::Insert(_)
+        | ParsedSql::Update(_)
+        | ParsedSql::Delete(_)
+        | ParsedSql::Truncate(_)
+        | ParsedSql::UpdateFrom(_)
+        | ParsedSql::DeleteUsing(_) => true,
+        ParsedSql::Statement(stmt) => matches!(
+            stmt,
+            Statement::Select(_)
+                | Statement::Aggregate(_)
+                | Statement::Scan(_)
+                | Statement::Explain(_)
+                | Statement::Join(_)
+                | Statement::SetOperation(_)
+        ),
+        _ => false,
     }
 }
 
@@ -390,7 +467,10 @@ impl EngineCore {
             if let Some(entry) = temp.get(stmt.table()) {
                 let relations = vec![entry.id];
                 return Ok(ParsedSql::SessionRouted(Box::new(SessionRoutedSql::temp(
-                    classified, temp, relations,
+                    classified,
+                    temp,
+                    relations,
+                    CalledNames::default(),
                 ))));
             }
             return Err(crate::sql::temp_catalog::temp_table_unsupported());
@@ -425,6 +505,7 @@ impl EngineCore {
         }
         let store = session.temp_rows_arc().ok_or_else(internal)?;
         let core = store.core()?;
+        let calls = CalledNames::of(&tokens);
         let routed = core.parse_tokens(tokens)?;
         // Issue #2059（SQL-76 (6)）: `EXPLAIN (FORMAT JSON)` の包みは、中身が一時コアで実行できる
         // `EXPLAIN` のときに限り振り分け可否を中身で判定する（FORMAT TEXT と JSON の受理範囲を揃える）。
@@ -443,7 +524,7 @@ impl EngineCore {
             .map(|e| e.id)
             .collect();
         Ok(ParsedSql::SessionRouted(Box::new(SessionRoutedSql::temp(
-            routed, temp, relations,
+            routed, temp, relations, calls,
         ))))
     }
 
@@ -474,6 +555,7 @@ impl EngineCore {
                     parsed,
                     session.temp_tables(),
                     Vec::new(),
+                    CalledNames::default(),
                 ))));
             }
         }
@@ -1071,8 +1153,10 @@ impl EngineCore {
             &mut prepared.dummy_parsed,
             ParsedSql::Statement(Statement::ShowTimeZone),
         );
-        prepared.dummy_parsed =
-            ParsedSql::SessionRouted(Box::new(SessionRoutedSql::temp(inner, temp, relations)));
+        let calls = CalledNames::of(&prepared.tokens);
+        prepared.dummy_parsed = ParsedSql::SessionRouted(Box::new(SessionRoutedSql::temp(
+            inner, temp, relations, calls,
+        )));
         prepared.route = PreparedRoute::Temp(store);
         Ok(prepared)
     }
@@ -1294,8 +1378,8 @@ impl EngineCore {
     /// 追加した列を参照する文も Parse できるようにする。結果の準備済み文には Tx の表・索引の見え方の版を刻み、
     /// Bind・Execute が現在の版と照合する（食い違えば再 Parse して公告済みの内容と照合する）。
     /// DDL を積んでいない Tx・自動コミットでは従来の入口と同じ（版は `None`）。一時表の経路の文は版を刻まない
-    /// （版は常に `None`）。そのため DDL 済みの Tx の Execute は、版の不一致として DDL・Tx 制御・`SET`/`SHOW` 以外を
-    /// `0A000` で拒否する（一時表の文が永続表も参照しうるため受理しない fail-closed。未対応で受け皿は #4341。経緯は `docs/design/explicit-transaction.md` の「#3817 の実装記録」）。
+    /// （版は常に `None`）。そのため DDL 済みの Tx の Execute は版の不一致として閉じる。例外は一時コアだけで完結する文
+    /// （[`is_self_contained_temp`]）と一時表の結合 DML で、版を照合せず受理する。
     pub fn parse_sql_prepared_with_declared_in_txn(
         &self,
         session: &SessionState,
@@ -1974,6 +2058,7 @@ impl EngineCore {
                     inner,
                     epoch: prepared_routed.epoch,
                     relations: prepared_routed.relations.clone(),
+                    calls: prepared_routed.calls.clone(),
                     route: Route::Temp,
                     fresh: false,
                     path_epoch: None,
@@ -2204,7 +2289,10 @@ impl EngineCore {
         }
         if is_copy {
             super::txn_ddl::check_prepared_portal_after_ddl(session, txn, prepared, parsed)?;
-            super::txn_ddl::check_post_ddl_copy(txn, super::txn_ddl::copy_is_persistent(parsed))?;
+            super::txn_ddl::check_post_ddl_copy(
+                txn,
+                super::txn_ddl::CopyTarget::of_parsed(parsed),
+            )?;
             // `dropped` は簡易クエリ（#3773・#3774）と同じ範囲で拡張クエリも受理する（Issue #4046）。宛先の再解決は
             // 下の重ね見の区間で write txn を読み、確定済みカタログへ落とさない（消した関係は `42P01`）。
         }
