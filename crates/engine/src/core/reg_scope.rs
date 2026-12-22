@@ -1,7 +1,7 @@
 //! OID 別名型（`regtype`・`regproc`・`regnamespace`）の解決スコープを張る入口（Issue #4386）。
 //!
-//! - 対象は最上位の FROM なし定数 SELECT の実行だけ。DML・FROM つき SELECT・EXPLAIN・入れ子の実行では
-//!   張らず、束縛が `0A000` で拒否する。
+//! - 対象は最上位の FROM なし定数 SELECT の実行だけ。DML・FROM つき SELECT・EXPLAIN では張らず、
+//!   ルーチン本体・`DO`・CTAS は `RegBlock` で無効にする（いずれも束縛が `0A000`）。
 //! - 可視集合は文と同じ読み取り元（明示 Tx では共有 write txn）から作る。列挙は自テナントのキーだけで、
 //!   共有の `public` は必要な名前の点引きだけ。キャッシュ・準備済み文への保存はしない。
 
@@ -13,7 +13,8 @@ use crate::policy::PolicyContext;
 use crate::sql::allowlist::{SqlSurfaceError, ValidatedConstSelect};
 use crate::sql::mode::SessionState;
 use crate::sql::reg_resolve::{
-    EnumEntry, RegMode, RegScope, RegSnapshot, MAX_REG_PUBLIC_PROBES, MAX_REG_SNAPSHOT_ENUMS,
+    reg_blocked, EnumEntry, RegMode, RegScope, RegSnapshot, MAX_REG_PUBLIC_PROBES,
+    MAX_REG_SNAPSHOT_ENUMS,
 };
 use crate::storage::read_source::ReadSource;
 
@@ -136,7 +137,7 @@ impl EngineCore {
         writer: Option<&redb::WriteTransaction>,
         reg_src: RegSrc<'_>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
-        if !crate::sql::const_select::uses_reg_types(validated) {
+        if reg_blocked() || !crate::sql::const_select::uses_reg_types(validated) {
             return self.execute_const_select_src(ctx, session, validated, writer);
         }
         if crate::sql::const_select::calls_routine(validated, session.udfs()) {

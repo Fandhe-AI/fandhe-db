@@ -213,6 +213,8 @@ impl EngineCore {
         query: Statement,
         after_ddl: bool,
     ) -> Result<(CreateTableAsOutcome, CtasTxnEffect), SqlSurfaceError> {
+        // 内側の問い合わせの結果は保存されるので、OID 別名型の解決を使わせない（D2）。
+        let _reg_block = crate::sql::reg_resolve::RegBlock::enter();
         let operation_id = stmt.operation_id();
         // ゲート待ちの間に同じ文が先に commit した場合（TOCTOU）も `42P07` ではなく `23505` にする。
         if operation_id.is_some() {

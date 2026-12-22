@@ -554,3 +554,196 @@ fn types_in_a_schema_without_usage_look_absent() {
     );
     assert_eq!(run(&format!("SELECT {oid}::regtype::text")), oid);
 }
+
+/// `t`（共有の `public`）と `s.t`（トリガを張れる SCHEMA 配下の表）を 1 行ずつ持つ DB。
+fn d2_world(label: &str) -> (EngineCore, CleanupGuard) {
+    let (core, g) = world(label);
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)",
+        "INSERT INTO t (id, v) VALUES (1, 'x')",
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, v TEXT)",
+    ] {
+        ok_as(&core, "alice", sql);
+    }
+    (core, g)
+}
+
+fn row_count(core: &EngineCore, table: &str) -> usize {
+    let sql = format!("SELECT id FROM {table} LIMIT 10");
+    match exec_in(core, "alice", &mut session(), &sql) {
+        Ok(SqlOutcome::Query(q)) => q.rows.len(),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// 保存される式・本文は定義の時点で拒否し、定義を残さない（D2）。
+#[test]
+// intentional: docs/design/system-catalog-tenant-boundary.md
+fn persisted_expressions_and_bodies_reject_reg_types_at_definition() {
+    let (core, _g) = d2_world("reg-d2-define");
+    ok_as(
+        &core,
+        "alice",
+        "CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    );
+    let r = "'int4'::regtype::text";
+    let sql_fn =
+        |body: &str| format!("CREATE FUNCTION g() RETURNS TEXT LANGUAGE sql AS $$ {body} $$");
+    let pl_fn =
+        |body: &str| format!("CREATE FUNCTION g() RETURNS TEXT LANGUAGE plpgsql AS $$ {body} $$");
+    let cases = [
+        // 式の文法が先に拒否する形（matview の FROM あり・なしは本文の形の `42601`）。
+        (format!("CREATE MATERIALIZED VIEW m AS SELECT id, {r} AS c FROM t"), "42601"),
+        (format!("CREATE MATERIALIZED VIEW m AS SELECT {r} AS c"), "42601"),
+        (format!("CREATE VIEW w AS SELECT {r} AS c"), "42601"),
+        (format!("CREATE TABLE c (id BIGINT PRIMARY KEY, v TEXT CHECK (v <> {r}))"), "0A000"),
+        (format!("CREATE TABLE c (id BIGINT PRIMARY KEY, v TEXT DEFAULT {r})"), "0A000"),
+        (format!("CREATE TABLE c (id BIGINT PRIMARY KEY, v TEXT GENERATED ALWAYS AS ({r}) STORED)"), "0A000"),
+        (format!("CREATE INDEX i ON t (({r}))"), "0A000"),
+        (format!("CREATE INDEX i ON t (v) WHERE v <> {r}"), "0A000"),
+        (format!("CREATE POLICY p ON t USING (v <> {r})"), "0A000"),
+        (format!("CREATE POLICY p ON t FOR INSERT WITH CHECK (v <> {r})"), "0A000"),
+        (format!("CREATE TRIGGER g BEFORE INSERT ON s.t FOR EACH ROW WHEN (NEW.v <> {r}) EXECUTE FUNCTION noop()"), "0A000"),
+        ("CREATE FUNCTION g(x TEXT) RETURNS TEXT AS x::regtype::text".to_string(), "0A000"),
+        ("CREATE FUNCTION g(x TEXT) RETURNS TEXT AS CAST(x AS regtype)::text".to_string(), "0A000"),
+        (sql_fn(&format!("SELECT {r}")), "0A000"),
+        (sql_fn("SELECT CAST('int4' AS regtype)::text"), "0A000"),
+        (pl_fn(&format!("BEGIN RETURN {r}; END")), "0A000"),
+        (pl_fn(&format!("DECLARE a TEXT; BEGIN a := {r}; RETURN a; END")), "0A000"),
+        (pl_fn(&format!("DECLARE a TEXT; BEGIN SELECT {r} INTO a; RETURN a; END")), "0A000"),
+        (format!("CREATE FUNCTION g() RETURNS TEXT LANGUAGE sql RETURN {r}"), "0A000"),
+        (format!("CREATE FUNCTION g() RETURNS TEXT LANGUAGE sql BEGIN ATOMIC SELECT {r}; END"), "0A000"),
+        (format!("CREATE FUNCTION g() RETURNS TABLE (c TEXT) LANGUAGE sql AS $$ SELECT {r} $$"), "0A000"),
+        (format!("CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := {r}; RETURN NEW; END $$"), "0A000"),
+    ];
+    for (sql, want) in &cases {
+        assert_eq!(code(&core, sql), *want, "{sql}");
+    }
+    // どれも保存されていない。
+    assert_eq!(code(&core, "DROP FUNCTION g"), "42883");
+    // 列の別名・文字列の中身はキャストではないので定義できる。
+    ok_as(
+        &core,
+        "alice",
+        "CREATE FUNCTION h() RETURNS TEXT LANGUAGE sql AS $$ SELECT 'x::regtype' $$",
+    );
+}
+
+/// 本体の中の文は、定義の検査が見えない文字列実行と `DO` でも実行時に拒否し、何も書かない（D2）。
+#[test]
+// intentional: docs/design/system-catalog-tenant-boundary.md
+fn routine_and_do_bodies_cannot_resolve_reg_types_at_runtime() {
+    let (core, _g) = d2_world("reg-d2-run");
+    // 永続ルーチンは作成したセッションから呼ぶ。
+    let mut s = session();
+    let mut create = |sql: &str| {
+        exec_in(&core, "alice", &mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    };
+    let dynamic = "EXECUTE 'SELECT ''int4''::regtype::text' INTO a";
+    create(&format!("CREATE FUNCTION g() RETURNS TEXT LANGUAGE plpgsql AS $$ DECLARE a TEXT; BEGIN {dynamic}; RETURN a; END $$"),
+    );
+    create(&format!("CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE a TEXT; BEGIN {dynamic}; NEW.v := a; RETURN NEW; END $$"),
+    );
+    create("CREATE TRIGGER tr BEFORE INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION tf()");
+    for sql in [
+        "SELECT g()".to_string(),
+        "SELECT g(), 'int4'::regtype".to_string(),
+        "INSERT INTO s.t (id, v) VALUES (1, 'y')".to_string(),
+        "DO $$ DECLARE a TEXT; BEGIN a := 'int4'::regtype::text; INSERT INTO t (id, v) VALUES (9, a); END $$".to_string(),
+        "DO $$ DECLARE a TEXT; BEGIN SELECT 'int4'::regtype::text INTO a; INSERT INTO t (id, v) VALUES (9, a); END $$".to_string(),
+        format!("DO $$ DECLARE a TEXT; BEGIN {dynamic}; INSERT INTO t (id, v) VALUES (9, a); END $$"),
+    ] {
+        let err = exec_in(&core, "alice", &mut s, &sql).expect_err(&sql);
+        assert_eq!(err.wire_code(), "0A000", "{sql}");
+    }
+    assert_eq!(row_count(&core, "t"), 1);
+    assert_eq!(row_count(&core, "s.t"), 0);
+    // 本体を抜ければ、同じスレッドの通常の SELECT は解決できる。
+    assert_eq!(show(&core, "SELECT 'int4'::regtype"), "integer");
+}
+
+/// 1 回限りの書き込みの文は、式・読み側・`RETURNING` のどこに置いても拒否し、何も書かない（D2）。
+#[test]
+// intentional: docs/design/system-catalog-tenant-boundary.md
+fn writing_statements_reject_reg_types() {
+    let (core, _g) = d2_world("reg-d2-write");
+    let r = "'int4'::regtype::text";
+    for (sql, want) in [
+        (format!("CREATE TABLE c AS SELECT {r} AS c"), "0A000"),
+        ("CREATE TABLE c AS SELECT 'int4'::regtype AS c WITH NO DATA".to_string(), "0A000"),
+        (format!("CREATE TABLE c AS SELECT {r} AS c FROM t"), "0A000"),
+        (format!("INSERT INTO t (id, v) SELECT 9, {r}"), "0A000"),
+        (format!("INSERT INTO t (id, v) SELECT id + 10, {r} FROM t"), "0A000"),
+        (format!("UPDATE t SET v = 'y' WHERE v <> {r}"), "0A000"),
+        (format!("UPDATE t SET v = 'y' WHERE id = 1 RETURNING {r}"), "0A000"),
+        (format!("DELETE FROM t WHERE v <> {r}"), "0A000"),
+        (format!("DELETE FROM t WHERE id = 1 RETURNING {r}"), "0A000"),
+        (format!("MERGE INTO t USING (SELECT 1 AS k) AS s ON t.id = s.k WHEN MATCHED THEN UPDATE SET v = {r}"), "0A000"),
+        (format!("MERGE INTO t USING (SELECT {r} AS k) AS s ON t.v = s.k WHEN MATCHED THEN DELETE"), "0A000"),
+        // 書き込みを含む CTE との同居は、主クエリの形の `42601` が先。
+        (format!("WITH w AS (INSERT INTO t (id, v) VALUES (9, 'z') RETURNING id) SELECT {r}"), "42601"),
+        (format!("WITH w AS (INSERT INTO t (id, v) VALUES (9, 'z') RETURNING id) SELECT id, {r} FROM w"), "42601"),
+    ] {
+        assert_eq!(code(&core, &sql), want, "{sql}");
+    }
+    // 明示 Tx の CTAS も同じ。
+    let mut s = session();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "BEGIN")
+        .expect("begin");
+    let sql = format!("CREATE TABLE c AS SELECT {r} AS c");
+    let err = core
+        .execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, &sql)
+        .expect_err("ctas in txn");
+    assert_eq!(err.wire_code(), "0A000");
+    for sql in [
+        format!("COPY (SELECT {r} FROM t) TO STDOUT"),
+        format!("COPY (SELECT {r}) TO STDOUT"),
+    ] {
+        let got = core.begin_copy(&ctx("alice"), &session(), &sql);
+        let code = got.err().map(|e| e.wire_code());
+        assert!(matches!(code, Some("0A000" | "42601")), "{sql}: {code:?}");
+    }
+    assert_eq!(row_count(&core, "t"), 1);
+    assert_eq!(code(&core, "SELECT c FROM c LIMIT 1"), "42P01");
+}
+
+/// 準備済み文（拡張クエリ。SQL の `PREPARE` は未対応）は解決結果を保存せず、実行のたびに解決し直す。
+#[test]
+fn prepared_statements_resolve_again_on_every_execution() {
+    let (core, _g) = world("reg-prepared");
+    for sql in [
+        "CREATE SCHEMA a",
+        "CREATE SCHEMA b",
+        "CREATE TYPE a.mood AS ENUM ('x')",
+        "CREATE TYPE b.mood AS ENUM ('x')",
+    ] {
+        ok_as(&core, "alice", sql);
+    }
+    let a = show(&core, "SELECT 'a.mood'::regtype::oid");
+    let b = show(&core, "SELECT 'b.mood'::regtype::oid");
+    let cell = |o: SqlOutcome| match o {
+        SqlOutcome::Query(q) => format!("{:?}", q.rows.first().and_then(|r| r.cells.first())),
+        other => panic!("query expected: {other:?}"),
+    };
+    let sql = "SELECT 'mood'::regtype::oid";
+    let mut s = session();
+    let prepared = core.parse_sql_prepared(sql).expect("parse");
+    // 束縛は 1 回だけ。以後の実行は同じ束縛結果を使い回す。
+    let parsed = core.bind_prepared(&prepared, &[]).expect("bind");
+    for (path, want) in [("a", &a), ("b", &b), ("a", &a)] {
+        exec_in(
+            &core,
+            "alice",
+            &mut s,
+            &format!("SET search_path TO {path}"),
+        )
+        .expect("set");
+        let want = format!("Some(Oid({want}))");
+        let extended = core
+            .execute_parsed_in_session(&ctx("alice"), &mut s, &parsed)
+            .expect("execute");
+        assert_eq!(cell(extended), want, "{path}");
+    }
+}

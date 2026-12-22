@@ -94,7 +94,43 @@ impl Drop for RegScope {
     }
 }
 
+thread_local! {
+    static BLOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 生きている間、現スレッドのスコープを無効にする RAII ガード（D2。ルーチン・`DO` の本体と CTAS の実行中）。
+/// 外側のスコープも内側で張るスコープも使えず、OID 別名型の入出力は `0A000` になる。
+pub(crate) struct RegBlock(());
+
+impl RegBlock {
+    pub(crate) fn enter() -> Self {
+        BLOCK_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+        RegBlock(())
+    }
+}
+
+impl Drop for RegBlock {
+    fn drop(&mut self) {
+        BLOCK_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// [`RegBlock`] の内側か。
+pub(crate) fn reg_blocked() -> bool {
+    BLOCK_DEPTH.with(std::cell::Cell::get) > 0
+}
+
+/// OID 別名型の入出力を許さない文脈の拒否（固定文言。入力を反射しない）。
+pub(crate) fn not_supported_here() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "reg type input and output are not supported in this context",
+    )
+}
+
 fn current_mode() -> Option<RegMode> {
+    if reg_blocked() {
+        return None;
+    }
     REG_SCOPE.with(|c| c.borrow().clone())
 }
 
@@ -102,9 +138,7 @@ fn current_mode() -> Option<RegMode> {
 pub(crate) fn require_scope() -> Result<(), SqlSurfaceError> {
     match current_mode() {
         Some(_) => Ok(()),
-        None => Err(SqlSurfaceError::feature_not_supported(
-            "reg type input and output are not supported in this context",
-        )),
+        None => Err(not_supported_here()),
     }
 }
 

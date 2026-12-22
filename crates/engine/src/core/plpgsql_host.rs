@@ -19,6 +19,7 @@
 //! DML・`SELECT` 系・単独形の `nextval`／`setval`／`lastval`（Issue #3763）だけで、DDL・Tx 制御・`SET`（`SET CONSTRAINTS` を除く。Issue #4507）・`COPY`・`USING OPERATION_ID`・`PARTITIONED` は `0A000`。
 //! `Ledgered` 構成では本体の書き込みを `23502` で拒否する。
 
+use crate::sql::reg_resolve::RegBlock;
 use std::collections::HashSet;
 
 use super::{
@@ -233,6 +234,8 @@ fn bare_literal(expr: &SqlExpr) -> Option<PlScalar> {
 
 /// `PlHost` の core 実装。1 回の起動の間だけ生きる（`'e` は `EngineCore` と Tx の寿命）。
 pub(super) struct CorePlHost<'a, 'e> {
+    /// 本体の実行中は OID 別名型の入出力を使えない（D2）。ホストの生存期間で無効にする。
+    _reg_block: RegBlock,
     pub(super) core: &'e EngineCore,
     pub(super) ctx: &'a PolicyContext,
     pub(super) session: &'a mut SessionState,
@@ -1536,6 +1539,7 @@ impl EngineCore {
         } = call;
         let mut budget = ExecBudget::new(self.plpgsql_limits, self.result_limits.max_result_rows());
         let mut host = CorePlHost {
+            _reg_block: RegBlock::enter(),
             core: self,
             ctx,
             session,
@@ -1574,6 +1578,7 @@ impl EngineCore {
             .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
         let mut budget = ExecBudget::new(self.plpgsql_limits, self.result_limits.max_result_rows());
         let mut host = CorePlHost {
+            _reg_block: RegBlock::enter(),
             core: self,
             ctx,
             session,
@@ -1640,6 +1645,7 @@ impl EngineCore {
             .with_limits(limits.max_nesting_depth(), limits.max_body_bytes());
         let mut budget = ExecBudget::new(self.plpgsql_limits, self.result_limits.max_result_rows());
         let mut host = CorePlHost {
+            _reg_block: RegBlock::enter(),
             core: self,
             ctx,
             session,
@@ -1689,6 +1695,7 @@ impl EngineCore {
     ) -> Result<TriggerOutcome, SqlSurfaceError> {
         let mut budget = ExecBudget::new(self.plpgsql_limits, self.result_limits.max_result_rows());
         let mut host = CorePlHost {
+            _reg_block: RegBlock::enter(),
             core: self,
             ctx,
             session,
@@ -1720,6 +1727,7 @@ impl EngineCore {
         // 張っていなければここで 1 回だけ確定して張る（本体の文ごとに張り直さない）。
         let _firing_clock_scope = self.trigger_firing_clock_scope()?;
         let mut host = CorePlHost {
+            _reg_block: RegBlock::enter(),
             core: self,
             ctx,
             session,
