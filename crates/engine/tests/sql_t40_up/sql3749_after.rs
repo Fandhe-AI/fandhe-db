@@ -13,8 +13,8 @@ const FIXED: &str = "0A000|not supported inside an explicit transaction: this st
 const SIMPLE_CLOSED: &[&str] = &[
     "DROP TABLE t",
     "DROP TABLE nosuch_x",
-    "ALTER TABLE t ADD COLUMN c INT",
-    "ALTER TABLE nosuch_x ADD COLUMN c INT",
+    "ALTER TABLE t DROP COLUMN body",
+    "ALTER TABLE nosuch_x DROP COLUMN c",
     "CREATE INDEX ix_x ON t (body)",
     "CREATE VIEW vv AS SELECT id FROM t",
 ];

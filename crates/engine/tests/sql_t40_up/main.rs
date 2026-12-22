@@ -359,6 +359,7 @@ mod sql4334_trigger_body_view_read;
 mod sql4336_ctas_after_rename;
 mod sql4336_drop_constraint_view_reads;
 mod sql4337_txn_cursor_after_ddl;
+mod sql4339_alter_table;
 mod sql4339_common;
 mod sql4339_replace_view;
 mod sql4344_revoke_sqlstate_after_ddl;

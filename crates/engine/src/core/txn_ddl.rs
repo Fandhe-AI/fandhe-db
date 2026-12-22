@@ -737,6 +737,23 @@ fn is_joined_dml_or_explain(parsed: &ParsedSql) -> bool {
 ///
 /// 新しい SCHEMA は空で、この Tx が writer を持つ間は他セッションが commit できないため、既存の関係の名前解決は
 /// 確定済みカタログのままで変わらない。受理するのは SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・
+/// 空の SCHEMA の変更だけを積んだ Tx（配下へ表・型を作った後を含む）で受理する `ALTER TABLE` の形（Issue #4339）。
+/// `ADD COLUMN`（複数アクションは全部が `ADD COLUMN`）と単独の `ALTER COLUMN TYPE` に限る。採番の解決は
+/// 結線していないため `SERIAL`・`IDENTITY`・`DEFAULT` の SEQUENCE 呼び出しは除く。列挙外は `false`。
+fn schema_added_alter_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
+    use crate::sql::allowlist::{InsertLiteral, ValidatedAlterTable as A};
+    fn plain_add(a: &A) -> bool {
+        matches!(a, A::AddColumn(c) if c.serial.is_none()
+            && c.identity.is_none()
+            && !matches!(c.default, Some(InsertLiteral::SequenceCall { .. })))
+    }
+    match stmt {
+        A::AlterColumnType(_) => true,
+        A::Multiple(m) => m.actions.iter().all(plain_add),
+        other => plain_add(other),
+    }
+}
+
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS（Issue #4036）も受理する。`CREATE TABLE`・`CREATE TYPE` 以外のすべての DDL は閉じたまま
@@ -763,6 +780,8 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         | ParsedSql::CreateType(_)
         | ParsedSql::ExplainAnalyze(_)
         | ParsedSql::Statement(Statement::Explain(_)) => true,
+        // 一時表を対象にする形は呼び出し元（`check_post_ddl_statement`）が閉じる。
+        ParsedSql::AlterTable(stmt) => schema_added_alter_allowed(stmt),
         // `current_schema()`・`current_schemas()` を含む定数 SELECT も受理する（Issue #4037。SCHEMA の実在は
         // 共有 write txn から引く）。
         ParsedSql::InsertSelect(_) | ParsedSql::ExplainInsert(_) => true,
@@ -988,7 +1007,8 @@ pub(super) fn check_post_ddl_statement(
             // Issue #3749: 一時表の `CREATE TABLE` は受理しない（非修飾名が write txn から解決され、確定済みカタログの
             // 一時表の解決とずれるため。fail-closed）。
             schema_added_allows(session, parsed)
-                && !(temp_routed && matches!(parsed, ParsedSql::CreateTable(_)))
+                && !(temp_routed
+                    && matches!(parsed, ParsedSql::CreateTable(_) | ParsedSql::AlterTable(_)))
         } else {
             match parsed {
                 ParsedSql::CreateSchema(_)
@@ -1065,10 +1085,12 @@ pub(super) fn check_post_ddl_statement(
     let allowed = match parsed {
         // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は受理する（作成先は共有 write txn で解決する）。
         ParsedSql::CreateTable(_) | ParsedSql::CreateType(_) => !schema_changed || added_only,
-        ParsedSql::DropTable(_)
-        | ParsedSql::AlterTable(_)
-        | ParsedSql::CreateIndex(_)
-        | ParsedSql::DropIndex(_) => !schema_changed,
+        ParsedSql::AlterTable(stmt) => {
+            !schema_changed || (added_only && !temp_routed && schema_added_alter_allowed(stmt))
+        }
+        ParsedSql::DropTable(_) | ParsedSql::CreateIndex(_) | ParsedSql::DropIndex(_) => {
+            !schema_changed
+        }
         // Issue #3315: SCHEMA の DDL は SCHEMA の DDL を積んだ後も受理する。VIEW・SEQUENCE・ENUM 型の DDL は
         // SCHEMA の DDL を積んだ後は未修飾名の作成先が確定済みカタログの `search_path` で決まるため拒否する。
         ParsedSql::CreateSchema(_) | ParsedSql::DropSchema(_) | ParsedSql::AlterSchema(_) => true,
