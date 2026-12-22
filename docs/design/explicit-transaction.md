@@ -6677,7 +6677,7 @@ Issue #3977 の `MERGE` の固定を、`UPDATE ... FROM`・`DELETE ... USING` �
 | 部分クエリ元の内側がビュー（`MERGE ... USING (SELECT ... FROM vw)`） | #4333 で受理済み（本体・`EXPLAIN` とも） |
 | matview を元にする結合 DML・`MERGE` | `tracked: #3534`（autocommit も同じ拒否） |
 | 両方ともビューの `MERGE`、INSTEAD OF つきビューを対象にする `MERGE`、CTE を入力にするビューの JOIN（`42601`） | `intentional:` |
-| `removed`・SCHEMA・guarded の Tx の `EXPLAIN` | #4335・#4338・#4345（変更なし） |
+| `removed`・SCHEMA・guarded の Tx の `EXPLAIN` | #4335・#4338・#4345（変更なし。現状は `removed` の残形を #4335、SCHEMA 配下を #4338 で受理済み。改名の 3 形は意図的な拒否） |
 
 ### テスト
 
@@ -6977,7 +6977,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 ### 対象外
 
 - 列挙外の形（結合 DML・`MERGE`・データ変更 CTE）: #4346。CTAS・SEQUENCE 関数・式の中の UDF 呼び出し: #4347
-- 関数の DDL との混在: #4350。`removed` の残形: #4335。SCHEMA 配下の DROP・RENAME: #4338（受理済み）。一時表の経路: #4341。DDL の後の `SET ROLE`: #4354
+- 関数の DDL との混在: #4350。`removed` の残形: #4335（受理済み。改名の 3 形は意図的な拒否）。SCHEMA 配下の DROP・RENAME: #4338（受理済み）。一時表の経路: #4341。DDL の後の `SET ROLE`: #4354
 - 混在での SCHEMA 配下の作成・追加後の作成（`schema_relations_created` 等）: 読み取り元を write txn にそろえる監査が済んでいないため `None` に残した（受け皿は #3533）
 
 ## #4346 の実装記録（guarded の種別の Tx の結合 DML・`MERGE`・データ変更 CTE）
@@ -7007,7 +7007,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 ### 対象外
 
 - guarded の Tx のカーソル: #3533（専用の受け皿は未起票。#4337 は close 済みで受け皿にならない）
-- CTAS・SEQUENCE 関数・式の中の UDF 呼び出し: #4347 で受理済み。関数 DDL との同居: #4350。`removed` の残形: #4335。一時表の経路: #4341
+- CTAS・SEQUENCE 関数・式の中の UDF 呼び出し: #4347 で受理済み。関数 DDL との同居: #4350。`removed` の残形: #4335（受理済み。改名の 3 形は意図的な拒否）。一時表の経路: #4341
 - COPY は既存の結線（#4154・#4345）のまま。ゲートの変更なし
 
 ## #4347 の実装記録（guarded の種別の Tx の CTAS・SEQUENCE 関数・式の中の UDF 呼び出し。SQL-80・SQL-40・SQL-52・SQL-63・RLS-13・TABLE-45 のポインタ）
@@ -7050,7 +7050,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - 関数 DDL の後の UDF 呼び出し: #4350。SCHEMA の DDL の後の CTAS: #4339 で受理（guarded との併用は対象外）。SCHEMA 配下の作成の後の後続文: #4355
 - guarded の Tx のカーソル: #3533（専用の Issue は未起票）
 - 改名の結線（`Writer`）の Tx で、同じ Tx で別ロールが作った表を読むと `42P01` でなく `42501` になる差（`CREATE TABLE` でも同じ既存の差）: 受け皿の Issue は未起票
-- 一時表の経路: #4341。`removed` の残形: #4335。DDL の後の `SET ROLE`: #4354
+- 一時表の経路: #4341。`removed` の残形: #4335（受理済み。改名の 3 形は意図的な拒否）。DDL の後の `SET ROLE`: #4354
 - PG17 の実機照合は未実施
 
 ## #4348 の設計記録（Tx 対応の UDF refresh。SQL-80・SQL-66・SQL-40・TASK-349 のポインタ。親 #3533 の F3）
@@ -7337,13 +7337,14 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 ### テスト
 
-- engine: `sql4335_matrix`（形ごとの結果・SQLSTATE・COMMIT 後の状態）・`sql4335_entries`（暗黙 Tx・`COPY`・`EXPLAIN`・拡張クエリ・3 テナント・`search_path`・巻き戻し）・`sql4335_acl`（旧 GRANT・ポリシーを引き継がない）・`txn_overlay_probe_tests`・`sql3787_removed_rejections`（改名の入れ替え・SEQUENCE の戻しと入れ替えを追加）。
+- engine: `sql4335_matrix`（形ごとの結果・SQLSTATE・COMMIT 後の状態）・`sql4335_entries`（暗黙 Tx・`COPY`・`EXPLAIN`・拡張クエリ・3 テナント・`search_path`・巻き戻し）・`sql4335_acl`（旧 GRANT・ポリシーを引き継がない。置換と権限・ポリシー・行セキュリティの DDL の混在は後者が読み取りに効く）・`txn_overlay_probe_tests`・`sql3787_removed_rejections`（改名の入れ替え・SEQUENCE の戻しと入れ替えを追加）。
 - wire-server: `sql4335_txn_removed_forms_entries`。
 - ビューの列単位の権限は未対応のため、置換で増えた列への列単位の付与は対象にならない。
 
 ### 対象外
 
-- SCHEMA 配下の形: #4338。`recreated` の後の CTAS・要素つき `CREATE SCHEMA`、`RENAME COLUMN` と `CREATE SCHEMA` の同居: #3533。
+- SCHEMA 配下の形: #4338 で受理した範囲の残り（取り直し・ビューの置換など）は #3533。`recreated` の後の CTAS・要素つき `CREATE SCHEMA`、`RENAME COLUMN` と `CREATE SCHEMA` の同居: #3533。
+- 置換と権限・ポリシー・行セキュリティの DDL を併せた Tx の、権限を通るビュー書き込み（`0A000`。guarded の DDL の後の扱いのまま）: #3533。
 - 改名の 3 形の受理: 対応しない（上の表）。
 - PG17 の実機照合（`scripts/pg17_compare/txn_ddl/drop_rename_recreate_refs.scn`）は未実施。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
@@ -7396,7 +7397,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 | 形 | 条件 |
 | -- | ---- |
-| SCHEMA 配下の `CREATE OR REPLACE VIEW` | DDL を積む前と、表の DDL・`dropped`・作り直し・結線済みの改名の後。置換の後の後続文は閉じたまま（#4335） |
+| SCHEMA 配下の `CREATE OR REPLACE VIEW` | DDL を積む前と、表の DDL・`dropped`・作り直し・結線済みの改名の後。置換の後の後続文は閉じたまま（#3533。public の置換の後は #4335 で受理済み） |
 | SCHEMA の DDL（追加・削除・改名・要素つき作成・作り直し）の後の、SCHEMA 配下の `CREATE OR REPLACE VIEW` | 名前を消す DDL・guarded を伴わないこと。表の改名・列の削除と SCHEMA の改名・`CASCADE`・要素つき作成の併用は除く |
 | 結線済みの `RENAME TO`・`RENAME COLUMN` の後の `CREATE OR REPLACE VIEW`（public も同じ） | 名前を取り直す改名（`removed`）は除く |
 | SCHEMA の DDL の後（配下へ表・型を作った後を含む）の `ALTER TABLE` | `ADD COLUMN`（複数アクションは全部が `ADD COLUMN`）と単独の `ALTER COLUMN TYPE`。`SERIAL`・`IDENTITY`・`DEFAULT` の SEQUENCE 呼び出し・一時表を除く。SCHEMA を作り変えた後は、下の CTAS と同じ併用の条件 |
@@ -7444,7 +7445,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 ### 対象外
 
-- `CREATE SCHEMA` の後のカーソル・guarded の後の `OR REPLACE VIEW`・SCHEMA の DDL の後の public のビューの `OR REPLACE VIEW`: #3533。置換の後の後続文: #4335。残る拒否の突合: #4355。
+- `CREATE SCHEMA` の後のカーソル・guarded の後の `OR REPLACE VIEW`・SCHEMA の DDL の後の public のビューの `OR REPLACE VIEW`: #3533。SCHEMA 配下の置換の後の後続文: #3533（public は #4335 で受理済み）。残る拒否の突合: #4355。
 
 ## #4341 の実装記録（`removed`・SCHEMA・guarded の Tx の一時表だけの文と、権限 DDL の後の一時表の `COPY`。SQL-80・SQL-53・SQL-40・WIRE-17 のポインタ。親 #3533）
 

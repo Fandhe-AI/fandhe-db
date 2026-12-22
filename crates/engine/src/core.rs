@@ -7244,7 +7244,7 @@ impl EngineCore {
     ) -> crate::sql::allowlist::SqlSurfaceError {
         if let crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name } = &e {
             // 同じ Tx で作ったビューは確定済みカタログに無いため、重ね見で `42809` にする
-            // （文種別の無い `TRUNCATE` 用）。
+            // （文種別の無い `TRUNCATE`・`EXPLAIN` 系用）。
             if op.is_none()
                 && crate::sql::txn_overlay::overlay_view_exists(&self.storage, name) == Some(true)
             {

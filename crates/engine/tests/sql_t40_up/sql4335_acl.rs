@@ -1,5 +1,6 @@
 //! 作り直した名前は旧オブジェクトの GRANT（列単位を含む）・ポリシーを引き継がず、置換は GRANT を保つ（SQL-80 のポインタ、Issue #4335）。比較対象は同じ DDL を autocommit で確定させた世界。
 
+use crate::sql3737_txn_update_delete_triggers::auto;
 use crate::sql3782_common::{acl_session, owner_session, Worlds};
 
 const SETUP: &[&str] = &[
@@ -140,6 +141,7 @@ fn replaced_view_keeps_grants() {
 fn retaken_name_does_not_inherit_the_policy() {
     let mut setup = SETUP.to_vec();
     setup.extend([
+        "INSERT INTO t (id, x) VALUES (1, 1)",
         "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
         "CREATE POLICY none ON t FOR SELECT USING (id < 0)",
     ]);
@@ -148,8 +150,14 @@ fn retaken_name_does_not_inherit_the_policy() {
         "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
         "INSERT INTO t (id, x) VALUES (9, 9)",
     ];
-    let w = Worlds::new("sql4335-acl-policy", &setup, &ddl);
     let stmts = ["SELECT id FROM t"];
+    // 改名前は、ポリシーが所有者の読み取りにも効く（陽性対照）。
+    let before = Worlds::new("sql4335-acl-policy-before", &setup, &[]);
+    assert_eq!(
+        before.oracle_run(&mut owner_session(), &stmts),
+        ["ok SELECT 0 []"]
+    );
+    let w = Worlds::new("sql4335-acl-policy", &setup, &ddl);
     let want = w.oracle_run(&mut owner_session(), &stmts);
     let got = w.stacked_run(&mut owner_session(), &ddl, &stmts);
     assert_eq!(got, want);
@@ -179,4 +187,100 @@ fn trigger_body_write_does_not_inherit_old_grants() {
     let got = w.stacked_split(&mut owner_session(), &mut acl_session(), &ddl, &stmts);
     assert_eq!(got, want);
     assert!(got[0].starts_with("42501"), "{got:?}");
+}
+
+/// ビューの置換と権限・ポリシー・行セキュリティの DDL を同じ Tx に積んでも、後者が後続の読み取りとビュー書き込みに
+/// 効く（Issue #4335）。置換だけの印（`recreated`）は混在を閉じないため、オラクルと一致することを固定する。
+/// 各ケースの末尾は DDL が効いたことを示す文の番号と、その応答の接頭辞。guarded の DDL の後のビュー書き込みは
+/// 権限を通っても閉じたまま（`0A000`。fail-closed）。
+#[test]
+// tracked: #3533
+fn replaced_view_mixed_with_guarded_ddl_matches_the_oracle() {
+    const REPLACE: &str = "CREATE OR REPLACE VIEW vw AS SELECT id, x FROM b";
+    const RLS: &str = "ALTER TABLE b ENABLE ROW LEVEL SECURITY";
+    const HIDE: &str = "CREATE POLICY pn ON b FOR SELECT USING (id < 0)";
+    const STMTS: &[&str] = &[
+        "SELECT id, x FROM vw",
+        "EXPLAIN SELECT id FROM vw",
+        "INSERT INTO vw (id, x) VALUES (2, -1)",
+        "UPDATE vw SET x = 7 WHERE id = 1",
+        "DELETE FROM vw WHERE id = 1",
+    ];
+    type Case = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        usize,
+        &'static str,
+    );
+    let cases: &[Case] = &[
+        (
+            "revoke-select",
+            &[],
+            &[REPLACE, "REVOKE SELECT ON vw FROM rb"],
+            0,
+            "42501",
+        ),
+        (
+            "revoke-insert",
+            &[],
+            &[REPLACE, "REVOKE INSERT ON vw FROM rb"],
+            2,
+            "42501",
+        ),
+        (
+            "grant-select",
+            &["REVOKE SELECT ON vw FROM rb"],
+            &[REPLACE, "GRANT SELECT ON vw TO rb"],
+            0,
+            "ok SELECT 1 ",
+        ),
+        (
+            "add-policy",
+            &[],
+            &[REPLACE, RLS, HIDE],
+            0,
+            "ok SELECT 0 []",
+        ),
+        (
+            "disable-rls",
+            &[RLS, HIDE],
+            &[REPLACE, "ALTER TABLE b DISABLE ROW LEVEL SECURITY"],
+            0,
+            "ok SELECT 1 ",
+        ),
+        (
+            "drop-policy",
+            &[RLS, "CREATE POLICY pa ON b FOR SELECT USING (id > 0)"],
+            &[REPLACE, "DROP POLICY pa ON b"],
+            0,
+            "ok SELECT 0 []",
+        ),
+    ];
+    for (label, extra, ddl, key, want_key) in cases {
+        let mut setup = SETUP.to_vec();
+        setup.extend(["GRANT INSERT ON vw TO rb", "GRANT DELETE ON vw TO rb"]);
+        setup.extend_from_slice(extra);
+        let w = Worlds::new(&format!("sql4335-acl-mix-{label}"), &setup, &[]);
+        let mut own = owner_session();
+        for q in *ddl {
+            auto(&w.oracle, "alice", &mut own, q);
+        }
+        for (i, stmt) in STMTS.iter().enumerate() {
+            let want = w.oracle_run(&mut acl_session(), &[stmt]);
+            let got = w.stacked_split(&mut owner_session(), &mut acl_session(), ddl, &[stmt]);
+            // 読み取りと権限の拒否はオラクルと一致する。権限を通る書き込みは閉じる側（未対応の固定文言）になる。
+            if stmt.starts_with("SELECT")
+                || stmt.starts_with("EXPLAIN")
+                || want[0].starts_with("42501: permission denied")
+            {
+                assert_eq!(got, want, "{label}: {stmt}");
+            } else {
+                assert!(got[0].starts_with("0A000"), "{label}: {stmt}: {got:?}");
+            }
+            if i == *key {
+                assert!(got[0].starts_with(want_key), "{label}: {got:?}");
+            }
+        }
+    }
 }
