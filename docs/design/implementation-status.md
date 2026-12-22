@@ -4503,3 +4503,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 記録先: `cast-conversion-rules.md`「Issue #4385 で確定した差分」・`wire-type-oid-mapping.md`「Issue #4385 追記」。PG17 との照合は `scripts/pg17_compare/oid_type/`（`fandhe_only_rejections.scn` 以外は一致）。
 - テスト: `sql_oid_type.rs`（engine）、`wire_oid_type.rs`（wire-server）、`oid_value` の単体テスト、規則表の 441 セル照合。拒否の固定は `tracked: #3562`。
 - 対象外: binary 形式・Parse での OID 26 の宣言・`oid` の列型・並べ替え・集計・集合演算・代入・`pg_catalog.oid` の修飾（#3562 の P1・P3）、OID 別名の型（#4386・#4387・#4388）、カタログの提供（#3562 の I2）。
+
+## Issue #4502: WITH HOLD カーソルの未決事項の決定を ADR へ反映（WIRE-27・TASK-347・TASK-348 のポインタ。親 #3339）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。文書とコメントだけの変更で、挙動と試験の変更は無い。
+- 決定（オーナー、2026-12-22）: 失敗済みの Tx の Describe(Statement)（`FETCH`）は実装済みの `25P02` で確定。Q2 は課金式の補正とプロセス全体の合計の上限を採り、保持時間の上限は設けない。
+- 記録先: `sql-cursor-with-hold.md`（D2・「決定」節の「Q2 の再判断」・「新規の候補」・「実装記録（#4502）」）。`explicit-transaction.md` の Describe の行も決定済みに改めた。
+- 対象外: 課金式の補正と、その検証の実測（#4535）。合計の上限（#4536）。

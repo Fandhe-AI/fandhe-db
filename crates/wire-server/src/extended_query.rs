@@ -2147,8 +2147,7 @@ fn recheck_held_fetch_for_describe(
 }
 
 /// 失敗済みの Tx の Describe(Statement) を `25P02` で拒否する文か（`FETCH`）。登録簿は引かず、
-/// 指す個体に依らず拒否する。オーナーの最終決定は未で、これは候補の挙動
-/// （`docs/design/sql-cursor-with-hold.md`「未決事項（Describe(Statement)）」）。
+/// 指す個体に依らず拒否する（`docs/design/sql-cursor-with-hold.md`「決定（Describe(Statement)）」）。
 fn describe_statement_rejected_while_failed(statement: &PreparedStatement) -> bool {
     match statement {
         PreparedStatement::Parsed { parsed, .. } => matches!(
