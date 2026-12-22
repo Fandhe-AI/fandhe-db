@@ -319,6 +319,7 @@ fn catalog_relations_stay_rejected() {
 }
 
 /// B が SCHEMA・ENUM・関数を作成・削除しても、A の解決結果（成功の値も失敗の SQLSTATE・文言も）は変わらない。
+// tracked: #3562
 #[test]
 fn other_tenants_do_not_change_the_resolution_for_alice() {
     let (core, _g) = world("reg-tenants");

@@ -83,6 +83,7 @@ fn schema_prefix(core: &EngineCore, tenant: &str, schema: &str) -> String {
 }
 
 /// 共有の `public` に上限を超える ENUM があっても、解決も可視集合の中身も変わらない。
+// tracked: #3562
 #[test]
 fn shared_public_enums_are_neither_counted_nor_listed() {
     let (core, _g) = world("public");
