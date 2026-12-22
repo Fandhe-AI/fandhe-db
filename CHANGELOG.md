@@ -9,6 +9,7 @@
 
 ### Changed
 
+- カーソル（`DECLARE`）の合計 16 MiB の上限が、値の長さに加えて行とセルの構造体を数えるようになった（Issue #4535・WIRE-27 ポインタ。判断は [sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4535）」）。**挙動の変更**: 値が小さく列の多い行（`NULL` が多い行など）では、`DECLARE` が `54000` になる行数が減る。上限の値・SQLSTATE・文言は変えていない。避けるには、不要なカーソルを `CLOSE` する・`LIMIT` で行数を絞る・列を絞る。
 - `oid` 型（符号なし 32 ビット。式・結果列専用）を追加した。text 入出力（`'123'::oid`・`CAST(.. AS oid)`）、int2・int4・int8・text・varchar とのキャスト、`oid` どうしと整数・型なし文字列リテラルとの比較（`= <> < <= > >=`）を受理する。RowDescription の型 OID は 26（Issue #4385・SQL-47 ポインタ。判断は [cast-conversion-rules.md](docs/design/cast-conversion-rules.md)「Issue #4385 で確定した差分」）。binary 形式・列型・並べ替えなどは `0A000`（#3562）。
   BREAKING CHANGE: 公開 enum `catalog::ColumnType`・`sql::exec::Cell`・`sql::cast::CastType`・`sql::cast::CastKind`・`sql::cast_value::CastSrc`・`CastDst`・`sql::ddl_column_type::SqlColumnTypeName`・`sql::udf_call::ExprType`・`ExprValue` に variant `Oid` を追加した（網羅 `match` の下流はコンパイルできなくなる。移行は腕の追加）。
 - `DISCARD ALL` を受理し、セッションの状態（持ち越したカーソル・名前付きの準備済み文・ロール・設定・一時表・採番状態ほか）をまとめて初期化するようにした（Issue #3545・WIRE-27 ポインタ。範囲と PG17 との差は [discard-all.md](docs/design/discard-all.md)）。Tx の中・複数文・先行 Execute のある Sync 区間は `25001`、個別形（`PLANS`・`SEQUENCES`・`TEMP`）は `0A000`。

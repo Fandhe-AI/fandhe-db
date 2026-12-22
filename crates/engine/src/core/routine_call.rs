@@ -362,7 +362,7 @@ impl EngineCore {
                 txn,
             };
             // 走査結果の分を先に計上し、採番結果は 1 行ごとに保持前へ累計して上限（1 GiB）で打ち切る。
-            let mut total = crate::sql::cursor::estimate_result_bytes(&result);
+            let mut total = crate::sql::cursor::estimate_result_value_bytes(&result);
             for _ in &result.rows {
                 crate::interrupt::check()?;
                 let cells =

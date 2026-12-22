@@ -6,6 +6,7 @@
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
+use engine::sql::exec::{Cell, ResultRow};
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::{SessionTransaction, TransactionStatus};
 use engine::sql::SqlOutcome;
@@ -521,6 +522,145 @@ fn commit_within_byte_budget_succeeds_without_recharge() {
         "DECLARE h4 CURSOR WITH HOLD FOR {}",
         big_select(1)
     ));
+}
+
+// --- 課金値は行とセルの構造体を含む（#4535）-----------
+
+const WIDE_COLUMNS: usize = 200;
+
+/// 1 本の課金値（構造体だけ）がセッション上限の約 2/5 になる行数。2 本は収まり 3 本目は収まらない。
+fn wide_rows() -> u64 {
+    let row = std::mem::size_of::<ResultRow>() + WIDE_COLUMNS * std::mem::size_of::<Cell>();
+    (engine::sql::cursor::MAX_CURSOR_BYTES_PER_SESSION * 2 / 5 / row) as u64
+}
+
+/// 全列 `NULL` の行を、テナントごとに [`wide_rows`] 行（Private）持つ engine。
+fn new_wide_core(tenants: &[&str]) -> (EngineCore, std::path::PathBuf) {
+    use engine::catalog::{ColumnDef, ColumnType, TableSchema};
+    let path = unique_db_path("sql-cursor-with-hold-wide");
+    let storage = Storage::open(&path).expect("open storage");
+    let columns = (0..WIDE_COLUMNS)
+        .map(|i| ColumnDef::new(format!("c{i}"), ColumnType::Text, true))
+        .collect();
+    storage
+        .create_table(&TableSchema::new("wide", columns))
+        .expect("create table");
+    let engine = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    for (t, tenant) in (0u64..).zip(tenants) {
+        let base = tenant_base(tenant);
+        let values: Vec<String> = (1..=wide_rows())
+            .map(|n| format!("({}, NULL)", base + n))
+            .collect();
+        let sql = format!(
+            "INSERT INTO wide (id, c0) VALUES {} USING OPERATION_ID 'wide-{t}'",
+            values.join(", ")
+        );
+        engine
+            .execute_sql_in_session(&ctx(tenant), &mut SessionState::default(), &sql)
+            .expect("seed wide rows");
+    }
+    (engine, path)
+}
+
+fn tenant_base(tenant: &str) -> u64 {
+    match tenant {
+        "alice" => 0,
+        "bob" => 100_000,
+        _ => 200_000,
+    }
+}
+
+fn wide_declare(name: &str, hold: &str) -> String {
+    let columns: Vec<String> = (0..WIDE_COLUMNS).map(|i| format!("c{i}")).collect();
+    format!(
+        "DECLARE {name} CURSOR {hold} FOR SELECT {} FROM wide LIMIT {}",
+        columns.join(", "),
+        wide_rows()
+    )
+}
+
+/// `NULL` だけの行でも持ち越し分の構造体が予算を使う。2 本まで持ち越せて 3 本目は `54000`。
+// intentional: docs/design/sql-cursor-with-hold.md
+#[test]
+fn held_null_rows_are_charged_for_row_and_cell_structs() {
+    let (engine, path) = new_wide_core(&["alice"]);
+    let _cleanup = CleanupGuard(path);
+    let mut c = Conn::new(&engine, "alice");
+    c.ok(&wide_declare("a", "WITH HOLD"));
+    c.ok(&wide_declare("b", "WITH HOLD"));
+    assert_eq!(c.code(&wide_declare("x", "WITH HOLD")), "54000");
+
+    // Tx の中でも持ち越し分と合算され、`ROLLBACK` 後も持ち越し済みの 2 本は読める。
+    c.ok("BEGIN");
+    assert_eq!(c.code(&wide_declare("x", "WITHOUT HOLD")), "54000");
+    c.ok("ROLLBACK");
+    assert_eq!(c.fetch("FETCH 1 FROM a"), vec![1]);
+    assert_eq!(c.fetch("FETCH 1 FROM b"), vec![1]);
+
+    c.ok("CLOSE a");
+    c.ok(&wide_declare("x", "WITH HOLD"));
+}
+
+/// 1 テナント分の操作列の応答（取得した行 id か、`wire_code` と文言）。
+fn budget_transcript(c: &mut Conn<'_>) -> Vec<Result<Vec<u64>, (String, String)>> {
+    let statements = [
+        wide_declare("a", "WITH HOLD"),
+        wide_declare("b", "WITH HOLD"),
+        wide_declare("x", "WITH HOLD"),
+        "FETCH 2 FROM a".to_string(),
+        "BEGIN".to_string(),
+        wide_declare("y", "WITHOUT HOLD"),
+        "ROLLBACK".to_string(),
+        "FETCH ALL FROM b".to_string(),
+        "CLOSE a".to_string(),
+        wide_declare("x", "WITH HOLD"),
+    ];
+    statements
+        .iter()
+        .map(|sql| match c.run(sql) {
+            Ok(SqlOutcome::Fetch(r)) => Ok(r.rows.iter().map(|r| r.id).collect()),
+            Ok(_) => Ok(Vec::new()),
+            Err(e) => Err((e.wire_code().to_string(), e.to_string())),
+        })
+        .collect()
+}
+
+/// 課金と `54000` の位置は、他テナントの Private 行や他セッションの持ち越しに依存しない。
+// intentional: docs/design/sql-cursor-with-hold.md
+#[test]
+fn cursor_budget_does_not_observe_other_tenants() {
+    let tenants = ["alice", "bob", "carol"];
+    let (shared, shared_path) = new_wide_core(&tenants);
+    let _shared_cleanup = CleanupGuard(shared_path);
+    for tenant in tenants {
+        let (alone, alone_path) = new_wide_core(&[tenant]);
+        let _alone_cleanup = CleanupGuard(alone_path);
+        let expected = budget_transcript(&mut Conn::new(&alone, tenant));
+
+        let mut others: Vec<Conn<'_>> = tenants
+            .iter()
+            .filter(|t| **t != tenant)
+            .map(|t| Conn::new(&shared, t))
+            .collect();
+        for other in &mut others {
+            other.ok(&wide_declare("a", "WITH HOLD"));
+            other.ok(&wide_declare("b", "WITH HOLD"));
+        }
+        assert_eq!(
+            budget_transcript(&mut Conn::new(&shared, tenant)),
+            expected,
+            "{tenant}"
+        );
+
+        let codes: Vec<usize> = (0..expected.len())
+            .filter(|&i| matches!(&expected[i], Err((code, _)) if code == "54000"))
+            .collect();
+        assert_eq!(codes, vec![2, 5], "{tenant}");
+        assert_eq!(
+            expected[3],
+            Ok(vec![tenant_base(tenant) + 1, tenant_base(tenant) + 2])
+        );
+    }
 }
 
 #[test]
