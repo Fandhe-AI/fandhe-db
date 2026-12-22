@@ -261,7 +261,7 @@ pub(crate) fn observe(
         }
         // オラクルの `BoundBeforeDdl` も、DDL を積まない Tx の拡張クエリとして流す。
         _ => parse(&core, &s, &txn, stmt).and_then(|p| {
-            core.describe_prepared_in_txn(&mut s, &mut txn, &p)?;
+            core.describe_prepared_in_txn(&s, &txn, &p)?;
             let r = core.refresh_prepared_in_txn(&s, &txn, &p)?;
             let parsed = core.bind_refreshed_in_txn(&s, &txn, &r, &[])?;
             core.describe_parsed_in_txn(&s, &txn, &parsed)?;
