@@ -558,8 +558,10 @@ fn is_search_path_statement(tokens: &[Token]) -> bool {
             || ((word(1, "SESSION") || word(1, "LOCAL")) && word(2, "search_path")))
 }
 
-/// トークン列に、一時表の名前と ASCII 大小無視で一致する識別子があるか。一致しすぎても
-/// 拒否側（fail-closed）に倒れるだけである。一時カタログが空なら常に `false`。
+/// トークン列に、一時表の名前と ASCII 大小無視で一致する識別子があるか。一時カタログが空なら常に `false`。
+///
+/// 過大一致がありうる。DDL 済みの Tx の `COPY`（`CopyTarget::of_sql`）は一致した文を一時表の経路へ通すため、
+/// 後段の `begin_copy_temp` が一時コアで検証して永続表を拒否することに依存する。
 pub(crate) fn tokens_reference_temp(tokens: &[Token], catalog: &SessionTempCatalog) -> bool {
     if catalog.is_empty() {
         return false;

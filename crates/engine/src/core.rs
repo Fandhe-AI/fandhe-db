@@ -13147,7 +13147,7 @@ impl EngineCore {
     }
 
     /// [`Self::function_acl_scope`] の、拒否集合を引く読み取り元を選べる版。`Writer` は同じ Tx の未 commit の
-    /// GRANT・REVOKE を含み、失敗しても `Latest` へ落ちない。明示 Tx の入口は `acl_writer_for` が `Some` のとき `Writer` を渡す。
+    /// GRANT・REVOKE を含み、失敗しても `Latest` へ落ちない。明示 Tx の入口は `txn_ddl::function_acl_source_for_txn` が `Some` のときその読み取り元を渡す。
     pub(crate) fn function_acl_scope_src(
         &self,
         ctx: &PolicyContext,
@@ -13470,24 +13470,9 @@ impl EngineCore {
         txn: &mut crate::sql::transaction::SessionTransaction<'e>,
         parsed: &ParsedSql,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        // 権限・USAGE の DDL だけの Tx（`txn_ddl::acl_writer_for`）は、関数 EXECUTE の拒否集合も同じ write txn から引く
-        // （同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
-        let function_acl_src = txn_ddl::acl_source_for_wired_txn(txn)
-            // 関係の DDL を積んだ混在・guarded の Tx は、確定済みの ACL（`Latest`）へ落とさず write txn で判定する
-            // （同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
-            .or_else(|| {
-                txn.guarded_wiring()
-                    .and_then(|_| txn_ddl::acl_source_for_txn(txn))
-            })
-            // 関数 DDL を積んだ Tx は、DROP で消えた ACL 行・新しい関数の既定権限を write txn から引く
-            // （確定済みの ACL へ落とさない）。
-            .or_else(|| {
-                (txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
-                    && txn.has_function_ddl())
-                .then(|| txn.write_txn())
-                .flatten()
-                .map(crate::sql::privilege_gate::read::AclSource::Writer)
-            });
+        // DDL 済みの Tx は、関数 EXECUTE の拒否集合も同じ write txn から引く（`txn_ddl::function_acl_source_for_txn`。
+        // 同じ Tx の `REVOKE EXECUTE` の後に古い ACL で通さない）。
+        let function_acl_src = txn_ddl::function_acl_source_for_txn(txn);
         let _function_acl_scope = match function_acl_src {
             Some(src) => self.function_acl_scope_src(ctx, session, src)?,
             None if txn.status() == crate::sql::transaction::TransactionStatus::Idle => {
@@ -22223,14 +22208,11 @@ impl EngineCore {
                 // `dropped` の DROP の後は Issue #3773（`COPY FROM`）・#3774（`COPY TO`）で受理する。
                 // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が版の照合を済ませてからここへ来る（Issue #3723）。
                 // 拡張クエリの `dropped` も同じ範囲で受理する（Issue #4046。入口の `arm_copy_target` が重ね見で宛先を照合する。arm から begin の間に DDL は入らない）。
-                // 永続の宛先かは字句列だけで判定する（カタログを読む前。一時表を参照する形・読めない字句列は
-                // 永続の権限判定に乗らないため偽に倒す）。
-                let is_persistent = crate::sql::lexer::tokenize_marked(sql).is_ok_and(|t| {
-                    !crate::sql::temp_catalog::tokens_reference_temp(&t, session.temp_tables())
-                });
-                if let Err(e) = txn_ddl::check_post_ddl_copy(txn, is_persistent) {
+                // 宛先は字句列だけで分類する（カタログを読む前）。
+                let target = txn_ddl::CopyTarget::of_sql(sql, session);
+                if let Err(e) = txn_ddl::check_post_ddl_copy(txn, target) {
                     // 閉じる形でも、権限を失った主体の拒否は基準と同じ `42501` にそろえる（成功・他のエラーは捨てて `e`）。
-                    let e = if is_persistent {
+                    let e = if target == txn_ddl::CopyTarget::Persistent {
                         self.copy_privilege_denied_before_closed_form(ctx, session, txn, sql)
                             .unwrap_or(e)
                     } else {
