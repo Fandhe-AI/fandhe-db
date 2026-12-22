@@ -286,10 +286,13 @@ fn verbose_of_cte_routes_agrees_with_committed_world() {
     }
 }
 
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn removed_state_stays_fixed_0a000_regardless_of_existence() {
-    let removed = ["DROP TABLE u", "CREATE VIEW u AS SELECT id FROM t"];
+    let removed = [
+        "ALTER TABLE u RENAME TO u_tmp",
+        "ALTER TABLE u_tmp RENAME TO u",
+    ];
     let mut messages = Vec::new();
     for sql in [
         // 対象が有る（t）場合と無い場合で文言が一致する。

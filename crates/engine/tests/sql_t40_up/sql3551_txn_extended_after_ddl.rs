@@ -1250,7 +1250,6 @@ fn parse_time_baseline_columns_do_not_outlive_a_rolled_back_definition() {
 /// DROP の後に同名の表を作り直した Tx（`recreated`。Issue #3784）の拡張クエリは、簡易クエリと同じく新しい表を読む。
 /// 種類の違う取り直し（表 → ビュー。`removed`）は両経路とも `0A000` で拒否する。
 #[test]
-// tracked: #4335
 fn extended_statement_after_drop_and_recreate_of_the_same_name_follows_simple_query() {
     let (core, _guard) = new_core("sql3551-recreate");
     let mut session = session_for("alice");
@@ -1281,7 +1280,7 @@ fn extended_statement_after_drop_and_recreate_of_the_same_name_follows_simple_qu
         Ok(())
     );
     simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
-    // 種類の違う取り直し（表 → ビュー）は閉じたまま。
+    // 種類の違う取り直し（表 → ビュー）も受理する（Issue #4335）。
     let mut txn2 = core.new_session_transaction();
     let mut session2 = session_for("alice");
     simple_ok(&core, "alice", &mut session2, &mut txn2, "BEGIN");
@@ -1309,7 +1308,7 @@ fn extended_statement_after_drop_and_recreate_of_the_same_name_follows_simple_qu
             "SELECT id FROM t",
             &[]
         )),
-        Err("0A000")
+        Ok(())
     );
 }
 
@@ -1868,12 +1867,11 @@ fn describe_of_join_and_union_mixes_altered_and_unchanged_tables() {
 /// 送ったときの受理・拒否（`wire_code`）が一致する（拡張クエリ経路が `EXPLAIN` の許可判定を緩めも締めもしない）。
 /// DROP の後（`dropped`。#3721 で受理）・`removed` の後も同じ。
 #[test]
-// tracked: #4335
 fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
     let setups: [&[&str]; 3] = [
         &["ALTER TABLE t ADD COLUMN extra TEXT"],
         &["DROP TABLE u"],
-        // 種類の違う取り直し（表 → ビュー）。同じ種類の作り直しは Issue #3784 で受理した（`sql3784_matrix.rs`）。
+        // 種類の違う取り直し（表 → ビュー。Issue #4335）。
         &["DROP TABLE t", "CREATE VIEW t AS SELECT id FROM u"],
     ];
     let statements = [
@@ -1916,9 +1914,8 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
             ((1, "EXPLAIN ANALYZE SELECT id FROM t"), Ok(())),
             ((1, "EXPLAIN (FORMAT JSON) SELECT id FROM t"), Ok(())),
             ((1, "EXPLAIN (VERBOSE) SELECT id FROM t"), Ok(())),
-            ((2, "EXPLAIN SELECT id FROM t"), Err("0A000")),
-            // `removed`（DROP 後の同名再作成）の後は VERBOSE も固定文言の `0A000`（#3693 の担当）。
-            ((2, "EXPLAIN (VERBOSE) SELECT id FROM t"), Err("0A000")),
+            ((2, "EXPLAIN SELECT id FROM t"), Ok(())),
+            ((2, "EXPLAIN (VERBOSE) SELECT id FROM t"), Ok(())),
         ]);
     for (i, setup) in setups.iter().enumerate() {
         for sql in statements {

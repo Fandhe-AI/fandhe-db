@@ -81,7 +81,7 @@ fn schema_changed_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
 }
 
 /// `removed`（名前が消える DDL）の Tx の `USING PLAN` は従来どおり固定文言の拒否（残る形の網羅は `sql3787_removed_rejections`）。
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn removed_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
     assert_fixed_rejection(REMOVED_CLOSED);

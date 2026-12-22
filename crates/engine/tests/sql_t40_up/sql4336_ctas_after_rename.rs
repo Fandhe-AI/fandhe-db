@@ -96,9 +96,9 @@ fn ctas_after_rename_column_matches_the_committed_world() {
     );
 }
 
-/// 旧名への CTAS は受理され、以降の非 DDL 文は `removed` の固定文言のまま（tracked: #4335）。
+/// 旧名への CTAS と、その後の読み取りを受理する（Issue #4335）。
 #[test]
-fn ctas_into_the_old_name_closes_the_rest() {
+fn ctas_into_the_old_name_keeps_reads_open() {
     let w = Worlds::new("sql4336-old", SETUP, &[]);
     let r = w.stacked_run(
         &mut ddl_session(),
@@ -106,7 +106,7 @@ fn ctas_into_the_old_name_closes_the_rest() {
         &["CREATE TABLE t AS SELECT id FROM u", "SELECT id FROM u"],
     );
     assert!(r[0].starts_with("ok"), "{r:?}");
-    assert_eq!(r[1], CLOSED);
+    assert!(r[1].starts_with("ok SELECT"), "{r:?}");
 }
 
 #[test]

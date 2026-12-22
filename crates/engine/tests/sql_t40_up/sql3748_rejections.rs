@@ -138,7 +138,7 @@ fn reshaped_in_either_order_stays_closed() {
 }
 
 /// 名前を消す DDL（`removed`）との組み合わせは閉じたまま（SCHEMA の文言）。保護対象 DDL（`guarded`）との組み合わせは受理する（Issue #4345）。
-// tracked: #4335
+// tracked: #3533
 #[test]
 fn removed_combinations_stay_closed_and_guarded_ones_are_accepted() {
     let got = run(
@@ -194,7 +194,7 @@ fn schema_functions_inside_insert_select_match_the_autocommit_world() {
 /// `removed` と組み合わさった Tx では、新しい SCHEMA 配下の修飾名の解決に共有 write txn を使わない
 /// （`42501` 等が出ない。固定文言の `0A000` か、確定済みカタログの `3F000` のどちらか）。
 /// `guarded` との組み合わせは write txn で解決し、空の SCHEMA の表は autocommit と同じ `42P01` になる（Issue #4345）。
-// tracked: #4335
+// tracked: #3533
 #[test]
 fn removed_does_not_expose_the_writer_to_qualified_names() {
     let got = run(

@@ -226,7 +226,7 @@ fn rollback_to_after_ddl_keeps_the_ddl_and_undoes_later_writes() {
 
 /// 拡張クエリの Execute が失敗して `Failed` になった後、`ROLLBACK TO` で `InTransaction` に戻り、同じ文の再送が基準と一致する。
 /// 閉じる状態（名前を消す DDL とロールの DDL の同居）の後に失敗した形は、`ROLLBACK TO` で復帰して基準と一致する。
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn failed_extended_execute_recovers_via_rollback_to() {
     let mut failed = 0;

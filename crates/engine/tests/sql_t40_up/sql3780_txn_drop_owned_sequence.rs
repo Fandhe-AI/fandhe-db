@@ -521,7 +521,7 @@ fn generation_reuse_does_not_leak_after_rollback() {
 }
 
 /// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。
-// tracked: #4335
+// tracked: #4338
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn only_this_form_changes_the_mark() {
@@ -544,7 +544,7 @@ fn only_this_form_changes_the_mark() {
             "DROP TABLE bq",
             "CREATE TABLE bq (id BIGSERIAL PRIMARY KEY)",
         ],
-        // 所有 SEQUENCE の名前の同じ種類の作り直しは Issue #3784 で受理した。種類の違う取り直しは閉じたまま。
+        // 所有 SEQUENCE の名前をビューが取り直す形も受理する（Issue #4335）。
         vec!["DROP TABLE bq", "CREATE VIEW bq_id_seq AS SELECT id FROM p"],
     ] {
         let mut s = ddl_session();
@@ -558,8 +558,8 @@ fn only_this_form_changes_the_mark() {
         let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
     }
     for (d, r) in &shown {
-        // 暗黙 SEQUENCE の自動名の取り直し（BIGSERIAL の作り直し）と、`DROP TABLE sq CASCADE`（matview を道連れにする形）が受理側。
-        if d.contains("BIGSERIAL") || d == "DROP TABLE sq CASCADE" {
+        // SCHEMA 配下を含む DROP だけが閉じる側。
+        if !d.contains("s.t") {
             assert!(!r.starts_with("0A000"), "{d}: {r}");
         } else {
             assert!(r.starts_with("0A000"), "{d}: {r}");

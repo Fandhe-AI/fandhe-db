@@ -89,7 +89,6 @@ fn bind_execute<'a>(
         .map_err(step)
 }
 
-// tracked: #4335
 #[test]
 fn statement_parsed_before_create_or_replace_view_never_reads_the_old_definition() {
     let (core, _g) = new_core("sql3554-ext-replace-view");
@@ -111,11 +110,11 @@ fn statement_parsed_before_create_or_replace_view_never_reads_the_old_definition
         &mut txn,
         "CREATE OR REPLACE VIEW v AS SELECT id, body FROM t WHERE id = 1",
     );
-    // 置換で `removed` が立つため、再 Parse の後も `check_post_ddl_statement` が拒否する（受け皿は #3533）。
-    assert_eq!(
-        bind_execute(&core, &mut s, &mut txn, &prepared).expect_err("must be rejected"),
-        "0A000"
-    );
+    // 置換の後は再 Parse して新しい定義（`id = 1` の 1 行）を読む（Issue #4335）。
+    match bind_execute(&core, &mut s, &mut txn, &prepared) {
+        Ok(SqlOutcome::Query(q)) => assert_eq!(q.rows.len(), 1),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// DDL 前に Parse した文は、RESTART の後の Bind・Execute で RESTART 後の値（Tx カーソル）で採番する

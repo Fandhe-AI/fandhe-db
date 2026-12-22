@@ -246,10 +246,9 @@ fn name_checks_follow_the_write_txn() {
     tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
 }
 
-/// 同じ Tx で DROP した名前の再作成は成功し、`removed` の印で以降の非 DDL 文は閉じる。
+/// 同じ Tx で DROP した名前の再作成は成功し、以降の読み取りも受理する（Issue #4335）。
 #[test]
-// tracked: #4335
-fn recreating_a_dropped_name_marks_removed() {
+fn recreating_a_dropped_name_keeps_reads_open() {
     let (core, _g) = world("sql3860-recreate");
     auto_ok(&core, "alice", "CREATE TABLE gone_t (n INTEGER)");
     let mut s = ddl_session();
@@ -264,8 +263,10 @@ fn recreating_a_dropped_name_marks_removed() {
         "CREATE TABLE gone_t AS SELECT id FROM src",
     );
     assert_eq!(rows_of(&out), Some(2));
-    let err = tx(&core, "alice", &mut s, &mut t, "SELECT COUNT(*) FROM src").unwrap_err();
-    assert_eq!(err.wire_code(), "0A000");
+    match tx_ok(&core, "alice", &mut s, &mut t, "SELECT id FROM gone_t") {
+        SqlOutcome::Query(q) => assert_eq!(q.rows.len(), 2),
+        other => panic!("{other:?}"),
+    }
     tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
 }
 
@@ -297,7 +298,7 @@ fn ctas_after_rename_is_accepted_and_reads_the_new_name() {
 
 /// 改名先が確定済みの名前（`removed`）の後は従来どおり固定文言の `0A000`（表も行も残らない）。
 #[test]
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 fn ctas_after_removed_ddl_is_rejected_with_the_fixed_message() {
     let (core, _g) = world("sql3860-removed");
     let mut s = ddl_session();

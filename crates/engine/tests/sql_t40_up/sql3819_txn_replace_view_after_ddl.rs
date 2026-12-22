@@ -418,8 +418,7 @@ fn rollback_to_restores_the_old_definition() {
     ));
 }
 
-/// 同じ Tx で消した名前の OR REPLACE は新規作成になり、後続の読み取りは厳格側（`0A000`）に倒れる。
-// tracked: #4335
+/// 同じ Tx で消した名前の OR REPLACE は新規作成になり、後続の読み取りは新しい定義を見る。
 #[test]
 fn drop_then_replace_same_name() {
     let (core, _g) = new_core("sql3819-drop-replace");
@@ -435,10 +434,11 @@ fn drop_then_replace_same_name() {
         &mut txn,
         "CREATE OR REPLACE VIEW v AS SELECT id FROM t",
     );
-    match tx_as(&core, "alice", &mut s, &mut txn, "SELECT id FROM v") {
-        Obs::Err(code, _) => assert_eq!(code, "0A000"),
-        o => panic!("{o:?}"),
-    }
+    tx_must(&core, &mut s, &mut txn, "SELECT id FROM v");
+    assert!(matches!(
+        tx_as(&core, "alice", &mut s, &mut txn, "SELECT n FROM v"),
+        Obs::Err("42703", _)
+    ));
     let _ = tx_as(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     let mut txn = core.new_session_transaction();
     tx_must(&core, &mut s, &mut txn, "BEGIN");
@@ -469,22 +469,14 @@ fn replace_view_is_accepted_after_create_function() {
     assert!(matches!(obs, Obs::Ok(_)), "must be accepted");
 }
 
-/// 置換済みのビューの 2 回目の置換は固定文言の `0A000` で、名前を含まない。
-// tracked: #3533
+/// 置換済みのビューの 2 回目の置換も受理し、確定させた世界と同じ結果になる（Issue #4335）。
 #[test]
-fn remaining_rejections_are_fixed_messages() {
-    let forms: [(&[&str], &str); 1] = [(
-        &["CREATE OR REPLACE VIEW v AS SELECT id, n FROM t"],
-        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
-    )];
-    for (i, (setups, form)) in forms.iter().enumerate() {
-        let (_c, _g, obs) = target(&format!("sql3819-rej{i}"), setups, form, false);
-        let Obs::Err(code, msg) = obs else {
-            panic!("{form} must be rejected")
-        };
-        assert_eq!(code, "0A000", "{form}");
-        assert!(msg.contains("not supported"), "{msg}");
-    }
+fn second_replace_is_accepted() {
+    let stmt = "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t";
+    let (_c, _g, got) = target("sql3819-second", &[stmt], stmt, true);
+    let (_c2, _g2, want) = oracle("sql3819-second-o", &[stmt], stmt, true);
+    assert_eq!(got, want);
+    assert!(matches!(got, Obs::Ok(_)), "{got:?}");
 }
 
 /// 3 テナント: 他テナントの行・SCHEMA・同名オブジェクトの有無で alice の置換の成否と文言が変わらない。

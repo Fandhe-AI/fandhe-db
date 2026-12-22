@@ -668,10 +668,11 @@ fn entries_are_accepted_after_retake_and_match_the_autocommit_world() {
 /// 先に確定した世界と同じ、後続文は表の判定（`S` = 固定文言の `0A000`、`A` = 受理で行 10・11）、Tx を COMMIT した後の
 /// カタログ（論理ダンプ）は基準世界と一致し、厳格側で ROLLBACK した後は何も残らない。
 /// 同じ種類の作り直し（表 → 表・ビュー → 索引）は Issue #3784 で、自動名の取り直し（0〜4 列）は Issue #3785 で受理した（`A`）。
-/// 残る `S`（6・7・9 列）は種類の違う明示名の取り直し・`DROP SEQUENCE` の後の `CREATE INDEX`・`RENAME` で、受け皿は #3693。
+/// 種類の違う明示名の取り直し・`DROP SEQUENCE` の後の `CREATE INDEX`（6・7 列）は Issue #4335 で受理した。
+/// 残る `S`（9 列）は消した名前への `RENAME`（意図的な拒否）。
 /// 選ばなかった組: `RENAME` を消す側にする形（`removed` で、常に `S`。#3552 の既存テスト）。
 #[test]
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 fn drop_side_by_retake_side_table() {
     const VICTIMS: [(&str, &[&str], &str); 6] = [
         (
@@ -758,11 +759,11 @@ fn drop_side_by_retake_side_table() {
     ];
     // 行 = 消す側、列 = 取り直す側（TAKERS の順）。
     const VERDICT: [&str; 6] = [
-        "AAAAAASAAS",
         "AAAAAAAAAS",
-        "AAAAAASAAS",
-        "AAAAAASSAS",
-        "AAAAAASAAS",
+        "AAAAAAAAAS",
+        "AAAAAAAAAS",
+        "AAAAAAAAAS",
+        "AAAAAAAAAS",
         "AAAAAAAAAA",
     ];
     for (vi, (vn, vpre, vdrop)) in VICTIMS.iter().enumerate() {

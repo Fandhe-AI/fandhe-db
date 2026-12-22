@@ -297,10 +297,9 @@ fn other_tenants_objects_do_not_change_alices_responses() {
     );
 }
 
-/// 表名の取り直しが結線しない形（消したビュー名）のとき、自動名の取り直しが結線済みでも後続文は固定文言の `0A000`。
-// intentional: docs/design/explicit-transaction.md
+/// 表名が消したビュー名を取り直し、自動名も取り直す形は受理する（Issue #4335）。
 #[test]
-fn unwired_table_name_retake_wins_over_wired_auto_name() {
+fn view_name_retake_with_auto_name_retake_is_accepted() {
     let ddl = [
         "DROP VIEW x",
         "DROP VIEW x_n_seq",
@@ -313,8 +312,11 @@ fn unwired_table_name_retake_wins_over_wired_auto_name() {
     ]);
     let w = Worlds::new("sql3785-mix", &all, &ddl);
     for q in ["SELECT n FROM x", "INSERT INTO x (n) VALUES (DEFAULT)"] {
+        let want = w.oracle_run(&mut ddl_role(1), &[q]);
         let mut owner = crate::sql3737_txn_update_delete_triggers::ddl_session();
         let stacked = w.stacked_split(&mut ddl_role(1), &mut owner, &ddl, &[q]);
-        assert!(stacked[0].starts_with("0A000"), "{q}: {stacked:?}");
+        assert!(stacked[0].starts_with("ok"), "{q}: {stacked:?}");
+        let got = w.stacked_run(&mut ddl_role(1), &ddl, &[q]);
+        assert_eq!(got, want, "{q}");
     }
 }

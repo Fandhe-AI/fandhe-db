@@ -108,9 +108,9 @@ fn writes_before_and_after_rename_commit_under_the_new_name() {
     );
 }
 
-/// 入れ替え・元の名前への戻し・消した名前への改名・旧名の取り直しは、確定済みカタログの名前が別のオブジェクトを
-/// 指しうるため固定文言の `0A000` で閉じたまま（対象の有無で文言が変わらない）。
-/// tracked: #4335
+/// 入れ替え・元の名前への戻し・消した名前への改名は、確定済みカタログの名前が別のオブジェクトを指しうるため
+/// 固定文言の `0A000` で閉じたまま（対象の有無で文言が変わらない）。
+/// intentional: docs/design/explicit-transaction.md
 #[test]
 fn renames_onto_committed_names_stay_closed() {
     use crate::sql3737_txn_update_delete_triggers::tx;
@@ -123,7 +123,7 @@ fn renames_onto_committed_names_stay_closed() {
     let w = Worlds::new("sql3782-closed", &setup, &[]);
     let mut who = owner_session();
     let closed = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 3] = [
         (
             &["ALTER TABLE t RENAME TO tmp", "ALTER TABLE o RENAME TO t"],
             "SELECT id FROM t",
@@ -131,10 +131,6 @@ fn renames_onto_committed_names_stay_closed() {
         (
             &["DROP TABLE o", "ALTER TABLE t RENAME TO o"],
             "SELECT id FROM o",
-        ),
-        (
-            &["ALTER TABLE t RENAME TO u", "CREATE TABLE t (id INTEGER)"],
-            "SELECT id FROM t",
         ),
         (
             &["ALTER TABLE t RENAME TO u", "ALTER TABLE u RENAME TO t"],

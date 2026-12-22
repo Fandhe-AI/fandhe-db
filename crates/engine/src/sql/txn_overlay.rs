@@ -578,7 +578,6 @@ pub(crate) fn overlay_view_absent(storage: &Storage, name: &str) -> bool {
         overlay.storage_addr == addr_of(storage)
             && overlay.non_table_scanned
             && !overlay.non_table_relations.contains(name)
-            && !matches!(overlay.schemas.get(name), Some(Some(_)))
     })
 }
 

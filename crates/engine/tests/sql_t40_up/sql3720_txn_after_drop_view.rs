@@ -830,24 +830,21 @@ fn truncate_parsed_before_drop_view_is_decided_by_the_catalog_at_execute() {
 /// Issue #3754 の追補: 同じ Tx で `DROP VIEW v` → `CREATE TABLE v` した後の `TRUNCATE v` は、名前が消える DDL の後の
 /// TRUNCATE として従来どおり固定文言の `0A000` で拒否される。古いビューの定義を見た `42809` には
 /// ならない。簡易・拡張（Parse が DROP の前後）のどれでも同じ。
-// tracked: #4335
 #[test]
-fn truncate_after_drop_view_and_create_table_is_rejected_with_0a000_not_42809() {
+fn truncate_after_drop_view_and_create_table_truncates_the_new_table() {
     let (core, _g) = path_world("sql3754-recreate");
     let pre = [
         "DROP VIEW v",
         "CREATE TABLE v (id BIGINT PRIMARY KEY, body TEXT)",
         "INSERT INTO v (id, body) VALUES (1, 'x')",
     ];
-    let expect = Resp::Err(
-        "0A000",
-        "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
-            .to_string(),
-    );
     for ext in [None, Some(false), Some(true)] {
         let mut o = obs(OPERATOR, &pre, "TRUNCATE v");
         o.ext = ext;
-        assert_eq!(run_obs(&core, &o).0, expect, "ext={ext:?}");
+        o.follow = Some("SELECT id FROM v");
+        let (first, follow) = run_obs(&core, &o);
+        assert!(!matches!(first, Resp::Err(..)), "ext={ext:?}: {first:?}");
+        assert_eq!(follow, Some(id_rows(&[])), "ext={ext:?}");
     }
 }
 
@@ -1120,12 +1117,11 @@ fn schema_scoped_views_with_acl_policy_or_trigger_can_be_dropped_in_a_transactio
     }
 }
 
-/// 消したビュー名を同じ Tx の中で取り直す形（表・ビュー・索引・SEQUENCE）は厳格側で、COMMIT 後の状態
+/// 消したビュー名を同じ Tx の中で取り直す形（表・ビュー・索引・SEQUENCE）は受理し、COMMIT 後の状態
 /// （論理ダンプ・ロール別の応答）が自動コミットで同じ順に実行した世界と一致する。旧ビューの GRANT・所有者が
 /// 新しいオブジェクトへ付いていない（GRANT 済みのロール `r` の応答が自動コミットの世界と同じ）。
 #[test]
-// tracked: #4335
-fn retaking_a_dropped_view_name_is_strict_and_leaves_no_old_acl_after_commit() {
+fn retaking_a_dropped_view_name_is_accepted_and_leaves_no_old_acl_after_commit() {
     for (label, create) in [
         ("table", "CREATE TABLE v (id BIGINT PRIMARY KEY, body TEXT)"),
         ("view", "CREATE VIEW v AS SELECT id FROM u"),
@@ -1137,12 +1133,7 @@ fn retaking_a_dropped_view_name_is_strict_and_leaves_no_old_acl_after_commit() {
         let (core, _g2) = acl_world(&format!("sql3720-rt-txn-{label}"), "granted", false);
         let pre = ["DROP VIEW v", create];
         let (r, _) = run_obs(&core, &obs(OWN, &pre, "SELECT id FROM u"));
-        if matches!(label, "view" | "index") {
-            // 消したビューの名前のビュー・索引としての作り直しは Issue #3784 で受理した（`sql3784_acl.rs`）。
-            assert_eq!(r, id_rows(&[1]), "{label}");
-        } else {
-            assert!(matches!(r, Resp::Err("0A000", _)), "{label}: {r:?}");
-        }
+        assert_eq!(r, id_rows(&[1]), "{label}");
         let script = txn_script(&core, OWN, &["BEGIN", "DROP VIEW v", create, "COMMIT"]);
         assert_eq!(script[3], Resp::Done("Commit".into()), "{label}");
         assert_eq!(dump_of(&core, "alice"), dump_of(&base, "alice"), "{label}");

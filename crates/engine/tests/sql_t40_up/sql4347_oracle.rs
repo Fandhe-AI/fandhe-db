@@ -365,7 +365,8 @@ fn committed_state_matches_the_oracle() {
 }
 
 /// 閉じる混在（関数 DDL・`removed`・SCHEMA の改名／削除）では、各形が固定文言の `0A000` で名前を含まず、Tx は `Failed` になる。
-// tracked: #4335, #4338
+// tracked: #4338
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_states_keep_forms_rejected_without_names() {
     let removed = Mix {
