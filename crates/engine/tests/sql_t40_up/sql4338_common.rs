@@ -8,6 +8,7 @@ use engine::core::EngineCore;
 use engine::sql::mode::SessionState;
 
 use crate::sql3737_txn_update_delete_triggers::{auto, ctx, ddl_session, new_core, tx};
+use crate::sql3746_common::ext;
 use crate::sql3782_common::{step_ok, tag};
 
 /// `public` と SCHEMA `s`・`s2` に同名の関係を持つ既定の構成。
@@ -42,9 +43,26 @@ const STATE: &[&str] = &[
     "SELECT nextval('s.q2')",
 ];
 
+/// 後続文の入口。`Ext` は Parse・Bind・Describe・Execute、`Implicit` は複数文メッセージの暗黙 Tx。
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Entry {
+    Simple,
+    Ext,
+    Implicit,
+}
+
+pub(crate) const ENTRIES: [Entry; 3] = [Entry::Simple, Entry::Ext, Entry::Implicit];
+
 /// 1 つの世界で `ddl`・`probe` を流し、`probe` の結果と `COMMIT` 後の状態を返す。`in_txn` が偽なら `ddl` を
 /// 先に autocommit で確定させる（基準）。
-fn world(setup: &[&str], path: &str, ddl: &[&str], probe: &str, in_txn: bool) -> Vec<String> {
+fn world(
+    setup: &[&str],
+    path: &str,
+    ddl: &[&str],
+    probe: &str,
+    in_txn: bool,
+    entry: Entry,
+) -> Vec<String> {
     let (core, _guard) = new_core("sql4338");
     let mut s = ddl_session();
     for q in setup {
@@ -64,15 +82,33 @@ fn world(setup: &[&str], path: &str, ddl: &[&str], probe: &str, in_txn: bool) ->
     }
     let mut out = Vec::new();
     {
+        let stacked: &[&str] = if in_txn { ddl } else { &[] };
         let mut t = core.new_session_transaction();
-        step_ok(&core, &mut who, &mut t, "BEGIN");
-        if in_txn {
-            for q in ddl {
-                step_ok(&core, &mut who, &mut t, q);
-            }
+        if matches!(entry, Entry::Implicit) {
+            let mut all = stacked.to_vec();
+            all.push(probe);
+            core.begin_implicit_transaction_for(&mut t, &who, &all)
+                .expect("begin implicit");
+        } else {
+            step_ok(&core, &mut who, &mut t, "BEGIN");
         }
-        out.push(tag(&tx(&core, "alice", &mut who, &mut t, probe)));
-        let _ = tx(&core, "alice", &mut who, &mut t, "COMMIT");
+        for q in stacked {
+            step_ok(&core, &mut who, &mut t, q);
+        }
+        let r = match entry {
+            Entry::Ext => tag(&ext(&core, "alice", &mut who, &mut t, probe)),
+            Entry::Simple | Entry::Implicit => tag(&tx(&core, "alice", &mut who, &mut t, probe)),
+        };
+        if matches!(entry, Entry::Implicit) {
+            if r.starts_with("ok") {
+                t.commit_implicit(&mut who).expect("commit implicit");
+            } else {
+                t.abort_implicit();
+            }
+        } else {
+            let _ = tx(&core, "alice", &mut who, &mut t, "COMMIT");
+        }
+        out.push(r);
     }
     out.extend(state(&core));
     out
@@ -89,20 +125,26 @@ fn state(core: &EngineCore) -> Vec<String> {
 
 /// `ddl` を Tx に積んだ後の `probe` の簡約表示。
 pub(crate) fn run_in_txn(setup: &[&str], path: &str, ddl: &[&str], probe: &str) -> String {
-    world(setup, path, ddl, probe, true).swap_remove(0)
+    world(setup, path, ddl, probe, true, Entry::Simple).swap_remove(0)
 }
 
 /// `ddl` の後の `probe` が基準と一致し、`0A000` で閉じていないことを確かめる。違いは `label` つきで返す。
-pub(crate) fn diff(setup: &[&str], path: &str, ddl: &[&str], probe: &str) -> Option<String> {
-    let base = world(setup, path, ddl, probe, false);
-    let got = world(setup, path, ddl, probe, true);
+pub(crate) fn diff(
+    setup: &[&str],
+    path: &str,
+    ddl: &[&str],
+    probe: &str,
+    entry: Entry,
+) -> Option<String> {
+    let base = world(setup, path, ddl, probe, false, entry);
+    let got = world(setup, path, ddl, probe, true, entry);
     // 文が失敗した Tx は `COMMIT` が巻き戻し（積んだ DDL も消える）になるため、状態は成功した組だけ比べる。
     let same = base[0] == got[0] && (!got[0].starts_with("ok") || base == got);
     if same && !got[0].starts_with("0A000") {
         return None;
     }
     Some(format!(
-        "[{path}] {ddl:?} -> {probe}\n  base {base:?}\n  got  {got:?}"
+        "[{path}] {entry:?} {ddl:?} -> {probe}\n  base {base:?}\n  got  {got:?}"
     ))
 }
 
@@ -112,7 +154,9 @@ pub(crate) fn assert_matrix(setup: &[&str], cases: &[(&[&str], &[&str])]) {
     for path in ["s, public", "public, s"] {
         for (ddl, probes) in cases {
             for probe in *probes {
-                failures.extend(diff(setup, path, ddl, probe));
+                for entry in ENTRIES {
+                    failures.extend(diff(setup, path, ddl, probe, entry));
+                }
             }
         }
     }

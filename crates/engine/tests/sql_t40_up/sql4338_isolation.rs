@@ -6,7 +6,7 @@ use engine::sql::transaction::SessionTransaction;
 
 use crate::sql3737_common::copy_in;
 use crate::sql3737_txn_update_delete_triggers::{auto, ctx, ddl_session, new_core, tx};
-use crate::sql3746_common::{ext_execute, ext_parse};
+use crate::sql3746_common::{ext, ext_execute, ext_parse};
 use crate::sql3782_common::{acl_session, owner_session, step_ok, tag, Worlds};
 use crate::sql4338_common::{assert_matrix, run_in_txn, SETUP};
 
@@ -230,8 +230,11 @@ fn empty_schema_drop_resolves_like_autocommit() {
         "SELECT current_schemas(false)",
         "SELECT id FROM t LIMIT 10",
     ] {
-        let diff = crate::sql4338_common::diff(SETUP, "s2, public", &["DROP SCHEMA s2"], probe);
-        assert_eq!(diff, None);
+        for entry in crate::sql4338_common::ENTRIES {
+            let diff =
+                crate::sql4338_common::diff(SETUP, "s2, public", &["DROP SCHEMA s2"], probe, entry);
+            assert_eq!(diff, None);
+        }
     }
 }
 
@@ -270,4 +273,130 @@ fn deferred_constraints_follow_the_moved_table() {
     }
     let r = tag(&tx(&core, "alice", &mut s, &mut t, "COMMIT"));
     assert!(r.starts_with("23503"), "{r}");
+}
+
+/// `ROLLBACK TO` で DDL を戻すと元の名前に解決し、未確定の DDL は同じテナントの別セッションから見えない。
+#[test]
+fn rollback_to_restores_names_and_ddl_stays_private_to_the_session() {
+    let (core, _g) = prepared_core("sql4338-savepoint");
+    let other = || {
+        let mut s = ddl_session();
+        tag(&core.execute_sql_in_session(&ctx("alice"), &mut s, "SELECT id FROM s.t LIMIT 10"))
+    };
+    let before = other();
+    let (mut s, mut t) = begin(&core, "s, public");
+    let draw = "SELECT nextval('q') FROM t LIMIT 1";
+    step_ok(&core, &mut s, &mut t, "SAVEPOINT a");
+    for ddl in ["DROP TABLE s.t", "ALTER SEQUENCE s.q RENAME TO z"] {
+        step_ok(&core, &mut s, &mut t, ddl);
+    }
+    assert_eq!(other(), before);
+    step_ok(&core, &mut s, &mut t, "ROLLBACK TO a");
+    let rows = tag(&tx(&core, "alice", &mut s, &mut t, draw));
+    assert_eq!(rows, "ok SELECT 1 [100]");
+}
+
+/// 権限・ロール・ポリシーの DDL と SCHEMA 配下の DDL の混在は、ACL の対象の後続文が autocommit の世界と一致するか
+/// 固定文言の `0A000` で閉じる。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn guarded_ddl_mixed_with_schema_ddl_matches_the_committed_world_or_is_closed() {
+    let setup = [
+        "CREATE ROLE ra",
+        "CREATE ROLE rb",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t (id) VALUES (1)",
+        "CREATE SCHEMA s",
+        "CREATE SCHEMA s2",
+        "CREATE SCHEMA e",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE s.w (id BIGINT PRIMARY KEY)",
+        "INSERT INTO s.t (id) VALUES (2)",
+        "INSERT INTO s.w (id) VALUES (3)",
+        "GRANT USAGE ON SCHEMA s TO rb",
+        "GRANT USAGE ON SCHEMA s2 TO rb",
+        "GRANT SELECT ON s.t TO rb",
+        "GRANT SELECT ON t TO rb",
+    ];
+    let guarded = [
+        "REVOKE SELECT ON s.t FROM rb",
+        "GRANT SELECT ON s.w TO rb",
+        "REVOKE USAGE ON SCHEMA s FROM rb",
+        "REVOKE SELECT ON public.t FROM rb",
+        "CREATE ROLE rc",
+        "ALTER TABLE s.t ENABLE ROW LEVEL SECURITY",
+    ];
+    let schema = [
+        "DROP TABLE s.w",
+        "DROP TABLE s.t",
+        "ALTER TABLE s.t RENAME TO r",
+        "ALTER TABLE s.t SET SCHEMA s2",
+        "DROP SCHEMA e",
+    ];
+    let probes = [
+        "SELECT id FROM s.r LIMIT 10",
+        "SELECT id FROM s2.t LIMIT 10",
+        "SELECT id FROM s.t LIMIT 10",
+        "SELECT id FROM s.w LIMIT 10",
+        "SELECT id FROM public.t LIMIT 10",
+    ];
+    let mut failures = Vec::new();
+    let mut accepted = 0;
+    for g in guarded {
+        for d in schema {
+            for ddl in [[g, d], [d, g]] {
+                // 片方の DDL が他方の対象を失う順は、この行列の対象外。
+                let run = |in_txn: bool, probe: &str, extended: bool| {
+                    let (core, _guard) = new_core("sql4338-guarded");
+                    let mut own = owner_session();
+                    for q in setup {
+                        let who = &mut own;
+                        if q.starts_with("GRANT") {
+                            auto(&core, "alice", who, q);
+                        } else {
+                            auto(&core, "alice", &mut ddl_session(), q);
+                        }
+                    }
+                    if !in_txn {
+                        for q in ddl {
+                            core.execute_sql_in_session(&ctx("alice"), &mut own, q)
+                                .ok()?;
+                        }
+                    }
+                    let mut t = core.new_session_transaction();
+                    step_ok(&core, &mut own, &mut t, "BEGIN");
+                    if in_txn {
+                        for q in ddl {
+                            if let Err(e) = tx(&core, "alice", &mut own, &mut t, q) {
+                                return Some(format!("{}: {e}", e.wire_code()));
+                            }
+                        }
+                    }
+                    let mut who = acl_session();
+                    Some(if extended {
+                        tag(&ext(&core, "alice", &mut who, &mut t, probe))
+                    } else {
+                        tag(&tx(&core, "alice", &mut who, &mut t, probe))
+                    })
+                };
+                for probe in probes {
+                    for extended in [false, true] {
+                        let Some(want) = run(false, probe, extended) else {
+                            continue;
+                        };
+                        let got = run(true, probe, extended).expect("stacked");
+                        if got == want {
+                            accepted += 1;
+                        } else if !got.starts_with("0A000: ") {
+                            failures.push(format!(
+                                "{ddl:?} {probe} ext={extended}\n  want {want}\n  got  {got}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(accepted > 0);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

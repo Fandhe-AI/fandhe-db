@@ -1,6 +1,6 @@
 //! SCHEMA 配下の DROP・改名・`SET SCHEMA` の後の後続文（Issue #4338。SQL-80・TABLE-27 のポインタ）。
 
-use crate::sql4338_common::{assert_matrix, run_in_txn, SETUP};
+use crate::sql4338_common::{assert_matrix, diff, run_in_txn, ENTRIES, SETUP};
 
 /// 表を読み書きする後続文。`t`・`u` は `search_path` で解決させる。
 const TABLE_PROBES: &[&str] = &[
@@ -206,7 +206,61 @@ fn sequence_functions_follow_the_rename_from_every_entry() {
                 "SELECT draw()",
                 "SELECT nextval('q2') FROM t LIMIT 1",
                 "INSERT INTO u (id, body) VALUES (nextval('q2'), 'x')",
+                "INSERT INTO public.u (id, body) VALUES (nextval('q2'), 'x')",
             ],
         )],
     );
+}
+
+/// 名前の変わる DDL と空の `DROP SCHEMA` の後の、結合 DML・CTAS・matview の作成・ビュー書き込み・`EXPLAIN`。
+#[test]
+fn joined_dml_ctas_and_explain_after_schema_ddl() {
+    let mut setup = SETUP.to_vec();
+    setup.push("CREATE SCHEMA e");
+    const PROBES: &[&str] = &[
+        "UPDATE public.u SET body = t.body FROM t WHERE u.id = 5 AND t.id = 1",
+        "DELETE FROM public.u USING t WHERE t.id = 1 AND u.id = 5",
+        "CREATE TABLE cta AS SELECT id FROM t",
+        "EXPLAIN SELECT id FROM t LIMIT 10",
+        "EXPLAIN VERBOSE SELECT id FROM t LIMIT 10",
+        "WITH d AS (DELETE FROM public.u RETURNING id) SELECT id FROM d",
+    ];
+    assert_matrix(
+        &setup,
+        &[
+            (&["DROP SCHEMA e"], PROBES),
+            (&["DROP TABLE s.w CASCADE"], PROBES),
+            (&["ALTER TABLE s.t RENAME TO r"], PROBES),
+            (&["ALTER TABLE s.t SET SCHEMA s2"], PROBES),
+        ],
+    );
+    for ddl in [
+        "DROP TABLE s.w CASCADE",
+        "ALTER TABLE s.t RENAME TO r",
+        "ALTER TABLE s.t SET SCHEMA s2",
+    ] {
+        for probe in [
+            "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
+            "UPDATE v SET id = 6 WHERE id = 5",
+        ] {
+            for entry in ENTRIES {
+                assert_eq!(diff(&setup, "public, s", &[ddl], probe, entry), None);
+            }
+        }
+    }
+}
+
+/// 空の SCHEMA の `DROP SCHEMA` の後のビュー書き込みと matview の作成は、空の SCHEMA を足した後と同じく閉じる。
+// tracked: #4355
+#[test]
+fn view_write_and_matview_after_empty_schema_drop_stay_rejected() {
+    let mut setup = SETUP.to_vec();
+    setup.push("CREATE SCHEMA e");
+    for probe in [
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t",
+        "UPDATE v SET id = 6 WHERE id = 5",
+    ] {
+        let got = run_in_txn(&setup, "public, s", &["DROP SCHEMA e"], probe);
+        assert!(got.starts_with("0A000: "), "{probe}: {got}");
+    }
 }
