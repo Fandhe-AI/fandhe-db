@@ -95,11 +95,10 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
     )
 }
 
-/// この Tx で SCHEMA 配下の表を `DROP TABLE` した後（`schema_relations_dropped`。Issue #3746。SQL-80・TABLE-27 の
-/// ポインタ）の受理判定。`search_path = s, public` で `s.t` を消した後の未修飾の `t` は `public.t` へ解決されうる
-/// ため、Tx 制御・セッション変数の `SET`/`SHOW` 以外を固定文言の `0A000` にする（名前・存在・件数を含めない。
-/// fail-closed。後続文の受理は #3533）。簡易クエリ・拡張 Execute・Describe・COPY の全入口が共有する。
-fn check_after_schema_relation_dropped(parsed: &ParsedSql) -> Result<(), SqlSurfaceError> {
+/// SCHEMA 配下の関係の名前が消えた・変わった Tx（`schema_relation_names_changed`）で、照合の根拠が無い文
+/// （DDL の前に Bind した portal 等）の受理判定。Parse 時の解決が古く別の関係を指しうるため、Tx 制御・
+/// セッション変数の `SET`/`SHOW` だけを通す（文言は固定。名前・存在・件数を含めない）。
+fn check_stale_after_schema_names_changed(parsed: &ParsedSql) -> Result<(), SqlSurfaceError> {
     let allowed = match parsed {
         ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) | ParsedSql::SetConstraints(_) => {
             true
@@ -111,7 +110,7 @@ fn check_after_schema_relation_dropped(parsed: &ParsedSql) -> Result<(), SqlSurf
         Ok(())
     } else {
         Err(SqlSurfaceError::transaction_feature_not_supported(
-            "this statement is not supported after dropping a table inside a schema in a transaction block yet",
+            "this statement is not supported after changing relation names inside a schema in a transaction block yet",
         ))
     }
 }
@@ -614,11 +613,8 @@ pub(super) fn check_post_ddl_describe(
 ) -> Result<(), SqlSurfaceError> {
     // `COPY` は簡易クエリと同じ判定（`check_post_ddl_copy`）で受理の範囲を決める。許可リストは通らない。
     let is_copy = matches!(parsed.peel_session_route(), ParsedSql::Copy(_));
-    // SCHEMA 配下の表を DROP した Tx、または SCHEMA 配下へ表・型を作った Tx の Describe は、Execute と同じ判定を通す
-    // （拒否する形の列を公告しない）。
-    if txn.has_ddl()
-        && (txn.ddl_schema_relations_dropped() || txn.ddl_schema_added_then_populated())
-    {
+    // SCHEMA 配下へ表・型を作った Tx の Describe は、Execute と同じ判定を通す（拒否する形の列を公告しない）。
+    if txn.has_ddl() && txn.ddl_schema_added_then_populated() {
         if is_copy {
             check_post_ddl_copy(txn, copy_is_persistent(parsed))?;
         } else {
@@ -901,11 +897,19 @@ fn schema_usage_only_allows(
         }
         ParsedSql::CreateTableAs(_) => {
             open && post_ddl_ctas_state_allowed(txn)
-                && schema_added_write_form_allowed(session, parsed, txn.ddl_schema_added_only())
+                && schema_added_write_form_allowed(
+                    session,
+                    parsed,
+                    txn.ddl_schema_empty_changes_only(),
+                )
         }
         ParsedSql::SequenceFunction(_) => {
             open && post_ddl_sequence_state_allowed(txn)
-                && schema_added_write_form_allowed(session, parsed, txn.ddl_schema_added_only())
+                && schema_added_write_form_allowed(
+                    session,
+                    parsed,
+                    txn.ddl_schema_empty_changes_only(),
+                )
         }
         ParsedSql::Statement(Statement::ConstSelect(v))
             if crate::sql::const_select::calls_sequence_only(v, session.udfs()) =>
@@ -928,12 +932,12 @@ fn schema_usage_only_allows(
 fn post_ddl_ctas_state_allowed(txn: &SessionTransaction<'_>) -> bool {
     !txn.ddl_removed()
         && !txn.ddl_recreated()
-        && (!txn.ddl_schema_changed() || txn.ddl_schema_added_only())
+        && (!txn.ddl_schema_changed() || txn.ddl_schema_empty_changes_only())
 }
 
 /// `setval`・`lastval`・採番つきの読み取りを受理してよい DDL の積み方か（[`post_ddl_ctas_state_allowed`] と同じ役割）。
 fn post_ddl_sequence_state_allowed(txn: &SessionTransaction<'_>) -> bool {
-    !txn.ddl_removed() && (!txn.ddl_schema_changed() || txn.ddl_schema_added_only())
+    !txn.ddl_removed() && (!txn.ddl_schema_changed() || txn.ddl_schema_empty_changes_only())
 }
 
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
@@ -944,7 +948,7 @@ fn post_ddl_sequence_state_allowed(txn: &SessionTransaction<'_>) -> bool {
 /// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの両方向で受理。Issue #3773・#3774。拡張クエリも Issue #4046 で受理）。
-/// 後続の参照を結線していない形の DDL（`removed`。SCHEMA 配下の DROP・`RENAME COLUMN`・`SET SCHEMA`、改名先が確定済みの `RENAME TO`、
+/// 後続の参照を結線していない形の DDL（`removed`。SCHEMA 配下の `DROP MATERIALIZED VIEW`・`RENAME COLUMN`、改名先が確定済みの `RENAME TO`・`SET SCHEMA`、
 /// 未結線の再作成・置換。列挙は設計記録「#3787 の整理記録」。受け皿は #3533）を積んだ後は、
 /// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
 /// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
@@ -971,7 +975,7 @@ pub(super) fn check_post_ddl_statement(
     // 受理する。削除・改名・要素つき作成（`schema_reshaped`）と、保護対象 DDL（`guarded`）・名前を消す DDL（`removed`）との
     // 組み合わせは従来どおり早期拒否（SCHEMA の文言）へ倒す。
     // 名前解決側（`schema_added_path_src`・`renamed_acl_writer`）と同じ判定にそろえる（`RENAME TO` も除く）。
-    let added_only = txn.ddl_schema_added_only();
+    let added_only = txn.ddl_schema_empty_changes_only();
     // 一時表の経路（非永続の振り分け）は、`MERGE`・CTAS では受理しない（`UPDATE ... FROM`・`DELETE ... USING` の
     // 一時表だけの形は Issue #3970 で受理）。包みを外す前に判別する（外した後は永続表の文と区別できない）。
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
@@ -1017,10 +1021,6 @@ pub(super) fn check_post_ddl_statement(
                 "this statement is not supported after SCHEMA DDL inside a transaction block yet",
             ));
         }
-    }
-    // Issue #3746: SCHEMA 配下の表を DROP した後は、未修飾名が `public` の同名の表へ解決されうるため全面的に閉じる。
-    if txn.ddl_schema_relations_dropped() {
-        return check_after_schema_relation_dropped(parsed);
     }
     // Issue #4039: SCHEMA の USAGE の `GRANT`／`REVOKE` だけを積んだ Tx は、列挙した形を受理する（下の汎用の腕へ落とさない）。
     if txn.ddl_schema_usage_only()
@@ -1277,10 +1277,7 @@ pub(super) fn check_post_ddl_copy(
         return Err(after_guarded_ddl_unsupported());
     }
     // 空の SCHEMA の追加だけの形以外（`check_post_ddl_statement` が早期拒否する形）は閉じる。
-    if (txn.ddl_schema_changed() && !txn.ddl_schema_added_only())
-        || txn.ddl_removed()
-        || txn.ddl_schema_relations_dropped()
-    {
+    if (txn.ddl_schema_changed() && !txn.ddl_schema_empty_changes_only()) || txn.ddl_removed() {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             POST_DDL_COPY_UNSUPPORTED,
         ));
@@ -1311,8 +1308,7 @@ pub(super) fn renamed_acl_writer<'t>(
         && acl_writer_marks(txn)
         && !txn.ddl_removed()
         && guarded_marks_all_wired(txn)
-        && !txn.ddl_schema_changed()
-        && !txn.ddl_schema_relations_dropped();
+        && !txn.ddl_schema_changed();
     if wired {
         txn.write_txn()
     } else {
@@ -1574,9 +1570,9 @@ pub(super) fn check_extended_execute_after_ddl(
             }
         }
     }
-    // Issue #3746: SCHEMA 配下の表を DROP した Tx も、未修飾名の再解決が `public` の同名の表へ向きうるため全面的に閉じる。
-    if txn.ddl_schema_relations_dropped() {
-        return check_after_schema_relation_dropped(inner);
+    // SCHEMA 配下の名前が消えた・変わった後は、Parse 時の解決が別の関係を指しうるため閉じる。
+    if txn.ddl_schema_relation_names_changed() {
+        return check_stale_after_schema_names_changed(inner);
     }
     let allowed = match inner {
         ParsedSql::CreateTable(_)
@@ -1681,12 +1677,12 @@ fn check_prepared_portal_after_ddl_inner(
     }
     // 版が一致する portal は、Parse・Bind・Describe が簡易クエリと同じ読み取り源（write txn と重ね見）で解決済みのため、
     // SCHEMA 配下の関係の作成だけでは閉じない（受理の範囲は `check_post_ddl_statement` が簡易クエリと共有する。Issue #4033）。
-    // 未修飾の SEQUENCE 名（`nextval('q')` 等）の実行時の解決は write txn を読まないため、SCHEMA 配下の関係を作った Tx では
-    // 閉じたままにする（`public` の同名の SEQUENCE を進める fail-open を防ぐ。意図的な拒否）。
+    // SCHEMA 配下の関係を作った Tx では、SEQUENCE の関数を持つ文を閉じたままにする
+    // （`public` の同名の SEQUENCE を進める fail-open を防ぐ。意図的な拒否）。
     let sequence_call_after_creation = (txn.ddl_schema_relations_created()
         || txn.ddl_schema_added_then_populated())
         && prepared.is_some_and(|p| uses_sequence_function(&p.tokens));
-    if !(stale || txn.ddl_schema_relations_dropped() || sequence_call_after_creation) {
+    if !(stale || sequence_call_after_creation) {
         return Ok(());
     }
     match check_extended_execute_after_ddl(txn, parsed, true) {
@@ -2580,11 +2576,21 @@ impl EngineCore {
         )?;
         match moved_to {
             None => txn.restore_ddl_started(snap),
-            Some(new_key) => {
-                txn.mark_ddl_done(true, Vec::new());
-                txn.mark_schema_relation_dropped();
-                txn.mark_schema_relation_created();
-                if txn.ddl_schema_added() && self.schema_key_added_in_txn(&new_key)? {
+            Some(moved) => {
+                let new_key = moved.first().ok_or_else(internal)?;
+                // 移した表・索引・所有 SEQUENCE のすべてが確定済みに無い名前のときだけ結線済み（`renamed`）。
+                // 1 つでも確定済みの名前を取り直すと、旧オブジェクトの ACL 等が名前で残るため `removed` に倒す。
+                let mut wired = true;
+                for key in &moved {
+                    wired &= self.target_key_is_fresh(key)?;
+                }
+                txn.rename_constraint_mode_keys(&ss.table_name, new_key);
+                txn.mark_ddl_done(!wired, Vec::new());
+                if wired {
+                    txn.mark_ddl_renamed();
+                }
+                txn.mark_schema_relation_names_changed();
+                if txn.ddl_schema_added() && self.schema_key_added_in_txn(new_key)? {
                     txn.mark_schema_added_then_populated();
                 }
             }
@@ -2771,15 +2777,12 @@ impl EngineCore {
                 // 同名の再作成・自動名の取り直しの検出（`reuses_dropped_name`・`auto_names_reuse_dropped`）が
                 // `dropped` を前提にしており、印が無いと確定済みカタログに残る旧 SEQUENCE の名前が開く（fail-open）ため。
                 // ビュー・外部キーの連鎖だけの DROP も重ね見が消えた名前を「無い」とするため `dropped` で足りる。
-                if in_schema && !outcome.skipped {
-                    // Issue #3746: SCHEMA 配下の対象を含む DROP は、混在・一部 skip も含め常に厳格側（`removed`）に倒し、
-                    // 未修飾名が `public` の同名の表へ解決されうる後続文を閉じる（`schema_relations_dropped`。受け皿は #3533）。
-                    txn.mark_ddl_done(true, evict);
-                    txn.mark_schema_relation_dropped();
-                } else {
-                    txn.mark_ddl_done(false, evict);
-                    if !outcome.skipped {
-                        txn.mark_ddl_dropped();
+                txn.mark_ddl_done(false, evict);
+                if !outcome.skipped {
+                    txn.mark_ddl_dropped();
+                    // DDL の前に Bind した portal を閉じる印（SCHEMA 配下を含む DROP）。
+                    if in_schema {
+                        txn.mark_schema_relation_names_changed();
                     }
                 }
                 Ok(SqlOutcome::DropTable(outcome))
@@ -2850,7 +2853,7 @@ impl EngineCore {
                 // 単独 `RENAME TO` で、改名先が確定済みカタログに無い）は `renamed`＋`dropped` にとどめる（Issue #3782）。
                 // `ADD CONSTRAINT`・`DROP CONSTRAINT`・`ALTER COLUMN TYPE` は表・列・ビューの名前も ACL・ポリシー・トリガの
                 // 対応先も変えないため、`ADD COLUMN` 等と同じく実行・解析とも write txn／重ね見で新しいスキーマを見る（Issue #3740）。
-                let wired_rename = if changed && !in_schema {
+                let wired_rename = if changed {
                     self.rename_target_is_fresh(stmt, table_name)?
                 } else {
                     false
@@ -2908,8 +2911,7 @@ impl EngineCore {
                 if wired_drop_column {
                     txn.mark_ddl_column_dropped();
                 }
-                // Issue #4025: SCHEMA 配下の `RENAME TO` は旧名が消えるため、未修飾名が `search_path` 上の
-                // `public` の同名へ取り違えられないよう DROP と同じ厳格側の印も立てる（受け皿は #3533）。
+                // SCHEMA 配下の `RENAME TO` は、DDL の前に Bind した portal を閉じる印も立てる。
                 if in_schema
                     && changed
                     && matches!(
@@ -2917,7 +2919,7 @@ impl EngineCore {
                         crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
                     )
                 {
-                    txn.mark_schema_relation_dropped();
+                    txn.mark_schema_relation_names_changed();
                 }
                 Ok(SqlOutcome::AlterTable(outcome))
             }
@@ -3059,15 +3061,9 @@ impl EngineCore {
                 }
                 // Issue #3549: 索引は ACL・ポリシー・トリガを持たず、実行の読み取り源は writer のため `dropped`
                 // （許可リストは閉じない）。
-                // Issue #3725: SCHEMA 配下の索引の DROP は後続文の受理の拡大（受け皿は #3533）に踏み込まず、閉じる側
-                // （`removed`）に倒す。
-                if in_schema && !outcome.skipped() {
-                    txn.mark_ddl_done(true, Vec::new());
-                } else {
-                    txn.mark_ddl_done(false, Vec::new());
-                    if !outcome.skipped() {
-                        txn.mark_ddl_dropped();
-                    }
+                txn.mark_ddl_done(false, Vec::new());
+                if !outcome.skipped() {
+                    txn.mark_ddl_dropped();
                 }
                 Ok(SqlOutcome::DropIndex(outcome))
             }

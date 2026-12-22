@@ -64,10 +64,9 @@ fn draw(id: u32) -> String {
     format!("INSERT INTO d (id, n) VALUES ({id}, nextval('s.q')) USING OPERATION_ID 'q4022-{id}';")
 }
 
-/// 簡易クエリの明示 Tx: `RESTART WITH` の後に払い出せて COMMIT で確定し、`RENAME TO` の後は `0A000` で閉じて
-/// （受け皿 #3533）ROLLBACK で元の名前へ戻る。COMMIT した改名の後は旧名が無い。
+/// 簡易クエリの明示 Tx: `RESTART WITH` の後に払い出せて COMMIT で確定し、`RENAME TO` の後は旧名が `42P01` で、
+/// ROLLBACK で元の名前へ戻る。COMMIT した改名の後は旧名が無い。
 #[test]
-// tracked: #4338
 fn psql_style_schema_alter_sequence_commit_or_roll_back() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -91,7 +90,7 @@ fn psql_style_schema_alter_sequence_commit_or_roll_back() {
         "ALTER SEQUENCE",
         b'T',
     );
-    expect_error(&mut stream, &draw(3), "0A000", b'E');
+    expect_error(&mut stream, &draw(3), "42P01", b'E');
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     expect_tag(&mut stream, &draw(4), "INSERT 0 1", b'I');
 
@@ -108,7 +107,6 @@ fn psql_style_schema_alter_sequence_commit_or_roll_back() {
 
 /// 暗黙 Tx（複数文メッセージ）: 後続が失敗すると改名も戻り、成功すれば全体が確定する。
 #[test]
-// tracked: #4338
 fn implicit_transaction_message_with_schema_alter_sequence_commits_or_rolls_back_as_a_whole() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -119,7 +117,7 @@ fn implicit_transaction_message_with_schema_alter_sequence_commits_or_rolls_back
         &format!("ALTER SEQUENCE s.q RENAME TO q2; {}", draw(1)),
     );
     assert_eq!(read_command_complete(&mut stream), "ALTER SEQUENCE");
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     expect_tag(&mut stream, &draw(2), "INSERT 0 1", b'I');
 

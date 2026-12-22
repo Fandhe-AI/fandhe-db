@@ -291,13 +291,12 @@ fn extended_follow_after_create_index_is_accepted() {
     }
 }
 
-/// `DROP INDEX` の後の非 DDL 文は、どの入口でも固定文言で閉じ、ROLLBACK で戻る。
-// intentional: docs/design/explicit-transaction.md
+/// `DROP INDEX` の後の文は、どの入口でも受理する。
 #[test]
-fn follow_after_drop_index_is_closed_for_every_entry() {
+fn follow_after_drop_index_is_accepted_for_every_entry() {
     let [s, e, b] = follow_traces("DROP INDEX s.i;");
     for t in [&s, &e, &b] {
-        assert!(t.starts_with("ERR 0A000") && t.ends_with("|E"), "{t}");
+        assert!(!t.contains("ERR"), "{t}");
     }
 }
 
@@ -312,14 +311,6 @@ fn implicit_transaction_messages_commit_or_roll_back_as_a_whole() {
         let msg = format!("{ddl} SELECT id FROM s.t ORDER BY id");
         let got = run(&mut a, &msg);
         match *name {
-            "drop_index" => {
-                assert!(
-                    got.contains("ERR 0A000") && got.ends_with("|I"),
-                    "{name}: {got}"
-                );
-                // 全体が戻る: 索引はまだ在り、もう一度 DROP できる。
-                assert_eq!(run(&mut a, ddl), format!("{tag}|I"), "{name}");
-            }
             "drop_table" => {
                 assert!(
                     got.contains("ERR 42P01") && got.ends_with("|I"),
@@ -373,8 +364,7 @@ fn ddl_after_copy_commits_or_fails_the_whole_transaction() {
     }
 }
 
-/// DDL の後の `COPY ... FROM STDIN`: `DROP INDEX`・`DROP TABLE` の後は固定文言で閉じ、それ以外は受理される。
-// tracked: #4338
+/// DDL の後の `COPY ... FROM STDIN`: 消した表と列は autocommit と同じ失敗で、それ以外は受理される。
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn copy_after_ddl_matrix() {
@@ -386,9 +376,7 @@ fn copy_after_ddl_matrix() {
         assert_eq!(run(&mut a, ddl), format!("{tag}|T"), "{name}");
         let got = copy(&mut a, "COPY s.t (id, body) FROM STDIN;", b"50\tn50\n");
         match *name {
-            "drop_index" | "drop_table" => {
-                assert_eq!(got, "ERR 0A000|E", "{name}");
-            }
+            "drop_table" => assert_eq!(got, "ERR 42P01|E", "{name}"),
             "alter_drop_column" => assert_eq!(got, "ERR 42703|E", "{name}"),
             _ => assert_eq!(got, "COPY 1|T", "{name}"),
         }

@@ -6886,7 +6886,7 @@ impl EngineCore {
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
     ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !txn.ddl_schema_added_only()
+            || !txn.ddl_schema_empty_changes_only()
         {
             return Ok(None);
         }
@@ -8584,9 +8584,9 @@ impl EngineCore {
         // だけの Tx では内側の SELECT の解決を確定済みカタログに保つため除く（Issue #4146）。
         if crate::sql::allowlist::is_create_temp_table_statement(tokens)
             || (crate::sql::allowlist::is_create_table_as_statement(tokens)
-                && !txn.ddl_schema_added_only())
+                && !txn.ddl_schema_empty_changes_only())
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !(txn.ddl_schema_added_only() || txn.ddl_acl_writer_wired())
+            || !(txn.ddl_schema_empty_changes_only() || txn.ddl_acl_writer_wired())
         {
             return Ok(None);
         }
@@ -22344,7 +22344,7 @@ impl EngineCore {
                 Some(PathSnap::Read(snap))
             }
             crate::sql::transaction::TxnReadSource::Writer(w)
-                if txn.ddl_schema_added_only() || txn.ddl_acl_writer_wired() =>
+                if txn.ddl_schema_empty_changes_only() || txn.ddl_acl_writer_wired() =>
             {
                 Some(PathSnap::Writer(w))
             }

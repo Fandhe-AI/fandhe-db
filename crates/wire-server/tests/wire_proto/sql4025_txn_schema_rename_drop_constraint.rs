@@ -101,14 +101,13 @@ fn alice(label: &str) -> (TcpStream, impl Drop) {
     (s, guard)
 }
 
-/// 簡易クエリの明示 Tx で表を改名する。改名後の参照は閉じ、ROLLBACK・`ROLLBACK TO` で戻り、COMMIT で確定する。
-// tracked: #4338
+/// 簡易クエリの明示 Tx で表を改名する。改名後は新しい名前で読め、ROLLBACK・`ROLLBACK TO` で戻り、COMMIT で確定する。
 #[test]
 fn psql_style_rename_commits_or_rolls_back() {
     let (mut s, _g) = alice("sql4025-wire-rename");
     assert_eq!(run(&mut s, "BEGIN;"), "BEGIN|T");
     assert_eq!(run(&mut s, "ALTER TABLE s.t RENAME TO u;"), "ALTER TABLE|T");
-    assert_eq!(count(&mut s, "s.u"), "ERR 0A000|E");
+    assert_eq!(count(&mut s, "s.u"), "SELECT 3|T");
     assert_eq!(run(&mut s, "ROLLBACK;"), "ROLLBACK|I");
     assert_eq!(count(&mut s, "s.t"), "SELECT 3|I");
     assert_eq!(count(&mut s, "s.u"), "ERR 42P01|I");
@@ -116,7 +115,7 @@ fn psql_style_rename_commits_or_rolls_back() {
     assert_eq!(run(&mut s, "BEGIN;"), "BEGIN|T");
     assert_eq!(run(&mut s, "SAVEPOINT a;"), "SAVEPOINT|T");
     assert_eq!(run(&mut s, "ALTER TABLE s.t RENAME TO u;"), "ALTER TABLE|T");
-    assert_eq!(count(&mut s, "s.u"), "ERR 0A000|E");
+    assert_eq!(count(&mut s, "s.u"), "SELECT 3|T");
     assert_eq!(run(&mut s, "ROLLBACK TO a;"), "ROLLBACK|T");
     assert_eq!(count(&mut s, "s.t"), "SELECT 3|T");
     assert_eq!(run(&mut s, "ROLLBACK;"), "ROLLBACK|I");
@@ -159,13 +158,12 @@ fn psql_style_drop_constraint_keeps_transaction_open() {
 }
 
 /// 複数文メッセージ（暗黙 Tx）は全体が戻る。
-// tracked: #4338
 #[test]
 fn implicit_transaction_message_rolls_back_as_a_whole() {
     let (mut s, _g) = alice("sql4025-wire-implicit");
     assert_eq!(
-        run(&mut s, "ALTER TABLE s.t RENAME TO u; SELECT id FROM s.u;"),
-        "ALTER TABLE,ERR 0A000|I"
+        run(&mut s, "ALTER TABLE s.t RENAME TO u; SELECT id FROM s.t;"),
+        "ALTER TABLE,ERR 42P01|I"
     );
     assert_eq!(count(&mut s, "s.t"), "SELECT 3|I");
     let msg = format!(
@@ -179,7 +177,6 @@ fn implicit_transaction_message_rolls_back_as_a_whole() {
 }
 
 /// 拡張クエリでも同じ受理・拒否・状態になる。簡易クエリで積んだ DDL の後の拡張の DDL も通る。
-// tracked: #4338
 #[test]
 fn extended_rename_and_drop_constraint() {
     let (mut s, _g) = alice("sql4025-wire-ext");
@@ -188,7 +185,7 @@ fn extended_rename_and_drop_constraint() {
         ext_run(&mut s, "ALTER TABLE s.t RENAME TO u"),
         "ALTER TABLE|T"
     );
-    assert_eq!(ext_run(&mut s, "SELECT id FROM s.u"), "ERR 0A000|E");
+    assert_eq!(ext_run(&mut s, "SELECT id FROM s.u"), "SELECT 3|T");
     assert_eq!(run(&mut s, "ROLLBACK;"), "ROLLBACK|I");
     assert_eq!(count(&mut s, "s.t"), "SELECT 3|I");
 

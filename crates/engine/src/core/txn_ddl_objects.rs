@@ -13,7 +13,7 @@
 //! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の
 //! `CREATE OR REPLACE VIEW`（#3701）。
 //! SCHEMA 配下の `CREATE VIEW`・`DROP VIEW`（#4020）、`CREATE SEQUENCE`・`DROP SEQUENCE`（#4021）、`ALTER SEQUENCE`（#4022）・SCHEMA 配下の `DROP TYPE`（#4023）は受理し、SCHEMA の判定は writer 取得後に write txn 上で行う。
-//! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、
+//! 改名先が確定済みの `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、
 //! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`（関数・guarded・削除・SCHEMA の DDL の後。
 //! `view_definition_precheck_blocked`）・要素つき `CREATE SCHEMA`（加えて作り直しの後。`view_precheck_blocked`）。マテリアライズドビューの DDL は `txn_matview_ddl.rs`。
 //!
@@ -180,16 +180,11 @@ impl EngineCore {
                 }
                 // matview を道連れにした DROP も `dropped` で足りる。消えた matview は版表の差分に載らず、
                 // 重ね見の `overlay_view_absent` が「無い」を返す（Issue #3786）。
-                if in_schema && !outcome.skipped {
-                    // Issue #4020: SCHEMA 配下の DROP は常に厳格側（`removed`）に倒す（#3746 の `DROP TABLE` と同じ）。
-                    // ACL・所有者・INSTEAD OF トリガを同じ write txn で消すため、確定済みカタログを読む後続を閉じ、
-                    // 未修飾名が `public` の同名へ解決されうる後続文も閉じる（`schema_relations_dropped`。受け皿は #3533）。
-                    txn.mark_ddl_done(true, Vec::new());
-                    txn.mark_schema_relation_dropped();
-                } else {
-                    txn.mark_ddl_done(false, Vec::new());
-                    if !outcome.skipped {
-                        txn.mark_ddl_dropped();
+                txn.mark_ddl_done(false, Vec::new());
+                if !outcome.skipped {
+                    txn.mark_ddl_dropped();
+                    if in_schema {
+                        txn.mark_schema_relation_names_changed();
                     }
                 }
                 Ok(SqlOutcome::DropView(outcome))
@@ -265,16 +260,12 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, id) = crate::sql::ddl::execute_drop_sequence_in_txn(write_txn, stmt)?;
                 // 採番器の現在値は commit 成功後にだけ捨てる（`vec![id]`）。
+                // DROP の後の `nextval`・`setval`・`lastval` は write txn を読む（Issue #3779）ため `removed` にしない。
+                // 同名の再作成は `recreate_is_wired` が種類を照合し、一致しない取り直しは厳格側（`removed`）へ倒す。
+                txn.mark_ddl_done(false, vec![id]);
+                txn.mark_ddl_dropped();
                 if in_schema {
-                    // SCHEMA 配下の DROP は厳格側（`removed`）に倒し、未修飾名が `public` の同名へ解決されうる
-                    // 後続も閉じる（#3746・#4020 と同じ。受け皿 #3533）。
-                    txn.mark_ddl_done(true, vec![id]);
-                    txn.mark_schema_relation_dropped();
-                } else {
-                    // DROP の後の `nextval`・`setval`・`lastval` は write txn を読む（Issue #3779）ため `removed` にしない。
-                    // 同名の再作成は `recreate_is_wired` が種類を照合し、一致しない取り直しは厳格側（`removed`）へ倒す。
-                    txn.mark_ddl_done(false, vec![id]);
-                    txn.mark_ddl_dropped();
+                    txn.mark_schema_relation_names_changed();
                 }
                 Ok(SqlOutcome::DropSequence(outcome))
             }
@@ -305,16 +296,14 @@ impl EngineCore {
                 // RESTART を含む `ALTER SEQUENCE` は後続の `nextval`・`setval` を閉じない（同じ文のオプションは
                 // write txn の定義へ反映済みで、採番・`setval` の実行本体は定義を write txn から読む）。RESTART の無い
                 // オプション変更も同じ（共有メモリのカーソルを write txn の新しい定義で進める。Issue #3779）。
-                // `RENAME TO` は、public の SEQUENCE で改名先が確定済みカタログに無い形だけ `renamed`＋`dropped` にとどめる
+                // `RENAME TO` は、改名先が確定済みカタログに無い形だけ `renamed`＋`dropped` にとどめる
                 // （Issue #3782。旧名は重ね見が「無い」とし、新名は write txn を正として解決する）。それ以外は閉じる（`removed`）。
                 let renames = matches!(
                     stmt.action,
                     crate::sql::allowlist::AlterSequenceAction::Rename { .. }
                 );
                 let wired = match &stmt.action {
-                    crate::sql::allowlist::AlterSequenceAction::Rename { new_name }
-                        if !in_schema =>
-                    {
+                    crate::sql::allowlist::AlterSequenceAction::Rename { new_name } => {
                         let key = crate::catalog::namespace::sibling_key(stmt.name(), new_name)
                             .map_err(|_| internal())?;
                         self.target_key_is_fresh(&key)?
@@ -326,9 +315,8 @@ impl EngineCore {
                     txn.mark_ddl_renamed();
                 }
                 if renames && in_schema {
-                    // 未修飾名が確定済みカタログで `public` の同名へ解決されうる後続を全入口で閉じる
-                    // （採番は非トランザクションのため取り違えは ROLLBACK で戻らない。受け皿 #3533）。
-                    txn.mark_schema_relation_dropped();
+                    // DDL の前に Bind した portal を閉じる印。
+                    txn.mark_schema_relation_names_changed();
                 }
                 Ok(SqlOutcome::AlterSequence(outcome))
             }
@@ -363,6 +351,16 @@ impl EngineCore {
                 )?;
                 if created {
                     txn.mark_schema_added();
+                    // 消した SCHEMA と同じ名前の作り直しは、旧 ID の権限が名前の解決に残りうるため閉じる側へ倒す。
+                    if txn.ddl_schema_dropped_empty()
+                        && self
+                            .storage
+                            .schema_id(ctx.tenant_id(), &stmt.name)
+                            .map_err(crate::catalog::table_lookup_error)?
+                            .is_some()
+                    {
+                        txn.mark_schema_reshaped();
+                    }
                 } else {
                     // `IF NOT EXISTS` で既存の no-op は印を巻き戻す。
                     txn.restore_ddl_started(snap);
@@ -396,7 +394,12 @@ impl EngineCore {
                         sequence_ids,
                         functions_touched,
                     } => {
-                        txn.mark_schema_reshaped();
+                        // `RESTRICT` の成功は SCHEMA が空だったことを保証する（空でなければ `2BP01`）。
+                        if stmt.cascade {
+                            txn.mark_schema_reshaped();
+                        } else {
+                            txn.mark_schema_dropped_empty();
+                        }
                         if functions_touched {
                             // CASCADE が配下の関数行を消すため、COMMIT 成功後に UDF カタログの世代を進める。
                             txn.mark_function_written(ctx.tenant_id());

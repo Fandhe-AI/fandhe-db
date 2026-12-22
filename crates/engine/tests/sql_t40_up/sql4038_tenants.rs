@@ -39,16 +39,16 @@ fn rejection_text_is_the_same_with_or_without_other_tenants_schemas() {
     }
 }
 
-/// 空の SCHEMA の `DROP SCHEMA` も同じ（受理候補。現状の固定）。
+/// 空の SCHEMA の `DROP SCHEMA` の後は受理し、応答は他テナントの同名 SCHEMA の有無で変わらない。
 // intentional: docs/design/explicit-transaction.md
 #[test]
-fn empty_drop_rejection_text_does_not_depend_on_other_tenants() {
+fn empty_drop_responses_do_not_depend_on_other_tenants() {
     for stmt in REPR {
         for e in ENTRIES {
             let with = observe("sql4038-t3", true, "DROP SCHEMA se", stmt, e);
             let without = observe("sql4038-t4", false, "DROP SCHEMA se", stmt, e);
             assert_eq!(with, without, "{stmt}: {e:?}");
-            assert!(with.ends_with("[Failed]"), "{stmt}: {e:?}: {with}");
+            assert!(!with.starts_with("0A000"), "{stmt}: {e:?}: {with}");
         }
     }
 }

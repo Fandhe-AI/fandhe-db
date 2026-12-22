@@ -78,10 +78,10 @@ fn prepare(stream: &mut std::net::TcpStream) {
     }
 }
 
-/// 簡易クエリの明示 Tx: `CREATE VIEW s.v` は COMMIT で確定し、`DROP VIEW s.v` の後は `0A000` で閉じて（受け皿 #3693）
+/// 簡易クエリの明示 Tx: `CREATE VIEW s.v` は COMMIT で確定し、`DROP VIEW s.v` の後も後続文を受理し、
 /// ROLLBACK で戻る。COMMIT 後は `s.v` が無い。`OR REPLACE` は受理を広げない（#3701・#3819）。
+// tracked: #4339
 #[test]
-// tracked: #4338
 fn psql_style_schema_view_create_and_drop_commit_or_roll_back() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -99,7 +99,7 @@ fn psql_style_schema_view_create_and_drop_commit_or_roll_back() {
 
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(&mut stream, "DROP VIEW s.v;", "DROP VIEW", b'T');
-    expect_error(&mut stream, "SELECT id FROM s.t;", "0A000", b'E');
+    expect_error(&mut stream, "SELECT id FROM s.v LIMIT 1;", "42P01", b'E');
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     assert_eq!(count_rows(&mut stream, "s.v"), 1);
 
@@ -119,9 +119,8 @@ fn psql_style_schema_view_create_and_drop_commit_or_roll_back() {
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-/// 暗黙 Tx（複数文メッセージ）: 作成は確定し、`DROP VIEW` の後の文は `0A000` でメッセージ全体が戻る。
+/// 暗黙 Tx（複数文メッセージ）: 作成は確定し、`DROP VIEW` の後の消した名前の参照は `42P01` でメッセージ全体が戻る。
 #[test]
-// tracked: #4338
 fn implicit_transaction_message_with_schema_view_commits_or_rolls_back_as_a_whole() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -132,9 +131,9 @@ fn implicit_transaction_message_with_schema_view_commits_or_rolls_back_as_a_whol
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     assert_eq!(count_rows(&mut stream, "s.v"), 1);
 
-    send_simple_query(&mut stream, "DROP VIEW s.v; SELECT id FROM s.t");
+    send_simple_query(&mut stream, "DROP VIEW s.v; SELECT id FROM s.v LIMIT 1");
     assert_eq!(read_command_complete(&mut stream), "DROP VIEW");
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     assert_eq!(count_rows(&mut stream, "s.v"), 1);
 

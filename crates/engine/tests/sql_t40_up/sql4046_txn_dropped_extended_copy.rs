@@ -42,7 +42,7 @@ const REJECT_TAIL: &str = "inside a transaction block yet";
 
 /// 文の実行形態。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
+pub(crate) enum Mode {
     Simple,
     /// DDL の後に Parse・Bind・Execute する拡張クエリ。
     Ext,
@@ -52,7 +52,7 @@ enum Mode {
 
 /// `COPY` を 1 本流して簡約表示にする。`stmt_and_data` は 1 行目が文、2 行目以降が `CopyData` の本文。
 /// 失敗は wire と同じく Tx を `Failed` へ倒す。
-fn run_copy<'a>(
+pub(crate) fn run_copy<'a>(
     core: &'a EngineCore,
     session: &mut SessionState,
     txn: &mut SessionTransaction<'a>,
@@ -412,7 +412,7 @@ fn failed_extended_copy_leaves_nothing_and_recovers() {
 
 /// `dropped` と重なっても、`removed`・SCHEMA の削除の DDL の Tx の拡張クエリの `COPY` は固定文言の `0A000` のまま。
 /// guarded の DDL との混在は受理する（Issue #4345）。
-// tracked: #4335, #4338
+// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
@@ -426,7 +426,11 @@ fn overlapping_removed_schema_and_guarded_ddl_stay_rejected() {
         ),
         (
             "schema",
-            &["DROP TABLE dx", "CREATE SCHEMA sx", "DROP SCHEMA sx"],
+            &[
+                "DROP TABLE dx",
+                "CREATE SCHEMA sx",
+                "DROP SCHEMA sx CASCADE",
+            ],
         ),
     ];
     for (label, ddls) in cases {

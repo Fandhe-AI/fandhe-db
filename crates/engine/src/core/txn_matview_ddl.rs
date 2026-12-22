@@ -84,7 +84,6 @@ impl EngineCore {
                         || txn.ddl_removed()
                         || txn.ddl_schema_changed()
                         || txn.ddl_schema_relations_created()
-                        || txn.ddl_schema_relations_dropped()
                         || super::txn_ddl::extended_after_ddl_needs_acl(session))
                 {
                     return Err(after_ddl_unsupported());
@@ -211,9 +210,9 @@ impl EngineCore {
                     txn.restore_ddl_started(snap);
                     txn.mark_ddl_done(false, Vec::new());
                 } else if in_schema {
-                    // SCHEMA 配下の DROP は厳格側（`removed`）に倒す（`DROP VIEW` と同じ）。
+                    // SCHEMA 配下の matview の DROP は未結線のため厳格側（`removed`）に倒す。
                     txn.mark_ddl_done(true, Vec::new());
-                    txn.mark_schema_relation_dropped();
+                    txn.mark_schema_relation_names_changed();
                 } else {
                     txn.mark_ddl_done(false, Vec::new());
                     txn.mark_ddl_dropped();

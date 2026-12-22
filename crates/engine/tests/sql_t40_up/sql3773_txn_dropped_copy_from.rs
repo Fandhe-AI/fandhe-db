@@ -457,13 +457,19 @@ fn copy_to_after_drop_is_accepted() {
     }
 }
 
-/// `removed`（`ALTER TABLE ... RENAME TO`）・SCHEMA 配下の DROP の後の `COPY FROM` は従来どおり拒否のまま。
-// tracked: #4335, #4338
+/// `removed`（`ALTER TABLE ... RENAME TO` の戻し）の後の `COPY FROM` は拒否し、SCHEMA 配下の DROP の後は受理する。
+// tracked: #4335
 #[test]
-fn removed_and_schema_drop_stay_rejected() {
-    for (i, ddls) in [
-        &["ALTER TABLE sq RENAME TO sq_rn ;; ALTER TABLE sq_rn RENAME TO sq"][..],
-        &["CREATE TABLE s.z (a INTEGER)", "DROP TABLE s.z"][..],
+fn removed_stays_rejected_and_schema_drop_is_accepted() {
+    for (i, (ddls, expected)) in [
+        (
+            &["ALTER TABLE sq RENAME TO sq_rn ;; ALTER TABLE sq_rn RENAME TO sq"][..],
+            REJECT,
+        ),
+        (
+            &["CREATE TABLE s.z (a INTEGER)", "DROP TABLE s.z"][..],
+            "COPY 1",
+        ),
     ]
     .iter()
     .enumerate()
@@ -491,8 +497,11 @@ fn removed_and_schema_drop_stay_rejected() {
             &mut txn,
             "COPY s.t (id, v, w) FROM STDIN\n95\t1\t1\n",
         );
-        assert_eq!(shown, REJECT, "{i}");
-        assert_eq!(txn.status(), TransactionStatus::Failed);
+        assert_eq!(shown, *expected, "{i}");
+        assert_eq!(
+            txn.status() == TransactionStatus::Failed,
+            *expected == REJECT
+        );
     }
 }
 

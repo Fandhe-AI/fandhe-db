@@ -335,19 +335,15 @@ fn if_exists_noops_do_not_close_the_transaction() {
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
 }
 
-/// 閉じる側の印: SCHEMA 配下の `DROP INDEX` の後の非 DDL 文は `0A000`（`removed`）。
-// intentional: docs/design/explicit-transaction.md
+/// SCHEMA 配下の `DROP INDEX` の後も、後続の非 DDL 文を受理する。
 #[test]
-fn drop_index_closes_later_statements() {
+fn drop_index_keeps_later_statements_open() {
     let (core, _g) = new_core("sql3725-marks");
     prepare_schema_table(&core);
     auto_ok(&core, "CREATE INDEX i ON s.t (body)");
     let (mut session, mut txn) = begin_session(&core, None);
     tx_ok(&core, &mut session, &mut txn, "DROP INDEX s.i");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM s.t"),
-        "0A000"
-    );
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM s.t");
 }
 
 /// 名前解決 (a): `search_path = s, public`。同じ Tx で作った `s.i` を未修飾の `DROP INDEX i` が消し、`public.i` を残す。
