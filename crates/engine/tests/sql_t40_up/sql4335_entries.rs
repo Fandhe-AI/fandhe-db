@@ -422,3 +422,28 @@ fn extended_dml_and_explain_match_the_oracle_wherever_parse_happens() {
     }
     assert!(diverged.is_empty(), "{}", diverged.join("\n"));
 }
+
+/// DDL の前に Parse した DML が旧定義で書かないことの絶対値（オラクルと同じく壊れていても一致してしまう形を防ぐ）。
+#[test]
+fn extended_dml_parsed_before_replace_uses_the_new_definition() {
+    let (shown, after) = extended_stmt(
+        &CHANGES_BASE,
+        "UPDATE n SET id = 9 WHERE id = 1",
+        true,
+        true,
+    )
+    .expect("parse before ddl");
+    // `after` は `c`（新しい基表）・`b`（旧基表）の順。
+    assert!(
+        after[0].contains('9') && !after[1].contains('9'),
+        "{shown} {after:?}"
+    );
+    let (shown, _) = extended_stmt(
+        &TO_NOT_UPDATABLE,
+        "INSERT INTO n (id) VALUES (2)",
+        true,
+        true,
+    )
+    .expect("parse before ddl");
+    assert!(shown.starts_with("55000"), "{shown}");
+}
