@@ -2852,7 +2852,7 @@ fn premise_bytes_are_charged_moved_and_released_with_the_cursor() {
     let p = premise.retained_bytes();
     assert!(p > 0);
     let charge = p + std::mem::size_of::<usize>();
-    let base = crate::sql::cursor::estimate_result_value_bytes(&empty_result());
+    let base = crate::sql::cursor::estimate_result_bytes(&empty_result());
 
     let mut reg = CursorRegistry::new();
     reg.declare_with_hold(
