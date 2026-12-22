@@ -61,6 +61,69 @@ fn retaken_names_do_not_inherit_old_grants() {
     }
 }
 
+/// CTAS・matview・SEQUENCE・改名後のビューによる取り直しも、旧 GRANT を引き継がない。
+#[test]
+fn retaken_names_of_other_kinds_do_not_inherit_old_grants() {
+    let mut setup = SETUP.to_vec();
+    setup.extend([
+        "CREATE MATERIALIZED VIEW mv AS SELECT id, x FROM b",
+        "CREATE SEQUENCE sq",
+        "GRANT SELECT ON mv TO rb",
+        "GRANT SELECT ON SEQUENCE sq TO rb",
+        "GRANT UPDATE ON t TO rb",
+    ]);
+    for (label, ddl, stmt) in [
+        (
+            "drop-ctas",
+            &["DROP TABLE t", "CREATE TABLE t AS SELECT id, x FROM b"][..],
+            "SELECT id FROM t",
+        ),
+        (
+            "rename-ctas",
+            &[
+                "ALTER TABLE t RENAME TO u",
+                "CREATE TABLE t AS SELECT id, x FROM b",
+            ][..],
+            "SELECT id FROM t",
+        ),
+        (
+            "matview-to-table",
+            &[
+                "DROP MATERIALIZED VIEW mv",
+                "CREATE TABLE mv (id INTEGER PRIMARY KEY, x INTEGER)",
+            ][..],
+            "SELECT id FROM mv",
+        ),
+        (
+            "sequence-to-table",
+            &[
+                "DROP SEQUENCE sq",
+                "CREATE TABLE sq (id INTEGER PRIMARY KEY, x INTEGER)",
+            ][..],
+            "SELECT id FROM sq",
+        ),
+        (
+            "table-to-sequence",
+            &["DROP TABLE t", "CREATE SEQUENCE t"][..],
+            "SELECT nextval('t')",
+        ),
+        (
+            "renamed-table-to-view",
+            &[
+                "ALTER TABLE t RENAME TO u",
+                "CREATE VIEW t AS SELECT id, x FROM b",
+            ][..],
+            "SELECT id FROM t",
+        ),
+    ] {
+        let w = Worlds::new(&format!("sql4335-acl-{label}"), &setup, ddl);
+        let want = w.oracle_run(&mut acl_session(), &[stmt]);
+        let got = w.stacked_split(&mut owner_session(), &mut acl_session(), ddl, &[stmt]);
+        assert_eq!(got, want, "{label}");
+        assert!(got[0].starts_with("42501"), "{label}: {got:?}");
+    }
+}
+
 /// ビューの列単位の権限は未対応のため、置換後も関係単位の GRANT がそのまま効くことだけを固定する。
 #[test]
 fn replaced_view_keeps_grants() {

@@ -944,8 +944,8 @@ fn post_ddl_sequence_state_allowed(txn: &SessionTransaction<'_>) -> bool {
 /// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの両方向で受理。Issue #3773・#3774。拡張クエリも Issue #4046 で受理）。
-/// 後続の参照を結線していない形の DDL（`removed`。SCHEMA 配下の DROP・`RENAME COLUMN`・`SET SCHEMA`、改名先が確定済みの `RENAME TO`、
-/// 未結線の再作成・置換。列挙は設計記録「#3787 の整理記録」。受け皿は #3533）を積んだ後は、
+/// 後続の参照を結線していない形の DDL（`removed`。SCHEMA 配下の DROP・改名・`SET SCHEMA`・取り直しと、改名先が確定済みの
+/// `RENAME TO`・`ALTER SEQUENCE ... RENAME`〔意図的な拒否〕。列挙は設計記録「#4335 の実装記録」）を積んだ後は、
 /// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
 /// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
 /// `DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。Issue #3549）と、`DROP VIEW`（matview を道連れに

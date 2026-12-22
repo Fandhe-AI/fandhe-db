@@ -1,7 +1,10 @@
 //! `removed` の残形の後の参照の入口（暗黙 Tx・`COPY`・`EXPLAIN`・拡張クエリ）・`search_path`・テナント境界・巻き戻し
 //! （SQL-80 のポインタ、Issue #4335）。比較対象は同じ DDL を autocommit で先に確定させた世界。
 
-use crate::sql3737_common::{brief, probe_auto};
+use engine::core::CopyPlan;
+
+use crate::sql3723_txn_extended_copy::{begin_extended, bind_copy, finish_from, rebind};
+use crate::sql3737_common::{brief, probe_auto, rows_text};
 use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session, tx};
 use crate::sql4196_common::{bind, execute, observe, parse, world, Kind};
 
@@ -113,6 +116,108 @@ fn extended_query_reads_the_new_definition_wherever_parse_happens() {
             assert_eq!(brief(&got), want, "{} parse_first={parse_first}", kind.name);
         }
     }
+}
+
+/// 拡張クエリの `COPY`（1 行目が文、以降が入力）を 1 本流し、表示と `COMMIT` 後の状態を返す。`parse_first` は
+/// DDL の前に Parse する形で、旧定義への Parse が失敗したら `None`。呼び出し順は wire-server の `COPY` 委譲経路と同じ。
+fn extended_copy(
+    kind: &Kind,
+    input: &str,
+    stacked: bool,
+    parse_first: bool,
+) -> Option<(String, String)> {
+    let (core, _g) = world(
+        &format!("sql4335-xc-{stacked}-{parse_first}-{}", kind.name),
+        kind,
+        !stacked,
+        false,
+    );
+    let (sql, data) = input.split_once('\n').unwrap_or((input, ""));
+    let mut s = ddl_session();
+    let mut t = core.new_session_transaction();
+    tx(&core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
+    let before = match parse_first.then(|| parse(&core, &s, &t, sql)) {
+        Some(parsed) => Some(parsed.ok()?),
+        None => None,
+    };
+    if stacked {
+        for q in kind.ddl {
+            tx(&core, "alice", &mut s, &mut t, q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        }
+    }
+    let got = match &before {
+        Some(p) => rebind(&core, &s, &t, p),
+        None => bind_copy(&core, &s, &t, sql),
+    }
+    .and_then(|portal| {
+        let plan = begin_extended(
+            &core,
+            "alice",
+            &mut s,
+            &mut t,
+            &portal,
+            sql,
+            Some(&portal.0),
+        )?;
+        match plan {
+            CopyPlan::From(_) => finish_from(&core, "alice", &mut s, &mut t, plan, data.as_bytes())
+                .map(|n| format!("COPY {n}")),
+            CopyPlan::To(format, result, options) => Ok(format!(
+                "COPY {format:?} {options:?} [{}]",
+                rows_text(&result)
+            )),
+        }
+    });
+    Some(match got {
+        Ok(shown) => {
+            tx(&core, "alice", &mut s, &mut t, "COMMIT").expect("commit");
+            (shown, probe_auto(&core, "alice", kind.probe))
+        }
+        Err(e) => {
+            t.fail();
+            let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+            (format!("{}: {e}", e.wire_code()), String::new())
+        }
+    })
+}
+
+/// 拡張クエリの `COPY`（両方向。DDL の前・後の Parse）が、取り直し・改名後の取り直し・置換の後もオラクルと一致する。
+/// 置換後のビューは `COPY` の対象にできないため、拒否の一致を固定する。
+#[test]
+fn extended_copy_matches_the_oracle_wherever_parse_happens() {
+    let mut unparsable = Vec::new();
+    for (kind, inputs) in [
+        (
+            &VIEW_TO_TABLE,
+            &["COPY n (id, y) FROM STDIN\n3\t30\n", "COPY n TO STDOUT"][..],
+        ),
+        (
+            &RENAMED,
+            &["COPY n (id, y) FROM STDIN\n3\t30\n", "COPY n TO STDOUT"][..],
+        ),
+        (
+            &REPLACED,
+            &["COPY n (id, x) FROM STDIN\n3\t30\n", "COPY n TO STDOUT"][..],
+        ),
+    ] {
+        for input in inputs {
+            let want = extended_copy(kind, input, false, false);
+            for parse_first in [false, true] {
+                match extended_copy(kind, input, true, parse_first) {
+                    Some(got) => assert_eq!(
+                        Some(got),
+                        want,
+                        "{} {input:?} parse_first={parse_first}",
+                        kind.name
+                    ),
+                    None => unparsable.push(kind.name),
+                }
+            }
+        }
+    }
+    // DDL の前の名前がビューの形は、Parse の段で `COPY` が失敗するため、DDL の後の Parse だけを比べる。
+    let views = [VIEW_TO_TABLE.name, REPLACED.name];
+    assert_eq!(unparsable, views.map(|n| [n, n]).concat());
 }
 
 /// 未確定の作り直しは別セッション・他テナントから見えず、`ROLLBACK`・`ROLLBACK TO` で旧定義へ戻る。
