@@ -87,6 +87,11 @@ fn state(core: &EngineCore) -> Vec<String> {
         .collect()
 }
 
+/// `ddl` を Tx に積んだ後の `probe` の簡約表示。
+pub(crate) fn run_in_txn(setup: &[&str], path: &str, ddl: &[&str], probe: &str) -> String {
+    world(setup, path, ddl, probe, true).swap_remove(0)
+}
+
 /// `ddl` の後の `probe` が基準と一致し、`0A000` で閉じていないことを確かめる。違いは `label` つきで返す。
 pub(crate) fn diff(setup: &[&str], path: &str, ddl: &[&str], probe: &str) -> Option<String> {
     let base = world(setup, path, ddl, probe, false);
