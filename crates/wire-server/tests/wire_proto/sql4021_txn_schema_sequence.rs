@@ -58,10 +58,9 @@ fn draw(id: u32) -> String {
     format!("INSERT INTO d (id, n) VALUES ({id}, nextval('s.q')) USING OPERATION_ID 'q4021-{id}';")
 }
 
-/// 簡易クエリの明示 Tx: 作成直後に払い出せて COMMIT で確定し、`DROP SEQUENCE s.q` の後は `0A000` で閉じて
-/// （受け皿 #3693）ROLLBACK で戻る。COMMIT した DROP の後は `s.q` が無い。
+/// 簡易クエリの明示 Tx: 作成直後に払い出せて COMMIT で確定し、`DROP SEQUENCE s.q` の後の払い出しは `42P01` で、
+/// ROLLBACK で戻る。COMMIT した DROP の後は `s.q` が無い。
 #[test]
-// tracked: #4338
 fn psql_style_schema_sequence_create_and_drop_commit_or_roll_back() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -75,7 +74,7 @@ fn psql_style_schema_sequence_create_and_drop_commit_or_roll_back() {
 
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(&mut stream, "DROP SEQUENCE s.q;", "DROP SEQUENCE", b'T');
-    expect_error(&mut stream, &draw(3), "0A000", b'E');
+    expect_error(&mut stream, &draw(3), "42P01", b'E');
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     expect_tag(&mut stream, &draw(4), "INSERT 0 1", b'I');
 
@@ -85,9 +84,8 @@ fn psql_style_schema_sequence_create_and_drop_commit_or_roll_back() {
     expect_error(&mut stream, &draw(5), "42P01", b'I');
 }
 
-/// 暗黙 Tx（複数文メッセージ）: 後続が失敗すると作成も戻り、`DROP SEQUENCE` の後の文は `0A000` でメッセージ全体が戻る。
+/// 暗黙 Tx（複数文メッセージ）: 後続が失敗すると作成も戻り、`DROP SEQUENCE` の後の払い出しは `42P01` でメッセージ全体が戻る。
 #[test]
-// tracked: #4338
 fn implicit_transaction_message_with_schema_sequence_commits_or_rolls_back_as_a_whole() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -102,7 +100,7 @@ fn implicit_transaction_message_with_schema_sequence_commits_or_rolls_back_as_a_
     expect_tag(&mut stream, "CREATE SEQUENCE s.q;", "CREATE SEQUENCE", b'I');
     send_simple_query(&mut stream, &format!("DROP SEQUENCE s.q; {}", draw(2)));
     assert_eq!(read_command_complete(&mut stream), "DROP SEQUENCE");
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     expect_tag(&mut stream, &draw(3), "INSERT 0 1", b'I');
 }

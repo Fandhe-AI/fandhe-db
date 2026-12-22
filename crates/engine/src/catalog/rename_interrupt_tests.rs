@@ -559,7 +559,9 @@ fn last_check_is_after_the_last_write_for_set_schema() {
     );
     let a2_seq = set_schema_key(&probe, "a2", "t_n_seq");
     let run = |txn: &redb::WriteTransaction| {
-        Storage::alter_table_set_schema_in_txn(txn, "alice", &a1t, &a2t).map_err(into_catalog)
+        Storage::alter_table_set_schema_in_txn(txn, "alice", &a1t, &a2t)
+            .map(|_| ())
+            .map_err(into_catalog)
     };
     let applied = |txn: &redb::WriteTransaction| {
         let gin_moved = {
@@ -612,7 +614,7 @@ fn set_schema_stride_sites_each_fire_and_leave_nothing() {
         drop(g);
         let log = take_site_log();
         match r {
-            Ok(()) => {
+            Ok(_) => {
                 completed = true;
                 break;
             }

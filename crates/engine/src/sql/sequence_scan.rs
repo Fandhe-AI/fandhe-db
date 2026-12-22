@@ -227,7 +227,7 @@ pub(crate) fn charge_row(total: usize, cells: &[Cell]) -> Result<usize, SqlSurfa
     let mut total = total;
     for c in cells {
         let b = std::mem::size_of::<Cell>()
-            .checked_add(crate::sql::cursor::estimate_cell_bytes(c))
+            .checked_add(crate::sql::cursor::estimate_cell_value_bytes(c))
             .ok_or_else(too_large)?;
         total = total.checked_add(b).ok_or_else(too_large)?;
     }
@@ -255,7 +255,7 @@ pub(crate) fn merge(
     {
         return Err(mismatch());
     }
-    let mut total = crate::sql::cursor::estimate_result_bytes(&result);
+    let mut total = crate::sql::cursor::estimate_result_value_bytes(&result);
     for cells in &per_row {
         total = charge_row(total, cells)?;
     }
@@ -303,6 +303,14 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// 採番結果の上限の数え方は、カーソルの課金式とは別の値の長さ基準。
+    #[test]
+    fn charge_row_counts_cell_struct_and_value_length() {
+        let cells = [Cell::Null, Cell::SignedInteger(1), Cell::Text("abc".into())];
+        let expected = 5 + 3 * std::mem::size_of::<Cell>() + 1 + 8 + 11;
+        assert_eq!(charge_row(5, &cells).expect("within limit"), expected);
     }
 
     #[test]

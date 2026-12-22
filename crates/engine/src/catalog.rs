@@ -15965,7 +15965,8 @@ impl Storage {
         Ok(())
     }
 
-    /// [`Self::alter_table_set_schema`] の write txn 内本体（begin・commit を含まない）。表・索引・GIN・SEQUENCE・
+    /// [`Self::alter_table_set_schema`] の write txn 内本体（begin・commit を含まない）。
+    /// 戻り値は移動先のキーの一覧（先頭が表。続いて索引・所有 SEQUENCE）。表・索引・GIN・SEQUENCE・
     /// DEFAULT の付け替えをすべて終えた後に、最終確認 → DDL 印の一括適用を 1 回だけ行う入口（Issue #3552）。
     /// `Err` の場合は呼び出し側が txn を破棄する。
     pub(crate) fn alter_table_set_schema_in_txn(
@@ -15973,7 +15974,7 @@ impl Storage {
         tenant_id: &str,
         old_key: &str,
         new_key: &str,
-    ) -> std::result::Result<(), AlterCheckError> {
+    ) -> std::result::Result<Vec<String>, AlterCheckError> {
         validate_relation_key(old_key)?;
         validate_relation_key(new_key)?;
         let (
@@ -16159,7 +16160,15 @@ impl Storage {
         }
         // 最後の書き込み（索引・GIN・SEQUENCE・DEFAULT の付け替え）の後に、最終確認 → DDL 印の一括適用。
         confirm_ddl_records_then_note(write_txn, &ddl_notes)?;
-        Ok(())
+        let moved = std::iter::once(new_key.to_string())
+            .chain(index_moves.into_iter().map(|(_, new_index, _)| new_index))
+            .chain(
+                sequence_moves
+                    .into_iter()
+                    .map(|(_, new_sequence)| new_sequence),
+            )
+            .collect();
+        Ok(moved)
     }
 
     /// 既存テーブルへ UNIQUE 制約を追加する（Rust API 専用。TABLE-16・TASK-204、

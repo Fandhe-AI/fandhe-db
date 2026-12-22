@@ -9,6 +9,7 @@
 
 ### Changed
 
+- カーソル（`DECLARE`）の合計 16 MiB の上限が、値の長さに加えて行とセルの構造体を数えるようになった（Issue #4535・WIRE-27 ポインタ。判断は [sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4535）」）。**挙動の変更**: 値が小さく列の多い行（`NULL` が多い行など）では、`DECLARE` が `54000` になる行数が減る。上限の値・SQLSTATE・文言は変えていない。避けるには、不要なカーソルを `CLOSE` する・`LIMIT` で行数を絞る・列を絞る。
 - `oid` 型（符号なし 32 ビット。式・結果列専用）を追加した。text 入出力（`'123'::oid`・`CAST(.. AS oid)`）、int2・int4・int8・text・varchar とのキャスト、`oid` どうしと整数・型なし文字列リテラルとの比較（`= <> < <= > >=`）を受理する。RowDescription の型 OID は 26（Issue #4385・SQL-47 ポインタ。判断は [cast-conversion-rules.md](docs/design/cast-conversion-rules.md)「Issue #4385 で確定した差分」）。binary 形式・列型・並べ替えなどは `0A000`（#3562）。
   BREAKING CHANGE: 公開 enum `catalog::ColumnType`・`sql::exec::Cell`・`sql::cast::CastType`・`sql::cast::CastKind`・`sql::cast_value::CastSrc`・`CastDst`・`sql::ddl_column_type::SqlColumnTypeName`・`sql::udf_call::ExprType`・`ExprValue` に variant `Oid` を追加した（網羅 `match` の下流はコンパイルできなくなる。移行は腕の追加）。
 - `regtype`・`regproc`・`regnamespace` の入出力を追加した（Issue #4386）。FROM なしの最上位 SELECT で、組み込みの固定行（型・入出力関数・名前空間）と自テナントの可視集合だけを使って名前と OID を相互に解決する。他テナントの名前・OID は不在と同じ応答。RowDescription の型 OID は 2206・24・4089。組み込み型の情報源は `engine::builtin_catalog` の 1 つで、wire-server の `WireType` との双方向一致を単体テストで固定した。FROM つき・DML・永続定義・binary 形式・宣言 OID・UDF 名・OID を持たない可視オブジェクトは `0A000`（#3562。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D3 の「実装記録（#4386）」）。

@@ -364,7 +364,7 @@ fn triggers_cannot_survive_a_public_recreate() {
         &["DROP TABLE s.st"],
         &["CREATE TABLE s.st (id INTEGER PRIMARY KEY)"],
     );
-    assert!(r[0].starts_with("0A000"), "{r:?}");
+    assert_eq!(r, ["ok CreateTable"]);
 }
 
 /// 種類の違う取り直し（残る拒否）の文言は、対象の種類・名前に依らず同じで、名前を含まない。

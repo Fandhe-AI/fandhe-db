@@ -755,20 +755,43 @@ pub(crate) fn validate_close_tokens(tokens: &[Token]) -> Result<CursorStatement,
     Ok(CursorStatement::Close { name })
 }
 
-/// 1 行の確定済み行が消費するバイト数の概算（DoS 対策の見積りであり厳密な
-/// メモリ使用量ではない。`sql/group_by.rs` のグループキー累計バイト数判定と
-/// 同じ「概算で頭打ちにする」設計方針）。整数演算はすべて `saturating_*` で行い
-/// オーバーフローで未定義動作にしない（`.claude/rules/coding-rust.md`）。
+/// カーソルの課金値（行の合計）。値の長さに `ResultRow` と `Cell` の構造体を足す。
+/// - 対象は登録簿の課金だけ。他の上限は [`estimate_result_value_bytes`] 系を使う
+/// - allocator の確保単位・`Vec` の余剰容量・列メタは数えない概算。演算は `saturating_*`
+pub(crate) fn estimate_result_bytes(result: &QueryResult) -> usize {
+    result.rows.iter().fold(0usize, |acc, row| {
+        acc.saturating_add(estimate_row_bytes(row))
+    })
+}
+
+/// 1 行の課金値。`id`・`score` は `ResultRow` の構造体に含まれる。
 fn estimate_row_bytes(row: &crate::sql::exec::ResultRow) -> usize {
-    // `id`（u64）・`score`（f64）の固定オーバーヘッド。
+    row.cells.iter().fold(
+        std::mem::size_of::<crate::sql::exec::ResultRow>(),
+        |acc, cell| acc.saturating_add(estimate_cell_bytes(cell)),
+    )
+}
+
+/// 1 セルの課金値。中身は JOIN の生成予算と同じ [`cell_payload_bytes`] で数える（scan とは一部の型で差がある）。
+/// `BIT` はテキスト展開後のビット数（展開して返すメモリ量を上限で縛るため）。
+///
+/// [`cell_payload_bytes`]: crate::sql::join::cell_payload_bytes
+fn estimate_cell_bytes(cell: &Cell) -> usize {
+    std::mem::size_of::<Cell>().saturating_add(crate::sql::join::cell_payload_bytes(cell))
+}
+
+/// 1 行の値の長さの概算（構造体を含まない。`id`・`score` の固定 16 を含む）。
+/// 構造体を別に数える呼び出し元が使う。整数演算は `saturating_*`。
+fn estimate_row_value_bytes(row: &crate::sql::exec::ResultRow) -> usize {
     let mut total = 16usize;
     for cell in &row.cells {
-        total = total.saturating_add(estimate_cell_bytes(cell));
+        total = total.saturating_add(estimate_cell_value_bytes(cell));
     }
     total
 }
 
-pub(crate) fn estimate_cell_bytes(cell: &Cell) -> usize {
+/// 1 セルの値の長さの概算（構造体を含まない）。
+pub(crate) fn estimate_cell_value_bytes(cell: &Cell) -> usize {
     match cell {
         Cell::Null | Cell::Bool(_) => 1,
         Cell::Integer(_)
@@ -779,12 +802,9 @@ pub(crate) fn estimate_cell_bytes(cell: &Cell) -> usize {
         | Cell::TimestampTz(_) => 8,
         Cell::Date(_) => 4,
         Cell::Interval(_) => 16,
-        // テキスト整形（projection・wire text・COPY・JSON）は n 文字の `0`／`1` へ展開されるため、
-        // packed バイト数ではなくビット数で課金する。このため packed で 16 MiB 保持上限に
-        // 収まる最大長付近の BIT(n) でも、展開後が上限を超える行は意図どおり 54000 で拒否する
-        // （保持時にテキスト展開して返すメモリ量を上限で縛るための一貫した基準）。
         Cell::Oid(_) => 16,
         Cell::Reg { text, .. } => text.len().saturating_add(16),
+        // packed バイト数ではなく、テキスト展開後のビット数で数える。
         Cell::Bit(v) => usize::try_from(v.bit_len())
             .unwrap_or(usize::MAX)
             .saturating_add(8),
@@ -794,30 +814,31 @@ pub(crate) fn estimate_cell_bytes(cell: &Cell) -> usize {
         Cell::Bytes(b) => b.len().saturating_add(8),
         Cell::Json(s) => s.len().saturating_add(8),
         Cell::Vector(v) => v.len().saturating_mul(4).saturating_add(8),
-        Cell::Array(arr) => estimate_array_bytes(arr),
+        Cell::Array(arr) => estimate_array_value_bytes(arr),
         // `Numeric`／`Uuid` は内部表現の詳細を問わず一律の概算を用いる
         // （厳密なメモリ使用量ではなく DoS 対策の上限判定用途のため）。
         Cell::Numeric(_) => 32,
         Cell::Uuid(_) => 16,
         // SEARCH 順序列（SQL-35・Issue #2213）。経路長に比例して増えるため要素ごとに積み上げる。
-        Cell::Record(fields) => fields
-            .iter()
-            .fold(8usize, |acc, c| acc.saturating_add(estimate_cell_bytes(c))),
+        Cell::Record(fields) => fields.iter().fold(8usize, |acc, c| {
+            acc.saturating_add(estimate_cell_value_bytes(c))
+        }),
         Cell::RecordArray(items) => items.iter().fold(8usize, |acc, rec| {
             rec.iter().fold(acc.saturating_add(8), |a, c| {
-                a.saturating_add(estimate_cell_bytes(c))
+                a.saturating_add(estimate_cell_value_bytes(c))
             })
         }),
     }
 }
 
-fn estimate_array_bytes(arr: &crate::row_codec::ArrayValue) -> usize {
+fn estimate_array_value_bytes(arr: &crate::row_codec::ArrayValue) -> usize {
     arr.approx_heap_bytes().saturating_add(8)
 }
 
-pub(crate) fn estimate_result_bytes(result: &QueryResult) -> usize {
+/// 行の値の長さの合計（構造体を含まない）。
+pub(crate) fn estimate_result_value_bytes(result: &QueryResult) -> usize {
     result.rows.iter().fold(0usize, |acc, row| {
-        acc.saturating_add(estimate_row_bytes(row))
+        acc.saturating_add(estimate_row_value_bytes(row))
     })
 }
 
@@ -1023,7 +1044,7 @@ struct OpenCursor {
     position: CursorPosition,
     /// `SCROLL` 指定（逆方向の取得の可否。バイト課金には影響しない。WIRE-27 (5)）。
     scroll: CursorScroll,
-    /// [`estimate_result_bytes`] によるこのカーソルの概算バイト数
+    /// [`estimate_result_bytes`] によるこのカーソルの課金値
     /// （`CursorRegistry::total_bytes` から差し引くために保持する）。
     bytes: usize,
     /// この `DECLARE` インスタンス固有の識別子（接続単位の単調増加値。
@@ -1505,12 +1526,12 @@ mod tests {
         }
     }
 
-    /// カーソル課金は BIT をテキスト展開後（ビット数）で数える。最大長 BIT の 1 行は
-    /// 保持上限（16 MiB）を超えるため課金額が上限超過になる（意図した拒否）。
+    /// BIT はテキスト展開後（ビット数）で数える。最大長 BIT は保持上限（16 MiB）を超える
+    /// （意図した拒否）。
     #[test]
-    fn estimate_cell_bytes_charges_bit_by_text_length() {
+    fn estimate_cell_value_bytes_charges_bit_by_text_length() {
         let v = crate::bit_string::BitString::parse_text(&"1".repeat(64), 64).expect("parse");
-        assert_eq!(estimate_cell_bytes(&Cell::Bit(v)), 72);
+        assert_eq!(estimate_cell_value_bytes(&Cell::Bit(v)), 72);
         let big = vec![
             0u8;
             crate::bit_string::byte_len_for_bits(crate::bit_string::MAX_BIT_LENGTH)
@@ -1518,7 +1539,7 @@ mod tests {
         ];
         let v = crate::bit_string::BitString::from_parts(crate::bit_string::MAX_BIT_LENGTH, big)
             .expect("max bit");
-        assert!(estimate_cell_bytes(&Cell::Bit(v)) > MAX_CURSOR_BYTES_PER_SESSION);
+        assert!(estimate_cell_value_bytes(&Cell::Bit(v)) > MAX_CURSOR_BYTES_PER_SESSION);
     }
 
     /// 本番の入口と同じく、字句解析の直後に区切り語の省略を補ってから構文検証へ渡す。
@@ -2166,6 +2187,171 @@ mod tests {
             other,
             None,
         )
+    }
+
+    fn cells_result(rows: usize, cells: Vec<Cell>) -> QueryResult {
+        QueryResult {
+            columns: vec![],
+            rows: (0..rows)
+                .map(|id| crate::sql::exec::ResultRow {
+                    id: id as u64,
+                    score: 0.0,
+                    cells: cells.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    const ROW_STRUCT: usize = std::mem::size_of::<crate::sql::exec::ResultRow>();
+    const CELL_STRUCT: usize = std::mem::size_of::<Cell>();
+
+    /// 代表的な列型の課金値は「行の構造体 + セルの構造体 + 中身」と一致する（二重に数えない）。
+    #[test]
+    fn cursor_charge_is_row_struct_plus_cell_struct_plus_payload() {
+        let bit = crate::bit_string::BitString::parse_text(&"1".repeat(64), 64).expect("parse");
+        let texts = crate::row_codec::ArrayValue::Text(vec![Some("ab".into()), None]);
+        let array_payload = 2 + 2 * std::mem::size_of::<Option<String>>();
+        let record = vec![Cell::SignedInteger(1), Cell::Text("abc".into())];
+        let record_payload = 2 * CELL_STRUCT + 3;
+        let cases: Vec<(Cell, usize)> = vec![
+            (Cell::Null, 0),
+            (Cell::Bool(true), 0),
+            (Cell::SignedInteger(1), 0),
+            (Cell::Float(1.0), 0),
+            (Cell::Date(1), 0),
+            (Cell::Timestamp(1), 0),
+            (Cell::TimestampTz(1), 0),
+            (Cell::Text("abc".into()), 3),
+            (Cell::Vector(vec![0.0; 8]), 32),
+            (Cell::Bit(bit), 64),
+            (Cell::Array(texts), array_payload),
+            (Cell::Record(record.clone()), record_payload),
+            (
+                Cell::RecordArray(vec![record]),
+                std::mem::size_of::<Vec<Cell>>() + record_payload,
+            ),
+        ];
+        for (cell, payload) in cases {
+            let result = cells_result(3, vec![cell.clone(), cell.clone()]);
+            assert_eq!(
+                estimate_result_bytes(&result),
+                3 * (ROW_STRUCT + 2 * (CELL_STRUCT + payload)),
+                "{cell:?}"
+            );
+        }
+    }
+
+    /// どの variant も課金値が値の長さの見積り以上（上限が緩む経路が無い）。
+    #[test]
+    fn cursor_charge_is_never_below_the_value_length_estimate() {
+        use crate::row_codec::ArrayValue;
+        let bit = crate::bit_string::BitString::parse_text("1010", 4).expect("bit");
+        let sparse =
+            crate::sparse_vector::SparseVector::parse_text("{1:1,3:2}/5", 5, 8).expect("sparsevec");
+        let numeric = crate::numeric::Decimal::from_parts(1, 0).expect("numeric");
+        let record = vec![Cell::Numeric(numeric); 100];
+        let samples = vec![
+            Cell::Null,
+            Cell::Integer(1),
+            Cell::Text("x".repeat(1000)),
+            Cell::Vector(vec![0.0; 1000]),
+            Cell::Float(1.0),
+            Cell::Bool(false),
+            Cell::SignedInteger(-1),
+            Cell::Date(0),
+            Cell::Timestamp(0),
+            Cell::Time(0),
+            Cell::TimestampTz(0),
+            Cell::Interval(crate::datetime::Interval {
+                months: 1,
+                days: 1,
+                micros: 1,
+            }),
+            Cell::Bit(bit),
+            Cell::Oid(1),
+            Cell::SparseVec(sparse),
+            Cell::Array(ArrayValue::Numeric(vec![Some(numeric); 100])),
+            Cell::Array(ArrayValue::Bool(vec![None; 100])),
+            Cell::Bytes(vec![0; 1000]),
+            Cell::Json("{}".into()),
+            Cell::Numeric(numeric),
+            Cell::Uuid(
+                crate::uuid::parse_uuid_text("00000000-0000-0000-0000-000000000000").expect("uuid"),
+            ),
+            Cell::Record(record.clone()),
+            Cell::RecordArray(vec![record; 10]),
+            Cell::RecordArray(vec![Vec::new(); 10]),
+        ];
+        for cell in samples {
+            assert!(
+                estimate_cell_bytes(&cell) >= estimate_cell_value_bytes(&cell),
+                "{cell:?}"
+            );
+        }
+        let empty = cells_result(1, vec![]);
+        assert!(estimate_result_bytes(&empty) >= estimate_result_value_bytes(&empty));
+    }
+
+    #[test]
+    fn cursor_charge_counts_bit_by_text_length() {
+        let v = crate::bit_string::BitString::parse_text(&"1".repeat(64), 64).expect("parse");
+        assert_eq!(estimate_cell_bytes(&Cell::Bit(v)), CELL_STRUCT + 64);
+        let big = vec![
+            0u8;
+            crate::bit_string::byte_len_for_bits(crate::bit_string::MAX_BIT_LENGTH)
+                .expect("len")
+        ];
+        let v = crate::bit_string::BitString::from_parts(crate::bit_string::MAX_BIT_LENGTH, big)
+            .expect("max bit");
+        assert!(estimate_cell_bytes(&Cell::Bit(v)) > MAX_CURSOR_BYTES_PER_SESSION);
+    }
+
+    /// `NULL` 主体の持ち越しは 1 本ごとに構造体の分だけ生成予算を減らす。`CLOSE` で全部戻り、
+    /// COMMIT の移動では再課金しない。
+    #[test]
+    fn held_null_cursors_consume_the_struct_bytes_of_the_generation_budget() {
+        let one = 1000 * (ROW_STRUCT + 10 * CELL_STRUCT);
+        let mut held = CursorRegistry::new();
+        let mut tx = CursorRegistry::new();
+        for name in ["a", "b", "c"] {
+            let before = tx.remaining_bytes(Some(&held));
+            declare_with_other(
+                &mut tx,
+                name,
+                cells_result(1000, vec![Cell::Null; 10]),
+                true,
+                Some(&held),
+            )
+            .unwrap();
+            assert_eq!(before - tx.remaining_bytes(Some(&held)), one);
+            tx.move_held_into(&mut held);
+            assert_eq!(before - tx.remaining_bytes(Some(&held)), one);
+        }
+        assert_eq!(held.charged_bytes(), 3 * one);
+        for name in ["a", "b", "c"] {
+            held.close(name).unwrap();
+        }
+        assert_eq!(held.charged_bytes(), 0);
+    }
+
+    /// 登録時の境界: 合計がちょうど上限なら登録し、1 バイト超過は `54000` で何も変えない。
+    #[test]
+    fn cursor_charge_at_the_session_limit_is_accepted_and_one_over_is_rejected() {
+        let overhead = ROW_STRUCT + CELL_STRUCT;
+        let exact = |extra: usize| {
+            cells_result(
+                1,
+                vec![Cell::Text(
+                    "x".repeat(MAX_CURSOR_BYTES_PER_SESSION - overhead + extra),
+                )],
+            )
+        };
+        let mut reg = CursorRegistry::new();
+        let err = declare_with_other(&mut reg, "over", exact(1), false, None).unwrap_err();
+        assert_eq!(err.wire_code(), "54000");
+        assert_eq!((reg.len(), reg.charged_bytes()), (0, 0));
+        declare_with_other(&mut reg, "exact", exact(0), false, None).unwrap();
+        assert_eq!(reg.charged_bytes(), MAX_CURSOR_BYTES_PER_SESSION);
     }
 
     #[test]

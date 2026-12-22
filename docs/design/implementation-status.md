@@ -4504,10 +4504,47 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_oid_type.rs`（engine）、`wire_oid_type.rs`（wire-server）、`oid_value` の単体テスト、規則表の 441 セル照合。拒否の固定は `tracked: #3562`。
 - 対象外: binary 形式・Parse での OID 26 の宣言・`oid` の列型・並べ替え・集計・集合演算・代入・`pg_catalog.oid` の修飾（#3562 の P1・P3）、OID 別名の型（#4386・#4387・#4388）、カタログの提供（#3562 の I2）。
 
+## Issue #4502: WITH HOLD カーソルの未決事項の決定を ADR へ反映（WIRE-27・TASK-347・TASK-348 のポインタ。親 #3339）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。文書とコメントだけの変更で、挙動と試験の変更は無い。
+- 決定（オーナー、2026-12-22）: 失敗済みの Tx の Describe(Statement)（`FETCH`）は実装済みの `25P02` で確定。Q2 は課金式の補正とプロセス全体の合計の上限を採り、保持時間の上限は設けない。
+- 記録先: `sql-cursor-with-hold.md`（D2・「決定」節の「Q2 の再判断」・「新規の候補」・「実装記録（#4502）」）。`explicit-transaction.md` の Describe の行も決定済みに改めた。
+- 対象外: 課金式の補正と、その検証の実測（#4535）。合計の上限（#4536。同日、入れないと決定）。
+
+## Issue #4535: カーソルの課金式を常駐量に近づける（WIRE-27・TASK-347・TASK-348 のポインタ。親 #3339）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- カーソルの登録簿の課金を、`ResultRow` と `Cell` の構造体 + 中身に改めた。上限値・SQLSTATE・文言・判定点は変えず、持てる行数が減る（オーナー判断 2026-12-22）。
+- カーソル以外の上限は変えていない（従来の式は `estimate_*_value_bytes` に改名）。
+- ベンチ `held_cursor_memory_bench` に `BENCH_HELD_CURSOR_CONNECTIONS`（1〜16。既定 1）を足し、実測を取り直した。
+- 記録先: `sql-cursor-with-hold.md`（D5「再計測（#4535）」・「実装記録（#4535）」）。
+- 対象外: プロセス全体の合計の上限（#4536。同日、入れないと決定）。
+
+## Issue #4536: WITH HOLD カーソルのプロセス全体の合計の上限を設けない決定を ADR へ反映（WIRE-27・TASK-347・TASK-348 のポインタ。親 #3339）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。文書だけの変更で、挙動と試験の変更は無い。
+- 決定（オーナー、2026-12-22）: #4502 で採るとしたプロセス全体の合計の上限は、#4535 の実測を受けて入れない。定常の合計の概算は既定の 64 接続で約 1.25 GiB、ハード上限の 256 接続で約 5 GiB。接続単位の上限か `--max-connections` のハード上限を引き上げるときに再び検討する。
+- 記録先: `sql-cursor-with-hold.md`（D5・「決定」節の「合計の上限の再判断」・「実装記録（#4536）」）。
+
+## Issue #4338: Tx 内の SCHEMA 配下の DROP・改名・SET SCHEMA の後の後続文を受理（SQL-80・TABLE-27 のポインタ。親 #3533）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- SCHEMA 配下の `DROP`・改名・`SET SCHEMA` と、中身の無い SCHEMA の `DROP SCHEMA` の後の後続文を受理する。
+- 消した名前の取り直し・`RENAME COLUMN` の SCHEMA 配下の形と、空の `DROP SCHEMA` の後の一部の文は `0A000` のまま（#3533）。
+- 詳細: `explicit-transaction.md`「#4338 の実装記録」。
+
+## Issue #4339（Tx 内の SCHEMA 配下の OR REPLACE VIEW と、SCHEMA の DDL の後の CTAS・ALTER TABLE）
+
+- SCHEMA 配下の `CREATE OR REPLACE VIEW` と、結線済みの改名の後の `OR REPLACE VIEW` を受理する。
+- SCHEMA の DDL（追加・削除・改名・要素つき作成）の後の `ALTER TABLE ... ADD COLUMN`・`ALTER COLUMN TYPE` と、SCHEMA 配下の `OR REPLACE VIEW` を受理する。
+- SCHEMA の改名・要素つき作成・`CASCADE` 削除の後の CTAS を、共有 write txn で解決して受理する。
+- 残る拒否は固定文言の `0A000`（#3533・#4335 と意図的な拒否）。PostgreSQL 17 の実機照合は未実施。
+- 詳細: `explicit-transaction.md`「#4339 の実装記録」。
+
 ## Issue #4386: `regtype`・`regproc`・`regnamespace` の入出力（SQL-47 のポインタ。親 #3344 の 3-2）
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。
 - 変更: `RegKind`・各 enum の `Reg` variant・`builtin_catalog`（PG17 実測の固定行）・`sql/reg_resolve.rs`・`core/reg_scope.rs`（最上位の FROM なし SELECT だけでスコープを張る）・規則表の 22×22 化・`WireType` の 3 型。
-- 判断: I2・P1 の前提が未達のまま #4385 の方式で進めた。U6・U7 は推奨の既定でオーナー未承認。PG17 との差は `cast-conversion-rules.md`「Issue #4386 で確定した差分」に記録。
+- 決定（オーナー、2026-12-22）: I2・P1 を待たずに提供する。U6 と、U7 のうち型 OID の整合は推奨どおり確定（`system-catalog-tenant-boundary.md` §9）。カタログの参照は既定の拒否のまま。PG17 との差は `cast-conversion-rules.md`「Issue #4386 で確定した差分」に記録。
 - テスト: `sql_reg_types.rs`・`wire_reg_types.rs`・`builtin_catalog` と `reg_resolve` の単体テスト。拒否の固定は `tracked: #3562`（一時スキーマは #3346）。
 - 対象外: 修飾型名（`pg_catalog.regtype`）・カタログ relation・`to_regtype`・`format_type`・FROM つき・UDF 名の regproc・binary 形式・宣言 OID（#3562）、一時スキーマ OID（#3346）、regclass（#4387）、regrole・regprocedure（#4388）。スキーマ自身の OID 払い出しは受け皿なし（要オーナー判断）。

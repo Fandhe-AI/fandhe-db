@@ -405,7 +405,7 @@ fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
         (
             "schema",
             &[],
-            &["CREATE SCHEMA s1", "DROP SCHEMA s1"],
+            &["CREATE SCHEMA s1", "DROP SCHEMA s1 CASCADE"],
             format!("{V}{}", SHAPES[0]),
         ),
     ];

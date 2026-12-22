@@ -207,28 +207,25 @@ fn dependent_sequence_drop_is_2bp01() {
     assert_eq!(txn.status(), TransactionStatus::Failed);
 }
 
-/// DROP の後は Tx 制御と `SET`/`SHOW` 以外を `0A000` で閉じる。消した後の未修飾 `q` が `public.q` へ取り違えられない。
+/// 消した後の未修飾 `q` は、autocommit で先に消した世界と同じ `public.q`（消した `s.q` は進まない）。
 #[test]
-// tracked: #4338
-fn statements_after_drop_are_closed_and_never_resolve_to_public() {
+fn statements_after_drop_resolve_like_autocommit() {
     let (core, _g) = world("sql4021-closed");
     auto_ok(&core, "CREATE SEQUENCE q");
     auto_ok(&core, "CREATE SEQUENCE s.q");
     assert_eq!(next_auto(&core, "alice", "q"), Ok(1));
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));
     tx_ok(&core, &mut session, &mut txn, "DROP SEQUENCE q");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, &draw_insert("q").1),
-        "0A000"
-    );
+    tx_ok(&core, &mut session, &mut txn, &draw_insert("q").1);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(next_auto(&core, "alice", "s.q"), Ok(1));
-    assert_eq!(next_auto(&core, "alice", "q"), Ok(2));
+    // Tx 内の採番（`public.q` の 2）は `ROLLBACK` で戻らない。
+    assert_eq!(next_auto(&core, "alice", "q"), Ok(3));
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));
     tx_ok(&core, &mut session, &mut txn, "DROP SEQUENCE q");
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
     assert_eq!(next_auto(&core, "alice", "s.q"), Err("42P01".to_string()));
-    assert_eq!(next_auto(&core, "alice", "q"), Ok(3));
+    assert_eq!(next_auto(&core, "alice", "q"), Ok(4));
 }
 
 /// 取り違え防止: `public.q` を進めた後、`search_path = s, public` の Tx で `s.q` を作り、未修飾 `nextval('q')` を流す。

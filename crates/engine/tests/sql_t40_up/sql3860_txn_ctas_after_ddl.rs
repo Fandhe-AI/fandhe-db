@@ -331,10 +331,9 @@ fn ctas_after_removed_ddl_is_rejected_with_the_fixed_message() {
     assert_eq!(count(&core, "alice", "dst"), Err("42P01".to_string()));
 }
 
-/// 空の SCHEMA を足しただけの Tx（`schema_added` のみ）の CTAS は受理し、SCHEMA を改名した後は固定文言の `0A000`（意図的な拒否）。
+/// 空の SCHEMA を足しただけの Tx の CTAS も、その SCHEMA を改名した後の CTAS も受理する。
 #[test]
-// intentional: docs/design/explicit-transaction.md
-fn ctas_after_create_schema_is_accepted_and_after_rename_is_rejected() {
+fn ctas_after_create_schema_and_after_rename_is_accepted() {
     let (core, _g) = world("sql3860-schema");
     let mut s = ddl_session();
     let mut t = core.new_session_transaction();
@@ -354,16 +353,13 @@ fn ctas_after_create_schema_is_accepted_and_after_rename_is_rejected() {
         &mut t,
         "ALTER SCHEMA s RENAME TO s2",
     );
-    let err = tx(
+    tx_ok(
         &core,
         "alice",
         &mut s,
         &mut t,
         "CREATE TABLE dst AS SELECT id FROM src",
-    )
-    .unwrap_err();
-    assert_eq!(err.wire_code(), "0A000");
-    assert!(err.to_string().contains("SCHEMA DDL"), "{err}");
+    );
     tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
 }
 

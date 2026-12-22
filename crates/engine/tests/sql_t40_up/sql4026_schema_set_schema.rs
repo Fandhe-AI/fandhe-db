@@ -128,8 +128,7 @@ fn no_op_keeps_transaction_open() {
     assert_eq!(ids_of(&core, "alice", "s1.t"), Ok(vec![1, 2, 3, 9]));
 }
 
-/// 移動の後は後続の非 DDL 文が閉じ、`ROLLBACK TO` で戻る。COMMIT・ROLLBACK の後の状態も確かめる。
-// tracked: #4338
+/// 移動の後の後続文は移動先を読み、`ROLLBACK TO` で戻る。COMMIT・ROLLBACK の後の状態も確かめる。
 #[test]
 fn move_state_and_savepoints() {
     let (core, _g) = new_core("sql4026-move");
@@ -149,13 +148,12 @@ fn move_state_and_savepoints() {
         "ALTER TABLE s1.t SET SCHEMA s2",
     );
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT after");
-    for (sql, code) in [
-        ("SELECT id FROM s2.t", "0A000"),
-        ("SELECT id FROM s1.t", "42P01"),
-    ] {
-        assert_eq!(tx_code(&core, &mut session, &mut txn, sql), code, "{sql}");
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after");
-    }
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM s2.t");
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "SELECT id FROM s1.t"),
+        "42P01"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO before");
     tx_ok(&core, &mut session, &mut txn, "SELECT id FROM s1.t");
     tx_ok(
@@ -183,10 +181,9 @@ fn move_state_and_savepoints() {
     assert_eq!(ids_of(&core, "alice", "s2.t"), Err("42P01".to_string()));
 }
 
-/// 移動の後、未修飾名が `search_path` 上の `public` の同名へ取り違えられず、`public` は無傷。
-// tracked: #4338
+/// 移動で path から外れた名前は、autocommit で先に移した世界と同じく `public` の同名へ解決される。
 #[test]
-fn statements_after_move_never_resolve_to_public() {
+fn statements_after_move_resolve_like_autocommit() {
     let (core, _g) = new_core("sql4026-public");
     world(&core, "alice");
     auto_ok(&core, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
@@ -194,15 +191,12 @@ fn statements_after_move_never_resolve_to_public() {
     tx_ok(&core, &mut session, &mut txn, "ALTER TABLE t SET SCHEMA s2");
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
     for sql in ["SELECT id FROM t", "DROP TABLE t"] {
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, sql),
-            "0A000",
-            "{sql}"
-        );
+        tx_ok(&core, &mut session, &mut txn, sql);
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
     }
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(ids_of(&core, "alice", "t"), Ok(vec![]));
+    assert_eq!(ids_of(&core, "alice", "s1.t"), Ok(vec![1, 2, 3]));
 }
 
 /// writer を取った後の write txn 上の再判定: 基準と同じ SQLSTATE になる。

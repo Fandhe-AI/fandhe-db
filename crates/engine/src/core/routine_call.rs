@@ -91,7 +91,8 @@ impl RoutineCallHost<'_, '_> {
             self.session,
             tenant,
             writer.map(super::PathSnap::Writer),
-            None,
+            // 簡易クエリの Parse と同じ照会先。DDL 済みの Tx で消えた・改名した名前を確定済みカタログの在りで解決しない。
+            crate::sql::txn_overlay::probe_of(self.txn),
         )?;
         if let Some(e) = gate.deferred {
             return Err(e);
@@ -362,7 +363,7 @@ impl EngineCore {
                 txn,
             };
             // 走査結果の分を先に計上し、採番結果は 1 行ごとに保持前へ累計して上限（1 GiB）で打ち切る。
-            let mut total = crate::sql::cursor::estimate_result_bytes(&result);
+            let mut total = crate::sql::cursor::estimate_result_value_bytes(&result);
             for _ in &result.rows {
                 crate::interrupt::check()?;
                 let cells =

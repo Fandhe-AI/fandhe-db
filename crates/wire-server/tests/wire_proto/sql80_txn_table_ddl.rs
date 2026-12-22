@@ -1223,11 +1223,10 @@ fn prepare_schema_and_public_t(stream: &mut std::net::TcpStream) {
     }
 }
 
-/// psql 形（簡易クエリ）: `search_path = s, public` で `s.t` を消した後の未修飾の文は `0A000`（`E`）で、ROLLBACK で戻る。
+/// psql 形（簡易クエリ）: `search_path = s, public` で `s.t` を消した後は `s.t` が `42P01`（`E`）で、ROLLBACK で戻る。
 /// COMMIT の後は `s.t` が無く、未修飾の `t` は public の表になる。
 #[test]
-// tracked: #4338
-fn psql_style_schema_drop_table_closes_later_statements_and_commits_or_rolls_back() {
+fn psql_style_schema_drop_table_accepts_later_statements_and_commits_or_rolls_back() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
     prepare_schema_and_public_t(&mut stream);
@@ -1235,7 +1234,9 @@ fn psql_style_schema_drop_table_closes_later_statements_and_commits_or_rolls_bac
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(&mut stream, "SET search_path TO s, public;", "SET", b'T');
     expect_tag(&mut stream, "DROP TABLE t;", "DROP TABLE", b'T');
-    expect_error(&mut stream, "SELECT id FROM t;", "0A000", b'E');
+    send_simple_query(&mut stream, "SELECT id FROM s.t;");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     assert_eq!(count_rows(&mut stream, "s.t"), 1);
     assert_eq!(count_rows(&mut stream, "public.t"), 1);
@@ -1247,9 +1248,8 @@ fn psql_style_schema_drop_table_closes_later_statements_and_commits_or_rolls_bac
     assert_eq!(count_rows(&mut stream, "public.t"), 1);
 }
 
-/// 暗黙 Tx（複数文メッセージ）: `DROP TABLE s.t` の後の文は `0A000` で全体が戻り、DROP だけのメッセージは確定する。
+/// 暗黙 Tx（複数文メッセージ）: `DROP TABLE s.t` の後の消した名前の参照は `42P01` で全体が戻り、DROP だけのメッセージは確定する。
 #[test]
-// tracked: #4338
 fn implicit_transaction_message_with_schema_drop_table_commits_or_rolls_back_as_a_whole() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
@@ -1257,17 +1257,17 @@ fn implicit_transaction_message_with_schema_drop_table_commits_or_rolls_back_as_
 
     send_simple_query(
         &mut stream,
-        "SET search_path TO s, public; DROP TABLE t; SELECT id FROM t",
+        "SET search_path TO s, public; DROP TABLE t; SELECT id FROM s.t",
     );
     assert_eq!(read_command_complete(&mut stream), "SET");
     assert_eq!(read_command_complete(&mut stream), "DROP TABLE");
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     assert_eq!(count_rows(&mut stream, "s.t"), 1);
 
-    send_simple_query(&mut stream, "DROP TABLE s.t; SELECT id FROM public.t");
+    send_simple_query(&mut stream, "DROP TABLE s.t; SELECT id FROM s.t");
     assert_eq!(read_command_complete(&mut stream), "DROP TABLE");
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     assert_eq!(count_rows(&mut stream, "s.t"), 1);
 
@@ -1276,10 +1276,9 @@ fn implicit_transaction_message_with_schema_drop_table_commits_or_rolls_back_as_
     assert_eq!(count_rows(&mut stream, "public.t"), 1);
 }
 
-/// 拡張クエリ: DROP の前に Parse した未修飾の `SELECT` は、DROP の後の Bind で `0A000`（`public.t` を読まない）。
+/// 拡張クエリ: DROP の前に Parse した未修飾の `SELECT` は、DROP の後の Bind で解決し直して `public.t` を読む。
 #[test]
-// tracked: #4338
-fn extended_statement_parsed_before_schema_drop_is_rejected_after_it() {
+fn extended_statement_parsed_before_schema_drop_is_resolved_again_after_it() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
     prepare_schema_and_public_t(&mut stream);
@@ -1288,9 +1287,13 @@ fn extended_statement_parsed_before_schema_drop_is_rejected_after_it() {
     ext_parse(&mut stream, "sel", "SELECT id FROM t");
     expect_tag(&mut stream, "DROP TABLE t;", "DROP TABLE", b'T');
     send_length_prefixed_message(&mut stream, b'B', &bind_with_params("", "sel", &[]));
-    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    let (tag, _) = read_message(&mut stream);
+    assert_eq!(tag, b'2', "BindComplete");
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    assert_eq!(read_data_row(&mut stream), vec![Some("100".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     send_sync(&mut stream);
-    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     assert_eq!(count_rows(&mut stream, "s.t"), 1);
     assert_eq!(count_rows(&mut stream, "public.t"), 1);

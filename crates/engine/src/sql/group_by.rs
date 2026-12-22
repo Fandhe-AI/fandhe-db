@@ -99,12 +99,12 @@ const RESULT_BUDGET_GROUPS_EXCEEDED_DETAIL: &str =
     "GROUP BY groups exceed the allowed result capacity";
 
 /// 生成中の結果 1 行（1 グループ）あたりの固定オーバーヘッド見積り（`id`・`score`
-/// 相当）。`sql::cursor::estimate_row_bytes` と同じ見積り規約（DoS 対策の概算で
+/// 相当）。`sql::cursor::estimate_row_value_bytes` と同じ見積り規約（DoS 対策の概算で
 /// あり厳密なメモリ使用量ではない）。
 const RESULT_ROW_FIXED_BYTES: usize = 16;
 /// 結果セル 1 個あたりの固定見積り（非 `TEXT` の集計値〔整数・浮動小数・日時等〕の
 /// 8 バイト、`TEXT` セルの長さ以外の固定分 8 バイト。`sql::cursor::
-/// estimate_cell_bytes` と同じ規約）。
+/// estimate_cell_value_bytes` と同じ規約）。
 const RESULT_CELL_FIXED_BYTES: usize = 8;
 
 /// 生成中の `GROUP BY` 結果全体に対する結果バイト予算（`execute_grouped_aggregate`

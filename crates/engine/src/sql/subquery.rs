@@ -2440,13 +2440,13 @@ pub(crate) fn merge_scalar_projection_items(
             detail: "scalar subquery hidden key columns are missing".to_string(),
         })?;
     // 外側結果の使用量を引き継ぎ、追加分との合計を確保前に検査する。
-    let mut total_bytes: usize = super::cursor::estimate_result_bytes(&result);
+    let mut total_bytes: usize = super::cursor::estimate_result_value_bytes(&result);
     // 項目ごとの行別セル（相関項目のみ。行順）。隠し列を取り除く前に引き当てる。
     let mut per_row: Vec<Option<Vec<Cell>>> = Vec::with_capacity(items.len());
     for item in &items {
         let Some(c) = &item.correlated else {
             let per_cell = std::mem::size_of::<Cell>()
-                .checked_add(super::cursor::estimate_cell_bytes(&item.cell))
+                .checked_add(super::cursor::estimate_cell_value_bytes(&item.cell))
                 .ok_or_else(merge_too_large)?;
             let added = per_cell
                 .checked_mul(result.rows.len())
@@ -2467,7 +2467,7 @@ pub(crate) fn merge_scalar_projection_items(
             crate::interrupt::check()?;
             let value = c.value_for(row.id, &row.cells, hidden_base, hidden)?;
             let per_cell = std::mem::size_of::<Cell>()
-                .checked_add(super::cursor::estimate_cell_bytes(&value))
+                .checked_add(super::cursor::estimate_cell_value_bytes(&value))
                 .ok_or_else(merge_too_large)?;
             total_bytes = total_bytes
                 .checked_add(per_cell)
@@ -4552,7 +4552,7 @@ fn resolve_correlated_scalar_aggregate(
         used = used
             .saturating_add(key_bytes_overhead(&key))
             .saturating_add(std::mem::size_of::<Cell>())
-            .saturating_add(super::cursor::estimate_cell_bytes(&value));
+            .saturating_add(super::cursor::estimate_cell_value_bytes(&value));
         if used > corr.byte_cap() {
             return Err(too_large());
         }
@@ -4601,7 +4601,7 @@ impl ScalarPredicateBuilder<'_> {
             .used
             .saturating_add(std::mem::size_of::<super::where_tree::BoundOrGroup>())
             .saturating_add(512)
-            .saturating_add(super::cursor::estimate_cell_bytes(cell).saturating_mul(2))
+            .saturating_add(super::cursor::estimate_cell_value_bytes(cell).saturating_mul(2))
             .saturating_add(dedup.len());
         if self.used > self.byte_cap {
             return Err(too_large());

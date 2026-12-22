@@ -30,7 +30,7 @@ fn closed(text: &str) -> String {
 }
 
 /// `CREATE SCHEMA s` の後に閉じたままの形（SCHEMA 以外の DDL・権限系 DDL）。
-// tracked: #4339
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
@@ -39,7 +39,7 @@ fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
         "CREATE VIEW v AS SELECT id FROM t",
         "CREATE SEQUENCE sq",
         "CREATE INDEX ti ON t (body)",
-        "ALTER TABLE t ADD COLUMN c INTEGER",
+        "ALTER TABLE t DROP COLUMN body",
         "DROP TABLE t",
         // 権限系 DDL（#3533 の残件）
         "CREATE ROLE rx",
@@ -55,7 +55,7 @@ fn forms_that_are_not_enumerated_stay_closed_after_create_schema() {
 fn the_rejection_text_does_not_depend_on_the_target() {
     for tpl in [
         "CREATE INDEX ti ON {} (body)",
-        "ALTER TABLE {} ADD COLUMN c INTEGER",
+        "ALTER TABLE {} DROP COLUMN body",
         "DROP TABLE {}",
     ] {
         let present = run(
@@ -92,7 +92,7 @@ fn the_rejection_text_does_not_depend_on_the_target() {
 }
 
 /// 閉じた形は拡張クエリでも同じ。Parse の段で拒否される形は Parse の失敗、通る形は Execute で固定文言になる。
-// tracked: #4339
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_stay_closed_for_the_extended_protocol() {
@@ -108,8 +108,11 @@ fn closed_forms_stay_closed_for_the_extended_protocol() {
 #[test]
 fn reshaped_in_either_order_stays_closed() {
     let cases: &[(&str, &[&str])] = &[
-        ("drop-after", &["CREATE SCHEMA s", "DROP SCHEMA se"]),
-        ("drop-before", &["DROP SCHEMA se", "CREATE SCHEMA s"]),
+        ("drop-after", &["CREATE SCHEMA s", "DROP SCHEMA se CASCADE"]),
+        (
+            "drop-before",
+            &["DROP SCHEMA se CASCADE", "CREATE SCHEMA s"],
+        ),
         (
             "alter-after",
             &["CREATE SCHEMA s", "ALTER SCHEMA se RENAME TO s9"],
