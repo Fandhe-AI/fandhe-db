@@ -80,6 +80,27 @@ fn ext_run(stream: &mut TcpStream, sql: &str) -> String {
     drain(stream)
 }
 
+/// 拡張クエリの `COPY ... FROM STDIN`。取り込み中に届いた Sync は無視されるため、`CopyDone` の後にもう 1 つ送る。
+fn ext_copy_in_row(stream: &mut TcpStream, sql: &str) -> String {
+    send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(stream, b'B', &[0; 8]);
+    send_length_prefixed_message(stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(stream, b'S', b"");
+    loop {
+        match read_message(stream).0 {
+            b'1' | b'2' => {}
+            kind => {
+                assert_eq!(kind, b'G', "CopyInResponse for {sql}");
+                break;
+            }
+        }
+    }
+    send_length_prefixed_message(stream, b'd', b"51\tn51\n");
+    send_length_prefixed_message(stream, b'c', b"");
+    send_length_prefixed_message(stream, b'S', b"");
+    drain(stream)
+}
+
 fn copy_in_row(stream: &mut TcpStream, sql: &str) -> String {
     send_simple_query(stream, sql);
     let (kind, _) = read_message(stream);
@@ -110,8 +131,9 @@ fn psql_style_follow_statements_after_set_schema_and_empty_schema_drop() {
         assert_eq!(run(&mut a, &insert), "INSERT 0 1|T", "{ddl}");
         let copy = format!("COPY {moved} (id, body) FROM STDIN");
         assert_eq!(copy_in_row(&mut a, &copy), "COPY 1|T", "{ddl}");
+        assert_eq!(ext_copy_in_row(&mut a, &copy), "COPY 1|T", "{ddl}");
         assert_eq!(run(&mut a, "COMMIT"), "COMMIT|I");
-        assert_eq!(run(&mut a, &qualified), "SELECT 4|I", "{ddl}");
+        assert_eq!(run(&mut a, &qualified), "SELECT 5|I", "{ddl}");
         assert_eq!(
             run(&mut a, "SELECT id FROM public.t LIMIT 10"),
             "SELECT 3|I",
