@@ -2951,7 +2951,7 @@ impl<'e> SessionTransaction<'e> {
     /// 名前を消す DDL（`removed`）・改名・列の削除・作り直し・guarded を伴う Tx は `false`。
     pub(crate) fn ddl_reshaped_resolution_open(&self) -> bool {
         self.ddl_schema_reshaped()
-            && self.guarded_marks_open()
+            && !self.has_guarded_ddl()
             && !self.ddl_removed()
             && !self.ddl_renamed()
             && !self.ddl_column_renamed()
@@ -5450,11 +5450,15 @@ mod tests {
         assert!(!txn.ddl_reshaped_resolution_open(), "added only");
         txn.mark_schema_reshaped();
         assert!(txn.ddl_reshaped_resolution_open());
-        let closing: [(&str, Mark); 4] = [
+        let closing: [(&str, Mark); 6] = [
             ("renamed", |t| t.mark_ddl_renamed()),
             ("column_renamed", |t| t.mark_ddl_column_renamed()),
             ("column_dropped", |t| t.mark_ddl_column_dropped()),
             ("recreated", |t| t.mark_ddl_recreated()),
+            ("removed", |t| t.mark_ddl_done(true, Vec::new())),
+            ("guarded", |t| {
+                t.mark_ddl_guarded(GuardedKind::Trigger);
+            }),
         ];
         for (name, mark) in closing {
             let (storage, _guard) = open_test_storage("reshaped-resolution-closed");

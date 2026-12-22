@@ -324,3 +324,46 @@ fn other_alter_table_forms_stay_closed_after_reshaping_schema_ddl() {
         );
     }
 }
+
+/// 権限系（guarded）の DDL の後に SCHEMA を作り変えた Tx の `ALTER TABLE` は閉じたまま
+/// （逆順は権限系の DDL 自体が SCHEMA の DDL の後で拒否される）。`GRANT`／`REVOKE` は所有者の束縛ロールで流す。
+#[test]
+// tracked: #3533
+fn alter_table_after_guarded_and_reshaping_ddl_stays_closed() {
+    for guarded in [
+        "CREATE ROLE r1",
+        "CREATE POLICY pp ON tc USING (n > 0)",
+        "GRANT SELECT ON tc TO rb",
+        "GRANT USAGE ON SCHEMA sx TO rb",
+        "REVOKE USAGE ON SCHEMA sx FROM ra",
+    ] {
+        let (core, _g) = new_core("sql4339-alter-guarded");
+        for q in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+            auto(&core, "alice", q);
+        }
+        let mut session = session_for("alice");
+        session.bind_role_ids(1, 1);
+        let mut txn = core.new_session_transaction();
+        for q in [
+            "CREATE TABLE tc (n INTEGER)",
+            "CREATE SCHEMA sx",
+            // `REVOKE` が no-op にならないよう、先に付与を確定させる。
+            "GRANT USAGE ON SCHEMA sx TO ra",
+            "BEGIN",
+            guarded,
+            "ALTER SCHEMA sx RENAME TO sy",
+        ] {
+            tx_ok(&core, &mut session, &mut txn, q);
+        }
+        let r = tx_as(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "ALTER TABLE tc ADD COLUMN c INTEGER",
+        );
+        let shown = verdict(&r);
+        assert!(shown.starts_with("0A000|"), "{guarded}: {shown}");
+        assert_fixed_text(&shown);
+    }
+}
