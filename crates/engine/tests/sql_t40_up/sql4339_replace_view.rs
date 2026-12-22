@@ -178,21 +178,111 @@ fn or_replace_after_guarded_ddl_stays_closed() {
     );
 }
 
-/// SCHEMA の DDL を積んだ後の `OR REPLACE VIEW` は閉じたまま（未対応）。
+/// SCHEMA の DDL を積んだ後も、SCHEMA 配下の `OR REPLACE VIEW` は autocommit と一致する。
+#[test]
+fn schema_or_replace_after_schema_ddl_matches_autocommit() {
+    const PUBLIC_V: &str = "CREATE VIEW v AS SELECT id FROM t";
+    const SEL_PUBLIC_V: &str = "SELECT * FROM public.v ORDER BY id LIMIT 10";
+    const SELECT_NV: &str = "SELECT * FROM n.v ORDER BY id LIMIT 10";
+    const SELECT_S2V: &str = "SELECT * FROM s2.v ORDER BY id LIMIT 10";
+    let added = |stmts: &'static [&'static str]| Case {
+        setup: &[V, PUBLIC_V],
+        path: Some("s, public"),
+        ddls: &[
+            "CREATE SCHEMA n",
+            "CREATE TABLE n.t (id BIGINT PRIMARY KEY)",
+        ],
+        stmts,
+        after: &[SELECT_V, SELECT_NV, SEL_PUBLIC_V],
+    };
+    let renamed = |stmts: &'static [&'static str]| Case {
+        setup: &[V, PUBLIC_V],
+        path: Some("s2, public"),
+        ddls: &["ALTER SCHEMA s RENAME TO s2"],
+        stmts,
+        after: &[SELECT_S2V, SEL_PUBLIC_V],
+    };
+    let cascaded = |stmts: &'static [&'static str]| Case {
+        setup: &[V, PUBLIC_V],
+        path: Some("s, public"),
+        ddls: &["DROP SCHEMA s CASCADE"],
+        stmts,
+        after: &[SELECT_V, SEL_PUBLIC_V],
+    };
+    let elements = |stmts: &'static [&'static str]| Case {
+        setup: &[PUBLIC_V],
+        path: Some("n, public"),
+        ddls: &["CREATE SCHEMA n CREATE TABLE t (id BIGINT PRIMARY KEY)"],
+        stmts,
+        after: &[SELECT_NV, SEL_PUBLIC_V],
+    };
+    let cases: [(Case<'static>, &str); 11] = [
+        (
+            added(&["CREATE OR REPLACE VIEW s.v AS SELECT id, body FROM s.t"]),
+            "CreateView",
+        ),
+        (
+            added(&["CREATE OR REPLACE VIEW n.v AS SELECT id FROM n.t", SELECT_NV]),
+            "CreateView",
+        ),
+        (
+            added(&["CREATE OR REPLACE VIEW v AS SELECT id, body FROM t"]),
+            "CreateView",
+        ),
+        (
+            added(&[
+                "CREATE OR REPLACE VIEW s.v (id) AS SELECT id FROM s.t WHERE id > 1 WITH CHECK OPTION",
+            ]),
+            "CreateView",
+        ),
+        (
+            renamed(&["CREATE OR REPLACE VIEW s2.v AS SELECT id, body FROM s2.t"]),
+            "CreateView",
+        ),
+        (
+            renamed(&["CREATE OR REPLACE VIEW v AS SELECT id, body FROM t"]),
+            "CreateView",
+        ),
+        (
+            renamed(&["CREATE OR REPLACE VIEW s.v AS SELECT id FROM s2.t"]),
+            "3F000|",
+        ),
+        (
+            renamed(&["CREATE OR REPLACE VIEW s2.v AS SELECT id FROM s.t"]),
+            "3F000|",
+        ),
+        (
+            cascaded(&["CREATE OR REPLACE VIEW s.v AS SELECT id FROM t"]),
+            "3F000|",
+        ),
+        (
+            elements(&["CREATE OR REPLACE VIEW v AS SELECT id FROM t"]),
+            "CreateView",
+        ),
+        (
+            elements(&["CREATE OR REPLACE VIEW n.v AS SELECT id FROM nosuch"]),
+            "42501|",
+        ),
+    ];
+    for (case, want) in &cases {
+        for entry in [Entry::Simple, Entry::Extended] {
+            let out = same_as_autocommit("sql4339-replace-schema-ddl", entry, case);
+            assert!(out[0].starts_with(want), "{:?}: {out:?}", case.stmts);
+        }
+    }
+}
+
+/// SCHEMA の DDL を積んだ後の public のビューの `OR REPLACE VIEW` は閉じたまま（未対応）。
 #[test]
 // tracked: #3533
-fn or_replace_after_schema_ddl_stays_closed() {
-    for stmt in [
-        "CREATE OR REPLACE VIEW s.v AS SELECT id FROM s.t",
-        "CREATE OR REPLACE VIEW n.v AS SELECT id FROM s.t",
-        "CREATE OR REPLACE VIEW v AS SELECT id FROM t",
-    ] {
+fn public_or_replace_after_schema_ddl_stays_closed() {
+    for ddl in ["CREATE SCHEMA n", "ALTER SCHEMA s RENAME TO s2"] {
         assert_closed(
             "sql4339-after-schema-ddl",
             Entry::Simple,
             &Case {
-                ddls: &["CREATE SCHEMA n"],
-                stmts: &[stmt],
+                ddls: &[ddl],
+                stmts: &["CREATE OR REPLACE VIEW v AS SELECT id FROM t"],
                 ..Case::default()
             },
         );

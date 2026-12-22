@@ -2946,9 +2946,10 @@ impl<'e> SessionTransaction<'e> {
             && !self.ddl_recreated()
     }
 
-    /// SCHEMA を削除・改名・要素つきで作った Tx のうち、CTAS を共有 write txn で解決してよい状態か（Issue #4339）。
+    /// SCHEMA を削除・改名・要素つきで作った Tx のうち、CTAS・`ALTER TABLE`・SCHEMA 配下の `CREATE OR REPLACE VIEW` を
+    /// 共有 write txn で解決してよい状態か（Issue #4339）。
     /// 名前を消す DDL（`removed`）・改名・列の削除・作り直し・guarded を伴う Tx は `false`。
-    pub(crate) fn ddl_reshaped_ctas_open(&self) -> bool {
+    pub(crate) fn ddl_reshaped_resolution_open(&self) -> bool {
         self.ddl_schema_reshaped()
             && self.guarded_marks_open()
             && !self.ddl_removed()
@@ -5439,16 +5440,16 @@ mod tests {
         assert!(txn.ddl_schema_changed());
     }
 
-    /// Issue #4339: CTAS を write txn で解決する状態は、SCHEMA の作り変えだけを積んだ Tx に限る。
+    /// Issue #4339: SCHEMA を作り変えた Tx の文を write txn で解決する状態は、SCHEMA の作り変えだけを積んだ Tx に限る。
     #[test]
-    fn reshaped_ctas_state_closes_on_name_removing_and_guarded_marks() {
+    fn reshaped_resolution_state_closes_on_name_removing_and_guarded_marks() {
         type Mark = fn(&mut SessionTransaction<'_>);
-        let (storage, _guard) = open_test_storage("reshaped-ctas-none");
+        let (storage, _guard) = open_test_storage("reshaped-resolution-none");
         let (mut txn, _s) = explicit_txn(&storage);
         txn.mark_schema_added();
-        assert!(!txn.ddl_reshaped_ctas_open(), "added only");
+        assert!(!txn.ddl_reshaped_resolution_open(), "added only");
         txn.mark_schema_reshaped();
-        assert!(txn.ddl_reshaped_ctas_open());
+        assert!(txn.ddl_reshaped_resolution_open());
         let closing: [(&str, Mark); 4] = [
             ("renamed", |t| t.mark_ddl_renamed()),
             ("column_renamed", |t| t.mark_ddl_column_renamed()),
@@ -5456,11 +5457,11 @@ mod tests {
             ("recreated", |t| t.mark_ddl_recreated()),
         ];
         for (name, mark) in closing {
-            let (storage, _guard) = open_test_storage("reshaped-ctas-closed");
+            let (storage, _guard) = open_test_storage("reshaped-resolution-closed");
             let (mut txn, _s) = explicit_txn(&storage);
             txn.mark_schema_reshaped();
             mark(&mut txn);
-            assert!(!txn.ddl_reshaped_ctas_open(), "{name}");
+            assert!(!txn.ddl_reshaped_resolution_open(), "{name}");
         }
     }
 

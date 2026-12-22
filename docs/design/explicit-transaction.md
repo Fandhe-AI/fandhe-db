@@ -5634,9 +5634,9 @@ Tx は失敗状態になり、部分適用しない。
 
 | 形 | 固定文言 | 理由 |
 | -- | -------- | ---- |
-| `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` の後の後続文（CTAS を除く。CTAS は「#4339 の実装記録」で受理） | `...after SCHEMA DDL inside a transaction block yet`（`COPY` は `...after DDL inside a transaction block yet`） | 旧名・新名の解決が確定済みカタログと食い違い、他の SCHEMA・`public` の同名へ落ちる fail-open を防ぐ |
+| `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` の後の後続文（CTAS・`ALTER TABLE` の列追加と型変更・SCHEMA 配下の `OR REPLACE VIEW` を除く。「#4339 の実装記録」で受理） | `...after SCHEMA DDL inside a transaction block yet`（`COPY` は `...after DDL inside a transaction block yet`） | 旧名・新名の解決が確定済みカタログと食い違い、他の SCHEMA・`public` の同名へ落ちる fail-open を防ぐ |
 | 空の SCHEMA の `DROP SCHEMA`（RESTRICT）の後の後続文 | 空の SCHEMA を足した後と同じ範囲を受理（#4338）。ほかは `0A000` のまま | 「#4338 の実装記録」の残る拒否 |
-| 要素つき `CREATE SCHEMA` の後の後続文（CTAS を除く。#4339 で受理）、および SCHEMA の DDL の後の要素つき `CREATE SCHEMA` | `...after creating a relation inside a schema in a transaction block yet` ほか | 前提の照合（`view_precheck_blocked`）が結線されていない |
+| 要素つき `CREATE SCHEMA` の後の後続文（CTAS・`ALTER TABLE` の列追加と型変更・SCHEMA 配下の `OR REPLACE VIEW` を除く。#4339 で受理）、および SCHEMA の DDL の後の要素つき `CREATE SCHEMA` | `...after creating a relation inside a schema in a transaction block yet` ほか | 前提の照合（`view_precheck_blocked`）が結線されていない |
 | `CREATE SCHEMA` 直後の表・型以外の DDL（`CREATE VIEW`・`CREATE SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・索引・GRANT 等。`ALTER TABLE` の `ADD COLUMN`・`ALTER COLUMN TYPE` は #4339 で受理） | SCHEMA の DDL の文言 | 作成先・採番の解決が write txn を読まない |
 | SCHEMA 配下に表・型を作った後の結合 DML とその EXPLAIN | 同上 | 未修飾名の点照会が確定済みカタログで `public` の同名へ落ちる |
 | 同上の後の SEQUENCE の関数を呼ぶ拡張 Execute・拡張 `COPY`、`COPY (SELECT current_schema()) TO`、`current_schema()` を内側に持つ CTAS・データ変更 CTE | 同上 | 未修飾の SEQUENCE 名・現在の SCHEMA の実行時の解決が write txn を読まない |
@@ -7296,7 +7296,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | -- | ---- | ---- |
 | 改名の入れ替え・元の名前への戻し・消した名前への改名（`SET SCHEMA` の移動先が確定済みの名前の場合を含む） | 意図的な拒否 | 旧名の ACL・ポリシーが別の表に効く経路を断つ安全弁（#4331 の決定）。PostgreSQL 17 は受理する（#4330 の実測）。閉じるのは後続の DML・読み取りなどで、DDL・`GRANT`・ポリシー・行セキュリティ・`CREATE VIEW` は受理し、autocommit の世界と同じ対象に効く |
 | `DROP SCHEMA ... CASCADE`・`ALTER SCHEMA ... RENAME TO` | 意図的な拒否 | 「#4042 の整理記録」のまま。空の SCHEMA への `CASCADE` も同じ |
-| 空の SCHEMA の `DROP SCHEMA` の後の、同名の SCHEMA の作り直し（CTAS を除く。#4339 で受理） | 意図的な拒否 | 消した SCHEMA と作り直した SCHEMA の取り違えを避ける |
+| 空の SCHEMA の `DROP SCHEMA` の後の、同名の SCHEMA の作り直し（CTAS・`ALTER TABLE` の列追加と型変更・SCHEMA 配下の `OR REPLACE VIEW` を除く。#4339 で受理） | 意図的な拒否 | 消した SCHEMA と作り直した SCHEMA の取り違えを避ける |
 | SCHEMA 配下で消した名前の取り直し・SCHEMA 配下の `RENAME COLUMN` | 未対応（#3533 で追跡） | ACL の読み取り元を含めた照合が未了 |
 | matview に届く SCHEMA 配下の `DROP`・`DROP MATERIALIZED VIEW` | 未対応（#3533 で追跡） | matview の後の結線は本件の範囲外。SCHEMA 配下の `DROP MATERIALIZED VIEW` は `removed` と `schema_relation_names_changed` を立てる |
 | 空の SCHEMA の `DROP SCHEMA` の後のビュー書き込み・`CREATE MATERIALIZED VIEW` | 未対応（#3533 で追跡） | 空の SCHEMA を足した後と同じく結線が無い |
@@ -7322,8 +7322,9 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | 形 | 条件 |
 | -- | ---- |
 | SCHEMA 配下の `CREATE OR REPLACE VIEW` | DDL を積む前と、表の DDL・`dropped`・作り直し・結線済みの改名の後。置換の後の後続文は閉じたまま（#4335） |
+| SCHEMA の DDL（追加・削除・改名・要素つき作成・作り直し）の後の、SCHEMA 配下の `CREATE OR REPLACE VIEW` | 名前を消す DDL・guarded を伴わないこと。表の改名・列の削除と SCHEMA の改名・`CASCADE`・要素つき作成の併用は除く |
 | 結線済みの `RENAME TO`・`RENAME COLUMN` の後の `CREATE OR REPLACE VIEW`（public も同じ） | 名前を取り直す改名（`removed`）は除く |
-| 空の SCHEMA の変更の後（配下へ表・型を作った後を含む）の `ALTER TABLE` | `ADD COLUMN`（複数アクションは全部が `ADD COLUMN`）と単独の `ALTER COLUMN TYPE`。`SERIAL`・`IDENTITY`・`DEFAULT` の SEQUENCE 呼び出し・一時表を除く |
+| SCHEMA の DDL の後（配下へ表・型を作った後を含む）の `ALTER TABLE` | `ADD COLUMN`（複数アクションは全部が `ADD COLUMN`）と単独の `ALTER COLUMN TYPE`。`SERIAL`・`IDENTITY`・`DEFAULT` の SEQUENCE 呼び出し・一時表を除く。SCHEMA を作り変えた後は、下の CTAS と同じ併用の条件 |
 | `ALTER SCHEMA ... RENAME TO`・要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`・同名 SCHEMA の作り直しの後の CTAS | 本文と作成先を共有 write txn で解決する。名前を消す DDL・改名・列の削除・作り直し・guarded を伴わないこと |
 
 - SCHEMA の改名の後は、旧名のままの `search_path` では未修飾名が解決できず `42P01`（autocommit の世界と同じ）。`#3547` が固定していた「確定済みカタログで解決して `0A000`」は本節で置き換えた。
@@ -7334,19 +7335,20 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | 箇所 | 読み取り元 | 根拠 |
 | ---- | ---------- | ---- |
 | `replace_view_in_write_txn`（SCHEMA 配下と DDL 済みの Tx） | 作成先・旧定義・循環・宣言・計画とも write txn | DDL を積む前の SCHEMA 配下も同じ経路にし、確定済みカタログの判定を増やさない |
-| `EngineCore::ctas_writer` | SCHEMA を作り変えた Tx は write txn | CTAS の作成先の判定と修飾名の解決が使う |
-| `schema_added_path_src`（簡易・拡張の Parse・Bind・Describe の未修飾名） | 同上（CTAS だけ） | CTAS 以外の文の解決源は変えない |
+| `EngineCore::reshaped_writer` | SCHEMA を作り変えた Tx は write txn | CTAS の作成先の判定と、下の対象の文の修飾名の解決が使う |
+| `schema_added_path_src`（簡易・拡張の Parse・Bind・Describe の未修飾名） | 同上（CTAS・`ALTER TABLE`・`CREATE OR REPLACE VIEW`） | ほかの文の解決源は変えない（`is_reshaped_writer_statement`） |
 | `txn_display_names` | 確定済みの名前に write txn の名前を重ねる | 自テナントの名前だけを引く |
-| `ALTER TABLE` の型名・表名 | 既存の `uses_writer_type_resolution`・`recheck_alter_table_schemas_in_write_txn` | 門（`schema_added_alter_allowed`）を開けただけ |
+| `ALTER TABLE` の型名・表名 | 解決は上の 2 行、SCHEMA の判定は `recheck_alter_table_schemas_in_write_txn` | 受理する形は `schema_added_alter_allowed` |
+| ACL を引く主体 | 読み取りを足さない | SCHEMA の DDL の後の `OR REPLACE VIEW` と、作り変えの後の `ALTER TABLE` は閉じる |
 
 ### 残る拒否（SQLSTATE `0A000`）
 
 | 形 | 分類 |
 | -- | ---- |
 | 改名の入れ替え・元の名前への戻し・消した名前への改名の後の `CREATE OR REPLACE VIEW` | 意図的な拒否（旧名の ACL・ポリシーが別の表に効く経路を断つ安全弁。#4331 の決定） |
-| SCHEMA の DDL の後の `CREATE VIEW` | 意図的な拒否（「#4042 の整理記録」のまま） |
-| SCHEMA の DDL（空の `CREATE SCHEMA` を含む）の後の `CREATE OR REPLACE VIEW`、作り変え（`schema_reshaped`）の後の `ALTER TABLE` | 未対応（#3533）。受入基準の受理範囲に含まれうるが本件では結線していない |
-| guarded の DDL の後の `CREATE OR REPLACE VIEW`、guarded と SCHEMA の作り変えを併せた CTAS | 未対応（#3533） |
+| SCHEMA の DDL の後の `CREATE VIEW`（`OR REPLACE` なし） | 意図的な拒否（「#4042 の整理記録」のまま） |
+| SCHEMA の DDL の後の public のビューの `CREATE OR REPLACE VIEW` | 未対応（#3533） |
+| guarded の DDL の後の `CREATE OR REPLACE VIEW`、guarded と SCHEMA の作り変えを併せた CTAS・`ALTER TABLE`・`OR REPLACE VIEW` | 未対応（#3533） |
 | CTAS の本文の `current_schema()` 系・SEQUENCE の関数、`SERIAL` などを足す `ALTER TABLE` とその他のアクション | 未対応（#3533） |
 | `CREATE SCHEMA` の後の `DECLARE CURSOR` | 未対応（#3533） |
 
@@ -7355,7 +7357,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 ### 注記の処置
 
 - `#4339` を指していた `tracked:` 注記は、受理した固定は外し、閉じたままの固定は #3533 へ付け替えるか `intentional:` だけを残した。
-- 本件で足した固定のうち `intentional:` は、名前を取り直す改名の後の `OR REPLACE VIEW` だけ。SCHEMA の DDL の後の `OR REPLACE VIEW` と `ALTER TABLE` は `tracked: #3533`。
+- 本件で足した固定のうち `intentional:` は、名前を取り直す改名の後の `OR REPLACE VIEW` だけ。SCHEMA の DDL の後の public のビューの `OR REPLACE VIEW` と、列挙外の `ALTER TABLE` は `tracked: #3533`。
 
 ### テスト
 
@@ -7367,4 +7369,4 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 
 ### 対象外
 
-- `CREATE SCHEMA` の後のカーソル・guarded の後の `OR REPLACE VIEW`・SCHEMA の DDL の後の `OR REPLACE VIEW`・作り変えの後の `ALTER TABLE`: #3533。置換の後の後続文: #4335。残る拒否の突合: #4355。
+- `CREATE SCHEMA` の後のカーソル・guarded の後の `OR REPLACE VIEW`・SCHEMA の DDL の後の public のビューの `OR REPLACE VIEW`: #3533。置換の後の後続文: #4335。残る拒否の突合: #4355。

@@ -753,7 +753,8 @@ fn schema_added_alter_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable)
 /// `INSERT`/`INSERT ... SELECT`/`UPDATE`/`DELETE`/`TRUNCATE`・最上位の読み取り・`EXPLAIN` 系（対象が上の形のとき）・`CREATE TABLE`/`CREATE TYPE`（Issue #3749）に限る。
 /// 結合 DML（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`。Issue #4035）とその EXPLAIN も、DDL 済みの Tx と同じ形に限り受理する。
 /// データ変更 CTE・`setval`/`lastval`・CTAS（Issue #4036）も受理する。`CREATE TABLE`・`CREATE TYPE`・列挙した形の `ALTER TABLE`（[`schema_added_alter_allowed`]）以外の DDL は閉じたまま
-/// （受け皿は #3533。#3749 で表・型の作成を受理した）。`current_schema()`/`current_schemas()` を含む
+/// （受け皿は #3533。#3749 で表・型の作成を受理した）。SCHEMA 配下の `CREATE OR REPLACE VIEW` は呼び出し元が
+/// [`schema_view_replace_allowed_after_schema_ddl`] で足す（Issue #4339）。`current_schema()`/`current_schemas()` を含む
 /// 定数 SELECT は、共有 write txn から SCHEMA の実在を引いて受理する（Issue #4037）。
 /// 表・型を作った後も同じ範囲を受理する（Issue #4032。解決は writer）。拡張クエリの閉鎖は [`check_prepared_portal_after_ddl`] が担い、`COPY` は許可リストを通さず `check_post_ddl_copy` で判定する。
 /// 列挙外の新しい形は既定で `false`。呼び出し元（[`check_post_ddl_statement`]）が、通した文を後続の判定へ進める。
@@ -947,13 +948,40 @@ fn schema_usage_only_allows(
     }
 }
 
+/// SCHEMA の DDL を積んだ Tx で、SCHEMA 配下の `CREATE OR REPLACE VIEW` を受理してよいか（Issue #4339）。
+/// 許可リストと実行の腕（`txn_ddl_objects.rs`）が共有する唯一の述語。public のビューと、名前を消す DDL・改名・
+/// guarded を伴う形は `false`。
+pub(super) fn schema_view_replace_allowed_after_schema_ddl(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    stmt: &crate::sql::allowlist::ValidatedCreateView,
+) -> bool {
+    stmt.or_replace()
+        && stmt.name().starts_with('#')
+        && (txn.ddl_schema_empty_changes_only() || txn.ddl_reshaped_resolution_open())
+        // V2: ACL を引く主体は、確定済みカタログの古い付与で判定しうるため閉じる。
+        && !extended_after_ddl_needs_acl(session)
+}
+
+/// SCHEMA を作り変えた Tx で `ALTER TABLE` を受理してよいか（Issue #4339）。形は
+/// [`schema_added_alter_allowed`] と同じ。
+fn reshaped_alter_allowed(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    stmt: &crate::sql::allowlist::ValidatedAlterTable,
+) -> bool {
+    txn.ddl_reshaped_resolution_open()
+        && schema_added_alter_allowed(stmt)
+        && !extended_after_ddl_needs_acl(session)
+}
+
 /// CTAS を受理してよい DDL の積み方か。許可リスト（早期 `Ok` を含む）と本体の腕が共有する唯一の述語。
 pub(super) fn post_ddl_ctas_state_allowed(txn: &SessionTransaction<'_>) -> bool {
     !txn.ddl_removed()
         && !txn.ddl_recreated()
         && (!txn.ddl_schema_changed()
             || txn.ddl_schema_empty_changes_only()
-            || txn.ddl_reshaped_ctas_open())
+            || txn.ddl_reshaped_resolution_open())
 }
 
 /// `setval`・`lastval`・採番つきの読み取りを受理してよい DDL の積み方か（[`post_ddl_ctas_state_allowed`] と同じ役割）。
@@ -976,8 +1004,10 @@ fn post_ddl_sequence_state_allowed(txn: &SessionTransaction<'_>) -> bool {
 /// `DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。Issue #3549）と、`DROP VIEW`（matview を道連れに
 /// しない CASCADE を含む。Issue #3720）は閉じず、重ね見が消えた表・ビューを「無い」とする。
 /// 空の SCHEMA を足しただけの Tx（`schema_added` のみ）は、[`schema_added_allows`] が列挙した形だけを通して後続の判定へ進める
-/// （Issue #3748。SELECT・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系。`schema_reshaped` や `guarded`・
-/// `removed` との組み合わせは従来どおり SCHEMA の文言で閉じる）。結合 DML は Issue #4035 で開いた（populated の後は閉じたまま）。
+/// （Issue #3748。SELECT・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系）。結合 DML は Issue #4035 で
+/// 開いた（populated の後は閉じたまま）。`schema_reshaped` の Tx は、SCHEMA の DDL・Tx 制御・`SET`/`SHOW` のほか、
+/// CTAS・列挙した形の `ALTER TABLE`・SCHEMA 配下の `CREATE OR REPLACE VIEW` を受理する（Issue #4339）。`guarded`・
+/// `removed` との組み合わせは SCHEMA の文言で閉じる。
 /// 後続の腕の `!schema_changed` は、開かない形（DDL）の多重防御として残す。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、対象の名前・存在を含めない。
 pub(super) fn check_post_ddl_statement(
@@ -993,8 +1023,9 @@ pub(super) fn check_post_ddl_statement(
     // SCHEMA の DDL・`SET`/`SHOW` 以外を拒否する（暫定。受け皿は #3311）。
     let schema_changed = txn.ddl_schema_changed();
     // Issue #3748: 空の SCHEMA を足しただけの Tx（`schema_added` のみ。SQL-80・TABLE-27 のポインタ）は、列挙した形に限り
-    // 受理する。削除・改名・要素つき作成（`schema_reshaped`）と、保護対象 DDL（`guarded`）・名前を消す DDL（`removed`）との
-    // 組み合わせは従来どおり早期拒否（SCHEMA の文言）へ倒す。
+    // 受理する。削除・改名・要素つき作成（`schema_reshaped`）の Tx は、write txn で解決する 3 種（CTAS・`ALTER TABLE`・
+    // SCHEMA 配下の `OR REPLACE VIEW`。Issue #4339）だけを通す。保護対象 DDL（`guarded`）・名前を消す DDL（`removed`）との
+    // 組み合わせは早期拒否（SCHEMA の文言）へ倒す。
     // 名前解決側（`schema_added_path_src`・`renamed_acl_writer`）と同じ判定にそろえる（`RENAME TO` も除く）。
     let added_only = txn.ddl_schema_empty_changes_only();
     // 一時表の経路（非永続の振り分け）は、`MERGE`・CTAS では受理しない（`UPDATE ... FROM`・`DELETE ... USING` の
@@ -1012,7 +1043,9 @@ pub(super) fn check_post_ddl_statement(
         let allowed = if added_only {
             // Issue #3749: 一時表の `CREATE TABLE` は受理しない（非修飾名が write txn から解決され、確定済みカタログの
             // 一時表の解決とずれるため。fail-closed）。
-            schema_added_allows(session, parsed)
+            (schema_added_allows(session, parsed)
+                || matches!(parsed, ParsedSql::CreateView(v)
+                    if schema_view_replace_allowed_after_schema_ddl(session, txn, v)))
                 && !(temp_routed
                     && matches!(parsed, ParsedSql::CreateTable(_) | ParsedSql::AlterTable(_)))
         } else {
@@ -1024,18 +1057,29 @@ pub(super) fn check_post_ddl_statement(
                 | ParsedSql::SetTransaction(_)
                 | ParsedSql::SetConstraints(_) => true,
                 ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
-                // Issue #4339: CTAS は本文・作成先を write txn で解決する（後段の状態と形の判定へ進める）。
-                ParsedSql::CreateTableAs(_) => txn.ddl_reshaped_ctas_open() && !temp_routed,
+                // Issue #4339: 次の 3 種は本文・対象・型名を write txn で解決する（後段の状態と形の判定へ進める）。
+                ParsedSql::CreateTableAs(_) => txn.ddl_reshaped_resolution_open() && !temp_routed,
+                ParsedSql::AlterTable(stmt) => {
+                    !temp_routed && reshaped_alter_allowed(session, txn, stmt)
+                }
+                ParsedSql::CreateView(v) => {
+                    !temp_routed && schema_view_replace_allowed_after_schema_ddl(session, txn, v)
+                }
                 _ => false,
             }
         };
-        // 許可ゲートを通った `added_only` の文と CTAS は、後続の判定（`dropped`・形ごとの判定）へ進む。
+        // 許可ゲートを通った `added_only` の文と上の 3 種は、後続の判定（`dropped`・形ごとの判定）へ進む。
         if !allowed {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "this statement is not supported after SCHEMA DDL inside a transaction block yet",
             ));
         }
-        if !added_only && !matches!(parsed, ParsedSql::CreateTableAs(_)) {
+        if !added_only
+            && !matches!(
+                parsed,
+                ParsedSql::CreateTableAs(_) | ParsedSql::AlterTable(_) | ParsedSql::CreateView(_)
+            )
+        {
             return Ok(());
         }
         // Issue #4035: 結合 DML とその EXPLAIN は、表・型を作った後（populated）は無条件に閉じる（意図的な拒否）。
@@ -1090,7 +1134,10 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3749: `schema_added` のみの Tx の `CREATE TABLE`・`CREATE TYPE` は受理する（作成先は共有 write txn で解決する）。
         ParsedSql::CreateTable(_) | ParsedSql::CreateType(_) => !schema_changed || added_only,
         ParsedSql::AlterTable(stmt) => {
-            !schema_changed || (added_only && !temp_routed && schema_added_alter_allowed(stmt))
+            !schema_changed
+                || (!temp_routed
+                    && ((added_only && schema_added_alter_allowed(stmt))
+                        || reshaped_alter_allowed(session, txn, stmt)))
         }
         ParsedSql::DropTable(_) | ParsedSql::CreateIndex(_) | ParsedSql::DropIndex(_) => {
             !schema_changed
@@ -1098,8 +1145,12 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3315: SCHEMA の DDL は SCHEMA の DDL を積んだ後も受理する。VIEW・SEQUENCE・ENUM 型の DDL は
         // SCHEMA の DDL を積んだ後は未修飾名の作成先が確定済みカタログの `search_path` で決まるため拒否する。
         ParsedSql::CreateSchema(_) | ParsedSql::DropSchema(_) | ParsedSql::AlterSchema(_) => true,
-        ParsedSql::CreateView(_)
-        | ParsedSql::DropView(_)
+        // Issue #4339: SCHEMA 配下の `OR REPLACE VIEW` は SCHEMA の DDL の後も受理する。
+        ParsedSql::CreateView(v) => {
+            !schema_changed
+                || (!temp_routed && schema_view_replace_allowed_after_schema_ddl(session, txn, v))
+        }
+        ParsedSql::DropView(_)
         | ParsedSql::CreateSequence(_)
         | ParsedSql::DropSequence(_)
         | ParsedSql::AlterSequence(_)

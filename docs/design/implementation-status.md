@@ -4536,7 +4536,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4339（Tx 内の SCHEMA 配下の OR REPLACE VIEW と、SCHEMA の DDL の後の CTAS・ALTER TABLE）
 
 - SCHEMA 配下の `CREATE OR REPLACE VIEW` と、結線済みの改名の後の `OR REPLACE VIEW` を受理する。
-- 空の SCHEMA の変更の後の `ALTER TABLE ... ADD COLUMN`・`ALTER COLUMN TYPE` を受理する。
+- SCHEMA の DDL（追加・削除・改名・要素つき作成）の後の `ALTER TABLE ... ADD COLUMN`・`ALTER COLUMN TYPE` と、SCHEMA 配下の `OR REPLACE VIEW` を受理する。
 - SCHEMA の改名・要素つき作成・`CASCADE` 削除の後の CTAS を、共有 write txn で解決して受理する。
 - 残る拒否は固定文言の `0A000`（#3533・#4335 と意図的な拒否）。PostgreSQL 17 の実機照合は未実施。
 - 詳細: `explicit-transaction.md`「#4339 の実装記録」。

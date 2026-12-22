@@ -49,9 +49,17 @@ pub(super) fn view_definition_precheck_blocked(txn: &SessionTransaction<'_>) -> 
 }
 
 /// `CREATE OR REPLACE VIEW` を閉じる Tx か。結線済みの改名（`renamed`・`column_renamed`）は開く。置換の検査は
-/// write txn だけを読み、名前を取り直す改名は `removed` として閉じる。
-fn replace_view_blocked(txn: &SessionTransaction<'_>) -> bool {
-    txn.has_guarded_ddl() || txn.ddl_removed() || txn.ddl_schema_changed()
+/// write txn だけを読み、名前を取り直す改名は `removed` として閉じる。SCHEMA の DDL の後は SCHEMA 配下の
+/// ビューだけを開く（`schema_view_replace_allowed_after_schema_ddl`）。
+fn replace_view_blocked(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    stmt: &crate::sql::allowlist::ValidatedCreateView,
+) -> bool {
+    txn.has_guarded_ddl()
+        || txn.ddl_removed()
+        || (txn.ddl_schema_changed()
+            && !super::txn_ddl::schema_view_replace_allowed_after_schema_ddl(session, txn, stmt))
 }
 
 /// [`view_definition_precheck_blocked`] に加えて作り直し（`recreated`）の後も閉じる、要素つき
@@ -534,7 +542,7 @@ impl EngineCore {
     /// `CREATE OR REPLACE VIEW` を共有 write txn へ積む（`CreateView` の腕から呼ばれる。SQL-80）。
     /// - DDL を積んでいない Tx の public のビュー: 確定済みカタログで検査する（writer 保持中は write txn の起点と一致）。
     /// - DDL を積んだ Tx と SCHEMA 配下のビュー: writer 取得後に write txn 上で検査し、失敗は `mark_ddl_started` の前に返す。
-    /// - 関数・guarded・`removed`・SCHEMA の DDL の後は固定文言の `0A000`（[`replace_view_blocked`]）。
+    /// - 関数・guarded・`removed` の後と、SCHEMA の DDL の後の public のビューは固定文言の `0A000`（[`replace_view_blocked`]）。
     fn execute_create_or_replace_view_in_txn<'e>(
         &'e self,
         ctx: &PolicyContext,
@@ -542,7 +550,7 @@ impl EngineCore {
         txn: &mut SessionTransaction<'e>,
         stmt: &crate::sql::allowlist::ValidatedCreateView,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        if replace_view_blocked(txn) {
+        if replace_view_blocked(session, txn, stmt) {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "CREATE OR REPLACE VIEW is not supported after DDL inside a transaction block yet",
             ));

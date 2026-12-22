@@ -234,21 +234,91 @@ fn other_alter_table_forms_stay_closed_after_create_schema() {
     assert!(verdict(&r).starts_with("0A000|"), "{}", verdict(&r));
 }
 
-/// SCHEMA の削除・改名・要素つき作成の後は閉じたまま（未対応）。
+/// SCHEMA の削除・改名・要素つき作成・作り直しの後も、型名・表名を write txn の `search_path` で解決し、autocommit の
+/// 基準と一致する。`public` と SCHEMA 配下に同名の表・型を置き、解決先の取り違えを `DROP TYPE` の成否と列で見分ける。
+#[test]
+fn alter_table_after_reshaping_schema_ddl_matches_autocommit() {
+    const SETUP: &[&str] = &[PUBLIC_MOOD, "CREATE TYPE s.mood AS ENUM ('a')"];
+    let renamed = |path: &'static str, stmts: &'static [&'static str]| Case {
+        setup: SETUP,
+        path: Some(path),
+        ddls: &["ALTER SCHEMA s RENAME TO s2"],
+        stmts,
+        after: &[
+            "SELECT * FROM s2.t ORDER BY id LIMIT 10",
+            SEL_T,
+            "DROP TYPE public.mood",
+            "DROP TYPE s2.mood",
+        ],
+    };
+    let cascaded = |stmts: &'static [&'static str]| Case {
+        setup: SETUP,
+        path: Some("s, public"),
+        ddls: &["DROP SCHEMA s CASCADE"],
+        stmts,
+        after: &[
+            "SELECT * FROM public.t ORDER BY id LIMIT 10",
+            "DROP TYPE public.mood",
+        ],
+    };
+    let elements = |stmts: &'static [&'static str]| Case {
+        setup: SETUP,
+        path: Some("n, public"),
+        ddls: &["CREATE SCHEMA n CREATE TABLE t (id BIGINT PRIMARY KEY, body INT)"],
+        stmts,
+        after: &[
+            "SELECT * FROM n.t ORDER BY id LIMIT 10",
+            "SELECT * FROM public.t ORDER BY id LIMIT 10",
+            "DROP TYPE public.mood",
+        ],
+    };
+    let recreated = |stmts: &'static [&'static str]| Case {
+        setup: SETUP,
+        path: Some("s, public"),
+        ddls: &["DROP SCHEMA s CASCADE", "CREATE SCHEMA s"],
+        stmts,
+        after: &["SELECT * FROM public.t ORDER BY id LIMIT 10"],
+    };
+    let cases = [
+        renamed("s2, public", &["ALTER TABLE t ADD COLUMN m mood"]),
+        renamed("s2, public", &["ALTER TABLE t ALTER COLUMN body TYPE mood"]),
+        renamed("s2, public", &["ALTER TABLE s2.t ADD COLUMN c INTEGER"]),
+        // 旧名のままの `search_path` は `public` へ解決する。
+        renamed("s, public", &["ALTER TABLE t ADD COLUMN m mood"]),
+        renamed("s, public", &["ALTER TABLE s.t ADD COLUMN c INTEGER"]),
+        cascaded(&["ALTER TABLE t ADD COLUMN m mood"]),
+        cascaded(&["ALTER TABLE t ALTER COLUMN id TYPE TEXT"]),
+        cascaded(&["ALTER TABLE s.t ADD COLUMN c INTEGER"]),
+        elements(&["ALTER TABLE t ADD COLUMN m mood"]),
+        elements(&["ALTER TABLE t ALTER COLUMN body TYPE BIGINT"]),
+        elements(&["ALTER TABLE n.t ADD COLUMN c INTEGER"]),
+        elements(&["ALTER TABLE nosuch.t ADD COLUMN c INTEGER"]),
+        recreated(&["ALTER TABLE t ADD COLUMN c INTEGER"]),
+        recreated(&["ALTER TABLE s.t ADD COLUMN c INTEGER"]),
+    ];
+    for case in &cases {
+        for entry in [Entry::Simple, Entry::Extended] {
+            let out = same_as_oracle("sql4339-alter-reshaped", entry, case);
+            assert_accepted(case, &out);
+        }
+    }
+}
+
+/// SCHEMA の作り変えの後も、採番を伴う形・他のアクションは閉じたまま。
 #[test]
 // tracked: #3533
-fn alter_table_after_reshaping_schema_ddl_stays_closed() {
-    for ddl in [
-        "ALTER SCHEMA s RENAME TO s2",
-        "DROP SCHEMA s CASCADE",
-        "CREATE SCHEMA n CREATE TABLE zq (k INTEGER)",
+fn other_alter_table_forms_stay_closed_after_reshaping_schema_ddl() {
+    for stmt in [
+        "ALTER TABLE t ADD COLUMN c SERIAL",
+        "ALTER TABLE t DROP COLUMN body",
+        "ALTER TABLE t RENAME TO t2",
     ] {
         assert_closed(
-            "sql4339-alter-reshaped",
+            "sql4339-alter-reshaped-closed",
             Entry::Simple,
             &Case {
-                ddls: &[ddl],
-                stmts: &["ALTER TABLE t ADD COLUMN c INTEGER"],
+                ddls: &["ALTER SCHEMA s RENAME TO s2"],
+                stmts: &[stmt],
                 ..Case::default()
             },
         );

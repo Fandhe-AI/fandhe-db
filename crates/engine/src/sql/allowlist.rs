@@ -21144,6 +21144,12 @@ pub(crate) fn is_create_materialized_view_statement(tokens: &[Token]) -> bool {
     ident_at(0, "CREATE") && ident_at(1, "MATERIALIZED")
 }
 
+/// 先頭 4 トークンが `CREATE OR REPLACE VIEW` か（[`is_create_materialized_view_statement`] と同じ流儀）。
+pub(crate) fn is_create_or_replace_view_statement(tokens: &[Token]) -> bool {
+    let ident_at = |i: usize, word: &str| matches!(tokens.get(i), Some(Token::Ident(n)) if n.eq_ignore_ascii_case(word));
+    ident_at(0, "CREATE") && ident_at(1, "OR") && ident_at(2, "REPLACE") && ident_at(3, "VIEW")
+}
+
 /// 末尾の `WITH [NO] DATA` を剥がし、残りの本文トークン列と `WITH DATA` の有無を返す
 /// （末尾の `;` は先に取り除く）。`WITH` を伴わない `DATA`／`NO DATA` は剥がさない
 /// （本文側が `42601` で拒否する）。

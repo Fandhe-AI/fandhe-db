@@ -35,6 +35,26 @@ const SCENARIOS: &[&[&str]] = &[
         "DROP SCHEMA s CASCADE",
         "CREATE TABLE s.c AS SELECT id FROM t",
     ],
+    &[
+        "ALTER SCHEMA s RENAME TO s2",
+        "ALTER TABLE s2.t ADD COLUMN m mood",
+    ],
+    &[
+        "ALTER SCHEMA s RENAME TO bobonly",
+        "ALTER TABLE bobonly.t ADD COLUMN c INTEGER",
+    ],
+    &[
+        "CREATE SCHEMA n",
+        "CREATE OR REPLACE VIEW s.w AS SELECT id FROM s.t",
+    ],
+    &[
+        "ALTER SCHEMA s RENAME TO s2",
+        "CREATE OR REPLACE VIEW s2.v AS SELECT id FROM s2.t",
+    ],
+    &[
+        "ALTER SCHEMA s RENAME TO s2",
+        "CREATE OR REPLACE VIEW s2.v AS SELECT id FROM bobonly.t",
+    ],
 ];
 
 fn world(label: &str, with_others: bool) -> (EngineCore, crate::temp_db::CleanupGuard) {

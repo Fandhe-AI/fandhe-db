@@ -21,7 +21,7 @@
 //! だけ通し、成功応答の行数は実行者自身の文脈の行数だけ。台帳の鍵はテナント単位で、他テナントの `operation_id`・
 //! 台帳の有無は結果に影響しない。write txn の内容を世代を鍵にするキャッシュへ載せない（本体の読み取りは `snapshot()` が無い）。
 //!
-//! SCHEMA の削除・改名・要素つき作成の後は、本文と作成先を write txn で解決して受理する（`EngineCore::ctas_writer`）。
+//! SCHEMA の削除・改名・要素つき作成の後は、本文と作成先を write txn で解決して受理する（`EngineCore::reshaped_writer`）。
 //! 未対応の形（fail-closed の `0A000`）: 結線していない guarded の混在（関数 DDL 等）・名前が消える DDL・作り直しの後と、
 //! 結線していない内側の形。ACL で判定される主体の CTAS も DDL 済みの Tx では閉じる（V2）。一時表の CTAS は構文段で、PL/pgSQL・`DO` の中は `plpgsql_host` で、それぞれ拒否済み。
 
@@ -75,7 +75,7 @@ impl EngineCore {
             session,
             stmt.public_qualified,
             stmt.table_name(),
-            Self::ctas_writer(txn)?,
+            Self::reshaped_writer(txn)?,
         )?;
         let in_schema = is_schema_key(stmt.table_name());
         // DDL を積んだ Tx。許可リスト（`check_post_ddl_statement`）が先に閉じる形（権限・名前が消える DDL）を、

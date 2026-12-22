@@ -6741,7 +6741,7 @@ impl EngineCore {
 
     /// `schema_added` のみの Tx の、文の実行前の SCHEMA `内部 ID → 名前`（自テナントの範囲だけ）。
     /// 失敗した文が Tx を `Failed` にして writer を手放す前に取る。それ以外の Tx は `None`（確定済みカタログ）。
-    /// SCHEMA を作り変えた Tx（[`Self::ctas_writer`]）は、確定済みの名前に write txn の名前を重ねる
+    /// SCHEMA を作り変えた Tx（[`Self::reshaped_writer`]）は、確定済みの名前に write txn の名前を重ねる
     /// （改名は新名、削除した SCHEMA は確定済みの名前）。
     /// 文ごとに取って捨てる（世代キャッシュへ載せない）。取得失敗は空の表（`#<id>.` を落とす）。
     fn txn_display_names(
@@ -6749,8 +6749,8 @@ impl EngineCore {
         tenant_id: &str,
         txn: &crate::sql::transaction::SessionTransaction<'_>,
     ) -> Option<std::collections::BTreeMap<u64, String>> {
-        let writer = Self::ctas_writer(txn).ok().flatten()?;
-        let mut names = if txn.ddl_reshaped_ctas_open() {
+        let writer = Self::reshaped_writer(txn).ok().flatten()?;
+        let mut names = if txn.ddl_reshaped_resolution_open() {
             self.storage
                 .schema_names_for_tenant(tenant_id)
                 .unwrap_or_default()
@@ -6933,14 +6933,15 @@ impl EngineCore {
         txn_ddl::acl_source_for_txn(txn)
     }
 
-    /// CTAS の解決（本文・作成先）の読み取り源（Issue #4339）。SCHEMA を削除・改名・要素つきで作った Tx は
-    /// 共有 write txn から引く（確定済みカタログの旧名で `public` の同名へ落ちないため）。それ以外は
-    /// [`Self::schema_added_writer`]。CTAS 以外の文の解決源には使わない。
-    pub(crate) fn ctas_writer<'t>(
+    /// SCHEMA を削除・改名・要素つきで作った Tx の解決の読み取り源（Issue #4339）。共有 write txn から引く
+    /// （確定済みカタログの旧名で `public` の同名へ落ちないため）。それ以外は [`Self::schema_added_writer`]。
+    /// 文の解決（名前・型）に使うのは [`Self::is_reshaped_writer_statement`] の文だけで、他に使うのはエラー文言の
+    /// 表示名（[`Self::txn_display_names`]。全文）。
+    pub(crate) fn reshaped_writer<'t>(
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
     ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !txn.ddl_reshaped_ctas_open()
+            || !txn.ddl_reshaped_resolution_open()
         {
             return Self::schema_added_writer(txn);
         }
@@ -6948,6 +6949,15 @@ impl EngineCore {
             crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(w)),
             _ => Ok(None),
         }
+    }
+
+    /// SCHEMA を作り変えた Tx でも共有 write txn で解決する文種（CTAS・`ALTER TABLE`・`CREATE OR REPLACE VIEW`。
+    /// Issue #4339）。受理する形は `check_post_ddl_statement` が決める。
+    fn is_reshaped_writer_statement(tokens: &[crate::sql::lexer::Token]) -> bool {
+        use crate::sql::allowlist as a;
+        a::is_create_table_as_statement(tokens)
+            || a::is_alter_table_statement(tokens)
+            || a::is_create_or_replace_view_statement(tokens)
     }
 
     /// 修飾名の SCHEMA 解決に使う共有 write txn（[`Self::schema_added_writer`] か [`Self::schema_usage_writer`]。どちらも
@@ -8600,6 +8610,7 @@ impl EngineCore {
     /// `schema_added` のみの Tx の簡易クエリの解決の読み取り源（Issue #4032。SQL-80・TABLE-27 のポインタ）。
     /// 作成文を含め、一時表の作成を除く全文を共有 write txn から引く（簡易クエリ・拡張クエリの Parse・Bind・Describe が共有）。
     /// CTAS は `schema_added` のみの Tx と、SCHEMA を削除・改名・要素つきで作った Tx（Issue #4339）に限って引く。
+    /// 後者の Tx で引くのは [`Self::is_reshaped_writer_statement`] の文だけ。
     /// 同じ Tx で作った SCHEMA は確定済みカタログに無く、未修飾名が `public` の同名の表・型へ落ちるため。
     /// 鍵は印ではなく `schema_added_only` にし、作成の経路が印を立て忘れても fail-open にならない。
     /// SCHEMA の USAGE・権限の DDL だけの Tx（`ddl_acl_writer_wired`。Issue #4039・#4151）も同じ writer で引く。
@@ -8610,11 +8621,12 @@ impl EngineCore {
         // 一時表の作成は常に除く。CTAS は `schema_added` のみの Tx では writer で解く（Issue #4036）が、USAGE の DDL
         // だけの Tx では内側の SELECT の解決を確定済みカタログに保つため除く（Issue #4146）。
         let is_ctas = crate::sql::allowlist::is_create_table_as_statement(tokens);
-        let reshaped_ctas = is_ctas && txn.ddl_reshaped_ctas_open();
+        let reshaped =
+            Self::is_reshaped_writer_statement(tokens) && txn.ddl_reshaped_resolution_open();
         if crate::sql::allowlist::is_create_temp_table_statement(tokens)
-            || (is_ctas && !txn.ddl_schema_empty_changes_only() && !reshaped_ctas)
+            || (is_ctas && !txn.ddl_schema_empty_changes_only() && !reshaped)
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !(txn.ddl_schema_empty_changes_only() || txn.ddl_acl_writer_wired() || reshaped_ctas)
+            || !(txn.ddl_schema_empty_changes_only() || txn.ddl_acl_writer_wired() || reshaped)
         {
             return Ok(None);
         }
@@ -8631,7 +8643,7 @@ impl EngineCore {
         prepared: &PreparedSql,
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
         // `schema_added` のみの Tx（Issue #3749・#4033）と SCHEMA の USAGE の DDL だけの Tx（Issue #4040）は、
-        // SCHEMA DDL 後でも未修飾名を共有 write txn で解決する（一時表の作成は除く。CTAS は [`Self::schema_added_path_src`] の条件）。
+        // SCHEMA DDL 後でも未修飾名を共有 write txn で解決する（一時表の作成は除く。CTAS と SCHEMA を作り変えた Tx は [`Self::schema_added_path_src`] の条件）。
         if let Some(src) = Self::schema_added_path_src(txn, &prepared.tokens)? {
             return Ok(Some(src));
         }
@@ -13321,15 +13333,14 @@ impl EngineCore {
                     session,
                     match Self::schema_resolve_writer(txn)? {
                         Some(w) => Some(w),
-                        // SCHEMA を削除・改名・要素つきで作った後の CTAS は、修飾名も write txn で解決する。
+                        // SCHEMA を削除・改名・要素つきで作った後の対象の文は、修飾名も write txn で解決する。
                         None => {
-                            let ctas =
-                                if crate::sql::allowlist::is_create_table_as_statement(&tokens) {
-                                    Self::ctas_writer(txn)?
-                                } else {
-                                    None
-                                };
-                            ctas.or_else(|| txn_ddl::renamed_acl_writer(txn))
+                            let reshaped = if Self::is_reshaped_writer_statement(&tokens) {
+                                Self::reshaped_writer(txn)?
+                            } else {
+                                None
+                            };
+                            reshaped.or_else(|| txn_ddl::renamed_acl_writer(txn))
                         }
                     },
                 );
