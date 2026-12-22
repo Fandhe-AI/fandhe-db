@@ -1018,6 +1018,8 @@ GRANT a, dep TO op WITH ADMIN TRUE; GRANT cr2, plain TO op WITH SET TRUE;
 | `DROP ROLE CURRENT_USER`／`SESSION_USER` | `22023` | `42601` |
 | 他セッションが使用中のロール | 削除でき、相手は一部の文がエラー | 削除できる。相手は PUBLIC の権限で読める表の `SELECT` などを続けて実行できる |
 
+- `DROP ROLE a, a` の `42704` を残す理由: 1 件ずつ削除して 2 回目が不在になる従来の挙動で、本件の範囲（使用中ロールの保護）の外のため変えない。
+
 ### 対象外
 
 - DDL の後の `SET ROLE`・`RESET ROLE` と、現在ロールが実在しない ID を指す場合の扱い: #4354。
