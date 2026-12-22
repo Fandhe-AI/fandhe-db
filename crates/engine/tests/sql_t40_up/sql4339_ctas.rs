@@ -14,7 +14,7 @@ fn case<'a>(
     after: &'a [&'a str],
 ) -> Case<'a> {
     Case {
-        setup: &[],
+        setup: &["CREATE SCHEMA e"],
         path,
         ddls,
         stmts,
@@ -174,6 +174,32 @@ fn ctas_after_drop_schema_cascade_matches_autocommit() {
             None,
             &[CASCADE, "CREATE SCHEMA s"],
             &["CREATE TABLE c AS SELECT id FROM s.t"],
+            &[],
+        ),
+    ]);
+}
+
+/// 空の SCHEMA の作り直しと、SCHEMA 配下の表を消した後の改名も同じ。
+#[test]
+fn ctas_after_recreating_a_schema_or_dropping_its_table_matches_autocommit() {
+    const DROP_ST: &str = "DROP TABLE s.t";
+    check(&[
+        case(
+            Some("e, public"),
+            &["DROP SCHEMA e", "CREATE SCHEMA e"],
+            &["CREATE TABLE c AS SELECT id, body FROM t"],
+            &["SELECT * FROM e.c ORDER BY id LIMIT 10"],
+        ),
+        case(
+            Some("s2, public"),
+            &[DROP_ST, RENAME],
+            &["CREATE TABLE c AS SELECT id, body FROM t"],
+            &["SELECT * FROM s2.c ORDER BY id LIMIT 10"],
+        ),
+        case(
+            None,
+            &[DROP_ST, RENAME],
+            &["CREATE TABLE c AS SELECT id FROM s2.t"],
             &[],
         ),
     ]);

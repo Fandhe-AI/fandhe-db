@@ -107,11 +107,11 @@ fn base_state() -> String {
     state(&world("sql4029-base", false).0, "alice")
 }
 
-/// 受理される組（閉じる印の無い組）の後続文は、DDL を確定させた世界の DDL を積まない Tx と一致する。
+/// 後続文は、DDL を確定させた世界の DDL を積まない Tx と一致する。
 #[test]
 fn follow_statements_match_oracle() {
     let base = base_state();
-    for d in DDLS.iter().filter(|d| d.name != "drop_index") {
+    for d in DDLS {
         for follow in FOLLOWS {
             for entry in [Entry::Simple, Entry::Ext, Entry::ExtBefore] {
                 let t = follow_run(d, follow, entry, true);
@@ -126,28 +126,8 @@ fn follow_statements_match_oracle() {
     }
 }
 
-const CLOSED_DDL: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed]";
-
-/// `DROP INDEX` の後の非 DDL 文は、どの入口でも固定文言で閉じる。名前・存在・件数を含まない。
-// intentional: docs/design/explicit-transaction.md
-#[test]
-fn follow_after_drop_index_is_closed_for_every_entry() {
-    let base = base_state();
-    let d = DDLS.iter().find(|d| d.name == "drop_index").expect("ddl");
-    for follow in FOLLOWS {
-        for entry in [Entry::Simple, Entry::Ext, Entry::ExtBefore] {
-            let t = follow_run(d, follow, entry, true);
-            let tag = format!("{follow} | {entry:?}");
-            assert_eq!(t[1], CLOSED_DDL, "{tag}");
-            assert!(t[2].starts_with("25P02"), "{tag}: {}", t[2]);
-            assert_eq!(t[3], base, "{tag}: nothing committed");
-        }
-    }
-}
-
 /// 暗黙 Tx（複数文の簡易クエリ）。`DDL; 後続文` と `後続文; DDL` を、DDL を確定させた世界・先に後続文を確定させた世界と比べる。
-/// 失敗したメッセージは全体が戻る。`DROP INDEX` の後の後続文だけが固定文言で閉じる。
-// intentional: docs/design/explicit-transaction.md
+/// 失敗したメッセージは全体が戻る。
 #[test]
 fn implicit_transaction_messages_match_oracle() {
     let base = base_state();
@@ -161,16 +141,6 @@ fn implicit_transaction_messages_match_oracle() {
             let (oracle, _go) = world("sql4029-imp-ao", false);
             auto_ok(&oracle, d.sql);
             let o = implicit(&oracle, &[follow], None);
-            if d.name == "drop_index" {
-                let e = t.expect_err(&tag);
-                assert!(
-                    e.starts_with(&CLOSED_DDL[..CLOSED_DDL.len() - " [Failed]".len()]),
-                    "{tag}: {e}"
-                );
-                assert_eq!(t_state, base, "{tag}: whole message rolled back");
-                assert!(o.is_ok(), "{tag}: oracle accepts");
-                continue;
-            }
             assert_eq!(t, o, "{tag}: after");
             assert_state(&t_state, &state(&oracle, "alice"), t.is_err(), &base, &tag);
             // 後続文の後に DDL。
@@ -255,14 +225,11 @@ fn copy_after_run(d: &Ddl, copy: &str, target: bool) -> Vec<String> {
 
 const COPY_TO: &str = "COPY s.t TO STDOUT";
 
-/// DDL の後の `COPY FROM`・`COPY TO`（閉じる印の無い組）は、DDL を確定させた世界の DDL を積まない Tx と一致する。
+/// DDL の後の `COPY FROM`・`COPY TO` は、DDL を確定させた世界の DDL を積まない Tx と一致する。
 #[test]
 fn copy_after_ddl_matches_oracle() {
     let base = base_state();
-    for d in DDLS
-        .iter()
-        .filter(|d| d.name != "drop_index" && d.name != "drop_table")
-    {
+    for d in DDLS {
         for c in [COPY_NEW, COPY_TO] {
             let t = copy_after_run(d, c, true);
             let o = copy_after_run(d, c, false);
@@ -270,24 +237,6 @@ fn copy_after_ddl_matches_oracle() {
             assert_eq!(t[1], o[0], "{tag}: copy");
             assert_eq!(t[2], o[1], "{tag}: commit");
             assert_state(&t[3], &o[2], !t[1].starts_with("COPY "), &base, &tag);
-        }
-    }
-}
-
-/// `DROP INDEX`・`DROP TABLE` の後の `COPY` は固定文言で閉じ、Tx 全体が戻る。
-// tracked: #4338
-// intentional: docs/design/explicit-transaction.md
-#[test]
-fn copy_after_drop_is_closed() {
-    let base = base_state();
-    for name in ["drop_index", "drop_table"] {
-        let d = DDLS.iter().find(|d| d.name == name).expect("ddl");
-        for c in [COPY_NEW, COPY_TO] {
-            let t = copy_after_run(d, c, true);
-            let tag = format!("{name} | {}", &c[..10]);
-            assert_eq!(t[1], CLOSED_DDL.trim_end_matches(" [Failed]"), "{tag}");
-            assert!(t[2].starts_with("25P02"), "{tag}: {}", t[2]);
-            assert_eq!(t[3], base, "{tag}: nothing committed");
         }
     }
 }

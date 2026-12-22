@@ -365,7 +365,7 @@ fn committed_state_matches_the_oracle() {
 }
 
 /// 閉じる混在（関数 DDL・`removed`・SCHEMA の改名／削除）では、各形が固定文言の `0A000` で名前を含まず、Tx は `Failed` になる。
-// tracked: #4335, #4338
+// tracked: #4335
 #[test]
 fn closed_states_keep_forms_rejected_without_names() {
     let removed = Mix {
@@ -561,7 +561,7 @@ fn rolling_back_a_grant_restores_the_denial() {
 }
 
 /// SCHEMA 配下に CTAS で作った後の後続文は、`CREATE TABLE s.x` と同じく固定文言の `0A000`（名前なし）で閉じる。
-// tracked: #4338
+// tracked: #3533
 #[test]
 fn schema_created_ctas_closes_followers_without_names() {
     let (core, _g) = world("sql4347-schema-ctas", false);

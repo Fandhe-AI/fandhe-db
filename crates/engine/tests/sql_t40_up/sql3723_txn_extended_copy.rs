@@ -411,12 +411,17 @@ fn extended_copy_after_guarded_function_ddl_is_accepted() {
     }
 }
 
-/// SCHEMA の削除・改名（`schema_reshaped`）の後は拒否のまま。空の SCHEMA を足しただけの Tx は Issue #3748 で受理に変わった
+/// SCHEMA の CASCADE 削除・改名（`schema_reshaped`）の後は拒否のまま。空の SCHEMA を足しただけの Tx は Issue #3748 で受理に変わった
 /// （`sql3748_*` が固定する）。
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn extended_copy_after_schema_ddl_is_still_rejected() {
-    assert_rejected("schema", &["CREATE SCHEMA sx"], &["DROP SCHEMA sx"], COPY_T);
+    assert_rejected(
+        "schema",
+        &["CREATE SCHEMA sx"],
+        &["DROP SCHEMA sx CASCADE"],
+        COPY_T,
+    );
 }
 
 /// SCHEMA 配下の関係を作った Tx の拡張 `COPY FROM` は、Issue #4034 で簡易クエリと同じく受理に変わった（件数・Tx の状態・

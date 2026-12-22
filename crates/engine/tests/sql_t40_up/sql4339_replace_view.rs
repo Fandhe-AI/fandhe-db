@@ -71,7 +71,15 @@ fn schema_or_replace_matches_autocommit() {
             ..Case::default()
         },
     ];
-    for case in &cases {
+    // SCHEMA 配下の表を消した後は、未修飾名が `search_path` の次の `public` の表へ解決される。
+    let after_drop = Case {
+        path: Some("s, public"),
+        ddls: &["DROP TABLE s.t"],
+        stmts: &["CREATE OR REPLACE VIEW s.v AS SELECT id FROM t"],
+        after: &[SELECT_V],
+        ..Case::default()
+    };
+    for case in cases.iter().chain([&after_drop]) {
         for entry in [Entry::Simple, Entry::Extended] {
             let out = same_as_oracle("sql4339-replace", entry, case);
             assert!(!out[0].starts_with("0A000"), "{:?}: {out:?}", case.stmts);

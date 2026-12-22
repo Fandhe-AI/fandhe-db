@@ -109,7 +109,7 @@ fn observe<'a>(
 /// 追加のみの形（要素なしの `CREATE SCHEMA`）。
 const ADDED_FORMS: &[&str] = &["CREATE SCHEMA s3726"];
 /// 削除・改名側の形。要素つき作成は DDL の前でしか受理されないので `RESHAPED_WITH_ELEMENTS` で別に見る。
-const RESHAPED_FORMS: &[&str] = &["DROP SCHEMA s0", "ALTER SCHEMA s0 RENAME TO s1"];
+const RESHAPED_FORMS: &[&str] = &["DROP SCHEMA s0 CASCADE", "ALTER SCHEMA s0 RENAME TO s1"];
 const RESHAPED_WITH_ELEMENTS: &str = "CREATE SCHEMA s3726 CREATE TABLE t (id BIGINT PRIMARY KEY)";
 
 /// パターン A: 先に DDL を積んでから savepoint を置き、SCHEMA の DDL を積んで `ROLLBACK TO` した後。

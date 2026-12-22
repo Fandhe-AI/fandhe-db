@@ -188,7 +188,7 @@ fn bound_role_principals_match_autocommit() {
     }
 }
 
-/// 後続文の拒否の文言は、対象が有る場合と無い場合で一致する（名前・存在・件数を含まない）。
+/// DROP の前に Parse した文の拒否の文言は、対象が有る場合と無い場合で一致する（名前・存在・件数を含まない）。
 #[test]
 fn closed_statement_message_is_identical_for_present_and_absent_targets() {
     let (core, _g) = new_core("sql3746-msg");
@@ -197,15 +197,14 @@ fn closed_statement_message_is_identical_for_present_and_absent_targets() {
     auto_ok(&core, "CREATE TABLE public.t (id BIGINT PRIMARY KEY)");
     let observe = |sql: &str| {
         let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+        let prepared = ext_parse(&core, &mut session, &mut txn, sql).expect(sql);
         tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
-        let m = tx(&core, &mut session, &mut txn, sql)
+        let m = ext_execute(&core, "alice", &mut session, &mut txn, &prepared)
             .expect_err("closed")
             .to_string();
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
         m
     };
-    // 名前の解決の段で決まる拒否（不在の表の `42P01`）は autocommit と同じで、閉じたゲートの文言とは別。ここでは、閉じた
-    // ゲートに届く文（対象が有る表・public の表・名前を持たない文）の文言が同一であることを固定する。
     let present = observe("SELECT id FROM t");
     let absent = observe("SELECT 1");
     assert_eq!(present, observe("DELETE FROM public.t"));

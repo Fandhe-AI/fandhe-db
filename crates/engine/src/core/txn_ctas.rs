@@ -84,7 +84,6 @@ impl EngineCore {
         if after_ddl
             && (!txn.guarded_marks_open()
                 || !super::txn_ddl::post_ddl_ctas_state_allowed(txn)
-                || txn.ddl_schema_relations_dropped()
                 // V2: DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。引く主体がここへ届いたら閉じる。
                 || super::txn_ddl::extended_after_ddl_needs_acl(session))
         {

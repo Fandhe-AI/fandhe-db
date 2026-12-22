@@ -211,10 +211,9 @@ fn rename_to_name_only_in_public_is_accepted() {
     assert_eq!(next_auto(&core, "alice", "s.q2"), Ok(10));
 }
 
-/// 改名の後は Tx 制御と `SET`/`SHOW` 以外を `0A000` で閉じる。未修飾名が `public` の同名へ取り違えられない。
+/// 改名の後の未修飾 `q2` は改名先の `s.q2` で、`public` の同名は進まない。
 #[test]
-// tracked: #4338
-fn statements_after_rename_are_closed_and_never_resolve_to_public() {
+fn statements_after_rename_resolve_to_the_new_name() {
     let followups = [
         draw_insert("q2").1,
         "SELECT 1".to_string(),
@@ -236,20 +235,17 @@ fn statements_after_rename_are_closed_and_never_resolve_to_public() {
                 &mut txn,
                 "ALTER SEQUENCE s.q RENAME TO q2",
             );
-            assert_eq!(
-                tx_code(&core, &mut session, &mut txn, sql),
-                "0A000",
-                "{sql}"
-            );
+            tx_ok(&core, &mut session, &mut txn, sql);
             let _ = tx(&core, &mut session, &mut txn, end);
             assert_eq!(next_auto(&core, "alice", "q2"), Ok(101), "{sql} {end}");
             assert_eq!(next_auto(&core, "alice", "q"), Ok(201), "{sql} {end}");
         }
     }
-    // 拡張クエリの Bind も閉じる。
+    // 拡張クエリも同じ解決になる。
     let (core, _g) = world("sql4022-after-rename-ext");
     auto_ok(&core, "CREATE SEQUENCE public.q2 START 100");
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    assert!(session.bind_resolution_tenant("alice"));
     tx_ok(
         &core,
         &mut session,
@@ -257,7 +253,7 @@ fn statements_after_rename_are_closed_and_never_resolve_to_public() {
         "ALTER SEQUENCE s.q RENAME TO q2",
     );
     let r = ext(&core, "alice", &mut session, &mut txn, &draw_insert("q2").1);
-    assert_eq!(r.as_ref().err().map(|e| e.wire_code()), Some("0A000"));
+    r.expect("extended draw");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(next_auto(&core, "alice", "q2"), Ok(100));
 }

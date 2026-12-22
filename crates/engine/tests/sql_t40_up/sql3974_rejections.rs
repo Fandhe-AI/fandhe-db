@@ -66,7 +66,7 @@ fn rejections_shared_with_autocommit_match_the_oracle() {
     }
 }
 
-// tracked: #4335, #4338
+// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_ddl_keeps_view_writes_closed() {

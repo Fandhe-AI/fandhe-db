@@ -176,21 +176,20 @@ fn savepoint_rollback_restores_view_state() {
     assert_eq!(ids_of(&core, "alice", "s.v"), Ok(vec![1, 2]));
 }
 
-/// DROP の後は Tx 制御と `SET`/`SHOW` 以外を `0A000` で閉じる（`schema_relations_dropped`。受け皿 #3693）。
-/// `search_path = s, public` で `s.v` を消した後の未修飾の `v` が `public.v` へ取り違えられない（閉じる）。
+/// `search_path = s, public` で `s.v` を消した後の未修飾の `v` は、autocommit で先に消した世界と同じ `public.v`。
 #[test]
-// tracked: #4338
-fn statements_after_drop_are_closed_and_never_resolve_to_public() {
+fn statements_after_drop_resolve_like_autocommit() {
     let (core, _g) = world("sql4020-closed");
     auto_ok(&core, "CREATE TABLE public.p (id BIGINT PRIMARY KEY)");
     auto_ok(&core, "CREATE VIEW public.v AS SELECT id FROM public.p");
     auto_ok(&core, "CREATE VIEW s.v AS SELECT id FROM s.t");
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));
     tx_ok(&core, &mut session, &mut txn, "DROP VIEW v");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM v"),
-        "0A000"
-    );
+    let SqlOutcome::Query(q) = tx_ok(&core, &mut session, &mut txn, "SELECT id FROM v") else {
+        panic!("query expected");
+    };
+    // `public.v` は空（`s.v` は `s.t` の行を返す）。
+    assert!(q.rows.is_empty());
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     // 後ろの COMMIT 後は public.v が残り、s.v だけが消える。
     let (mut session, mut txn) = begin_session(&core, Some("s, public"));

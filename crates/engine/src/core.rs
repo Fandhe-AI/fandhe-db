@@ -6896,7 +6896,7 @@ impl EngineCore {
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
     ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !txn.ddl_schema_added_only()
+            || !txn.ddl_schema_empty_changes_only()
         {
             return Ok(None);
         }
@@ -8612,9 +8612,9 @@ impl EngineCore {
         let is_ctas = crate::sql::allowlist::is_create_table_as_statement(tokens);
         let reshaped_ctas = is_ctas && txn.ddl_reshaped_ctas_open();
         if crate::sql::allowlist::is_create_temp_table_statement(tokens)
-            || (is_ctas && !txn.ddl_schema_added_only() && !reshaped_ctas)
+            || (is_ctas && !txn.ddl_schema_empty_changes_only() && !reshaped_ctas)
             || txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !(txn.ddl_schema_added_only() || txn.ddl_acl_writer_wired() || reshaped_ctas)
+            || !(txn.ddl_schema_empty_changes_only() || txn.ddl_acl_writer_wired() || reshaped_ctas)
         {
             return Ok(None);
         }
@@ -22376,7 +22376,7 @@ impl EngineCore {
                 Some(PathSnap::Read(snap))
             }
             crate::sql::transaction::TxnReadSource::Writer(w)
-                if txn.ddl_schema_added_only() || txn.ddl_acl_writer_wired() =>
+                if txn.ddl_schema_empty_changes_only() || txn.ddl_acl_writer_wired() =>
             {
                 Some(PathSnap::Writer(w))
             }

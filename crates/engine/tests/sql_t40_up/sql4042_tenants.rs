@@ -46,11 +46,7 @@ fn responses_after_schema_ddl_do_not_depend_on_other_tenants() {
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_keep_the_fixed_text_for_every_entry() {
-    for ddl in [
-        "DROP SCHEMA s0 CASCADE",
-        "ALTER SCHEMA s0 RENAME TO s9",
-        "DROP SCHEMA se",
-    ] {
+    for ddl in ["DROP SCHEMA s0 CASCADE", "ALTER SCHEMA s0 RENAME TO s9"] {
         // 消えた・改名された名前の修飾名は SQLSTATE が入口で変わる（`sql4038_reshaped` が固定）。
         for stmt in STMTS.iter().filter(|q| !q.contains("s0.t")) {
             for e in ENTRIES {
