@@ -8576,7 +8576,7 @@ impl EngineCore {
     }
 
     /// 共有 write txn を未修飾の型名の解決に使う文か（`CREATE TABLE` の列型・`DROP TYPE`・`ALTER TABLE`。
-    /// CTAS は下の本体の条件）。同じ未修飾名を文ごとに別の型へ解決しないよう、同じ読み取り元にそろえる。
+    /// `CREATE TABLE AS` は除く）。同じ未修飾名を文ごとに別の型へ解決しないよう、同じ読み取り元にそろえる。
     fn uses_writer_type_resolution(tokens: &[crate::sql::lexer::Token]) -> bool {
         (crate::sql::allowlist::is_create_table_statement(tokens)
             && !crate::sql::allowlist::is_create_table_as_statement(tokens))
