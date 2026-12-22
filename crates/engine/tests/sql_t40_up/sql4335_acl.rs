@@ -92,3 +92,28 @@ fn retaken_name_does_not_inherit_the_policy() {
     assert_eq!(got, want);
     assert_eq!(got[0], "ok SELECT 1 [9]");
 }
+
+/// トリガ本体からの書き込みも、取り直した表へ旧表の GRANT を引き継がない（plpgsql の ACL の読み取り元）。
+#[test]
+fn trigger_body_write_does_not_inherit_old_grants() {
+    let mut setup = SETUP.to_vec();
+    setup.extend([
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.tt (id INTEGER PRIMARY KEY)",
+        "GRANT USAGE ON SCHEMA s TO rb",
+        "GRANT INSERT ON s.tt TO rb",
+        "GRANT INSERT ON t TO rb",
+        "CREATE FUNCTION rec() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t (id) VALUES (NEW.id); RETURN NEW; END $$",
+        "CREATE TRIGGER tg AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION rec()",
+    ]);
+    let ddl = [
+        "ALTER TABLE t RENAME TO u",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+    ];
+    let w = Worlds::new("sql4335-acl-trigger", &setup, &ddl);
+    let stmts = ["INSERT INTO s.tt (id) VALUES (3)"];
+    let want = w.oracle_run(&mut acl_session(), &stmts);
+    let got = w.stacked_split(&mut owner_session(), &mut acl_session(), &ddl, &stmts);
+    assert_eq!(got, want);
+    assert!(got[0].starts_with("42501"), "{got:?}");
+}

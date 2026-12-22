@@ -331,7 +331,27 @@ const MATVIEW_TO_VIEW: Form = Form {
     probes: &[PROBE_B],
 };
 
+const MATVIEW_TO_AUTO_NAME: Form = Form {
+    name: "matview-to-auto-name",
+    setup: &[
+        BASE,
+        BASE_ROW,
+        "CREATE MATERIALIZED VIEW n_id_seq AS SELECT id, x FROM b",
+    ],
+    ddl: &[
+        "DROP MATERIALIZED VIEW n_id_seq",
+        "CREATE TABLE n (id SERIAL PRIMARY KEY, y INTEGER)",
+    ],
+    stmts: &[
+        "INSERT INTO n (y) VALUES (1)",
+        "SELECT nextval('n_id_seq')",
+        "SELECT x FROM n_id_seq",
+    ],
+    probes: &[PROBE_N],
+};
+
 const FORMS: &[&Form] = &[
+    &MATVIEW_TO_AUTO_NAME,
     &MATVIEW_TO_VIEW,
     &TRIGGER_BODY_TABLE,
     &TRIGGER_BODY_REPLACED_VIEW,

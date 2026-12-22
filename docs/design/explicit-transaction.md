@@ -7303,7 +7303,8 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 | `view_write_target`・`try_is_view_overlaid`・`reclassify_write_to_view_error_for` | ビュー→表・表→ビュー・置換で更新可否が変わる形の `42809`・`55000`・`42P01` がオラクルと一致（`sql4335_matrix`） |
 | `reclassify_dropped_index_name` | 索引名を表が取った形はオラクルと一致。同じ Tx で作った索引名への書き込みは下の「残る差」 |
 | `enter_for_copy_commit` | ビュー名を表が取った形の `COPY FROM` の確定を `sql4335_entries` で固定 |
-| `plpgsql_host`・`trigger_when` の ACL の読み取り元 | `renamed_acl_writer` が `recreated` を含むため write txn を読む。本体からの書き込みは取り直した表・置換したビューを `sql4335_matrix` で固定 |
+| PL/pgSQL 本体の ACL の読み取り元 | トリガ本体は常に write txn を読む（旧 GRANT を引き継がないことを `sql4335_acl` で固定）。`DO` は DDL の後は `0A000` のまま |
+| 消した matview の名前の取り直し（表・ビュー・SEQUENCE） | DROP が積む掃除要求は名前と世代の組で matview の実体だけを指す。取り直した表の行は掃除の後も残る（`matview_recreate_cleanup_tests`） |
 | `collect_dirty_tables`・`changed_view_definitions` | 改名の旧名・新名とも世代が進み検出する（`sql4335_matrix` の改名の形） |
 
 ### 残る差
