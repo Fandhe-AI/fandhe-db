@@ -491,6 +491,7 @@ fn denied_ddl_does_not_prefetch() {
         code(&core, A, &mut denied, "CREATE TABLE s.t (a TEXT)"),
         "42501"
     );
+    assert_eq!(code(&core, A, &mut denied, "CREATE SCHEMA x"), "42501");
     assert!(!scope_table_exists(&core));
 }
 
@@ -792,6 +793,15 @@ fn noop_and_rejected_create_schema_allocate_nothing() {
     );
     assert_eq!(ledger_all(&core, A), before);
     assert_eq!(code(&core, A, &mut s, "DROP SCHEMA u"), "3F000");
+    // 失敗は払い出しの後に起きている（消費した値は欠番になり、次の SCHEMA は飛ばした値を得る）。
+    let max_before = before.iter().map(|r| r.0).max().expect("max");
+    run(&core, A, &mut s, "CREATE SCHEMA v");
+    let next = schema_rows(&ledger_all(&core, A))
+        .iter()
+        .map(|r| r.0)
+        .max()
+        .expect("max");
+    assert!(next > max_before + 1, "{next} vs {max_before}");
 }
 
 #[test]

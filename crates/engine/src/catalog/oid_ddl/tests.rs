@@ -271,11 +271,16 @@ fn schema_rows_are_removed_only_by_their_exact_key() {
         let key = schema_ledger_key(id).expect("key");
         register_tenant_object_in_txn(&w, A, OidObjectKind::Schema, &key).expect("create");
     }
+    let present = |key: &str| {
+        oid_ledger::lookup_oid_in_txn(&*w, A, OidObjectKind::Schema, key)
+            .expect("lookup")
+            .is_some()
+    };
     // 配下の範囲削除は SCHEMA 自体の行を消さない。
     forget_schema_objects_in_txn(&w, 1, false).expect("sweep");
+    assert!(present("#1") && present("#10"));
     let key = schema_ledger_key(1).expect("key");
     forget_tenant_object_in_txn(&w, A, OidObjectKind::Schema, &key).expect("drop");
-    crate::recovery::commit_boundary::commit(w).expect("commit");
-    assert_eq!(lookup(&s, OidObjectKind::Schema, "#1"), None);
-    assert!(lookup(&s, OidObjectKind::Schema, "#10").is_some());
+    assert!(!present("#1") && present("#10"));
+    w.abort().expect("abort");
 }
