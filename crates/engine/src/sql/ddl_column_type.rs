@@ -713,6 +713,10 @@ fn parse_base_type_name(
     pos: &mut usize,
 ) -> Result<SqlColumnTypeName, SqlSurfaceError> {
     let name = expect_ident(tokens, pos)?;
+    // `pg_catalog.` 修飾で組み込みに無い型名は、同名の ENUM を引かずに `42704`。
+    if crate::sql::pg_catalog_name::is_unknown_builtin_marker(&name) {
+        return Err(SqlSurfaceError::UndefinedType { name });
+    }
     let Some((_, kind)) = TYPE_NAME_TABLE
         .iter()
         .find(|(word, _)| name.eq_ignore_ascii_case(word))

@@ -2,7 +2,6 @@
 Q SELECT 'int4'::regtype + 1
 Q SELECT 'pg_temp'::regnamespace
 Q SELECT 'vector'::regtype
-Q SELECT 'int4'::pg_catalog.regtype
 Q SELECT to_regtype('int4')
 Q SELECT format_type(23, NULL)
 Q CREATE TABLE rg1 (id int PRIMARY KEY, c regtype)

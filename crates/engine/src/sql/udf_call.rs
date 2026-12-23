@@ -2943,6 +2943,7 @@ fn check_builtin_arity(name: &str, n: usize) -> Result<(), SqlSurfaceError> {
 /// ことで「同じ字面が場所により異なる意味を持つ」曖昧さを構造的に排除する
 /// （集計関数名を含めないと `CREATE FUNCTION min(...)` が成功したまま
 /// `SELECT min(id)` が集計として実行され、当該 UDF が呼び出し不能になる）。
+/// 組み込み関数を足すときは `sql::pg_catalog_name` の許可表も見る。
 pub(crate) fn is_reserved_function_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     // `CASE`／`COALESCE`／`NULLIF`（SQL-26・Issue #921）は式文法の専用ノードとして解析されるため、

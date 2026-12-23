@@ -374,8 +374,9 @@ fn oid_values_are_rejected_in_unsupported_consumers() {
 #[test]
 fn catalog_references_stay_rejected_unsupported() {
     let (core, _g) = setup("oid-catalog");
+    let (cell, _) = cell_of(&core, "1::pg_catalog.oid", false).expect("qualified oid");
+    assert_eq!(cell, Cell::Oid(1));
     for sql in [
-        "SELECT 1::pg_catalog.oid",
         "SELECT oid FROM pg_catalog.pg_class",
         "SELECT 1 FROM information_schema.tables",
     ] {

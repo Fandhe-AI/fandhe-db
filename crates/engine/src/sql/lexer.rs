@@ -708,6 +708,7 @@ fn tokenize_impl(
 
     let mut tokens = Vec::new();
     let mut chars = input.char_indices().peekable();
+    let mut saw_pg_catalog = false;
 
     while let Some(&(offset, c)) = chars.peek() {
         // 空白の読み飛ばしはトークンを生成しないため、上限判定より先に処理する。
@@ -1225,6 +1226,7 @@ fn tokenize_impl(
                         {
                             let name_start = next_offset + 1;
                             let (name, name_end) = lex_word(input, name_start);
+                            saw_pg_catalog |= word.eq_ignore_ascii_case("pg_catalog");
                             tokens.push(Token::QualifiedIdent {
                                 qualifier: word,
                                 name,
@@ -1250,6 +1252,9 @@ fn tokenize_impl(
     }
 
     demote_unneeded_quoted_bool_words(&mut tokens);
+    if saw_pg_catalog {
+        crate::sql::pg_catalog_name::resolve_builtin_names(&mut tokens);
+    }
     Ok(tokens)
 }
 

@@ -192,7 +192,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 
 | ID | 前提 | 使う道具 | 現状 |
 | -- | ---- | -------- | ---- |
-| P1 | `pg_catalog.` で修飾した関数名・型名（`pg_catalog.format_type(...)`・`::pg_catalog.regclass`） | psql・SQLAlchemy | 型名は `0A000`、関数名は解決されない |
+| P1 | `pg_catalog.` で修飾した関数名・型名（`pg_catalog.format_type(...)`・`::pg_catalog.regclass`） | psql・SQLAlchemy | #4526 で式の位置の関数名とキャストの型名を実装済み（下の「P1 の実装（#4526）」）。関係名・列型などは未対応 |
 | P2 | `OPERATOR(pg_catalog.~)` 構文・`COLLATE pg_catalog.default` | psql | `OPERATOR(` 構文は無い |
 | P3 | `oid`・`name`・`"char"`・OID 別名の型（D3 の各段）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い。`oid` の text 入出力と int2・int4・int8・text・varchar とのキャスト・比較は #4385 で実装済み（式・結果列専用。binary・列型・並べ替えなどの消費者は未対応で #3562 に残す） |
 | P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | 無い（`set_config('fandhe_db.tenant', ...)` は `42601` で固定）。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
@@ -202,6 +202,56 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | 無い |
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
 | P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | engine に実装があるが、棚卸しの呼び出し形（カタログの配列列を引数にする等）で通るかは確かめていない。実 SQL で確かめ、不足分を足す。§5 では I5 の前提。確かめる時期は §5 の「P 群と段の前後関係」に従う（U9 の決定により I5 の前） |
+
+#### P1 の実装（#4526）
+
+- 解決は字句解析の出口の 1 か所（`sql::pg_catalog_name`）。静的な表だけで決まり、カタログもテナントも読まない。
+  - 実装済みの組み込み関数の呼び出しと、綴りを持つ組み込み型の `::`・`CAST` は、未修飾と同じに解決する。
+  - それ以外の名前は、同名の UDF・ENUM があっても解決しない。型は `42704`。関数は式の束縛器まで届く位置で
+    `42883`、それより前に拒否する位置では下の表の応答になる。
+  - 保存される定義（ビュー・CHECK・索引式・生成列・DEFAULT・ポリシー・宣言的 UDF）は解決後の裸の名前で描画される。
+    許可表の全名は組み込みの予約名で、裸の呼び出しは組み込みとして解決する（SCHEMA 配下の同名の関数は修飾して
+    呼んだときだけ当たり、`search_path` では選ばれない）。このため再読込後も同じ組み込みに当たる。保存形式の変更は無い。
+- PostgreSQL 17.11 との差（`scripts/pg17_compare/pg_catalog_names/`。受け皿は #3562）。
+
+| 形 | PG17 | 本実装 |
+| -- | ---- | ------ |
+| 列型の `pg_catalog.int4` | 受理 | `0A000` |
+| `::pg_catalog.bpchar`・`_int4`、長さなしの `::pg_catalog.bit` | 受理 | `0A000` |
+| `::pg_catalog.char`（内部の `"char"` 型）・`name` | 受理 | `42704` |
+| `pg_catalog.int4 '1'`・`pg_catalog.int4(1)` | 受理 | `42601` |
+| `pg_catalog.position('a', 'b')` など関数形が無いもの | 受理 | `42883` |
+| `pg_catalog.row_number()`（`OVER` なし） | `42809` | `42883` |
+| 修飾子の引用・関数名の引用・`.` の前後の空白 | 受理 | `42601` |
+| `::pg_catalog.timetz`・`varbit` | 受理 | `42704` |
+| `timestamp with time zone`・`interval day` を `pg_catalog.` で修飾 | `42601` | `0A000` |
+| `double precision`・`character varying` を `pg_catalog.` で修飾 | `42601` | `42704` |
+| 関数の列名の大小（未修飾でも同じ） | 小文字 | 入力の綴り |
+| `current_schema()` の型 OID（未修飾でも同じ） | 19（`name`） | 25（`text`） |
+
+- 組み込みに無い修飾した関数名の応答は位置で違う。PostgreSQL 17 はどの位置でも `42883`。同名の UDF があっても
+  当たらない。
+  `FROM` 句以外は、未修飾の非組み込み名でも同じ SQLSTATE（拒否する段は本 Issue で変えていない）。
+
+| 位置 | 本実装 |
+| ---- | ------ |
+| 選択リスト・`WHERE`・`ORDER BY`・`GROUP BY`・`HAVING`、`UPDATE`／`DELETE` の `WHERE`、CTAS、ポリシー、`CREATE FUNCTION f(x) AS ..` の本体 | `42883` |
+| `INSERT` の `VALUES`・`UPDATE SET`・`DEFAULT`・`CHECK`・ビュー本文・実体化ビュー本文・`OVER ()`・`nosuch(*)`・`nosuch(DISTINCT n)` | `42601` |
+| 生成列の式 | `42P17` |
+| 索引式 | `0A000` |
+| `FROM` 句の関数（未修飾は `42883`） | `0A000` |
+| `LANGUAGE sql` の本体 | 定義は成功し、呼び出し時に `42883` |
+
+- `$n::型` と関数の引数の `$n` は未修飾でも未対応で、修飾形も同じ。
+- 棚卸しの再確認（§3.2 の固定コミットの `describe.c`・`base.py` の原文を 2026-12-22 に直接取得）。
+  - psql が修飾して呼ぶ名前のうち実装済みは `array_length`・`array_to_string`・`lower`・`string_agg`、型は
+    `oid`・`int2`・`text`・`regproc`・`regtype`・`regnamespace`。
+  - 未実装は `format_type`・`pg_get_*`・`*_is_visible`・`obj_description`・`quote_ident`・`quote_literal`・`format`・
+    `btrim`・`concat_ws`・`array_upper`・`current_setting`・`version` などで、`42883` になる（#4528・#3346）。型は
+    `regclass`・`regprocedure`（#4387・#4388）、`regoperator`・`regdictionary`・`char`（#3562）。
+  - FROM 句の `pg_catalog.unnest`・`generate_series` は #4532・#4533。`OPERATOR(...)`・`COLLATE` は #4527。
+  - SQLAlchemy の `base.py` には、修飾して呼ぶ SQL の文字列はコメント例の `pg_get_constraintdef` だけだった
+    （クエリは Python の式で組み立てるため、送る形は未検証）。
 
 ## 4. 決定
 
