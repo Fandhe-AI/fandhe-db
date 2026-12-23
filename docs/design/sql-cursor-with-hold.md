@@ -708,7 +708,8 @@ Q2（保持時間・プロセス全体の常駐量の上限）の再判断の材
 - **`ROLLBACK TO` で Tx が続く場合は `WITHOUT HOLD` も閉じる（Issue #4504）**: 応答を届けられなかった取得（位置を進めた後の失敗）が動かした個体と、
   失敗中の Tx（`FailedRecoverable` を含む）で保持行を未送信のまま捨てた portal が束縛した個体は、hold を問わず閉じる。`ROLLBACK TO` で Tx が続くと
   `WITHOUT HOLD` の個体も残り、位置だけが進んだまま再利用されて行を飛ばすため。以後は `34000`。`Active` の間にクライアントが自分から捨てる経路
-  （Close(Portal)・無名 portal の置換・簡易クエリの前の破棄）は従来どおり `WITHOUT HOLD` を閉じない。位置を動かす前の拒否は個体を使い続けられる
+  （Close(Portal)・無名 portal の置換・簡易クエリの前の破棄）は従来どおり `WITHOUT HOLD` を閉じない。位置を動かす前の拒否は個体を使い続けられる。
+  応答を届けられなかった取得の閉鎖は、簡易クエリと拡張クエリが同じ `close_moved` を使う（#4558）
 - **未送信行の残る個体への別の操作は拒否する（採用。オーナーが 2026-11-21 に承認）**: `WITH HOLD` の個体に束縛した中断 portal が
   保持行を残している間は、同じ個体への別の `FETCH`／`MOVE`（別 portal・簡易クエリを含む）を、後退走査の拒否とは別の固定文言の
   `55000` で拒否し、位置を変えない。中断 portal を捨てた後の個体は上の規則で閉じるため、後続の取得が未送信の範囲を飛ばした
@@ -1213,7 +1214,14 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 再現した形: 最初の Execute の応答の失敗（保持バイト上限の `54000`）の後の `ROLLBACK TO`、中断が成功した後に別メッセージの失敗で Tx が `FailedRecoverable` になり Sync が portal を捨てた後の `ROLLBACK TO`。どちらも修正前は飛ばした位置から行を返した
 - 再開の送出ループの失敗は wire からは届かない（失敗後は `ignore_till_sync` で Sync まで読み捨て、Sync で Tx が `Failed`／`Idle` のため `clear_all` が portal を捨てる）。関数単位では欠けた行から再開しうるため、多層防御として `FETCH` 以外の portal も `Failed` へ倒す
 - 試験: `tests/wire_proto/wire15_cursor_portal_binding.rs`・`tests/sql_named/sql_cursor_with_hold_abandon.rs`・`cursor.rs` と `extended_query.rs` の単体試験
-- 対象外: 簡易クエリ `close_moved_cursor` の同じ形（明示 Tx の `FETCH` の応答のエンコード失敗の後の `ROLLBACK TO`）、PG17 の実測。受け皿は #3339
+- 簡易クエリ側の同じ閉鎖は #4558 で対応した。対象外: PG17 の実測。受け皿は #4559
+
+## 実装記録（#4558: 簡易クエリの閉鎖を拡張クエリと一本化）
+
+- 簡易クエリの閉鎖を `close_moved` へ置き換え、応答を届けられなかった取得が動かした個体を hold を問わず id で閉じる
+- 簡易クエリの応答のエンコード失敗は復帰不可（`XX000`）で、`ROLLBACK TO` も `25P02` になる。`WITHOUT HOLD` の行飛ばしは現行の経路からは届かず、この変更は多層防御
+- 修正前に落ちたのは閉鎖の関数を直接呼ぶ単体テスト（`simple_query.rs`）。エンコード失敗を注入して実経路を通すテストは修正前でも通る
+- 対象外: `may_be_committed` などの結合テストと PG17 の実測（#4559）
 
 ## 実装記録（#4502: 未決事項の決定の反映）
 

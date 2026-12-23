@@ -1022,7 +1022,11 @@ impl RetainedCursorSink for Option<&mut engine::sql::transaction::SessionTransac
 
 /// 応答を届けられなかった取得が動かした個体を、hold を問わず id で閉じる
 /// （`moved` は実行直後の `take_cursor_motion`。位置だけが進んだ個体を `ROLLBACK TO` の後に残さない）。
-fn close_moved(txn: &mut engine::sql::transaction::SessionTransaction<'_>, moved: Option<u64>) {
+/// 簡易クエリ（`simple_query`）と共有する。
+pub(crate) fn close_moved(
+    txn: &mut engine::sql::transaction::SessionTransaction<'_>,
+    moved: Option<u64>,
+) {
     if let Some(id) = moved {
         let _ = txn.close_cursor_by_id(id);
     }
