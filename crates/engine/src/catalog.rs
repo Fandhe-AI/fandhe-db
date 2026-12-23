@@ -19857,6 +19857,11 @@ impl TableLookup for Storage {
             }
             return Err(view_read_after_ddl_unsupported());
         }
+        // Issue #4335: 同じ Tx で作ったビュー（消した・改名した名前の取り直しを含む）は確定済みカタログに無い。
+        // 「無い」と答えると呼び出し元が表として引き直して名前入りの `42P01` になるため、同じ固定文言で閉じる。
+        if def.is_none() && crate::sql::txn_overlay::overlay_view_exists(self, name) == Some(true) {
+            return Err(view_read_after_ddl_unsupported());
+        }
         Ok(def)
     }
 

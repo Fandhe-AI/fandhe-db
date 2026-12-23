@@ -7304,7 +7304,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - **判定の 1 か所化**: `EngineCore::classify_retake` が、同じ Tx で空けた（DROP・改名した）確定済みの名前の作成を `None`／`Wired`（`recreated`）／`Strict`（SCHEMA 配下。`removed`）に区分する。前の種類と改名の有無は問わない。`CREATE TABLE`・CTAS・`CREATE VIEW`・`CREATE SEQUENCE`・自動名の SEQUENCE・`CREATE INDEX` が使う。`CREATE INDEX` は確定済みにビューか SEQUENCE が在る名前のときだけ区分する（`DROP INDEX i` → `CREATE INDEX i` は印なしのまま）。
 - **ビューの置換**: `CREATE OR REPLACE VIEW` の置換は `recreated`（`dropped` は立てない）。置換で本体の読み取り先・更新可否が変わっても、後続の解析と ACL は write txn を読む。
 - **`recreated` の後に閉じる DDL**: CTAS と要素つき `CREATE SCHEMA` は従来どおり `0A000`（受け皿 #3533）。`CREATE MATERIALIZED VIEW` が消した名前を取り直す形も閉じたまま（#3533）。
-- **重ね見**: `overlay_view_absent` は、同名の表が write txn に在っても、非表のキーに無ければ「ビューは無い」と答える。
+- **重ね見**: `overlay_view_absent` は、同名の表が write txn に在っても、非表のキーに無ければ「ビューは無い」と答える。ビュー読み取りを開いていない区間は、同じ Tx で作ったビューを「無い」にせず `0A000` で閉じる。
 - **`TRUNCATE`**: 同じ Tx で作ったビュー（取り直しを含む）は重ね見で `42809` にする。
 
 ### 意図的な拒否
@@ -7316,6 +7316,15 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - **理由**: 旧名の ACL・ポリシーが別の表へ効く経路を断つ安全弁。
 - **PG17 との差**: PG17 は受理する（「#4330」の実測）。
 - **判断**: オーナー判断（#4331、2026-12-22）。固定は `sql3787_removed_rejections` ほか（`intentional:`）。
+
+### PG17 との差
+
+`postgres:17.11` との照合（`scripts/pg17_compare/txn_ddl/retake_follow_ups.scn`。ビュー→表・表→ビュー・改名後の取り直し 2 形・置換 3 形の 82 ケース）は 57 件が一致した。残り 25 件はすべて PG17 が受理し、本実装が固定文言の `0A000` で拒否する形。
+
+| 形 | 追跡 |
+| --- | --- |
+| ビューを対象にする `UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE（DDL の有無によらない） | #3534 |
+| 述語の部分クエリがビューを読む `SELECT`・`UPDATE`（DDL の後だけ） | #3533 |
 
 ### 確定済みカタログを名前で読む箇所の監査
 
@@ -7332,7 +7341,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 ### 残る差
 
 - 同じ Tx で作った索引名への書き込みは `42P01`（確定させた世界は `42809`）。取り直しに限らない従来の挙動（`tracked: #3533`）。同じ Tx で作ったビュー（取り直しを含む）への `TRUNCATE` は、DDL の後に Parse した拡張クエリだけ `42P01`（確定させた世界は `42809`。`tracked: #3533`。`sql3720`）。
-- 述語の部分クエリがビューを読む文（`IN (SELECT ... FROM <ビュー>)`）は、DDL の後は受理しない（確定させた世界は受理）。同じ Tx で作ったビュー（取り直しを含む）は `42P01`、確定済みのビューと置換したビューは `0A000`。新規の作成でも同じ `42P01` になる従来の挙動で、表の名前をビューが取り直した形は本 Issue で固定文言の `0A000` からこの `42P01` に変わる（行は返さず書き込まない。`tracked: #3533`。`sql4335_matrix`）。
+- 述語の部分クエリがビューを読む文（`IN`・`EXISTS`・スカラー。データ変更 CTE と `EXPLAIN` を含む）は、DDL の後は受理せず固定文言の `0A000` を返す（確定させた世界は受理）。同じ Tx で作ったビュー（取り直しを含む）も「無い」と答えず同じ応答にする。拡張クエリの最上位の読み取りは DDL の有無によらず `42601`（`tracked: #3533`。`sql4335_matrix`）。
 - DDL の後のビューを読む `COPY (SELECT ...) TO STDOUT` は、簡易クエリだけ受理し、拡張クエリは `0A000`（置換に限らない従来の範囲。`tracked: #3533`。`sql4335_entries`）。
 - DDL の前に Parse した文は、置換・作り直しで結果の列が変わると「cached plan must not change result type」の `0A000`（再 Parse を求める）。
 
@@ -7347,7 +7356,7 @@ Issue #4344 を受け皿にした注記 3 行を 0 行にした（2 行は受理
 - SCHEMA 配下の形: #4338 で受理した範囲の残り（取り直し・ビューの置換など）は #3533。`recreated` の後の CTAS・要素つき `CREATE SCHEMA`、`RENAME COLUMN` と `CREATE SCHEMA` の同居: #3533。
 - 置換と権限・ポリシー・行セキュリティの DDL を併せた Tx の、権限を通るビュー書き込み（`0A000`。guarded の DDL の後の扱いのまま）: #3533。
 - 改名の 3 形の受理: 対応しない（上の表）。
-- PG17 の実機照合（`scripts/pg17_compare/txn_ddl/drop_rename_recreate_refs.scn`）は未実施。
+- PG17 の実機照合のうち `scripts/pg17_compare/txn_ddl/drop_rename_recreate_refs.scn` は未実施（取り直し・置換の後の参照は下の「PG17 との差」）。
 - 依存・`unsafe`・公開 API・CI 構成の変更なし。
 
 ## #4338 の実装記録（Tx 内の SCHEMA 配下の DROP・改名・SET SCHEMA と空の DROP SCHEMA の後の後続文。SQL-80・TABLE-27 のポインタ。親 #3533）

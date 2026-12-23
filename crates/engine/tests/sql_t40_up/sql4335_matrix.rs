@@ -2,6 +2,9 @@
 //! `docs/design/explicit-transaction.md`「#4335 の実装記録」）。各文を「同じ DDL を autocommit で確定させた世界」と
 //! 比べ（結果・SQLSTATE・COMMIT 後の状態）、旧定義を見ないことは絶対値でも固定する。
 
+use crate::sql3737_common::brief;
+use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session, new_core, tx};
+use crate::sql4196_common::{bind, execute, parse};
 use crate::sql4335_common::{assert_matches_oracle, observe, Form};
 
 const BASE: &str = "CREATE TABLE b (id INTEGER PRIMARY KEY, x INTEGER)";
@@ -661,7 +664,7 @@ fn join_follow_ups_are_accepted_with_the_new_definition() {
 }
 
 /// ビューを対象にする `UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE は、DDL の有無によらず拒否する。
-// intentional: docs/design/update-from-delete-using.md, docs/design/data-modifying-cte.md
+// tracked: #3534
 #[test]
 fn view_target_join_writes_and_cte_stay_0a000_like_autocommit() {
     for form in [
@@ -685,24 +688,80 @@ fn view_target_join_writes_and_cte_stay_0a000_like_autocommit() {
     }
 }
 
-/// 述語の部分クエリがビューを読む書き込みは、DDL 済みの Tx では受理しない（確定させた世界は受理）。同じ Tx で
-/// 作ったビュー（取り直しを含む）は `42P01`、置換したビューは `0A000` になる。どちらも行は返さず書き込まない。
+/// 述語の部分クエリがビュー `n` を読む文。
+const VIEW_SUBQUERY_STMTS: &[&str] = &[
+    "SELECT id FROM m WHERE id IN (SELECT id FROM n)",
+    "SELECT id FROM m WHERE EXISTS (SELECT id FROM n)",
+    "SELECT id FROM m WHERE id = (SELECT id FROM n)",
+    "UPDATE m SET z = 1 WHERE id IN (SELECT id FROM n)",
+    "UPDATE m SET z = 1 WHERE EXISTS (SELECT id FROM n)",
+    "UPDATE m SET z = 1 WHERE id = (SELECT id FROM n)",
+    "DELETE FROM m WHERE id IN (SELECT id FROM n)",
+    "DELETE FROM m WHERE EXISTS (SELECT id FROM n)",
+    "DELETE FROM m WHERE id = (SELECT id FROM n)",
+    "WITH d AS (UPDATE m SET z = 1 WHERE id IN (SELECT id FROM n) RETURNING id, z) SELECT id, z FROM d",
+    "EXPLAIN SELECT id FROM m WHERE id IN (SELECT id FROM n)",
+];
+
+/// 同じ Tx で初めて作るビュー（取り直しではない）。
+const NEW_VIEW: Form = Form {
+    name: "new-view",
+    setup: &[BASE, BASE_ROW, M, M_ROWS],
+    ddl: &["CREATE VIEW n AS SELECT id, x FROM b"],
+    stmts: VIEW_SUBQUERY_STMTS,
+    probes: &[PROBE_M],
+};
+
+/// 述語の部分クエリがビューを読む文は、DDL 済みの Tx では受理しない（確定させた世界は受理）。同じ Tx で作った
+/// ビュー（取り直しを含む）でも「無い」とは答えず、名前を含まない固定文言の `0A000` を返す。簡易・拡張の両方。
 // tracked: #3533
 #[test]
-fn view_subquery_in_a_write_predicate_stays_closed_after_ddl() {
-    let stmt = "WITH d AS (UPDATE m SET z = 1 WHERE id IN (SELECT id FROM n) RETURNING id, z) SELECT id, z FROM d";
-    for (form, code) in [
-        (&JOIN_TABLE_TO_VIEW, "42P01"),
-        (&JOIN_RENAMED_VIEW, "42P01"),
-        (&JOIN_REPLACE_CHANGES_BASE, "0A000"),
-        (&JOIN_REPLACE_ADDS_COLUMN, "0A000"),
-        (&JOIN_DROP_THEN_REPLACE, "0A000"),
+fn view_subquery_stays_fixed_0a000_after_ddl() {
+    const CLOSED: &str = "0A000: not supported inside an explicit transaction: \
+                          reading a view after DDL inside a transaction block is not supported yet";
+    const NO_SUBQUERY_SHAPE: &str =
+        "42601: unsupported SQL syntax: subquery is not supported for this statement shape";
+    for form in [
+        &NEW_VIEW,
+        &JOIN_TABLE_TO_VIEW,
+        &JOIN_RENAMED_VIEW,
+        &JOIN_REPLACE_CHANGES_BASE,
+        &JOIN_REPLACE_ADDS_COLUMN,
+        &JOIN_DROP_THEN_REPLACE,
     ] {
-        let got = observe(form, stmt, true).stmt;
-        assert!(got.starts_with(code), "{}: {got}", form.name);
-        let want = observe(form, stmt, false).stmt;
-        assert!(want.starts_with("ROWS ["), "{}: {want}", form.name);
+        for stmt in VIEW_SUBQUERY_STMTS {
+            let label = format!("{}: {stmt}", form.name);
+            assert_eq!(observe(form, stmt, true).stmt, CLOSED, "{label}");
+            let want = observe(form, stmt, false).stmt;
+            assert!(!want.starts_with(char::is_numeric), "{label}: {want}");
+            // 拡張クエリは、最上位の読み取りの部分クエリを DDL の有無によらず構文の形で拒否する。
+            let extended = if stmt.starts_with("SELECT") {
+                NO_SUBQUERY_SHAPE
+            } else {
+                CLOSED
+            };
+            assert_eq!(extended_after_ddl(form, stmt), extended, "extended {label}");
+        }
     }
+}
+
+/// DDL の後に Parse した拡張クエリ（Parse → Bind → Execute）の応答の簡約表示。
+fn extended_after_ddl(form: &Form, stmt: &str) -> String {
+    let (core, _g) = new_core(&format!("sql4335-x-{}", form.name));
+    let mut s = ddl_session();
+    for q in form.setup {
+        auto(&core, "alice", &mut s, q);
+    }
+    let mut t = core.new_session_transaction();
+    tx(&core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
+    for q in form.ddl {
+        tx(&core, "alice", &mut s, &mut t, q).expect("ddl");
+    }
+    let got = parse(&core, &s, &t, stmt)
+        .and_then(|p| bind(&core, &s, &t, &p, &[]))
+        .and_then(|portal| execute(&core, &mut s, &mut t, &portal));
+    let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+    brief(&got)
 }
 
 /// SCHEMA 配下の改名・`SET SCHEMA` と、同じ Tx の public の名前の取り直し。
