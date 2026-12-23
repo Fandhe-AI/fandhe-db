@@ -472,8 +472,50 @@ pub(crate) fn builtin_namespace_by_oid(oid: u32) -> Option<&'static str> {
     BUILTIN_NAMESPACES.iter().find(|n| n.0 == oid).map(|n| n.1)
 }
 
+/// 識別子の出力で引用する PostgreSQL 17 のキーワード（非予約以外の全語。バイト順）。
+/// 取得元は `postgres:17.11` の `SELECT word FROM pg_get_keywords() WHERE catcode <> 'U' ORDER BY word COLLATE "C"`。
+#[rustfmt::skip]
+const PG_QUOTED_KEYWORDS: &[&str] = &[
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
+    "between", "bigint", "binary", "bit", "boolean", "both", "case", "cast", "char", "character",
+    "check", "coalesce", "collate", "collation", "column", "concurrently", "constraint", "create",
+    "cross", "current_catalog", "current_date", "current_role", "current_schema", "current_time",
+    "current_timestamp", "current_user", "dec", "decimal", "default", "deferrable", "desc",
+    "distinct", "do", "else", "end", "except", "exists", "extract", "false", "fetch", "float",
+    "for", "foreign", "freeze", "from", "full", "grant", "greatest", "group", "grouping", "having",
+    "ilike", "in", "initially", "inner", "inout", "int", "integer", "intersect", "interval", "into",
+    "is", "isnull", "join", "json", "json_array", "json_arrayagg", "json_exists", "json_object",
+    "json_objectagg", "json_query", "json_scalar", "json_serialize", "json_table", "json_value",
+    "lateral", "leading", "least", "left", "like", "limit", "localtime", "localtimestamp",
+    "merge_action", "national", "natural", "nchar", "none", "normalize", "not", "notnull", "null",
+    "nullif", "numeric", "offset", "on", "only", "or", "order", "out", "outer", "overlaps",
+    "overlay", "placing", "position", "precision", "primary", "real", "references", "returning",
+    "right", "row", "select", "session_user", "setof", "similar", "smallint", "some", "substring",
+    "symmetric", "system_user", "table", "tablesample", "then", "time", "timestamp", "to",
+    "trailing", "treat", "trim", "true", "union", "unique", "user", "using", "values", "varchar",
+    "variadic", "verbose", "when", "where", "window", "with", "xmlattributes", "xmlconcat",
+    "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot",
+    "xmlserialize", "xmltable",
+];
+
+/// `name` が出力時に引用の要るキーワードか（小文字の完全一致）。
+pub(crate) fn is_pg_quoted_keyword(name: &str) -> bool {
+    PG_QUOTED_KEYWORDS.binary_search(&name).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quoted_keyword_table_is_sorted_and_complete() {
+        assert_eq!(PG_QUOTED_KEYWORDS.len(), 164);
+        assert!(PG_QUOTED_KEYWORDS.windows(2).all(|w| w.first() < w.last()));
+        for w in ["from", "user", "values"] {
+            assert!(is_pg_quoted_keyword(w), "{w}");
+        }
+        for w in ["app", "schema", "_x1"] {
+            assert!(!is_pg_quoted_keyword(w), "{w}");
+        }
+    }
     use super::*;
 
     #[test]

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::builtin_catalog::{
     builtin_namespace_by_name, builtin_namespace_by_oid, builtin_proc_by_name, builtin_proc_by_oid,
-    builtin_type_by_oid, builtin_type_by_typname, BuiltinType,
+    builtin_type_by_oid, builtin_type_by_typname, is_pg_quoted_keyword, BuiltinType,
 };
 use crate::oid_value::RegKind;
 use crate::sql::allowlist::SqlSurfaceError;
@@ -36,13 +36,21 @@ pub(crate) struct EnumEntry {
     pub(crate) array_oid: Option<u32>,
 }
 
+/// 自テナントの可視な SCHEMA 1 件（内部 ID は持たない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SchemaEntry {
+    pub(crate) name: String,
+    /// SCHEMA の OID（台帳に行が無いものは `None`）。
+    pub(crate) oid: Option<u32>,
+}
+
 /// 文と同じ読み取り元から作った、自テナントの可視集合。キャッシュ・準備済み文への保存はしない。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RegSnapshot {
     /// 展開済みの `search_path`（SCHEMA 名の並び）。
     pub(crate) search_path: Vec<String>,
-    /// 自テナントの可視な SCHEMA 名（組み込みを含まない）。
-    pub(crate) schemas: Vec<String>,
+    /// 自テナントの可視な SCHEMA（組み込みを含まない）。
+    pub(crate) schemas: Vec<SchemaEntry>,
     /// 自テナントの ENUM 型だけ。共有の `public` は他テナントの件数に左右されないよう列挙しない。
     pub(crate) enums: Vec<EnumEntry>,
     /// 点引きで調べた `public` の名前と有無。
@@ -624,7 +632,7 @@ fn resolve_qualified_type(
     let schema_known = matches!(
         schema.text.as_str(),
         "pg_catalog" | "public" | "information_schema"
-    ) || snap.schemas.iter().any(|s| s == &schema.text);
+    ) || snap.schemas.iter().any(|s| s.name == schema.text);
     if schema.text == "pg_temp" {
         return Err(unsupported_name("regtype in the temporary schema"));
     }
@@ -713,10 +721,12 @@ fn parse_regnamespace(snap: &RegSnapshot, s: &str) -> Result<u32, SqlSurfaceErro
     if w.text == "pg_temp" {
         return Err(unsupported_name("regnamespace of the temporary schema"));
     }
-    if snap.schemas.iter().any(|n| n == &w.text) {
-        return Err(unsupported_name("regnamespace of a user schema"));
+    match snap.schemas.iter().find(|s| s.name == w.text) {
+        Some(s) => s
+            .oid
+            .ok_or_else(|| unsupported_name("regnamespace of a schema without an OID")),
+        None => Err(schema_missing(&w.text)),
     }
-    Err(schema_missing(&w.text))
 }
 
 /// `s` を `kind` の入力形式として OID にする（`'int4'::regtype` 等）。
@@ -738,8 +748,29 @@ pub(crate) fn parse_reg(kind: RegKind, s: &str) -> Result<u32, SqlSurfaceError> 
     }
 }
 
+/// PostgreSQL の `quote_identifier` と同じ規則（`^[a-z_][a-z0-9_]*$` に合い、非予約でない
+/// キーワードではない名前だけ素のまま）。
 fn quote_ident(name: &str) -> String {
-    crate::sql::search_path::quote_identifier(name)
+    let mut it = name.chars();
+    let safe = it
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && it.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if safe && !is_pg_quoted_keyword(name) {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+fn format_regnamespace(snap: &RegSnapshot, oid: u32) -> String {
+    if let Some(name) = builtin_namespace_by_oid(oid) {
+        return name.to_string();
+    }
+    snap.schemas
+        .iter()
+        .find(|s| s.oid == Some(oid))
+        .map_or_else(|| oid.to_string(), |s| quote_ident(&s.name))
 }
 
 /// 裸の名前を `search_path` で解決したとき同じ ENUM 型になるか（`format_type` の修飾の要否）。
@@ -812,9 +843,7 @@ pub(crate) fn format_reg(kind: RegKind, oid: u32) -> Result<String, SqlSurfaceEr
     Ok(match kind {
         RegKind::Type => format_regtype(&snap, oid),
         RegKind::Proc => builtin_proc_by_oid(oid).map_or_else(|| oid.to_string(), str::to_string),
-        RegKind::Namespace => {
-            builtin_namespace_by_oid(oid).map_or_else(|| oid.to_string(), str::to_string)
-        }
+        RegKind::Namespace => format_regnamespace(&snap, oid),
     })
 }
 
@@ -825,7 +854,19 @@ mod tests {
     fn snap() -> RegSnapshot {
         RegSnapshot {
             search_path: vec!["app".into(), "public".into()],
-            schemas: vec!["app".into(), "other".into()],
+            schemas: [
+                ("app", Some(17000)),
+                ("other", None),
+                ("user", Some(17001)),
+                ("Upper", Some(17002)),
+                ("schema", Some(17003)),
+            ]
+            .into_iter()
+            .map(|(name, oid)| SchemaEntry {
+                name: name.to_string(),
+                oid,
+            })
+            .collect(),
             enums: vec![
                 EnumEntry {
                     schema: "app".into(),
@@ -1030,7 +1071,8 @@ mod tests {
             for (input, c) in [
                 ("nosuch", "3F000"),
                 ("pg_temp", "0A000"),
-                ("app", "0A000"),
+                ("other", "0A000"),
+                ("upper", "3F000"),
                 ("", "42601"),
                 ("a.b", "42601"),
             ] {
@@ -1039,6 +1081,26 @@ mod tests {
             }
             assert_eq!(format_reg(RegKind::Namespace, 2200).unwrap(), "public");
             assert_eq!(format_reg(RegKind::Namespace, 12345).unwrap(), "12345");
+            for (input, want) in [
+                ("app", 17000),
+                ("APP", 17000),
+                (" app ", 17000),
+                ("\"Upper\"", 17002),
+            ] {
+                assert_eq!(
+                    parse_reg(RegKind::Namespace, input).unwrap(),
+                    want,
+                    "{input}"
+                );
+            }
+            for (oid, want) in [
+                (17000, "app"),
+                (17001, "\"user\""),
+                (17002, "\"Upper\""),
+                (17003, "schema"),
+            ] {
+                assert_eq!(format_reg(RegKind::Namespace, oid).unwrap(), want, "{oid}");
+            }
         });
     }
 

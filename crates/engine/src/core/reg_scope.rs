@@ -13,7 +13,7 @@ use crate::policy::PolicyContext;
 use crate::sql::allowlist::{SqlSurfaceError, ValidatedConstSelect};
 use crate::sql::mode::SessionState;
 use crate::sql::reg_resolve::{
-    reg_blocked, EnumEntry, RegMode, RegScope, RegSnapshot, MAX_REG_PUBLIC_PROBES,
+    reg_blocked, EnumEntry, RegMode, RegScope, RegSnapshot, SchemaEntry, MAX_REG_PUBLIC_PROBES,
     MAX_REG_SNAPSHOT_ENUMS,
 };
 use crate::storage::read_source::ReadSource;
@@ -53,7 +53,7 @@ impl EngineCore {
         snap.udf_names = session.udfs().lowercase_names();
         let schemas = crate::catalog::namespace::schema_names_for_tenant_in_txn(src, tenant)
             .map_err(to_surface)?;
-        let mut names = Vec::new();
+        let mut visible = Vec::new();
         for (id, name) in &schemas {
             if crate::catalog::namespace::is_builtin_schema_name(name) {
                 continue;
@@ -87,9 +87,16 @@ impl EngineCore {
                     array_oid,
                 });
             }
-            names.push(name.clone());
+            // 内部 ID は台帳の鍵の中だけで使い、可視集合・エラーへ出さない。
+            let key = crate::catalog::oid_ddl::schema_ledger_key(*id).map_err(to_surface)?;
+            let oid =
+                lookup_oid_in_txn(src, tenant, OidObjectKind::Schema, &key).map_err(to_surface)?;
+            visible.push(SchemaEntry {
+                name: name.clone(),
+                oid,
+            });
         }
-        snap.schemas = names;
+        snap.schemas = visible;
         // 出力の修飾の要否に使うので、自分の型と同名の `public` の型を先に点引きする。
         if snap.search_path.iter().any(|s| s == "public") {
             for e in &snap.enums {
