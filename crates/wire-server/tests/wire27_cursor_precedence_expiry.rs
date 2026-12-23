@@ -111,6 +111,12 @@ fn expiry_with_a_suspended_portal_closes_the_cursor() {
     a.suspend("p", "FETCH 3 FROM c");
     a.sync();
     expire();
+    // ROLLBACK の前に期限切れを観測する（ROLLBACK だけでも portal の破棄で 34000 になるため）。
+    a.err("SELECT id FROM docs LIMIT 1", "54000");
+    // 失敗状態の Execute は portal の有無に依らず 25P02 なので、破棄は Describe(Portal) で見る。
+    let described = send_expecting_error(&mut a, b'D', b"Pp\0");
+    assert_eq!(described.sqlstate(), Some("08P01"));
+    a.sync();
     a.ok("ROLLBACK");
     a.err("FETCH 1 FROM c", "34000");
     a.assert_no_foreign_private();

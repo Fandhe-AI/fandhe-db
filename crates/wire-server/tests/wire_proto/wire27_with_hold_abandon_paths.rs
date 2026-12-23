@@ -191,8 +191,7 @@ fn suspend_then_fail(a: &mut Conn, savepoint: bool) {
         a.ok("SAVEPOINT sp");
     }
     a.suspend("p", "FETCH 3 FROM c");
-    let failed = a.query("SELECT nope FROM docs");
-    assert!(failed.sqlstate().is_some());
+    let failed = a.err("SELECT nope FROM docs", "42703");
     assert_eq!(failed.status, Some(b'E'));
 }
 
@@ -251,7 +250,7 @@ fn portal_surviving_sync_closes_the_cursor_after_rollback() {
     a.ok("BEGIN");
     a.suspend("p", "FETCH 3 FROM c");
     a.sync();
-    assert!(a.query("SELECT nope FROM docs").sqlstate().is_some());
+    a.err("SELECT nope FROM docs", "42703");
     a.ok("ROLLBACK");
     a.err("FETCH 1 FROM c", "34000");
     redeclare_reads_from_start(&mut a);
