@@ -168,7 +168,7 @@ fn qualified_builtin_casts_match_unqualified() {
         w.same(sql);
     }
     // 長さ付きの `bit` はキャスト自体が未対応で、応答が未修飾と一致する。
-    // intentional: docs/design/schema-tenant-namespace.md
+    // intentional: docs/design/column-type-extension.md
     assert_eq!(
         w.run("SELECT '101'::pg_catalog.bit(2)"),
         w.run("SELECT '101'::bit(2)")
@@ -217,7 +217,7 @@ fn unknown_qualified_names_are_undefined_even_with_same_named_objects() {
 }
 
 /// SCHEMA 配下の同名の関数と、ウィンドウ関数と同名の UDF は、修飾形から呼ばれない。
-// intentional: docs/design/schema-tenant-namespace.md
+// intentional: docs/design/udf-catalog.md
 #[test]
 fn same_named_functions_do_not_capture_qualified_builtins() {
     let mut w = World::new("pgc-hijack");
@@ -244,7 +244,7 @@ fn same_named_functions_do_not_capture_qualified_builtins() {
 #[test]
 fn listed_builtins_cannot_be_redefined() {
     let mut w = World::new("pgc-redefine");
-    // intentional: docs/design/schema-tenant-namespace.md
+    // intentional: docs/design/udf-catalog.md
     for name in ["lower", "count", "now", "substring", "to_jsonb", "setval"] {
         let sql = format!("CREATE FUNCTION {name}(x) AS x");
         assert_eq!(w.code(&sql), "42723", "{sql}");
