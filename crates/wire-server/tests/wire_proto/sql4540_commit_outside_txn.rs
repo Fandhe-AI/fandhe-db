@@ -183,7 +183,10 @@ fn commit_and_rollback_outside_txn_do_not_take_the_writer() {
         assert_eq!(simple(&mut s, sql), warned(tag), "simple {sql}");
         assert_eq!(extended(&mut s, &[sql]), warned(tag), "extended {sql}");
     }
-    assert!(rows(&mut s, "SELECT id FROM t LIMIT 10").is_empty());
+    assert_eq!(
+        simple(&mut s, "SELECT id FROM t LIMIT 10"),
+        ["C:SELECT 0", "Z:I"]
+    );
     ok(&mut holder, "ROLLBACK", "ROLLBACK");
 }
 
@@ -201,7 +204,10 @@ fn rollback_after_irreversible_effect_stays_25p01() {
     // 拡張: 区間 Tx に載らない DDL は自動コミット済みのため、破棄できたように見せない。
     let got = extended(&mut s, &["CREATE TABLE kept (id INTEGER)", "ROLLBACK"]);
     assert_eq!(got, ["C:CREATE TABLE", "E:25P01", "Z:I"]);
-    assert!(rows(&mut s, "SELECT id FROM kept LIMIT 1").is_empty());
+    assert_eq!(
+        simple(&mut s, "SELECT id FROM kept LIMIT 1"),
+        ["C:SELECT 0", "Z:I"]
+    );
     // `COMMIT` は確定済みの効果と結果が一致するため成功。
     let got = extended(&mut s, &["CREATE TABLE kept2 (id INTEGER)", "COMMIT"]);
     let mut want = vec!["C:CREATE TABLE".to_string()];
