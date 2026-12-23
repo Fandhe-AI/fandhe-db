@@ -28,6 +28,9 @@ pub const TENANTS: [(&str, &str, &str, &str); 3] = [
 
 /// 持ち越すカーソルの内側の `SELECT`。
 pub const SELECT_DOCS: &str = "SELECT id, lang FROM docs ORDER BY id LIMIT 100";
+/// [`SELECT_DOCS`] が tenant-a に返す全行（自テナントの行と、他テナントの `Public` 行）。他テナントの
+/// `Private` 行は後方に並ぶため、漏れは末尾まで読んで照合する。
+pub const ALICE_VIEW: [&str; 8] = ["1", "2", "3", "4", "102", "104", "202", "204"];
 
 /// 同期確認の上限。ハンドルを手放した後の commit は確認が来ないため、短くても結果は変わらない。
 const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
@@ -37,7 +40,7 @@ pub struct Options {
     pub limits: Option<TransactionLimits>,
     /// 同期レプリケーションを有効にする（変更ログ有効＋調停役。[`World::standby`] を持つ）。
     pub sync_commit: bool,
-    /// tenant-a の 1 MB の行を持つ表 `big` の行数。
+    /// tenant-a の 1 MB の行を持つ表 `big` の行数。0 でなければ他テナントの `Private` 行も置く。
     pub big_rows: u64,
 }
 
@@ -116,6 +119,11 @@ pub fn world(label: &str, options: Options) -> World {
         let body = "x".repeat(1_000_000);
         for id in 1..=options.big_rows {
             insert_row(&storage, "big", "tenant-a", id, Visibility::Private, &body);
+        }
+        // tenant-a の id の間に並ぶので、漏れれば先頭の数行の `FETCH` から現れる。
+        for ((tenant, _, _, mark), id) in TENANTS.into_iter().skip(1).zip([1u64, 5]) {
+            let text = format!("{mark}-secret-big");
+            insert_row(&storage, "big", tenant, id, Visibility::Private, &text);
         }
     }
     let mut core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
@@ -350,6 +358,7 @@ pub fn bystander(world: &World) -> Conn {
 /// 他テナントのカーソルが自分の続きの行を返し、tenant-b 自身の非 public の行が読めること（印の実在の対照）。
 pub fn assert_bystander(mut other: Conn) {
     other.fetch("FETCH 2 FROM c", &["4", "101"]);
+    other.fetch("FETCH ALL FROM c", &["102", "103", "104", "202", "204"]);
     assert!(other.contains("tb-secret-101"), "positive control");
     other.assert_no_foreign_private();
 }

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use engine::sql::transaction::TransactionLimits;
 use with_hold_world::{
-    assert_bystander, bystander, world, Conn, Options, Reply, World, SELECT_DOCS,
+    assert_bystander, bystander, world, Conn, Options, Reply, World, ALICE_VIEW, SELECT_DOCS,
 };
 
 /// 上限の内側で終わるべき操作が、混雑した CI でも期限に当たらない長さにする。
@@ -50,6 +50,7 @@ fn assert_reported_once(a: &mut Conn, other: Conn, send: impl Fn(&mut Conn) -> R
     }
     a.ok("ROLLBACK");
     a.fetch("FETCH 1 FROM c", &["1"]);
+    a.fetch("FETCH ALL FROM c", &ALICE_VIEW[1..]);
     a.assert_no_foreign_private();
     assert_bystander(other);
 }
@@ -119,6 +120,8 @@ fn expiry_with_a_suspended_portal_closes_the_cursor() {
     a.sync();
     a.ok("ROLLBACK");
     a.err("FETCH 1 FROM c", "34000");
+    a.ok(&format!("DECLARE c CURSOR WITH HOLD FOR {SELECT_DOCS}"));
+    a.fetch("FETCH ALL FROM c", &ALICE_VIEW);
     a.assert_no_foreign_private();
     assert_bystander(other);
 }

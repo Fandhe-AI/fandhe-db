@@ -1272,8 +1272,8 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 試験の対応
   - `wire27_cursor_precedence_expiry.rs`（単独）: 期限切れの後の Parse・Bind・Execute の `54000`（1 回）→ `25P02`、中断 portal を残した期限切れ
   - `wire_proto/wire27_with_hold_abandon_paths.rs`: 名前付き portal を中断した後の `may_be_committed` と遅延 FK の `23503`、`Failed` の 3 経路（Execute・Sync・`ROLLBACK`）と savepoint、複数文の暗黙 Tx の commit 失敗と差し替え、行 8
-  - `sql_named/sql_cursor_with_hold_pre_revision.rs`: 定義の版の表を持たない DB での定義の再検査。コミット境界の許可リストの検査は `crates/engine/src` だけを走査するため、この試験の追加で項目は増えない
-  - 3 テナントの fixture は `tests/common/with_hold_world.rs`。受信した全バイトに他テナントの非 public の印とテナント名が無いことを確かめる
+  - `sql_named/sql_cursor_with_hold_pre_revision.rs`: 定義の版の表を持たない DB での定義の再検査。コミット境界の許可リストの検査は `crates/engine/src` だけを走査するため、この試験の追加で項目は増えない。他テナントの非 public の行を読み先の `tb` に置き、返る値を照合する
+  - 3 テナントの fixture は `tests/common/with_hold_world.rs`。受信した全バイトに他テナントの非 public の印とテナント名が無いことを確かめる。残ったカーソルは末尾まで読んで全行を照合し、`big` にも他テナントの非 public の行を置く
 - 照合環境: `postgres:17.11`（`sha256:ff87138949ad`）。wire-server の製品コードは `a6780a3b2` と同じ。シナリオは `scripts/pg17_compare/with_hold/`
 - wire から作れない形と理由
   - 簡易クエリの応答のエンコード失敗: 正しい入力から起こせない（`simple_query.rs` の単体で固定）

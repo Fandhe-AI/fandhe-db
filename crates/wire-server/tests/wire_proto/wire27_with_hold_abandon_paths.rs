@@ -4,7 +4,8 @@
 
 use crate::legacy_table::LegacyExec;
 use crate::with_hold_world::{
-    assert_bystander, bystander, ctx, world, Conn, Options, Reply, World, SELECT_DOCS,
+    assert_bystander, bystander, ctx, world, Conn, Options, Reply, World, ALICE_VIEW, SELECT_DOCS,
+    TENANTS,
 };
 
 use engine::sql::mode::SessionState;
@@ -32,6 +33,12 @@ fn carry(conn: &mut Conn, names: &[&str]) {
 fn redeclare_reads_from_start(conn: &mut Conn) {
     declare(conn, "c");
     conn.fetch("FETCH 1 FROM c", &["1"]);
+}
+
+/// `name` の残りを末尾まで読み、`read` 行目より後の [`ALICE_VIEW`] と `added`（後から足した自テナントの行）に一致すること。
+fn assert_rest(conn: &mut Conn, name: &str, read: usize, added: &[&str]) {
+    let rest = [ALICE_VIEW.get(read..).expect("within view"), added].concat();
+    conn.fetch(&format!("FETCH ALL FROM {name}"), &rest);
 }
 
 fn finish(conn: Conn, other: Conn) {
@@ -149,6 +156,9 @@ fn may_be_committed_commit_closes_only_the_suspended_cursor() {
         a.fetch("FETCH 1 FROM d", &["1"]);
         assert_eq!(doc_count(&w, 600), 1, "commit is durable on the primary");
         redeclare_reads_from_start(&mut a);
+        for name in ["c", "d"] {
+            assert_rest(&mut a, name, 1, &["600"]);
+        }
         finish(a, other);
     }
 }
@@ -172,6 +182,8 @@ fn deferred_fk_commit_failure_closes_the_suspended_carried_cursor() {
     a.fetch("FETCH 1 FROM d", &["2"]);
     assert_fk_rejected(&mut a, &reply.errors);
     redeclare_reads_from_start(&mut a);
+    assert_rest(&mut a, "c", 1, &[]);
+    assert_rest(&mut a, "d", 2, &[]);
     finish(a, other);
 }
 
@@ -217,6 +229,7 @@ fn failed_tx_paths_close_the_suspended_carried_cursor() {
         a.ok("ROLLBACK");
         a.err("FETCH 1 FROM c", "34000");
         redeclare_reads_from_start(&mut a);
+        assert_rest(&mut a, "c", 1, &[]);
         finish(a, other);
     }
 }
@@ -237,6 +250,7 @@ fn rollback_to_savepoint_does_not_revive_the_abandoned_cursor() {
         a.ok("ROLLBACK");
         a.err("FETCH 1 FROM c", "34000");
         redeclare_reads_from_start(&mut a);
+        assert_rest(&mut a, "c", 1, &[]);
         finish(a, other);
     }
 }
@@ -254,6 +268,7 @@ fn portal_surviving_sync_closes_the_cursor_after_rollback() {
     a.ok("ROLLBACK");
     a.err("FETCH 1 FROM c", "34000");
     redeclare_reads_from_start(&mut a);
+    assert_rest(&mut a, "c", 1, &[]);
     finish(a, other);
 }
 
@@ -280,6 +295,9 @@ fn implicit_tx_commit_failure_closes_only_the_cursor_of_the_final_statement() {
     let reply = assert_only_final_fetch_cursor_closed(&mut a, &violating_child(), "23503");
     assert_fk_rejected(&mut a, &reply.errors);
     redeclare_reads_from_start(&mut a);
+    assert_rest(&mut a, "c", 1, &[]);
+    assert_rest(&mut a, "d", 2, &[]);
+    assert_rest(&mut a, "e", 1, &[]);
     finish(a, other);
 }
 
@@ -305,6 +323,9 @@ fn implicit_tx_may_be_committed_closes_only_the_cursor_of_the_final_statement() 
     assert_only_final_fetch_cursor_closed(&mut a, &insert_doc(601), "XX000");
     assert_eq!(doc_count(&w, 601), 1, "commit is durable on the primary");
     redeclare_reads_from_start(&mut a);
+    assert_rest(&mut a, "c", 1, &["599", "601"]);
+    assert_rest(&mut a, "d", 2, &[]);
+    assert_rest(&mut a, "e", 1, &[]);
     finish(a, other);
 }
 
@@ -313,13 +334,21 @@ const BIG_ROWS: u64 = 11;
 const BIG_DECLARE: &str = "SELECT id, lang FROM big ORDER BY id LIMIT 11";
 
 fn big_world(label: &str) -> World {
-    world(
+    let w = world(
         label,
         Options {
             big_rows: BIG_ROWS,
             ..Options::default()
         },
-    )
+    );
+    // 陽性対照: 他テナントの非 public の行は `big` に実在し、持ち主には読める。
+    for (tenant, id) in [(1, "1"), (2, "5")] {
+        let mut owner = Conn::open(&w, tenant);
+        let reply = owner.ok("SELECT id, lang FROM big ORDER BY id LIMIT 100");
+        assert_eq!(reply.ids(), [id], "tenant {}", TENANTS[tenant].0);
+        assert!(owner.contains(&format!("{}-secret-big", TENANTS[tenant].3)));
+    }
+    w
 }
 
 fn carry_big_and_small(a: &mut Conn) {
@@ -348,6 +377,7 @@ fn retained_row_overflow_closes_the_carried_cursor_when_idle() {
     assert_eq!(a.sync().status, Some(b'I'));
     a.err("FETCH 1 FROM c", "34000");
     a.fetch("FETCH 1 FROM d", &["1"]);
+    assert_rest(&mut a, "d", 1, &[]);
     finish(a, other);
 }
 
@@ -364,6 +394,7 @@ fn retained_row_overflow_closes_the_carried_cursor_in_a_failed_tx() {
     a.ok("ROLLBACK");
     a.err("FETCH 1 FROM c", "34000");
     a.fetch("FETCH 1 FROM d", &["1"]);
+    assert_rest(&mut a, "d", 1, &[]);
     finish(a, other);
 }
 
@@ -383,5 +414,7 @@ fn retained_rows_within_the_limit_resume_without_gaps() {
     a.sync();
     a.ok("COMMIT");
     a.fetch("FETCH 1 FROM c", &["10"]);
+    a.fetch("FETCH ALL FROM c", &["11"]);
+    assert_rest(&mut a, "d", 0, &[]);
     finish(a, other);
 }

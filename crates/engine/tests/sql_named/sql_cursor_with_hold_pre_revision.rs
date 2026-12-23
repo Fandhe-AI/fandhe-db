@@ -10,6 +10,7 @@ use std::path::Path;
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
+use engine::sql::exec::Cell;
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 use engine::sql::SqlOutcome;
@@ -26,6 +27,8 @@ const COUNTER: TableDefinition<&str, u64> = TableDefinition::new("relation_revis
 const ALICE: (&str, u64) = ("alice", 1);
 const BOB: (&str, u64) = ("bob", 3);
 const CAROL: (&str, u64) = ("carol", 5);
+/// 他テナントが `tb` に置く非 public の値。alice の値（1〜4）の前後に並ぶので、漏れれば最初の `FETCH` から現れる。
+const FOREIGN: [((&str, u64), [i64; 2]); 2] = [(BOB, [-2, 90]), (CAROL, [-1, 91])];
 
 struct Conn<'e> {
     engine: &'e EngineCore,
@@ -80,11 +83,19 @@ impl<'e> Conn<'e> {
         self.run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
-    fn rows(&mut self, sql: &str) -> usize {
-        match self.run(sql).unwrap_or_else(|e| panic!("{sql}: {e}")) {
-            SqlOutcome::Fetch(r) => r.rows.len(),
+    /// `FETCH`・`SELECT` が返した `n` の値（返した順）。
+    fn values(&mut self, sql: &str) -> Vec<i64> {
+        let rows = match self.run(sql).unwrap_or_else(|e| panic!("{sql}: {e}")) {
+            SqlOutcome::Fetch(r) => r.rows,
+            SqlOutcome::Query(r) => r.rows,
             other => panic!("{sql}: {other:?}"),
-        }
+        };
+        rows.iter()
+            .map(|row| match row.cells.as_slice() {
+                [Cell::SignedInteger(n)] => *n,
+                other => panic!("{sql}: {other:?}"),
+            })
+            .collect()
     }
 }
 
@@ -113,7 +124,7 @@ fn create_table(op: &mut Conn<'_>, round: u32) {
     op.ok("GRANT SELECT ON tb TO ra");
 }
 
-/// 表 `tb`（3 行）とビュー `vb` を SQL で作った後、版の 2 表を消して開き直す。
+/// 表 `tb`（alice の 3 行と [`FOREIGN`] の行）とビュー `vb` を SQL で作った後、版の 2 表を消して開き直す。
 fn pre_revision_core() -> (EngineCore, CleanupGuard) {
     let path = unique_db_path("sql-cursor-with-hold-pre-revision");
     let guard = CleanupGuard(path.clone());
@@ -124,6 +135,19 @@ fn pre_revision_core() -> (EngineCore, CleanupGuard) {
         create_table(&mut op, 0);
         op.ok("CREATE VIEW vb AS SELECT n FROM tb");
         op.ok("GRANT SELECT ON vb TO ra");
+        for (who, values) in FOREIGN {
+            create_roles(&engine, who.0);
+            let mut other = Conn::admin(&engine, who);
+            for n in values {
+                other.ok(&format!(
+                    "INSERT INTO tb (n) VALUES ({n}) USING OPERATION_ID '{}-{n}'",
+                    who.0
+                ));
+            }
+            // 陽性対照: 行は実在し、持ち主には読める。
+            let own = other.values("SELECT n FROM tb ORDER BY n LIMIT 100");
+            assert_eq!(own, values, "{}", who.0);
+        }
     }
     {
         let db = redb::Database::open(&path).expect("open redb");
@@ -143,7 +167,7 @@ fn declare<'e>(engine: &'e EngineCore, relation: &str) -> Conn<'e> {
         "DECLARE h CURSOR WITH HOLD FOR SELECT n FROM {relation} ORDER BY n LIMIT 100"
     ));
     r.ok("COMMIT");
-    assert_eq!(r.rows("FETCH 1 FROM h"), 1);
+    assert_eq!(r.values("FETCH 1 FROM h"), [1], "{relation}");
     r
 }
 
@@ -157,11 +181,11 @@ fn unchanged_definition_and_row_writes_keep_the_cursor() {
     for relation in ["tb", "vb"] {
         let (engine, _g) = pre_revision_core();
         let mut r = declare(&engine, relation);
-        assert_eq!(r.rows("FETCH 1 FROM h"), 1, "{relation}");
+        assert_eq!(r.values("FETCH 1 FROM h"), [2], "{relation}");
         let mut op = Conn::admin(&engine, ALICE);
         op.ok("INSERT INTO tb (n) VALUES (4) USING OPERATION_ID 'w-1'");
         op.ok("DELETE FROM tb WHERE n = 2");
-        assert_eq!(r.rows("FETCH ALL FROM h"), 1, "{relation}");
+        assert_eq!(r.values("FETCH ALL FROM h"), [3], "{relation}");
     }
 }
 
@@ -194,17 +218,21 @@ fn replacing_a_view_with_the_same_definition_closes_with_55000() {
 
 #[test]
 fn other_tenants_ddl_and_writes_keep_the_cursor() {
-    let (engine, _g) = pre_revision_core();
-    let mut r = declare(&engine, "vb");
-    for (who, table) in [(BOB, "tb_bob"), (CAROL, "tb_carol")] {
-        create_roles(&engine, who.0);
-        let mut other = Conn::admin(&engine, who);
-        other.ok(&format!("CREATE TABLE {table} (n INTEGER)"));
-        other.ok(&format!(
-            "INSERT INTO {table} (n) VALUES (7) USING OPERATION_ID 'w-{table}'"
-        ));
-        other.ok(&format!("ALTER TABLE {table} ADD COLUMN m INTEGER"));
-        other.ok(&format!("DROP TABLE {table}"));
+    for relation in ["tb", "vb"] {
+        let (engine, _g) = pre_revision_core();
+        let mut r = declare(&engine, relation);
+        for ((who, _), table) in FOREIGN.into_iter().zip(["tb_bob", "tb_carol"]) {
+            let mut other = Conn::admin(&engine, who);
+            other.ok(&format!(
+                "INSERT INTO tb (n) VALUES (0) USING OPERATION_ID 'late-{table}'"
+            ));
+            other.ok(&format!("CREATE TABLE {table} (n INTEGER)"));
+            other.ok(&format!(
+                "INSERT INTO {table} (n) VALUES (7) USING OPERATION_ID 'w-{table}'"
+            ));
+            other.ok(&format!("ALTER TABLE {table} ADD COLUMN m INTEGER"));
+            other.ok(&format!("DROP TABLE {table}"));
+        }
+        assert_eq!(r.values("FETCH ALL FROM h"), [2, 3], "{relation}");
     }
-    assert_eq!(r.rows("FETCH ALL FROM h"), 2);
 }
