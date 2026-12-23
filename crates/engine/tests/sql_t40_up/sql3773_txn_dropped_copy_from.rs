@@ -458,7 +458,7 @@ fn copy_to_after_drop_is_accepted() {
 }
 
 /// `removed`（`ALTER TABLE ... RENAME TO` の戻し）の後の `COPY FROM` は拒否し、SCHEMA 配下の DROP の後は受理する。
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn removed_stays_rejected_and_schema_drop_is_accepted() {
     for (i, (ddls, expected)) in [

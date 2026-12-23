@@ -66,14 +66,17 @@ fn rejections_shared_with_autocommit_match_the_oracle() {
     }
 }
 
-// tracked: #4335
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_ddl_keeps_view_writes_closed() {
     for (label, ddls) in [
         (
             "renamed",
-            vec!["DROP TABLE t", "CREATE VIEW t AS SELECT id FROM u"],
+            vec![
+                "ALTER TABLE z RENAME TO z_tmp",
+                "ALTER TABLE z_tmp RENAME TO z",
+            ],
         ),
         ("schema", vec!["CREATE SCHEMA q"]),
         (
@@ -84,7 +87,10 @@ fn unwired_ddl_keeps_view_writes_closed() {
             ],
         ),
     ] {
-        let w = built(&format!("r3974-{label}"), &[]);
+        let w = built(
+            &format!("r3974-{label}"),
+            &["CREATE TABLE z (id BIGINT PRIMARY KEY)"],
+        );
         let mut steps = ddls.clone();
         steps.push("INSERT INTO vw (id, body) VALUES (10, 'n')");
         let out = script(&w, "alice", &mut operator("alice"), &steps);

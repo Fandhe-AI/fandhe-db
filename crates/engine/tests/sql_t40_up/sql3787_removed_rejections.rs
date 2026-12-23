@@ -37,12 +37,16 @@ const FORMS: &[(&str, &str)] = &[
         "DROP TABLE rjo_w ;; ALTER TABLE rjo_t RENAME TO rjo_w",
     ),
     (
-        "view-to-table",
-        "DROP VIEW rjo_v ;; CREATE TABLE rjo_v (k INTEGER)",
+        "rename-swap",
+        "ALTER TABLE rjo_t RENAME TO rjo_t2 ;; ALTER TABLE rjo_w RENAME TO rjo_t",
     ),
     (
-        "replace-view",
-        "CREATE OR REPLACE VIEW rjo_v AS SELECT k FROM rjo_w",
+        "sequence-rename-back",
+        "ALTER SEQUENCE rjo_s1 RENAME TO rjo_s3 ;; ALTER SEQUENCE rjo_s3 RENAME TO rjo_s1",
+    ),
+    (
+        "sequence-rename-swap",
+        "ALTER SEQUENCE rjo_s1 RENAME TO rjo_s3 ;; ALTER SEQUENCE rjo_s2 RENAME TO rjo_s1",
     ),
     (
         "sequence-rename-to-dropped-name",
@@ -51,8 +55,8 @@ const FORMS: &[(&str, &str)] = &[
 ];
 
 const NAMES: &[&str] = &[
-    "rjo_t", "rjo_t2", "rjo_u", "rjo_v", "rjo_w", "rjo_s1", "rjo_s2", "rjo_sch", "rjo_st",
-    "rjo_role",
+    "rjo_t", "rjo_t2", "rjo_u", "rjo_v", "rjo_w", "rjo_s1", "rjo_s2", "rjo_s3", "rjo_sch",
+    "rjo_st", "rjo_role",
 ];
 
 fn world_with(label: &str, others: bool) -> World {
@@ -82,7 +86,7 @@ fn alice_after(w: &World, ddl: &str, sql: &str) -> String {
     out
 }
 
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_removed_forms_reject_with_the_fixed_text_for_every_tenant_layout() {
     for (name, ddl) in FORMS {
@@ -111,7 +115,7 @@ fn committed_oracle_accepts_the_same_follow_up() {
 
 /// 拡張クエリ（Parse → Bind → Execute）・暗黙 Tx（複数文の簡易クエリ）の入口でも、簡易クエリと同じ固定文言で、
 /// bob・carol の同名オブジェクトの有無で応答が変わらない。
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn extended_and_implicit_entries_reject_with_the_same_fixed_text_for_every_tenant_layout() {
     for (name, ddl) in FORMS {
@@ -141,7 +145,7 @@ fn extended_and_implicit_entries_reject_with_the_same_fixed_text_for_every_tenan
 
 /// `COPY ... FROM STDIN`・`COPY ... TO STDOUT` の入口でも、同じ固定文言（Tx の状態の接尾辞を除く）で、テナントの構成に
 /// よらない。
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn copy_entries_reject_with_the_same_fixed_text_for_every_tenant_layout() {
     for (name, ddl) in FORMS {

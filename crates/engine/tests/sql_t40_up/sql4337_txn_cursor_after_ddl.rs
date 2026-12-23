@@ -318,12 +318,13 @@ fn rollback_to_after_ddl_over_declared_cursor_is_closed_and_missing_name_is_3400
     );
 }
 
-// tracked: #4335, #3533, #3534
+// tracked: #3533, #3534
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_forms_stay_fixed_message_0a000() {
-    // removed（改名先が確定済みの RENAME TO）・guarded・WITH HOLD。受け皿: #4335・#3533・#3534。
+    // removed（改名先が確定済みの RENAME TO。意図的な拒否）・guarded・WITH HOLD。受け皿: #3533・#3534。
     let cases: [(&[&str], &str); 4] = [
-        // tracked: #4335
+        // intentional: docs/design/explicit-transaction.md
         (
             &["DROP TABLE u", "ALTER TABLE t RENAME TO u"],
             "DECLARE c CURSOR FOR SELECT id FROM u",

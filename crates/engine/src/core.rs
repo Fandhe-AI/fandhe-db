@@ -4005,6 +4005,10 @@ impl EngineCore {
             let def = crate::sql::allowlist::TableLookup::view_definition(&self.storage, name)?;
             return Ok(def.map(|_| true));
         }
+        // 重ね見が定義を持てない区間は、確定済みの定義が同じ Tx の置換前かもしれないため、検査せず閉じる。
+        if crate::sql::txn_overlay::overlay_view_unlisted(&self.storage, name) {
+            return Err(crate::catalog::view_read_after_ddl_unsupported());
+        }
         Ok(matches!(self.view_definition_overlaid(name), Ok(Some(_))).then_some(false))
     }
 
@@ -4020,13 +4024,15 @@ impl EngineCore {
 }
 
 impl EngineCore {
-    /// matview の定義を、同じ Tx で消えた名前は「無い」として引く（`view_definition_overlaid` の matview 版）。
-    /// 判定できない区間（非表のキーを未走査）は確定済みカタログのまま（fail-closed）。
+    /// matview の定義を、同じ Tx で消えた名前・matview でなくなった名前は「無い」として引く
+    /// （`view_definition_overlaid` の matview 版）。判定できない区間は確定済みカタログのまま（fail-closed）。
     fn matview_definition_overlaid(
         &self,
         name: &str,
     ) -> crate::catalog::Result<Option<crate::catalog::materialized::MaterializedViewDef>> {
-        if crate::sql::txn_overlay::overlay_view_absent(&self.storage, name) {
+        if crate::sql::txn_overlay::overlay_view_absent(&self.storage, name)
+            || crate::sql::txn_overlay::overlay_matview_absent(&self.storage, name)
+        {
             return Ok(None);
         }
         self.storage.materialized_view_definition(name)
@@ -7243,6 +7249,21 @@ impl EngineCore {
         e: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
         if let crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name } = &e {
+            // 重ね見が定義を持てない区間の、同じ Tx で取り直したビュー。名前入りの `42P01` にしない。
+            if crate::sql::txn_overlay::overlay_view_unlisted(&self.storage, name)
+                && matches!(self.view_definition_overlaid(name), Ok(None))
+            {
+                return crate::catalog::view_read_after_ddl_unsupported();
+            }
+            // 同じ Tx で作ったビューは確定済みカタログに無いため、重ね見で `42809` にする
+            // （文種別の無い `TRUNCATE`・`EXPLAIN` 系用）。
+            if op.is_none()
+                && crate::sql::txn_overlay::overlay_view_exists(&self.storage, name) == Some(true)
+            {
+                return crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
+                    name: name.clone(),
+                };
+            }
             // 索引名（TASK-206・INDEX-7、Issue #908）もビューと同じくテーブルと
             // relation 名前空間を共有する行を持たないオブジェクトのため、書き込み
             // 系 DML の対象にされた場合は `42809` へ揃える。

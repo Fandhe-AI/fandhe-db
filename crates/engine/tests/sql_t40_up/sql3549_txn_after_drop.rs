@@ -657,11 +657,12 @@ fn fk_children_of_a_cascaded_parent_stay_writable() {
         .is_err());
 }
 
-/// 厳格側へ倒す形（後続の参照を結線していない。受け皿 #3533）は `0A000` のまま、ROLLBACK で痕跡が残らない。
+/// DROP 済みの Tx の後続の参照。消した名前の取り直しは受理し、ルーチン呼び出しは `0A000` のまま。ROLLBACK で
+/// 痕跡が残らない。
 #[test]
-// tracked: #4335
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
-fn unwired_forms_after_drop_stay_rejected_with_0a000() {
+fn follow_ups_after_drop_reject_only_routine_calls() {
     let (core, _guard) = new_core("sql3549-strict");
     seed(&core);
     setup(
@@ -688,14 +689,14 @@ fn unwired_forms_after_drop_stay_rejected_with_0a000() {
     );
     tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
     // DROP の後の同名の再作成（表・ビュー・SEQUENCE）。
-    // 表の作り直しは Issue #3784 で受理した（`sql3784_matrix.rs`）。種類の違う取り直しだけ閉じたまま。
+    // 種類の違う取り直しも受理する（Issue #4335。`sql4335_matrix.rs`）。
     for create in ["CREATE VIEW t AS SELECT id FROM u", "CREATE SEQUENCE t"] {
         begin(&core, "alice", &mut session, &mut txn);
         tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE t");
         tx_ok(&core, "alice", &mut session, &mut txn, create);
         assert_eq!(
-            tx_code(&core, "alice", &mut session, &mut txn, "SELECT id FROM u"),
-            "0A000",
+            tx_rows(&core, "alice", &mut session, &mut txn, "SELECT id FROM u"),
+            2,
             "{create}"
         );
         tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");

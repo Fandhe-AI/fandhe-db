@@ -388,17 +388,19 @@ fn verbose_view_join_matches_autocommit() {
     let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
 }
 
-// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a [&'a str], String);
     let cases: Vec<Row> = vec![
-        // tracked: #4335
+        // intentional: docs/design/explicit-transaction.md
         (
             "removed",
             &[],
-            &["DROP TABLE u", "CREATE VIEW u AS SELECT id FROM t"],
+            &[
+                "ALTER TABLE u RENAME TO u_tmp",
+                "ALTER TABLE u_tmp RENAME TO u",
+            ],
             format!("{V}{}", SHAPES[0]),
         ),
         // intentional: docs/design/explicit-transaction.md

@@ -321,7 +321,7 @@ fn verbose_writes_nothing() {
 }
 
 /// `removed`・`schema_changed` の Tx の VERBOSE は従来どおり固定文言の `0A000`（表名・列名を含まない）。
-// tracked: #4335
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_stay_fixed_and_do_not_leak() {

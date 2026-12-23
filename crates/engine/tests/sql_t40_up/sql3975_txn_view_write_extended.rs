@@ -580,14 +580,17 @@ fn instead_of_triggers_match_the_oracle_in_every_extended_entry() {
     }
 }
 
-// tracked: #4335
+// tracked: #3533
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_ddl_keeps_extended_view_writes_closed() {
     for (label, ddls) in [
         (
             "renamed",
-            vec!["DROP TABLE t", "CREATE VIEW t AS SELECT id FROM u"],
+            vec![
+                "ALTER TABLE z RENAME TO z_tmp",
+                "ALTER TABLE z_tmp RENAME TO z",
+            ],
         ),
         ("schema", vec!["CREATE SCHEMA q"]),
         (
@@ -598,7 +601,10 @@ fn unwired_ddl_keeps_extended_view_writes_closed() {
             ],
         ),
     ] {
-        let w = built(&format!("u3975-{label}"), &[]);
+        let w = built(
+            &format!("u3975-{label}"),
+            &["CREATE TABLE z (id BIGINT PRIMARY KEY)"],
+        );
         let mut steps = ddls.clone();
         steps.push("x:INSERT INTO vw (id, body) VALUES (10, 'n') RETURNING id");
         let out = script_x(&w, "alice", &mut operator("alice"), &steps);

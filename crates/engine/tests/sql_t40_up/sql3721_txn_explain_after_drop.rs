@@ -262,7 +262,7 @@ fn dml_on_dropped_index_name_matches_committed_drop() {
 }
 
 /// `removed` の Tx は `EXPLAIN` も `EXPLAIN ANALYZE` も `0A000` のまま（受け皿は #3693）。
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn removed_tx_still_rejects_explain() {
     for sql in [
@@ -1134,12 +1134,10 @@ fn search_path_never_resolves_into_another_tenants_schema() {
     }
 }
 
-/// 3e: `DROP INDEX i` の後に同じ名前の表を作った Tx は `removed` 相当へ倒れ、その名前を対象にした DML・`EXPLAIN` 系
-/// はもちろん、無関係な表への DML も `0A000`（fail-closed。オラクルは全て受理）。何も実行・反映されず、COMMIT 後の
-/// 表の中身は変わらない。受け皿は #3693（`removed` の Tx）。
-// tracked: #4335
+/// 3e: `DROP INDEX i` の後に同じ名前の表を作った Tx は、その名前を対象にした DML・`EXPLAIN` 系と無関係な表の
+/// 文を受理し、結果と COMMIT 後の表の中身がオラクルと一致する（Issue #4335）。
 #[test]
-fn dml_on_a_table_reusing_a_dropped_index_name_is_rejected_without_effect() {
+fn dml_on_a_table_reusing_a_dropped_index_name_matches_oracle() {
     let stmts = strings(&[
         "INSERT INTO t_uni (id, v) VALUES (1, 'a') USING OPERATION_ID 'ru1'",
         "EXPLAIN INSERT INTO t_uni (id, v) VALUES (2, 'b')",
@@ -1147,7 +1145,6 @@ fn dml_on_a_table_reusing_a_dropped_index_name_is_rejected_without_effect() {
         "EXPLAIN UPDATE t_uni SET v = 'z' WHERE id = 1",
         &format!("{ANALYZE} DELETE FROM t_uni WHERE id = 3"),
         "INSERT INTO t (id, body, grp) VALUES (9, 'n', 9) USING OPERATION_ID 'ru9'",
-        // `removed` の Tx は無関係な読み取りの `EXPLAIN` も拒否する（`removed_tx_still_rejects_explain` と同じ）。
         "EXPLAIN SELECT id FROM t",
     ]);
     let spec = Spec {
@@ -1162,26 +1159,8 @@ fn dml_on_a_table_reusing_a_dropped_index_name_is_rejected_without_effect() {
         guard: true,
         dumps: &["SELECT id, body, grp FROM t ORDER BY id"],
     };
-    let (got, want, got_dumps, _) = differential_raw(&spec);
-    for (i, st) in spec.stmts.iter().enumerate() {
-        assert!(
-            got[i].as_ref().is_err_and(|e| e.starts_with("0A000")),
-            "{st}: {:?}",
-            got[i]
-        );
-        assert!(want[i].is_ok(), "oracle: {st}: {:?}", want[i]);
-    }
-    // 何も反映されない: COMMIT 後の `t` は初期の 2 行のまま。
-    let (core, _g) = seeded("sql3721-reuse-table-base");
-    auto(&core, "alice", &mut ddl_session(), SEED_ROWS);
-    assert_eq!(
-        got_dumps,
-        vec![dump(
-            &core,
-            "alice",
-            "SELECT id, body, grp FROM t ORDER BY id"
-        )]
-    );
+    let got = differential(&spec);
+    assert!(got.iter().all(|r| r.is_ok()), "{got:?}");
 }
 
 /// 3e: 消えた索引名を、同じ名前で作り直した別の索引（表ではない）へ向けた DML は、オラクルと同じ拒否になる。

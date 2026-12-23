@@ -252,3 +252,24 @@ fn point_probe_finds_alices_own_schema_sequence() {
     let r = resolve_path(&core, &s, &txn, true, "SELECT nextval('zz_own_q')").expect("resolve");
     assert!(r.contains('#'), "resolved to the schema-resident key: {r}");
 }
+
+/// 同じ Tx で `DROP VIEW` した名前を表が取り直しても、確定済みのビューは「無い」と判定する（Issue #4335）。
+#[test]
+fn dropped_view_stays_absent_after_a_table_takes_its_name() {
+    let (core, _g) = new_core("probe-view-absent");
+    auto(&core, "alice", "CREATE TABLE b (id BIGINT PRIMARY KEY)");
+    auto(&core, "alice", "CREATE VIEW n AS SELECT id FROM b");
+    let mut s = ddl_session();
+    let mut txn = open_ddl_txn(&core, &mut s);
+    for sql in ["DROP VIEW n", "CREATE TABLE n (id BIGINT PRIMARY KEY)"] {
+        core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+    }
+    let _scope = TxnCatalogOverlayScope::enter(&core.storage, &txn, &s, "SELECT id FROM n")
+        .expect("enter")
+        .expect("overlay active");
+    assert!(crate::sql::txn_overlay::overlay_view_absent(
+        &core.storage,
+        "n"
+    ));
+}

@@ -4571,3 +4571,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 組み込みに無い修飾名は、型は `42704`、関数は式の束縛器まで届く位置で `42883`（位置ごとの応答は下の詳細の表）。
 - テスト: `sql_pg_catalog_names.rs`・`wire_pg_catalog_names.rs`。照合は `scripts/pg17_compare/pg_catalog_names/`。
 - 詳細・PG17 との差・棚卸しの再確認: `system-catalog-tenant-boundary.md`「P1 の実装（#4526）」。
+
+## Issue #4335: DDL 済みの Tx の `removed` の残形の後の参照を受理（SQL-80・SQL-52・TABLE-41 のポインタ。親 #3533）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- SCHEMA 配下を除き、消した（改名で空けた）名前の取り直しと `CREATE OR REPLACE VIEW` の置換の後の参照を受理する。改名の 3 形は意図的な拒否。
+- 記録先: `explicit-transaction.md`「#4335 の実装記録」。

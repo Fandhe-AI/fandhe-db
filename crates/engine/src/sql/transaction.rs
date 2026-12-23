@@ -576,15 +576,14 @@ struct TxnDdlState {
     /// （差分は redb の実内容から取るので部分的な書き込みも時点へ戻る。印も `WriteMarks` の水位で戻る。
     /// Issue #3317）。
     started: bool,
-    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（SCHEMA 配下の `DROP MATERIALIZED VIEW`、
-    /// 改名先が確定済みの `RENAME TO`・`SET SCHEMA`、未結線の再作成・取り直し、`CREATE OR REPLACE VIEW` の置換等。列挙は
-    /// `docs/design/explicit-transaction.md` の「#3787 の整理記録」）を積んだか。確定済みカタログで行う後続文の
-    /// 解析・ビュー展開・`nextval` が古い名前・定義を見るため、この間は DDL 以外の文を `0A000` にする
-    /// （暫定。受け皿は #3533）。
+    /// 後続の参照を受理しない形（SCHEMA 配下の `DROP MATERIALIZED VIEW`・`RENAME COLUMN`・取り直し・ビューの置換、
+    /// 改名先が確定済みの `RENAME TO`・`SET SCHEMA`）の DDL を積んだか。改名の 3 形は旧名の ACL・ポリシーが
+    /// 別の表へ効く経路を断つ意図的な拒否で、列挙は `docs/design/explicit-transaction.md`「#4335 の実装記録」。
+    /// この間は DDL 以外の文を `0A000` にする。
     removed: bool,
     /// 表・索引・ビュー・SEQUENCE（Issue #3779）・所有 SEQUENCE を道連れにした `DROP TABLE`（Issue #3780）を DROP し、後続の参照を結線済みの形（Issue #3549・#3720）で積んだか。`removed` と違い許可リストは
-    /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。同名の再作成・INSERT トリガは
-    /// 本印の間だけ厳格側（`removed`・`0A000`）へ倒す。
+    /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。本印の間の同名の作成は作り直し
+    /// （`recreated`。`classify_retake`。SCHEMA 配下だけ `removed`）。INSERT トリガは実行本体の発火に任せる（Issue #3771）。
     dropped: bool,
     /// 結線済みの形（public の表・SEQUENCE の単独 `RENAME TO`。改名先が確定済みカタログに無い）で改名したか（Issue #3782）。
     /// 常に `dropped` と同時に立てる（旧名の再作成の検出を `dropped` に任せるため）。立っている間は ACL の判定を write txn で行い、
@@ -597,9 +596,9 @@ struct TxnDdlState {
     /// 残る一方、write txn の ACL は DROP が消しているため、立っている間は ACL の判定を write txn で行う（同名の列を `ADD COLUMN` し直しても
     /// 旧付与が効かない）。`column_renamed` と違い、列の名前は消えるだけで表・ビューの名前解決は変えないため、CTAS・ビュー系の DDL は閉じない。
     column_dropped: bool,
-    /// 確定済みカタログに在る名前の表・ビュー・SEQUENCE・消したビュー名の索引を同じ Tx で消して作り直したか（Issue #3784）。
-    /// `dropped` と同時に立つ。立っている間は ACL・所有者・解決の判定を write txn で行い（旧オブジェクトの ACL を引き継がない）、
-    /// CTAS・ビュー系の DDL は閉じたままにする。
+    /// 作り直し（確定済みカタログに在る名前を同じ Tx の DROP・改名で空けて作った。種類は問わない）か、ビューの置換を
+    /// 積んだか。置換だけの形は `dropped` を伴わない。立っている間は ACL・所有者・解決の判定を write txn で行い
+    /// （旧オブジェクトの ACL を引き継がない）、CTAS と要素つき `CREATE SCHEMA` は閉じたままにする。
     recreated: bool,
     /// 権限・ポリシー・行セキュリティ・ロール・トリガ・関数の削除の DDL を積んだか（SQL-80・Issue #3316）。
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
