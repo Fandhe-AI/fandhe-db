@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `OPERATOR(pg_catalog.~)`（`~*`・`!~`・`!~*` も）と `COLLATE pg_catalog.default`／`"default"` を受理するようにした（Issue #4527・SQL-55・TABLE-28 ポインタ。範囲と PG17 との差は [regex-matcher.md](docs/design/regex-matcher.md)・[icu-collator-adoption.md](docs/design/icu-collator-adoption.md)）。一覧外の `OPERATOR()` と索引要素の `default` は `0A000`。
+  BREAKING CHANGE: 公開 enum `collation::Collation` に variant `Default` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - 実行中のセッションの現在ロール・セッションロールの `DROP ROLE`／`DROP USER` を `55006` で拒否するようにした（Issue #4537・SQL-39 ポインタ。判断は [role-privilege-model.md](docs/design/role-privilege-model.md) §22）。**挙動の変更**: 従来は削除していた。依存のある名前と不在の名前が混ざる文は `2BP01` ではなく `42704` になる。
   BREAKING CHANGE: 公開 enum `error_format::ErrorClass` に variant `ObjectInUse`、`sql::allowlist::SqlSurfaceError` に variant `RoleInUse` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - カーソル（`DECLARE`）の合計 16 MiB の上限が、値の長さに加えて行とセルの構造体を数えるようになった（Issue #4535・WIRE-27 ポインタ。判断は [sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4535）」）。**挙動の変更**: 値が小さく列の多い行（`NULL` が多い行など）では、`DECLARE` が `54000` になる行数が減る。上限の値・SQLSTATE・文言は変えていない。避けるには、不要なカーソルを `CLOSE` する・`LIMIT` で行数を絞る・列を絞る。

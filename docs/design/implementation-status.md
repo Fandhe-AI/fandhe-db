@@ -4563,3 +4563,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存のある名前と不在の名前が混ざる `DROP ROLE` は `42704` になる（従来は `2BP01`）。
 - `ErrorClass::ObjectInUse`・`SqlSurfaceError::RoleInUse` を追加（BREAKING CHANGE）。依存の追加・更新・`unsafe`・CI 構成の変更なし。
 - 詳細と PostgreSQL 17 の実測: `role-privilege-model.md` §22。
+
+## Issue #4527（OPERATOR(pg_catalog.~) と COLLATE pg_catalog.default。SQL-55・TABLE-28 のポインタ。親 #3562）
+
+- `OPERATOR(pg_catalog.<~|~*|!~|!~*>)` を素の演算子として受理し、一覧外と他の修飾は固定文言の `0A000`。
+- `COLLATE pg_catalog.default`／`"default"` を受理する。列定義は照合指定なしとして保存し、索引の要素は `0A000`。
+- `Collation::Default` を追加（BREAKING CHANGE）。依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 詳細と PostgreSQL 17 の実測: `regex-matcher.md`・`icu-collator-adoption.md`。
+- テスト: `sql55_operator_syntax.rs`・`sql_collate_ddl.rs`・`sql_collate_index.rs`・`wire_sql55_operator_syntax.rs`・字句の単体テスト。
