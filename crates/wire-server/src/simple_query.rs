@@ -1160,20 +1160,6 @@ pub(crate) fn map_outcome(outcome: SqlOutcome) -> OutcomeResponse {
     }
 }
 
-/// 行を返さない `CommandComplete` 単独応答（`SET`／`CREATE FUNCTION`／
-/// `INSERT`／`TRUNCATE TABLE`／`DELETE`／`UPDATE`）の共通本体。`finish` が
-/// [`Finish::Continue`] のときは `ReadyForQuery` を送らず、複数文の次の文へ
-/// 制御を返す。
-fn respond_command_complete<S: WireStream>(
-    stream: &mut S,
-    tag: &str,
-    finish: Finish,
-    session: &SessionState,
-    txn: &mut SessionTransaction<'_>,
-) -> io::Result<StatementStatus> {
-    respond_command_complete_with(stream, tag, finish, session, txn, encode_command_complete)
-}
-
 #[cfg(test)]
 thread_local! {
     /// 何回目の `CommandComplete` のエンコードを失敗させるか（0 は無効）。
@@ -1193,23 +1179,23 @@ fn encode_command_complete(tag: &str) -> Result<Vec<u8>, result_encoder::EncodeE
     result_encoder::encode_command_complete(tag)
 }
 
-/// [`respond_command_complete`] の本体。`encode` はエンコード失敗経路を単体
-/// テストから注入するための差し替え点で、production は常に
-/// [`encode_command_complete`] を渡す。
+/// 行を返さない `CommandComplete` 単独応答（`SET`／`CREATE FUNCTION`／
+/// `INSERT`／`TRUNCATE TABLE`／`DELETE`／`UPDATE`）の共通本体。`finish` が
+/// [`Finish::Continue`] のときは `ReadyForQuery` を送らず、複数文の次の文へ
+/// 制御を返す。
 ///
 /// エンコード失敗は、文自体は実行済み（`INSERT`／`TRUNCATE` 等の書き込みが共有
 /// 書き込みトランザクションに積まれている）のにクライアントへはエラーを返す
 /// 経路であるため、`respond_rows_with_tag` と同じく明示トランザクション中なら
 /// `Failed` へ遷移させる（SQL-31。`Active` のまま残すと後続の `COMMIT` が書き込みを永続化してしまう）。
-fn respond_command_complete_with<S: WireStream>(
+fn respond_command_complete<S: WireStream>(
     stream: &mut S,
     tag: &str,
     finish: Finish,
     session: &SessionState,
     txn: &mut SessionTransaction<'_>,
-    encode: impl FnOnce(&str) -> Result<Vec<u8>, result_encoder::EncodeError>,
 ) -> io::Result<StatementStatus> {
-    match encode(tag) {
+    match encode_command_complete(tag) {
         Ok(msg) => {
             write_all(stream, &msg)?;
             if finish == Finish::ReadyForQuery {
@@ -1729,13 +1715,13 @@ mod tests {
             client.read_to_end(&mut buf).expect("read_to_end");
             buf
         });
-        let status = respond_command_complete_with(
+        FAIL_COMMAND_COMPLETE_AT.with(|n| n.set(1));
+        let status = respond_command_complete(
             &mut server,
             "INSERT 0 1",
             Finish::ReadyForQuery,
             &SessionState::default(),
             &mut txn,
-            |_| Err(result_encoder::EncodeError),
         )
         .expect("respond");
         finish_failed(&mut server, &SessionState::default(), &mut txn).expect("rfq");
@@ -2135,7 +2121,7 @@ mod tests {
     /// 簡易クエリの応答のエンコード失敗は復帰不可で、`ROLLBACK TO` の後に行を返さない。
     #[test]
     fn encode_failure_of_fetch_in_explicit_transaction_is_not_recoverable() {
-        for (hold, after_rollback) in [("WITHOUT HOLD", "34000"), ("WITH HOLD", "34000")] {
+        for hold in ["WITHOUT HOLD", "WITH HOLD"] {
             let (engine, _guard) = cursor_engine("fetch-encode-failure-in-txn");
             let mut session = SessionState::default();
             let mut txn = engine.new_session_transaction();
@@ -2154,7 +2140,7 @@ mod tests {
             }
             send(&engine, &mut session, &mut txn, "ROLLBACK");
             let reply = send(&engine, &mut session, &mut txn, "FETCH 1 FROM c");
-            assert_eq!(reply.errors, [after_rollback], "{hold}");
+            assert_eq!(reply.errors, ["34000"], "{hold}");
         }
     }
 
