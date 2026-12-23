@@ -352,14 +352,24 @@ fn simple_rollback_before_sync_follows_the_section() {
     let (mut s, _addr, _g) = connect();
     let initial = timeout(&mut s);
     // 取り消せない効果は、割り込んだ `ROLLBACK` でも破棄できたように見せない。
-    for (i, query) in ["ROLLBACK", "SELECT id FROM t LIMIT 1; ROLLBACK"]
-        .into_iter()
-        .enumerate()
-    {
+    let cases: [(&str, &[&str]); 2] = [
+        ("ROLLBACK", &["C:CREATE TABLE", "E:25P01", "Z:I"]),
+        (
+            "SELECT id FROM t LIMIT 1; ROLLBACK",
+            &["C:CREATE TABLE", "C:SELECT 0", "E:25P01", "Z:I"],
+        ),
+    ];
+    for (i, (query, want)) in cases.into_iter().enumerate() {
         let create = format!("CREATE TABLE kept{i} (id INTEGER)");
-        let got = unsynced_then_simple(&mut s, &create, query);
-        assert_eq!(got.first().map(String::as_str), Some("C:CREATE TABLE"));
-        assert_eq!(got[got.len() - 2..], ["E:25P01", "Z:I"], "{query}");
+        assert_eq!(
+            unsynced_then_simple(&mut s, &create, query),
+            want,
+            "{query}"
+        );
+        assert_eq!(
+            simple(&mut s, &format!("SELECT id FROM kept{i} LIMIT 1")),
+            ["C:SELECT 0", "Z:I"]
+        );
     }
     // 区間内の `SET` は戻る。同じメッセージの 2 回目の `ROLLBACK` でも戻ったまま。
     for query in ["ROLLBACK", "ROLLBACK; ROLLBACK"] {
@@ -374,10 +384,13 @@ fn simple_rollback_before_sync_follows_the_section() {
         assert_eq!(timeout(&mut s), initial, "{query}");
     }
     // 引き継ぎは直後の 1 通だけ。
-    unsynced_then_simple(
-        &mut s,
-        "CREATE TABLE kept9 (id INTEGER)",
-        "SELECT id FROM t LIMIT 1",
+    assert_eq!(
+        unsynced_then_simple(
+            &mut s,
+            "CREATE TABLE kept9 (id INTEGER)",
+            "SELECT id FROM t LIMIT 1",
+        ),
+        ["C:CREATE TABLE", "C:SELECT 0", "Z:I"]
     );
     assert_eq!(simple(&mut s, "ROLLBACK"), warned("ROLLBACK"));
 }
