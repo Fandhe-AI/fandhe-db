@@ -4444,7 +4444,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。方式は `sql-cursor-with-hold.md` D6 と「実装記録（#4504）」。
 - 変更: `SessionTransaction::close_cursor_by_id`（hold を問わない閉鎖）を新設。wire の `close_moved`・`Failed` の Tx の保持行の破棄・再開の失敗（`abandon_resumed_portal`）が使う。
 - テスト: `wire15_cursor_portal_binding.rs`（2 件）・`sql_cursor_with_hold_abandon.rs`・`cursor.rs`・`extended_query.rs` の単体。
-- 対象外: 簡易クエリ `close_moved_cursor` の同じ形、PG17 の実測（受け皿は #3339）。
+- 簡易クエリ側の同じ閉鎖は #4558 で対応した。対象外: PG17 の実測（受け皿は #4559）。
 
 ## Issue #4507: PL/pgSQL の本体と `DO` の中の `SET CONSTRAINTS` を受理（TABLE-21・TABLE-17・SQL-68・SQL-70 のポインタ。親 #3534）
 
@@ -4577,3 +4577,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
 - SCHEMA 配下を除き、消した（改名で空けた）名前の取り直しと `CREATE OR REPLACE VIEW` の置換の後の参照を受理する。改名の 3 形は意図的な拒否。
 - 記録先: `explicit-transaction.md`「#4335 の実装記録」。
+
+## Issue #4558: 簡易クエリで応答を届けられなかった取得のカーソルを hold を問わず閉じる（WIRE-27 のポインタ）
+
+- 依存の追加・更新・`unsafe`・公開 API・CI 構成の変更なし。方式は `sql-cursor-with-hold.md`「実装記録（#4558）」。
+- 変更: 簡易クエリも拡張クエリの `close_moved` を使う。エンコード失敗の注入はテストビルドだけ。
+- テスト: `simple_query.rs` の単体。
+- 対象外: 結合テストの残りと PG17 の実測（#4559）。
