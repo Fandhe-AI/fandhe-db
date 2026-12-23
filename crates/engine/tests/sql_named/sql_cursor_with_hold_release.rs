@@ -225,7 +225,7 @@ fn implicit_final_commit_failure_closes_only_the_moved_cursor() {
             .wire_code(),
         "23503"
     );
-    assert!(c.txn.close_abandoned_cursor(moved));
+    assert!(c.txn.close_cursor_by_id(moved));
     assert_eq!(c.code("FETCH 1 FROM h"), "34000");
     assert_eq!(c.fetch("FETCH 1 FROM g"), vec![1]);
 }
@@ -244,7 +244,7 @@ fn may_be_committed_close_request_closes_the_held_cursor() {
     assert_eq!(c.fetch("FETCH 1 FROM h"), vec![1]);
     let moved = c.txn.take_cursor_motion().expect("moved id");
     c.txn.commit_implicit(&mut c.session).expect("commit");
-    assert!(c.txn.close_abandoned_cursor(moved));
+    assert!(c.txn.close_cursor_by_id(moved));
     assert_eq!(c.code("FETCH 1 FROM h"), "34000");
     assert_eq!(c.fetch("FETCH 1 FROM g"), vec![1]);
 }

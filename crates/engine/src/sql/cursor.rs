@@ -1304,8 +1304,7 @@ impl CursorRegistry {
     /// 多層防御）→ (4) 位置の更新と行の切り出し。エラー文言は固定で名前・件数を含めない。
     ///
     /// 取得位置はエンジン実行の成功時点で進む（応答の送出確定を待たない）。応答を届けられなかった
-    /// 個体は、wire 側が `SessionTransaction::close_abandoned_cursor` で id を指定して閉じる
-    /// （`WITH HOLD` は held 登録簿にも効く。`WITHOUT HOLD` は Tx の失敗とともに消える）。
+    /// 個体は、wire 側が `SessionTransaction::close_cursor_by_id` で id を指定して閉じる（hold を問わない）。
     pub(crate) fn fetch(
         &mut self,
         name: &str,

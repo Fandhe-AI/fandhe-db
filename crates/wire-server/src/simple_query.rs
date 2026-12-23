@@ -42,7 +42,7 @@ use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 use engine::sql::SqlOutcome;
 
-use crate::extended_query::LoopSignal;
+use crate::extended_query::{close_moved, LoopSignal};
 use crate::result_encoder;
 use crate::wire_stream::WireStream;
 
@@ -688,7 +688,7 @@ fn run_statement_as<'e, S: WireStream>(
     // （書き込みゲートの permit は engine から戻った時点で解放済み）。確認が取れなければ、commit 済みの成功
     // 応答を `state=may_be_committed` のエラーへ差し替える。
     if crate::sync_commit_wait::await_sync_commit(engine, || false).is_err() {
-        close_moved_cursor(txn, moved);
+        close_moved(txn, moved);
         crate::sync_commit_wait::write_not_confirmed(stream)?;
         // commit が成功した暗黙トランザクションの最後の文は、セッションを巻き戻さない。
         return Ok(if role == StatementRole::ImplicitFinal && outcome.is_ok() {
@@ -712,12 +712,12 @@ fn run_statement_as<'e, S: WireStream>(
                 }
             }?;
             if status != StatementStatus::Completed {
-                close_moved_cursor(txn, moved);
+                close_moved(txn, moved);
             }
             Ok(status)
         }
         Err(e) => {
-            close_moved_cursor(txn, moved);
+            close_moved(txn, moved);
             // `engine::core::EngineCore::execute_sql_in_txn`／
             // `execute_parsed_in_txn` はエラー時に必ず `txn` の状態を確定させて
             // から返す（`Active` 中は `fail()` 済み・`Failed` 中の再エラーは
@@ -726,14 +726,6 @@ fn run_statement_as<'e, S: WireStream>(
             respond_sql_error(stream, &e)?;
             Ok(StatementStatus::Failed)
         }
-    }
-}
-
-/// 応答を届けられなかった（または暗黙 Tx の commit が失敗した）取得が動かした個体を id で閉じる。
-/// `WITHOUT HOLD`・不在の id は何もしない。
-fn close_moved_cursor(txn: &mut SessionTransaction<'_>, moved: Option<u64>) {
-    if let Some(id) = moved {
-        let _ = txn.close_abandoned_cursor(id);
     }
 }
 
@@ -2104,7 +2096,7 @@ mod tests {
         let moved = txn.take_cursor_motion();
         assert!(moved.is_some());
         txn.fail();
-        close_moved_cursor(&mut txn, moved);
+        close_moved(&mut txn, moved);
         engine
             .execute_sql_in_txn(&ctx, &mut session, &mut txn, "ROLLBACK TO s")
             .expect("rollback to");
@@ -2219,9 +2211,9 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
         let moved = txn.take_cursor_motion();
-        close_moved_cursor(&mut txn, moved);
+        close_moved(&mut txn, moved);
         send(&engine, &mut session, &mut txn, &declare);
-        close_moved_cursor(&mut txn, moved);
+        close_moved(&mut txn, moved);
         assert_eq!(
             send(&engine, &mut session, &mut txn, "FETCH 1 FROM h").ids,
             ["1"]
