@@ -63,14 +63,19 @@ fn check(label: &str, ddl: &[&str], cases: &[(&str, &str)]) {
             let mut s = session_for("alice");
             let mut t = core.new_session_transaction();
             let got = observe(&core, &mut s, &mut t, ddl, &sql, entry);
-            assert!(got.contains(&want), "{entry:?} {ddl:?} {sql}: {got}");
+            // `text: ` は払い出し順で値が変わる OID を除いた部分一致。他は応答の完全一致。
+            if want.starts_with("text: ") {
+                assert!(got.contains(&want), "{entry:?} {ddl:?} {sql}: {got}");
+            } else {
+                assert_eq!(got, want, "{entry:?} {ddl:?} {sql}");
+            }
         }
     }
 }
 
 const NAME_SE: &str = "text: \"se\"";
-const OID_TEXT_SE: &str = "Text(\"se\")";
-const OID_TEXT_NUMBER: &str = "Text(\"{oid}\")";
+const OID_TEXT_SE: &str = "rows [[Text(\"se\")]]";
+const OID_TEXT_NUMBER: &str = "rows [[Text(\"{oid}\")]]";
 
 #[test]
 fn created_schema_resolves_from_the_transaction() {
@@ -160,6 +165,35 @@ fn reshaping_schema_ddl_closes_later_statements_without_stale_names() {
                 ("SELECT 'se'::regnamespace", SCHEMA_TEXT),
                 ("SELECT 's9'::regnamespace", SCHEMA_TEXT),
                 ("SELECT {oid}::regnamespace::text", SCHEMA_TEXT),
+            ],
+        );
+    }
+}
+
+#[test]
+fn rollback_to_savepoint_reopens_the_reshaping_shapes() {
+    let shapes: [(&str, &[&str]); 3] = [
+        ("cascade", &["DROP SCHEMA s0 CASCADE"]),
+        (
+            "elements",
+            &["CREATE SCHEMA fresh CREATE TABLE q (id BIGINT PRIMARY KEY)"],
+        ),
+        ("recreate", &["DROP SCHEMA se", "CREATE SCHEMA se"]),
+    ];
+    for (label, ddl) in shapes {
+        let mut steps = vec!["SAVEPOINT a"];
+        steps.extend_from_slice(ddl);
+        steps.push("ROLLBACK TO SAVEPOINT a");
+        check(
+            &format!("ns-txn-undo-{label}"),
+            &steps,
+            &[
+                ("SELECT 'se'::regnamespace", NAME_SE),
+                ("SELECT {oid}::regnamespace::text", OID_TEXT_SE),
+                (
+                    "SELECT 'fresh'::regnamespace",
+                    "3F000|schema does not exist: fresh",
+                ),
             ],
         );
     }

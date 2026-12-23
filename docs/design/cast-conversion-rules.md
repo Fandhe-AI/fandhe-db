@@ -424,9 +424,9 @@ PostgreSQL 17 との照合は実機を使えなかったため、本書の「系
   | -- | -- | -- |
   | `pg_temp` の名前 | `0A000` | 対応しない（オーナー判断） |
   | 台帳に行の無い SCHEMA の名前（起動時の付与が見送られた DB など）。出力側は一致せず数になる | `0A000` | OID を推測しない |
-  | 明示 Tx で SCHEMA の改名・`CASCADE`・要素つき `CREATE SCHEMA`・消した名前の作り直しを積んだ後の文 | `0A000` | 文ゲートの固定文言。根拠は [explicit-transaction.md](explicit-transaction.md)「#4038 の実装記録」。古い名前を返さない。改名の結果は COMMIT の後に新しい名前で出る（オーナーの確認待ち） |
+  | 明示 Tx で SCHEMA の改名・`CASCADE`・要素つき `CREATE SCHEMA`・消した名前の作り直しを積んだ後の文 | `0A000` | 文ゲートの固定文言。根拠は [explicit-transaction.md](explicit-transaction.md) の記録（#4038 ほか）。古い名前を返さない。改名の結果は COMMIT の後に新しい名前で出る（オーナーの確認待ち） |
 
-  空の `CREATE SCHEMA`・空の `DROP SCHEMA` の後の文と、`ROLLBACK TO` で DDL を巻き戻した後の定数 SELECT は、その Tx の状態で解決する。
+  空の `CREATE SCHEMA`・空の `DROP SCHEMA` の後の文はその Tx の状態で解決する。上表の DDL も `ROLLBACK TO` で巻き戻した後の定数 SELECT は解決に戻る（同じ手順の後の DML が閉じたままなのは従来どおり）。
 - PostgreSQL 17 との差（`regnamespace`）:
   - USAGE の無い自テナントの SCHEMA は、名前が `3F000`・OID は数になる（PostgreSQL 17 は USAGE が無くても解決する）。可視集合の既存の規則に合わせた（オーナーの確認待ち）。
   - 引用なしの `CREATE SCHEMA App` は大文字を保つ。入力は PostgreSQL と同じく引用なしの名前を小文字に畳むので、`'"App"'` と指定する。
