@@ -227,11 +227,13 @@ fn resolve_function(tokens: &[Token], i: usize, name: &str, parens: &[Paren]) ->
         return None;
     }
     // CTE 名・別名の列名リスト。`CREATE FUNCTION .. AS <式>` の本体は呼び出し。
-    if (word_in(after(1), &["AS"])
-        && (matches!(after(2), Some(Token::Punct('(')))
-            || word_in(after(2), &["MATERIALIZED", "NOT"])))
-        || (word_in(prev, &["AS"]) && !is_create_function(tokens))
-    {
+    // CTE は `AS [[NOT] MATERIALIZED] (` まで見る（`materialized` という別名と区別する）。
+    let opens = |n: usize| matches!(after(n), Some(Token::Punct('(')));
+    let cte_head = word_in(after(1), &["AS"])
+        && (opens(2)
+            || (word_in(after(2), &["MATERIALIZED"]) && opens(3))
+            || (word_in(after(2), &["NOT"]) && word_in(after(3), &["MATERIALIZED"]) && opens(4)));
+    if cte_head || (word_in(prev, &["AS"]) && !is_create_function(tokens)) {
         return None;
     }
     if FUNCTIONS.contains(&lower.as_str()) {
@@ -368,6 +370,24 @@ mod tests {
     }
 
     #[test]
+    fn calls_aliased_materialized_or_not_become_bare() {
+        for tail in [
+            "materialized FROM t",
+            "not FROM t",
+            "materialized, 1 FROM t",
+        ] {
+            same(
+                &format!("SELECT pg_catalog.lower(a) AS {tail}"),
+                &format!("SELECT lower(a) AS {tail}"),
+            );
+        }
+        same(
+            "SELECT id, pg_catalog.count(*) AS materialized FROM t",
+            "SELECT id, count(*) AS materialized FROM t",
+        );
+    }
+
+    #[test]
     fn unknown_names_become_markers_that_round_trip() {
         for sql in [
             "SELECT pg_catalog.nosuch(1)",
@@ -418,6 +438,9 @@ mod tests {
             "ALTER FUNCTION pg_catalog.lower(text) OWNER TO a",
             "GRANT EXECUTE ON FUNCTION pg_catalog.lower(text) TO a",
             "WITH pg_catalog.lower(a) AS (SELECT 1) SELECT 1",
+            "WITH pg_catalog.lower(a) AS MATERIALIZED (SELECT 1) SELECT 1",
+            "WITH pg_catalog.lower(a) AS NOT MATERIALIZED (SELECT 1) SELECT 1",
+            "WITH c AS (SELECT 1), pg_catalog.lower(a) AS MATERIALIZED (SELECT 1) SELECT 1",
             "SELECT * FROM (SELECT 1) AS pg_catalog.lower(a)",
             "CREATE VIEW v AS SELECT * FROM (SELECT 1 AS a) AS pg_catalog.lower(a)",
             "SELECT pg_catalog.substring('abc' FROM 2)",
