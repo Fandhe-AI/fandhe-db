@@ -361,14 +361,28 @@ fn stored_definitions_keep_the_builtin_after_reopen() {
           name TEXT CHECK (pg_catalog.length(name) > 1), \
           def TEXT DEFAULT pg_catalog.upper('x'), \
           gen TEXT GENERATED ALWAYS AS (pg_catalog.lower(name)) STORED)");
-    w.ok("CREATE INDEX di ON d (pg_catalog.upper(name))");
+    // 索引式は一意にして、再読込後の式の値を重複の有無で観測する。
+    w.ok("CREATE UNIQUE INDEX di ON d ((pg_catalog.left(name, 1)))");
     w.ok(
         "CREATE FUNCTION up_case(x TEXT) RETURNS TEXT LANGUAGE sql AS $$ SELECT pg_catalog.upper(x) $$",
     );
     w.ok("CREATE FUNCTION low(x) AS pg_catalog.lower(x)");
-    w.ok("CREATE POLICY p ON t FOR SELECT USING (pg_catalog.length(name) > 0)");
+    // ポリシーは一部の行だけが通る条件にする（無視されれば 3 行、別の関数なら 0 行になる）。
+    w.ok("CREATE TABLE r (id BIGINT PRIMARY KEY, name TEXT)");
+    w.ok("INSERT INTO r (id, name) VALUES (1, 'Ab'), (2, 'cD'), (3, 'AB') USING OPERATION_ID 'r'");
+    w.ok("CREATE POLICY p ON r FOR SELECT USING (pg_catalog.initcap(name) = 'Ab')");
+    w.ok("ALTER TABLE r ENABLE ROW LEVEL SECURITY");
+    // 保存された式が、検索経路上の同名の関数へ移らないことも見る。
+    w.ok("CREATE SCHEMA s");
+    w.ok("CREATE FUNCTION s.initcap(x) AS 'Ab'");
 
     let mut w = w.reopen();
+    w.ok("SET search_path TO s, public");
+    let visible = w.ok("SELECT id FROM r ORDER BY id LIMIT 10");
+    assert!(
+        visible.contains("(1)") && !visible.contains("(2)") && visible.contains("(3)"),
+        "{visible}"
+    );
     w.ok("INSERT INTO d (id, name) VALUES (1, 'Ab') USING OPERATION_ID 'd1'");
     let row = w.ok("SELECT def, gen FROM d LIMIT 10");
     assert!(row.contains("\"X\"") && row.contains("\"ab\""), "{row}");
@@ -377,12 +391,20 @@ fn stored_definitions_keep_the_builtin_after_reopen() {
         w.code("INSERT INTO d (id, name) VALUES (2, 'a') USING OPERATION_ID 'd2'"),
         "23514"
     );
+    // 先頭 1 文字が同じ値は重複し、大小の違いと末尾の一致は重複しない。
+    assert_eq!(
+        w.code("INSERT INTO d (id, name) VALUES (3, 'Ac') USING OPERATION_ID 'd3'"),
+        "23505"
+    );
+    w.ok("INSERT INTO d (id, name) VALUES (4, 'ab') USING OPERATION_ID 'd4'");
+    w.ok("INSERT INTO d (id, name) VALUES (5, 'cb') USING OPERATION_ID 'd5'");
     let view = w.ok("SELECT l, m FROM v ORDER BY id LIMIT 10");
     assert!(view.contains("\"ab\"") && view.contains("\"cd\""), "{view}");
     let routine = w.ok("SELECT up_case('ab')");
     assert!(routine.contains("\"AB\""), "{routine}");
     let udf = w.ok("SELECT low(name) FROM t ORDER BY id LIMIT 10");
     assert!(udf.contains("\"ab\"") && udf.contains("\"cd\""), "{udf}");
+    w.ok("SET search_path TO public");
     w.ok("CREATE OR REPLACE VIEW v AS SELECT id, pg_catalog.lower(name) AS l, n::pg_catalog.int8 AS m FROM t");
     w.ok("SELECT l FROM v LIMIT 10");
 }
@@ -415,12 +437,13 @@ fn other_tenants_objects_do_not_change_responses() {
         }
     }
     // public の型名は DB 全体で 1 つ。
-    run_as(
+    let out = run_as(
         &shared.core,
         "bob",
         &mut session(),
         "CREATE TYPE mood AS ENUM ('a')",
     );
+    assert!(!out.contains("|"), "bob CREATE TYPE: {out}");
     let got: Vec<String> = probes.iter().map(|p| shared.run(p)).collect();
     assert_eq!(got, want);
 }
