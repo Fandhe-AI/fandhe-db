@@ -374,6 +374,13 @@ const FORMS: &[&Form] = &[
     &REPLACE_TO_UPDATABLE,
     &REPLACE_CHANGES_BASE,
     &DROP_THEN_REPLACE,
+    &JOIN_VIEW_TO_TABLE,
+    &JOIN_RENAMED_TABLE,
+    &JOIN_TABLE_TO_VIEW,
+    &JOIN_RENAMED_VIEW,
+    &JOIN_REPLACE_CHANGES_BASE,
+    &JOIN_REPLACE_ADDS_COLUMN,
+    &JOIN_DROP_THEN_REPLACE,
 ];
 
 #[test]
@@ -439,6 +446,258 @@ fn write_to_an_index_created_in_the_same_transaction_is_undefined_table() {
     assert!(observe(&SEQUENCE_TO_INDEX, stmt, false)
         .stmt
         .starts_with("42809"));
+}
+
+/// 結合して書く文の相手。`id` はどの形の行とも一致する値を持つ。
+const M: &str = "CREATE TABLE m (id INTEGER PRIMARY KEY, z INTEGER)";
+const M_ROWS: &str = "INSERT INTO m (id, z) VALUES (1, 100), (3, 300), (7, 700)";
+const PROBE_M: &str = "SELECT id, z FROM m ORDER BY id";
+
+/// 取り直した表 `n` を対象・ソースの両方に置く文。
+const TABLE_JOIN_STMTS: &[&str] = &[
+    "MERGE INTO n USING m ON n.id = m.id WHEN MATCHED THEN UPDATE SET y = m.z RETURNING n.id, n.y",
+    "MERGE INTO m USING n ON m.id = n.id WHEN MATCHED THEN UPDATE SET z = n.y RETURNING m.id, m.z",
+    "UPDATE n SET y = m.z FROM m WHERE n.id = m.id RETURNING n.id, n.y",
+    "UPDATE m SET z = n.y FROM n WHERE m.id = n.id RETURNING m.id, m.z",
+    "DELETE FROM n USING m WHERE n.id = m.id RETURNING n.id",
+    "DELETE FROM m USING n WHERE m.id = n.id RETURNING m.id",
+    "WITH d AS (UPDATE n SET y = 72 WHERE id >= 7 AND id <= 7 RETURNING id, y) SELECT id, y FROM d",
+    "WITH d AS (UPDATE m SET z = 1 WHERE id IN (SELECT id FROM n) RETURNING id, z) SELECT id, z FROM d",
+    "DECLARE c CURSOR FOR SELECT id, y FROM n ORDER BY id\nFETCH 5 FROM c",
+    "EXPLAIN (VERBOSE) SELECT id, y FROM n",
+];
+
+/// 取り直した・置換したビュー `n`（`id`・`x`）を対象・ソースの両方に置く文。
+const VIEW_JOIN_STMTS: &[&str] = &[
+    "MERGE INTO n USING m ON n.id = m.id WHEN MATCHED THEN UPDATE SET x = m.z",
+    "MERGE INTO m USING n ON m.id = n.id WHEN MATCHED THEN UPDATE SET z = n.x RETURNING m.id, m.z",
+    "UPDATE n SET x = m.z FROM m WHERE n.id = m.id",
+    "UPDATE m SET z = n.x FROM n WHERE m.id = n.id RETURNING m.id, m.z",
+    "DELETE FROM n USING m WHERE n.id = m.id",
+    "DELETE FROM m USING n WHERE m.id = n.id RETURNING m.id",
+    "WITH d AS (UPDATE n SET x = 72 WHERE id >= 1 AND id <= 9 RETURNING id, x) SELECT id, x FROM d",
+    "DECLARE c CURSOR FOR SELECT id, x FROM n ORDER BY id\nFETCH 5 FROM c",
+    "EXPLAIN (VERBOSE) SELECT id, x FROM n",
+];
+
+const JOIN_VIEW_TO_TABLE: Form = Form {
+    name: "join-view-to-table",
+    setup: &[
+        BASE,
+        BASE_ROW,
+        "CREATE VIEW n AS SELECT id, x FROM b",
+        M,
+        M_ROWS,
+    ],
+    stmts: TABLE_JOIN_STMTS,
+    probes: &[PROBE_N, PROBE_M],
+    ..VIEW_TO_TABLE
+};
+
+const JOIN_RENAMED_TABLE: Form = Form {
+    name: "join-renamed-then-table",
+    setup: &[
+        "CREATE TABLE n (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO n (id, x) VALUES (1, 5)",
+        M,
+        M_ROWS,
+    ],
+    stmts: TABLE_JOIN_STMTS,
+    probes: &[PROBE_N, PROBE_M, "SELECT id, x FROM u ORDER BY id"],
+    ..RENAMED_TABLE
+};
+
+const JOIN_TABLE_TO_VIEW: Form = Form {
+    name: "join-table-to-view",
+    setup: &[BASE, BASE_ROW, NEW_N, NEW_N_ROW, M, M_ROWS],
+    stmts: VIEW_JOIN_STMTS,
+    probes: &[PROBE_B, PROBE_M],
+    ..TABLE_TO_VIEW
+};
+
+const JOIN_RENAMED_VIEW: Form = Form {
+    name: "join-renamed-then-view",
+    setup: &[BASE, BASE_ROW, NEW_N, NEW_N_ROW, M, M_ROWS],
+    stmts: VIEW_JOIN_STMTS,
+    probes: &[PROBE_B, PROBE_M, "SELECT id, y FROM u ORDER BY id"],
+    ..RENAMED_VIEW
+};
+
+const JOIN_REPLACE_CHANGES_BASE: Form = Form {
+    name: "join-replace-changes-base",
+    setup: &[
+        BASE,
+        BASE_ROW,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO c (id, x) VALUES (3, 30)",
+        "CREATE VIEW n AS SELECT id, x FROM b",
+        M,
+        M_ROWS,
+    ],
+    stmts: VIEW_JOIN_STMTS,
+    probes: &[PROBE_B, "SELECT id, x FROM c ORDER BY id", PROBE_M],
+    ..REPLACE_CHANGES_BASE
+};
+
+const JOIN_REPLACE_ADDS_COLUMN: Form = Form {
+    name: "join-replace-adds-column",
+    setup: &[
+        BASE,
+        BASE_ROW,
+        "CREATE VIEW n AS SELECT id FROM b",
+        M,
+        M_ROWS,
+    ],
+    stmts: VIEW_JOIN_STMTS,
+    probes: &[PROBE_B, PROBE_M],
+    ..REPLACE_ADDS_COLUMN
+};
+
+const JOIN_DROP_THEN_REPLACE: Form = Form {
+    name: "join-drop-then-replace",
+    setup: &[
+        BASE,
+        BASE_ROW,
+        "CREATE VIEW n AS SELECT id FROM b",
+        M,
+        M_ROWS,
+    ],
+    stmts: VIEW_JOIN_STMTS,
+    probes: &[PROBE_B, PROBE_M],
+    ..DROP_THEN_REPLACE
+};
+
+/// 受理する 1 文の期待値（文の番号・応答に含む文字列・確定後の `probes` の先頭からの値）。
+type Accepted = (usize, &'static str, &'static [&'static str]);
+
+/// `m`（結合の相手）の初期値。
+const M_KEPT: &str = "1,100;3,300;7,700";
+
+const TABLE_ACCEPTED: &[Accepted] = &[
+    (0, "RETURNING Merge 1 [7,700]", &["7,700", M_KEPT]),
+    (1, "RETURNING Merge 1 [7,70]", &["7,70", "1,100;3,300;7,70"]),
+    (2, "RETURNING Update 1 [7,700]", &["7,700", M_KEPT]),
+    (
+        3,
+        "RETURNING Update 1 [7,70]",
+        &["7,70", "1,100;3,300;7,70"],
+    ),
+    (4, "RETURNING Delete 1 [7]", &["", M_KEPT]),
+    (5, "RETURNING Delete 1 [7]", &["7,70", "1,100;3,300"]),
+    (6, "ROWS [7,72]", &["7,72", M_KEPT]),
+    (7, "ROWS [7,1]", &["7,70", "1,100;3,300;7,1"]),
+    (8, "SignedInteger(7), SignedInteger(70)", &["7,70", M_KEPT]),
+    (9, "output: id, y", &["7,70", M_KEPT]),
+];
+
+/// `b` の行 (1,5) を読むビュー。
+const VIEW_OF_B_ACCEPTED: &[Accepted] = &[
+    (0, "rows_affected: 1", &["1,100", M_KEPT]),
+    (1, "RETURNING Merge 1 [1,5]", &["1,5", "1,5;3,300;7,700"]),
+    (3, "RETURNING Update 1 [1,5]", &["1,5", "1,5;3,300;7,700"]),
+    (5, "RETURNING Delete 1 [1]", &["1,5", "3,300;7,700"]),
+    (7, "SignedInteger(1), SignedInteger(5)", &["1,5", M_KEPT]),
+    (8, "output: id, x", &["1,5", M_KEPT]),
+];
+
+/// 元を `c` の行 (3,30) へ置換したビュー（`probes` は `b`・`c`・`m` の順）。
+const VIEW_OF_C_ACCEPTED: &[Accepted] = &[
+    (0, "rows_affected: 1", &["1,5", "3,300", M_KEPT]),
+    (
+        1,
+        "RETURNING Merge 1 [3,30]",
+        &["1,5", "3,30", "1,100;3,30;7,700"],
+    ),
+    (
+        3,
+        "RETURNING Update 1 [3,30]",
+        &["1,5", "3,30", "1,100;3,30;7,700"],
+    ),
+    (5, "RETURNING Delete 1 [3]", &["1,5", "3,30", "1,100;7,700"]),
+    (
+        7,
+        "SignedInteger(3), SignedInteger(30)",
+        &["1,5", "3,30", M_KEPT],
+    ),
+    (8, "output: id, x", &["1,5", "3,30", M_KEPT]),
+];
+
+/// 結合・CTE・カーソル・`EXPLAIN (VERBOSE)` は、オラクルと同じく拒否になっても一致してしまうため、受理と値を固定する。
+#[test]
+fn join_follow_ups_are_accepted_with_the_new_definition() {
+    let groups: [(&[&Form], &[Accepted]); 3] = [
+        (&[&JOIN_VIEW_TO_TABLE, &JOIN_RENAMED_TABLE], TABLE_ACCEPTED),
+        (
+            &[
+                &JOIN_TABLE_TO_VIEW,
+                &JOIN_RENAMED_VIEW,
+                &JOIN_REPLACE_ADDS_COLUMN,
+                &JOIN_DROP_THEN_REPLACE,
+            ],
+            VIEW_OF_B_ACCEPTED,
+        ),
+        (&[&JOIN_REPLACE_CHANGES_BASE], VIEW_OF_C_ACCEPTED),
+    ];
+    for (forms, cases) in groups {
+        for form in forms {
+            for (index, shown, after) in cases {
+                let stmt = form.stmts[*index];
+                let got = observe(form, stmt, true);
+                let label = format!("{}: {stmt}: {got:?}", form.name);
+                assert!(got.stmt.contains(shown), "{label}");
+                assert_eq!(got.after.len(), form.probes.len(), "{label}");
+                assert_eq!(&got.after[..after.len()], *after, "{label}");
+            }
+        }
+    }
+    // 改名した旧い表は、取り直した名前への書き込みで変わらない。
+    let got = observe(&JOIN_RENAMED_TABLE, JOIN_RENAMED_TABLE.stmts[0], true);
+    assert_eq!(got.after.last().map(String::as_str), Some("1,5"));
+}
+
+/// ビューを対象にする `UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE は、DDL の有無によらず拒否する。
+// tracked: #3534
+#[test]
+fn view_target_join_writes_and_cte_stay_0a000_like_autocommit() {
+    for form in [
+        &JOIN_TABLE_TO_VIEW,
+        &JOIN_RENAMED_VIEW,
+        &JOIN_REPLACE_CHANGES_BASE,
+        &JOIN_REPLACE_ADDS_COLUMN,
+        &JOIN_DROP_THEN_REPLACE,
+    ] {
+        for (index, message) in [
+            (2, "does not support a view as the target"),
+            (4, "does not support a view as the target"),
+            (6, "a data-modifying CTE cannot target a view yet"),
+        ] {
+            let stmt = form.stmts[index];
+            for stacked in [false, true] {
+                let got = observe(form, stmt, stacked).stmt;
+                assert!(got.starts_with("0A000") && got.contains(message), "{got}");
+            }
+        }
+    }
+}
+
+/// 述語の部分クエリがビューを読む書き込みは、DDL 済みの Tx では受理しない（確定させた世界は受理）。取り直しに
+/// 限らず、同じ Tx で新しく作ったビューは `42P01`、確定済みのビューと置換したビューは `0A000` になる。
+// tracked: #3533
+#[test]
+fn view_subquery_in_a_write_predicate_stays_closed_after_ddl() {
+    let stmt = "WITH d AS (UPDATE m SET z = 1 WHERE id IN (SELECT id FROM n) RETURNING id, z) SELECT id, z FROM d";
+    for (form, code) in [
+        (&JOIN_TABLE_TO_VIEW, "42P01"),
+        (&JOIN_RENAMED_VIEW, "42P01"),
+        (&JOIN_REPLACE_CHANGES_BASE, "0A000"),
+        (&JOIN_REPLACE_ADDS_COLUMN, "0A000"),
+        (&JOIN_DROP_THEN_REPLACE, "0A000"),
+    ] {
+        let got = observe(form, stmt, true).stmt;
+        assert!(got.starts_with(code), "{}: {got}", form.name);
+        let want = observe(form, stmt, false).stmt;
+        assert!(want.starts_with("ROWS ["), "{}: {want}", form.name);
+    }
 }
 
 /// SCHEMA 配下の改名・`SET SCHEMA` と、同じ Tx の public の名前の取り直し。

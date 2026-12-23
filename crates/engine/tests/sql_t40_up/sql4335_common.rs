@@ -23,7 +23,7 @@ pub(crate) struct Seen {
     pub(crate) after: Vec<String>,
 }
 
-/// `form` の世界で `stmt` を 1 回流して `COMMIT`（失敗した文は `ROLLBACK`）する。`stacked` なら DDL を同じ Tx に
+/// `form` の世界で `stmt`（改行区切りなら順に）を流して `COMMIT`（失敗した文は `ROLLBACK`）する。`stacked` なら DDL を同じ Tx に
 /// 積み、偽なら先に autocommit で確定させる。失敗した文の世界は DDL の確定有無が違うため状態を読まない。
 pub(crate) fn observe(form: &Form, stmt: &str, stacked: bool) -> Seen {
     let (core, _g) = new_core(&format!("sql4335-{}-{stacked}", form.name));
@@ -45,7 +45,16 @@ pub(crate) fn observe(form: &Form, stmt: &str, stacked: bool) -> Seen {
             }
         }
     }
-    let shown = mask_timing(brief(&tx(&core, "alice", &mut s, &mut t, stmt)));
+    // 改行区切りの文は同じ Tx で順に流し（`DECLARE` と `FETCH`）、最初の失敗で止める。
+    let mut shown = Vec::new();
+    for q in stmt.lines() {
+        let r = tx(&core, "alice", &mut s, &mut t, q);
+        shown.push(mask_timing(brief(&r)));
+        if r.is_err() {
+            break;
+        }
+    }
+    let shown = shown.join(" | ");
     let after = if t.status() == TransactionStatus::InTransaction {
         tx(&core, "alice", &mut s, &mut t, "COMMIT").expect("commit");
         form.probes
