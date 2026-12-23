@@ -135,6 +135,7 @@ fn operator_syntax_matches_bare_operators() {
     assert_eq!(ids(&core, "s OPERATOR(\"pg_catalog\".~) '^abc$'"), vec![1]);
 }
 
+// tracked: #3562
 #[test]
 fn psql_pattern_shape_is_accepted() {
     let (core, _g) = setup("sql4527-shape");
@@ -149,6 +150,8 @@ fn psql_pattern_shape_is_accepted() {
     ] {
         assert_eq!(ids(&core, &where_clause), vec![1], "{where_clause}");
     }
+    let aliased = format!("SELECT c.id FROM t AS c WHERE c.s {suffix} LIMIT 100");
+    assert_eq!(id_list(ok(&core, &aliased)), vec![1]);
     // JOIN を含む文の WHERE は、素の `~` と同じ応答になる。
     let joined = |predicate: &str| {
         format!("SELECT a.id FROM t AS a JOIN t AS b ON a.id = b.id WHERE {predicate} LIMIT 100")
@@ -217,6 +220,19 @@ fn unsupported_operator_forms_use_fixed_message() {
         messages.insert(message);
     }
     assert_eq!(messages.len(), 1, "{messages:?}");
+    // 拡張クエリの Parse と PL/pgSQL 本体の埋め込み SQL も同じ応答。
+    let predicate = "s OPERATOR(zz_secret.~)";
+    let parsed = core
+        .parse_sql_prepared(&format!("SELECT id FROM t WHERE {predicate} $1 LIMIT 5"))
+        .expect_err("rejected at parse");
+    assert_eq!(parsed.wire_code(), "0A000");
+    assert!(messages.contains(&parsed.to_string()), "{parsed}");
+    let body = error(
+        &core,
+        &format!("DO $$ BEGIN DELETE FROM t WHERE {predicate} 'a'; END $$"),
+    );
+    assert_eq!(body.0, "0A000");
+    assert!(messages.contains(&body.1), "{body:?}");
 }
 
 /// 受理しない修飾の応答は、同名の SCHEMA が在るかに依らない（存在の手がかりにしない）。
@@ -389,5 +405,40 @@ fn dml_replay_compares_collation() {
     assert_eq!(code(&core, &update("s ~ 'a' COLLATE \"default\"")), "23505");
     for changed in ["s ~ 'a'", "s ~ 'a' COLLATE \"C\""] {
         assert_eq!(code(&core, &update(changed)), "22023", "{changed}");
+    }
+}
+
+/// 本文の明示照合は、表やマテリアライズドビューの列の定義へ持ち込まれない（再起動後も開ける）。
+#[test]
+fn default_collation_is_never_stored_from_query_bodies() {
+    let path = unique_db_path("sql4527-ctas");
+    let _guard = CleanupGuard(path.clone());
+    let mut created = Vec::new();
+    {
+        let core = open(&path);
+        ok(&core, "CREATE TABLE t (id BIGINT PRIMARY KEY, s TEXT)");
+        for (i, head) in ["CREATE TABLE", "CREATE MATERIALIZED VIEW"]
+            .iter()
+            .enumerate()
+        {
+            let mut run = |name: String, collation: &str| {
+                let sql = format!("{head} {name} AS SELECT s COLLATE {collation} AS c FROM t");
+                let result = exec(&core, "alice", &sql).map(|_| ());
+                if result.is_ok() {
+                    created.push(name);
+                }
+                result.map_err(|e| e.wire_code())
+            };
+            let explicit_default = run(format!("d{i}"), "pg_catalog.default");
+            assert_eq!(explicit_default, run(format!("c{i}"), "\"C\""), "{head}");
+        }
+    }
+    let storage = Storage::open(&path).expect("reopen");
+    for name in created {
+        let schema = storage.get_table_schema(&name).expect("schema");
+        assert!(
+            schema.columns.iter().all(|c| c.collation.is_none()),
+            "{name}"
+        );
     }
 }
