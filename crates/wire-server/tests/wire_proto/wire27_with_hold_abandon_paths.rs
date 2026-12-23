@@ -83,14 +83,28 @@ fn setup_deferred_fk(world: &World) {
     assert!(Conn::open(world, 0).ok(select).rows.is_empty());
 }
 
-fn violating_child() -> String {
+/// どのテナントにも無い親の id。
+const ABSENT_PARENT: &str = "888777";
+
+fn child_of(parent: &str, id: u64) -> String {
     format!(
-        "INSERT INTO child_t (id, parent_id) VALUES (1, {FOREIGN_PARENT}) USING OPERATION_ID 'child-1'"
+        "INSERT INTO child_t (id, parent_id) VALUES ({id}, {parent}) USING OPERATION_ID 'child-{id}'"
     )
 }
 
-/// `23503` の本文に他テナントの親の値・存在が出ず、子行が残らないこと。
+fn violating_child() -> String {
+    child_of(FOREIGN_PARENT, 1)
+}
+
+/// `23503` が不在の親を指した場合と同じ内容で、他テナントの親の値が出ず、子行が残らないこと。
 fn assert_fk_rejected(conn: &mut Conn, errors: &[Vec<(u8, String)>]) {
+    conn.ok("BEGIN");
+    conn.ok(&child_of(ABSENT_PARENT, 2));
+    let absent = conn.err("COMMIT", "23503");
+    assert_eq!(
+        errors, absent.errors,
+        "existence of the foreign parent leaks"
+    );
     for (_, value) in errors.iter().flatten() {
         assert!(!value.contains(FOREIGN_PARENT), "{value}");
     }

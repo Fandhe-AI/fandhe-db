@@ -65,3 +65,5 @@ Q ROLLBACK
 Q CLOSE ALL
 @fandhe
 Q CLOSE ALL
+# --- (5) CLOSE ALL のタグ
+Q CLOSE ALL

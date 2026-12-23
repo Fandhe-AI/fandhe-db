@@ -166,7 +166,7 @@ D4 と D7 は Tx 登録簿の個体を再検査しない側に揃える）。状
   | ---------- | ---------------------- |
   | （共通） | 先行するメッセージがエラーになった場合、Sync までの後続は読み捨てる。portal の後始末は Sync などの別経路で行う（D6）。`08P01` はメッセージ層の検査で、この表の SQLSTATE ではない |
   | Parse・Bind | `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）・空文字列以外は、構造検証の後、解析・個体の照会より前に行 1・2 |
-  | Describe(Portal) | 持ち越したカーソルの `FETCH` の portal（Bind 時に held 登録簿の個体を記録したもの）は `25P02` で拒否する。再検査・照会をせず、個体を閉じず、列情報を返さない。期限切れの未通知の `54000` は消費せず `25P02` 固定にする（Describe の副作用なしの契約を保つ）。それ以外の portal（Tx 登録簿の個体・`FETCH` 以外）は従来どおり受理する |
+  | Describe(Portal) | 持ち越したカーソルの `FETCH` の portal（Bind 時に held 登録簿の個体を記録したもの）は `25P02` で拒否する。再検査・照会をせず、個体を閉じず、列情報を返さない。期限切れの未通知の `54000` は消費せず `25P02` 固定にする（Describe の副作用なしの契約を保つ）。それ以外の portal（Tx 登録簿の個体・`FETCH` 以外）は従来どおり受理する。Sync を越えた名前付き portal は、この応答より前に破棄されて `08P01` になる（「PG17 との差」） |
   | Describe(Statement) | `FETCH` の文は `25P02` で拒否する（オーナーの決定、2026-12-22。下の「決定（Describe(Statement)）」）。登録簿を引かず、指す個体に依らない。再検査・照会をせず、`54000` は消費しない |
   | Execute | 未実行の `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）の portal と空 portal 以外は行 1・2 で、portal を `Failed` にする。保持行を捨てる `Suspended` の portal だけは、束縛した個体も閉じる（後始末） |
   | Close・Sync・Flush | 受理する。破棄に伴う閉鎖は D6 に従う |
@@ -774,7 +774,7 @@ Q2（保持時間・プロセス全体の常駐量の上限）の再判断の材
 | 一時表を含む `DECLARE ... WITH HOLD` | `0A000` | 現行の一時表を含む `DECLARE` の拒否のまま（D4） |
 | `Failed` の中の持ち越しカーソルへの文 | `25P02` | 既存の parse 前判定。期限切れを未通知の最初の文は `54000`（行 1） |
 | 文数・持続時間の上限（Tx の中の文） | `54000` | 復帰できない `Failed`。行 4（D2） |
-| 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02` | 閉じない。再検査・照会をしない（D2・D7） |
+| 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02` | 閉じない。再検査・照会をしない（D2・D7）。Sync を越えた名前付き portal は `08P01`（「PG17 との差」） |
 | 失敗済みの Tx の Describe(Statement)（`FETCH`） | `25P02` | 登録簿を引かない。再検査・照会をしない（D2。オーナーの決定、2026-12-22） |
 | `COMMIT` の直後で Sync の前の `FETCH`／`MOVE` | `34000` | 保持行を残した中断 portal の個体は D6 で閉じた後の不在（D2） |
 | `WITHOUT HOLD` の Tx 外の `DECLARE` | `25P01` | 変更なし |
@@ -977,7 +977,7 @@ Q2（保持時間・プロセス全体の常駐量の上限）の再判断の材
 | `Failed` の中の `COMMIT` | **差**（実測）。タグは `ROLLBACK`、状態は `I` で、その Tx の `WITH HOLD` は破棄される（以後 `34000`） | `25P02` を返して `Failed` のまま。`ROLLBACK TO` で復帰すれば持ち越せる | 既存の Tx の状態機械（[explicit-transaction.md](explicit-transaction.md)）の契約を維持した結果の差 |
 | 持ち越したカーソルの `FETCH` が失敗した後（後退走査の `55000`。Tx の外・中・savepoint） | **差**（実測）。そのカーソルは以後 `55000`。`ROLLBACK TO` で復帰しても使えず、その `FETCH` の失敗で Tx は再び abort する | 位置を保って使い続けられる。再検査の `42501`／`55000` と、応答を届けられない場合は閉じる | 既存の契約に揃える（D6） |
 | 実行時エラー（0 除算）になる行を含むカーソル | 宣言は成功し、`FETCH` が `22012`。`ROLLBACK TO` の後は `55000` | `DECLARE` が `22012`（行を宣言時に確定するため、カーソルは作られない） | 意図した差（D2 の実体化の時点） |
-| 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02`（実測。Sync を越えた名前付き portal） | 同じ Sync サイクルの portal は `25P02`（一致。`wire27_with_hold_portal_binding.rs`）。**差**: Sync を越えた名前付き portal は、失敗状態で受けた次のメッセージの先頭で破棄されるため `08P01`（portal が無い） | 行も列情報も返さない（fail-closed）。`25P02` に揃えるかは未決 |
+| 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02`（実測。Sync を越えた名前付き portal） | 同じ Sync サイクルの portal は `25P02`（一致。`wire27_with_hold_portal_binding.rs`）。**差**: Sync を越えた名前付き portal は、失敗状態で受けた次のメッセージの先頭で破棄されるため `08P01`（portal が無い） | 行も列情報も返さない（fail-closed）。`25P02` に揃えるかはオーナーの判断事項（#4559 で報告） |
 | 失敗済みの Tx の Describe(Statement)（`FETCH`） | `25P02`（実測） | `25P02`（D2。指す個体に依らない） | PG17 と一致 |
 | savepoint より前に作った `FETCH` portal を、失敗 → `ROLLBACK TO` の後に再開（Sync を越えた名前付き portal） | 残りの行を返し、以後の `FETCH` も続く（`WITH HOLD`・`WITHOUT HOLD` とも） | **差**: 失敗の後の次のメッセージで portal を破棄して個体を閉じる。再開は `08P01` | 位置だけが進んだ個体で行を飛ばさない（Issue #4504） |
 | 上限を過ぎた Tx の最初の文 | — | `54000`（1 回だけ。D2 の行 1） | 本 DB 固有の既存契約 |
@@ -1273,7 +1273,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
   - `wire_proto/wire27_with_hold_abandon_paths.rs`: 名前付き portal を中断した後の `may_be_committed` と遅延 FK の `23503`、`Failed` の 3 経路（Execute・Sync・`ROLLBACK`）と savepoint、複数文の暗黙 Tx の commit 失敗と差し替え、行 8
   - `sql_named/sql_cursor_with_hold_pre_revision.rs`: 定義の版の表を持たない DB での定義の再検査。コミット境界の許可リストの検査は `crates/engine/src` だけを走査するため、この試験の追加で項目は増えない
   - 3 テナントの fixture は `tests/common/with_hold_world.rs`。受信した全バイトに他テナントの非 public の印とテナント名が無いことを確かめる
-- 照合環境: `postgres:17.11`（`sha256:ff87138949ad`）。シナリオは `scripts/pg17_compare/with_hold/`
+- 照合環境: `postgres:17.11`（`sha256:ff87138949ad`）。wire-server の製品コードは `a6780a3b2` と同じ。シナリオは `scripts/pg17_compare/with_hold/`
 - wire から作れない形と理由
   - 簡易クエリの応答のエンコード失敗: 正しい入力から起こせない（`simple_query.rs` の単体で固定）
   - 再開の送出ループの失敗: 多層防御の経路で届かない（単体で固定）
