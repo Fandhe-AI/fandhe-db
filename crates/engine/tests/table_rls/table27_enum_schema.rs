@@ -854,7 +854,7 @@ fn column_types_do_not_cross_tenants() {
 
 /// キャストの型名は public の型と同じ解決規則を通る（解決後は public と同じ静的な `42704`。
 /// ENUM ⇄ 文字列の変換そのものは対象外。`docs/design/cast-conversion-rules.md`）。
-// intentional: docs/design/schema-tenant-namespace.md
+// intentional: docs/design/schema-tenant-namespace.md, docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn cast_type_names_resolve_like_public() {
     let (core, _g) = new_core("t27-enum-cast");

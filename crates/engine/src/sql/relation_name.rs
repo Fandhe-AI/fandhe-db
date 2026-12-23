@@ -1583,7 +1583,7 @@ mod tests {
     /// Issue #3288・#3289: `CREATE TYPE`・`DROP TYPE [IF EXISTS]` の型名と、列型・キャスト・`ALTER TABLE` の型名位置が
     /// 解決される。`public.` は裸の名前、テナントの SCHEMA は内部キー、不在は `3F000`、組み込み SCHEMA・
     /// `pg_temp` は `0A000`。型名位置ではない修飾名（列修飾・関数名）は解決しない。
-    // intentional: docs/design/schema-tenant-namespace.md
+    // intentional: docs/design/schema-tenant-namespace.md, docs/design/system-catalog-tenant-boundary.md
     #[test]
     fn type_names_are_resolved_in_type_name_positions() {
         same(

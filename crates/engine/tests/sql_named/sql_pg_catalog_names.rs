@@ -105,7 +105,13 @@ impl World {
 
     /// 修飾形の応答（列名・行・エラー）が未修飾と一致し、成功する。
     fn same(&mut self, qualified: &str) {
-        let plain = qualified.replace("pg_catalog.", "");
+        // 修飾子は大文字小文字を問わず取り除く（同じ文どうしの比較にしない）。
+        const QUALIFIER: &str = "pg_catalog.";
+        let mut plain = qualified.to_string();
+        while let Some(at) = plain.to_ascii_lowercase().find(QUALIFIER) {
+            plain.replace_range(at..at + QUALIFIER.len(), "");
+        }
+        assert_ne!(plain, qualified);
         let want = self.ok(&plain);
         assert_eq!(self.ok(qualified), want, "{qualified}");
     }
@@ -129,6 +135,8 @@ fn qualified_builtin_functions_match_unqualified() {
         "SELECT pg_catalog.lower(name), pg_catalog.count(*) FROM t GROUP BY pg_catalog.lower(name) LIMIT 10",
         "SELECT pg_catalog.count(DISTINCT n), pg_catalog.sum(n) FILTER (WHERE id > 1) FROM t",
         "SELECT pg_catalog.row_number() OVER (ORDER BY id) FROM t LIMIT 10",
+        "SELECT pg_catalog.lower(name) AS materialized FROM t ORDER BY id LIMIT 1",
+        "SELECT pg_catalog.count(*) AS materialized FROM t",
     ] {
         w.same(sql);
     }
@@ -178,7 +186,7 @@ fn unknown_qualified_names_are_undefined_even_with_same_named_objects() {
     w.ok("CREATE SCHEMA s");
     w.ok("CREATE TYPE s.color AS ENUM ('a')");
     w.ok("SET search_path TO s, public");
-    // intentional: docs/design/schema-tenant-namespace.md
+    // intentional: docs/design/system-catalog-tenant-boundary.md
     for sql in [
         "SELECT pg_catalog.nosuch(1)",
         "SELECT pg_catalog.nosuch(1) FROM t LIMIT 1",
@@ -192,7 +200,7 @@ fn unknown_qualified_names_are_undefined_even_with_same_named_objects() {
     ] {
         assert_eq!(w.code(sql), "42883", "{sql}");
     }
-    // intentional: docs/design/schema-tenant-namespace.md
+    // intentional: docs/design/system-catalog-tenant-boundary.md
     for sql in [
         "SELECT 'a'::pg_catalog.mood",
         "SELECT CAST('a' AS pg_catalog.color)",
@@ -209,6 +217,7 @@ fn unknown_qualified_names_are_undefined_even_with_same_named_objects() {
 }
 
 /// SCHEMA 配下の同名の関数と、ウィンドウ関数と同名の UDF は、修飾形から呼ばれない。
+// intentional: docs/design/schema-tenant-namespace.md
 #[test]
 fn same_named_functions_do_not_capture_qualified_builtins() {
     let mut w = World::new("pgc-hijack");
@@ -216,7 +225,8 @@ fn same_named_functions_do_not_capture_qualified_builtins() {
     w.ok("CREATE FUNCTION s.lower(x) AS 'hijacked'");
     w.ok("CREATE FUNCTION row_number() AS 7");
     w.ok("SET search_path TO s, public");
-    w.run("CREATE FUNCTION upper(x) AS 'hijacked'");
+    // 作成先が SCHEMA でも、未修飾の組み込みと同名の関数は登録できない。
+    assert_eq!(w.code("CREATE FUNCTION upper(x) AS 'hijacked'"), "42723");
     for (sql, want) in [
         ("SELECT pg_catalog.lower('A')", "Text(\"a\")"),
         ("SELECT pg_catalog.upper('a')", "Text(\"A\")"),
@@ -241,7 +251,7 @@ fn listed_builtins_cannot_be_redefined() {
     }
 }
 
-// intentional: docs/design/schema-tenant-namespace.md
+// intentional: docs/design/schema-tenant-namespace.md, docs/design/system-catalog-tenant-boundary.md
 // tracked: #4532, #4533
 #[test]
 fn other_qualified_positions_stay_rejected() {
@@ -267,10 +277,9 @@ fn other_qualified_positions_stay_rejected() {
     ] {
         assert_eq!(w.code(sql), "42601", "{sql}");
     }
-    let got = w.run("SELECT * FROM pg_catalog.generate_series(1, 3) LIMIT 3");
-    assert!(
-        got.starts_with("0A000|") || got.starts_with("42601|"),
-        "{got}"
+    assert_eq!(
+        w.code("SELECT * FROM pg_catalog.generate_series(1, 3) LIMIT 3"),
+        "0A000"
     );
 }
 
@@ -343,7 +352,7 @@ fn stored_definitions_keep_the_builtin_after_reopen() {
     w.ok("INSERT INTO d (id, name) VALUES (1, 'Ab') USING OPERATION_ID 'd1'");
     let row = w.ok("SELECT def, gen FROM d LIMIT 10");
     assert!(row.contains("\"X\"") && row.contains("\"ab\""), "{row}");
-    // intentional: docs/design/schema-tenant-namespace.md
+    // intentional: docs/design/system-catalog-tenant-boundary.md
     assert_eq!(
         w.code("INSERT INTO d (id, name) VALUES (2, 'a') USING OPERATION_ID 'd2'"),
         "23514"
