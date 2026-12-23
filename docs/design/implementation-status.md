@@ -4568,6 +4568,6 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
 - 変更: `sql/pg_catalog_name.rs`（字句解析の出口で正規化）、`ddl_column_type::parse_base_type_name`（不在の型は `42704`）。
-- 組み込みに無い修飾名の応答は `42601`・`0A000` から `42883`・`42704` に変わる。
+- 組み込みに無い修飾名は、型は `42704`、関数は式の束縛器まで届く位置で `42883`（位置ごとの応答は下の詳細の表）。
 - テスト: `sql_pg_catalog_names.rs`・`wire_pg_catalog_names.rs`。照合は `scripts/pg17_compare/pg_catalog_names/`。
 - 詳細・PG17 との差・棚卸しの再確認: `system-catalog-tenant-boundary.md`「P1 の実装（#4526）」。
