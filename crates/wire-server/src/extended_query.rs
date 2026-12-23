@@ -3028,6 +3028,13 @@ fn execute_portal<'e, S: WireStream>(
         // 暗黙 Tx（writer 保持）を始める。権限ゲートの読み取りが Tx の開始後の状態を見るよう、ゲートより前に行う。
         // Tx が無い文（読み取り・自動コミットでしか受理されない文・SKIP LOCKED で取れなかった文）は単独で実行する。
         if txn.status() == engine::sql::transaction::TransactionStatus::Idle {
+            // 失われた区間 Tx への `COMMIT`／`ROLLBACK` を成功に見せないため、実行の前に生存を検査する。
+            if let Some(err) = state.check_section_alive(session, txn) {
+                if let Some(portal) = state.portals.get_mut(portal_name) {
+                    set_state(portal, PortalState::Failed, &mut *txn);
+                }
+                return Err(err);
+            }
             let section = state.section.get_or_insert_with(|| SyncSection {
                 session_snapshot: session.clone(),
                 tx_started: false,
@@ -5502,6 +5509,58 @@ mod tests {
             out.is_empty(),
             "no rows may be written after a failed resume"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 開始済みの区間 Tx が失われていれば、`COMMIT`／`ROLLBACK` は成功にならない（Issue #4540）。
+    #[test]
+    fn lost_section_tx_is_not_reported_as_success_by_commit_or_rollback() {
+        use engine::kernel::CpuScalarProvider;
+        use engine::storage::Storage;
+        let path = std::env::temp_dir().join(format!(
+            "section-lost-{}-{:?}.redb",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let storage = Storage::open(&path).expect("open storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        for sql in ["COMMIT", "ROLLBACK"] {
+            let mut session = engine::sql::mode::SessionState::default();
+            let mut txn = engine::sql::transaction::SessionTransaction::new(
+                engine::sql::transaction::TransactionLimits::default(),
+            );
+            let mut state = ExtendedQueryState::new();
+            state.section = Some(SyncSection {
+                session_snapshot: session.clone(),
+                tx_started: true,
+            });
+            let mut portal = portal_with_bound_bytes(0);
+            portal.body = PortalBody::Parsed(Box::new(core.parse_sql(sql).expect("parse")));
+            portal.state = PortalState::Ready;
+            let mut sink = Recorder::default();
+            state
+                .portals
+                .insert("p".to_string(), portal, &mut sink)
+                .map_err(|_| ())
+                .expect("insert");
+            let mut out: Vec<u8> = Vec::new();
+            let got = execute_portal(
+                &mut VecStream(&mut out),
+                &core,
+                &test_ctx(),
+                &mut session,
+                &mut txn,
+                &mut state,
+                "p",
+                0,
+            );
+            assert!(
+                matches!(got, Err(HandlerError::Internal(_))),
+                "{sql}: a lost section must be reported as an internal error"
+            );
+            assert!(state.section.is_none(), "{sql}");
+            assert!(out.is_empty(), "{sql}");
+        }
         let _ = std::fs::remove_file(&path);
     }
 
