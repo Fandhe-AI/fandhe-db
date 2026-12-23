@@ -14,7 +14,11 @@ Q SELECT 'bit varying'::regtype::text
 Q SELECT 'int4'::regtype ORDER BY 1
 Q SELECT 'int4'::regtype UNION SELECT 'text'::regtype
 Q SELECT 'public'::regnamespace
-Q CREATE SCHEMA rgs
-Q SELECT 'rgs'::regnamespace
 Q CREATE TYPE rgmood AS ENUM ('a')
 Q SELECT 'rgmood'::regtype
+# Tx 内の SCHEMA の改名の後の参照（PG17 は新名で解決。本実装は文ゲートの 0A000）。
+Q CREATE SCHEMA rgrn
+Q BEGIN
+Q ALTER SCHEMA rgrn RENAME TO rgrn2
+Q SELECT 'rgrn2'::regnamespace
+Q ROLLBACK

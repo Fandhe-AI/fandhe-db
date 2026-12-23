@@ -389,6 +389,7 @@ mod sql44_from_alias;
 mod sql44_qualified_star;
 mod sql4507_plpgsql_set_constraints;
 mod sql4507_tenants;
+mod sql4553_regnamespace_txn;
 mod sql45_insert_const_expr;
 mod sql45_update_set_expr;
 mod sql45_update_set_expr_resend;
