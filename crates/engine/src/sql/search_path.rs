@@ -216,14 +216,18 @@ impl SearchPath {
     }
 }
 
-/// 識別子の表示用引用。`^[a-z_][a-z0-9_]*$` に合い、かつ予約語でない名前だけ素のまま出す。
+/// 引用なしで出せる文字だけか（`^[a-z_][a-z0-9_]*$`）。キーワードの判定は呼び出し側が行う。
+pub(crate) fn has_plain_identifier_chars(name: &str) -> bool {
+    let mut it = name.chars();
+    it.next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && it.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// `SHOW search_path` 用の引用。素の文字だけで、字句解析で識別子 1 個になる名前は素のまま出す。
+/// `reg*` の出力（`sql/reg_resolve.rs` の `quote_ident`）はキーワードの扱いが異なる。
 pub(crate) fn quote_identifier(name: &str) -> String {
-    let safe_chars = {
-        let mut it = name.chars();
-        it.next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-            && it.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-    };
+    let safe_chars = has_plain_identifier_chars(name);
     let plain_token = matches!(
         crate::sql::lexer::tokenize(name).as_deref(),
         Ok([Token::Ident(n)]) if n == name

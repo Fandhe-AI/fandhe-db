@@ -4593,3 +4593,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `core/oid_ledger_*_tests.rs`・`catalog/oid_ddl/tests.rs`・`catalog/oid_backfill/tests.rs`。
 - 対象外: `regnamespace` の入出力（#4553）。`pg_temp` の OID は対応しない。
 - 詳細: `system-catalog-tenant-boundary.md` D4 の「実装記録（#4552）」。
+
+## Issue #4553: 自テナントの SCHEMA の `regnamespace` の入出力
+
+- 依存の追加・更新・`unsafe`・公開 API・CI 構成の変更なし。
+- 変更: `sql/reg_resolve.rs`（可視集合の SCHEMA に OID を持たせて解決）・`core/reg_scope.rs`（台帳の点引き）・`builtin_catalog.rs`（引用するキーワードの表）。
+- **挙動の変更**: 自テナントの SCHEMA の名前が `0A000` から受理になる。予約語名の ENUM 型の `regtype` 表示が引用つきになる。
+- オーナーの確認待ち: USAGE の無い SCHEMA を不在にする、Tx 内の改名の後は `0A000` のまま、引用の規則。
+- 対象外: `regclass`（#4387）・`regrole`／`regprocedure`（#4388）・バイナリ形式と FROM つきの文（#3562）。`pg_temp` は対応しない。
+- 記録先: `cast-conversion-rules.md`「Issue #4386 で確定した差分」。

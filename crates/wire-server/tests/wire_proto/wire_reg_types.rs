@@ -190,3 +190,80 @@ fn prepared_statement_resolves_again_on_every_execute() {
     );
     assert!(String::from_utf8_lossy(&second.1).contains("42704"));
 }
+
+fn simple_ddl(stream: &mut Stream, sql: &str) {
+    send_simple_query(stream, sql);
+    let _ = read_command_complete(stream);
+    read_ready_for_query(stream);
+}
+
+fn simple_value(stream: &mut Stream, sql: &str) -> String {
+    send_simple_query(stream, sql);
+    let _ = read_row_description_with_typmods(stream);
+    let row = read_data_row(stream);
+    assert_eq!(read_command_complete(stream), "SELECT 1", "{sql}");
+    read_ready_for_query(stream);
+    row.first().cloned().flatten().expect("a value")
+}
+
+/// 準備済み文 `name` を 1 回 Bind・Execute し、行かエラーの本文を返す。
+fn execute_prepared(stream: &mut Stream, name: &str) -> (u8, String) {
+    send(stream, b'B', &bind_body("", name));
+    send(stream, b'E', &execute_body("", 0));
+    send(stream, b'S', b"");
+    expect_kind(stream, b'2');
+    let (kind, body) = read_message(stream);
+    while read_message(stream).0 != b'Z' {}
+    (kind, String::from_utf8_lossy(&body).to_string())
+}
+
+#[test]
+fn own_schema_regnamespace_round_trips_in_the_simple_query_protocol() {
+    let (addr, _guard) = spawn();
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    simple_ddl(&mut stream, "CREATE SCHEMA app");
+    send_simple_query(&mut stream, "SELECT 'app'::regnamespace AS c");
+    let columns = read_row_description_with_typmods(&mut stream);
+    assert_eq!(columns, vec![("c".to_string(), 4089, 4, -1)]);
+    assert_eq!(read_data_row(&mut stream), vec![Some("app".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    read_ready_for_query(&mut stream);
+    let oid = simple_value(&mut stream, "SELECT 'app'::regnamespace::oid");
+    let by_oid = format!("SELECT {oid}::regnamespace");
+    assert_eq!(simple_value(&mut stream, &by_oid), "app");
+    simple_ddl(&mut stream, "ALTER SCHEMA app RENAME TO renamed");
+    assert_eq!(simple_value(&mut stream, &by_oid), "renamed");
+}
+
+/// 拡張クエリでも往復でき、同じ準備済み文は改名の後に解決し直す。
+#[test]
+fn own_schema_regnamespace_prepared_statements_follow_rename() {
+    let (addr, _guard) = spawn();
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    simple_ddl(&mut stream, "CREATE SCHEMA app");
+    let oid = simple_value(&mut stream, "SELECT 'app'::regnamespace::oid");
+    for (name, sql) in [
+        ("by_oid", format!("SELECT {oid}::regnamespace")),
+        ("by_name", "SELECT 'app'::regnamespace::oid".to_string()),
+    ] {
+        send(&mut stream, b'P', &parse_body(name, &sql, 0));
+        expect_kind(&mut stream, b'1');
+        send(&mut stream, b'S', b"");
+        expect_kind(&mut stream, b'Z');
+    }
+    let (kind, row) = execute_prepared(&mut stream, "by_oid");
+    assert_eq!(kind, b'D', "{row}");
+    assert!(row.ends_with("app"), "{row:?}");
+    let (kind, row) = execute_prepared(&mut stream, "by_name");
+    assert_eq!(kind, b'D', "{row}");
+    assert!(row.ends_with(&oid), "{row:?}");
+
+    simple_ddl(&mut stream, "ALTER SCHEMA app RENAME TO renamed");
+
+    let (kind, row) = execute_prepared(&mut stream, "by_oid");
+    assert_eq!(kind, b'D', "{row}");
+    assert!(row.ends_with("renamed"), "{row:?}");
+    let (kind, err) = execute_prepared(&mut stream, "by_name");
+    assert_eq!(kind, b'E', "the old name must not resolve");
+    assert!(err.contains("3F000"), "{err:?}");
+}

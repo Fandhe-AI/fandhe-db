@@ -1,0 +1,30 @@
+# 利用者の SCHEMA の regnamespace の入出力（Issue #4553）。生の OID は出力に出さない。
+Q CREATE SCHEMA rgapp
+Q CREATE SCHEMA "rgUpper"
+Q CREATE SCHEMA "user"
+Q CREATE SCHEMA "values"
+Q CREATE SCHEMA schema
+Q SELECT 'rgapp'::regnamespace
+Q SELECT 'RGAPP'::regnamespace
+Q SELECT ' rgapp '::regnamespace::text
+Q SELECT '"rgapp"'::regnamespace::oid::regnamespace::text
+Q SELECT 'rgapp'::regnamespace::oid::regnamespace::text
+Q SELECT 'user'::regnamespace::oid::regnamespace::text
+Q SELECT 'values'::regnamespace::oid::regnamespace::text
+Q SELECT 'schema'::regnamespace::oid::regnamespace::text
+Q SELECT '"rgUpper"'::regnamespace::oid::regnamespace::text
+Q SELECT 'nosuch'::regnamespace
+Q SELECT 'rgapp.x'::regnamespace
+Q ALTER SCHEMA rgapp RENAME TO rgapp2
+Q SELECT 'rgapp2'::regnamespace::oid::regnamespace::text
+Q SELECT 'rgapp'::regnamespace
+Q BEGIN
+Q CREATE SCHEMA rgtx
+Q SELECT 'rgtx'::regnamespace
+Q ROLLBACK
+Q SELECT 'rgtx'::regnamespace
+Q BEGIN
+Q DROP SCHEMA rgapp2
+Q SELECT 'rgapp2'::regnamespace
+Q ROLLBACK
+Q SELECT 'rgapp2'::regnamespace
