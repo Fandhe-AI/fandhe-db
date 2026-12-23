@@ -1,7 +1,7 @@
 //! 既存 DB のオブジェクトへ起動時に OID を冪等に付与する（設計記録:
 //! `docs/design/system-catalog-tenant-boundary.md` D4、Issue #4380。親 #3344 の I1）。
 //!
-//! 役割: OID 台帳の結線より前に作られたオブジェクト（SCHEMA 配下の表・ビュー・matview・索引・SEQUENCE・ENUM 型、
+//! 役割: OID 台帳の結線より前に作られたオブジェクト（SCHEMA 自体、SCHEMA 配下の表・ビュー・matview・索引・SEQUENCE・ENUM 型、
 //! UDF・ロール・トリガ・ポリシー）と従属物（行型・配列型・制約・既定値）のうち、OID を持たないものへ払い出す。
 //! 呼び出しは運用者の起動手順だけ（`Storage::open` の中では走らない。復元の staging・レプリカで払い出さないため）。
 //!
@@ -26,7 +26,8 @@ use crate::storage::{Result, Storage, StorageError};
 
 use super::function::FUNCTIONS_TABLE;
 use super::namespace::{
-    enumerate_schema_objects_in_txn, schema_names_for_tenant_in_txn, SCHEMAS_TABLE,
+    alive_schema_ids_in_txn, enumerate_schema_objects_in_txn, schema_names_for_tenant_in_txn,
+    SCHEMAS_TABLE,
 };
 use super::policy::POLICIES_TABLE;
 use super::role::{validate_tenant, ROLES_TABLE};
@@ -81,7 +82,8 @@ fn max_oids(kind: OidObjectKind) -> u32 {
 
 fn rank(kind: OidObjectKind) -> u8 {
     match kind {
-        OidObjectKind::Role => 0,
+        // SCHEMA は同じ SCHEMA 名の中で配下より先に付与する（ロールは SCHEMA 名が空なので衝突しない）。
+        OidObjectKind::Schema | OidObjectKind::Role => 0,
         OidObjectKind::Function => 1,
         OidObjectKind::Table => 2,
         OidObjectKind::View => 3,
@@ -261,7 +263,14 @@ fn build_candidates(
             key,
         });
     };
-    for id in names.keys() {
+    for (id, name) in &names {
+        add(
+            &mut out,
+            OidObjectKind::Schema,
+            oid_ddl::schema_ledger_key(*id).map_err(cat)?,
+            Some((name.clone(), String::new())),
+            None,
+        );
         let objs = match enumerate_schema_objects_in_txn(read, *id) {
             Ok(o) => o,
             Err(CatalogError::Backend(e)) => return Err(StorageError::Backend(e)),
@@ -503,9 +512,26 @@ fn run_batch(
         return Err(interrupted());
     }
     let txn = storage.begin_write_txn()?;
+    // SCHEMA の生存は batch 分をまとめて 1 回の走査で確かめる（自テナントの範囲だけを読む）。
+    let schema_ids: Vec<u64> = batch
+        .iter()
+        .filter(|c| c.kind == OidObjectKind::Schema)
+        .filter_map(|c| oid_ddl::schema_id_from_ledger_key(&c.key))
+        .collect();
+    let alive_schemas = match alive_schema_ids_in_txn(&*txn, scope, &schema_ids) {
+        Ok(ids) => ids,
+        Err(CatalogError::Backend(e)) => return Err(StorageError::Backend(e)),
+        Err(_) => return Ok(None),
+    };
     let mut assigned = 0usize;
     for c in batch {
-        match exists_in_txn(&*txn, scope, c.kind, &c.key) {
+        let exists = if c.kind == OidObjectKind::Schema {
+            Ok(oid_ddl::schema_id_from_ledger_key(&c.key)
+                .is_some_and(|id| alive_schemas.contains(&id)))
+        } else {
+            exists_in_txn(&*txn, scope, c.kind, &c.key)
+        };
+        match exists {
             Ok(true) => {}
             Ok(false) => continue,
             Err(CatalogError::Backend(e)) => return Err(StorageError::Backend(e)),

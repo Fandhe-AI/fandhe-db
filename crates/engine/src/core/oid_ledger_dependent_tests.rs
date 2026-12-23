@@ -321,9 +321,14 @@ fn drops_remove_every_dependent_row_and_values_are_not_reused() {
     assert!(of_kind(&ledger(&core, A), OidObjectKind::EnumType).is_empty());
     run(&core, A, &mut s, "DROP TABLE s.t");
     run(&core, A, &mut s, "DROP TABLE s.p");
-    assert!(ledger(&core, A).is_empty());
+    let left = ledger(&core, A);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].1, OidObjectKind::Schema);
     run(&core, A, &mut s, RICH_TABLE_NO_FK);
-    assert!(ledger(&core, A).iter().all(|r| r.0 > max_before));
+    assert!(ledger(&core, A)
+        .iter()
+        .filter(|r| r.1 != OidObjectKind::Schema)
+        .all(|r| r.0 > max_before));
 }
 
 #[test]

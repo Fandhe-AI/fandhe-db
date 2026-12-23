@@ -228,7 +228,6 @@ fn code_with(core: &EngineCore, tenant: &str, path: Option<&str>, sql: &str) -> 
 #[test]
 fn objects_without_an_oid_are_rejected_not_guessed() {
     let (core, _g) = world("reg-noid");
-    ok_as(&core, "alice", "CREATE SCHEMA app");
     ok_as(&core, "alice", "CREATE TYPE shared_mood AS ENUM ('a')");
     let mut s = session();
     exec_in(
@@ -243,8 +242,6 @@ fn objects_without_an_oid_are_rejected_not_guessed() {
     for sql in [
         "SELECT 'shared_mood'::regtype",
         "SELECT 'public.shared_mood'::regtype",
-        "SELECT 'app'::regnamespace",
-        "SELECT 'pg_temp'::regnamespace",
         "SELECT 'vector'::regtype",
     ] {
         assert_eq!(code(&core, sql), "0A000", "{sql}");
@@ -393,7 +390,6 @@ fn foreign_oid_values_never_resolve_to_other_tenants_names() {
 
 /// 明示 Tx の中で足した SCHEMA は、文と同じ読み取り元（共有 write txn）から同じ Tx の中でだけ見える。
 #[test]
-// intentional: docs/design/system-catalog-tenant-boundary.md
 fn schema_added_in_the_transaction_is_visible_only_inside_it() {
     let (core, _g) = world("reg-txn");
     let mut s = session();
@@ -402,20 +398,184 @@ fn schema_added_in_the_transaction_is_visible_only_inside_it() {
         core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
-    // 同じ Tx の中では解決でき（SCHEMA の OID が無いので 0A000）、別セッションでは不在（3F000）。
-    let inside = core
+    let SqlOutcome::Query(q) = core
         .execute_sql_in_txn(
             &ctx("alice"),
             &mut s,
             &mut txn,
             "SELECT 'fresh'::regnamespace",
         )
-        .expect_err("schema without an oid");
-    assert_eq!(inside.wire_code(), "0A000");
+        .expect("resolve inside the transaction")
+    else {
+        panic!("query expected");
+    };
+    assert!(matches!(
+        q.rows.first().and_then(|r| r.cells.first()),
+        Some(Cell::Reg { text, .. }) if text == "fresh"
+    ));
     assert_eq!(code(&core, "SELECT 'fresh'::regnamespace"), "3F000");
     core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "ROLLBACK")
         .expect("rollback");
     assert_eq!(code(&core, "SELECT 'fresh'::regnamespace"), "3F000");
+}
+
+fn namespace_oid(core: &EngineCore, tenant: &str, name: &str) -> u32 {
+    let sql = format!("SELECT '{name}'::regnamespace::oid");
+    let got = show_with(core, tenant, None, &sql);
+    got.parse().unwrap_or_else(|_| panic!("{sql}: {got}"))
+}
+
+fn namespace_text(core: &EngineCore, tenant: &str, oid: u32) -> String {
+    show_with(
+        core,
+        tenant,
+        None,
+        &format!("SELECT {oid}::regnamespace::text"),
+    )
+}
+
+/// 名前と OID は往復でき、改名の後は同じ OID が新しい名前になる。
+#[test]
+fn own_schema_round_trips_and_follows_rename() {
+    let (core, _g) = world("reg-ns-roundtrip");
+    ok_as(&core, "alice", "CREATE SCHEMA app");
+    let oid = namespace_oid(&core, "alice", "app");
+    assert!(oid >= 16384, "{oid}");
+    for (sql, want) in [
+        ("SELECT 'app'::regnamespace".to_string(), "app"),
+        ("SELECT 'APP'::regnamespace::text".to_string(), "app"),
+        ("SELECT ' app '::regnamespace::text".to_string(), "app"),
+        ("SELECT '\"app\"'::regnamespace::text".to_string(), "app"),
+        (format!("SELECT {oid}::regnamespace"), "app"),
+        (format!("SELECT '{oid}'::regnamespace::text"), "app"),
+    ] {
+        assert_eq!(show(&core, &sql), want, "{sql}");
+    }
+
+    ok_as(&core, "alice", "ALTER SCHEMA app RENAME TO renamed");
+    assert_eq!(namespace_oid(&core, "alice", "renamed"), oid);
+    assert_eq!(namespace_text(&core, "alice", oid), "renamed");
+    assert_eq!(code(&core, "SELECT 'app'::regnamespace"), "3F000");
+
+    ok_as(&core, "alice", "DROP SCHEMA renamed");
+    assert_eq!(namespace_text(&core, "alice", oid), oid.to_string());
+    assert_eq!(code(&core, "SELECT 'renamed'::regnamespace"), "3F000");
+}
+
+/// 他テナントの SCHEMA の名前は、不在の名前と同じ SQLSTATE・文言になる。
+#[test]
+fn foreign_schema_names_look_absent() {
+    let (core, _g) = world("reg-ns-foreign");
+    ok_as(&core, "bob", "CREATE SCHEMA tb");
+    let foreign = show(&core, "SELECT 'tb'::regnamespace");
+    let missing = show(&core, "SELECT 'nosuchschema'::regnamespace");
+    assert!(foreign.starts_with("3F000"), "{foreign}");
+    assert_eq!(
+        foreign.replace("tb", "X"),
+        missing.replace("nosuchschema", "X")
+    );
+}
+
+/// 他テナントの SCHEMA の OID の値は、自テナントに同じ値が無ければ数のまま、あれば自テナントの名前になる。
+#[test]
+fn foreign_schema_oid_values_resolve_only_within_the_own_tenant() {
+    let (core, _g) = world("reg-ns-collision");
+    ok_as(&core, "bob", "CREATE SCHEMA b_first");
+    ok_as(&core, "bob", "CREATE SCHEMA b_second");
+    ok_as(&core, "alice", "CREATE SCHEMA a_first");
+    let b_first = namespace_oid(&core, "bob", "b_first");
+    let b_second = namespace_oid(&core, "bob", "b_second");
+    let a_first = namespace_oid(&core, "alice", "a_first");
+    // OID の払い出しはテナントごとに同じ開始値から進む。
+    assert_eq!(a_first, b_first);
+    assert_eq!(namespace_text(&core, "alice", b_first), "a_first");
+    assert_eq!(
+        namespace_text(&core, "alice", b_second),
+        b_second.to_string()
+    );
+    assert_eq!(namespace_text(&core, "bob", a_first), "b_first");
+    assert_eq!(
+        namespace_text(&core, "carol", b_second),
+        b_second.to_string()
+    );
+}
+
+/// 自テナントでも USAGE の無い SCHEMA は、名前は不在と同じ応答、OID は数になる。
+#[test]
+fn schema_without_usage_looks_absent() {
+    let (core, _g) = world("reg-ns-usage");
+    let bound = |id: u64, ddl: bool| {
+        let mut s = SessionState::default();
+        if ddl {
+            s.allow_ddl();
+        }
+        s.bind_role_ids(id, id);
+        s
+    };
+    for role in ["owner", "member"] {
+        ok_as(&core, "alice", &format!("CREATE ROLE {role}"));
+    }
+    exec_in(&core, "alice", &mut bound(1, true), "CREATE SCHEMA app").expect("create schema");
+    let oid = namespace_oid(&core, "alice", "app");
+    let mut member = bound(2, false);
+    let mut run = |sql: &str| match exec_in(&core, "alice", &mut member, sql) {
+        Ok(SqlOutcome::Query(q)) => match q.rows.first().and_then(|r| r.cells.first()) {
+            Some(Cell::Reg { text, .. }) => text.clone(),
+            Some(Cell::Text(t)) => t.clone(),
+            other => format!("cell {other:?}"),
+        },
+        Ok(_) => "ok".to_string(),
+        Err(e) => format!("{}: {e}", e.wire_code()),
+    };
+    let denied = run("SELECT 'app'::regnamespace");
+    assert!(denied.starts_with("3F000"), "{denied}");
+    assert_eq!(
+        denied.replace("app", "X"),
+        run("SELECT 'nosuch'::regnamespace").replace("nosuch", "X")
+    );
+    assert_eq!(
+        run(&format!("SELECT {oid}::regnamespace::text")),
+        oid.to_string()
+    );
+}
+
+/// 出力の引用は PostgreSQL の `quote_identifier` に合わせる（非予約でないキーワードは引用する）。
+/// 入力は引用なしの名前を小文字に畳むので、大文字を含む名前は引用して指定する。
+#[test]
+fn schema_and_enum_names_are_quoted_like_postgres() {
+    let (core, _g) = world("reg-ns-quote");
+    for sql in [
+        "CREATE SCHEMA user",
+        "CREATE SCHEMA values",
+        "CREATE SCHEMA schema",
+        "CREATE SCHEMA _x1",
+        "CREATE SCHEMA App",
+        "CREATE TYPE user.user AS ENUM ('a')",
+    ] {
+        ok_as(&core, "alice", sql);
+    }
+    for (input, want) in [
+        ("user", "\"user\""),
+        ("values", "\"values\""),
+        ("schema", "schema"),
+        ("_x1", "_x1"),
+        ("\"App\"", "\"App\""),
+    ] {
+        let oid = namespace_oid(&core, "alice", input);
+        assert_eq!(namespace_text(&core, "alice", oid), want, "{input}");
+    }
+    assert_eq!(code(&core, "SELECT 'App'::regnamespace"), "3F000");
+    assert_eq!(
+        show(&core, "SELECT 'user.user'::regtype::text"),
+        "\"user\".\"user\""
+    );
+}
+
+// intentional: docs/design/cast-conversion-rules.md
+#[test]
+fn temporary_schema_is_rejected_unsupported() {
+    let (core, _g) = world("reg-ns-temp");
+    assert_eq!(code(&core, "SELECT 'pg_temp'::regnamespace"), "0A000");
 }
 
 /// 共有の `public` で他テナントが無関係な名前の型を作成・削除しても、A の観測は変わらない。

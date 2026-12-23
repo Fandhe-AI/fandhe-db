@@ -7,7 +7,8 @@
 //! schema_id からテナントを引くと全テナントの行を読むことになるため、その経路は使わない。
 //!
 //! 対象: SCHEMA 配下（キーが `#` で始まる）の表・ビュー・索引・matview・SEQUENCE・ENUM 型と、その従属物（制約・既定値・
-//! 行型・配列型。鍵は親の OID を含み、親の削除で消える。Issue #4379）。共有の `public`
+//! 行型・配列型。鍵は親の OID を含み、親の削除で消える。Issue #4379）。SCHEMA 自体（鍵は [`schema_ledger_key`]）は
+//! 作成・削除の本体が点操作で扱う。共有の `public`
 //! には付けない（D1。方式は #4384）。guard が無い・無効（レプリカ・一時 DB・不正なスコープ・[`suspend_oid_ddl_scope`]
 //! の区間）ならフックは何もしない。起動時の移行・復元・掃除ジョブは guard を張らないため作成時には OID を持たず、
 //! 後から [`backfill_object_in_txn`]（起動時の後付け。Issue #4380）が払い出す。
@@ -37,7 +38,8 @@ const FORGET_BATCH: usize = 1024;
 /// 払い出しの失敗を `CorruptSchema` に載せる固定文言（スコープ・OID・鍵を含めない）。
 const ALLOC_FAILED: &str = "object identifier allocation failed";
 
-/// SCHEMA 配下の鍵を持ちうる OID の対象種別（`DROP SCHEMA` の安全網が範囲で消す種別）。
+/// SCHEMA 配下の鍵を持ちうる OID の対象種別（`DROP SCHEMA` の安全網が範囲で消す種別）。SCHEMA 自体の
+/// `Schema` は鍵が範囲の外なので含めず、削除本体が点削除する。
 const SCHEMA_KINDS: [OidObjectKind; 9] = [
     OidObjectKind::Table,
     OidObjectKind::View,
@@ -453,6 +455,18 @@ fn checked_key(key: String) -> Result<String> {
         return Err(CatalogError::CorruptSchema(ALLOC_FAILED.to_string()));
     }
     Ok(key)
+}
+
+/// SCHEMA 自体の台帳の鍵 `#<内部 ID>`。改名で変わらず単射で、配下の範囲 `#<id>.`..`#<id>/` に入らない。
+/// 内部 ID は全テナント共有の値なので、鍵の外（応答・エラー・ログ・付与順）へ出さない。
+pub(crate) fn schema_ledger_key(schema_id: u64) -> Result<String> {
+    checked_key(format!("#{schema_id}"))
+}
+
+/// [`schema_ledger_key`] の逆変換。その形でない鍵は `None`。
+pub(crate) fn schema_id_from_ledger_key(key: &str) -> Option<u64> {
+    let id: u64 = key.strip_prefix('#')?.parse().ok()?;
+    schema_ledger_key(id).ok().filter(|k| k == key).map(|_| id)
 }
 
 /// UDF の台帳の鍵（正規化済みの `function_key`）。同じ名前の定義は 1 件までなので単射。多重定義に

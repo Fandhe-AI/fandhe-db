@@ -269,8 +269,8 @@ fn drops_remove_rows_and_values_are_not_reused() {
         run(&core, A, &mut s, sql);
     }
     let rows = ledger(&core, A);
-    // 残るのは SCHEMA 配下の表・関数と、その表のポリシー。
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    // 残るのは SCHEMA と、配下の表・関数と、その表のポリシー。
+    assert_eq!(rows.len(), 4, "{rows:?}");
     run(&core, A, &mut s, "DROP TABLE s.t");
     assert_eq!(of_kind(&ledger(&core, A), OidObjectKind::Policy).len(), 0);
     run(&core, A, &mut s, "DROP SCHEMA s CASCADE");

@@ -128,3 +128,41 @@ fn internal_keys_given_as_names_stay_absent() {
         assert_eq!(text(&core, &sql), "42704", "{sql}");
     }
 }
+
+/// 台帳に行の無い SCHEMA の名前は、OID を推測せず `0A000` にする。
+// intentional: docs/design/cast-conversion-rules.md
+#[test]
+fn schema_without_a_ledger_row_is_rejected_not_guessed() {
+    let (core, _g) = world("noledger");
+    run(&core, "alice", "CREATE SCHEMA app").expect("schema");
+    let id = core
+        .storage
+        .schema_id("alice", "app")
+        .expect("schema id")
+        .expect("schema exists");
+    let round_tripped = text(&core, "SELECT 'app'::regnamespace::oid::regnamespace");
+    assert_eq!(round_tripped, "app");
+
+    let key = crate::catalog::oid_ddl::schema_ledger_key(id).expect("key");
+    let wt = core.storage.begin_write_txn().expect("write txn");
+    crate::catalog::oid_ledger::remove_in_txn(&wt, "alice", OidObjectKind::Schema, &key)
+        .expect("remove")
+        .expect("row existed");
+    wt.commit_raw_for_test().expect("commit");
+
+    assert_eq!(text(&core, "SELECT 'app'::regnamespace"), "0A000");
+}
+
+/// 台帳の内部キー（`#<内部 ID>`）を名前として渡しても不在と同じになる。
+#[test]
+fn schema_ledger_keys_given_as_names_stay_absent() {
+    let (core, _g) = world("schema-key");
+    run(&core, "bob", "CREATE SCHEMA tb").expect("schema");
+    let id = core
+        .storage
+        .schema_id("bob", "tb")
+        .expect("schema id")
+        .expect("schema exists");
+    let sql = format!("SELECT '\"#{id}\"'::regnamespace");
+    assert_eq!(text(&core, &sql), "3F000");
+}
