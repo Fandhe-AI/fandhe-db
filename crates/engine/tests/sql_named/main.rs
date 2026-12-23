@@ -119,6 +119,7 @@ mod sql_oid_type;
 mod sql_operation_id;
 mod sql_partial_index;
 mod sql_partial_index_dml;
+mod sql_pg_catalog_names;
 mod sql_precision_mode;
 mod sql_predicate_dml_exec;
 mod sql_predicate_dml_session_public_api;

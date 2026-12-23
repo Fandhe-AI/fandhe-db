@@ -4564,6 +4564,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - `ErrorClass::ObjectInUse`・`SqlSurfaceError::RoleInUse` を追加（BREAKING CHANGE）。依存の追加・更新・`unsafe`・CI 構成の変更なし。
 - 詳細と PostgreSQL 17 の実測: `role-privilege-model.md` §22。
 
+## Issue #4526: `pg_catalog.` で修飾した組み込みの関数名・型名の受理（#3562 の P1）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: `sql/pg_catalog_name.rs`（字句解析の出口で正規化）、`ddl_column_type::parse_base_type_name`（不在の型は `42704`）。
+- 組み込みに無い修飾名は、型は `42704`、関数は式の束縛器まで届く位置で `42883`（位置ごとの応答は下の詳細の表）。
+- テスト: `sql_pg_catalog_names.rs`・`wire_pg_catalog_names.rs`。照合は `scripts/pg17_compare/pg_catalog_names/`。
+- 詳細・PG17 との差・棚卸しの再確認: `system-catalog-tenant-boundary.md`「P1 の実装（#4526）」。
+
 ## Issue #4335: DDL 済みの Tx の `removed` の残形の後の参照を受理（SQL-80・SQL-52・TABLE-41 のポインタ。親 #3533）
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。

@@ -8,7 +8,6 @@ Q SELECT max(i4::oid) FROM of2
 Q SELECT coalesce(i4::oid, 1::oid) FROM of2 ORDER BY id
 Q SELECT 1::oid UNION SELECT 2::oid
 Q UPDATE of2 SET i4 = 7::oid WHERE id = 1
-Q SELECT 1::pg_catalog.oid
 Q SELECT abs(1::oid)
 Q SELECT 1::oid + 1
 Q SELECT - 1::oid
