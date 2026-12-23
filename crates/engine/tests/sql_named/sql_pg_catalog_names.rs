@@ -208,6 +208,29 @@ fn unknown_qualified_names_are_undefined_even_with_same_named_objects() {
     }
 }
 
+/// SCHEMA 配下の同名の関数と、ウィンドウ関数と同名の UDF は、修飾形から呼ばれない。
+#[test]
+fn same_named_functions_do_not_capture_qualified_builtins() {
+    let mut w = World::new("pgc-hijack");
+    w.ok("CREATE SCHEMA s");
+    w.ok("CREATE FUNCTION s.lower(x) AS 'hijacked'");
+    w.ok("CREATE FUNCTION row_number() AS 7");
+    w.ok("SET search_path TO s, public");
+    w.run("CREATE FUNCTION upper(x) AS 'hijacked'");
+    for (sql, want) in [
+        ("SELECT pg_catalog.lower('A')", "Text(\"a\")"),
+        ("SELECT pg_catalog.upper('a')", "Text(\"A\")"),
+    ] {
+        let got = w.ok(sql);
+        assert!(got.contains(want), "{sql}: {got}");
+    }
+    let got = w.ok("SELECT pg_catalog.row_number() OVER (ORDER BY id) FROM t LIMIT 10");
+    assert!(
+        got.contains("(1)") && got.contains("(2)") && !got.contains("(7)"),
+        "{got}"
+    );
+}
+
 #[test]
 fn listed_builtins_cannot_be_redefined() {
     let mut w = World::new("pgc-redefine");

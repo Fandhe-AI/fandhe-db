@@ -207,6 +207,12 @@ fn resolve_type(name: &str, next: Option<&Token>) -> Option<String> {
     (!unsupported_tail).then(|| name.to_string())
 }
 
+fn is_create_function(tokens: &[Token]) -> bool {
+    word_in(tokens.first(), &["CREATE"])
+        && (word_in(tokens.get(1), &["FUNCTION"])
+            || (word_in(tokens.get(2), &["REPLACE"]) && word_in(tokens.get(3), &["FUNCTION"])))
+}
+
 /// 関数名の置き換え先（直後が `(` の位置）。`None` は触らない。
 fn resolve_function(tokens: &[Token], i: usize, name: &str, parens: &[Paren]) -> Option<String> {
     let lower = name.to_ascii_lowercase();
@@ -224,7 +230,7 @@ fn resolve_function(tokens: &[Token], i: usize, name: &str, parens: &[Paren]) ->
     if (word_in(after(1), &["AS"])
         && (matches!(after(2), Some(Token::Punct('(')))
             || word_in(after(2), &["MATERIALIZED", "NOT"])))
-        || (word_in(prev, &["AS"]) && !word_in(tokens.first(), &["CREATE"]))
+        || (word_in(prev, &["AS"]) && !is_create_function(tokens))
     {
         return None;
     }
@@ -348,6 +354,10 @@ mod tests {
             "CREATE FUNCTION f(x) AS lower(x)",
         );
         same(
+            "CREATE OR REPLACE FUNCTION f(x) AS pg_catalog.lower(x)",
+            "CREATE OR REPLACE FUNCTION f(x) AS lower(x)",
+        );
+        same(
             "SELECT DISTINCT ON (a) pg_catalog.lower(b) FROM t",
             "SELECT DISTINCT ON (a) lower(b) FROM t",
         );
@@ -409,6 +419,7 @@ mod tests {
             "GRANT EXECUTE ON FUNCTION pg_catalog.lower(text) TO a",
             "WITH pg_catalog.lower(a) AS (SELECT 1) SELECT 1",
             "SELECT * FROM (SELECT 1) AS pg_catalog.lower(a)",
+            "CREATE VIEW v AS SELECT * FROM (SELECT 1 AS a) AS pg_catalog.lower(a)",
             "SELECT pg_catalog.substring('abc' FROM 2)",
             "SELECT pg_catalog.substring('abc' FOR 2)",
             "SELECT pg_catalog.int4(1.5)",
