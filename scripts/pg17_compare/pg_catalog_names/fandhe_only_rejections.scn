@@ -1,4 +1,4 @@
-# PG17 と本実装の応答が違う形（受け皿 #3562。差として記録する）。
+# PG17 と本実装の応答（SQLSTATE・列名・型 OID）が違う形（受け皿 #3562。差として記録する）。
 Q CREATE TABLE pr (m pg_catalog.int4)
 Q SELECT 'abc'::pg_catalog.char
 Q SELECT 'abc'::pg_catalog.bpchar
@@ -11,3 +11,12 @@ Q SELECT pg_catalog.row_number()
 Q SELECT "pg_catalog".lower('A')
 Q SELECT pg_catalog."lower"('A')
 Q SELECT pg_catalog . lower('A')
+Q SELECT '2020-01-01'::pg_catalog.timestamp with time zone
+Q SELECT '1 day'::pg_catalog.interval day
+Q SELECT '1.5'::pg_catalog.double precision
+Q SELECT 'a'::pg_catalog.character varying
+Q SELECT '01:00'::pg_catalog.timetz
+Q SELECT '1'::pg_catalog.varbit
+# 未修飾でも同じ差（列名の大小・`current_schema()` の型 OID）
+Q SELECT PG_CATALOG.UPPER('a')
+Q SELECT pg_catalog.current_schema()

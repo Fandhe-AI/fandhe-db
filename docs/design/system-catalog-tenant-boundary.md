@@ -221,6 +221,11 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | `pg_catalog.position('a', 'b')` など関数形が無いもの | 受理 | `42883` |
 | `pg_catalog.row_number()`（`OVER` なし） | `42809` | `42883` |
 | 修飾子の引用・関数名の引用・`.` の前後の空白 | 受理 | `42601` |
+| `::pg_catalog.timetz`・`varbit` | 受理 | `42704` |
+| `timestamp with time zone`・`interval day` を `pg_catalog.` で修飾 | `42601` | `0A000` |
+| `double precision`・`character varying` を `pg_catalog.` で修飾 | `42601` | `42704` |
+| 関数の列名の大小（未修飾でも同じ） | 小文字 | 入力の綴り |
+| `current_schema()` の型 OID（未修飾でも同じ） | 19（`name`） | 25（`text`） |
 
 - `$n::型` と関数の引数の `$n` は未修飾でも未対応で、修飾形も同じ。
 - 棚卸しの再確認（§3.2 の固定コミットの `describe.c`・`base.py` の原文を 2026-12-22 に直接取得）。

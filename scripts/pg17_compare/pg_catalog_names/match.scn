@@ -2,9 +2,7 @@
 Q CREATE TABLE pn (id int PRIMARY KEY, name text, n int)
 Q INSERT INTO pn VALUES (1, 'Ab', 2), (2, 'cD', 3)
 Q SELECT pg_catalog.lower('A')
-Q SELECT PG_CATALOG.UPPER('a')
 Q SELECT pg_catalog.substring('abc', 2)
-Q SELECT pg_catalog.current_schema()
 Q SELECT pg_catalog.lower(name), pg_catalog.abs(n) FROM pn ORDER BY id
 Q SELECT id FROM pn WHERE pg_catalog.lower(name) = 'ab'
 Q SELECT id FROM pn ORDER BY pg_catalog.lower(name) DESC
