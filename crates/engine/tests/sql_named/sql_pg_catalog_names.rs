@@ -363,6 +363,8 @@ fn stored_definitions_keep_the_builtin_after_reopen() {
           gen TEXT GENERATED ALWAYS AS (pg_catalog.lower(name)) STORED)");
     // 索引式は一意にして、再読込後の式の値を重複の有無で観測する。
     w.ok("CREATE UNIQUE INDEX di ON d ((pg_catalog.left(name, 1)))");
+    // 非一意の式索引は値が応答に現れず解決先を固定できないので、作成と再読込後の書き込みだけを通す。
+    w.ok("CREATE INDEX dn ON d (pg_catalog.upper(name))");
     w.ok(
         "CREATE FUNCTION up_case(x TEXT) RETURNS TEXT LANGUAGE sql AS $$ SELECT pg_catalog.upper(x) $$",
     );
@@ -404,6 +406,7 @@ fn stored_definitions_keep_the_builtin_after_reopen() {
     assert!(routine.contains("\"AB\""), "{routine}");
     let udf = w.ok("SELECT low(name) FROM t ORDER BY id LIMIT 10");
     assert!(udf.contains("\"ab\"") && udf.contains("\"cd\""), "{udf}");
+    // SCHEMA を含む検索経路では、未修飾の形でも public のビューの置換は 42501 になるので戻す。
     w.ok("SET search_path TO public");
     w.ok("CREATE OR REPLACE VIEW v AS SELECT id, pg_catalog.lower(name) AS l, n::pg_catalog.int8 AS m FROM t");
     w.ok("SELECT l FROM v LIMIT 10");
