@@ -1,6 +1,6 @@
 # audit.sh の契約
 
-このスキルの `scripts/audit.sh`（SKILL.md と同じディレクトリ）の仕様。main 以外の全 worktree の事実を集め、マージ判定と分類（wip / open-pr / safe / review）まで行う。依存は git（2.36 以上）・jq・du・find・stat・date・mktemp と、PR 照会用の gh（任意）。判定の純関数は `scripts/lib/audit-classify.sh`、対象の照合は `scripts/lib/worktree-guard.sh`。bash 3.2 と 5 の両方で動く。
+このスキルの `scripts/audit.sh`（SKILL.md と同じディレクトリ）の仕様。main 以外の全 worktree の事実を集め、マージ判定と分類（wip / open-pr / safe / review）まで行う。依存は、起動時に存在を確かめる git（2.36 以上）・jq・du・find・stat・date・mktemp、確かめずに使う標準コマンドの dirname・tr・rm と sleep・env（後の 2 つは通信する `--fetch` と PR の照会だけ）、PR 照会用の gh（任意）。判定の純関数は `scripts/lib/audit-classify.sh`、対象の照合は `scripts/lib/worktree-guard.sh`。bash 3.2 と 5 の両方で動く。
 
 ## 使い方と終了コード
 
@@ -33,7 +33,7 @@
 | `untracked` | 未追跡ファイルの有無 |
 | `ignored` | 無視ファイルの有無（名前は出さない） |
 | `locked`・`prunable` | porcelain の有無（理由文は出さない） |
-| `meta` | `_/worktrees/<slug>` で、`.meta/<slug>.json` が読めて `path` 一致なら `yes`、有るが読めない・不一致なら `invalid`、無ければ `no` |
+| `meta` | `_/worktrees/<slug>` で、`.meta/<slug>.json` が読めて `path` 一致なら `yes`、有るが読めない・不一致なら `invalid`、無ければ `no`。`.meta` を検索できず有無を確かめられなければ `?` |
 | `slug` | `_/worktrees/` 直下のディレクトリ名。それ以外は空 |
 | `remote` | `detached`・`no-remote`（origin に同名ブランチが無い）・`pushed`・`ahead:N`。不明は `?` |
 | `merged` | `ancestor`（HEAD が origin/HEAD の祖先）・`pr`（squash 等で、PR が MERGED かつ HEAD・base が一致）・`no`・`?` |
@@ -42,7 +42,7 @@
 | `hidden` | assume-unchanged・skip-worktree のビットが付いた追跡ファイルの有無（`git ls-files -v` のタグが小文字・`S`・未知なら yes。名前は出さない）。これらの変更は `dirty` に出ない |
 
 - 不明は TSV で `?`、JSON で null。「なし」と区別し、消してよい根拠にしない。ディレクトリが無い（prunable）・status や ls-files や du の失敗・git の管理領域がその worktree と一致しない場合は該当列を不明にして行を出し、stderr に `警告:` を出す。
-- JSON の型: `sizeKB`・`ageDays`・`dirty` は数値、`untracked`・`ignored`・`locked`・`prunable`・`hidden` は真偽値、他は文字列（`merged`・`pr` の不明は null）。
+- JSON の型: `sizeKB`・`ageDays`・`dirty` は数値、`untracked`・`ignored`・`locked`・`prunable`・`hidden` は真偽値、他は文字列（`meta`・`merged`・`pr` の不明は null）。
 - 値の制御文字は空白に置き換える。worktree の無いメタ情報（orphan-meta）は出さない（`worktree.sh list` が出す）。
 
 ## マージ判定と PR
