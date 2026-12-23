@@ -251,14 +251,15 @@ fn a_failed_create_then_rollback_to_leaves_no_mark_or_job() {
 fn a_commit_failure_by_the_duration_limit_leaves_no_definition_mark_or_job() {
     let (core, _g) = new_core("txcb-duration");
     let core = core.with_transaction_limits(TransactionLimits {
-        max_duration: Duration::from_millis(500),
+        // `CREATE` が、混雑した CI でも期限に当たらない長さにする。
+        max_duration: Duration::from_secs(2),
         max_statements: 100,
     });
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     tx_ok(&core, &mut session, &mut txn, "BEGIN");
     tx_ok(&core, &mut session, &mut txn, MV);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(2_500));
     let err = tx(&core, &mut session, &mut txn, "COMMIT").expect_err("duration exceeded");
     assert_eq!(err.wire_code(), "54000");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");

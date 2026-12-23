@@ -381,8 +381,9 @@ fn statement_limit_hit_before_writer_wait() {
 /// 待たずに `54000`（`55P03` ではない）。
 #[test]
 fn duration_limit_hit_before_writer_wait() {
+    // 上限の内側で終わるべき操作が、混雑した CI でも期限に当たらない長さにする。
     let limits = TransactionLimits {
-        max_duration: Duration::from_millis(200),
+        max_duration: Duration::from_secs(2),
         max_statements: 1_000,
     };
     let (engine, path) = new_core_with_limits(5_000, limits);
@@ -393,7 +394,7 @@ fn duration_limit_hit_before_writer_wait() {
     let mut txn = engine.new_session_transaction();
     run(&engine, &mut session, &mut txn, "BEGIN").expect("begin");
     run(&engine, &mut session, &mut txn, SELECT_SQL).expect("read");
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(2_500));
     let started = Instant::now();
     let write = run(&engine, &mut session, &mut txn, &insert_sql(1, "op-t9"));
     let elapsed = started.elapsed();
@@ -411,8 +412,9 @@ fn duration_limit_hit_before_writer_wait() {
 /// 次の文か `COMMIT` が `54000` で拒否して永続化しない（現行の契約）。
 #[test]
 fn lock_wait_time_counts_toward_duration_from_begin() {
+    // 書き込み文は上限の内側で始まり、ロックの解放（2.5 秒後）は上限の後・待機上限（5 秒）の前になる。
     let limits = TransactionLimits {
-        max_duration: Duration::from_millis(300),
+        max_duration: Duration::from_secs(2),
         max_statements: 1_000,
     };
     let (engine, path) = new_core_with_limits(5_000, limits);
@@ -423,7 +425,7 @@ fn lock_wait_time_counts_toward_duration_from_begin() {
     let mut txn = engine.new_session_transaction();
     run(&engine, &mut session, &mut txn, "BEGIN").expect("begin");
     let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(2_500));
         release.send(()).expect("release");
     });
     let write = run(&engine, &mut session, &mut txn, &insert_sql(1, "op-t10"));

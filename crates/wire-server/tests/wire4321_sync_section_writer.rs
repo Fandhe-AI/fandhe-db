@@ -151,7 +151,8 @@ fn failed_section_releases_the_writer() {
 #[test]
 fn expired_section_reports_54000_and_rolls_back() {
     let (addr, _guard) = start_with(engine::sql::transaction::TransactionLimits {
-        max_duration: Duration::from_millis(200),
+        // 1 つ目の書き込みが、混雑した CI でも期限に当たらない長さにする。
+        max_duration: Duration::from_secs(2),
         ..Default::default()
     });
     let mut a = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
@@ -160,7 +161,7 @@ fn expired_section_reports_54000_and_rolls_back() {
     pipeline(&mut a, "w", &insert_sql(1));
     flush(&mut a);
     expect_kinds(&mut a, b"12C");
-    std::thread::sleep(Duration::from_millis(700));
+    std::thread::sleep(Duration::from_millis(2_500));
 
     pipeline(&mut a, "w2", &insert_sql(2));
     flush(&mut a);
