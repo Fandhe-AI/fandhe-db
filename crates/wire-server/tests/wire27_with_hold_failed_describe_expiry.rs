@@ -200,7 +200,8 @@ fn first_id(stream: &mut TcpStream, sql: &str) -> Result<String, String> {
 
 #[test]
 fn describe_after_expiry_is_25p02_without_consuming_54000_or_closing() {
-    let max_duration = Duration::from_millis(200);
+    // 上限の内側で終わるべき操作が、混雑した CI でも期限に当たらない長さにする。
+    let max_duration = Duration::from_secs(2);
     let (mut s, _g) = serve("wire27-failed-describe-expiry", max_duration);
     declare_hold(&mut s, "c");
     parse(&mut s, "sf", "FETCH 1 FROM c");
@@ -208,7 +209,7 @@ fn describe_after_expiry_is_25p02_without_consuming_54000_or_closing() {
     simple_ok(&mut s, "BEGIN");
     parse(&mut s, "pf0", "FETCH 1 FROM c");
     assert_eq!(bind(&mut s, "pf", "pf0").0, b'2');
-    std::thread::sleep(max_duration * 2);
+    std::thread::sleep(max_duration + Duration::from_millis(500));
     assert_describe_code(describe(&mut s, b'P', "pf"), "25P02");
     assert_describe_code(describe(&mut s, b'S', "sf"), "25P02");
     // Describe が未通知の 54000 を消費していないこと。

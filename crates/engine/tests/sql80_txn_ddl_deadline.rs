@@ -279,7 +279,15 @@ fn assert_ctas_left_nothing(core: &EngineCore) {
 
 #[test]
 fn ctas_after_the_duration_limit_is_54000_and_leaves_nothing() {
-    let (core, _g) = new_core("sql3934-deadline-after", Duration::from_millis(150));
+    // 期限切れにする Tx だけを短い上限にし、後始末の確認（`assert_ctas_left_nothing`）は長い上限で行う。
+    let (core, _g) = new_core("sql3934-deadline-after", Duration::from_secs(600));
+    let expiring = |max_duration| {
+        SessionTransaction::new(TransactionLimits {
+            max_duration,
+            max_statements: 1000,
+        })
+    };
+    const PAST: Duration = Duration::from_millis(250);
     let mut session = ddl_session();
     auto(
         &core,
@@ -291,14 +299,21 @@ fn ctas_after_the_duration_limit_is_54000_and_leaves_nothing() {
         &mut session,
         "INSERT INTO t (id, k) VALUES (1, 1), (2, 2) USING OPERATION_ID 'seed'",
     );
-    // 明示 Tx（DDL を積む前・後）。上限は Tx の開始から数える。
-    for pre in [None, Some("CREATE TABLE early (n INTEGER)")] {
-        let mut txn = core.new_session_transaction();
+    // 明示 Tx（DDL を積む前・後）。上限は Tx の開始から数える。先に積む DDL は上限の内側で
+    // 終わる必要があるため、その場合だけ上限に余裕を持たせる。
+    for (pre, limit) in [
+        (None, Duration::from_millis(150)),
+        (
+            Some("CREATE TABLE early (n INTEGER)"),
+            Duration::from_secs(2),
+        ),
+    ] {
+        let mut txn = expiring(limit);
         tx(&core, &mut session, &mut txn, "BEGIN").expect("begin");
         if let Some(pre) = pre {
             tx(&core, &mut session, &mut txn, pre).expect("ddl inside the limit");
         }
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(limit + PAST);
         let err = tx(&core, &mut session, &mut txn, CTAS_OP).expect_err("duration limit");
         assert_eq!(err.wire_code(), "54000", "{pre:?}");
         assert_eq!(txn.status(), TransactionStatus::Failed);
@@ -306,10 +321,11 @@ fn ctas_after_the_duration_limit_is_54000_and_leaves_nothing() {
         assert_ctas_left_nothing(&core);
     }
     // 暗黙 Tx も同じ上限を受ける。
-    let mut txn = core.new_session_transaction();
+    let limit = Duration::from_millis(150);
+    let mut txn = expiring(limit);
     core.begin_implicit_transaction(&mut txn, &session)
         .expect("begin implicit");
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(limit + PAST);
     let err = tx(&core, &mut session, &mut txn, CTAS_OP).expect_err("duration limit");
     assert_eq!(err.wire_code(), "54000");
     txn.abort_implicit();

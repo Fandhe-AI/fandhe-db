@@ -305,7 +305,8 @@ fn extended_query_sync_status_follows_deferred_writer_states() {
 /// 次の文は `54000`・`'E'`、`ROLLBACK` で `'I'`。待っている間も他接続は書き込め、接続は切れない。
 #[test]
 fn expired_transaction_without_writer_reports_e_on_next_statement() {
-    let max_duration = Duration::from_millis(200);
+    // 上限の内側で終わるべき操作が、混雑した CI でも期限に当たらない長さにする。
+    let max_duration = Duration::from_secs(2);
     let (core, _g) = new_core("wire19-2410-s7", 150, Some(max_duration));
     let users_path = write_user_store_file(&USERS);
     let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
@@ -313,7 +314,7 @@ fn expired_transaction_without_writer_reports_e_on_next_statement() {
 
     run_ok(&mut a, "BEGIN", "BEGIN", b'T');
     run_select(&mut a, b'T');
-    std::thread::sleep(max_duration * 2);
+    std::thread::sleep(max_duration + Duration::from_millis(500));
 
     run_ok(&mut b, &insert(1), "INSERT 0 1", b'I');
     run_err(&mut a, SELECT, "54000", b'E');
