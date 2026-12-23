@@ -3324,7 +3324,7 @@ fn oid_ddl_arms(parsed: &ParsedSql) -> bool {
     }
 }
 
-/// writer を取る前に払い出しの先取りを確保する文（SCHEMA 配下の作成が起きうる文）の DDL 文種。
+/// writer を取る前に払い出しの先取りを確保する文（SCHEMA・その配下などの作成が起きうる文）の DDL 文種。
 /// 個数は固定の標準量で、文ごとの見積もりはしない。先取りの前に同じ文種の権限検査を通すために返す。
 fn oid_prefetch_kind(parsed: &ParsedSql) -> Option<crate::sql::privilege_gate::DdlStatementKind> {
     use crate::sql::privilege_gate::DdlStatementKind as K;
@@ -3338,7 +3338,7 @@ fn oid_prefetch_kind(parsed: &ParsedSql) -> Option<crate::sql::privilege_gate::D
         ParsedSql::CreateType(_) => Some(K::CreateType),
         ParsedSql::CreateSequence(_) => Some(K::CreateSequence),
         ParsedSql::AlterTable(_) => Some(K::AlterTable),
-        ParsedSql::CreateSchema(stmt) if !stmt.elements.is_empty() => Some(K::CreateSchema),
+        ParsedSql::CreateSchema(_) => Some(K::CreateSchema),
         ParsedSql::Statement(crate::sql::allowlist::Statement::CreateFunction { .. }) => {
             Some(K::CreateFunction)
         }
@@ -12001,12 +12001,14 @@ impl EngineCore {
     }
 
     /// 先取りが要るか。SCHEMA を持たないテナントの `public` 向け DDL では、台帳の表・追加の commit を作らない。
-    /// 要素つき `CREATE SCHEMA` は同じ文の中で SCHEMA 配下を作るため常に要る。
+    /// `CREATE SCHEMA` は SCHEMA 自体が OID を持つため要る。静的に拒否される名前（不正・予約名・組み込み名）
+    /// では先取りせず、本体の拒否を先取りの commit やロック待ちより優先する。
     fn oid_prefetch_needed(&self, ctx: &PolicyContext, parsed: &ParsedSql) -> bool {
         if let ParsedSql::CreateSchema(stmt) = parsed.peel_session_route() {
-            if !stmt.elements.is_empty() {
-                return true;
-            }
+            let name = stmt.name.as_str();
+            return crate::catalog::namespace::precheck_create_schema(ctx.tenant_id(), name)
+                .is_ok()
+                && !crate::catalog::namespace::is_builtin_schema_name(name);
         }
         if creates_tenant_object(parsed) {
             return true;

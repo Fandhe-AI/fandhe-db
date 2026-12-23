@@ -98,6 +98,22 @@ fn kinds(rows: &[(u32, OidObjectKind, String)]) -> Vec<u8> {
     k
 }
 
+/// 払い出し器を「枠が無い状態」にする。台帳と衝突しないよう、既存の最大値の次から始める。
+fn drain_headroom(core: &EngineCore, scope: &str) {
+    let next = ledger_all(core, scope)
+        .iter()
+        .map(|r| r.0 + 1)
+        .max()
+        .unwrap_or(TENANT_OID_MIN);
+    core.storage
+        .oid_allocator()
+        .set_state_for_test(scope, next, next);
+}
+
+fn oid_by_kind(rows: &[(u32, OidObjectKind, String)], kind: OidObjectKind) -> u32 {
+    rows.iter().find(|r| r.1 == kind).expect("row of kind").0
+}
+
 fn scope_table_exists(core: &EngineCore) -> bool {
     let w = core.storage.db().begin_write().expect("begin");
     let found = w
@@ -128,8 +144,9 @@ fn schema_objects_get_one_oid_each_in_the_tenant_range() {
     let mut s = session();
     create_all_kinds(&core, A, &mut s);
     let rows = ledger(&core, A);
-    // 表・暗黙 SEQUENCE（n の SERIAL）・SEQUENCE・ビュー・matview・索引・ENUM。
+    // SCHEMA・表・暗黙 SEQUENCE（n の SERIAL）・SEQUENCE・ビュー・matview・索引・ENUM。
     let mut want = vec![
+        OidObjectKind::Schema,
         OidObjectKind::Table,
         OidObjectKind::Sequence,
         OidObjectKind::Sequence,
@@ -174,7 +191,7 @@ fn public_objects_and_noop_ddl_do_not_touch_the_ledger() {
     run(&core, A, &mut s, "CREATE SCHEMA s");
     run(&core, A, &mut s, "CREATE TABLE s.t (a TEXT)");
     let before = ledger(&core, A);
-    assert_eq!(before.len(), 1);
+    assert_eq!(before.len(), 2);
     run(&core, A, &mut s, "CREATE TABLE IF NOT EXISTS s.t (a TEXT)");
     run(&core, A, &mut s, "CREATE VIEW s.v AS SELECT a FROM s.t");
     let with_view = ledger(&core, A);
@@ -211,14 +228,20 @@ fn drops_remove_rows_and_values_are_not_reused() {
     ] {
         run(&core, A, &mut s, sql);
     }
-    // 表と暗黙 SEQUENCE だけが残る。
-    assert_eq!(ledger(&core, A).len(), 2);
+    // SCHEMA・表・暗黙 SEQUENCE だけが残る。
+    assert_eq!(ledger(&core, A).len(), 3);
     run(&core, A, &mut s, "DROP TABLE s.t");
-    assert!(ledger_all(&core, A).is_empty());
+    assert_eq!(
+        kinds(&ledger_all(&core, A)),
+        vec![OidObjectKind::Schema.to_code()]
+    );
     run(&core, A, &mut s, "CREATE TABLE s.t (a TEXT)");
     let rows = ledger(&core, A);
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].0 > max_before, "dropped values must not be reused");
+    assert_eq!(rows.len(), 2);
+    assert!(
+        oid_by_kind(&rows, OidObjectKind::Table) > max_before,
+        "dropped values must not be reused"
+    );
 }
 
 #[test]
@@ -227,10 +250,11 @@ fn cascading_drops_clear_every_dependent_row() {
     let mut s = session();
     create_all_kinds(&core, A, &mut s);
     run(&core, A, &mut s, "DROP TABLE s.t CASCADE");
-    // 残るのは表に属さない SEQUENCE と ENUM 型。
+    // 残るのは SCHEMA と、表に属さない SEQUENCE と ENUM 型。
     assert_eq!(
         kinds(&ledger(&core, A)),
         vec![
+            OidObjectKind::Schema.to_code(),
             OidObjectKind::Sequence.to_code(),
             OidObjectKind::EnumType.to_code()
         ]
@@ -246,13 +270,16 @@ fn cascading_drops_clear_every_dependent_row() {
     ] {
         run(&core, A, &mut s, sql);
     }
-    assert_eq!(ledger(&core, A).len(), 3);
+    assert_eq!(ledger(&core, A).len(), 4);
     run(&core, A, &mut s, "ALTER TABLE s.t DROP COLUMN a");
-    assert_eq!(ledger(&core, A).len(), 2);
+    assert_eq!(ledger(&core, A).len(), 3);
     run(&core, A, &mut s, "ALTER TABLE s.t DROP COLUMN n");
     assert_eq!(
         kinds(&ledger(&core, A)),
-        vec![OidObjectKind::Table.to_code()]
+        vec![
+            OidObjectKind::Schema.to_code(),
+            OidObjectKind::Table.to_code()
+        ]
     );
 }
 
@@ -310,7 +337,7 @@ fn another_tenants_activity_never_moves_this_tenants_oids() {
     }
     run(&core, A, &mut s, "CREATE TABLE s.t (a TEXT)");
     let a_before = ledger(&core, A);
-    assert_eq!(a_before.len(), 1);
+    assert_eq!(a_before.len(), 2);
     // B の作成・削除・ROLLBACK・SAVEPOINT の巻き戻し・失敗。
     run(&core, B, &mut s, "CREATE TABLE s.t (a TEXT)");
     run(&core, B, &mut s, "CREATE TABLE s.u (a TEXT)");
@@ -327,7 +354,7 @@ fn another_tenants_activity_never_moves_this_tenants_oids() {
     // A の次の作成は直前の値 + 1。
     run(&core, A, &mut s, "CREATE TABLE s.t2 (a TEXT)");
     // 表の直後に行型・配列型が続くので、次の表は表の OID + 3。
-    let last = a_before[0].0 + 2;
+    let last = oid_by_kind(&a_before, OidObjectKind::Table) + 2;
     assert!(ledger(&core, A).iter().any(|r| r.0 == last + 1));
     // B の範囲はそれぞれ自分の開始位置から始まる。
     assert!(ledger(&core, B).iter().all(|r| r.0 >= TENANT_OID_MIN));
@@ -353,7 +380,10 @@ fn exhausted_scope_rejects_schema_ddl_only() {
         assert_eq!(e.wire_code(), "54000", "{sql}");
         assert!(e.to_string().contains(OID_RANGE_EXHAUSTED), "{sql}");
     }
-    assert!(ledger_all(&core, A).is_empty());
+    assert_eq!(
+        kinds(&ledger_all(&core, A)),
+        vec![OidObjectKind::Schema.to_code()]
+    );
     // public と他テナントは通る。
     run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
     run(&core, B, &mut s, "CREATE TABLE s.t (a TEXT)");
@@ -373,7 +403,7 @@ fn first_use_succeeds_in_autocommit() {
     let mut s = session();
     run(&core, A, &mut s, "CREATE SCHEMA s");
     run(&core, A, &mut s, "CREATE TABLE s.t (a TEXT)");
-    assert_eq!(ledger(&core, A).len(), 1);
+    assert_eq!(ledger(&core, A).len(), 2);
 }
 
 #[test]
@@ -382,16 +412,14 @@ fn first_use_succeeds_in_explicit_txn_after_other_writes() {
     let mut s = session();
     run(&core, A, &mut s, "CREATE SCHEMA s");
     run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
-    // 作成済みの SCHEMA の状態を持たない新しい払い出し器で、DML の後に DDL を流す。
-    core.storage
-        .oid_allocator()
-        .set_state_for_test(A, TENANT_OID_MIN, TENANT_OID_MIN);
+    // 先取りの枠が無い状態で、DML の後に DDL を流す。
+    drain_headroom(&core, A);
     let mut txn = core.new_session_transaction();
     txn_run(&core, A, &mut s, &mut txn, "BEGIN");
     txn_run(&core, A, &mut s, &mut txn, "SELECT a FROM p");
     txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
     txn_run(&core, A, &mut s, &mut txn, "COMMIT");
-    assert_eq!(ledger(&core, A).len(), 1);
+    assert_eq!(ledger(&core, A).len(), 2);
 }
 
 #[test]
@@ -406,7 +434,7 @@ fn first_use_succeeds_in_implicit_txn() {
     txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
     txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.u (a TEXT)");
     txn.commit_implicit(&mut s).expect("commit");
-    assert_eq!(ledger(&core, A).len(), 2);
+    assert_eq!(ledger(&core, A).len(), 3);
 }
 
 // tracked: #3345, #3346
@@ -442,12 +470,10 @@ fn prefetch_commit_does_not_raise_serialization_failure() {
         let mut s2 = session();
         run(&core, B, &mut s2, "CREATE TABLE s.x (a TEXT)");
         // 自分の Tx の最初の書き込みで先取りが走る（B は先取り済み、A は未先取りの状態にしてから）。
-        core.storage
-            .oid_allocator()
-            .set_state_for_test(A, TENANT_OID_MIN, TENANT_OID_MIN);
+        drain_headroom(&core, A);
         txn_run(&core, A, &mut s1, &mut txn, "CREATE TABLE s.y (a TEXT)");
         txn_run(&core, A, &mut s1, &mut txn, "COMMIT");
-        assert_eq!(ledger(&core, A).len(), 1, "change_log={change_log}");
+        assert_eq!(ledger(&core, A).len(), 2, "change_log={change_log}");
     }
 }
 
@@ -455,8 +481,10 @@ fn prefetch_commit_does_not_raise_serialization_failure() {
 #[test]
 fn denied_ddl_does_not_prefetch() {
     let (core, _g) = new_core("oid-ddl-denied-prefetch");
-    let mut ok = session();
-    run(&core, A, &mut ok, "CREATE SCHEMA s");
+    // guard の無い直接の作成なので、台帳の表はまだ無い。
+    core.storage
+        .create_schema(A, "s", false)
+        .expect("create schema");
     assert!(!scope_table_exists(&core));
     let mut denied = SessionState::default();
     assert_eq!(
@@ -488,7 +516,10 @@ fn suspended_rejects_only_oid_allocating_ddl() {
     txn_run(&core, A, &mut s, &mut txn, "UPDATE p SET a = 'z'");
     txn_run(&core, A, &mut s, &mut txn, "COMMIT");
     assert_eq!(code(&core, A, &mut s, "CREATE TABLE s.t (a TEXT)"), "55000");
-    assert!(ledger_all(&core, A).is_empty());
+    assert_eq!(
+        kinds(&ledger_all(&core, A)),
+        vec![OidObjectKind::Schema.to_code()]
+    );
 }
 
 /// 待たない取得で writer を得た明示 Tx でも、先取りの枠が確保され SCHEMA 配下の作成が `54000` にならない。
@@ -500,15 +531,13 @@ fn nowait_writer_txn_can_create_schema_objects() {
         let mut s = session();
         run(&core, A, &mut s, "CREATE SCHEMA s");
         run(&core, A, &mut s, "CREATE TABLE p (a TEXT)");
-        core.storage
-            .oid_allocator()
-            .set_state_for_test(A, TENANT_OID_MIN, TENANT_OID_MIN);
+        drain_headroom(&core, A);
         let mut txn = core.new_session_transaction();
         txn_run(&core, A, &mut s, &mut txn, "BEGIN");
         txn_run(&core, A, &mut s, &mut txn, lock);
         txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
         txn_run(&core, A, &mut s, &mut txn, "COMMIT");
-        assert_eq!(ledger(&core, A).len(), 1, "{lock}");
+        assert_eq!(ledger(&core, A).len(), 2, "{lock}");
     }
 }
 
@@ -533,7 +562,7 @@ fn rename_and_set_schema_keep_oids_and_drop_leaves_no_rows() {
         run(&core, A, &mut s, sql);
     }
     let before = ledger(&core, A);
-    assert_eq!(before.len(), 4);
+    assert_eq!(before.len(), 6);
 
     // 明示 Tx の ROLLBACK では台帳も元に戻る。
     let mut txn = core.new_session_transaction();
@@ -561,8 +590,9 @@ fn rename_and_set_schema_keep_oids_and_drop_leaves_no_rows() {
 
     run(&core, A, &mut s, "DROP TABLE s2.u");
     run(&core, A, &mut s, "DROP SEQUENCE s.r");
-    assert!(
-        ledger_all(&core, A).is_empty(),
+    assert_eq!(
+        kinds(&ledger_all(&core, A)),
+        vec![OidObjectKind::Schema.to_code(); 2],
         "renamed objects must leave no rows behind after DROP"
     );
 }
@@ -589,7 +619,7 @@ fn schemaless_explicit_dml_txn_skips_prefetch_commit() {
     }
 }
 
-/// 省いた Tx の後から払い出しを要する文が来たら固定文言の `54000` で拒否し、再試行は先取りして成功する。
+/// 省いた Tx の後から払い出しを要する文（`CREATE SCHEMA`）が来たら固定文言の `54000` で拒否し、再試行は先取りして成功する。
 #[test]
 fn skipped_prefetch_then_allocating_ddl_fails_closed_and_retry_converges() {
     let (core, _g) = new_core("oid-ddl-skip-retry");
@@ -599,9 +629,8 @@ fn skipped_prefetch_then_allocating_ddl_fails_closed_and_retry_converges() {
         let mut txn = core.new_session_transaction();
         txn_run(&core, A, s, &mut txn, "BEGIN");
         txn_run(&core, A, s, &mut txn, "INSERT INTO p (a) VALUES ('x')");
-        txn_run(&core, A, s, &mut txn, "CREATE SCHEMA s");
         let err = core
-            .execute_sql_in_txn(&ctx(A), s, &mut txn, "CREATE TABLE s.t (a TEXT)")
+            .execute_sql_in_txn(&ctx(A), s, &mut txn, "CREATE SCHEMA s")
             .err();
         (txn, err)
     };
@@ -620,7 +649,7 @@ fn skipped_prefetch_then_allocating_ddl_fails_closed_and_retry_converges() {
     txn_run(&core, A, &mut s, &mut txn, "CREATE SCHEMA s");
     txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
     txn_run(&core, A, &mut s, &mut txn, "COMMIT");
-    assert_eq!(ledger(&core, A).len(), 1);
+    assert_eq!(ledger(&core, A).len(), 2);
 }
 
 /// DDL から始まる明示 Tx は、SCHEMA を持たないテナントでも初回から成功する。
@@ -633,7 +662,7 @@ fn schemaless_explicit_txn_starting_with_ddl_succeeds_first_time() {
     txn_run(&core, A, &mut s, &mut txn, "CREATE SCHEMA s");
     txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
     txn_run(&core, A, &mut s, &mut txn, "COMMIT");
-    assert_eq!(ledger(&core, A).len(), 1);
+    assert_eq!(ledger(&core, A).len(), 2);
 }
 
 /// 判定は自テナントの状態だけで決まる。他テナントが SCHEMA を持っていても、A の省略・拒否は変わらない。
@@ -652,15 +681,13 @@ fn skip_decision_ignores_other_tenants_state() {
     assert_eq!(core.storage.write_txn_creations(), before + 1);
     // 逆向き: A が SCHEMA を持てば、B が持たなくても A は先取りする。
     run(&core, A, &mut s, "CREATE SCHEMA s");
-    core.storage
-        .oid_allocator()
-        .set_state_for_test(A, TENANT_OID_MIN, TENANT_OID_MIN);
+    drain_headroom(&core, A);
     let mut txn = core.new_session_transaction();
     txn_run(&core, A, &mut s, &mut txn, "BEGIN");
     txn_run(&core, A, &mut s, &mut txn, "INSERT INTO p (a) VALUES ('x')");
     txn_run(&core, A, &mut s, &mut txn, "CREATE TABLE s.t (a TEXT)");
     txn_run(&core, A, &mut s, &mut txn, "COMMIT");
-    assert_eq!(ledger(&core, A).len(), 1);
+    assert_eq!(ledger(&core, A).len(), 2);
 }
 
 /// `NOWAIT` の `LOCK TABLE` 起点でも省き、後続の DML は成功する。
@@ -683,4 +710,136 @@ fn nowait_lock_in_schemaless_tenant_skips_prefetch() {
     txn_run(&core, A, &mut s, &mut txn, "COMMIT");
     assert_eq!(core.storage.write_txn_creations(), before + 1);
     assert!(!scope_table_exists(&core));
+}
+
+fn schema_rows(rows: &[(u32, OidObjectKind, String)]) -> Vec<(u32, String)> {
+    rows.iter()
+        .filter(|r| r.1 == OidObjectKind::Schema)
+        .map(|r| (r.0, r.2.clone()))
+        .collect()
+}
+
+/// 全経路の `CREATE SCHEMA` が、新しい DB の最初の 1 回で SCHEMA 自体の行を 1 件作る。
+#[test]
+fn every_create_schema_path_assigns_one_oid() {
+    for (i, sql) in [
+        "CREATE SCHEMA s",
+        "CREATE SCHEMA IF NOT EXISTS s",
+        "CREATE SCHEMA s CREATE TABLE t (a TEXT)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _g) = new_core(&format!("oid-schema-auto-{i}"));
+        let mut s = session();
+        run(&core, A, &mut s, sql);
+        assert_eq!(schema_rows(&ledger_all(&core, A)).len(), 1, "{sql}");
+
+        let (core, _g) = new_core(&format!("oid-schema-txn-{i}"));
+        let mut txn = core.new_session_transaction();
+        txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+        txn_run(&core, A, &mut s, &mut txn, sql);
+        let inside = {
+            let w = txn.write_txn().expect("writer");
+            scan_reverse_in_txn(w, A, TENANT_OID_MIN, TENANT_OID_MAX, MAX_REVERSE_SCAN)
+                .expect("scan")
+        };
+        assert_eq!(schema_rows(&inside).len(), 1, "{sql}");
+        txn_run(&core, A, &mut s, &mut txn, "COMMIT");
+        assert_eq!(schema_rows(&ledger_all(&core, A)), schema_rows(&inside));
+
+        let (core, _g) = new_core(&format!("oid-schema-implicit-{i}"));
+        let mut s = session();
+        assert!(s.bind_resolution_tenant(A));
+        let mut txn = core.new_session_transaction();
+        core.begin_implicit_transaction(&mut txn, &s)
+            .expect("begin implicit");
+        txn_run(&core, A, &mut s, &mut txn, sql);
+        txn.commit_implicit(&mut s).expect("commit");
+        assert_eq!(schema_rows(&ledger_all(&core, A)).len(), 1, "{sql}");
+    }
+}
+
+#[test]
+fn noop_and_rejected_create_schema_allocate_nothing() {
+    let (core, _g) = new_core("oid-schema-rejected");
+    let mut s = session();
+    run(&core, A, &mut s, "CREATE SCHEMA IF NOT EXISTS public");
+    assert_eq!(code(&core, A, &mut s, "CREATE SCHEMA pg_x"), "42939");
+    assert_eq!(code(&core, A, &mut s, "CREATE SCHEMA public"), "42P06");
+    assert!(
+        !scope_table_exists(&core),
+        "rejected names must not prefetch"
+    );
+
+    run(&core, A, &mut s, "CREATE SCHEMA s");
+    let before = ledger_all(&core, A);
+    let state = core.storage.oid_allocator().state_for_test(A);
+    run(&core, A, &mut s, "CREATE SCHEMA IF NOT EXISTS s");
+    assert_eq!(code(&core, A, &mut s, "CREATE SCHEMA s"), "42P06");
+    assert_eq!(ledger_all(&core, A), before);
+    assert_eq!(core.storage.oid_allocator().state_for_test(A), state);
+
+    // 要素の作成に失敗した要素つき作成は、SCHEMA も行も残さない。
+    assert_eq!(
+        code(
+            &core,
+            A,
+            &mut s,
+            "CREATE SCHEMA u CREATE TABLE t (a TEXT) CREATE TABLE t (a TEXT)"
+        ),
+        "42P07"
+    );
+    assert_eq!(ledger_all(&core, A), before);
+    assert_eq!(code(&core, A, &mut s, "DROP SCHEMA u"), "3F000");
+}
+
+#[test]
+fn drop_schema_removes_its_row_and_never_reuses_the_value() {
+    for (i, drop_sql) in ["DROP SCHEMA s", "DROP SCHEMA s CASCADE"]
+        .into_iter()
+        .enumerate()
+    {
+        let (core, _g) = new_core(&format!("oid-schema-drop-{i}"));
+        let mut s = session();
+        run(&core, A, &mut s, "CREATE SCHEMA s");
+        let first = schema_rows(&ledger_all(&core, A))[0].0;
+        run(&core, A, &mut s, drop_sql);
+        assert!(ledger_all(&core, A).is_empty(), "{drop_sql}");
+        run(&core, A, &mut s, "CREATE SCHEMA s");
+        assert!(schema_rows(&ledger_all(&core, A))[0].0 > first);
+        // 中身のある RESTRICT は拒否され、行が残る。
+        run(&core, A, &mut s, "CREATE TABLE s.t (a TEXT)");
+        let before = ledger_all(&core, A);
+        assert_eq!(code(&core, A, &mut s, "DROP SCHEMA s"), "2BP01");
+        assert_eq!(ledger_all(&core, A), before);
+        run(&core, A, &mut s, "DROP SCHEMA s CASCADE");
+        assert!(ledger_all(&core, A).is_empty());
+    }
+}
+
+#[test]
+fn suspended_and_exhausted_reject_new_schemas_only() {
+    let (core, _g) = new_core("oid-schema-suspended");
+    let mut s = session();
+    run(&core, A, &mut s, "CREATE SCHEMA s");
+    let mut core = core;
+    core.storage
+        .advance_restore_generation_with_floor(0)
+        .expect("advance");
+    for sql in ["CREATE SCHEMA u", "CREATE SCHEMA u CREATE TABLE t (a TEXT)"] {
+        assert_eq!(code(&core, A, &mut s, sql), "55000", "{sql}");
+    }
+    assert_eq!(code(&core, A, &mut s, "DROP SCHEMA u"), "3F000");
+    run(&core, A, &mut s, "CREATE SCHEMA IF NOT EXISTS s");
+    run(&core, A, &mut s, "ALTER SCHEMA s RENAME TO s2");
+    run(&core, A, &mut s, "DROP SCHEMA s2");
+    assert!(ledger_all(&core, A).is_empty());
+
+    let (core, _g) = new_core("oid-schema-exhausted");
+    core.storage
+        .oid_allocator()
+        .set_state_for_test(A, TENANT_OID_MAX + 1, TENANT_OID_MAX + 1);
+    assert_eq!(code(&core, A, &mut s, "CREATE SCHEMA s"), "54000");
+    assert_eq!(code(&core, A, &mut s, "DROP SCHEMA s"), "3F000");
 }

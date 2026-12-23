@@ -75,3 +75,31 @@ fn nothing_to_assign_on_an_empty_database() {
     assert_eq!(sum, OidBackfillSummary::default());
     assert_eq!(s.write_txn_creations(), creations);
 }
+
+#[test]
+fn schema_batch_skips_foreign_and_vanished_ids() {
+    let (_d, s) = open("backfill-schema-alive");
+    for (tenant, name) in [(A, "mine"), ("b", "theirs")] {
+        s.create_schema(tenant, name, false).expect("schema");
+    }
+    let mine = s.schema_id(A, "mine").expect("id").expect("some");
+    let theirs = s.schema_id("b", "theirs").expect("id").expect("some");
+    let batch: Vec<Candidate> = [mine, theirs, theirs + 100]
+        .into_iter()
+        .map(|id| Candidate {
+            order: (String::new(), 0, String::new()),
+            kind: OidObjectKind::Schema,
+            key: oid_ddl::schema_ledger_key(id).expect("key"),
+        })
+        .collect();
+    let n = run_batch(&s, A, &batch, 3, &mut |_, _| false, 0).expect("batch");
+    assert_eq!(n, Some(1));
+    for (id, present) in [(mine, true), (theirs, false), (theirs + 100, false)] {
+        let key = oid_ddl::schema_ledger_key(id).expect("key");
+        assert_eq!(
+            lookup(&s, OidObjectKind::Schema, &key).is_some(),
+            present,
+            "{id}"
+        );
+    }
+}

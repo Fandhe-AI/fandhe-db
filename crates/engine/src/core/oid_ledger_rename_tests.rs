@@ -87,6 +87,10 @@ fn oid_of(rows: &Rows, kind: OidObjectKind, name: &str) -> u32 {
         .0
 }
 
+fn only_schema(rows: &Rows) -> bool {
+    rows.len() == 1 && rows[0].1 == OidObjectKind::Schema
+}
+
 fn max_oid(rows: &Rows) -> u32 {
     rows.iter().map(|r| r.0).max().expect("non-empty ledger")
 }
@@ -150,20 +154,17 @@ fn full_rollback_never_reuses_an_oid_read_inside_the_txn() {
     let inside = ledger_in_txn(&txn, A);
     assert_eq!(
         inside.len(),
-        3,
-        "the uncommitted table, row type and array type are readable in the txn"
+        4,
+        "the schema and the uncommitted table, row type and array type are readable in the txn"
     );
     let x = max_oid(&inside);
     txn_run(&core, A, &mut s, &mut txn, "ROLLBACK");
-    assert!(ledger(&core, A).is_empty());
+    assert!(only_schema(&ledger(&core, A)));
     run(&core, A, &mut s, "CREATE TABLE s.a (a TEXT)");
     let rows = ledger(&core, A);
-    assert_eq!(rows.len(), 3);
-    assert!(
-        rows[0].0 > x,
-        "{} must be above the rolled back {x}",
-        rows[0].0
-    );
+    assert_eq!(rows.len(), 4);
+    let table = oid_of(&rows, OidObjectKind::Table, "a");
+    assert!(table > x, "{table} must be above the rolled back {x}");
     assert_ledger_consistent(&core, A);
 }
 
@@ -180,10 +181,13 @@ fn rollback_to_savepoint_never_reuses_oids_before_and_after_writes() {
     let x = max_oid(&ledger_in_txn(&txn, A));
     txn_run(&core, A, &mut s, &mut txn, "ROLLBACK TO sp");
     assert_eq!(txn.status(), TransactionStatus::InTransaction);
-    assert!(ledger_in_txn(&txn, A).is_empty());
+    assert!(only_schema(&ledger_in_txn(&txn, A)));
     txn_run(&core, A, &mut s, &mut txn, "CREATE SEQUENCE s.q");
     let again = ledger_in_txn(&txn, A);
-    assert!(again[0].0 > x, "restorable savepoint reused {x}");
+    assert!(
+        oid_of(&again, OidObjectKind::Sequence, "q") > x,
+        "restorable savepoint reused {x}"
+    );
     txn_run(&core, A, &mut s, &mut txn, "COMMIT");
     assert!(!ledger(&core, A).iter().any(|r| r.0 == x));
 
@@ -292,8 +296,8 @@ fn oids_survive_restart_and_rename_and_rolled_back_values_stay_skipped() {
     };
     assert_eq!(
         before.len(),
-        18,
-        "8 objects plus 4 row types, 5 array types and 1 SERIAL default"
+        20,
+        "2 schemas, 8 objects plus 4 row types, 5 array types and 1 SERIAL default"
     );
 
     let core = open_core(&path);
@@ -457,4 +461,66 @@ fn catalog_reads_stay_rejected_after_rename_and_rollback() {
     ] {
         assert_eq!(code(&core, A, &mut s, sql), "0A000", "{sql}");
     }
+}
+
+#[test]
+fn schema_oid_survives_rename_and_reopen() {
+    let path = unique_db_path("oid-rn-schema");
+    let _g = CleanupGuard(path.clone());
+    let before = {
+        let core = open_core(&path);
+        let mut s = session();
+        run(&core, A, &mut s, "CREATE SCHEMA s");
+        let before = ledger(&core, A);
+        run(&core, A, &mut s, "ALTER SCHEMA s RENAME TO s2");
+        assert_eq!(ledger(&core, A), before);
+        before
+    };
+    let core = open_core(&path);
+    assert_eq!(ledger(&core, A), before);
+}
+
+#[test]
+fn rollback_restores_schema_rows_and_skips_consumed_values() {
+    let (core, _g) = new_core("oid-rn-schema-rollback");
+    let mut s = session();
+    run(&core, A, &mut s, "CREATE SCHEMA keep");
+    let base = ledger(&core, A);
+    let mut highest = max_oid(&base);
+    // 0: ROLLBACK、1: 書き込み前の SAVEPOINT、2: 書き込み後の SAVEPOINT。
+    for mode in 0..3 {
+        let mut txn = core.new_session_transaction();
+        txn_run(&core, A, &mut s, &mut txn, "BEGIN");
+        if mode == 2 {
+            txn_run(&core, A, &mut s, &mut txn, "CREATE SEQUENCE keep.q");
+        }
+        // 書き込み前の Tx は writer を持たないため、確定済みの内容が残る状態になる。
+        let kept = if mode == 2 {
+            ledger_in_txn(&txn, A)
+        } else {
+            base.clone()
+        };
+        if mode > 0 {
+            txn_run(&core, A, &mut s, &mut txn, "SAVEPOINT sp");
+        }
+        txn_run(&core, A, &mut s, &mut txn, "CREATE SCHEMA gone");
+        let made = max_oid(&ledger_in_txn(&txn, A));
+        assert!(made > highest, "mode {mode}");
+        highest = made;
+        if mode < 2 {
+            txn_run(&core, A, &mut s, &mut txn, "DROP SCHEMA keep");
+        }
+        if mode == 0 {
+            txn_run(&core, A, &mut s, &mut txn, "ROLLBACK");
+            assert_eq!(ledger(&core, A), base);
+        } else {
+            txn_run(&core, A, &mut s, &mut txn, "ROLLBACK TO sp");
+            assert_eq!(sorted(ledger_in_txn(&txn, A)), sorted(kept), "mode {mode}");
+            txn_run(&core, A, &mut s, &mut txn, "ROLLBACK");
+        }
+        assert_eq!(ledger(&core, A), base, "mode {mode}");
+    }
+    run(&core, A, &mut s, "CREATE SCHEMA next");
+    assert!(max_oid(&ledger(&core, A)) > highest);
+    assert_ledger_consistent(&core, A);
 }
