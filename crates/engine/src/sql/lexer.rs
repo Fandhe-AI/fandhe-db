@@ -2340,6 +2340,7 @@ mod tests {
     }
 
     /// 形が一致して受理しないものは固定文言で、形が一致しない `operator` は識別子のまま。
+    // intentional: docs/design/regex-matcher.md
     #[test]
     fn operator_construct_rejects_or_leaves_identifiers() {
         for bad in [
