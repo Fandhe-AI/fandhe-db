@@ -144,32 +144,56 @@ pub(crate) fn is_unknown_builtin_marker(name: &str) -> bool {
     name.starts_with(MARKER_PREFIX)
 }
 
-/// `(` 1 個分の走査結果。
+/// 括弧 1 組分の走査結果。
 #[derive(Clone, Copy, Default)]
 struct Paren {
-    /// 対応する `)` の添字（無ければ `None`）。
+    /// `(` の添字側: 対応する `)` の添字。
     close: Option<usize>,
-    /// 直下の段に `FROM`・`FOR`・`SIMILAR` がある（`substring` の専用構文）。
-    substring_syntax: bool,
+    /// `)` の添字側: 対応する `(` の添字。
+    open: Option<usize>,
+    /// 直下の段に `FROM` がある。
+    has_from: bool,
+    /// 直下の段の、`(`・`,` の直後でない位置に `FOR`・`SIMILAR` がある。
+    has_for_or_similar: bool,
+    /// 直下の段にカンマがある。
+    has_comma: bool,
 }
 
-/// `(` の添字ごとの対応表を 1 回の走査で作る（名前ごとに探索し直さない）。
+impl Paren {
+    /// `substring` の専用構文か。カンマ形の `for`・`similar` は列名。
+    fn substring_syntax(self) -> bool {
+        self.has_from || (self.has_for_or_similar && !self.has_comma)
+    }
+}
+
+/// 括弧の添字ごとの対応表を 1 回の走査で作る（名前ごとに探索し直さない）。
+/// `[` も段に数え、配列のカンマを呼び出しの区切りと取り違えない。
 fn scan_parens(tokens: &[Token]) -> Vec<Paren> {
     let mut out = vec![Paren::default(); tokens.len()];
     let mut stack: Vec<usize> = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         match t {
-            Token::Punct('(') => stack.push(i),
-            Token::Punct(')') => {
-                if let Some(p) = stack.pop().and_then(|o| out.get_mut(o)) {
-                    p.close = Some(i);
+            Token::Punct('(' | '[') => stack.push(i),
+            Token::Punct(')' | ']') => {
+                if let Some(o) = stack.pop() {
+                    if let Some(p) = out.get_mut(o) {
+                        p.close = Some(i);
+                    }
+                    if let Some(p) = out.get_mut(i) {
+                        p.open = Some(o);
+                    }
                 }
             }
-            Token::Keyword(Keyword::From) => mark_substring_syntax(&stack, &mut out),
+            Token::Punct(',') => mark(&stack, &mut out, |p| p.has_comma = true),
+            Token::Keyword(Keyword::From) => mark(&stack, &mut out, |p| p.has_from = true),
             Token::Ident(w)
-                if w.eq_ignore_ascii_case("FOR") || w.eq_ignore_ascii_case("SIMILAR") =>
+                if (w.eq_ignore_ascii_case("FOR") || w.eq_ignore_ascii_case("SIMILAR"))
+                    && !matches!(
+                        i.checked_sub(1).and_then(|p| tokens.get(p)),
+                        Some(Token::Punct('(' | ','))
+                    ) =>
             {
-                mark_substring_syntax(&stack, &mut out)
+                mark(&stack, &mut out, |p| p.has_for_or_similar = true)
             }
             _ => {}
         }
@@ -177,10 +201,27 @@ fn scan_parens(tokens: &[Token]) -> Vec<Paren> {
     out
 }
 
-fn mark_substring_syntax(stack: &[usize], out: &mut [Paren]) {
+fn mark(stack: &[usize], out: &mut [Paren], set: impl FnOnce(&mut Paren)) {
     if let Some(p) = stack.last().and_then(|&o| out.get_mut(o)) {
-        p.substring_syntax = true;
+        set(p);
     }
+}
+
+/// `i` が `AS` を省いた別名の位置（`)` または関係名の直後）か。`DISTINCT ON (..)` の直後は式。
+fn follows_from_item(tokens: &[Token], i: usize, parens: &[Paren], relation: &[bool]) -> bool {
+    let Some(p) = i.checked_sub(1) else {
+        return false;
+    };
+    if matches!(tokens.get(p), Some(Token::Punct(')'))) {
+        let open = parens.get(p).and_then(|x| x.open);
+        let before = |n: usize| {
+            open.and_then(|o| o.checked_sub(n))
+                .and_then(|j| tokens.get(j))
+        };
+        return !(word_in(before(1), &["ON"]) && word_in(before(2), &["DISTINCT"]));
+    }
+    // `LATERAL`・`ONLY` は関係名の位置に現れる構文語で、直後は関数・表の名前。
+    relation.get(p).copied().unwrap_or(false) && !word_in(tokens.get(p), &["LATERAL", "ONLY"])
 }
 
 fn word_in(tok: Option<&Token>, words: &[&str]) -> bool {
@@ -238,7 +279,7 @@ fn resolve_function(tokens: &[Token], i: usize, name: &str, parens: &[Paren]) ->
     }
     if FUNCTIONS.contains(&lower.as_str()) {
         // 専用構文は PostgreSQL でも修飾形を受け付けない。
-        if lower == "substring" && paren.substring_syntax {
+        if lower == "substring" && paren.substring_syntax() {
             return None;
         }
         return Some(name.to_string());
@@ -283,7 +324,11 @@ pub(crate) fn resolve_builtin_names(tokens: &mut [Token]) {
         }
     }
     // 関係名の位置。
+    let mut relation = vec![false; tokens.len()];
     for p in crate::sql::relation_name::relation_positions(tokens).positions {
+        if let Some(r) = relation.get_mut(p.index) {
+            *r = true;
+        }
         if let Some(s) = skip.get_mut(p.index) {
             *s = true;
         }
@@ -295,6 +340,7 @@ pub(crate) fn resolve_builtin_names(tokens: &mut [Token]) {
         for i in 0..tokens.len() {
             if skip.get(i).copied().unwrap_or(true)
                 || !matches!(tokens.get(i + 1), Some(Token::Punct('(')))
+                || follows_from_item(tokens, i, &parens, &relation)
             {
                 continue;
             }
@@ -388,6 +434,24 @@ mod tests {
     }
 
     #[test]
+    fn substring_column_named_for_or_similar_is_not_special_syntax() {
+        for args in [
+            r#"name, "for""#,
+            "name, similar",
+            "name, n + for",
+            "name, -similar",
+            "name || for, 1",
+            "for, 1",
+            r#""for""#,
+        ] {
+            same(
+                &format!("SELECT pg_catalog.substring({args}) FROM t"),
+                &format!("SELECT substring({args}) FROM t"),
+            );
+        }
+    }
+
+    #[test]
     fn unknown_names_become_markers_that_round_trip() {
         for sql in [
             "SELECT pg_catalog.nosuch(1)",
@@ -445,6 +509,15 @@ mod tests {
             "CREATE VIEW v AS SELECT * FROM (SELECT 1 AS a) AS pg_catalog.lower(a)",
             "SELECT pg_catalog.substring('abc' FROM 2)",
             "SELECT pg_catalog.substring('abc' FOR 2)",
+            "SELECT pg_catalog.substring(for FOR 2)",
+            "SELECT pg_catalog.substring(ARRAY[1, 2] FOR 1)",
+            "SELECT pg_catalog.substring(name SIMILAR 'a' ESCAPE '#') FROM t",
+            "SELECT * FROM (SELECT 1) pg_catalog.lower(a)",
+            "SELECT * FROM pg_catalog.generate_series(1, 2) pg_catalog.lower(a)",
+            "SELECT * FROM t pg_catalog.lower(a)",
+            "SELECT * FROM public.t pg_catalog.lower(a)",
+            "SELECT * FROM t, u pg_catalog.lower(a)",
+            "SELECT * FROM t JOIN u pg_catalog.lower(a) ON 1 = 1",
             "SELECT pg_catalog.int4(1.5)",
             "SELECT 'a'::pg_catalog.bpchar",
             "SELECT '1'::pg_catalog._int4",
@@ -463,6 +536,18 @@ mod tests {
                 untouched(sql);
             }
         }
+    }
+
+    #[test]
+    fn calls_after_distinct_on_or_lateral_become_bare() {
+        same(
+            "SELECT DISTINCT ON (lower(a)) pg_catalog.lower(b) FROM t",
+            "SELECT DISTINCT ON (lower(a)) lower(b) FROM t",
+        );
+        same(
+            "SELECT * FROM t, LATERAL pg_catalog.lower(a)",
+            "SELECT * FROM t, LATERAL lower(a)",
+        );
     }
 
     #[test]

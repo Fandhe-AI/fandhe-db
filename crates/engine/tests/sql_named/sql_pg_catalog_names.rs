@@ -149,6 +149,23 @@ fn qualified_builtin_functions_match_unqualified() {
     assert!(got.contains("\"X\""), "{got}");
 }
 
+/// `for`・`similar` という列名は、`substring` の専用構文と取り違えない。
+#[test]
+fn substring_columns_named_for_and_similar_match_unqualified() {
+    let mut w = World::new("pgc-substring-cols");
+    w.ok("CREATE TABLE k (id BIGINT PRIMARY KEY, name TEXT, for INTEGER, similar INTEGER)");
+    w.ok("INSERT INTO k (id, name, for, similar) VALUES (1, 'abc', 2, 2) USING OPERATION_ID 'k'");
+    for sql in [
+        "SELECT pg_catalog.substring(name, \"for\") FROM k LIMIT 1",
+        "SELECT pg_catalog.substring(name, for) FROM k LIMIT 1",
+        "SELECT pg_catalog.substring(name, similar) FROM k LIMIT 1",
+        "SELECT pg_catalog.substring(name, 0 + for, similar) FROM k LIMIT 1",
+        "SELECT pg_catalog.substring(name, for + similar - 2) FROM k LIMIT 1",
+    ] {
+        w.same(sql);
+    }
+}
+
 #[test]
 fn qualified_builtin_casts_match_unqualified() {
     let mut w = World::new("pgc-cast");
@@ -274,6 +291,8 @@ fn other_qualified_positions_stay_rejected() {
         "SELECT pg_catalog.substring('abc' FROM 2)",
         "SELECT pg_catalog.int4(1)",
         "CREATE FUNCTION pg_catalog.f(x) AS x",
+        "SELECT * FROM (SELECT id FROM t) pg_catalog.lower(x) LIMIT 1",
+        "SELECT * FROM t pg_catalog.lower(x, y, z) LIMIT 1",
     ] {
         assert_eq!(w.code(sql), "42601", "{sql}");
     }
