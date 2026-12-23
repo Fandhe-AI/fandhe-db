@@ -416,6 +416,21 @@ PostgreSQL 17 との照合は実機を使えなかったため、本書の「系
 - int2・int4・int8・`oid` から reg は暗黙、reg から int4・int8 は代入、reg から `oid` は暗黙、text から reg は明示の入出力、reg から text は代入の入出力。他は `42846`。
 - 比較は `oid` に寄せて `OidCompare` を使う。算術・並べ替え・集計・集合演算・列型・配列要素は `0A000`（受け皿 #3562）。
 - 解決は最上位の FROM なし SELECT だけ。範囲外の束縛は `0A000`。不在は型 `42704`・スキーマ `3F000`・関数 `42883`。PG17 の `42602` は `42601` に対応づけた。
-- 組み込み表に無い型（vector 系・timetz・varbit など）と、OID を持たない可視オブジェクト（共有の `public` の ENUM・スキーマ）は `0A000`。
-- 照合: `scripts/pg17_compare/reg_types/`（`input`・`describe` は一致。`casts`・`errors`・`fandhe_only_rejections` の差は上の対応づけと受け皿への拒否による）。
-- 固定テスト: `crates/engine/tests/sql_named/sql_reg_types.rs`
+- 組み込み表に無い型（vector 系・timetz・varbit など）と、OID を持たない可視オブジェクト（共有の `public` の ENUM・台帳に行の無い SCHEMA）は `0A000`。
+- 自テナントの SCHEMA の `regnamespace` は、名前と OID を相互に解決する（Issue #4553）。解決は文ごとの可視集合に閉じ、改名の後は新しい名前になる。他テナントの名前は不在と同じ `3F000`・同じ文言、他テナントの OID の値は自テナントに同じ値が無ければ数、あれば自テナントの名前になる。
+- `regnamespace` で残る拒否（いずれも fail-closed）:
+
+  | 形 | SQLSTATE | 理由 |
+  | -- | -- | -- |
+  | `pg_temp` の名前 | `0A000` | 対応しない（オーナー判断） |
+  | 台帳に行の無い SCHEMA の名前（起動時の付与が見送られた DB など）。出力側は一致せず数になる | `0A000` | OID を推測しない |
+  | 明示 Tx で SCHEMA の改名・`CASCADE`・要素つき `CREATE SCHEMA`・消した名前の作り直しを積んだ後の文 | `0A000` | 文ゲートの固定文言。根拠は [explicit-transaction.md](explicit-transaction.md)「#4038 の実装記録」。古い名前を返さない。改名の結果は COMMIT の後に新しい名前で出る（オーナーの確認待ち） |
+
+  空の `CREATE SCHEMA`・空の `DROP SCHEMA` の後の文と、`ROLLBACK TO` で DDL を巻き戻した後の定数 SELECT は、その Tx の状態で解決する。
+- PostgreSQL 17 との差（`regnamespace`）:
+  - USAGE の無い自テナントの SCHEMA は、名前が `3F000`・OID は数になる（PostgreSQL 17 は USAGE が無くても解決する）。可視集合の既存の規則に合わせた（オーナーの確認待ち）。
+  - 引用なしの `CREATE SCHEMA App` は大文字を保つ。入力は PostgreSQL と同じく引用なしの名前を小文字に畳むので、`'"App"'` と指定する。
+  - 名前の構文不正（`a.b` 等）は `42601`（PostgreSQL は `42602`）。
+- 出力の引用は PostgreSQL の `quote_identifier` に合わせ、非予約以外のキーワード（`builtin_catalog.rs` の表）も引用する。同じ規則を使う `regtype` の ENUM 型の表示も同様。`SHOW search_path` の引用は変えていない。
+- 照合: `scripts/pg17_compare/reg_types/`（`input`・`describe` は一致。`casts`・`errors`・`fandhe_only_rejections` の差は上の対応づけと受け皿への拒否による。`user_schema` の差は `42602` と `42601` の対応づけだけ）。
+- 固定テスト: `crates/engine/tests/sql_named/sql_reg_types.rs`・`sql_t40_up/sql4553_regnamespace_txn.rs`
