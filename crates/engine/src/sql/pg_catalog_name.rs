@@ -153,7 +153,7 @@ struct Paren {
     open: Option<usize>,
     /// 直下の段に `FROM` がある。
     has_from: bool,
-    /// 直下の段の、`(`・`,` の直後でない位置に `FOR`・`SIMILAR` がある。
+    /// 直下の段の、式の直後に `FOR`・`SIMILAR` がある。
     has_for_or_similar: bool,
     /// 直下の段にカンマがある。
     has_comma: bool,
@@ -188,10 +188,7 @@ fn scan_parens(tokens: &[Token]) -> Vec<Paren> {
             Token::Keyword(Keyword::From) => mark(&stack, &mut out, |p| p.has_from = true),
             Token::Ident(w)
                 if (w.eq_ignore_ascii_case("FOR") || w.eq_ignore_ascii_case("SIMILAR"))
-                    && !matches!(
-                        i.checked_sub(1).and_then(|p| tokens.get(p)),
-                        Some(Token::Punct('(' | ','))
-                    ) =>
+                    && ends_expression(i.checked_sub(1).and_then(|p| tokens.get(p))) =>
             {
                 mark(&stack, &mut out, |p| p.has_for_or_similar = true)
             }
@@ -201,13 +198,32 @@ fn scan_parens(tokens: &[Token]) -> Vec<Paren> {
     out
 }
 
+/// 式の末尾になり得るトークンか（演算子・`(`・`,` の直後の語は列名）。
+fn ends_expression(tok: Option<&Token>) -> bool {
+    matches!(
+        tok,
+        Some(
+            Token::Ident(_)
+                | Token::QualifiedIdent { .. }
+                | Token::QuotedBoolWord(_)
+                | Token::QuotedCollationName(_)
+                | Token::QuotedNull(_)
+                | Token::StringLiteral(_)
+                | Token::Number(_)
+                | Token::Param(_)
+                | Token::Punct(')' | ']')
+        )
+    )
+}
+
 fn mark(stack: &[usize], out: &mut [Paren], set: impl FnOnce(&mut Paren)) {
     if let Some(p) = stack.last().and_then(|&o| out.get_mut(o)) {
         set(p);
     }
 }
 
-/// `i` が `AS` を省いた別名の位置（`)` または関係名の直後）か。`DISTINCT ON (..)` の直後は式。
+/// `i` が `AS` を省いた別名の位置（`)`・関係名・`WITH ORDINALITY` の直後）か。
+/// `DISTINCT ON (..)` の直後は式。
 fn follows_from_item(tokens: &[Token], i: usize, parens: &[Paren], relation: &[bool]) -> bool {
     let Some(p) = i.checked_sub(1) else {
         return false;
@@ -219,6 +235,11 @@ fn follows_from_item(tokens: &[Token], i: usize, parens: &[Paren], relation: &[b
                 .and_then(|j| tokens.get(j))
         };
         return !(word_in(before(1), &["ON"]) && word_in(before(2), &["DISTINCT"]));
+    }
+    if word_in(tokens.get(p), &["ORDINALITY"])
+        && word_in(p.checked_sub(1).and_then(|j| tokens.get(j)), &["WITH"])
+    {
+        return true;
     }
     // `LATERAL`・`ONLY` は関係名の位置に現れる構文語で、直後は関数・表の名前。
     relation.get(p).copied().unwrap_or(false) && !word_in(tokens.get(p), &["LATERAL", "ONLY"])
@@ -440,6 +461,9 @@ mod tests {
             "name, similar",
             "name, n + for",
             "name, -similar",
+            "-similar",
+            "0 + for",
+            "name || for",
             "name || for, 1",
             "for, 1",
             r#""for""#,
@@ -510,6 +534,8 @@ mod tests {
             "SELECT pg_catalog.substring('abc' FROM 2)",
             "SELECT pg_catalog.substring('abc' FOR 2)",
             "SELECT pg_catalog.substring(for FOR 2)",
+            "SELECT pg_catalog.substring(t.name FOR 2) FROM t",
+            "SELECT * FROM generate_series(1, 2) WITH ORDINALITY pg_catalog.lower(a, n)",
             "SELECT pg_catalog.substring(ARRAY[1, 2] FOR 1)",
             "SELECT pg_catalog.substring(name SIMILAR 'a' ESCAPE '#') FROM t",
             "SELECT * FROM (SELECT 1) pg_catalog.lower(a)",

@@ -293,6 +293,7 @@ fn other_qualified_positions_stay_rejected() {
         "CREATE FUNCTION pg_catalog.f(x) AS x",
         "SELECT * FROM (SELECT id FROM t) pg_catalog.lower(x) LIMIT 1",
         "SELECT * FROM t pg_catalog.lower(x, y, z) LIMIT 1",
+        "SELECT * FROM generate_series(1, 2) WITH ORDINALITY pg_catalog.lower(a, n) LIMIT 1",
     ] {
         assert_eq!(w.code(sql), "42601", "{sql}");
     }
