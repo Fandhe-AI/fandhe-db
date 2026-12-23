@@ -270,6 +270,7 @@ fn set_before_rollback_outside_txn_is_reverted_and_before_commit_is_kept() {
     assert_eq!(after, timeout(&mut s));
 }
 
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
 #[test]
 fn rollback_followed_by_write_runs_and_write_before_commit_is_still_rejected() {
     let (mut s, _addr, _g) = connect();
@@ -292,6 +293,7 @@ fn rollback_followed_by_write_runs_and_write_before_commit_is_still_rejected() {
     );
 }
 
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
 #[test]
 fn and_chain_outside_txn_is_still_rejected() {
     let (mut s, _addr, _g) = connect();
