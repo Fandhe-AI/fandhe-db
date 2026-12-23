@@ -470,6 +470,15 @@ pub fn is_rollback_statement(sql: &str) -> bool {
     !ident_is(rest.first(), "TO")
 }
 
+/// 構文検証まで通る Tx 全体の `ROLLBACK`／`ABORT` か（Issue #4540）。[`is_rollback_statement`] は先頭の語と
+/// `TO` の有無しか見ないため、`ROLLBACK AND CHAIN` や不正な後続句を除く必要がある呼び出し元が使う。
+pub fn is_plain_rollback_statement(sql: &str) -> bool {
+    crate::sql::lexer::tokenize(sql)
+        .ok()
+        .and_then(|tokens| validate_transaction_control_tokens(&tokens).ok())
+        .is_some_and(|v| v.control == TxnControl::Rollback)
+}
+
 /// PL/pgSQL の内部 savepoint の名前（Issue #2227）。NUL を含むため、SQL 字句解析器を通る利用者の
 /// `SAVEPOINT`／`RELEASE`／`ROLLBACK TO` の名前とは決して一致しない。
 const PL_INTERNAL_SAVEPOINT_NAME: &str = "\0plpgsql-exception-block";
@@ -5388,6 +5397,23 @@ mod tests {
         assert!(is_rollback_statement("ABORT;"));
         assert!(is_allowed_while_failed("ROLLBACK TO s1;"));
         assert!(!is_rollback_statement("COMMIT;"));
+        for sql in [
+            "ROLLBACK",
+            "ROLLBACK;",
+            "abort work",
+            "ROLLBACK TRANSACTION",
+        ] {
+            assert!(is_plain_rollback_statement(sql), "{sql}");
+        }
+        for sql in [
+            "ROLLBACK AND CHAIN",
+            "ROLLBACK foo",
+            "ROLLBACK TO a",
+            "COMMIT",
+            "SELECT 1",
+        ] {
+            assert!(!is_plain_rollback_statement(sql), "{sql}");
+        }
     }
 
     /// Issue #3726: SCHEMA の DDL の印（`schema_added`・`schema_reshaped`）の立て方。`added` を立てる関数・

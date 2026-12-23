@@ -221,6 +221,22 @@ fn rollback_after_irreversible_effect_stays_25p01() {
         ),
         ["C:DECLARE CURSOR", "E:25P01", "Z:I"]
     );
+    // 構文検証を通らない `ROLLBACK` は、`DECLARE` の後でもその文のエラーのまま。
+    for (i, (rollback, sqlstate)) in [("ROLLBACK AND CHAIN", "0A000"), ("ROLLBACK foo", "42601")]
+        .into_iter()
+        .enumerate()
+    {
+        let sql = format!("DECLARE d{i} CURSOR WITH HOLD FOR SELECT id FROM t LIMIT 1; {rollback}");
+        assert_eq!(
+            simple(&mut s, &sql),
+            [
+                "C:DECLARE CURSOR".to_string(),
+                format!("E:{sqlstate}"),
+                "Z:I".to_string()
+            ],
+            "{rollback}"
+        );
+    }
 }
 
 /// シーケンスの前進は `ROLLBACK` の取り消し対象外のため、簡易・拡張とも警告つきで成功し、値は戻らない。
@@ -279,12 +295,14 @@ fn set_before_rollback_outside_txn_is_reverted_and_before_commit_is_kept() {
         assert_eq!(got, want, "extended={extended_protocol}");
         assert_eq!(timeout(&mut s), initial, "extended={extended_protocol}");
     }
+    let mut want = vec!["C:SET".to_string()];
+    want.extend(warned("COMMIT"));
     let got = extended(&mut s, &["SET statement_timeout = 2222", "COMMIT"]);
-    assert_eq!(got.last().map(String::as_str), Some("Z:I"));
+    assert_eq!(got, want);
     let kept = timeout(&mut s);
     assert_ne!(kept, initial);
     // 区間内の `COMMIT` より後の `SET` だけが戻る。
-    extended(
+    let got = extended(
         &mut s,
         &[
             "SET statement_timeout = 3333",
@@ -293,14 +311,75 @@ fn set_before_rollback_outside_txn_is_reverted_and_before_commit_is_kept() {
             "ROLLBACK",
         ],
     );
+    let notice = format!("N:WARNING:25P01:{WARNING}");
+    assert_eq!(
+        got,
+        [
+            "C:SET",
+            notice.as_str(),
+            "C:COMMIT",
+            "C:SET",
+            notice.as_str(),
+            "C:ROLLBACK",
+            "Z:I"
+        ]
+    );
     let after = timeout(&mut s);
     ok(&mut s, "SET statement_timeout = 3333", "SET");
     assert_eq!(after, timeout(&mut s));
     // 簡易クエリの `SET` → `COMMIT` は残る。
-    simple(&mut s, "SET statement_timeout = 5555; COMMIT");
+    let mut want = vec!["C:SET".to_string()];
+    want.extend(warned("COMMIT"));
+    assert_eq!(simple(&mut s, "SET statement_timeout = 5555; COMMIT"), want);
     let after = timeout(&mut s);
     ok(&mut s, "SET statement_timeout = 5555", "SET");
     assert_eq!(after, timeout(&mut s));
+}
+
+/// Sync を送らずに Execute し、続けて簡易クエリを送る。区間の応答（`Z` の前まで）と簡易クエリの応答が並ぶ。
+fn unsynced_then_simple(s: &mut TcpStream, sql: &str, query: &str) -> Vec<String> {
+    send_length_prefixed_message(s, b'P', &parse_body("", sql, 0));
+    let mut bind = vec![0u8, 0u8];
+    bind.extend_from_slice(&[0; 6]);
+    send_length_prefixed_message(s, b'B', &bind);
+    send_length_prefixed_message(s, b'E', &execute_body("", 0));
+    send_simple_query(s, query);
+    cycle(s)
+}
+
+#[test]
+fn simple_rollback_before_sync_follows_the_section() {
+    let (mut s, _addr, _g) = connect();
+    let initial = timeout(&mut s);
+    // 取り消せない効果は、割り込んだ `ROLLBACK` でも破棄できたように見せない。
+    for (i, query) in ["ROLLBACK", "SELECT id FROM t LIMIT 1; ROLLBACK"]
+        .into_iter()
+        .enumerate()
+    {
+        let create = format!("CREATE TABLE kept{i} (id INTEGER)");
+        let got = unsynced_then_simple(&mut s, &create, query);
+        assert_eq!(got.first().map(String::as_str), Some("C:CREATE TABLE"));
+        assert_eq!(got[got.len() - 2..], ["E:25P01", "Z:I"], "{query}");
+    }
+    // 区間内の `SET` は戻る。同じメッセージの 2 回目の `ROLLBACK` でも戻ったまま。
+    for query in ["ROLLBACK", "ROLLBACK; ROLLBACK"] {
+        let got = unsynced_then_simple(&mut s, "SET statement_timeout = 1111", query);
+        let mut want = vec!["C:SET".to_string()];
+        for _ in query.split(';') {
+            want.extend(warned("ROLLBACK"));
+            want.pop();
+        }
+        want.push("Z:I".to_string());
+        assert_eq!(got, want, "{query}");
+        assert_eq!(timeout(&mut s), initial, "{query}");
+    }
+    // 引き継ぎは直後の 1 通だけ。
+    unsynced_then_simple(
+        &mut s,
+        "CREATE TABLE kept9 (id INTEGER)",
+        "SELECT id FROM t LIMIT 1",
+    );
+    assert_eq!(simple(&mut s, "ROLLBACK"), warned("ROLLBACK"));
 }
 
 // intentional: docs/design/wire-extended-query-bind-execute-sync.md

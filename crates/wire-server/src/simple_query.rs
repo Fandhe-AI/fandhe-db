@@ -42,7 +42,7 @@ use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 use engine::sql::SqlOutcome;
 
-use crate::extended_query::{close_moved, LoopSignal};
+use crate::extended_query::{close_moved, CarriedSection, LoopSignal};
 use crate::result_encoder;
 use crate::wire_stream::WireStream;
 
@@ -154,6 +154,7 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
     session: &mut SessionState,
     txn: &mut SessionTransaction<'e>,
     sql: &str,
+    carried: Option<CarriedSection>,
 ) -> io::Result<LoopSignal> {
     // commit 成功から本関数が応答を書き終える（`ReadyForQuery` 送出含む）までの
     // 区間全体を覆う RAII ガード（RECOVER-5 (3)）。
@@ -206,6 +207,20 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                 }
                 return Ok(copy_step_to_signal(step));
             }
+            // Issue #4540: Sync の前に割り込んだ `ROLLBACK` は、拡張クエリの区間と同じ判定にする。
+            if let Some(carried) = carried {
+                if txn.status() == engine::sql::transaction::TransactionStatus::Idle
+                    && engine::sql::transaction::is_plain_rollback_statement(sql)
+                {
+                    if carried.autocommitted_effect {
+                        let e = engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction;
+                        respond_error(stream, e.error_class(), &e.client_message())?;
+                        finish_failed(stream, session, txn)?;
+                        return Ok(LoopSignal::Continue);
+                    }
+                    *session = carried.session_snapshot;
+                }
+            }
             let status = run_statement(
                 stream,
                 engine,
@@ -236,7 +251,7 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                     Ok(LoopSignal::Continue)
                 }
                 Ok(engine::sql::statement_splitter::MultiStatementPlan::Sequential) => {
-                    run_sequential_statements(stream, engine, ctx, session, txn, &stmts)
+                    run_sequential_statements(stream, engine, ctx, session, txn, &stmts, carried)
                 }
                 Ok(engine::sql::statement_splitter::MultiStatementPlan::ImplicitTransaction) => {
                     run_implicit_transaction(stream, engine, ctx, session, txn, &stmts)
@@ -268,6 +283,7 @@ fn run_sequential_statements<'e, S: WireStream>(
     session: &mut SessionState,
     txn: &mut SessionTransaction<'e>,
     stmts: &[&str],
+    carried: Option<CarriedSection>,
 ) -> io::Result<LoopSignal> {
     // 途中の文がエラーになった場合に巻き戻すためのスナップショット
     // （`SET`／`CREATE FUNCTION` の暗黙ロールバック）。単一文経路
@@ -279,8 +295,11 @@ fn run_sequential_statements<'e, S: WireStream>(
     // メッセージ内の直近のトランザクション境界へ更新する
     // （[`MessageSnapshot`] 参照）。
     let mut snapshot = MessageSnapshot::new(session);
-    // 直近のトランザクション境界より後に、Tx の外の `DECLARE ... WITH HOLD` が成功したか。
-    let mut declared_outside_txn = false;
+    // 直近のトランザクション境界より後に、取り消せない効果（`DECLARE ... WITH HOLD`、割り込んだ区間の
+    // 自動コミット）があるか。
+    let mut irreversible_outside_txn = carried.as_ref().is_some_and(|c| c.autocommitted_effect);
+    // 割り込んだ区間の写し。Tx の外の最初の `ROLLBACK` の戻し先になる。
+    let mut carried_session = carried.map(|c| c.session_snapshot);
     let last_index = stmts.len().saturating_sub(1);
     for (i, stmt) in stmts.iter().enumerate() {
         let finish = if i == last_index {
@@ -289,19 +308,25 @@ fn run_sequential_statements<'e, S: WireStream>(
             Finish::Continue
         };
         let before = txn.status();
-        // Issue #4540: Tx の外の `ROLLBACK` は、このメッセージの境界より後の `SET` を戻す。応答（最後の文は
+        // Issue #4540: Tx の外の `ROLLBACK` は、このメッセージ（割り込んだ区間があれば区間）の境界より後の `SET` を戻す。応答（最後の文は
         // `ReadyForQuery` まで）より先に戻す。取り消せないカーソルが残る場合は拒否する。
         if before == engine::sql::transaction::TransactionStatus::Idle
-            && engine::sql::transaction::is_rollback_statement(stmt)
+            && engine::sql::transaction::is_plain_rollback_statement(stmt)
         {
-            if declared_outside_txn {
+            if irreversible_outside_txn {
                 let e = engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction;
                 respond_error(stream, e.error_class(), &e.client_message())?;
                 snapshot.restore_after_failure(before, before, session);
                 finish_failed(stream, session, txn)?;
                 return Ok(LoopSignal::Continue);
             }
-            *session = snapshot.session.clone();
+            match carried_session.take() {
+                Some(section_session) => {
+                    *session = section_session;
+                    snapshot = MessageSnapshot::new(session);
+                }
+                None => *session = snapshot.session.clone(),
+            }
         }
         let status = if engine::sql::copy::is_copy_statement(stmt) {
             match run_copy_statement(stream, engine, ctx, session, txn, stmt, finish)? {
@@ -318,11 +343,12 @@ fn run_sequential_statements<'e, S: WireStream>(
             StatementStatus::Completed => {
                 let after = txn.status();
                 if before != after {
-                    declared_outside_txn = false;
+                    irreversible_outside_txn = false;
+                    carried_session = None;
                 } else if before == engine::sql::transaction::TransactionStatus::Idle
                     && engine::sql::statement_splitter::is_declare_statement(stmt)
                 {
-                    declared_outside_txn = true;
+                    irreversible_outside_txn = true;
                 }
                 snapshot.after_completed(before, after, session);
             }
@@ -1822,7 +1848,7 @@ mod tests {
             buf
         });
         for sql in messages {
-            execute_and_respond(&mut server, engine, &ctx, session, &mut txn, sql)
+            execute_and_respond(&mut server, engine, &ctx, session, &mut txn, sql, None)
                 .expect("execute_and_respond");
         }
         let status = txn.status();
@@ -2027,7 +2053,7 @@ mod tests {
             client.read_to_end(&mut buf).expect("read_to_end");
             buf
         });
-        execute_and_respond(&mut server, engine, &ctx, session, txn, sql)
+        execute_and_respond(&mut server, engine, &ctx, session, txn, sql, None)
             .expect("execute_and_respond");
         drop(server);
         Reply::parse(&reader.join().expect("reader thread"))

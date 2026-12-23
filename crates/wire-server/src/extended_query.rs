@@ -1276,6 +1276,14 @@ impl PortalStore {
     }
 }
 
+/// Tx 未開始の区間から、割り込んだ簡易クエリ 1 通へ引き継ぐ内容（Issue #4540）。
+pub(crate) struct CarriedSection {
+    /// `ROLLBACK` で戻すセッションの写し。
+    pub(crate) session_snapshot: SessionState,
+    /// 取り消せない効果があるか。真なら `ROLLBACK` を `25P01` で拒否する。
+    pub(crate) autocommitted_effect: bool,
+}
+
 /// Idle 中の Sync 区間の状態（Issue #4321・WIRE-11）。区間の最初の Execute で作り、Sync・昇格・
 /// 区間内の `COMMIT`／`ROLLBACK`（区間 Tx が未開始でも。Issue #4540）・失敗の巻き戻しで破棄する。
 pub(crate) struct SyncSection {
@@ -1349,6 +1357,18 @@ impl ExtendedQueryState {
                 *session = section.session_snapshot;
             }
         }
+    }
+
+    /// Sync の前に届いた簡易クエリのために区間を手放す（Issue #4540）。Tx 未開始の区間の写しと効果の記録を
+    /// 返し、直後の簡易クエリの `ROLLBACK` が拡張クエリと同じ判定をできるようにする。区間は残さない。
+    pub(crate) fn hand_over_section_to_simple_query(&mut self) -> Option<CarriedSection> {
+        self.section
+            .take()
+            .filter(|s| !s.tx_started)
+            .map(|s| CarriedSection {
+                session_snapshot: s.session_snapshot,
+                autocommitted_effect: s.autocommitted_effect,
+            })
     }
 
     /// 区間内の文が成功した直後の区間の更新（[`SyncSection`] の寿命表）。
