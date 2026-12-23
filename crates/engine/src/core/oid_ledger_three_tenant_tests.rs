@@ -116,8 +116,13 @@ fn named(core: &EngineCore, scope: &str) -> BTreeMap<String, u32> {
         crate::catalog::namespace::schema_names_for_tenant_in_txn(&r, scope).expect("names")
     };
     let norm = |key: &str| -> String {
-        match key.strip_prefix('#').and_then(|r| r.split_once('.')) {
-            Some((id, rest)) => format!("{}.{rest}", names[&id.parse::<u64>().expect("id")]),
+        let name_of = |id: &str| names[&id.parse::<u64>().expect("id")].clone();
+        match key.strip_prefix('#') {
+            Some(r) => match r.split_once('.') {
+                Some((id, rest)) => format!("{}.{rest}", name_of(id)),
+                // SCHEMA 自体の鍵は `#<id>`。
+                None => name_of(r),
+            },
             None => key.to_string(),
         }
     };
@@ -595,5 +600,39 @@ fn catalog_reads_stay_rejected_with_three_tenants() {
         ] {
             assert_eq!(code(&core, t, sql), "0A000", "{t}: {sql}");
         }
+    }
+}
+
+#[test]
+fn other_tenants_schema_ddl_never_moves_this_tenants_schema_oids() {
+    let (core, _p, _g) = new_core("three-schema");
+    run(&core, A, "CREATE SCHEMA s");
+    let before = (ledger(&core, A), state(&core, A));
+    for t in [B, C] {
+        run_all(
+            &core,
+            t,
+            &[
+                "CREATE SCHEMA s",
+                "ALTER SCHEMA s RENAME TO s2",
+                "CREATE SCHEMA s",
+                "DROP SCHEMA s2",
+                "DROP SCHEMA s CASCADE",
+                "CREATE SCHEMA s",
+            ],
+        );
+        let mut s = session();
+        let mut txn = core.new_session_transaction();
+        txn_run(&core, t, &mut s, &mut txn, "BEGIN");
+        txn_run(&core, t, &mut s, &mut txn, "CREATE SCHEMA gone");
+        txn_run(&core, t, &mut s, &mut txn, "DROP SCHEMA s");
+        txn_run(&core, t, &mut s, &mut txn, "ROLLBACK");
+    }
+    assert_eq!((ledger(&core, A), state(&core, A)), before);
+    let previous = max_oid(&before.0);
+    run(&core, A, "CREATE SCHEMA u");
+    assert_eq!(max_oid(&ledger(&core, A)), previous + 1);
+    for scope in [A, B, C] {
+        assert_consistent(&core, scope);
     }
 }

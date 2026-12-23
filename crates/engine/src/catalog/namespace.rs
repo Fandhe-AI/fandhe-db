@@ -23,6 +23,7 @@ use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::storage::read_source::ReadSource;
 
+use super::oid_ledger::OidObjectKind;
 use super::privilege::owner::{remove_owner_in_txn, OwnerGate};
 use super::privilege::PrivilegeObject;
 
@@ -623,7 +624,7 @@ fn schema_name_taken_in_txn(
 }
 
 /// SCHEMA を作る write txn 内本体（識別子・予約名の再検証 → 組み込み名・同名の既存 `SchemaAlreadyExists` →
-/// 件数上限 `ViewLimitExceeded` → ID 払い出しと保存 → 所有者・既定 ACL の記録。begin・commit を含まない）。
+/// 件数上限 `ViewLimitExceeded` → ID 払い出しと保存 → OID の付与 → 所有者・既定 ACL の記録。begin・commit を含まない）。
 /// 払い出した内部 ID を返す。`Err` の場合は呼び出し側が txn を破棄する。`Storage::create_schema_with_limit`
 /// と、SCHEMA と全要素を 1 回の commit で作る要素つき `CREATE SCHEMA`（`core::schema_elements`。Issue #3286）が
 /// 共有する。照会は `(tenant_id, name)` だけで、他テナントの SCHEMA は見えない。
@@ -652,6 +653,13 @@ pub(crate) fn create_schema_in_txn(
         let mut table = write_txn.open_table_logged(SCHEMAS_TABLE)?;
         table.insert((tenant_id, name), encode_schema_def(id).as_slice())?;
     }
+    // SCHEMA 自体の OID。guard の無い直接呼び出しでは何もしない。
+    super::oid_ddl::register_tenant_object_in_txn(
+        write_txn,
+        tenant_id,
+        OidObjectKind::Schema,
+        &super::oid_ddl::schema_ledger_key(id)?,
+    )?;
     if let Some(owner) = owner {
         super::privilege::owner::set_owner_in_txn(
             write_txn,
@@ -720,6 +728,12 @@ pub(crate) fn drop_schema_gated_in_txn(
         let mut table = write_txn.open_table_logged(SCHEMAS_TABLE)?;
         table.remove((tenant_id, name))?;
     }
+    super::oid_ddl::forget_tenant_object_in_txn(
+        write_txn,
+        tenant_id,
+        OidObjectKind::Schema,
+        &super::oid_ddl::schema_ledger_key(id)?,
+    )?;
     remove_owner_in_txn(write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
     // SCHEMA 単位の ACL 行を同じ txn で掃除する（残ると `DROP ROLE` が `2BP01` で永久に拒否される。#2234）。
     super::privilege::remove_schema_acl_in_txn(write_txn, tenant_id, id)?;
@@ -1107,6 +1121,12 @@ impl Storage {
             let mut table = write_txn.open_table_logged(SCHEMAS_TABLE)?;
             table.remove((tenant_id, name))?;
         }
+        super::oid_ddl::forget_tenant_object_in_txn(
+            write_txn,
+            tenant_id,
+            OidObjectKind::Schema,
+            &super::oid_ddl::schema_ledger_key(id)?,
+        )?;
         // SCHEMA 単位の ACL 行も同じ txn で掃除する（#2234）。
         super::privilege::remove_schema_acl_in_txn(write_txn, tenant_id, id)?;
         // この SCHEMA 向けの既定権限（`ALTER DEFAULT PRIVILEGES ... IN SCHEMA`）も同じ txn で消す（#2237）。
@@ -1829,10 +1849,23 @@ mod tests {
             core.execute_sql_in_session(&ctx(tenant), &mut session, sql)
                 .unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
-        assert_eq!(before, dump_non_schema_state(core.storage_for_test()));
+        // 増えるのは OID 台帳の表だけ（残る SCHEMA 2 件の行と、2 テナントの払い出し状態）。
+        let (ledger, rest): (Vec<_>, Vec<_>) = dump_non_schema_state(core.storage_for_test())
+            .into_iter()
+            .partition(|l| l.starts_with("table oid_ledger_"));
+        assert_eq!(
+            ledger,
+            [
+                "table oid_ledger_forward len=2",
+                "table oid_ledger_reverse len=2",
+                "table oid_ledger_scope len=2",
+            ]
+        );
+        assert_eq!(before, rest);
+        let after = dump_non_schema_state(core.storage_for_test());
         drop(core);
         let reopened = Storage::open(&path).expect("reopen");
-        assert_eq!(before, dump_non_schema_state(&reopened));
+        assert_eq!(after, dump_non_schema_state(&reopened));
         // 再オープン後も SCHEMA は残る（AC1）。
         assert!(reopened.schema_id("alice", "s1").expect("id").is_some());
         assert!(reopened.schema_id("bob", "s1").expect("id").is_some());

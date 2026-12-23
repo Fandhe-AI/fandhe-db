@@ -134,8 +134,13 @@ fn named(core: &EngineCore, scope: &str) -> BTreeMap<String, u32> {
         crate::catalog::namespace::schema_names_for_tenant_in_txn(&r, scope).expect("names")
     };
     let norm = |key: &str| -> String {
-        match key.strip_prefix('#').and_then(|r| r.split_once('.')) {
-            Some((id, rest)) => format!("{}.{rest}", names[&id.parse::<u64>().expect("id")]),
+        let name_of = |id: &str| names[&id.parse::<u64>().expect("id")].clone();
+        match key.strip_prefix('#') {
+            Some(r) => match r.split_once('.') {
+                Some((id, rest)) => format!("{}.{rest}", name_of(id)),
+                // SCHEMA 自体の鍵は `#<id>`。
+                None => name_of(r),
+            },
             None => key.to_string(),
         }
     };
@@ -191,6 +196,7 @@ fn assigns_every_kind_and_dependent() {
     assert!(!sum.suspended && sum.skipped_tenants == 0);
     let rows = ledger_all(&core, A);
     assert_eq!(sum.assigned, rows.len());
+    assert_eq!(count(&rows, OidObjectKind::Schema), 1);
     assert_eq!(count(&rows, OidObjectKind::Table), 2);
     assert_eq!(count(&rows, OidObjectKind::View), 1);
     assert_eq!(count(&rows, OidObjectKind::MaterializedView), 1);
@@ -522,4 +528,26 @@ fn ddl_after_backfill_follows_the_assigned_rows() {
         run(&core, A, &mut s, sql);
     }
     assert!(ledger_all(&core, A).is_empty());
+}
+
+#[test]
+fn assigns_only_missing_schema_rows_once() {
+    let (core, _p, _g) = new_core("backfill-schema");
+    let mut s = session();
+    populate_schema(&core, A, &mut s, "s");
+    run(&core, A, &mut s, "CREATE SCHEMA empty");
+    strip(&core, A, |k| k != OidObjectKind::Schema);
+    let kept = ledger_all(&core, A);
+    let sum = core.assign_missing_object_identifiers().expect("assign");
+    assert_eq!(sum.assigned, 2);
+    let after = ledger_all(&core, A);
+    assert_eq!(after.len(), kept.len() + 2);
+    assert!(kept.iter().all(|r| after.contains(r)));
+    assert_eq!(count(&after, OidObjectKind::Schema), 2);
+    let creations = core.storage.write_txn_creations();
+    let sum = core.assign_missing_object_identifiers().expect("second");
+    assert_eq!(sum.assigned, 0);
+    assert_eq!(core.storage.write_txn_creations(), creations);
+    assert_eq!(ledger_all(&core, A), after);
+    assert_consistent(&core, A);
 }

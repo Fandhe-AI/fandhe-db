@@ -9,6 +9,7 @@
 
 ### Changed
 
+- 利用者の SCHEMA に OID を割り当てるようにした（Issue #4552。作成で払い出し、削除で消し、起動時に既存の SCHEMA へ付与する。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D4 の「実装記録（#4552）」）。公開 API の変更はない。**挙動の変更**: 復元・昇格の後の停止中は、新規の `CREATE SCHEMA` も `55000` になる。SCHEMA を持たないテナントの明示 Tx が DML で始まると、後に続く `CREATE SCHEMA` はプロセス内の初回だけ `54000` になる（再試行で成功する）。
 - 実行中のセッションの現在ロール・セッションロールの `DROP ROLE`／`DROP USER` を `55006` で拒否するようにした（Issue #4537・SQL-39 ポインタ。判断は [role-privilege-model.md](docs/design/role-privilege-model.md) §22）。**挙動の変更**: 従来は削除していた。依存のある名前と不在の名前が混ざる文は `2BP01` ではなく `42704` になる。
   BREAKING CHANGE: 公開 enum `error_format::ErrorClass` に variant `ObjectInUse`、`sql::allowlist::SqlSurfaceError` に variant `RoleInUse` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - カーソル（`DECLARE`）の合計 16 MiB の上限が、値の長さに加えて行とセルの構造体を数えるようになった（Issue #4535・WIRE-27 ポインタ。判断は [sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4535）」）。**挙動の変更**: 値が小さく列の多い行（`NULL` が多い行など）では、`DECLARE` が `54000` になる行数が減る。上限の値・SQLSTATE・文言は変えていない。避けるには、不要なカーソルを `CLOSE` する・`LIMIT` で行数を絞る・列を絞る。
