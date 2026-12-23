@@ -2,7 +2,7 @@
 //! `docs/design/explicit-transaction.md`「#4335 の実装記録」）。各文を「同じ DDL を autocommit で確定させた世界」と
 //! 比べ（結果・SQLSTATE・COMMIT 後の状態）、旧定義を見ないことは絶対値でも固定する。
 
-use crate::sql3737_common::brief;
+use crate::sql3737_common::{brief, copy_in};
 use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session, new_core, tx};
 use crate::sql4196_common::{bind, execute, parse};
 use crate::sql4335_common::{assert_matches_oracle, observe, Form};
@@ -800,12 +800,25 @@ fn view_statements_stay_fixed_0a000_over_the_revision_diff_limit() {
         "SELECT id FROM m WHERE id IN (SELECT id FROM n)",
         "UPDATE m SET z = 1 WHERE id IN (SELECT id FROM n)",
     ];
-    // `DROP VIEW` を含まない置換の形は、確定済みカタログに旧定義が残る。
-    for base in [
-        &JOIN_TABLE_TO_VIEW,
-        &JOIN_REPLACE_CHANGES_BASE,
-        &JOIN_DROP_THEN_REPLACE,
-    ] {
+    // 3 形目は確定済みカタログに置換前の定義が残る。`TRUNCATE` はビューの種別の拒否が先に出る。
+    let cases = [
+        (
+            &JOIN_TABLE_TO_VIEW,
+            VIEW_READ_CLOSED,
+            "SignedInteger(1), SignedInteger(5)",
+        ),
+        (
+            &JOIN_REPLACE_CHANGES_BASE,
+            "42809: wrong object type: n",
+            "SignedInteger(3), SignedInteger(30)",
+        ),
+        (
+            &JOIN_DROP_THEN_REPLACE,
+            "42809: wrong object type: n",
+            "SignedInteger(1), SignedInteger(5)",
+        ),
+    ];
+    for (base, truncate, fetched) in cases {
         let form = over_revision_diff_limit(base);
         for stmt in STMTS {
             let label = format!("{}: {stmt}", form.name);
@@ -815,26 +828,77 @@ fn view_statements_stay_fixed_0a000_over_the_revision_diff_limit() {
                 assert_eq!(got, VIEW_READ_CLOSED, "extended {label}");
             }
         }
-        // `TRUNCATE` はビューの種別の拒否、カーソルは write txn の定義を読む（どちらも確定させた世界と同じ）。
-        for stmt in ["TRUNCATE TABLE n", CURSOR_OVER_VIEW] {
-            let got = observe(&form, stmt, true).stmt;
-            if stmt == CURSOR_OVER_VIEW {
-                assert_eq!(
-                    got,
-                    observe(&form, stmt, false).stmt,
-                    "{}: {stmt}",
-                    form.name
-                );
-                assert!(got.contains("SignedInteger"), "{got}");
-            } else {
-                let closed = got == VIEW_READ_CLOSED || got.starts_with("42809");
-                assert!(closed, "{}: {stmt}: {got}", form.name);
-            }
-        }
+        assert_eq!(
+            observe(&form, "TRUNCATE TABLE n", true).stmt,
+            truncate,
+            "{}",
+            form.name
+        );
+        // カーソルは write txn の定義を読む（確定させた世界と同じ）。
+        let got = observe(&form, CURSOR_OVER_VIEW, true);
+        assert_eq!(
+            got.stmt,
+            observe(&form, CURSOR_OVER_VIEW, false).stmt,
+            "{}",
+            form.name
+        );
+        assert!(got.stmt.contains(fetched), "{}: {got:?}", form.name);
     }
 }
 
 const CURSOR_OVER_VIEW: &str = "DECLARE c CURSOR FOR SELECT id, x FROM n\nFETCH 5 FROM c";
+
+/// 上限超過でも、DDL の前に Parse した文と `COPY` は置換前の `b` を読み書きしない。
+// tracked: #3533
+#[test]
+fn replaced_view_entries_do_not_reach_the_old_definition_over_the_limit() {
+    let form = over_revision_diff_limit(&JOIN_REPLACE_CHANGES_BASE);
+    let begin = |label: &str| {
+        let (core, g) = new_core(label);
+        let mut s = ddl_session();
+        for q in form.setup {
+            auto(&core, "alice", &mut s, q);
+        }
+        (core, g, s)
+    };
+    for stmt in [
+        "INSERT INTO n (id, x) VALUES (9, 9)",
+        "UPDATE n SET x = 42",
+        "DELETE FROM n",
+        "SELECT id, x FROM n",
+    ] {
+        let (core, _g, mut s) = begin("sql4335-over-parse-first");
+        let mut t = core.new_session_transaction();
+        tx(&core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
+        let parsed = parse(&core, &s, &t, stmt).expect("parse before ddl");
+        for q in form.ddl {
+            tx(&core, "alice", &mut s, &mut t, q).expect("ddl");
+        }
+        let got = bind(&core, &s, &t, &parsed, &[])
+            .and_then(|portal| execute(&core, &mut s, &mut t, &portal));
+        assert_eq!(brief(&got), VIEW_READ_CLOSED, "{stmt}");
+    }
+    let (core, _g, mut s) = begin("sql4335-over-copy");
+    let mut t = core.new_session_transaction();
+    tx(&core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
+    for q in form.ddl {
+        tx(&core, "alice", &mut s, &mut t, q).expect("ddl");
+    }
+    let read = copy_in(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "COPY (SELECT id, x FROM n) TO STDOUT",
+    );
+    assert!(
+        read.starts_with("COPY 1 ") && read.ends_with("[3,30]"),
+        "{read}"
+    );
+    // ビューへの `COPY FROM` は DDL の有無によらず `42P01`。
+    let write = copy_in(&core, "alice", &mut s, &mut t, "COPY n FROM STDIN\n9\t9\n");
+    assert_eq!(write, "42P01: undefined table: n");
+}
 
 /// 上限超過でも、ビューの名前を表が取った形は新しい表を読み書きし、旧定義の `b` は変わらない。
 #[test]
@@ -848,10 +912,15 @@ fn table_retaking_a_view_name_uses_the_table_over_the_revision_diff_limit() {
         "DELETE FROM n WHERE id = 7",
         "TRUNCATE TABLE n",
     ] {
+        let got = observe(&form, stmt, true);
+        assert_eq!(got, observe(&form, stmt, false), "{stmt}");
+        // 列の無い `x` だけが拒否で、他は受理される。
+        let accepted = !got.stmt.starts_with(char::is_numeric);
+        assert_eq!(accepted, stmt != "SELECT x FROM n", "{stmt}: {got:?}");
         assert_eq!(
-            observe(&form, stmt, true),
-            observe(&form, stmt, false),
-            "{stmt}"
+            got.after.first().is_some_and(|b| b == "1,5"),
+            accepted,
+            "{stmt}: {got:?}"
         );
     }
 }
