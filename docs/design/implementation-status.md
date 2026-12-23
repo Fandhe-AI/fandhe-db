@@ -4584,3 +4584,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: 簡易クエリも拡張クエリの `close_moved` を使う。エンコード失敗の注入はテストビルドだけ。
 - テスト: `simple_query.rs` の単体。
 - 対象外: 結合テストの残りと PG17 の実測（#4559）。
+
+## Issue #4559: `WITH HOLD` カーソルの残りの結合テストと PG17 の実測（WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 依存の追加・更新・`unsafe`・公開 API・CI 構成の変更なし。本番コードは変えていない。
+- テスト: `wire27_cursor_precedence_expiry.rs`・`wire_proto/wire27_with_hold_abandon_paths.rs`・`sql_named/sql_cursor_with_hold_pre_revision.rs`。
+- 記録先: `sql-cursor-with-hold.md`「PG17 との差」と「実装記録（#4559）」。照合は `scripts/pg17_compare/with_hold/`。

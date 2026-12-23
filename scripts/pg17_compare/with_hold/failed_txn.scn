@@ -1,0 +1,83 @@
+# Issue #4559（WIRE-27・TASK-347・TASK-348 のポインタ）: 失敗済みの Tx の COMMIT・Describe と、後の Tx の ROLLBACK
+# 先行する失敗の 25P02 に隠されないよう 1 形 1 Tx。形の末尾の後始末は `@pg`・`@fandhe` で記録から外す。
+Q CREATE TABLE wh (k int PRIMARY KEY)
+Q INSERT INTO wh VALUES (1), (2), (3), (4), (5), (6)
+# --- (1) Failed の中の COMMIT
+Q BEGIN
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+Q SELECT nope FROM wh
+Q COMMIT
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (2) 失敗済みの Tx の Describe(Portal)
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+Q BEGIN
+P d2 FETCH 1 FROM c
+B dp2 d2
+S
+Q SELECT nope FROM wh
+D P dp2
+S
+Q ROLLBACK
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (3) 失敗済みの Tx の Describe(Statement)
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P d3 FETCH 1 FROM c
+S
+Q BEGIN
+Q SELECT nope FROM wh
+D S d3
+S
+Q ROLLBACK
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (4) 後の Tx の ROLLBACK の後の位置
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+Q BEGIN
+Q FETCH 2 FROM c
+Q ROLLBACK
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (5) 後の Tx の CLOSE は ROLLBACK で戻らない
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+Q BEGIN
+Q CLOSE c
+Q ROLLBACK
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
