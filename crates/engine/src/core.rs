@@ -4005,6 +4005,10 @@ impl EngineCore {
             let def = crate::sql::allowlist::TableLookup::view_definition(&self.storage, name)?;
             return Ok(def.map(|_| true));
         }
+        // 重ね見が定義を持てない区間は、確定済みの定義が同じ Tx の置換前かもしれないため、検査せず閉じる。
+        if crate::sql::txn_overlay::overlay_view_unlisted(&self.storage, name) {
+            return Err(crate::catalog::view_read_after_ddl_unsupported());
+        }
         Ok(matches!(self.view_definition_overlaid(name), Ok(Some(_))).then_some(false))
     }
 
@@ -7245,6 +7249,12 @@ impl EngineCore {
         e: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
         if let crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name } = &e {
+            // 重ね見が定義を持てない区間の、同じ Tx で取り直したビュー。名前入りの `42P01` にしない。
+            if crate::sql::txn_overlay::overlay_view_unlisted(&self.storage, name)
+                && matches!(self.view_definition_overlaid(name), Ok(None))
+            {
+                return crate::catalog::view_read_after_ddl_unsupported();
+            }
             // 同じ Tx で作ったビューは確定済みカタログに無いため、重ね見で `42809` にする
             // （文種別の無い `TRUNCATE`・`EXPLAIN` 系用）。
             if op.is_none()

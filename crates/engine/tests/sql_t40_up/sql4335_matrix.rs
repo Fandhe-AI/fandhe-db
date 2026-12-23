@@ -703,6 +703,10 @@ const VIEW_SUBQUERY_STMTS: &[&str] = &[
     "EXPLAIN SELECT id FROM m WHERE id IN (SELECT id FROM n)",
 ];
 
+/// DDL の後のビュー読み取りを閉じる応答（名前を含まない）。
+const VIEW_READ_CLOSED: &str = "0A000: not supported inside an explicit transaction: \
+                                reading a view after DDL inside a transaction block is not supported yet";
+
 /// 同じ Tx で初めて作るビュー（取り直しではない）。
 const NEW_VIEW: Form = Form {
     name: "new-view",
@@ -717,8 +721,6 @@ const NEW_VIEW: Form = Form {
 // tracked: #3533
 #[test]
 fn view_subquery_stays_fixed_0a000_after_ddl() {
-    const CLOSED: &str = "0A000: not supported inside an explicit transaction: \
-                          reading a view after DDL inside a transaction block is not supported yet";
     const NO_SUBQUERY_SHAPE: &str =
         "42601: unsupported SQL syntax: subquery is not supported for this statement shape";
     for form in [
@@ -731,31 +733,147 @@ fn view_subquery_stays_fixed_0a000_after_ddl() {
     ] {
         for stmt in VIEW_SUBQUERY_STMTS {
             let label = format!("{}: {stmt}", form.name);
-            assert_eq!(observe(form, stmt, true).stmt, CLOSED, "{label}");
+            assert_eq!(observe(form, stmt, true).stmt, VIEW_READ_CLOSED, "{label}");
             let want = observe(form, stmt, false).stmt;
             assert!(!want.starts_with(char::is_numeric), "{label}: {want}");
             // 拡張クエリは、最上位の読み取りの部分クエリを DDL の有無によらず構文の形で拒否する。
             let extended = if stmt.starts_with("SELECT") {
                 NO_SUBQUERY_SHAPE
             } else {
-                CLOSED
+                VIEW_READ_CLOSED
             };
-            assert_eq!(extended_after_ddl(form, stmt), extended, "extended {label}");
+            assert_eq!(
+                extended_after_ddl(form, stmt, true),
+                extended,
+                "extended {label}"
+            );
+            if extended == NO_SUBQUERY_SHAPE {
+                assert_eq!(
+                    extended_after_ddl(form, stmt, false),
+                    extended,
+                    "committed {label}"
+                );
+            }
         }
     }
 }
 
-/// DDL の後に Parse した拡張クエリ（Parse → Bind → Execute）の応答の簡約表示。
-fn extended_after_ddl(form: &Form, stmt: &str) -> String {
+/// `base` の DDL の後に、版の差分の上限（1024）を超える改名を足した形。FK の子表は親の改名 1 文で版がすべて進む。
+fn over_revision_diff_limit(base: &Form) -> Form {
+    let leak = |q: String| &*Box::leak(q.into_boxed_str());
+    let mut setup: Vec<&'static str> = base.setup.to_vec();
+    setup.push("CREATE TABLE fp (id INTEGER PRIMARY KEY)");
+    setup.extend((0..1100).map(|i| {
+        leak(format!(
+            "CREATE TABLE r{i} (id INTEGER PRIMARY KEY, p INTEGER REFERENCES fp (id))"
+        ))
+    }));
+    // 改名は最後に積む（上限超過の後は matview の `DROP` などが閉じるため）。
+    let mut ddl: Vec<&'static str> = base.ddl.to_vec();
+    ddl.push("ALTER TABLE fp RENAME TO fq");
+    Form {
+        name: base.name,
+        setup: Box::leak(setup.into_boxed_slice()),
+        ddl: Box::leak(ddl.into_boxed_slice()),
+        stmts: base.stmts,
+        probes: base.probes,
+    }
+}
+
+/// 上限超過の区間は重ね見がビューの定義を持たない。同じ Tx で作った・置換したビューへの文は、確定済みの定義で
+/// 検査せず（旧定義の列の有無を返さない）、「無い」とも答えず固定文言で閉じる。
+// tracked: #3533
+#[test]
+fn view_statements_stay_fixed_0a000_over_the_revision_diff_limit() {
+    const STMTS: &[&str] = &[
+        "SELECT id, x FROM n",
+        "INSERT INTO n (id, x) VALUES (9, 9)",
+        "INSERT INTO n (id, y) VALUES (9, 9)",
+        "UPDATE n SET x = 1",
+        "DELETE FROM n",
+        "EXPLAIN SELECT id FROM n",
+        "EXPLAIN UPDATE n SET x = 1",
+        "MERGE INTO m USING n ON m.id = n.id WHEN MATCHED THEN UPDATE SET z = n.x",
+        "MERGE INTO n USING m ON n.id = m.id WHEN MATCHED THEN UPDATE SET x = m.z",
+        "UPDATE m SET z = n.x FROM n WHERE m.id = n.id",
+        "INSERT INTO m (id, z) SELECT id + 50, x FROM n",
+        "SELECT id FROM m WHERE id IN (SELECT id FROM n)",
+        "UPDATE m SET z = 1 WHERE id IN (SELECT id FROM n)",
+    ];
+    // `DROP VIEW` を含まない置換の形は、確定済みカタログに旧定義が残る。
+    for base in [
+        &JOIN_TABLE_TO_VIEW,
+        &JOIN_REPLACE_CHANGES_BASE,
+        &JOIN_DROP_THEN_REPLACE,
+    ] {
+        let form = over_revision_diff_limit(base);
+        for stmt in STMTS {
+            let label = format!("{}: {stmt}", form.name);
+            assert_eq!(observe(&form, stmt, true).stmt, VIEW_READ_CLOSED, "{label}");
+            if !stmt.contains("IN (SELECT") {
+                let got = extended_after_ddl(&form, stmt, true);
+                assert_eq!(got, VIEW_READ_CLOSED, "extended {label}");
+            }
+        }
+        // `TRUNCATE` はビューの種別の拒否、カーソルは write txn の定義を読む（どちらも確定させた世界と同じ）。
+        for stmt in ["TRUNCATE TABLE n", CURSOR_OVER_VIEW] {
+            let got = observe(&form, stmt, true).stmt;
+            if stmt == CURSOR_OVER_VIEW {
+                assert_eq!(
+                    got,
+                    observe(&form, stmt, false).stmt,
+                    "{}: {stmt}",
+                    form.name
+                );
+                assert!(got.contains("SignedInteger"), "{got}");
+            } else {
+                let closed = got == VIEW_READ_CLOSED || got.starts_with("42809");
+                assert!(closed, "{}: {stmt}: {got}", form.name);
+            }
+        }
+    }
+}
+
+const CURSOR_OVER_VIEW: &str = "DECLARE c CURSOR FOR SELECT id, x FROM n\nFETCH 5 FROM c";
+
+/// 上限超過でも、ビューの名前を表が取った形は新しい表を読み書きし、旧定義の `b` は変わらない。
+#[test]
+fn table_retaking_a_view_name_uses_the_table_over_the_revision_diff_limit() {
+    let form = over_revision_diff_limit(&VIEW_TO_TABLE);
+    for stmt in [
+        "SELECT id, y FROM n ORDER BY id",
+        "SELECT x FROM n",
+        "INSERT INTO n (id, y) VALUES (8, 80)",
+        "UPDATE n SET y = 71 WHERE id = 7",
+        "DELETE FROM n WHERE id = 7",
+        "TRUNCATE TABLE n",
+    ] {
+        assert_eq!(
+            observe(&form, stmt, true),
+            observe(&form, stmt, false),
+            "{stmt}"
+        );
+    }
+}
+
+/// 拡張クエリ（Parse → Bind → Execute）の応答の簡約表示。`stacked` なら DDL を同じ Tx に積み、偽なら先に確定させる。
+fn extended_after_ddl(form: &Form, stmt: &str, stacked: bool) -> String {
     let (core, _g) = new_core(&format!("sql4335-x-{}", form.name));
     let mut s = ddl_session();
     for q in form.setup {
         auto(&core, "alice", &mut s, q);
     }
+    if !stacked {
+        for q in form.ddl {
+            auto(&core, "alice", &mut s, q);
+        }
+    }
     let mut t = core.new_session_transaction();
     tx(&core, "alice", &mut s, &mut t, "BEGIN").expect("begin");
-    for q in form.ddl {
-        tx(&core, "alice", &mut s, &mut t, q).expect("ddl");
+    if stacked {
+        for q in form.ddl {
+            tx(&core, "alice", &mut s, &mut t, q).expect("ddl");
+        }
     }
     let got = parse(&core, &s, &t, stmt)
         .and_then(|p| bind(&core, &s, &t, &p, &[]))

@@ -45,6 +45,8 @@ struct Overlay {
     matviews: HashMap<String, Option<Vec<ColumnDef>>>,
     /// `views`・`matviews` が完全か。差分が上限を超えたときは偽で、ビュー読み取りを開かない（fail-closed）。
     views_complete: bool,
+    /// `views` が不完全なときだけ持つ、write txn のビューのキー（[`overlay_view_in_txn`] 用）。
+    unlisted_views: HashSet<String>,
     /// ビューが消えうる Tx（`dropped`、または `removed` かつ `search_path` 解決あり）か。
     may_lose_views: bool,
     /// [`with_view_reads`] の区間か。
@@ -357,6 +359,12 @@ impl TxnCatalogOverlayScope {
         } else {
             (HashMap::new(), HashMap::new(), false)
         };
+        let unlisted_views = if with_views && refs && !views_complete {
+            crate::catalog::view_keys_in_write_txn(write_txn)
+                .map_err(crate::catalog::table_lookup_error)?
+        } else {
+            HashSet::new()
+        };
         let prev = OVERLAY.with(|cell| {
             cell.borrow_mut().replace(Overlay {
                 storage_addr: addr_of(storage),
@@ -366,6 +374,7 @@ impl TxnCatalogOverlayScope {
                 views,
                 matviews,
                 views_complete,
+                unlisted_views,
                 may_lose_views,
                 view_reads_open: false,
                 view_expanded: false,
@@ -736,6 +745,27 @@ pub(crate) fn overlay_view_exists(storage: &Storage, name: &str) -> Option<bool>
             .as_ref()
             .filter(|o| o.storage_addr == addr_of(storage) && o.views_complete)?;
         o.views.get(name).map(Option::is_some)
+    })
+}
+
+/// 確定済みカタログに無いビュー名 `name` が、この Tx の write txn に在るか。差分が上限を超えて定義を持てない
+/// ときはキーの有無で答える（[`overlay_view_exists`] と違い `None` にしない）。重ね見が無ければ偽。
+pub(crate) fn overlay_view_in_txn(storage: &Storage, name: &str) -> bool {
+    OVERLAY.with(|cell| {
+        cell.borrow().as_ref().is_some_and(|o| {
+            o.storage_addr == addr_of(storage)
+                && (o.views.get(name).is_some_and(Option::is_some)
+                    || o.unlisted_views.contains(name))
+        })
+    })
+}
+
+/// 差分が上限を超えて定義を持てない区間で、ビュー名 `name` が write txn に在るか。それ以外は偽。
+pub(crate) fn overlay_view_unlisted(storage: &Storage, name: &str) -> bool {
+    OVERLAY.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|o| o.storage_addr == addr_of(storage) && o.unlisted_views.contains(name))
     })
 }
 
