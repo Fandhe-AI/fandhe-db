@@ -247,6 +247,7 @@ fn collation_id(c: crate::collation::Collation) -> u8 {
         crate::collation::Collation::Posix => 1,
         crate::collation::Collation::UndIcu => 2,
         crate::collation::Collation::JaIcu => 3,
+        crate::collation::Collation::Default => 4,
     }
 }
 
@@ -256,6 +257,7 @@ fn collation_from_id(id: u8) -> Option<crate::collation::Collation> {
         1 => Some(crate::collation::Collation::Posix),
         2 => Some(crate::collation::Collation::UndIcu),
         3 => Some(crate::collation::Collation::JaIcu),
+        4 => Some(crate::collation::Collation::Default),
         _ => None,
     }
 }

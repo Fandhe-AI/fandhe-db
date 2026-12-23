@@ -420,6 +420,7 @@ mod sql54_is_distinct_from;
 mod sql54_is_distinct_from_params;
 mod sql54_like_escape;
 mod sql54_like_expr_lhs;
+mod sql55_operator_syntax;
 mod sql55_regex_operators;
 mod sql55_regex_operators_params;
 mod sql55_similar_to;

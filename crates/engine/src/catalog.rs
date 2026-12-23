@@ -1235,6 +1235,11 @@ fn validate_index_columns(def: &IndexDef, schema: &TableSchema) -> Result<()> {
     // 宣言の列にだけ付けられる。`id`（暗黙の行キー）・数値・`VECTOR` 等の型・`USING hnsw` は
     // 種別・列型の検査より前に `IndexCollationNotSupported`（`42804`）で拒否する。
     for (col, collation) in def.columns.iter().zip(def.collations.iter()) {
+        if *collation == Some(crate::collation::Collation::Default) {
+            return Err(CatalogError::Invalid(
+                "default collation must not be declared on an index".to_string(),
+            ));
+        }
         if collation.is_none() || col.is_empty() {
             continue;
         }
@@ -4153,6 +4158,11 @@ fn encode_collation_param(
     let Some(c) = collation else {
         return Ok(base.to_string());
     };
+    if c == crate::collation::Collation::Default {
+        return Err(CatalogError::Invalid(
+            "default collation must be stored as unspecified".to_string(),
+        ));
+    }
     if !tag_accepts_collation(tag) {
         return Err(CatalogError::Invalid(format!(
             "{tag} column must not declare a collation"

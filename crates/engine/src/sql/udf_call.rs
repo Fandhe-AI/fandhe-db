@@ -301,11 +301,9 @@ pub enum Expr {
         rhs: Box<Expr>,
     },
     /// `<lhs> ~ | ~* | !~ | !~* <pattern>`（正規表現マッチ。対象ビヘイビア: SQL-55。Issue #1787）。
-    /// `pattern` に置けるのは [`Expr::String`] か [`Expr::Null`] だけで、構文段
-    /// （`allowlist::Parser::parse_regex_rest`）がこれを保証する（`$n` は Bind 時に文字列
-    /// リテラルへ置換済み）。`negated` は `!~`／`!~*` と前置 `NOT` の合成結果で、
+    /// `pattern` は [`Expr::String`] か [`Expr::Null`]（後置 `COLLATE` があれば [`Expr::Collate`] で
+    /// 包む）で、構文段（`allowlist::Parser::parse_regex_rest`）が保証する（`$n` は Bind で置換済み）。`negated` は `!~`／`!~*` と前置 `NOT` の合成結果で、
     /// `where_negation` が反転する。左辺・パターンが NULL なら否定の有無に関わらず NULL。
-    /// 変更履歴: 本 variant の追加は `Expr` の網羅的 match を持つ外部コードへの破壊的変更。
     RegexMatch {
         negated: bool,
         case_insensitive: bool,
@@ -7008,6 +7006,27 @@ fn bind_regex_match(
         return Err(SqlSurfaceError::undefined_function(
             "operator does not exist: regular expression match on a non-text operand",
         ));
+    }
+    // パターン側の `COLLATE` を剥がす。最も外側が実効で、剥がす段数も予算へ課金する。
+    let mut pattern = pattern;
+    let mut collation = None;
+    while let Expr::Collate {
+        expr,
+        collation: applied,
+    } = pattern
+    {
+        *node_budget = node_budget
+            .checked_sub(1)
+            .ok_or_else(|| SqlSurfaceError::payload_too_large("WHERE expression is too large"))?;
+        collation.get_or_insert(*applied);
+        pattern = expr;
+    }
+    if let Some(collation) = collation {
+        // 左辺の明示照合との食い違いは `42P21`。未結線（非バイト列順）の照合は `0A000`。
+        if let Some(derived) = derive_leaf_collation(lhs, env) {
+            derived.merge(CollDerivation::Explicit(collation))?;
+        }
+        require_wired_collation(Some(collation))?;
     }
     let (pattern, compiled) = match pattern {
         Expr::Null => (None, None),

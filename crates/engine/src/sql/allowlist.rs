@@ -2797,6 +2797,9 @@ impl std::error::Error for SqlSurfaceError {}
 
 impl From<LexError> for SqlSurfaceError {
     fn from(e: LexError) -> Self {
+        if e.message == lexer::UNSUPPORTED_OPERATOR_SYNTAX {
+            return SqlSurfaceError::FeatureNotSupported { detail: e.message };
+        }
         SqlSurfaceError::unsupported(format!("{} (near byte {})", e.message, e.byte_offset))
     }
 }
@@ -11259,6 +11262,8 @@ impl<'a> Parser<'a> {
         };
         self.consume_expr_node()?;
         self.consume_expr_node()?;
+        // パターン側の後置 `COLLATE`（`Expr::Collate` で包む。解決は束縛段）。
+        let pattern = self.parse_collate_postfix(pattern)?;
         Ok(ExprLeaf::Plain(Expr::RegexMatch {
             negated,
             case_insensitive,
@@ -18436,6 +18441,10 @@ impl<'a> Parser<'a> {
     /// （[`Token::QuotedCollationName`]）にし、この位置でだけ受理する（Issue #2190）。
     fn parse_collation_name(&mut self) -> Result<crate::collation::Collation, SqlSurfaceError> {
         let name = match self.advance() {
+            // 字句段が `pg_catalog.default`・`"default"` を正規化した形。許可リストは通さない。
+            Some(Token::QuotedCollationName(name)) if name == "default" => {
+                return Ok(crate::collation::Collation::Default)
+            }
             Some(Token::Ident(name) | Token::QuotedCollationName(name)) => name.clone(),
             other => {
                 return Err(SqlSurfaceError::unsupported(format!(
@@ -22348,9 +22357,17 @@ fn parse_index_column(p: &mut Parser<'_>) -> Result<IndexColumnElement, SqlSurfa
         }
         let name = p.expect_ident()?;
         let collation = parse_index_collation(p)?;
+        reject_default_index_collation(collation)?;
         return Ok((name, None, collation));
     };
     let collation = parse_index_collation(p)?;
+    reject_default_index_collation(collation)?;
+    if let Expr::Collate {
+        collation: inner, ..
+    } = &expr
+    {
+        reject_default_index_collation(Some(*inner))?;
+    }
     // 式が単なる列参照なら列要素へ正規化する（`((col))`・`((col COLLATE "C"))`）。
     match expr {
         Expr::Ident(name) => Ok((name, None, collation)),
@@ -22375,6 +22392,19 @@ fn parse_index_column(p: &mut Parser<'_>) -> Result<IndexColumnElement, SqlSurfa
         },
         other => Ok((String::new(), Some(other), collation)),
     }
+}
+
+/// 索引の要素への既定照合の指定を `0A000` にする。索引の「指定なし」は列の照合に従う意味で、
+/// ICU 照合の列では既定と異なるため、黙って落とせない。
+fn reject_default_index_collation(
+    collation: Option<crate::collation::Collation>,
+) -> Result<(), SqlSurfaceError> {
+    if collation == Some(crate::collation::Collation::Default) {
+        return Err(SqlSurfaceError::FeatureNotSupported {
+            detail: "COLLATE default is not supported on an index element".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// 列リスト要素の直後の任意の `COLLATE <name>`（[`parse_index_column`] の共通部）。

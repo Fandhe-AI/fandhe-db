@@ -17,6 +17,10 @@
 //! [`quoted_identifier_end`]）は `sql::statement_splitter` と共有し、分割器と lexer の
 //! 解釈が食い違わないようにしている。
 
+/// 受理しない `OPERATOR()` 構文の固定文言（`0A000`。入力値を含めない）。
+pub(crate) const UNSUPPORTED_OPERATOR_SYNTAX: &str =
+    "only OPERATOR(pg_catalog.<regular expression match operator>) is supported";
+
 /// pgvector 互換の距離演算子の種別（Issue #1976・SQL-33 ポインタ）。lexer が
 /// [`Token::DistanceOp`] に載せ、allowlist・params・content_hash が種別で分岐する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -708,6 +712,8 @@ fn tokenize_impl(
 
     let mut tokens = Vec::new();
     let mut chars = input.char_indices().peekable();
+    // 直近の引用なし `COLLATE` を積んだ直後のトークン数。直後の照合名だけを正規化する。
+    let mut after_collate_at: Option<usize> = None;
 
     while let Some(&(offset, c)) = chars.peek() {
         // 空白の読み飛ばしはトークンを生成しないため、上限判定より先に処理する。
@@ -892,6 +898,12 @@ fn tokenize_impl(
             }
             if content == "$user" {
                 tokens.push(Token::QuotedDollarUser);
+                advance_to(&mut chars, end);
+                continue;
+            }
+            // 描画済みビュー本文の再読込と PostgreSQL の逆コンパイル形 `COLLATE "default"`。
+            if after_collate_at == Some(tokens.len()) && content == DEFAULT_COLLATION {
+                tokens.push(Token::QuotedCollationName(DEFAULT_COLLATION.to_string()));
                 advance_to(&mut chars, end);
                 continue;
             }
@@ -1204,6 +1216,26 @@ fn tokenize_impl(
         }
         if c.is_ascii_alphabetic() || c == '_' {
             let (word, next_offset) = lex_word(input, offset);
+            if word.eq_ignore_ascii_case("operator") {
+                if let Some((end, token)) = scan_operator_construct(input, next_offset) {
+                    let Some(token) = token else {
+                        return Err(LexError {
+                            message: UNSUPPORTED_OPERATOR_SYNTAX.to_string(),
+                            byte_offset: offset,
+                        });
+                    };
+                    tokens.push(token);
+                    advance_to(&mut chars, end);
+                    continue;
+                }
+            }
+            if after_collate_at == Some(tokens.len()) && word.eq_ignore_ascii_case("pg_catalog") {
+                if let Some(end) = scan_default_collation_suffix(input, next_offset) {
+                    tokens.push(Token::QuotedCollationName(DEFAULT_COLLATION.to_string()));
+                    advance_to(&mut chars, end);
+                    continue;
+                }
+            }
             // `Token::QualifiedIdent`（Issue #872・SQL-20）: 予約語（`Keyword`）は
             // 修飾子として使わせない（`EXCLUDED` はそもそも `Keyword` 化されて
             // いない語であり、予約語直後の `.` を新たに受理対象へ広げる必要が
@@ -1235,9 +1267,13 @@ fn tokenize_impl(
                     }
                 }
             }
+            let is_collate = word.eq_ignore_ascii_case("collate");
             match keyword_from_str(&word) {
                 Some(kw) => tokens.push(Token::Keyword(kw)),
                 None => tokens.push(Token::Ident(word)),
+            }
+            if is_collate {
+                after_collate_at = Some(tokens.len());
             }
             advance_to(&mut chars, next_offset);
             continue;
@@ -1251,6 +1287,103 @@ fn tokenize_impl(
 
     demote_unneeded_quoted_bool_words(&mut tokens);
     Ok(tokens)
+}
+
+/// 既定の照合の名前（[`Token::QuotedCollationName`] に載せて構文段へ渡す）。
+const DEFAULT_COLLATION: &str = "default";
+
+/// `COLLATE pg_catalog` の直後が `.default`（大小無視）か `."default"` なら終端位置を返す。
+fn scan_default_collation_suffix(input: &str, start: usize) -> Option<usize> {
+    let rest = input.get(start..)?.strip_prefix('.')?;
+    let name_start = start.saturating_add(1);
+    if rest.starts_with('"') {
+        let end = quoted_identifier_end(input, name_start)?;
+        return (input.get(name_start..end)? == "\"default\"").then_some(end);
+    }
+    let (name, end) = lex_word(input, name_start);
+    name.eq_ignore_ascii_case(DEFAULT_COLLATION).then_some(end)
+}
+
+/// 空白とコメントを読み飛ばした位置を返す。閉じていないブロックコメントは読み飛ばさない。
+fn skip_trivia(input: &str, mut at: usize) -> usize {
+    while let Some(rest) = input.get(at..) {
+        let next = if rest.starts_with("--") {
+            line_comment_end(input, at)
+        } else if rest.starts_with("/*") {
+            match block_comment_end(input, at) {
+                Some(end) => end,
+                None => break,
+            }
+        } else {
+            match rest.chars().next() {
+                Some(c) if c.is_whitespace() => at.saturating_add(c.len_utf8()),
+                _ => break,
+            }
+        };
+        at = next;
+    }
+    at
+}
+
+/// `OPERATOR` の直後の `( [<修飾>.]... <演算子> )` を先読みする。
+/// - 戻り値: 形が一致しなければ `None`（`operator` は通常の識別子のまま）。一致すれば終端位置と、
+///   受理する場合（`pg_catalog` 修飾の正規表現マッチ 4 種）の素の演算子トークン
+/// - `OPERATOR()` は「その他の演算子」の優先順位になるため、同じ段の演算子だけを畳める
+fn scan_operator_construct(input: &str, start: usize) -> Option<(usize, Option<Token>)> {
+    const OPERATOR_CHARS: &str = "+-*/<>=~!@#%^&|`?";
+    let mut at = skip_trivia(input, start);
+    if !input.get(at..)?.starts_with('(') {
+        return None;
+    }
+    at = skip_trivia(input, at.saturating_add(1));
+    let mut qualifiers = 0usize;
+    let mut is_pg_catalog = false;
+    loop {
+        let first = input.get(at..)?.chars().next()?;
+        let (matches_pg_catalog, end) = if first == '"' {
+            let end = quoted_identifier_end(input, at)?;
+            (input.get(at..end)? == "\"pg_catalog\"", end)
+        } else if first.is_ascii_alphabetic() || first == '_' {
+            let (word, end) = lex_word(input, at);
+            (word.eq_ignore_ascii_case("pg_catalog"), end)
+        } else {
+            break;
+        };
+        at = skip_trivia(input, end);
+        if !input.get(at..)?.starts_with('.') {
+            return None;
+        }
+        at = skip_trivia(input, at.saturating_add(1));
+        qualifiers = qualifiers.saturating_add(1);
+        is_pg_catalog = matches_pg_catalog;
+    }
+    let op_start = at;
+    while let Some(rest) = input.get(at..) {
+        if rest.starts_with("--") || rest.starts_with("/*") {
+            break;
+        }
+        match rest.chars().next() {
+            Some(c) if OPERATOR_CHARS.contains(c) => at = at.saturating_add(1),
+            _ => break,
+        }
+    }
+    let operator = input.get(op_start..at)?;
+    if operator.is_empty() {
+        return None;
+    }
+    at = skip_trivia(input, at);
+    if !input.get(at..)?.starts_with(')') {
+        return None;
+    }
+    let token = match operator {
+        "~" => Some(Token::RegexMatch),
+        "~*" => Some(Token::RegexMatchCi),
+        "!~" => Some(Token::RegexNotMatch),
+        "!~*" => Some(Token::RegexNotMatchCi),
+        _ => None,
+    };
+    let token = token.filter(|_| qualifiers == 1 && is_pg_catalog);
+    Some((at.saturating_add(1), token))
 }
 
 /// `--` で始まる行コメントの終端（`\n`／`\r` の位置。無ければ入力末尾）を返す。
@@ -2192,6 +2325,87 @@ mod tests {
     }
 
     /// SQL-55・Issue #1787: 正規表現マッチ演算子の字句化（最長一致・境界・描画の往復）。
+    /// `OPERATOR(pg_catalog.<op>)` は素の演算子と同じ 1 トークンになる。
+    #[test]
+    fn operator_construct_folds_into_bare_regex_tokens() {
+        for op in ["~", "~*", "!~", "!~*"] {
+            for form in [
+                format!("a OPERATOR(pg_catalog.{op}) b"),
+                format!("a operator /*x*/ ( PG_CATALOG . {op} -- y\n ) b"),
+                format!("a OPERATOR(\"pg_catalog\".{op}) b"),
+            ] {
+                assert_eq!(toks(&form), toks(&format!("a {op} b")), "{form}");
+            }
+        }
+    }
+
+    /// 形が一致して受理しないものは固定文言で、形が一致しない `operator` は識別子のまま。
+    #[test]
+    fn operator_construct_rejects_or_leaves_identifiers() {
+        for bad in [
+            "OPERATOR(~)",
+            "OPERATOR(public.~)",
+            "OPERATOR(pg_catalog.=)",
+            "OPERATOR(pg_catalog.~~)",
+            "OPERATOR(a.pg_catalog.~)",
+            "OPERATOR(\"PG_CATALOG\".~)",
+        ] {
+            assert_eq!(
+                tokenize(bad).unwrap_err().message,
+                UNSUPPORTED_OPERATOR_SYNTAX,
+                "{bad}"
+            );
+        }
+        for plain in [
+            "operator",
+            "operator ()",
+            "operator (a, b)",
+            "operator(a)",
+            "operator(-1)",
+            "\"operator\" (pg_catalog)",
+        ] {
+            assert_eq!(toks(plain).first(), Some(&ident("operator")), "{plain}");
+        }
+        // 閉じ括弧が無ければ畳まず、続く `.` が従来どおり字句エラーになる。
+        assert!(tokenize("OPERATOR(pg_catalog.~").is_err());
+    }
+
+    #[test]
+    fn operator_construct_respects_token_limit() {
+        let head = "a ".repeat(MAX_TOKEN_COUNT);
+        let err = tokenize(&format!("{head}OPERATOR(pg_catalog.~)")).unwrap_err();
+        assert_eq!(err.message, "too many tokens");
+    }
+
+    /// 引用なしの `COLLATE` の直後だけ、既定の照合名を照合名トークンへ正規化する。
+    #[test]
+    fn default_collation_name_is_normalized_only_after_collate() {
+        let folded = Token::QuotedCollationName("default".to_string());
+        for name in [
+            "pg_catalog.default",
+            "PG_CATALOG.DEFAULT",
+            "pg_catalog.\"default\"",
+            "\"default\"",
+        ] {
+            let sql = format!("a COLLATE {name}");
+            assert_eq!(toks(&sql).last(), Some(&folded), "{sql}");
+            assert_eq!(toks(&sql).len(), 3, "{sql}");
+        }
+        for other in [
+            "a COLLATE default",
+            "a COLLATE \"DEFAULT\"",
+            "a COLLATE pg_catalog.\"C\"",
+            "a COLLATE pg_catalog.nosuch",
+            "a \"collate\" \"default\"",
+            "a pg_catalog.default",
+        ] {
+            assert!(
+                !tokenize(other).is_ok_and(|t| t.contains(&folded)),
+                "{other}"
+            );
+        }
+    }
+
     #[test]
     fn regex_match_operators_lex_with_longest_match() {
         use Token::*;

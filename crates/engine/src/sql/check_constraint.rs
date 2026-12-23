@@ -164,6 +164,19 @@ pub(crate) fn render_expression_predicate(expr: &Expr) -> String {
     }
 }
 
+/// 正規表現のパターンを描画する。後置 `COLLATE` は括弧で包まない（パターン位置の構文は
+/// 文字列リテラル・`NULL` の直書きだけで、括弧付きは再解析できない）。
+fn render_regex_pattern(pattern: &Expr) -> String {
+    match pattern {
+        Expr::Collate { expr, collation } => format!(
+            "{} COLLATE \"{}\"",
+            render_regex_pattern(expr),
+            collation.sql_name()
+        ),
+        other => render_expr(other),
+    }
+}
+
 /// 算術部分式のレンダリング。`Expr::Binary`（`+ - * /`）は常に丸括弧で囲み、
 /// 元の木構造に依存しない一意な往復（`parse(render(x)) == x`）を保証する
 /// （括弧を省略すると演算子優先順位により異なる木が同一テキストへレンダリング
@@ -364,7 +377,7 @@ pub(crate) fn render_expr(expr: &Expr) -> String {
                 (true, false) => "!~",
                 (true, true) => "!~*",
             },
-            render_expr(pattern)
+            render_regex_pattern(pattern)
         ),
         // `DATE`／`TIMESTAMP` 型付きリテラル（対象ビヘイビア: SQL-26。
         // Issue #920）。解析済みの内部表現から正規化済みテキストを再構成する
