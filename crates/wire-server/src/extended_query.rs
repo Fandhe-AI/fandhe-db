@@ -1277,12 +1277,16 @@ impl PortalStore {
 }
 
 /// Idle 中の Sync 区間の状態（Issue #4321・WIRE-11）。区間の最初の Execute で作り、Sync・昇格・
-/// 区間内の `COMMIT`／`ROLLBACK`・失敗の巻き戻しで破棄する。
+/// 区間内の `COMMIT`／`ROLLBACK`（区間 Tx が未開始でも。Issue #4540）・失敗の巻き戻しで破棄する。
 pub(crate) struct SyncSection {
-    /// 区間の最初の Execute 時点の `SessionState`。区間 Tx の失敗時の巻き戻し先。
+    /// 区間の最初の Execute 時点の `SessionState`（区間 Tx を開始したら開始直前の写し）。区間 Tx の失敗と、
+    /// Tx を開始していない区間の `ROLLBACK` の巻き戻し先。
     session_snapshot: SessionState,
     /// 区間 Tx（暗黙 Tx）を開始済みか。真なのに Tx が無ければ、報告なしに失われたとみなす（生存印）。
     tx_started: bool,
+    /// 区間 Tx に載せずに実行した文が `ROLLBACK` で取り消せない効果を持ちうるか。真なら Tx の外の
+    /// `ROLLBACK` を `25P01` で拒否する（破棄できたように見せない）。
+    autocommitted_effect: bool,
 }
 
 /// 接続単位の拡張クエリプロトコル状態（`handshake` の接続ループが
@@ -1350,6 +1354,7 @@ impl ExtendedQueryState {
     /// 区間内の文が成功した直後の区間の更新（[`SyncSection`] の寿命表）。
     fn finish_section_statement(
         &mut self,
+        session: &mut SessionState,
         txn: &engine::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
     ) -> Result<(), engine::sql::allowlist::SqlSurfaceError> {
@@ -1361,15 +1366,25 @@ impl ExtendedQueryState {
             self.section = None;
             return Ok(());
         }
-        if section.tx_started && !txn.is_sync_section_active() {
-            let ends_section = matches!(
-                parsed.peel_session_route(),
-                ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
-                    control: TxnControl::Commit | TxnControl::Rollback,
-                    ..
-                })
-            );
-            if ends_section {
+        let ends_with = match parsed.peel_session_route() {
+            ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
+                control: control @ (TxnControl::Commit | TxnControl::Rollback),
+                ..
+            }) => Some(*control),
+            _ => None,
+        };
+        if !section.tx_started {
+            // Tx を開始していない区間の `COMMIT`／`ROLLBACK`。区間を終え、`ROLLBACK` はセッションを
+            // 区間の写しへ戻す（永続側の効果が無いことは実行前に確かめている）。
+            if let Some(control) = ends_with {
+                if let Some(section) = self.section.take() {
+                    if control == TxnControl::Rollback {
+                        *session = section.session_snapshot;
+                    }
+                }
+            }
+        } else if !txn.is_sync_section_active() {
+            if ends_with.is_some() {
                 self.section = None;
                 return Ok(());
             }
@@ -3038,7 +3053,24 @@ fn execute_portal<'e, S: WireStream>(
             let section = state.section.get_or_insert_with(|| SyncSection {
                 session_snapshot: session.clone(),
                 tx_started: false,
+                autocommitted_effect: false,
             });
+            if section.autocommitted_effect
+                && matches!(
+                    parsed.peel_session_route(),
+                    ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
+                        control: engine::sql::transaction::TxnControl::Rollback,
+                        ..
+                    })
+                )
+            {
+                if let Some(portal) = state.portals.get_mut(portal_name) {
+                    set_state(portal, PortalState::Failed, &mut *txn);
+                }
+                return Err(HandlerError::Sql(
+                    engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction,
+                ));
+            }
             if EngineCore::sync_section_starts_with(&parsed) {
                 // 巻き戻し先は Tx 開始の直前の状態にする（Tx 開始前に自動コミットされた `SET`・DDL は戻さない）。
                 section.session_snapshot = session.clone();
@@ -3052,6 +3084,16 @@ fn execute_portal<'e, S: WireStream>(
                         return Err(HandlerError::Sql(e));
                     }
                 }
+            }
+            // Tx に載らない文は実行の前に効果を記録する（`COPY` の早期 return より前）。判定できなければ
+            // 効果ありに倒す。
+            if !section.tx_started {
+                let no_effect = state
+                    .portals
+                    .get(portal_name)
+                    .and_then(|portal| portal.prepared_snapshot.as_deref())
+                    .is_some_and(EngineCore::rollback_leaves_no_effect);
+                section.autocommitted_effect |= !no_effect;
             }
         }
 
@@ -3144,10 +3186,11 @@ fn execute_portal<'e, S: WireStream>(
             // `lastval()` は読み取りのみ。`setval`・`nextval` は永続状態を書くため下の既定（autocommit なら
             // commit 成功境界を越える）へ落とす（TABLE-24・Issue #1691）。
             ParsedSql::SequenceFunction(f) if !f.writes() => false,
+            // Tx の外の `COMMIT` は何も commit しない（Issue #4540）。
             ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
                 control: engine::sql::transaction::TxnControl::Commit,
                 ..
-            }) => true,
+            }) => was_active_before_execution,
             ParsedSql::Transaction(_) => false,
             // Issue #1129: `SHOW`・`EXPLAIN ... PARTITIONED` は読み取りのみで commit を伴わない
             // （`CANCEL` と分割実行 DML は書き込みとして下の既定へ落とす）。
@@ -3244,7 +3287,9 @@ fn execute_portal<'e, S: WireStream>(
         // 区間の後始末。明示 Tx へ昇格した、または区間内の `COMMIT`／`ROLLBACK` が完了したら区間は終わる。
         // 区間 Tx が文の成功後に黙って消えていれば、成功を報告せずエラーにする（fail-closed）。
         let outcome = match outcome {
-            Ok(o) => state.finish_section_statement(txn, &parsed).map(|()| o),
+            Ok(o) => state
+                .finish_section_statement(session, txn, &parsed)
+                .map(|()| o),
             err => err,
         };
         let pending_notices = notices.finish();
@@ -5533,6 +5578,7 @@ mod tests {
             state.section = Some(SyncSection {
                 session_snapshot: session.clone(),
                 tx_started: true,
+                autocommitted_effect: false,
             });
             let mut portal = portal_with_bound_bytes(0);
             portal.body = PortalBody::Parsed(Box::new(core.parse_sql(sql).expect("parse")));

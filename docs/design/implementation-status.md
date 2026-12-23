@@ -4602,3 +4602,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - オーナーの確認待ち: USAGE の無い SCHEMA を不在にする、Tx 内の改名の後は `0A000` のまま、引用の規則。
 - 対象外: `regclass`（#4387）・`regrole`／`regprocedure`（#4388）・バイナリ形式と FROM つきの文（#3562）。`pg_temp` は対応しない。
 - 記録先: `cast-conversion-rules.md`「Issue #4386 で確定した差分」。
+
+## Issue #4540: Tx の外の `COMMIT`・`ROLLBACK` を警告つきの成功にする
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: `sql/transaction.rs`（`Idle` は警告を積んで成功）・`core.rs`／`sql/statement_splitter.rs`（取り消せない効果の判定）・wire-server の `extended_query.rs`／`simple_query.rs`。
+- **挙動の変更**（破壊的）: 従来の `25P01` のエラーが警告つきの成功になる。
+- 公開 API の追加: `EngineCore::rollback_leaves_no_effect`・`sql::statement_splitter::is_declare_statement`。
+- テスト: `wire_proto/sql4540_commit_outside_txn.rs`。
+- 対象外: 失敗時の `SET` の巻き戻し（#4554）、区間の原子性の外の DDL・`COPY`（#3533）、簡易クエリの `COMMIT; <文>`。
+- 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4540）」。

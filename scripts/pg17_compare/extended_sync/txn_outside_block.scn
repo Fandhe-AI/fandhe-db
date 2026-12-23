@@ -1,0 +1,37 @@
+# Issue #4540（SQL-31・WIRE-11 のポインタ）: Tx の外の COMMIT・ROLLBACK の警告と、その後の SET の扱い。
+# === 簡易クエリの COMMIT・ROLLBACK と別名（警告の水準・SQLSTATE・文言まで照合）
+QN COMMIT
+QN ROLLBACK
+QN END
+QN ABORT
+# === 同じメッセージで読み取りの後の COMMIT
+QN SELECT 1; COMMIT
+# === 簡易クエリの SET → ROLLBACK は戻り、SET → COMMIT は残る
+QN SET statement_timeout = 1111; ROLLBACK
+Q SHOW statement_timeout
+QN SET statement_timeout = 2222; COMMIT
+Q SHOW statement_timeout
+# === 拡張クエリの SET → ROLLBACK
+P s1 SET statement_timeout = 3333
+P rb ROLLBACK
+B a1 s1
+E a1
+B a2 rb
+E a2
+S
+Q SHOW statement_timeout
+# === 拡張クエリの SET → COMMIT → SET → ROLLBACK
+P s2 SET statement_timeout = 4444
+P s3 SET statement_timeout = 5555
+P cm COMMIT
+P rb2 ROLLBACK
+B b1 s2
+E b1
+B b2 cm
+E b2
+B b3 s3
+E b3
+B b4 rb2
+E b4
+S
+Q SHOW statement_timeout

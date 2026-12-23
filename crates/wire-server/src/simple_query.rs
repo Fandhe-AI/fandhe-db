@@ -279,6 +279,8 @@ fn run_sequential_statements<'e, S: WireStream>(
     // メッセージ内の直近のトランザクション境界へ更新する
     // （[`MessageSnapshot`] 参照）。
     let mut snapshot = MessageSnapshot::new(session);
+    // 直近のトランザクション境界より後に、Tx の外の `DECLARE ... WITH HOLD` が成功したか。
+    let mut declared_outside_txn = false;
     let last_index = stmts.len().saturating_sub(1);
     for (i, stmt) in stmts.iter().enumerate() {
         let finish = if i == last_index {
@@ -287,6 +289,20 @@ fn run_sequential_statements<'e, S: WireStream>(
             Finish::Continue
         };
         let before = txn.status();
+        // Issue #4540: Tx の外の `ROLLBACK` は、このメッセージの境界より後の `SET` を戻す。応答（最後の文は
+        // `ReadyForQuery` まで）より先に戻す。取り消せないカーソルが残る場合は拒否する。
+        if before == engine::sql::transaction::TransactionStatus::Idle
+            && engine::sql::transaction::is_rollback_statement(stmt)
+        {
+            if declared_outside_txn {
+                let e = engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction;
+                respond_error(stream, e.error_class(), &e.client_message())?;
+                snapshot.restore_after_failure(before, before, session);
+                finish_failed(stream, session, txn)?;
+                return Ok(LoopSignal::Continue);
+            }
+            *session = snapshot.session.clone();
+        }
         let status = if engine::sql::copy::is_copy_statement(stmt) {
             match run_copy_statement(stream, engine, ctx, session, txn, stmt, finish)? {
                 crate::copy::CopyStep::Completed { .. } => StatementStatus::Completed,
@@ -300,7 +316,15 @@ fn run_sequential_statements<'e, S: WireStream>(
         };
         match status {
             StatementStatus::Completed => {
-                snapshot.after_completed(before, txn.status(), session);
+                let after = txn.status();
+                if before != after {
+                    declared_outside_txn = false;
+                } else if before == engine::sql::transaction::TransactionStatus::Idle
+                    && engine::sql::statement_splitter::is_declare_statement(stmt)
+                {
+                    declared_outside_txn = true;
+                }
+                snapshot.after_completed(before, after, session);
             }
             StatementStatus::Failed | StatementStatus::FailedAfterCommit => {
                 // ErrorResponse＋ReadyForQuery は run_statement 内で

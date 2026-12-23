@@ -483,7 +483,7 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
   `BEGIN` で writer を取得しない。取得は最初の書き込み文）。
   `Active` 中の再 `BEGIN` は `25001`（`ActiveSqlTransaction`）で `Failed` へ
   遷移。`Failed` 中は `25P02`。
-- **`COMMIT`**: `Idle` は `25P01`（`NoActiveSqlTransaction`）。`Active` は
+- **`COMMIT`**: `Idle` は警告（`25P01`）つきの成功（Issue #4540。下の箇条）。`Active` は
   `has_writes` なら `commit_boundary::commit`、無ければ `drop`（abort）して
   `Idle` へ。`Failed` は `25P02` のまま（`ROLLBACK` のみ受理し続ける）。
   持続時間の上限を過ぎた `Active` の `COMMIT` は確定させず、abort して
@@ -493,7 +493,14 @@ FailedRecoverable(Box<ActiveTxn<'e>>), Failed { session_at_begin: SessionState, 
 - **`ROLLBACK`**: `Active`／`Failed` いずれからも `Idle` へ戻り、`BEGIN` 時点の
   `SessionState`（`SET search_mode`・`CREATE FUNCTION` 等）を復元する
   （PostgreSQL の挙動に準拠する実装判断。spec は沈黙）。`Idle` からの
-  `ROLLBACK` は `25P01`。
+  `ROLLBACK` は警告（`25P01`）つきの成功（Issue #4540。次の箇条）。
+- **Tx の外の `COMMIT`・`ROLLBACK`**（別名 `END`・`ABORT` を含む。Issue #4540・SQL-31・SQL-69・ERR-6
+  ポインタ）: NoticeResponse（`WARNING`・`25P01`・`there is no transaction in progress`）→ タグ →
+  `ReadyForQuery('I')`。writer を取らず、行・台帳・カタログに作用しない。`AND CHAIN` は `0A000` のまま
+  （PG17 は `25P01`）。拡張クエリと簡易クエリの `ROLLBACK` の扱いは
+  `wire-extended-query-bind-execute-sync.md` の「実装記録（#4540）」。警告を読まないクライアントは、タグ
+  `COMMIT` だけでは先行する書き込みがその `COMMIT` で確定したと判断できない（RECOVER-7・RECOVER-12
+  ポインタ）。
 - **通常の文**: `Idle` は既存 autocommit（`execute_parsed_in_session`）を
   そのまま通す（挙動は不変）。`Failed` は実行せず `25P02`。`Active` は
   上限検査 → `operation_id` 再利用検査 → 種別判定 → 実行、の順。
@@ -1184,7 +1191,7 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   `USING OPERATION_ID` の `42601` 拒否、テナント境界を固定。
 - `crates/engine/tests/sql31_transaction.rs`: BEGIN/INSERT/INSERT/COMMIT の
   可視性・ROLLBACK の完全巻き戻し・入れ子 BEGIN の `25001`・トランザクション外
-  COMMIT/ROLLBACK の `25P01`・同一トランザクション内 `operation_id` 再利用の
+  COMMIT/ROLLBACK の警告つきの成功（#4540）・同一トランザクション内 `operation_id` 再利用の
   `25000`・対応外文（DDL）の `0A000`（各子 Issue の実装時に新しい挙動へ更新する。#3312）・文数上限の `54000`・TRUNCATE と INSERT の原子的
   commit・接続断相当（drop）での完全ロールバックを固定。
 - `crates/engine/tests/sql31_txn_dml.rs`（Issue #1179）: 複数行 INSERT・UPSERT・

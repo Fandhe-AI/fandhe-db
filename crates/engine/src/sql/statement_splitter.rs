@@ -354,10 +354,14 @@ fn is_ident_continue_before(bytes: &[u8], at: usize) -> bool {
 /// 含まれないため常に `Token::Ident` として字句解析される
 /// （`lexer::keyword_from_str` 参照）。
 pub fn classify_statement(stmt: &str) -> StatementEffect {
-    let tokens = match tokenize(stmt) {
-        Ok(t) => t,
-        Err(_) => return StatementEffect::Rejected,
-    };
+    match tokenize(stmt) {
+        Ok(tokens) => classify_tokens(&tokens),
+        Err(_) => StatementEffect::Rejected,
+    }
+}
+
+/// [`classify_statement`] の字句解析後の本体。
+fn classify_tokens(tokens: &[Token]) -> StatementEffect {
     let Some(first) = tokens.first() else {
         return StatementEffect::Rejected;
     };
@@ -369,7 +373,7 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
         Token::Keyword(Keyword::Select) => {
             // SQL-38・Issue #2230: 行ロック句つき `SELECT` は writer を取得するため `Write` に倒す
             // （fail-closed。複数文メッセージでは暗黙トランザクションとなり、ロックが後続文まで保持される）。
-            if calls_non_builtin_function(&tokens) || has_row_lock_clause(&tokens) {
+            if calls_non_builtin_function(tokens) || has_row_lock_clause(tokens) {
                 StatementEffect::Write
             } else {
                 StatementEffect::ReadOnly
@@ -381,7 +385,7 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
         // `Write` に倒す（fail-closed）。`ANALYZE false`／オプション不正は従来どおり `ReadOnly`
         // （不正は後段で構文エラーになる）。
         Token::Ident(name) if name.eq_ignore_ascii_case("EXPLAIN") => {
-            explain_effect(tokens.clone())
+            explain_effect(tokens.to_vec())
         }
         // Issue #1129: `SHOW PARTITIONED DML` はジョブ表の読み取りのみ（commit を伴わない）。
         // `CANCEL`（書き込み）は未知の先頭語として `Write`（fail-closed）に落とす。
@@ -423,7 +427,7 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
                                 || n.eq_ignore_ascii_case("MERGE")
                     )
             });
-            if has_dml_body || calls_non_builtin_function(&tokens) || has_row_lock_clause(&tokens) {
+            if has_dml_body || calls_non_builtin_function(tokens) || has_row_lock_clause(tokens) {
                 StatementEffect::Write
             } else {
                 StatementEffect::ReadOnly
@@ -434,7 +438,7 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
         // 厳密一致のみ `SessionLocal` とし、他の `RESET ...` は未知の先頭語として `Write`（fail-closed）に落とす。
         Token::Ident(name)
             if name.eq_ignore_ascii_case("RESET")
-                && crate::sql::allowlist::is_reset_role_statement(&tokens) =>
+                && crate::sql::allowlist::is_reset_role_statement(tokens) =>
         {
             StatementEffect::SessionLocal
         }
@@ -495,7 +499,7 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
         // `COPY ... FROM STDIN` は書き込み。カタログを引けないため、括弧の深さ 0 で
         // 最初に現れる `FROM`／`TO` で判定し、どちらも見つからなければ書き込み扱い
         // （fail-closed）にする。
-        Token::Ident(name) if name.eq_ignore_ascii_case("COPY") => classify_copy(&tokens),
+        Token::Ident(name) if name.eq_ignore_ascii_case("COPY") => classify_copy(tokens),
         Token::Ident(_) => StatementEffect::Write,
         // `Select` 以外の `Keyword`（`From`/`Where`/`And`/`Order`/`By`/`Limit`）・
         // `Number`・`Punct`・`StringLiteral`・比較/距離演算子・`QualifiedIdent` は
@@ -1115,6 +1119,32 @@ fn is_partitioned_statement(stmt: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// トランザクション外で単独実行した文が、後の `ROLLBACK` で取り消せない効果を持たないと確認できるか
+/// （Issue #4540）。確認できない文は `false`（fail-closed）。
+///
+/// 真になるのは読み取り・セッション設定（`SET`／`RESET`）・トランザクション制御だけ。`DECLARE` は
+/// `WITH HOLD` のカーソルが残るため偽。
+pub(crate) fn leaves_no_persistent_effect(tokens: &[Token]) -> bool {
+    match tokens.first() {
+        Some(Token::Ident(head)) if head.eq_ignore_ascii_case("DECLARE") => false,
+        Some(Token::Ident(head)) if head.eq_ignore_ascii_case("RESET") => true,
+        _ => matches!(
+            classify_tokens(tokens),
+            StatementEffect::ReadOnly
+                | StatementEffect::SessionLocal
+                | StatementEffect::TransactionControl(_)
+        ),
+    }
+}
+
+/// 文の先頭が `DECLARE` か（Issue #4540。字句解析に失敗する文は `false`）。
+pub fn is_declare_statement(stmt: &str) -> bool {
+    matches!(
+        tokenize(stmt).as_deref().map(<[Token]>::first),
+        Ok(Some(Token::Ident(head))) if head.eq_ignore_ascii_case("DECLARE")
+    )
 }
 
 /// 書き込み系文（[`StatementEffect::Write`]）が最後の文以外にある場合を拒否する
@@ -1787,6 +1817,37 @@ mod tests {
         ] {
             assert_eq!(classify_statement(sql), StatementEffect::Write, "{sql}");
         }
+    }
+
+    #[test]
+    fn leaves_no_persistent_effect_is_an_allowlist() {
+        let check = |sql: &str| leaves_no_persistent_effect(&tokenize(sql).expect("tokenize"));
+        for sql in [
+            "SELECT 1",
+            "SHOW search_path",
+            "EXPLAIN SELECT 1",
+            "SET search_mode = 'recall'",
+            "SET ROLE NONE",
+            "RESET ROLE",
+            "RESET search_path",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+        ] {
+            assert!(check(sql), "{sql}");
+        }
+        for sql in [
+            "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
+            "CREATE TABLE t (id INT)",
+            "CREATE FUNCTION f(x) AS x",
+            "INSERT INTO t (id) VALUES (1)",
+            "SELECT my_fn(1)",
+            "DISCARD ALL",
+        ] {
+            assert!(!check(sql), "{sql}");
+        }
+        assert!(is_declare_statement("declare c CURSOR FOR SELECT 1"));
+        assert!(!is_declare_statement("SELECT 1"));
     }
 
     #[test]

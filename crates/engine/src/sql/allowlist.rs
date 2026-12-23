@@ -1137,7 +1137,9 @@ pub enum SqlSurfaceError {
     InvalidTransactionState,
     /// `Active` なトランザクション中に再度 `BEGIN` を送った（`25001`）。
     ActiveSqlTransaction,
-    /// `Idle`（トランザクション外）で `COMMIT`／`ROLLBACK` を送った（`25P01`）。
+    /// `Idle`（トランザクション外）でトランザクション内専用の文（`DECLARE`・`SAVEPOINT`・`LOCK TABLE` 等）を
+    /// 送った（`25P01`）。Tx の外の `COMMIT`／`ROLLBACK` は警告つきの成功で、本エラーは拡張クエリの
+    /// 取り消せない効果の後の `ROLLBACK` などに限る。
     NoActiveSqlTransaction,
     /// `Failed` なトランザクション中に `ROLLBACK` 以外の文を送った（`25P02`）。
     InFailedSqlTransaction,

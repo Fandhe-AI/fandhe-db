@@ -430,6 +430,17 @@ pub(crate) fn validate_transaction_control_tokens(
     })
 }
 
+/// Tx の外の `COMMIT`・`ROLLBACK` の警告を積む（PostgreSQL と同じ固定文言。入力値を含めない。Issue #4540）。
+fn warn_no_transaction_in_progress() {
+    crate::notice::push_notice(crate::notice::Notice {
+        level: crate::notice::NoticeLevel::Warning,
+        sqlstate: "25P01".to_string(),
+        message: "there is no transaction in progress".to_string(),
+        detail: None,
+        hint: None,
+    });
+}
+
 /// SQL テキストの先頭トークンが `ROLLBACK`／`ABORT`（大小無視）かどうか。明示トランザクションが
 /// `Failed` の間に受理してよい文かを parse 前に判定するために使う（SQL-31・TASK-221。
 /// `core::EngineCore::execute_sql_in_txn`、wire-server の拡張クエリ Parse が呼ぶ）。
@@ -1716,8 +1727,8 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// `COMMIT`。`Active` なら書き込みの有無に応じて commit／abort し `Idle` へ
-    /// 遷移する。`Idle`／`Failed` はそれぞれ `25P01`／`25P02` を返す（`Failed`
-    /// のままにし、`ROLLBACK` のみを受理し続ける）。
+    /// 遷移する。`Idle` は何もせず、`25P01` の警告を積んで成功する（Issue #4540）。`Failed` は
+    /// `25P02` を返す（`Failed` のままにし、`ROLLBACK` のみを受理し続ける）。
     ///
     /// - 持続時間の上限を超えている場合は確定させず、abort して `Failed` へ遷移し
     ///   `54000` を返す（文実行時の上限超過と同じ契約）。
@@ -1740,8 +1751,8 @@ impl<'e> SessionTransaction<'e> {
         }
         match std::mem::replace(&mut self.state, TxnState::Idle) {
             TxnState::Idle => {
-                self.state = TxnState::Idle;
-                Err(SqlSurfaceError::NoActiveSqlTransaction)
+                warn_no_transaction_in_progress();
+                Ok(())
             }
             TxnState::Active(active) => {
                 let ActiveTxn {
@@ -1818,7 +1829,7 @@ impl<'e> SessionTransaction<'e> {
 
     /// `ROLLBACK`。`Active`/`Failed` いずれからも `Idle` へ戻り、`BEGIN` 時点の
     /// `SessionState`（`SET search_mode`・`CREATE FUNCTION` 等）を復元する。
-    /// `Idle` からの `ROLLBACK` は `25P01`。
+    /// `Idle` からの `ROLLBACK` は何もせず、`25P01` の警告を積んで成功する（Issue #4540）。
     pub fn rollback(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
         // 区間内の `ROLLBACK` は区間 Tx を破棄して区間開始時点へ戻す。
         if let TxnState::Active(active) = &self.state {
@@ -1835,8 +1846,8 @@ impl<'e> SessionTransaction<'e> {
         }
         match std::mem::replace(&mut self.state, TxnState::Idle) {
             TxnState::Idle => {
-                self.state = TxnState::Idle;
-                Err(SqlSurfaceError::NoActiveSqlTransaction)
+                warn_no_transaction_in_progress();
+                Ok(())
             }
             TxnState::Active(active) => {
                 // `writer` は先に drop（abort）してから `permit` を解放する

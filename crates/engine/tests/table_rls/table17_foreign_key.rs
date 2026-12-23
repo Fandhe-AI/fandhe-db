@@ -1423,7 +1423,7 @@ fn deferred_foreign_key_check_is_postponed_to_commit_and_sees_same_transaction_w
 /// R1: COMMIT 時に遅延 FK が違反すれば、同一トランザクションで書いた無関係の
 /// 行（親テーブル自身の行を含む）ごとトランザクション全体が破棄される
 /// （TABLE-17・TASK-205、Issue #1077）。COMMIT 後の状態は `Idle` になり
-/// （PostgreSQL と同じくロールバック扱い）、続く `ROLLBACK` は `25P01`。
+/// （PostgreSQL と同じくロールバック扱い）、続く `ROLLBACK` は Tx の外の警告（`25P01`）つきで成功する。
 /// セッション状態も `BEGIN` 時点へ復元される。
 #[test]
 fn deferred_foreign_key_violation_at_commit_discards_entire_transaction() {
@@ -1462,10 +1462,12 @@ fn deferred_foreign_key_violation_at_commit_discards_entire_transaction() {
         .expect_err("COMMIT must fail when a deferred foreign key is still violated");
     assert_eq!(err.wire_code(), "23503");
     assert_eq!(txn.status(), TransactionStatus::Idle);
-    let err = core
-        .execute_sql_in_txn(&alice, &mut session, &mut txn, "ROLLBACK")
-        .expect_err("ROLLBACK after an already-resolved COMMIT must be 25P01");
-    assert_eq!(err.wire_code(), "25P01");
+    let notices = engine::notice::StatementNotices::enter();
+    core.execute_sql_in_txn(&alice, &mut session, &mut txn, "ROLLBACK")
+        .expect("ROLLBACK after an already-resolved COMMIT succeeds");
+    let got = notices.finish();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].sqlstate, "25P01");
     assert_eq!(row_count(&core, &alice, "c"), 0);
     assert_eq!(row_count(&core, &alice, "unrelated"), 0);
 }
@@ -1475,7 +1477,7 @@ fn deferred_foreign_key_violation_at_commit_discards_entire_transaction() {
 /// トランザクションは `23503` ではなく `54000` で拒否され、`Failed` へ遷移する
 /// （続く `ROLLBACK` は成功して `Idle`）。対照は上の
 /// `deferred_foreign_key_violation_at_commit_discards_entire_transaction`
-/// （遅延違反経路では `23503` → `Idle` → `ROLLBACK` は `25P01`）で、終了状態の
+/// （遅延違反経路では `23503` → `Idle` → `ROLLBACK` は警告つきの成功）で、終了状態の
 /// 違いで判定経路を区別する。
 #[test]
 fn commit_duration_limit_is_judged_before_deferred_foreign_key_check() {

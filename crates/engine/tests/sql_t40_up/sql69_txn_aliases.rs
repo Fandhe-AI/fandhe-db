@@ -131,15 +131,18 @@ fn nested_begin_aliases_fail_with_25001() {
 }
 
 #[test]
-fn end_and_abort_without_transaction_are_25p01() {
+fn end_and_abort_without_transaction_warn_and_succeed() {
     let (engine, path) = new_core();
     let _c = CleanupGuard(path);
     let caller = ctx("tenant-a");
     let mut s = SessionState::default();
     let mut txn = engine.new_session_transaction();
     for sql in ["END", "ABORT"] {
-        let err = run(&engine, &caller, &mut s, &mut txn, sql).unwrap_err();
-        assert_eq!(err.wire_code(), "25P01", "{sql}");
+        let notices = engine::notice::StatementNotices::enter();
+        run(&engine, &caller, &mut s, &mut txn, sql).expect(sql);
+        let got = notices.finish();
+        assert_eq!(got.len(), 1, "{sql}");
+        assert_eq!(got[0].sqlstate, "25P01", "{sql}");
     }
     assert_eq!(txn.status(), TransactionStatus::Idle);
 }
