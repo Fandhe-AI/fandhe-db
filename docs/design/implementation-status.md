@@ -4577,3 +4577,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
 - SCHEMA 配下を除き、消した（改名で空けた）名前の取り直しと `CREATE OR REPLACE VIEW` の置換の後の参照を受理する。改名の 3 形は意図的な拒否。
 - 記録先: `explicit-transaction.md`「#4335 の実装記録」。
+
+## Issue #4552: SCHEMA 自体の OID の割り当てと台帳への結線（親 #3344 の I1）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: `catalog/oid_ddl.rs`（鍵 `schema_ledger_key`）・`catalog/namespace.rs`（作成・削除の結線）・`core.rs`（裸の `CREATE SCHEMA` の先取り）・`catalog/oid_backfill.rs`（起動時の付与）。
+- **挙動の変更**: 停止中の新規の `CREATE SCHEMA` は `55000`。SCHEMA の無いテナントの明示 Tx が DML で始まる場合、初回の `CREATE SCHEMA` は `54000`（再試行で成功。オーナーの確認待ち）。
+- テスト: `core/oid_ledger_*_tests.rs`・`catalog/oid_ddl/tests.rs`・`catalog/oid_backfill/tests.rs`。
+- 対象外: `regnamespace` の入出力（#4553）。`pg_temp` の OID は対応しない。
+- 詳細: `system-catalog-tenant-boundary.md` D4 の「実装記録（#4552）」。
