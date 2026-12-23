@@ -5386,13 +5386,7 @@ impl EngineCore {
     /// 区間 Tx に載せずに単独実行する文が、後の `ROLLBACK` で取り消せない効果を持たないと確認できるか
     /// （Issue #4540）。確認できない文は `false`（fail-closed）。
     pub fn rollback_leaves_no_effect(prepared: &PreparedSql) -> bool {
-        // `nextval`／`setval` は組み込み関数だが永続状態を書くため、文の種類で除く。
-        let writes_sequence = matches!(
-            prepared.dummy_parsed.peel_session_route(),
-            ParsedSql::SequenceFunction(f) if f.writes()
-        );
-        !writes_sequence
-            && crate::sql::statement_splitter::leaves_no_persistent_effect(&prepared.tokens)
+        crate::sql::statement_splitter::leaves_no_persistent_effect(&prepared.tokens)
     }
 
     /// Sync 区間の暗黙 Tx を開始する。`section_session` は区間の最初の Execute 時点の写しで、

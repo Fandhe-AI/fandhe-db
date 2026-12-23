@@ -35,3 +35,14 @@ B b4 rb2
 E b4
 S
 Q SHOW statement_timeout
+# === シーケンスの前進の後の ROLLBACK（簡易・拡張とも警告つきで成功し、値は戻らない）
+Q CREATE SEQUENCE sq
+QN SELECT nextval('sq'); ROLLBACK
+P s4 SELECT nextval('sq')
+P rb3 ROLLBACK
+B c1 s4
+E c1
+B c2 rb3
+E c2
+S
+Q SELECT nextval('sq')

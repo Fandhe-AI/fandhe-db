@@ -202,13 +202,6 @@ fn rollback_after_irreversible_effect_stays_25p01() {
     let got = extended(&mut s, &["CREATE TABLE kept (id INTEGER)", "ROLLBACK"]);
     assert_eq!(got, ["C:CREATE TABLE", "E:25P01", "Z:I"]);
     assert!(rows(&mut s, "SELECT id FROM kept LIMIT 1").is_empty());
-    // シーケンスの前進も取り消せないため同じく拒否する。
-    ok(&mut s, "CREATE SEQUENCE sq", "CREATE SEQUENCE");
-    let got = extended(&mut s, &["SELECT nextval('sq')", "ROLLBACK"]);
-    assert_eq!(
-        got.get(got.len() - 2..),
-        Some(&["E:25P01".to_string(), "Z:I".to_string()][..])
-    );
     // `COMMIT` は確定済みの効果と結果が一致するため成功。
     let got = extended(&mut s, &["CREATE TABLE kept2 (id INTEGER)", "COMMIT"]);
     let mut want = vec!["C:CREATE TABLE".to_string()];
@@ -222,6 +215,40 @@ fn rollback_after_irreversible_effect_stays_25p01() {
         ),
         ["C:DECLARE CURSOR", "E:25P01", "Z:I"]
     );
+}
+
+/// シーケンスの前進は `ROLLBACK` の取り消し対象外のため、簡易・拡張とも警告つきで成功し、値は戻らない。
+#[test]
+fn rollback_after_sequence_advance_warns_and_keeps_the_value() {
+    let (mut s, _addr, _g) = connect();
+    ok(&mut s, "CREATE SEQUENCE sq", "CREATE SEQUENCE");
+    let want = |value: &str| {
+        let mut want = vec![format!("D:{value}"), "C:SELECT 1".to_string()];
+        want.extend(warned("ROLLBACK"));
+        want
+    };
+    for (sql, value) in [
+        ("SELECT nextval('sq')", "1"),
+        ("SELECT setval('sq', 10)", "10"),
+    ] {
+        assert_eq!(
+            simple(&mut s, &format!("{sql}; ROLLBACK")),
+            want(value),
+            "simple {sql}"
+        );
+    }
+    for (sql, value) in [
+        ("SELECT nextval('sq')", "11"),
+        ("SELECT setval('sq', 20)", "20"),
+    ] {
+        assert_eq!(
+            extended(&mut s, &[sql, "ROLLBACK"]),
+            want(value),
+            "extended {sql}"
+        );
+    }
+    assert_eq!(rows(&mut s, "SELECT lastval()"), ["D:20"]);
+    assert_eq!(rows(&mut s, "SELECT nextval('sq')"), ["D:21"]);
 }
 
 fn timeout(s: &mut TcpStream) -> Vec<String> {

@@ -1125,7 +1125,8 @@ fn is_partitioned_statement(stmt: &str) -> bool {
 /// （Issue #4540）。確認できない文は `false`（fail-closed）。
 ///
 /// 真になるのは読み取り・セッション設定（`SET`／`RESET`）・トランザクション制御だけ。`DECLARE` は
-/// `WITH HOLD` のカーソルが残るため偽。
+/// `WITH HOLD` のカーソルが残るため偽。`nextval`／`setval` の `SELECT` は読み取りと同じく真
+/// （シーケンスの前進は `ROLLBACK` の取り消し対象外）。
 pub(crate) fn leaves_no_persistent_effect(tokens: &[Token]) -> bool {
     match tokens.first() {
         Some(Token::Ident(head)) if head.eq_ignore_ascii_case("DECLARE") => false,
@@ -1824,6 +1825,8 @@ mod tests {
         let check = |sql: &str| leaves_no_persistent_effect(&tokenize(sql).expect("tokenize"));
         for sql in [
             "SELECT 1",
+            "SELECT nextval('sq')",
+            "SELECT setval('sq', 5)",
             "SHOW search_path",
             "EXPLAIN SELECT 1",
             "SET search_mode = 'recall'",

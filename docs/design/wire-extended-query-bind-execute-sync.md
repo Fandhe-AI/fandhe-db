@@ -519,21 +519,24 @@ SQL-69・ERR-6・WIRE-11・WIRE-19 ポインタ、TASK-355）。従来の `25P01
 | 経路 | 扱い |
 | ---- | ---- |
 | 報告なしに失われた区間 Tx への `COMMIT`・`ROLLBACK` | 実行の前に生存を検査し、`54000`／`XX000` を返す（従来は engine の `25P01` が最後の歯止めだった） |
-| 区間 Tx に載らない文（DDL・`COPY`・`DECLARE ... WITH HOLD`・採番・利用者定義関数の呼び出し等）の後の `ROLLBACK` | 取り消せないため `25P01` のエラーのまま。効果が無いと確認できる文（読み取り・`SET`／`RESET`・Tx 制御）だけを許可し、判定できない文は効果ありに倒す。`COMMIT` は確定済みの結果と一致するため成功 |
+| 区間 Tx に載らない文（DDL・`COPY`・`DECLARE ... WITH HOLD`・利用者定義関数の呼び出し等）の後の `ROLLBACK` | 取り消せないため `25P01` のエラーのまま。効果が無いと確認できる文（読み取り・`SET`／`RESET`・Tx 制御）だけを許可し、判定できない文は効果ありに倒す。`COMMIT` は確定済みの結果と一致するため成功 |
 | Tx を開始していない区間の `SET` → `ROLLBACK` | セッションを区間の写しへ戻す（`SET ROLE`・`search_path` を含む）。`COMMIT` はそのまま残し、区間を終える |
+| `nextval`／`setval` の後の `ROLLBACK`（簡易・拡張） | シーケンスの前進は `ROLLBACK` の取り消し対象ではないため、警告つきの成功（値は戻さない） |
 | 簡易クエリの `SET ...; ROLLBACK` | 同じメッセージの直近の境界の状態へ戻してから実行する。同じ範囲に `DECLARE` が成功していれば `25P01` |
 
 ### PG17 の照合
 
 `scripts/pg17_compare.sh scripts/pg17_compare/extended_sync`（イメージ `postgres:17.11`）の 7 シナリオが
 全て一致した（`SAME`）。追加した `txn_outside_block.scn` は簡易クエリの警告の水準・SQLSTATE・文言と、
-`SET` の後の `COMMIT`・`ROLLBACK` の結果を照合する。ハーネスは拡張クエリの NoticeResponse を記録しないため、
+`SET` の後の `COMMIT`・`ROLLBACK` の結果と、
+`nextval` の後の `ROLLBACK`（簡易・拡張。値が戻らないこと）を照合する。ハーネスは拡張クエリの NoticeResponse を記録しないため、
 拡張側の警告の中身は `wire_proto/sql4540_commit_outside_txn.rs` で固定した。
 
 ### 残る差
 
 - `AND CHAIN` は `0A000`（PG17 は Tx の外で `25P01`）。
-- 取り消せない効果の後の `ROLLBACK` は `25P01` のエラー（区間の原子性の外で実行する文の受け皿は #3533）。
+- 取り消せない効果の後の `ROLLBACK` は、拡張クエリと簡易クエリの `DECLARE` では `25P01` のエラー（区間の
+  原子性の外で実行する文の受け皿は #3533）。簡易クエリの `<書き込み>; ROLLBACK` は従来どおり `0A000`。
 - 生きている区間 Tx の `COMMIT`・`ROLLBACK` は警告を出さない（PG17 は出す）。区間 Tx の開始より前に
   自動コミットされた効果と `SET` は、この `ROLLBACK` では戻らない。
 - 失敗した区間で Tx 開始前の `SET` を戻すのは #4554。

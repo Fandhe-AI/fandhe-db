@@ -9,7 +9,7 @@
 
 ### Changed
 
-- Tx の外の `COMMIT`・`ROLLBACK`（`END`・`ABORT` を含む）を、PostgreSQL 17 と同じ警告つきの成功にした（Issue #4540・SQL-31・WIRE-11 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)「実装記録（#4540）」）。**挙動の変更**: 従来の `25P01` のエラーは、NoticeResponse（`WARNING`・`25P01`）とコマンドタグになる。取り消せない効果（DDL・`COPY` 等の自動コミット）の後の `ROLLBACK` は `25P01` のまま。
+- Tx の外の `COMMIT`・`ROLLBACK`（`END`・`ABORT` を含む）を、PostgreSQL 17 と同じ警告つきの成功にした（Issue #4540・SQL-31・WIRE-11 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)「実装記録（#4540）」）。**挙動の変更**: 従来の `25P01` のエラーは、NoticeResponse（`WARNING`・`25P01`）とコマンドタグになる。拡張クエリで取り消せない効果（DDL・`COPY` 等の自動コミット）の後の `ROLLBACK` と、`DECLARE` の後の `ROLLBACK` は `25P01` のエラーのまま。`nextval`／`setval` の後の `ROLLBACK` は警告つきの成功（値は戻らない）。
   BREAKING CHANGE: `sql::transaction::SessionTransaction::commit`／`rollback` は `Idle` で `Err(NoActiveSqlTransaction)` ではなく `Ok(())` を返す。公開 API に `EngineCore::rollback_leaves_no_effect`・`sql::statement_splitter::is_declare_statement` を追加した。
 - 自テナントの SCHEMA の `regnamespace` の入出力を受理した（Issue #4553。従来は `0A000`。判断は [cast-conversion-rules.md](docs/design/cast-conversion-rules.md)「Issue #4386 で確定した差分」）。公開 API の変更はない。**挙動の変更**: `regtype` の ENUM 型の表示は、非予約以外のキーワードの名前（`user` など）を PostgreSQL 17 と同じく引用する。
 - 利用者の SCHEMA に OID を割り当てるようにした（Issue #4552。作成で払い出し、削除で消し、起動時に既存の SCHEMA へ付与する。判断は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md) D4 の「実装記録（#4552）」）。公開 API の変更はない。**挙動の変更**: 復元・昇格の後の停止中は、新規の `CREATE SCHEMA` も `55000` になる。SCHEMA を持たないテナントの明示 Tx が DML で始まると、後に続く `CREATE SCHEMA` はプロセス内の初回だけ `54000` になる（再試行で成功する）。
