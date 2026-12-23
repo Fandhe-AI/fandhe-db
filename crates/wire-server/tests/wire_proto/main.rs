@@ -9,6 +9,8 @@ mod http_common;
 use http_common::temp_db;
 #[path = "../../../engine/src/test_util/legacy_table.rs"]
 mod legacy_table;
+#[path = "../common/with_hold_world.rs"]
+mod with_hold_world;
 
 mod explain_ddl_wire;
 mod rls11_read_your_writes;
@@ -97,6 +99,7 @@ mod wire24_declared_param_oids;
 mod wire26_numeric_pg17_vectors;
 mod wire27_cursor_precedence;
 mod wire27_discard_all;
+mod wire27_with_hold_abandon_paths;
 mod wire27_with_hold_pooler_reset;
 mod wire27_with_hold_portal_binding;
 mod wire27_with_hold_portal_release;
