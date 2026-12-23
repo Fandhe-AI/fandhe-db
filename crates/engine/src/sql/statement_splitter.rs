@@ -1126,9 +1126,17 @@ fn is_partitioned_statement(stmt: &str) -> bool {
 ///
 /// 真になるのは読み取り・セッション設定（`SET`／`RESET`）・トランザクション制御だけ。`DECLARE` は
 /// `WITH HOLD` のカーソルが残るため偽。`nextval`／`setval` の `SELECT` は読み取りと同じく真
-/// （シーケンスの前進は `ROLLBACK` の取り消し対象外）。
+/// （シーケンスの前進は `ROLLBACK` の取り消し対象外）。括弧で始まる文は、開き括弧の後が `SELECT` で、
+/// ユーザー定義関数の呼び出しと行ロック句が無い場合だけ真（括弧付きの枝を持つ集合演算）。
 pub(crate) fn leaves_no_persistent_effect(tokens: &[Token]) -> bool {
     match tokens.first() {
+        Some(Token::Punct('(')) => {
+            matches!(
+                tokens.iter().find(|t| !matches!(t, Token::Punct('('))),
+                Some(Token::Keyword(Keyword::Select))
+            ) && !calls_non_builtin_function(tokens)
+                && !has_row_lock_clause(tokens)
+        }
         Some(Token::Ident(head)) if head.eq_ignore_ascii_case("DECLARE") => false,
         Some(Token::Ident(head)) if head.eq_ignore_ascii_case("RESET") => true,
         _ => matches!(
@@ -1617,6 +1625,11 @@ mod tests {
             plan_multi_statement(&["BEGIN", "COMMIT", "SELECT 1"], false),
             Err(MultiStatementError::WriteNotLast)
         );
+        // Tx の外でも、最後でない `COMMIT` はメッセージ全体を拒否する（Issue #4540）。
+        assert_eq!(
+            plan_multi_statement(&["SET statement_timeout = 1", "COMMIT", "ROLLBACK"], false),
+            Err(MultiStatementError::WriteNotLast)
+        );
     }
 
     #[test]
@@ -1836,6 +1849,10 @@ mod tests {
             "BEGIN",
             "COMMIT",
             "ROLLBACK",
+            "(SELECT id FROM t LIMIT 1) UNION (SELECT id FROM t LIMIT 1)",
+            "((SELECT id FROM t LIMIT 1)) INTERSECT SELECT id FROM t",
+            "(SELECT id FROM t LIMIT 1) EXCEPT ALL (SELECT id FROM t LIMIT 1)",
+            "(SELECT nextval('sq') FROM t LIMIT 1) UNION (SELECT id FROM t LIMIT 1)",
         ] {
             assert!(check(sql), "{sql}");
         }
@@ -1846,6 +1863,13 @@ mod tests {
             "INSERT INTO t (id) VALUES (1)",
             "SELECT my_fn(1)",
             "DISCARD ALL",
+            "(SELECT my_fn(id) FROM t LIMIT 1) UNION (SELECT id FROM t LIMIT 1)",
+            "(SELECT id FROM t LIMIT 1) UNION (SELECT my_fn(id) FROM t LIMIT 1)",
+            "(SELECT id FROM t FOR UPDATE) UNION (SELECT id FROM t LIMIT 1)",
+            "(",
+            "()",
+            "(INSERT INTO t (id) VALUES (1))",
+            "(WITH c AS (SELECT 1) SELECT * FROM c)",
         ] {
             assert!(!check(sql), "{sql}");
         }

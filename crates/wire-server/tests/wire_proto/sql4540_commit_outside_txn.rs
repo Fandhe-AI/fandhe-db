@@ -100,12 +100,13 @@ fn cycle(s: &mut TcpStream) -> Vec<String> {
     }
 }
 
+/// 簡易クエリ 1 通の応答を読む（複数文なら途中の文の応答も同じ列に並ぶ）。
 fn simple(s: &mut TcpStream, sql: &str) -> Vec<String> {
     send_simple_query(s, sql);
     cycle(s)
 }
 
-/// 複数文メッセージの応答を読む（途中の文の応答も同じ列に並ぶ）。
+/// 単一文を送り、Tx の外で完了タグだけが返ることを確かめる。
 fn ok(s: &mut TcpStream, sql: &str, tag: &str) {
     assert_eq!(
         simple(s, sql),
@@ -198,6 +199,7 @@ fn ok_in_txn(s: &mut TcpStream, sql: &str, tag: &str) {
     );
 }
 
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
 #[test]
 fn rollback_after_irreversible_effect_stays_25p01() {
     let (mut s, _addr, _g) = connect();
@@ -271,6 +273,28 @@ fn rollback_after_sequence_advance_warns_and_keeps_the_value() {
     }
     assert_eq!(rows(&mut s, "SELECT lastval()"), ["D:20"]);
     assert_eq!(rows(&mut s, "SELECT nextval('sq')"), ["D:21"]);
+}
+
+/// 括弧で始まる集合演算（読み取り）は、後の `ROLLBACK` を妨げない。
+#[test]
+fn rollback_after_parenthesized_set_operation_warns_and_succeeds() {
+    let (mut s, _addr, _g) = connect();
+    ok(&mut s, "INSERT INTO t (id) VALUES (1)", "INSERT 0 1");
+    let initial = timeout(&mut s);
+    let query = "(SELECT id FROM t LIMIT 1) UNION (SELECT id FROM t LIMIT 1)";
+    let read = ["D:1".to_string(), "C:SELECT 1".to_string()];
+    let mut want = read.to_vec();
+    want.extend(warned("ROLLBACK"));
+    assert_eq!(simple(&mut s, &format!("{query}; ROLLBACK")), want);
+    assert_eq!(extended(&mut s, &[query, "ROLLBACK"]), want);
+    assert_eq!(unsynced_then_simple(&mut s, query, "ROLLBACK"), want);
+    // 区間内の先行する `SET` は、後に集合演算があっても戻る。
+    let mut want = vec!["C:SET".to_string()];
+    want.extend(read);
+    want.extend(warned("ROLLBACK"));
+    let got = extended(&mut s, &["SET statement_timeout = 1111", query, "ROLLBACK"]);
+    assert_eq!(got, want);
+    assert_eq!(timeout(&mut s), initial);
 }
 
 fn timeout(s: &mut TcpStream) -> Vec<String> {
@@ -418,6 +442,31 @@ fn rollback_followed_by_write_runs_and_write_before_commit_is_still_rejected() {
     );
 }
 
+/// 最後でない `COMMIT` を含む複数文は、Tx の外でも全体を拒否し、1 文も実行しない（1 メッセージの commit は
+/// 高々 1 回）。割り込んだ区間があっても同じ。
+// intentional: docs/design/wire-multi-statement.md
+#[test]
+fn non_final_commit_in_multi_statement_is_rejected_without_effect() {
+    let (mut s, _addr, _g) = connect();
+    let initial = timeout(&mut s);
+    let declare = "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t LIMIT 1";
+    for sql in [
+        "COMMIT; ROLLBACK".to_string(),
+        "SET statement_timeout = 1111; COMMIT; ROLLBACK".to_string(),
+        "SET statement_timeout = 1111; COMMIT; SELECT id FROM nope LIMIT 1".to_string(),
+        format!("{declare}; COMMIT; ROLLBACK"),
+    ] {
+        assert_eq!(simple(&mut s, &sql), ["E:0A000", "Z:I"], "{sql}");
+        assert_eq!(timeout(&mut s), initial, "{sql}");
+    }
+    // カーソルは作られていないため、同じ名前を宣言できる。
+    ok(&mut s, declare, "DECLARE CURSOR");
+    assert_eq!(
+        unsynced_then_simple(&mut s, "CREATE TABLE kept (id INTEGER)", "COMMIT; ROLLBACK"),
+        ["C:CREATE TABLE", "E:0A000", "Z:I"]
+    );
+}
+
 // intentional: docs/design/wire-extended-query-bind-execute-sync.md
 #[test]
 fn and_chain_outside_txn_is_still_rejected() {
@@ -468,15 +517,29 @@ fn rollback_restores_role_outside_txn() {
         |s: &mut TcpStream| simple(s, "SELECT id FROM t LIMIT 1").contains(&"E:42501".to_string());
     assert!(!denied(&mut s));
 
-    simple(&mut s, "SET ROLE other_r; ROLLBACK");
+    let reverted = |tag: &str| {
+        let mut want = vec![format!("C:{tag}")];
+        want.extend(warned("ROLLBACK"));
+        want
+    };
+    assert_eq!(
+        simple(&mut s, "SET ROLE other_r; ROLLBACK"),
+        reverted("SET")
+    );
     assert!(!denied(&mut s));
-    extended(&mut s, &["SET ROLE other_r", "ROLLBACK"]);
+    assert_eq!(
+        extended(&mut s, &["SET ROLE other_r", "ROLLBACK"]),
+        reverted("SET")
+    );
     assert!(!denied(&mut s));
 
     ok(&mut s, "SET ROLE other_r", "SET");
     assert!(denied(&mut s));
-    simple(&mut s, "RESET ROLE; ROLLBACK");
+    assert_eq!(simple(&mut s, "RESET ROLE; ROLLBACK"), reverted("RESET"));
     assert!(denied(&mut s));
-    extended(&mut s, &["RESET ROLE", "ROLLBACK"]);
+    assert_eq!(
+        extended(&mut s, &["RESET ROLE", "ROLLBACK"]),
+        reverted("RESET")
+    );
     assert!(denied(&mut s));
 }
