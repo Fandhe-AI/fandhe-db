@@ -20,3 +20,20 @@ Q SELECT '1'::pg_catalog.varbit
 # 未修飾でも同じ差（列名の大小・`current_schema()` の型 OID）
 Q SELECT PG_CATALOG.UPPER('a')
 Q SELECT pg_catalog.current_schema()
+# 組み込みに無い名前は、位置によって応答が違う（PG17 はどの位置でも 42883。FROM 句も同じ）。
+Q CREATE TABLE pu (id int PRIMARY KEY, n int)
+Q INSERT INTO pu VALUES (1, 2)
+Q SELECT pg_catalog.nosuch(*) FROM pu
+Q SELECT pg_catalog.nosuch(DISTINCT n) FROM pu
+Q SELECT pg_catalog.nosuch(n) OVER () FROM pu
+Q INSERT INTO pu VALUES (2, pg_catalog.nosuch(1))
+Q UPDATE pu SET n = pg_catalog.nosuch(n) WHERE id = 1
+Q CREATE TABLE pu1 (v int DEFAULT pg_catalog.nosuch(1))
+Q CREATE TABLE pu2 (v int CHECK (pg_catalog.nosuch(v) > 0))
+Q CREATE TABLE pu3 (v int, g int GENERATED ALWAYS AS (pg_catalog.nosuch(v)) STORED)
+Q CREATE VIEW puv AS SELECT pg_catalog.nosuch(n) AS x FROM pu
+Q CREATE MATERIALIZED VIEW pum AS SELECT pg_catalog.nosuch(n) AS x FROM pu
+Q CREATE INDEX pui ON pu ((pg_catalog.nosuch(n)))
+Q CREATE FUNCTION puf(x int) RETURNS int LANGUAGE sql AS $$ SELECT pg_catalog.nosuch(x) $$
+Q SELECT puf(1)
+Q SELECT * FROM pg_catalog.nosuch(1)
