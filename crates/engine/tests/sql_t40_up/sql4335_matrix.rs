@@ -465,6 +465,7 @@ const TABLE_JOIN_STMTS: &[&str] = &[
     "WITH d AS (UPDATE m SET z = 1 WHERE id IN (SELECT id FROM n) RETURNING id, z) SELECT id, z FROM d",
     "DECLARE c CURSOR FOR SELECT id, y FROM n ORDER BY id\nFETCH 5 FROM c",
     "EXPLAIN (VERBOSE) SELECT id, y FROM n",
+    "EXPLAIN (VERBOSE) WITH d AS (SELECT id, y FROM n) SELECT id, y FROM d",
 ];
 
 /// 取り直した・置換したビュー `n`（`id`・`x`）を対象・ソースの両方に置く文。
@@ -478,6 +479,7 @@ const VIEW_JOIN_STMTS: &[&str] = &[
     "WITH d AS (UPDATE n SET x = 72 WHERE id >= 1 AND id <= 9 RETURNING id, x) SELECT id, x FROM d",
     "DECLARE c CURSOR FOR SELECT id, x FROM n ORDER BY id\nFETCH 5 FROM c",
     "EXPLAIN (VERBOSE) SELECT id, x FROM n",
+    "EXPLAIN (VERBOSE) WITH d AS (SELECT id, x FROM n) SELECT id, x FROM d",
 ];
 
 const JOIN_VIEW_TO_TABLE: Form = Form {
@@ -588,6 +590,7 @@ const TABLE_ACCEPTED: &[Accepted] = &[
     (7, "ROWS [7,1]", &["7,70", "1,100;3,300;7,1"]),
     (8, "SignedInteger(7), SignedInteger(70)", &["7,70", M_KEPT]),
     (9, "output: id, y", &["7,70", M_KEPT]),
+    (10, "output: id, y", &["7,70", M_KEPT]),
 ];
 
 /// `b` の行 (1,5) を読むビュー。
@@ -598,6 +601,7 @@ const VIEW_OF_B_ACCEPTED: &[Accepted] = &[
     (5, "RETURNING Delete 1 [1]", &["1,5", "3,300;7,700"]),
     (7, "SignedInteger(1), SignedInteger(5)", &["1,5", M_KEPT]),
     (8, "output: id, x", &["1,5", M_KEPT]),
+    (9, "output: id, x", &["1,5", M_KEPT]),
 ];
 
 /// 元を `c` の行 (3,30) へ置換したビュー（`probes` は `b`・`c`・`m` の順）。
@@ -620,6 +624,7 @@ const VIEW_OF_C_ACCEPTED: &[Accepted] = &[
         &["1,5", "3,30", M_KEPT],
     ),
     (8, "output: id, x", &["1,5", "3,30", M_KEPT]),
+    (9, "output: id, x", &["1,5", "3,30", M_KEPT]),
 ];
 
 /// 結合・CTE・カーソル・`EXPLAIN (VERBOSE)` は、オラクルと同じく拒否になっても一致してしまうため、受理と値を固定する。
@@ -656,7 +661,7 @@ fn join_follow_ups_are_accepted_with_the_new_definition() {
 }
 
 /// ビューを対象にする `UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE は、DDL の有無によらず拒否する。
-// tracked: #3534
+// intentional: docs/design/update-from-delete-using.md, docs/design/data-modifying-cte.md
 #[test]
 fn view_target_join_writes_and_cte_stay_0a000_like_autocommit() {
     for form in [
@@ -680,8 +685,8 @@ fn view_target_join_writes_and_cte_stay_0a000_like_autocommit() {
     }
 }
 
-/// 述語の部分クエリがビューを読む書き込みは、DDL 済みの Tx では受理しない（確定させた世界は受理）。取り直しに
-/// 限らず、同じ Tx で新しく作ったビューは `42P01`、確定済みのビューと置換したビューは `0A000` になる。
+/// 述語の部分クエリがビューを読む書き込みは、DDL 済みの Tx では受理しない（確定させた世界は受理）。同じ Tx で
+/// 作ったビュー（取り直しを含む）は `42P01`、置換したビューは `0A000` になる。どちらも行は返さず書き込まない。
 // tracked: #3533
 #[test]
 fn view_subquery_in_a_write_predicate_stays_closed_after_ddl() {
