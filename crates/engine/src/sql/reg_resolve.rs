@@ -14,6 +14,7 @@ use crate::builtin_catalog::{
 };
 use crate::oid_value::RegKind;
 use crate::sql::allowlist::SqlSurfaceError;
+use crate::sql::search_path::has_plain_identifier_chars;
 
 /// 入力文字列の長さの上限（バイト。確保前に検査する）。
 pub(crate) const MAX_REG_INPUT_BYTES: usize = 1024;
@@ -748,15 +749,11 @@ pub(crate) fn parse_reg(kind: RegKind, s: &str) -> Result<u32, SqlSurfaceError> 
     }
 }
 
-/// PostgreSQL の `quote_identifier` と同じ規則（`^[a-z_][a-z0-9_]*$` に合い、非予約でない
-/// キーワードではない名前だけ素のまま）。
+/// PostgreSQL の `quote_identifier` と同じ規則（素の文字だけで、非予約以外のキーワードでない
+/// 名前だけ素のまま）。`SHOW search_path` 用の `search_path::quote_identifier` は
+/// PostgreSQL のキーワード表ではなく本エンジンの字句解析で判定する。
 fn quote_ident(name: &str) -> String {
-    let mut it = name.chars();
-    let safe = it
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && it.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if safe && !is_pg_quoted_keyword(name) {
+    if has_plain_identifier_chars(name) && !is_pg_quoted_keyword(name) {
         name.to_string()
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))

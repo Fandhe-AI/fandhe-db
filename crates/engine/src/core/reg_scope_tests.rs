@@ -140,8 +140,8 @@ fn schema_without_a_ledger_row_is_rejected_not_guessed() {
         .schema_id("alice", "app")
         .expect("schema id")
         .expect("schema exists");
-    let oid = text(&core, "SELECT 'app'::regnamespace::oid::regnamespace");
-    assert_eq!(oid, "app");
+    let round_tripped = text(&core, "SELECT 'app'::regnamespace::oid::regnamespace");
+    assert_eq!(round_tripped, "app");
 
     let key = crate::catalog::oid_ddl::schema_ledger_key(id).expect("key");
     let wt = core.storage.begin_write_txn().expect("write txn");

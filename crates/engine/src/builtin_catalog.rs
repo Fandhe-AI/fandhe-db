@@ -505,6 +505,8 @@ pub(crate) fn is_pg_quoted_keyword(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn quoted_keyword_table_is_sorted_and_complete() {
         assert_eq!(PG_QUOTED_KEYWORDS.len(), 164);
@@ -516,7 +518,6 @@ mod tests {
             assert!(!is_pg_quoted_keyword(w), "{w}");
         }
     }
-    use super::*;
 
     #[test]
     fn oids_are_unique_sorted_and_below_user_range() {
