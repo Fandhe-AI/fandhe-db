@@ -1516,6 +1516,13 @@ impl ExtendedQueryState {
         self.portals.clear_all(txn);
     }
 
+    /// `DEALLOCATE ALL` の成功後に名前付きの準備済み文を外す（Issue #4575）。無名の文と portal は PG17 と同じく
+    /// 残す（`handshake::post_auth_loop` が [`engine::sql::transaction::SessionTransaction::take_deallocate_all`]
+    /// が真のときだけ呼ぶ）。
+    pub(crate) fn deallocate_all(&mut self) {
+        self.statements.remove_all_named();
+    }
+
     /// Sync を越えて保持した名前付き portal のうち、所属トランザクションが
     /// 終了したものを破棄する（`handshake::post_auth_loop` がループ先頭で
     /// `release_if_expired`／`fail` の直後に呼ぶ。Bind・Describe・Execute・

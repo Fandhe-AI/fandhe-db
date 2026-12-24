@@ -612,6 +612,10 @@ fn post_auth_loop<'e, S: WireStream>(
             if txn.take_discard_all() {
                 extended.discard_all(txn);
             }
+            // Issue #4575: `DEALLOCATE ALL` は名前付きの準備済み文だけを外す（portal は残す）。
+            if txn.take_deallocate_all() {
+                extended.deallocate_all();
+            }
             // WIRE-11・Issue #1174: Sync を越えて保持された名前付き portal のうち
             // 所属トランザクションが終わったものを、以降の処理に先立って破棄する。
             extended.purge_expired_portals(txn);
