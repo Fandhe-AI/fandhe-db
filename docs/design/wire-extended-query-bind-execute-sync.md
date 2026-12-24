@@ -415,7 +415,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | ---- | ---- |
 | engine | `ActiveTxn` に範囲 `ImplicitScope { Message, SyncSection }` を追加。`begin_sync_section`（`EngineCore::begin_sync_section_transaction`）は Tx の開始直前の写しを `session_at_begin` に持つ。`SyncSection` だけが `COMMIT`（確定）・`ROLLBACK`（Tx の開始直前へ戻す）・`BEGIN`（writer を保持したまま明示 Tx へ昇格）を受理する。`Message` の範囲は従来どおり `XX000` |
 | 期限切れの印 | `release_if_expired` が暗黙 Tx を破棄したとき engine の `implicit_expired` を立て、`take_implicit_expired` が 1 回だけ真を返す。区間の印本体は wire の `ExtendedQueryState::section`（`tx_start`） |
-| 開始点 | `EngineCore::sync_section_starts_with`。DML・行ロック句つき `SELECT` だけが区間 Tx を開始する。`SKIP LOCKED` で writer を取れなければ Tx を作らず単独の自動コミット（空結果の契約） |
+| 開始点 | `EngineCore::sync_section_starts_with`。DML・行ロック句つき `SELECT`・利用者定義の SQL／PL/pgSQL 関数を呼ぶ `SELECT`（「実装記録（#4569）」）が区間 Tx を開始する。`SKIP LOCKED` で writer を取れなければ Tx を作らず単独の自動コミット（空結果の契約） |
 | Sync | `handle_sync` は `ResponseBoundaryGuard` と `execute_with_emergency_registration` の内側で `commit_implicit` を 1 回行い、`await_sync_commit` の後に portal を整理して `ReadyForQuery` を書く（状態バイトは commit の後） |
 | 失敗 | `ignore_till_sync` を立てた失敗は区間 Tx を abort し、セッションを区間開始時点へ戻す（戻し方は「実装記録（#4554）」）。Tx が報告なしに失われた場合は次の要求で `54000`（期限切れ）または `XX000` を返し、同期回復へ入る |
 | 簡易クエリ | 区間 Tx が生きている間の 'Q' は `0A000` で区間全体を rollback し `ReadyForQuery('I')` |
@@ -520,7 +520,7 @@ SQL-69・ERR-6・WIRE-11・WIRE-19 ポインタ、TASK-355）。従来の `25P01
 | 経路 | 扱い |
 | ---- | ---- |
 | 報告なしに失われた区間 Tx への `COMMIT`・`ROLLBACK` | 実行の前に生存を検査し、`54000`／`XX000` を返す（従来は engine の `25P01` が最後の歯止めだった） |
-| 区間 Tx に載らない文（DDL・`COPY`・`DECLARE ... WITH HOLD`・利用者定義関数の呼び出し等）の後の `ROLLBACK` | 取り消せないため `25P01` のエラーのまま。効果が無いと確認できる文（読み取り・`SET`／`RESET`・Tx 制御）だけを許可し、判定できない文は効果ありに倒す。`COMMIT` は確定済みの結果と一致するため成功 |
+| 区間 Tx に載らない文（DDL・`COPY`・`DECLARE ... WITH HOLD`・宣言的 UDF／WASM 関数の呼び出し等）の後の `ROLLBACK` | 取り消せないため `25P01` のエラーのまま。効果が無いと確認できる文（読み取り・`SET`／`RESET`・Tx 制御）だけを許可し、判定できない文は効果ありに倒す。`COMMIT` は確定済みの結果と一致するため成功 |
 | Tx を開始していない区間の `SET` → `ROLLBACK` | セッションを区間の写しへ戻す（`SET ROLE`・`search_path` を含む）。`COMMIT` はそのまま残し、区間を終える |
 | `nextval`／`setval` の後の `ROLLBACK`（簡易・拡張） | シーケンスの前進は `ROLLBACK` の取り消し対象ではないため、警告つきの成功（値は戻さない） |
 | `Sync` を送る前に割り込んだ簡易クエリの `ROLLBACK` | Tx 未開始の区間の写しと効果の記録を、その 1 通にだけ引き継ぐ。取り消せない効果があれば `25P01`、無ければ区間の写しへ戻す。区間 Tx が生きていれば従来どおり `0A000` |
@@ -539,8 +539,7 @@ SQL-69・ERR-6・WIRE-11・WIRE-19 ポインタ、TASK-355）。従来の `25P01
 - `AND CHAIN` は `0A000`（PG17 は Tx の外で `25P01`）。対応しない（オーナー判断で Issue #4540 の対象外。
   従来のエラーのまま変えない）。
 - 区間 Tx に載らない文（DDL・`COPY`）の後の `ROLLBACK` は `25P01` のエラー。受け皿は #3533。
-- 書き込みをするユーザー定義関数を呼ぶ `SELECT` は区間 Tx を始めず、単独で自動コミットする。後の文が失敗しても
-  書き込みが残り（PG17 は残らない）、後の `ROLLBACK` は `25P01` のエラー。受け皿は #4569。
+- 書き込みをするユーザー定義関数を呼ぶ `SELECT` は区間 Tx に載せる（実装済み。「実装記録（#4569）」節）。
 - `DECLARE ... WITH HOLD` の後の `ROLLBACK` は `25P01` のエラー。対応しない（カーソルが残るため、
   破棄できたように見せない fail-closed の扱い）。
 - 簡易クエリの `<書き込み>; ROLLBACK` は `0A000`。対応しない（書き込みの配置の既存の契約を変えない）。
@@ -628,6 +627,48 @@ Tx を開始していない区間へ割り込んだ簡易クエリの文が失�
 | ------ | ---- | ------ |
 | `SELECT`（結果列・`WHERE` の列・`$n` つき） | Parse | Bind |
 | `INSERT` の列指定・`UPDATE` の `SET` 句 | Parse | Execute（Bind は成功し、Describe は `NoData`） |
+
+## 実装記録（#4569）
+
+利用者定義の `LANGUAGE sql|plpgsql` 関数を呼ぶ `SELECT` を、区間の暗黙 Tx に載せた（SQL-71・WIRE-11・RLS-9
+ポインタ）。後の文の失敗・`ROLLBACK` で関数の書き込みが残らない。
+
+### 開始判定
+
+- 対象は `FROM` なし `SELECT`（`WHERE` 内の呼び出しを含む）と、`FROM` の集合返却関数。名前の解決は実行段と同じ
+  セッションのレジストリを使う。
+- 揮発性では絞らない。登録済みルーチンの呼び出しはすべて載せる（`STABLE`／`IMMUTABLE` も自動コミットで writer を取る）。
+- `nextval`／`currval` だけの文は載せない（後の `ROLLBACK` は警告つきの成功で値は戻らない、という #4540 の契約を保つ）。
+- 組み込みの `generate_series`・宣言的 UDF・WASM 関数・未登録の名前は載せない。
+- 組み込みの `generate_series` は、自動コミットでも読み取り経路で評価し writer を待たない。同名の利用者定義関数が
+  あれば利用者の関数として扱う。
+
+### 変わる挙動
+
+- 呼び出しの後は Sync まで writer を保持し、区間 Tx の文数・持続時間の上限が効く。
+- 同じ区間の後続の文は Tx の中の扱いになる（DML で始まる区間と同じ）。
+- Sync の前に割り込んだ簡易クエリは `0A000` で区間全体を rollback する。
+- 区間内の `ROLLBACK` は区間 Tx の `ROLLBACK` になり、書き込みを破棄して成功する（`25P01` のエラーではない）。
+- 公開 API: `EngineCore::sync_section_starts_with` はセッションを引数に取る。
+
+### PG17 の照合
+
+`scripts/pg17_compare.sh scripts/pg17_compare/extended_sync`（イメージ `postgres:17.11`）。追加した
+`function_writes.scn`（3 形 × 後続の Parse の失敗・Execute の失敗・成功・`ROLLBACK`。`FROM` の集合返却は
+`LANGUAGE sql`）は一致した。既存の 9 シナリオは 7 件が一致し、`set_reverted_*.scn` の 2 件は「実装記録（#4554）」に
+記録した差のまま。ハーネスは拡張クエリの NoticeResponse を記録しないため、`ROLLBACK` の警告の有無は照合対象外
+（生きている区間 Tx の `ROLLBACK` は警告を出さない。#4540 の「残る差」）。
+
+### 残る差
+
+- `DO` と、実際に書き込む `EXPLAIN ANALYZE <DML>` は区間 Tx を始めず、単独で自動コミットする（受け皿の Issue は
+  未起票）。
+- DDL・`COPY` は従来どおり（受け皿は #3533）。
+
+### テスト
+
+`wire_proto/sql4569_sync_section_function_writes.rs`（原子性・`ROLLBACK`・3 テナント・EXECUTE 権限・行セキュリティ）、
+`tests/wire4321_sync_section_writer.rs`（writer を待つ文と保持する文）、engine の `core::routine_call` の単体テスト。
 
 ## スコープ外・申し送り
 

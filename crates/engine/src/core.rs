@@ -5352,9 +5352,13 @@ impl EngineCore {
 
     /// Sync 区間の暗黙 Tx で最初の書き込み Execute が区間 Tx を開始してよい文か（Issue #4321）。
     ///
-    /// DML と行ロック句つき `SELECT` だけを真とする。Tx 内で受理されるか静的に決められない DDL・
-    /// 一時表向け・分割実行 DML・`COPY` などは偽（単独の自動コミットで実行し、区間の原子性の外）。
-    pub fn sync_section_starts_with(parsed: &ParsedSql) -> bool {
+    /// DML・行ロック句つき `SELECT`・`session` に登録された利用者ルーチンを呼ぶ `SELECT` が真。Tx 内で
+    /// 受理されるか静的に決められない DDL・一時表向け・分割実行 DML・`COPY` などは偽（単独の自動
+    /// コミットで実行し、区間の原子性の外）。
+    pub fn sync_section_starts_with(
+        session: &crate::sql::mode::SessionState,
+        parsed: &ParsedSql,
+    ) -> bool {
         // 永続側へ振り分けた文（`public.` 修飾・一時表の存在による包み）は中身で判定する。
         // 一時側へ振り分けた文は区間 Tx に載せない。
         let parsed = match parsed {
@@ -5380,7 +5384,7 @@ impl EngineCore {
                 | ParsedSql::DeleteUsing(_)
                 | ParsedSql::Merge(_)
                 | ParsedSql::LockingSelect(_)
-        )
+        ) || Self::calls_user_routine(session, parsed)
     }
 
     /// 区間 Tx に載せずに単独実行する文が、後の `ROLLBACK` で取り消せない効果を持たないと確認できるか
