@@ -27,6 +27,7 @@ const FAILING_READ: &str = "SELECT id FROM public.secret LIMIT 1";
 
 struct Server {
     s: TcpStream,
+    addr: std::net::SocketAddr,
     core: Arc<EngineCore>,
     _guard: temp_db::CleanupGuard,
 }
@@ -102,6 +103,7 @@ fn serve_with(ddl: bool) -> Server {
     };
     Server {
         s: authenticate_to_ready_for_query(addr, "alice", "pw-alice"),
+        addr,
         core,
         _guard: guard,
     }
@@ -606,4 +608,29 @@ fn rollback_of_a_started_section_keeps_its_current_target() {
     succeeded(&got);
     let after = show(s, "statement_timeout");
     assert_ne!(after, initial);
+}
+
+/// `SKIP LOCKED` で writer を取れなかった文は区間 Tx を始めず、行ロックの文は取り消せない効果ありと
+/// 扱うため、続く `ROLLBACK` は `25P01` になる。失敗した区間として `SET` は区間の開始前へ戻る。
+#[test]
+fn skip_locked_without_writer_then_failure_reverts_settings() {
+    let mut sv = serve();
+    admin(&sv.core, TENANT, "GRANT UPDATE ON own TO alice");
+    let mut holder = authenticate_to_ready_for_query(sv.addr, "alice", "pw-alice");
+    succeeded(&simple(&mut holder, "BEGIN"));
+    succeeded(&simple(&mut holder, "INSERT INTO own (id) VALUES (30)"));
+    let s = &mut sv.s;
+    let (a, b) = ("SET statement_timeout = 1111", "SET hnsw.ef_search = 77");
+    let lock = "SELECT id FROM own ORDER BY id LIMIT 10 FOR UPDATE SKIP LOCKED";
+    let initial = (show(s, "statement_timeout"), show(s, "hnsw.ef_search"));
+    let values = |s: &mut TcpStream| (show(s, "statement_timeout"), show(s, "hnsw.ef_search"));
+
+    // `SELECT 0` は writer を取れなかった印。
+    let got = extended(s, &[a, lock, b, "ROLLBACK"]);
+    assert_eq!(got, ["C:SET", "C:SELECT 0", "C:SET", "E:25P01", "Z:I"]);
+    assert_eq!(values(s), initial, "rejected rollback");
+
+    let got = extended(s, &[a, lock, FAILING_READ]);
+    assert_eq!(got, ["C:SET", "C:SELECT 0", "E:42501", "Z:I"]);
+    assert_eq!(values(s), initial, "failure");
 }
