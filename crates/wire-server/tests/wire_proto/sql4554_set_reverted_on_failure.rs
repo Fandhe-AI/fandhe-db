@@ -894,17 +894,18 @@ fn interrupting_failure_after_discard_all_does_not_restore_the_previous_role() {
     assert_eq!(show(s, "statement_timeout"), initial);
 }
 
-/// 割り込んだ `DISCARD ALL` の成功後は、区間の開始時点のロール・設定へ戻らない。
+/// 先行 Execute のある区間へ割り込んだ `DISCARD ALL` は `25001` で、設定とロールは区間の開始時点へ戻る
+/// （Issue #4575）。
 #[test]
-fn interrupting_discard_all_leaves_the_session_initialized() {
+fn interrupting_discard_all_is_rejected_and_reverts_the_section() {
     let mut sv = serve();
     let s = &mut sv.s;
     let initial = timeout_and_ef(s);
     succeeded(&simple(s, "SET ROLE other_r"));
     execute_without_sync(s, &SECTION_SETS);
-    succeeded(&simple(s, "DISCARD ALL"));
+    errored(&simple(s, "DISCARD ALL"), "25001");
     succeeded(&sync(s));
-    assert!(!can_read_t(s));
+    assert!(can_read_t(s));
     assert_eq!(timeout_and_ef(s), initial);
 }
 

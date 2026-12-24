@@ -939,6 +939,8 @@ struct Portal {
     /// この portal を作った statement 名（Close(Statement) が派生 portal も
     /// 連動して閉じるために使う）。
     source_statement: String,
+    /// 登録時の [`PortalStore::deallocate_epoch`]（[`PortalStore::insert`] が入れる）。
+    deallocate_epoch: u64,
     body: PortalBody,
     /// Bind 時点で `describe_parsed_in_session`（`PortalBody::Parsed`）から
     /// 求めた結果列（`PortalBody::Empty` は常に `None`）。Describe(Portal) の
@@ -1089,6 +1091,9 @@ fn abandon_resumed_portal(
 /// 接続単位で portal を保持する（[`PreparedStatementStore`] と同型の設計）。
 pub(crate) struct PortalStore {
     portals: std::collections::HashMap<String, Portal>,
+    /// `DEALLOCATE ALL` の回数（Issue #4575）。これより前に登録した portal は、名前付きの文の名前と
+    /// 結び付けない（[`Self::remove_all_for_statement`]）。
+    deallocate_epoch: u64,
 }
 
 #[derive(Debug)]
@@ -1103,13 +1108,14 @@ impl PortalStore {
     fn new() -> Self {
         PortalStore {
             portals: std::collections::HashMap::new(),
+            deallocate_epoch: 0,
         }
     }
 
     fn insert(
         &mut self,
         name: String,
-        portal: Portal,
+        mut portal: Portal,
         sink: &mut dyn RetainedCursorSink,
     ) -> Result<(), PortalStoreError> {
         let is_anonymous = name.is_empty();
@@ -1135,6 +1141,7 @@ impl PortalStore {
             Some(total) if total <= MAX_BOUND_PARAM_BYTES_PER_SESSION => {}
             _ => return Err(PortalStoreError::BoundBytesExceeded),
         }
+        portal.deallocate_epoch = self.deallocate_epoch;
         if let Some(replaced) = self.portals.insert(name, portal) {
             release_portal(&replaced, sink);
         }
@@ -1230,15 +1237,23 @@ impl PortalStore {
         }
     }
 
-    /// Close(Statement) が対象 statement から作った portal をまとめて閉じる
-    /// （PostgreSQL と同じ挙動）。
+    /// `DEALLOCATE ALL` を記録する。portal は書き換えず、残す。
+    fn note_deallocate_all(&mut self) {
+        self.deallocate_epoch = self.deallocate_epoch.saturating_add(1);
+    }
+
+    /// Close(Statement) が対象 statement から作った portal をまとめて閉じる。
+    /// プロトコル文書の記述に従う。PostgreSQL 17 の実装は閉じない（`docs/design/discard-all.md`「PG17 との差」）。
     fn remove_all_for_statement(
         &mut self,
         statement_name: &str,
         sink: &mut dyn RetainedCursorSink,
     ) {
+        let epoch = self.deallocate_epoch;
         self.portals.retain(|_, p| {
-            let drop_it = p.source_statement == statement_name;
+            // 無名の文は `DEALLOCATE ALL` で消えないため、名前だけで照合する。
+            let drop_it = p.source_statement == statement_name
+                && (statement_name.is_empty() || p.deallocate_epoch == epoch);
             if drop_it {
                 release_portal(p, sink);
             }
@@ -1284,7 +1299,8 @@ pub(crate) struct CarriedSection {
 }
 
 /// Idle 中の Sync 区間の状態（Issue #4321・WIRE-11）。区間の最初の Execute で作り、Sync・昇格・
-/// 区間内の `COMMIT`／`ROLLBACK`（区間 Tx が未開始でも。Issue #4540）・失敗の巻き戻しで破棄する。
+/// 区間内の `COMMIT`／`ROLLBACK`（区間 Tx が未開始でも。Issue #4540）・`DISCARD ALL`・失敗の巻き戻しで
+/// 破棄する。
 pub(crate) struct SyncSection {
     /// 区間の最初の Execute 時点の `SessionState`。失敗時に設定を戻す先と、Tx を開始していない区間の
     /// `ROLLBACK` の戻り先。
@@ -1389,15 +1405,15 @@ impl ExtendedQueryState {
         txn: &engine::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
     ) -> Result<(), engine::sql::allowlist::SqlSurfaceError> {
+        // `DISCARD ALL` は PG17 と同じく即時に確定するため区間を終える。以後の Execute は初期化後の状態を
+        // 写した新しい区間を作り、失敗しても前のロール・設定へ戻さない（Issue #3545・#4575）。
+        if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
+            self.section = None;
+            return Ok(());
+        }
         let Some(section) = self.section.as_mut() else {
             return Ok(());
         };
-        // `DISCARD ALL` は自動コミット済みのため、以後の失敗で前のロール・設定へ戻さない（Issue #3545）。
-        // 失敗しうる後続の処理より前に戻り先を差し替える。
-        if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
-            section.start = session.clone();
-            section.tx_start = None;
-        }
         use engine::sql::transaction::{TransactionStatus, TxnControl};
         if txn.status() == TransactionStatus::InTransaction && !txn.is_implicit_active() {
             self.section = None;
@@ -1506,14 +1522,22 @@ impl ExtendedQueryState {
     /// `DISCARD ALL` の成功後に接続の準備済み文・portal を初期化する（Issue #3545。`handshake::post_auth_loop` が
     /// 次の要求の処理の前に、[`engine::sql::transaction::SessionTransaction::take_discard_all`] が真のときだけ呼ぶ）。
     ///
-    /// 名前付きの準備済み文と全 portal（名前付き・無名）を破棄し、無名の準備済み文は残す。Sync 区間の
-    /// 戻り先は実行の直後に差し替え済み（[`Self::finish_section_statement`]）。
+    /// 名前付きの準備済み文と全 portal（名前付き・無名）を破棄し、無名の準備済み文は残す。Sync 区間は
+    /// 実行の直後に終えている（[`Self::finish_section_statement`]）。
     pub(crate) fn discard_all(
         &mut self,
         txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     ) {
         self.statements.remove_all_named();
         self.portals.clear_all(txn);
+    }
+
+    /// `DEALLOCATE ALL` の成功後に名前付きの準備済み文を外す（Issue #4575）。無名の文と portal は PG17 と同じく
+    /// 残す。残した portal が同じ名前への後の `Close(S)` で閉じないよう、portal 側の世代も進める（`handshake::post_auth_loop` が [`engine::sql::transaction::SessionTransaction::take_deallocate_all`]
+    /// が真のときだけ呼ぶ）。
+    pub(crate) fn deallocate_all(&mut self) {
+        self.statements.remove_all_named();
+        self.portals.note_deallocate_all();
     }
 
     /// Sync を越えて保持した名前付き portal のうち、所属トランザクションが
@@ -2691,6 +2715,7 @@ fn handle_bind_body(
     };
     let portal = Portal {
         source_statement: msg.statement_name,
+        deallocate_epoch: 0,
         body: portal_body,
         columns,
         result_formats,
@@ -3872,8 +3897,8 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
 // ---------------------------------------------------------------------------
 
 /// Close（'C'）を処理する。statement 対象はその statement から作られた
-/// portal もまとめて閉じる。存在しない名前を渡しても失敗させない
-/// （PostgreSQL と同じ挙動）。
+/// portal もまとめて閉じる（PostgreSQL 17 の実装は閉じない。`docs/design/discard-all.md`）。存在しない名前を
+/// 渡しても失敗させない（これは PostgreSQL と同じ挙動）。
 pub(crate) fn handle_close<S: WireStream>(
     stream: &mut S,
     state: &mut ExtendedQueryState,
@@ -5005,6 +5030,7 @@ mod tests {
     fn portal_with_bound_bytes(bound_bytes: usize) -> Portal {
         Portal {
             source_statement: String::new(),
+            deallocate_epoch: 0,
             prepared_snapshot: None,
             relation_identity: Default::default(),
             body: PortalBody::Empty,
@@ -5196,6 +5222,7 @@ mod tests {
                     format!("p{i}"),
                     Portal {
                         source_statement: String::new(),
+                        deallocate_epoch: 0,
                         prepared_snapshot: None,
                         relation_identity: Default::default(),
                         body: PortalBody::Empty,
@@ -5215,6 +5242,7 @@ mod tests {
             format!("p{MAX_PORTALS_PER_SESSION}"),
             Portal {
                 source_statement: String::new(),
+                deallocate_epoch: 0,
                 prepared_snapshot: None,
                 relation_identity: Default::default(),
                 body: PortalBody::Empty,
@@ -5239,6 +5267,7 @@ mod tests {
                 String::new(),
                 Portal {
                     source_statement: String::new(),
+                    deallocate_epoch: 0,
                     prepared_snapshot: None,
                     relation_identity: Default::default(),
                     body: PortalBody::Empty,
@@ -5258,6 +5287,7 @@ mod tests {
                 "named".to_string(),
                 Portal {
                     source_statement: String::new(),
+                    deallocate_epoch: 0,
                     prepared_snapshot: None,
                     relation_identity: Default::default(),
                     body: PortalBody::Empty,
@@ -5286,6 +5316,7 @@ mod tests {
                 "p1".to_string(),
                 Portal {
                     source_statement: "stmt1".to_string(),
+                    deallocate_epoch: 0,
                     prepared_snapshot: None,
                     relation_identity: Default::default(),
                     body: PortalBody::Empty,
@@ -5305,6 +5336,7 @@ mod tests {
                 "p2".to_string(),
                 Portal {
                     source_statement: "stmt2".to_string(),
+                    deallocate_epoch: 0,
                     prepared_snapshot: None,
                     relation_identity: Default::default(),
                     body: PortalBody::Empty,
@@ -5328,6 +5360,7 @@ mod tests {
     fn portal_bound_at(generation: Option<u64>, survived_sync: bool) -> Portal {
         Portal {
             source_statement: String::new(),
+            deallocate_epoch: 0,
             prepared_snapshot: None,
             relation_identity: Default::default(),
             body: PortalBody::Empty,

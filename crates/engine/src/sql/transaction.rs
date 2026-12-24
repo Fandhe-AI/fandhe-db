@@ -1184,6 +1184,9 @@ pub struct SessionTransaction<'e> {
     /// `DISCARD ALL` が成功した印（[`Self::take_discard_all`] で取り出す）。接続の外側の状態
     /// （wire 層の準備済み文・portal）を初期化させる合図。
     discard_all_requested: bool,
+    /// `DEALLOCATE ALL` が成功した印（[`Self::take_deallocate_all`] で取り出す）。Tx の状態の外に置くため
+    /// `ROLLBACK`・失敗では消えない（PG17 と同じ）。
+    deallocate_all_requested: bool,
     /// 実行中の文の OID 先取りの分類（`None` は文脈なしで、writer 取得時に常に先取りする）。
     oid_prefetch_class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
     /// 暗黙 Tx が [`Self::release_if_expired`] で破棄されたことの印（[`Self::take_implicit_expired`]）。
@@ -1206,6 +1209,7 @@ impl<'e> SessionTransaction<'e> {
             next_cursor_id: 0,
             last_cursor_motion: None,
             discard_all_requested: false,
+            deallocate_all_requested: false,
             oid_prefetch_class: None,
             implicit_expired: false,
         }
@@ -3588,6 +3592,17 @@ impl<'e> SessionTransaction<'e> {
     /// 1 回呼び、真なら準備済み文・portal を初期化する。
     pub fn take_discard_all(&mut self) -> bool {
         std::mem::take(&mut self.discard_all_requested)
+    }
+
+    /// `DEALLOCATE ALL` の成功を記録する。
+    pub(crate) fn request_deallocate_all(&mut self) {
+        self.deallocate_all_requested = true;
+    }
+
+    /// `DEALLOCATE ALL` が成功していれば真を返して印を下ろす。wire 層が接続ループの各メッセージの処理の前に
+    /// 1 回呼び、真なら名前付きの準備済み文を外す（portal は残す）。
+    pub fn take_deallocate_all(&mut self) -> bool {
+        std::mem::take(&mut self.deallocate_all_requested)
     }
 
     /// 識別子 `id` の `WITH HOLD` の個体を、Tx 登録簿と held 登録簿の両方から閉じる（ADR D2・D6）。

@@ -1271,7 +1271,7 @@ API 越しに観測できることを、簡易・拡張の両方で固定する�
   `@@msg <idx> <本文>`）で解析し、欠落・重複・期待外の SQLSTATE は panic にする。
 - 送り方: 簡易は `$n` を定数の単引用符リテラルへ展開（`[a-z0-9-]` を機械検証）。psql の簡易は `;` を付けると
   本文に含まれて送られるため `\g` で送る。拡張は psql が `\bind ... \g`、psycopg が `RawCursor`（パラメータ
-  無しは pipeline。`prepare=True` は `ROLLBACK` 後に psycopg が `DEALLOCATE ALL` を送り拒否されるため使えない）、
+  無しは pipeline。`prepare=True` は使わない。毎回 Parse する形に固定するため）、
   pg が `queryMode: 'extended'`。
 - 記録: `NODE_PATH=<pg の node_modules> cargo test -p fandhe-db-wire-server --test three_client_txn_retry_e2e --
   --ignored --nocapture --test-threads=1` の `[e2e-record]` 行（クライアント版を含む。資格情報・テナント id・

@@ -1,0 +1,34 @@
+# Issue #4575（WIRE-27・TASK-348 のポインタ）: 拡張クエリの Sync サイクル内で `DISCARD ALL` の前後に Tx 制御文がある形。
+# === DISCARD ALL は即時に確定し、後の ROLLBACK は何も戻さない
+Q SET statement_timeout = 3000
+P "" DISCARD ALL
+B "" ""
+E ""
+P "" ROLLBACK
+B "" ""
+E ""
+P "" SHOW statement_timeout
+B "" ""
+E ""
+S
+Q SHOW statement_timeout
+# === 前の Sync から続く Tx を終えた直後の DISCARD ALL
+Q BEGIN
+P b1 COMMIT
+P b2 DISCARD ALL
+B pb1 b1
+E pb1
+B pb2 b2
+E pb2
+S
+# === 先行 Execute と ROLLBACK の後の DISCARD ALL
+P c1 SELECT 1
+P c2 ROLLBACK
+P c3 DISCARD ALL
+B pc1 c1
+E pc1
+B pc2 c2
+E pc2
+B pc3 c3
+E pc3
+S

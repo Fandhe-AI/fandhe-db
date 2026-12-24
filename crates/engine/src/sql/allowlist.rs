@@ -61,6 +61,11 @@ pub use trigger::{ValidatedCreateTrigger, ValidatedDropTrigger};
 // `DISCARD ALL` の構文検証（Issue #3545）。
 mod discard;
 pub(crate) use discard::{is_discard_statement, validate_discard_tokens};
+// `RESET ALL`・`DEALLOCATE ALL` の構文検証（Issue #4575）。
+mod reset;
+pub(crate) use reset::{
+    is_deallocate_statement, is_reset_all_statement, validate_deallocate_tokens,
+};
 // POLICY DDL の構文検証（RLS-13・Issue #2274）。
 mod role;
 pub(crate) use role::{
@@ -3753,6 +3758,11 @@ pub enum Statement {
     /// [`Statement::BufferedView`] の本文としてのみ現れ（外側の WHERE・射影・ORDER BY・集計・LIMIT は
     /// 評価後射影形ビューと同じ処理）、単独の文としては生成されない。実行は `core::function_scan_exec`。
     FunctionScan(ValidatedFunctionScan),
+    /// `RESET ALL`（Issue #4575）。`SET` できる全設定を起動時の値へ戻す。
+    ResetAll,
+    /// `DEALLOCATE [PREPARE] ALL`（Issue #4575）。名前付きの準備済み文は wire 層が持つため、
+    /// 接続のセッションの入口だけが受理する。
+    DeallocateAll,
 }
 
 /// 検証済みの関数呼び出し FROM（[`Statement::FunctionScan`]。Issue #2220）。関数の解決・引数の型検査・
@@ -21614,6 +21624,8 @@ pub(crate) fn require_row_query_statement(
         | Statement::ShowHnswEfSearch
         | Statement::SetHnswScanSetting { .. }
         | Statement::ShowHnswScanSetting(_)
+        | Statement::ResetAll
+        | Statement::DeallocateAll
         | Statement::CreateFunction { .. } => Err(SqlSurfaceError::unsupported(format!(
             "{what} requires a SELECT query"
         ))),
@@ -28527,8 +28539,8 @@ fn parse_set_search_path(
     Ok(SearchPathSetting::List(elems))
 }
 
-/// 文が `RESET search_path`（末尾 `;` 可。TABLE-27・Issue #1715）か。他の `RESET`（`RESET ALL`・
-/// 他の変数）は従来どおり許可リスト外（`42601`）。
+/// 文が `RESET search_path`（末尾 `;` 可。TABLE-27・Issue #1715）か。他の変数の `RESET` は許可リスト外
+/// （`42601`。`RESET ALL` は [`is_reset_all_statement`] が別に受理する）。
 fn is_reset_search_path(tokens: &[Token]) -> bool {
     let mut p = Parser::new(tokens);
     p.expect_ident_matching("RESET").is_ok()
@@ -32132,6 +32144,11 @@ fn validate_sql_tokens_impl(
                 reset: false,
             })
         }
+        _ if is_reset_all_statement(tokens) => Ok(Statement::ResetAll),
+        _ if is_deallocate_statement(tokens) => {
+            validate_deallocate_tokens(tokens)?;
+            Ok(Statement::DeallocateAll)
+        }
         _ if is_reset_row_security(tokens) => Ok(Statement::SetRowSecurity {
             value: RowSecuritySetting::Default,
             reset: true,
@@ -32363,6 +32380,8 @@ fn validate_sql_tokens_impl(
                 | Statement::ShowHnswEfSearch
                 | Statement::SetHnswScanSetting { .. }
                 | Statement::ShowHnswScanSetting(_)
+                | Statement::ResetAll
+                | Statement::DeallocateAll
                 | Statement::CreateFunction { .. }
                 | Statement::Explain(_)
                 // Issue #929（SQL-29 (c)）: `validate_select_statement` は集合演算
@@ -32939,6 +32958,9 @@ pub fn validate_statement(
         | Statement::ShowHnswEfSearch
         | Statement::ShowHnswScanSetting(_) => Err(SqlSurfaceError::unsupported(
             "SHOW is not a query statement (use a session-aware entry point)",
+        )),
+        Statement::ResetAll | Statement::DeallocateAll => Err(SqlSurfaceError::unsupported(
+            "RESET ALL/DEALLOCATE ALL is not a query statement (use a session-aware entry point)",
         )),
         Statement::CreateFunction { .. } => Err(SqlSurfaceError::unsupported(
             "CREATE FUNCTION is not a query statement (use a session-aware entry point)",

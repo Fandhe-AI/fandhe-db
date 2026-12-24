@@ -124,6 +124,7 @@ fn set_search_path_values_are_not_scanned_as_relations() {
     assert_eq!(show(&core, &mut s), "truncate, public");
 }
 
+// intentional: docs/design/schema-tenant-namespace.md
 #[test]
 fn invalid_values_fail_closed_without_changing_the_value() {
     let (core, _g) = new_core("sp-invalid");
@@ -161,9 +162,11 @@ fn invalid_values_fail_closed_without_changing_the_value() {
     assert_eq!(code(&core, &mut s, "SET search_path TO"), "42601");
     assert_eq!(code(&core, &mut s, "SET search_path TO a,"), "42601");
     assert_eq!(code(&core, &mut s, "SET search_path TO 1"), "42601");
-    assert_eq!(code(&core, &mut s, "RESET ALL"), "42601");
     assert_eq!(code(&core, &mut s, "SET other_var = 1"), "42601");
     assert_eq!(show(&core, &mut s), "keep");
+    // `RESET ALL` は `search_path` も既定へ戻す（Issue #4575）。
+    ok(&core, &mut s, "RESET ALL");
+    assert_eq!(show(&core, &mut s), "\"$user\", public");
 }
 
 #[test]

@@ -183,6 +183,19 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
         return Ok(LoopSignal::Continue);
     }
 
+    // Issue #4575: 先行 Execute のある区間へ割り込んだ `DISCARD ALL` は PG17 と同じく `25001`。
+    // 余分な `;` で分割結果の形が変わるため、分割後の経路へ分かれる前に判定する。
+    if carried.is_some()
+        && txn.status() == engine::sql::transaction::TransactionStatus::Idle
+        && engine::sql::statement_splitter::starts_with_discard_all_statement(sql)
+    {
+        let e = engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction;
+        respond_error(stream, e.error_class(), &e.client_message())?;
+        revert_carried_settings(session, carried.as_ref());
+        finish_failed(stream, session, txn)?;
+        return Ok(LoopSignal::Continue);
+    }
+
     match engine::sql::statement_splitter::split_statements(sql) {
         Err(e) => {
             // 分割・位置検証のエラーも、明示トランザクション中なら `Failed` へ
@@ -237,8 +250,6 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                 Finish::ReadyForQuery,
             )?;
             if status != StatementStatus::Completed {
-                // `DISCARD ALL` は永続側へ commit せず（同期確認の待ちが無い）、成功後はここへ来ない。来るようにする
-                // 変更は、初期化前のロール・設定へ戻さない判定を併せて入れること。
                 revert_carried_settings(session, carried.as_ref());
                 finish_failed(stream, session, txn)?;
             }
@@ -1211,6 +1222,13 @@ pub(crate) fn map_outcome(outcome: SqlOutcome) -> OutcomeResponse {
         // Issue #3545: `DISCARD ALL` も件数を持たない固定タグ。
         SqlOutcome::DiscardAll => OutcomeResponse::Command {
             tag: "DISCARD ALL".to_string(),
+        },
+        // Issue #4575: `RESET ALL`・`DEALLOCATE ALL` は PG17 と同じタグ。
+        SqlOutcome::ResetAll => OutcomeResponse::Command {
+            tag: "RESET".to_string(),
+        },
+        SqlOutcome::DeallocateAll => OutcomeResponse::Command {
+            tag: "DEALLOCATE ALL".to_string(),
         },
         // SQL-68（Issue #2228）: `DO` ブロックも件数を持たない固定タグ。
         SqlOutcome::Do => OutcomeResponse::Command {

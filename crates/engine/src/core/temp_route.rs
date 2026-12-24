@@ -309,6 +309,8 @@ pub(crate) fn is_search_path_exempt(parsed: &ParsedSql) -> bool {
                     | Statement::ShowHnswEfSearch
                     | Statement::SetHnswScanSetting { .. }
                     | Statement::ShowHnswScanSetting(_)
+                    | Statement::ResetAll
+                    | Statement::DeallocateAll
                     | Statement::CreateFunction { .. }
                     | Statement::ConstSelect(_)
             )

@@ -442,6 +442,16 @@ fn classify_tokens(tokens: &[Token]) -> StatementEffect {
         {
             StatementEffect::SessionLocal
         }
+        // Issue #4575: `RESET ALL`・`DEALLOCATE ALL` はセッション内の状態だけを変える。他の形は下の既定へ落とす。
+        Token::Ident(_) if crate::sql::allowlist::is_reset_all_statement(tokens) => {
+            StatementEffect::SessionLocal
+        }
+        Token::Ident(_)
+            if crate::sql::allowlist::is_deallocate_statement(tokens)
+                && crate::sql::allowlist::validate_deallocate_tokens(tokens).is_ok() =>
+        {
+            StatementEffect::SessionLocal
+        }
         Token::Ident(name) if name.eq_ignore_ascii_case("BEGIN") => {
             StatementEffect::TransactionControl(crate::sql::transaction::TxnControl::Begin)
         }
@@ -1098,7 +1108,25 @@ fn is_set_constraints_statement(stmt: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 1 文が `DISCARD ALL`（末尾 `;` 可）か。字句解析に失敗する文は `false`（実行されても拒否される）。
+/// 空文を除いた最初の文が、構文の正しい `DISCARD ALL` か（Issue #4575）。Sync の前に割り込んだ簡易クエリの
+/// `25001` が使う。`;DISCARD ALL`・`DISCARD ALL;;`・`DISCARD ALL; SELECT 1` は該当し、`DISCARD ALL x` は
+/// 該当しない。
+pub fn starts_with_discard_all_statement(sql: &str) -> bool {
+    let stmt = match split_statements(sql) {
+        Ok(SplitOutcome::Single) => sql,
+        Ok(SplitOutcome::Statements(stmts)) => match stmts.first() {
+            Some(stmt) => stmt,
+            None => return false,
+        },
+        Ok(SplitOutcome::Empty) | Err(_) => return false,
+    };
+    tokenize(stmt).is_ok_and(|tokens| {
+        crate::sql::allowlist::is_discard_statement(&tokens)
+            && crate::sql::allowlist::validate_discard_tokens(&tokens).is_ok()
+    })
+}
+
+/// 先頭が `DISCARD ALL` の文か（複数文の拒否が使う。後続の字句は見ない）。字句解析に失敗する文は `false`（実行されても拒否される）。
 fn is_discard_all_statement(stmt: &str) -> bool {
     match tokenize(stmt) {
         Ok(tokens) => {

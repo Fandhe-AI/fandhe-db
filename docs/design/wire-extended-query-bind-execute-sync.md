@@ -30,7 +30,7 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
 | Describe（'D' 種別 P） | portal の `RowDescription`／`NoData`（`ParameterDescription` は返さない） |
 | Execute（'E'） | portal を実行し、`max_rows` に応じて分割送出する（`PortalSuspended`／`CommandComplete`） |
 | Sync（'S'） | エラー後の同期回復モードを解除し、`ReadyForQuery` を返す。portal は `Idle`／`Failed` では全破棄、明示トランザクション中（`InTransaction`）は同世代で Bind した名前付き portal のみ保持し無名は破棄する（PR #1013 codex P1・Issue #1174） |
-| Close（'C'） | statement／portal を解放（未存在名も成功）。statement の Close は派生 portal も閉じる |
+| Close（'C'） | statement／portal を解放（未存在名も成功）。statement の Close は派生 portal も閉じる（PostgreSQL のプロトコル文書のとおり。PG17 の実装は閉じない。[discard-all.md](discard-all.md)「PG17 との差」） |
 | Flush（'H'） | 出力を flush するのみ（`ReadyForQuery` は送らない） |
 
 ## エラー後の同期回復（ignore-till-sync）
@@ -63,7 +63,8 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
 ## portal のライフサイクル
 
 - `Portal` は `source_statement`（派生元 statement 名。Close(Statement) が
-  連動して閉じるために使う）・`body`（`Empty` または Bind 時点でクローンした
+  連動して閉じるために使う。`DEALLOCATE ALL` より前に作った portal は、名前付きの文の
+  Close では閉じない。#4575）・`body`（`Empty` または Bind 時点でクローンした
   `ParsedSql`。後から statement が再 Parse されても portal の実行対象は
   変わらない——PostgreSQL の「bind snapshots the plan」と同じ）・`columns`
   （Bind 時点で `describe_parsed_in_session` から求めた結果列。portal の
@@ -566,7 +567,7 @@ SQL-69・ERR-6・WIRE-11・WIRE-19 ポインタ、TASK-355）。従来の `25P01
 | 区間の途中の `COMMIT`／`ROLLBACK` | そこで区間が終わる。後の文は新しい区間になり、失敗時はその制御文の直後の設定へ戻る |
 | 対象の失敗 | Parse・Bind・Describe・Execute・COPY の失敗、期限切れ、区間 Tx 中の `'Q'` の拒否、Sync の commit の失敗 |
 | commit 後の失敗 | Sync の同期レプリケーション未確認は commit 済みのため戻さない。Execute の自動コミット後に応答だけが失敗した場合は設定だけが戻る |
-| `DISCARD ALL` | Execute の成功直後に戻り先を差し替え、後の失敗で前のロール・設定へ戻らない |
+| `DISCARD ALL` | Execute の成功直後に区間を終える（#4575）。後の失敗で前のロール・設定へ戻らない |
 
 戻したロールの権限は現在のカタログで判定するため、区間の途中で取り消された権限は使えない。
 `TimeZone` の ParameterStatus は、失敗した区間では送らない。
@@ -609,7 +610,7 @@ Tx を開始していない区間へ割り込んだ簡易クエリの文が失�
 | `E(DISCARD ALL)` → `Q(失敗)` | 初期化後のまま | 一致 |
 | `BEGIN` の後に `ROLLBACK` | `SET` は戻る | `SET` は残る（明示 Tx の契約） |
 | `COMMIT; <失敗>` | `SET` は残る | 戻る（`0A000` でメッセージ全体を実行しない。#3534） |
-| `DISCARD ALL` | `25001` で区間全体が失敗 | 受理する（#4575 で揃える） |
+| `DISCARD ALL` | `25001` で区間全体が失敗 | 一致（#4575。区間 Tx が生きている場合も `25001`） |
 
 ### 制御文の形で変わった挙動
 

@@ -4662,6 +4662,15 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象外: `DO`・`EXPLAIN ANALYZE <DML>`、区間の外の DDL・`COPY`（#3533）。
 - 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4569）」。
 
+## Issue #4575: `RESET ALL` と `DEALLOCATE ALL` を受理する（WIRE-27 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: engine の `sql/allowlist/reset.rs`（新設）・`sql/mode.rs`・`sql/transaction.rs`・`core.rs`、wire-server の `handshake.rs`・`simple_query.rs`・`extended_query.rs`。
+- **挙動の変更**（破壊的）: 2 文を受理する。先行 Execute のある区間へ割り込んだ `DISCARD ALL` は `25001`。公開 enum に variant を追加した。
+- テスト: `sql_named/sql_reset_deallocate_all.rs`・`wire_proto/wire27_reset_deallocate_all.rs`。照合は `scripts/pg17_compare/reset_deallocate/`。
+- 対象外: `DEALLOCATE <名前>`、`DO`・関数の本体での 2 文、区間 Tx 中に割り込んだ `RESET ALL`・`DEALLOCATE ALL`（fail-closed の `0A000` を意図した差とする。受け皿の Issue は無い。理由は `discard-all.md`「PG17 との差」）、`COMMIT`・`ROLLBACK` の後の拡張クエリの `DISCARD ALL` が PG17 より厳しい点。
+- 記録先: `discard-all.md`「実装記録（#4575）」。
+
 ## Issue #4570: 同期の確認が取れない状態の `state` と状態バイト（WIRE-16・WIRE-11・ERR-5・RECOVER-15 ポインタ）
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。

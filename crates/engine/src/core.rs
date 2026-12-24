@@ -3423,6 +3423,8 @@ fn read_only_permits(parsed: &ParsedSql) -> bool {
                 | Statement::ShowHnswEfSearch
                 | Statement::SetHnswScanSetting { .. }
                 | Statement::ShowHnswScanSetting(_)
+                | Statement::ResetAll
+                | Statement::DeallocateAll
         ),
         // SQL-39・Issue #1963: `SET ROLE`／`RESET ROLE` はセッション変数だけを変える（READ ONLY Tx でも可）。
         ParsedSql::Cursor(_) | ParsedSql::Do(_) | ParsedSql::SetRole(_) | ParsedSql::DiscardAll => {
@@ -6098,6 +6100,12 @@ impl EngineCore {
                     "CREATE FUNCTION requires a session-aware entry point",
                 ))
             }
+            crate::sql::allowlist::Statement::ResetAll
+            | crate::sql::allowlist::Statement::DeallocateAll => {
+                Err(crate::sql::allowlist::SqlSurfaceError::unsupported(
+                    "RESET ALL/DEALLOCATE ALL requires a session-aware entry point",
+                ))
+            }
             stmt @ crate::sql::allowlist::Statement::Select(_) => {
                 // `SELECT` と判定済みのため、[`Self::execute_validated_in_session`] が
                 // `SqlOutcome::SetSearchMode`／`SqlOutcome::CreateFunction` を返すことは
@@ -6153,6 +6161,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6235,6 +6245,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6314,6 +6326,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6400,6 +6414,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6505,6 +6521,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -8823,7 +8841,10 @@ impl EngineCore {
             // 一時表の振り分けに回り、固定の `0A000` になる。
             || crate::sql::allowlist::is_alter_role_statement(&tokens)
             || crate::sql::allowlist::is_set_role_statement(&tokens)
-            || crate::sql::allowlist::is_reset_role_statement(&tokens);
+            || crate::sql::allowlist::is_reset_role_statement(&tokens)
+            // `ALL` は関係名ではない（同名の一時表があっても振り分けない。Issue #4575）。
+            || crate::sql::allowlist::is_reset_all_statement(&tokens)
+            || crate::sql::allowlist::is_deallocate_statement(&tokens);
         if txn_control_head || scan_exempt {
             let hits = crate::sql::temp_catalog::RelationHits::default();
             let parsed = self.parse_tokens_in(
@@ -13624,6 +13645,14 @@ impl EngineCore {
                 _ if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) => {
                     Self::execute_discard_all(session, txn)
                 }
+                _ if matches!(
+                    parsed.peel_session_route(),
+                    ParsedSql::Statement(crate::sql::allowlist::Statement::DeallocateAll)
+                ) =>
+                {
+                    txn.request_deallocate_all();
+                    Ok(crate::sql::SqlOutcome::DeallocateAll)
+                }
                 _ => self.execute_parsed_in_session_inner(ctx, session, parsed),
             },
             TransactionStatus::Failed => Err(txn.take_failed_error()),
@@ -14115,8 +14144,14 @@ impl EngineCore {
                 | Statement::SetHnswEfSearch { .. }
                 | Statement::ShowHnswEfSearch
                 | Statement::SetHnswScanSetting { .. }
-                | Statement::ShowHnswScanSetting(_)),
+                | Statement::ShowHnswScanSetting(_)
+                | Statement::ResetAll),
             ) => self.execute_validated_in_session(ctx, session, stmt.clone()),
+            // Issue #4575: 準備済み文は wire 層が持つため合図だけを立てる（`ROLLBACK` でも取り消さない）。
+            ParsedSql::Statement(Statement::DeallocateAll) => {
+                txn.request_deallocate_all();
+                Ok(crate::sql::SqlOutcome::DeallocateAll)
+            }
             // SQL-80・Issue #3316: 関数・ポリシー・権限・所有者・ロール・トリガの DDL は共有 write txn へ積み、
             // COMMIT で原子的に確定する（`core/txn_security_ddl.rs`。権限ゲート・未対応の形の拒否は autocommit の
             // 腕と同じ順。積んだ後の後続文は `core/txn_ddl.rs::check_post_ddl_statement` が制限する）。
@@ -14969,6 +15004,8 @@ impl EngineCore {
             | Statement::MaterializedView(_)
             | Statement::RecursiveCte(_)
             | Statement::FunctionScan(_)
+            | Statement::ResetAll
+            | Statement::DeallocateAll
             | Statement::ConstSelect(_) => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "unexpected statement in transactional read path".to_string(),
             }),
@@ -16498,6 +16535,7 @@ impl EngineCore {
             }
             ParsedSql::Statement(Statement::SetSearchMode { .. }) => Ok(None),
             ParsedSql::Statement(Statement::SetTimeZone { .. }) => Ok(None),
+            ParsedSql::Statement(Statement::ResetAll | Statement::DeallocateAll) => Ok(None),
             // `SHOW TimeZone` は列名 `TimeZone`（text）の 1 列固定（TABLE-33・Issue #1575）。
             ParsedSql::Statement(Statement::ShowTimeZone) => Ok(Some(show_time_zone_columns())),
             // TABLE-27・Issue #1715: `SET search_path`／`RESET` は結果列なし、`SHOW search_path` は
@@ -17246,6 +17284,17 @@ impl EngineCore {
                 }
                 Ok(crate::sql::SqlOutcome::SetSearchPath { reset })
             }
+            // Issue #4575: `RESET ALL` は渡されたセッションの設定だけを戻す。
+            crate::sql::allowlist::Statement::ResetAll => {
+                session.reset_all_settings()?;
+                Ok(crate::sql::SqlOutcome::ResetAll)
+            }
+            // 準備済み文へ届かない入口では成功を装わず固定文言で拒否する（接続の入口は先に処理する）。
+            crate::sql::allowlist::Statement::DeallocateAll => Err(
+                crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
+                    "DEALLOCATE ALL requires a connection session",
+                ),
+            ),
             // RLS-13・Issue #2278: 構文段で検証済みの値をセッションへ代入する。`DEFAULT`・`RESET` は
             // reset 値（起動パラメータ由来、無ければ on）へ戻す。利用者ポリシーの適用可否だけに作用し、
             // テナント境界には作用しない。

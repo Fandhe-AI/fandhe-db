@@ -187,6 +187,8 @@ fn classify_statement(s: &Statement) -> ReadRequirement {
         | Statement::ShowHnswEfSearch
         | Statement::SetHnswScanSetting { .. }
         | Statement::ShowHnswScanSetting(_)
+        | Statement::ResetAll
+        | Statement::DeallocateAll
         | Statement::CreateFunction { .. } => ReadRequirement::NotApplicable,
     }
 }

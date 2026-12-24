@@ -75,9 +75,8 @@ def main() -> int:
                     dbname="irrelevant-db-name",
                     connect_timeout=5,
                     autocommit=True,
-                    # 自動 prepare を無効化する。長寿命接続で同一文が繰り返されると
-                    # prepare_threshold（既定 5）超過後に自動 prepare され、ROLLBACK 後に
-                    # `DEALLOCATE ALL`（本サーバーは 42601 で拒否）が送られるため。
+                    # 自動 prepare を無効化し、毎回 Parse する形に固定する（長寿命接続では
+                    # prepare_threshold〔既定 5〕の超過後に送り方が変わるため）。
                     prepare_threshold=None,
                 )
             conn = conns[key]
@@ -90,7 +89,7 @@ def main() -> int:
                     else:
                         # パラメータ無しの文を拡張プロトコルで送るため pipeline を使う
                         # （pipeline の文は常に Parse/Bind/Execute/Sync）。`prepare=True`
-                        # は ROLLBACK 後に psycopg が `DEALLOCATE ALL` を送るため使えない。
+                        # は毎回 Parse する前提が崩れるため使わない。
                         with conn.pipeline() as pipe:
                             cur.execute(sql)
                             pipe.sync()
