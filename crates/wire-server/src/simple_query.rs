@@ -187,7 +187,7 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
     // 余分な `;` で分割結果の形が変わるため、分割後の経路へ分かれる前に判定する。
     if carried.is_some()
         && txn.status() == engine::sql::transaction::TransactionStatus::Idle
-        && engine::sql::statement_splitter::is_sole_discard_all_message(sql)
+        && engine::sql::statement_splitter::starts_with_discard_all_statement(sql)
     {
         let e = engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction;
         respond_error(stream, e.error_class(), &e.client_message())?;

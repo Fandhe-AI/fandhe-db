@@ -381,8 +381,8 @@ fn interrupting_discard_all_cancels_the_section_write() {
     errored(&simple(&mut s, "DISCARD ALL"), "25001");
     sync(&mut s);
     assert_eq!(data(ok(&mut s, "SELECT id FROM documents")).len(), 1);
-    // 区間 Tx が生きていても、空文を足した形は `25001`。
-    for sql in ["DISCARD ALL;;", ";DISCARD ALL"] {
+    // 区間 Tx が生きていても、空文を足した形と後続の文がある形は `25001`。
+    for sql in ["DISCARD ALL;;", ";DISCARD ALL", "DISCARD ALL; SELECT 1"] {
         execute_without_sync(&mut s, &[INSERT]);
         errored(&simple(&mut s, sql), "25001");
         sync(&mut s);

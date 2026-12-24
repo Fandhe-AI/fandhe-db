@@ -1108,14 +1108,15 @@ fn is_set_constraints_statement(stmt: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// メッセージが、空文を除くと構文の正しい `DISCARD ALL` 1 文だけか（Issue #4575）。Sync の前に割り込んだ
-/// 簡易クエリの `25001` が使う。`;DISCARD ALL` や `DISCARD ALL;;` も該当し、`DISCARD ALL x` は該当しない。
-pub fn is_sole_discard_all_message(sql: &str) -> bool {
+/// 空文を除いた最初の文が、構文の正しい `DISCARD ALL` か（Issue #4575）。Sync の前に割り込んだ簡易クエリの
+/// `25001` が使う。`;DISCARD ALL`・`DISCARD ALL;;`・`DISCARD ALL; SELECT 1` は該当し、`DISCARD ALL x` は
+/// 該当しない。
+pub fn starts_with_discard_all_statement(sql: &str) -> bool {
     let stmt = match split_statements(sql) {
         Ok(SplitOutcome::Single) => sql,
-        Ok(SplitOutcome::Statements(stmts)) => match stmts.as_slice() {
-            [stmt] => stmt,
-            _ => return false,
+        Ok(SplitOutcome::Statements(stmts)) => match stmts.first() {
+            Some(stmt) => stmt,
+            None => return false,
         },
         Ok(SplitOutcome::Empty) | Err(_) => return false,
     };
