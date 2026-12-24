@@ -1297,8 +1297,6 @@ pub(crate) struct SyncSection {
     /// 区間 Tx に載せずに実行した文が `ROLLBACK` で取り消せない効果を持ちうるか。真なら Tx の外の
     /// `ROLLBACK` を `25P01` で拒否する（破棄できたように見せない）。
     autocommitted_effect: bool,
-    /// 失敗時に設定を `start` へ戻すか。同じサイクルで Tx 制御文が成功した後の区間では偽。
-    restores_settings: bool,
 }
 
 impl SyncSection {
@@ -1308,9 +1306,7 @@ impl SyncSection {
         if let Some(tx_start) = self.tx_start {
             *session = tx_start;
         }
-        if self.restores_settings {
-            session.restore_settings_from(&self.start);
-        }
+        session.restore_settings_from(&self.start);
     }
 }
 
@@ -1336,8 +1332,6 @@ pub(crate) struct ExtendedQueryState {
     pub(crate) section: Option<SyncSection>,
     /// 現在の Sync サイクルで Execute を受け付けたか。区間の寿命（`COMMIT` 等で消える）とは独立に Sync まで保持する。
     executed_in_cycle: bool,
-    /// この Sync サイクルで `BEGIN`／`COMMIT`／`ROLLBACK` が成功したか。Sync で下ろす。
-    txn_control_in_cycle: bool,
 }
 
 impl ExtendedQueryState {
@@ -1359,7 +1353,6 @@ impl ExtendedQueryState {
             ignored_copy_messages: 0,
             section: None,
             executed_in_cycle: false,
-            txn_control_in_cycle: false,
         }
     }
 
@@ -3100,12 +3093,10 @@ fn execute_portal<'e, S: WireStream>(
                 }
                 return Err(err);
             }
-            let restores_settings = !state.txn_control_in_cycle;
             let section = state.section.get_or_insert_with(|| SyncSection {
                 start: session.clone(),
                 tx_start: None,
                 autocommitted_effect: false,
-                restores_settings,
             });
             if section.autocommitted_effect
                 && matches!(
@@ -3338,22 +3329,9 @@ fn execute_portal<'e, S: WireStream>(
         // 区間の後始末。明示 Tx へ昇格した、または区間内の `COMMIT`／`ROLLBACK` が完了したら区間は終わる。
         // 区間 Tx が文の成功後に黙って消えていれば、成功を報告せずエラーにする（fail-closed）。
         let outcome = match outcome {
-            Ok(o) => {
-                use engine::sql::transaction::TxnControl;
-                state.txn_control_in_cycle |= matches!(
-                    parsed.peel_session_route(),
-                    ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
-                        control: TxnControl::Begin
-                            | TxnControl::StartTransaction
-                            | TxnControl::Commit
-                            | TxnControl::Rollback,
-                        ..
-                    })
-                );
-                state
-                    .finish_section_statement(session, txn, &parsed)
-                    .map(|()| o)
-            }
+            Ok(o) => state
+                .finish_section_statement(session, txn, &parsed)
+                .map(|()| o),
             err => err,
         };
         let pending_notices = notices.finish();
@@ -3878,7 +3856,6 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
     }
     state.section = None;
     state.executed_in_cycle = false;
-    state.txn_control_in_cycle = false;
 
     // WIRE-11・SQL-31・TASK-221: 明示トランザクション中（`InTransaction` かつ世代確定）は、
     // 同世代で Bind した名前付き portal のみ Sync を越えて保持する。それ以外
@@ -5648,7 +5625,6 @@ mod tests {
                 start: session.clone(),
                 tx_start: Some(session.clone()),
                 autocommitted_effect: false,
-                restores_settings: true,
             });
             let mut portal = portal_with_bound_bytes(0);
             portal.body = PortalBody::Parsed(Box::new(core.parse_sql(sql).expect("parse")));

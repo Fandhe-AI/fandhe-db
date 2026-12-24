@@ -1,4 +1,5 @@
-# Issue #4554: 区間の途中の Tx 制御文をまたぐ形（本実装は戻り先を変えていない。差は設計記録に書く）。
+# Issue #4554: 区間の途中の Tx 制御文をまたぐ形。COMMIT・ROLLBACK の後の SET は戻る。
+# 既知の差: 「SET → BEGIN」と「SET → INSERT → ROLLBACK」の形（設計記録）。
 # === SET → COMMIT → SET → 失敗
 P sa_0 SET statement_timeout = 1111
 B pa_0 sa_0

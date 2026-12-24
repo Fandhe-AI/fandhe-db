@@ -1,6 +1,7 @@
 //! 同じ区間（簡易クエリの 1 通・拡張クエリの Sync まで）の後の文が失敗したら、区間内の `SET`／`RESET` が
 //! 区間の開始前へ戻り、自動コミット済みの DDL・一時表は残る契約の固定（SQL-71・TASK-356・WIRE-11・
-//! WIRE-16 のポインタ、Issue #4554）。区間の途中の Tx 制御文をまたぐ形は現状の固定。
+//! WIRE-16 のポインタ、Issue #4554）。区間の途中で `COMMIT`／`ROLLBACK` した後の
+//! `SET` も後の失敗で戻る。`BEGIN` の形と割り込んだ簡易クエリは現状の固定。
 
 use crate::common;
 use crate::temp_db;
@@ -533,10 +534,11 @@ fn revert_does_not_cross_section_boundaries() {
     }
 }
 
-/// 区間の途中の Tx 制御文をまたぐ形の現状の固定（PostgreSQL 17 との差は設計記録）。
+/// 区間の途中の Tx 制御文をまたぐ形。`COMMIT`／`ROLLBACK` の後の区間は、その直後の設定へ戻る。
+/// `BEGIN` の形と割り込んだ簡易クエリは現状の固定（PostgreSQL 17 との差は設計記録）。
 // intentional: docs/design/wire-extended-query-bind-execute-sync.md
 #[test]
-fn sections_containing_transaction_control_keep_their_current_targets() {
+fn sections_containing_transaction_control_revert_to_their_targets() {
     let mut sv = serve();
     let s = &mut sv.s;
     let (a, b) = ("SET statement_timeout = 1111", "SET hnsw.ef_search = 77");
@@ -551,24 +553,34 @@ fn sections_containing_transaction_control_keep_their_current_targets() {
     };
     reset(s);
 
-    // `COMMIT`／`ROLLBACK` より後の `SET` は、後の失敗で戻らない。
+    // `COMMIT` より前の `SET` は確定し、後の `SET` だけが戻る。
     errored(&extended(s, &[a, "COMMIT", b, FAILING_READ]), "42501");
-    assert_eq!(values(s), changed, "commit");
+    assert_eq!(values(s), (changed.0.clone(), initial.1.clone()), "commit");
     reset(s);
 
     errored(&extended(s, &[a, "ROLLBACK", b, FAILING_READ]), "42501");
-    assert_eq!(
-        values(s),
-        (initial.0.clone(), changed.1.clone()),
-        "rollback"
-    );
-    reset(s);
+    assert_eq!(values(s), initial, "rollback");
 
     // 前の Sync から続く明示 Tx を終えた区間も同じ。
     succeeded(&extended(s, &["BEGIN"]));
     errored(&extended(s, &["COMMIT", b, FAILING_READ]), "42501");
-    assert_eq!(values(s), (initial.0.clone(), changed.1.clone()), "carried");
-    reset(s);
+    assert_eq!(values(s), initial, "carried");
+
+    // 権限・可視範囲に関わる設定も同じく戻る。
+    for control in ["COMMIT", "ROLLBACK"] {
+        let got = extended(
+            s,
+            &[
+                control,
+                "SET row_security = off",
+                "SET ROLE other_r",
+                FAILING_READ,
+            ],
+        );
+        errored(&got, "42501");
+        assert_eq!(show(s, "row_security"), ["D:on"], "{control}");
+        assert!(!can_read_t(s), "{control}");
+    }
 
     // 区間内の `BEGIN` は明示 Tx へ昇格し、`ROLLBACK` は `BEGIN` の時点へ戻す。
     errored(&extended(s, &[a, "BEGIN", FAILING_READ]), "42501");
@@ -633,4 +645,43 @@ fn skip_locked_without_writer_then_failure_reverts_settings() {
     let got = extended(s, &[a, lock, FAILING_READ]);
     assert_eq!(got, ["C:SET", "C:SELECT 0", "E:42501", "Z:I"]);
     assert_eq!(values(s), initial, "failure");
+}
+
+#[test]
+fn copy_failure_reverts_settings() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = show(s, "statement_timeout");
+    parse_bind_execute(s, "SET statement_timeout = 1111");
+    parse_bind_execute(s, "COPY own FROM STDIN");
+    assert_eq!(read_message(s).0, b'1');
+    assert_eq!(read_message(s).0, b'2');
+    assert_eq!(read_message(s).0, b'C');
+    assert_eq!(read_message(s).0, b'1');
+    assert_eq!(read_message(s).0, b'2');
+    assert_eq!(read_message(s).0, b'G');
+    send_length_prefixed_message(s, b'f', b"abort\0");
+    errored(&sync(s), "22000");
+    assert_eq!(show(s, "statement_timeout"), initial);
+}
+
+/// 区間 Tx が生きている間の簡易クエリは `0A000` で区間全体を巻き戻す。
+#[test]
+fn simple_query_rejected_during_a_section_transaction_reverts_settings() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = (show(s, "statement_timeout"), show(s, "hnsw.ef_search"));
+    parse_bind_execute(s, "SET statement_timeout = 1111");
+    parse_bind_execute(s, "INSERT INTO own (id) VALUES (40)");
+    parse_bind_execute(s, "SET hnsw.ef_search = 77");
+    send_length_prefixed_message(s, b'H', b"");
+    for expected in *b"12C12C12C" {
+        assert_eq!(read_message(s).0, expected);
+    }
+    errored(&simple(s, "SELECT id FROM own LIMIT 1"), "0A000");
+    succeeded(&sync(s));
+    assert_eq!(
+        (show(s, "statement_timeout"), show(s, "hnsw.ef_search")),
+        initial
+    );
 }
