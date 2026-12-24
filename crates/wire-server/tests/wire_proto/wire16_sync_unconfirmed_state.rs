@@ -164,9 +164,12 @@ fn extended_query_failing_first_execute_keeps_its_own_error() {
 
 #[test]
 fn extended_query_in_explicit_tx_reports_at_commit() {
-    let w = unconfirmed("wire16-unconfirmed-extended-commit", false);
+    let w = unconfirmed("wire16-unconfirmed-extended-commit", true);
     let mut a = Conn::open(&w, 0);
     a.ok("BEGIN");
+    a.parse_bind("t", "CREATE TABLE extra (name TEXT)");
+    let created = a.execute("t", 0);
+    assert_eq!(created.kinds, b"C", "{:?}", created.errors);
     a.parse_bind("s", &insert(601, "a"));
     let executed = a.execute("s", 0);
     assert_eq!(executed.kinds, b"C", "{:?}", executed.errors);
