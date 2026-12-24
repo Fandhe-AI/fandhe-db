@@ -1,7 +1,7 @@
 //! 同じ区間（簡易クエリの 1 通・拡張クエリの Sync まで）の後の文が失敗したら、区間内の `SET`／`RESET` が
 //! 区間の開始前へ戻り、自動コミット済みの DDL・一時表は残る契約の固定（SQL-71・TASK-356・WIRE-11・
 //! WIRE-16 のポインタ、Issue #4554）。区間の途中で `COMMIT`／`ROLLBACK` した後の
-//! `SET` も後の失敗で戻る。`BEGIN` の形と割り込んだ簡易クエリは現状の固定。
+//! `SET` も後の失敗で戻る。Sync の前に割り込んだ簡易クエリの失敗も同じ。`BEGIN` の形は現状の固定。
 
 use crate::common;
 use crate::temp_db;
@@ -141,7 +141,7 @@ fn cycle(s: &mut TcpStream) -> Vec<String> {
                 out.push(format!("Z:{}", body[0] as char));
                 return out;
             }
-            b'1' | b'2' | b'T' | b'n' | b'N' => {}
+            b'1' | b'2' | b'T' | b'n' | b'N' | b'I' => {}
             other => panic!("unexpected message {}", other as char),
         }
     }
@@ -596,11 +596,7 @@ fn sections_containing_transaction_control_revert_to_their_targets() {
     }
     errored(&simple(s, FAILING_READ), "42501");
     succeeded(&sync(s));
-    assert_eq!(
-        values(s),
-        (changed.0.clone(), initial.1.clone()),
-        "interrupted"
-    );
+    assert_eq!(values(s), initial, "interrupted");
 }
 
 /// 明示 Tx の無い区間の `ROLLBACK` は、区間 Tx が始まった後なら Tx 開始時点まで戻す（現状の固定）。
@@ -685,4 +681,214 @@ fn simple_query_rejected_during_a_section_transaction_reverts_settings() {
         (show(s, "statement_timeout"), show(s, "hnsw.ef_search")),
         initial
     );
+}
+
+/// Sync せずに Execute し、応答を Flush で受け取る（直後の簡易クエリが区間へ割り込む）。
+fn execute_without_sync(s: &mut TcpStream, sqls: &[&str]) {
+    for sql in sqls {
+        parse_bind_execute(s, sql);
+    }
+    send_length_prefixed_message(s, b'H', b"");
+    for _ in sqls {
+        for expected in *b"12C" {
+            assert_eq!(read_message(s).0, expected, "{sqls:?}");
+        }
+    }
+}
+
+/// 簡易クエリの `COPY FROM STDIN` を `CopyFail` で失敗させ、残りの応答を返す。
+fn simple_copy_fail(s: &mut TcpStream, sql: &str) -> Vec<String> {
+    send_simple_query(s, sql);
+    loop {
+        // 前の文の応答を読み飛ばして `CopyInResponse` を待つ。
+        let (kind, _) = read_message(s);
+        assert_ne!(kind, b'Z', "{sql}");
+        if kind == b'G' {
+            break;
+        }
+    }
+    send_length_prefixed_message(s, b'f', b"abort\0");
+    cycle(s)
+}
+
+fn timeout_and_ef(s: &mut TcpStream) -> (Vec<String>, Vec<String>) {
+    (show(s, "statement_timeout"), show(s, "hnsw.ef_search"))
+}
+
+const SECTION_SETS: [&str; 2] = ["SET statement_timeout = 1111", "SET hnsw.ef_search = 77"];
+
+/// 割り込んだ簡易クエリのどの失敗経路でも、区間の `SET` は区間の開始前へ戻る。
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
+#[test]
+fn interrupting_query_failure_reverts_section_settings_on_every_path() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = timeout_and_ef(s);
+    let read = "SELECT id FROM own LIMIT 1";
+    let insert = "INSERT INTO own (id) VALUES (50)";
+    let skip = "SELECT id FROM own ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED";
+    let cases: [(String, &str); 9] = [
+        // 単一文。
+        ("SELEC 1".into(), "42601"),
+        ("BEGIN ISOLATION LEVEL bogus".into(), "42601"),
+        // 分割・位置検証の拒否。
+        (format!("{read}; SELECT 'open"), "42601"),
+        (format!("{read}; COMMIT; {read}"), "0A000"),
+        // 逐次実行。
+        (format!("{read}; {FAILING_READ}"), "42501"),
+        (format!("{read}; ROLLBACK; {FAILING_READ}"), "42501"),
+        (
+            format!("SET statement_timeout = 2222; {FAILING_READ}"),
+            "42501",
+        ),
+        // 暗黙トランザクション（開始の失敗を含む）。
+        (format!("{insert}; {FAILING_READ}"), "42501"),
+        (format!("{insert}; {skip}"), "0A000"),
+    ];
+    for (query, code) in cases {
+        execute_without_sync(s, &SECTION_SETS);
+        errored(&simple(s, &query), code);
+        assert_eq!(sync(s), ["Z:I"], "{query}");
+        assert_eq!(timeout_and_ef(s), initial, "{query}");
+    }
+    assert_eq!(
+        data(simple(s, "SELECT id FROM own ORDER BY id LIMIT 10")),
+        ["D:1"]
+    );
+}
+
+#[test]
+fn interrupting_copy_failure_reverts_section_settings() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = timeout_and_ef(s);
+    let read = "SELECT id FROM own LIMIT 1";
+    for query in [
+        "COPY own FROM STDIN".to_string(),
+        format!("{read}; COPY own FROM STDIN"),
+        format!("COPY own FROM STDIN; {read}"),
+    ] {
+        execute_without_sync(s, &SECTION_SETS);
+        errored(&simple_copy_fail(s, &query), "22000");
+        assert_eq!(sync(s), ["Z:I"], "{query}");
+        assert_eq!(timeout_and_ef(s), initial, "{query}");
+    }
+}
+
+/// 取り消せない効果があって拒否された `ROLLBACK` も失敗で、区間の設定は戻る。
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
+#[test]
+fn rejected_interrupting_rollback_reverts_section_settings() {
+    let mut sv = serve_with(true);
+    let s = &mut sv.s;
+    let initial = timeout_and_ef(s);
+    for (i, query) in ["ROLLBACK", "SELECT id FROM own LIMIT 1; ROLLBACK"]
+        .into_iter()
+        .enumerate()
+    {
+        let table = format!("kept{i}");
+        let create = format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY)");
+        execute_without_sync(s, &[SECTION_SETS[0], &create, SECTION_SETS[1]]);
+        errored(&simple(s, query), "25P01");
+        assert_eq!(sync(s), ["Z:I"], "{query}");
+        assert_eq!(timeout_and_ef(s), initial, "{query}");
+        succeeded(&simple(s, &format!("INSERT INTO {table} (id) VALUES (1)")));
+    }
+}
+
+/// 簡易クエリが成功（空を含む）すれば区間の `SET` は確定し、後の失敗でも戻らない。
+#[test]
+fn successful_interrupting_query_keeps_section_settings() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = timeout_and_ef(s);
+    for query in ["SELECT id FROM own LIMIT 1", "", ";"] {
+        execute_without_sync(s, &SECTION_SETS);
+        succeeded(&simple(s, query));
+        errored(&extended(s, &[FAILING_READ]), "42501");
+        let after = timeout_and_ef(s);
+        assert_ne!(after.0, initial.0, "{query:?}");
+        assert_ne!(after.1, initial.1, "{query:?}");
+        succeeded(&simple(s, "RESET statement_timeout"));
+        succeeded(&simple(s, "RESET hnsw.ef_search"));
+    }
+}
+
+/// 割り込んだ `BEGIN` は明示 Tx の契約のまま（`ROLLBACK` は `BEGIN` の時点へ戻す）。
+#[test]
+fn interrupting_begin_keeps_the_explicit_transaction_contract() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = timeout_and_ef(s);
+    for query in ["BEGIN".to_string(), format!("BEGIN; {FAILING_READ}")] {
+        execute_without_sync(s, &SECTION_SETS);
+        simple(s, &query);
+        sync(s);
+        succeeded(&simple(s, "ROLLBACK"));
+        let after = timeout_and_ef(s);
+        assert_ne!(after.0, initial.0, "{query}");
+        assert_ne!(after.1, initial.1, "{query}");
+        succeeded(&simple(s, "RESET statement_timeout"));
+        succeeded(&simple(s, "RESET hnsw.ef_search"));
+    }
+}
+
+/// 戻した後のロール・行セキュリティは区間の開始時点より広くならない。
+#[test]
+fn interrupting_failure_restores_role_and_row_security_of_the_section_start() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    execute_without_sync(s, &["SET row_security = off", "SET ROLE other_r"]);
+    errored(&simple(s, FAILING_READ), "42501");
+    succeeded(&sync(s));
+    assert_eq!(show(s, "row_security"), ["D:on"]);
+    assert!(!can_read_t(s));
+
+    // 弱いロールから始めた区間は、`RESET ROLE` の後に失敗しても弱いまま。
+    succeeded(&simple(s, "SET ROLE other_r"));
+    succeeded(&simple(s, "RESET ROLE"));
+    assert!(!can_read_t(s));
+}
+
+/// 区間の先頭の `DISCARD ALL` は確定済みで、割り込んだ失敗で前のロール・設定へは戻らない。
+#[test]
+fn interrupting_failure_after_discard_all_does_not_restore_the_previous_role() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = show(s, "statement_timeout");
+    succeeded(&simple(s, "SET ROLE other_r"));
+    succeeded(&simple(s, "SET statement_timeout = 1111"));
+    assert!(can_read_t(s));
+    execute_without_sync(s, &["DISCARD ALL"]);
+    errored(&simple(s, "SELECT id FROM t LIMIT 1"), "42501");
+    succeeded(&sync(s));
+    assert!(!can_read_t(s));
+    assert_eq!(show(s, "statement_timeout"), initial);
+}
+
+/// 戻す前の `TimeZone` は通知せず、成功した簡易クエリだけが通知する。
+#[test]
+fn interrupting_query_reports_time_zone_only_on_success() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = show(s, "TimeZone");
+    for query in [
+        FAILING_READ.to_string(),
+        format!("SELECT id FROM own LIMIT 1; {FAILING_READ}"),
+        format!("INSERT INTO own (id) VALUES (60); {FAILING_READ}"),
+        "SELEC 1".to_string(),
+    ] {
+        execute_without_sync(s, &["SET TIME ZONE 'Asia/Tokyo'"]);
+        let mut got = simple(s, &query);
+        got.extend(sync(s));
+        assert!(got.iter().all(|m| !m.starts_with("S:")), "{query}: {got:?}");
+        assert_eq!(show(s, "TimeZone"), initial, "{query}");
+    }
+    execute_without_sync(s, &["SET TIME ZONE 'Asia/Tokyo'"]);
+    let got = simple(s, "SELECT id FROM own LIMIT 1");
+    assert!(
+        got.contains(&"S:TimeZone=Asia/Tokyo".to_string()),
+        "{got:?}"
+    );
+    succeeded(&sync(s));
 }

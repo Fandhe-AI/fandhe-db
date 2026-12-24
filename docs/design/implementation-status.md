@@ -4630,11 +4630,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4554: 失敗した区間の `SET`／`RESET` を区間の開始前へ戻す（SQL-71・TASK-356・WIRE-11・WIRE-16 ポインタ）
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。
-- 変更: `sql/mode.rs`（`SessionState::restore_settings_from`）・wire-server の `extended_query.rs`。
-- **挙動の変更**（破壊的）: 失敗した拡張クエリの Sync 区間で実行した `SET`／`RESET` が残らない。
+- 変更: `sql/mode.rs`（`SessionState::restore_settings_from`）・wire-server の `extended_query.rs`・`simple_query.rs`。
+- **挙動の変更**（破壊的）: 失敗した拡張クエリの Sync 区間で実行した `SET`／`RESET` が残らない。Sync の前に割り込んだ簡易クエリの失敗も同じ（`postgres:17.11` と照合）。
 - テスト: `wire_proto/sql4554_set_reverted_on_failure.rs`。照合は `scripts/pg17_compare/extended_sync/set_reverted_*.scn`。
 - 対象外:
   - 区間の原子性の外の DDL・`COPY`（#3533）。
   - `SET; BEGIN; <失敗>; ROLLBACK` と `SET; INSERT; ROLLBACK` で `SET` が残る点は対応しない（理由は `wire-extended-query-bind-execute-sync.md`「実装記録（#4554）」）。
-  - `Sync` の前に割り込んだ簡易クエリが失敗した場合に先行する `SET` が残る点は、受け皿の Issue が未起票（PG17 とは未照合）。
+  - `Sync` の前に割り込んだ簡易クエリの `DISCARD ALL` を受理する点（PG17.11 は `25001`）は、受け皿の Issue が未起票。
 - 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4554）」。

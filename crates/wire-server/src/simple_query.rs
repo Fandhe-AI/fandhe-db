@@ -146,6 +146,9 @@ enum StatementStatus {
 /// Terminate を受信した場合で、呼び出し元（`handshake::post_auth_loop`）は接続ループを
 /// 終了させる。
 ///
+/// `carried` は割り込まれた拡張クエリの区間（`Idle` のときだけ渡る）。この本文の文が失敗したら、
+/// 設定を区間の開始前へ `ReadyForQuery` より先に戻す（Issue #4554。[`revert_carried_settings`]）。
+///
 /// SQL 本文・テナント ID はログへ出さない（security.md P0）。
 pub(crate) fn execute_and_respond<'e, S: WireStream>(
     stream: &mut S,
@@ -185,6 +188,7 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
             // 分割・位置検証のエラーも、明示トランザクション中なら `Failed` へ
             // 遷移させる（SQL-31。`Active` のまま残すと後続の `COMMIT` が
             // 先行する書き込みを永続化してしまう）。
+            revert_carried_settings(session, carried.as_ref());
             respond_splitter_error(stream, session, txn, &e)?;
             Ok(LoopSignal::Continue)
         }
@@ -203,22 +207,24 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                     step,
                     crate::copy::CopyStep::Failed | crate::copy::CopyStep::FailedAfterCommit
                 ) {
+                    revert_carried_settings(session, carried.as_ref());
                     finish_failed(stream, session, txn)?;
                 }
                 return Ok(copy_step_to_signal(step));
             }
             // Issue #4540: Sync の前に割り込んだ `ROLLBACK` は、拡張クエリの区間と同じ判定にする。
-            if let Some(carried) = carried {
+            if let Some(carried) = &carried {
                 if txn.status() == engine::sql::transaction::TransactionStatus::Idle
                     && engine::sql::transaction::is_plain_rollback_statement(sql)
                 {
                     if carried.autocommitted_effect {
                         let e = engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction;
                         respond_error(stream, e.error_class(), &e.client_message())?;
+                        revert_carried_settings(session, Some(carried));
                         finish_failed(stream, session, txn)?;
                         return Ok(LoopSignal::Continue);
                     }
-                    *session = carried.session_snapshot;
+                    *session = carried.session_snapshot.clone();
                 }
             }
             let status = run_statement(
@@ -231,6 +237,8 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                 Finish::ReadyForQuery,
             )?;
             if status != StatementStatus::Completed {
+                // `DISCARD ALL` は commit を持たず成功後に失敗しないため、初期化前の設定へは戻らない。
+                revert_carried_settings(session, carried.as_ref());
                 finish_failed(stream, session, txn)?;
             }
             Ok(LoopSignal::Continue)
@@ -247,6 +255,7 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
             let session_in_txn = txn.status() != engine::sql::transaction::TransactionStatus::Idle;
             match engine::sql::statement_splitter::plan_multi_statement(&stmts, session_in_txn) {
                 Err(e) => {
+                    revert_carried_settings(session, carried.as_ref());
                     respond_splitter_error(stream, session, txn, &e)?;
                     Ok(LoopSignal::Continue)
                 }
@@ -254,10 +263,19 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                     run_sequential_statements(stream, engine, ctx, session, txn, &stmts, carried)
                 }
                 Ok(engine::sql::statement_splitter::MultiStatementPlan::ImplicitTransaction) => {
-                    run_implicit_transaction(stream, engine, ctx, session, txn, &stmts)
+                    run_implicit_transaction(stream, engine, ctx, session, txn, &stmts, carried)
                 }
             }
         }
+    }
+}
+
+/// 割り込んだ簡易クエリが失敗したとき、引き継いだ区間の設定だけを区間の開始前へ戻す。自動コミット済みの
+/// DDL・関数・一時表は残す（`SyncSection::restore_after_failure` と同じ範囲。Issue #4554）。
+/// `TimeZone` の通知が戻した値になるよう、`ReadyForQuery` を書く前に呼ぶ。
+fn revert_carried_settings(session: &mut SessionState, carried: Option<&CarriedSection>) {
+    if let Some(carried) = carried {
+        session.restore_settings_from(&carried.session_snapshot);
     }
 }
 
@@ -294,7 +312,10 @@ fn run_sequential_statements<'e, S: WireStream>(
     // （`sql::transaction` モジュールドキュメント参照）。巻き戻し先は
     // メッセージ内の直近のトランザクション境界へ更新する
     // （[`MessageSnapshot`] 参照）。
-    let mut snapshot = MessageSnapshot::new(session);
+    // 割り込んだ区間があれば、最初の境界より前の失敗は区間の開始前の設定へ戻す。
+    let mut failure_target = session.clone();
+    revert_carried_settings(&mut failure_target, carried.as_ref());
+    let mut snapshot = MessageSnapshot::new(&failure_target);
     // 直近のトランザクション境界より後に、取り消せない効果（`DECLARE ... WITH HOLD`、割り込んだ区間の
     // 自動コミット）があるか。
     let mut irreversible_outside_txn = carried.as_ref().is_some_and(|c| c.autocommitted_effect);
@@ -353,8 +374,8 @@ fn run_sequential_statements<'e, S: WireStream>(
                 snapshot.after_completed(before, after, session);
             }
             StatementStatus::Failed | StatementStatus::FailedAfterCommit => {
-                // ErrorResponse＋ReadyForQuery は run_statement 内で
-                // 送出済み。残りの文は実行せず、セッション状態を復元する。
+                // ErrorResponse は送出済み。残りの文は実行せず、セッション状態を復元してから
+                // `ReadyForQuery` を書く。
                 snapshot.restore_after_failure(before, txn.status(), session);
                 finish_failed(stream, session, txn)?;
                 return Ok(LoopSignal::Continue);
@@ -379,7 +400,8 @@ fn run_sequential_statements<'e, S: WireStream>(
 /// 途中エラーは `SessionTransaction::fail` が暗黙トランザクションを `Idle` へ戻し、
 /// エラー応答は `ReadyForQuery('I')` と一緒に送られる。セッション状態
 /// （`SET`／`CREATE FUNCTION`）はメッセージ受信前のスナップショットへ**無条件に**
-/// 復元する（[`MessageSnapshot`] は `Active` → `Idle` の遷移で復元を省くため使わない）。
+/// 復元する（[`MessageSnapshot`] は `Active` → `Idle` の遷移で復元を省くため使わない）。割り込んだ区間
+/// （`carried`）があれば、設定の戻し先は区間の開始前になる。
 /// どの return 経路でも、戻る直前に暗黙トランザクションが残っていれば abort する。
 fn run_implicit_transaction<'e, S: WireStream>(
     stream: &mut S,
@@ -388,11 +410,14 @@ fn run_implicit_transaction<'e, S: WireStream>(
     session: &mut SessionState,
     txn: &mut SessionTransaction<'e>,
     stmts: &[&str],
+    carried: Option<CarriedSection>,
 ) -> io::Result<LoopSignal> {
-    let snapshot = session.clone();
+    let mut snapshot = session.clone();
+    revert_carried_settings(&mut snapshot, carried.as_ref());
     if let Err(e) = engine.begin_implicit_transaction_for(txn, session, stmts) {
         // ライタゲートの待機上限超過（`55P03`）等。1 文も実行しない。
         respond_error(stream, e.error_class(), &e.client_message())?;
+        revert_carried_settings(session, carried.as_ref());
         finish_failed(stream, session, txn)?;
         return Ok(LoopSignal::Continue);
     }
@@ -469,8 +494,8 @@ fn run_implicit_statements<'e, S: WireStream>(
                 return Ok(LoopSignal::Continue);
             }
             StatementStatus::Failed => {
-                // ErrorResponse＋ReadyForQuery('I') は送出済み。先行する書き込みは
-                // `fail` が破棄している。セッション状態をメッセージ受信前へ戻す。
+                // ErrorResponse は送出済み。先行する書き込みは `fail` が破棄している。
+                // セッション状態を戻してから `ReadyForQuery` を書く。
                 *session = snapshot.clone();
                 finish_failed(stream, session, txn)?;
                 return Ok(LoopSignal::Continue);
