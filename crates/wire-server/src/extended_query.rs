@@ -1288,14 +1288,26 @@ pub(crate) struct CarriedSection {
 /// Idle 中の Sync 区間の状態（Issue #4321・WIRE-11）。区間の最初の Execute で作り、Sync・昇格・
 /// 区間内の `COMMIT`／`ROLLBACK`（区間 Tx が未開始でも。Issue #4540）・失敗の巻き戻しで破棄する。
 pub(crate) struct SyncSection {
-    /// 区間の最初の Execute 時点の `SessionState`（区間 Tx を開始したら開始直前の写し）。区間 Tx の失敗と、
-    /// Tx を開始していない区間の `ROLLBACK` の巻き戻し先。
-    session_snapshot: SessionState,
-    /// 区間 Tx（暗黙 Tx）を開始済みか。真なのに Tx が無ければ、報告なしに失われたとみなす（生存印）。
-    tx_started: bool,
+    /// 区間の最初の Execute 時点の `SessionState`。失敗時に設定を戻す先と、Tx を開始していない区間の
+    /// `ROLLBACK` の戻り先。
+    start: SessionState,
+    /// 区間 Tx（暗黙 Tx）の開始直前の `SessionState`。`Some` は開始済みを表し、Tx が無ければ報告なしに
+    /// 失われたとみなす（生存印）。
+    tx_start: Option<SessionState>,
     /// 区間 Tx に載せずに実行した文が `ROLLBACK` で取り消せない効果を持ちうるか。真なら Tx の外の
     /// `ROLLBACK` を `25P01` で拒否する（破棄できたように見せない）。
     autocommitted_effect: bool,
+}
+
+impl SyncSection {
+    /// 失敗した区間のセッションを戻す。区間 Tx があれば開始直前の全体へ戻したうえで、設定だけを
+    /// 区間の開始時点へ戻す（Tx の開始前に自動コミットされた DDL・一時表は残る。Issue #4554）。
+    fn restore_after_failure(self, session: &mut SessionState) {
+        if let Some(tx_start) = self.tx_start {
+            *session = tx_start;
+        }
+        session.restore_settings_from(&self.start);
+    }
 }
 
 /// 接続単位の拡張クエリプロトコル状態（`handshake` の接続ループが
@@ -1344,19 +1356,19 @@ impl ExtendedQueryState {
         }
     }
 
-    /// 区間 Tx を開始済みの区間を破棄し、Tx の残骸を abort してセッションを区間開始時点へ戻す。
-    /// 失敗（`ignore_till_sync`）・簡易クエリの割り込み・生存印の違反で呼ぶ。Tx 未開始の区間は
-    /// 巻き戻さず破棄だけ行う（自動コミット済みの文を戻さない）。冪等。
+    /// 区間を破棄し、区間 Tx の残骸を abort して、設定を区間の開始時点へ戻す
+    /// （[`SyncSection::restore_after_failure`]）。失敗（`ignore_till_sync`）・簡易クエリの割り込み・
+    /// 生存印の違反で呼ぶ。失敗した場合以外では呼ばない。冪等。
     pub(crate) fn rollback_section(
         &mut self,
         session: &mut SessionState,
         txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     ) {
         if let Some(section) = self.section.take() {
-            if section.tx_started {
+            if section.tx_start.is_some() {
                 txn.abort_implicit();
-                *session = section.session_snapshot;
             }
+            section.restore_after_failure(session);
         }
     }
 
@@ -1365,9 +1377,9 @@ impl ExtendedQueryState {
     pub(crate) fn hand_over_section_to_simple_query(&mut self) -> Option<CarriedSection> {
         self.section
             .take()
-            .filter(|s| !s.tx_started)
+            .filter(|s| s.tx_start.is_none())
             .map(|s| CarriedSection {
-                session_snapshot: s.session_snapshot,
+                session_snapshot: s.start,
                 autocommitted_effect: s.autocommitted_effect,
             })
     }
@@ -1379,9 +1391,15 @@ impl ExtendedQueryState {
         txn: &engine::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
     ) -> Result<(), engine::sql::allowlist::SqlSurfaceError> {
-        let Some(section) = self.section.as_ref() else {
+        let Some(section) = self.section.as_mut() else {
             return Ok(());
         };
+        // `DISCARD ALL` は自動コミット済みのため、以後の失敗で前のロール・設定へ戻さない（Issue #3545）。
+        // 失敗しうる後続の処理より前に戻り先を差し替える。
+        if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
+            section.start = session.clone();
+            section.tx_start = None;
+        }
         use engine::sql::transaction::{TransactionStatus, TxnControl};
         if txn.status() == TransactionStatus::InTransaction && !txn.is_implicit_active() {
             self.section = None;
@@ -1394,13 +1412,13 @@ impl ExtendedQueryState {
             }) => Some(*control),
             _ => None,
         };
-        if !section.tx_started {
+        if section.tx_start.is_none() {
             // Tx を開始していない区間の `COMMIT`／`ROLLBACK`。区間を終え、`ROLLBACK` はセッションを
             // 区間の写しへ戻す（永続側の効果が無いことは実行前に確かめている）。
             if let Some(control) = ends_with {
                 if let Some(section) = self.section.take() {
                     if control == TxnControl::Rollback {
-                        *session = section.session_snapshot;
+                        *session = section.start;
                     }
                 }
             }
@@ -1427,7 +1445,7 @@ impl ExtendedQueryState {
         let lost = self
             .section
             .as_ref()
-            .is_some_and(|s| s.tx_started && !txn.is_sync_section_active());
+            .is_some_and(|s| s.tx_start.is_some() && !txn.is_sync_section_active());
         if !lost {
             return None;
         }
@@ -1490,18 +1508,14 @@ impl ExtendedQueryState {
     /// `DISCARD ALL` の成功後に接続の準備済み文・portal を初期化する（Issue #3545。`handshake::post_auth_loop` が
     /// 次の要求の処理の前に、[`engine::sql::transaction::SessionTransaction::take_discard_all`] が真のときだけ呼ぶ）。
     ///
-    /// 名前付きの準備済み文と全 portal（名前付き・無名）を破棄し、無名の準備済み文は残す。Sync 区間の巻き戻し先は
-    /// 初期化後のセッションへ差し替え、前のロール・設定へ戻る経路を残さない。
+    /// 名前付きの準備済み文と全 portal（名前付き・無名）を破棄し、無名の準備済み文は残す。Sync 区間の
+    /// 戻り先は実行の直後に差し替え済み（[`Self::finish_section_statement`]）。
     pub(crate) fn discard_all(
         &mut self,
-        session: &SessionState,
         txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     ) {
         self.statements.remove_all_named();
         self.portals.clear_all(txn);
-        if let Some(section) = self.section.as_mut() {
-            section.session_snapshot = session.clone();
-        }
     }
 
     /// Sync を越えて保持した名前付き portal のうち、所属トランザクションが
@@ -3080,8 +3094,8 @@ fn execute_portal<'e, S: WireStream>(
                 return Err(err);
             }
             let section = state.section.get_or_insert_with(|| SyncSection {
-                session_snapshot: session.clone(),
-                tx_started: false,
+                start: session.clone(),
+                tx_start: None,
                 autocommitted_effect: false,
             });
             if section.autocommitted_effect
@@ -3101,11 +3115,10 @@ fn execute_portal<'e, S: WireStream>(
                 ));
             }
             if EngineCore::sync_section_starts_with(&parsed) {
-                // 巻き戻し先は Tx 開始の直前の状態にする（Tx 開始前に自動コミットされた `SET`・DDL は戻さない）。
-                section.session_snapshot = session.clone();
-                match engine.begin_sync_section_transaction(txn, &section.session_snapshot, &parsed)
-                {
-                    Ok(started) => section.tx_started = started,
+                // Tx の巻き戻し先は開始の直前の状態にする（開始前に自動コミットされた DDL は残す）。
+                let tx_start = session.clone();
+                match engine.begin_sync_section_transaction(txn, &tx_start, &parsed) {
+                    Ok(started) => section.tx_start = started.then_some(tx_start),
                     Err(e) => {
                         if let Some(portal) = state.portals.get_mut(portal_name) {
                             set_state(portal, PortalState::Failed, &mut *txn);
@@ -3116,7 +3129,7 @@ fn execute_portal<'e, S: WireStream>(
             }
             // Tx に載らない文は実行の前に効果を記録する（`COPY` の早期 return より前）。判定できなければ
             // 効果ありに倒す。
-            if !section.tx_started {
+            if section.tx_start.is_none() {
                 let no_effect = state
                     .portals
                     .get(portal_name)
@@ -3793,13 +3806,12 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
     state.ignored_copy_messages = 0;
 
     let mut sync_error: Option<HandlerError> = None;
-    if let Some(section) = state.section.take() {
-        if section.tx_started {
-            if failed {
-                // 失敗の片付けは `post_auth_loop` が済ませている。残っていれば防御的に破棄する。
-                txn.abort_implicit();
-                *session = section.session_snapshot;
-            } else if txn.is_sync_section_active() {
+    if failed {
+        // 失敗の片付けは `post_auth_loop` が済ませている。残っていれば（Tx 未開始の区間を含め）防御的に戻す。
+        state.rollback_section(session, txn);
+    } else if let Some(section) = state.section.take() {
+        if section.tx_start.is_some() {
+            if txn.is_sync_section_active() {
                 // commit 前に読む。行ロックだけの区間は実際の commit を行わないため注入の対象外にする。
                 #[cfg(feature = "fault-injection")]
                 let had_writes = txn.implicit_has_writes();
@@ -3823,7 +3835,11 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
                             ))));
                         }
                     }
-                    Err(e) => sync_error = Some(HandlerError::Sql(e)),
+                    Err(e) => {
+                        // commit の失敗は Tx 開始時点までしか戻らないため、設定は区間の開始時点へ戻す。
+                        section.restore_after_failure(session);
+                        sync_error = Some(HandlerError::Sql(e));
+                    }
                 }
             } else {
                 // 報告なしに失われた区間 Tx（期限切れなど）。成功に見せず ErrorResponse で知らせる。
@@ -5605,8 +5621,8 @@ mod tests {
             );
             let mut state = ExtendedQueryState::new();
             state.section = Some(SyncSection {
-                session_snapshot: session.clone(),
-                tx_started: true,
+                start: session.clone(),
+                tx_start: Some(session.clone()),
                 autocommitted_effect: false,
             });
             let mut portal = portal_with_bound_bytes(0);
@@ -5635,6 +5651,51 @@ mod tests {
             );
             assert!(state.section.is_none(), "{sql}");
             assert!(out.is_empty(), "{sql}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 失敗した区間が Sync まで残っていれば、区間 Tx が未開始でも設定を区間の開始前へ戻す（Issue #4554）。
+    #[test]
+    fn sync_after_failure_restores_settings_of_a_leftover_section() {
+        use engine::kernel::CpuScalarProvider;
+        use engine::storage::Storage;
+        let path = std::env::temp_dir().join(format!(
+            "section-leftover-{}-{:?}.redb",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let storage = Storage::open(&path).expect("open storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client =
+            std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+        for started in [false, true] {
+            let mut session = engine::sql::mode::SessionState::default();
+            let start = session.clone();
+            core.execute_sql_in_session(&test_ctx(), &mut session, "SET statement_timeout = 1111")
+                .expect("set");
+            assert_ne!(session.statement_timeout(), start.statement_timeout());
+            let mut txn = engine::sql::transaction::SessionTransaction::new(
+                engine::sql::transaction::TransactionLimits::default(),
+            );
+            let mut state = ExtendedQueryState::new();
+            state.ignore_till_sync = true;
+            state.section = Some(SyncSection {
+                start: start.clone(),
+                tx_start: started.then(|| session.clone()),
+                autocommitted_effect: false,
+            });
+            std::io::Write::write_all(&mut client, &4i32.to_be_bytes()).expect("sync body");
+            let got = handle_sync(&mut server, &core, &mut session, &mut state, &mut txn);
+            assert!(matches!(got, Ok(LoopSignal::Continue)), "{started}");
+            assert!(state.section.is_none(), "{started}");
+            assert_eq!(
+                session.statement_timeout(),
+                start.statement_timeout(),
+                "{started}"
+            );
         }
         let _ = std::fs::remove_file(&path);
     }

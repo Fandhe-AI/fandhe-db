@@ -1,0 +1,89 @@
+# Issue #4554: 区間の途中の Tx 制御文をまたぐ形。COMMIT・ROLLBACK の後の SET は戻る。
+# 既知の差: 「SET → BEGIN」と「SET → INSERT → ROLLBACK」の形（設計記録）。
+# === SET → COMMIT → SET → 失敗
+P sa_0 SET statement_timeout = 1111
+B pa_0 sa_0
+E pa_0
+P sa_1 COMMIT
+B pa_1 sa_1
+E pa_1
+P sa_2 SET row_security = off
+B pa_2 sa_2
+E pa_2
+P sa_3 SELECT id FROM no_such_table
+B pa_3 sa_3
+E pa_3
+S
+Q SHOW statement_timeout
+Q SHOW row_security
+Q RESET statement_timeout
+Q RESET row_security
+# === SET → ROLLBACK → SET → 失敗
+P sb_0 SET statement_timeout = 1111
+B pb_0 sb_0
+E pb_0
+P sb_1 ROLLBACK
+B pb_1 sb_1
+E pb_1
+P sb_2 SET row_security = off
+B pb_2 sb_2
+E pb_2
+P sb_3 SELECT id FROM no_such_table
+B pb_3 sb_3
+E pb_3
+S
+Q SHOW statement_timeout
+Q SHOW row_security
+Q RESET statement_timeout
+Q RESET row_security
+# === 前の Sync から続く明示 Tx を終えた後
+P sc_0 BEGIN
+B pc_0 sc_0
+E pc_0
+S
+P sd_0 COMMIT
+B pd_0 sd_0
+E pd_0
+P sd_1 SET row_security = off
+B pd_1 sd_1
+E pd_1
+P sd_2 SELECT id FROM no_such_table
+B pd_2 sd_2
+E pd_2
+S
+Q SHOW statement_timeout
+Q SHOW row_security
+Q RESET statement_timeout
+Q RESET row_security
+# === SET → BEGIN → 失敗 → ROLLBACK
+P se_0 SET statement_timeout = 1111
+B pe_0 se_0
+E pe_0
+P se_1 BEGIN
+B pe_1 se_1
+E pe_1
+P se_2 SELECT id FROM no_such_table
+B pe_2 se_2
+E pe_2
+S
+Q ROLLBACK
+Q SHOW statement_timeout
+Q SHOW row_security
+Q RESET statement_timeout
+Q RESET row_security
+# === SET → INSERT → ROLLBACK
+Q CREATE TABLE cf4554 (id int PRIMARY KEY)
+P sf_0 SET statement_timeout = 1111
+B pf_0 sf_0
+E pf_0
+P sf_1 INSERT INTO cf4554 VALUES (1)
+B pf_1 sf_1
+E pf_1
+P sf_2 ROLLBACK
+B pf_2 sf_2
+E pf_2
+S
+Q SHOW statement_timeout
+Q SHOW row_security
+Q RESET statement_timeout
+Q RESET row_security

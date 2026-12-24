@@ -139,6 +139,35 @@ fn idle_section_releases_the_writer_at_the_duration_limit() {
     assert_alice_sees_no_rows(addr);
 }
 
+/// 区間 Tx の期限切れでも、区間内の `SET`（Tx の開始前後とも）は区間の開始前へ戻る（Issue #4554）。
+#[test]
+fn expiry_reverts_settings_of_the_section() {
+    let (addr, _guard) = start(Duration::from_millis(600));
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let show = |s: &mut TcpStream| {
+        send_simple_query(s, "SHOW hnsw.ef_search");
+        let _ = read_row_description(s);
+        let (kind, row) = read_message(s);
+        assert_eq!(kind, b'D');
+        let _ = read_command_complete(s);
+        read_ready_for_query(s);
+        row
+    };
+    let initial = show(&mut a);
+    pipeline(&mut a, "s1", "SET hnsw.ef_search = 77");
+    pipeline(&mut a, "w", &insert_sql(1));
+    pipeline(&mut a, "s2", "SET hnsw.ef_search = 88");
+    flush(&mut a);
+    expect_kinds(&mut a, b"12C12C12C");
+    std::thread::sleep(Duration::from_millis(1200));
+
+    sync(&mut a);
+    let text = read_error_body(&mut a);
+    assert!(text.contains("54000"), "{text}");
+    assert_eq!(read_ready_for_query_status(&mut a), b'I');
+    assert_eq!(show(&mut a), initial);
+}
+
 /// 期限切れ後の最初の要求が Sync でも、E（`54000`）の後に `I` だけが返る。
 #[test]
 fn sync_after_expiry_reports_54000_once() {

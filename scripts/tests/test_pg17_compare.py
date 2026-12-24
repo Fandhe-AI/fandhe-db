@@ -52,7 +52,7 @@ class _ScriptedConn:
     def send(self, data):
         self.sent.append(data)
 
-    def collect_until_ready(self, quiet, notices=False):
+    def collect_until_ready(self, quiet, notices=False, params=False):
         self.notices = notices
         return ["TAG OK", "RFQ I"]
 
@@ -103,6 +103,19 @@ class RunRecordTest(unittest.TestCase):
             for target in ("pg", "fandhe"):
                 with self.assertRaises(pc.ScenarioError):
                     pc.parse_scenario("@pg\n%s\nQ SELECT 1\n" % line, target)
+
+
+class ParameterStatusRecordTest(unittest.TestCase):
+    def test_only_time_zone_is_recorded_and_only_when_opted_in(self):
+        conn = pc.Conn.__new__(pc.Conn)
+        tz = b"TimeZone\x00Asia/Tokyo\x00"
+        self.assertEqual(conn.render_msg(b"S", tz, False), [])
+        self.assertEqual(conn.render_msg(b"S", tz, False, params=True), ["PARAM TimeZone Asia/Tokyo"])
+        self.assertEqual(conn.render_msg(b"S", b"application_name\x00x\x00", False, params=True), [])
+
+    def test_sp_ends_a_pending_batch_like_s(self):
+        cmds = pc.parse_scenario("P s SELECT 1\nSP\nQP SELECT 1\n", "pg")
+        self.assertEqual([c[0] for c in cmds], ["P", "SP", "QP"])
 
 
 class FrameTest(unittest.TestCase):
@@ -359,7 +372,7 @@ class _FlushConn:
     def read_msg(self):
         return self.msgs.pop(0)
 
-    def collect_until_ready(self, quiet, notices=False):
+    def collect_until_ready(self, quiet, notices=False, params=False):
         return ["RFQ I"]
 
     render_msg = pc.Conn.render_msg
