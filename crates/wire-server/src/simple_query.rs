@@ -767,7 +767,7 @@ fn run_statement_as<'e, S: WireStream>(
     // 応答を `state=may_be_committed` のエラーへ差し替える。
     if crate::sync_commit_wait::await_sync_commit(engine, || false).is_err() {
         close_moved(txn, moved);
-        crate::sync_commit_wait::write_not_confirmed(stream)?;
+        crate::sync_commit_wait::respond_not_confirmed(stream, txn)?;
         // commit が成功した暗黙トランザクションの最後の文は、セッションを巻き戻さない。
         return Ok(if role == StatementRole::ImplicitFinal && outcome.is_ok() {
             StatementStatus::FailedAfterCommit
