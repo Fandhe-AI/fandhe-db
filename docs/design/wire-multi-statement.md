@@ -291,3 +291,25 @@ Issue #1175 による変化:
   契約）・既存 wire 結合テスト一式（`wire1_simple_query.rs` 等）・
   `wire_fault_injection_cli.rs`（commit 後 panic の緊急応答経路が文単位の
   登録でも成立すること）。
+
+## 実装記録（#4570: 確認が取れない状態の `state` と状態バイト）
+
+WIRE-16・WIRE-11・ERR-5・RECOVER-15 ポインタ。同期レプリケーションの確認が取れないときの欠陥が 2 つあった。
+
+- engine: OID の予約（writer を取る前の独立した commit）の LSN が確認待ちの対象になっていた。最初の文が読み取り・失敗でも、本来の結果やエラーが `XX000`・`may_be_committed` に差し替わった。簡易クエリのほか、明示 Tx の最初の writer 取得、拡張クエリの Sync 区間、自動コミットの DDL も同じ
+- wire: 確認が取れない分岐だけが Tx を失敗にせず、暗黙 Tx では `ReadyForQuery` が `T`、明示 Tx は `Active` のまま残った
+
+判断（自動運転下の判断。オーナーの確認待ち）:
+
+- 内部の commit（`commit_cleanup`・`commit_cleanup_then`。OID の予約・下限の運搬・matview の掃除）は確認待ちの対象にしない。変更ログ・LSN の採番は変えない
+  - 利用者の commit の確認待ちは変わらない。内部の commit に依存する利用者の commit はより大きい LSN を持ち、その確認待ちが覆う
+  - 予約が届かないまま昇格した場合の OID の再利用は、停止の印（`system-catalog-tenant-boundary.md` D4）が防ぐ
+- wire は確認が取れない応答の前に `fail_unrecoverable` を呼ぶ（`respond_not_confirmed`）。修正後の通常の経路では届きにくいが、独立した commit が増えたときの守りとして残す
+- 採らなかった案: 結果が `Err` なら wire 側で待たない。分割実行の DML はチャンクの commit 後に `Err` を返しうるため、確定の有無を断定する方向へ緩む
+
+対象外:
+
+- 内部の commit の後、利用者の commit の前に panic した場合の緊急応答・プロセス終了の判定（RECOVER-5・RECOVER-6）は変えない（対応しない）。panic 時に限った保守側の扱いで、緩めると確定の有無を断定する方向になる
+- 同期の上限時間・設定は変えない（対応しない。Issue の指定）
+
+試験: `wire_proto/wire16_sync_unconfirmed_state.rs`、`simple_query` と `commit_boundary` の単体テスト。

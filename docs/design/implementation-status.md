@@ -4661,3 +4661,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `wire_proto/sql4569_sync_section_function_writes.rs`・`wire4321_sync_section_writer.rs`。照合は `scripts/pg17_compare/extended_sync/function_writes.scn`。
 - 対象外: `DO`・`EXPLAIN ANALYZE <DML>`、区間の外の DDL・`COPY`（#3533）。
 - 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4569）」。
+
+## Issue #4570: 同期の確認が取れない状態の `state` と状態バイト（WIRE-16・WIRE-11・ERR-5・RECOVER-15 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: engine の `recovery/commit_boundary.rs`、wire-server の `sync_commit_wait.rs`・`simple_query.rs`・`copy.rs`。
+- **挙動の変更**: 内部の commit は確認待ちの対象外。確認が取れないときは Tx を失敗にしてから応答する。
+- テスト: `wire_proto/wire16_sync_unconfirmed_state.rs` と単体テスト。
+- 記録先: `wire-multi-statement.md`「実装記録（#4570）」。
