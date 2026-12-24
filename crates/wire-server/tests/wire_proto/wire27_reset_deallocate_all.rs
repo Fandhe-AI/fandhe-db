@@ -136,6 +136,13 @@ fn execute(s: &mut TcpStream, portal: &str) {
     send_length_prefixed_message(s, b'E', &execute_body(portal, 0));
 }
 
+fn close_statement(s: &mut TcpStream, name: &str) {
+    let mut body = vec![b'S'];
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    send_length_prefixed_message(s, b'C', &body);
+}
+
 fn sync(s: &mut TcpStream) -> Vec<String> {
     send_length_prefixed_message(s, b'S', b"");
     cycle(s)
@@ -152,6 +159,8 @@ fn extended(s: &mut TcpStream, sqls: &[&str]) -> Vec<String> {
 
 /// 存在しない準備済み文への Bind の SQLSTATE（`DEALLOCATE ALL` で消えた文も同じ）。
 const UNKNOWN_STATEMENT: &str = "08P01";
+/// 閉じた portal への Execute の SQLSTATE。
+const UNKNOWN_PORTAL: &str = "08P01";
 
 #[test]
 fn simple_and_extended_return_the_pg_tags() {
@@ -225,6 +234,42 @@ fn deallocate_all_removes_named_statements_and_keeps_bound_portals() {
     ok(&mut s, "ROLLBACK");
     parse(&mut s, "keep", "SELECT id FROM documents");
     assert_eq!(sync(&mut s), ["Z:I"]);
+}
+
+/// `DEALLOCATE ALL` の後も残る portal は、消えた文の名前への `Close(S)` に巻き込まれない（PG17 と同じ）。
+#[test]
+fn closing_a_name_after_deallocate_all_keeps_the_older_portal() {
+    let (mut s, _g) = connect("wire27-dealloc-close");
+    for reparse in [false, true] {
+        ok(&mut s, "BEGIN");
+        parse(&mut s, "s1", "SELECT id FROM documents");
+        bind(&mut s, "p1", "s1");
+        parse(&mut s, "", "DEALLOCATE ALL");
+        bind(&mut s, "", "");
+        execute(&mut s, "");
+        // 無名の文に由来する portal は、この後の `Close(S, "s1")` の対象外のまま。
+        parse(&mut s, "", "SELECT id FROM documents");
+        bind(&mut s, "anon", "");
+        if reparse {
+            parse(&mut s, "s1", "SELECT id FROM documents");
+            bind(&mut s, "p2", "s1");
+        }
+        close_statement(&mut s, "s1");
+        execute(&mut s, "p1");
+        execute(&mut s, "anon");
+        let got = sync(&mut s);
+        assert!(
+            got.iter().all(|m| !m.starts_with("E:")),
+            "reparse={reparse}: {got:?}"
+        );
+        assert_eq!(data(got).len(), 2, "reparse={reparse}");
+        if reparse {
+            // 同じ名前で解析し直した文の portal は、従来どおり `Close(S)` で閉じる。
+            execute(&mut s, "p2");
+            errored(&sync(&mut s), UNKNOWN_PORTAL);
+        }
+        ok(&mut s, "ROLLBACK");
+    }
 }
 
 #[test]

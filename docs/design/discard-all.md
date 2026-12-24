@@ -146,6 +146,7 @@ PG17 の同等文の並びと、本 DB の状態の対応は次のとおり。
 | `RESET ALL` の範囲 | 取得モード・`TimeZone`・`search_path`（世代は進める）・`row_security`・`statement_timeout`・`hnsw.*`（`SET LOCAL` の復元値も捨てる）・`SESSION CHARACTERISTICS` の既定を起動時の値へ。現在ロール（PG17 も戻さない）・一時表・カーソル・準備済み文・UDF・採番・認証時の束縛・実行中の Tx のアクセスモードは変えない |
 | `RESET ALL` の取り消し | 他の `SET` と同じ。`ROLLBACK`・`ROLLBACK TO`・同じメッセージや Sync 区間の後の失敗で戻る |
 | `DEALLOCATE ALL` の範囲 | 名前付きの準備済み文。無名の文と Bind 済みの portal は残す（PG17 と同じ） |
+| 残した portal と文の名前 | 名前付きの文に由来する portal は、消えた文の名前から切り離す。後の `Close(S, <同じ名前>)` では閉じない（同名を解析し直した後も同じ。PG17 と同じ）。無名の文に由来する portal の扱いは変えない |
 | `DEALLOCATE ALL` の取り消し | 取り消さない（PG17 と同じ）。合図は Tx の状態の外に置き、`post_auth_loop` が次の要求の前に消費する |
 | 失敗した Tx | どちらも `25P02`。合図を立てない |
 | Tx 文脈の無い入口 | `execute_sql_in_session` の `DEALLOCATE ALL` は `0A000`（準備済み文へ届かないため成功を装わない）。`RESET ALL` は渡されたセッションを実際に変えるため受理する。`execute_sql` はどちらも `42601` |
@@ -162,6 +163,7 @@ PG17 の同等文の並びと、本 DB の状態の対応は次のとおり。
 | 引用した `RESET "all"`・`DEALLOCATE "all"` | `42704`・`26000` | `ALL` として実行 | 字句解析が引用の有無を保たない（`DISCARD "ALL"` と同じ） |
 | `DO` の中の `RESET ALL`・`DEALLOCATE ALL` | 成功 | `0A000` | 意図した差（`SET` と同じく本体では実行しない） |
 | 消えた準備済み文への Bind | `26000` | `08P01` | 既存の差 |
+| `Close(S, <名前>)` の後の、その文から作った portal の Execute（無名の文を解析し直した後の `Close(S, "")` を含む） | 実行できる（文の Close は portal を閉じない） | `08P01`（portal も閉じる） | 本 Issue より前からの拒否側の差。`DEALLOCATE ALL` で残した名前付きの portal は対象外。受け皿の Issue は未起票 |
 | 区間 Tx が生きている間に割り込んだ `RESET ALL`・`DEALLOCATE ALL` | 成功 | `0A000` | 意図した差（下の段落） |
 | `SHOW`・通知の `TimeZone` の既定 | `Etc/UTC` | `UTC` | 既存の差 |
 
@@ -176,3 +178,4 @@ Issue は無い。
 - `DEALLOCATE <名前>` の受理（「実装記録（#4575）」の理由）
 - `DISCARD PLANS`／`SEQUENCES`／`TEMP` の個別形の受理
 - 実行中の portal を残す PG17 の細部の一致（差として記録）
+- 文の Close(Statement) が派生 portal を閉じる扱いを PG17 に揃えること（本 Issue より前からの拒否側の差。受け皿の Issue は未起票）

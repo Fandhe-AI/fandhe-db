@@ -66,6 +66,29 @@ B pk5 k4
 E pk5
 S
 Q DEALLOCATE ALL
+# === 残った portal は、消えた文の名前への Close(S) で閉じない（同名の解析し直しの有無を問わない）
+Q BEGIN
+P c1 SELECT 1
+B pc1 c1
+P "" DEALLOCATE ALL
+B "" ""
+E ""
+C S c1
+E pc1
+S
+Q ROLLBACK
+Q BEGIN
+P c2 SELECT 1
+B pc2 c2
+P "" DEALLOCATE ALL
+B "" ""
+E ""
+P c2 SELECT 2
+C S c2
+E pc2
+S
+Q ROLLBACK
+Q DEALLOCATE ALL
 # === DO の中
 Q DO $$ BEGIN DEALLOCATE ALL; END $$
 Q DO $$ BEGIN RESET ALL; END $$

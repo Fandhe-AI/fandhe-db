@@ -30,7 +30,7 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
 | Describe（'D' 種別 P） | portal の `RowDescription`／`NoData`（`ParameterDescription` は返さない） |
 | Execute（'E'） | portal を実行し、`max_rows` に応じて分割送出する（`PortalSuspended`／`CommandComplete`） |
 | Sync（'S'） | エラー後の同期回復モードを解除し、`ReadyForQuery` を返す。portal は `Idle`／`Failed` では全破棄、明示トランザクション中（`InTransaction`）は同世代で Bind した名前付き portal のみ保持し無名は破棄する（PR #1013 codex P1・Issue #1174） |
-| Close（'C'） | statement／portal を解放（未存在名も成功）。statement の Close は派生 portal も閉じる |
+| Close（'C'） | statement／portal を解放（未存在名も成功）。statement の Close は派生 portal も閉じる（PG17 は閉じない。[discard-all.md](discard-all.md)「PG17 との差」） |
 | Flush（'H'） | 出力を flush するのみ（`ReadyForQuery` は送らない） |
 
 ## エラー後の同期回復（ignore-till-sync）
@@ -63,7 +63,8 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
 ## portal のライフサイクル
 
 - `Portal` は `source_statement`（派生元 statement 名。Close(Statement) が
-  連動して閉じるために使う）・`body`（`Empty` または Bind 時点でクローンした
+  連動して閉じるために使う。`DEALLOCATE ALL` より前に作った portal は、名前付きの文の
+  Close では閉じない。#4575）・`body`（`Empty` または Bind 時点でクローンした
   `ParsedSql`。後から statement が再 Parse されても portal の実行対象は
   変わらない——PostgreSQL の「bind snapshots the plan」と同じ）・`columns`
   （Bind 時点で `describe_parsed_in_session` から求めた結果列。portal の
