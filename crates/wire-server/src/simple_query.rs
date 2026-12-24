@@ -1545,7 +1545,20 @@ mod tests {
         txn: &mut SessionTransaction<'e>,
         sql: &str,
     ) -> Vec<u8> {
+        respond_with_input(engine, ctx, session, txn, sql, &[])
+    }
+
+    /// `input`（`COPY FROM STDIN` のクライアント側フレーム）を先に送っておく [`respond`]。
+    fn respond_with_input<'e>(
+        engine: &'e EngineCore,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        sql: &str,
+        input: &[u8],
+    ) -> Vec<u8> {
         let (mut server, mut client) = loopback_pair();
+        std::io::Write::write_all(&mut client, input).expect("write input");
         let reader = std::thread::spawn(move || {
             use std::io::Read as _;
             let mut buf = Vec::new();
@@ -1584,6 +1597,8 @@ mod tests {
             timeout: Some(std::time::Duration::from_millis(100)),
             on_timeout: SyncTimeoutAction::Reject,
         }));
+        // 準備の DDL が残す確認待ちを捨てる（残すと各テストの最初の文がそれを拾う）。
+        let _ = engine::recovery::commit_boundary::take_pending_sync_lsn();
         EngineCore::from_storage(storage, Box::new(engine::kernel::CpuScalarProvider))
             .with_sync_commit(coordinator)
     }
@@ -1648,7 +1663,8 @@ mod tests {
             SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
         let select = "SELECT id FROM docs LIMIT 1";
 
-        respond(&engine, &ctx, &mut session, &mut txn, "BEGIN");
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "BEGIN");
+        assert_eq!(received.last().copied(), Some(b'T'));
         leave_pending_commit(&engine, &ctx, 1);
         let received = respond(&engine, &ctx, &mut session, &mut txn, select);
         assert!(contains(&received, "XX000"));
@@ -1657,6 +1673,92 @@ mod tests {
         let received = respond(&engine, &ctx, &mut session, &mut txn, select);
         assert!(contains(&received, "25P02"));
         let received = respond(&engine, &ctx, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(received.last().copied(), Some(b'I'));
+    }
+
+    /// `COPY TO STDOUT` の確認が取れない分岐も、暗黙トランザクションを破棄してから `ReadyForQuery`
+    /// （`I`）を書く（WIRE-16・ERR-5）。
+    #[test]
+    fn unconfirmed_copy_to_abandons_the_implicit_transaction() {
+        let path = temp_db::unique_db_path("unconfirmed-copy-to-implicit");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+        leave_pending_commit(&engine, &ctx, 1);
+
+        let received = respond(
+            &engine,
+            &ctx,
+            &mut session,
+            &mut txn,
+            "COPY docs TO STDOUT; \
+             INSERT INTO docs (id, lang) VALUES (2, 'x') USING OPERATION_ID 'q-2'; \
+             SELECT id FROM docs LIMIT 1",
+        );
+
+        assert!(contains(&received, "XX000"));
+        assert_eq!(received.last().copied(), Some(b'I'));
+        assert_eq!(
+            txn.status(),
+            engine::sql::transaction::TransactionStatus::Idle
+        );
+    }
+
+    /// 明示トランザクション中の `COPY TO STDOUT` で確認が取れなければ `Failed` になる（SQL-31・ERR-5）。
+    #[test]
+    fn unconfirmed_copy_to_fails_the_explicit_transaction() {
+        let path = temp_db::unique_db_path("unconfirmed-copy-to-explicit");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "BEGIN");
+        assert_eq!(received.last().copied(), Some(b'T'));
+        leave_pending_commit(&engine, &ctx, 1);
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "COPY docs TO STDOUT");
+
+        assert!(contains(&received, "XX000"));
+        assert_eq!(received.last().copied(), Some(b'E'));
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(received.last().copied(), Some(b'I'));
+    }
+
+    /// 自動コミットの `COPY FROM STDIN` は、自身の commit の確認が取れなければ完了タグを返さず
+    /// `may_be_committed` と `I` を返す（RECOVER-15・ERR-5）。
+    #[test]
+    fn unconfirmed_copy_from_reports_may_be_committed() {
+        let path = temp_db::unique_db_path("unconfirmed-copy-from");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+        // CopyData 1 行と CopyDone。
+        let row = b"1\tx\n";
+        let mut input = vec![b'd'];
+        input.extend_from_slice(&(4 + row.len() as i32).to_be_bytes());
+        input.extend_from_slice(row);
+        input.extend_from_slice(&[b'c', 0, 0, 0, 4]);
+
+        let received = respond_with_input(
+            &engine,
+            &ctx,
+            &mut session,
+            &mut txn,
+            "COPY docs (id, lang) FROM STDIN USING OPERATION_ID 'copy-1'",
+            &input,
+        );
+
+        assert!(contains(&received, "XX000"));
+        assert!(contains(&received, "may_be_committed"));
+        assert!(!contains(&received, "COPY 1"));
         assert_eq!(received.last().copied(), Some(b'I'));
     }
 
