@@ -1108,9 +1108,25 @@ fn is_set_constraints_statement(stmt: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 先頭が `DISCARD ALL` の文か（複数文の拒否と、Sync の前に割り込んだ簡易クエリの `25001` が使う。
-/// 後続の字句は見ない）。字句解析に失敗する文は `false`（実行されても拒否される）。
-pub fn is_discard_all_statement(stmt: &str) -> bool {
+/// メッセージが、空文を除くと構文の正しい `DISCARD ALL` 1 文だけか（Issue #4575）。Sync の前に割り込んだ
+/// 簡易クエリの `25001` が使う。`;DISCARD ALL` や `DISCARD ALL;;` も該当し、`DISCARD ALL x` は該当しない。
+pub fn is_sole_discard_all_message(sql: &str) -> bool {
+    let stmt = match split_statements(sql) {
+        Ok(SplitOutcome::Single) => sql,
+        Ok(SplitOutcome::Statements(stmts)) => match stmts.as_slice() {
+            [stmt] => stmt,
+            _ => return false,
+        },
+        Ok(SplitOutcome::Empty) | Err(_) => return false,
+    };
+    tokenize(stmt).is_ok_and(|tokens| {
+        crate::sql::allowlist::is_discard_statement(&tokens)
+            && crate::sql::allowlist::validate_discard_tokens(&tokens).is_ok()
+    })
+}
+
+/// 先頭が `DISCARD ALL` の文か（複数文の拒否が使う。後続の字句は見ない）。字句解析に失敗する文は `false`（実行されても拒否される）。
+fn is_discard_all_statement(stmt: &str) -> bool {
     match tokenize(stmt) {
         Ok(tokens) => {
             crate::sql::allowlist::is_discard_statement(&tokens)

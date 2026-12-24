@@ -350,9 +350,18 @@ fn interrupting_discard_all_follows_the_prior_executes() {
             "DISCARD ALL",
         ),
         (&["SELECT id FROM documents"], "SELECT 1; DISCARD ALL"),
+        // 空文を除くと 1 文になる形も同じ。
+        (&["SELECT id FROM documents"], "DISCARD ALL;;"),
+        (&["SELECT id FROM documents"], ";DISCARD ALL"),
     ] {
         execute_without_sync(&mut s, sqls);
         errored(&simple(&mut s, sql), "25001");
+        sync(&mut s);
+    }
+    // 構文が正しくない形は `25001` でなく構文エラー。
+    for sql in ["DISCARD ALL foo", ";DISCARD ALL foo"] {
+        execute_without_sync(&mut s, &["SELECT id FROM documents"]);
+        errored(&simple(&mut s, sql), "42601");
         sync(&mut s);
     }
     // 開いた Tx の中は失敗状態になる。
@@ -372,6 +381,12 @@ fn interrupting_discard_all_cancels_the_section_write() {
     errored(&simple(&mut s, "DISCARD ALL"), "25001");
     sync(&mut s);
     assert_eq!(data(ok(&mut s, "SELECT id FROM documents")).len(), 1);
+    // 区間 Tx が生きていても、空文を足した形は `25001`。
+    for sql in ["DISCARD ALL;;", ";DISCARD ALL"] {
+        execute_without_sync(&mut s, &[INSERT]);
+        errored(&simple(&mut s, sql), "25001");
+        sync(&mut s);
+    }
     // 区間 Tx が生きている間の `RESET ALL` は、他の簡易クエリと同じ `0A000`（既存の差）。
     execute_without_sync(&mut s, &[INSERT]);
     errored(&simple(&mut s, "RESET ALL"), "0A000");

@@ -762,7 +762,7 @@ fn post_auth_loop<'e, S: WireStream>(
                         // `ReadyForQuery('I')` を返す。
                         if txn.is_sync_section_active() {
                             extended.rollback_section(session, txn);
-                            if engine::sql::statement_splitter::is_discard_all_statement(text) {
+                            if engine::sql::statement_splitter::is_sole_discard_all_message(text) {
                                 let e = engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction;
                                 write_error_response(stream, e.error_class(), &e.client_message())?;
                             } else {

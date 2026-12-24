@@ -17284,9 +17284,6 @@ impl EngineCore {
                 }
                 Ok(crate::sql::SqlOutcome::SetSearchPath { reset })
             }
-            // RLS-13・Issue #2278: 構文段で検証済みの値をセッションへ代入する。`DEFAULT`・`RESET` は
-            // reset 値（起動パラメータ由来、無ければ on）へ戻す。利用者ポリシーの適用可否だけに作用し、
-            // テナント境界には作用しない。
             // Issue #4575: `RESET ALL` は渡されたセッションの設定だけを戻す。
             crate::sql::allowlist::Statement::ResetAll => {
                 session.reset_all_settings()?;
@@ -17298,6 +17295,9 @@ impl EngineCore {
                     "DEALLOCATE ALL requires a connection session",
                 ),
             ),
+            // RLS-13・Issue #2278: 構文段で検証済みの値をセッションへ代入する。`DEFAULT`・`RESET` は
+            // reset 値（起動パラメータ由来、無ければ on）へ戻す。利用者ポリシーの適用可否だけに作用し、
+            // テナント境界には作用しない。
             crate::sql::allowlist::Statement::SetRowSecurity { value, reset } => {
                 match value {
                     crate::sql::allowlist::RowSecuritySetting::On => session.set_row_security(true),

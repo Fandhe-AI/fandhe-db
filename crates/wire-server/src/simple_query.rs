@@ -183,6 +183,19 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
         return Ok(LoopSignal::Continue);
     }
 
+    // Issue #4575: 先行 Execute のある区間へ割り込んだ `DISCARD ALL` は PG17 と同じく `25001`。
+    // 余分な `;` で分割結果の形が変わるため、分割後の経路へ分かれる前に判定する。
+    if carried.is_some()
+        && txn.status() == engine::sql::transaction::TransactionStatus::Idle
+        && engine::sql::statement_splitter::is_sole_discard_all_message(sql)
+    {
+        let e = engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction;
+        respond_error(stream, e.error_class(), &e.client_message())?;
+        revert_carried_settings(session, carried.as_ref());
+        finish_failed(stream, session, txn)?;
+        return Ok(LoopSignal::Continue);
+    }
+
     match engine::sql::statement_splitter::split_statements(sql) {
         Err(e) => {
             // 分割・位置検証のエラーも、明示トランザクション中なら `Failed` へ
@@ -214,16 +227,6 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
             }
             // Issue #4540: Sync の前に割り込んだ `ROLLBACK` は、拡張クエリの区間と同じ判定にする。
             if let Some(carried) = &carried {
-                // Issue #4575: 先行 Execute のある区間へ割り込んだ `DISCARD ALL` は PG17 と同じく `25001`。
-                if txn.status() == engine::sql::transaction::TransactionStatus::Idle
-                    && engine::sql::statement_splitter::is_discard_all_statement(sql)
-                {
-                    let e = engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction;
-                    respond_error(stream, e.error_class(), &e.client_message())?;
-                    revert_carried_settings(session, Some(carried));
-                    finish_failed(stream, session, txn)?;
-                    return Ok(LoopSignal::Continue);
-                }
                 if txn.status() == engine::sql::transaction::TransactionStatus::Idle
                     && engine::sql::transaction::is_plain_rollback_statement(sql)
                 {
