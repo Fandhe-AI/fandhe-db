@@ -45,7 +45,10 @@ fn start_with(
         ("alice", "tenant-a", "correct-horse"),
         ("bob", "tenant-b", "battery-staple"),
     ]);
-    (spawn_server_with_engine(&users_path, core), guard)
+    (
+        spawn_server_with_engine_ddl_users(&users_path, core, &["alice"]),
+        guard,
+    )
 }
 
 fn insert_sql(id: u32) -> String {
@@ -184,4 +187,111 @@ fn expired_section_reports_54000_and_rolls_back() {
     let (kind, _) = read_message(&mut a2);
     assert_eq!(kind, b'C', "no rows were committed");
     read_ready_for_query(&mut a2);
+}
+
+/// 関数の呼び出しを含まない読み取り（組み込み関数を含む）。
+const PURE_READS: [&str; 4] = [
+    "SELECT 1",
+    "SELECT abs(-1)",
+    "SELECT id FROM documents",
+    "SELECT * FROM generate_series(1, 3)",
+];
+
+/// Flush した文の応答を `CommandComplete` まで読む（エラーなら失敗）。
+fn read_to_complete(stream: &mut TcpStream) {
+    loop {
+        let (kind, body) = read_message(stream);
+        assert_ne!(kind, b'E', "{}", String::from_utf8_lossy(&body));
+        if kind == b'C' {
+            return;
+        }
+    }
+}
+
+/// 読み取りと組み込み関数は、別接続が writer を持つ間も待たない（Issue #4569）。
+#[test]
+fn pure_reads_do_not_wait_for_the_writer() {
+    let (addr, _guard) = start();
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let mut b = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
+
+    pipeline(&mut b, "w", &insert_sql(1));
+    flush(&mut b);
+    expect_kinds(&mut b, b"12C");
+
+    for (i, sql) in PURE_READS.iter().enumerate() {
+        pipeline(&mut a, &format!("r{i}"), sql);
+        flush(&mut a);
+        read_to_complete(&mut a);
+        sync(&mut a);
+        assert_eq!(read_ready_for_query_status(&mut a), b'I', "{sql}");
+    }
+
+    sync(&mut b);
+    assert_eq!(read_ready_for_query_status(&mut b), b'I');
+}
+
+/// 読み取りだけの区間は、Sync の前でも別接続の書き込みを止めない（Issue #4569）。
+#[test]
+fn pure_read_section_does_not_hold_the_writer() {
+    let (addr, _guard) = start();
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let mut b = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
+
+    for (i, sql) in PURE_READS.iter().enumerate() {
+        pipeline(&mut a, &format!("r{i}"), sql);
+        flush(&mut a);
+        read_to_complete(&mut a);
+    }
+    send_simple_query(&mut b, &insert_sql(1));
+    assert_eq!(read_command_complete(&mut b), "INSERT 0 1");
+    read_ready_for_query(&mut b);
+
+    sync(&mut a);
+    assert_eq!(read_ready_for_query_status(&mut a), b'I');
+}
+
+/// 書き込みをする関数の呼び出しは、Sync か区間の失敗まで writer を持つ（Issue #4569）。
+#[test]
+fn routine_call_section_holds_the_writer_until_sync_or_failure() {
+    let (addr, _guard) = start();
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let mut b = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
+    for sql in [
+        "CREATE TABLE log (id INTEGER PRIMARY KEY)",
+        "CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO log (id) VALUES (x); SELECT x $$",
+    ] {
+        send_simple_query(&mut a, sql);
+        let _ = read_command_complete(&mut a);
+        read_ready_for_query(&mut a);
+    }
+    let blocked = |b: &mut TcpStream, id: u32| {
+        send_simple_query(b, &insert_sql(id));
+        expect_error_response_with_sqlstate(b, "55P03");
+        read_ready_for_query(b);
+    };
+    let proceeds = |b: &mut TcpStream, id: u32| {
+        send_simple_query(b, &insert_sql(id));
+        assert_eq!(read_command_complete(b), "INSERT 0 1");
+        read_ready_for_query(b);
+    };
+
+    pipeline(&mut a, "c1", "SELECT w(1)");
+    flush(&mut a);
+    read_to_complete(&mut a);
+    blocked(&mut b, 1);
+    sync(&mut a);
+    assert_eq!(read_ready_for_query_status(&mut a), b'I');
+    proceeds(&mut b, 1);
+
+    pipeline(&mut a, "c2", "SELECT w(2)");
+    flush(&mut a);
+    read_to_complete(&mut a);
+    pipeline(&mut a, "bad", "SELECT id FROM nope");
+    flush(&mut a);
+    let (kind, _) = read_message(&mut a);
+    assert_eq!(kind, b'E');
+    proceeds(&mut b, 2);
+    sync(&mut a);
+    assert_eq!(read_ready_for_query_status(&mut a), b'I');
 }
