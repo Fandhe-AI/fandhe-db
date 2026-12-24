@@ -1,0 +1,585 @@
+//! 同じ区間（簡易クエリの 1 通・拡張クエリの Sync まで）の後の文が失敗したら、区間内の `SET`／`RESET` が
+//! 区間の開始前へ戻り、自動コミット済みの DDL・一時表は残る契約の固定（SQL-71・TASK-356・WIRE-11・
+//! WIRE-16 のポインタ、Issue #4554）。区間の途中の Tx 制御文をまたぐ形は現状の固定。
+
+use crate::common;
+use crate::temp_db;
+
+use std::collections::BTreeMap;
+use std::net::TcpStream;
+use std::sync::Arc;
+
+use engine::core::EngineCore;
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::mode::SessionState;
+use engine::storage::{Storage, Visibility};
+
+use common::*;
+
+const TENANT: &str = "tenant-a";
+/// 管理ロール `adm` の ID（作成順で 1。表の所有者。`alice` は 2、切替先 `other_r` は 3）。
+const OWNER: u64 = 1;
+/// DDL 権限のある接続でも必ず失敗する読み取り。
+const MISSING_READ: &str = "SELECT id FROM no_such_table LIMIT 1";
+/// 拡張クエリ・簡易クエリのどちらでも実行時に失敗する読み取り（DDL 権限の無い `alice` に権限が無い）。
+const FAILING_READ: &str = "SELECT id FROM public.secret LIMIT 1";
+
+struct Server {
+    s: TcpStream,
+    core: Arc<EngineCore>,
+    _guard: temp_db::CleanupGuard,
+}
+
+fn ctx_of(tenant: &str) -> PolicyContext {
+    PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+fn admin(core: &EngineCore, tenant: &str, sql: &str) {
+    let mut s = SessionState::default();
+    s.bind_role_ids(OWNER, OWNER);
+    s.grant_bootstrap_all_privileges();
+    s.allow_ddl();
+    if let Err(e) = core.execute_sql_in_session(&ctx_of(tenant), &mut s, sql) {
+        panic!("{sql}: {e}");
+    }
+}
+
+fn serve() -> Server {
+    serve_with(false)
+}
+
+/// `ddl` が真なら `alice` に DDL 権限を付ける（オブジェクト権限の拒否は観測できなくなる）。
+fn serve_with(ddl: bool) -> Server {
+    let path = temp_db::unique_db_path("sql4554-set-reverted");
+    let guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
+    let mut op = SessionState::default();
+    op.allow_ddl();
+    for sql in [
+        "CREATE ROLE adm",
+        "CREATE ROLE alice LOGIN NOINHERIT",
+        "CREATE ROLE other_r",
+    ] {
+        core.execute_sql_in_session(&ctx_of(TENANT), &mut op, sql)
+            .expect(sql);
+    }
+    for sql in [
+        "GRANT other_r TO alice",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE secret (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE own (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE p (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT, \
+         CONSTRAINT c_fk FOREIGN KEY (pid) REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, embedding VECTOR(3))",
+        "INSERT INTO t (id) VALUES (1)",
+        "INSERT INTO own (id) VALUES (1)",
+        "INSERT INTO docs (id, embedding) VALUES (1, '[1.0,0.0,0.0]')",
+        "INSERT INTO docs (id, embedding) VALUES (2, '[0.0,1.0,0.0]')",
+        "INSERT INTO docs (id, embedding) VALUES (3, '[0.0,0.0,1.0]')",
+        "GRANT SELECT ON t TO other_r",
+        "GRANT SELECT ON own TO alice",
+        "GRANT INSERT ON own TO alice",
+        "GRANT SELECT ON docs TO alice",
+        "GRANT INSERT ON c TO alice",
+    ] {
+        admin(&core, TENANT, sql);
+    }
+    admin(&core, "tenant-b", "INSERT INTO own (id) VALUES (2)");
+    let users = write_user_store_file(&[("alice", TENANT, "pw-alice")]);
+    let addr = if ddl {
+        spawn_server_with_engine_ddl_users(&users, Arc::clone(&core), &["alice"])
+    } else {
+        spawn_server_with_engine(&users, Arc::clone(&core))
+    };
+    Server {
+        s: authenticate_to_ready_for_query(addr, "alice", "pw-alice"),
+        core,
+        _guard: guard,
+    }
+}
+
+fn fields(body: &[u8]) -> BTreeMap<u8, String> {
+    body.split(|b| *b == 0)
+        .filter_map(|f| f.split_first())
+        .map(|(tag, v)| (*tag, String::from_utf8_lossy(v).into_owned()))
+        .collect()
+}
+
+/// `ReadyForQuery` まで読み、`C:タグ`・`D:先頭セル`・`E:SQLSTATE`・`S:名前=値`・`Z:状態` の列にする。
+fn cycle(s: &mut TcpStream) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let (kind, body) = read_message(s);
+        match kind {
+            b'E' => out.push(format!("E:{}", fields(&body)[&b'C'])),
+            b'C' => out.push(format!(
+                "C:{}",
+                String::from_utf8_lossy(&body).trim_end_matches('\0')
+            )),
+            b'D' => out.push(format!(
+                "D:{}",
+                String::from_utf8_lossy(body.get(6..).unwrap_or_default())
+            )),
+            b'S' => {
+                let mut parts = body.split(|b| *b == 0).map(String::from_utf8_lossy);
+                let name = parts.next().unwrap_or_default();
+                out.push(format!("S:{name}={}", parts.next().unwrap_or_default()));
+            }
+            b'Z' => {
+                out.push(format!("Z:{}", body[0] as char));
+                return out;
+            }
+            b'1' | b'2' | b'T' | b'n' | b'N' => {}
+            other => panic!("unexpected message {}", other as char),
+        }
+    }
+}
+
+fn simple(s: &mut TcpStream, sql: &str) -> Vec<String> {
+    send_simple_query(s, sql);
+    cycle(s)
+}
+
+fn parse_bind_execute(s: &mut TcpStream, sql: &str) {
+    send_length_prefixed_message(s, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(s, b'B', &[0u8; 8]);
+    send_length_prefixed_message(s, b'E', &execute_body("", 0));
+}
+
+fn sync(s: &mut TcpStream) -> Vec<String> {
+    send_length_prefixed_message(s, b'S', b"");
+    cycle(s)
+}
+
+fn extended(s: &mut TcpStream, sqls: &[&str]) -> Vec<String> {
+    for sql in sqls {
+        parse_bind_execute(s, sql);
+    }
+    sync(s)
+}
+
+/// 同じ文の列を、簡易クエリ 1 通または Sync 1 区間として実行する。
+fn run(s: &mut TcpStream, is_extended: bool, sqls: &[&str]) -> Vec<String> {
+    if is_extended {
+        extended(s, sqls)
+    } else {
+        simple(s, &sqls.join("; "))
+    }
+}
+
+fn errored(got: &[String], code: &str) {
+    assert!(got.contains(&format!("E:{code}")), "{code}: {got:?}");
+}
+
+fn succeeded(got: &[String]) {
+    assert!(got.iter().all(|m| !m.starts_with("E:")), "{got:?}");
+}
+
+fn data(got: Vec<String>) -> Vec<String> {
+    got.into_iter().filter(|m| m.starts_with("D:")).collect()
+}
+
+fn show(s: &mut TcpStream, name: &str) -> Vec<String> {
+    data(simple(s, &format!("SHOW {name}")))
+}
+
+/// `SHOW` で観測できる設定（名前・変更する文・`RESET` 系の文）。
+const SHOWN: [(&str, &str, &str); 7] = [
+    (
+        "statement_timeout",
+        "SET statement_timeout = 1111",
+        "RESET statement_timeout",
+    ),
+    (
+        "TimeZone",
+        "SET TIME ZONE 'Asia/Tokyo'",
+        "SET TIME ZONE DEFAULT",
+    ),
+    (
+        "search_path",
+        "SET search_path TO pg_temp",
+        "RESET search_path",
+    ),
+    (
+        "row_security",
+        "SET row_security = off",
+        "RESET row_security",
+    ),
+    (
+        "hnsw.ef_search",
+        "SET hnsw.ef_search = 77",
+        "RESET hnsw.ef_search",
+    ),
+    (
+        "hnsw.iterative_scan",
+        "SET hnsw.iterative_scan = 'relaxed_order'",
+        "RESET hnsw.iterative_scan",
+    ),
+    (
+        "hnsw.max_scan_tuples",
+        "SET hnsw.max_scan_tuples = 123",
+        "RESET hnsw.max_scan_tuples",
+    ),
+];
+
+#[test]
+fn set_and_reset_are_reverted_on_failure_and_kept_on_success() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    for is_extended in [false, true] {
+        for (name, set, reset) in SHOWN {
+            let label = format!("extended={is_extended} {name}");
+            let initial = show(s, name);
+            errored(&run(s, is_extended, &[set, FAILING_READ]), "42501");
+            assert_eq!(show(s, name), initial, "{label}: SET");
+            succeeded(&run(s, is_extended, &[set]));
+            let changed = show(s, name);
+            assert_ne!(changed, initial, "{label}");
+            errored(&run(s, is_extended, &[reset, FAILING_READ]), "42501");
+            assert_eq!(show(s, name), changed, "{label}: RESET");
+            succeeded(&run(s, is_extended, &[reset]));
+            assert_eq!(show(s, name), initial, "{label}: cleanup");
+        }
+    }
+}
+
+#[test]
+fn settings_and_rows_are_reverted_when_the_section_has_a_transaction() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    for (is_extended, id) in [(false, 10), (true, 11)] {
+        let (timeout, ef) = (show(s, "statement_timeout"), show(s, "hnsw.ef_search"));
+        let insert = format!("INSERT INTO own (id) VALUES ({id})");
+        let got = run(
+            s,
+            is_extended,
+            &[
+                "SET statement_timeout = 1111",
+                &insert,
+                "SET hnsw.ef_search = 77",
+                FAILING_READ,
+            ],
+        );
+        errored(&got, "42501");
+        assert_eq!(show(s, "statement_timeout"), timeout, "{is_extended}");
+        assert_eq!(show(s, "hnsw.ef_search"), ef, "{is_extended}");
+        assert_eq!(
+            data(simple(s, "SELECT id FROM own ORDER BY id LIMIT 10")),
+            ["D:1"],
+            "{is_extended}"
+        );
+    }
+}
+
+#[test]
+fn parse_bind_and_commit_failures_revert_settings() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = show(s, "statement_timeout");
+
+    errored(
+        &extended(s, &["SET statement_timeout = 1111", "SELEC 1"]),
+        "42601",
+    );
+    assert_eq!(show(s, "statement_timeout"), initial, "parse");
+
+    parse_bind_execute(s, "SET statement_timeout = 1111");
+    let param = "SELECT id FROM own WHERE id = $1 LIMIT 1";
+    send_length_prefixed_message(s, b'P', &parse_body("", param, 0));
+    send_length_prefixed_message(s, b'B', &[0u8; 8]);
+    errored(&sync(s), "08P01");
+    assert_eq!(show(s, "statement_timeout"), initial, "bind");
+
+    let got = extended(
+        s,
+        &[
+            "SET statement_timeout = 1111",
+            "INSERT INTO c (id, pid) VALUES (1, 99)",
+        ],
+    );
+    assert_eq!(got, ["C:SET", "C:INSERT 0 1", "E:23503", "Z:I"]);
+    assert_eq!(show(s, "statement_timeout"), initial, "deferred commit");
+}
+
+/// 閾値を持つ `precision` では低確信の問い合わせの行数が減ることで `search_mode` を観測する。
+fn knn_rows(s: &mut TcpStream) -> usize {
+    data(simple(
+        s,
+        "SELECT id FROM docs ORDER BY embedding <=> '[1.0,0.0,0.0]' LIMIT 3",
+    ))
+    .len()
+}
+
+/// 既定のアクセスモードが `READ ONLY` なら、明示 Tx の書き込みは `25006`。
+fn default_is_read_only(s: &mut TcpStream) -> bool {
+    succeeded(&simple(s, "BEGIN"));
+    let got = simple(s, "INSERT INTO own (id) VALUES (500)");
+    succeeded(&simple(s, "ROLLBACK"));
+    got.contains(&"E:25006".to_string())
+}
+
+#[test]
+fn search_mode_and_session_characteristics_are_reverted() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    for is_extended in [false, true] {
+        assert_eq!(knn_rows(s), 3);
+        let got = run(
+            s,
+            is_extended,
+            &[
+                "SET search_mode = 'precision'",
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+                FAILING_READ,
+            ],
+        );
+        errored(&got, "42501");
+        assert_eq!(knn_rows(s), 3, "extended={is_extended}");
+        assert!(!default_is_read_only(s), "extended={is_extended}");
+    }
+}
+
+fn can_read_t(s: &mut TcpStream) -> bool {
+    !simple(s, "SELECT id FROM t LIMIT 1").contains(&"E:42501".to_string())
+}
+
+#[test]
+fn set_role_and_reset_role_are_reverted() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    for is_extended in [false, true] {
+        errored(
+            &run(s, is_extended, &["SET ROLE other_r", FAILING_READ]),
+            "42501",
+        );
+        assert!(!can_read_t(s), "extended={is_extended}: SET ROLE");
+
+        succeeded(&run(s, is_extended, &["SET ROLE other_r"]));
+        errored(&run(s, is_extended, &["RESET ROLE", FAILING_READ]), "42501");
+        assert!(can_read_t(s), "extended={is_extended}: RESET ROLE");
+        succeeded(&run(s, is_extended, &["RESET ROLE"]));
+
+        // 弱いロールから始めた区間は、失敗後も弱いまま。
+        assert!(!can_read_t(s), "extended={is_extended}");
+    }
+}
+
+/// 区間の途中で別接続が元のロールの権限を取り消した場合、戻した後に読めるようにはならない。
+#[test]
+fn restored_role_uses_the_current_privileges() {
+    let mut sv = serve();
+    succeeded(&simple(&mut sv.s, "SET ROLE other_r"));
+    parse_bind_execute(&mut sv.s, "RESET ROLE");
+    send_length_prefixed_message(&mut sv.s, b'H', b"");
+    for expected in [b'1', b'2', b'C'] {
+        assert_eq!(read_message(&mut sv.s).0, expected);
+    }
+    admin(&sv.core, TENANT, "REVOKE SELECT ON t FROM other_r");
+    errored(&extended(&mut sv.s, &[FAILING_READ]), "42501");
+    assert!(!can_read_t(&mut sv.s));
+}
+
+#[test]
+fn reverted_row_security_and_search_path_keep_the_tenant_boundary() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    for is_extended in [false, true] {
+        let got = run(
+            s,
+            is_extended,
+            &[
+                "SET row_security = off",
+                "SET search_path TO pg_temp",
+                FAILING_READ,
+            ],
+        );
+        errored(&got, "42501");
+        assert_eq!(show(s, "row_security"), ["D:on"]);
+        assert_eq!(
+            data(simple(s, "SELECT id FROM own ORDER BY id LIMIT 10")),
+            ["D:1"]
+        );
+    }
+}
+
+/// 区間内で変えた `search_path` の下で解析した名前付きの文は、戻した後に古い解決のまま実行しない。
+#[test]
+fn statement_parsed_under_a_reverted_search_path_is_stale() {
+    let mut sv = serve_with(true);
+    for sql in [
+        "CREATE SCHEMA s1",
+        "CREATE TABLE s1.own (id BIGINT PRIMARY KEY)",
+        "INSERT INTO s1.own (id) VALUES (900)",
+    ] {
+        admin(&sv.core, TENANT, sql);
+    }
+    let s = &mut sv.s;
+
+    parse_bind_execute(s, "SET search_path TO s1, public");
+    send_length_prefixed_message(s, b'P', &parse_body("q", "SELECT id FROM own LIMIT 10", 0));
+    parse_bind_execute(s, MISSING_READ);
+    errored(&sync(s), "42P01");
+
+    let mut bind = b"\0q\0".to_vec();
+    bind.extend_from_slice(&[0; 6]);
+    send_length_prefixed_message(s, b'B', &bind);
+    send_length_prefixed_message(s, b'E', &execute_body("", 0));
+    assert_eq!(sync(s), ["E:0A000", "Z:I"]);
+}
+
+#[test]
+fn only_settings_are_reverted_after_autocommitted_statements() {
+    let mut sv = serve_with(true);
+    let s = &mut sv.s;
+    let cases = [
+        (
+            "CREATE TEMP TABLE tmp (id BIGINT)",
+            "SELECT id FROM tmp LIMIT 1",
+        ),
+        (
+            "CREATE TABLE kept (id BIGINT PRIMARY KEY)",
+            "INSERT INTO kept (id) VALUES (1)",
+        ),
+        (
+            "CREATE FUNCTION double_it(v) AS v * 2.0",
+            "DROP FUNCTION double_it",
+        ),
+    ];
+    for (create, probe) in cases {
+        let initial = show(s, "statement_timeout");
+        let got = extended(s, &["SET statement_timeout = 1111", create, MISSING_READ]);
+        errored(&got, "42P01");
+        assert_eq!(show(s, "statement_timeout"), initial, "{create}");
+        succeeded(&simple(s, probe));
+    }
+}
+
+/// 先頭の `DISCARD ALL` は自動コミット済みのため、後の失敗で前のロール・設定へは戻らない。
+#[test]
+fn failure_after_discard_all_does_not_restore_the_previous_role() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = show(s, "statement_timeout");
+    succeeded(&simple(s, "SET ROLE other_r"));
+    succeeded(&simple(s, "SET statement_timeout = 1111"));
+    let got = extended(s, &["DISCARD ALL", "SELECT id FROM t LIMIT 1"]);
+    assert_eq!(got, ["C:DISCARD ALL", "E:42501", "Z:I"]);
+    assert!(!can_read_t(s));
+    assert_eq!(show(s, "statement_timeout"), initial);
+}
+
+#[test]
+fn time_zone_is_reported_only_when_the_section_succeeds() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    for is_extended in [false, true] {
+        let got = run(
+            s,
+            is_extended,
+            &["SET TIME ZONE 'Asia/Tokyo'", FAILING_READ],
+        );
+        assert!(got.iter().all(|m| !m.starts_with("S:")), "{got:?}");
+        let got = run(s, is_extended, &["SET TIME ZONE 'Asia/Tokyo'"]);
+        assert_eq!(got, ["C:SET", "S:TimeZone=Asia/Tokyo", "Z:I"]);
+        succeeded(&run(s, is_extended, &["SET TIME ZONE DEFAULT"]));
+    }
+}
+
+#[test]
+fn revert_does_not_cross_section_boundaries() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    for is_extended in [false, true] {
+        succeeded(&run(s, is_extended, &["SET statement_timeout = 1111"]));
+        let kept = show(s, "statement_timeout");
+        errored(&run(s, is_extended, &[FAILING_READ]), "42501");
+        assert_eq!(show(s, "statement_timeout"), kept);
+        succeeded(&run(s, is_extended, &["SET statement_timeout = 2222"]));
+        assert_ne!(show(s, "statement_timeout"), kept);
+        succeeded(&run(s, is_extended, &["RESET statement_timeout"]));
+    }
+}
+
+/// 区間の途中の Tx 制御文をまたぐ形の現状の固定（PostgreSQL 17 との差は設計記録）。
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
+#[test]
+fn sections_containing_transaction_control_keep_their_current_targets() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let (a, b) = ("SET statement_timeout = 1111", "SET hnsw.ef_search = 77");
+    let initial = (show(s, "statement_timeout"), show(s, "hnsw.ef_search"));
+    let values = |s: &mut TcpStream| (show(s, "statement_timeout"), show(s, "hnsw.ef_search"));
+    succeeded(&simple(s, a));
+    succeeded(&simple(s, b));
+    let changed = values(s);
+    let reset = |s: &mut TcpStream| {
+        succeeded(&simple(s, "RESET statement_timeout"));
+        succeeded(&simple(s, "RESET hnsw.ef_search"));
+    };
+    reset(s);
+
+    // `COMMIT`／`ROLLBACK` より後の `SET` は、後の失敗で戻らない。
+    errored(&extended(s, &[a, "COMMIT", b, FAILING_READ]), "42501");
+    assert_eq!(values(s), changed, "commit");
+    reset(s);
+
+    errored(&extended(s, &[a, "ROLLBACK", b, FAILING_READ]), "42501");
+    assert_eq!(
+        values(s),
+        (initial.0.clone(), changed.1.clone()),
+        "rollback"
+    );
+    reset(s);
+
+    // 前の Sync から続く明示 Tx を終えた区間も同じ。
+    succeeded(&extended(s, &["BEGIN"]));
+    errored(&extended(s, &["COMMIT", b, FAILING_READ]), "42501");
+    assert_eq!(values(s), (initial.0.clone(), changed.1.clone()), "carried");
+    reset(s);
+
+    // 区間内の `BEGIN` は明示 Tx へ昇格し、`ROLLBACK` は `BEGIN` の時点へ戻す。
+    errored(&extended(s, &[a, "BEGIN", FAILING_READ]), "42501");
+    succeeded(&simple(s, "ROLLBACK"));
+    assert_eq!(values(s), (changed.0.clone(), initial.1.clone()), "begin");
+    reset(s);
+
+    // Sync の前に割り込んだ簡易クエリの失敗。
+    parse_bind_execute(s, a);
+    send_length_prefixed_message(s, b'H', b"");
+    for expected in [b'1', b'2', b'C'] {
+        assert_eq!(read_message(s).0, expected);
+    }
+    errored(&simple(s, FAILING_READ), "42501");
+    succeeded(&sync(s));
+    assert_eq!(
+        values(s),
+        (changed.0.clone(), initial.1.clone()),
+        "interrupted"
+    );
+}
+
+/// 明示 Tx の無い区間の `ROLLBACK` は、区間 Tx が始まった後なら Tx 開始時点まで戻す（現状の固定）。
+#[test]
+fn rollback_of_a_started_section_keeps_its_current_target() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = show(s, "statement_timeout");
+    let got = extended(
+        s,
+        &[
+            "SET statement_timeout = 1111",
+            "INSERT INTO own (id) VALUES (20)",
+            "ROLLBACK",
+        ],
+    );
+    succeeded(&got);
+    let after = show(s, "statement_timeout");
+    assert_ne!(after, initial);
+}

@@ -59,6 +59,7 @@ mod sql4335_txn_removed_forms_entries;
 mod sql4338_txn_schema_ddl_followup;
 mod sql4341_txn_temp_after_ddl;
 mod sql4540_commit_outside_txn;
+mod sql4554_set_reverted_on_failure;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;
 mod sql70_raise_notice;
