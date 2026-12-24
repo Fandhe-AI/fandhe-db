@@ -86,6 +86,7 @@ mod wire15_cursor_portal_binding;
 mod wire16_implicit_transaction;
 mod wire16_implicit_txn_ctas;
 mod wire16_multi_statement;
+mod wire16_sync_unconfirmed_state;
 mod wire1798_limit_omitted_streaming;
 mod wire17_copy;
 mod wire17_copy_limits;
