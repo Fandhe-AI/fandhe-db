@@ -347,7 +347,7 @@ fn describe_kind(stream: &mut TcpStream, body: &[u8]) -> u8 {
 fn failed_tx_describe_of_live_row_portal_is_25p02() {
     let returning =
         "INSERT INTO documents (id, embedding, body) VALUES (3, '[0.1,0.2,0.3]', 'row') \
-                     USING OPERATION_ID 'op-4574' RETURNING id";
+                     RETURNING id USING OPERATION_ID 'op-4574'";
     for (sql, suspend) in [(SELECT, false), (SELECT, true), (returning, false)] {
         let (mut s, _g) = connect();
         simple(&mut s, "BEGIN", "BEGIN");
