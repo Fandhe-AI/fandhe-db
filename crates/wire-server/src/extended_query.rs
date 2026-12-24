@@ -3114,7 +3114,7 @@ fn execute_portal<'e, S: WireStream>(
                     engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction,
                 ));
             }
-            if EngineCore::sync_section_starts_with(&parsed) {
+            if EngineCore::sync_section_starts_with(session, &parsed) {
                 // Tx の巻き戻し先は開始の直前の状態にする（開始前に自動コミットされた DDL は残す）。
                 let tx_start = session.clone();
                 match engine.begin_sync_section_transaction(txn, &tx_start, &parsed) {

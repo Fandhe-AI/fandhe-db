@@ -228,6 +228,23 @@ impl EngineCore {
         }
     }
 
+    /// `parsed` が、登録済みの利用者ルーチン（本体が書き込みうる）を呼ぶ `SELECT` か。
+    ///
+    /// [`Self::calls_session_routine`] と違い、採番だけの文と組み込みの `FROM` 関数は偽。
+    pub(super) fn calls_user_routine(session: &SessionState, parsed: &super::ParsedSql) -> bool {
+        use crate::sql::allowlist::Statement;
+        match parsed {
+            super::ParsedSql::Statement(Statement::ConstSelect(v)) => {
+                crate::sql::const_select::calls_user_routine(v, session.udfs())
+            }
+            super::ParsedSql::Statement(Statement::BufferedView(v)) => match &*v.body {
+                Statement::FunctionScan(scan) => session.udfs().get_routine(&scan.name).is_some(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// 評価後射影形ビューの本文が FROM 句の関数呼び出し（[`Statement::FunctionScan`]）か。
     ///
     /// [`Statement::FunctionScan`]: crate::sql::allowlist::Statement::FunctionScan
@@ -378,5 +395,60 @@ impl EngineCore {
         per_row.drain(..skip);
         let merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
         Ok(crate::sql::SqlOutcome::Query(merged))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::recreated_table_identity_tests::{bound, ctx, fx, prepare_read};
+    use super::super::EngineCore;
+
+    /// Sync 区間の開始判定。登録済みルーチンの呼び出しだけが真で、採番・組み込み・未登録名は偽。
+    #[test]
+    fn sync_section_starts_only_with_registered_routine_calls() {
+        let f = fx("routinecall-section-start");
+        f.admin_run("CREATE SEQUENCE q");
+        f.admin_run("CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql AS $$ SELECT x $$");
+        f.admin_run("CREATE FUNCTION s(x int) RETURNS SETOF int LANGUAGE sql AS $$ SELECT x $$");
+        f.admin_run("GRANT SELECT ON ca TO alice");
+        f.admin_run("GRANT USAGE ON SEQUENCE q TO alice");
+
+        let check = |sql: &str, want: bool| {
+            let mut session = bound(f.alice, false);
+            f.core
+                .load_session_udfs(&ctx(), &mut session)
+                .expect("load");
+            let txn = f.core.new_session_transaction();
+            let parsed = prepare_read(&f, &session, &txn, sql).1;
+            assert_eq!(
+                EngineCore::sync_section_starts_with(&session, &parsed),
+                want,
+                "{sql}"
+            );
+        };
+        for sql in [
+            "SELECT w(1)",
+            "SELECT 1 WHERE w(1) = 1",
+            "SELECT * FROM s(1)",
+            "SELECT w(1), nextval('q')",
+        ] {
+            check(sql, true);
+        }
+        for sql in [
+            "SELECT 1",
+            "SELECT abs(-1)",
+            "SELECT nextval('q')",
+            "SELECT nextval('q') FROM ca",
+            "SELECT * FROM generate_series(1, 3)",
+            "SELECT n FROM ca LIMIT 1",
+        ] {
+            check(sql, false);
+        }
+
+        // 組み込みと同名の利用者定義関数は、本体が走るため真。
+        f.admin_run(
+            "CREATE FUNCTION generate_series(lo int, hi int) RETURNS SETOF int LANGUAGE sql AS $$ SELECT 5 $$",
+        );
+        check("SELECT * FROM generate_series(1, 3)", true);
     }
 }

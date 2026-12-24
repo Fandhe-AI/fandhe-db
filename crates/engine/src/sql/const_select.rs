@@ -902,6 +902,11 @@ pub(crate) fn calls_routine(validated: &ValidatedConstSelect, registry: &UdfRegi
     routine || sequence
 }
 
+/// 検証済みの文がセッションのルーチンを呼ぶか。[`calls_routine`] と違い `nextval`／`currval` は数えない。
+pub(crate) fn calls_user_routine(validated: &ValidatedConstSelect, registry: &UdfRegistry) -> bool {
+    detect_calls(validated, registry).0
+}
+
 /// 呼び出しが `nextval`／`currval` だけ（ルーチンを含まない）か（Issue #4211。DDL を積んだ Tx の受理判定用）。
 pub(crate) fn calls_sequence_only(
     validated: &ValidatedConstSelect,
