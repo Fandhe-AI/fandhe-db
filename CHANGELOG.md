@@ -9,7 +9,7 @@
 
 ### Changed
 
-- 拡張クエリの Sync 区間で、書き込みをする利用者定義関数を呼ぶ `SELECT`（`FROM` なし・`WHERE` 内・`FROM` の集合返却）を区間の暗黙 Tx に載せた（Issue #4569・SQL-71・WIRE-11 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)「実装記録（#4569）」）。**挙動の変更**: 後の文の失敗や `ROLLBACK` で関数の書き込みが残らない。呼び出しの後は Sync まで writer を保持し、同じ区間の後続の文は Tx の中の扱いになる。Sync の前に割り込んだ簡易クエリは `0A000` になる。
+- 拡張クエリの Sync 区間で、書き込みをする利用者定義関数を呼ぶ `SELECT`（`FROM` なし・`WHERE` 内・`FROM` の集合返却）を区間の暗黙 Tx に載せた（Issue #4569・SQL-71・WIRE-11 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)「実装記録（#4569）」）。**挙動の変更**: 後の文の失敗や `ROLLBACK` で関数の書き込みが残らない。呼び出しの後は Sync まで writer を保持し、同じ区間の後続の文は Tx の中の扱いになる。Sync の前に割り込んだ簡易クエリは `0A000` になる。組み込みの `generate_series` を `FROM` に置く文は、簡易クエリの自動コミットを含めて writer を待たなくなる。
   BREAKING CHANGE: 公開 API `core::EngineCore::sync_section_starts_with` の引数に `&sql::mode::SessionState` を追加した（呼び出し側は実行に使うセッションを渡す）。
 - 拡張クエリの Sync 区間で後の文が失敗したとき、区間の開始前の `SET`／`RESET` を元に戻すようにした（Sync の前に割り込んだ簡易クエリの失敗も同じ。Issue #4554・SQL-71 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)「実装記録（#4554）」）。自動コミット済みの DDL・関数・一時表は残る。
   BREAKING CHANGE: 失敗した区間で実行した `SET`／`RESET` は残らなくなる。区間 Tx を開始していない区間の `ROLLBACK` が `25P01` で拒否された場合（`SKIP LOCKED` で writer を取れなかった行ロックの文の後など）も、従来残っていた `SET` は戻る。公開 API に `sql::mode::SessionState::restore_settings_from` を追加した。

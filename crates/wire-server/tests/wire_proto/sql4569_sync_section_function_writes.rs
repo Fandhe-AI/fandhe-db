@@ -338,91 +338,174 @@ fn another_tenants_function_is_indistinguishable_from_a_missing_one() {
     assert_eq!(ids(&mut alice), d(&[0]));
 }
 
-/// EXECUTE の無い主体の呼び出しは、区間の先頭でも区間 Tx の中でも `42501` で、区間の書き込みは残らない。
+/// EXECUTE の判定は区間の先頭でも区間 Tx の中でも同じで、あるテナントの `REVOKE` は他テナントの
+/// 同名の関数の呼び出し可否を変えない。拒否された区間の書き込みは残らず、他テナントの行も変わらない。
 #[test]
-fn execute_privilege_is_checked_inside_the_section() {
+fn execute_privilege_is_checked_inside_the_section_per_tenant() {
     let (core, _guard) = new_core("sql4569-execute-privilege");
-    let ctx =
-        PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
-            .expect("valid tenant");
-    let run = |session: &mut SessionState, sql: &str| {
-        if let Err(e) = core.execute_sql_in_session(&ctx, session, sql) {
-            panic!("{sql}: {e}");
+    let ctxs = ["tenant-a", "tenant-b", "tenant-c"].map(|tenant| {
+        PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+            .expect("valid tenant")
+    });
+    let run = |who: usize, session: &mut SessionState, sql: &str| {
+        if let Err(e) = core.execute_sql_in_session(&ctxs[who], session, sql) {
+            panic!("{who}: {sql}: {e}");
         }
     };
-    let mut op = SessionState::default();
-    op.allow_ddl();
-    for sql in ["CREATE ROLE adm", "CREATE ROLE alice LOGIN"] {
-        run(&mut op, sql);
-    }
-    let mut owner = SessionState::default();
-    owner.bind_role_ids(1, 1);
-    owner.grant_bootstrap_all_privileges();
-    owner.allow_ddl();
-    for sql in [
-        "CREATE TABLE log (id INTEGER PRIMARY KEY)",
-        "GRANT SELECT, INSERT ON log TO alice",
-        "CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO log (id) VALUES (x); SELECT x $$",
-        "CREATE FUNCTION s(x int) RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO log (id) VALUES (x); SELECT x $$",
-        "REVOKE EXECUTE ON FUNCTION w FROM PUBLIC",
-        "REVOKE EXECUTE ON FUNCTION s FROM PUBLIC",
-    ] {
-        run(&mut owner, sql);
+    // ロール ID はサーバー全体の連番なので、テナントごとの `adm` は 1・3・5。
+    let owner = |who: usize| {
+        let adm = 2 * who as u64 + 1;
+        let mut owner = SessionState::default();
+        owner.bind_role_ids(adm, adm);
+        owner.grant_bootstrap_all_privileges();
+        owner.allow_ddl();
+        owner
+    };
+    for (who, (name, _, _)) in USERS.iter().enumerate() {
+        let mut op = SessionState::default();
+        op.allow_ddl();
+        run(who, &mut op, "CREATE ROLE adm");
+        run(who, &mut op, &format!("CREATE ROLE {name} LOGIN"));
+        let mut owner = owner(who);
+        // 表のカタログはテナント間で共有する（行と権限はテナントごと）。
+        if who == 0 {
+            run(who, &mut owner, "CREATE TABLE log (id INTEGER PRIMARY KEY)");
+        }
+        for sql in [
+            format!("GRANT SELECT, INSERT ON log TO {name}"),
+            "CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO log (id) VALUES (x); SELECT x $$".to_string(),
+            "CREATE FUNCTION s(x int) RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO log (id) VALUES (x); SELECT x $$".to_string(),
+            "REVOKE EXECUTE ON FUNCTION w FROM PUBLIC".to_string(),
+            "REVOKE EXECUTE ON FUNCTION s FROM PUBLIC".to_string(),
+        ] {
+            run(who, &mut owner, &sql);
+        }
     }
     let users = write_user_store_file(&USERS);
     let addr = spawn_server_with_engine(&users, Arc::clone(&core));
-    let mut s = connect(addr, 0);
-    for sql in [
-        "SELECT w(1)",
-        "SELECT 1 WHERE w(1) = 1",
-        "SELECT * FROM s(1)",
-    ] {
-        assert_eq!(simple(&mut s, sql), ["E:42501", "Z:I"], "{sql}");
-        assert_eq!(extended(&mut s, &[sql]), ["E:42501", "Z:I"], "{sql}");
-        assert_eq!(
-            extended(&mut s, &["INSERT INTO log (id) VALUES (5)", sql]),
-            ["C:INSERT 0 1", "E:42501", "Z:I"],
-            "{sql}"
-        );
-        assert_eq!(ids(&mut s), d(&[]), "{sql}");
+    let mut conns = [connect(addr, 0), connect(addr, 1), connect(addr, 2)];
+    let forms = [
+        "SELECT w({n})",
+        "SELECT 1 WHERE w({n}) = {n}",
+        "SELECT * FROM s({n})",
+    ];
+
+    for s in &mut conns {
+        for form in forms {
+            let sql = call(form, 1);
+            assert_eq!(simple(s, &sql), ["E:42501", "Z:I"], "{sql}");
+            assert_eq!(extended(s, &[&sql]), ["E:42501", "Z:I"], "{sql}");
+            assert_eq!(
+                extended(s, &["INSERT INTO log (id) VALUES (5)", &sql]),
+                ["C:INSERT 0 1", "E:42501", "Z:I"],
+                "{sql}"
+            );
+            assert_eq!(ids(s), d(&[]), "{sql}");
+        }
     }
+
     // 対照: EXECUTE を与えれば同じ主体の区間内の呼び出しが通る。
-    run(&mut owner, "GRANT EXECUTE ON FUNCTION w TO alice");
-    assert_eq!(
-        extended(&mut s, &["INSERT INTO log (id) VALUES (5)", "SELECT w(1)"]),
-        ["C:INSERT 0 1", "D:1", "C:SELECT 1", "Z:I"]
-    );
-    assert_eq!(ids(&mut s), d(&[1, 5]));
+    for (who, (name, _, _)) in USERS.iter().enumerate() {
+        for function in ["w", "s"] {
+            run(
+                who,
+                &mut owner(who),
+                &format!("GRANT EXECUTE ON FUNCTION {function} TO {name}"),
+            );
+        }
+    }
+    let mut want: [Vec<u32>; 3] = Default::default();
+    for (who, s) in conns.iter_mut().enumerate() {
+        assert_eq!(
+            extended(s, &["INSERT INTO log (id) VALUES (5)", "SELECT w(1)"]),
+            ["C:INSERT 0 1", "D:1", "C:SELECT 1", "Z:I"]
+        );
+        want[who] = vec![1, 5];
+    }
+
+    // tenant-b の `REVOKE` は、区間内の tenant-a・tenant-c の呼び出しを変えない。
+    for function in ["w", "s"] {
+        run(
+            1,
+            &mut owner(1),
+            &format!("REVOKE EXECUTE ON FUNCTION {function} FROM bob"),
+        );
+    }
+    for (n, form) in (10u32..).zip(forms) {
+        for who in 0..3 {
+            let sql = call(form, n);
+            let before = format!("INSERT INTO log (id) VALUES ({})", n + 100);
+            let got = extended(&mut conns[who], &[&before, &sql]);
+            if who == 1 {
+                assert_eq!(got, ["C:INSERT 0 1", "E:42501", "Z:I"], "{sql}");
+            } else {
+                let mut expected = vec!["C:INSERT 0 1".to_string()];
+                expected.extend(call_rows(form, n));
+                expected.push("Z:I".to_string());
+                assert_eq!(got, expected, "{who}: {sql}");
+                want[who].extend([n, n + 100]);
+                want[who].sort_unstable();
+            }
+            for (reader, rows) in want.iter().enumerate() {
+                assert_eq!(ids(&mut conns[reader]), d(rows), "after {who}, {reader}");
+            }
+        }
+    }
 }
 
-/// 行セキュリティの書き込み検査は、単独実行（簡易クエリ）と区間内で同じ結果になる。
+/// 行セキュリティの書き込み検査は、テナントごとのポリシーに従い、単独実行（簡易クエリ）と区間内で
+/// 同じ結果になる。他テナントの行は変わらない。
 #[test]
-fn row_security_decides_the_same_inside_the_section() {
-    let (env, mut s) = start();
-    for (sql, tag) in [
-        (
+fn row_security_decides_the_same_inside_the_section_per_tenant() {
+    let (env, alice) = start();
+    let mut conns = [alice, connect(env.addr, 1), connect(env.addr, 2)];
+    let limits = [100u32, 200, 300];
+    for (s, limit) in conns.iter_mut().zip(limits) {
+        // 関数は定義したテナントだけに見える。alice の `w` は `start` が作っている。
+        let create_w = "CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO log (id) VALUES (x); SELECT x $$";
+        if limit != limits[0] {
+            ok(s, create_w, "CREATE FUNCTION");
+        }
+        ok(
+            s,
             "CREATE POLICY p_sel ON log FOR SELECT USING (true)",
             "CREATE POLICY",
-        ),
-        (
-            "CREATE POLICY p_ins ON log FOR INSERT WITH CHECK (id < 100)",
+        );
+        ok(
+            s,
+            &format!("CREATE POLICY p_ins ON log FOR INSERT WITH CHECK (id < {limit})"),
             "CREATE POLICY",
-        ),
-        ("ALTER TABLE log ENABLE ROW LEVEL SECURITY", "ALTER TABLE"),
-    ] {
-        ok(&mut s, sql, tag);
+        );
+        ok(
+            s,
+            "ALTER TABLE log ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE",
+        );
     }
-    let mut other = connect(env.addr, 0);
-    assert_eq!(simple(&mut s, "SELECT w(100)"), ["E:42501", "Z:I"]);
-    assert_eq!(extended(&mut s, &["SELECT w(100)"]), ["E:42501", "Z:I"]);
-    assert_eq!(
-        extended(&mut s, &["SELECT w(1)", "SELECT w(100)"]),
-        ["D:1", "C:SELECT 1", "E:42501", "Z:I"]
-    );
-    assert_eq!(ids(&mut other), d(&[0]));
-    assert_eq!(
-        extended(&mut s, &["SELECT w(1)"]),
-        ["D:1", "C:SELECT 1", "Z:I"]
-    );
-    assert_eq!(ids(&mut other), d(&[0, 1]));
+    let mut want: [Vec<u32>; 3] = [vec![0], vec![], vec![]];
+    for (who, limit) in limits.into_iter().enumerate() {
+        let s = &mut conns[who];
+        let denied = format!("SELECT w({limit})");
+        assert_eq!(simple(s, &denied), ["E:42501", "Z:I"], "{who}");
+        assert_eq!(extended(s, &[&denied]), ["E:42501", "Z:I"], "{who}");
+        assert_eq!(
+            extended(s, &["SELECT w(1)", &denied]),
+            ["D:1", "C:SELECT 1", "E:42501", "Z:I"],
+            "{who}"
+        );
+        // 自テナントの上限の直下は通る（前のテナントが拒否した値を含む）。
+        let (outside, inside) = (limit - 2, limit - 1);
+        assert_eq!(
+            simple(s, &format!("SELECT w({outside})")),
+            [format!("D:{outside}"), "C:SELECT 1".into(), "Z:I".into()]
+        );
+        assert_eq!(
+            extended(s, &[&format!("SELECT w({inside})")]),
+            [format!("D:{inside}"), "C:SELECT 1".into(), "Z:I".into()]
+        );
+        want[who].extend([outside, inside]);
+        for (reader, rows) in want.iter().enumerate() {
+            assert_eq!(ids(&mut conns[reader]), d(rows), "after {who}, {reader}");
+        }
+    }
 }
