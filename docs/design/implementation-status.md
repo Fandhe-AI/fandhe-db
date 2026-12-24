@@ -4636,5 +4636,5 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 対象外:
   - 区間の原子性の外の DDL・`COPY`（#3533）。
   - `SET; BEGIN; <失敗>; ROLLBACK` と `SET; INSERT; ROLLBACK` で `SET` が残る点は対応しない（理由は `wire-extended-query-bind-execute-sync.md`「実装記録（#4554）」）。
-  - `Sync` の前に割り込んだ簡易クエリの `DISCARD ALL` を受理する点（PG17.11 は `25001`）は、受け皿の Issue が未起票。
+  - `Sync` の前に割り込んだ簡易クエリの `DISCARD ALL` を受理する点（PG17.11 は `25001`）は #4575。
 - 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4554）」。
