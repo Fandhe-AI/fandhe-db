@@ -982,7 +982,7 @@ Q2（保持時間・プロセス全体の常駐量の上限）の再判断の材
 | 失敗済みの Tx の Describe(Portal)（Sync を越えた名前付き portal。`FETCH`・普通の `SELECT`） | `25P02`（実測） | `25P02`（#4571。portal は破棄済み） | PG17 と一致 |
 | 失敗済みの Tx の Describe(Portal)（同じ Sync サイクルで生きている、結果列を持つ portal） | `25P02`（実測） | `25P02`（#4574） | PG17 と一致 |
 | 失敗済みの Tx の Describe(Portal)（同じ Sync サイクルで生きている、結果列の無い portal） | `NoData`（実測） | `NoData` | PG17 と一致 |
-| 同じ Sync サイクルの無名 portal の Describe（割り込んだ簡易クエリが実行で失敗） | `NoData`（実測。簡易クエリ自身の無名 portal が残る） | `25P02`（簡易クエリが無名 portal を破棄する） | **差**（実測）。拒否側を維持 |
+| 同じ Sync サイクルの無名 portal の Describe（割り込んだ簡易クエリが実行で失敗） | `NoData`（実測。簡易クエリ自身の無名 portal が残るためと推定） | `25P02`（簡易クエリが無名 portal を破棄する） | **差**（実測）。拒否側を維持 |
 | 同じ Sync サイクルで回復した後の Describe（`ROLLBACK`、または savepoint の後に作った portal での `ROLLBACK TO`） | `34000`（実測） | 列情報 | **差**（実測）。回復後の契約は変えない（#4574） |
 | 失敗済みの Tx の Describe(Portal)（未登録・Close 済みの名前） | `34000`（実測） | `25P02` | **差**（実測）。破棄済みの portal と区別しない（どちらも拒否） |
 | 失敗済みの Tx の Describe(Portal)（Sync を越えた名前付き portal。結果列なし。`INSERT`） | `NoData`（実測） | `25P02`（Sync を越えて破棄済み） | **差**（実測）。fail-closed |
