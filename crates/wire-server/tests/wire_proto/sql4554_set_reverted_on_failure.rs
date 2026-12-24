@@ -78,12 +78,14 @@ fn serve_with(ddl: bool) -> Server {
         "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT, \
          CONSTRAINT c_fk FOREIGN KEY (pid) REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
         "CREATE TABLE docs (id BIGINT PRIMARY KEY, embedding VECTOR(3))",
+        "CREATE TABLE other_only (id BIGINT PRIMARY KEY)",
         "INSERT INTO t (id) VALUES (1)",
         "INSERT INTO own (id) VALUES (1)",
         "INSERT INTO docs (id, embedding) VALUES (1, '[1.0,0.0,0.0]')",
         "INSERT INTO docs (id, embedding) VALUES (2, '[0.0,1.0,0.0]')",
         "INSERT INTO docs (id, embedding) VALUES (3, '[0.0,0.0,1.0]')",
         "GRANT SELECT ON t TO other_r",
+        "GRANT SELECT ON other_only TO other_r",
         "GRANT SELECT ON own TO alice",
         "GRANT INSERT ON own TO alice",
         "GRANT SELECT ON docs TO alice",
@@ -384,6 +386,8 @@ fn restored_role_uses_the_current_privileges() {
     admin(&sv.core, TENANT, "REVOKE SELECT ON t FROM other_r");
     errored(&extended(&mut sv.s, &[FAILING_READ]), "42501");
     assert!(!can_read_t(&mut sv.s));
+    // ロール自体は区間の開始時点（`other_r`）へ戻っている。
+    succeeded(&simple(&mut sv.s, "SELECT id FROM other_only LIMIT 1"));
 }
 
 #[test]
@@ -460,6 +464,25 @@ fn only_settings_are_reverted_after_autocommitted_statements() {
         assert_eq!(show(s, "statement_timeout"), initial, "{create}");
         succeeded(&simple(s, probe));
     }
+}
+
+/// 取り消せない効果があって拒否された `ROLLBACK` も失敗した区間で、設定は区間の開始前へ戻る。
+#[test]
+fn rejected_rollback_fails_the_section_and_reverts_settings() {
+    let mut sv = serve_with(true);
+    let s = &mut sv.s;
+    let initial = show(s, "statement_timeout");
+    let got = extended(
+        s,
+        &[
+            "SET statement_timeout = 1111",
+            "CREATE TABLE kept (id BIGINT PRIMARY KEY)",
+            "ROLLBACK",
+        ],
+    );
+    assert_eq!(got, ["C:SET", "C:CREATE TABLE", "E:25P01", "Z:I"]);
+    assert_eq!(show(s, "statement_timeout"), initial);
+    succeeded(&simple(s, "INSERT INTO kept (id) VALUES (1)"));
 }
 
 /// 先頭の `DISCARD ALL` は自動コミット済みのため、後の失敗で前のロール・設定へは戻らない。

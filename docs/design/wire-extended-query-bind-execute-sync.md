@@ -413,7 +413,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | 項目 | 内容 |
 | ---- | ---- |
 | engine | `ActiveTxn` に範囲 `ImplicitScope { Message, SyncSection }` を追加。`begin_sync_section`（`EngineCore::begin_sync_section_transaction`）は区間の最初の Execute 時点の写しを `session_at_begin` に持つ。`SyncSection` だけが `COMMIT`（確定）・`ROLLBACK`（区間開始時点へ戻す）・`BEGIN`（writer を保持したまま明示 Tx へ昇格）を受理する。`Message` の範囲は従来どおり `XX000` |
-| 期限切れの印 | `release_if_expired` が暗黙 Tx を破棄したとき engine の `implicit_expired` を立て、`take_implicit_expired` が 1 回だけ真を返す。区間の印本体は wire の `ExtendedQueryState::section`（`tx_started`） |
+| 期限切れの印 | `release_if_expired` が暗黙 Tx を破棄したとき engine の `implicit_expired` を立て、`take_implicit_expired` が 1 回だけ真を返す。区間の印本体は wire の `ExtendedQueryState::section`（`tx_start`） |
 | 開始点 | `EngineCore::sync_section_starts_with`。DML・行ロック句つき `SELECT` だけが区間 Tx を開始する。`SKIP LOCKED` で writer を取れなければ Tx を作らず単独の自動コミット（空結果の契約） |
 | Sync | `handle_sync` は `ResponseBoundaryGuard` と `execute_with_emergency_registration` の内側で `commit_implicit` を 1 回行い、`await_sync_commit` の後に portal を整理して `ReadyForQuery` を書く（状態バイトは commit の後） |
 | 失敗 | `ignore_till_sync` を立てた失敗は区間 Tx を abort し、セッションを区間開始時点へ戻す（戻し方は「実装記録（#4554）」）。Tx が報告なしに失われた場合は次の要求で `54000`（期限切れ）または `XX000` を返し、同期回復へ入る |
@@ -590,9 +590,12 @@ SQL-69・ERR-6・WIRE-11・WIRE-19 ポインタ、TASK-355）。従来の `25P01
 
 - `Sync` の前に割り込んだ簡易クエリが失敗した場合、先行する `SET` は残る。ハーネスは溜まった拡張命令に `Sync` を
   足すため照合していない。
+
+### 制御文の形で変わった挙動
+
 - `SKIP LOCKED` で writer を取れなかった文の後の Tx の外の `ROLLBACK` は、区間の開始時点へ戻す
   （従来はその文の時点まで）。
-- Tx を開始していない区間の `ROLLBACK` が `25P01` で失敗した場合も、失敗した区間として `SET` を戻す。
+- Tx を開始していない区間の `ROLLBACK` が `25P01` で拒否された場合も、失敗した区間として `SET` を戻す。
 
 ## スコープ外・申し送り
 
