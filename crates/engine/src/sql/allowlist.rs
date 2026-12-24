@@ -44132,8 +44132,8 @@ mod tests {
 
     /// 受理していない文脈（WITH 主クエリ・主クエリの JOIN・FROM なしの `ORDER BY`・式キー）の
     /// DISTINCT ON は拒否のまま（fail-closed）。
-    // これらの文脈での受理は #4358 の範囲
-    // tracked: #4358
+    // これらの文脈での受理は #4586 の範囲
+    // tracked: #4586
     #[test]
     fn distinct_on_remaining_contexts_stay_rejected() {
         let lookup = catalog_with(&["documents", "other"]);
@@ -44148,7 +44148,7 @@ mod tests {
     }
 
     /// 集合演算の定数枝と FROM なしの集計項目・`HAVING` の DISTINCT ON（最大 1 行で恒等）。
-    // tracked: #4358
+    // tracked: #4586
     #[test]
     fn distinct_on_const_branch_and_from_less_aggregates_are_accepted() {
         let lookup = catalog_with(&["documents", "other"]);

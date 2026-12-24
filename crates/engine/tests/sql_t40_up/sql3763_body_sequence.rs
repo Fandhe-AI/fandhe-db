@@ -223,7 +223,7 @@ fn non_integer_variable_setval_is_undefined_and_consumes_nothing() {
 }
 
 /// NULL 変数・式引数の `setval` は閉じたままで、状態を変えない（PG17 は受理する未実装の形）。
-// tracked: #4363
+// tracked: #4587
 #[test]
 fn null_and_expression_setval_stay_rejected_and_consume_nothing() {
     let (core, _g) = new_core("sql3763-setval-closed");

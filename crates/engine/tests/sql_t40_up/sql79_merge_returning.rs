@@ -673,7 +673,7 @@ fn source_columns_are_usable_in_expressions() {
 }
 
 // 写像できない型（VECTOR 列）の元の列を式で参照する形は `0A000`。行・台帳を残さない。
-// tracked: #4362
+// tracked: #4588
 #[test]
 fn vector_source_column_in_an_expression_is_rejected() {
     let (core, _g) = new_core("sql79r-srcvec");
