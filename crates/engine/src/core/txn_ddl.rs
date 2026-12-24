@@ -80,6 +80,8 @@ fn is_session_variable_statement(stmt: &Statement) -> bool {
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
             | Statement::ShowHnswScanSetting(_)
+            | Statement::ResetAll
+            | Statement::DeallocateAll
     )
 }
 
@@ -1312,7 +1314,9 @@ pub(super) fn check_post_ddl_statement(
             | Statement::SetHnswEfSearch { .. }
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
-            | Statement::ShowHnswScanSetting(_) => true,
+            | Statement::ShowHnswScanSetting(_)
+            | Statement::ResetAll
+            | Statement::DeallocateAll => true,
             read if post_ddl_top_level_read_allowed(session, read) => !removed,
             _ => false,
         },

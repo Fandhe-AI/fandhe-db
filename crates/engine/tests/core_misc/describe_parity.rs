@@ -63,6 +63,8 @@ fn assert_describe_matches_execute(core: &EngineCore, ctx: &PolicyContext, sql: 
         SqlOutcome::SetSearchMode(_)
         | SqlOutcome::SetTimeZone
         | SqlOutcome::DiscardAll
+        | SqlOutcome::ResetAll
+        | SqlOutcome::DeallocateAll
         | SqlOutcome::SetSearchPath { .. }
         | SqlOutcome::SetRowSecurity { .. }
         | SqlOutcome::SetStatementTimeout { .. }

@@ -1212,6 +1212,13 @@ pub(crate) fn map_outcome(outcome: SqlOutcome) -> OutcomeResponse {
         SqlOutcome::DiscardAll => OutcomeResponse::Command {
             tag: "DISCARD ALL".to_string(),
         },
+        // Issue #4575: `RESET ALL`・`DEALLOCATE ALL` は PG17 と同じタグ。
+        SqlOutcome::ResetAll => OutcomeResponse::Command {
+            tag: "RESET".to_string(),
+        },
+        SqlOutcome::DeallocateAll => OutcomeResponse::Command {
+            tag: "DEALLOCATE ALL".to_string(),
+        },
         // SQL-68（Issue #2228）: `DO` ブロックも件数を持たない固定タグ。
         SqlOutcome::Do => OutcomeResponse::Command {
             tag: "DO".to_string(),

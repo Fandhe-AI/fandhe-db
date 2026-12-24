@@ -161,9 +161,11 @@ fn invalid_values_fail_closed_without_changing_the_value() {
     assert_eq!(code(&core, &mut s, "SET search_path TO"), "42601");
     assert_eq!(code(&core, &mut s, "SET search_path TO a,"), "42601");
     assert_eq!(code(&core, &mut s, "SET search_path TO 1"), "42601");
-    assert_eq!(code(&core, &mut s, "RESET ALL"), "42601");
     assert_eq!(code(&core, &mut s, "SET other_var = 1"), "42601");
     assert_eq!(show(&core, &mut s), "keep");
+    // `RESET ALL` は `search_path` も既定へ戻す（Issue #4575）。
+    ok(&core, &mut s, "RESET ALL");
+    assert_eq!(show(&core, &mut s), "\"$user\", public");
 }
 
 #[test]

@@ -279,7 +279,7 @@ fn row_apis_follow_mode_without_operation_id() {
 }
 
 /// SQL・セッション操作からモードを切り替える試行。いずれも拒否され、モードは変わらない。
-const SWITCH_ATTEMPTS: [&str; 10] = [
+const SWITCH_ATTEMPTS: [&str; 9] = [
     "SET require_operation_id = off",
     "SET require_operation_id = on",
     "SET require_operation_id TO true",
@@ -288,7 +288,6 @@ const SWITCH_ATTEMPTS: [&str; 10] = [
     "SET fandhe.require_operation_id = 'off'",
     "SET SESSION require_operation_id = off",
     "RESET require_operation_id",
-    "RESET ALL",
     "ALTER SYSTEM SET require_operation_id = on",
 ];
 
@@ -327,6 +326,35 @@ fn mode_cannot_be_switched_from_sql_in_either_direction() {
                         "{label}: after {attempt}, required must still reject"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// `RESET ALL` は受理されるが（Issue #4575）、台帳のモードはセッション設定ではないため変わらない。
+#[test]
+fn reset_all_succeeds_without_changing_the_ledger_mode() {
+    for (label, mode) in MODES {
+        let (core, _g) = new_core(&format!("mx-resetall-{label}"), mode);
+        let mut session = SessionState::default();
+        run(&core, &mut session, "RESET ALL")
+            .map(|_| ())
+            .expect("RESET ALL");
+        for (next_id, fresh) in [(101, false), (102, true)] {
+            let sql = format!("INSERT INTO docs (id, n, u) VALUES ({next_id}, 1, 'a')");
+            let r = if fresh {
+                run(&core, &mut SessionState::default(), &sql)
+            } else {
+                run(&core, &mut session, &sql)
+            };
+            if mode.is_none() {
+                r.unwrap_or_else(|e| panic!("{label}: default must still accept: {e:?}"));
+            } else {
+                assert_eq!(
+                    r.map(|_| ()).unwrap_err().wire_code(),
+                    "23502",
+                    "{label}: required must still reject"
+                );
             }
         }
     }

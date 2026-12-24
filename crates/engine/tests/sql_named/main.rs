@@ -126,6 +126,7 @@ mod sql_precision_mode;
 mod sql_predicate_dml_exec;
 mod sql_predicate_dml_session_public_api;
 mod sql_reg_types;
+mod sql_reset_deallocate_all;
 mod sql_returning;
 mod sql_scan;
 mod sql_scan_gin_index;

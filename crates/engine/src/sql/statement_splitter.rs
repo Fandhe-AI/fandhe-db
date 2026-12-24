@@ -442,6 +442,16 @@ fn classify_tokens(tokens: &[Token]) -> StatementEffect {
         {
             StatementEffect::SessionLocal
         }
+        // Issue #4575: `RESET ALL`・`DEALLOCATE ALL` はセッション内の状態だけを変える。他の形は下の既定へ落とす。
+        Token::Ident(_) if crate::sql::allowlist::is_reset_all_statement(tokens) => {
+            StatementEffect::SessionLocal
+        }
+        Token::Ident(_)
+            if crate::sql::allowlist::is_deallocate_statement(tokens)
+                && crate::sql::allowlist::validate_deallocate_tokens(tokens).is_ok() =>
+        {
+            StatementEffect::SessionLocal
+        }
         Token::Ident(name) if name.eq_ignore_ascii_case("BEGIN") => {
             StatementEffect::TransactionControl(crate::sql::transaction::TxnControl::Begin)
         }
