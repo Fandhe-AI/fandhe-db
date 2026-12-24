@@ -2,6 +2,7 @@
 //! 一致すること（WIRE-16・WIRE-11・ERR-5・RECOVER-15・Issue #4570）。
 //! OID の予約が済んでいると再現しないため、試験ごとに新しい world を使う。
 
+use crate::common;
 use crate::with_hold_world::{world, Conn, Options, Reply, World};
 
 fn unconfirmed(label: &str, ddl: bool) -> World {
@@ -122,6 +123,57 @@ fn extended_query_insert_reports_only_at_sync() {
     let executed = a.execute("s", 0);
     assert_eq!(executed.kinds, b"C", "{:?}", executed.errors);
     assert_may_be_committed(&a.sync());
+    assert_eq!(count(&w, 0, 601), 1);
+    a.assert_no_foreign_private();
+}
+
+#[test]
+fn extended_query_read_then_insert_reports_at_sync() {
+    let w = unconfirmed("wire16-unconfirmed-extended-read", false);
+    let mut a = Conn::open(&w, 0);
+    a.parse_bind("r", SELECT_ONE);
+    a.parse_bind("s", &insert(601, "a"));
+    let read = a.execute("r", 0);
+    assert_eq!(read.kinds, b"DC", "{:?}", read.errors);
+    let executed = a.execute("s", 0);
+    assert_eq!(executed.kinds, b"C", "{:?}", executed.errors);
+    assert_may_be_committed(&a.sync());
+    assert_eq!(count(&w, 0, 601), 1);
+    a.assert_no_foreign_private();
+}
+
+#[test]
+fn extended_query_failing_first_execute_keeps_its_own_error() {
+    let w = unconfirmed("wire16-unconfirmed-extended-dup", false);
+    let mut a = Conn::open(&w, 0);
+    a.parse_bind("dup", &insert(2, "dup"));
+    a.parse_bind("next", &insert(601, "a"));
+    let failed = a.execute("dup", 0);
+    assert_eq!(failed.sqlstate(), Some("23505"), "{:?}", failed.errors);
+    assert_eq!(failed.errors.len(), 1, "{:?}", failed.errors);
+    assert_eq!(failed.field(b'D'), None);
+    // エラー後の Execute は Sync まで読み捨てられる。
+    a.send(b'E', &common::execute_body("next", 0));
+    let synced = a.sync();
+    assert_eq!(synced.kinds, b"Z", "{:?}", synced.errors);
+    assert_eq!(synced.status, Some(b'I'));
+    assert_eq!(count(&w, 0, 2), 1);
+    assert_eq!(count(&w, 0, 601), 0);
+    a.assert_no_foreign_private();
+}
+
+#[test]
+fn extended_query_in_explicit_tx_reports_at_commit() {
+    let w = unconfirmed("wire16-unconfirmed-extended-commit", false);
+    let mut a = Conn::open(&w, 0);
+    a.ok("BEGIN");
+    a.parse_bind("s", &insert(601, "a"));
+    let executed = a.execute("s", 0);
+    assert_eq!(executed.kinds, b"C", "{:?}", executed.errors);
+    let synced = a.sync();
+    assert_eq!(synced.kinds, b"Z", "{:?}", synced.errors);
+    assert_eq!(synced.status, Some(b'T'));
+    assert_may_be_committed(&a.query("COMMIT"));
     assert_eq!(count(&w, 0, 601), 1);
     a.assert_no_foreign_private();
 }
