@@ -239,6 +239,8 @@ wire-server の `replication_opt`・`replication`・`replica`・`sync_commit_wai
   `max` で記録するだけで、待たない。待機は書き込みゲートの permit を解放した後（engine から戻った後）に、wire 層の 4 か所の応答境界
   （簡易クエリ・拡張クエリの Execute・COPY・HTTP）が、応答を 1 バイトも書く前に `await_sync_commit` で行う。
   既定（非同期）の経路で増える処理は Cell の書き込み 1 回と読み取り 1 回だけ
+- 利用者の書き込みを確定しない内部の commit（`commit_cleanup` 系。OID の予約・下限の運搬・matview の掃除）は LSN を記録せず、
+  待機の対象にしない（#4570。判断は `wire-multi-statement.md`「実装記録（#4570）」）
 - 順序は「redb commit → commit 記録 → permit 解放 → 同期の待機 → 応答」。台帳（`operation_id`）の行はデータと同じ commit・同じ変更ログの
   レコードで複製されるため、確認はデータと台帳の両方を覆う。上限超過で拒否した後に同じ `operation_id` で再送しても、
   プライマリでは一意制約違反（`23505`）になり二重実行にならない

@@ -313,17 +313,11 @@ fn implicit_tx_may_be_committed_closes_only_the_cursor_of_the_final_statement() 
     let other = bystander(&w);
     let mut a = Conn::open(&w, 0);
     carry(&mut a, &["c", "d", "e"]);
-    // 書き込みを含む暗黙 Tx の開始は OID の予約を commit することがある。確認が届くうちに済ませ、
-    // 失敗させる対象を最後の文の commit だけにする。
-    a.ok(&format!(
-        "{}; SELECT id FROM docs WHERE id = 1 LIMIT 1",
-        insert_doc(599)
-    ));
     w.standby = None;
     assert_only_final_fetch_cursor_closed(&mut a, &insert_doc(601), "XX000");
     assert_eq!(doc_count(&w, 601), 1, "commit is durable on the primary");
     redeclare_reads_from_start(&mut a);
-    assert_rest(&mut a, "c", 1, &["599", "601"]);
+    assert_rest(&mut a, "c", 1, &["601"]);
     assert_rest(&mut a, "d", 2, &[]);
     assert_rest(&mut a, "e", 1, &[]);
     finish(a, other);

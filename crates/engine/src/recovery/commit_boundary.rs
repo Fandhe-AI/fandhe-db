@@ -52,6 +52,7 @@ thread_local! {
 }
 
 /// 変更ログ有効の commit が成功した LSN（= 世代 `g_c`）を同期待機の対象として記録する。
+/// 内部の commit（[`commit_cleanup`] 系）は記録しない。
 /// 複数回 commit する 1 文（分割 DML 等）では最大値が残る。呼び出しは commit 成功後のみ。
 pub(crate) fn record_pending_sync_lsn(lsn: u64) {
     PENDING_SYNC_LSN.with(|c| c.set(c.get().max(lsn)));
@@ -293,7 +294,23 @@ pub(crate) fn commit_and_finish<T>(
     value: T,
     post_commit: impl FnOnce(&T) -> PostCommitResult,
 ) -> StorageResult<(T, PostCommitResult)> {
-    commit_and_finish_parts(write_txn.split_for_commit(), value, post_commit, |_| {})
+    commit_and_finish_parts(
+        write_txn.split_for_commit(),
+        value,
+        post_commit,
+        |_| {},
+        SyncWaitTarget::UserCommit,
+    )
+}
+
+/// commit の LSN を同期レプリケーションの確認待ち（[`record_pending_sync_lsn`]）の対象にするか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncWaitTarget {
+    /// 利用者の書き込み。応答前に確認を待つ。
+    UserCommit,
+    /// 利用者の書き込みを確定しない内部の commit（[`commit_cleanup`] 系）。待たない。
+    /// これに依存する利用者の commit はより大きい LSN を持ち、その確認待ちが覆う。
+    Internal,
 }
 
 /// [`commit_and_finish`] の本体。`split_for_commit` 済みの部品を受け取る（掃除ジョブの
@@ -303,6 +320,7 @@ fn commit_and_finish_parts<T>(
     value: T,
     post_commit: impl FnOnce(&T) -> PostCommitResult,
     on_prepared_generation: impl FnOnce(u64),
+    wait_target: SyncWaitTarget,
 ) -> StorageResult<(T, PostCommitResult)> {
     // 書き込みゲートの permit（`storage::GatedWriteTxn`）は commit 完了まで保持する
     // （SQL-31・TASK-221。`_` で受けると即座に解放されるため名前付き束縛にする）。
@@ -342,7 +360,7 @@ fn commit_and_finish_parts<T>(
                     s.finish(g_c, record);
                 }
                 // 変更ログ有効の commit だけがレプリカへ流れるため、その LSN だけを同期待機の対象にする。
-                if capture.is_some() {
+                if capture.is_some() && wait_target == SyncWaitTarget::UserCommit {
                     record_pending_sync_lsn(g_c);
                 }
             }
@@ -437,6 +455,7 @@ pub(crate) fn commit(write_txn: impl storage::CommitTxn) -> StorageResult<()> {
 /// [`storage::Storage::note_cache_neutral_generation`] へ登録し、キャッシュの有効性を判断する世代
 /// （[`storage::Storage::cache_generation`]）を進めない。消すのは読み手が到達しない旧世代だけなので、無関係なテナントの
 /// prefilter 等のキャッシュを失効させない（非観測の契約）。
+/// 利用者の書き込みを確定しないため、同期レプリケーションの確認待ちの対象にはしない。
 pub(crate) fn commit_cleanup(
     storage: &storage::Storage,
     write_txn: impl storage::CommitTxn,
@@ -465,6 +484,7 @@ pub(crate) fn commit_cleanup_then(
                 PostCommitResult::Ok
             },
             |g_c| storage.note_cache_neutral_generation(g_c),
+            SyncWaitTarget::Internal,
         )
         .map(|((), _)| ());
     }
@@ -584,6 +604,32 @@ mod tests {
         put_one(&storage, 3);
         let max = take_pending_sync_lsn().expect("recorded");
         assert!(max > first);
+    }
+
+    #[test]
+    fn oid_reservation_commit_is_not_a_sync_wait_target() {
+        use crate::catalog::oid_alloc::ensure_oid_headroom;
+        let _ = take_pending_sync_lsn();
+        let path = unique_db_path("commit-boundary-sync-lsn-internal");
+        let _cleanup = CleanupGuard(path.clone());
+        let mut storage = Storage::open(&path).expect("open");
+        storage.enable_change_log().expect("enable");
+
+        ensure_oid_headroom(&storage, "tenant-a", 1).expect("headroom");
+        assert_eq!(take_pending_sync_lsn(), None, "internal commit");
+
+        // 予約より前の利用者の LSN は残る。
+        put_one(&storage, 1);
+        let before = take_pending_sync_lsn().expect("recorded");
+        record_pending_sync_lsn(before);
+        ensure_oid_headroom(&storage, "tenant-b", 1).expect("headroom");
+        assert_eq!(take_pending_sync_lsn(), Some(before));
+
+        // 予約の後の利用者の commit の LSN は大きく、その確認待ちが予約も覆う。
+        ensure_oid_headroom(&storage, "tenant-c", 1).expect("headroom");
+        let reserved = storage.current_generation().expect("generation");
+        put_one(&storage, 2);
+        assert!(take_pending_sync_lsn().expect("recorded") > reserved);
     }
 
     // --- ガードの正常系: disarm 済みなら drop しても abort しない ---
