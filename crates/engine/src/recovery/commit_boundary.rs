@@ -586,6 +586,32 @@ mod tests {
         assert!(max > first);
     }
 
+    #[test]
+    fn oid_reservation_commit_is_not_a_sync_wait_target() {
+        use crate::catalog::oid_alloc::ensure_oid_headroom;
+        let _ = take_pending_sync_lsn();
+        let path = unique_db_path("commit-boundary-sync-lsn-internal");
+        let _cleanup = CleanupGuard(path.clone());
+        let mut storage = Storage::open(&path).expect("open");
+        storage.enable_change_log().expect("enable");
+
+        ensure_oid_headroom(&storage, "tenant-a", 1).expect("headroom");
+        assert_eq!(take_pending_sync_lsn(), None, "internal commit");
+
+        // 予約より前の利用者の LSN は残る。
+        put_one(&storage, 1);
+        let before = take_pending_sync_lsn().expect("recorded");
+        record_pending_sync_lsn(before);
+        ensure_oid_headroom(&storage, "tenant-b", 1).expect("headroom");
+        assert_eq!(take_pending_sync_lsn(), Some(before));
+
+        // 予約の後の利用者の commit の LSN は大きく、その確認待ちが予約も覆う。
+        ensure_oid_headroom(&storage, "tenant-c", 1).expect("headroom");
+        let reserved = storage.current_generation().expect("generation");
+        put_one(&storage, 2);
+        assert!(take_pending_sync_lsn().expect("recorded") > reserved);
+    }
+
     // --- ガードの正常系: disarm 済みなら drop しても abort しない ---
     // （abort すればテストプロセスごと落ちるため、「abort しなかった」ことは
     // このテスト自身が最後まで完走することで示される）
