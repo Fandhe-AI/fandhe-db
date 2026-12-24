@@ -444,7 +444,7 @@ fn rollback_followed_by_write_runs_and_write_before_commit_is_still_rejected() {
 
 /// 最後でない `COMMIT` を含む複数文は、Tx の外でも全体を拒否し、1 文も実行しない（1 メッセージの commit は
 /// 高々 1 回）。割り込んだ区間があっても同じ。
-// intentional: docs/design/wire-multi-statement.md
+// tracked: #3534
 #[test]
 fn non_final_commit_in_multi_statement_is_rejected_without_effect() {
     let (mut s, _addr, _g) = connect();
