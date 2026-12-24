@@ -214,6 +214,16 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
             }
             // Issue #4540: Sync の前に割り込んだ `ROLLBACK` は、拡張クエリの区間と同じ判定にする。
             if let Some(carried) = &carried {
+                // Issue #4575: 先行 Execute のある区間へ割り込んだ `DISCARD ALL` は PG17 と同じく `25001`。
+                if txn.status() == engine::sql::transaction::TransactionStatus::Idle
+                    && engine::sql::statement_splitter::is_discard_all_statement(sql)
+                {
+                    let e = engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction;
+                    respond_error(stream, e.error_class(), &e.client_message())?;
+                    revert_carried_settings(session, Some(carried));
+                    finish_failed(stream, session, txn)?;
+                    return Ok(LoopSignal::Continue);
+                }
                 if txn.status() == engine::sql::transaction::TransactionStatus::Idle
                     && engine::sql::transaction::is_plain_rollback_statement(sql)
                 {
@@ -237,8 +247,6 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                 Finish::ReadyForQuery,
             )?;
             if status != StatementStatus::Completed {
-                // `DISCARD ALL` は永続側へ commit せず（同期確認の待ちが無い）、成功後はここへ来ない。来るようにする
-                // 変更は、初期化前のロール・設定へ戻さない判定を併せて入れること。
                 revert_carried_settings(session, carried.as_ref());
                 finish_failed(stream, session, txn)?;
             }

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::wire_stream::WireStream;
-use engine::error_format::ErrorClass;
+use engine::error_format::{ClassifiedError, ErrorClass};
 
 use crate::auth::{self, base64_std, scram, AuthMethod, UserStore};
 use crate::framing::{self, FrameError};
@@ -758,14 +758,20 @@ fn post_auth_loop<'e, S: WireStream>(
                 match (engine, txn.as_mut()) {
                     (Some(engine), Some(txn)) => {
                         // Sync 区間 Tx が生きている間の簡易クエリは受理しない（fail-closed）。区間全体を
-                        // rollback し、`0A000` と `ReadyForQuery('I')` を返す。
+                        // rollback し、`0A000`（`DISCARD ALL` は PG17 と同じ `25001`）と
+                        // `ReadyForQuery('I')` を返す。
                         if txn.is_sync_section_active() {
                             extended.rollback_section(session, txn);
-                            write_error_response(
-                                stream,
-                                ErrorClass::FeatureNotSupported,
-                                "simple query is not supported inside an implicit transaction section",
-                            )?;
+                            if engine::sql::statement_splitter::is_discard_all_statement(text) {
+                                let e = engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction;
+                                write_error_response(stream, e.error_class(), &e.client_message())?;
+                            } else {
+                                write_error_response(
+                                    stream,
+                                    ErrorClass::FeatureNotSupported,
+                                    "simple query is not supported inside an implicit transaction section",
+                                )?;
+                            }
                             write_ready_for_query_synced_io(stream, session, txn)?;
                             stream.flush()?;
                             continue;

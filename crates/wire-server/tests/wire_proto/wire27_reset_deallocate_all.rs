@@ -291,6 +291,124 @@ fn both_work_with_a_temp_table_and_a_changed_search_path() {
     }
 }
 
+/// Sync せずに拡張命令を送り、Flush で応答を受け取る（直後の簡易クエリが区間へ割り込む）。
+fn execute_without_sync(s: &mut TcpStream, sqls: &[&str]) {
+    for sql in sqls {
+        parse(s, "", sql);
+        bind(s, "", "");
+        execute(s, "");
+    }
+    send_length_prefixed_message(s, b'H', b"");
+    for sql in sqls {
+        loop {
+            let mut head = [0u8; 5];
+            s.read_exact(&mut head).expect("read head");
+            let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            let mut body = vec![0u8; len.saturating_sub(4)];
+            s.read_exact(&mut body).expect("read body");
+            assert_ne!(head[0], b'E', "{sql}: {body:?}");
+            if matches!(head[0], b'C' | b'I' | b's') {
+                break;
+            }
+        }
+    }
+}
+
+const INSERT: &str = "INSERT INTO documents (id, body) VALUES (50, 'x') USING OPERATION_ID 'i50'";
+
+#[test]
+fn interrupting_discard_all_follows_the_prior_executes() {
+    let (mut s, _g) = connect("wire27-interrupt-discard");
+    // 先行 Execute が無い・区間が終わっている・直前の簡易クエリが引き継ぎ済みなら成功する。
+    parse(&mut s, "", "SELECT id FROM documents");
+    bind(&mut s, "", "");
+    ok(&mut s, "DISCARD ALL");
+    sync(&mut s);
+    for sqls in [
+        &["BEGIN", "COMMIT"][..],
+        &["SELECT id FROM documents", "COMMIT"],
+        &["DISCARD ALL"],
+    ] {
+        execute_without_sync(&mut s, sqls);
+        ok(&mut s, "DISCARD ALL");
+        sync(&mut s);
+    }
+    ok(&mut s, "BEGIN");
+    execute_without_sync(&mut s, &["COMMIT"]);
+    ok(&mut s, "DISCARD ALL");
+    sync(&mut s);
+    execute_without_sync(&mut s, &["SELECT id FROM documents"]);
+    ok(&mut s, "SELECT id FROM documents");
+    ok(&mut s, "DISCARD ALL");
+    sync(&mut s);
+    // 先行 Execute があれば 25001。
+    for (sqls, sql) in [
+        (&["SELECT id FROM documents"][..], "DISCARD ALL"),
+        (
+            &["BEGIN", "COMMIT", "SELECT id FROM documents"],
+            "DISCARD ALL",
+        ),
+        (&["SELECT id FROM documents"], "SELECT 1; DISCARD ALL"),
+    ] {
+        execute_without_sync(&mut s, sqls);
+        errored(&simple(&mut s, sql), "25001");
+        sync(&mut s);
+    }
+    // 開いた Tx の中は失敗状態になる。
+    execute_without_sync(&mut s, &["BEGIN"]);
+    let got = simple(&mut s, "DISCARD ALL");
+    errored(&got, "25001");
+    assert!(got.contains(&"Z:E".to_string()), "{got:?}");
+    sync(&mut s);
+    ok(&mut s, "ROLLBACK");
+}
+
+#[test]
+fn interrupting_discard_all_cancels_the_section_write() {
+    let (mut s, _g) = connect("wire27-interrupt-insert");
+    execute_without_sync(&mut s, &[INSERT]);
+    errored(&simple(&mut s, "DISCARD ALL"), "25001");
+    sync(&mut s);
+    assert_eq!(data(ok(&mut s, "SELECT id FROM documents")).len(), 1);
+    // 区間 Tx が生きている間の `RESET ALL` は、他の簡易クエリと同じ `0A000`（既存の差）。
+    execute_without_sync(&mut s, &[INSERT]);
+    errored(&simple(&mut s, "RESET ALL"), "0A000");
+    sync(&mut s);
+}
+
+#[test]
+fn interrupting_reset_and_deallocate_succeed_without_a_section_transaction() {
+    let (mut s, _g) = connect("wire27-interrupt-reset");
+    let initial = show(&mut s, "statement_timeout");
+    for sql in ["RESET ALL", "DEALLOCATE ALL"] {
+        execute_without_sync(&mut s, &["SELECT id FROM documents"]);
+        ok(&mut s, sql);
+        sync(&mut s);
+    }
+    ok(&mut s, "SET statement_timeout = 1111");
+    let before = show(&mut s, "statement_timeout");
+    execute_without_sync(&mut s, &["SET statement_timeout = 2222"]);
+    errored(
+        &simple(&mut s, "RESET ALL; SELECT id FROM missing"),
+        "42P01",
+    );
+    sync(&mut s);
+    assert_eq!(show(&mut s, "statement_timeout"), before);
+    execute_without_sync(&mut s, &["SET statement_timeout = 2222"]);
+    ok(&mut s, "RESET ALL");
+    sync(&mut s);
+    assert_eq!(show(&mut s, "statement_timeout"), initial);
+}
+
+#[test]
+fn a_rollback_after_extended_discard_all_does_not_restore_anything() {
+    let (mut s, _g) = connect("wire27-discard-then-rollback");
+    ok(&mut s, "SET statement_timeout = 1111");
+    let got = extended(&mut s, &["DISCARD ALL", "ROLLBACK"]);
+    assert!(got.iter().all(|m| !m.starts_with("E:")), "{got:?}");
+    assert_eq!(show(&mut s, "statement_timeout"), ["D:0"]);
+}
+
 #[test]
 fn three_tenants_see_only_their_own_rows_after_both() {
     let (mut streams, _g) = serve("wire27-reset-dealloc-tenants");

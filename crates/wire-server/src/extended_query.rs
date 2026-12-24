@@ -1284,7 +1284,8 @@ pub(crate) struct CarriedSection {
 }
 
 /// Idle 中の Sync 区間の状態（Issue #4321・WIRE-11）。区間の最初の Execute で作り、Sync・昇格・
-/// 区間内の `COMMIT`／`ROLLBACK`（区間 Tx が未開始でも。Issue #4540）・失敗の巻き戻しで破棄する。
+/// 区間内の `COMMIT`／`ROLLBACK`（区間 Tx が未開始でも。Issue #4540）・`DISCARD ALL`・失敗の巻き戻しで
+/// 破棄する。
 pub(crate) struct SyncSection {
     /// 区間の最初の Execute 時点の `SessionState`。失敗時に設定を戻す先と、Tx を開始していない区間の
     /// `ROLLBACK` の戻り先。
@@ -1389,15 +1390,15 @@ impl ExtendedQueryState {
         txn: &engine::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
     ) -> Result<(), engine::sql::allowlist::SqlSurfaceError> {
+        // `DISCARD ALL` は PG17 と同じく即時に確定するため区間を終える。以後の Execute は初期化後の状態を
+        // 写した新しい区間を作り、失敗しても前のロール・設定へ戻さない（Issue #3545・#4575）。
+        if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
+            self.section = None;
+            return Ok(());
+        }
         let Some(section) = self.section.as_mut() else {
             return Ok(());
         };
-        // `DISCARD ALL` は自動コミット済みのため、以後の失敗で前のロール・設定へ戻さない（Issue #3545）。
-        // 失敗しうる後続の処理より前に戻り先を差し替える。
-        if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
-            section.start = session.clone();
-            section.tx_start = None;
-        }
         use engine::sql::transaction::{TransactionStatus, TxnControl};
         if txn.status() == TransactionStatus::InTransaction && !txn.is_implicit_active() {
             self.section = None;

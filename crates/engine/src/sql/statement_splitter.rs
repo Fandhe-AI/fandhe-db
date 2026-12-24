@@ -1108,8 +1108,9 @@ fn is_set_constraints_statement(stmt: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 1 文が `DISCARD ALL`（末尾 `;` 可）か。字句解析に失敗する文は `false`（実行されても拒否される）。
-fn is_discard_all_statement(stmt: &str) -> bool {
+/// 先頭が `DISCARD ALL` の文か（複数文の拒否と、Sync の前に割り込んだ簡易クエリの `25001` が使う。
+/// 後続の字句は見ない）。字句解析に失敗する文は `false`（実行されても拒否される）。
+pub fn is_discard_all_statement(stmt: &str) -> bool {
     match tokenize(stmt) {
         Ok(tokens) => {
             crate::sql::allowlist::is_discard_statement(&tokens)
