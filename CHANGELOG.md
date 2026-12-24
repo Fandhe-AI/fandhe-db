@@ -10,7 +10,7 @@
 ### Changed
 
 - 拡張クエリの Sync 区間で後の文が失敗したとき、区間の開始前の `SET`／`RESET` を元に戻すようにした（Issue #4554・SQL-71 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)「実装記録（#4554）」）。自動コミット済みの DDL・関数・一時表は残る。
-  BREAKING CHANGE: 失敗した区間で実行した `SET`／`RESET` は残らなくなる。公開 API に `sql::mode::SessionState::restore_settings_from` を追加した。
+  BREAKING CHANGE: 失敗した区間で実行した `SET`／`RESET` は残らなくなる。区間 Tx を開始していない区間の `ROLLBACK` が `25P01` で拒否された場合（`SKIP LOCKED` で writer を取れなかった行ロックの文の後など）も、従来残っていた `SET` は戻る。公開 API に `sql::mode::SessionState::restore_settings_from` を追加した。
 - 失敗した Tx の中の、見つからない portal の Describe(Portal) を `25P02` にした（Issue #4571・WIRE-27・WIRE-11 ポインタ。判断は [sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4571）」）。Sync を越えて保持し、失敗で破棄された portal が対象で、同じ portal の Execute と揃う。**挙動の変更**: 従来は `08P01`。未登録・Close 済みの名前、Sync で破棄された無名 portal も同じ。`ROLLBACK`・`ROLLBACK TO` の後は `08P01` のまま。公開 API の変更はない。
 - Tx の外の `COMMIT`・`ROLLBACK`（`END`・`ABORT` を含む）を、PostgreSQL 17 と同じ警告つきの成功にした（Issue #4540・SQL-31・WIRE-11 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)「実装記録（#4540）」）。**挙動の変更**: 従来の `25P01` のエラーは、NoticeResponse（`WARNING`・`25P01`）とコマンドタグになる。拡張クエリで取り消せない効果（DDL・`COPY` 等の自動コミット）の後の `ROLLBACK` と、`DECLARE` の後の `ROLLBACK` は `25P01` のエラーのまま。`nextval`／`setval` の後の `ROLLBACK` は警告つきの成功（値は戻らない）。
   BREAKING CHANGE: `sql::transaction::SessionTransaction::commit`／`rollback` は `Idle` で `Err(NoActiveSqlTransaction)` ではなく `Ok(())` を返す。公開 API に `EngineCore::rollback_leaves_no_effect`・`sql::statement_splitter::is_declare_statement`・`sql::transaction::is_plain_rollback_statement` を追加した。
