@@ -152,7 +152,7 @@ fn expression_positions_and_multiple_items() {
     assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 10);
 }
 
-// tracked: #4363
+// tracked: #4587
 #[test]
 fn rejected_forms_do_not_consume() {
     let (core, _g) = new_core("sql4211_rej");
@@ -344,7 +344,7 @@ fn bind_parameter_argument_is_accepted() {
 
 /// 行に依存する式の拒否の固定。PG17 が受理する未実装の形で、拒否は値を消費しない。
 /// `FROM` つきで行に依存しない形の受理は `sql4280_select_sequence_from`。
-// tracked: #4363
+// tracked: #4587
 #[test]
 fn row_dependent_forms_are_rejected_without_consuming() {
     let (core, _g) = new_core("sql4211_from");
