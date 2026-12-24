@@ -4654,4 +4654,3 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `wire_proto/sql4569_sync_section_function_writes.rs`・`wire4321_sync_section_writer.rs`。照合は `scripts/pg17_compare/extended_sync/function_writes.scn`。
 - 対象外: `DO`・`EXPLAIN ANALYZE <DML>`、区間の外の DDL・`COPY`（#3533）。
 - 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4569）」。
-

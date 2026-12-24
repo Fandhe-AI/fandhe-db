@@ -251,6 +251,7 @@ fn rollback_after_statements_outside_the_section_is_unchanged() {
     );
 }
 
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
 #[test]
 fn simple_query_before_sync_rolls_the_section_back() {
     let (env, mut s) = start();
@@ -265,7 +266,7 @@ fn simple_query_before_sync_rolls_the_section_back() {
 #[test]
 fn section_outcomes_stay_within_the_calling_tenant() {
     let (env, alice) = start();
-    let mut conns = vec![alice, connect(env.addr, 1), connect(env.addr, 2)];
+    let mut conns = [alice, connect(env.addr, 1), connect(env.addr, 2)];
     for (i, s) in conns.iter_mut().enumerate() {
         let offset = 10 * (i + 1);
         ok(
