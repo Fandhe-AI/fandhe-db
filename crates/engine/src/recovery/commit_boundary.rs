@@ -52,6 +52,7 @@ thread_local! {
 }
 
 /// 変更ログ有効の commit が成功した LSN（= 世代 `g_c`）を同期待機の対象として記録する。
+/// 内部の commit（[`commit_cleanup`] 系）は記録しない。
 /// 複数回 commit する 1 文（分割 DML 等）では最大値が残る。呼び出しは commit 成功後のみ。
 pub(crate) fn record_pending_sync_lsn(lsn: u64) {
     PENDING_SYNC_LSN.with(|c| c.set(c.get().max(lsn)));
