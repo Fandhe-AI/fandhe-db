@@ -574,3 +574,59 @@ fn failed_tx_describe_hold_portal_promoted_across_commit_is_25p02() {
     simple_ok(&mut s, "ROLLBACK");
     assert_eq!(simple_first(&mut s, "FETCH 1 FROM c2"), Ok("1".into()));
 }
+
+// Sync を越えた `FETCH` の portal（Issue #4571）。失敗した Tx では破棄済みでも Describe は `25P02`。
+
+/// `FETCH` の portal を 1 行で中断して Sync を越えさせる。`declare` が `None` なら持ち越し済みの `c`。
+fn retained_fetch_portal(s: &mut TcpStream, declare: Option<&str>, savepoint: bool) {
+    if declare.is_none() {
+        declare_hold(s, "secret_cur");
+    }
+    simple_ok(s, "BEGIN");
+    if let Some(with) = declare {
+        simple_ok(
+            s,
+            &format!("DECLARE secret_cur CURSOR {with} FOR SELECT id FROM t ORDER BY id"),
+        );
+    }
+    if savepoint {
+        simple_ok(s, "SAVEPOINT sp");
+    }
+    parse_bind(s, "pf", "FETCH 3 FROM secret_cur");
+    assert_eq!(execute(s, "pf", 1), (1, None));
+}
+
+/// 持ち越した `WITH HOLD`・その Tx で宣言した `WITH HOLD`・`WITHOUT HOLD`。
+const CURSOR_FORMS: [Option<&str>; 3] = [None, Some("WITH HOLD"), Some("WITHOUT HOLD")];
+
+#[test]
+fn failed_tx_describe_of_retained_fetch_portal_is_25p02() {
+    for declare in CURSOR_FORMS {
+        let (mut s, _core, _g) = serve("wire27-retained-fetch-describe");
+        retained_fetch_portal(&mut s, declare, false);
+        fail_tx(&mut s);
+        for _ in 0..2 {
+            let r = describe(&mut s, b'P', "pf");
+            assert!(
+                !r.clone().expect_err("rejected").contains("secret_cur"),
+                "{declare:?}"
+            );
+            assert_describe_code(r, "25P02");
+        }
+        simple_ok(&mut s, "ROLLBACK");
+    }
+}
+
+#[test]
+fn rollback_to_after_retained_fetch_portal_describe_is_08p01_and_cursor_is_closed() {
+    for declare in CURSOR_FORMS {
+        let (mut s, _core, _g) = serve("wire27-retained-fetch-rollback-to");
+        retained_fetch_portal(&mut s, declare, true);
+        fail_tx(&mut s);
+        simple_ok(&mut s, "ROLLBACK TO sp");
+        assert_describe_code(describe(&mut s, b'P', "pf"), "08P01");
+        simple_ok(&mut s, "ROLLBACK TO sp");
+        assert_code(simple_result(&mut s, "FETCH 1 FROM secret_cur"), "34000");
+        simple_ok(&mut s, "ROLLBACK");
+    }
+}
