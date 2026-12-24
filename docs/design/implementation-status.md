@@ -4602,3 +4602,9 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - オーナーの確認待ち: USAGE の無い SCHEMA を不在にする、Tx 内の改名の後は `0A000` のまま、引用の規則。
 - 対象外: `regclass`（#4387）・`regrole`／`regprocedure`（#4388）・バイナリ形式と FROM つきの文（#3562）。`pg_temp` は対応しない。
 - 記録先: `cast-conversion-rules.md`「Issue #4386 で確定した差分」。
+
+## Issue #4559: `WITH HOLD` カーソルの残りの結合テストと PG17 の実測（WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 依存の追加・更新・`unsafe`・公開 API・CI 構成の変更なし。本番コードは変えていない。
+- テスト: `wire27_cursor_precedence_expiry.rs`・`wire_proto/wire27_with_hold_abandon_paths.rs`・`sql_named/sql_cursor_with_hold_pre_revision.rs`。
+- 記録先: `sql-cursor-with-hold.md`「PG17 との差」と「実装記録（#4559）」。照合は `scripts/pg17_compare/with_hold/`。

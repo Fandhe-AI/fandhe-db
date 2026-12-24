@@ -1,0 +1,145 @@
+# Issue #4559（WIRE-27・TASK-347・TASK-348 のポインタ）: 中断した FETCH portal と COMMIT・Close・別の取得
+# 先行する失敗の 25P02 に隠されないよう 1 形 1 Tx。形の末尾の後始末は `@pg`・`@fandhe` で記録から外す。
+Q CREATE TABLE wh (k int PRIMARY KEY)
+Q INSERT INTO wh VALUES (1), (2), (3), (4), (5), (6)
+# --- (1) Tx で宣言し、中断した portal を残して Sync の後に COMMIT
+Q BEGIN
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s1 FETCH 3 FROM c
+B p1 s1
+E p1 1
+S
+Q COMMIT
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (2) 前の Tx から持ち越したカーソルを中断し、Sync の後に COMMIT
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+Q BEGIN
+P s2 FETCH 3 FROM c
+B p2 s2
+E p2 1
+S
+Q COMMIT
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (3) 同じ Sync サイクルの中の COMMIT（拡張クエリ）
+Q BEGIN
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s3 FETCH 3 FROM c
+B p3 s3
+E p3 1
+P cm3 COMMIT
+B q3 cm3
+E q3
+S
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (4) Tx の中で portal を Close して、同じ Tx で取得
+Q BEGIN
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s4 FETCH 3 FROM c
+B p4 s4
+E p4 1
+S
+C P p4
+S
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (5) Tx の中で portal を Close して COMMIT した後に取得
+Q BEGIN
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s5 FETCH 3 FROM c
+B p5 s5
+E p5 1
+S
+C P p5
+S
+Q COMMIT
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (6) COMMIT の後に portal を Close して取得
+Q BEGIN
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s6 FETCH 3 FROM c
+B p6 s6
+E p6 1
+S
+Q COMMIT
+C P p6
+S
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (7) 保持行が残る個体への別の FETCH
+Q BEGIN
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s7 FETCH 3 FROM c
+B p7 s7
+E p7 1
+S
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (8) 保持行が残る個体への別の MOVE
+Q BEGIN
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s8 FETCH 3 FROM c
+B p8 s8
+E p8 1
+S
+Q MOVE 1 IN c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
