@@ -563,6 +563,7 @@ SQL-69・ERR-6・WIRE-11・WIRE-19 ポインタ、TASK-355）。従来の `25P01
 | 戻す設定 | 取得モード・`TimeZone`・`search_path`（世代と組）・`row_security`・`statement_timeout`・`hnsw.*`・現在ロール・`SESSION CHARACTERISTICS` の既定（`SessionState::restore_settings_from`） |
 | 戻さないもの | 関数・一時表・シーケンスの状態・認証時の束縛・DDL 権限・reset 値。自動コミット済みの効果と食い違わせない |
 | 順序 | 区間 Tx があれば Tx の開始直前の写しへ全体を戻し、次に設定だけを区間の開始時点へ戻す |
+| 区間の途中の `COMMIT`／`ROLLBACK` | そこで区間が終わる。後の文は新しい区間になり、失敗時はその制御文の直後の設定へ戻る |
 | 対象の失敗 | Parse・Bind・Describe・Execute・COPY の失敗、期限切れ、区間 Tx 中の `'Q'` の拒否、Sync の commit の失敗 |
 | commit 後の失敗 | Sync の同期レプリケーション未確認は commit 済みのため戻さない。Execute の自動コミット後に応答だけが失敗した場合は設定だけが戻る |
 | `DISCARD ALL` | Execute の成功直後に戻り先を差し替え、後の失敗で前のロール・設定へ戻らない |
@@ -579,17 +580,18 @@ SQL-69・ERR-6・WIRE-11・WIRE-19 ポインタ、TASK-355）。従来の `25P01
 | -- | ---- | ------ |
 | `set_reverted_on_failure.scn` の `TimeZone` の初期値の表記 | `Etc/UTC`（コンテナの設定） | `UTC` |
 | 同、区間内の `CREATE TEMP TABLE` の後の失敗 | 表は残らない | 表は残る（自動コミット。#3533） |
-| `SET a; COMMIT; SET b; <失敗>`、`SET a; ROLLBACK; SET b; <失敗>`、前の Sync から続く Tx の `COMMIT; SET b; <失敗>` | b が戻る | b が残る |
 | `SET; BEGIN; <失敗>` の後の `ROLLBACK` | `SET` も戻る | `SET` は残る |
 | `SET; INSERT; ROLLBACK` | `SET` も戻る | `SET` は残る |
 
-下 3 行（`set_reverted_control_forms.scn`）は区間の途中の Tx 制御文をまたぐ形で、戻り先は変えていない。
-同じサイクルで `BEGIN`・`COMMIT`・`ROLLBACK` が成功した後の区間は、失敗しても設定を区間の開始時点へは戻さない。
+下 2 行（`set_reverted_control_forms.scn`）は区間の途中の Tx 制御文をまたぐ形で、対応しない。
+`BEGIN` の形は、昇格した明示 Tx の `ROLLBACK` が `BEGIN` の時点へ戻す設計を変えないため。`INSERT; ROLLBACK` の形の
+理由は「実装記録（#4540）」のとおり。同じシナリオの `COMMIT; SET b; <失敗>`・`ROLLBACK; SET b; <失敗>`
+（前の Sync から続く Tx の `COMMIT` を含む）は PG17 と一致する。
 
 ### 照合していない形
 
 - `Sync` の前に割り込んだ簡易クエリが失敗した場合、先行する `SET` は残る。ハーネスは溜まった拡張命令に `Sync` を
-  足すため照合していない。
+  足すため照合していない。従来からの挙動で、受け皿の Issue は未起票。
 
 ### 制御文の形で変わった挙動
 
