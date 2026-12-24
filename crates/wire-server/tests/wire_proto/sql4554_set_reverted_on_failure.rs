@@ -666,6 +666,7 @@ fn copy_failure_reverts_settings() {
 }
 
 /// 区間 Tx が生きている間の簡易クエリは `0A000` で区間全体を巻き戻す。
+// intentional: docs/design/wire-extended-query-bind-execute-sync.md
 #[test]
 fn simple_query_rejected_during_a_section_transaction_reverts_settings() {
     let mut sv = serve();
