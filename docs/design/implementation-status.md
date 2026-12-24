@@ -4668,5 +4668,5 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: engine の `sql/allowlist/reset.rs`（新設）・`sql/mode.rs`・`sql/transaction.rs`・`core.rs`、wire-server の `handshake.rs`・`simple_query.rs`・`extended_query.rs`。
 - **挙動の変更**（破壊的）: 2 文を受理する。先行 Execute のある区間へ割り込んだ `DISCARD ALL` は `25001`。公開 enum に variant を追加した。
 - テスト: `sql_named/sql_reset_deallocate_all.rs`・`wire_proto/wire27_reset_deallocate_all.rs`。照合は `scripts/pg17_compare/reset_deallocate/`。
-- 対象外: `DEALLOCATE <名前>`、`DO`・関数の本体での 2 文、区間 Tx 中の簡易クエリ（#3534）、`COMMIT`・`ROLLBACK` の後の拡張クエリの `DISCARD ALL` が PG17 より厳しい点。
+- 対象外: `DEALLOCATE <名前>`、`DO`・関数の本体での 2 文、区間 Tx 中に割り込んだ `RESET ALL`・`DEALLOCATE ALL`（fail-closed の `0A000` を意図した差とする。受け皿の Issue は無い。理由は `discard-all.md`「PG17 との差」）、`COMMIT`・`ROLLBACK` の後の拡張クエリの `DISCARD ALL` が PG17 より厳しい点。
 - 記録先: `discard-all.md`「実装記録（#4575）」。

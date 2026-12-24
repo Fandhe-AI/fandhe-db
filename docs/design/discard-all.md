@@ -162,8 +162,14 @@ PG17 の同等文の並びと、本 DB の状態の対応は次のとおり。
 | 引用した `RESET "all"`・`DEALLOCATE "all"` | `42704`・`26000` | `ALL` として実行 | 字句解析が引用の有無を保たない（`DISCARD "ALL"` と同じ） |
 | `DO` の中の `RESET ALL`・`DEALLOCATE ALL` | 成功 | `0A000` | 意図した差（`SET` と同じく本体では実行しない） |
 | 消えた準備済み文への Bind | `26000` | `08P01` | 既存の差 |
-| 区間 Tx が生きている間に割り込んだ `RESET ALL`・`DEALLOCATE ALL` | 成功 | `0A000` | 既存の差（簡易クエリ共通。#3534） |
+| 区間 Tx が生きている間に割り込んだ `RESET ALL`・`DEALLOCATE ALL` | 成功 | `0A000` | 意図した差（下の段落） |
 | `SHOW`・通知の `TimeZone` の既定 | `Etc/UTC` | `UTC` | 既存の差 |
+
+区間 Tx が生きている間の簡易クエリは、文を問わず区間全体を rollback する fail-closed の扱い
+（[wire-extended-query-bind-execute-sync.md](wire-extended-query-bind-execute-sync.md)「実装記録（#4321）」）で、
+`RESET ALL`・`DEALLOCATE ALL` だけを例外にして未確定の区間 Tx へ割り込ませない。文は実行されず区間の書き込みも
+残らないため、権限と可視範囲は広がらない。PG17 の実測に揃えるのは区間 Tx が無い場合だけで、この差に受け皿の
+Issue は無い。
 
 ## 対象外
 
