@@ -1205,7 +1205,10 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
   - `wire27_cursor_precedence.rs` への追記: 行 6 は `CLOSE` に掛からない、行 5 > 行 6（`SET ROLE`）。
   - `wire27_with_hold_disconnect_release.rs`（単独）: 切断と `READ_TIMEOUT` の後に、途中の Tx の writer と held 登録簿が解放されること。
 - SQL から到達できず固定していないもの: matview の再定義（`DECLARE` が matview を読めない。`cursor_recheck/tests.rs` の単体で固定済み）。
-- 先行 PR から #3341 へ回された試験のうち、行 8（中断 portal の保持行の上限）・名前付き portal を中断した後の `may_be_committed`・`Failed` の経路・遅延 FK・簡易クエリのエンコード失敗・版の導入前の relation・保持量の合算の観測・`drop` の観測点は、本 PR では未実装（対象外として追跡）。
+- 先行 PR から #3341 へ回された試験のうち、本節の時点で未実装だったものの後の扱い
+  - 行 8（中断 portal の保持行の上限）・名前付き portal を中断した後の `may_be_committed`・`Failed` の経路・遅延 FK・版の導入前の relation: #4559 で固定
+  - 簡易クエリのエンコード失敗・`drop` の観測点: wire から作れない・観測できない（#4559 の節）
+  - 保持量の合算の観測: #4573 で固定
 
 ## 実装記録（#3545: `DISCARD ALL`）
 
@@ -1284,7 +1287,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
   - matview の再定義: `DECLARE` が matview を読めない
   - `BYPASSRLS` の剥奪: SQL から付与できない
   - 行 7 の `ALL` の `54000`: SQL では `DECLARE` の時点で切られる
-  - 登録簿の drop の直接観測・保持量の合算: wire に観測点が無い（切断の解放は `wire27_with_hold_disconnect_release.rs`）
+  - 登録簿の drop の直接観測・保持量の合算: wire に観測点が無い（切断の解放は `wire27_with_hold_disconnect_release.rs`。保持量の合算は engine の入口から #4573 が固定）
 - 観測した別件（本 Issue では直していない）: 同期レプリケーションの確認が取れない状態で、書き込みを含む複数文の簡易クエリの開始が OID の予約を commit すると、最初の文が何も確定していないのに `state=may_be_committed` になり、直後の `ReadyForQuery` が `T` になる。試験は確認が届くうちに予約を済ませて避けている
 
 ## 実装記録（#4571: 失敗済みの Tx の見つからない portal の Describe）
@@ -1296,6 +1299,20 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 - 照合環境: `postgres:17.11`（`sha256:ff87138949ad`）。`scripts/pg17_compare/with_hold/failed_txn.scn` の (6)〜(12)。無名 portal と、Sync を挟まない簡易クエリは未実測（ドライバで表せない）
 - 試験: `wire_proto/wire11_portal_txn_lifetime.rs`・`wire_proto/wire27_with_hold_portal_binding.rs`・`wire27_with_hold_failed_describe_expiry.rs`・`wire27_cursor_precedence_expiry.rs`
 - 対象外: 同じ Sync サイクルで生きている portal のうち、Tx 登録簿の個体の `FETCH` と `FETCH` 以外の Describe は、従来どおり受理する（D2。PG17 は未実測）。`ROLLBACK TO` の後の再開は意図した差のまま
+
+## 実装記録（#4573: 再検査の記録の課金を SQL 経由で固定）
+
+- 本番コードは変えていない。`tests/sql_named/sql_cursor_with_hold_premise_budget.rs` を追加しただけ
+- 観測の方法: `execute_sql_in_txn` の `DECLARE` の `54000`。行の課金を上限の手前に固定し、記録の量はビュー本文の長さだけで変える。すべての `54000` に、記録を小さくした対照か記録を持たない対照を置く
+- 試験の対応
+  - `record_size_alone_decides_whether_a_hold_declare_fits`: 行集合が同じで記録の量だけが違う 2 つの `WITH HOLD` の成否が分かれ、失敗した宣言は登録も課金も残さない
+  - `record_bytes_stay_charged_across_commit_until_close`: 記録の分は Tx 登録簿にある間も持ち越した後も数えられ、`CLOSE` で空く
+  - `records_of_both_registries_are_summed`: 2 つの登録簿の記録は合算で判定される
+- 本数の合算は `sql_cursor_with_hold.rs` が固定済みで、追加していない
+- 変異の確認（一時的に入れて新しい 3 件を実行し、戻した）
+  - `premise_charge_bytes` が常に 0（記録の課金を外す）: 3 件とも失敗
+  - `declare_with_hold` の登録時だけ記録を 0: 合算の 2 件が失敗。1 件目は行の生成前の差し引きが `54000` を返すので通る
+  - `rows_budget_after_premise` が差し引かない: 3 件とも通る。登録時の判定が同じ `54000` を返し、行を生成する前に止めるかどうかは `wire_code` では区別できない
 
 ## 判断記録
 
