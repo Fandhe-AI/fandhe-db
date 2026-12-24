@@ -92,7 +92,7 @@ PG17 の同等文の並びと、本 DB の状態の対応は次のとおり。
 ### D4. engine から wire への合図
 
 `SessionTransaction` に成功時だけ立つ印（`take_discard_all`）を置く。`post_auth_loop` は各要求の処理の前に印を消費し、真なら
-名前付きの準備済み文・portal を破棄する。簡易・拡張クエリのどちらから実行されても同じ入口を通る（区間の巻き戻し先は D3 のとおり Execute の直後に差し替える）。
+名前付きの準備済み文・portal を破棄する。簡易・拡張クエリのどちらから実行されても同じ入口を通る（区間の巻き戻し先は D2 のとおり Execute の直後に差し替える）。
 `DISCARD ALL` を実行した portal 自身も次の要求の前に閉じる（PG17 は実行中の portal を残す）。
 
 ### D5. 公開 API の変更（BREAKING CHANGE）
