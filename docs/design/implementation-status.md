@@ -4644,3 +4644,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存の追加・更新・`unsafe`・公開 API・製品コード・CI 構成の変更なし。
 - テスト: `sql_named/sql_cursor_with_hold_premise_budget.rs`。
 - 記録先: `sql-cursor-with-hold.md`「実装記録（#4573）」。
+
+## Issue #4569: 書き込みをする関数を呼ぶ `SELECT` を Sync 区間の暗黙 Tx に載せる（SQL-71・WIRE-11・RLS-9 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: engine の `core.rs`・`core/routine_call.rs`・`sql/const_select.rs`、wire-server の `extended_query.rs`。
+- **挙動の変更**（破壊的）: 利用者定義関数を呼ぶ `SELECT` の書き込みは、区間の失敗・`ROLLBACK` で残らない。公開 API `sync_section_starts_with` の引数を追加した。
+- 組み込みの `generate_series` の `FROM` は writer を待たない。
+- テスト: `wire_proto/sql4569_sync_section_function_writes.rs`・`wire4321_sync_section_writer.rs`。照合は `scripts/pg17_compare/extended_sync/function_writes.scn`。
+- 対象外: `DO`・`EXPLAIN ANALYZE <DML>`、区間の外の DDL・`COPY`（#3533）。
+- 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4569）」。
+

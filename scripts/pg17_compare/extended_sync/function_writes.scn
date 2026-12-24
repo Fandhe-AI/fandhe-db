@@ -1,0 +1,231 @@
+# Issue #4569（SQL-71・WIRE-11 のポインタ）: 書き込みをする関数を呼ぶ SELECT の、Sync 区間の原子性。
+# === SELECT w(1)（sql）と後続の Parse の失敗（42P01）
+Q CREATE TABLE fw_sel_sql_parsefail (id int PRIMARY KEY)
+Q INSERT INTO fw_sel_sql_parsefail VALUES (0)
+Q CREATE FUNCTION fwf_sel_sql_parsefail(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO fw_sel_sql_parsefail VALUES (x); SELECT x $$
+P c_sel_sql_parsefail SELECT fwf_sel_sql_parsefail(1)
+B pc c_sel_sql_parsefail
+E pc
+P n_sel_sql SELECT id FROM fw_no_such_table
+S
+Q SELECT id FROM fw_sel_sql_parsefail ORDER BY id
+# === SELECT w(1)（sql）と後続の Execute の失敗（23505）
+Q CREATE TABLE fw_sel_sql_execfail (id int PRIMARY KEY)
+Q INSERT INTO fw_sel_sql_execfail VALUES (0)
+Q CREATE FUNCTION fwf_sel_sql_execfail(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO fw_sel_sql_execfail VALUES (x); SELECT x $$
+P c_sel_sql_execfail SELECT fwf_sel_sql_execfail(1)
+B pc c_sel_sql_execfail
+E pc
+P n_sel_sql_execfail INSERT INTO fw_sel_sql_execfail VALUES (0)
+B pn n_sel_sql_execfail
+E pn
+S
+Q SELECT id FROM fw_sel_sql_execfail ORDER BY id
+# === SELECT w(1)（sql）と後続の成功
+Q CREATE TABLE fw_sel_sql_ok (id int PRIMARY KEY)
+Q INSERT INTO fw_sel_sql_ok VALUES (0)
+Q CREATE FUNCTION fwf_sel_sql_ok(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO fw_sel_sql_ok VALUES (x); SELECT x $$
+P c_sel_sql_ok SELECT fwf_sel_sql_ok(1)
+B pc c_sel_sql_ok
+E pc
+P n_sel_sql_ok INSERT INTO fw_sel_sql_ok VALUES (2)
+B pn n_sel_sql_ok
+E pn
+S
+Q SELECT id FROM fw_sel_sql_ok ORDER BY id
+# === SELECT w(1)（sql）と区間内の ROLLBACK
+Q CREATE TABLE fw_sel_sql_rollback (id int PRIMARY KEY)
+Q INSERT INTO fw_sel_sql_rollback VALUES (0)
+Q CREATE FUNCTION fwf_sel_sql_rollback(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO fw_sel_sql_rollback VALUES (x); SELECT x $$
+P c_sel_sql_rollback SELECT fwf_sel_sql_rollback(1)
+B pc c_sel_sql_rollback
+E pc
+P n_sel_sql_rollback ROLLBACK
+B pn n_sel_sql_rollback
+E pn
+S
+Q SELECT id FROM fw_sel_sql_rollback ORDER BY id
+# === SELECT 1 WHERE w(1) = 1（sql）と後続の Parse の失敗（42P01）
+Q CREATE TABLE fw_whr_sql_parsefail (id int PRIMARY KEY)
+Q INSERT INTO fw_whr_sql_parsefail VALUES (0)
+Q CREATE FUNCTION fwf_whr_sql_parsefail(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO fw_whr_sql_parsefail VALUES (x); SELECT x $$
+P c_whr_sql_parsefail SELECT 1 WHERE fwf_whr_sql_parsefail(1) = 1
+B pc c_whr_sql_parsefail
+E pc
+P n_whr_sql SELECT id FROM fw_no_such_table
+S
+Q SELECT id FROM fw_whr_sql_parsefail ORDER BY id
+# === SELECT 1 WHERE w(1) = 1（sql）と後続の Execute の失敗（23505）
+Q CREATE TABLE fw_whr_sql_execfail (id int PRIMARY KEY)
+Q INSERT INTO fw_whr_sql_execfail VALUES (0)
+Q CREATE FUNCTION fwf_whr_sql_execfail(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO fw_whr_sql_execfail VALUES (x); SELECT x $$
+P c_whr_sql_execfail SELECT 1 WHERE fwf_whr_sql_execfail(1) = 1
+B pc c_whr_sql_execfail
+E pc
+P n_whr_sql_execfail INSERT INTO fw_whr_sql_execfail VALUES (0)
+B pn n_whr_sql_execfail
+E pn
+S
+Q SELECT id FROM fw_whr_sql_execfail ORDER BY id
+# === SELECT 1 WHERE w(1) = 1（sql）と後続の成功
+Q CREATE TABLE fw_whr_sql_ok (id int PRIMARY KEY)
+Q INSERT INTO fw_whr_sql_ok VALUES (0)
+Q CREATE FUNCTION fwf_whr_sql_ok(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO fw_whr_sql_ok VALUES (x); SELECT x $$
+P c_whr_sql_ok SELECT 1 WHERE fwf_whr_sql_ok(1) = 1
+B pc c_whr_sql_ok
+E pc
+P n_whr_sql_ok INSERT INTO fw_whr_sql_ok VALUES (2)
+B pn n_whr_sql_ok
+E pn
+S
+Q SELECT id FROM fw_whr_sql_ok ORDER BY id
+# === SELECT 1 WHERE w(1) = 1（sql）と区間内の ROLLBACK
+Q CREATE TABLE fw_whr_sql_rollback (id int PRIMARY KEY)
+Q INSERT INTO fw_whr_sql_rollback VALUES (0)
+Q CREATE FUNCTION fwf_whr_sql_rollback(x int) RETURNS int LANGUAGE sql AS $$ INSERT INTO fw_whr_sql_rollback VALUES (x); SELECT x $$
+P c_whr_sql_rollback SELECT 1 WHERE fwf_whr_sql_rollback(1) = 1
+B pc c_whr_sql_rollback
+E pc
+P n_whr_sql_rollback ROLLBACK
+B pn n_whr_sql_rollback
+E pn
+S
+Q SELECT id FROM fw_whr_sql_rollback ORDER BY id
+# === SELECT w(1)（plpgsql）と後続の Parse の失敗（42P01）
+Q CREATE TABLE fw_sel_pl_parsefail (id int PRIMARY KEY)
+Q INSERT INTO fw_sel_pl_parsefail VALUES (0)
+Q CREATE FUNCTION fwf_sel_pl_parsefail(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fw_sel_pl_parsefail VALUES (x); RETURN x; END $$
+P c_sel_pl_parsefail SELECT fwf_sel_pl_parsefail(1)
+B pc c_sel_pl_parsefail
+E pc
+P n_sel_pl SELECT id FROM fw_no_such_table
+S
+Q SELECT id FROM fw_sel_pl_parsefail ORDER BY id
+# === SELECT w(1)（plpgsql）と後続の Execute の失敗（23505）
+Q CREATE TABLE fw_sel_pl_execfail (id int PRIMARY KEY)
+Q INSERT INTO fw_sel_pl_execfail VALUES (0)
+Q CREATE FUNCTION fwf_sel_pl_execfail(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fw_sel_pl_execfail VALUES (x); RETURN x; END $$
+P c_sel_pl_execfail SELECT fwf_sel_pl_execfail(1)
+B pc c_sel_pl_execfail
+E pc
+P n_sel_pl_execfail INSERT INTO fw_sel_pl_execfail VALUES (0)
+B pn n_sel_pl_execfail
+E pn
+S
+Q SELECT id FROM fw_sel_pl_execfail ORDER BY id
+# === SELECT w(1)（plpgsql）と後続の成功
+Q CREATE TABLE fw_sel_pl_ok (id int PRIMARY KEY)
+Q INSERT INTO fw_sel_pl_ok VALUES (0)
+Q CREATE FUNCTION fwf_sel_pl_ok(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fw_sel_pl_ok VALUES (x); RETURN x; END $$
+P c_sel_pl_ok SELECT fwf_sel_pl_ok(1)
+B pc c_sel_pl_ok
+E pc
+P n_sel_pl_ok INSERT INTO fw_sel_pl_ok VALUES (2)
+B pn n_sel_pl_ok
+E pn
+S
+Q SELECT id FROM fw_sel_pl_ok ORDER BY id
+# === SELECT w(1)（plpgsql）と区間内の ROLLBACK
+Q CREATE TABLE fw_sel_pl_rollback (id int PRIMARY KEY)
+Q INSERT INTO fw_sel_pl_rollback VALUES (0)
+Q CREATE FUNCTION fwf_sel_pl_rollback(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fw_sel_pl_rollback VALUES (x); RETURN x; END $$
+P c_sel_pl_rollback SELECT fwf_sel_pl_rollback(1)
+B pc c_sel_pl_rollback
+E pc
+P n_sel_pl_rollback ROLLBACK
+B pn n_sel_pl_rollback
+E pn
+S
+Q SELECT id FROM fw_sel_pl_rollback ORDER BY id
+# === SELECT 1 WHERE w(1) = 1（plpgsql）と後続の Parse の失敗（42P01）
+Q CREATE TABLE fw_whr_pl_parsefail (id int PRIMARY KEY)
+Q INSERT INTO fw_whr_pl_parsefail VALUES (0)
+Q CREATE FUNCTION fwf_whr_pl_parsefail(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fw_whr_pl_parsefail VALUES (x); RETURN x; END $$
+P c_whr_pl_parsefail SELECT 1 WHERE fwf_whr_pl_parsefail(1) = 1
+B pc c_whr_pl_parsefail
+E pc
+P n_whr_pl SELECT id FROM fw_no_such_table
+S
+Q SELECT id FROM fw_whr_pl_parsefail ORDER BY id
+# === SELECT 1 WHERE w(1) = 1（plpgsql）と後続の Execute の失敗（23505）
+Q CREATE TABLE fw_whr_pl_execfail (id int PRIMARY KEY)
+Q INSERT INTO fw_whr_pl_execfail VALUES (0)
+Q CREATE FUNCTION fwf_whr_pl_execfail(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fw_whr_pl_execfail VALUES (x); RETURN x; END $$
+P c_whr_pl_execfail SELECT 1 WHERE fwf_whr_pl_execfail(1) = 1
+B pc c_whr_pl_execfail
+E pc
+P n_whr_pl_execfail INSERT INTO fw_whr_pl_execfail VALUES (0)
+B pn n_whr_pl_execfail
+E pn
+S
+Q SELECT id FROM fw_whr_pl_execfail ORDER BY id
+# === SELECT 1 WHERE w(1) = 1（plpgsql）と後続の成功
+Q CREATE TABLE fw_whr_pl_ok (id int PRIMARY KEY)
+Q INSERT INTO fw_whr_pl_ok VALUES (0)
+Q CREATE FUNCTION fwf_whr_pl_ok(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fw_whr_pl_ok VALUES (x); RETURN x; END $$
+P c_whr_pl_ok SELECT 1 WHERE fwf_whr_pl_ok(1) = 1
+B pc c_whr_pl_ok
+E pc
+P n_whr_pl_ok INSERT INTO fw_whr_pl_ok VALUES (2)
+B pn n_whr_pl_ok
+E pn
+S
+Q SELECT id FROM fw_whr_pl_ok ORDER BY id
+# === SELECT 1 WHERE w(1) = 1（plpgsql）と区間内の ROLLBACK
+Q CREATE TABLE fw_whr_pl_rollback (id int PRIMARY KEY)
+Q INSERT INTO fw_whr_pl_rollback VALUES (0)
+Q CREATE FUNCTION fwf_whr_pl_rollback(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fw_whr_pl_rollback VALUES (x); RETURN x; END $$
+P c_whr_pl_rollback SELECT 1 WHERE fwf_whr_pl_rollback(1) = 1
+B pc c_whr_pl_rollback
+E pc
+P n_whr_pl_rollback ROLLBACK
+B pn n_whr_pl_rollback
+E pn
+S
+Q SELECT id FROM fw_whr_pl_rollback ORDER BY id
+# === SELECT * FROM w(1)（sql・集合返却）と後続の Parse の失敗（42P01）
+Q CREATE TABLE fw_from_sql_parsefail (id int PRIMARY KEY)
+Q INSERT INTO fw_from_sql_parsefail VALUES (0)
+Q CREATE FUNCTION fwf_from_sql_parsefail(x int) RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO fw_from_sql_parsefail VALUES (x); SELECT x $$
+P c_from_sql_parsefail SELECT * FROM fwf_from_sql_parsefail(1)
+B pc c_from_sql_parsefail
+E pc
+P n_from_sql SELECT id FROM fw_no_such_table
+S
+Q SELECT id FROM fw_from_sql_parsefail ORDER BY id
+# === SELECT * FROM w(1)（sql・集合返却）と後続の Execute の失敗（23505）
+Q CREATE TABLE fw_from_sql_execfail (id int PRIMARY KEY)
+Q INSERT INTO fw_from_sql_execfail VALUES (0)
+Q CREATE FUNCTION fwf_from_sql_execfail(x int) RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO fw_from_sql_execfail VALUES (x); SELECT x $$
+P c_from_sql_execfail SELECT * FROM fwf_from_sql_execfail(1)
+B pc c_from_sql_execfail
+E pc
+P n_from_sql_execfail INSERT INTO fw_from_sql_execfail VALUES (0)
+B pn n_from_sql_execfail
+E pn
+S
+Q SELECT id FROM fw_from_sql_execfail ORDER BY id
+# === SELECT * FROM w(1)（sql・集合返却）と後続の成功
+Q CREATE TABLE fw_from_sql_ok (id int PRIMARY KEY)
+Q INSERT INTO fw_from_sql_ok VALUES (0)
+Q CREATE FUNCTION fwf_from_sql_ok(x int) RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO fw_from_sql_ok VALUES (x); SELECT x $$
+P c_from_sql_ok SELECT * FROM fwf_from_sql_ok(1)
+B pc c_from_sql_ok
+E pc
+P n_from_sql_ok INSERT INTO fw_from_sql_ok VALUES (2)
+B pn n_from_sql_ok
+E pn
+S
+Q SELECT id FROM fw_from_sql_ok ORDER BY id
+# === SELECT * FROM w(1)（sql・集合返却）と区間内の ROLLBACK
+Q CREATE TABLE fw_from_sql_rollback (id int PRIMARY KEY)
+Q INSERT INTO fw_from_sql_rollback VALUES (0)
+Q CREATE FUNCTION fwf_from_sql_rollback(x int) RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO fw_from_sql_rollback VALUES (x); SELECT x $$
+P c_from_sql_rollback SELECT * FROM fwf_from_sql_rollback(1)
+B pc c_from_sql_rollback
+E pc
+P n_from_sql_rollback ROLLBACK
+B pn n_from_sql_rollback
+E pn
+S
+Q SELECT id FROM fw_from_sql_rollback ORDER BY id
