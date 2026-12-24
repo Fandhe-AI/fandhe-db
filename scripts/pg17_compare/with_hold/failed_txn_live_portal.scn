@@ -1,0 +1,393 @@
+# Issue #4574（WIRE-27・WIRE-11 のポインタ）: 失敗済みの Tx で、同じ Sync のサイクルの生きている portal の Describe(Portal)
+# 先行する失敗の 25P02 に隠されないよう 1 形 1 Tx。割り込みの失敗は `QI`（Sync を足さない簡易クエリ）で起こす。
+# 形の末尾の後始末は `@pg`・`@fandhe` で記録から外す。
+Q CREATE TABLE wh (k int PRIMARY KEY)
+Q INSERT INTO wh VALUES (1), (2), (3), (4), (5), (6)
+# --- (1) SELECT
+Q BEGIN
+P s_p1 SELECT k FROM wh ORDER BY k
+B p1 s_p1
+H
+QI SELECT nope FROM wh
+D P p1
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (2) SELECT を 1 行で中断した後
+Q BEGIN
+P s_p2 SELECT k FROM wh ORDER BY k
+B p2 s_p2
+E p2 1
+H
+QI SELECT nope FROM wh
+D P p2
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (3) INSERT ... RETURNING
+Q BEGIN
+P s_p3 INSERT INTO wh VALUES (11) RETURNING k
+B p3 s_p3
+H
+QI SELECT nope FROM wh
+D P p3
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (4) EXPLAIN
+Q BEGIN
+P s_p4 EXPLAIN SELECT k FROM wh
+B p4 s_p4
+H
+QI SELECT nope FROM wh
+D P p4
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (5) SHOW
+Q BEGIN
+P s_p5 SHOW search_path
+B p5 s_p5
+H
+QI SELECT nope FROM wh
+D P p5
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (6) INSERT（RETURNING なし）
+Q BEGIN
+P s_p6 INSERT INTO wh VALUES (12)
+B p6 s_p6
+H
+QI SELECT nope FROM wh
+D P p6
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (7) MOVE
+Q BEGIN
+Q DECLARE c7 CURSOR FOR SELECT k FROM wh ORDER BY k
+P s_p7 MOVE 1 IN c7
+B p7 s_p7
+H
+QI SELECT nope FROM wh
+D P p7
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (8) 空文
+Q BEGIN
+P s_p8 /* empty */
+B p8 s_p8
+H
+QI SELECT nope FROM wh
+D P p8
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (9) 失敗した後に Bind した ROLLBACK
+Q BEGIN
+Q SELECT nope FROM wh
+P s9 ROLLBACK
+B p9 s9
+D P p9
+E p9
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (10) Tx 内の WITHOUT HOLD の FETCH
+Q BEGIN
+Q DECLARE c10 CURSOR FOR SELECT k FROM wh ORDER BY k
+P s_p10 FETCH 2 FROM c10
+B p10 s_p10
+H
+QI SELECT nope FROM wh
+D P p10
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (11) Tx 内の WITH HOLD の FETCH
+Q BEGIN
+Q DECLARE c11 CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s_p11 FETCH 2 FROM c11
+B p11 s_p11
+H
+QI SELECT nope FROM wh
+D P p11
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (12) 前の Tx から持ち越した WITH HOLD の FETCH
+Q DECLARE c12 CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+Q BEGIN
+P s_p12 FETCH 2 FROM c12
+B p12 s_p12
+H
+QI SELECT nope FROM wh
+D P p12
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (13) 無名 portal の SELECT（解析の失敗）
+Q BEGIN
+P s_u SELECT k FROM wh ORDER BY k
+B "" s_u
+H
+QI SELECT nope FROM wh
+D P ""
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (14) 無名 portal の SELECT（実行の失敗）
+Q BEGIN
+P s_u14 SELECT k FROM wh ORDER BY k
+B "" s_u14
+H
+QI INSERT INTO wh VALUES (1)
+D P ""
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (15) 名前付き portal の SELECT（実行の失敗）
+Q BEGIN
+P s_p15 SELECT k FROM wh ORDER BY k
+B p15 s_p15
+H
+QI INSERT INTO wh VALUES (1)
+D P p15
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (16) 回復後の対照: ROLLBACK
+Q BEGIN
+P s16 SELECT k FROM wh ORDER BY k
+B p16 s16
+H
+QI SELECT nope FROM wh
+QI ROLLBACK
+D P p16
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (17) 回復後の対照: ROLLBACK TO（savepoint より前の portal）
+Q BEGIN
+P s17 SELECT k FROM wh ORDER BY k
+B p17 s17
+H
+QI SAVEPOINT sp
+QI SELECT nope FROM wh
+QI ROLLBACK TO SAVEPOINT sp
+D P p17
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (18) 回復後の対照: ROLLBACK TO（savepoint より後の portal）
+Q BEGIN
+Q SAVEPOINT sp
+P s18 SELECT k FROM wh ORDER BY k
+B p18 s18
+H
+QI SELECT nope FROM wh
+QI ROLLBACK TO SAVEPOINT sp
+D P p18
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (19) 42703 の段: SELECT の列
+P x_19 SELECT nope FROM wh
+H
+B q_19 x_19
+H
+D P q_19
+H
+E q_19
+H
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (20) 42703 の段: SELECT の条件
+P x_20 SELECT k FROM wh WHERE nope = 1
+H
+B q_20 x_20
+H
+D P q_20
+H
+E q_20
+H
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (21) 42703 の段: INSERT の列
+P x_21 INSERT INTO wh (nope) VALUES (1)
+H
+B q_21 x_21
+H
+D P q_21
+H
+E q_21
+H
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (22) 42703 の段: $n つきの SELECT
+P x_22 SELECT k FROM wh WHERE nope = $1
+H
+B q_22 x_22 1
+H
+D P q_22
+H
+E q_22
+H
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (23) 42703 の段: UPDATE の列
+P x_23 UPDATE wh SET nope = 1
+H
+B q_23 x_23
+H
+D P q_23
+H
+E q_23
+H
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
