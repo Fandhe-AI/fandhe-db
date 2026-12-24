@@ -28539,8 +28539,8 @@ fn parse_set_search_path(
     Ok(SearchPathSetting::List(elems))
 }
 
-/// 文が `RESET search_path`（末尾 `;` 可。TABLE-27・Issue #1715）か。他の `RESET`（`RESET ALL`・
-/// 他の変数）は従来どおり許可リスト外（`42601`）。
+/// 文が `RESET search_path`（末尾 `;` 可。TABLE-27・Issue #1715）か。他の変数の `RESET` は許可リスト外
+/// （`42601`。`RESET ALL` は [`is_reset_all_statement`] が別に受理する）。
 fn is_reset_search_path(tokens: &[Token]) -> bool {
     let mut p = Parser::new(tokens);
     p.expect_ident_matching("RESET").is_ok()

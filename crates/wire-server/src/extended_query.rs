@@ -1507,8 +1507,8 @@ impl ExtendedQueryState {
     /// `DISCARD ALL` の成功後に接続の準備済み文・portal を初期化する（Issue #3545。`handshake::post_auth_loop` が
     /// 次の要求の処理の前に、[`engine::sql::transaction::SessionTransaction::take_discard_all`] が真のときだけ呼ぶ）。
     ///
-    /// 名前付きの準備済み文と全 portal（名前付き・無名）を破棄し、無名の準備済み文は残す。Sync 区間の
-    /// 戻り先は実行の直後に差し替え済み（[`Self::finish_section_statement`]）。
+    /// 名前付きの準備済み文と全 portal（名前付き・無名）を破棄し、無名の準備済み文は残す。Sync 区間は
+    /// 実行の直後に終えている（[`Self::finish_section_statement`]）。
     pub(crate) fn discard_all(
         &mut self,
         txn: &mut engine::sql::transaction::SessionTransaction<'_>,

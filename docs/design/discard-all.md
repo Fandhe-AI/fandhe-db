@@ -163,7 +163,6 @@ PG17 の同等文の並びと、本 DB の状態の対応は次のとおり。
 | `DO` の中の `RESET ALL`・`DEALLOCATE ALL` | 成功 | `0A000` | 意図した差（`SET` と同じく本体では実行しない） |
 | 消えた準備済み文への Bind | `26000` | `08P01` | 既存の差 |
 | 区間 Tx が生きている間に割り込んだ `RESET ALL`・`DEALLOCATE ALL` | 成功 | `0A000` | 既存の差（簡易クエリ共通。#3534） |
-| `SET LOCAL statement_timeout` | 成功 | `0A000` | 既存の差 |
 | `SHOW`・通知の `TimeZone` の既定 | `Etc/UTC` | `UTC` | 既存の差 |
 
 ## 対象外

@@ -280,3 +280,32 @@ fn procedural_bodies_never_run_either() {
     assert_eq!(c.timeout_ms(), 3000);
     assert!(!c.txn.take_deallocate_all());
 }
+
+/// 入れ子の実行（`EXECUTE`・関数の本体）でも 2 文は実行されない。定義時か呼び出し時のどちらかで拒否され、
+/// 設定は変わらず、wire 層への合図も立たない。
+// intentional: docs/design/discard-all.md
+#[test]
+fn function_bodies_never_run_either() {
+    let (core, _g) = new_core();
+    let mut c = Conn::operator(&core);
+    c.ok("SET statement_timeout = 3000");
+    for (i, stmt) in ["RESET ALL", "DEALLOCATE ALL"].iter().enumerate() {
+        let bodies = [
+            format!("RETURNS INTEGER LANGUAGE plpgsql AS $$ BEGIN {stmt}; RETURN 1; END $$"),
+            format!(
+                "RETURNS INTEGER LANGUAGE plpgsql AS $$ BEGIN EXECUTE '{stmt}'; RETURN 1; END $$"
+            ),
+            format!("RETURNS INTEGER LANGUAGE sql AS $$ {stmt} $$"),
+        ];
+        for (j, body) in bodies.iter().enumerate() {
+            let def = format!("CREATE FUNCTION f_{i}_{j}() {body}");
+            if c.run(&def).is_ok() {
+                let call = format!("SELECT f_{i}_{j}()");
+                assert!(c.run(&call).is_err(), "{def}");
+            }
+            assert_eq!(c.timeout_ms(), 3000, "{def}");
+            assert!(!c.txn.take_deallocate_all(), "{def}");
+            assert_eq!(c.txn.status(), TransactionStatus::Idle, "{def}");
+        }
+    }
+}
