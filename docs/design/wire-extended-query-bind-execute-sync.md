@@ -412,7 +412,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 
 | 項目 | 内容 |
 | ---- | ---- |
-| engine | `ActiveTxn` に範囲 `ImplicitScope { Message, SyncSection }` を追加。`begin_sync_section`（`EngineCore::begin_sync_section_transaction`）は区間の最初の Execute 時点の写しを `session_at_begin` に持つ。`SyncSection` だけが `COMMIT`（確定）・`ROLLBACK`（区間開始時点へ戻す）・`BEGIN`（writer を保持したまま明示 Tx へ昇格）を受理する。`Message` の範囲は従来どおり `XX000` |
+| engine | `ActiveTxn` に範囲 `ImplicitScope { Message, SyncSection }` を追加。`begin_sync_section`（`EngineCore::begin_sync_section_transaction`）はTx の開始直前の写しを `session_at_begin` に持つ。`SyncSection` だけが `COMMIT`（確定）・`ROLLBACK`（Tx の開始直前へ戻す）・`BEGIN`（writer を保持したまま明示 Tx へ昇格）を受理する。`Message` の範囲は従来どおり `XX000` |
 | 期限切れの印 | `release_if_expired` が暗黙 Tx を破棄したとき engine の `implicit_expired` を立て、`take_implicit_expired` が 1 回だけ真を返す。区間の印本体は wire の `ExtendedQueryState::section`（`tx_start`） |
 | 開始点 | `EngineCore::sync_section_starts_with`。DML・行ロック句つき `SELECT` だけが区間 Tx を開始する。`SKIP LOCKED` で writer を取れなければ Tx を作らず単独の自動コミット（空結果の契約） |
 | Sync | `handle_sync` は `ResponseBoundaryGuard` と `execute_with_emergency_registration` の内側で `commit_implicit` を 1 回行い、`await_sync_commit` の後に portal を整理して `ReadyForQuery` を書く（状態バイトは commit の後） |
