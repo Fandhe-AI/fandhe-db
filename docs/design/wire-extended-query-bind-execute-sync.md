@@ -346,7 +346,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | 項目 | 内容 | 区分 |
 | ---- | ---- | ---- |
 | 開始点と writer | 区間 Tx は区間で最初の書き込み Execute で始める。書き込みは DML・ロック句・`COPY FROM`・Tx 内で受理される DDL・`CREATE FUNCTION` で、分類は `classify_statement` の `Write` に合わせる。既存の `TxnOrigin::Implicit`（開始時に writer を取る。#2401）をそのまま使う。読み取りだけの区間は Tx も writer も持たない。最初の書き込みより前の読み取りは今の自動コミットの読み取り（1 メッセージ 1 つの点）のまま。PG17 の READ COMMITTED も文ごとにスナップショットを取るため、見える結果は同じ | 決定 |
-| `SessionState` の写し | 区間 Tx の開始の直前に写しを取り、区間が失敗したらそこへ戻す。Tx の開始前に自動コミットされた `SET`・DDL・`CREATE FUNCTION` は戻さない（永続側の状態と食い違わせないため。PG17 では書き込みより前の `SET` も巻き戻る意図的な差）。簡易クエリの `run_implicit_transaction` と同じ考え方 | 決定 |
+| `SessionState` の写し | 2 段で戻す（#4554）。全体は区間 Tx の開始の直前の写しへ、設定（`SET`／`RESET` で変わる値）は区間の開始時点へ戻す。Tx の開始前に自動コミットされた DDL・一時表・`CREATE FUNCTION` は戻さない（永続側の状態と食い違わせないため） | 決定 |
 | 上限 | `TransactionLimits` の値をそのまま使う。持続時間は区間 Tx の開始（最初の書き込み）から数える。writer の保持は明示 Tx と同じく `max_duration` 以下。超過は `54000`・既存の固定英語で、区間全体を rollback する | 決定 |
 | 生存印 | wire 層（`ExtendedQueryState`）は「この区間で Tx を開始した」ことを覚える。次の要求（Execute に限らず Sync を含む）で印があるのに `is_implicit_active()` が偽なら、区間全体が rollback 済みとして ErrorResponse（期限切れは `54000`、それ以外は `XX000`）を返し `ignore_till_sync` を立てる。Sync では ErrorResponse の後に `ReadyForQuery('I')` を返し、エラーなしの `I` で rollback を隠さない。簡易クエリの「各文の後に `is_implicit_active` を確かめる」と同じ防御。印は次の時点で解除する。Sync の終了時（commit 後・失敗後とも）。区間が `BEGIN` で明示 Tx に昇格した時点。区間内の `COMMIT`・`ROLLBACK` の完了時（昇格の有無によらない）。wire 層が ErrorResponse を返して区間 Tx を rollback した時点（文のエラー・Parse／Bind の失敗・`0A000`・`25001` など、`ignore_till_sync` を立てる `fail` の経路）。報告済みの rollback では印が残らないので、続く Sync は追加の ErrorResponse を返さず `ReadyForQuery('I')` で後始末する。印が検査で効くのは、エラーを報告しないまま区間 Tx が消えた場合（期限切れの `release_if_expired` など）だけになる。印を engine 側（明示 Tx の `expired` と同形）に置くか wire 側に置くかは #4321・#4322 が選ぶ。不変条件は固定 | 決定（置き場は実装で選ぶ） |
 | 切断 | Sync を待つ間の切断は `SessionTransaction` の drop で abort し、writer を解放する | 決定 |
@@ -416,7 +416,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | 期限切れの印 | `release_if_expired` が暗黙 Tx を破棄したとき engine の `implicit_expired` を立て、`take_implicit_expired` が 1 回だけ真を返す。区間の印本体は wire の `ExtendedQueryState::section`（`tx_started`） |
 | 開始点 | `EngineCore::sync_section_starts_with`。DML・行ロック句つき `SELECT` だけが区間 Tx を開始する。`SKIP LOCKED` で writer を取れなければ Tx を作らず単独の自動コミット（空結果の契約） |
 | Sync | `handle_sync` は `ResponseBoundaryGuard` と `execute_with_emergency_registration` の内側で `commit_implicit` を 1 回行い、`await_sync_commit` の後に portal を整理して `ReadyForQuery` を書く（状態バイトは commit の後） |
-| 失敗 | `ignore_till_sync` を立てた失敗は区間 Tx を abort し、セッションを区間開始時点へ戻す（Tx 開始後のみ）。Tx が報告なしに失われた場合は次の要求で `54000`（期限切れ）または `XX000` を返し、同期回復へ入る |
+| 失敗 | `ignore_till_sync` を立てた失敗は区間 Tx を abort し、セッションを区間開始時点へ戻す（戻し方は「実装記録（#4554）」）。Tx が報告なしに失われた場合は次の要求で `54000`（期限切れ）または `XX000` を返し、同期回復へ入る |
 | 簡易クエリ | 区間 Tx が生きている間の 'Q' は `0A000` で区間全体を rollback し `ReadyForQuery('I')` |
 
 ### PG17 の再照合
@@ -433,7 +433,6 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 ### 意図的な差・暫定
 
 - DDL・一時表向けの文・分割実行 DML・`COPY` は区間 Tx を開始せず、単独の自動コミットで実行する（暫定。区間の原子性の外）。区間 Tx が始まった後に来た場合は Tx 内の既存の扱い（拒否は `0A000`・`25001`）で区間全体を rollback する。受理を広げるのは #3533。生きている区間 Tx の中の `COPY` は Tx に積む。
-- 区間より前に自動コミットで実行された `SET` は、区間 Tx の開始前なら失敗でも戻らない（Tx 開始後の `SET` は戻る）。
 - 上限の適用・期限切れ・切断の wire テストの固定は #4322、台帳と crash は #4324（下の「実装記録（#4324）」。commit 失敗の固定と fault-injection の注入点は #4323 で実装済み。下の「実装記録（#4323）」）、越境と `55P03` の情報量は #4325（下の「実装記録（#4325）」で実装済み）。
 
 ### テスト
@@ -548,10 +547,52 @@ SQL-69・ERR-6・WIRE-11・WIRE-19 ポインタ、TASK-355）。従来の `25P01
   受入基準が、生きている区間 Tx の扱いを変えないとしている）。
 - 生きている区間 Tx の `ROLLBACK` では、区間 Tx の開始より前に自動コミットされた効果と `SET` は戻らない。
   対応しない（巻き戻し先を Tx 開始の直前とする #4321 の設計を変えない）。後の文の失敗で `SET` を戻すのは
-  #4554。
+  実装済み（「実装記録（#4554）」節）。
 - 簡易クエリの `COMMIT; <文>` は Tx の外でも `0A000` のままで、メッセージ全体を実行しない
   （1 メッセージの commit は高々 1 回という不変条件のため）。受け皿は #3534（F23）。PG17.11 は `SET ...; COMMIT; ROLLBACK`
   などを警告つきで受理し、`COMMIT` より前の `SET` とカーソルは残る。
+
+## 実装記録（#4554）
+
+同じ区間（簡易クエリの 1 通・拡張クエリの Sync まで）の後の文が失敗したら、区間内の `SET`／`RESET` を
+区間の開始前へ戻す（SQL-71・TASK-356・WIRE-11・WIRE-16 ポインタ）。成功すれば残る。簡易クエリは従来から
+同じで、本番コードの変更は拡張クエリだけ。
+
+| 項目 | 内容 |
+| ---- | ---- |
+| 戻す設定 | 取得モード・`TimeZone`・`search_path`（世代と組）・`row_security`・`statement_timeout`・`hnsw.*`・現在ロール・`SESSION CHARACTERISTICS` の既定（`SessionState::restore_settings_from`） |
+| 戻さないもの | 関数・一時表・シーケンスの状態・認証時の束縛・DDL 権限・reset 値。自動コミット済みの効果と食い違わせない |
+| 順序 | 区間 Tx があれば Tx の開始直前の写しへ全体を戻し、次に設定だけを区間の開始時点へ戻す |
+| 対象の失敗 | Parse・Bind・Describe・Execute・COPY の失敗、期限切れ、区間 Tx 中の `'Q'` の拒否、Sync の commit の失敗 |
+| commit 後の失敗 | Sync の同期レプリケーション未確認は commit 済みのため戻さない。Execute の自動コミット後に応答だけが失敗した場合は設定だけが戻る |
+| `DISCARD ALL` | Execute の成功直後に戻り先を差し替え、後の失敗で前のロール・設定へ戻らない |
+
+戻したロールの権限は現在のカタログで判定するため、区間の途中で取り消された権限は使えない。
+`TimeZone` の ParameterStatus は、失敗した区間では送らない。
+
+### PG17 の照合
+
+`scripts/pg17_compare.sh scripts/pg17_compare/extended_sync`（`postgres:17`〔17.12〕と `postgres:17.11`）の
+9 シナリオ中 7 件が両方で一致した。追加した 2 件の差は次のとおり（中身は 17.12 の記録で確認した）。
+
+| 形 | PG17 | 本実装 |
+| -- | ---- | ------ |
+| `set_reverted_on_failure.scn` の `TimeZone` の初期値の表記 | `Etc/UTC`（コンテナの設定） | `UTC` |
+| 同、区間内の `CREATE TEMP TABLE` の後の失敗 | 表は残らない | 表は残る（自動コミット。#3533） |
+| `SET a; COMMIT; SET b; <失敗>`、`SET a; ROLLBACK; SET b; <失敗>`、前の Sync から続く Tx の `COMMIT; SET b; <失敗>` | b が戻る | b が残る |
+| `SET; BEGIN; <失敗>` の後の `ROLLBACK` | `SET` も戻る | `SET` は残る |
+| `SET; INSERT; ROLLBACK` | `SET` も戻る | `SET` は残る |
+
+下 3 行（`set_reverted_control_forms.scn`）は区間の途中の Tx 制御文をまたぐ形で、戻り先は変えていない。
+同じサイクルで `BEGIN`・`COMMIT`・`ROLLBACK` が成功した後の区間は、失敗しても設定を区間の開始時点へは戻さない。
+
+### 照合していない形
+
+- `Sync` の前に割り込んだ簡易クエリが失敗した場合、先行する `SET` は残る。ハーネスは溜まった拡張命令に `Sync` を
+  足すため照合していない。
+- `SKIP LOCKED` で writer を取れなかった文の後の Tx の外の `ROLLBACK` は、区間の開始時点へ戻す
+  （従来はその文の時点まで）。
+- Tx を開始していない区間の `ROLLBACK` が `25P01` で失敗した場合も、失敗した区間として `SET` を戻す。
 
 ## スコープ外・申し送り
 
