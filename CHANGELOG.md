@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `RESET ALL` と `DEALLOCATE ALL` を受理した（Issue #4575・WIRE-27 ポインタ。範囲と PG17 との差は [discard-all.md](docs/design/discard-all.md)「実装記録（#4575）」）。`RESET ALL` は設定だけを起動時の値へ戻し、`DEALLOCATE ALL` は名前付きの準備済み文を消す。あわせて、先行 Execute のある Sync サイクルへ割り込んだ簡易クエリの `DISCARD ALL` を `25001` にした。
+  BREAKING CHANGE: 公開 enum `sql::allowlist::Statement`・`sql::SqlOutcome` に variant `ResetAll`・`DeallocateAll` を追加した（網羅 `match` の下流は腕の追加が必要）。割り込んだ `DISCARD ALL` は成功しなくなる。公開 API に `SessionTransaction::take_deallocate_all`・`sql::statement_splitter::is_discard_all_statement` を追加した。
 - 拡張クエリの Sync 区間で、書き込みをする利用者定義関数を呼ぶ `SELECT`（`FROM` なし・`WHERE` 内・`FROM` の集合返却）を区間の暗黙 Tx に載せた（Issue #4569・SQL-71・WIRE-11 ポインタ。判断は [wire-extended-query-bind-execute-sync.md](docs/design/wire-extended-query-bind-execute-sync.md)「実装記録（#4569）」）。**挙動の変更**: 後の文の失敗や `ROLLBACK` で関数の書き込みが残らない。呼び出しの後は Sync まで writer を保持し、同じ区間の後続の文は Tx の中の扱いになる。Sync の前に割り込んだ簡易クエリは `0A000` になる。組み込みの `generate_series` を `FROM` に置く文は、簡易クエリの自動コミットを含めて writer を待たなくなる。
   BREAKING CHANGE: 公開 API `core::EngineCore::sync_section_starts_with` の引数に `&sql::mode::SessionState` を追加した（呼び出し側は実行に使うセッションを渡す）。
 - 失敗した Tx の中の、結果列を持つ portal の Describe(Portal) を `25P02` にした（Issue #4574・WIRE-27・WIRE-11 ポインタ。判断は [sql-cursor-with-hold.md](docs/design/sql-cursor-with-hold.md)「実装記録（#4574）」）。結果列の無い portal（`ROLLBACK` など）は `NoData` のまま。**挙動の変更**: Sync を挟まずに Bind した後の簡易クエリの失敗や期限切れの後に `SELECT` などの portal を Describe すると、列情報ではなく `25P02` が返る。公開 API の変更はない。
