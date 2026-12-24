@@ -130,6 +130,7 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
   未照合）。同一 Sync サイクル内
   での `COMMIT` 後の挙動（`Done` portal の完了タグ再送）は変えない。名前付き
   prepared statement〔`PreparedStatementStore`〕は Sync を越えて残る。
+- 失敗した Tx の中では、破棄済みの portal を含め、見つからない portal の Describe(Portal) は `25P02`（#4571。PG17 との差は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)「PG17 との差」）。
 
 ## Execute と応答整形の共有（第 2 の実行器を作らない）
 
@@ -172,7 +173,7 @@ Sync バッチ内で後続のメッセージが失敗しても、先に commit �
 
 | 事象 | wire_code |
 | --- | --- |
-| 未定義 statement／portal への参照・名前付き statement／portal の重複作成・`Failed` 状態の portal への再 Execute | `08P01`（`ProtocolViolation`） |
+| 未定義 statement／portal への参照・名前付き statement／portal の重複作成・`Failed` 状態の portal への再 Execute（失敗した Tx の Describe(Portal)・Execute を除く。これらは `25P02`） | `08P01`（`ProtocolViolation`） |
 | Bind のパラメータ数不一致・format code 個数不正 | `08P01` |
 | 結果 format code の個数不正・値不正（0/1 以外） | `08P01`（`ResultFormats::resolve`） |
 | Bind のパラメータ format code が binary 指定で対象スロットが text 系以外（WIRE-12・#1171）・結果 format code が非対応型の列を binary 指定（WIRE-14。`VECTOR`／`Computed{ty: None}`。`id`・`NUMERIC` は Issue #2442 でバイナリ対応済み。TABLE-13・Issue #886 の `BOOLEAN`／`BYTEA` も同様） | `0A000`（`FeatureNotSupported`） |
