@@ -124,6 +124,7 @@ fn set_search_path_values_are_not_scanned_as_relations() {
     assert_eq!(show(&core, &mut s), "truncate, public");
 }
 
+// intentional: docs/design/schema-tenant-namespace.md
 #[test]
 fn invalid_values_fail_closed_without_changing_the_value() {
     let (core, _g) = new_core("sp-invalid");

@@ -41,7 +41,7 @@ fn serve(label: &str) -> (Vec<TcpStream>, temp_db::CleanupGuard) {
     ));
     for (n, (_, tenant, _)) in USERS.iter().enumerate() {
         let ctx =
-            PolicyContext::with_visibilities(*tenant, [Visibility::Public, Visibility::Private])
+            PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
                 .expect("valid tenant");
         for i in 0..=n {
             let sql = format!(
@@ -230,7 +230,8 @@ fn deallocate_all_removes_named_statements_and_keeps_bound_portals() {
 #[test]
 fn deallocate_all_survives_rollback_and_later_failures() {
     let (mut s, _g) = connect("wire27-dealloc-rollback");
-    let failures: [(&str, fn(&mut TcpStream)); 3] = [
+    type Failure = fn(&mut TcpStream);
+    let failures: [(&str, Failure); 3] = [
         ("rollback", |s| {
             ok(s, "BEGIN");
             ok(s, "DEALLOCATE ALL");
@@ -363,6 +364,7 @@ fn interrupting_discard_all_follows_the_prior_executes() {
     ok(&mut s, "ROLLBACK");
 }
 
+// intentional: docs/design/discard-all.md
 #[test]
 fn interrupting_discard_all_cancels_the_section_write() {
     let (mut s, _g) = connect("wire27-interrupt-insert");
