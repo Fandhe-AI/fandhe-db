@@ -430,6 +430,7 @@ class Q2RunTest(unittest.TestCase):
         with self.assertRaises(pc.ScenarioError):
             pc.run(_ScriptedConn(), pc.parse_scenario("Q2 SELECT 1\n", "pg"), io.StringIO())
 
+
 class InterruptingQueryTest(unittest.TestCase):
     """`QI`（Issue #4574）は Sync を足さずに簡易クエリを流す。`""` は無名の名前。"""
 
