@@ -1243,7 +1243,7 @@ impl PortalStore {
     }
 
     /// Close(Statement) が対象 statement から作った portal をまとめて閉じる。
-    /// PostgreSQL 17 は閉じないが、本 DB は閉じる（拒否側の差。`docs/design/discard-all.md`「PG17 との差」）。
+    /// プロトコル文書の記述に従う。PostgreSQL 17 の実装は閉じない（`docs/design/discard-all.md`「PG17 との差」）。
     fn remove_all_for_statement(
         &mut self,
         statement_name: &str,
@@ -3897,7 +3897,7 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
 // ---------------------------------------------------------------------------
 
 /// Close（'C'）を処理する。statement 対象はその statement から作られた
-/// portal もまとめて閉じる（PostgreSQL 17 は閉じない。`docs/design/discard-all.md`）。存在しない名前を
+/// portal もまとめて閉じる（PostgreSQL 17 の実装は閉じない。`docs/design/discard-all.md`）。存在しない名前を
 /// 渡しても失敗させない（これは PostgreSQL と同じ挙動）。
 pub(crate) fn handle_close<S: WireStream>(
     stream: &mut S,

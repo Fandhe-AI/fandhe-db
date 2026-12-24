@@ -30,7 +30,7 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
 | Describe（'D' 種別 P） | portal の `RowDescription`／`NoData`（`ParameterDescription` は返さない） |
 | Execute（'E'） | portal を実行し、`max_rows` に応じて分割送出する（`PortalSuspended`／`CommandComplete`） |
 | Sync（'S'） | エラー後の同期回復モードを解除し、`ReadyForQuery` を返す。portal は `Idle`／`Failed` では全破棄、明示トランザクション中（`InTransaction`）は同世代で Bind した名前付き portal のみ保持し無名は破棄する（PR #1013 codex P1・Issue #1174） |
-| Close（'C'） | statement／portal を解放（未存在名も成功）。statement の Close は派生 portal も閉じる（PG17 は閉じない。[discard-all.md](discard-all.md)「PG17 との差」） |
+| Close（'C'） | statement／portal を解放（未存在名も成功）。statement の Close は派生 portal も閉じる（PostgreSQL のプロトコル文書のとおり。PG17 の実装は閉じない。[discard-all.md](discard-all.md)「PG17 との差」） |
 | Flush（'H'） | 出力を flush するのみ（`ReadyForQuery` は送らない） |
 
 ## エラー後の同期回復（ignore-till-sync）

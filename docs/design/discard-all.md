@@ -163,7 +163,7 @@ PG17 の同等文の並びと、本 DB の状態の対応は次のとおり。
 | 引用した `RESET "all"`・`DEALLOCATE "all"` | `42704`・`26000` | `ALL` として実行 | 字句解析が引用の有無を保たない（`DISCARD "ALL"` と同じ） |
 | `DO` の中の `RESET ALL`・`DEALLOCATE ALL` | 成功 | `0A000` | 意図した差（`SET` と同じく本体では実行しない） |
 | 消えた準備済み文への Bind | `26000` | `08P01` | 既存の差 |
-| `Close(S, <名前>)` の後の、その文から作った portal の Execute（無名の文を解析し直した後の `Close(S, "")` を含む） | 実行できる（文の Close は portal を閉じない） | `08P01`（portal も閉じる） | 本 Issue より前からの拒否側の差。`DEALLOCATE ALL` で残した名前付きの portal は対象外。受け皿の Issue は未起票 |
+| `Close(S, <名前>)` の後の、その文から作った portal の Execute（無名の文を解析し直した後の `Close(S, "")` を含む） | 実行できる（文の Close は portal を閉じない） | `08P01`（portal も閉じる） | 意図した差（本 Issue より前から）。PostgreSQL 17 のプロトコル文書は「文を閉じると、その文から作った portal も閉じる」と定めており、本 DB はその記述に従う。PG17 の実装は閉じない。`DEALLOCATE ALL` で残した名前付きの portal は対象外 |
 | 区間 Tx が生きている間に割り込んだ `RESET ALL`・`DEALLOCATE ALL` | 成功 | `0A000` | 意図した差（下の段落） |
 | `SHOW`・通知の `TimeZone` の既定 | `Etc/UTC` | `UTC` | 既存の差 |
 
@@ -178,4 +178,4 @@ Issue は無い。
 - `DEALLOCATE <名前>` の受理（「実装記録（#4575）」の理由）
 - `DISCARD PLANS`／`SEQUENCES`／`TEMP` の個別形の受理
 - 実行中の portal を残す PG17 の細部の一致（差として記録）
-- 文の Close(Statement) が派生 portal を閉じる扱いを PG17 に揃えること（本 Issue より前からの拒否側の差。受け皿の Issue は未起票）
+- 文の Close(Statement) が派生 portal を閉じる扱いを PG17 の実装に揃えること（プロトコル文書の記述に従うため、揃えない）
