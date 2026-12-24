@@ -378,7 +378,7 @@ fn restored_role_uses_the_current_privileges() {
     succeeded(&simple(&mut sv.s, "SET ROLE other_r"));
     parse_bind_execute(&mut sv.s, "RESET ROLE");
     send_length_prefixed_message(&mut sv.s, b'H', b"");
-    for expected in [b'1', b'2', b'C'] {
+    for expected in *b"12C" {
         assert_eq!(read_message(&mut sv.s).0, expected);
     }
     admin(&sv.core, TENANT, "REVOKE SELECT ON t FROM other_r");
@@ -554,7 +554,7 @@ fn sections_containing_transaction_control_keep_their_current_targets() {
     // Sync の前に割り込んだ簡易クエリの失敗。
     parse_bind_execute(s, a);
     send_length_prefixed_message(s, b'H', b"");
-    for expected in [b'1', b'2', b'C'] {
+    for expected in *b"12C" {
         assert_eq!(read_message(s).0, expected);
     }
     errored(&simple(s, FAILING_READ), "42501");
