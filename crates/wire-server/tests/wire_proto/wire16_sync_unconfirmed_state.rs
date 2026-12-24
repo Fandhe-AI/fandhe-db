@@ -155,8 +155,8 @@ fn explicit_tx_rollback_leaves_nothing() {
 fn autocommit_ddl_keeps_its_own_error() {
     let w = unconfirmed("wire16-unconfirmed-ddl", true);
     let mut a = Conn::open(&w, 0);
-    let reply = a.query("CREATE VIEW v AS SELECT nope FROM docs");
-    assert_not_committed(&reply, "42703");
+    let reply = a.query("CREATE POLICY p1 ON missing_t USING (lang = 'x')");
+    assert_not_committed(&reply, "42P01");
     a.assert_no_foreign_private();
 }
 
