@@ -4638,3 +4638,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
   - `SET; BEGIN; <失敗>; ROLLBACK` と `SET; INSERT; ROLLBACK` で `SET` が残る点は対応しない（理由は `wire-extended-query-bind-execute-sync.md`「実装記録（#4554）」）。
   - `Sync` の前に割り込んだ簡易クエリの `DISCARD ALL` を受理する点（PG17.11 は `25001`）は #4575。
 - 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4554）」。
+
+## Issue #4574: 失敗した Tx の、生きている portal の Describe を PostgreSQL 17 に揃える（WIRE-27・WIRE-11 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成・公開 API の変更なし。
+- 変更: wire-server の `extended_query.rs`（engine は doc コメントだけ）。照合ドライバ `scripts/pg17_compare.py` に `QI` と無名の名前を追加。
+- **挙動の変更**: 失敗した Tx では、結果列を持つ portal の Describe(Portal) は `25P02`。
+- 記録先: `sql-cursor-with-hold.md`「実装記録（#4574）」、`42703` の段の差は `wire-extended-query-bind-execute-sync.md`。
