@@ -3806,13 +3806,12 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
     state.ignored_copy_messages = 0;
 
     let mut sync_error: Option<HandlerError> = None;
-    if let Some(section) = state.section.take() {
+    if failed {
+        // 失敗の片付けは `post_auth_loop` が済ませている。残っていれば（Tx 未開始の区間を含め）防御的に戻す。
+        state.rollback_section(session, txn);
+    } else if let Some(section) = state.section.take() {
         if section.tx_start.is_some() {
-            if failed {
-                // 失敗の片付けは `post_auth_loop` が済ませている。残っていれば防御的に破棄する。
-                txn.abort_implicit();
-                section.restore_after_failure(session);
-            } else if txn.is_sync_section_active() {
+            if txn.is_sync_section_active() {
                 // commit 前に読む。行ロックだけの区間は実際の commit を行わないため注入の対象外にする。
                 #[cfg(feature = "fault-injection")]
                 let had_writes = txn.implicit_has_writes();
@@ -5652,6 +5651,51 @@ mod tests {
             );
             assert!(state.section.is_none(), "{sql}");
             assert!(out.is_empty(), "{sql}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 失敗した区間が Sync まで残っていれば、区間 Tx が未開始でも設定を区間の開始前へ戻す（Issue #4554）。
+    #[test]
+    fn sync_after_failure_restores_settings_of_a_leftover_section() {
+        use engine::kernel::CpuScalarProvider;
+        use engine::storage::Storage;
+        let path = std::env::temp_dir().join(format!(
+            "section-leftover-{}-{:?}.redb",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let storage = Storage::open(&path).expect("open storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client =
+            std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+        for started in [false, true] {
+            let mut session = engine::sql::mode::SessionState::default();
+            let start = session.clone();
+            core.execute_sql_in_session(&test_ctx(), &mut session, "SET statement_timeout = 1111")
+                .expect("set");
+            assert_ne!(session.statement_timeout(), start.statement_timeout());
+            let mut txn = engine::sql::transaction::SessionTransaction::new(
+                engine::sql::transaction::TransactionLimits::default(),
+            );
+            let mut state = ExtendedQueryState::new();
+            state.ignore_till_sync = true;
+            state.section = Some(SyncSection {
+                start: start.clone(),
+                tx_start: started.then(|| session.clone()),
+                autocommitted_effect: false,
+            });
+            std::io::Write::write_all(&mut client, &4i32.to_be_bytes()).expect("sync body");
+            let got = handle_sync(&mut server, &core, &mut session, &mut state, &mut txn);
+            assert!(matches!(got, Ok(LoopSignal::Continue)), "{started}");
+            assert!(state.section.is_none(), "{started}");
+            assert_eq!(
+                session.statement_timeout(),
+                start.statement_timeout(),
+                "{started}"
+            );
         }
         let _ = std::fs::remove_file(&path);
     }
