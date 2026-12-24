@@ -1537,6 +1537,129 @@ mod temp_db;
 mod tests {
     use super::*;
 
+    /// 1 メッセージを実行し、受信した全バイトを返す。
+    fn respond<'e>(
+        engine: &'e EngineCore,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        sql: &str,
+    ) -> Vec<u8> {
+        let (mut server, mut client) = loopback_pair();
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            client.read_to_end(&mut buf).expect("read_to_end");
+            buf
+        });
+        execute_and_respond(&mut server, engine, ctx, session, txn, sql, None).expect("respond");
+        drop(server);
+        reader.join().expect("reader thread")
+    }
+
+    fn contains(bytes: &[u8], needle: &str) -> bool {
+        bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+    }
+
+    /// 確認の来ない調停役を持つ engine と、表 `docs`。
+    fn unconfirmed_engine(path: &std::path::Path) -> EngineCore {
+        use engine::storage::{
+            SyncCommitConfig, SyncCommitCoordinator, SyncCommitStage, SyncTimeoutAction,
+        };
+        let mut storage = engine::storage::Storage::open(path).expect("open storage");
+        storage.enable_change_log().expect("enable change log");
+        storage
+            .create_table(&engine::catalog::TableSchema::new(
+                "docs",
+                vec![engine::catalog::ColumnDef::new(
+                    "lang",
+                    ColumnType::Text,
+                    false,
+                )],
+            ))
+            .expect("create table");
+        let coordinator = std::sync::Arc::new(SyncCommitCoordinator::new(SyncCommitConfig {
+            standbys: vec!["standby".to_string()],
+            stage: SyncCommitStage::On,
+            timeout: Some(std::time::Duration::from_millis(100)),
+            on_timeout: SyncTimeoutAction::Reject,
+        }));
+        EngineCore::from_storage(storage, Box::new(engine::kernel::CpuScalarProvider))
+            .with_sync_commit(coordinator)
+    }
+
+    /// 応答境界に残る未確認の commit を、このスレッドで作る。
+    fn leave_pending_commit(engine: &EngineCore, ctx: &PolicyContext, id: u64) {
+        let sql = format!(
+            "INSERT INTO docs (id, lang) VALUES ({id}, 'x') USING OPERATION_ID 'pending-{id}'"
+        );
+        engine
+            .execute_sql_in_session(ctx, &mut SessionState::default(), &sql)
+            .expect("insert");
+    }
+
+    fn tenant_ctx() -> PolicyContext {
+        PolicyContext::with_visibilities("tenant-a", [engine::storage::Visibility::Public])
+            .expect("valid tenant")
+    }
+
+    /// 確認が取れない分岐は、暗黙トランザクションを破棄してから `ReadyForQuery`（`I`）を書く
+    /// （WIRE-16・ERR-5）。
+    #[test]
+    fn unconfirmed_wait_abandons_the_implicit_transaction() {
+        let path = temp_db::unique_db_path("unconfirmed-implicit");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+        leave_pending_commit(&engine, &ctx, 1);
+
+        let received = respond(
+            &engine,
+            &ctx,
+            &mut session,
+            &mut txn,
+            "SELECT id FROM docs LIMIT 1; \
+             INSERT INTO docs (id, lang) VALUES (2, 'x') USING OPERATION_ID 'q-2'; \
+             SELECT id FROM docs LIMIT 1",
+        );
+
+        assert!(contains(&received, "XX000"));
+        assert_eq!(received.last().copied(), Some(b'I'));
+        assert_eq!(
+            txn.status(),
+            engine::sql::transaction::TransactionStatus::Idle
+        );
+        leave_pending_commit(&engine, &ctx, 3);
+    }
+
+    /// 明示トランザクション中に確認が取れなければ `Failed` になり、`ROLLBACK` まで文を受け付けない
+    /// （SQL-31・ERR-5）。
+    #[test]
+    fn unconfirmed_wait_fails_the_explicit_transaction() {
+        let path = temp_db::unique_db_path("unconfirmed-explicit");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+        let select = "SELECT id FROM docs LIMIT 1";
+
+        respond(&engine, &ctx, &mut session, &mut txn, "BEGIN");
+        leave_pending_commit(&engine, &ctx, 1);
+        let received = respond(&engine, &ctx, &mut session, &mut txn, select);
+        assert!(contains(&received, "XX000"));
+        assert_eq!(received.last().copied(), Some(b'E'));
+
+        let received = respond(&engine, &ctx, &mut session, &mut txn, select);
+        assert!(contains(&received, "25P02"));
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(received.last().copied(), Some(b'I'));
+    }
+
     /// `ALTER ... OWNER TO` のコマンドタグは対象の種別ごとの `ALTER <種別>`（Issue #2236）。
     #[test]
     fn alter_owner_tag_follows_the_target_kind() {
