@@ -402,22 +402,27 @@ fn statements_while_failed_are_rejected_before_parsing_except_rollback() {
 }
 
 #[test]
-fn commit_or_rollback_without_begin_is_rejected() {
+fn commit_or_rollback_without_begin_warns_and_succeeds() {
     let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let caller = ctx("tenant-a");
     let mut session = SessionState::default();
     let mut txn = engine.new_session_transaction();
 
-    let err = engine
-        .execute_sql_in_txn(&caller, &mut session, &mut txn, "COMMIT")
-        .expect_err("commit without begin");
-    assert_eq!(err.wire_code(), "25P01");
-    let err = engine
-        .execute_sql_in_txn(&caller, &mut session, &mut txn, "ROLLBACK")
-        .expect_err("rollback without begin");
-    assert_eq!(err.wire_code(), "25P01");
-    assert_eq!(txn.status(), TransactionStatus::Idle);
+    for sql in ["COMMIT", "ROLLBACK"] {
+        let notices = engine::notice::StatementNotices::enter();
+        engine
+            .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
+            .expect(sql);
+        let got = notices.finish();
+        assert_eq!(got.len(), 1, "{sql}");
+        assert_eq!(got[0].sqlstate, "25P01", "{sql}");
+        assert_eq!(
+            got[0].message, "there is no transaction in progress",
+            "{sql}"
+        );
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+    }
 }
 
 #[test]

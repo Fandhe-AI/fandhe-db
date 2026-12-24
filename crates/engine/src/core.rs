@@ -5383,6 +5383,12 @@ impl EngineCore {
         )
     }
 
+    /// 区間 Tx に載せずに単独実行する文が、後の `ROLLBACK` で取り消せない効果を持たないと確認できるか
+    /// （Issue #4540）。確認できない文は `false`（fail-closed）。
+    pub fn rollback_leaves_no_effect(prepared: &PreparedSql) -> bool {
+        crate::sql::statement_splitter::leaves_no_persistent_effect(&prepared.tokens)
+    }
+
     /// Sync 区間の暗黙 Tx を開始する。`section_session` は区間の最初の Execute 時点の写しで、
     /// 失敗時の巻き戻し先になる。`Ok(false)` は `SKIP LOCKED` で writer を取れず Tx を作らなかった
     /// （呼び出し側はその文を単独の自動コミットへ回す）。
@@ -13027,11 +13033,8 @@ impl EngineCore {
                 ),
             ),
             // WIRE-15・TASK-218: カーソルは明示トランザクション内でのみ有効
-            // （`sql::cursor` モジュールドキュメント参照）。トランザクション
-            // 文脈を持たない本エントリポイントでは、`DECLARE` は「トランザク
-            // ション外」（`25P01`。`COMMIT`/`ROLLBACK` を `Idle` で送った場合と
-            // 同じ分類）、`FETCH`／`CLOSE` は対象カーソルが存在し得ないため
-            // `34000` で拒否する。
+            // （`sql::cursor` モジュールドキュメント参照）。本入口では `DECLARE` を `25P01`、
+            // `FETCH`／`CLOSE` を `34000` で拒否する。
             ParsedSql::Cursor(stmt) => match stmt {
                 crate::sql::cursor::CursorStatement::Declare { .. } => {
                     Err(crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction)

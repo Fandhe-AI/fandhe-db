@@ -766,8 +766,9 @@ fn post_auth_loop<'e, S: WireStream>(
                             stream.flush()?;
                             continue;
                         }
-                        // 区間の写しを持ち越さない（簡易クエリが `BEGIN`／`COMMIT` で状態を変えうる）。
-                        extended.section = None;
+                        // 区間は持ち越さない（簡易クエリが `BEGIN`／`COMMIT` で状態を変えうる）。写しと効果の
+                        // 記録はこの 1 通にだけ引き継ぐ（Issue #4540）。
+                        let carried = extended.hand_over_section_to_simple_query();
                         // SQL-66・Issue #1921・#4351: 他セッションの CREATE／DROP FUNCTION を実行前に反映する。
                         // Tx 対応の入口を使い、関数 DDL を積んだ Tx では確定済みカタログへ戻さない。
                         // 失敗したら本文を実行せず、`XX000` と失敗状態の `ReadyForQuery` を返す。
@@ -786,7 +787,7 @@ fn post_auth_loop<'e, S: WireStream>(
                         // クライアントは切断済みのつもりで応答を待たなくなる一方サーバー側は接続スロットを
                         // 保持し続けてしまう（`P`／`D` 分岐と同じ判定作法）。
                         match crate::simple_query::execute_and_respond(
-                            stream, engine, ctx, session, txn, text,
+                            stream, engine, ctx, session, txn, text, carried,
                         )? {
                             crate::extended_query::LoopSignal::Continue => {}
                             crate::extended_query::LoopSignal::Closed => return Ok(()),

@@ -314,6 +314,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 - 現状の固定（#4321 の前）だった `wire11_idle_sync_autocommit.rs` は、#4321 で `wire11_idle_sync_implicit_txn.rs` へ改め、新しい挙動を固定した。上表は #4321 の前の実測で、再照合は「実装記録（#4321）」節。
 - SQLSTATE は全形で一致した（`23505`・`22012`・`42601`・`42P01`・`08P01`・`22P02`）。写像の差は出ていない。
 - `COMMIT` の可否は本実装が Tx の外の `COMMIT` を `25P01` で拒むことによる（簡易クエリでも同じ）。
+  この差は #4540 で解消した（「実装記録（#4540）」節）。
 - 未照合: portal の寿命（Sync を越える保持・失効）。明示 Tx の中の Sync の扱い。
 
 ## Sync 区間の暗黙トランザクション（設計。Issue #4320・WIRE-11・RECOVER-5・RECOVER-6・RECOVER-12・SQL-31・SQL-46 のポインタ）
@@ -374,7 +375,7 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 
 ### 照合していない形（推測で揃えない。申し送り）
 
-- 区間 Tx が始まる前の `COMMIT`・`ROLLBACK`: 今の `25P01` を維持する（暫定）。PG17 との照合は #4321。
+- 区間 Tx が始まる前の `COMMIT`・`ROLLBACK`: PG17 と同じ警告つきの成功（#4540 で確定。「実装記録（#4540）」節）。
 - 区間内の `ROLLBACK`（Tx が生きているとき）: 区間 Tx を破棄して `ROLLBACK` タグを返す（暫定）。
 - `COPY FROM STDIN`: 書き込みとして区間 Tx を始めるか生きている区間 Tx に積む（`commit_copy_in_txn` の入口）。COPY 中のエラーは区間全体を rollback する。`COPY TO` は読み取り。「拡張クエリは暗黙 Tx を持たない」前提のコメントの更新は #4321（暫定）。
 - 区間 Tx が生きている間の簡易クエリ（'Q'）: fail-closed の仮置きとして `0A000` で区間全体を rollback する。PG17 の照合は #4321（暫定）。
@@ -426,11 +427,10 @@ scripts/pg17_compare.sh scripts/pg17_compare/extended_sync
 | 区間内の `ROLLBACK`（Tx が生きている） | 一致 |
 | 書き込みの後の `BEGIN READ ONLY` | 一致（昇格後の書き込みは `25006`。writer は commit まで保持） |
 | 区間内の `DECLARE`（`WITHOUT HOLD`） | 一致（`25P01` で区間全体を rollback）。`WITH HOLD` は区間 Tx 内で宣言し Sync の commit 後へ持ち越す |
-| 区間先頭の `COMMIT`・`ROLLBACK`（Tx の外） | 差。PG17 は警告つきで完了し、本実装は `25P01`（簡易クエリでも同じ既存の契約） |
+| 区間先頭の `COMMIT`・`ROLLBACK`（Tx の外） | #4321 の時点は差（本実装は `25P01`）。#4540 で一致 |
 
 ### 意図的な差・暫定
 
-- Tx の外の `COMMIT`・`ROLLBACK` の `25P01`（上表。受け皿 #3672）。
 - DDL・一時表向けの文・分割実行 DML・`COPY` は区間 Tx を開始せず、単独の自動コミットで実行する（暫定。区間の原子性の外）。区間 Tx が始まった後に来た場合は Tx 内の既存の扱い（拒否は `0A000`・`25001`）で区間全体を rollback する。受理を広げるのは #3533。生きている区間 Tx の中の `COPY` は Tx に積む。
 - 区間より前に自動コミットで実行された `SET` は、区間 Tx の開始前なら失敗でも戻らない（Tx 開始後の `SET` は戻る）。
 - 上限の適用・期限切れ・切断の wire テストの固定は #4322、台帳と crash は #4324（下の「実装記録（#4324）」。commit 失敗の固定と fault-injection の注入点は #4323 で実装済み。下の「実装記録（#4323）」）、越境と `55P03` の情報量は #4325（下の「実装記録（#4325）」で実装済み）。
@@ -507,6 +507,50 @@ Sync での commit の失敗と緊急応答を固定した（WIRE-11・RECOVER-5
 
 - `wire_proto/wire11_sync_section_tenant_isolation.rs`（時間に依存しない。束ねる）
 - `wire4325_sync_section_tenant_writer.rs`（`55P03`・持続時間・切断。待機と期限に依存するため単独）
+
+## 実装記録（#4540）
+
+Tx の外の `COMMIT`・`ROLLBACK` を、PG17 と同じ警告（`WARNING`・`25P01`）つきの成功にした（SQL-31・
+SQL-69・ERR-6・WIRE-11・WIRE-19 ポインタ、TASK-355）。従来の `25P01` のエラーに依存するクライアントには
+破壊的変更になる。区間の先頭に置いても区間は止まらず、後の文が実行される。
+
+### 成功にする前に塞いだ経路
+
+| 経路 | 扱い |
+| ---- | ---- |
+| 報告なしに失われた区間 Tx への `COMMIT`・`ROLLBACK` | 実行の前に生存を検査し、`54000`／`XX000` を返す（従来は engine の `25P01` が最後の歯止めだった） |
+| 区間 Tx に載らない文（DDL・`COPY`・`DECLARE ... WITH HOLD`・利用者定義関数の呼び出し等）の後の `ROLLBACK` | 取り消せないため `25P01` のエラーのまま。効果が無いと確認できる文（読み取り・`SET`／`RESET`・Tx 制御）だけを許可し、判定できない文は効果ありに倒す。`COMMIT` は確定済みの結果と一致するため成功 |
+| Tx を開始していない区間の `SET` → `ROLLBACK` | セッションを区間の写しへ戻す（`SET ROLE`・`search_path` を含む）。`COMMIT` はそのまま残し、区間を終える |
+| `nextval`／`setval` の後の `ROLLBACK`（簡易・拡張） | シーケンスの前進は `ROLLBACK` の取り消し対象ではないため、警告つきの成功（値は戻さない） |
+| `Sync` を送る前に割り込んだ簡易クエリの `ROLLBACK` | Tx 未開始の区間の写しと効果の記録を、その 1 通にだけ引き継ぐ。取り消せない効果があれば `25P01`、無ければ区間の写しへ戻す。区間 Tx が生きていれば従来どおり `0A000` |
+| 簡易クエリの `SET ...; ROLLBACK` | 同じメッセージの直近の境界の状態へ戻してから実行する。同じ範囲に `DECLARE` が成功していれば `25P01` |
+
+### PG17 の照合
+
+`scripts/pg17_compare.sh scripts/pg17_compare/extended_sync`（イメージ `postgres:17.11`）の 7 シナリオが
+全て一致した（`SAME`）。追加した `txn_outside_block.scn` は簡易クエリの警告の水準・SQLSTATE・文言と、
+`SET` の後の `COMMIT`・`ROLLBACK` の結果と、
+`nextval` の後の `ROLLBACK`（簡易・拡張。値が戻らないこと）を照合する。ハーネスは拡張クエリの NoticeResponse を記録しないため、
+拡張側の警告の中身は `wire_proto/sql4540_commit_outside_txn.rs` で固定した。
+
+### 残る差
+
+- `AND CHAIN` は `0A000`（PG17 は Tx の外で `25P01`）。対応しない（オーナー判断で Issue #4540 の対象外。
+  従来のエラーのまま変えない）。
+- 区間 Tx に載らない文（DDL・`COPY`）の後の `ROLLBACK` は `25P01` のエラー。受け皿は #3533。
+- 書き込みをするユーザー定義関数を呼ぶ `SELECT` は区間 Tx を始めず、単独で自動コミットする。後の文が失敗しても
+  書き込みが残り（PG17 は残らない）、後の `ROLLBACK` は `25P01` のエラー。受け皿は #4569。
+- `DECLARE ... WITH HOLD` の後の `ROLLBACK` は `25P01` のエラー。対応しない（カーソルが残るため、
+  破棄できたように見せない fail-closed の扱い）。
+- 簡易クエリの `<書き込み>; ROLLBACK` は `0A000`。対応しない（書き込みの配置の既存の契約を変えない）。
+- 生きている区間 Tx の `COMMIT`・`ROLLBACK` は警告を出さない（PG17 は出す）。対応しない（Issue #4540 の
+  受入基準が、生きている区間 Tx の扱いを変えないとしている）。
+- 生きている区間 Tx の `ROLLBACK` では、区間 Tx の開始より前に自動コミットされた効果と `SET` は戻らない。
+  対応しない（巻き戻し先を Tx 開始の直前とする #4321 の設計を変えない）。後の文の失敗で `SET` を戻すのは
+  #4554。
+- 簡易クエリの `COMMIT; <文>` は Tx の外でも `0A000` のままで、メッセージ全体を実行しない
+  （1 メッセージの commit は高々 1 回という不変条件のため）。受け皿は #3534（F23）。PG17.11 は `SET ...; COMMIT; ROLLBACK`
+  などを警告つきで受理し、`COMMIT` より前の `SET` とカーソルは残る。
 
 ## スコープ外・申し送り
 
