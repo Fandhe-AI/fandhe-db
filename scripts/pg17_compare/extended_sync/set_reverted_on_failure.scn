@@ -1,0 +1,197 @@
+# Issue #4554（SQL-71・WIRE-11・WIRE-16 のポインタ）: 同じ区間の後の文が失敗したときの SET・RESET の扱い。
+# 既知の差: TimeZone の初期値の表記（PG のコンテナは Etc/UTC）と、区間内の CREATE TEMP TABLE の残り方（本実装は自動コミット）。
+# === statement_timeout: 簡易クエリは失敗なら戻り、成功なら残る
+Q SET statement_timeout = 1111; SELECT id FROM no_such_table
+Q SHOW statement_timeout
+Q SET statement_timeout = 1111
+Q SHOW statement_timeout
+Q RESET statement_timeout; SELECT id FROM no_such_table
+Q SHOW statement_timeout
+Q RESET statement_timeout
+# === statement_timeout: 拡張クエリ
+P sa0_0 SET statement_timeout = 1111
+B pa0_0 sa0_0
+E pa0_0
+P sa0_1 SELECT id FROM no_such_table
+B pa0_1 sa0_1
+E pa0_1
+S
+Q SHOW statement_timeout
+P sb0_0 SET statement_timeout = 1111
+B pb0_0 sb0_0
+E pb0_0
+S
+Q SHOW statement_timeout
+P sc0_0 RESET statement_timeout
+B pc0_0 sc0_0
+E pc0_0
+P sc0_1 SELECT id FROM no_such_table
+B pc0_1 sc0_1
+E pc0_1
+S
+Q SHOW statement_timeout
+P sd0_0 RESET statement_timeout
+B pd0_0 sd0_0
+E pd0_0
+S
+# === TimeZone: 簡易クエリは失敗なら戻り、成功なら残る
+QP SET TIME ZONE 'Asia/Tokyo'; SELECT id FROM no_such_table
+Q SHOW TimeZone
+QP SET TIME ZONE 'Asia/Tokyo'
+Q SHOW TimeZone
+QP SET TIME ZONE DEFAULT; SELECT id FROM no_such_table
+Q SHOW TimeZone
+QP SET TIME ZONE DEFAULT
+# === TimeZone: 拡張クエリ
+P sa1_0 SET TIME ZONE 'Asia/Tokyo'
+B pa1_0 sa1_0
+E pa1_0
+P sa1_1 SELECT id FROM no_such_table
+B pa1_1 sa1_1
+E pa1_1
+SP
+Q SHOW TimeZone
+P sb1_0 SET TIME ZONE 'Asia/Tokyo'
+B pb1_0 sb1_0
+E pb1_0
+SP
+Q SHOW TimeZone
+P sc1_0 SET TIME ZONE DEFAULT
+B pc1_0 sc1_0
+E pc1_0
+P sc1_1 SELECT id FROM no_such_table
+B pc1_1 sc1_1
+E pc1_1
+SP
+Q SHOW TimeZone
+P sd1_0 SET TIME ZONE DEFAULT
+B pd1_0 sd1_0
+E pd1_0
+SP
+# === search_path: 簡易クエリは失敗なら戻り、成功なら残る
+Q SET search_path TO pg_temp; SELECT id FROM no_such_table
+Q SHOW search_path
+Q SET search_path TO pg_temp
+Q SHOW search_path
+Q RESET search_path; SELECT id FROM no_such_table
+Q SHOW search_path
+Q RESET search_path
+# === search_path: 拡張クエリ
+P sa2_0 SET search_path TO pg_temp
+B pa2_0 sa2_0
+E pa2_0
+P sa2_1 SELECT id FROM no_such_table
+B pa2_1 sa2_1
+E pa2_1
+S
+Q SHOW search_path
+P sb2_0 SET search_path TO pg_temp
+B pb2_0 sb2_0
+E pb2_0
+S
+Q SHOW search_path
+P sc2_0 RESET search_path
+B pc2_0 sc2_0
+E pc2_0
+P sc2_1 SELECT id FROM no_such_table
+B pc2_1 sc2_1
+E pc2_1
+S
+Q SHOW search_path
+P sd2_0 RESET search_path
+B pd2_0 sd2_0
+E pd2_0
+S
+# === row_security: 簡易クエリは失敗なら戻り、成功なら残る
+Q SET row_security = off; SELECT id FROM no_such_table
+Q SHOW row_security
+Q SET row_security = off
+Q SHOW row_security
+Q RESET row_security; SELECT id FROM no_such_table
+Q SHOW row_security
+Q RESET row_security
+# === row_security: 拡張クエリ
+P sa3_0 SET row_security = off
+B pa3_0 sa3_0
+E pa3_0
+P sa3_1 SELECT id FROM no_such_table
+B pa3_1 sa3_1
+E pa3_1
+S
+Q SHOW row_security
+P sb3_0 SET row_security = off
+B pb3_0 sb3_0
+E pb3_0
+S
+Q SHOW row_security
+P sc3_0 RESET row_security
+B pc3_0 sc3_0
+E pc3_0
+P sc3_1 SELECT id FROM no_such_table
+B pc3_1 sc3_1
+E pc3_1
+S
+Q SHOW row_security
+P sd3_0 RESET row_security
+B pd3_0 sd3_0
+E pd3_0
+S
+# === 区間 Tx がある形（SET → INSERT → SET → 失敗）
+Q CREATE TABLE r4554 (id int PRIMARY KEY)
+P stx_0 SET statement_timeout = 1111
+B ptx_0 stx_0
+E ptx_0
+P stx_1 INSERT INTO r4554 VALUES (1)
+B ptx_1 stx_1
+E ptx_1
+P stx_2 SET row_security = off
+B ptx_2 stx_2
+E ptx_2
+P stx_3 INSERT INTO r4554 VALUES (1)
+B ptx_3 stx_3
+E ptx_3
+S
+Q SHOW statement_timeout
+Q SHOW row_security
+Q SELECT id FROM r4554 ORDER BY id
+# === Parse の失敗
+P e1 SET statement_timeout = 1111
+B q1 e1
+E q1
+P e2 SELEC 1
+S
+Q SHOW statement_timeout
+# === Sync の commit 失敗（遅延 FK）
+Q CREATE TABLE par4554 (id int PRIMARY KEY)
+Q CREATE TABLE chi4554 (id int PRIMARY KEY, pid int REFERENCES par4554 DEFERRABLE INITIALLY DEFERRED)
+P sfk_0 SET statement_timeout = 1111
+B pfk_0 sfk_0
+E pfk_0
+P sfk_1 INSERT INTO chi4554 VALUES (1, 9)
+B pfk_1 sfk_1
+E pfk_1
+S
+Q SHOW statement_timeout
+# === 自動コミット済みの一時表は残り、設定だけが戻る
+P stmp_0 SET statement_timeout = 1111
+B ptmp_0 stmp_0
+E ptmp_0
+P stmp_1 CREATE TEMP TABLE tmp4554 (id int)
+B ptmp_1 stmp_1
+E ptmp_1
+P stmp_2 SELECT id FROM no_such_table
+B ptmp_2 stmp_2
+E ptmp_2
+S
+Q SHOW statement_timeout
+Q SELECT id FROM tmp4554
+# === 先頭の DISCARD ALL の後の失敗は、前の設定へ戻さない
+Q SET statement_timeout = 1111
+P sdis_0 DISCARD ALL
+B pdis_0 sdis_0
+E pdis_0
+P sdis_1 SELECT id FROM no_such_table
+B pdis_1 sdis_1
+E pdis_1
+S
+Q SHOW statement_timeout
