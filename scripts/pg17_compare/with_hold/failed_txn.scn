@@ -82,7 +82,7 @@ Q CLOSE ALL
 @fandhe
 Q CLOSE ALL
 # Issue #4571（WIRE-27 のポインタ）: Sync を越えた portal・見つからない portal の、失敗済みの Tx の Describe(Portal)
-# 無名 portal と、Sync を挟まない簡易クエリはこのドライバでは表せないため含めない。
+# 同じ Sync サイクルの形（無名 portal・`QI` の割り込み）は `failed_txn_live_portal.scn`（Issue #4574）。
 # --- (6) 普通の SELECT の portal
 Q BEGIN
 P s6 SELECT k FROM wh ORDER BY k

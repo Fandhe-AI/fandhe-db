@@ -54,7 +54,8 @@
 //!   重複作成・Bind のパラメータ数不一致・format code の個数不正・値不正（0/1 以外）・パラメータ binary 値の
 //!   長さ不正（WIRE-14）・結果 format code の個数不正・値不正（[`result_encoder::BinaryFormatError`]）・
 //!   body の構造不正（NUL 終端欠落・余剰バイト・負の件数・非 UTF-8・種別バイト不正）・プレースホルダ数超過（WIRE-12）
-//!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`）
+//!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`。生きている portal の Describe は、
+//!   結果列を持てば `25P02`、持たなければ `NoData`）
 //! - `0A000`（`FeatureNotSupported`。「未対応機能」区分を fail-closed なガードとして流用）: Bind の binary
 //!   パラメータで対象スロットが復号非対応（int4/int8/float4/float8/bool/bytea/uuid・numeric〔`NUMERIC` 列・`id`
 //!   スロット〕・time/timestamptz・text 系以外。WIRE-12）・結果 format code が非対応型の列を binary 指定
@@ -911,9 +912,6 @@ struct CursorBinding {
     cursor_id: u64,
     /// Bind 時に `WITH HOLD` の個体へ束縛したか（Describe(Portal) の個体照合・D4 再検査の対象）。
     hold: bool,
-    /// Bind 時に held 登録簿（持ち越した個体）へ束縛したか。失敗済みの Tx では登録簿を引けないため、
-    /// Describe(Portal) の拒否の判別はこの記録で行う（`hold` は Tx 登録簿の `WITH HOLD` も含む）。
-    in_held_registry: bool,
 }
 
 impl CursorBinding {
@@ -2212,24 +2210,10 @@ fn describe_statement_rejected_while_failed(statement: &PreparedStatement) -> bo
     }
 }
 
-/// 失敗済みの Tx の Describe(Portal) を `25P02` で拒否する portal か。held 登録簿の個体へ束縛した
-/// `FETCH`、および束縛を欠く `FETCH`（held を否定できないため fail-closed）が対象。
-fn describe_portal_rejected_while_failed(portal: &Portal, current_generation: Option<u64>) -> bool {
-    let PortalBody::Parsed(parsed) = &portal.body else {
-        return false;
-    };
-    if !matches!(
-        parsed.peel_session_route(),
-        ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
-    ) {
-        return false;
-    }
-    // Sync なしで COMMIT を越えた `WITH HOLD` は Bind 時に Tx 登録簿でも現在は held 登録簿に在るため、
-    // 世代の不一致でも拒否する（fail-closed）。
-    portal
-        .cursor_binding
-        .as_ref()
-        .is_none_or(|b| b.in_held_registry || (b.hold && b.txn_generation != current_generation))
+/// 失敗済みの Tx の Describe(Portal) を `25P02` で拒否する portal か。結果列を持つ portal が対象で、
+/// 結果列の無い portal（`ROLLBACK` など）は `NoData` を返す（PostgreSQL 17 と同じ）。
+fn describe_portal_rejected_while_failed(portal: &Portal) -> bool {
+    portal.columns.is_some()
 }
 
 fn handle_describe_body(
@@ -2337,9 +2321,9 @@ fn handle_describe_body(
                 });
             };
             // `WITH HOLD` の個体へ束縛した `FETCH` portal は、列を返す前に個体の照合と D4 の再検査を行う。
-            // 失敗済みの Tx は、held 登録簿の個体への `FETCH` を照会も閉鎖もせず `25P02` で拒否する。
+            // 失敗済みの Tx は、照会も閉鎖もせず、結果列を持つ portal を `25P02` で拒否する。
             if failed {
-                if describe_portal_rejected_while_failed(portal, txn.in_transaction_generation()) {
+                if describe_portal_rejected_while_failed(portal) {
                     return Err(HandlerError::Sql(
                         engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
                     ));
@@ -2922,7 +2906,6 @@ fn fetch_cursor_binding(
                 txn_generation: txn.active_generation(),
                 cursor_id,
                 hold,
-                in_held_registry: txn.cursor_in_held_registry(name),
             })
         }
         _ => None,
@@ -4702,47 +4685,15 @@ mod tests {
     }
 
     #[test]
-    fn describe_portal_rejection_ignores_non_fetch_portals() {
-        assert!(!describe_portal_rejected_while_failed(
-            &portal_with_bound_bytes(0),
-            None
-        ));
+    fn describe_portal_rejection_depends_only_on_result_columns() {
+        let mut p = portal_with_bound_bytes(0);
+        p.columns = None;
+        assert!(!describe_portal_rejected_while_failed(&p));
+        p.columns = Some(Vec::new());
+        assert!(describe_portal_rejected_while_failed(&p));
         assert!(!describe_statement_rejected_while_failed(
             &PreparedStatement::Empty
         ));
-    }
-
-    #[test]
-    fn describe_portal_rejection_covers_hold_portal_promoted_across_commit() {
-        use engine::kernel::CpuScalarProvider;
-        use engine::storage::Storage;
-        let path = std::env::temp_dir().join(format!(
-            "portal-desc-{}-{:?}.redb",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let storage = Storage::open(&path).expect("open storage");
-        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
-        let parsed = core.parse_sql("FETCH 1 FROM c").expect("parse fetch");
-        let mut p = portal_with_bound_bytes(0);
-        p.body = PortalBody::Parsed(Box::new(parsed));
-        let binding = |generation, in_held_registry| CursorBinding {
-            cursor_name: "c".into(),
-            txn_generation: generation,
-            cursor_id: 1,
-            hold: true,
-            in_held_registry,
-        };
-        // Bind 時は Tx 登録簿で、Sync なしの COMMIT で held へ昇格した個体（世代が現在と異なる）。
-        p.cursor_binding = Some(binding(Some(1), false));
-        assert!(describe_portal_rejected_while_failed(&p, Some(2)));
-        // 同じ Tx の世代の個体は拒否しない。
-        assert!(!describe_portal_rejected_while_failed(&p, Some(1)));
-        p.cursor_binding = Some(binding(None, true));
-        assert!(describe_portal_rejected_while_failed(&p, Some(2)));
-        p.cursor_binding = None;
-        assert!(describe_portal_rejected_while_failed(&p, Some(2)));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -4799,7 +4750,6 @@ mod tests {
             txn_generation: Some(1),
             cursor_id,
             hold: true,
-            in_held_registry: true,
         });
         p.bound_txn_generation = Some(1);
         p.state = state;

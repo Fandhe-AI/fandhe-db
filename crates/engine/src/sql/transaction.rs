@@ -1279,8 +1279,8 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// 明示トランザクションの中（`Active` または失敗状態）にいる間だけ、そのトランザクションの世代番号を返す。
-    /// [`Self::active_generation`] は失敗状態で `None` を返すため、失敗済みの Tx で portal の束縛が同じ
-    /// Tx のものかを突き合わせる用途（Describe(Portal) の `25P02` 判定）にはこちらを使う。
+    /// [`Self::active_generation`] は失敗状態で `None` を返すため、失敗状態も同じ Tx の中として扱う用途
+    /// （wire-server の portal の期限切れ後の破棄）にはこちらを使う。
     /// `Idle` は `None`。
     pub fn in_transaction_generation(&self) -> Option<u64> {
         (!matches!(self.state, TxnState::Idle)).then_some(self.generation)
@@ -3691,7 +3691,6 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// `name` が held 登録簿（`Idle`・`Active` で Tx 登録簿に無い名前）に在るか。`Failed`・不在は `false`。
-    /// wire の Bind が束縛の記録に使い、失敗済みの Tx では登録簿を引かずにこの記録で判別する。
     pub fn cursor_in_held_registry(&self, name: &str) -> bool {
         matches!(self.cursor_registry_ref(name), Some((reg, true)) if reg.contains(name))
     }
