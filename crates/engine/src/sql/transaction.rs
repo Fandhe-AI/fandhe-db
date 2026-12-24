@@ -1422,7 +1422,7 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// Sync 区間の暗黙 Tx（Issue #4321）を開始する。`Idle` からだけ遷移し、`section_session`
-    /// （区間の最初の Execute 時点の写し）を巻き戻し先 `session_at_begin` として持つ。
+    /// （Tx 開始直前の写し）を巻き戻し先 `session_at_begin` として持つ。
     ///
     /// - 戻り値: `Ok(true)` は開始、`Ok(false)` は `skip_locked` で writer を取れず Tx を作らなかった。
     /// - エラー: `Idle` 以外は `XX000`、writer の待機上限超過は `55P03`（明示 Tx と同じ契約）。

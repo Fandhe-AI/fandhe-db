@@ -409,9 +409,9 @@ fn reverted_row_security_and_search_path_keep_the_tenant_boundary() {
     }
 }
 
-/// 区間内で変えた `search_path` の下で解析した名前付きの文は、戻した後に古い解決のまま実行しない。
+/// 区間内で変えた `search_path` の下で解析した名前付きの文は、戻した後は現在の path の関係を読む。
 #[test]
-fn statement_parsed_under_a_reverted_search_path_is_stale() {
+fn statement_parsed_under_a_reverted_search_path_reads_the_current_relation() {
     let mut sv = serve_with(true);
     for sql in [
         "CREATE SCHEMA s1",
@@ -431,7 +431,8 @@ fn statement_parsed_under_a_reverted_search_path_is_stale() {
     bind.extend_from_slice(&[0; 6]);
     send_length_prefixed_message(s, b'B', &bind);
     send_length_prefixed_message(s, b'E', &execute_body("", 0));
-    assert_eq!(sync(s), ["E:0A000", "Z:I"]);
+    assert_eq!(sync(s), ["D:1", "C:SELECT 1", "Z:I"]);
+    assert_eq!(data(simple(s, "SELECT id FROM own LIMIT 10")), ["D:1"]);
 }
 
 #[test]

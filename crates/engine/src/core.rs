@@ -5389,8 +5389,8 @@ impl EngineCore {
         crate::sql::statement_splitter::leaves_no_persistent_effect(&prepared.tokens)
     }
 
-    /// Sync 区間の暗黙 Tx を開始する。`section_session` は区間の最初の Execute 時点の写しで、
-    /// 失敗時の巻き戻し先になる。`Ok(false)` は `SKIP LOCKED` で writer を取れず Tx を作らなかった
+    /// Sync 区間の暗黙 Tx を開始する。`section_session` は Tx 開始直前の写しで、
+    /// Tx の失敗時の巻き戻し先になる。`Ok(false)` は `SKIP LOCKED` で writer を取れず Tx を作らなかった
     /// （呼び出し側はその文を単独の自動コミットへ回す）。
     pub fn begin_sync_section_transaction<'e>(
         &'e self,
