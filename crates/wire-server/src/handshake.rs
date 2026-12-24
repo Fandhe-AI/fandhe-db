@@ -773,6 +773,7 @@ fn post_auth_loop<'e, S: WireStream>(
                         // Tx 対応の入口を使い、関数 DDL を積んだ Tx では確定済みカタログへ戻さない。
                         // 失敗したら本文を実行せず、`XX000` と失敗状態の `ReadyForQuery` を返す。
                         if let Err(e) = engine.refresh_session_udfs_in_txn(ctx, session, txn) {
+                            crate::simple_query::revert_carried_settings(session, carried.as_ref());
                             crate::simple_query::respond_refresh_failure(stream, session, txn, &e)?;
                             stream.flush()?;
                             continue;

@@ -717,6 +717,24 @@ fn timeout_and_ef(s: &mut TcpStream) -> (Vec<String>, Vec<String>) {
 
 const SECTION_SETS: [&str; 2] = ["SET statement_timeout = 1111", "SET hnsw.ef_search = 77"];
 
+/// [`SECTION_SETS`] が残ったときの表示。設定は既定へ戻して返す。
+fn section_set_values(s: &mut TcpStream) -> (Vec<String>, Vec<String>) {
+    let initial = timeout_and_ef(s);
+    for set in SECTION_SETS {
+        succeeded(&simple(s, set));
+    }
+    let changed = timeout_and_ef(s);
+    assert!(changed.0 != initial.0 && changed.1 != initial.1);
+    reset_section_sets(s);
+    assert_eq!(timeout_and_ef(s), initial);
+    changed
+}
+
+fn reset_section_sets(s: &mut TcpStream) {
+    succeeded(&simple(s, "RESET statement_timeout"));
+    succeeded(&simple(s, "RESET hnsw.ef_search"));
+}
+
 /// 割り込んだ簡易クエリのどの失敗経路でも、区間の `SET` は区間の開始前へ戻る。
 // intentional: docs/design/wire-extended-query-bind-execute-sync.md
 #[test]
@@ -801,16 +819,13 @@ fn rejected_interrupting_rollback_reverts_section_settings() {
 fn successful_interrupting_query_keeps_section_settings() {
     let mut sv = serve();
     let s = &mut sv.s;
-    let initial = timeout_and_ef(s);
+    let changed = section_set_values(s);
     for query in ["SELECT id FROM own LIMIT 1", "", ";"] {
         execute_without_sync(s, &SECTION_SETS);
         succeeded(&simple(s, query));
         errored(&extended(s, &[FAILING_READ]), "42501");
-        let after = timeout_and_ef(s);
-        assert_ne!(after.0, initial.0, "{query:?}");
-        assert_ne!(after.1, initial.1, "{query:?}");
-        succeeded(&simple(s, "RESET statement_timeout"));
-        succeeded(&simple(s, "RESET hnsw.ef_search"));
+        assert_eq!(timeout_and_ef(s), changed, "{query:?}");
+        reset_section_sets(s);
     }
 }
 
@@ -819,29 +834,38 @@ fn successful_interrupting_query_keeps_section_settings() {
 fn interrupting_begin_keeps_the_explicit_transaction_contract() {
     let mut sv = serve();
     let s = &mut sv.s;
-    let initial = timeout_and_ef(s);
-    for query in ["BEGIN".to_string(), format!("BEGIN; {FAILING_READ}")] {
+    let changed = section_set_values(s);
+    let failing = format!("BEGIN; {FAILING_READ}");
+    let cases: [(&str, &[&str], &str); 2] = [
+        ("BEGIN", &["C:BEGIN", "Z:T"], "Z:T"),
+        (&failing, &["C:BEGIN", "E:42501", "Z:E"], "Z:E"),
+    ];
+    for (query, response, status) in cases {
         execute_without_sync(s, &SECTION_SETS);
-        simple(s, &query);
-        sync(s);
+        assert_eq!(simple(s, query), response, "{query}");
+        assert_eq!(sync(s), [status], "{query}");
         succeeded(&simple(s, "ROLLBACK"));
-        let after = timeout_and_ef(s);
-        assert_ne!(after.0, initial.0, "{query}");
-        assert_ne!(after.1, initial.1, "{query}");
-        succeeded(&simple(s, "RESET statement_timeout"));
-        succeeded(&simple(s, "RESET hnsw.ef_search"));
+        assert_eq!(timeout_and_ef(s), changed, "{query}");
+        reset_section_sets(s);
     }
 }
 
-/// 戻した後のロール・行セキュリティは区間の開始時点より広くならない。
+/// 戻した後のロール・行セキュリティ・`search_path` は区間の開始時点より広くならない。
 #[test]
-fn interrupting_failure_restores_role_and_row_security_of_the_section_start() {
+fn interrupting_failure_restores_role_and_visibility_settings_of_the_section_start() {
     let mut sv = serve();
     let s = &mut sv.s;
-    execute_without_sync(s, &["SET row_security = off", "SET ROLE other_r"]);
+    let path = show(s, "search_path");
+    let sets = [
+        "SET row_security = off",
+        "SET search_path TO pg_temp",
+        "SET ROLE other_r",
+    ];
+    execute_without_sync(s, &sets);
     errored(&simple(s, FAILING_READ), "42501");
     succeeded(&sync(s));
     assert_eq!(show(s, "row_security"), ["D:on"]);
+    assert_eq!(show(s, "search_path"), path);
     assert!(!can_read_t(s));
 
     // 区間内の `RESET ROLE` の後に失敗すると、区間の開始時点のロールへ戻る。

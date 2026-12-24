@@ -274,7 +274,10 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
 /// 割り込んだ簡易クエリが失敗したとき、引き継いだ区間の設定だけを区間の開始前へ戻す。自動コミット済みの
 /// DDL・関数・一時表は残す（`SyncSection::restore_after_failure` と同じ範囲。Issue #4554）。
 /// `TimeZone` の通知が戻した値になるよう、`ReadyForQuery` を書く前に呼ぶ。
-fn revert_carried_settings(session: &mut SessionState, carried: Option<&CarriedSection>) {
+pub(crate) fn revert_carried_settings(
+    session: &mut SessionState,
+    carried: Option<&CarriedSection>,
+) {
     if let Some(carried) = carried {
         session.restore_settings_from(&carried.session_snapshot);
     }
