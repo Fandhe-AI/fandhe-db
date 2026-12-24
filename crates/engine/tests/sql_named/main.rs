@@ -74,6 +74,7 @@ mod sql_cursor_precedence;
 mod sql_cursor_with_hold;
 mod sql_cursor_with_hold_abandon;
 mod sql_cursor_with_hold_pre_revision;
+mod sql_cursor_with_hold_premise_budget;
 mod sql_cursor_with_hold_recheck;
 mod sql_cursor_with_hold_recheck_sql;
 mod sql_cursor_with_hold_release;
