@@ -4618,3 +4618,11 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `wire_proto/sql4540_commit_outside_txn.rs`。
 - 対象外: 失敗時の `SET` の巻き戻し（#4554）、区間の原子性の外の DDL・`COPY`（#3533）、関数を呼ぶ `SELECT` の区間の原子性（#4569）、簡易クエリの `COMMIT; <文>`（#3534 の F23）。
 - 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4540）」。
+
+## Issue #4571: 失敗した Tx の Describe(Portal) を Sync をまたいだ portal でも `25P02` にする（WIRE-27・WIRE-11 のポインタ）
+
+- 依存の追加・更新・`unsafe`・公開 API・CI 構成の変更なし。
+- 変更: wire-server の `extended_query.rs`（`handle_describe_body`）。
+- **挙動の変更**: 失敗した Tx の中の、見つからない portal の Describe が `08P01` から `25P02` になる。
+- テスト: `wire_proto/wire11_portal_txn_lifetime.rs`・`wire_proto/wire27_with_hold_portal_binding.rs`・`wire27_with_hold_failed_describe_expiry.rs`。
+- 記録先: `sql-cursor-with-hold.md`「PG17 との差」と「実装記録（#4571）」。

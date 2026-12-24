@@ -81,3 +81,139 @@ Q ROLLBACK
 Q CLOSE ALL
 @fandhe
 Q CLOSE ALL
+# Issue #4571（WIRE-27 のポインタ）: Sync を越えた portal・見つからない portal の、失敗済みの Tx の Describe(Portal)
+# 無名 portal と、Sync を挟まない簡易クエリはこのドライバでは表せないため含めない。
+# --- (6) 普通の SELECT の portal
+Q BEGIN
+P s6 SELECT k FROM wh ORDER BY k
+B p6 s6
+E p6 1
+S
+Q SELECT nope FROM wh
+D P p6
+S
+D P p6
+S
+Q ROLLBACK
+D P p6
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (7) WITHOUT HOLD のカーソルの FETCH の portal
+Q BEGIN
+Q DECLARE c7 CURSOR FOR SELECT k FROM wh ORDER BY k
+P s7 FETCH 3 FROM c7
+B p7 s7
+E p7 1
+S
+Q SELECT nope FROM wh
+D P p7
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (8) 宣言した Tx の中の WITH HOLD のカーソルの FETCH の portal
+Q BEGIN
+Q DECLARE c8 CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s8 FETCH 3 FROM c8
+B p8 s8
+E p8 1
+S
+Q SELECT nope FROM wh
+D P p8
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (9) 実在しない名前（失敗済みの Tx と、対照の Tx の外）
+Q BEGIN
+Q SELECT nope FROM wh
+D P nosuch9
+S
+Q ROLLBACK
+D P nosuch9
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (10) Tx を拡張クエリの失敗で失敗させる
+Q BEGIN
+P s10 SELECT k FROM wh ORDER BY k
+B p10 s10
+E p10 1
+S
+P bad10 SELECT nope FROM wh
+B b10 bad10
+E b10
+S
+D P p10
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (11) 結果列の無い portal と、Close した後の名前
+Q BEGIN
+P s11 INSERT INTO wh VALUES (7)
+B p11 s11
+P c11 SELECT k FROM wh ORDER BY k
+B q11 c11
+C P q11
+S
+Q SELECT nope FROM wh
+D P p11
+S
+D P q11
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (12) SAVEPOINT より前の SELECT の portal（ROLLBACK TO の後）
+Q BEGIN
+P s12 SELECT k FROM wh ORDER BY k
+B p12 s12
+E p12 1
+S
+Q SAVEPOINT sp12
+Q SELECT nope FROM wh
+Q ROLLBACK TO SAVEPOINT sp12
+D P p12
+S
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL

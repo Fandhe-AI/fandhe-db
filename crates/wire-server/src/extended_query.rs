@@ -54,6 +54,7 @@
 //!   重複作成・Bind のパラメータ数不一致・format code の個数不正・値不正（0/1 以外）・パラメータ binary 値の
 //!   長さ不正（WIRE-14）・結果 format code の個数不正・値不正（[`result_encoder::BinaryFormatError`]）・
 //!   body の構造不正（NUL 終端欠落・余剰バイト・負の件数・非 UTF-8・種別バイト不正）・プレースホルダ数超過（WIRE-12）
+//!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`）
 //! - `0A000`（`FeatureNotSupported`。「未対応機能」区分を fail-closed なガードとして流用）: Bind の binary
 //!   パラメータで対象スロットが復号非対応（int4/int8/float4/float8/bool/bytea/uuid・numeric〔`NUMERIC` 列・`id`
 //!   スロット〕・time/timestamptz・text 系以外。WIRE-12）・結果 format code が非対応型の列を binary 指定
@@ -2309,13 +2310,21 @@ fn handle_describe_body(
             Ok(DescribeResult::Statement(columns, param_oids))
         }
         TargetKind::Portal => {
-            let portal = state
-                .portals
-                .get(&msg.name)
-                .ok_or(HandlerError::UnknownPortal)?;
+            let failed = txn.status() == engine::sql::transaction::TransactionStatus::Failed;
+            // 失敗済みの Tx では、破棄済みの portal と未登録の名前を区別せず `25P02` にする
+            // （Execute と同じ。未通知の `54000` は消費しない）。
+            let Some(portal) = state.portals.get(&msg.name) else {
+                return Err(if failed {
+                    HandlerError::Sql(
+                        engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
+                    )
+                } else {
+                    HandlerError::UnknownPortal
+                });
+            };
             // `WITH HOLD` の個体へ束縛した `FETCH` portal は、列を返す前に個体の照合と D4 の再検査を行う。
             // 失敗済みの Tx は、held 登録簿の個体への `FETCH` を照会も閉鎖もせず `25P02` で拒否する。
-            if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
+            if failed {
                 if describe_portal_rejected_while_failed(portal, txn.in_transaction_generation()) {
                     return Err(HandlerError::Sql(
                         engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,

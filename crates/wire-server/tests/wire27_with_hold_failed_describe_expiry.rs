@@ -218,3 +218,19 @@ fn describe_after_expiry_is_25p02_without_consuming_54000_or_closing() {
     simple_ok(&mut s, "ROLLBACK");
     assert_eq!(first_id(&mut s, "FETCH 1 FROM c"), Ok("1".into()));
 }
+
+#[test]
+fn describe_of_retained_portal_after_expiry_is_25p02_without_consuming_54000() {
+    let max_duration = Duration::from_secs(2);
+    let (mut s, _g) = serve("wire27-failed-describe-expiry-retained", max_duration);
+    simple_ok(&mut s, "BEGIN");
+    parse(&mut s, "ps", "SELECT id FROM t");
+    assert_eq!(bind(&mut s, "p", "ps").0, b'2');
+    sync(&mut s);
+    std::thread::sleep(max_duration + Duration::from_millis(500));
+    // 期限切れの失敗で portal は破棄済み。Describe は未通知の 54000 を消費しない。
+    assert_describe_code(describe(&mut s, b'P', "p"), "25P02");
+    assert_code(simple_result(&mut s, "SELECT 1"), "54000");
+    assert_code(simple_result(&mut s, "SELECT 1"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
+}

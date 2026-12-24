@@ -166,7 +166,7 @@ D4 と D7 は Tx 登録簿の個体を再検査しない側に揃える）。状
   | ---------- | ---------------------- |
   | （共通） | 先行するメッセージがエラーになった場合、Sync までの後続は読み捨てる。portal の後始末は Sync などの別経路で行う（D6）。`08P01` はメッセージ層の検査で、この表の SQLSTATE ではない |
   | Parse・Bind | `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）・空文字列以外は、構造検証の後、解析・個体の照会より前に行 1・2 |
-  | Describe(Portal) | 持ち越したカーソルの `FETCH` の portal（Bind 時に held 登録簿の個体を記録したもの）は `25P02` で拒否する。再検査・照会をせず、個体を閉じず、列情報を返さない。期限切れの未通知の `54000` は消費せず `25P02` 固定にする（Describe の副作用なしの契約を保つ）。それ以外の portal（Tx 登録簿の個体・`FETCH` 以外）は従来どおり受理する。Sync を越えた名前付き portal は、この応答より前に破棄されて `08P01` になる（「PG17 との差」） |
+  | Describe(Portal) | 持ち越したカーソルの `FETCH` の portal（Bind 時に held 登録簿の個体を記録したもの）は `25P02` で拒否する。再検査・照会をせず、個体を閉じず、列情報を返さない。期限切れの未通知の `54000` は消費せず `25P02` 固定にする（Describe の副作用なしの契約を保つ）。それ以外の portal（Tx 登録簿の個体・`FETCH` 以外）は従来どおり受理する。Sync を越えた名前付き portal は、この応答より前に破棄される。失敗済みの Tx では、見つからない portal の Describe も `25P02` にする（#4571） |
   | Describe(Statement) | `FETCH` の文は `25P02` で拒否する（オーナーの決定、2026-12-22。下の「決定（Describe(Statement)）」）。登録簿を引かず、指す個体に依らない。再検査・照会をせず、`54000` は消費しない |
   | Execute | 未実行の `ROLLBACK`・`ROLLBACK TO SAVEPOINT`（`FailedRecoverable` で受理）の portal と空 portal 以外は行 1・2 で、portal を `Failed` にする。保持行を捨てる `Suspended` の portal だけは、束縛した個体も閉じる（後始末） |
   | Close・Sync・Flush | 受理する。破棄に伴う閉鎖は D6 に従う |
@@ -775,7 +775,7 @@ Q2（保持時間・プロセス全体の常駐量の上限）の再判断の材
 | 一時表を含む `DECLARE ... WITH HOLD` | `0A000` | 現行の一時表を含む `DECLARE` の拒否のまま（D4） |
 | `Failed` の中の持ち越しカーソルへの文 | `25P02` | 既存の parse 前判定。期限切れを未通知の最初の文は `54000`（行 1） |
 | 文数・持続時間の上限（Tx の中の文） | `54000` | 復帰できない `Failed`。行 4（D2） |
-| 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02` | 閉じない。再検査・照会をしない（D2・D7）。Sync を越えた名前付き portal は `08P01`（「PG17 との差」） |
+| 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02` | 閉じない。再検査・照会をしない（D2・D7）。破棄済みで見つからない portal も `25P02`（#4571） |
 | 失敗済みの Tx の Describe(Statement)（`FETCH`） | `25P02` | 登録簿を引かない。再検査・照会をしない（D2。オーナーの決定、2026-12-22） |
 | `COMMIT` の直後で Sync の前の `FETCH`／`MOVE` | `34000` | 保持行を残した中断 portal の個体は D6 で閉じた後の不在（D2） |
 | `WITHOUT HOLD` の Tx 外の `DECLARE` | `25P01` | 変更なし |
@@ -978,9 +978,12 @@ Q2（保持時間・プロセス全体の常駐量の上限）の再判断の材
 | `Failed` の中の `COMMIT` | **差**（実測）。タグは `ROLLBACK`、状態は `I` で、その Tx の `WITH HOLD` は破棄される（以後 `34000`） | `25P02` を返して `Failed` のまま。`ROLLBACK TO` で復帰すれば持ち越せる | 既存の Tx の状態機械（[explicit-transaction.md](explicit-transaction.md)）の契約を維持した結果の差 |
 | 持ち越したカーソルの `FETCH` が失敗した後（後退走査の `55000`。Tx の外・中・savepoint） | **差**（実測）。そのカーソルは以後 `55000`。`ROLLBACK TO` で復帰しても使えず、その `FETCH` の失敗で Tx は再び abort する | 位置を保って使い続けられる。再検査の `42501`／`55000` と、応答を届けられない場合は閉じる | 既存の契約に揃える（D6） |
 | 実行時エラー（0 除算）になる行を含むカーソル | 宣言は成功し、`FETCH` が `22012`。`ROLLBACK TO` の後は `55000` | `DECLARE` が `22012`（行を宣言時に確定するため、カーソルは作られない） | 意図した差（D2 の実体化の時点） |
-| 失敗済みの Tx の Describe(Portal)（持ち越したカーソルの `FETCH` の portal） | `25P02`（実測。Sync を越えた名前付き portal） | 同じ Sync サイクルの portal は `25P02`（`wire27_with_hold_portal_binding.rs`。PG17 の同じ Sync サイクルの形は未実測（ドライバで表せない））。**差**: Sync を越えた名前付き portal は、失敗状態で受けた次のメッセージの先頭で破棄されるため `08P01`（portal が無い） | 行も列情報も返さない（fail-closed）。`25P02` に揃えるかはオーナーの判断事項（#4559 の PR で報告。起票は未） |
+| 失敗済みの Tx の Describe(Portal)（Sync を越えた名前付き portal。`FETCH`・普通の `SELECT`） | `25P02`（実測） | `25P02`（#4571。portal は破棄済み） | PG17 と一致。同じ Sync サイクルの持ち越したカーソルの `FETCH` の portal も `25P02`（PG17 の同じ Sync サイクルの形は未実測（ドライバで表せない）） |
+| 失敗済みの Tx の Describe(Portal)（未登録・Close 済みの名前） | `34000`（実測） | `25P02` | **差**（実測）。破棄済みの portal と区別しない（どちらも拒否） |
+| 失敗済みの Tx の Describe(Portal)（結果列の無い portal。`INSERT`） | `NoData`（実測） | `25P02`（Sync を越えて破棄済み） | **差**（実測）。fail-closed |
+| Tx の外・正常な Tx で見つからない portal の Describe | `34000`（実測。Tx の外） | `08P01` | **差**（実測）。既存の写像（[wire-extended-query-bind-execute-sync.md](wire-extended-query-bind-execute-sync.md)） |
 | 失敗済みの Tx の Describe(Statement)（`FETCH`） | `25P02`（実測） | `25P02`（D2。指す個体に依らない） | PG17 と一致 |
-| savepoint より前に作った `FETCH` portal を、失敗 → `ROLLBACK TO` の後に再開（Sync を越えた名前付き portal） | 残りの行を返し、以後の `FETCH` も続く（`WITH HOLD`・`WITHOUT HOLD` とも） | **差**: 失敗の後の次のメッセージで portal を破棄して個体を閉じる。再開は `08P01` | 位置だけが進んだ個体で行を飛ばさない（Issue #4504） |
+| savepoint より前に作った `FETCH` portal を、失敗 → `ROLLBACK TO` の後に再開（Sync を越えた名前付き portal） | 残りの行を返し、以後の `FETCH` も続く（`WITH HOLD`・`WITHOUT HOLD` とも） | **差**: 失敗の後の次のメッセージで portal を破棄して個体を閉じる。再開は `08P01`。Describe も `08P01`（PG17 は列情報を返す。実測） | 位置だけが進んだ個体で行を飛ばさない（Issue #4504） |
 | 上限を過ぎた Tx の最初の文 | — | `54000`（1 回だけ。D2 の行 1） | 本 DB 固有の既存契約 |
 | 後の Tx の `ROLLBACK` 後の位置・`CLOSE` | 巻き戻さない（実測） | 巻き戻さない | PG17 と一致 |
 | Tx の外の `DECLARE`（`WITH HOLD` あり・なし） | ありは受理、なしは `25P01`（実測） | 同じ | PG17 と一致 |
@@ -1283,6 +1286,16 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
   - 行 7 の `ALL` の `54000`: SQL では `DECLARE` の時点で切られる
   - 登録簿の drop の直接観測・保持量の合算: wire に観測点が無い（切断の解放は `wire27_with_hold_disconnect_release.rs`）
 - 観測した別件（本 Issue では直していない）: 同期レプリケーションの確認が取れない状態で、書き込みを含む複数文の簡易クエリの開始が OID の予約を commit すると、最初の文が何も確定していないのに `state=may_be_committed` になり、直後の `ReadyForQuery` が `T` になる。試験は確認が届くうちに予約を済ませて避けている
+
+## 実装記録（#4571: 失敗済みの Tx の見つからない portal の Describe）
+
+- 失敗済みの Tx では、見つからない portal の Describe(Portal) を `25P02` にする（`handle_describe_body`。Execute と同じく portal の有無より状態を先に見る）。本体の構造検証の `08P01` はそれより先。`take_failed_error` は呼ばない（`54000` を消費しない）
+- portal の破棄の時点は変えない。`ROLLBACK`・`ROLLBACK TO` の後は `08P01` のまま
+- 対象は、Sync を越えて破棄された portal、Sync で破棄された無名 portal、未登録・Close 済みの名前。区別しない
+- 採らなかった案: (1) `Failed` の間は portal の破棄を遅らせる（保持行が延び、#4504 で塞いだ行飛ばしが再び開く）。(2) 破棄した名前を覚えて `25P02` と `08P01` を分ける（世代・Close・再 Bind・`ROLLBACK TO` の追跡が要り、得られるのは拒否どうしの区別だけ）
+- 照合環境: `postgres:17.11`（`sha256:ff87138949ad`）。`scripts/pg17_compare/with_hold/failed_txn.scn` の (6)〜(12)。無名 portal と、Sync を挟まない簡易クエリは未実測（ドライバで表せない）
+- 試験: `wire_proto/wire11_portal_txn_lifetime.rs`・`wire_proto/wire27_with_hold_portal_binding.rs`・`wire27_with_hold_failed_describe_expiry.rs`・`wire27_cursor_precedence_expiry.rs`
+- 対象外: 同じ Sync サイクルで生きている portal のうち、Tx 登録簿の個体の `FETCH` と `FETCH` 以外の Describe は、従来どおり受理する（D2。PG17 は未実測）。`ROLLBACK TO` の後の再開は意図した差のまま
 
 ## 判断記録
 
