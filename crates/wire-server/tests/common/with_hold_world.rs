@@ -42,6 +42,8 @@ pub struct Options {
     pub sync_commit: bool,
     /// tenant-a の 1 MB の行を持つ表 `big` の行数。0 でなければ他テナントの `Private` 行も置く。
     pub big_rows: u64,
+    /// tenant-a の利用者へ DDL 実行権限を付ける。
+    pub ddl: bool,
 }
 
 pub struct World {
@@ -149,7 +151,11 @@ pub fn world(label: &str, options: Options) -> World {
     let core = Arc::new(core);
     let records: Vec<(&str, &str, &str)> = TENANTS.iter().map(|t| (t.1, t.0, t.2)).collect();
     let users = common::write_user_store_file(&records);
-    let addr = common::spawn_server_with_engine(&users, Arc::clone(&core));
+    let addr = if options.ddl {
+        common::spawn_server_with_engine_ddl_users(&users, Arc::clone(&core), &[TENANTS[0].1])
+    } else {
+        common::spawn_server_with_engine(&users, Arc::clone(&core))
+    };
     World {
         core,
         addr,
