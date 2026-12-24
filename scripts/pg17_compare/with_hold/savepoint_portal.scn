@@ -1,0 +1,46 @@
+# Issue #4559（WIRE-27・TASK-347・TASK-348 のポインタ）: savepoint より前に作った portal の、失敗と ROLLBACK TO の後の再開
+# 先行する失敗の 25P02 に隠されないよう 1 形 1 Tx。形の末尾の後始末は `@pg`・`@fandhe` で記録から外す。
+Q CREATE TABLE wh (k int PRIMARY KEY)
+Q INSERT INTO wh VALUES (1), (2), (3), (4), (5), (6)
+# --- (1) WITH HOLD: 中断して Sync の後、SAVEPOINT の中で失敗し ROLLBACK TO
+Q BEGIN
+Q DECLARE c CURSOR WITH HOLD FOR SELECT k FROM wh ORDER BY k
+P s1a FETCH 3 FROM c
+B p1a s1a
+E p1a 1
+S
+Q SAVEPOINT s
+Q SELECT nope FROM wh
+Q ROLLBACK TO SAVEPOINT s
+E p1a
+S
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
+# --- (2) WITHOUT HOLD: 中断して Sync の後、SAVEPOINT の中で失敗し ROLLBACK TO
+Q BEGIN
+Q DECLARE c CURSOR FOR SELECT k FROM wh ORDER BY k
+P s2a FETCH 3 FROM c
+B p2a s2a
+E p2a 1
+S
+Q SAVEPOINT s
+Q SELECT nope FROM wh
+Q ROLLBACK TO SAVEPOINT s
+E p2a
+S
+Q FETCH 1 FROM c
+@pg
+Q ROLLBACK
+@fandhe
+Q ROLLBACK
+@pg
+Q CLOSE ALL
+@fandhe
+Q CLOSE ALL
