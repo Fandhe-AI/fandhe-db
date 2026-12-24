@@ -24,7 +24,7 @@ Describe の引数 OID と列名・型 OID だけで、エラー文言は出さ�
 - `QI <sql>`: 主接続で Sync を足さずに簡易クエリを流し、ReadyForQuery まで読む（同じ Sync サイクルへの割り込み。
   後続の `D`・`S` は同じ区間。Issue #4574）。直前の拡張命令の後に `H` が要る。区間がエラーで止まった後は使えない
   （サーバーが Sync まで読み捨てる）。
-- `B`・`D`・`C`・`E` の名前の `""` は無名（空の名前）。
+- `P`・`B`・`D`・`C`・`E` の名前の `""` は無名（空の名前）。
 - `@pg` / `@fandhe`: 次の 1 行をそのターゲットだけで実行する（他方では飛ばす）。対象にできるのは `Q`・`Q!`・`QN` だけ
   （`S`・`H`・`Q2` と P/B/D/E/C は両側のシナリオ解析で拒否する）。片側だけの準備なので、その SQL・応答は比較用の記録
   （標準出力）に出さず、`--diag` で指定した診断用ファイルにだけ書く。共通の拡張命令が Sync 待ちで溜まっている間は、
@@ -408,7 +408,7 @@ def build_ext(cmd, args):
         name, _, sql = args.partition(" ")
         if not sql.strip():
             raise ScenarioError("P needs <stmt> <sql>")
-        return frame(b"P", cstr(name) + cstr(sql.strip()) + struct.pack("!H", 0))
+        return frame(b"P", cstr(ext_name(name)) + cstr(sql.strip()) + struct.pack("!H", 0))
     if cmd == "B":
         if len(parts) < 2:
             raise ScenarioError("B needs <portal> <stmt>")

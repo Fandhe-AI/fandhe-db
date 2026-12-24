@@ -1,0 +1,71 @@
+# Issue #4575（WIRE-27・TASK-348 のポインタ）: `DEALLOCATE ALL` の文脈ごとの可否と、消える文・残る portal。
+# === Idle と構文
+Q DEALLOCATE ALL
+Q DEALLOCATE PREPARE ALL
+Q DEALLOCATE
+Q DEALLOCATE ALL x
+Q DEALLOCATE 'x'
+Q DEALLOCATE nope
+Q DEALLOCATE PREPARE
+Q DEALLOCATE "all"
+# === 明示 Tx・READ ONLY・失敗 Tx
+Q BEGIN READ ONLY
+Q DEALLOCATE ALL
+Q COMMIT
+P f1 SELECT 1
+S
+Q BEGIN
+Q SELECT * FROM no_such_table
+Q DEALLOCATE ALL
+Q ROLLBACK
+B pf1 f1
+E pf1
+S
+Q DEALLOCATE ALL
+# === ROLLBACK しても消えたまま
+P r1 SELECT 1
+S
+Q BEGIN
+Q DEALLOCATE ALL
+Q ROLLBACK
+B pr1 r1
+S
+# === 後続文の失敗でも消えたまま
+P r2 SELECT 1
+S
+Q DEALLOCATE ALL; SELECT * FROM no_such_table
+B pr2 r2
+S
+P r3 SELECT 1
+P d3 DEALLOCATE ALL
+P x3 SELECT * FROM no_such_table
+B pd3 d3
+E pd3
+B px3 x3
+E px3
+S
+B pr3 r3
+S
+# === 無名の文は残り、Bind 済みの portal は実行できる
+Q BEGIN
+P k4 SELECT 1
+B pk4 k4
+P "" DEALLOCATE ALL
+B "" ""
+E ""
+E pk4
+S
+B "" ""
+E ""
+S
+B again k4
+S
+Q ROLLBACK
+P k4 SELECT 2
+B pk5 k4
+E pk5
+S
+Q DEALLOCATE ALL
+# === DO の中
+Q DO $$ BEGIN DEALLOCATE ALL; END $$
+Q DO $$ BEGIN RESET ALL; END $$

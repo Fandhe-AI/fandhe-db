@@ -1,0 +1,70 @@
+# Issue #4575（WIRE-27・TASK-348 のポインタ）: `RESET ALL` の文脈ごとの可否と取り消し。
+# === Idle と構文
+Q SET statement_timeout = 3000
+Q RESET ALL
+Q SHOW statement_timeout
+Q RESET ALL foo
+Q RESET
+Q RESET ALL, x
+Q SET ALL TO DEFAULT
+# === 明示 Tx と ROLLBACK・COMMIT・savepoint
+Q SET statement_timeout = 3000
+Q BEGIN
+Q RESET ALL
+Q SHOW statement_timeout
+Q ROLLBACK
+Q SHOW statement_timeout
+Q BEGIN
+Q SAVEPOINT a
+Q RESET ALL
+Q ROLLBACK TO a
+Q SHOW statement_timeout
+Q RESET ALL
+Q COMMIT
+Q SHOW statement_timeout
+# === READ ONLY と失敗 Tx
+Q BEGIN READ ONLY
+Q RESET ALL
+Q CREATE TABLE ro_t (n integer)
+Q ROLLBACK
+Q BEGIN
+Q SELECT * FROM no_such_table
+Q RESET ALL
+Q ROLLBACK
+# === 複数文の成功と失敗
+Q SET statement_timeout = 3000
+Q SELECT 1; RESET ALL
+Q SHOW statement_timeout
+Q SET statement_timeout = 3000
+Q RESET ALL; SELECT * FROM no_such_table
+Q SHOW statement_timeout
+# === TimeZone の通知は変わったときだけ
+QP SET TIME ZONE 'Asia/Tokyo'
+QP RESET ALL
+QP RESET ALL
+# === 拡張クエリ
+Q SET statement_timeout = 3000
+P s1 RESET ALL
+D S s1
+B p1 s1
+D P p1
+E p1
+S
+Q SHOW statement_timeout
+Q SET statement_timeout = 3000
+P s2 RESET ALL
+P s3 SELECT * FROM no_such_table
+B p2 s2
+E p2
+B p3 s3
+E p3
+S
+Q SHOW statement_timeout
+P s4 RESET ALL
+P s5 ROLLBACK
+B p4 s4
+E p4
+B p5 s5
+E p5
+S
+Q SHOW statement_timeout

@@ -460,6 +460,7 @@ class InterruptingQueryTest(unittest.TestCase):
 
     def test_empty_name_token(self):
         self.assertEqual(pc.build_ext("B", '"" s'), pc.frame(b"B", b"\0s\0" + struct.pack("!HHH", 0, 0, 0)))
+        self.assertEqual(pc.build_ext("P", '"" SELECT 1'), pc.frame(b"P", b"\0SELECT 1\0" + struct.pack("!H", 0)))
         self.assertEqual(pc.build_ext("D", 'P ""'), pc.frame(b"D", b"P\0"))
         self.assertEqual(pc.build_ext("C", 'P ""'), pc.frame(b"C", b"P\0"))
         self.assertEqual(pc.build_ext("E", '""'), pc.frame(b"E", b"\0" + struct.pack("!i", 0)))

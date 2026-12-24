@@ -1,0 +1,123 @@
+# Issue #4575（WIRE-27・TASK-348 のポインタ）: Sync の前に割り込んだ簡易クエリの `DISCARD ALL`・`RESET ALL`・
+# `DEALLOCATE ALL`。まとまりごとに別の名前を使う。
+Q CREATE TABLE it_4575 (id integer primary key)
+# === Bind だけなら成功
+P a1 SELECT 1
+B pa1 a1
+H
+QI DISCARD ALL
+S
+# === 先行 Execute があれば 25001
+P a2 SELECT 1
+B pa2 a2
+E pa2
+H
+QI DISCARD ALL
+S
+Q SET statement_timeout = 3000
+P a3 SET statement_timeout = 4000
+B pa3 a3
+E pa3
+H
+QI DISCARD ALL
+S
+Q SHOW statement_timeout
+P a4 INSERT INTO it_4575 (id) VALUES (1)
+B pa4 a4
+E pa4
+H
+QI DISCARD ALL
+S
+Q SELECT id FROM it_4575
+P a5 BEGIN
+B pa5 a5
+E pa5
+H
+QI DISCARD ALL
+S
+Q ROLLBACK
+# === 区間が終わった後は成功
+P b1 BEGIN
+P b2 COMMIT
+B pb1 b1
+E pb1
+B pb2 b2
+E pb2
+H
+QI DISCARD ALL
+S
+P b3 SELECT 1
+P b4 COMMIT
+B pb3 b3
+E pb3
+B pb4 b4
+E pb4
+H
+QI DISCARD ALL
+S
+Q BEGIN
+P b5 COMMIT
+B pb5 b5
+E pb5
+H
+QI DISCARD ALL
+S
+P c1 BEGIN
+P c2 COMMIT
+P c3 SELECT 1
+B pc1 c1
+E pc1
+B pc2 c2
+E pc2
+B pc3 c3
+E pc3
+H
+QI DISCARD ALL
+S
+P c4 SELECT 1
+B pc4 c4
+E pc4
+H
+QI SELECT 1
+QI DISCARD ALL
+S
+P c5 DISCARD ALL
+B pc5 c5
+E pc5
+H
+QI DISCARD ALL
+S
+P c6 SELECT 1
+B pc6 c6
+E pc6
+H
+QI SELECT 1; DISCARD ALL
+S
+# === RESET ALL・DEALLOCATE ALL は成功し、先行分は確定する
+P d1 SELECT 1
+B pd1 d1
+E pd1
+H
+QI RESET ALL
+S
+P d2 SELECT 1
+B pd2 d2
+E pd2
+H
+QI DEALLOCATE ALL
+S
+Q SET statement_timeout = 3000
+P d3 SET statement_timeout = 4000
+B pd3 d3
+E pd3
+H
+QI RESET ALL; SELECT * FROM no_such_table
+S
+Q SHOW statement_timeout
+P d4 INSERT INTO it_4575 (id) VALUES (2)
+B pd4 d4
+E pd4
+H
+QI RESET ALL
+S
+Q SELECT id FROM it_4575
