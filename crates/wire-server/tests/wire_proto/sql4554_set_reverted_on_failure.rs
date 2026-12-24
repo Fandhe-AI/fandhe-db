@@ -844,8 +844,12 @@ fn interrupting_failure_restores_role_and_row_security_of_the_section_start() {
     assert_eq!(show(s, "row_security"), ["D:on"]);
     assert!(!can_read_t(s));
 
-    // 弱いロールから始めた区間は、`RESET ROLE` の後に失敗しても弱いまま。
+    // 区間内の `RESET ROLE` の後に失敗すると、区間の開始時点のロールへ戻る。
     succeeded(&simple(s, "SET ROLE other_r"));
+    execute_without_sync(s, &["RESET ROLE"]);
+    errored(&simple(s, FAILING_READ), "42501");
+    succeeded(&sync(s));
+    assert!(can_read_t(s));
     succeeded(&simple(s, "RESET ROLE"));
     assert!(!can_read_t(s));
 }
@@ -864,6 +868,20 @@ fn interrupting_failure_after_discard_all_does_not_restore_the_previous_role() {
     succeeded(&sync(s));
     assert!(!can_read_t(s));
     assert_eq!(show(s, "statement_timeout"), initial);
+}
+
+/// 割り込んだ `DISCARD ALL` の成功後は、区間の開始時点のロール・設定へ戻らない。
+#[test]
+fn interrupting_discard_all_leaves_the_session_initialized() {
+    let mut sv = serve();
+    let s = &mut sv.s;
+    let initial = timeout_and_ef(s);
+    succeeded(&simple(s, "SET ROLE other_r"));
+    execute_without_sync(s, &SECTION_SETS);
+    succeeded(&simple(s, "DISCARD ALL"));
+    succeeded(&sync(s));
+    assert!(!can_read_t(s));
+    assert_eq!(timeout_and_ef(s), initial);
 }
 
 /// 戻す前の `TimeZone` は通知せず、成功した簡易クエリだけが通知する。

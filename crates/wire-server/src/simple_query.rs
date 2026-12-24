@@ -237,7 +237,8 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                 Finish::ReadyForQuery,
             )?;
             if status != StatementStatus::Completed {
-                // `DISCARD ALL` は commit を持たず成功後に失敗しないため、初期化前の設定へは戻らない。
+                // `DISCARD ALL` は永続側へ commit せず（同期確認の待ちが無い）、成功後はここへ来ない。来るようにする
+                // 変更は、初期化前のロール・設定へ戻さない判定を併せて入れること。
                 revert_carried_settings(session, carried.as_ref());
                 finish_failed(stream, session, txn)?;
             }
@@ -313,9 +314,8 @@ fn run_sequential_statements<'e, S: WireStream>(
     // メッセージ内の直近のトランザクション境界へ更新する
     // （[`MessageSnapshot`] 参照）。
     // 割り込んだ区間があれば、最初の境界より前の失敗は区間の開始前の設定へ戻す。
-    let mut failure_target = session.clone();
-    revert_carried_settings(&mut failure_target, carried.as_ref());
-    let mut snapshot = MessageSnapshot::new(&failure_target);
+    let mut snapshot = MessageSnapshot::new(session);
+    revert_carried_settings(&mut snapshot.session, carried.as_ref());
     // 直近のトランザクション境界より後に、取り消せない効果（`DECLARE ... WITH HOLD`、割り込んだ区間の
     // 自動コミット）があるか。
     let mut irreversible_outside_txn = carried.as_ref().is_some_and(|c| c.autocommitted_effect);
