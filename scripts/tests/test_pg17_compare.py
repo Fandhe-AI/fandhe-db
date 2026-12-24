@@ -430,6 +430,41 @@ class Q2RunTest(unittest.TestCase):
         with self.assertRaises(pc.ScenarioError):
             pc.run(_ScriptedConn(), pc.parse_scenario("Q2 SELECT 1\n", "pg"), io.StringIO())
 
+
+class InterruptingQueryTest(unittest.TestCase):
+    """`QI`（Issue #4574）は Sync を足さずに簡易クエリを流す。`""` は無名の名前。"""
+
+    def test_parse_requires_flush_and_rejects_one_sided(self):
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("P a SELECT 1\nQI SELECT 2\n", "pg")
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("@pg\nQI SELECT 1\n", "pg")
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("QI\n", "pg")
+        # QI は共通バッチを Sync しないので、後の片側 Q は拒否のまま
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("P a SELECT 1\nH\nQI SELECT 2\n@pg\nQ SELECT 3\n", "pg")
+
+    def test_no_sync_before_qi_and_describe_stays_in_the_same_cycle(self):
+        conn = _FlushConn([[(b"1", b"")]])
+        out = io.StringIO()
+        pc.run(conn, pc.parse_scenario("P a SELECT 1\nH\nQI SELECT 2\nD S a\nS\n", "pg"), out)
+        self.assertEqual([m[:1] for m in conn.sent], [b"P", b"H", b"Q", b"D", b"S", b"X"])
+        self.assertIn("-- QI SELECT 2\nRFQ I\n-- D S a\n== SYNC\n", out.getvalue())
+
+    def test_qi_after_an_error_in_the_cycle_is_rejected(self):
+        conn = _FlushConn([[(b"E", b"C42703\0\0")]])
+        cmds = pc.parse_scenario("P a SELECT nope\nH\nQI SELECT 2\n", "pg")
+        with self.assertRaises(pc.ScenarioError):
+            pc.run(conn, cmds, io.StringIO())
+
+    def test_empty_name_token(self):
+        self.assertEqual(pc.build_ext("B", '"" s'), pc.frame(b"B", b"\0s\0" + struct.pack("!HHH", 0, 0, 0)))
+        self.assertEqual(pc.build_ext("D", 'P ""'), pc.frame(b"D", b"P\0"))
+        self.assertEqual(pc.build_ext("C", 'P ""'), pc.frame(b"C", b"P\0"))
+        self.assertEqual(pc.build_ext("E", '""'), pc.frame(b"E", b"\0" + struct.pack("!i", 0)))
+
+
 class NoticeDirectiveTest(unittest.TestCase):
     """`QN`（Issue #4413）は NOTICE も記録する。`Q` は従来どおり記録しない。"""
 

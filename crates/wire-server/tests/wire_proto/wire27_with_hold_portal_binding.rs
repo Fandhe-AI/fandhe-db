@@ -467,24 +467,26 @@ fn failed_tx_describe_held_portal_does_not_recheck_or_close_the_cursor() {
     assert_code(simple_result(&mut s, "FETCH 1 FROM c"), "34000");
 }
 
+/// 結果列を持つ portal は、Tx 登録簿の `FETCH` と `FETCH` 以外も `25P02`。以前は受理していたが、
+/// PostgreSQL 17.11 の実測（2026-12-24）が `25P02` のため揃えた（Issue #4574）。
 #[test]
-fn failed_tx_describe_tx_registry_and_non_fetch_portals_are_accepted() {
+fn failed_tx_describe_tx_registry_and_non_fetch_row_portals_are_25p02() {
     let (mut s, _core, _g) = serve("wire27-failed-describe-tx-registry");
     for (decl, body, savepoint) in [
         (
-            "DECLARE c2 CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
-            "FETCH 1 FROM c2",
+            Some("DECLARE secret_c2 CURSOR WITH HOLD FOR SELECT id AS secret_col FROM t"),
+            "FETCH 1 FROM secret_c2",
             true,
         ),
         (
-            "DECLARE c3 CURSOR FOR SELECT id FROM t ORDER BY id",
-            "FETCH 1 FROM c3",
+            Some("DECLARE secret_c3 CURSOR FOR SELECT id AS secret_col FROM t"),
+            "FETCH 1 FROM secret_c3",
             true,
         ),
-        ("SELECT 1", "SELECT id FROM t", true),
+        (None, "SELECT id AS secret_col FROM t", true),
         (
-            "DECLARE c2 CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
-            "FETCH 1 FROM c2",
+            Some("DECLARE secret_c2 CURSOR WITH HOLD FOR SELECT id AS secret_col FROM t"),
+            "FETCH 1 FROM secret_c2",
             false,
         ),
     ] {
@@ -492,18 +494,17 @@ fn failed_tx_describe_tx_registry_and_non_fetch_portals_are_accepted() {
         if savepoint {
             simple_ok(&mut s, "SAVEPOINT sp");
         }
-        if decl.starts_with("DECLARE") {
+        if let Some(decl) = decl {
             simple_ok(&mut s, decl);
         }
         // statement 名は Sync を越えて残るため、ケースごとに変える。
         let name = format!("pf{body}{savepoint}");
         parse_bind(&mut s, &name, body);
         fail_tx(&mut s);
-        assert_eq!(
-            describe(&mut s, b'P', &name),
-            Ok(b'T'),
-            "{body} {savepoint}"
-        );
+        let r = describe(&mut s, b'P', &name);
+        let reply = r.clone().expect_err("rejected");
+        assert!(!reply.contains("secret_"), "{body} {savepoint}: {reply}");
+        assert_describe_code(r, "25P02");
         simple_ok(&mut s, "ROLLBACK");
     }
 }

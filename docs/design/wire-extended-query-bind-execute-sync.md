@@ -131,6 +131,7 @@ psycopg 3 の既定 Cursor・node pg・JDBC・psql の `\bind` 等、拡張プ�
   での `COMMIT` 後の挙動（`Done` portal の完了タグ再送）は変えない。名前付き
   prepared statement〔`PreparedStatementStore`〕は Sync を越えて残る。
 - 失敗した Tx の中では、破棄済みの portal を含め、見つからない portal の Describe(Portal) は `25P02`（#4571。PG17 との差は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)「PG17 との差」）。
+- 失敗した Tx の中の生きている portal の Describe(Portal) は、結果列を持てば `25P02`、持たなければ `NoData`（#4574。[sql-cursor-with-hold.md](sql-cursor-with-hold.md)「実装記録（#4574）」）。
 
 ## Execute と応答整形の共有（第 2 の実行器を作らない）
 
@@ -616,6 +617,17 @@ Tx を開始していない区間へ割り込んだ簡易クエリの文が失�
 - Tx を開始していない区間の `ROLLBACK` が `25P01` で拒否された場合も、失敗した区間として `SET` を戻す
   （従来は残った）。`SKIP LOCKED` で writer を取れなかった行ロックの文の後の `ROLLBACK` もこの形で、
   `25P01` になる点は従来と同じ。
+
+## PG17 との差（`42703` の段。Issue #4574）
+
+存在しない列を指す文は、PG17 が Parse で `42703` を返す。本実装は ParseComplete を返し、後の段で `42703` を返す。
+2026-12-24 に `postgres:17.11`（`sha256:ff87138949ad`）で `scripts/pg17_compare/with_hold/failed_txn_live_portal.scn` の
+(19)〜(23) を照合した。コードは変えていない。
+
+| 文の形 | PG17 | 本実装 |
+| ------ | ---- | ------ |
+| `SELECT`（結果列・`WHERE` の列・`$n` つき） | Parse | Bind |
+| `INSERT` の列指定・`UPDATE` の `SET` 句 | Parse | Execute（Bind は成功し、Describe は `NoData`） |
 
 ## スコープ外・申し送り
 

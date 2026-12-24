@@ -4644,3 +4644,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存の追加・更新・`unsafe`・公開 API・製品コード・CI 構成の変更なし。
 - テスト: `sql_named/sql_cursor_with_hold_premise_budget.rs`。
 - 記録先: `sql-cursor-with-hold.md`「実装記録（#4573）」。
+
+## Issue #4574: 失敗した Tx の、生きている portal の Describe を PostgreSQL 17 に揃える（WIRE-27・WIRE-11 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成・公開 API の変更なし。
+- 変更: wire-server の `extended_query.rs`（engine は doc コメントだけ）。照合ドライバ `scripts/pg17_compare.py` に `QI` と無名の名前を追加。
+- **挙動の変更**: 失敗した Tx では、結果列を持つ portal の Describe(Portal) は `25P02`。
+- 記録先: `sql-cursor-with-hold.md`「実装記録（#4574）」、`42703` の段の差は `wire-extended-query-bind-execute-sync.md`。
