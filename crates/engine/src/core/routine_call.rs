@@ -508,6 +508,7 @@ mod tests {
             "SELECT nextval('q') FROM ca",
             "SELECT * FROM generate_series(1, 3)",
             "SELECT n FROM ca LIMIT 1",
+            "SELECT * FROM nosuch(1)",
         ] {
             check(sql, false);
         }

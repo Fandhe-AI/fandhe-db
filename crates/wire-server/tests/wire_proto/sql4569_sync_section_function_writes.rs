@@ -386,6 +386,13 @@ fn execute_privilege_is_checked_inside_the_section() {
         );
         assert_eq!(ids(&mut s), d(&[]), "{sql}");
     }
+    // 対照: EXECUTE を与えれば同じ主体の区間内の呼び出しが通る。
+    run(&mut owner, "GRANT EXECUTE ON FUNCTION w TO alice");
+    assert_eq!(
+        extended(&mut s, &["INSERT INTO log (id) VALUES (5)", "SELECT w(1)"]),
+        ["C:INSERT 0 1", "D:1", "C:SELECT 1", "Z:I"]
+    );
+    assert_eq!(ids(&mut s), d(&[1, 5]));
 }
 
 /// 行セキュリティの書き込み検査は、単独実行（簡易クエリ）と区間内で同じ結果になる。
