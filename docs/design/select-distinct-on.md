@@ -40,7 +40,7 @@ PostgreSQL と同じ。`ORDER BY` キーを先頭から見て、`ON` 集合に�
 - 実効ソートキー数の上限: ON キーと `ORDER BY` の合計（重複除く）が `MAX_SCALAR_ORDER_KEYS`（8）を超えると `54000`。PostgreSQL にはこの上限がない（受け皿 #3534）
 - `INTERVAL` 型の ON キーは `0A000`（グループ同一性の規則が未確定。`GROUP BY`／`DISTINCT` と同じ扱い）（受け皿 #3534）
 - `ORDER BY` なしの決定性の固定・`sort-determinism-check` への登録・RLS 越境の網羅試験: §6（Issue #3262 で完了）
-- 受理していない入口（受け皿 #3534）: FROM なしの文の `ORDER BY` と式の ON キー・JOIN の式キー。FROM なしの集計項目・`HAVING` と集合演算の FROM なし定数枝は #4358 で受理（§8）
+- 受理していない入口（受け皿 #4586）: FROM なしの文の `ORDER BY` と式の ON キー・JOIN の式キー。FROM なしの集計項目・`HAVING` と集合演算の FROM なし定数枝は #4358 で受理（§8）
 - 受理しない入口（挙動を変えない）: サブクエリ内側・評価後射影形ビュー・カーソル・`COPY`・`INSERT ... SELECT`・CTAS・ビュー本文・`EXPLAIN` 文脈の DISTINCT ON（#3534）
 - 集合演算の括弧付きの枝は、`DISTINCT ON` でなくても `LIMIT` が必須（`42601`）。PostgreSQL は `LIMIT` なしの括弧付き枝を受理する。先頭一致の不一致は `LIMIT` の検査より先に `42P10` で報告する
 - FROM なしの文の `DISTINCT ON` は 0 行か 1 行で重複排除は恒等。ON キーは出力位置（範囲外は `42P10`）か別名だけ（未知の名前は `42703`）で、式との併用は `0A000`（PostgreSQL は受理する）。集計項目との併用は受理（§8）。集合演算の定数枝の集計項目（例 `SELECT DISTINCT ON (1) count(*) UNION ...`）は `42601`（PostgreSQL は受理する。差分。§8）
@@ -135,7 +135,7 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 `scripts/pg17_compare/distinct_on/` のシナリオを `postgres:17.11` と本実装に流した結果（SQLSTATE・受理か否か・行と行順）。
 
 - 一致: CTE 本文（`MATERIALIZED` 指定・本文と外側の `LIMIT`／`OFFSET`・JOIN の入力・`42P10`・`42703`）、派生表（単独・JOIN の入力・`42P10`）、JOIN（内部・左外部・修飾・別名・序数の ON キー・`NULLS FIRST`・`LIMIT`／`OFFSET`・複数キー・`42P10`・`42703`・範囲外序数の `42P10`）、集合演算（`UNION [ALL]`・`INTERSECT`・`EXCEPT`・括弧付き `ORDER BY ... LIMIT` の枝・不一致の `42P10`。括弧なしの枝は代表が一意に決まる行だけ）、FROM なし（行・0 行・`LIMIT`／`OFFSET`・`42703`・`42601`・範囲外序数の `42P10`）
-- 差（本実装が `0A000` または `42601` で拒否し、PostgreSQL は受理する形。受け皿 #3534）: FROM なしの `ORDER BY`（`42601`）・式の ON キー・JOIN の式キー
+- 差（本実装が `0A000` または `42601` で拒否し、PostgreSQL は受理する形。受け皿 #4586）: FROM なしの `ORDER BY`（`42601`）・式の ON キー・JOIN の式キー
 - 括弧なしの枝で `ORDER BY` を持たない `DISTINCT ON` の代表は、PostgreSQL が定めない。本実装は §6 の契約（`id` 昇順）を選ぶため、グループに複数行があると PostgreSQL の実行結果と異なりうる
 
 ### 固定しているテスト
@@ -146,19 +146,19 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 ## 8. 実装記録（Issue #4358）
 
 - 受理: FROM なしの集計項目・`HAVING`（最大 1 行で重複排除は恒等）、集合演算の FROM なし定数枝（括弧なしの枝。ON キーは出力序数・別名のみで `check_from_less_distinct_on_keys` を最上位の FROM なしと共有）。非最上位の入口は固定文言の `0A000`
-- 差分: 集合演算の定数枝の集計項目は枝が持てない句として `42601` のまま（PG17 は受理）。`fandhe_only_rejections.scn` に固定（受け皿 #3534）
+- 差分: 集合演算の定数枝の集計項目は枝が持てない句として `42601` のまま（PG17 は受理）。`fandhe_only_rejections.scn` に固定（受け皿 #4586）
 - PG17 照合: `scripts/pg17_compare/distinct_on/from_less_const.scn` が全件一致（集計・HAVING の 0/1 行、定数枝の UNION／UNION ALL、範囲外の序数 `42P10`、未知列 `42703`）
-- 未実装（`0A000` のまま・受け皿 #3534）: JOIN の式キー・FROM なしの `ORDER BY` と式キー
+- 未実装（`0A000` のまま・受け皿 #4586）: JOIN の式キー・FROM なしの `ORDER BY` と式キー
 
 ## 9. WITH 主クエリとその JOIN（Issue #4586）
 
 - 受理: セッション最上位の `WITH` 主クエリ（派生表の外側・再帰 CTE・データ変更 CTE の主クエリを含む）と、その JOIN。検証は最上位と共有し、ビュー本文・カーソル・`COPY`・CTAS・`INSERT ... SELECT`・`EXPLAIN` は `0A000`
-- JOIN の例外（`0A000`・受け皿 #3534）: 自己参照を持つ再帰 CTE を読む主クエリの JOIN と、データ変更 CTE を持つ文の JOIN。全定義が非再帰の `WITH RECURSIVE` は通常の `WITH` と同じく受理する
+- JOIN の例外（`0A000`・受け皿 #4586）: 自己参照を持つ再帰 CTE を読む主クエリの JOIN と、データ変更 CTE を持つ文の JOIN。全定義が非再帰の `WITH RECURSIVE` は通常の `WITH` と同じく受理する
 - 実行: インライン展開は `ValidatedScan::distinct_on`（`sql::scan` 経路 (B)）。具体化経路・再帰 CTE・データ変更 CTE の主クエリは評価後射影形の層 `BufferedRows::distinct_on` が、安定ソート後・`OFFSET`／`LIMIT` の前に先頭キーの重複を除く。同点の代表は本文の行順の先頭（本文に `ORDER BY` が無い表の走査なら `id` 昇順）で決まる
 - 明示 `MATERIALIZED` は `DISTINCT ON` の主クエリではインライン展開で評価し、評価方式で代表が変わらないようにする
-- 評価後射影形の層を通る主クエリの序数キー（`ON (1)`）は、投影が列名のときだけ解決する（式項目・`*` は `0A000`。受け皿 #3534）
-- 差: 主クエリでは、未知列と `ORDER BY` 先頭不一致が同時にあるとき `42P10` が先に出る（PostgreSQL は `42703`。受け皿 #3534）
-- 差（WITH 主クエリの既存の制限で、`DISTINCT ON` の無い同形も同じく拒否する。PostgreSQL は受理する。受け皿 #3534）
+- 評価後射影形の層を通る主クエリの序数キー（`ON (1)`）は、投影が列名のときだけ解決する（式項目・`*` は `0A000`。受け皿 #4586）
+- 差: 主クエリでは、未知列と `ORDER BY` 先頭不一致が同時にあるとき `42P10` が先に出る（PostgreSQL は `42703`。受け皿 #4586）
+- 差（WITH 主クエリの既存の制限で、`DISTINCT ON` の無い同形も同じく拒否する。PostgreSQL は受理する。受け皿 #4586）
   - CTE を読む主クエリの `ORDER BY`・ON キーは、投影の出力別名を指せない（`SELECT DISTINCT ON (g) grp AS g, id FROM c ORDER BY g, id DESC` は `42703`。表を直接読む同形は受理する）
   - 本文に `LIMIT` を持つ CTE を読む主クエリは、投影の別名や式を持てない（`42601`）
 - `INTERVAL` の ON キーは層でも束縛段が `0A000`
@@ -171,8 +171,10 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 - 受理: セッション最上位の単一表・畳み込み可能ビューと、`WITH` 主クエリ。`HAVING`・`LIMIT`／`OFFSET`・式の `GROUP BY` キーと併用できる
 - 解決: ON キーは `ORDER BY` と同じ解析器・束縛器で解決する（`GroupByClause::order_by` の末尾に置くため、非公開列の検査も同じ）。方向・`NULLS` は `42601`。同じ式・同じ集計は出力名や序数の書き方が違っても同じキー
 - 実行: グループの整列後、`OFFSET`／`LIMIT` より前に、先頭キーが等しい連続グループの先頭だけを残す。結果行数上限（`54000`）は重複排除後のグループ数に掛かる。`ORDER BY` で決まらない同点はグループキー昇順の先頭
-- `0A000` のまま: `ROLLUP`／`CUBE`／`GROUPING SETS`・`WITH TIES`・ウィンドウとの併用・CTE 本文／派生表／集合演算の枝／JOIN の `GROUP BY`・`EXPLAIN`（受け皿 #3534）
+- `0A000` のまま: `ROLLUP`／`CUBE`／`GROUPING SETS`・`WITH TIES`・ウィンドウとの併用・CTE 本文／派生表／集合演算の枝／JOIN の `GROUP BY`・`EXPLAIN`（受け皿 #4586）
 - `WITH` 主クエリは通常の集計主クエリと同じく `ORDER BY`・`ON` に集計呼び出しを直接書けない（出力名・序数で指す）
 - PG17 照合: `scripts/pg17_compare/distinct_on/group_by.scn` が全件一致
 - `DISTINCT ON` を持つ文の式キーは、投影と同じ束縛（整数除算を保つ）で評価する
-- サブクエリに `GROUP BY` を含む `DISTINCT ON` は `0A000`（受け皿 #3534）
+- 浮動小数の ON キーは、走査側・評価後射影形の層・`GROUP BY` 併用のどれでも `-0.0` と `0.0`、NaN 同士を同値にする。`DISTINCT ON` を持つ集計文の集計キーは、比較器を走査側と同じ `compare_f64` にする（`sql::group_by`）。列の `-0.0` は格納時に `0.0` になり、`-0.0` は式で生じる。非有限値は SQL から作れないため、NaN は単体テストで固定する
+- 差（本 Issue の範囲外の既存の挙動）: `DISTINCT ON` の無い集計文の `ORDER BY <浮動小数の集計>` は `-0.0` を `0.0` より前に並べる（PostgreSQL は同値）
+- サブクエリに `GROUP BY` を含む `DISTINCT ON` は `0A000`（受け皿 #4586）

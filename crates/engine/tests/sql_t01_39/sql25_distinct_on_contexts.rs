@@ -589,7 +589,7 @@ fn join_distinct_on_is_deterministic_without_full_order() {
 }
 
 /// FROM なしの文: 0 行か 1 行で、重複排除は恒等。
-// tracked: #3534
+// tracked: #4586
 #[test]
 fn from_less_distinct_on_returns_the_single_row() {
     let (core, _g) = build("sql25-don-ctx-fromless", &ROWS, None);
@@ -666,7 +666,7 @@ fn from_less_distinct_on_returns_the_single_row() {
         rows("SELECT DISTINCT ON (n) count(*) AS n, count(*) AS n"),
         1
     );
-    // 定数枝の式キーは 0A000、集計項目は 42601（PG17 は受理する差。#3534）。
+    // 定数枝の式キーは 0A000、集計項目は 42601（PG17 は受理する差。#4586）。
     for (sql, code) in [
         (
             "SELECT DISTINCT ON (1 + 1) 'z' UNION SELECT grp FROM dv",
@@ -682,8 +682,8 @@ fn from_less_distinct_on_returns_the_single_row() {
 }
 
 /// 不一致・個数超過・併用・未知列の SQLSTATE は全テナントで同一（文言も同一）で、値・テナントを含まない。
-// JOIN の式の ON キーの受理は #3534 の範囲
-// tracked: #3534
+// JOIN の式の ON キーの受理は #4586 の範囲
+// tracked: #4586
 #[test]
 fn error_contract_is_identical_for_all_tenants() {
     let (core, _g) = build("sql25-don-ctx-errors", &ROWS, None);
@@ -1223,6 +1223,9 @@ fn lateral_distinct_on_rejected_entries_and_unprojected_key() {
 
 /// `WITH RECURSIVE` の主クエリの `DISTINCT ON`: GROUP BY 併用と、全定義が非再帰の JOIN は
 /// 通常の `WITH` と同じ結果になる。自己参照を持つ JOIN 主クエリと他の入口は拒否する。
+// 自己参照 CTE を読む主クエリの JOIN は PG17 が受理する未対応。他の入口の拒否は設計上の対象外。
+// tracked: #4586
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn with_recursive_main_distinct_on_group_by_and_join() {
     use engine::sql::mode::SessionState;
@@ -1296,6 +1299,8 @@ fn with_recursive_main_distinct_on_group_by_and_join() {
 }
 
 /// データ変更 CTE を持つ文の `DISTINCT ON` が拒否されるとき、行と台帳は変わらない。
+// `42P10`・`42703` は PG17 と同じ。`INTERVAL` キーの `0A000` は設計記録の扱い。
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn rejected_data_modifying_main_distinct_on_leaves_no_side_effects() {
     use engine::sql::mode::SessionState;
@@ -1493,4 +1498,86 @@ fn group_by_distinct_on_through_views_and_expression_keys() {
         .execute_sql(&ctx, sql)
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
     assert_eq!(result.rows.len(), halves.len(), "{sql}");
+}
+
+/// 浮動小数の ON キーの `-0.0` と `0.0` は、直接走査・評価後射影形の層・`GROUP BY` 併用（式キー・
+/// 集計キー）のどれでも同じグループになる（PostgreSQL 17 と一致）。列の `-0.0` は格納時に `0.0` に
+/// なるため、`-0.0` は式（`f * -1.0`）で作る。非有限値は SQL から作れず、NaN の同一視は
+/// 比較器の単体テストが固定する。
+#[test]
+fn signed_zero_on_keys_form_one_group_in_every_layer() {
+    let path = unique_db_path("sql25-don-ctx-signed-zero");
+    let _g = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    storage
+        .create_table(&TableSchema::new(
+            "fz",
+            vec![
+                ColumnDef::new("f", ColumnType::Double, true),
+                ColumnDef::new("owner", ColumnType::Text, false),
+            ],
+        ))
+        .expect("create fz");
+    let ctx = ctx_for("tenant-a", true);
+    // `0.0` 側の owner を小さくし、`-0.0` が先に並ぶ実装では代表が変わるようにする。
+    let rows: [(u64, Option<f64>, &str); 4] = [
+        (1, Some(-0.0), "b"),
+        (2, Some(0.0), "a"),
+        (3, Some(1.5), "c"),
+        (4, None, "d"),
+    ];
+    for (id, f, owner) in rows {
+        engine::tenant::insert_typed_row(
+            &storage,
+            "fz",
+            &ctx,
+            id,
+            Visibility::Private,
+            &[
+                f.map(Value::Double).unwrap_or(Value::Null),
+                Value::Text(owner.to_string()),
+            ],
+            &engine::recovery::required_op_id::OperationId::parse(&format!("op-fz-{id}"))
+                .expect("valid operation_id"),
+        )
+        .expect("insert row");
+    }
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let owners = |sql: &str| -> Vec<String> {
+        core.execute_sql(&ctx, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .rows
+            .into_iter()
+            .map(|r| match r.cells.last() {
+                Some(Cell::Text(owner)) => owner.clone(),
+                other => panic!("{sql}: {other:?}"),
+            })
+            .collect()
+    };
+    // owner `a` は `0.0`、owner `b` は `-0.0`。`-0.0` が先に並ぶ実装では代表が `b` になる。
+    let e = "CASE WHEN owner = 'b' THEN f * -1.0 ELSE f END";
+    let want = ["a", "c", "d"];
+    for sql in [
+        // 直接走査（`sql::scan`）。
+        format!("SELECT DISTINCT ON ({e}) {e} AS k, owner FROM fz ORDER BY {e}, owner"),
+        // 評価後射影形の層（再帰 CTE の主クエリ）。
+        format!(
+            "WITH RECURSIVE r AS (SELECT {e} AS k, owner, id FROM fz UNION ALL \
+             SELECT k, owner, id FROM r WHERE id < 0) \
+             SELECT DISTINCT ON (k) k, owner FROM r ORDER BY k, owner"
+        ),
+        // `GROUP BY` 併用: 式キー・集計キー。
+        format!(
+            "SELECT DISTINCT ON ({e}) {e} AS k, count(*) AS n, owner FROM fz \
+             GROUP BY {e}, owner ORDER BY {e}, owner"
+        ),
+        format!(
+            "SELECT DISTINCT ON (m) min({e}) AS m, owner FROM fz GROUP BY owner ORDER BY m, owner"
+        ),
+        format!(
+            "SELECT DISTINCT ON (m) max({e}) AS m, owner FROM fz GROUP BY owner ORDER BY m, owner"
+        ),
+    ] {
+        assert_eq!(owners(&sql), want, "{sql}");
+    }
 }

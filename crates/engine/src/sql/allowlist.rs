@@ -44432,8 +44432,7 @@ mod tests {
         assert!(matches!(got, Some("42703" | "42P10")), "{got:?}");
     }
 
-    /// Issue #3558: CTE 本文・JOIN・集合演算の枝・派生表・FROM なしの `DISTINCT ON` は、セッション最上位の
-    /// 入口で受理され、重複排除（前置長）を実行段へ運ぶ。サブクエリ内側・EXPLAIN など他の入口は `0A000`。
+    /// `GROUP BY` の無い集計形の解析は `DISTINCT ON` を黙って捨てず `0A000` にする。
     // intentional: docs/design/select-distinct-on.md
     #[test]
     fn aggregate_shape_does_not_drop_distinct_on_without_group_by() {
@@ -44451,6 +44450,8 @@ mod tests {
         }
     }
 
+    /// Issue #3558: CTE 本文・JOIN・集合演算の枝・派生表・FROM なしの `DISTINCT ON` は、セッション最上位の
+    /// 入口で受理され、重複排除（前置長）を実行段へ運ぶ。サブクエリ内側・EXPLAIN など他の入口は `0A000`。
     // intentional: docs/design/select-distinct-on.md
     #[test]
     fn distinct_on_in_cte_join_set_derived_and_from_less_contexts() {
@@ -44562,8 +44563,8 @@ mod tests {
     }
 
     /// 受理していない文脈（FROM なしの `ORDER BY`・式キー）の DISTINCT ON は拒否のまま（fail-closed）。
-    // これらの文脈での受理は #3534 の範囲
-    // tracked: #3534
+    // これらの文脈での受理は #4586 の範囲
+    // tracked: #4586
     #[test]
     fn distinct_on_remaining_contexts_stay_rejected() {
         let lookup = catalog_with(&["documents", "other"]);
@@ -44597,7 +44598,7 @@ mod tests {
     }
 
     /// 集合演算の定数枝と FROM なしの集計項目・`HAVING` の DISTINCT ON（最大 1 行で恒等）。
-    // tracked: #3534
+    // tracked: #4586
     #[test]
     fn distinct_on_const_branch_and_from_less_aggregates_are_accepted() {
         let lookup = catalog_with(&["documents", "other"]);

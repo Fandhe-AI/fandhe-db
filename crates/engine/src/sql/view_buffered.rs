@@ -1468,6 +1468,41 @@ mod tests {
     }
 
     #[test]
+    fn dedup_by_key_prefix_merges_signed_zero_and_nan() {
+        use crate::sql::order_value::{NullPlacement, OrderValue};
+        use crate::sql::parser::{BoundOrderKey, BoundOrderTarget, OrderKind};
+        let spec = [BoundOrderKey {
+            target: BoundOrderTarget::Id,
+            kind: OrderKind::Float,
+            descending: false,
+            nulls: NullPlacement::Last,
+            collation: crate::collation::Collation::DEFAULT,
+        }];
+        let values = [
+            Some(-0.0),
+            Some(0.0),
+            Some(f64::NAN),
+            Some(-f64::NAN),
+            None,
+            None,
+        ];
+        let rows: Vec<ResultRow> = (0..values.len() as u64)
+            .map(|id| ResultRow {
+                id,
+                score: 0.0,
+                cells: Vec::new(),
+            })
+            .collect();
+        let keys: Vec<Vec<Option<OrderValue>>> = values
+            .iter()
+            .map(|v| vec![v.map(OrderValue::Float)])
+            .collect();
+        let idx: Vec<usize> = (0..values.len()).collect();
+        let out = dedup_by_key_prefix(rows, &idx, &keys, &spec, 1).expect("dedup");
+        assert_eq!(out.iter().map(|r| r.id).collect::<Vec<_>>(), [0, 2, 4]);
+    }
+
+    #[test]
     fn slices_offset_and_limit_in_place() {
         let out = run(result(), &view(Projection::All, vec![], vec![], 2, 1)).unwrap();
         assert_eq!(out.rows.len(), 2);

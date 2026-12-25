@@ -31,7 +31,7 @@ use crate::sql::allowlist::{SqlSurfaceError, MAX_GROUP_BY_COLUMNS};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::expr_program::StackValue;
 use crate::sql::order_value::{
-    compare_key_refs, compare_nullable, compare_order_key, expr_value_to_key_ref,
+    compare_f64, compare_key_refs, compare_nullable, compare_order_key, expr_value_to_key_ref,
     expr_value_to_order_value, extract_order_value_ref, order_value_to_cell,
     scalar_key_ref_to_owned, NullPlacement, OrderValue, ScalarKeyRef,
 };
@@ -1372,6 +1372,23 @@ pub(crate) fn cmp_cells_pg_nulls(
     compare_nullable(to_opt(a), to_opt(b), descending, nulls, cmp_cell_values)
 }
 
+/// `DISTINCT ON` を持つ文の集計キーの比較。浮動小数は走査側のキー比較（[`compare_f64`]）と同じく
+/// `-0.0` と `0.0`、NaN 同士を同値にする（`cmp_cells_pg_nulls` の `total_cmp` は区別するため、
+/// 同じグループが分かれ代表も変わる）。それ以外の型は [`cmp_cells_pg_nulls`] と同じ。
+fn cmp_distinct_on_cells(
+    a: &Cell,
+    b: &Cell,
+    descending: bool,
+    nulls: NullPlacement,
+) -> std::cmp::Ordering {
+    match (a, b) {
+        (Cell::Float(x), Cell::Float(y)) => {
+            compare_nullable(Some(*x), Some(*y), descending, nulls, compare_f64)
+        }
+        _ => cmp_cells_pg_nulls(a, b, descending, nulls),
+    }
+}
+
 /// `bound.items` に `MIN`/`MAX(<TEXT 列>)` 集計、または `string_agg`（SQL-57・Issue #1800。
 /// `ORDER BY` なしだと処理順が連結順になる）が 1 つでも含まれるかを判定する。列挙形
 /// （[`observe_group_enumeration`]）はこの判定が真の場合、[`execute_grouped_aggregate`] から
@@ -2395,12 +2412,15 @@ fn finish_groups(
                         order_by.descending,
                         order_by.nulls,
                     ),
-                    OrderTarget::Aggregate(idx) => cmp_cells_pg_nulls(
-                        ca.get(idx).unwrap_or(&Cell::Null),
-                        cb.get(idx).unwrap_or(&Cell::Null),
-                        order_by.descending,
-                        order_by.nulls,
-                    ),
+                    OrderTarget::Aggregate(idx) => {
+                        let a = ca.get(idx).unwrap_or(&Cell::Null);
+                        let b = cb.get(idx).unwrap_or(&Cell::Null);
+                        if group_by.distinct_prefix.is_some() {
+                            cmp_distinct_on_cells(a, b, order_by.descending, order_by.nulls)
+                        } else {
+                            cmp_cells_pg_nulls(a, b, order_by.descending, order_by.nulls)
+                        }
+                    }
                     // 式キー（Issue #1188）: 事前評価済みの値を PostgreSQL 既定の NULL 位置
                     // （ASC 末尾・DESC 先頭）で比較する（広域取得の式 `ORDER BY` と同じ比較器）。
                     OrderTarget::Expr(idx) => compare_order_key(
@@ -3242,6 +3262,24 @@ mod tests {
 
     /// Issue #1188: 式形の `HAVING`／`ORDER BY` が参照する `Cell::Integer(u64)` は、`WHERE`・
     /// 投影の式の `id` と同じ `2^53` 境界で扱う（`i64` 範囲外を含め超過は `22003`）。
+    #[test]
+    fn distinct_on_cells_treat_signed_zero_and_nan_as_equal() {
+        use std::cmp::Ordering;
+        let cmp = |a: f64, b: f64| {
+            cmp_distinct_on_cells(&Cell::Float(a), &Cell::Float(b), false, NullPlacement::Last)
+        };
+        assert_eq!(cmp(-0.0, 0.0), Ordering::Equal);
+        assert_eq!(cmp(f64::NAN, -f64::NAN), Ordering::Equal);
+        assert_eq!(cmp(-f64::NAN, f64::INFINITY), Ordering::Greater);
+        let null = cmp_distinct_on_cells(
+            &Cell::Float(f64::NAN),
+            &Cell::Null,
+            false,
+            NullPlacement::Last,
+        );
+        assert_eq!(null, Ordering::Less);
+    }
+
     #[test]
     fn group_row_integer_cell_uses_exact_f64_boundary() {
         let exact = 1u64 << 53;
