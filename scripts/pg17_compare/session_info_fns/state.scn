@@ -1,0 +1,36 @@
+# Issue #4528: set_config の適用・巻き戻し・is_local。
+Q SET TIME ZONE 'UTC'
+QP SELECT set_config('TimeZone', 'Asia/Tokyo', false)
+QP SELECT set_config('TimeZone', NULL, false)
+Q SET TIME ZONE 'UTC'
+Q SELECT set_config('TimeZone', 'Asia/Tokyo', NULL)
+Q SELECT set_config('TimeZone', 'UTC', 'off')
+# === Tx の中の COMMIT・ROLLBACK・ROLLBACK TO・READ ONLY・失敗 Tx
+Q BEGIN
+Q SELECT set_config('TimeZone', 'Asia/Tokyo', false)
+Q ROLLBACK
+Q SHOW TimeZone
+Q BEGIN
+Q SAVEPOINT s
+Q SELECT set_config('TimeZone', 'Asia/Tokyo', false)
+Q ROLLBACK TO s
+Q SHOW TimeZone
+Q COMMIT
+Q BEGIN READ ONLY
+Q SELECT set_config('TimeZone', 'Asia/Tokyo', false)
+Q COMMIT
+Q SHOW TimeZone
+Q SET TIME ZONE 'UTC'
+Q BEGIN
+Q SELECT 1 / 0
+Q SELECT set_config('TimeZone', 'Asia/Tokyo', false)
+Q ROLLBACK
+Q SELECT set_config('TimeZone', 'Asia/Tokyo', false); SELECT 1 / 0
+Q SHOW TimeZone
+# === is_local（Tx の外・中）
+Q SELECT set_config('TimeZone', 'Asia/Tokyo', true)
+Q SHOW TimeZone
+Q BEGIN
+Q SELECT set_config('TimeZone', 'Asia/Tokyo', true)
+Q SHOW TimeZone
+Q ROLLBACK

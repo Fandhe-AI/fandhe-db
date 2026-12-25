@@ -195,7 +195,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P1 | `pg_catalog.` で修飾した関数名・型名（`pg_catalog.format_type(...)`・`::pg_catalog.regclass`） | psql・SQLAlchemy | #4526 で式の位置の関数名とキャストの型名を実装済み（下の「P1 の実装（#4526）」）。関係名・列型などは未対応 |
 | P2 | `OPERATOR(pg_catalog.~)` 構文・`COLLATE pg_catalog.default` | psql | 実装済み（#4527。受理の範囲と PG17 との差は `regex-matcher.md`「OPERATOR() の構文」・`icu-collator-adoption.md`「明示の default 照合」） |
 | P3 | `oid`・`name`・`"char"`・OID 別名の型（D3 の各段）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い。`oid` の text 入出力と int2・int4・int8・text・varchar とのキャスト・比較は #4385 で実装済み（式・結果列専用。binary・列型・並べ替えなどの消費者は未対応で #3562 に残す） |
-| P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | 無い（`set_config('fandhe_db.tenant', ...)` は `42601` で固定）。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
+| P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | #4528 で FROM の無い SELECT に実装済み（下の「P4 の実装（#4528）」）。`set_config('fandhe_db.tenant', ...)` は `42601` のまま。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
 | P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | `SHOW` は `timezone`・`search_path` ほか限られた形だけ |
 | P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | FROM の無い SELECT だけ（schema ADR §11） |
 | P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | 無い |
@@ -247,11 +247,53 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
   - psql が修飾して呼ぶ名前のうち実装済みは `array_length`・`array_to_string`・`lower`・`string_agg`、型は
     `oid`・`int2`・`text`・`regproc`・`regtype`・`regnamespace`。
   - 未実装は `format_type`・`pg_get_*`・`*_is_visible`・`obj_description`・`quote_ident`・`quote_literal`・`format`・
-    `btrim`・`concat_ws`・`array_upper`・`current_setting`・`version` などで、`42883` になる（#4528・#3346）。型は
+    `btrim`・`concat_ws`・`array_upper` などで、`42883` になる（#3346。`current_setting`・`version` は #4528 で実装）。型は
     `regclass`・`regprocedure`（#4387・#4388）、`regoperator`・`regdictionary`・`char`（#3562）。
   - FROM 句の `pg_catalog.unnest`・`generate_series` は #4532・#4533。`OPERATOR(...)`・`COLLATE pg_catalog.default` は #4527 で実装済み（§3.4 の P2）。
-  - SQLAlchemy の `base.py` には、修飾して呼ぶ SQL の文字列はコメント例の `pg_get_constraintdef` だけだった
-    （クエリは Python の式で組み立てるため、送る形は未検証）。
+  - SQLAlchemy の `base.py` が修飾して呼ぶ SQL の文字列には、版数の取得 `select pg_catalog.version()` がある
+    （#4528 で原文を再確認）。reflection のクエリは Python の式で組み立てるため、送る形は未検証。
+
+#### P4 の実装（#4528）
+
+- 受理するのは FROM の無い SELECT だけ（実行と Describe）。他の文脈の読み取り 3 関数は `0A000` か、その位置の
+  既存の SQLSTATE。4 名は組み込みの予約名で、同名の関数は作れない（保存済みの同名の関数は読み込まない）。
+- 値: `version()` は `PostgreSQL 14.0 (fandhe-db)`、`server_version` は `14.0`、`server_version_num` は
+  `140000`、`client_encoding` は `UTF8`。ParameterStatus と同じ定数を使う。
+- `current_database()` は起動パラメータ `database` を認証成功後に 1 回だけ束縛する。識別子の規則（TABLE-6）に
+  合わない値・無指定は固定値 `fandhe_db`。表示専用で、テナントの決定には使わない。重複指定は拒否する。
+  段 4 の `pg_database.datname` は `SessionState::current_database()` を読む。これは #3562 の U7 の推奨を
+  既定にしたもの。
+- `current_setting` が公開するキー（名前は ASCII の大小無視）: `server_version`・`server_version_num`・
+  `client_encoding`・`TimeZone`・`search_path`・`statement_timeout`・`row_security`・`hnsw.ef_search`・
+  `hnsw.iterative_scan`・`hnsw.max_scan_tuples`。`SHOW` のあるキーは同じ値の生成経路を使う。
+- `set_config` は、投影が 3 引数の呼び出し 1 項目だけで他の句が無い形を、対応する `SET` 文として実行する。
+  変更できるキーは `TimeZone` だけ（棚卸しで使うのは Django の `TimeZone`。`search_path` 等の追加は #4529）。
+  値の `NULL` は既定へ戻す。`$n` は値の引数だけ受理する。ルーチン本体・`DO` の中では実行しない。
+
+| 形 | PG17 | 本実装 |
+| -- | ---- | ------ |
+| `version()` の値 | 版・ビルド情報 | 固定値 |
+| `current_database()` の型 OID | 19（`name`） | 25（`text`） |
+| 一覧に無いキー・禁止キーの `current_setting` | `42704`（キー名を載せる） | `42704`（固定文言。区別しない） |
+| `current_setting(k, missing_ok)`・引数が定数でない形 | 受理 | `0A000` |
+| `set_config` の `server_version` | `55P02` | `42601` |
+| `set_config` の `role`・`session_authorization`（存在しないロール） | `22023` | `42601` |
+| `set_config` の `fandhe_db.tenant`・`row_security`・`search_path` | 受理 | `42601` |
+| `set_config` の未知キー | `42704` | `42601` |
+| `set_config(NULL, ...)` | `22004` | `42601` |
+| `set_config` の 2 引数 | `42883` | `42601` |
+| `set_config` の不正な `is_local` | `22P02` | `42601` |
+| `set_config` と他の項目の併記 | 受理 | `42601` |
+| `set_config(..., true)` | 文（Tx）の間だけ適用 | `0A000` |
+| CHECK・DEFAULT・ビュー本文の 4 関数 | 受理 | 拒否（`42601`。`DEFAULT set_config(...)` は `0A000`） |
+| 同名の関数の作成 | 受理 | `42723` |
+
+- 一致した形（`postgres:17.11`、`scripts/pg17_compare/session_info_fns/`）: 4 関数の列名と `version`・
+  `current_setting`・`set_config` の型 OID、不正な TimeZone の `22023`、引数の個数違いの `42883`、
+  `ROLLBACK`・`ROLLBACK TO` で戻り `COMMIT` で残ること、READ ONLY の受理、失敗した Tx の `25P02`、
+  索引式・生成列の `42P17`。
+- 既定の `TimeZone` の表記の差（`Etc/UTC` と `UTC`）は本 Issue より前からのもの。
+- `set_config` の SQLSTATE を PG17 に寄せるかは未決（#3562）。
 
 ## 4. 決定
 

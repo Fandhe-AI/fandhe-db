@@ -1,0 +1,9 @@
+# Issue #4528: 定義の文脈と同名の関数。
+Q CREATE TABLE t4528 (id integer primary key, a text)
+Q CREATE INDEX i1 ON t4528 ((version()))
+Q CREATE INDEX i2 ON t4528 ((current_setting('server_version')))
+Q CREATE TABLE g4528 (a text generated always as (version()) stored)
+Q CREATE TABLE k4528 (a text check (a <> current_database()))
+Q CREATE TABLE d4528 (a text default current_setting('server_version'))
+Q CREATE VIEW v4528 AS SELECT version()
+Q CREATE FUNCTION version() RETURNS integer LANGUAGE sql AS 'select 1'
