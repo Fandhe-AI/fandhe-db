@@ -33132,7 +33132,8 @@ fn validate_select_statement(
             let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
             let mut statement = scan_statement_from_resolved(shape, resolved)?;
             if let Statement::Scan(scan) = &mut statement {
-                *scan = with_qualified_order_names(scan.clone(), original_tokens);
+                scan.qualified_order_names =
+                    super::qualified_column::qualified_order_names(original_tokens);
             }
             Ok(statement)
         }
@@ -50058,7 +50059,7 @@ mod sequence_function_tests {
         assert_eq!(v.column_name(), "lastval");
     }
 
-    // tracked: #3534
+    // tracked: #4587
     #[test]
     fn rejects_other_shapes_fail_closed() {
         for (sql, code) in [

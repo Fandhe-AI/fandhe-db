@@ -405,15 +405,25 @@ impl EngineCore {
         if plan.ties {
             let first = self.scan_for_sequences(ctx, session, txn, remaining.clone())?;
             ties_rows = first.rows.len();
-            let next = ties_rows.saturating_add(1);
-            if (plan.fetch_clamped && ties_rows >= max_rows) || next > max_rows {
-                return Err(SqlSurfaceError::payload_too_large(
-                    "FETCH FIRST WITH TIES exceeds the result row limit",
-                ));
-            }
             remaining.with_ties = false;
+            let mut fetch = ties_rows.saturating_add(1);
+            // R が結果行数上限に達したときは R + 1 行を読めないため、R 行を読み飛ばした 1 行の有無で
+            // 次の行を確かめる。無ければ R 行で足り、あれば上限超過として採番の前に拒否する。
+            if fetch > max_rows {
+                let mut probe = remaining.clone();
+                probe.offset = u32::try_from(ties_rows)
+                    .map_err(|_| crate::sql::sequence_scan::unsupported())?;
+                probe.limit = 1;
+                let beyond = self.scan_for_sequences(ctx, session, txn, probe)?;
+                if ties_rows > max_rows || !beyond.rows.is_empty() {
+                    return Err(SqlSurfaceError::payload_too_large(
+                        "FETCH FIRST WITH TIES exceeds the result row limit",
+                    ));
+                }
+                fetch = ties_rows.max(1);
+            }
             remaining.limit =
-                u32::try_from(next).map_err(|_| crate::sql::sequence_scan::unsupported())?;
+                u32::try_from(fetch).map_err(|_| crate::sql::sequence_scan::unsupported())?;
         }
         let mut result = self.scan_for_sequences(ctx, session, txn, remaining)?;
         // LIMIT + OFFSET が上限を超える形は、走査が上限で打ち切られた可能性があるため採番前に拒否する。

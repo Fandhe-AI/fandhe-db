@@ -152,13 +152,16 @@ fn expression_positions_and_multiple_items() {
     assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 10);
 }
 
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn rejected_forms_do_not_consume() {
     let (core, _g) = new_core("sql4211_rej");
     let mut s = ddl_session();
     auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
     auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
+    // 比較を持たない検索形の条件は、条件の構文が未対応。
+    let q = "SELECT CASE WHEN true THEN 1 ELSE nextval('sq') END";
+    assert_eq!(code(auto(&core, "alice", &mut s, q)), "42601", "{q}");
     let q = "SELECT max(nextval('sq'))";
     assert_eq!(code(auto(&core, "alice", &mut s, q)), "0A000", "{q}");
     let q = "SELECT nextval('sq'::text)";

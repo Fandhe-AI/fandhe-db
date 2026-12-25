@@ -566,7 +566,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 修飾名: `public.<名>` は search_path を介さず public の名前、組み込み SCHEMA・`pg_temp` の修飾は SEQUENCE が無いため `42P01`、テナント SCHEMA の修飾は従来どおり解決器が内部キーへ置き換える。解決は `sql::sequence_fn::normalize_sequence_name` の 1 箇所。`setval`・INSERT の `VALUES`・列 `DEFAULT` の修飾名は変えない。
 - `$n`: `SELECT` の `nextval($n)`・`currval($n)` の唯一の引数だけ受理する（`setval`・`lastval` の `$n` は従来どおり `0A000`）。公告する引数型は text（OID 25）、結果列は bigint（OID 20）。
 - DDL を積んだ Tx: 呼び出しが `nextval`・`currval` だけの `SELECT` は、`SequenceFunction` と同じ条件（`removed` でなく、SCHEMA の DDL を積んでいない〔`added_only` は可〕）で受理する。
-- 既知の差・制限（fail-closed。`FROM` つきで行に依存しない形の受理は #4280。`ORDER BY`・`LIMIT`・`OFFSET` と `FROM` なしの `LIMIT`・`OFFSET` は #4363、行に依存する式・条件つきの枝・`FROM` なしの `WHERE` は #4587 で受理。残る形の受け皿は #3534）:
+- 既知の差・制限（fail-closed。`FROM` つきで行に依存しない形の受理は #4280。`ORDER BY`・`LIMIT`・`OFFSET` と `FROM` なしの `LIMIT`・`OFFSET` は #4363、行に依存する式・条件つきの枝・`FROM` なしの `WHERE` は #4587 で受理。残る形の受け皿は #4587）:
   - `FROM` つき・行に依存する式・投影以外の位置（`WHERE`・`ORDER BY` 等）・`CASE` の分岐や `COALESCE` の第 2 引数以降・集計・`LIMIT`／`OFFSET`・サブクエリ・`INSERT ... SELECT`・CTAS・ビュー本文は固定文言の `0A000` のまま。PL/pgSQL 本体は、VOLATILE 関数の本体の式位置だけ SELECT と同じ畳み込みで受理し、STABLE／IMMUTABLE 等の書き込み禁止の関数の本体は `0A000`。受理しない形は値を消費しない。
   - 式評価器は整数を f64 で運ぶため、2^53 を超える値は、呼び出しだけを返す項目（i32 を超える値は整数リテラルとして bigint になる）以外の演算・キャストで `22003` になる（値は消費済み）。
   - 単項マイナス（`-nextval(..)`）は既存の構文段が受理しない。
@@ -583,7 +583,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - READ ONLY Tx: `currval` だけの形は成功し、`nextval` を含む形は行が 1 件以上のとき `25006`。PL/pgSQL 本体は VOLATILE の関数だけ受理し、STABLE／IMMUTABLE は `0A000`。DDL を積んだ Tx は、走査の受理条件と式位置の採番の条件（`removed` でなく、SCHEMA の DDL を積んでいないか `added_only`）の論理積で受理する。
 - Describe: 採番項目を抜き取って残りだけを束縛し、列メタを位置へ合流する（値は消費しない）。結果列は bigint（OID 20）。`$n` の名前引数は #4211 と同じ（Bind 後に再解析）。
 - 既知の差（fail-closed）: PG は 0 行の結果では項目を評価しないため `42809`・`42501` を返さないが、本実装は走査前に検査するため 0 行でも返す。
-- 残る拒否（#4280 の時点の一覧。現状は「Issue #4587 実装記録」。`0A000` または構文段の拒否。値は消費しない。受け皿は #3534。`ORDER BY`・`LIMIT`・`OFFSET` の併用は #4363、行に依存する式・`WITH TIES`・行ロック句は #4587 で受理）: 行に依存する式（`a + nextval(..)`）・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
+- 残る拒否（#4280 の時点の一覧。現状は「Issue #4587 実装記録」。`0A000` または構文段の拒否。値は消費しない。受け皿は #4587。`ORDER BY`・`LIMIT`・`OFFSET` の併用は #4363、行に依存する式・`WITH TIES`・行ロック句は #4587 で受理）: 行に依存する式（`a + nextval(..)`）・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
 - 未検証: PG17 との照合は未実施（docker 環境が無いため。期待値は PG の評価規則〔投影は出力行ごと・左から右、`nextval` は非トランザクション〕から導いた絶対値）。読み取りレプリカの `25006` は結合テストから構築できないため未検証（#4211 の `ConstSelect` と同じ入口を通る）。
 
 ## Issue #4363 実装記録（`SELECT` の採番と `ORDER BY`・`LIMIT`・`OFFSET`、PL/pgSQL の整数変数の `setval`。SQL-40・SQL-80・TABLE-24 のポインタ）
@@ -670,6 +670,17 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | `nextval('s') AS n, a ... ORDER BY n, a + 0` | 走査順に採番 | 3 |
 | `CASE WHEN x < 'B' THEN nextval('s') ELSE 0 END FROM ct` | 1（ICU 順で真） | 1 |
 
+### 単純形 `CASE` の `WHEN NULL`（PostgreSQL 17.11。2026-12-25。`t(a)` は 1,2,3）
+
+| 文 | 結果 | 消費 |
+| ---- | ---- | ---- |
+| `CASE a WHEN 1 THEN nextval('s') WHEN NULL THEN 5 ELSE 0 END` | 1,0,0 | 1 |
+| `CASE a WHEN NULL THEN nextval('s') ELSE 0 END` | 0,0,0 | 0 |
+| `CASE nextval('s') WHEN NULL THEN 1 WHEN 2 THEN nextval('s') ELSE 0 END` | 0,3,0 | 4 |
+| `CASE nextval('s') WHEN NULL THEN 1 ELSE 0 END`（比較値がすべて `NULL`） | 0,0,0 | 0 |
+
+本実装も同じ。条件の評価は、実行前の検証と同じ束縛器を通す。
+
 ### 受理した形
 
 - 単一表走査の投影の、行に依存する式（列を型付きリテラルへ置き換えて定数式の経路で評価する）と、`CASE`・`COALESCE` の枝の中の呼び出し。到達した枝だけを採番し、評価した条件は固定する。
@@ -677,7 +688,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - 採番項目を参照する `ORDER BY`（別名・序数・既定の列名・同じ式。採番項目が 1 つの文だけ）。全行を走査順に採番してから並べ替える。`FETCH FIRST n ROWS WITH TIES`、行ロック句。
 - `setval` の値と第 3 引数の、`NULL`・定数式・`EXECUTE ... USING` の `$n`。名前の解決（`42P01`／`42809`）→ 引数の評価 → `NULL` なら何もしない → 権限 → 範囲、の順。
 
-### 残る拒否（`tracked: #3534`。受け皿は仮置き）
+### 残る拒否（`tracked: #4587`）
 
 `0A000` または構文段の拒否で、値は消費しない。
 
@@ -693,6 +704,9 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | 修飾付きの `ORDER BY` キー（`t.a`）の名前が採番項目の出力名と同じ（採番後に並べ替える文では、別の式の出力名と同じ場合も） | 名前の解決が修飾を区別せず、出力の値で並べ替えてしまう |
 | バイト順でない照合の列を持つ表の、採番後の並べ替えの文字列キー／バイト順でない照合の列を採番項目の式で参照 | 採番後の並べ替えはバイト順だけを扱う／型付きリテラルは列の照合を持たない |
 | `VECTOR` 系・ENUM・BIT・OID 系・配列の列、疑似列 `id` を採番項目の式で参照 | 型付きリテラルへ戻せない |
+| `UUID`・`BYTEA`・`JSONB` の列を採番項目の式で参照 | 型付きリテラル（`CAST`）の値を式で使えない |
+| `WITH TIES` で返る行数が結果行数上限に達し、次の行がある（`54000`） | 次の行まで読んで採番できない |
+| 検索形 `CASE` の比較でない条件（`WHEN true`・真偽値の列・`IS NULL` など。`42601`） | 構文段が比較の条件だけを受理する（本 Issue の前から） |
 | `NUMERIC` の列を採番項目の式で参照（`0A000`） | 式評価器が `CAST` で作った numeric を演算に使えない |
 | 2^53 以上の整数の値を持つ列を採番項目の式で参照（`22003`。採番前） | 式評価器が正確に扱えない |
 | DDL を積んだ Tx の行ロック句つきの採番 | 受理の許可一覧に無い |
@@ -703,11 +717,12 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 ### 既知の差
 
 - `NULLIF(int, nextval(..))` の列の型は bigint（PG は integer。値は同じ。`FROM` なしの形も同じで、本 Issue の前からの型付け）。
-- 定数の `NULL` との演算（`NULL::int + nextval(..)`）は、PG は定数畳み込みで 0 消費。本実装は行ごとに消費する。
+- 定数の `NULL` との演算（`NULL::int + nextval(..)`）は、PG は定数畳み込みで 0 消費。本実装は行ごとに消費する（`tracked: #4587`）。
 - 途中の失敗では採番を先に評価するため、PG が 0 消費の形（`a / 0 + nextval(..)`）でも消費することがある。行は返さない。
-- `SELECT` の式で 2^53 を超える整数の演算は `22003`（#4211 からの差）。
+- `SELECT` の式で 2^53 を超える整数の演算は `22003`（#4211 からの差）。払い出し値が 2^53 を超える `CASE`・`COALESCE` の枝も評価時に `22003` で、消費は戻らない（`tracked: #4587`）。
 - 名前と権限は走査の前に検査するため、0 行でも `42P01`・`42501` を返す（#4280 からの差）。
 - `ORDER BY` が採番項目を参照する形は全行を読むため、`LIMIT` が小さくても結果行数上限で `54000` になりうる（採番前）。
-- `CASE WHEN true` のような比較でない条件は、構文段が受理しない（本 Issue の前から）。
+- 型付きの定数 `NULL` を被演算子にした単純形 `CASE`（`CASE NULL::int WHEN nextval(..)`）は、PG は 0 消費。本実装は行ごとに消費する（`tracked: #4587`）。
+- 型なしの `NULL` を被演算子にして数値と比べる単純形（`CASE NULL WHEN 1`）は、PG は `42883`。本実装は一致しない分岐として受理する（本 Issue の前から）。
 - READ ONLY の Tx の `setval('s', NULL)` は文の種類で `25006`。
 - 読み取りレプリカの挙動は未検証。

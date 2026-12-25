@@ -286,7 +286,7 @@ fn rollback_does_not_rewind() {
     assert_eq!(consumed(&core, &mut s), 3);
 }
 
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn failures_and_rejected_forms() {
     let (core, _g, mut s) = setup_rows("sql4587_reject", &[3, 1, 2]);
@@ -395,7 +395,7 @@ fn row_locking_clauses() {
     );
 }
 
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn unsupported_order_and_describe() {
     let (core, _g, mut s) = setup_rows("sql4587_order_rej", &[3, 1, 2]);
@@ -417,7 +417,7 @@ fn unsupported_order_and_describe() {
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
-// tracked: #3534
+// tracked: #4587
 /// 修飾付きのキー（入力列を指す）が採番項目や別の式の出力名と重なる形は、採番の前に拒否する。
 #[test]
 fn qualified_order_key_colliding_with_output_name_is_rejected() {
@@ -539,7 +539,7 @@ fn read_only_rejects_only_reached_branches() {
 }
 
 /// DDL を積んだ Tx の行ロック句つきの採番は閉じたまま。
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn row_locking_after_ddl_stays_rejected() {
     let (core, _g, mut s) = setup_rows("sql4587_ddl", &[1]);
@@ -553,10 +553,127 @@ fn row_locking_after_ddl_stays_rejected() {
 }
 
 /// 定数の `NULL` との演算は、PostgreSQL が定数畳み込みで 0 消費にするが、本実装は行ごとに消費する（既知の差）。
+// tracked: #4587
 #[test]
 fn constant_null_operand_still_consumes() {
-    let (_, used) = run("SELECT NULL::integer + nextval('sq') FROM t");
-    assert_eq!(used, 3);
+    for sql in [
+        "SELECT NULL::integer + nextval('sq') FROM t",
+        "SELECT CASE NULL::integer WHEN nextval('sq') THEN 1 ELSE 0 END FROM t",
+    ] {
+        let (_, used) = run(sql);
+        assert_eq!(used, 3, "{sql}");
+    }
+}
+
+/// 単純形 `CASE` の `WHEN NULL` は一致しない分岐で、採番のある文でも結果と消費数が PostgreSQL 17 と
+/// 同じになる（PostgreSQL 17.11 の実測。2026-12-25）。
+#[test]
+fn simple_case_when_null_never_matches() {
+    let null = |n: usize| vec![vec![None]; n];
+    for (sql, want, used) in [
+        (
+            "SELECT CASE a WHEN 1 THEN nextval('sq') WHEN NULL THEN 5 ELSE 0 END FROM t",
+            col(&[1, 0, 0]),
+            1,
+        ),
+        (
+            "SELECT CASE a WHEN NULL THEN 5 WHEN 2 THEN nextval('sq') ELSE 0 END FROM t",
+            col(&[0, 1, 0]),
+            1,
+        ),
+        (
+            "SELECT CASE nextval('sq') WHEN NULL THEN 1 WHEN 2 THEN nextval('sq') ELSE 0 END FROM t",
+            col(&[0, 3, 0]),
+            4,
+        ),
+        (
+            "SELECT CASE nextval('sq') WHEN NULL THEN 1 WHEN 2 THEN nextval('sq') ELSE 0 END",
+            col(&[0]),
+            1,
+        ),
+        (
+            "SELECT CASE a WHEN NULL THEN nextval('sq') ELSE 0 END FROM t",
+            col(&[0, 0, 0]),
+            0,
+        ),
+        (
+            "SELECT CASE a WHEN NULL THEN nextval('sq') WHEN 2 THEN nextval('sq') END FROM t",
+            vec![vec![None], vec![Some(1)], vec![None]],
+            1,
+        ),
+        // 比較値がすべて素の `NULL` なら、被演算子も評価しない。
+        (
+            "SELECT CASE nextval('sq') WHEN NULL THEN 1 ELSE 0 END FROM t",
+            col(&[0, 0, 0]),
+            0,
+        ),
+        (
+            "SELECT CASE nextval('sq') WHEN NULL THEN nextval('sq') END FROM t",
+            null(3),
+            0,
+        ),
+        (
+            "SELECT CASE WHEN a = 1 THEN CASE a WHEN NULL THEN nextval('sq') ELSE 7 END ELSE 0 END FROM t",
+            col(&[7, 0, 0]),
+            0,
+        ),
+    ] {
+        let got = rows(sql, &[1, 2, 3]);
+        assert_eq!(got, (want, used), "{sql}");
+    }
+}
+
+/// 条件つきの枝の条件は、事前検証と同じ束縛器を通る（後続項目の条件が採番の後に拒否されない）。
+#[test]
+fn gated_conditions_do_not_fail_after_numbering() {
+    let (core, _g, mut s) = setup_rows("sql4587_gated", &[1]);
+    for sql in [
+        "SELECT nextval('sq'), CASE a WHEN NULL THEN nextval('sq') ELSE 0 END FROM t",
+        "SELECT nextval('sq'), CASE NULL WHEN 1 THEN nextval('sq') ELSE 0 END FROM t",
+        "SELECT nextval('sq'), CASE NULL WHEN 1 THEN nextval('sq') ELSE 0 END",
+        "SELECT nextval('sq'), CASE WHEN CAST('{}' AS jsonb) = CAST('{}' AS jsonb) THEN nextval('sq') ELSE 0 END FROM t",
+    ] {
+        query(auto(&core, &mut s, sql));
+    }
+}
+
+/// `WITH TIES` は、返る行数が結果行数上限と等しくても次の行が無ければ通る（次の行があれば採番前に
+/// `54000`）。
+#[test]
+fn with_ties_at_the_result_row_limit() {
+    let limited = |label: &str, vals: &[i64]| {
+        let (core, g, s) = setup_rows(label, vals);
+        (
+            core.with_result_limits(engine::result_limits::ResultLimits::new(3)),
+            g,
+            s,
+        )
+    };
+    for tail in [
+        "FETCH FIRST 3 ROWS WITH TIES",
+        "OFFSET 1 ROWS FETCH FIRST 3 ROWS WITH TIES",
+    ] {
+        let (core, _g, mut s) = limited("sql4587_ties_cap", &[3, 1, 2]);
+        let sql = format!("SELECT nextval('sq'), a FROM t ORDER BY a {tail}");
+        let got = grid(auto(&core, &mut s, &sql));
+        let want = if tail.starts_with("OFFSET") {
+            pairs(&[(2, 2), (3, 3)])
+        } else {
+            pairs(&[(1, 1), (2, 2), (3, 3)])
+        };
+        assert_eq!(got, want, "{sql}");
+        assert_eq!(consumed(&core, &mut s), 3, "{sql}");
+    }
+    // tracked: #4587（PostgreSQL は結果行数上限を持たず受理する）
+    for tail in [
+        "FETCH FIRST 3 ROWS WITH TIES",
+        "OFFSET 1 ROWS FETCH FIRST 3 ROWS WITH TIES",
+    ] {
+        let (core, _g, mut s) = limited("sql4587_ties_over", &[3, 1, 2, 4]);
+        let sql = format!("SELECT nextval('sq'), a FROM t ORDER BY a {tail}");
+        assert_eq!(code(auto(&core, &mut s, &sql)), "54000", "{sql}");
+        assert_eq!(consumed(&core, &mut s), 0, "{sql}");
+    }
 }
 
 #[test]
@@ -615,7 +732,7 @@ fn tenants_order_and_setval_stay_inside_the_tenant() {
 }
 
 /// 採番後の並べ替えはバイト順だけを扱うため、ほかの照合の列を持つ表の文字列キーは閉じる。
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn collated_text_sort_key_stays_rejected() {
     let (core, _g, mut s) = setup_rows("sql4587_collation", &[1]);
@@ -628,7 +745,7 @@ fn collated_text_sort_key_stays_rejected() {
 }
 
 /// 行の値をリテラルへ置き換えると列の照合が落ちるため、バイト順でない照合の列を採番項目の式で参照する形は閉じる。
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn collated_column_in_sequence_item_stays_rejected() {
     let (core, _g, mut s) = setup_rows("sql4587_collation_item", &[1]);
@@ -670,7 +787,7 @@ fn typed_table(label: &str) -> (EngineCore, CleanupGuard, SessionState) {
     (core, g, s)
 }
 
-/// 行の値はどの型も（`NULL` を含めて）型付きリテラルへ置き換えられる。
+/// `TEXT`・`DOUBLE PRECISION`・`TIMESTAMP` の行の値は（`NULL` を含めて）型付きリテラルへ置き換えられる。
 #[test]
 fn row_values_of_various_types_round_trip() {
     let (core, _g, mut s) = typed_table("sql4587_types");
@@ -689,7 +806,7 @@ fn row_values_of_various_types_round_trip() {
 }
 
 /// 型付きリテラルへ戻して評価できない値（`NUMERIC` 列・2^53 超の整数）は、採番の前に拒否する。
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn unevaluable_column_values_are_rejected_before_numbering() {
     let (core, _g, mut s) = typed_table("sql4587_unevaluable");
@@ -706,6 +823,20 @@ fn unevaluable_column_values_are_rejected_before_numbering() {
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
+/// `UUID`・`BYTEA`・`JSONB` の列を採番項目の式で参照する形は、採番の前に拒否する。
+// tracked: #4587
+#[test]
+fn uuid_bytea_jsonb_column_references_are_rejected_before_numbering() {
+    let (core, _g, mut s) = setup_rows("sql4587_binary_types", &[1]);
+    auto(&core, &mut s, "CREATE TABLE bt (u UUID, b BYTEA, j JSONB)").unwrap();
+    auto(&core, &mut s, "INSERT INTO bt (u) VALUES (NULL)").unwrap();
+    for column in ["u", "b", "j"] {
+        let sql = format!("SELECT CASE WHEN nextval('sq') > 0 THEN {column} END FROM bt");
+        assert_eq!(code(auto(&core, &mut s, &sql)), "0A000", "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
 /// 単純形 `CASE` の文字列の被演算子と、途中の失敗。
 #[test]
 fn simple_case_over_text_and_mid_statement_failure() {
@@ -717,7 +848,7 @@ fn simple_case_over_text_and_mid_statement_failure() {
 }
 
 /// 採番の新しい位置は、ほかの実行経路では閉じたまま。
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn new_positions_stay_rejected_through_other_entry_points() {
     let (core, _g, mut s) = setup_rows("sql4587_entries", &[3, 1, 2]);
@@ -803,4 +934,16 @@ fn nullif_result_type_is_the_unified_type() {
         };
         assert_eq!(*ty, Some(engine::catalog::ColumnType::BigInt), "{sql}");
     }
+}
+
+/// 2^53 を超える払い出し値は、`CASE`・`COALESCE` の枝でも評価時に `22003` になり、消費は戻らない
+/// （PostgreSQL は受理する。式評価器の整数の範囲の制限）。
+// tracked: #4587
+#[test]
+fn values_beyond_the_exact_range_fail_at_evaluation() {
+    let (core, _g, mut s) = setup_rows("sql4587_beyond", &[1]);
+    auto(&core, &mut s, "CREATE SEQUENCE big START 9007199254740993").unwrap();
+    let sql = "SELECT coalesce(NULL, nextval('big')) FROM t";
+    assert_eq!(code(auto(&core, &mut s, sql)), "22003", "{sql}");
+    assert_eq!(next(&core, &mut s, "big"), 9_007_199_254_740_994);
 }

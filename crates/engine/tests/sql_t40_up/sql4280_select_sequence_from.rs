@@ -409,7 +409,7 @@ fn tenants_are_isolated() {
 }
 
 /// 残る拒否。いずれも値を消費しない。
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn unsupported_combinations_are_rejected_without_consuming() {
     let (core, _g, mut s) = setup("sql4280_reject", 2);
@@ -547,8 +547,8 @@ fn guarded_ddl_transaction_accepts_sequence_scan() {
     assert_eq!(next(&core, &mut s, "sq"), 4);
 }
 
-/// 一時表に対する採番付き走査は Describe と Execute が同じ SQLSTATE で拒否する（残る拒否。受け皿 #3534）。
-// tracked: #3534
+/// 一時表に対する採番付き走査は Describe と Execute が同じ SQLSTATE で拒否する（残る拒否。受け皿 #4587）。
+// tracked: #4587
 #[test]
 fn temp_table_sequence_scan_describe_matches_execute() {
     let (core, _g, mut s) = setup("sql4280_temp", 1);

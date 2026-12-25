@@ -41,7 +41,8 @@ pub(crate) struct SequenceScanPlan {
     /// `ORDER BY` が採番項目を参照する文の、採番後の並べ替え。
     pub(crate) post_sort: Option<PostSort>,
     /// `WITH TIES`（並べ替えが走査側の文）。実行段は `remaining` で返る行数 R を得てから、
-    /// R + 1 行を読み直して採番する（PostgreSQL は次の行も評価する）。
+    /// R + 1 行を読み直して採番する（PostgreSQL は次の行も評価する）。R が結果行数上限に達したときは
+    /// 次の行の有無だけを確かめ、無ければ R 行を採番し、あれば採番前に `54000`。
     pub(crate) ties: bool,
 }
 
@@ -485,7 +486,7 @@ pub(crate) fn split(
         post_sort = Some(PostSort {
             keys: sort_keys,
             offset,
-            limit: limit.map(|_| v.limit as usize),
+            limit,
             with_ties: v.with_ties,
         });
     } else if v.with_ties {

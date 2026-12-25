@@ -22,8 +22,8 @@ use crate::sql::cast::{self, CastRule, CastType};
 use crate::sql::const_select::expr_value_to_cell;
 use crate::sql::exec::Cell;
 use crate::sql::udf_call::{
-    bind_const_expr, bind_const_projection_expr, eval, BinOp, Expr, ExprType, ExprValue,
-    RoutineDefinition, RoutineReturn, UdfRegistry, MAX_EXPR_NODES,
+    bind_const_projection_expr, eval, Expr, ExprValue, RoutineDefinition, RoutineReturn,
+    UdfRegistry, MAX_EXPR_NODES,
 };
 
 /// ルーチン 1 回の起動を担う側（core が実装する。`sql` モジュールはストレージ・Tx に触れない）。
@@ -237,7 +237,7 @@ impl<'a, 'b> Folder<'a, 'b> {
                 // 被演算子を複製しても副作用は 1 回に保たれる。
                 let operand = operand
                     .as_deref()
-                    .map(|o| self.fold(o, pos).map(Box::new))
+                    .map(|o| self.fold_case_operand(o, whens, pos).map(Box::new))
                     .transpose()?;
                 let mut out = Vec::with_capacity(whens.len());
                 for (i, (c, r)) in whens.iter().enumerate() {
@@ -333,6 +333,21 @@ impl<'a, 'b> Folder<'a, 'b> {
         }
     }
 
+    /// 単純形 `CASE` の被演算子を畳み込む。比較値がすべて素の `NULL` の文は、PostgreSQL が分岐を
+    /// 定数畳み込みで落として被演算子を評価しないため、起動せず型検査だけにする（値を消費しない）。
+    fn fold_case_operand(
+        &mut self,
+        operand: &Expr,
+        whens: &[(Expr, Expr)],
+        pos: Position,
+    ) -> Result<Expr, SqlSurfaceError> {
+        let outer = self.active;
+        self.active = outer && !whens.iter().all(|(v, _)| matches!(v, Expr::Null));
+        let folded = self.fold(operand, pos);
+        self.active = outer;
+        folded
+    }
+
     /// 条件を左から順に評価し、到達した枝だけを起動して畳む。評価済みの条件は真偽リテラルにする
     /// （非決定的な条件を二度評価して別の枝へ進まないため）。単純形は検索形へ直す。
     fn fold_gated_case(
@@ -344,7 +359,7 @@ impl<'a, 'b> Folder<'a, 'b> {
     ) -> Result<Expr, SqlSurfaceError> {
         let operand = match operand {
             Some(o) => {
-                let o = self.fold(o, pos)?;
+                let o = self.fold_case_operand(o, whens, pos)?;
                 Some(self.freeze(o)?.0)
             }
             None => None,
@@ -356,15 +371,7 @@ impl<'a, 'b> Folder<'a, 'b> {
             self.active = outer && !matched;
             let c = self.fold(c, if i > 0 { pos.branch() } else { pos })?;
             let taken = if self.active {
-                let cond = match &operand {
-                    Some(o) => Expr::Binary {
-                        op: BinOp::Eq,
-                        lhs: Box::new(o.clone()),
-                        rhs: Box::new(c),
-                    },
-                    None => c,
-                };
-                eval_condition(self.registry, &cond)?
+                eval_condition(self.registry, operand.as_ref(), c)?
             } else {
                 false
             };
@@ -639,19 +646,27 @@ pub(crate) fn eval_arg(
     Ok(PlScalar::new(cell, ty))
 }
 
-/// `WHERE`・`CASE` の条件を評価する（`NULL` は偽）。真偽型でなければ `42804`。
-fn eval_condition(registry: &UdfRegistry, cond: &Expr) -> Result<bool, SqlSurfaceError> {
+/// 到達判定で `CASE` の分岐 1 つの条件を評価する（`NULL` は偽）。`operand` があれば単純形で、`when` は
+/// 比較値。分岐 1 つだけの `CASE` を組んで本体と同じ束縛器へ通し、`NULL` を含む比較・型不明の
+/// 文字列の被演算子などの扱いを事前検証（`Preflight`）とそろえる。ここだけで条件を組み直すと、
+/// 事前検証を通った文が採番の後に拒否されうる。
+fn eval_condition(
+    registry: &UdfRegistry,
+    operand: Option<&Expr>,
+    when: Expr,
+) -> Result<bool, SqlSurfaceError> {
+    let literal = |v: bool| Expr::Cast {
+        expr: Box::new(Expr::String(v.to_string())),
+        ty: CastType::Bool,
+    };
+    let probe = Expr::Case {
+        operand: operand.cloned().map(Box::new),
+        whens: vec![(when, literal(true))],
+        else_result: Some(Box::new(literal(false))),
+    };
     let mut budget = MAX_EXPR_NODES;
-    let (bound, ty, _) = bind_const_expr(cond, registry, &mut budget)?;
-    if ty != ExprType::Bool {
-        return Err(SqlSurfaceError::datatype_mismatch(
-            "argument of CASE WHEN must be type boolean",
-        ));
-    }
-    match eval(&bound, 0, &[])? {
-        ExprValue::Bool(b) => Ok(b),
-        _ => Ok(false),
-    }
+    let (bound, _, _) = bind_const_projection_expr(&probe, registry, &mut budget)?;
+    Ok(matches!(eval(&bound, 0, &[])?, ExprValue::Bool(true)))
 }
 
 /// 値を型付きリテラル式へ。int4 を超える `bigint` は、`CAST` が 2^53 超を評価できないため

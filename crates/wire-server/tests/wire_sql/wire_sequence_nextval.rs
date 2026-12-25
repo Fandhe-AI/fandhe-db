@@ -155,7 +155,7 @@ fn extended_protocol_execute_assigns_values() {
 
 /// `FROM` つき `SELECT`（Issue #4280）: 出力行ごと・左から右に払い出し、列は bigint（OID 20）と列型、
 /// タグは `SELECT n`。明示 Tx の ROLLBACK 後も払い出した値は戻らない。
-// tracked: #3534
+// tracked: #4587
 #[test]
 fn select_from_table_assigns_values_per_row() {
     let (core, _guard) = setup();
