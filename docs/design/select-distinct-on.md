@@ -162,7 +162,8 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
   - CTE を読む主クエリの `ORDER BY`・ON キーは、投影の出力別名を指せない（`SELECT DISTINCT ON (g) grp AS g, id FROM c ORDER BY g, id DESC` は `42703`。表を直接読む同形は受理する）
   - 本文に `LIMIT` を持つ CTE を読む主クエリは、投影の別名や式を持てない（`42601`）
 - `INTERVAL` の ON キーは層でも束縛段が `0A000`
-- ビュー本文の中の `DISTINCT ON` は、派生表・LATERAL（相関の有無を問わない）・CTE のどの入れ子でも `0A000`。本文の分類（`classify_view_body`）の 1 か所でトークン全体を見て拒否する。非相関 LATERAL の内側は以前は `CREATE VIEW` で受理していたため、その形で保存済みのビューは参照時に `0A000` になる
+- 新しく作るビュー・マテリアライズドビューの本文は、派生表・LATERAL（相関の有無を問わない）・CTE のどの入れ子の `DISTINCT ON` も `0A000`。作成の入口だけが通る `validate_view_body_for_storage` の 1 か所でトークン全体を見て拒否する
+- 非相関 LATERAL の内側は以前は `CREATE VIEW` で受理していた。その形で保存済みのビューは、参照・依存検査を通る DDL・再起動後の参照が以前と同じに動く（保存済みの本文を読む分類には拒否を置かない。`core::view_stored_distinct_on_tests` で固定）
 - PG17 照合: `scripts/pg17_compare/distinct_on/with_main.scn` が全件一致（`postgres:17.11`）
 - LATERAL の内側と CTE→CTE の連鎖も同じ層を通り受理する（外側の行ごとに重複排除する）。照合は `scripts/pg17_compare/distinct_on/lateral.scn` が全件一致
 

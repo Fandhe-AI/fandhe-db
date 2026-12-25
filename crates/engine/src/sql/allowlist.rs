@@ -20063,13 +20063,6 @@ pub(crate) fn classify_view_body_opts(
         return Err(body_form_unsupported());
     }
     check_buffered_body_shape(&stmt, lookup, check, allow_lateral, &mut relations)?;
-    // 本文に持てない `DISTINCT ON` は、入れ子の位置（派生表・LATERAL の slot・導出層・未参照の CTE）に
-    // よらずここ 1 か所で拒否する。slot の形ごとの検査にすると非相関 LATERAL の内側を見落とす。
-    if (0..body.len()).any(|i| super::distinct::is_distinct_on_head(body, i)) {
-        return Err(distinct_on_not_here(
-            "SELECT DISTINCT ON is not supported in this context",
-        ));
-    }
     if is_with {
         collect_cte_definition_relations(body, &mut relations)?;
     }
@@ -20312,6 +20305,12 @@ fn check_buffered_body_shape_with(
                 for slot in &inputs.slots {
                     match &slot.source {
                         CteSlotSource::Scan(scan) => push_relation(out, &scan.table_name),
+                        // 外側参照を持つ LATERAL の `DISTINCT ON` は本文に持てない（固定 `0A000`）。
+                        CteSlotSource::Derived { layer, .. } if layer.distinct_on.is_some() => {
+                            return Err(distinct_on_not_here(
+                                "SELECT DISTINCT ON is not supported in this context",
+                            ));
+                        }
                         CteSlotSource::Derived { .. } => {}
                     }
                 }
@@ -21222,12 +21221,21 @@ fn validate_view_body_for_storage(
     column_aliases: &[String],
     allow_lateral: bool,
 ) -> Result<(Vec<String>, String, bool), SqlSurfaceError> {
-    let (relations, body_sql, buffered) = match classify_view_body_opts(
+    let kind = classify_view_body_opts(
         body_tokens,
         &StructuralOnlyLookup,
         ViewBodyCheck::Structural,
         allow_lateral,
-    )? {
+    )?;
+    // 新しく作る本文は `DISTINCT ON` を持てない。入れ子の位置（派生表・LATERAL の slot・導出層・未参照の
+    // CTE）によらず、作成の入口だけが通るここで拒否する。保存済みの本文を読む分類（参照・依存検査）には
+    // 置かない（以前に保存できた本文があると、参照や無関係な表の DDL まで失敗するため）。
+    if (0..body_tokens.len()).any(|i| super::distinct::is_distinct_on_head(body_tokens, i)) {
+        return Err(distinct_on_not_here(
+            "SELECT DISTINCT ON is not supported in this context",
+        ));
+    }
+    let (relations, body_sql, buffered) = match kind {
         ViewBodyKind::Simple(body) => {
             // 列名を明示した単純形本文は出力列数が構造から確定するため、別名の件数超過を
             // カタログ照会なしで `42601` にする（`*` の本文は実行段が導出して突合する）。

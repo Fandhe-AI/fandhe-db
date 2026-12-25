@@ -1651,9 +1651,8 @@ fn group_by_distinct_on_interval_result_keys_are_rejected() {
         }
         for body in rejected_earlier {
             let sql = format!("{head}{}", body.replace("{t}", table));
-            match exec(&sql) {
-                Ok(_) => leaked.push(format!("accepted: {sql}")),
-                Err(e) => eprintln!("REJ {} {sql}", e.wire_code()),
+            if exec(&sql).is_ok() {
+                leaked.push(format!("accepted: {sql}"));
             }
         }
     }
@@ -1706,9 +1705,8 @@ fn view_bodies_reject_distinct_on_inside_from_items() {
             format!("EXPLAIN {body}"),
             format!("SELECT id FROM dv WHERE id IN (SELECT s.id FROM ({body}) s)"),
         ] {
-            match exec(&sql) {
-                Ok(_) => leaked.push(format!("accepted: {sql}")),
-                Err(e) => eprintln!("REJ {} {sql}", e.wire_code()),
+            if exec(&sql).is_ok() {
+                leaked.push(format!("accepted: {sql}"));
             }
         }
     }

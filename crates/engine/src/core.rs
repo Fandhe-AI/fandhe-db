@@ -219,6 +219,9 @@ mod udf_txn_refresh_tests;
 // VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
 mod view_precheck_source_tests;
+// 保存済みビュー本文の `DISTINCT ON` の互換性（SQL-25・Issue #4586）。
+#[cfg(test)]
+mod view_stored_distinct_on_tests;
 // commit 記録（SQL-38・Issue #2404）。
 #[cfg(test)]
 mod commit_log_tests;
