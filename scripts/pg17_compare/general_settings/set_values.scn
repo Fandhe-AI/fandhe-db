@@ -34,3 +34,11 @@ Q SET standard_conforming_strings = off
 Q SET standard_conforming_strings = 'o'
 Q RESET extra_float_digits
 Q SHOW extra_float_digits
+Q SET application_name TO "default"
+Q SHOW application_name
+Q SET application_name = "null"
+Q SHOW application_name
+Q SET client_min_messages TO "default"
+Q SET extra_float_digits TO "default"
+Q SET application_name TO DEFAULT
+Q SHOW application_name

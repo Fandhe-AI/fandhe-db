@@ -359,6 +359,70 @@ fn set_and_reset_change_the_value_and_show_reports_it() {
     }
 }
 
+/// 汎用の設定の文・関数の拒否は、どの段で落ちても入力の値・名前を文言に載せない。
+/// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn rejections_never_echo_the_input() {
+    let (core, _g) = new_core("sql4529-echo");
+    let mut c = Conn::new(&core, "alice");
+    for sql in [
+        "SET application_name 'secretvalue'",
+        "SET application_name secretvalue",
+        "SET application_name 12345",
+        "SET SESSION application_name 'secretvalue'",
+        "SET extra_float_digits = - 'secretvalue'",
+        "SET extra_float_digits = - secretvalue",
+        "SET extra_float_digits = + 'secretvalue'",
+        "SET application_name = 'a' 'secretvalue'",
+        "SET application_name = ('secretvalue')",
+        "SET application_name TO DEFAULT secretvalue",
+        "SHOW application_name 'secretvalue'",
+        "SHOW 'secretvalue'",
+        "SHOW secretvalue",
+        "RESET application_name 'secretvalue'",
+        "SELECT current_setting('secretvalue')",
+        "SELECT current_setting(secretvalue)",
+        "SELECT current_setting('application_name', 'secretvalue')",
+        "SELECT set_config('secretvalue', 'x', false)",
+        "SELECT set_config('client_min_messages', 'secretvalue', false)",
+        "SELECT set_config('application_name', 'secretvalue', true)",
+        "SELECT set_config('application_name', 'x', 'secretvalue')",
+        "SELECT set_config(secretvalue, 'x', false)",
+    ] {
+        let (_, message) = c.run(sql).expect_err(sql);
+        for input in ["secretvalue", "12345"] {
+            assert!(!message.contains(input), "{sql}: {message}");
+        }
+    }
+    assert_eq!(c.show("application_name"), "");
+}
+
+/// 二重引用符の `"default"`・`"null"` はキーワードではなく値（PostgreSQL 17 と同じ）。
+#[test]
+fn quoted_default_and_null_are_values() {
+    let (core, _g) = new_core("sql4529-quoted");
+    let mut c = Conn::new(&core, "alice");
+    for word in ["default", "DEFAULT", "null", "NULL", "array"] {
+        for assign in ["TO", "="] {
+            c.ok(&format!("SET application_name {assign} \"{word}\""));
+            assert_eq!(c.show("application_name"), word);
+        }
+    }
+    c.ok("BEGIN");
+    c.ok("SET SESSION application_name TO \"default\";");
+    assert_eq!(c.show("application_name"), "default");
+    c.ok("COMMIT");
+    for name in [
+        "client_min_messages",
+        "extra_float_digits",
+        "IntervalStyle",
+        "standard_conforming_strings",
+    ] {
+        assert_eq!(c.code(&format!("SET {name} TO \"default\"")), "22023");
+        c.ok(&format!("SET {name} TO DEFAULT"));
+    }
+}
+
 /// tracked: #3562
 #[test]
 fn unsupported_and_invalid_values_keep_the_previous_value() {

@@ -317,6 +317,16 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 
 - `application_name` は PG17 と同じ順（63 バイトで文字境界に切り詰め、印字可能 ASCII 以外のバイトを `\xNN`）で
   正規化して保存する。どの判定にも使わない。
+- 起動パラメータ `application_name`（キー名の大小は区別しない。重複は後勝ち）は、認証成功後に同じ正規化を通して
+  そのセッションの初期値にする。`SHOW`・`current_setting` が返し、`SET ... TO DEFAULT`・`RESET`・`RESET ALL`・
+  `DISCARD ALL` の戻り先になる（PG17.11 の実測と同じ）。長い値・非 ASCII で接続を拒否しない。表示専用で、認証・
+  テナント・ロール・権限の判定とログには使わず、他の接続からは見えない。
+- 二重引用符の値（`"default"`・`"null"` を含む）はキーワードではなく値として扱う（PG17 と同じ）。
+- 起動パラメータの扱いは `postgres:17.11` の psql（`PGAPPNAME`）で照合した。起動時に `boot`・80 文字・`é` 40 個・
+  タブと改行を含む値を渡して `SHOW application_name` を見て、`SET application_name='b'` の後の `RESET application_name`・
+  `SET application_name TO DEFAULT`・`RESET ALL`・`DISCARD ALL` が起動時の値へ戻ることを確かめた。
+- 上の表の「対応できない値」は、受理して黙って無視する形を作らないために拒否する。二重引用符の値の制限は字句解析が
+  引用識別子を識別子とハイフン区切りの語に限るためで、空白などを含む値は単一引用符で指定できる。
 - `client_min_messages` は通知の下限として作用する（`INFO` は常に送る。エラー応答は対象外）。
 - `transaction_read_only` は実際に書き込みを拒否する状態だけを `on` と返す。セッション既定の READ ONLY は
   自動コミットの文に効かないため、Tx の外では `off` になる。自動コミットへの適用は SQL-38 の契約変更になるので
@@ -328,7 +338,8 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
   判定が完結し、報告すると `SET SESSION CHARACTERISTICS`・`RESET ALL`・`ROLLBACK` の後の再通知が要るため。
 - 読み取り専用に設定したプライマリを作る手段は設けていない（未決。受け皿は #3562）。案は起動オプション・ロールや
   テナントの既定・起動パラメータで、どれも接続の最初の問い合わせより前に有効であることが条件になる。
-- 起動パラメータの解釈は増やしていない（`application_name`・`extra_float_digits` 等は読み捨てる）。
+- 起動パラメータの解釈は `application_name` だけを足した（`extra_float_digits` 等は読み捨てる）。起動パケットの
+  受理の範囲は変えていない。
 - Rails の PostgreSQL アダプタは接続時に `intervalstyle` を `iso_8601` にする既定を持つ（未検証。Rails は実行して
   いない）。本サーバーは拒否するため、その場合は接続設定で `intervalstyle: false` が要る。`iso_8601` の出力対応は
   #3562。
@@ -349,7 +360,8 @@ PG17.11 との差（`scripts/pg17_compare/general_settings/`。受け皿は #356
 | `extra_float_digits` の小数・指数・16 進 | 受理（丸める） | `22023` |
 | 引用しない語の値の大小（`TO Foo`） | 小文字化 | そのまま |
 | `application_name` の切り詰めの `NOTICE`（`42622`） | 送る | 送らない |
-| `SET application_name` の後の ParameterStatus | 送る（`GUC_REPORT`） | 送らない |
+| `application_name` の ParameterStatus（起動時・`SET` の後） | 送る（`GUC_REPORT`） | 送らない |
+| 起動パラメータ `options` の `-c application_name=...` | 反映する | 読み捨てる |
 | 既定 READ ONLY の後の Tx の外の `transaction_read_only` | `on` | `off` |
 
 libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` の psql）。

@@ -76,7 +76,8 @@ PG17 の同等文の並びと、本 DB の状態の対応は次のとおり。
 | 現在ロール（`SET ROLE`） | セッションのロールへ戻す | engine |
 | `search_mode`・`hnsw.*`・`SET SESSION CHARACTERISTICS` の既定 | 未設定へ | engine |
 | TimeZone・`row_security`・`statement_timeout` | 起動時の値へ（`default()` ではない） | engine |
-| `application_name`・`client_min_messages`・`extra_float_digits`（Issue #4529） | 既定へ | engine |
+| `client_min_messages`・`extra_float_digits`（Issue #4529） | 既定へ | engine |
+| `application_name`（Issue #4529） | 起動パラメータの値へ（無ければ空） | engine |
 | `search_path` | 既定へ。世代は進める | engine |
 | 一時表（カタログと行ストア） | 全部削除。世代は進め、OID の払い出し器は維持する | engine |
 | `currval`／`lastval` | 空の状態へ置き換える（採番自体は永続で戻らない） | engine |

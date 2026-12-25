@@ -7222,9 +7222,7 @@ impl EngineCore {
             SettingKey::ExtraFloatDigits => {
                 session.general_settings().extra_float_digits().to_string()
             }
-            SettingKey::ApplicationName => {
-                session.general_settings().application_name().to_string()
-            }
+            SettingKey::ApplicationName => session.application_name().to_string(),
             // 実効値は セッション上書き > エンジン構築時の `ef_search` > 既定値 の順。
             SettingKey::HnswEfSearch => session
                 .hnsw_ef_search()
@@ -9679,7 +9677,11 @@ impl EngineCore {
                 crate::sql::lexer::Keyword::Select
             ))
         ) && crate::sql::allowlist::is_from_less_select(&tokens);
-        let tokens = if literal_sensitive_head || from_less_select_head {
+        // 汎用の `SET` は二重引用符の `"default"`・`"null"` を値として扱うため引用の印を残す（Issue #4529）。
+        let general_set_head = matches!(tokens.first(), Some(crate::sql::lexer::Token::Ident(w))
+            if w.eq_ignore_ascii_case("SET"))
+            && crate::sql::allowlist::set_general_head(&tokens).is_some();
+        let tokens = if literal_sensitive_head || from_less_select_head || general_set_head {
             tokens
         } else {
             crate::sql::lexer::demote_quoted_null(tokens)

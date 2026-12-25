@@ -28672,14 +28672,18 @@ fn general_setting_at(
 
 /// 文が `SET [SESSION|LOCAL] <汎用の設定名> ...` の頭ならそのキー。一覧に無い名前は `None` にして
 /// 従来の解析（拒否を含む）へ落とす。
-fn set_general_head(tokens: &[Token]) -> Option<crate::sql::session_settings::SettingKey> {
+pub(crate) fn set_general_head(
+    tokens: &[Token],
+) -> Option<crate::sql::session_settings::SettingKey> {
     let modifier_at_1 = matches!(tokens.get(1), Some(Token::Ident(w))
         if w.eq_ignore_ascii_case("SESSION") || w.eq_ignore_ascii_case("LOCAL"));
     general_setting_at(tokens, if modifier_at_1 { 2 } else { 1 })
 }
 
 /// `SET [SESSION] <名前> {TO|=} {値|'値'|DEFAULT}`。値は未検証の文字列で返す（`DEFAULT` は `None`）。
-/// `SET LOCAL` は `0A000`。
+/// `SET LOCAL` は `0A000`。拒否の文言は固定で、入力の値・名前を載せない（トークンを文言に含む
+/// `expect_*` のエラーはそのまま返さない）。二重引用符の `"DEFAULT"`・`"NULL"` はキーワードではなく値。
+/// 呼び出し元は引用の印（`QuotedNull`）を残したトークン列を渡す（`core.rs` の字句の降格を参照）。
 fn parse_set_general(tokens: &[Token]) -> Result<Option<String>, SqlSurfaceError> {
     let expected = || SqlSurfaceError::unsupported("expected a setting value");
     let mut p = Parser::new(tokens);
@@ -28697,11 +28701,14 @@ fn parse_set_general(tokens: &[Token]) -> Result<Option<String>, SqlSurfaceError
     if p.peek_ident_matches("TO") {
         p.advance();
     } else {
-        p.expect_punct('=')?;
+        p.expect_punct('=').map_err(|_| expected())?;
     }
+    let quoted = p.quoted_null.contains(&p.pos);
     let value = match p.advance() {
-        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DEFAULT") => None,
-        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL") => return Err(expected()),
+        Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("DEFAULT") => None,
+        Some(Token::Ident(w)) if !quoted && w.eq_ignore_ascii_case("NULL") => {
+            return Err(expected())
+        }
         Some(Token::Ident(w))
         | Some(Token::QuotedBoolWord(w))
         | Some(Token::QuotedNull(w))
@@ -28711,7 +28718,7 @@ fn parse_set_general(tokens: &[Token]) -> Result<Option<String>, SqlSurfaceError
         | Some(Token::QuotedCollationName(w)) => Some(w.clone()),
         Some(Token::Punct(sign @ ('-' | '+'))) => {
             let negative = *sign == '-';
-            let n = p.expect_number()?;
+            let n = p.expect_number().map_err(|_| expected())?;
             Some(if negative { format!("-{n}") } else { n })
         }
         _ => return Err(expected()),

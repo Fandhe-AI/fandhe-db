@@ -115,13 +115,13 @@ const DEFAULT_EXTRA_FLOAT_DIGITS: u8 = 1;
 /// `application_name` の保存長の上限（バイト。PostgreSQL の識別子の上限と同じ）。
 const MAX_APPLICATION_NAME_BYTES: usize = 63;
 
-/// 汎用の `SET` で変えられる値の写し。`None`・空文字列は既定値。受理値が 1 つだけの設定
+/// 汎用の `SET` で変えられる値の写し。`None` は既定値（`application_name` は起動パラメータの値）。受理値が 1 つだけの設定
 /// （`IntervalStyle`・`standard_conforming_strings`）は状態を持たない。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct GeneralSettings {
     pub(crate) client_min_messages: MinMessages,
     extra_float_digits: Option<u8>,
-    application_name: String,
+    application_name: Option<String>,
 }
 
 impl GeneralSettings {
@@ -130,8 +130,9 @@ impl GeneralSettings {
             .unwrap_or(DEFAULT_EXTRA_FLOAT_DIGITS)
     }
 
-    pub(crate) fn application_name(&self) -> &str {
-        &self.application_name
+    /// `SET` した値。`None` は未設定（起動パラメータの値が有効）。
+    pub(crate) fn application_name(&self) -> Option<&str> {
+        self.application_name.as_deref()
     }
 
     /// 値を検証して適用する（`None` は既定値）。失敗時は何も変えない。
@@ -199,7 +200,7 @@ impl GeneralSettings {
                 };
             }
             SettingKey::ApplicationName => {
-                self.application_name = value.map(clean_application_name).unwrap_or_default();
+                self.application_name = value.map(clean_application_name);
             }
             _ => return Err(SqlSurfaceError::unsupported("unsupported SET variable")),
         }
@@ -207,9 +208,10 @@ impl GeneralSettings {
     }
 }
 
+/// `SET`・`set_config`・起動パラメータ（`SessionState::apply_startup_application_name`）が共有する。
 /// PostgreSQL 17 と同じ順で正規化する: 63 バイトで文字境界に切り詰めてから、印字可能 ASCII 以外の
 /// バイトを `\xNN` にする。
-fn clean_application_name(value: &str) -> String {
+pub(crate) fn clean_application_name(value: &str) -> String {
     let mut end = value.len().min(MAX_APPLICATION_NAME_BYTES);
     while !value.is_char_boundary(end) {
         end = end.saturating_sub(1);

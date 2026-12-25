@@ -5,6 +5,7 @@ use crate::common;
 
 use crate::temp_db;
 
+use std::io::Write;
 use std::net::TcpStream;
 use std::sync::Arc;
 
@@ -35,6 +36,29 @@ fn connect(core: &Arc<EngineCore>) -> TcpStream {
     let addr = spawn_server_with_engine(&users, Arc::clone(core));
     let mut stream = TcpStream::connect(addr).expect("connect");
     send_ssl_request_and_startup(&mut stream, "alice", "app");
+    authenticate(stream)
+}
+
+/// 起動パラメータを足して接続する。
+fn connect_with(core: &Arc<EngineCore>, params: &[(&str, &str)]) -> TcpStream {
+    let users = write_user_store_file(&[("alice", "tenant-a", PASSWORD)]);
+    let addr = spawn_server_with_engine(&users, Arc::clone(core));
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut body = 0x0003_0000i32.to_be_bytes().to_vec();
+    for (key, value) in [("user", "alice")].iter().chain(params) {
+        for part in [key, value] {
+            body.extend_from_slice(part.as_bytes());
+            body.push(0);
+        }
+    }
+    body.push(0);
+    let len = i32::try_from(body.len() + 4).expect("length");
+    stream.write_all(&len.to_be_bytes()).expect("write length");
+    stream.write_all(&body).expect("write startup");
+    authenticate(stream)
+}
+
+fn authenticate(mut stream: TcpStream) -> TcpStream {
     assert_eq!(read_auth_request_type(&mut stream), 3);
     send_password_message(&mut stream, PASSWORD);
     until_ready(&mut stream);
@@ -203,4 +227,69 @@ fn prepared_show_survives_search_path_change_and_temp_table_names() {
     send_length_prefixed_message(&mut s, b'S', &[]);
     let r = until_ready(&mut s);
     assert_eq!(value(&r), "warning");
+}
+
+/// 起動パラメータ `application_name` は `SHOW`・`current_setting` が返し、`RESET`・`RESET ALL`・
+/// `DISCARD ALL`・`DEFAULT` の戻り先になる（PostgreSQL 17.11 の実測と同じ）。
+#[test]
+fn startup_application_name_is_shown_and_is_the_reset_value() {
+    let (core, _g) = new_core();
+    let mut s = connect_with(&core, &[("application_name", "boot")]);
+    let show = |s: &mut TcpStream| value(&simple(s, "SHOW application_name"));
+    assert_eq!(show(&mut s), "boot");
+    assert_eq!(
+        value(&extended(
+            &mut s,
+            "SELECT current_setting('application_name')"
+        )),
+        "boot"
+    );
+    for reset in [
+        "RESET application_name",
+        "SET application_name TO DEFAULT",
+        "SELECT set_config('application_name', NULL, false)",
+        "RESET ALL",
+        "DISCARD ALL",
+    ] {
+        simple(&mut s, "SET application_name = ''");
+        assert_eq!(show(&mut s), "", "{reset}");
+        simple(&mut s, reset);
+        assert_eq!(show(&mut s), "boot", "{reset}");
+    }
+    // 拡張クエリでも引用の有無を見分ける。
+    assert_eq!(
+        tag(&extended(&mut s, "SET application_name TO \"default\"")),
+        "SET"
+    );
+    assert_eq!(show(&mut s), "default");
+    let mut other = connect(&core);
+    assert_eq!(show(&mut other), "");
+}
+
+/// 起動時の値も `SET` と同じ正規化を通す。長い値・非 ASCII・制御文字・重複指定は接続を拒否しない。
+#[test]
+fn startup_application_name_is_cleaned_like_set_and_never_rejects() {
+    let (core, _g) = new_core();
+    for (params, expected) in [
+        (vec![("application_name", "a".repeat(80))], "a".repeat(63)),
+        (
+            vec![("application_name", "é".repeat(40))],
+            "\\xc3\\xa9".repeat(31),
+        ),
+        (
+            vec![("application_name", "x\ty\n".to_string())],
+            "x\\x09y\\x0a".to_string(),
+        ),
+        (
+            vec![
+                ("application_name", "first".to_string()),
+                ("Application_Name", "last".to_string()),
+            ],
+            "last".to_string(),
+        ),
+    ] {
+        let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mut s = connect_with(&core, &params);
+        assert_eq!(value(&simple(&mut s, "SHOW application_name")), expected);
+    }
 }
