@@ -1,0 +1,24 @@
+# Issue #4529（SQL-43 のポインタ）: 汎用の SHOW の列名・型 OID・値と pg_is_in_recovery()。
+Q SHOW standard_conforming_strings
+Q SHOW transaction_read_only
+Q SHOW default_transaction_read_only
+Q SHOW IntervalStyle
+Q SHOW intervalstyle
+Q SHOW client_min_messages
+Q SHOW extra_float_digits
+Q SHOW application_name
+Q SHOW server_version_num
+Q SELECT pg_is_in_recovery()
+Q SELECT pg_catalog.pg_is_in_recovery()
+Q SELECT current_setting('transaction_read_only'), current_setting('intervalstyle')
+# === 拡張クエリ
+P s1 SHOW transaction_read_only
+D S s1
+B p1 s1
+E p1
+S
+P s2 SELECT pg_catalog.pg_is_in_recovery()
+D S s2
+B p2 s2
+E p2
+S

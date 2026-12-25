@@ -1,0 +1,32 @@
+# Issue #4529: SET・RESET・set_config の値の受理と正規化。
+Q SET application_name = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+Q SHOW application_name
+Q SELECT set_config('application_name', 'éééééééééééééééééééééééééééééééééééééééé', false)
+Q SELECT set_config('application_name', '日本', false)
+Q SET SESSION application_name TO "Web"
+Q SHOW application_name
+Q SET application_name TO -1.5
+Q SHOW application_name
+Q SET application_name = a, b
+Q SET extra_float_digits = 3
+Q SHOW extra_float_digits
+Q SET extra_float_digits = ' 2 '
+Q SHOW extra_float_digits
+Q SET extra_float_digits = 0
+Q SET extra_float_digits = 4
+Q SET extra_float_digits = abc
+Q SET client_min_messages = 'WARNING'
+Q SHOW client_min_messages
+Q SET client_min_messages = debug1
+Q SET client_min_messages = info
+Q SET client_min_messages = fatal
+Q SET IntervalStyle = 'POSTGRES'
+Q SHOW IntervalStyle
+Q SET IntervalStyle = iso_8601
+Q SET IntervalStyle = bogus
+Q SET standard_conforming_strings = 'true'
+Q SHOW standard_conforming_strings
+Q SET standard_conforming_strings = off
+Q SET standard_conforming_strings = 'o'
+Q RESET extra_float_digits
+Q SHOW extra_float_digits

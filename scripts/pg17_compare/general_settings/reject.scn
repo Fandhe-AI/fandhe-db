@@ -1,0 +1,12 @@
+# Issue #4529: 拒否する形の SQLSTATE。
+Q SHOW no_such_setting
+Q SHOW a.no_such_setting
+Q SHOW role
+Q SHOW fandhe_db.tenant
+Q SET no_such_setting = 1
+Q RESET no_such_setting
+Q SET server_version = '1'
+Q SET transaction_read_only = on
+Q SET default_transaction_read_only = on
+Q SET LOCAL application_name = 'x'
+Q SELECT set_config('no_such_setting', '1', false)
