@@ -47,6 +47,12 @@ impl EngineCore {
                 }
             }
         }
+        // 投影で採番する走査は、writer を取得した後に採番つきの実行へ回す（取れなければ上で返る）。
+        if let crate::sql::allowlist::Statement::Scan(v) = locking.statement() {
+            if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) {
+                return self.execute_scan_with_sequences(ctx, session, txn, v);
+            }
+        }
         self.read_only_in_active_txn(ctx, session, txn, locking.statement().clone())
     }
 

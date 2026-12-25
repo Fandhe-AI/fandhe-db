@@ -159,18 +159,16 @@ fn rejected_forms_do_not_consume() {
     let mut s = ddl_session();
     auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
     auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
-    for q in [
-        "SELECT CASE WHEN true THEN 1 ELSE nextval('sq') END",
-        "SELECT COALESCE(1, nextval('sq'))",
-        "SELECT max(nextval('sq'))",
-        "SELECT nextval('sq'::text)",
-        "SELECT 1 WHERE nextval('sq') > 0",
-        "SELECT nextval('sq') WHERE nextval('sq') > 0",
-        "SELECT nextval(\"#1.sq\")",
-    ] {
-        let r = auto(&core, "alice", &mut s, q);
-        assert!(r.is_err(), "{q}");
-    }
+    // 比較を持たない検索形の条件は、条件の構文が未対応。
+    let q = "SELECT CASE WHEN true THEN 1 ELSE nextval('sq') END";
+    assert_eq!(code(auto(&core, "alice", &mut s, q)), "42601", "{q}");
+    let q = "SELECT max(nextval('sq'))";
+    assert_eq!(code(auto(&core, "alice", &mut s, q)), "0A000", "{q}");
+    let q = "SELECT nextval('sq'::text)";
+    assert_eq!(code(auto(&core, "alice", &mut s, q)), "42601", "{q}");
+    // PostgreSQL も拒否する形。
+    let q = "SELECT nextval(\"#1.sq\")";
+    assert!(auto(&core, "alice", &mut s, q).is_err(), "{q}");
     for q in [
         "SELECT nextval('nope') + 1",
         "SELECT nextval('t') + 1",
@@ -342,20 +340,6 @@ fn bind_parameter_argument_is_accepted() {
     }
 }
 
-/// 行に依存する式の拒否の固定。PG17 が受理する未実装の形で、拒否は値を消費しない。
-/// `FROM` つきで行に依存しない形の受理は `sql4280_select_sequence_from`。
-// tracked: #4587
-#[test]
-fn row_dependent_forms_are_rejected_without_consuming() {
-    let (core, _g) = new_core("sql4211_from");
-    let mut s = ddl_session();
-    auto(&core, "alice", &mut s, "CREATE SEQUENCE sq START 1").unwrap();
-    auto(&core, "alice", &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
-    let q = "SELECT a + nextval('sq') FROM t";
-    assert_eq!(code(auto(&core, "alice", &mut s, q)), "0A000", "{q}");
-    assert_eq!(one(&core, &mut s, "SELECT nextval('sq')", "nextval"), 1);
-}
-
 /// 混在した拒否対象の式は、先行項目の採番より前に拒否する。
 #[test]
 fn mixed_rejected_expression_consumes_nothing() {
@@ -366,7 +350,7 @@ fn mixed_rejected_expression_consumes_nothing() {
         &core,
         "alice",
         &mut s,
-        "SELECT nextval('sq'), COALESCE(1, nextval('sq'))",
+        "SELECT nextval('sq'), max(nextval('sq'))",
     );
     assert!(r.is_err());
     assert_eq!(

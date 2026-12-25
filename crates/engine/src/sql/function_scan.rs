@@ -268,7 +268,7 @@ pub(crate) fn plan(
     }
     for arg in &scan.args {
         let mut detect = Folder::new(registry, FoldMode::Detect);
-        detect.fold(arg, false)?;
+        detect.fold(arg, crate::sql::routine_fold::Position::Always)?;
         if detect.found() {
             return Err(unsupported(
                 "a function call as an argument of a function in FROM is not supported",
@@ -382,7 +382,7 @@ fn plan_series(
     let mut wide = false;
     for arg in &scan.args {
         let mut detect = Folder::new(registry, FoldMode::Detect);
-        detect.fold(arg, false)?;
+        detect.fold(arg, crate::sql::routine_fold::Position::Always)?;
         if detect.found() {
             return Err(unsupported(
                 "a function call as an argument of a function in FROM is not supported",

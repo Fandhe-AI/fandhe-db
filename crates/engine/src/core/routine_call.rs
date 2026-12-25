@@ -359,9 +359,35 @@ impl EngineCore {
         txn: &mut SessionTransaction<'e>,
         validated: &crate::sql::allowlist::ValidatedScan,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
-        use crate::sql::allowlist::Statement;
         let udfs = session.udfs().clone();
         let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
+        let mut sort_schema = None;
+        let columns = if plan.hidden.is_empty() && plan.post_sort.is_none() {
+            Vec::new()
+        } else {
+            let schema = if let Some(writer) = txn.write_txn() {
+                self.describe_table_schema(None, Some(writer), plan.remaining.table_name())?
+            } else {
+                let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) =
+                    txn.read_source()?
+                else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    });
+                };
+                self.describe_table_schema(Some(snap), None, plan.remaining.table_name())?
+            };
+            let columns = plan.hidden_columns(&schema)?;
+            sort_schema = Some(schema);
+            match columns {
+                Some(columns) => columns,
+                // 表に無い名前は走査の束縛にエラー（`42703` 等）を出させる。
+                None => {
+                    self.scan_for_sequences(ctx, session, txn, plan.remaining.clone())?;
+                    return Err(crate::sql::sequence_scan::unsupported());
+                }
+            }
+        };
         let metas = {
             let mut host = RoutineCallHost {
                 core: self,
@@ -369,21 +395,63 @@ impl EngineCore {
                 session,
                 txn,
             };
-            crate::sql::const_select::preflight_sequences(&plan.items, &udfs, &mut host)?.columns()
+            let items = plan.items_for_row(&udfs, &columns, None)?;
+            crate::sql::const_select::preflight_sequences(&items, &udfs, &mut host)?.columns()
         };
-        let crate::sql::SqlOutcome::Query(mut result) =
-            self.read_only_in_active_txn(ctx, session, &*txn, Statement::Scan(plan.remaining))?
-        else {
-            return Err(SqlSurfaceError::Internal {
-                detail: "sequence scan did not return a query result".to_string(),
-            });
-        };
+        // `WITH TIES` は、返る行数 R を得てから R + 1 行を読み直す。
+        let max_rows = self.result_limits.max_result_rows();
+        let mut remaining = plan.remaining.clone();
+        let mut ties_rows = 0usize;
+        if plan.ties {
+            let first = self.scan_for_sequences(ctx, session, txn, remaining.clone())?;
+            ties_rows = first.rows.len();
+            remaining.with_ties = false;
+            let mut fetch = ties_rows.saturating_add(1);
+            // R が結果行数上限に達したときは R + 1 行を読めないため、R 行を読み飛ばした 1 行の有無で
+            // 次の行を確かめる。無ければ R 行で足り、あれば上限超過として採番の前に拒否する。
+            if fetch > max_rows {
+                let mut probe = remaining.clone();
+                probe.offset = u32::try_from(ties_rows)
+                    .map_err(|_| crate::sql::sequence_scan::unsupported())?;
+                probe.limit = 1;
+                let beyond = self.scan_for_sequences(ctx, session, txn, probe)?;
+                if ties_rows > max_rows || !beyond.rows.is_empty() {
+                    return Err(SqlSurfaceError::payload_too_large(
+                        "FETCH FIRST WITH TIES exceeds the result row limit",
+                    ));
+                }
+                fetch = ties_rows.max(1);
+            }
+            remaining.limit =
+                u32::try_from(fetch).map_err(|_| crate::sql::sequence_scan::unsupported())?;
+        }
+        let mut result = self.scan_for_sequences(ctx, session, txn, remaining)?;
         // LIMIT + OFFSET が上限を超える形は、走査が上限で打ち切られた可能性があるため採番前に拒否する。
-        if plan.fetch_clamped && result.rows.len() >= self.result_limits.max_result_rows() {
+        if !plan.ties && plan.fetch_clamped && result.rows.len() >= max_rows {
             return Err(SqlSurfaceError::payload_too_large(
                 "LIMIT plus OFFSET exceeds the result row limit",
             ));
         }
+        // 並べ替えキーの型は採番の前に確かめる。
+        let order = match plan.post_sort.as_ref().zip(sort_schema.as_ref()) {
+            Some((post, schema)) => {
+                let shape = crate::sql::exec::QueryResult {
+                    columns: result.columns.clone(),
+                    rows: Vec::new(),
+                };
+                let shape = crate::sql::sequence_scan::merge(
+                    shape,
+                    metas.clone(),
+                    Vec::new(),
+                    &plan.positions,
+                )?;
+                Some(post.order_plan(&shape.columns, schema)?)
+            }
+            None => None,
+        };
+        let hidden_total = columns.len().saturating_add(plan.sort_hidden);
+        // 式評価器が正確に扱えない大きさの参照値は、採番の前に拒否する。
+        crate::sql::sequence_scan::check_hidden_values(&result, hidden_total, columns.len())?;
         let mut per_row: Vec<Vec<crate::sql::exec::Cell>> = Vec::new();
         per_row
             .try_reserve(result.rows.len())
@@ -399,20 +467,51 @@ impl EngineCore {
             };
             // 走査結果の分を先に計上し、採番結果は 1 行ごとに保持前へ累計して上限（1 GiB）で打ち切る。
             let mut total = crate::sql::cursor::estimate_result_value_bytes(&result);
-            for _ in &result.rows {
+            for row in &result.rows {
                 crate::interrupt::check()?;
-                let cells =
-                    crate::sql::const_select::run_sequence_row(&plan.items, &udfs, &mut host)?;
+                let cells = if columns.is_empty() {
+                    crate::sql::const_select::run_sequence_row(&plan.items, &udfs, &mut host)?
+                } else {
+                    let start = row.cells.len().saturating_sub(hidden_total);
+                    let items = plan.items_for_row(&udfs, &columns, row.cells.get(start..))?;
+                    crate::sql::const_select::run_sequence_row(&items, &udfs, &mut host)?
+                };
                 total = crate::sql::sequence_scan::charge_row(total, &cells)?;
                 per_row.push(cells);
             }
+        }
+        if plan.ties {
+            // R + 1 行目は採番だけして返さない。
+            result.rows.truncate(ties_rows);
+            per_row.truncate(ties_rows);
         }
         // OFFSET の読み飛ばし行は採番済みで、結果からだけ落とす。
         let skip = plan.skip.min(result.rows.len());
         result.rows.drain(..skip);
         per_row.drain(..skip);
-        let merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
+        let mut merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
+        if let (Some(post), Some(order)) = (&plan.post_sort, &order) {
+            merged = post.apply(merged, order)?;
+        }
+        crate::sql::sequence_scan::strip_hidden(&mut merged, hidden_total);
         Ok(crate::sql::SqlOutcome::Query(merged))
+    }
+
+    /// 採番項目を除いた走査を、開いている Tx の上で実行する。
+    fn scan_for_sequences<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &SessionTransaction<'e>,
+        scan: crate::sql::allowlist::ValidatedScan,
+    ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
+        let statement = crate::sql::allowlist::Statement::Scan(scan);
+        match self.read_only_in_active_txn(ctx, session, txn, statement)? {
+            crate::sql::SqlOutcome::Query(result) => Ok(result),
+            _ => Err(SqlSurfaceError::Internal {
+                detail: "sequence scan did not return a query result".to_string(),
+            }),
+        }
     }
 }
 

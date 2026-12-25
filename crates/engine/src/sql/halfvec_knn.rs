@@ -102,6 +102,7 @@ pub(crate) fn halfvec_select_as_scan(
         }],
         scalar_subquery_items: Vec::new(),
         physical_order_keys: Vec::new(),
+        qualified_order_names: Vec::new(),
         embedded_scalar_subqueries: Vec::new(),
         with_ties: false,
         distinct_on: None,

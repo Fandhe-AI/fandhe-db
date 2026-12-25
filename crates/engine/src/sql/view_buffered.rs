@@ -884,6 +884,7 @@ fn bind_scan_plan(
         scalar_subquery_items: Vec::new(),
         order_keys: rows.order_keys.clone(),
         physical_order_keys: Vec::new(),
+        qualified_order_names: Vec::new(),
         embedded_scalar_subqueries: Vec::new(),
         with_ties: false,
         // 束縛段の `DISTINCT ON` の検査（`INTERVAL` キー等）を層でも通す。

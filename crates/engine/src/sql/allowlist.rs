@@ -5731,6 +5731,9 @@ pub struct ValidatedScan {
     /// 別名として再解決せず、基底列名として束縛する（物理名が生成投影の別名と偶然一致して
     /// 別の列で並べ替わるのを防ぐ）。通常の文では空。
     pub(crate) physical_order_keys: Vec<usize>,
+    /// `ORDER BY` で修飾付き（`t.col`）に書かれた列名。修飾は解析前に外れるため原文から拾う。
+    /// 読むのは採番の併用拒否（`sql::sequence_scan`）だけで、束縛には使わない。
+    pub(crate) qualified_order_names: Vec<String>,
     /// `FETCH FIRST n ROWS WITH TIES`（SQL-56 (3)・Issue #1793）。最後の行と `ORDER BY` の
     /// 値が等しい行を結果へ加える。単一表のスカラー `ORDER BY` 広域取得だけが真になり、
     /// 束縛段（`sql::parser::bind_scan_with_dummy_flags`）が `BoundScan` へ伝える。
@@ -23022,6 +23025,110 @@ pub(crate) fn is_drop_sequence_statement(tokens: &[Token]) -> bool {
 }
 
 impl Parser<'_> {
+    /// 位置 `idx` が `setval` の引数の終わり（`,`・`)`）か。
+    fn ends_setval_arg(&self, idx: usize) -> bool {
+        matches!(self.tokens.get(idx), Some(Token::Punct(',' | ')')))
+    }
+
+    fn parse_setval_value(
+        &mut self,
+        not_standalone: &dyn Fn() -> SqlSurfaceError,
+    ) -> Result<SetvalArg<i64>, SqlSurfaceError> {
+        let lone = self.ends_setval_arg(self.pos.saturating_add(1));
+        // PL/pgSQL の単独の変数は分類専用のプレースホルダで受け、置換後に再検証する。
+        if lone && self.peek_is_scope_var_at(self.pos) {
+            self.sink_mark(self.pos, super::colref_sink::Role::SequenceValue);
+            self.advance();
+            return Ok(SetvalArg::Value(0));
+        }
+        let digits_at = match self.peek() {
+            Some(Token::Punct('-' | '+')) => self.pos.saturating_add(1),
+            _ => self.pos,
+        };
+        if matches!(self.tokens.get(digits_at), Some(Token::Number(_)))
+            && self.ends_setval_arg(digits_at.saturating_add(1))
+        {
+            return Ok(SetvalArg::Value(self.expect_signed_i64()?));
+        }
+        match self.peek() {
+            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("NULL") => {
+                self.advance();
+                Ok(SetvalArg::Null)
+            }
+            Some(Token::StringLiteral(_)) if lone => Err(SqlSurfaceError::unsupported(
+                "setval requires an integer literal value",
+            )),
+            Some(Token::Param(_)) => Err(not_standalone()),
+            _ => self.parse_setval_expr(not_standalone),
+        }
+    }
+
+    fn parse_setval_is_called(
+        &mut self,
+        not_standalone: &dyn Fn() -> SqlSurfaceError,
+    ) -> Result<SetvalArg<bool>, SqlSurfaceError> {
+        let lone = self.ends_setval_arg(self.pos.saturating_add(1));
+        if lone && self.take_scope_var_slot() {
+            return Ok(SetvalArg::Value(true));
+        }
+        let literal = match self.peek() {
+            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("TRUE") => {
+                SetvalArg::Value(true)
+            }
+            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("FALSE") => {
+                SetvalArg::Value(false)
+            }
+            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("NULL") => SetvalArg::Null,
+            Some(Token::StringLiteral(_) | Token::Param(_)) if lone => return Err(not_standalone()),
+            _ => return self.parse_setval_expr(not_standalone),
+        };
+        self.advance();
+        Ok(literal)
+    }
+
+    /// `setval` の引数の定数式（比較 1 つまで）。PL/pgSQL の変数は定数式の役割で記録する。
+    fn parse_setval_expr<T>(
+        &mut self,
+        not_standalone: &dyn Fn() -> SqlSurfaceError,
+    ) -> Result<SetvalArg<T>, SqlSurfaceError> {
+        let start = self.pos;
+        let syntax = |e: SqlSurfaceError| {
+            if e.wire_code() == "42601" {
+                not_standalone()
+            } else {
+                e
+            }
+        };
+        let mut expr = self
+            .parse_value_expr_with_null_context(0, true)
+            .map_err(syntax)?;
+        if self.peek_is_cmp_op() {
+            let op = self.expect_cmp_op()?;
+            let rhs = self
+                .parse_value_expr_with_null_context(0, true)
+                .map_err(syntax)?;
+            self.consume_expr_node()?;
+            expr = Expr::Binary {
+                op,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+            };
+        }
+        for i in start..self.pos {
+            let called = matches!(
+                self.tokens.get(i.saturating_add(1)),
+                Some(Token::Punct('('))
+            );
+            if !called && (self.peek_is_scope_var_at(i) || self.peek_is_scope_record_at(i)) {
+                self.sink_mark(i, super::colref_sink::Role::SequenceExpr);
+            }
+        }
+        if !self.ends_setval_arg(self.pos) {
+            return Err(not_standalone());
+        }
+        Ok(SetvalArg::Expr(Box::new(expr)))
+    }
+
     /// SEQUENCE オプションの符号付き整数リテラル（`[+-]? digits`）を i64 として読む。
     /// 小数・指数・文字列・`$n` は `42601`、i64 の範囲外は `22003`。符号込みで i128 に解釈してから
     /// 変換するため `i64::MIN` を正しく扱える。
@@ -23612,14 +23719,22 @@ pub struct ValidatedSequenceFunction {
     pub(crate) alias: Option<String>,
 }
 
+/// `setval` の値・第 3 引数。`Expr` は実行段で評価する（名前の解決より後）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SetvalArg<T> {
+    Value(T),
+    Null,
+    Expr(Box<Expr>),
+}
+
 /// [`ValidatedSequenceFunction`] の関数種別。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SequenceFnKind {
-    /// `setval('<名>', <i64>[, TRUE|FALSE])`。`is_called` の省略は `TRUE`。
+    /// `setval('<名>', <値>[, <第 3 引数>])`。`is_called` の省略は `TRUE`。
     Setval {
         name: String,
-        value: i64,
-        is_called: bool,
+        value: SetvalArg<i64>,
+        is_called: SetvalArg<bool>,
     },
     /// `nextval('<名>')`。
     Nextval { name: String },
@@ -23753,10 +23868,10 @@ pub(crate) fn is_setval_or_lastval_select(tokens: &[Token]) -> bool {
 }
 
 /// [`ValidatedSequenceFunction`] の構造検証本体（TABLE-24・Issue #1691）。受理する形は
-/// `SELECT setval('<名>', <符号付き整数>[, TRUE|FALSE]) [AS <別名>] [;]`・`SELECT nextval('<名>') [AS <別名>] [;]` と
+/// `SELECT setval('<名>', <値>[, <真偽>]) [AS <別名>] [;]`・`SELECT nextval('<名>') [AS <別名>] [;]` と
 /// `SELECT lastval() [AS <別名>] [;]` だけ。名前は文字列リテラルで、修飾名・引用付きは `0A000`、
-/// 識別子規則違反は `42601`。値は i64 の範囲外が `22003`、小数・文字列は `42601`、`NULL`・`$n`・
-/// 式・キャストは `0A000`。単独形以外（`FROM`・追加項目・演算子等）も `0A000` で拒否し、
+/// 識別子規則違反は `42601`。単独の数値は i64 の範囲外が `22003`、小数・文字列は `42601`。`NULL` と
+/// 定数式・キャストは受理し（式の中身の検査は実行段）、`$n` は `0A000`。単独形以外（`FROM`・追加項目・演算子等）も `0A000` で拒否し、
 /// 黙って別経路へ流さない（fail-closed）。名前は SQL・プラン文字列へ連結しない。
 pub(crate) fn validate_sequence_function_tokens(
     tokens: &[Token],
@@ -23783,36 +23898,12 @@ pub(crate) fn validate_sequence_function_tokens(
             }
         };
         p.expect_punct(',')?;
-        // PL/pgSQL の変数は分類専用のプレースホルダで受け、置換後に数値リテラルとして再検証する。
-        let value_var = p.peek_is_scope_var_at(p.pos);
-        if value_var {
-            p.sink_mark(p.pos, super::colref_sink::Role::SequenceValue);
-            p.advance();
-        }
-        match p.peek() {
-            _ if value_var => {}
-            Some(Token::Number(_) | Token::Punct('-' | '+')) => {}
-            Some(Token::StringLiteral(_)) => {
-                return Err(SqlSurfaceError::unsupported(
-                    "setval requires an integer literal value",
-                ))
-            }
-            _ => return Err(not_standalone()),
-        }
-        let value = if value_var { 0 } else { p.expect_signed_i64()? };
+        let value = p.parse_setval_value(&not_standalone)?;
         let is_called = if matches!(p.peek(), Some(Token::Punct(','))) {
             p.advance();
-            if p.take_scope_var_slot() {
-                true
-            } else {
-                match p.advance() {
-                    Some(Token::Ident(w)) if w.eq_ignore_ascii_case("TRUE") => true,
-                    Some(Token::Ident(w)) if w.eq_ignore_ascii_case("FALSE") => false,
-                    _ => return Err(not_standalone()),
-                }
-            }
+            p.parse_setval_is_called(&not_standalone)?
         } else {
-            true
+            SetvalArg::Value(true)
         };
         if !matches!(p.peek(), Some(Token::Punct(')'))) {
             return Err(not_standalone());
@@ -26516,6 +26607,7 @@ fn parse_set_branch(
             order_keys: Vec::new(),
             scalar_subquery_items: Vec::new(),
             physical_order_keys: Vec::new(),
+            qualified_order_names: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -26559,6 +26651,7 @@ fn parse_set_branch(
                 order_keys: Vec::new(),
                 scalar_subquery_items: Vec::new(),
                 physical_order_keys: Vec::new(),
+                qualified_order_names: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -29782,6 +29875,12 @@ pub fn validate_sql(sql: &str, lookup: &impl TableLookup) -> Result<Statement, S
     validate_sql_tokens(&tokens, lookup)
 }
 
+/// 正規化前のトークン列 `src` から、`ORDER BY` の修飾付き列名を走査へ控える。
+fn with_qualified_order_names(mut scan: ValidatedScan, src: &[Token]) -> ValidatedScan {
+    scan.qualified_order_names = super::qualified_column::qualified_order_names(src);
+    scan
+}
+
 /// `sql::view::resolve_from`・`sql::cte::resolve_relation` いずれの名前解決結果（[`super::view::Resolved`]）からも、
 /// 広域取得クエリ自身の形（射影・`WHERE`・`LIMIT`・`OFFSET`・ウィンドウ項目）を合成して [`ValidatedScan`] を
 /// 組み立てる唯一の実装。ビュー経由・CTE 経由のいずれの参照も畳み込み後は同じ形になり、束縛・実行・RLS 適用は
@@ -29819,6 +29918,7 @@ fn build_scan_from_resolved(
             order_keys,
             scalar_subquery_items,
             physical_order_keys: Vec::new(),
+            qualified_order_names: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -29890,6 +29990,7 @@ fn build_scan_from_resolved(
                 order_keys,
                 scalar_subquery_items,
                 physical_order_keys,
+                qualified_order_names: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -30474,7 +30575,10 @@ pub(super) fn single_relation_main_over_ctes(
         &mut budget,
     )?;
     match main {
-        MainShape::Scan(shape) => Ok(Statement::Scan(inline_main_scan(shape, resolved)?)),
+        MainShape::Scan(shape) => Ok(Statement::Scan(with_qualified_order_names(
+            inline_main_scan(shape, resolved)?,
+            main_src,
+        ))),
         MainShape::Aggregate(shape) => Ok(Statement::Aggregate(build_aggregate_from_resolved(
             shape.table_name,
             resolved,
@@ -31945,7 +32049,10 @@ fn validate_with_statement(
     let main_for_materialize = materialized_idx.map(|_| main.clone());
     let main_for_dm = execute_dm.then(|| main.clone());
     let inline: Result<Statement, SqlSurfaceError> = (|| match main {
-        MainShape::Scan(shape) => Ok(Statement::Scan(inline_main_scan(shape, resolved)?)),
+        MainShape::Scan(shape) => Ok(Statement::Scan(with_qualified_order_names(
+            inline_main_scan(shape, resolved)?,
+            main_src,
+        ))),
         MainShape::Aggregate(shape) => Ok(Statement::Aggregate(build_aggregate_from_resolved(
             shape.table_name,
             resolved,
@@ -33339,6 +33446,7 @@ fn validate_select_statement(
     let normalized = super::qualified_column::normalize_single_table_qualifiers(tokens)?;
     // 列参照の記録（`colref_sink`）が正規化後の複製を元の位置へ換算できるよう 1 対 1 の別名を登録する。
     let _colref_alias = super::colref_sink::register_alias(&normalized, tokens);
+    let original_tokens = tokens;
     let tokens: &[Token] = &normalized;
     // SQL-57・Issue #1806: `FILTER (WHERE ...)` 内のウィンドウ関数・集計は、文全体の
     // `) OVER (` 走査（下の `contains_window_over`）でウィンドウ形へ誤振り分けされて
@@ -33488,7 +33596,12 @@ fn validate_select_statement(
         // すべて既存経路をそのまま通る（第 2 の実行器を作らない）。
         ParsedSelect::Scan(shape) => {
             let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
-            scan_statement_from_resolved(shape, resolved)
+            let mut statement = scan_statement_from_resolved(shape, resolved)?;
+            if let Statement::Scan(scan) = &mut statement {
+                scan.qualified_order_names =
+                    super::qualified_column::qualified_order_names(original_tokens);
+            }
+            Ok(statement)
         }
     }
 }
@@ -35354,6 +35467,7 @@ fn validate_copy_table_to_tokens(
         order_keys: Vec::new(),
         scalar_subquery_items: Vec::new(),
         physical_order_keys: Vec::new(),
+        qualified_order_names: Vec::new(),
         embedded_scalar_subqueries: Vec::new(),
         with_ties: false,
         distinct_on: None,
@@ -50456,8 +50570,8 @@ mod sequence_function_tests {
             v.kind,
             SequenceFnKind::Setval {
                 name: "s".to_string(),
-                value: -10,
-                is_called: false
+                value: SetvalArg::Value(-10),
+                is_called: SetvalArg::Value(false)
             }
         );
         assert_eq!(v.alias.as_deref(), Some("x"));
@@ -50467,8 +50581,8 @@ mod sequence_function_tests {
             v.kind,
             SequenceFnKind::Setval {
                 name: "s".to_string(),
-                value: 5,
-                is_called: true
+                value: SetvalArg::Value(5),
+                is_called: SetvalArg::Value(true)
             }
         );
         assert_eq!(v.column_name(), "setval");
@@ -50478,6 +50592,7 @@ mod sequence_function_tests {
         assert_eq!(v.column_name(), "lastval");
     }
 
+    // tracked: #4587
     #[test]
     fn rejects_other_shapes_fail_closed() {
         for (sql, code) in [
@@ -50485,8 +50600,7 @@ mod sequence_function_tests {
             ("SELECT setval('s', 1), 2", "0A000"),
             ("SELECT setval('s', 1) + 1", "0A000"),
             ("SELECT setval('s', 1) WHERE 1 = 1", "0A000"),
-            ("SELECT setval('s', 1, NULL)", "0A000"),
-            ("SELECT setval('s', NULL)", "0A000"),
+            ("SELECT setval('s', 1, 'true')", "0A000"),
             ("SELECT setval('s', 1) AS a b", "0A000"),
             ("SELECT setval('a.b', 1)", "0A000"),
             ("SELECT setval('\"a\"', 1)", "0A000"),
@@ -50510,7 +50624,7 @@ mod sequence_function_tests {
         assert!(matches!(
             min.kind,
             SequenceFnKind::Setval {
-                value: i64::MIN,
+                value: SetvalArg::Value(i64::MIN),
                 ..
             }
         ));
@@ -50518,9 +50632,30 @@ mod sequence_function_tests {
         assert!(matches!(
             max.kind,
             SequenceFnKind::Setval {
-                value: i64::MAX,
+                value: SetvalArg::Value(i64::MAX),
                 ..
             }
+        ));
+    }
+
+    /// `NULL` と定数式は構文段で受理する（中身の検査は実行段）。
+    #[test]
+    fn setval_accepts_null_and_expressions() {
+        let args = |sql: &str| match parse(sql).expect(sql).kind {
+            SequenceFnKind::Setval {
+                value, is_called, ..
+            } => (value, is_called),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(args("SELECT setval('s', NULL)").0, SetvalArg::Null);
+        assert_eq!(args("SELECT setval('s', 1, NULL)").1, SetvalArg::Null);
+        assert!(matches!(
+            args("SELECT setval('s', 1 + 4)").0,
+            SetvalArg::Expr(_)
+        ));
+        assert!(matches!(
+            args("SELECT setval('s', 1, 2 > 1)").1,
+            SetvalArg::Expr(_)
         ));
     }
 
