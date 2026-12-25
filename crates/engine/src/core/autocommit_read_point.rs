@@ -9,7 +9,8 @@ use super::EngineCore;
 use crate::sql::allowlist::{SqlSurfaceError, Statement};
 use crate::sql::mode::SessionState;
 use crate::sql::transaction::{SessionTransaction, TransactionStatus};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 /// 自動コミット（`Idle`）の 1 メッセージの処理が共有する最新の確定済みスナップショット。
 /// 空（明示 Tx・writer 取得後・`Failed`）のときは、各段が従来の読み取り元を選ぶ。
@@ -66,18 +67,19 @@ impl EngineCore {
     }
 
     /// 読み取り腕が使うスナップショット。文単位で固定されたものがあれば 1 回だけ取り出し、無ければ新しく開く。
-    pub(super) fn statement_read_txn(&self) -> Result<redb::ReadTransaction, SqlSurfaceError> {
+    pub(super) fn statement_read_txn(&self) -> Result<Rc<redb::ReadTransaction>, SqlSurfaceError> {
         let key = self.pin_key();
         let pinned = PINNED.with(|p| {
             let mut slot = p.borrow_mut();
             match slot.as_ref() {
+                Some((k, snap)) if *k == key && RETAIN.with(Cell::get) => Some(Rc::clone(snap)),
                 Some((k, _)) if *k == key => slot.take().map(|(_, snap)| snap),
                 _ => None,
             }
         });
         match pinned {
             Some(snap) => Ok(snap),
-            None => self.begin_read_txn(),
+            None => self.begin_read_txn().map(Rc::new),
         }
     }
 
@@ -142,13 +144,34 @@ impl EngineCore {
 }
 
 thread_local! {
-    static PINNED: RefCell<Option<(usize, redb::ReadTransaction)>> = const { RefCell::new(None) };
+    static PINNED: RefCell<Option<(usize, Rc<redb::ReadTransaction>)>> = const { RefCell::new(None) };
+    static RETAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 同じ読み取り文を 2 回実行しうる区間。固定したスナップショットを取り出さず共有し、
+/// 2 回目も認可と同じ時点を読ませる（寿命は [`PinnedReadScope`] のまま）。
+pub(super) struct RetainPinScope {
+    prev: bool,
+}
+
+impl RetainPinScope {
+    pub(super) fn enter() -> Self {
+        Self {
+            prev: RETAIN.with(|r| r.replace(true)),
+        }
+    }
+}
+
+impl Drop for RetainPinScope {
+    fn drop(&mut self) {
+        RETAIN.with(|r| r.set(self.prev));
+    }
 }
 
 /// 文の実行区間だけスナップショットを現スレッドへ固定する RAII。固定は最初の読み取り腕が 1 回だけ取り出し、
 /// 取り出されなかった分は drop で破棄する（トリガ・UDF などが再入して実行する別の文には効かせない）。
 pub(super) struct PinnedReadScope {
-    prev: Option<(usize, redb::ReadTransaction)>,
+    prev: Option<(usize, Rc<redb::ReadTransaction>)>,
     armed: bool,
 }
 
@@ -179,7 +202,7 @@ impl PinnedReadScope {
             }
         };
         Self {
-            prev: PINNED.with(|p| p.borrow_mut().replace((engine.pin_key(), snap))),
+            prev: PINNED.with(|p| p.borrow_mut().replace((engine.pin_key(), Rc::new(snap)))),
             armed: true,
         }
     }

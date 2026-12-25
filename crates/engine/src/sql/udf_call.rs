@@ -7391,7 +7391,7 @@ fn bind_expr_any_inner(
                 .schema
                 .is_none_or(|s| !s.columns.iter().any(|c| &c.name == name))
                 && name.eq_ignore_ascii_case("current_schema")
-                && crate::sql::search_path::current_schema_fn_mode().is_some()
+                && crate::sql::search_path::schema_fn_bare_allowed()
             {
                 return bind_schema_fn("current_schema", &[]);
             }
@@ -8878,6 +8878,8 @@ pub(super) fn is_array_expr(expr: &Expr, env: &BindEnv<'_>) -> bool {
                 })
         }
         Expr::ArrayConstructor(_) => true,
+        // `current_schemas` は UDF 名に使えない予約名で、常に `text[]` を返す。
+        Expr::Call { name, .. } if name.eq_ignore_ascii_case("current_schemas") => true,
         Expr::Subscript {
             subscript: ArraySubscript::Slice { .. },
             ..
@@ -10678,7 +10680,7 @@ pub(crate) fn is_schema_fn_name(lower: &str) -> bool {
 /// `current_schema` 系の固定拒否文言（スコープの無い文脈。入力を反射しない）。
 fn schema_fn_unsupported() -> SqlSurfaceError {
     SqlSurfaceError::FeatureNotSupported {
-        detail: "current_schema() is only supported in a SELECT without FROM".to_string(),
+        detail: "current_schema() is not supported in this context".to_string(),
     }
 }
 
@@ -10710,8 +10712,7 @@ fn schema_fn_bool_arg(arg: &Expr) -> Result<Option<bool>, SqlSurfaceError> {
 }
 
 /// `current_schema()`／`current_schemas(bool)` を束縛時に確定した定数へ解決する。値は
-/// [`crate::sql::search_path::SchemaFnScope`]（FROM なし SELECT の実行腕が probe 済みの値を張る）
-/// から読み、スコープが無い文脈は `0A000` で拒否する（fail-closed）。Describe 用の
+/// [`crate::sql::search_path::SchemaFnScope`]（読み取り文の入口が張る）から読み、スコープが無い文脈は `0A000` で拒否する（fail-closed）。Describe 用の
 /// `TypesOnly` は型だけを公告する（値は実行されない）。
 fn bind_schema_fn(
     lower_name: &str,
@@ -10727,8 +10728,13 @@ fn bind_schema_fn(
         )));
     }
     let mode = current_schema_fn_mode().ok_or_else(schema_fn_unsupported)?;
+    if let SchemaFnMode::Unresolved(miss) = &mode {
+        miss.set(true);
+        return Err(schema_fn_unsupported());
+    }
     if !is_one {
         return Ok(match mode {
+            SchemaFnMode::Unresolved(_) => return Err(schema_fn_unsupported()),
             SchemaFnMode::TypesOnly => (BoundExpr::Text(String::new()), ExprType::Text),
             SchemaFnMode::Values(v) => match v.current() {
                 Some(n) => (BoundExpr::Text(n.to_string()), ExprType::Text),
@@ -10742,6 +10748,7 @@ fn bind_schema_fn(
     };
     let items = match (mode, include_implicit) {
         (_, None) => return Ok((BoundExpr::Null, ExprType::Array)),
+        (SchemaFnMode::Unresolved(_), Some(_)) => return Err(schema_fn_unsupported()),
         (SchemaFnMode::TypesOnly, Some(_)) => Vec::new(),
         (SchemaFnMode::Values(v), Some(b)) => {
             v.schemas(b).into_iter().map(BoundExpr::Text).collect()

@@ -137,44 +137,69 @@ fn forms_that_stay_closed_are_rejected_with_the_fixed_message() {
     }
 }
 
-/// データ変更 CTE の主クエリが `current_schema()`・`current_schemas()` を含む形の拒否の固定（簡易・拡張クエリ）。
-/// FROM ありは固定の `0A000`（`current_schema()` は FROM なしの SELECT だけ）、FROM なしは構文の `42601` で拒否する。
-/// いずれも #4036 の許可ゲート（`schema_added_write_form_allowed` の `stmt_uses_schema_fn`）より手前の層の拒否で、
-/// ゲートの分岐は現状では到達しない多重防御。簡易クエリは Tx が `Failed`、拡張クエリは `InTransaction` のまま。
-/// ROLLBACK の後に INSERT の行は残らない。
+/// データ変更 CTE の主クエリが表を読みつつ `current_schema()`・`current_schemas()` を含む形は、DDL を積んだ Tx でも
+/// 受理し、値は同じ Tx の SCHEMA と `search_path` に従う（簡易・拡張クエリ）。`ROLLBACK` 後に行は残らない。
+#[test]
+fn data_modifying_cte_with_schema_fn_main_reads_the_transaction_schema() {
+    let cte = "WITH x AS (INSERT INTO public.t (id, body) VALUES (10, 'n') RETURNING id) ";
+    let count = "SELECT id FROM public.t WHERE id = 10";
+    for entry in [Entry::Simple, Entry::Extended] {
+        for main in [
+            "SELECT current_schema() FROM public.t WHERE id = 1",
+            "SELECT current_schemas(false) FROM public.t WHERE id = 1",
+            "SELECT id FROM public.t WHERE body <> current_schema() ORDER BY id",
+        ] {
+            let stmt = format!("{cte}{main}");
+            for ddls in [&[][..], DDL_TABLE] {
+                let o = same_as_oracle(
+                    "sql4036-cte-schema-fn",
+                    entry,
+                    ddls,
+                    &[PATH_FIRST, stmt.as_str()],
+                    &[count],
+                );
+                let ctx = format!("{entry:?} {main}: {o:?}");
+                assert!(o[1].starts_with("rows "), "{ctx}");
+                assert!(o[1].ends_with("[InTransaction]"), "{ctx}");
+                if main.starts_with("SELECT current_schema()") {
+                    assert!(o[1].contains("Text(\"s\")"), "{ctx}");
+                }
+                assert_eq!(o[3], "rows [[SignedInteger(10)]]", "{ctx}");
+            }
+        }
+    }
+    let (core, _g) = base_world("sql4036-cte-schema-fn-rollback", true);
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    let stmt = format!("{cte}SELECT current_schema() FROM public.t WHERE id = 1");
+    for sql in ["BEGIN", "CREATE SCHEMA s", PATH_FIRST, &stmt, "ROLLBACK"] {
+        tx_ok(&core, &mut session, &mut txn, sql);
+    }
+    assert_eq!(read(&core, "alice", count), "rows []");
+}
+
+/// FROM なしの主クエリは構文の `42601` で拒否し、副文の行は残らない。
 // intentional: docs/design/explicit-transaction.md
 #[test]
-fn data_modifying_cte_with_schema_fn_main_is_rejected_without_side_effects() {
-    const FROM_MSG: &str =
-        "0A000|feature not supported: current_schema() is only supported in a SELECT without FROM";
+fn data_modifying_cte_with_fromless_main_is_rejected_without_side_effects() {
     const NO_FROM_MSG: &str = "42601|unsupported SQL syntax: expected keyword From, got None";
-    let cte = "WITH x AS (INSERT INTO t (id, body) VALUES (10, 'n') RETURNING id) ";
+    let stmt = "WITH x AS (INSERT INTO t (id, body) VALUES (10, 'n') RETURNING id) \
+                SELECT current_schema()";
     for (entry, state) in [
         (Entry::Simple, "Failed"),
         (Entry::Extended, "InTransaction"),
     ] {
-        for (main, msg) in [
-            ("SELECT current_schema() FROM t LIMIT 1", FROM_MSG),
-            (
-                "SELECT current_schemas(true)::text FROM t LIMIT 1",
-                FROM_MSG,
-            ),
-            ("SELECT current_schema()", NO_FROM_MSG),
-        ] {
-            let stmt = format!("{cte}{main}");
-            let o = run(
-                "sql4036-cte-schema-fn",
-                World::Target,
-                entry,
-                &[],
-                &[stmt.as_str(), "ROLLBACK"],
-                &["SELECT id FROM t WHERE id = 10"],
-            );
-            let ctx = format!("{entry:?} {main}: {o:?}");
-            assert_eq!(o[0], format!("{msg} [{state}]"), "{ctx}");
-            assert_eq!(o[1], "Rollback [Idle]", "{ctx}");
-            assert_eq!(o[3], "rows []", "{ctx}");
-        }
+        let o = run(
+            "sql4036-cte-fromless",
+            World::Target,
+            entry,
+            &[],
+            &[stmt, "ROLLBACK"],
+            &["SELECT id FROM t WHERE id = 10"],
+        );
+        assert_eq!(o[0], format!("{NO_FROM_MSG} [{state}]"), "{o:?}");
+        assert_eq!(o[1], "Rollback [Idle]", "{o:?}");
+        assert_eq!(o[3], "rows []", "{o:?}");
     }
 }
 

@@ -7,7 +7,7 @@
 //!
 //! - セッションの `search_path` に従った値（実在する SCHEMA だけ。他テナントの SCHEMA は不在と同じ）
 //! - `current_schemas(true)` の暗黙要素（`pg_catalog`・一時スキーマ）と順序
-//! - FROM なし SELECT 以外の文脈は fail-closed、内部キーを出さない、UDF 名の予約
+//! - 読み取りの SELECT 以外の文脈は fail-closed、内部キーを出さない、UDF 名の予約
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -387,6 +387,7 @@ fn never_exposes_internal_keys_after_schema_churn() {
     assert_eq!(v[0], "keep");
 }
 
+// intentional: docs/design/schema-tenant-namespace.md
 #[test]
 fn other_contexts_fail_closed() {
     let (core, _g) = new_core("cs-closed");
@@ -397,9 +398,20 @@ fn other_contexts_fail_closed() {
         "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)",
     );
     ok(&core, &mut s, "INSERT INTO t (id, name) VALUES (1, 'a')");
+    // 表を読む SELECT は受理する。
+    assert_eq!(
+        one(&core, &mut s, "SELECT current_schema() FROM t"),
+        "public"
+    );
+    assert_eq!(
+        one(
+            &core,
+            &mut s,
+            "SELECT name FROM t WHERE name <> current_schema()"
+        ),
+        "a"
+    );
     for sql in [
-        "SELECT current_schema() FROM t",
-        "SELECT id FROM t WHERE name = current_schema()",
         "INSERT INTO t (id, name) VALUES (2, current_schema())",
         "CREATE TABLE d (id BIGINT PRIMARY KEY, n TEXT DEFAULT current_schema())",
         "CREATE TABLE c (id BIGINT PRIMARY KEY, n TEXT CHECK (n = current_schema()))",

@@ -196,6 +196,7 @@ impl EngineCore {
         // 参照されない副文の束縛エラーも Describe で報告する（Issue #3251）。
         if let DmMain::Read(read) = &stmt.main {
             let parsed = super::ParsedSql::Statement((**read).clone());
+            let _schema_fn = super::schema_fn_scope::describe_schema_fn_scope(&parsed);
             let columns = match ddl_writer {
                 Some(w) => self.describe_parsed_in_session_src(
                     session,
@@ -406,13 +407,20 @@ impl EngineCore {
         // 共有 write txn を読み取り源にするため、明示トランザクションの先行文の未 commit の書き込みは
         // 見え、本文の副文の書き込みは見えない。
         let read_outcome: Option<SqlOutcome> = match &stmt.main {
-            DmMain::Read(read) => Some(self.execute_read_statement_with_limits(
-                ctx,
-                session,
-                (**read).clone(),
-                write_txn,
-                limits,
-            )?),
+            // `current_schema` 系を開くのは主クエリの評価だけ。値は同じ write txn から引く。
+            DmMain::Read(read) => {
+                Some(
+                    self.run_with_schema_fn(ctx, session, Some(write_txn), read, |s| {
+                        self.execute_read_statement_with_limits(
+                            ctx,
+                            s,
+                            (**read).clone(),
+                            write_txn,
+                            limits,
+                        )
+                    })?,
+                )
+            }
             DmMain::Referenced { .. } => None,
         };
 

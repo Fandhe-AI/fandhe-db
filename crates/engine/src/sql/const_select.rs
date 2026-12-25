@@ -168,15 +168,12 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
             if name.eq_ignore_ascii_case("set_config") {
                 return Err(SqlSurfaceError::unsupported("set_config is not supported"));
             }
-            // `current_schemas(true|false)` の真偽リテラル（`Ident` として解析される）は列参照ではない
-            // （TABLE-27 (7)・Issue #1718）。束縛段（`udf_call::schema_fn_bool_arg`）が定数として読む。
-            let is_schema_fn = name.eq_ignore_ascii_case("current_schemas");
             // `nextval`／`currval` の名前引数は、解決器が置いた内部キー（`#` 始まりの識別子）を通す（Issue #4211）。
             // `#` 始まりの識別子は保存済み本文の再読込以外で字句解析器が生成しないため、利用者入力は到達しない。
             let is_sequence_fn =
                 name.eq_ignore_ascii_case("nextval") || name.eq_ignore_ascii_case("currval");
             // `current_setting` の `NULL`・`missing_ok` の真偽も列参照ではない（Issue #4528）。
-            let takes_keyword_args = is_schema_fn || name.eq_ignore_ascii_case("current_setting");
+            let takes_keyword_args = name.eq_ignore_ascii_case("current_setting");
             args.iter().try_for_each(|a| match a {
                 Expr::Ident(n)
                     if is_sequence_fn && (n.starts_with('#') || n.eq_ignore_ascii_case("null")) =>

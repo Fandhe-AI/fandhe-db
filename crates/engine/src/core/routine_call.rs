@@ -203,6 +203,7 @@ impl RoutineInvoker for RoutineCallHost<'_, '_> {
         let (may_write, _guard) = enter_routine_call(def);
         // 外側の文の接続情報を本体の中の文へ漏らさない。
         let _mask = crate::sql::session_settings::SessionInfoScope::mask();
+        let _schema_mask = crate::sql::search_path::SchemaFnScope::mask();
         self.core
             .run_routine_active(self.ctx, self.session, self.txn, def, args, may_write)
     }
@@ -371,9 +372,15 @@ impl EngineCore {
             };
             crate::sql::const_select::preflight_sequences(&plan.items, &udfs, &mut host)?.columns()
         };
-        let crate::sql::SqlOutcome::Query(mut result) =
-            self.read_only_in_active_txn(ctx, session, &*txn, Statement::Scan(plan.remaining))?
-        else {
+        let remaining = Statement::Scan(plan.remaining);
+        let outcome = {
+            let txn = &*txn;
+            let writer = EngineCore::schema_fn_writer(txn)?;
+            self.run_with_schema_fn(ctx, session, writer, &remaining, |s| {
+                self.read_only_in_active_txn(ctx, s, txn, remaining.clone())
+            })?
+        };
+        let crate::sql::SqlOutcome::Query(mut result) = outcome else {
             return Err(SqlSurfaceError::Internal {
                 detail: "sequence scan did not return a query result".to_string(),
             });

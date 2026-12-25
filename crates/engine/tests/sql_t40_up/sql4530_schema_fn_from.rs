@@ -1,0 +1,360 @@
+//! 表を読む `SELECT` の `current_schema()`・`current_schemas()`（TABLE-27 のポインタ。親 #3562）。
+//!
+//! 検証する契約: 値が FROM なしの形と一致する／同じ Tx の未 commit の SCHEMA と `search_path` に追随する／
+//! JOIN の条件で使える／定義・書き込みの文脈は閉じたまま／他テナントの有無で応答が変わらない。
+
+use engine::core::EngineCore;
+use engine::sql::mode::SessionState;
+use engine::sql::SqlOutcome;
+
+use crate::sql3748_common::{
+    auto, base_world, ctx, read, session_for, tx_as, tx_ok, verdict, wire_ext,
+};
+
+const FIXED: &str =
+    "0A000|feature not supported: current_schema() is not supported in this context";
+
+fn run(core: &EngineCore, s: &mut SessionState, sql: &str) -> String {
+    verdict(&core.execute_sql_in_session(&ctx("alice"), s, sql))
+}
+
+fn cells(rows: &[&str]) -> String {
+    format!("rows [{}]", rows.join(", "))
+}
+
+fn text(v: &str) -> String {
+    format!("[Text({v:?})]")
+}
+
+fn world(label: &str, with_others: bool) -> (EngineCore, crate::temp_db::CleanupGuard) {
+    let (core, g) = base_world(label, with_others);
+    for q in [
+        "CREATE TABLE n (id BIGINT PRIMARY KEY, ns TEXT)",
+        "INSERT INTO n (id, ns) VALUES (1, 'public'), (2, 's0'), (3, NULL), (4, 'other')",
+        "CREATE TABLE m (id BIGINT PRIMARY KEY, ns TEXT)",
+        "INSERT INTO m (id, ns) VALUES (1, 'public'), (2, 's0'), (3, NULL), (4, 'x')",
+    ] {
+        auto(&core, "alice", q);
+    }
+    (core, g)
+}
+
+fn ids(v: &[i64]) -> String {
+    format!(
+        "rows [{}]",
+        v.iter()
+            .map(|i| format!("[SignedInteger({i})]"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// 値は同じセッションの FROM なしの形と一致する（`search_path` の並び・`$user`・不在の SCHEMA・空）。
+#[test]
+fn values_match_the_fromless_form() {
+    let (core, _g) = world("sql4530-match", false);
+    for path in [
+        "public",
+        "s0, public",
+        "nosuch, s0",
+        "\"$user\", public",
+        "pg_catalog, s0",
+        "pg_temp, s0",
+        "nosuch",
+    ] {
+        let mut s = session_for("alice");
+        s.set_session_user("s0");
+        assert!(run(&core, &mut s, &format!("SET search_path TO {path}")).starts_with("SetSearch"));
+        for expr in [
+            "current_schema()",
+            "current_schemas(false)",
+            "current_schemas(true)",
+            "current_schemas(NULL)",
+            "(current_schemas(false))[1]",
+        ] {
+            let fromless = run(&core, &mut s, &format!("SELECT {expr}"));
+            let from = run(
+                &core,
+                &mut s,
+                &format!("SELECT {expr} FROM public.n WHERE id = 1"),
+            );
+            assert!(fromless.starts_with("rows"), "{path} {expr}: {fromless}");
+            assert_eq!(from, fromless, "{path} {expr}");
+        }
+    }
+}
+
+#[test]
+fn where_and_array_forms_filter_rows() {
+    let (core, _g) = world("sql4530-where", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    for (pred, want) in [
+        ("ns = current_schema()", vec![2]),
+        ("current_schema() = ns", vec![2]),
+        ("ns = ANY (current_schemas(false))", vec![1, 2]),
+        ("ns <> ALL (current_schemas(false))", vec![4]),
+        ("ns = (current_schemas(false))[2]", vec![1]),
+        ("ns = (current_schemas(false))[9]", vec![]),
+        ("ns = ANY (current_schemas(NULL))", vec![]),
+    ] {
+        let sql = format!("SELECT id FROM public.n WHERE {pred} ORDER BY id");
+        assert_eq!(run(&core, &mut s, &sql), ids(&want), "{pred}");
+    }
+    for sql in [
+        "SELECT count(*) FROM public.n WHERE ns = current_schema()",
+        "SELECT id FROM public.n WHERE ns = current_schema() \
+         UNION SELECT id FROM public.m WHERE ns = current_schema()",
+        "SELECT id FROM public.n WHERE EXISTS (SELECT 1 FROM public.m WHERE ns = current_schema()) \
+         AND id = 1",
+    ] {
+        assert!(run(&core, &mut s, sql).starts_with("rows"), "{sql}");
+    }
+    // セッションを持たない入口は既定のセッションの値。
+    let r = core
+        .execute_sql(
+            &ctx("alice"),
+            "SELECT id FROM n WHERE ns = current_schema()",
+        )
+        .expect("session-less");
+    assert_eq!(r.rows.len(), 1);
+}
+
+#[test]
+fn join_conditions_accept_schema_functions() {
+    let (core, _g) = world("sql4530-join", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    let select = "SELECT a.id FROM public.n a";
+    for (tail, want) in [
+        (
+            "JOIN public.m b ON a.id = b.id WHERE a.ns = current_schema()",
+            vec![2],
+        ),
+        (
+            "JOIN public.m b ON a.id = b.id AND b.ns = ANY (current_schemas(false))",
+            vec![1, 2],
+        ),
+        (
+            "JOIN public.m b ON a.id = b.id WHERE a.ns = (current_schemas(false))[2] \
+             OR b.ns = current_schema()",
+            vec![1, 2],
+        ),
+        (
+            "LEFT JOIN public.m b ON a.id = b.id AND b.ns = current_schema() \
+             WHERE a.ns = SOME (current_schemas(false))",
+            vec![1, 2],
+        ),
+        (
+            "RIGHT JOIN public.m b ON a.id = b.id WHERE a.ns = current_schema()",
+            vec![2],
+        ),
+        (
+            "FULL JOIN public.m b ON a.id = b.id WHERE a.ns >= current_schema()",
+            vec![2],
+        ),
+    ] {
+        let sql = format!("{select} {tail} ORDER BY a.id");
+        assert_eq!(run(&core, &mut s, &sql), ids(&want), "{tail}");
+    }
+    // `ALL`・逆順・書き込みの結合条件は構文として受理しない。
+    for sql in [
+        "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id \
+         WHERE a.ns = ALL (current_schemas(false))",
+        "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id WHERE current_schema() = a.ns",
+        "UPDATE public.n SET ns = 'z' FROM public.m b WHERE n.id = b.id AND n.ns = current_schema()",
+        "DELETE FROM public.n USING public.m b WHERE n.id = b.id AND n.ns = current_schema()",
+    ] {
+        let r = run(&core, &mut s, sql);
+        assert!(r.starts_with("42601|"), "{sql}: {r}");
+    }
+}
+
+/// 明示 Tx の未 commit の SCHEMA・`search_path` に追随する（簡易・拡張クエリ）。
+#[test]
+fn transaction_sees_uncommitted_schema_and_path() {
+    let (core, _g) = world("sql4530-txn", false);
+    let sql = "SELECT current_schema() FROM public.n WHERE id = 1";
+    let join = "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id \
+                WHERE b.ns = current_schema()";
+    for extended in [false, true] {
+        let mut s = session_for("alice");
+        let mut t = core.new_session_transaction();
+        let go = |s: &mut SessionState, t: &mut _, q: &str| {
+            if extended {
+                verdict(&wire_ext(&core, "alice", s, t, q))
+            } else {
+                verdict(&tx_as(&core, "alice", s, t, q))
+            }
+        };
+        tx_ok(&core, &mut s, &mut t, "BEGIN");
+        tx_ok(&core, &mut s, &mut t, "SET search_path TO fresh, public");
+        assert_eq!(go(&mut s, &mut t, sql), cells(&[&text("public")]));
+        tx_ok(&core, &mut s, &mut t, "SAVEPOINT a");
+        tx_ok(&core, &mut s, &mut t, "CREATE SCHEMA fresh");
+        assert_eq!(go(&mut s, &mut t, sql), cells(&[&text("fresh")]));
+        assert_eq!(go(&mut s, &mut t, join), "rows []");
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK TO a");
+        assert_eq!(go(&mut s, &mut t, sql), cells(&[&text("public")]));
+        assert_eq!(go(&mut s, &mut t, join), ids(&[1]));
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    }
+}
+
+/// 準備済み文は Parse 時点の値を持たず、Execute 時点の `search_path` に従う。Describe の列は Execute と一致する。
+#[test]
+fn prepared_statement_follows_the_current_path() {
+    let (core, _g) = world("sql4530-prepared", false);
+    let sql = "SELECT current_schema(), current_schemas(false) FROM public.n WHERE id = 1";
+    let mut s = session_for("alice");
+    let mut other = session_for("alice");
+    let prepared = core.parse_sql_prepared(sql).expect("parse");
+    let described = core
+        .describe_prepared_in_session(&s, &prepared)
+        .expect("describe")
+        .expect("columns");
+    for path in ["public", "s0, public", "public"] {
+        for session in [&mut s, &mut other] {
+            run(&core, session, &format!("SET search_path TO {path}"));
+            let parsed = core.bind_prepared(&prepared, &[]).expect("bind");
+            let outcome = core
+                .execute_parsed_in_session(&ctx("alice"), session, &parsed)
+                .expect("execute");
+            let first = path.split(',').next().unwrap_or_default();
+            assert!(verdict(&Ok(outcome.clone())).starts_with(&format!("rows [[Text({first:?})")));
+            let SqlOutcome::Query(q) = outcome else {
+                panic!("query")
+            };
+            assert_eq!(q.columns, described, "{path}");
+        }
+        run(&core, &mut other, "SET search_path TO s0");
+    }
+}
+
+/// 開かない文脈は固定文言で閉じ、何も作らず、行も変えない。
+#[test]
+fn definition_and_write_contexts_stay_closed() {
+    let (core, _g) = world("sql4530-closed", false);
+    let mut s = session_for("alice");
+    for sql in [
+        "CREATE VIEW v AS SELECT current_schema() AS s FROM n",
+        "CREATE VIEW v AS SELECT id FROM n WHERE ns = current_schema()",
+        "CREATE VIEW v AS SELECT id FROM n WHERE ns = ANY (current_schemas(false))",
+        "CREATE VIEW v AS SELECT id FROM n WHERE EXISTS (SELECT 1 FROM m WHERE ns = current_schema())",
+        "CREATE VIEW v AS SELECT id FROM n WHERE ns = pg_catalog.current_schema()",
+        "CREATE MATERIALIZED VIEW v AS SELECT id, current_schema() AS s FROM n",
+        "CREATE TABLE v AS SELECT id, current_schema() AS s FROM n",
+        "INSERT INTO n (id, ns) SELECT id + 10, current_schema() FROM m",
+        "DELETE FROM n WHERE ns = current_schema()",
+        "SELECT id FROM n WHERE ns = current_schema() FOR UPDATE",
+        "EXPLAIN SELECT id FROM n WHERE ns = current_schema()",
+        "SELECT x FROM generate_series(1, 2) AS g(x) WHERE current_schema() = 'public'",
+        "WITH RECURSIVE r(k) AS (SELECT id FROM n WHERE ns = current_schema() \
+         UNION ALL SELECT k + 1 FROM r WHERE k < 2) SELECT k FROM r",
+    ] {
+        assert_eq!(run(&core, &mut s, sql), FIXED, "{sql}");
+    }
+    // 定義ごとの構文・束縛の検査で閉じる形。
+    for sql in [
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT DEFAULT current_schema())",
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT CHECK (n = current_schema()))",
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT, g TEXT GENERATED ALWAYS AS (current_schema()) STORED)",
+        "CREATE INDEX i ON n ((ns || current_schema()))",
+        "CREATE INDEX i ON n (id) WHERE ns = current_schema()",
+        "CREATE POLICY p ON n USING (ns = current_schema())",
+        "ALTER TABLE n ALTER COLUMN ns TYPE TEXT USING current_schema()",
+        "CREATE FUNCTION f(a text) RETURNS text AS current_schema()",
+    ] {
+        let r = run(&core, &mut s, sql);
+        assert!(
+            ["0A000|", "42601|", "42883|", "42P17|"]
+                .iter()
+                .any(|c| r.starts_with(c)),
+            "{sql}: {r}"
+        );
+    }
+    assert!(run(&core, &mut s, "SELECT id FROM v LIMIT 1").starts_with("42P01|"));
+    // FROM のある文の裸の形は列参照のまま。
+    let r = run(&core, &mut s, "SELECT current_schema FROM n");
+    assert!(r.starts_with("42703|"), "{r}");
+    assert_eq!(
+        read(&core, "alice", "SELECT id FROM n ORDER BY id"),
+        ids(&[1, 2, 3, 4])
+    );
+}
+
+/// 一時表の文も SCHEMA は永続側で判定する。採番は束縛のやり直しで二重に進まない。
+#[test]
+fn temp_tables_and_sequences() {
+    let (core, _g) = world("sql4530-temp", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "SET search_path TO s0, public");
+    run(
+        &core,
+        &mut s,
+        "CREATE TEMP TABLE tmp (id BIGINT PRIMARY KEY, ns TEXT)",
+    );
+    run(&core, &mut s, "INSERT INTO tmp (id, ns) VALUES (1, 's0')");
+    let q = "SELECT current_schema() FROM tmp WHERE ns = current_schema()";
+    assert_eq!(run(&core, &mut s, q), cells(&[&text("s0")]));
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut t, "BEGIN");
+    assert_eq!(
+        verdict(&tx_as(&core, "alice", &mut s, &mut t, q)),
+        cells(&[&text("s0")])
+    );
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+
+    run(&core, &mut s, "CREATE SEQUENCE public.sq");
+    let r = run(
+        &core,
+        &mut s,
+        "SELECT nextval('sq'), current_schema() FROM public.n WHERE id = 1",
+    );
+    assert!(
+        r.starts_with("rows [[SignedInteger(1), Text(\"s0\")]]"),
+        "{r}"
+    );
+    let r = run(&core, &mut s, "SELECT nextval('sq')");
+    assert!(r.starts_with("rows [[SignedInteger(2)]]"), "{r}");
+}
+
+/// 同名の SCHEMA・表が他テナントにあってもなくても、応答は一致する。内部キーは出ない。
+#[test]
+fn answers_do_not_depend_on_other_tenants() {
+    let probes = [
+        "SET search_path TO s, bobonly, s0, public",
+        "SELECT current_schema(), current_schemas(true) FROM public.n WHERE id = 1",
+        "SELECT id FROM public.n WHERE ns = ANY (current_schemas(false)) ORDER BY id",
+        "SELECT a.id FROM public.n a JOIN public.m b ON a.id = b.id WHERE a.ns = current_schema()",
+        "SELECT current_schema() FROM s.t",
+        "SELECT current_schema() FROM nosuch.t",
+    ];
+    let mut answers = Vec::new();
+    for with_others in [true, false] {
+        let (core, _g) = world(&format!("sql4530-ten-{with_others}"), with_others);
+        let mut s = session_for("alice");
+        let out: Vec<String> = probes.iter().map(|q| run(&core, &mut s, q)).collect();
+        answers.push(out);
+    }
+    assert_eq!(answers[0], answers[1]);
+    for a in &answers[0] {
+        for needle in ["#", "bob", "carol"] {
+            assert!(!a.contains(needle), "{needle} leaked: {a}");
+        }
+    }
+    // 他テナントの画面では自分の SCHEMA だけが値になる。
+    let (core, _g) = world("sql4530-ten-bob", true);
+    let mut s = session_for("bob");
+    let _ = core.execute_sql_in_session(
+        &ctx("bob"),
+        &mut s,
+        "SET search_path TO s0, bobonly, public",
+    );
+    let r = verdict(&core.execute_sql_in_session(
+        &ctx("bob"),
+        &mut s,
+        "SELECT current_schema() FROM public.t WHERE id = 7",
+    ));
+    assert_eq!(r, cells(&[&text("bobonly")]));
+}
