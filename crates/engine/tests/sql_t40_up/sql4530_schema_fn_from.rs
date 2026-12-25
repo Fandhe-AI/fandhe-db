@@ -274,6 +274,7 @@ fn prepared_statement_follows_the_current_path() {
 }
 
 /// 開かない文脈は固定文言で閉じ、何も作らず、行も変えない。
+// intentional: docs/design/schema-tenant-namespace.md
 #[test]
 fn definition_and_write_contexts_stay_closed() {
     let (core, _g) = world("sql4530-closed", false);
