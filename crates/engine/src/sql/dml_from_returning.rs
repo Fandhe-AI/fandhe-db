@@ -59,6 +59,9 @@ pub(crate) enum DmlFromReturningItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DmlFromReturning {
     pub(crate) items: Vec<DmlFromReturningItem>,
+    /// 句のキーワードより後ろにある、括弧深度 0 の識別子 `returning`（別名など）の数。
+    /// [`crate::sql::params::returning_distance_param_mask`] が句の開始を特定するのに使う。
+    pub(crate) returning_idents_after: usize,
 }
 
 impl DmlFromReturning {
@@ -1288,7 +1291,10 @@ mod tests {
     }
 
     fn ret(items: Vec<DmlFromReturningItem>) -> DmlFromReturning {
-        DmlFromReturning { items }
+        DmlFromReturning {
+            items,
+            returning_idents_after: 0,
+        }
     }
 
     /// テスト用の位置解決: 疑似列 `id` を位置 0、列を `index + 1` に置く走査投影を想定する。

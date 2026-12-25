@@ -3437,25 +3437,41 @@ pub fn select_list_distance_param_mask(tokens: &[Token]) -> Vec<bool> {
     Vec::new()
 }
 
-/// 結合 DML の `RETURNING` 版の [`select_list_distance_param_mask`]（項目ごとに、距離演算子の
-/// 右辺が `$n` かの印）。括弧深度 0 の最後の `RETURNING` より後ろを項目に数える。
-pub(crate) fn returning_distance_param_mask(tokens: &[Token]) -> Vec<bool> {
+/// 括弧深度 0 の識別子 `returning` の位置（句のキーワードと、別名・列名としての出現の両方）。
+pub(crate) fn depth_zero_returning_idents(tokens: &[Token]) -> Vec<usize> {
     let mut depth: usize = 0;
-    let mut in_list = false;
-    let mut prev_is_distance_op = false;
-    let mut item: usize = 0;
-    let mut mask: Vec<bool> = Vec::new();
-    for t in tokens {
+    let mut positions = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
         match t {
             Token::Punct('(') | Token::Punct('[') => depth = depth.saturating_add(1),
             Token::Punct(')') | Token::Punct(']') => depth = depth.saturating_sub(1),
             Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("RETURNING") => {
-                in_list = true;
-                item = 0;
-                mask.clear();
+                positions.push(i);
             }
-            Token::Punct(',') if depth == 0 && in_list => item = item.saturating_add(1),
-            Token::Param(_) if depth == 0 && in_list && prev_is_distance_op => {
+            _ => {}
+        }
+    }
+    positions
+}
+
+/// 結合 DML の `RETURNING` 版の [`select_list_distance_param_mask`]（項目ごとに、距離演算子の
+/// 右辺が `$n` かの印）。`idents_after`（構文段が数えた、句のキーワードより後ろの `returning` の数）で
+/// 句の開始を特定する。特定できなければ印を付けない（Describe がすべて検証する）。
+pub(crate) fn returning_distance_param_mask(tokens: &[Token], idents_after: usize) -> Vec<bool> {
+    let positions = depth_zero_returning_idents(tokens);
+    let Some(&start) = positions.iter().rev().nth(idents_after) else {
+        return Vec::new();
+    };
+    let mut depth: usize = 0;
+    let mut prev_is_distance_op = false;
+    let mut item: usize = 0;
+    let mut mask: Vec<bool> = Vec::new();
+    for t in tokens.iter().skip(start.saturating_add(1)) {
+        match t {
+            Token::Punct('(') | Token::Punct('[') => depth = depth.saturating_add(1),
+            Token::Punct(')') | Token::Punct(']') => depth = depth.saturating_sub(1),
+            Token::Punct(',') if depth == 0 => item = item.saturating_add(1),
+            Token::Param(_) if depth == 0 && prev_is_distance_op => {
                 if mask.len() <= item {
                     mask.resize(item.saturating_add(1), false);
                 }

@@ -16343,6 +16343,10 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.advance();
+        let returning_idents_after = crate::sql::params::depth_zero_returning_idents(
+            self.tokens.get(self.pos..).unwrap_or(&[]),
+        )
+        .len();
         let mut items: Vec<DmlFromReturningItem> = Vec::new();
         loop {
             if items.len() >= MAX_DML_FROM_RETURNING_ITEMS {
@@ -16412,7 +16416,10 @@ impl<'a> Parser<'a> {
             }
             break;
         }
-        Ok(Some(DmlFromReturning { items }))
+        Ok(Some(DmlFromReturning {
+            items,
+            returning_idents_after,
+        }))
     }
 
     /// FROM／USING つき DML の `RETURNING` 項目が列参照 1 個（直後が `,`・`AS`・句境界）かを先読みだけで

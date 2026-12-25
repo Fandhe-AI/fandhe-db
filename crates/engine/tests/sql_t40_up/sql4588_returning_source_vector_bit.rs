@@ -639,6 +639,54 @@ fn distance_operator_parameter_matches_literal() {
     }
 }
 
+/// 項目の別名に `returning` という識別子があっても、`$1` の項目の位置はずれない。
+#[test]
+fn returning_identifiers_do_not_shift_parameter_items() {
+    let alice = ctx("alice");
+    for sql in [
+        "UPDATE t SET x = 0 FROM si AS s WHERE t.k = s.k \
+         RETURNING s.k, s.x AS returning, s.i <-> $1",
+        "UPDATE t SET x = 0 FROM si AS s WHERE t.k = s.k \
+         RETURNING s.i <-> $1 AS returning, s.k",
+        "DELETE FROM t USING si AS s WHERE t.k = s.k \
+         RETURNING s.x AS returning, s.k AS returning, s.i <-> $1",
+    ] {
+        let (core, _g) = new_core("sql4588-param-returning");
+        seed(&core, &alice);
+        let mut session = SessionState::default();
+        assert!(session.bind_resolution_tenant("alice"));
+        let txn = core.new_session_transaction();
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_txn(&session, &txn, sql, &[])
+            .map(std::sync::Arc::new)
+            .expect("parse");
+        core.describe_prepared_in_txn(&session, &txn, &prepared)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("columns");
+    }
+
+    // 別名 `returning` があっても、実リテラルは Describe で検証する。
+    let (core, _g) = new_core("sql4588-param-returning-lit");
+    seed(&core, &alice);
+    let sql = dml(
+        "update",
+        "t",
+        "si",
+        "s.x AS returning, s.i <-> $1 AS a, s.i <-> '[1,x,1]' AS b",
+    );
+    let mut session = SessionState::default();
+    assert!(session.bind_resolution_tenant("alice"));
+    let txn = core.new_session_transaction();
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_txn(&session, &txn, &sql, &[])
+        .map(std::sync::Arc::new)
+        .expect("parse");
+    let err = core
+        .describe_prepared_in_txn(&session, &txn, &prepared)
+        .expect_err("describe");
+    assert_eq!(err.wire_code(), "22P02", "{err}");
+}
+
 /// `MERGE` の `RETURNING` の `$n` は Parse で `42601`。
 // intentional: docs/design/sql-returning.md
 #[test]
