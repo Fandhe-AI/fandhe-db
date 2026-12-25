@@ -3,6 +3,7 @@
 //! 役割: 最上位の単一表走査（[`ValidatedScan`]）の投影から採番項目を抜き取り、残りの走査と、行ごとに
 //! 評価する定数式（[`ValidatedConstSelect`]）へ分ける。結果は元の SELECT リスト上の位置へ合流する。
 //! 採番項目が参照する列は隠し列として残りの走査の投影の末尾へ足し、行ごとに型付きリテラルへ置き換える。
+//! `ORDER BY` が採番項目を参照する文は、全行を走査順に採番した後でここが並べ替える（[`PostSort`]）。
 //! 共有の束縛器は変えず、非対応の併用は採番前に固定文言の `0A000` で拒否する（fail-closed）。
 //! 評価順は行優先・項目の左から右。エラー文言に名前・値を含めない。
 
@@ -13,7 +14,10 @@ use crate::sql::allowlist::{
     ValidatedScan,
 };
 use crate::sql::cast::{self, CastType};
-use crate::sql::exec::{Cell, ColumnMeta, QueryResult};
+use crate::sql::cell_sort::{order_val, sort_rows, OrderClass, OrderKeyPlan};
+use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
+use crate::sql::join::values::{cmp_class, compare_order};
+use crate::sql::order_value::NullPlacement;
 use crate::sql::routine_fold::{literal_of, FoldMode, Folder, Position};
 use crate::sql::udf_call::{Expr, UdfRegistry};
 
@@ -32,6 +36,174 @@ pub(crate) struct SequenceScanPlan {
     pub(crate) fetch_clamped: bool,
     /// 採番項目が参照する列。`remaining` の投影の末尾にこの順で足してある。
     pub(crate) hidden: Vec<String>,
+    /// 並べ替えだけに使う列の数。`remaining` の投影で [`Self::hidden`] の後ろに続く。
+    pub(crate) sort_hidden: usize,
+    /// `ORDER BY` が採番項目を参照する文の、採番後の並べ替え。
+    pub(crate) post_sort: Option<PostSort>,
+    /// `WITH TIES`（並べ替えが走査側の文）。実行段は `remaining` で返る行数 R を得てから、
+    /// R + 1 行を読み直して採番する（PostgreSQL は次の行も評価する）。
+    pub(crate) ties: bool,
+}
+
+/// 採番した後の並べ替え 1 キー（結果列の位置・降順・NULL 位置）。
+type SortColumn = (usize, bool, NullPlacement);
+
+/// 採番した後に適用する `ORDER BY`・`OFFSET`・`LIMIT`・`WITH TIES`。
+pub(crate) struct PostSort {
+    keys: Vec<SortColumn>,
+    offset: usize,
+    limit: Option<usize>,
+    with_ties: bool,
+}
+
+impl PostSort {
+    /// 結果列 `columns`（隠し列を含む）に対する比較計画。比較できない型のキーは `0A000`。
+    pub(crate) fn order_plan(
+        &self,
+        columns: &[ColumnMeta],
+    ) -> Result<Vec<OrderKeyPlan>, SqlSurfaceError> {
+        self.keys
+            .iter()
+            .map(|&(index, descending, nulls)| {
+                let ty = match columns.get(index).ok_or_else(mismatch)? {
+                    ColumnMeta::Id | ColumnMeta::AliasedId { .. } => None,
+                    ColumnMeta::Scalar { ty, .. } => Some(ty),
+                    ColumnMeta::Computed { ty: Some(ty), .. } => Some(ty),
+                    ColumnMeta::Computed { ty: None, .. } | ColumnMeta::Record { .. } => {
+                        return Err(unsupported())
+                    }
+                };
+                let class = cmp_class(ty).ok_or_else(unsupported)?;
+                Ok(OrderKeyPlan {
+                    index,
+                    class: OrderClass::Scalar(class),
+                    descending,
+                    nulls,
+                })
+            })
+            .collect()
+    }
+
+    /// 2 行のキーがすべて等しいか。
+    fn tied(order: &[OrderKeyPlan], a: &ResultRow, b: &ResultRow) -> Result<bool, SqlSurfaceError> {
+        for key in order {
+            let OrderClass::Scalar(class) = &key.class else {
+                return Err(mismatch());
+            };
+            let x = order_val(a.cells.get(key.index).ok_or_else(mismatch)?, class)?;
+            let y = order_val(b.cells.get(key.index).ok_or_else(mismatch)?, class)?;
+            if compare_order(x.as_ref(), y.as_ref(), key.descending, key.nulls)
+                != std::cmp::Ordering::Equal
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn apply(
+        &self,
+        mut result: QueryResult,
+        order: &[OrderKeyPlan],
+    ) -> Result<QueryResult, SqlSurfaceError> {
+        let mut rows = sort_rows(std::mem::take(&mut result.rows), order)?;
+        rows.drain(..self.offset.min(rows.len()));
+        if let Some(limit) = self.limit {
+            let mut keep = limit.min(rows.len());
+            if self.with_ties {
+                if let Some(last) = keep.checked_sub(1).and_then(|i| rows.get(i)) {
+                    for row in rows.iter().skip(keep) {
+                        if !Self::tied(order, last, row)? {
+                            break;
+                        }
+                        keep = keep.saturating_add(1);
+                    }
+                }
+            }
+            rows.truncate(keep);
+        }
+        result.rows = rows;
+        Ok(result)
+    }
+}
+
+/// `ORDER BY` キーの指すもの。
+enum KeyRef {
+    /// SELECT リストの項目（元の位置）。
+    Item(usize),
+    /// 出力に無い列。
+    Column(String),
+    /// 上記以外（採番を含まない式キー等）。
+    Other,
+}
+
+/// 出力列名と、同じ対象かの比較に使う式。
+fn output_of(item: &SelectItem) -> (String, Expr) {
+    match item {
+        SelectItem::Column(name) => (name.clone(), Expr::Ident(name.clone())),
+        SelectItem::Expr { expr, alias } => (
+            alias
+                .clone()
+                .unwrap_or_else(|| crate::sql::parser::default_expr_alias(expr)),
+            expr.clone(),
+        ),
+    }
+}
+
+/// `ORDER BY` の各キーを (指すもの, 降順, NULL 位置) へ解決する。
+fn resolve_keys(v: &ValidatedScan) -> Vec<(KeyRef, bool, NullPlacement)> {
+    let outputs: Vec<(String, Expr)> = items_of(v).iter().map(output_of).collect();
+    let by_name = |name: &str| {
+        let mut found = outputs.iter().enumerate().filter(|(_, (n, _))| n == name);
+        match found.next() {
+            Some((i, (_, expr))) if found.all(|(_, (_, e))| e == expr) => KeyRef::Item(i),
+            Some(_) => KeyRef::Other,
+            None => KeyRef::Column(name.to_string()),
+        }
+    };
+    let placed = |nulls: Option<NullPlacement>, descending: bool| {
+        nulls.unwrap_or(NullPlacement::pg_default(descending))
+    };
+    if v.order_keys.is_empty() {
+        return v
+            .order_by
+            .iter()
+            .map(|k| (by_name(&k.column), k.descending, placed(None, k.descending)))
+            .collect();
+    }
+    v.order_keys
+        .iter()
+        .map(|key| match key {
+            ScanOrderKey::Column { key, nulls } => (
+                by_name(&key.column),
+                key.descending,
+                placed(*nulls, key.descending),
+            ),
+            ScanOrderKey::Ordinal {
+                position,
+                descending,
+                nulls,
+            } => {
+                let item = usize::try_from(*position)
+                    .ok()
+                    .and_then(|p| p.checked_sub(1))
+                    .filter(|&p| p < outputs.len())
+                    .map_or(KeyRef::Other, KeyRef::Item);
+                (item, *descending, placed(*nulls, *descending))
+            }
+            ScanOrderKey::Expr {
+                expr,
+                descending,
+                nulls,
+            } => {
+                let item = outputs
+                    .iter()
+                    .position(|(_, e)| e == expr)
+                    .map_or(KeyRef::Other, KeyRef::Item);
+                (item, *descending, placed(*nulls, *descending))
+            }
+        })
+        .collect()
 }
 
 /// 隠し列 1 つの型。
@@ -166,11 +338,7 @@ pub(crate) fn split(
     registry: &UdfRegistry,
     limits: &crate::result_limits::ResultLimits,
 ) -> Result<SequenceScanPlan, SqlSurfaceError> {
-    if !v.window_items.is_empty()
-        || v.distinct_on.is_some()
-        || v.with_ties
-        || v.has_value_subqueries()
-    {
+    if !v.window_items.is_empty() || v.distinct_on.is_some() || v.has_value_subqueries() {
         return Err(unsupported());
     }
     let mut seq_items = Vec::new();
@@ -210,11 +378,46 @@ pub(crate) fn split(
     if seq_items.is_empty() {
         return Err(unsupported());
     }
-    let new_keys = remap_order_keys(v, registry, &seq_items, &positions)?;
+    let resolved = resolve_keys(v);
+    let presort = resolved
+        .iter()
+        .any(|(k, _, _)| matches!(k, KeyRef::Item(i) if positions.contains(i)));
+    let mut sort_columns: Vec<String> = Vec::new();
+    let mut sort_keys: Vec<SortColumn> = Vec::new();
+    let new_keys = if presort {
+        // 採番項目が複数ある文と、ビューの列別名を書き換えたキーは対応しない。
+        if seq_items.len() != 1 || !v.physical_order_keys.is_empty() {
+            return Err(unsupported());
+        }
+        let outputs = items_of(v).len().saturating_add(hidden.len());
+        for (key, descending, nulls) in resolved {
+            let column = match key {
+                KeyRef::Item(i) => i,
+                KeyRef::Column(name) if name != "nextval" && name != "currval" => {
+                    sort_columns.push(name);
+                    outputs.saturating_add(sort_columns.len() - 1)
+                }
+                KeyRef::Column(_) | KeyRef::Other => return Err(unsupported()),
+            };
+            sort_keys.push((column, descending, nulls));
+        }
+        None
+    } else {
+        remap_order_keys(v, registry, &seq_items, &positions)?
+    };
     rest.extend(hidden.iter().enumerate().map(|(i, name)| SelectItem::Expr {
         expr: Expr::Ident(name.clone()),
         alias: Some(format!("#h{i}")),
     }));
+    rest.extend(
+        sort_columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| SelectItem::Expr {
+                expr: Expr::Ident(name.clone()),
+                alias: Some(format!("#s{i}")),
+            }),
+    );
     let projection = if rest.iter().all(|i| matches!(i, SelectItem::Column(_))) {
         Projection::Columns(
             rest.into_iter()
@@ -243,7 +446,32 @@ pub(crate) fn split(
         )?)
     };
     let offset = crate::sql::parser::validate_search_offset(v.offset)?;
-    if offset != 0 {
+    let mut post_sort = None;
+    let mut ties = false;
+    if presort {
+        // 全行を走査順に読み、採番した後で並べ替える。超過は採番前に `54000`。
+        remaining.order_by = Vec::new();
+        remaining.order_keys = Vec::new();
+        remaining.with_ties = false;
+        remaining.offset = 0;
+        remaining.limit = u32::MAX;
+        remaining.limit_implicit = true;
+        post_sort = Some(PostSort {
+            keys: sort_keys,
+            offset,
+            limit: limit.map(|_| v.limit as usize),
+            with_ties: v.with_ties,
+        });
+    } else if v.with_ties {
+        ties = true;
+        skip = offset;
+        remaining.offset = 0;
+        let cap = limits.max_result_rows();
+        let limit = limit.ok_or_else(unsupported)?;
+        let fetch = limit.checked_add(offset).ok_or_else(unsupported)?;
+        fetch_clamped = fetch > cap;
+        remaining.limit = u32::try_from(fetch.min(cap)).map_err(|_| unsupported())?;
+    } else if offset != 0 {
         skip = offset;
         remaining.offset = 0;
         if let Some(limit) = limit {
@@ -267,6 +495,9 @@ pub(crate) fn split(
         skip,
         fetch_clamped,
         hidden,
+        sort_hidden: sort_columns.len(),
+        post_sort,
+        ties,
     })
 }
 

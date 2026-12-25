@@ -16633,7 +16633,20 @@ impl EngineCore {
                     let items = plan.items_for_row(session.udfs(), &hidden, None)?;
                     let metas =
                         crate::sql::const_select::bind_describe(&items, session.udfs())?.columns();
-                    columns.truncate(columns.len().saturating_sub(hidden.len()));
+                    if let Some(post) = &plan.post_sort {
+                        let shape = crate::sql::sequence_scan::merge(
+                            crate::sql::exec::QueryResult {
+                                columns: columns.clone(),
+                                rows: Vec::new(),
+                            },
+                            metas.clone(),
+                            Vec::new(),
+                            &plan.positions,
+                        )?;
+                        post.order_plan(&shape.columns)?;
+                    }
+                    let hidden_total = hidden.len().saturating_add(plan.sort_hidden);
+                    columns.truncate(columns.len().saturating_sub(hidden_total));
                     let empty = crate::sql::exec::QueryResult {
                         columns,
                         rows: Vec::new(),

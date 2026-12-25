@@ -1,4 +1,5 @@
-//! `SELECT` の採番の行に依存する式・条件つきの枝・`FROM` なしの `WHERE`
+//! `SELECT` の採番の行に依存する式・条件つきの枝・`FROM` なしの `WHERE`・採番項目を参照する
+//! `ORDER BY`・`WITH TIES`・行ロック句
 //! （SQL-40・SQL-80・TABLE-24 のポインタ、Issue #4587。設計記録: `docs/design/sequence-namespace-and-ledger.md`）。
 //!
 //! 値・消費数は PostgreSQL 17 の実測（使い捨てコンテナ）の絶対値で固定する。
@@ -307,6 +308,121 @@ fn failures_and_rejected_forms() {
     ] {
         assert_eq!(code(auto(&core, &mut s, sql)), want, "{sql}");
     }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+#[test]
+fn order_by_referencing_the_item_numbers_in_scan_order() {
+    let desc = pairs(&[(3, 2), (2, 1), (1, 3)]);
+    for (sql, want, used) in [
+        (
+            "SELECT nextval('sq') AS n, a FROM t ORDER BY n DESC",
+            desc.clone(),
+            3,
+        ),
+        (
+            "SELECT nextval('sq') AS n, a FROM t ORDER BY n DESC LIMIT 1",
+            pairs(&[(3, 2)]),
+            3,
+        ),
+        (
+            "SELECT nextval('sq'), a FROM t ORDER BY 1 DESC LIMIT 1",
+            pairs(&[(3, 2)]),
+            3,
+        ),
+        (
+            "SELECT nextval('sq'), a FROM t ORDER BY nextval DESC",
+            desc.clone(),
+            3,
+        ),
+        (
+            "SELECT nextval('sq'), a FROM t ORDER BY nextval('sq') DESC",
+            desc.clone(),
+            3,
+        ),
+        (
+            "SELECT nextval('sq') AS n, a FROM t ORDER BY a, n",
+            pairs(&[(2, 1), (3, 2), (1, 3)]),
+            3,
+        ),
+    ] {
+        assert_eq!(run(sql), (want, used), "{sql}");
+    }
+    let four = [1, 2, 3, 4];
+    for (sql, want, used) in [
+        (
+            "SELECT a * 0 + nextval('sq') AS n, a FROM t ORDER BY n DESC LIMIT 1 OFFSET 1",
+            pairs(&[(3, 3)]),
+            4,
+        ),
+        (
+            "SELECT nextval('sq') % 2 AS n, a FROM t ORDER BY n, a DESC LIMIT 3",
+            pairs(&[(0, 4), (0, 2), (1, 3)]),
+            4,
+        ),
+        (
+            "SELECT nextval('sq') AS n, a FROM t ORDER BY n FETCH FIRST 1 ROWS WITH TIES",
+            pairs(&[(1, 1)]),
+            4,
+        ),
+    ] {
+        assert_eq!(rows(sql, &four), (want, used), "{sql}");
+    }
+}
+
+#[test]
+fn with_ties_consumes_the_following_row() {
+    assert_eq!(
+        run("SELECT nextval('sq'), a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES"),
+        (pairs(&[(1, 1)]), 2)
+    );
+    let d = [1, 1, 2];
+    for (clause, want, used) in [
+        ("FETCH FIRST 1 ROWS WITH TIES", pairs(&[(1, 1), (2, 1)]), 3),
+        ("FETCH FIRST 2 ROWS WITH TIES", pairs(&[(1, 1), (2, 1)]), 3),
+        (
+            "FETCH FIRST 3 ROWS WITH TIES",
+            pairs(&[(1, 1), (2, 1), (3, 2)]),
+            3,
+        ),
+        ("OFFSET 1 FETCH FIRST 1 ROWS WITH TIES", pairs(&[(2, 1)]), 3),
+        ("OFFSET 9 FETCH FIRST 1 ROWS WITH TIES", pairs(&[]), 3),
+    ] {
+        let sql = format!("SELECT nextval('sq'), a FROM t ORDER BY a {clause}");
+        assert_eq!(rows(&sql, &d), (want, used), "{sql}");
+    }
+}
+
+#[test]
+fn row_locking_clauses() {
+    for clause in ["FOR UPDATE", "FOR SHARE"] {
+        let sql = format!("SELECT nextval('sq') FROM t {clause}");
+        assert_eq!(run(&sql), (col(&[1, 2, 3]), 3), "{sql}");
+    }
+    assert_eq!(
+        run("SELECT nextval('sq'), a FROM t ORDER BY a LIMIT 1 FOR UPDATE"),
+        (pairs(&[(1, 1)]), 1)
+    );
+}
+
+#[test]
+fn unsupported_order_and_describe() {
+    let (core, _g, mut s) = setup_rows("sql4587_order_rej", &[3, 1, 2]);
+    for sql in [
+        "SELECT nextval('sq') AS n, nextval('sq') AS m FROM t ORDER BY n",
+        "SELECT nextval('sq') AS n, a FROM t ORDER BY n, abs(a)",
+        "SELECT nextval('sq') FROM t ORDER BY abs(nextval('sq'))",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
+    }
+    let prepared = core
+        .parse_sql_prepared("SELECT nextval('sq') AS n, a FROM t ORDER BY n, a LIMIT 1")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let cols = core
+        .describe_prepared_in_session(&s, &prepared)
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .expect("columns");
+    assert_eq!(cols.len(), 2);
     assert_eq!(consumed(&core, &mut s), 0);
 }
 

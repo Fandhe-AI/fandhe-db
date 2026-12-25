@@ -422,7 +422,6 @@ fn unsupported_combinations_are_rejected_without_consuming() {
         "SELECT nextval('sq'), (SELECT 1) FROM t",
         "SELECT nextval('sq') FROM t x JOIN t y ON x.a = y.a",
         "SELECT nextval('sq') FROM t WHERE nextval('sq') > 0",
-        "SELECT nextval('sq') FROM t FOR UPDATE",
         "SELECT nextval('sq') FROM t UNION SELECT 1",
         "EXPLAIN SELECT nextval('sq') FROM t",
         "INSERT INTO t (a) SELECT nextval('sq') FROM t",

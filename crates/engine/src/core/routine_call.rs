@@ -356,7 +356,6 @@ impl EngineCore {
         txn: &mut SessionTransaction<'e>,
         validated: &crate::sql::allowlist::ValidatedScan,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
-        use crate::sql::allowlist::Statement;
         let udfs = session.udfs().clone();
         let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
         let columns = if plan.hidden.is_empty() {
@@ -378,12 +377,7 @@ impl EngineCore {
                 Some(columns) => columns,
                 // 表に無い名前は走査の束縛にエラー（`42703` 等）を出させる。
                 None => {
-                    self.read_only_in_active_txn(
-                        ctx,
-                        session,
-                        &*txn,
-                        Statement::Scan(plan.remaining),
-                    )?;
+                    self.scan_for_sequences(ctx, session, txn, plan.remaining.clone())?;
                     return Err(crate::sql::sequence_scan::unsupported());
                 }
             }
@@ -398,23 +392,48 @@ impl EngineCore {
             let items = plan.items_for_row(&udfs, &columns, None)?;
             crate::sql::const_select::preflight_sequences(&items, &udfs, &mut host)?.columns()
         };
-        let crate::sql::SqlOutcome::Query(mut result) = self.read_only_in_active_txn(
-            ctx,
-            session,
-            &*txn,
-            Statement::Scan(plan.remaining.clone()),
-        )?
-        else {
-            return Err(SqlSurfaceError::Internal {
-                detail: "sequence scan did not return a query result".to_string(),
-            });
-        };
+        // `WITH TIES` は、返る行数 R を得てから R + 1 行を読み直す。
+        let max_rows = self.result_limits.max_result_rows();
+        let mut remaining = plan.remaining.clone();
+        let mut ties_rows = 0usize;
+        if plan.ties {
+            let first = self.scan_for_sequences(ctx, session, txn, remaining.clone())?;
+            ties_rows = first.rows.len();
+            let next = ties_rows.saturating_add(1);
+            if (plan.fetch_clamped && ties_rows >= max_rows) || next > max_rows {
+                return Err(SqlSurfaceError::payload_too_large(
+                    "FETCH FIRST WITH TIES exceeds the result row limit",
+                ));
+            }
+            remaining.with_ties = false;
+            remaining.limit =
+                u32::try_from(next).map_err(|_| crate::sql::sequence_scan::unsupported())?;
+        }
+        let mut result = self.scan_for_sequences(ctx, session, txn, remaining)?;
         // LIMIT + OFFSET が上限を超える形は、走査が上限で打ち切られた可能性があるため採番前に拒否する。
-        if plan.fetch_clamped && result.rows.len() >= self.result_limits.max_result_rows() {
+        if !plan.ties && plan.fetch_clamped && result.rows.len() >= max_rows {
             return Err(SqlSurfaceError::payload_too_large(
                 "LIMIT plus OFFSET exceeds the result row limit",
             ));
         }
+        // 並べ替えキーの型は採番の前に確かめる。
+        let order = match &plan.post_sort {
+            Some(post) => {
+                let shape = crate::sql::exec::QueryResult {
+                    columns: result.columns.clone(),
+                    rows: Vec::new(),
+                };
+                let shape = crate::sql::sequence_scan::merge(
+                    shape,
+                    metas.clone(),
+                    Vec::new(),
+                    &plan.positions,
+                )?;
+                Some(post.order_plan(&shape.columns)?)
+            }
+            None => None,
+        };
+        let hidden_total = columns.len().saturating_add(plan.sort_hidden);
         let mut per_row: Vec<Vec<crate::sql::exec::Cell>> = Vec::new();
         per_row
             .try_reserve(result.rows.len())
@@ -435,7 +454,7 @@ impl EngineCore {
                 let cells = if columns.is_empty() {
                     crate::sql::const_select::run_sequence_row(&plan.items, &udfs, &mut host)?
                 } else {
-                    let start = row.cells.len().saturating_sub(columns.len());
+                    let start = row.cells.len().saturating_sub(hidden_total);
                     let items = plan.items_for_row(&udfs, &columns, row.cells.get(start..))?;
                     crate::sql::const_select::run_sequence_row(&items, &udfs, &mut host)?
                 };
@@ -443,13 +462,38 @@ impl EngineCore {
                 per_row.push(cells);
             }
         }
+        if plan.ties {
+            // R + 1 行目は採番だけして返さない。
+            result.rows.truncate(ties_rows);
+            per_row.truncate(ties_rows);
+        }
         // OFFSET の読み飛ばし行は採番済みで、結果からだけ落とす。
         let skip = plan.skip.min(result.rows.len());
         result.rows.drain(..skip);
         per_row.drain(..skip);
-        crate::sql::sequence_scan::strip_hidden(&mut result, columns.len());
-        let merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
+        let mut merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
+        if let (Some(post), Some(order)) = (&plan.post_sort, &order) {
+            merged = post.apply(merged, order)?;
+        }
+        crate::sql::sequence_scan::strip_hidden(&mut merged, hidden_total);
         Ok(crate::sql::SqlOutcome::Query(merged))
+    }
+
+    /// 採番項目を除いた走査を、開いている Tx の上で実行する。
+    fn scan_for_sequences<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &SessionTransaction<'e>,
+        scan: crate::sql::allowlist::ValidatedScan,
+    ) -> Result<crate::sql::exec::QueryResult, SqlSurfaceError> {
+        let statement = crate::sql::allowlist::Statement::Scan(scan);
+        match self.read_only_in_active_txn(ctx, session, txn, statement)? {
+            crate::sql::SqlOutcome::Query(result) => Ok(result),
+            _ => Err(SqlSurfaceError::Internal {
+                detail: "sequence scan did not return a query result".to_string(),
+            }),
+        }
     }
 }
 
