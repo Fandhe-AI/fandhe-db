@@ -697,11 +697,8 @@ fn candidate_value_to_scalar_ref<'a>(
             Some(payload) => ScalarRef::HalfVec(payload),
             None => ScalarRef::Bytes(&[]),
         }),
-        // INT8VEC も HALFVEC と同じ（スクラッチは 1 要素 1 バイト）。
-        Value::Int8Vec(_) => Some(match array_payload {
-            Some(payload) => ScalarRef::Int8Vec(payload),
-            None => ScalarRef::Bytes(&[]),
-        }),
+        // INT8VEC も同じ理由で型不一致の `Bytes(&[])` を返して fail-closed にする（Issue #2018）。
+        Value::Int8Vec(_) => Some(ScalarRef::Bytes(&[])),
         // SPARSEVEC も同じ理由で型不一致の `Bytes(&[])` を返して fail-closed にする（Issue #2025）。
         Value::SparseVec(_) => Some(ScalarRef::Bytes(&[])),
         Value::Bytes(b) => Some(ScalarRef::Bytes(b.as_slice())),
@@ -728,9 +725,9 @@ fn candidate_value_to_scalar_ref<'a>(
     }
 }
 
-/// 候補行の `Value::Array`・`Value::HalfVec`・`Value::Int8Vec` を [`candidate_value_to_scalar_ref`] が借用する
+/// 候補行の `Value::Array`・`Value::HalfVec` を [`candidate_value_to_scalar_ref`] が借用する
 /// ペイロードへエンコードしたスクラッチ（列位置ごとに `Some`／`None`）。配列は正準ペイロード、
-/// HALFVEC は f16 ビット列の LE 並び（Issue #2016）、INT8VEC は i8 の並び。行ごとに高々 1 列あたり
+/// HALFVEC は f16 ビット列の LE 並び（Issue #2016）。行ごとに高々 1 列あたり
 /// `MAX_ARRAY_PAYLOAD_LEN` バイト（配列）／宣言次元 × 2 バイト（HALFVEC。Top-k 行のみが対象）。
 pub(crate) fn array_payload_scratch(
     values: &[Value],
@@ -758,14 +755,6 @@ pub(crate) fn array_payload_scratch(
                 for b in bits {
                     payload.extend_from_slice(&b.to_le_bytes());
                 }
-                Ok(Some(payload))
-            }
-            Value::Int8Vec(elements) => {
-                let mut payload = Vec::new();
-                payload.try_reserve_exact(elements.len()).map_err(|_| {
-                    SqlSurfaceError::payload_too_large("int8vec payload exceeds available memory")
-                })?;
-                payload.extend(elements.iter().flat_map(|e| e.to_le_bytes()));
                 Ok(Some(payload))
             }
             _ => Ok(None),

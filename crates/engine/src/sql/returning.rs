@@ -235,7 +235,13 @@ fn project_row_with(
 ) -> Result<ResultRow, SqlSurfaceError> {
     // 式項目があるときだけ行ビューを組み立てる（式なしの文は従来と同一コスト）。
     let payloads = match eval.as_deref() {
-        Some(p) if p.has_computed => Some(crate::sql::exec::array_payload_scratch(values)?),
+        Some(p) if p.has_computed => {
+            let mut payloads = crate::sql::exec::array_payload_scratch(values)?;
+            if p.joined_dml {
+                fill_int8vec_payloads(values, &mut payloads)?;
+            }
+            Some(payloads)
+        }
         _ => None,
     };
     let mut cells = Vec::with_capacity(projection.len());
@@ -338,6 +344,26 @@ fn project_row_with(
     })
 }
 
+/// 結合 DML の `RETURNING` で対象行の INT8VEC 列を式が読むためのペイロード（1 要素 1 バイト）を
+/// 同じ添字へ置く。`sql::exec::candidate_scalar_view` はこの型を型不一致の番兵にするため、
+/// [`ReturningProjector::eval_cell`] がこのバッファでビューを差し替える（他の経路は変えない）。
+fn fill_int8vec_payloads(
+    values: &[Value],
+    payloads: &mut [Option<Vec<u8>>],
+) -> Result<(), SqlSurfaceError> {
+    for (value, slot) in values.iter().zip(payloads.iter_mut()) {
+        if let Value::Int8Vec(elements) = value {
+            let mut payload = Vec::new();
+            payload.try_reserve_exact(elements.len()).map_err(|_| {
+                SqlSurfaceError::payload_too_large("int8vec payload exceeds available memory")
+            })?;
+            payload.extend(elements.iter().flat_map(|e| e.to_le_bytes()));
+            *slot = Some(payload);
+        }
+    }
+    Ok(())
+}
+
 /// 合成スキーマの後ろの列（FROM／USING 側）の 1 行分の値。2 つのスライスは列と同じ順・同じ長さ。
 #[derive(Default, Clone, Copy)]
 pub(crate) struct JoinedInputs<'a> {
@@ -364,6 +390,8 @@ pub(crate) struct ReturningProjector<'a> {
     /// `projection` と同じ添字で、その項目の埋め込みを読む `extra.vectors` の位置
     /// （`None` と範囲外は対象行の VECTOR 列）。
     source_vectors: &'a [Option<usize>],
+    /// 結合 DML の `RETURNING` の評価器か（対象行の INT8VEC 列を式へ渡すのはこのときだけ）。
+    joined_dml: bool,
     has_computed: bool,
 }
 
@@ -401,13 +429,15 @@ impl<'a> ReturningProjector<'a> {
                 .position(|c| matches!(c.ty, crate::catalog::ColumnType::Vector(_))),
             column_count: target_len,
             source_vectors: &[],
+            joined_dml: false,
             has_computed,
         }
     }
 
-    /// 項目ごとの埋め込みの読み元を指定する。
-    pub(crate) fn with_source_vectors(mut self, source_vectors: &'a [Option<usize>]) -> Self {
+    /// 結合 DML の `RETURNING` の評価器にし、項目ごとの埋め込みの読み元を指定する。
+    pub(crate) fn for_joined_dml(mut self, source_vectors: &'a [Option<usize>]) -> Self {
         self.source_vectors = source_vectors;
+        self.joined_dml = true;
         self
     }
 
@@ -459,6 +489,13 @@ impl<'a> ReturningProjector<'a> {
             .and_then(|p| p.as_ref())
             .ok_or_else(|| returning_bug("computed program missing at evaluation time"))?;
         let mut view = crate::sql::exec::candidate_scalar_view(values, payloads);
+        if self.joined_dml {
+            for ((value, payload), slot) in values.iter().zip(payloads).zip(view.iter_mut()) {
+                if let (Value::Int8Vec(_), Some(payload)) = (value, payload) {
+                    *slot = Some(ScalarRef::Int8Vec(payload));
+                }
+            }
+        }
         view.resize(self.column_count, None);
         view.extend(extra.scalars.iter().copied());
         // 空スライスは NULL（`BoundExpr::VectorRef` の契約）。入力の欠けと長さ 0 の非 NULL は

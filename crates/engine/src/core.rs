@@ -3611,6 +3611,20 @@ struct PreparedPathInput<'a> {
 /// 表名を戻す（TABLE-27・Issue #1714）。実行時の粗いゲートが同名の一時表との衝突を拒否する。
 /// `CREATE TABLE`・`CREATE [MATERIALIZED] VIEW`・`CREATE SEQUENCE`・`CREATE TYPE` には作成対象名の
 /// `public.` 修飾の有無を戻す（Issue #1715・#3288）。
+/// 結合 DML の `RETURNING` の距離項目のうち右辺が `$n` のものへ印を付ける（Parse のダミー文だけ）。
+fn mark_returning_placeholders(parsed: &mut ParsedSql, tokens: &[crate::sql::lexer::Token]) {
+    let returning = match parsed {
+        ParsedSql::UpdateFrom(stmt) => stmt.returning.as_mut(),
+        ParsedSql::DeleteUsing(stmt) => stmt.returning.as_mut(),
+        ParsedSql::Merge(stmt) => stmt.returning.as_mut(),
+        _ => None,
+    };
+    if let Some(returning) = returning {
+        returning
+            .mark_placeholder_items(&crate::sql::params::returning_distance_param_mask(tokens));
+    }
+}
+
 fn attach_public_qualified(
     parsed: &mut ParsedSql,
     public_qualified: &[String],
@@ -11179,6 +11193,7 @@ impl EngineCore {
             // 解決済みトークンの再 parse は `public.` 修飾の情報を持たない。`$n` を含まない文の
             // 実行は `dummy_parsed` を複製するため、ここで保持して実行時の衝突検査を通す。
             attach_public_qualified(&mut parsed, &public_qualified, create_public);
+            mark_returning_placeholders(&mut parsed, &tokens);
             parsed
         };
         // Issue #2437・WIRE-24 (1)(5): 宣言型と文脈の型の変換可否は、構造検証 parse の成功後に

@@ -16511,7 +16511,11 @@ impl<'a> Parser<'a> {
         if let Some(err) = returning_item_rejection(&item) {
             return Err(err);
         }
-        Ok(DmlFromReturningItem::Expr { item, refs })
+        Ok(DmlFromReturningItem::Expr {
+            item,
+            refs,
+            placeholder: false,
+        })
     }
 
     /// `RETURNING` の距離項目 `<列> <距離演算子> <文字列リテラル> [AS <別名>]`。文法は
@@ -16547,6 +16551,7 @@ impl<'a> Parser<'a> {
                 alias,
             },
             refs,
+            placeholder: false,
         })
     }
 

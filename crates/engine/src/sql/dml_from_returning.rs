@@ -48,6 +48,8 @@ pub(crate) enum DmlFromReturningItem {
     Expr {
         item: crate::sql::allowlist::SelectItem,
         refs: Vec<ColumnRef>,
+        /// 距離演算子の右辺が Prepared Describe 用の `$n` のダミー値か（Parse だけが立てる）。
+        placeholder: bool,
     },
     /// `merge_action()`（`MERGE ... RETURNING` の最上位項目だけ。Issue #3356。`AS` 別名つき）。
     MergeAction { alias: Option<String> },
@@ -57,6 +59,18 @@ pub(crate) enum DmlFromReturningItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DmlFromReturning {
     pub(crate) items: Vec<DmlFromReturningItem>,
+}
+
+impl DmlFromReturning {
+    /// `$n` 由来の距離項目へ印を付ける（`mask` は項目と同じ添字）。印の付いた項目だけ、束縛が
+    /// ダミー値のリテラル解析を省く（実リテラルは Describe でも検証する）。
+    pub(crate) fn mark_placeholder_items(&mut self, mask: &[bool]) {
+        for (item, marked) in self.items.iter_mut().zip(mask) {
+            if let DmlFromReturningItem::Expr { placeholder, .. } = item {
+                *placeholder = *marked;
+            }
+        }
+    }
 }
 
 /// 束縛済みの出力列 1 つ。`relation` は [`BindingScope`] 内の位置（0 = 対象表）。
@@ -106,15 +120,15 @@ impl BoundFromReturning {
         &'a self,
         target_schema: &crate::catalog::TableSchema,
     ) -> returning::ReturningProjector<'a> {
-        match &self.eval_schema {
+        let projector = match &self.eval_schema {
             Some(eval) => returning::ReturningProjector::with_target_len(
                 &self.target_projection,
                 eval,
                 target_schema.columns.len(),
-            )
-            .with_source_vectors(&self.source_vectors),
+            ),
             None => returning::ReturningProjector::new(&self.target_projection, target_schema),
-        }
+        };
+        projector.for_joined_dml(&self.source_vectors)
     }
 
     /// 式が読む FROM／USING 側の列（relation, 列スロット）。計画段が走査列へ載せる（Issue #3557）。
@@ -369,8 +383,12 @@ fn bind_returning_items(
                     scope,
                 )?;
             }
-            DmlFromReturningItem::Expr { item, refs } => {
-                bind_expr_item(&mut acc, item, refs, scope, udfs)?;
+            DmlFromReturningItem::Expr {
+                item,
+                refs,
+                placeholder,
+            } => {
+                bind_expr_item(&mut acc, item, refs, *placeholder, scope, udfs)?;
             }
         }
     }
@@ -415,6 +433,7 @@ fn bind_expr_item(
     acc: &mut BoundFromReturning,
     item: &crate::sql::allowlist::SelectItem,
     refs: &[ColumnRef],
+    placeholder: bool,
     scope: &BindingScope<'_>,
     udfs: &crate::sql::udf_call::UdfRegistry,
 ) -> Result<(), SqlSurfaceError> {
@@ -505,7 +524,22 @@ fn bind_expr_item(
         (Some(eval), true) => eval,
         _ => target_schema,
     };
+    // `$n` の Describe だけ、距離演算子の右辺のダミー値を `SELECT` の Describe と同じく扱う
+    // （VECTOR・HALFVEC は解析を省き、INT8VEC は同じ次元のゼロベクトルへ置き換える）。
+    let projection = match projection {
+        crate::sql::allowlist::Projection::Items(items) if placeholder => {
+            crate::sql::allowlist::Projection::Items(
+                items
+                    .iter()
+                    .map(|item| crate::sql::int8vec_knn::placeholder_item(item, schema))
+                    .collect(),
+            )
+        }
+        other => other,
+    };
+    let guard = placeholder.then(crate::sql::udf_call::DistancePlaceholderGuard::enter);
     let bound = crate::sql::parser::bind_returning_with_udfs(Some(&projection), schema, udfs);
+    drop(guard);
     if let Some(eval) = acc.eval_schema.as_mut() {
         restore_vector_columns(eval, hidden);
     }
@@ -1480,6 +1514,7 @@ mod tests {
             .map(|k| Expr::Ident(format!("{}{k}", crate::sql::dml_from::SET_REF_PREFIX)))
             .collect();
         DmlFromReturningItem::Expr {
+            placeholder: false,
             item: crate::sql::allowlist::SelectItem::Expr {
                 expr: Expr::Call {
                     name: func.to_string(),
