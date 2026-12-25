@@ -2621,16 +2621,18 @@ pub enum ParsedSql {
 /// カーソル等は `None` を返し、束縛が時刻関数を `0A000`（定数式は `42601`）で拒否する。
 /// `ParsedSql` を網羅 `match` にして variant 追加時に判定漏れをコンパイルエラーで検出する。
 /// `SHOW TimeZone` の結果列（列名 `TimeZone`・text の 1 列。実行と Describe が共有する）。
-fn show_setting_columns(key: SettingKey) -> Vec<crate::sql::exec::ColumnMeta> {
+fn show_time_zone_columns() -> Vec<crate::sql::exec::ColumnMeta> {
     vec![crate::sql::exec::ColumnMeta::Computed {
-        name: key.name().to_string(),
+        name: "TimeZone".to_string(),
         ty: Some(crate::catalog::ColumnType::Text),
     }]
 }
 
-fn show_time_zone_columns() -> Vec<crate::sql::exec::ColumnMeta> {
+/// 一般の設定の `SHOW` の結果列（列名は設定の正規名・text の 1 列。実行と Describe が共有する。
+/// SQL-43・Issue #4529）。
+fn show_setting_columns(key: SettingKey) -> Vec<crate::sql::exec::ColumnMeta> {
     vec![crate::sql::exec::ColumnMeta::Computed {
-        name: "TimeZone".to_string(),
+        name: key.name().to_string(),
         ty: Some(crate::catalog::ColumnType::Text),
     }]
 }

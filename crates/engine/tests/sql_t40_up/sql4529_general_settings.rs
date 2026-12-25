@@ -177,14 +177,7 @@ fn show_matches_current_setting_for_every_key() {
             c.ok(sql);
         }
         for key in keys {
-            // `hnsw.ef_search` の `SHOW` は整数列。
-            let shown = match c.cell(&format!("SHOW {key}")) {
-                Cell::Text(s) => s,
-                other => format!("{other:?}")
-                    .chars()
-                    .filter(char::is_ascii_digit)
-                    .collect(),
-            };
+            let shown = c.show(key);
             assert_eq!(
                 c.text(&format!("SELECT current_setting('{key}')")),
                 shown,
