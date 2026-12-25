@@ -28,6 +28,7 @@ use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::mode::SessionState;
 use crate::sql::udf_call::{Expr, ExprType, UdfRegistry};
 use crate::storage::Storage;
+use redb::ReadableDatabase;
 
 /// 結果列のメタデータ（1 列・`bigint`）。実行と Describe が共有する唯一の写像。
 pub(crate) fn columns(f: &ValidatedSequenceFunction) -> Vec<ColumnMeta> {
@@ -274,8 +275,10 @@ pub(crate) fn execute_autocommit(
             value,
             is_called,
         } => {
-            let Some((value, is_called)) =
-                setval_args(session, value, is_called, || storage.require_sequence(name))?
+            let Some((value, is_called)) = setval_args(session, value, is_called, || {
+                let read_txn = storage.db().begin_read()?;
+                crate::catalog::sequence::resolve_sequence_in_src(&read_txn, name).map(|_| ())
+            })?
             else {
                 return Ok(result_cell(f, Cell::Null));
             };
