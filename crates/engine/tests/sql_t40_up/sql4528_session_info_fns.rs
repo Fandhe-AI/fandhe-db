@@ -189,6 +189,8 @@ fn current_setting_matches_show_for_every_key_that_has_show() {
     assert_eq!(c.text("SELECT current_setting('client_encoding')"), "UTF8");
 }
 
+/// tracked: #3562
+/// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn unlisted_keys_and_other_forms_are_rejected_without_echoing_input() {
     let (core, _g) = new_core("sql4528-reject-read");
@@ -200,7 +202,6 @@ fn unlisted_keys_and_other_forms_are_rejected_without_echoing_input() {
     assert_eq!(code, "42704");
     assert!(!message.contains("no_such_key_xyz"), "{message}");
 
-    // rejection-pin: intentional: docs/design/system-catalog-tenant-boundary.md
     for (sql, code) in [
         ("SELECT current_setting('role')", "42704"),
         ("SELECT current_setting('session_authorization')", "42704"),
@@ -212,14 +213,12 @@ fn unlisted_keys_and_other_forms_are_rejected_without_echoing_input() {
     ] {
         assert_eq!(c.code(sql), code, "{sql}");
     }
-    // rejection-pin: tracked: #3562
     for sql in [
         "SELECT current_setting('server_version', true)",
         "SELECT current_setting(upper('server_version'))",
     ] {
         assert_eq!(c.code(sql), "0A000", "{sql}");
     }
-    // rejection-pin: intentional: docs/design/system-catalog-tenant-boundary.md
     for sql in [
         "SELECT * FROM pg_catalog.pg_settings",
         "SELECT * FROM information_schema.tables",
@@ -228,6 +227,7 @@ fn unlisted_keys_and_other_forms_are_rejected_without_echoing_input() {
     }
 }
 
+/// tracked: #3562
 #[test]
 fn set_config_changes_time_zone_and_follows_transaction_rollback() {
     let (core, _g) = new_core("sql4528-set");
@@ -282,7 +282,6 @@ fn set_config_changes_time_zone_and_follows_transaction_rollback() {
         c.code("SELECT set_config('TimeZone', 'Bad/Zone', false)"),
         "22023"
     );
-    // rejection-pin: tracked: #3562
     for sql in [
         "SELECT set_config('TimeZone', 'Asia/Tokyo', true)",
         "SELECT set_config('TimeZone', 'Asia/Tokyo', 'on')",
@@ -292,6 +291,7 @@ fn set_config_changes_time_zone_and_follows_transaction_rollback() {
     assert_eq!(c.time_zone(), "UTC");
 }
 
+/// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn set_config_rejections_keep_42601_and_leave_settings_unchanged() {
     let (core, _g) = new_core("sql4528-reject-set");
@@ -307,7 +307,6 @@ fn set_config_rejections_keep_42601_and_leave_settings_unchanged() {
     };
     let state = before(&mut c);
     // 変更できないキーは、値・`is_local` が不正でもキーの拒否（`42601`）が先に出る。
-    // rejection-pin: intentional: docs/design/system-catalog-tenant-boundary.md
     for sql in [
         "SELECT set_config('fandhe_db.tenant', 'tenant-b', false)",
         "SELECT set_config('role', 'bob', false)",
@@ -333,7 +332,6 @@ fn set_config_rejections_keep_42601_and_leave_settings_unchanged() {
         assert_eq!(c.code(sql), "42601", "{sql}");
     }
     // 専用形の外の位置は位置ごとの既存の SQLSTATE で拒否し、設定は変わらない。
-    // rejection-pin: intentional: docs/design/system-catalog-tenant-boundary.md
     let call = "set_config('TimeZone', 'Asia/Tokyo', false)";
     for (sql, code) in [
         (format!("INSERT INTO t (a) SELECT {call}"), "42601"),
@@ -357,6 +355,7 @@ fn set_config_rejections_keep_42601_and_leave_settings_unchanged() {
     assert_eq!(before(&mut c), state);
 }
 
+/// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn routine_bodies_cannot_apply_set_config_or_see_outer_values() {
     let (core, _g) = new_core("sql4528-routine");
@@ -366,12 +365,12 @@ fn routine_bodies_cannot_apply_set_config_or_see_outer_values() {
         "CREATE FUNCTION f_set() RETURNS text LANGUAGE plpgsql AS $$ \
          BEGIN PERFORM set_config('TimeZone', 'Asia/Tokyo', false); RETURN 'x'; END $$",
     );
-    // rejection-pin: intentional: docs/design/system-catalog-tenant-boundary.md
     assert_eq!(c.code("SELECT f_set()"), "42601");
     assert_eq!(c.time_zone(), "UTC");
 }
 
 /// 定義の文脈では 4 関数を受理しない（値が接続ごとに変わるため）。
+/// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn definition_contexts_reject_the_functions() {
     let (core, _g) = new_core("sql4528-definitions");
@@ -383,7 +382,6 @@ fn definition_contexts_reject_the_functions() {
         "current_setting('TimeZone')",
         "set_config('TimeZone', 'UTC', false)",
     ];
-    // rejection-pin: intentional: docs/design/system-catalog-tenant-boundary.md
     for call in calls {
         let is_set = call.starts_with("set_config");
         for (sql, code) in [

@@ -116,6 +116,9 @@ fn sqlstate_of(msgs: &[(u8, Vec<u8>)]) -> String {
 const TEXT_OID: i32 = 25;
 const INT4_OID: i32 = 23;
 
+/// 棚卸しの 1 形（SQL・列・行の値）。
+type Form = (&'static str, Vec<(&'static str, i32)>, Vec<String>);
+
 /// Parse → Describe(statement) → Bind → Execute → Sync。
 fn extended(stream: &mut TcpStream, sql: &str, params: &[Option<&str>]) -> Vec<(u8, Vec<u8>)> {
     send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
@@ -152,7 +155,7 @@ fn inventory_forms_work_in_simple_and_extended_query() {
     let (core, _g) = new_core();
     let mut s = connect(&core, "app_db");
     let version = "PostgreSQL 14.0 (fandhe-db)".to_string();
-    let forms: [(&str, Vec<(&str, i32)>, Vec<String>); 4] = [
+    let forms: [Form; 4] = [
         (
             "select pg_catalog.version()",
             vec![("version", TEXT_OID)],
@@ -273,6 +276,7 @@ fn failed_message_and_sync_section_revert_set_config_like_set() {
     assert_eq!(show_time_zone(&mut s), "UTC");
 }
 
+/// intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn rejections_are_identical_for_forbidden_and_unknown_keys() {
     let (core, _g) = new_core();
@@ -286,7 +290,6 @@ fn rejections_are_identical_for_forbidden_and_unknown_keys() {
     let a = error_body(simple(&mut s, "SELECT current_setting('fandhe_db.tenant')"));
     let b = error_body(simple(&mut s, "SELECT current_setting('no_such_key')"));
     assert_eq!(a, b);
-    // rejection-pin: intentional: docs/design/system-catalog-tenant-boundary.md
     let a = error_body(simple(
         &mut s,
         "SELECT set_config('fandhe_db.tenant', 'x', false)",
@@ -296,7 +299,6 @@ fn rejections_are_identical_for_forbidden_and_unknown_keys() {
         "SELECT set_config('no_such_key', 'x', false)",
     ));
     assert_eq!(a, b);
-    // rejection-pin: intentional: docs/design/system-catalog-tenant-boundary.md
     for (sql, code) in [
         ("SELECT set_config('role', 'bob', false)", "42601"),
         ("SELECT set_config($1, 'x', false)", "42601"),
