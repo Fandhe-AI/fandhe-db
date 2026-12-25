@@ -526,3 +526,72 @@ fn answers_do_not_depend_on_other_tenants() {
     ));
     assert_eq!(r, cells(&[&text("bobonly")]));
 }
+
+/// 距離順の検索でも、選択リストと `WHERE` の値はリテラルで書いた形と一致する。
+#[test]
+fn vector_search_accepts_schema_functions() {
+    let (core, _g) = world("sql4530-search", false);
+    let mut s = session_for("alice");
+    for q in [
+        "CREATE TABLE d (id BIGINT PRIMARY KEY, ns TEXT, embedding VECTOR(3))",
+        "INSERT INTO d (id, ns, embedding) VALUES (1, 's0', '[1,0,0]'), \
+         (2, 'public', '[0,1,0]'), (3, 's0', '[0,0,1]')",
+    ] {
+        auto(&core, "alice", q);
+    }
+    run(&core, &mut s, "SET search_path TO s0, public");
+    let tail = "ORDER BY embedding <=> '[1,0,0]' LIMIT 3";
+    let got = run(
+        &core,
+        &mut s,
+        &format!("SELECT id, current_schema() FROM public.d WHERE ns = current_schema() {tail}"),
+    );
+    let want = run(
+        &core,
+        &mut s,
+        &format!("SELECT id, ns FROM public.d WHERE ns = 's0' {tail}"),
+    );
+    assert!(want.starts_with("rows [["), "{want}");
+    assert_eq!(got, want);
+}
+
+/// `USING PLAN`（値を先に解決する分岐）も、行と LLM の呼び出し回数がリテラルで書いた形と一致する。
+#[test]
+fn using_plan_accepts_schema_functions() {
+    use crate::sql3743_common as plan;
+    let w = plan::world("sql4530-using-plan");
+    let mut s = plan::operator("alice");
+    plan::auto(&w, "alice", &mut s, plan::CREATE);
+    for (path, op) in [("public", "a"), ("other", "b")] {
+        let sql = format!(
+            "INSERT INTO files (path, body) VALUES ('{path}', 'alpha') USING OPERATION_ID '{op}'"
+        );
+        plan::auto(&w, "alice", &mut s, &sql);
+    }
+    let mut ask = |sql: &str| {
+        let before = w.prompt_count();
+        let r = verdict(
+            &w.core
+                .execute_sql_in_session(&plan::ctx("alice"), &mut s, sql),
+        );
+        (r, w.prompt_count() - before)
+    };
+    let tail = "USING PLAN('find alpha') LIMIT 10";
+    let want = ask(&format!(
+        "SELECT path FROM files WHERE path = 'public' {tail}"
+    ));
+    let got = ask(&format!(
+        "SELECT path FROM files WHERE path = current_schema() {tail}"
+    ));
+    assert!(
+        want.0.starts_with("rows [[") && want.1 > 0,
+        "{}: {}",
+        want.0,
+        want.1
+    );
+    assert_eq!(got, want);
+    let selected = ask(&format!(
+        "SELECT current_schema() FROM files WHERE path = current_schema() {tail}"
+    ));
+    assert_eq!(selected, (cells(&[&text("public")]), want.1));
+}
