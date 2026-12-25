@@ -551,3 +551,194 @@ fn describe_agrees_with_execute() {
         }
     }
 }
+
+/// 別々の source の VECTOR 列を別項目で読むと、項目の順序に依らず各 source の値になる。
+#[test]
+fn each_item_reads_its_own_source_vector() {
+    let alice = ctx("alice");
+    let items = [
+        ("vector_dims(s.embedding) AS sd", Cell::SignedInteger(3)),
+        ("vector_dims(u.embedding) AS ud", Cell::SignedInteger(2)),
+        ("u.embedding <#> '[1,0]' AS uu", Cell::Float(-9.0)),
+        ("s.embedding <#> '[1,0,0]' AS ss", Cell::Float(-1.0)),
+    ];
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
+        let (core, _g) = new_core("sql4588-two-src");
+        seed(&core, &alice);
+        let list: Vec<&str> = order.iter().map(|&i| items[i].0).collect();
+        let sql = format!(
+            "UPDATE tn SET x = 0 FROM sv AS s, t AS u WHERE tn.k = s.k AND tn.k = u.k \
+             RETURNING tn.k, {}",
+            list.join(", ")
+        );
+        let got = returned(&core, &alice, &sql);
+        let first = &rows(&got)[0];
+        for (pos, &i) in order.iter().enumerate() {
+            assert_eq!(first[pos + 1], items[i].1, "{sql}");
+        }
+    }
+}
+
+/// `UPDATE FROM`・`DELETE USING` の距離演算子の右辺の `$1` は、Parse・Describe・Bind・Execute で
+/// リテラルと同じ結果になる。
+#[test]
+fn distance_operator_parameter_matches_literal() {
+    let alice = ctx("alice");
+    for (source, column, op, value) in [
+        ("sv", "embedding", "<=>", "[1,0,0]"),
+        ("sh", "h", "<#>", "[1,1,1]"),
+        ("si", "i", "<->", "[1,1,1]"),
+    ] {
+        for verb in ["update", "delete"] {
+            let (core, _g) = new_core("sql4588-param-lit");
+            seed(&core, &alice);
+            let item = format!("s.k AS k, s.{column} {op}");
+            let literal = returned(
+                &core,
+                &alice,
+                &dml(verb, "t", source, &format!("{item} '{value}'")),
+            );
+
+            let (core, _g) = new_core("sql4588-param");
+            seed(&core, &alice);
+            let sql = dml(verb, "t", source, &format!("{item} $1"));
+            let mut session = SessionState::default();
+            assert!(session.bind_resolution_tenant("alice"));
+            let mut txn = core.new_session_transaction();
+            core.execute_sql_in_txn(&alice, &mut session, &mut txn, "BEGIN")
+                .expect("begin");
+            let prepared = core
+                .parse_sql_prepared_with_declared_in_txn(&session, &txn, &sql, &[])
+                .map(std::sync::Arc::new)
+                .expect("parse");
+            core.describe_prepared_in_txn(&session, &txn, &prepared)
+                .expect("describe statement");
+            let refreshed = core
+                .refresh_prepared_in_txn(&session, &txn, &prepared)
+                .expect("refresh");
+            let parsed = core
+                .bind_refreshed_in_txn(&session, &txn, &refreshed, &[Some(value.into())])
+                .expect("bind");
+            let meta = core
+                .describe_parsed_in_txn(&session, &txn, &parsed)
+                .expect("describe portal")
+                .expect("columns");
+            let outcome = core
+                .execute_prepared_in_txn(&alice, &mut session, &mut txn, &refreshed, &parsed)
+                .expect("execute");
+            let SqlOutcome::Returning(got) = outcome else {
+                panic!("{sql}: expected Returning");
+            };
+            assert_eq!(meta, got.result.columns, "{sql}");
+            assert_eq!(got.result.columns, literal.columns, "{sql}");
+            assert_eq!(rows(&got.result), rows(&literal), "{sql}");
+        }
+    }
+}
+
+/// `MERGE` の `RETURNING` の `$n` は Parse で `42601`。
+// intentional: docs/design/sql-returning.md
+#[test]
+fn merge_returning_parameter_is_rejected_at_parse() {
+    let alice = ctx("alice");
+    let (core, _g) = new_core("sql4588-param-merge");
+    seed(&core, &alice);
+    let sql = dml("merge", "t", "si", "s.i <-> $1");
+    let mut session = SessionState::default();
+    assert!(session.bind_resolution_tenant("alice"));
+    let txn = core.new_session_transaction();
+    let err = core
+        .parse_sql_prepared_with_declared_in_txn(&session, &txn, &sql, &[])
+        .map(|_| ())
+        .expect_err("parse");
+    assert_eq!(err.wire_code(), "42601", "{err}");
+}
+
+/// `$1` の項目があっても、同じ文の実リテラルは Describe で検証する。
+#[test]
+fn describe_still_validates_real_literals_beside_parameters() {
+    let alice = ctx("alice");
+    let (core, _g) = new_core("sql4588-param-mixed");
+    seed(&core, &alice);
+    let sql = dml(
+        "update",
+        "t",
+        "si",
+        "s.i <-> $1 AS a, s.i <-> '[1,x,1]' AS b",
+    );
+    let mut session = SessionState::default();
+    assert!(session.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&alice, &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_txn(&session, &txn, &sql, &[])
+        .map(std::sync::Arc::new)
+        .expect("parse");
+    let err = core
+        .describe_prepared_in_txn(&session, &txn, &prepared)
+        .expect_err("describe");
+    assert_eq!(err.wire_code(), "22P02", "{err}");
+}
+
+/// 対象表の VECTOR 列の距離演算子は、値が `SELECT` と一致する。
+#[test]
+fn target_vector_distance_matches_select() {
+    let alice = ctx("alice");
+    let distance = "embedding <=> '[1,0]'";
+    let (core, _g) = new_core("sql4588-tdist");
+    seed(&core, &alice);
+    let select = query(
+        &core,
+        &alice,
+        &format!("SELECT k, {distance} FROM t ORDER BY {distance} LIMIT 100"),
+    );
+    let got = returned(
+        &core,
+        &alice,
+        &dml("update", "t", "sv", &format!("t.k AS k, t.{distance}")),
+    );
+    assert_eq!(got.columns, select.columns);
+    assert_eq!(rows(&got), rows(&select));
+}
+
+/// 対象表の BIT 列の `<~>`・`<%>` は、NULL の行を含めて値が `SELECT` と一致する。
+#[test]
+fn target_bit_operators_match_select() {
+    let alice = ctx("alice");
+    for op in ["<~>", "<%>"] {
+        let expr = format!("b {op} '10101010101'");
+        let (core, _g) = new_core("sql4588-tbit");
+        seed(&core, &alice);
+        let select = query(
+            &core,
+            &alice,
+            &format!("SELECT k, {expr} FROM sb ORDER BY id LIMIT 100"),
+        );
+        for verb in VERBS {
+            let (core, _g) = new_core("sql4588-tbit-dml");
+            seed(&core, &alice);
+            let sql = dml(verb, "sb", "tn", &format!("sb.k AS k, sb.{expr}"));
+            let got = returned(&core, &alice, &sql);
+            assert_eq!(got.columns, select.columns, "{sql}");
+            assert_eq!(rows(&got), rows(&select), "{sql}");
+        }
+    }
+}
+
+/// BIT の連結は構文段で `42601`。行は変えない。
+// intentional: docs/design/sql-returning.md
+#[test]
+fn bit_concatenation_is_a_syntax_error() {
+    let alice = ctx("alice");
+    for verb in VERBS {
+        let (core, _g) = new_core("sql4588-concat");
+        seed(&core, &alice);
+        let before = query(&core, &alice, "SELECT k, x FROM t ORDER BY id LIMIT 100");
+        let sql = dml(verb, "t", "sb", "s.b || B'1'");
+        let err = run(&core, &alice, &sql).expect_err(&sql);
+        assert_eq!(err.wire_code(), "42601", "{sql}: {err}");
+        let after = query(&core, &alice, "SELECT k, x FROM t ORDER BY id LIMIT 100");
+        assert_eq!(before, after, "{sql}");
+    }
+}
