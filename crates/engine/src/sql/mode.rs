@@ -234,6 +234,12 @@ pub struct SessionState {
     /// `current_database()` の値（Issue #4528）。認証層が認証成功後に 1 回だけ束縛する表示専用の値で、
     /// テナントの決定には使わない。`None` は固定値。
     database: Option<Box<str>>,
+    /// 汎用の `SET` で変えた設定（Issue #4529）。`None` はすべて既定値。`Box` は `TxnState` の
+    /// enum 内サイズ差を抑えるため。
+    general: Option<Box<crate::sql::session_settings::GeneralSettings>>,
+    /// 起動パラメータの `application_name`（正規化済み。Issue #4529）。`SET` していない間の値で、
+    /// `RESET`・`RESET ALL`・`DISCARD ALL` の戻り先。表示専用で、どの判定にも使わない。
+    startup_application_name: Option<Box<str>>,
     /// `row_security = off` か（RLS-13。既定は `false` = on）。`#[derive(Default)]` で既定が on に
     /// なるよう、否定形で持つ。利用者ポリシーの適用可否だけに作用し、テナント境界には作用しない
     /// （判定は [`crate::sql::policy_applicability::decide`]）。ROLLBACK／abort の巻き戻しで取り消される。
@@ -320,6 +326,8 @@ impl SessionState {
             session_user,
             resolution_tenant,
             database,
+            general,
+            startup_application_name,
             row_security_off,
             row_security_reset_off,
             statement_timeout_ms,
@@ -351,6 +359,8 @@ impl SessionState {
             session_user: session_user.clone(),
             resolution_tenant: resolution_tenant.clone(),
             database: database.clone(),
+            general: general.clone(),
+            startup_application_name: startup_application_name.clone(),
             row_security_off: *row_security_off,
             row_security_reset_off: *row_security_reset_off,
             statement_timeout_ms: *statement_timeout_ms,
@@ -388,6 +398,8 @@ impl SessionState {
             session_user: _,
             resolution_tenant: _,
             database: _,
+            general,
+            startup_application_name: _,
             row_security_off,
             row_security_reset_off: _,
             statement_timeout_ms,
@@ -408,6 +420,7 @@ impl SessionState {
         self.time_zone = time_zone.clone();
         self.search_path = search_path.clone();
         self.search_path_epoch = *search_path_epoch;
+        self.general = general.clone();
         self.row_security_off = *row_security_off;
         self.statement_timeout_ms = *statement_timeout_ms;
         self.hnsw_ef_search = *hnsw_ef_search;
@@ -442,6 +455,8 @@ impl SessionState {
             session_user: _,
             resolution_tenant: _,
             database: _,
+            general,
+            startup_application_name: _,
             row_security_off,
             row_security_reset_off,
             statement_timeout_ms,
@@ -459,6 +474,7 @@ impl SessionState {
             copy_target_pin: _,
         } = self;
         *search_mode = None;
+        *general = None;
         *time_zone = time_zone_reset.clone();
         *row_security_off = *row_security_reset_off;
         *statement_timeout_ms = *statement_timeout_reset_ms;
@@ -494,6 +510,8 @@ impl SessionState {
             session_user,
             resolution_tenant,
             database,
+            general,
+            startup_application_name,
             row_security_off,
             row_security_reset_off,
             statement_timeout_ms,
@@ -528,6 +546,8 @@ impl SessionState {
             session_user: session_user.clone(),
             resolution_tenant: resolution_tenant.clone(),
             database: database.clone(),
+            general: general.clone(),
+            startup_application_name: startup_application_name.clone(),
             row_security_off: *row_security_off,
             row_security_reset_off: *row_security_reset_off,
             statement_timeout_ms: *statement_timeout_ms,
@@ -551,6 +571,48 @@ impl SessionState {
         }
         next.temp_tables.clear_all();
         Ok(next)
+    }
+
+    /// 汎用の `SET`・`RESET`・`set_config` の適用（`None` は既定値）。失敗時は何も変えない。
+    pub(crate) fn apply_general_setting(
+        &mut self,
+        key: crate::sql::session_settings::SettingKey,
+        value: Option<&str>,
+    ) -> Result<(), SqlSurfaceError> {
+        let mut next = self.general_settings();
+        next.apply(key, value)?;
+        self.general = (next != Default::default()).then(|| Box::new(next));
+        Ok(())
+    }
+
+    /// 汎用の設定の現在値。
+    pub(crate) fn general_settings(&self) -> crate::sql::session_settings::GeneralSettings {
+        self.general.as_deref().cloned().unwrap_or_default()
+    }
+
+    /// 起動パラメータの `application_name` を束縛する。認証層が認証成功後に 1 回だけ呼ぶ契約。
+    ///
+    /// 値は未検証の入力で、`SET application_name` と同じ正規化（切り詰め・`\xNN`）を通す。拒否はしない。
+    pub fn apply_startup_application_name(&mut self, value: &str) {
+        self.startup_application_name =
+            Some(crate::sql::session_settings::clean_application_name(value).into_boxed_str());
+    }
+
+    /// `application_name` の現在値（`SET` の値、無ければ起動パラメータの値、どちらも無ければ空）。
+    pub(crate) fn application_name(&self) -> &str {
+        self.general
+            .as_deref()
+            .and_then(|g| g.application_name())
+            .or(self.startup_application_name.as_deref())
+            .unwrap_or("")
+    }
+
+    /// `client_min_messages` の現在値（通知の区間を張る側が使う）。
+    pub fn client_min_messages(&self) -> crate::notice::MinMessages {
+        self.general
+            .as_deref()
+            .map(|g| g.client_min_messages)
+            .unwrap_or_default()
     }
 
     /// 検証済みの `COPY` 宛先を次の `COPY` 開始のために置く（Issue #3197。engine 内部用）。
@@ -1352,6 +1414,12 @@ mod tests {
         s.apply_startup_time_zone(SessionTimeZone::parse_setting("Asia/Tokyo").unwrap());
         s.apply_startup_row_security(false);
         s.apply_default_statement_timeout(std::time::Duration::from_millis(900));
+        s.apply_startup_application_name("boot");
+        s.apply_general_setting(
+            crate::sql::session_settings::SettingKey::ApplicationName,
+            Some("app"),
+        )
+        .unwrap();
         s.set_current_role_id(9);
         s.set_search_mode(SearchMode::Precision);
         s.set_time_zone(SessionTimeZone::utc());
@@ -1372,6 +1440,7 @@ mod tests {
         assert_eq!(next.time_zone().display(), "Asia/Tokyo");
         assert!(!next.row_security());
         assert_eq!(next.statement_timeout().as_millis(), 900);
+        assert_eq!(next.application_name(), "boot");
         assert_eq!(next.hnsw_ef_search(), None);
         assert_eq!(next.default_access_mode(), None);
         assert!(next.search_path_epoch() > epoch, "世代は進む（戻さない）");
@@ -1450,6 +1519,11 @@ mod tests {
         s.hnsw_iterative_scan_local_restore = Some(Some(crate::hnsw::HnswIterativeScan::Off));
         s.hnsw_max_scan_tuples_local_restore = Some(Some(6));
         s.set_current_role_id(9);
+        s.apply_general_setting(
+            crate::sql::session_settings::SettingKey::ApplicationName,
+            Some("app"),
+        )
+        .unwrap();
         s.apply_transaction_defaults(
             Some(crate::sql::transaction::TxnAccessMode::ReadOnly),
             Some(crate::sql::transaction::RequestedIsolationLevel::Serializable),
@@ -1473,6 +1547,8 @@ mod tests {
             session_user: _,
             resolution_tenant: _,
             database: _,
+            general,
+            startup_application_name: _,
             row_security_off,
             row_security_reset_off: _,
             statement_timeout_ms,
@@ -1497,6 +1573,7 @@ mod tests {
         }
         restored!(
             search_mode,
+            general,
             row_security_off,
             statement_timeout_ms,
             hnsw_ef_search,

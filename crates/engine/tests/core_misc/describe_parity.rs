@@ -70,6 +70,7 @@ fn assert_describe_matches_execute(core: &EngineCore, ctx: &PolicyContext, sql: 
         | SqlOutcome::SetStatementTimeout { .. }
         | SqlOutcome::SetHnswEfSearch { .. }
         | SqlOutcome::SetHnswScanSetting { .. }
+        | SqlOutcome::SetSetting { .. }
         | SqlOutcome::Show(_)
         | SqlOutcome::CreateFunction { .. }
         | SqlOutcome::DropFunction(_)

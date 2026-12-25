@@ -360,6 +360,12 @@ pub enum SqlOutcome {
     SetHnswScanSetting {
         reset: bool,
     },
+    /// 汎用の `SET`／`RESET`（`application_name` 等。Issue #4529）の成功応答（タグは `SET`・`RESET`）。
+    ///
+    /// **破壊的変更（BREAKING CHANGE）**: variant を追加した。
+    SetSetting {
+        reset: bool,
+    },
     /// `SHOW timezone`／`SHOW TIME ZONE` の応答（列名 `TimeZone`・text の 1 行。CommandComplete
     /// タグは PG と同じ `SHOW`。TABLE-33・Issue #1575）。行の形は通常の検索 SELECT と同じで、
     /// タグだけが異なるため `Query` とは別 variant にしている。

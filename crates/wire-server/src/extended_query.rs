@@ -3281,7 +3281,7 @@ fn execute_portal<'e, S: WireStream>(
         // PL/pgSQL の通知（Issue #2227・SQL-70）を実行区間だけ溜め、応答の前に書く。通知の書き出し失敗は
         // 無視する（壊れたストリームなら直後の応答の書き込みが失敗し、そちらが commit 後の失敗として
         // `PostCommit` へ包まれる）。
-        let notices = engine::notice::StatementNotices::enter();
+        let notices = engine::notice::StatementNotices::enter_with(session.client_min_messages());
         // 古い記録を捨ててから実行し、この Execute が動かした個体を実行直後に取る（応答を届けられないときに閉じる）。
         let _ = txn.take_cursor_motion();
         // Issue #3551: Bind 時に解決した準備済み文を持つ portal は、Tx の表・索引の見え方の版を照合して実行する
