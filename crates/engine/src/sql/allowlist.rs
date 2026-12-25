@@ -3359,6 +3359,10 @@ pub struct ValidatedStatement {
     /// （`--max-result-rows`）由来の暗黙上限へ差し替える。検証経路（構文段）だけが立てる
     /// （`pub(crate)`。外部の構築子では立てられず、NoSQL 表層・`USING PLAN` も常に `false`）。
     pub(crate) limit_implicit: bool,
+    /// 文のトークンに `current_schema(`・`current_schemas(` の呼び出しがあるか。`USING PLAN` の実行が、
+    /// 値を先に解決するかを決めるために読む（`core/schema_fn_scope.rs`）。構文段だけが立て、
+    /// 外部の構築子で作った値は `false`（2 関数は束縛が `0A000` で閉じる）。
+    pub(crate) calls_schema_fn: bool,
 }
 
 impl ValidatedStatement {
@@ -3388,6 +3392,7 @@ impl ValidatedStatement {
             distance_descending: false,
             distance_kind: lexer::DistanceKind::Cosine,
             limit_implicit: false,
+            calls_schema_fn: false,
         }
     }
 
@@ -20023,7 +20028,7 @@ pub(crate) fn classify_view_body_opts(
     })
 }
 
-/// 本文のトークン列が `current_schema(`・`current_schemas(` の呼び出しを含むか。
+/// トークン列（定義の本文または文全体）が `current_schema(`・`current_schemas(` の呼び出しを含むか。
 fn body_calls_schema_fn(tokens: &[Token]) -> bool {
     tokens.windows(2).any(|w| {
         let name = match w.first() {
@@ -33141,6 +33146,7 @@ fn validate_select_statement(
                 distance_descending: shape.distance_descending,
                 distance_kind: shape.distance_kind,
                 limit_implicit: shape.limit_implicit,
+                calls_schema_fn: body_calls_schema_fn(tokens),
             }))
         }
         // Issue #454: `ORDER BY`・`USING PLAN` のいずれも伴わない

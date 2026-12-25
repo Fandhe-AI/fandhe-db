@@ -2,7 +2,8 @@
 //! 設計記録 `docs/design/system-catalog-tenant-boundary.md`）。
 //!
 //! - 開くのは最上位の読み取り文の入口だけ。共有の実行本体の中では開かない（定義・書き込みの文脈を閉じたままにする）
-//! - 値は、束縛が 2 関数に当たった文だけが解決し、同じ文を 1 回だけやり直す
+//! - 値は、束縛が 2 関数に当たった文だけが解決し、同じ文を 1 回だけやり直す（`USING PLAN` は
+//!   構文上 2 関数を含む文だけが、束縛の前に解決する）
 //! - 値は自テナントのキーの点照会と USAGE 判定から作る
 
 use super::EngineCore;
@@ -29,9 +30,31 @@ pub(super) fn opens_schema_fn(stmt: &Statement) -> bool {
     }
 }
 
-/// `USING PLAN` は束縛の前後に LLM 呼び出しを持つため、やり直さず先に値を解決する。
-fn needs_eager_values(stmt: &Statement) -> bool {
-    matches!(stmt, Statement::Select(v) if v.using_plan().is_some())
+/// 値を解決する時期。
+#[derive(Debug, PartialEq, Eq)]
+enum Resolution {
+    /// スコープを張らず 1 回だけ実行する（2 関数は束縛が拒否する）。
+    None,
+    /// 束縛が 2 関数に当たってから解決してやり直す。
+    OnDemand,
+    /// 束縛の前に解決する。
+    Eager,
+}
+
+/// `USING PLAN` は束縛の前後に LLM 呼び出しを持つためやり直せない。構文上 2 関数を含む文だけ
+/// 先に解決し、含まない文は SCHEMA を照会しない。
+fn resolution(stmt: &Statement) -> Resolution {
+    match stmt {
+        Statement::Select(v) if v.using_plan().is_some() => {
+            if v.calls_schema_fn {
+                Resolution::Eager
+            } else {
+                Resolution::None
+            }
+        }
+        _ if opens_schema_fn(stmt) => Resolution::OnDemand,
+        _ => Resolution::None,
+    }
 }
 
 /// クライアント向け Describe の型の公告（値は使わないためカタログを引かない）。開かない文は `None`。
@@ -78,13 +101,14 @@ impl EngineCore {
         stmt: &Statement,
         mut run: impl FnMut(&mut SessionState) -> Result<T, SqlSurfaceError>,
     ) -> Result<T, SqlSurfaceError> {
-        if !opens_schema_fn(stmt) {
-            return run(session);
-        }
-        if needs_eager_values(stmt) {
-            let values = self.schema_fn_values(ctx, session, writer)?;
-            let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));
-            return run(session);
+        match resolution(stmt) {
+            Resolution::None => return run(session),
+            Resolution::Eager => {
+                let values = self.schema_fn_values(ctx, session, writer)?;
+                let _scope = SchemaFnScope::enter(SchemaFnMode::Values(values));
+                return run(session);
+            }
+            Resolution::OnDemand => {}
         }
         // 認可と同じ時点で読むため、固定したスナップショットはやり直しまで残す。
         let _retain = super::autocommit_read_point::RetainPinScope::enter();
@@ -109,5 +133,44 @@ impl EngineCore {
         self.run_with_schema_fn(ctx, session, None, stmt, |s| {
             self.execute_validated_in_session(ctx, s, stmt.clone())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::allowlist::validate_sql;
+
+    /// 表の実在だけを答える（値の解決の時期は構文の形で決まる）。
+    struct AnyTable;
+
+    impl crate::sql::allowlist::TableLookup for AnyTable {
+        fn table_exists(&self, _: &str) -> Result<bool, SqlSurfaceError> {
+            Ok(true)
+        }
+    }
+
+    fn of(sql: &str) -> Resolution {
+        resolution(&validate_sql(sql, &AnyTable).expect("validate"))
+    }
+
+    /// `USING PLAN` の文は、2 関数を含むときだけ先に解決する（含まない文は照会しない）。
+    #[test]
+    fn using_plan_resolves_only_when_the_statement_calls_the_functions() {
+        let tail = "USING PLAN('find alpha') LIMIT 10";
+        for sql in [
+            format!("SELECT path FROM files {tail}"),
+            format!("SELECT path FROM files WHERE path = 'current_schema()' {tail}"),
+        ] {
+            assert_eq!(of(&sql), Resolution::None, "{sql}");
+        }
+        for sql in [
+            format!("SELECT current_schema() FROM files {tail}"),
+            format!("SELECT path FROM files WHERE path = current_schema() {tail}"),
+            format!("SELECT path FROM files WHERE path = ANY (current_schemas(false)) {tail}"),
+        ] {
+            assert_eq!(of(&sql), Resolution::Eager, "{sql}");
+        }
+        assert_eq!(of("SELECT path FROM files LIMIT 1"), Resolution::OnDemand);
     }
 }
