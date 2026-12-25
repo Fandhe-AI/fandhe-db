@@ -16466,8 +16466,21 @@ impl<'a> Parser<'a> {
         &mut self,
     ) -> Result<crate::sql::dml_from_returning::DmlFromReturningItem, SqlSurfaceError> {
         use crate::sql::dml_from_returning::DmlFromReturningItem;
+        if matches!(
+            self.peek(),
+            Some(Token::QualifiedIdent { .. } | Token::Ident(_))
+        ) && matches!(
+            self.tokens.get(self.pos.saturating_add(1)),
+            Some(Token::DistanceOp(_))
+        ) {
+            return self.parse_dml_from_returning_distance_item();
+        }
         let prev = self.dml_from_set_refs.replace(Vec::new());
+        // bit 列の距離演算子は投影項目と同じく受理する（エラー時も元へ戻す）。
+        let prev_bit = self.bit_distance_expr_allowed;
+        self.bit_distance_expr_allowed = !self.in_check_body;
         let parsed = self.parse_projection_infix(0);
+        self.bit_distance_expr_allowed = prev_bit;
         let refs = std::mem::replace(&mut self.dml_from_set_refs, prev).unwrap_or_default();
         let expr = parsed?;
         let alias = if self.peek_ident_matches("AS") {
@@ -16499,6 +16512,42 @@ impl<'a> Parser<'a> {
             return Err(err);
         }
         Ok(DmlFromReturningItem::Expr { item, refs })
+    }
+
+    /// `RETURNING` の距離項目 `<列> <距離演算子> <文字列リテラル> [AS <別名>]`。文法は
+    /// [`Self::parse_projection_distance_item`] と同じで、逆向き・入れ子・算術との合成は `42601`。
+    /// 呼び出し元が先頭 2 トークン（列・距離演算子）を確認済み。
+    fn parse_dml_from_returning_distance_item(
+        &mut self,
+    ) -> Result<crate::sql::dml_from_returning::DmlFromReturningItem, SqlSurfaceError> {
+        let colref = self.parse_join_colref_as(super::colref_sink::Role::Value)?;
+        let kind = match self.peek() {
+            Some(Token::DistanceOp(kind)) => *kind,
+            _ => return Err(SqlSurfaceError::unsupported("expected a distance operator")),
+        };
+        self.advance();
+        let literal = self.expect_string_literal()?;
+        self.consume_expr_node()?;
+        let prev = self.dml_from_set_refs.replace(Vec::new());
+        let placeholder = self.push_dml_from_set_ref(colref);
+        let refs = std::mem::replace(&mut self.dml_from_set_refs, prev).unwrap_or_default();
+        let alias = if self.peek_ident_matches("AS") {
+            self.advance();
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        Ok(crate::sql::dml_from_returning::DmlFromReturningItem::Expr {
+            item: SelectItem::Expr {
+                expr: Expr::VectorDistance {
+                    kind,
+                    lhs: Box::new(placeholder?),
+                    rhs: Box::new(Expr::String(literal)),
+                },
+                alias,
+            },
+            refs,
+        })
     }
 
     /// 文末専用句 `PARTITIONED [CHUNK <n>]`（Issue #1129・SQL-19）の構造パース。
