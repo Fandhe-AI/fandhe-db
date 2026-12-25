@@ -1101,3 +1101,96 @@ fn wire_codes_are_five_characters() {
         .expect_err("unknown column");
     assert_eq!(e.wire_code().len(), 5);
 }
+
+/// CTE→CTE の導出層（JOIN の入力）とデータ変更 CTE の主クエリも、層で重複排除する。
+#[test]
+fn cte_chain_and_data_modifying_main_distinct_on() {
+    use engine::sql::mode::SessionState;
+    let (core, _g) = build("sql25-don-ctx-chain", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        let asc = oracle(&visible(&ROWS, tenant, ap));
+        let ids = visible_ids(&ROWS, tenant, ap);
+        let sql = "WITH p AS (SELECT grp, id, owner FROM dv), \
+                   c AS (SELECT DISTINCT ON (grp) grp, id, owner FROM p ORDER BY grp, id, owner) \
+                   SELECT c.grp, c.id, c.owner FROM c JOIN dw ON c.id = dw.id";
+        let want: Vec<Rep> = asc
+            .iter()
+            .flat_map(|x| ids.iter().filter(|i| **i == x.1).map(move |_| x.clone()))
+            .collect();
+        assert_eq!(
+            sorted(run(&core, ctx, sql)),
+            sorted(want),
+            "{tenant} {ap} {sql}"
+        );
+    });
+    let ctx = ctx_for("tenant-a", true);
+    let sql = "WITH d AS (DELETE FROM dv WHERE id > 0 RETURNING grp, id) \
+               SELECT DISTINCT ON (grp) grp, id FROM d ORDER BY grp, id DESC \
+               USING OPERATION_ID 'op-don-dm'";
+    let mut session = SessionState::default();
+    let got = core
+        .execute_sql_in_session(&ctx, &mut session, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let engine::sql::SqlOutcome::Query(result) = got else {
+        panic!("query result expected");
+    };
+    let groups: Vec<Cell> = result.rows.iter().map(|r| r.cells[0].clone()).collect();
+    let text = |s: &str| Cell::Text(s.to_string());
+    // 削除できるのは自テナントの行だけ（grp は k・m・q・NULL）。
+    assert_eq!(groups, vec![text("k"), text("m"), text("q"), Cell::Null]);
+}
+
+/// `INTERVAL` の ON キーは、層を通る文脈でも `0A000`。
+#[test]
+fn interval_on_key_is_rejected_through_every_layer() {
+    let path = unique_db_path("sql25-don-ctx-interval");
+    let _g = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    storage
+        .create_table(&schema("dv", "owner"))
+        .expect("create dv");
+    storage
+        .create_table(&TableSchema::new(
+            "iv",
+            vec![ColumnDef::new("d", ColumnType::Interval, true)],
+        ))
+        .expect("create iv");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let ctx = ctx_for("tenant-a", true);
+    for sql in [
+        "WITH c AS (SELECT d FROM iv ORDER BY d LIMIT 5) SELECT DISTINCT ON (d) d FROM c",
+        "WITH p AS (SELECT d, id FROM iv), c AS (SELECT DISTINCT ON (d) d, id FROM p) \
+         SELECT c.d FROM c JOIN dv ON c.id = dv.id",
+        "SELECT x.d FROM dv, LATERAL (SELECT DISTINCT ON (d) d FROM iv WHERE iv.id <= dv.id) x",
+    ] {
+        assert_eq!(err_of(&core, &ctx, sql).0, "0A000", "{sql}");
+    }
+}
+
+/// LATERAL の内側の `DISTINCT ON` は、ビュー本文・EXPLAIN・ON 内の外側参照を拒否する。
+/// ON キーは投影に無くてよい。
+#[test]
+fn lateral_distinct_on_rejected_entries_and_unprojected_key() {
+    use engine::sql::mode::SessionState;
+    let (core, _g) = build("sql25-don-ctx-lateral-entries", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let lateral = "SELECT dw.id, d.grp FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv \
+                   WHERE dv.id <= dw.id ORDER BY grp, id) d";
+    for sql in [
+        format!("CREATE VIEW vl AS {lateral} LIMIT 10"),
+        format!("EXPLAIN {lateral}"),
+        "SELECT x.grp FROM dw, LATERAL (SELECT DISTINCT ON (dw.tag) grp FROM dv WHERE dv.id <= dw.id) x"
+            .to_string(),
+    ] {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        let err = core
+            .execute_sql_in_session(&ctx, &mut session, &sql)
+            .expect_err("must be rejected");
+        assert_eq!(err.wire_code(), "0A000", "{sql}");
+    }
+    let sql = "SELECT dw.id, x.grp FROM dw, LATERAL (SELECT DISTINCT ON (owner) grp FROM dv \
+               WHERE dv.id <= dw.id) x";
+    core.execute_sql(&ctx, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}

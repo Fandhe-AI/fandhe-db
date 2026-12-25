@@ -20162,8 +20162,15 @@ fn check_buffered_body_shape_with(
             }
             if let Some(inputs) = v.cte_inputs.as_deref() {
                 for slot in &inputs.slots {
-                    if let CteSlotSource::Scan(scan) = &slot.source {
-                        push_relation(out, &scan.table_name);
+                    match &slot.source {
+                        CteSlotSource::Scan(scan) => push_relation(out, &scan.table_name),
+                        // 外側参照を持つ LATERAL の `DISTINCT ON` は本文に持てない（固定 `0A000`）。
+                        CteSlotSource::Derived { layer, .. } if layer.distinct_on.is_some() => {
+                            return Err(distinct_on_not_here(
+                                "SELECT DISTINCT ON is not supported in this context",
+                            ));
+                        }
+                        CteSlotSource::Derived { .. } => {}
                     }
                 }
             }

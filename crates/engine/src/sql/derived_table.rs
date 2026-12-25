@@ -1000,7 +1000,7 @@ fn left_relation_columns(
 
 /// 左側の列を参照する LATERAL（`def` は外側参照を含む連言を取り除いた単一定義）を、基底と後処理の
 /// 2 つの合成 CTE と、外側の行ごとにかける相関述語へ組む（Issue #3322。設計記録 L1・L2・L5・L8）。
-/// 戻りは `(基底, 後処理, 実行情報)`。組めない形（集計・`DISTINCT`・窓・サブクエリ・
+/// 戻りは `(基底, 後処理, 実行情報)`。組めない形（集計・素の `DISTINCT`・窓・サブクエリ・
 /// `SELECT *`）は固定文言の理由を `Err` で返す（呼び出し側が外側の文の検証後に `0A000` へ写す）。
 #[allow(clippy::too_many_arguments)]
 fn plan_correlated_execution(
@@ -1014,7 +1014,7 @@ fn plan_correlated_execution(
     limits: NestingLimits,
 ) -> Result<(CteDef, CteDef, JoinLateral), String> {
     let shape_unsupported = || {
-        "aggregates, DISTINCT and window functions in a LATERAL subquery referencing outer columns are not supported yet"
+        "aggregates, plain DISTINCT and window functions in a LATERAL subquery referencing outer columns are not supported yet"
             .to_string()
     };
     if def.select_body().is_none()

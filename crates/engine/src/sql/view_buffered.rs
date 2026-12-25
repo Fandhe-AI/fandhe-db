@@ -886,7 +886,8 @@ fn bind_scan_plan(
         physical_order_keys: Vec::new(),
         embedded_scalar_subqueries: Vec::new(),
         with_ties: false,
-        distinct_on: None,
+        // 束縛段の `DISTINCT ON` の検査（`INTERVAL` キー等）を層でも通す。
+        distinct_on: rows.distinct_on,
     };
     let bound = super::parser::bind_scan(&scan, &schema, udfs)?;
     Ok(ScanPlan {
