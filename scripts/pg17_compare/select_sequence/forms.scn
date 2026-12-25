@@ -1,0 +1,33 @@
+# SELECT の採番の行に依存する式・枝・WHERE・ORDER BY・WITH TIES・行ロック句（Issue #4587）。
+Q CREATE TABLE t (a int)
+Q INSERT INTO t VALUES (3), (1), (2)
+Q CREATE SEQUENCE sq
+Q SELECT a + nextval('sq') FROM t
+Q SELECT a + nextval('sq') FROM t ORDER BY a DESC LIMIT 1 OFFSET 1
+Q SELECT nextval('sq') + a, nextval('sq') FROM t
+Q SELECT NULLIF(a, nextval('sq')) FROM t
+Q SELECT CASE WHEN a > 1 THEN nextval('sq') ELSE 0 END, a FROM t
+Q SELECT COALESCE(NULLIF(a, 1), nextval('sq')) FROM t
+Q SELECT CASE nextval('sq') WHEN 1 THEN 10 WHEN 2 THEN 20 END FROM t
+Q SELECT COALESCE(NULL, nextval('sq'))
+Q SELECT nextval('sq') WHERE nextval('sq') > 0
+Q SELECT 1 WHERE nextval('sq') > 0 LIMIT 0
+Q SELECT nextval('sq') AS n, a FROM t ORDER BY n DESC LIMIT 1
+Q SELECT nextval('sq'), a FROM t ORDER BY nextval('sq') DESC
+Q SELECT nextval('sq') % 2 AS n, a FROM t ORDER BY n, a DESC LIMIT 2
+Q SELECT nextval('sq'), a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES
+Q SELECT nextval('sq'), a FROM t ORDER BY a OFFSET 9 FETCH FIRST 1 ROWS WITH TIES
+Q SELECT nextval('sq') FROM t FOR UPDATE
+Q SELECT currval('sq')
+Q SELECT setval('sq', 50)
+Q SELECT setval('sq', NULL)
+Q SELECT setval('sq', 5, NULL)
+Q SELECT currval('sq')
+Q SELECT setval('sq', 1 + 4)
+Q SELECT nextval('sq')
+Q SELECT setval('sq', 9007199254740993 + 1)
+Q SELECT nextval('sq')
+Q SELECT setval('sq', 1 / 0)
+Q SELECT setval('sq', 2147483647 + 1)
+Q SELECT setval('nope', NULL)
+Q SELECT setval('sq', 50, 1)
