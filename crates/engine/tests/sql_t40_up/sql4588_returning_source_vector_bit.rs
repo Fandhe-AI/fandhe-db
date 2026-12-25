@@ -611,8 +611,10 @@ fn distance_operator_parameter_matches_literal() {
                 .parse_sql_prepared_with_declared_in_txn(&session, &txn, &sql, &[])
                 .map(std::sync::Arc::new)
                 .expect("parse");
-            core.describe_prepared_in_txn(&session, &txn, &prepared)
-                .expect("describe statement");
+            let statement_meta = core
+                .describe_prepared_in_txn(&session, &txn, &prepared)
+                .expect("describe statement")
+                .expect("columns");
             let refreshed = core
                 .refresh_prepared_in_txn(&session, &txn, &prepared)
                 .expect("refresh");
@@ -629,6 +631,7 @@ fn distance_operator_parameter_matches_literal() {
             let SqlOutcome::Returning(got) = outcome else {
                 panic!("{sql}: expected Returning");
             };
+            assert_eq!(statement_meta, got.result.columns, "{sql}");
             assert_eq!(meta, got.result.columns, "{sql}");
             assert_eq!(got.result.columns, literal.columns, "{sql}");
             assert_eq!(rows(&got.result), rows(&literal), "{sql}");
