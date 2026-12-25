@@ -66,7 +66,8 @@ impl EngineCore {
         }
     }
 
-    /// 読み取り腕が使うスナップショット。文単位で固定されたものがあれば 1 回だけ取り出し、無ければ新しく開く。
+    /// 読み取り腕が使うスナップショット。文単位で固定されたものがあれば返し、無ければ新しく開く。
+    /// 固定は 1 回の呼び出しで取り出す。[`RetainPinScope`] の区間内では取り出さず共有する。
     pub(super) fn statement_read_txn(&self) -> Result<Rc<redb::ReadTransaction>, SqlSurfaceError> {
         let key = self.pin_key();
         let pinned = PINNED.with(|p| {
@@ -168,8 +169,9 @@ impl Drop for RetainPinScope {
     }
 }
 
-/// 文の実行区間だけスナップショットを現スレッドへ固定する RAII。固定は最初の読み取り腕が 1 回だけ取り出し、
-/// 取り出されなかった分は drop で破棄する（トリガ・UDF などが再入して実行する別の文には効かせない）。
+/// 文の実行区間だけスナップショットを現スレッドへ固定する RAII。固定は最初の読み取り腕が 1 回だけ取り出す。
+/// ただし [`RetainPinScope`] の区間（`current_schema` 系を開く読み取り文で `USING PLAN` 以外）では共有する。
+/// 残った固定は drop で破棄する。
 pub(super) struct PinnedReadScope {
     prev: Option<(usize, Rc<redb::ReadTransaction>)>,
     armed: bool,

@@ -170,6 +170,70 @@ fn join_conditions_accept_schema_functions() {
     }
 }
 
+/// JOIN の条件の添字は数値リテラルだけを受理する。列名を含む式は、左辺の表へ押し下げて解決せず拒否する。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn join_subscript_accepts_only_numeric_literals() {
+    let (core, _g) = world("sql4530-join-subscript", false);
+    let mut s = session_for("alice");
+    for q in [
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, ns TEXT, i BIGINT)",
+        "INSERT INTO a (id, ns, i) VALUES (1, 'public', 2)",
+        "CREATE TABLE b (id BIGINT PRIMARY KEY, i BIGINT, k BIGINT)",
+        "INSERT INTO b (id, i, k) VALUES (1, 1, 1)",
+    ] {
+        auto(&core, "alice", q);
+    }
+    let from = "SELECT a.id FROM public.a a JOIN public.b b ON a.id = b.id";
+    let shape = "42601|unsupported SQL syntax: unsupported JOIN WHERE predicate shape";
+    // 曖昧な列・左辺だけの列・右辺だけの列・定数式・数値リテラル以外の定数。
+    for index in ["i", "id", "k", "1 + 0", "1::int", "'1'", "NULL"] {
+        for tail in ["WHERE", "AND"] {
+            let sql = format!("{from} {tail} a.ns = (current_schemas(false))[{index}]");
+            assert_eq!(run(&core, &mut s, &sql), shape, "{sql}");
+        }
+    }
+    // 修飾名は式の構文解析の段で閉じる。
+    for index in ["a.i", "b.i"] {
+        let sql = format!("{from} WHERE a.ns = (current_schemas(false))[{index}]");
+        let r = run(&core, &mut s, &sql);
+        assert!(r.starts_with("42601|"), "{sql}: {r}");
+    }
+    for (index, want) in [("1", ids(&[1])), ("9", ids(&[]))] {
+        let sql = format!("{from} WHERE a.ns = (current_schemas(false))[{index}]");
+        assert_eq!(run(&core, &mut s, &sql), want, "{sql}");
+    }
+}
+
+/// `DECLARE` の問い合わせは開かない。CTE の本体と派生表の中の 2 関数はビュー本文の文法で閉じる。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn cursor_cte_body_and_derived_table_stay_closed() {
+    let (core, _g) = world("sql4530-inner", false);
+    let mut s = session_for("alice");
+    for sql in [
+        "WITH c AS (SELECT id FROM n WHERE ns = current_schema()) SELECT id FROM c",
+        "WITH c AS (SELECT current_schema() AS s FROM n) SELECT s FROM c",
+        "SELECT id FROM (SELECT id FROM n WHERE ns = current_schema()) x",
+        "SELECT s FROM (SELECT current_schema() AS s FROM n) x",
+    ] {
+        let r = run(&core, &mut s, sql);
+        assert!(r.starts_with("42601|"), "{sql}: {r}");
+    }
+    let declare = "DECLARE cu CURSOR FOR SELECT current_schema() FROM n";
+    for extended in [false, true] {
+        let mut t = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut t, "BEGIN");
+        let r = if extended {
+            verdict(&wire_ext(&core, "alice", &mut s, &mut t, declare))
+        } else {
+            verdict(&tx_as(&core, "alice", &mut s, &mut t, declare))
+        };
+        assert_eq!(r, FIXED, "extended={extended}");
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    }
+}
+
 /// USAGE を持たない SCHEMA は FROM なしの形と同じく値から飛ばす（未 commit の剥奪も反映する）。
 #[test]
 fn schemas_without_usage_are_skipped() {

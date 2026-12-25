@@ -226,3 +226,17 @@ fn autocommit_function_acl_is_checked_at_the_pin_and_latest() {
     assert_eq!(code!(point), Err("42501"));
     assert_eq!(code!(AutocommitReadPoint::empty()), Ok(()));
 }
+
+/// `current_schema` 系の束縛でやり直す 2 回目も、固定した点を読む。点の後に増えた行は見えない。
+#[test]
+fn autocommit_schema_fn_retry_reads_the_pinned_point() {
+    let f = fx("readpoint-schemafn");
+    f.admin_run("GRANT SELECT ON ca TO alice");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
+    let mut s = bound(f.alice, false);
+    let mut txn = f.core.new_session_transaction();
+    let stmt = prepare_read(&f, &s, &txn, "SELECT current_schema() FROM ca LIMIT 5");
+    let point = f.core.open_autocommit_read_point(&s, &txn).expect("point");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (2, '[1,2]', 2)");
+    assert_eq!(exec_rows(&f, &mut s, &mut txn, &stmt, point), 1);
+}

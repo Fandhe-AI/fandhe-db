@@ -4158,7 +4158,8 @@ pub(crate) enum JoinWherePredicate {
     /// 内側がこれ以外の葉になることはない（構文段が演算子反転・`negated` 反転で表す）。
     Not(Box<JoinWherePredicate>),
     /// `<colref> <op> current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))`
-    /// （`any` が真）。**`SELECT` の JOIN の WHERE／ON だけが生成する**。`rhs` は束縛時に定数になる式。
+    /// （`any` が真）。**`SELECT` の JOIN の WHERE／ON だけが生成する**。`rhs` は束縛時に定数になる式で、
+    /// 添字 `n` は数値リテラルに限る（列を含む式は受理しない）。
     /// `ALL` は空配列で NULL でも真になり strict の前提を壊すため受理しない。
     SchemaFn {
         column: ColumnRef,
@@ -25304,8 +25305,10 @@ fn parse_join_schema_fn_leaf(
     } else {
         matches!(
             &rhs,
-            Expr::Subscript { base, subscript: ArraySubscript::Index(_) }
-                if is_call(base, "current_schemas")
+            // 添字は数値リテラルだけ。葉は左辺の表へ押し下げるため、列名を含む式は
+            // もう一方の表や曖昧な列を黙って左辺の列として解決してしまう。
+            Expr::Subscript { base, subscript: ArraySubscript::Index(index) }
+                if is_call(base, "current_schemas") && matches!(**index, Expr::Number(_))
         )
     };
     if !shape_ok {

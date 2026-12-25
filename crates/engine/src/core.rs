@@ -15550,7 +15550,6 @@ impl EngineCore {
             }
             // カーソル文は txn の開いているカーソルから列を引く（従来の経路）。
             if matches!(prepared.dummy_parsed, ParsedSql::Cursor(_)) {
-                let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&prepared.dummy_parsed);
                 return self.describe_parsed_in_txn_unscrubbed(
                     session,
                     txn,
