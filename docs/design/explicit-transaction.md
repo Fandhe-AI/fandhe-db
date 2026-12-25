@@ -5606,7 +5606,7 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 
 - 受理: 空の SCHEMA を足しただけの Tx（`schema_added` のみ。表・型を作った後を含む）で、データ変更 CTE・`setval`/`lastval`・CTAS を、DDL 済みの Tx と同じ範囲で受理する。許可ゲート（`schema_added_allows`）と本体の腕が述語 `schema_added_write_form_allowed` を共有する。
 - 解決源: 簡易クエリの解析は `schema_added_path_src` で CTAS も共有 write txn から解決する（作成先・内側の未修飾名とも）。入口（`txn_ctas.rs`）は `require_creation_target_with` に writer を渡し、裸の名前で届いた作成先が新 SCHEMA になる形は固定文言の `0A000`（`public` へ黙って作らない）。作成先の生存・USAGE・CREATE は write txn 上で判定し直す。CTAS が同じ Tx の SCHEMA の配下に作ったら `schema_added_then_populated` を立てる。
-- 残す拒否: `current_schema()`・`current_schemas()` を使う定数 SELECT を主クエリ・内側に持つ形（#4037）、一時表の CTAS・データ変更 CTE、`schema_reshaped`・`guarded`・`removed` との組み合わせ（#3700・#3713・#3782）。
+- 残す拒否: `current_schema()`・`current_schemas()` を内側に持つ CTAS（データ変更 CTE の表を読む主クエリは #4530 で受理）、一時表の CTAS・データ変更 CTE、`schema_reshaped`・`guarded`・`removed` との組み合わせ（#3700・#3713・#3782）。
 - 拡張クエリ: 空の SCHEMA の間のデータ変更 CTE・`setval`・CTAS は簡易クエリと同じ結果（CTAS は #4033 で拡張クエリの解析も共有 write txn から名前を引くため、`search_path` の先頭が新 SCHEMA でも `public` へ作らず新 SCHEMA の配下へ作る。オラクルと一致を固定）。表・型を作った後の拡張クエリは #4033 の範囲。
 - テスト: `sql_t40_up/sql4036_{matrix,rewind,boundaries}.rs`（共通部品 `sql4036_common.rs`）。比較対象の世界（同じ DDL を autocommit で先に確定）との一致を、`search_path` の両順・3 種の作成の前後で固定し、COMMIT・ROLLBACK・`ROLLBACK TO` の後の状態と 3 テナントの越境なしを確かめる。
 - 対象外: 結合 DML は #4035、CTAS の拡張クエリ・ACL 主体の行列は #3934、`current_schema()` と表示名は #4037、表・型を作った後の拡張クエリは #4033。
@@ -5647,7 +5647,7 @@ SCHEMA の USAGE だけの `GRANT`／`REVOKE` を積んだ Tx の後続文（簡
 いずれも SQLSTATE は `0A000`。簡易クエリ・拡張クエリ（Parse／Bind／Execute）・`COPY` の入口で同じ固定文言を返し、名前・存在・件数を含まない。
 Tx は失敗状態になり、部分適用しない。
 例外: 修飾名は名前解決が先に失敗し、`0A000` にならない形がある（`qualified_names_after_cascade_and_rename_are_pinned` が固定）。`DROP SCHEMA s0 CASCADE` の後の `s0.t` は `42P01`、`ALTER SCHEMA s0 RENAME TO s9` の後の改名先 `s9.t` は `3F000`。改名前の名前 `s0.t` は `0A000` のまま。
-また、データ変更 CTE で `current_schema()` を FROM なしで使う形は構文解析が先に失敗し `42601` になる（`sql4036_boundaries` の `data_modifying_cte_with_schema_fn_main_is_rejected_without_side_effects` が固定）。
+また、データ変更 CTE で `current_schema()` を FROM なしで使う形は構文解析が先に失敗し `42601` になる（`sql4036_boundaries` の `data_modifying_cte_with_fromless_main_is_rejected_without_side_effects` が固定）。主クエリが表を読む形は #4530 で受理した。
 また拡張クエリの Parse／Bind 段階では Tx は `InTransaction` のままで、失敗状態になるのは拒否が Execute に達した場合に限る。
 
 | 形 | 固定文言 | 理由 |

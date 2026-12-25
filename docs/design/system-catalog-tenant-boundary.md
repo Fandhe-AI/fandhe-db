@@ -197,7 +197,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P3 | `oid`・`name`・`"char"`・OID 別名の型（D3 の各段）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い。`oid` の text 入出力と int2・int4・int8・text・varchar とのキャスト・比較は #4385 で実装済み（式・結果列専用。binary・列型・並べ替えなどの消費者は未対応で #3562 に残す） |
 | P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | #4528 で FROM の無い SELECT に実装済み（下の「P4 の実装（#4528）」）。`set_config('fandhe_db.tenant', ...)` は `42601` のまま。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
 | P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | `SHOW` は `timezone`・`search_path` ほか限られた形だけ |
-| P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | FROM の無い SELECT だけ（schema ADR §11） |
+| P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | #4530 で表を読む `SELECT` に実装済み（下の「P6 の実装（#4530）」）。残りの形は #3562 |
 | P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない）。テナントをまたいで直列化しないため、Prisma の `migrate deploy` の検証はテナント固有の SCHEMA に限る（§5 の I4 の (g)） | Prisma | 無い |
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | 無い |
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
@@ -295,6 +295,28 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
   索引式・生成列の `42P17`。
 - 既定の `TimeZone` の表記の差（`Etc/UTC` と `UTC`）は本 Issue より前からのもの。
 - `set_config` の SQLSTATE を PG17 に寄せるかは未決（#3562）。
+
+#### P6 の実装（#4530）
+
+`current_schema()`・`current_schemas()` を、利用者の表を読む `SELECT` で受理した（TABLE-27 ポインタ）。
+
+- 受理する形: 単一表の走査と検索・集計・JOIN・集合演算・CTE とビュー読みの `SELECT`（autocommit・明示 Tx・一時表・セッションを持たない入口・ルーチン本体の文・データ変更 CTE の主クエリ）と、その Describe
+- JOIN の条件（`ON`・`WHERE`）は専用の葉で、`<列> {= < <= > >=} current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))` だけを受理する。`ALL` は空配列で NULL でも真になり、外部結合の簡約の前提（葉は NULL で偽）を壊すため受理しない
+- 開く位置は最上位の読み取り文の入口だけ（`core/schema_fn_scope.rs`）。共有の実行本体では開かないため、書き込み・定義・`EXPLAIN`・行ロック句・再帰 CTE・`FROM` の関数呼び出し・`COPY` は閉じたまま（固定文言の `0A000` か既存の SQLSTATE）
+- ビュー・matview の本文は参照時の `SELECT` の中で束縛されるため、本文のトークンに 2 関数の呼び出しがあれば定義の形によらず `0A000` にする
+- 値の解決: 束縛が 2 関数に当たった文だけが `search_path` を解決し、同じ文を 1 回だけやり直す（使わない文には照会が増えない）。`USING PLAN` は LLM 呼び出しを二重にしないため先に解決する。2 関数を使う文は、束縛より前に評価する部分クエリを 2 回評価しうる
+- 値は FROM の無い形と同じ解決（自テナントのキーの点照会と USAGE 判定）で、明示 Tx は文の読み取り元が共有 write txn ならそこから引く。準備済み文は値を持たず Execute のたびに解決する
+- 裸の `current_schema` は FROM のある文では列参照のまま
+- PG17 との差（`postgres:17.11`。`scripts/pg17_compare/schema_fn_from/`）:
+
+| 形 | PG17 | 本実装 |
+| -- | ---- | ------ |
+| 結果列の型 | `name`・`name[]` | `text`・`text[]` |
+| FROM のある文の裸の `current_schema` | 値関数 | `42703` |
+| JOIN の条件の `ALL`・逆順、JOIN の選択リストの式 | 受理 | `42601` |
+| ビュー・CTAS・`INSERT ... SELECT`・`EXPLAIN` での使用 | 受理 | `0A000` |
+| カタログの relation との結合 | 受理 | `0A000` |
+| データ変更 CTE の FROM の無い主クエリ | 受理 | `42601` |
 
 ## 4. 決定
 

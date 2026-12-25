@@ -4704,3 +4704,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4528_session_info_fns.rs`・`wire_sql/wire_session_info_fns.rs`。PG17 照合: `scripts/pg17_compare/session_info_fns/`。
 - 対象外: 一般の GUC と変更可能なキーの追加（#4529）、FROM のある文での使用と `pg_database`（#3346）。
 - 記録先: `system-catalog-tenant-boundary.md`「P4 の実装（#4528）」。
+
+## Issue #4530: 表を読む SELECT の `current_schema()`・`current_schemas()`（TABLE-27 ポインタ。親 #3562）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: engine の `core/schema_fn_scope.rs`（新設）・`core.rs`・`core/{temp_route,routine_call,dm_cte_exec,txn_ddl,autocommit_read_point}.rs`・`sql/{search_path,udf_call,cast,allowlist,const_select,dml_from}.rs`・`sql/join/{plan,dml_plan,merge_check}.rs`。
+- **挙動の変更**: 表を読む `SELECT` で受理する。受理しない文脈の文言を変え、ビュー本文の 2 関数は `0A000` にする。
+- テスト: `sql_t40_up/sql4530_schema_fn_from.rs`・`wire_sql/wire_schema_fn_from.rs`。PG17 照合: `scripts/pg17_compare/schema_fn_from/`。
+- 対象外: 書き込み文・CTAS・`EXPLAIN`・`COPY` での使用、JOIN の選択リストの式・`ALL`、裸の `current_schema`（#3562）。
+- 記録先: `system-catalog-tenant-boundary.md`「P6 の実装（#4530）」。
