@@ -22821,9 +22821,6 @@ pub(crate) fn is_drop_sequence_statement(tokens: &[Token]) -> bool {
 }
 
 impl Parser<'_> {
-    /// SEQUENCE オプションの符号付き整数リテラル（`[+-]? digits`）を i64 として読む。
-    /// 小数・指数・文字列・`$n` は `42601`、i64 の範囲外は `22003`。符号込みで i128 に解釈してから
-    /// 変換するため `i64::MIN` を正しく扱える。
     /// 位置 `idx` が `setval` の引数の終わり（`,`・`)`）か。
     fn ends_setval_arg(&self, idx: usize) -> bool {
         matches!(self.tokens.get(idx), Some(Token::Punct(',' | ')')))
@@ -22928,6 +22925,9 @@ impl Parser<'_> {
         Ok(SetvalArg::Expr(Box::new(expr)))
     }
 
+    /// SEQUENCE オプションの符号付き整数リテラル（`[+-]? digits`）を i64 として読む。
+    /// 小数・指数・文字列・`$n` は `42601`、i64 の範囲外は `22003`。符号込みで i128 に解釈してから
+    /// 変換するため `i64::MIN` を正しく扱える。
     fn expect_signed_i64(&mut self) -> Result<i64, SqlSurfaceError> {
         let negative = match self.peek() {
             Some(Token::Punct('-')) => {

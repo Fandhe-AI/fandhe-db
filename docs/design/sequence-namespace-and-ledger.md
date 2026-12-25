@@ -649,6 +649,27 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 `scripts/pg17_compare.sh scripts/pg17_compare/select_sequence` の照合（`postgres:17`）で、差は下の「`NULLIF` の型」の 1 件だけだった。
 
+次は本実装が受理しない形の実測（同じ版・日付・表。`u` は空の表、`vd` は `SELECT DISTINCT a FROM t` のビュー、`ct.x` は `und-x-icu` 照合の `'a'`）。PG17 はどれも受理する。行の順と消費数はこの 1 回の観測で、実行計画に依存しうる。
+
+| 文 | 結果 | 消費 |
+| ---- | ---- | ---- |
+| `SELECT a FROM t WHERE nextval('s') > 0`／条件に `AND a > 1` を足す | 3,1,2／3,2（安い条件を先に評価） | 3／2 |
+| `SELECT DISTINCT nextval('s') FROM t`／`DISTINCT a % 2, nextval('s')` | 2,3,1／3 行 | 3／3 |
+| `count(nextval('s'))`・`max(nextval('s'))` | 3 | 3 |
+| `SELECT a, nextval('s') FROM t GROUP BY a`／`nextval('s'), count(*) OVER ()` | (3,1),(2,2),(1,3)／1,2,3 に 3 | 3／3 |
+| `SELECT (SELECT nextval('s')) FROM t`／`WITH c AS (SELECT nextval('s'))` を `t` と結合 | 全行 1 | 1／1 |
+| 派生表の中の呼び出し／自己 JOIN／`vd` の走査 | 1,2,3 | 各 3 |
+| `UNION ALL` の両側の呼び出し | 1〜6 | 6 |
+| `INSERT INTO u SELECT ...`／`CREATE TABLE ... AS SELECT ...` | 3 行を書き込み | 各 3 |
+| `CREATE VIEW ... AS SELECT nextval('s') ...`／そのビューの走査 | 作成のみ／1,2,3 | 0／3 |
+| `DECLARE` して `FETCH 1` | 1 | 1（取り出した行だけ） |
+| `EXPLAIN`／`EXPLAIN ANALYZE` | 計画の表示 | 0／3 |
+| `COPY (SELECT ...) TO STDOUT` | 1,2,3 | 3 |
+| 一時表の `nextval('s'), a ... ORDER BY a` | (1,1),(2,3) | 2 |
+| `nextval('s') AS n, nextval('s2') AS m ... ORDER BY n DESC` | (3,1),(2,2),(1,3) と `a` | 3 と 3 |
+| `nextval('s') AS n, a ... ORDER BY n, a + 0` | 走査順に採番 | 3 |
+| `CASE WHEN x < 'B' THEN nextval('s') ELSE 0 END FROM ct` | 1（ICU 順で真） | 1 |
+
 ### 受理した形
 
 - 単一表走査の投影の、行に依存する式（列を型付きリテラルへ置き換えて定数式の経路で評価する）と、`CASE`・`COALESCE` の枝の中の呼び出し。到達した枝だけを採番し、評価した条件は固定する。
@@ -669,7 +690,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | カーソル・`EXPLAIN`・`COPY TO` | 別の実行経路（カーソルは `DECLARE` で行を確定する） |
 | 一時表の走査 | 本 Issue の範囲で実装していない（Describe と Execute は同じ SQLSTATE） |
 | `ORDER BY` が採番項目を参照し、採番項目が 2 つ以上／採番項目を含まない式キー | PG は式の共有・遅延をする |
-| バイト順でない照合の列を持つ表の、採番後の並べ替えの文字列キー | 採番後の並べ替えはバイト順だけを扱う |
+| バイト順でない照合の列を持つ表の、採番後の並べ替えの文字列キー／バイト順でない照合の列を採番項目の式で参照 | 採番後の並べ替えはバイト順だけを扱う／型付きリテラルは列の照合を持たない |
 | `VECTOR` 系・ENUM・BIT・OID 系・配列の列、疑似列 `id` を採番項目の式で参照 | 型付きリテラルへ戻せない |
 | `NUMERIC` の列を採番項目の式で参照（`0A000`） | 式評価器が `CAST` で作った numeric を演算に使えない |
 | 2^53 以上の整数の値を持つ列を採番項目の式で参照（`22003`。採番前） | 式評価器が正確に扱えない |
