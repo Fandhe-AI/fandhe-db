@@ -4679,6 +4679,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `wire_proto/wire16_sync_unconfirmed_state.rs` と単体テスト。
 - 記録先: `wire-multi-statement.md`「実装記録（#4570）」。
 
+## Issue #4527（OPERATOR(pg_catalog.~) と COLLATE pg_catalog.default。SQL-55・TABLE-28 のポインタ。親 #3562）
+
+- `OPERATOR(pg_catalog.<~|~*|!~|!~*>)` を素の演算子として受理し、一覧外と他の修飾は固定文言の `0A000`。
+- `COLLATE pg_catalog.default`／`"default"` を受理する。列定義は照合指定なしとして保存し、索引の要素は `0A000`。
+- `Collation::Default` を追加（BREAKING CHANGE）。依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 詳細と PostgreSQL 17 の実測: `regex-matcher.md`・`icu-collator-adoption.md`。
+- テスト: `sql55_operator_syntax.rs`・`sql_collate_ddl.rs`・`sql_collate_index.rs`・`wire_sql55_operator_syntax.rs`・字句の単体テスト。
+
 ## Issue #4588: 結合 DML の RETURNING の式で VECTOR 系・BIT の source 列を参照する（SQL-53・SQL-79・SQL-21・RLS-10 ポインタ）
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。

@@ -895,6 +895,20 @@ fn is_noneq_right_boundary(tokens: &[Token], idx: usize, end: usize) -> bool {
     }
 }
 
+/// `idx` から続く `COLLATE <名前>` を読み飛ばした位置を返す（正規表現のパターン `$n` 専用。
+/// 照合名の解決は構文段が担う）。
+fn after_collate_clauses(tokens: &[Token], mut idx: usize) -> usize {
+    while ident_eq_ignore_case(tokens.get(idx), "COLLATE")
+        && matches!(
+            tokens.get(idx + 1),
+            Some(Token::Ident(_) | Token::QuotedCollationName(_))
+        )
+    {
+        idx += 2;
+    }
+    idx
+}
+
 /// `tokens[i]` から始まる非等価の比較演算子（`<`・`>`・`<=`・`>=`・`<>`〔`!=` は字句段で同形〕）の
 /// トークン数。`<=>`（距離演算子）は別トークンなので含まない。
 fn noneq_op_len(tokens: &[Token], i: usize) -> Option<usize> {
@@ -941,11 +955,12 @@ fn noneq_leaf_at(tokens: &[Token], i: usize, start: usize, end: usize) -> Option
                 )
             ) {
                 let rhs = i + 2;
+                let next = after_collate_clauses(tokens, rhs + 1);
                 return (matches!(tokens.get(rhs), Some(Token::Param(_)))
-                    && is_noneq_right_boundary(tokens, rhs + 1, end))
+                    && is_noneq_right_boundary(tokens, next, end))
                 .then_some(NoneqLeaf {
                     kind: NoneqLeafKind::Regex { col: i, rhs },
-                    next: rhs + 1,
+                    next,
                 });
             }
             // パターン 10: `<col> IS [NOT] DISTINCT FROM $n`（右辺は `$n` 単独で直後が右境界）。

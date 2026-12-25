@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `OPERATOR(pg_catalog.~)`（`~*`・`!~`・`!~*` も）と `COLLATE pg_catalog.default`／`"default"` を受理するようにした（Issue #4527・SQL-55・TABLE-28 ポインタ。範囲と PG17 との差は [regex-matcher.md](docs/design/regex-matcher.md)・[icu-collator-adoption.md](docs/design/icu-collator-adoption.md)）。一覧外の `OPERATOR()` と索引要素の `default` は `0A000`。
+  BREAKING CHANGE: 公開 enum `collation::Collation` に variant `Default` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - `UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の `RETURNING` の式で、VECTOR・HALFVEC・INT8VEC・BIT の source 列を `SELECT` が受理する位置で参照できるようにした（Issue #4588・SQL-53・SQL-79 ポインタ。範囲は [sql-returning.md](docs/design/sql-returning.md)「Issue #4588」）。公開 API の変更はない。**挙動の変更**: 従来 `0A000` だった文が対象行を書き換える。結合 DML の `RETURNING` の `<列> <距離演算子> <文字列>` は従来の `42601` から受理または `0A000` になる。
 - `RESET ALL` と `DEALLOCATE ALL` を受理した（Issue #4575・WIRE-27 ポインタ。範囲と PG17 との差は [discard-all.md](docs/design/discard-all.md)「実装記録（#4575）」）。`RESET ALL` は設定だけを起動時の値へ戻し、`DEALLOCATE ALL` は名前付きの準備済み文を消す。あわせて、先行 Execute のある Sync サイクルへ割り込んだ簡易クエリの `DISCARD ALL` を `25001` にした。
   BREAKING CHANGE: 公開 enum `sql::allowlist::Statement`・`sql::SqlOutcome` に variant `ResetAll`・`DeallocateAll` を追加した（網羅 `match` の下流は腕の追加が必要）。割り込んだ `DISCARD ALL` は成功しなくなる。公開 API に `SessionTransaction::take_deallocate_all`・`sql::statement_splitter::starts_with_discard_all_statement` を追加した。

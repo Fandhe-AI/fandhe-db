@@ -115,3 +115,30 @@
 
 - スカラー二次索引の辞書を索引の照合順で並べ、ICU 列の等価・`IN` を索引化した（[collation-aware-index.md](collation-aware-index.md)）。ソートキーは使わず、異なり値だけを `Collation::compare` で並べる。
 - **collversion の結論**: 照合順に依存する構造はメモリ上の `ScalarIndex` だけで、プロセス起動・テーブル世代ごとに作り直す。永続の `user_uniq`・`key_index` はバイト列の等値で照合データの版に依存しない。データは `icu_collator_data = "=2.3.0"` の完全固定でバイナリに焼き込まれ、版の変更は依存更新（承認制）としてのみ起きる。したがって**現時点では再構築もカタログへの版の記録も不要**。ソートキーを永続化する順序索引や nondeterministic 照合を導入するときに、版の記録と不一致時の再構築・拒否を改めて設計する（オーナー確認事項）。
+
+## 付録: 明示の default 照合（Issue #4527）
+
+ポインタ: TABLE-28。`COLLATE pg_catalog.default`（psql が送る形）と `"default"`（PostgreSQL の逆コンパイルが出す形）を受理する。
+
+- 字句段で、引用なしの `COLLATE` の直後の `pg_catalog.default`・`pg_catalog."default"`・`"default"` だけを照合名トークンへ正規化する。照合名の許可リスト（`Collation::resolve_name`）は変えない。
+- 値は `Collation::Default`（バイト列順）。「指定なし」にすると ICU 照合の列で列の照合が残り、`C` に畳むと `C` との明示の食い違いが `42P21` にならないため、別の variant にした。
+- 列定義（`CREATE TABLE`・`ADD COLUMN`・`ALTER COLUMN TYPE`）は型の検査の後に「指定なし」へ正規化して保存する。永続形式は変わらない。
+- 索引の要素への指定は `0A000`。索引の「指定なし」は列の照合に従う意味で、ICU 列では既定と異なるため黙って落とせない。
+- 正規表現のパターンの後置 `COLLATE` は束縛段で解決する。左辺の明示照合との食い違いは `42P21`、バイト列順でない照合は `0A000`。`SIMILAR TO`・`LIKE` のパターンへの指定は対象外（`42601`）。
+- ビュー本文は `COLLATE "default"` として保存・再解析する。述語形 DML の内容ハッシュは `COLLATE` の有無と `default`／`C` の違いを区別する。
+
+PostgreSQL 17.11（`--locale=C --encoding=UTF8`）との照合:
+
+| SQL | PostgreSQL 17 | 本実装 |
+| --- | ------------- | ------ |
+| `s COLLATE "C" ~ 'a' COLLATE pg_catalog.default`（`=` も同じ） | `42P21` | `42P21` |
+| `lower(s COLLATE "C") ~ 'a' COLLATE pg_catalog.default`（`=`、左辺が `(s COLLATE "C" \|\| 'x')` の `~` も） | `42P21` | 受理（衝突の検査は葉の式の照合だけを見る。結果はバイト列順で同じ） |
+| `1 COLLATE pg_catalog.default`・`CREATE TABLE` の INTEGER 列 | `42804` | `42804` |
+| `ORDER BY <ja-x-icu 列> COLLATE pg_catalog.default` | バイト列順 | 同じ |
+| `COLLATE "DEFAULT"` | `42704` | `42704` |
+| `COLLATE default`（引用なし） | `42601` | `42704`（従来どおり） |
+| `<ICU 列> ~ 'a' COLLATE pg_catalog.default` | 受理 | `0A000`（ICU 列の正規表現は未結線） |
+| `CREATE INDEX ... (a COLLATE pg_catalog.default)` | 受理 | `0A000` |
+| `TEXT[]` 列の `COLLATE pg_catalog.default` | 受理 | `0A000`（配列列の照合は対象外） |
+
+このほか、比較の右辺のリテラルへ後置する形（`col = 'x' COLLATE ...`）は照合名に依らず `42601` のまま（`col COLLATE ... = 'x'` は受理する）。

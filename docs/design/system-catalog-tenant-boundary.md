@@ -193,7 +193,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | ID | 前提 | 使う道具 | 現状 |
 | -- | ---- | -------- | ---- |
 | P1 | `pg_catalog.` で修飾した関数名・型名（`pg_catalog.format_type(...)`・`::pg_catalog.regclass`） | psql・SQLAlchemy | #4526 で式の位置の関数名とキャストの型名を実装済み（下の「P1 の実装（#4526）」）。関係名・列型などは未対応 |
-| P2 | `OPERATOR(pg_catalog.~)` 構文・`COLLATE pg_catalog.default` | psql | `OPERATOR(` 構文は無い |
+| P2 | `OPERATOR(pg_catalog.~)` 構文・`COLLATE pg_catalog.default` | psql | 実装済み（#4527。受理の範囲と PG17 との差は `regex-matcher.md`「OPERATOR() の構文」・`icu-collator-adoption.md`「明示の default 照合」） |
 | P3 | `oid`・`name`・`"char"`・OID 別名の型（D3 の各段）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い。`oid` の text 入出力と int2・int4・int8・text・varchar とのキャスト・比較は #4385 で実装済み（式・結果列専用。binary・列型・並べ替えなどの消費者は未対応で #3562 に残す） |
 | P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | 無い（`set_config('fandhe_db.tenant', ...)` は `42601` で固定）。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
 | P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | `SHOW` は `timezone`・`search_path` ほか限られた形だけ |
@@ -249,7 +249,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
   - 未実装は `format_type`・`pg_get_*`・`*_is_visible`・`obj_description`・`quote_ident`・`quote_literal`・`format`・
     `btrim`・`concat_ws`・`array_upper`・`current_setting`・`version` などで、`42883` になる（#4528・#3346）。型は
     `regclass`・`regprocedure`（#4387・#4388）、`regoperator`・`regdictionary`・`char`（#3562）。
-  - FROM 句の `pg_catalog.unnest`・`generate_series` は #4532・#4533。`OPERATOR(...)`・`COLLATE` は #4527。
+  - FROM 句の `pg_catalog.unnest`・`generate_series` は #4532・#4533。`OPERATOR(...)`・`COLLATE pg_catalog.default` は #4527 で実装済み（§3.4 の P2）。
   - SQLAlchemy の `base.py` には、修飾して呼ぶ SQL の文字列はコメント例の `pg_get_constraintdef` だけだった
     （クエリは Python の式で組み立てるため、送る形は未検証）。
 

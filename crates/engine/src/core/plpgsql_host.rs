@@ -1306,8 +1306,14 @@ impl PlHost for CorePlHost<'_, '_> {
                 "EXECUTE string is too large",
             ));
         }
-        let toks = lexer::tokenize_with_params(query)
-            .map_err(|_| SqlSurfaceError::unsupported("syntax error in the EXECUTE string"))?;
+        let toks = lexer::tokenize_with_params(query).map_err(|e| {
+            // 受理しない `OPERATOR()` は他の入口と同じ `0A000` にする。
+            if e.message == lexer::UNSUPPORTED_OPERATOR_SYNTAX {
+                SqlSurfaceError::from(e)
+            } else {
+                SqlSurfaceError::unsupported("syntax error in the EXECUTE string")
+            }
+        })?;
         let toks = subst::substitute_params(&toks, using, subst::NumStyle::Typed)?;
         let out = self.run_tokens(toks)?;
         map_outcome(out, demand)
