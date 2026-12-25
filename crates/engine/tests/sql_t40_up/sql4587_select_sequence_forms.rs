@@ -432,6 +432,10 @@ fn qualified_order_key_colliding_with_output_name_is_rejected() {
         "SELECT nextval('sq') AS a FROM t ORDER BY t.a, 1",
         "SELECT nextval('sq') AS a FROM tv ORDER BY tv.a",
         "SELECT nextval('sq') AS n, a * -1 AS a FROM t ORDER BY n, t.a",
+        "SELECT nextval('sq') AS a FROM t ORDER BY t.a FOR UPDATE",
+        "WITH c AS (SELECT a FROM t) SELECT nextval('sq') AS a FROM c ORDER BY c.a",
+        "WITH c AS (SELECT a FROM t LIMIT 10) SELECT nextval('sq') AS a FROM t ORDER BY t.a",
+        "SELECT nextval('sq') AS a FROM (SELECT a FROM t) AS d ORDER BY d.a",
     ] {
         assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
     }

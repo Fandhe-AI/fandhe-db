@@ -29521,6 +29521,12 @@ pub fn validate_sql(sql: &str, lookup: &impl TableLookup) -> Result<Statement, S
     validate_sql_tokens(&tokens, lookup)
 }
 
+/// 正規化前のトークン列 `src` から、`ORDER BY` の修飾付き列名を走査へ控える。
+fn with_qualified_order_names(mut scan: ValidatedScan, src: &[Token]) -> ValidatedScan {
+    scan.qualified_order_names = super::qualified_column::qualified_order_names(src);
+    scan
+}
+
 /// `sql::view::resolve_from`・`sql::cte::resolve_relation` いずれの名前解決結果（[`super::view::Resolved`]）からも、
 /// 広域取得クエリ自身の形（射影・`WHERE`・`LIMIT`・`OFFSET`・ウィンドウ項目）を合成して [`ValidatedScan`] を
 /// 組み立てる唯一の実装。ビュー経由・CTE 経由のいずれの参照も畳み込み後は同じ形になり、束縛・実行・RLS 適用は
@@ -30113,18 +30119,21 @@ pub(super) fn single_relation_main_over_ctes(
         &mut budget,
     )?;
     match main {
-        MainShape::Scan(shape) => Ok(Statement::Scan(build_scan_from_resolved(
-            shape.table_name,
-            resolved,
-            shape.projection,
-            shape.where_predicates,
-            shape.limit,
-            shape.order_by,
-            shape.offset,
-            shape.window_items,
-            shape.order_keys,
-            shape.scalar_subquery_items,
-        )?)),
+        MainShape::Scan(shape) => Ok(Statement::Scan(with_qualified_order_names(
+            build_scan_from_resolved(
+                shape.table_name,
+                resolved,
+                shape.projection,
+                shape.where_predicates,
+                shape.limit,
+                shape.order_by,
+                shape.offset,
+                shape.window_items,
+                shape.order_keys,
+                shape.scalar_subquery_items,
+            )?,
+            main_src,
+        ))),
         MainShape::Aggregate(shape) => Ok(Statement::Aggregate(build_aggregate_from_resolved(
             shape.table_name,
             resolved,
@@ -31581,18 +31590,21 @@ fn validate_with_statement(
     let main_for_materialize = materialized_idx.map(|_| main.clone());
     let main_for_dm = execute_dm.then(|| main.clone());
     let inline: Result<Statement, SqlSurfaceError> = (|| match main {
-        MainShape::Scan(shape) => Ok(Statement::Scan(build_scan_from_resolved(
-            shape.table_name,
-            resolved,
-            shape.projection,
-            shape.where_predicates,
-            shape.limit,
-            shape.order_by,
-            shape.offset,
-            shape.window_items,
-            shape.order_keys,
-            shape.scalar_subquery_items,
-        )?)),
+        MainShape::Scan(shape) => Ok(Statement::Scan(with_qualified_order_names(
+            build_scan_from_resolved(
+                shape.table_name,
+                resolved,
+                shape.projection,
+                shape.where_predicates,
+                shape.limit,
+                shape.order_by,
+                shape.offset,
+                shape.window_items,
+                shape.order_keys,
+                shape.scalar_subquery_items,
+            )?,
+            main_src,
+        ))),
         MainShape::Aggregate(shape) => Ok(Statement::Aggregate(build_aggregate_from_resolved(
             shape.table_name,
             resolved,
@@ -33022,8 +33034,7 @@ fn validate_select_statement(
             let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
             let mut statement = scan_statement_from_resolved(shape, resolved)?;
             if let Statement::Scan(scan) = &mut statement {
-                scan.qualified_order_names =
-                    super::qualified_column::qualified_order_names(original_tokens);
+                *scan = with_qualified_order_names(scan.clone(), original_tokens);
             }
             Ok(statement)
         }
