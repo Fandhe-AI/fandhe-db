@@ -2603,6 +2603,12 @@ impl Storage {
 
     /// 内部 ID `id` の SEQUENCE が存在するかをスナップショット読み取りで返す（autocommit の
     /// `lastval` 用。[`sequence_id_exists_in`]）。
+    /// 名前が SEQUENCE に解決できることを確かめる（不在・他種別はエラー。値も状態も読まない）。
+    pub(crate) fn require_sequence(&self, name: &str) -> Result<()> {
+        let read_txn = self.db().begin_read()?;
+        resolve_sequence_in_src(&read_txn, name).map(|_| ())
+    }
+
     pub(crate) fn sequence_id_exists(&self, id: u64) -> Result<bool> {
         let read_txn = self.db().begin_read()?;
         sequence_id_exists_in(&read_txn, id)

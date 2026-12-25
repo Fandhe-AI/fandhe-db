@@ -222,27 +222,91 @@ fn non_integer_variable_setval_is_undefined_and_consumes_nothing() {
     assert_eq!(auto_next(&core, "alice", "s"), 10);
 }
 
-/// NULL 変数・式引数の `setval` は閉じたままで、状態を変えない（PG17 は受理する未実装の形）。
-// tracked: #4587
+/// NULL の変数・式・`EXECUTE ... USING` の `$n` を引数にする `setval`（PostgreSQL 17 の実測）。
+/// 戻り値（`NULL` は `-1` にして返す）と、直後の `nextval` を固定する。
 #[test]
-fn null_and_expression_setval_stay_rejected_and_consume_nothing() {
-    let (core, _g) = new_core("sql3763-setval-closed");
+fn null_and_expression_setval_in_bodies() {
+    let (core, _g) = new_core("sql3763-setval-expr");
     probe_table(&core, "alice");
     auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
     let mut s = bound_session();
-    let bodies = [
-        "DECLARE x BIGINT; BEGIN PERFORM setval('s', x); RETURN 0; END",
-        "DECLARE x BIGINT := 5; BEGIN PERFORM setval('s', x + 1); RETURN 0; END",
+    let call = "y := setval";
+    // (宣言, 呼び出し, 戻り値, 次の nextval)
+    let cases: [(&str, &str, i64, i64); 13] = [
+        ("x BIGINT;", "('s', x)", -1, 51),
+        ("x INTEGER;", "('s', x)", -1, 51),
+        ("x SMALLINT;", "('s', x)", -1, 51),
+        ("x BIGINT;", "('s', x + 1)", -1, 51),
+        ("x BIGINT := 5; b BOOLEAN;", "('s', x, b)", -1, 51),
+        ("x BIGINT := 5;", "('s', x, NULL)", -1, 51),
+        ("x BIGINT := 5;", "('s', x + 1)", 6, 7),
+        ("x BIGINT := 5;", "('s', x * 2, false)", 10, 10),
+        ("x BIGINT := 5;", "('s', x + 1, x > 3)", 6, 7),
+        ("x INTEGER := 5;", "('s', x::bigint)", 5, 6),
+        ("x NUMERIC(10,2) := 5;", "('s', x::bigint)", 5, 6),
+        ("x BIGINT := -5;", "('s', abs(x))", 5, 6),
+        ("x BIGINT;", "('s', COALESCE(x, 9))", 9, 10),
     ];
-    for (i, body) in bodies.iter().enumerate() {
+    for (i, (decl, args, returned, next)) in cases.iter().enumerate() {
+        auto_ok(&core, "alice", "SELECT setval('s', 50)");
         let sql = format!(
-            "CREATE FUNCTION c{i}() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ {body} $$"
+            "CREATE FUNCTION e{i}() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ DECLARE {decl} y BIGINT; BEGIN {call}{args}; RETURN COALESCE(y, -1); END $$"
         );
         sess_run(&core, "alice", &mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        let err = sess_run(&core, "alice", &mut s, &format!("SELECT c{i}()")).expect_err("closed");
-        assert_eq!(err.wire_code(), "0A000", "{body}");
+        let got = sess_int(&core, "alice", &mut s, &format!("SELECT e{i}()"));
+        assert_eq!(got, *returned, "{decl} {args}");
+        assert_eq!(auto_next(&core, "alice", "s"), *next, "{decl} {args}");
     }
-    assert_eq!(auto_next(&core, "alice", "s"), 10);
+}
+
+#[test]
+fn execute_using_setval_arguments() {
+    let (core, _g) = new_core("sql3763-setval-using");
+    probe_table(&core, "alice");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
+    let mut s = bound_session();
+    // (宣言, EXECUTE の文字列, USING, 結果: 次の nextval か SQLSTATE)
+    let cases: [(&str, &str, &str, Result<i64, &str>); 11] = [
+        ("x BIGINT := 5;", "$1", "x", Ok(6)),
+        ("x BIGINT;", "$1", "x", Ok(51)),
+        (
+            "x BIGINT := 5; b BOOLEAN := false;",
+            "$1, $2",
+            "x, b",
+            Ok(5),
+        ),
+        ("x BIGINT := 5;", "$1 + 1", "x", Ok(7)),
+        ("", "$1", "6 + 1", Ok(8)),
+        ("x NUMERIC(10,2) := 5;", "$1", "x", Err("42883")),
+        ("x TEXT := '5';", "$1", "x", Err("42883")),
+        ("", "$1", "'5'", Err("42883")),
+        ("", "$1", "NULL", Err("42883")),
+        ("x BIGINT := 5;", "$1 / 0", "x", Err("22012")),
+        ("x INTEGER := 2147483647;", "$1 + 1", "x", Err("22003")),
+    ];
+    for (i, (decl, args, using, want)) in cases.iter().enumerate() {
+        auto_ok(&core, "alice", "SELECT setval('s', 50)");
+        let sql = format!(
+            "CREATE FUNCTION u{i}() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ DECLARE {decl} BEGIN EXECUTE 'SELECT setval(''s'', {args})' USING {using}; RETURN 0; END $$"
+        );
+        sess_run(&core, "alice", &mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let got = sess_run(&core, "alice", &mut s, &format!("SELECT u{i}()"));
+        match want {
+            Ok(next) => {
+                got.unwrap_or_else(|e| panic!("{decl} {args} {using}: {e:?}"));
+                assert_eq!(
+                    auto_next(&core, "alice", "s"),
+                    *next,
+                    "{decl} {args} {using}"
+                );
+            }
+            Err(code) => {
+                let err = got.expect_err(using);
+                assert_eq!(err.wire_code(), *code, "{decl} {args} {using}");
+                assert_eq!(auto_next(&core, "alice", "s"), 51, "{decl} {args} {using}");
+            }
+        }
+    }
 }
 
 /// 他テナントの同名 SEQUENCE の状態は、変数経由の `setval` でも変わらない。

@@ -22824,6 +22824,110 @@ impl Parser<'_> {
     /// SEQUENCE オプションの符号付き整数リテラル（`[+-]? digits`）を i64 として読む。
     /// 小数・指数・文字列・`$n` は `42601`、i64 の範囲外は `22003`。符号込みで i128 に解釈してから
     /// 変換するため `i64::MIN` を正しく扱える。
+    /// 位置 `idx` が `setval` の引数の終わり（`,`・`)`）か。
+    fn ends_setval_arg(&self, idx: usize) -> bool {
+        matches!(self.tokens.get(idx), Some(Token::Punct(',' | ')')))
+    }
+
+    fn parse_setval_value(
+        &mut self,
+        not_standalone: &dyn Fn() -> SqlSurfaceError,
+    ) -> Result<SetvalArg<i64>, SqlSurfaceError> {
+        let lone = self.ends_setval_arg(self.pos.saturating_add(1));
+        // PL/pgSQL の単独の変数は分類専用のプレースホルダで受け、置換後に再検証する。
+        if lone && self.peek_is_scope_var_at(self.pos) {
+            self.sink_mark(self.pos, super::colref_sink::Role::SequenceValue);
+            self.advance();
+            return Ok(SetvalArg::Value(0));
+        }
+        let digits_at = match self.peek() {
+            Some(Token::Punct('-' | '+')) => self.pos.saturating_add(1),
+            _ => self.pos,
+        };
+        if matches!(self.tokens.get(digits_at), Some(Token::Number(_)))
+            && self.ends_setval_arg(digits_at.saturating_add(1))
+        {
+            return Ok(SetvalArg::Value(self.expect_signed_i64()?));
+        }
+        match self.peek() {
+            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("NULL") => {
+                self.advance();
+                Ok(SetvalArg::Null)
+            }
+            Some(Token::StringLiteral(_)) if lone => Err(SqlSurfaceError::unsupported(
+                "setval requires an integer literal value",
+            )),
+            Some(Token::Param(_)) => Err(not_standalone()),
+            _ => self.parse_setval_expr(not_standalone),
+        }
+    }
+
+    fn parse_setval_is_called(
+        &mut self,
+        not_standalone: &dyn Fn() -> SqlSurfaceError,
+    ) -> Result<SetvalArg<bool>, SqlSurfaceError> {
+        let lone = self.ends_setval_arg(self.pos.saturating_add(1));
+        if lone && self.take_scope_var_slot() {
+            return Ok(SetvalArg::Value(true));
+        }
+        let literal = match self.peek() {
+            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("TRUE") => {
+                SetvalArg::Value(true)
+            }
+            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("FALSE") => {
+                SetvalArg::Value(false)
+            }
+            Some(Token::Ident(w)) if lone && w.eq_ignore_ascii_case("NULL") => SetvalArg::Null,
+            Some(Token::StringLiteral(_) | Token::Param(_)) if lone => return Err(not_standalone()),
+            _ => return self.parse_setval_expr(not_standalone),
+        };
+        self.advance();
+        Ok(literal)
+    }
+
+    /// `setval` の引数の定数式（比較 1 つまで）。PL/pgSQL の変数は定数式の役割で記録する。
+    fn parse_setval_expr<T>(
+        &mut self,
+        not_standalone: &dyn Fn() -> SqlSurfaceError,
+    ) -> Result<SetvalArg<T>, SqlSurfaceError> {
+        let start = self.pos;
+        let syntax = |e: SqlSurfaceError| {
+            if e.wire_code() == "42601" {
+                not_standalone()
+            } else {
+                e
+            }
+        };
+        let mut expr = self
+            .parse_value_expr_with_null_context(0, true)
+            .map_err(syntax)?;
+        if self.peek_is_cmp_op() {
+            let op = self.expect_cmp_op()?;
+            let rhs = self
+                .parse_value_expr_with_null_context(0, true)
+                .map_err(syntax)?;
+            self.consume_expr_node()?;
+            expr = Expr::Binary {
+                op,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+            };
+        }
+        for i in start..self.pos {
+            let called = matches!(
+                self.tokens.get(i.saturating_add(1)),
+                Some(Token::Punct('('))
+            );
+            if !called && (self.peek_is_scope_var_at(i) || self.peek_is_scope_record_at(i)) {
+                self.sink_mark(i, super::colref_sink::Role::SequenceExpr);
+            }
+        }
+        if !self.ends_setval_arg(self.pos) {
+            return Err(not_standalone());
+        }
+        Ok(SetvalArg::Expr(Box::new(expr)))
+    }
+
     fn expect_signed_i64(&mut self) -> Result<i64, SqlSurfaceError> {
         let negative = match self.peek() {
             Some(Token::Punct('-')) => {
@@ -23411,14 +23515,22 @@ pub struct ValidatedSequenceFunction {
     pub(crate) alias: Option<String>,
 }
 
+/// `setval` の値・第 3 引数。`Expr` は実行段で評価する（名前の解決より後）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SetvalArg<T> {
+    Value(T),
+    Null,
+    Expr(Box<Expr>),
+}
+
 /// [`ValidatedSequenceFunction`] の関数種別。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SequenceFnKind {
-    /// `setval('<名>', <i64>[, TRUE|FALSE])`。`is_called` の省略は `TRUE`。
+    /// `setval('<名>', <値>[, <第 3 引数>])`。`is_called` の省略は `TRUE`。
     Setval {
         name: String,
-        value: i64,
-        is_called: bool,
+        value: SetvalArg<i64>,
+        is_called: SetvalArg<bool>,
     },
     /// `nextval('<名>')`。
     Nextval { name: String },
@@ -23552,10 +23664,10 @@ pub(crate) fn is_setval_or_lastval_select(tokens: &[Token]) -> bool {
 }
 
 /// [`ValidatedSequenceFunction`] の構造検証本体（TABLE-24・Issue #1691）。受理する形は
-/// `SELECT setval('<名>', <符号付き整数>[, TRUE|FALSE]) [AS <別名>] [;]`・`SELECT nextval('<名>') [AS <別名>] [;]` と
+/// `SELECT setval('<名>', <値>[, <真偽>]) [AS <別名>] [;]`・`SELECT nextval('<名>') [AS <別名>] [;]` と
 /// `SELECT lastval() [AS <別名>] [;]` だけ。名前は文字列リテラルで、修飾名・引用付きは `0A000`、
-/// 識別子規則違反は `42601`。値は i64 の範囲外が `22003`、小数・文字列は `42601`、`NULL`・`$n`・
-/// 式・キャストは `0A000`。単独形以外（`FROM`・追加項目・演算子等）も `0A000` で拒否し、
+/// 識別子規則違反は `42601`。単独の数値は i64 の範囲外が `22003`、小数・文字列は `42601`。`NULL` と
+/// 定数式・キャストは受理し（式の中身の検査は実行段）、`$n` は `0A000`。単独形以外（`FROM`・追加項目・演算子等）も `0A000` で拒否し、
 /// 黙って別経路へ流さない（fail-closed）。名前は SQL・プラン文字列へ連結しない。
 pub(crate) fn validate_sequence_function_tokens(
     tokens: &[Token],
@@ -23582,36 +23694,12 @@ pub(crate) fn validate_sequence_function_tokens(
             }
         };
         p.expect_punct(',')?;
-        // PL/pgSQL の変数は分類専用のプレースホルダで受け、置換後に数値リテラルとして再検証する。
-        let value_var = p.peek_is_scope_var_at(p.pos);
-        if value_var {
-            p.sink_mark(p.pos, super::colref_sink::Role::SequenceValue);
-            p.advance();
-        }
-        match p.peek() {
-            _ if value_var => {}
-            Some(Token::Number(_) | Token::Punct('-' | '+')) => {}
-            Some(Token::StringLiteral(_)) => {
-                return Err(SqlSurfaceError::unsupported(
-                    "setval requires an integer literal value",
-                ))
-            }
-            _ => return Err(not_standalone()),
-        }
-        let value = if value_var { 0 } else { p.expect_signed_i64()? };
+        let value = p.parse_setval_value(&not_standalone)?;
         let is_called = if matches!(p.peek(), Some(Token::Punct(','))) {
             p.advance();
-            if p.take_scope_var_slot() {
-                true
-            } else {
-                match p.advance() {
-                    Some(Token::Ident(w)) if w.eq_ignore_ascii_case("TRUE") => true,
-                    Some(Token::Ident(w)) if w.eq_ignore_ascii_case("FALSE") => false,
-                    _ => return Err(not_standalone()),
-                }
-            }
+            p.parse_setval_is_called(&not_standalone)?
         } else {
-            true
+            SetvalArg::Value(true)
         };
         if !matches!(p.peek(), Some(Token::Punct(')'))) {
             return Err(not_standalone());
@@ -49825,8 +49913,8 @@ mod sequence_function_tests {
             v.kind,
             SequenceFnKind::Setval {
                 name: "s".to_string(),
-                value: -10,
-                is_called: false
+                value: SetvalArg::Value(-10),
+                is_called: SetvalArg::Value(false)
             }
         );
         assert_eq!(v.alias.as_deref(), Some("x"));
@@ -49836,8 +49924,8 @@ mod sequence_function_tests {
             v.kind,
             SequenceFnKind::Setval {
                 name: "s".to_string(),
-                value: 5,
-                is_called: true
+                value: SetvalArg::Value(5),
+                is_called: SetvalArg::Value(true)
             }
         );
         assert_eq!(v.column_name(), "setval");
@@ -49854,8 +49942,7 @@ mod sequence_function_tests {
             ("SELECT setval('s', 1), 2", "0A000"),
             ("SELECT setval('s', 1) + 1", "0A000"),
             ("SELECT setval('s', 1) WHERE 1 = 1", "0A000"),
-            ("SELECT setval('s', 1, NULL)", "0A000"),
-            ("SELECT setval('s', NULL)", "0A000"),
+            ("SELECT setval('s', 1, 'true')", "0A000"),
             ("SELECT setval('s', 1) AS a b", "0A000"),
             ("SELECT setval('a.b', 1)", "0A000"),
             ("SELECT setval('\"a\"', 1)", "0A000"),
@@ -49879,7 +49966,7 @@ mod sequence_function_tests {
         assert!(matches!(
             min.kind,
             SequenceFnKind::Setval {
-                value: i64::MIN,
+                value: SetvalArg::Value(i64::MIN),
                 ..
             }
         ));
@@ -49887,9 +49974,30 @@ mod sequence_function_tests {
         assert!(matches!(
             max.kind,
             SequenceFnKind::Setval {
-                value: i64::MAX,
+                value: SetvalArg::Value(i64::MAX),
                 ..
             }
+        ));
+    }
+
+    /// `NULL` と定数式は構文段で受理する（中身の検査は実行段）。
+    #[test]
+    fn setval_accepts_null_and_expressions() {
+        let args = |sql: &str| match parse(sql).expect(sql).kind {
+            SequenceFnKind::Setval {
+                value, is_called, ..
+            } => (value, is_called),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(args("SELECT setval('s', NULL)").0, SetvalArg::Null);
+        assert_eq!(args("SELECT setval('s', 1, NULL)").1, SetvalArg::Null);
+        assert!(matches!(
+            args("SELECT setval('s', 1 + 4)").0,
+            SetvalArg::Expr(_)
+        ));
+        assert!(matches!(
+            args("SELECT setval('s', 1, 2 > 1)").1,
+            SetvalArg::Expr(_)
         ));
     }
 

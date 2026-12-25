@@ -495,10 +495,17 @@ fn unsupported_positions_are_rejected_without_side_effects() {
         ("SELECT setval('s', 50); SELECT 1", "0A000"),
         ("SELECT lastval() FROM t", "0A000"),
         ("SELECT lastval() + 1", "0A000"),
-        ("SELECT setval('s', NULL)", "0A000"),
-        ("SELECT setval('s', 1 + 1)", "0A000"),
-        ("SELECT setval('s', 50, NULL)", "0A000"),
-        ("SELECT setval('s', 50, 1)", "0A000"),
+        ("SELECT setval('s', 50, 1)", "42883"),
+        ("SELECT setval('s', 50, 'true')", "0A000"),
+        ("SELECT setval('s', nextval('s'))", "0A000"),
+        ("SELECT setval('s', n + 1)", "0A000"),
+        ("SELECT setval('nope', NULL)", "42P01"),
+        ("SELECT setval('t', NULL)", "42809"),
+        ("SELECT setval('nope', 1 / 0)", "42P01"),
+        ("SELECT setval('s', 1 / 0)", "22012"),
+        ("SELECT setval('s', 2147483647 + 1)", "22003"),
+        ("SELECT setval('s', 1.5 + 1)", "42883"),
+        ("SELECT setval('s', 0 - 5)", "22003"),
         ("SELECT setval('public.s', 50)", "0A000"),
         ("SELECT setval('\"s\"', 50)", "0A000"),
         ("SELECT setval(NULL, 50)", "42601"),
@@ -533,6 +540,38 @@ fn unsupported_positions_are_rejected_without_side_effects() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
     // どれも副作用を起こしていない。
     assert_eq!(nv(&core, "alice", &mut s, "s"), 1);
+}
+
+/// `NULL` と定数式の引数（PostgreSQL 17 の実測値）。`NULL` は `NULL` を返し状態を変えない。
+#[test]
+fn null_and_constant_expression_arguments() {
+    let (_p, _g, core, mut s) = fixture("setval-null-expr");
+    ok(&core, "alice", &mut s, "SELECT setval('s', 50)");
+    for sql in [
+        "SELECT setval('s', NULL)",
+        "SELECT setval('s', 5, NULL)",
+        "SELECT setval('s', NULL, false)",
+    ] {
+        let SqlOutcome::Query(q) = ok(&core, "alice", &mut s, sql) else {
+            panic!("expected a query result");
+        };
+        assert_eq!(
+            q.rows[0].cells,
+            vec![engine::sql::exec::Cell::Null],
+            "{sql}"
+        );
+    }
+    assert_eq!(nv(&core, "alice", &mut s, "s"), 51);
+    assert_eq!(sv(&core, "alice", &mut s, "SELECT setval('s', 1 + 4)"), 5);
+    assert_eq!(nv(&core, "alice", &mut s, "s"), 6);
+    let sql = "SELECT setval('s', 9007199254740993 + 1)";
+    assert_eq!(sv(&core, "alice", &mut s, sql), 9_007_199_254_740_994);
+    assert_eq!(nv(&core, "alice", &mut s, "s"), 9_007_199_254_740_995);
+    assert_eq!(
+        sv(&core, "alice", &mut s, "SELECT setval('s', 10, 2 > 3)"),
+        10
+    );
+    assert_eq!(nv(&core, "alice", &mut s, "s"), 10);
 }
 
 #[test]

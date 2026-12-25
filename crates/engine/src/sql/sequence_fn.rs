@@ -21,9 +21,12 @@
 
 use crate::catalog::sequence::{AllocError, SetvalArgs, SetvalError};
 use crate::catalog::{CatalogError, ColumnType};
-use crate::sql::allowlist::{SequenceFnKind, SqlSurfaceError, ValidatedSequenceFunction};
+use crate::sql::allowlist::{
+    SequenceFnKind, SetvalArg, SqlSurfaceError, ValidatedSequenceFunction,
+};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::mode::SessionState;
+use crate::sql::udf_call::{Expr, ExprType, UdfRegistry};
 use crate::storage::Storage;
 
 /// 結果列のメタデータ（1 列・`bigint`）。実行と Describe が共有する唯一の写像。
@@ -35,14 +38,99 @@ pub(crate) fn columns(f: &ValidatedSequenceFunction) -> Vec<ColumnMeta> {
 }
 
 fn result(f: &ValidatedSequenceFunction, value: i64) -> QueryResult {
+    result_cell(f, Cell::SignedInteger(value))
+}
+
+fn result_cell(f: &ValidatedSequenceFunction, cell: Cell) -> QueryResult {
     QueryResult {
         columns: columns(f),
         rows: vec![ResultRow {
             id: 0,
             score: 0.0,
-            cells: vec![Cell::SignedInteger(value)],
+            cells: vec![cell],
         }],
     }
+}
+
+/// `setval` の引数の定数式を評価する。列参照・ルーチン・`nextval`／`currval` は `0A000`。
+/// 整数は定数式の整数モードで評価し、2^53 超も正確に扱う。
+fn eval_setval_expr(
+    session: &SessionState,
+    expr: &Expr,
+) -> Result<(Cell, Option<ColumnType>, ExprType), SqlSurfaceError> {
+    let unsupported = || {
+        SqlSurfaceError::feature_not_supported("setval arguments support only constant expressions")
+    };
+    let mut detect = crate::sql::routine_fold::Folder::new(
+        session.udfs(),
+        crate::sql::routine_fold::FoldMode::Detect,
+    );
+    // `Detect` は式木を変えず、拒否もしない。
+    let _ = detect.fold(expr, crate::sql::routine_fold::Position::Always);
+    if detect.found() || detect.found_sequence() {
+        return Err(unsupported());
+    }
+    crate::sql::const_select::reject_non_constant(expr).map_err(|_| unsupported())?;
+    let registry = UdfRegistry::default();
+    let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
+    let (bound, ty, result_ty) =
+        match crate::sql::udf_call::bind_const_expr_mode(expr, &registry, &mut budget, false) {
+            // 整数モードに無いキャストは通常の束縛で試す（2^53 超は `22003` になり、丸めない）。
+            Err(e) if e.wire_code() == "0A000" => {
+                let mut budget = crate::sql::udf_call::MAX_EXPR_NODES;
+                crate::sql::udf_call::bind_const_projection_expr(expr, &registry, &mut budget)?
+            }
+            other => other?,
+        };
+    let value = crate::sql::udf_call::eval(&bound, 0, &[])?;
+    let cell = crate::sql::const_select::expr_value_to_cell(value, result_ty.as_ref())?;
+    Ok((cell, result_ty, ty))
+}
+
+fn setval_type_mismatch() -> SqlSurfaceError {
+    SqlSurfaceError::undefined_function("function setval for the argument types does not exist")
+}
+
+/// 値と第 3 引数を確定する。どちらかが `NULL` なら `None`（`setval` は STRICT）。
+fn setval_values(
+    session: &SessionState,
+    value: &SetvalArg<i64>,
+    is_called: &SetvalArg<bool>,
+) -> Result<Option<(i64, bool)>, SqlSurfaceError> {
+    let value = match value {
+        SetvalArg::Value(v) => Some(*v),
+        SetvalArg::Null => None,
+        SetvalArg::Expr(e) => {
+            let (cell, ty, _) = eval_setval_expr(session, e)?;
+            if !matches!(
+                ty,
+                Some(ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt)
+            ) {
+                return Err(setval_type_mismatch());
+            }
+            match cell {
+                Cell::SignedInteger(v) => Some(v),
+                // 整数モードは 2^53 を超える整数を scale 0 の numeric で運ぶ。
+                Cell::Numeric(d) => Some(
+                    d.to_string()
+                        .parse::<i64>()
+                        .map_err(|_| setval_type_mismatch())?,
+                ),
+                Cell::Null => None,
+                _ => return Err(setval_type_mismatch()),
+            }
+        }
+    };
+    let is_called = match is_called {
+        SetvalArg::Value(v) => Some(*v),
+        SetvalArg::Null => None,
+        SetvalArg::Expr(e) => match eval_setval_expr(session, e)? {
+            (Cell::Bool(b), _, ExprType::Bool) => Some(b),
+            (Cell::Null, _, ExprType::Bool) => None,
+            _ => return Err(setval_type_mismatch()),
+        },
+    };
+    Ok(value.zip(is_called))
 }
 
 fn internal(detail: &str) -> SqlSurfaceError {
@@ -159,6 +247,20 @@ fn admit_fn<'a>(
     }
 }
 
+/// [`setval_values`] の失敗・`NULL` は、名前の解決（`42P01`・`42809`）を先に確かめてから返す。
+fn setval_args(
+    session: &SessionState,
+    value: &SetvalArg<i64>,
+    is_called: &SetvalArg<bool>,
+    resolve: impl FnOnce() -> Result<(), CatalogError>,
+) -> Result<Option<(i64, bool)>, SqlSurfaceError> {
+    let values = setval_values(session, value, is_called);
+    if !matches!(values, Ok(Some(_))) {
+        resolve().map_err(|e| crate::sql::ddl::map_sequence_error(e, "setval failed"))?;
+    }
+    values
+}
+
 /// autocommit での実行（`setval` は自前の書き込み txn、`lastval` はスナップショット読み取り）。
 pub(crate) fn execute_autocommit(
     storage: &Storage,
@@ -172,26 +274,31 @@ pub(crate) fn execute_autocommit(
             value,
             is_called,
         } => {
+            let Some((value, is_called)) =
+                setval_args(session, value, is_called, || storage.require_sequence(name))?
+            else {
+                return Ok(result_cell(f, Cell::Null));
+            };
             let poisoned = std::cell::Cell::new(false);
             let args = SetvalArgs {
                 name,
-                value: *value,
-                is_called: *is_called,
+                value,
+                is_called,
                 acl_role: crate::sql::schema_privilege::acl_checked_principal(session),
             };
             let id = storage
                 .set_sequence_value(
                     tenant_id,
                     &args,
-                    admit_fn(session, tenant_id, *is_called, &poisoned),
+                    admit_fn(session, tenant_id, is_called, &poisoned),
                 )
                 .map_err(|e| map_setval_error(e, poisoned.get()))?;
             // commit 済みの後段。件数上限は `admit_fn` が commit 前に検査済みで、ここで失敗しうるのは
             // セッション状態のロックの毒化だけ（接続単位の値で、発生は想定しない）。
-            if *is_called {
-                record_session(session, storage, tenant_id, id, *value)?;
+            if is_called {
+                record_session(session, storage, tenant_id, id, value)?;
             }
-            Ok(result(f, *value))
+            Ok(result(f, value))
         }
         SequenceFnKind::Nextval { name } => {
             let poisoned = std::cell::Cell::new(false);
@@ -236,11 +343,17 @@ pub(crate) fn execute_in_txn(
             value,
             is_called,
         } => {
+            let Some((value, is_called)) = setval_args(session, value, is_called, || {
+                crate::catalog::sequence::resolve_sequence_in_src(write_txn, name).map(|_| ())
+            })?
+            else {
+                return Ok((result_cell(f, Cell::Null), false));
+            };
             let poisoned = std::cell::Cell::new(false);
             let args = SetvalArgs {
                 name,
-                value: *value,
-                is_called: *is_called,
+                value,
+                is_called,
                 acl_role: crate::sql::schema_privilege::acl_checked_principal(session),
             };
             let id = crate::catalog::sequence::setval_in_txn(
@@ -248,14 +361,14 @@ pub(crate) fn execute_in_txn(
                 write_txn,
                 tenant_id,
                 &args,
-                admit_fn(session, tenant_id, *is_called, &poisoned),
+                admit_fn(session, tenant_id, is_called, &poisoned),
                 true,
             )
             .map_err(|e| map_setval_error(e, poisoned.get()))?;
-            if *is_called {
-                record_session(session, storage, tenant_id, id, *value)?;
+            if is_called {
+                record_session(session, storage, tenant_id, id, value)?;
             }
-            Ok((result(f, *value), true))
+            Ok((result(f, value), true))
         }
         SequenceFnKind::Nextval { name } => {
             let poisoned = std::cell::Cell::new(false);

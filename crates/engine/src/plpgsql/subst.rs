@@ -85,7 +85,11 @@ fn null_type_words(ty: &ColumnType) -> Option<&'static [&'static str]> {
 fn null_tokens(ty: &ColumnType, role: VarRole) -> Result<Vec<Token>, SqlSurfaceError> {
     let typed = matches!(
         role,
-        VarRole::Value | VarRole::SelectItemBare | VarRole::OrderKey | VarRole::GroupKey
+        VarRole::Value
+            | VarRole::SelectItemBare
+            | VarRole::OrderKey
+            | VarRole::GroupKey
+            | VarRole::SequenceExpr
     );
     if typed {
         if let Some(words) = null_type_words(ty) {
@@ -249,7 +253,8 @@ fn number_tokens(
     if role == VarRole::LiteralSlot || style == NumStyle::Bare {
         return Ok(bare);
     }
-    if is_const_role(role) {
+    // `setval` の式は `::` を重ねられるよう、丸めの無い範囲の値を `CAST` で包む。
+    if is_const_role(role) && (role != VarRole::SequenceExpr || beyond_fold_precision(&v.cell)) {
         return const_number_tokens(v, bare, role == VarRole::ConstLone);
     }
     let mut out = vec![Token::Ident("CAST".to_string()), Token::Punct('(')];
@@ -264,14 +269,19 @@ fn number_tokens(
     Ok(out)
 }
 
-/// `setval` の値の位置。整数型（smallint／integer／bigint）だけを裸の整数にする。
-/// numeric・浮動小数・文字列等は PG と同じ `42883`、NULL は `0A000`（どちらも固定文言・採番前）。
+/// `setval` の値の位置。整数型（smallint／integer／bigint）だけを裸の整数か `NULL` にする。
+/// numeric・浮動小数・文字列等は PG と同じ `42883`（固定文言・採番前）。
 fn sequence_value_tokens(v: &PlScalar) -> Result<Vec<Token>, SqlSurfaceError> {
     match &v.cell {
         Cell::SignedInteger(_) | Cell::Integer(_) => bare_number_tokens(v),
-        Cell::Null => Err(SqlSurfaceError::feature_not_supported(
-            "setval with a NULL variable value is not supported",
-        )),
+        Cell::Null
+            if matches!(
+                v.ty,
+                ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt
+            ) =>
+        {
+            Ok(vec![Token::Ident("NULL".to_string())])
+        }
         _ => Err(SqlSurfaceError::undefined_function(
             "function setval for the variable type does not exist",
         )),
@@ -339,7 +349,10 @@ fn role_tokens(
 
 /// `INSERT .. VALUES` の定数式の要素の中の変数（`CAST` を受理しない位置）の役割か。
 fn is_const_role(role: VarRole) -> bool {
-    matches!(role, VarRole::ConstExpr | VarRole::ConstLone)
+    matches!(
+        role,
+        VarRole::ConstExpr | VarRole::ConstLone | VarRole::SequenceExpr
+    )
 }
 
 /// `EXECUTE` の文字列中の `$n`（`tokens[i]`）が `VALUES` の行の要素全体（符号 `-`・冗長な括弧を除いて
@@ -629,6 +642,40 @@ fn in_values_list(tokens: &[Token], i: usize) -> bool {
     false
 }
 
+/// `SELECT setval(<名>, ..)` の値の引数の中の `$n` の役割。引数全体なら `SequenceValue`、式の中なら
+/// `SequenceExpr`。名前と第 3 引数の全体は `None`（一般の規則）。
+fn setval_param_role(tokens: &[Token], i: usize) -> Option<VarRole> {
+    if !matches!(tokens.first(), Some(Token::Keyword(lexer::Keyword::Select)))
+        || !is_word(tokens.get(1), "setval")
+    {
+        return None;
+    }
+    // `i` の引数の番号（1 始まり）。
+    let mut depth = 0usize;
+    let mut arg = 1usize;
+    for t in tokens.get(2..i)? {
+        match t {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            Token::Punct(',') if depth == 1 => arg = arg.saturating_add(1),
+            _ => {}
+        }
+    }
+    let lone = matches!(
+        i.checked_sub(1).and_then(|p| tokens.get(p)),
+        Some(Token::Punct('(' | ','))
+    ) && matches!(
+        tokens.get(i.saturating_add(1)),
+        Some(Token::Punct(',' | ')'))
+    ) && depth == 1;
+    match (arg, lone) {
+        (1, _) => None,
+        (2, true) => Some(VarRole::SequenceValue),
+        (_, true) => None,
+        (_, false) => Some(VarRole::SequenceExpr),
+    }
+}
+
 /// `EXECUTE` の文字列中の `$n`（`tokens[i]`）の構文上の役割を、同じ括弧深さの前後のトークンから
 /// 推定する。リテラル専用位置は [`VarRole::LiteralSlot`]、`ORDER BY`／`GROUP BY` の直接のキーは
 /// [`VarRole::OrderKey`]／[`VarRole::GroupKey`]、別名なしの投影項目は [`VarRole::SelectItemBare`]、
@@ -639,6 +686,9 @@ fn in_values_list(tokens: &[Token], i: usize) -> bool {
 /// 数値は全役割（リテラル専用位置を除く）で `CAST` 包みのため、推定を外しても序数参照・宣言型喪失には
 /// ならず、`NULL` の型付けと投影項目の別名付与の要否だけに影響する。
 fn param_role(tokens: &[Token], i: usize) -> VarRole {
+    if let Some(role) = setval_param_role(tokens, i) {
+        return role;
+    }
     if is_literal_slot(tokens, i) {
         return VarRole::LiteralSlot;
     }
