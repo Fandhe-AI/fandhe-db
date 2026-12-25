@@ -226,7 +226,8 @@ define_error_classes! {
     /// `Active` なトランザクション中に再度 `BEGIN` を送った（`25001`）。
     /// [`crate::sql::allowlist::SqlSurfaceError::ActiveSqlTransaction`] の写像。
     ActiveSqlTransaction => ("25001", "ACTIVE_SQL_TRANSACTION"),
-    /// `Idle`（トランザクション外）で `COMMIT`／`ROLLBACK` を送った（`25P01`）。
+    /// `Idle`（トランザクション外）でトランザクション内専用の文（`DECLARE`・`SAVEPOINT`・`LOCK TABLE` 等）を
+    /// 送った（`25P01`）。
     /// [`crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction`] の写像。
     NoActiveSqlTransaction => ("25P01", "NO_ACTIVE_SQL_TRANSACTION"),
     /// `Failed` なトランザクション中に `ROLLBACK` 以外の文を送った（`25P02`）。

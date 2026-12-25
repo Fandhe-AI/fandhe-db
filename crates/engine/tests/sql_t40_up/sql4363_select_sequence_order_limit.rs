@@ -214,7 +214,7 @@ fn from_less_limit_and_offset() {
 }
 
 /// 採番項目を参照するキー・`WITH TIES`・行に依存する式などは閉じたまま（採番しない）。
-// tracked: #4363
+// tracked: #4587
 #[test]
 fn keys_referencing_the_item_and_ties_stay_rejected() {
     let (core, _g, mut s) = setup_rows("sql4363_rejected", &[3, 1, 2]);

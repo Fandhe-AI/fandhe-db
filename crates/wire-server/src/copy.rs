@@ -1001,7 +1001,7 @@ fn finish_copy_from<'e, S: WireStream>(
 
     // 同期レプリケーション（Issue #2245）: COPY FROM の commit の確認を、`CommandComplete` を書く前に待つ。
     if crate::sync_commit_wait::await_sync_commit(engine, || false).is_err() {
-        crate::sync_commit_wait::write_not_confirmed(stream)?;
+        crate::sync_commit_wait::respond_not_confirmed(stream, txn)?;
         return Ok(if role == StatementRole::ImplicitFinal && outcome.is_ok() {
             CopyStep::FailedAfterCommit
         } else {
@@ -1111,7 +1111,7 @@ pub(crate) fn run<'e, S: WireStream>(
     // 同期レプリケーション（Issue #2245）: 暗黙トランザクションの最後の COPY TO の commit の確認を、
     // CopyOutResponse を書く前に待つ。取れなければ `may_be_committed` のエラーを返す。
     if crate::sync_commit_wait::await_sync_commit(engine, || false).is_err() {
-        crate::sync_commit_wait::write_not_confirmed(stream)?;
+        crate::sync_commit_wait::respond_not_confirmed(stream, txn)?;
         // commit 済み（COPY TO の最後の文で plan が受理された）ならセッションを巻き戻さない。
         return Ok(
             if role == StatementRole::ImplicitFinal && matches!(plan, Ok(Ok(CopyPlan::To(..)))) {

@@ -3324,7 +3324,7 @@ fn oid_ddl_arms(parsed: &ParsedSql) -> bool {
     }
 }
 
-/// writer を取る前に払い出しの先取りを確保する文（SCHEMA 配下の作成が起きうる文）の DDL 文種。
+/// writer を取る前に払い出しの先取りを確保する文（SCHEMA・その配下などの作成が起きうる文）の DDL 文種。
 /// 個数は固定の標準量で、文ごとの見積もりはしない。先取りの前に同じ文種の権限検査を通すために返す。
 fn oid_prefetch_kind(parsed: &ParsedSql) -> Option<crate::sql::privilege_gate::DdlStatementKind> {
     use crate::sql::privilege_gate::DdlStatementKind as K;
@@ -3338,7 +3338,7 @@ fn oid_prefetch_kind(parsed: &ParsedSql) -> Option<crate::sql::privilege_gate::D
         ParsedSql::CreateType(_) => Some(K::CreateType),
         ParsedSql::CreateSequence(_) => Some(K::CreateSequence),
         ParsedSql::AlterTable(_) => Some(K::AlterTable),
-        ParsedSql::CreateSchema(stmt) if !stmt.elements.is_empty() => Some(K::CreateSchema),
+        ParsedSql::CreateSchema(_) => Some(K::CreateSchema),
         ParsedSql::Statement(crate::sql::allowlist::Statement::CreateFunction { .. }) => {
             Some(K::CreateFunction)
         }
@@ -3423,6 +3423,8 @@ fn read_only_permits(parsed: &ParsedSql) -> bool {
                 | Statement::ShowHnswEfSearch
                 | Statement::SetHnswScanSetting { .. }
                 | Statement::ShowHnswScanSetting(_)
+                | Statement::ResetAll
+                | Statement::DeallocateAll
         ),
         // SQL-39・Issue #1963: `SET ROLE`／`RESET ROLE` はセッション変数だけを変える（READ ONLY Tx でも可）。
         ParsedSql::Cursor(_) | ParsedSql::Do(_) | ParsedSql::SetRole(_) | ParsedSql::DiscardAll => {
@@ -4005,6 +4007,10 @@ impl EngineCore {
             let def = crate::sql::allowlist::TableLookup::view_definition(&self.storage, name)?;
             return Ok(def.map(|_| true));
         }
+        // 重ね見が定義を持てない区間は、確定済みの定義が同じ Tx の置換前かもしれないため、検査せず閉じる。
+        if crate::sql::txn_overlay::overlay_view_unlisted(&self.storage, name) {
+            return Err(crate::catalog::view_read_after_ddl_unsupported());
+        }
         Ok(matches!(self.view_definition_overlaid(name), Ok(Some(_))).then_some(false))
     }
 
@@ -4020,13 +4026,15 @@ impl EngineCore {
 }
 
 impl EngineCore {
-    /// matview の定義を、同じ Tx で消えた名前は「無い」として引く（`view_definition_overlaid` の matview 版）。
-    /// 判定できない区間（非表のキーを未走査）は確定済みカタログのまま（fail-closed）。
+    /// matview の定義を、同じ Tx で消えた名前・matview でなくなった名前は「無い」として引く
+    /// （`view_definition_overlaid` の matview 版）。判定できない区間は確定済みカタログのまま（fail-closed）。
     fn matview_definition_overlaid(
         &self,
         name: &str,
     ) -> crate::catalog::Result<Option<crate::catalog::materialized::MaterializedViewDef>> {
-        if crate::sql::txn_overlay::overlay_view_absent(&self.storage, name) {
+        if crate::sql::txn_overlay::overlay_view_absent(&self.storage, name)
+            || crate::sql::txn_overlay::overlay_matview_absent(&self.storage, name)
+        {
             return Ok(None);
         }
         self.storage.materialized_view_definition(name)
@@ -5346,9 +5354,13 @@ impl EngineCore {
 
     /// Sync 区間の暗黙 Tx で最初の書き込み Execute が区間 Tx を開始してよい文か（Issue #4321）。
     ///
-    /// DML と行ロック句つき `SELECT` だけを真とする。Tx 内で受理されるか静的に決められない DDL・
-    /// 一時表向け・分割実行 DML・`COPY` などは偽（単独の自動コミットで実行し、区間の原子性の外）。
-    pub fn sync_section_starts_with(parsed: &ParsedSql) -> bool {
+    /// DML・行ロック句つき `SELECT`・`session` に登録された利用者ルーチンを呼ぶ `SELECT` が真。Tx 内で
+    /// 受理されるか静的に決められない DDL・一時表向け・分割実行 DML・`COPY` などは偽（単独の自動
+    /// コミットで実行し、区間の原子性の外）。
+    pub fn sync_section_starts_with(
+        session: &crate::sql::mode::SessionState,
+        parsed: &ParsedSql,
+    ) -> bool {
         // 永続側へ振り分けた文（`public.` 修飾・一時表の存在による包み）は中身で判定する。
         // 一時側へ振り分けた文は区間 Tx に載せない。
         let parsed = match parsed {
@@ -5374,11 +5386,17 @@ impl EngineCore {
                 | ParsedSql::DeleteUsing(_)
                 | ParsedSql::Merge(_)
                 | ParsedSql::LockingSelect(_)
-        )
+        ) || Self::calls_user_routine(session, parsed)
     }
 
-    /// Sync 区間の暗黙 Tx を開始する。`section_session` は区間の最初の Execute 時点の写しで、
-    /// 失敗時の巻き戻し先になる。`Ok(false)` は `SKIP LOCKED` で writer を取れず Tx を作らなかった
+    /// 区間 Tx に載せずに単独実行する文が、後の `ROLLBACK` で取り消せない効果を持たないと確認できるか
+    /// （Issue #4540）。確認できない文は `false`（fail-closed）。
+    pub fn rollback_leaves_no_effect(prepared: &PreparedSql) -> bool {
+        crate::sql::statement_splitter::leaves_no_persistent_effect(&prepared.tokens)
+    }
+
+    /// Sync 区間の暗黙 Tx を開始する。`section_session` は Tx 開始直前の写しで、
+    /// Tx の失敗時の巻き戻し先になる。`Ok(false)` は `SKIP LOCKED` で writer を取れず Tx を作らなかった
     /// （呼び出し側はその文を単独の自動コミットへ回す）。
     pub fn begin_sync_section_transaction<'e>(
         &'e self,
@@ -6082,6 +6100,12 @@ impl EngineCore {
                     "CREATE FUNCTION requires a session-aware entry point",
                 ))
             }
+            crate::sql::allowlist::Statement::ResetAll
+            | crate::sql::allowlist::Statement::DeallocateAll => {
+                Err(crate::sql::allowlist::SqlSurfaceError::unsupported(
+                    "RESET ALL/DEALLOCATE ALL requires a session-aware entry point",
+                ))
+            }
             stmt @ crate::sql::allowlist::Statement::Select(_) => {
                 // `SELECT` と判定済みのため、[`Self::execute_validated_in_session`] が
                 // `SqlOutcome::SetSearchMode`／`SqlOutcome::CreateFunction` を返すことは
@@ -6137,6 +6161,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6219,6 +6245,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6298,6 +6326,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6384,6 +6414,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -6489,6 +6521,8 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::AlterRole(_)
                     | crate::sql::SqlOutcome::SetRole { .. }
                     | crate::sql::SqlOutcome::DiscardAll
+                    | crate::sql::SqlOutcome::ResetAll
+                    | crate::sql::SqlOutcome::DeallocateAll
                     | crate::sql::SqlOutcome::Do
                     | crate::sql::SqlOutcome::Lock
                     | crate::sql::SqlOutcome::CreateSchema(_)
@@ -7243,6 +7277,21 @@ impl EngineCore {
         e: crate::sql::allowlist::SqlSurfaceError,
     ) -> crate::sql::allowlist::SqlSurfaceError {
         if let crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name } = &e {
+            // 重ね見が定義を持てない区間の、同じ Tx で取り直したビュー。名前入りの `42P01` にしない。
+            if crate::sql::txn_overlay::overlay_view_unlisted(&self.storage, name)
+                && matches!(self.view_definition_overlaid(name), Ok(None))
+            {
+                return crate::catalog::view_read_after_ddl_unsupported();
+            }
+            // 同じ Tx で作ったビューは確定済みカタログに無いため、重ね見で `42809` にする
+            // （文種別の無い `TRUNCATE`・`EXPLAIN` 系用）。
+            if op.is_none()
+                && crate::sql::txn_overlay::overlay_view_exists(&self.storage, name) == Some(true)
+            {
+                return crate::sql::allowlist::SqlSurfaceError::WrongObjectType {
+                    name: name.clone(),
+                };
+            }
             // 索引名（TASK-206・INDEX-7、Issue #908）もビューと同じくテーブルと
             // relation 名前空間を共有する行を持たないオブジェクトのため、書き込み
             // 系 DML の対象にされた場合は `42809` へ揃える。
@@ -8792,7 +8841,10 @@ impl EngineCore {
             // 一時表の振り分けに回り、固定の `0A000` になる。
             || crate::sql::allowlist::is_alter_role_statement(&tokens)
             || crate::sql::allowlist::is_set_role_statement(&tokens)
-            || crate::sql::allowlist::is_reset_role_statement(&tokens);
+            || crate::sql::allowlist::is_reset_role_statement(&tokens)
+            // `ALL` は関係名ではない（同名の一時表があっても振り分けない。Issue #4575）。
+            || crate::sql::allowlist::is_reset_all_statement(&tokens)
+            || crate::sql::allowlist::is_deallocate_statement(&tokens);
         if txn_control_head || scan_exempt {
             let hits = crate::sql::temp_catalog::RelationHits::default();
             let parsed = self.parse_tokens_in(
@@ -11980,12 +12032,14 @@ impl EngineCore {
     }
 
     /// 先取りが要るか。SCHEMA を持たないテナントの `public` 向け DDL では、台帳の表・追加の commit を作らない。
-    /// 要素つき `CREATE SCHEMA` は同じ文の中で SCHEMA 配下を作るため常に要る。
+    /// `CREATE SCHEMA` は SCHEMA 自体が OID を持つため要る。静的に拒否される名前（不正・予約名・組み込み名）
+    /// では先取りせず、本体の拒否を先取りの commit やロック待ちより優先する。
     fn oid_prefetch_needed(&self, ctx: &PolicyContext, parsed: &ParsedSql) -> bool {
         if let ParsedSql::CreateSchema(stmt) = parsed.peel_session_route() {
-            if !stmt.elements.is_empty() {
-                return true;
-            }
+            let name = stmt.name.as_str();
+            return crate::catalog::namespace::precheck_create_schema(ctx.tenant_id(), name)
+                .is_ok()
+                && !crate::catalog::namespace::is_builtin_schema_name(name);
         }
         if creates_tenant_object(parsed) {
             return true;
@@ -13004,11 +13058,8 @@ impl EngineCore {
                 ),
             ),
             // WIRE-15・TASK-218: カーソルは明示トランザクション内でのみ有効
-            // （`sql::cursor` モジュールドキュメント参照）。トランザクション
-            // 文脈を持たない本エントリポイントでは、`DECLARE` は「トランザク
-            // ション外」（`25P01`。`COMMIT`/`ROLLBACK` を `Idle` で送った場合と
-            // 同じ分類）、`FETCH`／`CLOSE` は対象カーソルが存在し得ないため
-            // `34000` で拒否する。
+            // （`sql::cursor` モジュールドキュメント参照）。本入口では `DECLARE` を `25P01`、
+            // `FETCH`／`CLOSE` を `34000` で拒否する。
             ParsedSql::Cursor(stmt) => match stmt {
                 crate::sql::cursor::CursorStatement::Declare { .. } => {
                     Err(crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction)
@@ -13594,6 +13645,14 @@ impl EngineCore {
                 _ if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) => {
                     Self::execute_discard_all(session, txn)
                 }
+                _ if matches!(
+                    parsed.peel_session_route(),
+                    ParsedSql::Statement(crate::sql::allowlist::Statement::DeallocateAll)
+                ) =>
+                {
+                    txn.request_deallocate_all();
+                    Ok(crate::sql::SqlOutcome::DeallocateAll)
+                }
                 _ => self.execute_parsed_in_session_inner(ctx, session, parsed),
             },
             TransactionStatus::Failed => Err(txn.take_failed_error()),
@@ -14085,8 +14144,14 @@ impl EngineCore {
                 | Statement::SetHnswEfSearch { .. }
                 | Statement::ShowHnswEfSearch
                 | Statement::SetHnswScanSetting { .. }
-                | Statement::ShowHnswScanSetting(_)),
+                | Statement::ShowHnswScanSetting(_)
+                | Statement::ResetAll),
             ) => self.execute_validated_in_session(ctx, session, stmt.clone()),
+            // Issue #4575: 準備済み文は wire 層が持つため合図だけを立てる（`ROLLBACK` でも取り消さない）。
+            ParsedSql::Statement(Statement::DeallocateAll) => {
+                txn.request_deallocate_all();
+                Ok(crate::sql::SqlOutcome::DeallocateAll)
+            }
             // SQL-80・Issue #3316: 関数・ポリシー・権限・所有者・ロール・トリガの DDL は共有 write txn へ積み、
             // COMMIT で原子的に確定する（`core/txn_security_ddl.rs`。権限ゲート・未対応の形の拒否は autocommit の
             // 腕と同じ順。積んだ後の後続文は `core/txn_ddl.rs::check_post_ddl_statement` が制限する）。
@@ -14939,6 +15004,8 @@ impl EngineCore {
             | Statement::MaterializedView(_)
             | Statement::RecursiveCte(_)
             | Statement::FunctionScan(_)
+            | Statement::ResetAll
+            | Statement::DeallocateAll
             | Statement::ConstSelect(_) => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "unexpected statement in transactional read path".to_string(),
             }),
@@ -16468,6 +16535,7 @@ impl EngineCore {
             }
             ParsedSql::Statement(Statement::SetSearchMode { .. }) => Ok(None),
             ParsedSql::Statement(Statement::SetTimeZone { .. }) => Ok(None),
+            ParsedSql::Statement(Statement::ResetAll | Statement::DeallocateAll) => Ok(None),
             // `SHOW TimeZone` は列名 `TimeZone`（text）の 1 列固定（TABLE-33・Issue #1575）。
             ParsedSql::Statement(Statement::ShowTimeZone) => Ok(Some(show_time_zone_columns())),
             // TABLE-27・Issue #1715: `SET search_path`／`RESET` は結果列なし、`SHOW search_path` は
@@ -17216,6 +17284,17 @@ impl EngineCore {
                 }
                 Ok(crate::sql::SqlOutcome::SetSearchPath { reset })
             }
+            // Issue #4575: `RESET ALL` は渡されたセッションの設定だけを戻す。
+            crate::sql::allowlist::Statement::ResetAll => {
+                session.reset_all_settings()?;
+                Ok(crate::sql::SqlOutcome::ResetAll)
+            }
+            // 準備済み文へ届かない入口では成功を装わず固定文言で拒否する（接続の入口は先に処理する）。
+            crate::sql::allowlist::Statement::DeallocateAll => Err(
+                crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
+                    "DEALLOCATE ALL requires a connection session",
+                ),
+            ),
             // RLS-13・Issue #2278: 構文段で検証済みの値をセッションへ代入する。`DEFAULT`・`RESET` は
             // reset 値（起動パラメータ由来、無ければ on）へ戻す。利用者ポリシーの適用可否だけに作用し、
             // テナント境界には作用しない。

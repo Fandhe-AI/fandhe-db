@@ -215,10 +215,10 @@ impl EngineCore {
             super::ParsedSql::Statement(Statement::ConstSelect(v)) => {
                 crate::sql::const_select::calls_routine(v, session.udfs())
             }
-            // Issue #2220: FROM 句の関数呼び出しは、レジストリの内容によらず構造で振り分ける（存在しない
+            // Issue #2220: FROM 句の関数呼び出しは、組み込みの系列を除き構造で振り分ける（存在しない
             // 関数は実行段で `42883` にする。他の入口の `Internal` にしない）。
             super::ParsedSql::Statement(Statement::BufferedView(v)) => {
-                Self::is_function_scan_view(v)
+                Self::is_function_scan_view(v) && !Self::is_builtin_series_view(session, v)
             }
             // Issue #4280: 投影に `nextval`／`currval` を持つ単一表走査も暗黙 Tx で実行する。
             super::ParsedSql::Statement(Statement::Scan(v)) => {
@@ -226,6 +226,38 @@ impl EngineCore {
             }
             _ => false,
         }
+    }
+
+    /// `parsed` が、登録済みの利用者ルーチン（本体が書き込みうる）を呼ぶ `SELECT` か。
+    ///
+    /// [`Self::calls_session_routine`] と違い、採番だけの文と組み込みの `FROM` 関数は偽。
+    pub(super) fn calls_user_routine(session: &SessionState, parsed: &super::ParsedSql) -> bool {
+        use crate::sql::allowlist::Statement;
+        match parsed {
+            super::ParsedSql::Statement(Statement::ConstSelect(v)) => {
+                crate::sql::const_select::calls_user_routine(v, session.udfs())
+            }
+            super::ParsedSql::Statement(Statement::BufferedView(v)) => match &*v.body {
+                Statement::FunctionScan(scan) => session.udfs().get_routine(&scan.name).is_some(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// 本文が組み込みの `generate_series` の呼び出しか（解決の条件は `sql::function_scan::plan` と同じ）。
+    /// 読み取り経路で純粋に評価でき、writer を取らない。
+    fn is_builtin_series_view(
+        session: &SessionState,
+        v: &crate::sql::allowlist::ValidatedBufferedView,
+    ) -> bool {
+        let crate::sql::allowlist::Statement::FunctionScan(scan) = &*v.body else {
+            return false;
+        };
+        let udfs = session.udfs();
+        udfs.get_routine(&scan.name).is_none()
+            && crate::sql::function_scan::is_series_name(&scan.name)
+            && !udfs.is_name_taken(&scan.name.to_ascii_lowercase())
     }
 
     /// 評価後射影形ビューの本文が FROM 句の関数呼び出し（[`Statement::FunctionScan`]）か。
@@ -378,5 +410,113 @@ impl EngineCore {
         per_row.drain(..skip);
         let merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
         Ok(crate::sql::SqlOutcome::Query(merged))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::recreated_table_identity_tests::{bound, ctx, exec_rows, fx, prepare_read};
+    use super::super::{AutocommitReadPoint, EngineCore};
+
+    /// 組み込みの `generate_series` は writer を取る経路へ回さず、読み取り経路でも明示 Tx と同じ行を返す。
+    #[test]
+    fn builtin_series_reads_without_the_routine_path() {
+        let f = fx("routinecall-builtin-series");
+        let mut session = bound(f.alice, false);
+        let mut txn = f.core.new_session_transaction();
+        for (sql, want) in [
+            ("SELECT * FROM generate_series(1, 3)", 3),
+            (
+                "SELECT * FROM generate_series(1, 3) AS g(n) WHERE n > 1 ORDER BY n DESC LIMIT 1",
+                1,
+            ),
+            ("SELECT * FROM generate_series(1, 5, 2) WITH ORDINALITY", 3),
+            ("SELECT count(*) FROM generate_series(1, 4)", 1),
+        ] {
+            let stmt = prepare_read(&f, &session, &txn, sql);
+            assert!(
+                !EngineCore::calls_session_routine(&session, &stmt.1),
+                "{sql}"
+            );
+            let point = f
+                .core
+                .open_autocommit_read_point(&session, &txn)
+                .expect("point");
+            assert_eq!(
+                exec_rows(&f, &mut session, &mut txn, &stmt, point),
+                want,
+                "{sql}"
+            );
+            f.core
+                .execute_sql_in_txn(&ctx(), &mut session, &mut txn, "BEGIN")
+                .expect("begin");
+            assert_eq!(
+                exec_rows(
+                    &f,
+                    &mut session,
+                    &mut txn,
+                    &stmt,
+                    AutocommitReadPoint::empty()
+                ),
+                want,
+                "in txn: {sql}"
+            );
+            f.core
+                .execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK")
+                .expect("rollback");
+        }
+        // 未登録の名前は従来どおりルーチン経路に残り `42883`。
+        let stmt = prepare_read(&f, &session, &txn, "SELECT * FROM nosuch(1)");
+        assert!(EngineCore::calls_session_routine(&session, &stmt.1));
+    }
+
+    /// Sync 区間の開始判定。登録済みルーチンの呼び出しだけが真で、採番・組み込み・未登録名は偽。
+    #[test]
+    fn sync_section_starts_only_with_registered_routine_calls() {
+        let f = fx("routinecall-section-start");
+        f.admin_run("CREATE SEQUENCE q");
+        f.admin_run("CREATE FUNCTION w(x int) RETURNS int LANGUAGE sql AS $$ SELECT x $$");
+        f.admin_run("CREATE FUNCTION s(x int) RETURNS SETOF int LANGUAGE sql AS $$ SELECT x $$");
+        f.admin_run("GRANT SELECT ON ca TO alice");
+        f.admin_run("GRANT USAGE ON SEQUENCE q TO alice");
+
+        let check = |sql: &str, want: bool| {
+            let mut session = bound(f.alice, false);
+            f.core
+                .load_session_udfs(&ctx(), &mut session)
+                .expect("load");
+            let txn = f.core.new_session_transaction();
+            let parsed = prepare_read(&f, &session, &txn, sql).1;
+            assert_eq!(
+                EngineCore::sync_section_starts_with(&session, &parsed),
+                want,
+                "{sql}"
+            );
+        };
+        for sql in [
+            "SELECT w(1)",
+            "SELECT 1 WHERE w(1) = 1",
+            "SELECT * FROM s(1)",
+            "SELECT w(1), nextval('q')",
+        ] {
+            check(sql, true);
+        }
+        for sql in [
+            "SELECT 1",
+            "SELECT abs(-1)",
+            "SELECT nextval('q')",
+            "SELECT nextval('q') FROM ca",
+            "SELECT * FROM generate_series(1, 3)",
+            "SELECT n FROM ca LIMIT 1",
+            "SELECT * FROM nosuch(1)",
+        ] {
+            check(sql, false);
+        }
+
+        // 組み込みと同名の利用者定義関数は、本体が走るため真。
+        f.admin_run(
+            "CREATE FUNCTION generate_series(lo int, hi int) RETURNS SETOF int LANGUAGE sql AS $$ SELECT 5 $$",
+        );
+        check("SELECT * FROM generate_series(1, 3)", true);
     }
 }

@@ -117,6 +117,7 @@ pub(crate) mod interval_arith;
 pub(crate) mod json_agg;
 pub(crate) mod lateral_bind;
 pub(crate) mod matview;
+pub(crate) mod pg_catalog_name;
 // MERGE の束縛（SQL-79・Issue #3352）。
 pub mod merge_bind;
 pub mod record_text;
@@ -428,6 +429,14 @@ pub enum SqlOutcome {
     ///
     /// **BREAKING CHANGE**（Issue #3545）: `SqlOutcome` への variant 追加。
     DiscardAll,
+    /// `RESET ALL` の成功（CommandComplete タグ `RESET`。Issue #4575）。
+    ///
+    /// **BREAKING CHANGE**（Issue #4575）: `SqlOutcome` への variant 追加。
+    ResetAll,
+    /// `DEALLOCATE ALL` の成功（CommandComplete タグ `DEALLOCATE ALL`。Issue #4575）。
+    ///
+    /// **BREAKING CHANGE**（Issue #4575）: `SqlOutcome` への variant 追加。
+    DeallocateAll,
     /// `DO` ブロックの実行完了（CommandComplete タグ `DO`。SQL-68・Issue #2228）。
     ///
     /// **BREAKING CHANGE**（Issue #2228）: `SqlOutcome` への variant 追加。

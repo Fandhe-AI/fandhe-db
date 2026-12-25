@@ -19867,6 +19867,11 @@ impl TableLookup for Storage {
             }
             return Err(view_read_after_ddl_unsupported());
         }
+        // Issue #4335: 同じ Tx で作ったビュー（消した・改名した名前の取り直しを含む）は確定済みカタログに無い。
+        // 「無い」と答えると呼び出し元が表として引き直して名前入りの `42P01` になるため、同じ固定文言で閉じる。
+        if def.is_none() && crate::sql::txn_overlay::overlay_view_in_txn(self, name) {
+            return Err(view_read_after_ddl_unsupported());
+        }
         Ok(def)
     }
 
@@ -20333,6 +20338,28 @@ pub(crate) fn non_table_relation_keys_split_in<R: crate::storage::read_source::R
         Err(e) => return Err(e.into()),
     }
     Ok((keys, sequences))
+}
+
+/// write txn に在るビューのキー。重ね見が定義を持てない区間が、ビュー名の有無だけを引くために使う。
+pub(crate) fn view_keys_in_write_txn(
+    write_txn: &redb::WriteTransaction,
+) -> Result<std::collections::HashSet<String>> {
+    let mut keys = std::collections::HashSet::new();
+    if !internal_tables_in(write_txn)?.has_views {
+        return Ok(keys);
+    }
+    let table = crate::storage::read_source::open_existing_table_read_only(write_txn, VIEWS_TABLE)?;
+    for entry in table.iter()? {
+        if keys.len() >= MAX_VIEWS {
+            return Err(CatalogError::Invalid(format!(
+                "too many views: exceeds {MAX_VIEWS}"
+            )));
+        }
+        crate::interrupt::check_reason_at("view_keys").map_err(CatalogError::Interrupted)?;
+        let (key, _value) = entry?;
+        keys.insert(key.value().to_string());
+    }
+    Ok(keys)
 }
 
 /// [`non_table_relation_keys_split_in`] の write txn 専用版（Issue #3706。SQL-80 のポインタ）。

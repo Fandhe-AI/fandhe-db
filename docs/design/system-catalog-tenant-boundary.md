@@ -192,7 +192,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 
 | ID | 前提 | 使う道具 | 現状 |
 | -- | ---- | -------- | ---- |
-| P1 | `pg_catalog.` で修飾した関数名・型名（`pg_catalog.format_type(...)`・`::pg_catalog.regclass`） | psql・SQLAlchemy | 型名は `0A000`、関数名は解決されない |
+| P1 | `pg_catalog.` で修飾した関数名・型名（`pg_catalog.format_type(...)`・`::pg_catalog.regclass`） | psql・SQLAlchemy | #4526 で式の位置の関数名とキャストの型名を実装済み（下の「P1 の実装（#4526）」）。関係名・列型などは未対応 |
 | P2 | `OPERATOR(pg_catalog.~)` 構文・`COLLATE pg_catalog.default` | psql | 実装済み（#4527。受理の範囲と PG17 との差は `regex-matcher.md`「OPERATOR() の構文」・`icu-collator-adoption.md`「明示の default 照合」） |
 | P3 | `oid`・`name`・`"char"`・OID 別名の型（D3 の各段）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い。`oid` の text 入出力と int2・int4・int8・text・varchar とのキャスト・比較は #4385 で実装済み（式・結果列専用。binary・列型・並べ替えなどの消費者は未対応で #3562 に残す） |
 | P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | 無い（`set_config('fandhe_db.tenant', ...)` は `42601` で固定）。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
@@ -202,6 +202,56 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | P8 | `pg_is_in_recovery()` | libpq・pgx・Npgsql（条件付き） | 無い |
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
 | P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | engine に実装があるが、棚卸しの呼び出し形（カタログの配列列を引数にする等）で通るかは確かめていない。実 SQL で確かめ、不足分を足す。§5 では I5 の前提。確かめる時期は §5 の「P 群と段の前後関係」に従う（U9 の決定により I5 の前） |
+
+#### P1 の実装（#4526）
+
+- 解決は字句解析の出口の 1 か所（`sql::pg_catalog_name`）。静的な表だけで決まり、カタログもテナントも読まない。
+  - 実装済みの組み込み関数の呼び出しと、綴りを持つ組み込み型の `::`・`CAST` は、未修飾と同じに解決する。
+  - それ以外の名前は、同名の UDF・ENUM があっても解決しない。型は `42704`。関数は式の束縛器まで届く位置で
+    `42883`、それより前に拒否する位置では下の表の応答になる。
+  - 保存される定義（ビュー・CHECK・索引式・生成列・DEFAULT・ポリシー・宣言的 UDF）は解決後の裸の名前で描画される。
+    許可表の全名は組み込みの予約名で、裸の呼び出しは組み込みとして解決する（SCHEMA 配下の同名の関数は修飾して
+    呼んだときだけ当たり、`search_path` では選ばれない）。このため再読込後も同じ組み込みに当たる。保存形式の変更は無い。
+- PostgreSQL 17.11 との差（`scripts/pg17_compare/pg_catalog_names/`。受け皿は #3562）。
+
+| 形 | PG17 | 本実装 |
+| -- | ---- | ------ |
+| 列型の `pg_catalog.int4` | 受理 | `0A000` |
+| `::pg_catalog.bpchar`・`_int4`、長さなしの `::pg_catalog.bit` | 受理 | `0A000` |
+| `::pg_catalog.char`（内部の `"char"` 型）・`name` | 受理 | `42704` |
+| `pg_catalog.int4 '1'`・`pg_catalog.int4(1)` | 受理 | `42601` |
+| `pg_catalog.position('a', 'b')` など関数形が無いもの | 受理 | `42883` |
+| `pg_catalog.row_number()`（`OVER` なし） | `42809` | `42883` |
+| 修飾子の引用・関数名の引用・`.` の前後の空白 | 受理 | `42601` |
+| `::pg_catalog.timetz`・`varbit` | 受理 | `42704` |
+| `timestamp with time zone`・`interval day` を `pg_catalog.` で修飾 | `42601` | `0A000` |
+| `double precision`・`character varying` を `pg_catalog.` で修飾 | `42601` | `42704` |
+| 関数の列名の大小（未修飾でも同じ） | 小文字 | 入力の綴り |
+| `current_schema()` の型 OID（未修飾でも同じ） | 19（`name`） | 25（`text`） |
+
+- 組み込みに無い修飾した関数名の応答は位置で違う。PostgreSQL 17 はどの位置でも `42883`。同名の UDF があっても
+  当たらない。
+  `FROM` 句以外は、未修飾の非組み込み名でも同じ SQLSTATE（拒否する段は本 Issue で変えていない）。
+
+| 位置 | 本実装 |
+| ---- | ------ |
+| 選択リスト・`WHERE`・`ORDER BY`・`GROUP BY`・`HAVING`、`UPDATE`／`DELETE` の `WHERE`、CTAS、ポリシー、`CREATE FUNCTION f(x) AS ..` の本体 | `42883` |
+| `INSERT` の `VALUES`・`UPDATE SET`・`DEFAULT`・`CHECK`・ビュー本文・実体化ビュー本文・`OVER ()`・`nosuch(*)`・`nosuch(DISTINCT n)` | `42601` |
+| 生成列の式 | `42P17` |
+| 索引式 | `0A000` |
+| `FROM` 句の関数（未修飾は `42883`） | `0A000` |
+| `LANGUAGE sql` の本体 | 定義は成功し、呼び出し時に `42883` |
+
+- `$n::型` と関数の引数の `$n` は未修飾でも未対応で、修飾形も同じ。
+- 棚卸しの再確認（§3.2 の固定コミットの `describe.c`・`base.py` の原文を 2026-12-22 に直接取得）。
+  - psql が修飾して呼ぶ名前のうち実装済みは `array_length`・`array_to_string`・`lower`・`string_agg`、型は
+    `oid`・`int2`・`text`・`regproc`・`regtype`・`regnamespace`。
+  - 未実装は `format_type`・`pg_get_*`・`*_is_visible`・`obj_description`・`quote_ident`・`quote_literal`・`format`・
+    `btrim`・`concat_ws`・`array_upper`・`current_setting`・`version` などで、`42883` になる（#4528・#3346）。型は
+    `regclass`・`regprocedure`（#4387・#4388）、`regoperator`・`regdictionary`・`char`（#3562）。
+  - FROM 句の `pg_catalog.unnest`・`generate_series` は #4532・#4533。`OPERATOR(...)`・`COLLATE pg_catalog.default` は #4527 で実装済み（§3.4 の P2）。
+  - SQLAlchemy の `base.py` には、修飾して呼ぶ SQL の文字列はコメント例の `pg_get_constraintdef` だけだった
+    （クエリは Python の式で組み立てるため、送る形は未検証）。
 
 ## 4. 決定
 
@@ -564,6 +614,19 @@ SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同�
 - 冪等: `oid_ddl::backfill_object_in_txn` は既存の行を消さず値も変えない（取り残しを払い直す作成時の結線とは別）。読み取りの段階（`backfill_needed`）で不足が無ければ write txn も先取りの commit も開かない。batch は 256 件かつ最悪値（表 360・ビュー 3・ENUM 型 2・他 1）の合計が `OID_TXN_RESERVE` 以下で、batch ごとに先取り → write txn（対象を読み直す）→ commit する。途中の異常終了は再実行で重複・欠落なく完了する（欠番は残りうる）
 - 失敗の扱い: 範囲の枯渇・台帳の破損・上限超過はそのテナントだけを見送る（`skipped_tenants`。他テナントは続ける）。読み書き（redb）の失敗は `Err` で起動を拒否する。エラー・標準エラーは固定文言と件数だけ
 - 対象外にした判断: `OidObjectKind::Schema`（SCHEMA 自体の OID）は作成時の結線が無いため後付けだけを入れない。`public` の表・ビュー等と従属物は #4384。`public` から SCHEMA へ移したオブジェクト（移動時は OID を持たない）は、この付与で OID が付く
+- 追記: SCHEMA 自体の OID は、下の「実装記録（#4552）」で作成時の結線と後付けを入れた
+
+**実装記録（#4552）**（自動運転下の判断を含む。オーナーの確認待ち）:
+
+- 鍵: `#<schema_id>`（内部 ID だけで末尾の `.` は付けない）。改名で変わらず単射で、`DROP SCHEMA` の安全網の範囲 `#<id>.`..`#<id>/` に入らないため、`SCHEMA_KINDS` には足さず削除本体が点削除する。内部 ID は鍵の中だけに置き、応答・ログ・付与順には使わない
+- 払い出し位置: `create_schema_in_txn` の 1 か所（autocommit・明示 Tx・暗黙 Tx・要素つき）。guard が無い直接呼び出しでは何もしない。`ALTER SCHEMA ... RENAME` は鍵が変わらないためコードを変えない
+- 先取り: 裸の `CREATE SCHEMA` も autocommit で先取りする。静的に拒否する名前（不正な識別子・予約名・組み込み名）では先取りせず、拒否が追加の commit や writer の競合（`55P03`）に化けないようにする
+- 起動時の付与: 順序は `(SCHEMA 名, 順位 0)` で、同じ SCHEMA の配下より先。生存確認は batch ごとに 1 回、自テナントの SCHEMA 範囲だけを走査し、他テナント・消えた ID へは払い出さない
+- 受け入れる挙動の変化
+  - SCHEMA を持たないテナントの明示 Tx が DML で始まり、後から `CREATE SCHEMA` が来ると、プロセス内の初回は `CREATE SCHEMA` が `54000` になる（再試行で成功する）。「実装記録（#4462）」の受け入れる劣化と同じ契約を広げる
+  - 復元・昇格の後の停止中は、新規の `CREATE SCHEMA` も `55000` になる。既存名への `IF NOT EXISTS`・`DROP`・`RENAME` は通る
+  - 既存名への `CREATE SCHEMA IF NOT EXISTS` も、プロセス内の初回は先取りの commit を起こしうる（払い出しはしない）
+- カタログの参照は `0A000` のまま。`pg_temp` の OID は対象外
 
 **実装記録（#4383）**（自動運転下の判断を含む。オーナーの確認待ち）:
 
@@ -743,7 +806,8 @@ O7 の「P 群は段 1 の前に置く」は、2026-12-13 の U9 の決定で §
 **実装記録（#4386）**:
 
 - 組み込みの固定行は PG17 実測で生成した（`information_schema` は 13283）。解決の読み取り元は文と同じ（明示 Tx の書き込み Tx または新しい読み取り Tx）。
-- 共有の `public` のオブジェクトとスキーマは OID を持たないため `0A000`。スキーマ自身の OID 払い出しの受け皿 Issue は無く、オーナー判断が要る。
+- 共有の `public` のオブジェクトは OID を持たないため `0A000`。
+- 追記: 利用者の SCHEMA 自身の OID は #4552 で割り当てた（D4 の「実装記録（#4552）」）。`regnamespace` の入出力は #4553 で実装した。台帳は USAGE を通った自テナントの SCHEMA だけを同じ読み取り元・同じテナントのスコープで点引きし（全体の逆引きはしない）、行の無い SCHEMA の名前は `0A000` にする。内部 ID は鍵の中だけで使う。
 - Tx 内で未コミットの ENUM は、解決の読み取り元が書き込み Tx（`TxnReadSource::Writer`）のため、同一 Tx 内では見える。
 - 共有の `public` の ENUM は列挙せず、必要な名前だけを点引きする。件数の上限は自テナント分にだけかける（D1）。
 - D2 の実装: ルーチンの本体・`DO`・トリガの `WHEN`・CTAS の実行中は解決を無効にする（`RegBlock`）。関数と `WHEN` は定義時にも本体の字句で拒否する（`EXECUTE` の文字列と `DO` は実行時だけ）。

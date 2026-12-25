@@ -54,6 +54,8 @@
 //!   重複作成・Bind のパラメータ数不一致・format code の個数不正・値不正（0/1 以外）・パラメータ binary 値の
 //!   長さ不正（WIRE-14）・結果 format code の個数不正・値不正（[`result_encoder::BinaryFormatError`]）・
 //!   body の構造不正（NUL 終端欠落・余剰バイト・負の件数・非 UTF-8・種別バイト不正）・プレースホルダ数超過（WIRE-12）
+//!   （失敗した Tx の中の Describe(Portal)・Execute は、portal が無くても `25P02`。生きている portal の Describe は、
+//!   結果列を持てば `25P02`、持たなければ `NoData`）
 //! - `0A000`（`FeatureNotSupported`。「未対応機能」区分を fail-closed なガードとして流用）: Bind の binary
 //!   パラメータで対象スロットが復号非対応（int4/int8/float4/float8/bool/bytea/uuid・numeric〔`NUMERIC` 列・`id`
 //!   スロット〕・time/timestamptz・text 系以外。WIRE-12）・結果 format code が非対応型の列を binary 指定
@@ -910,9 +912,6 @@ struct CursorBinding {
     cursor_id: u64,
     /// Bind 時に `WITH HOLD` の個体へ束縛したか（Describe(Portal) の個体照合・D4 再検査の対象）。
     hold: bool,
-    /// Bind 時に held 登録簿（持ち越した個体）へ束縛したか。失敗済みの Tx では登録簿を引けないため、
-    /// Describe(Portal) の拒否の判別はこの記録で行う（`hold` は Tx 登録簿の `WITH HOLD` も含む）。
-    in_held_registry: bool,
 }
 
 impl CursorBinding {
@@ -940,6 +939,8 @@ struct Portal {
     /// この portal を作った statement 名（Close(Statement) が派生 portal も
     /// 連動して閉じるために使う）。
     source_statement: String,
+    /// 登録時の [`PortalStore::deallocate_epoch`]（[`PortalStore::insert`] が入れる）。
+    deallocate_epoch: u64,
     body: PortalBody,
     /// Bind 時点で `describe_parsed_in_session`（`PortalBody::Parsed`）から
     /// 求めた結果列（`PortalBody::Empty` は常に `None`）。Describe(Portal) の
@@ -1022,7 +1023,11 @@ impl RetainedCursorSink for Option<&mut engine::sql::transaction::SessionTransac
 
 /// 応答を届けられなかった取得が動かした個体を、hold を問わず id で閉じる
 /// （`moved` は実行直後の `take_cursor_motion`。位置だけが進んだ個体を `ROLLBACK TO` の後に残さない）。
-fn close_moved(txn: &mut engine::sql::transaction::SessionTransaction<'_>, moved: Option<u64>) {
+/// 簡易クエリ（`simple_query`）と共有する。
+pub(crate) fn close_moved(
+    txn: &mut engine::sql::transaction::SessionTransaction<'_>,
+    moved: Option<u64>,
+) {
     if let Some(id) = moved {
         let _ = txn.close_cursor_by_id(id);
     }
@@ -1086,6 +1091,9 @@ fn abandon_resumed_portal(
 /// 接続単位で portal を保持する（[`PreparedStatementStore`] と同型の設計）。
 pub(crate) struct PortalStore {
     portals: std::collections::HashMap<String, Portal>,
+    /// `DEALLOCATE ALL` の回数（Issue #4575）。これより前に登録した portal は、名前付きの文の名前と
+    /// 結び付けない（[`Self::remove_all_for_statement`]）。
+    deallocate_epoch: u64,
 }
 
 #[derive(Debug)]
@@ -1100,13 +1108,14 @@ impl PortalStore {
     fn new() -> Self {
         PortalStore {
             portals: std::collections::HashMap::new(),
+            deallocate_epoch: 0,
         }
     }
 
     fn insert(
         &mut self,
         name: String,
-        portal: Portal,
+        mut portal: Portal,
         sink: &mut dyn RetainedCursorSink,
     ) -> Result<(), PortalStoreError> {
         let is_anonymous = name.is_empty();
@@ -1132,6 +1141,7 @@ impl PortalStore {
             Some(total) if total <= MAX_BOUND_PARAM_BYTES_PER_SESSION => {}
             _ => return Err(PortalStoreError::BoundBytesExceeded),
         }
+        portal.deallocate_epoch = self.deallocate_epoch;
         if let Some(replaced) = self.portals.insert(name, portal) {
             release_portal(&replaced, sink);
         }
@@ -1227,15 +1237,23 @@ impl PortalStore {
         }
     }
 
-    /// Close(Statement) が対象 statement から作った portal をまとめて閉じる
-    /// （PostgreSQL と同じ挙動）。
+    /// `DEALLOCATE ALL` を記録する。portal は書き換えず、残す。
+    fn note_deallocate_all(&mut self) {
+        self.deallocate_epoch = self.deallocate_epoch.saturating_add(1);
+    }
+
+    /// Close(Statement) が対象 statement から作った portal をまとめて閉じる。
+    /// プロトコル文書の記述に従う。PostgreSQL 17 の実装は閉じない（`docs/design/discard-all.md`「PG17 との差」）。
     fn remove_all_for_statement(
         &mut self,
         statement_name: &str,
         sink: &mut dyn RetainedCursorSink,
     ) {
+        let epoch = self.deallocate_epoch;
         self.portals.retain(|_, p| {
-            let drop_it = p.source_statement == statement_name;
+            // 無名の文は `DEALLOCATE ALL` で消えないため、名前だけで照合する。
+            let drop_it = p.source_statement == statement_name
+                && (statement_name.is_empty() || p.deallocate_epoch == epoch);
             if drop_it {
                 release_portal(p, sink);
             }
@@ -1272,13 +1290,38 @@ impl PortalStore {
     }
 }
 
+/// Tx 未開始の区間から、割り込んだ簡易クエリ 1 通へ引き継ぐ内容（Issue #4540）。
+pub(crate) struct CarriedSection {
+    /// `ROLLBACK` で戻すセッションの写し。
+    pub(crate) session_snapshot: SessionState,
+    /// 取り消せない効果があるか。真なら `ROLLBACK` を `25P01` で拒否する。
+    pub(crate) autocommitted_effect: bool,
+}
+
 /// Idle 中の Sync 区間の状態（Issue #4321・WIRE-11）。区間の最初の Execute で作り、Sync・昇格・
-/// 区間内の `COMMIT`／`ROLLBACK`・失敗の巻き戻しで破棄する。
+/// 区間内の `COMMIT`／`ROLLBACK`（区間 Tx が未開始でも。Issue #4540）・`DISCARD ALL`・失敗の巻き戻しで
+/// 破棄する。
 pub(crate) struct SyncSection {
-    /// 区間の最初の Execute 時点の `SessionState`。区間 Tx の失敗時の巻き戻し先。
-    session_snapshot: SessionState,
-    /// 区間 Tx（暗黙 Tx）を開始済みか。真なのに Tx が無ければ、報告なしに失われたとみなす（生存印）。
-    tx_started: bool,
+    /// 区間の最初の Execute 時点の `SessionState`。失敗時に設定を戻す先と、Tx を開始していない区間の
+    /// `ROLLBACK` の戻り先。
+    start: SessionState,
+    /// 区間 Tx（暗黙 Tx）の開始直前の `SessionState`。`Some` は開始済みを表し、Tx が無ければ報告なしに
+    /// 失われたとみなす（生存印）。
+    tx_start: Option<SessionState>,
+    /// 区間 Tx に載せずに実行した文が `ROLLBACK` で取り消せない効果を持ちうるか。真なら Tx の外の
+    /// `ROLLBACK` を `25P01` で拒否する（破棄できたように見せない）。
+    autocommitted_effect: bool,
+}
+
+impl SyncSection {
+    /// 失敗した区間のセッションを戻す。区間 Tx があれば開始直前の全体へ戻したうえで、設定だけを
+    /// 区間の開始時点へ戻す（Tx の開始前に自動コミットされた DDL・一時表は残る。Issue #4554）。
+    fn restore_after_failure(self, session: &mut SessionState) {
+        if let Some(tx_start) = self.tx_start {
+            *session = tx_start;
+        }
+        session.restore_settings_from(&self.start);
+    }
 }
 
 /// 接続単位の拡張クエリプロトコル状態（`handshake` の接続ループが
@@ -1327,29 +1370,48 @@ impl ExtendedQueryState {
         }
     }
 
-    /// 区間 Tx を開始済みの区間を破棄し、Tx の残骸を abort してセッションを区間開始時点へ戻す。
-    /// 失敗（`ignore_till_sync`）・簡易クエリの割り込み・生存印の違反で呼ぶ。Tx 未開始の区間は
-    /// 巻き戻さず破棄だけ行う（自動コミット済みの文を戻さない）。冪等。
+    /// 区間を破棄し、区間 Tx の残骸を abort して、設定を区間の開始時点へ戻す
+    /// （[`SyncSection::restore_after_failure`]）。失敗（`ignore_till_sync`）・簡易クエリの割り込み・
+    /// 生存印の違反で呼ぶ。失敗した場合以外では呼ばない。冪等。
     pub(crate) fn rollback_section(
         &mut self,
         session: &mut SessionState,
         txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     ) {
         if let Some(section) = self.section.take() {
-            if section.tx_started {
+            if section.tx_start.is_some() {
                 txn.abort_implicit();
-                *session = section.session_snapshot;
             }
+            section.restore_after_failure(session);
         }
+    }
+
+    /// Sync の前に届いた簡易クエリのために区間を手放す（Issue #4540）。Tx 未開始の区間の写しと効果の記録を
+    /// 返し、直後の簡易クエリの `ROLLBACK` が拡張クエリと同じ判定をできるようにする。区間は残さない。
+    pub(crate) fn hand_over_section_to_simple_query(&mut self) -> Option<CarriedSection> {
+        self.section
+            .take()
+            .filter(|s| s.tx_start.is_none())
+            .map(|s| CarriedSection {
+                session_snapshot: s.start,
+                autocommitted_effect: s.autocommitted_effect,
+            })
     }
 
     /// 区間内の文が成功した直後の区間の更新（[`SyncSection`] の寿命表）。
     fn finish_section_statement(
         &mut self,
+        session: &mut SessionState,
         txn: &engine::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
     ) -> Result<(), engine::sql::allowlist::SqlSurfaceError> {
-        let Some(section) = self.section.as_ref() else {
+        // `DISCARD ALL` は PG17 と同じく即時に確定するため区間を終える。以後の Execute は初期化後の状態を
+        // 写した新しい区間を作り、失敗しても前のロール・設定へ戻さない（Issue #3545・#4575）。
+        if matches!(parsed.peel_session_route(), ParsedSql::DiscardAll) {
+            self.section = None;
+            return Ok(());
+        }
+        let Some(section) = self.section.as_mut() else {
             return Ok(());
         };
         use engine::sql::transaction::{TransactionStatus, TxnControl};
@@ -1357,15 +1419,25 @@ impl ExtendedQueryState {
             self.section = None;
             return Ok(());
         }
-        if section.tx_started && !txn.is_sync_section_active() {
-            let ends_section = matches!(
-                parsed.peel_session_route(),
-                ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
-                    control: TxnControl::Commit | TxnControl::Rollback,
-                    ..
-                })
-            );
-            if ends_section {
+        let ends_with = match parsed.peel_session_route() {
+            ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
+                control: control @ (TxnControl::Commit | TxnControl::Rollback),
+                ..
+            }) => Some(*control),
+            _ => None,
+        };
+        if section.tx_start.is_none() {
+            // Tx を開始していない区間の `COMMIT`／`ROLLBACK`。区間を終え、`ROLLBACK` はセッションを
+            // 区間の写しへ戻す（永続側の効果が無いことは実行前に確かめている）。
+            if let Some(control) = ends_with {
+                if let Some(section) = self.section.take() {
+                    if control == TxnControl::Rollback {
+                        *session = section.start;
+                    }
+                }
+            }
+        } else if !txn.is_sync_section_active() {
+            if ends_with.is_some() {
                 self.section = None;
                 return Ok(());
             }
@@ -1387,7 +1459,7 @@ impl ExtendedQueryState {
         let lost = self
             .section
             .as_ref()
-            .is_some_and(|s| s.tx_started && !txn.is_sync_section_active());
+            .is_some_and(|s| s.tx_start.is_some() && !txn.is_sync_section_active());
         if !lost {
             return None;
         }
@@ -1450,18 +1522,22 @@ impl ExtendedQueryState {
     /// `DISCARD ALL` の成功後に接続の準備済み文・portal を初期化する（Issue #3545。`handshake::post_auth_loop` が
     /// 次の要求の処理の前に、[`engine::sql::transaction::SessionTransaction::take_discard_all`] が真のときだけ呼ぶ）。
     ///
-    /// 名前付きの準備済み文と全 portal（名前付き・無名）を破棄し、無名の準備済み文は残す。Sync 区間の巻き戻し先は
-    /// 初期化後のセッションへ差し替え、前のロール・設定へ戻る経路を残さない。
+    /// 名前付きの準備済み文と全 portal（名前付き・無名）を破棄し、無名の準備済み文は残す。Sync 区間は
+    /// 実行の直後に終えている（[`Self::finish_section_statement`]）。
     pub(crate) fn discard_all(
         &mut self,
-        session: &SessionState,
         txn: &mut engine::sql::transaction::SessionTransaction<'_>,
     ) {
         self.statements.remove_all_named();
         self.portals.clear_all(txn);
-        if let Some(section) = self.section.as_mut() {
-            section.session_snapshot = session.clone();
-        }
+    }
+
+    /// `DEALLOCATE ALL` の成功後に名前付きの準備済み文を外す（Issue #4575）。無名の文と portal は PG17 と同じく
+    /// 残す。残した portal が同じ名前への後の `Close(S)` で閉じないよう、portal 側の世代も進める（`handshake::post_auth_loop` が [`engine::sql::transaction::SessionTransaction::take_deallocate_all`]
+    /// が真のときだけ呼ぶ）。
+    pub(crate) fn deallocate_all(&mut self) {
+        self.statements.remove_all_named();
+        self.portals.note_deallocate_all();
     }
 
     /// Sync を越えて保持した名前付き portal のうち、所属トランザクションが
@@ -2158,24 +2234,10 @@ fn describe_statement_rejected_while_failed(statement: &PreparedStatement) -> bo
     }
 }
 
-/// 失敗済みの Tx の Describe(Portal) を `25P02` で拒否する portal か。held 登録簿の個体へ束縛した
-/// `FETCH`、および束縛を欠く `FETCH`（held を否定できないため fail-closed）が対象。
-fn describe_portal_rejected_while_failed(portal: &Portal, current_generation: Option<u64>) -> bool {
-    let PortalBody::Parsed(parsed) = &portal.body else {
-        return false;
-    };
-    if !matches!(
-        parsed.peel_session_route(),
-        ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
-    ) {
-        return false;
-    }
-    // Sync なしで COMMIT を越えた `WITH HOLD` は Bind 時に Tx 登録簿でも現在は held 登録簿に在るため、
-    // 世代の不一致でも拒否する（fail-closed）。
-    portal
-        .cursor_binding
-        .as_ref()
-        .is_none_or(|b| b.in_held_registry || (b.hold && b.txn_generation != current_generation))
+/// 失敗済みの Tx の Describe(Portal) を `25P02` で拒否する portal か。結果列を持つ portal が対象で、
+/// 結果列の無い portal（`ROLLBACK` など）は `NoData` を返す（PostgreSQL 17 と同じ）。
+fn describe_portal_rejected_while_failed(portal: &Portal) -> bool {
+    portal.columns.is_some()
 }
 
 fn handle_describe_body(
@@ -2270,14 +2332,22 @@ fn handle_describe_body(
             Ok(DescribeResult::Statement(columns, param_oids))
         }
         TargetKind::Portal => {
-            let portal = state
-                .portals
-                .get(&msg.name)
-                .ok_or(HandlerError::UnknownPortal)?;
+            let failed = txn.status() == engine::sql::transaction::TransactionStatus::Failed;
+            // 失敗済みの Tx では、破棄済みの portal と未登録の名前を区別せず `25P02` にする
+            // （Execute と同じ。未通知の `54000` は消費しない）。
+            let Some(portal) = state.portals.get(&msg.name) else {
+                return Err(if failed {
+                    HandlerError::Sql(
+                        engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
+                    )
+                } else {
+                    HandlerError::UnknownPortal
+                });
+            };
             // `WITH HOLD` の個体へ束縛した `FETCH` portal は、列を返す前に個体の照合と D4 の再検査を行う。
-            // 失敗済みの Tx は、held 登録簿の個体への `FETCH` を照会も閉鎖もせず `25P02` で拒否する。
-            if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
-                if describe_portal_rejected_while_failed(portal, txn.in_transaction_generation()) {
+            // 失敗済みの Tx は、照会も閉鎖もせず、結果列を持つ portal を `25P02` で拒否する。
+            if failed {
+                if describe_portal_rejected_while_failed(portal) {
                     return Err(HandlerError::Sql(
                         engine::sql::allowlist::SqlSurfaceError::InFailedSqlTransaction,
                     ));
@@ -2645,6 +2715,7 @@ fn handle_bind_body(
     };
     let portal = Portal {
         source_statement: msg.statement_name,
+        deallocate_epoch: 0,
         body: portal_body,
         columns,
         result_formats,
@@ -2860,7 +2931,6 @@ fn fetch_cursor_binding(
                 txn_generation: txn.active_generation(),
                 cursor_id,
                 hold,
-                in_held_registry: txn.cursor_in_held_registry(name),
             })
         }
         _ => None,
@@ -3024,16 +3094,39 @@ fn execute_portal<'e, S: WireStream>(
         // 暗黙 Tx（writer 保持）を始める。権限ゲートの読み取りが Tx の開始後の状態を見るよう、ゲートより前に行う。
         // Tx が無い文（読み取り・自動コミットでしか受理されない文・SKIP LOCKED で取れなかった文）は単独で実行する。
         if txn.status() == engine::sql::transaction::TransactionStatus::Idle {
+            // 失われた区間 Tx への `COMMIT`／`ROLLBACK` を成功に見せないため、実行の前に生存を検査する。
+            if let Some(err) = state.check_section_alive(session, txn) {
+                if let Some(portal) = state.portals.get_mut(portal_name) {
+                    set_state(portal, PortalState::Failed, &mut *txn);
+                }
+                return Err(err);
+            }
             let section = state.section.get_or_insert_with(|| SyncSection {
-                session_snapshot: session.clone(),
-                tx_started: false,
+                start: session.clone(),
+                tx_start: None,
+                autocommitted_effect: false,
             });
-            if EngineCore::sync_section_starts_with(&parsed) {
-                // 巻き戻し先は Tx 開始の直前の状態にする（Tx 開始前に自動コミットされた `SET`・DDL は戻さない）。
-                section.session_snapshot = session.clone();
-                match engine.begin_sync_section_transaction(txn, &section.session_snapshot, &parsed)
-                {
-                    Ok(started) => section.tx_started = started,
+            if section.autocommitted_effect
+                && matches!(
+                    parsed.peel_session_route(),
+                    ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
+                        control: engine::sql::transaction::TxnControl::Rollback,
+                        ..
+                    })
+                )
+            {
+                if let Some(portal) = state.portals.get_mut(portal_name) {
+                    set_state(portal, PortalState::Failed, &mut *txn);
+                }
+                return Err(HandlerError::Sql(
+                    engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction,
+                ));
+            }
+            if EngineCore::sync_section_starts_with(session, &parsed) {
+                // Tx の巻き戻し先は開始の直前の状態にする（開始前に自動コミットされた DDL は残す）。
+                let tx_start = session.clone();
+                match engine.begin_sync_section_transaction(txn, &tx_start, &parsed) {
+                    Ok(started) => section.tx_start = started.then_some(tx_start),
                     Err(e) => {
                         if let Some(portal) = state.portals.get_mut(portal_name) {
                             set_state(portal, PortalState::Failed, &mut *txn);
@@ -3041,6 +3134,16 @@ fn execute_portal<'e, S: WireStream>(
                         return Err(HandlerError::Sql(e));
                     }
                 }
+            }
+            // Tx に載らない文は実行の前に効果を記録する（`COPY` の早期 return より前）。判定できなければ
+            // 効果ありに倒す。
+            if section.tx_start.is_none() {
+                let no_effect = state
+                    .portals
+                    .get(portal_name)
+                    .and_then(|portal| portal.prepared_snapshot.as_deref())
+                    .is_some_and(EngineCore::rollback_leaves_no_effect);
+                section.autocommitted_effect |= !no_effect;
             }
         }
 
@@ -3133,10 +3236,11 @@ fn execute_portal<'e, S: WireStream>(
             // `lastval()` は読み取りのみ。`setval`・`nextval` は永続状態を書くため下の既定（autocommit なら
             // commit 成功境界を越える）へ落とす（TABLE-24・Issue #1691）。
             ParsedSql::SequenceFunction(f) if !f.writes() => false,
+            // Tx の外の `COMMIT` は何も commit しない（Issue #4540）。
             ParsedSql::Transaction(engine::sql::transaction::ValidatedTxnControl {
                 control: engine::sql::transaction::TxnControl::Commit,
                 ..
-            }) => true,
+            }) => was_active_before_execution,
             ParsedSql::Transaction(_) => false,
             // Issue #1129: `SHOW`・`EXPLAIN ... PARTITIONED` は読み取りのみで commit を伴わない
             // （`CANCEL` と分割実行 DML は書き込みとして下の既定へ落とす）。
@@ -3233,7 +3337,9 @@ fn execute_portal<'e, S: WireStream>(
         // 区間の後始末。明示 Tx へ昇格した、または区間内の `COMMIT`／`ROLLBACK` が完了したら区間は終わる。
         // 区間 Tx が文の成功後に黙って消えていれば、成功を報告せずエラーにする（fail-closed）。
         let outcome = match outcome {
-            Ok(o) => state.finish_section_statement(txn, &parsed).map(|()| o),
+            Ok(o) => state
+                .finish_section_statement(session, txn, &parsed)
+                .map(|()| o),
             err => err,
         };
         let pending_notices = notices.finish();
@@ -3708,13 +3814,12 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
     state.ignored_copy_messages = 0;
 
     let mut sync_error: Option<HandlerError> = None;
-    if let Some(section) = state.section.take() {
-        if section.tx_started {
-            if failed {
-                // 失敗の片付けは `post_auth_loop` が済ませている。残っていれば防御的に破棄する。
-                txn.abort_implicit();
-                *session = section.session_snapshot;
-            } else if txn.is_sync_section_active() {
+    if failed {
+        // 失敗の片付けは `post_auth_loop` が済ませている。残っていれば（Tx 未開始の区間を含め）防御的に戻す。
+        state.rollback_section(session, txn);
+    } else if let Some(section) = state.section.take() {
+        if section.tx_start.is_some() {
+            if txn.is_sync_section_active() {
                 // commit 前に読む。行ロックだけの区間は実際の commit を行わないため注入の対象外にする。
                 #[cfg(feature = "fault-injection")]
                 let had_writes = txn.implicit_has_writes();
@@ -3738,7 +3843,11 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
                             ))));
                         }
                     }
-                    Err(e) => sync_error = Some(HandlerError::Sql(e)),
+                    Err(e) => {
+                        // commit の失敗は Tx 開始時点までしか戻らないため、設定は区間の開始時点へ戻す。
+                        section.restore_after_failure(session);
+                        sync_error = Some(HandlerError::Sql(e));
+                    }
                 }
             } else {
                 // 報告なしに失われた区間 Tx（期限切れなど）。成功に見せず ErrorResponse で知らせる。
@@ -3788,8 +3897,8 @@ pub(crate) fn handle_sync<'e, S: WireStream>(
 // ---------------------------------------------------------------------------
 
 /// Close（'C'）を処理する。statement 対象はその statement から作られた
-/// portal もまとめて閉じる。存在しない名前を渡しても失敗させない
-/// （PostgreSQL と同じ挙動）。
+/// portal もまとめて閉じる（PostgreSQL 17 の実装は閉じない。`docs/design/discard-all.md`）。存在しない名前を
+/// 渡しても失敗させない（これは PostgreSQL と同じ挙動）。
 pub(crate) fn handle_close<S: WireStream>(
     stream: &mut S,
     state: &mut ExtendedQueryState,
@@ -4601,47 +4710,15 @@ mod tests {
     }
 
     #[test]
-    fn describe_portal_rejection_ignores_non_fetch_portals() {
-        assert!(!describe_portal_rejected_while_failed(
-            &portal_with_bound_bytes(0),
-            None
-        ));
+    fn describe_portal_rejection_depends_only_on_result_columns() {
+        let mut p = portal_with_bound_bytes(0);
+        p.columns = None;
+        assert!(!describe_portal_rejected_while_failed(&p));
+        p.columns = Some(Vec::new());
+        assert!(describe_portal_rejected_while_failed(&p));
         assert!(!describe_statement_rejected_while_failed(
             &PreparedStatement::Empty
         ));
-    }
-
-    #[test]
-    fn describe_portal_rejection_covers_hold_portal_promoted_across_commit() {
-        use engine::kernel::CpuScalarProvider;
-        use engine::storage::Storage;
-        let path = std::env::temp_dir().join(format!(
-            "portal-desc-{}-{:?}.redb",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let storage = Storage::open(&path).expect("open storage");
-        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
-        let parsed = core.parse_sql("FETCH 1 FROM c").expect("parse fetch");
-        let mut p = portal_with_bound_bytes(0);
-        p.body = PortalBody::Parsed(Box::new(parsed));
-        let binding = |generation, in_held_registry| CursorBinding {
-            cursor_name: "c".into(),
-            txn_generation: generation,
-            cursor_id: 1,
-            hold: true,
-            in_held_registry,
-        };
-        // Bind 時は Tx 登録簿で、Sync なしの COMMIT で held へ昇格した個体（世代が現在と異なる）。
-        p.cursor_binding = Some(binding(Some(1), false));
-        assert!(describe_portal_rejected_while_failed(&p, Some(2)));
-        // 同じ Tx の世代の個体は拒否しない。
-        assert!(!describe_portal_rejected_while_failed(&p, Some(1)));
-        p.cursor_binding = Some(binding(None, true));
-        assert!(describe_portal_rejected_while_failed(&p, Some(2)));
-        p.cursor_binding = None;
-        assert!(describe_portal_rejected_while_failed(&p, Some(2)));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -4698,7 +4775,6 @@ mod tests {
             txn_generation: Some(1),
             cursor_id,
             hold: true,
-            in_held_registry: true,
         });
         p.bound_txn_generation = Some(1);
         p.state = state;
@@ -4954,6 +5030,7 @@ mod tests {
     fn portal_with_bound_bytes(bound_bytes: usize) -> Portal {
         Portal {
             source_statement: String::new(),
+            deallocate_epoch: 0,
             prepared_snapshot: None,
             relation_identity: Default::default(),
             body: PortalBody::Empty,
@@ -5145,6 +5222,7 @@ mod tests {
                     format!("p{i}"),
                     Portal {
                         source_statement: String::new(),
+                        deallocate_epoch: 0,
                         prepared_snapshot: None,
                         relation_identity: Default::default(),
                         body: PortalBody::Empty,
@@ -5164,6 +5242,7 @@ mod tests {
             format!("p{MAX_PORTALS_PER_SESSION}"),
             Portal {
                 source_statement: String::new(),
+                deallocate_epoch: 0,
                 prepared_snapshot: None,
                 relation_identity: Default::default(),
                 body: PortalBody::Empty,
@@ -5188,6 +5267,7 @@ mod tests {
                 String::new(),
                 Portal {
                     source_statement: String::new(),
+                    deallocate_epoch: 0,
                     prepared_snapshot: None,
                     relation_identity: Default::default(),
                     body: PortalBody::Empty,
@@ -5207,6 +5287,7 @@ mod tests {
                 "named".to_string(),
                 Portal {
                     source_statement: String::new(),
+                    deallocate_epoch: 0,
                     prepared_snapshot: None,
                     relation_identity: Default::default(),
                     body: PortalBody::Empty,
@@ -5235,6 +5316,7 @@ mod tests {
                 "p1".to_string(),
                 Portal {
                     source_statement: "stmt1".to_string(),
+                    deallocate_epoch: 0,
                     prepared_snapshot: None,
                     relation_identity: Default::default(),
                     body: PortalBody::Empty,
@@ -5254,6 +5336,7 @@ mod tests {
                 "p2".to_string(),
                 Portal {
                     source_statement: "stmt2".to_string(),
+                    deallocate_epoch: 0,
                     prepared_snapshot: None,
                     relation_identity: Default::default(),
                     body: PortalBody::Empty,
@@ -5277,6 +5360,7 @@ mod tests {
     fn portal_bound_at(generation: Option<u64>, survived_sync: bool) -> Portal {
         Portal {
             source_statement: String::new(),
+            deallocate_epoch: 0,
             prepared_snapshot: None,
             relation_identity: Default::default(),
             body: PortalBody::Empty,
@@ -5498,6 +5582,104 @@ mod tests {
             out.is_empty(),
             "no rows may be written after a failed resume"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 開始済みの区間 Tx が失われていれば、`COMMIT`／`ROLLBACK` は成功にならない（Issue #4540）。
+    #[test]
+    fn lost_section_tx_is_not_reported_as_success_by_commit_or_rollback() {
+        use engine::kernel::CpuScalarProvider;
+        use engine::storage::Storage;
+        let path = std::env::temp_dir().join(format!(
+            "section-lost-{}-{:?}.redb",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let storage = Storage::open(&path).expect("open storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        for sql in ["COMMIT", "ROLLBACK"] {
+            let mut session = engine::sql::mode::SessionState::default();
+            let mut txn = engine::sql::transaction::SessionTransaction::new(
+                engine::sql::transaction::TransactionLimits::default(),
+            );
+            let mut state = ExtendedQueryState::new();
+            state.section = Some(SyncSection {
+                start: session.clone(),
+                tx_start: Some(session.clone()),
+                autocommitted_effect: false,
+            });
+            let mut portal = portal_with_bound_bytes(0);
+            portal.body = PortalBody::Parsed(Box::new(core.parse_sql(sql).expect("parse")));
+            portal.state = PortalState::Ready;
+            let mut sink = Recorder::default();
+            state
+                .portals
+                .insert("p".to_string(), portal, &mut sink)
+                .map_err(|_| ())
+                .expect("insert");
+            let mut out: Vec<u8> = Vec::new();
+            let got = execute_portal(
+                &mut VecStream(&mut out),
+                &core,
+                &test_ctx(),
+                &mut session,
+                &mut txn,
+                &mut state,
+                "p",
+                0,
+            );
+            assert!(
+                matches!(got, Err(HandlerError::Internal(_))),
+                "{sql}: a lost section must be reported as an internal error"
+            );
+            assert!(state.section.is_none(), "{sql}");
+            assert!(out.is_empty(), "{sql}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 失敗した区間が Sync まで残っていれば、区間 Tx が未開始でも設定を区間の開始前へ戻す（Issue #4554）。
+    #[test]
+    fn sync_after_failure_restores_settings_of_a_leftover_section() {
+        use engine::kernel::CpuScalarProvider;
+        use engine::storage::Storage;
+        let path = std::env::temp_dir().join(format!(
+            "section-leftover-{}-{:?}.redb",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let storage = Storage::open(&path).expect("open storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client =
+            std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+        for started in [false, true] {
+            let mut session = engine::sql::mode::SessionState::default();
+            let start = session.clone();
+            core.execute_sql_in_session(&test_ctx(), &mut session, "SET statement_timeout = 1111")
+                .expect("set");
+            assert_ne!(session.statement_timeout(), start.statement_timeout());
+            let mut txn = engine::sql::transaction::SessionTransaction::new(
+                engine::sql::transaction::TransactionLimits::default(),
+            );
+            let mut state = ExtendedQueryState::new();
+            state.ignore_till_sync = true;
+            state.section = Some(SyncSection {
+                start: start.clone(),
+                tx_start: started.then(|| session.clone()),
+                autocommitted_effect: false,
+            });
+            std::io::Write::write_all(&mut client, &4i32.to_be_bytes()).expect("sync body");
+            let got = handle_sync(&mut server, &core, &mut session, &mut state, &mut txn);
+            assert!(matches!(got, Ok(LoopSignal::Continue)), "{started}");
+            assert!(state.section.is_none(), "{started}");
+            assert_eq!(
+                session.statement_timeout(),
+                start.statement_timeout(),
+                "{started}"
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 

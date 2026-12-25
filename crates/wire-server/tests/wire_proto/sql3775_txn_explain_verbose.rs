@@ -190,7 +190,7 @@ fn three_tenants_do_not_leak_into_verbose() {
     expect_tag(&mut solo, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_verbose_rejection_is_0a000_and_fails_the_tx() {
     let sql = "EXPLAIN (VERBOSE) SELECT id FROM u";

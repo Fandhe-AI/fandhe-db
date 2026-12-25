@@ -42,6 +42,7 @@ mod wire_json_column;
 mod wire_lateral;
 mod wire_like_quantified;
 mod wire_lock_table;
+mod wire_pg_catalog_names;
 mod wire_policy_ddl;
 mod wire_policy_using;
 mod wire_policy_with_check;

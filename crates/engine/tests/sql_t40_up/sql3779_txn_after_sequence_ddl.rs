@@ -268,11 +268,9 @@ fn lastval_history_survives_a_rolled_back_drop() {
     assert_eq!(cell_int(q.rows[0].cells.first()), 10);
 }
 
-/// 種類の違う取り直し・`RENAME TO` は固定文言の `0A000`（Tx は `Failed` または後続文が閉じる）のまま。
-/// 同じ種類の作り直し（`CREATE SEQUENCE s`）は Issue #3784 で受理した（`sql3784_matrix.rs`）。
-// tracked: #4335
+/// SEQUENCE の名前を表・ビュー・索引が取り直した後も読み取りを受理する（Issue #4335）。改名した旧名は無い。
 #[test]
-fn name_reuse_and_rename_stay_rejected() {
+fn name_reuse_is_accepted_and_renamed_name_is_gone() {
     for follow in [
         "CREATE TABLE s (id BIGINT PRIMARY KEY)",
         "CREATE VIEW s AS SELECT id FROM p",
@@ -283,14 +281,8 @@ fn name_reuse_and_rename_stay_rejected() {
         let mut txn = core.new_session_transaction();
         tx_ok(&core, &mut s, &mut txn, "BEGIN");
         tx_ok(&core, &mut s, &mut txn, "DROP SEQUENCE s");
-        if tx(&core, &mut s, &mut txn, follow).is_ok() {
-            // 作成は受理され、その後の文が固定文言の 0A000 で閉じる。
-            assert_eq!(
-                tx_code(&core, &mut s, &mut txn, "SELECT id FROM p"),
-                "0A000",
-                "{follow}"
-            );
-        }
+        tx_ok(&core, &mut s, &mut txn, follow);
+        tx_ok(&core, &mut s, &mut txn, "SELECT id FROM p");
     }
     let (core, _g) = world("sql3779-rename");
     let mut s = ddl_session();

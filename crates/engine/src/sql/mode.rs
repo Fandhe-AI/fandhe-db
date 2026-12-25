@@ -364,6 +364,108 @@ impl SessionState {
         }
     }
 
+    /// `SET`／`RESET` で変わる設定だけを `base` の値へ戻す（失敗した区間の巻き戻し。`base` は同じセッションの
+    /// 過去の写しに限る）。自動コミット済みの関数・一時表・シーケンス、認証時の束縛、reset 値は変えない。
+    /// `search_path` は世代と組で戻す。全フィールドを分解するため、追加時は扱いを決める必要がある。
+    pub fn restore_settings_from(&mut self, base: &SessionState) {
+        let SessionState {
+            search_mode,
+            ddl_allowed: _,
+            bootstrap_all_privileges: _,
+            udfs: _,
+            time_zone,
+            time_zone_reset: _,
+            temp_tables: _,
+            temp_rows: _,
+            sequences: _,
+            search_path,
+            search_path_epoch,
+            session_user: _,
+            resolution_tenant: _,
+            row_security_off,
+            row_security_reset_off: _,
+            statement_timeout_ms,
+            statement_timeout_reset_ms: _,
+            hnsw_ef_search,
+            hnsw_iterative_scan,
+            hnsw_max_scan_tuples,
+            in_txn_block: _,
+            hnsw_iterative_scan_local_restore,
+            hnsw_max_scan_tuples_local_restore,
+            current_role_id,
+            session_role_id: _,
+            default_access_mode,
+            default_isolation_level,
+            copy_target_pin: _,
+        } = base;
+        self.search_mode = *search_mode;
+        self.time_zone = time_zone.clone();
+        self.search_path = search_path.clone();
+        self.search_path_epoch = *search_path_epoch;
+        self.row_security_off = *row_security_off;
+        self.statement_timeout_ms = *statement_timeout_ms;
+        self.hnsw_ef_search = *hnsw_ef_search;
+        self.hnsw_iterative_scan = *hnsw_iterative_scan;
+        self.hnsw_max_scan_tuples = *hnsw_max_scan_tuples;
+        self.hnsw_iterative_scan_local_restore = *hnsw_iterative_scan_local_restore;
+        self.hnsw_max_scan_tuples_local_restore = *hnsw_max_scan_tuples_local_restore;
+        self.current_role_id = *current_role_id;
+        self.default_access_mode = *default_access_mode;
+        self.default_isolation_level = *default_isolation_level;
+    }
+
+    /// `RESET ALL` の実体: `SET` できる設定を起動時の値・既定へ戻す（範囲は `docs/design/discard-all.md`）。
+    ///
+    /// 現在ロール（PG17 と同じく戻さない）・一時表・UDF・採番・認証時の束縛・reset 値・Tx のアクセスモードは
+    /// 変えない。失敗しうる `search_path` の世代の採番を最初に行い、失敗時は何も変えない。全フィールドを
+    /// 分解しているため、フィールドを足すとここがコンパイルエラーになり戻す要否を決める必要がある。
+    pub(crate) fn reset_all_settings(&mut self) -> Result<(), SqlSurfaceError> {
+        self.reset_search_path()?;
+        let Self {
+            search_mode,
+            ddl_allowed: _,
+            bootstrap_all_privileges: _,
+            udfs: _,
+            time_zone,
+            time_zone_reset,
+            temp_tables: _,
+            temp_rows: _,
+            sequences: _,
+            search_path: _,
+            search_path_epoch: _,
+            session_user: _,
+            resolution_tenant: _,
+            row_security_off,
+            row_security_reset_off,
+            statement_timeout_ms,
+            statement_timeout_reset_ms,
+            hnsw_ef_search,
+            hnsw_iterative_scan,
+            hnsw_max_scan_tuples,
+            in_txn_block: _,
+            hnsw_iterative_scan_local_restore,
+            hnsw_max_scan_tuples_local_restore,
+            current_role_id: _,
+            session_role_id: _,
+            default_access_mode,
+            default_isolation_level,
+            copy_target_pin: _,
+        } = self;
+        *search_mode = None;
+        *time_zone = time_zone_reset.clone();
+        *row_security_off = *row_security_reset_off;
+        *statement_timeout_ms = *statement_timeout_reset_ms;
+        *hnsw_ef_search = None;
+        *hnsw_iterative_scan = None;
+        *hnsw_max_scan_tuples = None;
+        // `SET LOCAL` の復元値も捨てる（`COMMIT` 後も起動時の値のまま）。
+        *hnsw_iterative_scan_local_restore = None;
+        *hnsw_max_scan_tuples_local_restore = None;
+        *default_access_mode = None;
+        *default_isolation_level = None;
+        Ok(())
+    }
+
     /// `DISCARD ALL` 後のセッションを返す（範囲は `docs/design/discard-all.md`）。`self` は変えない。
     ///
     /// 認証時に束縛した値と各 reset 値は残し、他を初期値へ戻す。一時カタログと `search_path` は世代を進める
@@ -371,69 +473,69 @@ impl SessionState {
     /// しているため、フィールドを足すとここがコンパイルエラーになり初期化の要否を決める必要がある。
     pub(crate) fn discard_all_reset(&self) -> Result<SessionState, SqlSurfaceError> {
         let Self {
-            search_mode: _,
+            search_mode,
             ddl_allowed,
             bootstrap_all_privileges,
             udfs,
-            time_zone: _,
+            time_zone,
             time_zone_reset,
             temp_tables,
             temp_rows,
             sequences: _,
-            search_path: _,
-            search_path_epoch: _,
+            search_path,
+            search_path_epoch,
             session_user,
             resolution_tenant,
-            row_security_off: _,
+            row_security_off,
             row_security_reset_off,
-            statement_timeout_ms: _,
+            statement_timeout_ms,
             statement_timeout_reset_ms,
-            hnsw_ef_search: _,
-            hnsw_iterative_scan: _,
-            hnsw_max_scan_tuples: _,
+            hnsw_ef_search,
+            hnsw_iterative_scan,
+            hnsw_max_scan_tuples,
             in_txn_block,
-            hnsw_iterative_scan_local_restore: _,
-            hnsw_max_scan_tuples_local_restore: _,
+            hnsw_iterative_scan_local_restore,
+            hnsw_max_scan_tuples_local_restore,
             current_role_id: _,
             session_role_id,
-            default_access_mode: _,
-            default_isolation_level: _,
+            default_access_mode,
+            default_isolation_level,
             copy_target_pin: _,
         } = self;
         let mut udfs = udfs.clone();
         udfs.discard_session_defined();
         let mut next = SessionState {
-            search_mode: None,
+            search_mode: *search_mode,
             ddl_allowed: *ddl_allowed,
             bootstrap_all_privileges: *bootstrap_all_privileges,
             udfs,
-            time_zone: time_zone_reset.clone(),
+            time_zone: time_zone.clone(),
             time_zone_reset: time_zone_reset.clone(),
             temp_tables: temp_tables.clone(),
             // 旧ストアは手放して DB と枯渇状態を解放する（次の利用で作り直す）。
             temp_rows: None,
             sequences: std::sync::Arc::default(),
-            search_path: std::sync::Arc::default(),
-            search_path_epoch: self.search_path_epoch,
+            search_path: search_path.clone(),
+            search_path_epoch: *search_path_epoch,
             session_user: session_user.clone(),
             resolution_tenant: resolution_tenant.clone(),
-            row_security_off: *row_security_reset_off,
+            row_security_off: *row_security_off,
             row_security_reset_off: *row_security_reset_off,
-            statement_timeout_ms: *statement_timeout_reset_ms,
+            statement_timeout_ms: *statement_timeout_ms,
             statement_timeout_reset_ms: *statement_timeout_reset_ms,
-            hnsw_ef_search: None,
-            hnsw_iterative_scan: None,
-            hnsw_max_scan_tuples: None,
+            hnsw_ef_search: *hnsw_ef_search,
+            hnsw_iterative_scan: *hnsw_iterative_scan,
+            hnsw_max_scan_tuples: *hnsw_max_scan_tuples,
             in_txn_block: *in_txn_block,
-            hnsw_iterative_scan_local_restore: None,
-            hnsw_max_scan_tuples_local_restore: None,
+            hnsw_iterative_scan_local_restore: *hnsw_iterative_scan_local_restore,
+            hnsw_max_scan_tuples_local_restore: *hnsw_max_scan_tuples_local_restore,
             current_role_id: *session_role_id,
             session_role_id: *session_role_id,
-            default_access_mode: None,
-            default_isolation_level: None,
+            default_access_mode: *default_access_mode,
+            default_isolation_level: *default_isolation_level,
             copy_target_pin: None,
         };
-        next.reset_search_path()?;
+        next.reset_all_settings()?;
         if let Some(store) = temp_rows {
             let names: Vec<String> = temp_tables.names().map(str::to_string).collect();
             store.drop_tables(&names)?;
@@ -1219,6 +1321,144 @@ mod tests {
         assert_eq!(next.hnsw_ef_search(), None);
         assert_eq!(next.default_access_mode(), None);
         assert!(next.search_path_epoch() > epoch, "世代は進む（戻さない）");
+    }
+
+    /// 設定は `base` へ戻り、一時カタログ・認証時の束縛・reset 値は現在のまま残る。
+    #[test]
+    fn restore_settings_from_reverts_settings_only() {
+        use crate::catalog::{ColumnDef, ColumnType, TableSchema};
+        use crate::datetime::SessionTimeZone;
+        let mut s = SessionState::default();
+        s.bind_role_ids(7, 7);
+        let base = s.clone();
+
+        s.allow_ddl();
+        s.set_search_mode(SearchMode::Precision);
+        s.set_time_zone(SessionTimeZone::parse_setting("Asia/Tokyo").unwrap());
+        s.set_search_path(crate::sql::search_path::SearchPath::default())
+            .unwrap();
+        s.set_row_security(false);
+        s.set_statement_timeout_ms(1);
+        s.set_hnsw_ef_search(10);
+        s.set_current_role_id(9);
+        s.apply_transaction_defaults(Some(crate::sql::transaction::TxnAccessMode::ReadOnly), None);
+        s.apply_default_statement_timeout(std::time::Duration::from_millis(900));
+        s.set_statement_timeout_ms(1);
+        let schema = TableSchema::new("tt", vec![ColumnDef::new("a", ColumnType::Text, false)]);
+        s.temp_tables_mut()
+            .register(schema, crate::sql::allowlist::TempOnCommit::PreserveRows, 8)
+            .unwrap();
+        assert!(s.search_path_epoch() > base.search_path_epoch());
+
+        s.restore_settings_from(&base);
+
+        assert_eq!(s.search_mode(), None);
+        assert_eq!(s.time_zone().display(), base.time_zone().display());
+        assert_eq!(s.search_path_epoch(), base.search_path_epoch());
+        assert!(s.row_security());
+        assert_eq!(s.statement_timeout(), base.statement_timeout());
+        assert_eq!(s.hnsw_ef_search(), None);
+        assert_eq!(s.current_role_id(), Some(7));
+        assert_eq!(s.default_access_mode(), None);
+        assert!(s.has_temp_tables());
+        assert!(s.ddl_allowed());
+        assert_eq!(s.statement_timeout_reset_ms, 900);
+    }
+
+    /// `RESET ALL`（Issue #4575）: 全設定が開始時の値へ戻り、戻さないものは残る。設定を足すと下の分解が
+    /// コンパイルエラーになり、ここで変更と復帰を確かめる必要がある。
+    #[test]
+    fn reset_all_settings_restores_every_setting_to_its_startup_value() {
+        use crate::datetime::SessionTimeZone;
+        let mut s = SessionState::default();
+        s.set_session_user("alice");
+        s.bind_role_ids(7, 7);
+        s.apply_startup_time_zone(SessionTimeZone::parse_setting("Asia/Tokyo").unwrap());
+        s.apply_startup_row_security(false);
+        s.apply_default_statement_timeout(std::time::Duration::from_millis(900));
+        let start = s.clone();
+
+        s.set_search_mode(SearchMode::Precision);
+        s.set_time_zone(SessionTimeZone::utc());
+        s.set_search_path(
+            crate::sql::search_path::SearchPath::new_for_user(
+                vec![crate::sql::search_path::SearchPathElem::from_ident("sc").unwrap()],
+                Some("alice"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        s.set_row_security(true);
+        s.set_statement_timeout_ms(1);
+        s.set_hnsw_ef_search(10);
+        s.set_hnsw_iterative_scan(crate::hnsw::HnswIterativeScan::Off);
+        s.set_hnsw_max_scan_tuples(5);
+        s.hnsw_iterative_scan_local_restore = Some(Some(crate::hnsw::HnswIterativeScan::Off));
+        s.hnsw_max_scan_tuples_local_restore = Some(Some(6));
+        s.set_current_role_id(9);
+        s.apply_transaction_defaults(
+            Some(crate::sql::transaction::TxnAccessMode::ReadOnly),
+            Some(crate::sql::transaction::RequestedIsolationLevel::Serializable),
+        );
+        let changed = s.clone();
+        let epoch = s.search_path_epoch();
+        s.reset_all_settings().unwrap();
+
+        let SessionState {
+            search_mode,
+            ddl_allowed: _,
+            bootstrap_all_privileges: _,
+            udfs: _,
+            time_zone,
+            time_zone_reset: _,
+            temp_tables: _,
+            temp_rows: _,
+            sequences: _,
+            search_path,
+            search_path_epoch,
+            session_user: _,
+            resolution_tenant: _,
+            row_security_off,
+            row_security_reset_off: _,
+            statement_timeout_ms,
+            statement_timeout_reset_ms: _,
+            hnsw_ef_search,
+            hnsw_iterative_scan,
+            hnsw_max_scan_tuples,
+            in_txn_block: _,
+            hnsw_iterative_scan_local_restore,
+            hnsw_max_scan_tuples_local_restore,
+            current_role_id,
+            session_role_id,
+            default_access_mode,
+            default_isolation_level,
+            copy_target_pin: _,
+        } = &s;
+        macro_rules! restored {
+            ($($f:ident),+) => {$(
+                assert_ne!(changed.$f, start.$f, "変更していない: {}", stringify!($f));
+                assert_eq!(*$f, start.$f, "戻っていない: {}", stringify!($f));
+            )+};
+        }
+        restored!(
+            search_mode,
+            row_security_off,
+            statement_timeout_ms,
+            hnsw_ef_search,
+            hnsw_iterative_scan,
+            hnsw_max_scan_tuples,
+            hnsw_iterative_scan_local_restore,
+            hnsw_max_scan_tuples_local_restore,
+            default_access_mode,
+            default_isolation_level
+        );
+        assert_ne!(changed.time_zone.display(), start.time_zone.display());
+        assert_eq!(time_zone.display(), start.time_zone.display());
+        assert_ne!(changed.search_path.as_ref(), start.search_path.as_ref());
+        assert_eq!(search_path.as_ref(), start.search_path.as_ref());
+        assert!(*search_path_epoch > epoch, "世代は戻さず進める");
+        assert_eq!(*current_role_id, Some(9), "ロールは戻さない");
+        assert_eq!(*session_role_id, Some(7));
     }
 
     /// 一時カタログは空になり、世代は進む（準備済み文の陳腐化の検出を保つ）。

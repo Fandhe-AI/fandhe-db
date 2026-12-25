@@ -359,7 +359,7 @@ fn source_pseudo_id_is_accepted_in_expressions() {
 
 /// 写像できない型（VECTOR 列）の式参照は束縛段で `0A000`。台帳を消費しない。
 // VECTOR 列を式で参照する RETURNING の拒否
-// tracked: #4362
+// tracked: #4588
 #[test]
 fn source_vector_inputs_fail_closed() {
     let alice = ctx("alice");

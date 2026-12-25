@@ -231,7 +231,7 @@ fn old_trigger_policy_and_rls_do_not_apply_to_the_recreated_table() {
 
 /// 型には ACL が無い（`GRANT ... ON TYPE` は未対応で `0A000`）。同じ Tx で `DROP TYPE` → `CREATE TYPE` しても、
 /// 引き継ぐ旧 USAGE が存在せず、新しい型は基準の世界と同じ応答で使える。
-// tracked: #4335
+// tracked: #3534
 #[test]
 fn type_has_no_acl_to_inherit_and_recreated_type_matches_the_oracle() {
     let setup = [
@@ -336,10 +336,10 @@ fn catalog_reading_create_view_after_a_recreate_matches_the_oracle() {
     );
 }
 
-/// `public` の表にはトリガを付けられない（旧トリガが作り直した表で発火する経路が無い）。SCHEMA 配下の表の
-/// 作り直しは従来どおり閉じたまま（固定文言の `0A000`）。
+/// `public` の表にはトリガを付けられない（定義時に固定文言の `0A000`。旧トリガが作り直した表で発火する経路が無い）。
+/// SCHEMA 配下の表の作り直しの DDL は受理する。
 #[test]
-// tracked: #4335
+// intentional: docs/design/trigger-catalog.md
 fn triggers_cannot_survive_a_public_recreate() {
     let setup = [
         "CREATE TABLE audit (tg TEXT)",
@@ -367,12 +367,10 @@ fn triggers_cannot_survive_a_public_recreate() {
     assert_eq!(r, ["ok CreateTable"]);
 }
 
-/// 種類の違う取り直し（残る拒否）の文言は、対象の種類・名前に依らず同じで、名前を含まない。
-// tracked: #4335
+/// 種類の違う取り直しの後も読み取りを受理する（Issue #4335）。
 #[test]
-fn rejected_retake_message_does_not_depend_on_the_target() {
-    let w = Worlds::new("sql3784-rej", SETUP, &[]);
-    let mut seen = Vec::new();
+fn follow_ups_after_a_retake_of_another_kind_are_accepted() {
+    let w = Worlds::new("sql3784-kind", SETUP, &[]);
     for ddl in [
         ["DROP TABLE t", "CREATE VIEW t AS SELECT id FROM b"],
         ["DROP VIEW vw", "CREATE SEQUENCE vw"],
@@ -382,15 +380,6 @@ fn rejected_retake_message_does_not_depend_on_the_target() {
         ],
     ] {
         let r = w.stacked_run(&mut ddl_session(), &ddl, &["SELECT id FROM b"]);
-        assert!(r[0].starts_with("0A000"), "{ddl:?}: {r:?}");
-        seen.push(r[0].clone());
-    }
-    assert!(seen.iter().all(|m| *m == seen[0]), "{seen:?}");
-    assert_eq!(
-        seen[0],
-        "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
-    );
-    for name in ["vw", "sq"] {
-        assert!(!seen[0].contains(name), "{seen:?}");
+        assert!(r[0].starts_with("ok SELECT"), "{ddl:?}: {r:?}");
     }
 }

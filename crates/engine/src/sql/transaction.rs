@@ -430,6 +430,17 @@ pub(crate) fn validate_transaction_control_tokens(
     })
 }
 
+/// Tx の外の `COMMIT`・`ROLLBACK` の警告を積む（PostgreSQL と同じ固定文言。入力値を含めない。Issue #4540）。
+fn warn_no_transaction_in_progress() {
+    crate::notice::push_notice(crate::notice::Notice {
+        level: crate::notice::NoticeLevel::Warning,
+        sqlstate: "25P01".to_string(),
+        message: "there is no transaction in progress".to_string(),
+        detail: None,
+        hint: None,
+    });
+}
+
 /// SQL テキストの先頭トークンが `ROLLBACK`／`ABORT`（大小無視）かどうか。明示トランザクションが
 /// `Failed` の間に受理してよい文かを parse 前に判定するために使う（SQL-31・TASK-221。
 /// `core::EngineCore::execute_sql_in_txn`、wire-server の拡張クエリ Parse が呼ぶ）。
@@ -457,6 +468,15 @@ pub fn is_rollback_statement(sql: &str) -> bool {
         _ => tail,
     };
     !ident_is(rest.first(), "TO")
+}
+
+/// 構文検証まで通る Tx 全体の `ROLLBACK`／`ABORT` か（Issue #4540）。[`is_rollback_statement`] は先頭の語と
+/// `TO` の有無しか見ないため、`ROLLBACK AND CHAIN` や不正な後続句を除く必要がある呼び出し元が使う。
+pub fn is_plain_rollback_statement(sql: &str) -> bool {
+    crate::sql::lexer::tokenize(sql)
+        .ok()
+        .and_then(|tokens| validate_transaction_control_tokens(&tokens).ok())
+        .is_some_and(|v| v.control == TxnControl::Rollback)
 }
 
 /// PL/pgSQL の内部 savepoint の名前（Issue #2227）。NUL を含むため、SQL 字句解析器を通る利用者の
@@ -576,15 +596,14 @@ struct TxnDdlState {
     /// （差分は redb の実内容から取るので部分的な書き込みも時点へ戻る。印も `WriteMarks` の水位で戻る。
     /// Issue #3317）。
     started: bool,
-    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（SCHEMA 配下の `DROP MATERIALIZED VIEW`、
-    /// 改名先が確定済みの `RENAME TO`・`SET SCHEMA`、未結線の再作成・取り直し、`CREATE OR REPLACE VIEW` の置換等。列挙は
-    /// `docs/design/explicit-transaction.md` の「#3787 の整理記録」）を積んだか。確定済みカタログで行う後続文の
-    /// 解析・ビュー展開・`nextval` が古い名前・定義を見るため、この間は DDL 以外の文を `0A000` にする
-    /// （暫定。受け皿は #3533）。
+    /// 後続の参照を受理しない形（SCHEMA 配下の `DROP MATERIALIZED VIEW`・`RENAME COLUMN`・取り直し・ビューの置換、
+    /// 改名先が確定済みの `RENAME TO`・`SET SCHEMA`）の DDL を積んだか。改名の 3 形は旧名の ACL・ポリシーが
+    /// 別の表へ効く経路を断つ意図的な拒否で、列挙は `docs/design/explicit-transaction.md`「#4335 の実装記録」。
+    /// この間は DDL 以外の文を `0A000` にする。
     removed: bool,
     /// 表・索引・ビュー・SEQUENCE（Issue #3779）・所有 SEQUENCE を道連れにした `DROP TABLE`（Issue #3780）を DROP し、後続の参照を結線済みの形（Issue #3549・#3720）で積んだか。`removed` と違い許可リストは
-    /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。同名の再作成・INSERT トリガは
-    /// 本印の間だけ厳格側（`removed`・`0A000`）へ倒す。
+    /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。本印の間の同名の作成は作り直し
+    /// （`recreated`。`classify_retake`。SCHEMA 配下だけ `removed`）。INSERT トリガは実行本体の発火に任せる（Issue #3771）。
     dropped: bool,
     /// 結線済みの形（public の表・SEQUENCE の単独 `RENAME TO`。改名先が確定済みカタログに無い）で改名したか（Issue #3782）。
     /// 常に `dropped` と同時に立てる（旧名の再作成の検出を `dropped` に任せるため）。立っている間は ACL の判定を write txn で行い、
@@ -597,9 +616,9 @@ struct TxnDdlState {
     /// 残る一方、write txn の ACL は DROP が消しているため、立っている間は ACL の判定を write txn で行う（同名の列を `ADD COLUMN` し直しても
     /// 旧付与が効かない）。`column_renamed` と違い、列の名前は消えるだけで表・ビューの名前解決は変えないため、CTAS・ビュー系の DDL は閉じない。
     column_dropped: bool,
-    /// 確定済みカタログに在る名前の表・ビュー・SEQUENCE・消したビュー名の索引を同じ Tx で消して作り直したか（Issue #3784）。
-    /// `dropped` と同時に立つ。立っている間は ACL・所有者・解決の判定を write txn で行い（旧オブジェクトの ACL を引き継がない）、
-    /// CTAS・ビュー系の DDL は閉じたままにする。
+    /// 作り直し（確定済みカタログに在る名前を同じ Tx の DROP・改名で空けて作った。種類は問わない）か、ビューの置換を
+    /// 積んだか。置換だけの形は `dropped` を伴わない。立っている間は ACL・所有者・解決の判定を write txn で行い
+    /// （旧オブジェクトの ACL を引き継がない）、CTAS と要素つき `CREATE SCHEMA` は閉じたままにする。
     recreated: bool,
     /// 権限・ポリシー・行セキュリティ・ロール・トリガ・関数の削除の DDL を積んだか（SQL-80・Issue #3316）。
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
@@ -1165,6 +1184,9 @@ pub struct SessionTransaction<'e> {
     /// `DISCARD ALL` が成功した印（[`Self::take_discard_all`] で取り出す）。接続の外側の状態
     /// （wire 層の準備済み文・portal）を初期化させる合図。
     discard_all_requested: bool,
+    /// `DEALLOCATE ALL` が成功した印（[`Self::take_deallocate_all`] で取り出す）。Tx の状態の外に置くため
+    /// `ROLLBACK`・失敗では消えない（PG17 と同じ）。
+    deallocate_all_requested: bool,
     /// 実行中の文の OID 先取りの分類（`None` は文脈なしで、writer 取得時に常に先取りする）。
     oid_prefetch_class: Option<crate::catalog::oid_ddl::OidPrefetchClass>,
     /// 暗黙 Tx が [`Self::release_if_expired`] で破棄されたことの印（[`Self::take_implicit_expired`]）。
@@ -1187,6 +1209,7 @@ impl<'e> SessionTransaction<'e> {
             next_cursor_id: 0,
             last_cursor_motion: None,
             discard_all_requested: false,
+            deallocate_all_requested: false,
             oid_prefetch_class: None,
             implicit_expired: false,
         }
@@ -1260,8 +1283,8 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// 明示トランザクションの中（`Active` または失敗状態）にいる間だけ、そのトランザクションの世代番号を返す。
-    /// [`Self::active_generation`] は失敗状態で `None` を返すため、失敗済みの Tx で portal の束縛が同じ
-    /// Tx のものかを突き合わせる用途（Describe(Portal) の `25P02` 判定）にはこちらを使う。
+    /// [`Self::active_generation`] は失敗状態で `None` を返すため、失敗状態も同じ Tx の中として扱う用途
+    /// （wire-server の portal の期限切れ後の破棄）にはこちらを使う。
     /// `Idle` は `None`。
     pub fn in_transaction_generation(&self) -> Option<u64> {
         (!matches!(self.state, TxnState::Idle)).then_some(self.generation)
@@ -1403,7 +1426,7 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// Sync 区間の暗黙 Tx（Issue #4321）を開始する。`Idle` からだけ遷移し、`section_session`
-    /// （区間の最初の Execute 時点の写し）を巻き戻し先 `session_at_begin` として持つ。
+    /// （Tx 開始直前の写し）を巻き戻し先 `session_at_begin` として持つ。
     ///
     /// - 戻り値: `Ok(true)` は開始、`Ok(false)` は `skip_locked` で writer を取れず Tx を作らなかった。
     /// - エラー: `Idle` 以外は `XX000`、writer の待機上限超過は `55P03`（明示 Tx と同じ契約）。
@@ -1717,8 +1740,8 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// `COMMIT`。`Active` なら書き込みの有無に応じて commit／abort し `Idle` へ
-    /// 遷移する。`Idle`／`Failed` はそれぞれ `25P01`／`25P02` を返す（`Failed`
-    /// のままにし、`ROLLBACK` のみを受理し続ける）。
+    /// 遷移する。`Idle` は何もせず、`25P01` の警告を積んで成功する（Issue #4540）。`Failed` は
+    /// `25P02` を返す（`Failed` のままにし、`ROLLBACK` のみを受理し続ける）。
     ///
     /// - 持続時間の上限を超えている場合は確定させず、abort して `Failed` へ遷移し
     ///   `54000` を返す（文実行時の上限超過と同じ契約）。
@@ -1741,8 +1764,8 @@ impl<'e> SessionTransaction<'e> {
         }
         match std::mem::replace(&mut self.state, TxnState::Idle) {
             TxnState::Idle => {
-                self.state = TxnState::Idle;
-                Err(SqlSurfaceError::NoActiveSqlTransaction)
+                warn_no_transaction_in_progress();
+                Ok(())
             }
             TxnState::Active(active) => {
                 let ActiveTxn {
@@ -1819,7 +1842,7 @@ impl<'e> SessionTransaction<'e> {
 
     /// `ROLLBACK`。`Active`/`Failed` いずれからも `Idle` へ戻り、`BEGIN` 時点の
     /// `SessionState`（`SET search_mode`・`CREATE FUNCTION` 等）を復元する。
-    /// `Idle` からの `ROLLBACK` は `25P01`。
+    /// `Idle` からの `ROLLBACK` は何もせず、`25P01` の警告を積んで成功する（Issue #4540）。
     pub fn rollback(&mut self, session: &mut SessionState) -> Result<(), SqlSurfaceError> {
         // 区間内の `ROLLBACK` は区間 Tx を破棄して区間開始時点へ戻す。
         if let TxnState::Active(active) = &self.state {
@@ -1836,8 +1859,8 @@ impl<'e> SessionTransaction<'e> {
         }
         match std::mem::replace(&mut self.state, TxnState::Idle) {
             TxnState::Idle => {
-                self.state = TxnState::Idle;
-                Err(SqlSurfaceError::NoActiveSqlTransaction)
+                warn_no_transaction_in_progress();
+                Ok(())
             }
             TxnState::Active(active) => {
                 // `writer` は先に drop（abort）してから `permit` を解放する
@@ -3571,6 +3594,17 @@ impl<'e> SessionTransaction<'e> {
         std::mem::take(&mut self.discard_all_requested)
     }
 
+    /// `DEALLOCATE ALL` の成功を記録する。
+    pub(crate) fn request_deallocate_all(&mut self) {
+        self.deallocate_all_requested = true;
+    }
+
+    /// `DEALLOCATE ALL` が成功していれば真を返して印を下ろす。wire 層が接続ループの各メッセージの処理の前に
+    /// 1 回呼び、真なら名前付きの準備済み文を外す（portal は残す）。
+    pub fn take_deallocate_all(&mut self) -> bool {
+        std::mem::take(&mut self.deallocate_all_requested)
+    }
+
     /// 識別子 `id` の `WITH HOLD` の個体を、Tx 登録簿と held 登録簿の両方から閉じる（ADR D2・D6）。
     /// どの状態でも held 登録簿に効き、`ROLLBACK` でも戻らない。`WITHOUT HOLD`・不在の `id` は何もしない。
     pub fn close_abandoned_cursor(&mut self, id: u64) -> bool {
@@ -3672,7 +3706,6 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// `name` が held 登録簿（`Idle`・`Active` で Tx 登録簿に無い名前）に在るか。`Failed`・不在は `false`。
-    /// wire の Bind が束縛の記録に使い、失敗済みの Tx では登録簿を引かずにこの記録で判別する。
     pub fn cursor_in_held_registry(&self, name: &str) -> bool {
         matches!(self.cursor_registry_ref(name), Some((reg, true)) if reg.contains(name))
     }
@@ -5378,6 +5411,23 @@ mod tests {
         assert!(is_rollback_statement("ABORT;"));
         assert!(is_allowed_while_failed("ROLLBACK TO s1;"));
         assert!(!is_rollback_statement("COMMIT;"));
+        for sql in [
+            "ROLLBACK",
+            "ROLLBACK;",
+            "abort work",
+            "ROLLBACK TRANSACTION",
+        ] {
+            assert!(is_plain_rollback_statement(sql), "{sql}");
+        }
+        for sql in [
+            "ROLLBACK AND CHAIN",
+            "ROLLBACK foo",
+            "ROLLBACK TO a",
+            "COMMIT",
+            "SELECT 1",
+        ] {
+            assert!(!is_plain_rollback_statement(sql), "{sql}");
+        }
     }
 
     /// Issue #3726: SCHEMA の DDL の印（`schema_added`・`schema_reshaped`）の立て方。`added` を立てる関数・

@@ -42,7 +42,7 @@ use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 use engine::sql::SqlOutcome;
 
-use crate::extended_query::LoopSignal;
+use crate::extended_query::{close_moved, CarriedSection, LoopSignal};
 use crate::result_encoder;
 use crate::wire_stream::WireStream;
 
@@ -146,6 +146,9 @@ enum StatementStatus {
 /// Terminate を受信した場合で、呼び出し元（`handshake::post_auth_loop`）は接続ループを
 /// 終了させる。
 ///
+/// `carried` は割り込まれた拡張クエリの区間（`Idle` のときだけ渡る）。この本文の文が失敗したら、
+/// 設定を区間の開始前へ `ReadyForQuery` より先に戻す（Issue #4554。[`revert_carried_settings`]）。
+///
 /// SQL 本文・テナント ID はログへ出さない（security.md P0）。
 pub(crate) fn execute_and_respond<'e, S: WireStream>(
     stream: &mut S,
@@ -154,6 +157,7 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
     session: &mut SessionState,
     txn: &mut SessionTransaction<'e>,
     sql: &str,
+    carried: Option<CarriedSection>,
 ) -> io::Result<LoopSignal> {
     // commit 成功から本関数が応答を書き終える（`ReadyForQuery` 送出含む）までの
     // 区間全体を覆う RAII ガード（RECOVER-5 (3)）。
@@ -179,11 +183,25 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
         return Ok(LoopSignal::Continue);
     }
 
+    // Issue #4575: 先行 Execute のある区間へ割り込んだ `DISCARD ALL` は PG17 と同じく `25001`。
+    // 余分な `;` で分割結果の形が変わるため、分割後の経路へ分かれる前に判定する。
+    if carried.is_some()
+        && txn.status() == engine::sql::transaction::TransactionStatus::Idle
+        && engine::sql::statement_splitter::starts_with_discard_all_statement(sql)
+    {
+        let e = engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction;
+        respond_error(stream, e.error_class(), &e.client_message())?;
+        revert_carried_settings(session, carried.as_ref());
+        finish_failed(stream, session, txn)?;
+        return Ok(LoopSignal::Continue);
+    }
+
     match engine::sql::statement_splitter::split_statements(sql) {
         Err(e) => {
             // 分割・位置検証のエラーも、明示トランザクション中なら `Failed` へ
             // 遷移させる（SQL-31。`Active` のまま残すと後続の `COMMIT` が
             // 先行する書き込みを永続化してしまう）。
+            revert_carried_settings(session, carried.as_ref());
             respond_splitter_error(stream, session, txn, &e)?;
             Ok(LoopSignal::Continue)
         }
@@ -202,9 +220,25 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                     step,
                     crate::copy::CopyStep::Failed | crate::copy::CopyStep::FailedAfterCommit
                 ) {
+                    revert_carried_settings(session, carried.as_ref());
                     finish_failed(stream, session, txn)?;
                 }
                 return Ok(copy_step_to_signal(step));
+            }
+            // Issue #4540: Sync の前に割り込んだ `ROLLBACK` は、拡張クエリの区間と同じ判定にする。
+            if let Some(carried) = &carried {
+                if txn.status() == engine::sql::transaction::TransactionStatus::Idle
+                    && engine::sql::transaction::is_plain_rollback_statement(sql)
+                {
+                    if carried.autocommitted_effect {
+                        let e = engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction;
+                        respond_error(stream, e.error_class(), &e.client_message())?;
+                        revert_carried_settings(session, Some(carried));
+                        finish_failed(stream, session, txn)?;
+                        return Ok(LoopSignal::Continue);
+                    }
+                    *session = carried.session_snapshot.clone();
+                }
             }
             let status = run_statement(
                 stream,
@@ -216,6 +250,7 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
                 Finish::ReadyForQuery,
             )?;
             if status != StatementStatus::Completed {
+                revert_carried_settings(session, carried.as_ref());
                 finish_failed(stream, session, txn)?;
             }
             Ok(LoopSignal::Continue)
@@ -232,17 +267,30 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
             let session_in_txn = txn.status() != engine::sql::transaction::TransactionStatus::Idle;
             match engine::sql::statement_splitter::plan_multi_statement(&stmts, session_in_txn) {
                 Err(e) => {
+                    revert_carried_settings(session, carried.as_ref());
                     respond_splitter_error(stream, session, txn, &e)?;
                     Ok(LoopSignal::Continue)
                 }
                 Ok(engine::sql::statement_splitter::MultiStatementPlan::Sequential) => {
-                    run_sequential_statements(stream, engine, ctx, session, txn, &stmts)
+                    run_sequential_statements(stream, engine, ctx, session, txn, &stmts, carried)
                 }
                 Ok(engine::sql::statement_splitter::MultiStatementPlan::ImplicitTransaction) => {
-                    run_implicit_transaction(stream, engine, ctx, session, txn, &stmts)
+                    run_implicit_transaction(stream, engine, ctx, session, txn, &stmts, carried)
                 }
             }
         }
+    }
+}
+
+/// 割り込んだ簡易クエリが失敗したとき、引き継いだ区間の設定だけを区間の開始前へ戻す。自動コミット済みの
+/// DDL・関数・一時表は残す（`SyncSection::restore_after_failure` と同じ範囲。Issue #4554）。
+/// `TimeZone` の通知が戻した値になるよう、`ReadyForQuery` を書く前に呼ぶ。
+pub(crate) fn revert_carried_settings(
+    session: &mut SessionState,
+    carried: Option<&CarriedSection>,
+) {
+    if let Some(carried) = carried {
+        session.restore_settings_from(&carried.session_snapshot);
     }
 }
 
@@ -268,6 +316,7 @@ fn run_sequential_statements<'e, S: WireStream>(
     session: &mut SessionState,
     txn: &mut SessionTransaction<'e>,
     stmts: &[&str],
+    carried: Option<CarriedSection>,
 ) -> io::Result<LoopSignal> {
     // 途中の文がエラーになった場合に巻き戻すためのスナップショット
     // （`SET`／`CREATE FUNCTION` の暗黙ロールバック）。単一文経路
@@ -278,7 +327,14 @@ fn run_sequential_statements<'e, S: WireStream>(
     // （`sql::transaction` モジュールドキュメント参照）。巻き戻し先は
     // メッセージ内の直近のトランザクション境界へ更新する
     // （[`MessageSnapshot`] 参照）。
+    // 割り込んだ区間があれば、最初の境界より前の失敗は区間の開始前の設定へ戻す。
     let mut snapshot = MessageSnapshot::new(session);
+    revert_carried_settings(&mut snapshot.session, carried.as_ref());
+    // 直近のトランザクション境界より後に、取り消せない効果（`DECLARE ... WITH HOLD`、割り込んだ区間の
+    // 自動コミット）があるか。
+    let mut irreversible_outside_txn = carried.as_ref().is_some_and(|c| c.autocommitted_effect);
+    // 割り込んだ区間の写し。Tx の外の最初の `ROLLBACK` の戻し先になる。
+    let mut carried_session = carried.map(|c| c.session_snapshot);
     let last_index = stmts.len().saturating_sub(1);
     for (i, stmt) in stmts.iter().enumerate() {
         let finish = if i == last_index {
@@ -287,6 +343,26 @@ fn run_sequential_statements<'e, S: WireStream>(
             Finish::Continue
         };
         let before = txn.status();
+        // Issue #4540: Tx の外の `ROLLBACK` は、このメッセージ（割り込んだ区間があれば区間）の境界より後の `SET` を戻す。応答（最後の文は
+        // `ReadyForQuery` まで）より先に戻す。取り消せないカーソルが残る場合は拒否する。
+        if before == engine::sql::transaction::TransactionStatus::Idle
+            && engine::sql::transaction::is_plain_rollback_statement(stmt)
+        {
+            if irreversible_outside_txn {
+                let e = engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction;
+                respond_error(stream, e.error_class(), &e.client_message())?;
+                snapshot.restore_after_failure(before, before, session);
+                finish_failed(stream, session, txn)?;
+                return Ok(LoopSignal::Continue);
+            }
+            match carried_session.take() {
+                Some(section_session) => {
+                    *session = section_session;
+                    snapshot = MessageSnapshot::new(session);
+                }
+                None => *session = snapshot.session.clone(),
+            }
+        }
         let status = if engine::sql::copy::is_copy_statement(stmt) {
             match run_copy_statement(stream, engine, ctx, session, txn, stmt, finish)? {
                 crate::copy::CopyStep::Completed { .. } => StatementStatus::Completed,
@@ -300,11 +376,20 @@ fn run_sequential_statements<'e, S: WireStream>(
         };
         match status {
             StatementStatus::Completed => {
-                snapshot.after_completed(before, txn.status(), session);
+                let after = txn.status();
+                if before != after {
+                    irreversible_outside_txn = false;
+                    carried_session = None;
+                } else if before == engine::sql::transaction::TransactionStatus::Idle
+                    && engine::sql::statement_splitter::is_declare_statement(stmt)
+                {
+                    irreversible_outside_txn = true;
+                }
+                snapshot.after_completed(before, after, session);
             }
             StatementStatus::Failed | StatementStatus::FailedAfterCommit => {
-                // ErrorResponse＋ReadyForQuery は run_statement 内で
-                // 送出済み。残りの文は実行せず、セッション状態を復元する。
+                // ErrorResponse は送出済み。残りの文は実行せず、セッション状態を復元してから
+                // `ReadyForQuery` を書く。
                 snapshot.restore_after_failure(before, txn.status(), session);
                 finish_failed(stream, session, txn)?;
                 return Ok(LoopSignal::Continue);
@@ -329,7 +414,8 @@ fn run_sequential_statements<'e, S: WireStream>(
 /// 途中エラーは `SessionTransaction::fail` が暗黙トランザクションを `Idle` へ戻し、
 /// エラー応答は `ReadyForQuery('I')` と一緒に送られる。セッション状態
 /// （`SET`／`CREATE FUNCTION`）はメッセージ受信前のスナップショットへ**無条件に**
-/// 復元する（[`MessageSnapshot`] は `Active` → `Idle` の遷移で復元を省くため使わない）。
+/// 復元する（[`MessageSnapshot`] は `Active` → `Idle` の遷移で復元を省くため使わない）。割り込んだ区間
+/// （`carried`）があれば、設定の戻し先は区間の開始前になる。
 /// どの return 経路でも、戻る直前に暗黙トランザクションが残っていれば abort する。
 fn run_implicit_transaction<'e, S: WireStream>(
     stream: &mut S,
@@ -338,11 +424,14 @@ fn run_implicit_transaction<'e, S: WireStream>(
     session: &mut SessionState,
     txn: &mut SessionTransaction<'e>,
     stmts: &[&str],
+    carried: Option<CarriedSection>,
 ) -> io::Result<LoopSignal> {
-    let snapshot = session.clone();
+    let mut snapshot = session.clone();
+    revert_carried_settings(&mut snapshot, carried.as_ref());
     if let Err(e) = engine.begin_implicit_transaction_for(txn, session, stmts) {
         // ライタゲートの待機上限超過（`55P03`）等。1 文も実行しない。
         respond_error(stream, e.error_class(), &e.client_message())?;
+        revert_carried_settings(session, carried.as_ref());
         finish_failed(stream, session, txn)?;
         return Ok(LoopSignal::Continue);
     }
@@ -419,8 +508,8 @@ fn run_implicit_statements<'e, S: WireStream>(
                 return Ok(LoopSignal::Continue);
             }
             StatementStatus::Failed => {
-                // ErrorResponse＋ReadyForQuery('I') は送出済み。先行する書き込みは
-                // `fail` が破棄している。セッション状態をメッセージ受信前へ戻す。
+                // ErrorResponse は送出済み。先行する書き込みは `fail` が破棄している。
+                // セッション状態を戻してから `ReadyForQuery` を書く。
                 *session = snapshot.clone();
                 finish_failed(stream, session, txn)?;
                 return Ok(LoopSignal::Continue);
@@ -688,8 +777,8 @@ fn run_statement_as<'e, S: WireStream>(
     // （書き込みゲートの permit は engine から戻った時点で解放済み）。確認が取れなければ、commit 済みの成功
     // 応答を `state=may_be_committed` のエラーへ差し替える。
     if crate::sync_commit_wait::await_sync_commit(engine, || false).is_err() {
-        close_moved_cursor(txn, moved);
-        crate::sync_commit_wait::write_not_confirmed(stream)?;
+        close_moved(txn, moved);
+        crate::sync_commit_wait::respond_not_confirmed(stream, txn)?;
         // commit が成功した暗黙トランザクションの最後の文は、セッションを巻き戻さない。
         return Ok(if role == StatementRole::ImplicitFinal && outcome.is_ok() {
             StatementStatus::FailedAfterCommit
@@ -712,12 +801,12 @@ fn run_statement_as<'e, S: WireStream>(
                 }
             }?;
             if status != StatementStatus::Completed {
-                close_moved_cursor(txn, moved);
+                close_moved(txn, moved);
             }
             Ok(status)
         }
         Err(e) => {
-            close_moved_cursor(txn, moved);
+            close_moved(txn, moved);
             // `engine::core::EngineCore::execute_sql_in_txn`／
             // `execute_parsed_in_txn` はエラー時に必ず `txn` の状態を確定させて
             // から返す（`Active` 中は `fail()` 済み・`Failed` 中の再エラーは
@@ -726,14 +815,6 @@ fn run_statement_as<'e, S: WireStream>(
             respond_sql_error(stream, &e)?;
             Ok(StatementStatus::Failed)
         }
-    }
-}
-
-/// 応答を届けられなかった（または暗黙 Tx の commit が失敗した）取得が動かした個体を id で閉じる。
-/// `WITHOUT HOLD`・不在の id は何もしない。
-fn close_moved_cursor(txn: &mut SessionTransaction<'_>, moved: Option<u64>) {
-    if let Some(id) = moved {
-        let _ = txn.close_abandoned_cursor(id);
     }
 }
 
@@ -1142,6 +1223,13 @@ pub(crate) fn map_outcome(outcome: SqlOutcome) -> OutcomeResponse {
         SqlOutcome::DiscardAll => OutcomeResponse::Command {
             tag: "DISCARD ALL".to_string(),
         },
+        // Issue #4575: `RESET ALL`・`DEALLOCATE ALL` は PG17 と同じタグ。
+        SqlOutcome::ResetAll => OutcomeResponse::Command {
+            tag: "RESET".to_string(),
+        },
+        SqlOutcome::DeallocateAll => OutcomeResponse::Command {
+            tag: "DEALLOCATE ALL".to_string(),
+        },
         // SQL-68（Issue #2228）: `DO` ブロックも件数を持たない固定タグ。
         SqlOutcome::Do => OutcomeResponse::Command {
             tag: "DO".to_string(),
@@ -1168,10 +1256,34 @@ pub(crate) fn map_outcome(outcome: SqlOutcome) -> OutcomeResponse {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 何回目の `CommandComplete` のエンコードを失敗させるか（0 は無効）。
+    static FAIL_COMMAND_COMPLETE_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`result_encoder::encode_command_complete`] の呼び出し口。テストビルドだけ失敗を注入できる。
+fn encode_command_complete(tag: &str) -> Result<Vec<u8>, result_encoder::EncodeError> {
+    #[cfg(test)]
+    if FAIL_COMMAND_COMPLETE_AT.with(|n| {
+        let current = n.get();
+        n.set(current.saturating_sub(1));
+        current == 1
+    }) {
+        return Err(result_encoder::EncodeError);
+    }
+    result_encoder::encode_command_complete(tag)
+}
+
 /// 行を返さない `CommandComplete` 単独応答（`SET`／`CREATE FUNCTION`／
 /// `INSERT`／`TRUNCATE TABLE`／`DELETE`／`UPDATE`）の共通本体。`finish` が
 /// [`Finish::Continue`] のときは `ReadyForQuery` を送らず、複数文の次の文へ
 /// 制御を返す。
+///
+/// エンコード失敗は、文自体は実行済み（`INSERT`／`TRUNCATE` 等の書き込みが共有
+/// 書き込みトランザクションに積まれている）のにクライアントへはエラーを返す
+/// 経路であるため、`respond_rows_with_tag` と同じく明示トランザクション中なら
+/// `Failed` へ遷移させる（SQL-31。`Active` のまま残すと後続の `COMMIT` が書き込みを永続化してしまう）。
 fn respond_command_complete<S: WireStream>(
     stream: &mut S,
     tag: &str,
@@ -1179,33 +1291,7 @@ fn respond_command_complete<S: WireStream>(
     session: &SessionState,
     txn: &mut SessionTransaction<'_>,
 ) -> io::Result<StatementStatus> {
-    respond_command_complete_with(
-        stream,
-        tag,
-        finish,
-        session,
-        txn,
-        result_encoder::encode_command_complete,
-    )
-}
-
-/// [`respond_command_complete`] の本体。`encode` はエンコード失敗経路を単体
-/// テストから注入するための差し替え点で、production は常に
-/// [`result_encoder::encode_command_complete`] を渡す。
-///
-/// エンコード失敗は、文自体は実行済み（`INSERT`／`TRUNCATE` 等の書き込みが共有
-/// 書き込みトランザクションに積まれている）のにクライアントへはエラーを返す
-/// 経路であるため、`respond_rows_with_tag` と同じく明示トランザクション中なら
-/// `Failed` へ遷移させる（SQL-31。`Active` のまま残すと後続の `COMMIT` が書き込みを永続化してしまう）。
-fn respond_command_complete_with<S: WireStream>(
-    stream: &mut S,
-    tag: &str,
-    finish: Finish,
-    session: &SessionState,
-    txn: &mut SessionTransaction<'_>,
-    encode: impl FnOnce(&str) -> Result<Vec<u8>, result_encoder::EncodeError>,
-) -> io::Result<StatementStatus> {
-    match encode(tag) {
+    match encode_command_complete(tag) {
         Ok(msg) => {
             write_all(stream, &msg)?;
             if finish == Finish::ReadyForQuery {
@@ -1418,7 +1504,7 @@ fn respond_rows_with_tag<S: WireStream>(
         }
     }
 
-    match result_encoder::encode_command_complete(tag) {
+    match encode_command_complete(tag) {
         Ok(msg) => {
             buffer.push_frame(stream, &msg)?;
             if finish == Finish::ReadyForQuery {
@@ -1468,6 +1554,231 @@ mod temp_db;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1 メッセージを実行し、受信した全バイトを返す。
+    fn respond<'e>(
+        engine: &'e EngineCore,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        sql: &str,
+    ) -> Vec<u8> {
+        respond_with_input(engine, ctx, session, txn, sql, &[])
+    }
+
+    /// `input`（`COPY FROM STDIN` のクライアント側フレーム）を先に送っておく [`respond`]。
+    fn respond_with_input<'e>(
+        engine: &'e EngineCore,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        sql: &str,
+        input: &[u8],
+    ) -> Vec<u8> {
+        let (mut server, mut client) = loopback_pair();
+        std::io::Write::write_all(&mut client, input).expect("write input");
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            client.read_to_end(&mut buf).expect("read_to_end");
+            buf
+        });
+        execute_and_respond(&mut server, engine, ctx, session, txn, sql, None).expect("respond");
+        drop(server);
+        reader.join().expect("reader thread")
+    }
+
+    fn contains(bytes: &[u8], needle: &str) -> bool {
+        bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+    }
+
+    /// 確認の来ない調停役を持つ engine と、表 `docs`。
+    fn unconfirmed_engine(path: &std::path::Path) -> EngineCore {
+        use engine::storage::{
+            SyncCommitConfig, SyncCommitCoordinator, SyncCommitStage, SyncTimeoutAction,
+        };
+        let mut storage = engine::storage::Storage::open(path).expect("open storage");
+        storage.enable_change_log().expect("enable change log");
+        storage
+            .create_table(&engine::catalog::TableSchema::new(
+                "docs",
+                vec![engine::catalog::ColumnDef::new(
+                    "lang",
+                    ColumnType::Text,
+                    false,
+                )],
+            ))
+            .expect("create table");
+        let coordinator = std::sync::Arc::new(SyncCommitCoordinator::new(SyncCommitConfig {
+            standbys: vec!["standby".to_string()],
+            stage: SyncCommitStage::On,
+            timeout: Some(std::time::Duration::from_millis(100)),
+            on_timeout: SyncTimeoutAction::Reject,
+        }));
+        // 準備の DDL が残す確認待ちを捨てる（残すと各テストの最初の文がそれを拾う）。
+        let _ = engine::recovery::commit_boundary::take_pending_sync_lsn();
+        EngineCore::from_storage(storage, Box::new(engine::kernel::CpuScalarProvider))
+            .with_sync_commit(coordinator)
+    }
+
+    /// 応答境界に残る未確認の commit を、このスレッドで作る。
+    fn leave_pending_commit(engine: &EngineCore, ctx: &PolicyContext, id: u64) {
+        let sql = format!(
+            "INSERT INTO docs (id, lang) VALUES ({id}, 'x') USING OPERATION_ID 'pending-{id}'"
+        );
+        engine
+            .execute_sql_in_session(ctx, &mut SessionState::default(), &sql)
+            .expect("insert");
+    }
+
+    fn tenant_ctx() -> PolicyContext {
+        PolicyContext::with_visibilities("tenant-a", [engine::storage::Visibility::Public])
+            .expect("valid tenant")
+    }
+
+    /// 確認が取れない分岐は、暗黙トランザクションを破棄してから `ReadyForQuery`（`I`）を書く
+    /// （WIRE-16・ERR-5）。
+    #[test]
+    fn unconfirmed_wait_abandons_the_implicit_transaction() {
+        let path = temp_db::unique_db_path("unconfirmed-implicit");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+        leave_pending_commit(&engine, &ctx, 1);
+
+        let received = respond(
+            &engine,
+            &ctx,
+            &mut session,
+            &mut txn,
+            "SELECT id FROM docs LIMIT 1; \
+             INSERT INTO docs (id, lang) VALUES (2, 'x') USING OPERATION_ID 'q-2'; \
+             SELECT id FROM docs LIMIT 1",
+        );
+
+        assert!(contains(&received, "XX000"));
+        assert_eq!(received.last().copied(), Some(b'I'));
+        assert_eq!(
+            txn.status(),
+            engine::sql::transaction::TransactionStatus::Idle
+        );
+        leave_pending_commit(&engine, &ctx, 3);
+    }
+
+    /// 明示トランザクション中に確認が取れなければ `Failed` になり、`ROLLBACK` まで文を受け付けない
+    /// （SQL-31・ERR-5）。
+    #[test]
+    fn unconfirmed_wait_fails_the_explicit_transaction() {
+        let path = temp_db::unique_db_path("unconfirmed-explicit");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+        let select = "SELECT id FROM docs LIMIT 1";
+
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "BEGIN");
+        assert_eq!(received.last().copied(), Some(b'T'));
+        leave_pending_commit(&engine, &ctx, 1);
+        let received = respond(&engine, &ctx, &mut session, &mut txn, select);
+        assert!(contains(&received, "XX000"));
+        assert_eq!(received.last().copied(), Some(b'E'));
+
+        let received = respond(&engine, &ctx, &mut session, &mut txn, select);
+        assert!(contains(&received, "25P02"));
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(received.last().copied(), Some(b'I'));
+    }
+
+    /// `COPY TO STDOUT` の確認が取れない分岐も、暗黙トランザクションを破棄してから `ReadyForQuery`
+    /// （`I`）を書く（WIRE-16・ERR-5）。
+    #[test]
+    fn unconfirmed_copy_to_abandons_the_implicit_transaction() {
+        let path = temp_db::unique_db_path("unconfirmed-copy-to-implicit");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+        leave_pending_commit(&engine, &ctx, 1);
+
+        let received = respond(
+            &engine,
+            &ctx,
+            &mut session,
+            &mut txn,
+            "COPY docs TO STDOUT; \
+             INSERT INTO docs (id, lang) VALUES (2, 'x') USING OPERATION_ID 'q-2'; \
+             SELECT id FROM docs LIMIT 1",
+        );
+
+        assert!(contains(&received, "XX000"));
+        assert_eq!(received.last().copied(), Some(b'I'));
+        assert_eq!(
+            txn.status(),
+            engine::sql::transaction::TransactionStatus::Idle
+        );
+    }
+
+    /// 明示トランザクション中の `COPY TO STDOUT` で確認が取れなければ `Failed` になる（SQL-31・ERR-5）。
+    #[test]
+    fn unconfirmed_copy_to_fails_the_explicit_transaction() {
+        let path = temp_db::unique_db_path("unconfirmed-copy-to-explicit");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "BEGIN");
+        assert_eq!(received.last().copied(), Some(b'T'));
+        leave_pending_commit(&engine, &ctx, 1);
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "COPY docs TO STDOUT");
+
+        assert!(contains(&received, "XX000"));
+        assert_eq!(received.last().copied(), Some(b'E'));
+        let received = respond(&engine, &ctx, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(received.last().copied(), Some(b'I'));
+    }
+
+    /// 自動コミットの `COPY FROM STDIN` は、自身の commit の確認が取れなければ完了タグを返さず
+    /// `may_be_committed` と `I` を返す（RECOVER-15・ERR-5）。
+    #[test]
+    fn unconfirmed_copy_from_reports_may_be_committed() {
+        let path = temp_db::unique_db_path("unconfirmed-copy-from");
+        let _guard = temp_db::CleanupGuard(path.clone());
+        let engine = unconfirmed_engine(&path);
+        let ctx = tenant_ctx();
+        let mut session = SessionState::default();
+        let mut txn =
+            SessionTransaction::new(engine::sql::transaction::TransactionLimits::default());
+        // CopyData 1 行と CopyDone。
+        let row = b"1\tx\n";
+        let mut input = vec![b'd'];
+        input.extend_from_slice(&(4 + row.len() as i32).to_be_bytes());
+        input.extend_from_slice(row);
+        input.extend_from_slice(&[b'c', 0, 0, 0, 4]);
+
+        let received = respond_with_input(
+            &engine,
+            &ctx,
+            &mut session,
+            &mut txn,
+            "COPY docs (id, lang) FROM STDIN USING OPERATION_ID 'copy-1'",
+            &input,
+        );
+
+        assert!(contains(&received, "XX000"));
+        assert!(contains(&received, "may_be_committed"));
+        assert!(!contains(&received, "COPY 1"));
+        assert_eq!(received.last().copied(), Some(b'I'));
+    }
 
     /// `ALTER ... OWNER TO` のコマンドタグは対象の種別ごとの `ALTER <種別>`（Issue #2236）。
     #[test]
@@ -1725,13 +2036,13 @@ mod tests {
             client.read_to_end(&mut buf).expect("read_to_end");
             buf
         });
-        let status = respond_command_complete_with(
+        FAIL_COMMAND_COMPLETE_AT.with(|n| n.set(1));
+        let status = respond_command_complete(
             &mut server,
             "INSERT 0 1",
             Finish::ReadyForQuery,
             &SessionState::default(),
             &mut txn,
-            |_| Err(result_encoder::EncodeError),
         )
         .expect("respond");
         finish_failed(&mut server, &SessionState::default(), &mut txn).expect("rfq");
@@ -1808,7 +2119,7 @@ mod tests {
             buf
         });
         for sql in messages {
-            execute_and_respond(&mut server, engine, &ctx, session, &mut txn, sql)
+            execute_and_respond(&mut server, engine, &ctx, session, &mut txn, sql, None)
                 .expect("execute_and_respond");
         }
         let status = txn.status();
@@ -1990,5 +2301,291 @@ mod tests {
             "D field must appear exactly once"
         );
         assert_eq!(body.last().copied(), Some(0), "field terminator");
+    }
+
+    fn cursor_ctx() -> PolicyContext {
+        use engine::storage::Visibility;
+        PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
+            .expect("valid tenant id")
+    }
+
+    /// 1 メッセージを実行し、`ReadyForQuery` までの応答を返す。
+    fn send<'e>(
+        engine: &'e EngineCore,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        sql: &str,
+    ) -> Reply {
+        let ctx = cursor_ctx();
+        let (mut server, mut client) = loopback_pair();
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            client.read_to_end(&mut buf).expect("read_to_end");
+            buf
+        });
+        execute_and_respond(&mut server, engine, &ctx, session, txn, sql, None)
+            .expect("execute_and_respond");
+        drop(server);
+        Reply::parse(&reader.join().expect("reader thread"))
+    }
+
+    /// 応答の要点（`DataRow` の先頭列・`SQLSTATE`・`ReadyForQuery` の状態）。
+    #[derive(Debug, Default)]
+    struct Reply {
+        ids: Vec<String>,
+        errors: Vec<String>,
+        status: u8,
+    }
+
+    impl Reply {
+        fn parse(mut bytes: &[u8]) -> Self {
+            let mut reply = Reply::default();
+            while let Some((&kind, rest)) = bytes.split_first() {
+                let len = u32::from_be_bytes(rest[..4].try_into().expect("length")) as usize;
+                let body = &rest[4..len];
+                bytes = &rest[len..];
+                match kind {
+                    // 列数(2) + 先頭列の長さ(4) + 値。
+                    b'D' => {
+                        let n = u32::from_be_bytes(body[2..6].try_into().expect("cell")) as usize;
+                        reply
+                            .ids
+                            .push(String::from_utf8_lossy(&body[6..6 + n]).into_owned());
+                    }
+                    b'E' => reply.errors.extend(
+                        body.split(|b| *b == 0)
+                            .filter_map(|f| f.strip_prefix(b"C"))
+                            .map(|c| String::from_utf8_lossy(c).into_owned()),
+                    ),
+                    b'Z' => reply.status = body[0],
+                    _ => {}
+                }
+            }
+            reply
+        }
+    }
+
+    const SELECT_IDS: &str = "SELECT id FROM docs LIMIT 100";
+
+    /// 3 行の表 `docs` を持つ engine。
+    fn cursor_engine(label: &str) -> (EngineCore, temp_db::CleanupGuard) {
+        let (engine, guard) = new_engine(label);
+        let ctx = cursor_ctx();
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        for sql in [
+            "CREATE TABLE docs (id BIGINT PRIMARY KEY)",
+            "INSERT INTO docs (id) VALUES (1) USING OPERATION_ID 'seed-1'",
+            "INSERT INTO docs (id) VALUES (2) USING OPERATION_ID 'seed-2'",
+            "INSERT INTO docs (id) VALUES (3) USING OPERATION_ID 'seed-3'",
+        ] {
+            engine
+                .execute_sql_in_session(&ctx, &mut session, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        (engine, guard)
+    }
+
+    /// 復帰できる失敗の後に閉鎖の関数を呼ぶと、`ROLLBACK TO` で Tx が続いても
+    /// 位置だけが進んだ個体は残らない。
+    fn assert_moved_cursor_is_closed_across_rollback_to(label: &str, hold: &str, motion: &str) {
+        let (engine, _guard) = cursor_engine(label);
+        let ctx = cursor_ctx();
+        let mut session = SessionState::default();
+        let mut txn = engine.new_session_transaction();
+        let declare = format!("DECLARE c CURSOR {hold} FOR {SELECT_IDS}");
+        for sql in ["BEGIN", declare.as_str(), "SAVEPOINT s", motion] {
+            engine
+                .execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let moved = txn.take_cursor_motion();
+        assert!(moved.is_some());
+        txn.fail();
+        close_moved(&mut txn, moved);
+        engine
+            .execute_sql_in_txn(&ctx, &mut session, &mut txn, "ROLLBACK TO s")
+            .expect("rollback to");
+        let after = send(&engine, &mut session, &mut txn, "FETCH 1 FROM c");
+        assert_eq!(after.errors, ["34000"], "{after:?}");
+        assert!(after.ids.is_empty(), "{after:?}");
+    }
+
+    #[test]
+    fn undelivered_fetch_closes_without_hold_cursor() {
+        assert_moved_cursor_is_closed_across_rollback_to(
+            "close-moved-fetch",
+            "WITHOUT HOLD",
+            "FETCH 1 FROM c",
+        );
+    }
+
+    #[test]
+    fn undelivered_move_closes_without_hold_cursor() {
+        assert_moved_cursor_is_closed_across_rollback_to(
+            "close-moved-move",
+            "WITHOUT HOLD",
+            "MOVE 1 FROM c",
+        );
+    }
+
+    #[test]
+    fn undelivered_fetch_closes_with_hold_cursor() {
+        assert_moved_cursor_is_closed_across_rollback_to(
+            "close-moved-hold",
+            "WITH HOLD",
+            "FETCH 1 FROM c",
+        );
+    }
+
+    /// 簡易クエリの応答のエンコード失敗は復帰不可で、`ROLLBACK TO` の後に行を返さない。
+    #[test]
+    fn encode_failure_of_fetch_in_explicit_transaction_is_not_recoverable() {
+        for hold in ["WITHOUT HOLD", "WITH HOLD"] {
+            let (engine, _guard) = cursor_engine("fetch-encode-failure-in-txn");
+            let mut session = SessionState::default();
+            let mut txn = engine.new_session_transaction();
+            let declare = format!("DECLARE c CURSOR {hold} FOR {SELECT_IDS}");
+            for sql in ["BEGIN", declare.as_str(), "SAVEPOINT s"] {
+                assert!(send(&engine, &mut session, &mut txn, sql).errors.is_empty());
+            }
+            FAIL_COMMAND_COMPLETE_AT.with(|n| n.set(1));
+            let failed = send(&engine, &mut session, &mut txn, "FETCH 1 FROM c");
+            assert_eq!(failed.errors, ["XX000"], "{hold}");
+            assert_eq!(failed.status, b'E', "{hold}");
+            for sql in ["ROLLBACK TO s", "FETCH 1 FROM c"] {
+                let reply = send(&engine, &mut session, &mut txn, sql);
+                assert_eq!(reply.errors, ["25P02"], "{hold} {sql}");
+                assert!(reply.ids.is_empty(), "{hold} {sql}");
+            }
+            send(&engine, &mut session, &mut txn, "ROLLBACK");
+            let reply = send(&engine, &mut session, &mut txn, "FETCH 1 FROM c");
+            assert_eq!(reply.errors, ["34000"], "{hold}");
+        }
+    }
+
+    /// 持ち越した `WITH HOLD` は、応答を届けられなかった個体だけが閉じ、同名の宣言し直しは無傷。
+    #[test]
+    fn encode_failure_closes_only_the_moved_held_cursor() {
+        for motion in ["FETCH 1 FROM h", "MOVE 1 FROM h"] {
+            let (engine, _guard) = cursor_engine("held-encode-failure");
+            let mut session = SessionState::default();
+            let mut txn = engine.new_session_transaction();
+            for name in ["h", "g"] {
+                let sql = format!("DECLARE {name} CURSOR WITH HOLD FOR {SELECT_IDS}");
+                assert!(send(&engine, &mut session, &mut txn, &sql)
+                    .errors
+                    .is_empty());
+            }
+            assert_eq!(
+                send(&engine, &mut session, &mut txn, "FETCH 1 FROM g").ids,
+                ["1"]
+            );
+            send(&engine, &mut session, &mut txn, "BEGIN");
+            FAIL_COMMAND_COMPLETE_AT.with(|n| n.set(1));
+            let failed = send(&engine, &mut session, &mut txn, motion);
+            assert_eq!(failed.errors, ["XX000"], "{motion}");
+            send(&engine, &mut session, &mut txn, "ROLLBACK");
+            let h = send(&engine, &mut session, &mut txn, "FETCH 1 FROM h");
+            assert_eq!(h.errors, ["34000"], "{motion}");
+            assert_eq!(
+                send(&engine, &mut session, &mut txn, "FETCH 1 FROM g").ids,
+                ["2"],
+                "{motion}"
+            );
+            let redeclare = format!("DECLARE h CURSOR WITH HOLD FOR {SELECT_IDS}");
+            send(&engine, &mut session, &mut txn, &redeclare);
+            assert_eq!(
+                send(&engine, &mut session, &mut txn, "FETCH 1 FROM h").ids,
+                ["1"],
+                "{motion}"
+            );
+        }
+    }
+
+    /// 閉じた個体の古い id は、同名で宣言し直した別個体を閉じない。
+    #[test]
+    fn stale_moved_id_does_not_close_a_redeclared_cursor() {
+        let (engine, _guard) = cursor_engine("stale-moved-id");
+        let ctx = cursor_ctx();
+        let mut session = SessionState::default();
+        let mut txn = engine.new_session_transaction();
+        let declare = format!("DECLARE h CURSOR WITH HOLD FOR {SELECT_IDS}");
+        for sql in [declare.as_str(), "FETCH 1 FROM h"] {
+            engine
+                .execute_sql_in_txn(&ctx, &mut session, &mut txn, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let moved = txn.take_cursor_motion();
+        close_moved(&mut txn, moved);
+        send(&engine, &mut session, &mut txn, &declare);
+        close_moved(&mut txn, moved);
+        assert_eq!(
+            send(&engine, &mut session, &mut txn, "FETCH 1 FROM h").ids,
+            ["1"]
+        );
+    }
+
+    /// 複数文の 2 文目だけが失敗したとき、応答済みの 1 文目のカーソルは続きから読める。
+    #[test]
+    fn encode_failure_in_second_statement_keeps_the_delivered_cursor() {
+        let (engine, _guard) = cursor_engine("multi-statement-encode-failure");
+        let mut session = SessionState::default();
+        let mut txn = engine.new_session_transaction();
+        for name in ["h", "g"] {
+            let sql = format!("DECLARE {name} CURSOR WITH HOLD FOR {SELECT_IDS}");
+            send(&engine, &mut session, &mut txn, &sql);
+        }
+        FAIL_COMMAND_COMPLETE_AT.with(|n| n.set(2));
+        let failed = send(
+            &engine,
+            &mut session,
+            &mut txn,
+            "FETCH 1 FROM h; FETCH 1 FROM g",
+        );
+        assert_eq!(failed.errors, ["XX000"]);
+        let g = send(&engine, &mut session, &mut txn, "FETCH 1 FROM g");
+        assert_eq!(g.errors, ["34000"]);
+        assert_eq!(
+            send(&engine, &mut session, &mut txn, "FETCH 1 FROM h").ids,
+            ["2"]
+        );
+    }
+
+    /// 暗黙 Tx の commit が失敗すると、最後の `FETCH` が動かした個体だけが閉じる。
+    #[test]
+    fn implicit_commit_failure_closes_only_the_moved_cursor() {
+        let (engine, _guard) = cursor_engine("implicit-commit-failure");
+        let ctx = cursor_ctx();
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        for sql in [
+            "CREATE TABLE p (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE dc (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+        ] {
+            engine
+                .execute_sql_in_session(&ctx, &mut session, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let mut txn = engine.new_session_transaction();
+        for name in ["h", "g"] {
+            let sql = format!("DECLARE {name} CURSOR WITH HOLD FOR {SELECT_IDS}");
+            send(&engine, &mut session, &mut txn, &sql);
+        }
+        let failed = send(
+            &engine,
+            &mut session,
+            &mut txn,
+            "INSERT INTO dc (id, pid) VALUES (1, 99) USING OPERATION_ID 'dc1'; FETCH 1 FROM h",
+        );
+        assert_eq!(failed.errors, ["23503"]);
+        assert!(failed.ids.is_empty());
+        let h = send(&engine, &mut session, &mut txn, "FETCH 1 FROM h");
+        assert_eq!(h.errors, ["34000"]);
+        assert_eq!(
+            send(&engine, &mut session, &mut txn, "FETCH 1 FROM g").ids,
+            ["1"]
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! 期限切れで失敗した Tx の Describe（`FETCH` の portal・statement）が `25P02` で拒否され、未通知の
+//! 期限切れで失敗した Tx の Describe（portal・`FETCH` の statement）が `25P02` で拒否され、未通知の
 //! `54000` を消費せず、持ち越したカーソルを閉じないこと（Issue #4407・WIRE-27。設計記録:
 //! `docs/design/sql-cursor-with-hold.md`）。sleep に依存するため束ねず単独で置く。
 
@@ -200,7 +200,8 @@ fn first_id(stream: &mut TcpStream, sql: &str) -> Result<String, String> {
 
 #[test]
 fn describe_after_expiry_is_25p02_without_consuming_54000_or_closing() {
-    let max_duration = Duration::from_millis(200);
+    // 上限の内側で終わるべき操作が、混雑した CI でも期限に当たらない長さにする。
+    let max_duration = Duration::from_secs(2);
     let (mut s, _g) = serve("wire27-failed-describe-expiry", max_duration);
     declare_hold(&mut s, "c");
     parse(&mut s, "sf", "FETCH 1 FROM c");
@@ -208,7 +209,7 @@ fn describe_after_expiry_is_25p02_without_consuming_54000_or_closing() {
     simple_ok(&mut s, "BEGIN");
     parse(&mut s, "pf0", "FETCH 1 FROM c");
     assert_eq!(bind(&mut s, "pf", "pf0").0, b'2');
-    std::thread::sleep(max_duration * 2);
+    std::thread::sleep(max_duration + Duration::from_millis(500));
     assert_describe_code(describe(&mut s, b'P', "pf"), "25P02");
     assert_describe_code(describe(&mut s, b'S', "sf"), "25P02");
     // Describe が未通知の 54000 を消費していないこと。
@@ -216,4 +217,34 @@ fn describe_after_expiry_is_25p02_without_consuming_54000_or_closing() {
     assert_code(simple_result(&mut s, "SELECT 1"), "25P02");
     simple_ok(&mut s, "ROLLBACK");
     assert_eq!(first_id(&mut s, "FETCH 1 FROM c"), Ok("1".into()));
+}
+
+#[test]
+fn describe_of_retained_portal_after_expiry_is_25p02_without_consuming_54000() {
+    let max_duration = Duration::from_secs(2);
+    let (mut s, _g) = serve("wire27-failed-describe-expiry-retained", max_duration);
+    simple_ok(&mut s, "BEGIN");
+    parse(&mut s, "ps", "SELECT id FROM t");
+    assert_eq!(bind(&mut s, "p", "ps").0, b'2');
+    sync(&mut s);
+    std::thread::sleep(max_duration + Duration::from_millis(500));
+    // 期限切れの失敗で portal は破棄済み。Describe は未通知の 54000 を消費しない。
+    assert_describe_code(describe(&mut s, b'P', "p"), "25P02");
+    assert_code(simple_result(&mut s, "SELECT 1"), "54000");
+    assert_code(simple_result(&mut s, "SELECT 1"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
+}
+
+#[test]
+fn describe_of_live_portal_after_expiry_is_25p02_without_consuming_54000() {
+    let max_duration = Duration::from_secs(2);
+    let (mut s, _g) = serve("wire27-failed-describe-expiry-live", max_duration);
+    simple_ok(&mut s, "BEGIN");
+    parse(&mut s, "ps", "SELECT id FROM t");
+    assert_eq!(bind(&mut s, "p", "ps").0, b'2');
+    std::thread::sleep(max_duration + Duration::from_millis(500));
+    assert_describe_code(describe(&mut s, b'P', "p"), "25P02");
+    assert_code(simple_result(&mut s, "SELECT 1"), "54000");
+    assert_code(simple_result(&mut s, "SELECT 1"), "25P02");
+    simple_ok(&mut s, "ROLLBACK");
 }

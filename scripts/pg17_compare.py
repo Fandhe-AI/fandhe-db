@@ -13,12 +13,18 @@ Describe の引数 OID と列名・型 OID だけで、エラー文言は出さ�
 - `Q <sql>`: 簡易クエリ。`Q! <sql>`: 行・列を記録せず、タグと SQLSTATE だけを出す（EXPLAIN 用）。
 - `QN <sql>`: `Q` と同じで、NoticeResponse も `NOTICE <重大度> <SQLSTATE> <文言>[ DETAIL <詳細>]` の 1 行で記録する
   （CASCADE の連鎖の通知を照合する Issue #4413 用。通知の文言は opt-in の指示子でだけ出し、既存のシナリオの記録は変えない）。
+- `QP <sql>`: `Q` と同じで、`TimeZone` の ParameterStatus も `PARAM TimeZone <値>` で記録する。`SP`: 同じく記録する `S`
+  （Issue #4554。PG は本実装が通知しない設定も通知するため `TimeZone` だけ）。
 - `P <stmt> <sql>` / `B <portal> <stmt> [params...]` / `D S|P <name>` / `E <portal> [maxrows]` /
   `C S|P <name>`: 拡張クエリのメッセージ。`S`（Sync）まで送らず溜め、応答は Sync で読んで出す。
   param の `\\N` は NULL。ファイル末尾に溜まりが残れば Sync を自動で足す。
 - `Q2 <sql>`: 2 本目の接続（別接続）で簡易クエリを流す。主接続の拡張命令は Sync しない。読み取り専用で使う
   （書き込みが主接続の行ロックと衝突すると受信タイムアウトまで待つ）。直前の拡張命令の後に `H` が要る。
   応答の行頭は `[2] `。`H`: Flush を送り、その時点で返る応答（送った拡張命令 1 通につき完了 1 つ）を読む。
+- `QI <sql>`: 主接続で Sync を足さずに簡易クエリを流し、ReadyForQuery まで読む（同じ Sync サイクルへの割り込み。
+  後続の `D`・`S` は同じ区間。Issue #4574）。直前の拡張命令の後に `H` が要る。区間がエラーで止まった後は使えない
+  （サーバーが Sync まで読み捨てる）。
+- `P`・`B`・`D`・`C`・`E` の名前の `""` は無名（空の名前）。
 - `@pg` / `@fandhe`: 次の 1 行をそのターゲットだけで実行する（他方では飛ばす）。対象にできるのは `Q`・`Q!`・`QN` だけ
   （`S`・`H`・`Q2` と P/B/D/E/C は両側のシナリオ解析で拒否する）。片側だけの準備なので、その SQL・応答は比較用の記録
   （標準出力）に出さず、`--diag` で指定した診断用ファイルにだけ書く。共通の拡張命令が Sync 待ちで溜まっている間は、
@@ -74,19 +80,20 @@ def parse_scenario(text, target):
             only = line[1:]
             continue
         head, _, rest = line.partition(" ")
-        if head not in ("Q", "Q!", "QN", "P", "B", "D", "E", "C", "S", "H", "Q2"):
+        if head not in ("Q", "Q!", "QN", "QP", "QI", "P", "B", "D", "E", "C", "S", "SP", "H", "Q2"):
             raise ScenarioError("line %d: unknown directive %r" % (lineno, head))
-        if head not in ("S", "E", "H") and not rest.strip():
+        if head not in ("S", "SP", "E", "H") and not rest.strip():
             raise ScenarioError("line %d: directive %s needs arguments" % (lineno, head))
         if only is not None and head not in ("Q", "Q!", "QN"):
             raise ScenarioError("line %d: target directive applies to Q, Q! or QN only, not %s" % (lineno, head))
         if only is not None and pending:
             # 片側の Q が溜まった共通バッチを Sync すると両側で Sync の位置がずれる。両ターゲットで同じく拒否する
             raise ScenarioError("line %d: one-sided %s while a common extended batch is pending" % (lineno, head))
-        if head == "Q2":
+        if head in ("Q2", "QI"):
+            # QI は Sync を送らないので `pending` は下ろさない
             if unflushed:
-                raise ScenarioError("line %d: Q2 needs H after the last extended command" % lineno)
-        elif head in ("Q", "Q!", "QN", "S"):
+                raise ScenarioError("line %d: %s needs H after the last extended command" % (lineno, head))
+        elif head in ("Q", "Q!", "QN", "QP", "S", "SP"):
             pending = False
             unflushed = False
         elif head == "H":
@@ -172,12 +179,12 @@ def expect_empty(payload, what):
 
 
 def check_parameter_status(payload):
-    """ParameterStatus は NUL 終端の文字列 2 つちょうど。"""
+    """ParameterStatus は NUL 終端の文字列 2 つちょうど。`(名前, 値)` を返す。"""
     parts = payload.split(b"\0")
     if len(parts) != 3 or parts[2] != b"":
         raise ProtocolError("bad ParameterStatus")
-    for part in parts[:2]:
-        decode_strict(part, "ParameterStatus")
+    name, value = (decode_strict(part, "ParameterStatus") for part in parts[:2])
+    return name, value
 
 
 def check_backend_key_data(payload):
@@ -306,17 +313,19 @@ class Conn:
     def send(self, data):
         self.sock.sendall(data)
 
-    def render_msg(self, ty, p, quiet, notices=False):
+    def render_msg(self, ty, p, quiet, notices=False, params=False):
         """Z 以外の 1 メッセージを検証して記録行（0 または 1 行）へ。未知の種別は ProtocolError（fail-closed）。
 
-        N は notices のときだけ 1 行に記録する（既定は形の検証のみ）。S・K は記録しないが形は検証する。
+        N は notices のときだけ、S（`TimeZone` のみ）は params のときだけ記録する（既定は形の検証のみ）。K は形だけ検証する。
         quiet は行・列を出さないだけで、解析・検証は常に行う。"""
         if ty == b"N":
             f = parse_error_fields(p, "NoticeResponse")
             if notices:
                 return [render_notice(f)]
         elif ty == b"S":
-            check_parameter_status(p)
+            name, value = check_parameter_status(p)
+            if params and name == "TimeZone":
+                return ["PARAM %s %s" % (name, escape_value(value))]
         elif ty == b"K":
             check_backend_key_data(p)
         elif ty == b"T":
@@ -355,15 +364,15 @@ class Conn:
             raise ProtocolError("unknown message type %r" % ty)
         return []
 
-    def collect_until_ready(self, quiet, notices=False):
-        """ReadyForQuery まで読み、記録行を返す。`quiet` は行・列を出さない（Q! 用）。`notices` は N も記録する（QN 用）。"""
+    def collect_until_ready(self, quiet, notices=False, params=False):
+        """ReadyForQuery まで読み、記録行を返す。`quiet` は行・列を出さない（Q! 用）。`notices`（QN 用）・`params`（QP・SP 用）は記録を足す。"""
         lines = []
         while True:
             ty, p = self.read_msg()
             if ty == b"Z":
                 lines.append("RFQ %s" % parse_ready_for_query(p))
                 return lines
-            lines.extend(self.render_msg(ty, p, quiet, notices))
+            lines.extend(self.render_msg(ty, p, quiet, notices, params))
 
     def collect_flushed(self, expected):
         """Flush の応答を読む。拡張命令 1 通につき完了メッセージ 1 つ（`FLUSH_DONE`）を数え、`expected` 個で止まる。
@@ -387,6 +396,11 @@ def cstr(s):
     return s.encode() + b"\0"
 
 
+def ext_name(token):
+    """シナリオ上の名前を送出する名前へ。`""` は無名（空の名前）。"""
+    return "" if token == '""' else token
+
+
 def build_ext(cmd, args):
     """拡張クエリの命令を 1 メッセージへ。不正な引数は ScenarioError。"""
     parts = args.split(" ")
@@ -394,11 +408,11 @@ def build_ext(cmd, args):
         name, _, sql = args.partition(" ")
         if not sql.strip():
             raise ScenarioError("P needs <stmt> <sql>")
-        return frame(b"P", cstr(name) + cstr(sql.strip()) + struct.pack("!H", 0))
+        return frame(b"P", cstr(ext_name(name)) + cstr(sql.strip()) + struct.pack("!H", 0))
     if cmd == "B":
         if len(parts) < 2:
             raise ScenarioError("B needs <portal> <stmt>")
-        portal, stmt, params = parts[0], parts[1], parts[2:]
+        portal, stmt, params = ext_name(parts[0]), ext_name(parts[1]), parts[2:]
         body = cstr(portal) + cstr(stmt) + struct.pack("!H", 0) + struct.pack("!H", len(params))
         for prm in params:
             if prm == "\\N":
@@ -410,7 +424,7 @@ def build_ext(cmd, args):
     if cmd in ("D", "C"):
         if len(parts) != 2 or parts[0] not in ("S", "P"):
             raise ScenarioError("%s needs S|P <name>" % cmd)
-        return frame(cmd.encode(), parts[0].encode() + cstr(parts[1]))
+        return frame(cmd.encode(), parts[0].encode() + cstr(ext_name(parts[1])))
     if cmd == "E":
         try:
             maxrows = int(parts[1]) if len(parts) > 1 else 0
@@ -418,7 +432,7 @@ def build_ext(cmd, args):
             raise ScenarioError("E maxrows must be an integer")
         if len(parts) > 2 or maxrows < 0:
             raise ScenarioError("E needs <portal> [maxrows]")
-        return frame(b"E", cstr(parts[0]) + struct.pack("!i", maxrows))
+        return frame(b"E", cstr(ext_name(parts[0])) + struct.pack("!i", maxrows))
     raise ScenarioError("unsupported extended command %s" % cmd)
 
 
@@ -432,11 +446,11 @@ def run(conn, cmds, out, diag=None, aux_factory=None):
     aux = None
     sink = diag if diag is not None else io.StringIO()
 
-    def sync():
+    def sync(params=False):
         nonlocal pending, unread, errored
         conn.send(frame(b"S", b""))
         out.write("== SYNC\n")
-        for ln in conn.collect_until_ready(False):
+        for ln in conn.collect_until_ready(False, params=params):
             out.write(ln + "\n")
         pending = False
         unread = 0
@@ -444,12 +458,12 @@ def run(conn, cmds, out, diag=None, aux_factory=None):
 
     for cmd, args, one_sided in cmds:
         dst = sink if one_sided else out
-        if cmd in ("Q", "Q!", "QN"):
+        if cmd in ("Q", "Q!", "QN", "QP"):
             if pending:
                 sync()
             dst.write("-- %s %s\n" % (cmd, args))
             conn.send(frame(b"Q", cstr(args)))
-            for ln in conn.collect_until_ready(cmd == "Q!", cmd == "QN"):
+            for ln in conn.collect_until_ready(cmd == "Q!", cmd == "QN", cmd == "QP"):
                 dst.write(ln + "\n")
         elif cmd == "Q2":
             if aux is None:
@@ -460,6 +474,14 @@ def run(conn, cmds, out, diag=None, aux_factory=None):
             aux.send(frame(b"Q", cstr(args)))
             for ln in aux.collect_until_ready(False):
                 out.write("[2] " + ln + "\n")
+        elif cmd == "QI":
+            if errored:
+                # サーバーは Sync まで Q を読み捨てるため、応答を待つと受信タイムアウトになる
+                raise ScenarioError("QI after an error in the same Sync cycle")
+            out.write("-- QI %s\n" % args)
+            conn.send(frame(b"Q", cstr(args)))
+            for ln in conn.collect_until_ready(False):
+                out.write(ln + "\n")
         elif cmd == "H":
             conn.send(frame(b"H", b""))
             out.write("== FLUSH\n")
@@ -468,8 +490,8 @@ def run(conn, cmds, out, diag=None, aux_factory=None):
                 unread = 0
                 for ln in lines:
                     out.write(ln + "\n")
-        elif cmd == "S":
-            sync()
+        elif cmd in ("S", "SP"):
+            sync(cmd == "SP")
         else:
             out.write("-- %s %s\n" % (cmd, args))
             conn.send(build_ext(cmd, args))

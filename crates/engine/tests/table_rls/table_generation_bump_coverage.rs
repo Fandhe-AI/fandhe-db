@@ -136,12 +136,12 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("catalog/oid_backfill/tests.rs", 33),
     ("core/oid_ledger_backfill_tests.rs", 84),
-    ("core/oid_ledger_backfill_tests.rs", 467),
-    ("catalog/oid_backfill.rs", 534),
+    ("core/oid_ledger_backfill_tests.rs", 473),
+    ("catalog/oid_backfill.rs", 560),
     // Issue #4383: `core/oid_ledger_three_tenant_tests.rs` の試験の commit 入口（他スコープへ復号できない行を
     // 植える）。書き込むのは OID 台帳の表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない）ため対象外。
-    ("core/oid_ledger_three_tenant_tests.rs", 509),
+    ("core/oid_ledger_three_tenant_tests.rs", 514),
     // Issue #4382: `catalog/oid_floor/tests.rs` の試験の commit 入口。印と台帳の表だけを書く。
     ("catalog/oid_floor/tests.rs", 26),
     // Issue #4375: `catalog/oid_alloc/tests.rs` の試験の commit 入口（`alloc_commit`）。上と同じく払い出し状態の表だけを書く。
@@ -244,7 +244,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // DDL の世代 bump は共有 txn への書き込みの直後に各 `*_in_shared_txn` が行い、本 commit は Tx の確定口である。
     // `commit_and_finish` を使うのは、`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を
     // commit 直後に permit を保持したまま捨てるため（Issue #3554）。
-    ("sql/transaction.rs", 4045),
+    ("sql/transaction.rs", 4078),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
@@ -398,12 +398,12 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `drop_schema_cascade_gated_in_txn`（`DROP SCHEMA ... CASCADE` の write txn 内本体。Issue #3554）: 先頭の
     // 1 件は autocommit の CASCADE の commit。表・matview の世代 bump は本体（`drop_tables_collecting_sequences`・
     // matview の掃除。同じ txn 内）が済ませており、この関数には bump の呼び出しが無い。
-    ("catalog/namespace.rs", 914),
-    ("catalog/namespace.rs", 817),
-    ("catalog/namespace.rs", 852),
-    ("catalog/namespace.rs", 1151),
-    ("catalog/namespace.rs", 1455),
-    ("catalog/namespace.rs", 1571),
+    ("catalog/namespace.rs", 928),
+    ("catalog/namespace.rs", 831),
+    ("catalog/namespace.rs", 866),
+    ("catalog/namespace.rs", 1171),
+    ("catalog/namespace.rs", 1475),
+    ("catalog/namespace.rs", 1591),
     ("catalog/sequence.rs", 2429),
     ("catalog/sequence.rs", 2447),
     ("catalog/sequence.rs", 2493),

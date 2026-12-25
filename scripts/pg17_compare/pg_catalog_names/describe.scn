@@ -1,0 +1,4 @@
+# 拡張クエリの Describe（列名・型 OID）。
+P s1 SELECT pg_catalog.lower('A'), '1'::pg_catalog.int4, 'int4'::pg_catalog.regtype
+D S s1
+S

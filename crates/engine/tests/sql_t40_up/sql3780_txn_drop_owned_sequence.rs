@@ -520,11 +520,9 @@ fn generation_reuse_does_not_leak_after_rollback() {
     }
 }
 
-/// この形だけ印を変える: 残す拒否は固定文言の `0A000` のまま。
-// tracked: #4335
-// intentional: docs/design/explicit-transaction.md
+/// 所有 SEQUENCE を道連れにする DROP と、その名前の取り直しの後の参照は受理する。
 #[test]
-fn only_this_form_changes_the_mark() {
+fn drops_and_retakes_of_owned_sequences_stay_open() {
     let (core, _g) = world("sql3780-keep");
     auto_ok(&core, "alice", "CREATE SCHEMA s");
     auto_ok(&core, "alice", "CREATE TABLE s.t (id BIGINT PRIMARY KEY)");
@@ -544,7 +542,7 @@ fn only_this_form_changes_the_mark() {
             "DROP TABLE bq",
             "CREATE TABLE bq (id BIGSERIAL PRIMARY KEY)",
         ],
-        // 所有 SEQUENCE の名前の同じ種類の作り直しは Issue #3784 で受理した。種類の違う取り直しは閉じたまま。
+        // 所有 SEQUENCE の名前をビューが取り直す形も受理する（Issue #4335）。
         vec!["DROP TABLE bq", "CREATE VIEW bq_id_seq AS SELECT id FROM p"],
     ] {
         let mut s = ddl_session();
@@ -558,15 +556,6 @@ fn only_this_form_changes_the_mark() {
         let _ = tx(&core, &mut s, &mut txn, "ROLLBACK");
     }
     for (d, r) in &shown {
-        // 暗黙 SEQUENCE の自動名の取り直し（BIGSERIAL の作り直し）・`DROP TABLE sq CASCADE`（matview を道連れにする形）・
-        // SCHEMA 配下を含む DROP が受理側。
-        if d.contains("BIGSERIAL")
-            || d == "DROP TABLE sq CASCADE"
-            || d.starts_with("DROP TABLE s.t")
-        {
-            assert!(!r.starts_with("0A000"), "{d}: {r}");
-        } else {
-            assert!(r.starts_with("0A000"), "{d}: {r}");
-        }
+        assert!(r.starts_with("rows:"), "{d}: {r}");
     }
 }

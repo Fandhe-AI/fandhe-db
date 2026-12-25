@@ -199,13 +199,16 @@ fn verbose_reads_the_write_txn_catalog() {
     assert!(!before.contains("extra") && added != before);
 }
 
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn unwired_forms_stay_fixed_0a000_without_leaking() {
     let cases: [(&[&str], &str); 1] = [
-        // removed（DROP 後の同名再作成）。受け皿 #3533
+        // removed（改名して元の名前へ戻す。意図的な拒否）。
         (
-            &["DROP TABLE u", "CREATE VIEW u AS SELECT id FROM t"],
+            &[
+                "ALTER TABLE u RENAME TO u_tmp",
+                "ALTER TABLE u_tmp RENAME TO u",
+            ],
             "EXPLAIN (VERBOSE) SELECT id FROM u",
         ),
     ];

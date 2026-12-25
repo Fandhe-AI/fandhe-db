@@ -155,8 +155,12 @@ impl EngineCore {
             self.create_table_as_body(write_txn, ctx, session, stmt, query, after_ddl)?;
         match effect {
             CtasTxnEffect::Created => {
-                // 同じ Tx で DROP した名前の再作成は `removed` の印を立てる（`CREATE TABLE` と同じ。省くと fail-open）。
-                let reused = after_ddl && self.reuses_dropped_name(txn, stmt.table_name())?;
+                // 同じ Tx で空けた名前の作成は `CREATE TABLE` と同じ区分（省くと旧 ACL を読む fail-open）。
+                let retake = if after_ddl {
+                    self.classify_retake(txn, stmt.table_name(), in_schema)?
+                } else {
+                    super::txn_ddl::NameRetake::None
+                };
                 // SCHEMA 配下に作った印（`ROLLBACK TO` で戻さない安全側の印。拡張 Execute の再解決が public の
                 // 同名の表へ向く fail-open を防ぐ。`Created` のときだけ立てる）。
                 if in_schema {
@@ -166,7 +170,10 @@ impl EngineCore {
                         txn.mark_schema_added_then_populated();
                     }
                 }
-                txn.mark_ddl_done(reused, Vec::new());
+                txn.mark_ddl_done(retake == super::txn_ddl::NameRetake::Strict, Vec::new());
+                if retake == super::txn_ddl::NameRetake::Wired {
+                    txn.mark_ddl_recreated();
+                }
                 // 行を書いた表として記録する（COMMIT 時の検査範囲の導出元。省くと fail-open）。
                 txn.mark_written(ctx.tenant_id(), stmt.table_name());
             }

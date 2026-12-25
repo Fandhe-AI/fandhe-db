@@ -142,13 +142,19 @@ fn commit_or_rollback_outside_transaction_leaves_status_idle() {
     let (core, _guard) = new_core_with_documents_table();
     let mut stream = spawn_alice(core);
 
-    send_simple_query(&mut stream, "COMMIT");
-    expect_error_response_with_sqlstate(&mut stream, "25P01");
-    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    for tag in ["COMMIT", "ROLLBACK"] {
+        send_simple_query(&mut stream, tag);
+        expect_no_transaction_warning(&mut stream);
+        assert_eq!(read_command_complete(&mut stream), tag);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    }
+}
 
-    send_simple_query(&mut stream, "ROLLBACK");
-    expect_error_response_with_sqlstate(&mut stream, "25P01");
-    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+/// Tx の外の `COMMIT`／`ROLLBACK` の警告（NoticeResponse・`25P01`）を読む。
+fn expect_no_transaction_warning(stream: &mut std::net::TcpStream) {
+    let (kind, body) = read_message(stream);
+    assert_eq!(kind, b'N');
+    assert!(body.split(|b| *b == 0).any(|f| f == b"C25P01"));
 }
 
 /// `Failed` 中の `COMMIT` は（PostgreSQL と異なり）`25P02` で拒否され `'E'` の
@@ -697,8 +703,9 @@ fn deferred_foreign_key_violation_at_commit_returns_to_idle() {
     assert_eq!(read_command_complete(&mut stream), "SELECT 0");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 
-    // `Failed` ではなく `Idle` へ戻っている裏付け: `ROLLBACK` は `25P01`。
+    // `Failed` ではなく `Idle` へ戻っている裏付け: `ROLLBACK` は Tx の外の警告つきで成功する。
     send_simple_query(&mut stream, "ROLLBACK");
-    expect_error_response_with_sqlstate(&mut stream, "25P01");
+    expect_no_transaction_warning(&mut stream);
+    assert_eq!(read_command_complete(&mut stream), "ROLLBACK");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }

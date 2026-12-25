@@ -19,6 +19,7 @@
 
 use engine::core::EngineCore;
 use engine::recovery::commit_boundary::take_pending_sync_lsn;
+use engine::sql::transaction::SessionTransaction;
 use engine::storage::SyncWaitOutcome;
 
 /// 確認が取れなかった場合のエラー文言（固定の英語。`D` の `state=may_be_committed` と併せて返す）。
@@ -65,6 +66,17 @@ pub fn write_not_confirmed<S: crate::wire_stream::WireStream>(
         )
     })?;
     stream.write_all(&frame)
+}
+
+/// トランザクションを失敗にしてから [`write_not_confirmed`] を呼ぶ（`ReadyForQuery` の状態を合わせる）。
+///
+/// `XX000` は復帰不可の規約に従う。暗黙 Tx は `Idle`、明示 Tx は `Failed` になり、`Idle` では変わらない。
+pub(crate) fn respond_not_confirmed<S: crate::wire_stream::WireStream>(
+    stream: &mut S,
+    txn: &mut SessionTransaction<'_>,
+) -> std::io::Result<()> {
+    txn.fail_unrecoverable();
+    write_not_confirmed(stream)
 }
 
 #[cfg(test)]

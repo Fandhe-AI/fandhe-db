@@ -309,6 +309,8 @@ pub(crate) fn is_search_path_exempt(parsed: &ParsedSql) -> bool {
                     | Statement::ShowHnswEfSearch
                     | Statement::SetHnswScanSetting { .. }
                     | Statement::ShowHnswScanSetting(_)
+                    | Statement::ResetAll
+                    | Statement::DeallocateAll
                     | Statement::CreateFunction { .. }
                     | Statement::ConstSelect(_)
             )
@@ -2468,7 +2470,7 @@ impl EngineCore {
             return Err(crate::sql::temp_catalog::temp_statement_stale());
         }
         let store = session.temp_rows_arc().ok_or_else(internal)?;
-        // Issue #4280: 一時表に対する採番付きの走査は Execute が共有束縛器の `0A000` で拒否する（受け皿 #4363）。
+        // Issue #4280: 一時表に対する採番付きの走査は Execute が共有束縛器の `0A000` で拒否する（受け皿 #4587）。
         // Describe も採番項目を抜き取らず同じ束縛へ通し、Execute と同じ拒否にそろえる（成功しない）。
         if let ParsedSql::Statement(crate::sql::allowlist::Statement::Scan(v)) = routed.inner() {
             if crate::sql::sequence_scan::scan_calls_sequence(v, session.udfs()) {

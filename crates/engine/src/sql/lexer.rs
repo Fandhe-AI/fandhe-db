@@ -714,6 +714,7 @@ fn tokenize_impl(
     let mut chars = input.char_indices().peekable();
     // 直近の引用なし `COLLATE` を積んだ直後のトークン数。直後の照合名だけを正規化する。
     let mut after_collate_at: Option<usize> = None;
+    let mut saw_pg_catalog = false;
 
     while let Some(&(offset, c)) = chars.peek() {
         // 空白の読み飛ばしはトークンを生成しないため、上限判定より先に処理する。
@@ -1257,6 +1258,7 @@ fn tokenize_impl(
                         {
                             let name_start = next_offset + 1;
                             let (name, name_end) = lex_word(input, name_start);
+                            saw_pg_catalog |= word.eq_ignore_ascii_case("pg_catalog");
                             tokens.push(Token::QualifiedIdent {
                                 qualifier: word,
                                 name,
@@ -1286,6 +1288,9 @@ fn tokenize_impl(
     }
 
     demote_unneeded_quoted_bool_words(&mut tokens);
+    if saw_pg_catalog {
+        crate::sql::pg_catalog_name::resolve_builtin_names(&mut tokens);
+    }
     Ok(tokens)
 }
 
@@ -2324,7 +2329,6 @@ mod tests {
         assert!(render_tokens(&toks("a #- b")).unwrap().contains("#-"));
     }
 
-    /// SQL-55・Issue #1787: 正規表現マッチ演算子の字句化（最長一致・境界・描画の往復）。
     /// `OPERATOR(pg_catalog.<op>)` は素の演算子と同じ 1 トークンになる。
     #[test]
     fn operator_construct_folds_into_bare_regex_tokens() {
@@ -2407,6 +2411,7 @@ mod tests {
         }
     }
 
+    /// SQL-55・Issue #1787: 正規表現マッチ演算子の字句化（最長一致・境界・描画の往復）。
     #[test]
     fn regex_match_operators_lex_with_longest_match() {
         use Token::*;

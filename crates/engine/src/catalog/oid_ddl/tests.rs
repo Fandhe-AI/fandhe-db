@@ -249,3 +249,38 @@ fn row_and_array_types_follow_their_parent() {
     assert_eq!(lookup(&s, OidObjectKind::ArrayType, &oid_key(t + 1)), None);
     assert_eq!(lookup(&s, OidObjectKind::ArrayType, &oid_key(t + 3)), None);
 }
+
+#[test]
+fn schema_ledger_key_round_trips_and_rejects_other_shapes() {
+    for id in [0, 1, 10, u64::MAX] {
+        let key = schema_ledger_key(id).expect("key");
+        assert_eq!(schema_id_from_ledger_key(&key), Some(id));
+    }
+    for key in ["1", "#", "#01", "#+1", "#1.t", "#1/", "#x"] {
+        assert_eq!(schema_id_from_ledger_key(key), None, "{key}");
+    }
+}
+
+#[test]
+fn schema_rows_are_removed_only_by_their_exact_key() {
+    let (_d, s) = open("oid-ddl-schema-key");
+    prefetch_oid_headroom(&s, A, 8).expect("prefetch");
+    let _g = arm_oid_ddl_scope(&s, A);
+    let w = s.begin_write_txn().expect("txn");
+    for id in [1, 10] {
+        let key = schema_ledger_key(id).expect("key");
+        register_tenant_object_in_txn(&w, A, OidObjectKind::Schema, &key).expect("create");
+    }
+    let present = |key: &str| {
+        oid_ledger::lookup_oid_in_txn(&*w, A, OidObjectKind::Schema, key)
+            .expect("lookup")
+            .is_some()
+    };
+    // 配下の範囲削除は SCHEMA 自体の行を消さない。
+    forget_schema_objects_in_txn(&w, 1, false).expect("sweep");
+    assert!(present("#1") && present("#10"));
+    let key = schema_ledger_key(1).expect("key");
+    forget_tenant_object_in_txn(&w, A, OidObjectKind::Schema, &key).expect("drop");
+    assert!(!present("#1") && present("#10"));
+    w.abort().expect("abort");
+}

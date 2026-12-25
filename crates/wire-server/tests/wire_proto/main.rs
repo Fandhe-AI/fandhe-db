@@ -9,6 +9,8 @@ mod http_common;
 use http_common::temp_db;
 #[path = "../../../engine/src/test_util/legacy_table.rs"]
 mod legacy_table;
+#[path = "../common/with_hold_world.rs"]
+mod with_hold_world;
 
 mod explain_ddl_wire;
 mod rls11_read_your_writes;
@@ -53,8 +55,12 @@ mod sql4040_txn_schema_usage_extended;
 mod sql4196_txn_recreate_entries;
 mod sql4235_txn_matview_cascade_entries;
 mod sql4242_set_constraints;
+mod sql4335_txn_removed_forms_entries;
 mod sql4338_txn_schema_ddl_followup;
 mod sql4341_txn_temp_after_ddl;
+mod sql4540_commit_outside_txn;
+mod sql4554_set_reverted_on_failure;
+mod sql4569_sync_section_function_writes;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;
 mod sql70_raise_notice;
@@ -80,6 +86,7 @@ mod wire15_cursor_portal_binding;
 mod wire16_implicit_transaction;
 mod wire16_implicit_txn_ctas;
 mod wire16_multi_statement;
+mod wire16_sync_unconfirmed_state;
 mod wire1798_limit_omitted_streaming;
 mod wire17_copy;
 mod wire17_copy_limits;
@@ -96,6 +103,8 @@ mod wire24_declared_param_oids;
 mod wire26_numeric_pg17_vectors;
 mod wire27_cursor_precedence;
 mod wire27_discard_all;
+mod wire27_reset_deallocate_all;
+mod wire27_with_hold_abandon_paths;
 mod wire27_with_hold_pooler_reset;
 mod wire27_with_hold_portal_binding;
 mod wire27_with_hold_portal_release;

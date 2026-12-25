@@ -3528,13 +3528,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: `FROM` なし `SELECT` の式位置・複数項目・`currval` 単独形・`nextval(NULL)` を畳み込み（`sql::routine_fold`）で評価し、`nextval($n)`・`currval($n)` の `$n`、`public.`・組み込み SCHEMA・`pg_temp` の修飾名を受理した。autocommit は暗黙 Tx、明示 Tx は共有 write txn。DDL を積んだ Tx は `SequenceFunction` と同じ条件で受理。
 - 記録: `sequence-namespace-and-ledger.md`「Issue #4211」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合ハーネスでの再照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式・投影以外の位置などの拒否（受け皿は #4363）、PL/pgSQL 本体の数値変数の `setval`（#4363 で整数変数を受理）、`$n` の引数 OID の regclass 化（#3344）。
+- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式・投影以外の位置などの拒否（受け皿は #4587）、PL/pgSQL 本体の数値変数の `setval`（#4363 で整数変数を受理）、`$n` の引数 OID の regclass 化（#3344）。
 
 ### #4280 `SELECT ... FROM` の投影位置の `nextval`・`currval` を行ごとに払い出す（SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
 
 - 内容: 最上位の単一表走査の実行時に、投影の採番項目を抜き取って残りを走査し、出力行ごと・項目の左から右に採番して位置へ合流する（`sql::sequence_scan`。共有の束縛器の拒否は緩めない）。解決・権限は走査より前に全項目で検査し、行が 0 件なら採番しない。
 - 記録: `sequence-namespace-and-ledger.md`「Issue #4280」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #4363。`ORDER BY`・`LIMIT`・`OFFSET` は #4363 で受理）。
+- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #4587。`ORDER BY`・`LIMIT`・`OFFSET` は #4363 で受理）。
 
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
@@ -3676,7 +3676,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: `catalog::privilege` の閉包が、LATERAL の保留の本文を固定の `0A000` で拒否するのをやめ、依存先を列挙する。`sql::lateral_bind` に `LateralBindMode`（`Resolve` は従来どおり・`DependenciesOnly` は列集合を引けない左側 relation を書かれた綴りで束縛）を足し、`sql::derived_table::gate_dependencies_only`（ルックアップを取らず `StructuralOnlyLookup` 固定。実行形を組まない）と `sql::allowlist` の `lateral_deferred_body_relations`（許可形状の検査は作成時と同じ）で本文全体を解析する。`StoredBodyRelations::LateralDeferred` と LATERAL 用の固定文言・写像を削除した。依存・`unsafe`・CI 構成の変更なし。
 - テスト: `catalog::privilege::tests`（根・ビュー・matview の下・`unnest` の到達と定義変更での指紋の変化、表定義を読まないこと、`CorruptSchema` の形）、`core::select_privilege_tests`（SQL の DDL での到達・作成時の `Resolved` の依存先との一致・作成後の `ADD COLUMN`）、`sql::cursor_recheck::tests`（宣言の成功と内側の表の変更での失効 `55000`）。
 - 集計 `FILTER` 内の受理されない副問い合わせの拒否は、意図的な拒否として残す（設計記録 D4。理由つき）。
-- 対象外: 作成経路の字句走査（`lateral_body_relations`。存在確認・`DROP TABLE` の `2BP01`）を構文解析へ置き換えること（本 Issue は指紋の閉包だけ。受け皿の Issue は未起票・承認待ち）。
+- 対象外: 作成経路の字句走査（`lateral_body_relations`。存在確認・`DROP TABLE` の `2BP01`）を構文解析へ置き換えること（本 Issue は指紋の閉包だけ。受け皿 #4584）。
 
 ### Issue #3559: 小数リテラルを被演算子にした `%` を numeric の剰余として受理する（SQL-42 のポインタ。#3534 の追跡）
 
@@ -4311,7 +4311,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: FROM なしの集計項目・`HAVING` と、集合演算の FROM なし定数枝の DISTINCT ON を受理（キー検証は共有関数 `check_from_less_distinct_on_keys`）。
 - テスト: 単体 1 本追加・既存の固定を更新。結合テスト `sql25_distinct_on_contexts` を更新。PG17 照合 `from_less_const.scn` が全件一致。
 - 設計記録: `select-distinct-on.md` §8。
-- 対象外（受け皿 #4358・open）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側（`0A000` のまま `tracked: #4358`）
+- 対象外（受け皿 #4586・open）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側（`0A000` のまま `tracked: #4586`）
 - 依存・`unsafe`・CI の変更: なし
 
 ## Issue #4359: 小数リテラルの `%` の結果を算術・`CASE`・関数引数へ渡す形と numeric 型との組を受理する（SQL-42 のポインタ。親 #3534）
@@ -4341,10 +4341,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4362: `MERGE ... RETURNING` の source 参照と結合 DML の `RETURNING` の残形
 
 - 変更: `sql/dml_from_returning.rs`（MERGE の source 参照・source の疑似列 `id` を受理。`id` は検査つき変換）・`sql/join/merge_plan.rs`（式の入力を走査列へ積む）
-- 拒否のまま: 写像できない型（`0A000`、`tracked: #4362`）・スカラー副問い合わせ（`42601`、設計上の対象外）
+- 拒否のまま: 写像できない型（`0A000`、`tracked: #4588`）・スカラー副問い合わせ（`42601`、設計上の対象外）
 - PG17 照合: `docs/design/sql-returning.md` の Issue #4362 節
 - テスト: `sql79_merge_returning.rs`・`sql53_dml_from_using_returning_expr.rs`・`wire_sql79_merge_returning.rs`
-- 対象外: 写像できない型の受理（受け皿 #4362。close 後は受け皿の付け替えが要る）
+- 対象外: 写像できない型の受理（受け皿 #4588）
 - 依存・`unsafe`・CI の変更: なし
 
 ## Issue #4363: SELECT の採番と ORDER BY・LIMIT・OFFSET、PL/pgSQL の整数変数の setval（SQL-40・SQL-80・TABLE-24 のポインタ。親 #3534）
@@ -4352,7 +4352,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.12 の実測で評価位置を確定し、記録は `sequence-namespace-and-ledger.md`「Issue #4363 実装記録」。
 - 実装: `sql::sequence_scan::split` が `ORDER BY`（採番項目を参照しないキー。序数は付け替え）・`LIMIT`・`OFFSET` を受理し、`OFFSET` は組み替えて読み飛ばし行も採番する。`sql::const_select` は `FROM` なしの `LIMIT 0` を起動しない。`SELECT setval(<名>, <整数変数>)` は `colref_sink::Role::SequenceValue` で整数だけを裸の整数へ置換する。
 - テスト: `sql_t40_up/sql4363_select_sequence_order_limit.rs`・`sql3763_body_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。
-- 対象外: 残る拒否は `tracked: #4363`。受け皿の付け替え・`intentional:` への切り替えはオーナー判断（#3534 への記録後）。一時表の `SERIAL`・`IDENTITY` は #3604。`EXECUTE ... USING` の `setval` は閉じたまま（#4363）。
+- 対象外: 残る拒否は `tracked: #4587`。受け皿の付け替え・`intentional:` への切り替えはオーナー判断（#3534 への記録後）。一時表の `SERIAL`・`IDENTITY` は #3604。`EXECUTE ... USING` の `setval` は閉じたまま（#4587）。
 
 ## Issue #4364: LATERAL を含むビューの作成時の解決と基表への `ADD COLUMN`
 
@@ -4444,7 +4444,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。方式は `sql-cursor-with-hold.md` D6 と「実装記録（#4504）」。
 - 変更: `SessionTransaction::close_cursor_by_id`（hold を問わない閉鎖）を新設。wire の `close_moved`・`Failed` の Tx の保持行の破棄・再開の失敗（`abandon_resumed_portal`）が使う。
 - テスト: `wire15_cursor_portal_binding.rs`（2 件）・`sql_cursor_with_hold_abandon.rs`・`cursor.rs`・`extended_query.rs` の単体。
-- 対象外: 簡易クエリ `close_moved_cursor` の同じ形、PG17 の実測（受け皿は #3339）。
+- 簡易クエリ側の同じ閉鎖は #4558 で対応した。対象外: PG17 の実測（受け皿は #4559）。
 
 ## Issue #4507: PL/pgSQL の本体と `DO` の中の `SET CONSTRAINTS` を受理（TABLE-21・TABLE-17・SQL-68・SQL-70 のポインタ。親 #3534）
 
@@ -4563,6 +4563,121 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存のある名前と不在の名前が混ざる `DROP ROLE` は `42704` になる（従来は `2BP01`）。
 - `ErrorClass::ObjectInUse`・`SqlSurfaceError::RoleInUse` を追加（BREAKING CHANGE）。依存の追加・更新・`unsafe`・CI 構成の変更なし。
 - 詳細と PostgreSQL 17 の実測: `role-privilege-model.md` §22。
+
+## Issue #4526: `pg_catalog.` で修飾した組み込みの関数名・型名の受理（#3562 の P1）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: `sql/pg_catalog_name.rs`（字句解析の出口で正規化）、`ddl_column_type::parse_base_type_name`（不在の型は `42704`）。
+- 組み込みに無い修飾名は、型は `42704`、関数は式の束縛器まで届く位置で `42883`（位置ごとの応答は下の詳細の表）。
+- テスト: `sql_pg_catalog_names.rs`・`wire_pg_catalog_names.rs`。照合は `scripts/pg17_compare/pg_catalog_names/`。
+- 詳細・PG17 との差・棚卸しの再確認: `system-catalog-tenant-boundary.md`「P1 の実装（#4526）」。
+
+## Issue #4335: DDL 済みの Tx の `removed` の残形の後の参照を受理（SQL-80・SQL-52・TABLE-41 のポインタ。親 #3533）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- SCHEMA 配下を除き、消した（改名で空けた）名前の取り直しと `CREATE OR REPLACE VIEW` の置換の後の参照を受理する。改名の 3 形は意図的な拒否。
+- 記録先: `explicit-transaction.md`「#4335 の実装記録」。
+
+## Issue #4558: 簡易クエリで応答を届けられなかった取得のカーソルを hold を問わず閉じる（WIRE-27 のポインタ）
+
+- 依存の追加・更新・`unsafe`・公開 API・CI 構成の変更なし。方式は `sql-cursor-with-hold.md`「実装記録（#4558）」。
+- 変更: 簡易クエリも拡張クエリの `close_moved` を使う。エンコード失敗の注入はテストビルドだけ。
+- テスト: `simple_query.rs` の単体。
+- 対象外: 結合テストの残りと PG17 の実測（#4559）。
+
+## Issue #4552: SCHEMA 自体の OID の割り当てと台帳への結線（親 #3344 の I1）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: `catalog/oid_ddl.rs`（鍵 `schema_ledger_key`）・`catalog/namespace.rs`（作成・削除の結線）・`core.rs`（裸の `CREATE SCHEMA` の先取り）・`catalog/oid_backfill.rs`（起動時の付与）。
+- **挙動の変更**: 停止中の新規の `CREATE SCHEMA` は `55000`。SCHEMA の無いテナントの明示 Tx が DML で始まる場合、初回の `CREATE SCHEMA` は `54000`（再試行で成功。オーナーの確認待ち）。
+- テスト: `core/oid_ledger_*_tests.rs`・`catalog/oid_ddl/tests.rs`・`catalog/oid_backfill/tests.rs`。
+- 対象外: `regnamespace` の入出力（#4553）。`pg_temp` の OID は対応しない。
+- 詳細: `system-catalog-tenant-boundary.md` D4 の「実装記録（#4552）」。
+
+## Issue #4553: 自テナントの SCHEMA の `regnamespace` の入出力
+
+- 依存の追加・更新・`unsafe`・公開 API・CI 構成の変更なし。
+- 変更: `sql/reg_resolve.rs`（可視集合の SCHEMA に OID を持たせて解決）・`core/reg_scope.rs`（台帳の点引き）・`builtin_catalog.rs`（引用するキーワードの表）。
+- **挙動の変更**: 自テナントの SCHEMA の名前が `0A000` から受理になる。予約語名の ENUM 型の `regtype` 表示が引用つきになる。
+- オーナーの確認待ち: USAGE の無い SCHEMA を不在にする、Tx 内の改名の後は `0A000` のまま、引用の規則。
+- 対象外: `regclass`（#4387）・`regrole`／`regprocedure`（#4388）・バイナリ形式と FROM つきの文（#3562）。`pg_temp` は対応しない。
+- 記録先: `cast-conversion-rules.md`「Issue #4386 で確定した差分」。
+
+## Issue #4559: `WITH HOLD` カーソルの残りの結合テストと PG17 の実測（WIRE-27・TASK-347・TASK-348 のポインタ）
+
+- 依存の追加・更新・`unsafe`・公開 API・CI 構成の変更なし。本番コードは変えていない。
+- テスト: `wire27_cursor_precedence_expiry.rs`・`wire_proto/wire27_with_hold_abandon_paths.rs`・`sql_named/sql_cursor_with_hold_pre_revision.rs`。
+- 記録先: `sql-cursor-with-hold.md`「PG17 との差」と「実装記録（#4559）」。照合は `scripts/pg17_compare/with_hold/`。
+
+## Issue #4540: Tx の外の `COMMIT`・`ROLLBACK` を警告つきの成功にする
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: `sql/transaction.rs`（`Idle` は警告を積んで成功）・`core.rs`／`sql/statement_splitter.rs`（取り消せない効果の判定）・wire-server の `extended_query.rs`／`simple_query.rs`。
+- **挙動の変更**（破壊的）: 従来の `25P01` のエラーが警告つきの成功になる。
+- 公開 API の追加: `EngineCore::rollback_leaves_no_effect`・`sql::statement_splitter::is_declare_statement`・`sql::transaction::is_plain_rollback_statement`。
+- テスト: `wire_proto/sql4540_commit_outside_txn.rs`。
+- 対象外: 失敗時の `SET` の巻き戻し（#4554）、区間の原子性の外の DDL・`COPY`（#3533）、関数を呼ぶ `SELECT` の区間の原子性（#4569）、簡易クエリの `COMMIT; <文>`（#3534 の F23）。
+- 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4540）」。
+
+## Issue #4571: 失敗した Tx の Describe(Portal) を Sync をまたいだ portal でも `25P02` にする（WIRE-27・WIRE-11 のポインタ）
+
+- 依存の追加・更新・`unsafe`・公開 API・CI 構成の変更なし。
+- 変更: wire-server の `extended_query.rs`（`handle_describe_body`）。
+- **挙動の変更**: 失敗した Tx の中の、見つからない portal の Describe が `08P01` から `25P02` になる。
+- テスト: `wire_proto/wire11_portal_txn_lifetime.rs`・`wire_proto/wire27_with_hold_portal_binding.rs`・`wire27_with_hold_failed_describe_expiry.rs`。
+- 記録先: `sql-cursor-with-hold.md`「PG17 との差」と「実装記録（#4571）」。
+
+## Issue #4554: 失敗した区間の `SET`／`RESET` を区間の開始前へ戻す（SQL-71・TASK-356・WIRE-11・WIRE-16 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: `sql/mode.rs`（`SessionState::restore_settings_from`）・wire-server の `extended_query.rs`・`simple_query.rs`。
+- **挙動の変更**（破壊的）: 失敗した拡張クエリの Sync 区間で実行した `SET`／`RESET` が残らない。Sync の前に割り込んだ簡易クエリの失敗も同じ（`postgres:17.11` と照合）。
+- テスト: `wire_proto/sql4554_set_reverted_on_failure.rs`。照合は `scripts/pg17_compare/extended_sync/set_reverted_*.scn`。
+- 対象外:
+  - 区間の原子性の外の DDL・`COPY`（#3533）。
+  - `SET; BEGIN; <失敗>; ROLLBACK` と `SET; INSERT; ROLLBACK` で `SET` が残る点は対応しない（理由は `wire-extended-query-bind-execute-sync.md`「実装記録（#4554）」）。
+  - `Sync` の前に割り込んだ簡易クエリの `DISCARD ALL` を受理する点（PG17.11 は `25001`）は #4575。
+- 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4554）」。
+
+## Issue #4573: `WITH HOLD` の再検査の記録の課金を SQL 経由で固定する（WIRE-27・TASK-347 ポインタ）
+
+- 依存の追加・更新・`unsafe`・公開 API・製品コード・CI 構成の変更なし。
+- テスト: `sql_named/sql_cursor_with_hold_premise_budget.rs`。
+- 記録先: `sql-cursor-with-hold.md`「実装記録（#4573）」。
+
+## Issue #4574: 失敗した Tx の、生きている portal の Describe を PostgreSQL 17 に揃える（WIRE-27・WIRE-11 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成・公開 API の変更なし。
+- 変更: wire-server の `extended_query.rs`（engine は doc コメントだけ）。照合ドライバ `scripts/pg17_compare.py` に `QI` と無名の名前を追加。
+- **挙動の変更**: 失敗した Tx では、結果列を持つ portal の Describe(Portal) は `25P02`。
+- 記録先: `sql-cursor-with-hold.md`「実装記録（#4574）」、`42703` の段の差は `wire-extended-query-bind-execute-sync.md`。
+
+## Issue #4569: 書き込みをする関数を呼ぶ `SELECT` を Sync 区間の暗黙 Tx に載せる（SQL-71・WIRE-11・RLS-9 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: engine の `core.rs`・`core/routine_call.rs`・`sql/const_select.rs`、wire-server の `extended_query.rs`。
+- **挙動の変更**（破壊的）: 利用者定義関数を呼ぶ `SELECT` の書き込みは、区間の失敗・`ROLLBACK` で残らない。公開 API `sync_section_starts_with` の引数を追加した。
+- 組み込みの `generate_series` の `FROM` は writer を待たない。
+- テスト: `wire_proto/sql4569_sync_section_function_writes.rs`・`wire4321_sync_section_writer.rs`。照合は `scripts/pg17_compare/extended_sync/function_writes.scn`。
+- 対象外: `DO`・`EXPLAIN ANALYZE <DML>`、区間の外の DDL・`COPY`（#3533）。
+- 記録先: `wire-extended-query-bind-execute-sync.md`「実装記録（#4569）」。
+
+## Issue #4575: `RESET ALL` と `DEALLOCATE ALL` を受理する（WIRE-27 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: engine の `sql/allowlist/reset.rs`（新設）・`sql/mode.rs`・`sql/transaction.rs`・`core.rs`、wire-server の `handshake.rs`・`simple_query.rs`・`extended_query.rs`。
+- **挙動の変更**（破壊的）: 2 文を受理する。先行 Execute のある区間へ割り込んだ `DISCARD ALL` は `25001`。公開 enum に variant を追加した。
+- テスト: `sql_named/sql_reset_deallocate_all.rs`・`wire_proto/wire27_reset_deallocate_all.rs`。照合は `scripts/pg17_compare/reset_deallocate/`。
+- 対象外: `DEALLOCATE <名前>`、`DO`・関数の本体での 2 文、区間 Tx 中に割り込んだ `RESET ALL`・`DEALLOCATE ALL`（fail-closed の `0A000` を意図した差とする。受け皿の Issue は無い。理由は `discard-all.md`「PG17 との差」）、`COMMIT`・`ROLLBACK` の後の拡張クエリの `DISCARD ALL` が PG17 より厳しい点。
+- 記録先: `discard-all.md`「実装記録（#4575）」。
+
+## Issue #4570: 同期の確認が取れない状態の `state` と状態バイト（WIRE-16・WIRE-11・ERR-5・RECOVER-15 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: engine の `recovery/commit_boundary.rs`、wire-server の `sync_commit_wait.rs`・`simple_query.rs`・`copy.rs`。
+- **挙動の変更**: 内部の commit は確認待ちの対象外。確認が取れないときは Tx を失敗にしてから応答する。
+- テスト: `wire_proto/wire16_sync_unconfirmed_state.rs` と単体テスト。
+- 記録先: `wire-multi-statement.md`「実装記録（#4570）」。
 
 ## Issue #4527（OPERATOR(pg_catalog.~) と COLLATE pg_catalog.default。SQL-55・TABLE-28 のポインタ。親 #3562）
 

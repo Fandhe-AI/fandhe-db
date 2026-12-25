@@ -52,7 +52,7 @@ class _ScriptedConn:
     def send(self, data):
         self.sent.append(data)
 
-    def collect_until_ready(self, quiet, notices=False):
+    def collect_until_ready(self, quiet, notices=False, params=False):
         self.notices = notices
         return ["TAG OK", "RFQ I"]
 
@@ -103,6 +103,19 @@ class RunRecordTest(unittest.TestCase):
             for target in ("pg", "fandhe"):
                 with self.assertRaises(pc.ScenarioError):
                     pc.parse_scenario("@pg\n%s\nQ SELECT 1\n" % line, target)
+
+
+class ParameterStatusRecordTest(unittest.TestCase):
+    def test_only_time_zone_is_recorded_and_only_when_opted_in(self):
+        conn = pc.Conn.__new__(pc.Conn)
+        tz = b"TimeZone\x00Asia/Tokyo\x00"
+        self.assertEqual(conn.render_msg(b"S", tz, False), [])
+        self.assertEqual(conn.render_msg(b"S", tz, False, params=True), ["PARAM TimeZone Asia/Tokyo"])
+        self.assertEqual(conn.render_msg(b"S", b"application_name\x00x\x00", False, params=True), [])
+
+    def test_sp_ends_a_pending_batch_like_s(self):
+        cmds = pc.parse_scenario("P s SELECT 1\nSP\nQP SELECT 1\n", "pg")
+        self.assertEqual([c[0] for c in cmds], ["P", "SP", "QP"])
 
 
 class FrameTest(unittest.TestCase):
@@ -359,7 +372,7 @@ class _FlushConn:
     def read_msg(self):
         return self.msgs.pop(0)
 
-    def collect_until_ready(self, quiet, notices=False):
+    def collect_until_ready(self, quiet, notices=False, params=False):
         return ["RFQ I"]
 
     render_msg = pc.Conn.render_msg
@@ -416,6 +429,42 @@ class Q2RunTest(unittest.TestCase):
     def test_q2_without_factory_is_rejected(self):
         with self.assertRaises(pc.ScenarioError):
             pc.run(_ScriptedConn(), pc.parse_scenario("Q2 SELECT 1\n", "pg"), io.StringIO())
+
+
+class InterruptingQueryTest(unittest.TestCase):
+    """`QI`（Issue #4574）は Sync を足さずに簡易クエリを流す。`""` は無名の名前。"""
+
+    def test_parse_requires_flush_and_rejects_one_sided(self):
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("P a SELECT 1\nQI SELECT 2\n", "pg")
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("@pg\nQI SELECT 1\n", "pg")
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("QI\n", "pg")
+        # QI は共通バッチを Sync しないので、後の片側 Q は拒否のまま
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("P a SELECT 1\nH\nQI SELECT 2\n@pg\nQ SELECT 3\n", "pg")
+
+    def test_no_sync_before_qi_and_describe_stays_in_the_same_cycle(self):
+        conn = _FlushConn([[(b"1", b"")]])
+        out = io.StringIO()
+        pc.run(conn, pc.parse_scenario("P a SELECT 1\nH\nQI SELECT 2\nD S a\nS\n", "pg"), out)
+        self.assertEqual([m[:1] for m in conn.sent], [b"P", b"H", b"Q", b"D", b"S", b"X"])
+        self.assertIn("-- QI SELECT 2\nRFQ I\n-- D S a\n== SYNC\n", out.getvalue())
+
+    def test_qi_after_an_error_in_the_cycle_is_rejected(self):
+        conn = _FlushConn([[(b"E", b"C42703\0\0")]])
+        cmds = pc.parse_scenario("P a SELECT nope\nH\nQI SELECT 2\n", "pg")
+        with self.assertRaises(pc.ScenarioError):
+            pc.run(conn, cmds, io.StringIO())
+
+    def test_empty_name_token(self):
+        self.assertEqual(pc.build_ext("B", '"" s'), pc.frame(b"B", b"\0s\0" + struct.pack("!HHH", 0, 0, 0)))
+        self.assertEqual(pc.build_ext("P", '"" SELECT 1'), pc.frame(b"P", b"\0SELECT 1\0" + struct.pack("!H", 0)))
+        self.assertEqual(pc.build_ext("D", 'P ""'), pc.frame(b"D", b"P\0"))
+        self.assertEqual(pc.build_ext("C", 'P ""'), pc.frame(b"C", b"P\0"))
+        self.assertEqual(pc.build_ext("E", '""'), pc.frame(b"E", b"\0" + struct.pack("!i", 0)))
+
 
 class NoticeDirectiveTest(unittest.TestCase):
     """`QN`（Issue #4413）は NOTICE も記録する。`Q` は従来どおり記録しない。"""

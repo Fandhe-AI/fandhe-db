@@ -339,13 +339,12 @@ fn savepoint_rollback_and_restack() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #4335
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, String);
     let cases: Vec<Row> = vec![
-        // tracked: #4335
+        // intentional: docs/design/explicit-transaction.md
         (
             "removed",
             &["CREATE SEQUENCE q"],
@@ -359,7 +358,7 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             "CREATE SCHEMA s1 CREATE TABLE s1t (k INTEGER)",
             format!("EXPLAIN {M_DEL}"),
         ),
-        // tracked: #4335
+        // intentional: docs/design/explicit-transaction.md
         (
             "guarded-removed",
             &[],

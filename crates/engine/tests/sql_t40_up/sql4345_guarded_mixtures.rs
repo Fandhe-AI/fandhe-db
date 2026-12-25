@@ -155,7 +155,8 @@ fn accepted_mixtures_match_the_oracle() {
     assert!(observed_denied > 0, "no denied cell observed");
 }
 
-// tracked: #4335
+// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn closed_mixtures_keep_the_fixed_rejection_without_names() {
     let sc = scenarios();

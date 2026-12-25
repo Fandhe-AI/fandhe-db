@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::wire_stream::WireStream;
-use engine::error_format::ErrorClass;
+use engine::error_format::{ClassifiedError, ErrorClass};
 
 use crate::auth::{self, base64_std, scram, AuthMethod, UserStore};
 use crate::framing::{self, FrameError};
@@ -610,7 +610,11 @@ fn post_auth_loop<'e, S: WireStream>(
             // Issue #3545: 直前の `DISCARD ALL` が接続の外側の状態（準備済み文・portal）の初期化を求めていれば、
             // 次の要求の処理より先に行う（簡易・拡張クエリのどちらから実行されても同じ入口）。
             if txn.take_discard_all() {
-                extended.discard_all(session, txn);
+                extended.discard_all(txn);
+            }
+            // Issue #4575: `DEALLOCATE ALL` は名前付きの準備済み文だけを外す（portal は残す）。
+            if txn.take_deallocate_all() {
+                extended.deallocate_all();
             }
             // WIRE-11・Issue #1174: Sync を越えて保持された名前付き portal のうち
             // 所属トランザクションが終わったものを、以降の処理に先立って破棄する。
@@ -754,24 +758,34 @@ fn post_auth_loop<'e, S: WireStream>(
                 match (engine, txn.as_mut()) {
                     (Some(engine), Some(txn)) => {
                         // Sync 区間 Tx が生きている間の簡易クエリは受理しない（fail-closed）。区間全体を
-                        // rollback し、`0A000` と `ReadyForQuery('I')` を返す。
+                        // rollback し、`0A000`（`DISCARD ALL` は PG17 と同じ `25001`）と
+                        // `ReadyForQuery('I')` を返す。
                         if txn.is_sync_section_active() {
                             extended.rollback_section(session, txn);
-                            write_error_response(
-                                stream,
-                                ErrorClass::FeatureNotSupported,
-                                "simple query is not supported inside an implicit transaction section",
-                            )?;
+                            if engine::sql::statement_splitter::starts_with_discard_all_statement(
+                                text,
+                            ) {
+                                let e = engine::sql::allowlist::SqlSurfaceError::DiscardAllInTransaction;
+                                write_error_response(stream, e.error_class(), &e.client_message())?;
+                            } else {
+                                write_error_response(
+                                    stream,
+                                    ErrorClass::FeatureNotSupported,
+                                    "simple query is not supported inside an implicit transaction section",
+                                )?;
+                            }
                             write_ready_for_query_synced_io(stream, session, txn)?;
                             stream.flush()?;
                             continue;
                         }
-                        // 区間の写しを持ち越さない（簡易クエリが `BEGIN`／`COMMIT` で状態を変えうる）。
-                        extended.section = None;
+                        // 区間は持ち越さない（簡易クエリが `BEGIN`／`COMMIT` で状態を変えうる）。写しと効果の
+                        // 記録はこの 1 通にだけ引き継ぐ（Issue #4540）。
+                        let carried = extended.hand_over_section_to_simple_query();
                         // SQL-66・Issue #1921・#4351: 他セッションの CREATE／DROP FUNCTION を実行前に反映する。
                         // Tx 対応の入口を使い、関数 DDL を積んだ Tx では確定済みカタログへ戻さない。
                         // 失敗したら本文を実行せず、`XX000` と失敗状態の `ReadyForQuery` を返す。
                         if let Err(e) = engine.refresh_session_udfs_in_txn(ctx, session, txn) {
+                            crate::simple_query::revert_carried_settings(session, carried.as_ref());
                             crate::simple_query::respond_refresh_failure(stream, session, txn, &e)?;
                             stream.flush()?;
                             continue;
@@ -786,7 +800,7 @@ fn post_auth_loop<'e, S: WireStream>(
                         // クライアントは切断済みのつもりで応答を待たなくなる一方サーバー側は接続スロットを
                         // 保持し続けてしまう（`P`／`D` 分岐と同じ判定作法）。
                         match crate::simple_query::execute_and_respond(
-                            stream, engine, ctx, session, txn, text,
+                            stream, engine, ctx, session, txn, text, carried,
                         )? {
                             crate::extended_query::LoopSignal::Continue => {}
                             crate::extended_query::LoopSignal::Closed => return Ok(()),

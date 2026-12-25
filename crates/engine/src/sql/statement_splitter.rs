@@ -354,10 +354,14 @@ fn is_ident_continue_before(bytes: &[u8], at: usize) -> bool {
 /// 含まれないため常に `Token::Ident` として字句解析される
 /// （`lexer::keyword_from_str` 参照）。
 pub fn classify_statement(stmt: &str) -> StatementEffect {
-    let tokens = match tokenize(stmt) {
-        Ok(t) => t,
-        Err(_) => return StatementEffect::Rejected,
-    };
+    match tokenize(stmt) {
+        Ok(tokens) => classify_tokens(&tokens),
+        Err(_) => StatementEffect::Rejected,
+    }
+}
+
+/// [`classify_statement`] の字句解析後の本体。
+fn classify_tokens(tokens: &[Token]) -> StatementEffect {
     let Some(first) = tokens.first() else {
         return StatementEffect::Rejected;
     };
@@ -369,7 +373,7 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
         Token::Keyword(Keyword::Select) => {
             // SQL-38・Issue #2230: 行ロック句つき `SELECT` は writer を取得するため `Write` に倒す
             // （fail-closed。複数文メッセージでは暗黙トランザクションとなり、ロックが後続文まで保持される）。
-            if calls_non_builtin_function(&tokens) || has_row_lock_clause(&tokens) {
+            if calls_non_builtin_function(tokens) || has_row_lock_clause(tokens) {
                 StatementEffect::Write
             } else {
                 StatementEffect::ReadOnly
@@ -381,7 +385,7 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
         // `Write` に倒す（fail-closed）。`ANALYZE false`／オプション不正は従来どおり `ReadOnly`
         // （不正は後段で構文エラーになる）。
         Token::Ident(name) if name.eq_ignore_ascii_case("EXPLAIN") => {
-            explain_effect(tokens.clone())
+            explain_effect(tokens.to_vec())
         }
         // Issue #1129: `SHOW PARTITIONED DML` はジョブ表の読み取りのみ（commit を伴わない）。
         // `CANCEL`（書き込み）は未知の先頭語として `Write`（fail-closed）に落とす。
@@ -423,7 +427,7 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
                                 || n.eq_ignore_ascii_case("MERGE")
                     )
             });
-            if has_dml_body || calls_non_builtin_function(&tokens) || has_row_lock_clause(&tokens) {
+            if has_dml_body || calls_non_builtin_function(tokens) || has_row_lock_clause(tokens) {
                 StatementEffect::Write
             } else {
                 StatementEffect::ReadOnly
@@ -434,7 +438,17 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
         // 厳密一致のみ `SessionLocal` とし、他の `RESET ...` は未知の先頭語として `Write`（fail-closed）に落とす。
         Token::Ident(name)
             if name.eq_ignore_ascii_case("RESET")
-                && crate::sql::allowlist::is_reset_role_statement(&tokens) =>
+                && crate::sql::allowlist::is_reset_role_statement(tokens) =>
+        {
+            StatementEffect::SessionLocal
+        }
+        // Issue #4575: `RESET ALL`・`DEALLOCATE ALL` はセッション内の状態だけを変える。他の形は下の既定へ落とす。
+        Token::Ident(_) if crate::sql::allowlist::is_reset_all_statement(tokens) => {
+            StatementEffect::SessionLocal
+        }
+        Token::Ident(_)
+            if crate::sql::allowlist::is_deallocate_statement(tokens)
+                && crate::sql::allowlist::validate_deallocate_tokens(tokens).is_ok() =>
         {
             StatementEffect::SessionLocal
         }
@@ -495,7 +509,7 @@ pub fn classify_statement(stmt: &str) -> StatementEffect {
         // `COPY ... FROM STDIN` は書き込み。カタログを引けないため、括弧の深さ 0 で
         // 最初に現れる `FROM`／`TO` で判定し、どちらも見つからなければ書き込み扱い
         // （fail-closed）にする。
-        Token::Ident(name) if name.eq_ignore_ascii_case("COPY") => classify_copy(&tokens),
+        Token::Ident(name) if name.eq_ignore_ascii_case("COPY") => classify_copy(tokens),
         Token::Ident(_) => StatementEffect::Write,
         // `Select` 以外の `Keyword`（`From`/`Where`/`And`/`Order`/`By`/`Limit`）・
         // `Number`・`Punct`・`StringLiteral`・比較/距離演算子・`QualifiedIdent` は
@@ -1094,7 +1108,25 @@ fn is_set_constraints_statement(stmt: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 1 文が `DISCARD ALL`（末尾 `;` 可）か。字句解析に失敗する文は `false`（実行されても拒否される）。
+/// 空文を除いた最初の文が、構文の正しい `DISCARD ALL` か（Issue #4575）。Sync の前に割り込んだ簡易クエリの
+/// `25001` が使う。`;DISCARD ALL`・`DISCARD ALL;;`・`DISCARD ALL; SELECT 1` は該当し、`DISCARD ALL x` は
+/// 該当しない。
+pub fn starts_with_discard_all_statement(sql: &str) -> bool {
+    let stmt = match split_statements(sql) {
+        Ok(SplitOutcome::Single) => sql,
+        Ok(SplitOutcome::Statements(stmts)) => match stmts.first() {
+            Some(stmt) => stmt,
+            None => return false,
+        },
+        Ok(SplitOutcome::Empty) | Err(_) => return false,
+    };
+    tokenize(stmt).is_ok_and(|tokens| {
+        crate::sql::allowlist::is_discard_statement(&tokens)
+            && crate::sql::allowlist::validate_discard_tokens(&tokens).is_ok()
+    })
+}
+
+/// 先頭が `DISCARD ALL` の文か（複数文の拒否が使う。後続の字句は見ない）。字句解析に失敗する文は `false`（実行されても拒否される）。
 fn is_discard_all_statement(stmt: &str) -> bool {
     match tokenize(stmt) {
         Ok(tokens) => {
@@ -1115,6 +1147,41 @@ fn is_partitioned_statement(stmt: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// トランザクション外で単独実行した文が、後の `ROLLBACK` で取り消せない効果を持たないと確認できるか
+/// （Issue #4540）。確認できない文は `false`（fail-closed）。
+///
+/// 真になるのは読み取り・セッション設定（`SET`／`RESET`）・トランザクション制御だけ。`DECLARE` は
+/// `WITH HOLD` のカーソルが残るため偽。`nextval`／`setval` の `SELECT` は読み取りと同じく真
+/// （シーケンスの前進は `ROLLBACK` の取り消し対象外）。括弧で始まる文は、開き括弧の後が `SELECT` で、
+/// ユーザー定義関数の呼び出しと行ロック句が無い場合だけ真（括弧付きの枝を持つ集合演算）。
+pub(crate) fn leaves_no_persistent_effect(tokens: &[Token]) -> bool {
+    match tokens.first() {
+        Some(Token::Punct('(')) => {
+            matches!(
+                tokens.iter().find(|t| !matches!(t, Token::Punct('('))),
+                Some(Token::Keyword(Keyword::Select))
+            ) && !calls_non_builtin_function(tokens)
+                && !has_row_lock_clause(tokens)
+        }
+        Some(Token::Ident(head)) if head.eq_ignore_ascii_case("DECLARE") => false,
+        Some(Token::Ident(head)) if head.eq_ignore_ascii_case("RESET") => true,
+        _ => matches!(
+            classify_tokens(tokens),
+            StatementEffect::ReadOnly
+                | StatementEffect::SessionLocal
+                | StatementEffect::TransactionControl(_)
+        ),
+    }
+}
+
+/// 文の先頭が `DECLARE` か（Issue #4540。字句解析に失敗する文は `false`）。
+pub fn is_declare_statement(stmt: &str) -> bool {
+    matches!(
+        tokenize(stmt).as_deref().map(<[Token]>::first),
+        Ok(Some(Token::Ident(head))) if head.eq_ignore_ascii_case("DECLARE")
+    )
 }
 
 /// 書き込み系文（[`StatementEffect::Write`]）が最後の文以外にある場合を拒否する
@@ -1586,6 +1653,11 @@ mod tests {
             plan_multi_statement(&["BEGIN", "COMMIT", "SELECT 1"], false),
             Err(MultiStatementError::WriteNotLast)
         );
+        // Tx の外でも、最後でない `COMMIT` はメッセージ全体を拒否する（Issue #4540）。
+        assert_eq!(
+            plan_multi_statement(&["SET statement_timeout = 1", "COMMIT", "ROLLBACK"], false),
+            Err(MultiStatementError::WriteNotLast)
+        );
     }
 
     #[test]
@@ -1787,6 +1859,50 @@ mod tests {
         ] {
             assert_eq!(classify_statement(sql), StatementEffect::Write, "{sql}");
         }
+    }
+
+    #[test]
+    fn leaves_no_persistent_effect_is_an_allowlist() {
+        let check = |sql: &str| leaves_no_persistent_effect(&tokenize(sql).expect("tokenize"));
+        for sql in [
+            "SELECT 1",
+            "SELECT nextval('sq')",
+            "SELECT setval('sq', 5)",
+            "SHOW search_path",
+            "EXPLAIN SELECT 1",
+            "SET search_mode = 'recall'",
+            "SET ROLE NONE",
+            "RESET ROLE",
+            "RESET search_path",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "(SELECT id FROM t LIMIT 1) UNION (SELECT id FROM t LIMIT 1)",
+            "((SELECT id FROM t LIMIT 1)) INTERSECT SELECT id FROM t",
+            "(SELECT id FROM t LIMIT 1) EXCEPT ALL (SELECT id FROM t LIMIT 1)",
+            "(SELECT nextval('sq') FROM t LIMIT 1) UNION (SELECT id FROM t LIMIT 1)",
+        ] {
+            assert!(check(sql), "{sql}");
+        }
+        for sql in [
+            "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
+            "CREATE TABLE t (id INT)",
+            "CREATE FUNCTION f(x) AS x",
+            "INSERT INTO t (id) VALUES (1)",
+            "SELECT my_fn(1)",
+            "DISCARD ALL",
+            "(SELECT my_fn(id) FROM t LIMIT 1) UNION (SELECT id FROM t LIMIT 1)",
+            "(SELECT id FROM t LIMIT 1) UNION (SELECT my_fn(id) FROM t LIMIT 1)",
+            "(SELECT id FROM t FOR UPDATE) UNION (SELECT id FROM t LIMIT 1)",
+            "(",
+            "()",
+            "(INSERT INTO t (id) VALUES (1))",
+            "(WITH c AS (SELECT 1) SELECT * FROM c)",
+        ] {
+            assert!(!check(sql), "{sql}");
+        }
+        assert!(is_declare_statement("declare c CURSOR FOR SELECT 1"));
+        assert!(!is_declare_statement("SELECT 1"));
     }
 
     #[test]

@@ -80,6 +80,8 @@ fn is_session_variable_statement(stmt: &Statement) -> bool {
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
             | Statement::ShowHnswScanSetting(_)
+            | Statement::ResetAll
+            | Statement::DeallocateAll
     )
 }
 
@@ -997,8 +999,9 @@ fn post_ddl_sequence_state_allowed(txn: &SessionTransaction<'_>) -> bool {
 /// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの両方向で受理。Issue #3773・#3774。拡張クエリも Issue #4046 で受理）。
-/// 後続の参照を結線していない形の DDL（`removed`。SCHEMA 配下の `DROP MATERIALIZED VIEW`・`RENAME COLUMN`、改名先が確定済みの `RENAME TO`・`SET SCHEMA`、
-/// 未結線の再作成・置換。列挙は設計記録「#3787 の整理記録」。受け皿は #3533）を積んだ後は、
+/// 後続の参照を結線していない形の DDL（`removed`。SCHEMA 配下の `DROP MATERIALIZED VIEW`・`RENAME COLUMN`・取り直し・
+/// ビューの置換、SCHEMA 配下の `SET SCHEMA` の改名先が確定済みの形と、改名先が確定済みの `RENAME TO`・
+/// `ALTER SEQUENCE ... RENAME`〔意図的な拒否〕。列挙は設計記録「#4335 の実装記録」）を積んだ後は、
 /// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
 /// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
 /// `DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。Issue #3549）と、`DROP VIEW`（matview を道連れに
@@ -1311,7 +1314,9 @@ pub(super) fn check_post_ddl_statement(
             | Statement::SetHnswEfSearch { .. }
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
-            | Statement::ShowHnswScanSetting(_) => true,
+            | Statement::ShowHnswScanSetting(_)
+            | Statement::ResetAll
+            | Statement::DeallocateAll => true,
             read if post_ddl_top_level_read_allowed(session, read) => !removed,
             _ => false,
         },
@@ -1429,22 +1434,14 @@ pub(super) fn renamed_acl_writer<'t>(
     }
 }
 
-/// 作り直しを受理する種類（[`EngineCore::recreate_is_wired`]。Issue #3784）。
-#[derive(Clone, Copy)]
-pub(super) enum RecreatedKind {
-    Table,
-    View,
-    Sequence,
-}
-
-/// 暗黙 SEQUENCE の自動名が消した名前を取り直すか、取り直す場合に結線済みの形で受理できるか（Issue #3785）。
+/// 関係の作成が、同じ Tx で消した（改名で空けた）確定済みの名前の取り直しか、その受理の区分（Issue #4335）。
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AutoNameRetake {
+pub(super) enum NameRetake {
     /// 取り直さない。
     None,
     /// 取り直すが、作り直しとして write txn で解決できる（`recreated`）。
     Wired,
-    /// 取り直しを結線していない形（`removed`）。
+    /// SCHEMA 配下の取り直し（`removed`）。
     Strict,
 }
 
@@ -1939,55 +1936,35 @@ impl EngineCore {
             .map_err(|_| internal())
     }
 
-    /// 同じ Tx で消した確定済みの名前の作り直しを、結線済みの形として受理してよいか（Issue #3784）。
-    /// 確定済みカタログに同じ種類のオブジェクトが在り（種類の違う取り直しは偽）、`dropped` の Tx で、SCHEMA 配下でも
-    /// 改名済みでもないときだけ真。判定はカタログの点照会だけで行い、読み取りの失敗は固定文言の内部エラー（fail-closed）。
-    pub(super) fn recreate_is_wired(
+    /// `key` の関係の作成が取り直し（[`Self::reuses_dropped_name`]）かを区分する。前の種類と改名の有無は問わず、
+    /// SCHEMA 配下だけを [`NameRetake::Strict`] にする。読み取りの失敗は固定文言の内部エラー（fail-closed）。
+    pub(super) fn classify_retake(
         &self,
         txn: &SessionTransaction<'_>,
         key: &str,
-        kind: RecreatedKind,
         in_schema: bool,
-    ) -> Result<bool, SqlSurfaceError> {
-        if in_schema || !txn.ddl_dropped() || txn.ddl_renamed() {
-            return Ok(false);
-        }
-        match kind {
-            RecreatedKind::Table => match self.storage.get_table_schema(key) {
-                Ok(_) => Ok(true),
-                // 種類の違う名前（ビュー等）は取り直しの対象外。`XX000` ではなく `removed` 側（`0A000`）へ倒す。
-                Err(
-                    crate::catalog::CatalogError::TableNotFound(_)
-                    | crate::catalog::CatalogError::WrongObjectKind(_),
-                ) => Ok(false),
-                Err(_) => Err(internal()),
-            },
-            RecreatedKind::View => Ok(self
-                .storage
-                .view_definition(key)
-                .map_err(|_| internal())?
-                .is_some()),
-            RecreatedKind::Sequence => self
-                .storage
-                .sequence_name_exists(key)
-                .map_err(|_| internal()),
-        }
+    ) -> Result<NameRetake, SqlSurfaceError> {
+        Ok(if !self.reuses_dropped_name(txn, key)? {
+            NameRetake::None
+        } else if in_schema {
+            NameRetake::Strict
+        } else {
+            NameRetake::Wired
+        })
     }
 
-    /// `CREATE TABLE`・`ADD COLUMN` が自動命名した暗黙 SEQUENCE（SERIAL・IDENTITY）の名前が、同じ Tx で消した
-    /// 関係の名前の取り直しか、取り直しなら結線済みの形かを返す（Issue #3741・#3785）。`dropped` の Tx に限り、
-    /// 本体成功後の write txn から対象列（`only_columns` が `Some` ならその列だけ）の暗黙 SEQUENCE 名を所有者で引き、
-    /// 確定済みカタログの関係名に照らす。取り直した名前が SEQUENCE・表・ビュー・索引のいずれかで、SCHEMA 配下でも
-    /// 改名済みでもないときだけ `Wired`、それ以外の取り直しは `Strict`。UNIQUE・PRIMARY KEY の自動名は
-    /// 関係の名前空間に載らないため対象外。判定はカタログだけで行い、読み取りの失敗は固定文言の内部エラー（fail-closed）。
+    /// `CREATE TABLE`・`ADD COLUMN` が自動命名した暗黙 SEQUENCE（SERIAL・IDENTITY）の名前の取り直しを区分する
+    /// （Issue #3741・#3785）。`dropped` の Tx に限り、本体成功後の write txn から対象列（`only_columns` が `Some` なら
+    /// その列だけ）の暗黙 SEQUENCE 名を所有者で引く。UNIQUE・PRIMARY KEY の自動名は関係の名前空間に載らないため対象外。
+    /// 読み取りの失敗は固定文言の内部エラー（fail-closed）。
     pub(super) fn auto_names_reuse_dropped(
         &self,
         txn: &SessionTransaction<'_>,
         table_key: &str,
         only_columns: Option<&[&str]>,
-    ) -> Result<AutoNameRetake, SqlSurfaceError> {
+    ) -> Result<NameRetake, SqlSurfaceError> {
         if !txn.ddl_dropped() {
-            return Ok(AutoNameRetake::None);
+            return Ok(NameRetake::None);
         }
         let write_txn = txn.write_txn().ok_or_else(internal)?;
         // 最終スキーマの DEFAULT ではなく所有者で引く（同じ文の `DROP DEFAULT`・`SET DEFAULT` で DEFAULT が
@@ -2005,46 +1982,15 @@ impl EngineCore {
             _ => internal(),
         })?;
         let in_schema = is_schema_key(table_key);
-        let mut result = AutoNameRetake::None;
+        let mut result = NameRetake::None;
         for seq in &names {
-            if !self.reuses_dropped_name(txn, seq)? {
-                continue;
+            match self.classify_retake(txn, seq, in_schema)? {
+                NameRetake::None => {}
+                NameRetake::Wired => result = NameRetake::Wired,
+                NameRetake::Strict => return Ok(NameRetake::Strict),
             }
-            if in_schema || txn.ddl_renamed() || !self.retaken_kind_is_wired(seq)? {
-                return Ok(AutoNameRetake::Strict);
-            }
-            result = AutoNameRetake::Wired;
         }
         Ok(result)
-    }
-
-    /// 取り直された名前の確定済みカタログの種類が、結線済みの作り直しとして受理できる種類か（SEQUENCE・表・ビュー・索引）。
-    /// matview など他の種類は偽（`removed` 側）。判定は点照会だけで、読み取りの失敗は固定文言の内部エラー。
-    fn retaken_kind_is_wired(&self, key: &str) -> Result<bool, SqlSurfaceError> {
-        if self
-            .storage
-            .sequence_name_exists(key)
-            .map_err(|_| internal())?
-        {
-            return Ok(true);
-        }
-        match self.storage.get_table_schema(key) {
-            Ok(_) => return Ok(true),
-            Err(
-                crate::catalog::CatalogError::TableNotFound(_)
-                | crate::catalog::CatalogError::WrongObjectKind(_),
-            ) => {}
-            Err(_) => return Err(internal()),
-        }
-        if self
-            .storage
-            .view_definition(key)
-            .map_err(|_| internal())?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        self.storage.index_exists(key).map_err(|_| internal())
     }
 
     /// 明示・暗黙 Tx の表・索引の DDL を、Tx の共有 write txn へ積む（`execute_in_active_txn_inner` の
@@ -2830,39 +2776,21 @@ impl EngineCore {
                     prechecked,
                     &self.schema_limits,
                 )?;
-                // Issue #3549: 同じ Tx で消した名前の再作成は、ポリシー・トリガ・`nextval` などが確定済みカタログを
-                // 名前で引くため厳格側（`removed`）に倒す（受け皿は #3533）。`IF NOT EXISTS` の no-op は対象外。
-                // Issue #3741: SERIAL・IDENTITY の暗黙 SEQUENCE の自動名も同じ扱い（UNIQUE・PRIMARY KEY の自動名は
-                // 関係の名前空間に載らないため対象外）。
-                // 採番列（SERIAL・IDENTITY）の無い表は暗黙 SEQUENCE を作らないため、SEQUENCE 定義の走査
-                // （無関係な定義の破損・中断の影響を受ける）には入らない。
+                // 同じ Tx で空けた名前の作成は、ACL・解決を write txn で行う作り直し（`recreated`）にする。SCHEMA 配下は
+                // `removed`（[`Self::classify_retake`]）。`IF NOT EXISTS` の no-op は対象外。
+                // 採番列の無い表は暗黙 SEQUENCE を作らないため、SEQUENCE 定義の走査（無関係な定義の破損・中断の影響を
+                // 受ける）には入らない。
                 let has_sequence_columns =
                     !stmt.serial_columns.is_empty() || !stmt.identity_columns.is_empty();
-                // Issue #3784: 確定済みの表を消して同じ表名で作り直す形は、ACL・解決を write txn で行う結線済みの形
-                // （`recreated`）として受理する。採番列があるときは暗黙 SEQUENCE の自動名の取り直しも同じく分類する（Issue #3785）。
-                let mut reused = false;
-                let mut recreated = false;
+                let mut retakes = Vec::new();
                 if !existing_noop {
-                    if self.reuses_dropped_name(txn, &stmt.table_name)? {
-                        if self.recreate_is_wired(
-                            txn,
-                            &stmt.table_name,
-                            RecreatedKind::Table,
-                            in_schema,
-                        )? {
-                            recreated = true;
-                        } else {
-                            reused = true;
-                        }
-                    }
+                    retakes.push(self.classify_retake(txn, &stmt.table_name, in_schema)?);
                     if has_sequence_columns {
-                        match self.auto_names_reuse_dropped(txn, &stmt.table_name, None)? {
-                            AutoNameRetake::None => {}
-                            AutoNameRetake::Wired => recreated = true,
-                            AutoNameRetake::Strict => reused = true,
-                        }
+                        retakes.push(self.auto_names_reuse_dropped(txn, &stmt.table_name, None)?);
                     }
                 }
+                let reused = retakes.contains(&NameRetake::Strict);
+                let recreated = retakes.contains(&NameRetake::Wired);
                 if in_schema && !existing_noop {
                     txn.mark_schema_relation_created();
                     // Issue #3749: この Tx で追加した SCHEMA が空でなくなった印（後続文を閉じる。`check_post_ddl_statement`）。
@@ -3016,14 +2944,14 @@ impl EngineCore {
                 let auto_retake = if changed {
                     let added = added_sequence_columns(stmt);
                     if added.is_empty() {
-                        AutoNameRetake::None
+                        NameRetake::None
                     } else {
                         self.auto_names_reuse_dropped(txn, table_name, Some(&added))?
                     }
                 } else {
-                    AutoNameRetake::None
+                    NameRetake::None
                 };
-                let auto_reused = auto_retake == AutoNameRetake::Strict;
+                let auto_reused = auto_retake == NameRetake::Strict;
                 // Issue #4027: SCHEMA 配下で暗黙 SEQUENCE を作ったら、拡張 Bind が未修飾の `nextval` を確定済みカタログで
                 // `public` の同名へ解決して採番（非トランザクション）を進める穴を塞ぐ印を立てる（#4021 と同じ）。
                 if in_schema && created_sequence {
@@ -3033,7 +2961,7 @@ impl EngineCore {
                     }
                 }
                 txn.mark_ddl_done(removes_name || auto_reused, evict);
-                if auto_retake == AutoNameRetake::Wired && !removes_name {
+                if auto_retake == NameRetake::Wired && !removes_name {
                     txn.mark_ddl_recreated();
                 }
                 if wired_rename {
@@ -3111,34 +3039,26 @@ impl EngineCore {
                 }
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::ddl::execute_create_index_in_txn(write_txn, ctx, stmt)?;
-                // Issue #3720: 同じ Tx で `DROP VIEW` した名前を索引名として取り直す形は、ビューの ACL・ポリシー等が
-                // 確定済みカタログに名前で残るため厳格側（`removed`）に倒す。`DROP INDEX i` → `CREATE INDEX i` のような
-                // 確定済みカタログにビューが無い名前は対象外（受理のまま）。
-                // Issue #3784: 消したビューの名前での作成は結線済みの形（`recreated`）として受理する。
-                // `DROP SEQUENCE` した名前の取り直し（Issue #3779）は厳格側に倒す。
-                let mut reused_view_name = false;
-                let mut recreated_index = false;
+                // 消したビュー・SEQUENCE の名前を索引名が取る形は、確定済みカタログに旧定義・旧 ACL が名前で残るため
+                // 取り直し（[`Self::classify_retake`]）にする。`DROP INDEX i` → `CREATE INDEX i` のように確定済みの
+                // ビュー・SEQUENCE が無い名前は印を足さない（後続の CTAS を閉じないため）。
+                let mut retake = NameRetake::None;
                 if txn.ddl_dropped() && !name_taken {
                     // 鍵の導出に失敗したら判定できないため fail-closed（内部エラー）にする。
                     let key = crate::catalog::namespace::sibling_key(stmt.table(), stmt.name())
                         .map_err(|_| internal())?;
-                    if self
+                    let view = self
                         .storage
                         .view_definition(&key)
                         .map_err(|_| internal())?
-                        .is_some()
+                        .is_some();
+                    if view
+                        || self
+                            .storage
+                            .sequence_name_exists(&key)
+                            .map_err(|_| internal())?
                     {
-                        if self.recreate_is_wired(txn, &key, RecreatedKind::View, in_schema)? {
-                            recreated_index = true;
-                        } else {
-                            reused_view_name = true;
-                        }
-                    } else if self
-                        .storage
-                        .sequence_name_exists(&key)
-                        .map_err(|_| internal())?
-                    {
-                        reused_view_name = true;
+                        retake = self.classify_retake(txn, &key, in_schema)?;
                     }
                 }
                 // Issue #3725: SCHEMA 配下の関係名（`#<id>.<i>`）を作ったため、拡張クエリの Bind の再解決の穴を塞ぐ
@@ -3146,8 +3066,8 @@ impl EngineCore {
                 if in_schema && !(name_taken && stmt.if_not_exists()) {
                     txn.mark_schema_relation_created();
                 }
-                txn.mark_ddl_done(reused_view_name, Vec::new());
-                if recreated_index && !reused_view_name {
+                txn.mark_ddl_done(retake == NameRetake::Strict, Vec::new());
+                if retake == NameRetake::Wired {
                     txn.mark_ddl_recreated();
                 }
                 Ok(SqlOutcome::CreateIndex(outcome))

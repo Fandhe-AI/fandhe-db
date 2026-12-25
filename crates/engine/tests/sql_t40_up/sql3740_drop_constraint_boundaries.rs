@@ -521,7 +521,7 @@ fn failed_statement_marks_tx_failed_and_keeps_only_earlier_statements() {
 /// 残る拒否（RENAME を積んだ `removed` の Tx・SCHEMA 配下の DDL・マテビュー）は、対象が他テナントの表・誰も持たない表・
 /// 名前の違う表のどれでも、SQLSTATE も文言も同じ（`to_string()`）。DROP CONSTRAINT を積んだ Tx でも同じ。
 // `removed`（RENAME の往復）を積んだ Tx の非 DDL 文の拒否。
-// tracked: #4335
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn remaining_rejections_do_not_depend_on_the_target() {
     let templates = [

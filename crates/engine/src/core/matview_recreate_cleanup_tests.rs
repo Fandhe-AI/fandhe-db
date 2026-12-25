@@ -370,3 +370,36 @@ fn cascade_drop_table_then_stale_job_does_not_overwrite() {
     assert_eq!(matview_findings(&core), (true, 0));
     assert_new_generation_only(&core);
 }
+
+/// 同じ Tx で DROP した matview の名前を表が取り直しても、DROP が積んだ掃除要求は新しい表の行を消さない
+/// （SQL-80、Issue #4335）。
+#[test]
+fn cleanup_after_in_txn_retake_keeps_the_new_table_rows() {
+    // Tx の DROP MATERIALIZED VIEW は全対象文脈の包含を求めるため、注入なし（実行者の文脈だけ）にする。
+    let (core, _g) = super::matview_job_tests::new_core_with("retake-in-txn", None);
+    run_ok(&core, "alice", MV);
+    drain_jobs(&core);
+    let mut session = crate::sql::mode::SessionState::default();
+    assert!(session.bind_resolution_tenant("alice"));
+    session.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    for sql in [
+        "BEGIN",
+        "DROP MATERIALIZED VIEW mv",
+        "CREATE TABLE mv (id INTEGER PRIMARY KEY, body TEXT)",
+        "INSERT INTO mv (id, body) VALUES (1, 'kept')",
+        "COMMIT",
+    ] {
+        core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let before = run(&core, "alice", "SELECT body FROM mv");
+    assert!(before.contains("kept"), "{before}");
+    assert_eq!(request_count(&core), 1);
+    drain_jobs(&core);
+    core.drain_matview_cleanup_for_test(100);
+    assert_eq!(request_count(&core), 0);
+    assert!(rows_table_names(&core).is_empty());
+    assert_eq!(run(&core, "alice", "SELECT body FROM mv"), before);
+    assert_eq!(matview_findings(&core), (true, 0));
+}

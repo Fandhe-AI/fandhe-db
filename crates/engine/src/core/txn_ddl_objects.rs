@@ -19,7 +19,7 @@
 //! 同じ Tx の採番は共有メモリでなく Tx カーソル（`storage::txn_sequence`）で行い、COMMIT でだけ状態行へ書き戻す。
 //! ROLLBACK・失敗・期限切れ・接続断では共有の現在値は変わらない。
 
-use super::txn_ddl::RecreatedKind;
+use super::txn_ddl::NameRetake;
 use super::{EngineCore, ParsedSql};
 use crate::catalog::ViewCheckOption;
 use crate::policy::PolicyContext;
@@ -136,17 +136,11 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
                 let outcome = crate::sql::ddl::execute_create_view_in_txn(write_txn, stmt)?;
-                // Issue #3549: 同じ Tx で消した名前の再作成は厳格側へ倒す（`reuses_dropped_name`）。
-                let mut reused = self.reuses_dropped_name(txn, stmt.name())?;
-                // Issue #3784: 確定済みのビューを消して作り直す形は結線済み（`recreated`）として受理する。
-                let recreated = reused
-                    && self.recreate_is_wired(txn, stmt.name(), RecreatedKind::View, in_schema)?;
-                if recreated {
-                    reused = false;
-                }
+                // 消した名前の作成は作り直し（`recreated`）、SCHEMA 配下は `removed`（`classify_retake`）。
+                let retake = self.classify_retake(txn, stmt.name(), in_schema)?;
                 self.mark_schema_view_created(txn, stmt.name())?;
-                txn.mark_ddl_done(reused, Vec::new());
-                if recreated {
+                txn.mark_ddl_done(retake == NameRetake::Strict, Vec::new());
+                if retake == NameRetake::Wired {
                     txn.mark_ddl_recreated();
                 }
                 Ok(SqlOutcome::CreateView(outcome))
@@ -205,19 +199,8 @@ impl EngineCore {
                     write_txn,
                     stmt,
                 )?;
-                // Issue #3549: 同じ Tx で消した名前の再作成は厳格側へ倒す（`reuses_dropped_name`）。
-                let mut reused = self.reuses_dropped_name(txn, stmt.name())?;
-                // Issue #3784: 確定済みの SEQUENCE を消して作り直す形は結線済み（`recreated`）として受理する。
-                let recreated = reused
-                    && self.recreate_is_wired(
-                        txn,
-                        stmt.name(),
-                        RecreatedKind::Sequence,
-                        in_schema,
-                    )?;
-                if recreated {
-                    reused = false;
-                }
+                // 消した名前の作成は作り直し（`recreated`）、SCHEMA 配下は `removed`（`classify_retake`）。
+                let retake = self.classify_retake(txn, stmt.name(), in_schema)?;
                 if in_schema {
                     // 拡張クエリの Bind が未修飾名を確定済みカタログで再解決する穴を塞ぐ印（#3607 と同じ）。
                     // 採番は非トランザクションのため、`public` の同名への取り違えは ROLLBACK で戻らない。
@@ -226,8 +209,8 @@ impl EngineCore {
                         txn.mark_schema_added_then_populated();
                     }
                 }
-                txn.mark_ddl_done(reused, Vec::new());
-                if recreated {
+                txn.mark_ddl_done(retake == NameRetake::Strict, Vec::new());
+                if retake == NameRetake::Wired {
                     txn.mark_ddl_recreated();
                 }
                 Ok(SqlOutcome::CreateSequence(outcome))
@@ -250,7 +233,7 @@ impl EngineCore {
                 let (outcome, id) = crate::sql::ddl::execute_drop_sequence_in_txn(write_txn, stmt)?;
                 // 採番器の現在値は commit 成功後にだけ捨てる（`vec![id]`）。
                 // DROP の後の `nextval`・`setval`・`lastval` は write txn を読む（Issue #3779）ため `removed` にしない。
-                // 同名の再作成は `recreate_is_wired` が種類を照合し、一致しない取り直しは厳格側（`removed`）へ倒す。
+                // 同名の作成は `classify_retake` が区分する（SCHEMA 配下は `removed`）。
                 txn.mark_ddl_done(false, vec![id]);
                 txn.mark_ddl_dropped();
                 if in_schema {
@@ -598,9 +581,11 @@ impl EngineCore {
             plan.fingerprint.as_deref(),
             plan.appends_columns,
         )?;
-        // 既存のビューを置換したときは、同じ名前のまま定義が入れ替わるため、後続の読み取り・INSERT を
-        // 拒否する側（`removed`）に倒す。新規作成は `CREATE VIEW` と同じ印。
-        txn.mark_ddl_done(replaced, Vec::new());
+        // 置換は同じ名前のまま定義が入れ替わるため、後続の解析・ACL を write txn で行う作り直し（`recreated`）にする。
+        txn.mark_ddl_done(false, Vec::new());
+        if replaced {
+            txn.mark_ddl_recreated();
+        }
         Ok(SqlOutcome::CreateView(outcome))
     }
 
@@ -653,10 +638,15 @@ impl EngineCore {
             plan.fingerprint.as_deref(),
             plan.appends_columns,
         )?;
-        // 置換と、同じ Tx で消した名前の再作成は、後続の読み取りを拒否する側（`removed`）に倒す。
-        let reused = self.reuses_dropped_name(txn, stmt.name())?;
+        // public の置換と消した名前の再作成は作り直し（`recreated`）。SCHEMA 配下はどちらも後続を閉じる（`removed`）。
+        let in_schema = is_schema_key(stmt.name());
+        let retake = self.classify_retake(txn, stmt.name(), in_schema)?;
         self.mark_schema_view_created(txn, stmt.name())?;
-        txn.mark_ddl_done(replaced || reused, Vec::new());
+        let removed = retake == NameRetake::Strict || (in_schema && replaced);
+        txn.mark_ddl_done(removed, Vec::new());
+        if !removed && (replaced || retake == NameRetake::Wired) {
+            txn.mark_ddl_recreated();
+        }
         Ok(SqlOutcome::CreateView(outcome))
     }
 }
