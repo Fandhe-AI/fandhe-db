@@ -1046,7 +1046,8 @@ Ed25519 のみです）。受理される構成で `enable` を選んだ場合�
 #### `DISCARD ALL` をリセット文にする条件（Issue #3545）
 
 `DISCARD ALL` は、持ち越したカーソル・名前付きの準備済み文・`SET ROLE` で切り替えたロール・`SET` した設定
-（`search_path`・TimeZone・`row_security`・`statement_timeout`・`hnsw.*`・`search_mode`・`SET SESSION CHARACTERISTICS`）・
+（`search_path`・TimeZone・`row_security`・`statement_timeout`・`hnsw.*`・`search_mode`・`SET SESSION CHARACTERISTICS`・
+`application_name`・`client_min_messages`・`extra_float_digits`）・
 一時表・`currval`／`lastval`・セッション内で作った UDF をまとめて初期化し、完了タグは `DISCARD ALL` です。
 
 - Tx の外の単一文として送ってください（Tx の中・失敗済みの Tx・複数文の簡易クエリ・同じ Sync サイクルで先行する

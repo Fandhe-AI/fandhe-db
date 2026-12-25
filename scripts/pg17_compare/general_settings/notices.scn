@@ -1,0 +1,9 @@
+# Issue #4529: client_min_messages と通知。
+Q SET client_min_messages = warning
+QN DO $$ BEGIN RAISE INFO 'i'; RAISE NOTICE 'n'; RAISE WARNING 'w'; END $$
+QN COMMIT
+Q SET client_min_messages = error
+QN DO $$ BEGIN RAISE INFO 'i'; RAISE NOTICE 'n'; RAISE WARNING 'w'; END $$
+QN COMMIT
+Q RESET client_min_messages
+QN DO $$ BEGIN RAISE INFO 'i'; RAISE NOTICE 'n'; RAISE WARNING 'w'; END $$

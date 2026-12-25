@@ -433,6 +433,7 @@ fn parse_startup_params(params_body: &[u8]) -> Result<StartupParams> {
     let mut time_zone: Option<String> = None;
     let mut database: Option<String> = None;
     let mut row_security: Option<String> = None;
+    let mut application_name: Option<String> = None;
     loop {
         let key = read_c_string(params_body, &mut pos)?;
         if key.is_empty() {
@@ -480,6 +481,10 @@ fn parse_startup_params(params_body: &[u8]) -> Result<StartupParams> {
                 ));
             }
             row_security = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("application_name") {
+            // Issue #4529: 表示専用の値。受理する起動パケットの範囲を変えないため、長さ・重複では拒否しない
+            // （重複は後勝ち。切り詰めと非 ASCII の置換は認証成功後の束縛で行う）。
+            application_name = Some(value.to_string());
         }
         // その他のパラメータは意図的に読み捨てる（ポインタ: WIRE-2）。
     }
@@ -489,6 +494,7 @@ fn parse_startup_params(params_body: &[u8]) -> Result<StartupParams> {
         database,
         time_zone,
         row_security,
+        application_name,
     })
 }
 
@@ -502,6 +508,8 @@ struct StartupParams {
     time_zone: Option<String>,
     /// `row_security` の生テキスト（未検証。`None` は既定の on。RLS-13・Issue #2278）。
     row_security: Option<String>,
+    /// `application_name` の生テキスト（未検証。`SHOW` が返す表示専用の値。Issue #4529）。
+    application_name: Option<String>,
 }
 
 /// StartupMessage の `row_security` 値の最大バイト長（真偽の語は短いので小さな上限で足りる）。
@@ -1924,6 +1932,7 @@ fn run_authenticated_session<S: WireStream>(
         database: startup_database,
         time_zone: startup_time_zone,
         row_security: startup_row_security,
+        application_name: startup_application_name,
     } = params;
     let outcome = match authenticate(stream, store, engine, &username) {
         Ok(o) => o,
@@ -2028,6 +2037,11 @@ fn run_authenticated_session<S: WireStream>(
                 return stream.write_all(&msg);
             }
         }
+    }
+    // Issue #4529: StartupMessage の `application_name` を認証成功後に束縛する（表示専用。認証・テナント・
+    // ロール・権限の判定とログには使わない）。
+    if let Some(text) = &startup_application_name {
+        session.apply_startup_application_name(text);
     }
     // SQL-71・Issue #1954: 起動時 CLI の `statement_timeout` 既定値を認証成功後に 1 回だけ取り込む
     // （現在値と reset 値の両方。StartupMessage の `statement_timeout` は従来どおり読み捨てる）。

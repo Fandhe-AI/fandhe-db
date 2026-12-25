@@ -2628,6 +2628,15 @@ fn show_time_zone_columns() -> Vec<crate::sql::exec::ColumnMeta> {
     }]
 }
 
+/// 一般の設定の `SHOW` の結果列（列名は設定の正規名・text の 1 列。実行と Describe が共有する。
+/// SQL-43・Issue #4529）。
+fn show_setting_columns(key: SettingKey) -> Vec<crate::sql::exec::ColumnMeta> {
+    vec![crate::sql::exec::ColumnMeta::Computed {
+        name: key.name().to_string(),
+        ty: Some(crate::catalog::ColumnType::Text),
+    }]
+}
+
 /// `SHOW row_security` の結果列（列名 `row_security`・text の 1 列。実行と Describe が共有する。
 /// RLS-13・Issue #2278）。
 fn show_row_security_columns() -> Vec<crate::sql::exec::ColumnMeta> {
@@ -3443,6 +3452,8 @@ fn read_only_permits(parsed: &ParsedSql) -> bool {
                 | Statement::SetHnswEfSearch { .. }
                 | Statement::ShowHnswEfSearch
                 | Statement::SetHnswScanSetting { .. }
+                | Statement::ShowSetting(_)
+                | Statement::SetSetting { .. }
                 | Statement::ShowHnswScanSetting(_)
                 | Statement::ResetAll
                 | Statement::DeallocateAll
@@ -6130,6 +6141,13 @@ impl EngineCore {
                     "SET/SHOW hnsw.ef_search requires a session-aware entry point",
                 ))
             }
+            // Issue #4529: 汎用の設定もセッション変数（同じ決定的な契約）。
+            crate::sql::allowlist::Statement::ShowSetting(_)
+            | crate::sql::allowlist::Statement::SetSetting { .. } => {
+                Err(crate::sql::allowlist::SqlSurfaceError::unsupported(
+                    "SET/SHOW requires a session-aware entry point",
+                ))
+            }
             // TASK-79（SQL-9）: UDF 定義はセッションへ登録する statement のため、
             // セッションを持たないこのエントリポイントでは受理しない（`SET` と同じ
             // 「値の妥当性に関わらず一律 `42601`」の決定的な契約を踏襲する）。
@@ -6161,6 +6179,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::SetStatementTimeout { .. }
                     | crate::sql::SqlOutcome::SetHnswEfSearch { .. }
                     | crate::sql::SqlOutcome::SetHnswScanSetting { .. }
+                    | crate::sql::SqlOutcome::SetSetting { .. }
                     | crate::sql::SqlOutcome::Show(_)
                     | crate::sql::SqlOutcome::CreateFunction { .. }
                     | crate::sql::SqlOutcome::Explain(_)
@@ -6245,6 +6264,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::SetStatementTimeout { .. }
                     | crate::sql::SqlOutcome::SetHnswEfSearch { .. }
                     | crate::sql::SqlOutcome::SetHnswScanSetting { .. }
+                    | crate::sql::SqlOutcome::SetSetting { .. }
                     | crate::sql::SqlOutcome::Show(_)
                     | crate::sql::SqlOutcome::CreateFunction { .. }
                     | crate::sql::SqlOutcome::Explain(_)
@@ -6326,6 +6346,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::SetStatementTimeout { .. }
                     | crate::sql::SqlOutcome::SetHnswEfSearch { .. }
                     | crate::sql::SqlOutcome::SetHnswScanSetting { .. }
+                    | crate::sql::SqlOutcome::SetSetting { .. }
                     | crate::sql::SqlOutcome::Show(_)
                     | crate::sql::SqlOutcome::CreateFunction { .. }
                     | crate::sql::SqlOutcome::Explain(_)
@@ -6414,6 +6435,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::SetStatementTimeout { .. }
                     | crate::sql::SqlOutcome::SetHnswEfSearch { .. }
                     | crate::sql::SqlOutcome::SetHnswScanSetting { .. }
+                    | crate::sql::SqlOutcome::SetSetting { .. }
                     | crate::sql::SqlOutcome::Show(_)
                     | crate::sql::SqlOutcome::CreateFunction { .. }
                     | crate::sql::SqlOutcome::Explain(_)
@@ -6521,6 +6543,7 @@ impl EngineCore {
                     | crate::sql::SqlOutcome::SetStatementTimeout { .. }
                     | crate::sql::SqlOutcome::SetHnswEfSearch { .. }
                     | crate::sql::SqlOutcome::SetHnswScanSetting { .. }
+                    | crate::sql::SqlOutcome::SetSetting { .. }
                     | crate::sql::SqlOutcome::Show(_)
                     | crate::sql::SqlOutcome::CreateFunction { .. }
                     | crate::sql::SqlOutcome::Explain(_)
@@ -7166,8 +7189,15 @@ impl EngineCore {
     }
 
     /// 設定の現在値を文字列にする。`SHOW` と `current_setting` が共有する（値がずれないようにする）。
-    fn setting_text(&self, session: &crate::sql::mode::SessionState, key: SettingKey) -> String {
+    /// `txn_mode` は実行中のトランザクションのアクセスモード（自動コミット・Describe は `None`）。
+    fn setting_text(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        key: SettingKey,
+        txn_mode: Option<crate::sql::transaction::TxnAccessMode>,
+    ) -> String {
         use crate::sql::session_settings as settings;
+        let on_off = |v: bool| if v { "on" } else { "off" }.to_string();
         match key {
             SettingKey::ServerVersion => settings::SERVER_VERSION.to_string(),
             SettingKey::ServerVersionNum => settings::SERVER_VERSION_NUM.to_string(),
@@ -7177,9 +7207,22 @@ impl EngineCore {
             SettingKey::StatementTimeout => crate::interrupt::format_statement_timeout(
                 u64::try_from(session.statement_timeout().as_millis()).unwrap_or(u64::MAX),
             ),
-            SettingKey::RowSecurity => {
-                if session.row_security() { "on" } else { "off" }.to_string()
+            SettingKey::RowSecurity => on_off(session.row_security()),
+            SettingKey::StandardConformingStrings => on_off(true),
+            SettingKey::TransactionReadOnly => on_off(settings::transaction_read_only(
+                self.storage.is_read_replica(),
+                txn_mode,
+            )),
+            SettingKey::DefaultTransactionReadOnly => on_off(
+                session.default_access_mode()
+                    == Some(crate::sql::transaction::TxnAccessMode::ReadOnly),
+            ),
+            SettingKey::IntervalStyle => "postgres".to_string(),
+            SettingKey::ClientMinMessages => session.client_min_messages().as_str().to_string(),
+            SettingKey::ExtraFloatDigits => {
+                session.general_settings().extra_float_digits().to_string()
             }
+            SettingKey::ApplicationName => session.application_name().to_string(),
             // 実効値は セッション上書き > エンジン構築時の `ef_search` > 既定値 の順。
             SettingKey::HnswEfSearch => session
                 .hnsw_ef_search()
@@ -7209,6 +7252,7 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         columns: Vec<crate::sql::exec::ColumnMeta>,
         key: SettingKey,
+        txn_mode: Option<crate::sql::transaction::TxnAccessMode>,
     ) -> crate::sql::SqlOutcome {
         crate::sql::SqlOutcome::Show(crate::sql::exec::QueryResult {
             columns,
@@ -7216,7 +7260,7 @@ impl EngineCore {
                 id: 0,
                 score: 0.0,
                 cells: vec![crate::sql::exec::Cell::Text(
-                    self.setting_text(session, key),
+                    self.setting_text(session, key, txn_mode),
                 )],
             }],
         })
@@ -7227,6 +7271,7 @@ impl EngineCore {
         &self,
         session: &crate::sql::mode::SessionState,
         validated: &crate::sql::allowlist::ValidatedConstSelect,
+        txn_mode: Option<crate::sql::transaction::TxnAccessMode>,
     ) -> Option<crate::sql::session_settings::SessionInfoScope> {
         use crate::sql::session_settings::{SessionInfo, SessionInfoScope, SETTINGS};
         crate::sql::const_select::uses_session_info_fn(validated).then(|| {
@@ -7234,8 +7279,9 @@ impl EngineCore {
                 database: session.current_database().to_string(),
                 settings: SETTINGS
                     .iter()
-                    .map(|(_, key)| (*key, self.setting_text(session, *key)))
+                    .map(|(_, key)| (*key, self.setting_text(session, *key, txn_mode)))
                     .collect(),
+                in_recovery: self.storage.is_read_replica(),
             })
         })
     }
@@ -7258,11 +7304,17 @@ impl EngineCore {
                 detail: "internal error".to_string(),
             }
         })?;
-        let value = match crate::sql::session_settings::check_set_config(&form)? {
-            Some(text) => TimeZoneSetting::Value(text),
-            None => TimeZoneSetting::Default,
-        };
-        let set = ParsedSql::Statement(Statement::SetTimeZone { value });
+        let (key, value) = crate::sql::session_settings::check_set_config(&form)?;
+        let set = ParsedSql::Statement(match key {
+            SettingKey::TimeZone => Statement::SetTimeZone {
+                value: value.map_or(TimeZoneSetting::Default, TimeZoneSetting::Value),
+            },
+            key => Statement::SetSetting {
+                reset: value.is_none(),
+                key,
+                value,
+            },
+        });
         apply(session, &set)?;
         Ok(crate::sql::SqlOutcome::Query(
             crate::sql::exec::QueryResult {
@@ -7271,7 +7323,7 @@ impl EngineCore {
                     id: 0,
                     score: 0.0,
                     cells: vec![crate::sql::exec::Cell::Text(
-                        self.setting_text(session, SettingKey::TimeZone),
+                        self.setting_text(session, key, None),
                     )],
                 }],
             },
@@ -8995,7 +9047,9 @@ impl EngineCore {
             || crate::sql::allowlist::is_reset_role_statement(&tokens)
             // `ALL` は関係名ではない（同名の一時表があっても振り分けない。Issue #4575）。
             || crate::sql::allowlist::is_reset_all_statement(&tokens)
-            || crate::sql::allowlist::is_deallocate_statement(&tokens);
+            || crate::sql::allowlist::is_deallocate_statement(&tokens)
+            // 設定名・値（`warning` 等）は関係名ではない（Issue #4529）。
+            || crate::sql::allowlist::is_general_setting_statement(&tokens);
         if txn_control_head || scan_exempt {
             let hits = crate::sql::temp_catalog::RelationHits::default();
             let parsed = self.parse_tokens_in(
@@ -9080,6 +9134,10 @@ impl EngineCore {
                     | ParsedSql::AlterRole(_)
                     | ParsedSql::SetRole(_)
                     | ParsedSql::DiscardAll
+                    | ParsedSql::Statement(
+                        crate::sql::allowlist::Statement::ShowSetting(_)
+                            | crate::sql::allowlist::Statement::SetSetting { .. }
+                    )
             )
         {
             return Ok(());
@@ -9619,7 +9677,11 @@ impl EngineCore {
                 crate::sql::lexer::Keyword::Select
             ))
         ) && crate::sql::allowlist::is_from_less_select(&tokens);
-        let tokens = if literal_sensitive_head || from_less_select_head {
+        // 汎用の `SET` は二重引用符の `"default"`・`"null"` を値として扱うため引用の印を残す（Issue #4529）。
+        let general_set_head = matches!(tokens.first(), Some(crate::sql::lexer::Token::Ident(w))
+            if w.eq_ignore_ascii_case("SET"))
+            && crate::sql::allowlist::set_general_head(&tokens).is_some();
+        let tokens = if literal_sensitive_head || from_less_select_head || general_set_head {
             tokens
         } else {
             crate::sql::lexer::demote_quoted_null(tokens)
@@ -9694,6 +9756,11 @@ impl EngineCore {
             return Ok(ParsedSql::Statement(
                 crate::sql::allowlist::Statement::ShowHnswScanSetting(param),
             ));
+        }
+
+        // Issue #4529: 専用形に当たらない `SHOW <名前>`。`SHOW PARTITIONED DML` は下へ落とす。
+        if let Some(stmt) = crate::sql::allowlist::parse_show_setting(&tokens) {
+            return Ok(ParsedSql::Statement(stmt?));
         }
 
         // Issue #1129: `SHOW`／`CANCEL PARTITIONED DML '<id>' ON <table>`。カタログは引かない
@@ -14307,9 +14374,13 @@ impl EngineCore {
                 | Statement::SetHnswEfSearch { .. }
                 | Statement::ShowHnswEfSearch
                 | Statement::SetHnswScanSetting { .. }
+                | Statement::SetSetting { .. }
                 | Statement::ShowHnswScanSetting(_)
                 | Statement::ResetAll),
             ) => self.execute_validated_in_session(ctx, session, stmt.clone()),
+            ParsedSql::Statement(Statement::ShowSetting(key)) => {
+                Ok(self.show_outcome(session, show_setting_columns(*key), *key, txn.access_mode()))
+            }
             // Issue #4575: 準備済み文は wire 層が持つため合図だけを立てる（`ROLLBACK` でも取り消さない）。
             ParsedSql::Statement(Statement::DeallocateAll) => {
                 txn.request_deallocate_all();
@@ -15094,7 +15165,9 @@ impl EngineCore {
                 TxnReadSource::BeginSnapshot(r) => reg_scope::RegSrc::Snapshot(r),
                 TxnReadSource::Committed => reg_scope::RegSrc::Committed,
             };
-            return self.execute_const_select_top(ctx, session, validated, writer, reg_src);
+            let txn_mode = txn.access_mode();
+            return self
+                .execute_const_select_top(ctx, session, validated, writer, reg_src, txn_mode);
         }
         let write_txn = match txn.read_source()? {
             // writer 取得前は `BEGIN` 時点のスナップショットで読む（SQL-19・SQL-31・Issue #2403）。
@@ -15162,6 +15235,8 @@ impl EngineCore {
             | Statement::SetHnswEfSearch { .. }
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
+            | Statement::ShowSetting(_)
+            | Statement::SetSetting { .. }
             | Statement::ShowHnswScanSetting(_)
             | Statement::CreateFunction { .. }
             | Statement::MaterializedView(_)
@@ -16735,6 +16810,10 @@ impl EngineCore {
             ParsedSql::Statement(Statement::ShowHnswScanSetting(param)) => {
                 Ok(Some(show_hnsw_scan_columns(*param)))
             }
+            ParsedSql::Statement(Statement::SetSetting { .. }) => Ok(None),
+            ParsedSql::Statement(Statement::ShowSetting(key)) => {
+                Ok(Some(show_setting_columns(*key)))
+            }
             ParsedSql::Statement(Statement::CreateFunction { .. }) => Ok(None),
             // `EXPLAIN` は常に単一の `Computed` 列（`QUERY PLAN`）を返す
             // （`sql::explain::build_explain_result` と同一の列。中身の生成には
@@ -16989,7 +17068,7 @@ impl EngineCore {
                     crate::sql::session_settings::check_set_config(&form)?;
                     return Ok(Some(set_config_columns(form.column)));
                 }
-                let _session_info = self.enter_session_info_scope(session, validated);
+                let _session_info = self.enter_session_info_scope(session, validated, None);
                 // OID 別名型も型だけ公告する（可視集合は読まない。Issue #4386）。
                 let _reg = crate::sql::reg_resolve::RegScope::enter(
                     crate::sql::reg_resolve::RegMode::TypesOnly,
@@ -17518,6 +17597,7 @@ impl EngineCore {
                 session,
                 show_hnsw_ef_search_columns(),
                 SettingKey::HnswEfSearch,
+                None,
             )),
             // SQL-73・Issue #2033: 構文段で範囲検証済みの値をセッションへ代入する（失敗した SET は
             // 値を変えない）。`DEFAULT`・`RESET` は上書きなし（既定値）へ戻す。
@@ -17561,12 +17641,13 @@ impl EngineCore {
                         SettingKey::HnswMaxScanTuples
                     }
                 };
-                Ok(self.show_outcome(session, show_hnsw_scan_columns(param), key))
+                Ok(self.show_outcome(session, show_hnsw_scan_columns(param), key, None))
             }
             crate::sql::allowlist::Statement::ShowStatementTimeout => Ok(self.show_outcome(
                 session,
                 show_statement_timeout_columns(),
                 SettingKey::StatementTimeout,
+                None,
             )),
             // RECOVER-17・Issue #2449: 復元の世代番号は DB 全体で 1 つの値（テナント非依存）。毎回
             // 永続値を読み（キャッシュしない）、読めない・bigint に収まらない場合は値を返さず固定文言で
@@ -17595,13 +17676,28 @@ impl EngineCore {
                 session,
                 show_row_security_columns(),
                 SettingKey::RowSecurity,
+                None,
             )),
-            crate::sql::allowlist::Statement::ShowSearchPath => {
-                Ok(self.show_outcome(session, show_search_path_columns(), SettingKey::SearchPath))
+            crate::sql::allowlist::Statement::ShowSetting(key) => {
+                Ok(self.show_outcome(session, show_setting_columns(key), key, None))
             }
-            crate::sql::allowlist::Statement::ShowTimeZone => {
-                Ok(self.show_outcome(session, show_time_zone_columns(), SettingKey::TimeZone))
+            // Issue #4529: 検証に成功した場合だけ代入する（`sql::session_settings`）。
+            crate::sql::allowlist::Statement::SetSetting { key, value, reset } => {
+                session.apply_general_setting(key, value.as_deref())?;
+                Ok(crate::sql::SqlOutcome::SetSetting { reset })
             }
+            crate::sql::allowlist::Statement::ShowSearchPath => Ok(self.show_outcome(
+                session,
+                show_search_path_columns(),
+                SettingKey::SearchPath,
+                None,
+            )),
+            crate::sql::allowlist::Statement::ShowTimeZone => Ok(self.show_outcome(
+                session,
+                show_time_zone_columns(),
+                SettingKey::TimeZone,
+                None,
+            )),
             // TASK-79（SQL-9）・SQL-66: `CREATE [OR REPLACE] FUNCTION` は、検証 → UDF カタログへの書き込み
             // （単一 write txn・1 回の commit）→ レジストリへの登録の順で永続化する（`sql::udf_ddl`）。
             // 失敗時は `session.udfs()` を一切変更しない（`SET search_mode` と同じ「部分更新＝黙った既定化を
@@ -17799,6 +17895,7 @@ impl EngineCore {
                     &validated,
                     None,
                     reg_scope::RegSrc::Committed,
+                    None,
                 ),
             // TABLE-42・Issue #1664: matview の葉は `BufferedView` の本文としてのみ現れ、単独の
             // 文としては生成されない（防御的に fail-closed）。

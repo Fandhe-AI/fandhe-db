@@ -125,6 +125,7 @@ const FUNCTIONS: &[&str] = &[
     "current_database",
     "current_setting",
     "set_config",
+    "pg_is_in_recovery",
     "nextval",
     "currval",
     "setval",

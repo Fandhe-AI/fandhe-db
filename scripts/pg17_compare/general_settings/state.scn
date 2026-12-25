@@ -1,0 +1,31 @@
+# Issue #4529: 読み取り専用の状態と、ロールバック・RESET ALL。
+Q BEGIN READ ONLY
+Q SHOW transaction_read_only
+Q COMMIT
+Q BEGIN
+Q SET TRANSACTION READ ONLY
+Q SHOW transaction_read_only
+Q ROLLBACK
+Q SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+Q SHOW transaction_read_only
+Q SHOW default_transaction_read_only
+Q BEGIN
+Q SHOW transaction_read_only
+Q ROLLBACK
+Q SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE
+# === 巻き戻し
+Q SET application_name = 'base'
+Q BEGIN
+Q SET application_name = 'a'
+Q ROLLBACK
+Q SHOW application_name
+Q BEGIN
+Q SAVEPOINT s
+Q SET application_name = 'b'
+Q ROLLBACK TO s
+Q SHOW application_name
+Q COMMIT
+Q SET extra_float_digits = 3; SELECT 1 / 0
+Q SHOW extra_float_digits
+Q RESET ALL
+Q SHOW application_name

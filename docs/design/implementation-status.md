@@ -4704,3 +4704,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4528_session_info_fns.rs`・`wire_sql/wire_session_info_fns.rs`。PG17 照合: `scripts/pg17_compare/session_info_fns/`。
 - 対象外: 一般の GUC と変更可能なキーの追加（#4529）、FROM のある文での使用と `pg_database`（#3346）。
 - 記録先: `system-catalog-tenant-boundary.md`「P4 の実装（#4528）」。
+
+## Issue #4529: 一般の GUC の `SHOW`・`SET SESSION` と `pg_is_in_recovery()`（SQL-43 ポインタ。親 #3562）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: engine の `sql/session_settings.rs`・`sql/allowlist.rs`・`sql/mode.rs`・`notice.rs`・`core.rs` ほか、wire-server の `simple_query.rs`・`extended_query.rs`。
+- **挙動の変更**: `pg_is_in_recovery` を予約名にした。一覧に無い名前の `SHOW` は `42704`。
+- 起動パラメータ `application_name` を `SHOW` の初期値と `RESET` の戻り先にした（wire-server の `handshake.rs`）。二重引用符の `"default"`・`"null"` は値として扱う。
+- テスト: `sql_t40_up/sql4529_general_settings.rs`・`wire_sql/wire_general_settings.rs`・`wire_cli/target_session_attrs_cli.rs`。照合: `scripts/pg17_compare/general_settings/`・`scripts/target_session_attrs_compare.sh`。
+- 対象外: 読み取り専用のプライマリを作る手段、`IntervalStyle` の `postgres` 以外の出力ほか（#3562）、FROM のある文での使用（#3346）。
+- 記録先: `system-catalog-tenant-boundary.md`「P5・P8 の実装（#4529）」。
