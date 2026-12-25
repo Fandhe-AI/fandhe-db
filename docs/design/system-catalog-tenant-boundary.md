@@ -255,8 +255,9 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 
 #### P4 の実装（#4528）
 
-- 受理するのは FROM の無い SELECT だけ（実行と Describe）。他の文脈の読み取り 3 関数は `0A000` か、その位置の
-  既存の SQLSTATE。4 名は組み込みの予約名で、同名の関数は作れない（保存済みの同名の関数は読み込まない）。
+- 受理するのは FROM の無い SELECT だけ（実行と Describe。ルーチン本体・`DO` の中の同じ形と式を含む）。
+  読み取り 3 関数は、`INSERT ... SELECT`・CTAS・`MERGE` の元・`UNION`・FROM のある文・トリガ本体が `0A000`、
+  派生表・CTE・`DECLARE`・`EXPLAIN` が `42601`。4 名は組み込みの予約名で、同名の関数は作れない（保存済みの同名の関数は読み込まない）。
 - 値: `version()` は `PostgreSQL 14.0 (fandhe-db)`、`server_version` は `14.0`、`server_version_num` は
   `140000`、`client_encoding` は `UTF8`。ParameterStatus と同じ定数を使う。
 - `current_database()` は起動パラメータ `database` を認証成功後に 1 回だけ束縛する。識別子の規則（TABLE-6）に
@@ -268,7 +269,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
   `hnsw.iterative_scan`・`hnsw.max_scan_tuples`。`SHOW` のあるキーは同じ値の生成経路を使う。
 - `set_config` は、投影が 3 引数の呼び出し 1 項目だけで他の句が無い形を、対応する `SET` 文として実行する。
   変更できるキーは `TimeZone` だけ（棚卸しで使うのは Django の `TimeZone`。`search_path` 等の追加は #4529）。
-  値の `NULL` は既定へ戻す。`$n` は値の引数だけ受理する。ルーチン本体・`DO` の中では実行しない。
+  値の `NULL` は既定へ戻す。`$n` は値の引数だけ受理する。ルーチン本体・`DO`・トリガ本体の中では実行しない。
 
 | 形 | PG17 | 本実装 |
 | -- | ---- | ------ |

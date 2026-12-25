@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::mode::SessionState;
 use engine::storage::Storage;
 
 use common::*;
@@ -201,6 +203,88 @@ fn invalid_database_name_falls_back_to_the_fixed_value() {
     let mut s = connect(&core, "tenant-b");
     let msgs = simple(&mut s, "SELECT current_database()");
     assert_eq!(row_of(&msgs), vec![Some("fandhe_db".to_string())]);
+}
+
+/// 別テナント名と同じ `database` は表示値になるだけで、見える行は変わらない。
+#[test]
+fn database_naming_another_tenant_does_not_change_visible_rows() {
+    let (core, _g) = new_core();
+    let mut owner = SessionState::default();
+    owner.allow_ddl();
+    for (tenant, sql) in [
+        ("tenant-a", "CREATE TABLE t (id BIGINT PRIMARY KEY, a TEXT)"),
+        (
+            "tenant-a",
+            "INSERT INTO t (id, a) VALUES (1, 'mine') USING OPERATION_ID 'a1'",
+        ),
+        (
+            "tenant_b",
+            "INSERT INTO t (id, a) VALUES (2, 'theirs') USING OPERATION_ID 'b1'",
+        ),
+    ] {
+        let ctx = PolicyContext::new(tenant).expect("tenant");
+        core.execute_sql_in_session(&ctx, &mut owner, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let rows = |s: &mut TcpStream| {
+        simple(s, "SELECT a FROM t LIMIT 10")
+            .iter()
+            .filter(|(t, _)| *t == b'D')
+            .map(|(_, body)| cells(body))
+            .collect::<Vec<_>>()
+    };
+    let mut plain = connect(&core, "app_db");
+    let mut named = connect(&core, "tenant_b");
+    let msgs = simple(&mut named, "SELECT current_database()");
+    assert_eq!(row_of(&msgs), [Some("tenant_b".to_string())]);
+    let visible = rows(&mut named);
+    assert_eq!(visible, rows(&mut plain));
+    assert!(!visible.contains(&vec![Some("theirs".to_string())]));
+}
+
+/// 名前つきの準備済み文は、実行のたびに現在の値を返す。
+#[test]
+fn prepared_current_setting_returns_the_value_at_execution() {
+    let (core, _g) = new_core();
+    let mut s = connect(&core, "app_db");
+    send_length_prefixed_message(
+        &mut s,
+        b'P',
+        &parse_body("q", "SELECT current_setting('TimeZone')", 0),
+    );
+    send_length_prefixed_message(&mut s, b'S', &[]);
+    assert_eq!(types(&until_ready(&mut s)), "1Z");
+    for tz in ["UTC", "Asia/Tokyo"] {
+        simple(&mut s, &format!("SET TIME ZONE '{tz}'"));
+        send_length_prefixed_message(&mut s, b'B', &bind_body("", "q"));
+        send_length_prefixed_message(&mut s, b'E', &execute_body("", 0));
+        send_length_prefixed_message(&mut s, b'S', &[]);
+        let msgs = until_ready(&mut s);
+        assert_eq!(row_of(&msgs), [Some(tz.to_string())]);
+    }
+}
+
+#[test]
+fn set_config_after_ddl_in_a_transaction_matches_set_in_extended_query() {
+    let (core, _g) = new_core();
+    let users = write_user_store_file(&[("alice", "tenant-a", PASSWORD)]);
+    let addr = spawn_server_with_engine_ddl_users(&users, Arc::clone(&core), &["alice"]);
+    let mut s = authenticate_to_ready_for_query(addr, "alice", PASSWORD);
+    simple(&mut s, "BEGIN");
+    simple(&mut s, "CREATE TABLE d (id INTEGER PRIMARY KEY)");
+    for sql in [
+        "SET TIME ZONE 'Asia/Tokyo'",
+        "SELECT set_config('TimeZone', 'Asia/Tokyo', false)",
+    ] {
+        let msgs = extended(&mut s, sql, &[]);
+        assert!(
+            msgs.iter().all(|(t, _)| *t != b'E'),
+            "{sql}: {}",
+            types(&msgs)
+        );
+    }
+    simple(&mut s, "ROLLBACK");
+    assert_eq!(show_time_zone(&mut s), "UTC");
 }
 
 #[test]

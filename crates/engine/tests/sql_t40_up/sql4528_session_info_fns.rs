@@ -269,6 +269,13 @@ fn set_config_changes_time_zone_and_follows_transaction_rollback() {
     c.ok("COMMIT");
     assert_eq!(c.time_zone(), "UTC");
 
+    for ddl in ["DROP TABLE ddl_t", "CREATE SCHEMA ddl_s"] {
+        c.ok("BEGIN");
+        c.ok(ddl);
+        c.text("SELECT set_config('TimeZone', 'UTC', false)");
+        c.ok("ROLLBACK");
+    }
+
     c.ok("BEGIN");
     assert_eq!(c.code("SELECT 1 / 0"), "22012");
     assert_eq!(
@@ -463,4 +470,109 @@ fn responses_do_not_depend_on_other_tenants() {
             .collect::<Vec<_>>()
     };
     assert_eq!(observe(false), observe(true));
+}
+
+/// FROM の無い最上位の SELECT 以外の位置では、値を保存・参照する文を拒否する。
+/// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn read_functions_are_rejected_outside_a_from_less_select() {
+    let (core, _g) = new_core("sql4528-positions");
+    let mut c = Conn::new(&core, "alice");
+    c.ok("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)");
+    for (i, call) in [
+        "version()",
+        "current_database()",
+        "current_setting('TimeZone')",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        c.ok("BEGIN");
+        assert_eq!(
+            c.code(&format!("DECLARE cur CURSOR FOR SELECT {call}")),
+            "42601"
+        );
+        c.ok("ROLLBACK");
+        for (sql, code) in [
+            (
+                format!("INSERT INTO t (id, a) SELECT 2, {call} USING OPERATION_ID 'p{i}'"),
+                "0A000",
+            ),
+            (format!("CREATE TABLE c AS SELECT {call}"), "0A000"),
+            (
+                format!(
+                    "MERGE INTO t USING (SELECT {call} AS a) AS s ON t.a = s.a \
+                     WHEN MATCHED THEN DO NOTHING USING OPERATION_ID 'm{i}'"
+                ),
+                "0A000",
+            ),
+            (format!("SELECT {call} FROM t"), "0A000"),
+            (format!("SELECT {call} UNION ALL SELECT 'x'"), "0A000"),
+            (format!("SELECT * FROM (SELECT {call}) AS d"), "42601"),
+            (
+                format!("WITH w AS (SELECT {call}) SELECT * FROM w"),
+                "42601",
+            ),
+            (format!("EXPLAIN SELECT {call}"), "42601"),
+        ] {
+            assert_eq!(c.code(&sql), code, "{sql}");
+        }
+    }
+}
+
+/// ルーチン本体の中の FROM の無い SELECT と式は自分のセッションの値を読め、本体の書き込み文・トリガ本体
+/// へは外側の文の値が漏れない。`set_config` はどの本体からも適用できない。
+/// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn routine_and_trigger_bodies_keep_the_boundary() {
+    let (core, _g) = new_core("sql4528-bodies");
+    let mut c = Conn::new(&core, "alice");
+    let ctx = ctx_for("alice");
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)",
+        "SET TIME ZONE 'UTC'",
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.u (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE s.w (id INTEGER PRIMARY KEY)",
+        "CREATE FUNCTION f_read() RETURNS text LANGUAGE plpgsql AS $$ \
+         DECLARE v text; BEGIN v := version(); RETURN v; END $$",
+        "CREATE FUNCTION f_ins() RETURNS integer LANGUAGE plpgsql AS $$ \
+         BEGIN INSERT INTO t (id, a) SELECT 9, version(); RETURN 1; END $$",
+        "CREATE FUNCTION f_sql() RETURNS text LANGUAGE sql AS \
+         'SELECT set_config(''TimeZone'', ''Asia/Tokyo'', false)'",
+        "CREATE FUNCTION f_trg_set() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM set_config('TimeZone', 'Asia/Tokyo', false); RETURN NEW; END $$",
+        "CREATE FUNCTION f_trg_read() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         DECLARE v text; BEGIN v := version(); RETURN NEW; END $$",
+        "CREATE TRIGGER tg_set BEFORE INSERT ON s.u FOR EACH ROW EXECUTE FUNCTION f_trg_set()",
+        "CREATE TRIGGER tg_read BEFORE INSERT ON s.w FOR EACH ROW EXECUTE FUNCTION f_trg_read()",
+    ] {
+        core.execute_sql_in_session(&ctx, &mut c.session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert_eq!(c.text("SELECT f_read()"), "PostgreSQL 14.0 (fandhe-db)");
+    for (sql, code) in [
+        ("SELECT f_ins(), version()", "0A000"),
+        ("SELECT f_sql()", "42601"),
+        (
+            "INSERT INTO s.u (id) VALUES (1) USING OPERATION_ID 'u1'",
+            "42601",
+        ),
+        (
+            "INSERT INTO s.w (id) VALUES (1) USING OPERATION_ID 'w1'",
+            "0A000",
+        ),
+        (
+            "MERGE INTO t USING (SELECT set_config('TimeZone', 'Asia/Tokyo', false) AS a) AS s \
+             ON t.a = s.a WHEN MATCHED THEN DO NOTHING USING OPERATION_ID 'm'",
+            "42601",
+        ),
+    ] {
+        let got = core
+            .execute_sql_in_session(&ctx, &mut c.session, sql)
+            .map(|_| "ok")
+            .map_err(|e| e.wire_code());
+        assert_eq!(got, Err(code), "{sql}");
+    }
+    assert_eq!(c.time_zone(), "UTC");
 }
