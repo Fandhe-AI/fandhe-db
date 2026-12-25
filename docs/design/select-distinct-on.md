@@ -153,6 +153,7 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 ## 9. WITH 主クエリとその JOIN（Issue #4586）
 
 - 受理: セッション最上位の `WITH` 主クエリ（派生表の外側・再帰 CTE・データ変更 CTE の主クエリを含む）と、その JOIN。検証は最上位と共有し、ビュー本文・カーソル・`COPY`・CTAS・`INSERT ... SELECT`・`EXPLAIN` は `0A000`
+- JOIN の例外（`0A000`・受け皿 #3534）: 自己参照を持つ再帰 CTE を読む主クエリの JOIN と、データ変更 CTE を持つ文の JOIN。全定義が非再帰の `WITH RECURSIVE` は通常の `WITH` と同じく受理する
 - 実行: インライン展開は `ValidatedScan::distinct_on`（`sql::scan` 経路 (B)）。具体化経路・再帰 CTE・データ変更 CTE の主クエリは評価後射影形の層 `BufferedRows::distinct_on` が、安定ソート後・`OFFSET`／`LIMIT` の前に先頭キーの重複を除く。同点の代表は本文の行順の先頭（本文に `ORDER BY` が無い表の走査なら `id` 昇順）で決まる
 - 明示 `MATERIALIZED` は `DISTINCT ON` の主クエリではインライン展開で評価し、評価方式で代表が変わらないようにする
 - 評価後射影形の層を通る主クエリの序数キー（`ON (1)`）は、投影が列名のときだけ解決する（式項目・`*` は `0A000`。受け皿 #3534）
