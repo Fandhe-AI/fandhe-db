@@ -121,6 +121,10 @@ const FUNCTIONS: &[&str] = &[
     // SCHEMA・SEQUENCE
     "current_schema",
     "current_schemas",
+    "version",
+    "current_database",
+    "current_setting",
+    "set_config",
     "nextval",
     "currval",
     "setval",

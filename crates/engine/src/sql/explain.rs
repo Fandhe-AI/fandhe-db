@@ -447,7 +447,7 @@ const EXPR_COMPARE_SLOTS: usize = 3;
 fn expr_compare_slot(collation: crate::collation::Collation) -> usize {
     use crate::collation::Collation;
     match collation {
-        Collation::C | Collation::Posix => 0,
+        Collation::C | Collation::Posix | Collation::Default => 0,
         Collation::UndIcu => 1,
         Collation::JaIcu => 2,
     }

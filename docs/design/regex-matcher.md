@@ -71,6 +71,33 @@ PG との意図的な差分: PG は評価される行が 0 件なら不正パタ
 
 あわせて、一時表の経路（`core/temp_route.rs`）が `regex_limits` を一時コアへ引き継いでいなかった漏れを直した（運用者が CLI で下げた上限が効かない fail-open の防止）。
 
+## OPERATOR() の構文（Issue #4527）
+
+ポインタ: SQL-55。psql のメタコマンドが送る `<列> OPERATOR(pg_catalog.~) '<p>' COLLATE pg_catalog.default` の前半。`COLLATE` の扱いは [icu-collator-adoption.md](icu-collator-adoption.md) の「明示の default 照合」。
+
+| 項目 | 内容 |
+| ---- | ---- |
+| 方式 | 字句段で素の演算子トークンへ畳む（`sql::lexer`）。全ての字句解析の入口・`$n` の推論・ビュー本文の描画が素の演算子と一致し、新しいトークンを持たない |
+| 受理 | `OPERATOR(pg_catalog.<op>)` の `<op>` が `~`・`~*`・`!~`・`!~*`。`OPERATOR`・`pg_catalog` は大小無視、引用付き `"pg_catalog"` は完全一致。語の間の空白・コメントは可 |
+| 拒否（`0A000`・固定文言） | 上記以外の演算子（`=`・`~~` 等）、`pg_catalog` 以外の修飾、修飾なし `OPERATOR(~)`、多段の修飾 |
+| 識別子 | 形（`(` ・任意の `<語>.` ・演算子 1 文字以上・`)`）が一致しない `operator` は従来どおり識別子 |
+
+受理を 4 つに限る理由: PostgreSQL の `OPERATOR()` は常に「その他の演算子」の優先順位になる。この 4 つは素の形も同じ段のため畳んでも意味が変わらない。`=`・`<`・`+` などは段が変わる。拒否は SCHEMA を照会せず構文段で決めるため、応答は SCHEMA の存在に依らない。
+
+PostgreSQL 17.11（`--locale=C --encoding=UTF8`）との照合:
+
+| SQL | PostgreSQL 17 | 本実装 |
+| --- | ------------- | ------ |
+| `s OPERATOR(pg_catalog.X) 'p'`（X は 4 種。NULL 行を含む） | `s X 'p'` と同じ値 | 同じ |
+| `s \|\| 'x' OPERATOR(pg_catalog.~) 'y'`・`NOT s OPERATOR(pg_catalog.~) 'y'` | 素の形と同じ結合 | 同じ（素の `~` と同じトークン） |
+| `OPERATOR(~)` | 受理 | `0A000` |
+| `OPERATOR(public.~)`・`OPERATOR(nosuch.~)` | `42883`・`3F000` | `0A000` |
+| `OPERATOR(a.pg_catalog.~)` | `0A000` | `0A000` |
+| `operator ( PG_CATALOG . ~ )`・`OPERATOR("pg_catalog".~)` | 受理 | 受理 |
+| `OPERATOR("PG_CATALOG".~)` | `3F000` | `0A000` |
+
+PostgreSQL が受理し本実装が拒否する形（本項とは独立した既存の範囲）: `JOIN` を含む文の `WHERE` の正規表現（素の `~` と同じ `42601`）、別名つきのカタログ relation の参照。
+
 ## SIMILAR TO への配線（Issue #1788）
 
 ポインタ: SQL-55（正常系）・ERR-2／ERR-6（SQLSTATE 写像）。`[NOT] SIMILAR TO '<pattern>' [ESCAPE '<c>']` を `~` と同じ WHERE の式述語として受理する。PG 自身の 2 段構成（SQL 正規表現 → ARE → 正規表現エンジン）に倣い、変換器 `regex_match/similar.rs` が SQL 正規表現を ARE へ写し、既存のマッチャへ渡す。

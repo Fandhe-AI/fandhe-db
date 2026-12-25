@@ -431,6 +431,7 @@ fn parse_startup_params(params_body: &[u8]) -> Result<StartupParams> {
     let mut pos = 0usize;
     let mut user: Option<String> = None;
     let mut time_zone: Option<String> = None;
+    let mut database: Option<String> = None;
     let mut row_security: Option<String> = None;
     loop {
         let key = read_c_string(params_body, &mut pos)?;
@@ -448,6 +449,13 @@ fn parse_startup_params(params_body: &[u8]) -> Result<StartupParams> {
                 return Err(HandshakeError::Protocol("duplicate user parameter"));
             }
             user = Some(value.to_string());
+        } else if key == "database" {
+            // Issue #4528: `current_database()` の表示専用の値。テナントの決定には使わず、識別子の検証は
+            // 認証成功後の束縛で行う。重複は `user` と同じく拒否する。
+            if database.is_some() {
+                return Err(HandshakeError::Protocol("duplicate database parameter"));
+            }
+            database = Some(value.to_string());
         } else if key.eq_ignore_ascii_case("timezone") {
             // TABLE-33・Issue #1575: StartupMessage の `TimeZone`（キーは大文字小文字を区別しない）。
             // ここでは長さと重複だけを検査し、解決（tzdb の参照）は認証成功後に行う
@@ -478,17 +486,19 @@ fn parse_startup_params(params_body: &[u8]) -> Result<StartupParams> {
     let user = user.ok_or(HandshakeError::Protocol("missing required parameter: user"))?;
     Ok(StartupParams {
         user,
+        database,
         time_zone,
         row_security,
     })
 }
 
 /// StartupMessage から取り出す値（TASK-67・WIRE-2。`TimeZone` は TABLE-33・Issue #1575）。
-/// `user` はテナント決定、`time_zone` は認証成功後にセッションの初期値・reset 値へ解決する
+/// `user` はテナント決定、`database` は `current_database()` の表示値、`time_zone` は認証成功後にセッションの初期値・reset 値へ解決する
 /// 未検証の生テキスト（`None` はサーバー既定の UTC）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StartupParams {
     user: String,
+    database: Option<String>,
     time_zone: Option<String>,
     /// `row_security` の生テキスト（未検証。`None` は既定の on。RLS-13・Issue #2278）。
     row_security: Option<String>,
@@ -1911,6 +1921,7 @@ fn run_authenticated_session<S: WireStream>(
 ) -> io::Result<()> {
     let StartupParams {
         user: username,
+        database: startup_database,
         time_zone: startup_time_zone,
         row_security: startup_row_security,
     } = params;
@@ -2043,8 +2054,16 @@ fn run_authenticated_session<S: WireStream>(
     let pid = std::process::id() as i32;
     let secret = connection_counter();
     write_backend_key_data(stream, pid, secret)?;
-    write_parameter_status(stream, "server_version", "14.0")?;
-    write_parameter_status(stream, "client_encoding", "UTF8")?;
+    write_parameter_status(
+        stream,
+        "server_version",
+        engine::sql::session_settings::SERVER_VERSION,
+    )?;
+    write_parameter_status(
+        stream,
+        "client_encoding",
+        engine::sql::session_settings::CLIENT_ENCODING,
+    )?;
     write_parameter_status(stream, "TimeZone", session.time_zone().display())?;
     write_ready_for_query(stream, engine::sql::transaction::TransactionStatus::Idle)?;
 
@@ -2097,6 +2116,7 @@ fn run_authenticated_session<S: WireStream>(
     // `schema.name` の修飾を解決するテナントを、認証済みの `ctx` から接続に 1 回だけ束縛する
     // （SQL 文経由で変更する経路は無い）。簡易クエリは実行ごとに `ctx` で解決する。
     session.bind_resolution_tenant(ctx.tenant_id());
+    session.bind_database_name(startup_database.as_deref());
     // 接続単位の Parse 済みステートメント・portal 保持（Issue #933・#934・
     // TASK-71・WIRE-11）。`session` と同じく接続終了で破棄し、接続間・
     // テナント間で共有しない（`extended_query` モジュールドキュメント参照）。
@@ -2290,14 +2310,21 @@ mod tests {
     static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
-    fn parse_startup_params_extracts_user_and_ignores_database() {
+    fn parse_startup_params_extracts_database_without_affecting_user() {
         let mut body = Vec::new();
         body.extend_from_slice(b"user\0alice\0");
         body.extend_from_slice(b"database\0other-tenant\0");
         body.push(0);
         let params = parse_startup_params(&body).expect("valid params");
         assert_eq!(params.user, "alice");
+        assert_eq!(params.database.as_deref(), Some("other-tenant"));
         assert_eq!(params.time_zone, None);
+    }
+
+    #[test]
+    fn parse_startup_params_rejects_duplicate_database() {
+        let body = b"user\0alice\0database\0a\0database\0b\0\0";
+        assert!(parse_startup_params(body).is_err());
     }
 
     #[test]

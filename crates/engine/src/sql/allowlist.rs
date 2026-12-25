@@ -1465,6 +1465,9 @@ pub enum SqlSurfaceError {
     /// Issue #908。[`crate::catalog::CatalogError::IndexNotFound`] の写像。
     /// ERR-6: `42704`）。
     UndefinedObject { name: String },
+    /// `current_setting` に公開一覧に無いキーを指定した（Issue #4528。ERR-6: `42704`）。禁止キーと
+    /// 未知のキーを区別せず、キー名も載せない。
+    UndefinedSetting,
     /// 型名解決表に無く、ENUM 型としても未登録の型名を指定した（TABLE-29、Issue #2306。
     /// `DOUBLE` 単独も含む。ERR-6: `42704`）。`name` はクライアントが指定した綴りのみで、
     /// 既存の ENUM 型名・ラベル・テナント情報は含めない（fail-closed）。
@@ -2267,6 +2270,7 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::NotNullViolation { .. } => ErrorClass::NotNullViolation,
             SqlSurfaceError::UniqueViolation => ErrorClass::UniqueViolation,
             SqlSurfaceError::UndefinedObject { .. } => ErrorClass::UndefinedObject,
+            SqlSurfaceError::UndefinedSetting => ErrorClass::UndefinedObject,
             SqlSurfaceError::InvalidGrantOperation { .. } => ErrorClass::InvalidGrantOperation,
             SqlSurfaceError::UndefinedType { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedCollation { .. } => ErrorClass::UndefinedObject,
@@ -2720,6 +2724,9 @@ impl std::fmt::Display for SqlSurfaceError {
             SqlSurfaceError::InvalidGrantOperation { detail } => {
                 write!(f, "invalid grant operation: {detail}")
             }
+            SqlSurfaceError::UndefinedSetting => {
+                write!(f, "unrecognized configuration parameter")
+            }
             SqlSurfaceError::UndefinedType { name } => {
                 write!(f, "type does not exist: {name}")
             }
@@ -2804,6 +2811,9 @@ impl std::error::Error for SqlSurfaceError {}
 
 impl From<LexError> for SqlSurfaceError {
     fn from(e: LexError) -> Self {
+        if e.message == lexer::UNSUPPORTED_OPERATOR_SYNTAX {
+            return SqlSurfaceError::FeatureNotSupported { detail: e.message };
+        }
         SqlSurfaceError::unsupported(format!("{} (near byte {})", e.message, e.byte_offset))
     }
 }
@@ -11339,6 +11349,8 @@ impl<'a> Parser<'a> {
         };
         self.consume_expr_node()?;
         self.consume_expr_node()?;
+        // パターン側の後置 `COLLATE`（`Expr::Collate` で包む。解決は束縛段）。
+        let pattern = self.parse_collate_postfix(pattern)?;
         Ok(ExprLeaf::Plain(Expr::RegexMatch {
             negated,
             case_insensitive,
@@ -16411,6 +16423,10 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.advance();
+        let returning_idents_after = crate::sql::params::depth_zero_returning_idents(
+            self.tokens.get(self.pos..).unwrap_or(&[]),
+        )
+        .len();
         let mut items: Vec<DmlFromReturningItem> = Vec::new();
         loop {
             if items.len() >= MAX_DML_FROM_RETURNING_ITEMS {
@@ -16480,7 +16496,10 @@ impl<'a> Parser<'a> {
             }
             break;
         }
-        Ok(Some(DmlFromReturning { items }))
+        Ok(Some(DmlFromReturning {
+            items,
+            returning_idents_after,
+        }))
     }
 
     /// FROM／USING つき DML の `RETURNING` 項目が列参照 1 個（直後が `,`・`AS`・句境界）かを先読みだけで
@@ -16534,8 +16553,21 @@ impl<'a> Parser<'a> {
         &mut self,
     ) -> Result<crate::sql::dml_from_returning::DmlFromReturningItem, SqlSurfaceError> {
         use crate::sql::dml_from_returning::DmlFromReturningItem;
+        if matches!(
+            self.peek(),
+            Some(Token::QualifiedIdent { .. } | Token::Ident(_))
+        ) && matches!(
+            self.tokens.get(self.pos.saturating_add(1)),
+            Some(Token::DistanceOp(_))
+        ) {
+            return self.parse_dml_from_returning_distance_item();
+        }
         let prev = self.dml_from_set_refs.replace(Vec::new());
+        // bit 列の距離演算子は投影項目と同じく受理する（エラー時も元へ戻す）。
+        let prev_bit = self.bit_distance_expr_allowed;
+        self.bit_distance_expr_allowed = !self.in_check_body;
         let parsed = self.parse_projection_infix(0);
+        self.bit_distance_expr_allowed = prev_bit;
         let refs = std::mem::replace(&mut self.dml_from_set_refs, prev).unwrap_or_default();
         let expr = parsed?;
         let alias = if self.peek_ident_matches("AS") {
@@ -16566,7 +16598,48 @@ impl<'a> Parser<'a> {
         if let Some(err) = returning_item_rejection(&item) {
             return Err(err);
         }
-        Ok(DmlFromReturningItem::Expr { item, refs })
+        Ok(DmlFromReturningItem::Expr {
+            item,
+            refs,
+            placeholder: false,
+        })
+    }
+
+    /// `RETURNING` の距離項目 `<列> <距離演算子> <文字列リテラル> [AS <別名>]`。文法は
+    /// [`Self::parse_projection_distance_item`] と同じで、逆向き・入れ子・算術との合成は `42601`。
+    /// 呼び出し元が先頭 2 トークン（列・距離演算子）を確認済み。
+    fn parse_dml_from_returning_distance_item(
+        &mut self,
+    ) -> Result<crate::sql::dml_from_returning::DmlFromReturningItem, SqlSurfaceError> {
+        let colref = self.parse_join_colref_as(super::colref_sink::Role::Value)?;
+        let kind = match self.peek() {
+            Some(Token::DistanceOp(kind)) => *kind,
+            _ => return Err(SqlSurfaceError::unsupported("expected a distance operator")),
+        };
+        self.advance();
+        let literal = self.expect_string_literal()?;
+        self.consume_expr_node()?;
+        let prev = self.dml_from_set_refs.replace(Vec::new());
+        let placeholder = self.push_dml_from_set_ref(colref);
+        let refs = std::mem::replace(&mut self.dml_from_set_refs, prev).unwrap_or_default();
+        let alias = if self.peek_ident_matches("AS") {
+            self.advance();
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        Ok(crate::sql::dml_from_returning::DmlFromReturningItem::Expr {
+            item: SelectItem::Expr {
+                expr: Expr::VectorDistance {
+                    kind,
+                    lhs: Box::new(placeholder?),
+                    rhs: Box::new(Expr::String(literal)),
+                },
+                alias,
+            },
+            refs,
+            placeholder: false,
+        })
     }
 
     /// 文末専用句 `PARTITIONED [CHUNK <n>]`（Issue #1129・SQL-19）の構造パース。
@@ -18516,6 +18589,10 @@ impl<'a> Parser<'a> {
     /// （[`Token::QuotedCollationName`]）にし、この位置でだけ受理する（Issue #2190）。
     fn parse_collation_name(&mut self) -> Result<crate::collation::Collation, SqlSurfaceError> {
         let name = match self.advance() {
+            // 字句段が `pg_catalog.default`・`"default"` を正規化した形。許可リストは通さない。
+            Some(Token::QuotedCollationName(name)) if name == "default" => {
+                return Ok(crate::collation::Collation::Default)
+            }
             Some(Token::Ident(name) | Token::QuotedCollationName(name)) => name.clone(),
             other => {
                 return Err(SqlSurfaceError::unsupported(format!(
@@ -22444,9 +22521,17 @@ fn parse_index_column(p: &mut Parser<'_>) -> Result<IndexColumnElement, SqlSurfa
         }
         let name = p.expect_ident()?;
         let collation = parse_index_collation(p)?;
+        reject_default_index_collation(collation)?;
         return Ok((name, None, collation));
     };
     let collation = parse_index_collation(p)?;
+    reject_default_index_collation(collation)?;
+    if let Expr::Collate {
+        collation: inner, ..
+    } = &expr
+    {
+        reject_default_index_collation(Some(*inner))?;
+    }
     // 式が単なる列参照なら列要素へ正規化する（`((col))`・`((col COLLATE "C"))`）。
     match expr {
         Expr::Ident(name) => Ok((name, None, collation)),
@@ -22471,6 +22556,19 @@ fn parse_index_column(p: &mut Parser<'_>) -> Result<IndexColumnElement, SqlSurfa
         },
         other => Ok((String::new(), Some(other), collation)),
     }
+}
+
+/// 索引の要素への既定照合の指定を `0A000` にする。索引の「指定なし」は列の照合に従う意味で、
+/// ICU 照合の列では既定と異なるため、黙って落とせない。
+fn reject_default_index_collation(
+    collation: Option<crate::collation::Collation>,
+) -> Result<(), SqlSurfaceError> {
+    if collation == Some(crate::collation::Collation::Default) {
+        return Err(SqlSurfaceError::FeatureNotSupported {
+            detail: "COLLATE default is not supported on an index element".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// 列リスト要素の直後の任意の `COLLATE <name>`（[`parse_index_column`] の共通部）。

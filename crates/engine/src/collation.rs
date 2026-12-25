@@ -67,10 +67,15 @@ pub enum Collation {
     UndIcu,
     /// `ja-x-icu`（ICU の日本語ロケール照合・既定オプション。Issue #2190）。
     JaIcu,
+    /// 明示した `pg_catalog.default`（バイト列順）。「指定なし」とも `C` とも区別し、`C` との明示の
+    /// 食い違いを `42P21` にする。カタログには保存しない（列定義は「指定なし」へ正規化する）。
+    /// 定数 [`Collation::DEFAULT`]（値は [`Collation::C`]）とは別の値。
+    Default,
 }
 
 impl Collation {
-    /// 照合指定なし（`None`）が意味する既定照合（バイト列順）。
+    /// 照合指定なし（`None`）が意味する既定照合（バイト列順）。値は [`Collation::C`] で、
+    /// 明示指定の variant [`Collation::Default`] とは別の値。
     pub const DEFAULT: Collation = Collation::C;
 
     /// 実効照合を決める（明示 `COLLATE` → 列の照合 → [`Self::DEFAULT`]）。照合の導出と衝突
@@ -83,7 +88,7 @@ impl Collation {
     /// （索引の辞書・グルーピング用の索引走査）を使わず全走査へ縮退させること。
     pub fn is_byte_order(self) -> bool {
         match self {
-            Collation::C | Collation::Posix => true,
+            Collation::C | Collation::Posix | Collation::Default => true,
             Collation::UndIcu | Collation::JaIcu => false,
         }
     }
@@ -99,7 +104,7 @@ impl Collation {
     /// ICU の比較器（バイト列順の照合は `None`）。
     fn icu(self) -> Option<&'static IcuCollator> {
         match self {
-            Collation::C | Collation::Posix => None,
+            Collation::C | Collation::Posix | Collation::Default => None,
             Collation::UndIcu => UND_COLLATOR.as_ref(),
             Collation::JaIcu => JA_COLLATOR.as_ref(),
         }
@@ -198,6 +203,7 @@ impl Collation {
             Collation::Posix => "POSIX",
             Collation::UndIcu => "und-x-icu",
             Collation::JaIcu => "ja-x-icu",
+            Collation::Default => "default",
         }
     }
 
@@ -209,6 +215,8 @@ impl Collation {
             Collation::Posix => "posix",
             Collation::UndIcu => "und_x_icu",
             Collation::JaIcu => "ja_x_icu",
+            // DML の内容ハッシュだけが使う（カタログへは保存しない）。
+            Collation::Default => "default",
         }
     }
 
@@ -288,6 +296,17 @@ mod tests {
         ] {
             assert_eq!(Collation::resolve_name(bad), None, "{bad:?}");
         }
+    }
+
+    /// 明示の既定照合はバイト列順で、名前解決の許可リストにも永続トークンの復元にも現れない。
+    #[test]
+    fn default_collation_is_byte_order_and_never_restored() {
+        let d = Collation::Default;
+        assert!(d.is_byte_order());
+        assert!(d.same_order(Collation::C) && d.same_order(Collation::Posix));
+        assert_ne!(d, Collation::C);
+        assert_eq!(Collation::resolve_name(d.sql_name()), None);
+        assert_eq!(Collation::from_catalog_token(d.catalog_token()), None);
     }
 
     const ALL: [Collation; 4] = [

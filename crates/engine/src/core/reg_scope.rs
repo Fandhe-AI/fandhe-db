@@ -144,6 +144,7 @@ impl EngineCore {
         writer: Option<&redb::WriteTransaction>,
         reg_src: RegSrc<'_>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+        let _session_info = self.enter_session_info_scope(session, validated);
         if reg_blocked() || !crate::sql::const_select::uses_reg_types(validated) {
             return self.execute_const_select_src(ctx, session, validated, writer);
         }

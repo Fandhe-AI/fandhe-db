@@ -303,6 +303,9 @@ fn is_known_non_immutable_name(lower: &str) -> bool {
             | "current_user"
             | "session_user"
             | "current_setting"
+            | "current_database"
+            | "version"
+            | "set_config"
     ) || is_current_time_function_name(lower)
         || crate::sql::udf_call::ValueFunctionKind::from_keyword(lower).is_some()
 }

@@ -311,8 +311,14 @@ pub(super) fn strip_outer_parens((t, q): QTokens) -> QTokens {
 }
 
 fn sql_tokens(text: &str) -> Result<QTokens, SqlSurfaceError> {
-    let (t, q) = tokenize_with_params_quoted(text)
-        .map_err(|_| syn_err("invalid token in an embedded SQL fragment of the PL/pgSQL body"))?;
+    let (t, q) = tokenize_with_params_quoted(text).map_err(|e| {
+        // 受理しない `OPERATOR()` は他の入口と同じ `0A000` にする。
+        if e.message == crate::sql::lexer::UNSUPPORTED_OPERATOR_SYNTAX {
+            SqlSurfaceError::from(e)
+        } else {
+            syn_err("invalid token in an embedded SQL fragment of the PL/pgSQL body")
+        }
+    })?;
     if t.is_empty() {
         return Err(syn_err("empty SQL fragment in PL/pgSQL body"));
     }

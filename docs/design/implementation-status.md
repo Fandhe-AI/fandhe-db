@@ -4341,10 +4341,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4362: `MERGE ... RETURNING` の source 参照と結合 DML の `RETURNING` の残形
 
 - 変更: `sql/dml_from_returning.rs`（MERGE の source 参照・source の疑似列 `id` を受理。`id` は検査つき変換）・`sql/join/merge_plan.rs`（式の入力を走査列へ積む）
-- 拒否のまま: 写像できない型（`0A000`、`tracked: #4588`）・スカラー副問い合わせ（`42601`、設計上の対象外）
+- 拒否のまま: 写像できない型（`0A000`。VECTOR 系・BIT は後に Issue #4588 で受理）・スカラー副問い合わせ（`42601`、設計上の対象外）
 - PG17 照合: `docs/design/sql-returning.md` の Issue #4362 節
 - テスト: `sql79_merge_returning.rs`・`sql53_dml_from_using_returning_expr.rs`・`wire_sql79_merge_returning.rs`
-- 対象外: 写像できない型の受理（受け皿 #4588）
+- 対象外: 写像できない型の受理（Issue #4588 の節を参照）
 - 依存・`unsafe`・CI の変更: なし
 
 ## Issue #4363: SELECT の採番と ORDER BY・LIMIT・OFFSET、PL/pgSQL の整数変数の setval（SQL-40・SQL-80・TABLE-24 のポインタ。親 #3534）
@@ -4686,3 +4686,29 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - WITH 主クエリとその JOIN: 評価後射影形の層に重複排除（`BufferedRows::distinct_on`）を追加した。依存・`unsafe`・公開 API の変更なし。記録先は `select-distinct-on.md` §9。
 - テスト: `sql_t01_39/sql25_distinct_on_contexts.rs`・`wire_sql/wire_sql25_distinct.rs`・`sql::allowlist` の単体テスト。照合は `scripts/pg17_compare/distinct_on/with_main.scn`。
 - 対象外（受け皿 #3534）: JOIN の式キー・JOIN と CTE 本文／派生表／集合演算の枝の `GROUP BY` 併用・`ROLLUP` 系との併用・FROM なしの `ORDER BY` と式キー・集合演算の定数枝の式キーと集計項目。
+
+## Issue #4527（OPERATOR(pg_catalog.~) と COLLATE pg_catalog.default。SQL-55・TABLE-28 のポインタ。親 #3562）
+
+- `OPERATOR(pg_catalog.<~|~*|!~|!~*>)` を素の演算子として受理し、一覧外と他の修飾は固定文言の `0A000`。
+- `COLLATE pg_catalog.default`／`"default"` を受理する。列定義は照合指定なしとして保存し、索引の要素は `0A000`。
+- `Collation::Default` を追加（BREAKING CHANGE）。依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 詳細と PostgreSQL 17 の実測: `regex-matcher.md`・`icu-collator-adoption.md`。
+- テスト: `sql55_operator_syntax.rs`・`sql_collate_ddl.rs`・`sql_collate_index.rs`・`wire_sql55_operator_syntax.rs`・字句の単体テスト。
+
+## Issue #4588: 結合 DML の RETURNING の式で VECTOR 系・BIT の source 列を参照する（SQL-53・SQL-79・SQL-21・RLS-10 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: engine の `sql/dml_from_returning.rs`・`sql/returning.rs`・`sql/allowlist.rs`・`sql/params.rs`・`sql/int8vec_knn.rs`・`core.rs`。
+- **挙動の変更**: `0A000` だった source の参照と、結合 DML の `RETURNING` の距離演算子項目（従来 `42601`）を受理する。
+- テスト: `sql_t40_up/sql4588_returning_source_vector_bit.rs`・`wire_sql/wire_sql53_dml_from_using_returning_expr.rs`。
+- 対象外: SPARSEVEC の式と `bit_length` などの BIT の関数・`||`（理由は `sql-returning.md`「Issue #4588」）。
+- 記録先: `sql-returning.md`「Issue #4588」。
+
+## Issue #4528: `version()`・`current_database()`・`current_setting()`・`set_config()`（SQL-43・TABLE-6 ポインタ。親 #3562）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: engine の `sql/session_settings.rs`（新設）・`sql/mode.rs`・`sql/const_select.rs`・`sql/udf_call.rs`・`sql/params.rs`・`core.rs` ほか、wire-server の `handshake.rs`。
+- **挙動の変更**: 4 名を予約名にした。`set_config` の `TimeZone` の専用形は `42601` ではなく実行する。`database` の重複指定を拒否する。
+- テスト: `sql_t40_up/sql4528_session_info_fns.rs`・`wire_sql/wire_session_info_fns.rs`。PG17 照合: `scripts/pg17_compare/session_info_fns/`。
+- 対象外: 一般の GUC と変更可能なキーの追加（#4529）、FROM のある文での使用と `pg_database`（#3346）。
+- 記録先: `system-catalog-tenant-boundary.md`「P4 の実装（#4528）」。

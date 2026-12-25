@@ -201,6 +201,8 @@ impl RoutineInvoker for RoutineCallHost<'_, '_> {
         args: Vec<PlScalar>,
     ) -> Result<PlScalar, SqlSurfaceError> {
         let (may_write, _guard) = enter_routine_call(def);
+        // 外側の文の接続情報を本体の中の文へ漏らさない。
+        let _mask = crate::sql::session_settings::SessionInfoScope::mask();
         self.core
             .run_routine_active(self.ctx, self.session, self.txn, def, args, may_write)
     }
@@ -333,6 +335,7 @@ impl EngineCore {
         let udfs = session.udfs().clone();
         let writer = EngineCore::schema_added_writer(txn)?;
         let _schema_fn = self.enter_schema_fn_scope(ctx, session, validated, writer)?;
+        let _session_info = self.enter_session_info_scope(session, validated);
         let mut host = RoutineCallHost {
             core: self,
             ctx,
