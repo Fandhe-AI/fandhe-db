@@ -91,7 +91,8 @@ fn seed(label: &str, body: Option<&str>) -> (std::path::PathBuf, CleanupGuard) {
             .expect("views")
             .insert("v", encoded.as_slice())
             .expect("overwrite");
-        crate::recovery::commit_boundary::commit(write_txn).expect("commit");
+        // 試験用の差し替えなので世代を進めない commit を使う。
+        write_txn.commit_raw_for_test().expect("commit");
     }
     (path, guard)
 }
