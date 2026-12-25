@@ -335,7 +335,7 @@ impl EngineCore {
         let udfs = session.udfs().clone();
         let writer = EngineCore::schema_added_writer(txn)?;
         let _schema_fn = self.enter_schema_fn_scope(ctx, session, validated, writer)?;
-        let _session_info = self.enter_session_info_scope(session, validated);
+        let _session_info = self.enter_session_info_scope(session, validated, txn.access_mode());
         let mut host = RoutineCallHost {
             core: self,
             ctx,

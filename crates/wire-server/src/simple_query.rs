@@ -755,7 +755,7 @@ fn run_statement_as<'e, S: WireStream>(
     let _deadline = install_statement_deadline(session);
     // PL/pgSQL の `RAISE NOTICE` 等の通知を、この 1 文の実行区間だけ溜める（Issue #2227・SQL-70）。
     // 区間は実行の外側（緊急応答の登録区間の外）に張り、応答の最初のフレームより前に書き出す。
-    let notices = engine::notice::StatementNotices::enter();
+    let notices = engine::notice::StatementNotices::enter_with(session.client_min_messages());
     // 古い記録を捨ててから実行し、この文が動かした個体を取る（応答を届けられないときに id で閉じる）。
     let _ = txn.take_cursor_motion();
     let outcome = match role {
@@ -969,6 +969,10 @@ pub(crate) fn map_outcome(outcome: SqlOutcome) -> OutcomeResponse {
         },
         // SQL-73・Issue #2033: `hnsw.iterative_scan`／`hnsw.max_scan_tuples` も `SET`／`RESET` タグ。
         SqlOutcome::SetHnswScanSetting { reset } => OutcomeResponse::Command {
+            tag: if reset { "RESET" } else { "SET" }.to_string(),
+        },
+        // Issue #4529: 汎用の `SET`／`RESET`。
+        SqlOutcome::SetSetting { reset } => OutcomeResponse::Command {
             tag: if reset { "RESET" } else { "SET" }.to_string(),
         },
         SqlOutcome::Show(result) => OutcomeResponse::Rows {
