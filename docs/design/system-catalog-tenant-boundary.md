@@ -300,9 +300,9 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 
 `current_schema()`・`current_schemas()` を、利用者の表を読む `SELECT` で受理した（TABLE-27 ポインタ）。
 
-- 受理する形: 単一表の走査と検索・集計・JOIN・集合演算・CTE とビュー読みの `SELECT`（autocommit・明示 Tx・一時表・セッションを持たない入口・ルーチン本体の文・データ変更 CTE の主クエリ）と、その Describe
-- JOIN の条件（`ON`・`WHERE`）は専用の葉で、`<列> {= < <= > >=} current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))` だけを受理する。`ALL` は空配列で NULL でも真になり、外部結合の簡約の前提（葉は NULL で偽）を壊すため受理しない
-- 開く位置は最上位の読み取り文の入口だけ（`core/schema_fn_scope.rs`）。共有の実行本体では開かないため、書き込み・定義・`EXPLAIN`・行ロック句・再帰 CTE・`FROM` の関数呼び出し・`COPY` は閉じたまま（固定文言の `0A000` か既存の SQLSTATE）
+- 受理する形: 単一表の走査と検索・集計・JOIN・集合演算・CTE とビュー読みの `SELECT` の外側の条件・射影（CTE の本体と派生表の中は含まない。autocommit・明示 Tx・一時表・セッションを持たない入口・ルーチン本体の文・データ変更 CTE の主クエリ）と、その Describe
+- JOIN の条件（`ON`・`WHERE`）は専用の葉で、`<列> {= < <= > >=} current_schema()`／`(current_schemas(b))[n]`／`ANY|SOME (current_schemas(b))` だけを受理する。添字の `n` は数値リテラルに限る（葉は左辺の表へ押し下げるため、列名を含む式を通すと別の表の列や曖昧な列を黙って解決する）。`ALL` は空配列で NULL でも真になり、外部結合の簡約の前提（葉は NULL で偽）を壊すため受理しない
+- 開く位置は最上位の読み取り文の入口だけ（`core/schema_fn_scope.rs`）。共有の実行本体では開かないため、書き込み・定義・`EXPLAIN`・行ロック句・再帰 CTE・`FROM` の関数呼び出し・`COPY`・`DECLARE ... CURSOR` は閉じたまま（固定文言の `0A000` か既存の SQLSTATE）
 - ビュー・matview の本文は参照時の `SELECT` の中で束縛されるため、本文のトークンに 2 関数の呼び出しがあれば定義の形によらず `0A000` にする
 - 値の解決: 束縛が 2 関数に当たった文だけが `search_path` を解決し、同じ文を 1 回だけやり直す（使わない文には照会が増えない）。`USING PLAN` は LLM 呼び出しを二重にしないため先に解決する。2 関数を使う文は、束縛より前に評価する部分クエリを 2 回評価しうる
 - 自動コミットで認可の判定用に固定したスナップショットは、やり直しの区間だけ取り出さずに共有し（`RetainPinScope`）、2 回目も同じ時点を読む
@@ -316,6 +316,9 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | FROM のある文の裸の `current_schema` | 値関数 | `42703` |
 | JOIN の条件の `ALL`・逆順、JOIN の選択リストの式 | 受理 | `42601` |
 | ビュー・CTAS・`INSERT ... SELECT`・`EXPLAIN` での使用 | 受理 | `0A000` |
+| `DECLARE ... CURSOR` の問い合わせでの使用 | 受理 | `0A000` |
+| CTE の本体・派生表の中での使用 | 受理 | `42601` |
+| JOIN の条件の添字が数値リテラル以外（定数式・キャスト・列参照） | 受理（曖昧な列名は `42702`） | `42601` |
 | カタログの relation との結合 | 受理 | `0A000` |
 | データ変更 CTE の FROM の無い主クエリ | 受理 | `42601` |
 

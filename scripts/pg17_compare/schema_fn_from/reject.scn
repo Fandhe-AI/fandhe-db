@@ -13,3 +13,11 @@ Q CREATE TABLE c4530 AS SELECT current_schema() AS s FROM r4530
 Q INSERT INTO r4530 (id, ns) SELECT id + 10, current_schema() FROM r4530
 Q EXPLAIN SELECT id FROM r4530 WHERE ns = current_schema()
 Q SELECT * FROM pg_catalog.pg_namespace WHERE nspname = ANY (current_schemas(false))
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = (current_schemas(false))[id]
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = (current_schemas(false))[b.id]
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = (current_schemas(false))[1 + 0]
+Q WITH c AS (SELECT id FROM r4530 WHERE ns = current_schema()) SELECT id FROM c
+Q SELECT s FROM (SELECT current_schema() AS s FROM r4530) x
+Q BEGIN
+Q DECLARE cu4530 CURSOR FOR SELECT current_schema() FROM r4530
+Q ROLLBACK
