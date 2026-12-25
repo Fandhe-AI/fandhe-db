@@ -472,9 +472,7 @@ fn validate_with_clause(
         ));
     }
     // `DISTINCT ON` の主クエリは構文だけを読む（受理の可否は `WITH` 主クエリの解析が決める）。
-    if super::distinct::is_distinct_on_head(&main_tokens, 1)
-        && !super::allowlist::looks_like_join(&main_tokens)
-    {
+    if super::distinct::is_distinct_on_head(&main_tokens, 1) {
         super::allowlist::check_distinct_on_syntax(&main_tokens, limits)?;
         validate_nested_subqueries(&main_tokens, 0, limits)?;
     } else {

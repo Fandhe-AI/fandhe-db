@@ -30162,11 +30162,20 @@ fn parse_distinct_on_main(
 }
 
 /// `DISTINCT ON` の SELECT の構文だけを検証する（`WITH RECURSIVE` の主クエリの構造検証用）。
+/// 受理の可否はここで決めず、後段が主クエリを実際の許可フラグで解析し直す。
 pub(super) fn check_distinct_on_syntax(
     tokens: &[Token],
     limits: crate::nesting_limits::NestingLimits,
 ) -> Result<(), SqlSurfaceError> {
-    parse_distinct_on_shape(tokens, None, false, limits).map(|_| ())
+    if looks_like_join(tokens) {
+        return parse_join_syntax(tokens, true).map(|_| ());
+    }
+    let normalized = super::qualified_column::normalize_single_table_qualifiers(tokens)?;
+    if has_top_level_group_by(&normalized) {
+        parse_distinct_on_group_by(&normalized, None, false, true, limits).map(|_| ())
+    } else {
+        parse_distinct_on_shape(&normalized, None, false, limits).map(|_| ())
+    }
 }
 
 /// 不一致の主クエリは組み立てない（`WITH` 主クエリを消費する全経路が FROM の解決後に呼ぶ）。
@@ -32119,6 +32128,13 @@ fn recursive_cte_statement(
     }
 
     // 主クエリ: CTE 全体の結果集合だけを読む形に限る。
+    if super::distinct::is_distinct_on_head(&clause.main_tokens, 1)
+        && looks_like_join(&clause.main_tokens)
+    {
+        return Err(distinct_on_not_here(
+            "SELECT DISTINCT ON is not supported with a join over a recursive query",
+        ));
+    }
     let (main, main_table_name) = parse_with_main(
         &clause.main_tokens,
         limits,
@@ -32715,11 +32731,6 @@ fn validate_distinct_on_select(
         let shape =
             parse_distinct_on_group_by(tokens, subquery_ctx, allow_expr_items, allow_exec, limits)?;
         let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
-        if !allow_exec {
-            return Err(distinct_on_not_here(
-                "SELECT DISTINCT ON is only supported as a top-level SELECT statement",
-            ));
-        }
         if matches!(resolved, super::view::Resolved::Buffered { .. }) {
             return Err(distinct_on_not_here(
                 "SELECT DISTINCT ON is not supported over a view with an aggregate/LIMIT body",
