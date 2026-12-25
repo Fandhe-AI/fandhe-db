@@ -323,6 +323,60 @@ fn cte_body_distinct_on_matches_oracle() {
     });
 }
 
+/// WITH 主クエリ: インライン・明示 MATERIALIZED・tail（具体化強制）・再帰・派生表の外側・JOIN。
+#[test]
+fn with_main_distinct_on_matches_oracle() {
+    let (core, _g) = build("sql25-don-ctx-with-main", &ROWS, None);
+    each_viewer(|tenant, ap, ctx| {
+        let asc = oracle(&visible(&ROWS, tenant, ap));
+        let desc = oracle_id_desc(&visible(&ROWS, tenant, ap));
+        let label = format!("{tenant} {ap}");
+        let body = "SELECT grp, id, owner FROM dv";
+        let tail = "SELECT grp, id, owner FROM dv ORDER BY id";
+        for (order, want) in [("grp, id, owner", &asc), ("grp, id DESC, owner", &desc)] {
+            let main = format!("SELECT DISTINCT ON (grp) grp, id, owner FROM c ORDER BY {order}");
+            for with in [
+                format!("WITH c AS ({body})"),
+                format!("WITH c AS MATERIALIZED ({body})"),
+                format!("WITH c AS ({tail})"),
+                format!("WITH p AS ({body}), c AS (SELECT * FROM p)"),
+            ] {
+                let sql = format!("{with} {main}");
+                assert_eq!(&run(&core, ctx, &sql), want, "{label} {sql}");
+            }
+            let sql =
+                format!("SELECT DISTINCT ON (grp) grp, id, owner FROM ({body}) c ORDER BY {order}");
+            assert_eq!(&run(&core, ctx, &sql), want, "{label} {sql}");
+        }
+        // 再帰 CTE の結果への主クエリ。可視行すべてをアンカー項で取り込むので期待値は同じ。
+        let sql = "WITH RECURSIVE r AS (SELECT grp, id, owner FROM dv UNION ALL \
+                   SELECT grp, id, owner FROM r WHERE id < 0) \
+                   SELECT DISTINCT ON (grp) grp, id, owner FROM r ORDER BY grp, id, owner";
+        assert_eq!(run(&core, ctx, sql), asc, "{label} {sql}");
+        // 序数キーは具体化経路でも同じ結果。LIMIT/OFFSET は重複排除の後。
+        for l in 1..=asc.len() + 1 {
+            for o in 0..=asc.len() {
+                let want: Vec<Rep> = asc.iter().skip(o).take(l).cloned().collect();
+                for with in [body, tail] {
+                    let sql = format!(
+                        "WITH c AS ({with}) SELECT DISTINCT ON (1) grp, id, owner FROM c \
+                         ORDER BY 1, 2, 3 LIMIT {l} OFFSET {o}"
+                    );
+                    assert_eq!(run(&core, ctx, &sql), want, "{label} {sql}");
+                }
+            }
+        }
+        // WITH 主クエリの JOIN。
+        let inner = oracle(&inner_joined(&ROWS, tenant, ap));
+        let sql = format!(
+            "WITH c AS ({body}) SELECT DISTINCT ON (c.grp) c.grp, c.id, c.owner \
+             FROM c JOIN dw ON c.id = dw.id ORDER BY c.grp, c.id, c.owner"
+        );
+        // `dw` の id は複数テナントで重複するため、結合後の行は増えるが代表は変わらない。
+        assert_eq!(run(&core, ctx, &sql), inner, "{label} {sql}");
+    });
+}
+
 /// 派生表: 単独・JOIN の入力。LATERAL（左側を参照する形）は未対応のまま fail-closed。
 // LATERAL 内側の DISTINCT ON の受理は #4586 の範囲
 // tracked: #4586
@@ -647,8 +701,10 @@ fn error_contract_is_identical_for_all_tenants() {
         // 未知列（42703）。
         (format!("SELECT DISTINCT ON (a.nope) a.grp, a.id, a.owner {J_BASE}"), "42703"),
         ("SELECT DISTINCT ON (nope) 1".into(), "42703"),
-        // 受け皿 #4586 のまま拒否する形。
-        ("WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c".into(), "0A000"),
+        // WITH 主クエリ・その JOIN の先頭一致・併用不可。
+        ("WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c ORDER BY id".into(), "42P10"),
+        ("WITH c AS (SELECT id FROM dv) SELECT DISTINCT ON (a.grp) a.grp, a.id FROM dv a JOIN c ON a.id = c.id ORDER BY a.id".into(), "42P10"),
+        ("WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, COUNT(*) FROM c GROUP BY grp".into(), "0A000"),
         // 式の ON キー（JOIN）。
         (format!("SELECT DISTINCT ON (a.id + 1) a.grp, a.id, a.owner {J_BASE}"), "0A000"),
     ];
@@ -999,6 +1055,9 @@ fn other_entries_stay_rejected() {
         format!("{C_NONE} UNION ALL SELECT grp, id, owner FROM dv"),
         format!("SELECT DISTINCT ON (a.grp) a.grp, a.id, a.owner {J_BASE} ORDER BY a.grp"),
         "SELECT DISTINCT ON (1) 1, 'a'".to_string(),
+        "WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c".to_string(),
+        "WITH c AS (SELECT id FROM dv) SELECT DISTINCT ON (a.grp) a.grp, a.id FROM dv a JOIN c ON a.id = c.id"
+            .to_string(),
     ];
     for f in &forms {
         for tmpl in [

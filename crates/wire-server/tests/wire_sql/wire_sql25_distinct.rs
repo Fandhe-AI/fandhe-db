@@ -505,3 +505,47 @@ fn distinct_on_without_order_by_is_deterministic_over_simple_and_extended() {
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     read_ready_for_query(&mut stream);
 }
+
+/// Issue #4586: `WITH` 主クエリとその JOIN の `SELECT DISTINCT ON` は、簡易・拡張クエリの両方で
+/// 各 ON キーの先頭行を返し、先頭一致違反は 42P10。
+#[test]
+fn distinct_on_with_main_over_simple_and_extended() {
+    let (core, _guard) = new_core_aggregate_docs();
+    let (mut stream, _users_path) = spawn_with_alice(core);
+
+    for sql in [
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) lang, id FROM c ORDER BY lang, id DESC",
+        "WITH c AS (SELECT id FROM docs) SELECT DISTINCT ON (d.lang) d.lang, d.id FROM docs d JOIN c ON d.id = c.id ORDER BY d.lang, d.id DESC",
+    ] {
+        send_simple_query(&mut stream, sql);
+        assert_eq!(read_row_description(&mut stream), vec!["lang", "id"]);
+        for (lang, id) in [("en", "2"), ("ja", "3"), ("xx", "11")] {
+            let row = read_data_row(&mut stream);
+            assert_eq!(row[0].as_deref(), Some(lang), "{sql}");
+            assert_eq!(row[1].as_deref(), Some(id), "{sql}");
+        }
+        assert_eq!(read_command_complete(&mut stream), "SELECT 3");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
+        send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+        send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+        send_length_prefixed_message(&mut stream, b'S', &[]);
+        let mut kinds = Vec::new();
+        loop {
+            let (kind, body) = read_message(&mut stream);
+            kinds.push(kind);
+            if kind == b'Z' {
+                assert_eq!(body, b"I");
+                break;
+            }
+        }
+        assert_eq!(kinds, vec![b'1', b'2', b'D', b'D', b'D', b'C', b'Z'], "{sql}");
+    }
+
+    let sql =
+        "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) lang FROM c ORDER BY id";
+    send_simple_query(&mut stream, sql);
+    expect_error_response_with_sqlstate(&mut stream, "42P10");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+}

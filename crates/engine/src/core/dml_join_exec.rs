@@ -110,6 +110,7 @@ impl EngineCore {
                         limit_explicit: false,
                         limit_implicit: false,
                         offset: 0,
+                        distinct_on: None,
                     },
                 )),
                 column_aliases: Vec::new(),

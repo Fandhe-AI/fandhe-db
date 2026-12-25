@@ -4678,3 +4678,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: 内部の commit は確認待ちの対象外。確認が取れないときは Tx を失敗にしてから応答する。
 - テスト: `wire_proto/wire16_sync_unconfirmed_state.rs` と単体テスト。
 - 記録先: `wire-multi-statement.md`「実装記録（#4570）」。
+
+## Issue #4586: DISTINCT ON の残る文脈を受理する（SQL-25 のポインタ。親 #3534）
+
+- WITH 主クエリとその JOIN: 評価後射影形の層に重複排除（`BufferedRows::distinct_on`）を追加した。依存・`unsafe`・公開 API の変更なし。記録先は `select-distinct-on.md` §9。
+- テスト: `sql_t01_39/sql25_distinct_on_contexts.rs`・`wire_sql/wire_sql25_distinct.rs`・`sql::allowlist` の単体テスト。照合は `scripts/pg17_compare/distinct_on/with_main.scn`。

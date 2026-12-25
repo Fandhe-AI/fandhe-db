@@ -1111,6 +1111,7 @@ fn build_statement(
     ctes: &[CteDef],
     lookup: &impl TableLookup,
     limits: NestingLimits,
+    allow_distinct_on: bool,
 ) -> Result<Statement, SqlSurfaceError> {
     let DerivedFromClause {
         tables,
@@ -1121,12 +1122,12 @@ fn build_statement(
     scope.extend(scope_defs);
     let single = matches!(tables.as_slice(), [t] if t.position == DerivedPosition::From);
     let statement = if single && !looks_like_join(&outer_tokens) {
-        single_relation_main_over_ctes(&scope, &outer_tokens, lookup, limits)
+        single_relation_main_over_ctes(&scope, &outer_tokens, lookup, limits, allow_distinct_on)
     } else if tables.iter().any(|t| t.alias.is_none()) {
         // 別名なしの派生表は公開名が内部名になるため、複数リレーションの FROM では受け付けない。
         Err(alias_required_in_join())
     } else {
-        validate_with_join_main(&outer_tokens, &scope, lookup, limits)
+        validate_with_join_main(&outer_tokens, &scope, lookup, limits, allow_distinct_on)
     }?;
     // 実行できない LATERAL は、外側の文の構文・束縛まで通したあと固定 `0A000` で止める（書き込みなし）。
     if let Some(err) = lateral_not_executable(&tables) {
@@ -1220,6 +1221,7 @@ pub(crate) fn gate(
     tokens: &[Token],
     lookup: &impl TableLookup,
     limits: NestingLimits,
+    allow_distinct_on: bool,
 ) -> Result<Option<Statement>, SqlSurfaceError> {
     if !matches!(tokens.first(), Some(Token::Keyword(Keyword::Select))) {
         return Ok(None);
@@ -1237,7 +1239,7 @@ pub(crate) fn gate(
         limits,
         LateralBindMode::Resolve,
     )?;
-    build_statement(clause, &[], lookup, limits).map(Some)
+    build_statement(clause, &[], lookup, limits, allow_distinct_on).map(Some)
 }
 
 /// [`gate`] と同じ解決に加え、最上位の LATERAL 本文の非修飾の外側参照を修飾形へ置き換えた
@@ -1291,7 +1293,7 @@ pub(crate) fn gate_dependencies_only(
         limits,
         LateralBindMode::DependenciesOnly,
     )?;
-    build_statement(clause, &[], &lookup, limits).map(Some)
+    build_statement(clause, &[], &lookup, limits, false).map(Some)
 }
 
 /// [`gate`] の非再帰 `WITH` 版。呼び出し元は `allowlist::validate_with_statement`（セッション最上位の
@@ -1322,7 +1324,7 @@ pub(crate) fn gate_with(
         limits,
         LateralBindMode::Resolve,
     )?;
-    build_statement(clause, &ctes, lookup, limits).map(Some)
+    build_statement(clause, &ctes, lookup, limits, true).map(Some)
 }
 
 #[cfg(test)]

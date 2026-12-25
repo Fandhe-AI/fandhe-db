@@ -1,0 +1,21 @@
+# WITH 主クエリとその JOIN の DISTINCT ON（Issue #4586）。代表は ORDER BY で一意に決まる形だけ。
+Q CREATE TABLE dv (id int PRIMARY KEY, grp text, owner text)
+Q CREATE TABLE dw (id int PRIMARY KEY, grp text, tag text)
+Q INSERT INTO dv VALUES (1, 'k', 'a'), (2, 'k', 'b'), (3, 'm', 'a'), (4, 'm', 'b'), (5, NULL, 'a'), (6, NULL, 'b'), (7, 'q', 'c')
+Q INSERT INTO dw VALUES (1, 'k', 'x'), (2, 'k', 'y'), (4, 'm', 'z'), (5, NULL, 'w'), (7, 'q', 'v')
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c ORDER BY grp, id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c ORDER BY grp DESC, id DESC LIMIT 2 OFFSET 1
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (1) grp, id FROM c ORDER BY 1, 2
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c ORDER BY id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (nope) grp FROM c
+Q WITH c AS MATERIALIZED (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM c ORDER BY grp, id
+Q WITH c AS (SELECT grp, id FROM dv ORDER BY id LIMIT 5) SELECT DISTINCT ON (grp) grp, id FROM c ORDER BY grp, id DESC
+Q WITH c AS (SELECT grp, id FROM dv ORDER BY id LIMIT 6) SELECT DISTINCT ON (1) grp, id FROM c ORDER BY 1, 2 DESC
+Q WITH c AS (SELECT grp, id FROM dv), d AS (SELECT grp, id FROM c) SELECT DISTINCT ON (grp) grp, id FROM d ORDER BY grp, id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (grp) grp, id FROM dv ORDER BY grp, id DESC
+Q WITH RECURSIVE r AS (SELECT grp, id FROM dv UNION ALL SELECT grp, id FROM r WHERE id < 0) SELECT DISTINCT ON (grp) grp, id FROM r ORDER BY grp, id DESC
+Q SELECT DISTINCT ON (grp) grp, id FROM (SELECT grp, id FROM dv) s ORDER BY grp, id DESC
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (c.grp) c.grp, c.id, dw.tag FROM c JOIN dw ON c.id = dw.id ORDER BY c.grp, c.id
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (c.grp) c.grp, c.id, dw.tag FROM c LEFT JOIN dw ON c.id = dw.id ORDER BY c.grp, c.id DESC
+Q SELECT DISTINCT ON (s.grp) s.grp, s.id, dw.tag FROM (SELECT grp, id FROM dv) s JOIN dw ON s.id = dw.id ORDER BY s.grp, s.id DESC
+Q WITH c AS (SELECT grp, id FROM dv) SELECT DISTINCT ON (c.grp) c.grp, c.id FROM c JOIN dw ON c.id = dw.id ORDER BY c.id
