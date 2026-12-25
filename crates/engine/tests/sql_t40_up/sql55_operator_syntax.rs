@@ -243,6 +243,13 @@ fn unsupported_operator_forms_use_fixed_message() {
     );
     assert_eq!(body.0, "0A000");
     assert!(messages.contains(&body.1), "{body:?}");
+    // PL/pgSQL の動的 `EXECUTE` 文字列も同じ応答。
+    let dynamic = error(
+        &core,
+        &format!("DO $$ BEGIN EXECUTE 'DELETE FROM t WHERE {predicate} ''a'''; END $$"),
+    );
+    assert_eq!(dynamic.0, "0A000", "{dynamic:?}");
+    assert!(messages.contains(&dynamic.1), "{dynamic:?}");
 }
 
 /// 受理しない修飾の応答は、同名の SCHEMA が在るかに依らない（存在の手がかりにしない）。
