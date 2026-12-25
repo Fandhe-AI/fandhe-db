@@ -196,6 +196,16 @@ fn extended_query_accepts_pattern_parameter_with_collate() {
     assert_eq!(run(literal, &[]).1, vec![1]);
 }
 
+/// `pg_catalog.` 修飾の関数名と同じ文に置いても、素の形と同じ行になる。
+#[test]
+fn operator_syntax_coexists_with_qualified_builtin_names() {
+    let (core, _g) = setup("sql4527-qualified");
+    let qualified = "pg_catalog.lower(s) OPERATOR(pg_catalog.~) '^abc$' \
+                     COLLATE pg_catalog.default";
+    assert_eq!(ids(&core, qualified), vec![1, 2]);
+    assert_eq!(ids(&core, qualified), ids(&core, "lower(s) ~ '^abc$'"));
+}
+
 /// 受理しない形は固定文言の `0A000` で、入力値を含まない。
 // intentional: docs/design/regex-matcher.md
 #[test]
