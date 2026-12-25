@@ -32701,8 +32701,8 @@ fn select_range_contains_aggregate_call(tokens: &[Token], start: usize, item_onl
 /// 単一表または畳み込み可能ビューへの `SELECT DISTINCT ON (...) <投影> FROM <表> [WHERE] [ORDER BY]
 /// [LIMIT/OFFSET]`。サブクエリの内側・ビュー本文・CTAS・カーソル・EXPLAIN・INSERT…SELECT 等の
 /// 他の入口、評価後射影形ビュー、`WITH TIES`、式内のスカラーサブクエリは、実行段へ重複排除を運べない
-/// ため `0A000`（fail-closed。黙って重複排除を落とさない）。集計・`GROUP BY`・`HAVING`・ウィンドウとの
-/// 併用、距離順位付け形、`USING PLAN` も `0A000`。
+/// ため `0A000`（fail-closed。黙って重複排除を落とさない）。`GROUP BY` の無い集計・ウィンドウとの併用、
+/// 距離順位付け形、`USING PLAN` も `0A000`。`GROUP BY` を持つ文は [`parse_distinct_on_group_by`] へ分ける。
 fn validate_distinct_on_select(
     tokens: &[Token],
     lookup: &impl TableLookup,
@@ -44411,8 +44411,8 @@ mod tests {
     }
 
     /// 受理していない文脈（FROM なしの `ORDER BY`・式キー）の DISTINCT ON は拒否のまま（fail-closed）。
-    // これらの文脈での受理は #4586 の範囲
-    // tracked: #4586
+    // これらの文脈での受理は #3534 の範囲
+    // tracked: #3534
     #[test]
     fn distinct_on_remaining_contexts_stay_rejected() {
         let lookup = catalog_with(&["documents", "other"]);
@@ -44425,6 +44425,7 @@ mod tests {
     }
 
     /// `WITH` 主クエリとその JOIN の DISTINCT ON はセッション最上位だけが受理する。
+    // intentional: docs/design/select-distinct-on.md
     #[test]
     fn distinct_on_with_main_is_accepted_only_at_the_session_top_level() {
         let lookup = catalog_with(&["documents", "other"]);
@@ -44445,7 +44446,7 @@ mod tests {
     }
 
     /// 集合演算の定数枝と FROM なしの集計項目・`HAVING` の DISTINCT ON（最大 1 行で恒等）。
-    // tracked: #4586
+    // tracked: #3534
     #[test]
     fn distinct_on_const_branch_and_from_less_aggregates_are_accepted() {
         let lookup = catalog_with(&["documents", "other"]);

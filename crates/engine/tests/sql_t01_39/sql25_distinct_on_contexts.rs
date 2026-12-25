@@ -589,7 +589,7 @@ fn join_distinct_on_is_deterministic_without_full_order() {
 }
 
 /// FROM なしの文: 0 行か 1 行で、重複排除は恒等。
-// tracked: #4586
+// tracked: #3534
 #[test]
 fn from_less_distinct_on_returns_the_single_row() {
     let (core, _g) = build("sql25-don-ctx-fromless", &ROWS, None);
@@ -666,7 +666,7 @@ fn from_less_distinct_on_returns_the_single_row() {
         rows("SELECT DISTINCT ON (n) count(*) AS n, count(*) AS n"),
         1
     );
-    // 定数枝の式キーは 0A000、集計項目は 42601（PG17 は受理する差。#4586）。
+    // 定数枝の式キーは 0A000、集計項目は 42601（PG17 は受理する差。#3534）。
     for (sql, code) in [
         (
             "SELECT DISTINCT ON (1 + 1) 'z' UNION SELECT grp FROM dv",
@@ -682,8 +682,8 @@ fn from_less_distinct_on_returns_the_single_row() {
 }
 
 /// 不一致・個数超過・併用・未知列の SQLSTATE は全テナントで同一（文言も同一）で、値・テナントを含まない。
-// WITH 主クエリ・JOIN の式の ON キーの受理は #4586 の範囲
-// tracked: #4586
+// JOIN の式の ON キーの受理は #3534 の範囲
+// tracked: #3534
 #[test]
 fn error_contract_is_identical_for_all_tenants() {
     let (core, _g) = build("sql25-don-ctx-errors", &ROWS, None);
@@ -1140,6 +1140,7 @@ fn cte_chain_and_data_modifying_main_distinct_on() {
 }
 
 /// `INTERVAL` の ON キーは、層を通る文脈でも `0A000`。
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn interval_on_key_is_rejected_through_every_layer() {
     let path = unique_db_path("sql25-don-ctx-interval");
@@ -1168,6 +1169,7 @@ fn interval_on_key_is_rejected_through_every_layer() {
 
 /// LATERAL の内側の `DISTINCT ON` は、ビュー本文・EXPLAIN・ON 内の外側参照を拒否する。
 /// ON キーは投影に無くてよい。
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn lateral_distinct_on_rejected_entries_and_unprojected_key() {
     use engine::sql::mode::SessionState;
@@ -1266,6 +1268,7 @@ fn group_by_distinct_on_cap_counts_deduplicated_groups() {
 }
 
 /// `GROUP BY` 併用の拒否: 先頭不一致・併用不可・ビューの非公開列・他の入口。
+// intentional: docs/design/select-distinct-on.md
 #[test]
 fn group_by_distinct_on_rejections() {
     use engine::sql::mode::SessionState;
