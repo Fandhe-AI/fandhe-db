@@ -4681,5 +4681,6 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 ## Issue #4586: DISTINCT ON の残る文脈を受理する（SQL-25 のポインタ。親 #3534）
 
+- LATERAL の内側・CTE→CTE の連鎖も同じ層で受理した（`lateral.scn`）。
 - WITH 主クエリとその JOIN: 評価後射影形の層に重複排除（`BufferedRows::distinct_on`）を追加した。依存・`unsafe`・公開 API の変更なし。記録先は `select-distinct-on.md` §9。
 - テスト: `sql_t01_39/sql25_distinct_on_contexts.rs`・`wire_sql/wire_sql25_distinct.rs`・`sql::allowlist` の単体テスト。照合は `scripts/pg17_compare/distinct_on/with_main.scn`。

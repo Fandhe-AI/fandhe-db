@@ -40,7 +40,7 @@ PostgreSQL と同じ。`ORDER BY` キーを先頭から見て、`ON` 集合に�
 - 実効ソートキー数の上限: ON キーと `ORDER BY` の合計（重複除く）が `MAX_SCALAR_ORDER_KEYS`（8）を超えると `54000`。PostgreSQL にはこの上限がない（受け皿 #3259）
 - `INTERVAL` 型の ON キーは `0A000`（グループ同一性の規則が未確定。`GROUP BY`／`DISTINCT` と同じ扱い）（受け皿 #3259）
 - `ORDER BY` なしの決定性の固定・`sort-determinism-check` への登録・RLS 越境の網羅試験: §6（Issue #3262 で完了）
-- 受理していない入口（受け皿 #4586）: FROM なしの文の `ORDER BY` と式の ON キー・JOIN の式キー・`GROUP BY` との併用・LATERAL 内側。FROM なしの集計項目・`HAVING` と集合演算の FROM なし定数枝は #4358 で受理（§8）
+- 受理していない入口（受け皿 #4586）: FROM なしの文の `ORDER BY` と式の ON キー・JOIN の式キー・`GROUP BY` との併用。FROM なしの集計項目・`HAVING` と集合演算の FROM なし定数枝は #4358 で受理（§8）
 - 受理しない入口（挙動を変えない）: サブクエリ内側・評価後射影形ビュー・カーソル・`COPY`・`INSERT ... SELECT`・CTAS・ビュー本文・`EXPLAIN` 文脈の DISTINCT ON（#3259）
 - 集合演算の括弧付きの枝は、`DISTINCT ON` でなくても `LIMIT` が必須（`42601`）。PostgreSQL は `LIMIT` なしの括弧付き枝を受理する。先頭一致の不一致は `LIMIT` の検査より先に `42P10` で報告する
 - FROM なしの文の `DISTINCT ON` は 0 行か 1 行で重複排除は恒等。ON キーは出力位置（範囲外は `42P10`）か別名だけ（未知の名前は `42703`）で、式との併用は `0A000`（PostgreSQL は受理する）。集計項目との併用は受理（§8）。集合演算の定数枝の集計項目（例 `SELECT DISTINCT ON (1) count(*) UNION ...`）は `42601`（PostgreSQL は受理する。差分。§8）
@@ -127,7 +127,7 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 - JOIN の `LIMIT` 省略時の上限（`54000`）は並べ替え前の件数ではなく、重複排除後のグループ数に掛かる。最終段の早期中断（`final_stop_of`）は `DISTINCT ON` では使わない。キー値の抽出は確保前に `JoinBudget` へ計上する
 - 集合演算の枝・CTE の上限も可視行ではなくグループ数に掛かる（経路 (B) の契約。§5）
 - `EXPLAIN` は重複排除の段を描画できないため、CTE 本文・派生表を含め `0A000`（固定文言）で拒否する
-- `derived_cte_layer`（評価後射影形の層）と LATERAL の再評価は重複排除を運べないため、`DISTINCT ON` の本文は `0A000`
+- CTE→CTE の導出層と LATERAL の再評価は、評価後射影形の層の重複排除（§9）を通す。集計・素の `DISTINCT`・窓・サブクエリを含む本文は従来どおり `0A000`
 - RLS: どの入口も行は既存の RLS 済み走査（scan の `with_visible_row`・JOIN の側の走査・具体化した CTE の評価）から来る。不可視行は代表・グループ数・`54000` の成否に現れない。ON キーは通常のソートキーとして公開列検査に乗る
 
 ### PG17 との照合（Issue #3558）
@@ -158,3 +158,4 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 - 評価後射影形の層を通る主クエリの序数キー（`ON (1)`）は、投影が列名のときだけ解決する（式項目・`*` は `0A000`。受け皿 #3534）
 - 差: 主クエリでは、未知列と `ORDER BY` 先頭不一致が同時にあるとき `42P10` が先に出る（受け皿 #3534）
 - PG17 照合: `scripts/pg17_compare/distinct_on/with_main.scn` が全件一致（`postgres:17.11`）
+- LATERAL の内側と CTE→CTE の連鎖も同じ層を通り受理する（外側の行ごとに重複排除する）。照合は `scripts/pg17_compare/distinct_on/lateral.scn` が全件一致

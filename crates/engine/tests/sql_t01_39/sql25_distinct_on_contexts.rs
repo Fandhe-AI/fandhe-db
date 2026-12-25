@@ -377,9 +377,7 @@ fn with_main_distinct_on_matches_oracle() {
     });
 }
 
-/// 派生表: 単独・JOIN の入力。LATERAL（左側を参照する形）は未対応のまま fail-closed。
-// LATERAL 内側の DISTINCT ON の受理は #4586 の範囲
-// tracked: #4586
+/// 派生表: 単独・JOIN の入力・LATERAL（左側を参照する形）の内側。
 #[test]
 fn derived_table_distinct_on_matches_oracle() {
     let (core, _g) = build("sql25-don-ctx-derived", &ROWS, None);
@@ -406,9 +404,20 @@ fn derived_table_distinct_on_matches_oracle() {
             .flat_map(|x| ids.iter().filter(|i| **i == x.1).map(move |_| x.clone()))
             .collect();
         assert_eq!(sorted(run(&core, ctx, &sql)), sorted(want), "{label} {sql}");
-        let sql = "SELECT dw.id FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv WHERE dv.id = dw.id ORDER BY grp, id) d";
-        let (code, _) = err_of(&core, ctx, sql);
-        assert_eq!(code, "0A000", "{label} {sql}");
+        // LATERAL: 外側の行ごとに、可視な `dv` の `id <= dw.id` を grp ごとに `id` 最大で 1 行にする。
+        let sql = "SELECT d.grp, d.id, d.owner FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp, id, owner \
+                   FROM dv WHERE dv.id <= dw.id ORDER BY grp, id DESC, owner) d";
+        let want: Vec<Rep> = vis
+            .iter()
+            .flat_map(|w| {
+                let inner: Vec<Truth> = vis.iter().copied().filter(|r| r.1 <= w.1).collect();
+                oracle_id_desc(&inner)
+            })
+            .collect();
+        assert_eq!(sorted(run(&core, ctx, sql)), sorted(want), "{label} {sql}");
+        // 外側参照を持つ本文でも先頭一致の不一致は 42P10。
+        let sql = "SELECT dw.id FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv WHERE dv.id = dw.id ORDER BY id) d";
+        assert_eq!(err_of(&core, ctx, sql).0, "42P10", "{label} {sql}");
     });
 }
 

@@ -30605,12 +30605,12 @@ pub(super) fn validate_with_join_main(
 /// （親のインライン再評価で共有・上限の契約を迂回させない）。
 fn derived_cte_layer(ctes: &[super::cte::CteDef], idx: usize) -> Option<(usize, BufferedRows)> {
     let body = ctes.get(idx)?.select_body()?;
-    // Issue #3558: `DISTINCT ON` 本文は層（`BufferedRows`）に重複排除を載せる経路を持たない。
+    // 先頭一致しない `DISTINCT ON` 本文は層にしない（定義の検証が先に `42P10` で拒否する）。
     if ctes
         .get(idx)?
         .tail
         .as_ref()
-        .is_some_and(|t| t.distinct_on.is_some())
+        .is_some_and(|t| t.distinct_on_prefix_mismatch)
     {
         return None;
     }
@@ -30672,7 +30672,7 @@ fn derived_cte_layer(ctes: &[super::cte::CteDef], idx: usize) -> Option<(usize, 
                 .as_ref()
                 .is_some_and(|t| t.limit.is_none()),
             offset,
-            distinct_on: None,
+            distinct_on: ctes.get(idx)?.tail.as_ref().and_then(|t| t.distinct_on),
         },
     ))
 }
