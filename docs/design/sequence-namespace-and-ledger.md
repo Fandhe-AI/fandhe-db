@@ -583,7 +583,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 - READ ONLY Tx: `currval` だけの形は成功し、`nextval` を含む形は行が 1 件以上のとき `25006`。PL/pgSQL 本体は VOLATILE の関数だけ受理し、STABLE／IMMUTABLE は `0A000`。DDL を積んだ Tx は、走査の受理条件と式位置の採番の条件（`removed` でなく、SCHEMA の DDL を積んでいないか `added_only`）の論理積で受理する。
 - Describe: 採番項目を抜き取って残りだけを束縛し、列メタを位置へ合流する（値は消費しない）。結果列は bigint（OID 20）。`$n` の名前引数は #4211 と同じ（Bind 後に再解析）。
 - 既知の差（fail-closed）: PG は 0 行の結果では項目を評価しないため `42809`・`42501` を返さないが、本実装は走査前に検査するため 0 行でも返す。
-- 残る拒否（`0A000` または構文段の拒否。値は消費しない。受け皿は #3534。`ORDER BY`・`LIMIT`・`OFFSET` の併用は #4363、行に依存する式・`WITH TIES`・行ロック句は #4587 で受理）: 行に依存する式（`a + nextval(..)`）・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
+- 残る拒否（#4280 の時点の一覧。現状は「Issue #4587 実装記録」。`0A000` または構文段の拒否。値は消費しない。受け皿は #3534。`ORDER BY`・`LIMIT`・`OFFSET` の併用は #4363、行に依存する式・`WITH TIES`・行ロック句は #4587 で受理）: 行に依存する式（`a + nextval(..)`）・`DISTINCT`・`WITH TIES`・窓・集計・`GROUP BY`・サブクエリ・JOIN・集合演算・評価後射影形ビュー・一時表・`WHERE` の中の呼び出し・`INSERT ... SELECT`・CTAS・ビュー本文・カーソル・`EXPLAIN`・行ロック句・`COPY TO`。PG の評価位置（並べ替え後・読み飛ばし行）を実測で確かめられない形は受理しない。
 - 未検証: PG17 との照合は未実施（docker 環境が無いため。期待値は PG の評価規則〔投影は出力行ごと・左から右、`nextval` は非トランザクション〕から導いた絶対値）。読み取りレプリカの `25006` は結合テストから構築できないため未検証（#4211 の `ConstSelect` と同じ入口を通る）。
 
 ## Issue #4363 実装記録（`SELECT` の採番と `ORDER BY`・`LIMIT`・`OFFSET`、PL/pgSQL の整数変数の `setval`。SQL-40・SQL-80・TABLE-24 のポインタ）
