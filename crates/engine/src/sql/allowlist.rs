@@ -5597,6 +5597,9 @@ pub struct GroupByClause {
     /// `ORDER BY` のキー列（宣言順。空なら `ORDER BY` なし。Issue #1185・SQL-25 (a)
     /// で単一識別子から複数キーへ一般化。上限は [`MAX_SCALAR_ORDER_KEYS`]）。
     pub(crate) order_by: Vec<AggregateOrderBy>,
+    /// `SELECT DISTINCT ON` のキー数。`order_by` の末尾にこの個数だけ ON キーを持つ（0 は指定なし）。
+    /// ON キーを `order_by` に置くことで、`ORDER BY` を読む列の公開検査・別名書き換えに同じく乗せる。
+    pub(crate) distinct_on_keys: usize,
     pub(crate) limit: Option<u32>,
     /// `FETCH FIRST n ROWS WITH TIES`（SQL-56 (3)・Issue #1793）。`limit` が `Some` のときだけ真。
     pub(crate) with_ties: bool,
@@ -10133,30 +10136,7 @@ impl<'a> Parser<'a> {
                     "too many aggregate ORDER BY keys",
                 ));
             }
-            // Issue #1188・SQL-26: `GROUP BY` 集計（`allow_expr`）に限り、キー先頭が
-            // `CASE WHEN` または `ident '('` なら式キー。`SELECT DISTINCT ... ORDER BY` は
-            // 式キー非対応（従来どおり識別子のみ）。
-            // SQL-56 (2)・Issue #1792: 整数リテラルだけのキーは出力列の位置（序数）。
-            // `GROUP BY` 集計・`SELECT DISTINCT` のどちらでも受理する（先読みのみで判定）。
-            let (target, expr, ordinal) = if let Some((position, len)) = self.peek_order_ordinal() {
-                self.pos = self.pos.saturating_add(len);
-                (String::new(), None, Some(position))
-            } else if allow_expr
-                && (self.order_key_starts_expression()
-                    || (self.group_key_exprs_present && self.order_key_starts_arithmetic()))
-            {
-                // Issue #1815: キー全体が集計呼び出し 1 つ（内部名の識別子へ脱糖済み）なら
-                // 識別子キーへ正規化し、束縛段で `OrderTarget::Aggregate` として扱う。
-                match self.parse_value_expr(0)? {
-                    Expr::Ident(name) if aggregate_placeholder_index(&name).is_some() => {
-                        (name, None, None)
-                    }
-                    other => (String::new(), Some(other), None),
-                }
-            } else {
-                self.sink_mark(self.pos, super::colref_sink::Role::OrderKey);
-                (self.expect_ident()?, None, None)
-            };
+            let (target, expr, ordinal) = self.parse_aggregate_order_target(allow_expr)?;
             let descending = if self.peek_ident_matches("DESC") {
                 self.advance();
                 true
@@ -10181,6 +10161,90 @@ impl<'a> Parser<'a> {
             break;
         }
         Ok(keys)
+    }
+
+    /// 集計の `ORDER BY`・`DISTINCT ON` のキー 1 つ（識別子・式・序数）を読む。
+    fn parse_aggregate_order_target(
+        &mut self,
+        allow_expr: bool,
+    ) -> Result<(String, Option<Expr>, Option<i64>), SqlSurfaceError> {
+        // 整数リテラルだけのキーは出力列の位置（序数。先読みのみで判定する）。`GROUP BY` 集計
+        // （`allow_expr`）に限り、`CASE WHEN`・`ident '('`・算術の先頭は式キー。
+        Ok(if let Some((position, len)) = self.peek_order_ordinal() {
+            self.pos = self.pos.saturating_add(len);
+            (String::new(), None, Some(position))
+        } else if allow_expr
+            && (self.order_key_starts_expression()
+                || (self.group_key_exprs_present && self.order_key_starts_arithmetic()))
+        {
+            // キー全体が集計呼び出し 1 つ（内部名の識別子へ脱糖済み）なら識別子キーへ正規化する。
+            match self.parse_value_expr(0)? {
+                Expr::Ident(name) if aggregate_placeholder_index(&name).is_some() => {
+                    (name, None, None)
+                }
+                other => (String::new(), Some(other), None),
+            }
+        } else {
+            self.sink_mark(self.pos, super::colref_sink::Role::OrderKey);
+            (self.expect_ident()?, None, None)
+        })
+    }
+
+    /// 集計の `DISTINCT ON (<key>, ...)` を読む（`(` の位置から）。方向・`NULLS` は書けない（`42601`）。
+    fn parse_aggregate_distinct_on_keys(
+        &mut self,
+        hidden: Vec<AggregateItem>,
+    ) -> Result<(Vec<AggregateOrderBy>, Vec<AggregateItem>), SqlSurfaceError> {
+        let collect = self.allow_aggregate_expr_items;
+        let saved_calls = self.agg_calls.take();
+        let saved_dedup = self.agg_calls_dedup;
+        let mut hidden = Some(hidden);
+        if collect {
+            self.agg_calls = hidden.take();
+            self.agg_calls_dedup = true;
+        }
+        let parsed = self.parse_aggregate_distinct_on_list(collect);
+        if collect {
+            hidden = self.agg_calls.take();
+        }
+        self.agg_calls = saved_calls;
+        self.agg_calls_dedup = saved_dedup;
+        Ok((parsed?, hidden.unwrap_or_default()))
+    }
+
+    fn parse_aggregate_distinct_on_list(
+        &mut self,
+        allow_calls: bool,
+    ) -> Result<Vec<AggregateOrderBy>, SqlSurfaceError> {
+        self.expect_punct('(')?;
+        let mut keys = Vec::new();
+        loop {
+            if keys.len() >= MAX_SCALAR_ORDER_KEYS {
+                return Err(SqlSurfaceError::payload_too_large(
+                    "too many DISTINCT ON expressions",
+                ));
+            }
+            let (target, expr, ordinal) = self.parse_aggregate_order_target(true)?;
+            // 集計呼び出しを収集しない文脈の呼び出しキーは、束縛段の未知名にせず拒否する。
+            if !allow_calls && expr.as_ref().is_some_and(expr_contains_aggregate_call) {
+                return Err(SqlSurfaceError::feature_not_supported(
+                    "an aggregate in SELECT DISTINCT ON is not supported in this context",
+                ));
+            }
+            keys.push(AggregateOrderBy {
+                target,
+                descending: false,
+                expr,
+                ordinal,
+                nulls: None,
+            });
+            if matches!(self.peek(), Some(Token::Punct(','))) {
+                self.advance();
+                continue;
+            }
+            self.expect_punct(')')?;
+            return Ok(keys);
+        }
     }
 
     /// 集計 `GROUP BY` の `LIMIT <n>`（TASK-167・SQL-14）。構文段では `u32` として
@@ -27741,6 +27805,18 @@ fn parse_aggregate_shape(
     }
 
     p.expect_keyword(Keyword::Select)?;
+    // `DISTINCT ON` のキーは隠し集計の配列を `HAVING`・`ORDER BY` と共有するため、位置だけ控えて後で読む。
+    let on_list_at = if super::distinct::is_distinct_on_head(tokens, 1) {
+        p.advance();
+        p.advance();
+        let at = p.pos;
+        let rest = p.tokens.get(at..).unwrap_or(&[]);
+        let (_, after) = split_parenthesized(rest)?;
+        p.pos = tokens.len().saturating_sub(after.len());
+        Some(at)
+    } else {
+        None
+    };
     let mut items = vec![p.parse_aggregate_select_item()?];
     while matches!(p.peek(), Some(Token::Punct(','))) {
         // 項目枠数（集計式項目は式中の集計呼び出しぶんも数える。Issue #1541）で上限を
@@ -27841,6 +27917,17 @@ fn parse_aggregate_shape(
             } else {
                 (Vec::new(), having_aggregates)
             };
+        let (mut order_by, mut having_aggregates) = (order_by, having_aggregates);
+        let mut distinct_on_keys = 0;
+        if let Some(at) = on_list_at {
+            let resume = p.pos;
+            p.pos = at;
+            let (on_keys, calls) = p.parse_aggregate_distinct_on_keys(having_aggregates)?;
+            p.pos = resume;
+            having_aggregates = calls;
+            distinct_on_keys = on_keys.len();
+            order_by.extend(on_keys);
+        }
         if !has_aggregate_item && having_aggregates.is_empty() {
             return Err(no_aggregate_item_error());
         }
@@ -27862,6 +27949,7 @@ fn parse_aggregate_shape(
             having_exprs,
             having_aggregates,
             order_by,
+            distinct_on_keys,
             limit,
             with_ties,
             offset,
@@ -27887,6 +27975,7 @@ fn parse_aggregate_shape(
             having_exprs,
             having_aggregates,
             order_by: Vec::new(),
+            distinct_on_keys: 0,
             limit: None,
             with_ties: false,
             offset: 0,
@@ -28026,6 +28115,7 @@ fn parse_distinct_shape(tokens: &[Token]) -> Result<ParsedAggregateShape, SqlSur
             limit,
             with_ties: false,
             offset,
+            distinct_on_keys: 0,
         }),
     })
 }
@@ -29992,7 +30082,17 @@ fn parse_with_main(
     // 対象外。`docs/design/cte.md` 対象外節）、CTE の解決後は
     // [`build_aggregate_from_resolved`] で通常の集計 SELECT と同じ
     // [`ValidatedAggregate`] へ畳み込む（第 2 の実行器を作らない）。
-    let main = if allow_distinct_on && super::distinct::is_distinct_on_head(main_tokens, 1) {
+    let distinct_on_main =
+        allow_distinct_on && super::distinct::is_distinct_on_head(main_tokens, 1);
+    let main = if distinct_on_main && tokens_contain_group_by(main_tokens) {
+        MainShape::Aggregate(parse_distinct_on_group_by(
+            main_tokens,
+            None,
+            false,
+            true,
+            limits,
+        )?)
+    } else if distinct_on_main {
         MainShape::Scan(parse_distinct_on_main(main_tokens, limits)?)
     } else if is_distinct_modifier(main_tokens, 1) {
         MainShape::Aggregate(parse_distinct_shape(main_tokens)?)
@@ -31683,6 +31783,9 @@ fn explain_cte_target(
                 "EXPLAIN is not supported for a CTE or derived table with subqueries in FILTER or HAVING",
             ));
         }
+        Statement::Aggregate(v) if has_group_distinct_on(v.group_by.as_ref()) => {
+            return Err(distinct_on_explain_unsupported());
+        }
         Statement::Aggregate(v) => CteExplainMain::Aggregate(v),
         // 具体化経路（SQL-62）と再帰 CTE（SQL-35）。評価後射影形ビュー由来（`View`）・集計結果への窓
         // （`GroupedWindow`）・FROM の関数呼び出し（`FunctionScan`）は描画する段を持たないので拒否する。
@@ -31741,7 +31844,9 @@ fn explain_cte_target(
                     ));
                 }
             }
-            if matches!(&v.outer, BufferedOuter::Rows(rows) if rows.distinct_on.is_some()) {
+            if matches!(&v.outer, BufferedOuter::Rows(rows) if rows.distinct_on.is_some())
+                || matches!(&v.outer, BufferedOuter::Aggregate(a) if has_group_distinct_on(a.group_by.as_ref()))
+            {
                 return Err(distinct_on_explain_unsupported());
             }
             CteExplainMain::Buffered(Box::new(v))
@@ -32605,6 +32710,29 @@ fn validate_distinct_on_select(
     limits: crate::nesting_limits::NestingLimits,
     allow_exec: bool,
 ) -> Result<Statement, SqlSurfaceError> {
+    if tokens_contain_group_by(tokens) {
+        let allow_expr_items = subquery_ctx.is_none_or(|d| d == 0);
+        let shape =
+            parse_distinct_on_group_by(tokens, subquery_ctx, allow_expr_items, allow_exec, limits)?;
+        let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
+        if !allow_exec {
+            return Err(distinct_on_not_here(
+                "SELECT DISTINCT ON is only supported as a top-level SELECT statement",
+            ));
+        }
+        if matches!(resolved, super::view::Resolved::Buffered { .. }) {
+            return Err(distinct_on_not_here(
+                "SELECT DISTINCT ON is not supported over a view with an aggregate/LIMIT body",
+            ));
+        }
+        return aggregate_statement_from_resolved(
+            shape.table_name,
+            resolved,
+            shape.items,
+            shape.where_predicates,
+            shape.group_by,
+        );
+    }
     let (on_exprs, mut shape) = parse_distinct_on_shape(tokens, subquery_ctx, false, limits)?;
     // FROM の存在確認（テーブル・ビュー。ビュー別名の書き換えより前に、利用者が書いた名前で比較する）。
     let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
@@ -32636,9 +32764,46 @@ fn distinct_on_not_here(detail: &'static str) -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(detail)
 }
 
+fn has_group_distinct_on(group_by: Option<&GroupByClause>) -> bool {
+    group_by.is_some_and(|g| g.distinct_on_keys > 0)
+}
+
 /// `EXPLAIN` が重複排除の段を描画できない `DISTINCT ON` を拒否する固定の `0A000`（Issue #3558）。
 fn distinct_on_explain_unsupported() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported("EXPLAIN is not supported for SELECT DISTINCT ON")
+}
+
+/// `GROUP BY` を持つ `SELECT DISTINCT ON`。ON キーは `ORDER BY` と同じ解析器・束縛器で解決し
+/// （先頭一致の `42P10` は束縛段）、`ROLLUP` 等・`WITH TIES`・ウィンドウとの併用は `0A000`。
+fn parse_distinct_on_group_by(
+    tokens: &[Token],
+    subquery_ctx: Option<usize>,
+    allow_expr_items: bool,
+    allow_exec: bool,
+    limits: crate::nesting_limits::NestingLimits,
+) -> Result<ParsedAggregateShape, SqlSurfaceError> {
+    let unsupported = || {
+        SqlSurfaceError::feature_not_supported(
+            "SELECT DISTINCT ON with this GROUP BY form is not supported",
+        )
+    };
+    if !allow_exec {
+        return Err(distinct_on_not_here(
+            "SELECT DISTINCT ON is only supported as a top-level SELECT statement",
+        ));
+    }
+    if tokens_contain_window_over(tokens) {
+        return Err(unsupported());
+    }
+    let shape = parse_aggregate_shape(tokens, subquery_ctx, false, allow_expr_items, limits)?;
+    let supported = shape
+        .group_by
+        .as_ref()
+        .is_some_and(|g| g.distinct_on_keys > 0 && g.grouping_sets.is_none() && !g.with_ties);
+    if !supported {
+        return Err(unsupported());
+    }
+    Ok(shape)
 }
 
 /// `SELECT DISTINCT ON` の第 1 段（最上位・CTE 本文・集合演算の枝が共有）。集計・`GROUP BY`・
@@ -44058,10 +44223,14 @@ mod tests {
         )
         .expect("accepted");
         assert!(matches!(ok, Statement::Scan(s) if s.distinct_on == Some(1)));
-        // 集計・GROUP BY との併用は PostgreSQL が受理する形のため 42601 ではなく 0A000。
+        // GROUP BY の無い集計との併用は PostgreSQL が受理する形のため 42601 ではなく 0A000。
+        assert_eq!(
+            session("SELECT DISTINCT ON (lang) lang, COUNT(*) FROM documents"),
+            Some("0A000")
+        );
         assert_eq!(
             session("SELECT DISTINCT ON (lang) lang, COUNT(*) FROM documents GROUP BY lang"),
-            Some("0A000")
+            None
         );
     }
 

@@ -9,7 +9,7 @@
 
 ### Changed
 
-- `SELECT DISTINCT ON` を `WITH` 主クエリ（派生表の外側を含む）とその JOIN・LATERAL の内側・CTE→CTE の連鎖で受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §9）。公開 API の変更はない。**挙動の変更**: 従来は `0A000`。
+- `SELECT DISTINCT ON` を `WITH` 主クエリ（派生表の外側を含む）とその JOIN・LATERAL の内側・CTE→CTE の連鎖・`GROUP BY` との併用（最上位と `WITH` 主クエリ）で受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §9）。公開 API の変更はない。**挙動の変更**: 従来は `0A000`。
 - `RESET ALL` と `DEALLOCATE ALL` を受理した（Issue #4575・WIRE-27 ポインタ。範囲と PG17 との差は [discard-all.md](docs/design/discard-all.md)「実装記録（#4575）」）。`RESET ALL` は設定だけを起動時の値へ戻し、`DEALLOCATE ALL` は名前付きの準備済み文を消す。あわせて、先行 Execute のある Sync サイクルへ割り込んだ簡易クエリの `DISCARD ALL` を `25001` にした。
   BREAKING CHANGE: 公開 enum `sql::allowlist::Statement`・`sql::SqlOutcome` に variant `ResetAll`・`DeallocateAll` を追加した（網羅 `match` の下流は腕の追加が必要）。割り込んだ `DISCARD ALL` は成功しなくなる。公開 API に `SessionTransaction::take_deallocate_all`・`sql::statement_splitter::starts_with_discard_all_statement` を追加した。
 - 同期レプリケーションの確認が取れない状態で、何も確定していない要求が `state=may_be_committed` を返さないようにした（Issue #4570・WIRE-16・ERR-5・RECOVER-15 ポインタ。判断は [wire-multi-statement.md](docs/design/wire-multi-statement.md)「実装記録（#4570）」）。**挙動の変更**: 内部の予約の commit は確認を待たず、失敗した文は本来の SQLSTATE を返す。確認が取れないエラーの後は、暗黙 Tx が破棄されて `ReadyForQuery` が `I`、明示 Tx は失敗状態の `E` になる。公開 API の変更はない。

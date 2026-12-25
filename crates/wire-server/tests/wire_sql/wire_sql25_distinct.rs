@@ -543,6 +543,19 @@ fn distinct_on_with_main_over_simple_and_extended() {
         assert_eq!(kinds, vec![b'1', b'2', b'D', b'D', b'D', b'C', b'Z'], "{sql}");
     }
 
+    let sql = "SELECT DISTINCT ON (lang) lang, count(*) FROM docs GROUP BY lang";
+    send_simple_query(&mut stream, sql);
+    assert_eq!(read_row_description(&mut stream), vec!["lang", "count"]);
+    for lang in ["en", "ja", "xx"] {
+        assert_eq!(
+            read_data_row(&mut stream)[0].as_deref(),
+            Some(lang),
+            "{sql}"
+        );
+    }
+    assert_eq!(read_command_complete(&mut stream), "SELECT 3");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+
     let sql =
         "WITH c AS (SELECT lang, id FROM docs) SELECT DISTINCT ON (lang) lang FROM c ORDER BY id";
     send_simple_query(&mut stream, sql);

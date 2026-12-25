@@ -349,7 +349,7 @@ fn distinct_on_unsupported_forms_remain_fail_closed_without_order_by() {
         "SELECT DISTINCT ON (grp) grp FROM dv FOR UPDATE",
         "EXPLAIN SELECT DISTINCT ON (grp) grp FROM dv",
         "CREATE VIEW v AS SELECT DISTINCT ON (grp) grp FROM dv",
-        "SELECT DISTINCT ON (grp) grp, COUNT(*) FROM dv GROUP BY grp",
+        "SELECT DISTINCT ON (grp) grp, COUNT(*) FROM dv",
         "SELECT DISTINCT ON (grp) grp, row_number() OVER () FROM dv",
         "SELECT grp FROM dv WHERE id IN (SELECT DISTINCT ON (grp) id FROM dv)",
     ] {
