@@ -580,3 +580,156 @@ fn collated_text_sort_key_stays_rejected() {
     assert_eq!(code(auto(&core, &mut s, sql)), "0A000");
     assert_eq!(consumed(&core, &mut s), 0);
 }
+
+fn typed_table(label: &str) -> (EngineCore, CleanupGuard, SessionState) {
+    let (core, g, mut s) = setup_rows(label, &[1]);
+    auto(
+        &core,
+        &mut s,
+        "CREATE TABLE ty (k INTEGER, b TEXT, n NUMERIC(10,2), d DOUBLE PRECISION, ts TIMESTAMP, big BIGINT)",
+    )
+    .unwrap();
+    auto(
+        &core,
+        &mut s,
+        "INSERT INTO ty (k, b, n, d, ts, big) VALUES (1, 'x''y', 1.50, 2.5, '2026-01-02 03:04:05', 9007199254740993)",
+    )
+    .unwrap();
+    auto(&core, &mut s, "INSERT INTO ty (k) VALUES (2)").unwrap();
+    (core, g, s)
+}
+
+/// 行の値はどの型も（`NULL` を含めて）型付きリテラルへ置き換えられる。
+#[test]
+fn row_values_of_various_types_round_trip() {
+    let (core, _g, mut s) = typed_table("sql4587_types");
+    for column in ["b", "d", "ts"] {
+        let plain = query(auto(&core, &mut s, &format!("SELECT {column} FROM ty")));
+        let sql = format!("SELECT CASE WHEN nextval('sq') > 0 THEN {column} END FROM ty");
+        let q = query(auto(&core, &mut s, &sql));
+        let got: Vec<_> = q.rows.iter().map(|r| r.cells[0].clone()).collect();
+        let want: Vec<_> = plain.rows.iter().map(|r| r.cells[0].clone()).collect();
+        assert_eq!(got, want, "{sql}");
+    }
+    let sql = "SELECT b || nextval('sq')::text FROM ty WHERE k = 1";
+    let q = query(auto(&core, &mut s, sql));
+    let next_value = next(&core, &mut s, "sq") - 1;
+    assert_eq!(q.rows[0].cells[0], Cell::Text(format!("x'y{next_value}")));
+}
+
+/// 型付きリテラルへ戻して評価できない値（`NUMERIC` 列・2^53 超の整数）は、採番の前に拒否する。
+// tracked: #3534
+#[test]
+fn unevaluable_column_values_are_rejected_before_numbering() {
+    let (core, _g, mut s) = typed_table("sql4587_unevaluable");
+    for (sql, want) in [
+        ("SELECT n + nextval('sq') FROM ty", "0A000"),
+        (
+            "SELECT CASE WHEN nextval('sq') > 0 THEN big END FROM ty",
+            "22003",
+        ),
+        ("SELECT big + nextval('sq') FROM ty", "22003"),
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), want, "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// 単純形 `CASE` の文字列の被演算子と、途中の失敗。
+#[test]
+fn simple_case_over_text_and_mid_statement_failure() {
+    let (core, _g, mut s) = typed_table("sql4587_case_text");
+    let sql = "SELECT CASE b WHEN 'x''y' THEN nextval('sq') ELSE 0 END FROM ty";
+    assert_eq!(grid(auto(&core, &mut s, sql)), col(&[1, 0]));
+    let sql = "SELECT nextval('sq') + k / (k - 2) FROM ty";
+    assert_eq!(code(auto(&core, &mut s, sql)), "22012");
+}
+
+/// 採番の新しい位置は、ほかの実行経路では閉じたまま。
+// tracked: #3534
+#[test]
+fn new_positions_stay_rejected_through_other_entry_points() {
+    let (core, _g, mut s) = setup_rows("sql4587_entries", &[3, 1, 2]);
+    for body in [
+        "SELECT a + nextval('sq') FROM t",
+        "SELECT 1 WHERE nextval('sq') > 0",
+        "SELECT CASE WHEN 1 = 1 THEN nextval('sq') END",
+    ] {
+        for sql in [
+            format!("EXPLAIN {body}"),
+            format!("EXPLAIN ANALYZE {body}"),
+            format!("DECLARE c CURSOR WITH HOLD FOR {body}"),
+            format!("CREATE VIEW v AS {body}"),
+            format!("CREATE TABLE c AS {body}"),
+            format!("INSERT INTO t (a) {body}"),
+            format!("SELECT ({body}) FROM t"),
+        ] {
+            assert!(auto(&core, &mut s, &sql).is_err(), "{sql}");
+        }
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// 読めない列・ビューが公開しない列は、採番項目の式と並べ替えキーでも読めない。
+#[test]
+fn hidden_columns_keep_column_access_control() {
+    let (core, _g, mut s) = setup_rows("sql4587_acl", &[1]);
+    for sql in [
+        "CREATE TABLE p (a INTEGER, secret INTEGER)",
+        "INSERT INTO p (a, secret) VALUES (1, 2)",
+        "CREATE VIEW pv AS SELECT a FROM p",
+    ] {
+        auto(&core, &mut s, sql).unwrap();
+    }
+    for sql in [
+        "SELECT secret + nextval('sq') FROM pv",
+        "SELECT nextval('sq') AS n FROM pv ORDER BY n, secret",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "42703", "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// 列単位の権限が無い列は、採番項目の式と並べ替えキーで参照しても `42501`（採番しない）。
+#[test]
+fn hidden_columns_require_column_privilege() {
+    let (core, _g, mut op) = setup_rows("sql4587_colacl", &[1]);
+    // 所有者はロール 1（`ra`）、検査対象はロール 2（`rb`）。
+    auto(&core, &mut op, "CREATE ROLE ra").unwrap();
+    auto(&core, &mut op, "CREATE ROLE rb").unwrap();
+    auto(&core, &mut op, "CREATE TABLE p (a INTEGER, secret INTEGER)").unwrap();
+    auto(&core, &mut op, "INSERT INTO p (a, secret) VALUES (1, 2)").unwrap();
+    let mut owner = SessionState::default();
+    owner.bind_role_ids(1, 1);
+    owner.allow_ddl();
+    auto(&core, &mut owner, "GRANT USAGE ON SEQUENCE sq TO rb").unwrap();
+    auto(&core, &mut owner, "GRANT SELECT (a) ON p TO rb").unwrap();
+    let mut b = SessionState::default();
+    assert!(b.bind_resolution_tenant("alice"));
+    b.bind_role_ids(2, 2);
+    for sql in [
+        "SELECT secret + nextval('sq') FROM p",
+        "SELECT nextval('sq') AS n, a FROM p ORDER BY n, secret",
+    ] {
+        assert_eq!(code(auto(&core, &mut b, sql)), "42501", "{sql}");
+    }
+    let sql = "SELECT a + nextval('sq') FROM p";
+    assert_eq!(grid(auto(&core, &mut b, sql)), col(&[2]));
+    assert_eq!(consumed(&core, &mut op), 1);
+}
+
+/// `NULLIF` の結果型は、`FROM` の有無によらず引数を統合した型になる（PostgreSQL は第 1 引数の型。既知の差）。
+#[test]
+fn nullif_result_type_is_the_unified_type() {
+    let (core, _g, mut s) = setup_rows("sql4587_nullif", &[1]);
+    for sql in [
+        "SELECT NULLIF(1, nextval('sq'))",
+        "SELECT NULLIF(a, nextval('sq')) FROM t",
+    ] {
+        let q = query(auto(&core, &mut s, sql));
+        let engine::sql::exec::ColumnMeta::Computed { ty, .. } = &q.columns[0] else {
+            panic!("unexpected column: {sql}");
+        };
+        assert_eq!(*ty, Some(engine::catalog::ColumnType::BigInt), "{sql}");
+    }
+}

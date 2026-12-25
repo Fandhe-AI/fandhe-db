@@ -588,6 +588,28 @@ pub(crate) fn charge_row(total: usize, cells: &[Cell]) -> Result<usize, SqlSurfa
     Ok(total)
 }
 
+/// 採番項目が参照する整数値が、式評価器の正確に扱える範囲（|v| < 2^53）にあることを確かめる。
+/// 隠し列は末尾の `hidden_total` 個で、先頭の `referenced` 個が参照列。超えれば `22003`。
+pub(crate) fn check_hidden_values(
+    result: &QueryResult,
+    hidden_total: usize,
+    referenced: usize,
+) -> Result<(), SqlSurfaceError> {
+    for row in &result.rows {
+        let start = row.cells.len().saturating_sub(hidden_total);
+        let too_large = row.cells.iter().skip(start).take(referenced).any(|c| {
+            matches!(c, Cell::SignedInteger(v)
+                if crate::sql::const_expr::int_magnitude_beyond_fold_range(v.unsigned_abs()))
+        });
+        if too_large {
+            return Err(SqlSurfaceError::numeric_out_of_range(
+                "integer value exceeds the range this engine can evaluate exactly",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 走査結果の末尾の隠し列 `n` 個を取り除く。
 pub(crate) fn strip_hidden(result: &mut QueryResult, n: usize) {
     let keep = result.columns.len().saturating_sub(n);

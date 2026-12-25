@@ -437,6 +437,8 @@ impl EngineCore {
             None => None,
         };
         let hidden_total = columns.len().saturating_add(plan.sort_hidden);
+        // 式評価器が正確に扱えない大きさの参照値は、採番の前に拒否する。
+        crate::sql::sequence_scan::check_hidden_values(&result, hidden_total, columns.len())?;
         let mut per_row: Vec<Vec<crate::sql::exec::Cell>> = Vec::new();
         per_row
             .try_reserve(result.rows.len())

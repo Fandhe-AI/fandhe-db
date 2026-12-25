@@ -671,6 +671,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | `ORDER BY` が採番項目を参照し、採番項目が 2 つ以上／採番項目を含まない式キー | PG は式の共有・遅延をする |
 | バイト順でない照合の列を持つ表の、採番後の並べ替えの文字列キー | 採番後の並べ替えはバイト順だけを扱う |
 | `VECTOR` 系・ENUM・BIT・OID 系・配列の列、疑似列 `id` を採番項目の式で参照 | 型付きリテラルへ戻せない |
+| `NUMERIC` の列を採番項目の式で参照（`0A000`） | 式評価器が `CAST` で作った numeric を演算に使えない |
+| 2^53 以上の整数の値を持つ列を採番項目の式で参照（`22003`。採番前） | 式評価器が正確に扱えない |
 | DDL を積んだ Tx の行ロック句つきの採番 | 受理の許可一覧に無い |
 | `setval` の式の中の列参照・関数（利用者定義）・`nextval`・`currval`、`setval` の式位置や `FROM` つき、トップレベルの `$n` | 範囲外 |
 
@@ -678,7 +680,7 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 ### 既知の差
 
-- `NULLIF(int, nextval(..))` の列の型は bigint（PG は integer。値は同じ）。
+- `NULLIF(int, nextval(..))` の列の型は bigint（PG は integer。値は同じ。`FROM` なしの形も同じで、本 Issue の前からの型付け）。
 - 定数の `NULL` との演算（`NULL::int + nextval(..)`）は、PG は定数畳み込みで 0 消費。本実装は行ごとに消費する。
 - 途中の失敗では採番を先に評価するため、PG が 0 消費の形（`a / 0 + nextval(..)`）でも消費することがある。行は返さない。
 - `SELECT` の式で 2^53 を超える整数の演算は `22003`（#4211 からの差）。
