@@ -664,7 +664,8 @@ fn with_ties_at_the_result_row_limit() {
         assert_eq!(got, want, "{sql}");
         assert_eq!(consumed(&core, &mut s), 3, "{sql}");
     }
-    // tracked: #4587（PostgreSQL は結果行数上限を持たず受理する）
+    // PostgreSQL は結果行数上限を持たず受理する。
+    // tracked: #4587
     for tail in [
         "FETCH FIRST 3 ROWS WITH TIES",
         "OFFSET 1 ROWS FETCH FIRST 3 ROWS WITH TIES",
@@ -946,4 +947,24 @@ fn values_beyond_the_exact_range_fail_at_evaluation() {
     let sql = "SELECT coalesce(NULL, nextval('big')) FROM t";
     assert_eq!(code(auto(&core, &mut s, sql)), "22003", "{sql}");
     assert_eq!(next(&core, &mut s, "big"), 9_007_199_254_740_994);
+}
+
+/// 比較値がすべて素の `NULL` の単純形 `CASE` は、被演算子の利用者関数も起動しない
+/// （PostgreSQL 17.11 の実測。2026-12-25）。ほかの比較値があれば 1 回だけ起動する。
+#[test]
+fn all_null_when_values_skip_a_volatile_function_operand() {
+    let (core, _g, mut s) = setup_rows("sql4587_null_operand_fn", &[1]);
+    auto(
+        &core,
+        &mut s,
+        "CREATE FUNCTION f() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN nextval('sq'); END $$",
+    )
+    .unwrap();
+    let sql = "SELECT CASE f() WHEN NULL THEN 1 ELSE 0 END";
+    assert_eq!(grid(auto(&core, &mut s, sql)), col(&[0]));
+    assert_eq!(consumed(&core, &mut s), 0);
+    let sql = "SELECT CASE f() WHEN NULL THEN 1 WHEN 9 THEN 2 ELSE 0 END";
+    assert_eq!(grid(auto(&core, &mut s, sql)), col(&[0]));
+    // 直前の `consumed` が 1 つ払い出しているため、関数の 1 回分を足して次は 3。
+    assert_eq!(next(&core, &mut s, "sq"), 3);
 }
