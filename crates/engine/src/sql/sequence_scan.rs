@@ -391,6 +391,14 @@ pub(crate) fn split(
         return Err(unsupported());
     }
     let resolved = resolve_keys(v);
+    // 修飾付きのキーは入力列を指すが、解決は修飾なしの名前で行う。採番項目の出力名と重なる形は拒否する。
+    if v.qualified_order_names.iter().any(|q| {
+        seq_items
+            .iter()
+            .any(|i| i.alias.as_deref() == Some(q.as_str()))
+    }) {
+        return Err(unsupported());
+    }
     let presort = resolved
         .iter()
         .any(|(k, _, _)| matches!(k, KeyRef::Item(i) if positions.contains(i)));
@@ -399,6 +407,12 @@ pub(crate) fn split(
     let new_keys = if presort {
         // 採番項目が複数ある文と、ビューの列別名を書き換えたキーは対応しない。
         if seq_items.len() != 1 || !v.physical_order_keys.is_empty() {
+            return Err(unsupported());
+        }
+        // 並べ替えをここで行う文では、修飾付きのキーが別の式の出力名と重なる形も拒否する。
+        if items_of(v).iter().map(output_of).any(|(name, expr)| {
+            v.qualified_order_names.contains(&name) && expr != Expr::Ident(name)
+        }) {
             return Err(unsupported());
         }
         let outputs = items_of(v).len().saturating_add(hidden.len());

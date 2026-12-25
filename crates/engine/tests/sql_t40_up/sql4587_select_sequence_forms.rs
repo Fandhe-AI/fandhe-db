@@ -417,6 +417,48 @@ fn unsupported_order_and_describe() {
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
+// tracked: #3534
+/// 修飾付きのキー（入力列を指す）が採番項目や別の式の出力名と重なる形は、採番の前に拒否する。
+#[test]
+fn qualified_order_key_colliding_with_output_name_is_rejected() {
+    let (core, _g, mut s) = setup_rows("sql4587_qualified_key", &[3, 1, 2]);
+    auto(&core, &mut s, "CREATE VIEW tv AS SELECT a FROM t").unwrap();
+    for sql in [
+        "SELECT nextval('sq') AS a FROM t ORDER BY t.a",
+        "SELECT nextval('sq') AS a FROM t ORDER BY t.a DESC",
+        "SELECT a AS z, nextval('sq') AS a FROM t ORDER BY t.a",
+        "SELECT nextval('sq') AS a FROM t AS q ORDER BY q.a",
+        "SELECT nextval('sq') FROM t ORDER BY t.nextval",
+        "SELECT nextval('sq') AS a FROM t ORDER BY t.a, 1",
+        "SELECT nextval('sq') AS a FROM tv ORDER BY tv.a",
+        "SELECT nextval('sq') AS n, a * -1 AS a FROM t ORDER BY n, t.a",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
+    }
+    let prepared = core
+        .parse_sql_prepared("SELECT nextval('sq') AS a FROM t ORDER BY t.a")
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let described = core
+        .describe_prepared_in_session(&s, &prepared)
+        .map(|_| ())
+        .map_err(|e| e.wire_code());
+    assert_eq!(described, Err("0A000"));
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// 重ならない修飾付きのキーと、修飾なしの出力名のキーは引き続き受理する。
+#[test]
+fn qualified_order_key_without_collision_is_accepted() {
+    assert_eq!(
+        run("SELECT nextval('sq') AS n, a FROM t ORDER BY t.a"),
+        (pairs(&[(1, 1), (2, 2), (3, 3)]), 3)
+    );
+    assert_eq!(
+        run("SELECT nextval('sq') AS a FROM t ORDER BY a DESC"),
+        (col(&[3, 2, 1]), 3)
+    );
+}
+
 #[test]
 fn tenants_consume_only_their_visible_rows() {
     let (core, _g) = new_core("sql4587_tenants");

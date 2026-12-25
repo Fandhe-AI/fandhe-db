@@ -5704,6 +5704,9 @@ pub struct ValidatedScan {
     /// 別名として再解決せず、基底列名として束縛する（物理名が生成投影の別名と偶然一致して
     /// 別の列で並べ替わるのを防ぐ）。通常の文では空。
     pub(crate) physical_order_keys: Vec<usize>,
+    /// `ORDER BY` で修飾付き（`t.col`）に書かれた列名。修飾は解析前に外れるため原文から拾う。
+    /// 読むのは採番の併用拒否（`sql::sequence_scan`）だけで、束縛には使わない。
+    pub(crate) qualified_order_names: Vec<String>,
     /// `FETCH FIRST n ROWS WITH TIES`（SQL-56 (3)・Issue #1793）。最後の行と `ORDER BY` の
     /// 値が等しい行を結果へ加える。単一表のスカラー `ORDER BY` 広域取得だけが真になり、
     /// 束縛段（`sql::parser::bind_scan_with_dummy_flags`）が `BoundScan` へ伝える。
@@ -26399,6 +26402,7 @@ fn parse_set_branch(
             order_keys: Vec::new(),
             scalar_subquery_items: Vec::new(),
             physical_order_keys: Vec::new(),
+            qualified_order_names: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -26442,6 +26446,7 @@ fn parse_set_branch(
                 order_keys: Vec::new(),
                 scalar_subquery_items: Vec::new(),
                 physical_order_keys: Vec::new(),
+                qualified_order_names: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -29553,6 +29558,7 @@ fn build_scan_from_resolved(
             order_keys,
             scalar_subquery_items,
             physical_order_keys: Vec::new(),
+            qualified_order_names: Vec::new(),
             embedded_scalar_subqueries: Vec::new(),
             with_ties: false,
             distinct_on: None,
@@ -29624,6 +29630,7 @@ fn build_scan_from_resolved(
                 order_keys,
                 scalar_subquery_items,
                 physical_order_keys,
+                qualified_order_names: Vec::new(),
                 embedded_scalar_subqueries: Vec::new(),
                 with_ties: false,
                 distinct_on: None,
@@ -32863,6 +32870,7 @@ fn validate_select_statement(
     let normalized = super::qualified_column::normalize_single_table_qualifiers(tokens)?;
     // 列参照の記録（`colref_sink`）が正規化後の複製を元の位置へ換算できるよう 1 対 1 の別名を登録する。
     let _colref_alias = super::colref_sink::register_alias(&normalized, tokens);
+    let original_tokens = tokens;
     let tokens: &[Token] = &normalized;
     // SQL-57・Issue #1806: `FILTER (WHERE ...)` 内のウィンドウ関数・集計は、文全体の
     // `) OVER (` 走査（下の `contains_window_over`）でウィンドウ形へ誤振り分けされて
@@ -33012,7 +33020,12 @@ fn validate_select_statement(
         // すべて既存経路をそのまま通る（第 2 の実行器を作らない）。
         ParsedSelect::Scan(shape) => {
             let resolved = super::view::resolve_from(lookup, &shape.table_name)?;
-            scan_statement_from_resolved(shape, resolved)
+            let mut statement = scan_statement_from_resolved(shape, resolved)?;
+            if let Statement::Scan(scan) = &mut statement {
+                scan.qualified_order_names =
+                    super::qualified_column::qualified_order_names(original_tokens);
+            }
+            Ok(statement)
         }
     }
 }
@@ -34876,6 +34889,7 @@ fn validate_copy_table_to_tokens(
         order_keys: Vec::new(),
         scalar_subquery_items: Vec::new(),
         physical_order_keys: Vec::new(),
+        qualified_order_names: Vec::new(),
         embedded_scalar_subqueries: Vec::new(),
         with_ties: false,
         distinct_on: None,

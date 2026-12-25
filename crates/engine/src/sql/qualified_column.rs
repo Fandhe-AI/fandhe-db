@@ -4,7 +4,7 @@
 //! `COPY (SELECT) TO`・サブクエリ内側の再検証）と CTE 主クエリが、構文解析の**前**に
 //! [`normalize_single_table_qualifiers`] を 1 回だけ呼ぶ。FROM の公開名（別名があれば別名、無ければ
 //! 表名）に一致する [`Token::QualifiedIdent`] を `Token::Ident(name)` へ 1 対 1 で置き換えるため、
-//! 修飾あり・なしで AST が同一になり、トークン数も `quoted_null` の添字も保たれる。
+//! 修飾あり・なしで AST が同一になり（`ORDER BY` の修飾付き列名の記録を除く）、トークン数も `quoted_null` の添字も保たれる。
 //!
 //! fail-closed の判断:
 //! - 公開名に一致しない修飾子は `42P01`。カタログは照会しない（存在オラクルにしない）。
@@ -208,6 +208,28 @@ pub(crate) fn normalize_single_table_qualifiers(
         Some(v) => Cow::Owned(v),
         None => Cow::Borrowed(tokens),
     })
+}
+
+/// 最上位の `ORDER BY` 以降に修飾付きで書かれた列名。正規化前のトークン列を渡す。
+pub(crate) fn qualified_order_names(tokens: &[Token]) -> Vec<String> {
+    let mut depth = 0usize;
+    let mut in_order_by = false;
+    let mut names = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        match tok {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            Token::Keyword(Keyword::Order) if depth == 0 => {
+                in_order_by |= matches!(
+                    tokens.get(i.wrapping_add(1)),
+                    Some(Token::Keyword(Keyword::By))
+                );
+            }
+            Token::QualifiedIdent { name, .. } if in_order_by => names.push(name.clone()),
+            _ => {}
+        }
+    }
+    names
 }
 
 /// 自スコープの公開名に一致しない修飾子を祖先スコープへ近い順に照合し、一致した祖先までの
