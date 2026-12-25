@@ -60,7 +60,7 @@ UDF の呼び出しは、セッションの UDF レジストリで解決する�
 | `... RETURNING w(lang) ...`（`LANGUAGE sql｜plpgsql` 関数。書き込みを試みうる） | `0A000`（書き込み前。行・台帳を残さない。意図的な拒否） |
 | データ変更 CTE の副文・ビュー経由の INSERT／UPDATE／DELETE の `RETURNING` に別名・式・組み込み関数・宣言的／WASM UDF（Issue #3251） | 受理（基表 DML と同じ束縛・評価。ビューは公開名で書く。routine は `0A000`） |
 | `UPDATE ... FROM`／`DELETE ... USING` の `RETURNING` に、任意の relation の列への `AS` 別名と式・関数・UDF（FROM／USING 側の列を含む形は Issue #3557） | 受理 |
-| 結合 DML（`UPDATE ... FROM`／`DELETE ... USING`／`MERGE`）の `RETURNING` の式の中で、写像できない型（VECTOR 系・BIT 等）の FROM／USING／元の列を参照する形（Issue #3557・#4362） | `0A000`（受け皿 #4588） |
+| 結合 DML（`UPDATE ... FROM`／`DELETE ... USING`／`MERGE`）の `RETURNING` の式の中で VECTOR・HALFVEC・INT8VEC・BIT の FROM／USING／元の列を参照する形（Issue #4588） | `SELECT` が受理する位置は受理。ほかは `0A000` |
 | 結合 DML の `RETURNING` の式の中で、FROM／USING／元の疑似列 `id` と写像できる型の列を参照する形 | 受理（Issue #4362。`id` は BIGINT。MERGE の BY SOURCE の行では NULL） |
 | NoSQL の `returning` に式・`AS` 別名・関数呼び出しの文字列（Issue #3251） | `42601`（対応しない。「各面への展開」節） |
 | `... RETURNING my_udf(lang) ...`（未定義の関数） | `42883` |
@@ -351,7 +351,7 @@ MAX_SCAN_RESULT_BYTES`・`sql::exec::MAX_CANDIDATE_SCALAR_BYTES` と同じ
   式の結果は確保前に `MAX_RETURNING_RESULT_BYTES` で検査する（`54000`）。出力列名・束縛エラーの文言に合成名を出さない
   （既定の列名は利用者が書いた名前から求め、文言に混ざれば利用者の名前へ戻す。戻せなければ固定文言）。
   束縛・変換のエラーは書き込み前、評価時のエラー（`22012` 等）は commit 前に中止するので、行・台帳を残さない。
-  拒否のまま残す形（受け皿 #4588）: `source_type_supported` が偽の型。MERGE の source 参照と source の疑似列 `id` は Issue #4362 で受理した。
+  VECTOR・HALFVEC・INT8VEC・BIT の扱いと残る拒否は「Issue #4588」節。MERGE の source 参照と source の疑似列 `id` は Issue #4362 で受理した。
   PG 17 の実機での照合は未実施（SQLSTATE は PG の名前解決の規則に基づく。実機検証はしていない）。
 
 ## 対象外・申し送り
@@ -439,7 +439,7 @@ INSERT／UPDATE／DELETE の該当イベントにトリガのある表でも、`
 | -- | ---------- | ---------- |
 | データ変更 CTE | 別名・式・組み込み関数・宣言的／WASM UDF（セッションのレジストリで解決）。外側は公開名（別名・既定名・列名リストの改名後）で引く | routine `0A000`・サブクエリ `42601`・集計・`*` と他項目の併用 `0A000`（基表と同じ）。公開名の重複は `42702` |
 | ビュー経由の INSERT／UPDATE／DELETE | 同上。公開名で書き、物理名へ写す。式の既定名は公開名から導き、物理名は漏れない | 非公開列 `42703`・`id` 別名の公開名を式で参照 `0A000`・INSTEAD OF トリガのビュー（従来どおり）・採番方式／`id` 省略 INSERT と式項目の併用 `0A000` |
-| `UPDATE ... FROM`／`DELETE ... USING` | 任意の relation の列への `AS` 別名、式・関数・UDF（FROM／USING 側の列を含む形も。Issue #3557） | 写像できない型を式で参照する形は `0A000`（source の疑似列 `id` は受理）。非修飾の両表共通列は `42702` |
+| `UPDATE ... FROM`／`DELETE ... USING` | 任意の relation の列への `AS` 別名、式・関数・UDF（FROM／USING 側の列を含む形も。Issue #3557） | ベクトル系・BIT の source 列は「Issue #4588」節の範囲（source の疑似列 `id` は受理）。非修飾の両表共通列は `42702` |
 | NoSQL `returning` | 変更しない（対応しない） | 式・別名の文字列は `42601`。根拠は `docs/spec/04-behavior/nosql-surface.md` NOSQL-22 と `docs/spec/04-behavior/records/pg-parity-gap-holds-2026-11-13.md` の項目 2（ポインタのみ） |
 
 - **順序（fail-closed）**: ビューは公開列の範囲検査を物理名への写像より前に行う（filter oracle を避ける）。データ変更 CTE は参照されない副文を
@@ -449,7 +449,7 @@ INSERT／UPDATE／DELETE の該当イベントにトリガのある表でも、`
   出力位置へ配る。FROM／USING 側のセルは従来どおり一致行のセルの複製。RLS の再判定は式の評価より前。評価時エラー（`22012` 等）は
   元の SQLSTATE のまま透過し、書き込みを abort する。
 - **列権限（SQL-40）**: これらの面は列単位の付与だけでは通らず（判別できない形は全列要求の fail-closed）、表単位の権限があれば通る。
-- **受け皿**: FROM／USING 側の列を式の中で参照する形の将来対応は、SET の式の同種制限と同じ評価基盤を要する（受理済みの形は Issue #4362 節。残る写像できない型の受け皿は #4588）。
+- **受け皿**: FROM／USING 側の列を式の中で参照する形の将来対応は、SET の式の同種制限と同じ評価基盤を要する（受理済みの形は Issue #4362 節と Issue #4588 節）。
 
 ## MERGE の RETURNING の source 参照と結合 DML の残形（Issue #4362）
 
@@ -459,12 +459,46 @@ SQL-53・SQL-79・SQL-21・RLS-10 のポインタのみ。PG17（`postgres:17` �
 | ---- | ---- | ---- |
 | MERGE の `RETURNING t.x + s.v, upper(s.k), s.v * 2, s.id + 1, array_length(s.arr, 1)`（4 腕） | 受理。BY SOURCE の行は source を含む式が NULL | 受理（値・NULL とも一致。行の並びは本実装の既存規則） |
 | `UPDATE ... FROM ... RETURNING s.id + 1`・`DELETE ... USING ... RETURNING s.id * 2` | 受理（bigint） | 受理（BIGINT。`i64` を超える値は `22003`） |
-| `RETURNING bit_length(s.b), s.b \|\| B'1'` | 受理 | `0A000`（写像できない型。受け皿 #4588） |
+| `RETURNING bit_length(s.b), s.b \|\| B'1'` | 受理 | `0A000`（`SELECT` に実装が無い。「Issue #4588」節） |
 | `RETURNING (SELECT 1)`・`(SELECT max(v) FROM s)`（3 面） | 受理 | `42601`（設計上の対象外） |
 | `RETURNING 1 / s.v`（`v = 0`） | `22012` | `22012`（commit 前に abort） |
 
 - **判断**: 受理した形は評価基盤を UPDATE FROM と共有する。疑似列 `id` は `source_scalar` を通さず検査つきで変換する（`u64` が `i64` を超えれば `22003`。NULL へ丸めない）。
-  VECTOR を合成スキーマへ載せると空の埋め込みが黙って評価される（fail-open）ため、写像できない型は束縛段で `0A000` のまま拒否する。
+  VECTOR を合成スキーマへ載せるだけでは空の埋め込みが黙って評価される（fail-open）。読み元の指定は「Issue #4588」節。
 - **スカラー副問い合わせ**: 単一表 DML・MERGE と同じく他表を読む経路を作らない設計上の対象外。結合 DML だけ受理すると面ごとの非対称が生じる。
 - **テナント境界**: source の行は書き込むセッションの `PolicyContext` で走査済みの行で、式の評価は対象行の RLS 再判定の後。他テナントの値・存在は結果にもエラーにも出ない。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql79_merge_returning.rs`・`sql53_dml_from_using_returning_expr.rs`・`crates/wire-server/tests/wire_sql/wire_sql79_merge_returning.rs`。
+
+## Issue #4588: 結合 DML の RETURNING の式で VECTOR 系・BIT の source 列を参照する
+
+SQL-53・SQL-79・SQL-21・RLS-10 のポインタのみ。基準は「同じ式を `SELECT` が受理する範囲」で、値・列名・型を `SELECT` と一致させる。
+
+| 型 | 受理する位置 |
+| -- | ------------ |
+| VECTOR | 式の中の参照全般。距離演算子は `<=>`・`<#>` |
+| HALFVEC | `l2_distance` などの距離関数 4 種の直接の引数と、距離演算子 `<=>`・`<#>` |
+| INT8VEC | 距離演算子 `<->`・`<=>`・`<#>` |
+| BIT | `hamming_distance`・`jaccard_distance`（`<~>`・`<%>`）の直接の引数 |
+
+距離演算子は項目全体が `<列> <演算子> <文字列リテラル> [AS <別名>]` の形だけを読む（逆向き・入れ子・算術との合成は `42601`）。
+対象表の列にも同じ形を受理する。`SELECT` と違い `ORDER BY` は要らない。
+
+| 拒否のまま残す形 | 応答 | 理由 |
+| ---------------- | ---- | ---- |
+| SPARSEVEC の source 列を式で参照 | `0A000` | `SELECT` に受理する式が無い |
+| `bit_length`・`\|\|` など BIT の一般の関数・演算子 | `0A000` | `SELECT` に実装が無い。RETURNING だけの評価器は作らない |
+| VECTOR・HALFVEC の距離演算子 `<->`・`<+>` | `0A000` | `SELECT` の投影が拒否する（距離関数は受理） |
+| 1 つの式で 2 本以上の VECTOR 列を読む形 | `0A000` | 評価器が持つ行の埋め込みは 1 本 |
+| SET・`MERGE` の SET の同じ型、スカラー副問い合わせ、単一表の `RETURNING` の距離演算子（`42601`） | 変更なし | 本 Issue の範囲外 |
+
+- **埋め込みの読み元**: 項目ごとに source の VECTOR 入力を指定する。束縛の間はほかの VECTOR 列を式で参照できない型へ差し替え、
+  次元と結果型を読む列から決める。指定した入力が欠けた行は NULL にせず `XX000`。
+- **セルの変換**: source の走査は HALFVEC・INT8VEC を f32 へ広げて運ぶため、列の表現へ戻す。次元・値の範囲・ビット長が
+  列の宣言と食い違えば `XX000`。
+- **パラメータ**: `$n` を受理する位置は `SELECT` と同じ（距離演算子の右辺は可、`<~>`・関数の引数は不可）。
+- **テナント境界**: source の行は書き込むセッションの `PolicyContext` で走査済みの行だけで、式の評価は対象行の RLS 再判定の後。
+- **PG 17 との照合**: `postgres:17` の使い捨てコンテナで、BIT のハミング距離（`bit_count(a # b)`）とジャカード距離
+  （`1 - bit_count(a & b) / bit_count(a | b)`）を `UPDATE FROM`・`DELETE USING`・`MERGE`（BY SOURCE を含む）で流し、値と NULL が
+  一致した。PG17 に同名の関数は無いため式の形・列名・結果型は比べていない。VECTOR 系は pgvector が無く照合していない。
+- **テスト**: `crates/engine/tests/sql_t40_up/sql4588_returning_source_vector_bit.rs`・
+  `crates/wire-server/tests/wire_sql/wire_sql53_dml_from_using_returning_expr.rs`。
