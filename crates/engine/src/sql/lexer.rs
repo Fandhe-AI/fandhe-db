@@ -408,6 +408,7 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
         // を裸のリテラルと区別するため印を残す（`Parser::new` が `Ident` へ戻して列参照にする）。
         let alter_using = is_alter && seen_using;
         if !alter_using
+            && !is_quoted_schema_array_argument(tokens, i)
             && !(seen_where && quoted_bool_word_in_leaf_position(tokens, i))
             && !(seen_join && quoted_bool_word_after_join_on(tokens, i))
         {
@@ -418,6 +419,43 @@ fn demote_unneeded_quoted_bool_words(tokens: &mut [Token]) {
             }
         }
     }
+}
+
+/// `tokens[i]` が `current_schemas(` の引数の全体（任意個の括弧、または直後の `::`）か。同じ字面の表名に
+/// 続く列定義（`current_schemas ("true" BOOLEAN, ..)`）は後ろが違うので当たらない。引数の引用付き
+/// `"true"` を裸の `true` と区別するため印を残し、`sql::allowlist::Parser::new` が `Ident` へ戻して
+/// 引用の位置を記録する（表名の直後の 1 列の列並びは、そこで通常の識別子になる）。
+pub(crate) fn is_quoted_schema_array_argument(tokens: &[Token], i: usize) -> bool {
+    matches!(
+        i.checked_add(1).and_then(|k| tokens.get(k)),
+        Some(Token::Punct(')') | Token::TypeCast)
+    ) && is_current_schemas_argument(tokens, i)
+}
+
+/// `tokens[i]` が `current_schemas(` の呼び出しの直後（任意個の `(` を挟んでよい）か。
+/// 直前が表名を取る語（`INSERT INTO current_schemas ("true")` など）のときは列の並びなので偽。
+fn is_current_schemas_argument(tokens: &[Token], i: usize) -> bool {
+    let mut j = i;
+    let mut opened = false;
+    while let Some(k) = j.checked_sub(1) {
+        match tokens.get(k) {
+            Some(Token::Punct('(')) => {
+                opened = true;
+                j = k;
+            }
+            Some(Token::Ident(w) | Token::QualifiedIdent { name: w, .. }) => {
+                let names_relation = matches!(
+                    k.checked_sub(1).and_then(|p| tokens.get(p)),
+                    Some(Token::Ident(prev)) if ["INTO", "COPY", "TABLE", "REFERENCES", "ON"]
+                        .iter()
+                        .any(|r| prev.eq_ignore_ascii_case(r))
+                );
+                return opened && !names_relation && w.eq_ignore_ascii_case("current_schemas");
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// `tokens[i]` が JOIN の `ON` 直後（任意個の `(` を挟んでよい）の真偽語か（引用付き `"true"` を
@@ -928,7 +966,12 @@ fn tokenize_impl(
                     byte_offset: offset,
                 });
             }
-            if content.eq_ignore_ascii_case("true") || content.eq_ignore_ascii_case("false") {
+            if content.eq_ignore_ascii_case("true")
+                || content.eq_ignore_ascii_case("false")
+                // `current_schemas` の引数の引用付き `"null"` も、キーワードと区別する印を同じ形で付ける。
+                || (content.eq_ignore_ascii_case("null")
+                    && is_current_schemas_argument(&tokens, tokens.len()))
+            {
                 tokens.push(Token::QuotedBoolWord(content.to_string()));
             } else if (mark_quoted_null
                 && (content.eq_ignore_ascii_case("NULL")

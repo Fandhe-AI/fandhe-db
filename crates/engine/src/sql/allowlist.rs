@@ -7514,8 +7514,12 @@ impl<'a> Parser<'a> {
         // 引用付き識別子として `quoted_null` に記録する（Issue #1635 USING 式の列参照保護）。
         let is_alter =
             matches!(tokens.first(), Some(Token::Ident(a)) if a.eq_ignore_ascii_case("ALTER"));
-        let tokens = if tokens.iter().any(|t| {
-            matches!(t, Token::QuotedNull(_)) || (is_alter && matches!(t, Token::QuotedBoolWord(_)))
+        // `current_schemas` の引数の印も同じ扱いにする（引数の解析が引用の位置を読む）。
+        let marked_bool_word =
+            |i: usize| is_alter || lexer::is_quoted_schema_array_argument(original, i);
+        let tokens = if tokens.iter().enumerate().any(|(i, t)| {
+            matches!(t, Token::QuotedNull(_))
+                || (matches!(t, Token::QuotedBoolWord(_)) && marked_bool_word(i))
         }) {
             let demoted = tokens
                 .iter()
@@ -7525,7 +7529,7 @@ impl<'a> Parser<'a> {
                         quoted_null.push(i);
                         Token::Ident(s.clone())
                     }
-                    Token::QuotedBoolWord(s) if is_alter => {
+                    Token::QuotedBoolWord(s) if marked_bool_word(i) => {
                         quoted_null.push(i);
                         Token::Ident(s.clone())
                     }
@@ -13728,6 +13732,18 @@ impl<'a> Parser<'a> {
         Ok(Expr::Call { name, args })
     }
 
+    /// 現在位置（任意個の `(` を挟む）が引用付きの `"true"`・`"false"`・`"null"` か。
+    /// 引用の位置は、字句段が `current_schemas` の引数に残した印から [`Self::new`] が記録する。
+    fn starts_with_quoted_keyword(&self) -> bool {
+        let mut i = self.pos;
+        while matches!(self.tokens.get(i), Some(Token::Punct('('))) {
+            i = i.saturating_add(1);
+        }
+        self.quoted_null.contains(&i)
+            && matches!(self.tokens.get(i), Some(Token::Ident(w))
+                if ["true", "false", "null"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+    }
+
     /// 関数呼び出し式 `<name> '(' [expr {',' expr}] ')'` を解析する。呼び出し元は
     /// 直前に `name` を消費済みで、次のトークンが `'('` である前提（`peek` 済み）。
     ///
@@ -13940,6 +13956,13 @@ impl<'a> Parser<'a> {
             // 距離関数の引数の裸の `NULL` はリテラルとして受理し、評価時に NULL 伝播させる。
             || is_distance_fn_call
             || crate::sql::json_fn::is_json_fn_name(&name.to_ascii_lowercase());
+        let is_schema_array_call = name.eq_ignore_ascii_case("current_schemas");
+        // 引用付きの真偽語・`NULL` は列参照。下の正規化で定数にしないよう、引数を読む前に拒否する。
+        if is_schema_array_call && self.starts_with_quoted_keyword() {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "current_schemas() accepts only a boolean constant",
+            ));
+        }
         let mut args = Vec::new();
         if !matches!(self.peek(), Some(Token::Punct(')'))) {
             args.push(
@@ -13960,7 +13983,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(')')?;
         self.consume_expr_node()?;
         // 真偽語・`NULL` を列参照の `Ident` のまま残すと、列の検査が偽の `42703` にする。
-        if name.eq_ignore_ascii_case("current_schemas") {
+        if is_schema_array_call {
             args = args.into_iter().map(normalize_keyword_argument).collect();
         }
         Ok(Expr::Call { name, args })
@@ -25274,10 +25297,14 @@ fn parse_join_schema_fn_leaf(
     let word =
         |n: usize, w: &str| matches!(at(n), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
     let paren = |n: usize| matches!(at(n), Some(Token::Punct('(')));
-    let is_col = matches!(
-        at(0),
-        Some(Token::Ident(_) | Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. })
-    );
+    // 裸の `true`・`false`・`null` はキーワードなので、同じ名前の列として読まない。
+    let is_col = match at(0) {
+        Some(Token::Ident(w)) => !["true", "false", "null"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k)),
+        Some(Token::QuotedBoolWord(_) | Token::QualifiedIdent { .. }) => true,
+        _ => false,
+    };
     let op = match at(1) {
         Some(Token::Punct('=')) => BinOp::Eq,
         Some(Token::Punct('<')) => BinOp::Lt,
@@ -25303,8 +25330,19 @@ fn parse_join_schema_fn_leaf(
         p.expect_punct(')')?;
     }
     let is_call = |e: &Expr, fname: &str| matches!(e, Expr::Call { name, .. } if name.eq_ignore_ascii_case(fname));
+    // 引数は定数だけ。葉は左辺の表へ押し下げるため、列名を含む引数は構文段で拒否する。
+    let is_constant_call = |e: &Expr| {
+        matches!(e, Expr::Call { name, args } if name.eq_ignore_ascii_case("current_schemas")
+        && args.iter().all(|a| match a {
+            Expr::Null => true,
+            Expr::Cast { expr, ty: crate::sql::cast::CastType::Bool } => {
+                matches!(**expr, Expr::String(_) | Expr::Null)
+            }
+            _ => false,
+        }))
+    };
     let shape_ok = if any {
-        is_call(&rhs, "current_schemas")
+        is_constant_call(&rhs)
     } else if value {
         is_call(&rhs, "current_schema")
     } else {
@@ -25313,7 +25351,7 @@ fn parse_join_schema_fn_leaf(
             // 添字は数値リテラルだけ。葉は左辺の表へ押し下げるため、列名を含む式は
             // もう一方の表や曖昧な列を黙って左辺の列として解決してしまう。
             Expr::Subscript { base, subscript: ArraySubscript::Index(index) }
-                if is_call(base, "current_schemas") && matches!(**index, Expr::Number(_))
+                if is_constant_call(base) && matches!(**index, Expr::Number(_))
         )
     };
     if !shape_ok {

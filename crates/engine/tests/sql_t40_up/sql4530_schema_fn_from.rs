@@ -171,6 +171,7 @@ fn join_conditions_accept_schema_functions() {
 }
 
 /// JOIN の条件の添字は数値リテラルだけを受理する。列名を含む式は、左辺の表へ押し下げて解決せず拒否する。
+// tracked: #4530
 // intentional: docs/design/system-catalog-tenant-boundary.md
 #[test]
 fn join_subscript_accepts_only_numeric_literals() {
@@ -206,7 +207,7 @@ fn join_subscript_accepts_only_numeric_literals() {
 }
 
 /// `DECLARE` の問い合わせは開かない。CTE の本体と派生表の中の 2 関数はビュー本文の文法で閉じる。
-// intentional: docs/design/system-catalog-tenant-boundary.md
+// tracked: #4530
 #[test]
 fn cursor_cte_body_and_derived_table_stay_closed() {
     let (core, _g) = world("sql4530-inner", false);
@@ -337,7 +338,9 @@ fn prepared_statement_follows_the_current_path() {
     }
 }
 
-/// 開かない文脈は固定文言で閉じ、何も作らず、行も変えない。
+/// 開かない文脈は固定文言で閉じ、何も作らず、行も変えない。定義の文脈は意図した拒否で、
+/// CTAS・`INSERT ... SELECT`・`EXPLAIN`・FROM のある文の裸の形は未対応。
+// tracked: #4530
 // intentional: docs/design/schema-tenant-namespace.md
 #[test]
 fn definition_and_write_contexts_stay_closed() {
@@ -362,23 +365,38 @@ fn definition_and_write_contexts_stay_closed() {
         assert_eq!(run(&core, &mut s, sql), FIXED, "{sql}");
     }
     // 定義ごとの構文・束縛の検査で閉じる形。
-    for sql in [
-        "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT DEFAULT current_schema())",
-        "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT CHECK (n = current_schema()))",
-        "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT, g TEXT GENERATED ALWAYS AS (current_schema()) STORED)",
-        "CREATE INDEX i ON n ((ns || current_schema()))",
-        "CREATE INDEX i ON n (id) WHERE ns = current_schema()",
-        "CREATE POLICY p ON n USING (ns = current_schema())",
-        "ALTER TABLE n ALTER COLUMN ns TYPE TEXT USING current_schema()",
-        "CREATE FUNCTION f(a text) RETURNS text AS current_schema()",
+    for (sql, want) in [
+        (
+            "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT DEFAULT current_schema())",
+            "42601|unsupported SQL syntax: only built-in functions are allowed in a constant expression",
+        ),
+        (
+            "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT CHECK (n = current_schema()))",
+            "42601|unsupported SQL syntax: CHECK constraint predicate must not call non-builtin function current_schema()",
+        ),
+        (
+            "CREATE TABLE v (id BIGINT PRIMARY KEY, n TEXT, g TEXT GENERATED ALWAYS AS (current_schema()) STORED)",
+            "42P17|user-defined functions in generated column expressions are not supported",
+        ),
+        (
+            "CREATE INDEX i ON n ((ns || current_schema()))",
+            "0A000|feature not supported: user-defined functions in index expressions are not supported",
+        ),
+        (
+            "CREATE INDEX i ON n (id) WHERE ns = current_schema()",
+            "0A000|feature not supported: user-defined functions in index predicates are not supported",
+        ),
+        ("CREATE POLICY p ON n USING (ns = current_schema())", FIXED),
+        (
+            "ALTER TABLE n ALTER COLUMN ns TYPE TEXT USING current_schema()",
+            "42601|unsupported SQL syntax: only built-in functions are allowed in a USING expression",
+        ),
+        (
+            "CREATE FUNCTION f(a text) RETURNS text AS current_schema()",
+            "42883|undefined function: function current_schema does not exist",
+        ),
     ] {
-        let r = run(&core, &mut s, sql);
-        assert!(
-            ["0A000|", "42601|", "42883|", "42P17|"]
-                .iter()
-                .any(|c| r.starts_with(c)),
-            "{sql}: {r}"
-        );
+        assert_eq!(run(&core, &mut s, sql), want, "{sql}");
     }
     assert!(run(&core, &mut s, "SELECT id FROM v LIMIT 1").starts_with("42P01|"));
     // FROM のある文の裸の形は列参照のまま。
@@ -391,6 +409,7 @@ fn definition_and_write_contexts_stay_closed() {
 }
 
 /// 行ロック句・副文の `RETURNING` は、writer の競合や Describe でも開かない。CTE・ビュー読み・ルーチン本体は受理する。
+// tracked: #4530
 // intentional: docs/design/schema-tenant-namespace.md
 #[test]
 fn locking_and_substatement_paths_stay_closed() {
@@ -424,7 +443,40 @@ fn locking_and_substatement_paths_stay_closed() {
     let (Err(d), Err(e)) = (described, executed) else {
         panic!("substatement RETURNING must stay closed")
     };
-    assert_eq!(d.wire_code(), e.wire_code());
+    for err in [d, e] {
+        assert_eq!(err.wire_code(), "0A000");
+        assert_eq!(
+            format!("{}|{err}", err.wire_code()),
+            FIXED,
+            "substatement RETURNING"
+        );
+    }
+}
+
+/// `COPY ... TO` の問い合わせは開かない（autocommit と明示 Tx の両方）。
+// tracked: #4530
+#[test]
+fn copy_to_query_stays_closed() {
+    let (core, _g) = world("sql4530-copy", false);
+    let mut s = session_for("alice");
+    for sql in [
+        "COPY (SELECT current_schema() FROM n) TO STDOUT",
+        "COPY (SELECT id FROM n WHERE ns = current_schema()) TO STDOUT",
+        "COPY (SELECT count(*) FROM n WHERE ns = current_schema()) TO STDOUT",
+        "COPY (SELECT id FROM n WHERE ns = ANY (current_schemas(false))) TO STDOUT",
+    ] {
+        let Err(e) = core.begin_copy(&ctx("alice"), &s, sql) else {
+            panic!("{sql}")
+        };
+        assert_eq!(format!("{}|{e}", e.wire_code()), FIXED, "{sql}");
+        let mut t = core.new_session_transaction();
+        tx_ok(&core, &mut s, &mut t, "BEGIN");
+        let Err(e) = core.begin_copy_in_txn(&ctx("alice"), &s, &mut t, sql) else {
+            panic!("{sql}")
+        };
+        assert_eq!(format!("{}|{e}", e.wire_code()), FIXED, "{sql}");
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    }
 }
 
 /// 外側の条件・射影に書いた形は、CTE・ビュー読み・ルーチン本体の中でも受理する。
@@ -594,4 +646,191 @@ fn using_plan_accepts_schema_functions() {
         "SELECT current_schema() FROM files WHERE path = current_schema() {tail}"
     ));
     assert_eq!(selected, (cells(&[&text("public")]), want.1));
+}
+
+/// 列・引用付き語・キーワードの取り違えを調べる文。表 `k` は引数の名前と同じ列を持ち、`k0` は持たない。
+fn keyword_probes() -> (EngineCore, crate::temp_db::CleanupGuard) {
+    let (core, g) = world("sql4530-keyword", false);
+    for q in [
+        "CREATE TABLE k (id BIGINT PRIMARY KEY, ns TEXT, t BOOLEAN, f BOOLEAN, \
+         \"true\" BOOLEAN, \"false\" BOOLEAN, \"null\" BOOLEAN)",
+        "INSERT INTO k (id, ns, t, f, \"true\", \"false\", \"null\") \
+         VALUES (1, 'public', false, true, false, true, true)",
+        "CREATE TABLE k0 (id BIGINT PRIMARY KEY, ns TEXT)",
+        "INSERT INTO k0 (id, ns) VALUES (1, 'public')",
+    ] {
+        auto(&core, "alice", q);
+    }
+    (core, g)
+}
+
+/// `current_schemas` の引数は真偽の定数だけ。列名（引用付きの真偽語・`NULL` を含む）を定数として読まない。
+// tracked: #4530
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn column_names_are_not_read_as_boolean_constants() {
+    let (core, _g) = keyword_probes();
+    let mut s = session_for("alice");
+    let mut wrong = Vec::new();
+    for arg in [
+        "t",
+        "f",
+        "\"t\"",
+        "\"f\"",
+        "\"true\"",
+        "\"false\"",
+        "\"null\"",
+        "(\"true\")",
+        "((t))",
+        "nosuch",
+        "t::boolean",
+        "CAST(f AS boolean)",
+    ] {
+        for table in ["k", "k0"] {
+            // 引用付きの語は構文段で閉じる。裸の名前は束縛で、JOIN の葉は構文の形で閉じる。
+            let quoted_keyword = ["true", "false", "null"]
+                .iter()
+                .any(|w| arg.contains(&format!("\"{w}\"")));
+            let (scan, join, fromless) = if quoted_keyword {
+                ("0A000", "0A000", "0A000")
+            } else {
+                ("0A000", "42601", "42703")
+            };
+            for (sql, want) in [
+                (
+                    format!("SELECT current_schemas({arg}) FROM public.{table}"),
+                    scan,
+                ),
+                (
+                    format!(
+                        "SELECT id FROM public.{table} WHERE ns = ANY (current_schemas({arg}))"
+                    ),
+                    scan,
+                ),
+                (
+                    format!(
+                        "SELECT id FROM public.{table} t WHERE ns = (current_schemas({arg}))[1]"
+                    ),
+                    scan,
+                ),
+                (
+                    format!(
+                        "SELECT a.id FROM public.{table} a JOIN public.m b ON a.id = b.id \
+                         AND a.ns = ANY (current_schemas({arg}))"
+                    ),
+                    join,
+                ),
+                (
+                    format!(
+                        "SELECT a.id FROM public.{table} a JOIN public.m b ON a.id = b.id \
+                         WHERE a.ns = (current_schemas({arg}))[1]"
+                    ),
+                    join,
+                ),
+                (format!("SELECT current_schemas({arg})"), fromless),
+            ] {
+                let mut t = core.new_session_transaction();
+                let extended = verdict(&wire_ext(&core, "alice", &mut s, &mut t, &sql));
+                for r in [run(&core, &mut s, &sql), extended] {
+                    if !r.starts_with(&format!("{want}|")) {
+                        wrong.push(format!("{sql} => {r}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// 裸のキーワードと型を付けた定数は、同じ名前の列がある表でも定数のまま（FROM の無い形と同じ値）。
+#[test]
+fn keyword_arguments_stay_constants() {
+    let (core, _g) = keyword_probes();
+    let mut s = session_for("alice");
+    for arg in [
+        "true",
+        "false",
+        "TRUE",
+        "NULL",
+        "'t'::boolean",
+        "'f'::boolean",
+    ] {
+        let fromless = run(&core, &mut s, &format!("SELECT current_schemas({arg})"));
+        assert!(fromless.starts_with("rows"), "{arg}: {fromless}");
+        for table in ["k", "k0"] {
+            let sql = format!("SELECT current_schemas({arg}) FROM public.{table}");
+            assert_eq!(run(&core, &mut s, &sql), fromless, "{sql}");
+        }
+    }
+}
+
+/// 引数の位置の `$n` は構文として受理しない（FROM の有無を問わない）。
+// tracked: #4530
+#[test]
+fn parameter_argument_is_not_accepted() {
+    let (core, _g) = keyword_probes();
+    for sql in [
+        "SELECT current_schemas($1)",
+        "SELECT current_schemas($1) FROM public.k",
+        "SELECT id FROM public.k WHERE ns = ANY (current_schemas($1))",
+        "SELECT a.id FROM public.k a JOIN public.m b ON a.id = b.id AND a.ns = ANY (current_schemas($1))",
+    ] {
+        let got = core.parse_sql_prepared(sql).map(|_| ()).map_err(|e| e.wire_code());
+        assert_eq!(got, Err("42601"), "{sql}");
+    }
+}
+
+/// JOIN の条件の葉は、裸の `true`・`false`・`null` を左辺の列として読まない。
+// intentional: docs/design/system-catalog-tenant-boundary.md
+#[test]
+fn join_leaf_does_not_read_keywords_as_columns() {
+    let (core, _g) = keyword_probes();
+    let mut s = session_for("alice");
+    for q in [
+        "CREATE TABLE kk (id BIGINT PRIMARY KEY, \"null\" TEXT, \"true\" TEXT)",
+        "INSERT INTO kk (id, \"null\", \"true\") VALUES (1, 'public', 'public')",
+    ] {
+        auto(&core, "alice", q);
+    }
+    for lhs in ["null", "true", "NULL"] {
+        let sql = format!(
+            "SELECT a.id FROM public.kk a JOIN public.m b ON a.id = b.id WHERE {lhs} = current_schema()"
+        );
+        let r = run(&core, &mut s, &sql);
+        assert!(r.starts_with("42601|"), "{sql}: {r}");
+    }
+}
+
+/// 引数の引用の印は、同じ字面の表名・列名の並びに影響しない。
+#[test]
+fn quoted_words_after_a_same_named_relation_stay_identifiers() {
+    let (core, _g) = world("sql4530-relname", false);
+    let mut s = session_for("alice");
+    let mut out = Vec::new();
+    for sql in [
+        "CREATE TABLE current_schemas (\"true\" BOOLEAN, id BIGINT PRIMARY KEY)",
+        "INSERT INTO current_schemas (\"true\", id) VALUES (true, 1)",
+        "SELECT id FROM current_schemas WHERE \"true\" = true",
+        "CREATE TABLE public.current_schemas2 (id BIGINT PRIMARY KEY, \"null\" TEXT)",
+        "CREATE SCHEMA q",
+        "CREATE TABLE q.current_schemas (\"null\" TEXT, id BIGINT PRIMARY KEY)",
+        "INSERT INTO q.current_schemas (\"null\", id) VALUES ('x', 1)",
+        "SELECT \"null\" FROM q.current_schemas",
+        "CREATE TABLE q.one (id BIGINT PRIMARY KEY)",
+        "CREATE SCHEMA r",
+        "CREATE TABLE r.current_schemas (\"true\" BIGINT PRIMARY KEY)",
+        "INSERT INTO r.current_schemas (\"true\") VALUES (1)",
+        "SELECT \"true\" FROM r.current_schemas",
+        "CREATE INDEX cs_i ON r.current_schemas (\"true\")",
+        "CREATE TABLE r.child (id BIGINT PRIMARY KEY, p BIGINT REFERENCES r.current_schemas (\"true\"))",
+    ] {
+        out.push(format!("{sql} => {}", run(&core, &mut s, sql)));
+    }
+    assert!(
+        out.iter().all(|r| !["0A000|", "42601|", "42703|"]
+            .iter()
+            .any(|c| r.contains(&format!("=> {c}")))),
+        "{}",
+        out.join("\n")
+    );
 }

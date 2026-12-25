@@ -9,8 +9,8 @@
 
 ### Changed
 
-- `current_schema()`・`current_schemas()` を表を読む `SELECT`（選択リスト・`WHERE`・`JOIN` の条件）で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。
-  BREAKING CHANGE: 受理しない文脈の拒否の文言を `current_schema() is not supported in this context` に変えた。ビュー・matview の本文の 2 関数は定義の形によらず `0A000` になる。
+- `current_schema()`・`current_schemas()` を表を読む `SELECT`（選択リスト・`WHERE`・`JOIN` の条件）で受理した（Issue #4530・TABLE-27 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P6 の実装（#4530）」）。公開 API の変更はない。`current_schemas` の引数の引用付き `"true"`・`"false"`・`"null"` は、定数ではなく列参照として `0A000` にする（FROM の無い `SELECT` も同じ。従来は定数として値を返した）。
+  BREAKING CHANGE: FROM の無い `SELECT` の `current_schemas("true")`・`("false")`・`("null")` は `0A000` になる。受理しない文脈の拒否の文言を `current_schema() is not supported in this context` に変えた。ビュー・matview の本文の 2 関数は定義の形によらず `0A000` になる。
 - `version()`・`current_database()`・`current_setting()`・`set_config()` を FROM の無い `SELECT` で受理した（Issue #4528・SQL-43 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P4 の実装（#4528）」）。`set_config` で変えられるのは `TimeZone` だけ。起動パラメータ `database` を `current_database()` の値にする。
   BREAKING CHANGE: 4 名は予約名になり、同名の関数は作れない（保存済みの同名の関数は読み込まない）。公開 enum `sql::allowlist::SqlSurfaceError` に variant `UndefinedSetting` を追加した。`database` を重複指定した StartupMessage は拒否する。公開 API に `sql::session_settings`・`SessionState::bind_database_name`・`SessionState::current_database` を追加した。
 - `OPERATOR(pg_catalog.~)`（`~*`・`!~`・`!~*` も）と `COLLATE pg_catalog.default`／`"default"` を受理するようにした（Issue #4527・SQL-55・TABLE-28 ポインタ。範囲と PG17 との差は [regex-matcher.md](docs/design/regex-matcher.md)・[icu-collator-adoption.md](docs/design/icu-collator-adoption.md)）。一覧外の `OPERATOR()` と索引要素の `default` は `0A000`。

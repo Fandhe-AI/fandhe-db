@@ -474,7 +474,7 @@ TABLE-27 (3) のポインタ。セッション変数 `search_path` を engine �
   `current_schemas(true|false|NULL)`（配列型のため、既存の配列値の規約どおり投影と `CAST` の被演算子だけ。
   `CASE`／`COALESCE` 等へ流すと `0A000`）。
   それ以外の文脈（書き込み文・`DEFAULT`・CHECK・索引・ビュー本文・UDF 定義）は
-  束縛のスコープが無いため `0A000`（固定文言）で fail-closed。引数の arity 違反と非 bool は `42883`
+  束縛のスコープが無いため `0A000`（固定文言）で fail-closed。引数の arity 違反と非 bool は `42883`。列参照・式の引数は `0A000`（#4530。名前が `t`・`f`・引用付きの `"true"` 等でも定数として読まない）
 - **解決規則**: path の各要素を展開（`$user` は handshake の username だけから。未設定なら飛ばす）し、
   実在する要素だけを重複除去して並べる。`public`・`pg_catalog`・`information_schema` は常に実在、
   `pg_temp` はセッションに一時表があるときだけ実在、それ以外は `(呼び出し元テナント, 名前)` の

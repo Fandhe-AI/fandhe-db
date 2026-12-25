@@ -10695,9 +10695,9 @@ fn schema_fn_bool_arg(arg: &Expr) -> Result<Option<bool>, SqlSurfaceError> {
     };
     match arg {
         Expr::Null => Ok(None),
-        // 拡張クエリの Bind は真偽の `$n` を `Ident("true"/"false")` へ置き換える。
-        Expr::Ident(n) if n.eq_ignore_ascii_case("null") => Ok(None),
-        Expr::Ident(n) => parse(n).map(Some).ok_or_else(schema_fn_unsupported),
+        // 裸の真偽語・`NULL`（拡張クエリの `$n` を含む）は構文段が `Cast`／`Null` へ直す。
+        // ここへ残る `Ident` は列参照なので、名前を真偽値として読まない（`t`・`f` という列を含む）。
+        Expr::Ident(_) => Err(schema_fn_unsupported()),
         Expr::Cast {
             expr,
             ty: crate::sql::cast::CastType::Bool,
