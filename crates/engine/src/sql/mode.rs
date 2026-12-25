@@ -231,6 +231,9 @@ pub struct SessionState {
     /// `Box<str>`: `SessionState` を抱える `sql::transaction::TxnState` の enum 内サイズ差（clippy
     /// `large_enum_variant`）を増やさないため、`String` より小さい表現にする。
     resolution_tenant: Option<Box<str>>,
+    /// `current_database()` の値（Issue #4528）。認証層が認証成功後に 1 回だけ束縛する表示専用の値で、
+    /// テナントの決定には使わない。`None` は固定値。
+    database: Option<Box<str>>,
     /// `row_security = off` か（RLS-13。既定は `false` = on）。`#[derive(Default)]` で既定が on に
     /// なるよう、否定形で持つ。利用者ポリシーの適用可否だけに作用し、テナント境界には作用しない
     /// （判定は [`crate::sql::policy_applicability::decide`]）。ROLLBACK／abort の巻き戻しで取り消される。
@@ -316,6 +319,7 @@ impl SessionState {
             search_path_epoch,
             session_user,
             resolution_tenant,
+            database,
             row_security_off,
             row_security_reset_off,
             statement_timeout_ms,
@@ -346,6 +350,7 @@ impl SessionState {
             search_path_epoch: *search_path_epoch,
             session_user: session_user.clone(),
             resolution_tenant: resolution_tenant.clone(),
+            database: database.clone(),
             row_security_off: *row_security_off,
             row_security_reset_off: *row_security_reset_off,
             statement_timeout_ms: *statement_timeout_ms,
@@ -382,6 +387,7 @@ impl SessionState {
             search_path_epoch,
             session_user: _,
             resolution_tenant: _,
+            database: _,
             row_security_off,
             row_security_reset_off: _,
             statement_timeout_ms,
@@ -435,6 +441,7 @@ impl SessionState {
             search_path_epoch: _,
             session_user: _,
             resolution_tenant: _,
+            database: _,
             row_security_off,
             row_security_reset_off,
             statement_timeout_ms,
@@ -486,6 +493,7 @@ impl SessionState {
             search_path_epoch,
             session_user,
             resolution_tenant,
+            database,
             row_security_off,
             row_security_reset_off,
             statement_timeout_ms,
@@ -519,6 +527,7 @@ impl SessionState {
             search_path_epoch: *search_path_epoch,
             session_user: session_user.clone(),
             resolution_tenant: resolution_tenant.clone(),
+            database: database.clone(),
             row_security_off: *row_security_off,
             row_security_reset_off: *row_security_reset_off,
             statement_timeout_ms: *statement_timeout_ms,
@@ -645,6 +654,22 @@ impl SessionState {
     /// （SQL 文経由の経路は持たない。`allow_ddl` と同じ。TABLE-27・Issue #1715・ADR D6）。
     pub fn set_session_user(&mut self, username: &str) {
         self.session_user = Some(std::sync::Arc::from(username));
+    }
+
+    /// 接続が要求したデータベース名を束縛する。認証層が認証成功後に 1 回だけ呼ぶ契約。
+    ///
+    /// 指定が無い・識別子の規則（TABLE-6）に合わない値は固定値に倒し、エラーにしない。
+    pub fn bind_database_name(&mut self, requested: Option<&str>) {
+        self.database = requested
+            .filter(|name| crate::catalog::validate_identifier(name).is_ok())
+            .map(Box::from);
+    }
+
+    /// `current_database()` の値（Issue #4528。`pg_database.datname` もこれを読む）。
+    pub fn current_database(&self) -> &str {
+        self.database
+            .as_deref()
+            .unwrap_or(crate::sql::session_settings::DEFAULT_DATABASE_NAME)
     }
 
     /// セッションの現在の TimeZone。
@@ -1286,6 +1311,35 @@ mod tests {
         assert_eq!(session_b.search_mode(), None);
     }
 
+    #[test]
+    fn database_name_is_bound_only_when_it_is_a_valid_identifier() {
+        let default = crate::sql::session_settings::DEFAULT_DATABASE_NAME;
+        let mut s = SessionState::default();
+        assert_eq!(s.current_database(), default);
+        s.bind_database_name(Some("app_db"));
+        assert_eq!(s.current_database(), "app_db");
+        let long = "a".repeat(64);
+        for bad in ["", "1db", "my-db", "d b", "データ", long.as_str()] {
+            s.bind_database_name(Some(bad));
+            assert_eq!(s.current_database(), default, "{bad}");
+        }
+        s.bind_database_name(None);
+        assert_eq!(s.current_database(), default);
+    }
+
+    #[test]
+    fn database_name_survives_setting_resets() {
+        let mut s = SessionState::default();
+        s.bind_database_name(Some("app_db"));
+        let base = SessionState::default();
+        s.restore_settings_from(&base);
+        s.reset_all_settings().expect("reset all");
+        assert_eq!(s.current_database(), "app_db");
+        let next = s.discard_all_reset().expect("discard all");
+        assert_eq!(next.current_database(), "app_db");
+        assert_eq!(next.trigger_subject_snapshot().current_database(), "app_db");
+    }
+
     /// `DISCARD ALL`（Issue #3545）: 認証時に束縛した値は残り、それ以外は起動時の値・既定へ戻る。
     #[test]
     fn discard_all_reset_keeps_bound_values_and_restores_startup_values() {
@@ -1418,6 +1472,7 @@ mod tests {
             search_path_epoch,
             session_user: _,
             resolution_tenant: _,
+            database: _,
             row_security_off,
             row_security_reset_off: _,
             statement_timeout_ms,

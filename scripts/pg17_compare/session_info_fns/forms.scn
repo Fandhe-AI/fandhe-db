@@ -1,0 +1,30 @@
+# Issue #4528（SQL-43 のポインタ）: 棚卸しの呼び出し形と 4 関数の値・列名・型 OID。
+# === 簡易クエリ
+Q select pg_catalog.version()
+Q SELECT version();
+Q SELECT version(), current_setting('server_version_num')::integer as numeric_version
+Q select current_database()
+Q SELECT current_setting('server_version'), current_setting('client_encoding'), current_setting('timezone')
+Q SELECT current_setting(NULL)
+# === 拡張クエリ（Describe を含む）
+P v1 select pg_catalog.version()
+D S v1
+B pv1 v1
+E pv1
+S
+P v2 SELECT version(), current_setting('server_version_num')::integer as numeric_version
+D S v2
+B pv2 v2
+E pv2
+S
+P v3 select current_database()
+D S v3
+B pv3 v3
+E pv3
+S
+P s1 SELECT set_config('TimeZone', $1, false)
+D S s1
+B ps1 s1 Asia/Tokyo
+D P ps1
+E ps1
+SP

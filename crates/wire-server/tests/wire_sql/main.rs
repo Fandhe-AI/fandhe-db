@@ -69,6 +69,7 @@ mod wire_search_path;
 mod wire_sequence_ddl;
 mod wire_sequence_nextval;
 mod wire_sequence_setval;
+mod wire_session_info_fns;
 mod wire_session_timezone;
 mod wire_set_op_except_all;
 mod wire_set_op_expr_projection;

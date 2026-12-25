@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `version()`・`current_database()`・`current_setting()`・`set_config()` を FROM の無い `SELECT` で受理した（Issue #4528・SQL-43 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P4 の実装（#4528）」）。`set_config` で変えられるのは `TimeZone` だけ。起動パラメータ `database` を `current_database()` の値にする。
+  BREAKING CHANGE: 4 名は予約名になり、同名の関数は作れない（保存済みの同名の関数は読み込まない）。公開 enum `sql::allowlist::SqlSurfaceError` に variant `UndefinedSetting` を追加した。`database` を重複指定した StartupMessage は拒否する。公開 API に `sql::session_settings`・`SessionState::bind_database_name`・`SessionState::current_database` を追加した。
 - `OPERATOR(pg_catalog.~)`（`~*`・`!~`・`!~*` も）と `COLLATE pg_catalog.default`／`"default"` を受理するようにした（Issue #4527・SQL-55・TABLE-28 ポインタ。範囲と PG17 との差は [regex-matcher.md](docs/design/regex-matcher.md)・[icu-collator-adoption.md](docs/design/icu-collator-adoption.md)）。一覧外の `OPERATOR()` と索引要素の `default` は `0A000`。
   BREAKING CHANGE: 公開 enum `collation::Collation` に variant `Default` を追加した（網羅 `match` の下流は腕の追加が必要）。
 - `UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の `RETURNING` の式で、VECTOR・HALFVEC・INT8VEC・BIT の source 列を `SELECT` が受理する位置で参照できるようにした（Issue #4588・SQL-53・SQL-79 ポインタ。範囲は [sql-returning.md](docs/design/sql-returning.md)「Issue #4588」）。公開 API の変更はない。**挙動の変更**: 従来 `0A000` だった文が対象行を書き換える。結合 DML の `RETURNING` の `<列> <距離演算子> <文字列>` は従来の `42601` から受理または `0A000` になる。

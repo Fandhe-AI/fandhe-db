@@ -440,8 +440,15 @@ impl EngineCore {
         };
 
         let outcome = if matches!(query, Statement::ConstSelect(_)) {
-            // `FROM` なしの定数式はテーブルを読まないため、定数式の実行本体へ渡す。
-            self.execute_validated_in_session(ctx, session, query)?
+            // `FROM` なしの定数式はテーブルを読まないため、定数式の実行本体へ渡す。接続情報の関数は
+            // 保存する値にしないため、外側の文の値を隠し、スコープを張らない実行本体で拒否する（`0A000`）。
+            match &query {
+                Statement::ConstSelect(v) if crate::sql::const_select::uses_session_info_fn(v) => {
+                    let _mask = crate::sql::session_settings::SessionInfoScope::mask();
+                    self.execute_const_select_src(ctx, session, v, Some(write_txn))?
+                }
+                _ => self.execute_validated_in_session(ctx, session, query)?,
+            }
         } else {
             self.execute_read_statement_with_limits(ctx, session, query, write_txn, limits)?
         };

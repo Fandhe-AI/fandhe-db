@@ -4695,3 +4695,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - テスト: `sql_t40_up/sql4588_returning_source_vector_bit.rs`・`wire_sql/wire_sql53_dml_from_using_returning_expr.rs`。
 - 対象外: SPARSEVEC の式と `bit_length` などの BIT の関数・`||`（理由は `sql-returning.md`「Issue #4588」）。
 - 記録先: `sql-returning.md`「Issue #4588」。
+
+## Issue #4528: `version()`・`current_database()`・`current_setting()`・`set_config()`（SQL-43・TABLE-6 ポインタ。親 #3562）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。
+- 変更: engine の `sql/session_settings.rs`（新設）・`sql/mode.rs`・`sql/const_select.rs`・`sql/udf_call.rs`・`sql/params.rs`・`core.rs` ほか、wire-server の `handshake.rs`。
+- **挙動の変更**: 4 名を予約名にした。`set_config` の `TimeZone` の専用形は `42601` ではなく実行する。`database` の重複指定を拒否する。
+- テスト: `sql_t40_up/sql4528_session_info_fns.rs`・`wire_sql/wire_session_info_fns.rs`。PG17 照合: `scripts/pg17_compare/session_info_fns/`。
+- 対象外: 一般の GUC と変更可能なキーの追加（#4529）、FROM のある文での使用と `pg_database`（#3346）。
+- 記録先: `system-catalog-tenant-boundary.md`「P4 の実装（#4528）」。
