@@ -179,6 +179,7 @@ fn data_modifying_cte_with_schema_fn_main_reads_the_transaction_schema() {
 }
 
 /// FROM なしの主クエリは構文の `42601` で拒否し、副文の行は残らない。
+// tracked: #4530
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn data_modifying_cte_with_fromless_main_is_rejected_without_side_effects() {
