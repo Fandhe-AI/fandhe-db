@@ -193,8 +193,8 @@ pub(crate) fn build_table_schema_with(
     }
     // 解決後の列型に対して `COLLATE` の適用可否を判定する（TABLE-28・Issue #1609。
     // ENUM 解決後の型で判定するため、未登録 ENUM の `42704` が `42804` より先になる）。
-    for column in &columns {
-        check_column_collation(&column.ty, column.collation)?;
+    for column in &mut columns {
+        column.collation = check_column_collation(&column.ty, column.collation)?;
     }
     // TIMESTAMPTZ の TZ 無し既定値は DDL 時点のセッション TimeZone で解釈して固定する
     // （TABLE-33・Issue #1575。PG と同じ）。
@@ -1332,7 +1332,7 @@ fn add_sequence_default_column_in_txn(
         enum_in_txn.then_some(txn),
     )
     .map_err(AlterCheckError::Sql)?;
-    check_column_collation(&ty, stmt.collation).map_err(AlterCheckError::Sql)?;
+    let collation = check_column_collation(&ty, stmt.collation).map_err(AlterCheckError::Sql)?;
     // 型整合（整数 3 型以外・currval は拒否）。保存形の `Sequence` はカタログ層が付けるので捨てる。
     let ColumnDefault::Sequence(seq_name) =
         add_column_default(&stmt.column_name, &ty, literal).map_err(AlterCheckError::Sql)?
@@ -1358,7 +1358,7 @@ fn add_sequence_default_column_in_txn(
         ));
     }
     let mut column = ColumnDef::new(stmt.column_name.clone(), ty, !stmt.not_null);
-    column.collation = stmt.collation;
+    column.collation = collation;
     storage
         .alter_table_add_sequence_default_column_in_txn(
             txn,
@@ -1406,13 +1406,13 @@ fn build_add_column_def(
     write_txn: Option<&redb::WriteTransaction>,
 ) -> Result<ColumnDef, SqlSurfaceError> {
     let ty = resolve_column_type(storage, &stmt.column_type, limits, write_txn)?;
-    check_column_collation(&ty, stmt.collation)?;
+    let collation = check_column_collation(&ty, stmt.collation)?;
     let default = match &stmt.default {
         None => None,
         Some(literal) => Some(add_column_default(&stmt.column_name, &ty, literal)?),
     };
     let mut column = ColumnDef::new(stmt.column_name.clone(), ty, !stmt.not_null);
-    column.collation = stmt.collation;
+    column.collation = collation;
     if let Some(default) = default {
         column = column.with_default(default);
         // TZ 無しの TIMESTAMPTZ 既定値は DDL 時点のセッション TimeZone で固定する（#1575）。
@@ -2208,14 +2208,15 @@ fn execute_constraint_alter_in_txn(
             )
         }
         ValidatedAlterTable::AlterColumnType(stmt) => {
-            let target = prepare_alter_type_in_txn(storage, write_txn, stmt, limits, true)?;
+            let (target, collation) =
+                prepare_alter_type_in_txn(storage, write_txn, stmt, limits, true)?;
             Storage::alter_table_in_shared_txn_with_notes(write_txn, &stmt.table_name, |txn| {
                 let notes = Storage::alter_table_alter_column_type_collated_in_txn(
                     txn,
                     &stmt.table_name,
                     &stmt.column_name,
                     &target,
-                    stmt.collation,
+                    collation,
                     stmt.using.as_ref(),
                 )?;
                 Ok(((), notes, Vec::new()))
@@ -2263,7 +2264,7 @@ fn execute_constraint_alter_in_txn(
 }
 
 /// `ALTER COLUMN TYPE` の事前処理（疑似 `id` の拒否・目標型の解決・照合・変換可否）を write txn 上のスキーマで行い、
-/// 解決した目標型を返す。単独形の Tx 経路と複数アクションの TYPE が共有する。
+/// 解決した目標型と保存する照合を返す。単独形の Tx 経路と複数アクションの TYPE が共有する。
 /// - 前提: DDL 権限ゲートと表の存在確認の後。スキーマは前のアクションの結果を含む
 /// - `enum_in_txn`: 真なら ENUM 型名を write txn 上で解決し、解決後に生存も確かめる
 fn prepare_alter_type_in_txn(
@@ -2272,7 +2273,7 @@ fn prepare_alter_type_in_txn(
     stmt: &ValidatedAlterTableAlterColumnType,
     limits: &SchemaLimits,
     enum_in_txn: bool,
-) -> Result<ColumnType, SqlSurfaceError> {
+) -> Result<(ColumnType, Option<crate::collation::Collation>), SqlSurfaceError> {
     let schema = schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
     reject_pseudo_id_column(&schema, &stmt.column_name)?;
     let target = resolve_alter_target_type(
@@ -2281,12 +2282,12 @@ fn prepare_alter_type_in_txn(
         limits,
         enum_in_txn.then_some(write_txn),
     )?;
-    check_column_collation(&target, stmt.collation)?;
+    let collation = check_column_collation(&target, stmt.collation)?;
     if enum_in_txn {
         ensure_enum_types_alive_in_txn(write_txn, &target)?;
     }
     precheck_alter_type_conversion_with_schema(&schema, stmt, &target)?;
-    Ok(target)
+    Ok((target, collation))
 }
 
 /// 型変更の目標型が ENUM（配列の要素を含む）なら、その型が write txn 上にも存在することを確かめる
@@ -2592,14 +2593,15 @@ fn apply_alter_action_in_txn(
                     }));
                 }
             }
-            let target = prepare_alter_type_in_txn(storage, txn, stmt, limits, enum_in_txn)
-                .map_err(AlterCheckError::Sql)?;
+            let (target, collation) =
+                prepare_alter_type_in_txn(storage, txn, stmt, limits, enum_in_txn)
+                    .map_err(AlterCheckError::Sql)?;
             let notes = Storage::alter_table_alter_column_type_collated_in_txn(
                 txn,
                 table_name,
                 &stmt.column_name,
                 &target,
-                stmt.collation,
+                collation,
                 stmt.using.as_ref(),
             )?;
             // 型変更の DDL 印は現在常に空。返すようになったら、ラッパーを notes 付きへ広げるまで fail-closed。
@@ -3091,14 +3093,14 @@ pub(crate) fn execute_alter_table_alter_column_type(
     let schema = table_schema_or_missing(storage, &stmt.table_name)?;
     reject_pseudo_id_column(&schema, &stmt.column_name)?;
     let target = resolve_alter_target_type(storage, &stmt.column_type, limits, None)?;
-    check_column_collation(&target, stmt.collation)?;
+    let collation = check_column_collation(&target, stmt.collation)?;
     precheck_alter_type_conversion(storage, stmt, &target)?;
     storage
         .alter_table_alter_column_type_collated(
             &stmt.table_name,
             &stmt.column_name,
             &target,
-            stmt.collation,
+            collation,
             stmt.using.as_ref(),
         )
         .map_err(|e| match e {
@@ -3411,12 +3413,13 @@ fn map_alter_column_nullability_error(e: CatalogError) -> SqlSurfaceError {
 /// 持てるのは文字列系（`TEXT`／`VARCHAR`／`CHAR`）だけで、それ以外のスカラー型は `42804`、
 /// 配列は `0A000`（対象外）。照合名の解決（`42704`）は構文段で済んでいるため、判定順は
 /// 名前 → 型になる。`CREATE TABLE`・`ADD COLUMN`・`ALTER COLUMN TYPE` の実行段が共有する。
+/// 戻り値は保存する照合で、明示の既定照合は「指定なし」にする。呼び出し元は戻り値を保存すること。
 fn check_column_collation(
     ty: &ColumnType,
     collation: Option<crate::collation::Collation>,
-) -> Result<(), SqlSurfaceError> {
+) -> Result<Option<crate::collation::Collation>, SqlSurfaceError> {
     if collation.is_none() || crate::collation::is_collatable(ty) {
-        return Ok(());
+        return Ok(collation.filter(|c| *c != crate::collation::Collation::Default));
     }
     if matches!(ty, ColumnType::Array(_)) {
         return Err(SqlSurfaceError::FeatureNotSupported {

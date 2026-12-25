@@ -376,3 +376,46 @@ fn permission_denial_is_identical_regardless_of_existence() {
     }
     assert!(messages.windows(2).all(|w| w[0] == w[1]));
 }
+
+/// 列定義の `COLLATE pg_catalog.default` は照合指定なしとして保存する。型の検査は変わらない。
+// intentional: docs/design/icu-collator-adoption.md
+#[test]
+fn default_collation_is_stored_as_unspecified() {
+    let path = unique_db_path("sql-collate-ddl-default");
+    let _guard = CleanupGuard(path.clone());
+    {
+        let core = open_core(&path);
+        let mut session = ddl_session();
+        for sql in [
+            "CREATE TABLE d (a TEXT COLLATE pg_catalog.default, b TEXT COLLATE \"ja-x-icu\")",
+            "ALTER TABLE d ADD COLUMN c VARCHAR(5) COLLATE \"default\"",
+            "ALTER TABLE d ALTER COLUMN b TYPE TEXT COLLATE pg_catalog.default",
+        ] {
+            run(&core, &mut session, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for (sql, code) in [
+            (
+                "CREATE TABLE x (a INTEGER COLLATE pg_catalog.default)",
+                "42804",
+            ),
+            (
+                "CREATE TABLE x (a TEXT[] COLLATE pg_catalog.default)",
+                "0A000",
+            ),
+            (
+                "CREATE TABLE x (a TEXT COLLATE pg_catalog.default COLLATE \"C\")",
+                "42601",
+            ),
+        ] {
+            assert_eq!(code_of(&core, &mut session, sql), code, "{sql}");
+        }
+    }
+    assert_eq!(
+        collations(&schema_of(&path, "d")),
+        vec![
+            ("a".to_string(), None),
+            ("b".to_string(), None),
+            ("c".to_string(), None),
+        ]
+    );
+}

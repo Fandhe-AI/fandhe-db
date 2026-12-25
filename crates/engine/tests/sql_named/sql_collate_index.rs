@@ -689,3 +689,30 @@ fn group_by_keeps_collation_order_and_skips_icu_dictionary_enumeration() {
     let res = run(&core, "SELECT tc, COUNT(*) FROM docs GROUP BY tc");
     assert_eq!(res.rows.len(), expected_groups("tc").len());
 }
+
+/// 述語の `COLLATE pg_catalog.default` は `C` と同じ計画になる（バイト列順の索引だけが使える）。
+/// 索引の要素への指定は `0A000`。
+// intentional: docs/design/icu-collator-adoption.md
+#[test]
+fn default_collation_plans_like_c_and_is_rejected_on_index_elements() {
+    let path = unique_db_path("sql-collate-index-default");
+    let _guard = CleanupGuard(path.clone());
+    let core = open_core_at(&path, true);
+    for col in COLUMNS {
+        assert_eq!(
+            explain_scalar_line(&core, &format!("{col} COLLATE pg_catalog.default = 'a'")),
+            explain_scalar_line(&core, &format!("{col} COLLATE \"C\" = 'a'")),
+            "{col}"
+        );
+    }
+    for element in [
+        "t0 COLLATE pg_catalog.default",
+        "t0 COLLATE \"default\"",
+        "(t0 COLLATE pg_catalog.default)",
+        "(lower(t0)) COLLATE pg_catalog.default",
+        "(lower(t0) COLLATE pg_catalog.default)",
+    ] {
+        let sql = format!("CREATE INDEX idx_default ON {TABLE} ({element})");
+        assert_eq!(ddl_code(&core, &sql), "0A000", "{sql}");
+    }
+}

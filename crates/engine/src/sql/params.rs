@@ -895,6 +895,20 @@ fn is_noneq_right_boundary(tokens: &[Token], idx: usize, end: usize) -> bool {
     }
 }
 
+/// `idx` から続く `COLLATE <名前>` を読み飛ばした位置を返す（正規表現のパターン `$n` 専用。
+/// 照合名の解決は構文段が担う）。
+fn after_collate_clauses(tokens: &[Token], mut idx: usize) -> usize {
+    while ident_eq_ignore_case(tokens.get(idx), "COLLATE")
+        && matches!(
+            tokens.get(idx + 1),
+            Some(Token::Ident(_) | Token::QuotedCollationName(_))
+        )
+    {
+        idx += 2;
+    }
+    idx
+}
+
 /// `tokens[i]` から始まる非等価の比較演算子（`<`・`>`・`<=`・`>=`・`<>`〔`!=` は字句段で同形〕）の
 /// トークン数。`<=>`（距離演算子）は別トークンなので含まない。
 fn noneq_op_len(tokens: &[Token], i: usize) -> Option<usize> {
@@ -941,11 +955,12 @@ fn noneq_leaf_at(tokens: &[Token], i: usize, start: usize, end: usize) -> Option
                 )
             ) {
                 let rhs = i + 2;
+                let next = after_collate_clauses(tokens, rhs + 1);
                 return (matches!(tokens.get(rhs), Some(Token::Param(_)))
-                    && is_noneq_right_boundary(tokens, rhs + 1, end))
+                    && is_noneq_right_boundary(tokens, next, end))
                 .then_some(NoneqLeaf {
                     kind: NoneqLeafKind::Regex { col: i, rhs },
-                    next: rhs + 1,
+                    next,
                 });
             }
             // パターン 10: `<col> IS [NOT] DISTINCT FROM $n`（右辺は `$n` 単独で直後が右境界）。
@@ -2425,7 +2440,8 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
             || is_update_set_value
             || is_in_expr
             || is_upsert_add
-            || is_sequence_arg)
+            || is_sequence_arg
+            || is_set_config_value_at(tokens, i))
         {
             return Err(SqlSurfaceError::unsupported(format!(
                 "parameter placeholder ${n} is not supported at this position"
@@ -2450,6 +2466,18 @@ fn is_sequence_arg_at(tokens: &[Token], i: usize) -> bool {
             if f.eq_ignore_ascii_case("nextval") || f.eq_ignore_ascii_case("currval"))
         && matches!(at(1), Some(Token::Punct('(')))
         && matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct(')')))
+}
+
+/// `tokens[i]` の `$n` が、`SELECT` 内の `set_config('<キー>', $n, ...)` の値の引数か（Issue #4528）。
+/// キーが `$n` の形は対象外で、位置の拒否（`42601`）になる。
+fn is_set_config_value_at(tokens: &[Token], i: usize) -> bool {
+    let at = |d: usize| i.checked_sub(d).and_then(|j| tokens.get(j));
+    matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
+        && matches!(at(4), Some(Token::Ident(f)) if f.eq_ignore_ascii_case("set_config"))
+        && matches!(at(3), Some(Token::Punct('(')))
+        && matches!(at(2), Some(Token::StringLiteral(_)))
+        && matches!(at(1), Some(Token::Punct(',')))
+        && matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct(',')))
 }
 
 /// `$n` の出現位置の種別（型推論の入力。[`infer_param_positions`] が返す）。
@@ -3435,6 +3463,55 @@ pub fn select_list_distance_param_mask(tokens: &[Token]) -> Vec<bool> {
         prev_is_distance_op = matches!(t, Token::DistanceOp(_));
     }
     Vec::new()
+}
+
+/// 括弧深度 0 の識別子 `returning` の位置（句のキーワードと、別名・列名としての出現の両方）。
+pub(crate) fn depth_zero_returning_idents(tokens: &[Token]) -> Vec<usize> {
+    let mut depth: usize = 0;
+    let mut positions = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            Token::Punct('(') | Token::Punct('[') => depth = depth.saturating_add(1),
+            Token::Punct(')') | Token::Punct(']') => depth = depth.saturating_sub(1),
+            Token::Ident(w) if depth == 0 && w.eq_ignore_ascii_case("RETURNING") => {
+                positions.push(i);
+            }
+            _ => {}
+        }
+    }
+    positions
+}
+
+/// 結合 DML の `RETURNING` 版の [`select_list_distance_param_mask`]（項目ごとに、距離演算子の
+/// 右辺が `$n` かの印）。`idents_after`（構文段が数えた、句のキーワードより後ろの `returning` の数）で
+/// 句の開始を特定する。特定できなければ印を付けない（Describe がすべて検証する）。
+pub(crate) fn returning_distance_param_mask(tokens: &[Token], idents_after: usize) -> Vec<bool> {
+    let positions = depth_zero_returning_idents(tokens);
+    let Some(&start) = positions.iter().rev().nth(idents_after) else {
+        return Vec::new();
+    };
+    let mut depth: usize = 0;
+    let mut prev_is_distance_op = false;
+    let mut item: usize = 0;
+    let mut mask: Vec<bool> = Vec::new();
+    for t in tokens.iter().skip(start.saturating_add(1)) {
+        match t {
+            Token::Punct('(') | Token::Punct('[') => depth = depth.saturating_add(1),
+            Token::Punct(')') | Token::Punct(']') => depth = depth.saturating_sub(1),
+            Token::Punct(',') if depth == 0 => item = item.saturating_add(1),
+            Token::Param(_) if depth == 0 && prev_is_distance_op => {
+                if mask.len() <= item {
+                    mask.resize(item.saturating_add(1), false);
+                }
+                if let Some(slot) = mask.get_mut(item) {
+                    *slot = true;
+                }
+            }
+            _ => {}
+        }
+        prev_is_distance_op = matches!(t, Token::DistanceOp(_));
+    }
+    mask
 }
 
 /// 型付き値の負値（`-` + `$typed:<型>` + 数値）か。

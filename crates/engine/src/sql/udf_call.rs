@@ -301,11 +301,9 @@ pub enum Expr {
         rhs: Box<Expr>,
     },
     /// `<lhs> ~ | ~* | !~ | !~* <pattern>`（正規表現マッチ。対象ビヘイビア: SQL-55。Issue #1787）。
-    /// `pattern` に置けるのは [`Expr::String`] か [`Expr::Null`] だけで、構文段
-    /// （`allowlist::Parser::parse_regex_rest`）がこれを保証する（`$n` は Bind 時に文字列
-    /// リテラルへ置換済み）。`negated` は `!~`／`!~*` と前置 `NOT` の合成結果で、
+    /// `pattern` は [`Expr::String`] か [`Expr::Null`]（後置 `COLLATE` があれば [`Expr::Collate`] で
+    /// 包む）で、構文段（`allowlist::Parser::parse_regex_rest`）が保証する（`$n` は Bind で置換済み）。`negated` は `!~`／`!~*` と前置 `NOT` の合成結果で、
     /// `where_negation` が反転する。左辺・パターンが NULL なら否定の有無に関わらず NULL。
-    /// 変更履歴: 本 variant の追加は `Expr` の網羅的 match を持つ外部コードへの破壊的変更。
     RegexMatch {
         negated: bool,
         case_insensitive: bool,
@@ -2976,6 +2974,11 @@ pub(crate) fn is_reserved_function_name(name: &str) -> bool {
             // 専用束縛。同名の UDF を許すと呼び出せない定義が登録できてしまう（互換性変更）。
             | "CURRENT_SCHEMA"
             | "CURRENT_SCHEMAS"
+            // 接続情報・設定の関数（Issue #4528）。同じ理由で予約する（互換性変更）。
+            | "VERSION"
+            | "CURRENT_DATABASE"
+            | "CURRENT_SETTING"
+            | "SET_CONFIG"
     ) || is_builtin_function_name(name)
         || crate::sql::allowlist::is_aggregate_function_name(name)
 }
@@ -7010,6 +7013,27 @@ fn bind_regex_match(
             "operator does not exist: regular expression match on a non-text operand",
         ));
     }
+    // パターン側の `COLLATE` を剥がす。最も外側が実効で、剥がす段数も予算へ課金する。
+    let mut pattern = pattern;
+    let mut collation = None;
+    while let Expr::Collate {
+        expr,
+        collation: applied,
+    } = pattern
+    {
+        *node_budget = node_budget
+            .checked_sub(1)
+            .ok_or_else(|| SqlSurfaceError::payload_too_large("WHERE expression is too large"))?;
+        collation.get_or_insert(*applied);
+        pattern = expr;
+    }
+    if let Some(collation) = collation {
+        // 左辺の明示照合との食い違いは `42P21`。未結線（非バイト列順）の照合は `0A000`。
+        if let Some(derived) = derive_leaf_collation(lhs, env) {
+            derived.merge(CollDerivation::Explicit(collation))?;
+        }
+        require_wired_collation(Some(collation))?;
+    }
     let (pattern, compiled) = match pattern {
         Expr::Null => (None, None),
         Expr::String(p) => {
@@ -10973,6 +10997,9 @@ fn bind_call(
     }
     if is_schema_fn_name(&lower_name) {
         return bind_schema_fn(&lower_name, args);
+    }
+    if crate::sql::session_settings::is_session_info_fn_name(&lower_name) {
+        return crate::sql::session_settings::bind_session_info_fn(&lower_name, args);
     }
     if crate::sql::json_fn::is_json_fn_name(&lower_name) {
         return crate::sql::json_fn::bind_json_fn(&lower_name, args, env, node_budget);

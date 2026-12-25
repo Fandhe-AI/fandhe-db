@@ -1,0 +1,20 @@
+# Issue #4528: 拒否する形の SQLSTATE。
+Q SELECT current_setting('no_such_key')
+Q SELECT current_setting('fandhe_db.tenant')
+Q SELECT current_setting('server_version', true)
+Q SELECT current_setting()
+Q SELECT current_setting('a', 'b', 'c')
+Q SELECT version(1)
+Q SELECT set_config('server_version', '1', false)
+Q SELECT set_config('role', 'nobody_x', false)
+Q SELECT set_config('session_authorization', 'nobody_x', false)
+Q SELECT set_config('fandhe_db.tenant', 'x', false)
+Q SELECT set_config('row_security', 'off', false)
+Q SELECT set_config('search_path', 'public', false)
+Q SELECT set_config('no_such_key', 'x', false)
+Q SELECT set_config(NULL, 'x', false)
+Q SELECT set_config('TimeZone', 'UTC')
+Q SELECT set_config('TimeZone', 'Bad/Zone', false)
+Q SELECT set_config('TimeZone', 'UTC', 'maybe')
+Q SELECT set_config('TimeZone', 'UTC', false), 1
+Q SELECT * FROM pg_catalog.pg_settings LIMIT 0
