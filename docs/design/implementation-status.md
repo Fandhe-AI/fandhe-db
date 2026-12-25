@@ -3528,13 +3528,13 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 
 - 内容: `FROM` なし `SELECT` の式位置・複数項目・`currval` 単独形・`nextval(NULL)` を畳み込み（`sql::routine_fold`）で評価し、`nextval($n)`・`currval($n)` の `$n`、`public.`・組み込み SCHEMA・`pg_temp` の修飾名を受理した。autocommit は暗黙 Tx、明示 Tx は共有 write txn。DDL を積んだ Tx は `SequenceFunction` と同じ条件で受理。
 - 記録: `sequence-namespace-and-ledger.md`「Issue #4211」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合ハーネスでの再照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式・投影以外の位置などの拒否（受け皿は #4587）、PL/pgSQL 本体の数値変数の `setval`（#4363 で整数変数を受理）、`$n` の引数 OID の regclass 化（#3344）。
+- 対象外・残件: `FROM` つきの受理は #4280 で完了、行に依存する式などは #4587 で受理し、残る拒否の受け皿は #3534、PL/pgSQL 本体の数値変数の `setval`（#4363 で整数変数を受理）、`$n` の引数 OID の regclass 化（#3344）。
 
 ### #4280 `SELECT ... FROM` の投影位置の `nextval`・`currval` を行ごとに払い出す（SQL-40・SQL-80・TABLE-24・TABLE-27 のポインタ）
 
 - 内容: 最上位の単一表走査の実行時に、投影の採番項目を抜き取って残りを走査し、出力行ごと・項目の左から右に採番して位置へ合流する（`sql::sequence_scan`。共有の束縛器の拒否は緩めない）。解決・権限は走査より前に全項目で検査し、行が 0 件なら採番しない。
 - 記録: `sequence-namespace-and-ledger.md`「Issue #4280」。依存・`unsafe`・公開 API・CI 構成の変更なし。PG17 照合は未実施（値は SEQUENCE の定義から決まる絶対値で固定）。
-- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #4587。`ORDER BY`・`LIMIT`・`OFFSET` は #4363 で受理）。
+- 対象外・残件: 行に依存する式・`ORDER BY`・`LIMIT`・`DISTINCT`・集計・窓・サブクエリ・JOIN・一時表・`INSERT ... SELECT` などとの併用の拒否（受け皿は #3534。`ORDER BY`・`LIMIT`・`OFFSET` は #4363、行に依存する式は #4587 で受理）。
 
 ### #3798 `SELECT nextval('<名>')` の単独形を受理する（SQL-80・TABLE-24・TASK-349 のポインタ。親 #3533）
 
@@ -4352,7 +4352,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。PG 17.12 の実測で評価位置を確定し、記録は `sequence-namespace-and-ledger.md`「Issue #4363 実装記録」。
 - 実装: `sql::sequence_scan::split` が `ORDER BY`（採番項目を参照しないキー。序数は付け替え）・`LIMIT`・`OFFSET` を受理し、`OFFSET` は組み替えて読み飛ばし行も採番する。`sql::const_select` は `FROM` なしの `LIMIT 0` を起動しない。`SELECT setval(<名>, <整数変数>)` は `colref_sink::Role::SequenceValue` で整数だけを裸の整数へ置換する。
 - テスト: `sql_t40_up/sql4363_select_sequence_order_limit.rs`・`sql3763_body_sequence.rs`・`wire_sql/wire_sequence_nextval.rs`。
-- 対象外: 残る拒否は `tracked: #4587`。受け皿の付け替え・`intentional:` への切り替えはオーナー判断（#3534 への記録後）。一時表の `SERIAL`・`IDENTITY` は #3604。`EXECUTE ... USING` の `setval` は閉じたまま（#4587）。
+- 対象外: 残る拒否は `tracked: #3534`（#4587 で付け替え）。受け皿の付け替え・`intentional:` への切り替えはオーナー判断（#3534 への記録後）。一時表の `SERIAL`・`IDENTITY` は #3604。`EXECUTE ... USING` の `setval` は #4587 で受理した。
 
 ## Issue #4364: LATERAL を含むビューの作成時の解決と基表への `ADD COLUMN`
 
@@ -4678,3 +4678,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: 内部の commit は確認待ちの対象外。確認が取れないときは Tx を失敗にしてから応答する。
 - テスト: `wire_proto/wire16_sync_unconfirmed_state.rs` と単体テスト。
 - 記録先: `wire-multi-statement.md`「実装記録（#4570）」。
+
+## Issue #4587: SELECT の採番の残る形と、setval の NULL・式の引数（SQL-40・SQL-80・SQL-68・TABLE-24 のポインタ。親 #3534）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。記録は `sequence-namespace-and-ledger.md`「Issue #4587 実装記録」。
+- 実装: `sql::sequence_scan`（参照する列の隠し列・採番後の並べ替え・`WITH TIES`）、`sql::routine_fold`（到達した枝だけの採番）、`sql::const_select`（`WHERE`）、`sql::sequence_fn`・`allowlist`・`plpgsql::subst`（`setval` の引数）、`core/{routine_call,row_lock_exec,plpgsql_host}.rs`。
+- テスト: `sql_t40_up/sql4587_select_sequence_forms.rs`・`sql3763_body_sequence.rs`・`table24_sequence_setval.rs`・`wire_sql/wire_sequence_{nextval,setval}.rs`。
+- 対象外: 一時表の走査を含む残る形は `tracked: #3534`（受け皿は仮置きで、専用 Issue の起票はオーナー判断）。
