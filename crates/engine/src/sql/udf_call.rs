@@ -2970,8 +2970,8 @@ pub(crate) fn is_reserved_function_name(name: &str) -> bool {
             // `setval`／`lastval`（TABLE-24・Issue #1691）は単独の `SELECT` 形としてだけ解釈される。
             | "SETVAL"
             | "LASTVAL"
-            // `current_schema`／`current_schemas`（TABLE-27 (7)・Issue #1718）は FROM なし SELECT の
-            // 専用束縛。同名の UDF を許すと呼び出せない定義が登録できてしまう（互換性変更）。
+            // `current_schema`／`current_schemas`（TABLE-27 (7)・Issue #1718）は `SELECT` の専用束縛
+            // （FROM の有無を問わない）。同名の UDF を許すと呼び出せない定義が登録できる（互換性変更）。
             | "CURRENT_SCHEMA"
             | "CURRENT_SCHEMAS"
             // 接続情報・設定の関数（Issue #4528）。同じ理由で予約する（互換性変更）。
