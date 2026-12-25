@@ -596,6 +596,10 @@ fn collated_column_in_sequence_item_stays_rejected() {
     ] {
         assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
     }
+    // 単純形ビュー越しでも照合の検査は外れない。
+    auto(&core, &mut s, "CREATE VIEW cv AS SELECT s FROM ct").unwrap();
+    let sql = "SELECT CASE WHEN s < 'B' THEN nextval('sq') ELSE 0 END FROM cv";
+    assert_eq!(code(auto(&core, &mut s, sql)), "0A000");
     assert_eq!(consumed(&core, &mut s), 0);
     // 同じ表のバイト順の列は参照できる。
     let sql = "SELECT CASE WHEN p > 'B' THEN nextval('sq') ELSE 0 END FROM ct";
