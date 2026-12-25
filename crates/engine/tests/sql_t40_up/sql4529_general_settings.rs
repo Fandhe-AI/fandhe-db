@@ -305,6 +305,11 @@ fn set_and_reset_change_the_value_and_show_reports_it() {
             "application_name",
             "Web",
         ),
+        (
+            "SET application_name TO \"my-app\"",
+            "application_name",
+            "my-app",
+        ),
         ("SET application_name TO -1.5", "application_name", "-1.5"),
         ("SET application_name TO on", "application_name", "on"),
         ("SET application_name TO DEFAULT", "application_name", ""),
@@ -505,6 +510,7 @@ fn responses_do_not_depend_on_other_tenants() {
     let probes = [
         "SHOW application_name",
         "SHOW transaction_read_only",
+        "SHOW default_transaction_read_only",
         "SHOW role",
         "SHOW role_bob",
         "SELECT pg_is_in_recovery()",
@@ -512,12 +518,21 @@ fn responses_do_not_depend_on_other_tenants() {
     ];
     let observe = |with_others: bool| {
         let (core, _g) = new_core("sql4529-tenants");
+        // 一時表と設定はセッションの状態なので、alice の問い合わせが終わるまで接続を保持する。
+        let mut others = Vec::new();
         if with_others {
             for tenant in ["bob", "carol"] {
                 let mut other = Conn::new(&core, tenant);
-                other.ok("CREATE TEMP TABLE application_name (a TEXT)");
                 other.ok(&format!("CREATE ROLE role_{tenant}"));
+                other.ok(&format!("CREATE TABLE t_{tenant} (id INTEGER PRIMARY KEY)"));
+                other.ok(&format!(
+                    "INSERT INTO t_{tenant} (id) VALUES (1) USING OPERATION_ID 'op-{tenant}'"
+                ));
+                other.ok("CREATE TEMP TABLE application_name (a TEXT)");
                 other.ok("SET application_name = 'other-app'");
+                other.ok("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+                other.ok("BEGIN");
+                others.push(other);
             }
         }
         let mut alice = Conn::new(&core, "alice");

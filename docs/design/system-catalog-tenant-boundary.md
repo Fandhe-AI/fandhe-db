@@ -344,6 +344,7 @@ PG17.11 との差（`scripts/pg17_compare/general_settings/`。受け皿は #356
 | `SET transaction_read_only`・`SET default_transaction_read_only` | 受理 | `42601` |
 | `SET LOCAL <上の可の 5 キー>` | 受理 | `0A000` |
 | `SET application_name = a, b` | `22023` | `42601` |
+| 二重引用符の値が識別子でもハイフン区切りの語でもない（`TO "my app"` 等） | 受理 | `42601` |
 | 上の表の `0A000` の値 | 受理 | `0A000` |
 | `extra_float_digits` の小数・指数・16 進 | 受理（丸める） | `22023` |
 | 引用しない語の値の大小（`TO Foo`） | 小文字化 | そのまま |

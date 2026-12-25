@@ -3,8 +3,9 @@
 //!
 //! - 公開する設定の一覧は [`SETTINGS`] だけ（許可リスト）。一覧に無いキーは、禁止キーと未知のキーを
 //!   区別せず固定文言で拒否する。
-//! - 読み取り関数（`version`・`current_database`・`current_setting`・`pg_is_in_recovery`）は [`SessionInfoScope`] がある文脈（`FROM` なし `SELECT` の実行と Describe）だけで
-//!   束縛できる。無い文脈は `0A000`（fail-closed）。
+//! - 読み取り関数（`version`・`current_database`・`current_setting`・`pg_is_in_recovery`）は
+//!   [`SessionInfoScope`] がある文脈（`FROM` なし `SELECT` の実行と Describe）だけで束縛できる。
+//!   無い文脈は `0A000`（fail-closed）。
 //! - `set_config` は単独項目の専用形だけを最上位の実行入口が解釈し、それ以外は束縛段の `42601` に落ちる。
 
 use std::rc::Rc;

@@ -5,6 +5,10 @@ Q SELECT set_config('application_name', 'ééééééééééééééééééé�
 Q SELECT set_config('application_name', '日本', false)
 Q SET SESSION application_name TO "Web"
 Q SHOW application_name
+Q SET application_name TO "my-app"
+Q SHOW application_name
+Q SET application_name TO "my app"
+Q SHOW application_name
 Q SET application_name TO -1.5
 Q SHOW application_name
 Q SET application_name = a, b

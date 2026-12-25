@@ -28706,7 +28706,9 @@ fn parse_set_general(tokens: &[Token]) -> Result<Option<String>, SqlSurfaceError
         | Some(Token::QuotedBoolWord(w))
         | Some(Token::QuotedNull(w))
         | Some(Token::StringLiteral(w))
-        | Some(Token::Number(w)) => Some(w.clone()),
+        | Some(Token::Number(w))
+        // 字句段はハイフンを含む引用語（`"my-app"`）を位置に依らずこのトークンにする。
+        | Some(Token::QuotedCollationName(w)) => Some(w.clone()),
         Some(Token::Punct(sign @ ('-' | '+'))) => {
             let negative = *sign == '-';
             let n = p.expect_number()?;
@@ -32430,20 +32432,15 @@ fn validate_sql_tokens_impl(
             reset: true,
         }),
         // Issue #4529: 汎用の設定も TimeZone 系より先に判定する（`SET SESSION <名前>` のため）。
-        _ if is_set_statement && set_general_head(tokens).is_some() => {
-            let key = set_general_head(tokens).ok_or(SqlSurfaceError::Internal {
-                detail: "setting head vanished".to_string(),
-            })?;
+        _ if is_set_statement && let Some(key) = set_general_head(tokens) => {
             Ok(Statement::SetSetting {
                 key,
                 value: parse_set_general(tokens)?,
                 reset: false,
             })
         }
-        _ if reset_general_setting(tokens).is_some() => Ok(Statement::SetSetting {
-            key: reset_general_setting(tokens).ok_or(SqlSurfaceError::Internal {
-                detail: "setting head vanished".to_string(),
-            })?,
+        _ if let Some(key) = reset_general_setting(tokens) => Ok(Statement::SetSetting {
+            key,
             value: None,
             reset: true,
         }),
