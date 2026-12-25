@@ -1,0 +1,19 @@
+# Issue #4530: 拡張クエリと Describe。Parse の後の search_path の変更に追随する。
+Q CREATE SCHEMA e4530
+Q CREATE TABLE x4530 (id integer primary key, ns text)
+Q INSERT INTO x4530 VALUES (1, 'public'), (2, 'e4530')
+P s1 SELECT current_schema(), current_schemas(false) FROM x4530 WHERE id = 1
+D S s1
+B p1 s1
+E p1
+S
+Q SET search_path = e4530, public
+D S s1
+B p2 s1
+E p2
+S
+P s2 SELECT id FROM x4530 WHERE ns = ANY (current_schemas(false)) ORDER BY id
+D S s2
+B p3 s2
+E p3
+S

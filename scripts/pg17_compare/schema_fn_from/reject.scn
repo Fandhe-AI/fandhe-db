@@ -1,0 +1,15 @@
+# Issue #4530: 受理しない形（PG17 との差を記録する）。
+Q CREATE TABLE r4530 (id integer primary key, ns text)
+Q INSERT INTO r4530 VALUES (1, 'public')
+Q SELECT current_schema FROM r4530
+Q SELECT current_schemas() FROM r4530
+Q SELECT current_schemas(1) FROM r4530
+Q SELECT current_schema(1) FROM r4530
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE a.ns = ALL (current_schemas(false))
+Q SELECT a.id FROM r4530 a JOIN r4530 b ON a.id = b.id WHERE current_schema() = a.ns
+Q SELECT current_schema() FROM r4530 a JOIN r4530 b ON a.id = b.id
+Q CREATE VIEW v4530 AS SELECT current_schema() AS s FROM r4530
+Q CREATE TABLE c4530 AS SELECT current_schema() AS s FROM r4530
+Q INSERT INTO r4530 (id, ns) SELECT id + 10, current_schema() FROM r4530
+Q EXPLAIN SELECT id FROM r4530 WHERE ns = current_schema()
+Q SELECT * FROM pg_catalog.pg_namespace WHERE nspname = ANY (current_schemas(false))

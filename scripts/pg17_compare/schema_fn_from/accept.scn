@@ -1,0 +1,26 @@
+# Issue #4530（TABLE-27 のポインタ）: 表を読む SELECT の current_schema()・current_schemas()。
+Q CREATE TABLE n4530 (id integer primary key, ns text)
+Q CREATE TABLE m4530 (id integer primary key, ns text)
+Q INSERT INTO n4530 VALUES (1, 'public'), (2, 's4530'), (3, NULL), (4, 'other')
+Q INSERT INTO m4530 VALUES (1, 'public'), (2, 's4530'), (3, NULL), (4, 'x')
+Q CREATE SCHEMA s4530
+Q SET search_path = s4530, public
+# === 選択リスト
+Q SELECT current_schema(), current_schemas(false) FROM n4530 WHERE id = 1
+Q SELECT current_schemas(true), current_schemas(NULL) FROM n4530 WHERE id = 1
+Q SELECT (current_schemas(false))[1], (current_schemas(false))[9] FROM n4530 WHERE id = 1
+# === WHERE
+Q SELECT id FROM n4530 WHERE ns = current_schema() ORDER BY id
+Q SELECT id FROM n4530 WHERE ns = ANY (current_schemas(false)) ORDER BY id
+Q SELECT id FROM n4530 WHERE ns <> ALL (current_schemas(false)) ORDER BY id
+Q SELECT id FROM n4530 WHERE ns = (current_schemas(false))[2] ORDER BY id
+Q SELECT id FROM n4530 WHERE ns = ANY (current_schemas(NULL)) ORDER BY id
+Q SELECT count(*) FROM n4530 WHERE ns = current_schema()
+Q SELECT id FROM n4530 WHERE ns = current_schema() UNION SELECT id FROM m4530 WHERE ns = current_schema()
+Q SELECT id FROM n4530 WHERE EXISTS (SELECT 1 FROM m4530 WHERE ns = current_schema()) ORDER BY id
+# === JOIN の条件
+Q SELECT a.id FROM n4530 a JOIN m4530 b ON a.id = b.id WHERE a.ns = current_schema() ORDER BY a.id
+Q SELECT a.id FROM n4530 a JOIN m4530 b ON a.id = b.id AND b.ns = ANY (current_schemas(false)) ORDER BY a.id
+Q SELECT a.id, b.id FROM n4530 a LEFT JOIN m4530 b ON a.id = b.id AND b.ns = current_schema() ORDER BY a.id
+Q SELECT a.id FROM n4530 a RIGHT JOIN m4530 b ON a.id = b.id WHERE a.ns = (current_schemas(false))[1] ORDER BY a.id
+Q SELECT a.id FROM n4530 a FULL JOIN m4530 b ON a.id = b.id WHERE a.ns >= current_schema() OR b.ns = SOME (current_schemas(false)) ORDER BY a.id

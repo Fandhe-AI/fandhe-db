@@ -1,0 +1,15 @@
+# Issue #4530: 同じ Tx の未 commit の SCHEMA・search_path と、データ変更 CTE の主クエリ。
+Q CREATE TABLE y4530 (id integer primary key, ns text)
+Q INSERT INTO y4530 VALUES (1, 'public')
+Q BEGIN
+Q SET search_path = t4530, public
+Q SELECT current_schema() FROM y4530 WHERE id = 1
+Q SAVEPOINT a
+Q CREATE SCHEMA t4530
+Q SELECT current_schema() FROM y4530 WHERE id = 1
+Q WITH x AS (INSERT INTO public.y4530 VALUES (2, 't4530') RETURNING id) SELECT current_schema() FROM public.y4530 WHERE id = 1
+Q WITH x AS (INSERT INTO public.y4530 VALUES (3, 't4530') RETURNING id) SELECT current_schema()
+Q ROLLBACK TO a
+Q SELECT current_schema() FROM y4530 WHERE id = 1
+Q ROLLBACK
+Q SELECT id FROM y4530 ORDER BY id

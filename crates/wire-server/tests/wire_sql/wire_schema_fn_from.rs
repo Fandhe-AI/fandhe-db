@@ -1,0 +1,92 @@
+//! 表を読む `SELECT` の `current_schema()`・`current_schemas()` を wire 越しに固定する（TABLE-27 のポインタ）。
+//! 拡張クエリの Describe が公告する列名・型 OID と、Execute の値が Execute 時点の `search_path` に従うこと。
+
+use crate::common;
+use crate::temp_db;
+
+use std::net::TcpStream;
+use std::sync::Arc;
+
+use engine::core::EngineCore;
+use engine::kernel::CpuScalarProvider;
+use engine::storage::Storage;
+
+use common::*;
+
+const TEXT_OID: i32 = 25;
+const TEXT_ARRAY_OID: i32 = 1009;
+
+fn setup() -> (TcpStream, temp_db::CleanupGuard) {
+    let path = temp_db::unique_db_path("schema-fn-from-wire");
+    let guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine_ddl_users(&users_path, core, &["alice"]);
+    (
+        authenticate_to_ready_for_query(addr, "alice", "correct-horse"),
+        guard,
+    )
+}
+
+fn simple(stream: &mut TcpStream, sql: &str) {
+    send_simple_query(stream, sql);
+    loop {
+        match read_message(stream) {
+            (b'Z', _) => return,
+            (b'E', body) => panic!("{sql}: {:?}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    }
+}
+
+/// `s` を Describe(S) して RowDescription の列名と型 OID を返し、続けて Bind・Execute して 1 行目の値を返す。
+fn describe_and_execute(stream: &mut TcpStream) -> (Vec<(String, i32)>, Vec<Option<String>>) {
+    send_length_prefixed_message(stream, b'D', b"Ss\0");
+    send_length_prefixed_message(stream, b'B', &bind_body("", "s"));
+    send_length_prefixed_message(stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(stream, b'S', &[]);
+    assert_eq!(read_message(stream).0, b't', "ParameterDescription");
+    let columns = read_row_description_with_oids(stream);
+    assert_eq!(read_message(stream).0, b'2', "BindComplete");
+    let row = read_data_row(stream);
+    let _ = read_command_complete(stream);
+    read_ready_for_query(stream);
+    (columns, row)
+}
+
+#[test]
+fn extended_query_describes_and_follows_the_current_search_path() {
+    let (mut alice, _g) = setup();
+    for sql in [
+        "CREATE TABLE n (id BIGINT PRIMARY KEY, ns TEXT);",
+        "INSERT INTO n (id, ns) VALUES (1, 'public') USING OPERATION_ID 'op-1';",
+        "CREATE SCHEMA s;",
+    ] {
+        simple(&mut alice, sql);
+    }
+    let query = "SELECT current_schema(), current_schemas(false) FROM n \
+                 WHERE 'public' = ANY (current_schemas(false))";
+    send_length_prefixed_message(&mut alice, b'P', &parse_body("s", query, 0));
+    send_length_prefixed_message(&mut alice, b'S', &[]);
+    assert_eq!(read_message(&mut alice).0, b'1', "ParseComplete");
+    read_ready_for_query(&mut alice);
+
+    let columns = vec![
+        ("current_schema".to_string(), TEXT_OID),
+        ("current_schemas".to_string(), TEXT_ARRAY_OID),
+    ];
+    let row = |first: &str, all: &str| vec![Some(first.to_string()), Some(all.to_string())];
+    assert_eq!(
+        describe_and_execute(&mut alice),
+        (columns.clone(), row("public", "{public}"))
+    );
+    simple(&mut alice, "SET search_path = s, public;");
+    assert_eq!(
+        describe_and_execute(&mut alice),
+        (columns, row("s", "{s,public}"))
+    );
+}

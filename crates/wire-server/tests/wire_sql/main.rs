@@ -62,6 +62,7 @@ mod wire_scan_offset;
 mod wire_scan_order_by;
 mod wire_scan_window;
 mod wire_schema_ddl;
+mod wire_schema_fn_from;
 mod wire_schema_qualified;
 mod wire_schema_usage_extended;
 mod wire_search_mode;
