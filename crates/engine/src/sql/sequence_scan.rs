@@ -242,7 +242,7 @@ fn substitute(
 
 impl SequenceScanPlan {
     /// 隠し列の型。表に無い名前（疑似列 `id` を含む）があれば `None`。
-    /// 型付きリテラルへ戻せない型は `0A000`。
+    /// 型付きリテラルへ戻せない型と、バイト順でない照合の列（リテラルは照合を持たない）は `0A000`。
     pub(crate) fn hidden_columns(
         &self,
         schema: &TableSchema,
@@ -252,6 +252,9 @@ impl SequenceScanPlan {
             let Some(column) = schema.columns.iter().find(|c| &c.name == name) else {
                 return Ok(None);
             };
+            if column.collation.is_some_and(|c| !c.is_byte_order()) {
+                return Err(unsupported());
+            }
             let cast = match cast::cast_type_of_column(&column.ty) {
                 Some(c) if !matches!(c, CastType::Array(_)) => c,
                 _ => return Err(unsupported()),
@@ -335,7 +338,7 @@ pub(crate) fn scan_calls_nextval(v: &ValidatedScan, registry: &UdfRegistry) -> b
 
 pub(crate) fn unsupported() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(
-        "nextval and currval in a FROM query support only a select-list item on a single table with ORDER BY keys that do not reference it, LIMIT and OFFSET, without windows, ties or subqueries",
+        "this form of nextval or currval in a FROM query is not supported; they are limited to select-list items of a single-table query",
     )
 }
 

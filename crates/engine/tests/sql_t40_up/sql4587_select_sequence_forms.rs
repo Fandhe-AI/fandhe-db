@@ -581,6 +581,27 @@ fn collated_text_sort_key_stays_rejected() {
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
+/// 行の値をリテラルへ置き換えると列の照合が落ちるため、バイト順でない照合の列を採番項目の式で参照する形は閉じる。
+// tracked: #3534
+#[test]
+fn collated_column_in_sequence_item_stays_rejected() {
+    let (core, _g, mut s) = setup_rows("sql4587_collation_item", &[1]);
+    let create = "CREATE TABLE ct (s TEXT COLLATE \"und-x-icu\", p TEXT)";
+    auto(&core, &mut s, create).unwrap();
+    auto(&core, &mut s, "INSERT INTO ct (s, p) VALUES ('a', 'a')").unwrap();
+    for sql in [
+        "SELECT CASE WHEN s < 'B' THEN nextval('sq') ELSE 0 END FROM ct",
+        "SELECT CASE WHEN nextval('sq') > 0 THEN s END FROM ct",
+        "SELECT CASE WHEN nextval('sq') > 0 THEN s END FROM ct FOR UPDATE",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+    // 同じ表のバイト順の列は参照できる。
+    let sql = "SELECT CASE WHEN p > 'B' THEN nextval('sq') ELSE 0 END FROM ct";
+    assert_eq!(grid(auto(&core, &mut s, sql)), vec![vec![Some(2)]]);
+}
+
 fn typed_table(label: &str) -> (EngineCore, CleanupGuard, SessionState) {
     let (core, g, mut s) = setup_rows(label, &[1]);
     auto(
