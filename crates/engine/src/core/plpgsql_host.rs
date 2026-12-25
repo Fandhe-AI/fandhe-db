@@ -483,7 +483,12 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         let mut writes = self.gate_parsed(&parsed)?;
         // 式位置の `nextval`（`PERFORM nextval('s') + 0` 等。Issue #4211）は `ConstSelect` として読み取りに
         // 分類されるが、採番は書き込みなので単独形と同じゲート（揮発性・台帳必須）へ通す。`currval` は対象外。
-        let calls_nextval = match &parsed {
+        // 永続側の包み（`SessionRouted`）は `classify` と同じく外して判定する。
+        let unwrapped = match &parsed {
+            ParsedSql::SessionRouted(routed) => routed.inner(),
+            other => other,
+        };
+        let calls_nextval = match unwrapped {
             ParsedSql::Statement(Statement::ConstSelect(v)) => {
                 crate::sql::const_select::calls_nextval(v, self.session.udfs())
             }

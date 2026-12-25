@@ -59,10 +59,6 @@ fn tx<'a>(
     core.execute_sql_in_txn(&ctx("alice"), s, txn, sql)
 }
 
-fn code(r: Result<SqlOutcome, SqlSurfaceError>) -> &'static str {
-    r.expect_err("must fail").wire_code()
-}
-
 fn query(out: Result<SqlOutcome, SqlSurfaceError>) -> engine::sql::exec::QueryResult {
     let SqlOutcome::Query(q) = out.unwrap_or_else(|e| panic!("{e:?}")) else {
         panic!("expected a query result");

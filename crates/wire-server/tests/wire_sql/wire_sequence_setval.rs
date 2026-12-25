@@ -74,6 +74,16 @@ fn simple_query_setval_and_lastval() {
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     read_ready_for_query(&mut stream);
 
+    // NULL の引数は NULL を返して状態を変えない。
+    send_simple_query(&mut stream, "SELECT setval('s', NULL)");
+    assert_eq!(
+        read_row_description_with_oids(&mut stream),
+        vec![("setval".to_string(), 20)]
+    );
+    assert_eq!(read_data_row(&mut stream), vec![None]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    read_ready_for_query(&mut stream);
+
     // 範囲外は 22003。
     send_simple_query(&mut stream, "SELECT setval('capped', 11)");
     expect_error_response_with_sqlstate(&mut stream, "22003");

@@ -16643,7 +16643,7 @@ impl EngineCore {
                             Vec::new(),
                             &plan.positions,
                         )?;
-                        post.order_plan(&shape.columns)?;
+                        post.order_plan(&shape.columns, &schema)?;
                     }
                     let hidden_total = hidden.len().saturating_add(plan.sort_hidden);
                     columns.truncate(columns.len().saturating_sub(hidden_total));

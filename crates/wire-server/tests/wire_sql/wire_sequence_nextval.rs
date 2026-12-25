@@ -155,7 +155,7 @@ fn extended_protocol_execute_assigns_values() {
 
 /// `FROM` つき `SELECT`（Issue #4280）: 出力行ごと・左から右に払い出し、列は bigint（OID 20）と列型、
 /// タグは `SELECT n`。明示 Tx の ROLLBACK 後も払い出した値は戻らない。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn select_from_table_assigns_values_per_row() {
     let (core, _guard) = setup();
@@ -165,8 +165,11 @@ fn select_from_table_assigns_values_per_row() {
     );
     let mut stream = connect(Arc::clone(&core));
 
-    // 行に依存する式は拒否され、採番しない。
-    send_simple_query(&mut stream, "SELECT n + nextval('s') FROM t");
+    // 対応しない形は拒否され、採番しない。
+    send_simple_query(
+        &mut stream,
+        "SELECT nextval('s'), row_number() OVER () FROM t",
+    );
     expect_error_response_with_sqlstate(&mut stream, "0A000");
     read_ready_for_query(&mut stream);
 
@@ -218,6 +221,61 @@ fn select_from_table_assigns_values_per_row() {
     }
     assert_eq!(read_command_complete(&mut stream), "SELECT 2");
     read_ready_for_query(&mut stream);
+
+    // 行に依存する式（値 10・11・12）。ROLLBACK 後も払い出した値は戻らない。
+    send_simple_query(&mut stream, "BEGIN");
+    assert_eq!(read_command_complete(&mut stream), "BEGIN");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "SELECT n + nextval('s') FROM t");
+    let columns = read_row_description_with_oids(&mut stream);
+    assert_eq!(columns, vec![("?column?".to_string(), 20)]);
+    for v in ["20", "31", "42"] {
+        assert_eq!(read_data_row(&mut stream), vec![Some(v.to_string())]);
+    }
+    assert_eq!(read_command_complete(&mut stream), "SELECT 3");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "ROLLBACK");
+    assert_eq!(read_command_complete(&mut stream), "ROLLBACK");
+    read_ready_for_query(&mut stream);
+    send_simple_query(&mut stream, "SELECT nextval('s')");
+    let _ = read_row_description(&mut stream);
+    assert_eq!(read_data_row(&mut stream), vec![Some("13".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    read_ready_for_query(&mut stream);
+}
+
+/// 拡張クエリ: 行に依存する式の Describe は値を消費せず、Execute が行ごとに払い出す。
+#[test]
+fn extended_select_row_dependent_expression() {
+    let (core, _guard) = setup();
+    ddl(
+        &core,
+        "INSERT INTO t (id, n) VALUES (1, 10) USING OPERATION_ID 'wire-seq-seed-dep'",
+    );
+    let mut stream = connect(Arc::clone(&core));
+
+    let sql = "SELECT n + nextval('s') FROM t";
+    send_length_prefixed_message(&mut stream, b'P', &parse_body("", sql, 0));
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'1', "expected ParseComplete");
+    send_length_prefixed_message(&mut stream, b'D', b"S\0");
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b't', "expected ParameterDescription");
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'T', "expected RowDescription");
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'2', "expected BindComplete");
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    let (kind, row) = read_message(&mut stream);
+    assert_eq!(kind, b'D', "expected DataRow");
+    assert!(String::from_utf8_lossy(&row).ends_with("11"));
+    let (kind, tag) = read_message(&mut stream);
+    assert_eq!(kind, b'C');
+    assert_eq!(String::from_utf8_lossy(&tag[..tag.len() - 1]), "SELECT 1");
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'Z', "expected ReadyForQuery");
 }
 
 /// 拡張クエリ: Describe は値を消費せず、Execute が同じ値・タグを返す。

@@ -16,7 +16,7 @@ use crate::sql::allowlist::{
 use crate::sql::cast::{self, CastType};
 use crate::sql::cell_sort::{order_val, sort_rows, OrderClass, OrderKeyPlan};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
-use crate::sql::join::values::{cmp_class, compare_order};
+use crate::sql::join::values::{cmp_class, compare_order, CmpClass};
 use crate::sql::order_value::NullPlacement;
 use crate::sql::routine_fold::{literal_of, FoldMode, Folder, Position};
 use crate::sql::udf_call::{Expr, UdfRegistry};
@@ -57,11 +57,17 @@ pub(crate) struct PostSort {
 }
 
 impl PostSort {
-    /// 結果列 `columns`（隠し列を含む）に対する比較計画。比較できない型のキーは `0A000`。
+    /// 結果列 `columns`（隠し列を含む）に対する比較計画。比較できない型のキーと、バイト順でない照合の
+    /// 列を持つ表の文字列キーは `0A000`。
     pub(crate) fn order_plan(
         &self,
         columns: &[ColumnMeta],
+        schema: &TableSchema,
     ) -> Result<Vec<OrderKeyPlan>, SqlSurfaceError> {
+        let collated = schema
+            .columns
+            .iter()
+            .any(|c| c.collation.is_some_and(|coll| !coll.is_byte_order()));
         self.keys
             .iter()
             .map(|&(index, descending, nulls)| {
@@ -74,6 +80,9 @@ impl PostSort {
                     }
                 };
                 let class = cmp_class(ty).ok_or_else(unsupported)?;
+                if collated && matches!(class, CmpClass::Text) {
+                    return Err(unsupported());
+                }
                 Ok(OrderKeyPlan {
                     index,
                     class: OrderClass::Scalar(class),

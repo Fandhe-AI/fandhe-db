@@ -94,17 +94,6 @@ fn next(core: &EngineCore, s: &mut SessionState, seq: &str) -> i64 {
     grid(auto(core, s, &format!("SELECT nextval('{seq}')")))[0][0].expect("value")
 }
 
-fn setup3(label: &str, rows: usize) -> (EngineCore, CleanupGuard, SessionState) {
-    let (core, g) = new_core(label);
-    let mut s = ddl_session();
-    auto(&core, &mut s, "CREATE SEQUENCE sq START 1").unwrap();
-    auto(&core, &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
-    for i in 1..=rows {
-        auto(&core, &mut s, &format!("INSERT INTO t (a) VALUES ({i})")).unwrap();
-    }
-    (core, g, s)
-}
-
 fn some(v: &[i64]) -> Vec<Option<i64>> {
     v.iter().map(|x| Some(*x)).collect()
 }
@@ -451,4 +440,141 @@ fn tenants_consume_only_their_visible_rows() {
         let after = grid(auto_as(&core, tenant, &mut s, "SELECT nextval('sq')"));
         assert_eq!(after, col(&[2 * n + 1]), "{tenant}");
     }
+}
+
+#[test]
+fn autocommit_row_locking_numbers_survive_reopen() {
+    let path = unique_db_path("sql4587_reopen");
+    let _g = CleanupGuard(path.clone());
+    let open = || {
+        let storage = Storage::open(&path).expect("open storage");
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+    };
+    let mut s = ddl_session();
+    {
+        let core = open();
+        auto(&core, &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+        auto(&core, &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
+        for i in 1..=3 {
+            auto(&core, &mut s, &format!("INSERT INTO t (a) VALUES ({i})")).unwrap();
+        }
+        auto(&core, &mut s, "SELECT nextval('sq') FROM t FOR UPDATE").unwrap();
+    }
+    let core = open();
+    assert_eq!(next(&core, &mut ddl_session(), "sq"), 4);
+}
+
+#[test]
+fn row_limit_is_checked_before_numbering() {
+    let (core, _g, mut s) = setup_rows("sql4587_limit", &[3, 1, 2]);
+    let core = core.with_result_limits(engine::result_limits::ResultLimits::new(2));
+    for sql in [
+        "SELECT nextval('sq') AS n FROM t ORDER BY n LIMIT 1",
+        "SELECT nextval('sq'), a FROM t ORDER BY a FETCH FIRST 2 ROWS WITH TIES",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "54000", "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+#[test]
+fn read_only_rejects_only_reached_branches() {
+    let (core, _g, mut s) = setup_rows("sql4587_ro", &[3, 1, 2]);
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN READ ONLY").unwrap();
+    let sql = "SELECT CASE WHEN a > 9 THEN nextval('sq') ELSE 0 END FROM t";
+    assert_eq!(grid(tx(&core, &mut s, &mut txn, sql)), col(&[0, 0, 0]));
+    let sql = "SELECT CASE WHEN a > 1 THEN nextval('sq') ELSE 0 END FROM t";
+    assert_eq!(code(tx(&core, &mut s, &mut txn, sql)), "25006");
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// DDL を積んだ Tx の行ロック句つきの採番は閉じたまま。
+// tracked: #3534
+#[test]
+fn row_locking_after_ddl_stays_rejected() {
+    let (core, _g, mut s) = setup_rows("sql4587_ddl", &[1]);
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    tx(&core, &mut s, &mut txn, "CREATE TABLE u (a INTEGER)").unwrap();
+    let sql = "SELECT nextval('sq') FROM t FOR UPDATE";
+    assert_eq!(code(tx(&core, &mut s, &mut txn, sql)), "0A000");
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+/// 定数の `NULL` との演算は、PostgreSQL が定数畳み込みで 0 消費にするが、本実装は行ごとに消費する（既知の差）。
+#[test]
+fn constant_null_operand_still_consumes() {
+    let (_, used) = run("SELECT NULL::integer + nextval('sq') FROM t");
+    assert_eq!(used, 3);
+}
+
+#[test]
+fn describe_new_forms_does_not_consume() {
+    let (core, _g, mut s) = setup_rows("sql4587_describe", &[3, 1, 2]);
+    for (sql, want) in [
+        ("SELECT a + nextval('sq') FROM t", 1),
+        ("SELECT CASE WHEN a > 1 THEN nextval('sq') END, a FROM t", 2),
+        ("SELECT 1 WHERE nextval('sq') > 0", 1),
+        (
+            "SELECT nextval('sq'), a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES",
+            2,
+        ),
+        ("SELECT nextval('sq') FROM t FOR UPDATE", 1),
+    ] {
+        let prepared = core
+            .parse_sql_prepared(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let cols = core
+            .describe_prepared_in_session(&s, &prepared)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+            .expect("columns");
+        assert_eq!(cols.len(), want, "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+#[test]
+fn tenants_order_and_setval_stay_inside_the_tenant() {
+    let (core, _g) = new_core("sql4587_tenants_bd");
+    let mut s = ddl_session();
+    auto(&core, &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    auto(&core, &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
+    for (tenant, n) in [("alice", 3_i64), ("bob", 1), ("carol", 0)] {
+        for i in 1..=n {
+            let sql = format!("INSERT INTO t (a) VALUES ({i})");
+            auto_as(&core, tenant, &mut s, &sql).unwrap();
+        }
+    }
+    auto_as(&core, "alice", &mut s, "SELECT setval('sq', 100 + 1)").unwrap();
+    let sql = "SELECT nextval('sq') AS n, a FROM t ORDER BY n DESC";
+    assert_eq!(grid(auto_as(&core, "bob", &mut s, sql)), pairs(&[(1, 1)]));
+    assert_eq!(grid(auto_as(&core, "carol", &mut s, sql)), pairs(&[]));
+    assert_eq!(
+        grid(auto_as(&core, "alice", &mut s, sql)),
+        pairs(&[(104, 3), (103, 2), (102, 1)])
+    );
+    for tenant in ["alice", "bob", "carol"] {
+        let sql = "SELECT setval('nope', NULL)";
+        assert_eq!(
+            code(auto_as(&core, tenant, &mut s, sql)),
+            "42P01",
+            "{tenant}"
+        );
+    }
+}
+
+/// 採番後の並べ替えはバイト順だけを扱うため、ほかの照合の列を持つ表の文字列キーは閉じる。
+// tracked: #3534
+#[test]
+fn collated_text_sort_key_stays_rejected() {
+    let (core, _g, mut s) = setup_rows("sql4587_collation", &[1]);
+    let create = "CREATE TABLE ct (s TEXT COLLATE \"und-x-icu\")";
+    auto(&core, &mut s, create).unwrap();
+    auto(&core, &mut s, "INSERT INTO ct (s) VALUES ('a')").unwrap();
+    let sql = "SELECT nextval('sq') AS n, s FROM ct ORDER BY n, s";
+    assert_eq!(code(auto(&core, &mut s, sql)), "0A000");
+    assert_eq!(consumed(&core, &mut s), 0);
 }

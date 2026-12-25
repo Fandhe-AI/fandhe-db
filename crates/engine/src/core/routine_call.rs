@@ -358,7 +358,8 @@ impl EngineCore {
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let udfs = session.udfs().clone();
         let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
-        let columns = if plan.hidden.is_empty() {
+        let mut sort_schema = None;
+        let columns = if plan.hidden.is_empty() && plan.post_sort.is_none() {
             Vec::new()
         } else {
             let schema = if let Some(writer) = txn.write_txn() {
@@ -373,7 +374,9 @@ impl EngineCore {
                 };
                 self.describe_table_schema(Some(snap), None, plan.remaining.table_name())?
             };
-            match plan.hidden_columns(&schema)? {
+            let columns = plan.hidden_columns(&schema)?;
+            sort_schema = Some(schema);
+            match columns {
                 Some(columns) => columns,
                 // 表に無い名前は走査の束縛にエラー（`42703` 等）を出させる。
                 None => {
@@ -417,8 +420,8 @@ impl EngineCore {
             ));
         }
         // 並べ替えキーの型は採番の前に確かめる。
-        let order = match &plan.post_sort {
-            Some(post) => {
+        let order = match plan.post_sort.as_ref().zip(sort_schema.as_ref()) {
+            Some((post, schema)) => {
                 let shape = crate::sql::exec::QueryResult {
                     columns: result.columns.clone(),
                     rows: Vec::new(),
@@ -429,7 +432,7 @@ impl EngineCore {
                     Vec::new(),
                     &plan.positions,
                 )?;
-                Some(post.order_plan(&shape.columns)?)
+                Some(post.order_plan(&shape.columns, schema)?)
             }
             None => None,
         };

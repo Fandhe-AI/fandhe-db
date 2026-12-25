@@ -259,6 +259,45 @@ fn null_and_expression_setval_in_bodies() {
     }
 }
 
+/// `DO` の NULL・式の引数と、名前を `USING` で渡す形。
+#[test]
+fn do_block_null_expression_and_name_parameter_setval() {
+    let (core, _g) = new_core("sql3763-do-expr");
+    probe_table(&core, "alice");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
+    auto_ok(
+        &core,
+        "alice",
+        "DO $$ DECLARE x BIGINT; BEGIN PERFORM setval('s', x); PERFORM setval('s', 3 + x); END $$",
+    );
+    assert_eq!(auto_next(&core, "alice", "s"), 10);
+    auto_ok(
+        &core,
+        "alice",
+        "DO $$ DECLARE x BIGINT := 90; BEGIN PERFORM setval('s', x + 1); END $$",
+    );
+    assert_eq!(auto_next(&core, "alice", "s"), 92);
+    auto_ok(
+        &core,
+        "alice",
+        "DO $$ DECLARE n TEXT := 's'; BEGIN EXECUTE 'SELECT setval($1, 5)' USING n; END $$",
+    );
+    assert_eq!(auto_next(&core, "alice", "s"), 6);
+}
+
+/// 2^53 を超える値の変数を含む式も丸めずに設定する。
+#[test]
+fn large_variable_expression_setval_is_exact() {
+    let (core, _g) = new_core("sql3763-setval-large");
+    probe_table(&core, "alice");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s START 10");
+    let mut s = bound_session();
+    let sql = "CREATE FUNCTION c() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ DECLARE x BIGINT := 9007199254740993; BEGIN PERFORM setval('s', x + 1); RETURN 0; END $$";
+    sess_run(&core, "alice", &mut s, sql).expect("create");
+    sess_run(&core, "alice", &mut s, "SELECT c()").expect("call");
+    assert_eq!(auto_next(&core, "alice", "s"), 9_007_199_254_740_995);
+}
+
 #[test]
 fn execute_using_setval_arguments() {
     let (core, _g) = new_core("sql3763-setval-using");
@@ -345,7 +384,11 @@ fn volatile_body_accepts_expression_position_nextval() {
 #[test]
 fn sequence_only_trigger_body_persists_across_reopen() {
     for explicit in [false, true] {
-        for body in ["PERFORM nextval('s');", "PERFORM setval('s', 50);"] {
+        for body in [
+            "PERFORM nextval('s');",
+            "PERFORM setval('s', 50);",
+            "PERFORM setval('s', 49 + 1);",
+        ] {
             let path = unique_db_path("sql3763-persist");
             let _g = CleanupGuard(path.clone());
             let expected = if body.contains("setval") { 51 } else { 11 };
