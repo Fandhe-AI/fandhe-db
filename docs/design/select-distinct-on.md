@@ -158,6 +158,9 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 - 明示 `MATERIALIZED` は `DISTINCT ON` の主クエリではインライン展開で評価し、評価方式で代表が変わらないようにする
 - 評価後射影形の層を通る主クエリの序数キー（`ON (1)`）は、投影が列名のときだけ解決する（式項目・`*` は `0A000`。受け皿 #3534）
 - 差: 主クエリでは、未知列と `ORDER BY` 先頭不一致が同時にあるとき `42P10` が先に出る（PostgreSQL は `42703`。受け皿 #3534）
+- 差（WITH 主クエリの既存の制限で、`DISTINCT ON` の無い同形も同じく拒否する。PostgreSQL は受理する。受け皿 #3534）
+  - CTE を読む主クエリの `ORDER BY`・ON キーは、投影の出力別名を指せない（`SELECT DISTINCT ON (g) grp AS g, id FROM c ORDER BY g, id DESC` は `42703`。表を直接読む同形は受理する）
+  - 本文に `LIMIT` を持つ CTE を読む主クエリは、投影の別名や式を持てない（`42601`）
 - `INTERVAL` の ON キーは層でも束縛段が `0A000`
 - ビュー本文の中の、外側参照を持つ LATERAL の `DISTINCT ON` は `0A000`
 - PG17 照合: `scripts/pg17_compare/distinct_on/with_main.scn` が全件一致（`postgres:17.11`）

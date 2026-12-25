@@ -27867,6 +27867,12 @@ fn parse_aggregate_shape(
 
     let has_group_by =
         matches!(p.peek(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("GROUP"));
+    // ON キーは `GROUP BY` ありでしか解析しない。無い形は黙って捨てず拒否する（多層防御）。
+    if on_list_at.is_some() && !has_group_by {
+        return Err(distinct_on_not_here(
+            "SELECT DISTINCT ON is not supported in this context",
+        ));
+    }
     let group_by = if has_group_by {
         let ParsedGroupBy {
             columns,
@@ -44330,6 +44336,23 @@ mod tests {
 
     /// Issue #3558: CTE 本文・JOIN・集合演算の枝・派生表・FROM なしの `DISTINCT ON` は、セッション最上位の
     /// 入口で受理され、重複排除（前置長）を実行段へ運ぶ。サブクエリ内側・EXPLAIN など他の入口は `0A000`。
+    // intentional: docs/design/select-distinct-on.md
+    #[test]
+    fn aggregate_shape_does_not_drop_distinct_on_without_group_by() {
+        for sql in [
+            "SELECT DISTINCT ON (lang) COUNT(*) FROM documents",
+            "SELECT DISTINCT ON (lang) COUNT(*) FROM documents HAVING COUNT(*) > 0",
+        ] {
+            let tokens = lexer::tokenize(sql).expect("tokenize");
+            let limits = crate::nesting_limits::NestingLimits::default();
+            let err = match parse_aggregate_shape(&tokens, None, false, true, limits) {
+                Ok(_) => panic!("{sql}: expected rejection"),
+                Err(e) => e,
+            };
+            assert_eq!(err.wire_code(), "0A000", "{sql}");
+        }
+    }
+
     // intentional: docs/design/select-distinct-on.md
     #[test]
     fn distinct_on_in_cte_join_set_derived_and_from_less_contexts() {
