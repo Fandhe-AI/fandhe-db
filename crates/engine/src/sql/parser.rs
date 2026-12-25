@@ -13267,8 +13267,18 @@ fn bind_group_by_clause(
                     }
                 }
                 let rewritten = rewrite_group_row_idents(expr, &resolve_having)?;
-                let (bound, ty) =
-                    crate::sql::udf_call::bind_expr(&rewritten, &view_schema, udfs, node_budget)?;
+                // `DISTINCT ON` は出力列と同じ値で同一性を比べるため、投影と同じ精密な束縛にする。
+                let (bound, ty) = if clause.distinct_on_keys > 0 {
+                    let (bound, ty, _) = crate::sql::udf_call::bind_aggregate_projection_expr_top(
+                        &rewritten,
+                        &precise_view_schema,
+                        udfs,
+                        node_budget,
+                    )?;
+                    (bound, ty)
+                } else {
+                    crate::sql::udf_call::bind_expr(&rewritten, &view_schema, udfs, node_budget)?
+                };
                 let kind = order_kind_for_expr_type(ty)?;
                 crate::sql::udf_call::mark_referenced_scalar_columns(&bound, &mut group_row_mask);
                 order_exprs.push((crate::sql::expr_program::ExprProgram::compile(&bound), kind));

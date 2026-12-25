@@ -1298,3 +1298,46 @@ fn group_by_distinct_on_rejections() {
         }
     }
 }
+
+/// ビュー・列別名つきビュー越しの併用と、式キーを出力列と同じ値で比べること。
+#[test]
+fn group_by_distinct_on_through_views_and_expression_keys() {
+    use engine::sql::mode::SessionState;
+    let (core, _g) = build("sql25-don-ctx-group-view", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    for sql in [
+        "CREATE VIEW vg AS SELECT grp, owner FROM dv",
+        "CREATE VIEW va (a, b) AS SELECT grp, owner FROM dv",
+    ] {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in [
+        "SELECT DISTINCT ON (grp) grp, owner, count(*) FROM vg GROUP BY grp, owner",
+        "SELECT DISTINCT ON (a) a, b, count(*) FROM va GROUP BY a, b",
+    ] {
+        let result = core
+            .execute_sql(&ctx, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(result.rows.len(), 4, "{sql}");
+    }
+    // 件数を 2 で割った商が同じグループは 1 行になる。
+    let halves: std::collections::BTreeSet<u64> = core
+        .execute_sql(&ctx, "SELECT grp, count(*) FROM dv GROUP BY grp")
+        .expect("counts")
+        .rows
+        .iter()
+        .map(|r| match r.cells[1] {
+            Cell::Integer(n) => n / 2,
+            ref other => panic!("count: {other:?}"),
+        })
+        .collect();
+    let sql = "SELECT DISTINCT ON (2) grp, count(*) / 2 FROM dv GROUP BY grp \
+               ORDER BY count(*) / 2, grp";
+    let result = core
+        .execute_sql(&ctx, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(result.rows.len(), halves.len(), "{sql}");
+}

@@ -24,3 +24,9 @@ Q SELECT DISTINCT ON (k ASC) k, count(*) FROM g GROUP BY k
 Q SELECT DISTINCT ON (9) k, count(*) FROM g GROUP BY k
 Q WITH c AS (SELECT k, sub, n FROM g) SELECT DISTINCT ON (k) k, sub, count(*) FROM c GROUP BY k, sub ORDER BY k, sub
 Q WITH c AS (SELECT k, sub, n FROM g ORDER BY id LIMIT 6) SELECT DISTINCT ON (k) k, sub, count(*) FROM c GROUP BY k, sub ORDER BY k, sub DESC
+Q SELECT DISTINCT ON (2) k, sum(n) + 1 FROM g GROUP BY k ORDER BY sum(n) + 1, k
+Q SELECT DISTINCT ON (2) k, sum(n) / 2 FROM g GROUP BY k ORDER BY sum(n) / 2, k
+Q CREATE VIEW vg AS SELECT k, sub, n FROM g
+Q SELECT DISTINCT ON (k) k, sub, count(*) FROM vg GROUP BY k, sub ORDER BY k, sub
+Q CREATE VIEW va (a, b) AS SELECT k, sub FROM g
+Q SELECT DISTINCT ON (a) a, b, count(*) FROM va GROUP BY a, b ORDER BY a, b

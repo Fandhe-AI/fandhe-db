@@ -1,6 +1,6 @@
 # SELECT DISTINCT ON の構文解析と ORDER BY 先頭一致の検証
 
-- ステータス: 実装記録（Issue #3260・#3261・#3262・#3558・#4358。親 #3259・#3534）
+- ステータス: 実装記録（Issue #3260・#3261・#3262・#3558・#4358・#4586。親 #3259・#3534）
 - 対応ビヘイビア: SQL-25 のポインタ（`docs/spec/04-behavior/sql-surface.md`）。spec 本文は転記しない
 - 依存・unsafe の変更なし
 
@@ -37,11 +37,11 @@ PostgreSQL と同じ。`ORDER BY` キーを先頭から見て、`ON` 集合に�
 ## 4. 既知の差と引き継ぎ
 
 - 未知列: PostgreSQL は未知列を `42P10` より先に判定する。本実装は、先頭一致を拒否する直前に限り、実テーブルの列集合で ON 式・`ORDER BY` キーの裸の列参照を照合して `42703` を先に返す（もともとエラーになる経路で SQLSTATE が変わるだけ）。整合した文の未知列は束縛段の `42703`。ビュー越し・集合演算の枝のビュー越し・式の内側の列参照は先行判定の対象外で、この場合だけ `42P10` が先に出る（受け皿 #3534）。CTE 本文・派生表は §7 の遅延で、最上位と同じ 42P01 → 42703 → 42P10 の順になる
-- 実効ソートキー数の上限: ON キーと `ORDER BY` の合計（重複除く）が `MAX_SCALAR_ORDER_KEYS`（8）を超えると `54000`。PostgreSQL にはこの上限がない（受け皿 #3259）
-- `INTERVAL` 型の ON キーは `0A000`（グループ同一性の規則が未確定。`GROUP BY`／`DISTINCT` と同じ扱い）（受け皿 #3259）
+- 実効ソートキー数の上限: ON キーと `ORDER BY` の合計（重複除く）が `MAX_SCALAR_ORDER_KEYS`（8）を超えると `54000`。PostgreSQL にはこの上限がない（受け皿 #3534）
+- `INTERVAL` 型の ON キーは `0A000`（グループ同一性の規則が未確定。`GROUP BY`／`DISTINCT` と同じ扱い）（受け皿 #3534）
 - `ORDER BY` なしの決定性の固定・`sort-determinism-check` への登録・RLS 越境の網羅試験: §6（Issue #3262 で完了）
 - 受理していない入口（受け皿 #3534）: FROM なしの文の `ORDER BY` と式の ON キー・JOIN の式キー。FROM なしの集計項目・`HAVING` と集合演算の FROM なし定数枝は #4358 で受理（§8）
-- 受理しない入口（挙動を変えない）: サブクエリ内側・評価後射影形ビュー・カーソル・`COPY`・`INSERT ... SELECT`・CTAS・ビュー本文・`EXPLAIN` 文脈の DISTINCT ON（#3259）
+- 受理しない入口（挙動を変えない）: サブクエリ内側・評価後射影形ビュー・カーソル・`COPY`・`INSERT ... SELECT`・CTAS・ビュー本文・`EXPLAIN` 文脈の DISTINCT ON（#3534）
 - 集合演算の括弧付きの枝は、`DISTINCT ON` でなくても `LIMIT` が必須（`42601`）。PostgreSQL は `LIMIT` なしの括弧付き枝を受理する。先頭一致の不一致は `LIMIT` の検査より先に `42P10` で報告する
 - FROM なしの文の `DISTINCT ON` は 0 行か 1 行で重複排除は恒等。ON キーは出力位置（範囲外は `42P10`）か別名だけ（未知の名前は `42703`）で、式との併用は `0A000`（PostgreSQL は受理する）。集計項目との併用は受理（§8）。集合演算の定数枝の集計項目（例 `SELECT DISTINCT ON (1) count(*) UNION ...`）は `42601`（PostgreSQL は受理する。差分。§8）
 
@@ -170,3 +170,5 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 - `0A000` のまま: `ROLLUP`／`CUBE`／`GROUPING SETS`・`WITH TIES`・ウィンドウとの併用・CTE 本文／派生表／集合演算の枝／JOIN の `GROUP BY`・`EXPLAIN`（受け皿 #3534）
 - `WITH` 主クエリは通常の集計主クエリと同じく `ORDER BY`・`ON` に集計呼び出しを直接書けない（出力名・序数で指す）
 - PG17 照合: `scripts/pg17_compare/distinct_on/group_by.scn` が全件一致
+- `DISTINCT ON` を持つ文の式キーは、投影と同じ束縛（整数除算を保つ）で評価する
+- サブクエリに `GROUP BY` を含む `DISTINCT ON` は `0A000`（受け皿 #3534）

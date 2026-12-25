@@ -30084,7 +30084,7 @@ fn parse_with_main(
     // [`ValidatedAggregate`] へ畳み込む（第 2 の実行器を作らない）。
     let distinct_on_main =
         allow_distinct_on && super::distinct::is_distinct_on_head(main_tokens, 1);
-    let main = if distinct_on_main && tokens_contain_group_by(main_tokens) {
+    let main = if distinct_on_main && has_top_level_group_by(main_tokens) {
         MainShape::Aggregate(parse_distinct_on_group_by(
             main_tokens,
             None,
@@ -32710,7 +32710,7 @@ fn validate_distinct_on_select(
     limits: crate::nesting_limits::NestingLimits,
     allow_exec: bool,
 ) -> Result<Statement, SqlSurfaceError> {
-    if tokens_contain_group_by(tokens) {
+    if has_top_level_group_by(tokens) {
         let allow_expr_items = subquery_ctx.is_none_or(|d| d == 0);
         let shape =
             parse_distinct_on_group_by(tokens, subquery_ctx, allow_expr_items, allow_exec, limits)?;
@@ -32771,6 +32771,25 @@ fn has_group_distinct_on(group_by: Option<&GroupByClause>) -> bool {
 /// `EXPLAIN` が重複排除の段を描画できない `DISTINCT ON` を拒否する固定の `0A000`（Issue #3558）。
 fn distinct_on_explain_unsupported() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported("EXPLAIN is not supported for SELECT DISTINCT ON")
+}
+
+/// 文の最上位（括弧の外）に `GROUP BY` があるか。サブクエリ内の `GROUP BY` は数えない。
+fn has_top_level_group_by(tokens: &[Token]) -> bool {
+    let mut depth = 0usize;
+    tokens.windows(2).any(|w| match w {
+        [Token::Punct('('), _] => {
+            depth = depth.saturating_add(1);
+            false
+        }
+        [Token::Punct(')'), _] => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        [Token::Ident(name), Token::Keyword(Keyword::By)] => {
+            depth == 0 && name.eq_ignore_ascii_case("GROUP")
+        }
+        _ => false,
+    })
 }
 
 /// `GROUP BY` を持つ `SELECT DISTINCT ON`。ON キーは `ORDER BY` と同じ解析器・束縛器で解決し
