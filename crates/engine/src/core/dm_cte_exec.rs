@@ -196,7 +196,8 @@ impl EngineCore {
         // 参照されない副文の束縛エラーも Describe で報告する（Issue #3251）。
         if let DmMain::Read(read) = &stmt.main {
             let parsed = super::ParsedSql::Statement((**read).clone());
-            let _schema_fn = super::schema_fn_scope::describe_schema_fn_scope(&parsed);
+            // 型の公告は主クエリの列の導出だけ（副文の `RETURNING` は Execute と同じく開かない）。
+            let schema_fn = super::schema_fn_scope::describe_schema_fn_scope(&parsed);
             let columns = match ddl_writer {
                 Some(w) => self.describe_parsed_in_session_src(
                     session,
@@ -213,6 +214,7 @@ impl EngineCore {
             .ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             })?;
+            drop(schema_fn);
             self.prebind_substatement_returning(session, stmt, ddl_writer)?;
             return Ok(columns);
         }

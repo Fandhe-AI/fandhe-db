@@ -326,6 +326,67 @@ fn definition_and_write_contexts_stay_closed() {
     );
 }
 
+/// 行ロック句・副文の `RETURNING` は、writer の競合や Describe でも開かない。CTE・ビュー読み・ルーチン本体は受理する。
+// intentional: docs/design/schema-tenant-namespace.md
+#[test]
+fn locking_and_substatement_paths_stay_closed() {
+    let (core, _g) = world("sql4530-lock", false);
+    let mut s = session_for("alice");
+    let mut holder = session_for("alice");
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, &mut holder, &mut t, "BEGIN");
+    tx_ok(
+        &core,
+        &mut holder,
+        &mut t,
+        "UPDATE n SET ns = 'public' WHERE id = 1",
+    );
+    let locked = "SELECT id FROM n WHERE ns = current_schema() FOR UPDATE SKIP LOCKED";
+    assert_eq!(run(&core, &mut s, locked), FIXED);
+    let mut other = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut other, "BEGIN");
+    assert_eq!(
+        verdict(&tx_as(&core, "alice", &mut s, &mut other, locked)),
+        FIXED
+    );
+    tx_ok(&core, &mut s, &mut other, "ROLLBACK");
+    tx_ok(&core, &mut holder, &mut t, "ROLLBACK");
+
+    let cte = "WITH x AS (INSERT INTO n (id, ns) VALUES (9, 'z') RETURNING current_schema()) \
+               SELECT id FROM n";
+    let parsed = core.parse_sql(cte).expect("parse");
+    let described = core.describe_parsed_in_session(&s, &parsed);
+    let executed = core.execute_parsed_in_session(&ctx("alice"), &mut s, &parsed);
+    let (Err(d), Err(e)) = (described, executed) else {
+        panic!("substatement RETURNING must stay closed")
+    };
+    assert_eq!(d.wire_code(), e.wire_code());
+}
+
+/// 外側の条件・射影に書いた形は、CTE・ビュー読み・ルーチン本体の中でも受理する。
+#[test]
+fn ctes_views_and_routine_bodies() {
+    let (core, _g) = world("sql4530-outer", false);
+    let mut s = session_for("alice");
+    run(&core, &mut s, "CREATE VIEW vw AS SELECT id, ns FROM n");
+    for sql in [
+        "SELECT id FROM vw WHERE ns = ANY (current_schemas(false))",
+        "WITH c AS (SELECT id, ns FROM n) SELECT id FROM c WHERE ns = current_schema()",
+    ] {
+        assert_eq!(run(&core, &mut s, sql), ids(&[1]), "{sql}");
+    }
+    let r = run(
+        &core,
+        &mut s,
+        "CREATE FUNCTION f() RETURNS bigint AS $$ DECLARE k bigint; BEGIN \
+         SELECT count(*) INTO k FROM n WHERE ns = current_schema(); RETURN k; END $$ \
+         LANGUAGE plpgsql",
+    );
+    assert!(r.starts_with("CreateFunction"), "{r}");
+    let r = run(&core, &mut s, "SELECT f()");
+    assert!(r.starts_with("rows [[") && r.contains('1'), "{r}");
+}
+
 /// 一時表の文も SCHEMA は永続側で判定する。採番は束縛のやり直しで二重に進まない。
 #[test]
 fn temp_tables_and_sequences() {

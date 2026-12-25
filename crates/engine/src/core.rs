@@ -11363,6 +11363,7 @@ impl EngineCore {
         let typed_positions = crate::sql::params::TypedPositions::build(&tokens, &typed_numeric);
         // Issue #3197: 公告する結果列を Parse 時点で保存する（再解決後の互換性比較の基準）。
         if let (Some(stamp), Some(p)) = (path_stamp.as_mut(), path) {
+            let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&dummy_parsed);
             stamp.columns = self
                 .describe_parsed_in_session_snap(
                     p.session,
@@ -15204,7 +15205,6 @@ impl EngineCore {
         // 等）は常に値検証を行う（`skip_vector_literal_validation = false`・
         // `dummy_equality_flags = &[]`）。ダミー値専用の縮退は
         // `describe_prepared_in_session` のみが使う（詳細は同メソッドのコメント参照）。
-        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
         Self::coarse_temp_gate(session, parsed)?;
         self.describe_parsed_in_session_impl(
             session,
@@ -15224,6 +15224,8 @@ impl EngineCore {
         parsed: &ParsedSql,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
+        // 型の公告は公開の入口で張る（`_unscrubbed` は行ロックの空結果も使うため開かない）。
+        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
         self.describe_parsed_in_session_unscrubbed(session, parsed)
             .map_err(|e| match session.resolution_tenant() {
                 Some(t) => self.scrub_error_for_tenant(t, e),
@@ -15342,7 +15344,6 @@ impl EngineCore {
         if let Some(r) = self.describe_view_write_in_txn_writer(session, txn, parsed) {
             return r;
         }
-        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
         let shared = if snap.is_none() { shared } else { None };
         self.describe_parsed_in_session_src(
             session,
@@ -15549,6 +15550,7 @@ impl EngineCore {
             }
             // カーソル文は txn の開いているカーソルから列を引く（従来の経路）。
             if matches!(prepared.dummy_parsed, ParsedSql::Cursor(_)) {
+                let _schema_fn = schema_fn_scope::describe_schema_fn_scope(&prepared.dummy_parsed);
                 return self.describe_parsed_in_txn_unscrubbed(
                     session,
                     txn,
@@ -15632,6 +15634,7 @@ impl EngineCore {
         point: &AutocommitReadPoint,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
+        let _schema_fn = schema_fn_scope::describe_schema_fn_scope(parsed);
         self.describe_parsed_in_txn_unscrubbed_at(session, txn, parsed, point.snapshot_for(txn))
             .map_err(|e| self.scrub_error_in_txn(session, txn, e))
     }
