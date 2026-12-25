@@ -214,7 +214,14 @@ pub(crate) fn project_row(
     projection: &[ProjectedColumn],
     budget: &mut usize,
 ) -> Result<ResultRow, SqlSurfaceError> {
-    project_row_with(id, values, projection, budget, None, &[])
+    project_row_with(
+        id,
+        values,
+        projection,
+        budget,
+        None,
+        JoinedInputs::default(),
+    )
 }
 
 /// [`project_row`] の本体。`eval` が `Some` のときだけ式項目（`Computed`）を評価する。
@@ -224,11 +231,17 @@ fn project_row_with(
     projection: &[ProjectedColumn],
     budget: &mut usize,
     mut eval: Option<&mut ReturningProjector<'_>>,
-    extra: &[Option<ScalarRef<'_>>],
+    extra: JoinedInputs<'_>,
 ) -> Result<ResultRow, SqlSurfaceError> {
     // 式項目があるときだけ行ビューを組み立てる（式なしの文は従来と同一コスト）。
     let payloads = match eval.as_deref() {
-        Some(p) if p.has_computed => Some(crate::sql::exec::array_payload_scratch(values)?),
+        Some(p) if p.has_computed => {
+            let mut payloads = crate::sql::exec::array_payload_scratch(values)?;
+            if p.joined_dml {
+                fill_int8vec_payloads(values, &mut payloads)?;
+            }
+            Some(payloads)
+        }
         _ => None,
     };
     let mut cells = Vec::with_capacity(projection.len());
@@ -331,6 +344,35 @@ fn project_row_with(
     })
 }
 
+/// 結合 DML の `RETURNING` で対象行の INT8VEC 列を式が読むためのペイロード（1 要素 1 バイト）を
+/// 同じ添字へ置く。`sql::exec::candidate_scalar_view` はこの型を型不一致の番兵にするため、
+/// [`ReturningProjector::eval_cell`] がこのバッファでビューを差し替える（他の経路は変えない）。
+fn fill_int8vec_payloads(
+    values: &[Value],
+    payloads: &mut [Option<Vec<u8>>],
+) -> Result<(), SqlSurfaceError> {
+    for (value, slot) in values.iter().zip(payloads.iter_mut()) {
+        if let Value::Int8Vec(elements) = value {
+            let mut payload = Vec::new();
+            payload.try_reserve_exact(elements.len()).map_err(|_| {
+                SqlSurfaceError::payload_too_large("int8vec payload exceeds available memory")
+            })?;
+            payload.extend(elements.iter().flat_map(|e| e.to_le_bytes()));
+            *slot = Some(payload);
+        }
+    }
+    Ok(())
+}
+
+/// 合成スキーマの後ろの列（FROM／USING 側）の 1 行分の値。2 つのスライスは列と同じ順・同じ長さ。
+#[derive(Default, Clone, Copy)]
+pub(crate) struct JoinedInputs<'a> {
+    /// スカラービューへ置く借用形。
+    pub(crate) scalars: &'a [Option<ScalarRef<'a>>],
+    /// VECTOR 列の埋め込み（VECTOR 以外の列と NULL は `None`）。
+    pub(crate) vectors: &'a [Option<&'a [f32]>],
+}
+
 /// 式項目を含みうる `RETURNING` 投影の評価器（Issue #3249）。文ごとに 1 回だけ式をコンパイルし、
 /// 行ごとの評価では評価スタックを使い回す。`sql::exec::returning_collector`（`tenant` の書き込み
 /// トランザクション内・commit 前に行ごと呼ばれる）と INSERT の書き込み前投影が使う。行ビュー・
@@ -345,6 +387,11 @@ pub(crate) struct ReturningProjector<'a> {
     vector_index: Option<usize>,
     /// 対象表の列数。評価ビューは対象行の値をここまで `None` で埋め、続けて `extra` を置く。
     column_count: usize,
+    /// `projection` と同じ添字で、その項目の埋め込みを読む `extra.vectors` の位置
+    /// （`None` と範囲外は対象行の VECTOR 列）。
+    source_vectors: &'a [Option<usize>],
+    /// 結合 DML の `RETURNING` の評価器か（対象行の INT8VEC 列を式へ渡すのはこのときだけ）。
+    joined_dml: bool,
     has_computed: bool,
 }
 
@@ -378,10 +425,20 @@ impl<'a> ReturningProjector<'a> {
             vector_index: schema
                 .columns
                 .iter()
+                .take(target_len)
                 .position(|c| matches!(c.ty, crate::catalog::ColumnType::Vector(_))),
             column_count: target_len,
+            source_vectors: &[],
+            joined_dml: false,
             has_computed,
         }
+    }
+
+    /// 結合 DML の `RETURNING` の評価器にし、項目ごとの埋め込みの読み元を指定する。
+    pub(crate) fn for_joined_dml(mut self, source_vectors: &'a [Option<usize>]) -> Self {
+        self.source_vectors = source_vectors;
+        self.joined_dml = true;
+        self
     }
 
     /// 投影が式項目を含むか。
@@ -396,7 +453,7 @@ impl<'a> ReturningProjector<'a> {
         values: &[Value],
         budget: &mut usize,
     ) -> Result<ResultRow, SqlSurfaceError> {
-        self.project_row_joined(id, values, &[], budget)
+        self.project_row_joined(id, values, JoinedInputs::default(), budget)
     }
 
     /// [`Self::project_row`] に、合成スキーマの後ろの列の値 `extra`（FROM／USING 側のセルの借用形）を
@@ -405,7 +462,7 @@ impl<'a> ReturningProjector<'a> {
         &mut self,
         id: u64,
         values: &[Value],
-        extra: &[Option<ScalarRef<'_>>],
+        extra: JoinedInputs<'_>,
         budget: &mut usize,
     ) -> Result<ResultRow, SqlSurfaceError> {
         let projection = self.projection;
@@ -418,7 +475,7 @@ impl<'a> ReturningProjector<'a> {
         id: u64,
         values: &[Value],
         payloads: &[Option<Vec<u8>>],
-        extra: &[Option<ScalarRef<'_>>],
+        extra: JoinedInputs<'_>,
         col_idx: usize,
         budget: &mut usize,
     ) -> Result<Cell, SqlSurfaceError> {
@@ -432,11 +489,28 @@ impl<'a> ReturningProjector<'a> {
             .and_then(|p| p.as_ref())
             .ok_or_else(|| returning_bug("computed program missing at evaluation time"))?;
         let mut view = crate::sql::exec::candidate_scalar_view(values, payloads);
+        if self.joined_dml {
+            for ((value, payload), slot) in values.iter().zip(payloads).zip(view.iter_mut()) {
+                if let (Value::Int8Vec(_), Some(payload)) = (value, payload) {
+                    *slot = Some(ScalarRef::Int8Vec(payload));
+                }
+            }
+        }
         view.resize(self.column_count, None);
-        view.extend(extra.iter().copied());
-        let embedding: &[f32] = match self.vector_index.and_then(|i| values.get(i)) {
-            Some(Value::Vector(v)) => v.as_slice(),
-            _ => &[],
+        view.extend(extra.scalars.iter().copied());
+        // 空スライスは NULL（`BoundExpr::VectorRef` の契約）。入力の欠けと長さ 0 の非 NULL は
+        // 黙った NULL にせず `XX000`。
+        let embedding: &[f32] = match self.source_vectors.get(col_idx).copied().flatten() {
+            Some(k) => match extra.vectors.get(k) {
+                Some(Some(v)) if !v.is_empty() => v,
+                // スカラー側も NULL のときだけ NULL の列。
+                Some(None) if matches!(extra.scalars.get(k), Some(None)) => &[],
+                _ => return Err(returning_bug("source vector input is missing")),
+            },
+            None => match self.vector_index.and_then(|i| values.get(i)) {
+                Some(Value::Vector(v)) => v.as_slice(),
+                _ => &[],
+            },
         };
         let value = program.eval(id, embedding, &view, &mut self.scratch)?;
         let cell = crate::sql::scan::computed_value_to_cell(

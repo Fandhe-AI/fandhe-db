@@ -357,24 +357,20 @@ fn source_pseudo_id_is_accepted_in_expressions() {
     assert_eq!(got, vec![vec![int(2)], vec![int(4)]]);
 }
 
-/// 写像できない型（VECTOR 列）の式参照は束縛段で `0A000`。台帳を消費しない。
-// VECTOR 列を式で参照する RETURNING の拒否
-// tracked: #4588
+/// source の VECTOR 列を式で参照できる（Issue #4588）。対象表の VECTOR 列とは別の値になる。
 #[test]
-fn source_vector_inputs_fail_closed() {
+fn source_vector_columns_are_usable_in_expressions() {
     let alice = ctx("alice");
-    let (core, _g) = new_core("sql53-retx-rej");
+    let (core, _g) = new_core("sql53-retx-vec");
     seed(&core, &alice);
-    let expr = "vector_dims(s.embedding)";
-    let before = xs(&core, &alice);
-    let sql = format!(
-        "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING {expr} USING OPERATION_ID 'rej-0'"
-    );
-    let err = run(&core, &alice, &sql).expect_err(&sql);
-    assert_eq!(err.wire_code(), "0A000", "{sql}");
-    assert_eq!(before, xs(&core, &alice));
-    let ok = "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING s.v USING OPERATION_ID 'rej-0'";
-    returning(&core, &alice, ok).expect("op id was not consumed");
+    let r = returning(
+        &core,
+        &alice,
+        "UPDATE t SET x = 1 FROM s WHERE t.k = s.k RETURNING vector_dims(s.embedding)",
+    )
+    .expect("update from");
+    assert_eq!(names(&r), vec!["vector_dims".to_string()]);
+    assert_eq!(rows(&r), vec![vec![int(2)], vec![int(2)]]);
 }
 
 /// RLS-10: 3 テナントで、他テナントの Private な source 行は式の結果にも件数にも現れず、

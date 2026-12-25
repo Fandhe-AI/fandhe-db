@@ -574,7 +574,10 @@ fn with_returning(mut p: JoinedDmlPlan, items: Vec<DmlFromReturningItem>) -> Joi
     let scope =
         BindingScope::new(vec![(TableRef::new("t"), &t), (TableRef::new("s"), &s)]).expect("scope");
     let mut bound = bind_from_returning(
-        &DmlFromReturning { items },
+        &DmlFromReturning {
+            items,
+            returning_idents_after: 0,
+        },
         &scope,
         &crate::sql::udf_call::UdfRegistry::default(),
     )
@@ -639,6 +642,7 @@ fn returning_with_an_unresolved_source_position_fails_closed_without_side_effect
         bind_from_returning(
             &DmlFromReturning {
                 items: vec![col("s", "v")],
+                returning_idents_after: 0,
             },
             &scope,
             &crate::sql::udf_call::UdfRegistry::default(),

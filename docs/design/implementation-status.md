@@ -4341,10 +4341,10 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4362: `MERGE ... RETURNING` の source 参照と結合 DML の `RETURNING` の残形
 
 - 変更: `sql/dml_from_returning.rs`（MERGE の source 参照・source の疑似列 `id` を受理。`id` は検査つき変換）・`sql/join/merge_plan.rs`（式の入力を走査列へ積む）
-- 拒否のまま: 写像できない型（`0A000`、`tracked: #4588`）・スカラー副問い合わせ（`42601`、設計上の対象外）
+- 拒否のまま: 写像できない型（`0A000`。VECTOR 系・BIT は後に Issue #4588 で受理）・スカラー副問い合わせ（`42601`、設計上の対象外）
 - PG17 照合: `docs/design/sql-returning.md` の Issue #4362 節
 - テスト: `sql79_merge_returning.rs`・`sql53_dml_from_using_returning_expr.rs`・`wire_sql79_merge_returning.rs`
-- 対象外: 写像できない型の受理（受け皿 #4588）
+- 対象外: 写像できない型の受理（Issue #4588 の節を参照）
 - 依存・`unsafe`・CI の変更: なし
 
 ## Issue #4363: SELECT の採番と ORDER BY・LIMIT・OFFSET、PL/pgSQL の整数変数の setval（SQL-40・SQL-80・TABLE-24 のポインタ。親 #3534）
@@ -4678,3 +4678,12 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: 内部の commit は確認待ちの対象外。確認が取れないときは Tx を失敗にしてから応答する。
 - テスト: `wire_proto/wire16_sync_unconfirmed_state.rs` と単体テスト。
 - 記録先: `wire-multi-statement.md`「実装記録（#4570）」。
+
+## Issue #4588: 結合 DML の RETURNING の式で VECTOR 系・BIT の source 列を参照する（SQL-53・SQL-79・SQL-21・RLS-10 ポインタ）
+
+- 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
+- 変更: engine の `sql/dml_from_returning.rs`・`sql/returning.rs`・`sql/allowlist.rs`・`sql/params.rs`・`sql/int8vec_knn.rs`・`core.rs`。
+- **挙動の変更**: `0A000` だった source の参照と、結合 DML の `RETURNING` の距離演算子項目（従来 `42601`）を受理する。
+- テスト: `sql_t40_up/sql4588_returning_source_vector_bit.rs`・`wire_sql/wire_sql53_dml_from_using_returning_expr.rs`。
+- 対象外: SPARSEVEC の式と `bit_length` などの BIT の関数・`||`（理由は `sql-returning.md`「Issue #4588」）。
+- 記録先: `sql-returning.md`「Issue #4588」。

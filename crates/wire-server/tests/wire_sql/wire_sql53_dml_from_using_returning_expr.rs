@@ -206,3 +206,96 @@ fn name_resolution_errors_return_an_error_and_a_correct_ready_status() {
     assert_eq!(read_command_complete(&mut s), "ROLLBACK");
     read_ready_for_query(&mut s);
 }
+
+fn start_vector() -> (SocketAddr, temp_db::CleanupGuard) {
+    let path = temp_db::unique_db_path("wire-sql4588-returning-vector");
+    let guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
+    let mut s = SessionState::default();
+    s.allow_ddl();
+    let ctx = PolicyContext::with_visibilities(
+        "tenant-a",
+        [
+            engine::storage::Visibility::Public,
+            engine::storage::Visibility::Private,
+        ],
+    )
+    .expect("tenant");
+    for sql in [
+        "CREATE TABLE t (k BIGINT PRIMARY KEY, v BIGINT)",
+        "CREATE TABLE sv (k BIGINT PRIMARY KEY, embedding VECTOR(3))",
+        "CREATE TABLE si (k BIGINT PRIMARY KEY, i INT8VEC(3))",
+        "CREATE TABLE sb (k BIGINT PRIMARY KEY, b BIT(4))",
+        "INSERT INTO t (k, v) VALUES (1, 10)",
+        "INSERT INTO sv (k, embedding) VALUES (1, '[1,2,2]')",
+        "INSERT INTO si (k, i) VALUES (1, '[1,2,3]')",
+        "INSERT INTO sb (k, b) VALUES (1, '1010')",
+    ] {
+        core.execute_sql_in_session(&ctx, &mut s, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    (addr, guard)
+}
+
+const VECTOR_EXPR: &str = "UPDATE t SET v = 0 FROM sv AS a, si AS c, sb AS d \
+     WHERE t.k = a.k AND t.k = c.k AND t.k = d.k \
+     RETURNING vector_dims(a.embedding), binary_quantize(a.embedding), c.i <-> '[1,2,3]' AS dist, \
+     d.b <~> '1111'";
+
+// VECTOR・INT8VEC・BIT の source を読む式（Issue #4588）。簡易クエリの型 OID・DataRow と、拡張クエリの
+// Describe／Execute の一致、拒否時の ErrorResponse と ReadyForQuery の状態を固定する。
+// intentional: docs/design/sql-returning.md
+#[test]
+fn vector_and_bit_source_expressions_over_both_protocols() {
+    let (addr, _g) = start_vector();
+    let mut s = client(addr);
+    send_simple_query(&mut s, VECTOR_EXPR);
+    let (cols, oids): (Vec<_>, Vec<_>) = read_row_description_with_oids(&mut s).into_iter().unzip();
+    assert_eq!(
+        cols,
+        ["vector_dims", "binary_quantize", "dist", "hamming_distance"]
+    );
+    assert_eq!(oids, [23, 1560, 701, 701]);
+    assert_eq!(
+        read_data_row(&mut s),
+        ["3", "111", "0", "2"].map(|v| Some(v.to_string()))
+    );
+    assert_eq!(read_command_complete(&mut s), "UPDATE 1");
+    assert_eq!(read_ready_for_query_status(&mut s), b'I');
+
+    send_simple_query(
+        &mut s,
+        "MERGE INTO t USING sv AS a ON t.k = a.k WHEN MATCHED THEN UPDATE SET v = 0 \
+         RETURNING vector_dims(a.embedding);",
+    );
+    assert_eq!(read_row_description(&mut s), ["vector_dims"]);
+    assert_eq!(read_data_row(&mut s), [Some("3".to_string())]);
+    assert_eq!(read_command_complete(&mut s), "MERGE 1");
+    assert_eq!(read_ready_for_query_status(&mut s), b'I');
+
+    send_length_prefixed_message(&mut s, b'P', &parse_body("v1", VECTOR_EXPR, 0));
+    let mut describe = vec![b'S'];
+    describe.extend_from_slice(b"v1\0");
+    send_length_prefixed_message(&mut s, b'D', &describe);
+    send_length_prefixed_message(&mut s, b'B', &bind_body("p1", "v1"));
+    send_length_prefixed_message(&mut s, b'E', &execute_body("p1", 0));
+    send_sync(&mut s);
+    let r = read_round(&mut s);
+    assert_eq!(r.code, None);
+    assert_eq!(r.types, [b'1', b't', b'T', b'2', b'D', b'C', b'Z']);
+    assert_eq!(r.tag.as_deref(), Some("UPDATE 1"));
+
+    send_simple_query(
+        &mut s,
+        "DELETE FROM t USING sb AS d WHERE t.k = d.k RETURNING bit_length(d.b)",
+    );
+    expect_error_response_with_sqlstate(&mut s, "0A000");
+    assert_eq!(read_ready_for_query_status(&mut s), b'I');
+    assert_eq!(value_of_t(&mut s), "0");
+}
