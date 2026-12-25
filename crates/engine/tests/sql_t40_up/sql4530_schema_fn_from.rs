@@ -170,6 +170,48 @@ fn join_conditions_accept_schema_functions() {
     }
 }
 
+/// USAGE を持たない SCHEMA は FROM なしの形と同じく値から飛ばす（未 commit の剥奪も反映する）。
+#[test]
+fn schemas_without_usage_are_skipped() {
+    use crate::sql4041_common::{member, owner, revoker, run_prep, step, step_ok, world, CASES};
+    let (core, _g) = world("sql4530-usage", false);
+    run_prep(&core, "alice", 0, CASES[0].prep);
+    for q in [
+        "CREATE TABLE pub (a TEXT)",
+        "INSERT INTO pub (a) VALUES ('x') USING OPERATION_ID 'op-pub'",
+        "GRANT SELECT ON pub TO rb",
+    ] {
+        crate::sql4041_common::run(&core, "alice", &mut owner(0), q);
+    }
+    let mut r = revoker(0);
+    let mut m = member(0);
+    let mut txn = core.new_session_transaction();
+    step_ok(&core, "alice", &mut r, &mut txn, "BEGIN");
+    step_ok(
+        &core,
+        "alice",
+        &mut m,
+        &mut txn,
+        "SET search_path TO s, public",
+    );
+    let fromless = "SELECT current_schema()";
+    let from =
+        "SELECT current_schema() FROM public.pub UNION ALL SELECT current_schema() FROM public.pub";
+    step_ok(
+        &core,
+        "alice",
+        &mut r,
+        &mut txn,
+        "REVOKE USAGE ON SCHEMA s FROM rb",
+    );
+    let a = step(&core, "alice", &mut m, &mut txn, fromless);
+    assert!(a.contains("public"), "{a}");
+    let b = step(&core, "alice", &mut m, &mut txn, from);
+    assert!(b.starts_with("rows"), "{b}");
+    assert!(b.contains("Text(\"public\")"), "{b}");
+    assert!(!b.contains("Text(\"s\")"), "{b}");
+}
+
 /// 明示 Tx の未 commit の SCHEMA・`search_path` に追随する（簡易・拡張クエリ）。
 #[test]
 fn transaction_sees_uncommitted_schema_and_path() {
