@@ -745,6 +745,79 @@ fn collated_text_sort_key_stays_rejected() {
     assert_eq!(consumed(&core, &mut s), 0);
 }
 
+/// 照合の検査は並べ替えキーが参照する列だけを見る。キーに関係ない照合の列があっても受理し、
+/// 照合の列を指すキー（別名・序数・列名・列の別名を持つビューの経由）は採番の前に拒否する。
+#[test]
+fn collation_check_looks_only_at_the_sort_key_columns() {
+    let (core, _g, mut s) = setup_rows("sql4587_collation_key", &[1]);
+    for sql in [
+        "CREATE TABLE m (k INTEGER, p TEXT COLLATE \"und-x-icu\", q TEXT)",
+        "INSERT INTO m (k, p, q) VALUES (1, 'x', 'b')",
+        "INSERT INTO m (k, p, q) VALUES (2, 'y', 'a')",
+        "CREATE VIEW swapped (k, q, p) AS SELECT k, p, q FROM m",
+    ] {
+        auto(&core, &mut s, sql).unwrap();
+    }
+    // tracked: #4587
+    for sql in [
+        "SELECT nextval('sq') AS n, p FROM m ORDER BY n, p",
+        "SELECT nextval('sq') AS n, p AS x FROM m ORDER BY n, x",
+        "SELECT nextval('sq') AS n, p FROM m ORDER BY n, 2",
+        "SELECT nextval('sq') AS n FROM m ORDER BY n, p",
+        "SELECT nextval('sq') AS n, q FROM swapped ORDER BY 1, 2",
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+    for (sql, want) in [
+        (
+            "SELECT nextval('sq') AS n, q FROM m ORDER BY q, n",
+            ["a", "b"],
+        ),
+        (
+            "SELECT nextval('sq') AS n, q AS x FROM m ORDER BY x, n",
+            ["a", "b"],
+        ),
+        (
+            "SELECT nextval('sq') AS n, q FROM m ORDER BY 2, n",
+            ["a", "b"],
+        ),
+    ] {
+        let q = query(auto(&core, &mut s, sql));
+        let got: Vec<_> = q.rows.iter().map(|r| r.cells[1].clone()).collect();
+        let want: Vec<_> = want.iter().map(|v| Cell::Text(v.to_string())).collect();
+        assert_eq!(got, want, "{sql}");
+    }
+}
+
+/// バイト順でない照合を式に明示した形（`CASE`・`COALESCE`・関数の引数・`CAST` の内側、`ORDER BY` 側）は、
+/// 束縛器が採番の前に拒否する（採番後のバイト順の並べ替えには届かない）。
+// tracked: #4587
+#[test]
+fn explicit_collation_in_sort_key_is_rejected_before_numbering() {
+    let (core, _g, mut s) = setup_rows("sql4587_explicit_collation", &[1]);
+    auto(&core, &mut s, "CREATE TABLE c (s TEXT)").unwrap();
+    auto(&core, &mut s, "INSERT INTO c (s) VALUES ('a')").unwrap();
+    for item in [
+        "s COLLATE \"und-x-icu\"",
+        "CASE WHEN s > 'A' THEN s COLLATE \"und-x-icu\" ELSE s END",
+        "coalesce(NULL, s COLLATE \"und-x-icu\")",
+        "lower(s COLLATE \"und-x-icu\")",
+        "CAST(s COLLATE \"und-x-icu\" AS text)",
+        "(s COLLATE \"und-x-icu\") COLLATE \"C\"",
+    ] {
+        for sql in [
+            format!("SELECT nextval('sq') AS n, {item} AS x FROM c ORDER BY n, x"),
+            format!("SELECT nextval('sq') AS n, {item} AS x FROM c ORDER BY 2, n"),
+        ] {
+            assert_eq!(code(auto(&core, &mut s, &sql)), "0A000", "{sql}");
+        }
+    }
+    let sql = "SELECT nextval('sq') AS n, s FROM c ORDER BY n, s COLLATE \"und-x-icu\"";
+    assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
 /// 行の値をリテラルへ置き換えると列の照合が落ちるため、バイト順でない照合の列を採番項目の式で参照する形は閉じる。
 // tracked: #4587
 #[test]

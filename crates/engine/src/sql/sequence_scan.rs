@@ -52,6 +52,8 @@ type SortColumn = (usize, bool, NullPlacement);
 /// 採番した後に適用する `ORDER BY`・`OFFSET`・`LIMIT`・`WITH TIES`。
 pub(crate) struct PostSort {
     keys: Vec<SortColumn>,
+    /// `keys` と同じ順の、各キーの式が参照する列名（照合の検査用）。
+    key_columns: Vec<Vec<String>>,
     offset: usize,
     limit: Option<usize>,
     with_ties: bool,
@@ -59,19 +61,24 @@ pub(crate) struct PostSort {
 
 impl PostSort {
     /// 結果列 `columns`（隠し列を含む）に対する比較計画。比較できない型のキーと、バイト順でない照合の
-    /// 列を持つ表の文字列キーは `0A000`。
+    /// 列を参照しうる文字列キーは `0A000`。式に明示した非バイト順の `COLLATE` は束縛器が先に拒否する。
     pub(crate) fn order_plan(
         &self,
         columns: &[ColumnMeta],
         schema: &TableSchema,
     ) -> Result<Vec<OrderKeyPlan>, SqlSurfaceError> {
-        let collated = schema
-            .columns
-            .iter()
-            .any(|c| c.collation.is_some_and(|coll| !coll.is_byte_order()));
+        let non_byte =
+            |c: &crate::catalog::ColumnDef| c.collation.is_some_and(|coll| !coll.is_byte_order());
+        let table_collated = schema.columns.iter().any(non_byte);
+        // 表に無い名前は対応する列を確定できないため、照合の列を持つ表では閉じる（疑似列 `id` を除く）。
+        let collated = |name: &String| match schema.columns.iter().find(|c| &c.name == name) {
+            Some(column) => non_byte(column),
+            None => table_collated && name != "id",
+        };
         self.keys
             .iter()
-            .map(|&(index, descending, nulls)| {
+            .zip(&self.key_columns)
+            .map(|(&(index, descending, nulls), names)| {
                 let ty = match columns.get(index).ok_or_else(mismatch)? {
                     ColumnMeta::Id | ColumnMeta::AliasedId { .. } => None,
                     ColumnMeta::Scalar { ty, .. } => Some(ty),
@@ -81,7 +88,7 @@ impl PostSort {
                     }
                 };
                 let class = cmp_class(ty).ok_or_else(unsupported)?;
-                if collated && matches!(class, CmpClass::Text) {
+                if matches!(class, CmpClass::Text) && names.iter().any(collated) {
                     return Err(unsupported());
                 }
                 Ok(OrderKeyPlan {
@@ -239,6 +246,16 @@ fn substitute(
 ) -> Result<Expr, SqlSurfaceError> {
     let mut only_columns = |n: &str| if is_column_name(n) { lookup(n) } else { None };
     Folder::new(registry, FoldMode::Substitute(&mut only_columns)).fold(expr, Position::Always)
+}
+
+/// `expr` が参照する列名。
+fn referenced_columns(expr: &Expr, registry: &UdfRegistry) -> Result<Vec<String>, SqlSurfaceError> {
+    let mut names = Vec::new();
+    substitute(expr, registry, &mut |n| {
+        names.push(n.to_string());
+        None
+    })?;
+    Ok(names)
 }
 
 impl SequenceScanPlan {
@@ -405,6 +422,7 @@ pub(crate) fn split(
         .any(|(k, _, _)| matches!(k, KeyRef::Item(i) if positions.contains(i)));
     let mut sort_columns: Vec<String> = Vec::new();
     let mut sort_keys: Vec<SortColumn> = Vec::new();
+    let mut key_columns: Vec<Vec<String>> = Vec::new();
     let new_keys = if presort {
         // 採番項目が複数ある文と、ビューの列別名を書き換えたキーは対応しない。
         if seq_items.len() != 1 || !v.physical_order_keys.is_empty() {
@@ -419,8 +437,13 @@ pub(crate) fn split(
         let outputs = items_of(v).len().saturating_add(hidden.len());
         for (key, descending, nulls) in resolved {
             let column = match key {
-                KeyRef::Item(i) => i,
+                KeyRef::Item(i) => {
+                    let (_, expr) = items_of(v).get(i).map(output_of).ok_or_else(mismatch)?;
+                    key_columns.push(referenced_columns(&expr, registry)?);
+                    i
+                }
                 KeyRef::Column(name) if name != "nextval" && name != "currval" => {
+                    key_columns.push(vec![name.clone()]);
                     sort_columns.push(name);
                     outputs.saturating_add(sort_columns.len() - 1)
                 }
@@ -485,6 +508,7 @@ pub(crate) fn split(
         remaining.limit_implicit = true;
         post_sort = Some(PostSort {
             keys: sort_keys,
+            key_columns,
             offset,
             limit,
             with_ties: v.with_ties,
