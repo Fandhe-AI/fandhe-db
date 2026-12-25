@@ -747,6 +747,7 @@ fn collated_text_sort_key_stays_rejected() {
 
 /// 照合の検査は並べ替えキーが参照する列だけを見る。キーに関係ない照合の列があっても受理し、
 /// 照合の列を指すキー（別名・序数・列名・列の別名を持つビューの経由）は採番の前に拒否する。
+// tracked: #4587
 #[test]
 fn collation_check_looks_only_at_the_sort_key_columns() {
     let (core, _g, mut s) = setup_rows("sql4587_collation_key", &[1]);
@@ -758,7 +759,6 @@ fn collation_check_looks_only_at_the_sort_key_columns() {
     ] {
         auto(&core, &mut s, sql).unwrap();
     }
-    // tracked: #4587
     for sql in [
         "SELECT nextval('sq') AS n, p FROM m ORDER BY n, p",
         "SELECT nextval('sq') AS n, p AS x FROM m ORDER BY n, x",
