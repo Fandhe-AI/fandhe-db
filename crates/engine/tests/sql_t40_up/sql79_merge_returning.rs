@@ -672,23 +672,25 @@ fn source_columns_are_usable_in_expressions() {
     assert_eq!(seen[0].rows, seen[1].rows);
 }
 
-// 写像できない型（VECTOR 列）の元の列を式で参照する形は `0A000`。行・台帳を残さない。
-// tracked: #4588
+// 元の VECTOR 列を式で参照できる（Issue #4588）。元の行が無い BY SOURCE の行は NULL。
 #[test]
-fn vector_source_column_in_an_expression_is_rejected() {
+fn vector_source_column_in_an_expression_is_returned() {
     let (core, _g) = new_core("sql79r-srcvec");
     seed(&core);
-    let before = snapshot(&core);
-    let head = "MERGE INTO t USING s ON t.k = s.k WHEN MATCHED THEN DELETE";
-    for text in with_semicolon(&format!(
-        "{head} RETURNING vector_dims(s.embedding) USING OPERATION_ID 'vec-1'"
-    )) {
-        let (got, _) = run(&core, &text).expect_err(&text);
-        assert_eq!(got, "0A000", "{text}");
-        assert_eq!(before, snapshot(&core), "{text}");
-    }
-    let ok = format!("{head} RETURNING s.v USING OPERATION_ID 'vec-1'");
-    assert_eq!(returned(&core, &ok).affected, 2);
+    let r = returned(
+        &core,
+        &format!("{ALL_CLAUSES} RETURNING vector_dims(s.embedding)"),
+    );
+    assert_eq!(r.columns, ["vector_dims"]);
+    assert_eq!(
+        r.rows,
+        [
+            "SignedInteger(2)",
+            "Null",
+            "SignedInteger(2)",
+            "SignedInteger(2)"
+        ]
+    );
 }
 
 // RLS-10: 他テナントの元の行は式の入力に入らず、`1 / s.v` の評価エラーの経路にもならない。

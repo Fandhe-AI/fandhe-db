@@ -351,7 +351,7 @@ impl PlaceholderWalker<'_> {
 
 /// `$n` 由来の投影距離列 `<列> <距離演算子> <ダミー>` のリテラルを、その列の型に合うゼロベクトルへ
 /// 置き換える。形が合わない・列型が距離対象でない項目はそのまま返す（束縛が通常どおり判定する）。
-fn placeholder_item(item: &SelectItem, schema: &TableSchema) -> SelectItem {
+pub(crate) fn placeholder_item(item: &SelectItem, schema: &TableSchema) -> SelectItem {
     let SelectItem::Expr {
         expr: Expr::VectorDistance { kind, lhs, rhs },
         alias,

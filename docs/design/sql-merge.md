@@ -199,7 +199,7 @@ spec 本文は転記せず、ID のポインタのみを記す（`.claude/rules/
 | 結合 DML の RETURNING とトリガの併用（MERGE の `RETURNING` を含む） | `0A000` | `trigger-update-delete.md` の現行の契約。MERGE は該当トリガ（行・文・参照アクション先の子表）が 1 つでもあれば BEFORE STATEMENT の発火より前に固定文言で拒否する（#3356） |
 | `merge_action()` を式の内側に置く形 | `0A000` | 対応しない。操作の種類を式の評価器へ渡す基盤が無い。最上位の項目だけ受理する（#3356） |
 | `RETURNING` で元の列（写像できる型・疑似列 `id`）を式の中で参照する形 | 受理（Issue #4362。BY SOURCE の行は NULL） | `docs/design/sql-returning.md` の Issue #4362 節 |
-| `RETURNING` で写像できない型（VECTOR 系・BIT 等）の元の列を式の中で参照する形 | `0A000` | 受け皿 #4588 |
+| `RETURNING` で VECTOR 系・BIT の元の列を式の中で参照する形 | `SELECT` が受理する位置は受理、ほかは `0A000` | `docs/design/sql-returning.md`「Issue #4588」節 |
 | WHEN 句の数の超過 | `54000` | D7 |
 | 到達できない WHEN 句 | `42601` | D1 |
 

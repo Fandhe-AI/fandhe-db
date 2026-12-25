@@ -12,12 +12,13 @@
 //!   → 実行（`core::dml_join_exec` が [`joined_returning_collector`] を組み立てる）。
 //! - 受理範囲（Issue #3251・#3557）: 任意の relation の列参照への `AS` 別名と、式・組み込み関数・UDF。
 //!   式は `parser::bind_returning_with_udfs`・[`returning::ReturningProjector`] へ委譲する（第 2 の式
-//!   評価器を作らない）。FROM／USING 側の列を含む式は、SET の式（Issue #3296）と同じ合成スキーマ
-//!   「対象列 ++ source の取り出し列」で束縛し、行ごとに source のセルを借用形へ写して評価する。
-//!   MERGE・source の疑似列 `id`・写像できない型を含む式は `0A000`（fail-closed）。
+//!   評価器を作らない）。FROM／USING 側の列を含む式は、合成スキーマ「対象列 ++ source の取り出し列」で
+//!   束縛し、行ごとに source のセルを借用形へ写して評価する。VECTOR・HALFVEC・INT8VEC・BIT の source
+//!   列は `SELECT` が受理する位置だけを受理し、ほかは `0A000`（`docs/design/sql-returning.md`）。
 
+use crate::catalog::ColumnType;
 use crate::policy::PolicyContext;
-use crate::row_codec::Value;
+use crate::row_codec::{ScalarRef, Value};
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::exec::{Cell, ColumnMeta, ResultRow};
 use crate::sql::parser::ProjectedColumn;
@@ -47,6 +48,8 @@ pub(crate) enum DmlFromReturningItem {
     Expr {
         item: crate::sql::allowlist::SelectItem,
         refs: Vec<ColumnRef>,
+        /// 距離演算子の右辺が Prepared Describe 用の `$n` のダミー値か（Parse だけが立てる）。
+        placeholder: bool,
     },
     /// `merge_action()`（`MERGE ... RETURNING` の最上位項目だけ。Issue #3356。`AS` 別名つき）。
     MergeAction { alias: Option<String> },
@@ -56,6 +59,21 @@ pub(crate) enum DmlFromReturningItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DmlFromReturning {
     pub(crate) items: Vec<DmlFromReturningItem>,
+    /// 句のキーワードより後ろにある、括弧深度 0 の識別子 `returning`（別名など）の数。
+    /// [`crate::sql::params::returning_distance_param_mask`] が句の開始を特定するのに使う。
+    pub(crate) returning_idents_after: usize,
+}
+
+impl DmlFromReturning {
+    /// `$n` 由来の距離項目へ印を付ける（`mask` は項目と同じ添字）。印の付いた項目だけ、束縛が
+    /// ダミー値のリテラル解析を省く（実リテラルは Describe でも検証する）。
+    pub(crate) fn mark_placeholder_items(&mut self, mask: &[bool]) {
+        for (item, marked) in self.items.iter_mut().zip(mask) {
+            if let DmlFromReturningItem::Expr { placeholder, .. } = item {
+                *placeholder = *marked;
+            }
+        }
+    }
 }
 
 /// 束縛済みの出力列 1 つ。`relation` は [`BindingScope`] 内の位置（0 = 対象表）。
@@ -92,6 +110,8 @@ pub(crate) struct BoundFromReturning {
     target_projection: Vec<ProjectedColumn>,
     /// 式が読む FROM／USING 側の列（重複なし。合成スキーマの対象列の後ろへ同じ順で並ぶ）。
     source_inputs: Vec<ReturningSourceInput>,
+    /// `target_projection` と並行で、その項目が埋め込みを読む source VECTOR の `source_inputs` 内の位置。
+    source_vectors: Vec<Option<usize>>,
     /// 式の評価に使う合成スキーマ（対象表 ++ `source_inputs`）。source 参照の式があるときだけ `Some`。
     eval_schema: Option<crate::catalog::TableSchema>,
 }
@@ -103,14 +123,15 @@ impl BoundFromReturning {
         &'a self,
         target_schema: &crate::catalog::TableSchema,
     ) -> returning::ReturningProjector<'a> {
-        match &self.eval_schema {
+        let projector = match &self.eval_schema {
             Some(eval) => returning::ReturningProjector::with_target_len(
                 &self.target_projection,
                 eval,
                 target_schema.columns.len(),
             ),
             None => returning::ReturningProjector::new(&self.target_projection, target_schema),
-        }
+        };
+        projector.for_joined_dml(&self.source_vectors)
     }
 
     /// 式が読む FROM／USING 側の列（relation, 列スロット）。計画段が走査列へ載せる（Issue #3557）。
@@ -176,7 +197,13 @@ fn push_entry(
                 .map_err(|e| SqlSurfaceError::Internal {
                     detail: format!("failed to reserve RETURNING columns: {e}"),
                 })?;
+            acc.source_vectors
+                .try_reserve(1)
+                .map_err(|e| SqlSurfaceError::Internal {
+                    detail: format!("failed to reserve RETURNING columns: {e}"),
+                })?;
             acc.target_projection.push(projected);
+            acc.source_vectors.push(None);
             Some(acc.target_projection.len().saturating_sub(1))
         }
         None => None,
@@ -311,6 +338,7 @@ fn bind_returning_items(
         columns: Vec::new(),
         target_projection: Vec::new(),
         source_inputs: Vec::new(),
+        source_vectors: Vec::new(),
         eval_schema: None,
     };
     for item in &ret.items {
@@ -358,8 +386,12 @@ fn bind_returning_items(
                     scope,
                 )?;
             }
-            DmlFromReturningItem::Expr { item, refs } => {
-                bind_expr_item(&mut acc, item, refs, scope, udfs)?;
+            DmlFromReturningItem::Expr {
+                item,
+                refs,
+                placeholder,
+            } => {
+                bind_expr_item(&mut acc, item, refs, *placeholder, scope, udfs)?;
             }
         }
     }
@@ -404,6 +436,7 @@ fn bind_expr_item(
     acc: &mut BoundFromReturning,
     item: &crate::sql::allowlist::SelectItem,
     refs: &[ColumnRef],
+    placeholder: bool,
     scope: &BindingScope<'_>,
     udfs: &crate::sql::udf_call::UdfRegistry,
 ) -> Result<(), SqlSurfaceError> {
@@ -436,10 +469,8 @@ fn bind_expr_item(
                 .cloned()
                 .ok_or_else(|| bug("source column type missing"))?,
         };
-        if !crate::sql::join::dml_plan::source_type_supported(&ty) {
-            return Err(SqlSurfaceError::feature_not_supported(
-                "RETURNING: the FROM/USING column type is not supported in an expression",
-            ));
+        if !returning_source_type_supported(&ty) {
+            return Err(unsupported_source_type());
         }
         let k = match acc
             .source_inputs
@@ -470,6 +501,9 @@ fn bind_expr_item(
         names.push(source_input_name(k));
     }
     let mapped = crate::sql::dml_from::restore_set_refs(expr, &names);
+    check_projected_operator(&mapped, &resolved)?;
+    check_source_positions(&mapped, &acc.source_inputs)?;
+    let source_vector = single_source_vector(&resolved, &acc.source_inputs)?;
     // 既定の列名は利用者が書いた名前から求める（合成名を結果の列名へ出さない）。
     let alias = match alias {
         Some(a) => Some(a.clone()),
@@ -478,18 +512,47 @@ fn bind_expr_item(
         )),
         None => None,
     };
-    let schema = match (&acc.eval_schema, uses_source) {
-        (Some(eval), true) => eval,
-        _ => target_schema,
-    };
     let projection =
         crate::sql::allowlist::Projection::Items(vec![crate::sql::allowlist::SelectItem::Expr {
             expr: mapped,
             alias,
         }]);
-    let mut bound = crate::sql::parser::bind_returning_with_udfs(Some(&projection), schema, udfs)
+    // 評価器が持つ行の埋め込みは 1 本で、束縛も最初の VECTOR 列を見る。source の VECTOR を読む式の
+    // 束縛中だけ、ほかの VECTOR 列を式で参照できない型へ差し替える。
+    let hidden = match (acc.eval_schema.as_mut(), source_vector) {
+        (Some(eval), Some(k)) => hide_other_vector_columns(eval, target_schema.columns.len() + k),
+        _ => Vec::new(),
+    };
+    let schema = match (&acc.eval_schema, uses_source) {
+        (Some(eval), true) => eval,
+        _ => target_schema,
+    };
+    // `$n` の Describe だけ、距離演算子の右辺のダミー値を `SELECT` の Describe と同じく扱う
+    // （VECTOR・HALFVEC は解析を省き、INT8VEC は同じ次元のゼロベクトルへ置き換える）。
+    let projection = match projection {
+        crate::sql::allowlist::Projection::Items(items) if placeholder => {
+            crate::sql::allowlist::Projection::Items(
+                items
+                    .iter()
+                    .map(|item| crate::sql::int8vec_knn::placeholder_item(item, schema))
+                    .collect(),
+            )
+        }
+        other => other,
+    };
+    let guard = placeholder.then(crate::sql::udf_call::DistancePlaceholderGuard::enter);
+    let bound = crate::sql::parser::bind_returning_with_udfs(Some(&projection), schema, udfs);
+    drop(guard);
+    if let Some(eval) = acc.eval_schema.as_mut() {
+        restore_vector_columns(eval, hidden);
+    }
+    let mut bound = bound
         .map_err(|e| scrub_synthetic_names(e, &synthetic_names))?
         .ok_or_else(|| bug("expression item not bound"))?;
+    let schema = match (&acc.eval_schema, uses_source) {
+        (Some(eval), true) => eval,
+        _ => target_schema,
+    };
     let (Some(projected), None) = (bound.pop(), bound.pop()) else {
         return Err(bug("expression item bound to an unexpected column count"));
     };
@@ -498,7 +561,168 @@ fn bind_expr_item(
         .next()
         .ok_or_else(|| bug("expression item has no column meta"))?;
     // 式項目は対象表側の投影（`slot` は FROM／USING 側の位置解決にだけ使うため未使用）。
-    push_entry(acc, 0, ColumnSlot::Id, meta, Some(projected))
+    push_entry(acc, 0, ColumnSlot::Id, meta, Some(projected))?;
+    if let Some(last) = acc.source_vectors.last_mut() {
+        *last = source_vector;
+    }
+    Ok(())
+}
+
+/// `RETURNING` の式が参照できる source 列の型。SET の式より広い（`source_type_supported` は SET と
+/// 共有するため変えない）。
+fn returning_source_type_supported(ty: &ColumnType) -> bool {
+    crate::sql::join::dml_plan::source_type_supported(ty)
+        || matches!(
+            ty,
+            ColumnType::Vector(_)
+                | ColumnType::HalfVec(_)
+                | ColumnType::Int8Vec(_)
+                | ColumnType::Bit(_)
+        )
+}
+
+fn unsupported_source_type() -> SqlSurfaceError {
+    SqlSurfaceError::feature_not_supported(
+        "RETURNING: the FROM/USING column type is not supported in an expression",
+    )
+}
+
+/// 距離演算子の項目は `SELECT` の投影が受理する組だけを通す。VECTOR・HALFVEC 列の `<->`・`<+>` は
+/// `SELECT` と同じ `0A000`（INT8VEC は束縛段が判定する）。
+fn check_projected_operator(
+    expr: &crate::sql::udf_call::Expr,
+    resolved: &[crate::sql::relation::ResolvedColumn],
+) -> Result<(), SqlSurfaceError> {
+    use crate::sql::lexer::DistanceKind;
+    let crate::sql::udf_call::Expr::VectorDistance { kind, .. } = expr else {
+        return Ok(());
+    };
+    let op = match kind {
+        DistanceKind::L2 => "<->",
+        DistanceKind::L1 => "<+>",
+        DistanceKind::Cosine | DistanceKind::NegativeInnerProduct => return Ok(()),
+    };
+    if resolved.iter().any(|r| {
+        matches!(
+            r.column_type(),
+            Some(ColumnType::Vector(_) | ColumnType::HalfVec(_))
+        )
+    }) {
+        return Err(SqlSurfaceError::feature_not_supported(format!(
+            "distance operator {op} is not supported yet"
+        )));
+    }
+    Ok(())
+}
+
+/// HALFVEC・INT8VEC・BIT の source 参照が、`SELECT` が受理する位置（距離演算子・距離関数の直接の
+/// 引数）にだけあることを確かめる。外れる参照は `0A000`。
+fn check_source_positions(
+    expr: &crate::sql::udf_call::Expr,
+    inputs: &[ReturningSourceInput],
+) -> Result<(), SqlSurfaceError> {
+    use crate::sql::udf_call::Expr;
+    let restricted = |e: &Expr| -> Option<&ColumnType> {
+        let Expr::Ident(name) = e else {
+            return None;
+        };
+        inputs
+            .iter()
+            .enumerate()
+            .find(|(k, _)| *name == source_input_name(*k))
+            .map(|(_, i)| &i.ty)
+            .filter(|ty| {
+                matches!(
+                    ty,
+                    ColumnType::HalfVec(_) | ColumnType::Int8Vec(_) | ColumnType::Bit(_)
+                )
+            })
+    };
+    let (mut total, mut placed) = (0usize, 0usize);
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        if restricted(e).is_some() {
+            total = total.saturating_add(1);
+        }
+        let allowed: fn(&ColumnType) -> bool = match e {
+            Expr::VectorDistance { .. } => {
+                |ty| matches!(ty, ColumnType::HalfVec(_) | ColumnType::Int8Vec(_))
+            }
+            Expr::Call { name, .. } => match name.to_ascii_lowercase().as_str() {
+                "l2_distance" | "cosine_distance" | "inner_product" | "l1_distance" => {
+                    |ty| matches!(ty, ColumnType::HalfVec(_))
+                }
+                "hamming_distance" | "jaccard_distance" => |ty| matches!(ty, ColumnType::Bit(_)),
+                _ => |_| false,
+            },
+            _ => |_| false,
+        };
+        let before = stack.len();
+        crate::sql::allowlist::push_expr_children(e, &mut stack);
+        let direct = stack
+            .iter()
+            .skip(before)
+            .filter(|child| restricted(child).is_some_and(allowed))
+            .count();
+        placed = placed.saturating_add(direct);
+    }
+    if total != placed {
+        return Err(unsupported_source_type());
+    }
+    Ok(())
+}
+
+/// 式が source の VECTOR 列を読むなら、その `source_inputs` 内の位置を返す。別の VECTOR 列（対象表を
+/// 含む）も読む式は、行の埋め込みが 1 本しか無いため `0A000`。
+fn single_source_vector(
+    resolved: &[crate::sql::relation::ResolvedColumn],
+    inputs: &[ReturningSourceInput],
+) -> Result<Option<usize>, SqlSurfaceError> {
+    let mut vectors = resolved
+        .iter()
+        .filter(|r| matches!(r.column_type(), Some(ColumnType::Vector(_))))
+        .map(|r| (r.relation(), r.slot()));
+    let Some(first) = vectors.next() else {
+        return Ok(None);
+    };
+    if vectors.any(|other| other != first) {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "RETURNING: an expression cannot read more than one VECTOR column",
+        ));
+    }
+    if first.0 == 0 {
+        return Ok(None);
+    }
+    inputs
+        .iter()
+        .position(|i| (i.relation, i.slot) == first)
+        .map(Some)
+        .ok_or_else(|| bug("source vector input missing"))
+}
+
+/// 位置 `keep` 以外の VECTOR 列の型を `BYTEA` へ差し替え、元の型を返す。
+fn hide_other_vector_columns(
+    schema: &mut crate::catalog::TableSchema,
+    keep: usize,
+) -> Vec<(usize, ColumnType)> {
+    schema
+        .columns
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, c)| *i != keep && matches!(c.ty, ColumnType::Vector(_)))
+        .map(|(i, c)| (i, std::mem::replace(&mut c.ty, ColumnType::Bytea)))
+        .collect()
+}
+
+fn restore_vector_columns(
+    schema: &mut crate::catalog::TableSchema,
+    hidden: Vec<(usize, ColumnType)>,
+) {
+    for (i, ty) in hidden {
+        if let Some(column) = schema.columns.get_mut(i) {
+            column.ty = ty;
+        }
+    }
 }
 
 /// 列メタデータ（`RowDescription` 相当）。
@@ -535,61 +759,169 @@ fn source_input_cell<'a>(
         .ok_or_else(|| bug("FROM/USING cell index out of range"))
 }
 
-/// 配列セルの借用形は正準ペイロードを要するため、行ごとの所有バッファへ書き出す（配列を読まない式
-/// では確保しない）。
-fn source_array_payloads(
+/// 借用形がセルと異なる型（配列・HALFVEC・INT8VEC）の行ごとの所有バッファを作る（それ以外の型では
+/// 確保しない）。HALFVEC・INT8VEC のセルは f32 へ広げた `Cell::Vector` なので、列の表現へ戻す。
+fn source_payloads(
     bound: &BoundFromReturning,
     from_rows: &[FromRowRef<'_>],
 ) -> Result<Vec<Option<Vec<u8>>>, SqlSurfaceError> {
     bound
         .source_inputs
         .iter()
-        .map(|input| match source_input_cell(input, from_rows)? {
-            Cell::Array(a) => {
-                let mut buf = Vec::new();
-                crate::row_codec::write_array_elements_payload(&mut buf, a)
-                    .map_err(|_| bug("source array column could not be re-encoded"))?;
-                Ok(Some(buf))
-            }
-            _ => Ok(None),
-        })
+        .map(
+            |input| match (&input.ty, source_input_cell(input, from_rows)?) {
+                (_, Cell::Array(a)) => {
+                    let mut buf = Vec::new();
+                    crate::row_codec::write_array_elements_payload(&mut buf, a)
+                        .map_err(|_| bug("source array column could not be re-encoded"))?;
+                    Ok(Some(buf))
+                }
+                (ColumnType::HalfVec(dim), Cell::Vector(v)) => halfvec_payload(v, *dim).map(Some),
+                (ColumnType::Int8Vec(dim), Cell::Vector(v)) => int8vec_payload(v, *dim).map(Some),
+                _ => Ok(None),
+            },
+        )
         .collect()
 }
 
-/// 式が読む FROM／USING 側のセルを評価用の借用形へ写す（長さは `source_inputs` と常に同じ）。
-/// 疑似列 `id` は `i64` に収まらない値を `22003` で拒否する（NULL へ丸めない）。
-fn source_extra<'a>(
+fn check_dimension(v: &[f32], dim: u32) -> Result<(), SqlSurfaceError> {
+    if u32::try_from(v.len()).ok() != Some(dim) {
+        return Err(bug("source vector cell has an unexpected dimension"));
+    }
+    Ok(())
+}
+
+fn reserve_payload(len: usize) -> Result<Vec<u8>, SqlSurfaceError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        SqlSurfaceError::payload_too_large("RETURNING source vector exceeds available memory")
+    })?;
+    Ok(buf)
+}
+
+/// f32 へ広げた HALFVEC を f16 の LE 並びへ戻す。丸めが起きる値は `XX000`。
+fn halfvec_payload(v: &[f32], dim: u32) -> Result<Vec<u8>, SqlSurfaceError> {
+    check_dimension(v, dim)?;
+    let mut buf = reserve_payload(v.len().saturating_mul(2))?;
+    for x in v {
+        let bits = crate::f16::f32_to_f16_bits(*x);
+        if crate::f16::f16_bits_to_f32(bits) != *x {
+            return Err(bug("source halfvec cell is not representable"));
+        }
+        buf.extend_from_slice(&bits.to_le_bytes());
+    }
+    Ok(buf)
+}
+
+/// f32 へ広げた INT8VEC を i8 の並びへ戻す。範囲外・小数は `XX000`。
+fn int8vec_payload(v: &[f32], dim: u32) -> Result<Vec<u8>, SqlSurfaceError> {
+    check_dimension(v, dim)?;
+    let mut buf = reserve_payload(v.len())?;
+    for x in v {
+        let narrowed = *x as i8;
+        if f32::from(narrowed) != *x {
+            return Err(bug("source int8vec cell is not representable"));
+        }
+        buf.extend_from_slice(&narrowed.to_le_bytes());
+    }
+    Ok(buf)
+}
+
+/// 式が読む FROM／USING 側の値の借用形（2 つとも長さは `source_inputs` と同じ）。
+struct SourceView<'a> {
+    scalars: Vec<Option<ScalarRef<'a>>>,
+    vectors: Vec<Option<&'a [f32]>>,
+}
+
+impl<'a> SourceView<'a> {
+    fn with_capacity(len: usize) -> Result<Self, SqlSurfaceError> {
+        let mut view = Self {
+            scalars: Vec::new(),
+            vectors: Vec::new(),
+        };
+        view.scalars
+            .try_reserve(len)
+            .and_then(|()| view.vectors.try_reserve(len))
+            .map_err(|e| SqlSurfaceError::Internal {
+                detail: format!("failed to reserve RETURNING source view: {e}"),
+            })?;
+        Ok(view)
+    }
+
+    /// 元の行が無い `MERGE` の BY SOURCE の行（すべて NULL）。
+    fn all_null(len: usize) -> Result<Self, SqlSurfaceError> {
+        let mut view = Self::with_capacity(len)?;
+        view.scalars.resize(len, None);
+        view.vectors.resize(len, None);
+        Ok(view)
+    }
+
+    fn inputs(&self) -> returning::JoinedInputs<'_> {
+        returning::JoinedInputs {
+            scalars: &self.scalars,
+            vectors: &self.vectors,
+        }
+    }
+}
+
+/// 式が読む FROM／USING 側のセルを評価用の借用形へ写す。疑似列 `id` は `i64` に収まらない値を
+/// `22003` で拒否する（NULL へ丸めない）。型・次元・ビット長がセルと食い違えば `XX000`。
+fn source_view<'a>(
     bound: &BoundFromReturning,
     from_rows: &[FromRowRef<'a>],
     payloads: &'a [Option<Vec<u8>>],
-) -> Result<Vec<Option<crate::row_codec::ScalarRef<'a>>>, SqlSurfaceError> {
-    let mut extra = Vec::new();
-    extra
-        .try_reserve(bound.source_inputs.len())
-        .map_err(|e| SqlSurfaceError::Internal {
-            detail: format!("failed to reserve RETURNING source view: {e}"),
-        })?;
+) -> Result<SourceView<'a>, SqlSurfaceError> {
+    let mut view = SourceView::with_capacity(bound.source_inputs.len())?;
     for (input, payload) in bound.source_inputs.iter().zip(payloads) {
         let cell = source_input_cell(input, from_rows)?;
+        let mut vector = None;
         let value = if input.slot == ColumnSlot::Id {
             match cell {
                 Cell::Null => None,
-                Cell::Integer(v) => Some(
-                    i64::try_from(*v)
-                        .map(crate::row_codec::ScalarRef::BigInt)
-                        .map_err(|_| {
-                            SqlSurfaceError::numeric_out_of_range("bigint out of range")
-                        })?,
-                ),
-                Cell::SignedInteger(v) => Some(crate::row_codec::ScalarRef::BigInt(*v)),
+                Cell::Integer(v) => {
+                    Some(i64::try_from(*v).map(ScalarRef::BigInt).map_err(|_| {
+                        SqlSurfaceError::numeric_out_of_range("bigint out of range")
+                    })?)
+                }
+                Cell::SignedInteger(v) => Some(ScalarRef::BigInt(*v)),
                 _ => return Err(bug("source pseudo id cell has an unexpected type")),
             }
         } else {
-            crate::sql::join::dml::source_scalar(cell, &input.ty, payload.as_deref())?
+            match (&input.ty, cell) {
+                (_, Cell::Null) => None,
+                (ColumnType::Vector(dim), Cell::Vector(v)) => {
+                    check_dimension(v, *dim)?;
+                    vector = Some(v.as_slice());
+                    // 値は `vectors` から読む。スカラー位置は型不一致の番兵にする。
+                    Some(ScalarRef::Bytes(&[]))
+                }
+                (ColumnType::HalfVec(_), Cell::Vector(_)) => Some(ScalarRef::HalfVec(
+                    payload
+                        .as_deref()
+                        .ok_or_else(|| bug("source halfvec payload missing"))?,
+                )),
+                (ColumnType::Int8Vec(_), Cell::Vector(_)) => Some(ScalarRef::Int8Vec(
+                    payload
+                        .as_deref()
+                        .ok_or_else(|| bug("source int8vec payload missing"))?,
+                )),
+                (ColumnType::Bit(len), Cell::Bit(b)) if b.bit_len() == *len => {
+                    Some(ScalarRef::Bit(b.as_bit_ref()))
+                }
+                (
+                    ColumnType::Vector(_)
+                    | ColumnType::HalfVec(_)
+                    | ColumnType::Int8Vec(_)
+                    | ColumnType::Bit(_),
+                    _,
+                ) => return Err(bug("source cell does not match the column type")),
+                _ => crate::sql::join::dml::source_scalar(cell, &input.ty, payload.as_deref())?,
+            }
         };
-        extra.push(value);
+        view.scalars.push(value);
+        view.vectors.push(vector);
     }
-    Ok(extra)
+    Ok(view)
 }
 
 /// 対象行 1 行と、その SET／削除判定に使った FROM／USING 側の一致行から結果行を組む。
@@ -615,9 +947,9 @@ pub(crate) fn project_joined_row(
     let mut target_cells = if bound.target_projection.is_empty() {
         Vec::new()
     } else {
-        let payloads = source_array_payloads(bound, from_rows)?;
-        let extra = source_extra(bound, from_rows, &payloads)?;
-        eval.project_row_joined(target_id, target_values, &extra, budget)?
+        let payloads = source_payloads(bound, from_rows)?;
+        let view = source_view(bound, from_rows, &payloads)?;
+        eval.project_row_joined(target_id, target_values, view.inputs(), budget)?
             .cells
     };
     for col in &bound.columns {
@@ -680,14 +1012,14 @@ pub(crate) fn project_merge_row(
         let payloads = if rows.is_empty() {
             Vec::new()
         } else {
-            source_array_payloads(bound, &rows)?
+            source_payloads(bound, &rows)?
         };
-        let extra = if source.is_some() {
-            source_extra(bound, &rows, &payloads)?
+        let view = if source.is_some() {
+            source_view(bound, &rows, &payloads)?
         } else {
-            vec![None; bound.source_inputs.len()]
+            SourceView::all_null(bound.source_inputs.len())?
         };
-        eval.project_row_joined(target_id, target_values, &extra, budget)?
+        eval.project_row_joined(target_id, target_values, view.inputs(), budget)?
             .cells
     };
     for col in &bound.columns {
@@ -959,7 +1291,10 @@ mod tests {
     }
 
     fn ret(items: Vec<DmlFromReturningItem>) -> DmlFromReturning {
-        DmlFromReturning { items }
+        DmlFromReturning {
+            items,
+            returning_idents_after: 0,
+        }
     }
 
     /// テスト用の位置解決: 疑似列 `id` を位置 0、列を `index + 1` に置く走査投影を想定する。
@@ -1185,6 +1520,7 @@ mod tests {
             .map(|k| Expr::Ident(format!("{}{k}", crate::sql::dml_from::SET_REF_PREFIX)))
             .collect();
         DmlFromReturningItem::Expr {
+            placeholder: false,
             item: crate::sql::allowlist::SelectItem::Expr {
                 expr: Expr::Call {
                     name: func.to_string(),
@@ -1244,7 +1580,7 @@ mod tests {
 
     /// 疑似列 `id` は `i64` に収まらない `u64` を `22003` で拒否し（NULL へ丸めない）、NULL は NULL のまま渡す。
     #[test]
-    fn source_extra_pseudo_id_range_and_null() {
+    fn source_view_pseudo_id_range_and_null() {
         let t = schema("t", &["x", "k"]);
         let s = schema("s", &["y", "k"]);
         let scope = two_scope(&t, &s);
@@ -1263,8 +1599,8 @@ mod tests {
         let payloads = vec![None];
         let run = |cell: Cell| {
             let cells = [cell];
-            source_extra(&bound, &[FromRowRef { cells: &cells }], &payloads)
-                .map(|v| v.into_iter().map(|x| x.is_some()).collect::<Vec<_>>())
+            source_view(&bound, &[FromRowRef { cells: &cells }], &payloads)
+                .map(|v| v.scalars.iter().map(Option::is_some).collect::<Vec<_>>())
         };
         let over = run(Cell::Integer(u64::try_from(i64::MAX).expect("fits") + 1))
             .expect_err("over i64::MAX");
@@ -1398,5 +1734,68 @@ mod tests {
         let row =
             super::project_joined_row(1, &values, &null_from, &b, &mut eval, &mut 0).expect("row");
         assert_eq!(row.cells, vec![Cell::Null]);
+    }
+
+    /// 型・次元・ビット長・値の範囲がセルと食い違えば `XX000`（黙って丸めない・NULL にしない）。
+    #[test]
+    fn sql4588_mismatched_source_cells_fail_closed() {
+        use crate::bit_string::BitString;
+        let bit = BitString::parse_text("101", 3).expect("bit");
+        for (ty, cell) in [
+            (ColumnType::Vector(3), Cell::Vector(vec![1.0, 2.0])),
+            (ColumnType::Vector(1), Cell::Text("x".into())),
+            (ColumnType::HalfVec(1), Cell::Vector(vec![1.0e-9])),
+            (ColumnType::HalfVec(2), Cell::Vector(vec![1.0])),
+            (ColumnType::Int8Vec(1), Cell::Vector(vec![128.0])),
+            (ColumnType::Int8Vec(1), Cell::Vector(vec![0.5])),
+            (ColumnType::Bit(4), Cell::Bit(bit)),
+            (ColumnType::Bit(4), Cell::Text("1010".into())),
+        ] {
+            let input = ReturningSourceInput {
+                relation: 1,
+                slot: ColumnSlot::Column(0),
+                ty,
+                source_cell: Some(0),
+            };
+            let bound = BoundFromReturning {
+                columns: Vec::new(),
+                target_projection: Vec::new(),
+                source_inputs: vec![input],
+                source_vectors: Vec::new(),
+                eval_schema: None,
+            };
+            let cells = [cell.clone()];
+            let rows = [FromRowRef { cells: &cells }];
+            let err = source_payloads(&bound, &rows)
+                .and_then(|p| source_view(&bound, &rows, &p).map(|_| ()))
+                .expect_err("mismatch");
+            assert_eq!(err.wire_code(), "XX000", "{cell:?}");
+        }
+    }
+
+    /// source の VECTOR を読む式の入力が欠けた行は NULL に化けず `XX000`。束縛後の合成スキーマの型は
+    /// 元に戻る。
+    #[test]
+    fn sql4588_source_vector_input_is_required_and_schema_is_restored() {
+        let t = TableSchema::new("t", vec![ColumnDef::new("e", ColumnType::Vector(2), true)]);
+        let s = TableSchema::new("s", vec![ColumnDef::new("v", ColumnType::Vector(3), true)]);
+        let scope = two_scope(&t, &s);
+        let b = bind_from_returning(
+            &ret(vec![
+                call_item("vector_dims", vec![ColumnRef::qualified("a", "e")], None),
+                call_item("vector_dims", vec![ColumnRef::qualified("b", "v")], None),
+            ]),
+            &scope,
+        )
+        .expect("bind");
+        assert_eq!(b.source_vectors, vec![None, Some(0)]);
+        let eval = b.eval_schema.as_ref().expect("eval schema");
+        assert_eq!(eval.columns[0].ty, ColumnType::Vector(2));
+        assert_eq!(eval.columns[1].ty, ColumnType::Vector(3));
+        let mut projector = b.projector(&t);
+        let err = projector
+            .project_row(1, &[Value::Vector(vec![1.0, 2.0])], &mut 0)
+            .expect_err("missing input");
+        assert_eq!(err.wire_code(), "XX000");
     }
 }
