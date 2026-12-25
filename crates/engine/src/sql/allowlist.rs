@@ -49935,6 +49935,7 @@ mod sequence_function_tests {
         assert_eq!(v.column_name(), "lastval");
     }
 
+    // tracked: #3534
     #[test]
     fn rejects_other_shapes_fail_closed() {
         for (sql, code) in [

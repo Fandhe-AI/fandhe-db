@@ -286,6 +286,7 @@ fn rollback_does_not_rewind() {
     assert_eq!(consumed(&core, &mut s), 3);
 }
 
+// tracked: #3534
 #[test]
 fn failures_and_rejected_forms() {
     let (core, _g, mut s) = setup_rows("sql4587_reject", &[3, 1, 2]);
@@ -394,6 +395,7 @@ fn row_locking_clauses() {
     );
 }
 
+// tracked: #3534
 #[test]
 fn unsupported_order_and_describe() {
     let (core, _g, mut s) = setup_rows("sql4587_order_rej", &[3, 1, 2]);

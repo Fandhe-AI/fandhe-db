@@ -479,6 +479,7 @@ fn failed_setval_in_transaction_fails_the_transaction_and_changes_nothing() {
 
 /// 単独形以外は実行されず、`0A000`（単独形の近傍）／`42601`（式位置など許可リスト外の関数呼び出し）／
 /// `42723`（UDF 名の予約）で閉じる。副作用（次の nextval の値）が変わらない。
+// tracked: #3534
 #[test]
 fn unsupported_positions_are_rejected_without_side_effects() {
     let (_p, _g, core, mut s) = fixture("setval-reject");
