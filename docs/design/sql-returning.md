@@ -459,7 +459,8 @@ SQL-53・SQL-79・SQL-21・RLS-10 のポインタのみ。PG17（`postgres:17` �
 | ---- | ---- | ---- |
 | MERGE の `RETURNING t.x + s.v, upper(s.k), s.v * 2, s.id + 1, array_length(s.arr, 1)`（4 腕） | 受理。BY SOURCE の行は source を含む式が NULL | 受理（値・NULL とも一致。行の並びは本実装の既存規則） |
 | `UPDATE ... FROM ... RETURNING s.id + 1`・`DELETE ... USING ... RETURNING s.id * 2` | 受理（bigint） | 受理（BIGINT。`i64` を超える値は `22003`） |
-| `RETURNING bit_length(s.b), s.b \|\| B'1'` | 受理 | `0A000`（`SELECT` に実装が無い。「Issue #4588」節） |
+| `RETURNING bit_length(s.b)` | 受理 | `0A000`（`SELECT` に実装が無い。「Issue #4588」節） |
+| `RETURNING s.b \|\| B'1'` | 受理 | `42601`（構文段の拒否。「Issue #4588」節） |
 | `RETURNING (SELECT 1)`・`(SELECT max(v) FROM s)`（3 面） | 受理 | `42601`（設計上の対象外） |
 | `RETURNING 1 / s.v`（`v = 0`） | `22012` | `22012`（commit 前に abort） |
 
@@ -486,7 +487,8 @@ SQL-53・SQL-79・SQL-21・RLS-10 のポインタのみ。基準は「同じ式�
 | 拒否のまま残す形 | 応答 | 理由 |
 | ---------------- | ---- | ---- |
 | SPARSEVEC の source 列を式で参照 | `0A000` | `SELECT` に受理する式が無い |
-| `bit_length`・`\|\|` など BIT の一般の関数・演算子 | `0A000` | `SELECT` に実装が無い。RETURNING だけの評価器は作らない |
+| `bit_length` などの BIT の一般の関数 | `0A000` | `SELECT` に実装が無い。RETURNING だけの評価器は作らない |
+| BIT の連結 `\|\|` | `42601` | 構文段で拒否する |
 | VECTOR・HALFVEC の距離演算子 `<->`・`<+>` | `0A000` | `SELECT` の投影が拒否する（距離関数は受理） |
 | 1 つの式で 2 本以上の VECTOR 列を読む形 | `0A000` | 評価器が持つ行の埋め込みは 1 本 |
 | SET・`MERGE` の SET の同じ型、スカラー副問い合わせ、単一表の `RETURNING` の距離演算子（`42601`） | 変更なし | 本 Issue の範囲外 |
@@ -495,7 +497,10 @@ SQL-53・SQL-79・SQL-21・RLS-10 のポインタのみ。基準は「同じ式�
   次元と結果型を読む列から決める。指定した入力が欠けた行は NULL にせず `XX000`。
 - **セルの変換**: source の走査は HALFVEC・INT8VEC を f32 へ広げて運ぶため、列の表現へ戻す。次元・値の範囲・ビット長が
   列の宣言と食い違えば `XX000`。
-- **パラメータ**: `$n` を受理する位置は `SELECT` と同じ（距離演算子の右辺は可、`<~>`・関数の引数は不可）。
+- **パラメータ**: `$n` を受理する位置は `SELECT` と同じ（距離演算子の右辺は可、`<~>`・関数の引数は不可）。`MERGE` の
+  `RETURNING` の `$n` は `42601`。Describe は
+  `$n` の項目だけダミー値の解析を省き（INT8VEC はゼロベクトルへ置換）、同じ文の実リテラルは検証する。
+- **INT8VEC の対象行**: 対象表の INT8VEC 列を式へ渡すのは結合 DML の `RETURNING` の評価器だけで、ほかの経路の扱いは変えない。
 - **テナント境界**: source の行は書き込むセッションの `PolicyContext` で走査済みの行だけで、式の評価は対象行の RLS 再判定の後。
 - **PG 17 との照合**: `postgres:17` の使い捨てコンテナで、BIT のハミング距離（`bit_count(a # b)`）とジャカード距離
   （`1 - bit_count(a & b) / bit_count(a | b)`）を `UPDATE FROM`・`DELETE USING`・`MERGE`（BY SOURCE を含む）で流し、値と NULL が

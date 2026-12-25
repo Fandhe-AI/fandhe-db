@@ -4682,8 +4682,8 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 ## Issue #4588: 結合 DML の RETURNING の式で VECTOR 系・BIT の source 列を参照する（SQL-53・SQL-79・SQL-21・RLS-10 ポインタ）
 
 - 依存の追加・更新・`unsafe`・CI 構成の変更なし。公開 API の変更なし。
-- 変更: engine の `sql/dml_from_returning.rs`・`sql/returning.rs`・`sql/allowlist.rs`・`sql/exec.rs`。
+- 変更: engine の `sql/dml_from_returning.rs`・`sql/returning.rs`・`sql/allowlist.rs`・`sql/params.rs`・`sql/int8vec_knn.rs`・`core.rs`。
 - **挙動の変更**: `0A000` だった source の参照と、結合 DML の `RETURNING` の距離演算子項目（従来 `42601`）を受理する。
 - テスト: `sql_t40_up/sql4588_returning_source_vector_bit.rs`・`wire_sql/wire_sql53_dml_from_using_returning_expr.rs`。
-- 対象外: SPARSEVEC の式と `bit_length` などの BIT の関数（理由は `sql-returning.md`「Issue #4588」）。
+- 対象外: SPARSEVEC の式と `bit_length` などの BIT の関数・`||`（理由は `sql-returning.md`「Issue #4588」）。
 - 記録先: `sql-returning.md`「Issue #4588」。
