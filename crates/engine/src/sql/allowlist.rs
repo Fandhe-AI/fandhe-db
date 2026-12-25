@@ -1465,6 +1465,9 @@ pub enum SqlSurfaceError {
     /// Issue #908。[`crate::catalog::CatalogError::IndexNotFound`] の写像。
     /// ERR-6: `42704`）。
     UndefinedObject { name: String },
+    /// `current_setting` に公開一覧に無いキーを指定した（Issue #4528。ERR-6: `42704`）。禁止キーと
+    /// 未知のキーを区別せず、キー名も載せない。
+    UndefinedSetting,
     /// 型名解決表に無く、ENUM 型としても未登録の型名を指定した（TABLE-29、Issue #2306。
     /// `DOUBLE` 単独も含む。ERR-6: `42704`）。`name` はクライアントが指定した綴りのみで、
     /// 既存の ENUM 型名・ラベル・テナント情報は含めない（fail-closed）。
@@ -2267,6 +2270,7 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::NotNullViolation { .. } => ErrorClass::NotNullViolation,
             SqlSurfaceError::UniqueViolation => ErrorClass::UniqueViolation,
             SqlSurfaceError::UndefinedObject { .. } => ErrorClass::UndefinedObject,
+            SqlSurfaceError::UndefinedSetting => ErrorClass::UndefinedObject,
             SqlSurfaceError::InvalidGrantOperation { .. } => ErrorClass::InvalidGrantOperation,
             SqlSurfaceError::UndefinedType { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedCollation { .. } => ErrorClass::UndefinedObject,
@@ -2719,6 +2723,9 @@ impl std::fmt::Display for SqlSurfaceError {
             }
             SqlSurfaceError::InvalidGrantOperation { detail } => {
                 write!(f, "invalid grant operation: {detail}")
+            }
+            SqlSurfaceError::UndefinedSetting => {
+                write!(f, "unrecognized configuration parameter")
             }
             SqlSurfaceError::UndefinedType { name } => {
                 write!(f, "type does not exist: {name}")

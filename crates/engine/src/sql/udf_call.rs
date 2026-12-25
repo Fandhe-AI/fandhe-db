@@ -2974,6 +2974,11 @@ pub(crate) fn is_reserved_function_name(name: &str) -> bool {
             // 専用束縛。同名の UDF を許すと呼び出せない定義が登録できてしまう（互換性変更）。
             | "CURRENT_SCHEMA"
             | "CURRENT_SCHEMAS"
+            // 接続情報・設定の関数（Issue #4528）。同じ理由で予約する（互換性変更）。
+            | "VERSION"
+            | "CURRENT_DATABASE"
+            | "CURRENT_SETTING"
+            | "SET_CONFIG"
     ) || is_builtin_function_name(name)
         || crate::sql::allowlist::is_aggregate_function_name(name)
 }
@@ -10992,6 +10997,9 @@ fn bind_call(
     }
     if is_schema_fn_name(&lower_name) {
         return bind_schema_fn(&lower_name, args);
+    }
+    if crate::sql::session_settings::is_session_info_fn_name(&lower_name) {
+        return crate::sql::session_settings::bind_session_info_fn(&lower_name, args);
     }
     if crate::sql::json_fn::is_json_fn_name(&lower_name) {
         return crate::sql::json_fn::bind_json_fn(&lower_name, args, env, node_budget);

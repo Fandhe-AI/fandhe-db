@@ -175,6 +175,8 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
             // `#` 始まりの識別子は保存済み本文の再読込以外で字句解析器が生成しないため、利用者入力は到達しない。
             let is_sequence_fn =
                 name.eq_ignore_ascii_case("nextval") || name.eq_ignore_ascii_case("currval");
+            // `current_setting` の `NULL`・`missing_ok` の真偽も列参照ではない（Issue #4528）。
+            let takes_keyword_args = is_schema_fn || name.eq_ignore_ascii_case("current_setting");
             args.iter().try_for_each(|a| match a {
                 Expr::Ident(n)
                     if is_sequence_fn && (n.starts_with('#') || n.eq_ignore_ascii_case("null")) =>
@@ -182,7 +184,7 @@ fn reject_non_constant_with(expr: &Expr, allow_placeholders: bool) -> Result<(),
                     Ok(())
                 }
                 Expr::Ident(n)
-                    if is_schema_fn
+                    if takes_keyword_args
                         && (n.eq_ignore_ascii_case("true")
                             || n.eq_ignore_ascii_case("false")
                             || n.eq_ignore_ascii_case("null")) =>
@@ -338,6 +340,14 @@ fn uses_leaf(validated: &ValidatedConstSelect, hit: &dyn Fn(&Expr) -> bool) -> b
 /// 検証済みの FROM なし SELECT が `current_schema` 系を含むか。
 pub(crate) fn uses_schema_fn(validated: &ValidatedConstSelect) -> bool {
     uses_leaf(validated, &is_schema_fn_leaf)
+}
+
+/// 検証済みの FROM なし SELECT が接続情報の関数（`version` 等）を含むか。
+pub(crate) fn uses_session_info_fn(validated: &ValidatedConstSelect) -> bool {
+    uses_leaf(validated, &|e| {
+        matches!(e, Expr::Call { name, .. }
+            if crate::sql::session_settings::is_session_info_fn_name(&name.to_ascii_lowercase()))
+    })
 }
 
 /// 検証済みの FROM なし SELECT が OID 別名型への `CAST` を含むか（含まない文では可視集合を読まない）。

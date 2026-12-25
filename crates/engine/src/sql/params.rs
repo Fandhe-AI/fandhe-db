@@ -2440,7 +2440,8 @@ pub fn validate_param_positions(tokens: &[Token]) -> Result<u16, SqlSurfaceError
             || is_update_set_value
             || is_in_expr
             || is_upsert_add
-            || is_sequence_arg)
+            || is_sequence_arg
+            || is_set_config_value_at(tokens, i))
         {
             return Err(SqlSurfaceError::unsupported(format!(
                 "parameter placeholder ${n} is not supported at this position"
@@ -2465,6 +2466,18 @@ fn is_sequence_arg_at(tokens: &[Token], i: usize) -> bool {
             if f.eq_ignore_ascii_case("nextval") || f.eq_ignore_ascii_case("currval"))
         && matches!(at(1), Some(Token::Punct('(')))
         && matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct(')')))
+}
+
+/// `tokens[i]` の `$n` が、`SELECT` 内の `set_config('<キー>', $n, ...)` の値の引数か（Issue #4528）。
+/// キーが `$n` の形は対象外で、位置の拒否（`42601`）になる。
+fn is_set_config_value_at(tokens: &[Token], i: usize) -> bool {
+    let at = |d: usize| i.checked_sub(d).and_then(|j| tokens.get(j));
+    matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))
+        && matches!(at(4), Some(Token::Ident(f)) if f.eq_ignore_ascii_case("set_config"))
+        && matches!(at(3), Some(Token::Punct('(')))
+        && matches!(at(2), Some(Token::StringLiteral(_)))
+        && matches!(at(1), Some(Token::Punct(',')))
+        && matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct(',')))
 }
 
 /// `$n` の出現位置の種別（型推論の入力。[`infer_param_positions`] が返す）。
