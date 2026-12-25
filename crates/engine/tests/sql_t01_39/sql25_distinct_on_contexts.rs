@@ -1285,7 +1285,7 @@ fn group_by_distinct_on_rejections() {
         (format!("{good} ORDER BY count(*)"), Some("42P10")),
         (format!("{good} ORDER BY grp FETCH FIRST 1 ROWS WITH TIES"), Some("0A000")),
         (format!("EXPLAIN {good}"), Some("0A000")),
-        (format!("EXPLAIN WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (grp) grp, count(*) FROM c GROUP BY grp"), Some("0A000")),
+        ("EXPLAIN WITH c AS (SELECT grp FROM dv) SELECT DISTINCT ON (grp) grp, count(*) FROM c GROUP BY grp".to_string(), Some("0A000")),
         (format!("CREATE VIEW vx AS {good}"), None),
         (format!("DECLARE cg CURSOR FOR {good}"), None),
         (format!("INSERT INTO ii {good}"), None),
