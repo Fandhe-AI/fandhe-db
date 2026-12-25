@@ -3607,6 +3607,16 @@ pub enum Statement {
         value: crate::sql::search_path::SearchPathSetting,
         reset: bool,
     },
+    /// 専用の variant を持たない設定の `SHOW <名前>`（Issue #4529）。正規の綴りを列名にした
+    /// text 1 行を返す。**破壊的変更（BREAKING CHANGE）**: variant 追加。
+    ShowSetting(crate::sql::session_settings::SettingKey),
+    /// 汎用の `SET`／`RESET`（Issue #4529）。`None` は既定値で、値の検証は実行腕が行う。
+    /// **破壊的変更（BREAKING CHANGE）**: variant 追加。
+    SetSetting {
+        key: crate::sql::session_settings::SettingKey,
+        value: Option<String>,
+        reset: bool,
+    },
     /// `SHOW search_path`（TABLE-27・Issue #1715）。列名 `search_path` の text 1 行を返す。
     /// **#1715 で追加した破壊的変更（BREAKING CHANGE）**: variant 追加。
     ShowSearchPath,
@@ -21700,6 +21710,8 @@ pub(crate) fn require_row_query_statement(
         | Statement::SetHnswEfSearch { .. }
         | Statement::ShowHnswEfSearch
         | Statement::SetHnswScanSetting { .. }
+        | Statement::ShowSetting(_)
+        | Statement::SetSetting { .. }
         | Statement::ShowHnswScanSetting(_)
         | Statement::ResetAll
         | Statement::DeallocateAll
@@ -28646,6 +28658,108 @@ fn is_reset_search_path(tokens: &[Token]) -> bool {
         && p.expect_end_of_statement().is_ok()
 }
 
+/// 位置 `i` が汎用の `SET` の対象の設定名ならそのキー。
+fn general_setting_at(
+    tokens: &[Token],
+    i: usize,
+) -> Option<crate::sql::session_settings::SettingKey> {
+    match tokens.get(i) {
+        Some(Token::Ident(w)) => crate::sql::session_settings::lookup(w)
+            .filter(|k| crate::sql::session_settings::general_settable(*k)),
+        _ => None,
+    }
+}
+
+/// 文が `SET [SESSION|LOCAL] <汎用の設定名> ...` の頭ならそのキー。一覧に無い名前は `None` にして
+/// 従来の解析（拒否を含む）へ落とす。
+fn set_general_head(tokens: &[Token]) -> Option<crate::sql::session_settings::SettingKey> {
+    let modifier_at_1 = matches!(tokens.get(1), Some(Token::Ident(w))
+        if w.eq_ignore_ascii_case("SESSION") || w.eq_ignore_ascii_case("LOCAL"));
+    general_setting_at(tokens, if modifier_at_1 { 2 } else { 1 })
+}
+
+/// `SET [SESSION] <名前> {TO|=} {値|'値'|DEFAULT}`。値は未検証の文字列で返す（`DEFAULT` は `None`）。
+/// `SET LOCAL` は `0A000`。
+fn parse_set_general(tokens: &[Token]) -> Result<Option<String>, SqlSurfaceError> {
+    let expected = || SqlSurfaceError::unsupported("expected a setting value");
+    let mut p = Parser::new(tokens);
+    p.expect_ident_matching("SET")?;
+    if p.peek_ident_matches("LOCAL") {
+        return Err(SqlSurfaceError::FeatureNotSupported {
+            detail: "SET LOCAL is not supported".to_string(),
+        });
+    }
+    if p.peek_ident_matches("SESSION") {
+        p.advance();
+    }
+    // 呼び出し元の頭判定で設定名の存在は確認済み。
+    p.advance();
+    if p.peek_ident_matches("TO") {
+        p.advance();
+    } else {
+        p.expect_punct('=')?;
+    }
+    let value = match p.advance() {
+        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("DEFAULT") => None,
+        Some(Token::Ident(w)) if w.eq_ignore_ascii_case("NULL") => return Err(expected()),
+        Some(Token::Ident(w))
+        | Some(Token::QuotedBoolWord(w))
+        | Some(Token::QuotedNull(w))
+        | Some(Token::StringLiteral(w))
+        | Some(Token::Number(w)) => Some(w.clone()),
+        Some(Token::Punct(sign @ ('-' | '+'))) => {
+            let negative = *sign == '-';
+            let n = p.expect_number()?;
+            Some(if negative { format!("-{n}") } else { n })
+        }
+        _ => return Err(expected()),
+    };
+    p.expect_end_of_statement()?;
+    Ok(value)
+}
+
+/// 文が `RESET <汎用の設定名>`（末尾 `;` 可）ならそのキー。
+fn reset_general_setting(tokens: &[Token]) -> Option<crate::sql::session_settings::SettingKey> {
+    let key = general_setting_at(tokens, 1)?;
+    let mut p = Parser::new(tokens);
+    p.expect_ident_matching("RESET").ok()?;
+    p.advance();
+    p.expect_end_of_statement().ok()?;
+    Some(key)
+}
+
+/// 汎用の `SET`・`RESET`・`SHOW <名前>` か。関係を引かないため、一時表の名前の走査を免除する。
+pub(crate) fn is_general_setting_statement(tokens: &[Token]) -> bool {
+    let is_set = matches!(tokens.first(), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("SET"));
+    (is_set && set_general_head(tokens).is_some())
+        || reset_general_setting(tokens).is_some()
+        || matches!(parse_show_setting(tokens), Some(Ok(_)))
+}
+
+/// 専用形に当たらない `SHOW` 文を解析する。`SHOW PARTITIONED ...` と `SHOW` 以外は `None`
+/// （呼び出し元が従来の経路へ渡す）。一覧に無い名前は、禁止名と未知の名前を区別せず `42704`、
+/// `SHOW ALL` とその他の形は固定文言の `42601`。
+pub(crate) fn parse_show_setting(tokens: &[Token]) -> Option<Result<Statement, SqlSurfaceError>> {
+    let mut p = Parser::new(tokens);
+    p.expect_ident_matching("SHOW").ok()?;
+    if p.peek_ident_matches("PARTITIONED") {
+        return None;
+    }
+    let name = match p.advance() {
+        Some(Token::Ident(w)) if !w.eq_ignore_ascii_case("ALL") => Some(w.clone()),
+        Some(Token::QualifiedIdent { qualifier, name }) => Some(format!("{qualifier}.{name}")),
+        _ => None,
+    };
+    Some(match name {
+        Some(name) if p.expect_end_of_statement().is_ok() => {
+            crate::sql::session_settings::lookup(&name)
+                .map(Statement::ShowSetting)
+                .ok_or(SqlSurfaceError::UndefinedSetting)
+        }
+        _ => Err(SqlSurfaceError::unsupported("unsupported SHOW statement")),
+    })
+}
+
 /// `SET` 文の 2 語目が TimeZone 系（`TIME`・`TIMEZONE`・`SESSION`・`LOCAL`）か（#1575）。
 /// 真のとき [`parse_set_time_zone`] が解析し、偽のとき従来の [`parse_set_search_mode`]
 /// （挙動・エラー文言を変えない）へ進む。
@@ -28680,9 +28794,7 @@ fn parse_set_time_zone(tokens: &[Token]) -> Result<TimeZoneSetting, SqlSurfaceEr
     } else {
         let name = p.expect_ident()?;
         if !name.eq_ignore_ascii_case("timezone") {
-            return Err(SqlSurfaceError::unsupported(format!(
-                "unsupported SET variable: {name}"
-            )));
+            return Err(SqlSurfaceError::unsupported("unsupported SET variable"));
         }
         if p.peek_ident_matches("TO") {
             p.advance();
@@ -28726,9 +28838,7 @@ fn parse_set_search_mode(tokens: &[Token]) -> Result<String, SqlSurfaceError> {
     p.expect_ident_matching("SET")?;
     let name = p.expect_ident()?;
     if !name.eq_ignore_ascii_case("search_mode") {
-        return Err(SqlSurfaceError::unsupported(format!(
-            "unsupported SET variable: {name}"
-        )));
+        return Err(SqlSurfaceError::unsupported("unsupported SET variable"));
     }
     p.expect_punct('=')?;
     let value = p.expect_string_literal()?;
@@ -32313,6 +32423,24 @@ fn validate_sql_tokens_impl(
             value: crate::sql::search_path::SearchPathSetting::Default,
             reset: true,
         }),
+        // Issue #4529: 汎用の設定も TimeZone 系より先に判定する（`SET SESSION <名前>` のため）。
+        _ if is_set_statement && set_general_head(tokens).is_some() => {
+            let key = set_general_head(tokens).ok_or(SqlSurfaceError::Internal {
+                detail: "setting head vanished".to_string(),
+            })?;
+            Ok(Statement::SetSetting {
+                key,
+                value: parse_set_general(tokens)?,
+                reset: false,
+            })
+        }
+        _ if reset_general_setting(tokens).is_some() => Ok(Statement::SetSetting {
+            key: reset_general_setting(tokens).ok_or(SqlSurfaceError::Internal {
+                detail: "setting head vanished".to_string(),
+            })?,
+            value: None,
+            reset: true,
+        }),
         _ if is_set_statement && is_set_time_zone_head(tokens) => {
             let value = parse_set_time_zone(tokens)?;
             Ok(Statement::SetTimeZone { value })
@@ -32477,6 +32605,8 @@ fn validate_sql_tokens_impl(
                 | Statement::SetHnswEfSearch { .. }
                 | Statement::ShowHnswEfSearch
                 | Statement::SetHnswScanSetting { .. }
+                | Statement::ShowSetting(_)
+                | Statement::SetSetting { .. }
                 | Statement::ShowHnswScanSetting(_)
                 | Statement::ResetAll
                 | Statement::DeallocateAll
@@ -33054,6 +33184,8 @@ pub fn validate_statement(
         | Statement::ShowRestoreGeneration
         | Statement::ShowStatementTimeout
         | Statement::ShowHnswEfSearch
+        | Statement::ShowSetting(_)
+        | Statement::SetSetting { .. }
         | Statement::ShowHnswScanSetting(_) => Err(SqlSurfaceError::unsupported(
             "SHOW is not a query statement (use a session-aware entry point)",
         )),
