@@ -1,0 +1,12 @@
+# LATERAL の内側・CTE→CTE の DISTINCT ON（Issue #4586）。代表は ORDER BY で一意に決まる形だけ。
+Q CREATE TABLE dv (id int PRIMARY KEY, grp text, owner text)
+Q CREATE TABLE dw (id int PRIMARY KEY, grp text, tag text)
+Q INSERT INTO dv VALUES (1, 'k', 'a'), (2, 'k', 'b'), (3, 'm', 'a'), (4, 'm', 'b'), (5, NULL, 'a'), (6, NULL, 'b'), (7, 'q', 'c')
+Q INSERT INTO dw VALUES (1, 'k', 'x'), (2, 'k', 'y'), (4, 'm', 'z'), (5, NULL, 'w'), (7, 'q', 'v')
+Q SELECT w.id, d.grp, d.id FROM dw w, LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv WHERE dv.id <= w.id ORDER BY grp, id DESC) d ORDER BY w.id, d.grp
+Q SELECT w.id, d.grp, d.id FROM dw w JOIN LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv WHERE dv.grp = w.grp ORDER BY grp, id) d ON true ORDER BY w.id
+Q SELECT w.id, d.grp, d.id FROM dw w LEFT JOIN LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv WHERE dv.id > w.id ORDER BY grp, id LIMIT 2 OFFSET 1) d ON true ORDER BY w.id, d.grp
+Q SELECT w.id, d.owner, d.id FROM dw w, LATERAL (SELECT DISTINCT ON (1) owner, id FROM dv WHERE dv.id <= w.id ORDER BY 1, 2 DESC) d ORDER BY w.id, d.owner
+Q SELECT w.id, d.grp, d.id FROM dw w, LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv WHERE dv.id <= w.id ORDER BY id) d
+Q SELECT w.id, d.grp, d.id FROM dw w, LATERAL (SELECT DISTINCT ON (grp) grp, id FROM dv ORDER BY grp, id) d ORDER BY w.id, d.grp
+Q WITH p AS (SELECT grp, id FROM dv), c AS (SELECT DISTINCT ON (grp) grp, id FROM p ORDER BY grp, id DESC) SELECT * FROM c

@@ -1041,3 +1041,24 @@ fn all_null_when_values_skip_a_volatile_function_operand() {
     // 直前の `consumed` が 1 つ払い出しているため、関数の 1 回分を足して次は 3。
     assert_eq!(next(&core, &mut s, "sq"), 3);
 }
+
+/// `DISTINCT ON` と採番の併用は、最上位・`WITH` 主クエリ・`GROUP BY` 併用・LATERAL の内側のどれでも
+/// 採番の前に拒否し、値を消費しない（SQL-25・SQL-80）。
+// tracked: #4587
+#[test]
+fn distinct_on_with_numbering_is_rejected_before_numbering() {
+    let (core, _g, mut s) = setup_rows("sql4587_distinct_on", &[1, 2]);
+    auto(&core, &mut s, "CREATE TABLE d (g TEXT)").unwrap();
+    auto(&core, &mut s, "INSERT INTO d (g) VALUES ('a')").unwrap();
+    for sql in [
+        "SELECT DISTINCT ON (g) g, nextval('sq') AS n FROM d ORDER BY g",
+        "WITH c AS (SELECT g FROM d) SELECT DISTINCT ON (g) g, nextval('sq') AS n FROM c ORDER BY g",
+        "SELECT DISTINCT ON (g) g, nextval('sq') AS n FROM (SELECT g FROM d) c ORDER BY g",
+        "SELECT DISTINCT ON (g) g, nextval('sq') AS n FROM d GROUP BY g ORDER BY g",
+        "SELECT d.g, x.n FROM d, LATERAL (SELECT DISTINCT ON (g) g, nextval('sq') AS n FROM d) x",
+    ] {
+        let got = auto(&core, &mut s, sql);
+        assert!(got.is_err(), "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}

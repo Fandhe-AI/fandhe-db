@@ -4311,7 +4311,7 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - 変更: FROM なしの集計項目・`HAVING` と、集合演算の FROM なし定数枝の DISTINCT ON を受理（キー検証は共有関数 `check_from_less_distinct_on_keys`）。
 - テスト: 単体 1 本追加・既存の固定を更新。結合テスト `sql25_distinct_on_contexts` を更新。PG17 照合 `from_less_const.scn` が全件一致。
 - 設計記録: `select-distinct-on.md` §8。
-- 対象外（受け皿 #4586・open）: WITH 主クエリとその JOIN・JOIN の式キー・`GROUP BY` との併用・FROM なしの `ORDER BY` と式キー・LATERAL 内側（`0A000` のまま `tracked: #4586`）
+- 対象外（受け皿 #4586）: JOIN の式キー・FROM なしの `ORDER BY` と式キー（WITH 主クエリ・`GROUP BY` 併用・LATERAL 内側は #4586 で受理）
 - 依存・`unsafe`・CI の変更: なし
 
 ## Issue #4359: 小数リテラルの `%` の結果を算術・`CASE`・関数引数へ渡す形と numeric 型との組を受理する（SQL-42 のポインタ。親 #3534）
@@ -4678,6 +4678,14 @@ SCHEMA 配下の表を作った Tx（#3607・#3749 の印）の拡張クエリ�
 - **挙動の変更**: 内部の commit は確認待ちの対象外。確認が取れないときは Tx を失敗にしてから応答する。
 - テスト: `wire_proto/wire16_sync_unconfirmed_state.rs` と単体テスト。
 - 記録先: `wire-multi-statement.md`「実装記録（#4570）」。
+
+## Issue #4586: DISTINCT ON の残る文脈を受理する（SQL-25 のポインタ。親 #3534）
+
+- LATERAL の内側・CTE→CTE の連鎖も同じ層で受理した（`lateral.scn`）。
+- `GROUP BY` との併用（最上位・`WITH` 主クエリ）: `BoundGroupBy::distinct_prefix` で整列後に重複排除する（`group_by.scn`）。
+- WITH 主クエリとその JOIN: 評価後射影形の層に重複排除（`BufferedRows::distinct_on`）を追加した。依存・`unsafe`・公開 API の変更なし。記録先は `select-distinct-on.md` §9。
+- テスト: `sql_t01_39/sql25_distinct_on_contexts.rs`・`wire_sql/wire_sql25_distinct.rs`・`sql::allowlist` の単体テスト。照合は `scripts/pg17_compare/distinct_on/with_main.scn`。
+- 対象外（受け皿 #4586）: JOIN の式キー・JOIN と CTE 本文／派生表／集合演算の枝の `GROUP BY` 併用・`ROLLUP` 系との併用・FROM なしの `ORDER BY` と式キー・集合演算の定数枝の式キーと集計項目。
 
 ## Issue #4527（OPERATOR(pg_catalog.~) と COLLATE pg_catalog.default。SQL-55・TABLE-28 のポインタ。親 #3562）
 

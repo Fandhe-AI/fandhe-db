@@ -31,7 +31,7 @@ use crate::sql::allowlist::{SqlSurfaceError, MAX_GROUP_BY_COLUMNS};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult, ResultRow};
 use crate::sql::expr_program::StackValue;
 use crate::sql::order_value::{
-    compare_key_refs, compare_nullable, compare_order_key, expr_value_to_key_ref,
+    compare_f64, compare_key_refs, compare_nullable, compare_order_key, expr_value_to_key_ref,
     expr_value_to_order_value, extract_order_value_ref, order_value_to_cell,
     scalar_key_ref_to_owned, NullPlacement, OrderValue, ScalarKeyRef,
 };
@@ -150,7 +150,11 @@ impl ResultBudget {
                 SqlSurfaceError::payload_too_large(TEXT_BUDGET_ACCOUNTING_OVERFLOW_DETAIL)
             })?;
         let max_result_groups = match bound.group_by.as_ref() {
-            Some(g) if g.having.is_empty() && g.having_exprs.is_empty() => {
+            Some(g)
+                if g.having.is_empty()
+                    && g.having_exprs.is_empty()
+                    && g.distinct_prefix.is_none() =>
+            {
                 crate::sql::scan::early_stop_threshold(g.result_cap, g.offset)?
             }
             _ => None,
@@ -1368,6 +1372,23 @@ pub(crate) fn cmp_cells_pg_nulls(
     compare_nullable(to_opt(a), to_opt(b), descending, nulls, cmp_cell_values)
 }
 
+/// `DISTINCT ON` を持つ文の集計キーの比較。浮動小数は走査側のキー比較（[`compare_f64`]）と同じく
+/// `-0.0` と `0.0`、NaN 同士を同値にする（`cmp_cells_pg_nulls` の `total_cmp` は区別するため、
+/// 同じグループが分かれ代表も変わる）。それ以外の型は [`cmp_cells_pg_nulls`] と同じ。
+fn cmp_distinct_on_cells(
+    a: &Cell,
+    b: &Cell,
+    descending: bool,
+    nulls: NullPlacement,
+) -> std::cmp::Ordering {
+    match (a, b) {
+        (Cell::Float(x), Cell::Float(y)) => {
+            compare_nullable(Some(*x), Some(*y), descending, nulls, compare_f64)
+        }
+        _ => cmp_cells_pg_nulls(a, b, descending, nulls),
+    }
+}
+
 /// `bound.items` に `MIN`/`MAX(<TEXT 列>)` 集計、または `string_agg`（SQL-57・Issue #1800。
 /// `ORDER BY` なしだと処理順が連結順になる）が 1 つでも含まれるかを判定する。列挙形
 /// （[`observe_group_enumeration`]）はこの判定が真の場合、[`execute_grouped_aggregate`] から
@@ -2381,36 +2402,41 @@ fn finish_groups(
     // `sort_unstable*` は使わない（決定性。`make sort-determinism-check`）。
     // `ORDER BY` キー部分だけの比較（タイブレークのグループキー昇順を含まない）。`WITH TIES`
     // （SQL-56 (3)・Issue #1793）の同値判定と全順序の比較が同じ実装を共有する。
-    let order_keys_cmp = |(_, ka, ca, va): &FinishedGroup, (_, kb, cb, vb): &FinishedGroup| {
-        for order_by in &group_by.order_by {
-            let ord = match order_by.target {
-                OrderTarget::GroupKey(key_index) => compare_order_key(
-                    ka.0.get(key_index).and_then(Option::as_ref),
-                    kb.0.get(key_index).and_then(Option::as_ref),
-                    order_by.descending,
-                    order_by.nulls,
-                ),
-                OrderTarget::Aggregate(idx) => cmp_cells_pg_nulls(
-                    ca.get(idx).unwrap_or(&Cell::Null),
-                    cb.get(idx).unwrap_or(&Cell::Null),
-                    order_by.descending,
-                    order_by.nulls,
-                ),
-                // 式キー（Issue #1188）: 事前評価済みの値を PostgreSQL 既定の NULL 位置
-                // （ASC 末尾・DESC 先頭）で比較する（広域取得の式 `ORDER BY` と同じ比較器）。
-                OrderTarget::Expr(idx) => compare_order_key(
-                    va.get(idx).and_then(Option::as_ref),
-                    vb.get(idx).and_then(Option::as_ref),
-                    order_by.descending,
-                    order_by.nulls,
-                ),
-            };
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
+    let prefix_cmp =
+        |(_, ka, ca, va): &FinishedGroup, (_, kb, cb, vb): &FinishedGroup, keys: usize| {
+            for order_by in group_by.order_by.iter().take(keys) {
+                let ord = match order_by.target {
+                    OrderTarget::GroupKey(key_index) => compare_order_key(
+                        ka.0.get(key_index).and_then(Option::as_ref),
+                        kb.0.get(key_index).and_then(Option::as_ref),
+                        order_by.descending,
+                        order_by.nulls,
+                    ),
+                    OrderTarget::Aggregate(idx) => {
+                        let a = ca.get(idx).unwrap_or(&Cell::Null);
+                        let b = cb.get(idx).unwrap_or(&Cell::Null);
+                        if group_by.distinct_prefix.is_some() {
+                            cmp_distinct_on_cells(a, b, order_by.descending, order_by.nulls)
+                        } else {
+                            cmp_cells_pg_nulls(a, b, order_by.descending, order_by.nulls)
+                        }
+                    }
+                    // 式キー（Issue #1188）: 事前評価済みの値を PostgreSQL 既定の NULL 位置
+                    // （ASC 末尾・DESC 先頭）で比較する（広域取得の式 `ORDER BY` と同じ比較器）。
+                    OrderTarget::Expr(idx) => compare_order_key(
+                        va.get(idx).and_then(Option::as_ref),
+                        vb.get(idx).and_then(Option::as_ref),
+                        order_by.descending,
+                        order_by.nulls,
+                    ),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
             }
-        }
-        std::cmp::Ordering::Equal
-    };
+            std::cmp::Ordering::Equal
+        };
+    let order_keys_cmp = |a: &FinishedGroup, b: &FinishedGroup| prefix_cmp(a, b, usize::MAX);
     if group_by.order_by.is_empty() {
         // Issue #1822: グルーピングセットはセット宣言順 → キー昇順（単一セットは常に 0）。
         finished.sort_by(|(sa, ka, _, _), (sb, kb, _, _)| sa.cmp(sb).then_with(|| ka.cmp(kb)));
@@ -2425,6 +2451,12 @@ fn finish_groups(
     // Issue #1952: ソート本体の比較関数内では中断しない（全順序が崩れると panic しうる）。
     // 直後に 1 回確認して以降の射影段へ進む前に期限切れを検出する。
     crate::interrupt::check()?;
+
+    // `DISTINCT ON`: 整列順で先頭 k キーが等しい連続グループの先頭だけを残す（`OFFSET`・`LIMIT` より前）。
+    if let Some(prefix) = group_by.distinct_prefix {
+        finished
+            .dedup_by(|later, kept| prefix_cmp(kept, later, prefix) == std::cmp::Ordering::Equal);
+    }
 
     // Issue #916・SQL-25 (b)・TASK-209: `OFFSET` はソート確定後・`LIMIT` 適用前に
     // 適用する（グループはすでに可視行のみから構成済み〔`sql::aggregate` の
@@ -3228,6 +3260,25 @@ pub(crate) fn cell_to_scalar_ref(
 mod tests {
     use super::*;
 
+    /// `DISTINCT ON` の集計キーは、`-0.0` と `0.0`、NaN 同士を同値にする。
+    #[test]
+    fn distinct_on_cells_treat_signed_zero_and_nan_as_equal() {
+        use std::cmp::Ordering;
+        let cmp = |a: f64, b: f64| {
+            cmp_distinct_on_cells(&Cell::Float(a), &Cell::Float(b), false, NullPlacement::Last)
+        };
+        assert_eq!(cmp(-0.0, 0.0), Ordering::Equal);
+        assert_eq!(cmp(f64::NAN, -f64::NAN), Ordering::Equal);
+        assert_eq!(cmp(-f64::NAN, f64::INFINITY), Ordering::Greater);
+        let null = cmp_distinct_on_cells(
+            &Cell::Float(f64::NAN),
+            &Cell::Null,
+            false,
+            NullPlacement::Last,
+        );
+        assert_eq!(null, Ordering::Less);
+    }
+
     /// Issue #1188: 式形の `HAVING`／`ORDER BY` が参照する `Cell::Integer(u64)` は、`WHERE`・
     /// 投影の式の `id` と同じ `2^53` 境界で扱う（`i64` 範囲外を含め超過は `22003`）。
     #[test]
@@ -3335,6 +3386,7 @@ mod tests {
                 offset: 0,
                 result_cap: None,
                 grouping_sets: None,
+                distinct_prefix: None,
             }),
             ungrouped_having: None,
         }
@@ -3491,6 +3543,7 @@ mod tests {
                 offset: 0,
                 result_cap: None,
                 grouping_sets: None,
+                distinct_prefix: None,
             }),
             ungrouped_having: None,
         }
@@ -3979,6 +4032,7 @@ mod tests {
                 offset: 0,
                 result_cap: None,
                 grouping_sets: None,
+                distinct_prefix: None,
             }),
             ungrouped_having: None,
         }

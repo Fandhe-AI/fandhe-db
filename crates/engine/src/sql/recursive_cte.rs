@@ -471,7 +471,13 @@ fn validate_with_clause(
             "WITH must be followed by a SELECT statement",
         ));
     }
-    structural(&main_tokens, limits)?;
+    // `DISTINCT ON` の主クエリは構文だけを読む（受理の可否は `WITH` 主クエリの解析が決める）。
+    if super::distinct::is_distinct_on_head(&main_tokens, 1) {
+        super::allowlist::check_distinct_on_syntax(&main_tokens, limits)?;
+        validate_nested_subqueries(&main_tokens, 0, limits)?;
+    } else {
+        structural(&main_tokens, limits)?;
+    }
 
     // 機能ゲート（0A000）は検出結果を保持し、全定義の構文・再帰構造の検証が終わってから返す。
     let mut deferred: Option<SqlSurfaceError> = None;

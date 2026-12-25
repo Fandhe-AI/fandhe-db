@@ -4342,6 +4342,7 @@ fn prepare_correlated_scalar_aggregate(
             limit: None,
             with_ties: false,
             offset: 0,
+            distinct_on_keys: 0,
         }),
     };
     Ok(PreparedScalarAggregate {
