@@ -28792,7 +28792,10 @@ fn parse_set_time_zone(tokens: &[Token]) -> Result<TimeZoneSetting, SqlSurfaceEr
         p.advance();
         p.expect_ident_matching("ZONE")?;
     } else {
-        let name = p.expect_ident()?;
+        // 修飾名などの非識別子も、名前を載せない同じ固定文言にする。
+        let name = p
+            .expect_ident()
+            .map_err(|_| SqlSurfaceError::unsupported("unsupported SET variable"))?;
         if !name.eq_ignore_ascii_case("timezone") {
             return Err(SqlSurfaceError::unsupported("unsupported SET variable"));
         }
@@ -28836,7 +28839,10 @@ fn parse_set_search_mode(tokens: &[Token]) -> Result<String, SqlSurfaceError> {
     let mut p = Parser::new(tokens);
 
     p.expect_ident_matching("SET")?;
-    let name = p.expect_ident()?;
+    // 修飾名などの非識別子も、名前を載せない同じ固定文言にする。
+    let name = p
+        .expect_ident()
+        .map_err(|_| SqlSurfaceError::unsupported("unsupported SET variable"))?;
     if !name.eq_ignore_ascii_case("search_mode") {
         return Err(SqlSurfaceError::unsupported("unsupported SET variable"));
     }

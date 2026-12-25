@@ -348,6 +348,7 @@ PG17.11 との差（`scripts/pg17_compare/general_settings/`。受け皿は #356
 | `extra_float_digits` の小数・指数・16 進 | 受理（丸める） | `22023` |
 | 引用しない語の値の大小（`TO Foo`） | 小文字化 | そのまま |
 | `application_name` の切り詰めの `NOTICE`（`42622`） | 送る | 送らない |
+| `SET application_name` の後の ParameterStatus | 送る（`GUC_REPORT`） | 送らない |
 | 既定 READ ONLY の後の Tx の外の `transaction_read_only` | `on` | `off` |
 
 libpq の実測（`scripts/target_session_attrs_compare.sh`。`postgres:17.11` の psql）。

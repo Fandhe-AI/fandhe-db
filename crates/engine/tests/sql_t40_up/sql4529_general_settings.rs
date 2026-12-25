@@ -486,18 +486,23 @@ fn forbidden_and_unknown_names_are_indistinguishable() {
             assert!(!got.1.contains(name), "{}", got.1);
         }
     }
-    let expected = c.run("SET no_such_key_xyz = 'bob'").expect_err("unknown");
-    for sql in [
-        "SET fandhe_db.tenant = 'bob'",
-        "SET default_transaction_read_only = on",
-        "SET transaction_read_only = on",
-        "SET server_version = '1'",
-    ] {
-        let (code, message) = c.run(sql).expect_err(sql);
-        assert_eq!(code, expected.0, "{sql}");
-        assert!(!message.contains("bob"), "{sql}: {message}");
+    // `SET`・`RESET` は、専用文を持たない名前どうしで応答が一致し、名前も値も載せない。
+    for template in ["SET {} = 'bob'", "SET SESSION {} TO 'bob'", "RESET {}"] {
+        let expected = c.run(&template.replace("{}", unknown)).expect_err(unknown);
+        for name in [
+            "a.no_such_key_xyz",
+            "fandhe_db.tenant",
+            "session_authorization_x",
+            "default_transaction_read_only",
+            "transaction_read_only",
+            "server_version",
+        ] {
+            let got = c.run(&template.replace("{}", name)).expect_err(name);
+            assert_eq!(got, expected, "{template} {name}");
+        }
+        assert!(!expected.1.contains(unknown), "{}", expected.1);
+        assert!(!expected.1.contains("bob"), "{}", expected.1);
     }
-    assert!(!expected.1.contains(unknown), "{}", expected.1);
     assert_eq!(c.code("SHOW ALL"), "42601");
 }
 
