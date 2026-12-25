@@ -13304,6 +13304,27 @@ fn bind_group_by_clause(
             &order_expr_sources,
         )?),
     };
+    // `INTERVAL` はグループ同一性の規則が未確定のため、実効の ON キー（先頭 `prefix` 個）の結果型で
+    // 拒否する。別名・序数・式・集計のどの書き方も解決後のここを通る。
+    for key in order_by.iter().take(distinct_prefix.unwrap_or(0)) {
+        let is_interval = match key.target {
+            OrderTarget::GroupKey(i) => keys.get(i).is_some_and(|k| k.kind == OrderKind::Interval),
+            OrderTarget::Expr(i) => order_exprs
+                .get(i)
+                .is_some_and(|(_, kind)| *kind == OrderKind::Interval),
+            OrderTarget::Aggregate(i) => items.get(i).is_some_and(|item| {
+                matches!(
+                    crate::sql::aggregate::aggregate_result_type(item.func, &item.input),
+                    Some(ColumnType::Interval)
+                )
+            }),
+        };
+        if is_interval {
+            return Err(SqlSurfaceError::feature_not_supported(
+                "SELECT DISTINCT ON over an INTERVAL key is not supported",
+            ));
+        }
+    }
 
     let limit = match clause.limit {
         None => None,

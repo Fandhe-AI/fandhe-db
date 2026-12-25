@@ -9,7 +9,7 @@
 
 ### Changed
 
-- `SELECT DISTINCT ON` を `WITH` 主クエリ（派生表の外側を含む）とその JOIN・LATERAL の内側・CTE→CTE の連鎖・`GROUP BY` との併用（最上位と `WITH` 主クエリ）で受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §9・§10）。公開 API の変更はない。**挙動の変更**: 従来は `0A000`。
+- `SELECT DISTINCT ON` を `WITH` 主クエリ（派生表の外側を含む）とその JOIN・LATERAL の内側・CTE→CTE の連鎖・`GROUP BY` との併用（最上位と `WITH` 主クエリ）で受理した（Issue #4586・SQL-25 ポインタ。判断は [select-distinct-on.md](docs/design/select-distinct-on.md) §9・§10）。公開 API の変更はない。**挙動の変更**: 従来は `0A000`。ビュー本文の非相関 LATERAL の内側の `DISTINCT ON` は、従来の受理から `0A000` になる（保存済みのビューは参照時に `0A000`）。
 - `version()`・`current_database()`・`current_setting()`・`set_config()` を FROM の無い `SELECT` で受理した（Issue #4528・SQL-43 ポインタ。範囲と PG17 との差は [system-catalog-tenant-boundary.md](docs/design/system-catalog-tenant-boundary.md)「P4 の実装（#4528）」）。`set_config` で変えられるのは `TimeZone` だけ。起動パラメータ `database` を `current_database()` の値にする。
   BREAKING CHANGE: 4 名は予約名になり、同名の関数は作れない（保存済みの同名の関数は読み込まない）。公開 enum `sql::allowlist::SqlSurfaceError` に variant `UndefinedSetting` を追加した。`database` を重複指定した StartupMessage は拒否する。公開 API に `sql::session_settings`・`SessionState::bind_database_name`・`SessionState::current_database` を追加した。
 - `OPERATOR(pg_catalog.~)`（`~*`・`!~`・`!~*` も）と `COLLATE pg_catalog.default`／`"default"` を受理するようにした（Issue #4527・SQL-55・TABLE-28 ポインタ。範囲と PG17 との差は [regex-matcher.md](docs/design/regex-matcher.md)・[icu-collator-adoption.md](docs/design/icu-collator-adoption.md)）。一覧外の `OPERATOR()` と索引要素の `default` は `0A000`。

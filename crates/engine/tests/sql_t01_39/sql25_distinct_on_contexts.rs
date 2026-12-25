@@ -1581,3 +1581,173 @@ fn signed_zero_on_keys_form_one_group_in_every_layer() {
         assert_eq!(owners(&sql), want, "{sql}");
     }
 }
+
+/// `GROUP BY` 併用でも、実効の ON キーの結果型が `INTERVAL` なら、書き方（別名・序数・集計・式・
+/// グループキー）と主クエリの形によらず `0A000`。`INTERVAL` を ON 以外に持つ形は実行できる。
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn group_by_distinct_on_interval_result_keys_are_rejected() {
+    use engine::sql::mode::SessionState;
+    let path = unique_db_path("sql25-don-ctx-group-interval");
+    let _g = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    storage
+        .create_table(&TableSchema::new(
+            "iv",
+            vec![
+                ColumnDef::new("grp", ColumnType::Text, true),
+                ColumnDef::new("d", ColumnType::Interval, true),
+            ],
+        ))
+        .expect("create iv");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let ctx = ctx_for("tenant-a", true);
+    let exec = |sql: &str| {
+        let mut session = SessionState::default();
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+    };
+    exec("INSERT INTO iv (id, grp, d) VALUES (1, 'k', '1 day') USING OPERATION_ID 'op-iv-1'")
+        .unwrap_or_else(|e| panic!("seed: {e}"));
+    // 実効の ON キーが `INTERVAL` の集計・式になる書き方。
+    let bodies = [
+        "SELECT DISTINCT ON (m) min(d) AS m FROM {t} GROUP BY grp",
+        "SELECT DISTINCT ON (1) max(d), grp FROM {t} GROUP BY grp",
+        "SELECT DISTINCT ON (m) sum(d) AS m FROM {t} GROUP BY grp",
+        "SELECT DISTINCT ON (m) avg(d) AS m FROM {t} GROUP BY grp",
+        "SELECT DISTINCT ON (grp, m) grp, min(d) AS m FROM {t} GROUP BY grp",
+    ];
+    // `INTERVAL` のグループキー・直接書いた式は、束縛や構文の別の規則で先に拒否される。
+    let rejected_earlier = [
+        "SELECT DISTINCT ON (max(d)) max(d), grp FROM {t} GROUP BY grp",
+        "SELECT DISTINCT ON (d) d, count(*) FROM {t} GROUP BY d",
+        "SELECT DISTINCT ON (k) d AS k, count(*) FROM {t} GROUP BY d",
+        "SELECT DISTINCT ON (1) d, count(*) FROM {t} GROUP BY d",
+        "SELECT DISTINCT ON (k) d + INTERVAL '1 day' AS k, count(*) FROM {t} \
+         GROUP BY d + INTERVAL '1 day'",
+        "SELECT DISTINCT ON (k) min(d) + INTERVAL '1 day' AS k, grp FROM {t} GROUP BY grp",
+        "SELECT DISTINCT ON (1) min(d) + INTERVAL '1 day', grp FROM {t} GROUP BY grp",
+    ];
+    let forms: [(&str, &str); 4] = [
+        ("", "iv"),
+        ("WITH c AS (SELECT grp, d, id FROM iv) ", "c"),
+        ("WITH c AS MATERIALIZED (SELECT grp, d, id FROM iv) ", "c"),
+        (
+            "WITH RECURSIVE c AS (SELECT grp, d, id FROM iv UNION ALL \
+             SELECT grp, d, id FROM c WHERE id < 0) ",
+            "c",
+        ),
+    ];
+    let mut leaked = Vec::new();
+    for (head, table) in forms {
+        for body in bodies {
+            let sql = format!("{head}{}", body.replace("{t}", table));
+            match exec(&sql) {
+                Ok(_) => leaked.push(format!("accepted: {sql}")),
+                Err(e) if e.wire_code() != "0A000" => {
+                    leaked.push(format!("{} {e}: {sql}", e.wire_code()))
+                }
+                Err(_) => {}
+            }
+        }
+        for body in rejected_earlier {
+            let sql = format!("{head}{}", body.replace("{t}", table));
+            match exec(&sql) {
+                Ok(_) => leaked.push(format!("accepted: {sql}")),
+                Err(e) => eprintln!("REJ {} {sql}", e.wire_code()),
+            }
+        }
+    }
+    // JOIN の `INTERVAL` キーは、`ORDER BY` と同じ型の規則（`22000`）で拒否される。
+    let join = "SELECT DISTINCT ON (a.d) a.d FROM iv a JOIN iv b ON a.id = b.id";
+    assert_eq!(exec(join).err().map(|e| e.wire_code()), Some("22000"));
+    assert!(leaked.is_empty(), "{}", leaked.join("\n"));
+    // ON キーの結果型が `INTERVAL` でなければ受理する。
+    for sql in [
+        "SELECT DISTINCT ON (grp) grp, min(d) FROM iv GROUP BY grp",
+        "SELECT DISTINCT ON (n) count(d) AS n, min(d) FROM iv GROUP BY grp",
+    ] {
+        exec(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// ビュー本文（`CREATE VIEW`・`CREATE OR REPLACE VIEW`・マテリアライズドビュー）の内側の
+/// `DISTINCT ON` は、非相関・相関の LATERAL と派生表でも `0A000` で、ビューは作られない。
+// intentional: docs/design/select-distinct-on.md
+#[test]
+fn view_bodies_reject_distinct_on_inside_from_items() {
+    use engine::sql::mode::SessionState;
+    let (core, _g) = build("sql25-don-ctx-view-lateral", &ROWS, None);
+    let ctx = ctx_for("tenant-a", true);
+    let exec = |sql: &str| {
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        core.execute_sql_in_session(&ctx, &mut session, sql)
+    };
+    let inner = "SELECT DISTINCT ON (grp) grp, id FROM dv ORDER BY grp, id";
+    let bodies = [
+        format!("SELECT dw.id, x.grp FROM dw, LATERAL ({inner}) x LIMIT 10"),
+        format!("SELECT dw.id, x.grp FROM dw JOIN LATERAL ({inner}) x ON dw.id = x.id LIMIT 10"),
+        format!("SELECT dw.id, x.grp FROM dw JOIN ({inner}) x ON dw.id = x.id LIMIT 10"),
+        format!("SELECT x.grp FROM ({inner}) x LIMIT 10"),
+        "SELECT dw.id, x.grp FROM dw, LATERAL (SELECT DISTINCT ON (grp) grp FROM dv \
+         WHERE dv.id <= dw.id) x LIMIT 10"
+            .to_string(),
+    ];
+    exec("CREATE VIEW vr AS SELECT dw.id, dv.grp FROM dw JOIN dv ON dw.id = dv.id LIMIT 10")
+        .expect("seed view");
+    let mut leaked = Vec::new();
+    for (n, body) in bodies.iter().enumerate() {
+        for sql in [
+            format!("CREATE VIEW v{n} AS {body}"),
+            format!("CREATE OR REPLACE VIEW vr AS {body}"),
+            format!("CREATE MATERIALIZED VIEW m{n} AS {body}"),
+            format!("CREATE TABLE t{n} AS {body}"),
+            format!("DECLARE c{n} CURSOR FOR {body}"),
+            format!("EXPLAIN {body}"),
+            format!("SELECT id FROM dv WHERE id IN (SELECT s.id FROM ({body}) s)"),
+        ] {
+            match exec(&sql) {
+                Ok(_) => leaked.push(format!("accepted: {sql}")),
+                Err(e) => eprintln!("REJ {} {sql}", e.wire_code()),
+            }
+        }
+    }
+    assert!(leaked.is_empty(), "{}", leaked.join("\n"));
+    // LATERAL の本文として受理される形は、`DISTINCT ON` を外せば作れる（拒否の理由が本文の形でない）。
+    exec(
+        "CREATE VIEW vl AS SELECT dw.id, x.grp FROM dw, \
+         LATERAL (SELECT grp, id FROM dv ORDER BY grp, id LIMIT 10) x LIMIT 10",
+    )
+    .expect("control view");
+    for body in bodies.iter().take(2).chain(bodies.last()) {
+        let sql = format!("CREATE VIEW vx AS {body}");
+        assert_eq!(
+            exec(&sql).err().map(|e| e.wire_code()),
+            Some("0A000"),
+            "{sql}"
+        );
+    }
+}
+
+/// 重複排除後のグループ数が上限を超える `GROUP BY` 併用の文は、切り詰めず `54000`。`OFFSET` で
+/// 上限以下になれば成功する。
+#[test]
+fn group_by_distinct_on_cap_rejects_too_many_deduplicated_groups() {
+    // 可視の grp は 4 種（NULL を含む）。
+    let (core, _g) = build("sql25-don-ctx-group-cap-over", &ROWS, Some(3));
+    let ctx = ctx_for("tenant-a", true);
+    let body = "SELECT DISTINCT ON (grp) grp, owner, count(*) AS n FROM";
+    let group = "GROUP BY grp, owner";
+    for sql in [
+        format!("{body} dv {group}"),
+        format!("WITH c AS (SELECT grp, owner FROM dv) {body} c {group}"),
+    ] {
+        assert_eq!(err_of(&core, &ctx, &sql).0, "54000", "{sql}");
+        let paged = format!("{sql} OFFSET 1");
+        let rows = core
+            .execute_sql(&ctx, &paged)
+            .unwrap_or_else(|e| panic!("{paged}: {e}"))
+            .rows;
+        assert_eq!(rows.len(), 3, "{paged}");
+    }
+}

@@ -20063,6 +20063,13 @@ pub(crate) fn classify_view_body_opts(
         return Err(body_form_unsupported());
     }
     check_buffered_body_shape(&stmt, lookup, check, allow_lateral, &mut relations)?;
+    // 本文に持てない `DISTINCT ON` は、入れ子の位置（派生表・LATERAL の slot・導出層・未参照の CTE）に
+    // よらずここ 1 か所で拒否する。slot の形ごとの検査にすると非相関 LATERAL の内側を見落とす。
+    if (0..body.len()).any(|i| super::distinct::is_distinct_on_head(body, i)) {
+        return Err(distinct_on_not_here(
+            "SELECT DISTINCT ON is not supported in this context",
+        ));
+    }
     if is_with {
         collect_cte_definition_relations(body, &mut relations)?;
     }
@@ -20305,12 +20312,6 @@ fn check_buffered_body_shape_with(
                 for slot in &inputs.slots {
                     match &slot.source {
                         CteSlotSource::Scan(scan) => push_relation(out, &scan.table_name),
-                        // 外側参照を持つ LATERAL の `DISTINCT ON` は本文に持てない（固定 `0A000`）。
-                        CteSlotSource::Derived { layer, .. } if layer.distinct_on.is_some() => {
-                            return Err(distinct_on_not_here(
-                                "SELECT DISTINCT ON is not supported in this context",
-                            ));
-                        }
                         CteSlotSource::Derived { .. } => {}
                     }
                 }
@@ -31977,6 +31978,11 @@ fn explain_cte_target(
             }
             if let Some(cte) = v.cte_inputs.as_deref() {
                 for slot in &cte.slots {
+                    // 導出層の重複排除段も描画できない（実行段まで遅らせず同じ位置で拒否する）。
+                    if matches!(&slot.source, CteSlotSource::Derived { layer, .. } if layer.distinct_on.is_some())
+                    {
+                        return Err(distinct_on_explain_unsupported());
+                    }
                     if let CteSlotSource::Scan(scan) = &slot.source {
                         if scan.distinct_on.is_some() {
                             return Err(distinct_on_explain_unsupported());
@@ -44577,6 +44583,20 @@ mod tests {
     }
 
     /// `WITH` 主クエリとその JOIN の DISTINCT ON はセッション最上位だけが受理する。
+    /// 導出層（CTE→CTE の連鎖）を JOIN の入力にする `EXPLAIN` は、検証段で `0A000` にする。
+    // intentional: docs/design/select-distinct-on.md
+    #[test]
+    fn explain_rejects_distinct_on_in_a_derived_join_input_at_validation() {
+        let lookup = catalog_with(&["documents", "other"]);
+        let sql = "EXPLAIN WITH p AS (SELECT lang FROM documents), \
+                   c AS (SELECT DISTINCT ON (lang) lang FROM p) \
+                   SELECT c.lang FROM c JOIN other b ON c.lang = b.lang";
+        assert_eq!(
+            session_stmt(sql, &lookup).err().map(|e| e.wire_code()),
+            Some("0A000")
+        );
+    }
+
     // intentional: docs/design/select-distinct-on.md
     #[test]
     fn distinct_on_with_main_is_accepted_only_at_the_session_top_level() {

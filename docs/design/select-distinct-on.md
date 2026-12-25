@@ -162,7 +162,7 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
   - CTE を読む主クエリの `ORDER BY`・ON キーは、投影の出力別名を指せない（`SELECT DISTINCT ON (g) grp AS g, id FROM c ORDER BY g, id DESC` は `42703`。表を直接読む同形は受理する）
   - 本文に `LIMIT` を持つ CTE を読む主クエリは、投影の別名や式を持てない（`42601`）
 - `INTERVAL` の ON キーは層でも束縛段が `0A000`
-- ビュー本文の中の、外側参照を持つ LATERAL の `DISTINCT ON` は `0A000`
+- ビュー本文の中の `DISTINCT ON` は、派生表・LATERAL（相関の有無を問わない）・CTE のどの入れ子でも `0A000`。本文の分類（`classify_view_body`）の 1 か所でトークン全体を見て拒否する。非相関 LATERAL の内側は以前は `CREATE VIEW` で受理していたため、その形で保存済みのビューは参照時に `0A000` になる
 - PG17 照合: `scripts/pg17_compare/distinct_on/with_main.scn` が全件一致（`postgres:17.11`）
 - LATERAL の内側と CTE→CTE の連鎖も同じ層を通り受理する（外側の行ごとに重複排除する）。照合は `scripts/pg17_compare/distinct_on/lateral.scn` が全件一致
 
@@ -177,4 +177,5 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 - `DISTINCT ON` を持つ文の式キーは、投影と同じ束縛（整数除算を保つ）で評価する
 - 浮動小数の ON キーは、走査側・評価後射影形の層・`GROUP BY` 併用のどれでも `-0.0` と `0.0`、NaN 同士を同値にする。`DISTINCT ON` を持つ集計文の集計キーは、比較器を走査側と同じ `compare_f64` にする（`sql::group_by`）。列の `-0.0` は格納時に `0.0` になり、`-0.0` は式で生じる。非有限値は SQL から作れないため、NaN は単体テストで固定する
 - 差（本 Issue の範囲外の既存の挙動）: `DISTINCT ON` の無い集計文の `ORDER BY <浮動小数の集計>` は `-0.0` を `0.0` より前に並べる（PostgreSQL は同値）
+- 実効の ON キーの結果型が `INTERVAL`（`min`／`max`／`sum`／`avg` の集計・式・グループキー）の文は、書き方によらず束縛段で `0A000`
 - サブクエリに `GROUP BY` を含む `DISTINCT ON` は `0A000`（受け皿 #4586）
