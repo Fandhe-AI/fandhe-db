@@ -1083,7 +1083,7 @@ fn distinct_on_unsupported_forms_are_rejected_fail_closed() {
         "SELECT DISTINCT ON (lang) lang FROM docs ORDER BY lang FOR UPDATE",
         "EXPLAIN SELECT DISTINCT ON (lang) lang FROM docs ORDER BY lang",
         "SELECT DISTINCT ON (lang) lang FROM docs WHERE id IN (SELECT DISTINCT ON (lang) id FROM docs ORDER BY lang)",
-        "SELECT DISTINCT ON (lang) lang, COUNT(*) FROM docs GROUP BY lang",
+        "SELECT DISTINCT ON (lang) lang, COUNT(*) FROM docs",
         "SELECT DISTINCT ON (lang) lang, row_number() OVER () FROM docs ORDER BY lang",
         "CREATE VIEW dv AS SELECT DISTINCT ON (lang) lang FROM docs ORDER BY lang",
     ] {

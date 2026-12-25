@@ -153,6 +153,8 @@ struct RowsPlan {
     order: RowOrder,
     limit: usize,
     offset: usize,
+    /// `DISTINCT ON` のグループ前置長（`order` は `Keys`）。
+    distinct_on: Option<usize>,
 }
 
 /// 集計形の外側の計画。
@@ -228,6 +230,12 @@ pub(crate) fn rows_layer_shape(
     if !rows.window_items.is_empty() {
         return Err(SqlSurfaceError::unsupported(
             "EXPLAIN is not supported for window functions over a materialized CTE",
+        ));
+    }
+    // 重複排除の段は描画できないため、黙って落とさず拒否する。
+    if rows.distinct_on.is_some() {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "EXPLAIN is not supported for SELECT DISTINCT ON",
         ));
     }
     // `WHERE` が部分クエリを含む層は subquery の段を描画できないので、段を黙って落とさず拒否する。
@@ -558,6 +566,7 @@ fn plan_rows(
             order,
             limit: usize::try_from(rows.limit).map_err(|_| internal_error())?,
             offset: usize::try_from(rows.offset).map_err(|_| internal_error())?,
+            distinct_on: rows.distinct_on,
         })),
     })
 }
@@ -877,7 +886,8 @@ fn bind_scan_plan(
         physical_order_keys: Vec::new(),
         embedded_scalar_subqueries: Vec::new(),
         with_ties: false,
-        distinct_on: None,
+        // 束縛段の `DISTINCT ON` の検査（`INTERVAL` キー等）を層でも通す。
+        distinct_on: rows.distinct_on,
     };
     let bound = super::parser::bind_scan(&scan, &schema, udfs)?;
     Ok(ScanPlan {
@@ -1179,9 +1189,11 @@ fn apply_rows(
         }
     }
     match &plan.order {
+        RowOrder::Keys => rows = sort_rows_by_keys(rows, &plan.scan, plan.distinct_on)?,
+        // `DISTINCT ON` の実効キーは必ず `Keys` へ入る。崩れていれば重複排除を落とさず失敗する。
+        _ if plan.distinct_on.is_some() => return Err(internal_error()),
         RowOrder::None => {}
         RowOrder::Columns(order) => rows = sort_rows(rows, order)?,
-        RowOrder::Keys => rows = sort_rows_by_keys(rows, &plan.scan)?,
     }
     let mut out_rows = Vec::new();
     let mut expr_bytes = 0usize;
@@ -1267,6 +1279,7 @@ fn apply_aggregate(
 fn sort_rows_by_keys(
     rows: Vec<ResultRow>,
     scan: &ScanPlan,
+    distinct_prefix: Option<usize>,
 ) -> Result<Vec<ResultRow>, SqlSurfaceError> {
     let spec: &[BoundOrderKey] = &scan.bound.order_by;
     let mut scratch: Vec<StackValue> = Vec::new();
@@ -1318,7 +1331,51 @@ fn sort_rows_by_keys(
     });
     // Issue #1952: ソート本体の直後に 1 回確認する（比較関数内では中断しない）。
     crate::interrupt::check()?;
+    if let Some(prefix) = distinct_prefix {
+        return dedup_by_key_prefix(rows, &idx, &keys, spec, prefix);
+    }
     reorder(rows, &idx)
+}
+
+/// 整列順 `idx` で先頭 `prefix` キーが等しい連続行の先頭だけを残す（NULL 同士は同じグループ）。
+fn dedup_by_key_prefix(
+    rows: Vec<ResultRow>,
+    idx: &[usize],
+    keys: &[Vec<Option<OrderValue>>],
+    spec: &[BoundOrderKey],
+    prefix: usize,
+) -> Result<Vec<ResultRow>, SqlSurfaceError> {
+    let spec = spec.get(..prefix).ok_or_else(internal_error)?;
+    let mut slots: Vec<Option<ResultRow>> = rows.into_iter().map(Some).collect();
+    let mut out: Vec<ResultRow> = Vec::new();
+    let mut previous: Option<usize> = None;
+    for &i in idx {
+        crate::interrupt::check()?;
+        let same = match previous {
+            Some(p) => {
+                let (a, b) = (
+                    keys.get(p).ok_or_else(internal_error)?,
+                    keys.get(i).ok_or_else(internal_error)?,
+                );
+                spec.iter().enumerate().all(|(n, key)| {
+                    let va = a.get(n).and_then(Option::as_ref);
+                    let vb = b.get(n).and_then(Option::as_ref);
+                    compare_order_key(va, vb, key.descending, key.nulls) == Ordering::Equal
+                })
+            }
+            None => false,
+        };
+        if !same {
+            previous = Some(i);
+            out.push(
+                slots
+                    .get_mut(i)
+                    .and_then(Option::take)
+                    .ok_or_else(internal_error)?,
+            );
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1382,6 +1439,7 @@ mod tests {
                 limit_explicit: true,
                 limit_implicit: false,
                 offset,
+                distinct_on: None,
             })),
             column_aliases: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,
@@ -1407,6 +1465,41 @@ mod tests {
             column: column.to_string(),
             descending,
         }
+    }
+
+    #[test]
+    fn dedup_by_key_prefix_merges_signed_zero_and_nan() {
+        use crate::sql::order_value::{NullPlacement, OrderValue};
+        use crate::sql::parser::{BoundOrderKey, BoundOrderTarget, OrderKind};
+        let spec = [BoundOrderKey {
+            target: BoundOrderTarget::Id,
+            kind: OrderKind::Float,
+            descending: false,
+            nulls: NullPlacement::Last,
+            collation: crate::collation::Collation::DEFAULT,
+        }];
+        let values = [
+            Some(-0.0),
+            Some(0.0),
+            Some(f64::NAN),
+            Some(-f64::NAN),
+            None,
+            None,
+        ];
+        let rows: Vec<ResultRow> = (0..values.len() as u64)
+            .map(|id| ResultRow {
+                id,
+                score: 0.0,
+                cells: Vec::new(),
+            })
+            .collect();
+        let keys: Vec<Vec<Option<OrderValue>>> = values
+            .iter()
+            .map(|v| vec![v.map(OrderValue::Float)])
+            .collect();
+        let idx: Vec<usize> = (0..values.len()).collect();
+        let out = dedup_by_key_prefix(rows, &idx, &keys, &spec, 1).expect("dedup");
+        assert_eq!(out.iter().map(|r| r.id).collect::<Vec<_>>(), [0, 2, 4]);
     }
 
     #[test]
@@ -1819,6 +1912,7 @@ mod tests {
                 limit_explicit: true,
                 limit_implicit: false,
                 offset: 0,
+                distinct_on: None,
             })),
             column_aliases: Vec::new(),
             origin: crate::sql::allowlist::BufferedOrigin::View,
