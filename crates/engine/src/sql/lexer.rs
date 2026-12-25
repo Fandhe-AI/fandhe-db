@@ -99,11 +99,11 @@ pub enum Token {
     /// BOOLEAN 列の識別子として扱う（`sql::allowlist` の `try_parse_structural_leaf`）。
     /// それ以外の引用識別子は従来どおり [`Token::Ident`]。
     QuotedBoolWord(String),
-    /// ハイフンを含む二重引用符付きの照合名候補（`"und-x-icu"` 等。Issue #2190・TABLE-28）。
-    /// 引用識別子はハイフンを含められない（[`is_plain_identifier`]）が、ICU の照合名は
-    /// ハイフンを含むため、先頭が英字で単一の `-` 区切りの英数字語（長さ 63 バイト以下
-    /// 〔NAMEDATALEN-1〕）だけを専用トークンにする。受理するのは `COLLATE` 直後の照合名の位置だけで、
-    /// 他の位置では既存の不一致腕により `42601` になる（識別子として使えない）。
+    /// 引用識別子で表せない照合名の候補（TABLE-28）。次の 2 つを載せる。
+    /// - ハイフンを含む引用付きの名前（`"und-x-icu"` 等。英字始まりで `-` 区切りの英数字語、63 バイト以下）
+    /// - 既定の照合 `default`（`COLLATE` 直後の `pg_catalog.default`・`pg_catalog."default"`・`"default"`）
+    ///
+    /// 受理するのは `COLLATE` 直後の照合名の位置だけで、他の位置では `42601` になる。
     QuotedCollationName(String),
     /// 二重引用符付きのちょうど `"$user"`（TABLE-27・Issue #1715）。`search_path` の特殊要素 `$user`
     /// を表す。引用識別子は `$` を含められない（[`is_plain_identifier`]）ため専用トークンにし、

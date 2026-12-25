@@ -132,6 +132,7 @@ PostgreSQL 17.11（`--locale=C --encoding=UTF8`）との照合:
 | SQL | PostgreSQL 17 | 本実装 |
 | --- | ------------- | ------ |
 | `s COLLATE "C" ~ 'a' COLLATE pg_catalog.default`（`=` も同じ） | `42P21` | `42P21` |
+| `lower(s COLLATE "C") ~ 'a' COLLATE pg_catalog.default`（`=`、左辺が `(s COLLATE "C" \|\| 'x')` の `~` も） | `42P21` | 受理（衝突の検査は葉の式の照合だけを見る。結果はバイト列順で同じ） |
 | `1 COLLATE pg_catalog.default`・`CREATE TABLE` の INTEGER 列 | `42804` | `42804` |
 | `ORDER BY <ja-x-icu 列> COLLATE pg_catalog.default` | バイト列順 | 同じ |
 | `COLLATE "DEFAULT"` | `42704` | `42704` |

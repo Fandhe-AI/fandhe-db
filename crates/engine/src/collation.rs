@@ -69,11 +69,13 @@ pub enum Collation {
     JaIcu,
     /// 明示した `pg_catalog.default`（バイト列順）。「指定なし」とも `C` とも区別し、`C` との明示の
     /// 食い違いを `42P21` にする。カタログには保存しない（列定義は「指定なし」へ正規化する）。
+    /// 定数 [`Collation::DEFAULT`]（値は [`Collation::C`]）とは別の値。
     Default,
 }
 
 impl Collation {
-    /// 照合指定なし（`None`）が意味する既定照合（バイト列順）。
+    /// 照合指定なし（`None`）が意味する既定照合（バイト列順）。値は [`Collation::C`] で、
+    /// 明示指定の variant [`Collation::Default`] とは別の値。
     pub const DEFAULT: Collation = Collation::C;
 
     /// 実効照合を決める（明示 `COLLATE` → 列の照合 → [`Self::DEFAULT`]）。照合の導出と衝突
