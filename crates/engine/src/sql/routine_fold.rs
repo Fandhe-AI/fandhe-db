@@ -8,8 +8,8 @@
 //! そのまま使う（`BoundExpr` に variant を足さず、第 2 の式評価器も作らない）。
 //!
 //! 評価順は PostgreSQL に合わせて引数を先に・左から右へ。評価が条件付きになる位置（`CASE` の分岐、
-//! `COALESCE` の第 2 引数以降）に呼び出しがあれば、PostgreSQL が評価しない位置で揮発性の副作用や
-//! エラーを起こさないよう `0A000` で拒否する。[`FoldMode::Describe`] は束縛（型検査）だけを行い、
+//! `COALESCE` の第 2 引数以降）の利用者ルーチンは `0A000`。同じ位置の `nextval`／`currval` は、
+//! `Run` で条件を評価して到達した枝だけ起動する。到達を判定できない位置（SQL/JSON の引数）は `0A000`。[`FoldMode::Describe`] は束縛（型検査）だけを行い、
 //! 本体を実行せず、戻り値型の型付き NULL に置き換える（拡張クエリの Describe は本体を実行しない契約）。
 //!
 //! エラー文言は固定の英語で、関数名・本体・引数の値を含めない。
@@ -22,8 +22,8 @@ use crate::sql::cast::{self, CastRule, CastType};
 use crate::sql::const_select::expr_value_to_cell;
 use crate::sql::exec::Cell;
 use crate::sql::udf_call::{
-    bind_const_projection_expr, eval, Expr, RoutineDefinition, RoutineReturn, UdfRegistry,
-    MAX_EXPR_NODES,
+    bind_const_expr, bind_const_projection_expr, eval, BinOp, Expr, ExprType, ExprValue,
+    RoutineDefinition, RoutineReturn, UdfRegistry, MAX_EXPR_NODES,
 };
 
 /// ルーチン 1 回の起動を担う側（core が実装する。`sql` モジュールはストレージ・Tx に触れない）。
@@ -75,8 +75,30 @@ fn sequence_func_of(name: &str) -> Option<crate::sql::allowlist::SequenceFunc> {
     }
 }
 
+/// 呼び出しが置かれた位置の評価条件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Position {
+    /// 常に評価する。
+    Always,
+    /// `CASE`・`COALESCE` の枝（到達を畳み込みが判定できる）。
+    Branch,
+    /// 到達を判定できない（SQL/JSON の引数）。
+    Unknown,
+}
+
+impl Position {
+    fn branch(self) -> Self {
+        match self {
+            Position::Unknown => Position::Unknown,
+            Position::Always | Position::Branch => Position::Branch,
+        }
+    }
+}
+
 /// 畳み込みの動作。
 pub(crate) enum FoldMode<'a> {
+    /// 識別子を置き換えるだけ（`None` はそのまま）。呼び出しは起動も拒否もしない。
+    Substitute(&'a mut dyn FnMut(&str) -> Option<Expr>),
     /// ルーチンの呼び出しがあるかを調べるだけ（式木は変えない）。
     Detect,
     /// 束縛だけを行い、呼び出しを戻り値型の型付き NULL にする（本体は実行しない）。
@@ -150,12 +172,15 @@ impl<'a, 'b> Folder<'a, 'b> {
         self.found_nextval
     }
 
-    /// 式木 `e` を畳み込んだ式を返す。`conditional` は評価が条件付きになる位置か。
-    pub(crate) fn fold(&mut self, e: &Expr, conditional: bool) -> Result<Expr, SqlSurfaceError> {
+    /// 式木 `e` を畳み込んだ式を返す。`pos` は `e` が置かれた位置。
+    pub(crate) fn fold(&mut self, e: &Expr, pos: Position) -> Result<Expr, SqlSurfaceError> {
         match e {
+            Expr::Ident(name) => Ok(match &mut self.mode {
+                FoldMode::Substitute(f) => f(name).unwrap_or_else(|| e.clone()),
+                _ => e.clone(),
+            }),
             Expr::Number(_)
             | Expr::String(_)
-            | Expr::Ident(_)
             | Expr::Null
             | Expr::DateLiteral(_)
             | Expr::TimestampLiteral(_)
@@ -166,13 +191,19 @@ impl<'a, 'b> Folder<'a, 'b> {
             Expr::Call { name, args } => {
                 let folded = args
                     .iter()
-                    .map(|a| self.fold(a, conditional))
+                    .map(|a| self.fold(a, pos))
                     .collect::<Result<Vec<_>, _>>()?;
+                if matches!(self.mode, FoldMode::Substitute(_)) {
+                    return Ok(Expr::Call {
+                        name: name.clone(),
+                        args: folded,
+                    });
+                }
                 if let Some(func) = sequence_func_of(name) {
-                    return self.sequence_call(func, &folded, conditional, e);
+                    return self.sequence_call(func, &folded, pos, e);
                 }
                 match self.registry.get_routine(name).cloned() {
-                    Some(def) => self.call(&def, folded, conditional, e),
+                    Some(def) => self.call(&def, folded, pos, e),
                     None => Ok(Expr::Call {
                         name: name.clone(),
                         args: folded,
@@ -181,14 +212,21 @@ impl<'a, 'b> Folder<'a, 'b> {
             }
             Expr::Binary { op, lhs, rhs } => Ok(Expr::Binary {
                 op: *op,
-                lhs: Box::new(self.fold(lhs, conditional)?),
-                rhs: Box::new(self.fold(rhs, conditional)?),
+                lhs: Box::new(self.fold(lhs, pos)?),
+                rhs: Box::new(self.fold(rhs, pos)?),
             }),
             Expr::VectorDistance { kind, lhs, rhs } => Ok(Expr::VectorDistance {
                 kind: *kind,
-                lhs: Box::new(self.fold(lhs, conditional)?),
-                rhs: Box::new(self.fold(rhs, conditional)?),
+                lhs: Box::new(self.fold(lhs, pos)?),
+                rhs: Box::new(self.fold(rhs, pos)?),
             }),
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+            } if self.gates_branches(e) => {
+                self.fold_gated_case(operand.as_deref(), whens, else_result.as_deref(), pos)
+            }
             Expr::Case {
                 operand,
                 whens,
@@ -199,18 +237,18 @@ impl<'a, 'b> Folder<'a, 'b> {
                 // 被演算子を複製しても副作用は 1 回に保たれる。
                 let operand = operand
                     .as_deref()
-                    .map(|o| self.fold(o, conditional).map(Box::new))
+                    .map(|o| self.fold(o, pos).map(Box::new))
                     .transpose()?;
                 let mut out = Vec::with_capacity(whens.len());
                 for (i, (c, r)) in whens.iter().enumerate() {
                     // 最初の条件（単純形では比較値）だけは必ず評価される。それ以降の条件・結果・ELSE は条件付き。
-                    let c = self.fold(c, conditional || i > 0)?;
-                    let r = self.fold(r, true)?;
+                    let c = self.fold(c, if i > 0 { pos.branch() } else { pos })?;
+                    let r = self.fold(r, pos.branch())?;
                     out.push((c, r));
                 }
                 let else_result = else_result
                     .as_deref()
-                    .map(|x| self.fold(x, true).map(Box::new))
+                    .map(|x| self.fold(x, pos.branch()).map(Box::new))
                     .transpose()?;
                 Ok(Expr::Case {
                     operand,
@@ -218,20 +256,21 @@ impl<'a, 'b> Folder<'a, 'b> {
                     else_result,
                 })
             }
+            Expr::Coalesce(args) if self.gates_branches(e) => self.fold_gated_coalesce(args, pos),
             Expr::Coalesce(args) => Ok(Expr::Coalesce(
                 args.iter()
                     .enumerate()
-                    .map(|(i, a)| self.fold(a, conditional || i > 0))
+                    .map(|(i, a)| self.fold(a, if i > 0 { pos.branch() } else { pos }))
                     .collect::<Result<Vec<_>, _>>()?,
             )),
             Expr::NullIf(l, r) => Ok(Expr::NullIf(
-                Box::new(self.fold(l, conditional)?),
-                Box::new(self.fold(r, conditional)?),
+                Box::new(self.fold(l, pos)?),
+                Box::new(self.fold(r, pos)?),
             )),
             Expr::IsDistinctFrom { negated, lhs, rhs } => Ok(Expr::IsDistinctFrom {
                 negated: *negated,
-                lhs: Box::new(self.fold(lhs, conditional)?),
-                rhs: Box::new(self.fold(rhs, conditional)?),
+                lhs: Box::new(self.fold(lhs, pos)?),
+                rhs: Box::new(self.fold(rhs, pos)?),
             }),
             Expr::RegexMatch {
                 negated,
@@ -242,30 +281,160 @@ impl<'a, 'b> Folder<'a, 'b> {
             } => Ok(Expr::RegexMatch {
                 negated: *negated,
                 case_insensitive: *case_insensitive,
-                lhs: Box::new(self.fold(lhs, conditional)?),
-                pattern: Box::new(self.fold(pattern, conditional)?),
+                lhs: Box::new(self.fold(lhs, pos)?),
+                pattern: Box::new(self.fold(pattern, pos)?),
                 raw_pattern_len: *raw_pattern_len,
             }),
             Expr::JsonAccess { op, lhs, rhs } => Ok(Expr::JsonAccess {
                 op: *op,
-                lhs: Box::new(self.fold(lhs, conditional)?),
-                rhs: Box::new(self.fold(rhs, conditional)?),
+                lhs: Box::new(self.fold(lhs, pos)?),
+                rhs: Box::new(self.fold(rhs, pos)?),
             }),
             Expr::Collate { expr, collation } => Ok(Expr::Collate {
-                expr: Box::new(self.fold(expr, conditional)?),
+                expr: Box::new(self.fold(expr, pos)?),
                 collation: *collation,
             }),
             Expr::Cast { expr, ty } => Ok(Expr::Cast {
-                expr: Box::new(self.fold(expr, conditional)?),
+                expr: Box::new(self.fold(expr, pos)?),
                 ty: ty.clone(),
             }),
             Expr::ArrayConstructor(_) | Expr::Subscript { .. } | Expr::Quantified { .. } => e
-                .try_map_array_children(&mut |c| self.fold(c, conditional))
+                .try_map_array_children(&mut |c| self.fold(c, pos))
                 .unwrap_or_else(|| Ok(e.clone())),
             Expr::SqlJsonQuery(q) => Ok(Expr::SqlJsonQuery(Box::new(
-                q.try_map_children(&mut |c| self.fold(c, true))?,
+                q.try_map_children(&mut |c| self.fold(c, Position::Unknown))?,
             ))),
         }
+    }
+
+    /// `Run` で到達判定が要る式か（起動中で、条件付きの枝に `nextval`／`currval` を含む）。
+    fn gates_branches(&self, e: &Expr) -> bool {
+        if !self.active || !matches!(self.mode, FoldMode::Run(_)) {
+            return false;
+        }
+        let has = |x: &Expr| {
+            let mut f = Folder::new(self.registry, FoldMode::Detect);
+            // `Detect` は式木を変えず、拒否もしない。
+            let _ = f.fold(x, Position::Always);
+            f.found_sequence()
+        };
+        match e {
+            Expr::Case {
+                whens, else_result, ..
+            } => {
+                whens
+                    .iter()
+                    .enumerate()
+                    .any(|(i, (c, r))| (i > 0 && has(c)) || has(r))
+                    || else_result.as_deref().is_some_and(has)
+            }
+            Expr::Coalesce(args) => args.iter().skip(1).any(has),
+            _ => false,
+        }
+    }
+
+    /// 条件を左から順に評価し、到達した枝だけを起動して畳む。評価済みの条件は真偽リテラルにする
+    /// （非決定的な条件を二度評価して別の枝へ進まないため）。単純形は検索形へ直す。
+    fn fold_gated_case(
+        &mut self,
+        operand: Option<&Expr>,
+        whens: &[(Expr, Expr)],
+        else_result: Option<&Expr>,
+        pos: Position,
+    ) -> Result<Expr, SqlSurfaceError> {
+        let operand = match operand {
+            Some(o) => {
+                let o = self.fold(o, pos)?;
+                Some(self.freeze(o)?.0)
+            }
+            None => None,
+        };
+        let outer = self.active;
+        let mut matched = false;
+        let mut out = Vec::with_capacity(whens.len());
+        for (i, (c, r)) in whens.iter().enumerate() {
+            self.active = outer && !matched;
+            let c = self.fold(c, if i > 0 { pos.branch() } else { pos })?;
+            let taken = if self.active {
+                let cond = match &operand {
+                    Some(o) => Expr::Binary {
+                        op: BinOp::Eq,
+                        lhs: Box::new(o.clone()),
+                        rhs: Box::new(c),
+                    },
+                    None => c,
+                };
+                eval_condition(self.registry, &cond)?
+            } else {
+                false
+            };
+            self.active = outer && taken;
+            let r = self.fold(r, pos.branch())?;
+            matched |= taken;
+            let literal = Expr::Cast {
+                expr: Box::new(Expr::String(taken.to_string())),
+                ty: CastType::Bool,
+            };
+            out.push((literal, r));
+        }
+        self.active = outer && !matched;
+        let else_result = else_result
+            .map(|x| self.fold(x, pos.branch()).map(Box::new))
+            .transpose()?;
+        self.active = outer;
+        Ok(Expr::Case {
+            operand: None,
+            whens: out,
+            else_result,
+        })
+    }
+
+    /// 最初の非 NULL の引数までを起動して畳む。
+    fn fold_gated_coalesce(
+        &mut self,
+        args: &[Expr],
+        pos: Position,
+    ) -> Result<Expr, SqlSurfaceError> {
+        let outer = self.active;
+        let mut found = false;
+        let mut out = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            self.active = outer && !found;
+            let a = self.fold(a, if i > 0 { pos.branch() } else { pos })?;
+            out.push(if self.active {
+                let (a, non_null) = self.freeze(a)?;
+                found |= non_null;
+                a
+            } else {
+                a
+            });
+        }
+        self.active = outer;
+        Ok(Expr::Coalesce(out))
+    }
+
+    /// 畳み込み済みの式を 1 回だけ評価して型付きリテラルにする。戻り値は (式, 非 NULL か)。
+    /// リテラルと、リテラルへ戻せない型の式はそのまま返す。
+    fn freeze(&self, e: Expr) -> Result<(Expr, bool), SqlSurfaceError> {
+        match &e {
+            Expr::Number(_) | Expr::String(_) => return Ok((e, true)),
+            Expr::Null => return Ok((e, false)),
+            _ => {}
+        }
+        let mut budget = MAX_EXPR_NODES;
+        let (bound, _ty, result_ty) = bind_const_projection_expr(&e, self.registry, &mut budget)?;
+        let cell = expr_value_to_cell(eval(&bound, 0, &[])?, result_ty.as_ref())?;
+        let non_null = cell != Cell::Null;
+        let frozen = match result_ty {
+            Some(ty) => match cast::cast_type_of_column(&ty) {
+                Some(to) if !matches!(to, CastType::Array(_)) => {
+                    literal_of(PlScalar::new(cell, ty), &to)?
+                }
+                _ => e,
+            },
+            None => e,
+        };
+        Ok((frozen, non_null))
     }
 
     /// 畳み込み済みの引数 `args` で `nextval`／`currval` を 1 回呼ぶ（Issue #4211）。引数は文字列リテラル・
@@ -275,7 +444,7 @@ impl<'a, 'b> Folder<'a, 'b> {
         &mut self,
         func: crate::sql::allowlist::SequenceFunc,
         args: &[Expr],
-        conditional: bool,
+        pos: Position,
         original: &Expr,
     ) -> Result<Expr, SqlSurfaceError> {
         if matches!(self.mode, FoldMode::Detect) {
@@ -299,7 +468,7 @@ impl<'a, 'b> Folder<'a, 'b> {
                 ))
             }
         };
-        if conditional {
+        if pos == Position::Unknown {
             return Err(unsupported(
                 "calling nextval or currval in a conditionally evaluated expression is not supported",
             ));
@@ -339,7 +508,7 @@ impl<'a, 'b> Folder<'a, 'b> {
         &mut self,
         def: &Arc<RoutineDefinition>,
         args: Vec<Expr>,
-        conditional: bool,
+        pos: Position,
         original: &Expr,
     ) -> Result<Expr, SqlSurfaceError> {
         if matches!(self.mode, FoldMode::Detect) {
@@ -373,7 +542,7 @@ impl<'a, 'b> Folder<'a, 'b> {
                 ))
             }
         };
-        if conditional {
+        if pos != Position::Always {
             return Err(unsupported(
                 "calling a LANGUAGE sql or plpgsql function in a conditionally evaluated expression is not supported",
             ));
@@ -468,6 +637,32 @@ pub(crate) fn eval_arg(
         .ok_or_else(|| unsupported("unsupported argument type of a function call"))?;
     let cell = expr_value_to_cell(eval(&bound, 0, &[])?, Some(&ty))?;
     Ok(PlScalar::new(cell, ty))
+}
+
+/// `WHERE`・`CASE` の条件を評価する（`NULL` は偽）。真偽型でなければ `42804`。
+fn eval_condition(registry: &UdfRegistry, cond: &Expr) -> Result<bool, SqlSurfaceError> {
+    let mut budget = MAX_EXPR_NODES;
+    let (bound, ty, _) = bind_const_expr(cond, registry, &mut budget)?;
+    if ty != ExprType::Bool {
+        return Err(SqlSurfaceError::datatype_mismatch(
+            "argument of CASE WHEN must be type boolean",
+        ));
+    }
+    match eval(&bound, 0, &[])? {
+        ExprValue::Bool(b) => Ok(b),
+        _ => Ok(false),
+    }
+}
+
+/// 値を型付きリテラル式へ。int4 を超える `bigint` は、`CAST` が 2^53 超を評価できないため
+/// 数値リテラル（整数モードで `bigint`）にする。
+pub(crate) fn literal_of(v: PlScalar, ty: &CastType) -> Result<Expr, SqlSurfaceError> {
+    match v.cell {
+        Cell::SignedInteger(i) if *ty == CastType::Int8 && i32::try_from(i).is_err() => {
+            Ok(Expr::Number(i.to_string()))
+        }
+        _ => scalar_to_expr(v, ty),
+    }
 }
 
 /// 起動結果を、戻り値型 `ret` の型付きリテラル式へ。日時・間隔は専用のリテラル、それ以外は文字列表現を

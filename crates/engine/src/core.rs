@@ -16627,9 +16627,13 @@ impl EngineCore {
                 // execute_window_scan`）と同じ写像で組み立てる。
                 let mut columns = crate::sql::describe::scan_columns(&bound, &schema)?;
                 if let Some(plan) = &seq_plan {
+                    let hidden = plan
+                        .hidden_columns(&schema)?
+                        .ok_or_else(crate::sql::sequence_scan::unsupported)?;
+                    let items = plan.items_for_row(session.udfs(), &hidden, None)?;
                     let metas =
-                        crate::sql::const_select::bind_describe(&plan.items, session.udfs())?
-                            .columns();
+                        crate::sql::const_select::bind_describe(&items, session.udfs())?.columns();
+                    columns.truncate(columns.len().saturating_sub(hidden.len()));
                     let empty = crate::sql::exec::QueryResult {
                         columns,
                         rows: Vec::new(),

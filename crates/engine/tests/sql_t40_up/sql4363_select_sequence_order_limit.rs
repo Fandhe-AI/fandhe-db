@@ -214,7 +214,7 @@ fn from_less_limit_and_offset() {
 }
 
 /// 採番項目を参照するキー・`WITH TIES`・行に依存する式などは閉じたまま（採番しない）。
-// tracked: #4587
+// tracked: #3534
 #[test]
 fn keys_referencing_the_item_and_ties_stay_rejected() {
     let (core, _g, mut s) = setup_rows("sql4363_rejected", &[3, 1, 2]);
@@ -224,7 +224,6 @@ fn keys_referencing_the_item_and_ties_stay_rejected() {
         "SELECT nextval('sq'), a FROM t ORDER BY nextval",
         "SELECT nextval('sq'), a FROM t ORDER BY nextval('sq')",
         "SELECT nextval('sq'), a FROM t ORDER BY a FETCH FIRST 1 ROWS WITH TIES",
-        "SELECT a + nextval('sq') FROM t",
         "SELECT nextval('sq') FROM t WHERE nextval('sq') > 0",
     ] {
         assert_eq!(code(auto(&core, &mut s, sql)), "0A000", "{sql}");

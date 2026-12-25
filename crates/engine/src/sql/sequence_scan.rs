@@ -2,15 +2,19 @@
 //!
 //! 役割: 最上位の単一表走査（[`ValidatedScan`]）の投影から採番項目を抜き取り、残りの走査と、行ごとに
 //! 評価する定数式（[`ValidatedConstSelect`]）へ分ける。結果は元の SELECT リスト上の位置へ合流する。
+//! 採番項目が参照する列は隠し列として残りの走査の投影の末尾へ足し、行ごとに型付きリテラルへ置き換える。
 //! 共有の束縛器は変えず、非対応の併用は採番前に固定文言の `0A000` で拒否する（fail-closed）。
 //! 評価順は行優先・項目の左から右。エラー文言に名前・値を含めない。
 
+use crate::catalog::{ColumnType, TableSchema};
+use crate::plpgsql::host::PlScalar;
 use crate::sql::allowlist::{
     ConstSelectItem, Projection, ScanOrderKey, SelectItem, SqlSurfaceError, ValidatedConstSelect,
     ValidatedScan,
 };
+use crate::sql::cast::{self, CastType};
 use crate::sql::exec::{Cell, ColumnMeta, QueryResult};
-use crate::sql::routine_fold::{FoldMode, Folder};
+use crate::sql::routine_fold::{literal_of, FoldMode, Folder, Position};
 use crate::sql::udf_call::{Expr, UdfRegistry};
 
 /// 分割の結果。
@@ -26,13 +30,102 @@ pub(crate) struct SequenceScanPlan {
     /// `LIMIT + OFFSET` が結果行数上限を超え、内部の取得件数を上限へ丸めたか。
     /// 真のとき実行段は、走査結果が上限に達していたら採番前に `54000` で拒否する。
     pub(crate) fetch_clamped: bool,
+    /// 採番項目が参照する列。`remaining` の投影の末尾にこの順で足してある。
+    pub(crate) hidden: Vec<String>,
+}
+
+/// 隠し列 1 つの型。
+pub(crate) struct HiddenColumn {
+    name: String,
+    ty: ColumnType,
+    cast: CastType,
+}
+
+/// 識別子が列参照か（採番名の内部キー・キーワード形の値を除く）。
+fn is_column_name(name: &str) -> bool {
+    !name.starts_with('#')
+        && !["null", "true", "false", "current_schema"]
+            .iter()
+            .any(|k| name.eq_ignore_ascii_case(k))
+}
+
+/// `expr` の列参照を `lookup` の式へ置き換える。
+fn substitute(
+    expr: &Expr,
+    registry: &UdfRegistry,
+    lookup: &mut dyn FnMut(&str) -> Option<Expr>,
+) -> Result<Expr, SqlSurfaceError> {
+    let mut only_columns = |n: &str| if is_column_name(n) { lookup(n) } else { None };
+    Folder::new(registry, FoldMode::Substitute(&mut only_columns)).fold(expr, Position::Always)
+}
+
+impl SequenceScanPlan {
+    /// 隠し列の型。表に無い名前（疑似列 `id` を含む）があれば `None`。
+    /// 型付きリテラルへ戻せない型は `0A000`。
+    pub(crate) fn hidden_columns(
+        &self,
+        schema: &TableSchema,
+    ) -> Result<Option<Vec<HiddenColumn>>, SqlSurfaceError> {
+        let mut out = Vec::with_capacity(self.hidden.len());
+        for name in &self.hidden {
+            let Some(column) = schema.columns.iter().find(|c| &c.name == name) else {
+                return Ok(None);
+            };
+            let cast = match cast::cast_type_of_column(&column.ty) {
+                Some(c) if !matches!(c, CastType::Array(_)) => c,
+                _ => return Err(unsupported()),
+            };
+            out.push(HiddenColumn {
+                name: name.clone(),
+                ty: column.ty.clone(),
+                cast,
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// 列参照を行の値（`cells` は `columns` と同じ順。`None` は型付き NULL）へ置き換えた採番項目。
+    pub(crate) fn items_for_row(
+        &self,
+        registry: &UdfRegistry,
+        columns: &[HiddenColumn],
+        cells: Option<&[Cell]>,
+    ) -> Result<ValidatedConstSelect, SqlSurfaceError> {
+        let mut literals = Vec::with_capacity(columns.len());
+        for (i, column) in columns.iter().enumerate() {
+            let cell = match cells {
+                Some(cells) => cells.get(i).cloned().ok_or_else(mismatch)?,
+                None => Cell::Null,
+            };
+            literals.push(literal_of(
+                PlScalar::new(cell, column.ty.clone()),
+                &column.cast,
+            )?);
+        }
+        let mut items = self.items.clone();
+        for item in &mut items.items {
+            item.expr = substitute(&item.expr, registry, &mut |n| {
+                columns
+                    .iter()
+                    .position(|c| c.name == n)
+                    .and_then(|i| literals.get(i).cloned())
+            })?;
+        }
+        Ok(items)
+    }
+}
+
+fn mismatch() -> SqlSurfaceError {
+    SqlSurfaceError::Internal {
+        detail: "sequence select merge mismatch".to_string(),
+    }
 }
 
 /// 式が (`nextval`／`currval` を含むか, ルーチンを含むか, `nextval` を含むか)。
 fn detect(expr: &Expr, registry: &UdfRegistry) -> (bool, bool, bool) {
     let mut f = Folder::new(registry, FoldMode::Detect);
     // `Detect` は式木を変えず、拒否もしない。
-    let _ = f.fold(expr, false);
+    let _ = f.fold(expr, Position::Always);
     (f.found_sequence(), f.found(), f.found_nextval())
 }
 
@@ -61,13 +154,13 @@ pub(crate) fn scan_calls_nextval(v: &ValidatedScan, registry: &UdfRegistry) -> b
 
 pub(crate) fn unsupported() -> SqlSurfaceError {
     SqlSurfaceError::feature_not_supported(
-        "nextval and currval in a FROM query support only a constant select-list item on a single table with ORDER BY keys that do not reference it, LIMIT and OFFSET, without windows, ties or subqueries",
+        "nextval and currval in a FROM query support only a select-list item on a single table with ORDER BY keys that do not reference it, LIMIT and OFFSET, without windows, ties or subqueries",
     )
 }
 
 /// 採番項目を抜き取って走査と定数式に分ける。
 /// - 前提: [`scan_calls_sequence`] が真
-/// - エラー: 非対応の併用・行に依存する項目・ルーチンを含む項目は `0A000`（採番前）
+/// - エラー: 非対応の併用・集計などの定数化できない項目・ルーチンを含む項目は `0A000`（採番前）
 pub(crate) fn split(
     v: &ValidatedScan,
     registry: &UdfRegistry,
@@ -83,17 +176,30 @@ pub(crate) fn split(
     let mut seq_items = Vec::new();
     let mut positions = Vec::new();
     let mut rest: Vec<SelectItem> = Vec::new();
+    let mut hidden: Vec<String> = Vec::new();
     for (idx, item) in items_of(v).iter().enumerate() {
         match item {
             SelectItem::Expr { expr, alias } if detect(expr, registry).0 => {
-                if detect(expr, registry).1
-                    || crate::sql::const_select::reject_non_constant(expr).is_err()
-                {
+                if detect(expr, registry).1 {
+                    return Err(unsupported());
+                }
+                let constant = substitute(expr, registry, &mut |n| {
+                    if !hidden.iter().any(|h| h == n) {
+                        hidden.push(n.to_string());
+                    }
+                    Some(Expr::Null)
+                })?;
+                if crate::sql::const_select::reject_non_constant(&constant).is_err() {
                     return Err(unsupported());
                 }
                 seq_items.push(ConstSelectItem {
                     expr: expr.clone(),
-                    alias: alias.clone(),
+                    // 列名は置き換え前の式から決める。
+                    alias: Some(
+                        alias
+                            .clone()
+                            .unwrap_or_else(|| crate::sql::parser::default_expr_alias(expr)),
+                    ),
                     aggregate: None,
                 });
                 positions.push(idx);
@@ -105,6 +211,10 @@ pub(crate) fn split(
         return Err(unsupported());
     }
     let new_keys = remap_order_keys(v, registry, &seq_items, &positions)?;
+    rest.extend(hidden.iter().enumerate().map(|(i, name)| SelectItem::Expr {
+        expr: Expr::Ident(name.clone()),
+        alias: Some(format!("#h{i}")),
+    }));
     let projection = if rest.iter().all(|i| matches!(i, SelectItem::Column(_))) {
         Projection::Columns(
             rest.into_iter()
@@ -156,6 +266,7 @@ pub(crate) fn split(
         positions,
         skip,
         fetch_clamped,
+        hidden,
     })
 }
 
@@ -237,6 +348,15 @@ pub(crate) fn charge_row(total: usize, cells: &[Cell]) -> Result<usize, SqlSurfa
     Ok(total)
 }
 
+/// 走査結果の末尾の隠し列 `n` 個を取り除く。
+pub(crate) fn strip_hidden(result: &mut QueryResult, n: usize) {
+    let keep = result.columns.len().saturating_sub(n);
+    result.columns.truncate(keep);
+    for row in &mut result.rows {
+        row.cells.truncate(keep);
+    }
+}
+
 /// 採番項目の列メタと行ごとのセルを、`positions` の位置へ挿入して合流する。
 /// - 前提: `per_row` は `result.rows` と同じ行数で、各行は `metas` と同じ件数
 /// - エラー: 件数・位置の不整合は `Internal`、バイト上限超過は確保前に拒否
@@ -246,9 +366,6 @@ pub(crate) fn merge(
     per_row: Vec<Vec<Cell>>,
     positions: &[usize],
 ) -> Result<QueryResult, SqlSurfaceError> {
-    let mismatch = || SqlSurfaceError::Internal {
-        detail: "sequence select merge mismatch".to_string(),
-    };
     if per_row.len() != result.rows.len()
         || metas.len() != positions.len()
         || per_row.iter().any(|r| r.len() != positions.len())

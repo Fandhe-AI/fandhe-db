@@ -359,6 +359,35 @@ impl EngineCore {
         use crate::sql::allowlist::Statement;
         let udfs = session.udfs().clone();
         let plan = crate::sql::sequence_scan::split(validated, &udfs, &self.result_limits)?;
+        let columns = if plan.hidden.is_empty() {
+            Vec::new()
+        } else {
+            let schema = if let Some(writer) = txn.write_txn() {
+                self.describe_table_schema(None, Some(writer), plan.remaining.table_name())?
+            } else {
+                let crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) =
+                    txn.read_source()?
+                else {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    });
+                };
+                self.describe_table_schema(Some(snap), None, plan.remaining.table_name())?
+            };
+            match plan.hidden_columns(&schema)? {
+                Some(columns) => columns,
+                // 表に無い名前は走査の束縛にエラー（`42703` 等）を出させる。
+                None => {
+                    self.read_only_in_active_txn(
+                        ctx,
+                        session,
+                        &*txn,
+                        Statement::Scan(plan.remaining),
+                    )?;
+                    return Err(crate::sql::sequence_scan::unsupported());
+                }
+            }
+        };
         let metas = {
             let mut host = RoutineCallHost {
                 core: self,
@@ -366,10 +395,15 @@ impl EngineCore {
                 session,
                 txn,
             };
-            crate::sql::const_select::preflight_sequences(&plan.items, &udfs, &mut host)?.columns()
+            let items = plan.items_for_row(&udfs, &columns, None)?;
+            crate::sql::const_select::preflight_sequences(&items, &udfs, &mut host)?.columns()
         };
-        let crate::sql::SqlOutcome::Query(mut result) =
-            self.read_only_in_active_txn(ctx, session, &*txn, Statement::Scan(plan.remaining))?
+        let crate::sql::SqlOutcome::Query(mut result) = self.read_only_in_active_txn(
+            ctx,
+            session,
+            &*txn,
+            Statement::Scan(plan.remaining.clone()),
+        )?
         else {
             return Err(SqlSurfaceError::Internal {
                 detail: "sequence scan did not return a query result".to_string(),
@@ -396,10 +430,15 @@ impl EngineCore {
             };
             // 走査結果の分を先に計上し、採番結果は 1 行ごとに保持前へ累計して上限（1 GiB）で打ち切る。
             let mut total = crate::sql::cursor::estimate_result_value_bytes(&result);
-            for _ in &result.rows {
+            for row in &result.rows {
                 crate::interrupt::check()?;
-                let cells =
-                    crate::sql::const_select::run_sequence_row(&plan.items, &udfs, &mut host)?;
+                let cells = if columns.is_empty() {
+                    crate::sql::const_select::run_sequence_row(&plan.items, &udfs, &mut host)?
+                } else {
+                    let start = row.cells.len().saturating_sub(columns.len());
+                    let items = plan.items_for_row(&udfs, &columns, row.cells.get(start..))?;
+                    crate::sql::const_select::run_sequence_row(&items, &udfs, &mut host)?
+                };
                 total = crate::sql::sequence_scan::charge_row(total, &cells)?;
                 per_row.push(cells);
             }
@@ -408,6 +447,7 @@ impl EngineCore {
         let skip = plan.skip.min(result.rows.len());
         result.rows.drain(..skip);
         per_row.drain(..skip);
+        crate::sql::sequence_scan::strip_hidden(&mut result, columns.len());
         let merged = crate::sql::sequence_scan::merge(result, metas, per_row, &plan.positions)?;
         Ok(crate::sql::SqlOutcome::Query(merged))
     }

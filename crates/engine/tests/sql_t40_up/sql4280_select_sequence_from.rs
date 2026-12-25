@@ -408,14 +408,13 @@ fn tenants_are_isolated() {
     }
 }
 
-/// 残る拒否（受け皿 #4587）。いずれも値を消費しない。
-// tracked: #4587
+/// 残る拒否。いずれも値を消費しない。
+// tracked: #3534
 #[test]
 fn unsupported_combinations_are_rejected_without_consuming() {
     let (core, _g, mut s) = setup("sql4280_reject", 2);
     auto(&core, &mut s, "CREATE VIEW v AS SELECT a FROM t").unwrap();
     for q in [
-        "SELECT a + nextval('sq') FROM t",
         "SELECT DISTINCT nextval('sq') FROM t",
         "SELECT max(a), nextval('sq') FROM t",
         "SELECT nextval('sq') FROM t GROUP BY a",

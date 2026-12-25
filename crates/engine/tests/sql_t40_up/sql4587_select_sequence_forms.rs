@@ -1,0 +1,338 @@
+//! `SELECT` の採番の行に依存する式・条件つきの枝・`FROM` なしの `WHERE`
+//! （SQL-40・SQL-80・TABLE-24 のポインタ、Issue #4587。設計記録: `docs/design/sequence-namespace-and-ledger.md`）。
+//!
+//! 値・消費数は PostgreSQL 17 の実測（使い捨てコンテナ）の絶対値で固定する。
+
+use engine::core::EngineCore;
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::exec::Cell;
+use engine::sql::mode::SessionState;
+use engine::sql::transaction::SessionTransaction;
+use engine::sql::SqlOutcome;
+use engine::storage::{Storage, Visibility};
+
+use crate::temp_db;
+use temp_db::{unique_db_path, CleanupGuard};
+
+fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let storage = Storage::open(&path).expect("open storage");
+    (
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_write_lock_wait(std::time::Duration::from_millis(150)),
+        CleanupGuard(path),
+    )
+}
+
+fn ctx(tenant: &str) -> PolicyContext {
+    PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+fn ddl_session() -> SessionState {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    session
+}
+
+fn auto_as(
+    core: &EngineCore,
+    tenant: &str,
+    s: &mut SessionState,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_session(&ctx(tenant), s, sql)
+}
+
+fn auto(core: &EngineCore, s: &mut SessionState, sql: &str) -> Result<SqlOutcome, SqlSurfaceError> {
+    auto_as(core, "alice", s, sql)
+}
+
+fn tx<'a>(
+    core: &'a EngineCore,
+    s: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx("alice"), s, txn, sql)
+}
+
+fn code(r: Result<SqlOutcome, SqlSurfaceError>) -> &'static str {
+    r.expect_err("must fail").wire_code()
+}
+
+fn query(out: Result<SqlOutcome, SqlSurfaceError>) -> engine::sql::exec::QueryResult {
+    let SqlOutcome::Query(q) = out.unwrap_or_else(|e| panic!("{e:?}")) else {
+        panic!("expected a query result");
+    };
+    q
+}
+
+/// 全セルを整数（`NULL` は `None`）として行ごとに読む。
+fn grid(out: Result<SqlOutcome, SqlSurfaceError>) -> Vec<Vec<Option<i64>>> {
+    query(out)
+        .rows
+        .iter()
+        .map(|r| {
+            r.cells
+                .iter()
+                .map(|c| match c {
+                    Cell::SignedInteger(v) => Some(*v),
+                    Cell::Integer(v) => Some(i64::try_from(*v).expect("fits")),
+                    Cell::Null => None,
+                    other => panic!("unexpected cell: {other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn next(core: &EngineCore, s: &mut SessionState, seq: &str) -> i64 {
+    grid(auto(core, s, &format!("SELECT nextval('{seq}')")))[0][0].expect("value")
+}
+
+fn setup3(label: &str, rows: usize) -> (EngineCore, CleanupGuard, SessionState) {
+    let (core, g) = new_core(label);
+    let mut s = ddl_session();
+    auto(&core, &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    auto(&core, &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
+    for i in 1..=rows {
+        auto(&core, &mut s, &format!("INSERT INTO t (a) VALUES ({i})")).unwrap();
+    }
+    (core, g, s)
+}
+
+fn some(v: &[i64]) -> Vec<Option<i64>> {
+    v.iter().map(|x| Some(*x)).collect()
+}
+
+fn setup_rows(label: &str, vals: &[i64]) -> (EngineCore, CleanupGuard, SessionState) {
+    let (core, g) = new_core(label);
+    let mut s = ddl_session();
+    auto(&core, &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    auto(&core, &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
+    for v in vals {
+        auto(&core, &mut s, &format!("INSERT INTO t (a) VALUES ({v})")).unwrap();
+    }
+    (core, g, s)
+}
+
+/// 実行後の次の払い出し値（= 1 + 消費数）。
+fn consumed(core: &EngineCore, s: &mut SessionState) -> i64 {
+    next(core, s, "sq") - 1
+}
+
+fn rows(sql: &str, vals: &[i64]) -> (Vec<Vec<Option<i64>>>, i64) {
+    let (core, _g, mut s) = setup_rows("sql4363_rows", vals);
+    let g = grid(auto(&core, &mut s, sql));
+    (g, consumed(&core, &mut s))
+}
+
+fn pairs(v: &[(i64, i64)]) -> Vec<Vec<Option<i64>>> {
+    v.iter().map(|(a, b)| vec![Some(*a), Some(*b)]).collect()
+}
+
+/// 3,1,2 の順に挿入した表へ `sql` を流し、(結果, 消費数) を返す。
+fn run(sql: &str) -> (Vec<Vec<Option<i64>>>, i64) {
+    rows(sql, &[3, 1, 2])
+}
+
+fn col(v: &[i64]) -> Vec<Vec<Option<i64>>> {
+    v.iter().map(|x| vec![Some(*x)]).collect()
+}
+
+#[test]
+fn row_dependent_expressions() {
+    for (sql, want, used) in [
+        ("SELECT a + nextval('sq') FROM t", col(&[4, 3, 5]), 3),
+        (
+            "SELECT a + nextval('sq') FROM t ORDER BY a",
+            col(&[2, 4, 6]),
+            3,
+        ),
+        (
+            "SELECT a + nextval('sq') FROM t ORDER BY a DESC LIMIT 1 OFFSET 1",
+            col(&[4]),
+            2,
+        ),
+        (
+            "SELECT a + nextval('sq') FROM t WHERE a > 1",
+            col(&[4, 4]),
+            2,
+        ),
+        (
+            "SELECT nextval('sq') + a, nextval('sq') FROM t",
+            pairs(&[(4, 2), (4, 4), (7, 6)]),
+            6,
+        ),
+        ("SELECT NULLIF(a, nextval('sq')) FROM t", col(&[3, 1, 2]), 3),
+    ] {
+        assert_eq!(run(sql), (want, used), "{sql}");
+    }
+}
+
+#[test]
+fn conditional_branches_consume_only_when_reached() {
+    for (sql, want, used) in [
+        (
+            "SELECT CASE WHEN a > 1 THEN nextval('sq') ELSE 0 END, a FROM t",
+            pairs(&[(1, 3), (0, 1), (2, 2)]),
+            2,
+        ),
+        (
+            "SELECT CASE WHEN a > 1 THEN nextval('sq') ELSE 0 END, a FROM t ORDER BY a",
+            pairs(&[(0, 1), (1, 2), (2, 3)]),
+            2,
+        ),
+        (
+            "SELECT COALESCE(a, nextval('sq')) FROM t",
+            col(&[3, 1, 2]),
+            0,
+        ),
+        (
+            "SELECT COALESCE(NULLIF(a, 1), nextval('sq')) FROM t",
+            col(&[3, 1, 2]),
+            1,
+        ),
+        (
+            "SELECT CASE a WHEN 1 THEN nextval('sq') WHEN nextval('sq') THEN 100 ELSE 0 END FROM t",
+            col(&[0, 2, 0]),
+            3,
+        ),
+        (
+            "SELECT CASE WHEN 1 = 1 THEN 1 ELSE nextval('sq') END",
+            col(&[1]),
+            0,
+        ),
+        (
+            "SELECT CASE WHEN 1 = 0 THEN 1 ELSE nextval('sq') END",
+            col(&[1]),
+            1,
+        ),
+        ("SELECT COALESCE(1, nextval('sq'))", col(&[1]), 0),
+        ("SELECT COALESCE(NULL, nextval('sq'))", col(&[1]), 1),
+        (
+            "SELECT CASE nextval('sq') WHEN 1 THEN 10 WHEN 2 THEN 20 END FROM t",
+            vec![some(&[10]), some(&[20]), vec![None]],
+            3,
+        ),
+        // 到達しない外側の枝の中は起動しない。
+        (
+            "SELECT CASE WHEN 1 = 0 THEN COALESCE(NULL, nextval('sq')) ELSE 7 END",
+            col(&[7]),
+            0,
+        ),
+        (
+            "SELECT CASE WHEN a > 2 THEN COALESCE(NULL, nextval('sq')) ELSE 7 END FROM t",
+            col(&[1, 7, 7]),
+            1,
+        ),
+    ] {
+        assert_eq!(run(sql), (want, used), "{sql}");
+    }
+}
+
+#[test]
+fn where_clause_without_from() {
+    for (sql, want, used) in [
+        ("SELECT 1 WHERE nextval('sq') > 0", col(&[1]), 1),
+        ("SELECT nextval('sq') WHERE nextval('sq') > 0", col(&[2]), 2),
+        (
+            "SELECT nextval('sq') WHERE nextval('sq') > 100",
+            col(&[]),
+            1,
+        ),
+        ("SELECT 1 WHERE nextval('sq') > 0 LIMIT 0", col(&[]), 0),
+        ("SELECT 1 WHERE nextval('sq') > 0 OFFSET 1", col(&[]), 1),
+        (
+            "SELECT nextval('sq') WHERE nextval('sq') > 0 LIMIT 0",
+            col(&[]),
+            0,
+        ),
+    ] {
+        assert_eq!(run(sql), (want, used), "{sql}");
+    }
+}
+
+#[test]
+fn result_names_follow_the_original_expression() {
+    let (core, _g, mut s) = setup_rows("sql4587_names", &[3]);
+    let q = query(auto(
+        &core,
+        &mut s,
+        "SELECT a + nextval('sq'), NULLIF(a, nextval('sq')), COALESCE(a, nextval('sq')), \
+         CASE WHEN a > 0 THEN nextval('sq') END, nextval('sq')::text, a AS v FROM t",
+    ));
+    let names: Vec<String> = q
+        .columns
+        .iter()
+        .map(|c| match c {
+            engine::sql::exec::ColumnMeta::Computed { name, .. }
+            | engine::sql::exec::ColumnMeta::Scalar { name, .. } => name.clone(),
+            other => panic!("unexpected column: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        ["?column?", "nullif", "coalesce", "case", "nextval", "v"]
+    );
+}
+
+#[test]
+fn rollback_does_not_rewind() {
+    let (core, _g, mut s) = setup_rows("sql4587_rollback", &[3, 1, 2]);
+    let mut txn = core.new_session_transaction();
+    tx(&core, &mut s, &mut txn, "BEGIN").unwrap();
+    let got = grid(tx(
+        &core,
+        &mut s,
+        &mut txn,
+        "SELECT a + nextval('sq') FROM t",
+    ));
+    assert_eq!(got, col(&[4, 3, 5]));
+    tx(&core, &mut s, &mut txn, "ROLLBACK").unwrap();
+    assert_eq!(consumed(&core, &mut s), 3);
+}
+
+#[test]
+fn failures_and_rejected_forms() {
+    let (core, _g, mut s) = setup_rows("sql4587_reject", &[3, 1, 2]);
+    // 採番の前に失敗する形（消費 0）。
+    for (sql, want) in [
+        ("SELECT nosuch + nextval('sq') FROM t", "42703"),
+        ("SELECT id + nextval('sq') FROM t", "42703"),
+        ("SELECT nextval('sq'::text) + a FROM t", "0A000"),
+    ] {
+        assert_eq!(code(auto(&core, &mut s, sql)), want, "{sql}");
+    }
+    assert_eq!(consumed(&core, &mut s), 0);
+}
+
+#[test]
+fn tenants_consume_only_their_visible_rows() {
+    let (core, _g) = new_core("sql4587_tenants");
+    let mut s = ddl_session();
+    auto(&core, &mut s, "CREATE SEQUENCE sq START 1").unwrap();
+    auto(&core, &mut s, "CREATE TABLE t (a INTEGER)").unwrap();
+    let tenants = [("alice", 3_i64), ("bob", 1), ("carol", 0)];
+    for (tenant, n) in tenants {
+        for i in 1..=n {
+            let sql = format!("INSERT INTO t (a) VALUES ({i})");
+            auto_as(&core, tenant, &mut s, &sql).unwrap();
+        }
+    }
+    for (tenant, n) in tenants {
+        let got = grid(auto_as(
+            &core,
+            tenant,
+            &mut s,
+            "SELECT a, a + nextval('sq') - nextval('sq') FROM t",
+        ));
+        let want: Vec<_> = (1..=n).map(|i| vec![Some(i), Some(i - 1)]).collect();
+        assert_eq!(got, want, "{tenant}");
+        let after = grid(auto_as(&core, tenant, &mut s, "SELECT nextval('sq')"));
+        assert_eq!(after, col(&[2 * n + 1]), "{tenant}");
+    }
+}
