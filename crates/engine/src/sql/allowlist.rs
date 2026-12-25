@@ -33185,6 +33185,7 @@ pub fn validate_statement(
         | Statement::SetRowSecurity { .. }
         | Statement::SetStatementTimeout { .. }
         | Statement::SetHnswEfSearch { .. }
+        | Statement::SetSetting { .. }
         | Statement::SetHnswScanSetting { .. } => Err(SqlSurfaceError::unsupported(
             "SET is not a query statement (use a session-aware entry point)",
         )),
@@ -33195,7 +33196,6 @@ pub fn validate_statement(
         | Statement::ShowStatementTimeout
         | Statement::ShowHnswEfSearch
         | Statement::ShowSetting(_)
-        | Statement::SetSetting { .. }
         | Statement::ShowHnswScanSetting(_) => Err(SqlSurfaceError::unsupported(
             "SHOW is not a query statement (use a session-aware entry point)",
         )),
@@ -36838,6 +36838,17 @@ mod tests {
     fn where_err(sql: &str) -> SqlSurfaceError {
         let lookup = catalog_with(&["documents"]);
         validate_statement(sql, &lookup).expect_err(&format!("{sql:?} should be rejected"))
+    }
+
+    /// Issue #4529: 汎用の `SET` は、問い合わせ専用の入口で `SET` の文言（`SHOW` ではない）で拒否する。
+    #[test]
+    fn general_set_is_reported_as_set_by_the_query_entry() {
+        let err = where_err("SET application_name TO 'x'");
+        assert_eq!(err.wire_code(), "42601");
+        assert!(
+            err.to_string().contains("SET is not a query statement"),
+            "{err}"
+        );
     }
 
     #[test]
