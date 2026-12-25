@@ -417,6 +417,7 @@ fn settings_follow_transaction_rollback_and_reset_all() {
     }
 }
 
+/// tracked: #3562
 #[test]
 fn set_config_goes_through_the_same_validation() {
     let (core, _g) = new_core("sql4529-set-config");

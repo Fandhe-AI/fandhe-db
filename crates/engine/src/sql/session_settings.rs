@@ -465,6 +465,7 @@ mod tests {
         );
     }
 
+    /// tracked: #3562
     #[test]
     fn rejected_values_leave_the_settings_unchanged() {
         use SettingKey::*;
