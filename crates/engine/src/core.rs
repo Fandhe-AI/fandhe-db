@@ -16070,14 +16070,21 @@ impl EngineCore {
         snap: Option<&redb::ReadTransaction>,
         writer: Option<&redb::WriteTransaction>,
     ) -> Result<RecursivePlanInputs, crate::sql::allowlist::SqlSurfaceError> {
-        // 定数アンカーの `current_schema()` 系は、通常の定数 SELECT が張る検索パスのスコープ外で実行
-        // されるため未対応（Execute の実行本体の前提）。Describe と Execute が同じ `0A000` になるよう
+        // 定数アンカーの `current_schema()` 系と接続情報の関数は、通常の定数 SELECT が張るスコープの外で
+        // 実行されるため未対応（Execute の実行本体の前提）。Describe と Execute が同じ `0A000` になるよう
         // 共有経路で拒否する。
         if let crate::sql::allowlist::Statement::ConstSelect(c) = &*validated.anchor {
             if crate::sql::const_select::uses_schema_fn(c) {
                 return Err(
                     crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
                         "current_schema() in the anchor term of WITH RECURSIVE is not supported",
+                    ),
+                );
+            }
+            if crate::sql::const_select::uses_session_info_fn(c) {
+                return Err(
+                    crate::sql::allowlist::SqlSurfaceError::feature_not_supported(
+                        "session information functions in the anchor term of WITH RECURSIVE are not supported",
                     ),
                 );
             }

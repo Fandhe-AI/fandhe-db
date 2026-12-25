@@ -1311,7 +1311,6 @@ mod tests {
         assert_eq!(session_b.search_mode(), None);
     }
 
-    /// `DISCARD ALL`（Issue #3545）: 認証時に束縛した値は残り、それ以外は起動時の値・既定へ戻る。
     #[test]
     fn database_name_is_bound_only_when_it_is_a_valid_identifier() {
         let default = crate::sql::session_settings::DEFAULT_DATABASE_NAME;
@@ -1341,6 +1340,7 @@ mod tests {
         assert_eq!(next.trigger_subject_snapshot().current_database(), "app_db");
     }
 
+    /// `DISCARD ALL`（Issue #3545）: 認証時に束縛した値は残り、それ以外は起動時の値・既定へ戻る。
     #[test]
     fn discard_all_reset_keeps_bound_values_and_restores_startup_values() {
         use crate::datetime::SessionTimeZone;

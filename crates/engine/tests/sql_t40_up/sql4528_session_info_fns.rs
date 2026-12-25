@@ -514,6 +514,13 @@ fn read_functions_are_rejected_outside_a_from_less_select() {
                 "42601",
             ),
             (format!("EXPLAIN SELECT {call}"), "42601"),
+            (
+                format!(
+                    "WITH RECURSIVE r(a) AS (SELECT {call} UNION ALL \
+                     SELECT a FROM r WHERE a = 'x') SELECT a FROM r"
+                ),
+                "0A000",
+            ),
         ] {
             assert_eq!(c.code(&sql), code, "{sql}");
         }

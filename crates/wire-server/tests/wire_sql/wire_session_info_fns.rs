@@ -390,4 +390,14 @@ fn rejections_are_identical_for_forbidden_and_unknown_keys() {
     ] {
         assert_eq!(sqlstate_of(&extended(&mut s, sql, &[])), code, "{sql}");
     }
+    // 再帰 CTE の定数アンカーは Describe の時点で拒否し、列定義を返さない。
+    for call in ["version()", "current_database()"] {
+        let sql = format!(
+            "WITH RECURSIVE r(a) AS (SELECT {call} UNION ALL \
+             SELECT a FROM r WHERE a = 'x') SELECT a FROM r"
+        );
+        let msgs = extended(&mut s, &sql, &[]);
+        assert_eq!(sqlstate_of(&msgs), "0A000", "{sql}");
+        assert!(!types(&msgs).contains('T'), "{sql}: {}", types(&msgs));
+    }
 }

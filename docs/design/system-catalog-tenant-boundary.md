@@ -276,7 +276,7 @@ Rails の `pg_get_partkeydef` の呼び出し条件の出典（いずれも `htt
 | `version()` の値 | 版・ビルド情報 | 固定値 |
 | `current_database()` の型 OID | 19（`name`） | 25（`text`） |
 | 一覧に無いキー・禁止キーの `current_setting` | `42704`（キー名を載せる） | `42704`（固定文言。区別しない） |
-| `current_setting(k, missing_ok)`・引数が定数でない形 | 受理 | `0A000` |
+| `current_setting(k, missing_ok)`・引数が定数でない形 | 受理 | `0A000`（引数が `$n` の場合は `42601`） |
 | `set_config` の `server_version` | `55P02` | `42601` |
 | `set_config` の `role`・`session_authorization`（存在しないロール） | `22023` | `42601` |
 | `set_config` の `fandhe_db.tenant`・`row_security`・`search_path` | 受理 | `42601` |
