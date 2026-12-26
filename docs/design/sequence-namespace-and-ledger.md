@@ -681,8 +681,29 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 
 本実装も同じ。条件の評価は、実行前の検証と同じ束縛器を通す。
 
+### 一時表の走査と定数の `NULL`（PostgreSQL 17.11。2026-12-26。`scripts/pg17_compare/select_sequence/{temp_table,constant_null}.scn`）
+
+一時表 `tt(a)` は 3,1,2 の順に挿入し、`s` は 1 から始めた。`t` は `a` が 1,2,3 の永続表。
+
+| 文 | 結果 | 消費 |
+| ---- | ---- | ---- |
+| `SELECT a + nextval('s') FROM tt`／`CASE WHEN a > 1 THEN nextval('s') ELSE 0 END, a` | 走査順に永続表と同じ値 | 3／2 |
+| 同 `nextval('s') AS n, a ... ORDER BY n DESC LIMIT 1`／`ORDER BY a FETCH FIRST 1 ROWS WITH TIES` | 最後の行／先頭の行 | 3／2 |
+| 一時表の走査を `ROLLBACK`／READ ONLY の Tx で（行あり／0 行） | 値は戻らない／`25006`／0 行 | 3／0／0 |
+| `NULL::int` と算術・比較する `nextval('s')`（左右どちらでも。部分式の畳み込み結果が `NULL` の場合も） | `NULL` | 0 |
+| `CASE NULL::int WHEN nextval('s') ...`／`NULLIF(NULL::int, nextval('s'))` | `ELSE`／`NULL` | 0 |
+| `z + nextval('s')`（`z` は `NULL` の列）／`NULLIF(nextval('s'), NULL::int)`／`COALESCE(NULL::int, nextval('s'))` | `NULL`／値／値 | 行数分 |
+
+`scripts/pg17_compare.sh scripts/pg17_compare/select_sequence` の差は次の 3 種だけだった。
+
+- `NULLIF` の列の型（下の「既知の差」）。
+- READ ONLY の Tx の一時表の `25006` の前に、PG は RowDescription を送る。
+- 名前の `$1` の Describe のパラメータ型は、PG が regclass（2205）、本実装が text（25。#3344）。
+
 ### 受理した形
 
+- 一時表の単一表走査。受理する投影・`ORDER BY`・`LIMIT`・`WITH TIES` は永続表と同じ。走査は一時コア、名前の解決・権限・採番は永続側の Tx が行う（`core/routine_call.rs`・`core/temp_route.rs`）。
+- 定数の `NULL`（`NULL`・その `CAST`・それを片側に持つ二項演算・第 1 引数に持つ `NULLIF`）により PG が呼ばない `nextval`・`currval`。行の値の代入前に除く（`sql::routine_fold::elide_constant_null_calls`）。名前と権限の事前検証は除く前の式で行う。
 - 単一表走査の投影の、行に依存する式（列を型付きリテラルへ置き換えて定数式の経路で評価する）と、`CASE`・`COALESCE` の枝の中の呼び出し。到達した枝だけを採番し、評価した条件は固定する。
 - `FROM` なし `SELECT` の枝の中と `WHERE` の中の呼び出し。`LIMIT 0` は `WHERE` も起動しない。
 - 採番項目を参照する `ORDER BY`（別名・序数・既定の列名・同じ式。採番項目が 1 つの文だけ）。全行を走査順に採番してから並べ替える。`FETCH FIRST n ROWS WITH TIES`、行ロック句。
@@ -699,7 +720,8 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 | サブクエリ・派生表・CTE・JOIN・集合演算・評価後射影形ビュー | 結合方式・引き上げに依存する |
 | `INSERT ... SELECT`・CTAS・ビュー本文 | 台帳の再送・content hash の契約に触れる |
 | カーソル・`EXPLAIN`・`COPY TO` | 別の実行経路（カーソルは `DECLARE` で行を確定する） |
-| 一時表の走査 | 本 Issue の範囲で実装していない（Describe と Execute は同じ SQLSTATE） |
+| DDL を積んだ Tx の一時表の走査の採番 | 一時コアが永続側の未確定の DDL を読まないため閉じる（Describe も同じ `0A000`） |
+| 一時表の行ロック句つきの走査の採番 | 一時表の行ロック句は未対応 |
 | `ORDER BY` が採番項目を参照し、採番項目が 2 つ以上／採番項目を含まない式キー | PG は式の共有・遅延をする |
 | 修飾付きの `ORDER BY` キー（`t.a`）の名前が採番項目の出力名と同じ（採番後に並べ替える文では、別の式の出力名と同じ場合も） | 名前の解決が修飾を区別せず、出力の値で並べ替えてしまう |
 | 採番後の並べ替えの文字列キーの式が、バイト順でない照合の列を参照／バイト順でない照合の列を採番項目の式で参照 | 採番後の並べ替えはバイト順だけを扱う／型付きリテラルは列の照合を持たない |
@@ -717,12 +739,13 @@ Tx 内の設計は [explicit-transaction.md](explicit-transaction.md) の「#379
 ### 既知の差
 
 - `NULLIF(int, nextval(..))` の列の型は bigint（PG は integer。値は同じ。`FROM` なしの形も同じで、本 Issue の前からの型付け）。
-- 定数の `NULL` との演算（`NULL::int + nextval(..)`）は、PG は定数畳み込みで 0 消費。本実装は行ごとに消費する（`tracked: #4587`）。
+- 型なしの `NULL` を片側に持つ `FROM` つきの演算（`NULL + nextval(..)`）は `0A000`、投影の比較（`NULL::int = nextval(..)`）は `42601`。PG はどちらも 0 消費で受理する（本 Issue の前から。`tracked: #4587`）。
+- 定数の `NULL` を引数にした関数（`abs(NULL::int) + nextval(..)`）の畳み込みと、利用者定義関数を含む部分式は対象外で、本実装は消費する（`tracked: #4587`）。
+- 定数の `NULL` により呼ばれない採番でも、名前と権限は検査する（`42P01`・`42501`）。
 - 途中の失敗では採番を先に評価するため、PG が 0 消費の形（`a / 0 + nextval(..)`）でも消費することがある。行は返さない。
 - `SELECT` の式で 2^53 を超える整数の演算は `22003`（#4211 からの差）。払い出し値が 2^53 を超える `CASE`・`COALESCE` の枝も評価時に `22003` で、消費は戻らない（`tracked: #4587`）。PG は受理する。
 - 名前と権限は走査の前に検査するため、0 行でも `42P01`・`42501` を返す（#4280 からの差）。
 - `ORDER BY` が採番項目を参照する形は全行を読むため、`LIMIT` が小さくても結果行数上限で `54000` になりうる（採番前）。
-- 型付きの定数 `NULL` を被演算子にした単純形 `CASE`（`CASE NULL::int WHEN nextval(..)`）は、PG は 0 消費。本実装は行ごとに消費する（`tracked: #4587`）。
 - 型なしの `NULL` を被演算子にして数値と比べる単純形（`CASE NULL WHEN 1`）は、PG は `42883`。本実装は一致しない分岐として受理する（本 Issue の前から）。
 - READ ONLY の Tx の `setval('s', NULL)` は文の種類で `25006`。
 - 読み取りレプリカの挙動は未検証。
