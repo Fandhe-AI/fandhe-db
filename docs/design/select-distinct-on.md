@@ -159,7 +159,8 @@ PostgreSQL は `ORDER BY` なし（および ON キーだけの `ORDER BY`）で
 - 実行: インライン展開は `ValidatedScan::distinct_on`（`sql::scan` 経路 (B)）。具体化経路・再帰 CTE・データ変更 CTE の主クエリは評価後射影形の層 `BufferedRows::distinct_on` が、安定ソート後・`OFFSET`／`LIMIT` の前に先頭キーの重複を除く。同点の代表は本文の行順の先頭（本文に `ORDER BY` が無い表の走査なら `id` 昇順）で決まる
 - 明示 `MATERIALIZED` は `DISTINCT ON` の主クエリではインライン展開で評価し、評価方式で代表が変わらないようにする
 - 序数キー（`ON (1)`）が式項目を指す主クエリはインライン展開で受理する。本文に `LIMIT` を持つ CTE を読む評価後射影形の層では、投影が列名のときだけ解決する（§11）
-- 未知列と `ORDER BY` 先頭不一致が同時にある主クエリは、FROM の公開列名が静的に決まるとき `42703`（PostgreSQL と同じ順）、決まらないとき `42P10`
+- 未知列と `ORDER BY` 先頭不一致が同時にある文は、未知列がどの句（投影・`WHERE`・`ORDER BY`・ON）にあっても、FROM の公開列名が静的に決まるとき `42703`（PostgreSQL と同じ順）。単一表・ビュー・派生表・集合演算の枝でも同じで、非公開列は存在しない列と同じ応答になる
+- 差: 公開列名が静的に決まらない形（集計・`LIMIT` を持つビュー、データ変更 CTE を持つ文、`SEARCH`／`CYCLE` つきの再帰 CTE）は同じ場合に `42P10`。いずれにせよ拒否する。受け皿 #4586
 - 差（WITH 主クエリの既存の制限で、`DISTINCT ON` の無い同形も同じく拒否する。PostgreSQL は受理する。受け皿 #4586）
   - CTE を読む主クエリの `ORDER BY`・ON キーは、投影の出力別名を指せない（`SELECT DISTINCT ON (g) grp AS g, id FROM c ORDER BY g, id DESC` は `42703`。表を直接読む同形は受理する）
   - 本文に `LIMIT` を持つ CTE を読む主クエリは、投影の別名や式を持てない（`42601`）
@@ -197,6 +198,7 @@ PostgreSQL は受理するが本実装が拒否する形。拒否は固定文言
 | 集合演算の定数枝の裸の `current_schema`（キーを含む） | `22000` | `DISTINCT ON` が無くても同じ |
 | LATERAL の内側の `GROUP BY` | `0A000` | 集計本文を JOIN の入力にできない |
 | FROM なし・定数枝のキー内の関数呼び出し・連番 | `0A000` | |
+| 出力項目に無い式キーを持つ FROM なしの `set_config` | `0A000` | 値を適用せず拒否する |
 | 集計の無い `GROUP BY` サブクエリ（`IN (SELECT id FROM t GROUP BY id)`） | `42601` | サブクエリの一般の制限 |
 
 `WITH TIES`・ウィンドウ・ビュー本文・カーソル・`EXPLAIN` などの入口は #3534 が受け皿。
